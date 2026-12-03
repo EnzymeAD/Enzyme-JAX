@@ -2286,17 +2286,8 @@ public:
 
       auto loc = op.getLoc();
       Value cachedValue = gutils->popCache(caches[0], builder);
-      Value cachedInit = gutils->popCache(caches[1], builder);
-
       auto outTy = cast<RankedTensorType>(op.getResult(0).getType());
-      auto initTy = cast<RankedTensorType>(cachedInit.getType());
-
-      int64_t windowSize = 1;
-      for (int64_t d : op.getDimensions())
-        windowSize *= inTy.getDimSize(d);
-      Type cntElTy = (windowSize < std::numeric_limits<int32_t>::max())
-                         ? builder.getI32Type()
-                         : builder.getI64Type();
+      auto scalarTy = RankedTensorType::get({}, inTy.getElementType());
 
       auto makeOne = [&](RankedTensorType ty) -> Value {
         if (auto cTy = dyn_cast<ComplexType>(ty.getElementType())) {
@@ -2311,74 +2302,75 @@ public:
             builder, loc, ty, cast<ElementsAttr>(makeAttr(ty, 1)));
       };
 
-      Value zeroInit =
-          cast<AutoDiffTypeInterface>(initTy).createNullValue(builder, loc);
-      Value valIsZero = stablehlo::CompareOp::create(
-          builder, loc, cachedValue, zero, ComparisonDirection::EQ);
-      Value initIsZero = stablehlo::CompareOp::create(
-          builder, loc, cachedInit, zeroInit, ComparisonDirection::EQ);
-
-      Value safeVal = stablehlo::SelectOp::create(builder, loc, valIsZero,
-                                                  makeOne(inTy), cachedValue);
-      Value safeInit = stablehlo::SelectOp::create(builder, loc, initIsZero,
-                                                   makeOne(initTy), cachedInit);
-
-      auto cntInTy = RankedTensorType::get(inTy.getShape(), cntElTy);
-      auto cntInitTy = RankedTensorType::get({}, cntElTy);
-      auto cntOutTy = RankedTensorType::get(outTy.getShape(), cntElTy);
-      Value zeroCntIn = stablehlo::ConstantOp::create(
-          builder, loc, cntInTy, cast<ElementsAttr>(makeAttr(cntInTy, 0)));
-      Value oneCntIn = stablehlo::ConstantOp::create(
-          builder, loc, cntInTy, cast<ElementsAttr>(makeAttr(cntInTy, 1)));
-      Value zeroCntInit = stablehlo::ConstantOp::create(
-          builder, loc, cntInitTy, cast<ElementsAttr>(makeAttr(cntInitTy, 0)));
-      Value oneCntInit = stablehlo::ConstantOp::create(
-          builder, loc, cntInitTy, cast<ElementsAttr>(makeAttr(cntInitTy, 1)));
-
-      Value valZeroCnt = stablehlo::SelectOp::create(builder, loc, valIsZero,
-                                                     oneCntIn, zeroCntIn);
-      Value initZeroCnt = stablehlo::SelectOp::create(builder, loc, initIsZero,
-                                                      oneCntInit, zeroCntInit);
-
-      auto red = stablehlo::ReduceOp::create(
-          builder, loc, TypeRange{outTy, cntOutTy},
-          ValueRange{safeVal, valZeroCnt}, ValueRange{safeInit, initZeroCnt},
-          op.getDimensions());
-      {
-        auto valScalarTy = RankedTensorType::get({}, inTy.getElementType());
-        Block *rblk = builder.createBlock(
-            &red.getBody(), {},
-            {valScalarTy, cntInitTy, valScalarTy, cntInitTy},
-            {loc, loc, loc, loc});
-        OpBuilder::InsertionGuard guard(builder);
-        builder.setInsertionPointToEnd(rblk);
-        Value prodStep = stablehlo::MulOp::create(
-            builder, loc, rblk->getArgument(0), rblk->getArgument(2));
-        Value cntStep = stablehlo::AddOp::create(
-            builder, loc, rblk->getArgument(1), rblk->getArgument(3));
-        stablehlo::ReturnOp::create(builder, loc,
-                                    ValueRange{prodStep, cntStep});
-      }
-      Value nonzeroProd = red.getResult(0);
-      Value zeroCount = red.getResult(1);
-
+      // y = init * prod(x), so d/dx_i = init * prod_{j != i} x_j and
+      // d/dinit = prod(x); neither needs a division by init.
       if (valueActive) {
+        Value cachedInit = gutils->popCache(caches[1], builder);
+
+        int64_t windowSize = 1;
+        for (int64_t d : op.getDimensions())
+          windowSize *= inTy.getDimSize(d);
+        Type cntElTy = (windowSize < std::numeric_limits<int32_t>::max())
+                           ? builder.getI32Type()
+                           : builder.getI64Type();
+        auto cntInTy = RankedTensorType::get(inTy.getShape(), cntElTy);
+        auto cntScalarTy = RankedTensorType::get({}, cntElTy);
+        auto cntOutTy = RankedTensorType::get(outTy.getShape(), cntElTy);
+
+        // Reduce the product of the non-zero entries and the number of zero
+        // entries of each window together.
+        Value valIsZero = stablehlo::CompareOp::create(
+            builder, loc, cachedValue, zero, ComparisonDirection::EQ);
+        Value safeVal = stablehlo::SelectOp::create(builder, loc, valIsZero,
+                                                    makeOne(inTy), cachedValue);
+        Value valZeroCnt = stablehlo::SelectOp::create(
+            builder, loc, valIsZero,
+            stablehlo::ConstantOp::create(
+                builder, loc, cntInTy, cast<ElementsAttr>(makeAttr(cntInTy, 1))),
+            stablehlo::ConstantOp::create(
+                builder, loc, cntInTy,
+                cast<ElementsAttr>(makeAttr(cntInTy, 0))));
+        Value zeroCntScalar = stablehlo::ConstantOp::create(
+            builder, loc, cntScalarTy,
+            cast<ElementsAttr>(makeAttr(cntScalarTy, 0)));
+
+        auto red = stablehlo::ReduceOp::create(
+            builder, loc, TypeRange{outTy, cntOutTy},
+            ValueRange{safeVal, valZeroCnt},
+            ValueRange{makeOne(scalarTy), zeroCntScalar}, op.getDimensions());
+        {
+          OpBuilder::InsertionGuard guard(builder);
+          Block *rblk = builder.createBlock(
+              &red.getBody(), {},
+              {scalarTy, cntScalarTy, scalarTy, cntScalarTy},
+              {loc, loc, loc, loc});
+          Value prodStep = stablehlo::MulOp::create(
+              builder, loc, rblk->getArgument(0), rblk->getArgument(2));
+          Value cntStep = stablehlo::AddOp::create(
+              builder, loc, rblk->getArgument(1), rblk->getArgument(3));
+          stablehlo::ReturnOp::create(builder, loc,
+                                      ValueRange{prodStep, cntStep});
+        }
+
         auto bcastAttr = builder.getDenseI64ArrayAttr(toBroadcast);
         auto binDiffe = stablehlo::BroadcastInDimOp::create(
             builder, loc, gutils->getShadowType(inTy), inDiffe, bcastAttr);
         auto prodBcast = stablehlo::BroadcastInDimOp::create(
-            builder, loc, inTy, nonzeroProd, bcastAttr);
+            builder, loc, inTy, red.getResult(0), bcastAttr);
         auto cntBcast = stablehlo::BroadcastInDimOp::create(
-            builder, loc, cntInTy, zeroCount, bcastAttr);
+            builder, loc, cntInTy, red.getResult(1), bcastAttr);
+        auto initBcast = stablehlo::BroadcastInDimOp::create(
+            builder, loc, inTy, cachedInit, builder.getDenseI64ArrayAttr({}));
 
         // safeVal has 0 replaced by 1, so prodBcast / safeVal never divides by
-        // zero; the product excluding entry i is non-zero iff zeroCount equals
-        // (cachedValue[i] == 0 ? 1 : 0).
+        // zero; the product excluding entry i is non-zero iff the window's zero
+        // count equals (cachedValue[i] == 0 ? 1 : 0).
         Value quot = stablehlo::DivOp::create(builder, loc, prodBcast, safeVal);
         Value keep = stablehlo::CompareOp::create(
             builder, loc, cntBcast, valZeroCnt, ComparisonDirection::EQ);
         Value exclProd =
             stablehlo::SelectOp::create(builder, loc, keep, quot, zero);
+        exclProd = stablehlo::MulOp::create(builder, loc, initBcast, exclProd);
         exclProd = cast<AutoDiffTypeInterface>(exclProd.getType())
                        .createConjOp(builder, loc, exclProd);
         Value outDiffe =
@@ -2386,32 +2378,24 @@ public:
         gutils->addToDiffe(value, outDiffe, builder);
       }
       if (initActive) {
-        auto emptyAttr = builder.getDenseI64ArrayAttr({});
-        Value bcastSafeInit = stablehlo::BroadcastInDimOp::create(
-            builder, loc, outTy, safeInit, emptyAttr);
-        Value bcastInitZeroCnt = stablehlo::BroadcastInDimOp::create(
-            builder, loc, cntOutTy, initZeroCnt, emptyAttr);
-        Value quotInit =
-            stablehlo::DivOp::create(builder, loc, nonzeroProd, bcastSafeInit);
-        Value zeroOut =
-            cast<AutoDiffTypeInterface>(outTy).createNullValue(builder, loc);
-        Value keepInit = stablehlo::CompareOp::create(
-            builder, loc, zeroCount, bcastInitZeroCnt, ComparisonDirection::EQ);
-        Value exclProdInit = stablehlo::SelectOp::create(builder, loc, keepInit,
-                                                         quotInit, zeroOut);
-        exclProdInit = cast<AutoDiffTypeInterface>(exclProdInit.getType())
-                           .createConjOp(builder, loc, exclProdInit);
+        // prod(x) is the original reduction with init replaced by 1.
+        IRMapping map;
+        map.map(value, cachedValue);
+        map.map(init, makeOne(scalarTy));
+        Value prod = builder.clone(*op, map)->getResult(0);
+        prod = cast<AutoDiffTypeInterface>(prod.getType())
+                   .createConjOp(builder, loc, prod);
         Value broadcastedInitDiffe =
-            stablehlo::MulOp::create(builder, loc, exclProdInit, inDiffe);
+            stablehlo::MulOp::create(builder, loc, prod, inDiffe);
 
         SmallVector<int64_t> allDims =
             llvm::to_vector(llvm::seq<int64_t>(0, outTy.getRank()));
-        Value zeroInitShadow = cast<AutoDiffTypeInterface>(
-                                   gutils->getShadowType(cachedInit.getType()))
-                                   .createNullValue(builder, loc);
+        auto initShadowTy = gutils->getShadowType(init.getType());
         auto initDiffeSum = stablehlo::ReduceOp::create(
-            builder, loc, TypeRange{cachedInit.getType()},
-            ValueRange{broadcastedInitDiffe}, ValueRange{zeroInitShadow},
+            builder, loc, TypeRange{initShadowTy},
+            ValueRange{broadcastedInitDiffe},
+            ValueRange{cast<AutoDiffTypeInterface>(initShadowTy)
+                           .createNullValue(builder, loc)},
             allDims);
         createAddRegion(initDiffeSum);
         gutils->addToDiffe(init, initDiffeSum->getResult(0), builder);
@@ -2458,10 +2442,12 @@ public:
       Operation *newOp = gutils->getNewFromOriginal(orig);
       OpBuilder cacheBuilder(newOp);
 
+      // [value, init if value is active]
       caches.push_back(gutils->initAndPushCache(
           gutils->getNewFromOriginal(value), cacheBuilder));
-      caches.push_back(gutils->initAndPushCache(
-          gutils->getNewFromOriginal(init), cacheBuilder));
+      if (!gutils->isConstantValue(value))
+        caches.push_back(gutils->initAndPushCache(
+            gutils->getNewFromOriginal(init), cacheBuilder));
 
       return caches;
     }
