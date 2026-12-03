@@ -47,6 +47,11 @@ struct TermRequest {
   Value kernel;
   SmallVector<int64_t> ownDimensions;
   DictionaryAttr params;
+  // For a kind whose one own dimension is a param (rotate), that param's
+  // name. The term then keeps the data's dimension order rather than putting
+  // the own dimension first, and the param is set to the own dimension's
+  // place in the term. Empty for the other kinds.
+  StringRef ownDimensionParam;
   // A scan from the back: the term's data and output are reversed along the
   // scanned dimension.
   bool reverse = false;

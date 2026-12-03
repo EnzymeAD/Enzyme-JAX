@@ -436,3 +436,76 @@ func.func @negative_tridiagonal_empty(%dl: tensor<0x8xf32>, %d: tensor<0x8xf32>,
   %x, %info = enzymexla.linalg.tridiagonal_solve %dl, %d, %du, %b : (tensor<0x8xf32>, tensor<0x8xf32>, tensor<0x8xf32>, tensor<0x8x1xf32>) -> (tensor<0x8x1xf32>, tensor<0xi32>)
   return %x : tensor<0x8x1xf32>
 }
+
+// -----
+
+// An enzymexla.rotate of dynamic shape.
+// CHECK-LABEL: func.func @negative_rotate_dynamic
+// CHECK: enzymexla.rotate
+// CHECK-NOT: distributed.Term
+func.func @negative_rotate_dynamic(%x: tensor<?xf32>) -> tensor<?xf32> {
+  // expected-warning @+1 {{not imported as a distributed rotate: its operands and result are statically shaped tensors}}
+  %0 = "enzymexla.rotate"(%x) <{amount = 1 : i32, dimension = 0 : i32}> : (tensor<?xf32>) -> tensor<?xf32>
+  return %0 : tensor<?xf32>
+}
+
+// -----
+
+// An enzymexla.rotate along a dimension its operand doesn't have, which the
+// op itself doesn't check.
+// CHECK-LABEL: func.func @negative_rotate_dimension_out_of_range
+// CHECK: enzymexla.rotate
+// CHECK-NOT: distributed.Term
+func.func @negative_rotate_dimension_out_of_range(%x: tensor<16xf32>) -> tensor<16xf32> {
+  // expected-warning @+1 {{not imported as a distributed rotate: its dimension 1 is not a dimension of its rank 1 operand}}
+  %0 = "enzymexla.rotate"(%x) <{amount = 1 : i32, dimension = 1 : i32}> : (tensor<16xf32>) -> tensor<16xf32>
+  return %0 : tensor<16xf32>
+}
+
+// -----
+
+// An enzymexla.rotate by the whole extent or more.
+// CHECK-LABEL: func.func @negative_rotate_amount_whole_extent
+// CHECK: enzymexla.rotate
+// CHECK-NOT: distributed.Term
+func.func @negative_rotate_amount_whole_extent(%x: tensor<16xf32>) -> tensor<16xf32> {
+  // expected-warning @+1 {{not imported as a distributed rotate: its amount is 16, expected from 1 to 15, one less than its dimension's extent}}
+  %0 = "enzymexla.rotate"(%x) <{amount = 16 : i32, dimension = 0 : i32}> : (tensor<16xf32>) -> tensor<16xf32>
+  return %0 : tensor<16xf32>
+}
+
+// -----
+
+// An enzymexla.rotate by a negative amount.
+// CHECK-LABEL: func.func @negative_rotate_amount_negative
+// CHECK: enzymexla.rotate
+// CHECK-NOT: distributed.Term
+func.func @negative_rotate_amount_negative(%x: tensor<16xf32>) -> tensor<16xf32> {
+  // expected-warning @+1 {{not imported as a distributed rotate: its amount is -1, expected from 1 to 15, one less than its dimension's extent}}
+  %0 = "enzymexla.rotate"(%x) <{amount = -1 : i32, dimension = 0 : i32}> : (tensor<16xf32>) -> tensor<16xf32>
+  return %0 : tensor<16xf32>
+}
+
+// -----
+
+// An enzymexla.rotate of an operand with no elements.
+// CHECK-LABEL: func.func @negative_rotate_no_elements
+// CHECK: enzymexla.rotate
+// CHECK-NOT: distributed.Term
+func.func @negative_rotate_no_elements(%x: tensor<16x0xf32>) -> tensor<16x0xf32> {
+  // expected-warning @+1 {{not imported as a distributed rotate: its operand has no elements}}
+  %0 = "enzymexla.rotate"(%x) <{amount = 1 : i32, dimension = 0 : i32}> : (tensor<16x0xf32>) -> tensor<16x0xf32>
+  return %0 : tensor<16x0xf32>
+}
+
+// -----
+
+// An enzymexla.rotate by 0 is no rotation: it is left to the op's folder,
+// with no warning.
+// CHECK-LABEL: func.func @negative_rotate_amount_zero
+// CHECK: enzymexla.rotate
+// CHECK-NOT: distributed.Term
+func.func @negative_rotate_amount_zero(%x: tensor<16xf32>) -> tensor<16xf32> {
+  %0 = "enzymexla.rotate"(%x) <{amount = 0 : i32, dimension = 0 : i32}> : (tensor<16xf32>) -> tensor<16xf32>
+  return %0 : tensor<16xf32>
+}

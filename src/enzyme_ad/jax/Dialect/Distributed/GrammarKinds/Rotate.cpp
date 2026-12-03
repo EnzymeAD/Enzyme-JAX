@@ -1,5 +1,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/BlockedTile.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/OperatorImport.h"
+#include "src/enzyme_ad/jax/Dialect/Ops.h"
 
 #include "stablehlo/dialect/StablehloOps.h"
 
@@ -20,7 +22,8 @@ namespace mlir::enzyme::distributed {
 // - Every other dimension, before or after it, is batch, and parallel.
 // - The output has the input's roles and element type, of any type, and the
 //   params are `amount`, 1 <= amount < N, and `dimension`.
-// The kind has no rules.
+// The kind has no rules. distributed-import-operators takes enzymexla.rotate
+// as it (matchRotate).
 //
 // Unlike the other kinds, a rotate keeps its own dimension where the data has
 // it rather than first, so that importing one needs no transposes around it.
@@ -185,6 +188,42 @@ FailureOr<SmallVector<Value>> rotateLower(LoweringContext &context,
   return SmallVector<Value>{tile.fromBlocked(rotated)};
 }
 
+// enzymexla.rotate of a statically shaped, nonempty tensor as a rotate along
+// its `dimension`, imported in place. Its spelling as a slice pair and a
+// concatenate is left to enzymexla's recognize_rotate pattern, run before the
+// import. The op has no verifier, so its dimension and amount are checked
+// here; an amount of 0 is no rotation and is left to the op's folder.
+std::optional<Reading> matchRotate(Operation *op) {
+  auto rotate = dyn_cast<enzymexla::RotateOp>(op);
+  if (!rotate)
+    return std::nullopt;
+  if (std::optional<std::string> problem = checkTensors(op, 1))
+    return decline(*problem);
+  auto type = cast<RankedTensorType>(rotate.getOperand().getType());
+  if (type.getNumElements() == 0)
+    return decline("its operand has no elements");
+  int64_t dimension = rotate.getDimensionAttr().getInt();
+  if (dimension < 0 || dimension >= type.getRank())
+    return decline(Twine("its dimension ") + Twine(dimension) +
+                   " is not a dimension of its rank " + Twine(type.getRank()) +
+                   " operand");
+  int64_t amount = rotate.getAmountAttr().getInt();
+  if (amount == 0)
+    return std::nullopt;
+  int64_t extent = type.getDimSize(dimension);
+  if (amount < 0 || amount >= extent)
+    return decline(Twine("its amount is ") + Twine(amount) +
+                   ", expected from 1 to " + Twine(extent - 1) +
+                   ", one less than its dimension's extent");
+  TermRequest request{"rotate",
+                      rotate.getOperand(),
+                      Value(),
+                      {dimension},
+                      getRotateParams(op->getContext(), amount, dimension)};
+  request.ownDimensionParam = kDimension;
+  return take(std::move(request));
+}
+
 } // namespace
 
 DictionaryAttr getRotateParams(MLIRContext *context, int64_t amount,
@@ -205,6 +244,7 @@ void registerRotateKind(GrammarRegistry &registry) {
       "input, and where a mesh digit holds the rotated dimension, no local "
       "digit sits between two held ones and the strip fits in a block's run";
   entry.lower = rotateLower;
+  entry.matchOperation = matchRotate;
   registry.registerEntry("rotate", std::move(entry));
 }
 
