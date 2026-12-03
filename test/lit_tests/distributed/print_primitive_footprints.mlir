@@ -12,6 +12,27 @@
 // RUN: enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=local-slice payload-bytes=100 extents=2 axes=0})' 2>&1 >/dev/null | FileCheck %s --check-prefix=LOCAL_SLICE
 // RUN: not enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=all-reduce payload-bytes=800 extents=2,4 axes=0,1})' 2>&1 | FileCheck %s --check-prefix=MULTIAXIS
 // RUN: not enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=all-reduce payload-bytes=800 extents=0 axes=0})' 2>&1 | FileCheck %s --check-prefix=BAD_EXTENT
+// RUN: enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=all-gather payload-bytes=1000 extents=4 axes=0 axis-extents=4 topologies=ring})' 2>&1 >/dev/null | FileCheck %s --check-prefix=RING_WHOLE_AXIS_UNCHANGED
+// RUN: enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=all-gather payload-bytes=1000 extents=2,2 axes=0,0 strides=2,1 axis-extents=4 topologies=ring})' 2>&1 >/dev/null | FileCheck %s --check-prefix=RING_TWO_ATOMS_WHOLE_AXIS
+// RUN: enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=all-gather payload-bytes=1000 extents=2 axes=0 strides=1 axis-extents=4 topologies=ring})' 2>&1 >/dev/null | FileCheck %s --check-prefix=RING_PAIR_STRIDE_1
+// RUN: enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=all-gather payload-bytes=1000 extents=2 axes=0 strides=2 axis-extents=4 topologies=ring})' 2>&1 >/dev/null | FileCheck %s --check-prefix=RING_PAIR_STRIDE_2_CLOSED
+// RUN: enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=all-reduce payload-bytes=800 extents=4 axes=0 axis-extents=4 topologies=ring})' 2>&1 >/dev/null | FileCheck %s --check-prefix=RING_ALL_REDUCE_WHOLE_SMALL
+// RUN: enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=all-to-all payload-bytes=1200000 extents=4 axes=0 axis-extents=4 topologies=ring})' 2>&1 >/dev/null | FileCheck %s --check-prefix=RING_ALL_TO_ALL_WHOLE
+// RUN: enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=all-gather payload-bytes=1000 extents=4 axes=0 strides=2 axis-extents=8 topologies=ring})' 2>&1 >/dev/null | FileCheck %s --check-prefix=RING_SUB_RING_STRIDE_2_OF_8
+// RUN: enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=all-gather payload-bytes=1000 extents=2 axes=0 strides=1 axis-extents=4 topologies=line})' 2>&1 >/dev/null | FileCheck %s --check-prefix=LINE_PAIR
+// RUN: enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=all-gather payload-bytes=1000 extents=4 axes=0 axis-extents=4 topologies=line})' 2>&1 >/dev/null | FileCheck %s --check-prefix=LINE_WHOLE
+// RUN: enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=all-to-all payload-bytes=1200000 extents=4 axes=0 axis-extents=4 topologies=line})' 2>&1 >/dev/null | FileCheck %s --check-prefix=LINE_ALL_TO_ALL_WHOLE
+// RUN: enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=swap payload-bytes=1000 extents=2,2 axes=0,1 strides=1,2 axis-extents=4,4 topologies=ring,ring})' 2>&1 >/dev/null | FileCheck %s --check-prefix=RING_SWAP_PAIRS
+// RUN: enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=swap payload-bytes=1000 extents=4,4 axes=0,1 axis-extents=4,4 topologies=ring,ring})' 2>&1 >/dev/null | FileCheck %s --check-prefix=RING_SWAP_WIDE_ATOMS_UNCHANGED
+// RUN: enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=collective-permute payload-bytes=1000 extents=2,2 axes=0,1 strides=1,2 axis-extents=4,4 topologies=ring,ring changed-fractions=0.5,0.5})' 2>&1 >/dev/null | FileCheck %s --check-prefix=RING_DECLARED_PERMUTE_UNCHANGED
+// RUN: enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=swap payload-bytes=1000 extents=2,2 axes=0,1})' 2>&1 >/dev/null | FileCheck %s --check-prefix=NEGATIVE_SWITCH_SWAP
+// RUN: enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=all-gather payload-bytes=1000 extents=2 axes=0 strides=2 axis-extents=4 topologies=switch})' 2>&1 >/dev/null | FileCheck %s --check-prefix=NEGATIVE_SWITCH_STRIDE_IGNORED
+// RUN: not enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=all-gather payload-bytes=1000 extents=2,2 axes=0,0 strides=4,1 axis-extents=8 topologies=ring})' 2>&1 | FileCheck %s --check-prefix=NONCONTIGUOUS_RING
+// RUN: not enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=all-gather payload-bytes=1000 extents=2 axes=0 topologies=torus})' 2>&1 | FileCheck %s --check-prefix=BAD_TOPOLOGY
+// RUN: not enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=all-gather payload-bytes=1000 extents=2 axes=0 strides=1,1})' 2>&1 | FileCheck %s --check-prefix=BAD_STRIDE_COUNT
+// RUN: not enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=all-gather payload-bytes=1000 extents=2 axes=0 strides=0})' 2>&1 | FileCheck %s --check-prefix=BAD_STRIDE
+// RUN: not enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=all-gather payload-bytes=1000 extents=2 axes=0 axis-extents=4 topologies=ring,ring})' 2>&1 | FileCheck %s --check-prefix=BAD_AXIS_COUNT
+// RUN: not enzymexlamlir-opt %s --pass-pipeline='builtin.module(distributed-print-primitive-footprints{kind=all-gather payload-bytes=1000 extents=2 axes=0 strides=4 axis-extents=4 topologies=ring})' 2>&1 | FileCheck %s --check-prefix=ATOM_OUTSIDE_AXIS
 
 // distributed-print-primitive-footprints prints one primitive's closed-form
 // footprint as a remark on the module (remarks go to stderr). Atoms are given
@@ -168,6 +189,139 @@
 // LOCAL_SLICE-NEXT: rho: [0]
 // LOCAL_SLICE-NEXT: duration: 0
 // LOCAL_SLICE-NEXT: algorithm: local
+
+// Ring and line axes (CollectiveCost.h R1..R3), at S=1000, BW=50, round
+// latency 1000 and launch 5000. A group of e members at least stride s on an
+// axis of n is closed on a ring when s*e = n.
+//
+// The whole ring of 4 (s=1, closed): the relay's gamma is s=1, the known
+// bidirectional ring all-gather ((n-1)/n of the output per port, half per
+// link), and floor(4/2)=2 hops equal the switch's 2 rounds: the same price.
+// V=1000*3=3000, L=5000+2000=7000, duration 7000+60 = 7060
+// RING_WHOLE_AXIS_UNCHANGED: latency: 7000
+// RING_WHOLE_AXIS_UNCHANGED-NEXT: V: [3000]
+// RING_WHOLE_AXIS_UNCHANGED: duration: 7060
+// RING_WHOLE_AXIS_UNCHANGED-NEXT: algorithm: recursive-doubling
+
+// Two atoms at strides 2 and 1 form one contiguous run, the whole ring of 4:
+// the same 7060 as one atom.
+// RING_TWO_ATOMS_WHOLE_AXIS: latency: 7000
+// RING_TWO_ATOMS_WHOLE_AXIS-NEXT: V: [3000]
+// RING_TWO_ATOMS_WHOLE_AXIS: duration: 7060
+// RING_TWO_ATOMS_WHOLE_AXIS-NEXT: algorithm: recursive-doubling
+
+// The stride-1 pair of a ring of 4 is open (1*2 != 4): one link a direction,
+// so gamma 2s=2, and s*(e-1)=1 hop. V=2*1000=2000, L=6000, 6040 (6020 on a
+// switch).
+// RING_PAIR_STRIDE_1: latency: 6000
+// RING_PAIR_STRIDE_1-NEXT: V: [2000]
+// RING_PAIR_STRIDE_1: duration: 6040
+// RING_PAIR_STRIDE_1-NEXT: algorithm: recursive-doubling
+
+// The stride-2 pair of a ring of 4 is closed (2*2 = 4), the antipodal pair
+// with two 2-hop routes: gamma s=2 (as the open stride-1 pair) and
+// s*floor(e/2)=2 hops. V=2000, L=7000, 7040.
+// RING_PAIR_STRIDE_2_CLOSED: latency: 7000
+// RING_PAIR_STRIDE_2_CLOSED-NEXT: V: [2000]
+// RING_PAIR_STRIDE_2_CLOSED: duration: 7040
+// RING_PAIR_STRIDE_2_CLOSED-NEXT: algorithm: recursive-doubling
+
+// All-reduce of 800 bytes over the whole ring of 4:
+//   halving-doubling: gamma 1, twice the relay's 2 hops: V=2*800*3/4=1200,
+//     L=9000, 9024
+//   recursive doubling as a 2-cube: gamma 2s=2 on V=S*k=1600, 2s=2 hops:
+//     V=3200, L=7000, 7064 (7032 on a switch); the cheaper (N9).
+// RING_ALL_REDUCE_WHOLE_SMALL: latency: 7000
+// RING_ALL_REDUCE_WHOLE_SMALL-NEXT: V: [3200]
+// RING_ALL_REDUCE_WHOLE_SMALL: duration: 7064
+// RING_ALL_REDUCE_WHOLE_SMALL-NEXT: algorithm: recursive-doubling
+
+// All-to-all of 1.2 MB over the whole ring of 4. Pairwise exchange pays the
+// ring's bisection even closed: gamma s*e^2/(4(e-1))=4/3 on V=S*3/4, and
+// min(j, 4-j) hops over rounds j=1..3, 1+2+1=4. V=1.2e6, L=9000,
+// 9000+24000 = 33000 (26000 on a switch). Bruck on the closed 4: gamma 2 on
+// V=S, 3 hops: 8000+48000 = 56000.
+// RING_ALL_TO_ALL_WHOLE: latency: 9000
+// RING_ALL_TO_ALL_WHOLE-NEXT: V: [1.2e+06]
+// RING_ALL_TO_ALL_WHOLE: duration: 33000
+// RING_ALL_TO_ALL_WHOLE-NEXT: algorithm: pairwise-exchange
+
+// The stride-2 sub-ring of 4 on a ring of 8 (closed, 2*4 = 8): the whole
+// ring of 4's price with links shared by s=2 cosets and s hops a step.
+// gamma 2: V=6000 (twice RING_WHOLE_AXIS_UNCHANGED's), hops 2*2=4: L=9000,
+// 9120.
+// RING_SUB_RING_STRIDE_2_OF_8: latency: 9000
+// RING_SUB_RING_STRIDE_2_OF_8-NEXT: V: [6000]
+// RING_SUB_RING_STRIDE_2_OF_8: duration: 9120
+// RING_SUB_RING_STRIDE_2_OF_8-NEXT: algorithm: recursive-doubling
+
+// A pair on a line prices as the open pair on a ring: 6040.
+// LINE_PAIR: latency: 6000
+// LINE_PAIR-NEXT: V: [2000]
+// LINE_PAIR: duration: 6040
+// LINE_PAIR-NEXT: algorithm: recursive-doubling
+
+// The whole line of 4 is open: gamma 2 and e-1=3 hops. V=6000, L=8000,
+// 8120, no less than the ring of 4's 7060.
+// LINE_WHOLE: latency: 8000
+// LINE_WHOLE-NEXT: V: [6000]
+// LINE_WHOLE: duration: 8120
+// LINE_WHOLE-NEXT: algorithm: recursive-doubling
+
+// All-to-all over the whole line of 4: pairwise gamma s*e^2/(2(e-1))=8/3 on
+// V=S*3/4, max(j, 4-j) hops 3+2+3=8, and no Bruck on an open group of 4.
+// V=2.4e6, L=13000, 13000+48000 = 61000, no less than the ring's 33000.
+// LINE_ALL_TO_ALL_WHOLE: latency: 13000
+// LINE_ALL_TO_ALL_WHOLE-NEXT: V: [2.4e+06]
+// LINE_ALL_TO_ALL_WHOLE: duration: 61000
+// LINE_ALL_TO_ALL_WHOLE-NEXT: algorithm: pairwise-exchange
+
+// A swap of two extent-2 atoms, the stride-1 pair of one ring of 4 (open:
+// gamma 2, 1 hop) and the stride-2 pair of another (closed: gamma 2, 2 hops).
+// V=[2000, 2000], L=5000+1000*1+1000*2=8000, 8040 (7020 on switches).
+// RING_SWAP_PAIRS: latency: 8000
+// RING_SWAP_PAIRS-NEXT: V: [2000, 2000]
+// RING_SWAP_PAIRS: duration: 8040
+// RING_SWAP_PAIRS-NEXT: algorithm: direct-send
+
+// Atoms wider than 2 move devices different distances; their swap keeps the
+// switch price: V=[1000, 1000], L=7000, 7020.
+// RING_SWAP_WIDE_ATOMS_UNCHANGED: latency: 7000
+// RING_SWAP_WIDE_ATOMS_UNCHANGED-NEXT: V: [1000, 1000]
+// RING_SWAP_WIDE_ATOMS_UNCHANGED: duration: 7020
+// RING_SWAP_WIDE_ATOMS_UNCHANGED-NEXT: algorithm: direct-send
+
+// A declared permute's fractions carry no distance: RING_SWAP_PAIRS's atoms
+// as a collective-permute keep the switch price, 7020.
+// RING_DECLARED_PERMUTE_UNCHANGED: latency: 7000
+// RING_DECLARED_PERMUTE_UNCHANGED-NEXT: V: [1000, 1000]
+// RING_DECLARED_PERMUTE_UNCHANGED: duration: 7020
+// RING_DECLARED_PERMUTE_UNCHANGED-NEXT: algorithm: direct-send
+
+// On switch axes a swap is the collective-permute of PERMUTE_TWO_AXES's
+// fractions at S=1000: 7020.
+// NEGATIVE_SWITCH_SWAP: latency: 7000
+// NEGATIVE_SWITCH_SWAP-NEXT: V: [1000, 1000]
+// NEGATIVE_SWITCH_SWAP: duration: 7020
+// NEGATIVE_SWITCH_SWAP-NEXT: algorithm: direct-send
+
+// The stride-2 pair on a switch axis keeps the switch price: V=1000, L=6000,
+// 6020.
+// NEGATIVE_SWITCH_STRIDE_IGNORED: latency: 6000
+// NEGATIVE_SWITCH_STRIDE_IGNORED-NEXT: V: [1000]
+// NEGATIVE_SWITCH_STRIDE_IGNORED: duration: 6020
+// NEGATIVE_SWITCH_STRIDE_IGNORED-NEXT: algorithm: recursive-doubling
+
+// Options are user input. On a ring or line axis a collective's atoms must
+// form a contiguous run of strides; per-atom and per-axis lists need one entry
+// each; a topology is switch, ring or line; strides are positive; an atom
+// fits in its axis.
+// NONCONTIGUOUS_RING: atoms on a ring or line axis must form a contiguous run of strides
+// BAD_TOPOLOGY: unknown topology 'torus'
+// BAD_STRIDE_COUNT: strides needs one entry per atom
+// BAD_STRIDE: strides must be positive
+// BAD_AXIS_COUNT: bandwidths, axis-extents and topologies need one entry per axis
+// ATOM_OUTSIDE_AXIS: atom stride * extent exceeds its axis's extent
 
 // A multi-axis all-reduce is not a single step (N1, N4): the collective is a
 // chain of single-axis steps composed elsewhere, so atoms on two axes are

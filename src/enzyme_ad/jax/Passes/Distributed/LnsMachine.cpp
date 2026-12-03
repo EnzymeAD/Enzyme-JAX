@@ -111,6 +111,7 @@ MeshCostParams atMedianLink(const MeshCostParams &params) {
   MeshCostParams atMedian = params;
   llvm::fill(atMedian.bandwidth, median.bandwidth);
   llvm::fill(atMedian.roundLatency, std::llround(median.roundLatency));
+  llvm::fill(atMedian.topology, AxisTopology::Switch);
   return atMedian;
 }
 

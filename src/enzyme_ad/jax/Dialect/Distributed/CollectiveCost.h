@@ -34,12 +34,12 @@ namespace mlir::enzyme::distributed {
 // Every footprint formula rests on the assumptions below. Each formula's
 // comment names the labels it depends on and what would change if one of them
 // were replaced, so the model can be altered assumption by assumption.
-//   N1  Each physical mesh axis is fully connected: any two devices on it
-//       communicate at equal cost through a port of bandwidth BW[a] per
-//       device. There is no ring or other topology.
+//   N1  A switch axis is fully connected: any two devices on it communicate
+//       at equal cost through a port of bandwidth BW[a] per device. Ring and
+//       line axes follow R1..R3 below instead.
 //   N2  Log-round algorithms (recursive halving and doubling, Bruck) are
-//       available on every axis and take ceil(log2 n) rounds, also for group
-//       sizes that are not powers of two.
+//       available on every switch axis and take ceil(log2 n) rounds, also for
+//       group sizes that are not powers of two.
 //   N3  V[a] is the bytes one device sends (and receives) through its port on
 //       axis a. Steps do not contend or share ports with each other; sharing
 //       is a matter for whatever composes steps.
@@ -69,9 +69,51 @@ namespace mlir::enzyme::distributed {
 //
 // All-reduce, reduce-scatter, all-gather and all-to-all steps run over one
 // physical axis. A collective spanning several axes is a chain of such steps.
+//
+// Ring and line axes
+// ------------------
+// On a Ring or Line axis each device links only to its neighbours in axis
+// order. The formulas below are the switch ones (N1, N2) scaled per algorithm.
+//   R1  A device's port is its two outgoing links, each of bandwidth BW[a] / 2,
+//       so BW[a] means the same on every topology. Traffic with two shortest
+//       routes splits evenly over both.
+//   R2  A step's atoms on the axis, sorted by stride, form a contiguous run
+//       (isContiguousRun): a progression of e members at stride s, the least
+//       atom stride, e the product of the extents. The group is closed when
+//       the axis is a Ring and s * e is the axis extent, so its members form a
+//       ring of their own; otherwise it is open, a line whose end links carry
+//       its traffic one way.
+//   R3  The switch volume is multiplied by gamma, giving port-equivalent
+//       bytes: the busiest link's load as if spread over the whole port, so
+//       V[a] / BW[a] stays the transfer time. Hops replace the switch round
+//       count: an axis's round latency is paid per link a round crosses.
+//
+//   Per algorithm, gamma and hops:
+//   - relay (all-gather, reduce-scatter): gamma s closed, 2 s open; hops
+//     s floor(e / 2) closed, s (e - 1) open.
+//   - halving-doubling all-reduce: the relay's gamma and twice its hops.
+//   - pairwise all-to-all: gamma s e^2 / (4 (e - 1)) closed and
+//     s e^2 / (2 (e - 1)) open, the bisection's share; hops summed over
+//     rounds j = 1..e-1, s min(j, e - j) closed and s max(j, e - j) open.
+//   - recursive-doubling all-reduce and Bruck all-to-all, e = 2: as the
+//     relay.
+//   - recursive-doubling all-reduce, closed e = 4: gamma 2 s, 2 s hops (a
+//     2-cube, each round on one link of the port, pairing by Gray code).
+//   - Bruck all-to-all, closed e = 4: gamma 2 s, 3 s hops.
+//   - swapFootprint's extent-2 atom: gamma s closed, 2 s open; s hops.
+//     Several swapped atoms on one axis take the largest gamma and the most
+//     hops over them, an upper bound: the exact distance is that between
+//     their strides (mod n on a ring).
+//
+// Recursive doubling and Bruck are offered on no other ring or line group, so
+// small collectives on rings of 8 or more pay the relay's or pairwise
+// exchange's hops. The printed algorithm keeps the switch name (an all-gather
+// on a ring prints recursive-doubling but is priced as the relay). A ring of 2
+// at stride 1 is closed with gamma 1 and prices as a switch.
 
 // How the devices of one physical mesh axis are connected (PhysicalMeshOp's
-// axis_topologies). The footprints below price every axis as Switch (N1).
+// axis_topologies). The footprints price a Switch axis by N1 and N2 and a Ring
+// or Line axis by R1..R3.
 enum class AxisTopology {
   // Every pair of devices is one hop apart.
   Switch,
@@ -96,10 +138,10 @@ const char *toString(AxisTopology topology);
 // of one launch latency. A group of size 1 launches nothing and has zero
 // latency.
 struct MeshCostParams {
-  // Extent of each physical mesh axis (not used by the closed forms; kept so
-  // consumers can size arrays and validate atoms against the mesh).
+  // Extent of each physical mesh axis. The closed forms read it only to tell
+  // whether a group on a Ring axis is closed (R2).
   std::vector<uint64_t> axisExtents;
-  // Bytes per nanosecond of one device's port on each axis (N1).
+  // Bytes per nanosecond of one device's port on each axis (N1, R1).
   std::vector<double> bandwidth;
   // Nanoseconds of one communication round on each axis.
   std::vector<int64_t> roundLatency;
@@ -212,12 +254,19 @@ struct PrimitiveStep {
   }
 };
 
+// Whether `atoms`, sorted by stride, form one contiguous run: each atom's
+// stride is the previous one's times its extent. The atoms must lie on one
+// physical axis.
+bool isContiguousRun(const std::vector<StepAtom> &atoms);
+
 // Footprints. `atoms` lists the mesh atoms of the communicating group, and the
 // group size n is the product of their extents. For every kind but permute all
 // atoms must lie on one physical axis (asserted). Atom strides do not matter
-// on a fully connected axis, so the atoms need not be contiguous. `payload` is
-// the per-device input bytes of the step, S. For n = 1 every footprint has
-// zero volume and latency. With k = ceil(log2 n):
+// on a switch axis, so there the atoms need not be contiguous; on a ring or
+// line axis they must be (R2, asserted). `payload` is the per-device input
+// bytes of the step, S. For n = 1 every footprint has zero volume and latency.
+// The formulas are a switch axis's; a ring or line axis scales them by R3.
+// With k = ceil(log2 n):
 
 // All-reduce: the cheaper of two algorithms (N9, ties to the first).
 // Depends on N1 (any pair can exchange directly, so halving and doubling need
@@ -226,15 +275,14 @@ struct PrimitiveStep {
 //     V = 2 S (n - 1) / n
 //   recursive doubling (exchange the whole payload each round): k rounds,
 //     V = S k
-// Output payload S. On a ring (replacing N1) the volume would stay
-// 2 S (n - 1) / n but the rounds would grow to 2 (n - 1) and recursive
-// doubling would no longer exist.
+// Output payload S. On a ring or line axis recursive doubling is offered only
+// where R3's table has a row.
 PrimitiveStep allReduceFootprint(const std::vector<StepAtom> &atoms,
                                  int64_t payload, const MeshCostParams &params);
 
 // Reduce-scatter (recursive halving): k rounds, V = S (n - 1) / n, S the input
 // payload. Output payload S / n (S must be divisible by n). Depends on N1, N2,
-// N3, N6, N7, N8. On a ring the rounds would be n - 1, with V unchanged.
+// N3, N6, N7, N8.
 PrimitiveStep reduceScatterFootprint(const std::vector<StepAtom> &atoms,
                                      int64_t payload,
                                      const MeshCostParams &params);
@@ -242,8 +290,7 @@ PrimitiveStep reduceScatterFootprint(const std::vector<StepAtom> &atoms,
 // All-gather (recursive doubling): k rounds. Each device receives (n - 1)
 // shards, so V = payloadIn (n - 1) = payloadOut (n - 1) / n. Output payload
 // n * payloadIn. The (n - 1) / n factor applies to the larger output side;
-// `payload` here is the small input shard. Depends on N1, N2, N3, N6, N7. On a
-// ring the rounds would be n - 1, with V unchanged.
+// `payload` here is the small input shard. Depends on N1, N2, N3, N6, N7.
 PrimitiveStep allGatherFootprint(const std::vector<StepAtom> &atoms,
                                  int64_t payload, const MeshCostParams &params);
 
@@ -254,7 +301,8 @@ PrimitiveStep allGatherFootprint(const std::vector<StepAtom> &atoms,
 //   Bruck: k rounds, V = (S / 2) k
 // Output payload S. S is the input payload. Bruck trades volume for rounds; a
 // model with size-dependent protocols (replacing N7) could shift the
-// crossover.
+// crossover. On a ring or line axis Bruck is offered only where R3's table has
+// a row.
 PrimitiveStep allToAllFootprint(const std::vector<StepAtom> &atoms,
                                 int64_t payload, const MeshCostParams &params);
 
@@ -268,7 +316,8 @@ PrimitiveStep allToAllFootprint(const std::vector<StepAtom> &atoms,
 // sends its whole payload, and the step lasts as long as its slowest device.
 // The caller supplies the fraction per atom (parallel to `atoms`); for two
 // atoms of equal extent e swapping digits it is permuteSwapChangeFraction(e)
-// on both.
+// on both. Ring and line axes are priced as switch axes here: a declared
+// permute's fractions carry no distance.
 PrimitiveStep permuteFootprint(const std::vector<StepAtom> &atoms,
                                const std::vector<double> &changeFraction,
                                int64_t payload, const MeshCostParams &params);
@@ -276,6 +325,17 @@ PrimitiveStep permuteFootprint(const std::vector<StepAtom> &atoms,
 // Fraction of devices whose digit changes when two digits of extent `e` swap
 // values: those whose two digits differ, 1 - 1 / e.
 double permuteSwapChangeFraction(uint64_t e);
+
+// A permute that moves digits between atoms of one extent (a swap, a cycle or
+// a path's shift, as the collective decomposer builds them): permuteFootprint
+// with permuteSwapChangeFraction(extent) on every atom. An extent-2 atom on a
+// ring or line axis takes R3's swap row: its volume scaled by gamma, and the
+// axis's round latency paid per hop. Several swapped atoms on one axis are
+// priced as an upper bound, the largest gamma and the most hops over them;
+// the exact distance is that between their strides, mod n on a ring. Wider
+// atoms move devices different distances and keep the switch price.
+PrimitiveStep swapFootprint(const std::vector<StepAtom> &atoms, int64_t payload,
+                            const MeshCostParams &params);
 
 // Device-local slice: zero cost, payload shrinks from `payloadIn` to
 // `payloadOut`.
