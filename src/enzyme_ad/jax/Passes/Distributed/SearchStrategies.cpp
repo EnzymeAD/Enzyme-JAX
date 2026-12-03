@@ -457,16 +457,31 @@ struct DistributedSearchStrategiesPass
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown chunk-estimate '"
              << chunkEstimate << "' (known: model, check)";
+    if (!lns::parseSplitJoinCharge(chunkSplitJoin))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown chunk-split-join '"
+             << chunkSplitJoin << "' (known: free, pass)";
     std::optional<lns::ChunkRefine> refine = lns::parseChunkRefine(chunkRefine);
     if (!refine)
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown chunk-refine '"
              << chunkRefine << "' (known: always, credited, check)";
     if (*refine != lns::ChunkRefine::Always &&
-        *lns::parseChunkMode(chunks) != lns::ChunkMode::Search)
+        *chunkMode != lns::ChunkMode::Search)
       return moduleOp.emitError()
              << "distributed-search-strategies: chunk-refine=" << chunkRefine
              << " needs chunks=search";
+    // Under a scheduled rollout order, chunk runs are planned on the
+    // schedule's events and target its stalls, so writing them onto IR left in
+    // list order would place them on an order they were not planned on.
+    if (*chunkMode != lns::ChunkMode::Off &&
+        *lns::parseRolloutOrder(rolloutOrder) != lns::RolloutOrder::List &&
+        !scheduleWinner)
+      return moduleOp.emitError()
+             << "distributed-search-strategies: chunks=" << chunks
+             << " under rollout-order=" << rolloutOrder
+             << " needs schedule-winner (or rollout-order=list for "
+                "list-ordered IR with chunk runs)";
     if (chunkFinalists == 0)
       return moduleOp.emitError() << "distributed-search-strategies: "
                                      "chunk-finalists must be positive";
@@ -593,6 +608,7 @@ struct DistributedSearchStrategiesPass
     options.chunks.estimate = *lns::parseChunkEstimate(chunkEstimate);
     options.chunks.refine = *lns::parseChunkRefine(chunkRefine);
     options.chunks.runs.runReach = runReach;
+    options.chunks.runs.splitJoin = *lns::parseSplitJoinCharge(chunkSplitJoin);
     options.chunks.model.memoryPasses = memoryPasses;
     options.chunks.model.memoryRho = memoryRho;
     options.chunks.model.memoryDamping = memoryDamping;

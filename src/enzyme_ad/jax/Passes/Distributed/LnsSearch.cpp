@@ -1099,7 +1099,7 @@ Evaluator::build(ModuleOp module, llvm::StringRef dumpKernelModulesTo,
   // Plans are estimated with chunk runs under chunks=search, and finalists
   // judged under chunks other than off, on a mesh whose backend overlaps
   // them; the runs read the account for the bytes their splits and joins
-  // copy.
+  // hold.
   bool usesChunks = chunks.mode != ChunkMode::Off &&
                     evaluator->machine.overlap != Overlap::None;
   if (evaluator->machine.capacity || memory.check || usesChunks) {

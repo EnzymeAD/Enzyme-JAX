@@ -99,11 +99,12 @@ struct ChunkSearchOptions {
 
 // T_est of one simulated rollout of `events` (estimateChunks), with chunk
 // prices from `line` and tile bytes from `memory` (eventMemory; null for
-// none, so splits and joins copy nothing), and the stall screen at
-// `coverage` (none screens for significance alone). The memory-held check
-// runs only under the machine's capacity. `events` carry their digits
-// (assignCarries). Shared by the search and distributed-print-plan-digits,
-// so both estimate a plan alike.
+// none, so splits and joins hold and copy nothing), and the stall screen at
+// `coverage` (none screens for significance alone). A split or join copies
+// its tile only when `options.runs.splitJoin` charges it, but the memory-held
+// check, which runs only under the machine's capacity, counts it either way.
+// `events` carry their digits (assignCarries). Shared by the search and
+// distributed-print-plan-digits, so both estimate a plan alike.
 // A run's items stay in one call instance of `order`, which `events` were
 // built from.
 ChunkedRollout

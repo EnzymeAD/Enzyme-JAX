@@ -51,6 +51,13 @@ struct TestChunkRunsPass
       module.emitError("hold-edges must be at least 1");
       return signalPassFailure();
     }
+    std::optional<lns::SplitJoinCharge> charge =
+        lns::parseSplitJoinCharge(splitJoin);
+    if (!charge) {
+      module.emitError() << "unknown split-join '" << splitJoin
+                         << "' (known: free, pass)";
+      return signalPassFailure();
+    }
     if (!(stallCoverage >= 0 && stallCoverage < 1)) {
       module.emitError() << "stall-coverage must be in [0, 1), got "
                          << formatNumber(stallCoverage);
@@ -77,6 +84,7 @@ struct TestChunkRunsPass
     options.maxChunks = maxChunks;
     options.runReach = runReach;
     options.holdEdges = holdEdges;
+    options.splitJoin = *charge;
     lns::FrozenTimes times = lns::frozenTimes(*record, events.events.size());
     SmallVector<lns::Stall> stalls = lns::findStalls(
         events, times, machine, /*carriedOnly=*/true, options.holdEdges);

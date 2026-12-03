@@ -209,16 +209,16 @@ std::optional<unsigned> chainHeldBehind(const EventList &events,
 // The holder of the chain ending at `last` (findStalls' hold walk), with its
 // kind left to the caller; none when no step of the chain waited.
 //
-// The walk keeps the heads of the chains it has been through, starting with
-// `last`'s own, and stops at a hold edge into one of them, keeping the
-// holder it has. Such edges occur: a plain rollout's holder can have waited
-// behind an earlier step of the stalled chain, and times collapsed from
-// chunks (collapseTimes) can hold two chains each behind the other. An edge
-// from `last`'s chain straight back into it leaves no holder.
-std::optional<Stall::Holder> walkHoldEdges(const EventList &events,
-                                           const FrozenTimes &times,
-                                           unsigned last, unsigned maxEdges) {
-  SmallVector<unsigned> walkedHeads{chainHead(events, last)};
+// The walk keeps the heads of the chains it has been through in
+// `walkedHeads`, starting with `last`'s own, and stops at a hold edge into one
+// of them, keeping the holder it has. Such edges occur: a plain rollout's
+// holder can have waited behind an earlier step of the stalled chain, and times
+// collapsed from chunks (collapseTimes) can hold two chains each behind the
+// other. An edge from `last`'s chain straight back into it leaves no holder.
+std::optional<Stall::Holder>
+walkHoldEdges(const EventList &events, const FrozenTimes &times, unsigned last,
+              unsigned maxEdges, SmallVectorImpl<unsigned> &walkedHeads) {
+  walkedHeads.assign({chainHead(events, last)});
   std::optional<Stall::Holder> holder;
   for (std::optional<unsigned> next = chainHeldBehind(events, times, last);
        next; next = chainHeldBehind(events, times, holder->event)) {
@@ -335,7 +335,7 @@ struct Placed {
   // any.
   SmallVector<Ref> inputs;
   std::optional<Ref> supplier, issueAfter;
-  // A split's or join's whole tile.
+  // The bytes a split or join copies: its whole tile when charged, else 0.
   double bytes = 0;
 };
 
@@ -346,8 +346,8 @@ struct Placed {
 class RunLayout {
 public:
   RunLayout(const EventList &events, ArrayRef<ChunkRun> runs,
-            ArrayRef<SmallVector<unsigned>> readers, ChunkPrices &prices)
-      : events(events), runs(runs), readers(readers), prices(prices) {
+            ArrayRef<SmallVector<unsigned>> readers)
+      : events(events), runs(runs), readers(readers) {
     unsigned count = events.events.size();
     runOf.assign(count, std::nullopt);
     countOf.assign(count, 1);
@@ -443,7 +443,7 @@ private:
     const ChunkRun::Join *join = joinFor(item);
     assert(join && "an item read whole outside its run has a join");
     Placed entry{Placed::Kind::Join, item};
-    entry.bytes = join->bytes;
+    entry.bytes = join->charged ? join->bytes : 0;
     for (std::optional<unsigned> chunk : chunks[item]) {
       assert(chunk && "a join follows every chunk it joins");
       entry.inputs.push_back({true, *chunk});
@@ -478,8 +478,14 @@ private:
     if (slices.empty())
       slices.assign(count, std::nullopt);
     if (!slices[chunk]) {
+      const ChunkRun::Split *split =
+          llvm::find_if(runs[run].splits, [&](const ChunkRun::Split &one) {
+            return one.source == source;
+          });
+      assert(split != runs[run].splits.end() &&
+             "a tile read by split is one of its run's splits");
       Placed entry{Placed::Kind::Split, source, chunk, count};
-      entry.bytes = prices.outputBytes(source);
+      entry.bytes = split->charged ? split->bytes : 0;
       entry.inputs.push_back(wholeRef(source));
       slices[chunk] = place(std::move(entry));
     }
@@ -693,7 +699,6 @@ private:
   const EventList &events;
   ArrayRef<ChunkRun> runs;
   ArrayRef<SmallVector<unsigned>> readers;
-  ChunkPrices &prices;
   SmallVector<unsigned> countOf, stageOf;
   SmallVector<bool> emitted;
   std::map<std::tuple<unsigned, unsigned, unsigned>,
@@ -984,11 +989,19 @@ unsigned log2Count(unsigned count) { return llvm::Log2_32(count); }
 // Runs from their items.
 //===----------------------------------------------------------------------===//
 
-// Fills `run`'s stages, splits and joins from its items. A kernel item's
-// stage is one more than that of the item supplying any collective it reads,
-// through the run; a collective read from outside the run starts a stage.
+// Whether a run's split or join takes device time under `charge`: the one
+// rule describeRun's marks and the stall screen's forced copies both follow.
+bool chargesSplitOrJoin(SplitJoinCharge charge) {
+  return charge == SplitJoinCharge::Pass;
+}
+
+// Fills `run`'s stages, splits and joins from its items, each split and join
+// marked charged as `charge` says. A kernel item's stage is one more than that
+// of the item supplying any collective it reads, through the run; a collective
+// read from outside the run starts a stage.
 void describeRun(ChunkRun &run, const EventList &events,
-                 ArrayRef<SmallVector<unsigned>> readers, ChunkPrices &prices) {
+                 ArrayRef<SmallVector<unsigned>> readers, ChunkPrices &prices,
+                 SplitJoinCharge charge) {
   llvm::sort(run.items,
              [](const ChunkRun::Item &one, const ChunkRun::Item &other) {
                return one.event < other.event;
@@ -1033,11 +1046,13 @@ void describeRun(ChunkRun &run, const EventList &events,
 
   run.splits.clear();
   run.joins.clear();
+  bool charged = chargesSplitOrJoin(charge);
   auto addSplit = [&](unsigned reader, unsigned source) {
     if (llvm::none_of(run.splits, [&](const ChunkRun::Split &split) {
           return split.source == source;
         }))
-      run.splits.push_back({reader, source, prices.outputBytes(source)});
+      run.splits.push_back(
+          {reader, source, prices.outputBytes(source), charged});
   };
   for (const ChunkRun::Item &item : run.items) {
     const Event &event = events.events[item.event];
@@ -1052,7 +1067,8 @@ void describeRun(ChunkRun &run, const EventList &events,
     }
     if (llvm::any_of(readers[item.event],
                      [&](unsigned reader) { return !inRun(reader); }))
-      run.joins.push_back({item.event, prices.outputBytes(item.event)});
+      run.joins.push_back(
+          {item.event, prices.outputBytes(item.event), charged});
   }
 }
 
@@ -1330,7 +1346,7 @@ public:
       if (!run)
         continue;
       renumber[index] = result.runs.size();
-      describeRun(*run, events, readers, prices);
+      describeRun(*run, events, readers, prices, options.splitJoin);
       result.runs.push_back(std::move(*run));
     }
     for (StallPlan &stall : result.stalls)
@@ -1560,7 +1576,7 @@ private:
     add(candidate.consumer);
     add(candidate.collectives);
     add(candidate.readersJoined);
-    describeRun(run, events, readers, prices);
+    describeRun(run, events, readers, prices, options.splitJoin);
     return run;
   }
 
@@ -1646,7 +1662,7 @@ private:
     unsigned last = producerOnly ? stall.op : candidate.consumer.back();
     unsigned end = last + 1;
 
-    RunLayout layout(events, run, readers, prices);
+    RunLayout layout(events, run, readers);
     layout.build(begin, end);
     double deviceFree = 0;
     if (std::optional<unsigned> before = walks.adjacentKernel(begin, -1))
@@ -1666,6 +1682,8 @@ private:
       overhead -= prices.whole(item);
     double memoryBandwidth = machine.channels[machine.memory].capacity;
     for (const ChunkRun::Join &join : layout.unplacedJoins) {
+      if (!join.charged)
+        continue;
       gain -= 2 * join.bytes / memoryBandwidth;
       overhead += 2 * join.bytes / memoryBandwidth;
     }
@@ -1941,23 +1959,21 @@ SmallVector<Stall> findStalls(const EventList &events, const FrozenTimes &times,
                 waitOnDependencies,
                 coStallCarries ? seconds : waitOnDependencies,
                 critical};
-    stall.holder = walkHoldEdges(events, times, input, holdEdges);
+    SmallVector<unsigned> walkedHeads;
+    stall.holder = walkHoldEdges(events, times, input, holdEdges, walkedHeads);
     if (stall.holder) {
       stall.holder->kind =
           holderKindOf(events, times, machine, readersOnce, index, input,
                        coStall, stall.holder->event);
-      // W leaves out the holder's chain: where the operator reads it, the
-      // input's chain waited behind it, so its finish is part of the wait
+      // W leaves out every chain the hold walk went through: where the
+      // operator reads one, the input's chain waited behind it, directly or
+      // through the holders between them, so its finish is part of the wait
       // on resources rather than a bound on it.
-      unsigned inputHead = chainHead(events, input);
-      unsigned holderHead = chainHead(events, stall.holder->event);
       double latestOther = t0;
       for (unsigned read : kernel->inputs) {
-        if (!isKernel(events.events[read])) {
-          unsigned head = chainHead(events, read);
-          if (head == inputHead || head == holderHead)
-            continue;
-        }
+        if (!isKernel(events.events[read]) &&
+            llvm::is_contained(walkedHeads, chainHead(events, read)))
+          continue;
         latestOther = std::max(latestOther, times.finish[read]);
       }
       double afterOthers = times.finish[input] - latestOther;
@@ -2064,6 +2080,14 @@ StringRef describeOutcome(ScreenedStalls::Outcome outcome) {
   llvm_unreachable("unknown screen outcome");
 }
 
+std::optional<SplitJoinCharge> parseSplitJoinCharge(StringRef text) {
+  if (text == "free")
+    return SplitJoinCharge::Free;
+  if (text == "pass")
+    return SplitJoinCharge::Pass;
+  return std::nullopt;
+}
+
 std::string
 describeCandidate(const RunCandidate &candidate,
                   function_ref<std::string(unsigned)> eventName,
@@ -2142,6 +2166,8 @@ double leastRunCost(const EventList &events, const Stall &stall,
     return 2 * chordPrice(whole, *largest, counts.back(), 2) - whole;
   };
   auto copy = [&](unsigned event) {
+    if (!chargesSplitOrJoin(options.splitJoin))
+      return 0.0;
     return 2 * prices.outputBytes(event) / memoryBandwidth;
   };
 
@@ -2412,7 +2438,7 @@ ExpandedList expand(const EventList &events, ArrayRef<ChunkRun> runs,
                     ChunkPrices &prices, const Machine &machine) {
   assert(!events.infeasible && "runs are expanded on a feasible list");
   SmallVector<SmallVector<unsigned>> readers = readersOf(events);
-  RunLayout layout(events, runs, readers, prices);
+  RunLayout layout(events, runs, readers);
   layout.build(0, events.events.size());
   assert(layout.unplacedJoins.empty() && "every join has a reader");
 
