@@ -250,6 +250,23 @@ Binding canonicalBinding(const DigitProgram &program, const Plan &plan,
        ++meshDigit)
     free[classOf(meshDigit)].push_back(meshDigit);
 
+  // Twins (groups of one prime and axes) are interchangeable, so which twin
+  // holds which class is not part of the canon: each set of twins is dealt its
+  // classes sorted, in group order. Two bindings of one canon then give one
+  // canonical binding.
+  std::map<Group, llvm::SmallVector<unsigned>> twinSets;
+  for (auto [index, group] : llvm::enumerate(plan.groups))
+    twinSets[group].push_back(index);
+  llvm::SmallVector<SwapClass> dealt(plan.groups.size());
+  for (const auto &[group, twins] : twinSets) {
+    llvm::SmallVector<SwapClass> classes;
+    for (unsigned twin : twins)
+      classes.push_back(classOf(binding[twin]));
+    llvm::sort(classes);
+    for (auto [twin, swapClass] : llvm::zip_equal(twins, classes))
+      dealt[twin] = swapClass;
+  }
+
   llvm::SmallVector<unsigned> order =
       llvm::to_vector(llvm::seq<unsigned>(0, plan.groups.size()));
   llvm::sort(order, [&](unsigned lhs, unsigned rhs) {
@@ -259,7 +276,7 @@ Binding canonicalBinding(const DigitProgram &program, const Plan &plan,
 
   Binding canonical(plan.groups.size());
   for (unsigned group : order) {
-    std::deque<unsigned> &candidates = free[classOf(binding[group])];
+    std::deque<unsigned> &candidates = free[dealt[group]];
     canonical[group] = candidates.front();
     candidates.pop_front();
   }
