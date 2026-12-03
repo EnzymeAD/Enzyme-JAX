@@ -1314,9 +1314,13 @@ struct LowerCommMpiWaitOpToJIT : public OpConversionPattern<comm::MpiWaitOp> {
 
     // tie the buffer to the completed request, so that its uses are not
     // scheduled before the wait
-    auto barrier = stablehlo::OptimizationBarrierOp::create(
-        rewriter, op.getLoc(), ValueRange{buffer, jitOp.getResult(0)});
-    rewriter.replaceOp(op, barrier.getResults().front());
+    if (buffer) {
+      auto barrier = stablehlo::OptimizationBarrierOp::create(
+          rewriter, op.getLoc(), ValueRange{buffer, jitOp.getResult(0)});
+      rewriter.replaceOp(op, barrier.getResults().front());
+    } else {
+      rewriter.eraseOp(op);
+    }
 
     return success();
   }
@@ -1420,7 +1424,9 @@ struct LowerCommMpiWaitallOpToJIT
           context, outputTupleIndices, i, {}));
     }
 
-    ValueRange requests = adaptor.getRequests();
+    ValueRange allArgs = adaptor.getArgs();
+    ValueRange requests = allArgs.take_front(num_requests);
+    ValueRange buffers = allArgs.drop_front(num_requests);
     auto jitOp = mlir::enzymexla::JITCallOp::create(
         rewriter, op.getLoc(), TypeRange(requests.getTypes()),
         mlir::FlatSymbolRefAttr::get(context, wrapper_name), requests,
@@ -1434,12 +1440,16 @@ struct LowerCommMpiWaitallOpToJIT
 
     // tie the buffers to the completed requests, so that their uses are not
     // scheduled before the wait
-    SmallVector<Value> barrierOperands;
-    llvm::append_range(barrierOperands, adaptor.getBuffers());
-    llvm::append_range(barrierOperands, jitOp.getResults());
-    auto barrier = stablehlo::OptimizationBarrierOp::create(
-        rewriter, op.getLoc(), barrierOperands);
-    rewriter.replaceOp(op, barrier.getResults().take_front(num_requests));
+    if (!buffers.empty()) {
+      SmallVector<Value> barrierOperands;
+      llvm::append_range(barrierOperands, buffers);
+      llvm::append_range(barrierOperands, jitOp.getResults());
+      auto barrier = stablehlo::OptimizationBarrierOp::create(
+          rewriter, op.getLoc(), barrierOperands);
+      rewriter.replaceOp(op, barrier.getResults().take_front(num_requests));
+    } else {
+      rewriter.eraseOp(op);
+    }
 
     return success();
   }

@@ -143,7 +143,10 @@ struct FoldMpiWaitOp : public OpRewritePattern<comm::MpiWaitOp> {
     }
 
     if (auto isend = dyn_cast<comm::MpiIsendOp>(producer)) {
-      rewriter.replaceOp(op, op.getBuffer());
+      if (Value buffer = op.getBuffer())
+        rewriter.replaceOp(op, buffer);
+      else
+        rewriter.eraseOp(op);
       rewriter.setInsertionPoint(isend);
       rewriter.create<comm::MpiSendOp>(isend.getLoc(), isend.getBuffer(),
                                        isend.getDest(), isend.getTag(),
@@ -158,7 +161,10 @@ struct FoldMpiWaitOp : public OpRewritePattern<comm::MpiWaitOp> {
         irecv.getLoc(), irecv.getBuffer().getType(), irecv.getSource(),
         irecv.getTag(), irecv.getComm());
 
-    rewriter.replaceOp(op, op.getBuffer());
+    if (Value buffer = op.getBuffer())
+      rewriter.replaceOp(op, buffer);
+    else
+      rewriter.eraseOp(op);
     rewriter.replaceAllUsesWith(irecv.getBuffer(), recv.getBuffer());
     rewriter.eraseOp(irecv);
     return success();
@@ -295,7 +301,10 @@ struct FoldMpiWaitallOp : public OpRewritePattern<comm::MpiWaitallOp> {
     }
     rewriter.create<comm::NcclYieldOp>(loc, yieldedValues);
 
-    rewriter.replaceOp(op, op.getBuffers());
+    if (op.getNumResults() > 0)
+      rewriter.replaceOp(op, op.getBuffers());
+    else
+      rewriter.eraseOp(op);
     for (auto [buffer, result] :
          llvm::zip_equal(receivedBuffers, group.getResults()))
       rewriter.replaceAllUsesWith(buffer, result);
