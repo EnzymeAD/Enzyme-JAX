@@ -7,12 +7,30 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=search chunk-estimate=judge" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_ESTIMATE
 // UNKNOWN_ESTIMATE: error: distributed-search-strategies: unknown chunk-estimate 'judge' (known: model, check)
 
+// An unknown pricing of splits and joins.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=search chunk-split-join=copy" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_SPLIT_JOIN
+// UNKNOWN_SPLIT_JOIN: error: distributed-search-strategies: unknown chunk-split-join 'copy' (known: free, pass)
+
 // An unknown chunk-refine mode, and one other than always without
 // chunks=search.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=search chunk-refine=never" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_REFINE
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=winner chunk-refine=credited" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REFINE_NEEDS_SEARCH
 // UNKNOWN_REFINE: error: distributed-search-strategies: unknown chunk-refine 'never' (known: always, credited, check)
 // REFINE_NEEDS_SEARCH: error: distributed-search-strategies: chunk-refine=credited needs chunks=search
+
+// Chunk runs under a scheduled rollout order without schedule-winner, which
+// would write them onto the list order they were not planned on.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=winner rollout-order=greedy schedule-winner=false" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CHUNKS_NEED_SCHEDULE
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=search rollout-order=greedy-walk schedule-winner=false" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CHUNKS_NEED_SCHEDULE_WALK
+// CHUNKS_NEED_SCHEDULE: error: distributed-search-strategies: chunks=winner under rollout-order=greedy needs schedule-winner (or rollout-order=list for list-ordered IR with chunk runs)
+// CHUNKS_NEED_SCHEDULE_WALK: error: distributed-search-strategies: chunks=search under rollout-order=greedy-walk needs schedule-winner (or rollout-order=list for list-ordered IR with chunk runs)
+
+// Chunk runs under rollout-order=list, and no chunk runs under a scheduled
+// order, pass the option checks without schedule-winner and stop only at the
+// missing physical mesh.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=winner rollout-order=list schedule-winner=false" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PAST_OPTIONS
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=off rollout-order=greedy schedule-winner=false" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PAST_OPTIONS
+// PAST_OPTIONS: error: expected exactly one distributed physical mesh in module, found 0
 
 // Counts that must be positive.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=winner chunk-finalists=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=NO_FINALISTS

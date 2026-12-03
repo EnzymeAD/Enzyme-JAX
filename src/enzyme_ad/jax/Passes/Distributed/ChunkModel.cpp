@@ -105,7 +105,8 @@ SmallVector<double> startsByOrigin(const ChunkModel &model,
 }
 
 // The device time `run` adds at the chord price, before any memory floor:
-// (k - 1) beta per kernel item, and a memory pass of each split and join.
+// (k - 1) beta per kernel item, and a memory pass of each charged split and
+// join.
 double runOverhead(const ChunkRun &run, const EventList &events,
                    ChunkPrices &prices, const Machine &machine) {
   double memoryBandwidth = machine.channels[machine.memory].capacity;
@@ -122,9 +123,11 @@ double runOverhead(const ChunkRun &run, const EventList &events,
         whole;
   }
   for (const ChunkRun::Split &split : run.splits)
-    overhead += 2 * split.bytes / memoryBandwidth;
+    if (split.charged)
+      overhead += 2 * split.bytes / memoryBandwidth;
   for (const ChunkRun::Join &join : run.joins)
-    overhead += 2 * join.bytes / memoryBandwidth;
+    if (join.charged)
+      overhead += 2 * join.bytes / memoryBandwidth;
   return overhead;
 }
 

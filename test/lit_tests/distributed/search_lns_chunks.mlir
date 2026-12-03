@@ -3,6 +3,9 @@
 // RUN: enzymexlamlir-opt --distributed-manifest-units=unit-plans=fixed --refine-partitioning-slots --distributed-per-device-lowering=check-lowered-units=true --mlir-pass-statistics --mlir-pass-statistics-display=list %t.written.mlir -o %t.lowered.mlir 2>&1 | FileCheck %s --check-prefix=LOWERED --implicit-check-not=error
 // RUN: FileCheck %s --check-prefix=NOCHUNK --input-file=%t.lowered.mlir --implicit-check-not=distributed.chunk
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e9, device_mem_bandwidth = 1.0e9, axis_bandwidths = [1.0e7], overlap = \"emit\"}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --distributed-search-strategies="chunks=search search-rollouts=40 unit-plans=fixed" --distributed-manifest-units=unit-plans=fixed --refine-partitioning-slots --distributed-per-device-lowering=check-lowered-units=true --mlir-pass-statistics --mlir-pass-statistics-display=list %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SEARCHED --implicit-check-not=error
+// RUN: rm -rf %t.list
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e9, device_mem_bandwidth = 1.0e9, axis_bandwidths = [1.0e7], overlap = \"emit\"}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.list module-name=listorder" --distributed-search-strategies="chunks=search rollout-order=list search-rollouts=40 unit-plans=fixed" --distributed-manifest-units=unit-plans=fixed --refine-partitioning-slots --distributed-per-device-lowering=check-lowered-units=true --mlir-pass-statistics --mlir-pass-statistics-display=list %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SEARCHED --implicit-check-not=error
+// RUN: cat %t.list/listorder-*/Main/info.json | FileCheck %s --check-prefix=LISTORDER
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e9, device_mem_bandwidth = 1.0e9, axis_bandwidths = [1.0e7], overlap = \"emit\"}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --distributed-search-strategies="search-rollouts=40 unit-plans=fixed" %s -o %t.default.mlir
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e9, device_mem_bandwidth = 1.0e9, axis_bandwidths = [1.0e7], overlap = \"emit\"}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --distributed-search-strategies="chunks=off search-rollouts=40 unit-plans=fixed" %s -o %t.off.mlir
 // RUN: diff %t.default.mlir %t.off.mlir
@@ -46,6 +49,11 @@
 
 // The search's winner, with whatever runs it has, lowers the same way.
 // SEARCHED: chunk-items-checked
+
+// Under rollout-order=list the winner's runs are planned on list order, so
+// they are written as their items stand and its schedule's order is not
+// written; they still lower.
+// LISTORDER: "winner_schedule":{{{.*}}"written":false}
 
 // The default is chunks=off, and under overlap=backend, whose program emits
 // no chunk, nothing is written: the outputs equal chunks=off's (the diffs
