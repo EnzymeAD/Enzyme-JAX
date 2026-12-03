@@ -201,9 +201,6 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
              << value.getType() << " uncovered";
   }
 
-  auto isRelayoutTerm = [&](size_t term) {
-    return isRelayout(plan.terms[term].term);
-  };
   std::map<int64_t, ChunkItem> chunks;
   auto unitChunkItems = getUnitChunkItems(unit);
   if (!unitChunkItems.empty() && !plan.isChain())
@@ -213,10 +210,10 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
   for (auto &[term, item] : unitChunkItems) {
     if (failed(verifyUnitChunkItem(unit, plan, term, item)))
       return failure();
-    assert((!isRelayoutTerm(term) ||
+    assert((!isRelayout(plan.terms[term].term) ||
             llvm::none_of(plan.nodes[plan.terms[term].nodes[1]].readers,
                           [&](const std::pair<unsigned, unsigned> &reader) {
-                            return isRelayoutTerm(reader.first);
+                            return isRelayout(plan.terms[reader.first].term);
                           })) &&
            "each relayout is its own edge, which takes its chunk");
     chunks.emplace(term, std::move(item));
@@ -274,7 +271,7 @@ LogicalResult lowerPlan(DistributedKernelOp unit, int64_t ordinal,
   auto declareForReader = [&](unsigned node) {
     const PlacedPlan::Node &placedNode = plan.nodes[node];
     assert(!placedNode.readers.empty() &&
-           !isRelayoutTerm(placedNode.readers.front().first) &&
+           !isRelayout(plan.terms[placedNode.readers.front().first].term) &&
            "a kernel reads an edge's result first");
     auto [reader, position] = placedNode.readers.front();
     const TermSlots &slots = slotsOf(reader);
