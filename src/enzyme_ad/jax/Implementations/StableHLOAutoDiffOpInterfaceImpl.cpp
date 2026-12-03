@@ -2345,11 +2345,11 @@ public:
           ValueRange{safeVal, valZeroCnt}, ValueRange{safeInit, initZeroCnt},
           op.getDimensions());
       {
-        Block *rblk = new Block();
-        red.getBody().push_back(rblk);
         auto valScalarTy = RankedTensorType::get({}, inTy.getElementType());
-        rblk->addArguments({valScalarTy, cntInitTy, valScalarTy, cntInitTy},
-                           {loc, loc, loc, loc});
+        Block *rblk = builder.createBlock(
+            &red.getBody(), {},
+            {valScalarTy, cntInitTy, valScalarTy, cntInitTy},
+            {loc, loc, loc, loc});
         OpBuilder::InsertionGuard guard(builder);
         builder.setInsertionPointToEnd(rblk);
         Value prodStep = stablehlo::MulOp::create(
