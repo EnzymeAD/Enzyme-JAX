@@ -1,6 +1,6 @@
 // A kind's local tile in blocked form, split along its own dimensions into
 // runs and blocks, and the exchange of strips between neighbouring blocks
-// (Stencil.cpp).
+// (Stencil.cpp, Rotate.cpp).
 
 #ifndef ENZYME_AD_JAX_DIALECT_DISTRIBUTED_GRAMMARKINDS_BLOCKEDTILE_H
 #define ENZYME_AD_JAX_DIALECT_DISTRIBUTED_GRAMMARKINDS_BLOCKEDTILE_H
@@ -29,26 +29,46 @@ struct BlockedDimension {
   int64_t blocks = 1;
 };
 
-// The first `ownRank` dimensions of `tensor`, the own ones, as blocked
-// dimensions.
+// The `ownRank` dimensions of `tensor` from `firstOwnDimension` on, the own
+// ones, as blocked dimensions.
 SmallVector<BlockedDimension>
-getBlockedDimensions(const TensorAssignment &tensor, int64_t ownRank);
+getBlockedDimensions(const TensorAssignment &tensor, int64_t ownRank,
+                     int64_t firstOwnDimension = 0);
 
-// Whether no local digit of `dimension` sits between two held ones, so that
-// its held digits number consecutive blocks.
+// Whether no local digit of `tensor`'s `dimension` sits between two held
+// ones, so that its held digits number consecutive blocks.
 bool holdsConsecutiveBlocks(const TensorAssignment &tensor, int64_t dimension);
 
 // What a strip past the tensor's ends holds.
 enum class Boundary {
   // Zeros.
   Zero,
+  // The tensor's other end: the dimension is cyclic.
+  Periodic,
 };
 
-// One device's tile of `tensor`, whose first `ownRank` dimensions are the
-// kind's own and the rest batch, in the blocked form
-// [batch, blocks_0, ..., blocks_d-1, run_0, ..., run_d-1]: the local batch
-// digits (a leading axis only when the tensor has batch dimensions), then each
-// own dimension's local block digits, then each own dimension's run digits.
+// Which neighbour of a block a strip comes from.
+enum class Side { Before, After };
+
+// Where the blocked form puts the batch dimensions' local digits.
+enum class BatchPlacement {
+  // As one leading axis, so that batch and blocks are adjacent (the stencil's
+  // convolutions read them as one batch dimension).
+  Leading,
+  // Where they are: those of the batch dimensions before the own ones as one
+  // leading axis and those after as one trailing axis, so that a tile in
+  // natural order whose own dimensions' block digits are all held is already
+  // in blocked form, with no transpose.
+  InPlace,
+};
+
+// One device's tile of `tensor`, whose `ownRank` dimensions from
+// `firstOwnDimension` on are the kind's own and the rest batch, in the
+// blocked form [blocks_0, ..., blocks_d-1, run_0, ..., run_d-1] with batch
+// axes around it (BatchPlacement): each own dimension's local block digits,
+// then each own dimension's run digits. A batch axis is present only where
+// the tensor has batch dimensions to put there. The methods number the own
+// dimensions from 0.
 //
 // Along an own dimension, each local block's neighbour strips are the
 // elements of the blocks before and after it nearest to it: the last elements
@@ -60,21 +80,23 @@ enum class Boundary {
 // (buildShiftPermute) moves each side's strips. At the group's two ends the
 // neighbour is a local block further along, so the device at either end moves
 // what it received one local block along, the boundary entering at the
-// tensor's ends.
+// tensor's ends. With a periodic boundary and a single local block, the
+// cyclic shift alone is right, so the end devices move nothing.
 class BlockedTile {
 public:
   BlockedTile(LoweringContext &context, const TermAssignment &assignment,
-              const TensorAssignment &tensor, int64_t ownRank);
+              const TensorAssignment &tensor, int64_t ownRank,
+              BatchPlacement placement = BatchPlacement::Leading,
+              int64_t firstOwnDimension = 0);
 
   ArrayRef<BlockedDimension> getDimensions() const { return dimensions; }
-  // The number of batch axes leading the blocked form: 1 when the tensor has
-  // batch dimensions, else 0.
-  int64_t getBatchAxes() const { return batchAxes; }
+  // The number of batch axes leading the blocked form, 0 or 1.
+  int64_t getBatchAxes() const { return leadingBatchAxes; }
   int64_t getBlockAxis(int64_t dimension) const {
-    return batchAxes + dimension;
+    return leadingBatchAxes + dimension;
   }
   int64_t getRunAxis(int64_t dimension) const {
-    return batchAxes + ownRank + dimension;
+    return leadingBatchAxes + ownRank + dimension;
   }
   // The number of batch elements a device holds: the product of its local
   // batch digits.
@@ -99,6 +121,16 @@ public:
   std::pair<Value, Value> neighbourStrips(Value blocked, int64_t dimension,
                                           int64_t width, Boundary boundary);
 
+  // One side of neighbourStrips, for any `dimension` whose held digits (if
+  // any) holdsConsecutiveBlocks. With none held, every neighbour is one of
+  // the device's own blocks, the boundary entering at the tensor's ends.
+  Value neighbourStrip(Value blocked, int64_t dimension, Side side,
+                       int64_t width, Boundary boundary);
+
+  // `width` elements of `blocked`'s run along `dimension` from `start`.
+  Value sliceRun(Value blocked, int64_t dimension, int64_t start,
+                 int64_t width);
+
 private:
   // The mesh digits holding `dimension`'s block digits, major first, and this
   // device's position among them.
@@ -108,14 +140,24 @@ private:
     int64_t size = 1;
   };
 
-  bool isBlockDigit(DigitPlace place) const {
-    return place.digit < dimensions[place.dimension].blockDigits;
+  // The tensor dimension of own dimension `dimension`.
+  int64_t getTensorDimension(int64_t dimension) const {
+    return firstOwnDimension + dimension;
   }
+  // Whether `place`, a digit of an own dimension, is one of its block digits.
+  bool isBlockDigit(DigitPlace place) const {
+    return place.digit <
+           dimensions[place.dimension - firstOwnDimension].blockDigits;
+  }
+  // The product of the local digits of `tensor`'s dimensions [begin, end).
+  int64_t getLocalExtent(int64_t begin, int64_t end) const;
   SmallVector<int64_t> getBlockedPermutation() const;
   SmallVector<int64_t> getBlockedShape() const;
   Value buildBlockNumbers(int64_t dimension);
 
-  HoldingGroup getHoldingGroup(int64_t dimension);
+  // With `withPosition` false, the position is left null and no op is
+  // emitted.
+  HoldingGroup getHoldingGroup(int64_t dimension, bool withPosition = true);
   // Whether this device is at position `end` of `group`.
   Value isAtPosition(const HoldingGroup &group, int64_t end);
 
@@ -147,7 +189,11 @@ private:
   const TermAssignment &assignment;
   const TensorAssignment &tensor;
   int64_t ownRank;
-  int64_t batchAxes;
+  BatchPlacement placement;
+  int64_t firstOwnDimension;
+  // The number of batch axes before and after the blocks and runs, each 0 or
+  // 1.
+  int64_t leadingBatchAxes, trailingBatchAxes;
   SmallVector<BlockedDimension> dimensions;
   // toBlocked's permutation of the local digits, and the shapes it passed
   // through, for fromBlocked.

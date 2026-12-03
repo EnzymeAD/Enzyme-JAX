@@ -531,10 +531,11 @@ struct GrammarVerifyInput {
   DictionaryAttr params;
   // The element types of each input and output tensor position.
   ArrayRef<Type> inputElementTypes, outputElementTypes;
-  // Whether each tensor also has batch dimensions after the kind's own role
-  // dimensions, each spelled as both-sided axes in the roles (TermOp). A
-  // GrammarTermOp's roles hold only the kind's own dimensions, its batch being
-  // on its tensors.
+  // Whether each tensor also has batch dimensions beside the kind's own role
+  // dimensions, each spelled as both-sided axes in the roles (TermOp). Most
+  // kinds' own dimensions come first and the batch after; a rotate's batch may
+  // also come before its rotated dimension. A GrammarTermOp's roles hold only
+  // the kind's own dimensions, its batch being on its tensors.
   bool hasBatchDimensions;
   // Starts an error on the op that carries the term.
   function_ref<InFlightDiagnostic()> emitError;

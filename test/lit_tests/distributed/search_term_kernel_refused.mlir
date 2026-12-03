@@ -18,3 +18,15 @@ func.func public @main(%x: tensor<8x32xf32> {sdy.sharding = #sdy.sharding<@mesh,
   %0 = distributed.Term "stencil"(%x, %k) roles <([i, j], [k, l])->([i, j]) {i=8, j=32, k=3, l=3}> params {radius = 1, steps = 4} : (tensor<8x32xf32>, tensor<3x3xf32>) -> tensor<8x32xf32>
   return %0 : tensor<8x32xf32>
 }
+
+// -----
+
+// A rotate by 5 moves a strip of min(5, 8 - 5) = 3 rows.
+// REFUSED: remark: events infeasible: kernel at {{.*}} can't be priced: {{.*}}a rotate's base case moves one strip
+// SEARCH: distributed.DistributedFunction
+// SEARCH: distributed.Term "rotate"
+sdy.mesh @mesh = <["a"=2, "b"=2]>
+func.func public @main(%x: tensor<8x32xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a", "b"}, {}]>}) -> (tensor<8x32xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"a", "b"}, {}]>}) {
+  %0 = distributed.Term "rotate"(%x) roles <([i, j])->([i, j]) {i=8, j=32}> params {amount = 5, dimension = 0} : (tensor<8x32xf32>) -> tensor<8x32xf32>
+  return %0 : tensor<8x32xf32>
+}

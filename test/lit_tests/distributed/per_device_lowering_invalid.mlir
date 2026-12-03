@@ -1277,3 +1277,36 @@ module @negative_shift_beside_other_op {
     return %y : tensor<4xf32>
   }
 }
+
+// -----
+
+// A rotate whose strip, 5 elements, is wider than a block's run of 4: its
+// base case doesn't admit the assignment, and the error says why.
+module @negative_rotate_wider_than_run {
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
+  %mesh:2 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>
+  %f0 = axis.factor %mesh#0 : !distributed.physical_comm_axis<2, 2> <2, 1>
+  %f1 = axis.factor %mesh#1 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %l1 = distributed.DeviceLocalAxis 2 : <2>
+  %f6 = axis.factor %l1 : !distributed.device_local_axis<2> <2, 1>
+  %l2 = distributed.DeviceLocalAxis 4 : <4>
+  %f2 = axis.factor %l2 : !distributed.device_local_axis<4> <4, 1>
+  %l3 = distributed.DeviceLocalAxis 8 : <8>
+  %f3 = axis.factor %l3 : !distributed.device_local_axis<8> <8, 1>
+  %rows = axis.product (%f6 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %f0 : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>, %f1 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %f2 : !axis.axis_factor<!distributed.device_local_axis<4>, 4, 1>)
+  %columns = axis.product (%f3 : !axis.axis_factor<!distributed.device_local_axis<8>, 8, 1>)
+  "distributed.DistributedFunction"(%rows, %columns) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, function_type = (tensor<32x8xf32>) -> tensor<32x8xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+  ^bb0(%u: tensor<32x8xf32>):
+    %x = distributed.CastGlobalToLocal %u axes (%rows : !axis.factor_group<32>, %columns : !axis.factor_group<8>) : tensor<32x8xf32> -> tensor<1x1xf32>
+    %r = distributed.DistributedKernel (%x : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+      -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+      axes (%rows : !axis.factor_group<32>, %columns : !axis.factor_group<8>) {
+    ^bb0(%data: tensor<32x8xf32>):
+      // expected-error@below {{a rotate's base case moves one strip of min(amount, N - amount) elements between neighbouring blocks: its output is laid out as its input, and where a mesh digit holds the rotated dimension, no local digit sits between two held ones and the strip fits in a block's run}}
+      %t = distributed.Term "rotate"(%data) roles <([i, j])->([i, j]) {i=32, j=8}> params {amount = 5, dimension = 0} {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : (tensor<32x8xf32>) -> tensor<32x8xf32>
+      distributed.DistributedYield (%t : tensor<32x8xf32>)
+    }
+    %y = distributed.CastLocalToGlobal %r axes (%rows : !axis.factor_group<32>, %columns : !axis.factor_group<8>) : tensor<1x1xf32> -> tensor<32x8xf32>
+    distributed.DistributedYield (%y : tensor<32x8xf32>)
+  }) : (!axis.factor_group<32>, !axis.factor_group<8>) -> ()
+}
