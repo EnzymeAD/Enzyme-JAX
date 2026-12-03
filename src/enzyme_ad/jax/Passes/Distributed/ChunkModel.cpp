@@ -320,7 +320,8 @@ ChunkedRollout estimateChunks(const EventList &events,
   {
     QueryFreeTimer timer(cpu.stalls, cpu);
     times = frozenTimes(simulated, events.events.size());
-    result.stalls = findStalls(events, times, machine);
+    result.stalls = findStalls(events, times, machine, /*carriedOnly=*/true,
+                               options.runs.holdEdges);
     result.screen =
         screenSignificant(events, result.stalls, simulated.time,
                           options.stallCoverage, prices, machine, options);
@@ -437,8 +438,10 @@ CreditedRollout creditedRollout(const EventList &events,
     QueryFreeTimer timer(cpu.credit, cpu);
     times = frozenTimes(simulated, events.events.size());
     result.credits =
-        stallCredits(events, times, findStalls(events, times, machine), prices,
-                     machine, options.runs, options.sections);
+        stallCredits(events, times,
+                     findStalls(events, times, machine, /*carriedOnly=*/true,
+                                options.runs.holdEdges),
+                     prices, machine, options.runs, options.sections);
     if (!result.credits.credits.empty()) {
       // Each credit lets its chain's reader start ahead of the chain by the
       // credit. The chain keeps its whole time on its links, as a run's
@@ -575,7 +578,8 @@ FailureOr<JudgedRuns> judge(const EventList &events,
     if (lastRound && !options.largestStall)
       break;
     FrozenTimes times = collapseTimes(expanded, *record, eventCount);
-    SmallVector<Stall> stalls = findStalls(events, times, machine);
+    SmallVector<Stall> stalls = findStalls(
+        events, times, machine, /*carriedOnly=*/true, options.runs.holdEdges);
     if (options.largestStall) {
       judged.largestStall = 0;
       for (const Stall &stall : stalls)

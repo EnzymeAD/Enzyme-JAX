@@ -15,11 +15,11 @@
 // The info log reports chunking's queries, the stalls found insignificant,
 // the runs left out as unwritable, the chunk-price study, the stalls the
 // estimates served by where their collective sits, and the answer's stalls
-// before and after its runs. Its CPU comes in six parts, with the
-// logging-only survey apart.
+// before and after its runs, each with their waits on resources. Its CPU
+// comes in six parts, with the logging-only survey apart.
 // INFO: "chunks":{"cache_hits":{{[0-9]+}},"insignificant_stalls":{{[0-9]+}},"prices":{"cached_modules":{{[0-9]+}},"legal_counts":{{{.*}}},"memory_passes":{{{.*}}},"negative_widths":{{[0-9]+}},"pairs":{{[0-9]+}},"refused_at_count":{{[0-9]+}},"widths":[{{.*}}]},"queries":{{[0-9]+}},"unit_layouts":{{[0-9]+}},"units":
-// INFO-SAME: {"inside_unit":{"counts":{{{[^}]*}}},"gain":{{[0-9.e+-]+}},"recoverable":{{[0-9.e+-]+}},"stalls":{{[0-9]+}}},"outside":{"counts":{{{[^}]*}}},"gain":{{[0-9.e+-]+}},"recoverable":{{[0-9.e+-]+}},"stalls":{{[0-9]+}}},"sparse_end":{"all_recoverable":{{[0-9.e+-]+}},"all_stalls":{{[0-9]+}},"counts":{{{[^}]*}}},"gain":{{[0-9.e+-]+}},"recoverable":{{[0-9.e+-]+}},"stalls":{{[0-9]+}}}},"unwritable_runs":{{[0-9]+}},"winner":
-// INFO-SAME: {"judged":{{[0-9.e+-]+}},"largest_stall_after":{{[0-9.e+-]+}},"largest_stall_before":{{[0-9.e+-]+}},"plain_best_t_sim":{{[0-9.e+-]+}},"plain_best_won":{{true|false}},"runs":{{[0-9]+}},"served_stall_seconds":{{[0-9.e+-]+}},"stall_seconds":{{[0-9.e+-]+}},"t_sim":{{[0-9.e+-]+}}}}
+// INFO-SAME: {"inside_unit":{"counts":{{{[^}]*}}},"gain":{{[0-9.e+-]+}},"recoverable":{{[0-9.e+-]+}},"stalls":{{[0-9]+}}},"outside":{"counts":{{{[^}]*}}},"gain":{{[0-9.e+-]+}},"recoverable":{{[0-9.e+-]+}},"stalls":{{[0-9]+}}},"sparse_end":{"all_recoverable":{{[0-9.e+-]+}},"all_stalls":{{[0-9]+}},"counts":{{{[^}]*}}},"gain":{{[0-9.e+-]+}},"recoverable":{{[0-9.e+-]+}},"stalls":{{[0-9]+}}},"wait_on_resources":{"by_kind":{{{.*}}},"hold_walks_capped":{{[0-9]+}}}},"unwritable_runs":{{[0-9]+}},"winner":
+// INFO-SAME: {"judged":{{[0-9.e+-]+}},"largest_stall_after":{{[0-9.e+-]+}},"largest_stall_before":{{[0-9.e+-]+}},"plain_best_t_sim":{{[0-9.e+-]+}},"plain_best_won":{{true|false}},"runs":{{[0-9]+}},"served_stall_seconds":{{[0-9.e+-]+}},"stall_seconds":{{[0-9.e+-]+}},"t_sim":{{[0-9.e+-]+}},"wait_on_resources":{"by_kind":{{{.*}}},"hold_walks_capped":{{[0-9]+}}}}}
 // INFO: "cpu_seconds":{{{.*}}"chunks":{"carries":{{[0-9.e+-]+}},"choice":{{[0-9.e+-]+}},"credit":{{[0-9.e+-]+}},"judge":{{[0-9.e+-]+}},"logging":{{[0-9.e+-]+}},"model":{{[0-9.e+-]+}},"queries":{{[0-9.e+-]+}},"stalls":{{[0-9.e+-]+}},"total":{{[0-9.e+-]+}}}
 
 // Under chunks=off the info log has no chunk entries.

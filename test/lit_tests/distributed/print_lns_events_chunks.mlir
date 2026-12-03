@@ -20,7 +20,7 @@
 // CHECK-NEXT: event 1: carries [0@1x64]{{$}}
 // CHECK-NEXT: event 2: carries [0@1x64]{{$}}
 // CHECK-NEXT: event 3: carries [0@1x64]{{$}}
-// CHECK-NEXT: stall 3 on 2: E [[E:[0-9.e+]+]] alone [[E]] recoverable [[E]] served{{$}}
+// CHECK-NEXT: stall 3 on 2: E [[E:[0-9.e+]+]] dependencies [[E]] recoverable [[E]] served{{$}}
 // CHECK-NEXT: candidate at 3: producer 0@1x64 k 2 budget {{[0-9.e+]+}} items [1 2] g {{-?[0-9.e+]+}}{{$}}
 // CHECK: candidate at 3: two-sided 0@1x64 k 8 budget {{[0-9.e+]+}} items [1 2 3] g {{-?[0-9.e+]+}}{{$}}
 // CHECK: at 3: {{run 0 kept|no run}}{{$}}
@@ -50,7 +50,7 @@ func.func @main(%a: tensor<64x512xf32>, %b: tensor<64xf32>) -> tensor<64xf32> {
 // run's says which.
 // CHECK-LABEL: remark: chunks{{$}}
 // CHECK-NEXT: event 0: carries [1@1>s1.d2x8 2@1>s1.d3x2]{{$}}
-// CHECK: stall 3 on 2: E {{[0-9.e+]+}} alone {{[0-9.e+]+}} recoverable {{[0-9.e+]+}} served{{$}}
+// CHECK: stall 3 on 2: E {{[0-9.e+]+}} dependencies {{[0-9.e+]+}} recoverable {{[0-9.e+]+}} served{{$}}
 // CHECK: candidate at 3: two-sided s1.d2x8 k 2 budget {{[0-9.e+]+}} items [0 1 2 3 4] g {{-?[0-9.e+]+}}{{$}}
 // CHECK: run 0 s1.d2x8: [0:{{[248]}}(1@1>s1.d2x8) 1:{{[248]}} 2:{{[248]}}{{.*}}] {{kept|dropped|not kept}}{{$}}
 // CHECK: T_sim {{[0-9.e+]+}} T_est {{[0-9.e+]+}}{{$}}
@@ -71,7 +71,7 @@ func.func @main(%a: tensor<64xcomplex<f32>>) -> tensor<64xcomplex<f32>> {
 // consumer walks stop at the multiply although @tail carries the digit.
 // CHECK-LABEL: remark: chunks{{$}}
 // CHECK: event 4: carries [0@1x64 1@1x256]{{$}}
-// CHECK: stall 3 on 2: E {{[0-9.e+]+}} alone {{[0-9.e+]+}} recoverable {{[0-9.e+]+}} served{{$}}
+// CHECK: stall 3 on 2: E {{[0-9.e+]+}} dependencies {{[0-9.e+]+}} recoverable {{[0-9.e+]+}} served{{$}}
 // CHECK-NOT: items [{{[0-9 ]*}}4]
 // CHECK: candidate at 3: two-sided 0@1x64 k 2 budget {{[0-9.e+]+}} items [1 2 3] g {{-?[0-9.e+]+}}{{$}}
 // CHECK-NEXT: candidate at 3: consumer 0@1x64 k 2 budget {{[0-9.e+]+}} items [2 3] g {{-?[0-9.e+]+}}{{$}}

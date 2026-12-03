@@ -266,10 +266,30 @@ winnerUnitToJson(const KernelPart &part, const CostCache::UnitEntry &unit) {
   return entry;
 }
 
+// `waits` as Main/info.json lists them: under by_kind, the stalls and the
+// sum of their waits per holder kind seen, keyed by describeHolderKind's
+// name in snake case; then hold_walks_capped.
+llvm::json::Object resourceWaitsToJson(const ResourceWaits &waits) {
+  llvm::json::Object byKind;
+  for (auto [kind, bucket] : waits.byKind) {
+    std::string key;
+    for (char letter : describeHolderKind(kind))
+      if (letter != ',')
+        key += letter == ' ' ? '_' : letter;
+    byKind[key] =
+        llvm::json::Object{{"stalls", static_cast<int64_t>(bucket.stalls)},
+                           {"seconds", bucket.seconds}};
+  }
+  return llvm::json::Object{
+      {"by_kind", std::move(byKind)},
+      {"hold_walks_capped", static_cast<int64_t>(waits.holdWalksCapped)}};
+}
+
 // The stalls served in the search's estimates as Main/info.json's
 // `lns.chunks.units` lists them: per bucket, the stalls, the sum of their E',
-// the sum of the chosen candidates' g, and the chosen chunk counts. Times
-// here and in chunkWinnerToJson are the rollout's nanoseconds.
+// the sum of the chosen candidates' g, and the chosen chunk counts; then
+// all the buckets' waits on resources. Times here and in chunkWinnerToJson
+// are the rollout's nanoseconds.
 llvm::json::Object servedStallsToJson(const ServedStalls &served) {
   auto bucketToJson = [](const ServedStalls::Bucket &bucket) {
     llvm::json::Object counts;
@@ -283,9 +303,11 @@ llvm::json::Object servedStallsToJson(const ServedStalls &served) {
   llvm::json::Object sparseEnd = bucketToJson(served.sparseEnd);
   sparseEnd["all_stalls"] = static_cast<int64_t>(served.sparseEndStalls);
   sparseEnd["all_recoverable"] = served.sparseEndRecoverable;
-  return llvm::json::Object{{"sparse_end", std::move(sparseEnd)},
-                            {"inside_unit", bucketToJson(served.insideUnit)},
-                            {"outside", bucketToJson(served.outside)}};
+  return llvm::json::Object{
+      {"sparse_end", std::move(sparseEnd)},
+      {"inside_unit", bucketToJson(served.insideUnit)},
+      {"outside", bucketToJson(served.outside)},
+      {"wait_on_resources", resourceWaitsToJson(served.waitOnResources)}};
 }
 
 // The judged answer as Main/info.json's `lns.chunks.winner` lists it, to show
@@ -297,13 +319,16 @@ llvm::json::Object servedStallsToJson(const ServedStalls &served) {
 //   collective a run holds, the sum of their E, and the largest E;
 // - the largest stall after, at the judged runs' best round (JudgedRuns::
 //   largestStall), or the largest before when no round won;
+// - the plain rollout's stalls' waits on resources;
 // - the finalist best by simulated time, and whether it is the answer.
 llvm::json::Object chunkWinnerToJson(const SearchCore::JudgedAnswer &judged,
                                      unsigned writtenRuns) {
   assert(judged.plainBest && "finalists are judged only when one is feasible");
   const JudgedRuns &runs = judged.finalist.judged;
   double served = 0, stalled = 0, largest = 0;
+  ResourceWaits waits;
   for (const Stall &stall : judged.finalist.stalls) {
+    waits.add(stall);
     stalled += stall.seconds;
     largest = std::max(largest, stall.seconds);
     if (llvm::any_of(runs.runs, [&](const ChunkRun &run) {
@@ -319,6 +344,7 @@ llvm::json::Object chunkWinnerToJson(const SearchCore::JudgedAnswer &judged,
       {"stall_seconds", stalled},
       {"largest_stall_before", largest},
       {"largest_stall_after", runs.largestStall.value_or(largest)},
+      {"wait_on_resources", resourceWaitsToJson(waits)},
       {"plain_best_t_sim", judged.plainBest->record.plainTime},
       {"plain_best_won", judged.plainBest->uid == judged.scored.uid}};
 }

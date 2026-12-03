@@ -1,5 +1,6 @@
 // RUN: not enzymexlamlir-opt %s --distributed-test-chunk-runs=max-chunks=1 2>&1 | FileCheck %s --check-prefix=MAX
 // RUN: not enzymexlamlir-opt %s --distributed-test-chunk-runs=run-reach=0 2>&1 | FileCheck %s --check-prefix=REACH
+// RUN: not enzymexlamlir-opt %s --distributed-test-chunk-runs=hold-edges=0 2>&1 | FileCheck %s --check-prefix=HOLD
 // RUN: not enzymexlamlir-opt %s --distributed-test-chunk-runs=moments-per-activity=1 2>&1 | FileCheck %s --check-prefix=GUARD
 // RUN: not enzymexlamlir-opt %s --distributed-test-chunk-runs="screen=true stall-coverage=1" 2>&1 | FileCheck %s --check-prefix=COVERAGE
 // RUN: not enzymexlamlir-opt %s --distributed-test-chunk-runs=judge=true 2>&1 | FileCheck %s --check-prefix=JUDGE
@@ -9,6 +10,7 @@
 
 // MAX: error: max-chunks must be at least 2, got 1
 // REACH: error: run-reach must be at least 1
+// HOLD: error: hold-edges must be at least 1
 // COVERAGE: error: stall-coverage must be in [0, 1), got 1
 // JUDGE: error: judge needs model
 // GUARD: error: rollout failed: the simulation is not getting anywhere: 1 moments per activity used up

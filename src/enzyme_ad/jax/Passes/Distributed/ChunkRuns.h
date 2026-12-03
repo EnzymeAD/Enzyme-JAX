@@ -66,8 +66,46 @@ struct ExpandedList;
 FrozenTimes collapseTimes(const ExpandedList &expanded,
                           const CostRecord &record, unsigned originalCount);
 
+// The chain a stalled collective queued behind for a link, by what could
+// move it. Reported only; no run is planned from it.
+//
+// A holder takes the first kind that applies in the order AtTimeZero,
+// HeldBySchedule, ReadJoins or ReadApart, LeftToSchedule; else it is Unread.
+enum class HolderKind {
+  // The stalled operator reads the holder's chain, as a co-stall that can
+  // join a run (coStallCanJoin).
+  ReadJoins,
+  // The stalled operator reads the holder's chain, which can't join a run
+  // there.
+  ReadApart,
+  // No other kind applies: a chain the stalled operator doesn't read, with
+  // too little slack for the schedule to hold it.
+  Unread,
+  // The chain's head has neither a supplier nor an issue point: it is
+  // released when the program starts.
+  AtTimeZero,
+  // The chain's head has an issue point: a schedule held it.
+  HeldBySchedule,
+  // The chain's first kernel reader starts at least the schedule's hold
+  // margin of the chain's own time after the chain finishes, or nothing reads
+  // it: it had the slack at which R3 starts a hold (ScheduleOptions::
+  // holdMargin), so the schedule's order is what would free its link.
+  LeftToSchedule,
+};
+
+// "read, joins", "read, apart", "unread", "at time zero", "held by schedule"
+// or "left to schedule", as the debug passes print it.
+llvm::StringRef describeHolderKind(HolderKind kind);
+
 // An operator that waited on a collective after the operator before it
 // finished at t0.
+//
+// Its wait has two parts:
+// - the wait on dependencies, while the collective's own chain is under way;
+// - the wait on resources, while that chain was queued for a link behind
+//   another collective, the holder.
+// The two sum to at most W = finish(input) - max(t0, finish(y)), with y the
+// operator's latest input outside both the input's chain and the holder's.
 struct Stall {
   // The kernel event that waited.
   unsigned op;
@@ -79,10 +117,11 @@ struct Stall {
   std::optional<unsigned> coStall;
   // E: the operator's start less t0, the whole wait however it arose.
   double seconds;
-  // E_e: what hiding `input` alone can recover, since the operator still
-  // waits for the co-stall whole: finish(input) - max(t0, finish(coStall)),
-  // at most the chain's own time (each step's aloneSeconds).
-  double alone;
+  // E_e, the wait on dependencies: what hiding `input` alone can recover,
+  // since the operator still waits for the co-stall whole:
+  // finish(input) - max(t0, finish(coStall)), at most the chain's own time
+  // (each step's aloneSeconds).
+  double waitOnDependencies;
   // E', what a run at the stall can recover: E when the co-stall can join a
   // run (its chain carries a digit continuing into the operator's), else E_e.
   // Only E_e is capped at the chain's own time, so a fan-in E' still counts
@@ -91,15 +130,39 @@ struct Stall {
   // Whether `input`, or a co-stall that can join a run, is on the
   // simulation's critical path.
   bool critical;
+
+  // The chain the wait on resources comes down to (findStalls' hold walk).
+  struct Holder {
+    // The communication event the walk stopped at.
+    unsigned event;
+    HolderKind kind;
+    // The hold edges walked, and whether the walk reached its limit while
+    // the holder's chain still waited for a link.
+    unsigned holdEdges;
+    bool walkCapped;
+  };
+  // None when no step of the input's chain waited for a link.
+  std::optional<Holder> holder;
+  // W less the chain's own time, at least 0, when there is a holder; else 0.
+  double waitOnResources = 0;
+};
+
+struct ChunkRunOptions {
+  // The most chunks any event is emitted in.
+  unsigned maxChunks = 8;
+  // The most kernel items a candidate takes on one side of its collective.
+  unsigned runReach = 8;
+  // The most hold edges findStalls walks to a stall's holder. Untuned.
+  unsigned holdEdges = 4;
 };
 
 // The stalls of `events` as `times` ran them, in event order. The threshold is
 // the machine's launch latency. An operator counts when it waited at least
 // the threshold and its last input
 // - is a collective whose every step carries a digit, and
-// - alone recovers at least the threshold, or has a co-stall whose chain
-//   carries a digit continuing into a digit of the operator that the input's
-//   chain continues into too (CarriedDigit's names).
+// - has a wait on dependencies of at least the threshold, or a co-stall
+//   whose chain carries a digit continuing into a digit of the operator that
+//   the input's chain continues into too (CarriedDigit's names).
 // An input finishing within the threshold of t0 is not a co-stall, so it
 // changes nothing. Without `carriedOnly`, the input's chain need carry no
 // digit, which only a survey of stalls no run can serve wants.
@@ -107,10 +170,24 @@ struct Stall {
 // A chain a schedule held (an issue point on its first step) had slack, so it
 // is never a co-stall, and under `carriedOnly` an operator whose last input is
 // held has no stall. Without `carriedOnly` the survey still sees held inputs.
-llvm::SmallVector<Stall> findStalls(const EventList &events,
-                                    const FrozenTimes &times,
-                                    const Machine &machine,
-                                    bool carriedOnly = true);
+//
+// The holder is found by walking hold edges (FrozenTimes::heldBehind): from
+// the latest step of the input's chain that waited for a link to what it
+// waited behind, then from each holder the same way along its chain up to
+// it, until a chain none of whose steps waited, an edge back into a chain the
+// walk has been through (the input's own included), or `holdEdges` (at
+// least 1) edges.
+llvm::SmallVector<Stall>
+findStalls(const EventList &events, const FrozenTimes &times,
+           const Machine &machine, bool carriedOnly = true,
+           unsigned holdEdges = ChunkRunOptions().holdEdges);
+
+// "resources <wait> behind <holder> (<kind>)", then " hold edges <n>" when
+// the walk took more than one and " capped" when it was capped: a stall's
+// wait on resources as the debug passes print it, for a stall with a holder.
+std::string
+describeWaitOnResources(const Stall &stall,
+                        llvm::function_ref<std::string(unsigned)> eventName);
 
 // Which stalls are served. Every stall must be significant: its E' must
 // exceed `leastCost` of it (leastRunCost), what the cheapest run there could
@@ -177,8 +254,6 @@ public:
   // The bytes of the tile the event writes: what a split or join of it copies.
   virtual double outputBytes(unsigned event) = 0;
 };
-
-struct ChunkRunOptions;
 
 // The least any run at `stall` could cost, which its gain must exceed: L, the
 // stalled chain's latency, which a run's `g` must reach, plus the device
@@ -249,13 +324,6 @@ private:
   llvm::SmallVector<double> output;
   std::set<std::pair<unsigned, CarriedDigit::Key>> asked;
   std::set<std::pair<unsigned, CarriedDigit::Key>> refused;
-};
-
-struct ChunkRunOptions {
-  // The most chunks any event is emitted in.
-  unsigned maxChunks = 8;
-  // The most kernel items a candidate takes on one side of its collective.
-  unsigned runReach = 8;
 };
 
 // Where a candidate takes its work.
@@ -499,7 +567,8 @@ struct StallCredits {
 // `carriedOnly`).
 //
 // Chains. Each stall's input chain is credited at its exposure E_e
-// (Stall::alone), capped after a co-stall even when that co-stall was held.
+// (Stall::waitOnDependencies), capped after a co-stall even when that
+// co-stall was held.
 // A co-stall that can join a run (a chain no schedule held, carrying a digit
 // continuing into the operator's) is credited as a chain of its own, at
 // min(its own time, its finish - t0). A stall whose input was held has none

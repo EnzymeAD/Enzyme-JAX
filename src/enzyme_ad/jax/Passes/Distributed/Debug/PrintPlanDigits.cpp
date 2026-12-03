@@ -1275,9 +1275,11 @@ struct PrintPlanDigitsPass
                << formatCarries(event.carries) << "]";
     for (auto [index, stall] : llvm::enumerate(estimated.stalls)) {
       remark << "\n  stall " << stall.op << " on " << stall.input << ": E "
-             << formatDouble("%.6g", stall.seconds) << " alone "
-             << formatDouble("%.6g", stall.alone) << " recoverable "
-             << formatDouble("%.6g", stall.recoverable);
+             << formatDouble("%.6g", stall.seconds) << " dependencies "
+             << formatDouble("%.6g", stall.waitOnDependencies);
+      if (stall.holder)
+        remark << " " << lns::describeWaitOnResources(stall, eventName);
+      remark << " recoverable " << formatDouble("%.6g", stall.recoverable);
       if (stall.coStall)
         remark << " co-stall " << *stall.coStall;
       remark << " " << lns::describeOutcome(estimated.screen.outcomes[index]);
