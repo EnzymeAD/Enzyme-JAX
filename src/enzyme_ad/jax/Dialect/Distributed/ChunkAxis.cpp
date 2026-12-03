@@ -6,6 +6,7 @@
 #include "mlir/IR/Verifier.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <limits>
 
@@ -85,25 +86,114 @@ SmallVector<PhysicalCommAxisType> getRealAxes(PhysicalMeshOp mesh) {
   return axes;
 }
 
+std::variant<int64_t, std::string> chunkCountOf(ArrayRef<int64_t> extents) {
+  if (extents.empty() ||
+      llvm::any_of(extents, [](int64_t extent) { return extent < 2; }))
+    return std::string(
+        "must be a non-empty array<i64> of extents of at least 2");
+  // Saturation is sticky, so a product past 64 bits ends at the maximum.
+  uint64_t product = 1;
+  for (int64_t extent : extents)
+    product = llvm::SaturatingMultiply(product, (uint64_t)extent);
+  if (product > (uint64_t)std::numeric_limits<int64_t>::max())
+    return std::string("multiply past 64 bits");
+  return (int64_t)product;
+}
+
+std::variant<SmallVector<int64_t>, std::string>
+takeChunkExtents(ArrayRef<int64_t> extents, int64_t count) {
+  assert(count >= 2 && "a chunk count is at least 2");
+  SmallVector<int64_t> taken;
+  int64_t remaining = count;
+  for (int64_t extent : extents) {
+    if (remaining == 1)
+      break;
+    assert(extent >= 2 && "a digit that holds an index has extent above 1");
+    if (remaining % extent == 0) {
+      taken.push_back(extent);
+      remaining /= extent;
+      continue;
+    }
+    if (extent % remaining == 0) {
+      taken.push_back(remaining);
+      remaining = 1;
+      break;
+    }
+    std::string reason;
+    llvm::raw_string_ostream os(reason);
+    os << "a digit of extent " << extent << " doesn't fit ";
+    if (remaining == count)
+      os << count << " chunks";
+    else
+      os << "the " << remaining << " of " << count << " chunks left";
+    return reason;
+  }
+  if (remaining != 1) {
+    std::string reason;
+    llvm::raw_string_ostream(reason)
+        << "the digits give only " << count / remaining << " of " << count
+        << " chunks";
+    return reason;
+  }
+  return taken;
+}
+
+std::variant<SmallVector<ChunkDigit>, std::string>
+chunkDigitsFrom(const TensorAssignment &tensor, DigitPlace place,
+                int64_t count) {
+  assert(!getHoldingMeshDigit(tensor, place) &&
+         getDigitExtent(tensor, place) >= 2 &&
+         "a chunk starts at an unheld digit that holds an index");
+  SmallVector<DigitPlace> following;
+  SmallVector<int64_t> extents;
+  bool reached = false;
+  for (const SmallVector<DigitPlace> &dimension : tensor.localOrder)
+    for (DigitPlace local : dimension) {
+      reached |= local == place;
+      int64_t extent = getDigitExtent(tensor, local);
+      if (!reached || extent < 2)
+        continue;
+      following.push_back(local);
+      extents.push_back(extent);
+    }
+  std::variant<SmallVector<int64_t>, std::string> taken =
+      takeChunkExtents(extents, count);
+  if (auto *reason = std::get_if<std::string>(&taken))
+    return *reason;
+  SmallVector<ChunkDigit> digits;
+  for (auto [extent, local] :
+       llvm::zip_first(std::get<SmallVector<int64_t>>(taken), following))
+    digits.push_back(ChunkDigit{local, extent});
+  return digits;
+}
+
 TermAssignment chunkTermAssignment(const TermAssignment &assignment,
-                                   const TermChunk &chunk, size_t chunkAxis) {
+                                   ArrayRef<TermChunk> members,
+                                   size_t chunkAxis) {
   TermAssignment chunked = assignment;
-  chunked.mesh.digits.push_back(MeshDigit{chunkAxis, 1, chunk.extent});
+  SmallVector<uint64_t> extents = llvm::map_to_vector(
+      members, [](const TermChunk &member) { return (uint64_t)member.extent; });
   auto holdChunk = [&](TensorAssignment &tensor,
-                       std::optional<DigitPlace> place) {
+                       std::optional<DigitPlace> place, int64_t extent) {
     assert((!place || (!getHoldingMeshDigit(tensor, *place) &&
-                       getDigitExtent(tensor, *place) == chunk.extent)) &&
-           "the chunk digit is an unheld digit of the chunk's extent");
+                       getDigitExtent(tensor, *place) == extent)) &&
+           "a chunk digit is an unheld digit of its member's extent");
     tensor.layout.push_back(place);
     if (!place)
       return;
     for (SmallVector<DigitPlace> &dimension : tensor.localOrder)
       llvm::erase(dimension, *place);
   };
-  for (auto [tensor, place] : llvm::zip_equal(chunked.inputs, chunk.inputs))
-    holdChunk(tensor, place);
-  for (auto [tensor, place] : llvm::zip_equal(chunked.outputs, chunk.outputs))
-    holdChunk(tensor, place);
+  for (auto [member, stride] :
+       llvm::zip_equal(members, axis::digitStrides(extents))) {
+    chunked.mesh.digits.push_back(
+        MeshDigit{chunkAxis, (int64_t)stride, member.extent});
+    for (auto [tensor, place] : llvm::zip_equal(chunked.inputs, member.inputs))
+      holdChunk(tensor, place, member.extent);
+    for (auto [tensor, place] :
+         llvm::zip_equal(chunked.outputs, member.outputs))
+      holdChunk(tensor, place, member.extent);
+  }
   return chunked;
 }
 
@@ -111,13 +201,14 @@ namespace {
 
 // Splits the unheld digit at `place` of `tensor` into its major part, of
 // extent `major`, which keeps the place, and the rest, which takes the next
-// place of its dimension and follows it in its local dimension.
-void splitDigit(TensorAssignment &tensor, DigitPlace place, int64_t major) {
+// place of its dimension and follows it in its local dimension. Returns
+// whether the digit was split: not when `major` is its whole extent.
+bool splitDigit(TensorAssignment &tensor, DigitPlace place, int64_t major) {
   int64_t extent = getDigitExtent(tensor, place);
   assert(!getHoldingMeshDigit(tensor, place) && extent % major == 0 &&
          "a chunk count divides its unheld digit");
   if (major == extent)
-    return;
+    return false;
   auto shift = [&](DigitPlace &other) {
     if (other.dimension == place.dimension && other.digit > place.digit)
       ++other.digit;
@@ -134,32 +225,54 @@ void splitDigit(TensorAssignment &tensor, DigitPlace place, int64_t major) {
   for (SmallVector<DigitPlace> &dimension : tensor.localOrder)
     if (auto *found = llvm::find(dimension, place); found != dimension.end()) {
       dimension.insert(found + 1, DigitPlace{place.dimension, place.digit + 1});
-      return;
+      return true;
     }
   llvm_unreachable("an unheld digit is in the local order");
 }
 
 } // namespace
 
-TermChunk splitChunkDigits(TermAssignment &assignment, const TermChunk &chunk,
-                           int64_t count) {
-  for (auto [tensor, place] : llvm::zip_equal(assignment.inputs, chunk.inputs))
-    if (place)
-      splitDigit(tensor, *place, count);
-  for (auto [tensor, place] :
-       llvm::zip_equal(assignment.outputs, chunk.outputs))
-    if (place)
-      splitDigit(tensor, *place, count);
-  TermChunk major = chunk;
-  major.extent = count;
-  return major;
+SmallVector<TermChunk> takeChunkDigits(TermAssignment &assignment,
+                                       ArrayRef<TermChunk> members) {
+  assert(!members.empty() && "a chunk has a member");
+  SmallVector<TermChunk> taken(members);
+  for (bool isOutput : {false, true}) {
+    SmallVector<TensorAssignment> &tensors =
+        isOutput ? assignment.outputs : assignment.inputs;
+    auto placeOf = [&](TermChunk &member,
+                       size_t position) -> std::optional<DigitPlace> & {
+      return (isOutput ? member.outputs : member.inputs)[position];
+    };
+    for (auto [position, tensor] : llvm::enumerate(tensors)) {
+      assert(llvm::all_of(llvm::drop_end(taken),
+                          [&](TermChunk &member) {
+                            std::optional<DigitPlace> place =
+                                placeOf(member, position);
+                            return !place || getDigitExtent(tensor, *place) ==
+                                                 member.extent;
+                          }) &&
+             "only a chunk's last member takes part of its digit");
+      std::optional<DigitPlace> split = placeOf(taken.back(), position);
+      if (!split || !splitDigit(tensor, *split, taken.back().extent))
+        continue;
+      // The split moves the digits minor to it in its dimension one place on.
+      for (TermChunk &member : llvm::drop_end(taken))
+        if (std::optional<DigitPlace> &place = placeOf(member, position);
+            place && place->dimension == split->dimension &&
+            place->digit > split->digit)
+          ++place->digit;
+    }
+  }
+  return taken;
 }
 
 TermAssignment chunkTermAssignmentAt(TermAssignment assignment,
                                      const TermChunk &chunk, int64_t count,
                                      size_t chunkAxis) {
-  TermChunk major = splitChunkDigits(assignment, chunk, count);
-  return chunkTermAssignment(assignment, major, chunkAxis);
+  TermChunk major = chunk;
+  major.extent = count;
+  SmallVector<TermChunk> taken = takeChunkDigits(assignment, major);
+  return chunkTermAssignment(assignment, taken, chunkAxis);
 }
 
 Value buildChunkPartitionId(OpBuilder &builder, Location loc, Value partitionId,

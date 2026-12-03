@@ -462,27 +462,46 @@ FailureOr<KernelReading> meshFromKernel(DistributedKernelOp kernel,
   return KernelReading{kernel, std::move(slots), std::move(*mesh)};
 }
 
-KernelReading readingOnChunkAxis(const KernelReading &reading, size_t slot,
-                                 size_t factor, PhysicalMeshOp chunkMesh) {
+KernelReading readingOnChunkAxis(const KernelReading &reading,
+                                 ArrayRef<KernelSlotFactor> factors,
+                                 PhysicalMeshOp chunkMesh) {
   std::optional<size_t> chunkAxis = getChunkAxis(chunkMesh);
   assert(chunkAxis && "the chunk is held on a mesh copy with a chunk axis");
-  SmallVector<SlotFactors> slots = reading.slots;
-  SlotFactor &chunked = slots[slot][factor];
   int64_t count = getPhysicalAxes(chunkMesh)[*chunkAxis].getExtent();
-  assert(chunked.kind == Kind::DeviceLocal && chunked.extent % count == 0 &&
-         "the chunk count divides a device-local factor");
-  int64_t rest = chunked.extent / count;
-  chunked = SlotFactor{Kind::Physical, count, reading.mesh.mesh.symbol,
-                       *chunkAxis, /*stride=*/1};
-  if (rest > 1)
-    slots[slot].insert(slots[slot].begin() + factor + 1,
-                       SlotFactor{Kind::DeviceLocal, rest});
+  SmallVector<int64_t> extents;
+  for (KernelSlotFactor factor : factors) {
+    const SlotFactor &chunked = reading.slots[factor.slot][factor.factor];
+    assert(chunked.kind == Kind::DeviceLocal &&
+           "a chunk holds device-local factors");
+    extents.push_back(chunked.extent);
+  }
+  std::variant<SmallVector<int64_t>, std::string> taken =
+      takeChunkExtents(extents, count);
+  assert(std::holds_alternative<SmallVector<int64_t>>(taken) &&
+         std::get<SmallVector<int64_t>>(taken).size() == factors.size() &&
+         "the factors reach the chunk count, each whole but the last");
+  ArrayRef<int64_t> takenExtents = std::get<SmallVector<int64_t>>(taken);
+
+  SmallVector<SlotFactors> slots = reading.slots;
+  SmallVector<uint64_t> strides = axis::digitStrides(llvm::map_to_vector(
+      takenExtents, [](int64_t extent) { return (uint64_t)extent; }));
+  for (auto [factor, extent, stride] :
+       llvm::zip_equal(factors, takenExtents, strides))
+    slots[factor.slot][factor.factor] =
+        SlotFactor{Kind::Physical, extent, reading.mesh.mesh.symbol, *chunkAxis,
+                   (int64_t)stride};
+  // Inserted once every member is replaced, so that the members' indices
+  // still name them.
+  const KernelSlotFactor &last = factors.back();
+  if (int64_t rest = extents.back() / takenExtents.back(); rest > 1)
+    slots[last.slot].insert(slots[last.slot].begin() + last.factor + 1,
+                            SlotFactor{Kind::DeviceLocal, rest});
   SmallVector<SlotFactor> physical;
   appendPhysical(slots, physical);
   FailureOr<MeshBasis> mesh = buildMeshBasis(
       reading.kernel, chunkMesh, reading.mesh.mesh.symbol, physical);
   assert(succeeded(mesh) &&
-         "the chunk axis holds one factor, which covers it whole");
+         "the chunk axis's factors cut it into digits, which nest");
   return KernelReading{reading.kernel, std::move(slots), std::move(*mesh)};
 }
 

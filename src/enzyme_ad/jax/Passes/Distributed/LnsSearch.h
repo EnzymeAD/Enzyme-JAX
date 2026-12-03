@@ -142,6 +142,51 @@ enum class MemoryRepair {
 // "pressure" or "off"; nullopt for any other text.
 std::optional<MemoryRepair> parseMemoryRepair(llvm::StringRef text);
 
+// Whether the search ends before its budget once its significant bests stop
+// arriving (earlyStopReached) or its moves stop rolling out plans
+// (idleMovesReached).
+enum class EarlyStopMode {
+  On,
+  // The search runs its whole budget and doesn't evaluate the rules.
+  Off,
+  // The search runs its whole budget, and the trace records where On would
+  // have stopped (ConvergenceTrace::stop).
+  Check,
+};
+
+// "on", "off" or "check"; nullopt for any other text.
+std::optional<EarlyStopMode> parseEarlyStopMode(llvm::StringRef text);
+
+// Which of the early stop's two rules held.
+enum class EarlyStopRule {
+  // earlyStopReached: the significant bests stopped arriving.
+  Stall,
+  // idleMovesReached: the search's moves stopped rolling out plans.
+  IdleMoves,
+};
+
+// "stall" or "idle-moves".
+llvm::StringRef describeEarlyStopRule(EarlyStopRule rule);
+
+// The early stop's rules (earlyStopReached, idleMovesReached). The numeric
+// defaults are untuned.
+struct EarlyStop {
+  EarlyStopMode mode = EarlyStopMode::On;
+  // The least relative fall in time from the last significant best that
+  // makes a new best significant. In [0, 1).
+  double epsilon = 0.005;
+  // The restarts that must begin after the last significant best.
+  unsigned restarts = 2;
+  // The least stall, in rollouts; none for 2 x Settings::patience.
+  std::optional<unsigned> minStall;
+  // The stall must also reach this multiple of the rollouts spent when the
+  // last significant best was found. Finite and non-negative.
+  double factor = 1;
+  // The least moves since the last rollout for idleMovesReached; none for
+  // 2 x Settings::patience.
+  std::optional<unsigned> idleMoves;
+};
+
 // The search's budget and move parameters. The numeric defaults (rollouts,
 // moves, destroyFraction, patience) are untuned.
 struct Settings {
@@ -185,6 +230,16 @@ struct Settings {
   // account's peak is above the target) draws the pressure repair. In [0, 1].
   // Untuned.
   double pressureBandShare = 0;
+  EarlyStop earlyStop;
+
+  // EarlyStop::minStall and idleMoves resolved against patience, in 64 bits
+  // since twice the patience may not fit an unsigned.
+  uint64_t earlyStopMinStall() const {
+    return earlyStop.minStall.value_or(2 * uint64_t(patience));
+  }
+  uint64_t earlyStopIdleMoves() const {
+    return earlyStop.idleMoves.value_or(2 * uint64_t(patience));
+  }
 };
 
 // A plan as evaluated.
@@ -385,24 +440,98 @@ struct ConvergenceTrace {
     // feasible with equal overflow; none otherwise, and for the finishing
     // entry, whose judged time is not comparable with the search's.
     std::optional<double> gain;
+    // Whether the best is significant to the early stop: the start plan, and
+    // each later best whose time falls by at least EarlyStop::epsilon,
+    // relatively, from the last significant best's, or whose feasibility or
+    // overflow differs from it. The finishing entry is never significant.
+    bool significant = false;
     Effort effort;
   };
   // The best plan of one episode: from the start, or a restart, until the
-  // next restart or the end of the budget. Episode i follows restart i.
+  // next restart or the end of the search. Episode i follows restart i.
   struct EpisodeBest {
     Standing standing;
     // The moves and rollouts when the episode ended, and whether a restart
-    // ended it rather than the budget.
+    // ended it rather than the end of the search (the budget or the early
+    // stop).
     unsigned moves = 0;
     unsigned rollouts = 0;
     bool restarted = false;
   };
 
+  // The moves made and restarts begun when the search last rolled out a
+  // plan (idleMovesReached). A restart whose plan was rolled out is counted
+  // in `restarts`.
+  struct LastRollout {
+    unsigned moves = 0;
+    unsigned restarts = 0;
+  };
+
+  // Where one of the early stop's rules first held, under EarlyStopMode::On
+  // or Check: which rule (the stall's when both did), the effort then, the
+  // number of entries `bests` held, the last of which was the best then, and
+  // the search's last rollout then. Under On the search ended there; under
+  // Check the entries after them are what the rest of the budget found.
+  struct StopPoint {
+    EarlyStopRule rule = EarlyStopRule::Stall;
+    Effort effort;
+    size_t bests = 0;
+    LastRollout lastRollout;
+  };
+
   std::vector<BestChange> bests;
   std::vector<EpisodeBest> episodes;
+  std::optional<StopPoint> stop;
 };
 
 llvm::StringRef describeBestSource(ConvergenceTrace::Source source);
+
+// Whether a new best `found`, made best by `source`, is significant to the
+// early stop (ConvergenceTrace::BestChange::significant), against the last
+// significant best in `trace`. A change of feasibility or overflow has no
+// relative gain, so it counts, which keeps the search running longer.
+bool isSignificantBest(const ConvergenceTrace &trace,
+                       const ConvergenceTrace::Standing &found,
+                       ConvergenceTrace::Source source, double epsilon);
+
+// The early stop's rule: whether the search, having spent `rollouts`
+// rollouts and begun `restarts` restarts, may stop. With t the rollouts spent
+// when the trace's last significant best was found, it may once
+// - the rollouts since, the stall, reach max(minStall, factor x t), and
+// - at least `rule.restarts` restarts have begun since.
+// Scaling the stall by t keeps a search that improves slowly running longer.
+// Only significant bests reset the stall, so a run of tiny gains doesn't
+// extend it, and late large gains in this search usually follow a restart
+// into a new region, hence the restarts. `minStall` is the rule's resolved
+// floor. The trace holds at least the start plan, which is significant.
+bool earlyStopReached(const ConvergenceTrace &trace, unsigned rollouts,
+                      unsigned restarts, const EarlyStop &rule,
+                      uint64_t minStall);
+
+// The early stop's backstop for an exhausted plan space: whether the search,
+// having made `moves` moves and begun `restarts` restarts, may stop because
+// it has rolled out no plan for long. It may once the moves since
+// `lastRollout` reach `idleMoves` and at least `rule.restarts` restarts have
+// begun since. A move whose child was met before, or was screened
+// (MemoryScreen::Dominance), spends no rollout, so once the search has met
+// every plan it reaches, earlyStopReached's stall stops growing and may never
+// hold. The restarts give a restart plan the chance to lead to plans the
+// moves didn't reach. `idleMoves` is the backstop's resolved threshold.
+bool idleMovesReached(unsigned moves, unsigned restarts,
+                      const ConvergenceTrace::LastRollout &lastRollout,
+                      const EarlyStop &rule, uint64_t idleMoves);
+
+// What the search found after the trace's stop point: the bests it found
+// after it, the finishing entry left out, and the relative fall in time from
+// the best at the stop to the last of them, when both are feasible with equal
+// overflow (so 0 when none came after and the best at the stop is feasible).
+struct FoundAfterStop {
+  size_t bests = 0;
+  std::optional<double> gain;
+};
+FoundAfterStop foundAfterStop(const ConvergenceTrace &trace);
+
+llvm::StringRef describeEarlyStopMode(EarlyStopMode mode);
 
 // Whether `a` is a better answer than `b`: a feasible plan beats an
 // infeasible one, an infeasible one beats a screened stand-in, and anything
@@ -1088,6 +1217,10 @@ private:
                  const Scored *previous);
   // Ends the episode whose best is `episodeBest`.
   void endEpisode(bool restarted);
+  // Under EarlyStopMode::On or Check, evaluates the early stop's rules and,
+  // the first time either holds, records the stop point in the trace. True
+  // when the search ends there, under On.
+  bool stopsEarly();
 
   Settings settings;
   Evaluator &evaluator;
@@ -1117,6 +1250,8 @@ private:
   // The best plan of the episode under way.
   const Scored *episodeBest = nullptr;
   ConvergenceTrace trace;
+  // The start plan is the first rollout, before any move or restart.
+  ConvergenceTrace::LastRollout lastRollout;
   std::optional<JudgedAnswer> judged;
 };
 

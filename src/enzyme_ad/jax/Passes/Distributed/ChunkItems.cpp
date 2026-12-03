@@ -101,8 +101,7 @@ std::optional<std::string> ordinaryKernelRejection(const KernelReading &reading,
       withChunkAxis(mesh, item.count());
   assert(succeeded(chunkMesh) && "digitRejection checks the device bound");
   return lns::kernelChunkRejection(
-      reading,
-      readingOnChunkAxis(reading, factor->slot, factor->factor, **chunkMesh));
+      reading, readingOnChunkAxis(reading, *factor, **chunkMesh));
 }
 
 // Why the term kernel of `reading` isn't an independent chunk along the digit

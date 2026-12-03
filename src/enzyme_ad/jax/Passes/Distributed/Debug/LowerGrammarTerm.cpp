@@ -154,39 +154,54 @@ LogicalResult verifyParts(const GrammarKindEntry &entry, GrammarTermOp term,
 // The chunk
 //===----------------------------------------------------------------------===//
 
-// Which chunk of the term to lower, and along which digit.
+// Which chunk of the term to lower, and along which digits.
 struct ChunkRequest {
-  TermChunk chunk;
-  // The chunk coordinate `j`, below the chunk's extent.
+  // The chunk count, the product of the attribute's `extents`.
+  int64_t count;
+  // The chunk coordinate `j`, below the count.
   int64_t index;
+  // The digits the chunk takes, major-first, at the extents they give
+  // (chunkDigitsFrom), on the assignment before any is split.
+  SmallVector<TermChunk> members;
 };
 
 // Reads the `distributed.term_chunk` attribute on `term`, whose assignment is
 // `assignment`:
 //
-//   {extent = k, index = j,
+//   {extents = array<i64: ...>, index = j,
 //    inputs = [array<i64: dimension, digit> | array<i64>, ...],
 //    outputs = [...]}
 //
-// with one entry per tensor of the assignment: the place of the chunk digit,
-// or empty for a tensor that doesn't carry it. termChunkRejection checks that
-// the chunk is independent.
+// with one entry per tensor of the assignment: the place of the chunk's major
+// end, or empty for a tensor that doesn't carry it. The chunk count is the
+// product of `extents`, and on each tensor that carries the chunk, it takes
+// the digits that count reaches from the major end (chunkDigitsFrom), which
+// must give the same extents on every such tensor. Only the product of
+// `extents` is read: the tile fixes the cut, so `[2, 3]` on a tile cut 3·2
+// lowers as [3, 2]. termChunkRejection checks that the chunk is independent
+// along each digit taken.
 FailureOr<ChunkRequest> parseChunk(GrammarTermOp term, Attribute attribute,
                                    const TermAssignment &assignment) {
   auto dictionary = dyn_cast<DictionaryAttr>(attribute);
   if (!dictionary)
     return term.emitError() << kChunkAttrName << " must be a dictionary";
   ChunkRequest request;
-  auto extent = dictionary.getAs<IntegerAttr>("extent");
-  if (!extent || extent.getInt() < 2)
-    return term.emitError()
-           << "the chunk needs an integer `extent` of at least 2";
-  request.chunk.extent = extent.getInt();
+  auto extents = dictionary.getAs<DenseI64ArrayAttr>("extents");
+  std::variant<int64_t, std::string> count =
+      chunkCountOf(extents ? extents.asArrayRef() : ArrayRef<int64_t>());
+  if (auto *reason = std::get_if<std::string>(&count))
+    return term.emitError() << "the chunk's `extents` " << *reason;
+  request.count = std::get<int64_t>(count);
   auto index = dictionary.getAs<IntegerAttr>("index");
-  if (!index || index.getInt() < 0 || index.getInt() >= request.chunk.extent)
+  if (!index || index.getInt() < 0 || index.getInt() >= request.count)
     return term.emitError()
-           << "the chunk needs an integer `index` below its extent";
+           << "the chunk needs an integer `index` below its count";
   request.index = index.getInt();
+
+  // Per tensor, the digits the chunk takes from its major end, if it has one.
+  SmallVector<std::optional<SmallVector<ChunkDigit>>> inputDigits, outputDigits;
+  // The first tensor that carries the chunk: its name and digits.
+  std::optional<std::pair<std::string, SmallVector<ChunkDigit>>> first;
   for (bool isOutput : {false, true}) {
     ArrayRef<TensorAssignment> tensors =
         isOutput ? assignment.outputs : assignment.inputs;
@@ -195,41 +210,85 @@ FailureOr<ChunkRequest> parseChunk(GrammarTermOp term, Attribute attribute,
     if (!entries || entries.size() != tensors.size())
       return term.emitError()
              << "the chunk needs `" << name << "`, one entry per tensor";
-    SmallVector<std::optional<DigitPlace>> &places =
-        isOutput ? request.chunk.outputs : request.chunk.inputs;
+    SmallVector<std::optional<SmallVector<ChunkDigit>>> &digits =
+        isOutput ? outputDigits : inputDigits;
     for (auto [position, entry, tensor] : llvm::enumerate(entries, tensors)) {
+      std::string tensorName = getTensorPositionName(isOutput, position);
       auto pair = dyn_cast<DenseI64ArrayAttr>(entry);
       if (pair && pair.empty()) {
-        places.push_back(std::nullopt);
+        digits.push_back(std::nullopt);
         continue;
       }
       if (!pair || pair.size() != 2 || pair[0] < 0 ||
           pair[0] >= (int64_t)tensor.dims.size() || pair[1] < 0 ||
           pair[1] >= (int64_t)tensor.dims[pair[0]].size())
         return term.emitError()
-               << "the chunk's entry for "
-               << getTensorPositionName(isOutput, position)
+               << "the chunk's entry for " << tensorName
                << " must be empty or (dimension, digit) naming a digit of "
                   "its tensor";
-      places.push_back(DigitPlace{pair[0], pair[1]});
+      DigitPlace place{pair[0], pair[1]};
+      if (getHoldingMeshDigit(tensor, place) ||
+          getDigitExtent(tensor, place) < 2)
+        return term.emitError() << "the chunk's entry for " << tensorName
+                                << " must name an unheld digit of extent at "
+                                   "least 2";
+      std::variant<SmallVector<ChunkDigit>, std::string> taken =
+          chunkDigitsFrom(tensor, place, request.count);
+      if (auto *reason = std::get_if<std::string>(&taken))
+        return term.emitError()
+               << "the chunk doesn't reach " << request.count << " chunks on "
+               << tensorName << ": " << *reason;
+      auto &tensorDigits = std::get<SmallVector<ChunkDigit>>(taken);
+      auto extentsOf = [](ArrayRef<ChunkDigit> chunkDigits) {
+        return llvm::map_to_vector(
+            chunkDigits, [](const ChunkDigit &digit) { return digit.extent; });
+      };
+      if (!first)
+        first.emplace(tensorName, tensorDigits);
+      else if (extentsOf(first->second) != extentsOf(tensorDigits))
+        return term.emitError()
+               << first->first << " and " << tensorName
+               << " take the chunk in digits of different extents";
+      digits.push_back(std::move(tensorDigits));
     }
+  }
+  if (!first)
+    return term.emitError()
+           << "the chunk is not independent: no tensor carries the chunk";
+
+  for (auto [member, digit] : llvm::enumerate(first->second)) {
+    TermChunk &chunk = request.members.emplace_back();
+    chunk.extent = digit.extent;
+    auto placeAt = [&, member = member](
+                       const std::optional<SmallVector<ChunkDigit>> &taken)
+        -> std::optional<DigitPlace> {
+      if (!taken)
+        return std::nullopt;
+      return (*taken)[member].place;
+    };
+    chunk.inputs = llvm::map_to_vector(inputDigits, placeAt);
+    chunk.outputs = llvm::map_to_vector(outputDigits, placeAt);
   }
   return request;
 }
 
-// `assignment` with each chunk digit of `chunk` at extent 1: the tensors one
-// chunk reads and writes, on the real mesh.
+// `assignment` with each chunk digit of `members` at extent 1: the tensors
+// one chunk reads and writes, on the real mesh. The members are whole digits
+// of `assignment` (takeChunkDigits).
 TermAssignment chunkTensors(const TermAssignment &assignment,
-                            const TermChunk &chunk) {
+                            ArrayRef<TermChunk> members) {
   TermAssignment tensors = assignment;
   auto shrink = [](TensorAssignment &tensor, std::optional<DigitPlace> place) {
     if (place)
       tensor.dims[place->dimension][place->digit] = 1;
   };
-  for (auto [tensor, place] : llvm::zip_equal(tensors.inputs, chunk.inputs))
-    shrink(tensor, place);
-  for (auto [tensor, place] : llvm::zip_equal(tensors.outputs, chunk.outputs))
-    shrink(tensor, place);
+  for (const TermChunk &member : members) {
+    for (auto [tensor, place] : llvm::zip_equal(tensors.inputs, member.inputs))
+      shrink(tensor, place);
+    for (auto [tensor, place] :
+         llvm::zip_equal(tensors.outputs, member.outputs))
+      shrink(tensor, place);
+  }
   return tensors;
 }
 
@@ -345,8 +404,8 @@ void readPartitionIdInBody(func::FuncOp function, unsigned position,
   Location loc = function.getLoc();
   Value partitionId = builder.create<stablehlo::PartitionIdOp>(loc);
   if (chunk)
-    partitionId = buildChunkPartitionId(builder, loc, partitionId,
-                                        chunk->chunk.extent, chunk->index);
+    partitionId = buildChunkPartitionId(builder, loc, partitionId, chunk->count,
+                                        chunk->index);
   body.getArgument(position).replaceAllUsesWith(partitionId);
   body.eraseArgument(position);
   function.setType(builder.getFunctionType(body.getArgumentTypes(),
@@ -459,10 +518,12 @@ struct LowerGrammarTermPass
              << "a program's mesh can't carry " << kChunkAxisAttrName
              << ", which marks a kernel's chunk mesh";
     // What is lowered: the term's assignment on its mesh, or one chunk's on a
-    // chunk mesh.
+    // chunk mesh. `global` holds the global tensors @main takes and returns,
+    // on the real mesh: the term's, or one chunk's.
     std::optional<ChunkRequest> chunk;
     OwningOpRef<PhysicalMeshOp> chunkMesh;
     TermAssignment lowered = *assignment;
+    TermAssignment global = *assignment;
     if (Attribute attribute = term->getAttr(kChunkAttrName)) {
       FailureOr<ChunkRequest> parsed = parseChunk(term, attribute, *assignment);
       if (failed(parsed))
@@ -477,18 +538,20 @@ struct LowerGrammarTermPass
       if (lowerCollectives)
         return term.emitError() << "lowering a chunk's collectives is not "
                                    "implemented: they name the chunk axis";
-      if (std::optional<std::string> rejection = lns::termChunkRejection(
-              *entry, term.getRoles(), term.getParamsAttr(), *assignment,
-              chunk->chunk))
-        return term.emitError()
-               << "the chunk is not independent: " << *rejection;
+      TermAssignment taken = *assignment;
+      SmallVector<TermChunk> members = takeChunkDigits(taken, chunk->members);
+      for (const TermChunk &member : members)
+        if (std::optional<std::string> rejection = lns::termChunkRejection(
+                *entry, term.getRoles(), term.getParamsAttr(), taken, member))
+          return term.emitError()
+                 << "the chunk is not independent: " << *rejection;
       FailureOr<OwningOpRef<PhysicalMeshOp>> copy =
-          withChunkAxis(mesh, chunk->chunk.extent);
+          withChunkAxis(mesh, chunk->count);
       if (failed(copy))
         return failure();
       chunkMesh = std::move(*copy);
-      lowered = chunkTermAssignment(*assignment, chunk->chunk,
-                                    *getChunkAxis(*chunkMesh));
+      lowered = chunkTermAssignment(taken, members, *getChunkAxis(*chunkMesh));
+      global = chunkTensors(taken, members);
     }
     if (entry->admits && !entry->admits(term, lowered))
       return term.emitError() << "the kind's base case does not admit this "
@@ -507,9 +570,6 @@ struct LowerGrammarTermPass
     SmallVector<PhysicalCommAxisType> physicalAxes = getPhysicalAxes(mesh);
     uint64_t deviceCount = getDenseDeviceCount(physicalAxes);
 
-    // The global tensors @main takes and returns, on the real mesh.
-    TermAssignment global =
-        chunk ? chunkTensors(*assignment, chunk->chunk) : *assignment;
     auto [inputElementTypes, outputElementTypes] = getElementTypes(term);
     SmallVector<Boundary, 2> inputBoundaries, outputBoundaries;
     for (const TensorAssignment &tensor : global.inputs)

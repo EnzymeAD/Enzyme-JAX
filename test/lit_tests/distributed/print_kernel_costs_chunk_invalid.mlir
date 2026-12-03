@@ -1,7 +1,8 @@
 // RUN: enzymexlamlir-opt --split-input-file --verify-diagnostics --distributed-print-kernel-costs %s -o /dev/null
 
 // A kernel's chunk (distributed.kernel_chunk) is input at the boundary, parsed
-// from an attribute: a device-local factor of one of the kernel's slots.
+// from an attribute: a device-local factor of one of the kernel's slots, and
+// with `extents`, the slot factors their product reaches on output 0 from it.
 
 // The chunk attribute names a slot and a factor.
 distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
@@ -40,6 +41,106 @@ distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_
   %s = stablehlo.negate %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>} : tensor<8xf32>
   distributed.DistributedYield (%s : tensor<8xf32>)
 } {distributed.kernel_chunk = {slot = 1, factor = 1}}
+
+// -----
+
+// A chunk's `extents` are extents of at least 2.
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+%p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+%f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+%axis_l = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+%l2 = axis.factor %axis_l : !distributed.device_local_axis<2> <2, 1>
+%slot_held = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+%slot_local = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+%x = stablehlo.constant dense<1.0> : tensor<2xf32>
+// expected-error@+1 {{the chunk's `extents` must be a non-empty array<i64> of extents of at least 2}}
+%negative_chunk_extents_invalid = distributed.DistributedKernel (%x : tensor<2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+  -> (tensor<2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+  axes (%slot_held : !axis.factor_group<2>, %slot_local : !axis.factor_group<2>) {
+^bb0(%arg: tensor<8xf32>):
+  %s = stablehlo.negate %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>} : tensor<8xf32>
+  distributed.DistributedYield (%s : tensor<8xf32>)
+} {distributed.kernel_chunk = {slot = 1, factor = 0, extents = array<i64: 1>}}
+
+// -----
+
+// A chunk's `extents` multiply within 64 bits.
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+%p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+%f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+%axis_l = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+%l2 = axis.factor %axis_l : !distributed.device_local_axis<2> <2, 1>
+%slot_held = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+%slot_local = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+%x = stablehlo.constant dense<1.0> : tensor<2xf32>
+// expected-error@+1 {{the chunk's `extents` multiply past 64 bits}}
+%negative_chunk_extents_overflow = distributed.DistributedKernel (%x : tensor<2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+  -> (tensor<2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+  axes (%slot_held : !axis.factor_group<2>, %slot_local : !axis.factor_group<2>) {
+^bb0(%arg: tensor<8xf32>):
+  %s = stablehlo.negate %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>} : tensor<8xf32>
+  distributed.DistributedYield (%s : tensor<8xf32>)
+} {distributed.kernel_chunk = {slot = 1, factor = 0, extents = array<i64: 4611686018427387904, 4>}}
+
+// -----
+
+// The digits from the chunk's factor on must reach the count.
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+%p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+%f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+%axis_l = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+%l2 = axis.factor %axis_l : !distributed.device_local_axis<2> <2, 1>
+%slot_held = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+%slot_local = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+%x = stablehlo.constant dense<1.0> : tensor<2xf32>
+// expected-error@+1 {{the chunk doesn't reach 8 chunks on output 0: the digits give only 4 of 8 chunks}}
+%negative_chunk_digits_run_out = distributed.DistributedKernel (%x : tensor<2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+  -> (tensor<2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+  axes (%slot_held : !axis.factor_group<2>, %slot_local : !axis.factor_group<2>) {
+^bb0(%arg: tensor<8xf32>):
+  %s = stablehlo.negate %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>} : tensor<8xf32>
+  distributed.DistributedYield (%s : tensor<8xf32>)
+} {distributed.kernel_chunk = {slot = 1, factor = 0, extents = array<i64: 8>}}
+
+// -----
+
+// Every digit a chunk takes is a slot factor, not a dimension's remainder.
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+%p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+%f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+%axis_l = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+%l2 = axis.factor %axis_l : !distributed.device_local_axis<2> <2, 1>
+%slot_held = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+%slot_local = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+%x = stablehlo.constant dense<1.0> : tensor<2xf32>
+// expected-error@+1 {{the chunk reaches a dimension's remainder on output 0, which no slot of the kernel holds}}
+%negative_chunk_takes_remainder = distributed.DistributedKernel (%x : tensor<2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+  -> (tensor<2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+  axes (%slot_held : !axis.factor_group<2>, %slot_local : !axis.factor_group<2>) {
+^bb0(%arg: tensor<8xf32>):
+  %s = stablehlo.negate %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>} : tensor<8xf32>
+  distributed.DistributedYield (%s : tensor<8xf32>)
+} {distributed.kernel_chunk = {slot = 1, factor = 0, extents = array<i64: 2, 2>}}
+
+// -----
+
+// A chunk of several digits is read from its factor on output 0.
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+%p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+%f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+%axis_l = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+%l2 = axis.factor %axis_l : !distributed.device_local_axis<2> <2, 1>
+%slot_held = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+%slot_local = axis.product (%l2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+%x = stablehlo.constant dense<1.0> : tensor<2xf32>
+// expected-error@+1 {{with `extents`, the chunk's factor must be a digit of output 0, where its digits are read}}
+%negative_chunk_factor_not_on_output = distributed.DistributedKernel (%x : tensor<2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>
+  -> (tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>
+  axes (%slot_held : !axis.factor_group<2>, %slot_local : !axis.factor_group<2>) {
+^bb0(%arg: tensor<8xf32>):
+  %s = stablehlo.negate %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1]] : unreduced_axes = []>]>} : tensor<8xf32>
+  distributed.DistributedYield (%s : tensor<8xf32>)
+} {distributed.kernel_chunk = {slot = 1, factor = 0, extents = array<i64: 2>}}
 
 // -----
 
@@ -335,3 +436,27 @@ distributed.PhysicalMesh @mesh0 device_target "cpu" axes [] {axis_bandwidths = [
   %s = stablehlo.custom_call @foo(%arg) {has_side_effect = true, distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0]] : unreduced_axes = []>]>} : (tensor<8xf32>) -> tensor<8xf32>
   distributed.DistributedYield (%s : tensor<8xf32>)
 } {distributed.kernel_chunk = {slot = 0, factor = 0}}
+
+// -----
+
+// The kernel must be independent along every digit the chunk takes: here the
+// second, which a reverse reorders.
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+%p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+%f2 = axis.factor %p0 : !distributed.physical_comm_axis<2, 1> <2, 1>
+%axis_i = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+%li = axis.factor %axis_i : !distributed.device_local_axis<2> <2, 1>
+%axis_j = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+%lj = axis.factor %axis_j : !distributed.device_local_axis<2> <2, 1>
+%slot_held = axis.product (%f2 : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+%slot_i = axis.product (%li : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+%slot_j = axis.product (%lj : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+%x = stablehlo.constant dense<1.0> : tensor<1x2xf32>
+// expected-error@+1 {{the chunk is not independent: `stablehlo.reverse`}}
+%negative_chunk_second_digit_reversed = distributed.DistributedKernel (%x : tensor<1x2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>
+  -> (tensor<1x2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>
+  axes (%slot_held : !axis.factor_group<2>, %slot_i : !axis.factor_group<2>, %slot_j : !axis.factor_group<2>) {
+^bb0(%arg: tensor<4x4xf32>):
+  %s = stablehlo.reverse %arg, dims = [1] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], [2]] : unreduced_axes = []>]>} : tensor<4x4xf32>
+  distributed.DistributedYield (%s : tensor<4x4xf32>)
+} {distributed.kernel_chunk = {slot = 1, factor = 0, extents = array<i64: 2, 2>}}

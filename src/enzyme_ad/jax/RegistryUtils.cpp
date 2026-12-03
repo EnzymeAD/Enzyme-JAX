@@ -183,7 +183,7 @@ struct PermuteOperandOpInterface
 
 struct UpdateWithoutCornersOpShardingInterface
     : public mlir::sdy::ShardingRuleOpInterface::ExternalModel<
-          PermuteOperandOpInterface<enzymexla::UpdateWithoutCornersOp>,
+          UpdateWithoutCornersOpShardingInterface,
           enzymexla::UpdateWithoutCornersOp> {
   mlir::sdy::OpShardingRuleAttr getShardingRule(mlir::Operation *op) const {
     return sdy::OpShardingRuleBuilder(op)

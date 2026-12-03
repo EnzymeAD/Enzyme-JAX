@@ -35,6 +35,9 @@
 #include "Utilities.h"
 #include "mlir/IR/OwningOpRef.h"
 
+#include <string>
+#include <variant>
+
 namespace mlir::enzyme::distributed {
 
 // The discardable unit attribute that marks a mesh copy whose last axis is the
@@ -66,34 +69,67 @@ std::optional<size_t> getChunkAxis(PhysicalMeshOp mesh);
 // - For any other mesh: its own axes.
 SmallVector<PhysicalCommAxisType> getRealAxes(PhysicalMeshOp mesh);
 
+// One digit a chunk takes: its place on a tensor, and the extent taken of it,
+// the whole digit or its major part.
+struct ChunkDigit {
+  DigitPlace place;
+  int64_t extent;
+};
+
+// The chunk count a debug pass's chunk attribute gives by its `extents`: their
+// product. The reason instead, completing "the chunk's `extents` ...", when
+// the list is empty, an extent is below 2, or the product passes 64 bits.
+std::variant<int64_t, std::string> chunkCountOf(ArrayRef<int64_t> extents);
+
+// The extents `count` chunks take of digits of extents `extents`, read in
+// order: each digit whole while its extent divides what remains of the count,
+// then the major part of the next when what remains divides its extent. No
+// digit is recut, so a digit of 6 gives 2, 3 or 6 chunks but not 4, and 2·3
+// gives 2 or 6 but not 3. When the digits don't reach `count` exactly, the
+// reason instead. `count` and every extent are at least 2.
+std::variant<SmallVector<int64_t>, std::string>
+takeChunkExtents(ArrayRef<int64_t> extents, int64_t count);
+
+// The digits `count` chunks take of `tensor` (takeChunkExtents), from its
+// unheld digit at `place` on in the tile's row-major local order: the rest of
+// the local dimension that holds `place`, then the following local
+// dimensions. Digits of extent 1 hold no index and are passed over. So a chunk
+// of several digits is one contiguous range of the tile, which a slice can
+// cut. The digit at `place` is unheld and of extent at least 2.
+std::variant<SmallVector<ChunkDigit>, std::string>
+chunkDigitsFrom(const TensorAssignment &tensor, DigitPlace place,
+                int64_t count);
+
 // The digit a term's chunk holds: per tensor position, the place of the chunk
 // digit, or none for a tensor that doesn't carry it (it is read whole by every
-// chunk).
+// chunk). A chunk of several digits has one TermChunk per member.
 struct TermChunk {
   int64_t extent;
   SmallVector<std::optional<DigitPlace>> inputs, outputs;
 };
 
 // `assignment` on a chunk mesh (withChunkAxis) whose chunk axis is
-// `chunkAxis`: one more mesh digit, the chunk axis whole, held by each tensor
-// at its place in `chunk` and dropped from its local order. A local dimension
-// left with no digit stays, of extent 1, so local ranks don't change. The
-// places must be unheld digits of the chunk's extent.
+// `chunkAxis`: one more mesh digit per member of `members`, cutting the chunk
+// axis major-first (each at the stride of the members after it), held by each
+// tensor at the member's place and dropped from its local order. A local
+// dimension left with no digit stays, of extent 1, so local ranks don't
+// change. The places must be unheld digits of their member's extent, and the
+// members' extents multiply to the chunk axis's.
 TermAssignment chunkTermAssignment(const TermAssignment &assignment,
-                                   const TermChunk &chunk, size_t chunkAxis);
+                                   ArrayRef<TermChunk> members,
+                                   size_t chunkAxis);
 
-// Splits `chunk`'s digit in `assignment`, in place, at `count`, which must
-// divide the digit's extent. In each tensor that places the digit, the digit
-// becomes its major part (extent `count`) and the rest, which follows it in
-// its dimension and in its local dimension. Returns the chunk naming the
-// major parts, for chunkTermAssignment. A `count` equal to the extent leaves
-// `assignment` unchanged.
-TermChunk splitChunkDigits(TermAssignment &assignment, const TermChunk &chunk,
-                           int64_t count);
+// Takes `members` of `assignment`, in place, at their extents: every member is
+// its digit whole but the last, which may take the digit's major part. In each
+// tensor that places that digit, the digit then becomes its major part and the
+// rest, which follows it in its dimension and in its local dimension. Returns
+// the members at their places after the split, for chunkTermAssignment.
+SmallVector<TermChunk> takeChunkDigits(TermAssignment &assignment,
+                                       ArrayRef<TermChunk> members);
 
-// One chunk of `count` along `chunk`'s digit: `assignment` with the digit
-// split at `count` (splitChunkDigits) and its major part held on the chunk
-// axis `chunkAxis` (chunkTermAssignment).
+// One chunk of `count` along `chunk`'s digit: `assignment` with the digit's
+// major part of extent `count` taken (takeChunkDigits) and held on the chunk
+// axis `chunkAxis` (chunkTermAssignment). `count` divides the digit's extent.
 TermAssignment chunkTermAssignmentAt(TermAssignment assignment,
                                      const TermChunk &chunk, int64_t count,
                                      size_t chunkAxis);
