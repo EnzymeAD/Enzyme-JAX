@@ -11,7 +11,8 @@
 // CHECK: stablehlo.cosine
 // CHECK: stablehlo.fft %{{.*}}, type = FFT, length = [2] {{.*}} : (tensor<2x2x4x2xcomplex<f32>>)
 // CHECK: stablehlo.cosine
-// CHECK: stablehlo.dynamic_slice %{{.*}} sizes = [1, 2, 2, 4]
+// CHECK: stablehlo.dynamic_slice %{{.*}} sizes = [1, 2, 1, 4]
+// CHECK-NOT: stablehlo.dynamic_slice
 // CHECK: stablehlo.fft %{{.*}}, type = FFT, length = [2] {{.*}} : (tensor<4x2xcomplex<f32>>)
 // CHECK: return
 
@@ -96,14 +97,15 @@ func.func @fft2d_local(%g: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
 // A 64-point fft on the 16-device mesh (axes of extent 4) with its output held
 // by both mesh axes. The plan is placed on prime mesh digits, so the term
 // kernels carry sub-factor slots of each axis, and each relayout that moves
-// something becomes a slice at a two-way digit: the edge between the unit's
-// boundary and the first term kernel is an identity.
+// something becomes slices at two-way digits, one dynamic_slice per run of
+// them: the edge between the unit's boundary and the first term kernel is an
+// identity.
 // CHECK-LABEL: func.func @fft64_held_output_4x4
 // The edge from the unit's boundary to the first term kernel moves nothing.
 // CHECK-NOT: stablehlo.{{(dynamic_slice|slice|all_to_all|all_gather|collective_permute)}}
 // CHECK: stablehlo.fft %{{.*}}, type = FFT, length = [2]
-// CHECK: stablehlo.dynamic_slice
-// CHECK: stablehlo.dynamic_slice
+// CHECK: stablehlo.dynamic_slice {{.*}}sizes = [2, 1, 1, 2, 1, 1]
+// CHECK-NOT: stablehlo.dynamic_slice
 // CHECK: stablehlo.fft %{{.*}}, type = FFT, length = [2]
 // CHECK: return
 

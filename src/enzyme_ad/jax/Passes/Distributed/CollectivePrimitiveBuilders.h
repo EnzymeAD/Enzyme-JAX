@@ -40,8 +40,9 @@ namespace mlir::enzyme::distributed {
 // coordinate of the device the data came from, and of a shrunk dimension each
 // device keeps the piece at its own coordinate.
 //
-// Every builder emits its step as one plain StableHLO op. The ops are
-// synchronous in the IR: a backend schedules the asynchrony itself.
+// Every builder emits its step as one plain StableHLO op, except that a run of
+// consecutive local slices shares one op. The ops are synchronous in the IR: a
+// backend schedules the asynchrony itself.
 
 // Builds explicit stablehlo replica groups of global device ids for a
 // decomposed PrimitiveStep: one group per assignment of the device-id digits
@@ -104,16 +105,19 @@ Value buildPermuteStep(OpBuilder &builder, Location loc, Value operand,
                        ArrayRef<PhysicalCommAxisType> meshAxisTypes,
                        const NormalizedCollective &normalized);
 
-// Device-local slice: no StableHLO collective, just a stablehlo.dynamic_slice
-// of `dimension` at a per-device offset computed by decoding the atom's own
-// digit out of stablehlo.partition_id (StepAtom's stride locates it within
-// its physical axis, same as createReplicaGroupsFromStepAtoms). Divides
-// `dimension` by the atom's extent. It is still a step of the chain, for a
-// uniform chain shape; it costs nothing (CollectiveCost.h's
-// localSliceFootprint).
-Value buildLocalSliceStep(OpBuilder &builder, Location loc, Value operand,
-                          const PrimitiveStep &step, int64_t dimension,
-                          ArrayRef<PhysicalCommAxisType> meshAxisTypes);
+// Device-local slices: no StableHLO collective, just one
+// stablehlo.dynamic_slice for all of `steps`, consecutive local slices of one
+// atom each. Each step divides its own entry of `dimensions` by its atom's
+// extent, at a per-device offset computed by decoding the atom's own digit out
+// of stablehlo.partition_id (StepAtom's stride locates it within its physical
+// axis, same as createReplicaGroupsFromStepAtoms). Local slices are modeled as
+// free (CollectiveCost.h's localSliceFootprint); emitting a run as one op
+// materializes a single copy of the final result, which keeps that model
+// accurate.
+Value buildLocalSliceSteps(OpBuilder &builder, Location loc, Value operand,
+                           ArrayRef<PrimitiveStep> steps,
+                           ArrayRef<int64_t> dimensions,
+                           ArrayRef<PhysicalCommAxisType> meshAxisTypes);
 
 } // namespace mlir::enzyme::distributed
 

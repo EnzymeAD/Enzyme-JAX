@@ -319,43 +319,47 @@ Value buildPermuteStep(OpBuilder &builder, Location loc, Value operand,
   return permuteOp->getResult(0);
 }
 
-Value buildLocalSliceStep(OpBuilder &builder, Location loc, Value operand,
-                          const PrimitiveStep &step, int64_t dimension,
-                          ArrayRef<PhysicalCommAxisType> meshAxisTypes) {
-  assert(step.atoms.size() == 1 && "a local slice has exactly one atom");
-  const StepAtom &atom = step.atoms.front();
-  RankedTensorType resultType =
-      shrinkDimension(operand.getType(), dimension, groupExtent(step));
+Value buildLocalSliceSteps(OpBuilder &builder, Location loc, Value operand,
+                           ArrayRef<PrimitiveStep> steps,
+                           ArrayRef<int64_t> dimensions,
+                           ArrayRef<PhysicalCommAxisType> meshAxisTypes) {
+  RankedTensorType resultType = cast<RankedTensorType>(operand.getType());
+  SmallVector<MeshDigit> digits;
+  for (auto [step, dimension] : llvm::zip_equal(steps, dimensions)) {
+    assert(step.kind == PrimitiveKind::LocalSlice && step.atoms.size() == 1 &&
+           "a local slice has exactly one atom");
+    const StepAtom &atom = step.atoms.front();
+    resultType = shrinkDimension(resultType, dimension, groupExtent(step));
+    digits.push_back(MeshDigit{atom.axis, static_cast<int64_t>(atom.stride),
+                               static_cast<int64_t>(atom.extent)});
+  }
 
-  // The atom's own digit of this device's coordinate.
-  Value axisCoordinate =
-      decodeDeviceCoordinates(
-          builder, loc,
-          {MeshDigit{atom.axis, static_cast<int64_t>(atom.stride),
-                     static_cast<int64_t>(atom.extent)}},
-          meshAxisTypes)
-          .front();
+  // Each atom's own digit of this device's coordinate.
+  SmallVector<Value> coordinates =
+      decodeDeviceCoordinates(builder, loc, digits, meshAxisTypes);
   Type indexElementType = builder.getI64Type();
   auto scalarIndexType = RankedTensorType::get({}, indexElementType);
   auto constIndex = [&](int64_t value) -> Value {
     return builder.create<stablehlo::ConstantOp>(
         loc, DenseIntElementsAttr::get(scalarIndexType, value));
   };
-  Value chunkSize = constIndex(resultType.getDimSize(dimension));
-  Value start =
-      builder.create<stablehlo::MulOp>(loc, axisCoordinate, chunkSize);
+  SmallVector<Value> startIndices(resultType.getRank());
+  for (auto [coordinate, dimension] :
+       llvm::zip_equal(coordinates, dimensions)) {
+    assert(!startIndices[dimension] && "each slice cuts its own dimension");
+    Value chunkSize = constIndex(resultType.getDimSize(dimension));
+    startIndices[dimension] =
+        builder.create<stablehlo::MulOp>(loc, coordinate, chunkSize);
+  }
 
   // Every other dimension is kept whole, from index 0.
-  SmallVector<Value> startIndices;
   Value zero;
-  for (int64_t i = 0; i < resultType.getRank(); ++i) {
-    if (i == dimension) {
-      startIndices.push_back(start);
+  for (Value &start : startIndices) {
+    if (start)
       continue;
-    }
     if (!zero)
       zero = constIndex(0);
-    startIndices.push_back(zero);
+    start = zero;
   }
   auto sliceOp = builder.create<stablehlo::DynamicSliceOp>(
       loc, resultType, operand, startIndices,

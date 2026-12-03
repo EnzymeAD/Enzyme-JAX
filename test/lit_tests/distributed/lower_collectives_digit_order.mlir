@@ -408,22 +408,22 @@ module @gather_two_atoms_above_tile_digit_p1_major {
 
 // The mirror of the gather above: two mesh atoms sliced out of a
 // device-local tile, input index 4 * p0 + 2 * p1 + t. Two local slices and no
-// communication: p0's coordinate (partition id / 2) cuts dimension 0 of the
-// 2x2x2 view, then p1's (partition id / 1) cuts dimension 0 of what is left.
+// communication, emitted as one dynamic_slice of the 2x2x2 view: p0's
+// coordinate (partition id / 2) cuts dimension 0 and p1's (partition id / 1)
+// cuts dimension 1.
 // CHECK-LABEL: module @slice_two_atoms_above_tile_digit_p0_major {
-// CHECK: %[[VIEW0:.+]] = stablehlo.reshape %{{.+}} : (tensor<8xf32>) -> tensor<2x2x2xf32>
-// CHECK: %[[P0_STRIDE:.+]] = stablehlo.constant dense<2> : tensor<i64>
-// CHECK: %[[P0_DIV:.+]] = stablehlo.divide %{{.+}}, %[[P0_STRIDE]]
-// CHECK: %[[P0_COORD:.+]] = stablehlo.remainder %[[P0_DIV]]
-// CHECK: %[[P0_START:.+]] = stablehlo.multiply %[[P0_COORD]]
-// CHECK: %[[SLICED0:.+]] = stablehlo.dynamic_slice %[[VIEW0]], %[[P0_START]], [[ZERO0:%[^,]+]], [[ZERO0]], sizes = [1, 2, 2]
-// CHECK: %[[VIEW1:.+]] = stablehlo.reshape %[[SLICED0]] : (tensor<1x2x2xf32>) -> tensor<2x2xf32>
-// CHECK: %[[P1_STRIDE:.+]] = stablehlo.constant dense<1> : tensor<i64>
-// CHECK: %[[P1_DIV:.+]] = stablehlo.divide %{{.+}}, %[[P1_STRIDE]]
-// CHECK: %[[P1_COORD:.+]] = stablehlo.remainder %[[P1_DIV]]
-// CHECK: %[[P1_START:.+]] = stablehlo.multiply %[[P1_COORD]]
-// CHECK: %[[SLICED1:.+]] = stablehlo.dynamic_slice %[[VIEW1]], %[[P1_START]], {{%[^,]+}}, sizes = [1, 2]
-// CHECK: stablehlo.reshape %[[SLICED1]] : (tensor<1x2xf32>) -> tensor<2xf32>
+// CHECK: %[[VIEW:.+]] = stablehlo.reshape %{{.+}} : (tensor<8xf32>) -> tensor<2x2x2xf32>
+// CHECK-DAG: %[[P0_STRIDE:.+]] = stablehlo.constant dense<2> : tensor<i64>
+// CHECK-DAG: %[[P0_DIV:.+]] = stablehlo.divide %{{.+}}, %[[P0_STRIDE]]
+// CHECK-DAG: %[[P0_COORD:.+]] = stablehlo.remainder %[[P0_DIV]]
+// CHECK-DAG: %[[P1_STRIDE:.+]] = stablehlo.constant dense<1> : tensor<i64>
+// CHECK-DAG: %[[P1_DIV:.+]] = stablehlo.divide %{{.+}}, %[[P1_STRIDE]]
+// CHECK-DAG: %[[P1_COORD:.+]] = stablehlo.remainder %[[P1_DIV]]
+// CHECK-DAG: %[[P0_START:.+]] = stablehlo.multiply %[[P0_COORD]]
+// CHECK-DAG: %[[P1_START:.+]] = stablehlo.multiply %[[P1_COORD]]
+// CHECK: %[[SLICED:.+]] = stablehlo.dynamic_slice %[[VIEW]], %[[P0_START]], %[[P1_START]], {{%[^,]+}}, sizes = [1, 1, 2]
+// CHECK-NOT: stablehlo.dynamic_slice
+// CHECK: stablehlo.reshape %[[SLICED]] : (tensor<1x1x2xf32>) -> tensor<2xf32>
 // CHECK-NOT: stablehlo.all_gather
 // CHECK-NOT: stablehlo.all_to_all
 // CHECK-NOT: stablehlo.collective_permute
@@ -469,21 +469,20 @@ module @slice_two_atoms_above_tile_digit_p0_major {
 // -----
 
 // The same slice for input index 4 * p1 + 2 * p0 + t: p0's coordinate cuts
-// dimension 1, the middle digit, and p1's then cuts the major one.
+// dimension 1, the middle digit, and p1's cuts the major one.
 // CHECK-LABEL: module @slice_two_atoms_above_tile_digit_p1_major {
-// CHECK: %[[VIEW0:.+]] = stablehlo.reshape %{{.+}} : (tensor<8xf32>) -> tensor<2x2x2xf32>
-// CHECK: %[[P0_STRIDE:.+]] = stablehlo.constant dense<2> : tensor<i64>
-// CHECK: %[[P0_DIV:.+]] = stablehlo.divide %{{.+}}, %[[P0_STRIDE]]
-// CHECK: %[[P0_COORD:.+]] = stablehlo.remainder %[[P0_DIV]]
-// CHECK: %[[P0_START:.+]] = stablehlo.multiply %[[P0_COORD]]
-// CHECK: %[[SLICED0:.+]] = stablehlo.dynamic_slice %[[VIEW0]], [[ZERO0:%[^,]+]], %[[P0_START]], [[ZERO0]], sizes = [2, 1, 2]
-// CHECK: %[[VIEW1:.+]] = stablehlo.reshape %[[SLICED0]] : (tensor<2x1x2xf32>) -> tensor<2x2xf32>
-// CHECK: %[[P1_STRIDE:.+]] = stablehlo.constant dense<1> : tensor<i64>
-// CHECK: %[[P1_DIV:.+]] = stablehlo.divide %{{.+}}, %[[P1_STRIDE]]
-// CHECK: %[[P1_COORD:.+]] = stablehlo.remainder %[[P1_DIV]]
-// CHECK: %[[P1_START:.+]] = stablehlo.multiply %[[P1_COORD]]
-// CHECK: %[[SLICED1:.+]] = stablehlo.dynamic_slice %[[VIEW1]], %[[P1_START]], {{%[^,]+}}, sizes = [1, 2]
-// CHECK: stablehlo.reshape %[[SLICED1]] : (tensor<1x2xf32>) -> tensor<2xf32>
+// CHECK: %[[VIEW:.+]] = stablehlo.reshape %{{.+}} : (tensor<8xf32>) -> tensor<2x2x2xf32>
+// CHECK-DAG: %[[P0_STRIDE:.+]] = stablehlo.constant dense<2> : tensor<i64>
+// CHECK-DAG: %[[P0_DIV:.+]] = stablehlo.divide %{{.+}}, %[[P0_STRIDE]]
+// CHECK-DAG: %[[P0_COORD:.+]] = stablehlo.remainder %[[P0_DIV]]
+// CHECK-DAG: %[[P1_STRIDE:.+]] = stablehlo.constant dense<1> : tensor<i64>
+// CHECK-DAG: %[[P1_DIV:.+]] = stablehlo.divide %{{.+}}, %[[P1_STRIDE]]
+// CHECK-DAG: %[[P1_COORD:.+]] = stablehlo.remainder %[[P1_DIV]]
+// CHECK-DAG: %[[P0_START:.+]] = stablehlo.multiply %[[P0_COORD]]
+// CHECK-DAG: %[[P1_START:.+]] = stablehlo.multiply %[[P1_COORD]]
+// CHECK: %[[SLICED:.+]] = stablehlo.dynamic_slice %[[VIEW]], %[[P1_START]], %[[P0_START]], {{%[^,]+}}, sizes = [1, 1, 2]
+// CHECK-NOT: stablehlo.dynamic_slice
+// CHECK: stablehlo.reshape %[[SLICED]] : (tensor<1x1x2xf32>) -> tensor<2xf32>
 // CHECK-NOT: stablehlo.all_gather
 // CHECK-NOT: stablehlo.all_to_all
 // CHECK-NOT: stablehlo.collective_permute

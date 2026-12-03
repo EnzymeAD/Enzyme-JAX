@@ -485,7 +485,7 @@ Value buildPeelGather(OpBuilder &builder, Location loc, Value current,
 // Replaces `plan`'s distributed.Collective/Await pair with the real
 // StableHLO op chain its decomposition calls for: one op per PrimitiveStep
 // (CollectivePrimitiveBuilders.h), each step's result threaded into the next
-// step's operand.
+// step's operand. A run of consecutive local slices is one dynamic_slice.
 //
 // The chain runs in digit shape (see CollectivePrimitiveBuilders.h's file
 // comment), following the plan's ChainDigitModel. A step that acts on a digit
@@ -760,12 +760,31 @@ void lowerCollectivePlan(const CollectivePlan &plan,
       current = buildPermuteStep(builder, loc, current, step, meshAxisTypes,
                                  plan.normalized);
       break;
-    case PrimitiveKind::LocalSlice:
-      current = buildLocalSliceStep(
-          builder, loc, toDigitShape(current), step,
-          model->dimensionOf(model->digitsToPlace(step).front()),
-          meshAxisTypes);
-      break;
+    case PrimitiveKind::LocalSlice: {
+      // The run of local slices starting here is one dynamic_slice. Each step
+      // cuts its digit's dimension of the run's operand: a slice brings in no
+      // digit, so every digit the run places is local when it starts, and no
+      // slice completes a piece relabel.
+      size_t end = i + 1;
+      while (end < plan.chain.size() &&
+             plan.chain[end].kind == PrimitiveKind::LocalSlice)
+        ++end;
+      ArrayRef<PrimitiveStep> run = ArrayRef(plan.chain).slice(i, end - i);
+      SmallVector<int64_t> dimensions =
+          llvm::map_to_vector(run, [&](const PrimitiveStep &slice) {
+            return static_cast<int64_t>(
+                model->dimensionOf(model->digitsToPlace(slice).front()));
+          });
+      current = buildLocalSliceSteps(builder, loc, toDigitShape(current), run,
+                                     dimensions, meshAxisTypes);
+      for (const PrimitiveStep &slice : run) {
+        applyToModel(slice);
+        assert(model->relabels().empty() &&
+               "a local slice completes no piece relabel");
+      }
+      i = end - 1;
+      continue;
+    }
     }
     applyToModel(step);
     emitRelabels();

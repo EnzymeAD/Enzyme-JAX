@@ -71,13 +71,14 @@ module @piece_digits_in_two_dimensions {
 // - Each digit is transposed to its position.
 // - Each piece is relabeled once the digits that complete it are local: the
 //   first from 4x3 as 3x2x2, the second from 3x2x2 as 4x3.
-// - The slices follow on the new digits.
+// - The slices follow on the new digits, as one dynamic_slice.
 // CHECK-LABEL: module @piece_mesh_digit_between_local_digits {
 // CHECK: %[[GATHERED:.+]] = "stablehlo.all_gather"({{.*}}all_gather_dim = 6 : i64{{.*}}replica_groups = dense<{{\[\[}}0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15{{\]\]}}>{{.*}}: (tensor<3x12x2x3x2x12x1xf32>) -> tensor<3x12x2x3x2x12x16xf32>
 // CHECK-NEXT: %[[DIGITS:.+]] = stablehlo.reshape %[[GATHERED]] : (tensor<3x12x2x3x2x12x16xf32>) -> tensor<3x12x2x3x2x12x2x4x2xf32>
 // CHECK: stablehlo.reshape {{.*}} -> tensor<2x3x2x2x12x2x3x2x12x2xf32>
 // CHECK: %[[SECOND_RELABEL:.+]] = stablehlo.reshape {{.*}} -> tensor<2x3x2x2x12x2x4x3x12xf32>
-// CHECK: stablehlo.dynamic_slice %[[SECOND_RELABEL]], {{.*}}sizes = [2, 3, 2, 2, 12, 1, 4, 3, 12]
+// CHECK: stablehlo.dynamic_slice %[[SECOND_RELABEL]], {{.*}}sizes = [2, 3, 1, 2, 12, 1, 1, 3, 12]
+// CHECK-NOT: stablehlo.dynamic_slice
 module @piece_mesh_digit_between_local_digits {
   distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<16, 1>]
   func.func @main() { return }
@@ -118,13 +119,13 @@ module @piece_mesh_digit_between_local_digits {
 
 // -----
 
-// A piece of two mesh digits only, (P3, P2) -> (P2, P3): both are gathered and relabeled (2x3x2 as 2x2x3), then sliced back.
+// A piece of two mesh digits only, (P3, P2) -> (P2, P3): both are gathered and relabeled (2x3x2 as 2x2x3), then sliced back by one dynamic_slice.
 // CHECK-LABEL: module @mesh_only_piece {
 // CHECK: "stablehlo.all_gather"({{.*}}all_gather_dim = 1 : i64
 // CHECK: %[[GATHER:.+]] = "stablehlo.all_gather"({{.*}}all_gather_dim = 2 : i64
 // CHECK-NEXT: stablehlo.reshape %[[GATHER]] : (tensor<2x3x2xf32>) -> tensor<2x2x3xf32>
-// CHECK: stablehlo.dynamic_slice {{.*}}sizes = [2, 2, 1]
-// CHECK: stablehlo.dynamic_slice {{.*}}sizes = [2, 1]
+// CHECK: stablehlo.dynamic_slice {{.*}}sizes = [2, 1, 1]
+// CHECK-NOT: stablehlo.dynamic_slice
 module @mesh_only_piece {
   distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<3, 2>, !distributed.physical_comm_axis<2, 1>]
   func.func @main() { return }
