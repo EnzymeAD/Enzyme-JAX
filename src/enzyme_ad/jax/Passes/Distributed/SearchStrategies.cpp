@@ -18,6 +18,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -57,12 +58,43 @@ static void logConvergenceTrace(const lns::ConvergenceTrace &trace,
       if (accountsMemory)
         llvm::errs() << ", overflow " << standing.overflow << " B";
     }
+    if (change.significant)
+      llvm::errs() << ", significant";
     if (change.gain)
       llvm::errs() << ", gain " << llvm::format("%g", *change.gain);
     llvm::errs() << ", after " << effort.moves << " moves, " << effort.rollouts
                  << " rollouts, " << effort.plans << " plans, "
                  << effort.restarts << " restarts\n";
   }
+}
+
+// log-progress's early stop line under early-stop=on or check: which rule
+// held first and where, the best then and, under check, what the rest of the
+// budget found after (lns::foundAfterStop). Like the trace lines, it holds
+// only what a seed fixes.
+static void logEarlyStop(const lns::ConvergenceTrace &trace,
+                         lns::EarlyStopMode mode) {
+  if (mode == lns::EarlyStopMode::Off)
+    return;
+  llvm::errs() << "distributed-search-strategies: lns early stop: "
+               << lns::describeEarlyStopMode(mode) << ", ";
+  if (!trace.stop) {
+    llvm::errs() << "not reached\n";
+    return;
+  }
+  const lns::ConvergenceTrace::Effort &effort = trace.stop->effort;
+  llvm::errs() << (mode == lns::EarlyStopMode::On ? "stopped" : "would stop")
+               << " by " << lns::describeEarlyStopRule(trace.stop->rule)
+               << " after " << effort.moves << " moves, " << effort.rollouts
+               << " rollouts, " << effort.restarts << " restarts, best uid "
+               << trace.bests[trace.stop->bests - 1].standing.uid;
+  if (mode == lns::EarlyStopMode::Check) {
+    lns::FoundAfterStop after = lns::foundAfterStop(trace);
+    llvm::errs() << "; then " << after.bests << " bests";
+    if (after.gain)
+      llvm::errs() << ", gain " << llvm::format("%g", *after.gain);
+  }
+  llvm::errs() << "\n";
 }
 
 // Writes <loggingRoot>/Main/logical_axes.json: every logical/device-local
@@ -391,6 +423,32 @@ struct DistributedSearchStrategiesPass
              << "distributed-search-strategies: destroy-fraction must be in "
                 "(0, 1], got "
              << general(destroyFraction);
+    if (!lns::parseEarlyStopMode(earlyStop))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown early-stop '"
+             << earlyStop << "' (known: on, off, check)";
+    if (!(earlyStopEpsilon >= 0 && earlyStopEpsilon < 1))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: early-stop-epsilon must be in "
+                "[0, 1), got "
+             << general(earlyStopEpsilon);
+    if (!(std::isfinite(earlyStopFactor) && earlyStopFactor >= 0))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: early-stop-factor must be "
+                "finite and non-negative, got "
+             << general(earlyStopFactor);
+    if (earlyStopMinStall > std::numeric_limits<unsigned>::max())
+      return moduleOp.emitError()
+             << "distributed-search-strategies: early-stop-min-stall must be "
+                "at most "
+             << std::numeric_limits<unsigned>::max() << ", got "
+             << earlyStopMinStall.getValue();
+    if (earlyStopIdleMoves > std::numeric_limits<unsigned>::max())
+      return moduleOp.emitError()
+             << "distributed-search-strategies: early-stop-idle-moves must be "
+                "at most "
+             << std::numeric_limits<unsigned>::max() << ", got "
+             << earlyStopIdleMoves.getValue();
     if (!lns::parseChunkMode(chunks))
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown chunks '" << chunks
@@ -494,6 +552,16 @@ struct DistributedSearchStrategiesPass
     options.settings.destroyFraction = destroyFraction;
     options.settings.patience = patience;
     options.settings.walk = bindingWalk;
+    options.settings.earlyStop.mode = *lns::parseEarlyStopMode(earlyStop);
+    options.settings.earlyStop.epsilon = earlyStopEpsilon;
+    options.settings.earlyStop.restarts = earlyStopRestarts;
+    if (earlyStopMinStall >= 0)
+      options.settings.earlyStop.minStall =
+          static_cast<unsigned>(earlyStopMinStall);
+    options.settings.earlyStop.factor = earlyStopFactor;
+    if (earlyStopIdleMoves >= 0)
+      options.settings.earlyStop.idleMoves =
+          static_cast<unsigned>(earlyStopIdleMoves);
     options.dumpKernelModulesTo = dumpKernelModulesTo;
     // checkStrategyOptions has parsed these.
     options.partCache = *lns::parsePartCacheMode(partCache);
@@ -642,6 +710,7 @@ struct DistributedSearchStrategiesPass
         llvm::errs() << "\n";
       }
       logConvergenceTrace(winner->trace, winner->capacity || memoryCheck);
+      logEarlyStop(winner->trace, options.settings.earlyStop.mode);
     }
   }
 

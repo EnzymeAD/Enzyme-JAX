@@ -92,7 +92,8 @@
 // On two link classes a restart can make current a plan that splits the two
 // contracting axes over the slow and the fast link, where merging them onto
 // the fast one gains on the model: the fix is used, and the winner applies.
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.fix/with module-name=fixmod" --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=2000 lns-destroys=fix,random" %s -o %t.fix/with.out
+// The early stop is off, so that the search spends its moves on restarts.
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.fix/with module-name=fixmod" --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=2000 lns-destroys=fix,random early-stop=off" %s -o %t.fix/with.out
 // RUN: FileCheck %s --check-prefix=WINNER < %t.fix/with.out
 // RUN: cat %t.fix/with/fixmod-*/Main/info.json | FileCheck %s --check-prefix=WITH_FIX
 // WITH_FIX: "fix":{"unavailable":{{[0-9]+}},"used":{{[1-9][0-9]*}}}
