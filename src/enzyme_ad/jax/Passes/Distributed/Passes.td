@@ -213,8 +213,8 @@ def ConvertMainToDistributedFunctionPass
            "it meets at an edge, instead of making the tensor's whole class "
            "local, so the tensor stays sharded and materialization gathers "
            "it at the edge. Without it, an op digit that must stay whole (a "
-           "scatter's indexed table dimension, an rng_bit_generator's output) "
-           "localizes every dimension it meets. Records "
+           "dynamic_update_slice's updated dimension, an rng_bit_generator's "
+           "output) localizes every dimension it meets. Records "
            "distributed.local_edge_breaks on the module for the later axis "
            "analyses, like derive-operators">,
     Option<"verifyShardingCoverage", "verify-sharding-coverage", "bool",

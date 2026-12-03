@@ -652,10 +652,10 @@ kernelChunkDigitRejection(const KernelReading &reading,
       continue;
 
     // An op with a lowering-only base case (an iota, a non-splat constant, a
-    // reshape, a dynamic_slice, a gather) builds what it reads of its position
-    // from the decoded coordinates. Wherever that base case lowers it (the
-    // choice selectBaseCase makes), the chunk digit is as good as any held
-    // digit, whatever the op's Shardy rule says, provided:
+    // reshape, a dynamic_slice, a gather, a scatter) builds what it reads of
+    // its position from the decoded coordinates. Wherever that base case
+    // lowers it (the choice selectBaseCase makes), the chunk digit is as good
+    // as any held digit, whatever the op's Shardy rule says, provided:
     // - the base case admits the chunk's placement;
     // - some result keeps the chunk, since a chunk can't sum the partial
     //   results of an op that reduces over it.

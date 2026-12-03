@@ -1,5 +1,6 @@
 #include "Utilities.h"
 
+#include "GrammarKinds/GatherScatter.h"
 #include "GrammarRegistry.h"
 
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
@@ -375,23 +376,59 @@ getIndexedDimensions(::mlir::stablehlo::ScatterOp scatter) {
   return indexed;
 }
 
-// The collapsed dimensions of a gather that its start indices index: the
-// reduction factors of Shardy's rule that the gather's base case lowers
-// (GrammarKinds/Gather.cpp).
+// The factors of `rule`, a gather's or scatter's rule, that its base case
+// lowers from the layout on any mesh (GrammarKinds/Gather.cpp, Scatter.cpp):
+// - a gather's collapsed dimensions that its start indices index, where the
+//   factor is a reduction, when addition has an identity on its element type
+//   (hasReductionIdentity; f8E8M0FNU has no zero);
+// - a scatter's inserted window dimensions that its indices index, where the
+//   factor is pass-through;
+// - a scatter's reduction factors on no input dimension (its index batch
+//   dimensions), which Shardy's rule makes reductions only for a combiner it
+//   recognizes.
 static ::llvm::SmallVector<int64_t>
-getIndexedCollapsedDimensions(::mlir::stablehlo::GatherOp gather) {
-  ::mlir::stablehlo::GatherDimensionNumbersAttr dimensionNumbers =
-      gather.getDimensionNumbers();
-  ::llvm::SmallVector<int64_t> dimensions;
-  for (int64_t dimension : dimensionNumbers.getCollapsedSliceDims())
-    if (::llvm::is_contained(dimensionNumbers.getStartIndexMap(), dimension))
-      dimensions.push_back(dimension);
-  return dimensions;
+getBaseCaseFactors(::mlir::Operation *op,
+                   ::mlir::sdy::OpShardingRuleAttr rule) {
+  // The gather's operand and the scatter's first input are operand 0.
+  ::mlir::sdy::TensorMappingAttr mapping = rule.getOperandMapping(0);
+  ::llvm::SmallVector<int64_t> factors;
+  auto addIndexed = [&](::llvm::ArrayRef<int64_t> collapsedDims,
+                        ::llvm::ArrayRef<int64_t> indexMap,
+                        ::mlir::sdy::FactorType type) {
+    for (int64_t dimension : collapsedDims)
+      if (::llvm::is_contained(indexMap, dimension))
+        for (int64_t factor :
+             mapping.getDimMappings()[dimension].getFactorIndices())
+          if (rule.getFactorType(factor) == type)
+            factors.push_back(factor);
+  };
+  if (auto gather = dyn_cast<::mlir::stablehlo::GatherOp>(op)) {
+    ::mlir::stablehlo::GatherDimensionNumbersAttr numbers =
+        gather.getDimensionNumbers();
+    if (hasReductionIdentity(gather->getResultTypes(),
+                             ::mlir::stablehlo::ReduceOpKind::Add))
+      addIndexed(numbers.getCollapsedSliceDims(), numbers.getStartIndexMap(),
+                 ::mlir::sdy::FactorType::kReduction);
+  } else if (auto scatter = dyn_cast<::mlir::stablehlo::ScatterOp>(op)) {
+    ::mlir::stablehlo::ScatterDimensionNumbersAttr numbers =
+        scatter.getScatterDimensionNumbers();
+    addIndexed(numbers.getInsertedWindowDims(),
+               numbers.getScatterDimsToOperandDims(),
+               ::mlir::sdy::FactorType::kPassThrough);
+    for (int64_t factor : rule.getReductionFactors())
+      if (::llvm::none_of(mapping.getDimMappings(),
+                          [&](::mlir::sdy::DimMappingAttr dimension) {
+                            return ::llvm::is_contained(
+                                dimension.getFactorIndices(), factor);
+                          }))
+        factors.push_back(factor);
+  }
+  return factors;
 }
 
 // `rule` with the factors of a gather's or scatter's indexed operand
-// dimensions, and its reduction factors, made need-replication, except the
-// reduction factors of a gather's indexed collapsed dimensions.
+// dimensions, and its reduction factors, made need-replication, except those
+// its base case lowers (getBaseCaseFactors).
 //
 // Shardy's lowering of these factors reads the device's position:
 // - a held indexed dimension shifts the indices by the device's offset, and a
@@ -404,40 +441,33 @@ getIndexedCollapsedDimensions(::mlir::stablehlo::GatherOp gather) {
 // Those positions are right only on a contiguous layout over a mesh numbered
 // row-major, and the per-device lowering hands Shardy other layouts too. The
 // factors left shardable need no position (whole offset or update window
-// dimensions, index batch and explicit batch dimensions, except a scatter's
-// index batch), or are a gather's indexed collapsed dimensions whose factor is
-// a reduction, which the gather's base case lowers from the layout on any
-// mesh: holding such a factor leaves the result partial, which selects the
-// base case (hasPartialResults).
+// dimensions, index batch and explicit batch dimensions), or are lowered by
+// the op's base case, which reads positions from the layout on any mesh.
+// Holding one selects the base case: a gather's or a scatter's held reduction
+// factor leaves the result partial (hasPartialResults), and a scatter's held
+// indexed dimension is held on its result (needsBaseCase).
 //
 // The indexed dimensions come from the op's dimension numbers rather than the
-// rule's factor types, so a custom rule can't open them: one that makes an
-// indexed collapsed dimension pass-through would let it be held on the result
-// too, which no partial result routes to the base case. The scatter's index
-// batch and partially sliced non-indexed dimensions stay closed through the
-// factor types of Shardy's own rule.
+// rule's factor types, so a custom rule can't open them: one that makes a
+// gather's indexed collapsed dimension pass-through would let it be held on
+// the result too, which no partial result routes to the base case. Partially
+// sliced non-indexed dimensions stay closed through the factor types of
+// Shardy's own rule.
 static ::mlir::sdy::OpShardingRuleAttr
 replicateIndexedFactors(::mlir::Operation *op,
                         ::mlir::sdy::OpShardingRuleAttr rule) {
-  ::llvm::SmallVector<int64_t> indexed, lowered;
-  if (auto gather = dyn_cast<::mlir::stablehlo::GatherOp>(op)) {
+  ::llvm::SmallVector<int64_t> indexed;
+  if (auto gather = dyn_cast<::mlir::stablehlo::GatherOp>(op))
     indexed = getIndexedDimensions(gather);
-    lowered = getIndexedCollapsedDimensions(gather);
-  } else if (auto scatter = dyn_cast<::mlir::stablehlo::ScatterOp>(op)) {
+  else if (auto scatter = dyn_cast<::mlir::stablehlo::ScatterOp>(op))
     indexed = getIndexedDimensions(scatter);
-  } else {
+  else
     return rule;
-  }
-  // The gather's operand and the scatter's first input are operand 0.
+  ::llvm::SmallVector<int64_t> lowered = getBaseCaseFactors(op, rule);
   ::mlir::sdy::TensorMappingAttr mapping = rule.getOperandMapping(0);
-  ::llvm::SmallVector<int64_t> loweredFactors;
-  for (int64_t dimension : lowered)
-    ::llvm::append_range(
-        loweredFactors, mapping.getDimMappings()[dimension].getFactorIndices());
   ::llvm::SmallVector<int64_t> factors;
   auto close = [&](int64_t factor) {
-    if (!rule.isReductionFactor(factor) ||
-        !::llvm::is_contained(loweredFactors, factor))
+    if (!::llvm::is_contained(lowered, factor))
       factors.push_back(factor);
   };
   for (int64_t dimension : indexed)
@@ -497,6 +527,25 @@ classifyReduceAndRestrictRule(::mlir::stablehlo::ReduceOp reduceOp,
   return kind;
 }
 
+// The kind of reduction `scatter`'s combiner performs, restricting `rule` to
+// match: the kind of the combiner's one associative op over its two arguments
+// (classifyReduceBlockKind). The base case reduces over a held index batch
+// dimension by filling every device but one with the combiner's identity, so
+// the reduction factors are made need-replication when the kind has no
+// identity on some input's element type (hasReductionIdentity): combiners this
+// doesn't classify (overwrite, variadic), and complex max and min.
+static ::mlir::stablehlo::ReduceOpKind
+classifyScatterAndRestrictRule(::mlir::stablehlo::ScatterOp scatter,
+                               ::mlir::sdy::OpShardingRuleAttr &rule) {
+  ::mlir::stablehlo::ReduceOpKind kind =
+      ::mlir::stablehlo::classifyReduceBlockKind(
+          scatter.getUpdateComputation().front());
+  if (!rule.getReductionFactors().empty() &&
+      !hasReductionIdentity(scatter.getInputs().getTypes(), kind))
+    rule = replicateFactors(rule, rule.getReductionFactors());
+  return kind;
+}
+
 // `op`'s rule before the restrictions getOrSynthesizeOpShardingRule applies,
 // from the first source that has one:
 // - a custom rule on the op: the frontend's statement about this op, which
@@ -540,15 +589,15 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
       getGrammarRegistry(op->getContext()).lookupLoweringOnlyEntry(op);
 
   // The rule only says which factors are reductions. How partial results are
-  // combined comes from the op: a reduce uses its own body (max, min, ...),
-  // and every other op with a reduction factor (dot_general's contraction)
-  // sums.
+  // combined comes from the op: a reduce uses its own body (max, min, ...), a
+  // scatter its combiner, and every other op with a reduction factor
+  // (dot_general's contraction) sums.
   if (auto shardingRule = getBaseShardingRule(op, entry)) {
     // A pad, dynamic_update_slice, rotate or update_without_corners can't run
     // block by block along a dimension it moves data or reads positions along.
     shardingRule = replicateDataMovingFactors(op, shardingRule);
-    // Nor can a gather or scatter along a dimension it indexes, except a
-    // gather's indexed collapsed dimension, which its base case lowers.
+    // Nor can a gather or scatter along a dimension it indexes, except those
+    // its base case lowers.
     shardingRule = replicateIndexedFactors(op, shardingRule);
     // Nor can an rng_bit_generator's output or a solver's matrices.
     if (::llvm::SmallVector<int64_t> whole =
@@ -563,6 +612,8 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
       reductionBody = std::make_shared<::mlir::Region>();
       ::mlir::IRMapping regionMapper;
       reduceOp.getRegion().cloneInto(reductionBody.get(), regionMapper);
+    } else if (auto scatter = dyn_cast<::mlir::stablehlo::ScatterOp>(op)) {
+      reductionKind = classifyScatterAndRestrictRule(scatter, shardingRule);
     }
     return {shardingRule, reductionKind, std::move(reductionBody)};
   }

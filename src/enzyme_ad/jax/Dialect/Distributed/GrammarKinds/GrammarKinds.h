@@ -90,6 +90,14 @@ void registerDynamicSliceKind(GrammarRegistry &registry);
 // Shardy's lowering assumes a contiguous one on a mesh numbered row-major.
 void registerGatherKind(GrammarRegistry &registry);
 
+// Registers the per-device base case of `stablehlo.scatter` (Scatter.cpp),
+// which lowers a scatter that holds an indexed inserted dimension or reduces
+// over the mesh digits holding an index batch dimension: it reads each index's
+// owner from the layout and identity-fills the inputs of all devices but one,
+// where Shardy's lowering assumes a contiguous layout on a mesh numbered
+// row-major.
+void registerScatterKind(GrammarRegistry &registry);
+
 // Registers the per-device base case of the batched custom calls that
 // isBatchedCustomCall recognizes (Solver.h). It also makes their non-batch
 // dimensions need-replication (GrammarKindEntry::wholeFactors), since each
