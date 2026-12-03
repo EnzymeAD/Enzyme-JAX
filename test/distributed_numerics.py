@@ -681,6 +681,60 @@ distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!p0]
 """
 
 
+# EDGE_PROGRAM on a 2x12 tensor whose dimension 1 is the device-local factors
+# 3·4, with the producer adding an iota along dimension 1, so it reads its
+# chunk coordinate. The producer and the all-gather run in 6 chunks, the 3
+# whole and the major 2 of the 4: two chunk-axis digits of unlike extents, so
+# a swapped decode order changes the result. The consumer runs in 3, reading
+# each chunk through a join of two.
+DIGIT_GROUP_EDGE_PROGRAM = """
+!p0 = !distributed.physical_comm_axis<2, 1>
+!l2 = !distributed.device_local_axis<2>
+!l12 = !distributed.device_local_axis<12>
+module {
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!p0]
+%p = distributed.GetPhysicalMeshAxes @mesh0 : !p0
+%fp = axis.factor %p : !p0 <2, 1>
+%held = axis.product (%fp : !axis.axis_factor<!p0, 2, 1>)
+%l12 = distributed.DeviceLocalAxis 12 : <12>
+%f3 = axis.factor %l12 : !l12 <3, 4>
+%f4 = axis.factor %l12 : !l12 <4, 1>
+%s3 = axis.product (%f3 : !axis.axis_factor<!l12, 3, 4>)
+%s4 = axis.product (%f4 : !axis.axis_factor<!l12, 4, 1>)
+%local12 = axis.product (%f3 : !axis.axis_factor<!l12, 3, 4>, %f4 : !axis.axis_factor<!l12, 4, 1>)
+%lg = distributed.DeviceLocalAxis 2 : <2>
+%fg = axis.factor %lg : !l2 <2, 1>
+%gathered = axis.product (%fg : !axis.axis_factor<!l2, 2, 1>)
+%mesh_in = axis.product (%fp : !axis.axis_factor<!p0, 2, 1>, %f3 : !axis.axis_factor<!l12, 3, 4>, %f4 : !axis.axis_factor<!l12, 4, 1>)
+%mesh_out = axis.product (%fg : !axis.axis_factor<!l2, 2, 1>, %f3 : !axis.axis_factor<!l12, 3, 4>, %f4 : !axis.axis_factor<!l12, 4, 1>)
+%map = axis.map %mesh_in to %mesh_out : [!axis.factor_group<24>] [!axis.factor_group<24>]
+"distributed.DistributedFunction"(%held, %local12, %gathered, %local12) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, function_type = (tensor<2x12xf32>) -> tensor<2x12xf32>, output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[2], [3]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+^bb0(%g: tensor<2x12xf32>):
+  %x = distributed.CastGlobalToLocal %g axes (%held : !axis.factor_group<2>, %local12 : !axis.factor_group<12>) : tensor<2x12xf32> -> tensor<1x1xf32>
+  %a = distributed.DistributedKernel (%x : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %s3 : !axis.factor_group<3>, %s4 : !axis.factor_group<4>) {
+  ^bb0(%arg: tensor<2x12xf32>):
+    %c = stablehlo.iota dim = 1 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>} : tensor<2x12xf32>
+    %s = stablehlo.add %arg, %c {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>} : tensor<2x12xf32>
+    distributed.DistributedYield (%s : tensor<2x12xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 3, 2>, stage = 0, position = 0}}
+  %h = distributed.Collective %a : tensor<1x1xf32> on %mesh_in : <24> to tensor<1x1xf32> on %mesh_out : <24> reduces () maps %map : !axis.map
+  %e = distributed.Await %h {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 3, 2>, stage = 0, position = 1}} : <tensor<1x1xf32>> -> tensor<1x1xf32>
+  %b = distributed.DistributedKernel (%e : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>
+    axes (%gathered : !axis.factor_group<2>, %s3 : !axis.factor_group<3>, %s4 : !axis.factor_group<4>) {
+  ^bb0(%arg: tensor<2x12xf32>):
+    %s = stablehlo.multiply %arg, %arg {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1, 2]] : unreduced_axes = []>]>} : tensor<2x12xf32>
+    distributed.DistributedYield (%s : tensor<2x12xf32>)
+  } {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 3>, stage = 1, position = 0}}
+  %r = distributed.CastLocalToGlobal %b axes (%gathered : !axis.factor_group<2>, %local12 : !axis.factor_group<12>) : tensor<1x1xf32> -> tensor<2x12xf32>
+  distributed.DistributedYield (%r : tensor<2x12xf32>)
+}) : (!axis.factor_group<2>, !axis.factor_group<12>, !axis.factor_group<2>, !axis.factor_group<12>) -> ()
+}
+"""
+
+
 def without_chunks(module):
     """`module` with its distributed.chunk attributes removed: a unit's list
     of per-term items and a kernel's or edge's own item."""
@@ -716,6 +770,16 @@ CHUNKED_PROGRAMS = {
         2,
         [((2, 8), jnp.float32)],
         lambda x: (np.sin(x) ** 2,),
+    ),
+    # The same run over two chunk digits of unlike extents, 3 and 2, the
+    # producer reading its chunk coordinate; the consumer regroups the 6
+    # chunks into 3.
+    "kernels_and_edge_digit_group_chunks": PlannedUnit(
+        DIGIT_GROUP_EDGE_PROGRAM,
+        "",
+        2,
+        [((2, 12), jnp.float32)],
+        lambda x: ((x + np.arange(12, dtype=np.float32)) ** 2,),
     ),
 }
 
