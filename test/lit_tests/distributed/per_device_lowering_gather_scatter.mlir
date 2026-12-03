@@ -587,6 +587,72 @@ module @scatter_inserted_held_strided_overwrite {
 
 // -----
 
+// An overwrite scatter over three inserted dimensions, the second and third
+// held on different mesh axes, with unique indices built by padding a Z x 1
+// column (the spelling Oceananigans' exports use): the owner conjoins both held
+// positions' range and owner tests, and a row another device owns is sent past
+// the tile.
+// CHECK-LABEL: module @scatter_inserted_held_two_axes_padded_overwrite
+// CHECK: ^bb0(%[[FIELD:.*]]: tensor<4x4x4xf32>, %[[COLUMN:.*]]: tensor<4x1xi64>, %[[UPD:.*]]: tensor<4xf32>):
+// CHECK: %[[IDS:.*]] = stablehlo.pad %[[COLUMN]]
+// CHECK: %[[A:.*]] = stablehlo.remainder
+// CHECK: %[[B:.*]] = stablehlo.remainder
+// CHECK: %[[Z:.*]] = stablehlo.slice %[[IDS]] [0:4, 0:1]
+// CHECK: %[[Y:.*]] = stablehlo.slice %[[IDS]] [0:4, 1:2]
+// CHECK: %[[X:.*]] = stablehlo.slice %[[IDS]] [0:4, 2:3]
+// CHECK: %[[Y_CLAMPED:.*]] = stablehlo.clamp %{{.*}}, %[[Y]], %{{.*}}
+// CHECK: %[[Y_IN:.*]] = stablehlo.compare EQ, %[[Y]], %[[Y_CLAMPED]]
+// CHECK: %[[Y_BLOCK:.*]] = stablehlo.divide %[[Y_CLAMPED]]
+// CHECK: %[[Y_DEVICE:.*]] = stablehlo.broadcast_in_dim %[[A]]
+// CHECK: %[[Y_OWNER:.*]] = stablehlo.compare EQ, %[[Y_BLOCK]], %[[Y_DEVICE]]
+// CHECK: %[[Y_LOCAL:.*]] = stablehlo.remainder %[[Y_CLAMPED]]
+// CHECK: %[[Y_OWNED:.*]] = stablehlo.and %[[Y_IN]], %[[Y_OWNER]]
+// CHECK: %[[X_CLAMPED:.*]] = stablehlo.clamp %{{.*}}, %[[X]], %{{.*}}
+// CHECK: %[[X_IN:.*]] = stablehlo.compare EQ, %[[X]], %[[X_CLAMPED]]
+// CHECK: %[[X_IN_TOO:.*]] = stablehlo.and %[[Y_OWNED]], %[[X_IN]]
+// CHECK: %[[X_BLOCK:.*]] = stablehlo.divide %[[X_CLAMPED]]
+// CHECK: %[[X_DEVICE:.*]] = stablehlo.broadcast_in_dim %[[B]]
+// CHECK: %[[X_OWNER:.*]] = stablehlo.compare EQ, %[[X_BLOCK]], %[[X_DEVICE]]
+// CHECK: %[[X_LOCAL:.*]] = stablehlo.remainder %[[X_CLAMPED]]
+// CHECK: %[[OWNED:.*]] = stablehlo.and %[[X_IN_TOO]], %[[X_OWNER]]
+// CHECK: %[[PAST:.*]] = stablehlo.constant dense<4> : tensor<4x1xi64>
+// CHECK: %[[Y_START:.*]] = stablehlo.select %[[OWNED]], %[[Y_LOCAL]], %[[PAST]]
+// CHECK: %[[STARTS:.*]] = stablehlo.concatenate %[[Z]], %[[Y_START]], %[[X_LOCAL]], dim = 1
+// CHECK: "stablehlo.scatter"(%[[FIELD]], %[[STARTS]], %[[UPD]])
+// CHECK-SAME: unique_indices = false
+// CHECK-NEXT: ^bb0(%[[OLD:.*]]: tensor<f32>, %[[NEW:.*]]: tensor<f32>):
+// CHECK-NEXT: stablehlo.return %[[NEW]] : tensor<f32>
+module @scatter_inserted_held_two_axes_padded_overwrite {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
+  %p:2 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>
+  %fa = axis.factor %p#0 : !distributed.physical_comm_axis<2, 2> <2, 1>
+  %fb = axis.factor %p#1 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %slot_a = axis.product (%fa : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>)
+  %slot_b = axis.product (%fb : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %none = axis.product ()
+  %g_field = stablehlo.constant dense<1.0> : tensor<4x8x8xf32>
+  %field = distributed.CastGlobalToLocal %g_field axes (%none : !axis.factor_group<1>, %slot_a : !axis.factor_group<2>, %slot_b : !axis.factor_group<2>) : tensor<4x8x8xf32> -> tensor<4x4x4xf32>
+  %column = stablehlo.constant dense<[[0], [1], [2], [3]]> : tensor<4x1xi64>
+  %upd = stablehlo.constant dense<0.0> : tensor<4xf32>
+  %r = distributed.DistributedKernel (%field : tensor<4x4x4xf32>, %column : tensor<4x1xi64>, %upd : tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [[]] : unreduced_axes = []>]>
+    -> (tensor<4x4x4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0], [1]] : unreduced_axes = []>]>
+    axes (%slot_a : !axis.factor_group<2>, %slot_b : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<4x8x8xf32>, %arg1: tensor<4x1xi64>, %arg2: tensor<4xf32>):
+    %zero = stablehlo.constant {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [] : unreduced_axes = []>]>} dense<0> : tensor<i64>
+    %ids = stablehlo.pad %arg1, %zero, low = [0, 0], high = [0, 2], interior = [0, 0] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], []] : unreduced_axes = []>]>} : (tensor<4x1xi64>, tensor<i64>) -> tensor<4x3xi64>
+    %s = "stablehlo.scatter"(%arg0, %ids, %arg2) <{scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0, 1, 2], scatter_dims_to_operand_dims = [0, 1, 2], index_vector_dim = 1>, indices_are_sorted = false, unique_indices = true}> ({
+    ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+      stablehlo.return %b : tensor<f32>
+    }) {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [[]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0], [1]] : unreduced_axes = []>]>} : (tensor<4x8x8xf32>, tensor<4x3xi64>, tensor<4xf32>) -> tensor<4x8x8xf32>
+    distributed.DistributedYield (%s : tensor<4x8x8xf32>)
+  }
+}
+
+// -----
+
 // A scatter-add whose index batch dimension (the edges) is held by the mesh
 // axis, in the form the search leaves it: the result lists the axis nowhere,
 // so the scatter reduces over it. The device at coordinate 0 scatters its
