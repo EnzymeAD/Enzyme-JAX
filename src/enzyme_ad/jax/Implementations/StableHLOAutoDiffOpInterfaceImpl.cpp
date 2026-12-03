@@ -2323,13 +2323,12 @@ public:
             builder, loc, cachedValue, zero, ComparisonDirection::EQ);
         Value safeVal = stablehlo::SelectOp::create(builder, loc, valIsZero,
                                                     makeOne(inTy), cachedValue);
-        Value valZeroCnt = stablehlo::SelectOp::create(
-            builder, loc, valIsZero,
-            stablehlo::ConstantOp::create(
-                builder, loc, cntInTy, cast<ElementsAttr>(makeAttr(cntInTy, 1))),
-            stablehlo::ConstantOp::create(
-                builder, loc, cntInTy,
-                cast<ElementsAttr>(makeAttr(cntInTy, 0))));
+        Value oneCnt = stablehlo::ConstantOp::create(
+            builder, loc, cntInTy, cast<ElementsAttr>(makeAttr(cntInTy, 1)));
+        Value zeroCnt = stablehlo::ConstantOp::create(
+            builder, loc, cntInTy, cast<ElementsAttr>(makeAttr(cntInTy, 0)));
+        Value valZeroCnt = stablehlo::SelectOp::create(builder, loc, valIsZero,
+                                                       oneCnt, zeroCnt);
         Value zeroCntScalar = stablehlo::ConstantOp::create(
             builder, loc, cntScalarTy,
             cast<ElementsAttr>(makeAttr(cntScalarTy, 0)));
