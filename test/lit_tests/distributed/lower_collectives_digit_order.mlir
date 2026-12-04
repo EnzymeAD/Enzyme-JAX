@@ -1,4 +1,5 @@
 // RUN: enzymexlamlir-opt --split-input-file --distributed-atomize-collectives --distributed-lower-collectives %s | FileCheck %s
+// RUN: enzymexlamlir-opt --split-input-file --distributed-atomize-collectives --distributed-lower-collectives=one-call=false %s | FileCheck %s --check-prefix=PER-STEP
 // RUN: enzymexlamlir-opt --split-input-file --distributed-atomize-collectives --distributed-print-collective-plan=chain=true %s 2>&1 >/dev/null | FileCheck %s --check-prefix=PLAN
 
 // distributed-lower-collectives runs a collective's chain on its tile in
@@ -6,8 +7,13 @@
 // gathers or exchanges the digit the collective's map names, on that digit's
 // own dimension, and a gathered digit lands where the output tile needs it.
 // So no step moves a digit before it acts, and only a device-local
-// relabeling ends in a transpose. The RUN line atomizes the input first, since
+// relabeling ends in a transpose. The RUN lines atomize the input first, since
 // planning requires an atomic collective.
+//
+// The PER-STEP cases are peels whose chains hold only peels and all-reduces.
+// The default lowering emits such a chain as one all_reduce
+// (lower_collectives_calls.mlir), so how a peel shards the tile's digits is
+// checked here with one-call=false.
 
 // A local slice of the column digit of a 4x16 tile: the slice cuts
 // dimension 1 of the 4x4x4 digit view, keeping every row.
@@ -725,17 +731,17 @@ module @peel_splits_one_digit {
 // A peel of extent 4 over a 2x3x2x2 tile prefers the two adjacent extent-2
 // digits (dimensions 2 and 3) over the first ones it could combine, so it
 // merges them without a transpose.
-// CHECK-LABEL: module @peel_prefers_adjacent_digits {
-// CHECK: %[[MERGED:.+]] = stablehlo.reshape %{{.+}} : (tensor<2x3x2x2xi8>) -> tensor<2x3x4xi8>
-// CHECK: "stablehlo.reduce_scatter"(%[[MERGED]])
-// CHECK-SAME: scatter_dimension = 2
-// CHECK: }) {{.*}}: (tensor<2x3x4xi8>) -> tensor<2x3x1xi8>
-// CHECK: "stablehlo.all_reduce"
-// CHECK: %[[GATHERED:.+]] = "stablehlo.all_gather"
-// CHECK-SAME: all_gather_dim = 2
-// CHECK-SAME: (tensor<2x3x1xi8>) -> tensor<2x3x4xi8>
-// CHECK: stablehlo.reshape %[[GATHERED]] : (tensor<2x3x4xi8>) -> tensor<2x3x2x2xi8>
-// CHECK-NOT: stablehlo.transpose
+// PER-STEP-LABEL: module @peel_prefers_adjacent_digits {
+// PER-STEP: %[[MERGED:.+]] = stablehlo.reshape %{{.+}} : (tensor<2x3x2x2xi8>) -> tensor<2x3x4xi8>
+// PER-STEP: "stablehlo.reduce_scatter"(%[[MERGED]])
+// PER-STEP-SAME: scatter_dimension = 2
+// PER-STEP: }) {{.*}}: (tensor<2x3x4xi8>) -> tensor<2x3x1xi8>
+// PER-STEP: "stablehlo.all_reduce"
+// PER-STEP: %[[GATHERED:.+]] = "stablehlo.all_gather"
+// PER-STEP-SAME: all_gather_dim = 2
+// PER-STEP-SAME: (tensor<2x3x1xi8>) -> tensor<2x3x4xi8>
+// PER-STEP: stablehlo.reshape %[[GATHERED]] : (tensor<2x3x4xi8>) -> tensor<2x3x2x2xi8>
+// PER-STEP-NOT: stablehlo.transpose
 module @peel_prefers_adjacent_digits {
   distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [8.0, 0.1]}
 
@@ -803,18 +809,18 @@ module @peel_prefers_adjacent_digits {
 // A peel of extent 4 over a 2x3x5x2 tile takes the two extent-2 digits, which
 // the 3 and the 5 separate. A transpose brings them together before the merge,
 // and the inverse transpose after the gather puts them back.
-// CHECK-LABEL: module @peel_transposes_separated_factors {
-// CHECK: %[[TOGETHER:.+]] = stablehlo.transpose %{{.+}}, dims = [1, 2, 0, 3] : (tensor<2x3x5x2xi8>) -> tensor<3x5x2x2xi8>
-// CHECK: %[[MERGED:.+]] = stablehlo.reshape %[[TOGETHER]] : (tensor<3x5x2x2xi8>) -> tensor<3x5x4xi8>
-// CHECK: "stablehlo.reduce_scatter"(%[[MERGED]])
-// CHECK-SAME: scatter_dimension = 2
-// CHECK: }) {{.*}}: (tensor<3x5x4xi8>) -> tensor<3x5x1xi8>
-// CHECK: "stablehlo.all_reduce"
-// CHECK: %[[GATHERED:.+]] = "stablehlo.all_gather"
-// CHECK-SAME: all_gather_dim = 2
-// CHECK-SAME: (tensor<3x5x1xi8>) -> tensor<3x5x4xi8>
-// CHECK: %[[SPLIT:.+]] = stablehlo.reshape %[[GATHERED]] : (tensor<3x5x4xi8>) -> tensor<3x5x2x2xi8>
-// CHECK: stablehlo.transpose %[[SPLIT]], dims = [2, 0, 1, 3] : (tensor<3x5x2x2xi8>) -> tensor<2x3x5x2xi8>
+// PER-STEP-LABEL: module @peel_transposes_separated_factors {
+// PER-STEP: %[[TOGETHER:.+]] = stablehlo.transpose %{{.+}}, dims = [1, 2, 0, 3] : (tensor<2x3x5x2xi8>) -> tensor<3x5x2x2xi8>
+// PER-STEP: %[[MERGED:.+]] = stablehlo.reshape %[[TOGETHER]] : (tensor<3x5x2x2xi8>) -> tensor<3x5x4xi8>
+// PER-STEP: "stablehlo.reduce_scatter"(%[[MERGED]])
+// PER-STEP-SAME: scatter_dimension = 2
+// PER-STEP: }) {{.*}}: (tensor<3x5x4xi8>) -> tensor<3x5x1xi8>
+// PER-STEP: "stablehlo.all_reduce"
+// PER-STEP: %[[GATHERED:.+]] = "stablehlo.all_gather"
+// PER-STEP-SAME: all_gather_dim = 2
+// PER-STEP-SAME: (tensor<3x5x1xi8>) -> tensor<3x5x4xi8>
+// PER-STEP: %[[SPLIT:.+]] = stablehlo.reshape %[[GATHERED]] : (tensor<3x5x4xi8>) -> tensor<3x5x2x2xi8>
+// PER-STEP: stablehlo.transpose %[[SPLIT]], dims = [2, 0, 1, 3] : (tensor<3x5x2x2xi8>) -> tensor<2x3x5x2xi8>
 module @peel_transposes_separated_factors {
   distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [8.0, 0.1]}
 
@@ -882,20 +888,20 @@ module @peel_transposes_separated_factors {
 // Two nested peels, on p0 and p1, around an all-reduce on p2, share the tile's
 // one digit through disjoint factors: each takes a factor of 2 from what the
 // other left, and each gather restores its own.
-// CHECK-LABEL: module @peels_share_one_digit {
-// CHECK: "stablehlo.reduce_scatter"
-// CHECK-SAME: replica_groups = dense<{{\[}}[0, 4], [1, 5], [2, 6], [3, 7]]>
-// CHECK: }) {{.*}}: (tensor<4096xi8>) -> tensor<2048xi8>
-// CHECK: "stablehlo.reduce_scatter"
-// CHECK-SAME: replica_groups = dense<{{\[}}[0, 2], [1, 3], [4, 6], [5, 7]]>
-// CHECK: }) {{.*}}: (tensor<2048xi8>) -> tensor<1024xi8>
-// CHECK: "stablehlo.all_reduce"
-// CHECK: "stablehlo.all_gather"
-// CHECK-SAME: replica_groups = dense<{{\[}}[0, 2], [1, 3], [4, 6], [5, 7]]>
-// CHECK-SAME: (tensor<1024xi8>) -> tensor<2048xi8>
-// CHECK: "stablehlo.all_gather"
-// CHECK-SAME: replica_groups = dense<{{\[}}[0, 4], [1, 5], [2, 6], [3, 7]]>
-// CHECK-SAME: (tensor<2048xi8>) -> tensor<4096xi8>
+// PER-STEP-LABEL: module @peels_share_one_digit {
+// PER-STEP: "stablehlo.reduce_scatter"
+// PER-STEP-SAME: replica_groups = dense<{{\[}}[0, 4], [1, 5], [2, 6], [3, 7]]>
+// PER-STEP: }) {{.*}}: (tensor<4096xi8>) -> tensor<2048xi8>
+// PER-STEP: "stablehlo.reduce_scatter"
+// PER-STEP-SAME: replica_groups = dense<{{\[}}[0, 2], [1, 3], [4, 6], [5, 7]]>
+// PER-STEP: }) {{.*}}: (tensor<2048xi8>) -> tensor<1024xi8>
+// PER-STEP: "stablehlo.all_reduce"
+// PER-STEP: "stablehlo.all_gather"
+// PER-STEP-SAME: replica_groups = dense<{{\[}}[0, 2], [1, 3], [4, 6], [5, 7]]>
+// PER-STEP-SAME: (tensor<1024xi8>) -> tensor<2048xi8>
+// PER-STEP: "stablehlo.all_gather"
+// PER-STEP-SAME: replica_groups = dense<{{\[}}[0, 4], [1, 5], [2, 6], [3, 7]]>
+// PER-STEP-SAME: (tensor<2048xi8>) -> tensor<4096xi8>
 module @peels_share_one_digit {
   distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [8.0, 1.0, 0.1]}
 
@@ -952,22 +958,22 @@ module @peels_share_one_digit {
 // all of the extent-2 row digit (merged with the column digit after it), and
 // the inner one, on p1, takes the major 2 of the column digit. The outer
 // peel's shard survives the inner one closing, and its gather restores it.
-// CHECK-LABEL: module @peels_shard_separate_digits {
-// CHECK: %[[MERGED:.+]] = stablehlo.reshape %{{.+}} : (tensor<2x2048xi8>) -> tensor<4096xi8>
-// CHECK: "stablehlo.reduce_scatter"(%[[MERGED]])
-// CHECK-SAME: replica_groups = dense<{{\[}}[0, 4], [1, 5], [2, 6], [3, 7]]>
-// CHECK: }) {{.*}}: (tensor<4096xi8>) -> tensor<2048xi8>
-// CHECK: "stablehlo.reduce_scatter"
-// CHECK-SAME: replica_groups = dense<{{\[}}[0, 2], [1, 3], [4, 6], [5, 7]]>
-// CHECK: }) {{.*}}: (tensor<2048xi8>) -> tensor<1024xi8>
-// CHECK: "stablehlo.all_reduce"
-// CHECK: "stablehlo.all_gather"
-// CHECK-SAME: replica_groups = dense<{{\[}}[0, 2], [1, 3], [4, 6], [5, 7]]>
-// CHECK-SAME: (tensor<1024xi8>) -> tensor<2048xi8>
-// CHECK: %[[GATHERED:.+]] = "stablehlo.all_gather"
-// CHECK-SAME: replica_groups = dense<{{\[}}[0, 4], [1, 5], [2, 6], [3, 7]]>
-// CHECK-SAME: (tensor<2048xi8>) -> tensor<4096xi8>
-// CHECK: stablehlo.reshape %[[GATHERED]] : (tensor<4096xi8>) -> tensor<2x2048xi8>
+// PER-STEP-LABEL: module @peels_shard_separate_digits {
+// PER-STEP: %[[MERGED:.+]] = stablehlo.reshape %{{.+}} : (tensor<2x2048xi8>) -> tensor<4096xi8>
+// PER-STEP: "stablehlo.reduce_scatter"(%[[MERGED]])
+// PER-STEP-SAME: replica_groups = dense<{{\[}}[0, 4], [1, 5], [2, 6], [3, 7]]>
+// PER-STEP: }) {{.*}}: (tensor<4096xi8>) -> tensor<2048xi8>
+// PER-STEP: "stablehlo.reduce_scatter"
+// PER-STEP-SAME: replica_groups = dense<{{\[}}[0, 2], [1, 3], [4, 6], [5, 7]]>
+// PER-STEP: }) {{.*}}: (tensor<2048xi8>) -> tensor<1024xi8>
+// PER-STEP: "stablehlo.all_reduce"
+// PER-STEP: "stablehlo.all_gather"
+// PER-STEP-SAME: replica_groups = dense<{{\[}}[0, 2], [1, 3], [4, 6], [5, 7]]>
+// PER-STEP-SAME: (tensor<1024xi8>) -> tensor<2048xi8>
+// PER-STEP: %[[GATHERED:.+]] = "stablehlo.all_gather"
+// PER-STEP-SAME: replica_groups = dense<{{\[}}[0, 4], [1, 5], [2, 6], [3, 7]]>
+// PER-STEP-SAME: (tensor<2048xi8>) -> tensor<4096xi8>
+// PER-STEP: stablehlo.reshape %[[GATHERED]] : (tensor<4096xi8>) -> tensor<2x2048xi8>
 module @peels_shard_separate_digits {
   distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [8.0, 1.0, 0.1]}
 

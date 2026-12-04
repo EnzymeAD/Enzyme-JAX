@@ -12,8 +12,9 @@ namespace mlir::enzyme::distributed {
 // Per-PrimitiveKind StableHLO op builders for LowerCollectivesPass
 // (LowerCollectives.cpp), which replaces an already-decomposed
 // distributed.Collective's CollectivePlan (CollectiveDecomposer.h) with the
-// real op chain it calls for: one call below per PrimitiveStep, threading
-// each step's result into the next step's operand.
+// real op chain it calls for: one builder below per call of the chain
+// (CollectiveCalls.h), threading each one's result into the next one's
+// operand.
 //
 // The chain's tensor is in digit shape: one dimension per local digit of the
 // chain's ChainDigitModel (CollectiveDecomposer.h), in its order, with
@@ -40,9 +41,10 @@ namespace mlir::enzyme::distributed {
 // coordinate of the device the data came from, and of a shrunk dimension each
 // device keeps the piece at its own coordinate.
 //
-// Every builder emits its step as one plain StableHLO op, except that a run of
-// consecutive local slices shares one op. The ops are synchronous in the IR: a
-// backend schedules the asynchrony itself.
+// Every builder emits its step as one plain StableHLO op. A merged call's step
+// spans its window's atoms, possibly on several physical axes; its replica
+// groups are their product groups, formed like any step's. The ops are
+// synchronous in the IR: a backend schedules the asynchrony itself.
 
 // Builds explicit stablehlo replica groups of global device ids for a
 // decomposed PrimitiveStep: one group per assignment of the device-id digits

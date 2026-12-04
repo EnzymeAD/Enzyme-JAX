@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --distributed-atomize-collectives --distributed-lower-collectives %s | FileCheck %s
+// RUN: enzymexlamlir-opt --distributed-atomize-collectives --distributed-lower-collectives=one-call=false %s | FileCheck %s
 
 // End-to-end regression test for the byte/element-count mix-up in the peel
 // (D17) eligibility check described in decompose_collective_peel_element_count.mlir:
@@ -16,6 +16,8 @@
 // peel, so this lowers to the flat two-step chain below (order fixed by the
 // bandwidth split: the fast atom's all-reduce runs first, matching Smith's
 // rule for two neutral-tier reductions of equal volume run back to back).
+// The RUN line lowers one collective per step (one-call=false): by default
+// both chains would be one all_reduce, which hides whether a peel was chosen.
 // CHECK-LABEL: module @peel_element_count_mismatch {
 // CHECK: %[[IN:.+]] = tensor.empty() : tensor<1xf32>
 // CHECK: %[[FIRST:.+]] = "stablehlo.all_reduce"(%[[IN]])

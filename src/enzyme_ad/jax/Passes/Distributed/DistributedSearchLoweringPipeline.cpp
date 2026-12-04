@@ -128,10 +128,12 @@ void buildDistributedSearchPipelineBeforeCollectiveLowering(
 void buildDistributedSearchLoweringPipeline(OpPassManager &pm,
                                             llvm::StringRef dumpKernelModulesTo,
                                             const UnitLoweringOptions &units,
-                                            bool checkOrder) {
+                                            bool checkOrder, bool oneCall) {
   buildDistributedSearchPipelineBeforeCollectiveLowering(
       pm, dumpKernelModulesTo, units, checkOrder);
-  pm.addPass(createLowerCollectivesPass());
+  LowerCollectivesPassOptions lowerOptions;
+  lowerOptions.oneCall = oneCall;
+  pm.addPass(createLowerCollectivesPass(lowerOptions));
   // The collectives' result-side glue waits at its consumer, as the rollout
   // times a collective's wait.
   pm.addPass(createSinkCollectiveGluePass());
@@ -181,6 +183,10 @@ struct DistributedSearchLoweringPipelineOptions
                      "no longer come in its order before kernel inlining "
                      "(distributed-check-order)."),
       llvm::cl::init(false)};
+  Option<bool> oneCall{
+      *this, "one-call",
+      llvm::cl::desc("Forwarded to distributed-lower-collectives."),
+      llvm::cl::init(true)};
 };
 } // namespace
 
@@ -195,7 +201,7 @@ void registerDistributedSearchLoweringPipeline() {
             pm, options.dumpKernelModulesTo,
             UnitLoweringOptions{options.unitPlans, options.budgetDoublings,
                                 options.segmentPlan, options.checkLoweredUnits},
-            options.checkOrder);
+            options.checkOrder, options.oneCall);
       });
 }
 

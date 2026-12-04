@@ -1,6 +1,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
 
 #include "mlir/Dialect/Utils/IndexingUtils.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/CollectiveCalls.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/CollectiveDecomposer.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
@@ -483,9 +484,11 @@ Value buildPeelGather(OpBuilder &builder, Location loc, Value current,
 }
 
 // Replaces `plan`'s distributed.Collective/Await pair with the real
-// StableHLO op chain its decomposition calls for: one op per PrimitiveStep
-// (CollectivePrimitiveBuilders.h), each step's result threaded into the next
-// step's operand. A run of consecutive local slices is one dynamic_slice.
+// StableHLO op chain its decomposition calls for: one op per call of the chain
+// (chainCalls, CollectiveCalls.h; CollectivePrimitiveBuilders.h), each call's
+// result threaded into the next call's operand. A call is one step, or a run
+// of consecutive local slices as one dynamic_slice, or with `oneCall` a reduce
+// window as one all-reduce over the product group of its atoms.
 //
 // The chain runs in digit shape (see CollectivePrimitiveBuilders.h's file
 // comment), following the plan's ChainDigitModel. A step that acts on a digit
@@ -521,10 +524,11 @@ Value buildPeelGather(OpBuilder &builder, Location loc, Value current,
 // and its gather restores them. When those digits cannot supply the atom's
 // extent, as for a tile already sharded down to scalars, the peel is lowered
 // as an all-reduce at the scatter and nothing at the gather. That moves more
-// data than the plan's cost assumes, but is correct.
+// data than the plan's cost assumes, but is correct. A peel inside a reduce
+// window is neither: the window's all-reduce sums over its atom.
 void lowerCollectivePlan(const CollectivePlan &plan,
                          ArrayRef<PhysicalCommAxisType> meshAxisTypes,
-                         OpBuilder &builder) {
+                         bool oneCall, OpBuilder &builder) {
   DistributedCollectiveOp collective = plan.collective;
   DistributedAwait await = plan.await;
   Location loc = collective.getLoc();
@@ -663,10 +667,15 @@ void lowerCollectivePlan(const CollectivePlan &plan,
     assert(model->local() == wholeStep.local() &&
            "a grouped gather's atom-by-atom replay matches the whole step");
   };
-  for (size_t i = 0; i < plan.chain.size(); ++i) {
-    const PrimitiveStep &step = plan.chain[i];
+  for (const ChainCall &call :
+       chainCalls(plan.normalized, plan.chain, oneCall)) {
+    const PrimitiveStep &step = call.step;
+    ArrayRef<PrimitiveStep> window =
+        ArrayRef(plan.chain).slice(call.first, call.last + 1 - call.first);
     switch (step.kind) {
     case PrimitiveKind::AllReduce:
+      // One all-reduce step, or a reduce window: its peels sum over their
+      // atoms like its all-reduces, so they never reach PeelShards.
       assert(reductionBody && "an AllReduce step implies a reduction group");
       current = buildAllReduceStep(builder, loc, current, step, meshAxisTypes,
                                    *reductionBody);
@@ -686,8 +695,9 @@ void lowerCollectivePlan(const CollectivePlan &plan,
       }
       const StepAtom &atom = step.atoms.front();
       int id = nextPeelId++;
-      bool sharded = shards.take(*model, peelFreeDigits(*model, plan.chain, i),
-                                 atom.extent, id);
+      bool sharded =
+          shards.take(*model, peelFreeDigits(*model, plan.chain, call.first),
+                      atom.extent, id);
       peels.push_back({atom, id, sharded});
       if (!sharded) {
         current = buildAllReduceStep(builder, loc, current, step, meshAxisTypes,
@@ -761,33 +771,31 @@ void lowerCollectivePlan(const CollectivePlan &plan,
                                  plan.normalized);
       break;
     case PrimitiveKind::LocalSlice: {
-      // The run of local slices starting here is one dynamic_slice. Each step
-      // cuts its digit's dimension of the run's operand: a slice brings in no
+      // The call's run of local slices is one dynamic_slice. Each step cuts
+      // its digit's dimension of the run's operand: a slice brings in no
       // digit, so every digit the run places is local when it starts, and no
       // slice completes a piece relabel.
-      size_t end = i + 1;
-      while (end < plan.chain.size() &&
-             plan.chain[end].kind == PrimitiveKind::LocalSlice)
-        ++end;
-      ArrayRef<PrimitiveStep> run = ArrayRef(plan.chain).slice(i, end - i);
       SmallVector<int64_t> dimensions =
-          llvm::map_to_vector(run, [&](const PrimitiveStep &slice) {
+          llvm::map_to_vector(window, [&](const PrimitiveStep &slice) {
             return static_cast<int64_t>(
                 model->dimensionOf(model->digitsToPlace(slice).front()));
           });
-      current = buildLocalSliceSteps(builder, loc, toDigitShape(current), run,
-                                     dimensions, meshAxisTypes);
-      for (const PrimitiveStep &slice : run) {
+      current = buildLocalSliceSteps(builder, loc, toDigitShape(current),
+                                     window, dimensions, meshAxisTypes);
+      for (const PrimitiveStep &slice : window) {
         applyToModel(slice);
         assert(model->relabels().empty() &&
                "a local slice completes no piece relabel");
       }
-      i = end - 1;
       continue;
     }
     }
-    applyToModel(step);
-    emitRelabels();
+    // The model takes a merged call's steps one at a time, reaching the state
+    // the unmerged lowering would.
+    for (const PrimitiveStep &windowStep : window) {
+      applyToModel(windowStep);
+      emitRelabels();
+    }
   }
 
   const std::vector<int> &outputOrder = model->outputOrder();
@@ -846,7 +854,7 @@ struct LowerCollectivesPass
         signalPassFailure();
         return;
       }
-      lowerCollectivePlan(*plan, meshAxisTypes, builder);
+      lowerCollectivePlan(*plan, meshAxisTypes, oneCall, builder);
     }
   }
 };

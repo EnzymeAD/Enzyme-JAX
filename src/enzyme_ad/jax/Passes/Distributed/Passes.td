@@ -1084,6 +1084,15 @@ def LowerCollectivesPass
     since a candidate that lowered this far is expected to have every
     collective plannable.
   }];
+  let options = [
+    Option<"oneCall", "one-call", "bool", "true",
+           "Emit each window of a chain that one library collective performs "
+           "over the product group of several mesh atoms as that one "
+           "StableHLO collective (CollectiveCalls.h): a run of all-reduces "
+           "and whole peels is one all_reduce. Off: one collective per step, "
+           "except that a run of local slices is one dynamic_slice either "
+           "way">,
+  ];
 }
 
 def HoistKernelPartitionIdPass
