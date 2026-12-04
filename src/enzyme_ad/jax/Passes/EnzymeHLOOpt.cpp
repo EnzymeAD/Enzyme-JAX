@@ -14566,6 +14566,11 @@ struct ConcatReduce
     for (ArrayRef<int64_t> perm : perms)
       if (!perm.empty())
         return failure();
+    // The inputs stack only if they have one shape. Results of one type do
+    // not show it: the inputs can still differ in a reduced dimension.
+    for (ArrayRef<int64_t> shape : shapes)
+      if (shape != ArrayRef<int64_t>(shapes[0]))
+        return failure();
     int64_t c = concat.getDimension();
     auto resultType = cast<RankedTensorType>(reduces[0].getType(0));
     auto pieceType = cast<RankedTensorType>(concat.getOperand(0).getType());
