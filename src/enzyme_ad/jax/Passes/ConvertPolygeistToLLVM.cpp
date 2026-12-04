@@ -748,7 +748,16 @@ public:
 
     if (!convertedType)
       return rewriter.notifyMatchFailure(loc, "unsupported memref type");
-    if (adaptor.getAlignment() && adaptor.getAlignment().value() != 0)
+    // malloc already aligns for any fundamental type, which covers what an
+    // alignment usually asks for here: the cache differentiation makes of an
+    // aligned stack array carries the array's alignment. Anything stricter
+    // needs aligned_alloc.
+    uint64_t alignment =
+        adaptor.getAlignment() ? adaptor.getAlignment().value() : 0;
+    uint64_t mallocAlignment =
+        2 * cast<IntegerType>(getIndexType()).getWidth() / 8;
+    bool overAligned = alignment > mallocAlignment;
+    if (overAligned && !llvm::isPowerOf2_64(alignment))
       return rewriter.notifyMatchFailure(loc, "unsupported alignment");
 
     Value outerSize = getOuterSize(allocOp, adaptor, rewriter);
@@ -769,7 +778,30 @@ public:
     getMemRefDescriptorSizes(loc, originalType, adaptor.getDynamicSizes(),
                              rewriter, shape, strides, sizeBytes);
 
-    if (auto F = lookupFunc(allocOp, "malloc")) {
+    if (overAligned) {
+      FailureOr<LLVM::LLVMFuncOp> alignedAllocFunc =
+          LLVM::lookupOrCreateAlignedAllocFn(rewriter, module, getIndexType());
+      if (failed(alignedAllocFunc))
+        return failure();
+      // aligned_alloc wants a size that is a multiple of the alignment.
+      Value align =
+          createIndexAttrConstant(rewriter, loc, getIndexType(), alignment);
+      Value mask =
+          createIndexAttrConstant(rewriter, loc, getIndexType(), alignment - 1);
+      // Bind each op to a local so the emission order does not depend on the
+      // compiler's argument evaluation order.
+      Value padded = LLVM::AddOp::create(rewriter, loc, sizeBytes, mask);
+      Value allOnes =
+          createIndexAttrConstant(rewriter, loc, getIndexType(), -1);
+      Value notMask = LLVM::XOrOp::create(rewriter, loc, mask, allOnes);
+      Value rounded = LLVM::AndOp::create(rewriter, loc, padded, notMask);
+      Value allocated =
+          LLVM::CallOp::create(rewriter, loc, alignedAllocFunc.value(),
+                               ValueRange{align, rounded})
+              .getResult();
+      rewriter.replaceOpWithNewOp<LLVM::BitcastOp>(allocOp, convertedType,
+                                                   allocated);
+    } else if (auto F = lookupFunc(allocOp, "malloc")) {
       Value allocated =
           func::CallOp::create(rewriter, loc, F, sizeBytes).getResult(0);
       rewriter.replaceOpWithNewOp<enzymexla::Memref2PointerOp>(
