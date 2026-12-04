@@ -788,11 +788,13 @@ public:
           createIndexAttrConstant(rewriter, loc, getIndexType(), alignment);
       Value mask =
           createIndexAttrConstant(rewriter, loc, getIndexType(), alignment - 1);
-      Value rounded = LLVM::AndOp::create(
-          rewriter, loc, LLVM::AddOp::create(rewriter, loc, sizeBytes, mask),
-          LLVM::XOrOp::create(
-              rewriter, loc, mask,
-              createIndexAttrConstant(rewriter, loc, getIndexType(), -1)));
+      // Bind each op to a local so the emission order does not depend on the
+      // compiler's argument evaluation order.
+      Value padded = LLVM::AddOp::create(rewriter, loc, sizeBytes, mask);
+      Value allOnes =
+          createIndexAttrConstant(rewriter, loc, getIndexType(), -1);
+      Value notMask = LLVM::XOrOp::create(rewriter, loc, mask, allOnes);
+      Value rounded = LLVM::AndOp::create(rewriter, loc, padded, notMask);
       Value allocated =
           LLVM::CallOp::create(rewriter, loc, alignedAllocFunc.value(),
                                ValueRange{align, rounded})
