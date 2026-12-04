@@ -62,6 +62,23 @@ static bool isCommunicatingTerm(Operation *op) {
       });
 }
 
+// Whether `op` may leave partial results: its lowering-only entry builds
+// partials (createsPartials) and its sharding rule has a reduction factor.
+//
+// Such an op often reads a whole tensor (for example a stack of weights) on the
+// same logical axes as unrelated ops reading it too. Clustered into one kernel
+// with it, those ops would run where it runs, and their results would stay held
+// there until their own readers.
+static bool createsPartialResults(Operation *op) {
+  const GrammarKindEntry *entry =
+      getGrammarRegistry(op->getContext()).lookupLoweringOnlyEntry(op);
+  if (!entry || !entry->createsPartials)
+    return false;
+  sdy::OpShardingRuleAttr rule = getOrSynthesizeOpShardingRule(op).rule;
+  assert(rule && "an op with a lowering-only entry has a sharding rule");
+  return !rule.getReductionFactors().empty();
+}
+
 static void
 dumpLogicalAxesForMainBlock(Block *mainBlock,
                             ShardyLogicalAxisAnalysis &axisAnalysis) {
@@ -451,6 +468,8 @@ struct ClusterDistributedKernelsPass
     //     (isCommunicatingTerm), which shares its bucket only with its
     //     adjacent glue (claimTermGlue) and is left unmarked so that it is
     //     lowered as a term kernel.
+    // - An op that may leave partial results (createsPartialResults) is
+    //   bucketed apart from other ops with the same basis.
     // - Each bucket is processed in block order. A color starts from the first
     //   uncolored op, then repeatedly sweeps remaining bucket members.
     // - A candidate is accepted if it does not violate topology boundaries of
@@ -665,6 +684,8 @@ struct ClusterDistributedKernelsPass
       } else if (auto termKey = termBucketKeys.find(op);
                  termKey != termBucketKeys.end()) {
         key = termKey->second;
+      } else if (createsPartialResults(op)) {
+        key = "partial:" + canonicalBasisKey(axes);
       } else {
         key = canonicalBasisKey(axes);
       }
