@@ -82,6 +82,70 @@ TensorAssignment allLocal(TensorAssignment tensor) {
   return tensor;
 }
 
+// A term's layout is packed as one byte per tensor position (inputs, then
+// outputs) and mesh digit: the index of the digit the tensor holds on that
+// mesh digit, or kUnheldPlace. Digits are indexed dimension by dimension, each
+// major to minor. A term's digits don't depend on its holdings, so the packed
+// layout and the term's assignment holding nothing recover the whole
+// assignment (assignmentAt).
+constexpr uint8_t kUnheldPlace = 0xff;
+
+// The index of `place` among `tensor`'s digits, as a packed layout counts.
+uint8_t packedPlace(const TensorAssignment &tensor, DigitPlace place) {
+  int64_t index = place.digit;
+  for (int64_t dimension = 0; dimension < place.dimension; ++dimension)
+    index += tensor.dims[dimension].size();
+  assert(index < kUnheldPlace && "a tensor has fewer digits than a byte holds");
+  return index;
+}
+
+// The place of `tensor`'s digit at packed index `index`.
+DigitPlace unpackedPlace(const TensorAssignment &tensor, uint8_t index) {
+  for (auto [dimension, digits] : llvm::enumerate(tensor.dims)) {
+    if (index < digits.size())
+      return DigitPlace{int64_t(dimension), int64_t(index)};
+    index -= digits.size();
+  }
+  llvm_unreachable("a packed place names one of the tensor's digits");
+}
+
+// Appends `assignment`'s packed layout to `packed`.
+void packLayout(const TermAssignment &assignment,
+                SmallVectorImpl<uint8_t> &packed) {
+  for (const auto *side : {&assignment.inputs, &assignment.outputs})
+    for (const TensorAssignment &tensor : *side)
+      for (std::optional<DigitPlace> place : tensor.layout)
+        packed.push_back(place ? packedPlace(tensor, *place) : kUnheldPlace);
+}
+
+// The size of the packed layout of a term whose assignment holding nothing is
+// `unheld`.
+size_t packedLayoutSize(const TermAssignment &unheld) {
+  return (unheld.inputs.size() + unheld.outputs.size()) *
+         unheld.mesh.digits.size();
+}
+
+// The assignment with packed layout `packed` of a term whose assignment
+// holding nothing is `unheld`, each tensor in its natural local order, as
+// layOutTensor gives it.
+TermAssignment assignmentAt(const TermAssignment &unheld,
+                            ArrayRef<uint8_t> packed) {
+  assert(packed.size() == packedLayoutSize(unheld) &&
+         "a packed layout has a byte per tensor position and mesh digit");
+  TermAssignment assignment = unheld;
+  for (auto *side : {&assignment.inputs, &assignment.outputs})
+    for (TensorAssignment &tensor : *side) {
+      for (std::optional<DigitPlace> &place : tensor.layout) {
+        uint8_t index = packed.front();
+        packed = packed.drop_front();
+        if (index != kUnheldPlace)
+          place = unpackedPlace(tensor, index);
+      }
+      tensor.localOrder = getNaturalLocalOrder(tensor.dims, tensor.layout);
+    }
+  return assignment;
+}
+
 // A lower-leaning price of communicating `bytes` over each of `meshDigits` of
 // `mesh`: nothing when there are none, else one launch (minimumMovePrice,
 // since the collective model may move all of them in one step, as a permute
@@ -149,6 +213,9 @@ struct SegmentPricer::SkeletonState {
     KeyId key = 0;
     // The element type of its first input.
     Type elementType;
+    // Its assignment holding nothing, against which its facts keep only a
+    // packed layout (assignmentAt); empty for a relayout.
+    TermAssignment unheld;
     // The price of its assignment holding nothing, once asked (closedForm).
     // The tensors' digits don't depend on the holdings, so one serves every
     // plan.
@@ -169,6 +236,20 @@ struct SegmentPricer::SkeletonState {
   DenseMap<Operation *, unsigned> tensorIndex;
   // Per segment, per joint layout asked about.
   SmallVector<std::map<JointLayout, SegmentFacts>> facts;
+
+  // The slice of `packed` (a segment's facts' layouts) for each of `terms`,
+  // the segment's terms in order.
+  SmallVector<ArrayRef<uint8_t>> termLayouts(ArrayRef<unsigned> terms,
+                                             ArrayRef<uint8_t> packed) const {
+    SmallVector<ArrayRef<uint8_t>> layouts;
+    for (unsigned term : terms) {
+      size_t size = packedLayoutSize(this->terms[term].unheld);
+      layouts.push_back(packed.take_front(size));
+      packed = packed.drop_front(size);
+    }
+    assert(packed.empty() && "a segment's facts pack its terms alone");
+    return layouts;
+  }
 };
 
 struct SegmentPricer::SegmentFacts {
@@ -179,9 +260,11 @@ struct SegmentPricer::SegmentFacts {
   int64_t peakBytes = 0;
   size_t peakReplication = 0;
   SmallVector<std::pair<int64_t, size_t>, 0> tensorBytesAndReplication;
-  // Per term of the segment (Segment::terms order), its assignment; empty
-  // under a refusal.
-  SmallVector<TermAssignment, 0> assignments;
+  // Per term of the segment (Segment::terms order), its packed layout
+  // (packLayout), back to back; empty under a refusal. Only the layout is
+  // kept per entry because the memo grows with every joint layout the search
+  // asks about; the digits and mesh are in the term's `unheld`.
+  SmallVector<uint8_t, 0> layouts;
 };
 
 // A non-relayout term at its assignment, or a relayout from the assignment's
@@ -227,6 +310,7 @@ SegmentPricer::SkeletonState &SegmentPricer::stateOf(const DerivationUnit &unit,
   MLIRContext *context = plan.mesh.symbol.getContext();
   const GrammarRegistry &registry = getGrammarRegistry(context);
   DerivationCache::Access derivation = getDerivationCache(context).use();
+  Holding holdsNothing(plan.digits.extents.size());
   for (GrammarTermOp term : plan.terms) {
     SkeletonState::TermInfo &info = state->terms.emplace_back();
     info.term = term;
@@ -238,6 +322,9 @@ SegmentPricer::SkeletonState &SegmentPricer::stateOf(const DerivationUnit &unit,
     FailureOr<KeyId> key = derivation.expander.intern(term);
     assert(succeeded(key) && "a materialized derivation's terms intern");
     info.key = *key;
+    info.unheld = assignGeneralTerm(
+        plan, term,
+        [&](DerivationTensorOp) -> const Holding & { return holdsNothing; });
   }
   if (auto unitTerms = getUnitTerms(unit, skeleton)) {
     state->chain = isChainSkeleton(unit, skeleton);
@@ -321,10 +408,27 @@ SegmentPricer::factsOf(const DerivationUnit &unit, const Skeleton &skeleton,
                       std::to_string(term) + " (" +
                       GrammarTermOp(info.term).getKind().str() +
                       ") doesn't admit " + describeSides(assignment);
-      facts.assignments.clear();
+      facts.layouts.clear();
       return facts;
     }
-    facts.assignments.push_back(std::move(assignment));
+    size_t start = facts.layouts.size();
+    packLayout(assignment, facts.layouts);
+#ifndef NDEBUG
+    TermAssignment unpacked = assignmentAt(
+        info.unheld, ArrayRef<uint8_t>(facts.layouts).drop_front(start));
+    auto sameTensors = [](ArrayRef<TensorAssignment> lhs,
+                          ArrayRef<TensorAssignment> rhs) {
+      return llvm::equal(lhs, rhs, [](const auto &left, const auto &right) {
+        return left.dims == right.dims && left.layout == right.layout &&
+               left.localOrder == right.localOrder;
+      });
+    };
+    assert(sameTensors(unpacked.inputs, assignment.inputs) &&
+           sameTensors(unpacked.outputs, assignment.outputs) &&
+           "a term's digits don't depend on its holdings, so its packed "
+           "layout gives back its assignment");
+#endif
+    (void)start;
   }
   return facts;
 }
@@ -387,11 +491,11 @@ SegmentPricer::handoffAtom(const DerivationUnit &unit, const Skeleton &skeleton,
 }
 
 SegmentPricer::Atom SegmentPricer::termAtom(SkeletonState &state, unsigned term,
-                                            const TermAssignment &assignment) {
+                                            ArrayRef<uint8_t> layout) {
   SkeletonState::TermInfo &info = state.terms[term];
   Atom atom;
   atom.info = &info;
-  atom.assignment = assignment;
+  atom.assignment = assignmentAt(info.unheld, layout);
   atom.elementType = info.elementType;
   atom.op = info.term;
   if (info.unitTerm)
@@ -429,15 +533,16 @@ SegmentPricer::planAtoms(const DerivationUnit &unit, const Skeleton &skeleton,
   assert(layouts.size() == graph.segments.size() &&
          "a plan has one layout per segment");
   SkeletonState &state = stateOf(unit, skeleton);
-  // Per GeneralPlan::terms index, its segment's facts' assignment.
-  DenseMap<unsigned, const TermAssignment *> termAssignments;
+  // Per GeneralPlan::terms index, its packed layout in its segment's facts.
+  DenseMap<unsigned, ArrayRef<uint8_t>> termLayouts;
   for (auto [segment, layout] : llvm::enumerate(layouts)) {
     const SegmentFacts &facts = factsOf(unit, skeleton, segment, layout);
     if (facts.refusal)
       return facts.refusal;
-    for (auto [term, assignment] :
-         llvm::zip_equal(graph.segments[segment].terms, facts.assignments))
-      termAssignments[term] = &assignment;
+    ArrayRef<unsigned> terms = graph.segments[segment].terms;
+    for (auto [term, termLayout] :
+         llvm::zip_equal(terms, state.termLayouts(terms, facts.layouts)))
+      termLayouts[term] = termLayout;
   }
 
   auto addEnds = [&](bool outputs) {
@@ -454,7 +559,7 @@ SegmentPricer::planAtoms(const DerivationUnit &unit, const Skeleton &skeleton,
       atoms.push_back(handoffAtom(unit, skeleton, *handoff, layouts));
       continue;
     }
-    atoms.push_back(termAtom(state, term, *termAssignments.lookup(term)));
+    atoms.push_back(termAtom(state, term, termLayouts.lookup(term)));
   }
   addEnds(/*outputs=*/true);
   return std::nullopt;
@@ -797,9 +902,10 @@ SegmentPricer::tables(const DerivationUnit &unit, const Skeleton &skeleton,
           kSoftBudgetPenalty * excess(unit, skeleton, segment, joint, budget);
       SmallVector<JointLayout> layouts = layoutsWith(skeleton, segment, joint);
       SmallVector<Atom, 0> atoms;
-      for (auto [term, assignment] :
-           llvm::zip_equal(graph.segments[segment].terms, facts.assignments))
-        atoms.push_back(termAtom(state, term, assignment));
+      ArrayRef<unsigned> terms = graph.segments[segment].terms;
+      for (auto [term, layout] :
+           llvm::zip_equal(terms, state.termLayouts(terms, facts.layouts)))
+        atoms.push_back(termAtom(state, term, layout));
       for (const SegmentGraph::End &end : graph.ends)
         if (end.segment == segment)
           atoms.push_back(endAtom(unit, skeleton, end, layouts));
