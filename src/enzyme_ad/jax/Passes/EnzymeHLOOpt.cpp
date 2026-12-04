@@ -4728,17 +4728,20 @@ private:
     auto reduceInfo = matchAndRewriteReduce(op, rewriter, pad, input);
     Value res = reduceInfo.res;
 
-    // compute padValue ^ numElementsReduced and multiply this to the result
     auto cType = RankedTensorType::get(
         {}, cast<RankedTensorType>(pad.getPaddingValue().getType())
                 .getElementType());
-    auto mulConst = stablehlo::PowOp::create(
-        rewriter, op.getLoc(), pad.getPaddingValue(),
-        stablehlo::ConstantOp::create(
-            rewriter, op.getLoc(), cType,
-            cast<ElementsAttr>(
-                makeAttr(cType, reduceInfo.numElementsReduced))));
-    res = stablehlo::MulOpCreate(rewriter, op.getLoc(), res, mulConst);
+
+    if (reduceInfo.numElementsReduced > 0) {
+      // compute padValue ^ numElementsReduced and multiply this to the result
+      auto mulConst = stablehlo::PowOp::create(
+          rewriter, op.getLoc(), pad.getPaddingValue(),
+          stablehlo::ConstantOp::create(
+              rewriter, op.getLoc(), cType,
+              cast<ElementsAttr>(
+                  makeAttr(cType, reduceInfo.numElementsReduced))));
+      res = stablehlo::MulOpCreate(rewriter, op.getLoc(), res, mulConst);
+    }
 
     if (reduceInfo.needsPostPad) {
       auto padRowExponent = stablehlo::ConstantOp::create(
@@ -4767,20 +4770,22 @@ private:
         {}, cast<RankedTensorType>(pad.getPaddingValue().getType())
                 .getElementType());
 
-    Attribute padValAttr;
-    bool padValConst =
-        matchPattern(pad.getPaddingValue(), m_Constant(&padValAttr));
-    if (!padValConst || (!matchPattern(padValAttr, m_AnyZeroFloat()) &&
-                         !matchPattern(padValAttr, m_AnyZeroComplex()) &&
-                         !matchPattern(padValAttr, m_Zero()))) {
-      // compute padValue * numElementsReduced and add this to the result
-      auto mulConst = stablehlo::MulOp::create(
-          rewriter, op.getLoc(), pad.getPaddingValue(),
-          stablehlo::ConstantOp::create(
-              rewriter, op.getLoc(), cType,
-              cast<ElementsAttr>(
-                  makeAttr(cType, reduceInfo.numElementsReduced))));
-      res = stablehlo::AddOpCreate(rewriter, op.getLoc(), res, mulConst);
+    if (reduceInfo.numElementsReduced > 0) {
+      Attribute padValAttr;
+      bool padValConst =
+          matchPattern(pad.getPaddingValue(), m_Constant(&padValAttr));
+      if (!padValConst || (!matchPattern(padValAttr, m_AnyZeroFloat()) &&
+                           !matchPattern(padValAttr, m_AnyZeroComplex()) &&
+                           !matchPattern(padValAttr, m_Zero()))) {
+        // compute padValue * numElementsReduced and add this to the result
+        auto mulConst = stablehlo::MulOp::create(
+            rewriter, op.getLoc(), pad.getPaddingValue(),
+            stablehlo::ConstantOp::create(
+                rewriter, op.getLoc(), cType,
+                cast<ElementsAttr>(
+                    makeAttr(cType, reduceInfo.numElementsReduced))));
+        res = stablehlo::AddOpCreate(rewriter, op.getLoc(), res, mulConst);
+      }
     }
 
     if (reduceInfo.needsPostPad) {
@@ -4810,10 +4815,14 @@ private:
     for (auto en : llvm::enumerate(operandShape)) {
       if (llvm::is_contained(op.getDimensions(), en.index()))
         continue;
-      low.push_back(pad.getEdgePaddingLow()[en.index()]);
-      high.push_back(pad.getEdgePaddingHigh()[en.index()]);
-      inner.push_back(pad.getInteriorPadding()[en.index()]);
-      needsPostPad = true;
+      int64_t lowPad = pad.getEdgePaddingLow()[en.index()];
+      int64_t highPad = pad.getEdgePaddingHigh()[en.index()];
+      int64_t interiorPad = pad.getInteriorPadding()[en.index()];
+      low.push_back(lowPad);
+      high.push_back(highPad);
+      inner.push_back(interiorPad);
+      if (lowPad != 0 || highPad != 0 || interiorPad != 0)
+        needsPostPad = true;
     }
     auto paddedShape = cast<RankedTensorType>(pad.getType()).getShape();
     int64_t numElementsPerPadRow = 1;
@@ -18603,8 +18612,7 @@ struct DUSSliceSimplify final
         });
 
     LLVM_DEBUG(
-        for (auto [idx, operandSize, updateSize]
-             : llvm::zip_equal(
+        for (auto [idx, operandSize, updateSize] : llvm::zip_equal(
                  newDusIndices,
                  cast<RankedTensorType>(preSliceOperand.getType()).getShape(),
                  cast<RankedTensorType>(preSliceUpdate.getType()).getShape())) {
