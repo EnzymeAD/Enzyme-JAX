@@ -200,6 +200,10 @@ SmallVector<uint64_t> getPrimeFactors(uint64_t extent) {
   return primes;
 }
 
+SmallVector<uint64_t> getPrimeDigitStrides(uint64_t extent) {
+  return axis::digitStrides(getPrimeFactors(extent));
+}
+
 SmallVector<uint64_t> getMeshPrimes(PhysicalMeshOp physicalMesh) {
   SmallVector<uint64_t> primes;
   for (Attribute axisAttr : physicalMesh.getAxesAttr())

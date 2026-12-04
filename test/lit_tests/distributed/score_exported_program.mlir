@@ -5,7 +5,7 @@
 // RUN: not enzymexlamlir-opt --split-input-file --distributed-score-exported-program=report=%t.missing/report.json %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REPORT
 
 // distributed-score-exported-program prices a per-device program and prints
-// its JSON report. Every mesh here but the last case's has 2 devices on one
+// its JSON report. Each mesh but the last two cases' has 2 devices on one
 // axis, 1 FLOP/ns and 1 byte/ns of memory, and a 1 byte/ns link with 1000 ns
 // rounds and a 5000 ns launch. A unary op on tensor<4xf32> costs 16 + 16 =
 // 32 ns. An all-reduce of 16 bytes over 2 devices is planned at 6016 ns, the
@@ -202,6 +202,30 @@ distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_c
 func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
   %a = stablehlo.negate %x : tensor<4xf32>
   %r = "stablehlo.all_reduce"(%a) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = dense<[[0, 3, 5, 6], [1, 2, 4, 7]]> : tensor<2x4xi64>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %s = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<4xf32>) -> tensor<4xf32>
+  %b = stablehlo.exponential %r : tensor<4xf32>
+  return %b : tensor<4xf32>
+}
+
+// -----
+
+// A product of digits that don't start and end at prime-digit boundaries: on
+// an axis of 12, cut at strides 1, 3 and 6, groups {0, 1, 6, 7} hold the digit
+// of stride 1 and extent 2. The group is priced and timed as irregular, as
+// the timeline places each step atom on whole prime digits.
+// CHECK-LABEL: {{^[{]$}}
+// CHECK:          "group_size": 4,
+// CHECK-NEXT:     "irregular": true,
+// CHECK-NEXT:     "kind": "all_reduce",
+// CHECK:          "irregular_collectives": 1,
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<12, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e9}
+
+func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+  %a = stablehlo.negate %x : tensor<4xf32>
+  %r = "stablehlo.all_reduce"(%a) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = dense<[[0, 1, 6, 7], [2, 3, 8, 9], [4, 5, 10, 11]]> : tensor<3x4xi64>, use_global_device_ids}> ({
   ^bb0(%l: tensor<f32>, %m: tensor<f32>):
     %s = stablehlo.add %l, %m : tensor<f32>
     stablehlo.return %s : tensor<f32>
