@@ -312,10 +312,13 @@ struct LowerCommMpiWaitOpToStablehlo
 
     // tie the buffer to the completed request, so that its uses are not
     // scheduled before the wait
-    auto barrier = stablehlo::OptimizationBarrierOp::create(
-        rewriter, op.getLoc(),
-        ValueRange{adaptor.getBuffer(), callOp.getResult(0)});
-    rewriter.replaceOp(op, barrier.getResults().front());
+    if (Value buffer = adaptor.getBuffer()) {
+      auto barrier = stablehlo::OptimizationBarrierOp::create(
+          rewriter, op.getLoc(), ValueRange{buffer, callOp.getResult(0)});
+      rewriter.replaceOp(op, barrier.getResults().front());
+    } else {
+      rewriter.eraseOp(op);
+    }
 
     return success();
   }
@@ -328,8 +331,10 @@ struct LowerCommMpiWaitallOpToStablehlo
   LogicalResult
   matchAndRewrite(comm::MpiWaitallOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    ValueRange requests = adaptor.getRequests();
-    int64_t num_requests = requests.size();
+    int64_t num_requests = op.getRequests().size();
+    ValueRange allArgs = adaptor.getArgs();
+    ValueRange requests = allArgs.take_front(num_requests);
+    ValueRange buffers = allArgs.drop_front(num_requests);
 
     // a single result is aliased with empty `output_tuple_indices`
     SmallVector<Attribute> aliases;
@@ -355,12 +360,16 @@ struct LowerCommMpiWaitallOpToStablehlo
 
     // tie the buffers to the completed requests, so that their uses are not
     // scheduled before the wait
-    SmallVector<Value> barrierOperands;
-    llvm::append_range(barrierOperands, adaptor.getBuffers());
-    llvm::append_range(barrierOperands, callOp.getResults());
-    auto barrier = stablehlo::OptimizationBarrierOp::create(
-        rewriter, op.getLoc(), barrierOperands);
-    rewriter.replaceOp(op, barrier.getResults().take_front(num_requests));
+    if (!buffers.empty()) {
+      SmallVector<Value> barrierOperands;
+      llvm::append_range(barrierOperands, buffers);
+      llvm::append_range(barrierOperands, callOp.getResults());
+      auto barrier = stablehlo::OptimizationBarrierOp::create(
+          rewriter, op.getLoc(), barrierOperands);
+      rewriter.replaceOp(op, barrier.getResults().take_front(num_requests));
+    } else {
+      rewriter.eraseOp(op);
+    }
 
     return success();
   }

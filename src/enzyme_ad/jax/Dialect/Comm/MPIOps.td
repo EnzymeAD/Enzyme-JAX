@@ -109,33 +109,50 @@ def MpiIrecvOp : Comm_Op<"mpi.irecv", []> {
   let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
 }
 
-def MpiWaitOp : Comm_Op<"mpi.wait", [AllTypesMatch<["buffer", "aliasedBuffer"]>]> {
-  let summary = "Equivalent to `MPI_Wait` but aliases the input buffer to the output buffer";
+def MpiWaitOp : Comm_Op<"mpi.wait", []> {
+  let summary = "Equivalent to `MPI_Wait` but optionally aliases the input buffer to the output buffer";
   let description = [{
-    It takes an input buffer and a request, and produces an output buffer that aliases the input buffer.
-    This is required for guarding the use of the buffer after the wait, since using or freeing the buffer is not guaranteed to be valid before the wait operation.
+    It takes a request and, optionally, an input buffer, producing an output
+    buffer that aliases the input buffer. Guarding the buffer via the aliased
+    result prevents uses or frees from being scheduled before the wait. The
+    bufferless form is kept temporarily for compatibility with callers that have
+    not migrated yet.
   }];
   let arguments = (ins
     MpiRequest : $request,
-    AnyTensor : $buffer
+    Optional<AnyTensor> : $buffer
   );
-  let results = (outs AnyTensor : $aliasedBuffer);
-  let assemblyFormat = "$request `,` $buffer attr-dict `:` type($buffer)";
+  let results = (outs Optional<AnyTensor> : $aliasedBuffer);
+  let hasCustomAssemblyFormat = 1;
+  let hasVerifier = 1;
 }
 
-def MpiWaitallOp : Comm_Op<"mpi.waitall", [SameVariadicOperandSize, AllTypesMatch<["buffers", "aliasedBuffers"]>]> {
-  let summary = "Equivalent to `MPI_Waitall` but aliases the input buffers to the output buffers";
+def MpiWaitallOp : Comm_Op<"mpi.waitall", []> {
+  let summary = "Equivalent to `MPI_Waitall` but optionally aliases the input buffers to the output buffers";
   let description = [{
-    It takes multiple input buffers and requests, and produces multiple output buffers that alias the input buffers.
-    This is required for guarding the use of the buffers after the wait, since using or freeing the buffers is not guaranteed to be valid before the wait operation.
+    It takes multiple requests and, optionally, a matching number of input
+    buffers, producing output buffers that alias the input buffers. Guarding the
+    buffers via the aliased results prevents uses or frees from being scheduled
+    before the wait. The bufferless form is kept temporarily for compatibility
+    with callers that have not migrated yet.
   }];
   let arguments = (ins
-    Variadic<MpiRequest> : $requests,
-    Variadic<AnyTensor> : $buffers
+    Variadic<AnyTypeOf<[MpiRequest, AnyTensor]>> : $args
   );
   let results = (outs Variadic<AnyTensor> : $aliasedBuffers);
-  let assemblyFormat = "`requests` `=` `(` $requests `)` `,` `buffers` `=` `(` $buffers `)` attr-dict `:` type($buffers)";
+  let hasCustomAssemblyFormat = 1;
   let hasVerifier = 1;
+  let extraClassDeclaration = [{
+    ::mlir::OperandRange getRequests() {
+      size_t n = getNumResults() > 0 ? getNumResults() : getNumOperands();
+      return getOperands().take_front(n);
+    }
+    ::mlir::OperandRange getBuffers() {
+      if (getNumResults() == 0)
+        return getOperands().take_front(0);
+      return getOperands().drop_front(getNumResults());
+    }
+  }];
 }
 
 def MpiAllreduceOp : Comm_Op<"mpi.allreduce", [AllTypesMatch<["sendbuf", "recvbuf"]>]> {

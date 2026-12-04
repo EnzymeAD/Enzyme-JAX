@@ -26,3 +26,18 @@ func.func @main(%req : !comm.mpi.request, %buf : tensor<4xf32>) -> tensor<4xf32>
 // JIT-NEXT: %[[DONE:.*]] = enzymexla.jit_call @enzymexla_jitwrap_MPI_Wait (%[[REQ]]) <output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [], operand_index = 0, operand_tuple_indices = []>]> {enzymexla.require_jit_ordering} : (tensor<i64>) -> tensor<i64>
 // JIT-NEXT: %[[BARRIER:.*]]:2 = stablehlo.optimization_barrier %[[BUF]], %[[DONE]] : tensor<4xf32>, tensor<i64>
 // JIT-NEXT: return %[[BARRIER]]#0 : tensor<4xf32>
+
+func.func @legacy(%req : !comm.mpi.request) {
+    comm.mpi.wait %req : !comm.mpi.request
+    return
+}
+
+// SHLO-LABEL: func.func @legacy
+// SHLO-SAME:                   (%[[REQ:.*]]: tensor<i64>) {
+// SHLO-NEXT: stablehlo.custom_call @MpiWait(%[[REQ]]) {{.*}}output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [], operand_index = 0, operand_tuple_indices = []>]{{.*}} : (tensor<i64>) -> tensor<i64>
+// SHLO-NEXT: return
+
+// JIT-LABEL: func.func @legacy
+// JIT-SAME:                   (%[[REQ:.*]]: tensor<i64>) {
+// JIT-NEXT: enzymexla.jit_call @enzymexla_jitwrap_MPI_Wait (%[[REQ]]) <output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [], operand_index = 0, operand_tuple_indices = []>]> {enzymexla.require_jit_ordering} : (tensor<i64>) -> tensor<i64>
+// JIT-NEXT: return

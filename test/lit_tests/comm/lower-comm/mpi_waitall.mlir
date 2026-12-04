@@ -67,3 +67,20 @@ func.func @multiple(%req1 : !comm.mpi.request, %req2 : !comm.mpi.request, %buf1 
 // JIT32-NEXT: %[[DONE:.*]]:2 = enzymexla.jit_call @enzymexla_jitwrap_MPI_Waitall_2 (%[[REQ1]], %[[REQ2]]) {{.*}} : (tensor<i32>, tensor<i32>) -> (tensor<i32>, tensor<i32>)
 // JIT32-NEXT: %[[BARRIER:.*]]:4 = stablehlo.optimization_barrier %[[BUF1]], %[[BUF2]], %[[DONE]]#0, %[[DONE]]#1 : tensor<4xf32>, tensor<8xi32>, tensor<i32>, tensor<i32>
 // JIT32-NEXT: return %[[BARRIER]]#0, %[[BARRIER]]#1 : tensor<4xf32>, tensor<8xi32>
+
+// -----
+
+func.func @legacy(%req1 : !comm.mpi.request, %req2 : !comm.mpi.request) {
+    comm.mpi.waitall %req1, %req2 : !comm.mpi.request, !comm.mpi.request
+    return
+}
+
+// SHLO-LABEL: func.func @legacy
+// SHLO-SAME:                   (%[[REQ1:.*]]: tensor<i64>, %[[REQ2:.*]]: tensor<i64>) {
+// SHLO-NEXT: stablehlo.custom_call @MpiWaitall(%[[REQ1]], %[[REQ2]]) {{.*}}output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 0, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 1, operand_tuple_indices = []>]{{.*}} : (tensor<i64>, tensor<i64>) -> (tensor<i64>, tensor<i64>)
+// SHLO-NEXT: return
+
+// JIT-LABEL: func.func @legacy
+// JIT-SAME:                   (%[[REQ1:.*]]: tensor<i64>, %[[REQ2:.*]]: tensor<i64>) {
+// JIT-NEXT: enzymexla.jit_call @enzymexla_jitwrap_MPI_Waitall_2 (%[[REQ1]], %[[REQ2]]) <output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 0, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 1, operand_tuple_indices = []>]> {enzymexla.require_jit_ordering} : (tensor<i64>, tensor<i64>) -> (tensor<i64>, tensor<i64>)
+// JIT-NEXT: return

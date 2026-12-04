@@ -19,6 +19,15 @@ func.func @multiple(%req1 : !comm.mpi.request, %req2 : !comm.mpi.request, %buf1 
 
 // -----
 
+// CHECK: func.func @legacy(%[[REQ1:.*]]: !comm.mpi.request, %[[REQ2:.*]]: !comm.mpi.request) {
+func.func @legacy(%req1 : !comm.mpi.request, %req2 : !comm.mpi.request) {
+    // CHECK-NEXT: comm.mpi.waitall %[[REQ1]], %[[REQ2]] : !comm.mpi.request, !comm.mpi.request
+    comm.mpi.waitall %req1, %req2 : !comm.mpi.request, !comm.mpi.request
+    return
+}
+
+// -----
+
 // The trailing buffer passes every other check, as the operands are split
 // evenly into `requests = [%req]` and `buffers = [%buf0]`.
 func.func @extra_buffer(%req : !comm.mpi.request, %buf0 : tensor<4xf32>, %buf1 : tensor<4xf32>) -> tensor<4xf32> {
