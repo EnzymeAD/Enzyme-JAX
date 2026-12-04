@@ -56,13 +56,13 @@ func.func @sort_3d_dim1(%x: tensor<2x3x2xf32>) -> tensor<2x3x2xf32> {
   return %0 : tensor<2x3x2xf32>
 }
 
-func.func @sort_const_res(%keys: tensor<3xf32>, %tags: tensor<3xi32>) -> tensor<3xi32> {
+func.func @sort_const_res(%keys: tensor<?xf32>, %tags: tensor<?xi32>) -> tensor<?xi32> {
   %0:2 = "stablehlo.sort"(%keys, %tags) <{dimension = 0 : i64, is_stable = true}> ({
   ^bb0(%a0: tensor<f32>, %b0: tensor<f32>, %a1: tensor<i32>, %b1: tensor<i32>):
     %cmp = stablehlo.compare LT, %a0, %b0 : (tensor<f32>, tensor<f32>) -> tensor<i1>
     stablehlo.return %cmp : tensor<i1>
-  }) : (tensor<3xf32>, tensor<3xi32>) -> (tensor<3xf32>, tensor<3xi32>)
-  return %0#1 : tensor<3xi32>
+  }) : (tensor<?xf32>, tensor<?xi32>) -> (tensor<?xf32>, tensor<?xi32>)
+  return %0#1 : tensor<?xi32>
 }
 
 func.func @sort_empty(%x: tensor<0xf32>) -> tensor<0xf32> {
@@ -258,15 +258,18 @@ func.func @main() {
   check.expect_almost_eq %rev3#0, %out3 : tensor<2x3x2xf32>
   check.expect_almost_eq %rev3#1, %exp_rev3 : tensor<2x2x3x2xf32>
 
-  // Active key operand but only a constant integer result is returned:
-  %fwd_c = enzyme.fwddiff @sort_const_res(%x1, %dx1, %tags) <{
+  func.return
+}
+
+// An active key whose sorted values are unused, with a dynamic shape. No
+// result is active, so the sort is left as it is. Only the IR is checked.
+func.func @const_res(%keys: tensor<?xf32>, %dkeys: tensor<2x?xf32>, %tags: tensor<?xi32>) -> tensor<?xi32> {
+  %0 = enzyme.fwddiff @sort_const_res(%keys, %dkeys, %tags) <{
     activity = [#enzyme.activity<enzyme_dup>, #enzyme.activity<enzyme_const>],
     ret_activity = [#enzyme.activity<enzyme_const>],
     width = 2
-  }> : (tensor<3xf32>, tensor<2x3xf32>, tensor<3xi32>) -> tensor<3xi32>
-  check.expect_eq %fwd_c, %out_tags : tensor<3xi32>
-
-  func.return
+  }> : (tensor<?xf32>, tensor<2x?xf32>, tensor<?xi32>) -> tensor<?xi32>
+  return %0 : tensor<?xi32>
 }
 
 // CHECK-LABEL: func.func private @fwddiffe2sort_2d_dim1(
@@ -297,12 +300,6 @@ func.func @main() {
 // CHECK: %[[GATHER3:.+]] = "stablehlo.gather"(%[[DX3]], %[[IDX3]]) <{dimension_numbers = #stablehlo.gather<offset_dims = [0], collapsed_slice_dims = [2], operand_batching_dims = [1, 3], start_indices_batching_dims = [0, 2], start_index_map = [2], index_vector_dim = 3>, indices_are_sorted = false, slice_sizes = array<i64: 2, 1, 1, 1>}> : (tensor<2x2x3x2xf32>, tensor<2x3x2x1xui32>) -> tensor<2x2x3x2xf32>
 // CHECK: return %[[SORT3]]#0, %[[GATHER3]] : tensor<2x3x2xf32>, tensor<2x2x3x2xf32>
 
-// CHECK-LABEL: func.func private @fwddiffe2sort_const_res(
-// CHECK-NOT: stablehlo.iota
-// CHECK-NOT: stablehlo.gather
-// CHECK: "stablehlo.sort"
-// CHECK: return %{{.+}}#1 : tensor<3xi32>
-
 // CHECK-LABEL: func.func private @diffe2sort_2d_dim1(
 // CHECK-SAME: %[[RX:.+]]: tensor<2x3xf32>, %[[RDY:.+]]: tensor<2x2x3xf32>) -> (tensor<2x3xf32>, tensor<2x2x3xf32>)
 // CHECK: %[[RIOTA:.+]] = stablehlo.iota dim = 1 : tensor<2x3xui32>
@@ -318,3 +315,9 @@ func.func @main() {
 // CHECK: %[[RIDX3:.+]] = stablehlo.reshape %[[RSORT3]]#1 : (tensor<2x3x2xui32>) -> tensor<2x3x2x1xui32>
 // CHECK: %[[RSCAT3:.+]] = "stablehlo.scatter"(%{{.+}}, %[[RIDX3]], %[[RDY3]]) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [0], inserted_window_dims = [2], input_batching_dims = [1, 3], scatter_indices_batching_dims = [0, 2], scatter_dims_to_operand_dims = [2], index_vector_dim = 3>, unique_indices = true}>
 // CHECK: return %[[RSORT3]]#0, %[[RSCAT3]] : tensor<2x3x2xf32>, tensor<2x2x3x2xf32>
+
+// CHECK-LABEL: func.func private @fwddiffe2sort_const_res(
+// CHECK-NOT: stablehlo.iota
+// CHECK-NOT: stablehlo.gather
+// CHECK: "stablehlo.sort"
+// CHECK: return %{{.+}}#1 : tensor<?xi32>

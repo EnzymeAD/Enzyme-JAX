@@ -3394,6 +3394,8 @@ stablehlo::SortOp constructSortOpWithIndices(OpBuilder &builder,
 LogicalResult createBatchedSortTangent(stablehlo::SortOp sortOp,
                                        OpBuilder &builder,
                                        MGradientUtils *gutils) {
+  // With no active result there is nothing to differentiate. Return before
+  // building the index sort, which needs a static shape.
   if (llvm::all_of(sortOp.getResults(),
                    [&](Value res) { return gutils->isConstantValue(res); }))
     return success();
