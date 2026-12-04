@@ -1514,34 +1514,56 @@ struct HandleWrapperRootOps : public OpRewritePattern<enzymexla::GPUWrapperOp> {
       LLVM_DEBUG(DBGS() << "empty wrapper\n");
       return failure();
     }
-    rewriter.setInsertionPoint(wrapper);
-    auto newWrapper =
-        enzymexla::GPUWrapperOp::create(rewriter, loc, wrapper.getOperands());
-    newWrapper->setDiscardableAttrs(wrapper->getDiscardableAttrDictionary());
-    IRMapping hoistMapping;
-    IRMapping splitMapping;
-    IRMapping parallelizedMapping;
+    // Where each root op goes:
+    // - Hoist: above the new wrappers, and recomputed in the grid.
+    // - Replicate: in the split wrapper, and recomputed in the grid.
+    // - SplitOnly: in the split wrapper only.
+    // - Cache: in the split wrapper, with its results passed to the grid
+    //   through device memory.
+    enum class Placement { Hoist, Replicate, SplitOnly, Cache };
+    SmallVector<Placement> placements;
+    placements.reserve(toHandle.size());
+    // The root values available above the new wrappers and in the grid.
+    DenseSet<Value> hoisted, inGrid;
+    // Whether every root value used by `op` or by its nested ops is in
+    // `available`.
+    auto usesOnly = [&](Operation *op, const DenseSet<Value> &available) {
+      return !op->walk([&](Operation *nested) {
+                  for (Value v : nested->getOperands())
+                    if (v.getParentBlock() == wrapperBody &&
+                        !available.contains(v))
+                      return WalkResult::interrupt();
+                  return WalkResult::advance();
+                }).wasInterrupted();
+    };
+    auto usedOnlyBeforePop = [&](Operation *op) {
+      for (Operation *user : op->getUsers()) {
+        while (user->getBlock() != pop->getBlock())
+          user = user->getBlock()->getParentOp();
+        if (!user->isBeforeInBlock(pop))
+          return false;
+      }
+      return true;
+    };
     for (Operation *op : toHandle) {
       SmallVector<MemoryEffects::EffectInstance> effects;
       collectEffects(op, effects, /*ignoreBarriers*/ false);
       bool read = hasEffect<MemoryEffects::Read>(effects);
       bool write = hasEffect<MemoryEffects::Write>(effects);
-      SmallVector<Value, 1> cloned;
+      Placement placement;
       // Special case for get_global because what if actually refers to is the
       // device-side global, so this must remain in the gpu wrapper
       if (isa<memref::GetGlobalOp>(op)) {
-        // This is the same as the case for a parallelizable read op
-        rewriter.setInsertionPoint(newWrapper.getBody()->getTerminator());
-        rewriter.clone(*op, splitMapping);
-        rewriter.setInsertionPoint(firstGridOp);
-        cloned = rewriter.clone(*op, parallelizedMapping)->getResults();
+        placement = Placement::Replicate;
       } else if (effects.empty()) {
-        rewriter.setInsertionPoint(firstGridOp);
-        rewriter.clone(*op, parallelizedMapping);
-        rewriter.setInsertionPoint(newWrapper.getBody()->getTerminator());
-        rewriter.clone(*op, splitMapping);
-        rewriter.setInsertionPoint(newWrapper);
-        cloned = rewriter.clone(*op, hoistMapping)->getResults();
+        if (usesOnly(op, hoisted))
+          placement = Placement::Hoist;
+        else if (usedOnlyBeforePop(op))
+          placement = Placement::SplitOnly;
+        else if (usesOnly(op, inGrid))
+          placement = Placement::Replicate;
+        else
+          placement = Placement::Cache;
       } else if (hasEffect<MemoryEffects::Allocate>(effects)) {
         // I think this can actually happen if we lower a kernel with a barrier
         // and shared memory with gridDim = 1 TODO handle
@@ -1549,11 +1571,10 @@ struct HandleWrapperRootOps : public OpRewritePattern<enzymexla::GPUWrapperOp> {
       } else if (hasEffect<MemoryEffects::Free>(effects)) {
         llvm_unreachable("what?");
       } else if (write) {
-        rewriter.setInsertionPoint(newWrapper.getBody()->getTerminator());
-        cloned = rewriter.clone(*op, splitMapping)->getResults();
         // TODO if we find that this has results that get used later in the
         // final parallel we need to introduce temporary gpu cache memory to
         // pass it on
+        placement = Placement::SplitOnly;
       } else if (read) {
         // Check if we can safely put the read in the grid parallel op, i.e. the
         // ops up to and including the next parallel op may not write to where
@@ -1561,75 +1582,89 @@ struct HandleWrapperRootOps : public OpRewritePattern<enzymexla::GPUWrapperOp> {
 
         // TODO for recursive mem effects ops, try to collect all memrefs we
         // load from and do the checks on them
-        bool canParallelize = true;
+        bool canParallelize = false;
         if (auto loadOp = dyn_cast<memref::LoadOp>(op)) {
+          canParallelize = usesOnly(op, inGrid);
           auto loadMemRef = loadOp.getMemref();
-          Operation *op = loadOp;
-          while (op != pop) {
-            op = op->getNextNode();
-            if (mayWriteTo(op, loadMemRef, /*ignoreBarrier*/ false)) {
+          for (Operation *next = op->getNextNode(); next != pop->getNextNode();
+               next = next->getNextNode())
+            if (mayWriteTo(next, loadMemRef, /*ignoreBarrier*/ false))
               canParallelize = false;
-            }
-          }
-        } else {
-          canParallelize = false;
         }
         if (canParallelize) {
-          rewriter.setInsertionPoint(newWrapper.getBody()->getTerminator());
-          rewriter.clone(*op, splitMapping);
-          rewriter.setInsertionPoint(firstGridOp);
-          cloned = rewriter.clone(*op, parallelizedMapping)->getResults();
-        } else {
+          placement = Placement::Replicate;
+        } else if (usedOnlyBeforePop(op)) {
           // If it is not used beyond the parallel, we can just put it out in
           // the newWrapper
-          bool usedOnlyBeforePop = true;
-          for (auto v : op->getResults()) {
-            for (auto &u : llvm::make_early_inc_range(v.getUses())) {
-              auto *user = u.getOwner();
-              while (user->getBlock() != pop->getBlock())
-                user = user->getBlock()->getParentOp();
-              if (!user->isBeforeInBlock(pop)) {
-                usedOnlyBeforePop = false;
-                break;
-              }
-            }
-          }
-          if (usedOnlyBeforePop) {
-            rewriter.setInsertionPoint(newWrapper.getBody()->getTerminator());
-            // We will be trying to replace uses of this in the pop but it does
-            // not matter as we confirmed there are none
-            cloned = rewriter.clone(*op, splitMapping)->getResults();
-          } else {
-            rewriter.setInsertionPoint(newWrapper.getBody()->getTerminator());
-            auto clonedOp = rewriter.clone(*op, splitMapping);
-
-            // TODO it might be better to load this from the host and pass it as
-            // a parameter
-            SmallVector<Value, 1> cacheLoads;
-            cacheLoads.reserve(op->getNumResults());
-            for (auto v : clonedOp->getResults()) {
-              rewriter.setInsertionPoint(newWrapper);
-              auto mt = MemRefType::get({}, v.getType());
-              // TODO we never actually free this...
-              auto alloc = gpu::AllocOp::create(
-                  rewriter, loc, mt, /* asyncToken type */ nullptr,
-                  /* TODO asyncDependencies */ ValueRange(),
-                  /* dynamicSizes */ ValueRange(),
-                  /* symbolOperands */ ValueRange());
-
-              rewriter.setInsertionPoint(newWrapper.getBody()->getTerminator());
-              memref::StoreOp::create(rewriter, loc, v, alloc.getMemref());
-
-              rewriter.setInsertionPoint(firstGridOp);
-              cacheLoads.push_back(
-                  memref::LoadOp::create(rewriter, loc, alloc.getMemref()));
-            }
-
-            cloned = cacheLoads;
-          }
+          placement = Placement::SplitOnly;
+        } else {
+          // TODO it might be better to load this from the host and pass it as
+          // a parameter
+          placement = Placement::Cache;
         }
       } else {
         llvm_unreachable("are there other effects?");
+      }
+
+      if (placement == Placement::Cache &&
+          !llvm::all_of(op->getResultTypes(), MemRefType::isValidElementType))
+        return failure();
+      if (placement == Placement::Hoist)
+        hoisted.insert_range(op->getResults());
+      if (placement != Placement::SplitOnly)
+        inGrid.insert_range(op->getResults());
+      placements.push_back(placement);
+    }
+
+    rewriter.setInsertionPoint(wrapper);
+    auto newWrapper =
+        enzymexla::GPUWrapperOp::create(rewriter, loc, wrapper.getOperands());
+    newWrapper->setDiscardableAttrs(wrapper->getDiscardableAttrDictionary());
+    IRMapping hoistMapping;
+    IRMapping splitMapping;
+    IRMapping parallelizedMapping;
+    for (auto [op, placement] : llvm::zip_equal(toHandle, placements)) {
+      rewriter.setInsertionPoint(newWrapper.getBody()->getTerminator());
+      Operation *split = rewriter.clone(*op, splitMapping);
+      SmallVector<Value, 1> cloned;
+      switch (placement) {
+      case Placement::Hoist:
+        rewriter.setInsertionPoint(firstGridOp);
+        rewriter.clone(*op, parallelizedMapping);
+        rewriter.setInsertionPoint(newWrapper);
+        cloned = rewriter.clone(*op, hoistMapping)->getResults();
+        break;
+      case Placement::Replicate:
+        rewriter.setInsertionPoint(firstGridOp);
+        cloned = rewriter.clone(*op, parallelizedMapping)->getResults();
+        break;
+      case Placement::SplitOnly:
+        // We will be trying to replace uses of this in the pop but it does
+        // not matter as we confirmed there are none
+        cloned = split->getResults();
+        break;
+      case Placement::Cache:
+        for (auto [result, v] :
+             llvm::zip_equal(op->getResults(), split->getResults())) {
+          rewriter.setInsertionPoint(newWrapper);
+          auto mt = MemRefType::get({}, v.getType());
+          // TODO we never actually free this...
+          auto alloc = gpu::AllocOp::create(
+              rewriter, loc, mt, /* asyncToken type */ nullptr,
+              /* TODO asyncDependencies */ ValueRange(),
+              /* dynamicSizes */ ValueRange(),
+              /* symbolOperands */ ValueRange());
+
+          rewriter.setInsertionPoint(newWrapper.getBody()->getTerminator());
+          memref::StoreOp::create(rewriter, loc, v, alloc.getMemref());
+
+          rewriter.setInsertionPoint(firstGridOp);
+          auto cacheLoad =
+              memref::LoadOp::create(rewriter, loc, alloc.getMemref());
+          parallelizedMapping.map(result, cacheLoad);
+          cloned.push_back(cacheLoad);
+        }
+        break;
       }
       rewriter.replaceUsesWithIf(op->getResults(), cloned, [&](OpOperand &use) {
         Operation *owner = use.getOwner();
