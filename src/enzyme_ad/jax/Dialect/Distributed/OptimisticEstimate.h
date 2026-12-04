@@ -16,27 +16,35 @@ namespace mlir::enzyme::distributed {
 // The memory side of the optimistic estimate: the bytes a kernel body moves
 // through memory under perfect fusion.
 //
-// - Each kernel input is read once, at the size its readers take: an input
-//   read only by slices and gathers reads what they return. The inputs are
+// - Each kernel input is read once by each library call reading a view of it
+//   and each contraction reading it, and once by all its other readers
+//   together, which read only what slices and gathers return. The inputs are
 //   the body's arguments and the values it captures from above, other than
 //   constants, which are free as they are inside the body.
 // - Each result is written once. One made by dynamic_update_slice into a
 //   view of an input writes only its update; into any other buffer it writes
 //   the whole result and the update.
-// - Intermediates are free, and so are views: a value whose elements are a
-//   buffer's in the buffer's own row-major order (a reshape, or a run of
-//   reshapes and transposes that moves nothing) is that buffer. A view of an
-//   input returned as a result is neither read nor written.
+// - Intermediates between ops that fuse are free, and so are views: a value
+//   whose elements are a buffer's in the buffer's own row-major order (a
+//   reshape, or a run of reshapes and transposes that moves nothing) is that
+//   buffer. A view of an input returned as a result is neither read nor
+//   written.
 // - A library call (isLibraryCall) takes whole buffers in the layout its op
-//   states, so nothing fuses into it. A relayout next to one is a pass of its
-//   own, written once and read once:
-//   - an operand that is a relayout is written by the pass and read by the
-//     call. The write is counted here, unless the relayout is also returned,
-//     where the boundary counts it;
-//   - a result read through a relayout is written by the call and read by the
-//     pass, which reads only what slices after it keep, as an input's
-//     readers do. The write is counted here, unless the result is also
-//     returned as a view, where the boundary counts it.
+//   states, so nothing fuses into it: it is a pass of its own, and each
+//   buffer it shares with a neighbour that is not a view is written and read:
+//   - an operand that is a relayout, or a view of a buffer a fusing op
+//     computes (a pad), is written once by the pass that makes it and read
+//     by each call that reads it. The write is counted here, unless the
+//     buffer is also returned, where the boundary counts it;
+//   - a result is written by the call and read once by each library call
+//     reading a view of it and each contraction reading it, and once by all
+//     its other readers together (a relayout pass, an elementwise op), which
+//     read only what slices after them keep, as an input's readers do. The
+//     write is counted here, unless the result is also returned as a view,
+//     where the boundary counts it.
+//   A contraction is no such pass: its dimension numbers absorb a relayout,
+//   and it takes a computed operand (a dot_general of a negate) free, though
+//   it reads its operands itself.
 //   Only the body's top-level ops are visited, so a library call inside a
 //   region (a while loop's body) is charged nothing.
 //
@@ -148,12 +156,12 @@ private:
 struct OptimisticMemory {
   // Input reads and result writes.
   double boundaryBytes = 0;
-  // Buffers written and read at library calls.
-  double relayoutBytes = 0;
+  // Buffers made inside the body and written and read at library calls.
+  double intermediateBytes = 0;
   // Values without a static size, counted as 0 bytes (ComputeCost.h, R6, R7).
   size_t numSkipped = 0;
 
-  double bytes() const { return boundaryBytes + relayoutBytes; }
+  double bytes() const { return boundaryBytes + intermediateBytes; }
 };
 
 // An op the target's compiler hands to a routine that takes whole buffers in
@@ -163,6 +171,10 @@ struct OptimisticMemory {
 // mhlo.erf, which fuses. Contractions are not library calls: their dimension
 // numbers can absorb a transpose.
 bool isLibraryCall(Operation *op);
+
+// dot_general, dot or convolution: a routine that reads each of its operands
+// itself, but whose dimension numbers can absorb a transpose.
+bool isContraction(Operation *op);
 
 // The bytes `body` moves through memory under perfect fusion. `body` is a
 // distributed.DistributedKernel's body or a dumped `func.func @kernel`'s.

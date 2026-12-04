@@ -11,7 +11,7 @@ module {
   distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e11, device_mem_bandwidth = 1.0e11}
 
   func.func @chain_counts_boundary(%a: tensor<16x16xf32>, %b: tensor<16x16xf32>) -> tensor<16x16xf32> {
-    // expected-remark @below {{optimistic: flops=1280 boundary=3072 relayout=0 time=30.72}}
+    // expected-remark @below {{optimistic: flops=1280 boundary=3072 intermediate=0 time=30.72}}
     %r = distributed.DistributedKernel (%a : tensor<16x16xf32>, %b : tensor<16x16xf32>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>]>
       -> (tensor<16x16xf32>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>]>
       axes () {
@@ -435,7 +435,7 @@ func.func @captured_value_returned_as_view(%a: tensor<16x16xf32>, %b: tensor<16x
 // the default M of 3000. The unpriced slice and the argument are counted as
 // skipped.
 func.func @dynamic_argument_read_by_slice(%a: tensor<?xf32>, %i: tensor<1xi64>) -> tensor<4xf32> {
-  // expected-remark @below {{optimistic: flops=0 boundary=40 relayout=0 time=0.0133333 (skipped: 1 ops, 1 values)}}
+  // expected-remark @below {{optimistic: flops=0 boundary=40 intermediate=0 time=0.0133333 (skipped: 1 ops, 1 values)}}
   %r = distributed.DistributedKernel (%a : tensor<?xf32>, %i : tensor<1xi64>) <[<dim_partitioning_axes = [[]] : unreduced_axes = []>, <dim_partitioning_axes = [[]] : unreduced_axes = []>]>
     -> (tensor<4xf32>) <[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>
     axes () {

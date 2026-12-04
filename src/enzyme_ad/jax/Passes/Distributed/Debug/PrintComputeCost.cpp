@@ -29,7 +29,7 @@ std::string exact(double value) {
 }
 
 // One remark on `kernel` with the optimistic estimate of `body`: the flops of
-// its ops, its boundary and relayout bytes, and the roofline time of the two.
+// its ops, its boundary and intermediate bytes, and their roofline time.
 void remarkOptimisticEstimate(Operation *kernel, Block &body,
                               const DeviceCostParams &device) {
   OpCost estimate;
@@ -45,7 +45,7 @@ void remarkOptimisticEstimate(Operation *kernel, Block &body,
   InFlightDiagnostic remark = kernel->emitRemark();
   remark << "optimistic: flops=" << shortest(estimate.flops)
          << " boundary=" << exact(memory.boundaryBytes)
-         << " relayout=" << exact(memory.relayoutBytes)
+         << " intermediate=" << exact(memory.intermediateBytes)
          << " time=" << shortest(estimate.time(device));
   if (numSkippedOps || memory.numSkipped)
     remark << " (skipped: " << numSkippedOps << " ops, " << memory.numSkipped

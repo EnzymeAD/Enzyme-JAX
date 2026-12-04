@@ -155,15 +155,31 @@ double bytesRead(ArrayRef<LayoutReader> readers, Value buffer,
   return whole.value_or(sliced.value_or(0));
 }
 
-// The bytes an input is read for: what its readers read, where returning a
-// view of it reads nothing.
+// Whether `reader` is a routine of its own, which reads its operand itself: a
+// library call reading a view, or a contraction reading a view or a relayout
+// (its dimension numbers absorb the relayout).
+bool isCallRead(const KernelLayouts &layouts, const LayoutReader &reader) {
+  if (reader.isReturn())
+    return false;
+  if (isContraction(reader.user))
+    return true;
+  return isLibraryCall(reader.user) && layouts.of(reader.read).isView();
+}
+
+// The bytes an input is read for: once by each library call or contraction
+// that reads it (isCallRead), and once by all its other readers together,
+// which read only what slices keep. Returning a view of it reads nothing.
 double inputReadBytes(const KernelLayouts &layouts, Value input,
                       ValueBytes &bytes) {
-  SmallVector<LayoutReader> readers;
-  for (const LayoutReader &reader : layouts.readers(input))
-    if (!reader.isReturn() || !layouts.of(reader.read).isView())
-      readers.push_back(reader);
-  return bytesRead(readers, input, bytes);
+  SmallVector<LayoutReader> otherReaders;
+  size_t numCallReads = 0;
+  for (const LayoutReader &reader : layouts.readers(input)) {
+    if (isCallRead(layouts, reader))
+      ++numCallReads;
+    else if (!reader.isReturn() || !layouts.of(reader.read).isView())
+      otherReaders.push_back(reader);
+  }
+  return numCallReads * bytes.of(input) + bytesRead(otherReaders, input, bytes);
 }
 
 // The bytes the results are written for: each distinct identity once. A view
@@ -196,41 +212,63 @@ double resultWriteBytes(const KernelLayouts &layouts, Operation *terminator,
   return total;
 }
 
-// The bytes of the relayout passes around library call `call`:
-// - Each operand that is a relayout costs 2x its size: the pass writes it and
-//   the call reads it. `charged` holds the identities already counted, so a
-//   buffer shared by several calls is counted once. When the relayout is also
-//   returned (`returned`), the boundary has counted the write already.
-// - Each result read through a relayout costs the pass's read, of what slices
-//   after it keep, and the call's write. When the result is also returned as
-//   a view, the boundary has counted the write already.
-double relayoutBytesAtCall(const KernelLayouts &layouts, Operation *call,
-                           ArrayRef<ElementIdentity> returned,
-                           SmallVectorImpl<ElementIdentity> &charged,
-                           ValueBytes &bytes) {
+// Whether a library call reading a view of `buffer` makes it a pass of its
+// own: `buffer` is computed in the body, by an op that fuses (an input is the
+// boundary's, a library call's result is that call's, and a constant or an
+// iota is free).
+bool isFusedBuffer(const KernelLayouts &layouts, Value buffer) {
+  if (layouts.isInput(buffer))
+    return false;
+  Operation *producer = buffer.getDefiningOp();
+  return !matchPattern(producer, m_Constant()) &&
+         !isa<stablehlo::IotaOp>(producer) && !isLibraryCall(producer);
+}
+
+// The bytes moved at the boundaries of library call `call`, which runs as a
+// pass of its own:
+// - Each operand that is a relayout, or a view of a buffer a fusing op
+//   computes (a pad feeding an fft), is written by that pass and read by the
+//   call. `written` holds the identities already written, so a buffer shared
+//   by several calls is written once and read by each. When the buffer is
+//   also returned (`returned`), the boundary has counted the write already.
+// - Each result is written by the call and read once by each library call or
+//   contraction reading it (isCallRead), and once by all its other readers
+//   together (a relayout pass, an elementwise op), which read only what
+//   slices keep, as an input's readers do. When the result is also returned
+//   as a view, the boundary has counted the write already.
+double callPassBytes(const KernelLayouts &layouts, Operation *call,
+                     ArrayRef<ElementIdentity> returned,
+                     SmallVectorImpl<ElementIdentity> &written,
+                     ValueBytes &bytes) {
   double total = 0;
   for (Value operand : call->getOperands()) {
-    if (layouts.of(operand).isView())
+    const BufferLayout &layout = layouts.of(operand);
+    if (layout.isView() && !isFusedBuffer(layouts, layout.buffer))
       continue;
+    total += bytes.of(operand);
     ElementIdentity identity = layouts.identity(operand);
-    if (llvm::is_contained(charged, identity))
+    if (llvm::is_contained(written, identity))
       continue;
-    total +=
-        (llvm::is_contained(returned, identity) ? 1 : 2) * bytes.of(operand);
-    charged.push_back(std::move(identity));
+    if (!llvm::is_contained(returned, identity))
+      total += bytes.of(operand);
+    written.push_back(std::move(identity));
   }
   for (Value result : call->getResults()) {
-    SmallVector<LayoutReader> relayoutReaders;
+    SmallVector<LayoutReader> otherReaders;
+    size_t numCallReads = 0;
     bool returnedAsView = false;
     for (const LayoutReader &reader : layouts.readers(result)) {
-      if (!layouts.of(reader.read).isView())
-        relayoutReaders.push_back(reader);
-      else if (reader.isReturn())
+      if (isCallRead(layouts, reader))
+        ++numCallReads;
+      else if (reader.isReturn() && layouts.of(reader.read).isView())
         returnedAsView = true;
+      else
+        otherReaders.push_back(reader);
     }
-    if (relayoutReaders.empty())
+    if (numCallReads == 0 && otherReaders.empty())
       continue;
-    total += bytesRead(relayoutReaders, result, bytes);
+    total += numCallReads * bytes.of(result) +
+             bytesRead(otherReaders, result, bytes);
     if (!returnedAsView)
       total += bytes.of(result);
   }
@@ -243,6 +281,11 @@ bool isLibraryCall(Operation *op) {
   return isa<stablehlo::FftOp, stablehlo::SortOp, stablehlo::CholeskyOp,
              stablehlo::TriangularSolveOp>(op) ||
          isBatchedCustomCall(op);
+}
+
+bool isContraction(Operation *op) {
+  return isa<stablehlo::DotGeneralOp, stablehlo::DotOp,
+             stablehlo::ConvolutionOp>(op);
 }
 
 bool LayoutReader::isReturn() const {
@@ -381,11 +424,11 @@ OptimisticMemory optimisticKernelMemory(Block &body) {
   SmallVector<ElementIdentity> returned = llvm::map_to_vector(
       body.getTerminator()->getOperands(),
       [&](Value result) { return layouts.identity(result); });
-  SmallVector<ElementIdentity> charged;
+  SmallVector<ElementIdentity> written;
   for (Operation &op : body.without_terminator())
     if (isLibraryCall(&op))
-      memory.relayoutBytes +=
-          relayoutBytesAtCall(layouts, &op, returned, charged, bytes);
+      memory.intermediateBytes +=
+          callPassBytes(layouts, &op, returned, written, bytes);
   memory.numSkipped = bytes.numSkipped();
   return memory;
 }
