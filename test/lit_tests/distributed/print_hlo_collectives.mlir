@@ -156,3 +156,103 @@ func.func @irregular_slowest_by_rounds(%x: tensor<4xf32>) -> tensor<4xf32> {
   }) : (tensor<4xf32>) -> tensor<4xf32>
   return %r : tensor<4xf32>
 }
+
+// -----
+
+// Several digits of one axis. The mesh is 2 x 8 devices: axis 0 of extent 2
+// at id stride 8, axis 1 of extent 8 at id stride 1, so device 8 * a + b has
+// coordinate b on axis 1. Every payload is tensor<1024xf32>, 4096 bytes.
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 8>, !distributed.physical_comm_axis<8, 1>] {axis_bandwidths = [1.0e10, 1.0e11], axis_latencies = [1.0e-6, 1.0e-6], launch_latency = 5.0e-6}
+
+// Coordinates {0, 1, 4, 5} of axis 1 are the product of its digits of stride
+// 4 and of stride 1, extent 2 each, listed major first. The planner takes
+// both atoms in one all-reduce step. The group of base 2 is listed first,
+// so the remark (the first of equally slow groups) shows a base other than 0.
+// CHECK-LABEL: remark: all_reduce groups 4 digits [(1, 4, 2), (1, 1, 2)] bytes 4096
+// CHECK-SAME:  steps [all-reduce axis1.x2 axis1.x2 {{[0-9]+}}]
+func.func @two_digits_one_axis(%x: tensor<1024xf32>) -> tensor<1024xf32> {
+  %r = "stablehlo.all_reduce"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = dense<[[2, 6, 3, 7], [0, 4, 1, 5], [8, 12, 9, 13], [10, 14, 11, 15]]> : tensor<4x4xi64>, use_global_device_ids}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<1024xf32>) -> tensor<1024xf32>
+  return %r : tensor<1024xf32>
+}
+
+// Digits that touch, of stride 1 and 2 on axis 1, read as their one coarser
+// digit of stride 1 and extent 4.
+// CHECK-LABEL: remark: all_reduce groups 4 digits [(1, 1, 4)] bytes 4096
+func.func @touching_digits_one_axis(%x: tensor<1024xf32>) -> tensor<1024xf32> {
+  %r = "stablehlo.all_reduce"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 2, type = 0>, replica_groups = dense<[[0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 10, 11], [12, 13, 14, 15]]> : tensor<4x4xi64>, use_global_device_ids}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<1024xf32>) -> tensor<1024xf32>
+  return %r : tensor<1024xf32>
+}
+
+// Two digits of axis 1 in a product with the whole of axis 0: digits by axis,
+// then major first within axis 1. The chain gathers axis 0, then both digits
+// of axis 1.
+// CHECK-LABEL: remark: all_gather groups 2 digits [(0, 1, 2), (1, 4, 2), (1, 1, 2)] bytes 4096
+// CHECK-SAME:  steps [all-gather axis0.x2 {{[0-9]+}}, all-gather axis1.x2 axis1.x2 {{[0-9]+}}]
+func.func @split_axis_with_whole_axis(%x: tensor<1024xf32>) -> tensor<8192xf32> {
+  %r = "stablehlo.all_gather"(%x) <{all_gather_dim = 0 : i64, channel_handle = #stablehlo.channel_handle<handle = 3, type = 0>, replica_groups = dense<[[0, 1, 4, 5, 8, 9, 12, 13], [2, 3, 6, 7, 10, 11, 14, 15]]> : tensor<2x8xi64>, use_global_device_ids}> : (tensor<1024xf32>) -> tensor<8192xf32>
+  return %r : tensor<8192xf32>
+}
+
+// Coordinates {0, 1, 3, 4} are progressions of stride 1 and 3, but no digits
+// of the axis: stride 3 doesn't nest with the digit of stride 1 and extent 2.
+// CHECK-LABEL: remark: all_reduce groups 4 digits [] irregular
+func.func @negative_progressions_not_digits(%x: tensor<1024xf32>) -> tensor<1024xf32> {
+  %r = "stablehlo.all_reduce"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 4, type = 0>, replica_groups = dense<[[0, 1, 3, 4], [2, 5, 6, 7], [8, 9, 11, 12], [10, 13, 14, 15]]> : tensor<4x4xi64>, use_global_device_ids}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<1024xf32>) -> tensor<1024xf32>
+  return %r : tensor<1024xf32>
+}
+
+// Coordinates {1, 2, 5, 6} have the offsets of the digits of stride 4 and 1,
+// but their base 1 is not 0 on the digit of stride 1.
+// CHECK-LABEL: remark: all_reduce groups 4 digits [] irregular
+func.func @negative_base_off_digit_boundary(%x: tensor<1024xf32>) -> tensor<1024xf32> {
+  %r = "stablehlo.all_reduce"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 5, type = 0>, replica_groups = dense<[[1, 2, 5, 6], [0, 3, 4, 7], [9, 10, 13, 14], [8, 11, 12, 15]]> : tensor<4x4xi64>, use_global_device_ids}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<1024xf32>) -> tensor<1024xf32>
+  return %r : tensor<1024xf32>
+}
+
+// -----
+
+// Digits must start and end at the axis's prime-digit boundaries. The mesh is
+// one axis of 12 devices, cut at strides 1, 3 and 6 (prime digits of extent
+// 3, 2 and 2). Every payload is tensor<1024xf32>, 4096 bytes.
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<12, 1>] {axis_bandwidths = [1.0e10], axis_latencies = [1.0e-6], launch_latency = 5.0e-6}
+
+// Coordinates {0, 1, 2, 6, 7, 8} are the digits of stride 6 and extent 2 and
+// of stride 1 and extent 3, both on boundaries.
+// CHECK-LABEL: remark: all_reduce groups 2 digits [(0, 6, 2), (0, 1, 3)] bytes 4096
+// CHECK-SAME:  steps [all-reduce axis0.x2 axis0.x3 {{[0-9]+}}]
+func.func @two_digits_on_prime_boundaries(%x: tensor<1024xf32>) -> tensor<1024xf32> {
+  %r = "stablehlo.all_reduce"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = dense<[[0, 1, 2, 6, 7, 8], [3, 4, 5, 9, 10, 11]]> : tensor<2x6xi64>, use_global_device_ids}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<1024xf32>) -> tensor<1024xf32>
+  return %r : tensor<1024xf32>
+}
+
+// Coordinates {0, 1, 6, 7} are the digits of stride 6 and of stride 1, extent
+// 2 each, but the latter ends at 2, which is no boundary.
+// CHECK-LABEL: remark: all_reduce groups 3 digits [] irregular
+func.func @negative_digit_off_prime_boundary(%x: tensor<1024xf32>) -> tensor<1024xf32> {
+  %r = "stablehlo.all_reduce"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 2, type = 0>, replica_groups = dense<[[0, 1, 6, 7], [2, 3, 8, 9], [4, 5, 10, 11]]> : tensor<3x4xi64>, use_global_device_ids}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<1024xf32>) -> tensor<1024xf32>
+  return %r : tensor<1024xf32>
+}

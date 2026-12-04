@@ -198,6 +198,11 @@ GetPhysicalMeshAxesOp buildGetPhysicalMeshAxes(::mlir::OpBuilder &builder,
 // (empty for 1).
 ::llvm::SmallVector<uint64_t> getPrimeFactors(uint64_t extent);
 
+// The strides of the prime digits of an axis of `extent`, one per entry of
+// getPrimeFactors(extent) and major first. These are the axis's finest
+// digits: the cost model prices every coarser digit as a run of them.
+::llvm::SmallVector<uint64_t> getPrimeDigitStrides(uint64_t extent);
+
 // The distinct primes dividing the extents of `physicalMesh`'s axes, in
 // increasing order: the mesh atoms a binding can put on a tensor digit.
 ::llvm::SmallVector<uint64_t> getMeshPrimes(PhysicalMeshOp physicalMesh);

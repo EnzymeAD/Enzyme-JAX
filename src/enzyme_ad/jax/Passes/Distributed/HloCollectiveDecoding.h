@@ -34,9 +34,21 @@
 //
 // Decoding a group
 // ----------------
-// A group is regular when it is a product of mesh digits, at most one per
-// physical axis: on each axis its devices' coordinates are base + k * s for
-// k < e, with s * e dividing the axis's extent and base on a digit boundary.
+// A group is regular when it is a product of mesh digits: on each axis its
+// devices' coordinates are base + sum_i k_i * s_i for k_i < e_i, where the
+// digits (s_i, e_i) are nested digits of the axis and base is 0 on each of
+// them. An axis may hold several digits, as a collective over a product group
+// of split axes has.
+//  - Each digit starts and ends at prime-digit boundaries of the axis
+//    (getPrimeDigitStrides), since the scorer's events place each step atom
+//    on whole prime digits. On an axis of 12, cut at strides 1, 3 and 6, the
+//    digit of stride 1 and extent 2 is no such digit.
+//  - Each axis takes its coarsest factoring: digits that touch are one digit,
+//    so a group over strides 1 and 2 of an axis reads as one digit of stride
+//    1. The digits of a group are therefore unique, and a whole axis is
+//    always one digit.
+//  - Digits are listed by axis, and major first within an axis, the order
+//    NormalizedCollective's mesh atoms take.
 // Member order is ignored, as it changes no price on a fully connected axis
 // (CollectiveCost.h, N1). Each group of an op is decoded on its own, since
 // some partitioners mix digit sets in one op.
@@ -59,8 +71,8 @@ namespace mlir::enzyme::distributed {
 // One replica group as mesh digits.
 struct DecodedGroup {
   llvm::SmallVector<int64_t> devices;
-  // The digits a regular group varies on, in axis order; empty for a group of
-  // one device.
+  // The digits a regular group varies on, in axis order and major first
+  // within an axis (see "Decoding a group"); empty for a group of one device.
   llvm::SmallVector<MeshDigit> digits;
   bool regular = true;
   // The physical axes the group's devices vary on, rising.

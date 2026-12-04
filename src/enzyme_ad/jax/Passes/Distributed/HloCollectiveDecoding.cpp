@@ -1,5 +1,6 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/HloCollectiveDecoding.h"
 
+#include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/NormalizedCollective.h"
@@ -14,6 +15,7 @@
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/STLExtras.h"
 
+#include <functional>
 #include <map>
 #include <numeric>
 #include <set>
@@ -213,6 +215,73 @@ CommunicationSummary permuteSummary(stablehlo::CollectivePermuteOp permute,
   return summary;
 }
 
+// The digits of an axis of `axisExtent` whose product, offset by a base with
+// value 0 on each of them, is exactly `coordinates`, major first. Returns none
+// when there are no such digits, or when one of them doesn't start and end at
+// prime-digit boundaries of the axis (getPrimeDigitStrides): the scorer's
+// events place each step atom on whole prime digits.
+//
+// Assumes `coordinates` is rising with at least two entries.
+//
+// The factoring is the coarsest one: digits that touch (one's stride * extent
+// is the next one's stride) are one digit, so {0, 1, 2, 3} on an axis of 8 is
+// the single digit (stride 1, extent 4). That makes it unique, so a group's
+// digits depend only on its devices.
+std::optional<SmallVector<axis::AxisAtom>>
+productDigits(ArrayRef<int64_t> coordinates, int64_t axisExtent) {
+  assert(coordinates.size() >= 2 &&
+         std::adjacent_find(coordinates.begin(), coordinates.end(),
+                            std::greater_equal<int64_t>()) ==
+             coordinates.end() &&
+         "expected rising coordinates, at least two");
+  SmallVector<uint64_t> boundaries = getPrimeDigitStrides(axisExtent);
+  boundaries.push_back(axisExtent);
+  auto isBoundary = [&](int64_t stride) {
+    return llvm::is_contained(boundaries, (uint64_t)stride);
+  };
+
+  int64_t base = coordinates.front();
+  SmallVector<int64_t> offsets = llvm::map_to_vector(
+      coordinates, [&](int64_t coordinate) { return coordinate - base; });
+  SmallVector<axis::AxisAtom> digits;
+  // Found minor first: the smallest offset from the base is the minor digit's
+  // stride, the run of its multiples from the base is its extent, and the
+  // offsets at which that digit is 0 hold the remaining digits.
+  while (offsets.size() > 1) {
+    int64_t stride = offsets[1];
+    int64_t extent = 1;
+    while (extent < (int64_t)offsets.size() &&
+           offsets[extent] == extent * stride)
+      ++extent;
+    if (!isBoundary(stride) || !isBoundary(stride * extent))
+      return std::nullopt;
+    digits.push_back({(uint64_t)extent, (uint64_t)stride});
+    llvm::erase_if(offsets, [&](int64_t offset) {
+      return offset % (stride * extent) != 0;
+    });
+  }
+  std::reverse(digits.begin(), digits.end());
+
+  // The coordinates are these digits' product exactly when the base is 0 on
+  // each digit and the base's group holds them all. The group is built major
+  // first, so its members rise.
+  if (llvm::any_of(digits, [&](axis::AxisAtom digit) {
+        return (base / (int64_t)digit.stride) % (int64_t)digit.extent != 0;
+      }))
+    return std::nullopt;
+  SmallVector<int64_t> group{base};
+  for (axis::AxisAtom digit : digits) {
+    SmallVector<int64_t> grown;
+    for (int64_t member : group)
+      for (uint64_t value = 0; value < digit.extent; ++value)
+        grown.push_back(member + (int64_t)(value * digit.stride));
+    group = std::move(grown);
+  }
+  if (!llvm::equal(group, coordinates))
+    return std::nullopt;
+  return digits;
+}
+
 // Sets `decoded`'s chain and latency to `steps`.
 void setChain(DecodedCommunication &decoded, std::vector<PrimitiveStep> steps) {
   decoded.latency = 0;
@@ -238,19 +307,17 @@ DecodedGroup decodeGroup(ArrayRef<int64_t> group,
       continue;
     decoded.axes.push_back(axis);
     SmallVector<int64_t> sorted(values.begin(), values.end());
-    int64_t base = sorted.front();
-    int64_t stride = sorted[1] - base;
-    int64_t extent = sorted.size();
-    int64_t axisExtent = axes[axis].getExtent();
-    bool progression = llvm::all_of(llvm::enumerate(sorted), [&](auto entry) {
-      return entry.value() == base + (int64_t)entry.index() * stride;
-    });
-    // On a digit boundary: the digit's own value at `base` is 0.
-    if (!progression || axisExtent % (stride * extent) ||
-        (base / stride) % extent)
+    std::optional<SmallVector<axis::AxisAtom>> digits =
+        productDigits(sorted, axes[axis].getExtent());
+    if (!digits) {
       decoded.regular = false;
-    decoded.digits.push_back({axis, stride, extent});
-    product *= extent;
+      continue;
+    }
+    for (const axis::AxisAtom &digit : *digits) {
+      decoded.digits.push_back(
+          {axis, (int64_t)digit.stride, (int64_t)digit.extent});
+      product *= digit.extent;
+    }
   }
   std::set<int64_t> distinct(group.begin(), group.end());
   if (product != (int64_t)group.size() || distinct.size() != group.size())
@@ -358,7 +425,9 @@ decodeHloCommunication(Operation *op, PhysicalMeshOp mesh,
     decoded.groups.push_back(decodeGroup(group, axes));
   }
 
-  // Each distinct digit set is priced once; the op takes the slowest.
+  // Each distinct digit set is priced once (a group's digits are its
+  // coarsest factoring, so equal sets list equal digits); the op takes the
+  // slowest.
   std::optional<int64_t> slowest;
   std::set<std::pair<std::vector<int64_t>, bool>> priced;
   for (const DecodedGroup &group : decoded.groups) {
