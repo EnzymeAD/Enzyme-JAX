@@ -18,10 +18,13 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/TypeSwitch.h"
+#include "llvm/Support/MathExtras.h"
 
 #include <algorithm>
+#include <limits>
 #include <llvm/ADT/STLExtras.h>
 #include <numeric>
+#include <optional>
 #include <tuple>
 
 #define DEBUG_TYPE "auto-batching"
@@ -1258,6 +1261,21 @@ static bool isTransparentForBatching(Operation *op) {
   return isa<stablehlo::ReshapeOp>(op);
 }
 
+// Number of elements of a value of type `ty` once it is materialized for all
+// `numIters` iterations of a loop, or nullopt when that is not known
+// statically.
+static std::optional<int64_t> stackedNumElements(Type ty, int64_t numIters) {
+  auto tensorTy = dyn_cast<RankedTensorType>(ty);
+  if (!tensorTy || !tensorTy.hasStaticShape()) {
+    return std::nullopt;
+  }
+  int64_t stacked;
+  if (llvm::MulOverflow(tensorTy.getNumElements(), numIters, stacked)) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  return stacked;
+}
+
 // The computation a candidate dynamic_slice feeds, grown as far as it can be
 // batched, so that the decision to hoist can be taken over the whole thing
 // rather than one op at a time.
@@ -1319,6 +1337,16 @@ struct HoistableSliceComputation {
     checkpoint();
   }
 
+  // The computation fed by a single-result op on the induction variable
+  // rather than by a slice.
+  HoistableSliceComputation(LoopContext &ctx, Operation *indexUser)
+      : ctx(&ctx), whileOp(ctx.whileOp), info(&ctx.info),
+        invariance(&ctx.invariance), userOpToSlicesMap(&ctx.userOpToSlicesMap) {
+    ops.insert(indexUser);
+    results.insert(indexUser->getResult(0));
+    checkpoint();
+  }
+
   Block &body() { return whileOp.getBody().front(); }
 
   void grow() {
@@ -1333,17 +1361,21 @@ struct HoistableSliceComputation {
 
   bool isProfitable() {
     // A DAG of nothing but the slice and some reshapes has nothing to batch.
+    Operation *rootSlice =
+        sInfo.sliceOp ? sInfo.sliceOp.getOperation() : nullptr;
     if (!llvm::any_of(ops, [&](Operation *op) {
-          return op != sInfo.sliceOp.getOperation() &&
-                 !isTransparentForBatching(op);
+          return op != rootSlice && !isTransparentForBatching(op);
         })) {
       return false;
     }
 
-    // A single value is always worth hoisting: whatever stays behind in the
-    // loop, the batched computation replaces a per-iteration one.
+    // A single value is worth hoisting -- whatever stays behind in the loop,
+    // the batched computation replaces a per-iteration one -- as long as
+    // materializing it for every iteration does not cost more memory than the
+    // loop already holds.
     if (results.size() == 1) {
-      return true;
+      Value result = results[0];
+      return endsWell(result) || stackFitsSources(result);
     }
 
     // Every value of a forked frontier is materialized across the whole trip
@@ -1370,6 +1402,48 @@ struct HoistableSliceComputation {
     }
 
     return false;
+  }
+
+  // A hoisted value that the loop still reads is kept for every iteration at
+  // once and sliced back, so it occupies trip count times its size for the
+  // whole loop. That is only acceptable when it is no larger than an array the
+  // computation already reads, the induction variable counting as a [n]
+  // vector: `sin(x[i])` stacks to the size of `x`, whereas `w[i] * d` with a
+  // loop-invariant `d` would turn a [n] vector into a [n, size(d)...] array and
+  // make the loop's memory grow with its trip count.
+  bool stackFitsSources(Value result) {
+    auto stacked = stackedNumElements(result.getType(),
+                                      info->getConstantNumIters());
+    if (!stacked) {
+      return true;
+    }
+
+    int64_t largestSource = info->getConstantNumIters();
+    auto addSource = [&](stablehlo::DynamicSliceOp dsOp) {
+      auto ty = dyn_cast<RankedTensorType>(dsOp.getOperand().getType());
+      if (ty && ty.hasStaticShape()) {
+        largestSource = std::max(largestSource, ty.getNumElements());
+      }
+    };
+
+    for (Operation *op : ops) {
+      if (auto dsOp = dyn_cast<stablehlo::DynamicSliceOp>(op)) {
+        addSource(dsOp);
+      }
+      // Loads of sibling computations feed this one without being part of it.
+      for (Value operand : op->getOperands()) {
+        Operation *defOp = operand.getDefiningOp();
+        while (defOp && isTransparentForBatching(defOp)) {
+          defOp = defOp->getOperand(0).getDefiningOp();
+        }
+        auto dsOp = dyn_cast_or_null<stablehlo::DynamicSliceOp>(defOp);
+        if (dsOp && ctx->candidateSliceOps.contains(dsOp)) {
+          addSource(dsOp);
+        }
+      }
+    }
+
+    return *stacked <= largestSource;
   }
 
   // Replay the per-op batching path over the ops we decided are worth it, in
@@ -1755,6 +1829,23 @@ LogicalResult GreedyWhileLoopBatchFission::matchAndRewriteImpl(
     }
   }
 
+  // An op on the induction variable is lifted on its own, but whether that
+  // pays is still a property of everything it feeds: a broadcast of the index
+  // to the shape of an array is worth stacking when the loop is a map that
+  // ends up storing it, and not when the loop merely reads it back. Decided
+  // here, while the analyses still describe the loop body.
+  SmallPtrSet<Operation *, 8> profitableIndexUsers;
+  for (auto &[op, slices] : userOpToSlicesMap) {
+    if (!isAffineIndexOnlyUser(slices) || op->getNumResults() != 1) {
+      continue;
+    }
+    HoistableSliceComputation computation(computationCtx, op);
+    computation.grow();
+    if (computation.isProfitable()) {
+      profitableIndexUsers.insert(op);
+    }
+  }
+
   for (auto &computation : profitable) {
     if (computation.hoistOut(rewriter, alreadyHoisted).succeeded()) {
       anyOpRewritten = true;
@@ -1764,6 +1855,9 @@ LogicalResult GreedyWhileLoopBatchFission::matchAndRewriteImpl(
   for (auto &[op, slices] : userOpToSlicesMap) {
     if (!alreadyHoisted.count(op) && isAffineIndexOnlyUser(slices)) {
       alreadyHoisted.insert(op);
+      if (!profitableIndexUsers.contains(op)) {
+        continue;
+      }
       if (liftOperationByBatching(rewriter, whileOp, slices, op, info,
                                   invariance)) {
         anyOpRewritten = true;
