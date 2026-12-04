@@ -7,9 +7,12 @@
 #include "mlir/Support/LLVM.h"
 
 #include <cstddef>
+#include <optional>
 #include <vector>
 
 namespace mlir::enzyme::distributed {
+
+class ChainDigitModel;
 
 // Cuts a planned chain (CollectivePlan::chain, CollectiveDecomposer.h) into
 // calls: the StableHLO collectives the lowering emits for it. A call covers a
@@ -27,6 +30,12 @@ namespace mlir::enzyme::distributed {
 //     all-reduce. Peeling only changes how the sum is computed, so the window
 //     sums over all of its atoms. A peel that also encloses a step of another
 //     kind is not whole, and stays outside reduce windows.
+//   - gather: a run of all-gathers that bring digits into the tile, emitted
+//     as one all-gather when those digits land as one block of adjacent
+//     dimensions once the run is applied (gatherDestination). The block's
+//     dimension grows in place, so no transpose is needed; a run that would
+//     need one is cut short. A gather that completes a piece relabel is not
+//     merged with the gathers before it.
 //   - local slices: a run of consecutive local slices, one dynamic_slice.
 //   - single: any other step on its own, as planned.
 // Without `merge`, only local slices are merged.
@@ -36,11 +45,25 @@ struct ChainCall {
   size_t first, last;
   // What the lowering emits for the window. A one-step window's step is the
   // chain's own. A merged window's step has the window's kind (AllReduce for
-  // a reduce window), its distinct atoms in order of first appearance, the
-  // first step's payloadIn and the last step's payloadOut. Its footprint
-  // fields are not set: a merged step is never priced.
+  // a reduce window), its distinct atoms, the first step's payloadIn and the
+  // last step's payloadOut. Its footprint fields are not set: a merged step is
+  // never priced.
+  //
+  // The atoms are in order of first appearance, except for a gather whose
+  // digits land as one block (gatherDestination), merged or not: its atoms
+  // are in the order their digits take in the block, major first, which is
+  // the order the all-gather lists its members in.
   PrimitiveStep step;
 };
+
+// Where an all-gather of the digits `gathered` grows one dimension in place:
+// the first position those digits take in `after`, the model with the gather
+// applied. This needs them adjacent in local() and still local, which a relabel
+// the gather completes breaks. Their order within the block does not matter, as
+// the gather's atoms can be listed to match it. nullopt when either condition
+// fails.
+std::optional<size_t> gatherDestination(const ChainDigitModel &after,
+                                        ArrayRef<int> gathered);
 
 // The calls of `chain`, a chain planned for `collective`, in chain order.
 std::vector<ChainCall> chainCalls(const NormalizedCollective &collective,

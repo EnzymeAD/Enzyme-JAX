@@ -397,28 +397,6 @@ Value splitGatheredDigits(OpBuilder &builder, Location loc, Value current,
   return transposeTo(builder, loc, current, permutation);
 }
 
-// Where a grouped all-gather can grow one dimension in place: the first
-// position its gathered digits take in `after`, the model with the whole step
-// applied. This needs those digits adjacent in local() and still local: a
-// relabel the step completes replaces some of them. Their order within the
-// block does not matter, as the caller orders the collective's atoms to match
-// it. nullopt when either condition fails.
-std::optional<size_t> gatherDestination(const ChainDigitModel &after,
-                                        ArrayRef<int> gathered) {
-  if (!after.relabels().empty())
-    return std::nullopt;
-  SmallVector<size_t> positions = llvm::map_to_vector(
-      gathered, [&](int digit) { return after.dimensionOf(digit); });
-  // The positions are distinct, so they are adjacent when they all fall in
-  // the gathered.size() positions from the lowest one.
-  size_t first = *llvm::min_element(positions);
-  if (llvm::any_of(positions, [&](size_t position) {
-        return position - first >= gathered.size();
-      }))
-    return std::nullopt;
-  return first;
-}
-
 // Relabels a piece in `current`, which has one dimension per local digit. The
 // input digits at `lhsPositions` (in lhs order) become the output digits of
 // extents `rhsExtents`, placed at the lowest of those positions. A transpose
@@ -585,35 +563,44 @@ void lowerCollectivePlan(const CollectivePlan &plan,
     assert(applied && "a planned chain realizes its collective");
     (void)applied;
   };
-  // Lowers an all-gather over several atoms as one collective. When the
+  // Lowers an all-gather over several atoms as one collective: a gather
+  // window's merged step, or one step over several atoms of an axis. When the
   // gathered digits land as one block (gatherDestination), the collective
-  // grows that block's dimension in place, as a single-atom gather does.
-  // Otherwise it gathers on a trailing dimension, split into one dimension per
+  // grows that block's dimension in place, as a single-atom gather does; a
+  // merged window always does, as chainCalls cuts it so. Otherwise the one
+  // step gathers on a trailing dimension, split into one dimension per
   // gathered digit. On that path the model takes the atoms one at a time, and
   // each digit moves to the position the model gives it, followed by any piece
   // relabel it completes. Consecutive moves with no relabel between them
-  // compose into one transpose. The step is applied to the model here, so the
-  // caller must not apply it again.
+  // compose into one transpose. The window's steps are applied to the model
+  // here, so the caller must not apply them again.
   auto lowerGroupedGather = [&](const PrimitiveStep &step,
-                                ArrayRef<int> gathered) {
+                                ArrayRef<int> gathered,
+                                ArrayRef<PrimitiveStep> window) {
     ChainDigitModel wholeStep = *model;
-    std::string wholeStepWhy;
-    bool wholeStepApplied = wholeStep.apply(step, wholeStepWhy);
-    assert(wholeStepApplied && "a planned chain realizes its collective");
-    (void)wholeStepApplied;
-    if (std::optional<size_t> destination =
-            gatherDestination(wholeStep, gathered)) {
+    for (const PrimitiveStep &windowStep : window) {
+      std::string wholeStepWhy;
+      bool wholeStepApplied = wholeStep.apply(windowStep, wholeStepWhy);
+      assert(wholeStepApplied && "a planned chain realizes its collective");
+      (void)wholeStepApplied;
+    }
+    std::optional<size_t> destination = gatherDestination(wholeStep, gathered);
+    assert((destination || window.size() == 1) &&
+           "a gather window lands as one block");
+    if (destination) {
       // The gathered dimension holds the digits merged in the order of the
-      // step's atoms, the first most significant (buildAllGatherStep), so the
-      // atoms go in the order their digits take in the block.
-      PrimitiveStep destinationStep = step;
-      for (size_t k = 0; k < gathered.size(); ++k) {
-        size_t place = wholeStep.dimensionOf(gathered[k]) - *destination;
-        destinationStep.atoms[place] = step.atoms[k];
-      }
+      // step's atoms, the first most significant (buildAllGatherStep), and
+      // chainCalls lists the atoms in the order their digits take in the
+      // block.
+      assert(llvm::all_of(llvm::seq<size_t>(0, gathered.size()),
+                          [&](size_t k) {
+                            return wholeStep.dimensionOf(gathered[k]) ==
+                                   *destination + k;
+                          }) &&
+             "a gather's atoms are in block order");
       current = toDigitShapeWithUnitDimension(current, *destination);
-      current = buildAllGatherStep(builder, loc, current, destinationStep,
-                                   *destination, meshAxisTypes);
+      current = buildAllGatherStep(builder, loc, current, step, *destination,
+                                   meshAxisTypes);
       *model = std::move(wholeStep);
       return;
     }
@@ -728,7 +715,7 @@ void lowerCollectivePlan(const CollectivePlan &plan,
         break;
       }
       if (gathered.size() > 1) {
-        lowerGroupedGather(step, gathered);
+        lowerGroupedGather(step, gathered, window);
         continue;
       }
       size_t position = model->insertPosition(gathered.front());

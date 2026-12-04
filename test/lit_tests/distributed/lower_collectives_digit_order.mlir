@@ -10,10 +10,10 @@
 // relabeling ends in a transpose. The RUN lines atomize the input first, since
 // planning requires an atomic collective.
 //
-// The PER-STEP cases are peels whose chains hold only peels and all-reduces.
-// The default lowering emits such a chain as one all_reduce
-// (lower_collectives_calls.mlir), so how a peel shards the tile's digits is
-// checked here with one-call=false.
+// The PER-STEP checks are for chains the default lowering emits as one call
+// (lower_collectives_calls.mlir): peels with all-reduces as one all_reduce,
+// and gathers whose digits land as one block as one all_gather. How each step
+// of such a chain places its digits is checked with one-call=false.
 
 // A local slice of the column digit of a 4x16 tile: the slice cuts
 // dimension 1 of the 4x4x4 digit view, keeping every row.
@@ -159,18 +159,26 @@ module @reduce_scatter_column_digit {
 
 // Two mesh atoms gathered into one output dimension whose index is
 // 2 * p0 + p1. The chain gathers p0 first (groups [[0, 2], [1, 3]]); p1,
-// gathered second, goes minor to it at dimension 1.
+// gathered second, goes minor to it at dimension 1. As one call, the gather
+// lists its members p0 major.
 // CHECK-LABEL: module @gather_two_atoms_p0_major {
 // CHECK: "stablehlo.all_gather"
 // CHECK-SAME: all_gather_dim = 0
-// CHECK-SAME: replica_groups = dense<{{\[}}[0, 2], [1, 3]]>
-// CHECK-SAME: (tensor<1xf32>) -> tensor<2xf32>
-// CHECK: %[[VIEW:.+]] = stablehlo.reshape %{{.+}} : (tensor<2xf32>) -> tensor<2x1xf32>
-// CHECK: %[[GATHERED:.+]] = "stablehlo.all_gather"(%[[VIEW]])
-// CHECK-SAME: all_gather_dim = 1
-// CHECK-SAME: replica_groups = dense<{{\[}}[0, 1], [2, 3]]>
-// CHECK: stablehlo.reshape %[[GATHERED]] : (tensor<2x2xf32>) -> tensor<4xf32>
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 1, 2, 3]]>
+// CHECK-SAME: (tensor<1xf32>) -> tensor<4xf32>
+// CHECK-NOT: stablehlo.all_gather
 // CHECK-NOT: stablehlo.transpose
+// PER-STEP-LABEL: module @gather_two_atoms_p0_major {
+// PER-STEP: "stablehlo.all_gather"
+// PER-STEP-SAME: all_gather_dim = 0
+// PER-STEP-SAME: replica_groups = dense<{{\[}}[0, 2], [1, 3]]>
+// PER-STEP-SAME: (tensor<1xf32>) -> tensor<2xf32>
+// PER-STEP: %[[VIEW:.+]] = stablehlo.reshape %{{.+}} : (tensor<2xf32>) -> tensor<2x1xf32>
+// PER-STEP: %[[GATHERED:.+]] = "stablehlo.all_gather"(%[[VIEW]])
+// PER-STEP-SAME: all_gather_dim = 1
+// PER-STEP-SAME: replica_groups = dense<{{\[}}[0, 1], [2, 3]]>
+// PER-STEP: stablehlo.reshape %[[GATHERED]] : (tensor<2x2xf32>) -> tensor<4xf32>
+// PER-STEP-NOT: stablehlo.transpose
 module @gather_two_atoms_p0_major {
   distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
 
@@ -211,17 +219,25 @@ module @gather_two_atoms_p0_major {
 // -----
 
 // The same chain for an output index of 2 * p1 + p0: p1, gathered second,
-// goes major to p0 at dimension 0.
+// goes major to p0 at dimension 0. As one call, the gather lists its members
+// p1 major.
 // CHECK-LABEL: module @gather_two_atoms_p1_major {
 // CHECK: "stablehlo.all_gather"
 // CHECK-SAME: all_gather_dim = 0
-// CHECK-SAME: replica_groups = dense<{{\[}}[0, 2], [1, 3]]>
-// CHECK: %[[VIEW:.+]] = stablehlo.reshape %{{.+}} : (tensor<2xf32>) -> tensor<1x2xf32>
-// CHECK: %[[GATHERED:.+]] = "stablehlo.all_gather"(%[[VIEW]])
-// CHECK-SAME: all_gather_dim = 0
-// CHECK-SAME: replica_groups = dense<{{\[}}[0, 1], [2, 3]]>
-// CHECK: stablehlo.reshape %[[GATHERED]] : (tensor<2x2xf32>) -> tensor<4xf32>
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 2, 1, 3]]>
+// CHECK-SAME: (tensor<1xf32>) -> tensor<4xf32>
+// CHECK-NOT: stablehlo.all_gather
 // CHECK-NOT: stablehlo.transpose
+// PER-STEP-LABEL: module @gather_two_atoms_p1_major {
+// PER-STEP: "stablehlo.all_gather"
+// PER-STEP-SAME: all_gather_dim = 0
+// PER-STEP-SAME: replica_groups = dense<{{\[}}[0, 2], [1, 3]]>
+// PER-STEP: %[[VIEW:.+]] = stablehlo.reshape %{{.+}} : (tensor<2xf32>) -> tensor<1x2xf32>
+// PER-STEP: %[[GATHERED:.+]] = "stablehlo.all_gather"(%[[VIEW]])
+// PER-STEP-SAME: all_gather_dim = 0
+// PER-STEP-SAME: replica_groups = dense<{{\[}}[0, 1], [2, 3]]>
+// PER-STEP: stablehlo.reshape %[[GATHERED]] : (tensor<2x2xf32>) -> tensor<4xf32>
+// PER-STEP-NOT: stablehlo.transpose
 module @gather_two_atoms_p1_major {
   distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
 
@@ -305,18 +321,27 @@ module @gather_mesh_digit_below_tile_digit {
 // Two mesh atoms gathered above a local tile digit, output index
 // 4 * p0 + 2 * p1 + t: the shape a gather into a device-local operator digit
 // takes on a two-axis mesh. p0 is gathered first at dimension 0, then p1
-// goes between it and the tile digit at dimension 1.
+// goes between it and the tile digit at dimension 1. As one call, the gather
+// grows dimension 0 with its members listed p0 major.
 // CHECK-LABEL: module @gather_two_atoms_above_tile_digit_p0_major {
-// CHECK: %[[VIEW0:.+]] = stablehlo.reshape %{{.+}} : (tensor<2xf32>) -> tensor<1x2xf32>
-// CHECK: "stablehlo.all_gather"(%[[VIEW0]])
+// CHECK: %[[VIEW:.+]] = stablehlo.reshape %{{.+}} : (tensor<2xf32>) -> tensor<1x2xf32>
+// CHECK: %[[GATHERED:.+]] = "stablehlo.all_gather"(%[[VIEW]])
 // CHECK-SAME: all_gather_dim = 0
-// CHECK-SAME: replica_groups = dense<{{\[}}[0, 2], [1, 3]]>
-// CHECK: %[[VIEW1:.+]] = stablehlo.reshape %{{.+}} : (tensor<2x2xf32>) -> tensor<2x1x2xf32>
-// CHECK: %[[GATHERED:.+]] = "stablehlo.all_gather"(%[[VIEW1]])
-// CHECK-SAME: all_gather_dim = 1
-// CHECK-SAME: replica_groups = dense<{{\[}}[0, 1], [2, 3]]>
-// CHECK: stablehlo.reshape %[[GATHERED]] : (tensor<2x2x2xf32>) -> tensor<8xf32>
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 1, 2, 3]]>
+// CHECK: stablehlo.reshape %[[GATHERED]] : (tensor<4x2xf32>) -> tensor<8xf32>
+// CHECK-NOT: stablehlo.all_gather
 // CHECK-NOT: stablehlo.transpose
+// PER-STEP-LABEL: module @gather_two_atoms_above_tile_digit_p0_major {
+// PER-STEP: %[[VIEW0:.+]] = stablehlo.reshape %{{.+}} : (tensor<2xf32>) -> tensor<1x2xf32>
+// PER-STEP: "stablehlo.all_gather"(%[[VIEW0]])
+// PER-STEP-SAME: all_gather_dim = 0
+// PER-STEP-SAME: replica_groups = dense<{{\[}}[0, 2], [1, 3]]>
+// PER-STEP: %[[VIEW1:.+]] = stablehlo.reshape %{{.+}} : (tensor<2x2xf32>) -> tensor<2x1x2xf32>
+// PER-STEP: %[[GATHERED:.+]] = "stablehlo.all_gather"(%[[VIEW1]])
+// PER-STEP-SAME: all_gather_dim = 1
+// PER-STEP-SAME: replica_groups = dense<{{\[}}[0, 1], [2, 3]]>
+// PER-STEP: stablehlo.reshape %[[GATHERED]] : (tensor<2x2x2xf32>) -> tensor<8xf32>
+// PER-STEP-NOT: stablehlo.transpose
 module @gather_two_atoms_above_tile_digit_p0_major {
   distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
 
@@ -359,18 +384,27 @@ module @gather_two_atoms_above_tile_digit_p0_major {
 // -----
 
 // The same gather for output index 4 * p1 + 2 * p0 + t: p1, gathered second,
-// goes major to p0 at dimension 0.
+// goes major to p0 at dimension 0. As one call, the members are listed p1
+// major.
 // CHECK-LABEL: module @gather_two_atoms_above_tile_digit_p1_major {
-// CHECK: %[[VIEW0:.+]] = stablehlo.reshape %{{.+}} : (tensor<2xf32>) -> tensor<1x2xf32>
-// CHECK: "stablehlo.all_gather"(%[[VIEW0]])
+// CHECK: %[[VIEW:.+]] = stablehlo.reshape %{{.+}} : (tensor<2xf32>) -> tensor<1x2xf32>
+// CHECK: %[[GATHERED:.+]] = "stablehlo.all_gather"(%[[VIEW]])
 // CHECK-SAME: all_gather_dim = 0
-// CHECK-SAME: replica_groups = dense<{{\[}}[0, 2], [1, 3]]>
-// CHECK: %[[VIEW1:.+]] = stablehlo.reshape %{{.+}} : (tensor<2x2xf32>) -> tensor<1x2x2xf32>
-// CHECK: %[[GATHERED:.+]] = "stablehlo.all_gather"(%[[VIEW1]])
-// CHECK-SAME: all_gather_dim = 0
-// CHECK-SAME: replica_groups = dense<{{\[}}[0, 1], [2, 3]]>
-// CHECK: stablehlo.reshape %[[GATHERED]] : (tensor<2x2x2xf32>) -> tensor<8xf32>
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 2, 1, 3]]>
+// CHECK: stablehlo.reshape %[[GATHERED]] : (tensor<4x2xf32>) -> tensor<8xf32>
+// CHECK-NOT: stablehlo.all_gather
 // CHECK-NOT: stablehlo.transpose
+// PER-STEP-LABEL: module @gather_two_atoms_above_tile_digit_p1_major {
+// PER-STEP: %[[VIEW0:.+]] = stablehlo.reshape %{{.+}} : (tensor<2xf32>) -> tensor<1x2xf32>
+// PER-STEP: "stablehlo.all_gather"(%[[VIEW0]])
+// PER-STEP-SAME: all_gather_dim = 0
+// PER-STEP-SAME: replica_groups = dense<{{\[}}[0, 2], [1, 3]]>
+// PER-STEP: %[[VIEW1:.+]] = stablehlo.reshape %{{.+}} : (tensor<2x2xf32>) -> tensor<1x2x2xf32>
+// PER-STEP: %[[GATHERED:.+]] = "stablehlo.all_gather"(%[[VIEW1]])
+// PER-STEP-SAME: all_gather_dim = 0
+// PER-STEP-SAME: replica_groups = dense<{{\[}}[0, 1], [2, 3]]>
+// PER-STEP: stablehlo.reshape %[[GATHERED]] : (tensor<2x2x2xf32>) -> tensor<8xf32>
+// PER-STEP-NOT: stablehlo.transpose
 module @gather_two_atoms_above_tile_digit_p1_major {
   distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
 
