@@ -1580,6 +1580,8 @@ void mlir::enzyme::populateLibDeviceFuncsToOpsPatterns(
                                           "__nv_tgammaf");
   populateOpPatterns<enzymexla::LGammaOp>(converter, patterns, "__nv_lgamma",
                                           "__nv_lgammaf");
+  populateOpPatterns<enzymexla::HypotOp>(converter, patterns, "__nv_hypotf",
+                                         "__nv_hypot", "hypotf", "hypot");
 }
 
 void populateLLVMToMathPatterns(MLIRContext *context,

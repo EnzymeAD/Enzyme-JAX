@@ -1156,6 +1156,30 @@ module {
       llvm.return %0 : f64
     }
   }
+  gpu.module @test_module_hypot {
+    llvm.func @__nv_hypotf(f32, f32) -> f32
+    llvm.func @__nv_hypot(f64, f64) -> f64
+    llvm.func @hypotf(f32, f32) -> f32
+    llvm.func @hypot(f64, f64) -> f64
+    // CHECK-LABEL: llvm.func @gpu_hypot(%arg0: f32, %arg1: f64) -> !llvm.struct<(f32, f64, f32, f64)> {
+    // CHECK-NEXT: %0 = llvm.mlir.undef : !llvm.struct<(f32, f64, f32, f64)>
+    // CHECK-NEXT: %1 = enzymexla.math.hypot %arg0, %arg0 : (f32, f32) -> f32
+    // CHECK-NEXT: %2 = enzymexla.math.hypot %arg1, %arg1 : (f64, f64) -> f64
+    // CHECK-NEXT: %3 = enzymexla.math.hypot %arg0, %arg0 : (f32, f32) -> f32
+    // CHECK-NEXT: %4 = enzymexla.math.hypot %arg1, %arg1 : (f64, f64) -> f64
+    llvm.func @gpu_hypot(%arg0: f32, %arg1: f64) -> !llvm.struct<(f32, f64, f32, f64)> {
+      %0 = llvm.mlir.undef : !llvm.struct<(f32, f64, f32, f64)>
+      %1 = llvm.call @__nv_hypotf(%arg0, %arg0) : (f32, f32) -> f32
+      %2 = llvm.call @__nv_hypot(%arg1, %arg1) : (f64, f64) -> f64
+      %3 = llvm.call @hypotf(%arg0, %arg0) : (f32, f32) -> f32
+      %4 = llvm.call @hypot(%arg1, %arg1) : (f64, f64) -> f64
+      %5 = llvm.insertvalue %1, %0[0] : !llvm.struct<(f32, f64, f32, f64)>
+      %6 = llvm.insertvalue %2, %5[1] : !llvm.struct<(f32, f64, f32, f64)>
+      %7 = llvm.insertvalue %3, %6[2] : !llvm.struct<(f32, f64, f32, f64)>
+      %8 = llvm.insertvalue %4, %7[3] : !llvm.struct<(f32, f64, f32, f64)>
+      llvm.return %8 : !llvm.struct<(f32, f64, f32, f64)>
+    }
+  }
   gpu.module @test_module_nearbyint {
     llvm.func @__nv_nearbyintf(f32) -> f32
     llvm.func @__nv_nearbyint(f64) -> f64
