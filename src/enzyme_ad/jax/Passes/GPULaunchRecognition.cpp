@@ -178,11 +178,10 @@ struct GPULaunchRecognitionPass
     }
     gpuModule.setTargetsAttr(moduleBuilder.getArrayAttr({target}));
 
-    // Set index type size to 32 bits
     DataLayoutSpecInterface dataLayout = DataLayoutSpecAttr::get(
         ctx, {DataLayoutEntryAttr::get(
                  IndexType::get(ctx),
-                 IntegerAttr::get(IntegerType::get(ctx, 64), 32))});
+                 IntegerAttr::get(IntegerType::get(ctx, 64), indexBitwidth))});
     // gpuModule->setAttr(
     //     LLVM::LLVMDialect::getDataLayoutAttrName(),
     //     deviceModule->getAttr(LLVM::LLVMDialect::getDataLayoutAttrName()));
