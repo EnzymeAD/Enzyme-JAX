@@ -22,6 +22,8 @@ enum class StepRole {
   PeelGather,
   // An all-gather that brings digits into the tile.
   Gather,
+  // A reduce-scatter that places digits of the tile on its atoms.
+  Scatter,
   LocalSlice,
   Other,
 };
@@ -38,7 +40,8 @@ struct ChainScan {
 
 // Advances a copy of the chain's digit model through `chain`: whether a
 // reduce-scatter or all-gather is a peel's depends on the digits at that point
-// of the chain, and a gather window's block on the digits after it.
+// of the chain, and the block of a gather or scatter window on the digits
+// around it.
 ChainScan scanChain(const NormalizedCollective &collective,
                     ArrayRef<PrimitiveStep> chain) {
   std::string why;
@@ -57,7 +60,7 @@ ChainScan scanChain(const NormalizedCollective &collective,
       break;
     case PrimitiveKind::ReduceScatter:
       roles.push_back(model->digitsToPlace(step).empty() ? StepRole::PeelScatter
-                                                         : StepRole::Other);
+                                                         : StepRole::Scatter);
       break;
     case PrimitiveKind::AllGather:
       roles.push_back(model->digitsToGather(step).empty() ? StepRole::PeelGather
@@ -105,27 +108,43 @@ size_t reduceWindowLast(ArrayRef<PrimitiveStep> chain, ArrayRef<StepRole> roles,
   return last;
 }
 
-// The gather window starting at `first`.
-struct GatherWindow {
+// A gather or scatter window: its last step, and its atoms in the order their
+// digits take in the block, major first.
+struct BlockWindow {
   size_t last;
-  // The window's atoms in the order their digits take in the block, major
-  // first; empty when even the first gather's digits land as no block.
+  // Empty when the atoms keep their order in the chain.
   std::vector<StepAtom> blockAtoms;
 };
 
-// The gather window starting at `first`, where the chain's digit model is
-// `start`: the longest run of gathers whose gathered digits land as one block
-// (gatherDestination) once the run is applied, so a run ends before a gather
-// that completes a piece relabel. Without `merge` the run is the first gather
-// alone, whose atoms are still put in block order.
-GatherWindow gatherWindow(ArrayRef<PrimitiveStep> chain,
-                          ArrayRef<StepRole> roles,
-                          const ChainDigitModel &start, size_t first,
-                          bool merge) {
+// The first of `positions` when they are one block of adjacent positions, in
+// any order; nullopt otherwise. The positions are distinct.
+std::optional<size_t> blockStart(ArrayRef<size_t> positions) {
+  assert(!positions.empty() && "a window places or gathers some digit");
+  size_t first = *llvm::min_element(positions);
+  if (llvm::any_of(positions, [&](size_t position) {
+        return position - first >= positions.size();
+      }))
+    return std::nullopt;
+  return first;
+}
+
+// `atoms` reordered so that the atom whose digit sits at `positions[k]` is at
+// `positions[k] - start`.
+std::vector<StepAtom> inBlockOrder(ArrayRef<StepAtom> atoms,
+                                   ArrayRef<size_t> positions, size_t start) {
+  std::vector<StepAtom> ordered(atoms.begin(), atoms.end());
+  for (size_t k = 0; k < atoms.size(); ++k)
+    ordered[positions[k] - start] = atoms[k];
+  return ordered;
+}
+
+BlockWindow gatherWindow(ArrayRef<PrimitiveStep> chain,
+                         ArrayRef<StepRole> roles, const ChainDigitModel &start,
+                         size_t first, bool merge) {
   ChainDigitModel after = start;
   SmallVector<int> gathered;
   std::vector<StepAtom> atoms;
-  GatherWindow window{first, {}};
+  BlockWindow window{first, {}};
   for (size_t index = first;
        index < chain.size() && roles[index] == StepRole::Gather &&
        (merge || index == first);
@@ -140,10 +159,42 @@ GatherWindow gatherWindow(ArrayRef<PrimitiveStep> chain,
     if (!destination)
       break;
     window.last = index;
-    window.blockAtoms = atoms;
-    for (size_t k = 0; k < gathered.size(); ++k)
-      window.blockAtoms[after.dimensionOf(gathered[k]) - *destination] =
-          atoms[k];
+    window.blockAtoms = inBlockOrder(
+        atoms,
+        llvm::map_to_vector(
+            gathered, [&](int digit) { return after.dimensionOf(digit); }),
+        *destination);
+  }
+  return window;
+}
+
+// The scatter window starting at `first`, where the chain's digit model is
+// `start`: the longest run of reduce-scatters whose placed digits are one
+// block of adjacent dimensions of `start`, so that merging them into one
+// scatter dimension needs no transpose. Every digit a scatter places is local
+// from before the run, since no scatter brings one in. A shorter run may fail
+// the test where a longer one passes, so every run up to the last scatter is
+// tried. Without `merge` the run is the first scatter alone, whose atoms are
+// still put in block order when its digits are adjacent.
+BlockWindow scatterWindow(ArrayRef<PrimitiveStep> chain,
+                          ArrayRef<StepRole> roles,
+                          const ChainDigitModel &start, size_t first,
+                          bool merge) {
+  SmallVector<size_t> positions;
+  std::vector<StepAtom> atoms;
+  BlockWindow window{first, {}};
+  for (size_t index = first;
+       index < chain.size() && roles[index] == StepRole::Scatter &&
+       (merge || index == first);
+       ++index) {
+    for (int digit : start.digitsToPlace(chain[index]))
+      positions.push_back(start.dimensionOf(digit));
+    llvm::append_range(atoms, chain[index].atoms);
+    std::optional<size_t> block = blockStart(positions);
+    if (!block)
+      continue;
+    window.last = index;
+    window.blockAtoms = inBlockOrder(atoms, positions, *block);
   }
   return window;
 }
@@ -180,16 +231,8 @@ std::optional<size_t> gatherDestination(const ChainDigitModel &after,
                                         ArrayRef<int> gathered) {
   if (!after.relabels().empty())
     return std::nullopt;
-  SmallVector<size_t> positions = llvm::map_to_vector(
-      gathered, [&](int digit) { return after.dimensionOf(digit); });
-  // The positions are distinct, so they are adjacent when they all fall in
-  // the gathered.size() positions from the lowest one.
-  size_t first = *llvm::min_element(positions);
-  if (llvm::any_of(positions, [&](size_t position) {
-        return position - first >= gathered.size();
-      }))
-    return std::nullopt;
-  return first;
+  return blockStart(llvm::map_to_vector(
+      gathered, [&](int digit) { return after.dimensionOf(digit); }));
 }
 
 std::vector<ChainCall> chainCalls(const NormalizedCollective &collective,
@@ -208,8 +251,13 @@ std::vector<ChainCall> chainCalls(const NormalizedCollective &collective,
       last = reduceWindowLast(chain, roles, first);
       kind = PrimitiveKind::AllReduce;
     } else if (roles[first] == StepRole::Gather) {
-      GatherWindow window =
+      BlockWindow window =
           gatherWindow(chain, roles, scan.before[first], first, merge);
+      last = window.last;
+      blockAtoms = std::move(window.blockAtoms);
+    } else if (roles[first] == StepRole::Scatter) {
+      BlockWindow window =
+          scatterWindow(chain, roles, scan.before[first], first, merge);
       last = window.last;
       blockAtoms = std::move(window.blockAtoms);
     }

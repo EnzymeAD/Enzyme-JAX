@@ -36,6 +36,11 @@ class ChainDigitModel;
 //     dimension grows in place, so no transpose is needed; a run that would
 //     need one is cut short. A gather that completes a piece relabel is not
 //     merged with the gathers before it.
+//   - scatter: a run of reduce-scatters that place digits of the tile on
+//     their atoms, emitted as one reduce-scatter when those digits are one
+//     block of adjacent dimensions before the run. The block is the scatter
+//     dimension as it stands, so no transpose is needed; the window is the
+//     longest run from its first scatter that needs none.
 //   - local slices: a run of consecutive local slices, one dynamic_slice.
 //   - single: any other step on its own, as planned.
 // Without `merge`, only local slices are merged.
@@ -49,10 +54,11 @@ struct ChainCall {
   // last step's payloadOut. Its footprint fields are not set: a merged step is
   // never priced.
   //
-  // The atoms are in order of first appearance, except for a gather whose
-  // digits land as one block (gatherDestination), merged or not: its atoms
-  // are in the order their digits take in the block, major first, which is
-  // the order the all-gather lists its members in.
+  // The atoms are in order of first appearance, except for a gather or
+  // scatter whose digits are one block (for a gather, where they land:
+  // gatherDestination), merged or not. Its atoms are in the order their
+  // digits take in the block, major first, which is the order the collective
+  // lists its members in.
   PrimitiveStep step;
 };
 

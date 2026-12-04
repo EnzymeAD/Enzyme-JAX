@@ -12,8 +12,9 @@
 //
 // The PER-STEP checks are for chains the default lowering emits as one call
 // (lower_collectives_calls.mlir): peels with all-reduces as one all_reduce,
-// and gathers whose digits land as one block as one all_gather. How each step
-// of such a chain places its digits is checked with one-call=false.
+// gathers whose digits land as one block as one all_gather, and
+// reduce-scatters whose digits are one block as one reduce_scatter. How each
+// step of such a chain places its digits is checked with one-call=false.
 
 // A local slice of the column digit of a 4x16 tile: the slice cuts
 // dimension 1 of the 4x4x4 digit view, keeping every row.
@@ -571,7 +572,8 @@ module @slice_two_atoms_above_tile_digit_p1_major {
 // scatter shards the 512-element digit, the only one that stays local until
 // the peel's gather. The two digits that p1 and p2 place are also divisible by
 // the atom's extent, but they leave the tile before the gather. The gather
-// restores the same dimension.
+// restores the same dimension. As one call, the two inner scatters are one
+// reduce_scatter of their merged dimension.
 // CHECK-LABEL: module @peel_shards_digit_that_stays_local {
 // CHECK: %[[DIGITS:.+]] = stablehlo.reshape %{{.+}} : (tensor<2048xi8>) -> tensor<2x2x512xi8>
 // CHECK: "stablehlo.reduce_scatter"(%[[DIGITS]])
@@ -579,13 +581,22 @@ module @slice_two_atoms_above_tile_digit_p1_major {
 // CHECK-SAME: scatter_dimension = 2
 // CHECK: }) {{.*}}: (tensor<2x2x512xi8>) -> tensor<2x2x256xi8>
 // CHECK: "stablehlo.reduce_scatter"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 1, 2, 3], [4, 5, 6, 7]]>
 // CHECK-SAME: scatter_dimension = 0
-// CHECK: "stablehlo.reduce_scatter"
-// CHECK-SAME: scatter_dimension = 0
+// CHECK: }) {{.*}}: (tensor<4x256xi8>) -> tensor<1x256xi8>
+// CHECK-NOT: stablehlo.reduce_scatter
 // CHECK: "stablehlo.all_gather"
 // CHECK-SAME: all_gather_dim = 0
 // CHECK-SAME: replica_groups = dense<{{\[}}[0, 4], [1, 5], [2, 6], [3, 7]]>
 // CHECK-SAME: (tensor<256xi8>) -> tensor<512xi8>
+// PER-STEP-LABEL: module @peel_shards_digit_that_stays_local {
+// PER-STEP: "stablehlo.reduce_scatter"
+// PER-STEP-SAME: scatter_dimension = 2
+// PER-STEP: "stablehlo.reduce_scatter"
+// PER-STEP-SAME: scatter_dimension = 0
+// PER-STEP: "stablehlo.reduce_scatter"
+// PER-STEP-SAME: scatter_dimension = 0
+// PER-STEP: "stablehlo.all_gather"
 module @peel_shards_digit_that_stays_local {
   distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [8.0e0, 1.0e-1, 1.0e-1]}
 

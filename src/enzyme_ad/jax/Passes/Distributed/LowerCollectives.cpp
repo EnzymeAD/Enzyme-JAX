@@ -465,8 +465,9 @@ Value buildPeelGather(OpBuilder &builder, Location loc, Value current,
 // StableHLO op chain its decomposition calls for: one op per call of the chain
 // (chainCalls, CollectiveCalls.h; CollectivePrimitiveBuilders.h), each call's
 // result threaded into the next call's operand. A call is one step, or a run
-// of consecutive local slices as one dynamic_slice, or with `oneCall` a reduce
-// window as one all-reduce over the product group of its atoms.
+// of consecutive local slices as one dynamic_slice, or with `oneCall` a reduce,
+// gather or scatter window as one collective over the product group of its
+// atoms.
 //
 // The chain runs in digit shape (see CollectivePrimitiveBuilders.h's file
 // comment), following the plan's ChainDigitModel. A step that acts on a digit
@@ -491,7 +492,9 @@ Value buildPeelGather(OpBuilder &builder, Location loc, Value current,
 // A step over several atoms of one axis (D1, D8) is one collective on one
 // dimension: the digits it places are first merged into one dimension
 // (mergePlacedDigits), and the digits it gathers are split out of one
-// afterwards (lowerGroupedGather, splitGatheredDigits).
+// afterwards (lowerGroupedGather, splitGatheredDigits). A gather or scatter
+// window is lowered the same way, its digits being one block in its atoms'
+// order, so neither needs a transpose.
 //
 // An empty chain moves nothing between devices, but may still relabel the
 // tile's digits: it lowers to the final transpose and reshape, or to the input
@@ -674,6 +677,17 @@ void lowerCollectivePlan(const CollectivePlan &plan,
         MergedPlacement merged =
             mergePlacedDigits(builder, loc, current, digitShape(*model, shards),
                               model->local(), placed);
+        // chainCalls lists a scatter window's atoms in the order their digits
+        // take in one block, so merging them moves no digit. A single scatter
+        // may still need a transpose.
+        assert((window.size() == 1 ||
+                (merged.tensor == current &&
+                 llvm::all_of(window,
+                              [](const PrimitiveStep &windowStep) {
+                                return windowStep.kind ==
+                                       PrimitiveKind::ReduceScatter;
+                              }))) &&
+               "a scatter window is reduce-scatters of one block in order");
         current = buildReduceScatterStep(
             builder, loc,
             reshapeToDigits(builder, loc, merged.tensor, merged.shape), step,
