@@ -1684,6 +1684,7 @@ cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@enzyme//:EnzymeMLIR",
+        "@enzyme//:LLVMExtDialect",
         "@jax//jaxlib/gpu:triton_cc_proto",
         "@llvm-project//llvm:Analysis",
         "@llvm-project//llvm:Core",
