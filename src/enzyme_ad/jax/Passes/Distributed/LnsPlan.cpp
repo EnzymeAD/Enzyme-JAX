@@ -114,7 +114,7 @@ llvm::SmallVector<MeshDigit> primeMeshDigits(PhysicalMeshOp mesh) {
     if (primes.empty())
       ++termMeshIndex;
     bool isSwitch = params.topology[physicalAxis] == AxisTopology::Switch;
-    llvm::SmallVector<uint64_t> strides = axis::digitStrides(primes);
+    llvm::SmallVector<uint64_t> strides = getPrimeDigitStrides(extent);
     for (auto [prime, stride] : llvm::zip_equal(primes, strides)) {
       unsigned swapClass =
           isSwitch ? static_cast<unsigned>(physicalAxis) : nextOwnClass++;
