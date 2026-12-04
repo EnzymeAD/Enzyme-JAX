@@ -370,6 +370,29 @@ struct AtomicRMWRev
   }
 };
 
+struct ExternElementwiseFwd
+    : AutoDiffOpInterface::ExternalModel<ExternElementwiseFwd,
+                                         triton::ExternElementwiseOp> {
+  LogicalResult createForwardModeTangent(Operation *orig, OpBuilder &b,
+                                         MGradientUtils *g) const {
+    auto op = cast<triton::ExternElementwiseOp>(orig);
+    if (!isLibdeviceTanh(op))
+      return op.emitError("no forward derivative for external function ")
+             << op.getSymbol();
+
+    if (g->isConstantValue(op.getResult()))
+      return success();
+
+    Location loc = op.getLoc();
+    Value y = g->getNewFromOriginal(op.getResult());
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPointAfter(y.getDefiningOp());
+    Value dx = tangent(op.getOperand(0), b, g);
+    g->setDiffe(op.getResult(), tanhDerivative(b, loc, g, y, dx), b);
+    return success();
+  }
+};
+
 struct LoadFwd : AutoDiffOpInterface::ExternalModel<LoadFwd, triton::LoadOp> {
   LogicalResult createForwardModeTangent(Operation *orig, OpBuilder &b,
                                          MGradientUtils *g) const {
@@ -930,7 +953,8 @@ void mlir::enzyme::registerTritonDialectAutoDiffInterface(
     // The generated forward rule is shared with the forward-mode PR.
     triton::DotOp::attachInterface<DotRev>(*context);
     registerInterfaces(context);
-    triton::ExternElementwiseOp::attachInterface<ExternElementwiseRev>(
+    triton::ExternElementwiseOp::attachInterface<ExternElementwiseRev,
+                                                 ExternElementwiseFwd>(
         *context);
     triton::FuncOp::attachInterface<AutoDiffTritonFuncFunctionInterface>(
         *context);
