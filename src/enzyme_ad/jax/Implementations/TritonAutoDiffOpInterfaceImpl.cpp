@@ -248,6 +248,45 @@ struct LoadActivity
   bool isArgInactive(Operation *, size_t index) const { return index == 1; }
 };
 
+struct ExternElementwiseFwd
+    : AutoDiffOpInterface::ExternalModel<ExternElementwiseFwd,
+                                         triton::ExternElementwiseOp> {
+  LogicalResult createForwardModeTangent(Operation *orig, OpBuilder &b,
+                                         MGradientUtils *g) const {
+    auto op = cast<triton::ExternElementwiseOp>(orig);
+    if (!op.getPure() || !op.getLibname().empty() || !op.getLibpath().empty() ||
+        op.getSymbol() != "__nv_tanhf" || op.getNumOperands() != 1 ||
+        op.getOperand(0).getType() != op.getResult().getType() ||
+        !getElementTypeOrSelf(op.getResult()).isF32())
+      return op.emitError("no forward derivative for external function ")
+             << op.getSymbol();
+
+    if (g->isConstantValue(op.getResult()))
+      return success();
+
+    // Use the same 1 - tanh(x)^2 convention as Enzyme's math.tanh rule.
+    // Reusing the native result preserves libdevice's rounding at saturation.
+    Location loc = op.getLoc();
+    Value y = g->getNewFromOriginal(op.getResult());
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPointAfter(y.getDefiningOp());
+    Value one = arith::ConstantOp::create(b, loc, b.getOneAttr(y.getType()));
+    Value square = arith::MulFOp::create(b, loc, y, y);
+    Value slope = arith::SubFOp::create(b, loc, one, square);
+    Value dx = tangent(op.getOperand(0), b, g);
+    Value dy =
+        arith::MulFOp::create(b, loc, dx, g->broadcastToWidth(b, loc, slope));
+    if (g->strongZero) {
+      Value z = zero(b, loc, dx.getType());
+      Value inactive =
+          arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OEQ, dx, z);
+      dy = arith::SelectOp::create(b, loc, inactive, z, dy);
+    }
+    g->setDiffe(op.getResult(), dy, b);
+    return success();
+  }
+};
+
 struct LoadFwd : AutoDiffOpInterface::ExternalModel<LoadFwd, triton::LoadOp> {
   LogicalResult createForwardModeTangent(Operation *orig, OpBuilder &b,
                                          MGradientUtils *g) const {
@@ -606,6 +645,7 @@ void mlir::enzyme::registerTritonDialectAutoDiffInterface(
     // The generated forward rule is shared with the forward-mode PR.
     triton::DotOp::attachInterface<DotRev>(*context);
     registerInterfaces(context);
+    triton::ExternElementwiseOp::attachInterface<ExternElementwiseFwd>(*context);
     triton::FuncOp::attachInterface<AutoDiffTritonFuncFunctionInterface>(
         *context);
     triton::PointerType::attachInterface<TritonPointerTypeInterface>(*context);
