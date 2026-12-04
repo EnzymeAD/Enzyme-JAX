@@ -1,0 +1,143 @@
+#ifndef ENZYME_AD_JAX_DIALECT_DISTRIBUTED_OPTIMISTIC_ESTIMATE_H
+#define ENZYME_AD_JAX_DIALECT_DISTRIBUTED_OPTIMISTIC_ESTIMATE_H
+
+#include "mlir/IR/Block.h"
+#include "mlir/IR/Value.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace mlir::enzyme::distributed {
+
+// The memory side of the optimistic estimate: the bytes a kernel body moves
+// through memory under perfect fusion.
+//
+// - Each kernel input is read once, at the size its readers take: an input
+//   read only by slices and gathers reads what they return. The inputs are
+//   the body's arguments and the values it captures from above, other than
+//   constants, which are free as they are inside the body.
+// - Each result is written once; one made by dynamic_update_slice writes its
+//   update.
+// - Intermediates are free, and so are views: a value whose elements are a
+//   buffer's in the buffer's own row-major order (a reshape, or a run of
+//   reshapes and transposes that moves nothing) is that buffer. A view of an
+//   input returned as a result is neither read nor written.
+//
+// Byte sizes are staticTensorBytes' (ComputeCost.h); a value without a static
+// size counts 0 bytes and is counted as skipped.
+
+// A mixed-radix digit of a buffer's row-major index: its stride in the
+// buffer's flat index and its extent. A reshape that cuts a digit splits it
+// into digits of the same span.
+struct LayoutDigit {
+  int64_t stride;
+  int64_t extent;
+};
+
+// Where a value's elements sit in the buffer they belong to.
+struct BufferLayout {
+  // The kernel input or op result the elements belong to.
+  Value buffer;
+  // Per dimension of the value, the buffer's digits it spans, major first.
+  // Extents of 1 span no digit.
+  llvm::SmallVector<llvm::SmallVector<LayoutDigit, 2>> dims;
+  // False for a value without a static, non-empty shape, and past a reshape
+  // that cuts a digit unevenly (2x3 to 3x2). `dims` is then empty.
+  bool known = true;
+  // The elements are in the buffer's own order. An uneven reshape keeps its
+  // operand's verdict, since a reshape moves nothing.
+  bool inBufferOrder = true;
+
+  bool isView() const { return inBufferOrder; }
+};
+
+// Identifies a value's elements and their order: equal for two values with
+// the same elements in the same order.
+struct ElementIdentity {
+  // The buffer, or the value itself for a relayout with an unknown layout.
+  Value owner;
+  // Empty for a view; else the merged digits' strides and extents.
+  llvm::SmallVector<int64_t> order;
+
+  bool operator==(const ElementIdentity &other) const {
+    return owner == other.owner && order == other.order;
+  }
+};
+
+// A use of a buffer's elements by an op that is not a view or relayout of
+// them, or by the kernel's terminator (a result).
+struct LayoutReader {
+  // The reading op in the kernel body: the ancestor there of a use nested in a
+  // region.
+  Operation *user;
+  unsigned operandIndex;
+  // The view or relayout of the buffer that `user` reads.
+  Value read;
+
+  bool isReturn() const;
+};
+
+// The layout of every value of a kernel body, from one walk over its top-level
+// ops.
+//
+// A layout moves through an op as follows:
+// - reshape, bitcast_convert, and a broadcast_in_dim that keeps the element
+//   count with rising broadcast dimensions: the digits are cut again into the
+//   new dimensions;
+// - transpose: the dimensions are permuted, if the layout is known;
+// - optimization_barrier: each result takes its operand's layout;
+// - anything else makes buffers of its own, one digit per extent over 1.
+// These movement ops make no buffer: their results are views or relayouts of
+// their operand's buffer.
+class KernelLayouts {
+public:
+  explicit KernelLayouts(Block &body);
+
+  const BufferLayout &of(Value value) const;
+
+  // The body's arguments, then the non-constant values it captures.
+  llvm::ArrayRef<Value> inputs() const { return inputValues; }
+  bool isInput(Value value) const {
+    return llvm::is_contained(inputValues, value);
+  }
+
+  // A view is its buffer's elements in order. A relayout with a known layout
+  // is identified by its buffer and its digits, with digits that are
+  // contiguous in the buffer merged, so the identity doesn't depend on how a
+  // reshape cut them. A relayout with an unknown layout is only itself.
+  ElementIdentity identity(Value value) const;
+
+  // The readers of `buffer`, found through its views and relayouts, one per
+  // use: an op that reads the buffer twice is two readers.
+  llvm::SmallVector<LayoutReader> readers(Value buffer) const;
+
+private:
+  void placeOp(Operation &op);
+  void placeBuffer(Value value);
+
+  Block &body;
+  llvm::SmallVector<Value> inputValues;
+  llvm::DenseMap<Value, BufferLayout> layouts;
+  llvm::DenseSet<Operation *> movementOps;
+};
+
+struct OptimisticMemory {
+  // Input reads and result writes.
+  double boundaryBytes = 0;
+  // Values without a static size, counted as 0 bytes (ComputeCost.h, R6, R7).
+  size_t numSkipped = 0;
+
+  double bytes() const { return boundaryBytes; }
+};
+
+// The bytes `body` moves through memory under perfect fusion. `body` is a
+// distributed.DistributedKernel's body or a dumped `func.func @kernel`'s.
+OptimisticMemory optimisticKernelMemory(Block &body);
+
+} // namespace mlir::enzyme::distributed
+
+#endif // ENZYME_AD_JAX_DIALECT_DISTRIBUTED_OPTIMISTIC_ESTIMATE_H

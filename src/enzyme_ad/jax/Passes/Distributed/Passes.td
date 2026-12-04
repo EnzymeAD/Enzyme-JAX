@@ -1459,6 +1459,12 @@ def PrintComputeCostPass
     the module gets a summary remark. The device's peak rates come from the
     unique physical mesh's device_flops and device_mem_bandwidth, else abstract
     defaults; the options override both. See ComputeCost.h for the model.
+
+    With optimistic=true, each kernel instead gets one remark with the
+    optimistic estimate's two sides: its ops' flops, the bytes it moves
+    through memory under perfect fusion (OptimisticEstimate.h), and the
+    roofline time of both. A top-level func.func @kernel, the form
+    dump-kernel-modules-to writes, is reported as a kernel too.
   }];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect"
@@ -1469,7 +1475,10 @@ def PrintComputeCostPass
            "device_flops">,
     Option<"memBandwidth", "mem-bandwidth", "double", "-1.0",
            "Peak memory bytes per time unit of one device; negative uses the "
-           "mesh's device_mem_bandwidth">
+           "mesh's device_mem_bandwidth">,
+    Option<"optimistic", "optimistic", "bool", "false",
+           "Report each kernel's optimistic estimate in place of the per-op "
+           "costs">
   ];
 }
 
