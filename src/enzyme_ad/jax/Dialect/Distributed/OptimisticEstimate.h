@@ -20,12 +20,25 @@ namespace mlir::enzyme::distributed {
 //   read only by slices and gathers reads what they return. The inputs are
 //   the body's arguments and the values it captures from above, other than
 //   constants, which are free as they are inside the body.
-// - Each result is written once; one made by dynamic_update_slice writes its
-//   update.
+// - Each result is written once. One made by dynamic_update_slice into a
+//   view of an input writes only its update; into any other buffer it writes
+//   the whole result and the update.
 // - Intermediates are free, and so are views: a value whose elements are a
 //   buffer's in the buffer's own row-major order (a reshape, or a run of
 //   reshapes and transposes that moves nothing) is that buffer. A view of an
 //   input returned as a result is neither read nor written.
+// - A library call (isLibraryCall) takes whole buffers in the layout its op
+//   states, so nothing fuses into it. A relayout next to one is a pass of its
+//   own, written once and read once:
+//   - an operand that is a relayout is written by the pass and read by the
+//     call. The write is counted here, unless the relayout is also returned,
+//     where the boundary counts it;
+//   - a result read through a relayout is written by the call and read by the
+//     pass, which reads only what slices after it keep, as an input's
+//     readers do. The write is counted here, unless the result is also
+//     returned as a view, where the boundary counts it.
+//   Only the body's top-level ops are visited, so a library call inside a
+//   region (a while loop's body) is charged nothing.
 //
 // Byte sizes are staticTensorBytes' (ComputeCost.h); a value without a static
 // size counts 0 bytes and is counted as skipped.
@@ -38,27 +51,10 @@ struct LayoutDigit {
   int64_t extent;
 };
 
-// Where a value's elements sit in the buffer they belong to.
-struct BufferLayout {
-  // The kernel input or op result the elements belong to.
-  Value buffer;
-  // Per dimension of the value, the buffer's digits it spans, major first.
-  // Extents of 1 span no digit.
-  llvm::SmallVector<llvm::SmallVector<LayoutDigit, 2>> dims;
-  // False for a value without a static, non-empty shape, and past a reshape
-  // that cuts a digit unevenly (2x3 to 3x2). `dims` is then empty.
-  bool known = true;
-  // The elements are in the buffer's own order. An uneven reshape keeps its
-  // operand's verdict, since a reshape moves nothing.
-  bool inBufferOrder = true;
-
-  bool isView() const { return inBufferOrder; }
-};
-
 // Identifies a value's elements and their order: equal for two values with
 // the same elements in the same order.
 struct ElementIdentity {
-  // The buffer, or the value itself for a relayout with an unknown layout.
+  // The buffer, or the transpose that made an unknown order.
   Value owner;
   // Empty for a view; else the merged digits' strides and extents.
   llvm::SmallVector<int64_t> order;
@@ -66,6 +62,28 @@ struct ElementIdentity {
   bool operator==(const ElementIdentity &other) const {
     return owner == other.owner && order == other.order;
   }
+};
+
+// Where a value's elements sit in the buffer they belong to.
+struct BufferLayout {
+  // The kernel input or op result the elements belong to.
+  Value buffer;
+  // Per dimension of the value, the buffer's digits it spans, major first.
+  // Extents of 1 span no digit.
+  llvm::SmallVector<llvm::SmallVector<LayoutDigit, 2>> dims;
+  // False for a value without a static, non-empty shape, past a reshape
+  // that cuts a digit unevenly (2x3 to 3x2), and past a transpose of such a
+  // value. `dims` is then empty.
+  bool known = true;
+  // The elements are in the buffer's own order. An uneven reshape keeps its
+  // operand's verdict, since a reshape moves nothing.
+  bool inBufferOrder = true;
+  // For an unknown layout out of the buffer's order: the identity its order
+  // had when it was last known, which a reshape keeps. A transpose of an
+  // unknown layout makes a new order, identified by the transpose's result.
+  ElementIdentity unknownOrder;
+
+  bool isView() const { return inBufferOrder; }
 };
 
 // A use of a buffer's elements by an op that is not a view or relayout of
@@ -88,7 +106,8 @@ struct LayoutReader {
 // - reshape, bitcast_convert, and a broadcast_in_dim that keeps the element
 //   count with rising broadcast dimensions: the digits are cut again into the
 //   new dimensions;
-// - transpose: the dimensions are permuted, if the layout is known;
+// - transpose: the dimensions are permuted. Of an unknown layout, a transpose
+//   that moves an extent over 1 makes a relayout of a new, unknown order;
 // - optimization_barrier: each result takes its operand's layout;
 // - anything else makes buffers of its own, one digit per extent over 1.
 // These movement ops make no buffer: their results are views or relayouts of
@@ -108,7 +127,8 @@ public:
   // A view is its buffer's elements in order. A relayout with a known layout
   // is identified by its buffer and its digits, with digits that are
   // contiguous in the buffer merged, so the identity doesn't depend on how a
-  // reshape cut them. A relayout with an unknown layout is only itself.
+  // reshape cut them. A relayout with an unknown layout has its
+  // `unknownOrder`.
   ElementIdentity identity(Value value) const;
 
   // The readers of `buffer`, found through its views and relayouts, one per
@@ -128,11 +148,21 @@ private:
 struct OptimisticMemory {
   // Input reads and result writes.
   double boundaryBytes = 0;
+  // Buffers written and read at library calls.
+  double relayoutBytes = 0;
   // Values without a static size, counted as 0 bytes (ComputeCost.h, R6, R7).
   size_t numSkipped = 0;
 
-  double bytes() const { return boundaryBytes; }
+  double bytes() const { return boundaryBytes + relayoutBytes; }
 };
+
+// An op the target's compiler hands to a routine that takes whole buffers in
+// the layout the op states: fft, sort, cholesky, triangular_solve, and a
+// custom_call the grammar treats as a batched call (isBatchedCustomCall, the
+// solver calls among them). Another custom_call may be pointwise, such as
+// mhlo.erf, which fuses. Contractions are not library calls: their dimension
+// numbers can absorb a transpose.
+bool isLibraryCall(Operation *op);
 
 // The bytes `body` moves through memory under perfect fusion. `body` is a
 // distributed.DistributedKernel's body or a dumped `func.func @kernel`'s.

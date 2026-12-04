@@ -11,7 +11,7 @@ module {
   distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e11, device_mem_bandwidth = 1.0e11}
 
   func.func @chain_counts_boundary(%a: tensor<16x16xf32>, %b: tensor<16x16xf32>) -> tensor<16x16xf32> {
-    // expected-remark @below {{optimistic: flops=1280 boundary=3072 time=30.72}}
+    // expected-remark @below {{optimistic: flops=1280 boundary=3072 relayout=0 time=30.72}}
     %r = distributed.DistributedKernel (%a : tensor<16x16xf32>, %b : tensor<16x16xf32>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>]>
       -> (tensor<16x16xf32>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>]>
       axes () {
@@ -225,6 +225,24 @@ func.func @result_dynamic_update_slice(%a: tensor<16x16xf32>, %u: tensor<2x16xf3
 
 // -----
 
+// A dynamic_update_slice into a relayout of an argument can't write in
+// place: the result (256 bytes) is written whole and the update (16) too.
+// The argument (256), the update (16) and the index (4) are read.
+func.func @result_dynamic_update_slice_into_relayout(%a: tensor<8x4xcomplex<f32>>, %u: tensor<1x2xcomplex<f32>>, %i: tensor<i32>) -> (tensor<4x8xcomplex<f32>>) {
+  // expected-remark @below {{optimistic: flops=0 boundary=548}}
+  %r = distributed.DistributedKernel (%a : tensor<8x4xcomplex<f32>>, %u : tensor<1x2xcomplex<f32>>, %i : tensor<i32>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [] : unreduced_axes = []>]>
+    -> (tensor<4x8xcomplex<f32>>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>]>
+    axes () {
+  ^bb0(%x: tensor<8x4xcomplex<f32>>, %y: tensor<1x2xcomplex<f32>>, %z: tensor<i32>):
+    %t = stablehlo.transpose %x, dims = [1, 0] : (tensor<8x4xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
+    %d = stablehlo.dynamic_update_slice %t, %y, %z, %z : (tensor<4x8xcomplex<f32>>, tensor<1x2xcomplex<f32>>, tensor<i32>, tensor<i32>) -> tensor<4x8xcomplex<f32>>
+    distributed.DistributedYield (%d : tensor<4x8xcomplex<f32>>)
+  }
+  return %r : tensor<4x8xcomplex<f32>>
+}
+
+// -----
+
 // A reshape that cuts a digit unevenly (2x3 to 3x2) moves nothing, so its
 // result is still a view of the argument.
 func.func @result_uneven_reshape_of_argument(%a: tensor<2x3xf32>) -> tensor<3x2xf32> {
@@ -242,7 +260,7 @@ func.func @result_uneven_reshape_of_argument(%a: tensor<2x3xf32>) -> tensor<3x2x
 // -----
 
 // Past an uneven reshape the layout is unknown, so a transpose of it is a
-// buffer of its own: 24 bytes read and 24 written.
+// relayout of unknown order, not a view: 24 bytes read and 24 written.
 func.func @negative_uneven_reshape_then_transpose(%a: tensor<2x3xf32>) -> tensor<2x3xf32> {
   // expected-remark @below {{optimistic: flops=0 boundary=48}}
   %r = distributed.DistributedKernel (%a : tensor<2x3xf32>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>]>
@@ -417,7 +435,7 @@ func.func @captured_value_returned_as_view(%a: tensor<16x16xf32>, %b: tensor<16x
 // the default M of 3000. The unpriced slice and the argument are counted as
 // skipped.
 func.func @dynamic_argument_read_by_slice(%a: tensor<?xf32>, %i: tensor<1xi64>) -> tensor<4xf32> {
-  // expected-remark @below {{optimistic: flops=0 boundary=40 time=0.0133333 (skipped: 1 ops, 1 values)}}
+  // expected-remark @below {{optimistic: flops=0 boundary=40 relayout=0 time=0.0133333 (skipped: 1 ops, 1 values)}}
   %r = distributed.DistributedKernel (%a : tensor<?xf32>, %i : tensor<1xi64>) <[<dim_partitioning_axes = [[]] : unreduced_axes = []>, <dim_partitioning_axes = [[]] : unreduced_axes = []>]>
     -> (tensor<4xf32>) <[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>
     axes () {

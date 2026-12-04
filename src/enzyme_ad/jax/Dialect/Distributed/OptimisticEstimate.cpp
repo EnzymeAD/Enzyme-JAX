@@ -1,6 +1,8 @@
 #include "OptimisticEstimate.h"
 
 #include "ComputeCost.h"
+#include "GrammarKinds/LocalTile.h"
+#include "GrammarKinds/Solver.h"
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 
@@ -132,19 +134,14 @@ bool readsSlice(const LayoutReader &reader) {
              stablehlo::RealDynamicSliceOp, stablehlo::GatherOp>(reader.user);
 }
 
-// The bytes an input is read for. Returning a view of it reads nothing;
-// readers that are all slices and gathers read what they return, at most the
-// whole input; any other reader reads it whole. Where a size is unknown, the
-// known one stands.
-double inputReadBytes(const KernelLayouts &layouts, Value input,
-                      ValueBytes &bytes) {
-  SmallVector<LayoutReader> readers;
-  for (const LayoutReader &reader : layouts.readers(input))
-    if (!reader.isReturn() || !layouts.of(reader.read).isView())
-      readers.push_back(reader);
+// The bytes `readers` read of `buffer`: what they return when they are all
+// slices and gathers, at most the whole buffer; else the whole buffer. Where
+// a size is unknown, the known one stands.
+double bytesRead(ArrayRef<LayoutReader> readers, Value buffer,
+                 ValueBytes &bytes) {
   if (readers.empty())
     return 0;
-  std::optional<double> whole = bytes.known(input);
+  std::optional<double> whole = bytes.known(buffer);
   if (!llvm::all_of(readers, readsSlice))
     return whole.value_or(0);
   std::optional<double> sliced = 0;
@@ -158,9 +155,21 @@ double inputReadBytes(const KernelLayouts &layouts, Value input,
   return whole.value_or(sliced.value_or(0));
 }
 
+// The bytes an input is read for: what its readers read, where returning a
+// view of it reads nothing.
+double inputReadBytes(const KernelLayouts &layouts, Value input,
+                      ValueBytes &bytes) {
+  SmallVector<LayoutReader> readers;
+  for (const LayoutReader &reader : layouts.readers(input))
+    if (!reader.isReturn() || !layouts.of(reader.read).isView())
+      readers.push_back(reader);
+  return bytesRead(readers, input, bytes);
+}
+
 // The bytes the results are written for: each distinct identity once. A view
-// of an input writes nothing, and a view of a dynamic_update_slice writes its
-// update.
+// of an input writes nothing. A view of a dynamic_update_slice into a view of
+// an input writes the update in place; into any other buffer, the result is
+// written whole as well.
 double resultWriteBytes(const KernelLayouts &layouts, Operation *terminator,
                         ValueBytes &bytes) {
   SmallVector<ElementIdentity> written;
@@ -176,6 +185,9 @@ double resultWriteBytes(const KernelLayouts &layouts, Operation *terminator,
     if (auto update =
             layout.buffer.getDefiningOp<stablehlo::DynamicUpdateSliceOp>();
         update && layout.isView()) {
+      const BufferLayout &into = layouts.of(update.getOperand());
+      if (!into.isView() || !layouts.isInput(into.buffer))
+        total += bytes.of(result);
       total += bytes.of(update.getUpdate());
       continue;
     }
@@ -184,7 +196,54 @@ double resultWriteBytes(const KernelLayouts &layouts, Operation *terminator,
   return total;
 }
 
+// The bytes of the relayout passes around library call `call`:
+// - Each operand that is a relayout costs 2x its size: the pass writes it and
+//   the call reads it. `charged` holds the identities already counted, so a
+//   buffer shared by several calls is counted once. When the relayout is also
+//   returned (`returned`), the boundary has counted the write already.
+// - Each result read through a relayout costs the pass's read, of what slices
+//   after it keep, and the call's write. When the result is also returned as
+//   a view, the boundary has counted the write already.
+double relayoutBytesAtCall(const KernelLayouts &layouts, Operation *call,
+                           ArrayRef<ElementIdentity> returned,
+                           SmallVectorImpl<ElementIdentity> &charged,
+                           ValueBytes &bytes) {
+  double total = 0;
+  for (Value operand : call->getOperands()) {
+    if (layouts.of(operand).isView())
+      continue;
+    ElementIdentity identity = layouts.identity(operand);
+    if (llvm::is_contained(charged, identity))
+      continue;
+    total +=
+        (llvm::is_contained(returned, identity) ? 1 : 2) * bytes.of(operand);
+    charged.push_back(std::move(identity));
+  }
+  for (Value result : call->getResults()) {
+    SmallVector<LayoutReader> relayoutReaders;
+    bool returnedAsView = false;
+    for (const LayoutReader &reader : layouts.readers(result)) {
+      if (!layouts.of(reader.read).isView())
+        relayoutReaders.push_back(reader);
+      else if (reader.isReturn())
+        returnedAsView = true;
+    }
+    if (relayoutReaders.empty())
+      continue;
+    total += bytesRead(relayoutReaders, result, bytes);
+    if (!returnedAsView)
+      total += bytes.of(result);
+  }
+  return total;
+}
+
 } // namespace
+
+bool isLibraryCall(Operation *op) {
+  return isa<stablehlo::FftOp, stablehlo::SortOp, stablehlo::CholeskyOp,
+             stablehlo::TriangularSolveOp>(op) ||
+         isBatchedCustomCall(op);
+}
 
 bool LayoutReader::isReturn() const {
   return user->hasTrait<OpTrait::IsTerminator>();
@@ -219,7 +278,7 @@ ElementIdentity KernelLayouts::identity(Value value) const {
   if (layout.isView())
     return {layout.buffer, {}};
   if (!layout.known)
-    return {value, {}};
+    return layout.unknownOrder;
   ElementIdentity identity = {layout.buffer, {}};
   for (const LayoutDigit &digit : mergedDigits(layout.dims))
     identity.order.append({digit.stride, digit.extent});
@@ -245,9 +304,7 @@ void KernelLayouts::placeOp(Operation &op) {
   bool recuts = isa<stablehlo::ReshapeOp, stablehlo::BitcastConvertOp>(op) ||
                 (broadcast && isUnitBroadcast(broadcast));
   auto transpose = dyn_cast<stablehlo::TransposeOp>(op);
-  // A transpose of an unknown layout can't be followed: its result is a
-  // buffer of its own.
-  if (!recuts && !(transpose && of(transpose.getOperand()).known)) {
+  if (!recuts && !transpose) {
     for (Value result : op.getResults())
       placeBuffer(result);
     return;
@@ -255,7 +312,16 @@ void KernelLayouts::placeOp(Operation &op) {
 
   Value result = op.getResult(0);
   BufferLayout layout = of(op.getOperand(0));
-  if (transpose) {
+  if (transpose && !layout.known) {
+    // The new order can't be followed, so it is identified by this value.
+    // Moving only extents of 1 keeps the order.
+    if (!movesOnlyUnitDimensions(
+            cast<RankedTensorType>(transpose.getOperand().getType()).getShape(),
+            transpose.getPermutation())) {
+      layout.inBufferOrder = false;
+      layout.unknownOrder = {result, {}};
+    }
+  } else if (transpose) {
     LayoutDims permuted;
     for (int64_t dim : transpose.getPermutation())
       permuted.push_back(layout.dims[dim]);
@@ -270,6 +336,9 @@ void KernelLayouts::placeOp(Operation &op) {
     if (recut) {
       layout.dims = std::move(*recut);
     } else {
+      // The order stays the operand's.
+      if (!layout.isView())
+        layout.unknownOrder = identity(op.getOperand(0));
       layout.dims.clear();
       layout.known = false;
     }
@@ -309,6 +378,14 @@ OptimisticMemory optimisticKernelMemory(Block &body) {
     memory.boundaryBytes += inputReadBytes(layouts, input, bytes);
   memory.boundaryBytes +=
       resultWriteBytes(layouts, body.getTerminator(), bytes);
+  SmallVector<ElementIdentity> returned = llvm::map_to_vector(
+      body.getTerminator()->getOperands(),
+      [&](Value result) { return layouts.identity(result); });
+  SmallVector<ElementIdentity> charged;
+  for (Operation &op : body.without_terminator())
+    if (isLibraryCall(&op))
+      memory.relayoutBytes +=
+          relayoutBytesAtCall(layouts, &op, returned, charged, bytes);
   memory.numSkipped = bytes.numSkipped();
   return memory;
 }
