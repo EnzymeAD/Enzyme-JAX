@@ -1155,10 +1155,18 @@ struct CEnzymeAtomicRMWOpLowering
     auto dataPtr = getAddress(atomicOp, adaptor, rewriter);
     if (!dataPtr)
       return failure();
+    // These fadds are mostly the accumulations into shadows that the reverse
+    // pass emits, which do not depend on how denormals are handled. NVPTX
+    // lowers an f32 fadd whose flush-to-zero behavior differs from the
+    // function's -- every generic one, and every global one outside of FTZ
+    // functions -- to a compare-and-swap loop unless told denormals may be
+    // ignored, and a shadow every thread accumulates into then spins.
+    bool ignoreDenormalMode = *maybeKind == LLVM::AtomicBinOp::fadd;
     rewriter.replaceOpWithNewOp<LLVM::AtomicRMWOp>(
         atomicOp, *maybeKind, dataPtr, adaptor.getValue(),
         convertAtomicOrdering(atomicOp.getOrdering()),
-        /*syncscope=*/StringRef(), atomicOp.getAlignment().value_or(0));
+        /*syncscope=*/StringRef(), atomicOp.getAlignment().value_or(0),
+        /*isVolatile=*/false, ignoreDenormalMode);
     return success();
   }
 };
