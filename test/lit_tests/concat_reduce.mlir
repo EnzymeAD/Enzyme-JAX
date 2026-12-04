@@ -193,6 +193,52 @@ func.func @stacked_broadcast(%a: tensor<3x8x4x4xf64>, %b: tensor<3x8x4x4xf64>, %
 // CHECK-NEXT: return %[[O]] : tensor<3x8x4x4xf64>
 // CHECK-NEXT: }
 
+// Stacked through broadcasts, but the inputs differ in the reduced
+// dimension (results of one type all the same): they do not stack, left
+// alone.
+func.func @stacked_broadcast_different_inputs(%a: tensor<2x3xf32>, %b: tensor<5x3xf32>) -> tensor<2x3xf32> {
+  %z = stablehlo.constant dense<0.0> : tensor<f32>
+  %ra = stablehlo.reduce(%a init: %z) applies stablehlo.add across dimensions = [0] : (tensor<2x3xf32>, tensor<f32>) -> tensor<3xf32>
+  %rb = stablehlo.reduce(%b init: %z) applies stablehlo.add across dimensions = [0] : (tensor<5x3xf32>, tensor<f32>) -> tensor<3xf32>
+  %ba = stablehlo.broadcast_in_dim %ra, dims = [1] : (tensor<3xf32>) -> tensor<1x3xf32>
+  %bb = stablehlo.broadcast_in_dim %rb, dims = [1] : (tensor<3xf32>) -> tensor<1x3xf32>
+  %r = stablehlo.concatenate %ba, %bb, dim = 0 : (tensor<1x3xf32>, tensor<1x3xf32>) -> tensor<2x3xf32>
+  return %r : tensor<2x3xf32>
+}
+
+// CHECK-LABEL: func.func @stacked_broadcast_different_inputs(
+// CHECK-SAME: %[[A:[^ ,:)]+]]: tensor<2x3xf32>, %[[B:[^ ,:)]+]]: tensor<5x3xf32>) -> tensor<2x3xf32> {
+// CHECK-NEXT: %[[Z:[^ ,:)]+]] = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+// CHECK-NEXT: %[[RA:[^ ,:)]+]] = stablehlo.reduce(%[[A]] init: %[[Z]]) applies stablehlo.add across dimensions = [0] : (tensor<2x3xf32>, tensor<f32>) -> tensor<3xf32>
+// CHECK-NEXT: %[[RB:[^ ,:)]+]] = stablehlo.reduce(%[[B]] init: %[[Z]]) applies stablehlo.add across dimensions = [0] : (tensor<5x3xf32>, tensor<f32>) -> tensor<3xf32>
+// CHECK-NEXT: %[[BA:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[RA]], dims = [1] : (tensor<3xf32>) -> tensor<1x3xf32>
+// CHECK-NEXT: %[[BB:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[RB]], dims = [1] : (tensor<3xf32>) -> tensor<1x3xf32>
+// CHECK-NEXT: %[[C:[^ ,:)]+]] = stablehlo.concatenate %[[BA]], %[[BB]], dim = 0 : (tensor<1x3xf32>, tensor<1x3xf32>) -> tensor<2x3xf32>
+// CHECK-NEXT: return %[[C]] : tensor<2x3xf32>
+// CHECK-NEXT: }
+
+// The same through reshapes: left alone.
+func.func @stacked_reshape_different_inputs(%a: tensor<2x8x3x1xf64>, %b: tensor<5x8x3x1xf64>) -> tensor<2x8x3xf64> {
+  %z = stablehlo.constant dense<0.0> : tensor<f64>
+  %ra = stablehlo.reduce(%a init: %z) applies stablehlo.add across dimensions = [0] : (tensor<2x8x3x1xf64>, tensor<f64>) -> tensor<8x3x1xf64>
+  %rb = stablehlo.reduce(%b init: %z) applies stablehlo.add across dimensions = [0] : (tensor<5x8x3x1xf64>, tensor<f64>) -> tensor<8x3x1xf64>
+  %sa = stablehlo.reshape %ra : (tensor<8x3x1xf64>) -> tensor<1x8x3xf64>
+  %sb = stablehlo.reshape %rb : (tensor<8x3x1xf64>) -> tensor<1x8x3xf64>
+  %r = stablehlo.concatenate %sa, %sb, dim = 0 : (tensor<1x8x3xf64>, tensor<1x8x3xf64>) -> tensor<2x8x3xf64>
+  return %r : tensor<2x8x3xf64>
+}
+
+// CHECK-LABEL: func.func @stacked_reshape_different_inputs(
+// CHECK-SAME: %[[A:[^ ,:)]+]]: tensor<2x8x3x1xf64>, %[[B:[^ ,:)]+]]: tensor<5x8x3x1xf64>) -> tensor<2x8x3xf64> {
+// CHECK-NEXT: %[[Z:[^ ,:)]+]] = stablehlo.constant dense<0.000000e+00> : tensor<f64>
+// CHECK-NEXT: %[[RA:[^ ,:)]+]] = stablehlo.reduce(%[[A]] init: %[[Z]]) applies stablehlo.add across dimensions = [0] : (tensor<2x8x3x1xf64>, tensor<f64>) -> tensor<8x3x1xf64>
+// CHECK-NEXT: %[[RB:[^ ,:)]+]] = stablehlo.reduce(%[[B]] init: %[[Z]]) applies stablehlo.add across dimensions = [0] : (tensor<5x8x3x1xf64>, tensor<f64>) -> tensor<8x3x1xf64>
+// CHECK-NEXT: %[[SA:[^ ,:)]+]] = stablehlo.reshape %[[RA]] : (tensor<8x3x1xf64>) -> tensor<1x8x3xf64>
+// CHECK-NEXT: %[[SB:[^ ,:)]+]] = stablehlo.reshape %[[RB]] : (tensor<8x3x1xf64>) -> tensor<1x8x3xf64>
+// CHECK-NEXT: %[[C:[^ ,:)]+]] = stablehlo.concatenate %[[SA]], %[[SB]], dim = 0 : (tensor<1x8x3xf64>, tensor<1x8x3xf64>) -> tensor<2x8x3xf64>
+// CHECK-NEXT: return %[[C]] : tensor<2x8x3xf64>
+// CHECK-NEXT: }
+
 // A reduction keeping a unit dimension the other does not have (its
 // result reshaped to match): the inputs differ in rank, so no concatenate
 // of them exists; left alone (delete_dims_reduce folds that reshape).
