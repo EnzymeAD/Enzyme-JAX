@@ -1648,6 +1648,18 @@ def AutoBatchingPass : Pass<"auto-batching"> {
       /*default=*/"true",
       /*description=*/"A parallel while of a raised kernel with a constant trip count becomes a batched scatter">,
     Option<
+      /*C++ variable name=*/"parallel_while_max_nested_batch_size",
+      /*CLI argument=*/"parallel_while_max_nested_batch_size",
+      /*type=*/"int64_t",
+      /*default=*/"100000",
+      /*description=*/"Maximum batch chunk size when strip-mining parallel while loops with nested while loops">,
+    Option<
+      /*C++ variable name=*/"parallel_while_min_chunk_size",
+      /*CLI argument=*/"parallel_while_min_chunk_size",
+      /*type=*/"int64_t",
+      /*default=*/"1024",
+      /*description=*/"Minimum chunk size when strip-mining parallel while loops with nested while loops">,
+    Option<
         /*C++ variable name=*/"max_iterations",
         /*CLI argument=*/"max_iterations",
         /*type=*/"int64_t",
