@@ -646,11 +646,23 @@ private:
 
 } // namespace
 
+SmallVector<unsigned> chunkDigits(uint64_t extent, unsigned maxChunks) {
+  SmallVector<unsigned> digits;
+  uint64_t count = 1;
+  for (uint64_t prime : getPrimeFactors(extent)) {
+    count *= prime;
+    if (count > maxChunks)
+      break;
+    digits.push_back(prime);
+  }
+  return digits;
+}
+
 SmallVector<unsigned> chunkCounts(uint64_t extent, unsigned maxChunks) {
   SmallVector<unsigned> counts;
-  for (unsigned k : {2u, 4u, 8u})
-    if (k <= maxChunks && extent % k == 0)
-      counts.push_back(k);
+  unsigned count = 1;
+  for (unsigned digit : chunkDigits(extent, maxChunks))
+    counts.push_back(count *= digit);
   return counts;
 }
 

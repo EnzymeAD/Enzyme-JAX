@@ -886,3 +886,84 @@ module @negative_no_queue_no_part attributes {distributed.test_chunk_runs = "lau
 // CHECK: stall r on e2: E 111000 dependencies 62000 resources 49000 behind h (left to schedule){{$}}
 module @negative_holder_in_own_chain attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 1; op p seconds 1000 carries a@1x4; event e1 uses x:50000 latency 1000 after p carries a@1x4; op q seconds 2000; event h uses x:50000 latency 1000 after q; event e2 uses x:10000 latency 1000 after e1 carries a@1x4; op r seconds 30000 after e2 carries a@1x4; op z seconds 10 after h"} {
 }
+
+// -----
+
+// A digit's counts are the prefix products of its primes, smallest first,
+// within max-chunks: 3 offers 3, 15 offers 3 (3 x 5 is past 8), and 11
+// offers none, so o3's stall has no candidate. Each consumer run hides
+// (1 - 1/3) a = 53333.3.
+// CHECK-LABEL: chunk runs @counts_odd_digit
+// CHECK-NOT: candidate at o1: {{.*}} k 2
+// CHECK: candidate at o1: consumer a@1x3 k 3 budget 80000 items [e1 o1] g 53333.3{{$}}
+// CHECK: candidate at o2: consumer b@1x15 k 3 budget 80000 items [e2 o2] g 53333.3{{$}}
+// CHECK-NOT: candidate at o2: {{.*}} k 5
+// CHECK: at o2: run 1 kept
+// CHECK-NOT: candidate at o3
+// CHECK: at o3: no run
+// CHECK: run 0 a@1x3: [e1:3 o1:3]{{$}}
+// CHECK: run 1 b@1x15: [e2:3 o2:3]{{$}}
+module @counts_odd_digit attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; link w 1 in-flight 2; op p1 seconds 10000; event e1 uses x:80000 latency 1000 after p1 carries a@1x3; op o1 seconds 100000 after e1 carries a@1x3; op p2 seconds 10000 after o1; event e2 uses y:80000 latency 1000 after p2 carries b@1x15; op o2 seconds 100000 after e2 carries b@1x15; op p3 seconds 10000 after o2; event e3 uses w:80000 latency 1000 after p3 carries c@1x11; op o3 seconds 100000 after e3 carries c@1x11"} {
+}
+
+// -----
+
+// 6 (2 x 3) offers 2 and 6; 12 (2 x 2 x 3) offers 2 and 4, never 3 or 6. The
+// consumer runs hide (1 - 1/k) a: 40000 at 2, 60000 at 4, 66666.7 at 6.
+// CHECK-LABEL: chunk runs @counts_mixed_digit
+// CHECK: candidate at o1: consumer a@1x6 k 2 budget 80000 items [e1 o1] g 40000{{$}}
+// CHECK-NOT: candidate at o1: {{.*}} k {{3|4}}
+// CHECK: candidate at o1: consumer a@1x6 k 6 budget 80000 items [e1 o1] g 66666.7{{$}}
+// CHECK: candidate at o2: consumer b@1x12 k 2 budget 80000 items [e2 o2] g 40000{{$}}
+// CHECK-NOT: candidate at o2: {{.*}} k 3
+// CHECK: candidate at o2: consumer b@1x12 k 4 budget 80000 items [e2 o2] g 60000{{$}}
+// CHECK-NOT: candidate at o2: {{.*}} k {{6|8}}
+// CHECK: at o2: run 1 kept
+// CHECK: run 0 a@1x6: [e1:6 o1:6]{{$}}
+// CHECK: run 1 b@1x12: [e2:4 o2:4]{{$}}
+module @counts_mixed_digit attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op p1 seconds 10000; event e1 uses x:80000 latency 1000 after p1 carries a@1x6; op o1 seconds 100000 after e1 carries a@1x6; op p2 seconds 10000 after o1; event e2 uses y:80000 latency 1000 after p2 carries b@1x12; op o2 seconds 100000 after e2 carries b@1x12"} {
+}
+
+// -----
+
+// Two stalls of a@1x6 share o. m hides part of e1, so o's stall is 31000,
+// which k = 2 recovers whole: the run takes the smaller count. z's stall of
+// 26000 behind m2 needs k = 6 (2 hides at most a / 2 = 20000), and merges in
+// at 6: the run's chunk digits become 2 x 3, with e1 at the prefix 2. In the
+// expansion o's chunks 0 to 2 read e1's chunk 0 (done at 51000) and run from
+// m's end at 60000 to 110000, while e1's chunk 1 lands at 91000 for chunks 3
+// to 5 (to 160000). e2's last chunk is done at 167666.7, and z runs after m2,
+// from 175000 to 185000.
+// CHECK-LABEL: chunk runs @merge_longer_prefix_mixed
+// CHECK: at o: run 0 kept
+// CHECK: candidate at z: producer a@1x6 k 6 budget 31200 items [o e2] g 26000{{$}}
+// CHECK: at z: merged into run 0
+// CHECK: run 0 a@1x6: [e1:2 o:6 e2:6]{{$}}
+// EXPAND-LABEL: chunk runs @merge_longer_prefix_mixed
+// EXPAND: expanded time 185000{{$}}
+// EXPAND: expanded [p split(p)#0 e1#0 split(p)#1 e1#1 m o#0 e2#0 o#1 e2#1 o#2 e2#2 o#3 e2#3 o#4 e2#4 o#5 e2#5 m2 join(e2) z]{{$}}
+module @merge_longer_prefix_mixed attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op p seconds 10000; event e1 uses x:80000 latency 1000 after p carries a@1x6; op m seconds 50000; op o seconds 100000 after e1 carries a@1x6; event e2 uses y:40000 latency 1000 after o carries a@1x6; op m2 seconds 15000; op z seconds 10000 after e2"} {
+}
+
+// -----
+
+// The least cost of a run is read at the digit's smallest count: a@1x3 runs
+// only in 3, where p (c1 10000, c_3 5000) adds 3 x 5000 - 10000 = 5000, so
+// the least cost L + 5000 = 6000 exceeds E' = 4500. In 2 chunks p would add
+// only 2 c(2) - c1 = 2500 and the stall would pass.
+// SCREEN-LABEL: chunk runs @least_cost_at_smallest_count
+// SCREEN: stall o on e: E 4500 dependencies 4500{{$}}
+// SCREEN: screen o: insignificant{{$}}
+// SCREEN-NOT: run 0
+// SCREEN: queries
+module @least_cost_at_smallest_count attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000 chunk 5000 carries a@1x3; event e uses x:3500 latency 1000 after p carries a@1x3; op o seconds 100000 after e"} {
+}
+
+// -----
+
+// K is the largest count a@1x6 allows, 6: p's 20000 hides 5/6 of it,
+// 16666.7 - 1000 = 15666.7.
+// CREDIT-LABEL: chunk runs @credit_at_count_6
+// CREDIT: credit o on e: a@1x6 k 6 prefix [p] 20000 suffix [] 0 exposure 81000 latency 1000 credit 15666.7{{$}}
+module @credit_at_count_6 attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 20000 carries a@1x6; event e uses x:80000 latency 1000 after p carries a@1x6; op o seconds 100000 after e"} {
+}

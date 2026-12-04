@@ -1315,7 +1315,7 @@ struct PrintPlanDigitsPass
       llvm::interleave(
           run.items, remark,
           [&](const lns::ChunkRun::Item &item) {
-            remark << item.event << ":" << item.count();
+            remark << item.event << ":" << run.count(item);
             if (!(item.digit == run.digit))
               remark << "(" << lns::describeCarriedDigit(item.digit) << ")";
           },

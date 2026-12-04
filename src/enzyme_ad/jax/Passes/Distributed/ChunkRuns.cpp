@@ -4,7 +4,6 @@
 
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Format.h"
-#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
@@ -299,9 +298,14 @@ CommEvent chunkOf(const CommEvent &comm, unsigned count) {
 
 // The chunks of a producer of `producerCount` chunks that chunk `chunk` of a
 // reader of `readerCount` chunks reads: the finer chunks covering it, or the
-// coarser chunk containing it. Counts are powers of 2.
+// coarser chunk containing it. The counts are prefix products of one list of
+// chunk digits, major first, so one divides the other and a coarser chunk is
+// a range of finer ones.
 std::pair<unsigned, unsigned>
 coveringChunks(unsigned producerCount, unsigned readerCount, unsigned chunk) {
+  assert(
+      (producerCount % readerCount == 0 || readerCount % producerCount == 0) &&
+      "the counts of one run divide one another");
   if (producerCount >= readerCount) {
     unsigned ratio = producerCount / readerCount;
     return {chunk * ratio, (chunk + 1) * ratio - 1};
@@ -362,8 +366,8 @@ public:
                 !isHeldChain(events, item.event)) &&
                "a held chain is not chunked");
         runOf[item.event] = index;
-        countOf[item.event] = item.count();
-        chunks[item.event].assign(item.count(), std::nullopt);
+        countOf[item.event] = run.count(item);
+        chunks[item.event].assign(run.count(item), std::nullopt);
       }
       for (auto [stage, kernels] : llvm::enumerate(run.stages))
         for (unsigned kernel : kernels)
@@ -629,6 +633,10 @@ private:
       unsigned steps = 1;
       for (unsigned item : llvm::make_range(stage, stageEnd))
         steps = std::max(steps, countOf[item]);
+      assert(llvm::all_of(
+                 llvm::make_range(stage, stageEnd),
+                 [&](unsigned item) { return steps % countOf[item] == 0; }) &&
+             "each count of a stage divides its largest");
       for (unsigned step = 0; step < steps; ++step)
         for (unsigned item : llvm::make_range(stage, stageEnd)) {
           unsigned period = steps / countOf[item];
@@ -982,8 +990,6 @@ private:
   ChunkStreams streams;
   SmallVector<std::optional<unsigned>> transferOf;
 };
-
-unsigned log2Count(unsigned count) { return llvm::Log2_32(count); }
 
 //===----------------------------------------------------------------------===//
 // Runs from their items.
@@ -1561,12 +1567,17 @@ private:
     }
   }
 
-  // The candidate's run, its items at its count.
+  // The candidate's run, its items holding the prefix of the digit's chunk
+  // digits whose product is its count.
   ChunkRun runOf(const RunCandidate &candidate) const {
     ChunkRun run;
     run.digit = candidate.digit;
-    unsigned held = log2Count(candidate.k);
-    run.extents.assign(held, 2);
+    SmallVector<unsigned> digits =
+        allowedChunkDigits(candidate.digit, options.maxChunks);
+    unsigned held = 0;
+    for (unsigned count = 1; count != candidate.k; count *= digits[held++])
+      assert(held < digits.size() && "k is a count the digit allows");
+    run.extents.assign(digits.begin(), digits.begin() + held);
     run.largest = allowedChunkCounts(candidate.digit, options.maxChunks).back();
     auto add = [&](ArrayRef<unsigned> events) {
       for (unsigned event : events)
@@ -1733,14 +1744,9 @@ private:
     }
 
     ChunkRun merged = *runs[sharing.front()];
-    for (unsigned other : ArrayRef<unsigned>(sharing).drop_front()) {
-      for (const ChunkRun::Item &item : runs[other]->items)
-        mergeItem(merged, item);
-      merged.leastGain = std::min(merged.leastGain, runs[other]->leastGain);
-    }
-    for (const ChunkRun::Item &item : fresh.items)
-      mergeItem(merged, item);
-    merged.leastGain = std::min(merged.leastGain, fresh.leastGain);
+    for (unsigned other : ArrayRef<unsigned>(sharing).drop_front())
+      mergeRun(merged, *runs[other]);
+    mergeRun(merged, fresh);
     // Skip a merge in which an item reads a collective that another item
     // releases but that is not itself in the run.
     SmallVector<unsigned> mergedEvents;
@@ -1753,19 +1759,31 @@ private:
       return;
     assert(llvm::all_of(merged.items,
                         [&](const ChunkRun::Item &item) {
-                          return item.count() <= options.maxChunks;
+                          return merged.count(item) <= options.maxChunks;
                         }) &&
            "the longer of two prefixes within max-chunks is within it");
-    unsigned longest = 0;
-    for (const ChunkRun::Item &item : merged.items)
-      longest = std::max(longest, item.held);
-    merged.extents.assign(longest, 2);
     for (unsigned other : sharing)
       runs[other].reset();
     runs[sharing.front()] = std::move(merged);
     claim(sharing.front());
     result.outcome = StallPlan::Outcome::Merged;
     result.run = sharing.front();
+  }
+
+  // Adds the items of `other` to `run`, which takes the longer of their
+  // lists of chunk digits.
+  static void mergeRun(ChunkRun &run, const ChunkRun &other) {
+    ArrayRef<unsigned> shorter = run.extents, longer = other.extents;
+    if (shorter.size() > longer.size())
+      std::swap(shorter, longer);
+    assert(llvm::equal(shorter, longer.take_front(shorter.size())) &&
+           "runs sharing an item use digits of one extent, so one list of "
+           "chunk digits is a prefix of the other");
+    if (other.extents.size() > run.extents.size())
+      run.extents = other.extents;
+    for (const ChunkRun::Item &item : other.items)
+      mergeItem(run, item);
+    run.leastGain = std::min(run.leastGain, other.leastGain);
   }
 
   // Adds `item` to `run`; an item already there keeps the longer prefix of
@@ -1793,7 +1811,7 @@ private:
       for (const ChunkRun::Item &item : run.items) {
         assert(!seen[item.event] && "an event is an item of at most one run");
         seen[item.event] = true;
-        assert(item.count() <= options.maxChunks &&
+        assert(run.count(item) <= options.maxChunks &&
                "no item is chunked more than max-chunks times");
       }
 #else
@@ -2146,8 +2164,8 @@ double leastRunCost(const EventList &events, const Stall &stall,
   SmallVector<unsigned> chain = chainEndingAt(events, stall.input);
   std::optional<unsigned> supplier = chainSupplier(events, chain.front());
   bool supplierIsKernel = supplier && isKernel(events.events[*supplier]);
-  // The device time the kernel `event` adds in 2 chunks along `digit`; none
-  // when it can't start a run.
+  // The device time the kernel `event` adds along `digit` at the digit's
+  // smallest count; none when it can't start a run.
   auto itemOverhead =
       [&](unsigned event,
           std::optional<CarriedDigit> digit) -> std::optional<double> {
@@ -2163,7 +2181,9 @@ double leastRunCost(const EventList &events, const Stall &stall,
     if (!largest)
       return std::nullopt;
     double whole = prices.whole(event);
-    return 2 * chordPrice(whole, *largest, counts.back(), 2) - whole;
+    unsigned smallest = counts.front();
+    return smallest * chordPrice(whole, *largest, counts.back(), smallest) -
+           whole;
   };
   auto copy = [&](unsigned event) {
     if (!chargesSplitOrJoin(options.splitJoin))
@@ -2350,6 +2370,11 @@ SmallVector<unsigned> allowedChunkCounts(const CarriedDigit &digit,
   return chunkCounts(digit.extent, maxChunks);
 }
 
+SmallVector<unsigned> allowedChunkDigits(const CarriedDigit &digit,
+                                         unsigned maxChunks) {
+  return chunkDigits(digit.extent, maxChunks);
+}
+
 double chordPrice(double whole, double largestChunk, unsigned largest,
                   unsigned k) {
   if (k == largest)
@@ -2413,6 +2438,14 @@ const ChunkRun::Item *ChunkRun::find(unsigned event) const {
     if (item.event == event)
       return &item;
   return nullptr;
+}
+
+unsigned ChunkRun::count(const Item &item) const {
+  assert(item.held <= extents.size() && "an item holds a prefix of extents");
+  unsigned count = 1;
+  for (unsigned extent : ArrayRef<unsigned>(extents).take_front(item.held))
+    count *= extent;
+  return count;
 }
 
 bool ChunkRun::sameItems(const ChunkRun &other) const {

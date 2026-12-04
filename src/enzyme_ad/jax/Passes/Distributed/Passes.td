@@ -2116,8 +2116,9 @@ def PrintPlanDigitsPass
 
     With `chunk-prices` (which needs `events`), one more remark gives the
     price of one chunk of each requested event along a digit it carries, at
-    the largest count K of 2, 4 and 8 that divides the digit's extent within
-    the default max-chunks of 8 (lns::ChunkPricer::perChunk):
+    the largest count K the digit allows: the largest product of a prefix of
+    its extent's prime factors, smallest first, within the default max-chunks
+    of 8 (lns::chunkCounts: 6 at 6, 12 at 4; lns::ChunkPricer::perChunk):
 
       chunk prices
         event <i> <digit>: kernel K <K> query <ns> | query rejected: <reason> | refused at K: <reason> | not queried

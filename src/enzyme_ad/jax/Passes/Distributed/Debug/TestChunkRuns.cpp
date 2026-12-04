@@ -285,7 +285,7 @@ private:
     llvm::interleave(
         run.items, remark,
         [&](const lns::ChunkRun::Item &item) {
-          remark << nameOf(item.event) << ":" << item.count();
+          remark << nameOf(item.event) << ":" << run.count(item);
           if (!(item.digit == run.digit))
             remark << "(" << describe(item.digit) << ")";
         },

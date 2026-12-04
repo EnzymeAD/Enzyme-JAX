@@ -325,7 +325,7 @@ std::vector<ChunkWrite> chunkWrites(const EventList &events,
                             [&](const ChunkWrite &write) {
                               return write.target == target &&
                                      write.term == term &&
-                                     write.item.count() == item.count();
+                                     write.item.count() == run.count(item);
                             }) &&
                "every step of a chain holds one count");
         continue;

@@ -275,8 +275,8 @@ public:
 
 // The least any run at `stall` could cost, which its gain must exceed: L, the
 // stalled chain's latency, which a run's `g` must reach, plus the device
-// overhead of the smallest run of each shape there, in 2 chunks, the least
-// over the shapes and the chain's digits:
+// overhead of the smallest run of each shape there, at its digit's smallest
+// count, the least over the shapes and the chain's digits:
 // - producer only: the supplier's chunks beyond its whole price, and the join
 //   of the collective's output, which the operator reads whole;
 // - consumer only: the operator's chunks beyond its whole price, and the
@@ -299,6 +299,11 @@ double leastRunCost(const EventList &events, const Stall &stall,
 // The chunk counts a run of `digit` may take (chunkCounts of its extent); the
 // last is the largest count, at which c_K is read.
 llvm::SmallVector<unsigned> allowedChunkCounts(const CarriedDigit &digit,
+                                               unsigned maxChunks);
+
+// The chunk digits of a run of `digit` (chunkDigits of its extent), whose
+// prefix products are allowedChunkCounts.
+llvm::SmallVector<unsigned> allowedChunkDigits(const CarriedDigit &digit,
                                                unsigned maxChunks);
 
 // The price of one chunk in `k`, on the chord in 1/k through the whole price
@@ -396,8 +401,8 @@ struct RunCandidate {
 struct ChunkRun {
   // The stalled collective's digit.
   CarriedDigit digit;
-  // The chunk digits, major first, as the attribute lists them: each a 2,
-  // since counts are 2, 4 or 8 and every item holds a prefix.
+  // The chunk digits, major first, as the attribute lists them: the digit's
+  // list (allowedChunkDigits) up to the longest prefix an item holds.
   llvm::SmallVector<unsigned> extents;
   // The largest count the digit allows, at which c_K is read.
   unsigned largest;
@@ -410,7 +415,6 @@ struct ChunkRun {
     CarriedDigit digit;
     // How many of `extents` the item holds.
     unsigned held;
-    unsigned count() const { return 1u << held; }
   };
   // Rising by event; a collective's every chain step is an item.
   llvm::SmallVector<Item> items;
@@ -438,6 +442,8 @@ struct ChunkRun {
   llvm::SmallVector<Join> joins;
 
   const Item *find(unsigned event) const;
+  // The chunks `item` is in: the product of the first `held` of `extents`.
+  unsigned count(const Item &item) const;
   // Whether `other` has the same items, each using the same digit and
   // holding as many chunk digits.
   bool sameItems(const ChunkRun &other) const;
@@ -481,13 +487,12 @@ struct HeldMemory {
 // Runs for `stalls` (findStalls' of `events` as `times` ran them).
 //
 // Per stall, largest E' first (Stall::recoverable): for each digit every step
-// of the input's chain carries and each k in {2, 4, 8} that divides its
-// extent and is at most maxChunks, candidates of each shape, and for a shape
-// with a consumer side, one with the co-stall's chain too when it carries a
-// digit continuing into the operator's (fan-in, recovering up to E). The
-// producer side starts at the chain's supplier with its digit the chain
-// continues, the consumer side at the operator with its digit continuing the
-// chain's.
+// of the input's chain carries and each k of its allowedChunkCounts,
+// candidates of each shape, and for a shape with a consumer side, one with the
+// co-stall's chain too when it carries a digit continuing into the operator's
+// (fan-in, recovering up to E). The producer side starts at the chain's
+// supplier with its digit the chain continues, the consumer side at the
+// operator with its digit continuing the chain's.
 //
 // Growth. Work is c1. With a the chain's transfer alone and L its latency:
 // - one-sided, the budget is P1(k) = min(a, E' k/(k-1)): a side hides at most
@@ -531,8 +536,11 @@ struct HeldMemory {
 //
 // Merging. A chosen candidate sharing an item with runs that use the same
 // digit of that item merges with them, a shared item taking the larger count,
-// so no merge exceeds maxChunks. Asserts that every event is an item of at most
-// one run and every count is at most maxChunks.
+// so no merge exceeds maxChunks. Every item of a run uses a digit of the
+// stalled collective's extent, so runs that share an item hold prefixes of one
+// list of chunk digits, and the merged run takes the longer. Asserts that
+// every event is an item of at most one run and every count is at most
+// maxChunks.
 //
 // Seeding. The runs of `seed` (on `events`, as an earlier planning left
 // them) are there before the first stall: they claim their items, and a

@@ -230,9 +230,15 @@ struct CarriedDigit {
   }
 };
 
-// The chunk counts a digit of `extent` may be run in: those of 2, 4 and 8
-// that divide it and are at most `maxChunks`, rising. Each is a prefix of the
-// digit's chunk digits, a list of 2s; the last is the largest count.
+// The chunk digits of a digit of `extent`, major first: its prime factors,
+// smallest first (the order the sparse cut uses, so a whole digit and its
+// prime cut offer the same counts), up to the longest prefix whose product is
+// at most `maxChunks`. A run of the digit holds a prefix of this list.
+llvm::SmallVector<unsigned> chunkDigits(uint64_t extent, unsigned maxChunks);
+
+// The chunk counts a digit of `extent` may be run in: the prefix products of
+// its chunk digits, rising. The last is the largest count; each count divides
+// the next. 12 offers 2 and 4 but not 3 or 6, 6 offers 2 and 6, 15 offers 3.
 llvm::SmallVector<unsigned> chunkCounts(uint64_t extent, unsigned maxChunks);
 
 // Whether a run continues from `producer`'s digit into `consumer`'s, where
