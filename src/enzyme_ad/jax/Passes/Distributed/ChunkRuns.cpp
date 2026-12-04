@@ -296,6 +296,15 @@ CommEvent chunkOf(const CommEvent &comm, unsigned count) {
   return chunk;
 }
 
+// The links a communication step moves bytes on, one per axis it uses.
+SmallVector<unsigned> linksOf(const Machine &machine, const CommEvent &comm) {
+  SmallVector<unsigned> links;
+  for (auto [axis, volume] : llvm::enumerate(comm.volume))
+    if (volume != 0)
+      links.push_back(machine.axisLink[axis]);
+  return links;
+}
+
 // The chunks of a producer of `producerCount` chunks that chunk `chunk` of a
 // reader of `readerCount` chunks reads: the finer chunks covering it, or the
 // coarser chunk containing it. The counts are prefix products of one list of
@@ -341,6 +350,17 @@ struct Placed {
   std::optional<Ref> supplier, issueAfter;
   // The bytes a split or join copies: its whole tile when charged, else 0.
   double bytes = 0;
+};
+
+// A collective outside a window's run that uses one of the run's links, with
+// what releases it as the window times it.
+struct OutsideCollective {
+  unsigned event;
+  // Its Original, when the window places it; else whether it lies past the
+  // window rather than before it.
+  std::optional<unsigned> placedAt;
+  bool pastWindow = false;
+  std::optional<Ref> supplier, issueAfter;
 };
 
 // Lays out events with runs expanded, as `expand` emits them (see the
@@ -405,6 +425,32 @@ public:
   SmallVector<SmallVector<std::optional<unsigned>>> chunks;
   SmallVector<std::optional<unsigned>> runOf;
 
+  // The collective `event` outside the run, with its releasers: a placed
+  // Original's own; else its supplier's placed join or Original, and its
+  // issue point as lastRef gives it. A releaser the window doesn't place is
+  // read at its frozen finish.
+  OutsideCollective outside(unsigned event) const {
+    OutsideCollective collective{event};
+    if (originalOf[event]) {
+      const Placed &entry = placed[*originalOf[event]];
+      collective.placedAt = originalOf[event];
+      collective.supplier = entry.supplier;
+      collective.issueAfter = entry.issueAfter;
+      return collective;
+    }
+    const auto &comm = std::get<CommEvent>(events.events[event].body);
+    if (comm.supplier) {
+      std::optional<unsigned> whole = joinOf[*comm.supplier]
+                                          ? joinOf[*comm.supplier]
+                                          : originalOf[*comm.supplier];
+      collective.supplier =
+          whole ? Ref{true, *whole} : Ref{false, *comm.supplier};
+    }
+    if (comm.issueAfter)
+      collective.issueAfter = lastRef(*comm.issueAfter);
+    return collective;
+  }
+
 private:
   bool inRun(unsigned event, unsigned run) const { return runOf[event] == run; }
 
@@ -435,7 +481,7 @@ private:
 
   // `kernel` as an issue point: its placed Original, or the last of its
   // chunks when it is an item of a run, emitted before what it releases.
-  Ref lastRef(unsigned kernel) {
+  Ref lastRef(unsigned kernel) const {
     if (originalOf[kernel])
       return {true, *originalOf[kernel]};
     if (runOf[kernel] && chunks[kernel].back())
@@ -718,15 +764,25 @@ private:
 // The local score's timing.
 //===----------------------------------------------------------------------===//
 
-// The run's chunk transfers under the in-flight rule: per link at most its
-// count in flight, admitted in release order, each waiting out its latency
-// and then moving in admission order.
+// Where a transfer stands in the window's layout, which breaks ties between
+// transfers released at the same time: before the window, at a placed
+// entry's index, or past the window, each then by index.
+enum class Tier { Ahead, Placed, Past };
+using LayoutOrder = std::pair<Tier, unsigned>;
+
+// The run's chunk transfers, and the collectives outside the run on their
+// links, under the in-flight rule: per link at most its count in flight,
+// admitted in release order (ties in layout order), each waiting out its
+// latency and then moving in admission order.
 //
-// A transfer depends only on those released before it. Callers add a transfer
-// when the device reaches its release (by the device or by another transfer),
-// so it is released no earlier than any time read before it was added. They
-// add transfers released at 0 first. Hence what has been read of the schedule
-// stays final.
+// A transfer depends only on those released before it, or at the same time
+// and earlier in layout order. Callers add a transfer once what releases it
+// is timed: the device's entries in turn, and the frozen-timed entries
+// (outside collectives, and those the window places off the run's links) as
+// soon as their releasers are, so a transfer is released no earlier than any
+// time read before it was added. Transfers released at 0 or at frozen times
+// alone are added first. Hence what has been read of the schedule stays
+// final.
 class ChunkStreams {
 public:
   explicit ChunkStreams(const Machine &machine) : machine(machine) {}
@@ -734,21 +790,32 @@ public:
   // A chunk of `comm`, released at `release`, or when transfer `after`
   // finishes. Returns its index.
   unsigned add(const CommEvent &comm, std::optional<double> release,
-               std::optional<unsigned> after) {
-    Transfer transfer;
-    transfer.latency = comm.latency;
-    double largest = 0;
-    for (auto [axis, volume] : llvm::enumerate(comm.volume)) {
-      if (volume == 0)
-        continue;
-      transfer.links.push_back(machine.axisLink[axis]);
-      largest = std::max(largest, volume);
-    }
-    Event event{0, std::nullopt, comm};
-    transfer.seconds = aloneSeconds(machine, event) - comm.latency;
-    transfer.rate = transfer.seconds > 0 ? largest / transfer.seconds : 0;
-    transfer.release = release;
-    transfer.after = after;
+               std::optional<unsigned> after, LayoutOrder order) {
+    transfers.push_back(makeTransfer(comm, release, after, order));
+    scheduled = false;
+    return transfers.size() - 1;
+  }
+
+  // A collective outside the run, whole, as it ran in the frozen times.
+  struct Frozen {
+    double admission, finish;
+  };
+
+  // The collective `comm` outside the run, whole, released at `release` or
+  // when the outside transfer `after` finishes; `shift` is how far its
+  // releasers finished past their frozen finishes. It is admitted no earlier
+  // than its frozen admission, and finishes no earlier than its frozen finish
+  // plus its releasers' shift (`after`'s included): the streams lack what
+  // slowed it elsewhere (its other links, memory), so an earlier finish here
+  // would be invented. Returns its index.
+  unsigned addOutside(const CommEvent &comm, std::optional<double> release,
+                      std::optional<unsigned> after, LayoutOrder order,
+                      Frozen frozen, double shift) {
+    assert((!after || transfers[*after].frozen) &&
+           "an outside collective follows only outside collectives");
+    Transfer transfer = makeTransfer(comm, release, after, order);
+    transfer.frozen = frozen;
+    transfer.shift = shift;
     transfers.push_back(transfer);
     scheduled = false;
     return transfers.size() - 1;
@@ -759,14 +826,17 @@ public:
     return transfers[index].finish;
   }
 
-  // Bytes the transfers move between `from` and `to`, on the largest volume
-  // of each: what they draw from memory, over eventMemoryFactor.
+  // Bytes the run's chunk transfers move between `from` and `to`, on the
+  // largest volume of each: what they draw from memory, over
+  // eventMemoryFactor.
   double bytesMoved(double from, double to) {
     schedule();
     double bytes = 0;
     for (const Transfer &transfer : transfers) {
-      double overlap = std::min(to, transfer.finish) -
-                       std::max(from, transfer.finish - transfer.seconds);
+      if (transfer.frozen)
+        continue;
+      double overlap = std::min(to, transfer.moved) -
+                       std::max(from, transfer.moved - transfer.seconds);
       if (overlap > 0)
         bytes += overlap * transfer.rate;
     }
@@ -779,8 +849,32 @@ private:
     SmallVector<unsigned> links;
     std::optional<double> release;
     std::optional<unsigned> after;
-    double finish = 0;
+    LayoutOrder order;
+    // An outside collective's frozen times, and its releasers' shift.
+    std::optional<Frozen> frozen;
+    double shift = 0;
+    // When it stops moving, and when it finishes: later for an outside
+    // collective held to its frozen finish.
+    double moved = 0, finish = 0;
   };
+
+  Transfer makeTransfer(const CommEvent &comm, std::optional<double> release,
+                        std::optional<unsigned> after,
+                        LayoutOrder order) const {
+    Transfer transfer;
+    transfer.latency = comm.latency;
+    transfer.links = linksOf(machine, comm);
+    double largest = 0;
+    for (double volume : comm.volume)
+      largest = std::max(largest, volume);
+    Event event{0, std::nullopt, comm};
+    transfer.seconds = aloneSeconds(machine, event) - comm.latency;
+    transfer.rate = transfer.seconds > 0 ? largest / transfer.seconds : 0;
+    transfer.release = release;
+    transfer.after = after;
+    transfer.order = order;
+    return transfer;
+  }
 
   std::optional<unsigned> limit(unsigned link) const {
     for (auto [axis, channel] : llvm::enumerate(machine.axisLink))
@@ -806,7 +900,11 @@ private:
         std::optional<double> release = transfer.release;
         if (transfer.after && done[*transfer.after])
           release = transfers[*transfer.after].finish;
-        if (release && *release < nextRelease) {
+        if (release && transfer.frozen)
+          release = std::max(*release, transfer.frozen->admission);
+        if (release && (*release < nextRelease ||
+                        (next && *release == nextRelease &&
+                         transfer.order < transfers[*next].order))) {
           next = index;
           nextRelease = *release;
         }
@@ -837,12 +935,24 @@ private:
       if (transfer.seconds > 0)
         for (unsigned link : transfer.links)
           moving = std::max(moving, busyUntil.lookup(link));
-      transfer.finish = moving + transfer.seconds;
+      transfer.moved = moving + transfer.seconds;
+      transfer.finish = transfer.moved;
+      if (transfer.frozen) {
+        double shift = transfer.shift;
+        if (transfer.after) {
+          const Transfer &releaser = transfers[*transfer.after];
+          shift = std::max(shift, releaser.finish - releaser.frozen->finish);
+        }
+        transfer.finish =
+            std::max(transfer.finish, transfer.frozen->finish + shift);
+      }
+      // A collective held to its frozen finish keeps its place until then,
+      // but the link moves the next transfer once its own bytes are moved.
       for (unsigned link : transfer.links) {
         lastAdmitted[link] = admitted;
         finishes[link].push_back(transfer.finish);
         if (transfer.seconds > 0)
-          busyUntil[link] = transfer.finish;
+          busyUntil[link] = transfer.moved;
       }
       done[*next] = true;
     }
@@ -855,21 +965,26 @@ private:
 };
 
 // Times a layout of a window against frozen times: entries on the device one
-// after another, the run's chunk transfers in ChunkStreams, and what the
-// window doesn't time at its frozen finish (see planRuns).
+// after another, the run's chunk transfers and the `outside` collectives on
+// their links in ChunkStreams, and what the window doesn't time at its frozen
+// finish (see planRuns).
 class LocalTiming {
 public:
   using ChunkSeconds = function_ref<double(unsigned event, unsigned count)>;
 
   LocalTiming(const EventList &events, ArrayRef<Placed> placed,
-              const FrozenTimes &times, const Machine &machine,
-              ChunkPrices &prices, ChunkSeconds chunkSeconds, double deviceFree)
+              ArrayRef<OutsideCollective> outside, const FrozenTimes &times,
+              const Machine &machine, ChunkPrices &prices,
+              ChunkSeconds chunkSeconds, double deviceFree)
       : events(events), placed(placed), times(times), machine(machine),
         prices(prices), chunkSeconds(chunkSeconds), streams(machine),
         deviceFree(deviceFree) {
     start.assign(placed.size(), 0);
     finish.assign(placed.size(), 0);
     transferOf.assign(placed.size(), std::nullopt);
+    timed.assign(placed.size(), false);
+    for (const OutsideCollective &collective : outside)
+      outsideTransfer[collective.event] = std::nullopt;
     // Chunks of a program input's collective don't wait on the device.
     for (auto [index, entry] : llvm::enumerate(placed))
       if (entry.communication && entry.kind == Placed::Kind::Chunk &&
@@ -877,17 +992,31 @@ public:
         transferOf[index] = streams.add(
             chunkOf(std::get<CommEvent>(events.events[entry.event].body),
                     entry.count),
-            0, std::nullopt);
-    for (unsigned index = 0; index < placed.size(); ++index)
-      time(index);
+            0, std::nullopt, {Tier::Placed, index});
+    SmallVector<OutsideCollective> pending(outside);
+    SmallVector<unsigned> offLink;
+    for (auto [index, entry] : llvm::enumerate(placed))
+      if (entry.kind == Placed::Kind::Original && entry.communication &&
+          !outsideTransfer.count(entry.event))
+        offLink.push_back(index);
+    timeReleased(pending, offLink);
+    for (unsigned index = 0; index < placed.size(); ++index) {
+      if (!timed[index])
+        time(index);
+      timeReleased(pending, offLink);
+    }
+    assert(pending.empty() && "every outside collective's releasers are timed");
   }
 
   double ready(Ref ref) {
-    if (!ref.placed)
-      return times.finish[ref.index];
-    if (transferOf[ref.index])
-      return streams.finish(*transferOf[ref.index]);
-    return finish[ref.index];
+    if (std::optional<unsigned> transfer = transferFor(ref))
+      return streams.finish(*transfer);
+    return ref.placed ? finish[ref.index] : times.finish[ref.index];
+  }
+
+  // The finish of the outside collective `event` in the streams.
+  double outsideFinish(unsigned event) {
+    return streams.finish(*outsideTransfer.lookup(event));
   }
 
   SmallVector<double> start, finish;
@@ -903,6 +1032,7 @@ private:
 
   void time(unsigned index) {
     const Placed &entry = placed[index];
+    timed[index] = true;
     if (entry.communication) {
       timeCommunication(index);
       return;
@@ -952,20 +1082,116 @@ private:
     return seconds;
   }
 
+  // The event `ref` stands for: a placed entry's, or the unplaced event.
+  unsigned eventOf(Ref ref) const {
+    return ref.placed ? placed[ref.index].event : ref.index;
+  }
+
+  // The transfer timing `ref`: a placed chunk's, or an outside collective's.
+  std::optional<unsigned> transferFor(Ref ref) const {
+    if (ref.placed)
+      return transferOf[ref.index];
+    return outsideTransfer.lookup(ref.index);
+  }
+
+  // Whether `ref` is an outside collective in the streams.
+  bool isOutside(Ref ref) const {
+    return (!ref.placed || placed[ref.index].kind == Placed::Kind::Original) &&
+           outsideTransfer.count(eventOf(ref));
+  }
+
+  // How far the releasers delay what they release beyond their frozen
+  // finishes, at least 0.
+  double shiftOf(std::initializer_list<std::optional<Ref>> releasers) {
+    double shift = 0;
+    for (const std::optional<Ref> &releaser : releasers)
+      if (releaser)
+        shift = std::max(shift,
+                         ready(*releaser) - times.finish[eventOf(*releaser)]);
+    return shift;
+  }
+
+  // Times what is timed against frozen times as soon as its releasers are
+  // known, so each is timed or added when it is released, as ChunkStreams
+  // asks: the `pending` outside collectives, added to the streams, and the
+  // `offLink` placed collectives outside the run, which ready() reads at
+  // their frozen times plus their releasers' shift. A releaser is known once
+  // timed or added; one the window doesn't place is known at once. Event and
+  // placed order take a chain's steps in turn, and a pass repeats while one
+  // releases another.
+  void timeReleased(SmallVectorImpl<OutsideCollective> &pending,
+                    SmallVectorImpl<unsigned> &offLink) {
+    auto known = [&](const std::optional<Ref> &releaser) {
+      if (!releaser)
+        return true;
+      if (isOutside(*releaser))
+        return transferFor(*releaser).has_value();
+      return !releaser->placed || timed[releaser->index];
+    };
+    for (bool progress = true; progress;) {
+      progress = false;
+      llvm::erase_if(offLink, [&](unsigned index) {
+        const Placed &entry = placed[index];
+        if (timed[index] || !known(entry.supplier) || !known(entry.issueAfter))
+          return timed[index];
+        time(index);
+        progress = true;
+        return true;
+      });
+      llvm::erase_if(pending, [&](const OutsideCollective &collective) {
+        if (!known(collective.supplier) || !known(collective.issueAfter))
+          return false;
+        addOutside(collective);
+        progress = true;
+        return true;
+      });
+    }
+  }
+
+  void addOutside(const OutsideCollective &collective) {
+    unsigned event = collective.event;
+    const auto &comm = std::get<CommEvent>(events.events[event].body);
+    std::optional<unsigned> after;
+    if (collective.supplier)
+      after = transferFor(*collective.supplier);
+    std::optional<double> release;
+    double shift = 0;
+    if (after) {
+      assert(!collective.issueAfter &&
+             "only a chain's head, supplied by a kernel, has an issue point");
+    } else {
+      release = 0;
+      for (const std::optional<Ref> &releaser :
+           {collective.supplier, collective.issueAfter})
+        if (releaser)
+          release = std::max(*release, ready(*releaser));
+      shift = shiftOf({collective.supplier, collective.issueAfter});
+    }
+    LayoutOrder order =
+        collective.placedAt
+            ? LayoutOrder{Tier::Placed, *collective.placedAt}
+            : LayoutOrder{collective.pastWindow ? Tier::Past : Tier::Ahead,
+                          event};
+    unsigned transfer =
+        streams.addOutside(comm, release, after, order,
+                           {times.start[event], times.finish[event]}, shift);
+    outsideTransfer[event] = transfer;
+    if (collective.placedAt)
+      transferOf[*collective.placedAt] = transfer;
+  }
+
   void timeCommunication(unsigned index) {
     const Placed &entry = placed[index];
     const auto &comm = std::get<CommEvent>(events.events[entry.event].body);
     if (entry.kind == Placed::Kind::Original) {
-      // Outside the run: its frozen time, delayed as far as a join delays
-      // what it reads, or the run delays its issue point.
-      double shift = 0;
-      for (const std::optional<Ref> &releaser :
-           {entry.supplier, entry.issueAfter}) {
-        if (!releaser || !releaser->placed)
-          continue;
-        unsigned event = placed[releaser->index].event;
-        shift = std::max(shift, ready(*releaser) - times.finish[event]);
+      if (outsideTransfer.count(entry.event)) {
+        assert(transferOf[index] &&
+               "an outside collective is added before the window reaches it");
+        return;
       }
+      // Outside the run and off its links: its frozen time, delayed as far as
+      // a join delays what it reads, or the run delays its issue point.
+      double shift = shiftOf({entry.supplier, entry.issueAfter});
       start[index] = times.start[entry.event] + shift;
       finish[index] = times.finish[entry.event] + shift;
       return;
@@ -978,7 +1204,8 @@ private:
       after = transferOf[entry.supplier->index];
     else
       release = ready(*entry.supplier);
-    transferOf[index] = streams.add(chunkOf(comm, entry.count), release, after);
+    transferOf[index] = streams.add(chunkOf(comm, entry.count), release, after,
+                                    {Tier::Placed, index});
   }
 
   const EventList &events;
@@ -989,6 +1216,10 @@ private:
   ChunkSeconds chunkSeconds;
   ChunkStreams streams;
   SmallVector<std::optional<unsigned>> transferOf;
+  // Per entry, whether it is timed (or added to the streams).
+  SmallVector<bool> timed;
+  // Per outside collective, its transfer once added.
+  llvm::DenseMap<unsigned, std::optional<unsigned>> outsideTransfer;
 };
 
 //===----------------------------------------------------------------------===//
@@ -1329,6 +1560,24 @@ public:
       runs.push_back(run);
       claim(runs.size() - 1);
     }
+    for (auto [index, event] : llvm::enumerate(events.events)) {
+      const auto *comm = std::get_if<CommEvent>(&event.body);
+      if (!comm)
+        continue;
+      SmallVector<unsigned> links = linksOf(machine, *comm);
+      llvm::sort(links);
+      links.erase(std::unique(links.begin(), links.end()), links.end());
+      for (unsigned link : links) {
+        LinkEvents &onLink = byLink[link];
+        onLink.events.push_back(index);
+        onLink.longest =
+            std::max(onLink.longest, times.finish[index] - times.start[index]);
+      }
+    }
+    for (auto &entry : byLink)
+      llvm::stable_sort(entry.second.events, [&](unsigned one, unsigned other) {
+        return times.start[one] < times.start[other];
+      });
   }
   // `walks` reads this planner's `readers`, so a copy would read the
   // original's.
@@ -1594,6 +1843,11 @@ private:
   // Scores `candidate` (see planRuns) at the chord price: its kernel items'
   // chunk prices first, then readers join where that raises `g`.
   void score(RunCandidate &candidate, const Stall &stall) {
+    auto [begin, last] = windowOf(candidate, stall);
+    if (last + 1 - begin > options.windowEvents) {
+      candidate.windowCapped = true;
+      return;
+    }
     unsigned largest =
         allowedChunkCounts(candidate.digit, options.maxChunks).back();
     llvm::DenseMap<unsigned, double> chunkPrice;
@@ -1662,15 +1916,64 @@ private:
            });
   }
 
+  // The first and last list events of the window `candidate`'s `g` times:
+  // from its first item through its last kernel item, or through the stalled
+  // operator for a producer-only run.
+  std::pair<unsigned, unsigned> windowOf(const RunCandidate &candidate,
+                                         const Stall &stall) const {
+    unsigned begin = candidate.collectives.front();
+    for (ArrayRef<unsigned> items :
+         {ArrayRef<unsigned>(candidate.producer),
+          ArrayRef<unsigned>(candidate.consumer),
+          ArrayRef<unsigned>(candidate.readersJoined)})
+      if (!items.empty())
+        begin = std::min(begin, items.front());
+    unsigned last =
+        candidate.consumer.empty() ? stall.op : candidate.consumer.back();
+    return {begin, last};
+  }
+
+  // The collectives outside `run` that use one of its collectives' links and
+  // whose frozen admission-to-finish overlaps [spanStart, spanEnd), in
+  // ascending order.
+  SmallVector<unsigned> outsideCollectives(const ChunkRun &run,
+                                           double spanStart,
+                                           double spanEnd) const {
+    SmallVector<unsigned> links;
+    for (const ChunkRun::Item &item : run.items)
+      if (const auto *comm =
+              std::get_if<CommEvent>(&events.events[item.event].body))
+        links.append(linksOf(machine, *comm));
+    llvm::sort(links);
+    links.erase(std::unique(links.begin(), links.end()), links.end());
+    SmallVector<unsigned> outside;
+    for (unsigned link : links) {
+      const LinkEvents &onLink = byLink.find(link)->second;
+      // Only an event admitted at most `longest` before the span can still
+      // be in flight when it starts.
+      const unsigned *first =
+          llvm::partition_point(onLink.events, [&](unsigned event) {
+            return times.start[event] < spanStart - onLink.longest;
+          });
+      for (const unsigned *event = first;
+           event != onLink.events.end() && times.start[*event] < spanEnd;
+           ++event)
+        if (times.finish[*event] > spanStart && !run.find(*event))
+          outside.push_back(*event);
+    }
+    llvm::sort(outside);
+    outside.erase(std::unique(outside.begin(), outside.end()), outside.end());
+    return outside;
+  }
+
   // `g` and the device overhead of `candidate` with kernel chunks at
   // `chunkSeconds` (see planRuns).
   std::pair<double, double>
   localGain(const RunCandidate &candidate, const Stall &stall,
             LocalTiming::ChunkSeconds chunkSeconds) const {
     ChunkRun run = runOf(candidate);
-    unsigned begin = run.items.front().event;
+    auto [begin, last] = windowOf(candidate, stall);
     bool producerOnly = candidate.consumer.empty();
-    unsigned last = producerOnly ? stall.op : candidate.consumer.back();
     unsigned end = last + 1;
 
     RunLayout layout(events, run, readers);
@@ -1678,7 +1981,20 @@ private:
     double deviceFree = 0;
     if (std::optional<unsigned> before = walks.adjacentKernel(begin, -1))
       deviceFree = times.finish[*before];
-    LocalTiming timing(events, layout.placed, times, machine, prices,
+    // The span starts where the run's first chunk can be released: at 0 for
+    // a program input's collective, else on the device.
+    bool fromStart = llvm::any_of(run.items, [&](const ChunkRun::Item &item) {
+      const auto *comm =
+          std::get_if<CommEvent>(&events.events[item.event].body);
+      return comm && !comm->supplier;
+    });
+    SmallVector<OutsideCollective> outside;
+    for (unsigned event : outsideCollectives(run, fromStart ? 0 : deviceFree,
+                                             times.finish[last])) {
+      outside.push_back(layout.outside(event));
+      outside.back().pastWindow = event >= end;
+    }
+    LocalTiming timing(events, layout.placed, outside, times, machine, prices,
                        chunkSeconds, deviceFree);
 
     double gain;
@@ -1699,25 +2015,37 @@ private:
       overhead += 2 * join.bytes / memoryBandwidth;
     }
 
-    // Collectives outside the run that a join releases later, unless a
-    // kernel the window times reads them.
+    // Collectives outside the run that finish later than they ran, unless a
+    // kernel the window times reads their chain: those a join releases later,
+    // and those the streams delay, by the largest delay of their chain's
+    // steps there. A chain counts once, at the larger of the two, by its head.
+    std::map<unsigned, double> joinDelay, streamDelay;
     for (const ChunkRun::Item &item : run.items) {
       if (!layout.joinOf[item.event] || !isKernel(events.events[item.event]))
         continue;
       double delay = std::max(0.0, timing.finish[*layout.joinOf[item.event]] -
                                        times.finish[item.event]);
-      for (unsigned reader : readers[item.event]) {
-        if (isKernel(events.events[reader]) || run.find(reader))
-          continue;
-        SmallVector<unsigned> chain = chainStartingAt(events, readers, reader);
-        bool timed = llvm::any_of(chain, [&](unsigned step) {
-          return llvm::any_of(readers[step], [&](unsigned use) {
-            return isKernel(events.events[use]) && use >= begin && use < end;
-          });
+      for (unsigned reader : readers[item.event])
+        if (!isKernel(events.events[reader]) && !run.find(reader))
+          joinDelay[reader] = std::max(joinDelay[reader], delay);
+    }
+    for (const OutsideCollective &collective : outside) {
+      double &delay = streamDelay[chainHead(events, collective.event)];
+      delay = std::max(delay, timing.outsideFinish(collective.event) -
+                                  times.finish[collective.event]);
+    }
+    std::map<unsigned, double> chainDelay(joinDelay);
+    for (auto [head, delay] : streamDelay)
+      chainDelay[head] = std::max(chainDelay[head], delay);
+    for (auto [head, delay] : chainDelay) {
+      SmallVector<unsigned> chain = chainStartingAt(events, readers, head);
+      bool timed = llvm::any_of(chain, [&](unsigned step) {
+        return llvm::any_of(readers[step], [&](unsigned use) {
+          return isKernel(events.events[use]) && use >= begin && use < end;
         });
-        if (!timed)
-          gain -= delay;
-      }
+      });
+      if (!timed)
+        gain -= delay;
     }
     return {gain, overhead};
   }
@@ -1832,6 +2160,14 @@ private:
   SmallVector<std::optional<ChunkRun>, 0> runs;
   // Per event, the run it is an item of.
   SmallVector<std::optional<unsigned>> claimed;
+  // Per link, the communication events using it by frozen admission, and the
+  // longest frozen time of one, so that a window finds those in flight
+  // during its span from a range of admissions.
+  struct LinkEvents {
+    SmallVector<unsigned> events;
+    double longest = 0;
+  };
+  llvm::DenseMap<unsigned, LinkEvents> byLink;
 };
 
 } // namespace
@@ -2143,6 +2479,8 @@ describeCandidate(const RunCandidate &candidate,
     os << " refused by memory";
   if (candidate.reachStopped)
     os << " reach";
+  if (candidate.windowCapped)
+    os << " window capped";
   return text;
 }
 

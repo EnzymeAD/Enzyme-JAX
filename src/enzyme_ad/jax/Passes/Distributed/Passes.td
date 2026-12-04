@@ -2891,7 +2891,7 @@ def TestChunkRunsPass
           <event> (<kind>)[ hold edges <n>][ capped]][ co-stall <event>]
       candidate at <op>: <shape>[ fan-in] <digit> k <k> budget <b>
           items [<event> ...][ g <g>][ unpriced]
-          [ refused by memory][ reach]
+          [ refused by memory][ reach][ window capped]
       at <op>: run <r> kept | merged into run <r> | no run
       run <r> <digit>: [<event>:<count>[(<digit>)] ...]
       queries <n>
@@ -2904,6 +2904,8 @@ def TestChunkRunsPass
     of its chain waited for a link, its wait on resources behind the holder:
     the collective the hold walk (lns::findStalls) reaches in at most
     `hold-edges` edges, with its kind as lns::describeHolderKind names it.
+    A candidate whose window spans more than `window-events` list events is
+    not scored: it has no `g` and is marked `window capped`.
     With `expand`, it also expands the runs (lns::expand), times the expanded
     list and reports:
 
@@ -3022,6 +3024,9 @@ def TestChunkRunsPass
            "Also expand the runs, and time and list the expanded events">,
     Option<"holdEdges", "hold-edges", "unsigned", "4",
            "The most hold edges the printed stalls' hold walk takes">,
+    Option<"windowEvents", "window-events", "unsigned", "256",
+           "The most list events a candidate's window may span to be "
+           "scored">,
     Option<"momentsPerActivity", "moments-per-activity", "unsigned", "2000",
            "The rollouts' guard: moments per activity before a rollout "
            "fails">,

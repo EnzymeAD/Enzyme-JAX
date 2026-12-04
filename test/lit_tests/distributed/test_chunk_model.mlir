@@ -358,10 +358,11 @@ module @no_credit_no_model attributes {distributed.test_chunk_runs = "launch 100
 // A judged round whose collapsed times hold two chains each behind the
 // other: e's chunks and h share x one at a time, so e's last chunk waited
 // behind h and h behind an earlier chunk of e. The round's stalls are still
-// found, with no holder named twice.
+// found, with no holder named twice. h, released at 11500, ran after e in
+// the plain list, so the run that interleaves them doesn't delay it.
 // JUDGE-LABEL: chunk runs @judge_collapsed_hold_cycle
-// JUDGE: round 1 time 113260{{$}}
-// JUDGE: judged 113260 runs 1{{$}}
-// JUDGE: judged largest stall 2250{{$}}
-module @judge_collapsed_hold_cycle attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 1; link y 1 in-flight 1; op a seconds 1000; event g uses y:2000 latency 1000 after a; event h uses x:2000 latency 1000 after g; op p seconds 10000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e carries a@1x8; op n seconds 10 after h"} {
+// JUDGE: round 1 time 113410{{$}}
+// JUDGE: judged 113410 runs 1{{$}}
+// JUDGE: judged largest stall 1200{{$}}
+module @judge_collapsed_hold_cycle attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 1; link y 1 in-flight 1; op a seconds 1000; event g uses y:9500 latency 1000 after a; event h uses x:2000 latency 1000 after g; op p seconds 10000 chunk 1400 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e carries a@1x8; op n seconds 10 after h"} {
 }

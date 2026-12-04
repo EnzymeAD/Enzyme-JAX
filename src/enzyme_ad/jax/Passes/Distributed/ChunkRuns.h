@@ -169,6 +169,9 @@ struct ChunkRunOptions {
   unsigned runReach = 8;
   // The most hold edges findStalls walks to a stall's holder. Untuned.
   unsigned holdEdges = 4;
+  // The most list events a candidate's window may span for planning to score
+  // it (planRuns). Untuned.
+  unsigned windowEvents = 256;
   // How splits and joins are priced.
   SplitJoinCharge splitJoin = SplitJoinCharge::Free;
 };
@@ -389,6 +392,9 @@ struct RunCandidate {
   // Whether a split or join would raise the bytes held at its point above
   // the machine's capacity.
   bool refusedByMemory = false;
+  // Whether its window spans more than `windowEvents` list events, so it has
+  // no `g`.
+  bool windowCapped = false;
 
   unsigned itemCount() const;
 };
@@ -463,7 +469,7 @@ struct StallPlan {
 
 // `candidate` as the debug passes print it:
 //   <shape>[ fan-in] <digit> k <k> budget <b> items [<event> ...][ g <g>]
-//       [ unpriced][ refused by memory][ reach]
+//       [ unpriced][ refused by memory][ reach][ window capped]
 // with its items rising, each named by `eventName`, and the digit by
 // `digitName`.
 std::string describeCandidate(
@@ -522,12 +528,25 @@ struct HeldMemory {
 // - each collective's chunks pass the in-flight rule on their links, at most
 //   the link's count in flight, admitted in release order and served in
 //   admission order, each the whole's step at its latency and bytes / k;
-// - inputs outside the run arrive at their frozen finishes, delayed when they
-//   read a join;
+// - the collectives outside the run that use one of those links and
+//   were in flight, by the frozen times, between the earliest release of the
+//   run's chunks (0 with a program input's collective, else the device's free
+//   time before the window's first item) and the frozen finish of its last
+//   kernel pass the same rule, ties in release going in the window's layout
+//   order. Each moves whole, released as the window times its
+//   supplier and issue point (at their frozen finishes where the window
+//   doesn't place them), but never admitted before its frozen admission, nor
+//   finished before its frozen finish plus the delay of what released it: the
+//   streams lack what slowed it elsewhere, so it can only be delayed;
+// - other inputs outside the run arrive at their frozen finishes, delayed
+//   when they read a join;
 // - a charged split or join is device time, two passes of its bytes over
 //   memory; a free one takes none;
-// - a collective outside the run released later by a join, whose reader the
-//   recurrence doesn't time, takes its delay off `g`.
+// - a chain of collectives outside the run that a join releases later, or
+//   whose steps in the streams finish later than they ran, takes the largest
+//   such delay off `g` once when no kernel of the window reads it.
+// A candidate whose window spans more than `windowEvents` list events is not
+// scored (RunCandidate::windowCapped).
 //
 // Choice. The largest `g` of at least L; among those within L of it, the
 // fewest items, then the smallest k, then the fewer items on its longer side,

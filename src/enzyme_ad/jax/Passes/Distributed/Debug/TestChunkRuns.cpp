@@ -84,6 +84,7 @@ struct TestChunkRunsPass
     options.maxChunks = maxChunks;
     options.runReach = runReach;
     options.holdEdges = holdEdges;
+    options.windowEvents = windowEvents;
     options.splitJoin = *charge;
     lns::FrozenTimes times = lns::frozenTimes(*record, events.events.size());
     SmallVector<lns::Stall> stalls = lns::findStalls(
