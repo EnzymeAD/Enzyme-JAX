@@ -1092,6 +1092,10 @@ def LowerCollectivesPass
            "and whole peels is one all_reduce. Off: one collective per step, "
            "except that a run of local slices is one dynamic_slice either "
            "way">,
+    Option<"checkCalls", "check-calls", "bool", "false",
+           "Debug check: decode each merged call's op as the exported-program "
+           "scorer does and remark the steps the search priced for its window "
+           "beside the steps the decoder plans for the op">,
   ];
 }
 

@@ -128,11 +128,13 @@ void buildDistributedSearchPipelineBeforeCollectiveLowering(
 void buildDistributedSearchLoweringPipeline(OpPassManager &pm,
                                             llvm::StringRef dumpKernelModulesTo,
                                             const UnitLoweringOptions &units,
-                                            bool checkOrder, bool oneCall) {
+                                            bool checkOrder, bool oneCall,
+                                            bool checkCalls) {
   buildDistributedSearchPipelineBeforeCollectiveLowering(
       pm, dumpKernelModulesTo, units, checkOrder);
   LowerCollectivesPassOptions lowerOptions;
   lowerOptions.oneCall = oneCall;
+  lowerOptions.checkCalls = checkCalls;
   pm.addPass(createLowerCollectivesPass(lowerOptions));
   // The collectives' result-side glue waits at its consumer, as the rollout
   // times a collective's wait.
@@ -187,6 +189,11 @@ struct DistributedSearchLoweringPipelineOptions
       *this, "one-call",
       llvm::cl::desc("Forwarded to distributed-lower-collectives."),
       llvm::cl::init(true)};
+  Option<bool> checkCalls{
+      *this, "check-calls",
+      llvm::cl::desc(
+          "Debug check: forwarded to distributed-lower-collectives."),
+      llvm::cl::init(false)};
 };
 } // namespace
 
@@ -201,7 +208,7 @@ void registerDistributedSearchLoweringPipeline() {
             pm, options.dumpKernelModulesTo,
             UnitLoweringOptions{options.unitPlans, options.budgetDoublings,
                                 options.segmentPlan, options.checkLoweredUnits},
-            options.checkOrder, options.oneCall);
+            options.checkOrder, options.oneCall, options.checkCalls);
       });
 }
 

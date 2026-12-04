@@ -7,6 +7,8 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/CollectivePrimitiveBuilders.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/HloCollectiveDecoding.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/STLExtras.h"
 
@@ -461,6 +463,38 @@ Value buildPeelGather(OpBuilder &builder, Location loc, Value current,
       invertPermutationVector(view.order));
 }
 
+// Steps with each step's atoms read as the device digits they span, as the
+// decoder reads a group (HloCollectiveDecoding.h): by axis, major first within
+// an axis, and digits of one axis that touch read as one. Two steps over the
+// same devices then describe alike.
+std::vector<PrimitiveStep> asDeviceDigits(ArrayRef<PrimitiveStep> steps) {
+  std::vector<PrimitiveStep> read(steps.begin(), steps.end());
+  for (PrimitiveStep &step : read) {
+    llvm::sort(step.atoms, [](const StepAtom &lhs, const StepAtom &rhs) {
+      return lhs.axis != rhs.axis ? lhs.axis < rhs.axis
+                                  : lhs.stride > rhs.stride;
+    });
+    std::vector<StepAtom> digits;
+    for (const StepAtom &atom : step.atoms) {
+      if (!digits.empty() && digits.back().axis == atom.axis &&
+          atom.stride * atom.extent == digits.back().stride) {
+        digits.back().extent *= atom.extent;
+        digits.back().stride = atom.stride;
+        continue;
+      }
+      digits.push_back(atom);
+    }
+    step.atoms = std::move(digits);
+  }
+  return read;
+}
+
+// The mesh and prices check-calls decodes a merged call's op on.
+struct CallCheck {
+  PhysicalMeshOp mesh;
+  const MeshCostParams &params;
+};
+
 // Replaces `plan`'s distributed.Collective/Await pair with the real
 // StableHLO op chain its decomposition calls for: one op per call of the chain
 // (chainCalls, CollectiveCalls.h; CollectivePrimitiveBuilders.h), each call's
@@ -507,9 +541,15 @@ Value buildPeelGather(OpBuilder &builder, Location loc, Value current,
 // as an all-reduce at the scatter and nothing at the gather. That moves more
 // data than the plan's cost assumes, but is correct. A peel inside a reduce
 // window is neither: the window's all-reduce sums over its atom.
-void lowerCollectivePlan(const CollectivePlan &plan,
-                         ArrayRef<PhysicalCommAxisType> meshAxisTypes,
-                         bool oneCall, OpBuilder &builder) {
+//
+// With `check`, each merged call's op is decoded as the exported-program
+// scorer decodes it, and a remark lists the steps the search priced for the
+// window beside the steps the decoder plans for the op. Fails only when an op
+// does not decode, with the decoder's error.
+LogicalResult lowerCollectivePlan(const CollectivePlan &plan,
+                                  ArrayRef<PhysicalCommAxisType> meshAxisTypes,
+                                  bool oneCall, const CallCheck *check,
+                                  OpBuilder &builder) {
   DistributedCollectiveOp collective = plan.collective;
   DistributedAwait await = plan.await;
   Location loc = collective.getLoc();
@@ -560,6 +600,40 @@ void lowerCollectivePlan(const CollectivePlan &plan,
         builder, loc, tensor,
         withUnitDimension(digitShape(*model, shards), position));
   };
+  bool checkFailed = false;
+  // The remark reads `priced [<steps>] decoded <kind> over <digits> [<steps>]`:
+  // the decoded op's kind and its group's digits, as the decoder lists them
+  // (by axis, major first within an axis), come before its steps.
+  //
+  // Both step lists are read as device digits, since the decoder reads two
+  // touching digits of one axis as one. They are expected to agree, as both
+  // come from plan() and a run of an optimal chain is optimal for its own
+  // collective; an order tie or the planner's cap on grouped candidates can
+  // still make them differ, which the remark shows. After a call fails to
+  // decode, the plan's later calls are not checked, as they would repeat the
+  // error.
+  auto checkCall = [&](Value result, ArrayRef<PrimitiveStep> window) {
+    if (!check || checkFailed || window.size() == 1)
+      return;
+    Operation *op = result.getDefiningOp();
+    FailureOr<DecodedCommunication> decoded =
+        decodeHloCommunication(op, check->mesh, check->params);
+    if (failed(decoded)) {
+      checkFailed = true;
+      return;
+    }
+    std::vector<PrimitiveStep> priced = asDeviceDigits(window);
+    std::vector<PrimitiveStep> replanned = asDeviceDigits(decoded->steps);
+    // Emitting on the op itself would print it, which runs the verifier, so
+    // the remark goes on its location.
+    InFlightDiagnostic remark = emitRemark(op->getLoc());
+    remark << "check-calls: priced [" << describeSteps(&priced) << "] decoded "
+           << decoded->kind << " over";
+    for (const MeshDigit &digit : decoded->digits)
+      remark << " (" << digit.axis << ", " << digit.stride << ", "
+             << digit.extent << ")";
+    remark << " [" << describeSteps(&replanned) << "]";
+  };
   auto applyToModel = [&](const PrimitiveStep &step) {
     std::string applyWhy;
     bool applied = model->apply(step, applyWhy);
@@ -604,6 +678,7 @@ void lowerCollectivePlan(const CollectivePlan &plan,
       current = toDigitShapeWithUnitDimension(current, *destination);
       current = buildAllGatherStep(builder, loc, current, step, *destination,
                                    meshAxisTypes);
+      checkCall(current, window);
       *model = std::move(wholeStep);
       return;
     }
@@ -669,6 +744,7 @@ void lowerCollectivePlan(const CollectivePlan &plan,
       assert(reductionBody && "an AllReduce step implies a reduction group");
       current = buildAllReduceStep(builder, loc, current, step, meshAxisTypes,
                                    *reductionBody);
+      checkCall(current, window);
       break;
     case PrimitiveKind::ReduceScatter: {
       assert(reductionBody && "a ReduceScatter step implies a reduction group");
@@ -692,6 +768,7 @@ void lowerCollectivePlan(const CollectivePlan &plan,
             builder, loc,
             reshapeToDigits(builder, loc, merged.tensor, merged.shape), step,
             merged.dimension, meshAxisTypes, *reductionBody);
+        checkCall(current, window);
         break;
       }
       const StepAtom &atom = step.atoms.front();
@@ -812,6 +889,7 @@ void lowerCollectivePlan(const CollectivePlan &plan,
   await.getValue().replaceAllUsesWith(result);
   await.erase();
   collective.erase();
+  return failure(checkFailed);
 }
 
 struct LowerCollectivesPass
@@ -832,6 +910,7 @@ struct LowerCollectivesPass
       meshAxisTypes.push_back(
           cast<PhysicalCommAxisType>(cast<TypeAttr>(axisAttr).getValue()));
     MeshCostParams params = meshCostParamsFromPhysicalMesh(*physicalMesh);
+    CallCheck check{*physicalMesh, params};
 
     // Collect before mutating: lowering a plan erases its Collective/Await
     // pair, which would invalidate an in-flight walk.
@@ -855,7 +934,12 @@ struct LowerCollectivesPass
         signalPassFailure();
         return;
       }
-      lowerCollectivePlan(*plan, meshAxisTypes, oneCall, builder);
+      if (failed(lowerCollectivePlan(*plan, meshAxisTypes, oneCall,
+                                     checkCalls ? &check : nullptr, builder))) {
+        // The decoder already emitted a diagnostic.
+        signalPassFailure();
+        return;
+      }
     }
   }
 };
