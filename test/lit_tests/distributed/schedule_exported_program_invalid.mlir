@@ -78,3 +78,61 @@ func.func @main(%x: tensor<4096xf32>) -> tensor<4096xf32> {
   %a = stablehlo.composite "test.op" %x {decomposition = @decomposition} : (tensor<4096xf32>) -> tensor<4096xf32>
   return %a : tensor<4096xf32>
 }
+
+// -----
+
+// A case on partition_id whose index the scorer can't evaluate per device is
+// not scheduled.
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e12}
+
+func.func @main(%x: tensor<4096xf32>, %k: tensor<i32>) -> tensor<4096xf32> {
+  %p = stablehlo.partition_id : tensor<ui32>
+  %pi = stablehlo.convert %p : (tensor<ui32>) -> tensor<i32>
+  %i = stablehlo.add %pi, %k : tensor<i32>
+  // expected-error @below {{exported-program scoring can't price stablehlo.case on partition_id: its index can't be evaluated per device from partition_id and constants}}
+  %a = "stablehlo.case"(%i) ({
+    %n = stablehlo.negate %x : tensor<4096xf32>
+    stablehlo.return %n : tensor<4096xf32>
+  }, {
+    stablehlo.return %x : tensor<4096xf32>
+  }) : (tensor<i32>) -> tensor<4096xf32>
+  return %a : tensor<4096xf32>
+}
+
+// -----
+
+// A case on data is not scheduled: its branch is not known statically.
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e12}
+
+func.func @main(%x: tensor<4096xf32>, %k: tensor<i32>) -> tensor<4096xf32> {
+  // expected-error @below {{exported-program scoring can't price stablehlo.case on data}}
+  %a = "stablehlo.case"(%k) ({
+    %n = stablehlo.negate %x : tensor<4096xf32>
+    stablehlo.return %n : tensor<4096xf32>
+  }, {
+    stablehlo.return %x : tensor<4096xf32>
+  }) : (tensor<i32>) -> tensor<4096xf32>
+  return %a : tensor<4096xf32>
+}
+
+// -----
+
+// A case on partition_id is resolved per device, but its result has a
+// non-static shape.
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e12}
+
+func.func @main(%x: tensor<?xf32>) -> tensor<?xf32> {
+  %table = stablehlo.constant dense<[[0], [1]]> : tensor<2x1xi32>
+  %zero = stablehlo.constant dense<0> : tensor<i32>
+  %p = stablehlo.partition_id : tensor<ui32>
+  %pi = stablehlo.convert %p : (tensor<ui32>) -> tensor<i32>
+  %row = stablehlo.dynamic_slice %table, %pi, %zero, sizes = [1, 1] : (tensor<2x1xi32>, tensor<i32>, tensor<i32>) -> tensor<1x1xi32>
+  %i = stablehlo.reshape %row : (tensor<1x1xi32>) -> tensor<i32>
+  // expected-error @below {{exported-program scoring can't price non-static shapes}}
+  %a = "stablehlo.case"(%i) ({
+    stablehlo.return %x : tensor<?xf32>
+  }, {
+    stablehlo.return %x : tensor<?xf32>
+  }) : (tensor<i32>) -> tensor<?xf32>
+  return %a : tensor<?xf32>
+}

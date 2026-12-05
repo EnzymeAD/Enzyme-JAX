@@ -7,6 +7,11 @@
 // header named there: ExportedRegions.h (prepare), HloRoundTrip.h (HLO
 // conversion, base order, write-back) and ExportedSchedulerModel.h (cost
 // model and scheduler).
+//
+// A program that branches on partition_id (a merged pipeline program) is
+// scheduled as XLA and a pipeline runtime would run it: each branch of each
+// case is its own entry, scheduled on its own, and the order around the cases
+// is kept.
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
@@ -18,8 +23,14 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Pass/Pass.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "stablehlo/dialect/StablehloOps.h"
+#include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
@@ -38,12 +49,13 @@ constexpr llvm::StringLiteral kSchema = "enzymexla.exported-schedule/1";
 
 enum class ScheduleMode { Identity, Sync, LatencyHiding };
 
-// The wall seconds each named step took, as a JSON object keyed by step.
+// The wall seconds each named step took, as a JSON object keyed by step. A
+// step taken more than once (once per scheduled branch) sums its laps.
 class StepClock {
 public:
   void lap(llvm::StringRef step) {
     double now = llvm::TimeRecord::getCurrentTime(true).getWallTime();
-    steps.push_back({step.str(), now - last});
+    steps[step] += now - last;
     last = now;
   }
   llvm::json::Object json() const {
@@ -55,8 +67,83 @@ public:
 
 private:
   double last = llvm::TimeRecord::getCurrentTime(true).getWallTime();
-  std::vector<std::pair<std::string, double>> steps;
+  llvm::StringMap<double> steps;
 };
+
+// A branch of a case as an entry function of its own, as a pipeline runtime
+// compiles each stage. The values the branch reads from outside become
+// parameters, except program leaves (constants and partition_id), which are
+// cloned in, so that they stay constants as in the stage's executable.
+struct BranchEntry {
+  func::FuncOp function;
+  // Maps the function's parameters and cloned leaves to the outside values
+  // they stand for.
+  IRMapping outside;
+  llvm::SmallPtrSet<Operation *, 4> clonedLeaves;
+};
+
+// Clones `branch` into a new private function of `module`.
+BranchEntry extractBranch(Region &branch, ModuleOp module) {
+  SetVector<Value> captured;
+  getUsedValuesDefinedAbove(branch, captured);
+  SmallVector<Value> parameters, leaves;
+  for (Value value : captured) {
+    Operation *producer = value.getDefiningOp();
+    (producer && isProgramLeaf(producer) ? leaves : parameters)
+        .push_back(value);
+  }
+  Operation *terminator = branch.front().getTerminator();
+  OpBuilder builder(module.getContext());
+  auto function = func::FuncOp::create(
+      builder, branch.getParentOp()->getLoc(), "branch",
+      builder.getFunctionType(ValueRange(parameters).getTypes(),
+                              terminator->getOperandTypes()));
+  function.setPrivate();
+  SymbolTable(module).insert(function);
+
+  BranchEntry entry{function, {}};
+  IRMapping inside;
+  builder.setInsertionPointToStart(function.addEntryBlock());
+  for (auto [value, parameter] :
+       llvm::zip_equal(parameters, function.getArguments())) {
+    inside.map(value, parameter);
+    entry.outside.map(parameter, value);
+  }
+  for (Value value : leaves) {
+    Operation *leaf = builder.clone(*value.getDefiningOp());
+    entry.clonedLeaves.insert(leaf);
+    Value clone = leaf->getResult(cast<OpResult>(value).getResultNumber());
+    inside.map(value, clone);
+    entry.outside.map(clone, value);
+  }
+  for (Operation &op : branch.front().without_terminator())
+    builder.clone(op, inside);
+  func::ReturnOp::create(
+      builder, terminator->getLoc(),
+      llvm::map_to_vector(terminator->getOperands(),
+                          [&](Value value) { return inside.lookup(value); }));
+  return entry;
+}
+
+// Replaces the ops of `branch` with those of `entry`, the branch extracted by
+// extractBranch and since reordered, and erases the function.
+void restoreBranch(Region &branch, BranchEntry &entry) {
+  Block &block = branch.front();
+  block.clear();
+  OpBuilder builder = OpBuilder::atBlockEnd(&block);
+  Block &body = entry.function.getBody().front();
+  for (Operation &op : body.without_terminator())
+    // A cloned leaf stands for the outside value it was cloned from.
+    if (!entry.clonedLeaves.contains(&op))
+      builder.clone(op, entry.outside);
+  auto ret = cast<func::ReturnOp>(body.getTerminator());
+  stablehlo::ReturnOp::create(
+      builder, ret.getLoc(),
+      llvm::map_to_vector(ret.getOperands(), [&](Value value) {
+        return entry.outside.lookup(value);
+      }));
+  entry.function.erase();
+}
 
 // The number of collectives `scheduled` issues after a different number of
 // other ops than `base` does, each op placed as writeBackOrder places it.
@@ -149,6 +236,7 @@ struct ScheduleExportedProgramPass
     FailureOr<CostSetup> setup = resolveCostSetup(module);
     if (failed(setup))
       return signalPassFailure(); // Diagnostic already emitted.
+    unsigned devices = getDenseDeviceCount(getPhysicalAxes(setup->mesh));
     FailureOr<func::FuncOp> found = findScoringEntry(module, entry);
     if (failed(found))
       return signalPassFailure();
@@ -157,52 +245,128 @@ struct ScheduleExportedProgramPass
     OpPassManager preparation(ModuleOp::getOperationName());
     addScoringPreparationPasses(preparation);
     if (failed(runPipeline(preparation, module)) ||
-        failed(diagnoseUnpriceable(prepared, /*devices=*/std::nullopt)) ||
+        failed(diagnoseUnpriceable(prepared, devices)) ||
         failed(diagnoseUnschedulable(prepared)))
       return signalPassFailure();
-    SmallVector<Operation *> ops = taggedOps(prepared);
-    llvm::json::Object reportJson{{"schema", kSchema}, {"schedule", schedule}};
-    // writeBackOrder needs at least one op; an empty entry has nothing to
-    // order.
-    if (ops.empty()) {
-      if (failed(writeReport(std::move(reportJson), report, module)))
-        signalPassFailure();
-      return;
-    }
     clock.lap("prepare");
-
-    unsigned devices = getDenseDeviceCount(getPhysicalAxes(setup->mesh));
-    FailureOr<std::unique_ptr<xla::HloModule>> hlo =
-        convertToAsyncHlo(prepared, devices);
-    if (failed(hlo))
+    FailureOr<llvm::json::Object> scheduled =
+        scheduleBody(module, prepared, *mode, *setup, devices, clock);
+    if (failed(scheduled))
       return signalPassFailure();
-    std::vector<xla::HloInstruction *> base = baseSequence(
-        **hlo, *mode == ScheduleMode::Sync ? DonePlacement::AfterStart
-                                           : DonePlacement::BeforeFirstReader);
-    // Setting the base as the module's schedule checks that it is one.
-    setSchedule(**hlo, base);
-    clock.lap("convert");
-
-    std::vector<xla::HloInstruction *> sequence = base;
-    if (*mode == ScheduleMode::LatencyHiding) {
-      FailureOr<std::vector<xla::HloInstruction *>> scheduled =
-          scheduleEntry(prepared, ops, *setup, **hlo, base, reportJson, clock);
-      if (failed(scheduled))
-        return signalPassFailure();
-      sequence = std::move(*scheduled);
-      reportJson["moved_collectives"] =
-          (int64_t)movedCollectives(ops, base, sequence);
-    }
-
-    unsigned barriers = writeBackOrder(ops, sequence);
-    clock.lap("write_back");
-    reportJson["barriers"] = (int64_t)barriers;
+    llvm::json::Object reportJson = std::move(*scheduled);
+    reportJson["schema"] = kSchema;
+    reportJson["schedule"] = schedule;
     reportJson["seconds"] = clock.json();
     if (failed(writeReport(std::move(reportJson), report, module)))
       signalPassFailure();
   }
 
 private:
+  // Schedules `entry`, a function of `module`, by `mode` and returns its
+  // report. An entry whose body has cases is scheduled branch by branch
+  // (scheduleBranches), else as a whole (scheduleFunction).
+  FailureOr<llvm::json::Object>
+  scheduleBody(ModuleOp module, func::FuncOp entry, ScheduleMode mode,
+               const CostSetup &setup, unsigned devices, StepClock &clock) {
+    SmallVector<stablehlo::CaseOp> cases =
+        llvm::to_vector(entry.getBody().front().getOps<stablehlo::CaseOp>());
+    if (cases.empty())
+      return scheduleFunction(entry, mode, setup, devices, clock);
+    return scheduleBranches(module, entry, cases, mode, setup, devices, clock);
+  }
+
+  // Schedules each branch of `cases`, the cases of `entry`'s body, as an
+  // entry of its own, as a pipeline runtime runs each stage's executable and
+  // XLA schedules each branch computation of a conditional on its own.
+  // diagnoseUnpriceable has checked that every case branches on partition_id,
+  // so the device classes the scorer splits take each branch's order as
+  // scheduled here.
+  //
+  // The ops around the cases keep their program order under every schedule:
+  // the scorer reads each collective there as waited for at its first
+  // reader. Under schedule=sync the body is then written back with each case
+  // as one op, so that those collectives are also waited for where issued.
+  //
+  // The report lists each branch's own report under "branches", with the
+  // barriers and moved collectives summed over them.
+  FailureOr<llvm::json::Object>
+  scheduleBranches(ModuleOp module, func::FuncOp entry,
+                   ArrayRef<stablehlo::CaseOp> cases, ScheduleMode mode,
+                   const CostSetup &setup, unsigned devices, StepClock &clock) {
+    llvm::json::Array branches;
+    int64_t barriers = 0, moved = 0;
+    for (size_t caseIndex = 0; caseIndex < cases.size(); ++caseIndex) {
+      stablehlo::CaseOp caseOp = cases[caseIndex];
+      for (auto [branchIndex, branch] : llvm::enumerate(caseOp.getBranches())) {
+        BranchEntry branchEntry = extractBranch(branch, module);
+        clock.lap("branch_copies");
+        FailureOr<llvm::json::Object> branchReport = scheduleBody(
+            module, branchEntry.function, mode, setup, devices, clock);
+        restoreBranch(branch, branchEntry);
+        clock.lap("branch_copies");
+        if (failed(branchReport))
+          return failure();
+        barriers += *branchReport->getInteger("barriers");
+        moved += branchReport->getInteger("moved_collectives").value_or(0);
+        branchReport->insert({"case", int64_t(caseIndex)});
+        branchReport->insert({"branch", int64_t(branchIndex)});
+        branches.push_back(std::move(*branchReport));
+      }
+    }
+    if (mode == ScheduleMode::Sync) {
+      FailureOr<llvm::json::Object> around =
+          scheduleFunction(entry, mode, setup, devices, clock);
+      if (failed(around))
+        return failure();
+      barriers += *around->getInteger("barriers");
+    }
+    llvm::json::Object reportJson{{"branches", std::move(branches)},
+                                  {"barriers", barriers}};
+    if (mode == ScheduleMode::LatencyHiding)
+      reportJson["moved_collectives"] = moved;
+    return reportJson;
+  }
+
+  // Schedules `entry` as a whole, steps 2 to 5 of the pass's description, and
+  // returns its report. Each case in `entry` is ordered as one op; only
+  // scheduleBranches's schedule=sync call reaches an entry that has cases.
+  FailureOr<llvm::json::Object>
+  scheduleFunction(func::FuncOp entry, ScheduleMode mode,
+                   const CostSetup &setup, unsigned devices, StepClock &clock) {
+    SmallVector<Operation *> ops = taggedOps(entry);
+    llvm::json::Object reportJson{{"barriers", 0}};
+    // writeBackOrder needs at least one op; an empty entry has nothing to
+    // order.
+    if (ops.empty())
+      return reportJson;
+
+    FailureOr<std::unique_ptr<xla::HloModule>> hlo =
+        convertToAsyncHlo(entry, devices);
+    if (failed(hlo))
+      return failure();
+    std::vector<xla::HloInstruction *> base = baseSequence(
+        **hlo, mode == ScheduleMode::Sync ? DonePlacement::AfterStart
+                                          : DonePlacement::BeforeFirstReader);
+    // Setting the base as the module's schedule checks that it is one.
+    setSchedule(**hlo, base);
+    clock.lap("convert");
+
+    std::vector<xla::HloInstruction *> sequence = base;
+    if (mode == ScheduleMode::LatencyHiding) {
+      FailureOr<std::vector<xla::HloInstruction *>> scheduled =
+          scheduleEntry(entry, ops, setup, **hlo, base, reportJson, clock);
+      if (failed(scheduled))
+        return failure();
+      sequence = std::move(*scheduled);
+      reportJson["moved_collectives"] =
+          (int64_t)movedCollectives(ops, base, sequence);
+    }
+
+    reportJson["barriers"] = (int64_t)writeBackOrder(ops, sequence);
+    clock.lap("write_back");
+    return reportJson;
+  }
+
   // Schedules `entry` from `base` under the scorer's cost model, with the
   // mesh's per-axis overlap limits and device memory capacity, and returns the
   // entry computation's sequence. Round 0 prices compute op by op; each

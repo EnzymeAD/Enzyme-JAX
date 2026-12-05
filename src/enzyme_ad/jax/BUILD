@@ -1322,6 +1322,7 @@ cc_library(
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:TransformUtils",
         "@stablehlo//:stablehlo_ops",
         "@xla//xla:shape_util",
         "@xla//xla:xla_proto_cc",

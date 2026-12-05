@@ -423,14 +423,17 @@ LogicalResult diagnoseUnpriceable(func::FuncOp entry,
     };
     if (isa<stablehlo::WhileOp>(op))
       return fail("stablehlo.while: its body would be priced per iteration");
+    // A resolved case is priced per device class; its results still get the
+    // shape check below, as a branch may return an outside value unchecked.
+    bool resolvedCase = false;
     if (auto caseOp = dyn_cast<stablehlo::CaseOp>(op);
         caseOp && devices && dependsOnPartitionId(caseOp.getIndex())) {
-      if (isResolvedPerDevice(caseOp, *devices))
-        return;
-      return fail("stablehlo.case on partition_id: its index can't be "
-                  "evaluated per device from partition_id and constants");
+      if (!isResolvedPerDevice(caseOp, *devices))
+        return fail("stablehlo.case on partition_id: its index can't be "
+                    "evaluated per device from partition_id and constants");
+      resolvedCase = true;
     }
-    if (isa<stablehlo::CaseOp, stablehlo::IfOp>(op)) {
+    if (!resolvedCase && isa<stablehlo::CaseOp, stablehlo::IfOp>(op)) {
       if (dependsOnPartitionId(op->getOperand(0)))
         return fail(op->getName().getStringRef() +
                     " on partition_id: each device class takes its own branch");

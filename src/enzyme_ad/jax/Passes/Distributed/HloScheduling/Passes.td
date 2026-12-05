@@ -39,6 +39,17 @@ def ScheduleExportedProgramPass
          results is placed at the done and every later use reads the
          barrier, so the scorer takes the barrier as the first receive.
 
+    A program that branches on partition_id through stablehlo.case, as a
+    merged pipeline program does, is scheduled as XLA and a pipeline runtime
+    would run it: steps 2 to 5 run on each branch of each case as an entry of its
+    own, whose parameters are the values it reads from outside, and the ops
+    around the cases keep their order (under schedule=sync, steps 2 to 5 then
+    run on them too, each case one op, so that their collectives are waited
+    for where issued). The scorer then prices each device class on the
+    branches it takes (ExportedDeviceClasses.h), in the order scheduled here.
+    A case on partition_id that the scorer can't resolve per device is
+    diagnosed in step 1.
+
     schedule:
       - latency-hiding (default): XLA's LatencyHidingScheduler, with the
         configuration XLA:GPU uses (aggressive scheduling policies), under the
