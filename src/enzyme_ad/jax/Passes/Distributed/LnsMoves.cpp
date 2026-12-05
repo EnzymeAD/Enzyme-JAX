@@ -254,6 +254,10 @@ Draft takeOut(const Plan &plan, llvm::ArrayRef<unsigned> binding,
   for (auto [group, meshDigit] : llvm::enumerate(binding))
     if (removedPerGroup[group] < plan.groups[group].axes.size())
       draft.hints.push_back(meshDigit);
+  for (const ShardedDigit &digit : digits)
+    draft.takenAxes.push_back(digit.axis);
+  llvm::sort(draft.takenAxes);
+  draft.takenAxes.erase(llvm::unique(draft.takenAxes), draft.takenAxes.end());
   return draft;
 }
 
@@ -641,7 +645,7 @@ Draft placeWanted(const DigitProgram &program, const Draft &draft) {
       started[wanted.target] = target;
     plan = add(program, plan, wanted.digit, target);
   }
-  return {std::move(plan), draft.removed, {}, draft.hints};
+  return {std::move(plan), draft.removed, {}, draft.hints, draft.takenAxes};
 }
 
 Plan randomRepair(const DigitProgram &program, const Plan &draft,

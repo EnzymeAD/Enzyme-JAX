@@ -36,7 +36,8 @@
 // MAIN_INFO-DAG: "pressure_relief_steps":{{[0-9]+}}
 // MAIN_INFO-DAG: "pressure_evictions":{{[0-9]+}}
 // MAIN_INFO-DAG: "pressure_fit":{{[0-9]+}}
-// MAIN_INFO-DAG: "pressure_stalls":{{[0-9]+}}
+// MAIN_INFO-DAG: "pressure_improved":{{[0-9]+}}
+// MAIN_INFO-DAG: "pressure_parent_again":{{[0-9]+}}
 // MAIN_INFO-DAG: "moves_over":{{[0-9]+}}
 // MAIN_INFO-DAG: "moves_in_band":{{[0-9]+}}
 // CANDIDATE: "overflow":1048

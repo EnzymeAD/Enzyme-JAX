@@ -100,11 +100,14 @@ struct Draft {
   // estimate assumes it keeps (GainEstimator::linkOf). A group at or beyond
   // `hints.size()`, or with no hint, is priced on the median link.
   llvm::SmallVector<std::optional<unsigned>> hints = {};
+  // The axes the destroy took a digit from, sorted and distinct, which the
+  // pressure repair's first relief may not seat again.
+  llvm::SmallVector<unsigned> takenAxes = {};
 };
 
 // `plan` without `digits` (drop), bound by `binding`: the draft every destroy
 // builds. Its hints are the binding's mesh digits of the groups that keep a
-// member, in order, and it counts `digits` as removed.
+// member, in order. It counts `digits` as removed and their axes as taken.
 Draft takeOut(const Plan &plan, llvm::ArrayRef<unsigned> binding,
               llvm::ArrayRef<ShardedDigit> digits);
 

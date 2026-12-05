@@ -687,33 +687,29 @@ struct DistributedSearchStrategiesPass
                    << counters.infeasible << " infeasible, " << counters.plans
                    << " plans, " << counters.walkKept << " walk trials kept\n";
       if (winner->capacity || memoryCheck)
-        llvm::errs() << "distributed-search-strategies: lns memory: capacity "
-                     << (winner->capacity ? std::to_string(*winner->capacity)
-                                          : std::string("none"))
-                     << ", answer overflow " << scored.record.overflow << " B, "
-                     << counters.memory.overflowingRollouts
-                     << " overflowing rollouts, " << counters.memory.checks
-                     << " checks, screened " << counters.memory.screened
-                     << ", screened again " << counters.memory.screenedAgain
-                     << ", rolled out after screening "
-                     << counters.memory.rolledOutAfterScreening
-                     << ", entry plans " << counters.memory.entryPlans
-                     << ", entry unfit " << counters.memory.entryUnfit
-                     << ", entry draws " << counters.memory.entryDraws
-                     << ", entry relief steps "
-                     << counters.memory.entryRelief.steps
-                     << ", entry evictions "
-                     << counters.memory.entryRelief.evictions
-                     << ", pressure repairs " << counters.memory.pressureRepairs
-                     << ", pressure relief steps "
-                     << counters.memory.pressureRelief.steps
-                     << ", pressure evictions "
-                     << counters.memory.pressureRelief.evictions
-                     << ", pressure fit " << counters.memory.pressureFit
-                     << ", pressure stalls " << counters.memory.pressureStalls
-                     << ", moves over " << counters.memory.movesOver
-                     << ", moves in band " << counters.memory.movesInBand
-                     << "\n";
+        llvm::errs()
+            << "distributed-search-strategies: lns memory: capacity "
+            << (winner->capacity ? std::to_string(*winner->capacity)
+                                 : std::string("none"))
+            << ", answer overflow " << scored.record.overflow << " B, "
+            << counters.memory.overflowingRollouts << " overflowing rollouts, "
+            << counters.memory.checks << " checks, screened "
+            << counters.memory.screened << ", screened again "
+            << counters.memory.screenedAgain << ", rolled out after screening "
+            << counters.memory.rolledOutAfterScreening << ", entry plans "
+            << counters.memory.entryPlans << ", entry unfit "
+            << counters.memory.entryUnfit << ", entry draws "
+            << counters.memory.entryDraws << ", entry relief steps "
+            << counters.memory.entryRelief.steps << ", entry evictions "
+            << counters.memory.entryRelief.evictions << ", pressure repairs "
+            << counters.memory.pressureRepairs << ", pressure relief steps "
+            << counters.memory.pressureRelief.steps << ", pressure evictions "
+            << counters.memory.pressureRelief.evictions << ", pressure fit "
+            << counters.memory.pressureFit << ", pressure improved "
+            << counters.memory.pressureImproved << ", pressure parent again "
+            << counters.memory.pressureParentAgain << ", moves over "
+            << counters.memory.movesOver << ", moves in band "
+            << counters.memory.movesInBand << "\n";
       if (winner->capacity || memoryCheck) {
         llvm::errs() << "distributed-search-strategies: lns start: ";
         if (counters.memory.startDraws == 0)

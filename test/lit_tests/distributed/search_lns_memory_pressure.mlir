@@ -1,5 +1,7 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=300 memory-check=true log-progress=true memory-capacity=1000 memory-entry=off" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=OVER
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=300 memory-check=true log-progress=true memory-capacity=1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=STALL
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=300 memory-check=true log-progress=true memory-capacity=1" %s -o /dev/null 2> %t.backoff.log
+// RUN: FileCheck %s --check-prefix=BACKOFF --input-file=%t.backoff.log
+// RUN: sed -nE 's/.*pressure repairs ([0-9]+),.*moves over ([0-9]+),.*/\1 \2/p' %t.backoff.log | awk '{ ok = ($1 > 0 && $1 < $2) } END { exit !ok }'
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=300 memory-check=true log-progress=true memory-capacity=2048 memory-margin=0.9 pressure-band-share=1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BAND
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=300 memory-check=true log-progress=true memory-capacity=1000 memory-entry=off memory-repair=off" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=OFF
 // RUN: rm -rf %t.below.logs && mkdir -p %t.below.logs
@@ -23,13 +25,13 @@
 // RUN: grep -o "[0-9]* restarts, [0-9]* new bests, [0-9]* accepted" %t.over-off.log > %t.over-off.moves
 // RUN: diff %t.over-dominance.moves %t.over-off.moves
 // RUN: FileCheck %s --check-prefix=EXACT --input-file=%t.over-dominance.log
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=100000 search-moves=3000 search-seed=0 log-progress=true memory-capacity=1 memory-screen=dominance early-stop=off" %s -o %t.stall-dominance.mlir 2> %t.stall-dominance.log
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=100000 search-moves=3000 search-seed=0 log-progress=true memory-capacity=1 memory-screen=off early-stop=off" %s -o %t.stall-off.mlir 2> %t.stall-off.log
-// RUN: diff %t.stall-dominance.mlir %t.stall-off.mlir
-// RUN: grep -o "[0-9]* restarts, [0-9]* new bests, [0-9]* accepted" %t.stall-dominance.log > %t.stall-dominance.moves
-// RUN: grep -o "[0-9]* restarts, [0-9]* new bests, [0-9]* accepted" %t.stall-off.log > %t.stall-off.moves
-// RUN: diff %t.stall-dominance.moves %t.stall-off.moves
-// RUN: FileCheck %s --check-prefix=EXACT --input-file=%t.stall-dominance.log
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=100000 search-moves=3000 search-seed=0 log-progress=true memory-capacity=1 memory-screen=dominance early-stop=off" %s -o %t.backoff-dominance.mlir 2> %t.backoff-dominance.log
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=100000 search-moves=3000 search-seed=0 log-progress=true memory-capacity=1 memory-screen=off early-stop=off" %s -o %t.backoff-off.mlir 2> %t.backoff-off.log
+// RUN: diff %t.backoff-dominance.mlir %t.backoff-off.mlir
+// RUN: grep -o "[0-9]* restarts, [0-9]* new bests, [0-9]* accepted" %t.backoff-dominance.log > %t.backoff-dominance.moves
+// RUN: grep -o "[0-9]* restarts, [0-9]* new bests, [0-9]* accepted" %t.backoff-off.log > %t.backoff-off.moves
+// RUN: diff %t.backoff-dominance.moves %t.backoff-off.moves
+// RUN: FileCheck %s --check-prefix=EXACT --input-file=%t.backoff-dominance.log
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=100000 search-moves=3000 search-seed=0 log-progress=true memory-capacity=2048 memory-margin=0.9 pressure-band-share=1 memory-screen=dominance early-stop=off" %s -o %t.band-dominance.mlir 2> %t.band-dominance.log
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=100000 search-moves=3000 search-seed=0 log-progress=true memory-capacity=2048 memory-margin=0.9 pressure-band-share=1 memory-screen=off early-stop=off" %s -o %t.band-off.mlir 2> %t.band-off.log
 // RUN: diff %t.band-dominance.mlir %t.band-off.mlir
@@ -49,10 +51,12 @@
 // 768 bytes).
 // OVER: lns memory: capacity 1000, {{.*}} pressure repairs {{[1-9][0-9]*}}, pressure relief steps {{[1-9][0-9]*}}, {{.*}} pressure fit {{[1-9][0-9]*}},
 
-// pressure_stall: no plan fits 1 byte, so a pressure child soon overflows no
-// less than its parent and the repair stalls.
-// STALL: warning: distributed-search-strategies: the plan search's answer overflows the device memory capacity by {{[1-9][0-9]*}} bytes
-// STALL: lns memory: capacity 1, {{.*}} pressure stalls {{[1-9][0-9]*}},
+// pressure_backoff: no plan fits 1 byte, so pressure children overflow no
+// less than their parents, and the back-off lowers the share of moves over
+// the capacity that draw the repair: the awk RUN line checks that some moves
+// over draw it and fewer than all.
+// BACKOFF: warning: distributed-search-strategies: the plan search's answer overflows the device memory capacity by {{[1-9][0-9]*}} bytes
+// BACKOFF: lns memory: capacity 1, {{.*}} pressure repairs {{[1-9][0-9]*}},
 
 // pressure_band: every plan fits 2048 bytes, and every plan's peak is above
 // the target of 204 bytes (memory-margin=0.9), so every move is in the band
@@ -61,18 +65,18 @@
 
 // pressure_off: memory-repair=off draws no pressure repair, even over the
 // capacity.
-// OFF: lns memory: capacity 1000, {{.*}} pressure repairs 0, pressure relief steps 0, pressure evictions 0, pressure fit 0, pressure stalls 0, moves over {{[1-9][0-9]*}},
+// OFF: lns memory: capacity 1000, {{.*}} pressure repairs 0, pressure relief steps 0, pressure evictions 0, pressure fit 0, pressure improved 0, pressure parent again 0, moves over {{[1-9][0-9]*}},
 
 // pressure_below: at 4096 bytes every plan, nothing sharded included, is
 // under the target, so the repair is never drawn, and the search draws no
 // random number the off search doesn't: the same module, the same plans
 // evaluated in the same order from the same parents, and the same restarts,
 // new bests and accepts as with memory-repair=off.
-// BELOW: pressure repairs 0, pressure relief steps 0, pressure evictions 0, pressure fit 0, pressure stalls 0, moves over 0, moves in band 0
+// BELOW: pressure repairs 0, pressure relief steps 0, pressure evictions 0, pressure fit 0, pressure improved 0, pressure parent again 0, moves over 0, moves in band 0
 
 // pressure_exact: searches over the capacity (at 1000 bytes without entry
 // plans, whose random restarts often overflow, with memory-margin=0.2 so that
-// the target binds), stalled and in the band, with memory-screen=dominance,
+// the target binds), backed off and in the band, with memory-screen=dominance,
 // make the moves those with memory-screen=off make, at a rollout budget
 // neither reaches: the same module and the same restarts, new bests and
 // accepts. The two spend rollouts at different rates, so this fails if the

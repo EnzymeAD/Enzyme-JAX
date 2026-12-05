@@ -230,6 +230,10 @@ struct Settings {
   // account's peak is above the target) draws the pressure repair. In [0, 1].
   // Untuned.
   double pressureBandShare = 0;
+  // The least chance a move from a plan over the capacity draws the pressure
+  // repair, once the back-off has halved it (SearchCore::pressureAim). In
+  // (0, 1]. Untuned.
+  double pressureFloor = 0.125;
   EarlyStop earlyStop;
 
   // EarlyStop::minStall and idleMoves resolved against patience, in 64 bits
@@ -309,8 +313,9 @@ struct Counters {
   // and the moves made from a feasible current plan over the capacity. Under
   // MemoryRepair::Pressure: the pressure repairs, their relief steps and the
   // digits those evicted, their children whose account fits the capacity, the
-  // stalls, and, with a positive pressureBandShare, the moves made from a
-  // current plan in the band.
+  // children that overflow less than their parent and those that are their
+  // parent again, and, with a positive pressureBandShare, the moves made from
+  // a current plan in the band.
   struct {
     unsigned checks = 0;
     unsigned overflowingRollouts = 0;
@@ -327,7 +332,8 @@ struct Counters {
     unsigned pressureRepairs = 0;
     ReliefCounts pressureRelief;
     unsigned pressureFit = 0;
-    unsigned pressureStalls = 0;
+    unsigned pressureImproved = 0;
+    unsigned pressureParentAgain = 0;
     unsigned movesOver = 0;
     unsigned movesInBand = 0;
   } memory;
@@ -1116,19 +1122,24 @@ private:
                                   const Scored &parent);
   // What the pressure repair aims at on a move from `current`, or none when
   // the move draws among Settings::repairs as without a capacity:
-  //  - over the capacity, the target, unless a stall holds. A stall ends once
-  //    the current plan overflows less than it did at the stall, or the
-  //    search restarts;
+  //  - over the capacity, the target, with chance `pressureShare`: the
+  //    back-off. The share starts at 1 and halves, down to pressureFloor,
+  //    after each pressure child that overflows no less than its parent. It
+  //    returns to 1 once the current plan overflows less than it did at the
+  //    last halving, or the search restarts. A barred repair's children
+  //    differ from one move to the next, so a miss only lowers the chance.
+  //    At a capacity nothing fits, the repair runs on a falling share of
+  //    moves;
   //  - in the band, the capacity, with chance pressureBandShare;
   //  - below the band, from an infeasible plan, or under MemoryRepair::Off,
   //    none.
-  // It draws a random number only in the band with a positive share, so a
-  // search whose plans never exceed the target makes the same random draws as
-  // without a capacity.
+  // It draws a random number only over the capacity with a share below 1, or
+  // in the band with a positive share, so a search whose plans never exceed
+  // the target makes the same random draws as without a capacity.
   std::optional<uint64_t> pressureAim(const Scored &current);
-  // The pressure repair of `draft`, a destroyed plan of `parent`: its wanted
-  // digits placed, relieved toward `aim`, filled by the greedy repair, and
-  // relieved again if the fill broke the aim. Fails as repair does.
+  // lns::pressureRepair of `draft`, a destroyed plan of `parent`, its wanted
+  // digits placed, toward `aim`, filled by the greedy repair on `parent`'s
+  // critical steps. Fails as repair does.
   FailureOr<Plan> pressureRepair(const Draft &draft, const Scored &parent,
                                  uint64_t aim);
   // Whether `kind` can destroy part of `current`. The fix destroy can when
@@ -1183,6 +1194,11 @@ private:
   // plan has had no draw fit, until a draw fits again. Its CPU goes to
   // cpu.memory. Fails, with an error emitted, where relieveDraft does.
   FailureOr<Plan> entryPlan();
+  // The gains that break relief's ties (TiedGains): placementGains of each
+  // tied placement. Fails, with an error emitted, where a tie's estimate meets
+  // a check difference or a pricing fault.
+  FailureOr<llvm::SmallVector<double>>
+  tiedGains(const Draft &draft, llvm::ArrayRef<MemoryPlacement> tied);
   // lns::relieve of `draft` toward `target`, ties by placementGains, counting
   // its steps and evictions in `counts`. Fails, with an error emitted, only
   // where a tie's estimate meets a check difference or a pricing fault.
@@ -1239,9 +1255,11 @@ private:
   std::map<PlanId, Scored> screenedPlans;
   // Whether the last entry plan's draws all missed the capacity.
   bool entryMissed = false;
-  // While a stall holds, the account overflow of the current plan at the
-  // stall: the parent of a pressure child whose account overflowed no less.
-  std::optional<uint64_t> stalledAt;
+  // The back-off (pressureAim): the chance a move over the capacity draws
+  // the pressure repair, and while it is below 1, the account overflow of the
+  // current plan at its last halving.
+  double pressureShare = 1;
+  std::optional<uint64_t> backedOffAt;
   // When run() began, for the candidate logs' scored_at_ms and the trace, and
   // the process CPU seconds then.
   std::chrono::steady_clock::time_point startTime;
@@ -1376,8 +1394,9 @@ struct LnsOptions {
 // the moves from a feasible current plan over the capacity (`moves_over`), the
 // `repair` setting and what it did (`pressure_repairs`,
 // `pressure_relief_steps`, `pressure_evictions`, `pressure_fit`,
-// `pressure_stalls`, `moves_in_band`), with `cpu_seconds.memory`. Each
-// candidate log then has the record's `overflow`, null when infeasible.
+// `pressure_improved`, `pressure_parent_again`, `moves_in_band`), with
+// `cpu_seconds.memory`. Each candidate log then has the record's `overflow`,
+// null when infeasible.
 //
 // Under schedule-winner `lns` adds `winner_schedule`, the answer's schedule:
 // the rollout's and the model's times of its list in that order

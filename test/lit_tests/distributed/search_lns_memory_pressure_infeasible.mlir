@@ -31,7 +31,7 @@
 // new bests and accepts. Some plans are infeasible, and patience=3 restarts
 // often, so that some restarts are.
 // INFEASIBLE_CURRENT: lns: {{.*}} {{[1-9][0-9]*}} restarts, {{.*}} {{[1-9][0-9]*}} infeasible,
-// INFEASIBLE_CURRENT: pressure repairs 0, pressure relief steps 0, pressure evictions 0, pressure fit 0, pressure stalls 0, moves over 0, moves in band 0
+// INFEASIBLE_CURRENT: pressure repairs 0, pressure relief steps 0, pressure evictions 0, pressure fit 0, pressure improved 0, pressure parent again 0, moves over 0, moves in band 0
 
 // band_infeasible_current: the same search with every plan in the band: the
 // target is under 10 bytes, below any plan's peak, and every plan fits 100000

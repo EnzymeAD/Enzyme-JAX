@@ -666,7 +666,12 @@ bool placementBefore(const MemoryPlacement &a, const MemoryPlacement &b) {
 
 FailureOr<Relief> relieve(const MemoryAccount &account,
                           const DigitProgram &program, Draft draft,
-                          uint64_t target, TiedGains gains) {
+                          uint64_t target, TiedGains gains,
+                          llvm::ArrayRef<unsigned> barred) {
+  assert(llvm::is_sorted(barred) && "the bar is sorted");
+  auto isBarred = [&](unsigned axis) {
+    return std::binary_search(barred.begin(), barred.end(), axis);
+  };
   Relief relief{std::move(draft), {}, false};
   Plan &plan = relief.draft.plan;
   while (true) {
@@ -681,10 +686,11 @@ FailureOr<Relief> relieve(const MemoryAccount &account,
     std::map<std::pair<unsigned, uint64_t>, unsigned> sharded = counts(plan);
     llvm::SmallVector<MemoryPlacement> placements;
     for (auto [axis, isHot] : llvm::enumerate(hot))
-      if (isHot)
+      if (isHot && !isBarred(axis))
         placementsOf(program, plan, sharded, {unsigned(axis)}, placements);
     for (auto [first, second] : account.getRelatedPairs())
-      if ((hot[first] || hot[second]) && !program.conflict(first, second))
+      if ((hot[first] || hot[second]) && !program.conflict(first, second) &&
+          !isBarred(first) && !isBarred(second))
         placementsOf(program, plan, sharded, {first, second}, placements);
 
     std::vector<Candidate> relieving;
@@ -735,6 +741,37 @@ FailureOr<Relief> relieve(const MemoryAccount &account,
     relief.steps.push_back({step.placement, now - step.violation});
     plan = std::move(step.plan);
   }
+}
+
+FailureOr<PressureRepair> pressureRepair(const MemoryAccount &account,
+                                         const DigitProgram &program,
+                                         Draft placed, uint64_t aim,
+                                         TiedGains gains, FillRepair fill) {
+  llvm::SmallVector<unsigned> barred = placed.takenAxes;
+  FailureOr<Relief> relieved =
+      relieve(account, program, std::move(placed), aim, gains, barred);
+  if (failed(relieved))
+    return failure();
+  FailureOr<Plan> filled = fill(relieved->draft);
+  if (failed(filled))
+    return failure();
+  PressureRepair repair{std::move(*relieved), std::move(*filled), {}};
+  if (memoryViolation(account.held(repair.filled), aim) == 0)
+    return repair;
+  // The relieved draft's hints still index the filled plan: the fill only adds
+  // groups after its own.
+  const Draft &relievedDraft = repair.barred.draft;
+  Draft refilled{repair.filled,
+                 relievedDraft.removed,
+                 {},
+                 relievedDraft.hints,
+                 relievedDraft.takenAxes};
+  FailureOr<Relief> again =
+      relieve(account, program, std::move(refilled), aim, gains, /*barred=*/{});
+  if (failed(again))
+    return failure();
+  repair.again = std::move(*again);
+  return repair;
 }
 
 namespace {

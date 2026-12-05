@@ -259,11 +259,45 @@ using TiedGains = function_ref<FailureOr<llvm::SmallVector<double>>(
 //   from the account) above 0. Within a 1e-6 share of it, the fewest evicted
 //   digits, then the highest `gains` (called only on a tie that remains), then
 //   the placements' (axes, prime, group) rising.
+// - Bar: no placement seats an axis of `barred` (sorted), in any group. The
+//   pressure repair bars the axes its destroy took digits from, since relief
+//   would otherwise often seat them again and rebuild the parent.
 // A placement never empties a group, so the draft's hints keep indexing its
 // groups, and a new group goes beyond them. Fails only where `gains` does.
 FailureOr<Relief> relieve(const MemoryAccount &account,
                           const DigitProgram &program, Draft draft,
-                          uint64_t target, TiedGains gains);
+                          uint64_t target, TiedGains gains,
+                          llvm::ArrayRef<unsigned> barred);
+
+// What the pressure repair did (pressureRepair): its barred relief, the plan
+// the fill made of it, and the second relief if one ran.
+struct PressureRepair {
+  Relief barred;
+  Plan filled;
+  std::optional<Relief> again;
+
+  const Plan &result() const { return again ? again->draft.plan : filled; }
+};
+
+// The repair that completes a relieved draft for time (the search's greedy
+// repair). Fails, with an error emitted, where the repair does.
+using FillRepair = function_ref<FailureOr<Plan>(const Draft &relieved)>;
+
+// The plan search's pressure repair of the destroyed `placed`, its wanted
+// digits already placed:
+// 1. relief toward `aim` that may not seat the draft's taken axes;
+// 2. `fill` of the relieved draft, for time;
+// 3. relief with no bar, when the filled plan's violation against `aim` is
+//    above 0.
+// Relief is deterministic and reaches the same few plans from most drafts, so
+// without the bar it would mostly seat the taken digits again and return the
+// parent unchanged. Freed of the bar, the fill and the second relief may still
+// seat them where nothing else lowers the violation. Fails where `gains` or
+// `fill` does.
+FailureOr<PressureRepair> pressureRepair(const MemoryAccount &account,
+                                         const DigitProgram &program,
+                                         Draft placed, uint64_t aim,
+                                         TiedGains gains, FillRepair fill);
 
 // memory-check: what differs between `account` under the legal `plan` and the
 // plan's bound parts `parts`, one description per difference, empty when they

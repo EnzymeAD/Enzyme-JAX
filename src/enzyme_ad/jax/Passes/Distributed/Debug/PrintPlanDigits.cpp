@@ -1923,7 +1923,8 @@ struct PrintPlanDigitsPass
       return gains;
     };
     FailureOr<lns::Relief> relief =
-        lns::relieve(account, program, lns::Draft{given, 0}, target, tiedGains);
+        lns::relieve(account, program, lns::Draft{given, 0}, target, tiedGains,
+                     /*barred=*/{});
     if (failed(relief))
       return failure();
     InFlightDiagnostic remark = moduleOp.emitRemark();
@@ -1967,8 +1968,9 @@ struct PrintPlanDigitsPass
   //
   // The aim is the target when `given` overflows the capacity and the capacity
   // otherwise, as the search aims from a parent in either state. The remark
-  // lists the relief steps, the greedy fill's adds, the second relief's steps
-  // if the fill broke the aim, and whether the result meets the aim.
+  // gives the axes `remove` took, which the first relief may not seat; then
+  // the first relief's steps, the greedy fill's adds, the second relief's
+  // steps if the aim is still unmet, and whether the result meets the aim.
   LogicalResult printPressureRepair(EstimateSetup &setup,
                                     const lns::DigitProgram &program,
                                     const lns::ProgramOrder &order,
@@ -1994,46 +1996,43 @@ struct PrintPlanDigitsPass
         emitEstimateFailure("repair", setup);
       return gains;
     };
-    FailureOr<lns::Relief> relieved =
-        lns::relieve(*account, program, setup.draft, aim, tiedGains);
-    if (failed(relieved))
-      return failure();
     lns::RepairTrace trace;
     std::mt19937 unused;
-    FailureOr<lns::Plan> filled =
-        lns::greedyRepair(setup.sources, relieved->draft, setup.criticalSteps,
-                          /*skipBest=*/0, unused, &trace);
-    if (failed(filled))
-      return emitEstimateFailure("repair", setup);
-    std::optional<lns::Relief> again;
-    if (lns::memoryViolation(account->held(*filled), aim) > 0) {
-      lns::Draft refilled = relieved->draft;
-      refilled.plan = *filled;
-      FailureOr<lns::Relief> relief =
-          lns::relieve(*account, program, std::move(refilled), aim, tiedGains);
-      if (failed(relief))
-        return failure();
-      again = std::move(*relief);
-    }
-    const lns::Plan &repaired = again ? again->draft.plan : *filled;
+    FailureOr<lns::PressureRepair> repaired = lns::pressureRepair(
+        *account, program, setup.draft, aim, tiedGains,
+        [&](const lns::Draft &relieved) -> FailureOr<lns::Plan> {
+          FailureOr<lns::Plan> filled =
+              lns::greedyRepair(setup.sources, relieved, setup.criticalSteps,
+                                /*skipBest=*/0, unused, &trace);
+          if (failed(filled))
+            emitEstimateFailure("repair", setup);
+          return filled;
+        });
+    if (failed(repaired))
+      return failure();
 
     InFlightDiagnostic remark = moduleOp.emitRemark();
     remark << "repair pressure draft "
-           << lns::formatGroups(setup.draft.plan.groups) << " aim " << aim;
-    printPlacements(remark, relieved->steps, setup.draft.plan.groups.size());
+           << lns::formatGroups(setup.draft.plan.groups) << " aim " << aim
+           << " barred [";
+    llvm::interleave(setup.draft.takenAxes, remark, " ");
+    remark << "]";
+    printPlacements(remark, repaired->barred.steps,
+                    setup.draft.plan.groups.size());
     for (const lns::RepairTrace::Step &step : trace.steps)
       remark << "\n  add " << step.digit.axis << ":" << step.digit.prime
              << " into "
              << (step.newGroup ? std::string("new")
                                : std::to_string(step.group))
              << ": gain " << formatDouble("%.6g", step.gain);
-    if (again)
-      printPlacements(remark, again->steps, filled->groups.size());
+    if (repaired->again)
+      printPlacements(remark, repaired->again->steps,
+                      repaired->filled.groups.size());
+    const lns::Plan &result = repaired->result();
     remark << "\n  "
-           << (lns::memoryViolation(account->held(repaired), aim) == 0
-                   ? "fits "
-                   : "unfit ")
-           << lns::formatGroups(repaired.groups);
+           << (lns::memoryViolation(account->held(result), aim) == 0 ? "fits "
+                                                                     : "unfit ")
+           << lns::formatGroups(result.groups);
     return success();
   }
 
