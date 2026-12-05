@@ -1,6 +1,6 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=300 memory-check=true log-progress=true memory-capacity=1000 memory-entry=off" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=OVER
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=300 memory-check=true log-progress=true memory-capacity=400 memory-entry=off memory-screen=off early-stop-min-stall=1 early-stop-factor=0 early-stop-restarts=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=HOLD
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=300 memory-check=true log-progress=true memory-capacity=400 memory-entry=off memory-screen=off early-stop-min-stall=1 early-stop-factor=0 early-stop-restarts=0 early-stop-overflow-hold=false" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=HOLD_OFF
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=300 memory-check=true log-progress=true memory-capacity=400 memory-entry=off memory-screen=off early-stop-min-stall=1 early-stop-factor=0 early-stop-restarts=0 early-stop-overflow-hold=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=HOLD
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=300 memory-check=true log-progress=true memory-capacity=400 memory-entry=off memory-screen=off early-stop-min-stall=1 early-stop-factor=0 early-stop-restarts=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=HOLD_OFF
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=300 memory-check=true log-progress=true memory-capacity=1" %s -o /dev/null 2> %t.backoff.log
 // RUN: FileCheck %s --check-prefix=BACKOFF --input-file=%t.backoff.log
 // RUN: sed -nE 's/.*pressure repairs ([0-9]+),.*moves over ([0-9]+),.*/\1 \2/p' %t.backoff.log | awk '{ ok = ($1 > 0 && $1 < $2) } END { exit !ok }'
@@ -74,13 +74,15 @@
 // episode's overflow. The early stop's stall rule is set to hold after any
 // rollout without a significant best (a least stall of 1, no factor, no
 // restarts), and every child is rolled out (memory-screen=off), so a rule
-// holds within the patience moves after a fall, and the hold overrides it
-// while the best overflows.
+// holds within the patience moves after a fall, and the hold
+// (early-stop-overflow-hold=true) overrides it while the best overflows.
 // HOLD: lns memory: capacity 400, {{.*}} overflow falls {{[1-9][0-9]*}}, early stop held {{[1-9][0-9]*}}
 
-// pressure_overflow_hold_off: with early-stop-overflow-hold=false the stop is
-// taken as the rules say; the falls are still counted.
-// HOLD_OFF: lns memory: capacity 400, {{.*}} early stop held 0
+// pressure_overflow_hold_off: the hold is off by default, so the stop is
+// taken as the rules say, although the overflow falls as in
+// pressure_overflow_hold.
+// HOLD_OFF: lns memory: capacity 400, {{.*}} overflow falls {{[1-9][0-9]*}}, early stop held 0
+// HOLD_OFF: lns early stop: on, stopped by
 
 // pressure_band: every plan fits 2048 bytes, and every plan's peak is above
 // the target of 204 bytes (memory-margin=0.9), so every move is in the band

@@ -190,7 +190,7 @@ struct EarlyStop {
   // Under a capacity, whether a rule that holds is overridden while the best
   // plan overflows and the episode under way lowered its overflow within the
   // last Settings::patience moves (SearchCore::stopsEarly).
-  bool overflowHold = true;
+  bool overflowHold = false;
 };
 
 // The search's budget and move parameters. The numeric defaults (rollouts,

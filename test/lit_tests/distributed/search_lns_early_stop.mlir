@@ -83,7 +83,7 @@
 // at the first point both hold, one of them is exactly at its threshold.
 // RUN: enzymexlamlir-opt --set-distributed-logging="root=%t.dir module-name=idlemod" --distributed-search-strategies="search-rollouts=400 search-moves=1000 patience=2 early-stop-min-stall=1000000" %t.prepared.mlir -o /dev/null
 // RUN: cat %t.dir/idlemod-*/Main/info.json | FileCheck %s --check-prefix=IDLE_JSON
-// IDLE_JSON: "early_stop":{"epsilon":{{[-+.e0-9]+}},"factor":1,"idle_moves":4,"min_stall":1000000,"mode":"on","overflow_hold":true,"restarts":2,"stop":{{[{].*}}"rule":"idle-moves"}
+// IDLE_JSON: "early_stop":{"epsilon":{{[-+.e0-9]+}},"factor":1,"idle_moves":4,"min_stall":1000000,"mode":"on","overflow_hold":false,"restarts":2,"stop":{{[{].*}}"rule":"idle-moves"}
 // RUN: test "$(sed -n 's/.*"last_rollout":{"moves":\([0-9]*\),"restarts":\([0-9]*\)},"moves":\([0-9]*\),"restarts":\([0-9]*\),.*/\1 \2 \3 \4/p' %t.dir/idlemod-*/Main/info.json | awk '$3 - $1 >= 4 && $4 - $2 >= 2 && ($3 - $1 == 4 || $4 - $2 == 2) { print "held" }')" = held
 
 // With either term at zero, the stop falls exactly where the other reaches its
@@ -140,12 +140,12 @@
 // episode ends at the early stop.
 // RUN: enzymexlamlir-opt --set-distributed-logging="root=%t.dir module-name=stopmod" --distributed-search-strategies="search-rollouts=400 search-moves=1000 patience=2 early-stop-idle-moves=1000000" %t.prepared.mlir -o /dev/null
 // RUN: cat %t.dir/stopmod-*/Main/info.json | FileCheck %s --check-prefix=JSON
-// JSON: "early_stop":{"epsilon":{{0\.005[0-9]*}},"factor":1,"idle_moves":1000000,"min_stall":4,"mode":"on","overflow_hold":true,"restarts":2,"stop":{"best_time":{{[-+.e0-9]+}},"best_uid":{{[0-9]+}},"bests_after":0,"cpu_seconds":{{[-+.e0-9]+}},"elapsed_seconds":{{[-+.e0-9]+}},"gain_after":0,"last_rollout":{"moves":{{[0-9]+}},"restarts":{{[0-9]+}}},"moves":{{[0-9]+}},"restarts":{{[0-9]+}},"rollouts":{{[0-9]+}},"rule":"stall"}}
+// JSON: "early_stop":{"epsilon":{{0\.005[0-9]*}},"factor":1,"idle_moves":1000000,"min_stall":4,"mode":"on","overflow_hold":false,"restarts":2,"stop":{"best_time":{{[-+.e0-9]+}},"best_uid":{{[0-9]+}},"bests_after":0,"cpu_seconds":{{[-+.e0-9]+}},"elapsed_seconds":{{[-+.e0-9]+}},"gain_after":0,"last_rollout":{"moves":{{[0-9]+}},"restarts":{{[0-9]+}}},"moves":{{[0-9]+}},"restarts":{{[0-9]+}},"rollouts":{{[0-9]+}},"rule":"stall"}}
 // JSON-SAME: "ended_by":"early-stop"
 // RUN: test $(grep -o '"ended_by":"budget"' %t.dir/stopmod-*/Main/info.json | wc -l) -eq 0
 // RUN: enzymexlamlir-opt --set-distributed-logging="root=%t.dir module-name=offmod" --distributed-search-strategies="search-rollouts=400 search-moves=1000 patience=2 early-stop=off early-stop-min-stall=7 early-stop-idle-moves=9" %t.prepared.mlir -o /dev/null
 // RUN: cat %t.dir/offmod-*/Main/info.json | FileCheck %s --check-prefix=OFF_JSON
-// OFF_JSON: "early_stop":{"epsilon":{{0\.005[0-9]*}},"factor":1,"idle_moves":9,"min_stall":7,"mode":"off","overflow_hold":true,"restarts":2,"stop":null}
+// OFF_JSON: "early_stop":{"epsilon":{{0\.005[0-9]*}},"factor":1,"idle_moves":9,"min_stall":7,"mode":"off","overflow_hold":false,"restarts":2,"stop":null}
 // OFF_JSON-SAME: "ended_by":"budget"
 
 module {
