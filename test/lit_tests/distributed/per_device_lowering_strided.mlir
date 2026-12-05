@@ -789,3 +789,41 @@ module @entry_epilogue_strided {
     distributed.DistributedYield (%view : tensor<2x4xf32>)
   }) : (!axis.factor_group<4>) -> ()
 }
+
+// -----
+
+// An optimization barrier in a strided kernel, over one strided and one
+// contiguous value: it has no sharding rule, but it passes each value through,
+// so Shardy lowers it to one barrier over the device's tiles.
+// CHECK-LABEL: module @optimization_barrier_strided
+// CHECK: ^bb0(%[[STRIDED:.*]]: tensor<8xf32>, %[[CONTIGUOUS:.*]]: tensor<2x4xf32>):
+// CHECK: stablehlo.optimization_barrier {{.*}}%[[STRIDED]], %[[CONTIGUOUS]] : tensor<8xf32>, tensor<2x4xf32>
+// CHECK-NOT: distributed.ManualComputation
+module @optimization_barrier_strided {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %high = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 2>
+  %low = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %local = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %slot_high = axis.product (%high : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>)
+  %slot_local = axis.product (%local : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_low = axis.product (%low : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %group_all = axis.product (%high : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>, %local : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %low : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %group_physical = axis.product (%high : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>, %low : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %g_strided = stablehlo.constant dense<1.0> : tensor<32xf32>
+  %strided = distributed.CastGlobalToLocal %g_strided axes (%group_all : !axis.factor_group<8>) : tensor<32xf32> -> tensor<4xf32>
+  %none = axis.product ()
+  %g_contiguous = stablehlo.constant dense<1.0> : tensor<8x4xf32>
+  %contiguous = distributed.CastGlobalToLocal %g_contiguous axes (%group_physical : !axis.factor_group<4>, %none : !axis.factor_group<1>) : tensor<8x4xf32> -> tensor<2x4xf32>
+  %r:2 = distributed.DistributedKernel (%strided : tensor<4xf32>, %contiguous : tensor<2x4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>, <dim_partitioning_axes = [[0, 2], []] : unreduced_axes = []>]>
+    -> (tensor<4xf32>, tensor<2x4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>, <dim_partitioning_axes = [[0, 2], []] : unreduced_axes = []>]>
+    axes (%slot_high : !axis.factor_group<2>, %slot_local : !axis.factor_group<2>, %slot_low : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<32xf32>, %arg1: tensor<8x4xf32>):
+    %b:2 = "stablehlo.optimization_barrier"(%arg0, %arg1) {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>, <dim_partitioning_axes = [[0, 2], []] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>, <dim_partitioning_axes = [[0, 2], []] : unreduced_axes = []>]>} : (tensor<32xf32>, tensor<8x4xf32>) -> (tensor<32xf32>, tensor<8x4xf32>)
+    distributed.DistributedYield (%b#0 : tensor<32xf32>, %b#1 : tensor<8x4xf32>)
+  }
+}

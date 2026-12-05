@@ -228,6 +228,8 @@ namespace {
 //   offsets or halo exchange);
 // - each such factor has the same ordered slot list on every dimension it maps
 //   to.
+// An optimization barrier has no sharding rule. It passes each value through,
+// so it is relabel-invariant when each result lists its operand's slots.
 //
 // Shardy's lowering of a relabel-invariant op on the contiguous view computes
 // the device's tile of the strided op, so such an op is left to Shardy. Any
@@ -509,9 +511,28 @@ bool checkSingleFactorDimensions(Operation *op, sdy::OpShardingRuleAttr rule,
   return ok;
 }
 
+// Reports an error on `barrier` and returns false if a result of it declares a
+// different partitioning than its operand of the same position. Each such pair
+// acts as one pass-through factor per dimension (see the section comment).
+bool checkBarrierRelabelInvariant(stablehlo::OptimizationBarrierOp barrier,
+                                  const OpShardings &shardings) {
+  for (auto [index, operand, result] : llvm::enumerate(
+           shardings.operands.shardings, shardings.results.shardings))
+    if (operand.getDimPartitioningAxes() != result.getDimPartitioningAxes()) {
+      barrier.emitError() << "result " << index
+                          << " of this barrier declares a different "
+                             "partitioning than its operand, so one device's "
+                             "tiles don't line up";
+      return false;
+    }
+  return true;
+}
+
 // Reports an error on `op` and returns false unless Shardy's lowering of the
 // strided `op` gives each device its tile of it (see the section comment).
 bool checkRelabelInvariant(Operation *op, const OpShardings &shardings) {
+  if (auto barrier = dyn_cast<stablehlo::OptimizationBarrierOp>(op))
+    return checkBarrierRelabelInvariant(barrier, shardings);
   sdy::OpShardingRuleAttr rule = getOrSynthesizeOpShardingRule(op).rule;
   if (!rule) {
     op->emitError() << "the per-device lowering has no sharding rule for this "

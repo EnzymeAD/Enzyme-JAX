@@ -1456,3 +1456,33 @@ module @negative_rotate_wider_than_run {
     distributed.DistributedYield (%y : tensor<32x8xf32>)
   }) : (!axis.factor_group<32>, !axis.factor_group<8>) -> ()
 }
+
+// -----
+
+// A strided barrier whose result declares a different partitioning than its
+// operand is rejected, since it passes each device's tile through unchanged.
+module @negative_barrier_partitioning_differs_strided {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>]
+  %p0 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<4, 1>
+  %high = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 2>
+  %low = axis.factor %p0 : !distributed.physical_comm_axis<4, 1> <2, 1>
+  %local_axis = distributed.DeviceLocalAxis 2 : !distributed.device_local_axis<2>
+  %local = axis.factor %local_axis : !distributed.device_local_axis<2> <2, 1>
+  %slot_high = axis.product (%high : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>)
+  %slot_local = axis.product (%local : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %slot_low = axis.product (%low : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %group_all = axis.product (%high : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 2>, %local : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>, %low : !axis.axis_factor<!distributed.physical_comm_axis<4, 1>, 2, 1>)
+  %g_in = stablehlo.constant dense<1.0> : tensor<32xf32>
+  %in = distributed.CastGlobalToLocal %g_in axes (%group_all : !axis.factor_group<8>) : tensor<32xf32> -> tensor<4xf32>
+  %r = distributed.DistributedKernel (%in : tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>
+    -> (tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 2, 1]] : unreduced_axes = []>]>
+    axes (%slot_high : !axis.factor_group<2>, %slot_local : !axis.factor_group<2>, %slot_low : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<32xf32>):
+    // expected-error@below {{result 0 of this barrier declares a different partitioning than its operand, so one device's tiles don't line up}}
+    %b = "stablehlo.optimization_barrier"(%arg0) {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 2, 1]] : unreduced_axes = []>]>} : (tensor<32xf32>) -> tensor<32xf32>
+    distributed.DistributedYield (%b : tensor<32xf32>)
+  }
+}
