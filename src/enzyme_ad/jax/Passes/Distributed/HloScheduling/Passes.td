@@ -43,10 +43,14 @@ def ScheduleExportedProgramPass
     merged pipeline program does, is scheduled as XLA and a pipeline runtime
     would run it: steps 2 to 5 run on each branch of each case as an entry of its
     own, whose parameters are the values it reads from outside, and the ops
-    around the cases keep their order (under schedule=sync, steps 2 to 5 then
-    run on them too, each case one op, so that their collectives are waited
-    for where issued). The scorer then prices each device class on the
-    branches it takes (ExportedDeviceClasses.h), in the order scheduled here.
+    around the cases keep their order. Under sync, steps 2 to 5 also run on
+    the ops around the cases, each case one op, so that their collectives are
+    waited for where issued. Under latency-hiding and sync, a collective
+    around the cases is waited for no later than right before a case whose
+    branch reads it (a barrier there), as a conditional or a stage's
+    executable takes it as an operand. The scorer
+    then prices each device class on the branches it takes
+    (ExportedDeviceClasses.h), in the order scheduled here.
     A case on partition_id that the scorer can't resolve per device is
     diagnosed in step 1.
 

@@ -145,6 +145,41 @@ void restoreBranch(Region &branch, BranchEntry &entry) {
   entry.function.erase();
 }
 
+// Writes a wait (a stablehlo.optimization_barrier, as writeBackOrder writes)
+// right before `caseOp` on each collective of its block that a branch reads
+// and nothing before the case has read, and returns how many it wrote. A
+// conditional, like a pipeline stage's executable, takes what its branches
+// read as operands, so it starts only once those collectives are done; the
+// scorer, which inlines a device class's branch, would otherwise take the
+// first reader inside the branch as the receive. The case and every later
+// use read the barrier.
+unsigned waitBeforeCase(stablehlo::CaseOp caseOp) {
+  Block &block = *caseOp->getBlock();
+  SetVector<Value> captured;
+  getUsedValuesDefinedAbove(caseOp->getRegions(), captured);
+  SetVector<Operation *> collectives;
+  for (Value value : captured)
+    if (Operation *producer = value.getDefiningOp();
+        producer && producer->getBlock() == &block &&
+        isHloCommunication(producer) &&
+        llvm::none_of(producer->getUsers(), [&](Operation *user) {
+          Operation *reader = block.findAncestorOpInBlock(*user);
+          return reader != caseOp && reader->isBeforeInBlock(caseOp);
+        }))
+      collectives.insert(producer);
+  OpBuilder builder(caseOp);
+  for (Operation *collective : collectives) {
+    auto barrier = stablehlo::OptimizationBarrierOp::create(
+        builder, collective->getLoc(), collective->getResultTypes(),
+        collective->getResults());
+    barrier->setAttr(kScheduleWaitAttrName, builder.getUnitAttr());
+    for (auto [result, waited] :
+         llvm::zip_equal(collective->getResults(), barrier.getResults()))
+      result.replaceAllUsesExcept(waited, barrier);
+  }
+  return collectives.size();
+}
+
 // The number of collectives `scheduled` issues after a different number of
 // other ops than `base` does, each op placed as writeBackOrder places it.
 size_t movedCollectives(ArrayRef<Operation *> ops,
@@ -284,11 +319,15 @@ private:
   //
   // The ops around the cases keep their program order under every schedule:
   // the scorer reads each collective there as waited for at its first
-  // reader. Under schedule=sync the body is then written back with each case
-  // as one op, so that those collectives are also waited for where issued.
+  // reader.
+  //  - Under schedule=sync the body is written back with each case as one
+  //    op, so that those collectives are waited for where issued.
+  //  - Under both latency-hiding and sync, a collective a branch reads is
+  //    waited for no later than right before its case (waitBeforeCase).
   //
-  // The report lists each branch's own report under "branches", with the
-  // barriers and moved collectives summed over them.
+  // The report lists each branch's own report under "branches". Its
+  // "barriers" counts those of the branches and those written around the
+  // cases; its "moved_collectives" sums the branches'.
   FailureOr<llvm::json::Object>
   scheduleBranches(ModuleOp module, func::FuncOp entry,
                    ArrayRef<stablehlo::CaseOp> cases, ScheduleMode mode,
@@ -320,6 +359,9 @@ private:
         return failure();
       barriers += *around->getInteger("barriers");
     }
+    if (mode != ScheduleMode::Identity)
+      for (stablehlo::CaseOp caseOp : cases)
+        barriers += waitBeforeCase(caseOp);
     llvm::json::Object reportJson{{"branches", std::move(branches)},
                                   {"barriers", barriers}};
     if (mode == ScheduleMode::LatencyHiding)
