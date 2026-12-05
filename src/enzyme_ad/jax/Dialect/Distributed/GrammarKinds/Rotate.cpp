@@ -127,9 +127,8 @@ int64_t getStripWidth(int64_t amount, int64_t extent) {
 }
 
 // The output is laid out as the input. Where a mesh digit holds the rotated
-// dimension, its held digits number consecutive blocks and the strip fits in
-// a block's run, so that each block's strip comes from one neighbouring
-// block.
+// dimension, the strip fits in a block's run, so that each block's strip
+// comes from one neighbouring block.
 bool rotateAdmits(Operation *op, const TermAssignment &assignment) {
   const TensorAssignment &tensor = assignment.inputs[0];
   if (!sameTensorAssignment(tensor, assignment.outputs[0]))
@@ -142,8 +141,7 @@ bool rotateAdmits(Operation *op, const TermAssignment &assignment) {
     return true;
   int64_t width =
       getStripWidth(getAmount(params), dimension.blocks * dimension.runLength);
-  return holdsConsecutiveBlocks(tensor, rotated) &&
-         width <= dimension.runLength;
+  return width <= dimension.runLength;
 }
 
 // The base case on one device, on the blocked form [batch before, local
@@ -154,9 +152,10 @@ bool rotateAdmits(Operation *op, const TermAssignment &assignment) {
 // - amount <= N / 2: block b is its run's [w, R) and then block b + 1's
 //   first w;
 // - otherwise: block b - 1's last w and then its run's [0, R - w).
-// Blocks wrap around the dimension's ends. The neighbours' strips are one
-// shift over the mesh digits holding the dimension (or the device's own
-// blocks where none does), with a periodic boundary.
+// Blocks wrap around the dimension's ends. The neighbours' strips come by
+// shifts over the mesh digits holding the dimension, one per run of held
+// digits (or from the device's own blocks where none does), with a periodic
+// boundary (BlockedTile::neighbourStrip).
 FailureOr<SmallVector<Value>> rotateLower(LoweringContext &context,
                                           Operation *op,
                                           const TermAssignment &assignment,
@@ -241,8 +240,8 @@ void registerRotateKind(GrammarRegistry &registry) {
   entry.admitsRejection =
       "a rotate's base case moves one strip of min(amount, N - amount) "
       "elements between neighbouring blocks: its output is laid out as its "
-      "input, and where a mesh digit holds the rotated dimension, no local "
-      "digit sits between two held ones and the strip fits in a block's run";
+      "input, and where a mesh digit holds the rotated dimension, the strip "
+      "fits in a block's run";
   entry.lower = rotateLower;
   entry.matchOperation = matchRotate;
   registry.registerEntry("rotate", std::move(entry));

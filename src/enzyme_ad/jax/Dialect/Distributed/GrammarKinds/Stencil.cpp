@@ -4,7 +4,6 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/RuleBuilding.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OperatorImport.h"
 
-#include "mlir/Dialect/Utils/IndexingUtils.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -26,9 +25,8 @@ namespace mlir::enzyme::distributed {
 // with u zero outside the tensor (stablehlo.convolution's cross-correlation).
 //
 // The spatial axes are custom-terminal: where a mesh digit holds a dimension's
-// digits, the base case exchanges halos itself, by neighbour shifts over the
-// digits holding the dimension, or by gathering every block's halo where a
-// local digit sits between two held ones. The batch axes are parallel.
+// digits, the base case exchanges halos itself, by shifts over the digits
+// holding the dimension. The batch axes are parallel.
 // The kernel's axes are local, so every device has the whole kernel.
 
 namespace {
@@ -184,15 +182,10 @@ bool stencilAdmits(Operation *op, const TermAssignment &assignment) {
 //    block before it and its right halo from the first slab of the block
 //    after it, zeros past the tensor's ends, and its run grows by 2 h. A
 //    later dimension's slabs include the earlier dimensions' halos, which
-//    fills the corners. The slabs move one of two ways (addHalos):
-//    - when the dimension's held digits number consecutive blocks, by
-//      neighbour shifts with a zero boundary (BlockedTile::neighbourStrips).
-//      With a single local block, an end device's halo is a zero slab and
-//      nothing else;
-//    - otherwise every block's slabs are all-gathered over the mesh digits
-//      holding the dimension, into an array of every block's slabs in block
-//      order (a relayout collective), from which each block picks its
-//      neighbours'.
+//    fills the corners. The slabs move by shifts over the mesh digits holding
+//    the dimension, with a zero boundary (BlockedTile::neighbourStrips): one
+//    each way when its held digits number consecutive blocks, and one each
+//    way per run of held digits when local digits sit between them.
 // 2. The steps: s convolutions over [batch x local blocks, runs..., 1], each
 //    padded by r with zeros along the dimensions no mesh digit holds and
 //    unpadded along held ones, whose halos they consume r per side. Between
@@ -216,17 +209,12 @@ public:
     halo = radius * steps;
   }
 
-  FailureOr<Value> lower(Value data, Value kernel) {
+  Value lower(Value data, Value kernel) {
     LocalTile tile(context, blockedTile.toBlocked(data));
 
-    for (int64_t dimension = 0; dimension < rank; ++dimension) {
-      if (!dimensions[dimension].held)
-        continue;
-      FailureOr<Value> extended = addHalos(tile.get(), dimension);
-      if (failed(extended))
-        return failure();
-      tile.set(*extended);
-    }
+    for (int64_t dimension = 0; dimension < rank; ++dimension)
+      if (dimensions[dimension].held)
+        tile.set(addHalos(tile.get(), dimension));
 
     // [batch x local blocks, runs..., 1], the convolutions' layout.
     SmallVector<int64_t> blockedShape(tile.getShape());
@@ -268,151 +256,11 @@ private:
 
   // `value` (in blocked form) with the halos of held `dimension` concatenated
   // on both sides of its run (see the class comment).
-  FailureOr<Value> addHalos(Value value, int64_t dimension) {
-    if (holdsConsecutiveBlocks(tensor, dimension))
-      return addHalosByShifts(value, dimension);
-    return addHalosByGather(value, dimension);
-  }
-
-  // Halos by shifts over the mesh digits holding `dimension`'s block digits,
-  // for a dimension whose held digits number consecutive blocks
-  // (holdsConsecutiveBlocks).
-  FailureOr<Value> addHalosByShifts(Value value, int64_t dimension) {
+  Value addHalos(Value value, int64_t dimension) {
     auto [left, right] =
         blockedTile.neighbourStrips(value, dimension, halo, Boundary::Zero);
-    return Value(builder.create<stablehlo::ConcatenateOp>(
-        loc, ValueRange{left, value, right},
-        blockedTile.getRunAxis(dimension)));
-  }
-
-  // Halos by gathering every block's slabs over the mesh digits holding
-  // `dimension`, for a dimension with a local block digit between two held
-  // ones.
-  FailureOr<Value> addHalosByGather(Value value, int64_t dimension) {
-    const BlockedDimension &stencilDimension = dimensions[dimension];
-    auto type = cast<RankedTensorType>(value.getType());
-    int64_t blockedRank = type.getRank();
-    int64_t blockAxis = batchAxes + dimension;
-    int64_t runAxis = batchAxes + rank + dimension;
-    int64_t runLength = type.getDimSize(runAxis);
-
-    // Each local block's two slabs, as [local blocks, 2 h, rest], where rest
-    // holds the batch and the other spatial dimensions.
-    auto sliceRun = [&](Value from, int64_t start, int64_t length) {
-      SmallVector<int64_t> starts(blockedRank, 0), limits(type.getShape());
-      starts[runAxis] = start;
-      limits[runAxis] = start + length;
-      return builder.create<stablehlo::SliceOp>(
-          loc, from, builder.getDenseI64ArrayAttr(starts),
-          builder.getDenseI64ArrayAttr(limits),
-          builder.getDenseI64ArrayAttr(SmallVector<int64_t>(blockedRank, 1)));
-    };
-    Value first = sliceRun(value, 0, halo);
-    Value last = sliceRun(value, runLength - halo, halo);
-    Value slabs = builder.create<stablehlo::ConcatenateOp>(
-        loc, ValueRange{first, last}, runAxis);
-    SmallVector<int64_t> slabPermutation{blockAxis, runAxis};
-    for (int64_t axis = 0; axis < blockedRank; ++axis)
-      if (axis != blockAxis && axis != runAxis)
-        slabPermutation.push_back(axis);
-    LocalTile slabTile(context, slabs);
-    slabTile.transpose(slabPermutation);
-    SmallVector<int64_t> slabShape(slabTile.getShape());
-    int64_t rest = 1;
-    for (int64_t extent : ArrayRef(slabShape).drop_front(2))
-      rest *= extent;
-    slabTile.reshape({stencilDimension.localBlocks, 2 * halo, rest});
-
-    // The slabs of every block, in block order: the block digits gathered.
-    TensorAssignment held, gathered;
-    held.dims = {
-        SmallVector<int64_t>(ArrayRef(tensor.dims[dimension])
-                                 .take_front(stencilDimension.blockDigits)),
-        {2 * halo},
-        {}};
-    if (rest > 1)
-      held.dims.back().push_back(rest);
-    held.layout.assign(assignment.mesh.digits.size(), std::nullopt);
-    held.localOrder.assign(3, {});
-    for (int64_t digit = 0; digit < stencilDimension.blockDigits; ++digit) {
-      DigitPlace place{dimension, digit};
-      if (std::optional<size_t> holder = getHoldingMeshDigit(tensor, place))
-        held.layout[*holder] = DigitPlace{0, digit};
-      else
-        held.localOrder[0].push_back({0, digit});
-    }
-    held.localOrder[1].push_back({1, 0});
-    if (rest > 1)
-      held.localOrder[2].push_back({2, 0});
-    gathered = held;
-    gathered.layout.assign(gathered.layout.size(), std::nullopt);
-    gathered.localOrder = getNaturalLocalOrder(gathered.dims, gathered.layout);
-    RankedTensorType gatheredType =
-        getLocalType(gathered, type.getElementType());
-    FailureOr<Value> everyBlock =
-        buildRelayoutCollective(builder, loc, context.mesh, assignment.mesh,
-                                held, gathered, slabTile.get(), gatheredType);
-    if (failed(everyBlock))
-      return failure();
-
-    // A zero block on each side stands for the blocks past the tensor's ends,
-    // so that block b's neighbours are rows b and b + 2.
-    Value zero = buildSplat(
-        builder, loc, RankedTensorType::get({}, type.getElementType()), 0);
-    Value padded = builder.create<stablehlo::PadOp>(
-        loc, *everyBlock, zero, builder.getDenseI64ArrayAttr({1, 0, 0}),
-        builder.getDenseI64ArrayAttr({1, 0, 0}),
-        builder.getDenseI64ArrayAttr({0, 0, 0}));
-    Value numbers = blockedTile.getBlockNumbers(dimension);
-    auto indexType = cast<RankedTensorType>(numbers.getType());
-    Value two = buildSplat(builder, loc, indexType, 2);
-    Value nextRows = builder.create<stablehlo::AddOp>(loc, numbers, two);
-    Value before = buildRows(padded, numbers);
-    Value after = buildRows(padded, nextRows);
-    auto sliceSlab = [&](Value rows, int64_t start) -> Value {
-      auto rowsType = cast<RankedTensorType>(rows.getType());
-      SmallVector<int64_t> starts{0, start, 0}, limits(rowsType.getShape());
-      limits[1] = start + halo;
-      Value slab = builder.create<stablehlo::SliceOp>(
-          loc, rows, builder.getDenseI64ArrayAttr(starts),
-          builder.getDenseI64ArrayAttr(limits),
-          builder.getDenseI64ArrayAttr({1, 1, 1}));
-      // Back to the blocked form, with h along the run.
-      SmallVector<int64_t> haloShape(slabShape);
-      haloShape[1] = halo;
-      LocalTile haloTile(context, slab);
-      haloTile.reshape(haloShape);
-      haloTile.transpose(invertPermutationVector(slabPermutation));
-      return haloTile.get();
-    };
-    Value left = sliceSlab(before, halo);
-    Value right = sliceSlab(after, 0);
-    return Value(builder.create<stablehlo::ConcatenateOp>(
-        loc, ValueRange{left, value, right}, runAxis));
-  }
-
-  // The rows `indices` (an i64 tensor of shape [n]) of `table` [rows, ...].
-  Value buildRows(Value table, Value indices) {
-    auto tableType = cast<RankedTensorType>(table.getType());
-    auto indexType = cast<RankedTensorType>(indices.getType());
-    SmallVector<int64_t> sliceSizes(tableType.getShape());
-    sliceSizes[0] = 1;
-    SmallVector<int64_t> resultShape{indexType.getDimSize(0)};
-    llvm::append_range(resultShape, tableType.getShape().drop_front());
-    SmallVector<int64_t> offsetDimensions;
-    for (int64_t axis = 1; axis < tableType.getRank(); ++axis)
-      offsetDimensions.push_back(axis);
-    auto dimensionNumbers = stablehlo::GatherDimensionNumbersAttr::get(
-        builder.getContext(), offsetDimensions,
-        /*collapsedSliceDims=*/{0}, /*operandBatchingDims=*/{},
-        /*startIndicesBatchingDims=*/{}, /*startIndexMap=*/{0},
-        /*indexVectorDim=*/1);
-    Value starts = builder.create<stablehlo::ReshapeOp>(
-        loc, indexType.clone({indexType.getDimSize(0), 1}), indices);
-    return builder.create<stablehlo::GatherOp>(
-        loc, tableType.clone(resultShape), table, starts, dimensionNumbers,
-        builder.getDenseI64ArrayAttr(sliceSizes),
-        /*indicesAreSorted=*/false);
+    return builder.create<stablehlo::ConcatenateOp>(
+        loc, ValueRange{left, value, right}, blockedTile.getRunAxis(dimension));
   }
 
   // The kernel as a convolution's [2r + 1, ..., 1, 1] filter.
@@ -535,11 +383,8 @@ FailureOr<SmallVector<Value>> stencilLower(LoweringContext &context,
                                            Operation *op,
                                            const TermAssignment &assignment,
                                            ValueRange localInputs) {
-  FailureOr<Value> output = StencilLowering(context, op, assignment)
-                                .lower(localInputs[0], localInputs[1]);
-  if (failed(output))
-    return failure();
-  return SmallVector<Value>{*output};
+  return SmallVector<Value>{StencilLowering(context, op, assignment)
+                                .lower(localInputs[0], localInputs[1])};
 }
 
 // `tblock`: a stencil of S steps as S / s stencils of s steps each, all with

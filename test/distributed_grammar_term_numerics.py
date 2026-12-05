@@ -15,8 +15,8 @@ global operator, computed with numpy. The kinds under test are:
   must move every element to where the output layout holds it;
 - `srt_swap` with its swapped digit held, whose base case all-gathers the
   partner half;
-- `stencil` with a held digit, whose base case all-gathers every block's halo
-  slabs.
+- `stencil` with a held digit, whose base case shifts halo slabs between
+  neighbouring blocks.
 
 `srt_swap` and `stencil` are lowered with `lower-collectives` too.
 
@@ -578,7 +578,7 @@ CASES = {
         dims=[[2], [2], [2, 2, 2]], layout=[(2, 0), (0, 0), (2, 1)]),
 
     # The top digit is held by the middle mesh digit and the tensor replicated
-    # over the other two: two blocks of 32 that gather each other's halo slabs
+    # over the other two: two blocks of 32 that swap each other's halo slabs
     # (two steps of radius 1 need 2 elements on each side).
     "stencil_held_top_8": stencil_case(8,
         tensor([[2, 32]], [None, (0, 0), None]), radius=1, steps=2),

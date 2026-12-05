@@ -2,10 +2,11 @@
 // RUN: enzymexlamlir-opt --verify-each --split-input-file --distributed-lower-grammar-term=print-parts %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=PARTS
 
 // The per-device lowering of the rotate kind. Unheld, the rotated dimension's
-// run is sliced and concatenated in place. Held on digits that number
-// consecutive blocks, each block needs the first (or last) w = min(amount,
-// N - amount) elements of the block after (or before) it, which one shift
-// over the holding mesh digits brings, cyclically.
+// run is sliced and concatenated in place. Held, each block needs the first
+// (or last) w = min(amount, N - amount) elements of the block after (or
+// before) it, which one shift over the holding mesh digits brings,
+// cyclically, or one shift per run of held digits when local digits sit
+// between them.
 
 // The permute is priced through its summary, beside the local slices and
 // concatenates (here the wide strip's 12 bytes).
@@ -453,13 +454,13 @@ func.func @rotate_held_digits_swapped(%arg: !distributed.tensor<f32>) -> !distri
 // CHECK-NOT: stablehlo.transpose
 // CHECK: %[[BLOCKS:.*]] = stablehlo.reshape %[[DATA]] : (tensor<8x5xf32>) -> tensor<4x2x5xf32>
 // CHECK-NOT: stablehlo.transpose
-// CHECK: %[[COORDINATE:.*]] = stablehlo.add
-// CHECK-NEXT: %[[FIRST:.*]] = stablehlo.slice %[[BLOCKS]] [0:4, 0:1, 0:5]
+// CHECK: %[[FIRST:.*]] = stablehlo.slice %[[BLOCKS]] [0:4, 0:1, 0:5]
 // CHECK-NEXT: %[[RECEIVED:.*]] = "stablehlo.collective_permute"(%[[FIRST]])
 // CHECK-SAME: source_target_pairs = dense<{{\[}}[0, 3], [1, 0], [2, 1], [3, 2]]>
 // CHECK-NEXT: %[[LATER:.*]] = stablehlo.slice %[[RECEIVED]] [1:4, 0:1, 0:5]
 // CHECK-NEXT: %[[WRAPPED:.*]] = stablehlo.slice %[[RECEIVED]] [0:1, 0:1, 0:5]
 // CHECK-NEXT: %[[MOVED:.*]] = stablehlo.concatenate %[[LATER]], %[[WRAPPED]], dim = 0
+// CHECK: %[[COORDINATE:.*]] = stablehlo.add
 // CHECK-NEXT: %[[LAST_DEVICE:.*]] = stablehlo.constant dense<3> : tensor<i64>
 // CHECK-NEXT: %[[AT_END:.*]] = stablehlo.compare EQ, %[[COORDINATE]], %[[LAST_DEVICE]]
 // CHECK-NEXT: %[[STRIPS:.*]] = stablehlo.select %[[AT_END]], %[[MOVED]], %[[RECEIVED]]
@@ -486,5 +487,138 @@ func.func @rotate_batch_after_local_blocks(%arg: !distributed.tensor<f32>) -> !d
       outputs = [{dims = [array<i64: 4, 2, 2, 2>, array<i64: 5>], layout = [array<i64: 0, 1>, array<i64: 0, 2>]}]}}
       : (!distributed.tensor<f32>) -> !distributed.term_output
   %y = distributed.Tensor of %t axes(%f : !f32a, %fc : !h5) : !distributed.tensor<f32>
+  return %y : !distributed.tensor<f32>
+}
+
+// -----
+
+// A hole, digits [held m0, local, held m2, run 4], amount 1: level 1's strip
+// enters where level 0's strips move one local block earlier.
+// CHECK-LABEL: func.func private @main_per_device(
+// CHECK-NOT: distributed.Collective
+// CHECK: %[[TOP:.*]] = "stablehlo.collective_permute"
+// CHECK-SAME: source_target_pairs = dense<{{\[}}[0, 5], [2, 7], [4, 1], [6, 3]]>
+// CHECK-SAME: bytes_in = 4 : i64, bytes_out = 4 : i64, digits = [array<i64: 0, 1, 2>, array<i64: 1, 1, 2>], pattern = "permute", shares = [5.000000e-01, 5.000000e-01]
+// CHECK-NEXT: %[[RECEIVED:.*]] = "stablehlo.collective_permute"
+// CHECK-SAME: source_target_pairs = dense<{{\[}}[0, 1], [1, 0], [2, 3], [3, 2], [4, 5], [5, 4], [6, 7], [7, 6]]>
+// CHECK-SAME: bytes_in = 8 : i64
+// CHECK-NEXT: %[[LATER:.*]] = stablehlo.slice %[[RECEIVED]] [1:2, 0:1, 0:1]
+// CHECK-NEXT: %[[MOVED:.*]] = stablehlo.concatenate %[[LATER]], %[[TOP]], dim = 0
+// CHECK: stablehlo.select %{{.*}}, %[[MOVED]], %[[RECEIVED]]
+// CHECK-NOT: collective_permute
+// CHECK-NOT: distributed.Collective
+// CHECK: return
+!a32 = !distributed.logical_mesh_axis<32>
+!f32 = !axis.axis_factor<!a32, 32, 1>
+distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]
+func.func @rotate_hole(%arg: !distributed.tensor<f32>) -> !distributed.tensor<f32> {
+  %a = distributed.LogicalMeshAxes 32 : !a32
+  %f = axis.factor %a : !distributed.logical_mesh_axis<32><32, 1>
+  %p = axis.product(%f : !f32)
+  %x = distributed.Tensor axes(%f : !f32) : !distributed.tensor<f32>
+  %t = distributed.GrammarTerm "rotate"(%x) axes(%p : !axis.factor_group<32>) roles <([i])->([i]) {i=32}> params {amount = 1, dimension = 0} {distributed.term_assignment = {
+      mesh = @physical_mesh, digits = [array<i64: 0, 1, 2>, array<i64: 1, 2, 2>, array<i64: 1, 1, 2>],
+      inputs = [{dims = [array<i64: 2, 2, 2, 4>], layout = [array<i64: 0, 0>, array<i64>, array<i64: 0, 2>]}],
+      outputs = [{dims = [array<i64: 2, 2, 2, 4>], layout = [array<i64: 0, 0>, array<i64>, array<i64: 0, 2>]}]}}
+      : (!distributed.tensor<f32>) -> !distributed.term_output
+  %y = distributed.Tensor of %t axes(%f : !f32) : !distributed.tensor<f32>
+  return %y : !distributed.tensor<f32>
+}
+
+// -----
+
+// Two holes, amount 63 of 64: one forward shift per run of held digits.
+// CHECK-LABEL: func.func private @main_per_device(
+// CHECK-NOT: distributed.Collective
+// CHECK: "stablehlo.collective_permute"
+// CHECK-SAME: source_target_pairs = dense<{{\[}}[3, 4], [7, 0]]>
+// CHECK-SAME: bytes_in = 4 : i64
+// CHECK: "stablehlo.collective_permute"
+// CHECK-SAME: source_target_pairs = dense<{{\[}}[1, 2], [3, 0], [5, 6], [7, 4]]>
+// CHECK-SAME: bytes_in = 8 : i64
+// CHECK: "stablehlo.collective_permute"
+// CHECK-SAME: source_target_pairs = dense<{{\[}}[0, 1], [1, 0], [2, 3], [3, 2], [4, 5], [5, 4], [6, 7], [7, 6]]>
+// CHECK-SAME: bytes_in = 16 : i64
+// CHECK-NOT: collective_permute
+// CHECK-NOT: distributed.Collective
+// CHECK: return
+!a64 = !distributed.logical_mesh_axis<64>
+!f64 = !axis.axis_factor<!a64, 64, 1>
+distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]
+func.func @rotate_two_holes_backward(%arg: !distributed.tensor<f32>) -> !distributed.tensor<f32> {
+  %a = distributed.LogicalMeshAxes 64 : !a64
+  %f = axis.factor %a : !distributed.logical_mesh_axis<64><64, 1>
+  %p = axis.product(%f : !f64)
+  %x = distributed.Tensor axes(%f : !f64) : !distributed.tensor<f32>
+  %t = distributed.GrammarTerm "rotate"(%x) axes(%p : !axis.factor_group<64>) roles <([i])->([i]) {i=64}> params {amount = 63, dimension = 0} {distributed.term_assignment = {
+      mesh = @physical_mesh, digits = [array<i64: 0, 1, 2>, array<i64: 1, 2, 2>, array<i64: 1, 1, 2>],
+      inputs = [{dims = [array<i64: 2, 2, 2, 2, 2, 2>], layout = [array<i64: 0, 0>, array<i64: 0, 2>, array<i64: 0, 4>]}],
+      outputs = [{dims = [array<i64: 2, 2, 2, 2, 2, 2>], layout = [array<i64: 0, 0>, array<i64: 0, 2>, array<i64: 0, 4>]}]}}
+      : (!distributed.tensor<f32>) -> !distributed.term_output
+  %y = distributed.Tensor of %t axes(%f : !f64) : !distributed.tensor<f32>
+  return %y : !distributed.tensor<f32>
+}
+
+// -----
+
+// A local digit above the top held one: the top level's strips wrap along it.
+// CHECK-LABEL: func.func private @main_per_device(
+// CHECK-NOT: distributed.Collective
+// CHECK: %[[TOP:.*]] = "stablehlo.collective_permute"
+// CHECK-SAME: source_target_pairs = dense<{{\[}}[0, 6], [1, 7], [4, 2], [5, 3]]>
+// CHECK-SAME: bytes_in = 16 : i64
+// CHECK-NEXT: %[[LATER:.*]] = stablehlo.slice %[[TOP]] [1:2, 0:2, 0:1]
+// CHECK-NEXT: %[[WRAPPED:.*]] = stablehlo.slice %[[TOP]] [0:1, 0:2, 0:1]
+// CHECK-NEXT: stablehlo.concatenate %[[LATER]], %[[WRAPPED]], dim = 0
+// CHECK: "stablehlo.collective_permute"
+// CHECK-SAME: source_target_pairs = dense<{{\[}}[0, 2], [1, 3], [2, 0], [3, 1], [4, 6], [5, 7], [6, 4], [7, 5]]>
+// CHECK-SAME: bytes_in = 32 : i64
+// CHECK-NOT: collective_permute
+// CHECK-NOT: distributed.Collective
+// CHECK: return
+!a64 = !distributed.logical_mesh_axis<64>
+!f64 = !axis.axis_factor<!a64, 64, 1>
+distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]
+func.func @rotate_hole_local_top(%arg: !distributed.tensor<f32>) -> !distributed.tensor<f32> {
+  %a = distributed.LogicalMeshAxes 64 : !a64
+  %f = axis.factor %a : !distributed.logical_mesh_axis<64><64, 1>
+  %p = axis.product(%f : !f64)
+  %x = distributed.Tensor axes(%f : !f64) : !distributed.tensor<f32>
+  %t = distributed.GrammarTerm "rotate"(%x) axes(%p : !axis.factor_group<64>) roles <([i])->([i]) {i=64}> params {amount = 2, dimension = 0} {distributed.term_assignment = {
+      mesh = @physical_mesh, digits = [array<i64: 0, 1, 2>, array<i64: 1, 2, 2>, array<i64: 1, 1, 2>],
+      inputs = [{dims = [array<i64: 2, 2, 2, 2, 4>], layout = [array<i64: 0, 1>, array<i64: 0, 3>, array<i64>]}],
+      outputs = [{dims = [array<i64: 2, 2, 2, 2, 4>], layout = [array<i64: 0, 1>, array<i64: 0, 3>, array<i64>]}]}}
+      : (!distributed.tensor<f32>) -> !distributed.term_output
+  %y = distributed.Tensor of %t axes(%f : !f64) : !distributed.tensor<f32>
+  return %y : !distributed.tensor<f32>
+}
+
+// -----
+
+// Two held digits below the hole: level 1 is carried from m1 m2.
+// CHECK-LABEL: func.func private @main_per_device(
+// CHECK-NOT: distributed.Collective
+// CHECK: "stablehlo.collective_permute"
+// CHECK-SAME: source_target_pairs = dense<{{\[}}[0, 7], [4, 3]]>
+// CHECK-SAME: shares = [2.500000e-01, 2.500000e-01, 2.500000e-01]
+// CHECK: "stablehlo.collective_permute"
+// CHECK-SAME: source_target_pairs = dense<{{\[}}[0, 3], [1, 0], [2, 1], [3, 2], [4, 7], [5, 4], [6, 5], [7, 6]]>
+// CHECK-NOT: collective_permute
+// CHECK-NOT: distributed.Collective
+// CHECK: return
+!a64 = !distributed.logical_mesh_axis<64>
+!f64 = !axis.axis_factor<!a64, 64, 1>
+distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>]
+func.func @rotate_hole_major_end(%arg: !distributed.tensor<f32>) -> !distributed.tensor<f32> {
+  %a = distributed.LogicalMeshAxes 64 : !a64
+  %f = axis.factor %a : !distributed.logical_mesh_axis<64><64, 1>
+  %p = axis.product(%f : !f64)
+  %x = distributed.Tensor axes(%f : !f64) : !distributed.tensor<f32>
+  %t = distributed.GrammarTerm "rotate"(%x) axes(%p : !axis.factor_group<64>) roles <([i])->([i]) {i=64}> params {amount = 1, dimension = 0} {distributed.term_assignment = {
+      mesh = @physical_mesh, digits = [array<i64: 0, 1, 2>, array<i64: 1, 2, 2>, array<i64: 1, 1, 2>],
+      inputs = [{dims = [array<i64: 2, 2, 2, 2, 4>], layout = [array<i64: 0, 0>, array<i64: 0, 2>, array<i64: 0, 3>]}],
+      outputs = [{dims = [array<i64: 2, 2, 2, 2, 4>], layout = [array<i64: 0, 0>, array<i64: 0, 2>, array<i64: 0, 3>]}]}}
+      : (!distributed.tensor<f32>) -> !distributed.term_output
+  %y = distributed.Tensor of %t axes(%f : !f64) : !distributed.tensor<f32>
   return %y : !distributed.tensor<f32>
 }

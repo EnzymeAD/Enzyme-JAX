@@ -33,19 +33,6 @@ getBlockedDimensions(const TensorAssignment &tensor, int64_t ownRank,
   return dimensions;
 }
 
-bool holdsConsecutiveBlocks(const TensorAssignment &tensor, int64_t dimension) {
-  bool held = false, gap = false;
-  for (int64_t digit = 0, count = tensor.dims[dimension].size(); digit < count;
-       ++digit) {
-    bool isHeld = getHoldingMeshDigit(tensor, {dimension, digit}).has_value();
-    if (isHeld && gap)
-      return false;
-    gap |= held && !isHeld;
-    held |= isHeld;
-  }
-  return true;
-}
-
 BlockedTile::BlockedTile(LoweringContext &context,
                          const TermAssignment &assignment,
                          const TensorAssignment &tensor, int64_t ownRank,
@@ -178,39 +165,47 @@ Value BlockedTile::buildBlockNumbers(int64_t dimension) {
       });
 }
 
-BlockedTile::HoldingGroup BlockedTile::getHoldingGroup(int64_t dimension,
-                                                       bool withPosition) {
-  HoldingGroup group;
-  auto scalarType = RankedTensorType::get({}, builder.getI64Type());
-  for (int64_t digit = 0; digit < dimensions[dimension].blockDigits; ++digit) {
-    std::optional<size_t> holder =
-        getHoldingMeshDigit(tensor, {getTensorDimension(dimension), digit});
-    if (!holder)
-      continue;
-    const MeshDigit &meshDigit = assignment.mesh.digits[*holder];
-    group.digits.push_back(meshDigit);
-    group.size *= meshDigit.extent;
-    if (!withPosition)
-      continue;
-    Value coordinate = context.deviceCoordinates[*holder];
-    group.position =
-        group.position
-            ? builder.create<stablehlo::AddOp>(
-                  loc,
-                  builder.create<stablehlo::MulOp>(
-                      loc, group.position,
-                      buildSplat(builder, loc, scalarType, meshDigit.extent)),
-                  coordinate)
-            : coordinate;
+SmallVector<BlockedTile::HeldSegment>
+BlockedTile::getHeldSegments(int64_t dimension) const {
+  SmallVector<HeldSegment> segments;
+  int64_t below = 1;
+  bool previousHeld = false;
+  // The least significant block digit is held, so a segment is open before
+  // the first local digit.
+  for (int64_t digit = dimensions[dimension].blockDigits - 1; digit >= 0;
+       --digit) {
+    DigitPlace place{getTensorDimension(dimension), digit};
+    std::optional<size_t> holder = getHoldingMeshDigit(tensor, place);
+    if (holder) {
+      if (!previousHeld)
+        segments.emplace_back().localBelow = below;
+      SmallVector<size_t> &meshDigits = segments.back().meshDigits;
+      meshDigits.insert(meshDigits.begin(), *holder);
+    } else {
+      int64_t extent = getDigitExtent(tensor, place);
+      segments.back().localAbove *= extent;
+      below *= extent;
+    }
+    previousHeld = holder.has_value();
   }
-  return group;
+  return segments;
 }
 
-Value BlockedTile::isAtPosition(const HoldingGroup &group, int64_t end) {
+Value BlockedTile::getPosition(const HeldSegment &segment) {
   auto scalarType = RankedTensorType::get({}, builder.getI64Type());
-  return builder.create<stablehlo::CompareOp>(
-      loc, group.position, buildSplat(builder, loc, scalarType, end),
-      stablehlo::ComparisonDirection::EQ);
+  Value position;
+  for (size_t meshDigit : segment.meshDigits) {
+    Value coordinate = context.deviceCoordinates[meshDigit];
+    if (!position) {
+      position = coordinate;
+      continue;
+    }
+    Value extent = buildSplat(builder, loc, scalarType,
+                              assignment.mesh.digits[meshDigit].extent);
+    Value scaled = builder.create<stablehlo::MulOp>(loc, position, extent);
+    position = builder.create<stablehlo::AddOp>(loc, scaled, coordinate);
+  }
+  return position;
 }
 
 Value BlockedTile::sliceRun(Value blocked, int64_t dimension, int64_t start,
@@ -261,39 +256,69 @@ BlockedTile::getStripPermutation(int64_t dimension, int64_t blockedRank) const {
   return permutation;
 }
 
-Value BlockedTile::moveLocalBlocks(Value array, int64_t offset,
-                                   Boundary boundary) {
+Value BlockedTile::moveLocalBlocks(Value array, int64_t count, int64_t offset,
+                                   Boundary boundary, Value entering) {
   auto type = cast<RankedTensorType>(array.getType());
-  if (boundary == Boundary::Periodic) {
-    // The block moved out at one end enters at the other.
-    int64_t blocks = type.getDimSize(0);
-    auto rows = [&](int64_t start, int64_t end) -> Value {
-      return builder.create<stablehlo::SliceOp>(
-          loc, array, builder.getDenseI64ArrayAttr({start, 0, 0}),
-          builder.getDenseI64ArrayAttr(
-              {end, type.getDimSize(1), type.getDimSize(2)}),
-          builder.getDenseI64ArrayAttr({1, 1, 1}));
-    };
-    int64_t cut = offset > 0 ? blocks - 1 : 1;
-    Value head = rows(cut, blocks);
-    Value tail = rows(0, cut);
-    return builder.create<stablehlo::ConcatenateOp>(loc, ValueRange{head, tail},
-                                                    0);
+  if (count == 1) {
+    if (entering)
+      return entering;
+    if (boundary == Boundary::Periodic)
+      return array;
   }
-  Value zero = buildSplat(builder, loc,
-                          RankedTensorType::get({}, type.getElementType()), 0);
-  int64_t blocks = type.getDimSize(0);
-  Value padded = builder.create<stablehlo::PadOp>(
-      loc, array, zero,
-      builder.getDenseI64ArrayAttr({offset > 0 ? 1 : 0, 0, 0}),
-      builder.getDenseI64ArrayAttr({offset > 0 ? 0 : 1, 0, 0}),
-      builder.getDenseI64ArrayAttr({0, 0, 0}));
-  int64_t start = offset > 0 ? 0 : 1;
-  return builder.create<stablehlo::SliceOp>(
-      loc, padded, builder.getDenseI64ArrayAttr({start, 0, 0}),
-      builder.getDenseI64ArrayAttr(
-          {start + blocks, type.getDimSize(1), type.getDimSize(2)}),
-      builder.getDenseI64ArrayAttr({1, 1, 1}));
+  // Rows of blocks are a leading axis of their own only when there are
+  // several, so that a single row keeps the array's shape.
+  int64_t rows = type.getDimSize(0) / count;
+  LocalTile view(context, array);
+  if (rows > 1)
+    view.reshape({rows, count, type.getDimSize(1), type.getDimSize(2)});
+  auto viewType = cast<RankedTensorType>(view.get().getType());
+  int64_t rank = viewType.getRank();
+  int64_t axis = rows > 1 ? 1 : 0;
+  auto blocks = [&](Value from, int64_t start, int64_t end) -> Value {
+    SmallVector<int64_t> starts(rank, 0), limits(viewType.getShape());
+    starts[axis] = start;
+    limits[axis] = end;
+    return builder.create<stablehlo::SliceOp>(
+        loc, from, builder.getDenseI64ArrayAttr(starts),
+        builder.getDenseI64ArrayAttr(limits),
+        builder.getDenseI64ArrayAttr(SmallVector<int64_t>(rank, 1)));
+  };
+  // The free slot is the first when moving later, the last when moving
+  // earlier.
+  int64_t cut = offset > 0 ? count - 1 : 1;
+  Value moved;
+  if (entering) {
+    Value kept = offset > 0 ? blocks(view.get(), 0, cut)
+                            : blocks(view.get(), cut, count);
+    SmallVector<int64_t> enteringShape(viewType.getShape());
+    enteringShape[axis] = 1;
+    LocalTile enteringTile(context, entering);
+    enteringTile.reshape(enteringShape);
+    SmallVector<Value> pieces{kept, enteringTile.get()};
+    if (offset > 0)
+      std::swap(pieces[0], pieces[1]);
+    moved = builder.create<stablehlo::ConcatenateOp>(loc, pieces, axis);
+  } else if (boundary == Boundary::Periodic) {
+    // The block moved out at one end enters at the other.
+    Value head = blocks(view.get(), cut, count);
+    Value tail = blocks(view.get(), 0, cut);
+    moved = builder.create<stablehlo::ConcatenateOp>(
+        loc, ValueRange{head, tail}, axis);
+  } else {
+    Value zero = buildSplat(
+        builder, loc, RankedTensorType::get({}, type.getElementType()), 0);
+    SmallVector<int64_t> low(rank, 0), high(rank, 0);
+    (offset > 0 ? low : high)[axis] = 1;
+    Value padded = builder.create<stablehlo::PadOp>(
+        loc, view.get(), zero, builder.getDenseI64ArrayAttr(low),
+        builder.getDenseI64ArrayAttr(high),
+        builder.getDenseI64ArrayAttr(SmallVector<int64_t>(rank, 0)));
+    int64_t start = offset > 0 ? 0 : 1;
+    moved = blocks(padded, start, start + count);
+  }
+  LocalTile result(context, moved);
+  result.reshape(type.getShape());
+  return result.get();
 }
 
 std::pair<Value, Value>
@@ -316,76 +341,138 @@ BlockedTile::shiftBothWaysOnPair(Value first, Value last,
   return {otherLast, otherFirst};
 }
 
+SmallVector<Value> BlockedTile::exchangeStrips(int64_t dimension,
+                                               ArrayRef<Side> sides,
+                                               ArrayRef<Value> sent,
+                                               Boundary boundary) {
+  int64_t localBlocks = dimensions[dimension].localBlocks;
+  SmallVector<HeldSegment> segments = getHeldSegments(dimension);
+  // With nothing held, the device's own blocks are the whole dimension.
+  if (segments.empty())
+    return llvm::map_to_vector(llvm::zip_equal(sides, sent), [&](auto pair) {
+      auto [side, strips] = pair;
+      return moveLocalBlocks(strips, localBlocks, side == Side::After ? -1 : 1,
+                             boundary);
+    });
+
+  // received[i]: from the top level down, the strips of the local blocks
+  // whose neighbour on sides[i] is found at this level or above, those with
+  // L1..Lj at their end values.
+  SmallVector<Value> received(sides.size());
+  for (int64_t level = segments.size() - 1; level >= 0; --level) {
+    const HeldSegment &segment = segments[level];
+    SmallVector<MeshDigit> group;
+    for (size_t meshDigit : segment.meshDigits)
+      group.push_back(assignment.mesh.digits[meshDigit]);
+    int64_t size = 1;
+    for (const MeshDigit &digit : group)
+      size *= digit.extent;
+    // A shift at level j > 0 carries from T0..Tj-1, which follow Tj in the
+    // shift's group, major first.
+    int64_t carried = 0;
+    for (const HeldSegment &lower :
+         llvm::reverse(ArrayRef(segments).take_front(level)))
+      for (size_t meshDigit : lower.meshDigits) {
+        group.push_back(assignment.mesh.digits[meshDigit]);
+        ++carried;
+      }
+
+    // What travels: the strips of the local blocks with L1..Lj at the end
+    // the neighbour on that side reaches across, as [above x Lj+1, width,
+    // rest].
+    int64_t below = segment.localBelow;
+    SmallVector<Value> parts;
+    for (auto [side, strips] : llvm::zip_equal(sides, sent)) {
+      if (below == 1) {
+        parts.push_back(strips);
+        continue;
+      }
+      // Not a LocalTile: it would fold away `strips`' own reshape while no
+      // level has read it yet, and the next level reads it.
+      auto type = cast<RankedTensorType>(strips.getType());
+      int64_t width = type.getDimSize(1), rest = type.getDimSize(2);
+      Value rows = builder.create<stablehlo::ReshapeOp>(
+          loc, type.clone({localBlocks / below, below, width * rest}), strips);
+      int64_t start = side == Side::After ? 0 : below - 1;
+      LocalTile part(context, buildUnitSlice(builder, loc, rows, 1, start));
+      part.reshape({localBlocks / below, width, rest});
+      parts.push_back(part.get());
+    }
+
+    // The neighbour after is a step on, so its strips shift back (-1). Above
+    // level 0 the two sides' shifts have disjoint sources and targets and
+    // could share one permute, at the cost of a per-device choice of what to
+    // send; they stay two.
+    SmallVector<Value> arrived(sides.size());
+    if (sides.size() == 2 && carried == 0 && size == 2) {
+      assert(sides[0] == Side::Before && sides[1] == Side::After &&
+             "two sides come as {Before, After}");
+      std::tie(arrived[0], arrived[1]) =
+          shiftBothWaysOnPair(/*first=*/parts[1], /*last=*/parts[0], group);
+    } else {
+      for (auto [index, side] : llvm::enumerate(sides))
+        arrived[index] =
+            buildShiftPermute(context, parts[index], group,
+                              side == Side::After ? -1 : 1, carried);
+    }
+
+    // On the devices at Tj's end, what arrived comes from the start of Tj,
+    // so it moves one local block along Lj+1, and the block past Lj+1's end
+    // is the level above's. A periodic top level with a single block along
+    // Lj+1 moves nothing.
+    Value position;
+    for (auto [index, side] : llvm::enumerate(sides)) {
+      Value entering = received[index];
+      if (!entering && boundary == Boundary::Periodic &&
+          segment.localAbove == 1) {
+        received[index] = arrived[index];
+        continue;
+      }
+      bool after = side == Side::After;
+      Value moved = moveLocalBlocks(arrived[index], segment.localAbove,
+                                    after ? -1 : 1, boundary, entering);
+      if (!position)
+        position = getPosition(segment);
+      Value end =
+          buildSplat(builder, loc, cast<RankedTensorType>(position.getType()),
+                     after ? size - 1 : 0);
+      Value atEnd = builder.create<stablehlo::CompareOp>(
+          loc, position, end, stablehlo::ComparisonDirection::EQ);
+      received[index] = builder.create<stablehlo::SelectOp>(loc, atEnd, moved,
+                                                            arrived[index]);
+    }
+  }
+  return received;
+}
+
 std::pair<Value, Value> BlockedTile::neighbourStrips(Value blocked,
                                                      int64_t dimension,
                                                      int64_t width,
                                                      Boundary boundary) {
   auto type = cast<RankedTensorType>(blocked.getType());
   int64_t runLength = type.getDimSize(getRunAxis(dimension));
-  HoldingGroup group = getHoldingGroup(dimension);
-
+  // The block after sends its first strips, the block before its last.
   SmallVector<int64_t> stripShape;
   Value first = toStripArray(blocked, dimension, 0, width, stripShape);
   Value last =
       toStripArray(blocked, dimension, runLength - width, width, stripShape);
-  // The strips before are the last strips of the device before in the group,
-  // the ones after the first strips of the device after it. The first device
-  // takes its blocks' strips before from the last device's previous local
-  // blocks, and the last its strips after from the first's next.
-  Value fromBefore, fromAfter;
-  if (group.size == 2) {
-    std::tie(fromBefore, fromAfter) =
-        shiftBothWaysOnPair(first, last, group.digits);
-  } else {
-    fromBefore = buildShiftPermute(context, last, group.digits, 1);
-    fromAfter = buildShiftPermute(context, first, group.digits, -1);
-  }
-  Value atStart = isAtPosition(group, 0);
-  Value movedBefore = moveLocalBlocks(fromBefore, 1, boundary);
-  Value before = builder.create<stablehlo::SelectOp>(loc, atStart, movedBefore,
-                                                     fromBefore);
-  Value atLast = isAtPosition(group, group.size - 1);
-  Value movedAfter = moveLocalBlocks(fromAfter, -1, boundary);
-  Value after =
-      builder.create<stablehlo::SelectOp>(loc, atLast, movedAfter, fromAfter);
-  Value beforeStrips = fromStripArray(before, dimension, stripShape);
-  Value afterStrips = fromStripArray(after, dimension, stripShape);
-  return {beforeStrips, afterStrips};
+  SmallVector<Value> strips = exchangeStrips(
+      dimension, {Side::Before, Side::After}, {last, first}, boundary);
+  Value before = fromStripArray(strips[0], dimension, stripShape);
+  Value after = fromStripArray(strips[1], dimension, stripShape);
+  return {before, after};
 }
 
 Value BlockedTile::neighbourStrip(Value blocked, int64_t dimension, Side side,
                                   int64_t width, Boundary boundary) {
   auto type = cast<RankedTensorType>(blocked.getType());
   int64_t runLength = type.getDimSize(getRunAxis(dimension));
-  // A periodic dimension with one local block needs no move at the group's
-  // ends, so no position either.
-  bool movesAtEnd =
-      boundary != Boundary::Periodic || dimensions[dimension].localBlocks > 1;
-  HoldingGroup group = getHoldingGroup(dimension, movesAtEnd);
-
-  // A block's strip after is the first of the next block, from the device
-  // after in the group; its strip before is the last of the previous block,
-  // from the device before.
   bool after = side == Side::After;
-  int64_t offset = after ? -1 : 1;
   SmallVector<int64_t> stripShape;
   Value strips = toStripArray(blocked, dimension, after ? 0 : runLength - width,
                               width, stripShape);
   Value received =
-      group.digits.empty()
-          ? strips
-          : buildShiftPermute(context, strips, group.digits, offset);
-  if (movesAtEnd) {
-    Value moved = moveLocalBlocks(received, offset, boundary);
-    if (group.digits.empty()) {
-      // The device is at both ends of a group of one.
-      received = moved;
-    } else {
-      Value atEnd = isAtPosition(group, after ? group.size - 1 : 0);
-      received =
-          builder.create<stablehlo::SelectOp>(loc, atEnd, moved, received);
-    }
-  }
+      exchangeStrips(dimension, {side}, {strips}, boundary).front();
   return fromStripArray(received, dimension, stripShape);
 }
 

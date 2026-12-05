@@ -1448,7 +1448,7 @@ module @negative_rotate_wider_than_run {
       -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
       axes (%rows : !axis.factor_group<32>, %columns : !axis.factor_group<8>) {
     ^bb0(%data: tensor<32x8xf32>):
-      // expected-error@below {{a rotate's base case moves one strip of min(amount, N - amount) elements between neighbouring blocks: its output is laid out as its input, and where a mesh digit holds the rotated dimension, no local digit sits between two held ones and the strip fits in a block's run}}
+      // expected-error@below {{a rotate's base case moves one strip of min(amount, N - amount) elements between neighbouring blocks: its output is laid out as its input, and where a mesh digit holds the rotated dimension, the strip fits in a block's run}}
       %t = distributed.Term "rotate"(%data) roles <([i, j])->([i, j]) {i=32, j=8}> params {amount = 5, dimension = 0} {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>} : (tensor<32x8xf32>) -> tensor<32x8xf32>
       distributed.DistributedYield (%t : tensor<32x8xf32>)
     }

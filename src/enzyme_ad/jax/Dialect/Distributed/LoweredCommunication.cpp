@@ -89,22 +89,30 @@ int64_t encodeAxes(ArrayRef<int64_t> coordinates,
   return device;
 }
 
-// The source-target pairs of a shift by `offset` over `group` (major first),
-// one per device of the mesh with axes `axes`.
+// The source-target pairs of a shift by `offset` over `group` (major first)
+// on the mesh with axes `axes`, one per device whose shift carries out of the
+// group's `carried` minor digits (every device when `carried` is 0).
 SmallVector<int64_t> buildShiftPairs(ArrayRef<MeshDigit> group, int64_t offset,
+                                     size_t carried,
                                      ArrayRef<PhysicalCommAxisType> axes) {
-  int64_t groupSize = 1;
+  int64_t groupSize = 1, carriedSize = 1;
   for (const MeshDigit &digit : group)
     groupSize *= digit.extent;
+  for (const MeshDigit &digit : group.take_back(carried))
+    carriedSize *= digit.extent;
+  // The carried digits' value on a source whose shift carries out of them.
+  int64_t carrying = offset > 0 ? carriedSize - 1 : 0;
   int64_t deviceCount = getDenseDeviceCount(axes);
   SmallVector<int64_t> pairs;
-  pairs.reserve(2 * deviceCount);
+  pairs.reserve(2 * deviceCount / carriedSize);
   for (int64_t device = 0; device < deviceCount; ++device) {
     SmallVector<int64_t> coordinates = decodeAxes(device, axes);
     int64_t position = 0;
     for (const MeshDigit &digit : group)
       position =
           position * digit.extent + digitValue(coordinates[digit.axis], digit);
+    if (position % carriedSize != carrying)
+      continue;
     int64_t shifted = ((position + offset) % groupSize + groupSize) % groupSize;
     for (const MeshDigit &digit : llvm::reverse(group)) {
       int64_t old = digitValue(coordinates[digit.axis], digit);
@@ -391,9 +399,10 @@ void assignFreshChannel(Operation *op) {
 }
 
 Value buildShiftPermute(LoweringContext &context, Value value,
-                        ArrayRef<MeshDigit> group, int64_t offset) {
+                        ArrayRef<MeshDigit> group, int64_t offset,
+                        size_t carried) {
   assert(std::abs(offset) == 1 && "only shifts by one are built");
-  assert(!group.empty() && "a shift crosses at least one digit");
+  assert(carried < group.size() && "a shift crosses a digit above the carry");
   [[maybe_unused]] std::optional<size_t> chunkAxis = getChunkAxis(context.mesh);
   assert(llvm::none_of(
              group,
@@ -404,17 +413,23 @@ Value buildShiftPermute(LoweringContext &context, Value value,
 
   // A shift by one carries into digit j only when every digit minor to it
   // wraps, which happens on one in (the product of their extents) devices.
+  // Only the devices that carry out of the carried digits send, and they
+  // cross every carried digit.
   CommunicationSummary summary{PrimitiveKind::Permute, {}, bytes, bytes};
+  int64_t carriedSize = 1;
+  for (const MeshDigit &digit : group.take_back(carried))
+    carriedSize *= digit.extent;
   int64_t minorSize = 1;
-  for (const MeshDigit &digit : llvm::reverse(group)) {
-    summary.digits.push_back({digit, 1.0 / minorSize});
+  for (auto [index, digit] : llvm::enumerate(llvm::reverse(group))) {
+    summary.digits.push_back(
+        {digit, 1.0 / (index < carried ? carriedSize : minorSize)});
     minorSize *= digit.extent;
   }
   std::reverse(summary.digits.begin(), summary.digits.end());
 
   SmallVector<int64_t> pairs;
   if (context.emitDeviceIds)
-    pairs = buildShiftPairs(group, offset, getRealAxes(context.mesh));
+    pairs = buildShiftPairs(group, offset, carried, getRealAxes(context.mesh));
   auto permute = context.builder.create<stablehlo::CollectivePermuteOp>(
       context.loc, value.getType(), value, makePairs(mlirContext, pairs),
       stablehlo::ChannelHandleAttr());
