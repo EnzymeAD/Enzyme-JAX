@@ -108,16 +108,6 @@ static Value createMpiPtrConstant(OpBuilder &builder, Location loc,
       addr.getResult());
 }
 
-// Marks the JIT call for `lower-jit`, which orders the marked calls.
-
-template <typename... Args>
-static void replaceWithOrderedJITCall(ConversionPatternRewriter &rewriter,
-                                      Operation *op, Args &&...args) {
-  auto call = rewriter.replaceOpWithNewOp<mlir::enzymexla::JITCallOp>(
-      op, std::forward<Args>(args)...);
-  call->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
-}
-
 // void *convertMlirTypeToMpiDatatype(Type type, bool allow_cast = false) {
 //   const char *name = convertMlirTypeToMpiDatatypeName(type, allow_cast);
 //   return nullptr;
@@ -522,8 +512,8 @@ struct LowerCommMpiCommSplitOpToJIT
             /*operandIndex=*/3,
             /*operandTupleIndices=*/ArrayRef<int64_t>{})});
 
-    replaceWithOrderedJITCall(
-        rewriter, op, type_tensor_i64,
+    auto jitOp = rewriter.replaceOpWithNewOp<mlir::enzymexla::JITCallOp>(
+        op, type_tensor_i64,
         mlir::FlatSymbolRefAttr::get(context, wrapper_name),
         ValueRange{comm, color, key, newcomm_placeholder},
         /*backend_config=*/rewriter.getStringAttr(""),
@@ -532,6 +522,7 @@ struct LowerCommMpiCommSplitOpToJIT
         /*res_attrs=*/nullptr,
         /*output_operand_aliases=*/aliases,
         /*xla_side_effect_free=*/nullptr);
+    jitOp->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
 
     return success();
   }
@@ -605,15 +596,16 @@ struct LowerCommMpiBarrierOpToJIT
     auto comm = adaptor.getComm();
 
     // TODO revise if it is side effect free
-    replaceWithOrderedJITCall(
-        rewriter, op, TypeRange{},
-        mlir::FlatSymbolRefAttr::get(context, wrapper_name), ValueRange{comm},
+    auto jitOp = rewriter.replaceOpWithNewOp<mlir::enzymexla::JITCallOp>(
+        op, TypeRange{}, mlir::FlatSymbolRefAttr::get(context, wrapper_name),
+        ValueRange{comm},
         /*backend_config=*/rewriter.getStringAttr(""),
         /*operand_layouts=*/nullptr,
         /*arg_attrs=*/nullptr,
         /*res_attrs=*/nullptr,
         /*output_operand_aliases=*/nullptr,
         /*xla_side_effect_free=*/nullptr);
+    jitOp->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
 
     return success();
   }
@@ -740,9 +732,8 @@ struct LowerCommMpiSendOpToJIT : public OpConversionPattern<comm::MpiSendOp> {
             type_tensor_i64, reinterpret_cast<int64_t>(datatype_val.get()))));
 
     // TODO revise if it is side effect free
-    replaceWithOrderedJITCall(
-        rewriter, op, TypeRange{},
-        mlir::FlatSymbolRefAttr::get(context, wrapper_name),
+    auto jitOp = rewriter.replaceOpWithNewOp<mlir::enzymexla::JITCallOp>(
+        op, TypeRange{}, mlir::FlatSymbolRefAttr::get(context, wrapper_name),
         ValueRange{buffer, count, datatype, dest, tag, comm},
         /*backend_config=*/rewriter.getStringAttr(""),
         /*operand_layouts=*/nullptr,
@@ -750,6 +741,7 @@ struct LowerCommMpiSendOpToJIT : public OpConversionPattern<comm::MpiSendOp> {
         /*res_attrs=*/nullptr,
         /*output_operand_aliases=*/nullptr,
         /*xla_side_effect_free=*/nullptr);
+    jitOp->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
 
     return success();
   }
@@ -1057,9 +1049,8 @@ struct LowerCommMpiRecvOpToJIT : public OpConversionPattern<comm::MpiRecvOp> {
             /*operandTupleIndices=*/ArrayRef<int64_t>{})});
 
     // TODO revise if it is side effect free
-    replaceWithOrderedJITCall(
-        rewriter, op, type_buffer,
-        mlir::FlatSymbolRefAttr::get(context, wrapper_name),
+    auto jitOp = rewriter.replaceOpWithNewOp<mlir::enzymexla::JITCallOp>(
+        op, type_buffer, mlir::FlatSymbolRefAttr::get(context, wrapper_name),
         ValueRange{buffer_placeholder, count, datatype, src, tag, comm},
         /*backend_config=*/rewriter.getStringAttr(""),
         /*operand_layouts=*/nullptr,
@@ -1067,6 +1058,7 @@ struct LowerCommMpiRecvOpToJIT : public OpConversionPattern<comm::MpiRecvOp> {
         /*res_attrs=*/nullptr,
         /*output_operand_aliases=*/aliases,
         /*xla_side_effect_free=*/nullptr);
+    jitOp->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
 
     return success();
   }
@@ -1239,8 +1231,7 @@ struct LowerCommMpiIrecvOpToJIT : public OpConversionPattern<comm::MpiIrecvOp> {
         /*output_operand_aliases=*/aliases,
         /*xla_side_effect_free=*/nullptr);
     jitOp->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
-    rewriter.replaceOpWithMultiple(op,
-                                   ArrayRef<ValueRange>{jitOp.getResults()});
+    rewriter.replaceOpWithMultiple(op, {jitOp.getResults()});
 
     return success();
   }
@@ -1614,9 +1605,8 @@ struct LowerCommMpiAllreduceOpToJIT
             /*operandTupleIndices=*/ArrayRef<int64_t>{})});
 
     // TODO revise if it is side effect free
-    replaceWithOrderedJITCall(
-        rewriter, op, type_buffer,
-        mlir::FlatSymbolRefAttr::get(context, wrapper_name),
+    auto jitOp = rewriter.replaceOpWithNewOp<mlir::enzymexla::JITCallOp>(
+        op, type_buffer, mlir::FlatSymbolRefAttr::get(context, wrapper_name),
         ValueRange{sendbuf, recvbuf_placeholder, count, datatype, mpi_op, comm},
         /*backend_config=*/rewriter.getStringAttr(""),
         /*operand_layouts=*/nullptr,
@@ -1624,6 +1614,7 @@ struct LowerCommMpiAllreduceOpToJIT
         /*res_attrs=*/nullptr,
         /*output_operand_aliases=*/aliases,
         /*xla_side_effect_free=*/nullptr);
+    jitOp->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
 
     return success();
   }
@@ -1751,9 +1742,8 @@ struct LowerCommMpiBcastOpToJIT : public OpConversionPattern<comm::MpiBcastOp> {
             /*operandTupleIndices=*/ArrayRef<int64_t>{})});
 
     // TODO revise if it is side effect free
-    replaceWithOrderedJITCall(
-        rewriter, op, type_buffer,
-        mlir::FlatSymbolRefAttr::get(context, wrapper_name),
+    auto jitOp = rewriter.replaceOpWithNewOp<mlir::enzymexla::JITCallOp>(
+        op, type_buffer, mlir::FlatSymbolRefAttr::get(context, wrapper_name),
         ValueRange{buffer, count, datatype, root, comm},
         /*backend_config=*/rewriter.getStringAttr(""),
         /*operand_layouts=*/nullptr,
@@ -1761,6 +1751,7 @@ struct LowerCommMpiBcastOpToJIT : public OpConversionPattern<comm::MpiBcastOp> {
         /*res_attrs=*/nullptr,
         /*output_operand_aliases=*/aliases,
         /*xla_side_effect_free=*/nullptr);
+    jitOp->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
 
     return success();
   }
@@ -2186,8 +2177,8 @@ struct LowerCommNcclSendOpToJIT : public OpConversionPattern<comm::NcclSendOp> {
     std::string wrapper_name = getOrCreateNcclSendRecvWrapper(
         rewriter, op->getParentOfType<ModuleOp>(), op.getLoc(), "ncclSend");
 
-    replaceWithOrderedJITCall(
-        rewriter, op, TypeRange{},
+    auto jitOp = rewriter.replaceOpWithNewOp<mlir::enzymexla::JITCallOp>(
+        op, TypeRange{},
         mlir::FlatSymbolRefAttr::get(op->getContext(), wrapper_name), *operands,
         /*backend_config=*/rewriter.getStringAttr(""),
         /*operand_layouts=*/nullptr,
@@ -2195,6 +2186,7 @@ struct LowerCommNcclSendOpToJIT : public OpConversionPattern<comm::NcclSendOp> {
         /*res_attrs=*/nullptr,
         /*output_operand_aliases=*/nullptr,
         /*xla_side_effect_free=*/nullptr);
+    jitOp->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
 
     return success();
   }
@@ -2230,8 +2222,8 @@ struct LowerCommNcclRecvOpToJIT : public OpConversionPattern<comm::NcclRecvOp> {
             /*operandIndex=*/0,
             /*operandTupleIndices=*/ArrayRef<int64_t>{})});
 
-    replaceWithOrderedJITCall(
-        rewriter, op, type_buffer,
+    auto jitOp = rewriter.replaceOpWithNewOp<mlir::enzymexla::JITCallOp>(
+        op, type_buffer,
         mlir::FlatSymbolRefAttr::get(op->getContext(), wrapper_name), *operands,
         /*backend_config=*/rewriter.getStringAttr(""),
         /*operand_layouts=*/nullptr,
@@ -2239,6 +2231,7 @@ struct LowerCommNcclRecvOpToJIT : public OpConversionPattern<comm::NcclRecvOp> {
         /*res_attrs=*/nullptr,
         /*output_operand_aliases=*/aliases,
         /*xla_side_effect_free=*/nullptr);
+    jitOp->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
 
     return success();
   }
@@ -2337,15 +2330,16 @@ struct LowerCommNcclGroupOpToJIT
       LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
     }
 
-    replaceWithOrderedJITCall(
-        rewriter, op, op.getResultTypes(),
-        FlatSymbolRefAttr::get(context, wrapper_name), operands,
+    auto jitOp = rewriter.replaceOpWithNewOp<mlir::enzymexla::JITCallOp>(
+        op, op.getResultTypes(), FlatSymbolRefAttr::get(context, wrapper_name),
+        operands,
         /*backend_config=*/rewriter.getStringAttr(""),
         /*operand_layouts=*/nullptr,
         /*arg_attrs=*/nullptr,
         /*res_attrs=*/nullptr,
         /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
         /*xla_side_effect_free=*/nullptr);
+    jitOp->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
     return success();
   }
 };
