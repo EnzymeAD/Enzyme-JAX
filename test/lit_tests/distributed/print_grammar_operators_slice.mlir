@@ -52,6 +52,17 @@ func.func @wide_slice_stays_local(%a: tensor<8x4xf32>) -> tensor<5x4xf32> {
 
 // -----
 
+// A narrow and a wide sliced dimension in one slice: the narrow rows reduce,
+// and the wide columns keep Shardy's permutation factor, which appears as two
+// local factors, 8 on the operand and 6 on the result.
+// CHECK: remark: grammar sdy.stablehlo.slice axes #distributed.operator_axes<([i, k])->([j, l]) {i=8, j=1, k=8, l=6}> signature [reduce(add), parallel, local, local]
+func.func @narrow_and_wide_dimensions(%a: tensor<8x8xf32>) -> tensor<1x6xf32> {
+  %0 = stablehlo.slice %a [3:4, 1:7] : (tensor<8x8xf32>) -> tensor<1x6xf32>
+  return %0 : tensor<1x6xf32>
+}
+
+// -----
+
 // A slice nested in a region of another op, where its base case can't read
 // the device coordinates, keeps Shardy's rule.
 // CHECK: remark: grammar sdy.stablehlo.slice

@@ -641,6 +641,99 @@ distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!px, !py]
 }
 """
 
+# Two slices that hold a narrow sliced dimension, as bound distributed IR on a
+# mesh of two axes of 4, each kernel followed by the edge that sums its
+# partial result over both mesh axes:
+# - layer 13 of a 32x4x8 stack whose layers are held on both mesh axes,
+#   major, above a device-local factor of 2: the window lies in block 6, so
+#   the device at coordinates (1, 2) slices its local layer 1 (one-block
+#   form). Unequal coordinates catch a mask that swaps the axes;
+# - columns 2, 5, 8 and 11 (2:14:3) and rows 1:7 of an 8x32 matrix whose
+#   columns are held the same way: the columns lie in blocks 1, 2, 4 and 5 at
+#   local columns 0, 1, 0 and 1, each owned by another device (general form),
+#   and the rows, wider than half, are sliced locally.
+SLICE_UNIT = """
+!px = !distributed.physical_comm_axis<4, 4>
+!py = !distributed.physical_comm_axis<4, 1>
+!l2 = !distributed.device_local_axis<2>
+!l4 = !distributed.device_local_axis<4>
+!l6 = !distributed.device_local_axis<6>
+!l8 = !distributed.device_local_axis<8>
+module {
+distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!px, !py]
+%mesh:2 = distributed.GetPhysicalMeshAxes @mesh0 : !px, !py
+%fx = axis.factor %mesh#0 : !px <4, 1>
+%fy = axis.factor %mesh#1 : !py <4, 1>
+%la = distributed.DeviceLocalAxis 2 : <2>
+%fa = axis.factor %la : !l2 <2, 1>
+%lb = distributed.DeviceLocalAxis 2 : <2>
+%fb = axis.factor %lb : !l2 <2, 1>
+%lh = distributed.DeviceLocalAxis 4 : <4>
+%fh = axis.factor %lh : !l4 <4, 1>
+%le = distributed.DeviceLocalAxis 8 : <8>
+%fe = axis.factor %le : !l8 <8, 1>
+%lr = distributed.DeviceLocalAxis 8 : <8>
+%fr = axis.factor %lr : !l8 <8, 1>
+%lk = distributed.DeviceLocalAxis 6 : <6>
+%fk = axis.factor %lk : !l6 <6, 1>
+%lw = distributed.DeviceLocalAxis 4 : <4>
+%fw = axis.factor %lw : !l4 <4, 1>
+%sx = axis.product (%fx : !axis.axis_factor<!px, 4, 1>)
+%sy = axis.product (%fy : !axis.axis_factor<!py, 4, 1>)
+%sa = axis.product (%fa : !axis.axis_factor<!l2, 2, 1>)
+%sb = axis.product (%fb : !axis.axis_factor<!l2, 2, 1>)
+%heads = axis.product (%fh : !axis.axis_factor<!l4, 4, 1>)
+%embed = axis.product (%fe : !axis.axis_factor<!l8, 8, 1>)
+%rows = axis.product (%fr : !axis.axis_factor<!l8, 8, 1>)
+%kept_rows = axis.product (%fk : !axis.axis_factor<!l6, 6, 1>)
+%window = axis.product (%fw : !axis.axis_factor<!l4, 4, 1>)
+%none = axis.product ()
+%held = axis.product (%fx : !axis.axis_factor<!px, 4, 1>, %fy : !axis.axis_factor<!py, 4, 1>)
+%layers = axis.product (%fx : !axis.axis_factor<!px, 4, 1>, %fy : !axis.axis_factor<!py, 4, 1>, %fa : !axis.axis_factor<!l2, 2, 1>)
+%columns = axis.product (%fx : !axis.axis_factor<!px, 4, 1>, %fy : !axis.axis_factor<!py, 4, 1>, %fb : !axis.axis_factor<!l2, 2, 1>)
+%layer_partial = axis.product (%fh : !axis.axis_factor<!l4, 4, 1>, %fe : !axis.axis_factor<!l8, 8, 1>, %fx : !axis.axis_factor<!px, 4, 1>, %fy : !axis.axis_factor<!py, 4, 1>)
+%layer_summed = axis.product (%fh : !axis.axis_factor<!l4, 4, 1>, %fe : !axis.axis_factor<!l8, 8, 1>)
+%layer_map = axis.map %layer_summed to %layer_summed : [!axis.factor_group<32>] [!axis.factor_group<32>]
+%column_partial = axis.product (%fk : !axis.axis_factor<!l6, 6, 1>, %fw : !axis.axis_factor<!l4, 4, 1>, %fx : !axis.axis_factor<!px, 4, 1>, %fy : !axis.axis_factor<!py, 4, 1>)
+%column_summed = axis.product (%fk : !axis.axis_factor<!l6, 6, 1>, %fw : !axis.axis_factor<!l4, 4, 1>)
+%column_map = axis.map %column_summed to %column_summed : [!axis.factor_group<24>] [!axis.factor_group<24>]
+"distributed.DistributedFunction"(%layers, %heads, %embed, %rows, %columns, %none, %kept_rows, %window) <{argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1], [2]] : unreduced_axes = []>, <dim_partitioning_axes = [[3], [4]] : unreduced_axes = []>]>, function_type = (tensor<32x4x8xf32>, tensor<8x32xf32>) -> (tensor<1x4x8xf32>, tensor<6x4xf32>), output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[5], [1], [2]] : unreduced_axes = []>, <dim_partitioning_axes = [[6], [7]] : unreduced_axes = []>]>, sym_name = "main"}> ({
+^bb0(%s: tensor<32x4x8xf32>, %m: tensor<8x32xf32>):
+  %stack = distributed.CastGlobalToLocal %s axes (%layers : !axis.factor_group<32>, %heads : !axis.factor_group<4>, %embed : !axis.factor_group<8>) : tensor<32x4x8xf32> -> tensor<1x1x1xf32>
+  %matrix = distributed.CastGlobalToLocal %m axes (%rows : !axis.factor_group<8>, %columns : !axis.factor_group<32>) : tensor<8x32xf32> -> tensor<1x1xf32>
+  %k1 = distributed.DistributedKernel (%stack : tensor<1x1x1xf32>) <[<dim_partitioning_axes = [[0, 1, 2], [3], [4]] : unreduced_axes = []>]>
+    -> (tensor<1x1x1xf32>) <[<dim_partitioning_axes = [[], [3], [4]] : unreduced_axes = []>]>
+    axes (%sx : !axis.factor_group<4>, %sy : !axis.factor_group<4>, %sa : !axis.factor_group<2>, %heads : !axis.factor_group<4>, %embed : !axis.factor_group<8>) {
+  ^bb0(%arg0: tensor<32x4x8xf32>):
+    %layer = stablehlo.slice %arg0 [13:14, 0:4, 0:8] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1, 2], [3], [4]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [3], [4]] : unreduced_axes = []>]>} : (tensor<32x4x8xf32>) -> tensor<1x4x8xf32>
+    distributed.DistributedYield (%layer : tensor<1x4x8xf32>)
+  }
+  %h1 = distributed.Collective %k1 : tensor<1x1x1xf32> on %layer_partial : <512> to tensor<1x1x1xf32> on %layer_summed : <32> reduces (%held : !axis.factor_group<16>) maps %layer_map : !axis.map {
+  ^bb0(%lhs: tensor<f32>, %rhs: tensor<f32>):
+    %sum = stablehlo.add %lhs, %rhs : tensor<f32>
+    stablehlo.return %sum : tensor<f32>
+  }
+  %r1 = distributed.Await %h1 : <tensor<1x1x1xf32>> -> tensor<1x1x1xf32>
+  %y1 = distributed.CastLocalToGlobal %r1 axes (%none : !axis.factor_group<1>, %heads : !axis.factor_group<4>, %embed : !axis.factor_group<8>) : tensor<1x1x1xf32> -> tensor<1x4x8xf32>
+  %k2 = distributed.DistributedKernel (%matrix : tensor<1x1xf32>) <[<dim_partitioning_axes = [[0], [1, 2, 3]] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) <[<dim_partitioning_axes = [[4], [5]] : unreduced_axes = []>]>
+    axes (%rows : !axis.factor_group<8>, %sx : !axis.factor_group<4>, %sy : !axis.factor_group<4>, %sb : !axis.factor_group<2>, %kept_rows : !axis.factor_group<6>, %window : !axis.factor_group<4>) {
+  ^bb0(%arg0: tensor<8x32xf32>):
+    %column = stablehlo.slice %arg0 [1:7, 2:14:3] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1, 2, 3]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[4], [5]] : unreduced_axes = []>]>} : (tensor<8x32xf32>) -> tensor<6x4xf32>
+    distributed.DistributedYield (%column : tensor<6x4xf32>)
+  }
+  %h2 = distributed.Collective %k2 : tensor<1x1xf32> on %column_partial : <384> to tensor<1x1xf32> on %column_summed : <24> reduces (%held : !axis.factor_group<16>) maps %column_map : !axis.map {
+  ^bb0(%lhs: tensor<f32>, %rhs: tensor<f32>):
+    %sum = stablehlo.add %lhs, %rhs : tensor<f32>
+    stablehlo.return %sum : tensor<f32>
+  }
+  %r2 = distributed.Await %h2 : <tensor<1x1xf32>> -> tensor<1x1xf32>
+  %y2 = distributed.CastLocalToGlobal %r2 axes (%kept_rows : !axis.factor_group<6>, %window : !axis.factor_group<4>) : tensor<1x1xf32> -> tensor<6x4xf32>
+  distributed.DistributedYield (%y1 : tensor<1x4x8xf32>, %y2 : tensor<6x4xf32>)
+}) : (!axis.factor_group<32>, !axis.factor_group<4>, !axis.factor_group<8>, !axis.factor_group<8>, !axis.factor_group<32>, !axis.factor_group<1>, !axis.factor_group<6>, !axis.factor_group<4>) -> ()
+}
+"""
+
 
 class PlannedUnit(NamedTuple):
     # Bound distributed IR whose @main holds the unit (or, in a chunked program
@@ -783,6 +876,19 @@ PLANNED_UNITS = {
         lambda table, ids, updates: (jnp.asarray(table).at[ids[:, 0]].add(updates),),
         exports=("all_reduce",),
         index_bound=64,
+    ),
+    # A layer of a stack and a strided column window of a matrix, each with
+    # its sliced dimension held: each device slices its own tile, selects 0
+    # where it doesn't own the window, and the edge sums, so only the window
+    # moves.
+    "slice_held_window": PlannedUnit(
+        SLICE_UNIT,
+        "",
+        16,
+        [((32, 4, 8), jnp.float32), ((8, 32), jnp.float32)],
+        lambda stack, matrix: (stack[13:14], matrix[1:7, 2:14:3]),
+        exports=("all_reduce",),
+        excludes=("all_gather", "all_to_all", "collective_permute"),
     ),
 }
 
