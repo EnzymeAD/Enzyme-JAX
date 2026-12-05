@@ -4,12 +4,12 @@
 func.func @send_recv(%send_buffer: tensor<4xf64>, %dst: tensor<i32>,
                      %src: tensor<i32>, %tag: tensor<i32>,
                      %comm: !comm.mpi.comm) -> (tensor<4xf64>, tensor<4xf64>) {
-  %send_request = comm.mpi.isend %send_buffer, %dst, %tag, %comm :
-      (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.request
+  %send_buffer_alias, %send_request = comm.mpi.isend %send_buffer, %dst, %tag, %comm :
+      (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<4xf64>, !comm.mpi.request)
   %recv_buffer, %recv_request = comm.mpi.irecv %src, %tag, %comm :
       (tensor<i32>, tensor<i32>, !comm.mpi.comm) ->
       (tensor<4xf64>, !comm.mpi.request)
-  %synced:2 = comm.mpi.waitall requests = (%send_request, %recv_request), buffers = (%send_buffer, %recv_buffer) : tensor<4xf64>, tensor<4xf64>
+  %synced:2 = comm.mpi.waitall requests = (%send_request, %recv_request), buffers = (%send_buffer_alias, %recv_buffer) : tensor<4xf64>, tensor<4xf64>
   return %synced#0, %synced#1 : tensor<4xf64>, tensor<4xf64>
 }
 
@@ -17,13 +17,13 @@ func.func @send_recv(%send_buffer: tensor<4xf64>, %dst: tensor<i32>,
 // sits between the request producers.
 func.func @moves_producers(%send_buffer: tensor<4xf64>, %peer: tensor<i32>,
                            %tag: tensor<i32>, %comm: !comm.mpi.comm) -> (tensor<4xf64>, tensor<4xf64>) {
-  %send_request = comm.mpi.isend %send_buffer, %peer, %tag, %comm :
-      (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.request
+  %send_buffer_alias, %send_request = comm.mpi.isend %send_buffer, %peer, %tag, %comm :
+      (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<4xf64>, !comm.mpi.request)
   %doubled = stablehlo.add %send_buffer, %send_buffer : tensor<4xf64>
   %recv_buffer, %recv_request = comm.mpi.irecv %peer, %tag, %comm :
       (tensor<i32>, tensor<i32>, !comm.mpi.comm) ->
       (tensor<4xf64>, !comm.mpi.request)
-  %synced:2 = comm.mpi.waitall requests = (%send_request, %recv_request), buffers = (%send_buffer, %recv_buffer) : tensor<4xf64>, tensor<4xf64>
+  %synced:2 = comm.mpi.waitall requests = (%send_request, %recv_request), buffers = (%send_buffer_alias, %recv_buffer) : tensor<4xf64>, tensor<4xf64>
   %sum = stablehlo.add %synced#1, %doubled : tensor<4xf64>
   return %synced#1, %sum : tensor<4xf64>, tensor<4xf64>
 }

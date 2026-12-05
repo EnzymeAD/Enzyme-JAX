@@ -220,7 +220,9 @@ struct LowerCommMpiIsendOpToStablehlo
         /*called_computations=*/nullptr,
         /*operand_layouts=*/nullptr,
         /*result_layouts=*/nullptr,
-        /*output_operand_aliases=*/nullptr,
+        /*output_operand_aliases=*/
+        rewriter.getArrayAttr({stablehlo::OutputOperandAliasAttr::get(
+            op->getContext(), {0}, 0, {})}),
         /*result_tilings*/ nullptr);
 
     return success();

@@ -2,11 +2,11 @@
 
 func.func @main(%buffer: tensor<4xf64>, %dst: tensor<i32>,
                 %tag: tensor<i32>, %comm: !comm.mpi.comm) {
-  %request = comm.mpi.isend %buffer, %dst, %tag, %comm :
-      (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.request
+  %buffer_alias, %request = comm.mpi.isend %buffer, %dst, %tag, %comm :
+      (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<4xf64>, !comm.mpi.request)
   comm.mpi.send %buffer, %dst, %tag, %comm :
       tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm
-  %synced = comm.mpi.wait %request, %buffer : tensor<4xf64>
+  %synced = comm.mpi.wait %request, %buffer_alias : tensor<4xf64>
   return
 }
 
