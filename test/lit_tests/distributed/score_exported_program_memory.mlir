@@ -278,3 +278,60 @@ func.func @main(%w: tensor<64xf32>, %step: tensor<f32>) -> (tensor<f32>, tensor<
   %next = stablehlo.abs %step : tensor<f32>
   return %loss, %u, %next : tensor<f32>, tensor<64xf32>, tensor<f32>
 }
+
+// -----
+
+// An optimization barrier's result is the buffer of the value it passes
+// through, so it adds nothing. Regions: r0 (negate x into a), r1 (the
+// barrier, b), r2 (receiving the first all-reduce) and r3 (receiving the
+// second, reading b and a again). a is held from r0 to r3, b nowhere. At r3,
+// over x's 256 bytes: a, the second all-reduce's operand (in flight there),
+// its copy and the result, 256 each: 1280. Holding b too would give 1536.
+// CHECK-LABEL: {{^[{]$}}
+// CHECK:      "memory": {
+// CHECK:        "peak": 1280,
+// CHECK-NEXT:   "peak_donated": 1024,
+// CHECK-NEXT:   "peak_region": 3,
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+
+func.func @main(%x: tensor<64xf32>) -> tensor<64xf32> {
+  %a = stablehlo.negate %x : tensor<64xf32>
+  %r = "stablehlo.all_reduce"(%a) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %s = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<64xf32>) -> tensor<64xf32>
+  %b = stablehlo.optimization_barrier %a : tensor<64xf32>
+  %s = stablehlo.add %r, %b : tensor<64xf32>
+  %q = "stablehlo.all_reduce"(%s) <{channel_handle = #stablehlo.channel_handle<handle = 2, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %t = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %t : tensor<f32>
+  }) : (tensor<64xf32>) -> tensor<64xf32>
+  %p = stablehlo.multiply %q, %b : tensor<64xf32>
+  %y = stablehlo.add %p, %a : tensor<64xf32>
+  return %y : tensor<64xf32>
+}
+
+// -----
+
+// A barrier result returned in a donated argument's buffer makes the value it
+// passes through donated: the 4096-byte permute result p, returned through the
+// schedule-wait barrier b in x's buffer, adds nothing with donation: the
+// donated peak is 5120, and holding p there would make it 9216.
+// CHECK-LABEL: {{^[{]$}}
+// CHECK:      "memory": {
+// CHECK:        "peak_donated": 5120,
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e12}
+
+func.func @main(%x: tensor<1024xf32>, %y: tensor<64xf32>) -> (tensor<1024xf32>, tensor<64xf32>) {
+  %p = "stablehlo.collective_permute"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>}> : (tensor<1024xf32>) -> tensor<1024xf32>
+  %b = stablehlo.optimization_barrier {distributed.schedule_wait} %p : tensor<1024xf32>
+  %m = stablehlo.negate %y : tensor<64xf32>
+  %q = "stablehlo.collective_permute"(%m) <{channel_handle = #stablehlo.channel_handle<handle = 2, type = 0>, source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>}> : (tensor<64xf32>) -> tensor<64xf32>
+  %e = stablehlo.exponential %q : tensor<64xf32>
+  %e2 = stablehlo.exponential %e : tensor<64xf32>
+  %r = "stablehlo.collective_permute"(%e2) <{channel_handle = #stablehlo.channel_handle<handle = 3, type = 0>, source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>}> : (tensor<64xf32>) -> tensor<64xf32>
+  %f = stablehlo.exponential %r : tensor<64xf32>
+  return %b, %f : tensor<1024xf32>, tensor<64xf32>
+}

@@ -332,6 +332,7 @@ unsigned writeBackOrder(ArrayRef<Operation *> ops,
     auto barrier = stablehlo::OptimizationBarrierOp::create(
         builder, collective->getLoc(), collective->getResultTypes(),
         collective->getResults());
+    barrier->setAttr(kScheduleWaitAttrName, builder.getUnitAttr());
     for (auto [result, waited] :
          llvm::zip_equal(collective->getResults(), barrier.getResults()))
       result.replaceAllUsesExcept(waited, barrier);

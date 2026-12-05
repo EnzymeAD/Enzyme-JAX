@@ -2,6 +2,7 @@
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/CostBackend.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/CostCache.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/SymbolTable.h"
@@ -56,14 +57,15 @@ std::string harnessTextHash(StringRef text) {
   return shortHash(body);
 }
 
-// Replaces each optimization barrier of @kernel whose operands are all its
+// Replaces each schedule-wait barrier of @kernel whose operands are all its
 // parameters by those operands (see the header).
 void dropStartingBarriers(ModuleOp module) {
   auto kernel = SymbolTable(module).lookup<func::FuncOp>("kernel");
   Block &body = kernel.getBody().front();
   for (auto barrier : llvm::make_early_inc_range(
            body.getOps<stablehlo::OptimizationBarrierOp>())) {
-    if (!llvm::all_of(barrier.getOperands(), [&](Value operand) {
+    if (!barrier->hasAttr(kScheduleWaitAttrName) ||
+        !llvm::all_of(barrier.getOperands(), [&](Value operand) {
           auto argument = dyn_cast<BlockArgument>(operand);
           return argument && argument.getOwner() == &body;
         }))

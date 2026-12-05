@@ -55,7 +55,7 @@ func.func @main(%x: tensor<4096xf32>, %y: tensor<4096xf32>) -> tensor<4096xf32> 
 // (a barrier) before the second, on the same axis, is issued.
 // CHECK-LABEL: func.func @main
 // CHECK:         %[[R:.*]] = "stablehlo.all_reduce"(%arg0)
-// CHECK:         stablehlo.optimization_barrier %[[R]]
+// CHECK:         stablehlo.optimization_barrier {distributed.schedule_wait} %[[R]]
 // CHECK:         "stablehlo.all_reduce"(%arg1)
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e12, axis_collectives_in_flight = [1]}
 

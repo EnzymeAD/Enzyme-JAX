@@ -397,7 +397,11 @@ llvm::json::Object heavyJson(const Score &score, double share,
 //  - a collective's operands are held while it is in flight: through the
 //    region before its first receive and at least at its own point. One
 //    nothing receives is in flight to the last region;
-//  - a value the entry returns is read at the last point.
+//  - a value the entry returns is read at the last point;
+//  - a stablehlo.optimization_barrier's result is the buffer of the value it
+//    passes through, as XLA gives it: when that value is held by a rule above,
+//    the result adds nothing and that value is held until the last reader of
+//    either, and counts as donated when the result is returned donated.
 // With donation, an argument the program returns updated shares its buffer
 // with that result: the buffer is held at every point, as the argument's and
 // then the result's, and the result adds nothing. No workload marks donation,
@@ -503,16 +507,49 @@ Memory peakMemory(const Score &score, func::FuncOp entry,
              donatedResults.contains(use.getOperandNumber());
     });
   };
+  // The values the rules above hold, and per such value, the last point a
+  // barrier result passing it through is read.
+  DenseSet<Value> heldValues;
+  for (const ExportedRegion &region : cut.regions)
+    heldValues.insert(region.outputs.begin(), region.outputs.end());
+  for (const ScoredCollective &collective : score.collectives)
+    heldValues.insert(collective.op->getResults().begin(),
+                      collective.op->getResults().end());
+  auto passedValue = [](Value value) {
+    while (auto barrier =
+               value.getDefiningOp<stablehlo::OptimizationBarrierOp>())
+      value = barrier->getOperand(cast<OpResult>(value).getResultNumber());
+    return value;
+  };
+  auto heldElsewhere = [&](Value value) {
+    Value passed = passedValue(value);
+    return passed != value &&
+           (isa<BlockArgument>(passed) || heldValues.contains(passed));
+  };
+  DenseMap<Value, unsigned> aliasLastReader;
+  // Values a barrier result passing them through is returned in a donated
+  // argument's buffer.
+  DenseSet<Value> donatedThroughAlias;
+  for (const ExportedRegion &region : cut.regions)
+    for (Value output : region.outputs)
+      if (heldElsewhere(output)) {
+        unsigned &point = aliasLastReader[passedValue(output)];
+        if (donatedValue(output))
+          donatedThroughAlias.insert(passedValue(output));
+        point = std::max(point, lastReader(output));
+      }
   auto holdValue = [&](Value value, unsigned first) {
     double bytes = bytesOf(value);
-    unsigned to = std::max(first, lastReader(value));
+    unsigned to =
+        std::max({first, lastReader(value), aliasLastReader.lookup(value)});
     hold(plain, bytes, first, to);
-    if (!donatedValue(value))
+    if (!donatedValue(value) && !donatedThroughAlias.contains(value))
       hold(donated, bytes, first, to);
   };
   for (auto [index, region] : llvm::enumerate(cut.regions))
     for (Value output : region.outputs)
-      holdValue(output, index);
+      if (!heldElsewhere(output))
+        holdValue(output, index);
   for (const ScoredCollective &collective : score.collectives)
     for (Value result : collective.op->getResults())
       holdValue(result, pointOf(collective.op));

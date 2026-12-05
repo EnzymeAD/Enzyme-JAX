@@ -21,7 +21,7 @@
 // three regions:
 // - 0 and 1 slice %x at offsets 0 and 4 and scale the slice by a constant,
 //   so they differ only in the slice's offset;
-// - 2 receives both all-reduces through an optimization barrier that starts
+// - 2 receives both all-reduces through a schedule-wait barrier that starts
 //   it, reads partition_id, holds a value in a second barrier, and passes a
 //   token through.
 // Module files are listed in no fixed order, so each check of their text
@@ -59,9 +59,9 @@
 // SLICES-DAG: stablehlo.slice %{{.*}} [4:8]
 
 // Region 2's module: both all-reduce results as parameters, then
-// partition_id as the trailing scalar parameter. The barrier over the
-// parameters is gone and they are read directly; the barrier inside the
-// region stays. Each op carries the backend's latency.
+// partition_id as the trailing scalar parameter. The schedule-wait barrier
+// over the parameters is gone and they are read directly; the barrier inside
+// the region stays. Each op carries the backend's latency.
 // RECEIVE:      func.func @kernel(%[[R0:[^:]*]]: tensor<4xf32>, %[[R1:[^:]*]]: tensor<4xf32>, {{.*}}%[[ID:[^:]*]]: tensor<ui32>) -> ({{.*}}) {
 // RECEIVE-NEXT:   stablehlo.add %[[R0]], %[[R1]] {distributed.latency =
 // RECEIVE:        stablehlo.convert %[[ID]] {distributed.latency =
@@ -94,7 +94,7 @@ func.func @main(%x: tensor<8xf32>, %t: !stablehlo.token) -> (tensor<4xf32>, !sta
     %s = stablehlo.add %l, %m : tensor<f32>
     stablehlo.return %s : tensor<f32>
   }) : (tensor<4xf32>) -> tensor<4xf32>
-  %received:2 = stablehlo.optimization_barrier %r0, %r1 : tensor<4xf32>, tensor<4xf32>
+  %received:2 = stablehlo.optimization_barrier {distributed.schedule_wait} %r0, %r1 : tensor<4xf32>, tensor<4xf32>
   %sum = stablehlo.add %received#0, %received#1 : tensor<4xf32>
   %id = stablehlo.partition_id : tensor<ui32>
   %id_float = stablehlo.convert %id : (tensor<ui32>) -> tensor<f32>

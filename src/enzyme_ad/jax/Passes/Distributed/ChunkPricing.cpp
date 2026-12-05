@@ -181,8 +181,13 @@ EventMemory eventMemory(const MemoryAccount &account, const Plan &plan,
   ArrayRef<MemoryAccount::Tensor> tensors = account.getTensors();
   for (const MemoryAccount::KernelReads &reads : account.getKernelReads()) {
     double bytes = 0;
-    for (unsigned result : reads.results)
-      bytes += account.tile(plan, tensors[result].bytes, tensors[result].axes);
+    for (auto [source, passedThrough] :
+         llvm::zip_equal(reads.results, reads.passedThrough)) {
+      if (passedThrough)
+        continue;
+      const MemoryAccount::Tensor &tensor = tensors[source.index];
+      bytes += account.tile(plan, tensor.bytes, tensor.axes);
+    }
     tileOfStep[reads.step] = bytes;
   }
   for (const MemoryAccount::Copy &copy : account.getCopies())

@@ -27,7 +27,9 @@
 // - Held tensors: main's arguments are held at every point. A kernel step's
 //   results are held from their step to the last point reading them, directly
 //   or through any chain of edges, since an edge may alias its input. A value
-//   main returns is read by `end`.
+//   main returns is read by `end`. A stablehlo.optimization_barrier's result
+//   is no new tensor: it is the value the barrier passes through, held until
+//   the last point reading either.
 // - Held copies: an edge that moves data between devices outputs a copy of its
 //   own. It is held from the first point after the edge through the last point
 //   using it, even if no point between reads it. A use is:
@@ -129,8 +131,13 @@ public:
     // main's arguments seen from main (a constant, or an argument read in a
     // callee).
     llvm::SmallVector<std::optional<Source>> operands;
-    // Per result, its tensor.
-    llvm::SmallVector<unsigned> results;
+    // Per result, where it is held: a tensor of its own, or, for the result of
+    // a stablehlo.optimization_barrier, the tensor or copy of the value the
+    // barrier passes through, as XLA gives the result that value's buffer.
+    llvm::SmallVector<Source> results;
+    // Per result, whether it is such a barrier result, which holds no bytes of
+    // its own.
+    llvm::SmallVector<bool> passedThrough;
   };
 
   // `order` and `axes` (stepAxes(order, program)) are built from `module`.

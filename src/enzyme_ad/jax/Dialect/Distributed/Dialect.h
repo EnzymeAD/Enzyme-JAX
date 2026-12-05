@@ -105,6 +105,12 @@ inline constexpr llvm::StringLiteral kDerivationTermAttrName =
 // function body's order as distributed-search-strategies wrote it with
 // tag-order; distributed-check-order checks that the lowering kept it.
 inline constexpr llvm::StringLiteral kOrderAttrName = "distributed.order";
+
+// Discardable unit attribute marking a stablehlo.optimization_barrier that
+// distributed-schedule-exported-program wrote where its schedule waits for a
+// collective, to tell it from the program's own barriers (jax.checkpoint's).
+inline constexpr llvm::StringLiteral kScheduleWaitAttrName =
+    "distributed.schedule_wait";
 } // namespace mlir::enzyme::distributed
 
 #endif // ENZYME_AD_JAX_DIALECT_DISTRIBUTED_DIALECT_H

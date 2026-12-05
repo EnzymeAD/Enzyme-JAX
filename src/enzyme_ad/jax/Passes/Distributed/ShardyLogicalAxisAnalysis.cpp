@@ -14,6 +14,7 @@
 #include "mlir/Pass/AnalysisManager.h"
 #include "shardy/dialect/sdy/ir/dialect.h"
 #include "shardy/dialect/sdy/ir/utils.h"
+#include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringRef.h"
@@ -42,6 +43,17 @@ BlockArgument getCalleeArgument(CallOpInterface call, unsigned operandNumber) {
 Value getCalleeReturnedValue(CallOpInterface call, unsigned resultNumber) {
   return resolveCallee(call)->getRegion(0).front().getTerminator()->getOperand(
       resultNumber);
+}
+
+// The operand an optimization barrier passes to `result`, its operand of the
+// same position. The analysis treats a barrier as an alias, like a call: it has
+// no symbols of its own and each result reads its operand's. This lets the
+// grouped values share logical axes (an attention's queries, keys and cotangent
+// all carry the batch and sequence axes).
+static Value getBarrierOperand(OpResult result) {
+  assert(isa<stablehlo::OptimizationBarrierOp>(result.getOwner()) &&
+         "a barrier's result");
+  return result.getOwner()->getOperand(result.getResultNumber());
 }
 
 // These operations are introduced after Shardy propagation to materialize
@@ -82,8 +94,8 @@ RankedTensorType getLocalTensorType(
 struct ShardyLogicalAxisAnalysis::PropagationEdge {
   Value producer;
   OpOperand *use;
-  // The value inside producerOp whose symbols `producer` reads; differs from
-  // `producer` when the producer is a call result.
+  // The value whose symbols `producer` reads; differs from `producer` when the
+  // producer is a call's or an optimization barrier's result.
   Value producerEnd;
   Operation *producerOp;
   Operation *consumerOp;
@@ -133,6 +145,20 @@ ShardyLogicalAxisAnalysis::ShardyLogicalAxisAnalysis(Operation *sdy_func)
     return;
   }
   validateLogicalAxisAssignments();
+  snapshotBarrierAxes();
+}
+
+void ShardyLogicalAxisAnalysis::snapshotBarrierAxes() {
+  // In block order, so a barrier reading another's result finds its snapshot.
+  for (Operation *func : analyzedFuncs) {
+    for (auto barrier : func->getRegion(0)
+                            .front()
+                            .getOps<stablehlo::OptimizationBarrierOp>()) {
+      auto &axes = barrierAxes[barrier];
+      for (Value operand : barrier->getOperands())
+        axes.push_back(getProducerTensorPartitionDims(operand));
+    }
+  }
 }
 
 void ShardyLogicalAxisAnalysis::collectAnalyzedFunctions() {
@@ -668,6 +694,9 @@ void ShardyLogicalAxisAnalysis::buildInitialSymbolsFor(
     } else if (isa<CallOpInterface>(op)) {
       // A call has no symbols of its own: it shares its callee's argument and
       // return symbols (see getTensorPartitionDimsForCall).
+    } else if (isa<stablehlo::OptimizationBarrierOp>(op)) {
+      // A barrier has no symbols of its own either: each result shares its
+      // operand's (see getBarrierOperand).
     } else if (FailureOr<GrammarDescription> description = recognize(op);
                succeeded(description)) {
       state.pending.try_emplace(op, std::move(*description));
@@ -735,6 +764,22 @@ ShardyLogicalAxisAnalysis::getTensorPartitionDims(Operation *op, bool isLHS,
   // the surrounding global values by the casts around it.
   if (auto call = dyn_cast<CallOpInterface>(op)) {
     return getTensorPartitionDimsForCall(call, isLHS, valueIdx);
+  }
+  // Both sides of a barrier's pair are the operand as its producer sees it:
+  // read live while the analysis runs, then from the snapshot, since
+  // clustering may rewire the operand to a kernel the analysis doesn't know.
+  // A barrier nested in another op's region gets no mapping, as any nested op.
+  if (isa<stablehlo::OptimizationBarrierOp>(op)) {
+    if (auto it = barrierAxes.find(op); it != barrierAxes.end()) {
+      std::optional<TensorAxesToPartitionAxes> axes = it->second[valueIdx];
+      if (axes)
+        for (auto &dimension : *axes)
+          dimension = axisConstraints.resolve(dimension);
+      return axes;
+    }
+    if (!llvm::is_contained(analyzedFuncs, op->getParentOp()))
+      return std::nullopt;
+    return getProducerTensorPartitionDims(op->getOperand(valueIdx));
   }
 
   if (auto it = records.find(op); it != records.end()) {
@@ -835,6 +880,9 @@ ShardyLogicalAxisAnalysis::resolveProducer(Value value,
     return resolveProducer(
         getCalleeReturnedValue(call, result.getResultNumber()), state);
   }
+  if (isa<stablehlo::OptimizationBarrierOp>(op)) {
+    return resolveProducer(getBarrierOperand(result), state);
+  }
   if (state.pending.contains(op)) {
     return std::pair<Operation *, Value>{op, value};
   }
@@ -859,6 +907,11 @@ ShardyLogicalAxisAnalysis::resolveConsumer(OpOperand &use,
       return std::nullopt;
     }
     return nullptr;
+  }
+  // A barrier's operand is not an endpoint: the edges run from the barrier's
+  // results, which resolve to the operand's producer.
+  if (isa<stablehlo::OptimizationBarrierOp>(owner)) {
+    return std::nullopt;
   }
   if (state.pending.contains(owner)) {
     return owner;
@@ -911,7 +964,8 @@ static std::pair<uint64_t, uint64_t> getTensorWeight(Operation *op) {
  *    them breaks the smaller tensor.
  *  - Reshards, casts, anchors, block arguments and callee arguments are
  *    settled up front. A call has no symbols of its own: it reads its callee's
- *    argument and return symbols.
+ *    argument and return symbols. Nor has an optimization barrier: each result
+ *    reads its operand's.
  *  - The order is descending weight (bytes of the largest tensor, then total
  *    elements), then block position. A callee's body is a subgraph replicated
  *    at every call site with identical entry and exit shardings, so each

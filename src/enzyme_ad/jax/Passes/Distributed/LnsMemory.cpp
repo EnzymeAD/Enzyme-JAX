@@ -7,6 +7,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LogicalAxisOverlap.h"
 
+#include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
@@ -136,18 +137,50 @@ public:
 
   // The points reading result `result` of step `step`, directly or through
   // edges, rising. A reader edge counts as reading wherever its own output is
-  // read, since it may alias the result.
+  // read, since it may alias the result. So does a reader kernel's
+  // optimization barrier passing the result through to a kernel result, since
+  // that result is the same buffer.
   llvm::SmallVector<unsigned> readingPoints(unsigned step, unsigned result) {
     llvm::SmallVector<unsigned> points;
     for (unsigned reader : readers.lookup({step, result})) {
-      if (order.steps[reader].kind == Step::Kind::Edge)
+      const Step &readerStep = order.steps[reader];
+      if (readerStep.kind == Step::Kind::Edge) {
         llvm::append_range(points, readingPoints(reader, 0));
-      else
-        points.push_back(pointOf.at(reader));
+        continue;
+      }
+      points.push_back(pointOf.at(reader));
+      if (readerStep.kind != Step::Kind::Kernel)
+        continue;
+      Block &body = cast<DistributedKernelOp>(readerStep.op).getBody().front();
+      for (auto [operand, input] : llvm::enumerate(readerStep.operandInputs)) {
+        const Producer &producer = readerStep.inputs[input];
+        if (producer.step != step || producer.result != result)
+          continue;
+        llvm::SmallVector<unsigned> passedResults;
+        appendBarrierResults(body.getArgument(operand), body.getTerminator(),
+                             /*throughBarrier=*/false, passedResults);
+        for (unsigned passed : passedResults)
+          llvm::append_range(points, readingPoints(reader, passed));
+      }
     }
     llvm::sort(points);
     points.erase(std::unique(points.begin(), points.end()), points.end());
     return points;
+  }
+
+  // Appends the kernel results that `value` reaches through one or more
+  // optimization barriers, as yielded by `yield`.
+  static void appendBarrierResults(Value value, Operation *yield,
+                                   bool throughBarrier,
+                                   llvm::SmallVector<unsigned> &results) {
+    for (OpOperand &use : value.getUses()) {
+      Operation *user = use.getOwner();
+      if (user == yield && throughBarrier)
+        results.push_back(use.getOperandNumber());
+      else if (isa<stablehlo::OptimizationBarrierOp>(user))
+        appendBarrierResults(user->getResult(use.getOperandNumber()), yield,
+                             /*throughBarrier=*/true, results);
+    }
   }
 
   // The first point after step `step`; the `end` step comes after every edge.
@@ -230,7 +263,7 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
 
   // Each kernel's results, then the reads of its operands, in order: a
   // kernel reads only earlier steps.
-  llvm::DenseMap<std::pair<unsigned, unsigned>, unsigned> resultTensor;
+  llvm::DenseMap<std::pair<unsigned, unsigned>, Source> resultSource;
   llvm::DenseMap<unsigned, unsigned> edgeCopy;
   for (auto [index, step] : llvm::enumerate(order.steps)) {
     if (step.kind == Step::Kind::Edge) {
@@ -271,8 +304,7 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
       if (input.step && order.steps[*input.step].kind == Step::Kind::Edge) {
         source = Source{Source::Kind::Copy, edgeCopy.at(*input.step)};
       } else if (input.step) {
-        source = Source{Source::Kind::Tensor,
-                        resultTensor.at({*input.step, input.result})};
+        source = resultSource.at({*input.step, input.result});
       } else if (step.call == 0) {
         if (std::optional<unsigned> argument =
                 mainArgumentOf(kernel.getArguments()[operand], mainBody))
@@ -280,21 +312,75 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
       }
       reads.operands.push_back(source);
     }
-    Operation *yield = kernel.getBody().front().getTerminator();
-    for (auto [result, value] : llvm::enumerate(yield->getOperands())) {
-      FailureOr<AccountBuilder::Layout> layout =
-          builder.layoutOf(kernel.getOutputShardings().getShardings()[result],
-                           kernel.getPartitioningAxes());
-      if (failed(layout))
-        return failure();
+    Block &body = kernel.getBody().front();
+    Operation *yield = body.getTerminator();
+    // Where the value an optimization barrier passes through is held: an
+    // operand's source, or a result this kernel holds itself. Empty when the
+    // value is neither, or the operand has no source.
+    auto passedSource = [&](auto &self, Value value) -> std::optional<Source> {
+      if (auto argument = dyn_cast<BlockArgument>(value))
+        return reads.operands[argument.getArgNumber()];
+      if (isa<stablehlo::OptimizationBarrierOp>(value.getDefiningOp()))
+        return self(self, value.getDefiningOp()->getOperand(
+                              cast<OpResult>(value).getResultNumber()));
+      for (OpOperand &yielded : yield->getOpOperands())
+        if (yielded.get() == value &&
+            !reads.passedThrough[yielded.getOperandNumber()])
+          return reads.results[yielded.getOperandNumber()];
+      return std::nullopt;
+    };
+    // Every result a barrier passes through aliases its value, so its own
+    // tensors come first.
+    unsigned resultCount = yield->getNumOperands();
+    reads.results.assign(resultCount, Source{Source::Kind::Tensor, 0});
+    reads.passedThrough.assign(resultCount, false);
+    llvm::SmallVector<unsigned> lastPoints;
+    for (unsigned result : llvm::seq(resultCount)) {
       llvm::SmallVector<unsigned> points = builder.readingPoints(index, result);
-      unsigned last = points.empty() ? point : std::max(point, points.back());
-      resultTensor[{static_cast<unsigned>(index),
-                    static_cast<unsigned>(result)}] = account.tensors.size();
-      reads.results.push_back(account.tensors.size());
-      account.tensors.push_back(
-          {bytesOf(value.getType()) / layout->physicalExtent,
-           std::move(layout->axes), point, last});
+      lastPoints.push_back(points.empty() ? point
+                                          : std::max(point, points.back()));
+    }
+    for (bool barrierResults : {false, true}) {
+      for (auto [result, value] : llvm::enumerate(yield->getOperands())) {
+        bool isBarrierResult =
+            isa_and_present<stablehlo::OptimizationBarrierOp>(
+                value.getDefiningOp());
+        if (isBarrierResult != barrierResults)
+          continue;
+        unsigned last = lastPoints[result];
+        if (isBarrierResult) {
+          if (std::optional<Source> source =
+                  passedSource(passedSource, value)) {
+            // The barrier result is its value's buffer: that tensor or copy is
+            // held as long as either is read.
+            if (source->kind == Source::Kind::Tensor) {
+              Tensor &tensor = account.tensors[source->index];
+              tensor.last = std::max(tensor.last, last);
+            } else {
+              Copy &copy = account.copies[source->index];
+              copy.lastReader = std::max(copy.lastReader, int(last));
+            }
+            reads.results[result] = *source;
+            reads.passedThrough[result] = true;
+            resultSource[{static_cast<unsigned>(index),
+                          static_cast<unsigned>(result)}] = *source;
+            continue;
+          }
+        }
+        FailureOr<AccountBuilder::Layout> layout =
+            builder.layoutOf(kernel.getOutputShardings().getShardings()[result],
+                             kernel.getPartitioningAxes());
+        if (failed(layout))
+          return failure();
+        Source source{Source::Kind::Tensor,
+                      static_cast<unsigned>(account.tensors.size())};
+        reads.results[result] = source;
+        resultSource[{static_cast<unsigned>(index),
+                      static_cast<unsigned>(result)}] = source;
+        account.tensors.push_back(
+            {bytesOf(value.getType()) / layout->physicalExtent,
+             std::move(layout->axes), point, last});
+      }
     }
     account.kernelReads.push_back(std::move(reads));
   }
@@ -743,9 +829,8 @@ describeMemoryMismatch(const MemoryAccount &account, const ProgramOrder &order,
       if (source)
         compare(reads.step, "operand", index, tileOfSource(*source),
                 part.assignment.inputs[index], body.getArgument(index));
-    for (auto [index, tensor] : llvm::enumerate(reads.results))
-      compare(reads.step, "result", index,
-              tileOfSource({MemoryAccount::Source::Kind::Tensor, tensor}),
+    for (auto [index, source] : llvm::enumerate(reads.results))
+      compare(reads.step, "result", index, tileOfSource(source),
               part.assignment.outputs[index],
               body.getTerminator()->getOperand(index));
   }

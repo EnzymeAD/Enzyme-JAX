@@ -19,13 +19,14 @@
 // KernelModuleSimplifier: the module priceRegions hands the backend, with
 // its inputs as parameters (partition_id last), its outputs as results and
 // the constants it reads cloned in. Before it is named and written:
-//  - each stablehlo.optimization_barrier whose operands are all @kernel
-//    parameters is replaced by them. Such a barrier starts the region: the
-//    downstream schedule placed it to order the region after what produced
-//    its inputs, which the module boundary already does, and inside the
-//    module it would only stop XLA fusing there. A barrier inside the region
-//    (one holding a rematerialized value, say) still orders the region's own
-//    ops and stays;
+//  - each barrier the downstream schedule wrote (kScheduleWaitAttrName) whose
+//    operands are all @kernel parameters is replaced by them. Such a barrier
+//    starts the region: it orders the region after what produced its inputs,
+//    which the module boundary already does, and inside the module it would
+//    only stop XLA fusing there. Every other barrier stays: one inside the
+//    region still orders the region's own ops, and the program's own barriers
+//    (jax.checkpoint's, holding a rematerialized computation apart from the
+//    original) keep XLA from merging the two;
 //  - the backend annotates every op with its distributed.latency, as in the
 //    calibration harness's kernels.
 // No parameter is donated: the roofline prices an in-place update of a

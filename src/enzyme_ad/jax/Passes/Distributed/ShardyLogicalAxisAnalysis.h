@@ -48,6 +48,9 @@ Value getCalleeReturnedValue(CallOpInterface call, unsigned resultNumber);
  * argument and result axes, so repeated structure factored into a function
  * contributes one set of degrees of freedom rather than one per call site.
  * The call graph must be acyclic (recursive calls are not supported).
+ * A stablehlo.optimization_barrier is transparent too: each result takes its
+ * operand's symbols, so the barrier moves nothing and keeps its values
+ * together.
  *
  * Results in a mapping from the following IR items to logical axes:
  *  - ops to logical axes: for each op, provides logical axes for each of its
@@ -229,6 +232,11 @@ private:
   // sides; any other shares one.
   llvm::DenseMap<Operation *, DimToSymbol> reshardLHSSymbols;
   llvm::DenseMap<Operation *, DimToSymbol> reshardRHSSymbols;
+  // Per optimization barrier of an analyzed function, per operand, the axes
+  // its operand had when the analysis ended (see snapshotBarrierAxes).
+  llvm::DenseMap<Operation *,
+                 llvm::SmallVector<std::optional<TensorAxesToPartitionAxes>>>
+      barrierAxes;
   // Explicit view casts assign logical axes to serialized SSA factors.
   // These maps must agree after all symbol factoring and unification.
   llvm::DenseMap<Value, axis::AxisSymbol> factorToLogicalAxis;
@@ -311,9 +319,10 @@ private:
                llvm::ArrayRef<NeighbourTensor> neighbours);
   void mergeEdge(PropagationEdge &edge);
   // The operator whose record a produced value reads, looking through calls to
-  // the callee's returned value, together with that value. The operator is
-  // null when the value is settled up front (a block argument, a reshard, a
-  // cast or an anchor). Empty when the value has no mapping.
+  // the callee's returned value and through barriers to their operand,
+  // together with that value. The operator is null when the value is settled
+  // up front (a block argument, a reshard, a cast or an anchor). Empty when
+  // the value has no mapping.
   std::optional<std::pair<Operation *, Value>>
   resolveProducer(Value value, const PropagationState &state);
   // The same for a use: the consuming operator, null when settled up front
@@ -321,6 +330,9 @@ private:
   std::optional<Operation *> resolveConsumer(OpOperand &use,
                                              const PropagationState &state);
   void validateLogicalAxisAssignments();
+  // Records each barrier's operand axes, so a barrier's mapping no longer
+  // depends on what produces its operands once clustering rewires them.
+  void snapshotBarrierAxes();
   // Internal implementation for either a producer (lhs) or consumer (rhs) of a
   // tensor. The generic-op overload below dispatches to these, for an operator
   // record and for a reshard point, depending on the op.
