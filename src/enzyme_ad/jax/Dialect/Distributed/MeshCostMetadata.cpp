@@ -8,13 +8,6 @@
 
 namespace mlir::enzyme::distributed {
 
-namespace {
-// The mesh's own attributes are plain SI seconds/Hz, while everything past
-// this point works in nanoseconds. Each seconds-denominated attribute is
-// converted here, once.
-constexpr double kNsPerSecond = 1.0e9;
-} // namespace
-
 MeshCostParams meshCostParamsFromPhysicalMesh(PhysicalMeshOp mesh) {
   std::vector<uint64_t> extents;
   for (Attribute axisAttr : mesh.getAxesAttr())

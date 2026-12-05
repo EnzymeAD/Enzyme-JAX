@@ -3,6 +3,7 @@
 #include "RooflineBackend.h"
 
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/Diagnostics.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/Support/Format.h"
@@ -27,11 +28,22 @@ std::string CostTarget::cacheKey() const {
   std::string key;
   llvm::raw_string_ostream os(key);
   // Hex floats print every double exactly, so distinct values never collide.
+  // A dictionary prints its entries sorted by name, so equal tables print
+  // alike.
   os << deviceTarget << "\n"
+     << args << "\n"
      << llvm::format("%a %a", device.flops, device.memBandwidth);
   if (heavyThreshold)
     os << llvm::format(" heavy %a", *heavyThreshold);
   return key;
+}
+
+LogicalResult CostBackend::checkArguments(DictionaryAttr args,
+                                          Location loc) const {
+  if (args.empty())
+    return success();
+  return emitError(loc) << "cost backend '" << name()
+                        << "' takes no arguments, but the mesh gives " << args;
 }
 
 namespace {

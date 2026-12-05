@@ -3,6 +3,7 @@
 
 #include "MeshCostMetadata.h"
 
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "llvm/ADT/StringRef.h"
 
@@ -25,9 +26,15 @@ std::optional<double> getLatency(Operation *op);
 void setLatency(Operation *op, double nanoseconds);
 
 // What a backend costs a kernel for: the mesh's device_target, which chose
-// the backend, and the device's roofline parameters.
+// the backend, the backend's arguments and the device's roofline parameters.
 struct CostTarget {
   std::string deviceTarget;
+  // The mesh's cost_backend_args, empty when it has none. The backend has
+  // checked them (CostBackend::checkArguments).
+  DictionaryAttr args;
+  // The mesh's device_flops and device_mem_bandwidth, or their defaults.
+  // They are the in-house backend's rates when its arguments don't set them,
+  // and what callers pricing ops per op outside a backend read.
   DeviceCostParams device;
   // The heavy tier's threshold in nanoseconds, when the caller decides tiers.
   // The caller compares a module's roofline time, weighted as it chooses,
@@ -60,6 +67,12 @@ public:
   virtual ~CostBackend() = default;
 
   virtual llvm::StringRef name() const = 0;
+
+  // Fails with a diagnostic at `loc` unless `args` is a table of arguments
+  // this backend reads. A mesh's arguments are user input that nothing
+  // upstream checks, so every backend checks its own. By default a backend
+  // takes no arguments.
+  virtual LogicalResult checkArguments(DictionaryAttr args, Location loc) const;
 
   // Fails with a diagnostic already emitted when the backend cannot cost the
   // kernel.

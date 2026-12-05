@@ -56,6 +56,15 @@ def PhysicalMeshOp
         prices and writes chunk runs. `backend`: it streams by itself, so the
         search prices runs as its model of that streaming and writes none.
         Absent means `emit`.
+      - cost_backend_args: arguments for the cost backend device_target
+        names, which checks them (CostBackend::checkArguments); each backend
+        documents its keys. The in-house backend's `flops` and
+        `memory_bandwidth` set the rates of its kernel prices in place of
+        device_flops and device_mem_bandwidth, which the search's machine
+        model and other per-op estimates outside the backend keep reading.
+      - cost_backend_optimistic: arguments for the in-house optimistic
+        estimate when another backend is named, carried for that backend's
+        ladder of prices; no code reads it.
   }];
   let arguments = (ins SymbolNameAttr : $sym_name, StrAttr : $device_target,
                      ArrayAttr : $axes, // array of physical axis types.
@@ -68,6 +77,8 @@ def PhysicalMeshOp
                      OptionalAttr<F64Attr> : $device_mem_bandwidth,
                      OptionalAttr<I64Attr> : $device_memory_capacity,
                      OptionalAttr<StrAttr> : $overlap,
+                     OptionalAttr<DictionaryAttr> : $cost_backend_args,
+                     OptionalAttr<DictionaryAttr> : $cost_backend_optimistic,
                      OptionalAttr<StrAttr> : $sym_visibility
   );
   let assemblyFormat =

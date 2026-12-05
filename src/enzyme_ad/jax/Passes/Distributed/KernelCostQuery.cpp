@@ -76,9 +76,14 @@ FailureOr<CostSetup> resolveCostSetup(ModuleOp module) {
            << "no cost backend registered for device_target '" << deviceTarget
            << "' (registered: "
            << llvm::join(registeredCostBackendNames(), ", ") << ")";
-  return CostSetup{
-      *mesh, backend,
-      CostTarget{deviceTarget.str(), deviceCostParamsFromPhysicalMesh(*mesh)}};
+  DictionaryAttr args = mesh->getCostBackendArgsAttr();
+  if (!args)
+    args = DictionaryAttr::get(mesh->getContext());
+  if (failed(backend->checkArguments(args, mesh->getLoc())))
+    return failure();
+  return CostSetup{*mesh, backend,
+                   CostTarget{deviceTarget.str(), args,
+                              deviceCostParamsFromPhysicalMesh(*mesh)}};
 }
 
 KernelModuleSimplifier::KernelModuleSimplifier(MLIRContext *context)

@@ -19,6 +19,11 @@ namespace mlir::enzyme::distributed {
 // nanosecond/bytes-per-nanosecond representation CollectiveCost.h's footprint
 // math uses throughout.
 
+// The mesh's own attributes are plain SI seconds/Hz, while everything past
+// reading them works in nanoseconds. Each seconds-denominated attribute is
+// converted once, where it is read.
+inline constexpr double kNsPerSecond = 1.0e9;
+
 // Per-axis bandwidth, round latency and topology and the launch latency of
 // `mesh`, with axis extents taken from its axes. Defaults are the
 // MeshCostParams constants.

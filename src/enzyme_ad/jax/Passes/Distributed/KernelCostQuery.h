@@ -59,8 +59,9 @@ struct CostSetup {
 };
 
 // The setup of the unique physical mesh in `module`. Emits an error and fails
-// when there is no unique mesh or no backend is registered for its
-// device_target, which is user input.
+// when there is no unique mesh, no backend is registered for its
+// device_target, or the backend rejects its cost_backend_args, all of which
+// are user input.
 FailureOr<CostSetup> resolveCostSetup(ModuleOp module);
 
 // Canonicalization and CSE of a kernel's standalone module, so kernels that
