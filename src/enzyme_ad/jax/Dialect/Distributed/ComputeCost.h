@@ -5,6 +5,7 @@
 
 #include "mlir/IR/BuiltinOps.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/StringRef.h"
 
 #include <cstddef>
 #include <optional>
@@ -134,6 +135,15 @@ struct OpCost {
 
   double time(const DeviceCostParams &device) const;
 };
+
+// The op classes of the calibration harness (calibration/_kernels.py's
+// OP_CLASSES), by which it samples and reports a kernel's ops.
+inline constexpr llvm::StringLiteral kHarnessOpClasses[] = {
+    "dot",    "convolution", "fft",     "sort", "gather_scatter",
+    "reduce", "elementwise", "movement"};
+
+// The harness's op class of `op`, elementwise for any op it doesn't name.
+llvm::StringRef harnessOpClass(Operation *op);
 
 // Costs `op`, or returns nullopt if it has a dynamic shape or a type without a
 // static size (R6, R7).

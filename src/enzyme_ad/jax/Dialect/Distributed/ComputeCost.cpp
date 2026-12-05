@@ -6,6 +6,7 @@
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringSwitch.h"
 
 #include <algorithm>
 #include <cmath>
@@ -209,6 +210,26 @@ std::optional<double> staticTensorBytes(Type type) {
 
 double OpCost::time(const DeviceCostParams &device) const {
   return std::max(flops / device.flops, bytes / device.memBandwidth);
+}
+
+llvm::StringRef harnessOpClass(Operation *op) {
+  return llvm::StringSwitch<StringRef>(op->getName().getStringRef())
+      .Cases({"stablehlo.dot_general", "stablehlo.dot"}, "dot")
+      .Case("stablehlo.convolution", "convolution")
+      .Case("stablehlo.fft", "fft")
+      .Case("stablehlo.sort", "sort")
+      .Cases({"stablehlo.gather", "stablehlo.scatter",
+              "stablehlo.dynamic_slice", "stablehlo.dynamic_update_slice"},
+             "gather_scatter")
+      .Cases({"stablehlo.reduce", "stablehlo.reduce_window",
+              "stablehlo.select_and_scatter"},
+             "reduce")
+      .Cases({"stablehlo.transpose", "stablehlo.reshape",
+              "stablehlo.broadcast_in_dim", "stablehlo.slice",
+              "stablehlo.concatenate", "stablehlo.pad", "stablehlo.reverse",
+              "stablehlo.iota", "stablehlo.constant"},
+             "movement")
+      .Default("elementwise");
 }
 
 std::optional<OpCost> costOp(Operation *op) {

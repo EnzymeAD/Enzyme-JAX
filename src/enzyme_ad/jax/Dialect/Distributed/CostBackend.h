@@ -79,6 +79,13 @@ public:
   virtual LogicalResult annotate(ModuleOp kernelModule,
                                  const CostTarget &target) = 0;
 
+  // Whether annotate puts a kernel's whole price on its last top-level op
+  // and 0 on the others, so that only the sum over a kernel's ops is a price
+  // and no op's latency is its own. By default each op carries its own.
+  virtual bool pricesWholeKernel(const CostTarget &target) const {
+    return false;
+  }
+
   // Rewrites `kernelModule` in place so that modules this backend prices
   // alike print alike, by setting values its prices don't depend on to fixed
   // ones. The result still verifies and keeps every op's types. Callers key

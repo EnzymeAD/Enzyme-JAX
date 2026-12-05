@@ -450,3 +450,29 @@ func.func @dynamic_argument_read_by_slice(%a: tensor<?xf32>, %i: tensor<1xi64>) 
 
 // A declared @kernel has no body and is not reported.
 func.func private @kernel(tensor<4xf32>) -> tensor<4xf32>
+
+// -----
+
+// The remark's time is the estimate's price under the mesh's in-house
+// arguments: the chain's 1280 flops at F = 1 per ns and an elementwise
+// ceiling of 0.5 take 2560 ns, above its 3072 bytes at M = 100 per ns, and
+// launch adds 1000 ns.
+module {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {cost_backend_args = {flops = 1.0e9, memory_bandwidth = 1.0e11, launch = 1.0e-6, ceiling = {elementwise = 5.0e-01}}}
+
+  func.func @time_takes_ceilings_and_launch(%a: tensor<16x16xf32>, %b: tensor<16x16xf32>) -> tensor<16x16xf32> {
+    // expected-remark @below {{optimistic: flops=1280 boundary=3072 intermediate=0 time=3560}}
+    %r = distributed.DistributedKernel (%a : tensor<16x16xf32>, %b : tensor<16x16xf32>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>]>
+      -> (tensor<16x16xf32>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>]>
+      axes () {
+    ^bb0(%x: tensor<16x16xf32>, %y: tensor<16x16xf32>):
+      %0 = stablehlo.add %x, %y : tensor<16x16xf32>
+      %1 = stablehlo.multiply %0, %y : tensor<16x16xf32>
+      %2 = stablehlo.subtract %1, %x : tensor<16x16xf32>
+      %3 = stablehlo.negate %2 : tensor<16x16xf32>
+      %4 = stablehlo.exponential %3 : tensor<16x16xf32>
+      distributed.DistributedYield (%4 : tensor<16x16xf32>)
+    }
+    return %r : tensor<16x16xf32>
+  }
+}

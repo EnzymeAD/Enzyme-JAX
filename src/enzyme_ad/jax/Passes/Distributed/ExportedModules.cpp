@@ -1,5 +1,6 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/ExportedModules.h"
 
+#include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/CostBackend.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/CostCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
@@ -11,7 +12,6 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
-#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MathExtras.h"
@@ -92,28 +92,6 @@ FailureOr<OwningOpRef<ModuleOp>> annotate(OwningOpRef<ModuleOp> module,
                               *module)))
     return failure();
   return module;
-}
-
-// calibration/_kernels.py's OP_CLASSES: the op class the harness samples and
-// reports a kernel's ops by.
-StringRef harnessOpClass(Operation *op) {
-  return llvm::StringSwitch<StringRef>(op->getName().getStringRef())
-      .Cases({"stablehlo.dot_general", "stablehlo.dot"}, "dot")
-      .Case("stablehlo.convolution", "convolution")
-      .Case("stablehlo.fft", "fft")
-      .Case("stablehlo.sort", "sort")
-      .Cases({"stablehlo.gather", "stablehlo.scatter",
-              "stablehlo.dynamic_slice", "stablehlo.dynamic_update_slice"},
-             "gather_scatter")
-      .Cases({"stablehlo.reduce", "stablehlo.reduce_window",
-              "stablehlo.select_and_scatter"},
-             "reduce")
-      .Cases({"stablehlo.transpose", "stablehlo.reshape",
-              "stablehlo.broadcast_in_dim", "stablehlo.slice",
-              "stablehlo.concatenate", "stablehlo.pad", "stablehlo.reverse",
-              "stablehlo.iota", "stablehlo.constant"},
-             "movement")
-      .Default("elementwise");
 }
 
 // calibration/_kernels.py's tensor_bytes: whole bytes per element, at least

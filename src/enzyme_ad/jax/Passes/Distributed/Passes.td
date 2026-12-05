@@ -1499,14 +1499,17 @@ def PrintComputeCostPass
   let description = [{
     Each costed op gets a remark with its flops, bytes and roofline time, and
     the module gets a summary remark. The device's peak rates come from the
-    unique physical mesh's device_flops and device_mem_bandwidth, else abstract
-    defaults; the options override both. See ComputeCost.h for the model.
+    unique physical mesh's in-house cost backend arguments (cost_backend_args,
+    RooflineBackend.h), else its device_flops and device_mem_bandwidth, else
+    abstract defaults; the options override all of them. See ComputeCost.h for
+    the model.
 
     With optimistic=true, each kernel instead gets one remark with the
-    optimistic estimate's two sides: its ops' flops, the bytes it moves
-    through memory under perfect fusion (OptimisticEstimate.h), and the
-    roofline time of both. A top-level func.func @kernel, the form
-    dump-kernel-modules-to writes, is reported as a kernel too.
+    optimistic estimate: its ops' flops, the bytes it moves through memory
+    under perfect fusion (OptimisticEstimate.h), and its price under the
+    arguments' ceilings and launch (optimisticKernelPrice). A top-level
+    func.func @kernel, the form dump-kernel-modules-to writes, is reported as
+    a kernel too.
   }];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect"

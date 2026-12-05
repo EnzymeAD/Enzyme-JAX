@@ -46,7 +46,7 @@ func.func @arguments_override_mesh_rates(%x: tensor<2x4xf32>, %w: tensor<4x3xf32
 // -----
 
 // An argument the in-house backend doesn't know is diagnosed.
-// expected-error @below {{unknown in-house cost backend argument 'tflops' (known: flops, memory_bandwidth)}}
+// expected-error @below {{unknown in-house cost backend argument 'tflops' (known: flops, memory_bandwidth, model, launch, ceiling)}}
 distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {cost_backend_args = {tflops = 1.0e9}}
 func.func @negative_unknown_argument(%x: tensor<4xf32>) -> tensor<4xf32> {
   %r = distributed.DistributedKernel (%x : tensor<4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[]] : unreduced_axes = []>]>

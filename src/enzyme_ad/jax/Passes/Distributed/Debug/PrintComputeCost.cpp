@@ -6,6 +6,7 @@
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OptimisticEstimate.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/RooflineBackend.h"
 
 namespace mlir::enzyme::distributed {
 
@@ -29,27 +30,18 @@ std::string exact(double value) {
 }
 
 // One remark on `kernel` with the optimistic estimate of `body`: the flops of
-// its ops, its boundary and intermediate bytes, and their roofline time.
+// its ops, its boundary and intermediate bytes, and its price.
 void remarkOptimisticEstimate(Operation *kernel, Block &body,
-                              const DeviceCostParams &device) {
-  OpCost estimate;
-  size_t numSkippedOps = 0;
-  for (Operation &op : body.without_terminator()) {
-    if (std::optional<OpCost> cost = costOp(&op))
-      estimate.flops += cost->flops;
-    else
-      ++numSkippedOps;
-  }
-  OptimisticMemory memory = optimisticKernelMemory(body);
-  estimate.bytes = memory.bytes();
+                              const InHouseArguments &arguments) {
+  OptimisticPrice price = optimisticKernelPrice(body, arguments);
   InFlightDiagnostic remark = kernel->emitRemark();
-  remark << "optimistic: flops=" << shortest(estimate.flops)
-         << " boundary=" << exact(memory.boundaryBytes)
-         << " intermediate=" << exact(memory.intermediateBytes)
-         << " time=" << shortest(estimate.time(device));
-  if (numSkippedOps || memory.numSkipped)
-    remark << " (skipped: " << numSkippedOps << " ops, " << memory.numSkipped
-           << " values)";
+  remark << "optimistic: flops=" << shortest(price.flops)
+         << " boundary=" << exact(price.memory.boundaryBytes)
+         << " intermediate=" << exact(price.memory.intermediateBytes)
+         << " time=" << shortest(price.time());
+  if (price.numSkippedOps || price.memory.numSkipped)
+    remark << " (skipped: " << price.numSkippedOps << " ops, "
+           << price.memory.numSkipped << " values)";
 }
 
 struct PrintComputeCostPass
@@ -59,25 +51,38 @@ struct PrintComputeCostPass
   void runOnOperation() override {
     ModuleOp module = getOperation();
 
-    // A debug pass on hand-written inputs, so the mesh is optional here.
-    DeviceCostParams device;
+    // A debug pass on hand-written inputs, so the mesh is optional here. Its
+    // arguments are the in-house backend's only when it names that backend.
+    InHouseArguments arguments;
     auto meshes = module.getOps<PhysicalMeshOp>();
-    if (!meshes.empty())
-      device = deviceCostParamsFromPhysicalMesh(*meshes.begin());
+    if (!meshes.empty()) {
+      PhysicalMeshOp mesh = *meshes.begin();
+      arguments.device = deviceCostParamsFromPhysicalMesh(mesh);
+      CostBackend *backend = lookupCostBackend(mesh.getDeviceTarget());
+      DictionaryAttr args = mesh.getCostBackendArgsAttr();
+      if (backend && backend->name() == "roofline" && args) {
+        FailureOr<InHouseArguments> read = InHouseArguments::read(
+            args, arguments.device, [&] { return mesh.emitError(); });
+        if (failed(read))
+          return signalPassFailure();
+        arguments = std::move(*read);
+      }
+    }
     if (flops >= 0)
-      device.flops = flops;
+      arguments.device.flops = flops;
     if (memBandwidth >= 0)
-      device.memBandwidth = memBandwidth;
+      arguments.device.memBandwidth = memBandwidth;
+    const DeviceCostParams &device = arguments.device;
 
     if (optimistic) {
       module.walk([&](DistributedKernelOp kernel) {
         assert(kernel.getPartitioningAxes().empty() &&
                "kernel bodies are costed at local shapes");
-        remarkOptimisticEstimate(kernel, kernel.getBody().front(), device);
+        remarkOptimisticEstimate(kernel, kernel.getBody().front(), arguments);
       });
       auto kernel = module.lookupSymbol<func::FuncOp>("kernel");
       if (kernel && !kernel.isExternal())
-        remarkOptimisticEstimate(kernel, kernel.getBody().front(), device);
+        remarkOptimisticEstimate(kernel, kernel.getBody().front(), arguments);
       return;
     }
 
