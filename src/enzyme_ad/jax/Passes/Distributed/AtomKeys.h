@@ -60,8 +60,8 @@ std::optional<KeyReduction> parseKeyReduction(StringRef text);
 struct AtomKeyOptions {
   // Term keys: held batch digits contribute only through the local shape.
   // Relayout keys: tensor digits are named by first appearance, and a mesh
-  // digit holding the same digit, or nothing, on both sides folds into one
-  // free status.
+  // digit holding the same digit, or nothing, on both sides is free, and a
+  // free status records whether it holds a digit.
   KeyReduction batchLabels = KeyReduction::On;
   // Digits of one switch axis are interchangeable: a term's held role
   // digits name no mesh digit, and a relayout's and a mask's records are
@@ -199,10 +199,13 @@ AtomKey termAtomKey(KeyId key, const TermDigitRoles &digitRoles,
 // `termMesh`; the two tensors have the same dims. Per mesh digit, a status:
 // free when it holds the same digit, or nothing, on both sides, else what
 // `from` and `to` hold there, each a digit named by first appearance with its
-// extent, or nothing. A digit that only gains a holding is a free slice by
-// itself but keeps its status: where the slices fall decides the payload of the
-// other steps. The statuses are grouped by link class and ordered canonically
-// within it, so permuting one switch axis's digits, or two axes of one class,
+// extent, or nothing. A free status records whether it holds a digit, since a
+// mesh digit holding nothing can carry a slower axis's gather (see the
+// conjugation in CollectiveDecomposer.h); which digit it holds stays out of the
+// key. A digit that only gains a holding is a free slice by itself but keeps
+// its status: where the slices fall decides the payload of the other steps. The
+// statuses are grouped by link class and ordered canonically within it, so
+// permuting one switch axis's digits, or two axes of one class,
 // leaves the key alone. The form also holds the element type and whether each
 // side has its natural local order, but not the tensor's other digits: the
 // decomposer reads mesh atoms and the payload, and a tile atom paired only with
