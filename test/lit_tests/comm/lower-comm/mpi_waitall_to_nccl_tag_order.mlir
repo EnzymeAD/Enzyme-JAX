@@ -5,23 +5,14 @@
 // Both ranks then agree on the order, whatever order they were posted in.
 
 // A two-sided exchange with the same peer (2-rank halo exchange pattern)
-func.func @same_peer_exchange(%send_west: tensor<4xf64>, %send_east: tensor<8xf64>,
-                              %peer: tensor<i32>, %comm: !comm.mpi.comm)
-    -> (tensor<8xf64>, tensor<4xf64>) {
+func.func @same_peer_exchange(%send_west: tensor<4xf64>, %send_east: tensor<8xf64>, %peer: tensor<i32>, %comm: !comm.mpi.comm) -> (tensor<8xf64>, tensor<4xf64>) {
   %c10 = stablehlo.constant dense<10> : tensor<i32>
   %c11 = stablehlo.constant dense<11> : tensor<i32>
-  %recv_west, %recv_west_req = comm.mpi.irecv %peer, %c11, %comm :
-      (tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<8xf64>, !comm.mpi.request)
-  %recv_east, %recv_east_req = comm.mpi.irecv %peer, %c10, %comm :
-      (tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<4xf64>, !comm.mpi.request)
-  %send_west_alias, %send_west_req = comm.mpi.isend %send_west, %peer, %c10, %comm :
-      (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<4xf64>, !comm.mpi.request)
-  %send_east_alias, %send_east_req = comm.mpi.isend %send_east, %peer, %c11, %comm :
-      (tensor<8xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<8xf64>, !comm.mpi.request)
-  %synced:4 = comm.mpi.waitall
-      requests = (%recv_west_req, %recv_east_req, %send_west_req, %send_east_req),
-      buffers = (%recv_west, %recv_east, %send_west_alias, %send_east_alias) :
-      tensor<8xf64>, tensor<4xf64>, tensor<4xf64>, tensor<8xf64>
+  %recv_west_req = comm.mpi.irecv %peer, %c11, %comm : (tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<8xf64>>
+  %recv_east_req = comm.mpi.irecv %peer, %c10, %comm : (tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<4xf64>>
+  %send_west_req = comm.mpi.isend %send_west, %peer, %c10, %comm : (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<4xf64>>
+  %send_east_req = comm.mpi.isend %send_east, %peer, %c11, %comm : (tensor<8xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<8xf64>>
+  %synced:4 = comm.mpi.waitall %recv_west_req, %recv_east_req, %send_west_req, %send_east_req : (!comm.mpi.requested<tensor<8xf64>>, !comm.mpi.requested<tensor<4xf64>>, !comm.mpi.requested<tensor<4xf64>>, !comm.mpi.requested<tensor<8xf64>>) -> (tensor<8xf64>, tensor<4xf64>, tensor<4xf64>, tensor<8xf64>)
   return %synced#0, %synced#1 : tensor<8xf64>, tensor<4xf64>
 }
 
@@ -38,18 +29,13 @@ func.func @same_peer_exchange(%send_west: tensor<4xf64>, %send_east: tensor<8xf6
 
 // Equal tags keep their posting order (MPI's non-overtaking rule); only the
 // tag-7 send moves ahead of them.
-func.func @stable_equal_tags(%a: tensor<4xf64>, %b: tensor<4xf64>, %c: tensor<4xf64>,
-                             %peer: tensor<i32>, %comm: !comm.mpi.comm) {
+func.func @stable_equal_tags(%a: tensor<4xf64>, %b: tensor<4xf64>, %c: tensor<4xf64>, %peer: tensor<i32>, %comm: !comm.mpi.comm) {
   %c7 = stablehlo.constant dense<7> : tensor<i32>
   %c9 = stablehlo.constant dense<9> : tensor<i32>
-  %a_alias, %ra = comm.mpi.isend %a, %peer, %c9, %comm :
-      (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<4xf64>, !comm.mpi.request)
-  %b_alias, %rb = comm.mpi.isend %b, %peer, %c9, %comm :
-      (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<4xf64>, !comm.mpi.request)
-  %c_alias, %rc = comm.mpi.isend %c, %peer, %c7, %comm :
-      (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<4xf64>, !comm.mpi.request)
-  %synced:3 = comm.mpi.waitall requests = (%ra, %rb, %rc), buffers = (%a_alias, %b_alias, %c_alias) :
-      tensor<4xf64>, tensor<4xf64>, tensor<4xf64>
+  %ra = comm.mpi.isend %a, %peer, %c9, %comm : (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<4xf64>>
+  %rb = comm.mpi.isend %b, %peer, %c9, %comm : (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<4xf64>>
+  %rc = comm.mpi.isend %c, %peer, %c7, %comm : (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<4xf64>>
+  %synced:3 = comm.mpi.waitall %ra, %rb, %rc : (!comm.mpi.requested<tensor<4xf64>>, !comm.mpi.requested<tensor<4xf64>>, !comm.mpi.requested<tensor<4xf64>>) -> (tensor<4xf64>, tensor<4xf64>, tensor<4xf64>)
   return
 }
 
@@ -63,16 +49,12 @@ func.func @stable_equal_tags(%a: tensor<4xf64>, %b: tensor<4xf64>, %c: tensor<4x
 
 // Sends to different peers are sorted together by tag; each peer still sees
 // its own sends in tag order.
-func.func @multiple_peers(%a: tensor<4xf64>, %b: tensor<4xf64>,
-                          %west: tensor<i32>, %east: tensor<i32>, %comm: !comm.mpi.comm) {
+func.func @multiple_peers(%a: tensor<4xf64>, %b: tensor<4xf64>, %west: tensor<i32>, %east: tensor<i32>, %comm: !comm.mpi.comm) {
   %c1 = stablehlo.constant dense<1> : tensor<i32>
   %c2 = stablehlo.constant dense<2> : tensor<i32>
-  %a_alias, %ra = comm.mpi.isend %a, %west, %c2, %comm :
-      (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<4xf64>, !comm.mpi.request)
-  %b_alias, %rb = comm.mpi.isend %b, %east, %c1, %comm :
-      (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<4xf64>, !comm.mpi.request)
-  %synced:2 = comm.mpi.waitall requests = (%ra, %rb), buffers = (%a_alias, %b_alias) :
-      tensor<4xf64>, tensor<4xf64>
+  %ra = comm.mpi.isend %a, %west, %c2, %comm : (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<4xf64>>
+  %rb = comm.mpi.isend %b, %east, %c1, %comm : (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<4xf64>>
+  %synced:2 = comm.mpi.waitall %ra, %rb : (!comm.mpi.requested<tensor<4xf64>>, !comm.mpi.requested<tensor<4xf64>>) -> (tensor<4xf64>, tensor<4xf64>)
   return
 }
 

@@ -117,7 +117,7 @@ struct FoldMpiWaitOp : public OpRewritePattern<comm::MpiWaitOp> {
 
   LogicalResult matchAndRewrite(comm::MpiWaitOp op,
                                 PatternRewriter &rewriter) const override {
-    Value request = op.getRequest();
+    Value request = op.getRequested();
     if (!request.hasOneUse())
       return rewriter.notifyMatchFailure(
           op, "expected an MPI request used only by this mpi.wait");
@@ -142,13 +142,13 @@ struct FoldMpiWaitOp : public OpRewritePattern<comm::MpiWaitOp> {
                 "communication operations");
     }
 
+    // the send is blocking now, so the buffer is available right after it.
     if (auto isend = dyn_cast<comm::MpiIsendOp>(producer)) {
-      rewriter.replaceOp(op, op.getBuffer());
       rewriter.setInsertionPoint(isend);
       rewriter.create<comm::MpiSendOp>(isend.getLoc(), isend.getBuffer(),
                                        isend.getDest(), isend.getTag(),
                                        isend.getComm());
-      rewriter.replaceAllUsesWith(isend.getAliasedBuffer(), isend.getBuffer());
+      rewriter.replaceOp(op, isend.getBuffer());
       rewriter.eraseOp(isend);
       return success();
     }
@@ -156,11 +156,10 @@ struct FoldMpiWaitOp : public OpRewritePattern<comm::MpiWaitOp> {
     auto irecv = cast<comm::MpiIrecvOp>(producer);
     rewriter.setInsertionPoint(irecv);
     auto recv = rewriter.create<comm::MpiRecvOp>(
-        irecv.getLoc(), irecv.getBuffer().getType(), irecv.getSource(),
+        irecv.getLoc(), op.getBuffer().getType(), irecv.getSource(),
         irecv.getTag(), irecv.getComm());
 
-    rewriter.replaceOp(op, op.getBuffer());
-    rewriter.replaceAllUsesWith(irecv.getBuffer(), recv.getBuffer());
+    rewriter.replaceOp(op, recv.getBuffer());
     rewriter.eraseOp(irecv);
     return success();
   }
@@ -192,7 +191,7 @@ struct FoldMpiWaitallOp : public OpRewritePattern<comm::MpiWaitallOp> {
     SmallVector<Operation *> producers;
     Block *block = op->getBlock();
 
-    for (Value request : op.getRequests()) {
+    for (Value request : op.getRequesteds()) {
       if (!request.hasOneUse())
         return rewriter.notifyMatchFailure(
             op, "expected every MPI request to be used only by this "
@@ -261,19 +260,11 @@ struct FoldMpiWaitallOp : public OpRewritePattern<comm::MpiWaitallOp> {
           op, "expected constant tags to order multiple sends or recvs "
               "within an nccl.group");
 
-    // We move the all irecv's down to the loc of the waitall,
-    // so received buffers must not be used before it.
+    // We move all the irecv's down to the loc of the waitall, which is safe
+    // since the received buffers can only be read through the mpi.waitall.
     SmallVector<Type> resultTypes;
-    for (comm::MpiIrecvOp irecv : irecvs) {
-      for (Operation *user : irecv.getBuffer().getUsers()) {
-        Operation *ancestor = block->findAncestorOpInBlock(*user);
-        if (!ancestor || ancestor->isBeforeInBlock(op))
-          return rewriter.notifyMatchFailure(
-              op, "expected received buffers to be used only after "
-                  "mpi.waitall");
-      }
-      resultTypes.push_back(irecv.getBuffer().getType());
-    }
+    for (comm::MpiIrecvOp irecv : irecvs)
+      resultTypes.push_back(irecv.getRequested().getType().getBufferType());
 
     Location loc = op.getLoc();
     rewriter.setInsertionPoint(op);
@@ -281,28 +272,30 @@ struct FoldMpiWaitallOp : public OpRewritePattern<comm::MpiWaitallOp> {
     Block *body = rewriter.createBlock(&group.getRegion());
     rewriter.setInsertionPointToStart(body);
 
-    SmallVector<Value> yieldedValues;
-    SmallVector<Value> receivedBuffers;
-    for (comm::MpiIsendOp isend : isends)
+    // The buffer each producer's request completes with: the sends are
+    // blocking now, so their buffers are available right away.
+    DenseMap<Operation *, Value> completedBuffers;
+    for (comm::MpiIsendOp isend : isends) {
       rewriter.create<comm::MpiSendOp>(isend.getLoc(), isend.getBuffer(),
                                        isend.getDest(), isend.getTag(),
                                        isend.getComm());
-    for (comm::MpiIrecvOp irecv : irecvs) {
+      completedBuffers[isend] = isend.getBuffer();
+    }
+
+    SmallVector<Value> yieldedValues;
+    for (auto [irecv, result] : llvm::zip_equal(irecvs, group.getResults())) {
       auto recv = rewriter.create<comm::MpiRecvOp>(
-          irecv.getLoc(), irecv.getBuffer().getType(), irecv.getSource(),
-          irecv.getTag(), irecv.getComm());
+          irecv.getLoc(), result.getType(), irecv.getSource(), irecv.getTag(),
+          irecv.getComm());
       yieldedValues.push_back(recv.getResult());
-      receivedBuffers.push_back(irecv.getBuffer());
+      completedBuffers[irecv] = result;
     }
     rewriter.create<comm::NcclYieldOp>(loc, yieldedValues);
 
-    rewriter.replaceOp(op, op.getBuffers());
-    for (auto [buffer, result] :
-         llvm::zip_equal(receivedBuffers, group.getResults()))
-      rewriter.replaceAllUsesWith(buffer, result);
-    // The sends are blocking now, so the aliased buffers are the original ones.
-    for (comm::MpiIsendOp isend : isends)
-      rewriter.replaceAllUsesWith(isend.getAliasedBuffer(), isend.getBuffer());
+    SmallVector<Value> buffers;
+    for (Value request : op.getRequesteds())
+      buffers.push_back(completedBuffers.lookup(request.getDefiningOp()));
+    rewriter.replaceOp(op, buffers);
     for (Operation *producer : llvm::reverse(orderedProducers))
       rewriter.eraseOp(producer);
     return success();
