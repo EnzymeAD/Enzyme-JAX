@@ -838,15 +838,17 @@ std::string shapeTextOf(const DerivationUnit &unit, KeyId key) {
 }
 
 // The rule-choice seeds of `key`: every choice of every rule that `key`
-// keeps when decimated as a root at the cache's threshold, in the rule's own
-// order, with every child at its base step, at most `cap`. Only the seeds are
+// keeps when decimated as a root at `threshold`, in the rule's own order,
+// with every child at its base step, at most `cap`. Only the seeds are
 // decimated: a skeleton's moves (derivationMoves) still range over every
 // choice of `key`, which stays at stride 1.
 SmallVector<SmallVector<StepChoice>> ruleChoiceSeeds(MLIRContext *context,
-                                                     KeyId key, size_t cap) {
+                                                     KeyId key,
+                                                     unsigned threshold,
+                                                     size_t cap) {
   const GrammarRegistry &registry = getGrammarRegistry(context);
   DerivationCache::Access access = getDerivationCache(context).use();
-  KeyId decimated = access.expander.decimate(key, access.decimationThreshold);
+  KeyId decimated = access.expander.decimate(key, threshold);
   SmallVector<SmallVector<StepChoice>> seeds;
   for (auto [index, step] : llvm::enumerate(access.expander.steps(decimated))) {
     if (!step.rule)
@@ -1024,8 +1026,9 @@ SparseDeriver::shapeOf(const DerivationUnit &unit) {
     shape->mesh = getAssignmentMesh(unit.op, unit.contract);
     SmallVector<SmallVector<StepChoice>> seeds;
     seeds.emplace_back(1, StepChoice{});
-    llvm::append_range(seeds,
-                       ruleChoiceSeeds(context, key, options.skeletonCap));
+    llvm::append_range(seeds, ruleChoiceSeeds(context, key,
+                                              getDecimationThreshold(unit.op),
+                                              options.skeletonCap));
     addSeeds(seeds);
   }
   std::vector<int64_t> mask = maskKeyOf(unit).cells;

@@ -1,8 +1,8 @@
-// RUN: enzymexlamlir-opt --split-input-file --distributed-print-derivations=choices=1 %s 2>&1 >/dev/null | FileCheck %s --check-prefix=LEVELS
+// RUN: enzymexlamlir-opt --split-input-file "--distributed-print-derivations=choices=1 decimation-threshold=0" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=LEVELS
 // RUN: enzymexlamlir-opt --split-input-file "--distributed-print-derivations=choices=1 decimation-threshold=10" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=T10
 // RUN: enzymexlamlir-opt --split-input-file "--distributed-print-derivations=choices=1 decimation-threshold=3" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=T3
-// RUN: enzymexlamlir-opt --split-input-file --pass-pipeline='builtin.module(distributed-print-derivations{choices=1},distributed-print-derivations{choices=1 decimation-threshold=10})' %s 2>&1 >/dev/null | FileCheck %s --check-prefix=ORDINALS
-// RUN: enzymexlamlir-opt --split-input-file --pass-pipeline='builtin.module(distributed-print-derivations,distributed-print-derivations{decimation-threshold=100})' %s 2>&1 >/dev/null | FileCheck %s --check-prefix=UNDER
+// RUN: enzymexlamlir-opt --split-input-file --pass-pipeline='builtin.module(distributed-print-derivations{choices=1 decimation-threshold=0},distributed-print-derivations{choices=1 decimation-threshold=10})' %s 2>&1 >/dev/null | FileCheck %s --check-prefix=ORDINALS
+// RUN: enzymexlamlir-opt --split-input-file --pass-pipeline='builtin.module(distributed-print-derivations{decimation-threshold=0},distributed-print-derivations{decimation-threshold=100})' %s 2>&1 >/dev/null | FileCheck %s --check-prefix=UNDER
 // RUN: enzymexlamlir-opt --split-input-file "--distributed-print-derivations=statistics=2 decimation-threshold=10" %s 2>&1 >/dev/null | FileCheck %s --check-prefix=TREE
 
 // Rules list their choices in decimation levels: a choice of level 0 is kept

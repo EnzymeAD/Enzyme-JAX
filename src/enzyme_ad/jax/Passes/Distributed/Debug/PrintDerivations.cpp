@@ -27,6 +27,9 @@ struct PrintDerivationsPass
       privateEngine.emplace(expander, ParetoOptions{maxSetSize});
     ParetoDerivationEngine &engine =
         privateEngine ? *privateEngine : shared.engine;
+    unsigned threshold = decimationThreshold.hasValue()
+                             ? unsigned(decimationThreshold)
+                             : getDecimationThreshold(getOperation());
     uint64_t lookupsBefore = engine.setLookups(), hitsBefore = engine.setHits();
     size_t keysBefore = engine.derivedKeys().size();
     bool failedAny = false;
@@ -34,8 +37,8 @@ struct PrintDerivationsPass
       FailureOr<TypedDescription> description = describe(op);
       if (failed(description))
         return;
-      KeyId id = expander.decimate(expander.intern(*description).first,
-                                   decimationThreshold);
+      KeyId id =
+          expander.decimate(expander.intern(*description).first, threshold);
       bool cached = engine.isDerived(id);
       FailureOr<ArrayRef<ParetoEntry>> set = engine.set(id, op->getLoc());
       if (failed(set)) {

@@ -11,11 +11,6 @@
 
 namespace mlir::enzyme::distributed {
 
-// The default decimation threshold (DerivationCache::setDecimationThreshold):
-// the most rule choices a derivation tree's root may keep before the tree is
-// derived at a coarser stride. 0 never decimates.
-constexpr unsigned kDefaultDecimationThreshold = 0;
-
 // The derivation frontiers shared by everything in one MLIRContext that
 // derives at the default ParetoOptions (distributed-print-derivations and the
 // axis analysis): they intern their keys in one expander and ask one engine,
@@ -41,27 +36,17 @@ public:
   public:
     BottomUpExpander &expander;
     ParetoDerivationEngine &engine;
-    // The cache's decimation threshold when the access was taken.
-    unsigned decimationThreshold;
 
   private:
     friend class DerivationCache;
     explicit Access(DerivationCache &cache)
         : lock(cache.mutex), expander(cache.ensureCreated()),
-          engine(*cache.engine),
-          decimationThreshold(cache.decimationThreshold) {}
+          engine(*cache.engine) {}
   };
 
   explicit DerivationCache(MLIRContext *context) : context(context) {}
 
   Access use() { return Access(*this); }
-
-  // Sets the threshold at which internRootKey decimates the trees it roots
-  // (BottomUpExpander::decimate), for every root interned afterwards.
-  void setDecimationThreshold(unsigned threshold) {
-    std::lock_guard<std::mutex> guard(mutex);
-    decimationThreshold = threshold;
-  }
 
   // Records that `unit` has warned about the mesh digit (axis, stride, extent)
   // and returns whether this is the first time, so that a warning about a unit
@@ -86,7 +71,6 @@ private:
   std::optional<ParetoDerivationEngine> engine;
   // The registry's rule count when the expander was created.
   size_t numRulesAtCreation = 0;
-  unsigned decimationThreshold = kDefaultDecimationThreshold;
   std::mutex warnedMutex;
   std::set<std::tuple<const Operation *, size_t, int64_t, int64_t>>
       warnedDigits;
@@ -114,9 +98,15 @@ struct InternedKey {
 InternedKey internKey(DerivationCache::Access &derivation, Operation *op,
                       const GrammarDescription &description);
 
-// internKey as the root of a derivation tree, decimated at the cache's
-// threshold. Frontiers are looked up on these, so that a key with very many
-// rule choices is derived over a spread of them.
+// The decimation threshold of the derivation trees rooted at `op`'s
+// operators: its nearest module's kDecimationThresholdAttr, else 0, which
+// never decimates. A scratch module built for one kernel carries no attribute,
+// so an operator derived there would not be decimated.
+unsigned getDecimationThreshold(Operation *op);
+
+// internKey as the root of a derivation tree, decimated at `op`'s threshold
+// (getDecimationThreshold). Frontiers are looked up on these, so that a key
+// with very many rule choices is derived over a spread of them.
 InternedKey internRootKey(DerivationCache::Access &derivation, Operation *op,
                           const GrammarDescription &description);
 

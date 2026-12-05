@@ -14,6 +14,8 @@
 #include "shardy/dialect/sdy/ir/parsers.h"
 #include "shardy/dialect/sdy/ir/printers.h"
 
+#include <limits>
+
 namespace mlir::enzyme::distributed {
 
 namespace {
@@ -247,6 +249,18 @@ mlir::enzyme::distributed::DistributedDialect::verifyOperationAttribute(
     return verifyChunkAttribute(op, attribute.getValue());
   if (attribute.getName() == kCommunicationAttrName)
     return verifyCommunicationAttribute(op, attribute.getValue());
+  if (attribute.getName() == kDecimationThresholdAttr) {
+    auto threshold = dyn_cast<IntegerAttr>(attribute.getValue());
+    if (!isa<ModuleOp>(op) || !threshold ||
+        !threshold.getType().isSignlessInteger(64) ||
+        threshold.getValue().isNegative() ||
+        threshold.getInt() > std::numeric_limits<unsigned>::max())
+      return op->emitOpError()
+             << "expects '" << kDecimationThresholdAttr
+             << "' on a module, as a non-negative i64 that fits 32 bits, got "
+             << attribute.getValue();
+    return success();
+  }
   if (attribute.getName() != kLatencyAttrName)
     return success();
   auto latency = dyn_cast<FloatAttr>(attribute.getValue());

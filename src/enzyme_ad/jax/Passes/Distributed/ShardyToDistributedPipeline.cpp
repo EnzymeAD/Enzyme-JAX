@@ -51,6 +51,12 @@ struct ShardyToDistributedPipelineOptions
       llvm::cl::desc("Print every break the axis analysis leaves (see "
                      "convert-main-to-distributed-function)"),
       llvm::cl::init(false)};
+  Option<unsigned> decimationThreshold{
+      *this, "decimation-threshold",
+      llvm::cl::desc("The most rule choices a derivation tree's root may keep "
+                     "before the tree is derived at a coarser stride; 0 never "
+                     "decimates (see convert-main-to-distributed-function)"),
+      llvm::cl::init(kDefaultDecimationThreshold)};
   Option<std::string> kernelOrder{
       *this, "kernel-order",
       llvm::cl::desc("How the kernels are ordered once formed: 'waves' or "
@@ -82,6 +88,7 @@ void registerShardyToDistributedPipeline() {
         convertOptions.deriveOperators = options.deriveOperators;
         convertOptions.localEdgeBreaks = options.localEdgeBreaks;
         convertOptions.reportBreaks = options.reportBreaks;
+        convertOptions.decimationThreshold = options.decimationThreshold;
         pm.addPass(createConvertMainToDistributedFunctionPass(convertOptions));
         MaterializeDistributedCollectivesPassOptions materializeOptions;
         materializeOptions.dumpValueAxes = options.dumpValueAxes;

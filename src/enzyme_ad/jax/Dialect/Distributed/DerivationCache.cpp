@@ -3,6 +3,8 @@
 #include "Dialect.h"
 #include "GrammarRegistry.h"
 
+#include "mlir/IR/BuiltinOps.h"
+
 namespace mlir::enzyme::distributed {
 
 BottomUpExpander &DerivationCache::ensureCreated() {
@@ -32,10 +34,22 @@ InternedKey internKey(DerivationCache::Access &derivation, Operation *op,
   return InternedKey{keyId, std::move(keyAxisMap), std::move(extents)};
 }
 
+unsigned getDecimationThreshold(Operation *op) {
+  auto module = dyn_cast<ModuleOp>(op);
+  if (!module)
+    module = op->getParentOfType<ModuleOp>();
+  assert(module && "a derived operator is in a module");
+  // The dialect's attribute verifier checks its type and range.
+  if (auto threshold =
+          module->getAttrOfType<IntegerAttr>(kDecimationThresholdAttr))
+    return threshold.getInt();
+  return 0;
+}
+
 InternedKey internRootKey(DerivationCache::Access &derivation, Operation *op,
                           const GrammarDescription &description) {
   InternedKey key = internKey(derivation, op, description);
-  key.id = derivation.expander.decimate(key.id, derivation.decimationThreshold);
+  key.id = derivation.expander.decimate(key.id, getDecimationThreshold(op));
   return key;
 }
 

@@ -62,6 +62,17 @@ class SetupStates;
 #include "src/enzyme_ad/jax/Dialect/Distributed/DistributedOps.h.inc"
 
 namespace mlir::enzyme::distributed {
+// The module attribute holding the decimation threshold of every derivation
+// tree rooted in the module (getDecimationThreshold): the most rule choices a
+// tree's root may keep before the tree is derived at a coarser stride, a
+// non-negative i64 that fits 32 bits. 0 never decimates, and so does a module
+// without the attribute. Set by convert-main-to-distributed-function, so that
+// propagation and every later pass, in any process, derive each root at the
+// same stride.
+inline constexpr llvm::StringLiteral kDecimationThresholdAttr =
+    "distributed.decimation_threshold";
+// The default of convert-main-to-distributed-function's threshold.
+inline constexpr unsigned kDefaultDecimationThreshold = 256;
 // The module attribute that makes the axis analysis take each operator's
 // string from its derivation frontier instead of its base case. Set by
 // convert-main-to-distributed-function.

@@ -241,6 +241,17 @@ def ConvertMainToDistributedFunctionPass
            "and consumer digits stay distinct, its edge, tensor, digits and "
            "reason (a merge conflict: local, order, overlap or unaligned; or "
            "a reshard point)">,
+    Option<"decimationThreshold", "decimation-threshold", "unsigned",
+           "::mlir::enzyme::distributed::kDefaultDecimationThreshold",
+           "The most rule choices an operator's key may keep before the "
+           "derivation tree it roots is derived at a coarser stride, keeping "
+           "a spread of each rule's choices (see "
+           "distributed-print-derivations); 0 never decimates. Recorded on "
+           "the module as distributed.decimation_threshold, which every "
+           "later pass that derives reads (the axis analyses, the search, "
+           "manifest-units), so they derive each root at the same stride. A "
+           "module that already has the attribute keeps it unless this "
+           "option is given">,
   ];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "sdy::SdyDialect",
@@ -2630,11 +2641,14 @@ def PrintDerivationsPass
     cached. The program is left unchanged.
 
     Each op's key is the root of a derivation tree decimated at
-    `decimation-threshold`: when the key has more rule choices than the
+    `decimation-threshold`. When the option is omitted, the threshold is the
+    module's distributed.decimation_threshold, which is what every other pass
+    reads (convert-main-to-distributed-function records it; a module without
+    it is not decimated). When the key has more rule choices than the
     threshold, the whole tree is derived at the finest stride that keeps at
     most that many at the root, or, when no stride keeps that few, at the
-    first stride that keeps only the choices every stride keeps. The header of such a key adds its stride and
-    the number of choices kept out of its total:
+    first stride that keeps only the choices every stride keeps. The header of such a key adds its stride and the number of choices
+    kept out of its total:
 
       derivations of <key> (stride <p>: <kept> of <total> choices)
 
@@ -2665,9 +2679,12 @@ def PrintDerivationsPass
     Option<"listChoices", "choices", "bool", "false",
            "List each key's kept rule choices with their ordinals and "
            "decimation levels">,
-    Option<"decimationThreshold", "decimation-threshold", "unsigned", "0",
+    Option<"decimationThreshold", "decimation-threshold", "unsigned",
+           "::mlir::enzyme::distributed::kDefaultDecimationThreshold",
            "The most rule choices an op's key may keep before its derivation "
-           "tree is derived at a coarser stride; 0 never decimates">,
+           "tree is derived at a coarser stride; 0 never decimates. When "
+           "omitted, the module's distributed.decimation_threshold is used, "
+           "or 0 if the module has none">,
   ];
 }
 

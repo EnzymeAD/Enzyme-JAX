@@ -28,8 +28,9 @@
 // IR-NOT: distributed.Collective
 // NOBREAK-LABEL: module @two_iota
 // NOBREAK-NOT: distributed.Collective
-// ATTR: module @two_iota attributes {distributed.local_edge_breaks}
-// ATTR-OFF: module @two_iota {
+// ATTR: module @two_iota attributes {{{.*}}distributed.local_edge_breaks{{[,}]}}
+// ATTR-OFF: module @two_iota
+// ATTR-OFF-NOT: distributed.local_edge_breaks
 module @two_iota {
   func.func @main(%x: tensor<8x8xf32>) -> tensor<8x8xf32> {
     %i1 = stablehlo.iota dim = 1 : tensor<8x8xf32>

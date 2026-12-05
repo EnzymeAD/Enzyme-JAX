@@ -14,6 +14,7 @@
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/ChunkAxis.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/DerivationCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/TermLowering.h"
@@ -152,7 +153,8 @@ unitCacheKey(DistributedKernelOp unit, const TermAssignment &contract,
       mlir::debugString(printTermAssignment(unit.getContext(), contract)) +
       "\n" + setup.backend->name().str() + "\n" + setup.target.cacheKey() +
       "\n" + meshParamsKey(meshParams) + "\n" + meshStridesKey(setup) +
-      "\nunit plans " + unitPlansKey(unitPlans, sparse));
+      "\nunit plans " + unitPlansKey(unitPlans, sparse) +
+      "\ndecimation threshold " + std::to_string(getDecimationThreshold(unit)));
 }
 
 KernelCost KernelCostQuery::priceUnit(DistributedKernelOp kernel,

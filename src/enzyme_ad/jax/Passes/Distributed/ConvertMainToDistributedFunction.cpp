@@ -417,6 +417,14 @@ struct ConvertMainToDistributedFunctionPass
     };
     recordFlag(kDeriveOperatorsAttr, deriveOperators);
     recordFlag(kLocalEdgeBreaksAttr, localEdgeBreaks);
+    // A module converted before keeps its threshold unless the option is
+    // given, so that its recorded strings stay on the frontiers they came from.
+    if (decimationThreshold.hasValue() ||
+        !moduleOp->hasAttr(kDecimationThresholdAttr))
+      moduleOp->setAttr(
+          kDecimationThresholdAttr,
+          IntegerAttr::get(IntegerType::get(moduleOp.getContext(), 64),
+                           decimationThreshold));
 
     const auto &mainFunctionAnalysis = getAnalysis<FindMainFunctionAnalysis>();
     if (!mainFunctionAnalysis.isValid()) {
