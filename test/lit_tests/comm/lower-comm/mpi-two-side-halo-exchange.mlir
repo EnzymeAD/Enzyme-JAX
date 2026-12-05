@@ -7,14 +7,14 @@ func.func @two_side_halo_exchange_wait(%send_west: tensor<5xf64>, %send_east: te
   %peer = stablehlo.constant dense<1> : tensor<i32>
   %tag = stablehlo.constant dense<10> : tensor<i32>
   %tag_next = stablehlo.constant dense<11> : tensor<i32>
-  %recv_west_buffer, %recv_west_request = comm.mpi.irecv %peer, %tag, %comm : (tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<5xf64>, !comm.mpi.request)
-  %recv_east_buffer, %recv_east_request = comm.mpi.irecv %peer, %tag_next, %comm : (tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<5xf64>, !comm.mpi.request)
-  %send_west_alias, %send_west_request = comm.mpi.isend %send_west, %peer, %tag_next, %comm : (tensor<5xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<5xf64>, !comm.mpi.request)
-  %send_east_alias, %send_east_request = comm.mpi.isend %send_east, %peer, %tag, %comm : (tensor<5xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<5xf64>, !comm.mpi.request)
-  %recv_west_synced = comm.mpi.wait %recv_west_request, %recv_west_buffer : tensor<5xf64>
-  %recv_east_synced = comm.mpi.wait %recv_east_request, %recv_east_buffer : tensor<5xf64>
-  %send_west_synced = comm.mpi.wait %send_west_request, %send_west_alias : tensor<5xf64>
-  %send_east_synced = comm.mpi.wait %send_east_request, %send_east_alias : tensor<5xf64>
+  %recv_west_request = comm.mpi.irecv %peer, %tag, %comm : (tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<5xf64>>
+  %recv_east_request = comm.mpi.irecv %peer, %tag_next, %comm : (tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<5xf64>>
+  %send_west_request = comm.mpi.isend %send_west, %peer, %tag_next, %comm : (tensor<5xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<5xf64>>
+  %send_east_request = comm.mpi.isend %send_east, %peer, %tag, %comm : (tensor<5xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<5xf64>>
+  %recv_west_synced = comm.mpi.wait %recv_west_request : !comm.mpi.requested<tensor<5xf64>>
+  %recv_east_synced = comm.mpi.wait %recv_east_request : !comm.mpi.requested<tensor<5xf64>>
+  %send_west_synced = comm.mpi.wait %send_west_request : !comm.mpi.requested<tensor<5xf64>>
+  %send_east_synced = comm.mpi.wait %send_east_request : !comm.mpi.requested<tensor<5xf64>>
   return %send_west_synced, %send_east_synced, %recv_west_synced, %recv_east_synced : tensor<5xf64>, tensor<5xf64>, tensor<5xf64>, tensor<5xf64>
 }
 
@@ -35,11 +35,11 @@ func.func @two_side_halo_exchange_waitall(%send_west: tensor<5xf64>, %send_east:
   %peer = stablehlo.constant dense<1> : tensor<i32>
   %tag = stablehlo.constant dense<10> : tensor<i32>
   %tag_next = stablehlo.constant dense<11> : tensor<i32>
-  %recv_west_buffer, %recv_west_request = comm.mpi.irecv %peer, %tag, %comm : (tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<5xf64>, !comm.mpi.request)
-  %recv_east_buffer, %recv_east_request = comm.mpi.irecv %peer, %tag_next, %comm : (tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<5xf64>, !comm.mpi.request)
-  %send_west_alias, %send_west_request = comm.mpi.isend %send_west, %peer, %tag_next, %comm : (tensor<5xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<5xf64>, !comm.mpi.request)
-  %send_east_alias, %send_east_request = comm.mpi.isend %send_east, %peer, %tag, %comm : (tensor<5xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<5xf64>, !comm.mpi.request)
-  %synced:4 = comm.mpi.waitall requests = (%recv_west_request, %recv_east_request, %send_west_request, %send_east_request), buffers = (%recv_west_buffer, %recv_east_buffer, %send_west_alias, %send_east_alias) : tensor<5xf64>, tensor<5xf64>, tensor<5xf64>, tensor<5xf64>
+  %recv_west_request = comm.mpi.irecv %peer, %tag, %comm : (tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<5xf64>>
+  %recv_east_request = comm.mpi.irecv %peer, %tag_next, %comm : (tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<5xf64>>
+  %send_west_request = comm.mpi.isend %send_west, %peer, %tag_next, %comm : (tensor<5xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<5xf64>>
+  %send_east_request = comm.mpi.isend %send_east, %peer, %tag, %comm : (tensor<5xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<5xf64>>
+  %synced:4 = comm.mpi.waitall %recv_west_request, %recv_east_request, %send_west_request, %send_east_request : (!comm.mpi.requested<tensor<5xf64>>, !comm.mpi.requested<tensor<5xf64>>, !comm.mpi.requested<tensor<5xf64>>, !comm.mpi.requested<tensor<5xf64>>) -> (tensor<5xf64>, tensor<5xf64>, tensor<5xf64>, tensor<5xf64>)
   return %synced#2, %synced#3, %synced#0, %synced#1 : tensor<5xf64>, tensor<5xf64>, tensor<5xf64>, tensor<5xf64>
 }
 

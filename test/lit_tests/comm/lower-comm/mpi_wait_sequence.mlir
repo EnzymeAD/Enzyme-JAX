@@ -7,10 +7,10 @@
 // resulting calls, they could deadlock against the peer.
 
 func.func @main(%send_buffer: tensor<4xf64>, %peer: tensor<i32>, %tag: tensor<i32>, %comm: !comm.mpi.comm) -> tensor<4xf64> {
-  %send_buffer_alias, %send_request = comm.mpi.isend %send_buffer, %peer, %tag, %comm : (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<4xf64>, !comm.mpi.request)
-  %send_synced = comm.mpi.wait %send_request, %send_buffer_alias : tensor<4xf64>
-  %recv_buffer, %recv_request = comm.mpi.irecv %peer, %tag, %comm : (tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<4xf64>, !comm.mpi.request)
-  %recv_synced = comm.mpi.wait %recv_request, %recv_buffer : tensor<4xf64>
+  %send_request = comm.mpi.isend %send_buffer, %peer, %tag, %comm : (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<4xf64>>
+  %send_synced = comm.mpi.wait %send_request : !comm.mpi.requested<tensor<4xf64>>
+  %recv_request = comm.mpi.irecv %peer, %tag, %comm : (tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<4xf64>>
+  %recv_synced = comm.mpi.wait %recv_request : !comm.mpi.requested<tensor<4xf64>>
   return %recv_synced : tensor<4xf64>
 }
 

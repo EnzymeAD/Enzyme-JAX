@@ -869,8 +869,11 @@ struct LowerCommMpiIsendOpToJIT : public OpConversionPattern<comm::MpiIsendOp> {
 
     // `MPI_Request` width is implementation-defined, so let the type converter
     // pick it
-    auto type_tensor_request = cast<RankedTensorType>(
-        getTypeConverter()->convertType(op.getRequest().getType()));
+    SmallVector<Type> type_requested;
+    if (failed(getTypeConverter()->convertType(op.getRequested().getType(),
+                                               type_requested)))
+      return failure();
+    auto type_tensor_request = cast<RankedTensorType>(type_requested[1]);
     auto request_placeholder = rewriter.create<stablehlo::ConstantOp>(
         op.getLoc(), type_tensor_request,
         cast<ElementsAttr>(makeAttr(type_tensor_request, -1)));
@@ -896,8 +899,8 @@ struct LowerCommMpiIsendOpToJIT : public OpConversionPattern<comm::MpiIsendOp> {
     });
 
     // TODO revise if it is side effect free
-    replaceWithOrderedJITCall(
-        rewriter, op, TypeRange{buffer.getType(), type_tensor_request},
+    auto jitOp = mlir::enzymexla::JITCallOp::create(
+        rewriter, op.getLoc(), TypeRange{buffer.getType(), type_tensor_request},
         mlir::FlatSymbolRefAttr::get(context, wrapper_name),
         ValueRange{buffer, count, datatype, dest, tag, comm,
                    request_placeholder},
@@ -907,6 +910,8 @@ struct LowerCommMpiIsendOpToJIT : public OpConversionPattern<comm::MpiIsendOp> {
         /*res_attrs=*/nullptr,
         /*output_operand_aliases=*/aliases,
         /*xla_side_effect_free=*/nullptr);
+    jitOp->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
+    rewriter.replaceOpWithMultiple(op, {jitOp.getResults()});
 
     return success();
   }
@@ -1161,11 +1166,19 @@ struct LowerCommMpiIrecvOpToJIT : public OpConversionPattern<comm::MpiIrecvOp> {
                                LLVM::Linkage::External);
     }
 
-    if (!op.getBuffer().getType().hasStaticShape()) {
+    // `MPI_Request` width is implementation-defined, so let the type converter
+    // pick it: a requested buffer converts to the buffer and the request
+    SmallVector<Type> type_requested;
+    if (failed(getTypeConverter()->convertType(op.getRequested().getType(),
+                                               type_requested)))
+      return failure();
+    auto type_buffer = cast<RankedTensorType>(type_requested[0]);
+    auto type_tensor_request = cast<RankedTensorType>(type_requested[1]);
+
+    if (!type_buffer.hasStaticShape()) {
       return op.emitOpError("dynamic buffer shape is not supported");
     }
 
-    auto type_buffer = op.getBuffer().getType();
     auto buffer_placeholder = rewriter.create<stablehlo::ConstantOp>(
         op.getLoc(), type_buffer, cast<ElementsAttr>(makeAttr(type_buffer, 0)));
 
@@ -1181,10 +1194,6 @@ struct LowerCommMpiIrecvOpToJIT : public OpConversionPattern<comm::MpiIrecvOp> {
     auto tag = adaptor.getTag();
     auto comm = adaptor.getComm();
 
-    // `MPI_Request` width is implementation-defined, so let the type converter
-    // pick it
-    auto type_tensor_request = cast<RankedTensorType>(
-        getTypeConverter()->convertType(op.getRequest().getType()));
     auto request_placeholder = rewriter.create<stablehlo::ConstantOp>(
         op.getLoc(), type_tensor_request,
         cast<ElementsAttr>(makeAttr(type_tensor_request, -1)));
@@ -1218,8 +1227,8 @@ struct LowerCommMpiIrecvOpToJIT : public OpConversionPattern<comm::MpiIrecvOp> {
     });
 
     // TODO revise if it is side effect free
-    replaceWithOrderedJITCall(
-        rewriter, op, TypeRange{type_buffer, type_tensor_request},
+    auto jitOp = mlir::enzymexla::JITCallOp::create(
+        rewriter, op.getLoc(), TypeRange{type_buffer, type_tensor_request},
         mlir::FlatSymbolRefAttr::get(context, wrapper_name),
         ValueRange{buffer_placeholder, count, datatype, src, tag, comm,
                    request_placeholder},
@@ -1229,6 +1238,9 @@ struct LowerCommMpiIrecvOpToJIT : public OpConversionPattern<comm::MpiIrecvOp> {
         /*res_attrs=*/nullptr,
         /*output_operand_aliases=*/aliases,
         /*xla_side_effect_free=*/nullptr);
+    jitOp->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
+    rewriter.replaceOpWithMultiple(op,
+                                   ArrayRef<ValueRange>{jitOp.getResults()});
 
     return success();
   }
@@ -1238,7 +1250,7 @@ struct LowerCommMpiWaitOpToJIT : public OpConversionPattern<comm::MpiWaitOp> {
   using OpConversionPattern::OpConversionPattern;
 
   LogicalResult
-  matchAndRewrite(comm::MpiWaitOp op, OpAdaptor adaptor,
+  matchAndRewrite(comm::MpiWaitOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto context = op->getContext();
 
@@ -1303,8 +1315,9 @@ struct LowerCommMpiWaitOpToJIT : public OpConversionPattern<comm::MpiWaitOp> {
                                LLVM::Linkage::External);
     }
 
-    auto request = adaptor.getRequest();
-    auto buffer = adaptor.getBuffer();
+    // a requested buffer is converted to the buffer and its request
+    Value buffer = adaptor.getRequested()[0];
+    Value request = adaptor.getRequested()[1];
 
     auto aliases = rewriter.getArrayAttr({
         /* request */
@@ -1335,7 +1348,7 @@ struct LowerCommMpiWaitallOpToJIT
   using OpConversionPattern::OpConversionPattern;
 
   LogicalResult
-  matchAndRewrite(comm::MpiWaitallOp op, OpAdaptor adaptor,
+  matchAndRewrite(comm::MpiWaitallOp op, OneToNOpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto context = op->getContext();
 
@@ -1344,14 +1357,19 @@ struct LowerCommMpiWaitallOpToJIT
     auto type_void = LLVM::LLVMVoidType::get(context);
     auto type_i32 = IntegerType::get(context, 32);
 
+    // each requested buffer is converted to the buffer and its request
+    SmallVector<Value> buffers, requests;
+    for (ValueRange requested : adaptor.getRequesteds()) {
+      buffers.push_back(requested[0]);
+      requests.push_back(requested[1]);
+    }
+
     // the C ABI expects a contiguous `MPI_Request[]`, so array elements must
     // have the width of `MPI_Request` in the target MPI implementation
     auto type_request =
-        cast<RankedTensorType>(
-            getTypeConverter()->convertType(op.getRequests().front().getType()))
-            .getElementType();
+        cast<RankedTensorType>(requests.front().getType()).getElementType();
 
-    int32_t num_requests = op.getRequests().size();
+    int32_t num_requests = requests.size();
     std::string function_name = "MPI_Waitall";
     std::string wrapper_name = "enzymexla_jitwrap_" + function_name + "_" +
                                std::to_string(num_requests);
@@ -1430,9 +1448,8 @@ struct LowerCommMpiWaitallOpToJIT
                                LLVM::Linkage::External);
     }
 
-    SmallVector<Value> operands;
-    llvm::append_range(operands, adaptor.getRequests());
-    llvm::append_range(operands, adaptor.getBuffers());
+    SmallVector<Value> operands(requests);
+    llvm::append_range(operands, buffers);
 
     SmallVector<Attribute> aliases;
     for (int64_t i = 0; i < num_requests; ++i) {
@@ -1444,7 +1461,7 @@ struct LowerCommMpiWaitallOpToJIT
     }
 
     auto jitOp = mlir::enzymexla::JITCallOp::create(
-        rewriter, op.getLoc(), TypeRange(adaptor.getBuffers().getTypes()),
+        rewriter, op.getLoc(), TypeRange(ValueRange(buffers)),
         mlir::FlatSymbolRefAttr::get(context, wrapper_name), operands,
         /*backend_config=*/rewriter.getStringAttr(""),
         /*operand_layouts=*/nullptr,

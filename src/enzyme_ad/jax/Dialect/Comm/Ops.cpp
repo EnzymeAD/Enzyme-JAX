@@ -16,15 +16,23 @@ using namespace mlir::comm;
 OpFoldResult MpiConstantOp::fold(FoldAdaptor adaptor) { return getValueAttr(); }
 
 LogicalResult MpiWaitallOp::verify() {
-  // `SameVariadicOperandSize` splits the operands evenly between requests and
-  // buffers without checking that it can, so a trailing operand would
-  // otherwise be silently ignored.
-  if (getNumOperands() == 0)
-    return emitOpError("expected at least one request and one buffer");
+  if (getRequesteds().empty())
+    return emitOpError("expected at least one request");
 
-  else if (getNumOperands() % 2 != 0)
-    return emitOpError("expected one buffer per request, but got ")
-           << getNumOperands() << " operands";
+  if (getRequesteds().size() != getBuffers().size())
+    return emitOpError("expected one result per request, but got ")
+           << getBuffers().size() << " results for " << getRequesteds().size()
+           << " requests";
+
+  for (auto [i, requested, buffer] :
+       llvm::enumerate(getRequesteds(), getBuffers())) {
+    auto bufferType =
+        cast<MpiRequestedType>(requested.getType()).getBufferType();
+    if (buffer.getType() != bufferType)
+      return emitOpError("expected result #")
+             << i << " to be " << bufferType << ", but got "
+             << buffer.getType();
+  }
 
   return success();
 }
