@@ -178,15 +178,23 @@ bool tridiagonalAdmits(Operation *op, const TermAssignment &assignment) {
   return true;
 }
 
-// The Thomas sweep on one device's tiles, after upstream's loop lowering of
-// enzymexla.lapack.gtsv. With the diagonals broadcast to the right-hand
-// side's tile, and rows indexed along local dimension 0 of n:
-//   forward, carrying (r, c, y) for r in [1, n):
+// The Thomas sweep on one device's tiles, with the same arithmetic as
+// upstream's loop lowering of enzymexla.lapack.gtsv but different loop
+// carries (see below). With the diagonals broadcast to the right-hand side's
+// tile, and rows indexed along local dimension 0 of n (at least 2, since the
+// system dimension is never split and every digit extent is at least 2):
+//   forward, carrying (r, c[r-1], y[r-1], c, y) for r in [1, n):
 //     c[0] = du[0] / d[0], y[0] = b[0] / d[0];
 //     w = d[r] - dl[r] c[r-1];
 //     c[r] = du[r] / w, y[r] = (b[r] - dl[r] y[r-1]) / w;
-//   backward, carrying (r, x) for r in [1, n), with row k = n - 1 - r:
+//   backward, carrying (r, x[k+1], x) for r in [1, n), with row k = n - 1 - r:
 //     x[n-1] = y[n-1], x[k] = y[k] - c[k] x[k+1].
+// Each loop carries the row it last wrote as a separate value, so that no
+// body reads a tensor it also updates. Otherwise the carried tensor would
+// have a second reader, and XLA (CPU at least) would copy the whole tile on
+// every iteration instead of updating one row in place. Upstream's lowering
+// slices the previous row out of its carried tensors; the difference is
+// deliberate.
 FailureOr<SmallVector<Value>> tridiagonalLower(LoweringContext &context,
                                                Operation *op,
                                                const TermAssignment &assignment,
@@ -280,37 +288,34 @@ FailureOr<SmallVector<Value>> tridiagonalLower(LoweringContext &context,
   Value yFirst = divide(rhsFirst, mainFirst);
   Value cInit = setRow(rhs, cFirst, zero);
   Value yInit = setRow(rhs, yFirst, zero);
-  SmallVector<Value> forward =
-      buildLoop({cInit, yInit}, [&](Value row, ValueRange carried) {
-        Value previous = subtract(row, one);
+  SmallVector<Value> forward = buildLoop(
+      {cFirst, yFirst, cInit, yInit}, [&](Value row, ValueRange carried) {
+        Value cPrevious = carried[0], yPrevious = carried[1];
         Value lowerRow = getRow(lower, row);
         Value mainRow = getRow(main, row);
         Value upperRow = getRow(upper, row);
         Value rhsRow = getRow(rhs, row);
-        Value cPrevious = getRow(carried[0], previous);
-        Value yPrevious = getRow(carried[1], previous);
         Value pivot = subtract(mainRow, multiply(lowerRow, cPrevious));
         Value c = divide(upperRow, pivot);
         Value y =
             divide(subtract(rhsRow, multiply(lowerRow, yPrevious)), pivot);
-        Value cNext = setRow(carried[0], c, row);
-        Value yNext = setRow(carried[1], y, row);
-        return SmallVector<Value>{cNext, yNext};
+        Value cNext = setRow(carried[2], c, row);
+        Value yNext = setRow(carried[3], y, row);
+        return SmallVector<Value>{c, y, cNext, yNext};
       });
-  Value c = forward[0], y = forward[1];
+  Value yLast = forward[1], c = forward[2], y = forward[3];
 
   Value lastRow = index(length - 1);
   SmallVector<Value> backward =
-      buildLoop({y}, [&](Value row, ValueRange carried) {
+      buildLoop({yLast, y}, [&](Value row, ValueRange carried) {
         Value k = subtract(lastRow, row);
-        Value after = builder.create<stablehlo::AddOp>(loc, k, one);
+        Value xAfter = carried[0];
         Value yRow = getRow(y, k);
         Value cRow = getRow(c, k);
-        Value xAfter = getRow(carried[0], after);
         Value x = subtract(yRow, multiply(cRow, xAfter));
-        return SmallVector<Value>{setRow(carried[0], x, k)};
+        return SmallVector<Value>{x, setRow(carried[1], x, k)};
       });
-  return SmallVector<Value>{backward[0]};
+  return SmallVector<Value>{backward[1]};
 }
 
 // enzymexla.linalg.tridiagonal_solve as a tridiagonal: diagonals [..., m]
