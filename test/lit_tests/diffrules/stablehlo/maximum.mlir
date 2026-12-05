@@ -8,7 +8,7 @@ func.func @maximum(%a : tensor<4xf32>, %b : tensor<4xf32>) -> tensor<4xf32> {
 }
 
 // FORWARD:  func.func @maximum(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>, %arg2: tensor<4xf32>, %arg3: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>) {
-// FORWARD-NEXT:    %0 = stablehlo.compare  LT, %arg0, %arg2 : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+// FORWARD-NEXT:    %0 = stablehlo.compare LT, %arg0, %arg2 {enzymexla.no_nan = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
 // FORWARD-NEXT:    %1 = stablehlo.select %0, %arg3, %arg1 : tensor<4xi1>, tensor<4xf32>
 // FORWARD-NEXT:    %2 = stablehlo.maximum %arg0, %arg2 : tensor<4xf32>
 // FORWARD-NEXT:    return %2, %1 : tensor<4xf32>, tensor<4xf32>
@@ -16,7 +16,7 @@ func.func @maximum(%a : tensor<4xf32>, %b : tensor<4xf32>) -> tensor<4xf32> {
 
 // REVERSE:  func.func @maximum(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>, %arg2: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>) {
 // REVERSE-NEXT:    %cst = stablehlo.constant dense<0.000000e+00> : tensor<4xf32>
-// REVERSE-NEXT:    %0 = stablehlo.compare  LT, %arg0, %arg1 : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+// REVERSE-NEXT:    %0 = stablehlo.compare LT, %arg0, %arg1 {enzymexla.no_nan = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
 // REVERSE-NEXT:    %1 = stablehlo.select %0, %cst, %arg2 : tensor<4xi1>, tensor<4xf32>
 // REVERSE-NEXT:    %2 = stablehlo.select %0, %arg2, %cst : tensor<4xi1>, tensor<4xf32>
 // REVERSE-NEXT:    return %1, %2 : tensor<4xf32>, tensor<4xf32>
