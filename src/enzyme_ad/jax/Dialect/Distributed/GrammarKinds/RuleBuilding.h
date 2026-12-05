@@ -21,6 +21,21 @@ std::optional<std::pair<size_t, int64_t>> findCut(ArrayRef<int64_t> extents,
 // The extents of `factors`, in order.
 SmallVector<int64_t> extentsOf(ArrayRef<AxisFactor> factors);
 
+// The number of prime digits of `extent`: its prime factors, with
+// multiplicity.
+unsigned countPrimeDigits(int64_t extent);
+
+// The decimation level (DerivationRule::level) of a cut `digits` prime digits
+// below the major end of a dimension: the largest power of two dividing
+// `digits`, which must be positive. The cuts kept at stride p are then those
+// at multiples of p. Counting from the major end keeps cuts on one lattice
+// across keys: a dimension whose digit count is a multiple of p is cut into
+// pieces whose counts are multiples of p too, so a decimated tree's sub-keys
+// coincide. A rule gives level 0 to the choices it keeps at every stride, such
+// as a dimension's two ends; such a choice off the lattice adds sub-keys off
+// it.
+unsigned cutLevel(unsigned digits);
+
 // `factors` cut into the major digits of extent `top` and the rest. The cut
 // must exist (findCut).
 std::pair<SmallVector<AxisFactor>, SmallVector<AxisFactor>>

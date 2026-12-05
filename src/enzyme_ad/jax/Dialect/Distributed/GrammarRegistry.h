@@ -212,7 +212,19 @@ struct DerivationRule {
   std::function<SmallVector<SmallVector<unsigned>>(GrammarTermOp term,
                                                    Attribute choice)>
       ties;
+  // The decimation level of `choice`, one of splits(term). A derivation tree
+  // enumerated at a stride (a power of two) keeps only the choices
+  // isKeptAtStride admits, which thins a key with very many choices to a
+  // spread of them. Level 0 is kept at every stride; any other level is the
+  // largest stride the choice is kept at, so levels are powers of two too.
+  // Null means every choice is level 0.
+  std::function<unsigned(GrammarTermOp term, Attribute choice)> level;
 };
+
+// Whether a rule choice of decimation level `level` is kept at `stride`.
+inline bool isKeptAtStride(unsigned level, unsigned stride) {
+  return level == 0 || stride <= level;
+}
 
 // Identifies a rule within its GrammarRegistry.
 using RuleId = unsigned;

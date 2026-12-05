@@ -100,6 +100,11 @@ struct Step {
   std::optional<RuleId> rule;
   // The rule's choice; null for the base step.
   Attribute choice;
+  // The choice's position in its rule's splits, which names it in a plan's
+  // text (StepChoice), and its decimation level (DerivationRule::level).
+  // Both 0 for the base step.
+  unsigned ordinal = 0;
+  unsigned level = 0;
 
   bool isBase() const { return !rule; }
 };
@@ -174,6 +179,14 @@ struct Derivation {
 // built when first asked for, by indexing the rule's IR on an instance of the
 // key (indexChoice) and interning its occurrences. The expander never expands
 // the sub-keys it interns along the way.
+//
+// Decimation: each KeyId is a key at a stride, a power of two, and lists only
+// the rule choices kept at it (isKeptAtStride). A step's occurrences are
+// interned at its key's stride, so a whole derivation tree is enumerated at
+// the stride of its root, and its branches' cuts stay on the lattice the rules'
+// levels define (cutLevel), so that their sub-keys coincide. The same
+// key at two strides is two KeyIds, with their own steps and sets. Keys are
+// interned at stride 1, every choice, unless decimate picks a root's stride.
 class BottomUpExpander {
 public:
   // The func, axis and distributed dialects must be loaded in `context`; a
@@ -185,6 +198,15 @@ public:
   // The key of a program op at the boundary, and where each of its operator
   // axes went (see KeyMap).
   std::pair<KeyId, SmallVector<KeyAxisRef>> intern(const TypedDescription &td);
+
+  // The key `id` as the root of a derivation tree decimated at `threshold`:
+  // at the finest stride at which it keeps at most `threshold` rule choices.
+  // When none keeps that few, at the first stride past its largest level,
+  // which keeps only its level-0 choices. Threshold 0 is stride 1.
+  KeyId decimate(KeyId id, unsigned threshold);
+  // The key `id` at `stride`.
+  KeyId atStride(KeyId id, unsigned stride);
+  unsigned stride(KeyId id) const { return states[id].stride; }
 
   const PropagationKey &key(KeyId id) const { return keys[id]; }
   ArrayRef<Step> steps(KeyId id);
@@ -200,33 +222,37 @@ public:
   // builds check: the rebuilt IR indexes to graph(ref).
   RebuiltStep rebuild(StepRef ref);
 
-  // indexStep(func, externalAxes) with every term interned; `externalAxes`
-  // are the boundary roots, one per key axis.
-  StepGraph index(func::FuncOp func, ArrayRef<AxisFactor> externalAxes);
+  // indexStep(func, externalAxes) with every term interned at `stride`;
+  // `externalAxes` are the boundary roots, one per key axis.
+  StepGraph index(func::FuncOp func, ArrayRef<AxisFactor> externalAxes,
+                  unsigned stride = 1);
 
 private:
+  using KeyAtStride = std::pair<PropagationKey, unsigned>;
   struct KeyHash {
-    size_t operator()(const PropagationKey &key) const {
-      return hash_value(key);
+    size_t operator()(const KeyAtStride &key) const {
+      return llvm::hash_combine(hash_value(key.first), key.second);
     }
   };
   struct KeyState {
+    unsigned stride = 1;
     bool listed = false;
     SmallVector<Step> steps;
     // Per step; built on request.
     std::vector<std::optional<StepGraph>> graphs;
   };
 
-  KeyId internKey(PropagationKey key);
-  // `index` with each occurrence's spec interned, its axes in key-axis order.
-  StepGraph internOccurrences(StepIndex index);
+  KeyId internKey(PropagationKey key, unsigned stride);
+  // `index` with each occurrence's spec interned at `stride`, its axes in
+  // key-axis order.
+  StepGraph internOccurrences(StepIndex index, unsigned stride);
 
   MLIRContext *context;
   // Deques, so that references handed out stay valid while expansion interns
   // more keys.
   std::deque<PropagationKey> keys;
   std::deque<KeyState> states;
-  std::unordered_map<PropagationKey, KeyId, KeyHash> ids;
+  std::unordered_map<KeyAtStride, KeyId, KeyHash> ids;
 };
 
 // Replaces `term` by `derivation`'s base-step terms, in place. The term's key

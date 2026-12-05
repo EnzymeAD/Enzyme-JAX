@@ -399,6 +399,18 @@ SmallVector<Attribute> tblockSplits(GrammarTermOp term) {
   return choices;
 }
 
+// A tblock choice's decimation level: the block of s steps is a cut of the
+// step count in log scale, at s's digit count (cutLevel). The finest and
+// coarsest blocks, one step and the step count's largest proper divisors, are
+// level 0, so every key keeps a choice at every stride.
+unsigned tblockLevel(GrammarTermOp term, Attribute choice) {
+  int64_t steps = getIntParam(term.getParams().value_or(nullptr), kSteps);
+  unsigned digits = countPrimeDigits(cast<IntegerAttr>(choice).getInt());
+  if (digits == 0 || digits + 1 == countPrimeDigits(steps))
+    return 0;
+  return cutLevel(digits);
+}
+
 SmallVector<DerivationTensor>
 applyTblock(DerivationBuilder &builder, GrammarTermOp term, Attribute choice) {
   DictionaryAttr params = term.getParams().value_or(nullptr);
@@ -531,8 +543,8 @@ void registerStencilKind(GrammarRegistry &registry) {
   entry.lower = stencilLower;
   entry.readTag = readStencilTag;
   registry.registerEntry("stencil", std::move(entry));
-  registry.registerRule("stencil",
-                        {"tblock", tblockSplits, applyTblock, tblockTies});
+  registry.registerRule("stencil", {"tblock", tblockSplits, applyTblock,
+                                    tblockTies, tblockLevel});
 }
 
 } // namespace mlir::enzyme::distributed

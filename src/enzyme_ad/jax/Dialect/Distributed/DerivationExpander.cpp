@@ -206,11 +206,12 @@ BottomUpExpander::BottomUpExpander(MLIRContext *context) : context(context) {
          "the expander builds func, axis and distributed IR");
 }
 
-KeyId BottomUpExpander::internKey(PropagationKey key) {
-  auto [found, inserted] = ids.try_emplace(key, keys.size());
+KeyId BottomUpExpander::internKey(PropagationKey key, unsigned stride) {
+  auto [found, inserted] =
+      ids.try_emplace(KeyAtStride(key, stride), keys.size());
   if (inserted) {
     keys.push_back(std::move(key));
-    states.emplace_back();
+    states.emplace_back().stride = stride;
   }
   return found->second;
 }
@@ -219,13 +220,40 @@ FailureOr<KeyId> BottomUpExpander::intern(GrammarTermOp term) {
   FailureOr<KeyMap> keyMap = PropagationKey::from(term);
   if (failed(keyMap))
     return failure();
-  return internKey(std::move(keyMap->key));
+  return internKey(std::move(keyMap->key), /*stride=*/1);
 }
 
 std::pair<KeyId, SmallVector<KeyAxisRef>>
 BottomUpExpander::intern(const TypedDescription &td) {
   KeyMap keyMap = PropagationKey::from(td);
-  return {internKey(std::move(keyMap.key)), std::move(keyMap.axisMap)};
+  return {internKey(std::move(keyMap.key), /*stride=*/1),
+          std::move(keyMap.axisMap)};
+}
+
+KeyId BottomUpExpander::atStride(KeyId id, unsigned stride) {
+  if (states[id].stride == stride)
+    return id;
+  // A copy: interning may grow `keys`.
+  return internKey(PropagationKey(keys[id]), stride);
+}
+
+KeyId BottomUpExpander::decimate(KeyId id, unsigned threshold) {
+  if (threshold == 0)
+    return atStride(id, 1);
+  ArrayRef<Step> rules = steps(atStride(id, 1)).drop_front();
+  auto numKept = [&](unsigned stride) {
+    return llvm::count_if(rules, [&](const Step &step) {
+      return isKeptAtStride(step.level, stride);
+    });
+  };
+  unsigned maxLevel = 0;
+  for (const Step &step : rules)
+    maxLevel = std::max(maxLevel, step.level);
+  // Past the largest level every stride keeps the same level-0 choices.
+  unsigned stride = 1;
+  while (numKept(stride) > threshold && stride <= maxLevel)
+    stride *= 2;
+  return atStride(id, stride);
 }
 
 ArrayRef<Step> BottomUpExpander::steps(KeyId id) {
@@ -236,11 +264,20 @@ ArrayRef<Step> BottomUpExpander::steps(KeyId id) {
   state.steps.push_back(Step{std::nullopt, nullptr});
   // Kinds without rules, Shardy-described ones among them, never need an
   // instance.
-  if (!getGrammarRegistry(context)
-           .getRules(keys[id].getKind().getValue())
-           .empty())
-    for (auto [rule, choice] : choices(buildInstance(keys[id].getSpec())))
-      state.steps.push_back(Step{rule, choice});
+  const GrammarRegistry &registry = getGrammarRegistry(context);
+  if (!registry.getRules(keys[id].getKind().getValue()).empty()) {
+    Instance instance = buildInstance(keys[id].getSpec());
+    DenseMap<RuleId, unsigned> ordinals;
+    for (auto [rule, choice] : choices(instance)) {
+      const DerivationRule &derivationRule = registry.getRule(rule);
+      unsigned level = derivationRule.level
+                           ? derivationRule.level(instance.term, choice)
+                           : 0;
+      unsigned ordinal = ordinals[rule]++;
+      if (isKeptAtStride(level, state.stride))
+        state.steps.push_back(Step{rule, choice, ordinal, level});
+    }
+  }
   state.graphs.resize(state.steps.size());
   return state.steps;
 }
@@ -267,8 +304,8 @@ BottomUpExpander::graphs(KeyId id, ArrayRef<unsigned> stepIndexes) {
     if (!graph) {
       if (!instance)
         instance = buildInstance(keys[id].getSpec());
-      graph =
-          internOccurrences(indexChoice(*instance, *step.rule, step.choice));
+      graph = internOccurrences(indexChoice(*instance, *step.rule, step.choice),
+                                state.stride);
     }
     result.push_back(&*graph);
   }
@@ -283,17 +320,19 @@ RebuiltStep BottomUpExpander::rebuild(StepRef ref) {
   [[maybe_unused]] const StepGraph &expected = graph(ref);
   RebuiltStep rebuilt = buildChoice(buildInstance(keys[ref.key].getSpec()),
                                     *step.rule, step.choice);
-  assert(index(*rebuilt.func, rebuilt.roots) == expected &&
+  assert(index(*rebuilt.func, rebuilt.roots, stride(ref.key)) == expected &&
          "rules are deterministic: a rebuilt step indexes to its graph");
   return rebuilt;
 }
 
 StepGraph BottomUpExpander::index(func::FuncOp func,
-                                  ArrayRef<AxisFactor> externalAxes) {
-  return internOccurrences(indexStep(func, externalAxes));
+                                  ArrayRef<AxisFactor> externalAxes,
+                                  unsigned stride) {
+  return internOccurrences(indexStep(func, externalAxes), stride);
 }
 
-StepGraph BottomUpExpander::internOccurrences(StepIndex index) {
+StepGraph BottomUpExpander::internOccurrences(StepIndex index,
+                                              unsigned stride) {
   StepGraph graph;
   graph.digitExtents = std::move(index.digitExtents);
   graph.external = std::move(index.external);
@@ -312,7 +351,7 @@ StepGraph BottomUpExpander::internOccurrences(StepIndex index) {
       if (!ref.peeled)
         keyed.axes[ref.index] = std::move(occurrence.axes[axis]);
     keyed.tensorIndices = std::move(occurrence.tensorIndices);
-    keyed.key = internKey(std::move(keyMap.key));
+    keyed.key = internKey(std::move(keyMap.key), stride);
   }
   return graph;
 }

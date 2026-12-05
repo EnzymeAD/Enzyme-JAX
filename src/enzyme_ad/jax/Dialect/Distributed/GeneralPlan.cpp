@@ -75,13 +75,18 @@ public:
       });
       return error << "]";
     }
-    if (choice.choice >= ruleSteps.size())
+    // Choices are named by their ordinal in the rule's own order, which a
+    // decimated key's kept steps carry.
+    const unsigned *found = llvm::find_if(ruleSteps, [&](unsigned stepIndex) {
+      return steps[stepIndex].ordinal == choice.choice;
+    });
+    if (found == ruleSteps.end())
       return emitError(loc)
              << "derivation step " << index << " takes choice " << choice.choice
              << " of rule `" << choice.rule << "`, which has "
              << ruleSteps.size() << " choices on " << keyText(key);
 
-    Derivation derivation{StepRef{key, ruleSteps[choice.choice]}, {}};
+    Derivation derivation{StepRef{key, *found}, {}};
     for (const StepGraph::Occurrence &occurrence :
          expander.graph(derivation.step).occurrences) {
       FailureOr<Derivation> child = read(occurrence.key);
@@ -99,6 +104,8 @@ private:
     std::string text;
     llvm::raw_string_ostream os(text);
     expander.key(key).print(os);
+    if (unsigned stride = expander.stride(key); stride != 1)
+      os << " at stride " << stride;
     return text;
   }
 
@@ -195,25 +202,18 @@ LogicalResult translateDerivation(BottomUpExpander &expander,
   }
   const Step &otherStep = expander.step(derivation.step);
   ArrayRef<Step> steps = expander.steps(key);
-  unsigned ruleChoice = 0;
-  std::optional<unsigned> found;
-  for (auto [index, step] : llvm::enumerate(steps)) {
-    if (step.rule != otherStep.rule)
-      continue;
-    if (step.choice == otherStep.choice) {
-      found = index;
-      break;
-    }
-    ++ruleChoice;
-  }
-  if (!found)
+  const Step *found = llvm::find_if(steps, [&](const Step &step) {
+    return step.rule == otherStep.rule && step.choice == otherStep.choice;
+  });
+  if (found == steps.end())
     return failure();
   const GrammarRegistry &registry =
       getGrammarRegistry(expander.key(key).getKind().getContext());
   choices.push_back(
-      StepChoice{registry.getRule(*otherStep.rule).name, ruleChoice});
+      StepChoice{registry.getRule(*otherStep.rule).name, found->ordinal});
+  unsigned foundIndex = found - steps.begin();
   SmallVector<KeyId> childKeys = llvm::map_to_vector(
-      expander.graph(StepRef{key, *found}).occurrences,
+      expander.graph(StepRef{key, foundIndex}).occurrences,
       [](const StepGraph::Occurrence &occurrence) { return occurrence.key; });
   if (childKeys.size() != derivation.children.size())
     return failure();

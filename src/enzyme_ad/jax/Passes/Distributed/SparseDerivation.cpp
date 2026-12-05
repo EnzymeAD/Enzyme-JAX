@@ -837,24 +837,26 @@ std::string shapeTextOf(const DerivationUnit &unit, KeyId key) {
   return text;
 }
 
-// The rule-choice seeds of `key`: every choice of every rule, in the rule's
-// own order, with every child at its base step, at most `cap`.
+// The rule-choice seeds of `key`: every choice of every rule that `key`
+// keeps when decimated as a root at the cache's threshold, in the rule's own
+// order, with every child at its base step, at most `cap`. Only the seeds are
+// decimated: a skeleton's moves (derivationMoves) still range over every
+// choice of `key`, which stays at stride 1.
 SmallVector<SmallVector<StepChoice>> ruleChoiceSeeds(MLIRContext *context,
                                                      KeyId key, size_t cap) {
   const GrammarRegistry &registry = getGrammarRegistry(context);
   DerivationCache::Access access = getDerivationCache(context).use();
+  KeyId decimated = access.expander.decimate(key, access.decimationThreshold);
   SmallVector<SmallVector<StepChoice>> seeds;
-  std::map<RuleId, unsigned> ordinal;
-  for (auto [index, step] : llvm::enumerate(access.expander.steps(key))) {
+  for (auto [index, step] : llvm::enumerate(access.expander.steps(decimated))) {
     if (!step.rule)
       continue;
-    unsigned choice = ordinal[*step.rule]++;
     if (seeds.size() == cap)
       break;
     SmallVector<StepChoice> &seed = seeds.emplace_back();
-    seed.push_back(StepChoice{registry.getRule(*step.rule).name, choice});
-    size_t children =
-        access.expander.graph(StepRef{key, unsigned(index)}).occurrences.size();
+    seed.push_back(StepChoice{registry.getRule(*step.rule).name, step.ordinal});
+    size_t children = access.expander.graph(StepRef{decimated, unsigned(index)})
+                          .occurrences.size();
     seed.append(children, StepChoice{});
   }
   return seeds;
@@ -889,7 +891,7 @@ frontierSeeds(const DerivationUnit &unit, KeyId key, DeriverWork &work) {
   if (failed(alignContractAxes(op, refined->description, unit.contract)))
     return failure();
   DerivationCache::Access access = getDerivationCache(op->getContext()).use();
-  InternedKey refinedKey = internKey(access, op, refined->description);
+  InternedKey refinedKey = internRootKey(access, op, refined->description);
   FailureOr<CanonicalString> string = failure();
   {
     ScopedDiagnosticHandler quiet(op->getContext(),

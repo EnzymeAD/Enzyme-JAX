@@ -145,6 +145,28 @@ SmallVector<Attribute> blockSplits(GrammarTermOp term) {
   });
 }
 
+// A block choice's decimation level: each dimension's input cut at a_d of its
+// digits from the major end has cutLevel(a_d), and level 0 when the dimension
+// is transformed whole in one block (a_d is 0 or every digit). The choice
+// takes its dimensions' smallest nonzero level, so a stride keeps it only
+// when every dimension cut inside is cut on that stride's lattice, and a
+// choice of whole dimensions is kept at every stride.
+unsigned blockLevel(GrammarTermOp term, Attribute choice) {
+  ArrayRef<int64_t> tops = cast<DenseI64ArrayAttr>(choice).asArrayRef();
+  OperatorAxesAttr roles = term.getRoles();
+  unsigned level = 0;
+  for (auto [index, top] : llvm::enumerate(tops)) {
+    unsigned digits = countPrimeDigits(top);
+    unsigned total =
+        countPrimeDigits(roles.getDimExtent(/*isResult=*/false, 0, index));
+    if (digits == 0 || digits == total)
+      continue;
+    unsigned dimensionLevel = cutLevel(digits);
+    level = level == 0 ? dimensionLevel : std::min(level, dimensionLevel);
+  }
+  return level;
+}
+
 SmallVector<DerivationTensor> applyBlock(DerivationBuilder &builder,
                                          GrammarTermOp term, Attribute choice) {
   DftDimensions dimensions = getDftDimensions(term);
@@ -236,7 +258,8 @@ SmallVector<DerivationTensor> applyBlock(DerivationBuilder &builder,
 } // namespace
 
 void registerDftRules(GrammarRegistry &registry) {
-  registry.registerRule("dft", {"block", blockSplits, applyBlock});
+  registry.registerRule("dft", {"block", blockSplits, applyBlock,
+                                /*ties=*/nullptr, blockLevel});
 }
 
 } // namespace mlir::enzyme::distributed

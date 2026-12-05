@@ -34,7 +34,8 @@ struct PrintDerivationsPass
       FailureOr<TypedDescription> description = describe(op);
       if (failed(description))
         return;
-      KeyId id = expander.intern(*description).first;
+      KeyId id = expander.decimate(expander.intern(*description).first,
+                                   decimationThreshold);
       bool cached = engine.isDerived(id);
       FailureOr<ArrayRef<ParetoEntry>> set = engine.set(id, op->getLoc());
       if (failed(set)) {
@@ -46,6 +47,10 @@ struct PrintDerivationsPass
       llvm::raw_string_ostream os(text);
       os << "derivations of ";
       expander.key(id).print(os);
+      if (unsigned stride = expander.stride(id); stride != 1)
+        os << " (stride " << stride << ": " << expander.steps(id).size() - 1
+           << " of " << expander.steps(expander.atStride(id, 1)).size() - 1
+           << " choices)";
       if (cached)
         os << " (cached)";
       if (engine.evictions(id) != 0)
@@ -54,6 +59,8 @@ struct PrintDerivationsPass
         os << "\n  " << index << ": " << entry.value << " by ";
         printStep(os, expander, entry.witness.step);
       }
+      if (listChoices)
+        printChoices(os, expander, id);
       op->emitRemark() << text;
     });
     if (statistics != 0)
@@ -62,6 +69,16 @@ struct PrintDerivationsPass
           engine.setLookups() - lookupsBefore, engine.setHits() - hitsBefore);
     if (failedAny)
       signalPassFailure();
+  }
+
+  // A line per rule step of `id`: its rule, ordinal, level and choice.
+  static void printChoices(raw_ostream &os, BottomUpExpander &expander,
+                           KeyId id) {
+    const GrammarRegistry &registry =
+        getGrammarRegistry(expander.key(id).getKind().getContext());
+    for (const Step &step : expander.steps(id).drop_front())
+      os << "\n  choice " << registry.getRule(*step.rule).name << ":"
+         << step.ordinal << " level " << step.level << " " << step.choice;
   }
 
   // One remark on the module for the work behind `derived`, the keys this
@@ -88,6 +105,8 @@ struct PrintDerivationsPass
       for (KeyId id : derived) {
         os << "\n  ";
         expander.key(id).print(os);
+        if (unsigned stride = expander.stride(id); stride != 1)
+          os << " at stride " << stride;
         os << ": ";
         print(os, engine.statistics(id));
       }

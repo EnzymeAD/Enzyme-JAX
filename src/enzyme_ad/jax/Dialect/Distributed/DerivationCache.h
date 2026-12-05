@@ -11,6 +11,11 @@
 
 namespace mlir::enzyme::distributed {
 
+// The default decimation threshold (DerivationCache::setDecimationThreshold):
+// the most rule choices a derivation tree's root may keep before the tree is
+// derived at a coarser stride. 0 never decimates.
+constexpr unsigned kDefaultDecimationThreshold = 0;
+
 // The derivation frontiers shared by everything in one MLIRContext that
 // derives at the default ParetoOptions (distributed-print-derivations and the
 // axis analysis): they intern their keys in one expander and ask one engine,
@@ -36,17 +41,27 @@ public:
   public:
     BottomUpExpander &expander;
     ParetoDerivationEngine &engine;
+    // The cache's decimation threshold when the access was taken.
+    unsigned decimationThreshold;
 
   private:
     friend class DerivationCache;
     explicit Access(DerivationCache &cache)
         : lock(cache.mutex), expander(cache.ensureCreated()),
-          engine(*cache.engine) {}
+          engine(*cache.engine),
+          decimationThreshold(cache.decimationThreshold) {}
   };
 
   explicit DerivationCache(MLIRContext *context) : context(context) {}
 
   Access use() { return Access(*this); }
+
+  // Sets the threshold at which internRootKey decimates the trees it roots
+  // (BottomUpExpander::decimate), for every root interned afterwards.
+  void setDecimationThreshold(unsigned threshold) {
+    std::lock_guard<std::mutex> guard(mutex);
+    decimationThreshold = threshold;
+  }
 
   // Records that `unit` has warned about the mesh digit (axis, stride, extent)
   // and returns whether this is the first time, so that a warning about a unit
@@ -71,6 +86,7 @@ private:
   std::optional<ParetoDerivationEngine> engine;
   // The registry's rule count when the expander was created.
   size_t numRulesAtCreation = 0;
+  unsigned decimationThreshold = kDefaultDecimationThreshold;
   std::mutex warnedMutex;
   std::set<std::tuple<const Operation *, size_t, int64_t, int64_t>>
       warnedDigits;
@@ -93,9 +109,16 @@ struct InternedKey {
 // mutex isn't recursive.
 
 // The key of `description`, which describes `op` (whose operand and result
-// types join the key).
+// types join the key), at stride 1, where the key keeps every rule choice so
+// that any choice named in a plan's text can be read against it.
 InternedKey internKey(DerivationCache::Access &derivation, Operation *op,
                       const GrammarDescription &description);
+
+// internKey as the root of a derivation tree, decimated at the cache's
+// threshold. Frontiers are looked up on these, so that a key with very many
+// rule choices is derived over a spread of them.
+InternedKey internRootKey(DerivationCache::Access &derivation, Operation *op,
+                          const GrammarDescription &description);
 
 // The key's base string.
 CanonicalString getBaseString(DerivationCache::Access &derivation, KeyId key);

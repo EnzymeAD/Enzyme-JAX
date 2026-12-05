@@ -2629,11 +2629,27 @@ def PrintDerivationsPass
     engine over the cache's expander, where only repeats within the run are
     cached. The program is left unchanged.
 
+    Each op's key is the root of a derivation tree decimated at
+    `decimation-threshold`: when the key has more rule choices than the
+    threshold, the whole tree is derived at the finest stride that keeps at
+    most that many at the root, or, when no stride keeps that few, at the
+    first stride that keeps only the choices every stride keeps. The header of such a key adds its stride and
+    the number of choices kept out of its total:
+
+      derivations of <key> (stride <p>: <kept> of <total> choices)
+
+    With `choices=1`, each remark goes on to list the key's kept rule choices
+    in their order, each with its rule, its ordinal in the rule's own order
+    (as a plan's text names it, at every stride) and its decimation level:
+
+        choice <rule>:<ordinal> level <level> <choice>
+
     With `statistics=1`, a remark on the module counts the work the
     pass's derivations did: keys derived, set lookups with their cache hits
     and misses, rule steps, factor products with the strings they formed, and
     dominance tests. `statistics=2` adds the same counts for each key derived,
-    in the order its set was completed.
+    in the order its set was completed, with ` at stride <p>` after a key
+    derived at a stride other than 1.
   }];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "enzyme::distributed::DistributedDialect",
@@ -2646,6 +2662,12 @@ def PrintDerivationsPass
     Option<"statistics", "statistics", "unsigned", "0",
            "1 reports the work the pass's derivations did; 2 also reports it "
            "per key">,
+    Option<"listChoices", "choices", "bool", "false",
+           "List each key's kept rule choices with their ordinals and "
+           "decimation levels">,
+    Option<"decimationThreshold", "decimation-threshold", "unsigned", "0",
+           "The most rule choices an op's key may keep before its derivation "
+           "tree is derived at a coarser stride; 0 never decimates">,
   ];
 }
 

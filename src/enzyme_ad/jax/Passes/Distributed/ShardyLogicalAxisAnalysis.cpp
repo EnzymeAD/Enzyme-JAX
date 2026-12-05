@@ -1339,7 +1339,7 @@ ShardyLogicalAxisAnalysis::replayChoice(
   {
     DerivationCache::Access derivation =
         getDerivationCache(op->getContext()).use();
-    key = internKey(derivation, op, refined->description);
+    key = internRootKey(derivation, op, refined->description);
     if (!stringFitsKey(chosen, key.extents)) {
       op->emitError() << kShardingChoiceAttrName
                       << " string does not fit this operator's key axes";
@@ -1348,7 +1348,9 @@ ShardyLogicalAxisAnalysis::replayChoice(
     }
     // A recorded string is replayed only if the operator could have derived
     // it: the base string, or a member of its frontier. The frontier is looked
-    // up only when the string is not the base string.
+    // up only when the string is not the base string. It is the decimated
+    // frontier the unit's plan is later chosen from (choosePlan), so a string
+    // recorded under another decimation threshold may be refused.
     if (chosen != getBaseString(derivation, key.id)) {
       FailureOr<llvm::ArrayRef<ParetoEntry>> frontier =
           lookupFrontier(derivation, op, key.id);
@@ -1383,7 +1385,7 @@ ShardyLogicalAxisAnalysis::selectChoice(
   {
     DerivationCache::Access derivation =
         getDerivationCache(op->getContext()).use();
-    key = internKey(derivation, op, refined.description);
+    key = internRootKey(derivation, op, refined.description);
     frontier = lookupFrontier(derivation, op, key.id);
   }
   if (failed(frontier)) {

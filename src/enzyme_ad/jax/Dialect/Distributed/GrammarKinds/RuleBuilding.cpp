@@ -2,6 +2,7 @@
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 
 namespace mlir::enzyme::distributed {
 
@@ -27,6 +28,15 @@ std::optional<std::pair<size_t, int64_t>> findCut(ArrayRef<int64_t> extents,
 SmallVector<int64_t> extentsOf(ArrayRef<AxisFactor> factors) {
   return llvm::map_to_vector(
       factors, [](AxisFactor factor) { return axis::getFactorExtent(factor); });
+}
+
+unsigned countPrimeDigits(int64_t extent) {
+  return getPrimeFactors(extent).size();
+}
+
+unsigned cutLevel(unsigned digits) {
+  assert(digits > 0 && "a cut at the major end has no lattice level");
+  return digits & -digits;
 }
 
 std::pair<SmallVector<AxisFactor>, SmallVector<AxisFactor>>

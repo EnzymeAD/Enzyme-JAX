@@ -499,6 +499,18 @@ SmallVector<Attribute> blockSplits(GrammarTermOp term) {
   });
 }
 
+// A block choice's decimation level: the top h is cut at its digit count
+// from the major end (cutLevel). The cuts one digit from either end of the
+// dimension, the rule's extreme choices, are level 0, so every key keeps a
+// choice at every stride.
+unsigned blockLevel(GrammarTermOp term, Attribute choice) {
+  int64_t length = llvm::product_of(extentsOf(readScanKey(term).scanned));
+  unsigned digits = countPrimeDigits(cast<IntegerAttr>(choice).getInt());
+  if (digits == 1 || digits + 1 == countPrimeDigits(length))
+    return 0;
+  return cutLevel(digits);
+}
+
 // The scan `block` rule, on an inclusive scan of extent N, cut into a top h
 // and a bottom l (the choice is h):
 //   y = scan over l, batched over h;
@@ -839,7 +851,8 @@ void registerScanKinds(GrammarRegistry &registry) {
                          makeScanFamilyEntry("scan_total", ScanKind::Total));
   registry.registerEntry(
       "scan_combine", makeScanFamilyEntry("scan_combine", ScanKind::Combine));
-  registry.registerRule("scan", {"block", blockSplits, applyBlock});
+  registry.registerRule("scan", {"block", blockSplits, applyBlock,
+                                 /*ties=*/nullptr, blockLevel});
 }
 
 } // namespace mlir::enzyme::distributed

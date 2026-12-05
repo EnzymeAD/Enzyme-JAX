@@ -32,6 +32,13 @@ InternedKey internKey(DerivationCache::Access &derivation, Operation *op,
   return InternedKey{keyId, std::move(keyAxisMap), std::move(extents)};
 }
 
+InternedKey internRootKey(DerivationCache::Access &derivation, Operation *op,
+                          const GrammarDescription &description) {
+  InternedKey key = internKey(derivation, op, description);
+  key.id = derivation.expander.decimate(key.id, derivation.decimationThreshold);
+  return key;
+}
+
 CanonicalString getBaseString(DerivationCache::Access &derivation, KeyId key) {
   return StringDomain::terminal(derivation.expander.key(key));
 }

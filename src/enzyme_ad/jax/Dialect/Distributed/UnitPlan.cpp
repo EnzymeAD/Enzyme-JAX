@@ -1091,7 +1091,7 @@ FailureOr<MaterializedPlan> choosePlan(Operation *op,
   {
     DerivationCache::Access derivation =
         getDerivationCache(op->getContext()).use();
-    key = internKey(derivation, op, refined->description);
+    key = internRootKey(derivation, op, refined->description);
     FailureOr<CanonicalString> found = contractStringOfAligned(
         op, refined->description, *aligned, key.axisMap, key.extents, contract);
     if (failed(found))

@@ -43,7 +43,8 @@ SmallVector<SmallVector<unsigned>> getStepTies(BottomUpExpander &expander,
 
 // The derivation of `key` that `choices` spell (parseStepChoices). Fails,
 // with an error at `loc`, when a rule isn't one of its key's kind, a choice
-// is out of range, or the choices end early or go on after the derivation.
+// isn't one its key keeps (every choice, at stride 1), or the choices end
+// early or go on after the derivation.
 FailureOr<Derivation> buildDerivation(BottomUpExpander &expander, KeyId key,
                                       ArrayRef<StepChoice> choices,
                                       Location loc);
