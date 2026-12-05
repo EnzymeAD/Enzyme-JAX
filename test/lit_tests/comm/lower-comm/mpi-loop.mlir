@@ -27,11 +27,10 @@ func.func @while_loop_wait(%src: tensor<i32>, %tag: tensor<i32>, %comm: !comm.mp
 // CHECK-NEXT:   cond {
 // CHECK-NEXT:     stablehlo.return %[[TRUE]] : tensor<i1>
 // CHECK-NEXT:   } do {
-// CHECK-NEXT:     enzymexla.jit_call @enzymexla_jitwrap_MPI_Wait (%[[REQUEST]])
+// CHECK-NEXT:     enzymexla.jit_call @enzymexla_jitwrap_MPI_Wait (%[[REQUEST]], %[[BUFFER]])
 // CHECK-NEXT:     %[[RECV:.*]]:2 = enzymexla.jit_call @enzymexla_jitwrap_MPI_Irecv
 // CHECK-NEXT:     stablehlo.return %[[RECV]]#0, %[[RECV]]#1 : tensor<4xf64>, tensor<i64>
 // CHECK-NEXT:   }
-// CHECK-NEXT:   %[[LAST_DONE:.*]] = enzymexla.jit_call @enzymexla_jitwrap_MPI_Wait (%[[LOOP]]#1)
-// CHECK-NEXT:   %[[LAST_SYNCED:.*]]:2 = stablehlo.optimization_barrier %[[LOOP]]#0, %[[LAST_DONE]] : tensor<4xf64>, tensor<i64>
-// CHECK-NEXT:   return %[[LAST_SYNCED]]#0 : tensor<4xf64>
+// CHECK-NEXT:   %[[LAST_SYNCED:[^:]+]]:2 = enzymexla.jit_call @enzymexla_jitwrap_MPI_Wait (%[[LOOP]]#1, %[[LOOP]]#0)
+// CHECK-NEXT:   return %[[LAST_SYNCED]]#1 : tensor<4xf64>
 // CHECK-NEXT: }
