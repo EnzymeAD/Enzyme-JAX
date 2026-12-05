@@ -1,4 +1,5 @@
 // RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(convert-polygeist-to-llvm{backend=xla-gpu})" | FileCheck %s
+// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(convert-polygeist-to-llvm{backend=cpu})" | FileCheck %s
 
 // cudaGetLastError arrives in invoke form when exception handling is
 // preserved; it cannot throw, so it becomes its (zero) result and a branch
@@ -31,17 +32,21 @@ module {
     %one = llvm.mlir.constant(1 : i32) : i32
     llvm.return %one : i32
   }
+  llvm.func @sync_used() -> i32 {
+    %e = llvm.call @cudaThreadSynchronize() : () -> i32
+    llvm.return %e : i32
+  }
   llvm.func @peek() -> i32 {
     %e = llvm.call @cudaPeekAtLastError() : () -> i32
     llvm.return %e : i32
   }
 }
 
-// An invoked cudaThreadSynchronize has no used result: it reduces to a plain
-// branch.
+// An invoked cudaThreadSynchronize becomes its zero result and a branch.
 // CHECK-LABEL: llvm.func @sync(
 // CHECK-NOT: cudaThreadSynchronize
-// CHECK-NOT: llvm.mlir.zero
+// CHECK: llvm.mlir.zero : i32
+// CHECK: llvm.br ^bb1
 
 // CHECK-LABEL: llvm.func @use(
 // CHECK-NOT: cudaGetLastError
@@ -49,6 +54,11 @@ module {
 // CHECK: llvm.br ^[[FWD:.+]]{{$}}
 // CHECK: ^[[FWD]]:
 // CHECK: llvm.br ^{{.+}}(%[[Z]] : i32)
+
+// CHECK-LABEL: llvm.func @sync_used(
+// CHECK-NOT: cudaThreadSynchronize
+// CHECK: %[[ZS:.+]] = llvm.mlir.zero : i32
+// CHECK: llvm.return %[[ZS]] : i32
 
 // CHECK-LABEL: llvm.func @peek(
 // CHECK-NOT: cudaPeekAtLastError
