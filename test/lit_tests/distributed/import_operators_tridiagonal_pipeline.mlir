@@ -14,10 +14,10 @@
 // CHECK-LABEL: module
 // CHECK-NOT: distributed.Term
 // CHECK-NOT: enzymexla.linalg.tridiagonal_solve
-// CHECK: stablehlo.while{{.*}} : tensor<i64>, tensor<16x{{.*}}xf32>, tensor<16x{{.*}}xf32>
-// CHECK: stablehlo.while{{.*}} : tensor<i64>, tensor<16x{{.*}}xf32>
-// CHECK: stablehlo.while{{.*}} : tensor<i64>, tensor<16x{{.*}}xf32>, tensor<16x{{.*}}xf32>
-// CHECK: stablehlo.while{{.*}} : tensor<i64>, tensor<16x{{.*}}xf32>
+// CHECK: stablehlo.while{{.*}} : tensor<i64>, tensor<1x{{.*}}xf32>, tensor<1x{{.*}}xf32>, tensor<16x{{.*}}xf32>, tensor<16x{{.*}}xf32>
+// CHECK: stablehlo.while{{.*}} : tensor<i64>, tensor<1x{{.*}}xf32>, tensor<16x{{.*}}xf32>
+// CHECK: stablehlo.while{{.*}} : tensor<i64>, tensor<1x{{.*}}xf32>, tensor<1x{{.*}}xf32>, tensor<16x{{.*}}xf32>, tensor<16x{{.*}}xf32>
+// CHECK: stablehlo.while{{.*}} : tensor<i64>, tensor<1x{{.*}}xf32>, tensor<16x{{.*}}xf32>
 func.func @main(%x: tensor<16x16xf32>, %dl: tensor<16x16xf32>, %d: tensor<16x16xf32>, %du: tensor<16x16xf32>) -> tensor<16x16xf32> {
   %b0 = stablehlo.broadcast_in_dim %x, dims = [1, 0] : (tensor<16x16xf32>) -> tensor<16x16x1xf32>
   %y0, %info0 = enzymexla.linalg.tridiagonal_solve %dl, %d, %du, %b0 : (tensor<16x16xf32>, tensor<16x16xf32>, tensor<16x16xf32>, tensor<16x16x1xf32>) -> (tensor<16x16x1xf32>, tensor<16xi32>)
@@ -38,8 +38,8 @@ func.func @main(%x: tensor<16x16xf32>, %dl: tensor<16x16xf32>, %d: tensor<16x16x
 // CHECK-LABEL: // {{-{5}$}}
 // CHECK-NOT: distributed.Term
 // CHECK-NOT: enzymexla.linalg.tridiagonal_solve
-// CHECK: stablehlo.while{{.*}} : tensor<i64>, tensor<16x{{.*}}xcomplex<f32>>, tensor<16x{{.*}}xcomplex<f32>>
-// CHECK: stablehlo.while{{.*}} : tensor<i64>, tensor<16x{{.*}}xcomplex<f32>>
+// CHECK: stablehlo.while{{.*}} : tensor<i64>, tensor<1x{{.*}}xcomplex<f32>>, tensor<1x{{.*}}xcomplex<f32>>, tensor<16x{{.*}}xcomplex<f32>>, tensor<16x{{.*}}xcomplex<f32>>
+// CHECK: stablehlo.while{{.*}} : tensor<i64>, tensor<1x{{.*}}xcomplex<f32>>, tensor<16x{{.*}}xcomplex<f32>>
 func.func @main(%x: tensor<16x8x8xcomplex<f32>>, %dl: tensor<8x8x16xcomplex<f32>>, %d: tensor<8x8x16xcomplex<f32>>, %du: tensor<8x8x16xcomplex<f32>>) -> tensor<16x8x8xcomplex<f32>> {
   %f = stablehlo.fft %x, type = FFT, length = [8, 8] : (tensor<16x8x8xcomplex<f32>>) -> tensor<16x8x8xcomplex<f32>>
   %b = stablehlo.broadcast_in_dim %f, dims = [2, 1, 0] : (tensor<16x8x8xcomplex<f32>>) -> tensor<8x8x16x1xcomplex<f32>>

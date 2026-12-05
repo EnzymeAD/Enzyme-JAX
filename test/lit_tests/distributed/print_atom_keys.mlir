@@ -237,6 +237,94 @@ func.func @different_key_relayout_slice(%arg: !distributed.tensor<f32>) -> !dist
 
 // -----
 
+// On an 8-device mesh of three axes, one digit each: two gathers over the two
+// slow axes, with the fast axis's mesh digit holding the same digit on both
+// sides, then holding nothing on both sides. Only an empty mesh digit can
+// carry a slower axis's gather after a swap, so the second prices below the
+// first's form re-priced at its payload, and the two keep apart.
+// CHECK: remark: atom key: group 0 form 0 payload 1048576
+// CHECK-NEXT: remark: atom key: group 1 form 1 payload 2097152
+// OFF: remark: atom key: group 0
+// OFF-NEXT: remark: atom key: group 1
+// CHECKED: remark: atom ledger: term misses 0 relayout form misses 2 relayout size misses 0 hits 0 checks 2
+
+!a = !distributed.logical_mesh_axis<1024>
+!f = !axis.axis_factor<!a, 1024, 1>
+distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 1.0e10, 1.0e11], axis_latencies = [1.0e-6, 1.0e-6, 1.0e-6]}
+func.func @different_key_relayout_free_empty(%arg: !distributed.tensor<complex<f32>>) -> !distributed.tensor<complex<f32>> {
+  %ai = distributed.LogicalMeshAxes 1024 : !a
+  %fi = axis.factor %ai : !distributed.logical_mesh_axis<1024><1024, 1>
+  %pi = axis.product(%fi : !f)
+  %aj = distributed.LogicalMeshAxes 1024 : !a
+  %fj = axis.factor %aj : !distributed.logical_mesh_axis<1024><1024, 1>
+  %pj = axis.product(%fj : !f)
+  %ak = distributed.LogicalMeshAxes 1024 : !a
+  %fk = axis.factor %ak : !distributed.logical_mesh_axis<1024><1024, 1>
+  %pk = axis.product(%fk : !f)
+  %al = distributed.LogicalMeshAxes 1024 : !a
+  %fl = axis.factor %al : !distributed.logical_mesh_axis<1024><1024, 1>
+  %pl = axis.product(%fl : !f)
+  %x = distributed.Tensor axes(%fi : !f, %fj : !f) : !distributed.tensor<complex<f32>>
+  %t0 = distributed.GrammarTerm "relayout"(%x) axes(%pi : !axis.factor_group<1024>, %pj : !axis.factor_group<1024>, %pk : !axis.factor_group<1024>, %pl : !axis.factor_group<1024>) roles <([i, j])->([k, l]) {i=1024, j=1024, k=1024, l=1024}> {distributed.term_assignment = {
+      mesh = @physical_mesh, digits = [array<i64: 0, 1, 2>, array<i64: 1, 1, 2>, array<i64: 2, 1, 2>],
+      inputs = [{dims = [array<i64: 2, 2, 256>, array<i64: 2, 2, 256>], layout = [array<i64: 0, 0>, array<i64: 0, 1>, array<i64: 1, 0>]}],
+      outputs = [{dims = [array<i64: 2, 2, 256>, array<i64: 2, 2, 256>], layout = [array<i64>, array<i64>, array<i64: 1, 0>]}]}}
+      : (!distributed.tensor<complex<f32>>) -> !distributed.term_output
+  %y0 = distributed.Tensor of %t0 axes(%fk : !f, %fl : !f) : !distributed.tensor<complex<f32>>
+  %t1 = distributed.GrammarTerm "relayout"(%x) axes(%pi : !axis.factor_group<1024>, %pj : !axis.factor_group<1024>, %pk : !axis.factor_group<1024>, %pl : !axis.factor_group<1024>) roles <([i, j])->([k, l]) {i=1024, j=1024, k=1024, l=1024}> {distributed.term_assignment = {
+      mesh = @physical_mesh, digits = [array<i64: 0, 1, 2>, array<i64: 1, 1, 2>, array<i64: 2, 1, 2>],
+      inputs = [{dims = [array<i64: 2, 2, 256>, array<i64: 2, 2, 256>], layout = [array<i64: 0, 0>, array<i64: 0, 1>, array<i64>]}],
+      outputs = [{dims = [array<i64: 2, 2, 256>, array<i64: 2, 2, 256>], layout = [array<i64>, array<i64>, array<i64>]}]}}
+      : (!distributed.tensor<complex<f32>>) -> !distributed.term_output
+  %y1 = distributed.Tensor of %t1 axes(%fk : !f, %fl : !f) : !distributed.tensor<complex<f32>>
+  return %y0 : !distributed.tensor<complex<f32>>
+}
+
+// -----
+
+// As above with three slow gathers on a 16-device mesh of four axes, one digit
+// each, whose fast axis is only 1.5 times faster: the earlier gathers grow the
+// payload, so carrying the last on the fast axis already pays.
+// CHECK: remark: atom key: group 0 form 0
+// CHECK-NEXT: remark: atom key: group 1 form 1
+// OFF: remark: atom key: group 0
+// OFF-NEXT: remark: atom key: group 1
+// CHECKED: remark: atom ledger: term misses 0 relayout form misses 2 relayout size misses 0 hits 0 checks 2
+
+!a = !distributed.logical_mesh_axis<1024>
+!f = !axis.axis_factor<!a, 1024, 1>
+distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 8>, !distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e10, 1.0e10, 1.0e10, 1.5e10], axis_latencies = [1.0e-6, 1.0e-6, 1.0e-6, 1.0e-6]}
+func.func @different_key_relayout_free_empty_small_gap(%arg: !distributed.tensor<complex<f32>>) -> !distributed.tensor<complex<f32>> {
+  %ai = distributed.LogicalMeshAxes 1024 : !a
+  %fi = axis.factor %ai : !distributed.logical_mesh_axis<1024><1024, 1>
+  %pi = axis.product(%fi : !f)
+  %aj = distributed.LogicalMeshAxes 1024 : !a
+  %fj = axis.factor %aj : !distributed.logical_mesh_axis<1024><1024, 1>
+  %pj = axis.product(%fj : !f)
+  %ak = distributed.LogicalMeshAxes 1024 : !a
+  %fk = axis.factor %ak : !distributed.logical_mesh_axis<1024><1024, 1>
+  %pk = axis.product(%fk : !f)
+  %al = distributed.LogicalMeshAxes 1024 : !a
+  %fl = axis.factor %al : !distributed.logical_mesh_axis<1024><1024, 1>
+  %pl = axis.product(%fl : !f)
+  %x = distributed.Tensor axes(%fi : !f, %fj : !f) : !distributed.tensor<complex<f32>>
+  %t0 = distributed.GrammarTerm "relayout"(%x) axes(%pi : !axis.factor_group<1024>, %pj : !axis.factor_group<1024>, %pk : !axis.factor_group<1024>, %pl : !axis.factor_group<1024>) roles <([i, j])->([k, l]) {i=1024, j=1024, k=1024, l=1024}> {distributed.term_assignment = {
+      mesh = @physical_mesh, digits = [array<i64: 0, 1, 2>, array<i64: 1, 1, 2>, array<i64: 2, 1, 2>, array<i64: 3, 1, 2>],
+      inputs = [{dims = [array<i64: 2, 2, 256>, array<i64: 2, 2, 256>], layout = [array<i64: 0, 0>, array<i64: 0, 1>, array<i64: 1, 0>, array<i64: 1, 1>]}],
+      outputs = [{dims = [array<i64: 2, 2, 256>, array<i64: 2, 2, 256>], layout = [array<i64>, array<i64>, array<i64>, array<i64: 1, 1>]}]}}
+      : (!distributed.tensor<complex<f32>>) -> !distributed.term_output
+  %y0 = distributed.Tensor of %t0 axes(%fk : !f, %fl : !f) : !distributed.tensor<complex<f32>>
+  %t1 = distributed.GrammarTerm "relayout"(%x) axes(%pi : !axis.factor_group<1024>, %pj : !axis.factor_group<1024>, %pk : !axis.factor_group<1024>, %pl : !axis.factor_group<1024>) roles <([i, j])->([k, l]) {i=1024, j=1024, k=1024, l=1024}> {distributed.term_assignment = {
+      mesh = @physical_mesh, digits = [array<i64: 0, 1, 2>, array<i64: 1, 1, 2>, array<i64: 2, 1, 2>, array<i64: 3, 1, 2>],
+      inputs = [{dims = [array<i64: 2, 2, 256>, array<i64: 2, 2, 256>], layout = [array<i64: 0, 0>, array<i64: 0, 1>, array<i64: 1, 0>, array<i64>]}],
+      outputs = [{dims = [array<i64: 2, 2, 256>, array<i64: 2, 2, 256>], layout = [array<i64>, array<i64>, array<i64>, array<i64>]}]}}
+      : (!distributed.tensor<complex<f32>>) -> !distributed.term_output
+  %y1 = distributed.Tensor of %t1 axes(%fk : !f, %fl : !f) : !distributed.tensor<complex<f32>>
+  return %y0 : !distributed.tensor<complex<f32>>
+}
+
+// -----
+
 // A stencil, whose axes communicate, holding its data's major digit on mesh
 // digit 0, then the middle digit on the same mesh digit, then the major
 // digit on mesh digit 2 (the other axis, other links), then on mesh digit 1

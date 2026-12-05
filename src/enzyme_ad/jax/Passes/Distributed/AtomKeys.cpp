@@ -473,8 +473,9 @@ AtomKey relayoutAtomKey(const TensorAssignment &from,
   for (auto [fromPlace, toPlace] : llvm::zip_equal(from.layout, to.layout))
     free.push_back(labels && fromPlace == toPlace);
 
-  // Per order, each status in turn: free, or each side's digit (its label,
-  // or its place under Off, then its extent) or nothing.
+  // Per order, each status in turn: free (then whether it holds a digit), or
+  // each side's digit (its label, or its place under Off, then its extent) or
+  // nothing.
   auto encode = [&](ArrayRef<size_t> order, std::vector<int64_t> &records) {
     SmallVector<std::pair<int64_t, int64_t>> named;
     auto appendSide = [&](const TensorAssignment &tensor,
@@ -500,8 +501,10 @@ AtomKey relayoutAtomKey(const TensorAssignment &from,
     for (size_t meshDigit : order) {
       records.push_back(termMesh.digits[meshDigit].extent);
       records.push_back(!free[meshDigit]);
-      if (free[meshDigit])
+      if (free[meshDigit]) {
+        records.push_back(from.layout[meshDigit].has_value());
         continue;
+      }
       appendSide(from, from.layout[meshDigit]);
       appendSide(to, to.layout[meshDigit]);
     }

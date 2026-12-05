@@ -2,7 +2,8 @@
 
 // The tridiagonal base case solves whole systems on each device's tiles: the
 // Thomas sweep as a forward and a backward while loop along the system's
-// local dimension 0, each step slicing one row.
+// local dimension 0, each step slicing one row. Each loop carries the row it
+// last wrote as a separate value and never slices a tensor it updates.
 
 // A batch dimension held on both mesh digits: each device solves 8-row
 // systems on 8x1 tiles. The diagonals have the right-hand side's tile, so
@@ -10,37 +11,45 @@
 // CHECK-LABEL: func.func private @main_per_device
 // CHECK-SAME: (%[[B:.*]]: tensor<8x1xf32>, %[[DL:.*]]: tensor<8x1xf32>, %[[D:.*]]: tensor<8x1xf32>, %[[DU:.*]]: tensor<8x1xf32>) -> tensor<8x1xf32>
 // CHECK-NOT: broadcast_in_dim
-// The forward body at row r: w = d[r] - dl[r] c[r-1], c[r] = du[r] / w and
-// y[r] = (b[r] - dl[r] y[r-1]) / w.
-// CHECK: %[[FORWARD:.*]]:3 = stablehlo.while(%[[R:[^ ]+]] = %{{[^ ]+}}, %[[CS:[^ ]+]] = %{{[^ ]+}}, %[[YS:[^ ]+]] = %{{[^ ]+}})
+// The forward body at row r, carrying c[r-1] and y[r-1] as rows:
+// w = d[r] - dl[r] c[r-1], c[r] = du[r] / w and y[r] = (b[r] - dl[r] y[r-1]) / w.
+// The carried rows start at row 0: c[0] = du[0] / d[0], y[0] = b[0] / d[0].
+// CHECK: %[[ZERO:.*]] = stablehlo.constant dense<0> : tensor<i64>
+// CHECK-DAG: %[[D0:.*]] = stablehlo.dynamic_slice %[[D]], %[[ZERO]], %[[ZERO]]
+// CHECK-DAG: %[[DU0:.*]] = stablehlo.dynamic_slice %[[DU]], %[[ZERO]], %[[ZERO]]
+// CHECK-DAG: %[[B0:.*]] = stablehlo.dynamic_slice %[[B]], %[[ZERO]], %[[ZERO]]
+// CHECK-DAG: %[[C0:.*]] = stablehlo.divide %[[DU0]], %[[D0]]
+// CHECK-DAG: %[[Y0:.*]] = stablehlo.divide %[[B0]], %[[D0]]
+// CHECK: %[[FORWARD:.*]]:5 = stablehlo.while(%[[R:[^ ]+]] = %{{[^ ]+}}, %[[CP:[^ ]+]] = %[[C0]], %[[YP:[^ ]+]] = %[[Y0]], %[[CS:[^ ]+]] = %{{[^ ]+}}, %[[YS:[^ ]+]] = %{{[^ ]+}}) : tensor<i64>, tensor<1x1xf32>, tensor<1x1xf32>, tensor<8x1xf32>, tensor<8x1xf32>
 // CHECK: } do {
-// CHECK: %[[PREVIOUS:.*]] = stablehlo.subtract %[[R]], %{{.*}} : tensor<i64>
 // CHECK-DAG: %[[DLR:.*]] = stablehlo.dynamic_slice %[[DL]], %[[R]], {{.*}} sizes = [1, 1] : (tensor<8x1xf32>, tensor<i64>, tensor<i64>) -> tensor<1x1xf32>
 // CHECK-DAG: %[[DR:.*]] = stablehlo.dynamic_slice %[[D]], %[[R]],
 // CHECK-DAG: %[[DUR:.*]] = stablehlo.dynamic_slice %[[DU]], %[[R]],
 // CHECK-DAG: %[[BR:.*]] = stablehlo.dynamic_slice %[[B]], %[[R]],
-// CHECK-DAG: %[[CP:.*]] = stablehlo.dynamic_slice %[[CS]], %[[PREVIOUS]],
-// CHECK-DAG: %[[YP:.*]] = stablehlo.dynamic_slice %[[YS]], %[[PREVIOUS]],
+// CHECK-NOT: stablehlo.dynamic_slice %[[CS]]
+// CHECK-NOT: stablehlo.dynamic_slice %[[YS]]
 // CHECK: %[[LC:.*]] = stablehlo.multiply %[[DLR]], %[[CP]]
 // CHECK: %[[W:.*]] = stablehlo.subtract %[[DR]], %[[LC]]
 // CHECK: %[[C:.*]] = stablehlo.divide %[[DUR]], %[[W]]
 // CHECK: %[[LY:.*]] = stablehlo.multiply %[[DLR]], %[[YP]]
 // CHECK: %[[BLY:.*]] = stablehlo.subtract %[[BR]], %[[LY]]
 // CHECK: %[[Y:.*]] = stablehlo.divide %[[BLY]], %[[W]]
-// CHECK-DAG: stablehlo.dynamic_update_slice %[[CS]], %[[C]], %[[R]],
-// CHECK-DAG: stablehlo.dynamic_update_slice %[[YS]], %[[Y]], %[[R]],
-// The backward body at row k = n - 1 - s: x[k] = y[k] - c[k] x[k+1].
-// CHECK: %[[BACKWARD:.*]]:2 = stablehlo.while(%[[S:[^ ]+]] = %{{[^ ]+}}, %[[XS:[^ ]+]] = %[[FORWARD]]#2)
+// CHECK-DAG: %[[CN:.*]] = stablehlo.dynamic_update_slice %[[CS]], %[[C]], %[[R]],
+// CHECK-DAG: %[[YN:.*]] = stablehlo.dynamic_update_slice %[[YS]], %[[Y]], %[[R]],
+// CHECK: stablehlo.return %{{[^ ]+}}, %[[C]], %[[Y]], %[[CN]], %[[YN]] :
+// The backward body at row k = n - 1 - s, carrying x[k+1] as a row from
+// x[n-1] = y[n-1]: x[k] = y[k] - c[k] x[k+1].
+// CHECK: %[[BACKWARD:.*]]:3 = stablehlo.while(%[[S:[^ ]+]] = %{{[^ ]+}}, %[[XN:[^ ]+]] = %[[FORWARD]]#2, %[[XS:[^ ]+]] = %[[FORWARD]]#4)
 // CHECK: } do {
 // CHECK: %[[K:.*]] = stablehlo.subtract %{{.*}}, %[[S]] : tensor<i64>
-// CHECK: %[[AFTER:.*]] = stablehlo.add %[[K]], %{{.*}} : tensor<i64>
-// CHECK-DAG: %[[YK:.*]] = stablehlo.dynamic_slice %[[FORWARD]]#2, %[[K]],
-// CHECK-DAG: %[[CK:.*]] = stablehlo.dynamic_slice %[[FORWARD]]#1, %[[K]],
-// CHECK-DAG: %[[XN:.*]] = stablehlo.dynamic_slice %[[XS]], %[[AFTER]],
+// CHECK-DAG: %[[YK:.*]] = stablehlo.dynamic_slice %[[FORWARD]]#4, %[[K]],
+// CHECK-DAG: %[[CK:.*]] = stablehlo.dynamic_slice %[[FORWARD]]#3, %[[K]],
+// CHECK-NOT: stablehlo.dynamic_slice %[[XS]]
 // CHECK: %[[CX:.*]] = stablehlo.multiply %[[CK]], %[[XN]]
 // CHECK: %[[X:.*]] = stablehlo.subtract %[[YK]], %[[CX]]
-// CHECK: stablehlo.dynamic_update_slice %[[XS]], %[[X]], %[[K]],
-// CHECK: return %[[BACKWARD]]#1 : tensor<8x1xf32>
+// CHECK: %[[XU:.*]] = stablehlo.dynamic_update_slice %[[XS]], %[[X]], %[[K]],
+// CHECK: stablehlo.return %{{[^ ]+}}, %[[X]], %[[XU]] :
+// CHECK: return %[[BACKWARD]]#2 : tensor<8x1xf32>
 !a8 = !distributed.logical_mesh_axis<8>
 !a4 = !distributed.logical_mesh_axis<4>
 !f8 = !axis.axis_factor<!a8, 8, 1>
