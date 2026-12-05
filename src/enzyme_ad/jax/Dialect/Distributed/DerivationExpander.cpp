@@ -256,6 +256,25 @@ KeyId BottomUpExpander::decimate(KeyId id, unsigned threshold) {
   return atStride(id, stride);
 }
 
+KeyId BottomUpExpander::derivationTwin(KeyId id) {
+  const PropagationKey &key = keys[id];
+  const GrammarKindEntry *entry =
+      getGrammarRegistry(context).lookup(key.getKind().getValue());
+  if (!entry || !entry->derivationParams)
+    return id;
+  DictionaryAttr params = entry->derivationParams(key.getParams());
+  if (params == key.getParams())
+    return id;
+  OperatorSpec spec = key.getSpec();
+  spec.description.params = params;
+  KeyMap twin = PropagationKey::from(spec);
+  // The key's axes are numbered canonically already, so the twin's keep the
+  // same numbers and its strings read on the key's axes.
+  assert(twin.key.getRoles() == key.getRoles() &&
+         "a key's twin has the key's roles");
+  return internKey(std::move(twin.key), states[id].stride);
+}
+
 ArrayRef<Step> BottomUpExpander::steps(KeyId id) {
   KeyState &state = states[id];
   if (state.listed)

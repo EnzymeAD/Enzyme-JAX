@@ -207,6 +207,11 @@ public:
   // The key `id` at `stride`.
   KeyId atStride(KeyId id, unsigned stride);
   unsigned stride(KeyId id) const { return states[id].stride; }
+  // The key `id` with only the params its kind's derivation reads
+  // (GrammarKindEntry::derivationParams), at its stride: `id` itself unless
+  // the kind drops some param `id` carries. A key and its twin derive the
+  // same set over steps of the same index.
+  KeyId derivationTwin(KeyId id);
 
   const PropagationKey &key(KeyId id) const { return keys[id]; }
   ArrayRef<Step> steps(KeyId id);

@@ -203,6 +203,11 @@ RolesAndParams getRolesAndParams(Operation *op);
 // Whether `params` marks the inverse of a dft or twiddle (Common.cpp).
 bool isInverse(DictionaryAttr params);
 
+// `params` without the inverse mark, null when nothing else is left: the
+// derivationParams of the dft and twiddle kinds, whose direction only changes
+// the sign of their lowered twiddles (Common.cpp).
+DictionaryAttr withoutInverse(DictionaryAttr params);
+
 } // namespace mlir::enzyme::distributed
 
 #endif // ENZYME_AD_JAX_DIALECT_DISTRIBUTED_GRAMMARKINDS_GRAMMARKINDS_H

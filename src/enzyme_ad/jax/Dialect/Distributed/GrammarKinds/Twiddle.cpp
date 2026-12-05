@@ -136,6 +136,7 @@ void registerTwiddleKind(GrammarRegistry &registry) {
   entry.admits = twiddleAdmits;
   entry.lower = twiddleLower;
   entry.parts = twiddleParts;
+  entry.derivationParams = withoutInverse;
   registry.registerEntry("twiddle", std::move(entry));
 }
 

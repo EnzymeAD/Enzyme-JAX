@@ -608,6 +608,16 @@ struct GrammarKindEntry {
   std::function<SmallVector<AxisShardingType>(OperatorAxesAttr roles,
                                               DictionaryAttr params)>
       shardingTypes;
+  // The params derivation reads, for a kind some of whose params reach only
+  // lowering (a dft's direction). Null means every param. A key whose params
+  // differ from these is derived as its twin, the same key with these params
+  // (BottomUpExpander::derivationTwin), which requires of the kind:
+  // - its rules list the same choices with the same levels on the key as on
+  //   the twin, and build the same IR for each up to the dropped params;
+  // - each term a rule builds has a key whose twin is the twin's term's key;
+  // - its base signature doesn't read the dropped params.
+  // The key's set is then the twin's, step for step and entry for entry.
+  std::function<DictionaryAttr(DictionaryAttr params)> derivationParams;
   // Extent conditions beyond the signature under which the base case lowers
   // `op` at `assignment`. Null means always.
   std::function<bool(Operation *op, const TermAssignment &assignment)> admits;

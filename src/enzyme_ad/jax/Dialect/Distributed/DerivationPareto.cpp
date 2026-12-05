@@ -295,6 +295,10 @@ FailureOr<ArrayRef<ParetoEntry>> ParetoDerivationEngine::set(KeyId id,
 
 FailureOr<std::vector<ParetoEntry>>
 ParetoDerivationEngine::derive(KeyId id, Location loc) {
+  KeyId twin = expander.derivationTwin(id);
+  if (twin != id)
+    return deriveFromTwin(id, twin, loc);
+
   const PropagationKey &key = expander.key(id);
   ArrayRef<Step> steps = expander.steps(id);
   assert(steps.front().isBase() && "a key's first step is its base step");
@@ -363,6 +367,24 @@ ParetoDerivationEngine::derive(KeyId id, Location loc) {
   return entries;
 }
 
+// The twin's set, its witnesses moved onto the same steps of `id`. A
+// witness's children index the sets of the key's occurrences, which are the
+// twins of the twin's occurrences (GrammarKindEntry::derivationParams), so
+// they hold the same sets once derived; derivation() derives them on demand.
+FailureOr<std::vector<ParetoEntry>>
+ParetoDerivationEngine::deriveFromTwin(KeyId id, KeyId twin, Location loc) {
+  FailureOr<ArrayRef<ParetoEntry>> twinSet = set(twin, loc);
+  if (failed(twinSet))
+    return failure();
+  std::vector<ParetoEntry> entries(twinSet->begin(), twinSet->end());
+  for (ParetoEntry &entry : entries)
+    entry.witness.step.key = id;
+  if (unsigned evicted = evictions(twin))
+    evictionCounts[id] = evicted;
+  keyStatistics[id] = DerivationStatistics();
+  return entries;
+}
+
 void ParetoDerivationEngine::printChain(raw_ostream &os, KeyId last) const {
   for (KeyId id : llvm::concat<const KeyId>(stack, ArrayRef(last))) {
     os << "\n  ";
@@ -371,15 +393,50 @@ void ParetoDerivationEngine::printChain(raw_ostream &os, KeyId last) const {
 }
 
 Derivation ParetoDerivationEngine::derivation(KeyId id, unsigned index) {
-  const Witness &witness = sets.at(id)[index].witness;
+  auto found = sets.find(id);
+  if (found == sets.end()) {
+    // Only an occurrence in a step of a key derived from its twin can lack a
+    // set: the twin's step derived the twin's occurrences, not these. Derive
+    // it now, from its own twin.
+    MLIRContext *context = expander.key(id).getKind().getContext();
+    [[maybe_unused]] FailureOr<ArrayRef<ParetoEntry>> derived =
+        set(id, UnknownLoc::get(context));
+    assert(succeeded(derived) && expander.derivationTwin(id) != id &&
+           "an unset witness child is derived from its derived twin");
+    found = sets.find(id);
+  }
+  const Witness &witness = found->second[index].witness;
   Derivation result{witness.step, {}};
   if (expander.step(witness.step).isBase())
     return result;
   const StepGraph &graph = expander.graph(witness.step);
+  assert(succeeded(checkTwinStep(witness.step)) &&
+         "a key's step builds the twins of its twin's step's occurrences");
   for (auto [occurrence, child] :
        llvm::zip_equal(graph.occurrences, witness.children))
     result.children.push_back(derivation(occurrence.key, child));
   return result;
+}
+
+LogicalResult ParetoDerivationEngine::checkTwinStep(StepRef ref) {
+  KeyId twin = expander.derivationTwin(ref.key);
+  if (twin == ref.key)
+    return success();
+  const Step &step = expander.step(ref);
+  const Step &twinStep = expander.step(StepRef{twin, ref.index});
+  if (step.rule != twinStep.rule || step.choice != twinStep.choice)
+    return failure();
+  ArrayRef<StepGraph::Occurrence> occurrences = expander.graph(ref).occurrences;
+  ArrayRef<StepGraph::Occurrence> twinOccurrences =
+      expander.graph(StepRef{twin, ref.index}).occurrences;
+  if (occurrences.size() != twinOccurrences.size())
+    return failure();
+  for (auto [occurrence, twinOccurrence] :
+       llvm::zip_equal(occurrences, twinOccurrences))
+    if (expander.derivationTwin(occurrence.key) !=
+        expander.derivationTwin(twinOccurrence.key))
+      return failure();
+  return success();
 }
 
 Value evaluate(BottomUpExpander &expander, const Derivation &derivation) {

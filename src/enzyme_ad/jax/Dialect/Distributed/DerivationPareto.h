@@ -93,6 +93,9 @@ void printStep(raw_ostream &os, BottomUpExpander &expander, StepRef ref);
 //
 // - Sets are final once returned, so a witness's indices into its children's
 //   sets stay valid for the engine's lifetime.
+// - A key whose kind drops some of its params for derivation takes its
+//   twin's set (BottomUpExpander::derivationTwin), so a dft and its inverse
+//   are derived once.
 // - An eviction is a real loss of freedom: it warns each time, naming the key
 //   and where it happened, and counts toward evictions(). A truncated set is
 //   still sound and is cached.
@@ -115,7 +118,8 @@ public:
   bool isDerived(KeyId id) const { return sets.count(id) != 0; }
 
   // How many strings were evicted while deriving the key's own set, at its
-  // set or at one of its steps' frontiers.
+  // set or at one of its steps' frontiers. A key derived from its twin
+  // reports its twin's count.
   unsigned evictions(KeyId id) const { return evictionCounts.lookup(id); }
 
   // The derivation entry `index` of the key's set stands for. set(id) must
@@ -136,6 +140,11 @@ public:
 
 private:
   FailureOr<std::vector<ParetoEntry>> derive(KeyId id, Location loc);
+  FailureOr<std::vector<ParetoEntry>> deriveFromTwin(KeyId id, KeyId twin,
+                                                     Location loc);
+  // Whether a step of a key derived from its twin matches the twin's step of
+  // the same index (GrammarKindEntry::derivationParams). For debug checks.
+  LogicalResult checkTwinStep(StepRef ref);
   void printChain(raw_ostream &os, KeyId last) const;
 
   BottomUpExpander &expander;

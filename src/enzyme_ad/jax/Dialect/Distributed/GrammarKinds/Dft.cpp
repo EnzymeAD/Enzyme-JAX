@@ -504,6 +504,7 @@ void registerDftKind(GrammarRegistry &registry) {
   entry.lower = dftLower;
   entry.parts = dftParts;
   entry.alignedDimensions = dftAlignedDimensions;
+  entry.derivationParams = withoutInverse;
   registry.registerEntry("dft", std::move(entry));
   registry.registerRecognizer(recognizeComplexFft);
   registerDftRules(registry);

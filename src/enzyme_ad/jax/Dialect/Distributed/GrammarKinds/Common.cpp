@@ -81,4 +81,14 @@ bool isInverse(DictionaryAttr params) {
   return inverse && inverse.getValue();
 }
 
+DictionaryAttr withoutInverse(DictionaryAttr params) {
+  if (!params || !params.contains("inverse"))
+    return params;
+  NamedAttrList remaining(params);
+  remaining.erase("inverse");
+  if (remaining.empty())
+    return nullptr;
+  return remaining.getDictionary(params.getContext());
+}
+
 } // namespace mlir::enzyme::distributed
