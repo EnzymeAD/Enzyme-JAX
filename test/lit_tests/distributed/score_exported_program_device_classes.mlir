@@ -123,3 +123,64 @@ func.func @main(%x: tensor<4096xf32>) -> tensor<4096xf32> {
   }) : (tensor<i32>) -> tensor<4096xf32>
   return %b : tensor<4096xf32>
 }
+
+// -----
+
+// A chain of shared all-reduces, each read by both classes before the next is
+// issued. Device 1 computes 3 ops (12288 ns) before the first, so both
+// classes start each all-reduce at device 1's issue: 12288, then
+// 12288 + 22384 + 4096 = 38768, then 65248. Both finish at
+// 65248 + 22384 + 4096 = 91728 ns, device 0 waiting 12288 ns: each wait
+// ends at device 1's issue, however late device 0 issues within the chain.
+// CHECK-LABEL: {{^[{]$}}
+// CHECK:      "classes": [
+// CHECK-NEXT:   {
+// CHECK-NEXT:     "devices": [
+// CHECK-NEXT:       0
+// CHECK-NEXT:     ],
+// CHECK-NEXT:     "overlap": {{9.1728(0*[1-9]?)e-05}},
+// CHECK:          "waiting": {{1.2288(0*[1-9]?)e-05}}
+// CHECK:          "devices": [
+// CHECK-NEXT:       1
+// CHECK-NEXT:     ],
+// CHECK-NEXT:     "overlap": {{9.1728(0*[1-9]?)e-05}},
+// CHECK:          "waiting": 0
+// CHECK:      "time": {
+// CHECK-NEXT:   "overlap": {{9.1728(0*[1-9]?)e-05}},
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e12}
+
+func.func @main(%x: tensor<4096xf32>) -> tensor<4096xf32> {
+  %table = stablehlo.constant dense<[[0], [1]]> : tensor<2x1xi32>
+  %zero = stablehlo.constant dense<0> : tensor<i32>
+  %p = stablehlo.partition_id : tensor<ui32>
+  %pi = stablehlo.convert %p : (tensor<ui32>) -> tensor<i32>
+  %row = stablehlo.dynamic_slice %table, %pi, %zero, sizes = [1, 1] : (tensor<2x1xi32>, tensor<i32>, tensor<i32>) -> tensor<1x1xi32>
+  %i = stablehlo.reshape %row : (tensor<1x1xi32>) -> tensor<i32>
+  %a = "stablehlo.case"(%i) ({
+    stablehlo.return %x : tensor<4096xf32>
+  }, {
+    %n0 = stablehlo.negate %x : tensor<4096xf32>
+    %n1 = stablehlo.abs %n0 : tensor<4096xf32>
+    %n2 = stablehlo.negate %n1 : tensor<4096xf32>
+    stablehlo.return %n2 : tensor<4096xf32>
+  }) : (tensor<i32>) -> tensor<4096xf32>
+  %r1 = "stablehlo.all_reduce"(%a) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %s = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<4096xf32>) -> tensor<4096xf32>
+  %b = stablehlo.negate %r1 : tensor<4096xf32>
+  %r2 = "stablehlo.all_reduce"(%b) <{channel_handle = #stablehlo.channel_handle<handle = 2, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %s = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<4096xf32>) -> tensor<4096xf32>
+  %c = stablehlo.abs %r2 : tensor<4096xf32>
+  %r3 = "stablehlo.all_reduce"(%c) <{channel_handle = #stablehlo.channel_handle<handle = 3, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %s = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<4096xf32>) -> tensor<4096xf32>
+  %d = stablehlo.negate %r3 : tensor<4096xf32>
+  return %d : tensor<4096xf32>
+}

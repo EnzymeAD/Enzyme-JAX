@@ -129,9 +129,11 @@ struct Overlap {
 // after that one on the stream.
 //
 // A collective the device takes no part in places no event either. A
-// collective given a wait (rollOutClasses) starts its chain with a wait
-// event: a communication event of that latency that moves nothing, so the
-// chain starts no earlier than the issue time of the class issuing it last.
+// collective held to a start time (rollOutClasses) gets a wait event: a
+// communication event that moves nothing, released at 0 and ending at that
+// time. Its first step's supplier is then the later of the wait and the
+// supplier above, so the chain starts at the later of the device's own issue
+// and the held time.
 struct Timeline {
   lns::EventList events;
   // Per collective of the score, the indices of its events, without its wait.
@@ -139,15 +141,19 @@ struct Timeline {
   // Per collective of the score, its first step's supplier, if any. For a
   // collective that moves nothing, the operand event its readers read.
   std::vector<std::optional<unsigned>> firstSuppliers;
+  // Per collective of the score given a wait, which of the wait and its
+  // first supplier the chain follows.
+  std::vector<std::optional<unsigned>> heldSuppliers;
   // The wait events.
   DenseSet<unsigned> waitEvents;
 };
 
 Timeline buildTimeline(const Score &score, const lns::Machine &machine,
-                       ArrayRef<double> finish, ArrayRef<int64_t> classWaits) {
+                       ArrayRef<double> finish, ArrayRef<int64_t> heldStarts) {
   Timeline timeline;
   timeline.collectiveEvents.resize(score.collectives.size());
   timeline.firstSuppliers.resize(score.collectives.size());
+  timeline.heldSuppliers.resize(score.collectives.size());
   // The event of `events` that finishes last in `finish`, else the last
   // placed.
   auto latest = [&](ArrayRef<unsigned> events) -> std::optional<unsigned> {
@@ -182,16 +188,21 @@ Timeline buildTimeline(const Score &score, const lns::Machine &machine,
       waits.push_back(*issuedAfter);
     std::optional<unsigned> supplier = latest(waits);
     timeline.firstSuppliers[index] = supplier;
-    if (classWaits[index] > 0) {
+    if (heldStarts[index] > 0) {
       lns::CommEvent comm{/*chainIndex=*/0,
                           PrimitiveKind::LocalSlice,
-                          classWaits[index],
+                          heldStarts[index],
                           std::vector<double>(machine.axisLink.size(), 0),
                           /*meshDigits=*/{},
-                          supplier};
-      supplier = timeline.events.events.size();
-      timeline.waitEvents.insert(*supplier);
+                          /*supplier=*/std::nullopt};
+      unsigned wait = timeline.events.events.size();
+      timeline.waitEvents.insert(wait);
       timeline.events.events.push_back({step, std::nullopt, std::move(comm)});
+      waits.assign({wait});
+      if (supplier)
+        waits.push_back(*supplier);
+      supplier = latest(waits);
+      timeline.heldSuppliers[index] = supplier;
     }
     for (auto [chainIndex, primitive] :
          llvm::enumerate(collective.decoded.steps)) {
@@ -222,15 +233,16 @@ constexpr unsigned kSupplierRounds = 8;
 // must wait for its operands' events and for the region it is issued after,
 // but a communication event waits on one supplier, so the timeline is rebuilt
 // with each collective's latest-finishing such event as its supplier until
-// the choice no longer changes. `classWaits` are buildTimeline's.
+// the choice no longer changes. `heldStarts` are buildTimeline's.
 FailureOr<Overlap> rollOut(const Score &score, const lns::Machine &machine,
-                           ArrayRef<int64_t> classWaits, Operation *errorAt) {
+                           ArrayRef<int64_t> heldStarts, Operation *errorAt) {
   Timeline timeline;
   FailureOr<lns::CostRecord> record = failure();
   std::vector<double> finish;
   for (unsigned round = 0; round < kSupplierRounds; ++round) {
-    Timeline next = buildTimeline(score, machine, finish, classWaits);
-    if (round > 0 && next.firstSuppliers == timeline.firstSuppliers)
+    Timeline next = buildTimeline(score, machine, finish, heldStarts);
+    if (round > 0 && next.firstSuppliers == timeline.firstSuppliers &&
+        next.heldSuppliers == timeline.heldSuppliers)
       break;
     timeline = std::move(next);
     record = lns::rollout(timeline.events, machine,
@@ -281,14 +293,19 @@ constexpr size_t kClassRounds = 256;
 // standing for all of them. Collectives with the same id in several classes
 // (DeviceClass::collectiveIds) that those classes take part in are one
 // collective: it is held until the last of them issues it, so each class that
-// issues it earlier first waits for the difference.
+// issues it earlier first waits for that time (buildTimeline's wait events).
 //
-// The issue times and the waits depend on each other, so the classes are
-// rolled out in rounds: each round's waits hold every shared collective to
-// the latest issue time found so far, which rises to any later issue the
-// round finds. The rounds end once the held times rise by no more than the
-// nanosecond the waits round to and the waits no longer change; a guard of
-// kClassRounds rounds reports a fault in the simulation otherwise.
+// The issue times and the held times depend on each other, so the classes are
+// rolled out in rounds, each holding every shared collective to its latest
+// issue in the round before. The rounds settle once no held time moves by
+// more than the nanosecond they round to.
+//  - For the first half of kClassRounds, the held time is taken afresh each
+//    round: contention in the rollout can let a later round issue earlier,
+//    and a held time kept as the latest ever seen would then hold a
+//    collective to a time no class issues it at.
+//  - Contention can also make fresh held times alternate without settling,
+//    so after that the held times only rise, which settles.
+// A guard of kClassRounds rounds reports a fault in the simulation otherwise.
 FailureOr<std::vector<Overlap>> rollOutClasses(ArrayRef<Score> scores,
                                                ArrayRef<DeviceClass> classes,
                                                const lns::Machine &machine,
@@ -306,14 +323,17 @@ FailureOr<std::vector<Overlap>> rollOutClasses(ArrayRef<Score> scores,
     it = it->second.size() > 1 ? std::next(it) : shared.erase(it);
 
   // Per shared collective, the start time it is held to.
-  std::map<unsigned, double> heldTo;
-  std::vector<std::vector<int64_t>> waits;
+  std::map<unsigned, int64_t> heldTo;
+  // Per class, per collective of its score, the start time it waits for; 0
+  // when it issues the collective last.
+  std::vector<std::vector<int64_t>> heldStarts;
   for (const Score &score : scores)
-    waits.emplace_back(score.collectives.size(), 0);
+    heldStarts.emplace_back(score.collectives.size(), 0);
   for (size_t round = 0; round < kClassRounds; ++round) {
     std::vector<Overlap> overlaps;
-    for (auto [score, classWaits] : llvm::zip_equal(scores, waits)) {
-      FailureOr<Overlap> overlap = rollOut(score, machine, classWaits, errorAt);
+    for (auto [score, classHeldStarts] : llvm::zip_equal(scores, heldStarts)) {
+      FailureOr<Overlap> overlap =
+          rollOut(score, machine, classHeldStarts, errorAt);
       if (failed(overlap))
         return failure();
       overlaps.push_back(std::move(*overlap));
@@ -321,20 +341,20 @@ FailureOr<std::vector<Overlap>> rollOutClasses(ArrayRef<Score> scores,
     if (shared.empty())
       return overlaps;
     bool settled = round > 0;
+    bool rising = round >= kClassRounds / 2;
     for (const auto &[id, members] : shared) {
-      double &held = heldTo[id];
+      double latest = 0;
       for (auto [classIndex, index] : members)
-        if (double issue = overlaps[classIndex].issueTimes[index];
-            issue > held + 1) {
-          held = issue;
-          settled = false;
-        }
-      for (auto [classIndex, index] : members) {
-        int64_t wait = std::max<int64_t>(
-            0, std::llround(held - overlaps[classIndex].issueTimes[index]));
-        settled &= wait == waits[classIndex][index];
-        waits[classIndex][index] = wait;
-      }
+        latest = std::max(latest, overlaps[classIndex].issueTimes[index]);
+      int64_t &held = heldTo[id];
+      int64_t next = std::llround(latest);
+      if (rising)
+        next = std::max(next, held);
+      settled &= std::abs(next - held) <= 1;
+      held = next;
+      for (auto [classIndex, index] : members)
+        heldStarts[classIndex][index] =
+            held > overlaps[classIndex].issueTimes[index] + 1 ? held : 0;
     }
     if (settled)
       return overlaps;
