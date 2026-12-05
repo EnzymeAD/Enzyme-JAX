@@ -888,16 +888,16 @@ struct LowerCommMpiIsendOpToJIT : public OpConversionPattern<comm::MpiIsendOp> {
         cast<ElementsAttr>(makeAttr(
             type_tensor_i64, reinterpret_cast<int64_t>(datatype_val.get()))));
 
-    auto aliases =
-        rewriter.getArrayAttr({stablehlo::OutputOperandAliasAttr::get(
-            context,
-            /*outputTupleIndices=*/ArrayRef<int64_t>{},
-            /*operandIndex=*/6,
-            /*operandTupleIndices=*/ArrayRef<int64_t>{})});
+    auto aliases = rewriter.getArrayAttr({
+        /* buffer */
+        stablehlo::OutputOperandAliasAttr::get(context, {0}, 0, {}),
+        /* request */
+        stablehlo::OutputOperandAliasAttr::get(context, {1}, 6, {}),
+    });
 
     // TODO revise if it is side effect free
     replaceWithOrderedJITCall(
-        rewriter, op, type_tensor_request,
+        rewriter, op, TypeRange{buffer.getType(), type_tensor_request},
         mlir::FlatSymbolRefAttr::get(context, wrapper_name),
         ValueRange{buffer, count, datatype, dest, tag, comm,
                    request_placeholder},
