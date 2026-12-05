@@ -1486,3 +1486,86 @@ module @negative_barrier_partitioning_differs_strided {
     distributed.DistributedYield (%b : tensor<32xf32>)
   }
 }
+
+// -----
+
+// A slice reducing over its held rows that also holds its narrow column slice
+// on the result is rejected by its base case, which slices that dimension only
+// whole on each device's tile.
+module @negative_slice_holds_narrow_result {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
+  %p:2 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>
+  %fa = axis.factor %p#0 : !distributed.physical_comm_axis<2, 2> <2, 1>
+  %fb = axis.factor %p#1 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %slot_a = axis.product (%fa : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>)
+  %slot_b = axis.product (%fb : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %none = axis.product ()
+  %g_x = stablehlo.constant dense<1.0> : tensor<8x8xf32>
+  %x = distributed.CastGlobalToLocal %g_x axes (%slot_a : !axis.factor_group<2>, %none : !axis.factor_group<1>) : tensor<8x8xf32> -> tensor<4x8xf32>
+  %r = distributed.DistributedKernel (%x : tensor<4x8xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>
+    -> (tensor<1x1xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [1]] : unreduced_axes = []>]>
+    axes (%slot_a : !axis.factor_group<2>, %slot_b : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<8x8xf32>):
+    // expected-error@below {{this slice holds a dimension its base case can't slice on one device's tile: a sliced dimension wider than half of it or of an element type with no zero, a sliced dimension on its result, or a whole dimension held differently on its operand and result}}
+    %s = stablehlo.slice %arg0 [3:4, 2:4] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [1]] : unreduced_axes = []>]>} : (tensor<8x8xf32>) -> tensor<1x2xf32>
+    distributed.DistributedYield (%s : tensor<1x2xf32>)
+  }
+}
+
+// -----
+
+// A slice reducing over its held rows that also holds its wide column slice
+// (6 of 8) on the operand is rejected by its base case, which slices such a
+// dimension only where every device holds it whole.
+module @negative_slice_holds_wide_operand {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
+  %p:2 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>
+  %fa = axis.factor %p#0 : !distributed.physical_comm_axis<2, 2> <2, 1>
+  %fb = axis.factor %p#1 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %slot_a = axis.product (%fa : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>)
+  %slot_b = axis.product (%fb : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %g_x = stablehlo.constant dense<1.0> : tensor<8x8xf32>
+  %x = distributed.CastGlobalToLocal %g_x axes (%slot_a : !axis.factor_group<2>, %slot_b : !axis.factor_group<2>) : tensor<8x8xf32> -> tensor<4x4xf32>
+  %r = distributed.DistributedKernel (%x : tensor<4x4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>
+    -> (tensor<1x6xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], []] : unreduced_axes = []>]>
+    axes (%slot_a : !axis.factor_group<2>, %slot_b : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<8x8xf32>):
+    // expected-error@below {{this slice holds a dimension its base case can't slice on one device's tile: a sliced dimension wider than half of it or of an element type with no zero, a sliced dimension on its result, or a whole dimension held differently on its operand and result}}
+    %s = stablehlo.slice %arg0 [3:4, 1:7] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], []] : unreduced_axes = []>]>} : (tensor<8x8xf32>) -> tensor<1x6xf32>
+    distributed.DistributedYield (%s : tensor<1x6xf32>)
+  }
+}
+
+// -----
+
+// A gather that reduces over no mesh digit but declares a result unreduced
+// over an axis that no operand carries is still rejected by its base case.
+module @negative_gather_invents_partial {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
+  %p:2 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>
+  %fa = axis.factor %p#0 : !distributed.physical_comm_axis<2, 2> <2, 1>
+  %fb = axis.factor %p#1 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %slot_a = axis.product (%fa : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>)
+  %slot_b = axis.product (%fb : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %none = axis.product ()
+  %g_table = stablehlo.constant dense<1.0> : tensor<8x4xf32>
+  %table = distributed.CastGlobalToLocal %g_table axes (%none : !axis.factor_group<1>, %slot_a : !axis.factor_group<2>) : tensor<8x4xf32> -> tensor<8x2xf32>
+  %ids = stablehlo.constant dense<3> : tensor<6x1xi32>
+  %r = distributed.DistributedKernel (%table : tensor<8x2xf32>, %ids : tensor<6x1xi32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>]>
+    -> (tensor<6x2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0]] : unreduced_axes = [1]>]>
+    axes (%slot_a : !axis.factor_group<2>, %slot_b : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<8x4xf32>, %arg1: tensor<6x1xi32>):
+    // expected-error@below {{a result is unreduced over axis 1, which it doesn't reduce over on the mesh and no operand carries}}
+    %g = "stablehlo.gather"(%arg0, %arg1) <{dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, 4>}> {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0]] : unreduced_axes = [1]>]>} : (tensor<8x4xf32>, tensor<6x1xi32>) -> tensor<6x4xf32>
+    distributed.DistributedYield (%g : tensor<6x4xf32>)
+  }
+}

@@ -333,8 +333,8 @@ module @gather_collapsed_held_i8_widened {
 // -----
 
 // A gather that carries its table's partial value through and holds only its
-// latent dimension: its base case takes it (its result is partial), splits no
-// index into device positions and keeps the indices sorted.
+// latent dimension reduces over no mesh digit, so Shardy lowers it: it splits
+// no index into device positions and keeps the indices sorted.
 // CHECK-LABEL: module @gather_carried_partial_keeps_sorted
 // CHECK: stablehlo.dot_general
 // CHECK-NOT: stablehlo.clamp
@@ -1035,5 +1035,49 @@ module @scatter_max_edges_held_i32 {
       stablehlo.return %combined : tensor<i32>
     }) {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [[0], []] : unreduced_axes = []>, <dim_partitioning_axes = [[0], []] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], []] : unreduced_axes = []>]>} : (tensor<8x4xi32>, tensor<6x1xi32>, tensor<6x4xi32>) -> tensor<8x4xi32>
     distributed.DistributedYield (%s : tensor<8x4xi32>)
+  }
+}
+
+// -----
+
+// The same carried partial through a gather nested in a region: Shardy lowers
+// it in place, since it reduces over no mesh digit and needs no device
+// coordinates.
+// CHECK-LABEL: module @nested_gather_carries_partial
+// CHECK-NOT: partition_id
+// CHECK: "stablehlo.if"
+// CHECK: "stablehlo.gather"{{.*}}slice_sizes = array<i64: 1, 2>{{.*}} : (tensor<8x2xf32>, tensor<1x1xi32>) -> tensor<1x2xf32>
+// CHECK-NOT: stablehlo.select
+// CHECK: distributed.DistributedYield
+module @nested_gather_carries_partial {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
+  %p:2 = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>
+  %fa = axis.factor %p#0 : !distributed.physical_comm_axis<2, 2> <2, 1>
+  %fb = axis.factor %p#1 : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %slot_a = axis.product (%fa : !axis.axis_factor<!distributed.physical_comm_axis<2, 2>, 2, 1>)
+  %slot_b = axis.product (%fb : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %none = axis.product ()
+  %g_x = stablehlo.constant dense<1.0> : tensor<8x4xf32>
+  %x = distributed.CastGlobalToLocal %g_x axes (%none : !axis.factor_group<1>, %slot_a : !axis.factor_group<2>) : tensor<8x4xf32> -> tensor<8x2xf32>
+  %g_y = stablehlo.constant dense<1.0> : tensor<4x4xf32>
+  %y = distributed.CastGlobalToLocal %g_y axes (%slot_a : !axis.factor_group<2>, %slot_b : !axis.factor_group<2>) : tensor<4x4xf32> -> tensor<2x2xf32>
+  %ids = stablehlo.constant dense<3> : tensor<1x1xi32>
+  %r = distributed.DistributedKernel (%x : tensor<8x2xf32>, %y : tensor<2x2xf32>, %ids : tensor<1x1xi32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>]>
+    -> (tensor<1x2xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [1]] : unreduced_axes = [0]>]>
+    axes (%slot_a : !axis.factor_group<2>, %slot_b : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<8x4xf32>, %arg1: tensor<4x4xf32>, %arg2: tensor<1x1xi32>):
+    %t = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [0]] : unreduced_axes = []>, <dim_partitioning_axes = [[0], [1]] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [1]] : unreduced_axes = [0]>]>} : (tensor<8x4xf32>, tensor<4x4xf32>) -> tensor<8x4xf32>
+    %pred = stablehlo.constant dense<true> : tensor<i1>
+    %w = "stablehlo.if"(%pred) ({
+      %s = "stablehlo.gather"(%t, %arg2) <{dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, 4>}> {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [1]] : unreduced_axes = [0]>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [1]] : unreduced_axes = [0]>]>} : (tensor<8x4xf32>, tensor<1x1xi32>) -> tensor<1x4xf32>
+      stablehlo.return %s : tensor<1x4xf32>
+    }, {
+      %s = "stablehlo.gather"(%t, %arg2) <{dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, 4>}> {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [1]] : unreduced_axes = [0]>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [1]] : unreduced_axes = [0]>]>} : (tensor<8x4xf32>, tensor<1x1xi32>) -> tensor<1x4xf32>
+      stablehlo.return %s : tensor<1x4xf32>
+    }) {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], [1]] : unreduced_axes = [0]>]>} : (tensor<i1>) -> tensor<1x4xf32>
+    distributed.DistributedYield (%w : tensor<1x4xf32>)
   }
 }

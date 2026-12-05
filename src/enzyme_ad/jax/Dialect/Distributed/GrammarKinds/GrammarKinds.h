@@ -92,6 +92,13 @@ void registerIotaKind(GrammarRegistry &registry);
 // sizes.
 void registerDynamicSliceKind(GrammarRegistry &registry);
 
+// Registers the per-device base case of `stablehlo.slice` (Slice.cpp), which
+// lowers a slice that reduces over the mesh digits holding a narrow sliced
+// dimension: each device slices its own tile and masks what it doesn't own.
+// Its sharding rule (GrammarKindEntry::shardingRule) offers those dimensions
+// for holding.
+void registerSliceKind(GrammarRegistry &registry);
+
 // Registers the per-device base case of `stablehlo.gather` (Gather.cpp), which
 // lowers a gather that reduces over the mesh digits holding a collapsed
 // dimension: it reads each index's owning device from the layout, where

@@ -448,8 +448,8 @@ getBaseCaseFactors(::mlir::Operation *op,
 // dimensions, index batch and explicit batch dimensions), or are lowered by
 // the op's base case, which reads positions from the layout on any mesh.
 // Holding one selects the base case: a gather's or a scatter's held reduction
-// factor leaves the result partial (hasPartialResults), and a scatter's held
-// indexed dimension is held on its result (needsBaseCase).
+// factor makes it reduce over a mesh digit (selectsLoweringOnlyBaseCase), and
+// a scatter's held indexed dimension is held on its result (needsBaseCase).
 //
 // The indexed dimensions come from the op's dimension numbers rather than the
 // rule's factor types, so a custom rule can't open them: one that makes a

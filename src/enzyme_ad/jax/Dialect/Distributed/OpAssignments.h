@@ -94,6 +94,22 @@ SmallVector<int64_t> getReducedSlots(Operation *op,
 // (getReducedSlots).
 bool hasPartialResults(Operation *op, ArrayRef<SlotFactors> slots);
 
+// Whether `entry`, the lowering-only base case of `op`, a body op that holds a
+// mesh digit, lowers it in place of Shardy:
+// - always, for an entry without needsBaseCase;
+// - for an entry that creates partials, when the op reduces over a mesh digit
+//   (getReducedSlots), or when a result declares an unreduced axis that no
+//   operand does, which recordRewritten rejects. A partial it only carries
+//   from an operand is lowered by Shardy, as for any linear op, even nested in
+//   a region;
+// - for any other entry, when any result is partial (hasPartialResults),
+//   which the entry can only carry through (recordRewritten);
+// - when needsBaseCase says Shardy can't lower the held result dimensions
+//   `heldResultDimensions` of the op.
+bool selectsLoweringOnlyBaseCase(const GrammarKindEntry &entry, Operation *op,
+                                 ArrayRef<SlotFactors> slots,
+                                 ArrayRef<int64_t> heldResultDimensions);
+
 // Re-lays out a global tensor between its declared view and its physical-major
 // view, in which each dimension lists its physical factors before its
 // device-local ones, each group keeping its relative order. `toPhysicalMajor`

@@ -104,6 +104,32 @@ bool hasPartialResults(Operation *op, ArrayRef<SlotFactors> slots) {
          !getReducedSlots(op, slots).empty();
 }
 
+bool selectsLoweringOnlyBaseCase(const GrammarKindEntry &entry, Operation *op,
+                                 ArrayRef<SlotFactors> slots,
+                                 ArrayRef<int64_t> heldResultDimensions) {
+  if (!entry.needsBaseCase)
+    return true;
+  if (!entry.createsPartials)
+    return hasPartialResults(op, slots) ||
+           entry.needsBaseCase(op, heldResultDimensions);
+  // A result axis unreduced on no operand, which the op doesn't reduce over
+  // either, also selects the base case, whose recordRewritten rejects it.
+  llvm::SmallDenseSet<int64_t> carried;
+  for (IndexedTensorShardingAttr sharding :
+       getShardings(op, "distributed.argument_shardings"))
+    carried.insert(sharding.getUnreducedAxes().asArrayRef().begin(),
+                   sharding.getUnreducedAxes().asArrayRef().end());
+  bool invented =
+      llvm::any_of(getShardings(op, "distributed.output_shardings"),
+                   [&](IndexedTensorShardingAttr sharding) {
+                     return llvm::any_of(
+                         sharding.getUnreducedAxes().asArrayRef(),
+                         [&](int64_t slot) { return !carried.contains(slot); });
+                   });
+  return invented || !getReducedSlots(op, slots).empty() ||
+         entry.needsBaseCase(op, heldResultDimensions);
+}
+
 Value buildPhysicalMajorView(OpBuilder &builder, Location loc, Value value,
                              ArrayRef<SlotFactors> dimensionFactors,
                              bool toPhysicalMajor) {

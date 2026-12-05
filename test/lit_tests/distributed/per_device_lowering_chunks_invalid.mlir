@@ -821,3 +821,35 @@ module @negative_gather_reduces_over_chunk {
   } {distributed.chunk = {run = 0, dimension = 0, digit = 1, extents = array<i64: 2>, stage = 0, position = 0}}
   %y = distributed.CastLocalToGlobal %r#0 axes (%rows : !axis.factor_group<4>, %none : !axis.factor_group<1>) : tensor<2x4xf32> -> tensor<8x4xf32>
 }
+
+// -----
+
+// A kernel chunked along a device-local digit of a stack's layers, which a
+// one-layer slice reduces over: each chunk would hold a partial sum of the
+// layer.
+module @negative_slice_reduces_over_chunk {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %fp = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %held = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %l2 = distributed.DeviceLocalAxis 2 : <2>
+  %f2 = axis.factor %l2 : !distributed.device_local_axis<2><2, 1>
+  %local = axis.product (%f2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %rows = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>, %f2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %none = axis.product ()
+  %g_stack = stablehlo.constant dense<1.0> : tensor<8x4xf32>
+  %stack = distributed.CastGlobalToLocal %g_stack axes (%rows : !axis.factor_group<4>, %none : !axis.factor_group<1>) : tensor<8x4xf32> -> tensor<2x4xf32>
+  // expected-error @+1 {{the kernel isn't an independent chunk along the digit: `stablehlo.slice` keeps the chunk on no result}}
+  %r:2 = distributed.DistributedKernel (%stack : tensor<2x4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], []] : unreduced_axes = []>]>
+    -> (tensor<2x4xf32>, tensor<1x4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], []] : unreduced_axes = []>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %local : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<8x4xf32>):
+    %n = stablehlo.negate %arg0 {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], []] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], []] : unreduced_axes = []>]>} : tensor<8x4xf32>
+    %s = stablehlo.slice %arg0 [3:4, 0:4] {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0, 1], []] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[], []] : unreduced_axes = []>]>} : (tensor<8x4xf32>) -> tensor<1x4xf32>
+    distributed.DistributedYield (%n : tensor<8x4xf32>, %s : tensor<1x4xf32>)
+  } {distributed.chunk = {run = 0, dimension = 0, digit = 1, extents = array<i64: 2>, stage = 0, position = 0}}
+  %y = distributed.CastLocalToGlobal %r#0 axes (%rows : !axis.factor_group<4>, %none : !axis.factor_group<1>) : tensor<2x4xf32> -> tensor<8x4xf32>
+}

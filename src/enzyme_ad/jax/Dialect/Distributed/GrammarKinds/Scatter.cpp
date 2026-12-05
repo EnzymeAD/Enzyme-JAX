@@ -222,10 +222,10 @@ void registerScatterKind(GrammarRegistry &registry) {
   entry.admits = scatterAdmits;
   entry.lower = scatterLower;
   // A held N reads each index's owner from the layout, where Shardy's lowering
-  // assumes a contiguous one on a mesh numbered row-major. A held E leaves
-  // the result partial, which selects this entry instead (see
-  // selectBaseCase). Any other held dimension is the same local scatter on
-  // every device, which Shardy lowers on any mesh.
+  // assumes a contiguous one on a mesh numbered row-major. A held E reduces
+  // over its mesh digits, which selects this entry instead
+  // (selectsLoweringOnlyBaseCase). Any other held dimension is the same local
+  // scatter on every device, which Shardy lowers on any mesh.
   entry.needsBaseCase = [](Operation *op, ArrayRef<int64_t> heldDimensions) {
     auto scatter = cast<stablehlo::ScatterOp>(op);
     ArrayRef<int64_t> indexMap =

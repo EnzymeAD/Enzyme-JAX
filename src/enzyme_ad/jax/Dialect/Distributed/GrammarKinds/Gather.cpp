@@ -164,8 +164,8 @@ void registerGatherKind(GrammarRegistry &registry) {
   entry.admits = gatherAdmits;
   entry.lower = gatherLower;
   // A gather that reduces over no mesh digit is the same local gather on every
-  // device, which Shardy lowers on any mesh. One that does is chosen by its
-  // partial result instead (see selectBaseCase).
+  // device, which Shardy lowers on any mesh. One that does selects this entry
+  // by reducing (selectsLoweringOnlyBaseCase).
   entry.needsBaseCase = [](Operation *, ArrayRef<int64_t>) { return false; };
   entry.createsPartials = true;
   entry.admitsRejection =

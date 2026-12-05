@@ -131,12 +131,12 @@ func.func @transpose(%a: tensor<4x8xf32>) -> tensor<8x4xf32> {
 
 // -----
 
-// A sliced dimension keeps Shardy's factor on the operand, whose size it
-// matches, and gets an appended local axis on the result.
-// CHECK: remark: grammar sdy.stablehlo.slice axes #distributed.operator_axes<([i, j])->([i, k]) {i=4, j=8, k=4}> signature [parallel, local, local]
-func.func @slice(%a: tensor<4x8xf32>) -> tensor<4x4xf32> {
-  %0 = stablehlo.slice %a [0:4, 2:6] : (tensor<4x8xf32>) -> tensor<4x4xf32>
-  return %0 : tensor<4x4xf32>
+// A sliced dimension wider than half keeps Shardy's factor on the operand,
+// whose size it matches, and gets an appended local axis on the result.
+// CHECK: remark: grammar sdy.stablehlo.slice axes #distributed.operator_axes<([i, j])->([i, k]) {i=4, j=8, k=6}> signature [parallel, local, local]
+func.func @slice(%a: tensor<4x8xf32>) -> tensor<4x6xf32> {
+  %0 = stablehlo.slice %a [0:4, 1:7] : (tensor<4x8xf32>) -> tensor<4x6xf32>
+  return %0 : tensor<4x6xf32>
 }
 
 // -----
