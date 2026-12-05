@@ -374,8 +374,8 @@ TEST_F(ParetoEngineTest, MaxSetSizeOneKeepsTheWinnerAndWarns) {
   EXPECT_EQ(valuesOf(*set),
             Strings{string({0, 1}, {{piece(4, 0)}, {local(2)}})});
   EXPECT_EQ(diagnostics.count(DiagnosticSeverity::Warning,
-                              "dropped 1 strings over max-set-size 1 at the "
-                              "set of test.op"),
+                              "dropped 1 strings over max-set-size 1 at 1 "
+                              "keys, first at the set of test.op"),
             1u);
   EXPECT_EQ(engine.evictions(id), 1u);
 }
@@ -403,8 +403,8 @@ TEST_F(ParetoEngineTest, FrontierEvictionWarnsWithItsStep) {
   ASSERT_TRUE(succeeded(set));
   EXPECT_EQ(set->size(), 2u);
   EXPECT_EQ(diagnostics.count(DiagnosticSeverity::Warning,
-                              "dropped 2 strings over max-set-size 2 at a "
-                              "frontier of step apart("),
+                              "dropped 2 strings over max-set-size 2 at 1 "
+                              "keys, first at a frontier of step apart("),
             1u);
   EXPECT_EQ(diagnostics.count(DiagnosticSeverity::Warning, "at the set of"),
             0u);

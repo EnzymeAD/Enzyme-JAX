@@ -66,7 +66,7 @@ func.func @reduce_max(%a: tensor<4x8xf32>) -> tensor<4xf32> {
 // CHECK-NEXT: 0: 0:[L=2 c0=2 c1=2], 1:[L=2 c2=4] overlaps c0/c1 by block(array<i64: 4>)
 // CHECK-NEXT: 1: 0:[L=2 c0=4], 1:[L=2 c1=2 c2=2] overlaps c1/c2 by block(array<i64: 2>)
 // CHECK-NOT: {{^ +2: }}
-// ONE: warning: derivation dropped 1 strings over max-set-size 1 at the set of dft
+// ONE: warning: derivation dropped 1 strings over max-set-size 1 at 1 keys, first at the set of dft
 // ONE: remark: derivations of dft {{.*}} (truncated)
 // ONE-NEXT: 0: 0:[L=2 c0=2 c1=2], 1:[L=2 c2=4] overlaps c0/c1 by block(array<i64: 4>)
 // ONE-NOT: {{^ +1: }}
@@ -90,6 +90,10 @@ func.func @fft(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
 // CHECK-NEXT: 1: 0:[L=2 c0=8], 1:[L=2 c1=4 c2=2] overlaps c1/c2 by block(array<i64: 2>)
 // CHECK-NEXT: 2: 0:[L=2 c0=2 c1=4], 1:[L=2 c2=2 c3=4] overlaps c0/c1, c2/c3 by block(array<i64: 4>)
 // CHECK-NOT: {{^ +3: }}
+// A request gives one warning that counts every string its keys dropped.
+// ONE: warning: derivation dropped 3 strings over max-set-size 1 at 2 keys, first at
+// ONE-NOT: warning: derivation dropped
+// ONE: remark: derivations of dft roles {{.*}}{i=16, j=16}>
 func.func @fft_16(%a: tensor<16xcomplex<f32>>) -> tensor<16xcomplex<f32>> {
   %0 = stablehlo.fft %a, type = FFT, length = [16] : (tensor<16xcomplex<f32>>) -> tensor<16xcomplex<f32>>
   return %0 : tensor<16xcomplex<f32>>
@@ -123,4 +127,17 @@ func.func @fft_repeated_key(%a: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<
   %0 = stablehlo.fft %a, type = FFT, length = [8] : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
   %1 = stablehlo.fft %0, type = FFT, length = [8] : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
   return %1 : tensor<4x8xcomplex<f32>>
+}
+
+// -----
+
+// Only the first request that drops strings warns: the 2-D fft's set is
+// truncated too, without a warning of its own.
+// ONE: remark: derivations of dft roles {{.*}}{i=32, j=32}>
+// ONE-NOT: warning: derivation dropped
+// ONE: remark: derivations of dft roles {{.*}}{i=4, j=4, k=4, l=4}> {{.*}}(truncated)
+func.func @fft_drops_warn_once(%a: tensor<32xcomplex<f32>>, %b: tensor<4x4xcomplex<f32>>) -> (tensor<32xcomplex<f32>>, tensor<4x4xcomplex<f32>>) {
+  %0 = stablehlo.fft %a, type = FFT, length = [32] : (tensor<32xcomplex<f32>>) -> tensor<32xcomplex<f32>>
+  %1 = stablehlo.fft %b, type = FFT, length = [4, 4] : (tensor<4x4xcomplex<f32>>) -> tensor<4x4xcomplex<f32>>
+  return %0, %1 : tensor<32xcomplex<f32>>, tensor<4x4xcomplex<f32>>
 }

@@ -285,6 +285,8 @@ FailureOr<ArrayRef<ParetoEntry>> ParetoDerivationEngine::set(KeyId id,
   stack.push_back(id);
   FailureOr<std::vector<ParetoEntry>> derived = derive(id, loc);
   stack.pop_back();
+  if (stack.empty())
+    reportDrops(loc);
   if (failed(derived))
     return failure();
   auto [position, inserted] = sets.try_emplace(id, std::move(*derived));
@@ -306,13 +308,15 @@ ParetoDerivationEngine::derive(KeyId id, Location loc) {
   unsigned evicted = 0;
   // Counts this key's own work; sub-keys derived meanwhile keep their own.
   DerivationStatistics statistics;
-  auto warnEviction = [&](size_t dropped, StepRef where) {
+  auto countEviction = [&](size_t dropped, StepRef where) {
+    if (evicted == 0)
+      ++requestDrops.keys;
     evicted += dropped;
-    InFlightDiagnostic diagnostic = emitWarning(loc);
-    diagnostic << "derivation dropped " << dropped
-               << " strings over max-set-size " << options.maxSetSize << " at ";
-    std::string text;
-    llvm::raw_string_ostream os(text);
+    requestDrops.strings += dropped;
+    // Only the request's first drop is described; empty means none yet.
+    if (!requestDrops.first.empty())
+      return;
+    llvm::raw_string_ostream os(requestDrops.first);
     if (where.index == 0) {
       os << "the set of ";
     } else {
@@ -321,7 +325,6 @@ ParetoDerivationEngine::derive(KeyId id, Location loc) {
       os << " of ";
     }
     key.print(os);
-    diagnostic << text;
   };
 
   std::vector<ParetoEntry> entries;
@@ -348,7 +351,7 @@ ParetoDerivationEngine::derive(KeyId id, Location loc) {
     StepRef ref{id, stepIndex};
     for (EliminatedString &string : eliminate(
              *graph, childSets, options.maxSetSize,
-             [&](size_t dropped) { warnEviction(dropped, ref); }, &statistics))
+             [&](size_t dropped) { countEviction(dropped, ref); }, &statistics))
       entries.push_back(
           {std::move(string.value), Witness{ref, std::move(string.children)}});
   }
@@ -358,7 +361,7 @@ ParetoDerivationEngine::derive(KeyId id, Location loc) {
       [](const ParetoEntry &entry) -> const Value & { return entry.value; },
       options.maxSetSize,
       [&](size_t dropped) {
-        warnEviction(dropped, StepRef{id, 0});
+        countEviction(dropped, StepRef{id, 0});
       },
       statistics);
   if (evicted != 0)
@@ -383,6 +386,17 @@ ParetoDerivationEngine::deriveFromTwin(KeyId id, KeyId twin, Location loc) {
     evictionCounts[id] = evicted;
   keyStatistics[id] = DerivationStatistics();
   return entries;
+}
+
+void ParetoDerivationEngine::reportDrops(Location loc) {
+  if (requestDrops.strings != 0 && !reportedDrops) {
+    emitWarning(loc) << "derivation dropped " << requestDrops.strings
+                     << " strings over max-set-size " << options.maxSetSize
+                     << " at " << requestDrops.keys << " keys, first at "
+                     << requestDrops.first << "; later drops are not reported";
+    reportedDrops = true;
+  }
+  requestDrops = Drops();
 }
 
 void ParetoDerivationEngine::printChain(raw_ostream &os, KeyId last) const {

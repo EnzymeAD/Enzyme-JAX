@@ -7,6 +7,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -96,9 +97,12 @@ void printStep(raw_ostream &os, BottomUpExpander &expander, StepRef ref);
 // - A key whose kind drops some of its params for derivation takes its
 //   twin's set (BottomUpExpander::derivationTwin), so a dft and its inverse
 //   are derived once.
-// - An eviction is a real loss of freedom: it warns each time, naming the key
-//   and where it happened, and counts toward evictions(). A truncated set is
-//   still sound and is cached.
+// - An eviction is a real loss of freedom and counts toward evictions(). The
+//   engine warns about evictions once, for the first outermost set() request
+//   that has any: the strings dropped, the keys that dropped them, and where
+//   the first drop happened. Later evictions only count, since a large tree
+//   can drop at very many frontiers. A truncated set is still sound and is
+//   cached.
 // - With maxSetSize = 1 each key keeps one string, which is the best one only
 //   when combining strings is monotone in rank.
 // - A key reached again while it is being derived, or deeper than maxDepth,
@@ -146,6 +150,9 @@ private:
   // the same index (GrammarKindEntry::derivationParams). For debug checks.
   LogicalResult checkTwinStep(StepRef ref);
   void printChain(raw_ostream &os, KeyId last) const;
+  // Warns about requestDrops at `loc` unless the engine has warned before,
+  // and clears them. Called when an outermost request ends.
+  void reportDrops(Location loc);
 
   BottomUpExpander &expander;
   ParetoOptions options;
@@ -157,6 +164,15 @@ private:
   DenseMap<KeyId, DerivationStatistics> keyStatistics;
   // The keys being derived, outermost first.
   SmallVector<KeyId> stack;
+  // The evictions of the outermost request being derived: the strings
+  // dropped, the keys that dropped any, and where the first drop happened.
+  struct Drops {
+    uint64_t strings = 0;
+    unsigned keys = 0;
+    std::string first;
+  };
+  Drops requestDrops;
+  bool reportedDrops = false;
 };
 
 // The string of one fixed derivation.
