@@ -534,10 +534,8 @@ llvm::json::Object heavyJson(const Score &score, double share,
 //    either, and counts as donated when the result is returned donated.
 // With donation, an argument the program returns updated shares its buffer
 // with that result: the buffer is held at every point, as the argument's and
-// then the result's, and the result adds nothing. No workload marks donation,
-// so each result is paired with the first unmatched argument of its type,
-// which pairs a training step's parameters and optimizer state with their
-// updates whatever else (a loss, a batch) sits between them.
+// then the result's, and the result adds nothing. Arguments are paired with
+// results as donations (ExportedRegions.h) pairs them.
 struct Memory {
   double peak = 0;
   double peakDonated = 0;
@@ -548,19 +546,6 @@ struct Memory {
   double donatedArguments = 0;
   std::optional<uint64_t> capacity;
 };
-
-// Per argument of `entry`, the result it is donated to, if any.
-SmallVector<std::optional<unsigned>> donations(func::FuncOp entry) {
-  ArrayRef<Type> arguments = entry.getArgumentTypes();
-  SmallVector<std::optional<unsigned>> donated(arguments.size());
-  for (auto [result, type] : llvm::enumerate(entry.getResultTypes()))
-    for (size_t argument = 0; argument < arguments.size(); ++argument)
-      if (!donated[argument] && arguments[argument] == type) {
-        donated[argument] = result;
-        break;
-      }
-  return donated;
-}
 
 Memory peakMemory(const Score &score, func::FuncOp entry,
                   std::optional<uint64_t> capacity) {

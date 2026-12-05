@@ -190,7 +190,9 @@ func.func @main(%x: tensor<4096xf32>, %y: tensor<4096xf32>) -> (tensor<4096xf32>
 // CHECK-NEXT:    stablehlo.exponential
 
 // The report lists each branch's own report (the report written is the
-// last split's), and sums the moved collectives over the branches.
+// last split's), and sums the moved collectives over the branches. A branch
+// donates none of its parameters, which are its case's operands: branch 0
+// counts %x, %y and its result (3 x 16 KiB) though the result has their type.
 // REPORT:      "branches": [
 // REPORT-NEXT:   {
 // REPORT-NEXT:     "barriers": 0,
@@ -198,6 +200,7 @@ func.func @main(%x: tensor<4096xf32>, %y: tensor<4096xf32>) -> (tensor<4096xf32>
 // REPORT-NEXT:     "case": 0,
 // REPORT-NEXT:     "moved_collectives": 1,
 // REPORT-NEXT:     "rounds": [
+// REPORT:            "memory_input_output": 49152,
 // REPORT:          "branch": 1,
 // REPORT-NEXT:     "case": 0,
 // REPORT-NEXT:     "moved_collectives": 0,

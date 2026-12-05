@@ -289,8 +289,8 @@ struct ScheduleExportedProgramPass
         failed(diagnoseUnschedulable(prepared)))
       return signalPassFailure();
     clock.lap("prepare");
-    FailureOr<llvm::json::Object> scheduled =
-        scheduleBody(module, prepared, *mode, *setup, devices, clock);
+    FailureOr<llvm::json::Object> scheduled = scheduleBody(
+        module, prepared, /*programEntry=*/true, *mode, *setup, devices, clock);
     if (failed(scheduled))
       return signalPassFailure();
     llvm::json::Object reportJson = std::move(*scheduled);
@@ -304,15 +304,18 @@ struct ScheduleExportedProgramPass
 private:
   // Schedules `entry`, a function of `module`, by `mode` and returns its
   // report. An entry whose body has cases is scheduled branch by branch
-  // (scheduleBranches), else as a whole (scheduleFunction).
+  // (scheduleBranches), else as a whole (scheduleFunction). `programEntry`
+  // says whether `entry` is the program's entry rather than a branch.
   FailureOr<llvm::json::Object>
-  scheduleBody(ModuleOp module, func::FuncOp entry, ScheduleMode mode,
-               const CostSetup &setup, unsigned devices, StepClock &clock) {
+  scheduleBody(ModuleOp module, func::FuncOp entry, bool programEntry,
+               ScheduleMode mode, const CostSetup &setup, unsigned devices,
+               StepClock &clock) {
     SmallVector<stablehlo::CaseOp> cases =
         llvm::to_vector(entry.getBody().front().getOps<stablehlo::CaseOp>());
     if (cases.empty())
-      return scheduleFunction(entry, mode, setup, devices, clock);
-    return scheduleBranches(module, entry, cases, mode, setup, devices, clock);
+      return scheduleFunction(entry, programEntry, mode, setup, devices, clock);
+    return scheduleBranches(module, entry, programEntry, cases, mode, setup,
+                            devices, clock);
   }
 
   // Schedules each branch of `cases`, the cases of `entry`'s body, as an
@@ -334,7 +337,7 @@ private:
   // "barriers" counts those of the branches and those written around the
   // cases; its "moved_collectives" sums the branches'.
   FailureOr<llvm::json::Object>
-  scheduleBranches(ModuleOp module, func::FuncOp entry,
+  scheduleBranches(ModuleOp module, func::FuncOp entry, bool programEntry,
                    ArrayRef<stablehlo::CaseOp> cases, ScheduleMode mode,
                    const CostSetup &setup, unsigned devices, StepClock &clock) {
     llvm::json::Array branches;
@@ -344,8 +347,9 @@ private:
       for (auto [branchIndex, branch] : llvm::enumerate(caseOp.getBranches())) {
         BranchEntry branchEntry = extractBranch(branch, module);
         clock.lap("branch_copies");
-        FailureOr<llvm::json::Object> branchReport = scheduleBody(
-            module, branchEntry.function, mode, setup, devices, clock);
+        FailureOr<llvm::json::Object> branchReport =
+            scheduleBody(module, branchEntry.function, /*programEntry=*/false,
+                         mode, setup, devices, clock);
         restoreBranch(branch, branchEntry);
         clock.lap("branch_copies");
         if (failed(branchReport))
@@ -359,7 +363,7 @@ private:
     }
     if (mode == ScheduleMode::Sync) {
       FailureOr<llvm::json::Object> around =
-          scheduleFunction(entry, mode, setup, devices, clock);
+          scheduleFunction(entry, programEntry, mode, setup, devices, clock);
       if (failed(around))
         return failure();
       barriers += *around->getInteger("barriers");
@@ -377,8 +381,10 @@ private:
   // Schedules `entry` as a whole, steps 2 to 5 of the pass's description, and
   // returns its report. Each case in `entry` is ordered as one op; only
   // scheduleBranches's schedule=sync call reaches an entry that has cases.
+  // Only the program's entry donates arguments (donations); a branch's
+  // parameters are its case's operands, which the case doesn't give up.
   FailureOr<llvm::json::Object>
-  scheduleFunction(func::FuncOp entry, ScheduleMode mode,
+  scheduleFunction(func::FuncOp entry, bool programEntry, ScheduleMode mode,
                    const CostSetup &setup, unsigned devices, StepClock &clock) {
     SmallVector<Operation *> ops = taggedOps(entry);
     llvm::json::Object reportJson{{"barriers", 0}};
@@ -400,8 +406,13 @@ private:
 
     std::vector<xla::HloInstruction *> sequence = base;
     if (mode == ScheduleMode::LatencyHiding) {
-      FailureOr<std::vector<xla::HloInstruction *>> scheduled =
-          scheduleEntry(entry, ops, setup, **hlo, base, reportJson, clock);
+      SmallVector<unsigned> donatedResults;
+      if (programEntry)
+        for (std::optional<unsigned> result : donations(entry))
+          if (result)
+            donatedResults.push_back(*result);
+      FailureOr<std::vector<xla::HloInstruction *>> scheduled = scheduleEntry(
+          entry, ops, setup, **hlo, base, donatedResults, reportJson, clock);
       if (failed(scheduled))
         return failure();
       sequence = std::move(*scheduled);
@@ -416,14 +427,23 @@ private:
 
   // Schedules `entry` from `base` under the scorer's cost model, with the
   // mesh's per-axis overlap limits and device memory capacity, and returns the
-  // entry computation's sequence. Round 0 prices compute op by op; each
-  // refinement round spreads the region prices of the previous round's order
-  // over its ops (spreadRegionPrices) and schedules again from `base`. Each
-  // round's statistics go to the report's "rounds".
+  // entry computation's sequence. `donatedResults` are the entry's results
+  // the memory limit counts once with the arguments they replace.
+  //
+  // Round 0 prices compute op by op; each refinement round spreads the region
+  // prices of the previous round's order over its ops (spreadRegionPrices)
+  // and schedules again from `base`. A round's schedule replaces the order it
+  // started with (`base` for round 0, else the previous round's) unless its
+  // peak exceeds the memory limit. The scheduler treats the limit only as a
+  // preference: greedy choices made while well under it can hold values live
+  // that later push the peak far past it. The order a round started with is
+  // within the limit, as the limit is at least `base`'s peak. Each round's
+  // statistics and outcome go to the report's "rounds".
   FailureOr<std::vector<xla::HloInstruction *>>
   scheduleEntry(func::FuncOp entry, ArrayRef<Operation *> ops,
                 const CostSetup &setup, xla::HloModule &hlo,
                 ArrayRef<xla::HloInstruction *> base,
+                ArrayRef<unsigned> donatedResults,
                 llvm::json::Object &reportJson, StepClock &clock) {
     lns::Machine machine = lns::Machine::build(setup.mesh, {});
     FailureOr<CollectiveCosts> collectives =
@@ -432,7 +452,7 @@ private:
       return failure();
     std::vector<double> perOp = perOpPrices(ops, setup);
     llvm::json::Array rounds;
-    std::vector<xla::HloInstruction *> sequence;
+    std::vector<xla::HloInstruction *> sequence(base.begin(), base.end());
     for (uint64_t round = 0; round <= uint64_t(refineRounds); ++round) {
       std::vector<double> prices = perOp;
       if (round > 0) {
@@ -446,9 +466,10 @@ private:
           instructionCosts(base, prices, *collectives));
       SchedulerRun run = runLatencyHidingScheduler(
           hlo, base, costs, axisOverlapLimits(setup.mesh), machine.capacity,
-          depthMemoryReduction);
-      sequence = std::move(run.sequence);
+          donatedResults, depthMemoryReduction);
       rounds.push_back(schedulerJson(run));
+      if (!run.exceedsMemoryLimit())
+        sequence = std::move(run.sequence);
       clock.lap(round == 0 ? "schedule" : "refine_" + std::to_string(round));
     }
     reportJson["rounds"] = std::move(rounds);
@@ -466,9 +487,9 @@ private:
                              ? llvm::json::Value((int64_t)*run.memoryLimit)
                              : llvm::json::Value(nullptr)},
         {"memory_limit_source", run.limitSource},
-        {"memory_limit_exceeded",
-         run.memoryLimit && uint64_t(run.peakAfter) > *run.memoryLimit},
-        {"memory_input_output", (int64_t)run.inputOutputBytes}};
+        {"memory_limit_exceeded", run.exceedsMemoryLimit()},
+        {"memory_input_output", (int64_t)run.inputOutputBytes},
+        {"kept", run.exceedsMemoryLimit() ? "input" : "schedule"}};
   }
 };
 

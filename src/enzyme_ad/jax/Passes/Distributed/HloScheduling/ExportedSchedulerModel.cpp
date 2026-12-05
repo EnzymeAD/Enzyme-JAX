@@ -201,26 +201,26 @@ std::vector<int64_t> axisOverlapLimits(PhysicalMeshOp mesh) {
   return limits;
 }
 
-uint64_t entryInputOutputBytes(
-    const xla::HloModule &module,
-    const xla::HloCostAnalysis::ShapeSizeFunction &shapeSize) {
-  uint64_t bytes = 0;
-  auto add = [&](const xla::Shape &shape) {
+uint64_t
+entryInputOutputBytes(const xla::HloModule &module,
+                      const xla::HloCostAnalysis::ShapeSizeFunction &shapeSize,
+                      ArrayRef<unsigned> donatedResults) {
+  auto bytesOf = [&](const xla::Shape &shape) {
+    uint64_t bytes = 0;
     xla::ShapeUtil::ForEachSubshape(
         shape, [&](const xla::Shape &subshape, const xla::ShapeIndex &) {
           bytes += shapeSize(subshape);
         });
+    return bytes;
   };
+  const xla::Shape &result = module.result_shape();
+  uint64_t bytes = bytesOf(result);
   for (const xla::HloInstruction *parameter :
        module.entry_computation()->parameter_instructions())
-    add(parameter->shape());
-  add(module.result_shape());
-  module.input_output_alias_config().ForEachAlias(
-      [&](const xla::ShapeIndex &output,
-          const xla::HloInputOutputAliasConfig::Alias &) {
-        bytes -= shapeSize(
-            xla::ShapeUtil::GetSubshape(module.result_shape(), output));
-      });
+    bytes += bytesOf(parameter->shape());
+  // The exporter returns a single result untupled.
+  for (unsigned index : donatedResults)
+    bytes -= bytesOf(result.IsTuple() ? result.tuple_shapes(index) : result);
   return bytes;
 }
 
@@ -228,7 +228,7 @@ SchedulerRun runLatencyHidingScheduler(
     xla::HloModule &module, ArrayRef<xla::HloInstruction *> base,
     std::shared_ptr<const InstructionCosts> costs,
     std::vector<int64_t> axisLimits, std::optional<uint64_t> capacity,
-    bool depthBasedMemoryReduction) {
+    ArrayRef<unsigned> donatedResults, bool depthBasedMemoryReduction) {
   setSchedule(module, base);
   // XLA:GPU's aggressive scheduling policies, all else at XLA's defaults but
   // the depth-based memory pressure reduction, for every program.
@@ -255,8 +255,8 @@ SchedulerRun runLatencyHidingScheduler(
           context);
   run.timeBefore = before.total_cycles;
   run.peakBefore = before.memory_pressure_peak;
-  run.inputOutputBytes =
-      entryInputOutputBytes(module, context->GetShapeSizeBytes());
+  run.inputOutputBytes = entryInputOutputBytes(
+      module, context->GetShapeSizeBytes(), donatedResults);
   run.limitSource = "none";
   if (capacity) {
     // The scheduler's peak leaves out the entry's parameters, so the limit

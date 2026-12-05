@@ -124,12 +124,16 @@ private:
 // Per physical axis of `mesh`, how many collectives may be in flight on it.
 std::vector<int64_t> axisOverlapLimits(PhysicalMeshOp mesh);
 
-// The bytes of `module`'s entry parameters and result, an aliased result
-// counted once, as XLA:GPU's GetSchedulerMemoryLimit counts them: they are
-// live throughout, and the scheduler's memory peak leaves the parameters out.
+// The bytes of `module`'s entry parameters and result, as XLA:GPU's
+// GetSchedulerMemoryLimit counts them: they are live throughout, and the
+// scheduler's memory peak leaves the parameters out. Each result in
+// `donatedResults` (indices into the entry's results) shares a buffer with the
+// parameter it replaces and is counted once. The module's own input/output
+// aliases are ignored; the caller supplies the donations (see `donations`).
 uint64_t
 entryInputOutputBytes(const xla::HloModule &module,
-                      const xla::HloCostAnalysis::ShapeSizeFunction &shapeSize);
+                      const xla::HloCostAnalysis::ShapeSizeFunction &shapeSize,
+                      llvm::ArrayRef<unsigned> donatedResults);
 
 // What one run of the scheduler did to the entry computation.
 struct SchedulerRun {
@@ -140,29 +144,33 @@ struct SchedulerRun {
   double timeAfter = 0;
   int64_t peakBefore = 0;
   int64_t peakAfter = 0;
-  // entryInputOutputBytes of the module.
+  // entryInputOutputBytes of the module and its donated results.
   uint64_t inputOutputBytes = 0;
   // The memory limit used, and why: "capacity" (the capacity less
   // inputOutputBytes), "as-given peak" (the base sequence's peak, when above
   // that) or "none" (no capacity).
   std::optional<uint64_t> memoryLimit;
   std::string limitSource;
+
+  bool exceedsMemoryLimit() const {
+    return memoryLimit && uint64_t(peakAfter) > *memoryLimit;
+  }
 };
 
 // Schedules `module`'s entry computation from `base` with the latency-hiding
 // scheduler under `costs` and the per-axis `axisLimits`. When `capacity` is
 // given, the memory limit is it less the entry's parameters and result
-// (entryInputOutputBytes), raised to the base sequence's own peak. With
-// `depthBasedMemoryReduction`, the scheduler, once over the limit, takes an
-// op that adds no memory, else the deepest op, which tends to unlock the ops
-// that free memory, rather than the op that adds the least
+// (entryInputOutputBytes of `donatedResults`), raised to the base sequence's
+// own peak. With `depthBasedMemoryReduction`, the scheduler, once over the
+// limit, takes an op that adds no memory, else the deepest op, which tends to
+// unlock the ops that free memory, rather than the op that adds the least
 // (SchedulerConfig::depth_based_memory_pressure_reduction). It may still end
 // above the limit. XLA failing is an internal error.
 SchedulerRun runLatencyHidingScheduler(
     xla::HloModule &module, llvm::ArrayRef<xla::HloInstruction *> base,
     std::shared_ptr<const InstructionCosts> costs,
     std::vector<int64_t> axisLimits, std::optional<uint64_t> capacity,
-    bool depthBasedMemoryReduction);
+    llvm::ArrayRef<unsigned> donatedResults, bool depthBasedMemoryReduction);
 
 } // namespace mlir::enzyme::distributed
 

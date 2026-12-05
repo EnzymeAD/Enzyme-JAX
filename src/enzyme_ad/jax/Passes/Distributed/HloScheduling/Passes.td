@@ -61,8 +61,8 @@ def ScheduleExportedProgramPass
         scorer's cost model:
           - compute op costs:
               - round 0: each op's per-op roofline price;
-              - each of the refine-rounds rounds after it: the previous
-                round's order is cut into the scorer's regions, which are
+              - each of the refine-rounds rounds after it: the order the
+                previous round kept is cut into the scorer's regions, which are
                 priced on the mesh's cost backend as the scorer does, and
                 each region's price is spread over its ops in proportion to
                 their per-op prices. The entry is then scheduled again from
@@ -73,23 +73,29 @@ def ScheduleExportedProgramPass
             move bytes on it, with as many in flight as the timeline allows
             on it (axis_collectives_in_flight, else the timeline's default);
           - the memory limit is the mesh's device_memory_capacity less the
-            entry's parameters and results (an aliased result once), as
-            XLA:GPU sets it, raised to the program's own peak in its given
-            order when that is higher; no limit without a capacity. The
-            schedule may still exceed the limit, which the report shows.
-            With depth-memory-reduction (off by default), once over the
-            limit the scheduler takes an op that adds no memory, else the
-            deepest op, rather than the op that adds the least (XLA's
-            depth_based_memory_pressure_reduction).
+            entry's parameters and results, as XLA:GPU sets it, raised to
+            the program's own peak in its given order when that is higher;
+            no limit without a capacity. A result counts once with the
+            argument donated to it, paired as the scorer pairs them (each
+            result with the first unmatched argument of its type); a
+            branch's parameters donate nothing. The scheduler may still
+            exceed the limit. With depth-memory-reduction (off by default),
+            once over the limit the scheduler takes an op that adds no
+            memory, else the deepest op, rather than the op that adds the
+            least (XLA's depth_based_memory_pressure_reduction);
+          - a round keeps the order it started from (the program's own for
+            round 0, else the previous round's) when its schedule's peak
+            exceeds the memory limit.
       - identity: no scheduling. The output is the prepared input, op for op.
       - sync: each done right after its start, so every collective is waited
         for where it is issued.
 
     report=<path> writes a JSON report: per round, the scheduler's own
     estimates of the entry's time and memory peak before and after, the
-    entry's parameter and result bytes, the memory limit, its source and
-    whether the schedule's peak exceeds it; then the collectives whose issue
-    point moved, the barriers written, and the seconds each step took.
+    entry's parameter and result bytes, the memory limit, its source,
+    whether the schedule's peak exceeds it, and which order the round kept
+    (the schedule or the order it started from); then the collectives whose
+    issue point moved, the barriers written, and the seconds each step took.
   }];
   let dependentDialects = [
     "enzyme::distributed::DistributedDialect", "mlir::func::FuncDialect",

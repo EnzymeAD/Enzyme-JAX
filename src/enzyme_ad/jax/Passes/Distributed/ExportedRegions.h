@@ -222,6 +222,14 @@ LogicalResult diagnoseUnpriceable(func::FuncOp entry,
 // error and fails when it is missing.
 FailureOr<func::FuncOp> findScoringEntry(ModuleOp module, StringRef name);
 
+// Per argument of `entry`, the result it is donated to, if any. A donated
+// argument shares its buffer with the result that replaces it, so memory
+// counts the two once. No workload marks donation, so each result is paired
+// with the first unmatched argument of its type, which pairs a training
+// step's parameters and optimizer state with their updates whatever else (a
+// loss, a batch) sits between them.
+SmallVector<std::optional<unsigned>> donations(func::FuncOp entry);
+
 } // namespace mlir::enzyme::distributed
 
 #endif // ENZYME_AD_JAX_PASSES_DISTRIBUTED_EXPORTEDREGIONS_H

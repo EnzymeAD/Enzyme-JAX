@@ -490,4 +490,16 @@ FailureOr<func::FuncOp> findScoringEntry(ModuleOp module, StringRef name) {
          << "the module has neither @" << kPerDeviceEntryName << " nor @main";
 }
 
+SmallVector<std::optional<unsigned>> donations(func::FuncOp entry) {
+  ArrayRef<Type> arguments = entry.getArgumentTypes();
+  SmallVector<std::optional<unsigned>> donated(arguments.size());
+  for (auto [result, type] : llvm::enumerate(entry.getResultTypes()))
+    for (size_t argument = 0; argument < arguments.size(); ++argument)
+      if (!donated[argument] && arguments[argument] == type) {
+        donated[argument] = result;
+        break;
+      }
+  return donated;
+}
+
 } // namespace mlir::enzyme::distributed

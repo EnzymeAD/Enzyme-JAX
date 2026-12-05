@@ -11,18 +11,20 @@
 // The report of schedule=latency-hiding, and the memory limit the scheduler
 // runs under, on one program whose all-reduce the scheduler issues earlier.
 
-// The scheduler issues the all-reduce ahead of the exponential, and the report
-// counts it as moved.
+// The scheduler issues the all-reduce ahead of the exponential, the round
+// keeps the schedule, and the report counts the all-reduce as moved.
 // ORDER:      stablehlo.negate
 // ORDER-NEXT: "stablehlo.all_reduce"
 // ORDER:      stablehlo.exponential
 // FITS: "moved_collectives": {{[1-9]}}
+// FITS: "kept": "schedule",
 
 // A program within the device's capacity is scheduled against the capacity
-// less the entry's parameters and result (3 x 16 KiB), which the scheduler's
-// memory peak leaves out.
-// FITS: "memory_input_output": 49152,
-// FITS: "memory_limit": 1073692672,
+// less the entry's parameters and result, which the scheduler's memory peak
+// leaves out. The result counts once with %x, the first parameter of its
+// type, as donated to it (2 x 16 KiB).
+// FITS: "memory_input_output": 32768,
+// FITS: "memory_limit": 1073709056,
 // FITS: "memory_limit_exceeded": false,
 // FITS: "memory_limit_source": "capacity"
 
