@@ -244,7 +244,7 @@ unsigned biasedPick(std::mt19937 &rng, unsigned count, double power) {
 
 Draft takeOut(const Plan &plan, llvm::ArrayRef<unsigned> binding,
               llvm::ArrayRef<ShardedDigit> digits) {
-  assert(binding.size() == plan.groups.size() &&
+  assert((binding.empty() || binding.size() == plan.groups.size()) &&
          "the binding has a mesh digit per group");
   llvm::SmallVector<unsigned> removedPerGroup(plan.groups.size(), 0);
   for (const ShardedDigit &digit : digits)

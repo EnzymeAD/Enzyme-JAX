@@ -107,7 +107,8 @@ struct Draft {
 
 // `plan` without `digits` (drop), bound by `binding`: the draft every destroy
 // builds. Its hints are the binding's mesh digits of the groups that keep a
-// member, in order. It counts `digits` as removed and their axes as taken.
+// member, in order; an empty binding, for a plan never bound, gives none. It
+// counts `digits` as removed and their axes as taken.
 Draft takeOut(const Plan &plan, llvm::ArrayRef<unsigned> binding,
               llvm::ArrayRef<ShardedDigit> digits);
 

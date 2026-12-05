@@ -602,6 +602,7 @@ struct DistributedSearchStrategiesPass
     options.scheduleWinner = scheduleWinner;
     options.settings.memoryEntry = *lns::parseMemoryEntry(memoryEntry);
     options.settings.entryDraws = entryDraws;
+    options.settings.entryKicks = entryKicks;
     options.settings.memoryMargin = memoryMargin;
     options.settings.memoryRepair = *lns::parseMemoryRepair(memoryRepair);
     options.settings.pressureBandShare = pressureBandShare;
@@ -701,7 +702,9 @@ struct DistributedSearchStrategiesPass
             << counters.memory.rolledOutAfterScreening << ", entry plans "
             << counters.memory.entryPlans << ", entry unfit "
             << counters.memory.entryUnfit << ", entry draws "
-            << counters.memory.entryDraws << ", entry relief steps "
+            << counters.memory.entryDraws << ", entry kicks "
+            << counters.memory.entryKicks << ", entry walked fit "
+            << counters.memory.entryWalkedFit << ", entry relief steps "
             << counters.memory.entryRelief.steps << ", entry evictions "
             << counters.memory.entryRelief.evictions << ", pressure repairs "
             << counters.memory.pressureRepairs << ", pressure relief steps "

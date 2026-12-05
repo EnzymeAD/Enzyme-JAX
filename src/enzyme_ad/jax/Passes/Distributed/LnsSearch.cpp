@@ -726,6 +726,9 @@ LogicalResult writeLnsMainInfo(
         {"entry_plans", static_cast<int64_t>(counters.memory.entryPlans)},
         {"entry_unfit", static_cast<int64_t>(counters.memory.entryUnfit)},
         {"entry_draws", static_cast<int64_t>(counters.memory.entryDraws)},
+        {"entry_kicks", static_cast<int64_t>(counters.memory.entryKicks)},
+        {"entry_walked_fit",
+         static_cast<int64_t>(counters.memory.entryWalkedFit)},
         {"entry_relief_steps",
          static_cast<int64_t>(counters.memory.entryRelief.steps)},
         {"entry_evictions",
@@ -2061,7 +2064,10 @@ FailureOr<Plan> SearchCore::entryPlan() {
   const MemoryAccount &account = *evaluator.getMemoryAccount();
   uint64_t capacity = *evaluator.getMachine().capacity;
   unsigned draws = entryMissed ? 1 : settings.entryDraws;
-  std::optional<std::pair<uint64_t, Plan>> least;
+  // Without kicks the kept draw is the one of least violation, as relief
+  // ranks plans; with them, the walk ranks by overflow as the search does.
+  bool walks = settings.entryKicks > 0;
+  std::optional<std::pair<std::pair<uint64_t, uint64_t>, Plan>> least;
   for (unsigned draw = 0; draw < draws; ++draw) {
     ++counters.memory.entryDraws;
     FailureOr<Relief> relief = relieveDraft(
@@ -2069,18 +2075,77 @@ FailureOr<Plan> SearchCore::entryPlan() {
     if (failed(relief))
       return failure();
     Plan &plan = relief->draft.plan;
-    uint64_t violation = memoryViolation(account.held(plan), capacity);
+    llvm::SmallVector<double> held = account.held(plan);
+    uint64_t violation = memoryViolation(held, capacity);
     if (violation == 0) {
       ++counters.memory.entryPlans;
       entryMissed = false;
+      kickHalvings = 0;
       return std::move(plan);
     }
-    if (!least || violation < least->first)
-      least.emplace(violation, std::move(plan));
+    std::pair<uint64_t, uint64_t> rank{
+        walks ? memoryOverflow(held, capacity) : 0, violation};
+    if (!least || rank < least->first)
+      least.emplace(rank, std::move(plan));
+  }
+  if (!walks) {
+    ++counters.memory.entryUnfit;
+    entryMissed = true;
+    return std::move(least->second);
+  }
+  unsigned kicks = std::max(1u, settings.entryKicks >> kickHalvings);
+  FailureOr<Plan> walked = walkEntry(std::move(least->second), kicks);
+  if (failed(walked))
+    return failure();
+  if (memoryOverflow(account.held(*walked), capacity) == 0) {
+    ++counters.memory.entryPlans;
+    ++counters.memory.entryWalkedFit;
+    entryMissed = false;
+    kickHalvings = 0;
+    return walked;
   }
   ++counters.memory.entryUnfit;
   entryMissed = true;
-  return std::move(least->second);
+  if ((settings.entryKicks >> kickHalvings) > 1)
+    ++kickHalvings;
+  return walked;
+}
+
+FailureOr<Plan> SearchCore::walkEntry(Plan plan, unsigned kicks) {
+  const MemoryAccount &account = *evaluator.getMemoryAccount();
+  uint64_t capacity = *evaluator.getMachine().capacity;
+  uint64_t overflow = memoryOverflow(account.held(plan), capacity);
+  for (unsigned kick = 0; kick < kicks && overflow > 0; ++kick) {
+    ++counters.memory.entryKicks;
+    FailureOr<PressureRepair> repaired = lns::pressureRepair(
+        account, evaluator.getProgram(), walkDestroy(plan), reliefTarget(),
+        [&](const Draft &draft, llvm::ArrayRef<MemoryPlacement> tied) {
+          return tiedGains(draft, tied);
+        },
+        [](const Draft &relieved) -> FailureOr<Plan> { return relieved.plan; });
+    if (failed(repaired))
+      return failure();
+    countRelief(repaired->barred, counters.memory.entryRelief);
+    if (repaired->again)
+      countRelief(*repaired->again, counters.memory.entryRelief);
+    Plan &child =
+        repaired->again ? repaired->again->draft.plan : repaired->filled;
+    uint64_t childOverflow = memoryOverflow(account.held(child), capacity);
+    if (childOverflow <= overflow) {
+      plan = std::move(child);
+      overflow = childOverflow;
+    }
+  }
+  return plan;
+}
+
+Draft SearchCore::walkDestroy(const Plan &plan) {
+  if (unitUniform(rng) < settings.entryGroupShare)
+    return colorGroupDestroy(plan, /*binding=*/{}, rng);
+  unsigned sharded = shardedDigits(plan).size();
+  unsigned largest = std::max(
+      1u, unsigned(std::floor(settings.destroyFraction * double(sharded))));
+  return randomDestroy(plan, /*binding=*/{}, uniform(1, largest), rng);
 }
 
 FailureOr<Draft> SearchCore::drawDestroy(const Scored &current) {

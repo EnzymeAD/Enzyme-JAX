@@ -232,6 +232,13 @@ struct Settings {
   // The most random plans an entry plan draws while entry plans fit.
   // Positive. Untuned.
   unsigned entryDraws = 4;
+  // The most barred repairs that walk an entry plan whose draws all miss the
+  // capacity down on the memory account (SearchCore::walkEntry); 0 walks
+  // none. Untuned.
+  unsigned entryKicks = 8;
+  // The chance a walk's kick destroys one whole group (colorGroupDestroy)
+  // rather than a random sample of digits. In [0, 1]. Untuned.
+  double entryGroupShare = 0.75;
   // Relief aims at (1 - memoryMargin) of the capacity, a margin under it. In
   // [0, 1). Untuned.
   double memoryMargin = 0.02;
@@ -318,9 +325,10 @@ struct Counters {
   // plans screened, the times a screened plan was met again and screened
   // again, and the screened plans met again that passed and were rolled out.
   // Under MemoryEntry::Fit: the entry plans that fit and those that didn't,
-  // their draws, their relief, and the start plan's draws (0 for nothing
-  // sharded). Under a capacity: the start plan's violation, 0 when it fits,
-  // and the moves made from a feasible current plan over the capacity. Under
+  // their draws, the walk's kicks and the entry plans it brought to fit, their
+  // relief, and the start plan's draws (0 for nothing sharded). Under a
+  // capacity: the start plan's violation, 0 when it fits, and the moves made
+  // from a feasible current plan over the capacity. Under
   // MemoryRepair::Pressure: the pressure repairs, their relief steps and the
   // digits those evicted, their children whose account fits the capacity, the
   // children that overflow less than their parent and those that are their
@@ -338,6 +346,8 @@ struct Counters {
     unsigned entryPlans = 0;
     unsigned entryUnfit = 0;
     unsigned entryDraws = 0;
+    unsigned entryKicks = 0;
+    unsigned entryWalkedFit = 0;
     ReliefCounts entryRelief;
     unsigned startDraws = 0;
     std::optional<uint64_t> startViolation;
@@ -1202,12 +1212,29 @@ private:
   // Whether start and restart plans are entry plans.
   bool entersByFit() const;
   // Random plans, each relieved toward the target (relieveDraft): the first
-  // that fits the capacity, whether or not it reaches the target, else the
-  // draw of least violation against the capacity (the first of equals). It
-  // draws up to settings.entryDraws plans, but only one once an earlier entry
-  // plan has had no draw fit, until a draw fits again. Its CPU goes to
-  // cpu.memory. Fails, with an error emitted, where relieveDraft does.
+  // that fits the capacity, whether or not it reaches the target. Otherwise,
+  // with entryKicks at 0, the draw of least violation against the capacity
+  // (the first of equals); else the draw of least overflow, then violation,
+  // walked down by walkEntry. It draws up to settings.entryDraws plans, but
+  // only one once an earlier entry plan has missed the capacity, until one
+  // fits again; while they miss, each walk takes half the kicks of the last,
+  // down to one. Its CPU goes to cpu.memory. Fails, with an error emitted,
+  // where relieveDraft does.
   FailureOr<Plan> entryPlan();
+  // Up to `kicks` barred repairs of `plan` on the memory account alone, until
+  // it fits. Each destroys part of the plan (walkDestroy), repairs it by
+  // lns::pressureRepair toward the target with no fill, and replaces the plan
+  // with the result when it overflows no more. Accepting equal overflow, as the
+  // search does for a child that is not worse, lets the walk cross plateaus.
+  // No plan is rolled out and no time is estimated beyond relief's tie-breaks,
+  // since while plans overflow the search ranks them by overflow alone. Fails
+  // where relief does.
+  FailureOr<Plan> walkEntry(Plan plan, unsigned kicks);
+  // A walk's destroy of the never-bound `plan`: with chance entryGroupShare
+  // one whole group, else a random sample of 1 to destroyFraction of its
+  // sharded digits. Emptying a group and barring its axes makes relief fill
+  // that mesh digit from other axes, an exchange of several digits at once.
+  Draft walkDestroy(const Plan &plan);
   // The gains that break relief's ties (TiedGains): placementGains of each
   // tied placement. Fails, with an error emitted, where a tie's estimate meets
   // a check difference or a pricing fault.
@@ -1278,8 +1305,10 @@ private:
   // The stand-ins of the screened plans not rolled out since; a std::map, so
   // that a stand-in returned by screen stays where it is.
   std::map<PlanId, Scored> screenedPlans;
-  // Whether the last entry plan's draws all missed the capacity.
+  // Whether the last entry plan missed the capacity, and how often the walk's
+  // kicks have been halved since an entry plan last fit.
   bool entryMissed = false;
+  unsigned kickHalvings = 0;
   // Under a capacity, the least account overflow of the feasible plans the
   // episode under way has made current (none before the first), and the move
   // at which it last fell (none before the first fall).
@@ -1420,7 +1449,8 @@ struct LnsOptions {
 // overflow (`answer_overflow`), the `screen` setting and what it did
 // (`screened`, `screened_again`, `rolled_out_after_screening`), the `entry`
 // setting and what it did (`entry_plans`, `entry_unfit`, `entry_draws`,
-// `entry_relief_steps`, `entry_evictions`, `start_draws`, `start_violation`),
+// `entry_kicks`, `entry_walked_fit`, `entry_relief_steps`, `entry_evictions`,
+// `start_draws`, `start_violation`),
 // the moves from a feasible current plan over the capacity (`moves_over`), the
 // `repair` setting and what it did (`pressure_repairs`,
 // `pressure_relief_steps`, `pressure_evictions`, `pressure_fit`,
