@@ -309,11 +309,11 @@ def ClusterDistributedKernelsPass
            "Print ShardyLogicalAxisAnalysis axis symbols for each operation in main">,
     Option<"kernelOrder", "kernel-order", "std::string", "\"waves\"",
            "How the kernels are ordered once formed: 'waves' (MLIR's "
-           "topological sort of the block with the kernels appended, which "
-           "tends to group them by communication depth) or 'source' (each "
-           "kernel at its first member's position, then the block ordered by "
-           "the section list schedule, keeping that order where dependencies "
-           "allow). Default: waves">,
+           "topological sort of each call segment with its kernels "
+           "appended, which tends to group them by communication depth) or "
+           "'source' (each kernel at its first member's position, then the "
+           "block ordered by the section list schedule, keeping that order "
+           "where dependencies allow). Default: waves">,
   ];
   let dependentDialects = [
     "enzyme::axis::AxisDialect", "sdy::SdyDialect",
@@ -325,18 +325,22 @@ def ClusterDistributedKernelsPass
     ordering constraints. This pass assumes conversion to distributed.function
     and distributed collective materialization have already run.
 
+    The calls of a body split it into call segments, and a kernel never
+    takes ops of two segments, so it runs between the calls around its
+    members.
+
     An operator whose chosen string differs from its base string (see
     derive-operators) is clustered alone, and its kernel carries the unit
     attribute `distributed.derivation_unit`. The attribute is the only trace
     of the derivation that outlives distributed-drop-sharding-choice.
 
     `kernel-order` chooses the order of the kernels in each function body.
-    Under `waves` the kernels are created at the end of the block and MLIR's
-    topological sort orders it. Under `source` each kernel and its input
-    casts are created at its first member's position, and the list schedule
-    of SectionSchedule.h orders the body's kernels and calls by that
-    position where dependencies allow, each other op placed as early as its
-    operands allow. Any other value is an error.
+    Under `waves` each kernel is created at the end of its call segment and
+    MLIR's topological sort orders each segment, the calls staying in place.
+    Under `source` each kernel and its input casts are created at its first
+    member's position, and the list schedule of SectionSchedule.h orders the
+    body's kernels and calls by that position where dependencies allow, each
+    other op placed as early as its operands allow. Any other value is an error.
   }];
 }
 

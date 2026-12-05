@@ -37,8 +37,9 @@ namespace {
 
 // Where the kernels end up once formed (the kernel-order option).
 enum class KernelOrder {
-  // MLIR's topological sort of the block with the kernels appended at its
-  // end. Its repeated sweeps tend to group the kernels by communication
+  // MLIR's topological sort of each call segment (see
+  // clusterOpsIntoKernels), with each kernel appended at the end of its
+  // segment. Its repeated sweeps tend to group the kernels by communication
   // depth.
   Waves,
   // Each kernel created at its first member's position, then the block
@@ -458,8 +459,11 @@ struct ClusterDistributedKernelsPass
     // Clustering model:
     // - Only clusterable compute ops participate. Communication/control/meta
     //   ops stay outside kernels and act as boundaries.
-    // - Candidate ops are first bucketed by partitioning-axis basis
-    //   (flattened, sorted unique AxisSymbol set).
+    // - The calls split the block into call segments, numbered by the calls
+    //   before them. Ops of different segments never share a kernel, even
+    //   with no dataflow between them.
+    // - Candidate ops are first bucketed by call segment and
+    //   partitioning-axis basis (flattened, sorted unique AxisSymbol set).
     // - Two kinds of op get a bucket of their own:
     //   - an operator derived under derive-operators (its chosen string is
     //     not its base string), which becomes a singleton kernel marked with
@@ -484,6 +488,22 @@ struct ClusterDistributedKernelsPass
     // color and the block is reordered as kernelOrderKind says.
     using PartitioningAxes =
         ShardyLogicalAxisAnalysis::SymbolsPerPartitioningAxis;
+
+    // The call segment of each op. A program that calls one function per
+    // layer slices each layer's weights from a stack just before its call.
+    // The slices of one stack read one operand on the same axes, so without
+    // the segment they would share a bucket, and with no dataflow between
+    // them nothing would stop them from forming one kernel. That kernel would
+    // have to run before the first call, holding every layer's slices (and
+    // the collectives resharding them) through the whole program. Keeping
+    // kernels within a segment keeps each layer's work next to its call.
+    llvm::SmallVector<Operation *> calls;
+    llvm::DenseMap<Operation *, unsigned> callSegmentOf;
+    for (Operation &op : *mainBlock) {
+      callSegmentOf[&op] = calls.size();
+      if (isa<DistributedCallOp>(op))
+        calls.push_back(&op);
+    }
 
     // The derived operators, each of which becomes a unit kernel.
     llvm::SmallPtrSet<Operation *, 4> derivedUnits;
@@ -542,7 +562,8 @@ struct ClusterDistributedKernelsPass
     // bucket `key`, so that they share its kernel, which then still is a term
     // kernel (isTermKernel): it lowers as one unit, with the glue that can
     // fold into the term's runs emitted inside them. Glue joins when it has
-    // the term's basis and lies on a chain that only the term's kernel reads:
+    // the term's basis and call segment and lies on a chain that only the
+    // term's kernel reads:
     // - on the producer side, glue whose one use is the term or joined glue;
     // - on the consumer side, glue whose operand is the term's or joined
     //   glue's result.
@@ -555,6 +576,7 @@ struct ClusterDistributedKernelsPass
           canonicalBasisKey(axisAnalysis.getPartitioningAxes(term));
       auto joins = [&](Operation *glue) {
         return glue && glue->getBlock() == mainBlock &&
+               callSegmentOf.at(glue) == callSegmentOf.at(term) &&
                isa<stablehlo::ReshapeOp, stablehlo::TransposeOp>(glue) &&
                !termBucketKeys.contains(glue) &&
                !axisAnalysis.choosesDerivedString(glue) &&
@@ -684,10 +706,13 @@ struct ClusterDistributedKernelsPass
       } else if (auto termKey = termBucketKeys.find(op);
                  termKey != termBucketKeys.end()) {
         key = termKey->second;
-      } else if (createsPartialResults(op)) {
-        key = "partial:" + canonicalBasisKey(axes);
       } else {
-        key = canonicalBasisKey(axes);
+        // Ops share a bucket only within one call segment, so the segment
+        // is part of the key.
+        key = "segment" + std::to_string(callSegmentOf.at(op)) + ":";
+        if (createsPartialResults(op))
+          key += "partial:";
+        key += canonicalBasisKey(axes);
       }
 
       auto it = keyToBucket.find(key);
@@ -864,11 +889,17 @@ struct ClusterDistributedKernelsPass
       inputShardings.reserve(kernelInputs.size());
 
       // The terminator anchors locations and diagnostics under either order;
-      // only the insertion point depends on kernelOrderKind.
+      // only the insertion point depends on kernelOrderKind. Under Waves the
+      // kernel goes at the end of its call segment, before the call that
+      // ends it.
       Operation *insertBefore = mainBlock->getTerminator();
-      builder.setInsertionPoint(kernelOrderKind == KernelOrder::Source
-                                    ? orderedMembers.front()
-                                    : insertBefore);
+      if (kernelOrderKind == KernelOrder::Source) {
+        builder.setInsertionPoint(orderedMembers.front());
+      } else {
+        unsigned segment = callSegmentOf.at(orderedMembers.front());
+        builder.setInsertionPoint(segment < calls.size() ? calls[segment]
+                                                         : insertBefore);
+      }
 
       for (Value input : kernelInputs) {
         kernelBlockArgTypes.push_back(input.getType());
@@ -1171,13 +1202,26 @@ struct ClusterDistributedKernelsPass
             listSchedule(*graph, SectionPriority::Position));
       return success();
     }
-    if (!mlir::sortTopologically(mainBlock)) {
-      mainBlock->getParentOp()->emitError()
-          << "failed to reorder block operations topologically";
-      return failure();
+    // Under Waves each call segment is sorted on its own, with the calls
+    // fixed in place: sorting the whole block would place every kernel that
+    // is ready in its first sweep, such as each layer's weight slices, before
+    // the first call. A kernel and its input casts sit in its members'
+    // segment and a cast of its result sits before the result's reader, so
+    // every op still reads only values of its own segment or earlier ones.
+    auto sortSegment = [&](Block::iterator begin,
+                           Block::iterator end) -> LogicalResult {
+      if (mlir::sortTopologically(mainBlock, llvm::make_range(begin, end)))
+        return success();
+      return mainBlock->getParentOp()->emitError()
+             << "failed to reorder block operations topologically";
+    };
+    Block::iterator segmentBegin = mainBlock->begin();
+    for (Operation *call : calls) {
+      if (failed(sortSegment(segmentBegin, call->getIterator())))
+        return failure();
+      segmentBegin = std::next(call->getIterator());
     }
-
-    return success();
+    return sortSegment(segmentBegin, mainBlock->getTerminator()->getIterator());
   }
 
   void runOnOperation() override {
