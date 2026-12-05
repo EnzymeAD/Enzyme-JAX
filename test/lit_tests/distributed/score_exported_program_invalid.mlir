@@ -1,6 +1,7 @@
 // RUN: enzymexlamlir-opt --split-input-file --verify-diagnostics --distributed-score-exported-program %s -o /dev/null
 // RUN: not enzymexlamlir-opt --split-input-file --distributed-score-exported-program=reference-only %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REFERENCE
 // RUN: not enzymexlamlir-opt --split-input-file --distributed-score-exported-program=entry=missing %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=ENTRY
+// RUN: not enzymexlamlir-opt --split-input-file --distributed-score-exported-program="report=%t.json graph=%t.graph.json" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=GRAPH
 
 // What exported-program scoring can't price is an error at the op.
 
@@ -30,13 +31,15 @@ func.func @main(%x: tensor<4xf32>, %n: tensor<i64>) -> tensor<4xf32> {
 
 // -----
 
-// A case indexed by the partition id runs a different branch per device.
+// A case whose index depends on partition_id and on data has no branch known
+// per device.
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
 
-func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+func.func @main(%x: tensor<4xf32>, %offset: tensor<i32>) -> tensor<4xf32> {
   %p = stablehlo.partition_id : tensor<ui32>
-  %i = stablehlo.convert %p : (tensor<ui32>) -> tensor<i32>
-  // expected-error @below {{exported-program scoring can't price stablehlo.case on partition_id: each device class takes its own branch}}
+  %d = stablehlo.convert %p : (tensor<ui32>) -> tensor<i32>
+  %i = stablehlo.add %d, %offset : tensor<i32>
+  // expected-error @below {{exported-program scoring can't price stablehlo.case on partition_id: its index can't be evaluated per device from partition_id and constants}}
   %r = "stablehlo.case"(%i) ({
     %a = stablehlo.negate %x : tensor<4xf32>
     stablehlo.return %a : tensor<4xf32>
@@ -175,5 +178,24 @@ func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
     %s = stablehlo.add %l, %m : tensor<f32>
     stablehlo.return %s : tensor<f32>
   }) : (tensor<4xf32>) -> tensor<4xf32>
+  return %r : tensor<4xf32>
+}
+
+// -----
+
+// The graph and modules describe one program, so a program of several device
+// classes has none.
+// GRAPH: error: graph and modules need a program of one device class, not 2
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+
+func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+  %p = stablehlo.partition_id : tensor<ui32>
+  %i = stablehlo.convert %p : (tensor<ui32>) -> tensor<i32>
+  %r = "stablehlo.case"(%i) ({
+    %a = stablehlo.negate %x : tensor<4xf32>
+    stablehlo.return %a : tensor<4xf32>
+  }, {
+    stablehlo.return %x : tensor<4xf32>
+  }) : (tensor<i32>) -> tensor<4xf32>
   return %r : tensor<4xf32>
 }

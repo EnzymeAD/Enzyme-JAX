@@ -206,8 +206,12 @@ LogicalResult prepareForScoring(ModuleOp copy, func::FuncOp entry);
 
 // Emits an error at each op of `entry`, a prepared entry, that scoring can't
 // price (loops, branches, calls left after inlining, non-static shapes), and
-// fails if there is one. Collective kinds are left to the decoder.
-LogicalResult diagnoseUnpriceable(func::FuncOp entry);
+// fails if there is one. Collective kinds are left to the decoder. With
+// `devices`, a stablehlo.case on partition_id that takes a known branch on each
+// of that many devices is priced per device class (ExportedDeviceClasses.h);
+// without it, every branch is an error.
+LogicalResult diagnoseUnpriceable(func::FuncOp entry,
+                                  std::optional<unsigned> devices);
 
 // The function of `module` that scoring reads: `name` when given, else
 // @main_per_device when the module has one (our export), else @main. Emits an

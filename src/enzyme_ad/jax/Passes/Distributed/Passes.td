@@ -1367,9 +1367,20 @@ def ScoreExportedProgramPass
       1. Every func.call into the entry is inlined.
       2. CSE, then canonicalization with region simplification off.
       3. What it can't price is diagnosed as an error: stablehlo.while,
-         stablehlo.case and stablehlo.if (whether the index depends on
-         partition_id or on data), a call left after inlining, a collective
-         kind without a normal form, and non-static shapes.
+         stablehlo.case and stablehlo.if (unless a case's index is a lookup
+         of partition_id in constants, below), a call left after inlining, a
+         collective kind without a normal form, and non-static shapes.
+
+    A program that branches on the device, as a merged pipeline program runs
+    each submesh's stage in a stablehlo.case indexed by a constant table read
+    at partition_id, is priced per device class (ExportedDeviceClasses.h):
+    the devices taking the same branches form a class, priced as the program
+    with those branches inlined. Each class is timed on its own stream; a
+    collective that several classes take part in starts once the last of
+    them issues it, so a stage waits for the stages it receives from and the
+    pipeline's bubble is priced. The headline is the class finishing last,
+    the memory that of the class with the highest peak, and the report lists
+    each class. graph and modules need a program of one class.
 
     Compute is cut, in program order, into regions between collectives and
     their first receives, each priced as a kernel and deduplicated
@@ -1386,9 +1397,11 @@ def ScoreExportedProgramPass
         once its operands have arrived, until the region at or after its
         first receive waits for it;
       - the serial sum: the timeline's regions and collectives each timed
-        alone, with nothing overlapped, so it bounds the makespan. A
-        collective's time alone includes its traffic through the memory
-        channel, which its planned price leaves out;
+        alone, with nothing overlapped, so it bounds the makespan of a
+        program of one device class (the time a class waits for other
+        classes is not in it). A collective's time alone includes its
+        traffic through the memory channel, which its planned price leaves
+        out;
       - compute by op class, and collectives grouped by kind, digits and
         bytes with their serial and exposed time (the part that delays
         compute);

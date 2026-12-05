@@ -157,7 +157,7 @@ struct ScheduleExportedProgramPass
     OpPassManager preparation(ModuleOp::getOperationName());
     addScoringPreparationPasses(preparation);
     if (failed(runPipeline(preparation, module)) ||
-        failed(diagnoseUnpriceable(prepared)) ||
+        failed(diagnoseUnpriceable(prepared, /*devices=*/std::nullopt)) ||
         failed(diagnoseUnschedulable(prepared)))
       return signalPassFailure();
     SmallVector<Operation *> ops = taggedOps(prepared);

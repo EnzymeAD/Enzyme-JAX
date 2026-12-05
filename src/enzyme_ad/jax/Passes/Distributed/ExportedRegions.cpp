@@ -6,6 +6,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/DistributedToStablehlo.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/ExportedDeviceClasses.h"
 
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/IR/Builders.h"
@@ -412,7 +413,8 @@ LogicalResult prepareForScoring(ModuleOp copy, func::FuncOp entry) {
   return passManager.run(copy);
 }
 
-LogicalResult diagnoseUnpriceable(func::FuncOp entry) {
+LogicalResult diagnoseUnpriceable(func::FuncOp entry,
+                                  std::optional<unsigned> devices) {
   bool failed = false;
   entry.walk([&](Operation *op) {
     auto fail = [&](const Twine &message) {
@@ -421,6 +423,13 @@ LogicalResult diagnoseUnpriceable(func::FuncOp entry) {
     };
     if (isa<stablehlo::WhileOp>(op))
       return fail("stablehlo.while: its body would be priced per iteration");
+    if (auto caseOp = dyn_cast<stablehlo::CaseOp>(op);
+        caseOp && devices && dependsOnPartitionId(caseOp.getIndex())) {
+      if (isResolvedPerDevice(caseOp, *devices))
+        return;
+      return fail("stablehlo.case on partition_id: its index can't be "
+                  "evaluated per device from partition_id and constants");
+    }
     if (isa<stablehlo::CaseOp, stablehlo::IfOp>(op)) {
       if (dependsOnPartitionId(op->getOperand(0)))
         return fail(op->getName().getStringRef() +
