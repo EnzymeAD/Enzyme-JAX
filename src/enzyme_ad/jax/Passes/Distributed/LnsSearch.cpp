@@ -2118,7 +2118,8 @@ FailureOr<Plan> SearchCore::walkEntry(Plan plan, unsigned kicks) {
   for (unsigned kick = 0; kick < kicks && overflow > 0; ++kick) {
     ++counters.memory.entryKicks;
     FailureOr<PressureRepair> repaired = lns::pressureRepair(
-        account, evaluator.getProgram(), walkDestroy(plan), reliefTarget(),
+        account, evaluator.getProgram(), walkDestroy(plan, /*binding=*/{}),
+        reliefTarget(),
         [&](const Draft &draft, llvm::ArrayRef<MemoryPlacement> tied) {
           return tiedGains(draft, tied);
         },
@@ -2139,13 +2140,18 @@ FailureOr<Plan> SearchCore::walkEntry(Plan plan, unsigned kicks) {
   return plan;
 }
 
-Draft SearchCore::walkDestroy(const Plan &plan) {
-  if (unitUniform(rng) < settings.entryGroupShare)
-    return colorGroupDestroy(plan, /*binding=*/{}, rng);
+Draft SearchCore::walkDestroy(const Plan &plan,
+                              llvm::ArrayRef<unsigned> binding,
+                              DestroyKind *kind) {
+  bool group = unitUniform(rng) < settings.entryGroupShare;
+  if (kind)
+    *kind = group ? DestroyKind::ColorGroup : DestroyKind::Random;
+  if (group)
+    return colorGroupDestroy(plan, binding, rng);
   unsigned sharded = shardedDigits(plan).size();
   unsigned largest = std::max(
       1u, unsigned(std::floor(settings.destroyFraction * double(sharded))));
-  return randomDestroy(plan, /*binding=*/{}, uniform(1, largest), rng);
+  return randomDestroy(plan, binding, uniform(1, largest), rng);
 }
 
 FailureOr<Draft> SearchCore::drawDestroy(const Scored &current) {
@@ -2503,7 +2509,12 @@ FailureOr<const Scored *> SearchCore::run() {
       {
         CpuTimer timer(moveCpu);
         aim = pressureAim(*current);
-        draft = drawDestroy(*current);
+        if (aim && settings.pressureWalkDestroys) {
+          DestroyKind kind;
+          draft = walkDestroy(current->plan, current->binding, &kind);
+          ++counters.destroys[kind].used;
+        } else
+          draft = drawDestroy(*current);
         if (succeeded(draft))
           repaired = aim ? pressureRepair(*draft, *current, *aim)
                          : repair(*draft, *current);

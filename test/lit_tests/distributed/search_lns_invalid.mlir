@@ -55,11 +55,14 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="memory-screen=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_MEMORY_SCREEN
 // UNKNOWN_MEMORY_SCREEN: error: distributed-search-strategies: unknown memory-screen 'sometimes' (known: dominance, off)
 
-// An unknown memory entry, no entry draws, and a memory margin outside [0, 1).
+// An unknown memory entry, no entry draws, an entry group share outside
+// [0, 1], and a memory margin outside [0, 1).
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="memory-entry=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_MEMORY_ENTRY
 // UNKNOWN_MEMORY_ENTRY: error: distributed-search-strategies: unknown memory-entry 'sometimes' (known: fit, off)
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="entry-draws=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=NO_ENTRY_DRAWS
 // NO_ENTRY_DRAWS: error: distributed-search-strategies: entry-draws must be positive
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="entry-group-share=-0.5" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=ENTRY_GROUP_SHARE
+// ENTRY_GROUP_SHARE: error: distributed-search-strategies: entry-group-share must be in [0, 1], got -0.5
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="memory-margin=-0.5" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MEMORY_MARGIN
 // MEMORY_MARGIN: error: distributed-search-strategies: memory-margin must be in [0, 1), got -0.5
 

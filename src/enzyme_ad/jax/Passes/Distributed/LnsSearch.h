@@ -236,9 +236,13 @@ struct Settings {
   // capacity down on the memory account (SearchCore::walkEntry); 0 walks
   // none. Untuned.
   unsigned entryKicks = 8;
-  // The chance a walk's kick destroys one whole group (colorGroupDestroy)
-  // rather than a random sample of digits. In [0, 1]. Untuned.
+  // The chance a walk's kick, or under pressureWalkDestroys a pressure
+  // repair's destroy, takes one whole group (colorGroupDestroy) rather than a
+  // random sample of digits. In [0, 1]. Untuned.
   double entryGroupShare = 0.75;
+  // Whether a move that draws the pressure repair destroys as the entry walk
+  // does (SearchCore::walkDestroy), rather than among `destroys`.
+  bool pressureWalkDestroys = false;
   // Relief aims at (1 - memoryMargin) of the capacity, a margin under it. In
   // [0, 1). Untuned.
   double memoryMargin = 0.02;
@@ -1230,11 +1234,13 @@ private:
   // since while plans overflow the search ranks them by overflow alone. Fails
   // where relief does.
   FailureOr<Plan> walkEntry(Plan plan, unsigned kicks);
-  // A walk's destroy of the never-bound `plan`: with chance entryGroupShare
-  // one whole group, else a random sample of 1 to destroyFraction of its
-  // sharded digits. Emptying a group and barring its axes makes relief fill
-  // that mesh digit from other axes, an exchange of several digits at once.
-  Draft walkDestroy(const Plan &plan);
+  // A walk's destroy of `plan` at `binding` (empty for a plan never bound):
+  // with chance entryGroupShare one whole group, else a random sample of 1 to
+  // destroyFraction of its sharded digits. Emptying a group and barring its
+  // axes makes relief fill that mesh digit from other axes, an exchange of
+  // several digits at once. Sets `kind`, when given, to the destroy drawn.
+  Draft walkDestroy(const Plan &plan, llvm::ArrayRef<unsigned> binding,
+                    DestroyKind *kind = nullptr);
   // The gains that break relief's ties (TiedGains): placementGains of each
   // tied placement. Fails, with an error emitted, where a tie's estimate meets
   // a check difference or a pricing fault.

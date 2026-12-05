@@ -399,6 +399,11 @@ struct DistributedSearchStrategiesPass
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown memory-repair '"
              << memoryRepair << "' (known: pressure, off)";
+    if (!(entryGroupShare >= 0 && entryGroupShare <= 1))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: entry-group-share must be in "
+                "[0, 1], got "
+             << general(entryGroupShare);
     if (!(pressureBandShare >= 0 && pressureBandShare <= 1))
       return moduleOp.emitError()
              << "distributed-search-strategies: pressure-band-share must be "
@@ -603,6 +608,8 @@ struct DistributedSearchStrategiesPass
     options.settings.memoryEntry = *lns::parseMemoryEntry(memoryEntry);
     options.settings.entryDraws = entryDraws;
     options.settings.entryKicks = entryKicks;
+    options.settings.entryGroupShare = entryGroupShare;
+    options.settings.pressureWalkDestroys = pressureWalkDestroys;
     options.settings.memoryMargin = memoryMargin;
     options.settings.memoryRepair = *lns::parseMemoryRepair(memoryRepair);
     options.settings.pressureBandShare = pressureBandShare;

@@ -41,6 +41,9 @@
 // RUN: grep -o "[0-9]* restarts, [0-9]* new bests, [0-9]* accepted" %t.band-off.log > %t.band-off.moves
 // RUN: diff %t.band-dominance.moves %t.band-off.moves
 // RUN: FileCheck %s --check-prefix=EXACT --input-file=%t.band-dominance.log
+// RUN: rm -rf %t.walk.logs && mkdir -p %t.walk.logs
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --set-distributed-logging="root=%t.walk.logs module-name=walk" --distributed-search-strategies="search-rollouts=40 search-moves=300 memory-capacity=1 memory-entry=off lns-destroys=blamed pressure-walk-destroys=true" %s -o /dev/null
+// RUN: test "$(grep -oE '"(color-group|random)":\{"unavailable":[0-9]+,"used":[0-9]+' %t.walk.logs/walk-*/Main/info.json | sed 's/.*://' | awk '{ s += $1 } END { print s }')" -eq "$(sed -nE 's/.*"pressure_repairs":([1-9][0-9]*).*/\1/p' %t.walk.logs/walk-*/Main/info.json)"
 
 // The pressure repair (memory-repair=pressure, the default) on
 // print_lns_memory.mlir's chain, whose plans hold 768 to 2048 bytes at their
@@ -59,6 +62,11 @@
 // over draw it and fewer than all.
 // BACKOFF: warning: distributed-search-strategies: the plan search's answer overflows the device memory capacity by {{[1-9][0-9]*}} bytes
 // BACKOFF: lns memory: capacity 1, {{.*}} pressure repairs {{[1-9][0-9]*}},
+
+// pressure_walk_destroys: with pressure-walk-destroys=true every pressure
+// repair destroys as the entry walk does, a whole group or a random sample,
+// though lns-destroys enables only blamed: the color-group and random
+// destroys used add up to the pressure repairs.
 
 // pressure_overflow_hold: no plan fits 400 bytes (the least peak is 511, as
 // search_lns_memory_entry.mlir's entry_unfit shows), and the search starts from
