@@ -509,3 +509,17 @@ func.func @negative_rotate_amount_zero(%x: tensor<16xf32>) -> tensor<16xf32> {
   %0 = "enzymexla.rotate"(%x) <{amount = 0 : i32, dimension = 0 : i32}> : (tensor<16xf32>) -> tensor<16xf32>
   return %0 : tensor<16xf32>
 }
+
+// -----
+
+// A slice pair rotating a tensor with no elements.
+// CHECK-LABEL: func.func @negative_sliced_rotate_no_elements
+// CHECK: stablehlo.concatenate
+// CHECK-NOT: distributed.Term
+func.func @negative_sliced_rotate_no_elements(%x: tensor<16x0xf32>) -> tensor<16x0xf32> {
+  %0 = stablehlo.slice %x [1:16, 0:0] : (tensor<16x0xf32>) -> tensor<15x0xf32>
+  %1 = stablehlo.slice %x [0:1, 0:0] : (tensor<16x0xf32>) -> tensor<1x0xf32>
+  // expected-warning @+1 {{not imported as a distributed rotate: its operand has no elements}}
+  %2 = stablehlo.concatenate %0, %1, dim = 0 : (tensor<15x0xf32>, tensor<1x0xf32>) -> tensor<16x0xf32>
+  return %2 : tensor<16x0xf32>
+}

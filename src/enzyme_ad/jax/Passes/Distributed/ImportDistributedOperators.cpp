@@ -438,14 +438,15 @@ Value buildNonFiniteStatus(OpBuilder &builder, Location loc,
 
 // Replaces `op` with the term `request` describes. When the op's result has a
 // single transpose user, the restoring transpose is composed with it and
-// replaces that user. Ops read through that are left unused are erased.
-// Appends every erased op to `erased`.
+// replaces that user. Ops read through, and the request's spelling ops, that
+// are left unused are erased. Appends every erased op to `erased`.
 void replaceWithTerm(Operation *op, const TermRequest &request,
                      SmallVectorImpl<Operation *> &erased) {
   OpBuilder builder(op);
   Location loc = op->getLoc();
   SmallVector<Operation *> readOps;
   BuiltTerm built = buildTerm(builder, loc, request, readOps);
+  llvm::append_range(readOps, request.spellingOps);
 
   Value result = op->getResult(0);
   auto transpose =

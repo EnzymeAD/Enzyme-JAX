@@ -57,6 +57,10 @@ struct TermRequest {
   bool reverse = false;
   SmallVector<AlignedInput> aligned;
   std::optional<NonFiniteStatus> status;
+  // The ops besides the matched one that spell the operator, between it and
+  // its data (a rotate's slice pair). Each is erased once the term leaves it
+  // unused, and kept for its other users otherwise.
+  SmallVector<Operation *> spellingOps;
 };
 
 // Whether an op is taken as a term, or declined with the condition it fails.

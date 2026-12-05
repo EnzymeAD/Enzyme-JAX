@@ -90,22 +90,27 @@ def ImportDistributedOperatorsPass
       - an enzymexla.rotate of a statically shaped, nonempty tensor as a
         rotate along its dimension, by an amount from 1 to N - 1 for that
         dimension's extent N. Unlike the other kinds, the rotated dimension
-        keeps its place, so the term needs no transposes around it. The
-        pass doesn't raise the slices and concatenate that spell a
-        rotation; enzymexla's recognize_rotate pattern does, run before it
+        keeps its place, so the term needs no transposes around it. An
+        amount of 0 is left to the op's folder.
+      - the same rotate spelled as a concatenate of two slices of one
+        tensor x, as jnp.roll by a static shift writes it: x[k:N] and then
+        x[0:k] along the concatenated dimension, 1 <= k < N, every other
+        dimension whole and every stride 1, a rotate of x by k. The slices
+        are erased unless something else uses them. Other concatenates of
+        slices, such as a rotation of part of x, are left to enzymexla's
+        recognize_rotate pattern, run before the pass
         (enzyme-hlo-generate-td="patterns=recognize_rotate",
-        transform-interpreter, enzyme-hlo-remove-transform). An amount of 0
-        is left to the op's folder.
+        transform-interpreter, enzyme-hlo-remove-transform).
     An op that resembles a kind but fails a condition is warned about,
     naming the condition, and left as it is: any other stablehlo.sort, a
     chlo.scan of several inputs or whose body adds its input and carry, and
     a reduce_window with an add body whose window spans a whole dimension
     padded along it, a tridiagonal_solve of dynamic shapes, other element
-    types or no systems, and an enzymexla.rotate of dynamic shape or no
-    elements, a dimension it doesn't have or an amount out of range. Other
-    ops stay silent: cumprod's, cummax's and cummin's scans and
-    reduce_windows, and a full window without padding, which is a
-    reduction such as a global pool.
+    types or no systems, an enzymexla.rotate of dynamic shape or no
+    elements, a dimension it doesn't have or an amount out of range, and a
+    slice pair rotating a tensor of no elements. Other ops stay silent:
+    cumprod's, cummax's and cummin's scans and reduce_windows, and a full
+    window without padding, which is a reduction such as a global pool.
 
     Rejected with a diagnostic: a declined tag whose decomposition has no
     body or more than one block, which can't be cloned in place.

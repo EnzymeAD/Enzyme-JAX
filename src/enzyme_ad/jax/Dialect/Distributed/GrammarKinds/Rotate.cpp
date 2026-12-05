@@ -22,8 +22,8 @@ namespace mlir::enzyme::distributed {
 // - Every other dimension, before or after it, is batch, and parallel.
 // - The output has the input's roles and element type, of any type, and the
 //   params are `amount`, 1 <= amount < N, and `dimension`.
-// The kind has no rules. distributed-import-operators takes enzymexla.rotate
-// as it (matchRotate).
+// The kind has no rules. distributed-import-operators takes enzymexla.rotate,
+// and the slice pair and concatenate that spell one, as it (matchRotate).
 //
 // Unlike the other kinds, a rotate keeps its own dimension where the data has
 // it rather than first, so that importing one needs no transposes around it.
@@ -187,16 +187,22 @@ FailureOr<SmallVector<Value>> rotateLower(LoweringContext &context,
   return SmallVector<Value>{tile.fromBlocked(rotated)};
 }
 
+// The rotate of `data` by `amount` along `dimension`, imported in place.
+TermRequest getRotateRequest(Value data, int64_t amount, int64_t dimension) {
+  TermRequest request{"rotate",
+                      data,
+                      Value(),
+                      {dimension},
+                      getRotateParams(data.getContext(), amount, dimension)};
+  request.ownDimensionParam = kDimension;
+  return request;
+}
+
 // enzymexla.rotate of a statically shaped, nonempty tensor as a rotate along
-// its `dimension`, imported in place. Its spelling as a slice pair and a
-// concatenate is left to enzymexla's recognize_rotate pattern, run before the
-// import. The op has no verifier, so its dimension and amount are checked
-// here; an amount of 0 is no rotation and is left to the op's folder.
-std::optional<Reading> matchRotate(Operation *op) {
-  auto rotate = dyn_cast<enzymexla::RotateOp>(op);
-  if (!rotate)
-    return std::nullopt;
-  if (std::optional<std::string> problem = checkTensors(op, 1))
+// its `dimension`. The op has no verifier, so its dimension and amount are
+// checked here; an amount of 0 is no rotation and is left to the op's folder.
+std::optional<Reading> matchRotateOp(enzymexla::RotateOp rotate) {
+  if (std::optional<std::string> problem = checkTensors(rotate, 1))
     return decline(*problem);
   auto type = cast<RankedTensorType>(rotate.getOperand().getType());
   if (type.getNumElements() == 0)
@@ -214,13 +220,62 @@ std::optional<Reading> matchRotate(Operation *op) {
     return decline(Twine("its amount is ") + Twine(amount) +
                    ", expected from 1 to " + Twine(extent - 1) +
                    ", one less than its dimension's extent");
-  TermRequest request{"rotate",
-                      rotate.getOperand(),
-                      Value(),
-                      {dimension},
-                      getRotateParams(op->getContext(), amount, dimension)};
-  request.ownDimensionParam = kDimension;
+  return take(getRotateRequest(rotate.getOperand(), amount, dimension));
+}
+
+// A rotate spelled as a slice pair and a concatenate, as jnp.roll by a static
+// shift and the periodic halo fills of Oceananigans' exports write it:
+//
+//   concatenate(x[k:N], x[0:k]) along d = rotate(x) by k along d
+//
+// for 1 <= k < N, with every other dimension of x taken whole and all strides
+// 1. The slices are erased with the concatenate unless something else uses
+// them. Other concatenates of slices, a rotation of only part of x among
+// them, are left as they are, silently; enzymexla's recognize_rotate raises
+// those when run before the import.
+std::optional<Reading> matchSlicedRotate(stablehlo::ConcatenateOp concat) {
+  if (concat.getNumOperands() != 2)
+    return std::nullopt;
+  auto tail = concat.getOperand(0).getDefiningOp<stablehlo::SliceOp>();
+  auto head = concat.getOperand(1).getDefiningOp<stablehlo::SliceOp>();
+  if (!tail || !head || tail.getOperand() != head.getOperand())
+    return std::nullopt;
+  int64_t dimension = concat.getDimension();
+  auto type = cast<RankedTensorType>(tail.getOperand().getType());
+  // A dynamic extent never equals a limit, so a match is statically shaped.
+  for (int64_t dim : llvm::seq<int64_t>(0, type.getRank())) {
+    int64_t extent = type.getDimSize(dim);
+    for (stablehlo::SliceOp slice : {tail, head})
+      if (slice.getStrides()[dim] != 1)
+        return std::nullopt;
+    bool whole = tail.getStartIndices()[dim] == 0 &&
+                 tail.getLimitIndices()[dim] == extent &&
+                 head.getStartIndices()[dim] == 0 &&
+                 head.getLimitIndices()[dim] == extent;
+    bool rotated = head.getStartIndices()[dim] == 0 &&
+                   tail.getStartIndices()[dim] == head.getLimitIndices()[dim] &&
+                   tail.getLimitIndices()[dim] == extent;
+    if (dim == dimension ? !rotated : !whole)
+      return std::nullopt;
+  }
+  // An empty slice makes the pair no rotation (k = 0 or N).
+  int64_t amount = head.getLimitIndices()[dimension];
+  if (amount == 0 || amount == type.getDimSize(dimension))
+    return std::nullopt;
+  if (type.getNumElements() == 0)
+    return decline("its operand has no elements");
+  TermRequest request = getRotateRequest(tail.getOperand(), amount, dimension);
+  request.spellingOps = {tail, head};
   return take(std::move(request));
+}
+
+// An enzymexla.rotate, or the slice pair and concatenate that spell one.
+std::optional<Reading> matchRotate(Operation *op) {
+  if (auto rotate = dyn_cast<enzymexla::RotateOp>(op))
+    return matchRotateOp(rotate);
+  if (auto concat = dyn_cast<stablehlo::ConcatenateOp>(op))
+    return matchSlicedRotate(concat);
+  return std::nullopt;
 }
 
 } // namespace
