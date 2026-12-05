@@ -3356,18 +3356,113 @@ constructSortOpWithExtraOperands(OpBuilder &builder, stablehlo::SortOp original,
   return newSortOp;
 }
 
+// Returns the sort dimension normalized into [0, rank), since stablehlo.sort
+// accepts negative dimensions while iota, gather, and scatter do not.
+int64_t getNormalizedSortDimension(stablehlo::SortOp sortOp) {
+  int64_t rank =
+      cast<RankedTensorType>(sortOp.getInputs()[0].getType()).getRank();
+  int64_t sortDim = sortOp.getDimension();
+  if (sortDim < 0)
+    sortDim += rank;
+  return sortDim;
+}
+
+// Sorts the primal inputs of `original` together with their indices along the
+// sorted dimension. The last result of the returned op holds the index each
+// sorted element had along that dimension before sorting.
+stablehlo::SortOp constructSortOpWithIndices(OpBuilder &builder,
+                                             stablehlo::SortOp original,
+                                             MGradientUtils *gutils) {
+  SmallVector<Value> newOperands;
+  for (Value input : original.getInputs())
+    newOperands.push_back(gutils->getNewFromOriginal(input));
+
+  auto inputTy = cast<TensorType>(newOperands[0].getType());
+  auto iotaOp = stablehlo::IotaOp::create(
+      builder, original.getLoc(),
+      RankedTensorType::get(inputTy.getShape(),
+                            builder.getIntegerType(32, false)),
+      builder.getI64IntegerAttr(getNormalizedSortDimension(original)));
+  newOperands.push_back(iotaOp.getResult());
+
+  return constructSortOpWithExtraOperands(builder, original, newOperands);
+}
+
+// Creates the tangents of `sortOp` in batched forward mode. The shadows carry
+// a leading width dimension, so they cannot be sorted alongside the inputs;
+// they are gathered with the indices of the sorted elements instead.
+LogicalResult createBatchedSortTangent(stablehlo::SortOp sortOp,
+                                       OpBuilder &builder,
+                                       MGradientUtils *gutils) {
+  if (llvm::all_of(sortOp.getResults(),
+                   [&](Value res) { return gutils->isConstantValue(res); }))
+    return success();
+
+  Location loc = sortOp.getLoc();
+  auto newSortOp = constructSortOpWithIndices(builder, sortOp, gutils);
+
+  Value indices = newSortOp.getResults().back();
+  auto indicesTy = cast<RankedTensorType>(indices.getType());
+  int64_t rank = indicesTy.getRank();
+  int64_t sortDim = getNormalizedSortDimension(sortOp);
+
+  SmallVector<int64_t> startIndicesShape(indicesTy.getShape().begin(),
+                                         indicesTy.getShape().end());
+  startIndicesShape.push_back(1);
+  Value startIndices = stablehlo::ReshapeOp::create(
+      builder, loc,
+      RankedTensorType::get(startIndicesShape, indicesTy.getElementType()),
+      indices);
+
+  SmallVector<int64_t> shadowBatchingDims, indicesBatchingDims;
+  for (int64_t d = 0; d < rank; d++) {
+    if (d == sortDim)
+      continue;
+    shadowBatchingDims.push_back(d + 1);
+    indicesBatchingDims.push_back(d);
+  }
+
+  auto gatherDims = stablehlo::GatherDimensionNumbersAttr::get(
+      sortOp.getContext(), /*offsetDims=*/{0},
+      /*collapsedSliceDims=*/{sortDim + 1},
+      /*operandBatchingDims=*/shadowBatchingDims,
+      /*startIndicesBatchingDims=*/indicesBatchingDims,
+      /*startIndexMap=*/{sortDim + 1}, /*indexVectorDim=*/rank);
+
+  // A slice may not exceed the operand, so an empty dimension takes a slice
+  // of size 0 rather than 1.
+  SmallVector<int64_t> sliceSizes;
+  sliceSizes.reserve(rank + 1);
+  sliceSizes.push_back(gutils->width);
+  for (int64_t dimSize : indicesTy.getShape())
+    sliceSizes.push_back(dimSize == 0 ? 0 : 1);
+
+  for (auto [input, result] :
+       llvm::zip(sortOp.getInputs(), sortOp.getResults())) {
+    if (gutils->isConstantValue(result))
+      continue;
+
+    Value shadow = gutils->invertPointerM(input, builder);
+    auto gatherOp = stablehlo::GatherOp::create(
+        builder, loc, shadow, startIndices, gatherDims, sliceSizes);
+    gutils->setDiffe(result, gatherOp.getResult(), builder);
+  }
+
+  gutils->replaceOrigOpWith(sortOp, newSortOp.getResults().drop_back());
+  gutils->originalToNewFn.map(sortOp.getOperation(), newSortOp.getOperation());
+  gutils->eraseIfUnused(sortOp);
+  return success();
+}
+
 class AutoDiffSortFwd
     : public AutoDiffOpInterface::ExternalModel<AutoDiffSortFwd, SortOp> {
 public:
   LogicalResult createForwardModeTangent(Operation *op, OpBuilder &builder,
                                          MGradientUtils *gutils) const {
-    if (gutils->width > 1) {
-      op->emitError(
-          "TODO: AutoDiffSortFwd does not support batched forward mode");
-      return failure();
-    }
-
     auto sortOp = cast<stablehlo::SortOp>(op);
+
+    if (gutils->width > 1)
+      return createBatchedSortTangent(sortOp, builder, gutils);
 
     DenseMap<int32_t, int32_t> gradMapping;
 
@@ -3411,12 +3506,6 @@ public:
                                          SmallVector<Value> caches) const {
     auto sortOp = cast<stablehlo::SortOp>(orig);
 
-    if (gutils->width > 1) {
-      orig->emitError(
-          "TODO: AutoDiffSortRev does not support batched reverse mode");
-      return failure();
-    }
-
     auto indices = gutils->popCache(caches[0], builder);
     auto indicesTy = cast<RankedTensorType>(indices.getType());
 
@@ -3431,20 +3520,31 @@ public:
 
     auto inTy = cast<RankedTensorType>(orig->getOperand(0).getType());
     auto inRank = inTy.getRank();
+    int64_t sortDim = getNormalizedSortDimension(sortOp);
 
-    SmallVector<int64_t> batchingDims;
-    for (int32_t d = 0; d < inRank; d++) {
-      if (d != sortOp.getDimension()) {
-        batchingDims.push_back(d);
-      }
+    // In batched mode the differentials carry a leading width dimension that
+    // the indices lack. Every element along it is permuted alike, so the
+    // scatter updates it as a window.
+    SmallVector<int64_t> updateWindowDims;
+    if (gutils->width > 1)
+      updateWindowDims.push_back(0);
+    int64_t numWidthDims = updateWindowDims.size();
+
+    SmallVector<int64_t> diffeBatchingDims, indicesBatchingDims;
+    for (int64_t d = 0; d < inRank; d++) {
+      if (d == sortDim)
+        continue;
+      diffeBatchingDims.push_back(d + numWidthDims);
+      indicesBatchingDims.push_back(d);
     }
 
     auto scatterDims = stablehlo::ScatterDimensionNumbersAttr::get(
-        orig->getContext(), SmallVector<int64_t>(),
-        SmallVector<int64_t>{static_cast<int64_t>(sortOp.getDimension())},
-        batchingDims, batchingDims,
-        SmallVector<int64_t>{static_cast<int64_t>(sortOp.getDimension())},
-        indicesTy.getRank());
+        orig->getContext(), updateWindowDims,
+        /*insertedWindowDims=*/{sortDim + numWidthDims},
+        /*inputBatchingDims=*/diffeBatchingDims,
+        /*scatterIndicesBatchingDims=*/indicesBatchingDims,
+        /*scatterDimsToOperandDims=*/{sortDim + numWidthDims},
+        /*indexVectorDim=*/indicesTy.getRank());
 
     for (size_t i = 0; i < orig->getNumResults(); i++) {
       if (gutils->isConstantValue(orig->getResult(i)) ||
@@ -3492,9 +3592,6 @@ public:
                                  MGradientUtilsReverse *gutils) const {
     auto sortOp = cast<stablehlo::SortOp>(orig);
 
-    if (gutils->width > 1)
-      return {};
-
     bool allConstant = true;
     for (auto input : sortOp.getInputs()) {
       if (!gutils->isConstantValue(input)) {
@@ -3509,20 +3606,7 @@ public:
     auto newOp = gutils->getNewFromOriginal(orig);
     OpBuilder cacheBuilder(newOp);
 
-    SmallVector<Value> newOperands(sortOp.getInputs().size() + 1);
-    for (auto [i, operand] : llvm::enumerate(sortOp.getInputs())) {
-      newOperands[i] = gutils->getNewFromOriginal(operand);
-    }
-    auto OpTy = cast<TensorType>(newOperands[0].getType());
-    auto iotaOp = stablehlo::IotaOp::create(
-        cacheBuilder, orig->getLoc(),
-        RankedTensorType::get(OpTy.getShape(),
-                              cacheBuilder.getIntegerType(32, false)),
-        sortOp.getDimensionAttr());
-    newOperands[newOperands.size() - 1] = iotaOp.getResult();
-
-    auto newSortOp =
-        constructSortOpWithExtraOperands(cacheBuilder, sortOp, newOperands);
+    auto newSortOp = constructSortOpWithIndices(cacheBuilder, sortOp, gutils);
     auto newResults = newSortOp.getResults();
 
     SmallVector<Value> caches;
