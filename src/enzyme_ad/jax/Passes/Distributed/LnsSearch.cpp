@@ -484,12 +484,12 @@ traceToJson(const ConvergenceTrace &trace, bool accountsMemory,
 }
 
 // `lns.early_stop`: the rules' `mode`, `epsilon`, `restarts`, `min_stall`
-// and `idle_moves` (both resolved) and `factor`, and its `stop`, null unless
-// a rule held: which `rule` (describeEarlyStopRule), the effort then
-// (`moves`, `rollouts`, `restarts`, `cpu_seconds`, `elapsed_seconds`), the
-// `last_rollout`'s moves and restarts, the uid and time of the best then
-// (`best_uid`, `best_time`), and what the search found after
-// (foundAfterStop: `bests_after`, `gain_after`).
+// and `idle_moves` (both resolved), `factor` and `overflow_hold`, and its
+// `stop`, null unless a rule held: which `rule` (describeEarlyStopRule), the
+// effort then (`moves`, `rollouts`, `restarts`, `cpu_seconds`,
+// `elapsed_seconds`), the `last_rollout`'s moves and restarts, the uid and
+// time of the best then (`best_uid`, `best_time`), and what the search found
+// after (foundAfterStop: `bests_after`, `gain_after`).
 llvm::json::Object earlyStopToJson(const ConvergenceTrace &trace,
                                    const Settings &settings) {
   const EarlyStop &rule = settings.earlyStop;
@@ -500,6 +500,7 @@ llvm::json::Object earlyStopToJson(const ConvergenceTrace &trace,
       {"min_stall", static_cast<int64_t>(settings.earlyStopMinStall())},
       {"factor", rule.factor},
       {"idle_moves", static_cast<int64_t>(settings.earlyStopIdleMoves())},
+      {"overflow_hold", rule.overflowHold},
       {"stop", nullptr}};
   if (!trace.stop)
     return object;
@@ -745,6 +746,9 @@ LogicalResult writeLnsMainInfo(
          static_cast<int64_t>(counters.memory.pressureParentAgain)},
         {"moves_over", static_cast<int64_t>(counters.memory.movesOver)},
         {"moves_in_band", static_cast<int64_t>(counters.memory.movesInBand)},
+        {"overflow_falls", static_cast<int64_t>(counters.memory.overflowFalls)},
+        {"early_stop_held",
+         static_cast<int64_t>(counters.memory.earlyStopHeld)},
         {"start_violation", counters.memory.startViolation
                                 ? llvm::json::Value(static_cast<int64_t>(
                                       *counters.memory.startViolation))
@@ -2394,6 +2398,7 @@ FailureOr<const Scored *> SearchCore::run() {
   if (failed(start))
     return failure();
   current = best = episodeBest = *start;
+  noteEpisodeOverflow(/*restarted=*/true);
   traceBest(*best, ConvergenceTrace::Source::Start, /*previous=*/nullptr);
   auto noteHeld = [&] {
     if (current->feasible() && current->record.overflow > 0)
@@ -2402,7 +2407,8 @@ FailureOr<const Scored *> SearchCore::run() {
   noteHeld();
   LLVM_DEBUG(llvm::dbgs() << "lns start: " << describe(*current) << "\n");
 
-  // Moves since the last new best or restart.
+  // Moves since the last new best or restart, or under patienceOnOverflow
+  // since the episode's overflow last fell.
   unsigned stale = 0;
   // Marks the search's last rollout when an evaluation since `rolloutsBefore`
   // rolled a plan out.
@@ -2482,6 +2488,9 @@ FailureOr<const Scored *> SearchCore::run() {
       current = *child;
       ++counters.accepted;
       noteHeld();
+      if (noteEpisodeOverflow(/*restarted=*/false) &&
+          settings.patienceOnOverflow)
+        stale = 0;
     }
     LLVM_DEBUG(llvm::dbgs()
                << "lns move " << counters.moves << ": child "
@@ -2501,6 +2510,7 @@ FailureOr<const Scored *> SearchCore::run() {
       // The restart plan becomes the current plan whatever its record, and is
       // kept if it is a new best, so the search never loses it.
       current = episodeBest = *fresh;
+      noteEpisodeOverflow(/*restarted=*/true);
       pressureShare = 1;
       backedOffAt.reset();
       noteHeld();
@@ -2587,9 +2597,40 @@ bool SearchCore::stopsEarly() {
     held = EarlyStopRule::IdleMoves;
   if (!held)
     return false;
+  // While the best plan overflows, a recent fall of the episode's overflow
+  // may still lead below the best's, which the rules' clocks don't see: they
+  // run on rollouts and moves since a new best or rollout. Any fall counts,
+  // however far the episode is above the best.
+  if (rule.overflowHold && overflowFellAt && *best->accountOverflow > 0 &&
+      counters.moves - *overflowFellAt < settings.patience) {
+    ++counters.memory.earlyStopHeld;
+    return false;
+  }
   trace.stop = ConvergenceTrace::StopPoint{*held, effortSoFar(),
                                            trace.bests.size(), lastRollout};
   return rule.mode == EarlyStopMode::On;
+}
+
+bool SearchCore::noteEpisodeOverflow(bool restarted) {
+  if (restarted) {
+    episodeLeastOverflow.reset();
+    overflowFellAt.reset();
+  }
+  // Without a capacity there is no overflow; an infeasible plan's overflow
+  // ranks nothing, since every feasible plan beats it.
+  if (!current->accountOverflow || !current->feasible())
+    return false;
+  uint64_t overflow = *current->accountOverflow;
+  if (!episodeLeastOverflow) {
+    episodeLeastOverflow = overflow;
+    return false;
+  }
+  if (overflow >= *episodeLeastOverflow)
+    return false;
+  episodeLeastOverflow = overflow;
+  overflowFellAt = counters.moves;
+  ++counters.memory.overflowFalls;
+  return true;
 }
 
 void SearchCore::endEpisode(bool restarted) {

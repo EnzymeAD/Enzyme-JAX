@@ -50,7 +50,9 @@
 //   (SearchCore::entryPlan).
 // - Acceptance: the child replaces the current plan when it is not worse.
 // - Restarts: after `patience` moves without a new best, the search restarts
-//   from a random plan, or under a memory capacity from an entry plan.
+//   from a random plan, or under a memory capacity from an entry plan. Under
+//   a capacity a move lowering the episode's overflow also counts as
+//   progress (SearchCore::noteEpisodeOverflow).
 // - Budget: the search stops after `rollouts` rollouts or `moves` moves. The
 //   best plan is the answer: the search's prices are already at the mesh's
 //   own links.
@@ -185,6 +187,10 @@ struct EarlyStop {
   // The least moves since the last rollout for idleMovesReached; none for
   // 2 x Settings::patience.
   std::optional<unsigned> idleMoves;
+  // Under a capacity, whether a rule that holds is overridden while the best
+  // plan overflows and the episode under way lowered its overflow within the
+  // last Settings::patience moves (SearchCore::stopsEarly).
+  bool overflowHold = true;
 };
 
 // The search's budget and move parameters. The numeric defaults (rollouts,
@@ -199,8 +205,12 @@ struct Settings {
   // A destroy unshards between 1 and this share of the current plan's sharded
   // digits. In (0, 1].
   double destroyFraction = 0.3;
-  // Moves without a new best before a restart.
+  // Moves without a new best, or under a capacity with patienceOnOverflow
+  // without a fall of the episode's overflow, before a restart.
   unsigned patience = 30;
+  // Under a capacity, whether lowering the episode's overflow also restarts
+  // the patience count (SearchCore::noteEpisodeOverflow).
+  bool patienceOnOverflow = true;
   // Whether a new plan's binding is walked from its start binding; off, a
   // plan is rolled out once, under its start binding.
   bool walk = true;
@@ -315,7 +325,9 @@ struct Counters {
   // digits those evicted, their children whose account fits the capacity, the
   // children that overflow less than their parent and those that are their
   // parent again, and, with a positive pressureBandShare, the moves made from
-  // a current plan in the band.
+  // a current plan in the band. Under a capacity: the moves that lowered their
+  // episode's least overflow (SearchCore::noteEpisodeOverflow), and the moves
+  // at which an early-stop rule held but EarlyStop::overflowHold overrode it.
   struct {
     unsigned checks = 0;
     unsigned overflowingRollouts = 0;
@@ -336,6 +348,8 @@ struct Counters {
     unsigned pressureParentAgain = 0;
     unsigned movesOver = 0;
     unsigned movesInBand = 0;
+    unsigned overflowFalls = 0;
+    unsigned earlyStopHeld = 0;
   } memory;
   // Plans whose record is infeasible.
   unsigned infeasible = 0;
@@ -1235,6 +1249,17 @@ private:
                  const Scored *previous);
   // Ends the episode whose best is `episodeBest`.
   void endEpisode(bool restarted);
+  // Under a capacity, after a move or restart, records whether the current
+  // plan's account overflow fell below the episode's least so far
+  // (episodeLeastOverflow) and returns true if so. Only feasible plans count.
+  // A restart begins a new episode, so its plan, if feasible, sets the least.
+  //
+  // The search ranks plans by overflow first, so a fall is progress even when
+  // it beats no earlier episode's best:
+  // - under patienceOnOverflow it restarts the patience count;
+  // - under EarlyStop::overflowHold it holds off the early stop for the next
+  //   `patience` moves.
+  bool noteEpisodeOverflow(bool restarted);
   // Under EarlyStopMode::On or Check, evaluates the early stop's rules and,
   // the first time either holds, records the stop point in the trace. True
   // when the search ends there, under On.
@@ -1255,6 +1280,11 @@ private:
   std::map<PlanId, Scored> screenedPlans;
   // Whether the last entry plan's draws all missed the capacity.
   bool entryMissed = false;
+  // Under a capacity, the least account overflow of the feasible plans the
+  // episode under way has made current (none before the first), and the move
+  // at which it last fell (none before the first fall).
+  std::optional<uint64_t> episodeLeastOverflow;
+  std::optional<unsigned> overflowFellAt;
   // The back-off (pressureAim): the chance a move over the capacity draws
   // the pressure repair, and while it is below 1, the account overflow of the
   // current plan at its last halving.
@@ -1394,7 +1424,9 @@ struct LnsOptions {
 // the moves from a feasible current plan over the capacity (`moves_over`), the
 // `repair` setting and what it did (`pressure_repairs`,
 // `pressure_relief_steps`, `pressure_evictions`, `pressure_fit`,
-// `pressure_improved`, `pressure_parent_again`, `moves_in_band`), with
+// `pressure_improved`, `pressure_parent_again`, `moves_in_band`), the moves
+// that lowered their episode's least overflow (`overflow_falls`) and the moves
+// at which the early stop was held off for them (`early_stop_held`), with
 // `cpu_seconds.memory`. Each candidate log then has the record's `overflow`,
 // null when infeasible.
 //

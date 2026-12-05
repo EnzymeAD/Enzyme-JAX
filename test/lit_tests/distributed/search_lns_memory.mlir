@@ -40,6 +40,8 @@
 // MAIN_INFO-DAG: "pressure_parent_again":{{[0-9]+}}
 // MAIN_INFO-DAG: "moves_over":{{[0-9]+}}
 // MAIN_INFO-DAG: "moves_in_band":{{[0-9]+}}
+// MAIN_INFO-DAG: "overflow_falls":{{[0-9]+}}
+// MAIN_INFO-DAG: "early_stop_held":{{[0-9]+}}
 // CANDIDATE: "overflow":1048
 
 // search_no_capacity: without a capacity the search reports no memory.

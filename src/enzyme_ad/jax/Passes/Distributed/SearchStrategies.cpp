@@ -566,6 +566,7 @@ struct DistributedSearchStrategiesPass
     options.settings.seed = searchSeed;
     options.settings.destroyFraction = destroyFraction;
     options.settings.patience = patience;
+    options.settings.patienceOnOverflow = patienceOnOverflow;
     options.settings.walk = bindingWalk;
     options.settings.earlyStop.mode = *lns::parseEarlyStopMode(earlyStop);
     options.settings.earlyStop.epsilon = earlyStopEpsilon;
@@ -577,6 +578,7 @@ struct DistributedSearchStrategiesPass
     if (earlyStopIdleMoves >= 0)
       options.settings.earlyStop.idleMoves =
           static_cast<unsigned>(earlyStopIdleMoves);
+    options.settings.earlyStop.overflowHold = earlyStopOverflowHold;
     options.dumpKernelModulesTo = dumpKernelModulesTo;
     // checkStrategyOptions has parsed these.
     options.partCache = *lns::parsePartCacheMode(partCache);
@@ -709,7 +711,9 @@ struct DistributedSearchStrategiesPass
             << counters.memory.pressureImproved << ", pressure parent again "
             << counters.memory.pressureParentAgain << ", moves over "
             << counters.memory.movesOver << ", moves in band "
-            << counters.memory.movesInBand << "\n";
+            << counters.memory.movesInBand << ", overflow falls "
+            << counters.memory.overflowFalls << ", early stop held "
+            << counters.memory.earlyStopHeld << "\n";
       if (winner->capacity || memoryCheck) {
         llvm::errs() << "distributed-search-strategies: lns start: ";
         if (counters.memory.startDraws == 0)
