@@ -196,7 +196,9 @@ private:
 //   communication event's its edge's output tile; a unit's terms and pieces
 //   each take their step's whole result, an upper bound;
 // - an event is at the first point at or after its step, as an edge's copy is
-//   first held at the point after it.
+//   first held at the point after it;
+// - the held bytes leave out kernel buffers, which exist only while their
+//   kernel runs and shrink when it is cut into chunks.
 struct EventMemory {
   llvm::SmallVector<double> outputBytes, held;
 };

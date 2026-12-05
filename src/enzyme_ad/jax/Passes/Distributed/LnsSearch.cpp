@@ -1217,12 +1217,14 @@ Schedule Evaluator::scheduleOf(const Plan &plan, const EventList &events) {
   options.steps = grouping.steps;
   // Under a capacity, the scheduler reads the account's tiles and the
   // capacity less the bytes held at the account's least point. Both depend on
-  // the plan alone, so they are read once for the bindings of one plan.
+  // the plan alone, so they are read once for the bindings of one plan. The
+  // scheduler's model holds no kernel buffers, so neither does that point.
   SmallVector<double> tiles;
   if (memoryAccount && machine.capacity) {
     PlanId id = planId(plan);
     if (!planTiles || !(planTiles->plan == id)) {
-      SmallVector<double> pointHeld = memoryAccount->held(plan);
+      SmallVector<double> pointHeld =
+          memoryAccount->held(plan, /*withBuffers=*/false);
       planTiles = PlanTiles{
           id, {}, double(*machine.capacity) - *llvm::min_element(pointHeld)};
     }

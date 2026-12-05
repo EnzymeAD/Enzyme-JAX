@@ -30,6 +30,10 @@
 //   main returns is read by `end`. A stablehlo.optimization_barrier's result
 //   is no new tensor: it is the value the barrier passes through, held until
 //   the last point reading either.
+// - Kernel buffers: the values a kernel's body makes and reads itself
+//   (RegionBuffers.h) are held op by op within the body, so its point also
+//   holds the most they hold at any one op. Each is tiled by its body op's
+//   distributed.output_shardings, or whole where the op declares none.
 // - Held copies: an edge that moves data between devices outputs a copy of its
 //   own. It is held from the first point after the edge through the last point
 //   using it, even if no point between reads it. A use is:
@@ -60,6 +64,8 @@
 //   - a dimension holding one axis in groups {g0,g1} against `[B{g0}, C{g1}]`,
 //     B fully sharded, is an identity only when g0's mesh digit is below g1's.
 //   memory-check accepts these over-counts and reports any other difference.
+// - Kernel buffers leave out values made inside a body op's own regions (a
+//   loop's body), an under-count where such a region makes large values.
 // - A kernel result is held to the last point reading it through any chain of
 //   edges. This over-counts when an edge on the chain moves data, as that edge
 //   needs the result only until it runs; the account accepts it.
@@ -124,6 +130,18 @@ public:
     unsigned index;
   };
 
+  // The buffers of one kernel step's body (the Model above), reduced to what a
+  // plan can change: their bytes per class of buffers sharded alike, at each
+  // op where no other op holds at least as much in every class.
+  struct KernelBuffers {
+    unsigned point;
+    // Per class, the logical axes sharding its buffers, sorted.
+    llvm::SmallVector<llvm::SmallVector<unsigned>> classes;
+    // Per kept op, per class, the bytes its live buffers hold before the plan
+    // shards them, as Tensor::bytes.
+    llvm::SmallVector<llvm::SmallVector<double>> fullest;
+  };
+
   // A kernel step's operands and results as the account holds them.
   struct KernelReads {
     unsigned step;
@@ -149,8 +167,13 @@ public:
                                         const DigitProgram &program,
                                         llvm::ArrayRef<StepAxes> axes);
 
-  // Per point, the bytes one device holds under the legal `plan`.
-  llvm::SmallVector<double> held(const Plan &plan) const;
+  // Per point, the bytes one device holds under the legal `plan`, its kernel
+  // buffers included unless `withBuffers` is false.
+  llvm::SmallVector<double> held(const Plan &plan,
+                                 bool withBuffers = true) const;
+
+  // The most bytes `kernel`'s buffers hold at one op under `plan`.
+  double buffersHeld(const Plan &plan, const KernelBuffers &kernel) const;
 
   // The pairs of distinct logical axes some edge reads in one dimension, one
   // on its input and the other on its output, each pair once as (lower,
@@ -190,6 +213,10 @@ public:
   llvm::ArrayRef<Tensor> getTensors() const { return tensors; }
   llvm::ArrayRef<Copy> getCopies() const { return copies; }
   llvm::ArrayRef<KernelReads> getKernelReads() const { return kernelReads; }
+  // The kernels whose bodies hold buffers, in step order.
+  llvm::ArrayRef<KernelBuffers> getKernelBuffers() const {
+    return kernelBuffers;
+  }
   unsigned getAxisCount() const { return axisPrimes.size(); }
 
 private:
@@ -200,6 +227,7 @@ private:
   std::vector<Tensor> tensors;
   std::vector<Copy> copies;
   std::vector<KernelReads> kernelReads;
+  std::vector<KernelBuffers> kernelBuffers;
 };
 
 // Bytes past `capacity` at the fullest point: max(0, max held - capacity),
@@ -247,9 +275,10 @@ using TiedGains = function_ref<FailureOr<llvm::SmallVector<double>>(
 // (memoryViolation), placement by placement, until it is 0 or no placement
 // lowers it.
 // - Hot axes: a point is hot when it holds more than `target`, and an axis is
-//   hot when it shards a tensor or a held copy live at a hot point, or is read
-//   by such a copy's edge. Only placements seating a hot axis are scored, so
-//   one that would relieve only through what it evicts is not found.
+//   hot when it shards a tensor, a held copy or a kernel buffer live at a hot
+//   point, or is read by such a copy's edge. Only placements seating a hot axis
+//   are scored, so one that would relieve only through what it evicts is not
+//   found.
 // - Placements: one hot axis, or a related pair of axes not in conflict with
 //   each other with a hot member, each with an unsharded digit of a prime, into
 //   a group of that prime that holds neither, or a new group while a mesh digit

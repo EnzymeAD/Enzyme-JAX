@@ -6,7 +6,7 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 log-progress=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=NO_CAPACITY
 
 // The plan search under a device memory capacity, on print_lns_memory.mlir's
-// chain, whose plans hold 768 to 2048 bytes at their fullest point. Each check
+// chain, whose plans hold up to 2560 bytes at their fullest point. Each check
 // prefix is one case. No winner is pinned. The search starts from nothing
 // sharded (memory-entry=off), so that its first record overflows.
 
@@ -18,7 +18,7 @@
 
 // search_memory_logs: Main/info.json reports the memory counters and their
 // CPU, and each candidate log its overflow; the start plan, nothing sharded,
-// overflows by 2048 - 1000 bytes.
+// overflows by 2560 - 1000 bytes.
 // MAIN_INFO: "cpu_seconds":{{[{][^}]*}}"memory":
 // MAIN_INFO: "memory":{"answer_overflow":{{[0-9]+}},"capacity":1000,"checks":0,
 // MAIN_INFO-DAG: "held_overflow":true
@@ -42,7 +42,7 @@
 // MAIN_INFO-DAG: "moves_in_band":{{[0-9]+}}
 // MAIN_INFO-DAG: "overflow_falls":{{[0-9]+}}
 // MAIN_INFO-DAG: "early_stop_held":{{[0-9]+}}
-// CANDIDATE: "overflow":1048
+// CANDIDATE: "overflow":1560
 
 // search_no_capacity: without a capacity the search reports no memory.
 // NO_CAPACITY: lns: {{[0-9]+}} rollouts

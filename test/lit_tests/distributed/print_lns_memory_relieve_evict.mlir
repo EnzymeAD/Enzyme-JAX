@@ -1,7 +1,7 @@
 // RUN: enzymexlamlir-opt --split-input-file --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0 memory=true memory-check=true relieve=true memory-capacity=160000 memory-margin=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EVICT
 // RUN: enzymexlamlir-opt --split-input-file --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=2 memory=true memory-check=true relieve=true memory-capacity=140000 memory-margin=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=NO_EVICT_LOSS
-// RUN: enzymexlamlir-opt --split-input-file --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=2 memory=true memory-check=true relieve=true memory-capacity=1000 memory-margin=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EVICT_PAIR
-// RUN: enzymexlamlir-opt --split-input-file --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0 memory=true memory-check=true relieve=true memory-capacity=10000 memory-margin=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FEWEST
+// RUN: enzymexlamlir-opt --split-input-file --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=2 memory=true memory-check=true relieve=true memory-capacity=1600 memory-margin=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EVICT_PAIR
+// RUN: enzymexlamlir-opt --split-input-file --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0 memory=true memory-check=true relieve=true memory-capacity=20000 memory-margin=0" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FEWEST
 
 // The plan search's relief of a given plan, where a placement evicts digits the
 // plan has seated, on 2 devices (one mesh digit) or, for relieve_fewest, 2x2
@@ -47,13 +47,15 @@ module {
 
 // relieve_evict_pair: main's 1 KiB argument w (axis 1) is read through an edge
 // as axis 0 and broadcast along axis 2 (size 2) before a reduction over axis 0.
-// Axes 0 and 2 conflict. Under the given [2:{2}], which shards only the 8-byte
-// result, the points hold 1028, 1032 and 1028 bytes (violation 88). As in
+// Axes 0 and 2 conflict. The broadcast b (2048 bytes, axes 0 and 2) is read
+// by the reduction in its own kernel, so it is that kernel's buffer. Under the
+// given [2:{2}], which halves b and the 8-byte result, the points hold 1028,
+// 2056 and 1028 bytes, against a capacity of 1600 (violation 456). As in
 // relieve_pair, either of axes 0 and 1 alone holds a copy across the edge and
-// relieves nothing; the pair, seated in the one group in place of axis 2,
-// moves nothing and fits.
-// EVICT_PAIR: :[[@LINE+3]]:1: remark: relief of [2:{2}] to 1000
-// EVICT_PAIR-NEXT: place 0:2,1:2 in 0 evicting [2] relief 88
+// raises the violation; the pair, seated in the one group in place of axis 2,
+// moves nothing, halves w and b, and fits (516, 1548 and 528).
+// EVICT_PAIR: :[[@LINE+3]]:1: remark: relief of [2:{2}] to 1600
+// EVICT_PAIR-NEXT: place 0:2,1:2 in 0 evicting [2] relief 456
 // EVICT_PAIR-NEXT: fits [2:{0,1}]
 module {
   sdy.mesh @mesh = <["x"=2]>
@@ -70,13 +72,15 @@ module {
 
 // relieve_fewest: a 2x4 tensor (axes 0 and 1) is moved across an edge (axis 0
 // becomes axis 2) and summed to a 4-element s (axis 1), which is broadcast to
-// a 16 KiB tensor (axes 1 and 3) and moved (axis 3 becomes axis 4) before a
-// sum. The given [2:{0}] shards only the first tensor, held where nothing
-// overflows. A digit of axis 1 halves the two full points whether it joins
-// group 0, evicting axis 0, or a new group, so the two relieve exactly the
-// same. The one that evicts nothing is taken, though group 0 comes first.
-// FEWEST: :[[@LINE+3]]:1: remark: relief of [2:{0}] to 10000
-// FEWEST-NEXT: place 1:2 in new relief 12804
+// a 16 KiB tensor b (axes 1 and 3), whose exponential e is moved (axis 3
+// becomes axis 4) before a sum. b is read only in its own kernel, so it is
+// that kernel's buffer, and that point holds 32792 bytes against a capacity of
+// 20000. The given [2:{0}] shards only the first tensor, held where nothing
+// overflows. A digit of axis 1 halves b and e whether it joins group 0,
+// evicting axis 0, or a new group, so the two relieve exactly the same. The
+// one that evicts nothing is taken, though group 0 comes first.
+// FEWEST: :[[@LINE+3]]:1: remark: relief of [2:{0}] to 20000
+// FEWEST-NEXT: place 1:2 in new relief 12792
 // FEWEST-NEXT: fits [2:{0} 2:{1}]
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>

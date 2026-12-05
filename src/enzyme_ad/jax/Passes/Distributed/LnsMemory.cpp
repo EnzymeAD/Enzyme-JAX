@@ -6,6 +6,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LogicalAxisOverlap.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/RegionBuffers.h"
 
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/DenseMap.h"
@@ -183,6 +184,11 @@ public:
     }
   }
 
+  // The buffers of `kernel`'s body (MemoryAccount::KernelBuffers); none when
+  // its body holds none.
+  FailureOr<std::optional<MemoryAccount::KernelBuffers>>
+  kernelBuffersOf(DistributedKernelOp kernel, unsigned point);
+
   // The first point after step `step`; the `end` step comes after every edge.
   unsigned pointAfter(unsigned step) const {
     while (order.steps[step].kind == Step::Kind::Edge)
@@ -223,6 +229,87 @@ std::optional<unsigned> mainArgumentOf(Value value, Block &mainBody) {
   assert(argument.getOwner() == &mainBody &&
          "a kernel of main reads main's arguments");
   return argument.getArgNumber();
+}
+
+// The rows of `rows` that no other row matches or exceeds in every column,
+// first by total, falling.
+llvm::SmallVector<llvm::SmallVector<double>>
+undominatedRows(llvm::SmallVector<llvm::SmallVector<double>> rows) {
+  auto total = [](llvm::ArrayRef<double> row) {
+    double sum = 0;
+    for (double bytes : row)
+      sum += bytes;
+    return sum;
+  };
+  llvm::stable_sort(
+      rows, [&](const auto &a, const auto &b) { return total(a) > total(b); });
+  llvm::SmallVector<llvm::SmallVector<double>> kept;
+  for (llvm::SmallVector<double> &row : rows) {
+    // Rows after every buffer's last reader hold rounding error, not bytes.
+    if (total(row) < 0.5)
+      break;
+    bool dominated = llvm::any_of(kept, [&](llvm::ArrayRef<double> other) {
+      return llvm::all_of(llvm::zip_equal(other, row), [](auto pair) {
+        return std::get<0>(pair) >= std::get<1>(pair);
+      });
+    });
+    if (!dominated)
+      kept.push_back(std::move(row));
+  }
+  return kept;
+}
+
+FailureOr<std::optional<MemoryAccount::KernelBuffers>>
+AccountBuilder::kernelBuffersOf(DistributedKernelOp kernel, unsigned point) {
+  Block &body = kernel.getBody().front();
+  llvm::SmallVector<Operation *> ops;
+  for (Operation &op : body.without_terminator())
+    ops.push_back(&op);
+  llvm::SmallVector<RegionBuffer> buffers = regionBuffers(ops);
+  if (buffers.empty())
+    return std::optional<MemoryAccount::KernelBuffers>();
+
+  // Each buffer's class, by the axes sharding it, and its bytes before the
+  // plan shards it.
+  MemoryAccount::KernelBuffers result{point, {}, {}};
+  std::map<llvm::SmallVector<unsigned>, unsigned> classOf;
+  llvm::SmallVector<std::pair<unsigned, double>> classBytes;
+  for (const RegionBuffer &buffer : buffers) {
+    Operation *maker = buffer.value.getOwner();
+    Layout layout;
+    if (auto shardings =
+            maker->getAttrOfType<IndexedTensorShardingPerValueAttr>(
+                "distributed.output_shardings")) {
+      FailureOr<Layout> read =
+          layoutOf(shardings.getShardings()[buffer.value.getResultNumber()],
+                   kernel.getPartitioningAxes());
+      if (failed(read))
+        return failure();
+      layout = std::move(*read);
+    }
+    auto [found, inserted] =
+        classOf.try_emplace(layout.axes, result.classes.size());
+    if (inserted)
+      result.classes.push_back(layout.axes);
+    classBytes.push_back({found->second, bytesOf(buffer.value.getType()) /
+                                             layout.physicalExtent});
+  }
+
+  // Per op, the bytes per class live there, by difference arrays.
+  llvm::SmallVector<llvm::SmallVector<double>> live(
+      ops.size() + 1, llvm::SmallVector<double>(result.classes.size(), 0));
+  for (auto [buffer, held] : llvm::zip_equal(buffers, classBytes)) {
+    live[buffer.first][held.first] += held.second;
+    live[buffer.last + 1][held.first] -= held.second;
+  }
+  live.pop_back();
+  for (size_t op = 1; op < live.size(); ++op)
+    for (size_t index = 0; index < result.classes.size(); ++index)
+      live[op][index] += live[op - 1][index];
+  result.fullest = undominatedRows(std::move(live));
+  if (result.fullest.empty())
+    return std::optional<MemoryAccount::KernelBuffers>();
+  return std::optional<MemoryAccount::KernelBuffers>(std::move(result));
 }
 
 } // namespace
@@ -383,6 +470,12 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
       }
     }
     account.kernelReads.push_back(std::move(reads));
+    FailureOr<std::optional<KernelBuffers>> buffers =
+        builder.kernelBuffersOf(kernel, point);
+    if (failed(buffers))
+      return failure();
+    if (*buffers)
+      account.kernelBuffers.push_back(std::move(**buffers));
   }
   // The pairs of axes an edge relates within a dimension.
   std::set<std::pair<unsigned, unsigned>> pairs;
@@ -514,7 +607,34 @@ MemoryAccount::heldCopies(const Plan &plan) const {
   return ranges;
 }
 
-llvm::SmallVector<double> MemoryAccount::held(const Plan &plan) const {
+namespace {
+
+// The most bytes `kernel`'s buffers hold at one of its kept ops under
+// `shards`.
+double buffersHeldUnder(const MemoryAccount::KernelBuffers &kernel,
+                        const AxisShards &shards) {
+  llvm::SmallVector<double> divisors;
+  for (llvm::ArrayRef<unsigned> axes : kernel.classes)
+    divisors.push_back(tileOf(1, axes, shards));
+  double most = 0;
+  for (llvm::ArrayRef<double> op : kernel.fullest) {
+    double held = 0;
+    for (auto [bytes, scale] : llvm::zip_equal(op, divisors))
+      held += bytes * scale;
+    most = std::max(most, held);
+  }
+  return most;
+}
+
+} // namespace
+
+double MemoryAccount::buffersHeld(const Plan &plan,
+                                  const KernelBuffers &kernel) const {
+  return buffersHeldUnder(kernel, shardsOf(plan, axisPrimes.size()));
+}
+
+llvm::SmallVector<double> MemoryAccount::held(const Plan &plan,
+                                              bool withBuffers) const {
   AxisShards shards = shardsOf(plan, axisPrimes.size());
   // Interval adds as a difference array, then a prefix sum.
   llvm::SmallVector<double> held(pointSteps.size() + 1, 0);
@@ -530,6 +650,12 @@ llvm::SmallVector<double> MemoryAccount::held(const Plan &plan) const {
     held[range->first] += tile;
     held[range->second + 1] -= tile;
   }
+  if (withBuffers)
+    for (const KernelBuffers &kernel : kernelBuffers) {
+      double tile = buffersHeldUnder(kernel, shards);
+      held[kernel.point] += tile;
+      held[kernel.point + 1] -= tile;
+    }
   for (size_t point = 1; point < held.size(); ++point)
     held[point] += held[point - 1];
   held.pop_back();
@@ -582,6 +708,14 @@ llvm::SmallVector<bool> hotAxes(const MemoryAccount &account,
     if (anyHot(tensor.first, tensor.last))
       for (unsigned axis : tensor.axes)
         hot[axis] = true;
+  for (const MemoryAccount::KernelBuffers &kernel : account.getKernelBuffers())
+    if (anyHot(kernel.point, kernel.point))
+      for (auto [index, axes] : llvm::enumerate(kernel.classes))
+        if (llvm::any_of(kernel.fullest, [&](llvm::ArrayRef<double> op) {
+              return op[index] > 0;
+            }))
+          for (unsigned axis : axes)
+            hot[axis] = true;
   for (auto [copy, range] :
        llvm::zip_equal(account.getCopies(), account.heldCopies(plan))) {
     if (!range || !anyHot(range->first, range->second))

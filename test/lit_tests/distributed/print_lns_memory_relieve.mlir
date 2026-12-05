@@ -93,17 +93,24 @@ module {
 
 // -----
 
-// relieve_two_peaks: two chains run one after the other, each holding a
-// 1600-byte tensor (axis 0 for the first, axis 3 for the second) at two points
-// of its own, so four points hold 1608 to 1612 bytes. A digit of axis 3
-// halves the second chain's two points (relief 2 * 612) and one of axis 0 the
-// first's (relief 608 + 612). Relief takes both. Each step leaves the other
-// chain's points as full as before, so a rule scoring the fullest point would
-// take neither.
+// relieve_two_peaks: two chains run one after the other (axis 0 for the
+// first, axis 3 for the second). Each broadcasts a scalar to a 1600-byte
+// tensor b and takes its exponential e in one kernel, so b is that kernel's
+// buffer, and e is held into the next kernel, which reduces it. Each chain
+// holds 3208 to 3212 bytes at its first point and 1612 at its second.
+//  - A digit of axis 3 halves the second chain: relief 1600 + 612 = 2212.
+//  - One of axis 0 halves the first: 1600 + 612, less the 4-byte partial sum
+//    the second chain's reduction then holds a copy of: 2208.
+//  - A second digit of each brings its first point under the target: 616,
+//    then 608.
+// Each step leaves the other chain's points as full as before, so a rule
+// scoring the fullest point would take none of them.
 // CHECK-LABEL: remark: relief of [] to 1000
-// CHECK-NEXT: place 3:2 in new relief 1224
-// CHECK-NEXT: place 0:2 in 0 relief 1220
-// CHECK-NEXT: fits [2:{0,3}]
+// CHECK-NEXT: place 3:2 in new relief 2212
+// CHECK-NEXT: place 0:2 in 0 relief 2208
+// CHECK-NEXT: place 3:2 in new relief 616
+// CHECK-NEXT: place 0:2 in 1 relief 608
+// CHECK-NEXT: fits [2:{0,3} 2:{0,3}]
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>
   func.func @main(%x: tensor<f32>) -> (tensor<f32>) {
@@ -145,12 +152,14 @@ module {
 
 // relieve_no_relief: on 2x3 devices a digit of axis 3 (the broadcast
 // tensors' first dimension) takes the one mesh digit of 2 and halves the
-// 16 KiB tensors, relief 16408, yet two points still overflow. What remains
+// 16 KiB tensors: b, the first kernel's buffer, and e, held into the
+// reduction. Relief is 16392 at the first kernel and 8208 at the reduction,
+// 24600, yet two points still overflow. What remains
 // placeable relieves nothing, such as axis 4's digit of 3, which shards only
 // the 12-byte result where nothing overflows, so relief stops unfit rather
 // than take it.
 // ZERO: :[[@LINE+3]]:1: remark: relief of [] to 1000
-// ZERO-NEXT: place 3:2 in new relief 16408
+// ZERO-NEXT: place 3:2 in new relief 24600
 // ZERO-NEXT: unfit [2:{3}]
 module {
   sdy.mesh @mesh = <["x"=2, "y"=3]>

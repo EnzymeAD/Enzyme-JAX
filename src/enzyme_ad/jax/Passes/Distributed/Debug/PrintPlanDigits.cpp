@@ -1120,8 +1120,9 @@ struct PrintPlanDigitsPass
     // As in the search, the memory budget binds only under a capacity.
     // heldPeak counts no bytes every point holds, so neither does the budget:
     // the account's least point stands in for those bytes, at least main's
-    // arguments, so the budget errs low.
-    SmallVector<double> pointHeld = account->held(given);
+    // arguments, so the budget errs low. Like heldPeak, it holds no kernel
+    // buffers.
+    SmallVector<double> pointHeld = account->held(given, /*withBuffers=*/false);
     if (built.capacity && !pointHeld.empty()) {
       options.tileBytes = memory.outputBytes;
       options.capacity =
@@ -1849,6 +1850,12 @@ struct PrintPlanDigitsPass
       return std::to_string(std::llround(value));
     };
 
+    llvm::DenseMap<unsigned, const lns::MemoryAccount::KernelBuffers *>
+        buffersAt;
+    for (const lns::MemoryAccount::KernelBuffers &kernel :
+         account->getKernelBuffers())
+      buffersAt[kernel.point] = &kernel;
+
     InFlightDiagnostic remark = moduleOp.emitRemark();
     remark << "memory: capacity "
            << (built.capacity ? std::to_string(*built.capacity) : "none");
@@ -1858,7 +1865,11 @@ struct PrintPlanDigitsPass
         remark << "end";
       else
         remark << "step " << step;
-      remark << ": held " << bytes(held[point]) << " copies [";
+      remark << ": held " << bytes(held[point]);
+      if (const lns::MemoryAccount::KernelBuffers *kernel =
+              buffersAt.lookup(point))
+        remark << " buffers " << bytes(account->buffersHeld(given, *kernel));
+      remark << " copies [";
       llvm::SmallVector<std::string> copies;
       for (auto [copy, range] : llvm::zip_equal(account->getCopies(), ranges))
         if (range && range->first <= point && point <= range->second)

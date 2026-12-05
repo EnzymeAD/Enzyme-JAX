@@ -193,7 +193,7 @@ EventMemory eventMemory(const MemoryAccount &account, const Plan &plan,
   for (const MemoryAccount::Copy &copy : account.getCopies())
     tileOfStep[copy.step] = account.tile(plan, copy.bytes, copy.axes);
 
-  SmallVector<double> held = account.held(plan);
+  SmallVector<double> held = account.held(plan, /*withBuffers=*/false);
   ArrayRef<unsigned> points = account.getPointSteps();
   assert(llvm::is_sorted(points) && "points are in program order");
   EventMemory memory;

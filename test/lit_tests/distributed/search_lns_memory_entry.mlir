@@ -11,8 +11,8 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=300 memory-check=true log-progress=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=NOCAP
 
 // Entry plans under a device memory capacity, on print_lns_memory.mlir's
-// chain, whose plans hold 768 to 2048 bytes at their fullest point; nothing
-// sharded holds 2048. Each check prefix is one case, and each run compares
+// chain, whose plans hold up to 2560 bytes at their fullest point; nothing
+// sharded holds 2560. Each check prefix is one case, and each run compares
 // every evaluated plan's account with its parts. No winner is pinned.
 
 // entry_overflowing_start: nothing sharded overflows a capacity of 1000 bytes,
@@ -28,14 +28,15 @@
 // entry_unfit: no plan fits 1 byte, so every entry plan is the draw of least
 // overflow, then violation, among its draws (4 for the start plan), walked by
 // barred repairs (entry-kicks) that cannot bring it to fit, and the answer's
-// overflow is warned about. The least violation any plan has is 1277 bytes:
+// overflow is warned about. The least violation any plan has is 1405 bytes:
 // on two mesh digits every tensor is at best a quarter, 128 bytes, held 3, 4
-// and 3 deep at the three points (383 + 511 + 383). Relief reaches it from
+// and 3 deep at the three points, and the second also holds its kernel's
+// buffer (383 + 639 + 383). Relief reaches it from
 // every draw on this chain, and the walk's plans are relief's too, so the
 // start plan has it whichever draw it keeps.
 // UNFIT: warning: distributed-search-strategies: the plan search's answer overflows the device memory capacity by {{[1-9][0-9]*}} bytes
 // UNFIT: lns memory: capacity 1, {{.*}} entry plans 0, entry unfit {{[1-9][0-9]*}}, entry draws {{[1-9][0-9]*}}, entry kicks {{[1-9][0-9]*}}, entry walked fit 0,
-// UNFIT: lns start: entry plan, draws 4, unfit, violation 1277{{$}}
+// UNFIT: lns start: entry plan, draws 4, unfit, violation 1405{{$}}
 
 // entry_no_walk_when_fit: as entry_fit_short_of_target, every entry plan
 // fits, so the walk (entry-kicks) never runs and draws no random number: the

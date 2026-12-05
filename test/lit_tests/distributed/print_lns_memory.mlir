@@ -7,19 +7,21 @@
 // prefix, and each compares the account with the plan's parts.
 //
 // The program: k1 (step 0) negates main's argument a into x, an edge (step 1)
-// gives x's second dimension a new logical axis, and k2 (step 2) adds the
-// edge's output and main's argument w into z, which main returns. Every
-// tensor is 8x16 f32, 512 bytes. Logical axes: 0 is the first dimension of
+// gives x's second dimension a new logical axis, and k2 (step 2) takes y, the
+// exponential of the edge's output, and adds main's argument w into z, which
+// main returns. y never leaves k2, so it is k2's buffer. Every tensor is 8x16
+// f32, 512 bytes. Logical axes: 0 is the first dimension of
 // every tensor, 1 the second of a and x, 2 the second of the edge's output, w
 // and z. The points are k1, k2 and end.
 
 // memory_unsharded: every tile is whole. a and w are held at every point, x
 // from k1 to k2, which reads it through the edge, and z from k2 to end, which
 // returns it. Nothing sharded makes the edge an identity, so there is no copy:
-// 512 * 3 at k1, 512 * 4 at k2, 512 * 3 at end. No capacity, no overflow line.
+// 512 * 3 at k1, 512 * 4 and the buffer y 512 at k2, 512 * 3 at end. No
+// capacity, no overflow line.
 // NONE: remark: memory: capacity none
 // NONE-NEXT: point 0 step 0: held 1536 copies []{{$}}
-// NONE-NEXT: point 1 step 2: held 2048 copies []{{$}}
+// NONE-NEXT: point 1 step 2: held 2560 buffers 512 copies []{{$}}
 // NONE-NEXT: point 2 end: held 1536 copies []{{$}}
 // NONE-NOT: overflow
 // NONE: remark: memory matches the parts
@@ -28,26 +30,26 @@
 // reads axis 1 in group 0 and its output reads axis 2 in none, so the edge
 // moves data and k2 holds a copy of its output, whole: 512 bytes.
 //  - k1: a 256 + w 512 + x 256 = 1024;
-//  - k2: a 256 + w 512 + x 256 + copy 512 + z 512 = 2048;
+//  - k2: a 256 + w 512 + x 256 + copy 512 + z 512 + buffer y 512 = 2560;
 //  - end: a 256 + w 512 + z 512 = 1280.
 // The mesh's capacity of 1200 lies between k1 and the others: the overflow is
-// 2048 - 1200 = 848, the violation 848 + 80 = 928.
+// 2560 - 1200 = 1360, the violation 1360 + 80 = 1440.
 // BREAK: remark: memory: capacity 1200
 // BREAK-NEXT: point 0 step 0: held 1024 copies []{{$}}
-// BREAK-NEXT: point 1 step 2: held 2048 copies [1:512]{{$}}
+// BREAK-NEXT: point 1 step 2: held 2560 buffers 512 copies [1:512]{{$}}
 // BREAK-NEXT: point 2 end: held 1280 copies []{{$}}
-// BREAK-NEXT: overflow 848 violation 928
+// BREAK-NEXT: overflow 1360 violation 1440
 // BREAK: remark: memory matches the parts
 
 // memory_same_group: axes 1 and 2 in one group read the same mesh digit, so
 // the edge is an identity and holds no copy, and every tensor is halved:
-// 256 * 3 at k1, 256 * 4 at k2, 256 * 3 at end. Only k2 passes the capacity
-// of 1000, by 24 bytes.
+// 256 * 3 at k1, 256 * 4 and the buffer y 256 at k2, 256 * 3 at end. Only k2
+// passes the capacity of 1000, by 280 bytes.
 // SAME_GROUP: remark: memory: capacity 1000
 // SAME_GROUP-NEXT: point 0 step 0: held 768 copies []{{$}}
-// SAME_GROUP-NEXT: point 1 step 2: held 1024 copies []{{$}}
+// SAME_GROUP-NEXT: point 1 step 2: held 1280 buffers 256 copies []{{$}}
 // SAME_GROUP-NEXT: point 2 end: held 768 copies []{{$}}
-// SAME_GROUP-NEXT: overflow 24 violation 24
+// SAME_GROUP-NEXT: overflow 280 violation 280
 // SAME_GROUP: remark: memory matches the parts
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>

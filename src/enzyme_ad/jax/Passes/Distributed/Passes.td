@@ -2208,7 +2208,7 @@ def PrintPlanDigitsPass
     step, then `end`.
 
       memory: capacity <bytes>|none
-        point <i> step <s>|end: held <bytes> copies [<edge step>:<bytes> ...]
+        point <i> step <s>|end: held <bytes> [buffers <bytes>] copies [<edge step>:<bytes> ...]
         overflow <bytes> violation <bytes>
 
     Held counts:
@@ -2219,7 +2219,10 @@ def PrintPlanDigitsPass
       plan, from the first point after the edge through its last use. A
       kernel or `end` reading it uses it at that point. An edge reading it
       uses it through the first point after that edge if that edge moves
-      data, else through that edge's own last use.
+      data, else through that edge's own last use;
+    - at a kernel step, `buffers`: the most that the values its body makes
+      and reads itself hold at one body op, each from its op through its last
+      reader in the body (printed only when the body has such values).
 
     Tiles are global bytes over the primes the plan shards of each logical
     axis. The overflow is the most held less the capacity, and the violation
