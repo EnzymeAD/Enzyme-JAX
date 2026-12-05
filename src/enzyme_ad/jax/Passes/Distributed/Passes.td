@@ -1381,11 +1381,16 @@ def ScoreExportedProgramPass
 
     Preparation, on the copy:
       1. Every func.call into the entry is inlined.
-      2. CSE, then canonicalization with region simplification off.
-      3. What it can't price is diagnosed as an error: stablehlo.while,
-         stablehlo.case and stablehlo.if (unless a case's index is a lookup
-         of partition_id in constants, below), a call left after inlining, a
-         collective kind without a normal form, and non-static shapes.
+      2. A stablehlo.while of a constant trip count (an induction variable
+         compared against a constant) is unrolled, so each trip is priced,
+         collectives in the body included. A checkpoint segment loop, or one
+         holding such a loop, stays rolled.
+      3. CSE, then canonicalization with region simplification off.
+      4. What it can't price is diagnosed as an error: a stablehlo.while
+         left rolled, stablehlo.case and stablehlo.if (unless a case's index
+         is a lookup of partition_id in constants, below), a call left after
+         inlining, a collective kind without a normal form, and non-static
+         shapes.
 
     A program that branches on the device, as a merged pipeline program runs
     each submesh's stage in a stablehlo.case indexed by a constant table read

@@ -737,6 +737,11 @@ struct ScoreExportedProgramPass
     : public impl::ScoreExportedProgramPassBase<ScoreExportedProgramPass> {
   using ScoreExportedProgramPassBase::ScoreExportedProgramPassBase;
 
+  void getDependentDialects(DialectRegistry &registry) const override {
+    ScoreExportedProgramPassBase::getDependentDialects(registry);
+    addScoringPreparationDialects(registry);
+  }
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
     FailureOr<CostSetup> setup = resolveCostSetup(module);

@@ -5,9 +5,9 @@
 
 // What exported-program scoring can't price is an error at the op.
 
-// A while loop's body would be priced per iteration. The reference, which
-// sums top-level ops, rejects it too.
-// REFERENCE: error: exported-program scoring can't price stablehlo.while
+// A while loop whose limit is not a constant can't be unrolled, so its trips
+// can't be priced. The reference, which sums top-level ops, rejects it too.
+// REFERENCE: error: exported-program scoring can't price stablehlo.while: its trip count is not a known constant
 //
 // A named entry must be a function of the module.
 // ENTRY: error: the scoring entry @missing is not a function of the module
@@ -15,10 +15,55 @@ distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_c
 
 func.func @main(%x: tensor<4xf32>, %n: tensor<i64>) -> tensor<4xf32> {
   %zero = stablehlo.constant dense<0> : tensor<i64>
-  // expected-error @below {{exported-program scoring can't price stablehlo.while: its body would be priced per iteration}}
+  // expected-error @below {{exported-program scoring can't price stablehlo.while: its trip count is not a known constant}}
   %r:2 = stablehlo.while(%i = %zero, %v = %x) : tensor<i64>, tensor<4xf32>
     cond {
       %c = stablehlo.compare LT, %i, %n : (tensor<i64>, tensor<i64>) -> tensor<i1>
+      stablehlo.return %c : tensor<i1>
+    } do {
+      %one = stablehlo.constant dense<1> : tensor<i64>
+      %j = stablehlo.add %i, %one : tensor<i64>
+      %w = stablehlo.negate %v : tensor<4xf32>
+      stablehlo.return %j, %w : tensor<i64>, tensor<4xf32>
+    }
+  return %r#1 : tensor<4xf32>
+}
+
+// -----
+
+// A limit that is only bounded is not unrolled to its bound: the loop's trips
+// are still unknown.
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+
+func.func @main(%x: tensor<4xf32>, %n: tensor<i64> {enzymexla.bounds = [1, 4]}) -> tensor<4xf32> {
+  %zero = stablehlo.constant dense<0> : tensor<i64>
+  // expected-error @below {{exported-program scoring can't price stablehlo.while: its trip count is not a known constant}}
+  %r:2 = stablehlo.while(%i = %zero, %v = %x) : tensor<i64>, tensor<4xf32>
+    cond {
+      %c = stablehlo.compare LT, %i, %n : (tensor<i64>, tensor<i64>) -> tensor<i1>
+      stablehlo.return %c : tensor<i1>
+    } do {
+      %one = stablehlo.constant dense<1> : tensor<i64>
+      %j = stablehlo.add %i, %one : tensor<i64>
+      %w = stablehlo.negate %v : tensor<4xf32>
+      stablehlo.return %j, %w : tensor<i64>, tensor<4xf32>
+    }
+  return %r#1 : tensor<4xf32>
+}
+
+// -----
+
+// A loop of a constant trip count that unrolling leaves alone, as it leaves a
+// checkpoint segment loop, is reported with its trips.
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+
+func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+  %zero = stablehlo.constant dense<0> : tensor<i64>
+  %three = stablehlo.constant dense<3> : tensor<i64>
+  // expected-error @below {{exported-program scoring can't price stablehlo.while of 3 trips: preparation could not unroll it}}
+  %r:2 = stablehlo.while(%i = %zero, %v = %x) : tensor<i64>, tensor<4xf32> attributes {enzymexla.checkpoint_segment}
+    cond {
+      %c = stablehlo.compare LT, %i, %three : (tensor<i64>, tensor<i64>) -> tensor<i1>
       stablehlo.return %c : tensor<i1>
     } do {
       %one = stablehlo.constant dense<1> : tensor<i64>

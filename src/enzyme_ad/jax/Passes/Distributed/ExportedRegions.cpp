@@ -5,8 +5,10 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/CostCache.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
+#include "src/enzyme_ad/jax/Implementations/WhileLoopInfo.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/DistributedToStablehlo.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ExportedDeviceClasses.h"
+#include "src/enzyme_ad/jax/Passes/Passes.h"
 
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/IR/Builders.h"
@@ -399,11 +401,26 @@ void makeScoringEntryPublic(ModuleOp module, func::FuncOp entry) {
 void addScoringPreparationPasses(OpPassManager &pipeline) {
   pipeline.addPass(createInlinerPass(
       /*opPipelines=*/{}, /*defaultPipelineBuilder=*/[](OpPassManager &) {}));
+  // Scoring prices the entry's top-level ops, so a loop is unrolled: each
+  // trip's copy of the body is priced, its collectives are timed where that
+  // trip issues them, and its values are held in the memory account as
+  // straight-line code's are. Only constant trip counts are unrolled
+  // (maxBoundedIterations=0): a limit that is merely bounded would price the
+  // bound, so that loop stays rolled and diagnoseUnpriceable rejects it.
+  EnzymeHLOUnrollPassOptions unroll;
+  unroll.maxBoundedIterations = 0;
+  pipeline.addPass(createEnzymeHLOUnrollPass(unroll));
   pipeline.addPass(createCSEPass());
   GreedyRewriteConfig canonicalizeConfig;
   canonicalizeConfig.setRegionSimplificationLevel(
       GreedySimplifyRegionLevel::Disabled);
   pipeline.addPass(createCanonicalizerPass(canonicalizeConfig));
+}
+
+void addScoringPreparationDialects(DialectRegistry &registry) {
+  OpPassManager preparation(ModuleOp::getOperationName());
+  addScoringPreparationPasses(preparation);
+  preparation.getDependentDialects(registry);
 }
 
 LogicalResult prepareForScoring(ModuleOp copy, func::FuncOp entry) {
@@ -421,8 +438,13 @@ LogicalResult diagnoseUnpriceable(func::FuncOp entry,
       op->emitError() << "exported-program scoring can't price " << message;
       failed = true;
     };
-    if (isa<stablehlo::WhileOp>(op))
-      return fail("stablehlo.while: its body would be priced per iteration");
+    if (auto whileOp = dyn_cast<stablehlo::WhileOp>(op)) {
+      WhileLoopInfo info(whileOp);
+      if (info.computeInfo().failed() || !info.isValid() || !info.isConstant())
+        return fail("stablehlo.while: its trip count is not a known constant");
+      return fail("stablehlo.while of " + Twine(info.getConstantNumIters()) +
+                  " trips: preparation could not unroll it");
+    }
     // A resolved case is priced per device class; its results still get the
     // shape check below, as a branch may return an outside value unchecked.
     bool resolvedCase = false;

@@ -245,6 +245,11 @@ struct ScheduleExportedProgramPass
           ScheduleExportedProgramPass> {
   using ScheduleExportedProgramPassBase::ScheduleExportedProgramPassBase;
 
+  void getDependentDialects(DialectRegistry &registry) const override {
+    ScheduleExportedProgramPassBase::getDependentDialects(registry);
+    addScoringPreparationDialects(registry);
+  }
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
     std::optional<ScheduleMode> mode =

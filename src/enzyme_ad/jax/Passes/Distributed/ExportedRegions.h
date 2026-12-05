@@ -197,19 +197,23 @@ bool isBigTicket(const ExportedRegion &region, double threshold);
 //  - makeScoringEntryPublic makes `entry` the one public function of
 //    `module`;
 //  - addScoringPreparationPasses adds the passes that inline every call into
-//    it and simplify the module as a kernel module is simplified (CSE, then
-//    canonicalization with region simplification off).
+//    it, unroll each stablehlo.while of a constant trip count other than a
+//    checkpoint segment loop, and simplify the module as a kernel module is
+//    simplified (CSE, then canonicalization with region simplification off).
 // prepareForScoring does both on `copy`, a module no pass is running on.
+// A pass that prepares a module adds addScoringPreparationDialects to its
+// dependent dialects, as a nested pipeline can't load dialects while it runs.
 void makeScoringEntryPublic(ModuleOp module, func::FuncOp entry);
 void addScoringPreparationPasses(OpPassManager &pipeline);
+void addScoringPreparationDialects(DialectRegistry &registry);
 LogicalResult prepareForScoring(ModuleOp copy, func::FuncOp entry);
 
 // Emits an error at each op of `entry`, a prepared entry, that scoring can't
-// price (loops, branches, calls left after inlining, non-static shapes), and
-// fails if there is one. Collective kinds are left to the decoder. With
-// `devices`, a stablehlo.case on partition_id that takes a known branch on each
-// of that many devices is priced per device class (ExportedDeviceClasses.h);
-// without it, every branch is an error.
+// price (loops preparation left rolled, branches, calls left after inlining,
+// non-static shapes), and fails if there is one. Collective kinds are left to
+// the decoder. With `devices`, a stablehlo.case on partition_id that takes a
+// known branch on each of that many devices is priced per device class
+// (ExportedDeviceClasses.h); without it, every branch is an error.
 LogicalResult diagnoseUnpriceable(func::FuncOp entry,
                                   std::optional<unsigned> devices);
 

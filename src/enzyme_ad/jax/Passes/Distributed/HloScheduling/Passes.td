@@ -21,10 +21,11 @@ def ScheduleExportedProgramPass
 
     The pass:
       1. prepares the module as the scorer prepares its copy (entry public,
-         calls inlined, CSE, canonicalization) and diagnoses what the scorer
-         can't price, and send and recv, which it can't schedule. Every other
-         function is made private, and the inliner drops those nothing
-         references, so the output holds the entry alone;
+         calls inlined, constant-trip loops unrolled, CSE, canonicalization)
+         and diagnoses what the scorer can't price, and send and recv, which
+         it can't schedule. Every other function is made private, and the
+         inliner drops those nothing references, so the output holds the
+         entry alone;
       2. converts the entry to HLO, each op tagged so that its instructions
          can be traced back to it, and makes every collective an async
          start/done pair;
