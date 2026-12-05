@@ -201,10 +201,10 @@ private:
                               const Skeleton &skeleton, unsigned segment,
                               const JointLayout &joint);
 
-  // The atom of non-relayout term `term` of `state`'s skeleton at
-  // `assignment`, priced through its kernel when it has one.
-  Atom termAtom(SkeletonState &state, unsigned term,
-                const TermAssignment &assignment);
+  // The atom of non-relayout term `term` of `state`'s skeleton at packed
+  // layout `layout` (its slice of a segment's facts), priced through its
+  // kernel when it has one.
+  Atom termAtom(SkeletonState &state, unsigned term, ArrayRef<uint8_t> layout);
   // The atoms of a plan's items, each laid out at `layouts` (which needs to
   // set only the segments the item's tensors are in).
   Atom handoffAtom(const DerivationUnit &unit, const Skeleton &skeleton,
