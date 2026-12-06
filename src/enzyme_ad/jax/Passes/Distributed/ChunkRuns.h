@@ -543,8 +543,11 @@ struct HeldMemory {
 // - a charged split or join is device time, two passes of its bytes over
 //   memory; a free one takes none;
 // - a chain of collectives outside the run that a join releases later, or
-//   whose steps in the streams finish later than they ran, takes the largest
-//   such delay off `g` once when no kernel of the window reads it.
+//   whose steps in the streams finish later than they ran, takes the part of
+//   its largest such delay beyond its slack off `g` once, when no kernel of
+//   the window reads it: the slack runs from the chain's last finishing step
+//   to its first kernel reader's start in the frozen rollout, or to the
+//   program's end when nothing reads it.
 // A candidate whose window spans more than `windowEvents` list events is not
 // scored (RunCandidate::windowCapped).
 //

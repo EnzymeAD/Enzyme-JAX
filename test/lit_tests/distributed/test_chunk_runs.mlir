@@ -980,17 +980,43 @@ module @credit_at_count_6 attributes {distributed.test_chunk_runs = "launch 1000
 
 // -----
 
-// A run's chunks take the places of a collective outside the run. c, released
-// at c1's finish (31500) onto an idle x, moves 32500..37500. The producer run
-// at k = 8 releases e's chunks from 11000, one each 10000, so c finds both
-// places of x taken, follows e's chunk 2 and finishes at 47000, 9500 late;
-// e's chunks 3 to 7 then follow c, 5000 later each, so o starts at 97000
-// against 162000. z, after the window, reads c, so its delay comes off g:
-// 65000 - 9500 = 55500.
+// A run's chunks take the places of a collective outside the run, and the
+// part of its delay beyond its chain's slack comes off g. c, released at c1's
+// finish (31500) onto an idle x, moves 32500..37500. The producer run at k = 8
+// releases e's chunks from 11000, one each 10000, so c finds both places of x
+// taken, follows e's chunk 2 and finishes at 47000, 9500 late; e's chunks 3
+// to 7 then follow c, 5000 later each, so o starts at 97000 against 162000.
+// Nothing reads c's chain, whose last step c2 finishes at 168500, so its
+// slack runs to the program's end at 172010: 3510. g = 65000 - (9500 - 3510)
+// = 59010.
 // CHECK-LABEL: chunk runs @neighbour_delayed_by_chunks
-// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] g 55500{{$}}
+// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] g 59010{{$}}
 // CHECK: run 0 a@1x8: [p:8 e:8]{{$}}
-module @neighbour_delayed_by_chunks attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op s seconds 1000; event c1 uses y:29500 latency 1000 after s; event c uses x:5000 latency 1000 after c1; op p seconds 80000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 10000 after e; op z seconds 10 after o,c"} {
+module @neighbour_delayed_by_chunks attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op s seconds 1000; event c1 uses y:29500 latency 1000 after s; event c uses x:5000 latency 1000 after c1; event c2 uses y:130000 latency 1000 after c; op p seconds 80000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 10000 after e; op z seconds 10 after o"} {
+}
+
+// -----
+
+// As @neighbour_delayed_by_chunks, with z, now 1000 long, reading c2: the
+// chain's slack runs to z's start at 172000, 3500, not to the program's end
+// at 173000. g = 65000 - (9500 - 3500) = 59000.
+// CHECK-LABEL: chunk runs @neighbour_delayed_read_within_slack
+// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] g 59000{{$}}
+module @neighbour_delayed_read_within_slack attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link y 1 in-flight 2; op s seconds 1000; event c1 uses y:29500 latency 1000 after s; event c uses x:5000 latency 1000 after c1; event c2 uses y:130000 latency 1000 after c; op p seconds 80000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 10000 after e; op z seconds 1000 after o,c2"} {
+}
+
+// -----
+
+// A delayed chain read long after it finishes is charged nothing. At k = 8
+// the producer side's chunks delay h, which c releases, by 20250 on x. n,
+// the only reader of h, starts at 192000, so h's slack is far above the
+// delay, and the two-sided run's g is its time alone, 78750, above the
+// consumer-only run's 70000.
+// CHECK-LABEL: chunk runs @delayed_chain_with_slack
+// CHECK: candidate at o: two-sided a@1x8 k 8 budget 92571.4 items [p e o] g 78750{{$}}
+// CHECK: candidate at o: consumer a@1x8 k 8 budget 80000 items [e o] g 70000{{$}}
+// CHECK: run 0 a@1x8: [p:8 e:8 o:8]{{$}}
+module @delayed_chain_with_slack attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 1; link y 1 in-flight 1; op a seconds 1000; event c uses y:2000 latency 1000 after a; event h uses x:2000 latency 1000 after c; op p seconds 10000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e carries a@1x8; op n seconds 10 after h"} {
 }
 
 // -----
@@ -1013,7 +1039,8 @@ module @outside_never_earlier attributes {distributed.test_chunk_runs = "launch 
 // A collective on a link the run doesn't use stays out of the streams. y
 // moves on w only; q, which releases it, runs 2000 late in the windows with
 // p's chunks (8 x 1500 against 10000), but y's delay is not the run's, so
-// every candidate's g is as without y.
+// every candidate's g is as without y. y finishes after o, so it has no
+// slack and any delay charged to it would show in g.
 // CHECK-LABEL: chunk runs @negative_no_holder_same_scores
 // CHECK: candidate at o: producer a@1x8 k 2 budget 80000 items [p e] g 4857.14{{$}}
 // CHECK: candidate at o: two-sided a@1x8 k 2 budget 152000 items [p e o] g 44857.1{{$}}
@@ -1024,7 +1051,7 @@ module @outside_never_earlier attributes {distributed.test_chunk_runs = "launch 
 // CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] g 8500{{$}}
 // CHECK: candidate at o: two-sided a@1x8 k 8 budget 86857.1 items [p e o] g 74000{{$}}
 // CHECK: candidate at o: consumer a@1x8 k 8 budget 80000 items [e o] g 70000{{$}}
-module @negative_no_holder_same_scores attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link w 1 in-flight 2; op p seconds 10000 chunk 1500 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op q seconds 5000; event y uses w:20000 latency 1000 after q; op o seconds 100000 after e carries a@1x8; op z seconds 10 after o,y"} {
+module @negative_no_holder_same_scores attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link w 1 in-flight 2; op p seconds 10000 chunk 1500 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op q seconds 5000; event y uses w:180000 latency 1000 after q; op o seconds 100000 after e carries a@1x8; op z seconds 10 after o,y"} {
 }
 
 // -----
@@ -1056,10 +1083,11 @@ module @release_tie_in_layout_order attributes {distributed.test_chunk_runs = "l
 
 // A held chain issued at a run item follows the group in the layout, so at
 // k = 4 e's last chunk, released with f at p's last chunk (21000), goes
-// ahead of f. f, read only by z after the window, then finishes 29000 past
-// its rollout finish, which comes off g: 72000 - 29000 = 43000.
+// ahead of f, and o's last chunk ends at 81000: g = 72000. f then finishes
+// 29000 past its rollout finish, which its slack absorbs: z, its only
+// reader, starts at 153000, 101000 after f finished in the rollout.
 // CHECK-LABEL: chunk runs @issue_point_after_group
-// CHECK: candidate at o: two-sided a@1x4 k 4 budget 54666.7 items [p e o] g 43000{{$}}
+// CHECK: candidate at o: two-sided a@1x4 k 4 budget 54666.7 items [p e o] g 72000{{$}}
 module @issue_point_after_group attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 1; op q seconds 1000; op p seconds 20000 carries a@1x4; event f uses x:30000 latency 1000 after q issue p; event e uses x:40000 latency 1000 after p carries a@1x4; op o seconds 60000 after e carries a@1x4; op z seconds 10 after o,f"} {
 }
 

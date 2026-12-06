@@ -239,15 +239,18 @@ walkHoldEdges(const EventList &events, const FrozenTimes &times, unsigned last,
   return holder;
 }
 
-// Whether the collective chain from `head` had the slack the schedule needs
-// to hold it, by the frozen times: its first kernel reader starts at least
-// ScheduleOptions::holdMargin of its own time after its step that finished
-// last does, or nothing reads it. This is the bar at which R3 starts a hold
-// (isHoldable in LnsSchedule.cpp), read after the fact.
-bool chainHadSlack(const EventList &events, const FrozenTimes &times,
-                   const Machine &machine,
-                   ArrayRef<SmallVector<unsigned>> readers, unsigned head) {
-  SmallVector<unsigned> chain = chainStartingAt(events, readers, head);
+// The slack of a collective chain (its steps, from chainStartingAt) by the
+// frozen times: how much later its step that finished last, `last`, could
+// have finished before its first kernel reader starts. Infinite when nothing
+// reads the chain.
+struct ChainSlack {
+  unsigned last;
+  double seconds;
+};
+
+ChainSlack chainSlack(const EventList &events, const FrozenTimes &times,
+                      ArrayRef<SmallVector<unsigned>> readers,
+                      ArrayRef<unsigned> chain) {
   unsigned last = *llvm::max_element(chain, [&](unsigned one, unsigned other) {
     return times.finish[one] < times.finish[other];
   });
@@ -256,8 +259,7 @@ bool chainHadSlack(const EventList &events, const FrozenTimes &times,
     for (unsigned reader : readers[step])
       if (isKernel(events.events[reader]))
         firstRead = std::min(firstRead, times.start[reader]);
-  return firstRead - times.finish[last] >=
-         ScheduleOptions().holdMargin * chainSeconds(events, machine, last);
+  return {last, firstRead - times.finish[last]};
 }
 
 // The kind of `holder`, the holder of the stall of `op` on `input` with
@@ -282,7 +284,14 @@ HolderKind holderKindOf(const EventList &events, const FrozenTimes &times,
                    coStallCanJoin(events, op, input, *coStall)
                ? HolderKind::ReadJoins
                : HolderKind::ReadApart;
-  if (chainHadSlack(events, times, machine, readers(), head))
+  // Left to the schedule when the chain had the slack the schedule needs to
+  // hold it: the bar at which R3 starts a hold (isHoldable in
+  // LnsSchedule.cpp), read after the fact.
+  ArrayRef<SmallVector<unsigned>> uses = readers();
+  ChainSlack slack =
+      chainSlack(events, times, uses, chainStartingAt(events, uses, head));
+  if (slack.seconds >=
+      ScheduleOptions().holdMargin * chainSeconds(events, machine, slack.last))
     return HolderKind::LeftToSchedule;
   return HolderKind::Unread;
 }
@@ -1578,6 +1587,8 @@ public:
       llvm::stable_sort(entry.second.events, [&](unsigned one, unsigned other) {
         return times.start[one] < times.start[other];
       });
+    for (double finish : times.finish)
+      programFinish = std::max(programFinish, finish);
   }
   // `walks` reads this planner's `readers`, so a copy would read the
   // original's.
@@ -2018,7 +2029,14 @@ private:
     // Collectives outside the run that finish later than they ran, unless a
     // kernel the window times reads their chain: those a join releases later,
     // and those the streams delay, by the largest delay of their chain's
-    // steps there. A chain counts once, at the larger of the two, by its head.
+    // steps there. A chain counts once, at the larger of the two, by its head,
+    // and is charged only the part of its delay beyond its slack: a chain
+    // read long after it finished, or never read before the program ends,
+    // can finish later without delaying anything. The slack is the frozen
+    // rollout's, so the charge can err either way: a delay beyond it may
+    // already be covered by a later wait, and the run itself can move the
+    // chain's reader or the program's end earlier and so take some of the
+    // slack. The model over the whole plan judges both.
     std::map<unsigned, double> joinDelay, streamDelay;
     for (const ChunkRun::Item &item : run.items) {
       if (!layout.joinOf[item.event] || !isKernel(events.events[item.event]))
@@ -2044,8 +2062,16 @@ private:
           return isKernel(events.events[use]) && use >= begin && use < end;
         });
       });
-      if (!timed)
-        gain -= delay;
+      if (timed)
+        continue;
+      // A reader of an earlier step of a fanned-out chain can start before
+      // its last step finishes, so the slack can be negative; the charge
+      // never exceeds the delay itself.
+      ChainSlack slack = chainSlack(events, times, readers, chain);
+      double room =
+          std::max(0.0, std::min(slack.seconds,
+                                 programFinish - times.finish[slack.last]));
+      gain -= std::max(0.0, delay - room);
     }
     return {gain, overhead};
   }
@@ -2168,6 +2194,8 @@ private:
     double longest = 0;
   };
   llvm::DenseMap<unsigned, LinkEvents> byLink;
+  // When the frozen rollout's last event finishes.
+  double programFinish = 0;
 };
 
 } // namespace
