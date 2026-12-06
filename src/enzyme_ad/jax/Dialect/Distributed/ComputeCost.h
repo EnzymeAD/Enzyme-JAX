@@ -157,6 +157,16 @@ std::optional<OpCost> costOp(Operation *op);
 // element type.
 std::optional<double> staticTensorBytes(Type type);
 
+// Whether every op in `readers`, ops of `update`'s block, can be ordered
+// before `update`, so that `update` may overwrite the buffer they read. A
+// reader can't when it is the block's terminator or uses `update`'s result
+// (directly, through other ops, or inside its regions).
+//
+// Each update is judged alone: two updates, each of whose buffers is read
+// after the other update, can both pass, though their orders form a cycle and
+// XLA would copy one of the buffers.
+bool readersCanRunBefore(ArrayRef<Operation *> readers, Operation *update);
+
 struct ComputeCostSummary {
   // Sum of the per-op roofline times.
   double total = 0;

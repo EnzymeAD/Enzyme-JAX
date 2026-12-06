@@ -183,9 +183,9 @@ double inputReadBytes(const KernelLayouts &layouts, Value input,
 }
 
 // The bytes the results are written for: each distinct identity once. A view
-// of an input writes nothing. A view of a dynamic_update_slice into a view of
-// an input writes the update in place; into any other buffer, the result is
-// written whole as well.
+// of an input writes nothing. A view of a dynamic_update_slice that writes in
+// place (KernelLayouts::writesInPlace) writes the update; any other such
+// view writes the result whole as well.
 double resultWriteBytes(const KernelLayouts &layouts, Operation *terminator,
                         ValueBytes &bytes) {
   SmallVector<ElementIdentity> written;
@@ -201,8 +201,7 @@ double resultWriteBytes(const KernelLayouts &layouts, Operation *terminator,
     if (auto update =
             layout.buffer.getDefiningOp<stablehlo::DynamicUpdateSliceOp>();
         update && layout.isView()) {
-      const BufferLayout &into = layouts.of(update.getOperand());
-      if (!into.isView() || !layouts.isInput(into.buffer))
+      if (!layouts.writesInPlace(update))
         total += bytes.of(result);
       total += bytes.of(update.getUpdate());
       continue;
@@ -214,14 +213,15 @@ double resultWriteBytes(const KernelLayouts &layouts, Operation *terminator,
 
 // Whether a library call reading a view of `buffer` makes it a pass of its
 // own: `buffer` is computed in the body, by an op that fuses (an input is the
-// boundary's, a library call's result is that call's, and a constant or an
-// iota is free).
+// boundary's, a library call's result is that call's, a constant or an iota
+// is free, and an update in place is the input's storage).
 bool isFusedBuffer(const KernelLayouts &layouts, Value buffer) {
   if (layouts.isInput(buffer))
     return false;
   Operation *producer = buffer.getDefiningOp();
   return !matchPattern(producer, m_Constant()) &&
-         !isa<stablehlo::IotaOp>(producer) && !isLibraryCall(producer);
+         !isa<stablehlo::IotaOp>(producer) && !isLibraryCall(producer) &&
+         !layouts.writesInPlace(producer);
 }
 
 // The bytes moved at the boundaries of library call `call`, which runs as a
@@ -308,6 +308,25 @@ KernelLayouts::KernelLayouts(Block &body) : body(body) {
   }
   for (Operation &op : body.without_terminator())
     placeOp(op);
+  // In reverse block order: of two updates of one input, one must copy it,
+  // and the later one writes in place when it can.
+  auto updates =
+      llvm::to_vector(body.getOps<stablehlo::DynamicUpdateSliceOp>());
+  llvm::DenseSet<Value> updatedInPlace;
+  for (stablehlo::DynamicUpdateSliceOp update : llvm::reverse(updates)) {
+    const BufferLayout &into = of(update.getOperand());
+    if (!into.isView() || !isInput(into.buffer) ||
+        updatedInPlace.contains(into.buffer))
+      continue;
+    SmallVector<Operation *> otherReaders;
+    for (const LayoutReader &reader : readers(into.buffer))
+      if (reader.user != update)
+        otherReaders.push_back(reader.user);
+    if (readersCanRunBefore(otherReaders, update)) {
+      inPlaceUpdates.insert(update);
+      updatedInPlace.insert(into.buffer);
+    }
+  }
 }
 
 const BufferLayout &KernelLayouts::of(Value value) const {
@@ -400,6 +419,12 @@ SmallVector<LayoutReader> KernelLayouts::readers(Value buffer) const {
       Operation *user = body.findAncestorOpInBlock(*use.getOwner());
       if (!user)
         continue;
+      if (use.getOperandNumber() == 0 && inPlaceUpdates.contains(user)) {
+        // An update in place reads none of the buffer, and its result is the
+        // buffer.
+        pending.push_back(user->getResult(0));
+        continue;
+      }
       if (movementOps.contains(user)) {
         // An optimization_barrier passes each operand to its own result.
         pending.push_back(user->getResult(

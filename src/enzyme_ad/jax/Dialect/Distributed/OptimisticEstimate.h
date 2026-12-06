@@ -21,9 +21,11 @@ namespace mlir::enzyme::distributed {
 //   together, which read only what slices and gathers return. The inputs are
 //   the body's arguments and the values it captures from above, other than
 //   constants, which are free as they are inside the body.
-// - Each result is written once. One made by dynamic_update_slice into a
-//   view of an input writes only its update; into any other buffer it writes
-//   the whole result and the update.
+// - Each result is written once. One made by a dynamic_update_slice that
+//   writes in place (KernelLayouts::writesInPlace) writes only its update;
+//   any other such result writes the whole result and the update. An update in
+//   place reads none of the input it updates, and the result is the input's
+//   storage: reads of the result count as reads of the input.
 // - Intermediates between ops that fuse are free, and so are views: a value
 //   whose elements are a buffer's in the buffer's own row-major order (a
 //   reshape, or a run of reshapes and transposes that moves nothing) is that
@@ -139,9 +141,19 @@ public:
   // `unknownOrder`.
   ElementIdentity identity(Value value) const;
 
-  // The readers of `buffer`, found through its views and relayouts, one per
-  // use: an op that reads the buffer twice is two readers.
+  // The readers of `buffer`, found through its views and relayouts and
+  // through updates that write it in place, one per use: an op that reads the
+  // buffer twice is two readers.
   llvm::SmallVector<LayoutReader> readers(Value buffer) const;
+
+  // Whether dynamic_update_slice `update` writes its operand in place: the
+  // operand is a view of an input, every other reader of that input can run
+  // before the update (readersCanRunBefore, ComputeCost.h) and no later
+  // update writes the input in place. The input is taken as donated, since
+  // the estimate is a lower bound. The update then reads none of the input.
+  bool writesInPlace(Operation *update) const {
+    return inPlaceUpdates.contains(update);
+  }
 
 private:
   void placeOp(Operation &op);
@@ -151,6 +163,7 @@ private:
   llvm::SmallVector<Value> inputValues;
   llvm::DenseMap<Value, BufferLayout> layouts;
   llvm::DenseSet<Operation *> movementOps;
+  llvm::DenseSet<Operation *> inPlaceUpdates;
 };
 
 struct OptimisticMemory {

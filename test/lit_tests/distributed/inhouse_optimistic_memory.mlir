@@ -209,10 +209,11 @@ func.func @two_results_one_buffer(%a: tensor<16x16xf32>) -> (tensor<16x16xf32>, 
 
 // -----
 
-// A dynamic_update_slice result writes only its update (2x16, 128 bytes). Its
-// operand (1024), update (128) and index (4) are read.
+// A dynamic_update_slice into an argument nothing else reads writes in place:
+// its result writes only its update (2x16, 128 bytes), and it reads the
+// update (128) and the index (4) but none of the argument.
 func.func @result_dynamic_update_slice(%a: tensor<16x16xf32>, %u: tensor<2x16xf32>, %i: tensor<i32>) -> tensor<16x16xf32> {
-  // expected-remark @below {{optimistic: flops=0 boundary=1284}}
+  // expected-remark @below {{optimistic: flops=0 boundary=260}}
   %r = distributed.DistributedKernel (%a : tensor<16x16xf32>, %u : tensor<2x16xf32>, %i : tensor<i32>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [] : unreduced_axes = []>]>
     -> (tensor<16x16xf32>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>]>
     axes () {
@@ -221,6 +222,83 @@ func.func @result_dynamic_update_slice(%a: tensor<16x16xf32>, %u: tensor<2x16xf3
     distributed.DistributedYield (%w : tensor<16x16xf32>)
   }
   return %r : tensor<16x16xf32>
+}
+
+// -----
+
+// The decode pattern: a slice of the argument the update overwrites can run
+// before the update, though it follows it here, so the update is in place.
+// The argument is read only for the slice (128); the update (128) and index
+// (4) are read; the update (128) and the slice (128) are written.
+func.func @result_dynamic_update_slice_reader_first(%a: tensor<16x16xf32>, %u: tensor<2x16xf32>, %i: tensor<i32>) -> (tensor<16x16xf32>, tensor<2x16xf32>) {
+  // expected-remark @below {{optimistic: flops=0 boundary=516}}
+  %r:2 = distributed.DistributedKernel (%a : tensor<16x16xf32>, %u : tensor<2x16xf32>, %i : tensor<i32>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [] : unreduced_axes = []>]>
+    -> (tensor<16x16xf32>, tensor<2x16xf32>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>]>
+    axes () {
+  ^bb0(%x: tensor<16x16xf32>, %v: tensor<2x16xf32>, %j: tensor<i32>):
+    %w = stablehlo.dynamic_update_slice %x, %v, %j, %j : (tensor<16x16xf32>, tensor<2x16xf32>, tensor<i32>, tensor<i32>) -> tensor<16x16xf32>
+    %s = stablehlo.slice %x [2:4, 0:16] : (tensor<16x16xf32>) -> tensor<2x16xf32>
+    distributed.DistributedYield (%w : tensor<16x16xf32>, %s : tensor<2x16xf32>)
+  }
+  return %r#0, %r#1 : tensor<16x16xf32>, tensor<2x16xf32>
+}
+
+// -----
+
+// A reader of the argument that depends on the update must run after it, so
+// the update copies: the argument (1024), the update (128) and the index (4)
+// are read, and the update's result is written whole (1024) with its update
+// (128), beside the add's result (1024).
+func.func @result_dynamic_update_slice_reader_after_update(%a: tensor<16x16xf32>, %u: tensor<2x16xf32>, %i: tensor<i32>) -> (tensor<16x16xf32>, tensor<16x16xf32>) {
+  // expected-remark @below {{optimistic: flops=256 boundary=3332}}
+  %r:2 = distributed.DistributedKernel (%a : tensor<16x16xf32>, %u : tensor<2x16xf32>, %i : tensor<i32>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [] : unreduced_axes = []>]>
+    -> (tensor<16x16xf32>, tensor<16x16xf32>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>]>
+    axes () {
+  ^bb0(%x: tensor<16x16xf32>, %v: tensor<2x16xf32>, %j: tensor<i32>):
+    %w = stablehlo.dynamic_update_slice %x, %v, %j, %j : (tensor<16x16xf32>, tensor<2x16xf32>, tensor<i32>, tensor<i32>) -> tensor<16x16xf32>
+    %s = stablehlo.add %x, %w : tensor<16x16xf32>
+    distributed.DistributedYield (%w : tensor<16x16xf32>, %s : tensor<16x16xf32>)
+  }
+  return %r#0, %r#1 : tensor<16x16xf32>, tensor<16x16xf32>
+}
+
+// -----
+
+// Of two updates of one argument, the later writes in place and the earlier
+// copies: the earlier reads the argument (1024) and writes its result whole
+// (1024) with its update (128). The later is read only by a slice, which
+// writes its 128 bytes. The update (128) and the index (4) are read once.
+func.func @result_dynamic_update_slice_two_updates(%a: tensor<16x16xf32>, %u: tensor<2x16xf32>, %i: tensor<i32>) -> (tensor<16x16xf32>, tensor<2x16xf32>) {
+  // expected-remark @below {{optimistic: flops=0 boundary=2436}}
+  %r:2 = distributed.DistributedKernel (%a : tensor<16x16xf32>, %u : tensor<2x16xf32>, %i : tensor<i32>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [] : unreduced_axes = []>]>
+    -> (tensor<16x16xf32>, tensor<2x16xf32>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>]>
+    axes () {
+  ^bb0(%x: tensor<16x16xf32>, %v: tensor<2x16xf32>, %j: tensor<i32>):
+    %w1 = stablehlo.dynamic_update_slice %x, %v, %j, %j : (tensor<16x16xf32>, tensor<2x16xf32>, tensor<i32>, tensor<i32>) -> tensor<16x16xf32>
+    %w2 = stablehlo.dynamic_update_slice %x, %v, %j, %j : (tensor<16x16xf32>, tensor<2x16xf32>, tensor<i32>, tensor<i32>) -> tensor<16x16xf32>
+    %s = stablehlo.slice %w2 [2:4, 0:16] : (tensor<16x16xf32>) -> tensor<2x16xf32>
+    distributed.DistributedYield (%w1 : tensor<16x16xf32>, %s : tensor<2x16xf32>)
+  }
+  return %r#0, %r#1 : tensor<16x16xf32>, tensor<2x16xf32>
+}
+
+// -----
+
+// An fft reading the result of an update in place reads the argument's
+// storage (2048) as its own pass, with no pass to write the update's result.
+// The update (256) and the index (4) are read and the fft's result (2048)
+// written.
+func.func @library_call_reads_dynamic_update_slice_in_place(%a: tensor<16x16xcomplex<f32>>, %u: tensor<2x16xcomplex<f32>>, %i: tensor<i32>) -> tensor<16x16xcomplex<f32>> {
+  // expected-remark @below {{boundary=4356 intermediate=0}}
+  %r = distributed.DistributedKernel (%a : tensor<16x16xcomplex<f32>>, %u : tensor<2x16xcomplex<f32>>, %i : tensor<i32>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [] : unreduced_axes = []>]>
+    -> (tensor<16x16xcomplex<f32>>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>]>
+    axes () {
+  ^bb0(%x: tensor<16x16xcomplex<f32>>, %v: tensor<2x16xcomplex<f32>>, %j: tensor<i32>):
+    %w = stablehlo.dynamic_update_slice %x, %v, %j, %j : (tensor<16x16xcomplex<f32>>, tensor<2x16xcomplex<f32>>, tensor<i32>, tensor<i32>) -> tensor<16x16xcomplex<f32>>
+    %f = stablehlo.fft %w, type = FFT, length = [16] : (tensor<16x16xcomplex<f32>>) -> tensor<16x16xcomplex<f32>>
+    distributed.DistributedYield (%f : tensor<16x16xcomplex<f32>>)
+  }
+  return %r : tensor<16x16xcomplex<f32>>
 }
 
 // -----

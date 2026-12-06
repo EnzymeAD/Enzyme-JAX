@@ -129,45 +129,6 @@ otherReaders(Value buffer, stablehlo::DynamicUpdateSliceOp update) {
   return readers;
 }
 
-// Whether every op in `readers`, ops of `update`'s block, can be ordered
-// before `update`, so that `update` may overwrite the buffer they read. A
-// reader can't when it is the block's terminator or uses `update`'s result
-// (directly, through other ops, or inside its regions).
-//
-// Each update is judged alone: two updates, each of whose buffers is read
-// after the other update, can both pass, though their orders form a cycle and
-// XLA would copy one of the buffers.
-bool readersCanRunBefore(ArrayRef<Operation *> readers,
-                         stablehlo::DynamicUpdateSliceOp update) {
-  Operation *terminator = update->getBlock()->getTerminator();
-  // Only a reader after `update` can depend on it, through the ops between
-  // them, so the walk below ends at the last such reader.
-  Operation *lastReader = nullptr;
-  for (Operation *reader : readers) {
-    if (reader == terminator)
-      return false;
-    if (update->isBeforeInBlock(reader) &&
-        (!lastReader || lastReader->isBeforeInBlock(reader)))
-      lastReader = reader;
-  }
-  if (!lastReader)
-    return true;
-  llvm::SmallPtrSet<Operation *, 8> dependents = {update};
-  for (Operation *op = update->getNextNode(); op != lastReader->getNextNode();
-       op = op->getNextNode()) {
-    WalkResult uses = op->walk([&](Operation *nested) {
-      for (Value operand : nested->getOperands())
-        if (dependents.contains(operand.getDefiningOp()))
-          return WalkResult::interrupt();
-      return WalkResult::advance();
-    });
-    if (uses.wasInterrupted())
-      dependents.insert(op);
-  }
-  return llvm::none_of(
-      readers, [&](Operation *reader) { return dependents.contains(reader); });
-}
-
 // Whether `update` can write its operand's buffer in place, as XLA's copy
 // insertion would decide: an op in the same block materializes the buffer,
 // and every other reader of it can run before the update.
@@ -283,6 +244,36 @@ double solverFlops(Operation *call, SolverRoutine routine) {
 }
 
 } // namespace
+
+bool readersCanRunBefore(ArrayRef<Operation *> readers, Operation *update) {
+  Operation *terminator = update->getBlock()->getTerminator();
+  // Only a reader after `update` can depend on it, through the ops between
+  // them, so the walk below ends at the last such reader.
+  Operation *lastReader = nullptr;
+  for (Operation *reader : readers) {
+    if (reader == terminator)
+      return false;
+    if (update->isBeforeInBlock(reader) &&
+        (!lastReader || lastReader->isBeforeInBlock(reader)))
+      lastReader = reader;
+  }
+  if (!lastReader)
+    return true;
+  llvm::SmallPtrSet<Operation *, 8> dependents = {update};
+  for (Operation *op = update->getNextNode(); op != lastReader->getNextNode();
+       op = op->getNextNode()) {
+    WalkResult uses = op->walk([&](Operation *nested) {
+      for (Value operand : nested->getOperands())
+        if (dependents.contains(operand.getDefiningOp()))
+          return WalkResult::interrupt();
+      return WalkResult::advance();
+    });
+    if (uses.wasInterrupted())
+      dependents.insert(op);
+  }
+  return llvm::none_of(
+      readers, [&](Operation *reader) { return dependents.contains(reader); });
+}
 
 std::optional<double> staticTensorBytes(Type type) {
   auto tensor = dyn_cast<RankedTensorType>(type);
