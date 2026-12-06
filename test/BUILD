@@ -27,6 +27,9 @@ lit_expand_template(
     }) | select({
         "//src/enzyme_ad/jax:cost_backend_echo_enabled": {"@COST_BACKEND_ECHO@": "1"},
         "//conditions:default": {"@COST_BACKEND_ECHO@": "0"},
+    }) | select({
+        "//src/enzyme_ad/jax:cost_backend_xla_gpu_enabled": {"@COST_BACKEND_XLA_GPU@": "1"},
+        "//conditions:default": {"@COST_BACKEND_XLA_GPU@": "0"},
     }),
     template = "lit.site.cfg.py.in",
     visibility = [":__subpackages__"],

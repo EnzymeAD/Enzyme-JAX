@@ -9,6 +9,7 @@
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <cmath>
 #include <mutex>
 
 namespace mlir::enzyme::distributed {
@@ -22,6 +23,25 @@ std::optional<double> getLatency(Operation *op) {
 void setLatency(Operation *op, double nanoseconds) {
   op->setAttr(kLatencyAttrName,
               Builder(op->getContext()).getF64FloatAttr(nanoseconds));
+}
+
+void setWholeKernelLatency(Block &body, double nanoseconds) {
+  for (Operation &op : body.without_terminator())
+    setLatency(&op,
+               &op == body.getTerminator()->getPrevNode() ? nanoseconds : 0);
+}
+
+std::optional<double> numericArgument(Attribute value) {
+  std::optional<double> number;
+  if (auto floatValue = dyn_cast<FloatAttr>(value))
+    number = floatValue.getValueAsDouble();
+  else if (auto integer = dyn_cast<IntegerAttr>(value);
+           integer && !integer.getType().isInteger(1))
+    number = integer.getValue().roundToDouble(
+        /*isSigned=*/!integer.getType().isUnsignedInteger());
+  if (number && !std::isfinite(*number))
+    return std::nullopt;
+  return number;
 }
 
 std::string CostTarget::cacheKey() const {

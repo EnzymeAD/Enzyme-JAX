@@ -58,6 +58,9 @@ cc_binary(
     ] + select({
         "//src/enzyme_ad/jax:cost_backend_echo_enabled": ["//src/enzyme_ad/jax:EchoCostBackend"],
         "//conditions:default": [],
+    }) + select({
+        "//src/enzyme_ad/jax:cost_backend_xla_gpu_enabled": ["//src/enzyme_ad/jax:XlaGpuCostBackend"],
+        "//conditions:default": [],
     }) + if_llvm_aarch32_available([
         "@llvm-project//llvm:ARMAsmParser",
         "@llvm-project//llvm:ARMCodeGen",

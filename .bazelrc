@@ -77,3 +77,22 @@ build -c opt
 # runtime-dispatched extras only selected on FP8-capable cores.
 common --define=ynn_enable_arm64_neonfp8=false
 common --define=ynn_enable_arm64_neonfp8dot4=false
+
+# Builds the optional XLA GPU cost backend (xla_gpu): XLA's GPU compiler runs
+# in process with no device, against an embedded target spec. It needs CUDA's
+# headers and libraries, compiled with nvcc behind the legacy local_config_cuda
+# crosstool; clang's own CUDA mode doesn't build this XLA with the host's
+# clang. The backend's XLA dependencies are outside the visibility XLA grants
+# this repository.
+common:cuda_cost_backend --repo_env=TF_NEED_CUDA=1 --@rules_ml_toolchain//common:enable_cuda
+common:cuda_cost_backend --repo_env=HERMETIC_CUDA_VERSION=12.9.1 --repo_env=HERMETIC_CUDNN_VERSION=9.8.0
+common:cuda_cost_backend --repo_env=HERMETIC_NVSHMEM_VERSION=3.2.5 --repo_env=HERMETIC_NCCL_VERSION=2.29.7
+common:cuda_cost_backend --@local_config_cuda//cuda:include_cuda_libs=true
+common:cuda_cost_backend --@local_config_cuda//:cuda_compiler=nvcc --repo_env=TF_NVCC_CLANG=1 --action_env=TF_NVCC_CLANG=1
+common:cuda_cost_backend --repo_env=CLANG_CUDA_COMPILER_PATH=/usr/lib/llvm-18/bin/clang
+common:cuda_cost_backend --repo_env=HERMETIC_CUDA_COMPUTE_CAPABILITIES=sm_80,sm_90
+common:cuda_cost_backend --repo_env=USE_HERMETIC_CC_TOOLCHAIN=0
+common:cuda_cost_backend --crosstool_top=@local_config_cuda//crosstool:toolchain
+common:cuda_cost_backend --copt=-Wno-unused-command-line-argument
+common:cuda_cost_backend --check_visibility=false
+common:cuda_cost_backend --//src/enzyme_ad/jax:cost_backend_xla_gpu

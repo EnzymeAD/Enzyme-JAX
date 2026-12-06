@@ -25,6 +25,15 @@ inline constexpr llvm::StringLiteral kLatencyAttrName = "distributed.latency";
 std::optional<double> getLatency(Operation *op);
 void setLatency(Operation *op, double nanoseconds);
 
+// Puts `nanoseconds`, a whole kernel's price, on the last top-level op of the
+// kernel body `body` and 0 on the others, as a backend whose
+// pricesWholeKernel holds annotates.
+void setWholeKernelLatency(Block &body, double nanoseconds);
+
+// The value of a numeric cost backend argument, a finite integer or float, or
+// nullopt for anything else, an i1 (boolean) IntegerAttr included.
+std::optional<double> numericArgument(Attribute value);
+
 // What a backend costs a kernel for: the mesh's device_target, which chose
 // the backend, the backend's arguments and the device's roofline parameters.
 struct CostTarget {

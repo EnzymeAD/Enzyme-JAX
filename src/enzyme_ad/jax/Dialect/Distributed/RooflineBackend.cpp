@@ -10,26 +10,10 @@
 #include "llvm/ADT/StringExtras.h"
 
 #include <algorithm>
-#include <cmath>
 
 namespace mlir::enzyme::distributed {
 
 namespace {
-
-// The value of a numeric argument, a finite integer or float. An i1
-// (boolean) IntegerAttr is rejected.
-std::optional<double> numberOf(Attribute value) {
-  std::optional<double> number;
-  if (auto floatValue = dyn_cast<FloatAttr>(value))
-    number = floatValue.getValueAsDouble();
-  else if (auto integer = dyn_cast<IntegerAttr>(value);
-           integer && !integer.getType().isInteger(1))
-    number = integer.getValue().roundToDouble(
-        /*isSigned=*/!integer.getType().isUnsignedInteger());
-  if (number && !std::isfinite(*number))
-    return std::nullopt;
-  return number;
-}
 
 // Reads `ceiling`, a table of fractions of the device's flops keyed by op
 // class or by op class and element type, into `ceilings`.
@@ -53,7 +37,7 @@ LogicalResult readCeilings(Attribute ceiling, llvm::StringMap<double> &ceilings,
     if (key.contains('.') && elementType.empty())
       return emitError() << "in-house cost backend argument 'ceiling' entry '"
                          << key << "' names no element type after its class";
-    std::optional<double> fraction = numberOf(entry.getValue());
+    std::optional<double> fraction = numericArgument(entry.getValue());
     if (!fraction || !(*fraction > 0 && *fraction <= 1))
       return emitError() << "in-house cost backend argument 'ceiling' entry '"
                          << key << "' must be a number in (0, 1], got "
@@ -72,7 +56,7 @@ InHouseArguments::read(DictionaryAttr args, const DeviceCostParams &meshDevice,
   // Reads a per-second rate that must be above 0, converting it to per
   // nanosecond.
   auto readRate = [&](NamedAttribute entry) -> FailureOr<double> {
-    std::optional<double> rate = numberOf(entry.getValue());
+    std::optional<double> rate = numericArgument(entry.getValue());
     if (!rate || !(*rate > 0))
       return emitError() << "in-house cost backend argument '"
                          << entry.getName().getValue()
@@ -103,7 +87,7 @@ InHouseArguments::read(DictionaryAttr args, const DeviceCostParams &meshDevice,
       continue;
     }
     if (key == "launch") {
-      std::optional<double> launch = numberOf(entry.getValue());
+      std::optional<double> launch = numericArgument(entry.getValue());
       if (!launch || !(*launch >= 0))
         return emitError() << "in-house cost backend argument 'launch' must "
                               "be a number of seconds at least 0, got "
@@ -190,10 +174,7 @@ LogicalResult RooflineBackend::annotate(ModuleOp kernelModule,
       setLatency(&op, costOp(&op).value_or(OpCost{}).time(arguments.device));
     return success();
   }
-  // The whole price goes on the last op, so that the kernel's ops sum to it.
-  double total = optimisticKernelPrice(body, arguments).time();
-  for (Operation &op : body.without_terminator())
-    setLatency(&op, &op == body.getTerminator()->getPrevNode() ? total : 0);
+  setWholeKernelLatency(body, optimisticKernelPrice(body, arguments).time());
   return success();
 }
 

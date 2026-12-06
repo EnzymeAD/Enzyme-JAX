@@ -39,6 +39,18 @@ config_setting(
     flag_values = {":cost_backend_echo": "True"},
 )
 
+# XLA's GPU compiler as a cost backend, "xla_gpu". It needs a CUDA-configured
+# build: --config=cuda_cost_backend sets this flag with the CUDA settings.
+bool_flag(
+    name = "cost_backend_xla_gpu",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "cost_backend_xla_gpu_enabled",
+    flag_values = {":cost_backend_xla_gpu": "True"},
+)
+
 config_setting(
     name = "disable_triton_config",
     define_values = {"enable_triton": "false"},
@@ -1889,6 +1901,73 @@ cc_library(
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
+    ],
+    alwayslink = True,
+)
+
+# What the XLA-backed cost backends share: the kernel module as an HLO module,
+# and the prices of the items XLA has no model for.
+cc_library(
+    name = "XlaCommonCostBackend",
+    srcs = ["Dialect/Distributed/CostBackends/XlaCommon/XlaCommon.cpp"],
+    hdrs = ["Dialect/Distributed/CostBackends/XlaCommon/XlaCommon.h"],
+    deps = [
+        ":XLADerivatives",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Support",
+        "@xla//xla:debug_options_flags",
+        "@xla//xla:shape_util",
+        "@xla//xla:xla_data_proto_cc",
+        "@xla//xla:xla_proto_cc",
+        "@xla//xla/hlo/ir:hlo",
+        "@xla//xla/hlo/translate/mhlo_to_hlo:mlir_hlo_to_hlo",
+        "@xla//xla/service:hlo_cost_analysis",
+        "@xla//xla/service:hlo_module_config",
+        "@xla//xla/service:hlo_proto_cc",
+    ],
+)
+
+cc_library(
+    name = "XlaGpuCostBackend",
+    srcs = ["Dialect/Distributed/CostBackends/XlaGpu/XlaGpuBackend.cpp"],
+    # Builds only under --config=cuda_cost_backend, so that a wildcard build
+    # without it skips the target.
+    target_compatible_with = select({
+        ":cost_backend_xla_gpu_enabled": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":XLADerivatives",
+        ":XlaCommonCostBackend",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/time",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Support",
+        "@xla//xla:shape_util",
+        "@xla//xla:xla_data_proto_cc",
+        "@xla//xla:xla_proto_cc",
+        "@xla//xla/backends/gpu/autotuner:factory_cuda",
+        "@xla//xla/backends/gpu/cost_model:gpu_hlo_cost_analysis",
+        "@xla//xla/backends/gpu/cost_model:gpu_performance_model",
+        "@xla//xla/backends/gpu/cost_model:gpu_performance_model_base",
+        "@xla//xla/backends/gpu/target_config",
+        "@xla//xla/hlo/ir:hlo",
+        "@xla//xla/service:algorithm_util",
+        "@xla//xla/service:compiler",
+        "@xla//xla/service:gpu_topology",
+        "@xla//xla/service:hlo_cost_analysis",
+        "@xla//xla/service/gpu:backend_configs_cc",
+        "@xla//xla/service/gpu:cublas_cudnn",
+        "@xla//xla/service/gpu:nvptx_compiler_impl",
+        "@xla//xla/stream_executor:device_description",
+        "@xla//xla/stream_executor:device_description_proto_cc",
     ],
     alwayslink = True,
 )

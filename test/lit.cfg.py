@@ -50,6 +50,10 @@ if getattr(config, "enable_triton", True):
 # Optional cost backends linked into enzymexlamlir-opt by their build flags.
 if getattr(config, "cost_backend_echo", False):
     config.available_features.add("cost-backend-echo")
+if getattr(config, "cost_backend_xla_gpu", False):
+    config.available_features.add("cost-backend-xla-gpu")
+    # The backend compiles for a GPU without one; no test may reach a device.
+    config.environment["CUDA_VISIBLE_DEVICES"] = ""
 
 if "PYTHONPATH" in os.environ:
     config.environment["PYTHONPATH"] = os.environ["PYTHONPATH"]
