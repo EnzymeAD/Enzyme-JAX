@@ -107,11 +107,12 @@ void registerSliceKind(GrammarRegistry &registry);
 void registerGatherKind(GrammarRegistry &registry);
 
 // Registers the per-device base case of `stablehlo.scatter` (Scatter.cpp),
-// which lowers a scatter that holds an indexed inserted dimension or reduces
-// over the mesh digits holding an index batch dimension: it reads each index's
-// owner from the layout and identity-fills the inputs of all devices but one,
-// where Shardy's lowering assumes a contiguous layout on a mesh numbered
-// row-major.
+// which lowers a scatter that holds an indexed inserted dimension or holds its
+// index batch dimension, its terminal factor, on the mesh: it reads each
+// index's owner from the layout, where Shardy's lowering assumes a contiguous
+// layout on a mesh numbered row-major, and over the digits holding the index
+// batch dimension it scatters into the combiner's identity, combines the
+// devices' contributions with one collective and combines the input in after.
 void registerScatterKind(GrammarRegistry &registry);
 
 // Registers the per-device base case of the batched custom calls that
