@@ -115,6 +115,51 @@ func.func @same_key_same_axis_swap(%arg: !distributed.tensor<f32>) -> !distribut
 
 // -----
 
+// On one switch axis of three mesh digits, a relayout in which mesh digit P
+// holds tensor digit a and Q holds b on the input and neither holds anything
+// on the output, while S holds c on the input and a on the output; then the
+// same with P and Q exchanged: one key. An order starting at P and one
+// starting at Q have equal records until S's, which names a, shows the first
+// is least.
+// CHECK: remark: atom key: group 0 form 0 payload 8
+// CHECK-NEXT: remark: atom key: group 0 form 0 payload 8
+// OFF: remark: atom key: group 0
+// OFF-NEXT: remark: atom key: group 1
+// CHECKED: remark: atom key: group 0: 2 assignments, one price
+!a4 = !distributed.logical_mesh_axis<4>
+!f4 = !axis.axis_factor<!a4, 4, 1>
+distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<8, 1>]
+func.func @same_key_tied_first_records(%arg: !distributed.tensor<f32>) -> !distributed.tensor<f32> {
+  %ai = distributed.LogicalMeshAxes 4 : !a4
+  %fi = axis.factor %ai : !distributed.logical_mesh_axis<4><4, 1>
+  %pi = axis.product(%fi : !f4)
+  %aj = distributed.LogicalMeshAxes 4 : !a4
+  %fj = axis.factor %aj : !distributed.logical_mesh_axis<4><4, 1>
+  %pj = axis.product(%fj : !f4)
+  %ak = distributed.LogicalMeshAxes 4 : !a4
+  %fk = axis.factor %ak : !distributed.logical_mesh_axis<4><4, 1>
+  %pk = axis.product(%fk : !f4)
+  %al = distributed.LogicalMeshAxes 4 : !a4
+  %fl = axis.factor %al : !distributed.logical_mesh_axis<4><4, 1>
+  %pl = axis.product(%fl : !f4)
+  %x = distributed.Tensor axes(%fi : !f4, %fj : !f4) : !distributed.tensor<f32>
+  %t0 = distributed.GrammarTerm "relayout"(%x) axes(%pi : !axis.factor_group<4>, %pj : !axis.factor_group<4>, %pk : !axis.factor_group<4>, %pl : !axis.factor_group<4>) roles <([i, j])->([k, l]) {i=4, j=4, k=4, l=4}> {distributed.term_assignment = {
+      mesh = @physical_mesh, digits = [array<i64: 0, 4, 2>, array<i64: 0, 2, 2>, array<i64: 0, 1, 2>],
+      inputs = [{dims = [array<i64: 2, 2>, array<i64: 2, 2>], layout = [array<i64: 0, 0>, array<i64: 1, 0>, array<i64: 0, 1>]}],
+      outputs = [{dims = [array<i64: 2, 2>, array<i64: 2, 2>], layout = [array<i64>, array<i64>, array<i64: 0, 0>]}]}}
+      : (!distributed.tensor<f32>) -> !distributed.term_output
+  %y0 = distributed.Tensor of %t0 axes(%fk : !f4, %fl : !f4) : !distributed.tensor<f32>
+  %t1 = distributed.GrammarTerm "relayout"(%x) axes(%pi : !axis.factor_group<4>, %pj : !axis.factor_group<4>, %pk : !axis.factor_group<4>, %pl : !axis.factor_group<4>) roles <([i, j])->([k, l]) {i=4, j=4, k=4, l=4}> {distributed.term_assignment = {
+      mesh = @physical_mesh, digits = [array<i64: 0, 4, 2>, array<i64: 0, 2, 2>, array<i64: 0, 1, 2>],
+      inputs = [{dims = [array<i64: 2, 2>, array<i64: 2, 2>], layout = [array<i64: 1, 0>, array<i64: 0, 0>, array<i64: 0, 1>]}],
+      outputs = [{dims = [array<i64: 2, 2>, array<i64: 2, 2>], layout = [array<i64>, array<i64>, array<i64: 0, 0>]}]}}
+      : (!distributed.tensor<f32>) -> !distributed.term_output
+  %y1 = distributed.Tensor of %t1 axes(%fk : !f4, %fl : !f4) : !distributed.tensor<f32>
+  return %y0 : !distributed.tensor<f32>
+}
+
+// -----
+
 // The same move on mesh digit 0 and on mesh digit 2, of the other physical
 // axis, whose links differ: two keys.
 // CHECK: remark: atom key: group 0 form 0 payload 32

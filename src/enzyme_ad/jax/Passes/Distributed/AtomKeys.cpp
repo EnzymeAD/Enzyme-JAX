@@ -82,40 +82,73 @@ DigitGroups groupDigits(const TermMesh &termMesh,
 // canonical. A 64-device mesh has six prime digits, at most 6! = 720 orders.
 constexpr size_t kMaxCanonicalOrders = 5040;
 
-// The least encoding over every order of `groups`' digits that the options
-// allow, with that order: the groups in order, each group's axes in some
-// order, each switch axis's digits in some order. An order's encoding is its
-// shape (per group its tag, then per axis its digit count and its digits'
-// strides on a ring or line axis) and then the records `encode` appends, so
-// which digits share an axis is part of the key even where axes of one group
-// hold different numbers of included digits.
-std::pair<std::vector<int64_t>, SmallVector<size_t>> leastEncoding(
-    DigitGroups groups, const AtomKeyOptions &options,
-    function_ref<void(ArrayRef<size_t>, std::vector<int64_t> &)> encode) {
-  // The lists whose permutations the options allow, as one odometer.
-  SmallVector<SmallVector<size_t> *> permuted;
-  size_t orders = 1;
+// Whether the options let a key permute the axes of one group.
+bool permutesAxes(const AtomKeyOptions &options) {
+  return reduces(options.linkClass);
+}
+
+// Whether the options let a key permute the digits of an axis whose included
+// digits have `strides`, which only a ring or line axis records.
+bool permutesDigits(const AtomKeyOptions &options, ArrayRef<int64_t> strides) {
+  return reduces(options.sameAxis) && strides.empty();
+}
+
+// Whether a key of `groups` takes the least of the orders the options allow,
+// rather than the mesh's own order: whether there are at most
+// kMaxCanonicalOrders of them.
+bool isCanonical(const DigitGroups &groups, const AtomKeyOptions &options) {
   auto factorial = [](size_t n) {
     size_t result = 1;
     for (size_t k = 2; k <= n; ++k)
       result *= k;
     return result;
   };
-  if (reduces(options.linkClass))
-    for (SmallVector<size_t> &axes : groups.groupAxes) {
-      permuted.push_back(&axes);
+  size_t orders = 1;
+  if (permutesAxes(options))
+    for (ArrayRef<size_t> axes : groups.groupAxes)
       orders *= factorial(axes.size());
-    }
-  if (reduces(options.sameAxis))
-    for (auto [digits, strides] :
-         llvm::zip_equal(groups.axisDigits, groups.axisStrides)) {
-      if (!strides.empty())
-        continue;
-      permuted.push_back(&digits);
+  for (auto [digits, strides] :
+       llvm::zip_equal(groups.axisDigits, groups.axisStrides))
+    if (permutesDigits(options, strides))
       orders *= factorial(digits.size());
+  return orders <= kMaxCanonicalOrders;
+}
+
+// An order's shape, the first part of its encoding: per group its tag, then
+// per axis, in `groups`' order, its digit count and its digits' strides on a
+// ring or line axis.
+void appendShape(const DigitGroups &groups, std::vector<int64_t> &encoded) {
+  encoded.push_back(groups.tags.size());
+  for (auto [tag, axes] : llvm::zip_equal(groups.tags, groups.groupAxes)) {
+    encoded.push_back(tag);
+    encoded.push_back(axes.size());
+    for (size_t axis : axes) {
+      encoded.push_back(groups.axisDigits[axis].size());
+      llvm::append_range(encoded, groups.axisStrides[axis]);
     }
-  if (orders > kMaxCanonicalOrders)
-    permuted.clear();
+  }
+}
+
+// The least encoding over every order of `groups`' digits that the options
+// allow, with that order: the groups in order, each group's axes in some
+// order, each switch axis's digits in some order. An order's encoding is its
+// shape (appendShape) and then the records `encode` appends, so which digits
+// share an axis is part of the key even where axes of one group hold
+// different numbers of included digits.
+std::pair<std::vector<int64_t>, SmallVector<size_t>> leastEncoding(
+    DigitGroups groups, const AtomKeyOptions &options,
+    function_ref<void(ArrayRef<size_t>, std::vector<int64_t> &)> encode) {
+  // The lists whose permutations the options allow, as one odometer.
+  SmallVector<SmallVector<size_t> *> permuted;
+  if (isCanonical(groups, options)) {
+    if (permutesAxes(options))
+      for (SmallVector<size_t> &axes : groups.groupAxes)
+        permuted.push_back(&axes);
+    for (auto [digits, strides] :
+         llvm::zip_equal(groups.axisDigits, groups.axisStrides))
+      if (permutesDigits(options, strides))
+        permuted.push_back(&digits);
+  }
 
   std::optional<std::vector<int64_t>> least;
   SmallVector<size_t> leastOrder;
@@ -131,15 +164,7 @@ std::pair<std::vector<int64_t>, SmallVector<size_t>> leastEncoding(
       for (size_t axis : axes)
         llvm::append_range(order, groups.axisDigits[axis]);
     encoded.clear();
-    encoded.push_back(groups.tags.size());
-    for (auto [tag, axes] : llvm::zip_equal(groups.tags, groups.groupAxes)) {
-      encoded.push_back(tag);
-      encoded.push_back(axes.size());
-      for (size_t axis : axes) {
-        encoded.push_back(groups.axisDigits[axis].size());
-        llvm::append_range(encoded, groups.axisStrides[axis]);
-      }
-    }
+    appendShape(groups, encoded);
     encode(order, encoded);
     if (!least || encoded < *least) {
       least = encoded;
@@ -154,6 +179,160 @@ std::pair<std::vector<int64_t>, SmallVector<size_t>> leastEncoding(
       break;
   }
   return {std::move(*least), std::move(leastOrder)};
+}
+
+// A tensor digit, as (dimension, digit).
+using TensorDigitName = std::pair<int64_t, int64_t>;
+
+// Tensor digits in the order a key first names them: a digit's name is its
+// index here.
+using FirstNames = SmallVector<TensorDigitName, 8>;
+
+// Appends the record of one mesh digit, given `names`, the names the digits
+// before it in the order gave, which it extends with its own.
+using RecordFn =
+    function_ref<void(size_t, FirstNames &, SmallVectorImpl<int64_t> &)>;
+
+// The mesh digits, as a bitmask, whose records may look up a tensor digit's
+// name.
+using ReadersFn = function_ref<uint64_t(TensorDigitName)>;
+
+// Replaces, in a prefix's names, a tensor digit that no mesh digit left to
+// place reads: no dimension is negative, so no lookup finds it.
+constexpr TensorDigitName kUnreadName{-1, -1};
+
+// The encoding leastEncoding returns for an `encode` that appends each mesh
+// digit's record from `recordOf` in turn, found without encoding every order.
+//
+// Contract: a record may name tensor digits by first appearance, so it
+// depends on the digits before it, but it must be prefix-free (never a proper
+// prefix of another), and it looks up only names that `readersOf` lists it
+// for.
+//
+// Search:
+// - Encodings then compare as their sequences of records do, so the least
+//   one extends a least prefix. The search goes position by position, keeping
+//   only the prefixes whose records so far are least.
+// - Two prefixes merge when they placed the same mesh digits and agree on the
+//   names a mesh digit left to place can still look up, since their
+//   completions are then the same. A name nothing left reads only counts
+//   toward the next name's index, so it is replaced by kUnreadName; without
+//   that, the prefixes of a collective that moves every digit alike (an
+//   all-gather) would differ only in names and never merge.
+// - The shape comes first in an encoding and depends only on each group's
+//   axis order. One group's axes share a topology, so no axis's shape is a
+//   proper prefix of another's, and the least shape lists them sorted by shape
+//   (digit count, then strides); only orders with that shape are searched.
+std::vector<int64_t> leastRecordEncoding(DigitGroups groups,
+                                         const AtomKeyOptions &options,
+                                         RecordFn recordOf,
+                                         ReadersFn readersOf) {
+  bool canonical = isCanonical(groups, options);
+  bool axesPermuted = canonical && permutesAxes(options);
+  // An axis's shape: its digit count, then its strides.
+  auto shapeLess = [&](size_t lhs, size_t rhs) {
+    size_t lhsCount = groups.axisDigits[lhs].size();
+    size_t rhsCount = groups.axisDigits[rhs].size();
+    if (lhsCount != rhsCount)
+      return lhsCount < rhsCount;
+    return groups.axisStrides[lhs] < groups.axisStrides[rhs];
+  };
+  auto sameShape = [&](size_t lhs, size_t rhs) {
+    return !shapeLess(lhs, rhs) && !shapeLess(rhs, lhs);
+  };
+  if (axesPermuted)
+    for (SmallVector<size_t> &axes : groups.groupAxes)
+      llvm::stable_sort(axes, shapeLess);
+  std::vector<int64_t> encoded;
+  appendShape(groups, encoded);
+
+  // A least prefix: the mesh digits it placed, the axis whose slot it is
+  // filling (none between slots) and its tensor digits' names.
+  struct Prefix {
+    uint64_t placed = 0;
+    std::optional<size_t> axis;
+    FirstNames names;
+
+    bool operator==(const Prefix &other) const {
+      return placed == other.placed && axis == other.axis &&
+             names == other.names;
+    }
+  };
+  assert(llvm::all_of(groups.axisDigits,
+                      [](ArrayRef<size_t> digits) {
+                        return llvm::all_of(
+                            digits, [](size_t digit) { return digit < 64; });
+                      }) &&
+         "a prefix's placed mesh digits fit a 64-bit mask");
+  auto bit = [](size_t meshDigit) { return uint64_t(1) << meshDigit; };
+  auto isPlaced = [&](const Prefix &prefix, size_t meshDigit) {
+    return (prefix.placed & bit(meshDigit)) != 0;
+  };
+
+  SmallVector<Prefix> prefixes(1);
+  SmallVector<Prefix> extended;
+  SmallVector<int64_t, 8> least, record;
+  for (ArrayRef<size_t> slotAxes : groups.groupAxes) {
+    for (size_t slotAxis : slotAxes) {
+      size_t count = groups.axisDigits[slotAxis].size();
+      for (size_t index = 0; index < count; ++index) {
+        extended.clear();
+        least.clear();
+        // Records `meshDigit` of `axis` after `prefix`, keeping the extended
+        // prefix when its record is least.
+        auto extend = [&](const Prefix &prefix, size_t axis, size_t meshDigit) {
+          Prefix next{prefix.placed | bit(meshDigit),
+                      index + 1 < count ? std::optional<size_t>(axis)
+                                        : std::nullopt,
+                      prefix.names};
+          record.clear();
+          recordOf(meshDigit, next.names, record);
+          if (!extended.empty() && record != least) {
+            if (least < record)
+              return;
+            extended.clear();
+          }
+          least = record;
+          for (TensorDigitName &name : next.names)
+            if (name != kUnreadName && (readersOf(name) & ~next.placed) == 0)
+              name = kUnreadName;
+          if (!llvm::is_contained(extended, next))
+            extended.push_back(std::move(next));
+        };
+        for (const Prefix &prefix : prefixes) {
+          // The axes this position may be on: the slot's own, unless the
+          // group's axes are permuted and the slot starts here, when any
+          // unentered axis of the slot's shape may enter.
+          SmallVector<size_t, 4> axes;
+          if (prefix.axis)
+            axes.push_back(*prefix.axis);
+          else if (!axesPermuted)
+            axes.push_back(slotAxis);
+          else
+            for (size_t axis : slotAxes)
+              if (sameShape(axis, slotAxis) &&
+                  llvm::none_of(groups.axisDigits[axis], [&](size_t digit) {
+                    return isPlaced(prefix, digit);
+                  }))
+                axes.push_back(axis);
+          for (size_t axis : axes) {
+            ArrayRef<size_t> digits = groups.axisDigits[axis];
+            if (!canonical ||
+                !permutesDigits(options, groups.axisStrides[axis])) {
+              extend(prefix, axis, digits[index]);
+              continue;
+            }
+            for (size_t meshDigit : digits)
+              if (!isPlaced(prefix, meshDigit))
+                extend(prefix, axis, meshDigit);
+          }
+        }
+        llvm::append_range(encoded, least);
+        std::swap(prefixes, extended);
+      }
+    }
+  }
+  return encoded;
 }
 
 // `tensor`'s dims, each after its digit count, after their count.
@@ -473,41 +652,67 @@ AtomKey relayoutAtomKey(const TensorAssignment &from,
   for (auto [fromPlace, toPlace] : llvm::zip_equal(from.layout, to.layout))
     free.push_back(labels && fromPlace == toPlace);
 
-  // Per order, each status in turn: free (then whether it holds a digit), or
-  // each side's digit (its label, or its place under Off, then its extent) or
-  // nothing.
-  auto encode = [&](ArrayRef<size_t> order, std::vector<int64_t> &records) {
-    SmallVector<std::pair<int64_t, int64_t>> named;
+  // Per mesh digit of the order, its status: free (then whether it holds a
+  // digit), or each side's digit (its name, or its place under Off, then its
+  // extent) or nothing. A free status's second entry is 0 and any other's 1,
+  // a side's first entry is -1 only for nothing, and `labels` holds for the
+  // whole key, so a side's length follows from its first entry and no record
+  // is a prefix of another.
+  auto recordOf = [&](size_t meshDigit, FirstNames &names,
+                      SmallVectorImpl<int64_t> &record) {
     auto appendSide = [&](const TensorAssignment &tensor,
                           std::optional<DigitPlace> place) {
       if (!place) {
-        records.push_back(-1);
+        record.push_back(-1);
         return;
       }
       if (labels) {
-        std::pair<int64_t, int64_t> name{place->dimension, place->digit};
-        auto *found = llvm::find(named, name);
-        if (found == named.end()) {
-          named.push_back(name);
-          found = std::prev(named.end());
+        TensorDigitName name{place->dimension, place->digit};
+        auto *found = llvm::find(names, name);
+        if (found == names.end()) {
+          names.push_back(name);
+          found = std::prev(names.end());
         }
-        records.push_back(found - named.begin());
+        record.push_back(found - names.begin());
       } else {
-        records.push_back(place->dimension);
-        records.push_back(place->digit);
+        record.push_back(place->dimension);
+        record.push_back(place->digit);
       }
-      records.push_back(getDigitExtent(tensor, *place));
+      record.push_back(getDigitExtent(tensor, *place));
     };
-    for (size_t meshDigit : order) {
-      records.push_back(termMesh.digits[meshDigit].extent);
-      records.push_back(!free[meshDigit]);
-      if (free[meshDigit]) {
-        records.push_back(from.layout[meshDigit].has_value());
-        continue;
-      }
-      appendSide(from, from.layout[meshDigit]);
-      appendSide(to, to.layout[meshDigit]);
+    record.push_back(termMesh.digits[meshDigit].extent);
+    record.push_back(!free[meshDigit]);
+    if (free[meshDigit]) {
+      record.push_back(from.layout[meshDigit].has_value());
+      return;
     }
+    appendSide(from, from.layout[meshDigit]);
+    appendSide(to, to.layout[meshDigit]);
+  };
+  // Per tensor digit a status names, the mesh digits holding it on a side.
+  SmallVector<std::pair<TensorDigitName, uint64_t>> readers;
+  for (auto [meshDigit, places] :
+       llvm::enumerate(llvm::zip_equal(from.layout, to.layout))) {
+    if (free[meshDigit])
+      continue;
+    for (const std::optional<DigitPlace> &place :
+         {std::get<0>(places), std::get<1>(places)}) {
+      if (!place)
+        continue;
+      TensorDigitName name{place->dimension, place->digit};
+      auto *found = llvm::find_if(
+          readers, [&](const auto &entry) { return entry.first == name; });
+      if (found == readers.end()) {
+        readers.push_back({name, 0});
+        found = std::prev(readers.end());
+      }
+      found->second |= uint64_t(1) << meshDigit;
+    }
+  }
+  auto readersOf = [&](TensorDigitName name) {
+    return llvm::find_if(readers,
+                         [&](const auto &entry) { return entry.first == name; })
+        ->second;
   };
   DigitGroups groups =
       groupDigits(termMesh, linkClasses, options, [](size_t) { return true; });
@@ -516,7 +721,8 @@ AtomKey relayoutAtomKey(const TensorAssignment &from,
   for (const TensorAssignment *tensor : {&from, &to})
     key.form.push_back(tensor->localOrder ==
                        getNaturalLocalOrder(tensor->dims, tensor->layout));
-  llvm::append_range(key.form, leastEncoding(groups, options, encode).first);
+  llvm::append_range(key.form, leastRecordEncoding(std::move(groups), options,
+                                                   recordOf, readersOf));
   key.size = getLocalType(from, elementType).getNumElements() *
              elementBytesOf(elementType);
   if (!reduces(options.payloadParameter))
