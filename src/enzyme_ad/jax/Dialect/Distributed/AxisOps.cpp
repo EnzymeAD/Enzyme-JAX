@@ -111,6 +111,12 @@ LogicalResult PhysicalMeshOp::verify() {
     }
   }
 
+  if (DictionaryAttr groups = getCollectiveGroupsAttr()) {
+    std::string why;
+    if (!parseCollectiveGroupRule(groups, why))
+      return emitOpError() << "requires collective_groups " << why;
+  }
+
   if (ArrayAttr inFlight = getAxisCollectivesInFlightAttr()) {
     if (inFlight.size() != getAxesAttr().size()) {
       return emitOpError() << "requires axis_collectives_in_flight to have one "

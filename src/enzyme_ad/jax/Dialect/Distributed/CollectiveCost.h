@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -110,6 +111,29 @@ namespace mlir::enzyme::distributed {
 // exchange's hops. The printed algorithm keeps the switch name (an all-gather
 // on a ring prints recursive-doubling but is priced as the relay). A ring of 2
 // at stride 1 is closed with gamma 1 and prices as a switch.
+//
+// Groups the runtime does not run
+// -------------------------------
+// When the mesh has a CollectiveGroupRule, a single-axis step whose group the
+// rule rejects (admitsGroup) is realized over the whole Ring axis it lies on,
+// the enclosing ring, as long as the rule runs that ring:
+//   - The step's group is a contiguous run of e members at stride s (R2), so
+//     the ring of n devices holds k = n / e such groups, its cosets: device
+//     coordinate h s e + q s + c, with q the step's digit, c < s the digit
+//     below it and h < n / (s e) the digit above (RingCosets). All cosets
+//     ride one enclosing collective, each in its own place.
+//   - all-gather: gather over the ring and keep the device's own coset
+//     (Realization::EnclosingGather), payload S.
+//   - all-reduce, reduce-scatter, all-to-all: the payload in the device's own
+//     coset's slot of k, the reduction's identity (or, for an all-to-all, any
+//     value) in the others, the collective over the ring, then the own slot
+//     kept (Realization::EnclosingSlots), payload k S.
+// A realization costs the plain footprint of the collective it emits, which
+// is what the exported-program scorer charges when it decodes that op, so the
+// search and the scorer price the same program. The step keeps its kind,
+// atoms and payloads, so the decomposer's search and its chain model see the
+// step they asked for. A rejected group with no enclosing ring that the rule
+// runs (a Line axis) keeps the plain step.
 
 // How the devices of one physical mesh axis are connected (PhysicalMeshOp's
 // axis_topologies). The footprints price a Switch axis by N1 and N2 and a Ring
@@ -125,6 +149,25 @@ enum class AxisTopology {
 };
 
 const char *toString(AxisTopology topology);
+
+// Which collective groups the runtime runs (PhysicalMeshOp's
+// collective_groups): those whose chips one cycle of direct links visits, as
+// on Trainium2's NeuronLink torus. A chip is a device's coordinates on the
+// Ring and Line axes; Switch axes never restrict a group. One chip, and two
+// chips one link apart, also count. The fields below relax or tighten the rule
+// where hardware behavior differs from the default.
+struct CollectiveGroupRule {
+  // A group of two linked chips that is not a whole ring is run.
+  bool linkedPairs = true;
+  // Two chips joined only by a ring's wraparound link are linked.
+  bool wraparoundPairs = true;
+  // A group spanning several Ring or Line axes is run when a cycle of links
+  // visits its chips; otherwise only single-axis groups are.
+  bool multiAxisGroups = true;
+  // A permute is run only when each of its pairs joins linked chips or two
+  // devices of one chip; otherwise every permute is.
+  bool linkedPermutes = true;
+};
 
 // Bandwidth and latency of a physical mesh, indexed by physical axis.
 //
@@ -150,6 +193,8 @@ struct MeshCostParams {
   // How each axis's devices are connected; both constructors make every axis
   // a Switch.
   std::vector<AxisTopology> topology;
+  // The groups the runtime runs; unset (both constructors) runs every group.
+  std::optional<CollectiveGroupRule> groupRule;
 
   // SI-derived defaults: an InfiniBand NDR class port (400 Gb/s, i.e. 50 GB/s
   // per direction), a 1 us hop and a 5 us collective launch, so an
@@ -206,6 +251,19 @@ enum class FootprintAlgorithm {
 
 const char *toString(FootprintAlgorithm algorithm);
 
+// How a step is carried out when the runtime does not run its group (see
+// "Groups the runtime does not run").
+enum class Realization {
+  // As the step's own collective over its own group.
+  Direct,
+  // An all-gather over the enclosing ring, keeping the device's own coset.
+  EnclosingGather,
+  // The step's collective over the enclosing ring on one slot per coset.
+  EnclosingSlots,
+};
+
+const char *toString(Realization realization);
+
 // A mesh atom a step communicates over. `atom` indexes the axis's atoms as in
 // AtomLabel, so consumers can relate a step to a NormalizedCollective.
 //
@@ -229,6 +287,10 @@ struct StepAtom {
 struct PrimitiveStep {
   PrimitiveKind kind;
   FootprintAlgorithm algorithm = FootprintAlgorithm::Local;
+  // How the step is carried out. The other fields describe the step itself;
+  // only the price (latency, volume, rho, transferTime) and `algorithm` are
+  // those of what the realization emits.
+  Realization realization = Realization::Direct;
   // The atoms the step communicates over. Atoms sharing a physical axis
   // count once toward that axis's volume.
   std::vector<StepAtom> atoms;
@@ -259,6 +321,43 @@ struct PrimitiveStep {
 // physical axis.
 bool isContiguousRun(const std::vector<StepAtom> &atoms);
 
+// Whether the runtime runs a collective over the product group of `digits`,
+// read as device digits (axis, stride, extent; `atom` is ignored) that may lie
+// on several axes, under the mesh's CollectiveGroupRule. Without a rule every
+// group is run. With one, per Ring or Line axis the group's coordinates are a
+// single one, a run of consecutive ones, the whole ring, or strided (anything
+// else). The group is run when no axis is strided and:
+//   - on at most one axis it is not a single coordinate, and there it is the
+//     whole ring, or a run of two that linkedPairs allows; or
+//   - it spans several axes, multiAxisGroups allows that, and one of them is
+//     a whole ring or the group's chip count is even (a cylinder and a grid of
+//     even size have a Hamiltonian cycle).
+bool admitsGroup(const std::vector<StepAtom> &digits,
+                 const MeshCostParams &params);
+
+// The cosets that share an enclosing ring with a step over `atoms`, one
+// contiguous run on an axis of extent `axisExtent` (see "Groups the runtime
+// does not run"). A device's ring coordinate is
+// high * (stride * extent) + q * stride + low.
+struct RingCosets {
+  size_t axis;
+  // n, the ring's extent.
+  uint64_t axisExtent;
+  // s: the least stride of the step's atoms, and the extent of the digit
+  // below them.
+  uint64_t stride;
+  // e: the number of members of the step's group.
+  uint64_t extent;
+  // The extent of the digit above the step's atoms, n / (s e).
+  uint64_t highExtent;
+
+  // k = n / e: how many groups share the ring.
+  uint64_t count() const { return stride * highExtent; }
+};
+
+RingCosets ringCosetsOf(const std::vector<StepAtom> &atoms,
+                        uint64_t axisExtent);
+
 // Footprints. `atoms` lists the mesh atoms of the communicating group, and the
 // group size n is the product of their extents. For every kind but permute all
 // atoms must lie on one physical axis (asserted). Atom strides do not matter
@@ -266,6 +365,9 @@ bool isContiguousRun(const std::vector<StepAtom> &atoms);
 // line axis they must be (R2, asserted). `payload` is the per-device input
 // bytes of the step, S. For n = 1 every footprint has zero volume and latency.
 // The formulas are a switch axis's; a ring or line axis scales them by R3.
+// All-reduce, reduce-scatter, all-gather and all-to-all over a group the
+// mesh's CollectiveGroupRule rejects are realized over the enclosing ring and
+// priced as what that emits (see "Groups the runtime does not run").
 // With k = ceil(log2 n):
 
 // All-reduce: the cheaper of two algorithms (N9, ties to the first).
