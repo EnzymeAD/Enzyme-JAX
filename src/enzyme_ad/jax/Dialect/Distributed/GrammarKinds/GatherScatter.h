@@ -65,6 +65,20 @@ splitStartIndices(LoweringContext &context, const TensorAssignment &operand,
                   ArrayRef<int64_t> splitPositions, Value localIndices,
                   int64_t indexVectorDim, bool ownsOnlyInRange);
 
+// Whether a gather or scatter moves its index side rather than its table over
+// the mesh digits that hold both the table's indexed dimension (N) and the
+// index batch dimension (E), given the device's tiles of each side.
+// - Table side (`tableTiles`): the gather all-gathers its operand, the scatter
+//   reduce-scatters its inputs widened to every row along those digits.
+// - Index side (`indexTiles`): the gather all-gathers its start indices and
+//   reduce-scatters its result widened to every index vector along those
+//   digits; the scatter all-gathers its start indices and updates.
+// Over the shared digits, of extent k, either side moves k - 1 times its
+// tiles' bytes, so the side of fewer bytes moves. A tie moves the table, in
+// one collective fewer for a gather. The choice reads the tiles alone: the
+// price of the emission it picks is what the search sees.
+bool movesIndexSide(TypeRange tableTiles, TypeRange indexTiles);
+
 // The start indices `split` holds, joined back into one index vector.
 Value joinStartIndices(LoweringContext &context,
                        const SplitStartIndices &split);

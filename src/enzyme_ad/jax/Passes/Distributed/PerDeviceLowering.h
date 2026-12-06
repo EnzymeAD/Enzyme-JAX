@@ -37,11 +37,29 @@ DistributedKernelOp buildLocalKernel(OpBuilder &builder, Location loc,
 // instance of (dft), or null.
 const GrammarKindEntry *getRegisteredBaseCase(Operation *op);
 
-// Whether `kernel` is a term kernel: its body is one distributed.Term and the
-// reshapes and transposes that convert views around it (ManifestUnits'
-// buildTermKernel). The per-device lowering cuts such a kernel at the term's
-// collectives, as pricing does, instead of running Shardy on it.
+// Whether `op` is the term of a term kernel when it is the kernel's one op
+// besides glue: a distributed.Term, or a program op whose lowering-only base
+// case has terminal factors (hasTerminalFactors), over which it may
+// communicate.
+bool isKernelTerm(Operation *op);
+
+// Whether `kernel` is a term kernel: its body is one term (isKernelTerm) and
+// the reshapes and transposes that convert views around it (ManifestUnits'
+// buildTermKernel, or clustering's glue). The per-device lowering cuts such a
+// kernel at the term's collectives, as pricing does, instead of running Shardy
+// on it.
 bool isTermKernel(DistributedKernelOp kernel);
+
+// The term of `kernel`, a term kernel.
+Operation *getKernelTerm(DistributedKernelOp kernel);
+
+// The base case that lowers `term`, the term of a term kernel: its kind's
+// entry, or null for a kind without a base case.
+const GrammarKindEntry *getKernelTermEntry(Operation *term);
+
+// The grammar kind `op` is a term of, or for a program op its op name: the
+// kind a term's pieces are recorded under.
+std::string getKindName(Operation *op);
 
 // A value of a term kernel's lowering that a glue kernel, the term or the
 // kernel's results read.

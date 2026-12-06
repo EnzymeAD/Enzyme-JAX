@@ -265,6 +265,10 @@ struct OpShardingRuleAndReductionKind {
   ::mlir::sdy::OpShardingRuleAttr rule;
   ::mlir::stablehlo::ReduceOpKind reductionKind =
       ::mlir::stablehlo::ReduceOpKind::Add;
+  // The factors of `rule` that the op's lowering-only base case reduces over
+  // itself (GrammarKindEntry::terminalFactors), which `rule` lists as
+  // pass-through and recognize() describes as CustomTerminal.
+  ::llvm::SmallVector<int64_t> terminalFactors;
 
   ::mlir::Region *getReductionBody(::mlir::Type elementType) const;
 
@@ -274,6 +278,16 @@ private:
 
 OpShardingRuleAndReductionKind
 getOrSynthesizeOpShardingRule(::mlir::Operation *op);
+
+// A region holding a block that combines two scalar tensors of `elementType`
+// by `kind`, as a collective's reduction body; null for an unknown kind.
+std::shared_ptr<::mlir::Region>
+buildReductionBody(::mlir::stablehlo::ReduceOpKind kind,
+                   ::mlir::Type elementType);
+
+// Whether `op`'s rule has terminal factors, which its base case reduces over
+// itself by communicating (OpShardingRuleAndReductionKind::terminalFactors).
+bool hasTerminalFactors(::mlir::Operation *op);
 
 // Custom-call target of a user-placed reshard point:
 //

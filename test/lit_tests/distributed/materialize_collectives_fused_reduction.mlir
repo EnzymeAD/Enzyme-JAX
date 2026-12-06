@@ -9,29 +9,6 @@
 // collective has one output layout. A return reads the layout its function
 // result has, so it fuses with readers in that layout.
 
-// A scatter-add read only by a row reverse reduces straight into its layout.
-// CHECK-LABEL: module @fused_scatter_feeds_reverse
-// CHECK: %[[PRODUCER:.+]] = "stablehlo.scatter"
-// CHECK: %[[LOCAL:.+]] = distributed.CastGlobalToLocal %[[PRODUCER]] axes (%[[PRODUCER_ROWS:[0-9]+]] :
-// CHECK-NEXT: %[[REDUCE:.+]] = distributed.Collective %[[LOCAL]] {{.+}} reduces (%{{.+}})
-// CHECK: %[[REDUCED:.+]] = distributed.Await %[[REDUCE]]
-// CHECK-NEXT: %[[GLOBAL:.+]] = distributed.CastLocalToGlobal %[[REDUCED]]
-// CHECK-NOT: axes (%[[PRODUCER_ROWS]] :
-// CHECK-NEXT: stablehlo.reverse %[[GLOBAL]], dims = [0]
-module @fused_scatter_feeds_reverse {
-  func.func @main(%table: tensor<512x64xf32>, %ids: tensor<8x1xi32>, %upd: tensor<8x64xf32>) -> tensor<512x64xf32> {
-    %s = "stablehlo.scatter"(%table, %ids, %upd) <{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [1], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, indices_are_sorted = false, unique_indices = false}> ({
-    ^bb0(%a: tensor<f32>, %b: tensor<f32>):
-      %r = stablehlo.add %a, %b : tensor<f32>
-      stablehlo.return %r : tensor<f32>
-    }) : (tensor<512x64xf32>, tensor<8x1xi32>, tensor<8x64xf32>) -> tensor<512x64xf32>
-    %p = stablehlo.reverse %s, dims = [0] : tensor<512x64xf32>
-    return %p : tensor<512x64xf32>
-  }
-}
-
-// -----
-
 // A contraction read only by a row reverse reduces straight into its layout.
 // CHECK-LABEL: module @fused_dot_feeds_reverse
 // CHECK: %[[PRODUCER:.+]] = stablehlo.dot_general

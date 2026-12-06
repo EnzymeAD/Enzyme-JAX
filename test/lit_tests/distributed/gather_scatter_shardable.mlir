@@ -6,9 +6,9 @@
 // position: offset (update window) dimensions the slice covers whole, index
 // batch and explicit batch dimensions. They also shard along the dimensions
 // their base cases lower from the layout: a gather's collapsed table
-// dimension (an owner mask), a scatter's inserted table dimension (indices
-// shifted to the owner's rows) and a scatter-add's index batch dimension (an
-// identity fill). An overwrite scatter's index batch dimension stays local at
+// dimension (an owner mask or a table all-gather), a scatter's inserted table
+// dimension (indices shifted to the owner's rows) and a scatter-add's index
+// batch dimension (a scatter into the identity and a reduction). An overwrite scatter's index batch dimension stays local at
 // the op; local-edge-breaks keeps that local digit at the op's own edge, so
 // the indices and the updates stay shardable along it.
 

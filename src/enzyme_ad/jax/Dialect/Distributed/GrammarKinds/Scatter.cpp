@@ -1,5 +1,6 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GatherScatter.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 
 #include "mlir/IR/IRMapping.h"
 #include "stablehlo/dialect/StablehloOps.h"
@@ -23,11 +24,11 @@ SmallVector<int64_t> getIndexedInsertedPositions(stablehlo::ScatterOp scatter) {
 
 // Admits an assignment that holds, besides the dimensions every device reads
 // the same way, only:
-// - inserted window dimensions the indices index (N), on mesh digits that
-//   hold nothing of the indices or the updates;
-// - index batch dimensions that aren't explicit batch dimensions (E), on mesh
-//   digits that hold nothing of the inputs, when the combiner is a reduction
-//   with an identity on every input's element type. The op reduces over them.
+// - inserted window dimensions the indices index (N);
+// - index batch dimensions that aren't explicit batch dimensions (E), when
+//   the combiner is a reduction with an identity on every input's element
+//   type. The op reduces over their mesh digits, or on a digit that holds N
+//   too may gather the indices and updates over it instead.
 // The dimensions every device reads the same way are whole update window
 // dimensions, held the same way on the inputs, updates and results, and
 // explicit batch dimensions, held the same way on the inputs, indices and
@@ -94,14 +95,6 @@ bool scatterAdmits(Operation *op, const TermAssignment &assignment) {
     }
     if (!holdsDimension(update, updateDimension))
       continue;
-    // A held E: every update must reach the leader's identity-filled tile, so
-    // the inputs hold none of E's mesh digits. This also keeps N's mesh
-    // digits apart from the indices and updates, since every other update
-    // dimension is held as an input dimension is.
-    for (auto [meshDigit, place] : llvm::enumerate(update.layout))
-      if (place && place->dimension == updateDimension &&
-          input.layout[meshDigit])
-        return false;
     stablehlo::ReduceOpKind kind = stablehlo::classifyReduceBlockKind(
         scatter.getUpdateComputation().front());
     if (!hasReductionIdentity(scatter.getInputs().getTypes(), kind))
@@ -125,11 +118,18 @@ bool scatterAdmits(Operation *op, const TermAssignment &assignment) {
 //   lies outside N so the global scatter skips it, the start becomes the
 //   tile's size along N, out of range, so the local scatter skips the update
 //   window as the global one skips it on every device but the owner.
-// - Held E: the op reduces over E's mesh digits. The device at coordinate 0
-//   on all of them (the leader) scatters into the inputs; every other device
-//   scatters into the combiner's identity, so that combining the results
-//   counts each input element once. The result is partial, of the combiner's
-//   kind.
+// - Held E: on digits that hold N too, one side moves (movesIndexSide):
+//   - the index side: the indices and updates are all-gathered over them, and
+//     each device scatters the updates that land in its own rows, as for N
+//     alone;
+//   - the table: the op reduces over them, as over E alone below, with the
+//     identity widened to every row of N along them, so the device can
+//     scatter into any row, and the collective reduce-scatters, returning
+//     each device its own rows.
+//   Over E alone the op reduces: each device scatters its updates into the
+//   combiner's identity, an all-reduce combines the devices' contributions,
+//   and the device's input tile is combined in after, so each input element
+//   counts once.
 FailureOr<SmallVector<Value>> scatterLower(LoweringContext &context,
                                            Operation *op,
                                            const TermAssignment &assignment,
@@ -140,13 +140,75 @@ FailureOr<SmallVector<Value>> scatterLower(LoweringContext &context,
   stablehlo::ScatterDimensionNumbersAttr numbers =
       scatter.getScatterDimensionNumbers();
   int64_t count = scatter.getInputs().size();
-  const TensorAssignment &input = assignment.inputs[0];
-  const TensorAssignment &update = assignment.inputs[count + 1];
   SmallVector<Value> inputs(localInputs.take_front(count));
   Value indices = localInputs[count];
-  ValueRange updates = localInputs.drop_front(count + 1);
+  SmallVector<Value> updates(localInputs.drop_front(count + 1));
   ArrayRef<int64_t> inputShape =
       cast<RankedTensorType>(scatter.getInputs()[0].getType()).getShape();
+  stablehlo::ReduceOpKind kind = stablehlo::classifyReduceBlockKind(
+      scatter.getUpdateComputation().front());
+
+  // The mesh digits holding E and N, and the updates as the local scatter
+  // reads them: replicated over those digits when the index side moves there.
+  TensorAssignment update = assignment.inputs[count + 1];
+  SmallVector<size_t> sharedDigits;
+  for (auto [meshDigit, place] : llvm::enumerate(update.layout)) {
+    std::optional<DigitPlace> held = assignment.inputs[0].layout[meshDigit];
+    if (place && held &&
+        llvm::is_contained(numbers.getInsertedWindowDims(), held->dimension))
+      sharedDigits.push_back(meshDigit);
+  }
+  SmallVector<Type> indexTiles{indices.getType()};
+  llvm::append_range(indexTiles, ValueRange(updates).getTypes());
+  if (!sharedDigits.empty() &&
+      movesIndexSide(ValueRange(inputs).getTypes(), indexTiles)) {
+    // Replicates the local value of input `position` over the shared digits.
+    auto replicate = [&](int64_t position, Value &local) -> LogicalResult {
+      const TensorAssignment &from = assignment.inputs[position];
+      TensorAssignment to = from;
+      for (size_t meshDigit : sharedDigits)
+        to.layout[meshDigit] = std::nullopt;
+      to.localOrder = getNaturalLocalOrder(to.dims, to.layout);
+      FailureOr<Value> gathered = buildRelayoutCollective(
+          builder, loc, context.mesh, assignment.mesh, from, to, local,
+          getLocalType(
+              to, cast<RankedTensorType>(local.getType()).getElementType()));
+      if (failed(gathered))
+        return failure();
+      local = *gathered;
+      return success();
+    };
+    if (failed(replicate(count, indices)))
+      return failure();
+    for (auto [i, local] : llvm::enumerate(updates))
+      if (failed(replicate(count + 1 + i, local)))
+        return failure();
+    for (size_t meshDigit : sharedDigits)
+      update.layout[meshDigit] = std::nullopt;
+  }
+
+  // The mesh digits holding E, which the updates hold and the inputs don't
+  // hold or hold N on, and the inputs as the local scatter writes them, with
+  // the digits holding both widened.
+  TensorAssignment input = assignment.inputs[0];
+  SmallVector<size_t> reducedDigits;
+  for (auto [meshDigit, place] : llvm::enumerate(update.layout)) {
+    std::optional<DigitPlace> held = assignment.inputs[0].layout[meshDigit];
+    if (!place || (held && !llvm::is_contained(numbers.getInsertedWindowDims(),
+                                               held->dimension)))
+      continue;
+    reducedDigits.push_back(meshDigit);
+    input.layout[meshDigit] = std::nullopt;
+  }
+  input.localOrder = getNaturalLocalOrder(input.dims, input.layout);
+  SmallVector<Value> tiles(inputs);
+  if (!reducedDigits.empty())
+    for (Value &local : inputs) {
+      Type elementType =
+          cast<RankedTensorType>(local.getType()).getElementType();
+      local = builder.create<stablehlo::ConstantOp>(
+          loc, getReductionIdentity(getLocalType(input, elementType), kind));
+    }
 
   ArrayRef<int64_t> indexMap = numbers.getScatterDimsToOperandDims();
   SmallVector<int64_t> heldPositions;
@@ -172,36 +234,6 @@ FailureOr<SmallVector<Value>> scatterLower(LoweringContext &context,
     indices = joinStartIndices(context, split);
   }
 
-  // The mesh digits the op reduces over: those holding E, which the updates
-  // hold and the inputs don't.
-  Value leader, zero;
-  for (auto [meshDigit, place] : llvm::enumerate(update.layout)) {
-    if (!place || input.layout[meshDigit])
-      continue;
-    if (!zero)
-      zero = builder.create<stablehlo::ConstantOp>(
-          loc, DenseElementsAttr::get(
-                   RankedTensorType::get({}, builder.getI64Type()),
-                   builder.getI64IntegerAttr(0)));
-    Value first = builder.create<stablehlo::CompareOp>(
-        loc, context.deviceCoordinates[meshDigit], zero,
-        stablehlo::ComparisonDirection::EQ);
-    leader =
-        leader
-            ? builder.create<stablehlo::AndOp>(loc, leader, first).getResult()
-            : first;
-  }
-  if (leader) {
-    stablehlo::ReduceOpKind kind = stablehlo::classifyReduceBlockKind(
-        scatter.getUpdateComputation().front());
-    for (Value &local : inputs) {
-      Value identity = builder.create<stablehlo::ConstantOp>(
-          loc,
-          getReductionIdentity(cast<RankedTensorType>(local.getType()), kind));
-      local = builder.create<stablehlo::SelectOp>(loc, leader, local, identity);
-    }
-  }
-
   // Splitting indices into device positions keeps them neither sorted nor
   // unique: the starts of other devices' rows all become one out-of-range
   // start.
@@ -212,7 +244,24 @@ FailureOr<SmallVector<Value>> scatterLower(LoweringContext &context,
   IRMapping mapping;
   scatter.getUpdateComputation().cloneInto(&local.getUpdateComputation(),
                                            mapping);
-  return SmallVector<Value>(local.getResults());
+  if (reducedDigits.empty())
+    return SmallVector<Value>(local.getResults());
+
+  SmallVector<Value> results;
+  for (auto [result, output, tile] :
+       llvm::zip_equal(local.getResults(), assignment.outputs, tiles)) {
+    auto tileType = cast<RankedTensorType>(tile.getType());
+    std::shared_ptr<Region> body =
+        buildReductionBody(kind, tileType.getElementType());
+    FailureOr<Value> combined = buildRelayoutCollective(
+        builder, loc, context.mesh, assignment.mesh, input, output, result,
+        tileType, RelayoutReduction(reducedDigits, *body));
+    if (failed(combined))
+      return failure();
+    results.push_back(stablehlo::CreateReductionOpGeneral(builder, loc, kind,
+                                                          tile, *combined));
+  }
+  return results;
 }
 
 } // namespace
@@ -223,7 +272,7 @@ void registerScatterKind(GrammarRegistry &registry) {
   entry.lower = scatterLower;
   // A held N reads each index's owner from the layout, where Shardy's lowering
   // assumes a contiguous one on a mesh numbered row-major. A held E reduces
-  // over its mesh digits, which selects this entry instead
+  // over its mesh digits, which selects this entry too
   // (selectsLoweringOnlyBaseCase). Any other held dimension is the same local
   // scatter on every device, which Shardy lowers on any mesh.
   entry.needsBaseCase = [](Operation *op, ArrayRef<int64_t> heldDimensions) {
@@ -235,14 +284,25 @@ void registerScatterKind(GrammarRegistry &registry) {
           return llvm::is_contained(heldDimensions, indexMap[position]);
         });
   };
-  entry.createsPartials = true;
+  // The index batch dimensions, the reduction factors on no input dimension,
+  // which Shardy's rule makes reductions for a combiner it recognizes.
+  entry.terminalFactors = [](Operation *, sdy::OpShardingRuleAttr rule) {
+    ArrayRef<sdy::DimMappingAttr> input =
+        rule.getOperandMapping(0).getDimMappings();
+    SmallVector<int64_t> factors;
+    for (int64_t factor : rule.getReductionFactors())
+      if (llvm::none_of(input, [&](sdy::DimMappingAttr dimension) {
+            return llvm::is_contained(dimension.getFactorIndices(), factor);
+          }))
+        factors.push_back(factor);
+    return factors;
+  };
   entry.admitsRejection =
       "this scatter holds a dimension its base case can't scatter on one "
       "device's tile: a sliced update window dimension, an inserted dimension "
-      "the indices don't index or that shares its mesh digits with the "
-      "updates, the index vector dimension, an index batch dimension whose "
-      "combiner has no identity or that shares its mesh digits with the "
-      "inputs, or a dimension held differently on the tensors it spans";
+      "the indices don't index, the index vector dimension, an index batch "
+      "dimension whose combiner has no identity, or a dimension held "
+      "differently on the tensors it spans";
   registry.registerLoweringOnlyEntry(llvm::IsaPred<stablehlo::ScatterOp>,
                                      std::move(entry));
 }

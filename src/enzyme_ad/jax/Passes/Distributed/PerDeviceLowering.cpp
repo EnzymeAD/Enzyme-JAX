@@ -663,10 +663,12 @@ SmallVector<int64_t> getHeldResultDimensions(const OpShardings &shardings) {
 //   directly in the kernel's body.
 // - A lowering-only entry (reshape, non-splat constant, iota, dynamic_slice,
 //   slice, gather, scatter) lowers an op that holds a mesh digit and either
-//   has a partial result the entry must make (one it reduces over, for slice,
-//   gather and scatter; any, for the others) or holds dimensions that the
-//   entry says Shardy doesn't lower correctly on every mesh
-//   (selectsLoweringOnlyBaseCase).
+//   has a partial result the entry must make or combine itself (one it
+//   reduces over, for slice, gather and scatter; any, for the others) or
+//   holds dimensions that the entry says Shardy doesn't lower correctly on
+//   every mesh (selectsLoweringOnlyBaseCase). A gather or scatter that
+//   reduces over a mesh digit communicates, so it is lowered only as its
+//   kernel's term.
 //   Shardy's own lowering of these ops checks no alignment (reshape), is right
 //   only on meshes numbered row-major (constant, iota, a gather's mask and a
 //   scatter's index shift and identity fill), keeps the global slice sizes
@@ -729,15 +731,42 @@ bool readBodyOp(Operation *op, KernelPlan &plan, DeclarationCache &cache) {
 
 } // namespace
 
+bool isKernelTerm(Operation *op) {
+  return isa<TermOp>(op) || hasTerminalFactors(op);
+}
+
 bool isTermKernel(DistributedKernelOp kernel) {
   unsigned terms = 0;
   for (Operation &op : kernel.getBody().front().without_terminator()) {
-    if (isa<TermOp>(op))
+    if (isKernelTerm(&op))
       ++terms;
     else if (!isa<stablehlo::ReshapeOp, stablehlo::TransposeOp>(op))
       return false;
   }
   return terms == 1;
+}
+
+Operation *getKernelTerm(DistributedKernelOp kernel) {
+  assert(isTermKernel(kernel) && "only a term kernel has a term");
+  for (Operation &op : kernel.getBody().front().without_terminator())
+    if (isKernelTerm(&op))
+      return &op;
+  llvm_unreachable("a term kernel holds a term");
+}
+
+const GrammarKindEntry *getKernelTermEntry(Operation *term) {
+  assert(isKernelTerm(term) && "only a kernel term has a term's base case");
+  if (isa<TermOp>(term))
+    return getRegisteredBaseCase(term);
+  return getGrammarRegistry(term->getContext()).lookupLoweringOnlyEntry(term);
+}
+
+std::string getKindName(Operation *op) {
+  if (auto term = dyn_cast<GrammarTermOp>(op))
+    return term.getKind().str();
+  if (auto term = dyn_cast<TermOp>(op))
+    return term.getKind().str();
+  return op->getName().getStringRef().str();
 }
 
 namespace {
@@ -754,8 +783,8 @@ bool readTermKernelOp(Operation *op, KernelPlan &plan,
   if (!checkOperandsLineUp(op, shardings, cache))
     return false;
   const GrammarKindEntry *entry = nullptr;
-  if (isa<TermOp>(op))
-    entry = getRegisteredBaseCase(op);
+  if (isKernelTerm(op))
+    entry = getKernelTermEntry(op);
   else if (isa<stablehlo::ReshapeOp>(op))
     entry = getGrammarRegistry(op->getContext()).lookupLoweringOnlyEntry(op);
   else if (shardings.isStrided() && !checkRelabelInvariant(op, shardings))
@@ -1328,7 +1357,7 @@ struct TermGlueShape {
 
 TermGlueShape getTermGlueShape(ArrayRef<RewrittenOp> ops) {
   const RewrittenOp *term = llvm::find_if(
-      ops, [](const RewrittenOp &op) { return isa<TermOp>(op.op); });
+      ops, [](const RewrittenOp &op) { return isKernelTerm(op.op); });
   size_t termIndex = term - ops.begin();
   TermGlueShape shape{term, ops.take_front(termIndex),
                       ops.drop_front(termIndex + 1), std::nullopt, false};
@@ -2172,7 +2201,7 @@ private:
                                                PhysicalMeshOp mesh) {
     ArrayRef<RewrittenOp> ops = plan.rewritten;
     const RewrittenOp *term = llvm::find_if(
-        ops, [](const RewrittenOp &op) { return isa<TermOp>(op.op); });
+        ops, [](const RewrittenOp &op) { return isKernelTerm(op.op); });
     FailureOr<LoweredTerm> lowered =
         lowerTermPerDevice(*term->entry, term->op, term->assignment, mesh,
                            /*glue=*/nullptr, /*emitDeviceIds=*/true);
@@ -2308,7 +2337,7 @@ private:
     return SplicedTerm{
         tag ? tag[0] : -1,
         tag ? tag[1] : -1,
-        cast<TermOp>(lowered.term->op).getKind().str(),
+        getKindName(lowered.term->op),
         kernel.getLoc(),
         mlir::debugString(
             printTermAssignment(kernel.getContext(), lowered.term->assignment)),
@@ -2674,8 +2703,9 @@ private:
         getAssignmentMesh(kernel, plan.assignment, programMesh);
     const RewrittenOp &term =
         *llvm::find_if(plan.rewritten, [](const RewrittenOp &op) {
-          return isa<TermOp>(op.op);
+          return isKernelTerm(op.op);
         });
+    // verifyChunkItem accepts a chunk only of a distributed.Term's kernel.
     auto termOp = cast<TermOp>(term.op);
     auto shardingsOf = [](Operation *op, bool isOutput) {
       return op
@@ -2977,7 +3007,7 @@ private:
                                         /*parts=*/nullptr, &cut, chunkMesh)))
       return failure();
     CostCache::UnitEntry::Term priced;
-    priced.kind = cast<TermOp>(term.op).getKind().str();
+    priced.kind = getKindName(term.op);
     priced.assignment = mlir::debugString(
         printTermAssignment(term.op->getContext(), term.assignment));
     priced.cut = std::move(cut);

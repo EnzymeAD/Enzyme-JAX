@@ -633,10 +633,13 @@ DistributedCallOp::getBindingInfoForResult(OpResult result) {
 // legitimately fill several slots. Unresolvable slots are skipped, matching
 // the other best-effort checks here.
 //
-// Exception: a derivation unit's or an optimization barrier's kernel lists the
-// slot pairs that conflict in distributed.slot_conflicts, and only those pairs
-// must be disjoint: a unit's chosen string lets an input slot and an output
-// slot share a mesh factor, and a barrier's operands are independent tensors.
+// Exception: the kernel of a derivation unit, an optimization barrier or a
+// communicating program op (a gather or scatter with terminal factors) lists
+// the slot pairs that conflict in distributed.slot_conflicts, and only those
+// pairs must be disjoint: a unit's chosen string lets an input slot and an
+// output slot share a mesh factor, a barrier's operands are independent
+// tensors, and a gather's or scatter's base case communicates between axes
+// that no tensor carries together.
 // The dialect's attribute verifier runs before this one and fails on a
 // malformed attribute, so the entries are known to be in-range i64 pairs.
 static LogicalResult verifySlotsDisjoint(Operation *kernelOp,
