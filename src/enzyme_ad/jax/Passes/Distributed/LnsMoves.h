@@ -46,8 +46,8 @@ enum class DestroyKind {
 enum class RepairKind { Random, Greedy, Regret };
 
 // Every built kind, in the order the options and logs list them. The
-// `lns-repairs` default in Passes.td lists every kind, and the `lns-destroys`
-// default every kind but fix (kDefaultDestroyKinds).
+// `lns-destroys` default is every kind but fix (kDefaultDestroyKinds), and the
+// `lns-repairs` default every kind but random (kDefaultRepairKinds).
 inline constexpr DestroyKind kDestroyKinds[] = {
     DestroyKind::Random,
     DestroyKind::Blamed,
@@ -62,6 +62,10 @@ inline constexpr DestroyKind kDefaultDestroyKinds[] = {
     DestroyKind::ColorGroup, DestroyKind::OperatorNeighborhood};
 inline constexpr RepairKind kRepairKinds[] = {
     RepairKind::Random, RepairKind::Greedy, RepairKind::Regret};
+// The `lns-repairs` default: the kinds that use gain estimates. Random can be
+// selected by name.
+inline constexpr RepairKind kDefaultRepairKinds[] = {RepairKind::Greedy,
+                                                     RepairKind::Regret};
 
 // The kind's name in `lns-destroys`/`lns-repairs` and Main/info.json.
 llvm::StringRef destroyName(DestroyKind kind);

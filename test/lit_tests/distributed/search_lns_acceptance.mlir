@@ -4,8 +4,10 @@
 // priced from its fixed plan, which refuses some shardings of the scanned axis
 // (search_lns_sparse_refused.mlir): those plans are infeasible. With patience
 // above the move count there are no restarts, so the current plan only ever
-// changes by acceptance, and the search starts from nothing sharded.
-// RUN: enzymexlamlir-opt --split-input-file --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --verify-each --distributed-search-strategies="unit-plans=fixed search-moves=100 patience=1000 log-progress=true" %s -o /dev/null 2> %t.accept
+// changes by acceptance, and the search starts from nothing sharded. The
+// search names every repair: from the cheapest plan the gain-estimating
+// repairs add nothing, so only the random repair reaches the other plans.
+// RUN: enzymexlamlir-opt --split-input-file --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --verify-each --distributed-search-strategies="lns-repairs=random,greedy,regret unit-plans=fixed search-moves=100 patience=1000 log-progress=true" %s -o /dev/null 2> %t.accept
 // RUN: FileCheck %s --check-prefix=ACCEPT < %t.accept
 // RUN: grep ' lns: ' %t.accept | sed -n 's/.* lns: [0-9]* rollouts, \([0-9]*\) moves, .*, \([0-9]*\) new bests, \([0-9]*\) accepted, \([0-9]*\) infeasible,.*/\1 \2 \3 \4/p' > %t.counts
 // RUN: test "$(sed -n 1p %t.counts | awk '{ print ($3 > $2) && ($3 < $1) && ($4 > 0) }')" = 1

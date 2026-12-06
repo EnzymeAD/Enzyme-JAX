@@ -581,9 +581,11 @@ struct DistributedSearchStrategiesPass
     options.settings.earlyStop.mode = *lns::parseEarlyStopMode(earlyStop);
     options.settings.earlyStop.epsilon = earlyStopEpsilon;
     options.settings.earlyStop.restarts = earlyStopRestarts;
-    if (earlyStopMinStall >= 0)
-      options.settings.earlyStop.minStall =
-          static_cast<unsigned>(earlyStopMinStall);
+    // Below 0 the min stall follows the patience.
+    options.settings.earlyStop.minStall =
+        earlyStopMinStall >= 0
+            ? std::optional<unsigned>(static_cast<unsigned>(earlyStopMinStall))
+            : std::nullopt;
     options.settings.earlyStop.factor = earlyStopFactor;
     if (earlyStopIdleMoves >= 0)
       options.settings.earlyStop.idleMoves =

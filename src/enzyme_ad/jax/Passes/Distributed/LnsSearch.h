@@ -186,7 +186,7 @@ enum class EarlyStopRule {
 llvm::StringRef describeEarlyStopRule(EarlyStopRule rule);
 
 // The early stop's rules (earlyStopReached, idleMovesReached). The numeric
-// defaults are untuned.
+// defaults other than minStall are untuned.
 struct EarlyStop {
   EarlyStopMode mode = EarlyStopMode::On;
   // The least relative fall in time from the last significant best that
@@ -195,7 +195,7 @@ struct EarlyStop {
   // The restarts that must begin after the last significant best.
   unsigned restarts = 2;
   // The least stall, in rollouts; none for 2 x Settings::patience.
-  std::optional<unsigned> minStall;
+  std::optional<unsigned> minStall = 60;
   // The stall must also reach this multiple of the rollouts spent when the
   // last significant best was found. Finite and non-negative.
   double factor = 1;
@@ -208,8 +208,8 @@ struct EarlyStop {
   bool overflowHold = false;
 };
 
-// The search's budget and move parameters. The numeric defaults (rollouts,
-// moves, destroyFraction, patience) are untuned.
+// The search's budget and move parameters. The numeric defaults rollouts,
+// moves and destroyFraction are untuned.
 struct Settings {
   // Rollouts, a plan's walk taking several; a plan met before costs none.
   unsigned rollouts = 2000;
@@ -223,7 +223,7 @@ struct Settings {
   // Moves without a new best (the search's or the episode's, as
   // patienceScope says), or under a capacity with patienceOnOverflow without
   // a fall of the episode's overflow, before a restart.
-  unsigned patience = 30;
+  unsigned patience = 100;
   PatienceScope patienceScope = PatienceScope::Overall;
   // Under a capacity, whether lowering the episode's overflow also restarts
   // the patience count (SearchCore::noteEpisodeOverflow).
@@ -239,8 +239,8 @@ struct Settings {
   // or repeats a kind.
   llvm::SmallVector<DestroyKind> destroys{std::begin(kDefaultDestroyKinds),
                                           std::end(kDefaultDestroyKinds)};
-  llvm::SmallVector<RepairKind> repairs{std::begin(kRepairKinds),
-                                        std::end(kRepairKinds)};
+  llvm::SmallVector<RepairKind> repairs{std::begin(kDefaultRepairKinds),
+                                        std::end(kDefaultRepairKinds)};
   // The biasedPick power of the blamed, opportunity and fix destroys.
   // Untuned.
   double biasedPickPower = 3.0;

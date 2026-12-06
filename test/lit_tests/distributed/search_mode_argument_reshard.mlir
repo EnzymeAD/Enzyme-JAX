@@ -10,7 +10,7 @@
 // Under part-cache=check the LNS's cache hits agree with fresh reads. The
 // kernel reads three logical axes and each reshard moves between distinct
 // axes, so a key missing any of them gives a stale hit here.
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e6, device_mem_bandwidth = 1.0e9}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 log-progress=true part-cache=check" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=LNS_CACHE_CHECK
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e6, device_mem_bandwidth = 1.0e9}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 search-moves=300 log-progress=true part-cache=check" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=LNS_CACHE_CHECK
 // LNS_CACHE_CHECK: distributed-search-strategies: lns: {{[0-9]+}} rollouts,
 
 module {
