@@ -4,7 +4,7 @@
 
 // The memory account's upper bound at frozen boundaries. Main's argument
 // layouts are frozen to physical factors (no whole-program), so the edges from
-// the arguments (steps 0 and 1) and into the result (step 5) each move between
+// the arguments (steps 0 and 1) and into the result (step 4) each move between
 // a fixed physical factor and logical axis 0. Whether one moves data depends
 // on the binding: none when axis 0's group sits on that factor's mesh digit.
 // The account holds every such copy under every binding, and memory-check
@@ -18,9 +18,9 @@
 // BOUND_ONTO-NEXT: point 0 step 2: held {{[0-9]+}} copies [0:64 1:128]{{$}}
 // BOUND_ONTO: remark: memory matches the parts
 
-// memory_frozen_bound_elsewhere: with axis 0 on mesh digit 1, edge 5 is the
+// memory_frozen_bound_elsewhere: with axis 0 on mesh digit 1, edge 4 is the
 // one whose part moves nothing; memory-check agrees.
-// BOUND_ELSEWHERE: point 2 end: held {{[0-9]+}} copies [5:128]{{$}}
+// BOUND_ELSEWHERE: point 2 end: held {{[0-9]+}} copies [4:128]{{$}}
 // BOUND_ELSEWHERE: remark: memory matches the parts
 
 // memory_frozen_search: a search with memory-check meets both bindings and

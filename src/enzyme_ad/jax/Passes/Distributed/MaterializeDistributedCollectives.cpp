@@ -482,7 +482,36 @@ struct MaterializeDistributedCollectivesPass
     return collectiveAndAwait.await.getValue();
   }
 
-  // Materializes producer-layout reductions and updates conflict state.
+  // The one layout every use of `conflict` reads, when all of them conflict
+  // with the producer's and agree with each other; empty otherwise. The
+  // layouts must agree in full, device-local symbols included, since the
+  // fused collective has one output layout and each use is cast from it.
+  std::optional<ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes>
+  getSoleConflictingLayout(ShardConflict &conflict) {
+    if (conflict.conflictingUses.empty() ||
+        !conflict.nonConflictingUses.empty()) {
+      return std::nullopt;
+    }
+    auto layout = getConsumerAxes(*conflict.conflictingUses.front());
+    for (OpOperand *use : llvm::drop_begin(conflict.conflictingUses)) {
+      if (getConsumerAxes(*use) != layout) {
+        return std::nullopt;
+      }
+    }
+    return layout;
+  }
+
+  // Materializes each reduction and updates the conflict state:
+  // - when every use reads one conflicting layout, a single collective
+  //   reduces into that layout and feeds the uses directly. Its output may
+  //   hold a reduced mesh digit, so the search prices it as the
+  //   reduce-scatter (or whatever the decomposer picks) that the lowering
+  //   emits. It sits right after the producer, where the reduction would,
+  //   so its result is held from there to the readers, even when the
+  //   readers' layout is the larger one (a gather);
+  // - otherwise the reduction keeps the producer's layout (an all-reduce),
+  //   and materializeCollectivesForConflicts chains a relayout for each
+  //   conflicting use.
   LogicalResult
   materializeCollectivesForReductions(ModuleOp moduleOp,
                                       std::vector<ShardConflict> &conflicts) {
@@ -520,9 +549,32 @@ struct MaterializeDistributedCollectivesPass
       lhsPartitioningAxes.push_back(llvm::SmallVector<axis::AxisSymbol>(
           conflict.reductionAxes.begin(), conflict.reductionAxes.end()));
       auto lhsMesh = getMeshForTensorPartitioning(lhsPartitioningAxes);
+
+      if (auto consumerAxes = getSoleConflictingLayout(conflict)) {
+        auto consumerLocalType =
+            getLocalTensorType(conflict.globalType, *consumerAxes);
+        auto consumerDims =
+            toLocallyTypedAxisProduct(consumerLocalType, *consumerAxes);
+        auto consumerMesh = getMeshForTensorPartitioning(*consumerAxes);
+        Value reducedValue = createCollectiveForConflict(
+            builder, conflict, lhsMesh, lhsDims, consumerMesh, consumerDims,
+            consumerLocalType, conflict.currentValue, reductionDims);
+        if (!reducedValue) {
+          return failure();
+        }
+        for (OpOperand *use : conflict.conflictingUses) {
+          rewriteUseWithValue(builder, conflict.value.getLoc(), use,
+                              reducedValue, *consumerAxes);
+        }
+        conflict.conflictingUses.clear();
+        conflict.reductionAxes.clear();
+        conflict.currentValue = reducedValue;
+        conflict.currentValueType = consumerLocalType;
+        continue;
+      }
+
       auto rhsMesh =
           getMeshForTensorPartitioning(conflict.producerPartitioningAxes);
-
       Value reducedValue = createCollectiveForConflict(
           builder, conflict, lhsMesh, lhsDims, rhsMesh, lhsDims, localType,
           conflict.currentValue, reductionDims);
@@ -578,6 +630,11 @@ struct MaterializeDistributedCollectivesPass
             << "missing conflict state before layout collective "
                "materialization";
         return failure();
+      }
+      // A reduction fused into its readers' layout has already fed them.
+      if (conflict.conflictingUses.empty() &&
+          conflict.nonConflictingUses.empty()) {
+        continue;
       }
 
       auto lhsMesh =

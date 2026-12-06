@@ -4,8 +4,9 @@
 // the edge through its last reader, though no point between reads it. k0
 // (step 0) negates main's argument a (8x16 f32, 512 bytes) into x. Two edges
 // give x's columns a new logical axis: edge step 1 for k1 (step 3), edge
-// step 2 for k4 (step 12). k1 to k3 chain three matmuls with main's argument
-// w (16x16, 1024 bytes) through edges that keep their axes, and k4 adds the
+// step 2 for k4 (step 9). k1 to k3 (steps 3, 5, 7) chain three matmuls with
+// main's argument w (16x16, 1024 bytes), each product reaching the next
+// kernel through one edge that sums it and keeps its axes, and k4 adds the
 // third product to edge step 2's output into the returned z. Every other
 // tensor is 8x16 f32, 512 bytes. Logical axis 1 is the columns of a and x,
 // so sharding it alone halves a and x, and both edges move data, each copy
@@ -20,9 +21,9 @@
 // CHECK: remark: memory: capacity none
 // CHECK-NEXT: point 0 step 0: held 1536 copies []{{$}}
 // CHECK-NEXT: point 1 step 3: held 3072 copies [1:512 2:512]{{$}}
-// CHECK-NEXT: point 2 step 6: held 3072 copies [2:512]{{$}}
-// CHECK-NEXT: point 3 step 9: held 3072 copies [2:512]{{$}}
-// CHECK-NEXT: point 4 step 12: held 3072 copies [2:512]{{$}}
+// CHECK-NEXT: point 2 step 5: held 3072 copies [2:512]{{$}}
+// CHECK-NEXT: point 3 step 7: held 3072 copies [2:512]{{$}}
+// CHECK-NEXT: point 4 step 9: held 3072 copies [2:512]{{$}}
 // CHECK-NEXT: point 5 end: held 1792 copies []{{$}}
 // CHECK: remark: memory matches the parts
 module {
