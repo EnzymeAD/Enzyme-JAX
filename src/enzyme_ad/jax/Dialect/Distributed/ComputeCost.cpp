@@ -5,6 +5,7 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSwitch.h"
 
@@ -78,32 +79,124 @@ const llvm::StringMap<Kind> &kindTable() {
   return table;
 }
 
-// Whether `update` can write its operand's buffer in place: an op in the same
-// block materializes the buffer and nothing else reads it.
+bool isFree(Operation *op) {
+  StringRef name = op->getName().getStringRef();
+  if (!name.consume_front("stablehlo."))
+    return false;
+  auto it = kindTable().find(name);
+  return it != kindTable().end() && it->second == Kind::Free;
+}
+
+// A free op with one operand (reshape, bitcast_convert, ...) aliases its
+// operand's buffer.
+bool isAlias(Operation *op) { return isFree(op) && op->getNumOperands() == 1; }
+
+bool updatesInPlace(stablehlo::DynamicUpdateSliceOp update);
+
+// The ops of `update`'s block, other than `update`, that read `buffer`. The
+// search goes through the free ops that pass a buffer on (reshape,
+// bitcast_convert, optimization_barrier, tuple, get_tuple_element), which
+// read nothing themselves; a tuple passes on all its operands, so a reader of
+// another of its elements counts too. nullopt when a later update overwrites
+// the buffer in place: one of two updates of a buffer must copy it, and the
+// later one is taken to write in place when it can.
+std::optional<SmallVector<Operation *>>
+otherReaders(Value buffer, stablehlo::DynamicUpdateSliceOp update) {
+  Block *block = update->getBlock();
+  SmallVector<Operation *> readers;
+  SmallVector<Value> pending = {buffer};
+  while (!pending.empty()) {
+    Value value = pending.pop_back_val();
+    for (OpOperand &use : value.getUses()) {
+      Operation *user = use.getOwner();
+      Operation *reader = block->findAncestorOpInBlock(*user);
+      assert(reader && "a kernel body is one block");
+      if (reader == update)
+        continue;
+      if (reader == user && isFree(user)) {
+        pending.push_back(user->getResult(
+            isa<stablehlo::OptimizationBarrierOp>(user) ? use.getOperandNumber()
+                                                        : 0));
+        continue;
+      }
+      auto later = dyn_cast<stablehlo::DynamicUpdateSliceOp>(user);
+      if (later && reader == user && use.getOperandNumber() == 0 &&
+          update->isBeforeInBlock(later) && updatesInPlace(later))
+        return std::nullopt;
+      readers.push_back(reader);
+    }
+  }
+  return readers;
+}
+
+// Whether every op in `readers`, ops of `update`'s block, can be ordered
+// before `update`, so that `update` may overwrite the buffer they read. A
+// reader can't when it is the block's terminator or uses `update`'s result
+// (directly, through other ops, or inside its regions).
+//
+// Each update is judged alone: two updates, each of whose buffers is read
+// after the other update, can both pass, though their orders form a cycle and
+// XLA would copy one of the buffers.
+bool readersCanRunBefore(ArrayRef<Operation *> readers,
+                         stablehlo::DynamicUpdateSliceOp update) {
+  Operation *terminator = update->getBlock()->getTerminator();
+  // Only a reader after `update` can depend on it, through the ops between
+  // them, so the walk below ends at the last such reader.
+  Operation *lastReader = nullptr;
+  for (Operation *reader : readers) {
+    if (reader == terminator)
+      return false;
+    if (update->isBeforeInBlock(reader) &&
+        (!lastReader || lastReader->isBeforeInBlock(reader)))
+      lastReader = reader;
+  }
+  if (!lastReader)
+    return true;
+  llvm::SmallPtrSet<Operation *, 8> dependents = {update};
+  for (Operation *op = update->getNextNode(); op != lastReader->getNextNode();
+       op = op->getNextNode()) {
+    WalkResult uses = op->walk([&](Operation *nested) {
+      for (Value operand : nested->getOperands())
+        if (dependents.contains(operand.getDefiningOp()))
+          return WalkResult::interrupt();
+      return WalkResult::advance();
+    });
+    if (uses.wasInterrupted())
+      dependents.insert(op);
+  }
+  return llvm::none_of(
+      readers, [&](Operation *reader) { return dependents.contains(reader); });
+}
+
+// Whether `update` can write its operand's buffer in place, as XLA's copy
+// insertion would decide: an op in the same block materializes the buffer,
+// and every other reader of it can run before the update.
 // - A kernel argument or a value captured from outside the block can't be
-//   overwritten without donation.
-// - Free ops with one operand (reshape, bitcast_convert, ...) alias their
-//   operand's buffer, so the walk looks through them, and every value on the
-//   way must have no other reader.
+//   overwritten without donation, so its first update copies it. Updates of
+//   that copy are then in place under the same rule.
+// - Free ops pass a buffer on, so the walk back to the producer (through
+//   those with one operand and optimization_barrier) and the search for
+//   readers look through them.
 // - A free op that makes a buffer (constant, iota) is never charged for
 //   writing it, so updating it in place would leave that write unpaid.
 bool updatesInPlace(stablehlo::DynamicUpdateSliceOp update) {
   Value buffer = update.getOperand();
   while (true) {
     Operation *producer = buffer.getDefiningOp();
-    if (!producer || producer->getBlock() != update->getBlock() ||
-        !buffer.hasOneUse())
+    if (!producer || producer->getBlock() != update->getBlock())
       return false;
-    StringRef name = producer->getName().getStringRef();
-    if (!name.consume_front("stablehlo."))
-      return true;
-    auto it = kindTable().find(name);
-    if (it == kindTable().end() || it->second != Kind::Free)
-      return true;
-    if (producer->getNumOperands() != 1)
+    if (!isFree(producer))
+      break;
+    if (isa<stablehlo::OptimizationBarrierOp>(producer))
+      buffer = producer->getOperand(cast<OpResult>(buffer).getResultNumber());
+    else if (isAlias(producer))
+      buffer = producer->getOperand(0);
+    else
       return false;
-    buffer = producer->getOperand(0);
   }
+  std::optional<SmallVector<Operation *>> readers =
+      otherReaders(buffer, update);
+  return readers && readersCanRunBefore(*readers, update);
 }
 
 double numelOf(Type type) {

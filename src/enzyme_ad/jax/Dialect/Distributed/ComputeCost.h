@@ -34,9 +34,12 @@ namespace mlir::enzyme::distributed {
 //         - gather reads at most what it returns: 2 * result + indices;
 //         - dynamic_update_slice writes in place when an op in the kernel
 //           materializes its operand (looking through free reshapes and
-//           the like) and nothing else reads it: 2 * update. Otherwise, on
-//           a kernel argument, a constant or a shared value, it copies the
-//           operand and pays the default.
+//           the like) and every other reader of that buffer can run before
+//           it, as XLA's copy insertion orders them: 2 * update. Otherwise,
+//           on a kernel argument, a constant, a value the kernel returns,
+//           a value read by an op that depends on the update, or a value a
+//           later update overwrites in place, it copies the operand and pays
+//           the default.
 //   R4  No fusion: every op is costed alone everywhere, so a chain of
 //       elementwise ops pays for each intermediate's memory traffic and every
 //       transpose pays for its copy.
