@@ -724,10 +724,8 @@ FailureOr<std::string> readTermAssignment(DistributedKernelOp kernel) {
   FailureOr<KernelReading> reading = meshFromKernel(kernel);
   if (failed(reading))
     return failure();
-  auto terms = kernel.getBody().front().getOps<TermOp>();
-  assert(llvm::hasSingleElement(terms) && "a term kernel holds one term");
   FailureOr<TermAssignment> assignment =
-      assignmentFromIR(*terms.begin(), *reading);
+      assignmentFromIR(getKernelTerm(kernel), *reading);
   if (failed(assignment))
     return failure();
   return mlir::debugString(

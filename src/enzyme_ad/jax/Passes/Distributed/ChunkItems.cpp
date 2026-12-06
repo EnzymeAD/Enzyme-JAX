@@ -204,7 +204,9 @@ std::optional<std::string> termKernelRejection(const KernelReading &reading,
                                                PhysicalMeshOp mesh,
                                                ArrayRef<ChunkDigit> digits) {
   DistributedKernelOp kernel = reading.kernel;
-  auto term = *kernel.getBody().front().getOps<TermOp>().begin();
+  auto term = dyn_cast<TermOp>(getKernelTerm(kernel));
+  if (!term)
+    return std::string(lns::kPlainTermKernelChunkRejection);
   if (std::optional<std::string> rejection =
           lns::bodyOpShardingsRejection(*term, reading.slots))
     return rejection;
