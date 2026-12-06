@@ -1125,6 +1125,8 @@ def GPULaunchRecognition : Pass<"gpu-launch-recognition"> {
         /*type=*/"std::string",
         /*default=*/"\"cuda\"",
         /*description=*/"HW backend">,
+    Option<"indexBitwidth", "index-bitwidth", "unsigned", /*default=*/"64",
+           "Bitwidth of the index type in the data layout of created GPU modules">
     ];
 }
 
@@ -1166,7 +1168,9 @@ def ConvertParallelToGPU2 : Pass<"convert-parallel-to-gpu2"> {
        /*CLI argument=*/"backend",
        /*type=*/"std::string",
        /*default=*/"\"cuda\"",
-       /*description=*/"Target backend (cuda or rocm)">
+       /*description=*/"Target backend (cuda or rocm)">,
+    Option<"indexBitwidth", "index-bitwidth", "unsigned", /*default=*/"64",
+           "Bitwidth of the index type in the data layout of created GPU modules">
   ];
 }
 
