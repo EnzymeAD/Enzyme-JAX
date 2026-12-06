@@ -251,7 +251,8 @@ module @weights_read_whole attributes {distributed.test_chunk_runs = "launch 100
 // link as fast as memory. Each of p's chunks after the first shares memory
 // with the previous chunk's transfer and takes twice as long: the last chunk
 // leaves at 150000 and arrives at 161000, when e did whole. g = 0 at every
-// k, where the closed form without the floor gives 70000 at k = 8.
+// k, where the closed form without the floor gives 70000 at k = 8, and a
+// gain of 0 takes no run.
 // CHECK-LABEL: chunk runs @memory_floor_refuses
 // CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [p e] g 0{{$}}
 // CHECK: at o: no run
@@ -325,6 +326,19 @@ module @stall_below_latency attributes {distributed.test_chunk_runs = "launch 10
 // CHECK: at o: no run
 // CHECK: queries 1{{$}}
 module @launch_exceeds_gain attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000; event e uses x:80000 latency 1000 after p carries a@1x8; op m seconds 78000; op o seconds 100000 after e chunk 20000 carries a@1x8"} {
+}
+
+// -----
+
+// A run needs only a positive gain. o waits 1100 on e, of which 1000 is e's
+// latency: no run can hide the latency, so g stays under L at every count,
+// but p's chunks hide (1 - 1/k) of e's 100 of transfer, and the run is taken.
+// Among the candidates within L of the best, the smallest count wins.
+// CHECK-LABEL: chunk runs @run_below_latency
+// CHECK: stall o on e: E 1100 dependencies 1100{{$}}
+// CHECK: candidate at o: producer a@1x8 k 8 budget 100 items [p e] g 87.5{{$}}
+// CHECK: run 0 a@1x8: [p:2 e:2]{{$}}
+module @run_below_latency attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000 carries a@1x8; event e uses x:100 latency 1000 after p carries a@1x8; op o seconds 100000 after e"} {
 }
 
 // -----
@@ -550,9 +564,9 @@ module @screen_no_count_cap attributes {distributed.test_chunk_runs = "launch 10
 
 // A stall is served only when its E' exceeds what the cheapest run there
 // could cost. o waits 2500 on e, above the stall threshold of 1000, but every
-// run there costs more: L is 1000, and in 2 chunks p adds 2 c(2) - c1 =
-// 4285.7 (c1 10000, c_8 5000) and o adds 20000 (c1 100000, c_8 30000), so the
-// least, a producer-side run with no split or join, costs 5285.7.
+// run there costs more: in 2 chunks p adds 2 c(2) - c1 = 4285.7 (c1 10000,
+// c_8 5000) and o adds 20000 (c1 100000, c_8 30000), so the least, a
+// producer-side run with no split or join, costs 4285.7.
 // SCREEN-LABEL: chunk runs @screen_insignificant_stall
 // SCREEN: stall o on e: E 2500 dependencies 2500{{$}}
 // SCREEN: screen o: insignificant{{$}}
@@ -560,6 +574,17 @@ module @screen_no_count_cap attributes {distributed.test_chunk_runs = "launch 10
 // SCREEN-NOT: run 0
 // SCREEN: queries
 module @screen_insignificant_stall attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000 chunk 5000 carries a@1x8; event e uses x:1500 latency 1000 after p carries a@1x8; op o seconds 100000 chunk 30000 after e carries a@1x8"} {
+}
+
+// -----
+
+// As @screen_insignificant_stall with o waiting 5000 on e: E' exceeds the
+// least run's cost, 4285.7, so the stall is served, though the launch
+// latency is not part of that cost and no candidate gains.
+// SCREEN-LABEL: chunk runs @screen_served_above_least_overhead
+// SCREEN: stall o on e: E 5000 dependencies 5000{{$}}
+// SCREEN: screen o: served{{$}}
+module @screen_served_above_least_overhead attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000 chunk 5000 carries a@1x8; event e uses x:4000 latency 1000 after p carries a@1x8; op o seconds 100000 chunk 30000 after e carries a@1x8"} {
 }
 
 // -----
@@ -1041,8 +1066,8 @@ module @merge_longer_prefix_mixed attributes {distributed.test_chunk_runs = "lau
 
 // The least cost of a run is read at the digit's smallest count: a@1x3 runs
 // only in 3, where p (c1 10000, c_3 5000) adds 3 x 5000 - 10000 = 5000, so
-// the least cost L + 5000 = 6000 exceeds E' = 4500. In 2 chunks p would add
-// only 2 c(2) - c1 = 2500 and the stall would pass.
+// the least cost exceeds E' = 4500. In 2 chunks p would add only
+// 2 c(2) - c1 = 2500 and the stall would pass.
 // SCREEN-LABEL: chunk runs @least_cost_at_smallest_count
 // SCREEN: stall o on e: E 4500 dependencies 4500{{$}}
 // SCREEN: screen o: insignificant{{$}}

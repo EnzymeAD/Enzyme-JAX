@@ -307,10 +307,9 @@ struct ChunkedRollout {
 // `events` (findStalls, then screenStalls, with `options.stallCoverage` when
 // set, then planRuns), and estimates the plan's time with them:
 // - a run is dropped as unrealized when, in M(runs), its stalled operator
-//   starts earlier by less than the stall's L (chainLatency) plus the run's
-//   device overhead at the chord price ((k - 1) beta per kernel item, and its
-//   charged splits and joins), beyond how much earlier the run's first item
-//   starts.
+//   starts earlier by less than the run's device overhead at the chord price
+//   ((k - 1) beta per kernel item, and its charged splits and joins), beyond
+//   how much earlier the run's first item starts.
 //   A merged run stays when one of its stalls passes. With any dropped,
 //   M(runs) is taken again without them;
 // - T_est = T_sim - (M(no runs) - M(runs)), and T_est >= T_sim keeps none.
@@ -402,10 +401,10 @@ CreditedRollout creditedRollout(const EventList &events,
                                 bool detailed = false);
 
 // Per run of `runs`, whether it is pruned. Runs are pruned one at a time:
-// among the runs still kept, the one whose removal raises M(runs) least goes,
-// as long as that rise is below its least gain (ChunkRun::leastGain); each
-// pass judges every kept run against the others, the two models' memory
-// passes taken in step (settleTogether). One at a time, so that of two runs
+// among the runs still kept, the one whose removal lowers M(runs) most goes,
+// as long as its removal doesn't raise M(runs); each pass judges every kept
+// run against the others, the two models' memory passes taken in step
+// (settleTogether). One at a time, so that of two runs
 // that recover the same stall, one stays. M(runs) is whole-plan, so this
 // catches a run whose gain other runs make redundant, or that a critical path
 // elsewhere absorbs.

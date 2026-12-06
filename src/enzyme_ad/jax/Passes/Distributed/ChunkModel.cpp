@@ -152,9 +152,8 @@ SmallVector<bool> realizedRuns(const EventList &events, const RunPlan &plan,
     // overhead again is a deliberate margin against the model's error: a run
     // kept on a gain smaller than its own cost may well lose in simulation.
     double credit = earlier(served.stall.op) - earlier(run.items.front().event);
-    double needed =
-        chainLatency(events, served.stall.input) + overhead[*served.run];
-    if (credit >= needed)
+    if (credit - overhead[*served.run] >
+        leastPositiveGain(without.passTimes.back()))
       realized[*served.run] = true;
   }
   return realized;
@@ -520,8 +519,8 @@ SmallVector<bool> pruneRuns(const EventList &events, ArrayRef<ChunkRun> runs,
   };
   while (true) {
     MemoryPasses all(events, keptRuns(std::nullopt), prices, machine, options);
-    // The kept run whose removal raises M(runs) least, among those it raises
-    // by less than their least gain.
+    // The kept run whose removal lowers M(runs) most, among those whose
+    // removal doesn't raise it.
     std::optional<std::pair<double, unsigned>> least;
     for (unsigned index = 0; index < runs.size(); ++index) {
       if (pruned[index])
@@ -530,7 +529,8 @@ SmallVector<bool> pruneRuns(const EventList &events, ArrayRef<ChunkRun> runs,
       unsigned passes = settleTogether(all, without);
       double rise = without.model().passTimes[passes - 1] -
                     all.model().passTimes[passes - 1];
-      if (rise < runs[index].leastGain && (!least || rise < least->first))
+      if (rise <= leastPositiveGain(all.model().passTimes[passes - 1]) &&
+          (!least || rise < least->first))
         least = {rise, index};
     }
     if (!least)

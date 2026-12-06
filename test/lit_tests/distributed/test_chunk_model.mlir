@@ -226,13 +226,12 @@ module @judge_falls_back attributes {distributed.test_chunk_runs = "launch 6000;
 
 // -----
 
-// A run whose removal raises M(runs) by less than its least gain is pruned before the
-// rounds. Both stalls get a run that moves their operator earlier, but z
-// waits on c past o2 either way, so only the run at o1 moves the time. The
-// pruned run's stall is back in round 1's times, and round 2 adds it again,
-// but that round is no faster, so round 1's runs are judged. Their largest
-// stall is that one, unchanged: o2 waits from q's end at 11000 until e2's at
-// 92000.
+// A run whose removal doesn't raise M(runs) is pruned before the rounds. Both
+// stalls get a run that moves their operator earlier, but z waits on c past o2
+// either way, so only the run at o1 moves the time. The pruned run's stall is
+// back in round 1's times, and round 2 adds it again, but that round is no
+// faster, so round 1's runs are judged. Their largest stall is that one,
+// unchanged: o2 waits from q's end at 11000 until e2's at 92000.
 // JUDGE-LABEL: chunk runs @judge_prunes
 // JUDGE: judge pruned a@1x8: [q:8 e2:8 o2:8]{{$}}
 // JUDGE: round 1 time [[ROUND1:[0-9.e+]+]]{{$}}
@@ -351,6 +350,18 @@ module @credit_keeps_link_busy attributes {distributed.test_chunk_runs = "launch
 // CREDIT: credit models none{{$}}
 // CREDIT: credited time 182000{{$}}
 module @no_credit_no_model attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 1000 carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e"} {
+}
+
+// -----
+
+// The model keeps a run that moves its operator earlier by more than the
+// run's own overhead, though by less than L: p's chunks hide (1 - 1/2) of
+// e's 100 of transfer, so o starts 50 earlier in M(runs).
+// CHECK-LABEL: chunk runs @model_keeps_run_below_latency
+// CHECK: run 0 a@1x8: [p:2 e:2]{{$}}
+// CHECK: model without 111100 with 111050 passes [111050]{{$}}
+// CHECK: estimate 111050{{$}}
+module @model_keeps_run_below_latency attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; op p seconds 10000 carries a@1x8; event e uses x:100 latency 1000 after p carries a@1x8; op o seconds 100000 after e"} {
 }
 
 // -----

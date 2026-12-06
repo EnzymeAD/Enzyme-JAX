@@ -247,8 +247,14 @@ double heldStallSeconds(const EventList &events, const FrozenTimes &times,
                         const Machine &machine);
 
 // L: the summed latencies of the collective chain ending at the
-// communication event `last`, the least gain a run at its stall must make.
+// communication event `last`.
 double chainLatency(const EventList &events, unsigned last);
+
+// The least gain that counts as positive on a program that takes `time`:
+// anything smaller is rounding noise from summing event times. A run's gain,
+// the model's credit beyond its overhead and the rise its removal causes
+// are all held to it.
+inline double leastPositiveGain(double time) { return 1e-9 * time; }
 
 // What planning reads per event: kernel prices whole and in chunks, and the
 // bytes of the tile a split or join covers. Events are indices into the list
@@ -276,10 +282,10 @@ public:
   virtual double outputBytes(unsigned event) = 0;
 };
 
-// The least any run at `stall` could cost, which its gain must exceed: L, the
-// stalled chain's latency, which a run's `g` must reach, plus the device
-// overhead of the smallest run of each shape there, at its digit's smallest
-// count, the least over the shapes and the chain's digits:
+// The least any run at `stall` could cost, which the stall's E' must exceed
+// for a run there to gain: the device overhead of the smallest run of each
+// shape there, at its digit's smallest count, the least over the shapes and the
+// chain's digits:
 // - producer only: the supplier's chunks beyond its whole price, and the join
 //   of the collective's output, which the operator reads whole;
 // - consumer only: the operator's chunks beyond its whole price, and the
@@ -419,9 +425,6 @@ struct ChunkRun {
   llvm::SmallVector<unsigned> extents;
   // The largest count the digit allows, at which c_K is read.
   unsigned largest;
-  // The least L (chainLatency) among the stalls the run serves: the least
-  // gain it must make to stay (pruneRuns).
-  double leastGain = 0;
   struct Item {
     unsigned event;
     // The carried digit of the event the run uses.
@@ -561,7 +564,7 @@ struct HeldMemory {
 // A candidate whose window spans more than `windowEvents` list events is not
 // scored (RunCandidate::windowCapped).
 //
-// Choice. The largest `g` of at least L; among those within L of it, the
+// Choice. The largest positive `g`; among those within L of it, the
 // fewest items, then the smallest k, then the fewer items on its longer side,
 // then the producer side. A candidate whose split or join would hold more than
 // `memory.capacity` at its point is skipped.

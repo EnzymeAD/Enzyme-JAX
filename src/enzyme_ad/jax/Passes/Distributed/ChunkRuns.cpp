@@ -1734,7 +1734,7 @@ private:
     std::optional<unsigned> chosen;
     double best = -kInfinity;
     for (const RunCandidate &candidate : result.candidates)
-      if (eligible(candidate, latency))
+      if (eligible(candidate))
         best = std::max(best, *candidate.g);
     auto rank = [](const RunCandidate &candidate) {
       return std::make_tuple(
@@ -1743,7 +1743,7 @@ private:
           unsigned(candidate.shape), -*candidate.g);
     };
     for (auto [index, candidate] : llvm::enumerate(result.candidates)) {
-      if (!eligible(candidate, latency) || *candidate.g < best - latency)
+      if (!eligible(candidate) || *candidate.g < best - latency)
         continue;
       if (!chosen || rank(candidate) < rank(result.candidates[*chosen]))
         chosen = index;
@@ -1755,8 +1755,9 @@ private:
     return result;
   }
 
-  static bool eligible(const RunCandidate &candidate, double latency) {
-    return candidate.g && *candidate.g >= latency && !candidate.refusedByMemory;
+  bool eligible(const RunCandidate &candidate) const {
+    return candidate.g && *candidate.g > leastPositiveGain(programFinish) &&
+           !candidate.refusedByMemory;
   }
 
   double chainTransfer(unsigned last) const {
@@ -2156,7 +2157,6 @@ private:
   // it.
   void adopt(StallPlan &result, const RunCandidate &candidate) {
     ChunkRun fresh = runOf(candidate);
-    fresh.leastGain = lns::chainLatency(events, result.stall.input);
     SmallVector<unsigned> sharing;
     for (const ChunkRun::Item &item : fresh.items)
       if (claimed[item.event] &&
@@ -2208,7 +2208,6 @@ private:
       run.extents = other.extents;
     for (const ChunkRun::Item &item : other.items)
       mergeItem(run, item);
-    run.leastGain = std::min(run.leastGain, other.leastGain);
   }
 
   // Adds `item` to `run`; an item already there keeps the longer prefix of
@@ -2647,7 +2646,7 @@ double leastRunCost(const EventList &events, const Stall &stall,
     if (producer && consumer)
       consider(*producer + *consumer);
   }
-  return chainLatency(events, stall.input) + std::max(0.0, least.value_or(0));
+  return std::max(0.0, least.value_or(0));
 }
 
 namespace {
