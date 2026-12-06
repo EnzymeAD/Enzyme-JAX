@@ -5,6 +5,9 @@
 // prices it as the one collective the lowering emits (a reduce-scatter when
 // the consumer holds a reduced digit). With uses in two layouts the reduction
 // keeps the producer's layout and each other layout gets its own relayout.
+// Layouts must agree in full, device-local axes included, since the fused
+// collective has one output layout. A return reads the layout its function
+// result has, so it fuses with readers in that layout.
 
 // A scatter-add read only by a row reverse reduces straight into its layout.
 // CHECK-LABEL: module @fused_scatter_feeds_reverse
@@ -88,5 +91,52 @@ module @negative_returned_and_read {
     %a = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0] : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
     %p = stablehlo.reverse %a, dims = [0] : tensor<4x4xf32>
     return %a, %p : tensor<4x4xf32>, tensor<4x4xf32>
+  }
+}
+
+// -----
+
+// Two row reverses, whose layouts differ only in their own local row axes, get a relayout each.
+// CHECK-LABEL: module @negative_layouts_differ_in_local_axes
+// CHECK: stablehlo.dot_general
+// CHECK: %[[REDUCE:.+]] = distributed.Collective {{.+}} reduces (%{{.+}})
+// CHECK: %[[REDUCED:.+]] = distributed.Await %[[REDUCE]]
+// CHECK-NEXT: %[[GLOBAL:.+]] = distributed.CastLocalToGlobal %[[REDUCED]]
+// CHECK-NEXT: %[[RELOCAL:.+]] = distributed.CastGlobalToLocal %[[GLOBAL]]
+// CHECK-NEXT: distributed.Collective %[[RELOCAL]] {{.+}} reduces ()
+// CHECK: stablehlo.reverse %{{.+}}, dims = [0]
+// CHECK: distributed.Collective %[[RELOCAL]] {{.+}} reduces ()
+// CHECK: stablehlo.reverse %{{.+}}, dims = [0]
+module @negative_layouts_differ_in_local_axes {
+  func.func @main(%x: tensor<4x4xf32>, %w: tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<4x4xf32>) {
+    %a = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0] : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+    %p = stablehlo.reverse %a, dims = [0] : tensor<4x4xf32>
+    %q = stablehlo.reverse %a, dims = [0] : tensor<4x4xf32>
+    return %p, %q : tensor<4x4xf32>, tensor<4x4xf32>
+  }
+}
+
+// -----
+
+// A contraction returned and negated through a row-breaking reshard point reduces into that layout.
+// CHECK-LABEL: module @fused_with_conflicting_return
+// CHECK: %[[PRODUCER:.+]] = stablehlo.dot_general
+// CHECK: %[[LOCAL:.+]] = distributed.CastGlobalToLocal %[[PRODUCER]] axes (%[[PRODUCER_ROWS:[0-9]+]] :
+// CHECK-NEXT: %[[REDUCE:.+]] = distributed.Collective %[[LOCAL]] {{.+}} reduces (%{{.+}})
+// CHECK: %[[REDUCED:.+]] = distributed.Await %[[REDUCE]]
+// CHECK-NOT: distributed.Collective
+// CHECK: %[[READ:.+]] = distributed.CastLocalToGlobal %[[REDUCED]]
+// CHECK-NOT: axes (%[[PRODUCER_ROWS]] :
+// CHECK-NEXT: stablehlo.negate %[[READ]]
+// CHECK-NEXT: %[[RETURNED:.+]] = distributed.CastLocalToGlobal %[[REDUCED]]
+// CHECK-NOT: distributed.Collective
+// CHECK: %[[ANCHORED:.+]] = distributed.AnchorPartitioning %[[RETURNED]]
+// CHECK: distributed.DistributedYield (%[[ANCHORED]] :
+module @fused_with_conflicting_return {
+  func.func @main(%x: tensor<4x4xf32>, %w: tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<4x4xf32>) {
+    %a = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0] : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+    %r = stablehlo.custom_call @enzymexla_reshard_point(%a) {sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([k, j]) {i=4, j=4, k=4}, custom>} : (tensor<4x4xf32>) -> tensor<4x4xf32>
+    %n = stablehlo.negate %r : tensor<4x4xf32>
+    return %r, %n : tensor<4x4xf32>, tensor<4x4xf32>
   }
 }
