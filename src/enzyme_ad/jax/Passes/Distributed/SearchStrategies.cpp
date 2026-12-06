@@ -380,6 +380,10 @@ struct DistributedSearchStrategiesPass
       return moduleOp.emitError()
              << "distributed-search-strategies: tag-order needs "
                 "schedule-winner";
+    if (!lns::parsePatienceScope(patienceScope))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown patience-scope '"
+             << patienceScope << "' (known: overall, episode)";
     if (!lns::parseRolloutOrder(rolloutOrder))
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown rollout-order '"
@@ -590,6 +594,7 @@ struct DistributedSearchStrategiesPass
     options.partCache = *lns::parsePartCacheMode(partCache);
     options.partKeyFault = *lns::parsePartKeyFault(forcePartKeyFault);
     options.settings.start = *lns::parseStartBinding(bindingStart);
+    options.settings.patienceScope = *lns::parsePatienceScope(patienceScope);
     std::string error;
     options.settings.destroys = *lns::parseDestroyKinds(lnsDestroys, error);
     options.settings.repairs = *lns::parseRepairKinds(lnsRepairs, error);

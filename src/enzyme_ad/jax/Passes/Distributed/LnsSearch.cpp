@@ -473,6 +473,7 @@ traceToJson(const ConvergenceTrace &trace, bool accountsMemory,
   llvm::json::Array episodes;
   for (const ConvergenceTrace::EpisodeBest &episode : trace.episodes) {
     llvm::json::Object entry = standingToJson(episode.standing, accountsMemory);
+    entry["best_moves"] = static_cast<int64_t>(episode.bestMoves);
     entry["moves"] = static_cast<int64_t>(episode.moves);
     entry["rollouts"] = static_cast<int64_t>(episode.rollouts);
     entry["ended_by"] = episode.restarted ? "restart"
@@ -834,6 +835,14 @@ std::optional<StartBinding> parseStartBinding(llvm::StringRef text) {
     return StartBinding::Assignment;
   if (text == "first-fit")
     return StartBinding::FirstFit;
+  return std::nullopt;
+}
+
+std::optional<PatienceScope> parsePatienceScope(llvm::StringRef text) {
+  if (text == "overall")
+    return PatienceScope::Overall;
+  if (text == "episode")
+    return PatienceScope::Episode;
   return std::nullopt;
 }
 
@@ -2471,6 +2480,7 @@ FailureOr<const Scored *> SearchCore::run() {
   if (failed(start))
     return failure();
   current = best = episodeBest = *start;
+  episodeBestMoves = counters.moves;
   noteEpisodeOverflow(/*restarted=*/true);
   traceBest(*best, ConvergenceTrace::Source::Start, /*previous=*/nullptr);
   auto noteHeld = [&] {
@@ -2480,8 +2490,9 @@ FailureOr<const Scored *> SearchCore::run() {
   noteHeld();
   LLVM_DEBUG(llvm::dbgs() << "lns start: " << describe(*current) << "\n");
 
-  // Moves since the last new best or restart, or under patienceOnOverflow
-  // since the episode's overflow last fell.
+  // Moves since the restart, the last new best (the search's or the
+  // episode's, as Settings::patienceScope says), or under patienceOnOverflow
+  // the last fall of the episode's overflow.
   unsigned stale = 0;
   // Marks the search's last rollout when an evaluation since `rolloutsBefore`
   // rolled a plan out.
@@ -2554,12 +2565,18 @@ FailureOr<const Scored *> SearchCore::run() {
       best = *child;
       ++counters.newBests;
       traceBest(*best, ConvergenceTrace::Source::Move, previous);
-      stale = 0;
-    } else {
-      ++stale;
     }
-    if (searchBetter(**child, episodeBest))
+    // A new best of the search is one of the episode too, since the episode's
+    // best is never better than the search's.
+    bool newEpisodeBest = searchBetter(**child, episodeBest);
+    if (newEpisodeBest) {
       episodeBest = *child;
+      episodeBestMoves = counters.moves;
+    }
+    bool progress = settings.patienceScope == PatienceScope::Episode
+                        ? newEpisodeBest
+                        : newBest;
+    stale = progress ? 0 : stale + 1;
     // Accept a child that is not worse.
     bool accepted = !searchBetter(*current, *child);
     if (accepted) {
@@ -2588,6 +2605,7 @@ FailureOr<const Scored *> SearchCore::run() {
       // The restart plan becomes the current plan whatever its record, and is
       // kept if it is a new best, so the search never loses it.
       current = episodeBest = *fresh;
+      episodeBestMoves = counters.moves;
       noteEpisodeOverflow(/*restarted=*/true);
       pressureShare = 1;
       backedOffAt.reset();
@@ -2712,8 +2730,8 @@ bool SearchCore::noteEpisodeOverflow(bool restarted) {
 }
 
 void SearchCore::endEpisode(bool restarted) {
-  trace.episodes.push_back(
-      {standingOf(*episodeBest), counters.moves, counters.rollouts, restarted});
+  trace.episodes.push_back({standingOf(*episodeBest), episodeBestMoves,
+                            counters.moves, counters.rollouts, restarted});
 }
 
 FailureOr<const Scored *> SearchCore::judgeFinalists() {

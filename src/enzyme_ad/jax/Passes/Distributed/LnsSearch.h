@@ -50,9 +50,10 @@
 //   (SearchCore::entryPlan).
 // - Acceptance: the child replaces the current plan when it is not worse.
 // - Restarts: after `patience` moves without a new best, the search restarts
-//   from a random plan, or under a memory capacity from an entry plan. Under
-//   a capacity a move lowering the episode's overflow also counts as
-//   progress (SearchCore::noteEpisodeOverflow).
+//   from a random plan, or under a memory capacity from an entry plan. The
+//   best counted is the whole search's, or under PatienceScope::Episode the
+//   episode's. Under a capacity a move lowering the episode's overflow also
+//   counts as progress (SearchCore::noteEpisodeOverflow).
 // - Budget: the search stops after `rollouts` rollouts or `moves` moves. The
 //   best plan is the answer: the search's prices are already at the mesh's
 //   own links.
@@ -68,6 +69,20 @@ enum class StartBinding {
 
 // "assignment" or "first-fit"; nullopt for any other text.
 std::optional<StartBinding> parseStartBinding(llvm::StringRef text);
+
+// Whose best a new best must beat to restart the patience count
+// (Settings::patience).
+enum class PatienceScope {
+  // The whole search's. An episode that improves on its own start without
+  // beating earlier episodes' best is still counted from the search's last new
+  // best or its restart, whichever is later.
+  Overall,
+  // The episode's own, so that an episode ends only once it has stalled.
+  Episode,
+};
+
+// "overall" or "episode"; nullopt for any other text.
+std::optional<PatienceScope> parsePatienceScope(llvm::StringRef text);
 
 // The answer's schedule: each function body's order (bodyOrders), and what
 // it does to the answer's list order.
@@ -205,9 +220,11 @@ struct Settings {
   // A destroy unshards between 1 and this share of the current plan's sharded
   // digits. In (0, 1].
   double destroyFraction = 0.3;
-  // Moves without a new best, or under a capacity with patienceOnOverflow
-  // without a fall of the episode's overflow, before a restart.
+  // Moves without a new best (the search's or the episode's, as
+  // patienceScope says), or under a capacity with patienceOnOverflow without
+  // a fall of the episode's overflow, before a restart.
   unsigned patience = 30;
+  PatienceScope patienceScope = PatienceScope::Overall;
   // Under a capacity, whether lowering the episode's overflow also restarts
   // the patience count (SearchCore::noteEpisodeOverflow).
   bool patienceOnOverflow = true;
@@ -488,6 +505,9 @@ struct ConvergenceTrace {
   // next restart or the end of the search. Episode i follows restart i.
   struct EpisodeBest {
     Standing standing;
+    // The moves made when the episode's best was found, or when the episode
+    // began if its best is its start or restart plan.
+    unsigned bestMoves = 0;
     // The moves and rollouts when the episode ended, and whether a restart
     // ended it rather than the end of the search (the budget or the early
     // stop).
@@ -1336,8 +1356,10 @@ private:
   Counters counters;
   const Scored *current = nullptr;
   const Scored *best = nullptr;
-  // The best plan of the episode under way.
+  // The best plan of the episode under way, and the moves made when it was
+  // found.
   const Scored *episodeBest = nullptr;
+  unsigned episodeBestMoves = 0;
   ConvergenceTrace trace;
   // The start plan is the first rollout, before any move or restart.
   ConvergenceTrace::LastRollout lastRollout;

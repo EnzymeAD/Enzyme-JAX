@@ -47,6 +47,10 @@
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="binding-start=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_BINDING_START
 // UNKNOWN_BINDING_START: error: distributed-search-strategies: unknown binding-start 'sometimes' (known: assignment, first-fit)
 
+// An unknown patience scope.
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="patience-scope=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PATIENCE_SCOPE
+// UNKNOWN_PATIENCE_SCOPE: error: distributed-search-strategies: unknown patience-scope 'sometimes' (known: overall, episode)
+
 // An unknown rollout order.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="rollout-order=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_ROLLOUT_ORDER
 // UNKNOWN_ROLLOUT_ORDER: error: distributed-search-strategies: unknown rollout-order 'sometimes' (known: list, greedy, greedy-walk)

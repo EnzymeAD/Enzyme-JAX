@@ -43,7 +43,7 @@
 // RUN: test $(grep -o '"ended_by":"restart"' %t.dir/tracemod-*/Main/info.json | wc -l) -eq $(sed -n 's/.* lns: .*, \([0-9]*\) restarts,.*/\1/p' %t.stderr)
 // RUN: grep -q '"ended_by":"budget","moves":[0-9]*,"rollouts":[0-9]*,"time":[-+.e0-9]*,"uid":[0-9]*}\],' %t.dir/tracemod-*/Main/info.json
 // RUN: test $(grep -o '"ended_by":"budget"' %t.dir/tracemod-*/Main/info.json | wc -l) -eq 1
-// JSON-SAME: "episodes":[{"ended_by":"{{restart|budget}}","moves":{{[0-9]+}},"rollouts":{{[1-9][0-9]*}},"time":{{[-+.e0-9]+}},"uid":{{[0-9]+}}}
+// JSON-SAME: "episodes":[{"best_moves":{{[0-9]+}},"ended_by":"{{restart|budget}}","moves":{{[0-9]+}},"rollouts":{{[1-9][0-9]*}},"time":{{[-+.e0-9]+}},"uid":{{[0-9]+}}}
 
 // When finalists are judged, the trace ends at the answer as judged, with no
 // gain, since a judged time isn't comparable with the search's.
@@ -67,7 +67,7 @@
 // RUN: cat %t.capacity/capacitymod-*/Main/info.json | FileCheck %s --check-prefix=CAPACITY_JSON
 // CAPACITY: distributed-search-strategies: lns best 1: start, uid {{[0-9]+}}, time {{[-+.e0-9]+}} ns, overflow 0 B, significant, after 0 moves,
 // CAPACITY_JSON: "best_trace":[{"answers":{{[0-9]+}},"cpu_seconds":{{[-+.e0-9]+}},"elapsed_seconds":{{[-+.e0-9]+}},"gain":null,"moves":0,"overflow":0,
-// CAPACITY_JSON-SAME: "episodes":[{"ended_by":"{{restart|budget}}","moves":{{[0-9]+}},"overflow":0,
+// CAPACITY_JSON-SAME: "episodes":[{"best_moves":{{[0-9]+}},"ended_by":"{{restart|budget}}","moves":{{[0-9]+}},"overflow":0,
 
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>
