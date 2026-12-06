@@ -143,6 +143,51 @@ SmallVector<Operation *> readersThroughAnchors(Value value) {
   return readers;
 }
 
+// The entry index of the term of `entry`, a unit's plan, whose events write
+// the unit's result, or none when no term's do. That is the plan's last term
+// (a fixed plan's last, a sparse plan's one output end); when it moves
+// nothing, so emits no event, the term it reads through such relayouts.
+std::optional<unsigned> resultTerm(const CostCache::UnitEntry &entry) {
+  using Read = CostCache::UnitEntry::Read;
+  // The term `term` reads: in a chain the one before it, in a sparse plan
+  // the term among its reads; none for one reading the unit's operand.
+  auto producerOf = [&](unsigned term) -> std::optional<unsigned> {
+    const std::optional<std::vector<Read>> &reads = entry.terms[term].reads;
+    if (!reads)
+      return term == 0 ? std::nullopt : std::optional<unsigned>(term - 1);
+    for (const Read &read : *reads)
+      if (read.kind == Read::Kind::Term)
+        return read.index;
+    return std::nullopt;
+  };
+  std::optional<unsigned> term;
+  if (entry.source == CostCache::UnitEntry::Source::Fixed) {
+    if (!entry.terms.empty())
+      term = entry.terms.size() - 1;
+  } else {
+    for (unsigned index = inputEnds(entry); index < entry.terms.size();
+         ++index) {
+      if (!isSparseEnd(entry, index))
+        continue;
+      // With several output ends, which result each writes isn't followed.
+      if (term)
+        return std::nullopt;
+      term = index;
+    }
+  }
+  while (term && movesNothing(entry.terms[*term]))
+    term = producerOf(*term);
+  return term;
+}
+
+// A run's item as chunkWrites builds it, with its digit's place on each
+// result of its op, as an identity edge reading that result takes it (none on
+// a result that doesn't hold the digit).
+struct RunWrite {
+  ChunkWrite write;
+  SmallVector<std::optional<DigitPlace>> resultPlaces;
+};
+
 // Adds to `writes`, a run's items, one for each of the program's identity
 // edges (`identityOps`, their collectives) between two of its items. An
 // identity edge moves nothing, so it has no event and the run's events read
@@ -150,35 +195,50 @@ SmallVector<Operation *> readersThroughAnchors(Value value) {
 // between them, and needs it in the run to pass the chunks on.
 //
 // - An edge reading an item, or an identity edge given one, takes that
-//   item, with a position of its own: its layouts are the item's output
-//   layout on both sides, so the digit's place is the same. A unit's item is
-//   the one of the term that writes its result (`unitResults`, the unit and
-//   that term's manifested index), when the run holds it.
+//   item, with a position of its own and the digit's place on the result it
+//   reads: its layouts are that result's on both sides, so the place is the
+//   same there. A unit's item is the one of the term that writes its result
+//   (`unitResults`, the unit and that term's manifested index), when the run
+//   holds it.
 // - Edges are added while one reads an item, then dropped while one has no
 //   reader in the run (an item, or the collective of an item's Await), so a
 //   chain of identity edges is kept only where it leads back into the run.
-void addIdentityEdgeItems(
-    std::vector<ChunkWrite> &writes, ArrayRef<Operation *> identityOps,
-    SmallVectorImpl<int64_t> &nextPosition,
-    ArrayRef<std::pair<Operation *, int64_t>> unitResults) {
+//
+// Fails when an edge kept reads a result that doesn't hold the digit, or the
+// result of a unit whose result term isn't known (`unknownResults`), so no
+// item can pass the chunks across it.
+LogicalResult
+addIdentityEdgeItems(std::vector<RunWrite> &writes,
+                     ArrayRef<Operation *> identityOps,
+                     SmallVectorImpl<int64_t> &nextPosition,
+                     ArrayRef<std::pair<Operation *, int64_t>> unitResults,
+                     ArrayRef<Operation *> unknownResults) {
   // The item of `op`: its write, or for a unit the write of its last term.
-  auto itemOf = [&](Operation *op) -> const ChunkWrite * {
-    const ChunkWrite *found = nullptr;
-    for (const ChunkWrite &write : writes)
-      if (write.target == op && (!found || write.term > found->term))
-        found = &write;
+  auto itemOf = [&](Operation *op) -> const RunWrite * {
+    const RunWrite *found = nullptr;
+    for (const RunWrite &item : writes)
+      if (item.write.target == op &&
+          (!found || item.write.term > found->write.term))
+        found = &item;
     return found;
   };
   // The item an edge reading `op`'s result takes: `op`'s own, or for a unit
   // the item of the term that writes its result, none when that term isn't
   // in the run.
-  auto resultItemOf = [&](Operation *op) -> const ChunkWrite * {
-    const ChunkWrite *item = itemOf(op);
-    if (!item || !item->term)
+  auto resultItemOf = [&](Operation *op) -> const RunWrite * {
+    const RunWrite *item = itemOf(op);
+    if (!item || !item->write.term)
       return item;
-    return llvm::is_contained(unitResults, std::make_pair(op, *item->term))
+    return llvm::is_contained(unitResults,
+                              std::make_pair(op, *item->write.term))
                ? item
                : nullptr;
+  };
+  // An item standing for the unit `op`'s result with no place on it, when
+  // which term writes that result isn't known (`unknownResults`): an edge
+  // taking it fails the run if it leads back into the run.
+  auto unplacedItemOf = [&](Operation *op) -> const RunWrite * {
+    return llvm::is_contained(unknownResults, op) ? itemOf(op) : nullptr;
   };
   auto readsInRun = [&](Operation *reader) {
     if (itemOf(reader))
@@ -193,14 +253,27 @@ void addIdentityEdgeItems(
       Operation *await = awaitOf(identity);
       if (itemOf(await))
         continue;
-      Value input = throughAnchors(
-          cast<DistributedCollectiveOp>(identity).getInputObject());
-      Operation *source = input.getDefiningOp();
-      const ChunkWrite *producer = source ? resultItemOf(source) : nullptr;
-      if (!producer)
+      auto input = dyn_cast<OpResult>(throughAnchors(
+          cast<DistributedCollectiveOp>(identity).getInputObject()));
+      if (!input)
         continue;
-      ChunkItem item = producer->item;
-      writes.push_back({await, std::nullopt, std::move(item)});
+      const RunWrite *producer = resultItemOf(input.getOwner());
+      if (!producer) {
+        if (const RunWrite *unit = unplacedItemOf(input.getOwner())) {
+          writes.push_back(
+              {{await, std::nullopt, unit->write.item}, {std::nullopt}});
+          changed = true;
+        }
+        continue;
+      }
+      unsigned result = input.getResultNumber();
+      assert(result < producer->resultPlaces.size() &&
+             "an item's places cover its op's results");
+      std::optional<DigitPlace> place = producer->resultPlaces[result];
+      ChunkItem item = producer->write.item;
+      if (place)
+        item.place = *place;
+      writes.push_back({{await, std::nullopt, std::move(item)}, {place}});
       changed = true;
     }
   }
@@ -209,7 +282,7 @@ void addIdentityEdgeItems(
     changed = false;
     for (size_t index = itemWrites; index < writes.size(); ++index) {
       if (llvm::any_of(
-              readersThroughAnchors(writes[index].target->getResult(0)),
+              readersThroughAnchors(writes[index].write.target->getResult(0)),
               readsInRun))
         continue;
       writes.erase(writes.begin() + index);
@@ -217,8 +290,12 @@ void addIdentityEdgeItems(
       break;
     }
   }
-  for (ChunkWrite &write : llvm::drop_begin(writes, itemWrites))
-    write.item.position = nextPosition[write.item.stage]++;
+  for (RunWrite &item : llvm::drop_begin(writes, itemWrites)) {
+    if (!item.resultPlaces.front())
+      return failure();
+    item.write.item.position = nextPosition[item.write.item.stage]++;
+  }
+  return success();
 }
 
 } // namespace
@@ -291,9 +368,10 @@ std::vector<ChunkWrite> chunkWrites(const EventList &events,
           return int64_t(kernels.size());
         });
 
-    std::vector<ChunkWrite> runWrites;
+    std::vector<RunWrite> runWrites;
     std::set<std::pair<Operation *, int64_t>> runTargets;
     SmallVector<std::pair<Operation *, int64_t>> unitResults;
+    SmallVector<Operation *> unknownResults;
     bool writable = true;
     for (const ChunkRun::Item &item : run.items) {
       const Event &event = events.events[item.event];
@@ -302,16 +380,11 @@ std::vector<ChunkWrite> chunkWrites(const EventList &events,
                               ? awaitOf(step.op)
                               : step.op;
       std::optional<int64_t> term;
+      const CostCache::UnitEntry *entry = nullptr;
       if (event.term) {
-        const CostCache::UnitEntry &entry =
-            *view.kernels()[step.part].core->cost.unit;
-        term = int64_t(*event.term) - int64_t(inputEnds(entry));
+        entry = &*view.kernels()[step.part].core->cost.unit;
+        term = int64_t(*event.term) - int64_t(inputEnds(*entry));
         assert(*term >= 0 && "an input end carries nothing to write");
-        // A fixed plan's last term writes the unit's result. A sparse plan
-        // ends with an output end, whose term carries nothing here.
-        if (entry.source == CostCache::UnitEntry::Source::Fixed &&
-            *event.term + 1 == entry.terms.size())
-          unitResults.push_back({target, *term});
       }
       std::pair<Operation *, int64_t> key{target, term ? *term : -1};
       if (written.count(key)) {
@@ -322,7 +395,8 @@ std::vector<ChunkWrite> chunkWrites(const EventList &events,
       // written once.
       if (!runTargets.insert(key).second) {
         assert(llvm::any_of(runWrites,
-                            [&](const ChunkWrite &write) {
+                            [&](const RunWrite &other) {
+                              const ChunkWrite &write = other.write;
                               return write.target == target &&
                                      write.term == term &&
                                      write.item.count() == run.count(item);
@@ -336,7 +410,9 @@ std::vector<ChunkWrite> chunkWrites(const EventList &events,
         if (candidate.digit == item.digit)
           chunk = &candidate;
       assert(chunk && "an item uses a digit its event carries");
-      std::optional<DigitPlace> place = carries.outputPlace(step.op, *chunk);
+      SmallVector<std::optional<DigitPlace>> outputPlaces =
+          carries.outputPlaces(step.op, *chunk);
+      std::optional<DigitPlace> place = outputPlaces.front();
       if (!place) {
         writable = false;
         break;
@@ -353,25 +429,45 @@ std::vector<ChunkWrite> chunkWrites(const EventList &events,
         chunkItem.stage = collectiveStage(item.event);
         chunkItem.position = nextPosition[chunkItem.stage]++;
       }
-      runWrites.push_back({target, term, std::move(chunkItem)});
+      // The digit's place on each result of the item's op, as an identity
+      // edge reading that result takes it. Of a unit's terms only the one
+      // writing its result has places there, on the unit's boundary tensor
+      // rather than the term's own view.
+      SmallVector<std::optional<DigitPlace>> resultPlaces;
+      if (!entry) {
+        resultPlaces = std::move(outputPlaces);
+      } else if (std::optional<unsigned> written = resultTerm(*entry);
+                 !written) {
+        if (!llvm::is_contained(unknownResults, target))
+          unknownResults.push_back(target);
+      } else if (*written == *event.term) {
+        unitResults.push_back({target, *term});
+        resultPlaces =
+            carries.unitResultPlaces(step.op, *entry, *event.term, *chunk);
+      }
+      runWrites.push_back(
+          {{target, term, std::move(chunkItem)}, std::move(resultPlaces)});
     }
     if (writable) {
       size_t itemWrites = runWrites.size();
-      addIdentityEdgeItems(runWrites, identityOps, nextPosition, unitResults);
-      for (const ChunkWrite &write : llvm::drop_begin(runWrites, itemWrites)) {
-        writable &= !written.count({write.target, -1});
-        runTargets.insert({write.target, -1});
+      writable = succeeded(addIdentityEdgeItems(
+          runWrites, identityOps, nextPosition, unitResults, unknownResults));
+      for (const RunWrite &item : llvm::drop_begin(runWrites, itemWrites)) {
+        writable &= !written.count({item.write.target, -1});
+        runTargets.insert({item.write.target, -1});
       }
     }
     if (!writable) {
       LLVM_DEBUG(llvm::dbgs()
                  << "chunk writes: run of " << describeCarriedDigit(run.digit)
-                 << " left out: an op is written already, or an "
-                    "item names no digit of its output\n");
+                 << " left out: an op is written already, an item names no "
+                    "digit of its output, or an identity edge between items "
+                    "reads a result without it\n");
       continue;
     }
     written.insert(runTargets.begin(), runTargets.end());
-    llvm::append_range(writes, std::move(runWrites));
+    for (RunWrite &item : runWrites)
+      writes.push_back(std::move(item.write));
     ++runIndex;
     if (writtenRuns)
       (*writtenRuns)[proposedIndex] = true;

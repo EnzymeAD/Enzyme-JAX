@@ -139,10 +139,12 @@ judgeRollout(const EventList &events, const ProgramOrder &order,
 //   item supplying its chain, or the run's last stage when none does;
 // - its position: a kernel's within its stage, and the collectives of a
 //   stage after its kernels, in device order.
-// Each identity edge between two items of a run takes an item too
-// (addIdentityEdgeItems). A callee's ops are shared by its call instances, so
-// a run whose op an earlier run already wrote, or an item can't name, is left
-// out whole; `writtenRuns`, when given, says per run whether it was written.
+// Each identity edge between two items of a run takes an item too, at the
+// digit's place on the result it reads (addIdentityEdgeItems). A callee's ops
+// are shared by its call instances, so a run whose op an earlier run already
+// wrote is left out whole, as is one with an item that can't name its digit
+// or an identity edge between items reading a result that doesn't hold it;
+// `writtenRuns`, when given, says per run whether it was written.
 std::vector<ChunkWrite>
 chunkWrites(const EventList &events, llvm::ArrayRef<ChunkRun> runs,
             const ProgramOrder &order, const DigitProgram &program,

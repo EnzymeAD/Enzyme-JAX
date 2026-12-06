@@ -504,12 +504,11 @@ std::string describeName(const DigitName &name) {
   llvm_unreachable("unknown name kind");
 }
 
-// Whether `term` is a relayout that moves nothing, and so emits no event.
+} // namespace
+
 bool movesNothing(const CostCache::UnitEntry::Term &term) {
   return isRelayout(term.kind) && (!term.steps || term.steps->empty());
 }
-
-} // namespace
 
 std::optional<std::string>
 bodyOpShardingsRejection(Operation &op, ArrayRef<SlotFactors> slots) {
@@ -1157,17 +1156,63 @@ std::string describeCarriedDigit(const CarriedDigit &digit) {
   return names + "x" + std::to_string(digit.extent);
 }
 
-std::optional<DigitPlace>
-PartCarries::outputPlace(Operation *op, const CarriedChunk &chunk) const {
+SmallVector<std::optional<DigitPlace>>
+PartCarries::outputPlaces(Operation *op, const CarriedChunk &chunk) const {
   if (const auto *factor =
           std::get_if<CarriedChunk::KernelFactor>(&chunk.source)) {
     const KernelPart &part = kernelPart(op);
+    KernelReading reading = readingOf(part);
     DistributedKernelOp kernel = part.kernel;
-    return getFactorDigit(readingOf(part),
-                          kernel.getOutputShardings().getShardings().front(),
-                          KernelSlotFactor{factor->slot, factor->factor});
+    return llvm::map_to_vector(
+        kernel.getOutputShardings().getShardings(),
+        [&](IndexedTensorShardingAttr sharding) {
+          return getFactorDigit(reading, sharding,
+                                KernelSlotFactor{factor->slot, factor->factor});
+        });
   }
-  return std::get<TermChunk>(chunk.source).outputs.front();
+  return std::get<TermChunk>(chunk.source).outputs;
+}
+
+SmallVector<std::optional<DigitPlace>>
+PartCarries::unitResultPlaces(Operation *unit,
+                              const CostCache::UnitEntry &entry, unsigned term,
+                              const CarriedChunk &chunk) const {
+  const KernelPart &part = kernelPart(unit);
+  DistributedKernelOp kernel = part.kernel;
+  FailureOr<TermAssignment> assignment =
+      assignmentFromIR(kernel, readingOf(part));
+  assert(succeeded(assignment) && "a kernel whose part was read reads");
+  // The record the chunk was read from (readUnitTermChunks).
+  const TermChunk &placed = std::get<TermChunk>(chunk.source);
+  const TermChunkRecord *record = nullptr;
+  for (const TermChunkRecord &candidate : *entry.terms[term].chunks) {
+    TermChunk other = chunkOfRecord(candidate);
+    if (other.extent == placed.extent && other.inputs == placed.inputs &&
+        other.outputs == placed.outputs)
+      record = &candidate;
+  }
+  assert(record && "a unit term's chunk is one of its records");
+  // Boundary positions count the unit op's operands, then its results.
+  unsigned numOperands = kernel.getBody().front().front().getNumOperands();
+  SmallVector<std::optional<DigitPlace>> places(assignment->outputs.size());
+  for (const std::optional<TermChunkRecord::Place> &place : record->outputs) {
+    if (!place)
+      continue;
+    const auto *boundary =
+        std::get_if<CostCache::UnitEntry::BoundaryDigit>(&place->name);
+    if (!boundary || boundary->position < numOperands)
+      continue;
+    unsigned result = boundary->position - numOperands;
+    const TensorAssignment &tensor = assignment->outputs[result];
+    for (auto [index, extent] :
+         llvm::enumerate(tensor.dims[boundary->dimension])) {
+      DigitPlace candidate{(int64_t)boundary->dimension, (int64_t)index};
+      if (extent == record->extent &&
+          (uint64_t)getDigitWeight(tensor, candidate) == boundary->stride)
+        places[result] = candidate;
+    }
+  }
+  return places;
 }
 
 ChunkPricer::ChunkPricer(KernelCostQuery &query, const ProgramOrder &order,

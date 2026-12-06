@@ -140,6 +140,9 @@ recordTermChunks(ArrayRef<TermChunk> chunks,
 void nameAcrossStillRelayouts(std::vector<CostCache::UnitEntry::Term> &terms,
                               ArrayRef<std::optional<unsigned>> producers);
 
+// Whether `term` is a relayout that moves nothing, and so emits no event.
+bool movesNothing(const CostCache::UnitEntry::Term &term);
+
 // A digit an event carries, with where the chunk sits in what the event's
 // price is read from:
 // - an ordinary kernel's: a device-local factor of one of its slots, which
@@ -197,13 +200,22 @@ public:
   SmallVector<CarriedChunk> unitTermChunks(const KernelCore &core,
                                            unsigned term, unsigned step);
 
-  // Where `chunk`, one of the op `op`'s chunks, sits on the op's first
-  // output, as a `distributed.chunk` item names it (ChunkAttribute.h): an
-  // ordinary kernel's slot factor at its place on result 0, or a term's or
-  // collective's place on its output. None for a kernel whose result 0
-  // doesn't list the factor, which an item can't name.
-  std::optional<DigitPlace> outputPlace(Operation *op,
-                                        const CarriedChunk &chunk) const;
+  // Where `chunk`, one of the op `op`'s chunks, sits on each of the op's
+  // outputs: an ordinary kernel's slot factor at its place on each result,
+  // none on a result that doesn't list it, or a term's or collective's place
+  // on each output. A `distributed.chunk` item names the first
+  // (ChunkAttribute.h), so a kernel whose result 0 doesn't list the factor
+  // can't be named.
+  SmallVector<std::optional<DigitPlace>>
+  outputPlaces(Operation *op, const CarriedChunk &chunk) const;
+  // Where `chunk`, a chunk of term `term` of the unit `unit` whose plan is
+  // `entry`, sits on each of the unit kernel's results, as an edge reading
+  // that result lays it out: the digit of the result's dimension and stride
+  // that the term's record names on that boundary tensor (BoundaryDigit),
+  // none on a result it names no digit of.
+  SmallVector<std::optional<DigitPlace>>
+  unitResultPlaces(Operation *unit, const CostCache::UnitEntry &entry,
+                   unsigned term, const CarriedChunk &chunk) const;
 
   const KernelPart &kernelPart(Operation *op) const {
     assert(hasParts && "an ordinary kernel is read from the whole parts");
