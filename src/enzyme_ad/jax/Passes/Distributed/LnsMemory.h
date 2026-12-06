@@ -30,6 +30,14 @@
 //   main returns is read by `end`. A stablehlo.optimization_barrier's result
 //   is no new tensor: it is the value the barrier passes through, held until
 //   the last point reading either.
+// - In-place updates: a kernel result that a stablehlo.dynamic_update_slice
+//   writes over one of the kernel's operands is no new tensor either, like a
+//   barrier's, when the update can run in place: updatesInPlace's condition
+//   (ComputeCost.h) carried across steps, so every other step reading the
+//   operand's buffer can run before the kernel, and a main argument, not
+//   donated, is copied by its first update. This follows OptimisticEstimate's
+//   in-place rule, which takes a kernel's operand as donated; ComputeCost's
+//   per-op price still charges such an update a copy.
 // - Kernel buffers: the values a kernel's body makes and reads itself
 //   (RegionBuffers.h) are held op by op within the body, so its point also
 //   holds the most they hold at any one op. Each is tiled by its body op's
@@ -149,12 +157,13 @@ public:
     // main's arguments seen from main (a constant, or an argument read in a
     // callee).
     llvm::SmallVector<std::optional<Source>> operands;
-    // Per result, where it is held: a tensor of its own, or, for the result of
-    // a stablehlo.optimization_barrier, the tensor or copy of the value the
-    // barrier passes through, as XLA gives the result that value's buffer.
+    // Per result, where it is held: a tensor of its own, or, for a result
+    // passing an operand's buffer on (a stablehlo.optimization_barrier's, or an
+    // in-place update's), the tensor or copy holding that buffer, as XLA gives
+    // the result that buffer.
     llvm::SmallVector<Source> results;
-    // Per result, whether it is such a barrier result, which holds no bytes of
-    // its own.
+    // Per result, whether it is such a result passing a buffer on, which holds
+    // no bytes of its own.
     llvm::SmallVector<bool> passedThrough;
   };
 

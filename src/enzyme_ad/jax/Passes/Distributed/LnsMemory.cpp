@@ -10,6 +10,7 @@
 
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 
@@ -136,51 +137,187 @@ public:
     return layoutOf(binding);
   }
 
-  // The points reading result `result` of step `step`, directly or through
-  // edges, rising. A reader edge counts as reading wherever its own output is
-  // read, since it may alias the result. So does a reader kernel's
-  // optimization barrier passing the result through to a kernel result, since
-  // that result is the same buffer.
-  llvm::SmallVector<unsigned> readingPoints(unsigned step, unsigned result) {
-    llvm::SmallVector<unsigned> points;
+  // The value whose buffer kernel step `step`'s body value `value` is, when
+  // `value` passes one on: an optimization barrier's result, or the result of
+  // an update writing in place, within the body (updatesInPlace) or over the
+  // kernel's operand (inPlaceUpdates). Null otherwise.
+  Value passedOn(unsigned step, Value value) const {
+    Operation *op = value.getDefiningOp();
+    if (isa_and_present<stablehlo::OptimizationBarrierOp>(op))
+      return op->getOperand(cast<OpResult>(value).getResultNumber());
+    if (auto update = dyn_cast_or_null<stablehlo::DynamicUpdateSliceOp>(op);
+        update && (updatesInPlace(update) ||
+                   inPlaceUpdates.contains({step, update.getOperation()})))
+      return updatedBuffer(update);
+    return {};
+  }
+
+  // Per result of kernel step `step`, the operand whose buffer it is, passed
+  // on by one or more barriers or in-place updates; none for a result with a
+  // buffer of its own. The view lasts until passedOperands is next called.
+  llvm::ArrayRef<std::optional<unsigned>> passedOperands(unsigned step) {
+    auto [found, inserted] = passedOperandsOf.try_emplace(step);
+    if (!inserted)
+      return found->second;
+    Operation *yield = cast<DistributedKernelOp>(order.steps[step].op)
+                           .getBody()
+                           .front()
+                           .getTerminator();
+    for (Value value : yield->getOperands()) {
+      std::optional<unsigned> &operand = found->second.emplace_back();
+      Value passed = passedOn(step, value);
+      if (!passed)
+        continue;
+      while (Value next = passedOn(step, passed))
+        passed = next;
+      if (auto argument = dyn_cast<BlockArgument>(passed))
+        operand = argument.getArgNumber();
+    }
+    return found->second;
+  }
+
+  // Appends the steps other than `skip` reading result `result` of step
+  // `step`, directly or through edges, once per read. A reader edge counts as
+  // reading wherever its own output is read, since it may alias the result. So
+  // does a reader kernel's result passing the result's buffer on, since it is
+  // the same buffer.
+  void appendReadingSteps(unsigned step, unsigned result,
+                          std::optional<unsigned> skip,
+                          llvm::SmallVector<unsigned> &steps) {
     for (unsigned reader : readers.lookup({step, result})) {
+      if (reader == skip)
+        continue;
+      steps.push_back(reader);
       const Step &readerStep = order.steps[reader];
       if (readerStep.kind == Step::Kind::Edge) {
-        llvm::append_range(points, readingPoints(reader, 0));
+        appendReadingSteps(reader, 0, skip, steps);
         continue;
       }
-      points.push_back(pointOf.at(reader));
       if (readerStep.kind != Step::Kind::Kernel)
         continue;
-      Block &body = cast<DistributedKernelOp>(readerStep.op).getBody().front();
-      for (auto [operand, input] : llvm::enumerate(readerStep.operandInputs)) {
-        const Producer &producer = readerStep.inputs[input];
-        if (producer.step != step || producer.result != result)
-          continue;
-        llvm::SmallVector<unsigned> passedResults;
-        appendBarrierResults(body.getArgument(operand), body.getTerminator(),
-                             /*throughBarrier=*/false, passedResults);
-        for (unsigned passed : passedResults)
-          llvm::append_range(points, readingPoints(reader, passed));
-      }
+      // A copy: the recursion may grow passedOperandsOf and move its values.
+      llvm::SmallVector<std::optional<unsigned>> passedOperandsOfReader(
+          passedOperands(reader));
+      for (auto [passed, operand] : llvm::enumerate(passedOperandsOfReader))
+        if (operand && readerStep.inputs[readerStep.operandInputs[*operand]] ==
+                           Producer{step, result})
+          appendReadingSteps(reader, passed, skip, steps);
     }
+  }
+
+  // The points reading result `result` of step `step` (appendReadingSteps),
+  // rising.
+  llvm::SmallVector<unsigned> readingPoints(unsigned step, unsigned result) {
+    llvm::SmallVector<unsigned> steps;
+    appendReadingSteps(step, result, std::nullopt, steps);
+    llvm::SmallVector<unsigned> points;
+    for (unsigned reader : steps)
+      if (order.steps[reader].kind != Step::Kind::Edge)
+        points.push_back(pointOf.at(reader));
     llvm::sort(points);
     points.erase(std::unique(points.begin(), points.end()), points.end());
     return points;
   }
 
-  // Appends the kernel results that `value` reaches through one or more
-  // optimization barriers, as yielded by `yield`.
-  static void appendBarrierResults(Value value, Operation *yield,
-                                   bool throughBarrier,
-                                   llvm::SmallVector<unsigned> &results) {
-    for (OpOperand &use : value.getUses()) {
-      Operation *user = use.getOwner();
-      if (user == yield && throughBarrier)
-        results.push_back(use.getOperandNumber());
-      else if (isa<stablehlo::OptimizationBarrierOp>(user))
-        appendBarrierResults(user->getResult(use.getOperandNumber()), yield,
-                             /*throughBarrier=*/true, results);
+  // The producer whose buffer `input` is: walked back through edges, which may
+  // alias their input, and through kernel results passing an operand's buffer
+  // on. None for a program input.
+  std::optional<Producer> bufferProducer(Producer input) {
+    while (input.step) {
+      const Step &step = order.steps[*input.step];
+      if (step.kind == Step::Kind::Edge) {
+        assert(step.inputs.size() == 1 && "an edge reads one object");
+        input = step.inputs.front();
+        continue;
+      }
+      std::optional<unsigned> operand =
+          passedOperands(*input.step)[input.result];
+      if (!operand)
+        return input;
+      input = step.inputs[step.operandInputs[*operand]];
+    }
+    return std::nullopt;
+  }
+
+  // Whether every step in `others` can run before kernel step `kernel`, as
+  // readersCanRunBefore (ComputeCost.h) judges the ops of one block, here on
+  // the steps' producers: none is `end`, and none depends on `kernel`.
+  bool canRunBefore(llvm::ArrayRef<unsigned> others, unsigned kernel) const {
+    unsigned last = kernel;
+    for (unsigned other : others) {
+      if (order.steps[other].kind == Step::Kind::End)
+        return false;
+      last = std::max(last, other);
+    }
+    llvm::DenseSet<unsigned> dependents = {kernel};
+    for (unsigned step = kernel + 1; step <= last; ++step)
+      if (llvm::any_of(order.steps[step].inputs, [&](const Producer &input) {
+            return input.step && dependents.contains(*input.step);
+          }))
+        dependents.insert(step);
+    return llvm::none_of(
+        others, [&](unsigned other) { return dependents.contains(other); });
+  }
+
+  // Finds the kernel results that a dynamic_update_slice writes over one of
+  // the kernel's operands in place (inPlaceUpdates): the condition of
+  // updatesInPlace (ComputeCost.h), carried from the body to the steps.
+  // - In the body, otherReadersRunFirst holds for the operand.
+  // - The operand's buffer is a kernel's: main's arguments are not donated,
+  //   so their first update copies them.
+  // - The kernel reads that buffer through this operand alone, and every other
+  //   step reading it (appendReadingSteps) can run first (canRunBefore).
+  // - Of two such updates of one buffer, the later one takes it, so the steps,
+  //   and the updates within a body, are walked in reverse.
+  // Only updates whose result the kernel returns are found; one the body
+  // alone reads stays a buffer of the body (RegionBuffers.h).
+  // An edge is taken to alias its input, as appendReadingSteps does, so an
+  // update of an edge's output needs its input's readers to run first.
+  void findInPlaceUpdates() {
+    llvm::DenseSet<std::pair<unsigned, unsigned>> taken;
+    for (unsigned step : llvm::reverse(llvm::seq(order.steps.size()))) {
+      const Step &kernel = order.steps[step];
+      if (kernel.kind != Step::Kind::Kernel)
+        continue;
+      Operation *yield = cast<DistributedKernelOp>(kernel.op)
+                             .getBody()
+                             .front()
+                             .getTerminator();
+      llvm::SmallVector<stablehlo::DynamicUpdateSliceOp> updates;
+      for (Value value : yield->getOperands()) {
+        while (Value next = passedOn(step, value))
+          value = next;
+        auto update = value.getDefiningOp<stablehlo::DynamicUpdateSliceOp>();
+        if (update && !llvm::is_contained(updates, update))
+          updates.push_back(update);
+      }
+      llvm::sort(updates, [](stablehlo::DynamicUpdateSliceOp a,
+                             stablehlo::DynamicUpdateSliceOp b) {
+        return b->isBeforeInBlock(a);
+      });
+      for (stablehlo::DynamicUpdateSliceOp update : updates) {
+        auto argument = dyn_cast_or_null<BlockArgument>(updatedBuffer(update));
+        if (!argument || !otherReadersRunFirst(argument, update))
+          continue;
+        auto producerOf = [&](unsigned operand) {
+          return bufferProducer(kernel.inputs[kernel.operandInputs[operand]]);
+        };
+        std::optional<Producer> buffer = producerOf(argument.getArgNumber());
+        if (!buffer || taken.contains({*buffer->step, buffer->result}))
+          continue;
+        if (llvm::count_if(llvm::seq(kernel.operandInputs.size()),
+                           [&](size_t operand) {
+                             return producerOf(operand) == buffer;
+                           }) != 1)
+          continue;
+        llvm::SmallVector<unsigned> others;
+        appendReadingSteps(*buffer->step, buffer->result, step, others);
+        if (!canRunBefore(others, step))
+          continue;
+        inPlaceUpdates.insert({step, update.getOperation()});
+        taken.insert({*buffer->step, buffer->result});
+        passedOperandsOf.erase(step);
+      }
     }
   }
 
@@ -203,6 +340,11 @@ public:
   // (step, result) to the steps reading it, each once.
   llvm::DenseMap<std::pair<unsigned, unsigned>, llvm::SmallVector<unsigned>>
       readers;
+  // (kernel step, update) for each update findInPlaceUpdates finds.
+  llvm::DenseSet<std::pair<unsigned, Operation *>> inPlaceUpdates;
+  // passedOperands' answers, per kernel step.
+  llvm::DenseMap<unsigned, llvm::SmallVector<std::optional<unsigned>>>
+      passedOperandsOf;
 };
 
 // The bytes of a value of `type`, 0 for a value that is not a tensor (a
@@ -333,6 +475,7 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
         builder.readers[{*input.step, input.result}].push_back(index);
   }
   unsigned end = account.pointSteps.size() - 1;
+  builder.findInPlaceUpdates();
 
   // Main's arguments, held throughout.
   auto main = module.lookupSymbol<DistributedFunctionOp>(kEntryFunctionName);
@@ -401,23 +544,22 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
     }
     Block &body = kernel.getBody().front();
     Operation *yield = body.getTerminator();
-    // Where the value an optimization barrier passes through is held: an
-    // operand's source, or a result this kernel holds itself. Empty when the
-    // value is neither, or the operand has no source.
+    // Where the buffer a result passes on (AccountBuilder::passedOn) is held:
+    // an operand's source, or a result this kernel holds itself. Empty when
+    // it is neither, or the operand has no source.
     auto passedSource = [&](auto &self, Value value) -> std::optional<Source> {
       if (auto argument = dyn_cast<BlockArgument>(value))
         return reads.operands[argument.getArgNumber()];
-      if (isa<stablehlo::OptimizationBarrierOp>(value.getDefiningOp()))
-        return self(self, value.getDefiningOp()->getOperand(
-                              cast<OpResult>(value).getResultNumber()));
+      if (Value passed = builder.passedOn(reads.step, value))
+        return self(self, passed);
       for (OpOperand &yielded : yield->getOpOperands())
         if (yielded.get() == value &&
             !reads.passedThrough[yielded.getOperandNumber()])
           return reads.results[yielded.getOperandNumber()];
       return std::nullopt;
     };
-    // Every result a barrier passes through aliases its value, so its own
-    // tensors come first.
+    // Every result passing a buffer on aliases that buffer, so the kernel's
+    // own tensors come first.
     unsigned resultCount = yield->getNumOperands();
     reads.results.assign(resultCount, Source{Source::Kind::Tensor, 0});
     reads.passedThrough.assign(resultCount, false);
@@ -427,18 +569,16 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
       lastPoints.push_back(points.empty() ? point
                                           : std::max(point, points.back()));
     }
-    for (bool barrierResults : {false, true}) {
+    for (bool passingResults : {false, true}) {
       for (auto [result, value] : llvm::enumerate(yield->getOperands())) {
-        bool isBarrierResult =
-            isa_and_present<stablehlo::OptimizationBarrierOp>(
-                value.getDefiningOp());
-        if (isBarrierResult != barrierResults)
+        bool passesOn = bool(builder.passedOn(index, value));
+        if (passesOn != passingResults)
           continue;
         unsigned last = lastPoints[result];
-        if (isBarrierResult) {
+        if (passesOn) {
           if (std::optional<Source> source =
                   passedSource(passedSource, value)) {
-            // The barrier result is its value's buffer: that tensor or copy is
+            // The result is the buffer it passes on: that tensor or copy is
             // held as long as either is read.
             if (source->kind == Source::Kind::Tensor) {
               Tensor &tensor = account.tensors[source->index];
