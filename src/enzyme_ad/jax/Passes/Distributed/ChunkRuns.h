@@ -151,11 +151,12 @@ struct Stall {
 // How a run's splits and joins are priced. Either way a split or join counts
 // its tile's bytes in the memory-held check.
 enum class SplitJoinCharge {
-  // No device time or memory traffic: a split or join is a view of its tile,
-  // glue that, like all other glue, costs nothing.
+  // No device time or memory traffic: assumes the split or join fuses away,
+  // which the scorer does not model. Shows how much of a plan's chunking the
+  // copies' cost decides.
   Free,
-  // One memory pass each, 2 bytes / M, to check how sensitive a plan is to
-  // that cost.
+  // One memory pass each, 2 bytes / M: the emitted program's slices and
+  // concatenates are copies to the scorer.
   Pass,
 };
 
@@ -173,7 +174,7 @@ struct ChunkRunOptions {
   // it (planRuns). Untuned.
   unsigned windowEvents = 256;
   // How splits and joins are priced.
-  SplitJoinCharge splitJoin = SplitJoinCharge::Free;
+  SplitJoinCharge splitJoin = SplitJoinCharge::Pass;
 };
 
 // The stalls of `events` as `times` ran them, in event order. The threshold is

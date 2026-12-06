@@ -1271,7 +1271,7 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"runReach", "run-reach", "unsigned", "8", "The most kernel items a chunk run's candidate takes on one side of its collective, a safety bound on the walk. Must be positive. Default: 8">,
     Option<"chunkEstimate", "chunk-estimate", "std::string", "\"model\"", "How chunk runs are estimated under chunks=search. model: the stall screen, then the model. check: every significant stall, with no coverage screen, and every estimate judged as finalists are, its gaps to the first round's and the judged time logged in Main/info.json's lns.chunks.check; plans still rank by the estimate. Default: model">,
     Option<"chunkRefine", "chunk-refine", "std::string", "\"always\"", "Which plans chunks=search estimates with chunk runs. always: every plan's record binding, and plans rank by that estimate. credited: each plan's record binding is first credited (lns::creditedRollout: T_opt, the plain rollout less what its stalls' credits save the critical-path model) and estimated only when T_opt would beat the best estimated plan's time, a heuristic as T_opt is not a strict lower bound; an estimated plan ranks by its estimate, any other by T_opt, and the best estimated plan is always a finalist. Main/info.json's lns.chunks.refine counts the plans credited, those estimated (triggered) and the rest (skipped), and lns.cpu_seconds.chunks.credit the crediting's CPU. check: as credited, so the search takes credited's path, but every plan is also estimated, its estimate kept aside where credited would skip it; its extra estimates' CPU is lns.cpu_seconds.chunks.check, outside the total, though the prices they cache serve later plans, so the total compares with credited's only roughly; a query error in any estimate fails the search, as under always. Under credited or check with logging, Main/info.json's lns.chunks.credit reports the gap (T_opt - T_est) / T_est over the plans estimated (median, p95, largest, the count with T_est below T_opt, split by whether the reader cap (a reader ending no earlier than its inputs) took part of a credit, and for T_opt with each credit scaled by 1 - rho), rho beside the memory passes' threshold, the credit the leads didn't save, the reader cap's apart from the rest, the side walks' unlinked stops and shared kernels, the summed E of stalls on held chains, the answer's time and the best plan by T_opt alone, by the search's ranking and under check by T_est alone; under check also the skipped plans whose estimate beat the best refined one's when met and the best skipped estimate; each candidate log gains credited_time and refined. Any mode but always needs chunks=search. Default: always">,
-    Option<"chunkSplitJoin", "chunk-split-join", "std::string", "\"free\"", "How a chunk run's splits (the slices of a tile read chunk by chunk) and joins (the concatenate of an item's chunks read whole) are priced, in the run planner, the stall screen, the model's drop rule and the judged rounds alike. free: no device time, since they are views, glue that, like all other glue, costs nothing. pass: every split and join takes one memory pass, 2 * bytes / M with M the memory channel's bandwidth, for checking how sensitive the plan is to that cost. Either way a split or join counts its tile's bytes in the memory-held check. Default: free">,
+    Option<"chunkSplitJoin", "chunk-split-join", "std::string", "\"pass\"", "How a chunk run's splits (the slices of a tile read chunk by chunk) and joins (the concatenate of an item's chunks read whole) are priced, in the run planner, the stall screen, the model's drop rule and the judged rounds alike. pass: every split and join takes one memory pass, 2 * bytes / M with M the memory channel's bandwidth, as the emitted program's slices and concatenates are copies to the scorer. free: no device time, which assumes the splits and joins fuse away, something the scorer does not model; it shows how much of a plan's chunking that cost decides. Either way a split or join counts its tile's bytes in the memory-held check. Default: pass">,
     Option<"memoryPasses", "memory-passes", "unsigned", "12", "The most times the chunked model is taken when its memory passes run (on a machine whose links can fill its memory channel, memory-rho). Must be positive. Untuned. Default: 12">,
     Option<"memoryRho", "memory-rho", "double", "0.15", "The least rho, the share of the memory channel one link's transfer takes, at which the chunked model runs memory passes. Finite and non-negative. Untuned. Default: 0.15">,
     Option<"memoryDamping", "memory-damping", "double", "0.75", "The share of a memory pass's own memory shares mixed with the shares of the pass before it. In (0, 1]. Untuned. Default: 0.75">,
@@ -2570,9 +2570,9 @@ def PrintPlanDigitsPass
            "With `chunks`, also judge the runs the estimate kept, as the plan "
            "search judges its finalists, and report the judged time and the "
            "runs pruned.">,
-    Option<"chunkSplitJoin", "chunk-split-join", "std::string", "\"free\"",
+    Option<"chunkSplitJoin", "chunk-split-join", "std::string", "\"pass\"",
            "With `chunks`, how a run's splits and joins are priced, as the "
-           "plan search's chunk-split-join: `free` or `pass`.">,
+           "plan search's chunk-split-join: `pass` or `free`.">,
     Option<"heuristics", "heuristics", "bool", "false",
            "Report the credit, blame and net score of each sharded digit of "
            "the bound plan of `plan` and `binding`, and each kernel step's "
@@ -3050,10 +3050,10 @@ def TestChunkRunsPass
     Option<"credits", "credits", "bool", "false",
            "Also report each stalled chain's credit (lns::stallCredits), "
            "and with `model` the credited time (lns::creditedRollout)">,
-    Option<"splitJoin", "split-join", "std::string", "\"free\"",
+    Option<"splitJoin", "split-join", "std::string", "\"pass\"",
            "How a run's splits and joins are priced "
-           "(lns::SplitJoinCharge): `free`, no device time, or `pass`, one "
-           "memory pass each, for checking sensitivity to that cost">,
+           "(lns::SplitJoinCharge): `pass`, one memory pass each, or `free`, "
+           "no device time">,
   ];
 }
 

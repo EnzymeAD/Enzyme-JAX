@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs 2>&1 >/dev/null | FileCheck %s
+// RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=split-join=free 2>&1 >/dev/null | FileCheck %s
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=expand=true 2>&1 >/dev/null | FileCheck %s --check-prefix=EXPAND
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=screen=true 2>&1 >/dev/null | FileCheck %s --check-prefix=SCREEN
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=credits=true 2>&1 >/dev/null | FileCheck %s --check-prefix=CREDIT
@@ -10,8 +10,10 @@
 // Unless a case says otherwise: links of 1 B/ns with 2 collectives in flight,
 // so a collective of 80000 bytes and latency 1000 has a transfer a = 80000 and
 // L = 1000; the stall threshold is 1000; kernel chunks cost c1 / k; splits and
-// joins copy nothing. Each case's comment gives the hand-worked score `g` of
-// the run taken, and the cases pin the run's items and count.
+// joins copy nothing, as events without `out` bytes have no tile to copy and
+// the first RUN line prices them free. Each case's comment gives the
+// hand-worked score `g` of the run taken, and the cases pin the run's items
+// and count.
 
 // A small supplier hides little: the producer side's budget is a = 80000 at
 // every k, so the walk takes p (5000), then q (90000 in all), and stops before

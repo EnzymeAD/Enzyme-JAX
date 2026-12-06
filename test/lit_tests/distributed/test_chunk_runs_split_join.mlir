@@ -1,12 +1,12 @@
-// RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=screen=true 2>&1 >/dev/null | FileCheck %s
+// RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs="screen=true split-join=free" 2>&1 >/dev/null | FileCheck %s
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs="screen=true split-join=pass" 2>&1 >/dev/null | FileCheck %s --check-prefix=PASS
-// RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=model=true 2>&1 >/dev/null | FileCheck %s --check-prefix=MODEL
+// RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs="model=true split-join=free" 2>&1 >/dev/null | FileCheck %s --check-prefix=MODEL
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs="model=true split-join=pass" 2>&1 >/dev/null | FileCheck %s --check-prefix=MODEL-PASS
-// RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs=expand=true 2>&1 >/dev/null | FileCheck %s --check-prefix=EXPAND
+// RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs="expand=true split-join=free" 2>&1 >/dev/null | FileCheck %s --check-prefix=EXPAND
 // RUN: enzymexlamlir-opt %s --split-input-file --distributed-test-chunk-runs="expand=true split-join=pass" 2>&1 >/dev/null | FileCheck %s --check-prefix=EXPAND-PASS
 
-// How a chunk run's splits and joins are priced: free by default, or one
-// memory pass each (2 bytes / M) under split-join=pass, the same in the
+// How a chunk run's splits and joins are priced: one memory pass each
+// (2 bytes / M) by default, or free under split-join=free, the same in the
 // planner's score, the stall screen, the model's drop rule and the expanded
 // list. Unless a case says otherwise: memory of 100 B/ns with no event
 // traffic, links of 1 B/ns with 2 in flight, L = 1000. Plain: p 0..40000,
