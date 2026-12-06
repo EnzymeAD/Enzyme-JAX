@@ -61,10 +61,32 @@ StepAtom stepAtomOf(const MeshDigit &digit) {
           static_cast<uint64_t>(digit.stride)};
 }
 
+// `digits` split into digits of prime extent, each a digit of its axis since
+// the decoder's digits start and end at prime-digit boundaries.
+SmallVector<MeshDigit> primeDigits(ArrayRef<MeshDigit> digits) {
+  SmallVector<MeshDigit> primes;
+  for (const MeshDigit &digit : digits) {
+    int64_t stride = digit.stride, extent = digit.extent;
+    for (int64_t factor = 2; extent > 1; ++factor) {
+      while (extent % factor == 0) {
+        primes.push_back({digit.axis, stride, factor});
+        stride *= factor;
+        extent /= factor;
+      }
+    }
+  }
+  return primes;
+}
+
 // The order in which `group` lists the members of the product of its digits,
 // most significant first, or none when its listing is no such order: member
 // i is the first member plus i's mixed-radix digits, in that order, times the
 // digits' device-id strides.
+//
+// A listing may interleave parts of one decoded digit with other digits (the
+// core digit of {0, 1, 8, 9, 2, 3, 10, 11} on a 4-core axis), so the order is
+// found over prime digits, and digits it lists next to each other that touch
+// on one axis are merged back into one.
 std::optional<SmallVector<MeshDigit>>
 listingOrder(const DecodedGroup &group, ArrayRef<PhysicalCommAxisType> axes) {
   auto idStride = [&](const MeshDigit &digit) {
@@ -72,7 +94,7 @@ listingOrder(const DecodedGroup &group, ArrayRef<PhysicalCommAxisType> axes) {
   };
   // Found least significant first: the member after the first `period` ones
   // lies one step of the next digit away from the first member.
-  SmallVector<MeshDigit> remaining(group.digits), order;
+  SmallVector<MeshDigit> remaining = primeDigits(group.digits), order;
   size_t period = 1;
   while (!remaining.empty()) {
     int64_t offset = group.devices[period] - group.devices.front();
@@ -95,7 +117,17 @@ listingOrder(const DecodedGroup &group, ArrayRef<PhysicalCommAxisType> axes) {
   }
   if (!llvm::equal(listed, group.devices))
     return std::nullopt;
-  return order;
+  SmallVector<MeshDigit> merged;
+  for (const MeshDigit &digit : order) {
+    if (!merged.empty() && merged.back().axis == digit.axis &&
+        merged.back().stride == digit.stride * digit.extent) {
+      merged.back().stride = digit.stride;
+      merged.back().extent *= digit.extent;
+      continue;
+    }
+    merged.push_back(digit);
+  }
+  return merged;
 }
 
 // The digits every group of `decoded` is the product of, most significant

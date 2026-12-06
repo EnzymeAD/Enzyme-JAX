@@ -271,3 +271,25 @@ module @negative_admitted_mixed_digits attributes {mhlo.num_partitions = 64 : i3
     return %r : tensor<4xf32>
   }
 }
+
+// -----
+
+// An all-gather whose groups, {0, 1, 8, 9, 2, 3, 10, 11}, list the core
+// digit's two halves on either side of the column digit: one all-gather per
+// prime digit, the least significant (core stride 1) first.
+// CHECK-LABEL: module @gather_trn2_split_core_listing
+// CHECK: "stablehlo.all_gather"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 1], [2, 3],
+// CHECK: "stablehlo.all_gather"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 4, 8, 12], [1, 5, 9, 13],
+// CHECK: stablehlo.dynamic_slice
+// CHECK: "stablehlo.all_gather"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 2], [1, 3],
+// CHECK-NOT: stablehlo.all_gather
+module @gather_trn2_split_core_listing attributes {mhlo.num_partitions = 64 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 16>, !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring", "switch"], collective_groups = {}}
+  func.func @main(%x: tensor<2x8xf32>) -> tensor<2x64xf32> {
+    %r = "stablehlo.all_gather"(%x) <{all_gather_dim = 1 : i64, channel_handle = #stablehlo.channel_handle<handle = 5, type = 1>, replica_groups = dense<[[0, 1, 8, 9, 2, 3, 10, 11], [4, 5, 12, 13, 6, 7, 14, 15], [16, 17, 24, 25, 18, 19, 26, 27], [20, 21, 28, 29, 22, 23, 30, 31], [32, 33, 40, 41, 34, 35, 42, 43], [36, 37, 44, 45, 38, 39, 46, 47], [48, 49, 56, 57, 50, 51, 58, 59], [52, 53, 60, 61, 54, 55, 62, 63]]> : tensor<8x8xi64>, use_global_device_ids}> : (tensor<2x8xf32>) -> tensor<2x64xf32>
+    return %r : tensor<2x64xf32>
+  }
+}
