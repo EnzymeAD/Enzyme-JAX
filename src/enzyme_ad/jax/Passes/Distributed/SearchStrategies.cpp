@@ -489,8 +489,8 @@ struct DistributedSearchStrategiesPass
       return moduleOp.emitError()
              << "distributed-search-strategies: chunks=" << chunks
              << " under rollout-order=" << rolloutOrder
-             << " needs schedule-winner (or rollout-order=list for "
-                "list-ordered IR with chunk runs)";
+             << " needs schedule-winner (or chunks=off, or rollout-order=list "
+                "for list-ordered IR with chunk runs)";
     if (chunkFinalists == 0)
       return moduleOp.emitError() << "distributed-search-strategies: "
                                      "chunk-finalists must be positive";

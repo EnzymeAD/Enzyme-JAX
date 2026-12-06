@@ -81,7 +81,7 @@ llvm::StringRef describeChunkRefine(ChunkRefine refine);
 
 // The search's chunk options. The defaults are untuned.
 struct ChunkSearchOptions {
-  ChunkMode mode = ChunkMode::Off;
+  ChunkMode mode = ChunkMode::Search;
   // The best plans by record judged at the end of the search, besides the
   // best refined plan and the best by simulated time.
   unsigned finalists = 4;

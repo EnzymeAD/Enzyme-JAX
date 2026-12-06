@@ -1,6 +1,6 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 memory-capacity=1000 memory-entry=off memory-check=true log-progress=true dump-best=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CAPACITY
 // RUN: rm -rf %t.dir && mkdir -p %t.dir
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --set-distributed-logging="root=%t.dir module-name=memory" --distributed-search-strategies="search-rollouts=40 memory-capacity=1000 memory-entry=off" %s -o /dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --set-distributed-logging="root=%t.dir module-name=memory" --distributed-search-strategies="chunks=off search-rollouts=40 memory-capacity=1000 memory-entry=off" %s -o /dev/null
 // RUN: cat %t.dir/memory-*/Main/info.json | FileCheck %s --check-prefix=MAIN_INFO
 // RUN: cat %t.dir/memory-*/Candidates/1/info.json | FileCheck %s --check-prefix=CANDIDATE
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=40 log-progress=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=NO_CAPACITY
@@ -18,7 +18,8 @@
 
 // search_memory_logs: Main/info.json reports the memory counters and their
 // CPU, and each candidate log its overflow; the start plan, nothing sharded,
-// overflows by 2560 - 1000 bytes.
+// overflows by 2560 - 1000 bytes. Chunking is off: the first check reads
+// cpu_seconds up to memory, which chunking's own CPU object would break.
 // MAIN_INFO: "cpu_seconds":{{[{][^}]*}}"memory":
 // MAIN_INFO: "memory":{"answer_overflow":{{[0-9]+}},"capacity":1000,"checks":0,
 // MAIN_INFO-DAG: "held_overflow":true

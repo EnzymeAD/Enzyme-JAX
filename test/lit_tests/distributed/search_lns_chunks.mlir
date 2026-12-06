@@ -7,8 +7,11 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e9, device_mem_bandwidth = 1.0e9, axis_bandwidths = [1.0e7], overlap = \"emit\"}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --set-distributed-logging="root=%t.list module-name=listorder" --distributed-search-strategies="chunks=search rollout-order=list search-rollouts=40 unit-plans=fixed" --distributed-manifest-units=unit-plans=fixed --refine-partitioning-slots --distributed-per-device-lowering=check-lowered-units=true --mlir-pass-statistics --mlir-pass-statistics-display=list %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SEARCHED --implicit-check-not=error
 // RUN: cat %t.list/listorder-*/Main/info.json | FileCheck %s --check-prefix=LISTORDER
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e9, device_mem_bandwidth = 1.0e9, axis_bandwidths = [1.0e7], overlap = \"emit\"}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --distributed-search-strategies="search-rollouts=40 unit-plans=fixed" %s -o %t.default.mlir
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e9, device_mem_bandwidth = 1.0e9, axis_bandwidths = [1.0e7], overlap = \"emit\"}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --distributed-search-strategies="chunks=off search-rollouts=40 unit-plans=fixed" %s -o %t.off.mlir
-// RUN: diff %t.default.mlir %t.off.mlir
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e9, device_mem_bandwidth = 1.0e9, axis_bandwidths = [1.0e7], overlap = \"emit\"}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --distributed-search-strategies="chunks=search search-rollouts=40 unit-plans=fixed" %s -o %t.search.mlir
+// RUN: diff %t.default.mlir %t.search.mlir
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e9, device_mem_bandwidth = 1.0e9, axis_bandwidths = [1.0e7], overlap = \"none\"}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --distributed-search-strategies="search-rollouts=40 unit-plans=fixed" %s -o %t.none.mlir
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e9, device_mem_bandwidth = 1.0e9, axis_bandwidths = [1.0e7], overlap = \"none\"}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --distributed-search-strategies="chunks=off search-rollouts=40 unit-plans=fixed" %s -o %t.none_off.mlir
+// RUN: diff %t.none.mlir %t.none_off.mlir
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e9, device_mem_bandwidth = 1.0e9, axis_bandwidths = [1.0e7], overlap = \"backend\"}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --distributed-search-strategies="chunks=search search-rollouts=40 unit-plans=fixed" %s -o %t.backend.mlir
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh2 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e9, device_mem_bandwidth = 1.0e9, axis_bandwidths = [1.0e7], overlap = \"backend\"}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline="whole-program=true derive-operators=true" --cse --canonicalize --distributed-search-strategies="chunks=off search-rollouts=40 unit-plans=fixed" %s -o %t.backend_off.mlir
 // RUN: diff %t.backend.mlir %t.backend_off.mlir
@@ -55,9 +58,9 @@
 // written; they still lower.
 // LISTORDER: "winner_schedule":{{{.*}}"written":false}
 
-// The default is chunks=off, and under overlap=backend, whose program emits
-// no chunk, nothing is written: the outputs equal chunks=off's (the diffs
-// above). chunks=winner completes.
+// The default is chunks=search. Under overlap=none nothing is chunked, and
+// under overlap=backend, whose program emits no chunk, nothing is written:
+// both outputs equal chunks=off's (the diffs above). chunks=winner completes.
 
 // chunk-estimate=check judges every estimate and logs its gaps.
 // CHECKMODE: "check":{"first_round":[{{.*}}],"judged":[{{.*}}]}

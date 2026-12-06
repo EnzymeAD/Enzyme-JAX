@@ -2,7 +2,7 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=defaultmod" --verify-each --distributed-search-strategies="search-rollouts=20" %s -o /dev/null
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=listmod" --verify-each --distributed-search-strategies="search-rollouts=20 rollout-order=list" %s -o /dev/null
 // RUN: cat %t.dir/listmod-*/Main/info.json | FileCheck %s --check-prefix=LIST
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=nowinner" --verify-each --distributed-search-strategies="search-rollouts=20 rollout-order=greedy schedule-winner=false" %s -o /dev/null
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --set-distributed-logging="root=%t.dir module-name=nowinner" --verify-each --distributed-search-strategies="search-rollouts=20 rollout-order=greedy schedule-winner=false chunks=off" %s -o /dev/null
 // RUN: cat %t.dir/nowinner-*/Main/info.json | FileCheck %s --check-prefix=NO_WINNER
 // RUN: cat %t.dir/defaultmod-*/Main/info.json | FileCheck %s
 // RUN: test $(sed -n 's/.*"schedule":{[^}]*"passes":\([0-9]*\).*/\1/p' %t.dir/defaultmod-*/Main/info.json) -le $((4 * $(sed -n 's/.*"schedule":{[^}]*"lists":\([0-9]*\).*/\1/p' %t.dir/defaultmod-*/Main/info.json)))
@@ -26,7 +26,8 @@
 // LIST: "lns":{
 // LIST-NOT: "schedule":{
 
-// Without schedule-winner the answer's schedule is neither written nor logged.
+// Without schedule-winner the answer's schedule is neither written nor
+// logged. Chunking is off, since chunk runs under greedy need schedule-winner.
 // NO_WINNER-NOT: "winner_schedule"
 
 module {

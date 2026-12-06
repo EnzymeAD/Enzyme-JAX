@@ -22,8 +22,11 @@
 // would write them onto the list order they were not planned on.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=winner rollout-order=greedy schedule-winner=false" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CHUNKS_NEED_SCHEDULE
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="chunks=search rollout-order=greedy-walk schedule-winner=false" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CHUNKS_NEED_SCHEDULE_WALK
-// CHUNKS_NEED_SCHEDULE: error: distributed-search-strategies: chunks=winner under rollout-order=greedy needs schedule-winner (or rollout-order=list for list-ordered IR with chunk runs)
-// CHUNKS_NEED_SCHEDULE_WALK: error: distributed-search-strategies: chunks=search under rollout-order=greedy-walk needs schedule-winner (or rollout-order=list for list-ordered IR with chunk runs)
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="schedule-winner=false" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=DEFAULT_CHUNKS_NEED_SCHEDULE
+// CHUNKS_NEED_SCHEDULE: error: distributed-search-strategies: chunks=winner under rollout-order=greedy needs schedule-winner (or chunks=off, or rollout-order=list for list-ordered IR with chunk runs)
+// CHUNKS_NEED_SCHEDULE_WALK: error: distributed-search-strategies: chunks=search under rollout-order=greedy-walk needs schedule-winner (or chunks=off, or rollout-order=list for list-ordered IR with chunk runs)
+// The default chunks=search and rollout-order=greedy alike.
+// DEFAULT_CHUNKS_NEED_SCHEDULE: error: distributed-search-strategies: chunks=search under rollout-order=greedy needs schedule-winner (or chunks=off,
 
 // Chunk runs under rollout-order=list, and no chunk runs under a scheduled
 // order, pass the option checks without schedule-winner and stop only at the
