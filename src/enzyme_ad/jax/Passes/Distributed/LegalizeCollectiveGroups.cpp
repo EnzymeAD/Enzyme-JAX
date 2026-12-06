@@ -22,9 +22,16 @@
 // Each step is a footprint over its one digit, so a step whose group the rule
 // rejects comes out realized over its enclosing ring, and is emitted by the
 // builders the decomposer's lowering uses (CollectivePrimitiveBuilders.h).
+//
+// A collective_permute that permutes the digits of every device's id, as a
+// swap of a core digit with a chip digit does, is one permute per cycle of
+// digits. The swapFootprint of a cycle the rule rejects is the exchanges the
+// decomposer realizes it as: all-to-alls over one digit each, through a
+// scratch split of the payload.
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/CollectiveCost.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GatherScatter.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/CollectivePrimitiveBuilders.h"
@@ -185,6 +192,15 @@ bool runsEveryGroup(const DecodedCommunication &decoded,
   });
 }
 
+// Why a step over `digit` can't be run: its group is rejected and no ring
+// the runtime runs encloses it, as on a Line axis.
+std::string noEnclosingRing(const StepAtom &digit) {
+  return "no ring the runtime runs encloses its digit (axis " +
+         std::to_string(digit.axis) + ", stride " +
+         std::to_string(digit.stride) + ", extent " +
+         std::to_string(digit.extent) + ")";
+}
+
 // The chain for `op`, of `kind`, over `digits` (most significant first), with
 // `payload` per-device bytes moving into it.
 Chain planChain(Operation *op, StringRef kind, ArrayRef<StepAtom> digits,
@@ -209,10 +225,7 @@ Chain planChain(Operation *op, StringRef kind, ArrayRef<StepAtom> digits,
     // enclosing collective to carry it.
     if (step.realization == Realization::Direct &&
         !admitsGroup(atoms, params)) {
-      chain.reason = "no ring the runtime runs encloses its digit (axis " +
-                     std::to_string(digit.axis) + ", stride " +
-                     std::to_string(digit.stride) + ", extent " +
-                     std::to_string(digit.extent) + ")";
+      chain.reason = noEnclosingRing(digit);
       return chain;
     }
     chain.steps.push_back(std::move(step));
@@ -300,6 +313,191 @@ Value buildChain(OpBuilder &builder, Operation *op, Value operand,
                          cast<RankedTensorType>(resultType).getShape());
 }
 
+// A permute as cycles of mesh digits: in each, digit i of the receiving
+// device is digit i + 1 of the sending one, the last digit the first's.
+using DigitCycle = SmallVector<MeshDigit>;
+
+int64_t idStrideOf(const MeshDigit &digit,
+                   ArrayRef<PhysicalCommAxisType> axes) {
+  return digit.stride * axes[digit.axis].getIdStride();
+}
+
+// Every prime digit of the mesh, by axis and major first within an axis.
+SmallVector<MeshDigit> meshPrimeDigits(ArrayRef<PhysicalCommAxisType> axes) {
+  SmallVector<MeshDigit> primes;
+  for (auto [axis, type] : llvm::enumerate(axes))
+    for (auto [extent, stride] :
+         llvm::zip_equal(getPrimeFactors(type.getExtent()),
+                         getPrimeDigitStrides(type.getExtent())))
+      primes.push_back({axis, (int64_t)stride, (int64_t)extent});
+  return primes;
+}
+
+// Merges `high` into `low` when each digit of `high` lies just above the digit
+// at the same place of `low`'s cycle, on its axis: the two cycles are then one
+// cycle of the merged digits.
+bool mergeParallelCycle(DigitCycle &low, const DigitCycle &high) {
+  if (low.size() != high.size())
+    return false;
+  auto above = [](const MeshDigit &lower, const MeshDigit &upper) {
+    return lower.axis == upper.axis &&
+           upper.stride == lower.stride * lower.extent;
+  };
+  size_t size = low.size();
+  for (size_t shift = 0; shift < size; ++shift) {
+    if (!llvm::all_of(llvm::seq<size_t>(0, size), [&](size_t i) {
+          return above(low[i], high[(i + shift) % size]);
+        }))
+      continue;
+    for (size_t i = 0; i < size; ++i)
+      low[i].extent *= high[(i + shift) % size].extent;
+    return true;
+  }
+  return false;
+}
+
+// The digit cycles of the permute sending device d to targetOf[d], or none
+// when it permutes no mesh digits. The cycles are over the mesh's prime
+// digits (getPrimeDigitStrides, the cuts the decoder and the scorer place
+// digits at), with parallel cycles merged, so a swap of two whole axes is one
+// cycle of two digits rather than one per prime factor.
+//
+// A digit permutation fixes device 0 and sends the device whose one nonzero
+// digit is k, at 1, to the device whose one nonzero digit is the digit that
+// takes k's value. The assignment read off those devices is then checked on
+// every device.
+std::optional<SmallVector<DigitCycle>>
+digitCycles(ArrayRef<int64_t> targetOf, ArrayRef<PhysicalCommAxisType> axes) {
+  if (targetOf.front() != 0)
+    return std::nullopt;
+  SmallVector<MeshDigit> primes = meshPrimeDigits(axes);
+  SmallVector<std::optional<size_t>> source(primes.size());
+  for (auto [k, digit] : llvm::enumerate(primes)) {
+    int64_t target = targetOf[idStrideOf(digit, axes)];
+    std::optional<size_t> taker;
+    for (auto [j, candidate] : llvm::enumerate(primes))
+      if (idStrideOf(candidate, axes) == target &&
+          candidate.extent == digit.extent)
+        taker = j;
+    if (!taker || source[*taker])
+      return std::nullopt;
+    source[*taker] = k;
+  }
+  for (auto [device, target] : llvm::enumerate(targetOf)) {
+    int64_t expected = 0;
+    for (auto [j, digit] : llvm::enumerate(primes)) {
+      const MeshDigit &from = primes[*source[j]];
+      int64_t value = ((int64_t)device / idStrideOf(from, axes)) % from.extent;
+      expected += value * idStrideOf(digit, axes);
+    }
+    if (expected != target)
+      return std::nullopt;
+  }
+
+  SmallVector<DigitCycle> cycles;
+  SmallVector<bool> seen(primes.size(), false);
+  for (size_t start = 0; start < primes.size(); ++start) {
+    if (seen[start] || *source[start] == start)
+      continue;
+    DigitCycle cycle;
+    for (size_t j = start; !seen[j]; j = *source[j]) {
+      seen[j] = true;
+      cycle.push_back(primes[j]);
+    }
+    cycles.push_back(std::move(cycle));
+  }
+  // A merged cycle may merge again with one above it.
+  for (bool merged = true; merged;) {
+    merged = false;
+    for (size_t low = 0; low < cycles.size() && !merged; ++low)
+      for (size_t high = 0; high < cycles.size() && !merged; ++high)
+        if (low != high && mergeParallelCycle(cycles[low], cycles[high])) {
+          cycles.erase(cycles.begin() + high);
+          merged = true;
+        }
+  }
+  return cycles;
+}
+
+// Whether the runtime runs the permute of `pairs` (source, target, ...): its
+// pairs close into cycles, as the runtime sends only around rings, and each
+// joins devices the rule allows (admitsPermuteMove).
+bool runsPermute(ArrayRef<int64_t> pairs, ArrayRef<PhysicalCommAxisType> axes,
+                 const MeshCostParams &params) {
+  std::set<int64_t> sources, targets;
+  for (size_t index = 0; index < pairs.size(); index += 2) {
+    sources.insert(pairs[index]);
+    targets.insert(pairs[index + 1]);
+    SmallVector<int64_t> from = decodeAxes(pairs[index], axes);
+    SmallVector<int64_t> to = decodeAxes(pairs[index + 1], axes);
+    std::vector<int64_t> move(axes.size());
+    for (size_t axis = 0; axis < axes.size(); ++axis)
+      move[axis] = to[axis] - from[axis];
+    if (!admitsPermuteMove(move, params))
+      return false;
+  }
+  return sources == targets;
+}
+
+// A rejected permute's steps, one per digit cycle, each with the sources
+// buildPermuteStep reads, or why it can't be rewritten.
+struct PermuteChain {
+  std::vector<PrimitiveStep> steps;
+  std::vector<std::vector<size_t>> sources;
+  std::string reason;
+};
+
+// The chain for the permute of `pairs`, with `payload` per-device bytes. A
+// cycle the rule runs on its own stays a permute; any other is realized as
+// exchanges, each of which must be run, over its digit or the enclosing ring.
+PermuteChain planPermute(ArrayRef<int64_t> pairs, int64_t payload,
+                         ArrayRef<PhysicalCommAxisType> axes,
+                         int64_t deviceCount, const MeshCostParams &params) {
+  PermuteChain chain;
+  SmallVector<int64_t> targetOf(deviceCount, -1);
+  std::set<int64_t> sources, targets;
+  for (size_t index = 0; index < pairs.size(); index += 2) {
+    targetOf[pairs[index]] = pairs[index + 1];
+    sources.insert(pairs[index]);
+    targets.insert(pairs[index + 1]);
+  }
+  if (sources != targets) {
+    chain.reason = "its pairs do not close into cycles";
+    return chain;
+  }
+  // A device no pair sends to receives zeros, which no digit permutation
+  // delivers.
+  if ((int64_t)pairs.size() != 2 * deviceCount) {
+    chain.reason = "its pairs do not send to every device";
+    return chain;
+  }
+  std::optional<SmallVector<DigitCycle>> cycles = digitCycles(targetOf, axes);
+  if (!cycles) {
+    chain.reason = "its pairs permute no mesh digits";
+    return chain;
+  }
+  for (const DigitCycle &cycle : *cycles) {
+    std::vector<StepAtom> atoms;
+    std::vector<size_t> sources;
+    for (auto [i, digit] : llvm::enumerate(cycle)) {
+      atoms.push_back(stepAtomOf(digit));
+      sources.push_back((i + 1) % cycle.size());
+    }
+    PrimitiveStep step = swapFootprint(atoms, payload, params, sources);
+    for (const PrimitiveStep &part : step.parts) {
+      if (part.realization == Realization::Direct &&
+          !admitsGroup(part.atoms, params)) {
+        chain.reason = noEnclosingRing(part.atoms.front());
+        chain.steps.clear();
+        return chain;
+      }
+    }
+    chain.steps.push_back(std::move(step));
+    chain.sources.push_back(std::move(sources));
+  }
+  return chain;
+}
+
 // Records the channel-carrying ops a builder inserts, so they can be given
 // handles that don't collide with the module's own.
 struct ChannelRecorder : public OpBuilder::Listener {
@@ -326,7 +524,7 @@ struct LegalizeCollectiveGroupsPass
     int64_t deviceCount = getDenseDeviceCount(axes);
 
     SmallVector<Operation *> grouped;
-    int64_t permutes = 0;
+    SmallVector<stablehlo::CollectivePermuteOp> permutes;
     int64_t largestHandle = 0;
     module.walk([&](Operation *op) {
       if (auto handle =
@@ -335,13 +533,44 @@ struct LegalizeCollectiveGroupsPass
       if (isa<stablehlo::AllReduceOp, stablehlo::AllGatherOp,
               stablehlo::ReduceScatterOp, stablehlo::AllToAllOp>(op))
         grouped.push_back(op);
-      else if (isa<stablehlo::CollectivePermuteOp>(op))
-        ++permutes;
+      else if (auto permute = dyn_cast<stablehlo::CollectivePermuteOp>(op))
+        permutes.push_back(permute);
     });
 
     int64_t rewritten = 0, left = 0;
     ChannelRecorder recorder;
     OpBuilder builder(&getContext(), &recorder);
+    // Replaces `op` with what `build` emits for each operand, giving the new
+    // collectives fresh handles above every existing one, of the op's own
+    // channel type: the builders' handles come from a process-wide counter
+    // that knows nothing of this module.
+    auto replace =
+        [&](Operation *op,
+            function_ref<Value(Value operand, Type resultType)> build) {
+          builder.setInsertionPoint(op);
+          for (auto [operand, result] :
+               llvm::zip_equal(op->getOperands(), op->getResults()))
+            result.replaceAllUsesWith(build(operand, result.getType()));
+          auto channel =
+              op->getAttrOfType<stablehlo::ChannelHandleAttr>("channel_handle");
+          for (Operation *inserted : recorder.inserted)
+            inserted->setAttr("channel_handle",
+                              stablehlo::ChannelHandleAttr::get(
+                                  &getContext(), ++largestHandle,
+                                  channel ? channel.getType() : 0));
+          recorder.inserted.clear();
+          op->erase();
+          ++rewritten;
+        };
+    // At the location alone: emitting on the op would print it.
+    auto leave = [&](Operation *op, StringRef kind, StringRef what,
+                     StringRef reason) {
+      emitWarning(op->getLoc())
+          << "distributed-legalize-collective-groups: left " << kind
+          << " whose " << what << " the runtime does not run: " << reason;
+      ++left;
+    };
+
     if (params.groupRule) {
       for (Operation *op : grouped) {
         FailureOr<DecodedCommunication> decoded =
@@ -359,39 +588,49 @@ struct LegalizeCollectiveGroupsPass
         else
           chain.reason = reason;
         if (chain.steps.empty()) {
-          // At the location alone: emitting on the op would print it.
-          emitWarning(op->getLoc())
-              << "distributed-legalize-collective-groups: left "
-              << decoded->kind
-              << " whose group the runtime does not run: " << chain.reason;
-          ++left;
+          leave(op, decoded->kind, "group", chain.reason);
           continue;
         }
-        builder.setInsertionPoint(op);
-        for (auto [operand, result] :
-             llvm::zip_equal(op->getOperands(), op->getResults()))
-          result.replaceAllUsesWith(
-              buildChain(builder, op, operand, result.getType(), chain, axes));
-        // Fresh handles above every existing one, of the op's own channel
-        // type: the builders' handles come from a process-wide counter that
-        // knows nothing of this module.
-        auto channel =
-            op->getAttrOfType<stablehlo::ChannelHandleAttr>("channel_handle");
-        for (Operation *inserted : recorder.inserted)
-          inserted->setAttr("channel_handle",
-                            stablehlo::ChannelHandleAttr::get(
-                                &getContext(), ++largestHandle,
-                                channel ? channel.getType() : 0));
-        recorder.inserted.clear();
-        op->erase();
-        ++rewritten;
+        replace(op, [&](Value operand, Type resultType) {
+          return buildChain(builder, op, operand, resultType, chain, axes);
+        });
+      }
+    }
+
+    if (params.groupRule && params.groupRule->linkedPermutes) {
+      for (stablehlo::CollectivePermuteOp permute : permutes) {
+        // Without a channel each partition keeps its own data.
+        if (!permute.getChannelHandleAttr())
+          continue;
+        FailureOr<DecodedCommunication> decoded =
+            decodeHloCommunication(permute, *mesh, params);
+        if (failed(decoded))
+          return signalPassFailure();
+        SmallVector<int64_t> pairs(
+            permute.getSourceTargetPairs().getValues<int64_t>());
+        if (runsPermute(pairs, axes, params))
+          continue;
+        PermuteChain chain =
+            planPermute(pairs, decoded->bytes, axes, deviceCount, params);
+        if (chain.steps.empty()) {
+          leave(permute, decoded->kind, "pairs", chain.reason);
+          continue;
+        }
+        replace(permute, [&](Value operand, Type) {
+          Value current = operand;
+          for (auto [step, sources] :
+               llvm::zip_equal(chain.steps, chain.sources))
+            current = buildPermuteStep(builder, permute.getLoc(), current, step,
+                                       sources, axes);
+          return current;
+        });
       }
     }
 
     if (summary)
       emitRemark(module.getLoc())
           << "distributed-legalize-collective-groups: rewrote " << rewritten
-          << ", left " << left << ", permutes " << permutes;
+          << ", left " << left << ", permutes " << permutes.size();
   }
 };
 

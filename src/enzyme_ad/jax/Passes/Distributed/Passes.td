@@ -3456,7 +3456,8 @@ def LegalizeCollectiveGroupsPass
   let options = [
     Option<"summary", "summary", "bool", "false",
            "Report a remark on the module counting the collectives rewritten "
-           "and left, and the collective_permutes, which are not rewritten">,
+           "and left, collective_permutes included, and the number of "
+           "collective_permutes seen">,
   ];
   let description = [{
     For runtimes that run only some collective groups (trn2's NeuronLink
@@ -3477,12 +3478,23 @@ def LegalizeCollectiveGroupsPass
     Variadic ops are rewritten per operand. New collectives get channel
     handles above every handle in the module.
 
-    An op whose every group the rule admits is left unchanged, as are
-    collective_permutes. A rejected op is left unchanged, with a warning
-    saying why, when its groups are not all products of the same digits
-    covering every device once, listed in one order of those digits (any
-    order for all_reduce), when a digit lies on no ring the rule runs, or
-    when a reduction carried by its ring has no identity.
+    An op whose every group the rule admits is left unchanged. A rejected
+    op is left unchanged, with a warning saying why, when its groups are not
+    all products of the same digits covering every device once, listed in
+    one order of those digits (any order for all_reduce), when a digit lies
+    on no ring the rule runs, or when a reduction carried by its ring has no
+    identity.
+
+    Under linked_permutes, a collective_permute is run when its pairs close
+    into cycles and each joins devices the rule links (admitsPermuteMove).
+    Another one whose pairs permute the digits of every device's id is
+    rewritten into one step per cycle of digits, parallel cycles of prime
+    digits merged: a cycle the rule runs stays a collective_permute, and any
+    other becomes the exchanges swapFootprint realizes it as, all_to_alls
+    over one digit each through a scratch split of the payload. A rejected
+    permute whose pairs don't close into cycles, as a pipeline's sends
+    between stages don't, miss a device or permute no digits, or whose
+    exchange lies on no ring the rule runs, is left unchanged with a warning.
   }];
 }
 

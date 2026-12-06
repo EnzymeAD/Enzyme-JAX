@@ -1,5 +1,6 @@
 #include "CollectiveCost.h"
 
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
@@ -529,12 +530,30 @@ PrimitiveStep permuteFootprint(const std::vector<StepAtom> &atoms,
 
 double permuteSwapChangeFraction(uint64_t e) { return 1.0 - 1.0 / e; }
 
+bool admitsPermuteMove(const std::vector<int64_t> &move,
+                       const MeshCostParams &params) {
+  if (!params.groupRule || !params.groupRule->linkedPermutes)
+    return true;
+  size_t crossed = 0;
+  for (size_t axis = 0; axis < params.numAxes(); ++axis) {
+    if (move[axis] == 0 || isSwitch(axis, params))
+      continue;
+    ++crossed;
+    int64_t distance = std::abs(move[axis]);
+    bool wraps = params.topology[axis] == AxisTopology::Ring &&
+                 params.groupRule->wraparoundPairs &&
+                 distance == static_cast<int64_t>(params.axisExtents[axis]) - 1;
+    if (distance != 1 && !wraps)
+      return false;
+  }
+  return crossed <= 1;
+}
+
 bool admitsPermute(const std::vector<StepAtom> &atoms,
                    const std::vector<size_t> &sources,
                    const MeshCostParams &params) {
   if (!params.groupRule || !params.groupRule->linkedPermutes)
     return true;
-  const CollectiveGroupRule &rule = *params.groupRule;
   // Every assignment of the atoms' digits, as an odometer. A device's move on
   // an axis depends on its digits of the step's atoms only.
   std::vector<uint64_t> digits(atoms.size(), 0);
@@ -544,19 +563,7 @@ bool admitsPermute(const std::vector<StepAtom> &atoms,
       move[atoms[i].axis] += (static_cast<int64_t>(digits[sources[i]]) -
                               static_cast<int64_t>(digits[i])) *
                              static_cast<int64_t>(atoms[i].stride);
-    size_t crossed = 0;
-    for (size_t axis = 0; axis < params.numAxes(); ++axis) {
-      if (move[axis] == 0 || isSwitch(axis, params))
-        continue;
-      ++crossed;
-      int64_t distance = std::abs(move[axis]);
-      bool wraps =
-          params.topology[axis] == AxisTopology::Ring && rule.wraparoundPairs &&
-          distance == static_cast<int64_t>(params.axisExtents[axis]) - 1;
-      if (distance != 1 && !wraps)
-        return false;
-    }
-    if (crossed > 1)
+    if (!admitsPermuteMove(move, params))
       return false;
     size_t i = 0;
     while (i < atoms.size() && ++digits[i] == atoms[i].extent)
@@ -569,8 +576,11 @@ bool admitsPermute(const std::vector<StepAtom> &atoms,
 namespace {
 
 // The atoms a permute's exchanges run over, in order (swapFootprint): per
-// cycle i1 <- i2 <- ... <- ik of `sources`, i1, ik, ..., i2, i1.
-std::vector<size_t> exchangeOrder(const std::vector<size_t> &sources) {
+// cycle i1 <- i2 <- ... <- ik of `sources`, i1, ik, ..., i2, i1. Any atom of
+// a cycle can be its i1, the one exchanged twice, so it is the atom whose
+// exchange costs least.
+std::vector<size_t> exchangeOrder(const std::vector<size_t> &sources,
+                                  const std::vector<int64_t> &cost) {
   std::vector<size_t> order;
   std::vector<bool> seen(sources.size(), false);
   for (size_t start = 0; start < sources.size(); ++start) {
@@ -581,6 +591,11 @@ std::vector<size_t> exchangeOrder(const std::vector<size_t> &sources) {
       seen[i] = true;
       cycle.push_back(i);
     }
+    std::rotate(
+        cycle.begin(),
+        llvm::min_element(
+            cycle, [&](size_t a, size_t b) { return cost[a] < cost[b]; }),
+        cycle.end());
     order.push_back(cycle.front());
     for (size_t k = cycle.size() - 1; k >= 1; --k)
       order.push_back(cycle[k]);
@@ -609,15 +624,21 @@ PrimitiveStep swapFootprint(const std::vector<StepAtom> &atoms, int64_t payload,
     step.payloadOut = payload;
     step.volume.assign(params.numAxes(), 0.0);
     std::vector<double> busy(params.numAxes(), 0.0);
-    for (size_t i : exchangeOrder(from)) {
-      PrimitiveStep part = allToAllFootprint({atoms[i]}, payload, params);
+    std::vector<PrimitiveStep> exchanges;
+    std::vector<int64_t> cost;
+    for (const StepAtom &atom : atoms) {
+      exchanges.push_back(allToAllFootprint({atom}, payload, params));
+      cost.push_back(exchanges.back().isolatedDuration());
+    }
+    for (size_t i : exchangeOrder(from, cost)) {
+      const PrimitiveStep &part = exchanges[i];
       step.latency += part.latency;
       step.transferTime += part.transferTime;
       for (size_t a = 0; a < params.numAxes(); ++a) {
         step.volume[a] += part.volume[a];
         busy[a] += part.volume[a] / params.bandwidth[a];
       }
-      step.parts.push_back(std::move(part));
+      step.parts.push_back(part);
     }
     // The parts run one after another, so each axis is busy for the sum of
     // its parts' transfers out of the sum of their transfer times.

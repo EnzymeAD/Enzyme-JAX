@@ -445,10 +445,8 @@ Value buildPermuteStep(OpBuilder &builder, Location loc, Value operand,
                        const PrimitiveStep &step,
                        ArrayRef<PhysicalCommAxisType> meshAxisTypes,
                        const NormalizedCollective &normalized) {
-  assert(step.atoms.size() >= 2 && "a permute step needs at least two atoms");
   if (step.realization == Realization::Exchanges)
     return buildPermuteExchanges(builder, loc, operand, step, meshAxisTypes);
-
   // Which atom's digit each atom in step.atoms takes. A flat StepAtom list
   // alone does not carry this (see permuteSources); the plain 2-atom
   // case is common enough (it's what every whole-axis swap and D16
@@ -456,6 +454,15 @@ Value buildPermuteStep(OpBuilder &builder, Location loc, Value operand,
   std::vector<size_t> source = step.atoms.size() == 2
                                    ? std::vector<size_t>{1, 0}
                                    : permuteSources(normalized, step.atoms);
+  return buildPermuteStep(builder, loc, operand, step, source, meshAxisTypes);
+}
+
+Value buildPermuteStep(OpBuilder &builder, Location loc, Value operand,
+                       const PrimitiveStep &step, ArrayRef<size_t> source,
+                       ArrayRef<PhysicalCommAxisType> meshAxisTypes) {
+  assert(step.atoms.size() >= 2 && "a permute step needs at least two atoms");
+  if (step.realization == Realization::Exchanges)
+    return buildPermuteExchanges(builder, loc, operand, step, meshAxisTypes);
 #ifndef NDEBUG
   for (auto [atom, from] : llvm::zip_equal(step.atoms, source))
     assert(atom.extent == step.atoms[from].extent &&

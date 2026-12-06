@@ -109,6 +109,12 @@ Value buildPermuteStep(OpBuilder &builder, Location loc, Value operand,
                        ArrayRef<PhysicalCommAxisType> meshAxisTypes,
                        const NormalizedCollective &normalized);
 
+// The same, with the wiring given: atom i takes the digit atom source[i]
+// held. Unused for a permute realized as exchanges, whose parts carry it.
+Value buildPermuteStep(OpBuilder &builder, Location loc, Value operand,
+                       const PrimitiveStep &step, ArrayRef<size_t> source,
+                       ArrayRef<PhysicalCommAxisType> meshAxisTypes);
+
 // Device-local slices: no StableHLO collective, just one
 // stablehlo.dynamic_slice for all of `steps`, consecutive local slices of one
 // atom each. Each step divides its own entry of `dimensions` by its atom's

@@ -293,3 +293,158 @@ module @gather_trn2_split_core_listing attributes {mhlo.num_partitions = 64 : i3
     return %r : tensor<2x64xf32>
   }
 }
+
+// -----
+
+// A swap of two whole rings is one cycle, exchanged over rows, columns, rows.
+// CHECK-LABEL: module @permute_swap_rows_and_columns
+// CHECK: func.func @main(%[[X:.*]]: tensor<4x8xf32>)
+// CHECK: %[[FLAT:.*]] = stablehlo.reshape %[[X]] : (tensor<4x8xf32>) -> tensor<32xf32>
+// CHECK: %[[SCRATCH:.*]] = stablehlo.reshape %[[FLAT]] : (tensor<32xf32>) -> tensor<4x8xf32>
+// CHECK: %[[ROWS:.*]] = "stablehlo.all_to_all"(%[[SCRATCH]])
+// CHECK-SAME: handle = 4, type = 1
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 16, 32, 48], [1, 17, 33, 49],
+// CHECK: %[[COLUMNS:.*]] = "stablehlo.all_to_all"(%[[ROWS]])
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 4, 8, 12], [1, 5, 9, 13],
+// CHECK: "stablehlo.all_to_all"(%[[COLUMNS]])
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 16, 32, 48], [1, 17, 33, 49],
+// CHECK-NOT: stablehlo.collective_permute
+// CHECK: return
+module @permute_swap_rows_and_columns attributes {mhlo.num_partitions = 64 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 16>, !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring", "switch"], collective_groups = {}}
+  func.func @main(%x: tensor<4x8xf32>) -> tensor<4x8xf32> {
+    %r = "stablehlo.collective_permute"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 3, type = 1>, source_target_pairs = dense<[[0, 0], [1, 1], [2, 2], [3, 3], [4, 16], [5, 17], [6, 18], [7, 19], [8, 32], [9, 33], [10, 34], [11, 35], [12, 48], [13, 49], [14, 50], [15, 51], [16, 4], [17, 5], [18, 6], [19, 7], [20, 20], [21, 21], [22, 22], [23, 23], [24, 36], [25, 37], [26, 38], [27, 39], [28, 52], [29, 53], [30, 54], [31, 55], [32, 8], [33, 9], [34, 10], [35, 11], [36, 24], [37, 25], [38, 26], [39, 27], [40, 40], [41, 41], [42, 42], [43, 43], [44, 56], [45, 57], [46, 58], [47, 59], [48, 12], [49, 13], [50, 14], [51, 15], [52, 28], [53, 29], [54, 30], [55, 31], [56, 44], [57, 45], [58, 46], [59, 47], [60, 60], [61, 61], [62, 62], [63, 63]]> : tensor<64x2xi64>}> : (tensor<4x8xf32>) -> tensor<4x8xf32>
+    return %r : tensor<4x8xf32>
+  }
+}
+
+// -----
+
+// A core-pair swap with the strided column digit runs the column on slots once.
+// CHECK-LABEL: module @permute_swap_core_and_strided_column
+// CHECK: "stablehlo.all_to_all"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 1], [2, 3],
+// CHECK-SAME: (tensor<2x16xf32>) -> tensor<2x16xf32>
+// CHECK: stablehlo.dynamic_update_slice
+// CHECK: "stablehlo.all_to_all"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 4, 8, 12], [1, 5, 9, 13],
+// CHECK-SAME: (tensor<4x16xf32>) -> tensor<4x16xf32>
+// CHECK: stablehlo.dynamic_slice
+// CHECK: "stablehlo.all_to_all"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 1], [2, 3],
+// CHECK-NOT: stablehlo.all_to_all
+// CHECK-NOT: stablehlo.collective_permute
+// CHECK: return
+module @permute_swap_core_and_strided_column attributes {mhlo.num_partitions = 64 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 16>, !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring", "switch"], collective_groups = {}}
+  func.func @main(%x: tensor<4x8xf32>) -> tensor<4x8xf32> {
+    %r = "stablehlo.collective_permute"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 3, type = 1>, source_target_pairs = dense<[[0, 0], [1, 8], [2, 2], [3, 10], [4, 4], [5, 12], [6, 6], [7, 14], [8, 1], [9, 9], [10, 3], [11, 11], [12, 5], [13, 13], [14, 7], [15, 15], [16, 16], [17, 24], [18, 18], [19, 26], [20, 20], [21, 28], [22, 22], [23, 30], [24, 17], [25, 25], [26, 19], [27, 27], [28, 21], [29, 29], [30, 23], [31, 31], [32, 32], [33, 40], [34, 34], [35, 42], [36, 36], [37, 44], [38, 38], [39, 46], [40, 33], [41, 41], [42, 35], [43, 43], [44, 37], [45, 45], [46, 39], [47, 47], [48, 48], [49, 56], [50, 50], [51, 58], [52, 52], [53, 60], [54, 54], [55, 62], [56, 49], [57, 57], [58, 51], [59, 59], [60, 53], [61, 61], [62, 55], [63, 63]]> : tensor<64x2xi64>}> : (tensor<4x8xf32>) -> tensor<4x8xf32>
+    return %r : tensor<4x8xf32>
+  }
+}
+
+// -----
+
+// A cycle of three digits takes four exchanges, the cheapest (core) at both ends.
+// CHECK-LABEL: module @permute_three_cycle
+// CHECK: "stablehlo.all_to_all"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 1], [2, 3],
+// CHECK: "stablehlo.all_to_all"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 4, 8, 12], [1, 5, 9, 13],
+// CHECK: "stablehlo.all_to_all"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 16], [1, 17],
+// CHECK: "stablehlo.all_to_all"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 1], [2, 3],
+// CHECK-NOT: stablehlo.all_to_all
+// CHECK-NOT: stablehlo.collective_permute
+// CHECK: return
+module @permute_three_cycle attributes {mhlo.num_partitions = 64 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 16>, !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring", "switch"], collective_groups = {}}
+  func.func @main(%x: tensor<4x8xf32>) -> tensor<4x8xf32> {
+    %r = "stablehlo.collective_permute"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 3, type = 1>, source_target_pairs = dense<[[0, 0], [1, 8], [2, 2], [3, 10], [4, 4], [5, 12], [6, 6], [7, 14], [8, 16], [9, 24], [10, 18], [11, 26], [12, 20], [13, 28], [14, 22], [15, 30], [16, 1], [17, 9], [18, 3], [19, 11], [20, 5], [21, 13], [22, 7], [23, 15], [24, 17], [25, 25], [26, 19], [27, 27], [28, 21], [29, 29], [30, 23], [31, 31], [32, 32], [33, 40], [34, 34], [35, 42], [36, 36], [37, 44], [38, 38], [39, 46], [40, 48], [41, 56], [42, 50], [43, 58], [44, 52], [45, 60], [46, 54], [47, 62], [48, 33], [49, 41], [50, 35], [51, 43], [52, 37], [53, 45], [54, 39], [55, 47], [56, 49], [57, 57], [58, 51], [59, 59], [60, 53], [61, 61], [62, 55], [63, 63]]> : tensor<64x2xi64>}> : (tensor<4x8xf32>) -> tensor<4x8xf32>
+    return %r : tensor<4x8xf32>
+  }
+}
+
+// -----
+
+// A linked cycle stays a permute; an unlinked one in the same op becomes exchanges.
+// CHECK-LABEL: module @permute_linked_and_unlinked_cycles
+// CHECK: "stablehlo.all_to_all"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 2], [1, 3],
+// CHECK: "stablehlo.all_to_all"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 16, 32, 48], [1, 17, 33, 49],
+// CHECK: "stablehlo.all_to_all"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 2], [1, 3],
+// CHECK: "stablehlo.collective_permute"
+// CHECK-SAME: tensor<64x2xi64>
+// CHECK-NOT: stablehlo.all_to_all
+// CHECK-NOT: stablehlo.collective_permute
+// CHECK: return
+module @permute_linked_and_unlinked_cycles attributes {mhlo.num_partitions = 64 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 16>, !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring", "switch"], collective_groups = {}}
+  func.func @main(%x: tensor<4x8xf32>) -> tensor<4x8xf32> {
+    %r = "stablehlo.collective_permute"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 3, type = 1>, source_target_pairs = dense<[[0, 0], [1, 4], [2, 32], [3, 36], [4, 1], [5, 5], [6, 33], [7, 37], [8, 8], [9, 12], [10, 40], [11, 44], [12, 9], [13, 13], [14, 41], [15, 45], [16, 16], [17, 20], [18, 48], [19, 52], [20, 17], [21, 21], [22, 49], [23, 53], [24, 24], [25, 28], [26, 56], [27, 60], [28, 25], [29, 29], [30, 57], [31, 61], [32, 2], [33, 6], [34, 34], [35, 38], [36, 3], [37, 7], [38, 35], [39, 39], [40, 10], [41, 14], [42, 42], [43, 46], [44, 11], [45, 15], [46, 43], [47, 47], [48, 18], [49, 22], [50, 50], [51, 54], [52, 19], [53, 23], [54, 51], [55, 55], [56, 26], [57, 30], [58, 58], [59, 62], [60, 27], [61, 31], [62, 59], [63, 63]]> : tensor<64x2xi64>}> : (tensor<4x8xf32>) -> tensor<4x8xf32>
+    return %r : tensor<4x8xf32>
+  }
+}
+
+// -----
+
+// A shift by one around the column ring is linked and stays unchanged.
+// CHECK-LABEL: module @negative_permute_linked_shift
+// CHECK: "stablehlo.collective_permute"
+// CHECK-SAME: handle = 3, type = 1
+// CHECK-NOT: stablehlo.all_to_all
+module @negative_permute_linked_shift attributes {mhlo.num_partitions = 64 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 16>, !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring", "switch"], collective_groups = {}}
+  func.func @main(%x: tensor<4x8xf32>) -> tensor<4x8xf32> {
+    %r = "stablehlo.collective_permute"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 3, type = 1>, source_target_pairs = dense<[[0, 4], [1, 5], [2, 6], [3, 7], [4, 8], [5, 9], [6, 10], [7, 11], [8, 12], [9, 13], [10, 14], [11, 15], [12, 0], [13, 1], [14, 2], [15, 3], [16, 20], [17, 21], [18, 22], [19, 23], [20, 24], [21, 25], [22, 26], [23, 27], [24, 28], [25, 29], [26, 30], [27, 31], [28, 16], [29, 17], [30, 18], [31, 19], [32, 36], [33, 37], [34, 38], [35, 39], [36, 40], [37, 41], [38, 42], [39, 43], [40, 44], [41, 45], [42, 46], [43, 47], [44, 32], [45, 33], [46, 34], [47, 35], [48, 52], [49, 53], [50, 54], [51, 55], [52, 56], [53, 57], [54, 58], [55, 59], [56, 60], [57, 61], [58, 62], [59, 63], [60, 48], [61, 49], [62, 50], [63, 51]]> : tensor<64x2xi64>}> : (tensor<4x8xf32>) -> tensor<4x8xf32>
+    return %r : tensor<4x8xf32>
+  }
+}
+
+// -----
+
+// Pipeline-style sends from each row to the row two away close into no cycles.
+// CHECK-LABEL: module @negative_permute_open_pairs
+// CHECK: "stablehlo.collective_permute"
+// CHECK-NOT: stablehlo.all_to_all
+module @negative_permute_open_pairs attributes {mhlo.num_partitions = 64 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 16>, !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring", "switch"], collective_groups = {}}
+  func.func @main(%x: tensor<4x8xf32>) -> tensor<4x8xf32> {
+    // expected-warning @+1 {{its pairs do not close into cycles}}
+    %r = "stablehlo.collective_permute"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 3, type = 1>, source_target_pairs = dense<[[0, 32], [1, 33], [2, 34], [3, 35], [4, 36], [5, 37], [6, 38], [7, 39], [8, 40], [9, 41], [10, 42], [11, 43], [12, 44], [13, 45], [14, 46], [15, 47], [16, 48], [17, 49], [18, 50], [19, 51], [20, 52], [21, 53], [22, 54], [23, 55], [24, 56], [25, 57], [26, 58], [27, 59], [28, 60], [29, 61], [30, 62], [31, 63]]> : tensor<32x2xi64>}> : (tensor<4x8xf32>) -> tensor<4x8xf32>
+    return %r : tensor<4x8xf32>
+  }
+}
+
+// -----
+
+// A shift by two around the column ring pairs every device but permutes no digits.
+// CHECK-LABEL: module @negative_permute_column_shift_two
+// CHECK: "stablehlo.collective_permute"
+// CHECK-NOT: stablehlo.all_to_all
+module @negative_permute_column_shift_two attributes {mhlo.num_partitions = 64 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 16>, !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring", "switch"], collective_groups = {}}
+  func.func @main(%x: tensor<4x8xf32>) -> tensor<4x8xf32> {
+    // expected-warning @+1 {{its pairs permute no mesh digits}}
+    %r = "stablehlo.collective_permute"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 3, type = 1>, source_target_pairs = dense<[[0, 8], [1, 9], [2, 10], [3, 11], [4, 12], [5, 13], [6, 14], [7, 15], [8, 0], [9, 1], [10, 2], [11, 3], [12, 4], [13, 5], [14, 6], [15, 7], [16, 24], [17, 25], [18, 26], [19, 27], [20, 28], [21, 29], [22, 30], [23, 31], [24, 16], [25, 17], [26, 18], [27, 19], [28, 20], [29, 21], [30, 22], [31, 23], [32, 40], [33, 41], [34, 42], [35, 43], [36, 44], [37, 45], [38, 46], [39, 47], [40, 32], [41, 33], [42, 34], [43, 35], [44, 36], [45, 37], [46, 38], [47, 39], [48, 56], [49, 57], [50, 58], [51, 59], [52, 60], [53, 61], [54, 62], [55, 63], [56, 48], [57, 49], [58, 50], [59, 51], [60, 52], [61, 53], [62, 54], [63, 55]]> : tensor<64x2xi64>}> : (tensor<4x8xf32>) -> tensor<4x8xf32>
+    return %r : tensor<4x8xf32>
+  }
+}
+
+// -----
+
+// A swap with the strided digit of a line has no ring to carry its exchange.
+// CHECK-LABEL: module @negative_permute_line
+// CHECK: "stablehlo.collective_permute"
+// CHECK-NOT: stablehlo.all_to_all
+module @negative_permute_line attributes {mhlo.num_partitions = 16 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["line", "switch"], collective_groups = {}}
+  func.func @main(%x: tensor<4x8xf32>) -> tensor<4x8xf32> {
+    // expected-warning @+1 {{no ring the runtime runs encloses its digit (axis 0, stride 2, extent 2)}}
+    %r = "stablehlo.collective_permute"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 3, type = 1>, source_target_pairs = dense<[[0, 0], [1, 8], [2, 2], [3, 10], [4, 4], [5, 12], [6, 6], [7, 14], [8, 1], [9, 9], [10, 3], [11, 11], [12, 5], [13, 13], [14, 7], [15, 15]]> : tensor<16x2xi64>}> : (tensor<4x8xf32>) -> tensor<4x8xf32>
+    return %r : tensor<4x8xf32>
+  }
+}

@@ -1,11 +1,13 @@
 // RUN: enzymexlamlir-opt --distributed-legalize-collective-groups=summary %s -o /dev/null 2>&1 | FileCheck %s
 
 // With summary, distributed-legalize-collective-groups counts the
-// collectives it rewrote and left, and the collective_permutes, which it
-// leaves to others. The mesh is trn2.48xlarge's (legalize_collective_groups.mlir).
+// collectives it rewrote and left, collective_permutes included, and the
+// number of collective_permutes seen. The mesh is trn2.48xlarge's
+// (legalize_collective_groups.mlir).
 
 // CHECK: warning: distributed-legalize-collective-groups: left all_gather whose group the runtime does not run: a group is no product of mesh digits
-// CHECK: remark: distributed-legalize-collective-groups: rewrote 1, left 1, permutes 1
+// CHECK: warning: distributed-legalize-collective-groups: left collective_permute whose pairs the runtime does not run: its pairs do not send to every device
+// CHECK: remark: distributed-legalize-collective-groups: rewrote 1, left 2, permutes 1
 module @summary attributes {mhlo.num_partitions = 64 : i32, mhlo.num_replicas = 1 : i32} {
   distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 16>, !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring", "switch"], collective_groups = {}}
   func.func @main(%x: tensor<2x8xf32>) -> (tensor<2x32xf32>, tensor<2x32xf32>, tensor<2x8xf32>) {

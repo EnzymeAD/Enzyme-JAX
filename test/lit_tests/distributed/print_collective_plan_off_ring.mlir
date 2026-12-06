@@ -346,13 +346,14 @@ module @negative_permute_swap_within_row_ring {
 
 // -----
 
-// Swapping the strided row digit with the column pair: the exchanges over the
-// strided digit are themselves carried over the row ring on slots.
+// Swapping the strided row digit with the column pair: the exchange over the
+// strided digit is itself carried over the row ring on slots, and the cheaper
+// linked column pair is the digit exchanged twice.
 // CHECK: chain: 1 steps
 // CHECK-NEXT: step 0: permute
 // CHECK-NEXT: realization: exchanges
 // CHECK-NEXT: atoms: axis0.0(x2) axis1.1(x2)
-// CHECK-NEXT: parts: all-to-all enclosing-slots axis0.0(x2); all-to-all axis1.1(x2); all-to-all enclosing-slots axis0.0(x2);
+// CHECK-NEXT: parts: all-to-all axis1.1(x2); all-to-all enclosing-slots axis0.0(x2); all-to-all axis1.1(x2);
 module @permute_swap_strided_row_with_column {
   distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring"], collective_groups = {}}
   func.func @main() { return }
@@ -420,7 +421,8 @@ module @negative_permute_without_linked_permutes {
 
 // -----
 
-// A cycle of three digits takes four exchanges, the first atom's at both ends.
+// A cycle of three digits takes four exchanges, the cheapest atom's at both
+// ends.
 // CHECK: chain: 1 steps
 // CHECK-NEXT: step 0: permute
 // CHECK-NEXT: realization: exchanges

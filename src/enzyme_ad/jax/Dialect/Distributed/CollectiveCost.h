@@ -451,10 +451,10 @@ double permuteSwapChangeFraction(uint64_t e);
 // is realized as exchanges (Realization::Exchanges): with a scratch digit D
 // splitting the payload by the atoms' extent, an all-to-all over atom x with
 // D swaps the digits of x and D, and a cycle i1 <- i2 <- ... <- ik of
-// `sources` is the k + 1 exchanges with i1, ik, ..., i2, i1. Each exchange is
-// a single-axis all-to-all over one atom, itself realized if its group is
-// rejected, and the step costs their sum: their latencies and transfer times
-// added.
+// `sources` is the k + 1 exchanges with i1, ik, ..., i2, i1, its i1 the atom
+// whose exchange costs least. Each exchange is a single-axis all-to-all over
+// one atom, itself realized if its group is rejected, and the step costs
+// their sum: their latencies and transfer times added.
 PrimitiveStep swapFootprint(const std::vector<StepAtom> &atoms, int64_t payload,
                             const MeshCostParams &params,
                             const std::vector<size_t> &sources = {});
@@ -468,6 +468,11 @@ PrimitiveStep swapFootprint(const std::vector<StepAtom> &atoms, int64_t payload,
 bool admitsPermute(const std::vector<StepAtom> &atoms,
                    const std::vector<size_t> &sources,
                    const MeshCostParams &params);
+
+// Whether the runtime runs a permute pair whose devices' coordinates differ by
+// `move`, one entry per physical axis, under the rule of admitsPermute.
+bool admitsPermuteMove(const std::vector<int64_t> &move,
+                       const MeshCostParams &params);
 
 // Device-local slice: zero cost, payload shrinks from `payloadIn` to
 // `payloadOut`.
