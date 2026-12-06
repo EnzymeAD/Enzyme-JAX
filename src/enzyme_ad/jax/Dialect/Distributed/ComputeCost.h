@@ -4,6 +4,7 @@
 #include "MeshCostMetadata.h"
 
 #include "mlir/IR/BuiltinOps.h"
+#include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/StringRef.h"
 
@@ -168,6 +169,32 @@ std::optional<double> staticTensorBytes(Type type);
 // after the other update, can both pass, though their orders form a cycle and
 // XLA would copy one of the buffers.
 bool readersCanRunBefore(ArrayRef<Operation *> readers, Operation *update);
+
+// When a dynamic_update_slice may overwrite its operand rather than copy it,
+// as XLA's copy insertion would decide (R3). The runtime pricing and both
+// memory peaks (the plan search's account and the exported-program scorer)
+// share these.
+//
+// The buffer `update` writes: its operand, walked back through the free ops
+// that pass a buffer on (optimization_barrier and one-operand ops such as
+// reshape). Either an op result or an argument of `update`'s block; null when
+// a free op makes it (a constant or an iota, never charged for writing it) or
+// it is captured from outside the block.
+Value updatedBuffer(stablehlo::DynamicUpdateSliceOp update);
+
+// Whether every other op of `update`'s block reading `buffer` (through the free
+// ops that pass it on) can run before `update` (readersCanRunBefore), and no
+// later update overwrites `buffer` in place by updatesInPlace: of two updates
+// of one buffer, one must copy it, and the later one is taken to write in place
+// when it can. When `buffer` is an argument of the block, its other updates
+// count as plain readers, so the caller decides between them.
+bool otherReadersRunFirst(Value buffer, stablehlo::DynamicUpdateSliceOp update);
+
+// Whether `update` writes in place within its block: an op of the block makes
+// its buffer, and otherReadersRunFirst holds. An argument of the block (a
+// kernel's operand) can't be overwritten without donation, so its first update
+// copies it; updates of that copy are then in place under the same rule.
+bool updatesInPlace(stablehlo::DynamicUpdateSliceOp update);
 
 struct ComputeCostSummary {
   // Sum of the per-op roofline times.

@@ -91,8 +91,6 @@ bool isFree(Operation *op) {
 // operand's buffer.
 bool isAlias(Operation *op) { return isFree(op) && op->getNumOperands() == 1; }
 
-bool updatesInPlace(stablehlo::DynamicUpdateSliceOp update);
-
 // The ops of `update`'s block, other than `update`, that read `buffer`. The
 // search goes through the free ops that pass a buffer on (reshape,
 // bitcast_convert, optimization_barrier, tuple, get_tuple_element), which
@@ -127,37 +125,6 @@ otherReaders(Value buffer, stablehlo::DynamicUpdateSliceOp update) {
     }
   }
   return readers;
-}
-
-// Whether `update` can write its operand's buffer in place, as XLA's copy
-// insertion would decide: an op in the same block materializes the buffer,
-// and every other reader of it can run before the update.
-// - A kernel argument or a value captured from outside the block can't be
-//   overwritten without donation, so its first update copies it. Updates of
-//   that copy are then in place under the same rule.
-// - Free ops pass a buffer on, so the walk back to the producer (through
-//   those with one operand and optimization_barrier) and the search for
-//   readers look through them.
-// - A free op that makes a buffer (constant, iota) is never charged for
-//   writing it, so updating it in place would leave that write unpaid.
-bool updatesInPlace(stablehlo::DynamicUpdateSliceOp update) {
-  Value buffer = update.getOperand();
-  while (true) {
-    Operation *producer = buffer.getDefiningOp();
-    if (!producer || producer->getBlock() != update->getBlock())
-      return false;
-    if (!isFree(producer))
-      break;
-    if (isa<stablehlo::OptimizationBarrierOp>(producer))
-      buffer = producer->getOperand(cast<OpResult>(buffer).getResultNumber());
-    else if (isAlias(producer))
-      buffer = producer->getOperand(0);
-    else
-      return false;
-  }
-  std::optional<SmallVector<Operation *>> readers =
-      otherReaders(buffer, update);
-  return readers && readersCanRunBefore(*readers, update);
 }
 
 double numelOf(Type type) {
@@ -273,6 +240,38 @@ bool readersCanRunBefore(ArrayRef<Operation *> readers, Operation *update) {
   }
   return llvm::none_of(
       readers, [&](Operation *reader) { return dependents.contains(reader); });
+}
+
+Value updatedBuffer(stablehlo::DynamicUpdateSliceOp update) {
+  Value buffer = update.getOperand();
+  while (Operation *producer = buffer.getDefiningOp()) {
+    if (producer->getBlock() != update->getBlock())
+      return {};
+    if (!isFree(producer))
+      return buffer;
+    if (isa<stablehlo::OptimizationBarrierOp>(producer))
+      buffer = producer->getOperand(cast<OpResult>(buffer).getResultNumber());
+    else if (isAlias(producer))
+      buffer = producer->getOperand(0);
+    else
+      return {};
+  }
+  if (cast<BlockArgument>(buffer).getOwner() != update->getBlock())
+    return {};
+  return buffer;
+}
+
+bool otherReadersRunFirst(Value buffer,
+                          stablehlo::DynamicUpdateSliceOp update) {
+  std::optional<SmallVector<Operation *>> readers =
+      otherReaders(buffer, update);
+  return readers && readersCanRunBefore(*readers, update);
+}
+
+bool updatesInPlace(stablehlo::DynamicUpdateSliceOp update) {
+  Value buffer = updatedBuffer(update);
+  return buffer && !isa<BlockArgument>(buffer) &&
+         otherReadersRunFirst(buffer, update);
 }
 
 std::optional<double> staticTensorBytes(Type type) {

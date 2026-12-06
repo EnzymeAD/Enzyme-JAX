@@ -226,7 +226,10 @@ llvm::json::Object heavyJson(const Score &score, double share,
 //  - a stablehlo.optimization_barrier's result is the buffer of the value it
 //    passes through, as XLA gives it: when that value is held by a rule above,
 //    the result adds nothing and that value is held until the last reader of
-//    either, and counts as donated when the result is returned donated.
+//    either, and counts as donated when the result is returned donated. So is
+//    the result of a dynamic_update_slice that writes in place
+//    (updatesInPlace, ComputeCost.h, judged on the whole entry), whose buffer
+//    is the value it updates. An argument's first update copies it.
 // With donation, an argument the program returns updated shares its buffer
 // with that result: the buffer is held at every point, as the argument's and
 // then the result's, and the result adds nothing. Arguments are paired with
@@ -334,7 +337,8 @@ Memory peakMemory(const Score &score, func::FuncOp entry,
     });
   };
   // The values the rules above hold, and per such value, the last point a
-  // barrier result passing it through is read.
+  // result passing its buffer on (a barrier's or an in-place update's) is
+  // read.
   DenseSet<Value> heldValues;
   for (const ExportedRegion &region : cut.regions)
     heldValues.insert(region.outputs.begin(), region.outputs.end());
@@ -342,10 +346,17 @@ Memory peakMemory(const Score &score, func::FuncOp entry,
     heldValues.insert(collective.op->getResults().begin(),
                       collective.op->getResults().end());
   auto passedValue = [](Value value) {
-    while (auto barrier =
-               value.getDefiningOp<stablehlo::OptimizationBarrierOp>())
-      value = barrier->getOperand(cast<OpResult>(value).getResultNumber());
-    return value;
+    while (true) {
+      if (auto barrier =
+              value.getDefiningOp<stablehlo::OptimizationBarrierOp>())
+        value = barrier->getOperand(cast<OpResult>(value).getResultNumber());
+      else if (auto update =
+                   value.getDefiningOp<stablehlo::DynamicUpdateSliceOp>();
+               update && updatesInPlace(update))
+        value = updatedBuffer(update);
+      else
+        return value;
+    }
   };
   auto heldElsewhere = [&](Value value) {
     Value passed = passedValue(value);
@@ -353,8 +364,8 @@ Memory peakMemory(const Score &score, func::FuncOp entry,
            (isa<BlockArgument>(passed) || heldValues.contains(passed));
   };
   DenseMap<Value, unsigned> aliasLastReader;
-  // Values a barrier result passing them through is returned in a donated
-  // argument's buffer.
+  // Values whose buffer is returned, through a result passing it on, in a
+  // donated argument's buffer.
   DenseSet<Value> donatedThroughAlias;
   for (const ExportedRegion &region : cut.regions)
     for (Value output : region.outputs)

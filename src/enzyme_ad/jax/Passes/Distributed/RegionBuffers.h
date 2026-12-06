@@ -12,9 +12,9 @@
 //
 // Each such value is held from just before the op that makes it until just
 // after its last reader, in the region's op order. Nothing is credited for
-// fusion or for reusing a buffer in place, so this over-counts where the
-// target compiler does either; no single tensor is expected to dominate the
-// over-count.
+// fusion, nor for reusing a buffer in place other than by an in-place
+// dynamic_update_slice, so this over-counts where the target compiler fuses or
+// reuses buffers; no single tensor is expected to dominate the over-count.
 //
 // - A buffer is a result of a member op that only members read, directly, in a
 //   nested region, or through stablehlo.optimization_barrier results passing
@@ -22,6 +22,9 @@
 //   caller holds by its own rule.
 // - A stablehlo.optimization_barrier's result is no buffer: it is the buffer
 //   of the value it passes through, whose readers it extends.
+// - So is the result of a stablehlo.dynamic_update_slice that writes in place
+//   (updatesInPlace, ComputeCost.h, judged on the whole block): it is the
+//   buffer of the value it updates.
 // - A stablehlo.constant's result is no buffer: constants are program data,
 //   not computed by the region.
 // - Values made inside a member's nested regions (a reduction's body) are not
