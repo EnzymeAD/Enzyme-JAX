@@ -318,8 +318,8 @@ func.func @srt_swap_held_swapped_digit(%g: tensor<4x2xf32>) -> tensor<4x2xf32> {
 // - the first run slices the device's first and last slabs, stacked for the
 //   permute, and exports the device's block;
 // - the work that reads no received slab (the predicates for the pair's ends,
-//   the reshaped filter, the boundary mask) is a kernel of its own, the only
-//   one that reads the partition id;
+//   the reshaped filter, whether the device holds the first and the last
+//   block) is a kernel of its own, the only one that reads the partition id;
 // - the convolutions' kernel reads the received slabs and the block.
 // CHECK-LABEL: func.func @stencil_held_top_digit
 // CHECK: %[[FILTER:.*]] = distributed.CastGlobalToLocal %{{.*}} -> tensor<3xf32>

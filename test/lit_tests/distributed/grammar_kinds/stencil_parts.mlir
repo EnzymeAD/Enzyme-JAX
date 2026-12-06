@@ -41,15 +41,20 @@ func.func @stencil_local(%arg: !distributed.tensor<f32>) -> !distributed.tensor<
 // The top digit held: each device's tile of 8 is one block. Its halos, 2 per
 // side (radius 1 times 2 steps), come from the other device of the pair in
 // one permute carrying both sides' slabs (4 elements of 4 bytes), are
-// concatenated to 12, and the two valid convolutions consume them, the halo
-// past the tensor's ends zeroed between them.
+// concatenated to 12, and the two valid convolutions consume them. Between
+// them the outer halo element on each side is zeroed in place where it lies
+// past the tensor's ends.
 // CHECK-NOT: part collective
 // CHECK: part communication stablehlo.collective_permute (tensor<2x2x1xf32>) -> (tensor<2x2x1xf32>) permute over (0, 1, 2) share 1.000000e+00, bytes 16 -> 16
 // CHECK-NOT: part collective
 // CHECK: part stablehlo.concatenate (tensor<1x2xf32>, tensor<1x8xf32>, tensor<1x2xf32>) -> (tensor<1x12xf32>)
 // CHECK: part stablehlo.convolution (tensor<1x12x1xf32>, tensor<3x1x1xf32>) -> (tensor<1x10x1xf32>) {{.*}}padding = dense<0>
-// CHECK: part stablehlo.select (tensor<1x10x1xi1>, tensor<1x10x1xf32>, tensor<1x10x1xf32>) -> (tensor<1x10x1xf32>)
-// CHECK-NEXT: part stablehlo.convolution (tensor<1x10x1xf32>, tensor<3x1x1xf32>) -> (tensor<1x8x1xf32>)
+// CHECK: part stablehlo.select (tensor<i1>, tensor<1x1xf32>, tensor<1x1xf32>) -> (tensor<1x1xf32>)
+// CHECK: part stablehlo.dynamic_update_slice (tensor<1x10xf32>, tensor<1x1xf32>, tensor<i64>, tensor<i64>) -> (tensor<1x10xf32>)
+// CHECK: part stablehlo.select (tensor<i1>, tensor<1x1xf32>, tensor<1x1xf32>) -> (tensor<1x1xf32>)
+// CHECK: part stablehlo.dynamic_update_slice (tensor<1x10xf32>, tensor<1x1xf32>, tensor<i64>, tensor<i64>) -> (tensor<1x10xf32>)
+// CHECK-NOT: xi1>
+// CHECK: part stablehlo.convolution (tensor<1x10x1xf32>, tensor<3x1x1xf32>) -> (tensor<1x8x1xf32>)
 !a16 = !distributed.logical_mesh_axis<16>
 !f16 = !axis.axis_factor<!a16, 16, 1>
 !a3 = !distributed.logical_mesh_axis<3>

@@ -53,8 +53,9 @@ func.func @lower_stencil_local(%arg: !distributed.tensor<f32>) -> !distributed.t
 // stacked; the device at the tensor's start or end takes a zero slab on that
 // side instead. Two unpadded convolutions consume the 12 down to 8. Between
 // them, only the outer halo element of the first and the last block can lie
-// past the tensor's ends, so the mask is that element of block 0 and of
-// block 1, from the block number and a run offset.
+// past the tensor's ends. Whether the device holds block 0 and whether it
+// holds block 1 are scalars from its block number, and each end element is
+// sliced, zeroed where its predicate holds and written back.
 // CHECK-LABEL: func.func private @main_per_device(
 // CHECK-SAME: %[[DATA:.*]]: tensor<8xf32>, %[[KERNEL:.*]]: tensor<3xf32>)
 // CHECK: %[[COORDINATE:.*]] = stablehlo.remainder %{{.*}} : tensor<i64>
@@ -78,27 +79,25 @@ func.func @lower_stencil_local(%arg: !distributed.tensor<f32>) -> !distributed.t
 // CHECK: %[[EXTENDED:.*]] = stablehlo.concatenate %{{.*}}, %[[BLOCK]], %{{.*}}, dim = 1 : {{.*}} -> tensor<1x12xf32>
 // CHECK-NEXT: %[[TILE:.*]] = stablehlo.reshape %[[EXTENDED]] : (tensor<1x12xf32>) -> tensor<1x12x1xf32>
 // CHECK-NEXT: %[[FILTER:.*]] = stablehlo.reshape %[[KERNEL]]
+// CHECK: %[[SLICE:.*]] = stablehlo.slice %{{.*}} [0:1] : (tensor<1xi64>)
+// CHECK-NEXT: %[[NUMBER:.*]] = stablehlo.reshape %[[SLICE]] : (tensor<1xi64>) -> tensor<i64>
+// CHECK-NEXT: %[[ZERO:.*]] = stablehlo.constant dense<0> : tensor<i64>
+// CHECK-NEXT: %[[HOLDS_FIRST:.*]] = stablehlo.compare EQ, %[[NUMBER]], %[[ZERO]]
+// CHECK-NEXT: %[[ONE:.*]] = stablehlo.constant dense<1> : tensor<i64>
+// CHECK-NEXT: %[[HOLDS_LAST:.*]] = stablehlo.compare EQ, %[[NUMBER]], %[[ONE]]
 // CHECK-NEXT: %[[FIRST:.*]] = stablehlo.convolution(%[[TILE]], %[[FILTER]]) {{.*}}pad = {{\[\[}}0, 0]]
-// CHECK: %[[NUMBER:.*]] = stablehlo.broadcast_in_dim %{{.*}}, dims = [] : (tensor<i64>) -> tensor<1xi64>
-// CHECK-NEXT: %[[OFFSET:.*]] = stablehlo.iota dim = 0 : tensor<10xi32>
-// CHECK-NEXT: %[[ZERO:.*]] = stablehlo.constant dense<0> : tensor<1xi64>
-// CHECK-NEXT: %[[IS_FIRST:.*]] = stablehlo.compare EQ, %[[NUMBER]], %[[ZERO]]
-// CHECK-NEXT: %[[FIRST_BLOCK:.*]] = stablehlo.broadcast_in_dim %[[IS_FIRST]], dims = [0] : (tensor<1xi1>) -> tensor<1x10xi1>
-// CHECK-NEXT: %[[LEFT_HALO:.*]] = stablehlo.constant dense<1> : tensor<10xi32>
-// CHECK-NEXT: %[[IN_LEFT:.*]] = stablehlo.compare LT, %[[OFFSET]], %[[LEFT_HALO]]
-// CHECK-NEXT: %[[LEFT_STRIP:.*]] = stablehlo.broadcast_in_dim %[[IN_LEFT]], dims = [1]
-// CHECK-NEXT: %[[PAST_START:.*]] = stablehlo.and %[[FIRST_BLOCK]], %[[LEFT_STRIP]]
-// CHECK-NEXT: %[[ONE:.*]] = stablehlo.constant dense<1> : tensor<1xi64>
-// CHECK-NEXT: %[[IS_LAST:.*]] = stablehlo.compare EQ, %[[NUMBER]], %[[ONE]]
-// CHECK-NEXT: %[[LAST_BLOCK:.*]] = stablehlo.broadcast_in_dim %[[IS_LAST]], dims = [0]
-// CHECK-NEXT: %[[RIGHT_EDGE:.*]] = stablehlo.constant dense<9> : tensor<10xi32>
-// CHECK-NEXT: %[[IN_RIGHT:.*]] = stablehlo.compare GE, %[[OFFSET]], %[[RIGHT_EDGE]]
-// CHECK-NEXT: %[[RIGHT_STRIP:.*]] = stablehlo.broadcast_in_dim %[[IN_RIGHT]], dims = [1]
-// CHECK-NEXT: %[[PAST_END:.*]] = stablehlo.and %[[LAST_BLOCK]], %[[RIGHT_STRIP]]
-// CHECK-NEXT: %[[PAST:.*]] = stablehlo.or %[[PAST_START]], %[[PAST_END]]
-// CHECK-NEXT: %[[MASK:.*]] = stablehlo.reshape %[[PAST]]
-// CHECK-NEXT: %[[ZEROS:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<1x10x1xf32>
-// CHECK-NEXT: %[[MASKED:.*]] = stablehlo.select %[[MASK]], %[[ZEROS]], %[[FIRST]]
+// CHECK-NEXT: %[[BLOCKED:.*]] = stablehlo.reshape %[[FIRST]] : (tensor<1x10x1xf32>) -> tensor<1x10xf32>
+// CHECK-NEXT: %[[START_STRIP:.*]] = stablehlo.slice %[[BLOCKED]] [0:1, 0:1]
+// CHECK-NEXT: %[[START_ZEROS:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<1x1xf32>
+// CHECK-NEXT: %[[START_ZEROED:.*]] = stablehlo.select %[[HOLDS_FIRST]], %[[START_ZEROS]], %[[START_STRIP]] : tensor<i1>, tensor<1x1xf32>
+// CHECK: %[[AT_START_ZEROED:.*]] = stablehlo.dynamic_update_slice %[[BLOCKED]], %[[START_ZEROED]]
+// CHECK-NEXT: %[[END_STRIP:.*]] = stablehlo.slice %[[AT_START_ZEROED]] [0:1, 9:10]
+// CHECK-NEXT: %[[END_ZEROS:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<1x1xf32>
+// CHECK-NEXT: %[[END_ZEROED:.*]] = stablehlo.select %[[HOLDS_LAST]], %[[END_ZEROS]], %[[END_STRIP]] : tensor<i1>, tensor<1x1xf32>
+// CHECK-NEXT: %[[BLOCK_OFFSET:.*]] = stablehlo.constant dense<0> : tensor<i64>
+// CHECK-NEXT: %[[END_OFFSET:.*]] = stablehlo.constant dense<9> : tensor<i64>
+// CHECK-NEXT: %[[ZEROED:.*]] = stablehlo.dynamic_update_slice %[[AT_START_ZEROED]], %[[END_ZEROED]], %[[BLOCK_OFFSET]], %[[END_OFFSET]]
+// CHECK-NEXT: %[[MASKED:.*]] = stablehlo.reshape %[[ZEROED]] : (tensor<1x10xf32>) -> tensor<1x10x1xf32>
 // CHECK-NEXT: %[[SECOND:.*]] = stablehlo.convolution(%[[MASKED]], %[[FILTER]]) {{.*}} -> tensor<1x8x1xf32>
 // CHECK-NEXT: %[[RESULT:.*]] = stablehlo.reshape %[[SECOND]] : (tensor<1x8x1xf32>) -> tensor<8xf32>
 // CHECK-NEXT: return %[[RESULT]]
@@ -558,5 +557,85 @@ func.func @lower_stencil_two_axes_reversed(%arg: !distributed.tensor<f32>) -> !d
       outputs = [{dims = [array<i64: 2, 2, 4>], layout = [array<i64: 0, 1>, array<i64: 0, 0>]}]}}
       : (!distributed.tensor<f32>, !distributed.tensor<f32>) -> !distributed.term_output
   %y = distributed.Tensor of %t axes(%f : !f16) : !distributed.tensor<f32>
+  return %y : !distributed.tensor<f32>
+}
+
+// -----
+
+// Two held dimensions with a batch of 3 and two local blocks along dimension
+// 0 (its top digit local, the next held), three steps. The end-block
+// predicates are i1 scalars built once, before the first step: local block 0
+// against block 0 and local block 1 against block 3 for dimension 0, the one
+// local block against blocks 0 and 1 for dimension 1. Between steps each held
+// dimension zeroes two strips of the tile, whole along the batch and the other
+// dimension, in place. No i1 tensor is built apart from the scalar
+// predicates.
+// CHECK-LABEL: func.func private @main_per_device(
+// CHECK: stablehlo.slice %[[NUMBERS_0:.*]] [0:1] : (tensor<2xi64>)
+// CHECK: %[[FIRST_0:.*]] = stablehlo.compare EQ
+// CHECK-NEXT: stablehlo.slice %[[NUMBERS_0]] [1:2]
+// CHECK-NEXT: stablehlo.reshape
+// CHECK-NEXT: stablehlo.constant dense<3> : tensor<i64>
+// CHECK-NEXT: %[[LAST_0:.*]] = stablehlo.compare EQ
+// CHECK: %[[FIRST_1:.*]] = stablehlo.compare EQ
+// CHECK: %[[LAST_1:.*]] = stablehlo.compare EQ
+// CHECK-NOT: xi1>
+// CHECK: %[[STEP_1:.*]] = stablehlo.convolution
+// CHECK-NEXT: %[[TILE_1:.*]] = stablehlo.reshape %[[STEP_1]] : (tensor<6x8x8x1xf32>) -> tensor<3x2x1x8x8xf32>
+// CHECK-NEXT: %[[START_0:.*]] = stablehlo.slice %[[TILE_1]] [0:3, 0:1, 0:1, 0:2, 0:8]
+// CHECK: stablehlo.select %[[FIRST_0]], %{{.*}}, %[[START_0]] : tensor<i1>, tensor<3x1x1x2x8xf32>
+// CHECK: %[[ZEROED_START_0:.*]] = stablehlo.dynamic_update_slice %[[TILE_1]]
+// CHECK-NEXT: %[[END_0:.*]] = stablehlo.slice %[[ZEROED_START_0]] [0:3, 1:2, 0:1, 6:8, 0:8]
+// CHECK: stablehlo.select %[[LAST_0]], %{{.*}}, %[[END_0]] : tensor<i1>, tensor<3x1x1x2x8xf32>
+// CHECK: %[[ZEROED_END_0:.*]] = stablehlo.dynamic_update_slice %[[ZEROED_START_0]]
+// CHECK-NEXT: %[[START_1:.*]] = stablehlo.slice %[[ZEROED_END_0]] [0:3, 0:2, 0:1, 0:8, 0:2]
+// CHECK: stablehlo.select %[[FIRST_1]], %{{.*}}, %[[START_1]] : tensor<i1>, tensor<3x2x1x8x2xf32>
+// CHECK: %[[ZEROED_START_1:.*]] = stablehlo.dynamic_update_slice %[[ZEROED_END_0]]
+// CHECK-NEXT: %[[END_1:.*]] = stablehlo.slice %[[ZEROED_START_1]] [0:3, 0:2, 0:1, 0:8, 6:8]
+// CHECK: stablehlo.select %[[LAST_1]], %{{.*}}, %[[END_1]] : tensor<i1>, tensor<3x2x1x8x2xf32>
+// CHECK-NOT: xi1>
+// CHECK: %[[ZEROED_1:.*]] = stablehlo.dynamic_update_slice %[[ZEROED_START_1]]
+// CHECK-NEXT: %[[INPUT_2:.*]] = stablehlo.reshape %[[ZEROED_1]] : (tensor<3x2x1x8x8xf32>) -> tensor<6x8x8x1xf32>
+// CHECK-NEXT: stablehlo.convolution(%[[INPUT_2]]
+// CHECK: stablehlo.select %[[FIRST_0]], {{.*}} : tensor<i1>, tensor<3x1x1x1x6xf32>
+// CHECK: stablehlo.select %[[LAST_0]], {{.*}} : tensor<i1>, tensor<3x1x1x1x6xf32>
+// CHECK: stablehlo.select %[[FIRST_1]], {{.*}} : tensor<i1>, tensor<3x2x1x6x1xf32>
+// CHECK: stablehlo.select %[[LAST_1]], {{.*}} : tensor<i1>, tensor<3x2x1x6x1xf32>
+// CHECK-NOT: xi1>
+// CHECK: stablehlo.convolution
+// CHECK-NOT: stablehlo.select
+// CHECK: return
+!a16 = !distributed.logical_mesh_axis<16>
+!f16 = !axis.axis_factor<!a16, 16, 1>
+!a8 = !distributed.logical_mesh_axis<8>
+!f8 = !axis.axis_factor<!a8, 8, 1>
+!a3 = !distributed.logical_mesh_axis<3>
+!f3 = !axis.axis_factor<!a3, 3, 1>
+distributed.PhysicalMesh @physical_mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]
+func.func @lower_stencil_zero_strips(%arg: !distributed.tensor<f32>) -> !distributed.tensor<f32> {
+  %a = distributed.LogicalMeshAxes 16 : !a16
+  %f = axis.factor %a : !distributed.logical_mesh_axis<16><16, 1>
+  %p = axis.product(%f : !f16)
+  %b = distributed.LogicalMeshAxes 8 : !a8
+  %g = axis.factor %b : !distributed.logical_mesh_axis<8><8, 1>
+  %q = axis.product(%g : !f8)
+  %n = distributed.LogicalMeshAxes 3 : !a3
+  %fn = axis.factor %n : !distributed.logical_mesh_axis<3><3, 1>
+  %pn = axis.product(%fn : !f3)
+  %k = distributed.LogicalMeshAxes 3 : !a3
+  %fk = axis.factor %k : !distributed.logical_mesh_axis<3><3, 1>
+  %pk = axis.product(%fk : !f3)
+  %l = distributed.LogicalMeshAxes 3 : !a3
+  %gk = axis.factor %l : !distributed.logical_mesh_axis<3><3, 1>
+  %qk = axis.product(%gk : !f3)
+  %x = distributed.Tensor axes(%f : !f16, %g : !f8, %fn : !f3) : !distributed.tensor<f32>
+  %kernel = distributed.Tensor axes(%fk : !f3, %gk : !f3) : !distributed.tensor<f32>
+  %t = distributed.GrammarTerm "stencil"(%x, %kernel) axes(%p : !axis.factor_group<16>, %q : !axis.factor_group<8>, %pn : !axis.factor_group<3>, %pk : !axis.factor_group<3>, %qk : !axis.factor_group<3>) roles <([i, j, k], [l, m])->([i, j, k]) {i=16, j=8, k=3, l=3, m=3}> params {radius = 1, steps = 3} {distributed.term_assignment = {
+      mesh = @physical_mesh, digits = [array<i64: 0, 1, 2>, array<i64: 1, 1, 2>],
+      inputs = [{dims = [array<i64: 2, 2, 4>, array<i64: 2, 4>, array<i64: 3>], layout = [array<i64: 0, 1>, array<i64: 1, 0>]},
+                {dims = [array<i64: 3>, array<i64: 3>], layout = [array<i64>, array<i64>]}],
+      outputs = [{dims = [array<i64: 2, 2, 4>, array<i64: 2, 4>, array<i64: 3>], layout = [array<i64: 0, 1>, array<i64: 1, 0>]}]}}
+      : (!distributed.tensor<f32>, !distributed.tensor<f32>) -> !distributed.term_output
+  %y = distributed.Tensor of %t axes(%f : !f16, %g : !f8, %fn : !f3) : !distributed.tensor<f32>
   return %y : !distributed.tensor<f32>
 }

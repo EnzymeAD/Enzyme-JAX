@@ -229,10 +229,16 @@ public:
         llvm::any_of(dimensions, [](const BlockedDimension &dimension) {
           return dimension.held;
         });
+    // Built once and read by every step's zeroing.
+    SmallVector<EndBlocks> ends(rank);
+    if (hasHeldDimension && steps > 1)
+      for (int64_t dimension = 0; dimension < rank; ++dimension)
+        if (dimensions[dimension].held)
+          ends[dimension] = buildEndBlocks(dimension);
     for (int64_t step = 1; step <= steps; ++step) {
       tile.set(buildStep(tile.get(), filter));
       if (step < steps && hasHeldDimension)
-        tile.set(zeroPastEnds(tile.get(), halo - step * radius));
+        tile.set(zeroPastEnds(tile.get(), halo - step * radius, ends));
     }
 
     return blockedTile.fromBlocked(tile.get());
@@ -313,13 +319,46 @@ private:
         /*precision_config=*/nullptr);
   }
 
+  // Per held dimension, whether this device holds its first block and
+  // whether it holds its last, as i1 scalars.
+  struct EndBlocks {
+    Value holdsFirst, holdsLast;
+  };
+
+  // The end-block predicates of held `dimension`. The first block has every
+  // block digit at 0 and the last every block digit at its last value, so
+  // they can only be local block 0 and the last local block.
+  EndBlocks buildEndBlocks(int64_t dimension) {
+    const BlockedDimension &blocked = dimensions[dimension];
+    Value numbers = blockedTile.getBlockNumbers(dimension);
+    auto scalarType = RankedTensorType::get({}, builder.getI64Type());
+    auto numberOf = [&](int64_t localBlock) -> Value {
+      Value slice = buildUnitSlice(builder, loc, numbers, 0, localBlock);
+      return builder.create<stablehlo::ReshapeOp>(loc, scalarType, slice);
+    };
+    auto isBlock = [&](Value number, int64_t block) -> Value {
+      Value expected = buildSplat(builder, loc, scalarType, block);
+      return builder.create<stablehlo::CompareOp>(
+          loc, number, expected, stablehlo::ComparisonDirection::EQ);
+    };
+    Value firstNumber = numberOf(0);
+    Value holdsFirst = isBlock(firstNumber, 0);
+    Value lastNumber = blocked.localBlocks == 1
+                           ? firstNumber
+                           : numberOf(blocked.localBlocks - 1);
+    Value holdsLast = isBlock(lastNumber, blocked.blocks - 1);
+    return {holdsFirst, holdsLast};
+  }
+
   // `value` [batch x local blocks, runs..., 1], whose held runs still carry
   // `left` halo elements per side, with the elements past the tensor's ends
   // zeroed. Only the outer `left` elements of the first and the last block of
   // a held dimension can lie past its ends: a run is at least as long as the
-  // halo (stencilAdmits). So the mask is built from a predicate per local
-  // block and one per run position, broadcast to the tile.
-  Value zeroPastEnds(Value value, int64_t left) {
+  // halo (stencilAdmits). So per held dimension only those two strips are
+  // zeroed (zeroStrip), each on the devices holding its end block (`ends`, per
+  // dimension). A strip spans every element along the other axes, which covers
+  // the corners past two dimensions' ends.
+  Value zeroPastEnds(Value value, int64_t left, ArrayRef<EndBlocks> ends) {
     auto type = cast<RankedTensorType>(value.getType());
     SmallVector<int64_t> blocked;
     if (batchAxes)
@@ -327,55 +366,53 @@ private:
     for (const BlockedDimension &dimension : dimensions)
       blocked.push_back(dimension.localBlocks);
     llvm::append_range(blocked, type.getShape().drop_front().drop_back());
-    auto maskType = RankedTensorType::get(blocked, builder.getI1Type());
-    auto spread = [&](Value predicate, int64_t axis) -> Value {
-      return builder.create<stablehlo::BroadcastInDimOp>(
-          loc, maskType, predicate, builder.getDenseI64ArrayAttr({axis}));
-    };
-    Value past;
+    LocalTile tile(context, value);
+    tile.reshape(blocked);
     for (auto [index, dimension] : llvm::enumerate(dimensions)) {
       if (!dimension.held)
         continue;
       int64_t blockAxis = batchAxes + index;
       int64_t runAxis = batchAxes + rank + index;
       int64_t length = blocked[runAxis];
-      Value numbers = blockedTile.getBlockNumbers(index);
-      auto numbersType = cast<RankedTensorType>(numbers.getType());
-      auto isBlock = [&](int64_t block) -> Value {
-        Value number = buildSplat(builder, loc, numbersType, block);
-        return builder.create<stablehlo::CompareOp>(
-            loc, numbers, number, stablehlo::ComparisonDirection::EQ);
-      };
-      auto offsetType = RankedTensorType::get({length}, builder.getI32Type());
-      Value offsets = builder.create<stablehlo::IotaOp>(
-          loc, offsetType, builder.getI64IntegerAttr(0));
-      auto offsetsBelow = [&](int64_t bound,
-                              stablehlo::ComparisonDirection direction) {
-        Value splat = buildSplat(builder, loc, offsetType, bound);
-        return builder.create<stablehlo::CompareOp>(loc, offsets, splat,
-                                                    direction);
-      };
-      Value firstBlock = spread(isBlock(0), blockAxis);
-      Value leftStrip = spread(
-          offsetsBelow(left, stablehlo::ComparisonDirection::LT), runAxis);
-      Value pastStart =
-          builder.create<stablehlo::AndOp>(loc, firstBlock, leftStrip);
-      Value lastBlock = spread(isBlock(dimension.blocks - 1), blockAxis);
-      Value rightStrip = spread(
-          offsetsBelow(length - left, stablehlo::ComparisonDirection::GE),
-          runAxis);
-      Value pastEnd =
-          builder.create<stablehlo::AndOp>(loc, lastBlock, rightStrip);
-      Value pastDimension =
-          builder.create<stablehlo::OrOp>(loc, pastStart, pastEnd);
-      past = past ? builder.create<stablehlo::OrOp>(loc, past, pastDimension)
-                  : pastDimension;
+      assert(ends[index].holdsFirst && ends[index].holdsLast &&
+             "end-block predicates are built for every held dimension");
+      tile.set(zeroStrip(tile.get(), blockAxis, 0, runAxis, 0, left,
+                         ends[index].holdsFirst));
+      tile.set(zeroStrip(tile.get(), blockAxis, dimension.localBlocks - 1,
+                         runAxis, length - left, left, ends[index].holdsLast));
     }
-    assert(past && "only a stencil with a held dimension has a halo");
-    Value predicate = builder.create<stablehlo::ReshapeOp>(
-        loc, type.clone(builder.getI1Type()), past);
-    Value zeros = buildSplat(builder, loc, type, 0);
-    return builder.create<stablehlo::SelectOp>(loc, predicate, zeros, value);
+    tile.reshape(type.getShape());
+    return tile.get();
+  }
+
+  // `tile` with the strip of local block `block` along `blockAxis` and
+  // [start, start + width) along `runAxis`, whole along every other axis, set
+  // to zero where `predicate` holds. The strip is sliced, selected against
+  // zeros and written back by a dynamic_update_slice, which updates the tile
+  // in place.
+  Value zeroStrip(Value tile, int64_t blockAxis, int64_t block, int64_t runAxis,
+                  int64_t start, int64_t width, Value predicate) {
+    auto type = cast<RankedTensorType>(tile.getType());
+    int64_t tileRank = type.getRank();
+    SmallVector<int64_t> starts(tileRank, 0), limits(type.getShape());
+    starts[blockAxis] = block;
+    limits[blockAxis] = block + 1;
+    starts[runAxis] = start;
+    limits[runAxis] = start + width;
+    Value strip = builder.create<stablehlo::SliceOp>(
+        loc, tile, builder.getDenseI64ArrayAttr(starts),
+        builder.getDenseI64ArrayAttr(limits),
+        builder.getDenseI64ArrayAttr(SmallVector<int64_t>(tileRank, 1)));
+    Value zeros =
+        buildSplat(builder, loc, cast<RankedTensorType>(strip.getType()), 0);
+    Value zeroed =
+        builder.create<stablehlo::SelectOp>(loc, predicate, zeros, strip);
+    auto indexType = RankedTensorType::get({}, builder.getI64Type());
+    SmallVector<Value> indices;
+    for (int64_t index : starts)
+      indices.push_back(buildSplat(builder, loc, indexType, index));
+    return builder.create<stablehlo::DynamicUpdateSliceOp>(loc, tile, zeroed,
+                                                           indices);
   }
 };
 
