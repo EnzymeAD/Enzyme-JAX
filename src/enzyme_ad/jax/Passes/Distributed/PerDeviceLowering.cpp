@@ -729,7 +729,9 @@ bool readBodyOp(Operation *op, KernelPlan &plan, DeclarationCache &cache) {
 
 } // namespace
 
-bool isKernelTerm(Operation *op) { return isa<TermOp>(op); }
+bool isKernelTerm(Operation *op) {
+  return isa<TermOp>(op) || hasTerminalFactors(op);
+}
 
 bool isTermKernel(DistributedKernelOp kernel) {
   unsigned terms = 0;
@@ -752,7 +754,9 @@ Operation *getKernelTerm(DistributedKernelOp kernel) {
 
 const GrammarKindEntry *getKernelTermEntry(Operation *term) {
   assert(isKernelTerm(term) && "only a kernel term has a term's base case");
-  return getRegisteredBaseCase(term);
+  if (isa<TermOp>(term))
+    return getRegisteredBaseCase(term);
+  return getGrammarRegistry(term->getContext()).lookupLoweringOnlyEntry(term);
 }
 
 std::string getKindName(Operation *op) {

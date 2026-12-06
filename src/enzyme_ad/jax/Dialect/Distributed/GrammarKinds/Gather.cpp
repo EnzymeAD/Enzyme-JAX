@@ -1,5 +1,6 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GatherScatter.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 
 #include "stablehlo/dialect/StablehloOps.h"
 
@@ -21,9 +22,8 @@ SlicePairs getGatherPairs(stablehlo::GatherOp gather) {
 // - a start indices batch dimension the same way on the indices and the
 //   result, and on the operand for an explicit batch;
 // - a collapsed dimension of the operand that the start indices index (N),
-//   on mesh digits that hold nothing of the indices or the result, which the
-//   op then reduces over, when addition has an identity on the element type
-//   (hasReductionIdentity).
+//   when addition has an identity on the element type (hasReductionIdentity),
+//   on any mesh digit: gatherLower communicates over it.
 // Sliced offset dimensions, collapsed dimensions the indices don't index and
 // the index vector dimension stay unheld.
 bool gatherAdmits(Operation *op, const TermAssignment &assignment) {
@@ -71,21 +71,22 @@ bool gatherAdmits(Operation *op, const TermAssignment &assignment) {
         !hasReductionIdentity(gather->getResultTypes(),
                               stablehlo::ReduceOpKind::Add))
       return false;
-    for (auto [meshDigit, place] : llvm::enumerate(operand.layout))
-      if (place && place->dimension == collapsed &&
-          (indices.layout[meshDigit] || result.layout[meshDigit]))
-        return false;
   }
   return true;
 }
 
-// The same gather on the device's tiles, with the local slice sizes. For each
-// held collapsed dimension N, the start index along N is clamped as the
-// global gather clamps it and then split into the device's position
-// (splitStartIndices); the gather reads the owning device's local row, and
-// every device that doesn't own it selects the additive identity instead,
-// leaving a result partial over N's mesh digits. A select rather than a
-// multiply keeps a NaN or an infinity on another device's row out of the sum.
+// The same gather on the device's tiles, with the local slice sizes, and the
+// collectives that the mesh digits holding an indexed collapsed dimension N of
+// the operand need:
+// - a digit the indices hold too (an index batch dimension E, which the
+//   result holds there as well): the table is all-gathered over it first, so
+//   each device reads every row its own indices name;
+// - any other digit: the start index along N is clamped as the global gather
+//   clamps it and then split into the device's position (splitStartIndices).
+//   The gather reads the owning device's local row, every device that doesn't
+//   own it selects the additive identity instead, and an all-reduce over
+//   these digits sums the result. A select rather than a multiply keeps a NaN
+//   or an infinity on another device's row out of the sum.
 FailureOr<SmallVector<Value>> gatherLower(LoweringContext &context,
                                           Operation *op,
                                           const TermAssignment &assignment,
@@ -94,13 +95,37 @@ FailureOr<SmallVector<Value>> gatherLower(LoweringContext &context,
   Location loc = context.loc;
   auto gather = cast<stablehlo::GatherOp>(op);
   stablehlo::GatherDimensionNumbersAttr numbers = gather.getDimensionNumbers();
-  const TensorAssignment &operand = assignment.inputs[0];
+  const TensorAssignment &indices = assignment.inputs[1];
+  const TensorAssignment &result = assignment.outputs[0];
+  Type elementType = gather.getType().getElementType();
   Value localOperand = localInputs[0];
   Value localIndices = localInputs[1];
   ArrayRef<int64_t> operandShape = gather.getOperand().getType().getShape();
+  RankedTensorType resultType = getLocalType(result, elementType);
+
+  // The operand as the gather reads it, with the digits of N that the indices
+  // share gathered, and the digits of N the result is summed over.
+  TensorAssignment operand = assignment.inputs[0];
+  SmallVector<size_t> reducedDigits;
+  for (auto [meshDigit, place] : llvm::enumerate(assignment.inputs[0].layout)) {
+    if (!place ||
+        !llvm::is_contained(numbers.getCollapsedSliceDims(), place->dimension))
+      continue;
+    if (indices.layout[meshDigit])
+      operand.layout[meshDigit] = std::nullopt;
+    else
+      reducedDigits.push_back(meshDigit);
+  }
+  if (!sameTensorAssignment(operand, assignment.inputs[0])) {
+    operand.localOrder = getNaturalLocalOrder(operand.dims, operand.layout);
+    FailureOr<Value> gathered = buildRelayoutCollective(
+        builder, loc, context.mesh, assignment.mesh, assignment.inputs[0],
+        operand, localOperand, getLocalType(operand, elementType));
+    if (failed(gathered))
+      return failure();
+    localOperand = *gathered;
+  }
   auto localOperandType = cast<RankedTensorType>(localOperand.getType());
-  RankedTensorType resultType =
-      getLocalType(assignment.outputs[0], gather.getType().getElementType());
 
   // A whole dimension's slice is the device's whole tile of it.
   SmallVector<int64_t> sliceSizes;
@@ -154,6 +179,16 @@ FailureOr<SmallVector<Value>> gatherLower(LoweringContext &context,
         loc, getReductionIdentity(resultType, stablehlo::ReduceOpKind::Add));
     local = builder.create<stablehlo::SelectOp>(loc, owned, local, identity);
   }
+  if (!reducedDigits.empty()) {
+    std::shared_ptr<Region> sum =
+        buildReductionBody(stablehlo::ReduceOpKind::Add, elementType);
+    FailureOr<Value> reduced = buildRelayoutCollective(
+        builder, loc, context.mesh, assignment.mesh, result, result, local,
+        resultType, RelayoutReduction(reducedDigits, *sum));
+    if (failed(reduced))
+      return failure();
+    local = *reduced;
+  }
   return SmallVector<Value>{local};
 }
 
@@ -163,17 +198,28 @@ void registerGatherKind(GrammarRegistry &registry) {
   GrammarKindEntry entry;
   entry.admits = gatherAdmits;
   entry.lower = gatherLower;
-  // A gather that reduces over no mesh digit is the same local gather on every
-  // device, which Shardy lowers on any mesh. One that does selects this entry
-  // by reducing (selectsLoweringOnlyBaseCase).
+  // A gather that holds no indexed collapsed dimension on the mesh is the
+  // same local gather on every device, which Shardy lowers on any mesh. One
+  // that does reduces over it (selectsLoweringOnlyBaseCase).
   entry.needsBaseCase = [](Operation *, ArrayRef<int64_t>) { return false; };
-  entry.createsPartials = true;
+  // The indexed collapsed dimensions, which Shardy's rule makes reductions.
+  entry.terminalFactors = [](Operation *op, sdy::OpShardingRuleAttr rule) {
+    stablehlo::GatherDimensionNumbersAttr numbers =
+        cast<stablehlo::GatherOp>(op).getDimensionNumbers();
+    SmallVector<int64_t> factors;
+    for (int64_t dimension : numbers.getCollapsedSliceDims())
+      if (llvm::is_contained(numbers.getStartIndexMap(), dimension))
+        llvm::append_range(factors, rule.getOperandMapping(0)
+                                        .getDimMappings()[dimension]
+                                        .getFactorIndices());
+    return factors;
+  };
   entry.admitsRejection =
       "this gather holds a dimension its base case can't gather on one "
       "device's tile: a sliced offset dimension, a collapsed dimension the "
-      "indices don't index, that shares its mesh digits with the indices or "
-      "the result or whose element type has no zero, the index vector "
-      "dimension, or a dimension held differently on the tensors it spans";
+      "indices don't index or whose element type has no zero, the index "
+      "vector dimension, or a dimension held differently on the tensors it "
+      "spans";
   registry.registerLoweringOnlyEntry(llvm::IsaPred<stablehlo::GatherOp>,
                                      std::move(entry));
 }

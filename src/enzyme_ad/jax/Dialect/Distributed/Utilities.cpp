@@ -262,6 +262,26 @@ replicateFactors(::mlir::sdy::OpShardingRuleAttr rule,
       rule.isCustom());
 }
 
+// `rule` with the reduction factors `factors` made pass-through, so that no
+// edge combines partial results over them.
+static ::mlir::sdy::OpShardingRuleAttr
+passThroughFactors(::mlir::sdy::OpShardingRuleAttr rule,
+                   ::llvm::ArrayRef<int64_t> factors) {
+  assert(llvm::all_of(
+             factors,
+             [&](int64_t factor) { return rule.isReductionFactor(factor); }) &&
+         "only reduction factors are made pass-through");
+  llvm::SmallVector<int64_t> reduction;
+  for (int64_t factor : rule.getReductionFactors())
+    if (!llvm::is_contained(factors, factor))
+      reduction.push_back(factor);
+  return ::mlir::sdy::OpShardingRuleAttr::get(
+      rule.getContext(), rule.getFactorSizes(), rule.getOperandMappings(),
+      rule.getResultMappings(), reduction, rule.getNeedReplicationFactors(),
+      rule.getPermutationFactors(), rule.getBlockedPropagationFactors(),
+      rule.isCustom());
+}
+
 // The dimensions along which `op` moves elements to other positions while
 // keeping the dimension's size, or picks elements by their position in the
 // whole tensor:
@@ -619,7 +639,19 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
     } else if (auto scatter = dyn_cast<::mlir::stablehlo::ScatterOp>(op)) {
       reductionKind = classifyScatterAndRestrictRule(scatter, shardingRule);
     }
-    return {shardingRule, reductionKind, std::move(reductionBody)};
+    // The base case reduces over its terminal factors itself. Only those the
+    // restrictions above left reductions stay shardable.
+    ::llvm::SmallVector<int64_t> terminal;
+    if (entry && entry->terminalFactors)
+      for (int64_t factor : entry->terminalFactors(op, shardingRule))
+        if (shardingRule.isReductionFactor(factor))
+          terminal.push_back(factor);
+    if (!terminal.empty())
+      shardingRule = passThroughFactors(shardingRule, terminal);
+    OpShardingRuleAndReductionKind result(shardingRule, reductionKind,
+                                          std::move(reductionBody));
+    result.terminalFactors = std::move(terminal);
+    return result;
   }
 
   // Rule registry missing some cases for us, so we construct our own
@@ -703,6 +735,21 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
     return {};
   }
   return {synthesizedRule, reductionKind, std::move(reductionBody)};
+}
+
+std::shared_ptr<::mlir::Region>
+buildReductionBody(::mlir::stablehlo::ReduceOpKind kind,
+                   ::mlir::Type elementType) {
+  std::shared_ptr<::mlir::Region> body;
+  buildSyntheticReductionBody(kind, elementType, body);
+  return body;
+}
+
+bool hasTerminalFactors(::mlir::Operation *op) {
+  const GrammarKindEntry *entry =
+      getGrammarRegistry(op->getContext()).lookupLoweringOnlyEntry(op);
+  return entry && entry->terminalFactors &&
+         !getOrSynthesizeOpShardingRule(op).terminalFactors.empty();
 }
 
 ::mlir::Region *OpShardingRuleAndReductionKind::getReductionBody(

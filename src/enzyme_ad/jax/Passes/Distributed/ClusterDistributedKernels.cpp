@@ -49,12 +49,13 @@ enum class KernelOrder {
 };
 
 // Whether `op` is a term whose base case communicates, i.e. has a
-// CustomTerminal axis. Its kind's lowering entry emits the collectives itself,
-// which the per-device lowering only does for a term kernel (isTermKernel), so
-// the term must be clustered without neighbours.
+// CustomTerminal axis, or a program op whose base case communicates over its
+// terminal factors (hasTerminalFactors). The base case emits the collectives
+// itself, which the per-device lowering only does for a term kernel
+// (isTermKernel), so the op must be clustered without neighbours.
 static bool isCommunicatingTerm(Operation *op) {
   if (!isa<TermOp>(op))
-    return false;
+    return hasTerminalFactors(op);
   std::optional<GrammarDescription> description = recognizeRegistered(op);
   assert(description && "a term's verifier checks that its kind is registered");
   return llvm::any_of(
@@ -387,22 +388,29 @@ struct ClusterDistributedKernelsPass
         DenseI64ArrayAttr::get(ctx, llvm::ArrayRef<int64_t>{}));
   }
 
-  // The pairs of a single-member kernel's slots that may not share a physical
-  // mesh factor, as the distributed.slot_conflicts attribute. The member is a
-  // derivation unit's operator or an optimization barrier. A slot is an entry
-  // of the kernel's partitioning axes, indexed by `slotOfFactor`. Two slots
-  // conflict when
-  // - they are on one tensor of the kernel (its boundary or its member's
-  //   operands and results, device-local slots included), since a tensor's
-  //   axes sit on distinct mesh factors; or
-  // - the member is a derivation unit's operator and its chosen string
-  //   overlaps their classes. Only the string says which classes of different
-  //   tensors conflict, so no all-pairs default applies to a unit.
-  // Only the tensor rule relates a barrier's slots, since a barrier passes
-  // each operand to its result unchanged. A unit's peeled axis has no class,
-  // so it conflicts only through the tensor rule too.
+  // The pairs of a kernel's slots that may not share a physical mesh factor,
+  // as the distributed.slot_conflicts attribute, for the kernel of a
+  // derivation unit's operator, an optimization barrier, or a program op whose
+  // base case communicates over its terminal factors together with its glue.
+  // A slot is an entry of the kernel's partitioning axes, indexed by
+  // `slotOfFactor`. Two slots conflict when
+  // - they are on one tensor of `tensorShardings` (the kernel's boundary and
+  //   its members' operands and results, device-local slots included), since
+  //   a tensor's axes sit on distinct mesh factors; or
+  // - `unit` is a derivation unit's operator and its chosen string overlaps
+  //   their classes. Only the string says which classes of different tensors
+  //   conflict, so no all-pairs default applies to a unit.
+  // Only the tensor rule relates the slots of the other two:
+  // - a barrier passes each operand to its result unchanged;
+  // - the base case of a communicating program op (a gather's or scatter's)
+  //   lowers any assignment whose tensors hold distinct mesh digits, emitting
+  //   whatever collectives it needs, so two axes that no tensor carries
+  //   together, such as a gather's table rows and its edges, may share a
+  //   digit.
+  // A unit's peeled axis has no class, so it conflicts only through the tensor
+  // rule too.
   ArrayAttr
-  buildSlotConflicts(Operation *member,
+  buildSlotConflicts(Operation *unit,
                      llvm::ArrayRef<IndexedTensorShardingAttr> tensorShardings,
                      const llvm::DenseMap<Value, int64_t> &slotOfFactor) {
     SmallVector<std::pair<int64_t, int64_t>> conflicts;
@@ -420,9 +428,9 @@ struct ClusterDistributedKernelsPass
           addConflict(first, second);
     }
 
-    if (!isa<stablehlo::OptimizationBarrierOp>(member)) {
+    if (unit) {
       std::optional<ShardyLogicalAxisAnalysis::ChosenStringClasses> classes =
-          axisAnalysis.getChosenStringClasses(member);
+          axisAnalysis.getChosenStringClasses(unit);
       assert(classes && "a derivation unit's member has a chosen string");
       auto slotsOfClass = [&](unsigned stringClass) {
         SmallVector<int64_t> slots;
@@ -475,10 +483,11 @@ struct ClusterDistributedKernelsPass
     //     kDerivationUnitAttrName;
     //   - a stablehlo.optimization_barrier, which becomes a singleton kernel
     //     whose slots conflict only per tensor (see buildSlotConflicts);
-    //   - otherwise, a term whose base case communicates
+    //   - otherwise, a term or program op whose base case communicates
     //     (isCommunicatingTerm), which shares its bucket only with its
     //     adjacent glue (claimTermGlue) and is left unmarked so that it is
-    //     lowered as a term kernel.
+    //     lowered as a term kernel. A program op's kernel lists slot
+    //     conflicts per tensor only (see buildSlotConflicts).
     // - An op that may leave partial results (createsPartialResults) is
     //   bucketed apart from other ops with the same basis.
     // - Each bucket is processed in block order. A color starts from the first
@@ -1116,16 +1125,23 @@ struct ClusterDistributedKernelsPass
 
       if (isUnit)
         kernel->setAttr(kDerivationUnitAttrName, UnitAttr::get(ctx));
-      if (isUnit || isBarrier) {
-        Operation *member = orderedMembers.front();
+      bool isCommunicatingProgramOp =
+          llvm::any_of(orderedMembers, [](Operation *member) {
+            return !isa<TermOp>(member) && isCommunicatingTerm(member);
+          });
+      if (isUnit || isBarrier || isCommunicatingProgramOp) {
         SmallVector<IndexedTensorShardingAttr> tensorShardings;
         llvm::append_range(tensorShardings, inputShardings);
         llvm::append_range(tensorShardings, outputShardings);
-        llvm::append_range(tensorShardings, memberShardings.at(member).first);
-        llvm::append_range(tensorShardings, memberShardings.at(member).second);
-        kernel->setAttr(kSlotConflictsAttrName,
-                        buildSlotConflicts(member, tensorShardings,
-                                           factorToPartitioningAxisIdx));
+        for (Operation *member : orderedMembers) {
+          llvm::append_range(tensorShardings, memberShardings.at(member).first);
+          llvm::append_range(tensorShardings,
+                             memberShardings.at(member).second);
+        }
+        kernel->setAttr(
+            kSlotConflictsAttrName,
+            buildSlotConflicts(isUnit ? orderedMembers.front() : nullptr,
+                               tensorShardings, factorToPartitioningAxisIdx));
       }
 
       Region &kernelBody = kernel->getRegion(0);

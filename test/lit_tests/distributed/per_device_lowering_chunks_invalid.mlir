@@ -853,3 +853,35 @@ module @negative_slice_reduces_over_chunk {
   } {distributed.chunk = {run = 0, dimension = 0, digit = 1, extents = array<i64: 2>, stage = 0, position = 0}}
   %y = distributed.CastLocalToGlobal %r#0 axes (%rows : !axis.factor_group<4>, %none : !axis.factor_group<1>) : tensor<2x4xf32> -> tensor<8x4xf32>
 }
+
+// -----
+
+// A gather that holds its rows is its kernel's term, which communicates over
+// them, so its kernel isn't chunked, not even along its edges.
+module @negative_gather_term_kernel_chunked {
+  func.func @main() {
+    return
+  }
+  distributed.PhysicalMesh @mesh0 device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+  %p = distributed.GetPhysicalMeshAxes @mesh0 : !distributed.physical_comm_axis<2, 1>
+  %fp = axis.factor %p : !distributed.physical_comm_axis<2, 1> <2, 1>
+  %held = axis.product (%fp : !axis.axis_factor<!distributed.physical_comm_axis<2, 1>, 2, 1>)
+  %l2 = distributed.DeviceLocalAxis 2 : <2>
+  %f2 = axis.factor %l2 : !distributed.device_local_axis<2><2, 1>
+  %local = axis.product (%f2 : !axis.axis_factor<!distributed.device_local_axis<2>, 2, 1>)
+  %none = axis.product ()
+  %g_table = stablehlo.constant dense<1.0> : tensor<8x4xf32>
+  %table = distributed.CastGlobalToLocal %g_table axes (%held : !axis.factor_group<2>, %none : !axis.factor_group<1>) : tensor<8x4xf32> -> tensor<4x4xf32>
+  %g_ids = stablehlo.constant dense<3> : tensor<8x1xi32>
+  %ids = distributed.CastGlobalToLocal %g_ids axes (%local : !axis.factor_group<2>, %none : !axis.factor_group<1>) : tensor<8x1xi32> -> tensor<4x1xi32>
+  // expected-error @+1 {{the kernel isn't an independent chunk along the digit: the kernel's term is a program op whose base case may communicate, which isn't chunked}}
+  %r = distributed.DistributedKernel (%table : tensor<4x4xf32>, %ids : tensor<4x1xi32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>, <dim_partitioning_axes = [[1], []] : unreduced_axes = []>]>
+    -> (tensor<4x4xf32>) #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], []] : unreduced_axes = []>]>
+    axes (%held : !axis.factor_group<2>, %local : !axis.factor_group<2>) {
+  ^bb0(%arg0: tensor<8x4xf32>, %arg1: tensor<8x1xi32>):
+    %g = "stablehlo.gather"(%arg0, %arg1) <{dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, 4>}> {distributed.argument_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[0], []] : unreduced_axes = []>, <dim_partitioning_axes = [[1], []] : unreduced_axes = []>]>, distributed.output_shardings = #distributed.indexed_tensor_sharding_per_value<[<dim_partitioning_axes = [[1], []] : unreduced_axes = []>]>} : (tensor<8x4xf32>, tensor<8x1xi32>) -> tensor<8x4xf32>
+    distributed.DistributedYield (%g : tensor<8x4xf32>)
+  } {distributed.chunk = {run = 0, dimension = 0, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}}
+  %y = distributed.CastLocalToGlobal %r axes (%local : !axis.factor_group<2>, %none : !axis.factor_group<1>) : tensor<4x4xf32> -> tensor<8x4xf32>
+}
+

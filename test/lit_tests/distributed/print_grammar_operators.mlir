@@ -540,9 +540,9 @@ func.func @scatter_max_f8E8M0FNU(%table: tensor<8x4xf8E8M0FNU>, %ids: tensor<6x1
 
 // -----
 
-// A gather's indexed table axis (k, the rows) reduces with add, since the
-// gather's base case lowers it with an owner mask.
-// CHECK: remark: grammar sdy.stablehlo.gather axes #distributed.operator_axes<([k, j], [i, l])->([i, j]) {i=6, j=4, k=8, l=1}> signature [parallel, parallel, reduce(add), local]
+// A gather's indexed table axis (k, the rows) is custom-terminal: the
+// gather's base case communicates over it itself.
+// CHECK: remark: grammar sdy.stablehlo.gather axes #distributed.operator_axes<([k, j], [i, l])->([i, j]) {i=6, j=4, k=8, l=1}> signature [parallel, parallel, custom-terminal, local]
 func.func @gather_rows(%table: tensor<8x4xf32>, %ids: tensor<6x1xi32>) -> tensor<6x4xf32> {
   %0 = "stablehlo.gather"(%table, %ids) <{dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1, 4>}> : (tensor<8x4xf32>, tensor<6x1xi32>) -> tensor<6x4xf32>
   return %0 : tensor<6x4xf32>

@@ -21,9 +21,12 @@ StringAttr getShardyKind(Operation *op) {
 
 // Shardy factor types map onto the base case: reductions combine partial
 // results, need-replication and permutation factors can't be sharded, and
-// pass-through factors are carried through.
+// pass-through factors are carried through, except terminal factors, which the
+// op's base case communicates over itself.
 AxisSignature shardyFactorSignature(const OpShardingRuleAndReductionKind &rule,
                                     int64_t factor) {
+  if (llvm::is_contained(rule.terminalFactors, factor))
+    return AxisSignature::customTerminal();
   switch (rule.rule.getFactorType(factor)) {
   case sdy::FactorType::kPassThrough:
     return AxisSignature::parallel();

@@ -689,6 +689,17 @@ struct GrammarKindEntry {
   std::function<SmallVector<int64_t>(Operation *op,
                                      sdy::OpShardingRuleAttr rule)>
       wholeFactors;
+  // For a lowering-only entry: the reduction factors of `rule`, `op`'s Shardy
+  // rule, that `lower` reduces over itself, emitting whatever collectives the
+  // assignment needs (terminal factors), such as a gather's indexed collapsed
+  // dimension. getOrSynthesizeOpShardingRule makes them pass-through, so no
+  // edge reduces the op's result over them, and recognize() describes them as
+  // CustomTerminal, so no chunk runs along them. An op with a terminal factor
+  // is clustered alone with its glue and lowered as a term kernel
+  // (isKernelTerm), cut at its collectives. Null when there are none.
+  std::function<SmallVector<int64_t>(Operation *op,
+                                     sdy::OpShardingRuleAttr rule)>
+      terminalFactors;
   // For a lowering-only entry: builds `op`'s sharding rule in place of the one
   // Shardy's registry gives it (getOrSynthesizeOpShardingRule lists the order
   // of sources). If the function itself is null, Shardy's rule is used. If it

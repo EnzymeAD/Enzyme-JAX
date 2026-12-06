@@ -38,7 +38,9 @@ DistributedKernelOp buildLocalKernel(OpBuilder &builder, Location loc,
 const GrammarKindEntry *getRegisteredBaseCase(Operation *op);
 
 // Whether `op` is the term of a term kernel when it is the kernel's one op
-// besides glue: a distributed.Term.
+// besides glue: a distributed.Term, or a program op whose lowering-only base
+// case has terminal factors (hasTerminalFactors), over which it may
+// communicate.
 bool isKernelTerm(Operation *op);
 
 // Whether `kernel` is a term kernel: its body is one term (isKernelTerm) and

@@ -100,9 +100,10 @@ void registerDynamicSliceKind(GrammarRegistry &registry);
 void registerSliceKind(GrammarRegistry &registry);
 
 // Registers the per-device base case of `stablehlo.gather` (Gather.cpp), which
-// lowers a gather that reduces over the mesh digits holding a collapsed
-// dimension: it reads each index's owning device from the layout, where
-// Shardy's lowering assumes a contiguous one on a mesh numbered row-major.
+// lowers a gather that holds an indexed collapsed dimension on the mesh, its
+// terminal factor: it all-gathers the table over the digits the indices share
+// and masks and all-reduces over the others, reading each index's owning
+// device from the layout.
 void registerGatherKind(GrammarRegistry &registry);
 
 // Registers the per-device base case of `stablehlo.scatter` (Scatter.cpp),

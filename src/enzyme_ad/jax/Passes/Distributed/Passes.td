@@ -339,6 +339,13 @@ def ClusterDistributedKernelsPass
     relates only the slots of one tensor, and axes of different operands may
     share a mesh factor.
 
+    So is a program op whose base case communicates over its terminal factors
+    (a gather's indexed table dimension, a scatter's index batch dimension),
+    together with the reshapes and transposes around it, as a communicating
+    term is: its kernel is lowered as a term kernel. Its slot conflicts too
+    relate only the slots of one tensor, so a gather's table rows and its
+    edges may share a mesh factor, its base case gathering the table there.
+
     `kernel-order` chooses the order of the kernels in each function body.
     Under `waves` each kernel is created at the end of its call segment and
     MLIR's topological sort orders each segment, the calls staying in place.
