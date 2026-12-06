@@ -4,14 +4,15 @@
 // single-digit collectives the runtime does run. See the pass's description
 // in Passes.td.
 //
-// A collective over a product group of digits D_1 .. D_m, major first (the
-// order an ascending device-id listing enumerates them), is the same as one
+// A collective over a product group of digits D_1 .. D_m, most significant
+// first in the order its groups list their members, is the same as one
 // collective per digit:
 //   - all_reduce: one all_reduce per digit, in any order;
-//   - all_gather: one all_gather per digit on the gathered dimension, minor
-//     digit first, so the dimension ends up indexed [D_1, ..., D_m, shard];
+//   - all_gather: one all_gather per digit on the gathered dimension, least
+//     significant digit first, so the dimension ends up indexed
+//     [D_1, ..., D_m, shard];
 //   - reduce_scatter: one reduce_scatter per digit on the scattered
-//     dimension, major digit first, the reverse;
+//     dimension, most significant digit first, the reverse;
 //   - all_to_all: the split dimension expanded to [D_1, ..., D_m, rest] and
 //     one unit dimension per digit inserted before the concat dimension; the
 //     all_to_all over D_i splits its block dimension and concatenates into
@@ -60,22 +61,54 @@ StepAtom stepAtomOf(const MeshDigit &digit) {
           static_cast<uint64_t>(digit.stride)};
 }
 
-// The digits every group of `decoded` is the product of, major first, or the
-// reason there are none. A group's devices must be listed in ascending
-// device-id order, the order a product of digits enumerates them major first,
-// since the chain orders members that way.
-//
-// Empty when nothing moves (every group a single device).
+// The order in which `group` lists the members of the product of its digits,
+// most significant first, or none when its listing is no such order: member
+// i is the first member plus i's mixed-radix digits, in that order, times the
+// digits' device-id strides.
+std::optional<SmallVector<MeshDigit>>
+listingOrder(const DecodedGroup &group, ArrayRef<PhysicalCommAxisType> axes) {
+  auto idStride = [&](const MeshDigit &digit) {
+    return digit.stride * axes[digit.axis].getIdStride();
+  };
+  // Found least significant first: the member after the first `period` ones
+  // lies one step of the next digit away from the first member.
+  SmallVector<MeshDigit> remaining(group.digits), order;
+  size_t period = 1;
+  while (!remaining.empty()) {
+    int64_t offset = group.devices[period] - group.devices.front();
+    auto next = llvm::find_if(remaining, [&](const MeshDigit &digit) {
+      return idStride(digit) == offset;
+    });
+    if (next == remaining.end())
+      return std::nullopt;
+    order.insert(order.begin(), *next);
+    period *= next->extent;
+    remaining.erase(next);
+  }
+  SmallVector<int64_t> listed{group.devices.front()};
+  for (const MeshDigit &digit : order) {
+    SmallVector<int64_t> grown;
+    for (int64_t member : listed)
+      for (int64_t value = 0; value < digit.extent; ++value)
+        grown.push_back(member + value * idStride(digit));
+    listed = std::move(grown);
+  }
+  if (!llvm::equal(listed, group.devices))
+    return std::nullopt;
+  return order;
+}
+
+// The digits every group of `decoded` is the product of, most significant
+// first in the order the groups list their members, or the reason there are
+// none. Every group must list its members in one such order, since the chain
+// places them that way; an all-reduce's result does not depend on it.
 std::optional<SmallVector<StepAtom>>
 commonDigits(const DecodedCommunication &decoded,
              ArrayRef<PhysicalCommAxisType> axes, int64_t deviceCount,
              std::string &reason) {
-  if (llvm::all_of(decoded.groups, [](const DecodedGroup &group) {
-        return group.devices.size() < 2;
-      }))
-    return SmallVector<StepAtom>{};
   const DecodedGroup &first = decoded.groups.front();
   std::set<int64_t> covered;
+  std::optional<SmallVector<MeshDigit>> order;
   for (const DecodedGroup &group : decoded.groups) {
     if (!group.regular) {
       reason = "a group is no product of mesh digits";
@@ -85,9 +118,14 @@ commonDigits(const DecodedCommunication &decoded,
       reason = "its groups vary on different digits";
       return std::nullopt;
     }
-    if (!llvm::is_sorted(group.devices)) {
-      reason = "a group does not list its devices in ascending order";
-      return std::nullopt;
+    if (decoded.kind != "all_reduce") {
+      std::optional<SmallVector<MeshDigit>> listed = listingOrder(group, axes);
+      if (!listed || (order && *listed != *order)) {
+        reason = "its groups do not all list their devices as one product "
+                 "of their digits";
+        return std::nullopt;
+      }
+      order = std::move(listed);
     }
     covered.insert(group.devices.begin(), group.devices.end());
   }
@@ -96,18 +134,26 @@ commonDigits(const DecodedCommunication &decoded,
     reason = "its groups do not hold every device once";
     return std::nullopt;
   }
-  // A digit's device-id stride ranks it; the decoder lists digits by axis.
-  SmallVector<MeshDigit> digits(first.digits);
-  auto idStride = [&](const MeshDigit &digit) {
-    return digit.stride * axes[digit.axis].getIdStride();
-  };
-  llvm::stable_sort(digits, [&](const MeshDigit &a, const MeshDigit &b) {
-    return idStride(a) > idStride(b);
-  });
-  return llvm::map_to_vector(digits, stepAtomOf);
+  return llvm::map_to_vector(order ? *order : first.digits, stepAtomOf);
 }
 
-// The chain for `op`, of `kind`, over `digits` (major first), with
+// Whether the runtime runs every group of `decoded`: each is a single device
+// or a product of digits that admitsGroup admits. An op whose groups vary on
+// different digits, as a pipeline stage's may, is run when each of them is.
+bool runsEveryGroup(const DecodedCommunication &decoded,
+                    const MeshCostParams &params) {
+  return llvm::all_of(decoded.groups, [&](const DecodedGroup &group) {
+    if (group.devices.size() < 2)
+      return true;
+    if (!group.regular)
+      return false;
+    SmallVector<StepAtom> atoms = llvm::map_to_vector(group.digits, stepAtomOf);
+    return admitsGroup(std::vector<StepAtom>(atoms.begin(), atoms.end()),
+                       params);
+  });
+}
+
+// The chain for `op`, of `kind`, over `digits` (most significant first), with
 // `payload` per-device bytes moving into it.
 Chain planChain(Operation *op, StringRef kind, ArrayRef<StepAtom> digits,
                 int64_t payload, const MeshCostParams &params) {
@@ -270,13 +316,11 @@ struct LegalizeCollectiveGroupsPass
             decodeHloCommunication(op, *mesh, params);
         if (failed(decoded))
           return signalPassFailure();
+        if (runsEveryGroup(*decoded, params))
+          continue;
         std::string reason;
         std::optional<SmallVector<StepAtom>> digits =
             commonDigits(*decoded, axes, deviceCount, reason);
-        if (digits &&
-            admitsGroup(std::vector<StepAtom>(digits->begin(), digits->end()),
-                        params))
-          continue;
         Chain chain;
         if (digits)
           chain = planChain(op, decoded->kind, *digits, decoded->bytes, params);

@@ -3477,11 +3477,12 @@ def LegalizeCollectiveGroupsPass
     Variadic ops are rewritten per operand. New collectives get channel
     handles above every handle in the module.
 
-    An op is left unchanged, with a warning saying why, when its groups are
-    not all products of the same digits listed in ascending device-id order
-    covering every device once, when a digit lies on no ring the rule runs,
-    or when a reduction carried by its ring has no identity. Admitted ops
-    and collective_permutes are left unchanged.
+    An op whose every group the rule admits is left unchanged, as are
+    collective_permutes. A rejected op is left unchanged, with a warning
+    saying why, when its groups are not all products of the same digits
+    covering every device once, listed in one order of those digits (any
+    order for all_reduce), when a digit lies on no ring the rule runs, or
+    when a reduction carried by its ring has no identity.
   }];
 }
 

@@ -197,7 +197,7 @@ module @negative_no_collective_groups attributes {mhlo.num_partitions = 64 : i32
 // -----
 
 // A group listing its members out of ascending order is left as it is, with
-// a warning: the chain would order the gathered shards differently.
+// a warning: no order of its digits lists it.
 // CHECK-LABEL: module @negative_descending_members
 // CHECK: "stablehlo.all_gather"
 // CHECK-SAME: replica_groups = dense<{{\[}}[8, 0, 24, 16],
@@ -205,8 +205,69 @@ module @negative_no_collective_groups attributes {mhlo.num_partitions = 64 : i32
 module @negative_descending_members attributes {mhlo.num_partitions = 64 : i32, mhlo.num_replicas = 1 : i32} {
   distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 16>, !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring", "switch"], collective_groups = {}}
   func.func @main(%x: tensor<2x8xf32>) -> tensor<2x32xf32> {
-    // expected-warning @+1 {{a group does not list its devices in ascending order}}
+    // expected-warning @+1 {{its groups do not all list their devices as one product of their digits}}
     %r = "stablehlo.all_gather"(%x) <{all_gather_dim = 1 : i64, channel_handle = #stablehlo.channel_handle<handle = 5, type = 1>, replica_groups = dense<[[8, 0, 24, 16], [1, 9, 17, 25], [2, 10, 18, 26], [3, 11, 19, 27], [4, 12, 20, 28], [5, 13, 21, 29], [6, 14, 22, 30], [7, 15, 23, 31], [32, 40, 48, 56], [33, 41, 49, 57], [34, 42, 50, 58], [35, 43, 51, 59], [36, 44, 52, 60], [37, 45, 53, 61], [38, 46, 54, 62], [39, 47, 55, 63]]> : tensor<16x4xi64>, use_global_device_ids}> : (tensor<2x8xf32>) -> tensor<2x32xf32>
     return %r : tensor<2x32xf32>
+  }
+}
+
+// -----
+
+// An all-gather whose groups list the column digit before the row digit,
+// {0, 16, 8, 24}: the row digit, last in the listing, is gathered first, so
+// the shards end up in the listing's order.
+// CHECK-LABEL: module @gather_trn2_column_major_listing
+// CHECK: "stablehlo.all_gather"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 16], [1, 17],
+// CHECK: %[[RING:.*]] = "stablehlo.all_gather"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 4, 8, 12], [1, 5, 9, 13],
+// CHECK: stablehlo.dynamic_slice
+// CHECK-NOT: stablehlo.all_gather
+module @gather_trn2_column_major_listing attributes {mhlo.num_partitions = 64 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 16>, !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring", "switch"], collective_groups = {}}
+  func.func @main(%x: tensor<2x8xf32>) -> tensor<2x32xf32> {
+    %r = "stablehlo.all_gather"(%x) <{all_gather_dim = 1 : i64, channel_handle = #stablehlo.channel_handle<handle = 5, type = 1>, replica_groups = dense<[[0, 16, 8, 24], [1, 17, 9, 25], [2, 18, 10, 26], [3, 19, 11, 27], [4, 20, 12, 28], [5, 21, 13, 29], [6, 22, 14, 30], [7, 23, 15, 31], [32, 48, 40, 56], [33, 49, 41, 57], [34, 50, 42, 58], [35, 51, 43, 59], [36, 52, 44, 60], [37, 53, 45, 61], [38, 54, 46, 62], [39, 55, 47, 63]]> : tensor<16x4xi64>, use_global_device_ids}> : (tensor<2x8xf32>) -> tensor<2x32xf32>
+    return %r : tensor<2x32xf32>
+  }
+}
+
+// -----
+
+// An all-reduce over the same groups, which may list its members in any
+// order: one all-reduce per digit.
+// CHECK-LABEL: module @all_reduce_trn2_column_major_listing
+// CHECK: "stablehlo.all_reduce"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 16], [1, 17],
+// CHECK: "stablehlo.all_reduce"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 4, 8, 12], [1, 5, 9, 13],
+module @all_reduce_trn2_column_major_listing attributes {mhlo.num_partitions = 64 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 16>, !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring", "switch"], collective_groups = {}}
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %r = "stablehlo.all_reduce"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, replica_groups = dense<[[0, 16, 8, 24], [1, 17, 9, 25], [2, 18, 10, 26], [3, 19, 11, 27], [4, 20, 12, 28], [5, 21, 13, 29], [6, 22, 14, 30], [7, 23, 15, 31], [32, 48, 40, 56], [33, 49, 41, 57], [34, 50, 42, 58], [35, 51, 43, 59], [36, 52, 44, 60], [37, 53, 45, 61], [38, 54, 46, 62], [39, 55, 47, 63]]> : tensor<16x4xi64>, use_global_device_ids}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<4xf32>) -> tensor<4xf32>
+    return %r : tensor<4xf32>
+  }
+}
+
+// -----
+
+// Groups on different digits, each one the runtime runs (row pairs, then
+// column pairs), are left as they are, without a warning.
+// CHECK-LABEL: module @negative_admitted_mixed_digits
+// CHECK: "stablehlo.all_reduce"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 16], [1, 17],
+// CHECK-NOT: stablehlo.all_reduce
+module @negative_admitted_mixed_digits attributes {mhlo.num_partitions = 64 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 16>, !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring", "switch"], collective_groups = {}}
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %r = "stablehlo.all_reduce"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, replica_groups = dense<[[0, 16], [1, 17], [2, 18], [3, 19], [4, 20], [5, 21], [6, 22], [7, 23], [8, 24], [9, 25], [10, 26], [11, 27], [12, 28], [13, 29], [14, 30], [15, 31], [32, 36], [33, 37], [34, 38], [35, 39], [40, 44], [41, 45], [42, 46], [43, 47], [48, 52], [49, 53], [50, 54], [51, 55], [56, 60], [57, 61], [58, 62], [59, 63]]> : tensor<32x2xi64>, use_global_device_ids}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<4xf32>) -> tensor<4xf32>
+    return %r : tensor<4xf32>
   }
 }
