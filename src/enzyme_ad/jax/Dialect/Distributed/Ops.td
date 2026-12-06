@@ -42,6 +42,17 @@ def PhysicalMeshOp
         `ring`: each device links to its two neighbours in axis order, the
         last to the first. `line`: as a ring without the link between the
         last and the first. Absent means every axis is `switch`.
+      - collective_groups: present when the runtime runs only collective
+        groups whose chips one cycle of direct links visits, as Trainium2's
+        NeuronLink torus does (CollectiveGroupRule, CollectiveCost.h); a
+        chip is a device's coordinates on the `ring` and `line` axes. The
+        collective decomposer then carries any other group over the ring
+        that encloses it. Optional boolean keys, each true when absent:
+        `linked_pairs` (two linked chips form a group), `wraparound_pairs`
+        (a ring's wraparound link joins a pair), `multi_axis_groups` (a
+        group may span several ring or line axes) and `linked_permutes`
+        (a permute's pairs must join linked chips). Absent, every group
+        runs.
       - launch_latency: seconds of fixed cost to launch any collective.
       - axis_collectives_in_flight: on each axis, the most collectives the
         backend keeps in flight on one device's port, one per entry of axes;
@@ -71,6 +82,7 @@ def PhysicalMeshOp
                      OptionalAttr<F64ArrayAttr> : $axis_bandwidths,
                      OptionalAttr<F64ArrayAttr> : $axis_latencies,
                      OptionalAttr<StrArrayAttr> : $axis_topologies,
+                     OptionalAttr<DictionaryAttr> : $collective_groups,
                      OptionalAttr<F64Attr> : $launch_latency,
                      OptionalAttr<I64ArrayAttr> : $axis_collectives_in_flight,
                      OptionalAttr<F64Attr> : $device_flops,

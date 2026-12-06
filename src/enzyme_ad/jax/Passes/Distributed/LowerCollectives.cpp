@@ -548,8 +548,8 @@ struct CallCheck {
 // does not decode, with the decoder's error.
 LogicalResult lowerCollectivePlan(const CollectivePlan &plan,
                                   ArrayRef<PhysicalCommAxisType> meshAxisTypes,
-                                  bool oneCall, const CallCheck *check,
-                                  OpBuilder &builder) {
+                                  const MeshCostParams &params, bool oneCall,
+                                  const CallCheck *check, OpBuilder &builder) {
   DistributedCollectiveOp collective = plan.collective;
   DistributedAwait await = plan.await;
   Location loc = collective.getLoc();
@@ -733,7 +733,7 @@ LogicalResult lowerCollectivePlan(const CollectivePlan &plan,
            "a grouped gather's atom-by-atom replay matches the whole step");
   };
   for (const ChainCall &call :
-       chainCalls(plan.normalized, plan.chain, oneCall)) {
+       chainCalls(plan.normalized, plan.chain, oneCall, params)) {
     const PrimitiveStep &step = call.step;
     ArrayRef<PrimitiveStep> window =
         ArrayRef(plan.chain).slice(call.first, call.last + 1 - call.first);
@@ -934,7 +934,7 @@ struct LowerCollectivesPass
         signalPassFailure();
         return;
       }
-      if (failed(lowerCollectivePlan(*plan, meshAxisTypes, oneCall,
+      if (failed(lowerCollectivePlan(*plan, meshAxisTypes, params, oneCall,
                                      checkCalls ? &check : nullptr, builder))) {
         // The decoder already emitted a diagnostic.
         signalPassFailure();

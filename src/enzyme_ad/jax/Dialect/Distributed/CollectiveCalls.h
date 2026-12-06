@@ -43,7 +43,10 @@ class ChainDigitModel;
 //     longest run from its first scatter that needs none.
 //   - local slices: a run of consecutive local slices, one dynamic_slice.
 //   - single: any other step on its own, as planned.
-// Without `merge`, only local slices are merged.
+// Without `merge`, only local slices are merged. A window is also cut back to
+// its first step when one of its steps is realized other than directly
+// (Realization, CollectiveCost.h) or the mesh's group rule (`params`) does not
+// run its product group, since its collective must run as written.
 
 struct ChainCall {
   // The window [first, last] of the chain.
@@ -73,7 +76,8 @@ std::optional<size_t> gatherDestination(const ChainDigitModel &after,
 
 // The calls of `chain`, a chain planned for `collective`, in chain order.
 std::vector<ChainCall> chainCalls(const NormalizedCollective &collective,
-                                  ArrayRef<PrimitiveStep> chain, bool merge);
+                                  ArrayRef<PrimitiveStep> chain, bool merge,
+                                  const MeshCostParams &params);
 
 } // namespace mlir::enzyme::distributed
 

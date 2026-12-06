@@ -137,3 +137,27 @@ module {
   // expected-error @+1 {{requires axis_topologies[1] to be switch, ring or line, got 'torus'}}
   distributed.PhysicalMesh @m device_target "cpu" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_topologies = ["ring", "torus"]}
 }
+
+// -----
+
+// The collective group rule roundtrips, with or without its keys.
+module {
+  // CHECK: distributed.PhysicalMesh @groups device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring"], collective_groups = {linked_pairs = false, multi_axis_groups = true}}
+  distributed.PhysicalMesh @groups device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring"], collective_groups = {linked_pairs = false, multi_axis_groups = true}}
+  // CHECK: distributed.PhysicalMesh @default_groups device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring"], collective_groups = {}}
+  distributed.PhysicalMesh @default_groups device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring"], collective_groups = {}}
+}
+
+// -----
+
+module {
+  // expected-error @+1 {{requires collective_groups to have only the keys linked_pairs, wraparound_pairs, multi_axis_groups and linked_permutes, got 'diagonal_pairs'}}
+  distributed.PhysicalMesh @m device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring"], collective_groups = {diagonal_pairs = true}}
+}
+
+// -----
+
+module {
+  // expected-error @+1 {{requires collective_groups to map linked_pairs to a boolean}}
+  distributed.PhysicalMesh @m device_target "cpu" axes [!distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring"], collective_groups = {linked_pairs = 1 : i64}}
+}

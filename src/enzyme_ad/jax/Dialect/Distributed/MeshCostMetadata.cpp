@@ -44,7 +44,39 @@ MeshCostParams meshCostParamsFromPhysicalMesh(PhysicalMeshOp mesh) {
       params.topology.push_back(*topology);
     }
   }
+  if (DictionaryAttr groups = mesh.getCollectiveGroupsAttr()) {
+    std::string why;
+    params.groupRule = parseCollectiveGroupRule(groups, why);
+    assert(params.groupRule && "the mesh's verifier admits only known rules");
+  }
   return params;
+}
+
+std::optional<CollectiveGroupRule>
+parseCollectiveGroupRule(DictionaryAttr groups, std::string &why) {
+  CollectiveGroupRule rule;
+  for (NamedAttribute entry : groups) {
+    bool *field = llvm::StringSwitch<bool *>(entry.getName().getValue())
+                      .Case("linked_pairs", &rule.linkedPairs)
+                      .Case("wraparound_pairs", &rule.wraparoundPairs)
+                      .Case("multi_axis_groups", &rule.multiAxisGroups)
+                      .Case("linked_permutes", &rule.linkedPermutes)
+                      .Default(nullptr);
+    if (!field) {
+      why = ("to have only the keys linked_pairs, wraparound_pairs, "
+             "multi_axis_groups and linked_permutes, got '" +
+             entry.getName().getValue() + "'")
+                .str();
+      return std::nullopt;
+    }
+    auto value = dyn_cast<BoolAttr>(entry.getValue());
+    if (!value) {
+      why = ("to map " + entry.getName().getValue() + " to a boolean").str();
+      return std::nullopt;
+    }
+    *field = value.getValue();
+  }
+  return rule;
 }
 
 std::optional<AxisTopology> parseAxisTopology(StringRef name) {

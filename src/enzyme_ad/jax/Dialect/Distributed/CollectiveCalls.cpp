@@ -236,36 +236,57 @@ std::optional<size_t> gatherDestination(const ChainDigitModel &after,
 }
 
 std::vector<ChainCall> chainCalls(const NormalizedCollective &collective,
-                                  ArrayRef<PrimitiveStep> chain, bool merge) {
+                                  ArrayRef<PrimitiveStep> chain, bool merge,
+                                  const MeshCostParams &params) {
   ChainScan scan = scanChain(collective, chain);
   const std::vector<StepRole> &roles = scan.roles;
   std::vector<ChainCall> calls;
-  for (size_t first = 0; first < chain.size();) {
+  // The call starting at `first`, merging steps when `mergeHere` allows.
+  auto callFrom = [&](size_t first, bool mergeHere) {
     size_t last = first;
     PrimitiveKind kind = chain[first].kind;
     std::vector<StepAtom> blockAtoms;
     if (roles[first] == StepRole::LocalSlice) {
       last = localSliceRunLast(roles, first);
-    } else if (merge && (roles[first] == StepRole::AllReduce ||
-                         roles[first] == StepRole::PeelScatter)) {
+    } else if (mergeHere && (roles[first] == StepRole::AllReduce ||
+                             roles[first] == StepRole::PeelScatter)) {
       last = reduceWindowLast(chain, roles, first);
       kind = PrimitiveKind::AllReduce;
     } else if (roles[first] == StepRole::Gather) {
       BlockWindow window =
-          gatherWindow(chain, roles, scan.before[first], first, merge);
+          gatherWindow(chain, roles, scan.before[first], first, mergeHere);
       last = window.last;
       blockAtoms = std::move(window.blockAtoms);
     } else if (roles[first] == StepRole::Scatter) {
       BlockWindow window =
-          scatterWindow(chain, roles, scan.before[first], first, merge);
+          scatterWindow(chain, roles, scan.before[first], first, mergeHere);
       last = window.last;
       blockAtoms = std::move(window.blockAtoms);
     }
     PrimitiveStep step = mergedStep(chain, kind, first, last);
     if (!blockAtoms.empty())
       step.atoms = std::move(blockAtoms);
-    calls.push_back({first, last, std::move(step)});
-    first = last + 1;
+    return ChainCall{first, last, std::move(step)};
+  };
+  // A merged collective must run as one: every step of its window direct, and
+  // its product group one the mesh's group rule runs. A local slice run moves
+  // nothing and is always one call.
+  auto runsAsOne = [&](const ChainCall &call) {
+    if (call.first == call.last ||
+        chain[call.first].kind == PrimitiveKind::LocalSlice)
+      return true;
+    return llvm::all_of(chain.slice(call.first, call.last + 1 - call.first),
+                        [](const PrimitiveStep &step) {
+                          return step.realization == Realization::Direct;
+                        }) &&
+           admitsGroup(call.step.atoms, params);
+  };
+  for (size_t first = 0; first < chain.size();) {
+    ChainCall call = callFrom(first, merge);
+    if (!runsAsOne(call))
+      call = callFrom(first, false);
+    first = call.last + 1;
+    calls.push_back(std::move(call));
   }
   return calls;
 }

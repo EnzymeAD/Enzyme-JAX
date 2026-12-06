@@ -6,6 +6,9 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
+#include <optional>
+#include <utility>
 
 namespace mlir::enzyme::distributed {
 
@@ -76,6 +79,20 @@ const char *toString(FootprintAlgorithm algorithm) {
   llvm_unreachable("unknown FootprintAlgorithm");
 }
 
+const char *toString(Realization realization) {
+  switch (realization) {
+  case Realization::Direct:
+    return "direct";
+  case Realization::EnclosingGather:
+    return "enclosing-gather";
+  case Realization::EnclosingSlots:
+    return "enclosing-slots";
+  case Realization::Exchanges:
+    return "exchanges";
+  }
+  llvm_unreachable("unknown Realization");
+}
+
 bool isContiguousRun(const std::vector<StepAtom> &atoms) {
   std::vector<StepAtom> sorted = atoms;
   std::sort(
@@ -87,6 +104,86 @@ bool isContiguousRun(const std::vector<StepAtom> &atoms) {
       return false;
   }
   return true;
+}
+
+namespace {
+
+// How a group's coordinates on one Ring or Line axis read (admitsGroup).
+enum class AxisSpan { Single, Run, WholeRing, Strided };
+
+// The span of `digits`, all on `axis`, and the number of coordinates it
+// covers.
+std::pair<AxisSpan, uint64_t> axisSpanOf(const std::vector<StepAtom> &digits,
+                                         size_t axis,
+                                         const MeshCostParams &params) {
+  std::vector<StepAtom> sorted = digits;
+  std::sort(
+      sorted.begin(), sorted.end(),
+      [](const StepAtom &a, const StepAtom &b) { return a.stride < b.stride; });
+  uint64_t extent = 1;
+  for (const StepAtom &digit : sorted) {
+    if (digit.extent == 1)
+      continue;
+    if (digit.stride != extent)
+      return {AxisSpan::Strided, 0};
+    extent *= digit.extent;
+  }
+  if (extent == 1)
+    return {AxisSpan::Single, 1};
+  if (params.topology[axis] == AxisTopology::Ring &&
+      extent == params.axisExtents[axis])
+    return {AxisSpan::WholeRing, extent};
+  return {AxisSpan::Run, extent};
+}
+
+} // namespace
+
+bool admitsGroup(const std::vector<StepAtom> &digits,
+                 const MeshCostParams &params) {
+  if (!params.groupRule)
+    return true;
+  const CollectiveGroupRule &rule = *params.groupRule;
+  size_t spanned = 0;
+  bool anyWholeRing = false;
+  uint64_t chips = 1;
+  std::pair<AxisSpan, uint64_t> only{AxisSpan::Single, 1};
+  for (size_t axis = 0; axis < params.numAxes(); ++axis) {
+    if (params.topology[axis] == AxisTopology::Switch)
+      continue;
+    std::vector<StepAtom> onAxis;
+    for (const StepAtom &digit : digits)
+      if (digit.axis == axis)
+        onAxis.push_back(digit);
+    std::pair<AxisSpan, uint64_t> span = axisSpanOf(onAxis, axis, params);
+    if (span.first == AxisSpan::Strided)
+      return false;
+    if (span.first == AxisSpan::Single)
+      continue;
+    ++spanned;
+    only = span;
+    anyWholeRing |= span.first == AxisSpan::WholeRing;
+    chips *= span.second;
+  }
+  if (spanned == 0)
+    return true;
+  if (spanned == 1)
+    return only.first == AxisSpan::WholeRing ||
+           (only.second == 2 && rule.linkedPairs);
+  return rule.multiAxisGroups && (anyWholeRing || chips % 2 == 0);
+}
+
+RingCosets ringCosetsOf(const std::vector<StepAtom> &atoms,
+                        uint64_t axisExtent) {
+  assert(isContiguousRun(atoms) && "a step on a ring is a contiguous run");
+  RingCosets cosets{atoms.front().axis, axisExtent, atoms.front().stride, 1, 1};
+  for (const StepAtom &atom : atoms) {
+    cosets.stride = std::min(cosets.stride, atom.stride);
+    cosets.extent *= atom.extent;
+  }
+  assert(axisExtent % (cosets.stride * cosets.extent) == 0 &&
+         "a step's atoms are digits of its axis");
+  cosets.highExtent = axisExtent / (cosets.stride * cosets.extent);
+  return cosets;
 }
 
 namespace {
@@ -260,6 +357,41 @@ PrimitiveStep singleAxisStep(PrimitiveKind kind, FootprintAlgorithm algorithm,
   return step;
 }
 
+// The whole ring `atoms` lie on, as one atom, when the mesh's group rule
+// rejects their group and runs the ring's; nullopt when the step runs as it
+// is. Only a footprint over a group wider than its axis (an irregular group's
+// stand-in, HloCollectiveDecoding.h) has atoms that are no digits of the ring,
+// and it runs as it is too.
+std::optional<std::vector<StepAtom>>
+enclosingRing(const std::vector<StepAtom> &atoms,
+              const MeshCostParams &params) {
+  if (admitsGroup(atoms, params))
+    return std::nullopt;
+  size_t axis = atoms.front().axis;
+  uint64_t n = params.axisExtents[axis];
+  RingGroup group = ringGroupOf(atoms, params);
+  if (params.topology[axis] != AxisTopology::Ring ||
+      n % (group.stride * group.extent) != 0)
+    return std::nullopt;
+  std::vector<StepAtom> ring{{axis, atoms.front().atom, n, 1}};
+  if (!admitsGroup(ring, params))
+    return std::nullopt;
+  return ring;
+}
+
+// `carrier`, the footprint of what a realization emits, as the step over
+// `atoms` it realizes.
+PrimitiveStep asRealization(PrimitiveStep carrier,
+                            const std::vector<StepAtom> &atoms,
+                            int64_t payloadIn, int64_t payloadOut,
+                            Realization realization) {
+  carrier.atoms = atoms;
+  carrier.payloadIn = payloadIn;
+  carrier.payloadOut = payloadOut;
+  carrier.realization = realization;
+  return carrier;
+}
+
 // Ties go to `bandwidthOptimal`.
 PrimitiveStep cheaper(PrimitiveStep bandwidthOptimal, PrimitiveStep other) {
   return other.isolatedDuration() < bandwidthOptimal.isolatedDuration()
@@ -273,6 +405,10 @@ PrimitiveStep allReduceFootprint(const std::vector<StepAtom> &atoms,
                                  int64_t payload,
                                  const MeshCostParams &params) {
   uint64_t n = groupSize(atoms);
+  if (std::optional<std::vector<StepAtom>> ring = enclosingRing(atoms, params))
+    return asRealization(
+        allReduceFootprint(*ring, payload * (ring->front().extent / n), params),
+        atoms, payload, payload, Realization::EnclosingSlots);
   uint64_t k = ceilLog2(n);
   PrimitiveStep halvingDoubling = singleAxisStep(
       PrimitiveKind::AllReduce, FootprintAlgorithm::HalvingDoubling, atoms,
@@ -290,6 +426,11 @@ PrimitiveStep reduceScatterFootprint(const std::vector<StepAtom> &atoms,
                                      const MeshCostParams &params) {
   uint64_t n = groupSize(atoms);
   assert(payload % n == 0 && "reduce-scatter payload must divide by n");
+  if (std::optional<std::vector<StepAtom>> ring = enclosingRing(atoms, params))
+    return asRealization(
+        reduceScatterFootprint(*ring, payload * (ring->front().extent / n),
+                               params),
+        atoms, payload, payload / n, Realization::EnclosingSlots);
   return singleAxisStep(
       PrimitiveKind::ReduceScatter, FootprintAlgorithm::RecursiveHalving, atoms,
       payload, payload / n, 1.0 * payload * (n - 1) / n, ceilLog2(n), params);
@@ -299,6 +440,9 @@ PrimitiveStep allGatherFootprint(const std::vector<StepAtom> &atoms,
                                  int64_t payload,
                                  const MeshCostParams &params) {
   uint64_t n = groupSize(atoms);
+  if (std::optional<std::vector<StepAtom>> ring = enclosingRing(atoms, params))
+    return asRealization(allGatherFootprint(*ring, payload, params), atoms,
+                         payload, payload * n, Realization::EnclosingGather);
   return singleAxisStep(
       PrimitiveKind::AllGather, FootprintAlgorithm::RecursiveDoubling, atoms,
       payload, payload * n, 1.0 * payload * (n - 1), ceilLog2(n), params);
@@ -307,6 +451,10 @@ PrimitiveStep allGatherFootprint(const std::vector<StepAtom> &atoms,
 PrimitiveStep allToAllFootprint(const std::vector<StepAtom> &atoms,
                                 int64_t payload, const MeshCostParams &params) {
   uint64_t n = groupSize(atoms);
+  if (std::optional<std::vector<StepAtom>> ring = enclosingRing(atoms, params))
+    return asRealization(
+        allToAllFootprint(*ring, payload * (ring->front().extent / n), params),
+        atoms, payload, payload, Realization::EnclosingSlots);
   uint64_t k = ceilLog2(n);
   PrimitiveStep pairwise = singleAxisStep(
       PrimitiveKind::AllToAll, FootprintAlgorithm::PairwiseExchange, atoms,
@@ -381,8 +529,104 @@ PrimitiveStep permuteFootprint(const std::vector<StepAtom> &atoms,
 
 double permuteSwapChangeFraction(uint64_t e) { return 1.0 - 1.0 / e; }
 
+bool admitsPermute(const std::vector<StepAtom> &atoms,
+                   const std::vector<size_t> &sources,
+                   const MeshCostParams &params) {
+  if (!params.groupRule || !params.groupRule->linkedPermutes)
+    return true;
+  const CollectiveGroupRule &rule = *params.groupRule;
+  // Every assignment of the atoms' digits, as an odometer. A device's move on
+  // an axis depends on its digits of the step's atoms only.
+  std::vector<uint64_t> digits(atoms.size(), 0);
+  while (true) {
+    std::vector<int64_t> move(params.numAxes(), 0);
+    for (size_t i = 0; i < atoms.size(); ++i)
+      move[atoms[i].axis] += (static_cast<int64_t>(digits[sources[i]]) -
+                              static_cast<int64_t>(digits[i])) *
+                             static_cast<int64_t>(atoms[i].stride);
+    size_t crossed = 0;
+    for (size_t axis = 0; axis < params.numAxes(); ++axis) {
+      if (move[axis] == 0 || isSwitch(axis, params))
+        continue;
+      ++crossed;
+      int64_t distance = std::abs(move[axis]);
+      bool wraps =
+          params.topology[axis] == AxisTopology::Ring && rule.wraparoundPairs &&
+          distance == static_cast<int64_t>(params.axisExtents[axis]) - 1;
+      if (distance != 1 && !wraps)
+        return false;
+    }
+    if (crossed > 1)
+      return false;
+    size_t i = 0;
+    while (i < atoms.size() && ++digits[i] == atoms[i].extent)
+      digits[i++] = 0;
+    if (i == atoms.size())
+      return true;
+  }
+}
+
+namespace {
+
+// The atoms a permute's exchanges run over, in order (swapFootprint): per
+// cycle i1 <- i2 <- ... <- ik of `sources`, i1, ik, ..., i2, i1.
+std::vector<size_t> exchangeOrder(const std::vector<size_t> &sources) {
+  std::vector<size_t> order;
+  std::vector<bool> seen(sources.size(), false);
+  for (size_t start = 0; start < sources.size(); ++start) {
+    if (seen[start] || sources[start] == start)
+      continue;
+    std::vector<size_t> cycle;
+    for (size_t i = start; !seen[i]; i = sources[i]) {
+      seen[i] = true;
+      cycle.push_back(i);
+    }
+    order.push_back(cycle.front());
+    for (size_t k = cycle.size() - 1; k >= 1; --k)
+      order.push_back(cycle[k]);
+    order.push_back(cycle.front());
+  }
+  return order;
+}
+
+} // namespace
+
 PrimitiveStep swapFootprint(const std::vector<StepAtom> &atoms, int64_t payload,
-                            const MeshCostParams &params) {
+                            const MeshCostParams &params,
+                            const std::vector<size_t> &sources) {
+  std::vector<size_t> shift(atoms.size());
+  for (size_t i = 0; i < atoms.size(); ++i)
+    shift[i] = (i + 1) % atoms.size();
+  const std::vector<size_t> &from = sources.empty() ? shift : sources;
+  assert(from.size() == atoms.size() && "one source per atom");
+  if (!admitsPermute(atoms, from, params)) {
+    PrimitiveStep step;
+    step.kind = PrimitiveKind::Permute;
+    step.algorithm = FootprintAlgorithm::PairwiseExchange;
+    step.realization = Realization::Exchanges;
+    step.atoms = atoms;
+    step.payloadIn = payload;
+    step.payloadOut = payload;
+    step.volume.assign(params.numAxes(), 0.0);
+    std::vector<double> busy(params.numAxes(), 0.0);
+    for (size_t i : exchangeOrder(from)) {
+      PrimitiveStep part = allToAllFootprint({atoms[i]}, payload, params);
+      step.latency += part.latency;
+      step.transferTime += part.transferTime;
+      for (size_t a = 0; a < params.numAxes(); ++a) {
+        step.volume[a] += part.volume[a];
+        busy[a] += part.volume[a] / params.bandwidth[a];
+      }
+      step.parts.push_back(std::move(part));
+    }
+    // The parts run one after another, so each axis is busy for the sum of
+    // its parts' transfers out of the sum of their transfer times.
+    step.rho.assign(params.numAxes(), 0.0);
+    if (step.transferTime > 0)
+      for (size_t a = 0; a < params.numAxes(); ++a)
+        step.rho[a] = busy[a] / step.transferTime;
+    return step;
+  }
   std::vector<double> changeFraction, gamma;
   std::vector<int64_t> hops;
   for (const StepAtom &atom : atoms) {
@@ -429,10 +673,25 @@ std::string describeStep(const PrimitiveStep &step) {
   std::string message;
   llvm::raw_string_ostream os(message);
   os << toString(step.kind) << "\n";
+  if (step.realization != Realization::Direct)
+    os << "realization: " << toString(step.realization) << "\n";
+  auto printAtoms = [&](const PrimitiveStep &printed) {
+    for (const StepAtom &atom : printed.atoms)
+      os << " axis" << atom.axis << "." << atom.atom << "(x" << atom.extent
+         << ")";
+  };
   os << "atoms:";
-  for (const StepAtom &atom : step.atoms)
-    os << " axis" << atom.axis << "." << atom.atom << "(x" << atom.extent
-       << ")";
+  printAtoms(step);
+  if (!step.parts.empty()) {
+    os << "\nparts:";
+    for (const PrimitiveStep &part : step.parts) {
+      os << " " << toString(part.kind);
+      if (part.realization != Realization::Direct)
+        os << " " << toString(part.realization);
+      printAtoms(part);
+      os << ";";
+    }
+  }
   os << "\npayload: " << step.payloadIn << " -> " << step.payloadOut << "\n";
   os << "latency: " << step.latency << "\n";
   os << "V: ";

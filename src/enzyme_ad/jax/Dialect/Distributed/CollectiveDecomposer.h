@@ -99,7 +99,9 @@ namespace mlir::enzyme::distributed {
 //       Its change fraction per atom is permuteSwapChangeFraction(extent):
 //       an atom's digit is replaced by another atom's digit of equal extent,
 //       so it changes for all devices whose two digits differ (N5). Every
-//       permute the decomposer builds is priced by swapFootprint.
+//       permute the decomposer builds is priced by swapFootprint, which
+//       realizes it as exchanges when the mesh's runtime rejects its pairs;
+//       each Permute unit carries the sources that decides this.
 //   D6  The objective is the sum of the steps' isolated durations. Steps of
 //       one chain are treated as strictly sequential and not overlapped
 //       with each other (N3: no sharing between steps). Because payload
@@ -550,6 +552,14 @@ private:
   int64_t elementBytes = 1;
   int64_t expectedFinalPayload = 0;
 };
+
+// Which atom of a permute step over `atoms` each atom takes its digit from,
+// as positions in `atoms`: a swap of two atoms (D16) trades them; a
+// component's cycle or path closure (D5, D15) is read from the collective's
+// mesh roles, an atom with an output role Mesh(m) taking m's digit and a
+// path's start taking its end's. The step's atoms alone don't carry this.
+std::vector<size_t> permuteSources(const NormalizedCollective &collective,
+                                   ArrayRef<StepAtom> atoms);
 
 // The sum of the isolated durations of `chain`, in ns.
 int64_t totalDuration(ArrayRef<PrimitiveStep> chain);

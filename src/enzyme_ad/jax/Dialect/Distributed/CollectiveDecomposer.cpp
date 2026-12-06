@@ -45,6 +45,10 @@ struct Unit {
   // when built and into the assembled unit vector once a combination of
   // variants has been assembled.
   std::vector<size_t> after;
+  // For a Permute unit, which of its atoms each atom takes its digit from
+  // (permuteSources); swapFootprint reads it to tell whether the runtime runs
+  // the permute.
+  std::vector<size_t> sources = {};
 
   // The stage at which the unit has nothing left to do. Slice, Gather,
   // AllReduce and Permute have stages {pending, done}. TileToTile and
@@ -247,7 +251,9 @@ void pathClosure(const NormalizedCollective &collective,
   std::vector<StepAtom> atoms;
   for (size_t i : members)
     atoms.push_back(stepAtomOf(collective.meshAtoms[i]));
-  set.push_back({UnitKind::Permute, std::move(atoms), 0, dependency});
+  std::vector<size_t> sources = permuteSources(collective, atoms);
+  set.push_back(
+      {UnitKind::Permute, std::move(atoms), 0, dependency, std::move(sources)});
   if (s.out.kind == AtomRole::Tile)
     set.push_back(
         {UnitKind::Slice, {stepAtomOf(s)}, s.extent, {set.size() - 1}});
@@ -290,8 +296,11 @@ Variant conjugate(const Variant &base, size_t u, const MeshAtom &target,
     for (size_t &dep : unit.after)
       dep = newIndex(dep);
     if (i == u) {
-      result.units.push_back(
-          {UnitKind::Permute, {unit.atoms.front(), stepAtomOf(target)}, 0, {}});
+      result.units.push_back({UnitKind::Permute,
+                              {unit.atoms.front(), stepAtomOf(target)},
+                              0,
+                              {},
+                              /*sources=*/{1, 0}});
       unit.atoms = {stepAtomOf(target)};
       unit.after.push_back(u);
     }
@@ -357,7 +366,8 @@ double estimatedIsolatedCost(const Unit &unit, int64_t elements,
                : allReduceFootprint(unit.atoms, payload, params)
                      .isolatedDuration();
   case UnitKind::Permute:
-    return swapFootprint(unit.atoms, payload, params).isolatedDuration();
+    return swapFootprint(unit.atoms, payload, params, unit.sources)
+        .isolatedDuration();
   }
   llvm_unreachable("covered switch");
 }
@@ -645,7 +655,9 @@ bool buildComponents(const NormalizedCollective &collective,
   }
   if (!permuted.empty()) {
     UnitSet set;
-    set.push_back({UnitKind::Permute, std::move(permuted), 0, {}});
+    std::vector<size_t> sources = permuteSources(collective, permuted);
+    set.push_back(
+        {UnitKind::Permute, std::move(permuted), 0, {}, std::move(sources)});
     components.push_back({{{std::move(set), {}}}});
   }
 
@@ -1462,7 +1474,10 @@ private:
     case PrimitiveKind::ReduceScatter:
       return {reduceScatterFootprint(atoms, payload, params), std::move(next)};
     case PrimitiveKind::Permute:
-      return {swapFootprint(atoms, payload, params), std::move(next)};
+      assert(group.size() == 1 && "a permute step is one unit");
+      return {
+          swapFootprint(atoms, payload, params, units[group.front()].sources),
+          std::move(next)};
     case PrimitiveKind::LocalSlice:
       break;
     }
@@ -1540,6 +1555,16 @@ std::optional<int64_t> planUnits(const std::vector<Unit> &units,
   if (cost != std::numeric_limits<int64_t>::max())
     chain = search.extractChain();
   return cost;
+}
+
+// The mesh atom `label` names, as an index into collective.meshAtoms.
+size_t meshIndexOfLabel(const NormalizedCollective &collective,
+                        const AtomLabel &label) {
+  for (size_t i = 0; i < collective.meshAtoms.size(); ++i)
+    if (collective.meshAtoms[i].axis == label.axis &&
+        collective.meshAtoms[i].atom == label.atom)
+      return i;
+  llvm_unreachable("a mesh partner names a mesh atom of the collective");
 }
 
 } // namespace
@@ -2234,6 +2259,66 @@ bool ChainDigitModel::checkFinal(std::string &why) const {
     return false;
   }
   return true;
+}
+
+std::vector<size_t> permuteSources(const NormalizedCollective &collective,
+                                   ArrayRef<StepAtom> atoms) {
+  SmallVector<size_t> meshIndices;
+  for (const StepAtom &atom : atoms)
+    meshIndices.push_back(meshIndexOfLabel(
+        collective, AtomLabel{AtomSpace::Mesh, atom.axis, atom.atom}));
+
+  auto positionOf = [&](size_t meshIdx) -> std::optional<size_t> {
+    for (size_t i = 0; i < meshIndices.size(); ++i)
+      if (meshIndices[i] == meshIdx)
+        return i;
+    return std::nullopt;
+  };
+
+  // A component permute: every mesh partner of every atom in the step is
+  // also in the step (a complete permutation cycle or path closure, D5/D15).
+  bool closed = true, linked = true;
+  for (size_t meshIdx : meshIndices) {
+    const MeshAtom &atom = collective.meshAtoms[meshIdx];
+    bool hasLink = false;
+    for (const MeshAtomRole *role : {&atom.in, &atom.out})
+      if (role->kind == AtomRole::Mesh) {
+        hasLink = true;
+        closed &=
+            positionOf(meshIndexOfLabel(collective, role->partner)).has_value();
+      }
+    linked &= hasLink;
+  }
+
+  std::vector<size_t> source(atoms.size());
+  if (closed && linked) {
+    for (size_t i = 0; i < meshIndices.size(); ++i) {
+      const MeshAtom &atom = collective.meshAtoms[meshIndices[i]];
+      size_t sourceMeshIdx;
+      if (atom.out.kind == AtomRole::Mesh) {
+        sourceMeshIdx = meshIndexOfLabel(collective, atom.out.partner);
+      } else {
+        // This atom's out role isn't a mesh link, so it's a path's start
+        // (D15): it takes the content of the path's end, found by walking
+        // the chain of `in` links.
+        sourceMeshIdx = meshIndices[i];
+        while (collective.meshAtoms[sourceMeshIdx].in.kind == AtomRole::Mesh)
+          sourceMeshIdx = meshIndexOfLabel(
+              collective, collective.meshAtoms[sourceMeshIdx].in.partner);
+      }
+      std::optional<size_t> pos = positionOf(sourceMeshIdx);
+      assert(pos && "a component permute's source atom must be in the step");
+      source[i] = *pos;
+    }
+  } else {
+    // D16's conjugation swap: two atoms, at least one with no mesh link of
+    // its own, that simply trade contents.
+    assert(atoms.size() == 2 &&
+           "a permute step that is not a closed, mesh-linked component must "
+           "be a two-atom swap");
+    source = {1, 0};
+  }
+  return source;
 }
 
 int64_t totalDuration(ArrayRef<PrimitiveStep> chain) {

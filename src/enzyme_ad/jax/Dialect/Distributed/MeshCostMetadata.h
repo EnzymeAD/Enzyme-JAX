@@ -5,6 +5,7 @@
 #include "Dialect.h"
 
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace mlir::enzyme::distributed {
@@ -32,6 +33,11 @@ MeshCostParams meshCostParamsFromPhysicalMesh(PhysicalMeshOp mesh);
 // The topology an axis_topologies entry names: "switch", "ring" or "line".
 // Returns nullopt for any other text.
 std::optional<AxisTopology> parseAxisTopology(StringRef name);
+
+// The rule a collective_groups dictionary states. Returns nullopt and sets
+// `why` when a key is not one of the rule's or its value is not a boolean.
+std::optional<CollectiveGroupRule>
+parseCollectiveGroupRule(DictionaryAttr groups, std::string &why);
 
 // Peak throughput of one device.
 //
