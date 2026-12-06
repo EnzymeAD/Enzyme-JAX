@@ -280,7 +280,7 @@ double callPassBytes(const KernelLayouts &layouts, Operation *call,
 bool isLibraryCall(Operation *op) {
   return isa<stablehlo::FftOp, stablehlo::SortOp, stablehlo::CholeskyOp,
              stablehlo::TriangularSolveOp>(op) ||
-         isBatchedCustomCall(op);
+         isBatchedCustomCall(op) || getSolverRoutine(op);
 }
 
 bool isContraction(Operation *op) {

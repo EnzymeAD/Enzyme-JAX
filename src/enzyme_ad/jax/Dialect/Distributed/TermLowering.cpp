@@ -48,9 +48,9 @@ bool isDeclaredCommunication(Operation &op, ArrayRef<MeshDigit> digits,
 // GrammarKindEntry::lower that the emission alone decides:
 // - it built only in the function's body, after the coordinate decoding that
 //   starts with `partitionId`, and left the inputs' types alone;
-// - it emitted only StableHLO, atomic collectives each with its one await,
-//   and axis ops, with only StableHLO in their regions and collectives'
-//   regions reading nothing from above;
+// - it emitted only local computation (isLocalComputeOp), atomic collectives
+//   each with its one await, and axis ops, with only StableHLO in their
+//   regions and collectives' regions reading nothing from above;
 // - each StableHLO communication op sits at the top level and is declared
 //   (isDeclaredCommunication) on the mesh digits `digits` of `mesh`, and only
 //   such ops carry a summary;
@@ -73,7 +73,7 @@ bool isDeclaredCommunication(Operation &op, ArrayRef<MeshDigit> digits,
           !isa<DistributedAwait>(*collective->getUsers().begin()) ||
           !above.empty())
         return false;
-    } else if (!isStablehlo(op) && !isa<DistributedAwait>(op) &&
+    } else if (!isLocalComputeOp(&op) && !isa<DistributedAwait>(op) &&
                !isAxisAlgebraOp(&op)) {
       return false;
     }
@@ -240,7 +240,7 @@ public:
 
 private:
   static bool isPlaced(Operation &op) {
-    return isStablehlo(op) && !isCopied(op) && !isCutPoint(op);
+    return isLocalComputeOp(&op) && !isCopied(op) && !isCutPoint(op);
   }
 
   // The values `op` reads from outside itself: its operands, and those its
@@ -267,7 +267,7 @@ private:
         run = std::min(run, runOf.lookup(user));
       else
         assert(isa<func::ReturnOp>(user) &&
-               "a lowering's StableHLO values feed StableHLO ops, "
+               "a lowering's local computation feeds local computation, "
                "cut points and its outputs");
     }
     return run;
@@ -408,9 +408,9 @@ FailureOr<LoweredTerm> emitOnScratch(
       localInputTypes, ValueRange(*outputs).getTypes()));
   assert(
       followsEmissionRules(term, partitionId, localInputTypes, digits, mesh) &&
-      "an emission builds only StableHLO, atomic collectives and axis ops "
-      "after the coordinate decoding, declares its StableHLO communication "
-      "at the top level, and reads no partition id");
+      "an emission builds only local computation, atomic collectives and "
+      "axis ops after the coordinate decoding, declares its StableHLO "
+      "communication at the top level, and reads no partition id");
   return term;
 }
 

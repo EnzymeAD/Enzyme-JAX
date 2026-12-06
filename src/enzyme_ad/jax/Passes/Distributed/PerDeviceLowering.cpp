@@ -1883,9 +1883,7 @@ private:
     // StableHLO communication that a communicating base case emits; only a
     // term kernel cuts them out.
     if (llvm::any_of(*body, [](Operation &emitted) {
-          return !isa_and_nonnull<stablehlo::StablehloDialect>(
-                     emitted.getDialect()) ||
-                 isHloCommunication(&emitted);
+          return !isLocalComputeOp(&emitted) || isHloCommunication(&emitted);
         })) {
       op->emitError() << "this operator's base case communicates, so it must "
                          "be lowered as a term kernel";

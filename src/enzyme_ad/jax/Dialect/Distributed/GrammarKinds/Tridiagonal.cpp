@@ -8,8 +8,7 @@
 namespace mlir::enzyme::distributed {
 
 // The `tridiagonal` kind: the solution x of A x = b for a tridiagonal matrix A
-// given by its lower, main and upper diagonals, by elimination without
-// pivoting.
+// given by its lower, main and upper diagonals.
 //
 //   %x = distributed.Term "tridiagonal"(%b, %dl, %d, %du)
 //          roles <([i, j, l], [i, j], [i, j], [i, j])->([i, j, l])
@@ -20,24 +19,21 @@ namespace mlir::enzyme::distributed {
 // - Every further dimension is batch, and `parallel`. The diagonals share one
 //   roles list, a subsequence of the right-hand side's dimensions, and the
 //   output has the right-hand side's roles. A dimension only b and x carry
-//   (l above) holds the right-hand-side columns, along which the diagonals
-//   are broadcast.
+//   (l above) holds the right-hand-side columns, which share the diagonals.
 // - Row r reads dl[r] x[r-1] + d[r] x[r] + du[r] x[r+1] = b[r]; dl[0] and
 //   du[n-1] are ignored. No params; one float or complex float element type.
 //
-// The kind never pivots. A rewrite may eliminate in another order, and results
-// then agree up to rounding wherever no elimination breaks down. For a column
-// diagonally dominant or a symmetric positive definite A, partial pivoting
-// would swap nothing, so a pivoting solver gives the same arithmetic; on other
-// systems the elimination may fail where a pivoting solver succeeds. Solvers
-// that pivot, such as LAPACK's gtsv, are not this kind.
-//
-// The base case is the Thomas sweep: a forward and a backward stablehlo.while
-// of static trip count along the system's local dimension. Having the system
-// dimension first is the layout it wants, since each iteration reads and
-// writes one row, a contiguous block of every batch element. The kind has no
-// rules, so the system dimension is never sharded; the search changes layout
-// around the term instead.
+// The base case is enzymexla.linalg.tridiagonal_solve on each device's tiles,
+// so the final program solves each device's systems in whatever form
+// lower-enzymexla-linalg and lower-enzymexla-lapack give the target backend,
+// the same form a single-device program gets: cuSPARSE's gtsv2 on GPUs,
+// LAPACK's gtsv on CPUs, and elimination without pivoting (Thomas loops) on
+// TPUs. The library routines pivot. Results agree up to rounding wherever no
+// elimination breaks down: for a column diagonally dominant or a symmetric
+// positive definite A, partial pivoting swaps nothing; on other systems an
+// elimination without pivoting may fail where a pivoting routine succeeds.
+// The kind has no rules, so the system dimension is never sharded; the search
+// changes layout around the term instead.
 
 namespace {
 
@@ -159,8 +155,8 @@ SmallVector<int64_t> getDiagonalDimensions(Operation *op,
 // dimension, so a device has whole systems with the system local dimension 0.
 // The output is laid out as the right-hand side, and each diagonal gives
 // every device the block of each of its dimensions that the right-hand side
-// gives along the dimension it lies along, so that broadcasting it over the
-// columns lines it up with the right-hand side's tile.
+// gives along the dimension it lies along, so that a device's diagonals are
+// those of the systems its right-hand-side tile holds.
 bool tridiagonalAdmits(Operation *op, const TermAssignment &assignment) {
   const TensorAssignment &rhs = assignment.inputs[0];
   if (!sameTensorAssignment(rhs, assignment.outputs[0]))
@@ -178,144 +174,83 @@ bool tridiagonalAdmits(Operation *op, const TermAssignment &assignment) {
   return true;
 }
 
-// The Thomas sweep on one device's tiles, with the same arithmetic as
-// upstream's loop lowering of enzymexla.lapack.gtsv but different loop
-// carries (see below). With the diagonals broadcast to the right-hand side's
-// tile, and rows indexed along local dimension 0 of n (at least 2, since the
-// system dimension is never split and every digit extent is at least 2):
-//   forward, carrying (r, c[r-1], y[r-1], c, y) for r in [1, n):
-//     c[0] = du[0] / d[0], y[0] = b[0] / d[0];
-//     w = d[r] - dl[r] c[r-1];
-//     c[r] = du[r] / w, y[r] = (b[r] - dl[r] y[r-1]) / w;
-//   backward, carrying (r, x[k+1], x) for r in [1, n), with row k = n - 1 - r:
-//     x[n-1] = y[n-1], x[k] = y[k] - c[k] x[k+1].
-// Each loop carries the row it last wrote as a separate value, so that no
-// body reads a tensor it also updates. Otherwise the carried tensor would
-// have a second reader, and XLA (CPU at least) would copy the whole tile on
-// every iteration instead of updating one row in place. Upstream's lowering
-// slices the previous row out of its carried tensors; the difference is
-// deliberate.
+// The solve on one device's tiles. The term keeps the system first, while
+// the op wants each tensor as [batch..., system] and the right-hand side with
+// one column dimension after the system, so the tiles are transposed into
+// the op's order around it:
+// - the right-hand side to (the diagonals' batch dimensions, the system, its
+//   column dimensions), with the columns merged into one, of extent 1 when
+//   there are none;
+// - each diagonal to (its batch dimensions, the system).
+// LocalTile merges these transposes with those of the glue around the term and
+// emits nothing for an identity. Merging erases the glue's transpose, so an
+// input that is several operands (a symmetric system's dl and du, say) is
+// transposed once and the result shared; a right-hand side without columns
+// has the diagonals' order, so it shares too. `info` is unused: the importer
+// computes the term's status from the solution.
 FailureOr<SmallVector<Value>> tridiagonalLower(LoweringContext &context,
                                                Operation *op,
                                                const TermAssignment &assignment,
                                                ValueRange localInputs) {
-  OpBuilder &builder = context.builder;
-  Location loc = context.loc;
   SmallVector<int64_t> dimensions = getDiagonalDimensions(op, assignment);
-  Value rhs = localInputs[0];
-  auto rhsType = cast<RankedTensorType>(rhs.getType());
-  ArrayRef<int64_t> shape = rhsType.getShape();
-  int64_t rank = rhsType.getRank();
-  int64_t length = shape.front();
+  ArrayRef<int64_t> rhsShape =
+      cast<RankedTensorType>(localInputs[0].getType()).getShape();
+  int64_t rank = rhsShape.size();
 
-  auto broadcastDiagonal = [&](Value diagonal) -> Value {
-    if (diagonal.getType() == rhsType)
-      return diagonal;
-    return builder.create<stablehlo::BroadcastInDimOp>(
-        loc, rhsType, diagonal, builder.getDenseI64ArrayAttr(dimensions));
-  };
-  Value lower = broadcastDiagonal(localInputs[1]);
-  Value main = broadcastDiagonal(localInputs[2]);
-  Value upper = broadcastDiagonal(localInputs[3]);
+  SmallVector<int64_t> solveOrder(llvm::drop_begin(dimensions));
+  solveOrder.push_back(0);
+  int64_t numColumns = 1;
+  for (int64_t dimension = 1; dimension < rank; ++dimension)
+    if (!llvm::is_contained(dimensions, dimension)) {
+      solveOrder.push_back(dimension);
+      numColumns *= rhsShape[dimension];
+    }
+  SmallVector<int64_t> batchShape;
+  for (int64_t dimension : llvm::drop_begin(dimensions))
+    batchShape.push_back(rhsShape[dimension]);
+  SmallVector<int64_t> solveShape(batchShape);
+  solveShape.append({rhsShape.front(), numColumns});
 
-  auto indexType = RankedTensorType::get({}, builder.getI64Type());
-  auto index = [&](int64_t value) -> Value {
-    return builder.create<stablehlo::ConstantOp>(
-        loc, DenseIntElementsAttr::get(indexType, value));
-  };
-  Value zero = index(0);
-  Value one = index(1);
-  SmallVector<int64_t> rowShape(shape);
-  rowShape.front() = 1;
-  auto rowIndices = [&](Value row) {
-    SmallVector<Value> indices(rank, zero);
-    indices.front() = row;
-    return indices;
-  };
-  auto getRow = [&](Value tile, Value row) -> Value {
-    return builder.create<stablehlo::DynamicSliceOp>(
-        loc, tile, rowIndices(row), builder.getDenseI64ArrayAttr(rowShape));
-  };
-  auto setRow = [&](Value tile, Value values, Value row) -> Value {
-    return builder.create<stablehlo::DynamicUpdateSliceOp>(loc, tile, values,
-                                                           rowIndices(row));
-  };
-  auto multiply = [&](Value left, Value right) -> Value {
-    return builder.create<stablehlo::MulOp>(loc, left, right);
-  };
-  auto subtract = [&](Value left, Value right) -> Value {
-    return builder.create<stablehlo::SubtractOp>(loc, left, right);
-  };
-  auto divide = [&](Value left, Value right) -> Value {
-    return builder.create<stablehlo::DivOp>(loc, left, right);
+  SmallVector<int64_t> diagonalOrder =
+      llvm::to_vector(llvm::seq<int64_t>(1, dimensions.size()));
+  diagonalOrder.push_back(0);
+  llvm::SmallDenseMap<Value, Value, 4> transposed;
+  auto transposeOnce = [&](Value input, ArrayRef<int64_t> order) {
+    auto [entry, inserted] = transposed.try_emplace(input);
+    if (inserted) {
+      LocalTile tile(context, input);
+      tile.transpose(order);
+      entry->second = tile.get();
+    }
+    return entry->second;
   };
 
-  // A while over r in [1, n) carrying `init` after r; `body` gives the next
-  // values of `init` from r and their current values. Returns the loop's
-  // final values of `init`.
-  auto buildLoop =
-      [&](ValueRange init,
-          function_ref<SmallVector<Value>(Value row, ValueRange carried)> body)
-      -> SmallVector<Value> {
-    SmallVector<Value> initial{one};
-    llvm::append_range(initial, init);
-    SmallVector<Type> types(ValueRange(initial).getTypes());
-    SmallVector<Location> locations(types.size(), loc);
-    auto loop = builder.create<stablehlo::WhileOp>(loc, types, initial);
-    OpBuilder::InsertionGuard guard(builder);
+  Value orderedRhs = transposeOnce(localInputs[0], solveOrder);
+  SmallVector<Value> diagonals;
+  for (Value diagonal : localInputs.drop_front())
+    diagonals.push_back(transposeOnce(diagonal, diagonalOrder));
+  auto orderedType = cast<RankedTensorType>(orderedRhs.getType());
+  auto rhsType = orderedType.clone(solveShape);
+  // Built directly rather than by LocalTile::reshape, which may erase a glue
+  // reshape that a diagonal still reads.
+  Value rhs = orderedType == rhsType
+                  ? orderedRhs
+                  : context.builder.create<stablehlo::ReshapeOp>(
+                        context.loc, rhsType, orderedRhs);
 
-    Block *condition =
-        builder.createBlock(&loop.getCond(), {}, types, locations);
-    Value limit = index(length);
-    Value inRange = builder.create<stablehlo::CompareOp>(
-        loc, condition->getArgument(0), limit,
-        stablehlo::ComparisonDirection::LT);
-    builder.create<stablehlo::ReturnOp>(loc, inRange);
+  auto infoType =
+      RankedTensorType::get(batchShape, context.builder.getI32Type());
+  auto solve = context.builder.create<enzymexla::TridiagonalSolveOp>(
+      context.loc, TypeRange{rhsType, infoType}, diagonals[0], diagonals[1],
+      diagonals[2], rhs);
 
-    Block *block = builder.createBlock(&loop.getBody(), {}, types, locations);
-    Value row = block->getArgument(0);
-    Value nextRow = builder.create<stablehlo::AddOp>(loc, row, one);
-    SmallVector<Value> next{nextRow};
-    llvm::append_range(next, body(row, block->getArguments().drop_front()));
-    builder.create<stablehlo::ReturnOp>(loc, next);
-    return SmallVector<Value>(loop.getResults().drop_front());
-  };
-
-  Value mainFirst = getRow(main, zero);
-  Value upperFirst = getRow(upper, zero);
-  Value rhsFirst = getRow(rhs, zero);
-  Value cFirst = divide(upperFirst, mainFirst);
-  Value yFirst = divide(rhsFirst, mainFirst);
-  Value cInit = setRow(rhs, cFirst, zero);
-  Value yInit = setRow(rhs, yFirst, zero);
-  SmallVector<Value> forward = buildLoop(
-      {cFirst, yFirst, cInit, yInit}, [&](Value row, ValueRange carried) {
-        Value cPrevious = carried[0], yPrevious = carried[1];
-        Value lowerRow = getRow(lower, row);
-        Value mainRow = getRow(main, row);
-        Value upperRow = getRow(upper, row);
-        Value rhsRow = getRow(rhs, row);
-        Value pivot = subtract(mainRow, multiply(lowerRow, cPrevious));
-        Value c = divide(upperRow, pivot);
-        Value y =
-            divide(subtract(rhsRow, multiply(lowerRow, yPrevious)), pivot);
-        Value cNext = setRow(carried[2], c, row);
-        Value yNext = setRow(carried[3], y, row);
-        return SmallVector<Value>{c, y, cNext, yNext};
-      });
-  Value yLast = forward[1], c = forward[2], y = forward[3];
-
-  Value lastRow = index(length - 1);
-  SmallVector<Value> backward =
-      buildLoop({yLast, y}, [&](Value row, ValueRange carried) {
-        Value k = subtract(lastRow, row);
-        Value xAfter = carried[0];
-        Value yRow = getRow(y, k);
-        Value cRow = getRow(c, k);
-        Value x = subtract(yRow, multiply(cRow, xAfter));
-        return SmallVector<Value>{x, setRow(carried[1], x, k)};
-      });
-  return SmallVector<Value>{backward[1]};
+  LocalTile solution(context, solve.getX());
+  solution.reshape(orderedType.getShape());
+  SmallVector<int64_t> inverse(rank);
+  for (auto [position, dimension] : llvm::enumerate(solveOrder))
+    inverse[dimension] = position;
+  solution.transpose(inverse);
+  return SmallVector<Value>{solution.get()};
 }
 
 // enzymexla.linalg.tridiagonal_solve as a tridiagonal: diagonals [..., m]

@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --verify-diagnostics --distributed-print-compute-cost %s -o /dev/null
+// RUN: enzymexlamlir-opt --split-input-file --verify-diagnostics --distributed-print-compute-cost %s -o /dev/null
 
 // distributed-print-compute-cost prices a solver custom call by its routine's
 // operation count per problem, times the batch, and 4x on complex elements
@@ -50,5 +50,28 @@ module {
       distributed.DistributedYield (%s0 : tensor<2x4x3xf32>)
     }
     return %o : tensor<2x4x3xf32>
+  }
+}
+
+// -----
+
+// enzymexla.linalg.tridiagonal_solve, the tridiagonal kind's base case, is
+// priced as the gtsv calls it lowers to, not as an unknown op: complex 2x5
+// diagonals against a 2x5x1 right-hand side are 4 * 8 * 10 = 320 flops, and
+// the time is flop-bound at 320 ns.
+// expected-remark @below {{compute cost: total=320 over 1 kernels, 1 ops (unknown: 0, collective: 0, skipped: 0)}}
+module {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {device_flops = 1.0e9, device_mem_bandwidth = 1.0e11}
+
+  func.func @main(%d: tensor<2x5xcomplex<f32>>, %y: tensor<2x5x1xcomplex<f32>>) -> tensor<2x5x1xcomplex<f32>> {
+    %o = distributed.DistributedKernel (%d : tensor<2x5xcomplex<f32>>, %y : tensor<2x5x1xcomplex<f32>>) <[<dim_partitioning_axes = [[], []] : unreduced_axes = []>, <dim_partitioning_axes = [[], [], []] : unreduced_axes = []>]>
+      -> (tensor<2x5x1xcomplex<f32>>) <[<dim_partitioning_axes = [[], [], []] : unreduced_axes = []>]>
+      axes () {
+    ^bb0(%xd: tensor<2x5xcomplex<f32>>, %xy: tensor<2x5x1xcomplex<f32>>):
+      // expected-remark @below {{flops=320}}
+      %x, %info = enzymexla.linalg.tridiagonal_solve %xd, %xd, %xd, %xy : (tensor<2x5xcomplex<f32>>, tensor<2x5xcomplex<f32>>, tensor<2x5xcomplex<f32>>, tensor<2x5x1xcomplex<f32>>) -> (tensor<2x5x1xcomplex<f32>>, tensor<2xi32>)
+      distributed.DistributedYield (%x : tensor<2x5x1xcomplex<f32>>)
+    }
+    return %o : tensor<2x5x1xcomplex<f32>>
   }
 }

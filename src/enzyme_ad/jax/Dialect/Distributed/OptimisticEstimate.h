@@ -180,9 +180,10 @@ struct OptimisticMemory {
 // An op the target's compiler hands to a routine that takes whole buffers in
 // the layout the op states: fft, sort, cholesky, triangular_solve, and a
 // custom_call the grammar treats as a batched call (isBatchedCustomCall, the
-// solver calls among them). Another custom_call may be pointwise, such as
-// mhlo.erf, which fuses. Contractions are not library calls: their dimension
-// numbers can absorb a transpose.
+// solver calls among them), and enzymexla.linalg.tridiagonal_solve, which each
+// backend lowers to a library routine or a loop of its own. Another
+// custom_call may be pointwise, such as mhlo.erf, which fuses. Contractions are
+// not library calls: their dimension numbers can absorb a transpose.
 bool isLibraryCall(Operation *op);
 
 // dot_general, dot or convolution: a routine that reads each of its operands

@@ -1,5 +1,6 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/Solver.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GrammarKinds.h"
+#include "src/enzyme_ad/jax/Dialect/Ops.h"
 
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -149,6 +150,8 @@ FailureOr<SmallVector<Value>> solverLower(LoweringContext &context,
 } // namespace
 
 std::optional<SolverRoutine> getSolverRoutine(Operation *op) {
+  if (isa<enzymexla::TridiagonalSolveOp>(op))
+    return SolverRoutine::TridiagonalSolve;
   auto call = dyn_cast<stablehlo::CustomCallOp>(op);
   if (!call)
     return std::nullopt;

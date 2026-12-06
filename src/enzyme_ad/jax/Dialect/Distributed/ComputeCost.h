@@ -98,7 +98,9 @@ namespace mlir::enzyme::distributed {
 //                               number of reflectors
 //     trsm                      numel(B) * k over the whole batch, k the
 //                               order of the triangular matrix
-//     gtsv, gtsv2               8 * numel(right-hand sides) over the batch
+//     gtsv, gtsv2, and          8 * numel(right-hand sides) over the batch
+//     enzymexla.linalg.
+//     tridiagonal_solve
 //   other batched custom calls  bytes only, like an unknown op
 //   collectives               all_reduce, all_gather, reduce_scatter,
 //                             all_to_all, collective_permute,

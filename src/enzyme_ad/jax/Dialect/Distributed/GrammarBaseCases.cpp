@@ -471,8 +471,7 @@ readParts(iterator_range<Block::iterator> emitted,
       assert(!hasDeviceIds(&emittedOp) &&
              "parts are read off pricing lowerings, which build no ids");
       parts.push_back(Part{makeCommunicationPart(&emittedOp)});
-    } else if (isa_and_nonnull<stablehlo::StablehloDialect>(
-                   emittedOp.getDialect())) {
+    } else if (isLocalComputeOp(&emittedOp)) {
       parts.push_back(Part{makeKernelFromOp(emittedOp)});
     }
   }

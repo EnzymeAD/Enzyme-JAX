@@ -33,8 +33,10 @@ enum class SolverRoutine {
   TridiagonalSolve,
 };
 
-// The routine `op` calls, or nullopt when `op` is not a solver custom call
-// whose routine ComputeCost prices. The targets recognized are:
+// The routine `op` calls, or nullopt when `op` is neither a solver custom call
+// whose routine ComputeCost prices nor enzymexla.linalg.tridiagonal_solve,
+// the tridiagonal kind's base case, which has the operands of the gtsv calls
+// and is priced as one. The targets recognized are:
 // - the LAPACK FFI targets `lapack_<s|d|c|z><routine>_ffi`;
 // - the cuSolver and hipSolver FFI targets `cusolver_<routine>_ffi` and
 //   `hipsolver_<routine>_ffi`, and the cuSPARSE and hipSPARSE tridiagonal

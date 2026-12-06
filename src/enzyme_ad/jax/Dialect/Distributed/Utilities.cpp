@@ -1172,6 +1172,11 @@ LogicalResult spliceKernelBodyModule(DistributedKernelOp kernelOp,
   return success();
 }
 
+bool isLocalComputeOp(Operation *op) {
+  return isa_and_present<stablehlo::StablehloDialect>(op->getDialect()) ||
+         isa<::mlir::enzymexla::TridiagonalSolveOp>(op);
+}
+
 bool isHoistable(Operation *op) {
   return isa_and_present<stablehlo::StablehloDialect>(op->getDialect()) &&
          op->getNumRegions() == 0 && isMemoryEffectFree(op) &&

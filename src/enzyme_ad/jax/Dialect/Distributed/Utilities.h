@@ -95,6 +95,13 @@ bool isAxisAlgebraOp(::mlir::Operation *op);
 // erased yet.
 void eraseUnusedAxisOps(::llvm::ArrayRef<::mlir::Operation *> candidates);
 
+// Whether `op` is local computation a base case may emit: a StableHLO op, or
+// enzymexla.linalg.tridiagonal_solve, which the program keeps until
+// lower-enzymexla-linalg and lower-enzymexla-lapack give it each backend's
+// form (a library call or loops). Pricing, the cut into runs and kernels treat
+// both alike.
+bool isLocalComputeOp(::mlir::Operation *op);
+
 // Ops that can move from an entry function's body into the global scope:
 // StableHLO ops without regions or memory effects whose results don't depend on
 // the device, so global scope computes the same global values. Partition and

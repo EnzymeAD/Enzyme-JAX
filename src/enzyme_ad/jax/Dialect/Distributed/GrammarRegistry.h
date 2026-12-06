@@ -632,10 +632,12 @@ struct GrammarKindEntry {
   //   may use any local order.
   // - It reads the device position only through
   //   LoweringContext::deviceCoordinates, never a partition id of its own.
-  // - It emits only StableHLO, atomic collectives (buildRelayoutCollective:
-  //   one DistributedCollective with its one DistributedAwait) and the axis
-  //   ops they name, at the top level of the builder's block; their regions
-  //   hold only StableHLO, and a collective's read nothing from above.
+  // - It emits only local computation (isLocalComputeOp: StableHLO, or the
+  //   tridiagonal kind's enzymexla solve), atomic collectives
+  //   (buildRelayoutCollective: one DistributedCollective with its one
+  //   DistributedAwait) and the axis ops they name, at the top level of the
+  //   builder's block; their regions hold only StableHLO, and a collective's
+  //   read nothing from above.
   // - It emits StableHLO communication (isHloCommunication) only through a
   //   helper of LoweredCommunication.h, which declares the op in a summary,
   //   and only at the top level, never in a region, so that the cut makes it

@@ -1,3 +1,8 @@
+// The enzymexla dialect's Dialect.h leaves GET_OP_CLASSES defined for Ops.h,
+// so these two headers must come before any header that includes Ops.h alone.
+#include "src/enzyme_ad/jax/Dialect/Dialect.h"
+#include "src/enzyme_ad/jax/Dialect/Ops.h"
+
 #include "llvm/ADT/TypeSwitch.h"
 
 #include "ChunkAttribute.h"

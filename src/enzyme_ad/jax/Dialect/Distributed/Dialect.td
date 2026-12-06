@@ -10,8 +10,10 @@ def DistributedDialect : Dialect {
   let name = "distributed";
   let description = [{}];
   let cppNamespace = "::mlir::enzyme::distributed";
-  // OperatorAxesAttr stores sdy tensor mappings.
-  let dependentDialects = ["::mlir::sdy::SdyDialect"];
+  // OperatorAxesAttr stores sdy tensor mappings, and a base case may emit an
+  // enzymexla op (the tridiagonal kind's solve).
+  let dependentDialects = ["::mlir::sdy::SdyDialect",
+                           "::mlir::enzymexla::EnzymeXLADialect"];
   let useDefaultAttributePrinterParser = 1;
   let useDefaultTypePrinterParser = 1;
   // Inherent attributes print and parse through attr-dict, so mesh

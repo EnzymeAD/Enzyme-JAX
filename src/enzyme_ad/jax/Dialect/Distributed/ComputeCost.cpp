@@ -326,6 +326,14 @@ std::optional<OpCost> costOp(Operation *op) {
     cost.bytes += *bytes;
   }
 
+  bool complex = hasComplexElement(op);
+  // A complex multiply-add is 8 real flops; a real one is 2.
+  double contractionFactor = complex ? 4 : 1;
+  if (std::optional<SolverRoutine> routine = getSolverRoutine(op)) {
+    cost.flops = contractionFactor * solverFlops(op, *routine);
+    return cost;
+  }
+
   StringRef name = op->getName().getStringRef();
   if (!name.consume_front("stablehlo.")) {
     cost.unknown = true;
@@ -334,9 +342,6 @@ std::optional<OpCost> costOp(Operation *op) {
 
   double resultNumel =
       op->getNumResults() ? numelOf(op->getResult(0).getType()) : 0;
-  bool complex = hasComplexElement(op);
-  // A complex multiply-add is 8 real flops, against a real one's 2.
-  double contractionFactor = complex ? 4 : 1;
 
   if (auto dot = dyn_cast<stablehlo::DotGeneralOp>(op)) {
     auto lhs = cast<RankedTensorType>(dot.getLhs().getType());
@@ -415,11 +420,6 @@ std::optional<OpCost> costOp(Operation *op) {
   if (isa<stablehlo::ReduceOp, stablehlo::ReduceWindowOp>(op)) {
     for (Type type : op->getOperandTypes())
       cost.flops += (complex ? 2 : 1) * numelOf(type);
-    return cost;
-  }
-
-  if (std::optional<SolverRoutine> routine = getSolverRoutine(op)) {
-    cost.flops = contractionFactor * solverFlops(op, *routine);
     return cost;
   }
 
