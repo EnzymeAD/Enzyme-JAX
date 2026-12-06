@@ -340,6 +340,88 @@ module @consumer_walk_stops_at_released_collective attributes {distributed.test_
 
 // -----
 
+// A producer walk takes q before s, which releases the collective c that q
+// reads, so it stops before s though q and p (15000) leave the budget unmet.
+// No candidate has s without c, and the expansion lays out c before q's
+// chunks. g = (1 - 1/8) 15000 = 13125. The credit walk stops there too:
+// (1 - 1/8) 15000 - 1000 = 12125.
+// CHECK-LABEL: chunk runs @producer_walk_stops_at_released_collective
+// CHECK-NOT: items [s
+// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [q p e] g 13125{{$}}
+// CHECK-NOT: items [s
+// CHECK: run 0 a@1x8: [q:8 p:8 e:8]{{$}}
+// EXPAND-LABEL: chunk runs @producer_walk_stops_at_released_collective
+// EXPAND: expanded [s c split(s)#0 q#0 p#0 e#0
+// CREDIT-LABEL: chunk runs @producer_walk_stops_at_released_collective
+// CREDIT: credit o on e: a@1x8 k 8 prefix [q p] 15000 suffix [] 0 exposure 81000 latency 1000 credit 12125{{$}}
+module @producer_walk_stops_at_released_collective attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link w 1 in-flight 2; op s seconds 10000 carries a@1x8; event c uses w:5000 latency 1000 after s; op q seconds 10000 after s,c carries a@1x8; op p seconds 5000 after q carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e"} {
+}
+
+// -----
+
+// The walk meets a held chain: h, supplied by z outside the run, is issued
+// after s and read by q. Expanded with s in q's group, h would follow the
+// group, after q's chunks, so the walk stops before s.
+// CHECK-LABEL: chunk runs @producer_walk_stops_at_held_chain_issued_at_item
+// CHECK-NOT: items [s
+// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [q p e] g 13125{{$}}
+// CHECK-NOT: items [s
+// CHECK: run 0 a@1x8: [q:8 p:8 e:8]{{$}}
+// EXPAND-LABEL: chunk runs @producer_walk_stops_at_held_chain_issued_at_item
+// EXPAND: expanded [z s h split(s)#0 q#0 p#0 e#0
+module @producer_walk_stops_at_held_chain_issued_at_item attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link w 1 in-flight 2; op z seconds 1000; op s seconds 10000 carries a@1x8; event h uses w:5000 latency 1000 after z issue s; op q seconds 10000 after s,h carries a@1x8; op p seconds 5000 after q carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e"} {
+}
+
+// -----
+
+// c, which s releases and q reads, carries the digit, so it could join the
+// run at o. The producer walk still stops before s: s and c form another
+// stage, which serves the stall of q on c (6000) instead. That stall's run
+// [s c q] then merges into the run at o through q.
+// CHECK-LABEL: chunk runs @producer_walk_stops_at_joinable_collective
+// CHECK-NOT: at o: producer {{.*}} items [s
+// CHECK: candidate at o: producer a@1x8 k 8 budget 80000 items [q p e] g 13125{{$}}
+// CHECK-NOT: at o: producer {{.*}} items [s
+// CHECK: at o: run 0 kept
+// CHECK: candidate at q: two-sided a@1x8 k 2 budget 12000 items [s c q] g 6000{{$}}
+// CHECK: at q: merged into run 0
+// CHECK: run 0 a@1x8: [s:2 c:2 q:8 p:8 e:8]{{$}}
+module @producer_walk_stops_at_joinable_collective attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link w 1 in-flight 2; op s seconds 10000 carries a@1x8; event c uses w:5000 latency 1000 after s carries a@1x8; op q seconds 10000 after s,c carries a@1x8; op p seconds 5000 after q carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e"} {
+}
+
+// -----
+
+// A collective between two items that one releases and only kernels past
+// the group read leaves the walk going: it takes s, and c, which carries
+// the digit, joins the run as a fan-out reader. g = (1 - 1/8) 25000 = 21875.
+// CHECK-LABEL: chunk runs @fan_out_chain_inside_group_joins
+// CHECK: candidate at o: producer a@1x8 k 8 budget 28571.4 items [s c q p e] g 21875{{$}}
+// CHECK: run 0 a@1x8: [s:8 c:8 q:8 p:8 e:8]{{$}}
+// Expanded, each chunk of c follows the chunk of s it reads, and o and f read
+// c's join.
+// EXPAND-LABEL: chunk runs @fan_out_chain_inside_group_joins
+// EXPAND: expanded [s#0 c#0 q#0 p#0 e#0 s#1 c#1 {{.*}} s#7 c#7 q#7 p#7 e#7 join(e) join(c) o f]{{$}}
+module @fan_out_chain_inside_group_joins attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link w 1 in-flight 2; op s seconds 10000 carries a@1x8; event c uses w:70000 latency 1000 after s carries a@1x8; op q seconds 10000 after s carries a@1x8; op p seconds 5000 after q carries a@1x8; event e uses x:80000 latency 1000 after p carries a@1x8; op o seconds 100000 after e,c; op f seconds 1000 after c,o"} {
+}
+
+// -----
+
+// The run at r takes q and o; the two-sided candidate at o (g = (1 - 1/8)
+// 20000 = 17500) shares o with it. Merged, s, q and o form one group, which
+// would lay out c, released by s, after q's chunks, so the merge is skipped
+// and o keeps no run.
+// CHECK-LABEL: chunk runs @merge_skipped_at_deferred_chain
+// CHECK: at r: run 0 kept
+// CHECK: candidate at o: two-sided a@1x8 k 8 budget 74285.7 items [s e1 o] g 17500{{$}}
+// CHECK: at o: no run
+// CHECK: run 0 a@1x8: [q:8 o:8 e3:8]{{$}}
+// EXPAND-LABEL: chunk runs @merge_skipped_at_deferred_chain
+// EXPAND: expanded [s c e1 q#0
+module @merge_skipped_at_deferred_chain attributes {distributed.test_chunk_runs = "launch 1000; link x 1 in-flight 2; link w 1 in-flight 2; link y 1 in-flight 2; op s seconds 10000 carries a@1x8; event c uses w:5000 latency 1000 after s; event e1 uses x:80000 latency 1000 after s carries a@1x8; op q seconds 10000 after c carries a@1x8; op o seconds 10000 after e1,q carries a@1x8; event e3 uses y:80000 latency 1000 after o carries a@1x8; op r seconds 100000 after e3"} {
+}
+
+// -----
+
 // o reads e twice: one input, so no co-stall and no fan-in of e with itself.
 // CHECK-LABEL: chunk runs @duplicate_input_read_once
 // CHECK: stall o on e: E 81000 dependencies 81000{{$}}

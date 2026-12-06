@@ -404,6 +404,13 @@ struct RunCandidate {
 // attribute names it (ChunkAttribute.h), but by event. Each item uses one of
 // its carried digits, continuing the digit of each item it reads; all have
 // one extent.
+//
+// Invariant: a collective that one item of a run releases (as its chain's
+// supplier or a held chain's issue point) and another item of the same group
+// reads is itself an item. A group is a run's kernel items adjacent in device
+// order, which `expand` emits together; it defers a collective released by
+// its kernels that is not an item to after the group, so a group kernel
+// reading it would read it before it is laid out.
 struct ChunkRun {
   // The stalled collective's digit.
   CarriedDigit digit;
@@ -516,8 +523,11 @@ struct HeldMemory {
 // connected to by name on the tensor between them (`continues`), and that no
 // run of the kernel uses another of its digits. It stops at the item whose
 // work crosses the budget, or at runReach, or at a kernel without such a
-// digit. Collectives outside the stall that read an item and carry a digit
-// continuing the item's are added when that raises `g`.
+// digit, or at a kernel that would break ChunkRun's invariant, even when the
+// collective in question could join the run. Collectives outside the stall
+// that read an item and carry a digit continuing the item's are added when
+// that raises `g`; by the invariant, no kernel of the item's group reads
+// them.
 //
 // Score. `g` is how much earlier the device is free after the run's last
 // kernel item (at the stalled operator's start for a producer-only run), from
@@ -560,9 +570,10 @@ struct HeldMemory {
 // digit of that item merges with them, a shared item taking the larger count,
 // so no merge exceeds maxChunks. Every item of a run uses a digit of the
 // stalled collective's extent, so runs that share an item hold prefixes of one
-// list of chunk digits, and the merged run takes the longer. Asserts that
-// every event is an item of at most one run and every count is at most
-// maxChunks.
+// list of chunk digits, and the merged run takes the longer. A merge that
+// would break ChunkRun's invariant is skipped, and the stall keeps no run.
+// Asserts that every event is an item of at most one run and every count is
+// at most maxChunks.
 //
 // Seeding. The runs of `seed` (on `events`, as an earlier planning left
 // them) are there before the first stall: they claim their items, and a

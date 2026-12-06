@@ -336,6 +336,50 @@ coveringChunks(unsigned producerCount, unsigned readerCount, unsigned chunk) {
 // Run layout: the device order of a range of events with runs expanded.
 //===----------------------------------------------------------------------===//
 
+// The group of `first`, a kernel item of a run: the run's kernel items
+// adjacent to it in device order, up to the first kernel before `end` that
+// is not an item (`inRun`). Expansion emits a group's chunks together.
+SmallVector<unsigned> groupFrom(const EventList &events, unsigned first,
+                                unsigned end,
+                                function_ref<bool(unsigned)> inRun) {
+  SmallVector<unsigned> group;
+  for (unsigned index = first; index < end; ++index) {
+    if (!isKernel(events.events[index]))
+      continue;
+    if (!inRun(index))
+      break;
+    group.push_back(index);
+  }
+  return group;
+}
+
+// Whether a kernel of `group` releases the collective chain through the
+// communication event `step`: as the supplier of its first step, or as a
+// held chain's issue point.
+bool releasedByGroup(const EventList &events, unsigned step,
+                     ArrayRef<unsigned> group) {
+  const auto &head =
+      std::get<CommEvent>(events.events[chainHead(events, step)].body);
+  return (head.supplier && llvm::is_contained(group, *head.supplier)) ||
+         (head.issueAfter && llvm::is_contained(group, *head.issueAfter));
+}
+
+// The communication events between the kernels of `group` that expansion
+// defers past the group: those that are not items (`isItem`) and whose chain
+// a group kernel releases. Each reads a group kernel's join or follows its
+// last chunk, so it can't go before the group's chunks; a group kernel that
+// read one would read it before it is laid out.
+SmallVector<unsigned> deferredByGroup(const EventList &events,
+                                      ArrayRef<unsigned> group,
+                                      function_ref<bool(unsigned)> isItem) {
+  SmallVector<unsigned> deferred;
+  for (unsigned index = group.front() + 1; index < group.back(); ++index)
+    if (!isKernel(events.events[index]) && !isItem(index) &&
+        releasedByGroup(events, index, group))
+      deferred.push_back(index);
+  return deferred;
+}
+
 // What an entry of a layout reads: an earlier entry, or an event outside the
 // range, read whole at its own time.
 struct Ref {
@@ -631,39 +675,32 @@ private:
   // after the last chunk it joins (ChunkExpansion.h's order).
   void emitGroup(unsigned first, unsigned end) {
     unsigned run = *runOf[first];
-    SmallVector<unsigned> group;
-    unsigned last = first;
-    for (unsigned index = first; index < end; ++index) {
-      if (!isKernel(events.events[index]))
-        continue;
-      if (!inRun(index, run))
-        break;
-      group.push_back(index);
-      last = index;
-    }
+    SmallVector<unsigned> group = groupFrom(
+        events, first, end, [&](unsigned index) { return inRun(index, run); });
 
-    // Communication between the group's kernels that no group item releases
-    // goes first, at its place; what a group item releases, through any
-    // steps of its chain or as a held chain's issue point, follows the group.
-    SmallVector<unsigned> after;
-    for (unsigned index = first + 1; index < last; ++index) {
-      if (emitted[index] || isKernel(events.events[index]))
+    // Communication between the group's kernels goes at its place unless a
+    // group kernel releases it: then a collective outside every run follows
+    // the group (deferredByGroup), and one of this run's follows the chunks
+    // it reads.
+    //
+    // An item of another run that the group releases is neither deferred nor
+    // emitted here; `build` reaches it after the group. The planner lays out
+    // one run at a time, so its check (WalkContext::readsDeferredChain)
+    // counts such a collective as deferred, which matches where it ends up:
+    // a group kernel reading it is refused there too.
+    SmallVector<unsigned> after =
+        deferredByGroup(events, group, [&](unsigned index) {
+          return runOf[index].has_value();
+        });
+    for (unsigned index = first + 1; index < group.back(); ++index) {
+      if (emitted[index] || isKernel(events.events[index]) ||
+          llvm::is_contained(after, index))
         continue;
-      unsigned head = chainEndingAt(events, index).front();
-      std::optional<unsigned> supplier = chainSupplier(events, head);
-      std::optional<unsigned> issueAfter =
-          std::get<CommEvent>(events.events[head].body).issueAfter;
-      bool released = (supplier && llvm::is_contained(group, *supplier)) ||
-                      (issueAfter && llvm::is_contained(group, *issueAfter));
-      if (runOf[index] && !released) {
+      if (!runOf[index])
+        placeOriginal(index);
+      else if (!releasedByGroup(events, index, group))
         for (unsigned chunk = 0; chunk < countOf[index]; ++chunk)
           emitCommChunk(index, chunk);
-      } else if (!runOf[index]) {
-        if (released)
-          after.push_back(index);
-        else
-          placeOriginal(index);
-      }
     }
 
     // The collectives the group releases.
@@ -977,6 +1014,13 @@ private:
 // after another, the run's chunk transfers and the `outside` collectives on
 // their links in ChunkStreams, and what the window doesn't time at its frozen
 // finish (see planRuns).
+//
+// An entry reads an event the layout doesn't place at its frozen finish,
+// which is right only for an event before the window's first event `begin`:
+// the run can't have moved it. An unplaced event inside the window is a
+// collective deferred past the group that reads it, and its frozen finish
+// presumes the run didn't happen. The planner keeps such runs out
+// (WalkContext::readsDeferredChain), and the constructor asserts it.
 class LocalTiming {
 public:
   using ChunkSeconds = function_ref<double(unsigned event, unsigned count)>;
@@ -984,10 +1028,20 @@ public:
   LocalTiming(const EventList &events, ArrayRef<Placed> placed,
               ArrayRef<OutsideCollective> outside, const FrozenTimes &times,
               const Machine &machine, ChunkPrices &prices,
-              ChunkSeconds chunkSeconds, double deviceFree)
+              ChunkSeconds chunkSeconds, unsigned begin, double deviceFree)
       : events(events), placed(placed), times(times), machine(machine),
         prices(prices), chunkSeconds(chunkSeconds), streams(machine),
         deviceFree(deviceFree) {
+    assert(llvm::all_of(placed,
+                        [&](const Placed &entry) {
+                          auto beforeWindow = [&](std::optional<Ref> ref) {
+                            return !ref || ref->placed || ref->index < begin;
+                          };
+                          return llvm::all_of(entry.inputs, beforeWindow) &&
+                                 beforeWindow(entry.supplier) &&
+                                 beforeWindow(entry.issueAfter);
+                        }) &&
+           "an entry reads an unplaced event only before the window");
     start.assign(placed.size(), 0);
     finish.assign(placed.size(), 0);
     transferOf.assign(placed.size(), std::nullopt);
@@ -1369,19 +1423,28 @@ struct WalkContext {
     return counts.empty() || prices.carriesAt(event, digit, counts.back());
   }
 
-  // Whether `kernel` reads a collective outside `items` whose chain one of
-  // `items` supplies. Expansion places such a collective after the group of
-  // items that releases it, so the kernel's chunks couldn't read it.
-  bool readsReleasedCollective(unsigned kernel,
-                               ArrayRef<unsigned> items) const {
-    for (unsigned input :
-         std::get<KernelEvent>(events.events[kernel].body).inputs) {
-      if (isKernel(events.events[input]) || llvm::is_contained(items, input))
-        continue;
-      std::optional<unsigned> supplier =
-          chainSupplier(events, chainEndingAt(events, input).front());
-      if (supplier && llvm::is_contained(items, *supplier))
-        return true;
+  // Whether a kernel of a run with `items` reads a collective its group
+  // defers (deferredByGroup), which expansion would lay out after that
+  // kernel's chunks: the run breaks ChunkRun's invariant.
+  bool readsDeferredChain(ArrayRef<unsigned> items) const {
+    auto isItem = [&](unsigned event) {
+      return llvm::is_contained(items, event);
+    };
+    SmallVector<unsigned> kernels;
+    for (unsigned item : items)
+      if (isKernel(events.events[item]))
+        kernels.push_back(item);
+    llvm::sort(kernels);
+    for (unsigned first = 0; first < kernels.size();) {
+      SmallVector<unsigned> group =
+          groupFrom(events, kernels[first], events.events.size(), isItem);
+      SmallVector<unsigned> deferred = deferredByGroup(events, group, isItem);
+      for (unsigned kernel : group)
+        for (unsigned input :
+             std::get<KernelEvent>(events.events[kernel].body).inputs)
+          if (llvm::is_contained(deferred, input))
+            return true;
+      first += group.size();
     }
     return false;
   }
@@ -1478,7 +1541,8 @@ struct WalkContext {
 // The walk takes the adjacent kernel beyond its last item while that kernel
 // is in the first item's section, has a price, carries one digit continuing
 // every item it is connected to (`itemDigits`) and is admitted by it, and
-// reads no collective an item releases. It stops at `runReach` items.
+// leaves no kernel of its group reading a collective the group defers
+// (WalkContext::readsDeferredChain). It stops at `runReach` items.
 //
 // `itemDigits` holds the run's items so far, the stalled chain's steps among
 // them, and receives each item taken. A two-sided run shares it between its
@@ -1503,9 +1567,19 @@ public:
         last ? context.nextItem(*last, side, context.sectionOf(first->event),
                                 itemDigits, admits)
              : first;
-    if (!item ||
-        context.readsReleasedCollective(
-            item->event, llvm::to_vector(llvm::make_first_range(itemDigits)))) {
+    if (!item) {
+      stoppedShort = true;
+      return std::nullopt;
+    }
+    // The kernel is checked against the items both ways, as the reader of a
+    // collective an item releases and as the releaser of one an item reads:
+    // a producer walk takes a reader before its supplier. The walk stops at
+    // such a collective even when it could join the run, since work beyond
+    // it falls in another stage and serves that collective's stall instead.
+    SmallVector<unsigned> items =
+        llvm::to_vector(llvm::make_first_range(itemDigits));
+    items.push_back(item->event);
+    if (context.readsDeferredChain(items)) {
       stoppedShort = true;
       return std::nullopt;
     }
@@ -2006,7 +2080,7 @@ private:
       outside.back().pastWindow = event >= end;
     }
     LocalTiming timing(events, layout.placed, outside, times, machine, prices,
-                       chunkSeconds, deviceFree);
+                       chunkSeconds, begin, deviceFree);
 
     double gain;
     if (producerOnly)
@@ -2101,15 +2175,12 @@ private:
     for (unsigned other : ArrayRef<unsigned>(sharing).drop_front())
       mergeRun(merged, *runs[other]);
     mergeRun(merged, fresh);
-    // Skip a merge in which an item reads a collective that another item
-    // releases but that is not itself in the run.
+    // Skip a merge that would leave a kernel reading a collective its group
+    // defers: the merged groups can span what no walk crossed.
     SmallVector<unsigned> mergedEvents;
     for (const ChunkRun::Item &item : merged.items)
       mergedEvents.push_back(item.event);
-    if (llvm::any_of(mergedEvents, [&](unsigned event) {
-          return isKernel(events.events[event]) &&
-                 walks.readsReleasedCollective(event, mergedEvents);
-        }))
+    if (walks.readsDeferredChain(mergedEvents))
       return;
     assert(llvm::all_of(merged.items,
                         [&](const ChunkRun::Item &item) {
