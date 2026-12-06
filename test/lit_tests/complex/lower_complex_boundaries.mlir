@@ -109,3 +109,35 @@ func.func @boundary_rank_agnostic_attributes(%arg0: tensor<4xcomplex<f32>> {mhlo
   %0 = stablehlo.add %arg0, %arg0 : tensor<4xcomplex<f32>>
   return %0 : tensor<4xcomplex<f32>>
 }
+
+// -----
+
+// The SPMD partitioner's sharding markers move the packed value, their
+// sharding leaving the pair dimension unsplit. By default they keep their
+// complex types, as the argument and the call they connect do.
+// FIRST-LABEL: func.func @sharding_markers(
+// FIRST: stablehlo.custom_call @Sharding(%{{.*}}) {mhlo.sharding = "{devices=[1,2,1,2]<=[4] last_tile_dim_replicate}"} : (tensor<2x4x4xf32>) -> tensor<2x4x4xf32>
+// FIRST: stablehlo.custom_call @SPMDFullToShardShape(%{{.*}}) {mhlo.sharding = "{manual}"} : (tensor<2x4x4xf32>) -> tensor<2x2x4xf32>
+// FIRST: stablehlo.custom_call @Sharding(%{{.*}}) {mhlo.sharding = "{manual}"} : (tensor<2x2x4xf32>) -> tensor<2x2x4xf32>
+// FIRST: stablehlo.custom_call @SPMDShardToFullShape(%{{.*}}) {mhlo.sharding = "{devices=[1,2,1,2]<=[4] last_tile_dim_replicate}"} : (tensor<2x2x4xf32>) -> tensor<2x4x4xf32>
+// LAST-LABEL: func.func @sharding_markers(
+// LAST: stablehlo.custom_call @Sharding(%{{.*}}) {mhlo.sharding = "{devices=[2,1,1,2]<=[4] last_tile_dim_replicate}"} : (tensor<4x4x2xf32>) -> tensor<4x4x2xf32>
+// LAST: stablehlo.custom_call @SPMDFullToShardShape(%{{.*}}) {mhlo.sharding = "{manual}"} : (tensor<4x4x2xf32>) -> tensor<2x4x2xf32>
+// LAST: stablehlo.custom_call @Sharding(%{{.*}}) {mhlo.sharding = "{manual}"} : (tensor<2x4x2xf32>) -> tensor<2x4x2xf32>
+// LAST: stablehlo.custom_call @SPMDShardToFullShape(%{{.*}}) {mhlo.sharding = "{devices=[2,1,1,2]<=[4] last_tile_dim_replicate}"} : (tensor<2x4x2xf32>) -> tensor<4x4x2xf32>
+// DEFAULT-LABEL: func.func @sharding_markers(
+// DEFAULT: stablehlo.custom_call @Sharding(%{{.*}}) {mhlo.sharding = "{devices=[2,1,2]<=[4] last_tile_dim_replicate}"} : (tensor<4x4xcomplex<f32>>) -> tensor<4x4xcomplex<f32>>
+// DEFAULT: stablehlo.custom_call @SPMDShardToFullShape(%{{.*}}) {mhlo.sharding = "{devices=[2,1,2]<=[4] last_tile_dim_replicate}"} : (tensor<2x4xcomplex<f32>>) -> tensor<4x4xcomplex<f32>>
+func.func private @per_device(%arg0: tensor<2x4xcomplex<f32>>) -> tensor<2x4xcomplex<f32>> {
+  %0 = stablehlo.add %arg0, %arg0 : tensor<2x4xcomplex<f32>>
+  return %0 : tensor<2x4xcomplex<f32>>
+}
+
+func.func @sharding_markers(%arg0: tensor<4x4xcomplex<f32>> {mhlo.sharding = "{replicated}"}) -> tensor<4x4xcomplex<f32>> {
+  %0 = stablehlo.custom_call @Sharding(%arg0) {mhlo.sharding = "{devices=[2,1,2]<=[4] last_tile_dim_replicate}"} : (tensor<4x4xcomplex<f32>>) -> tensor<4x4xcomplex<f32>>
+  %1 = stablehlo.custom_call @SPMDFullToShardShape(%0) {mhlo.sharding = "{manual}"} : (tensor<4x4xcomplex<f32>>) -> tensor<2x4xcomplex<f32>>
+  %2 = func.call @per_device(%1) : (tensor<2x4xcomplex<f32>>) -> tensor<2x4xcomplex<f32>>
+  %3 = stablehlo.custom_call @Sharding(%2) {mhlo.sharding = "{manual}"} : (tensor<2x4xcomplex<f32>>) -> tensor<2x4xcomplex<f32>>
+  %4 = stablehlo.custom_call @SPMDShardToFullShape(%3) {mhlo.sharding = "{devices=[2,1,2]<=[4] last_tile_dim_replicate}"} : (tensor<2x4xcomplex<f32>>) -> tensor<4x4xcomplex<f32>>
+  return %4 : tensor<4x4xcomplex<f32>>
+}

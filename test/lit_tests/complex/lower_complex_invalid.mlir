@@ -33,21 +33,25 @@ func.func @negative_converted_value_has_several_users(%arg0: tensor<4xcomplex<f3
 
 // -----
 
-// A converted op in a while body meets the loop's complex carry on both sides.
-func.func @negative_converted_op_in_while_body(%arg0: tensor<4xcomplex<f32>>) -> tensor<4xcomplex<f32>> {
-  %c0 = stablehlo.constant dense<0> : tensor<i32>
-  // expected-error @+1 {{lower-complex-operations: no conversion of 'stablehlo.while' on complex values}}
-  %0:2 = stablehlo.while(%i = %c0, %v = %arg0) : tensor<i32>, tensor<4xcomplex<f32>>
-   cond {
-    %c3 = stablehlo.constant dense<3> : tensor<i32>
-    %p = stablehlo.compare LT, %i, %c3 : (tensor<i32>, tensor<i32>) -> tensor<i1>
-    stablehlo.return %p : tensor<i1>
-  } do {
-    %w = stablehlo.add %v, %v : tensor<4xcomplex<f32>>
-    // expected-error @+1 {{lower-complex-operations: no conversion of 'stablehlo.return' on complex values}}
-    stablehlo.return %i, %w : tensor<i32>, tensor<4xcomplex<f32>>
-  }
-  return %0#1 : tensor<4xcomplex<f32>>
+// A reduction other than a sum has no conversion, so a converted input
+// cannot feed it.
+func.func @negative_converted_value_feeds_product(%re: tensor<4xf32>, %im: tensor<4xf32>, %one: tensor<complex<f32>>) -> tensor<complex<f32>> {
+  %c = stablehlo.complex %re, %im : tensor<4xcomplex<f32>>
+  // expected-error @+1 {{lower-complex-operations: no conversion of 'stablehlo.reduce' on complex values}}
+  %0 = stablehlo.reduce(%c init: %one) applies stablehlo.multiply across dimensions = [0] : (tensor<4xcomplex<f32>>, tensor<complex<f32>>) -> tensor<complex<f32>>
+  return %0 : tensor<complex<f32>>
+}
+
+// -----
+
+// By default a sharding marker keeps its complex types, as the call it leads
+// to does, so a converted value cannot feed it.
+func.func @negative_converted_value_feeds_sharding_marker(%re: tensor<4xf32>, %im: tensor<4xf32>) -> tensor<4xcomplex<f32>> {
+  %c = stablehlo.complex %re, %im : tensor<4xcomplex<f32>>
+  %t = stablehlo.reshape %c : (tensor<4xcomplex<f32>>) -> tensor<4xcomplex<f32>>
+  // expected-error @+1 {{lower-complex-operations: no conversion of 'stablehlo.custom_call' on complex values}}
+  %0 = stablehlo.custom_call @Sharding(%t) {mhlo.sharding = "{devices=[2]<=[2]}"} : (tensor<4xcomplex<f32>>) -> tensor<4xcomplex<f32>>
+  return %0 : tensor<4xcomplex<f32>>
 }
 
 // -----
