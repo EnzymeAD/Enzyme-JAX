@@ -1,5 +1,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GatherScatter.h"
 
+#include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
+
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -93,6 +95,19 @@ splitStartIndices(LoweringContext &context, const TensorAssignment &operand,
     split.owned = conjoin(split.owned, owned.owned);
   }
   return split;
+}
+
+bool movesIndexSide(TypeRange tableTiles, TypeRange indexTiles) {
+  auto bytes = [](TypeRange tiles) {
+    double sum = 0;
+    for (Type tile : tiles) {
+      std::optional<double> tileBytes = staticTensorBytes(tile);
+      assert(tileBytes && "a device's tile has a static size");
+      sum += *tileBytes;
+    }
+    return sum;
+  };
+  return bytes(indexTiles) < bytes(tableTiles);
 }
 
 Value joinStartIndices(LoweringContext &context,

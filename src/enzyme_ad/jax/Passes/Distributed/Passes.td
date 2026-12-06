@@ -344,7 +344,8 @@ def ClusterDistributedKernelsPass
     together with the reshapes and transposes around it, as a communicating
     term is: its kernel is lowered as a term kernel. Its slot conflicts too
     relate only the slots of one tensor, so a gather's table rows and its
-    edges may share a mesh factor, its base case gathering the table there.
+    edges may share a mesh factor, its base case gathering the table or the
+    indices there.
 
     `kernel-order` chooses the order of the kernels in each function body.
     Under `waves` each kernel is created at the end of its call segment and

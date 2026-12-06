@@ -101,8 +101,9 @@ void registerSliceKind(GrammarRegistry &registry);
 
 // Registers the per-device base case of `stablehlo.gather` (Gather.cpp), which
 // lowers a gather that holds an indexed collapsed dimension on the mesh, its
-// terminal factor: it all-gathers the table over the digits the indices share
-// and masks and all-reduces over the others, reading each index's owning
+// terminal factor: over the digits the indices share it all-gathers the table,
+// or the indices and reduce-scatters the result, whichever moves fewer bytes,
+// and over the others it masks and all-reduces, reading each index's owning
 // device from the layout.
 void registerGatherKind(GrammarRegistry &registry);
 
@@ -113,6 +114,8 @@ void registerGatherKind(GrammarRegistry &registry);
 // layout on a mesh numbered row-major, and over the digits holding the index
 // batch dimension it scatters into the combiner's identity, combines the
 // devices' contributions with one collective and combines the input in after.
+// Over digits holding both it may instead all-gather the indices and updates,
+// when they are fewer bytes than the table.
 void registerScatterKind(GrammarRegistry &registry);
 
 // Registers the per-device base case of the batched custom calls that

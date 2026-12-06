@@ -78,15 +78,21 @@ bool gatherAdmits(Operation *op, const TermAssignment &assignment) {
 // The same gather on the device's tiles, with the local slice sizes, and the
 // collectives that the mesh digits holding an indexed collapsed dimension N of
 // the operand need:
-// - a digit the indices hold too (an index batch dimension E, which the
-//   result holds there as well): the table is all-gathered over it first, so
-//   each device reads every row its own indices name;
-// - any other digit: the start index along N is clamped as the global gather
-//   clamps it and then split into the device's position (splitStartIndices).
-//   The gather reads the owning device's local row, every device that doesn't
-//   own it selects the additive identity instead, and an all-reduce over
-//   these digits sums the result. A select rather than a multiply keeps a NaN
-//   or an infinity on another device's row out of the sum.
+// - digits the indices hold too (an index batch dimension E, which the result
+//   holds there as well), where one side moves (movesIndexSide):
+//   - the table: it is all-gathered over them first, so each device reads
+//     every row its own indices name;
+//   - the index side: the indices are all-gathered over them, each device
+//     gathers the rows it owns for every index vector along them, masked as
+//     below, and a reduce-scatter sums the result and returns each device its
+//     own index vectors;
+// - any other digit: masked. The start index along N is clamped as the global
+//   gather clamps it and then split into the device's position
+//   (splitStartIndices). The gather reads the owning device's local row,
+//   every device that doesn't own it selects the additive identity instead,
+//   and an all-reduce over these digits sums the result. A select rather than
+//   a multiply keeps a NaN or an infinity on another device's row out of the
+//   sum.
 FailureOr<SmallVector<Value>> gatherLower(LoweringContext &context,
                                           Operation *op,
                                           const TermAssignment &assignment,
@@ -95,36 +101,63 @@ FailureOr<SmallVector<Value>> gatherLower(LoweringContext &context,
   Location loc = context.loc;
   auto gather = cast<stablehlo::GatherOp>(op);
   stablehlo::GatherDimensionNumbersAttr numbers = gather.getDimensionNumbers();
-  const TensorAssignment &indices = assignment.inputs[1];
   const TensorAssignment &result = assignment.outputs[0];
   Type elementType = gather.getType().getElementType();
+  Type indexType = gather.getStartIndices().getType().getElementType();
   Value localOperand = localInputs[0];
   Value localIndices = localInputs[1];
   ArrayRef<int64_t> operandShape = gather.getOperand().getType().getShape();
-  RankedTensorType resultType = getLocalType(result, elementType);
 
-  // The operand as the gather reads it, with the digits of N that the indices
-  // share gathered, and the digits of N the result is summed over.
+  // The digits of N that the indices share, and those of N alone.
+  SmallVector<size_t> sharedDigits, reducedDigits;
+  for (auto [meshDigit, place] : llvm::enumerate(assignment.inputs[0].layout))
+    if (place &&
+        llvm::is_contained(numbers.getCollapsedSliceDims(), place->dimension))
+      (assignment.inputs[1].layout[meshDigit] ? sharedDigits : reducedDigits)
+          .push_back(meshDigit);
+
+  // The operand, indices and result as the local gather reads and writes them:
+  // the side that moves is replicated over the shared digits, and with the
+  // index side moving the result is summed over them too.
   TensorAssignment operand = assignment.inputs[0];
-  SmallVector<size_t> reducedDigits;
-  for (auto [meshDigit, place] : llvm::enumerate(assignment.inputs[0].layout)) {
-    if (!place ||
-        !llvm::is_contained(numbers.getCollapsedSliceDims(), place->dimension))
-      continue;
-    if (indices.layout[meshDigit])
-      operand.layout[meshDigit] = std::nullopt;
-    else
+  TensorAssignment indices = assignment.inputs[1];
+  TensorAssignment written = result;
+  bool indexSideMoves =
+      !sharedDigits.empty() &&
+      movesIndexSide(SmallVector<Type>{getLocalType(operand, elementType)},
+                     SmallVector<Type>{getLocalType(indices, indexType),
+                                       getLocalType(result, elementType)});
+  for (size_t meshDigit : sharedDigits) {
+    if (indexSideMoves) {
+      indices.layout[meshDigit] = std::nullopt;
+      written.layout[meshDigit] = std::nullopt;
       reducedDigits.push_back(meshDigit);
+    } else {
+      operand.layout[meshDigit] = std::nullopt;
+    }
   }
-  if (!sameTensorAssignment(operand, assignment.inputs[0])) {
-    operand.localOrder = getNaturalLocalOrder(operand.dims, operand.layout);
-    FailureOr<Value> gathered = buildRelayoutCollective(
-        builder, loc, context.mesh, assignment.mesh, assignment.inputs[0],
-        operand, localOperand, getLocalType(operand, elementType));
+  llvm::sort(reducedDigits);
+  // Replicates `local`, laid out as `from`, as `to`.
+  auto replicate = [&](const TensorAssignment &from, TensorAssignment &to,
+                       Value &local, Type type) -> LogicalResult {
+    if (sameTensorAssignment(from, to))
+      return success();
+    to.localOrder = getNaturalLocalOrder(to.dims, to.layout);
+    FailureOr<Value> gathered =
+        buildRelayoutCollective(builder, loc, context.mesh, assignment.mesh,
+                                from, to, local, getLocalType(to, type));
     if (failed(gathered))
       return failure();
-    localOperand = *gathered;
-  }
+    local = *gathered;
+    return success();
+  };
+  if (failed(replicate(assignment.inputs[0], operand, localOperand,
+                       elementType)) ||
+      failed(replicate(assignment.inputs[1], indices, localIndices, indexType)))
+    return failure();
+  if (indexSideMoves)
+    written.localOrder = getNaturalLocalOrder(written.dims, written.layout);
+  RankedTensorType resultType = getLocalType(written, elementType);
   auto localOperandType = cast<RankedTensorType>(localOperand.getType());
 
   // A whole dimension's slice is the device's whole tile of it.
@@ -183,8 +216,9 @@ FailureOr<SmallVector<Value>> gatherLower(LoweringContext &context,
     std::shared_ptr<Region> sum =
         buildReductionBody(stablehlo::ReduceOpKind::Add, elementType);
     FailureOr<Value> reduced = buildRelayoutCollective(
-        builder, loc, context.mesh, assignment.mesh, result, result, local,
-        resultType, RelayoutReduction(reducedDigits, *sum));
+        builder, loc, context.mesh, assignment.mesh, written, result, local,
+        getLocalType(result, elementType),
+        RelayoutReduction(reducedDigits, *sum));
     if (failed(reduced))
       return failure();
     local = *reduced;
@@ -200,7 +234,7 @@ void registerGatherKind(GrammarRegistry &registry) {
   entry.lower = gatherLower;
   // A gather that holds no indexed collapsed dimension on the mesh is the
   // same local gather on every device, which Shardy lowers on any mesh. One
-  // that does reduces over it (selectsLoweringOnlyBaseCase).
+  // that does communicates over it (selectsLoweringOnlyBaseCase).
   entry.needsBaseCase = [](Operation *, ArrayRef<int64_t>) { return false; };
   // The indexed collapsed dimensions, which Shardy's rule makes reductions.
   entry.terminalFactors = [](Operation *op, sdy::OpShardingRuleAttr rule) {
