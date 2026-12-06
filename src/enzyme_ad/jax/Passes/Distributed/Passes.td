@@ -3448,4 +3448,41 @@ def LowerFftToDotPass
   }];
 }
 
+def LegalizeCollectiveGroupsPass
+    : Pass<"distributed-legalize-collective-groups", "::mlir::ModuleOp"> {
+  let summary = "Rewrites an exported program's collectives whose groups the "
+                "mesh's runtime does not run into chains it runs.";
+  let dependentDialects = ["mlir::stablehlo::StablehloDialect"];
+  let options = [
+    Option<"summary", "summary", "bool", "false",
+           "Report a remark on the module counting the collectives rewritten "
+           "and left, and the collective_permutes, which are not rewritten">,
+  ];
+  let description = [{
+    For runtimes that run only some collective groups (trn2's NeuronLink
+    torus), run on a per-device StableHLO program from any partitioner. It
+    reads the module's unique distributed.PhysicalMesh; one without
+    collective_groups runs every group, and the program is left unchanged.
+
+    Every all_gather, all_reduce, reduce_scatter and all_to_all is decoded
+    onto the mesh's digits as the exported-program scorer decodes it
+    (HloCollectiveDecoding.h). One whose groups the rule rejects
+    (admitsGroup, CollectiveCost.h) becomes one collective per digit of its
+    group, each the footprint of that digit, so a digit the rule rejects on
+    its own is carried by the ring enclosing it as the search's lowering
+    carries it (CollectivePrimitiveBuilders.h). The chain delivers what the
+    op delivered: all_gather gathers the minor digit first, reduce_scatter
+    scatters the major digit first, and all_to_all exchanges each digit
+    between dimensions split out of its split and concat dimensions.
+    Variadic ops are rewritten per operand. New collectives get channel
+    handles above every handle in the module.
+
+    An op is left unchanged, with a warning saying why, when its groups are
+    not all products of the same digits listed in ascending device-id order
+    covering every device once, when a digit lies on no ring the rule runs,
+    or when a reduction carried by its ring has no identity. Admitted ops
+    and collective_permutes are left unchanged.
+  }];
+}
+
 #endif // ENZYME_AD_JAX_DISTRIBUTED_PASSES

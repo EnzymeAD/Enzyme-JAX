@@ -1,0 +1,212 @@
+// RUN: enzymexlamlir-opt --split-input-file --distributed-legalize-collective-groups --verify-diagnostics %s | FileCheck %s
+
+// distributed-legalize-collective-groups rewrites a per-device program's
+// collective whose group the mesh's runtime does not run into one collective
+// per digit of that group. A digit the runtime does not run on its own is
+// carried by its enclosing ring, as distributed-lower-collectives carries it
+// (lower_collectives_off_ring.mlir). The trn2.48xlarge mesh has chip rows
+// (id stride 16) and chip columns (id stride 4) on rings of 4 and 4 cores per
+// chip on a switch.
+
+// An all-gather over {0, 8, 16, 24}, rows {0, 1} by columns {0, 2}: the
+// strided column digit, the minor one, is gathered first over the column ring
+// keeping its coset; then the linked row pair. New channels start above the
+// module's largest, 5.
+// CHECK-LABEL: module @gather_trn2_two_axes
+// CHECK: %[[RING:.*]] = "stablehlo.all_gather"
+// CHECK-SAME: all_gather_dim = 1
+// CHECK-SAME: handle = 6, type = 1
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 4, 8, 12], [1, 5, 9, 13],
+// CHECK-SAME: -> tensor<2x32xf32>
+// CHECK: %[[SPLIT:.*]] = stablehlo.reshape %[[RING]] : (tensor<2x32xf32>) -> tensor<2x1x2x2x8xf32>
+// CHECK: %[[KEPT:.*]] = stablehlo.dynamic_slice %[[SPLIT]], {{.*}} sizes = [2, 1, 2, 1, 8]
+// CHECK: %[[COLUMNS:.*]] = stablehlo.reshape %[[KEPT]] : (tensor<2x1x2x1x8xf32>) -> tensor<2x16xf32>
+// CHECK: %[[ROWS:.*]] = "stablehlo.all_gather"(%[[COLUMNS]])
+// CHECK-SAME: handle = 7, type = 1
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 16], [1, 17],
+// CHECK-SAME: -> tensor<2x32xf32>
+// CHECK: return %[[ROWS]]
+module @gather_trn2_two_axes attributes {mhlo.num_partitions = 64 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 16>, !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring", "switch"], collective_groups = {}}
+  func.func @main(%x: tensor<2x8xf32>) -> tensor<2x32xf32> {
+    %r = "stablehlo.all_gather"(%x) <{all_gather_dim = 1 : i64, channel_handle = #stablehlo.channel_handle<handle = 5, type = 1>, replica_groups = dense<[[0, 8, 16, 24], [1, 9, 17, 25], [2, 10, 18, 26], [3, 11, 19, 27], [4, 12, 20, 28], [5, 13, 21, 29], [6, 14, 22, 30], [7, 15, 23, 31], [32, 40, 48, 56], [33, 41, 49, 57], [34, 42, 50, 58], [35, 43, 51, 59], [36, 44, 52, 60], [37, 45, 53, 61], [38, 46, 54, 62], [39, 47, 55, 63]]> : tensor<16x4xi64>, use_global_device_ids}> : (tensor<2x8xf32>) -> tensor<2x32xf32>
+    return %r : tensor<2x32xf32>
+  }
+}
+
+// -----
+
+// An all-gather over the stride-2 pair digit of a ring of 8: four cosets, two
+// above and two below the gathered digit.
+// CHECK-LABEL: module @gather_ring_two_cosets_each_side
+// CHECK: %[[RING:.*]] = "stablehlo.all_gather"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 1, 2, 3, 4, 5, 6, 7]]> : tensor<1x8xi64>
+// CHECK: %[[SPLIT:.*]] = stablehlo.reshape %[[RING]] : (tensor<24xf32>) -> tensor<2x2x2x3xf32>
+// CHECK: stablehlo.dynamic_slice %[[SPLIT]], {{.*}} sizes = [1, 2, 1, 3]
+// CHECK-NOT: stablehlo.all_gather
+module @gather_ring_two_cosets_each_side attributes {mhlo.num_partitions = 8 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<8, 1>] {axis_topologies = ["ring"], collective_groups = {}}
+  func.func @main(%x: tensor<3xf32>) -> tensor<6xf32> {
+    %r = "stablehlo.all_gather"(%x) <{all_gather_dim = 0 : i64, channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, replica_groups = dense<[[0, 2], [1, 3], [4, 6], [5, 7]]> : tensor<4x2xi64>, use_global_device_ids}> : (tensor<3xf32>) -> tensor<6xf32>
+    return %r : tensor<6xf32>
+  }
+}
+
+// -----
+
+// A variadic all-reduce over the whole row ring by columns {0, 2}: per
+// operand, one all-reduce over the row ring and one over the column ring on
+// one slot per coset, the add's identity in the other.
+// CHECK-LABEL: module @all_reduce_trn2_variadic
+// CHECK: func.func @main(%[[X:.*]]: tensor<4xf32>, %[[Y:.*]]: tensor<2x3xf32>)
+// CHECK: %[[XROWS:.*]] = "stablehlo.all_reduce"(%[[X]])
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 16, 32, 48], [1, 17, 33, 49],
+// CHECK: stablehlo.add
+// CHECK: stablehlo.dynamic_update_slice
+// CHECK: "stablehlo.all_reduce"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 4, 8, 12], [1, 5, 9, 13],
+// CHECK: }) : (tensor<2x4xf32>) -> tensor<2x4xf32>
+// CHECK: stablehlo.dynamic_slice
+// CHECK: "stablehlo.all_reduce"(%[[Y]])
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 16, 32, 48],
+// CHECK: "stablehlo.all_reduce"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 4, 8, 12],
+// CHECK: }) : (tensor<2x2x3xf32>) -> tensor<2x2x3xf32>
+module @all_reduce_trn2_variadic attributes {mhlo.num_partitions = 64 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 16>, !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring", "switch"], collective_groups = {}}
+  func.func @main(%x: tensor<4xf32>, %y: tensor<2x3xf32>) -> (tensor<4xf32>, tensor<2x3xf32>) {
+    %r:2 = "stablehlo.all_reduce"(%x, %y) <{channel_handle = #stablehlo.channel_handle<handle = 7, type = 1>, replica_groups = dense<[[0, 8, 16, 24, 32, 40, 48, 56], [1, 9, 17, 25, 33, 41, 49, 57], [2, 10, 18, 26, 34, 42, 50, 58], [3, 11, 19, 27, 35, 43, 51, 59], [4, 12, 20, 28, 36, 44, 52, 60], [5, 13, 21, 29, 37, 45, 53, 61], [6, 14, 22, 30, 38, 46, 54, 62], [7, 15, 23, 31, 39, 47, 55, 63]]> : tensor<8x8xi64>, use_global_device_ids}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<4xf32>, tensor<2x3xf32>) -> (tensor<4xf32>, tensor<2x3xf32>)
+    return %r#0, %r#1 : tensor<4xf32>, tensor<2x3xf32>
+  }
+}
+
+// -----
+
+// A reduce-scatter over {0, 8, 16, 24}: the row pair, the major digit, is
+// scattered first; then the strided column digit over the column ring on one
+// slot per coset.
+// CHECK-LABEL: module @reduce_scatter_trn2_two_axes
+// CHECK: %[[ROWS:.*]] = "stablehlo.reduce_scatter"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 16], [1, 17],
+// CHECK-SAME: scatter_dimension = 1
+// CHECK: -> tensor<3x4xf32>
+// CHECK: %[[SLOT:.*]] = stablehlo.reshape %[[ROWS]] : (tensor<3x4xf32>) -> tensor<3x1x2x1x2xf32>
+// CHECK: %[[SLOTS:.*]] = stablehlo.dynamic_update_slice %{{.*}}, %[[SLOT]]
+// CHECK: %[[FLAT:.*]] = stablehlo.reshape %[[SLOTS]] : (tensor<3x1x2x2x2xf32>) -> tensor<3x8xf32>
+// CHECK: "stablehlo.reduce_scatter"(%[[FLAT]])
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 4, 8, 12], [1, 5, 9, 13],
+// CHECK: -> tensor<3x2xf32>
+module @reduce_scatter_trn2_two_axes attributes {mhlo.num_partitions = 64 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 16>, !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring", "switch"], collective_groups = {}}
+  func.func @main(%x: tensor<3x8xf32>) -> tensor<3x2xf32> {
+    %r = "stablehlo.reduce_scatter"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>, replica_groups = dense<[[0, 8, 16, 24], [1, 9, 17, 25], [2, 10, 18, 26], [3, 11, 19, 27], [4, 12, 20, 28], [5, 13, 21, 29], [6, 14, 22, 30], [7, 15, 23, 31], [32, 40, 48, 56], [33, 41, 49, 57], [34, 42, 50, 58], [35, 43, 51, 59], [36, 44, 52, 60], [37, 45, 53, 61], [38, 46, 54, 62], [39, 47, 55, 63]]> : tensor<16x4xi64>, scatter_dimension = 1 : i64, use_global_device_ids}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    %s = stablehlo.add %a, %b : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<3x8xf32>) -> tensor<3x2xf32>
+    return %r : tensor<3x2xf32>
+  }
+}
+
+// -----
+
+// An all-to-all over the whole row ring by columns {0, 2}, split dimension 0
+// and concat dimension 1: the split dimension becomes [rows, columns, rest]
+// and two unit dimensions go before the concat dimension. The row ring
+// exchanges directly; the column digit on its ring, one slot per coset.
+// CHECK-LABEL: module @all_to_all_trn2_two_axes
+// CHECK: %[[DIGITS:.*]] = stablehlo.reshape %{{.*}} : (tensor<16x3xf32>) -> tensor<4x2x2x1x1x3xf32>
+// CHECK: %[[ROWS:.*]] = "stablehlo.all_to_all"(%[[DIGITS]])
+// CHECK-SAME: concat_dimension = 3
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 16, 32, 48],
+// CHECK-SAME: split_count = 4 : i64, split_dimension = 0
+// CHECK: "stablehlo.all_to_all"
+// CHECK-SAME: concat_dimension = 4
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 4, 8, 12],
+// CHECK-SAME: split_count = 4 : i64, split_dimension = 1
+// CHECK: stablehlo.dynamic_slice
+// CHECK: stablehlo.reshape %{{.*}} -> tensor<2x24xf32>
+module @all_to_all_trn2_two_axes attributes {mhlo.num_partitions = 64 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 16>, !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring", "switch"], collective_groups = {}}
+  func.func @main(%x: tensor<16x3xf32>) -> tensor<2x24xf32> {
+    %r = "stablehlo.all_to_all"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 3, type = 1>, concat_dimension = 1 : i64, replica_groups = dense<[[0, 8, 16, 24, 32, 40, 48, 56], [1, 9, 17, 25, 33, 41, 49, 57], [2, 10, 18, 26, 34, 42, 50, 58], [3, 11, 19, 27, 35, 43, 51, 59], [4, 12, 20, 28, 36, 44, 52, 60], [5, 13, 21, 29, 37, 45, 53, 61], [6, 14, 22, 30, 38, 46, 54, 62], [7, 15, 23, 31, 39, 47, 55, 63]]> : tensor<8x8xi64>, split_count = 8 : i64, split_dimension = 0 : i64}> : (tensor<16x3xf32>) -> tensor<2x24xf32>
+    return %r : tensor<2x24xf32>
+  }
+}
+
+// -----
+
+// An all-to-all over {0, 1, 4, 5}, two digits of one ring of 8, splitting and
+// concatenating one dimension: the stride-4 digit is exchanged over the ring
+// on one slot per coset, the linked pair directly, each on its own block.
+// CHECK-LABEL: module @all_to_all_ring_same_dimension
+// CHECK: stablehlo.reshape %{{.*}} : (tensor<4x3xf32>) -> tensor<2x2x1x3xf32>
+// CHECK: "stablehlo.all_to_all"
+// CHECK-SAME: concat_dimension = 0
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 1, 2, 3, 4, 5, 6, 7]]>
+// CHECK-SAME: split_dimension = 0
+// CHECK: stablehlo.dynamic_slice
+// CHECK: "stablehlo.all_to_all"
+// CHECK-SAME: concat_dimension = 1
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 1], [2, 3], [4, 5], [6, 7]]>
+// CHECK-SAME: split_dimension = 1
+module @all_to_all_ring_same_dimension attributes {mhlo.num_partitions = 8 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<8, 1>] {axis_topologies = ["ring"], collective_groups = {}}
+  func.func @main(%x: tensor<4x3xf32>) -> tensor<4x3xf32> {
+    %r = "stablehlo.all_to_all"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, concat_dimension = 0 : i64, replica_groups = dense<[[0, 1, 4, 5], [2, 3, 6, 7]]> : tensor<2x4xi64>, split_count = 4 : i64, split_dimension = 0 : i64}> : (tensor<4x3xf32>) -> tensor<4x3xf32>
+    return %r : tensor<4x3xf32>
+  }
+}
+
+// -----
+
+// A group the runtime runs (rows {0, 1} by columns {0, 1}, a ring of four
+// chips) is left as it is.
+// CHECK-LABEL: module @negative_admitted_trn2
+// CHECK: "stablehlo.all_gather"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 4, 16, 20],
+// CHECK-NOT: stablehlo.all_gather
+module @negative_admitted_trn2 attributes {mhlo.num_partitions = 64 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 16>, !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring", "switch"], collective_groups = {}}
+  func.func @main(%x: tensor<8xf32>) -> tensor<32xf32> {
+    %r = "stablehlo.all_gather"(%x) <{all_gather_dim = 0 : i64, channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, replica_groups = dense<[[0, 4, 16, 20], [1, 5, 17, 21], [2, 6, 18, 22], [3, 7, 19, 23], [8, 12, 24, 28], [9, 13, 25, 29], [10, 14, 26, 30], [11, 15, 27, 31], [32, 36, 48, 52], [33, 37, 49, 53], [34, 38, 50, 54], [35, 39, 51, 55], [40, 44, 56, 60], [41, 45, 57, 61], [42, 46, 58, 62], [43, 47, 59, 63]]> : tensor<16x4xi64>, use_global_device_ids}> : (tensor<8xf32>) -> tensor<32xf32>
+    return %r : tensor<32xf32>
+  }
+}
+
+// -----
+
+// Without collective_groups every group is run: the off-ring all-gather of
+// @gather_trn2_two_axes is left as it is.
+// CHECK-LABEL: module @negative_no_collective_groups
+// CHECK: "stablehlo.all_gather"
+// CHECK-SAME: replica_groups = dense<{{\[}}[0, 8, 16, 24],
+// CHECK-NOT: stablehlo.all_gather
+module @negative_no_collective_groups attributes {mhlo.num_partitions = 64 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 16>, !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring", "switch"]}
+  func.func @main(%x: tensor<2x8xf32>) -> tensor<2x32xf32> {
+    %r = "stablehlo.all_gather"(%x) <{all_gather_dim = 1 : i64, channel_handle = #stablehlo.channel_handle<handle = 5, type = 1>, replica_groups = dense<[[0, 8, 16, 24], [1, 9, 17, 25], [2, 10, 18, 26], [3, 11, 19, 27], [4, 12, 20, 28], [5, 13, 21, 29], [6, 14, 22, 30], [7, 15, 23, 31], [32, 40, 48, 56], [33, 41, 49, 57], [34, 42, 50, 58], [35, 43, 51, 59], [36, 44, 52, 60], [37, 45, 53, 61], [38, 46, 54, 62], [39, 47, 55, 63]]> : tensor<16x4xi64>, use_global_device_ids}> : (tensor<2x8xf32>) -> tensor<2x32xf32>
+    return %r : tensor<2x32xf32>
+  }
+}
+
+// -----
+
+// A group listing its members out of ascending order is left as it is, with
+// a warning: the chain would order the gathered shards differently.
+// CHECK-LABEL: module @negative_descending_members
+// CHECK: "stablehlo.all_gather"
+// CHECK-SAME: replica_groups = dense<{{\[}}[8, 0, 24, 16],
+// CHECK-NOT: stablehlo.all_gather
+module @negative_descending_members attributes {mhlo.num_partitions = 64 : i32, mhlo.num_replicas = 1 : i32} {
+  distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<4, 16>, !distributed.physical_comm_axis<4, 4>, !distributed.physical_comm_axis<4, 1>] {axis_topologies = ["ring", "ring", "switch"], collective_groups = {}}
+  func.func @main(%x: tensor<2x8xf32>) -> tensor<2x32xf32> {
+    // expected-warning @+1 {{a group does not list its devices in ascending order}}
+    %r = "stablehlo.all_gather"(%x) <{all_gather_dim = 1 : i64, channel_handle = #stablehlo.channel_handle<handle = 5, type = 1>, replica_groups = dense<[[8, 0, 24, 16], [1, 9, 17, 25], [2, 10, 18, 26], [3, 11, 19, 27], [4, 12, 20, 28], [5, 13, 21, 29], [6, 14, 22, 30], [7, 15, 23, 31], [32, 40, 48, 56], [33, 41, 49, 57], [34, 42, 50, 58], [35, 43, 51, 59], [36, 44, 52, 60], [37, 45, 53, 61], [38, 46, 54, 62], [39, 47, 55, 63]]> : tensor<16x4xi64>, use_global_device_ids}> : (tensor<2x8xf32>) -> tensor<2x32xf32>
+    return %r : tensor<2x32xf32>
+  }
+}
