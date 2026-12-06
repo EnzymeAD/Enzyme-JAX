@@ -63,9 +63,10 @@ module @in_place {
 // CHECK-LABEL: remark: memory: capacity none
 // CHECK-NEXT: point 0 step 0: held 1156 copies []{{$}}
 // CHECK-NEXT: point 1 step 1: held 1156 copies []{{$}}
-// CHECK-NEXT: point 2 step 3: held 1156 copies []{{$}}
-// CHECK-NEXT: point 3 step 5: held 1668 copies []{{$}}
-// CHECK-NEXT: point 4 end: held 1156 copies []{{$}}
+// CHECK-NEXT: point 2 step 2: held 1156 copies []{{$}}
+// CHECK-NEXT: point 3 step 4: held 1156 copies []{{$}}
+// CHECK-NEXT: point 4 step 6: held 1668 copies []{{$}}
+// CHECK-NEXT: point 5 end: held 1156 copies []{{$}}
 // CHECK: remark: memory matches the parts
 module @in_place_chain {
   func.func public @main(%a: tensor<8x16xf32>, %u: tensor<1x16xf32>, %v: tensor<1x16xf32>, %i: tensor<i32>) -> tensor<8x16xf32> {
@@ -170,9 +171,10 @@ module @negative_argument {
 // CHECK-LABEL: remark: memory: capacity none
 // CHECK-NEXT: point 0 step 0: held 1156 copies []{{$}}
 // CHECK-NEXT: point 1 step 1: held 1156 copies []{{$}}
-// CHECK-NEXT: point 2 step 4: held 2180 copies []{{$}}
-// CHECK-NEXT: point 3 step 7: held 2180 copies []{{$}}
-// CHECK-NEXT: point 4 end: held 1156 copies []{{$}}
+// CHECK-NEXT: point 2 step 2: held 1156 copies []{{$}}
+// CHECK-NEXT: point 3 step 5: held 2180 copies []{{$}}
+// CHECK-NEXT: point 4 step 8: held 2180 copies []{{$}}
+// CHECK-NEXT: point 5 end: held 1156 copies []{{$}}
 // CHECK: remark: memory matches the parts
 module @negative_two_operands {
   func.func public @main(%a: tensor<8x16xf32>, %u: tensor<1x16xf32>, %v: tensor<1x16xf32>, %i: tensor<i32>) -> tensor<8x16xf32> {
