@@ -321,7 +321,7 @@ llvm::json::Object servedStallsToJson(const ServedStalls &served) {
 //   largestStall), or the largest before when no round won;
 // - the plain rollout's stalls' waits on resources;
 // - the finalist best by simulated time, and whether it is the answer.
-llvm::json::Object chunkWinnerToJson(const SearchCore::JudgedAnswer &judged,
+llvm::json::Object chunkWinnerToJson(const JudgedAnswer &judged,
                                      unsigned writtenRuns) {
   assert(judged.plainBest && "finalists are judged only when one is feasible");
   const JudgedRuns &runs = judged.finalist.judged;
@@ -1921,10 +1921,42 @@ AxisDecisions Evaluator::decisions(const Scored &scored) {
 // SearchCore
 //===----------------------------------------------------------------------===//
 
+FailureOr<const Heuristics *> HeuristicsMemo::of(const Scored &scored,
+                                                 Counters &counters) {
+  PlanId id = planId(scored.plan);
+  if (auto found = memo.find(id); found != memo.end())
+    return &found->second;
+  CpuTimer timer(counters.cpu.heuristics);
+  if (!unshardedSeconds) {
+    FailureOr<EventList> events = evaluator.events(Plan{}, Binding{});
+    if (failed(events))
+      return failure();
+    unshardedSeconds = events->infeasible
+                           ? std::vector<double>{}
+                           : kernelSecondsByStep(evaluator.getOrder(), *events);
+  }
+  FailureOr<Heuristics> computed =
+      heuristics(evaluator, scored, *unshardedSeconds);
+  if (failed(computed))
+    return failure();
+  return &memo.emplace(std::move(id), std::move(*computed)).first->second;
+}
+
+FailureOr<llvm::ArrayRef<bool>>
+HeuristicsMemo::criticalSteps(const Scored &scored, Counters &counters) {
+  if (!scored.feasible())
+    return llvm::ArrayRef<bool>{};
+  FailureOr<const Heuristics *> scores = of(scored, counters);
+  if (failed(scores))
+    return failure();
+  return llvm::ArrayRef<bool>((*scores)->criticalSteps);
+}
+
 SearchCore::SearchCore(const Settings &settings, Evaluator &evaluator)
     : settings(settings), evaluator(evaluator), rng(settings.seed),
       neighborhoods(
-          kernelNeighborhoods(evaluator.getOrder(), evaluator.getStepAxes())) {
+          kernelNeighborhoods(evaluator.getOrder(), evaluator.getStepAxes())),
+      heuristicsMemo(evaluator) {
   assert(!settings.destroys.empty() && !settings.repairs.empty() &&
          "the option check refuses empty operator lists");
 }
@@ -2209,7 +2241,7 @@ FailureOr<bool> SearchCore::available(DestroyKind kind, const Scored &current) {
 FailureOr<Draft> SearchCore::destroy(DestroyKind kind, const Scored &current,
                                      unsigned size) {
   auto netOf = [&]() -> FailureOr<DigitScores> {
-    FailureOr<const Heuristics *> scores = heuristicsOf(current);
+    FailureOr<const Heuristics *> scores = heuristicsMemo.of(current, counters);
     if (failed(scores))
       return failure();
     return netScores(**scores);
@@ -2257,7 +2289,7 @@ FailureOr<Draft> SearchCore::destroy(DestroyKind kind, const Scored &current,
 }
 
 FailureOr<Draft> SearchCore::opportunityDestroy(const Scored &current) {
-  FailureOr<const Heuristics *> scores = heuristicsOf(current);
+  FailureOr<const Heuristics *> scores = heuristicsMemo.of(current, counters);
   if (failed(scores))
     return failure();
   DigitScores net = netScores(**scores);
@@ -2310,37 +2342,6 @@ FailureOr<const FixRanking *> SearchCore::fixesOf(const Scored &scored) {
   return &fixMemo.emplace(std::move(key), std::move(*ranking)).first->second;
 }
 
-FailureOr<const Heuristics *> SearchCore::heuristicsOf(const Scored &scored) {
-  PlanId id = planId(scored.plan);
-  if (auto found = heuristicsMemo.find(id); found != heuristicsMemo.end())
-    return &found->second;
-  CpuTimer timer(counters.cpu.heuristics);
-  if (!unshardedSeconds) {
-    FailureOr<EventList> events = evaluator.events(Plan{}, Binding{});
-    if (failed(events))
-      return failure();
-    unshardedSeconds = events->infeasible
-                           ? std::vector<double>{}
-                           : kernelSecondsByStep(evaluator.getOrder(), *events);
-  }
-  FailureOr<Heuristics> computed =
-      heuristics(evaluator, scored, *unshardedSeconds);
-  if (failed(computed))
-    return failure();
-  return &heuristicsMemo.emplace(std::move(id), std::move(*computed))
-              .first->second;
-}
-
-FailureOr<llvm::ArrayRef<bool>>
-SearchCore::criticalStepsOf(const Scored &scored) {
-  if (!scored.feasible())
-    return llvm::ArrayRef<bool>{};
-  FailureOr<const Heuristics *> scores = heuristicsOf(scored);
-  if (failed(scores))
-    return failure();
-  return llvm::ArrayRef<bool>((*scores)->criticalSteps);
-}
-
 EstimateSources SearchCore::estimateSources() {
   EstimateSources sources = evaluator.estimateSources();
   sources.counts = &counters.estimates;
@@ -2365,7 +2366,8 @@ FailureOr<Plan> SearchCore::estimatedRepair(RepairKind kind,
                                             const Scored &parent) {
   // The parent's critical steps are read outside the estimates' timer, so
   // that their CPU stays under cpu.heuristics.
-  FailureOr<llvm::ArrayRef<bool>> criticalSteps = criticalStepsOf(parent);
+  FailureOr<llvm::ArrayRef<bool>> criticalSteps =
+      heuristicsMemo.criticalSteps(parent, counters);
   if (failed(criticalSteps))
     return failure();
   CpuTimer timer(counters.cpu.estimates);
@@ -2627,57 +2629,23 @@ FailureOr<const Scored *> SearchCore::run() {
   endEpisode(/*restarted=*/false);
   if (!evaluator.judgesFinalists() || !best->feasible())
     return best;
-  FailureOr<const Scored *> answer = judgeFinalists();
-  if (succeeded(answer))
-    traceBest(**answer, ConvergenceTrace::Source::Finish, /*previous=*/nullptr);
-  return answer;
-}
-
-ConvergenceTrace::Standing SearchCore::standingOf(const Scored &scored) const {
-  ConvergenceTrace::Standing standing{scored.uid, std::nullopt, 0};
-  if (scored.feasible()) {
-    standing.time = scored.record.rankTime();
-    standing.overflow = scored.record.overflow;
-  }
-  return standing;
+  FailureOr<JudgedAnswer> answer = judgeFinalists(evaluator, counters);
+  if (failed(answer))
+    return failure();
+  judged = std::move(*answer);
+  traceBest(judged->scored, ConvergenceTrace::Source::Finish,
+            /*previous=*/nullptr);
+  return &judged->scored;
 }
 
 ConvergenceTrace::Effort SearchCore::effortSoFar() const {
-  ConvergenceTrace::Effort effort;
-  effort.moves = counters.moves;
-  effort.rollouts = counters.rollouts;
-  effort.plans = counters.plans;
-  effort.restarts = counters.restarts;
-  // cpu.logging also holds the parts read for memory-check and check-parts.
-  effort.cpuSeconds = processSeconds() - startCpu - counters.cpu.logging;
-  effort.elapsedSeconds = std::chrono::duration<double>(
-                              std::chrono::steady_clock::now() - startTime)
-                              .count();
-  effort.answers = evaluator.sparseAnswers();
-#if defined(__linux__)
-  // ru_maxrss is in kilobytes on Linux.
-  struct rusage usage;
-  if (getrusage(RUSAGE_SELF, &usage) == 0)
-    effort.peakResidentBytes = static_cast<uint64_t>(usage.ru_maxrss) * 1024;
-#endif
-  return effort;
+  return effortSince(startTime, startCpu, counters, evaluator);
 }
 
 void SearchCore::traceBest(const Scored &found, ConvergenceTrace::Source source,
                            const Scored *previous) {
-  std::optional<double> gain;
-  if (previous && previous->feasible() && found.feasible() &&
-      previous->record.overflow == found.record.overflow) {
-    // `found` ranks below `previous` at equal overflow, so `previous`'s time
-    // is positive.
-    assert(previous->record.rankTime() > 0 && "a new best ranks lower");
-    gain = (previous->record.rankTime() - found.record.rankTime()) /
-           previous->record.rankTime();
-  }
-  ConvergenceTrace::Standing standing = standingOf(found);
-  bool significant =
-      isSignificantBest(trace, standing, source, settings.earlyStop.epsilon);
-  trace.bests.push_back({standing, source, gain, significant, effortSoFar()});
+  appendBest(trace, found, source, previous, settings.earlyStop.epsilon,
+             effortSoFar());
 }
 
 bool SearchCore::stopsEarly() {
@@ -2734,13 +2702,69 @@ void SearchCore::endEpisode(bool restarted) {
                             counters.moves, counters.rollouts, restarted});
 }
 
-FailureOr<const Scored *> SearchCore::judgeFinalists() {
+//===----------------------------------------------------------------------===//
+// Shared by the search strategies
+//===----------------------------------------------------------------------===//
+
+ConvergenceTrace::Standing standingOf(const Scored &scored) {
+  ConvergenceTrace::Standing standing{scored.uid, std::nullopt, 0};
+  if (scored.feasible()) {
+    standing.time = scored.record.rankTime();
+    standing.overflow = scored.record.overflow;
+  }
+  return standing;
+}
+
+ConvergenceTrace::Effort
+effortSince(std::chrono::steady_clock::time_point start, double startCpu,
+            const Counters &counters, const Evaluator &evaluator) {
+  ConvergenceTrace::Effort effort;
+  effort.moves = counters.moves;
+  effort.rollouts = counters.rollouts;
+  effort.plans = counters.plans;
+  effort.restarts = counters.restarts;
+  // cpu.logging also holds the parts read for memory-check and check-parts.
+  effort.cpuSeconds = processSeconds() - startCpu - counters.cpu.logging;
+  effort.elapsedSeconds =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+          .count();
+  effort.answers = evaluator.sparseAnswers();
+#if defined(__linux__)
+  // ru_maxrss is in kilobytes on Linux.
+  struct rusage usage;
+  if (getrusage(RUSAGE_SELF, &usage) == 0)
+    effort.peakResidentBytes = static_cast<uint64_t>(usage.ru_maxrss) * 1024;
+#endif
+  return effort;
+}
+
+void appendBest(ConvergenceTrace &trace, const Scored &found,
+                ConvergenceTrace::Source source, const Scored *previous,
+                double epsilon, const ConvergenceTrace::Effort &effort) {
+  std::optional<double> gain;
+  if (previous && previous->feasible() && found.feasible() &&
+      previous->record.overflow == found.record.overflow) {
+    // `found` ranks below `previous` at equal overflow, so `previous`'s time
+    // is positive.
+    assert(previous->record.rankTime() > 0 && "a new best ranks lower");
+    gain = (previous->record.rankTime() - found.record.rankTime()) /
+           previous->record.rankTime();
+  }
+  ConvergenceTrace::Standing standing = standingOf(found);
+  bool significant = isSignificantBest(trace, standing, source, epsilon);
+  trace.bests.push_back({standing, source, gain, significant, effort});
+}
+
+FailureOr<JudgedAnswer> judgeFinalists(Evaluator &evaluator,
+                                       Counters &counters) {
   auto rank = [](const Scored &scored) {
     return std::make_tuple(scored.record.overflow, scored.record.time,
                            scored.uid);
   };
   Evaluator::Finalists finalists =
       evaluator.finalists(evaluator.getChunkOptions().finalists);
+  assert(!finalists.plans.empty() && "the search holds a feasible plan");
+  std::optional<JudgedAnswer> judged;
   for (const Scored *finalist : finalists.plans) {
     FailureOr<Evaluator::JudgedFinalist> found =
         evaluator.judgeFinalist(*finalist, counters);
@@ -2754,58 +2778,57 @@ FailureOr<const Scored *> SearchCore::judgeFinalists() {
       judged = JudgedAnswer{std::move(scored), std::move(*found),
                             finalists.plainBest};
   }
-  return &judged->scored;
+  return std::move(*judged);
 }
 
 //===----------------------------------------------------------------------===//
 // Entry point
 //===----------------------------------------------------------------------===//
 
-FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
-                                    const LnsOptions &options) {
-  double cpuStart = processSeconds();
-  auto wallStart = std::chrono::steady_clock::now();
-  FailureOr<std::unique_ptr<Evaluator>> evaluator = Evaluator::build(
-      module, options.dumpKernelModulesTo, options.partCache, options.units,
-      options.partsCheck, options.memory, options.partKeyFault, options.chunks,
-      options.rolloutOrder);
-  if (failed(evaluator))
-    return failure();
-  SearchCore core(options.settings, **evaluator);
-  FailureOr<const Scored *> answer = core.run();
-  if (failed(answer))
-    return failure();
+FailureOr<std::unique_ptr<Evaluator>>
+buildEvaluator(ModuleOp module, const LnsOptions &options) {
+  return Evaluator::build(module, options.dumpKernelModulesTo,
+                          options.partCache, options.units, options.partsCheck,
+                          options.memory, options.partKeyFault, options.chunks,
+                          options.rolloutOrder);
+}
+
+FailureOr<LnsWinner>
+finishSearch(ModuleOp module, const LnsOptions &options, Evaluator &evaluator,
+             const Scored &answer, Counters counters,
+             const ConvergenceTrace &trace, const JudgedAnswer *judged,
+             double cpuStart, std::chrono::steady_clock::time_point wallStart) {
+  assert((!judged || &answer == &judged->scored) &&
+         "the chunk runs written are the judged answer's");
   // Each pricing step checks for faults as it ends; this check catches a
   // fault from any pricing outside those steps before the answer is reported.
-  if (failed((*evaluator)->checkUnitPricing("the search's last move")))
+  if (failed(evaluator.checkUnitPricing("the search's last move")))
     return failure();
-  Counters counters = core.getCounters();
-  counters.cpu.memory += (*evaluator)->getMemoryBuildSeconds();
-  bool accountsMemory = (*evaluator)->accountsMemory();
-  std::optional<uint64_t> capacity = (*evaluator)->getMachine().capacity;
-  bool feasible = (*answer)->feasible();
+  counters.cpu.memory += evaluator.getMemoryBuildSeconds();
+  bool accountsMemory = evaluator.accountsMemory();
+  std::optional<uint64_t> capacity = evaluator.getMachine().capacity;
+  bool feasible = answer.feasible();
   // The answer's units as the sparse deriver priced them in the search.
   // Search mode doesn't write the unit level of the cost cache, so they are
   // kept there for distributed-manifest-units.
   std::optional<llvm::json::Array> winnerUnits;
   // The answer's runs are written only where the program emits its chunks.
-  const std::optional<SearchCore::JudgedAnswer> &judged = core.getJudged();
   bool writesChunks = feasible && judged &&
                       !judged->finalist.judged.runs.empty() &&
-                      (*evaluator)->getMachine().overlap == Overlap::Emit;
+                      evaluator.getMachine().overlap == Overlap::Emit;
   std::vector<ChunkWrite> chunkWrites;
   SmallVector<bool> writtenRuns;
   if ((options.units.plans == UnitPlans::Sparse && feasible) || writesChunks) {
-    FailureOr<LeafParts> parts = (*evaluator)->answerParts(**answer);
+    FailureOr<LeafParts> parts = evaluator.answerParts(answer);
     if (failed(parts))
       return failure();
     if (writesChunks)
       chunkWrites = lns::chunkWrites(
           judged->finalist.events, judged->finalist.judged.runs,
-          (*evaluator)->getOrder(), (*evaluator)->getProgram(), *parts,
+          evaluator.getOrder(), evaluator.getProgram(), *parts,
           options.chunks.runs.maxChunks, &writtenRuns);
     if (options.units.plans == UnitPlans::Sparse && feasible) {
-      (*evaluator)->keepSparseAnswers(**answer, *parts);
+      evaluator.keepSparseAnswers(answer, *parts);
       winnerUnits.emplace();
       for (const KernelPart &part : parts->kernels)
         if (part.cost.unit)
@@ -2820,17 +2843,15 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
   bool writesOrder =
       !(writesChunks && options.rolloutOrder == RolloutOrder::List);
   // The schedule is measured for the log alone.
-  bool logs = (*evaluator)->getLoggingRoot().has_value();
+  bool logs = evaluator.getLoggingRoot().has_value();
   if (options.scheduleWinner && feasible && (writesOrder || logs)) {
-    FailureOr<WinnerSchedule> scheduled =
-        (*evaluator)
-            ->winnerSchedule(**answer, /*measure=*/logs,
-                             counters.cpu.simulation);
+    FailureOr<WinnerSchedule> scheduled = evaluator.winnerSchedule(
+        answer, /*measure=*/logs, counters.cpu.simulation);
     if (failed(scheduled))
       return failure();
     winnerSchedule = std::move(*scheduled);
   }
-  if (const std::optional<std::string> &root = (*evaluator)->getLoggingRoot()) {
+  if (const std::optional<std::string> &root = evaluator.getLoggingRoot()) {
     std::chrono::duration<double> wall =
         std::chrono::steady_clock::now() - wallStart;
     std::optional<llvm::json::Object> chunkWinner;
@@ -2840,14 +2861,13 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
     if (options.chunks.mode == ChunkMode::Search)
       chunkRefine = options.chunks.refine;
     if (failed(writeLnsMainInfo(
-            module, *root, (*evaluator)->getProgram().axes.size(), **answer,
-            options.settings, counters, core.getTrace(),
-            (*evaluator)->getPartCache(), (*evaluator)->getMedianPartCache(),
-            (*evaluator)->getSparseStats(), winnerUnits, accountsMemory,
-            capacity, (*evaluator)->getChunkCounters(), chunkRefine,
-            (*evaluator)->creditRankings(), (*evaluator)->getChunkStudy(),
-            (*evaluator)->getServedStalls(), std::move(chunkWinner),
-            (*evaluator)->getScheduleCounts(),
+            module, *root, evaluator.getProgram().axes.size(), answer,
+            options.settings, counters, trace, evaluator.getPartCache(),
+            evaluator.getMedianPartCache(), evaluator.getSparseStats(),
+            winnerUnits, accountsMemory, capacity, evaluator.getChunkCounters(),
+            chunkRefine, evaluator.creditRankings(), evaluator.getChunkStudy(),
+            evaluator.getServedStalls(), std::move(chunkWinner),
+            evaluator.getScheduleCounts(),
             winnerSchedule ? &*winnerSchedule : nullptr, writesOrder,
             processSeconds() - cpuStart, wall.count())))
       return failure();
@@ -2856,10 +2876,10 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
     mlir::emitError(module.getLoc())
         << "distributed-search-strategies: no viable candidate found (every "
            "plan the search evaluated was infeasible; the first: "
-        << *(*evaluator)->getFirstInfeasible() << ")";
+        << *evaluator.getFirstInfeasible() << ")";
     return failure();
   }
-  if (uint64_t overflow = (*answer)->record.overflow; overflow > 0)
+  if (uint64_t overflow = answer.record.overflow; overflow > 0)
     mlir::emitWarning(module.getLoc())
         << "distributed-search-strategies: the plan search's answer "
            "overflows the device memory capacity by "
@@ -2867,15 +2887,33 @@ FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
   std::vector<BodyOrder> order;
   if (winnerSchedule && writesOrder)
     order = std::move(winnerSchedule->order);
-  return LnsWinner{(*evaluator)->decisions(**answer),
-                   (*evaluator)->getFactors(),
+  return LnsWinner{evaluator.decisions(answer),
+                   evaluator.getFactors(),
                    counters,
-                   core.getTrace(),
-                   **answer,
+                   trace,
+                   answer,
                    capacity,
                    std::move(chunkWrites),
                    options.chunks.runs.maxChunks,
                    std::move(order)};
+}
+
+FailureOr<LnsWinner> runLnsStrategy(ModuleOp module,
+                                    const LnsOptions &options) {
+  double cpuStart = processSeconds();
+  auto wallStart = std::chrono::steady_clock::now();
+  FailureOr<std::unique_ptr<Evaluator>> evaluator =
+      buildEvaluator(module, options);
+  if (failed(evaluator))
+    return failure();
+  SearchCore core(options.settings, **evaluator);
+  FailureOr<const Scored *> answer = core.run();
+  if (failed(answer))
+    return failure();
+  const std::optional<JudgedAnswer> &judged = core.getJudged();
+  return finishSearch(module, options, **evaluator, **answer,
+                      core.getCounters(), core.getTrace(),
+                      judged ? &*judged : nullptr, cpuStart, wallStart);
 }
 
 } // namespace mlir::enzyme::distributed::lns

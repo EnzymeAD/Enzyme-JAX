@@ -1080,6 +1080,65 @@ private:
   std::unique_ptr<SearchChunks> chunks;
 };
 
+// The credit and blame of evaluated plans, read once per plan: a plan's
+// Scored, and so its record binding, is fixed once evaluated.
+class HeuristicsMemo {
+public:
+  explicit HeuristicsMemo(Evaluator &evaluator) : evaluator(evaluator) {}
+
+  // The credit and blame of the feasible `scored` (lns::heuristics). The
+  // nothing-sharded plan's events are read on first use. The CPU goes to
+  // `counters.cpu.heuristics`. Fails, with an error emitted, only on a
+  // part-cache=check difference.
+  FailureOr<const Heuristics *> of(const Scored &scored, Counters &counters);
+  // The steps a gain estimate counts kernel savings on: `scored`'s critical
+  // steps, or none, meaning every step, for an infeasible `scored`. Fails as
+  // `of` does.
+  FailureOr<llvm::ArrayRef<bool>> criticalSteps(const Scored &scored,
+                                                Counters &counters);
+
+private:
+  Evaluator &evaluator;
+  // kernelSecondsByStep of the nothing-sharded plan, read by the first `of`;
+  // empty when that plan is infeasible.
+  std::optional<std::vector<double>> unshardedSeconds;
+  std::map<PlanId, Heuristics> memo;
+};
+
+// The answer of a search whose finalists were judged with chunk runs, with
+// the events its runs are on, and the finalist best by simulated time.
+struct JudgedAnswer {
+  // A copy of the answer's Scored whose record holds the judged time and
+  // runs.
+  Scored scored;
+  Evaluator::JudgedFinalist finalist;
+  const Scored *plainBest = nullptr;
+};
+
+// Judges the evaluator's finalists (Evaluator::finalists) with chunk runs,
+// charging the re-read events to `counters`. The answer is the finalist of
+// least overflow, then least judged time, ties broken by uid. The plan best
+// by simulated time is a finalist, so the answer's judged time is never above
+// that plan's simulated time. The evaluator must judge finalists and hold a
+// feasible plan. Fails, with an error emitted, where judgeFinalist does.
+FailureOr<JudgedAnswer> judgeFinalists(Evaluator &evaluator,
+                                       Counters &counters);
+
+// The standing of `scored` in the convergence trace.
+ConvergenceTrace::Standing standingOf(const Scored &scored);
+// The effort a search that began at `start`, with the process at `startCpu`
+// CPU seconds, has spent by `counters` (ConvergenceTrace::Effort).
+ConvergenceTrace::Effort
+effortSince(std::chrono::steady_clock::time_point start, double startCpu,
+            const Counters &counters, const Evaluator &evaluator);
+// Appends `found`, the new best, to `trace` with the effort spent so far.
+// `previous` is the best it replaced: none for the start plan and the judged
+// answer. `epsilon` is EarlyStop::epsilon, which decides whether the best is
+// significant.
+void appendBest(ConvergenceTrace &trace, const Scored &found,
+                ConvergenceTrace::Source source, const Scored *previous,
+                double epsilon, const ConvergenceTrace::Effort &effort);
+
 // One search run: a single current plan, and moves drawn uniformly among the
 // enabled destroys and repairs (LnsMoves.h).
 //
@@ -1102,13 +1161,7 @@ public:
 
   const Counters &getCounters() const { return counters; }
 
-  // The answer as judged, with the events its runs are on, and the finalist
-  // best by simulated time; none when no finalists were judged.
-  struct JudgedAnswer {
-    Scored scored;
-    Evaluator::JudgedFinalist finalist;
-    const Scored *plainBest = nullptr;
-  };
+  // The answer as judged; none when no finalists were judged.
   const std::optional<JudgedAnswer> &getJudged() const { return judged; }
 
   const ConvergenceTrace &getTrace() const { return trace; }
@@ -1223,16 +1276,6 @@ private:
   // The opportunity destroy of the feasible `current` (see `destroy`); its
   // opportunity costs' CPU goes to cpu.estimates.
   FailureOr<Draft> opportunityDestroy(const Scored &current);
-  // `scored`'s credit and blame, cached per plan id: a plan's Scored, and so
-  // its record binding, is fixed once evaluated. The nothing-sharded plan's
-  // events are read on first use. `scored` must be feasible. Its CPU goes to
-  // cpu.heuristics. Fails, with an error emitted, only on a part-cache=check
-  // difference.
-  FailureOr<const Heuristics *> heuristicsOf(const Scored &scored);
-  // The steps a gain estimate counts kernel savings on: `scored`'s critical
-  // steps (heuristicsOf), or none, meaning every step, for an infeasible
-  // `scored`.
-  FailureOr<llvm::ArrayRef<bool>> criticalStepsOf(const Scored &scored);
   // The evaluator's estimate sources, counting gains in `counters.estimates`.
   EstimateSources estimateSources();
   // A random repair from nothing sharded that may add every digit.
@@ -1295,13 +1338,9 @@ private:
   FailureOr<const Scored *> evaluateEntry(const Plan &plan);
   // A uniform draw in [low, high].
   unsigned uniform(unsigned low, unsigned high);
-  // Judges the finalists and keeps the answer in `judged` (see run).
-  FailureOr<const Scored *> judgeFinalists();
-  // The standing of `scored` and the effort spent so far, for the trace.
-  ConvergenceTrace::Standing standingOf(const Scored &scored) const;
+  // The effort spent so far, for the trace.
   ConvergenceTrace::Effort effortSoFar() const;
-  // Appends `found`, the new best, to the trace. `previous` is the best it
-  // replaced: none for the start plan and the judged answer.
+  // Appends `found`, the new best, to the trace (appendBest).
   void traceBest(const Scored &found, ConvergenceTrace::Source source,
                  const Scored *previous);
   // Ends the episode whose best is `episodeBest`.
@@ -1327,10 +1366,7 @@ private:
   std::mt19937 rng;
   // kernelNeighborhoods of the evaluator's order.
   std::vector<llvm::SmallVector<unsigned>> neighborhoods;
-  // kernelSecondsByStep of the nothing-sharded plan, read by the first
-  // heuristicsOf; empty when that plan is infeasible.
-  std::optional<std::vector<double>> unshardedSeconds;
-  std::map<PlanId, Heuristics> heuristicsMemo;
+  HeuristicsMemo heuristicsMemo;
   std::map<PlanId, FixRanking> fixMemo;
   // The stand-ins of the screened plans not rolled out since; a std::map, so
   // that a stand-in returned by screen stays where it is.
@@ -1403,6 +1439,31 @@ struct LnsOptions {
   // order.
   bool scheduleWinner = true;
 };
+
+// Evaluator::build with `options`' pricing, parts check, memory and chunk
+// options.
+FailureOr<std::unique_ptr<Evaluator>> buildEvaluator(ModuleOp module,
+                                                     const LnsOptions &options);
+
+// The steps every search strategy takes once its search has ended with
+// `answer`:
+// - reads the answer's parts, where its sparse units are kept or its chunk
+//   runs written;
+// - schedules it, under schedule-winner;
+// - under a logging root, writes Main/info.json (runLnsStrategy lists its
+//   fields);
+// - returns the winner.
+// `answer` is a plan of `evaluator`'s memo or, when finalists were judged,
+// `judged->scored`. `counters` and `trace` are the search's, and `cpuStart`
+// and `wallStart` mark when the strategy began, the evaluator's build
+// included. Fails, with an error emitted, on a pricing fault, where the
+// answer's parts, schedule or log can't be read or written, or when the
+// answer is infeasible, which means every plan the search met was.
+FailureOr<LnsWinner>
+finishSearch(ModuleOp module, const LnsOptions &options, Evaluator &evaluator,
+             const Scored &answer, Counters counters,
+             const ConvergenceTrace &trace, const JudgedAnswer *judged,
+             double cpuStart, std::chrono::steady_clock::time_point wallStart);
 
 // Searches `module`'s plans and returns the best one's decisions. Fails, with
 // an error emitted, where Evaluator::build or SearchCore::run do, or when
