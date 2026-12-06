@@ -54,6 +54,25 @@ llvm::SmallVector<Move> singleMoves(const DigitProgram &program,
   return moves;
 }
 
+namespace {
+
+// Re-times `comm` as if its part on physical axis `oldAxis`, its volume and
+// its rounds there, ran on `newAxis` instead. A move between two digits of
+// one axis (a ring's) leaves the volume on that axis.
+void moveToAxis(const Machine &machine, CommEvent &comm, unsigned oldAxis,
+                unsigned newAxis) {
+  double rounds =
+      roundsOnAxis(machine, comm, oldAxis, machine.roundLatency[oldAxis]);
+  if (newAxis != oldAxis) {
+    comm.volume[newAxis] += comm.volume[oldAxis];
+    comm.volume[oldAxis] = 0;
+  }
+  comm.latency += std::llround(
+      rounds * (machine.roundLatency[newAxis] - machine.roundLatency[oldAxis]));
+}
+
+} // namespace
+
 bool speedsCritical(const Machine &machine, const EventList &events,
                     const ModelRecord &model, llvm::ArrayRef<unsigned> binding,
                     const Move &move) {
@@ -69,25 +88,50 @@ bool speedsCritical(const Machine &machine, const EventList &events,
       if (!comm || !llvm::is_contained(comm->meshDigits, oldDigit))
         continue;
       before += aloneSeconds(machine, event);
-
-      double rounds =
-          roundsOnAxis(machine, *comm, oldAxis, machine.roundLatency[oldAxis]);
       Event moved = event;
-      CommEvent &retimed = std::get<CommEvent>(moved.body);
-      // A move between two digits of one axis (a ring's) leaves the volume
-      // on that axis.
-      if (newAxis != oldAxis) {
-        retimed.volume[newAxis] += retimed.volume[oldAxis];
-        retimed.volume[oldAxis] = 0;
-      }
-      retimed.latency += std::llround(rounds * (machine.roundLatency[newAxis] -
-                                                machine.roundLatency[oldAxis]));
+      moveToAxis(machine, std::get<CommEvent>(moved.body), oldAxis, newAxis);
       after += aloneSeconds(machine, moved);
     }
     if (after < before)
       return true;
   }
   return false;
+}
+
+double movedModelTime(const Machine &machine, const EventList &events,
+                      llvm::ArrayRef<unsigned> binding, const Move &move) {
+  EventList moved = events;
+  for (Event &event : moved.events) {
+    auto *comm = std::get_if<CommEvent>(&event.body);
+    if (!comm)
+      continue;
+    // The moved groups' old digits the event covers, each with its new digit.
+    llvm::SmallVector<std::pair<unsigned, unsigned>, 2> digitMoves;
+    for (unsigned group : move.groups)
+      if (llvm::is_contained(comm->meshDigits, binding[group]))
+        digitMoves.push_back({binding[group], move.trial[group]});
+    if (digitMoves.empty())
+      continue;
+    unsigned oldAxis = machine.digitLevel[digitMoves.front().first];
+    unsigned newAxis = machine.digitLevel[digitMoves.front().second];
+    if (digitMoves.size() == 1) {
+      moveToAxis(machine, *comm, oldAxis, newAxis);
+    } else {
+      double oldRounds =
+          roundsOnAxis(machine, *comm, oldAxis, machine.roundLatency[oldAxis]);
+      double newRounds =
+          roundsOnAxis(machine, *comm, newAxis, machine.roundLatency[newAxis]);
+      if (newAxis != oldAxis)
+        std::swap(comm->volume[newAxis], comm->volume[oldAxis]);
+      comm->latency += std::llround(
+          (oldRounds - newRounds) *
+          (machine.roundLatency[newAxis] - machine.roundLatency[oldAxis]));
+    }
+    for (auto [from, to] : digitMoves)
+      *llvm::find(comm->meshDigits, from) = to;
+    llvm::sort(comm->meshDigits);
+  }
+  return criticalPathModel(moved, machine).time;
 }
 
 namespace {
@@ -103,8 +147,9 @@ struct Point {
 class McpWalk {
 public:
   McpWalk(const DigitProgram &program, const Machine &machine, const Plan &plan,
-          const WalkHooks &hooks)
-      : program(program), machine(machine), plan(plan), hooks(hooks) {}
+          unsigned movesPerStep, const WalkHooks &hooks)
+      : program(program), machine(machine), plan(plan),
+        movesPerStep(movesPerStep), hooks(hooks) {}
 
   FailureOr<WalkResult> run(llvm::ArrayRef<unsigned> start,
                             const EventList &startEvents,
@@ -182,6 +227,28 @@ private:
     return Point{binding, std::move(*events), std::move(model)};
   }
 
+  // The moves a step from `at` rates: those passing speedsCritical, in listed
+  // order; when movesPerStep is above 0 and more pass, the movesPerStep of
+  // least movedModelTime, least first (the first listed of equal times first).
+  llvm::SmallVector<Move> ratedMoves(const Point &at) {
+    llvm::SmallVector<Move> moves = singleMoves(program, plan, at.binding);
+    llvm::erase_if(moves, [&](const Move &move) {
+      return !speedsCritical(machine, at.events, at.model, at.binding, move);
+    });
+    if (movesPerStep == 0 || moves.size() <= movesPerStep)
+      return moves;
+    llvm::SmallVector<std::pair<double, unsigned>> ranked;
+    for (auto [index, move] : llvm::enumerate(moves))
+      ranked.push_back(
+          {movedModelTime(machine, at.events, at.binding, move), index});
+    llvm::sort(ranked);
+    llvm::SmallVector<Move> kept;
+    for (unsigned index : llvm::make_second_range(
+             llvm::ArrayRef(ranked).take_front(movesPerStep)))
+      kept.push_back(std::move(moves[index]));
+    return kept;
+  }
+
   // The steepest descent on the model from `from`, gains measured against
   // `from`'s model time; `from` itself is not on the path.
   FailureOr<std::vector<Point>> descend(const Point &from, double floor) {
@@ -194,9 +261,7 @@ private:
       std::optional<double> bestGain;
       Binding bestBinding;
       std::optional<Point> bestPoint;
-      for (const Move &move : singleMoves(program, plan, at.binding)) {
-        if (!speedsCritical(machine, at.events, at.model, at.binding, move))
-          continue;
+      for (const Move &move : ratedMoves(at)) {
         ++rated;
         Binding trial = canonicalBinding(program, plan, move.trial);
         std::optional<Point> fresh;
@@ -228,6 +293,7 @@ private:
   const DigitProgram &program;
   const Machine &machine;
   const Plan &plan;
+  unsigned movesPerStep;
   const WalkHooks &hooks;
   WalkResult result;
   std::map<Binding, double> modelTimes;
@@ -235,11 +301,13 @@ private:
 
 } // namespace
 
-FailureOr<WalkResult>
-mcpWalk(const DigitProgram &program, const Machine &machine, const Plan &plan,
-        llvm::ArrayRef<unsigned> start, const EventList &startEvents,
-        const CostRecord &startRecord, const WalkHooks &hooks) {
-  return McpWalk(program, machine, plan, hooks)
+FailureOr<WalkResult> mcpWalk(const DigitProgram &program,
+                              const Machine &machine, const Plan &plan,
+                              llvm::ArrayRef<unsigned> start,
+                              const EventList &startEvents,
+                              const CostRecord &startRecord,
+                              unsigned movesPerStep, const WalkHooks &hooks) {
+  return McpWalk(program, machine, plan, movesPerStep, hooks)
       .run(start, startEvents, startRecord);
 }
 

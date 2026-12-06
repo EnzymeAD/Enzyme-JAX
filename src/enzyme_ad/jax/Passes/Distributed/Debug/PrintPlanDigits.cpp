@@ -1749,7 +1749,7 @@ struct PrintPlanDigitsPass
       return failure();
     FailureOr<lns::WalkResult> walked =
         lns::mcpWalk(program, built, given, first, *firstEvents, *firstRecord,
-                     lns::WalkHooks{price, rollOut});
+                     walkMoves, lns::WalkHooks{price, rollOut});
     if (failed(walked))
       return failure();
 

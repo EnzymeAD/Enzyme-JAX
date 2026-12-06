@@ -1,5 +1,11 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh8 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e10, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1;4;7 walk=true" %s -o /dev/null 2>&1 | FileCheck %s
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh8 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e10, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1 walk=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BEST
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh8 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e10, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1;4;7 walk=true walk-moves=1" %s -o /dev/null > %t.capped-out 2>&1
+// RUN: FileCheck %s --check-prefix=CAP < %t.capped-out
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh8 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e10, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1 walk=true walk-moves=1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BEST_CAP
+// RUN: sed -n 's/^walk end .*, \([0-9]*\) ratings$/\1/p' %t.capped-out > %t.capped
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh8 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e10, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1;4;7 walk=true walk-moves=0" %s -o /dev/null 2>&1 | sed -n 's/^walk end .*, \([0-9]*\) ratings$/\1/p' > %t.all
+// RUN: test "$(cat %t.capped)" -lt "$(cat %t.all)"
 
 // walk_descends_two_steps: the binding walk's descent on a 2x2x2 mesh whose
 // physical axes carry 1, 10 and 100 B/ns, so mesh digits 0, 1 and 2 are slow,
@@ -24,6 +30,23 @@
 // BEST-NEXT: path 0: [2]
 // BEST-NEXT: trial [2] rollout {{[0-9]+}} ns kept
 // BEST-NEXT: walk end [2]
+
+// walk_caps_rated_moves: with walk-moves=1 each step rates only the move of
+// least surrogate time. The surrogate re-times each move's all-reduces on
+// their new links, so it ranks the same moves first as the exact rating: the
+// three-matmul descent takes the same two steps, pricing fewer bindings than
+// with every passing move rated (walk-moves=0); and the heavy all-reduce alone
+// goes straight to the fast digit 2, which the surrogate ranks above the
+// medium digit 1 listed first.
+// CAP: remark: walk start [0,1,2]
+// CAP-NEXT: path 0: [1,0,2]
+// CAP-NEXT: path 0: [2,0,1]
+// CAP-NEXT: trial [2,0,1] rollout {{[0-9]+}} ns kept
+// CAP-NEXT: walk end [2,0,1] rollout
+// BEST_CAP: remark: walk start [0]
+// BEST_CAP-NEXT: path 0: [2]
+// BEST_CAP-NEXT: trial [2] rollout {{[0-9]+}} ns kept
+// BEST_CAP-NEXT: walk end [2]
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2, "z"=2]>
   func.func @main(

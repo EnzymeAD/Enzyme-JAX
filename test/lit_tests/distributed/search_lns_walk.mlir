@@ -8,6 +8,8 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-moves=20 log-progress=true binding-walk=false" %s -o /dev/null 2> %t.nowalk
 // RUN: FileCheck %s --check-prefix=NO_WALK < %t.nowalk
 // RUN: test "$(sed -n 's/.* lns: \([0-9]*\) rollouts, .*, \([0-9]*\) plans, \([0-9]*\) walk trials kept.*/\1 \2 \3/p' %t.nowalk | awk '{ print ($1 == $2) && ($3 == 0) }')" = 1
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-moves=20 log-progress=true binding-start=first-fit binding-walk-moves=1" %s -o /dev/null 2> %t.capped
+// RUN: test "$(sed -n 's/.* lns: \([0-9]*\) rollouts, .*, \([0-9]*\) plans, \([0-9]*\) walk trials kept.*/\1 \2 \3/p' %t.capped | awk '{ print ($1 > $2) && ($3 >= 1) }')" = 1
 
 // With binding-start=first-fit, the search walks each new plan's binding from
 // its first-fit start. The program is one matmul whose contracting axis, of
@@ -24,6 +26,8 @@
 //  - there is one candidate directory per plan: walk trials write none;
 //  - with binding-walk=false, each plan is rolled out once, at its start
 //    binding: rollouts equal plans and no walk trial is kept.
+//  - with binding-walk-moves=1, a walk step rates one move, the sharded
+//    plan's only one, so its walk still keeps a trial on the fast digit.
 // WALK: distributed-search-strategies: lns: {{[0-9]+}} rollouts, 20 moves,
 // NO_WALK: distributed-search-strategies: lns: {{[0-9]+}} rollouts, 20 moves,
 

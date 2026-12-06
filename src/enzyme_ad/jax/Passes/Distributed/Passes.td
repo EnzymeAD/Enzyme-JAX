@@ -1242,7 +1242,8 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"pressureBandShare", "pressure-band-share", "double", "0", "The chance a move from a plan that fits the capacity but whose memory account peaks above (1 - memory-margin) of it draws the pressure repair (memory-repair=pressure). In [0, 1]. Untuned. Default: 0">,
     Option<"memoryCheck", "memory-check", "bool", "false", "Debug check of the memory account: on every evaluated plan, at its record binding, compares each kernel step's operand and result tiles and each edge's copy with the plan's parts, a difference failing the search. Builds the account without a capacity too. Default: false">,
     Option<"searchRollouts", "search-rollouts", "unsigned", "2000", "The budget, in rollouts: a new plan's start binding takes one and its binding walk one per trial binding; a plan met before costs none; the last move and its restart may spend past it. Must be positive. Untuned. Default: 2000">,
-    Option<"bindingWalk", "binding-walk", "bool", "true", "Walk each new plan's binding from its start binding (binding-start) on the critical-path model, rolling out each descent's end, and points halfway back when it loses. The best binding rolled out is kept. false rolls each plan out once, at its start binding. Default: true">,
+    Option<"bindingWalk", "binding-walk", "bool", "true", "Walk each new plan's binding from its start binding (binding-start) on the critical-path model, rolling out each descent's end, and points halfway back when it loses. Each step of a descent rates single moves that may speed up the model's critical path, at most binding-walk-moves of them, by the model at the moved binding, and takes the best. The best binding rolled out is kept. false rolls each plan out once, at its start binding. Default: true">,
+    Option<"bindingWalkMoves", "binding-walk-moves", "unsigned", "3", "The most moves a step of the binding walk rates by the critical-path model, pricing the trial bindings it has not met before. When more pass its filter, the step rates those of least surrogate time: the model re-run on the step's own events with every collective over a moved group re-timed on its new link, which prices nothing and so cannot see a step the decomposer re-plans, or a unit re-derived, at the moved binding. A step that rates no improving move ends the descent, so a smaller cap can end a walk sooner and cheaper, short of the binding's local optimum. 0 rates every move that passes. Main/info.json's lns.walk_ratings counts the bindings the walks price. Untuned. Default: 3">,
     Option<"bindingStart", "binding-start", "std::string", "\"assignment\"", "The binding a new plan is first rolled out under and its walk starts from. assignment: the linear assignment of the plan's groups to mesh digits, each group charged, on each mesh digit of its prime, the time its share of the plan's communication takes on that digit's link, the events read at the median link; first-fit where every mesh digit of each group's prime has the same link, or where the plan's parts or events can't be read at the median link. first-fit: the first free mesh digits. Main/info.json's lns.assignment counts the plans solved, skipped and fallen back, and the solved ones moved off first-fit. lns.median_part_cache counts its median reads' hits and misses. Default: assignment">,
     Option<"partCache", "part-cache", "std::string", "\"on\"", "How a plan's parts are read. Each kernel's and edge's core (what its price and events read) is cached for the search; full parts (slots, assignments, layouts) are read only for the candidate log, check-parts, memory-check and the answer, under the mesh digits bound to the logical axes the op reads, and checked against their cores. on: an ordinary kernel's core is cached under which of its digits share a mesh digit and their primes, which is what its price reads; derivation units, term kernels and edges under the mesh digits bound to their logical axes. positional: every core under the mesh digits bound to the logical axes its op reads. off: every plan's parts are read fresh. check: as on, and every cache hit is also read fresh and compared, a difference failing the search. Main/info.json's lns.part_cache counts the hits and misses, in all and for kernels and edges apart, and the detail reads. Default: on">,
     Option<"searchMoves", "search-moves", "unsigned", "5000", "The cap on moves (one destroy and one repair each), since a search circling among plans met before spends no rollouts. Untuned. Default: 5000">,
@@ -2440,7 +2441,8 @@ def PrintPlanDigitsPass
     trials rolled out on that path. Bindings print canonical, as `binding`
     takes them; times are whole nanoseconds (`inf` for an infeasible plan),
     the model's as lns::criticalPathModel gives them, and <r> counts the
-    walk's price calls. Parts are read and rolled out as `rollout`
+    walk's price calls. Each step rates at most `walk-moves` moves, as the
+    search's `binding-walk-moves`. Parts are read and rolled out as `rollout`
     does; a part that can't be read makes its binding infeasible.
 
     With `unbound-events` (which needs a legal `plan` and no `binding`, else
@@ -2602,6 +2604,10 @@ def PrintPlanDigitsPass
     Option<"walk", "walk", "bool", "false",
            "Run the binding walk on `plan` from `binding` (first-fit "
            "without one) and report its path, trials and end.">,
+    Option<"walkMoves", "walk-moves", "unsigned", "3",
+           "The most moves a step of `walk` rates, as the search's "
+           "binding-walk-moves; 0 rates every move that passes the walk's "
+           "filter.">,
     Option<"unboundEvents", "unbound-events", "bool", "false",
            "Report the events of `plan` before it has a binding, with each "
            "communication step's shares by group.">,

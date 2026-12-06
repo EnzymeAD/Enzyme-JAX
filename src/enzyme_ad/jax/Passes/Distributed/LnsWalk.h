@@ -17,8 +17,9 @@
 // the critical-path model (criticalPathModel) over single moves, with a
 // rollout only where the descent ends, and halfway back along it when that
 // loses. Only moves that speed up an event on the model's critical path are
-// rated. The walk prices and rolls out through hooks, so it runs the same in
-// the search and in the debug print.
+// rated, and under a cap only the few of them a surrogate that prices nothing
+// ranks first. The walk prices and rolls out through hooks, so it runs the
+// same in the search and in the debug print.
 namespace mlir::enzyme::distributed::lns {
 
 // One single move: a group to a mesh digit of another swap class, swapping
@@ -80,6 +81,16 @@ bool speedsCritical(const Machine &machine, const EventList &events,
                     const ModelRecord &model, llvm::ArrayRef<unsigned> binding,
                     const Move &move);
 
+// The surrogate a capped walk ranks a step's moves by: the model time of
+// `binding`'s `events` with every communication event over a moved group's
+// old digit re-timed for the move, as speedsCritical re-times a critical one.
+// An event over both groups of a swap has its two axes' whole volumes and
+// rounds exchanged, other groups' shares there included. Nothing is priced, so
+// a step the decomposer would re-plan, or a unit re-derived, at the trial
+// binding is invisible to it.
+double movedModelTime(const Machine &machine, const EventList &events,
+                      llvm::ArrayRef<unsigned> binding, const Move &move);
+
 // The walk's access to pricing. Every binding handed to a hook is in
 // canonicalBinding form.
 struct WalkHooks {
@@ -131,7 +142,9 @@ constexpr unsigned kPathRatings = 400;
 //     speedsCritical by the model's exact time at the trial binding, and moves
 //     to the one gaining most over the descent's start (the first of equal
 //     gains), provided it beats the path's last point by more than 1e-9 of the
-//     current record's time; the path ends when no move does. Model times are
+//     current record's time; the path ends when no move does. With
+//     `movesPerStep` above 0 and more moves passing, a step rates only that
+//     many, those of least movedModelTime, in that order. Model times are
 //     cached per canonical binding for the walk.
 //  2. Roll out the path's end; if it loses, the point halfway back, and so on
 //     by halves down to its first point, each canon once per walk. The first
@@ -140,10 +153,12 @@ constexpr unsigned kPathRatings = 400;
 //     a new descent would find nothing; else descend again from it.
 // An infeasible start or a plan without groups is not walked. Fails when a
 // hook fails.
-FailureOr<WalkResult>
-mcpWalk(const DigitProgram &program, const Machine &machine, const Plan &plan,
-        llvm::ArrayRef<unsigned> start, const EventList &startEvents,
-        const CostRecord &startRecord, const WalkHooks &hooks);
+FailureOr<WalkResult> mcpWalk(const DigitProgram &program,
+                              const Machine &machine, const Plan &plan,
+                              llvm::ArrayRef<unsigned> start,
+                              const EventList &startEvents,
+                              const CostRecord &startRecord,
+                              unsigned movesPerStep, const WalkHooks &hooks);
 
 } // namespace mlir::enzyme::distributed::lns
 

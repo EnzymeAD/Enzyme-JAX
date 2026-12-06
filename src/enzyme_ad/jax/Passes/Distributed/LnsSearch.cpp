@@ -1326,7 +1326,7 @@ FailureOr<LeafParts> Evaluator::detail(PartCache &cache, const Plan &plan,
 FailureOr<const Scored *>
 Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
                     function_ref<FailureOr<Binding>(const Plan &)> bind,
-                    bool walk, Counters &counters,
+                    bool walk, unsigned walkMoves, Counters &counters,
                     const SearchProgress &progress,
                     std::optional<uint64_t> knownOverflow,
                     std::optional<unsigned> reservedUid) {
@@ -1441,7 +1441,7 @@ Evaluator::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
       };
       result = mcpWalk(program, machine, plan, scored.binding,
                        listedStart ? *listedStart : start.events, *startRecord,
-                       WalkHooks{priceTrial, rollOutTrial});
+                       walkMoves, WalkHooks{priceTrial, rollOutTrial});
     }
     counters.cpu.walk += walkCpu - (counters.cpu.simulation - simulationBefore);
     if (failed(result))
@@ -1930,8 +1930,8 @@ SearchCore::evaluate(const Plan &plan, std::optional<unsigned> parentUid,
                      std::optional<unsigned> reservedUid) {
   return evaluator.evaluate(
       plan, parentUid, [&](const Plan &toBind) { return bind(toBind); },
-      settings.walk, counters, SearchProgress{startTime, best}, knownOverflow,
-      reservedUid);
+      settings.walk, settings.walkMoves, counters,
+      SearchProgress{startTime, best}, knownOverflow, reservedUid);
 }
 
 FailureOr<Binding> SearchCore::bind(const Plan &plan) {

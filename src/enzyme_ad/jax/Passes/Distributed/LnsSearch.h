@@ -214,6 +214,9 @@ struct Settings {
   // Whether a new plan's binding is walked from its start binding; off, a
   // plan is rolled out once, under its start binding.
   bool walk = true;
+  // The most moves a step of the walk rates (mcpWalk's movesPerStep); 0 rates
+  // every move that passes its filter.
+  unsigned walkMoves = 3;
   StartBinding start = StartBinding::Assignment;
   // The destroys and repairs a move draws among, uniformly; neither is empty
   // or repeats a kind.
@@ -708,8 +711,8 @@ public:
 
   // The plan's record: from the memo if the plan was met before (by planId),
   // else bound by `bind` (the start binding), priced part by part and rolled
-  // out, then, with `walk`, walked from there by mcpWalk. `plan` must be
-  // legal.
+  // out, then, with `walk`, walked from there by mcpWalk, each step rating at
+  // most `walkMoves` moves (0: all that pass). `plan` must be legal.
   //
   // A plan is infeasible only when one of its units or term kernels refuses
   // it:
@@ -743,7 +746,8 @@ public:
   FailureOr<const Scored *>
   evaluate(const Plan &plan, std::optional<unsigned> parentUid,
            function_ref<FailureOr<Binding>(const Plan &)> bind, bool walk,
-           Counters &counters, const SearchProgress &progress,
+           unsigned walkMoves, Counters &counters,
+           const SearchProgress &progress,
            std::optional<uint64_t> knownOverflow = std::nullopt,
            std::optional<unsigned> reservedUid = std::nullopt);
   // The next plan's uid, for a plan screened before it is evaluated.

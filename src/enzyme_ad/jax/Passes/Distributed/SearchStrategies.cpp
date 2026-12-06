@@ -573,6 +573,7 @@ struct DistributedSearchStrategiesPass
     options.settings.patience = patience;
     options.settings.patienceOnOverflow = patienceOnOverflow;
     options.settings.walk = bindingWalk;
+    options.settings.walkMoves = bindingWalkMoves;
     options.settings.earlyStop.mode = *lns::parseEarlyStopMode(earlyStop);
     options.settings.earlyStop.epsilon = earlyStopEpsilon;
     options.settings.earlyStop.restarts = earlyStopRestarts;
