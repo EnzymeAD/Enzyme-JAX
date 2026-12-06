@@ -144,6 +144,10 @@ ShardyLogicalAxisAnalysis::ShardyLogicalAxisAnalysis(Operation *sdy_func)
   if (!valid) {
     return;
   }
+  anchorReductionCollectives();
+  if (!valid) {
+    return;
+  }
   validateLogicalAxisAssignments();
   snapshotBarrierAxes();
 }
@@ -806,6 +810,54 @@ static void mergeProducedAndConsumedAxes(
   for (auto [prod_dim_factors, cons_dim_factors] :
        llvm::zip_equal(producerMapping, consumerMapping)) {
     axisConstraints.partialMeetNoLocalize(prod_dim_factors, cons_dim_factors);
+  }
+}
+
+// Binds each reduced symbol of a materialized reduction to the factor its
+// collective reduces over, so that the producer's reduced dimensions and the
+// collective share one axis.
+//
+// Materialize reads the producer's result through a CastGlobalToLocal and
+// reduces over one factor per shardable reduced symbol (getReductionAxes, in
+// order). No cast or anchor carries those factors, since the reduced
+// dimensions are on the producer's operands, not on its result. Unbound, a
+// later pass such as clustering gives the operands a fresh axis for the same
+// symbol, and a plan can then hold that axis on the mesh while the collective
+// reduces over its own, local one: the partial sum is never reduced.
+void ShardyLogicalAxisAnalysis::anchorReductionCollectives() {
+  for (Operation *func : analyzedFuncs) {
+    for (auto collective :
+         func->getRegion(0).front().getOps<DistributedCollectiveOp>()) {
+      if (collective.getReductionGroups().empty())
+        continue;
+      auto localCast = collective.getInputObject()
+                           .getDefiningOp<DistributedCastGlobalToLocalOp>();
+      if (!localCast)
+        continue;
+      // Only a producer with a record reduces; a kernel's result, once
+      // clustered, carries its axes on the kernel instead.
+      auto producer = dyn_cast<OpResult>(localCast.getInput());
+      if (!producer || !records.contains(producer.getOwner()))
+        continue;
+      llvm::SmallVector<axis::AxisSymbol> reducedSymbols =
+          excludeUnshardable(getReductionAxes(producer));
+      llvm::SmallVector<TypedValue<axis::AxisFactorType>> reducedFactors;
+      for (Value group : collective.getReductionGroups()) {
+        FailureOr<SmallVector<TypedValue<axis::AxisFactorType>>> factors =
+            axis::getProductProvenanceFactors(
+                cast<TypedValue<axis::FactorGroupType>>(group));
+        assert(succeeded(factors) &&
+               "a materialized reduction group is a product of factors");
+        llvm::append_range(reducedFactors, *factors);
+      }
+      assert(reducedSymbols.size() == reducedFactors.size() &&
+             "a materialized reduction reduces one factor per reduced symbol");
+      for (auto [symbol, factor] :
+           llvm::zip_equal(reducedSymbols, reducedFactors)) {
+        if (failed(assignLogicalAxis(symbol, factor)))
+          return;
+      }
+    }
   }
 }
 

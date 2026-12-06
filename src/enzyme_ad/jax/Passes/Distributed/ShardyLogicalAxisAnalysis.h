@@ -329,6 +329,9 @@ private:
   // (including the callee's argument for a call), empty without a mapping.
   std::optional<Operation *> resolveConsumer(OpOperand &use,
                                              const PropagationState &state);
+  // Anchors the reduced symbols of each materialized reduction to the factors
+  // its collective reduces over (see the definition).
+  void anchorReductionCollectives();
   void validateLogicalAxisAssignments();
   // Records each barrier's operand axes, so a barrier's mapping no longer
   // depends on what produces its operands once clustering rewires them.
