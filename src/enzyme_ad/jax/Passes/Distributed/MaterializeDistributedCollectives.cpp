@@ -276,24 +276,29 @@ struct MaterializeDistributedCollectivesPass
 
   // The axes a use consumes its operand with:
   // - a terminator operand: the function's result axes;
-  // - a read from a nested op, such as a reducer capturing a top-level value:
-  //   no axes, and fully reduced. The nested op has no sharding rule, so every
-  //   device evaluates it on the whole value;
-  // - otherwise the consuming op's own view.
-  std::optional<ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes>
+  // - a read by an op with a view of its own: that view;
+  // - a read by an op without one: no axes, and fully reduced. Such an op has
+  //   no sharding rule, so every device evaluates it on the whole value. It is
+  //   a nested op, such as a reducer capturing a top-level value, or a
+  //   top-level op the analysis left undescribed, such as an unknown
+  //   custom_call or a while.
+  // Only uses of a ranked tensor that has axes are asked about.
+  ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes
   getConsumerAxes(OpOperand &use) {
     if (auto it = returnedAxes.find(&use); it != returnedAxes.end()) {
       return it->second;
     }
-    if (use.getOwner()->getBlock() != use.get().getParentBlock()) {
-      auto type = dyn_cast<RankedTensorType>(use.get().getType());
-      if (!type) {
-        return std::nullopt;
+    if (use.getOwner()->getBlock() == use.get().getParentBlock()) {
+      if (std::optional<ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes>
+              axes = axisAnalysis.getTensorPartitionDims(use)) {
+        return std::move(*axes);
       }
-      return ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes(
-          type.getRank());
     }
-    return axisAnalysis.getTensorPartitionDims(use);
+    assert((!isa<DistributedCollectiveOp, DistributedAwait,
+                 UnrealizedConversionCastOp>(use.getOwner())) &&
+           "materialization runs once, on a body without collectives");
+    return ShardyLogicalAxisAnalysis::TensorAxesToPartitionAxes(
+        cast<RankedTensorType>(use.get().getType()).getRank());
   }
 
   // The op of the function body that holds `use`: the owner itself, or for a
@@ -332,19 +337,9 @@ struct MaterializeDistributedCollectivesPass
           conflict.reductionAxes = std::move(reductionAxes);
 
           for (OpOperand &use : value.getUses()) {
-            auto maybeConsumerSharded = getConsumerAxes(use);
-            auto isReturn =
-                isa<func::ReturnOp, distributed::DistributedYieldOp>(
-                    use.getOwner());
-            if (!maybeConsumerSharded && !isReturn) {
-              use.getOwner()->emitRemark("Found non-sharded use of value ")
-                  << value;
-              continue;
-            }
             bool conflicting =
-                maybeConsumerSharded &&
                 producerShardableAxes !=
-                    axisAnalysis.excludeUnshardable(*maybeConsumerSharded);
+                axisAnalysis.excludeUnshardable(getConsumerAxes(use));
             if (conflicting) {
               conflict.conflictingUses.push_back(&use);
             } else {
@@ -651,17 +646,11 @@ struct MaterializeDistributedCollectivesPass
       for (OpOperand *use : conflict.conflictingUses) {
         builder.setInsertionPoint(getReaderInBlock(*use));
         auto rhsPartitioningAxes = getConsumerAxes(*use);
-        if (!rhsPartitioningAxes) {
-          use->getOwner()->emitError()
-              << "missing partitioning axes for conflicting use";
-          return failure();
-        }
-
         auto rhsLocalType =
-            getLocalTensorType(conflict.globalType, *rhsPartitioningAxes);
+            getLocalTensorType(conflict.globalType, rhsPartitioningAxes);
         auto rhsDims =
-            toLocallyTypedAxisProduct(rhsLocalType, *rhsPartitioningAxes);
-        auto rhsMesh = getMeshForTensorPartitioning(*rhsPartitioningAxes);
+            toLocallyTypedAxisProduct(rhsLocalType, rhsPartitioningAxes);
+        auto rhsMesh = getMeshForTensorPartitioning(rhsPartitioningAxes);
         Value collective = createCollectiveForConflict(
             builder, conflict, lhsMesh, lhsDims, rhsMesh, rhsDims, rhsLocalType,
             conflict.currentValue, {});
@@ -669,7 +658,7 @@ struct MaterializeDistributedCollectivesPass
           return failure();
         }
         rewriteUseWithValue(builder, conflict.value.getLoc(), use, collective,
-                            *rhsPartitioningAxes);
+                            rhsPartitioningAxes);
       }
     }
 
