@@ -680,11 +680,11 @@ def PerDeviceLoweringPass
       with a position-dependent or multi-factor dimension that holds a mesh
       digit, or an op with no sharding rule;
     - a base-case op (a strided one, a non-splat constant or reshape that holds
-      a mesh digit, an iota held along its own dimension, or a gather reducing
+      a mesh digit, an iota held along its own dimension, or a slice reducing
       over a held dimension) that is nested in a region (a contiguous reshape
       may be), or whose result declares an unreduced axis that no operand
       declares: a base case carries a partial value through but doesn't create
-      one, except a gather over the mesh axes it reduces over;
+      one, except a slice over the mesh axes it reduces over;
     - an op of a term kernel that declares unreduced axes;
     - a value declared differently, with either declaration strided, by its
       producer and its consumer (a body op, the kernel's results, or a cast,
@@ -698,8 +698,8 @@ def PerDeviceLoweringPass
     - a collective that can't be read from its anchors;
     - a collective reducing over a physical mesh digit, which this pass does
       not lower;
-    - a base-case operator (dft, a reshape that holds a mesh digit, or a
-      gather) whose assignment its base case does not admit.
+    - a base-case operator (dft, a reshape that holds a mesh digit, a gather
+      or a scatter) whose assignment its base case does not admit.
 
     Phase 0 classifies each kernel body op:
     - a strided op that is relabel-invariant (see the classification in
@@ -707,12 +707,11 @@ def PerDeviceLoweringPass
       over its physical factors;
     - an op with a registered base case (dft), a reshape or non-splat constant
       that holds a mesh digit, an iota held along its own dimension, and a
-      gather whose result is partial (it holds a collapsed dimension, or
-      declares unreduced axes) are lowered by that base case;
+      slice whose result is partial are lowered by that base case;
     - a contiguous reshape nested in a region is left to Shardy once its base
       case admits it;
-    - splat constants, iotas held only along other dimensions and gathers
-      with full results stay with Shardy.
+    - splat constants and iotas held only along other dimensions stay with
+      Shardy.
 
     Failures inside phase 1's builders (Shardy lowering of a kernel body, a
     base case's lowering, a relayout whose layouts share no atoms) are not
@@ -731,8 +730,9 @@ def PerDeviceLoweringPass
       after each op with a base case is wrapped in a manual computation of its
       per-device code, which Shardy inlines; the kernel's remaining
       partitioning axes become empty products;
-    - a term kernel (one distributed.Term and its reshape and transpose
-      glue) becomes its term's pieces, cut at the term's collectives and
+    - a term kernel (one distributed.Term, or one gather or scatter whose
+      base case communicates over its terminal factors, and its reshape and
+      transpose glue) becomes its term's pieces, cut at the term's collectives and
       communication ops as the search prices them: local run kernels,
       function-level collectives, and function-level communication ops (each
       with a channel handle of its own).

@@ -663,10 +663,12 @@ SmallVector<int64_t> getHeldResultDimensions(const OpShardings &shardings) {
 //   directly in the kernel's body.
 // - A lowering-only entry (reshape, non-splat constant, iota, dynamic_slice,
 //   slice, gather, scatter) lowers an op that holds a mesh digit and either
-//   has a partial result the entry must make (one it reduces over, for slice,
-//   gather and scatter; any, for the others) or holds dimensions that the
-//   entry says Shardy doesn't lower correctly on every mesh
-//   (selectsLoweringOnlyBaseCase).
+//   has a partial result the entry must make or combine itself (one it
+//   reduces over, for slice, gather and scatter; any, for the others) or
+//   holds dimensions that the entry says Shardy doesn't lower correctly on
+//   every mesh (selectsLoweringOnlyBaseCase). A gather or scatter that
+//   reduces over a mesh digit communicates, so it is lowered only as its
+//   kernel's term.
 //   Shardy's own lowering of these ops checks no alignment (reshape), is right
 //   only on meshes numbered row-major (constant, iota, a gather's mask and a
 //   scatter's index shift and identity fill), keeps the global slice sizes
