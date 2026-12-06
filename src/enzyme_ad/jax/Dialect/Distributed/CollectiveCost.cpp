@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <optional>
 #include <utility>
 
@@ -86,6 +87,8 @@ const char *toString(Realization realization) {
     return "enclosing-gather";
   case Realization::EnclosingSlots:
     return "enclosing-slots";
+  case Realization::Exchanges:
+    return "exchanges";
   }
   llvm_unreachable("unknown Realization");
 }
@@ -526,8 +529,104 @@ PrimitiveStep permuteFootprint(const std::vector<StepAtom> &atoms,
 
 double permuteSwapChangeFraction(uint64_t e) { return 1.0 - 1.0 / e; }
 
+bool admitsPermute(const std::vector<StepAtom> &atoms,
+                   const std::vector<size_t> &sources,
+                   const MeshCostParams &params) {
+  if (!params.groupRule || !params.groupRule->linkedPermutes)
+    return true;
+  const CollectiveGroupRule &rule = *params.groupRule;
+  // Every assignment of the atoms' digits, as an odometer. A device's move on
+  // an axis depends on its digits of the step's atoms only.
+  std::vector<uint64_t> digits(atoms.size(), 0);
+  while (true) {
+    std::vector<int64_t> move(params.numAxes(), 0);
+    for (size_t i = 0; i < atoms.size(); ++i)
+      move[atoms[i].axis] += (static_cast<int64_t>(digits[sources[i]]) -
+                              static_cast<int64_t>(digits[i])) *
+                             static_cast<int64_t>(atoms[i].stride);
+    size_t crossed = 0;
+    for (size_t axis = 0; axis < params.numAxes(); ++axis) {
+      if (move[axis] == 0 || isSwitch(axis, params))
+        continue;
+      ++crossed;
+      int64_t distance = std::abs(move[axis]);
+      bool wraps =
+          params.topology[axis] == AxisTopology::Ring && rule.wraparoundPairs &&
+          distance == static_cast<int64_t>(params.axisExtents[axis]) - 1;
+      if (distance != 1 && !wraps)
+        return false;
+    }
+    if (crossed > 1)
+      return false;
+    size_t i = 0;
+    while (i < atoms.size() && ++digits[i] == atoms[i].extent)
+      digits[i++] = 0;
+    if (i == atoms.size())
+      return true;
+  }
+}
+
+namespace {
+
+// The atoms a permute's exchanges run over, in order (swapFootprint): per
+// cycle i1 <- i2 <- ... <- ik of `sources`, i1, ik, ..., i2, i1.
+std::vector<size_t> exchangeOrder(const std::vector<size_t> &sources) {
+  std::vector<size_t> order;
+  std::vector<bool> seen(sources.size(), false);
+  for (size_t start = 0; start < sources.size(); ++start) {
+    if (seen[start] || sources[start] == start)
+      continue;
+    std::vector<size_t> cycle;
+    for (size_t i = start; !seen[i]; i = sources[i]) {
+      seen[i] = true;
+      cycle.push_back(i);
+    }
+    order.push_back(cycle.front());
+    for (size_t k = cycle.size() - 1; k >= 1; --k)
+      order.push_back(cycle[k]);
+    order.push_back(cycle.front());
+  }
+  return order;
+}
+
+} // namespace
+
 PrimitiveStep swapFootprint(const std::vector<StepAtom> &atoms, int64_t payload,
-                            const MeshCostParams &params) {
+                            const MeshCostParams &params,
+                            const std::vector<size_t> &sources) {
+  std::vector<size_t> shift(atoms.size());
+  for (size_t i = 0; i < atoms.size(); ++i)
+    shift[i] = (i + 1) % atoms.size();
+  const std::vector<size_t> &from = sources.empty() ? shift : sources;
+  assert(from.size() == atoms.size() && "one source per atom");
+  if (!admitsPermute(atoms, from, params)) {
+    PrimitiveStep step;
+    step.kind = PrimitiveKind::Permute;
+    step.algorithm = FootprintAlgorithm::PairwiseExchange;
+    step.realization = Realization::Exchanges;
+    step.atoms = atoms;
+    step.payloadIn = payload;
+    step.payloadOut = payload;
+    step.volume.assign(params.numAxes(), 0.0);
+    std::vector<double> busy(params.numAxes(), 0.0);
+    for (size_t i : exchangeOrder(from)) {
+      PrimitiveStep part = allToAllFootprint({atoms[i]}, payload, params);
+      step.latency += part.latency;
+      step.transferTime += part.transferTime;
+      for (size_t a = 0; a < params.numAxes(); ++a) {
+        step.volume[a] += part.volume[a];
+        busy[a] += part.volume[a] / params.bandwidth[a];
+      }
+      step.parts.push_back(std::move(part));
+    }
+    // The parts run one after another, so each axis is busy for the sum of
+    // its parts' transfers out of the sum of their transfer times.
+    step.rho.assign(params.numAxes(), 0.0);
+    if (step.transferTime > 0)
+      for (size_t a = 0; a < params.numAxes(); ++a)
+        step.rho[a] = busy[a] / step.transferTime;
+    return step;
+  }
   std::vector<double> changeFraction, gamma;
   std::vector<int64_t> hops;
   for (const StepAtom &atom : atoms) {
@@ -576,10 +675,23 @@ std::string describeStep(const PrimitiveStep &step) {
   os << toString(step.kind) << "\n";
   if (step.realization != Realization::Direct)
     os << "realization: " << toString(step.realization) << "\n";
+  auto printAtoms = [&](const PrimitiveStep &printed) {
+    for (const StepAtom &atom : printed.atoms)
+      os << " axis" << atom.axis << "." << atom.atom << "(x" << atom.extent
+         << ")";
+  };
   os << "atoms:";
-  for (const StepAtom &atom : step.atoms)
-    os << " axis" << atom.axis << "." << atom.atom << "(x" << atom.extent
-       << ")";
+  printAtoms(step);
+  if (!step.parts.empty()) {
+    os << "\nparts:";
+    for (const PrimitiveStep &part : step.parts) {
+      os << " " << toString(part.kind);
+      if (part.realization != Realization::Direct)
+        os << " " << toString(part.realization);
+      printAtoms(part);
+      os << ";";
+    }
+  }
   os << "\npayload: " << step.payloadIn << " -> " << step.payloadOut << "\n";
   os << "latency: " << step.latency << "\n";
   os << "V: ";

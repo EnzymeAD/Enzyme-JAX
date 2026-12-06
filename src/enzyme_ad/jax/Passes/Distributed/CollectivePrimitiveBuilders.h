@@ -100,8 +100,10 @@ Value buildAllToAllStep(OpBuilder &builder, Location loc, Value operand,
 // (D16's conjugation), or a longer cycle / path closure (D5, D15). A
 // PrimitiveStep's `atoms` alone don't say which atom's digit flows to which;
 // for a step with more than two atoms that wiring is read from the
-// collective's normal form (MeshAtom::in/out). Every atom must have equal
-// extent (asserted).
+// collective's normal form (MeshAtom::in/out). Each atom must take the digit
+// of an atom of its own extent (asserted); the step's cycles may differ in
+// extent. A permute realized as exchanges is emitted as its parts'
+// all-to-alls through a scratch split of the payload instead.
 Value buildPermuteStep(OpBuilder &builder, Location loc, Value operand,
                        const PrimitiveStep &step,
                        ArrayRef<PhysicalCommAxisType> meshAxisTypes,

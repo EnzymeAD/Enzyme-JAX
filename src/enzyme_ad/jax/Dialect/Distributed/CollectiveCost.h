@@ -260,6 +260,9 @@ enum class Realization {
   EnclosingGather,
   // The step's collective over the enclosing ring on one slot per coset.
   EnclosingSlots,
+  // A permute as all-to-alls through a scratch split of the payload, each
+  // exchanging one atom's digit with the scratch digit (PrimitiveStep::parts).
+  Exchanges,
 };
 
 const char *toString(Realization realization);
@@ -294,6 +297,9 @@ struct PrimitiveStep {
   // The atoms the step communicates over. Atoms sharing a physical axis
   // count once toward that axis's volume.
   std::vector<StepAtom> atoms;
+  // For Realization::Exchanges, the all-to-alls it emits in order, each over
+  // one atom of the step; empty otherwise.
+  std::vector<PrimitiveStep> parts;
   // Per-device bytes before and after the step.
   int64_t payloadIn = 0;
   int64_t payloadOut = 0;
@@ -436,8 +442,32 @@ double permuteSwapChangeFraction(uint64_t e);
 // priced as an upper bound, the largest gamma and the most hops over them;
 // the exact distance is that between their strides, mod n on a ring. Wider
 // atoms move devices different distances and keep the switch price.
+//
+// `sources` says which atom's digit each atom takes (atom i takes the digit
+// atom sources[i] held); empty means each atom takes the next one's digit,
+// the last the first's, which for two atoms is a swap.
+//
+// When the mesh's CollectiveGroupRule rejects the permute (admitsPermute), it
+// is realized as exchanges (Realization::Exchanges): with a scratch digit D
+// splitting the payload by the atoms' extent, an all-to-all over atom x with
+// D swaps the digits of x and D, and a cycle i1 <- i2 <- ... <- ik of
+// `sources` is the k + 1 exchanges with i1, ik, ..., i2, i1. Each exchange is
+// a single-axis all-to-all over one atom, itself realized if its group is
+// rejected, and the step costs their sum: their latencies and transfer times
+// added.
 PrimitiveStep swapFootprint(const std::vector<StepAtom> &atoms, int64_t payload,
-                            const MeshCostParams &params);
+                            const MeshCostParams &params,
+                            const std::vector<size_t> &sources = {});
+
+// Whether the runtime runs a permute that moves, on every device, atom
+// sources[i]'s digit to atom i (see swapFootprint), under the mesh's
+// CollectiveGroupRule: with linkedPermutes, each device's target must differ
+// from it on at most one Ring or Line axis, by one link (the wraparound link
+// counting when wraparoundPairs allows). Without a rule, or without
+// linkedPermutes, every permute is run.
+bool admitsPermute(const std::vector<StepAtom> &atoms,
+                   const std::vector<size_t> &sources,
+                   const MeshCostParams &params);
 
 // Device-local slice: zero cost, payload shrinks from `payloadIn` to
 // `payloadOut`.

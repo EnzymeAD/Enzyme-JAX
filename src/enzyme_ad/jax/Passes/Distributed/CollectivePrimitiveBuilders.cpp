@@ -1,5 +1,6 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/CollectivePrimitiveBuilders.h"
 
+#include "src/enzyme_ad/jax/Dialect/Distributed/CollectiveDecomposer.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GatherScatter.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarRegistry.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
@@ -12,6 +13,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/ErrorHandling.h"
 
+#include <numeric>
 #include <optional>
 #include <string>
 
@@ -390,86 +392,51 @@ Value buildAllToAllStep(OpBuilder &builder, Location loc, Value operand,
 
 namespace {
 
-// The mesh atom `label` names, as an index into collective.meshAtoms.
-size_t meshIndexOfLabel(const NormalizedCollective &collective,
-                        const AtomLabel &label) {
-  for (size_t i = 0; i < collective.meshAtoms.size(); ++i)
-    if (collective.meshAtoms[i].axis == label.axis &&
-        collective.meshAtoms[i].atom == label.atom)
-      return i;
-  llvm_unreachable("a mesh partner names a mesh atom of the collective");
-}
-
-// Which atom's digit each atom in `atoms` takes when this permute step runs.
-// A StepAtom is deliberately flat data (CollectiveCost.h) with no MLIR values
-// or role information, so for a genuine multi-atom cycle (more than a single
-// swapping pair) that wiring (which mesh atom feeds which) has to be
-// re-derived from the collective's normal form rather than read off the step
-// itself. This mirrors the same static closed/linked-vs-swap classification
-// and source derivation CollectiveDecomposer.cpp's chain verifier
-// (ChainDigitModel::applyPermute/applyComponentPermute/applySwap) already uses
-// to check a chain realizes its collective, minus that verifier's occupant
-// bookkeeping: the wiring below is a static property of MeshAtom::in/out, not
-// something that depends on execution state.
-SmallVector<size_t>
-computePermuteSources(const NormalizedCollective &collective,
-                      ArrayRef<StepAtom> atoms) {
-  SmallVector<size_t> meshIndices;
-  for (const StepAtom &atom : atoms)
-    meshIndices.push_back(meshIndexOfLabel(
-        collective, AtomLabel{AtomSpace::Mesh, atom.axis, atom.atom}));
-
-  auto positionOf = [&](size_t meshIdx) -> std::optional<size_t> {
-    for (size_t i = 0; i < meshIndices.size(); ++i)
-      if (meshIndices[i] == meshIdx)
-        return i;
-    return std::nullopt;
-  };
-
-  // A component permute: every mesh partner of every atom in the step is
-  // also in the step (a complete permutation cycle or path closure, D5/D15).
-  bool closed = true, linked = true;
-  for (size_t meshIdx : meshIndices) {
-    const MeshAtom &atom = collective.meshAtoms[meshIdx];
-    bool hasLink = false;
-    for (const MeshAtomRole *role : {&atom.in, &atom.out})
-      if (role->kind == AtomRole::Mesh) {
-        hasLink = true;
-        closed &=
-            positionOf(meshIndexOfLabel(collective, role->partner)).has_value();
-      }
-    linked &= hasLink;
+// A permute realized as exchanges (CollectiveCost.h's swapFootprint). The
+// payload is flattened and padded to a multiple of every atom's extent. Before
+// each of the step's parts, an all-to-all over one atom of extent e, it is
+// read as [e, rest], its leading dimension the scratch digit: the all-to-all
+// splits and concatenates that dimension, which swaps the atom's digit with
+// the scratch digit. Each cycle of the permute restores the scratch digit, so
+// cycles of different extents read it at their own extent. The padding, any
+// value, is cut off afterwards; the price ignores it.
+Value buildPermuteExchanges(OpBuilder &builder, Location loc, Value operand,
+                            const PrimitiveStep &step,
+                            ArrayRef<PhysicalCommAxisType> meshAxisTypes) {
+  auto type = cast<RankedTensorType>(operand.getType());
+  int64_t elements = type.getNumElements();
+  int64_t multiple = 1;
+  for (const StepAtom &atom : step.atoms)
+    multiple = std::lcm(multiple, static_cast<int64_t>(atom.extent));
+  int64_t padded = llvm::divideCeil(elements, multiple) * multiple;
+  Value current = reshapeToDigits(builder, loc, operand, {elements});
+  if (padded != elements) {
+    // The payload's first element, which works for every element type.
+    Value first =
+        reshapeToDigits(builder, loc,
+                        builder.create<stablehlo::SliceOp>(
+                            loc, current, builder.getDenseI64ArrayAttr({0}),
+                            builder.getDenseI64ArrayAttr({1}),
+                            builder.getDenseI64ArrayAttr({1})),
+                        {});
+    current = builder.create<stablehlo::PadOp>(
+        loc, current, first, builder.getDenseI64ArrayAttr({0}),
+        builder.getDenseI64ArrayAttr({padded - elements}),
+        builder.getDenseI64ArrayAttr({0}));
   }
-
-  SmallVector<size_t> source(atoms.size());
-  if (closed && linked) {
-    for (size_t i = 0; i < meshIndices.size(); ++i) {
-      const MeshAtom &atom = collective.meshAtoms[meshIndices[i]];
-      size_t sourceMeshIdx;
-      if (atom.out.kind == AtomRole::Mesh) {
-        sourceMeshIdx = meshIndexOfLabel(collective, atom.out.partner);
-      } else {
-        // This atom's out role isn't a mesh link, so it's a path's start
-        // (D15): it takes the content of the path's end, found by walking
-        // the chain of `in` links.
-        sourceMeshIdx = meshIndices[i];
-        while (collective.meshAtoms[sourceMeshIdx].in.kind == AtomRole::Mesh)
-          sourceMeshIdx = meshIndexOfLabel(
-              collective, collective.meshAtoms[sourceMeshIdx].in.partner);
-      }
-      std::optional<size_t> pos = positionOf(sourceMeshIdx);
-      assert(pos && "a component permute's source atom must be in the step");
-      source[i] = *pos;
-    }
-  } else {
-    // D16's conjugation swap: two atoms, at least one with no mesh link of
-    // its own, that simply trade contents.
-    assert(atoms.size() == 2 &&
-           "a permute step that is not a closed, mesh-linked component must "
-           "be a two-atom swap");
-    source = {1, 0};
+  for (const PrimitiveStep &part : step.parts) {
+    int64_t extent = static_cast<int64_t>(part.atoms.front().extent);
+    current = reshapeToDigits(builder, loc, current, {extent, padded / extent});
+    current =
+        buildAllToAllStep(builder, loc, current, part, 0, 0, meshAxisTypes);
   }
-  return source;
+  current = reshapeToDigits(builder, loc, current, {padded});
+  if (padded != elements)
+    current = builder.create<stablehlo::SliceOp>(
+        loc, current, builder.getDenseI64ArrayAttr({0}),
+        builder.getDenseI64ArrayAttr({elements}),
+        builder.getDenseI64ArrayAttr({1}));
+  return reshapeToDigits(builder, loc, current, type.getShape());
 }
 
 } // namespace
@@ -479,20 +446,21 @@ Value buildPermuteStep(OpBuilder &builder, Location loc, Value operand,
                        ArrayRef<PhysicalCommAxisType> meshAxisTypes,
                        const NormalizedCollective &normalized) {
   assert(step.atoms.size() >= 2 && "a permute step needs at least two atoms");
-#ifndef NDEBUG
-  for (const StepAtom &atom : step.atoms)
-    assert(atom.extent == step.atoms.front().extent &&
-           "every atom of a permute step must have equal extent (see the "
-           "header comment)");
-#endif
+  if (step.realization == Realization::Exchanges)
+    return buildPermuteExchanges(builder, loc, operand, step, meshAxisTypes);
 
   // Which atom's digit each atom in step.atoms takes. A flat StepAtom list
-  // alone does not carry this (see computePermuteSources); the plain 2-atom
+  // alone does not carry this (see permuteSources); the plain 2-atom
   // case is common enough (it's what every whole-axis swap and D16
   // conjugation produces) to skip deriving it.
-  SmallVector<size_t> source =
-      step.atoms.size() == 2 ? SmallVector<size_t>{1, 0}
-                             : computePermuteSources(normalized, step.atoms);
+  std::vector<size_t> source = step.atoms.size() == 2
+                                   ? std::vector<size_t>{1, 0}
+                                   : permuteSources(normalized, step.atoms);
+#ifndef NDEBUG
+  for (auto [atom, from] : llvm::zip_equal(step.atoms, source))
+    assert(atom.extent == step.atoms[from].extent &&
+           "an atom takes the digit of an atom of its own extent");
+#endif
 
   // The source/target pairing is static (every device's paired peer is
   // known at compile time, even though the value that moves is not), so the
