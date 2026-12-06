@@ -63,10 +63,12 @@ def ScheduleExportedProgramPass
               - round 0: each op's per-op roofline price;
               - each of the refine-rounds rounds after it: the order the
                 previous round kept is cut into the scorer's regions, which are
-                priced on the mesh's cost backend as the scorer does, and
-                each region's price is spread over its ops in proportion to
-                their per-op prices. The entry is then scheduled again from
-                the program's own order;
+                priced on the mesh's cost backend as the scorer does (for the
+                program's entry, the scorer's own price of that order, see
+                below; for a branch, the branch alone), and each region's
+                price is spread over its ops in proportion to their per-op
+                prices. The entry is then scheduled again from the program's
+                own order;
           - a collective's start-to-done latency is its chain's time alone on
             the scorer's timeline, memory traffic included;
           - each physical axis is one resource, held by the collectives that
@@ -84,8 +86,16 @@ def ScheduleExportedProgramPass
             memory, else the deepest op, rather than the op that adds the
             least (XLA's depth_based_memory_pressure_reduction);
           - a round keeps the order it started from (the program's own for
-            round 0, else the previous round's) when its schedule's peak
-            exceeds the memory limit.
+            round 0, else the order the previous round kept) when its
+            schedule's peak exceeds the memory limit, else when the scorer
+            prices the program slower with the schedule than with that
+            order. The scorer's price is the overlap time
+            distributed-score-exported-program reports for the whole
+            program as this pass would write it, a branch's schedule
+            priced with the other branches as they stand, under
+            normalize-offsets, reference-seconds and heavy-share, which
+            have the scorer's meaning. A tie takes the schedule. So the
+            scorer never prices the output above the program's own order.
       - identity: no scheduling. The output is the prepared input, op for op.
       - sync: each done right after its start, so every collective is waited
         for where it is issued.
@@ -93,9 +103,13 @@ def ScheduleExportedProgramPass
     report=<path> writes a JSON report: per round, the scheduler's own
     estimates of the entry's time and memory peak before and after, the
     entry's parameter and result bytes, the memory limit, its source,
-    whether the schedule's peak exceeds it, and which order the round kept
-    (the schedule or the order it started from); then the collectives whose
-    issue point moved, the barriers written, and the seconds each step took.
+    whether the schedule's peak exceeds it, the scorer's price of the
+    program with the order the round started from (latency_input) and with
+    the schedule (latency_schedule, null when the memory limit decides),
+    which rule decided the round (reason: memory or time) and which order
+    it kept (the schedule or the input); then the collectives whose issue
+    point moved, the barriers written, and the seconds each step took
+    ("score" sums the scorer's pricing).
   }];
   let dependentDialects = [
     "enzyme::distributed::DistributedDialect", "mlir::func::FuncDialect",
@@ -115,6 +129,15 @@ def ScheduleExportedProgramPass
            "schedule=latency-hiding only)">,
     Option<"report", "report", "std::string", "\"\"",
            "Path of a JSON report; empty writes none">,
+    Option<"normalizeOffsets", "normalize-offsets", "bool", "true",
+           "distributed-score-exported-program's normalize-offsets, for "
+           "pricing a round's orders (schedule=latency-hiding)">,
+    Option<"referenceSeconds", "reference-seconds", "double", "0.0",
+           "distributed-score-exported-program's reference-seconds, for "
+           "pricing a round's orders (schedule=latency-hiding)">,
+    Option<"heavyShare", "heavy-share", "double", "0.001",
+           "distributed-score-exported-program's heavy-share, for pricing a "
+           "round's orders (schedule=latency-hiding)">,
   ];
 }
 

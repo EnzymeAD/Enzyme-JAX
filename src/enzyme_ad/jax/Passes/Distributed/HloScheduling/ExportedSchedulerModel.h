@@ -2,6 +2,8 @@
 #define ENZYME_AD_JAX_PASSES_DISTRIBUTED_HLOSCHEDULING_EXPORTEDSCHEDULERMODEL_H
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/ExportedRegions.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/ExportedScore.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMachine.h"
 
@@ -59,16 +61,24 @@ FailureOr<CollectiveCosts> priceCollectives(llvm::ArrayRef<Operation *> ops,
 std::vector<double> perOpPrices(llvm::ArrayRef<Operation *> ops,
                                 const CostSetup &setup);
 
-// Per tagged op of `entry` (a prepared entry), its share of its region's
-// price on the mesh's backend once the entry is ordered by `sequence`,
-// split in proportion to the ops' per-op `prices` (evenly where those are
-// all 0). A region whose price is the sum of its ops' prices keeps them.
-// Collectives, constants and partition_id are in no region and keep 0. Fails
-// with the backend's diagnostic.
+// Per tag of `prices`, the op's share of its region's price in `cut`, a
+// priced cut, split in proportion to the region's ops' per-op `prices`
+// (evenly where those are all 0). `tagOfOp` gives the tag of each op of the
+// cut that has one; a region whose price is the sum of its ops' prices keeps
+// them. Collectives, constants and partition_id are in no region and keep 0.
+std::vector<double>
+spreadRegionPrices(const RegionCut &cut,
+                   const llvm::DenseMap<Operation *, unsigned> &tagOfOp,
+                   llvm::ArrayRef<double> prices);
+
+// spreadRegionPrices on the cut of `entry` (a prepared entry) once it is
+// ordered by `sequence`, its regions priced on the mesh's backend as the
+// scorer prices them under `options`. Fails with the backend's diagnostic.
 FailureOr<std::vector<double>>
 spreadRegionPrices(func::FuncOp entry,
                    llvm::ArrayRef<xla::HloInstruction *> sequence,
-                   llvm::ArrayRef<double> prices, const CostSetup &setup);
+                   llvm::ArrayRef<double> prices, const CostSetup &setup,
+                   const ScoringOptions &options);
 
 // The costs the scheduler reads, per instruction of the entry computation.
 struct InstructionCosts {

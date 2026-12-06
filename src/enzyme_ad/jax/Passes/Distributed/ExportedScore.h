@@ -44,6 +44,9 @@ struct ScoringOptions {
   double heavyShare = 0.001;
 };
 
+// `setup` with the heavy tier `options` sets, as the scorer prices regions.
+CostSetup scoringCostSetup(CostSetup setup, const ScoringOptions &options);
+
 // A collective of the entry with its decoded price.
 struct ScoredCollective {
   Operation *op;

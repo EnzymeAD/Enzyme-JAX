@@ -74,9 +74,10 @@ std::vector<double> perOpPrices(ArrayRef<Operation *> ops,
 
 FailureOr<std::vector<double>>
 spreadRegionPrices(func::FuncOp entry, ArrayRef<xla::HloInstruction *> sequence,
-                   ArrayRef<double> prices, const CostSetup &setup) {
+                   ArrayRef<double> prices, const CostSetup &setup,
+                   const ScoringOptions &options) {
   // The order is written back on a copy, cut into the regions the scorer
-  // would read and priced as the scorer prices them (offsets normalized).
+  // would read and priced as the scorer prices them.
   OwningOpRef<ModuleOp> copy = entry->getParentOfType<ModuleOp>().clone();
   auto copied = SymbolTable(*copy).lookup<func::FuncOp>(entry.getSymName());
   SmallVector<Operation *> ops = taggedOps(copied);
@@ -85,10 +86,17 @@ spreadRegionPrices(func::FuncOp entry, ArrayRef<xla::HloInstruction *> sequence,
     tagOfOp[op] = tag;
   writeBackOrder(ops, sequence);
   RegionCut cut = cutRegions(copied);
-  if (failed(priceRegions(cut, setup, /*normalizeOffsets=*/true)))
+  if (failed(priceRegions(cut, scoringCostSetup(setup, options),
+                          options.normalizeOffsets)))
     return failure();
+  return spreadRegionPrices(cut, tagOfOp, prices);
+}
 
-  std::vector<double> spread(ops.size(), 0);
+std::vector<double>
+spreadRegionPrices(const RegionCut &cut,
+                   const DenseMap<Operation *, unsigned> &tagOfOp,
+                   ArrayRef<double> prices) {
+  std::vector<double> spread(prices.size(), 0);
   for (const ExportedRegion &region : cut.regions) {
     // Barriers the write-back added are members without a tag.
     SmallVector<unsigned> members;

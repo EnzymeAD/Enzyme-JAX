@@ -17,6 +17,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ExportedRegions.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/ExportedScore.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/HloScheduling/ExportedSchedulerModel.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/HloScheduling/HloRoundTrip.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
@@ -48,6 +49,20 @@ namespace {
 constexpr llvm::StringLiteral kSchema = "enzymexla.exported-schedule/1";
 
 enum class ScheduleMode { Identity, Sync, LatencyHiding };
+
+// The model's times are nanoseconds; the report's are seconds.
+double seconds(double nanoseconds) { return nanoseconds * 1e-9; }
+
+// The program being scheduled, and how the scorer will price it.
+struct ScheduledProgram {
+  ModuleOp module;
+  // The program's entry, prepared.
+  func::FuncOp entry;
+  const CostSetup &setup;
+  unsigned devices;
+  ScoringOptions scoring;
+  const lns::Machine &machine;
+};
 
 // The wall seconds each named step took, as a JSON object keyed by step. A
 // step taken more than once (once per scheduled branch) sums its laps.
@@ -143,6 +158,40 @@ void restoreBranch(Region &branch, BranchEntry &entry) {
         return entry.outside.lookup(value);
       }));
   entry.function.erase();
+}
+
+// A branch scheduled as an entry of its own: the `index`th branch of
+// `caseOp`, extracted to `entry` (extractBranch) until it is restored.
+struct OpenBranch {
+  stablehlo::CaseOp caseOp;
+  unsigned index;
+  const BranchEntry *entry;
+};
+
+// The scorer's price of the program once a function being scheduled is
+// ordered by one sequence.
+struct ScoredOrder {
+  // The program priced: a clone holding the order, prepared as the scorer
+  // prepares its copy. `score` points into it.
+  OwningOpRef<ModuleOp> module;
+  ProgramScore score;
+  // Per op of the function in `module`, its tag. Empty for a branch, which
+  // the scorer prices inlined into each device class's program, as copies of
+  // its ops.
+  DenseMap<Operation *, unsigned> tagOfOp;
+};
+
+// `entry` as extracted into `copies`, a clone of the module holding it.
+BranchEntry copyBranchEntry(const BranchEntry &entry, const IRMapping &copies) {
+  BranchEntry copy{cast<func::FuncOp>(
+                       copies.lookup(static_cast<Operation *>(entry.function))),
+                   {},
+                   {}};
+  for (auto [inside, outside] : entry.outside.getValueMap())
+    copy.outside.map(copies.lookup(inside), copies.lookup(outside));
+  for (Operation *leaf : entry.clonedLeaves)
+    copy.clonedLeaves.insert(copies.lookup(leaf));
+  return copy;
 }
 
 // Writes a wait (a stablehlo.optimization_barrier, as writeBackOrder writes)
@@ -289,8 +338,15 @@ struct ScheduleExportedProgramPass
         failed(diagnoseUnschedulable(prepared)))
       return signalPassFailure();
     clock.lap("prepare");
-    FailureOr<llvm::json::Object> scheduled = scheduleBody(
-        module, prepared, /*programEntry=*/true, *mode, *setup, devices, clock);
+    lns::Machine machine = lns::Machine::build(setup->mesh, {});
+    ScheduledProgram program{module,
+                             prepared,
+                             *setup,
+                             devices,
+                             {normalizeOffsets, referenceSeconds, heavyShare},
+                             machine};
+    FailureOr<llvm::json::Object> scheduled =
+        scheduleBody(program, prepared, /*enclosing=*/{}, *mode, clock);
     if (failed(scheduled))
       return signalPassFailure();
     llvm::json::Object reportJson = std::move(*scheduled);
@@ -302,20 +358,21 @@ struct ScheduleExportedProgramPass
   }
 
 private:
-  // Schedules `entry`, a function of `module`, by `mode` and returns its
-  // report. An entry whose body has cases is scheduled branch by branch
-  // (scheduleBranches), else as a whole (scheduleFunction). `programEntry`
-  // says whether `entry` is the program's entry rather than a branch.
-  FailureOr<llvm::json::Object>
-  scheduleBody(ModuleOp module, func::FuncOp entry, bool programEntry,
-               ScheduleMode mode, const CostSetup &setup, unsigned devices,
-               StepClock &clock) {
+  // Schedules `entry`, a function of the program's module, by `mode` and
+  // returns its report. An entry whose body has cases is scheduled branch by
+  // branch (scheduleBranches), else as a whole (scheduleFunction).
+  // `enclosing` lists the branches `entry` is extracted from, outermost
+  // first; it is empty for the program's entry.
+  FailureOr<llvm::json::Object> scheduleBody(const ScheduledProgram &program,
+                                             func::FuncOp entry,
+                                             ArrayRef<OpenBranch> enclosing,
+                                             ScheduleMode mode,
+                                             StepClock &clock) {
     SmallVector<stablehlo::CaseOp> cases =
         llvm::to_vector(entry.getBody().front().getOps<stablehlo::CaseOp>());
     if (cases.empty())
-      return scheduleFunction(entry, programEntry, mode, setup, devices, clock);
-    return scheduleBranches(module, entry, programEntry, cases, mode, setup,
-                            devices, clock);
+      return scheduleFunction(program, entry, enclosing, mode, clock);
+    return scheduleBranches(program, entry, enclosing, cases, mode, clock);
   }
 
   // Schedules each branch of `cases`, the cases of `entry`'s body, as an
@@ -337,19 +394,21 @@ private:
   // "barriers" counts those of the branches and those written around the
   // cases; its "moved_collectives" sums the branches'.
   FailureOr<llvm::json::Object>
-  scheduleBranches(ModuleOp module, func::FuncOp entry, bool programEntry,
+  scheduleBranches(const ScheduledProgram &program, func::FuncOp entry,
+                   ArrayRef<OpenBranch> enclosing,
                    ArrayRef<stablehlo::CaseOp> cases, ScheduleMode mode,
-                   const CostSetup &setup, unsigned devices, StepClock &clock) {
+                   StepClock &clock) {
     llvm::json::Array branches;
     int64_t barriers = 0, moved = 0;
     for (size_t caseIndex = 0; caseIndex < cases.size(); ++caseIndex) {
       stablehlo::CaseOp caseOp = cases[caseIndex];
       for (auto [branchIndex, branch] : llvm::enumerate(caseOp.getBranches())) {
-        BranchEntry branchEntry = extractBranch(branch, module);
+        BranchEntry branchEntry = extractBranch(branch, program.module);
         clock.lap("branch_copies");
+        SmallVector<OpenBranch> inner(enclosing);
+        inner.push_back({caseOp, unsigned(branchIndex), &branchEntry});
         FailureOr<llvm::json::Object> branchReport =
-            scheduleBody(module, branchEntry.function, /*programEntry=*/false,
-                         mode, setup, devices, clock);
+            scheduleBody(program, branchEntry.function, inner, mode, clock);
         restoreBranch(branch, branchEntry);
         clock.lap("branch_copies");
         if (failed(branchReport))
@@ -363,7 +422,7 @@ private:
     }
     if (mode == ScheduleMode::Sync) {
       FailureOr<llvm::json::Object> around =
-          scheduleFunction(entry, programEntry, mode, setup, devices, clock);
+          scheduleFunction(program, entry, enclosing, mode, clock);
       if (failed(around))
         return failure();
       barriers += *around->getInteger("barriers");
@@ -384,8 +443,9 @@ private:
   // Only the program's entry donates arguments (donations); a branch's
   // parameters are its case's operands, which the case doesn't give up.
   FailureOr<llvm::json::Object>
-  scheduleFunction(func::FuncOp entry, bool programEntry, ScheduleMode mode,
-                   const CostSetup &setup, unsigned devices, StepClock &clock) {
+  scheduleFunction(const ScheduledProgram &program, func::FuncOp entry,
+                   ArrayRef<OpenBranch> enclosing, ScheduleMode mode,
+                   StepClock &clock) {
     SmallVector<Operation *> ops = taggedOps(entry);
     llvm::json::Object reportJson{{"barriers", 0}};
     // writeBackOrder needs at least one op; an empty entry has nothing to
@@ -394,7 +454,7 @@ private:
       return reportJson;
 
     FailureOr<std::unique_ptr<xla::HloModule>> hlo =
-        convertToAsyncHlo(entry, devices);
+        convertToAsyncHlo(entry, program.devices);
     if (failed(hlo))
       return failure();
     std::vector<xla::HloInstruction *> base = baseSequence(
@@ -407,12 +467,13 @@ private:
     std::vector<xla::HloInstruction *> sequence = base;
     if (mode == ScheduleMode::LatencyHiding) {
       SmallVector<unsigned> donatedResults;
-      if (programEntry)
+      if (enclosing.empty())
         for (std::optional<unsigned> result : donations(entry))
           if (result)
             donatedResults.push_back(*result);
-      FailureOr<std::vector<xla::HloInstruction *>> scheduled = scheduleEntry(
-          entry, ops, setup, **hlo, base, donatedResults, reportJson, clock);
+      FailureOr<std::vector<xla::HloInstruction *>> scheduled =
+          scheduleEntry(program, entry, enclosing, ops, **hlo, base,
+                        donatedResults, reportJson, clock);
       if (failed(scheduled))
         return failure();
       sequence = std::move(*scheduled);
@@ -431,53 +492,159 @@ private:
   // the memory limit counts once with the arguments they replace.
   //
   // Round 0 prices compute op by op; each refinement round spreads the region
-  // prices of the previous round's order over its ops (spreadRegionPrices)
-  // and schedules again from `base`. A round's schedule replaces the order it
-  // started with (`base` for round 0, else the previous round's) unless its
-  // peak exceeds the memory limit. The scheduler treats the limit only as a
-  // preference: greedy choices made while well under it can hold values live
-  // that later push the peak far past it. The order a round started with is
-  // within the limit, as the limit is at least `base`'s peak. Each round's
-  // statistics and outcome go to the report's "rounds".
+  // prices of the order the previous round kept over its ops
+  // (spreadRegionPrices) and schedules again from `base`. A round's schedule
+  // replaces the order it started with (`base` for round 0, else the one the
+  // previous round kept) unless
+  //  - its peak exceeds the memory limit. The scheduler treats the limit only
+  //    as a preference: greedy choices made while well under it can hold
+  //    values live that later push the peak far past it. The order a round
+  //    started with is within the limit, as the limit is at least `base`'s
+  //    peak;
+  //  - or the scorer prices the program slower with it (scoreOrder). The
+  //    scheduler's own estimate can't decide this: it times a sequence
+  //    without the axes' in-flight limits, which the scorer's timeline
+  //    keeps, and its heuristics can lose time the scorer would see.
+  // So the scorer never prices the order kept above the program's own.
+  // Each round's statistics and outcome go to the report's "rounds".
   FailureOr<std::vector<xla::HloInstruction *>>
-  scheduleEntry(func::FuncOp entry, ArrayRef<Operation *> ops,
-                const CostSetup &setup, xla::HloModule &hlo,
-                ArrayRef<xla::HloInstruction *> base,
+  scheduleEntry(const ScheduledProgram &program, func::FuncOp entry,
+                ArrayRef<OpenBranch> enclosing, ArrayRef<Operation *> ops,
+                xla::HloModule &hlo, ArrayRef<xla::HloInstruction *> base,
                 ArrayRef<unsigned> donatedResults,
                 llvm::json::Object &reportJson, StepClock &clock) {
-    lns::Machine machine = lns::Machine::build(setup.mesh, {});
+    const CostSetup &setup = program.setup;
     FailureOr<CollectiveCosts> collectives =
-        priceCollectives(ops, setup, machine);
+        priceCollectives(ops, setup, program.machine);
     if (failed(collectives))
       return failure();
     std::vector<double> perOp = perOpPrices(ops, setup);
+    clock.lap("schedule");
+    auto score = [&](ArrayRef<xla::HloInstruction *> sequence) {
+      FailureOr<ScoredOrder> scored =
+          scoreOrder(program, entry, enclosing, sequence);
+      clock.lap("score");
+      return scored;
+    };
     llvm::json::Array rounds;
     std::vector<xla::HloInstruction *> sequence(base.begin(), base.end());
+    FailureOr<ScoredOrder> kept = score(sequence);
+    if (failed(kept))
+      return failure();
     for (uint64_t round = 0; round <= uint64_t(refineRounds); ++round) {
       std::vector<double> prices = perOp;
       if (round > 0) {
-        FailureOr<std::vector<double>> spread =
-            spreadRegionPrices(entry, sequence, perOp, setup);
-        if (failed(spread))
-          return failure();
-        prices = std::move(*spread);
+        if (enclosing.empty()) {
+          prices = spreadRegionPrices(kept->score.scores.front().cut,
+                                      kept->tagOfOp, perOp);
+        } else {
+          FailureOr<std::vector<double>> spread = spreadRegionPrices(
+              entry, sequence, perOp, setup, program.scoring);
+          if (failed(spread))
+            return failure();
+          prices = std::move(*spread);
+        }
       }
       auto costs = std::make_shared<const InstructionCosts>(
           instructionCosts(base, prices, *collectives));
       SchedulerRun run = runLatencyHidingScheduler(
-          hlo, base, costs, axisOverlapLimits(setup.mesh), machine.capacity,
-          donatedResults, depthMemoryReduction);
-      rounds.push_back(schedulerJson(run));
-      if (!run.exceedsMemoryLimit())
-        sequence = std::move(run.sequence);
+          hlo, base, costs, axisOverlapLimits(setup.mesh),
+          program.machine.capacity, donatedResults, depthMemoryReduction);
       clock.lap(round == 0 ? "schedule" : "refine_" + std::to_string(round));
+
+      llvm::json::Object roundJson = schedulerJson(run);
+      roundJson["latency_input"] = seconds(kept->score.makespan());
+      bool replaced = false;
+      if (run.exceedsMemoryLimit()) {
+        roundJson["reason"] = "memory";
+        roundJson["latency_schedule"] = nullptr;
+      } else {
+        FailureOr<ScoredOrder> candidate = score(run.sequence);
+        if (failed(candidate))
+          return failure();
+        roundJson["reason"] = "time";
+        roundJson["latency_schedule"] = seconds(candidate->score.makespan());
+        // A tie takes the schedule.
+        replaced = candidate->score.makespan() <= kept->score.makespan();
+        if (replaced) {
+          sequence = std::move(run.sequence);
+          kept = std::move(candidate);
+        }
+      }
+      roundJson["kept"] = replaced ? "schedule" : "input";
+      rounds.push_back(std::move(roundJson));
     }
     reportJson["rounds"] = std::move(rounds);
     return sequence;
   }
 
+  // The scorer's price of the program once `function`, the function being
+  // scheduled, is ordered by `sequence`.
+  //
+  // A clone of the program's module is written as this pass would write it,
+  // then prepared and priced as distributed-score-exported-program prices the
+  // pass's output. A branch (`enclosing` not empty) is priced inside the whole
+  // program: restored into its case and the cases enclosing it, with the other
+  // branches as they stand and each case's waits written (waitBeforeCase).
+  FailureOr<ScoredOrder> scoreOrder(const ScheduledProgram &program,
+                                    func::FuncOp function,
+                                    ArrayRef<OpenBranch> enclosing,
+                                    ArrayRef<xla::HloInstruction *> sequence) {
+    ScoredOrder scored;
+    IRMapping copies;
+    scored.module = cast<ModuleOp>(program.module->clone(copies));
+    auto copy = cast<func::FuncOp>(copies.lookup(function.getOperation()));
+    SmallVector<Operation *> ops = taggedOps(copy);
+    if (enclosing.empty())
+      for (auto [tag, op] : llvm::enumerate(ops))
+        scored.tagOfOp[op] = tag;
+    writeBackOrder(ops, sequence);
+    // Restoring a branch erases its function, `copy` included.
+    [[maybe_unused]] size_t written =
+        copy.getBody().front().getOperations().size();
+    for (const OpenBranch &branch : llvm::reverse(enclosing)) {
+      BranchEntry copied = copyBranchEntry(*branch.entry, copies);
+      auto caseOp = cast<stablehlo::CaseOp>(
+          copies.lookup(static_cast<Operation *>(branch.caseOp)));
+      restoreBranch(caseOp.getBranches()[branch.index], copied);
+    }
+    auto entry = cast<func::FuncOp>(
+        copies.lookup(static_cast<Operation *>(program.entry)));
+    if (!enclosing.empty()) {
+      SmallVector<stablehlo::CaseOp> cases;
+      entry.walk([&](stablehlo::CaseOp caseOp) { cases.push_back(caseOp); });
+      for (stablehlo::CaseOp caseOp : cases)
+        waitBeforeCase(caseOp);
+    }
+    if (failed(prepareForScoring(*scored.module, entry)))
+      return failure();
+#ifndef NDEBUG
+    if (enclosing.empty()) {
+      // Preparing leaves the program's entry as written, so the tags still
+      // name its ops. The pass's input was prepared the same way, which
+      // leaves the inliner, the unroller and CSE nothing to do, and the
+      // canonicalizer only moves constants.
+      llvm::SmallPtrSet<Operation *, 32> present;
+      for (Operation &op : entry.getBody().front())
+        present.insert(&op);
+      assert(present.size() == written &&
+             llvm::all_of(scored.tagOfOp,
+                          [&](const auto &tagged) {
+                            return present.contains(tagged.first);
+                          }) &&
+             "preparing the scheduled entry changed its ops");
+    }
+#endif
+    FailureOr<ProgramScore> score =
+        scoreProgram(*scored.module, entry, program.setup, program.devices,
+                     program.scoring, program.machine, entry);
+    if (failed(score))
+      return failure();
+    scored.score = std::move(*score);
+    return scored;
+  }
+
   static llvm::json::Object schedulerJson(const SchedulerRun &run) {
-    auto seconds = [](double nanoseconds) { return nanoseconds * 1e-9; };
     return llvm::json::Object{
         {"estimate_before", seconds(run.timeBefore)},
         {"estimate_after", seconds(run.timeAfter)},
@@ -488,8 +655,7 @@ private:
                              : llvm::json::Value(nullptr)},
         {"memory_limit_source", run.limitSource},
         {"memory_limit_exceeded", run.exceedsMemoryLimit()},
-        {"memory_input_output", (int64_t)run.inputOutputBytes},
-        {"kept", run.exceedsMemoryLimit() ? "input" : "schedule"}};
+        {"memory_input_output", (int64_t)run.inputOutputBytes}};
   }
 };
 

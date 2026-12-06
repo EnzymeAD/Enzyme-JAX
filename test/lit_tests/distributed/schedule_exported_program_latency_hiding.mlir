@@ -105,6 +105,36 @@ func.func @main(%x: tensor<4096xf32>, %y: tensor<4096xf32>, %z: tensor<4096xf32>
 
 // -----
 
+// A schedule the scorer prices slower than the given order is dropped. Here
+// the scheduler waits for the returned all-reduce before it issues the other,
+// so the two run one after the other, while in the given order both are in
+// flight at once.
+// CHECK-LABEL: func.func @main
+// CHECK:         "stablehlo.all_reduce"(%arg0) <{channel_handle = #stablehlo.channel_handle<handle = 1,
+// CHECK-NOT:     stablehlo.optimization_barrier
+// CHECK:         "stablehlo.all_reduce"(%arg0) <{channel_handle = #stablehlo.channel_handle<handle = 2,
+// CHECK-NOT:     stablehlo.optimization_barrier
+// CHECK:         return
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e12}
+
+func.func @main(%y: tensor<4096xf32>) -> (tensor<4096xf32>, tensor<4096xf32>) {
+  %r = "stablehlo.all_reduce"(%y) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %s = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<4096xf32>) -> tensor<4096xf32>
+  %b = stablehlo.exponential %y : tensor<4096xf32>
+  %q = "stablehlo.all_reduce"(%y) <{channel_handle = #stablehlo.channel_handle<handle = 2, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
+  ^bb0(%l: tensor<f32>, %m: tensor<f32>):
+    %s = stablehlo.add %l, %m : tensor<f32>
+    stablehlo.return %s : tensor<f32>
+  }) : (tensor<4096xf32>) -> tensor<4096xf32>
+  %c = stablehlo.add %r, %b : tensor<4096xf32>
+  return %q, %c : tensor<4096xf32>, tensor<4096xf32>
+}
+
+// -----
+
 // One collective in flight per axis, but the two all-reduces are on different
 // axes, so both are in flight at once.
 // CHECK-LABEL: func.func @main

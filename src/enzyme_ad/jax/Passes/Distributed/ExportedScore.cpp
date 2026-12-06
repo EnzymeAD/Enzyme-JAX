@@ -273,11 +273,9 @@ FailureOr<std::vector<Overlap>> rollOutClasses(ArrayRef<Score> scores,
 FailureOr<Score> scoreEntry(func::FuncOp copied, CostSetup setup,
                             unsigned devices, const ScoringOptions &options) {
   Score score;
-  if (options.referenceSeconds > 0) {
-    score.heavyThreshold =
-        heavyTierThreshold(options.referenceSeconds * 1e9, options.heavyShare);
-    setup.target.heavyThreshold = score.heavyThreshold;
-  }
+  setup = scoringCostSetup(setup, options);
+  if (options.referenceSeconds > 0)
+    score.heavyThreshold = setup.target.heavyThreshold;
   score.setup = setup;
   score.devices = devices;
   score.cut = cutRegions(copied);
@@ -313,6 +311,13 @@ FailureOr<Score> scoreEntry(func::FuncOp copied, CostSetup setup,
 }
 
 } // namespace
+
+CostSetup scoringCostSetup(CostSetup setup, const ScoringOptions &options) {
+  if (options.referenceSeconds > 0)
+    setup.target.heavyThreshold =
+        heavyTierThreshold(options.referenceSeconds * 1e9, options.heavyShare);
+  return setup;
+}
 
 size_t ProgramScore::criticalClass() const {
   return std::distance(

@@ -9,16 +9,23 @@
 // the all-reduce's operand and result.
 
 // Over capacity in its given order, the program is scheduled against its own
-// peak there. Both rounds exceed it and keep the program's order.
+// peak there. Both rounds exceed it and keep the program's order without
+// pricing the schedule.
 // OVER:      %[[A:.*]] = stablehlo.exponential %arg0
 // OVER-NEXT: stablehlo.dot_general %[[A]], %[[A]]
 // OVER-NEXT: stablehlo.exponential %arg1
 // OVER:      "stablehlo.all_reduce"
 // OVER-REPORT:      "moved_collectives": 0,
 // OVER-REPORT:      "kept": "input",
+// OVER-REPORT-NEXT: "latency_input": {{[0-9]}}
+// OVER-REPORT-NEXT: "latency_schedule": null,
 // OVER-REPORT:      "memory_limit_exceeded": true,
+// OVER-REPORT:      "reason": "memory"
 // OVER-REPORT:      "kept": "input",
+// OVER-REPORT-NEXT: "latency_input": {{[0-9]}}
+// OVER-REPORT-NEXT: "latency_schedule": null,
 // OVER-REPORT:      "memory_limit_exceeded": true,
+// OVER-REPORT:      "reason": "memory"
 
 // With room for the schedule's peak, the scheduler's order is kept.
 // FITS:      "stablehlo.all_reduce"

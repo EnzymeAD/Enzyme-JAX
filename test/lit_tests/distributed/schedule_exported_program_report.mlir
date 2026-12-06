@@ -1,5 +1,6 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e12, device_memory_capacity = 1073741824}"' --distributed-schedule-exported-program=report=%t.fits %s | FileCheck %s --check-prefix=ORDER
 // RUN: FileCheck %s --check-prefix=FITS --input-file=%t.fits
+// RUN: FileCheck %s --check-prefix=ROUND --input-file=%t.fits
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e12, device_memory_capacity = 1024}"' --distributed-schedule-exported-program=report=%t.over %s -o /dev/null
 // RUN: FileCheck %s --check-prefix=OVER --input-file=%t.over
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e12, device_memory_capacity = 1024}"' --distributed-schedule-exported-program="depth-memory-reduction=true report=%t.depth" %s -o /dev/null
@@ -17,7 +18,13 @@
 // ORDER-NEXT: "stablehlo.all_reduce"
 // ORDER:      stablehlo.exponential
 // FITS: "moved_collectives": {{[1-9]}}
-// FITS: "kept": "schedule",
+
+// Each round prices the order it started from and the schedule with the
+// scorer's timeline, and keeps the schedule when it is no slower.
+// ROUND:      "kept": "schedule",
+// ROUND-NEXT: "latency_input": {{[0-9]}}
+// ROUND-NEXT: "latency_schedule": {{[0-9]}}
+// ROUND:      "reason": "time"
 
 // A program within the device's capacity is scheduled against the capacity
 // less the entry's parameters and result, which the scheduler's memory peak
