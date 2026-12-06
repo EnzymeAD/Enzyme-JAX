@@ -3,8 +3,9 @@
 // Peak memory per device. The points are the regions in program order;
 // arguments are held at every point, a region's outputs from their region to
 // their last reader, and a collective's output, a new buffer, from the first
-// region after the collective to its last reader. Keys print sorted, and
-// bytes are per device.
+// region after the collective to its last reader. A region's own buffers
+// (score_exported_program_region_buffers.mlir) add at its point. Keys print
+// sorted, and bytes are per device.
 
 // Four regions, each first receive starting one: r0 (negate x, feeding an
 // all-reduce), r1 (negate y, feeding a reduce-scatter), r2 (the slice
@@ -58,14 +59,18 @@ func.func @main(%x: tensor<64xf32>, %y: tensor<64xf32>) -> tensor<32xf32> {
 // r3 (receiving the second all-reduce). Over 12288 bytes of arguments:
 //   r0: negate's 4096: 16384
 //   r1: negate's 4096, the all-reduce's copy (4096) and the slice's 64: 20544
-//   r2: the slice's 64, the second all-reduce's copy (64) and the reshaped
-//       weight slice (4096): 16512
-//   r3: the copy's 64, the weight slice's 4096 and the result's 2048: 18496
+//   r2: the slice's 64, the second all-reduce's copy (64), the reshaped
+//       weight slice (4096) and its buffer, the slice before the reshape
+//       (4096): 20608
+//   r3: the copy's 64, the weight slice's 4096, the result's 2048 and two of
+//       its buffers (u, v and h are 2048 each, never more than two live at
+//       one op): 22592
+// Holding the weight slice from the start would put 24640 at r1.
 // CHECK-LABEL: {{^[{]$}}
 // CHECK:      "memory": {
-// CHECK:        "peak": 20544,
-// CHECK-NEXT:   "peak_donated": 20544,
-// CHECK-NEXT:   "peak_region": 1,
+// CHECK:        "peak": 22592,
+// CHECK-NEXT:   "peak_donated": 22592,
+// CHECK-NEXT:   "peak_region": 3,
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
 
 func.func @main(%x: tensor<1024xf32>, %w: tensor<2x1024xf32>) -> tensor<512xf32> {
@@ -286,11 +291,12 @@ func.func @main(%w: tensor<64xf32>, %step: tensor<f32>) -> (tensor<f32>, tensor<
 // barrier, b), r2 (receiving the first all-reduce) and r3 (receiving the
 // second, reading b and a again). a is held from r0 to r3, b nowhere. At r3,
 // over x's 256 bytes: a, the second all-reduce's operand (in flight there),
-// its copy and the result, 256 each: 1280. Holding b too would give 1536.
+// its copy, the result and r3's buffer p, 256 each: 1536. Holding b too would
+// give 1792.
 // CHECK-LABEL: {{^[{]$}}
 // CHECK:      "memory": {
-// CHECK:        "peak": 1280,
-// CHECK-NEXT:   "peak_donated": 1024,
+// CHECK:        "peak": 1536,
+// CHECK-NEXT:   "peak_donated": 1280,
 // CHECK-NEXT:   "peak_region": 3,
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
 
@@ -318,10 +324,11 @@ func.func @main(%x: tensor<64xf32>) -> tensor<64xf32> {
 // A barrier result returned in a donated argument's buffer makes the value it
 // passes through donated: the 4096-byte permute result p, returned through the
 // schedule-wait barrier b in x's buffer, adds nothing with donation: the
-// donated peak is 5120, and holding p there would make it 9216.
+// donated peak is 5376 (with e, a 256-byte buffer of its region), and holding
+// p there would make it 9472.
 // CHECK-LABEL: {{^[{]$}}
 // CHECK:      "memory": {
-// CHECK:        "peak_donated": 5120,
+// CHECK:        "peak_donated": 5376,
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e12}
 
 func.func @main(%x: tensor<1024xf32>, %y: tensor<64xf32>) -> (tensor<1024xf32>, tensor<64xf32>) {

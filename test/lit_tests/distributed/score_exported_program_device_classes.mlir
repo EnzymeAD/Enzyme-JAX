@@ -15,7 +15,8 @@
 // pricing each class alone would take as the headline. Device 0 holds the
 // most, 81920 bytes where it reads the all-reduce's result: %x, %n0, the
 // all-reduce's operand %n2 (held at the all-reduce's own point), its result
-// and %g; device 1 holds 49152 (%x, the result and %f).
+// and %g; device 1 holds 65536 (%x, the result, %f and %e, a buffer of its
+// region held from the exponential through the add).
 // CHECK-LABEL: {{^[{]$}}
 // CHECK:      "classes": [
 // CHECK-NEXT:   {
@@ -32,7 +33,7 @@
 // CHECK-NEXT:       1
 // CHECK-NEXT:     ],
 // CHECK-NEXT:     "overlap": {{4.2864(0*[1-9]?)e-05}},
-// CHECK-NEXT:     "peak": 49152,
+// CHECK-NEXT:     "peak": 65536,
 // CHECK-NEXT:     "serial": {{3.0576(0*[1-9]?)e-05}},
 // CHECK-NEXT:     "waiting": {{1.2288(0*[1-9]?)e-05}}
 // CHECK-NEXT:   }

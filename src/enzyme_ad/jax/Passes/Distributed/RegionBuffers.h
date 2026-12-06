@@ -6,8 +6,9 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 
-// The buffers a region of compute makes and reads itself, such as a kernel
-// body in the plan search's memory account.
+// The buffers a region of compute makes and reads itself: a kernel body in the
+// plan search's memory account, a region of an exported program in its
+// scorer's peak memory.
 //
 // Each such value is held from just before the op that makes it until just
 // after its last reader, in the region's op order. Nothing is credited for

@@ -27,6 +27,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsMemory.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsRollout.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/RegionBuffers.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "stablehlo/dialect/StablehloOps.h"
@@ -219,6 +220,9 @@ llvm::json::Object heavyJson(const Score &score, double share,
 //    region before its first receive and at least at its own point. One
 //    nothing receives is in flight to the last region;
 //  - a value the entry returns is read at the last point;
+//  - a region's own buffers (RegionBuffers.h), the values it makes and reads
+//    itself, are held op by op within it, so its point also holds the most
+//    they hold at one of its ops;
 //  - a stablehlo.optimization_barrier's result is the buffer of the value it
 //    passes through, as XLA gives it: when that value is held by a rule above,
 //    the result adds nothing and that value is held until the last reader of
@@ -237,6 +241,22 @@ struct Memory {
   double donatedArguments = 0;
   std::optional<uint64_t> capacity;
 };
+
+// The most bytes `region`'s own buffers hold at one of its ops.
+double buffersHeld(const ExportedRegion &region) {
+  SmallVector<double> live(region.ops.size() + 1, 0);
+  for (const RegionBuffer &buffer : regionBuffers(region.ops)) {
+    double bytes = staticTensorBytes(buffer.value.getType()).value_or(0);
+    live[buffer.first] += bytes;
+    live[buffer.last + 1] -= bytes;
+  }
+  double held = 0, most = 0;
+  for (double change : ArrayRef<double>(live).drop_back()) {
+    held += change;
+    most = std::max(most, held);
+  }
+  return most;
+}
 
 Memory peakMemory(const Score &score, func::FuncOp entry,
                   std::optional<uint64_t> capacity) {
@@ -359,6 +379,12 @@ Memory peakMemory(const Score &score, func::FuncOp entry,
   for (const ScoredCollective &collective : score.collectives)
     for (Value result : collective.op->getResults())
       holdValue(result, pointOf(collective.op));
+  // A buffer is never returned, so donation doesn't change it.
+  for (auto [index, region] : llvm::enumerate(cut.regions)) {
+    double bytes = buffersHeld(region);
+    hold(plain, bytes, index, index);
+    hold(donated, bytes, index, index);
+  }
 
   double held = 0, heldDonated = 0;
   for (unsigned point = 0; point <= last; ++point) {
