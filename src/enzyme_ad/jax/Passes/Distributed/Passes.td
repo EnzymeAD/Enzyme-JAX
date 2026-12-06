@@ -334,6 +334,11 @@ def ClusterDistributedKernelsPass
     attribute `distributed.derivation_unit`. The attribute is the only trace
     of the derivation that outlives distributed-drop-sharding-choice.
 
+    A `stablehlo.optimization_barrier` is clustered alone too. Its operands
+    are independent tensors, so its kernel's `distributed.slot_conflicts`
+    relates only the slots of one tensor, and axes of different operands may
+    share a mesh factor.
+
     `kernel-order` chooses the order of the kernels in each function body.
     Under `waves` each kernel is created at the end of its call segment and
     MLIR's topological sort orders each segment, the calls staying in place.

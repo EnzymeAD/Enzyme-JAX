@@ -41,6 +41,8 @@ struct DropTrivialKernelShardingPass
           IndexedTensorShardingPerValueAttr::get(ctx, outputShardings));
 
       kernelOp.getPartitioningAxesMutable().assign(ValueRange());
+      // The slots the conflicts name are gone.
+      kernelOp->removeAttr(kSlotConflictsAttrName);
     });
   }
 };

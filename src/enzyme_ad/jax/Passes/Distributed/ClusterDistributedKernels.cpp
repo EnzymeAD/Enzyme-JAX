@@ -387,17 +387,20 @@ struct ClusterDistributedKernelsPass
         DenseI64ArrayAttr::get(ctx, llvm::ArrayRef<int64_t>{}));
   }
 
-  // The pairs of a derivation unit's slots that may not share a physical mesh
-  // factor, as the distributed.slot_conflicts attribute. A slot is an entry of
-  // the kernel's partitioning axes, indexed by `slotOfFactor`. Two slots
+  // The pairs of a single-member kernel's slots that may not share a physical
+  // mesh factor, as the distributed.slot_conflicts attribute. The member is a
+  // derivation unit's operator or an optimization barrier. A slot is an entry
+  // of the kernel's partitioning axes, indexed by `slotOfFactor`. Two slots
   // conflict when
-  // - they are on one tensor of the unit (its kernel boundary or its member's
+  // - they are on one tensor of the kernel (its boundary or its member's
   //   operands and results, device-local slots included), since a tensor's
   //   axes sit on distinct mesh factors; or
-  // - the member's chosen string overlaps their classes. Only the string says
-  //   which classes of different tensors conflict, so no all-pairs default
-  //   applies to a unit.
-  // A peeled axis has no class, so only the tensor rule covers it.
+  // - the member is a derivation unit's operator and its chosen string
+  //   overlaps their classes. Only the string says which classes of different
+  //   tensors conflict, so no all-pairs default applies to a unit.
+  // Only the tensor rule relates a barrier's slots, since a barrier passes
+  // each operand to its result unchanged. A unit's peeled axis has no class,
+  // so it conflicts only through the tensor rule too.
   ArrayAttr
   buildSlotConflicts(Operation *member,
                      llvm::ArrayRef<IndexedTensorShardingAttr> tensorShardings,
@@ -417,23 +420,25 @@ struct ClusterDistributedKernelsPass
           addConflict(first, second);
     }
 
-    std::optional<ShardyLogicalAxisAnalysis::ChosenStringClasses> classes =
-        axisAnalysis.getChosenStringClasses(member);
-    assert(classes && "a derivation unit's member has a chosen string");
-    auto slotsOfClass = [&](unsigned stringClass) {
-      SmallVector<int64_t> slots;
-      for (axis::AxisSymbol root : classes->classSymbols[stringClass]) {
-        auto it = slotOfFactor.find(getOrCreateLogicalAxisForSymbol(root));
-        assert(it != slotOfFactor.end() &&
-               "every symbol of a class is on one of the unit's tensors");
-        slots.push_back(it->second);
-      }
-      return slots;
-    };
-    for (auto [firstClass, secondClass] : classes->overlaps)
-      for (int64_t first : slotsOfClass(firstClass))
-        for (int64_t second : slotsOfClass(secondClass))
-          addConflict(first, second);
+    if (!isa<stablehlo::OptimizationBarrierOp>(member)) {
+      std::optional<ShardyLogicalAxisAnalysis::ChosenStringClasses> classes =
+          axisAnalysis.getChosenStringClasses(member);
+      assert(classes && "a derivation unit's member has a chosen string");
+      auto slotsOfClass = [&](unsigned stringClass) {
+        SmallVector<int64_t> slots;
+        for (axis::AxisSymbol root : classes->classSymbols[stringClass]) {
+          auto it = slotOfFactor.find(getOrCreateLogicalAxisForSymbol(root));
+          assert(it != slotOfFactor.end() &&
+                 "every symbol of a class is on one of the unit's tensors");
+          slots.push_back(it->second);
+        }
+        return slots;
+      };
+      for (auto [firstClass, secondClass] : classes->overlaps)
+        for (int64_t first : slotsOfClass(firstClass))
+          for (int64_t second : slotsOfClass(secondClass))
+            addConflict(first, second);
+    }
 
     llvm::sort(conflicts);
     conflicts.erase(llvm::unique(conflicts), conflicts.end());
@@ -464,10 +469,12 @@ struct ClusterDistributedKernelsPass
     //   with no dataflow between them.
     // - Candidate ops are first bucketed by call segment and
     //   partitioning-axis basis (flattened, sorted unique AxisSymbol set).
-    // - Two kinds of op get a bucket of their own:
+    // - Three kinds of op get a bucket of their own:
     //   - an operator derived under derive-operators (its chosen string is
     //     not its base string), which becomes a singleton kernel marked with
     //     kDerivationUnitAttrName;
+    //   - a stablehlo.optimization_barrier, which becomes a singleton kernel
+    //     whose slots conflict only per tensor (see buildSlotConflicts);
     //   - otherwise, a term whose base case communicates
     //     (isCommunicatingTerm), which shares its bucket only with its
     //     adjacent glue (claimTermGlue) and is left unmarked so that it is
@@ -507,6 +514,14 @@ struct ClusterDistributedKernelsPass
 
     // The derived operators, each of which becomes a unit kernel.
     llvm::SmallPtrSet<Operation *, 4> derivedUnits;
+    // The optimization barriers. A barrier's operands are independent values
+    // that the program only groups, such as a rematerialized layer's weights
+    // and saved activations, and the axis analysis gives each result its
+    // operand's axes. In a kernel without slot conflicts every pair of its
+    // slots would conflict, so the axes of unrelated operands could never
+    // share a mesh factor anywhere in the program. Each barrier is therefore
+    // clustered alone and its kernel lists the pairs on one tensor only.
+    llvm::SmallPtrSet<Operation *, 4> barriers;
     // The number of ops given a bucket of their own so far, which numbers
     // those buckets' keys.
     int64_t aloneBuckets = 0;
@@ -703,6 +718,9 @@ struct ClusterDistributedKernelsPass
       if (axisAnalysis.choosesDerivedString(op)) {
         derivedUnits.insert(op);
         key = "alone:" + std::to_string(++aloneBuckets);
+      } else if (isa<stablehlo::OptimizationBarrierOp>(op)) {
+        barriers.insert(op);
+        key = "alone:" + std::to_string(++aloneBuckets);
       } else if (auto termKey = termBucketKeys.find(op);
                  termKey != termBucketKeys.end()) {
         key = termKey->second;
@@ -793,8 +811,9 @@ struct ClusterDistributedKernelsPass
       }
 
       bool isUnit = derivedUnits.contains(color.members.front());
-      assert((!isUnit || color.members.size() == 1) &&
-             "a derived operator is clustered alone");
+      bool isBarrier = barriers.contains(color.members.front());
+      assert((!(isUnit || isBarrier) || color.members.size() == 1) &&
+             "a derived operator or a barrier is clustered alone");
       llvm::DenseSet<Operation *> memberSet(color.members.begin(),
                                             color.members.end());
 
@@ -1095,8 +1114,9 @@ struct ClusterDistributedKernelsPass
           ValueRange(kernelInputOperands), ValueRange(kernelPartitioningAxes),
           inputShardingsAttr, outputShardingsAttr);
 
-      if (isUnit) {
+      if (isUnit)
         kernel->setAttr(kDerivationUnitAttrName, UnitAttr::get(ctx));
+      if (isUnit || isBarrier) {
         Operation *member = orderedMembers.front();
         SmallVector<IndexedTensorShardingAttr> tensorShardings;
         llvm::append_range(tensorShardings, inputShardings);

@@ -45,10 +45,39 @@ remapShardings(IndexedTensorShardingPerValueAttr attr,
   return IndexedTensorShardingPerValueAttr::get(attr.getContext(), shardings);
 }
 
+// Rewrites the slot pairs of a distributed.slot_conflicts attribute to the
+// pairs of the slots each was split into. The pieces of one slot lie on that
+// slot's tensors, so they conflict with each other too.
+ArrayAttr remapSlotConflicts(ArrayAttr conflicts,
+                             ArrayRef<SmallVector<int64_t>> newIndices) {
+  SmallVector<std::pair<int64_t, int64_t>> pairs;
+  auto addPairs = [&](ArrayRef<int64_t> first, ArrayRef<int64_t> second) {
+    for (int64_t firstSlot : first)
+      for (int64_t secondSlot : second)
+        if (firstSlot != secondSlot)
+          pairs.push_back({std::min(firstSlot, secondSlot),
+                           std::max(firstSlot, secondSlot)});
+  };
+  for (Attribute entry : conflicts) {
+    ArrayRef<int64_t> pair = cast<DenseI64ArrayAttr>(entry).asArrayRef();
+    addPairs(newIndices[pair[0]], newIndices[pair[1]]);
+  }
+  for (ArrayRef<int64_t> pieces : newIndices)
+    addPairs(pieces, pieces);
+  llvm::sort(pairs);
+  pairs.erase(llvm::unique(pairs), pairs.end());
+  SmallVector<Attribute> entries;
+  for (auto [low, high] : pairs)
+    entries.push_back(DenseI64ArrayAttr::get(conflicts.getContext(),
+                                             ArrayRef<int64_t>{low, high}));
+  return ArrayAttr::get(conflicts.getContext(), entries);
+}
+
 } // namespace
 
 // Splits every slot of `kernelOp` whose factors mix sharded and local kinds
-// into one slot per maximal same-kind run, and rewrites all references.
+// into one slot per maximal same-kind run, and rewrites all references,
+// distributed.slot_conflicts included.
 void refineKernel(DistributedKernelOp kernelOp) {
   OpBuilder builder(kernelOp.getContext());
   builder.setInsertionPoint(kernelOp);
@@ -87,6 +116,10 @@ void refineKernel(DistributedKernelOp kernelOp) {
     return;
 
   kernelOp.getPartitioningAxesMutable().assign(newSlots);
+  if (auto conflicts =
+          kernelOp->getAttrOfType<ArrayAttr>(kSlotConflictsAttrName))
+    kernelOp->setAttr(kSlotConflictsAttrName,
+                      remapSlotConflicts(conflicts, newIndices));
   kernelOp.setArgumentShardingsAttr(
       remapShardings(kernelOp.getArgumentShardings(), newIndices));
   kernelOp.setOutputShardingsAttr(
