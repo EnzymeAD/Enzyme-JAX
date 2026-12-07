@@ -2139,13 +2139,16 @@ def PrintPlanDigitsPass
         link <a>: bandwidth <B/ns> B/ns round latency <ns> ns in flight <n|unbounded>[ topology ring|line]
         memory: bandwidth <B/ns> B/ns event factor <f>
         device: flops <per ns> per ns launch latency <ns> ns vector width <n> capacity <bytes>|none
-        mesh digit <m>: link <a> level <a> shared []
+        mesh digit <m>: link <a> level <a> shared [][ lone step: bandwidth <B/ns> B/ns round latency <ns> ns]
         median link: bandwidth <B/ns> B/ns round latency <ns> ns
 
     with a link line per physical axis, giving the most collectives in flight
     on it and, on a ring or line axis, its topology, and a mesh digit line per
-    mesh digit. The capacity is `memory-capacity`, else the mesh's
-    device_memory_capacity.
+    mesh digit. A mesh digit on a ring or line axis also gives its lone-step
+    link (lns::loneStepLink), the link estimates time a group alone on it
+    with; on a switch axis that is the axis's link. The median link is over
+    the mesh digits' lone-step links. The capacity is `memory-capacity`, else
+    the mesh's device_memory_capacity.
     The median link line is left out on a mesh without mesh digits. A zero
     `vector-width` or a negative or non-finite `event-memory-factor` is an
     error that fails the pass.

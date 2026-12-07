@@ -3,6 +3,8 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 
+#include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <map>
 #include <optional>
@@ -56,46 +58,173 @@ llvm::SmallVector<Move> singleMoves(const DigitProgram &program,
 
 namespace {
 
-// Re-times `comm` as if its part on physical axis `oldAxis`, its volume and
-// its rounds there, ran on `newAxis` instead. A move between two digits of
-// one axis (a ring's) leaves the volume on that axis.
-void moveToAxis(const Machine &machine, CommEvent &comm, unsigned oldAxis,
-                unsigned newAxis) {
-  double rounds =
-      roundsOnAxis(machine, comm, oldAxis, machine.roundLatency[oldAxis]);
-  if (newAxis != oldAxis) {
-    comm.volume[newAxis] += comm.volume[oldAxis];
-    comm.volume[oldAxis] = 0;
+// Re-times `comm` as if its part over mesh digit `oldDigit`, its volume and
+// rounds on that digit's physical axis, ran over `newDigit` instead. Each
+// digit's lone-step link against its port link gives its topology's factors:
+// the volume is scaled by the ratio of their gammas (port over lone-step
+// bandwidth), and the rounds, read in switch rounds at the old digit's
+// lone-step latency, move to the new digit's. A move between two digits of one
+// axis (a ring's) leaves the volume on that axis.
+void moveToDigit(const Machine &machine, CommEvent &comm, unsigned oldDigit,
+                 unsigned newDigit) {
+  unsigned oldAxis = machine.digitLevel[oldDigit];
+  unsigned newAxis = machine.digitLevel[newDigit];
+  Link oldLink = machine.link(oldDigit);
+  Link newLink = machine.link(newDigit);
+  double gammaRatio =
+      (machine.portLink(newDigit).bandwidth / newLink.bandwidth) /
+      (machine.portLink(oldDigit).bandwidth / oldLink.bandwidth);
+  double rounds = roundsOnAxis(machine, comm, oldAxis, oldLink.roundLatency);
+  double volume = comm.volume[oldAxis] * gammaRatio;
+  comm.volume[oldAxis] = 0;
+  comm.volume[newAxis] += volume;
+  comm.latency +=
+      std::llround(rounds * (newLink.roundLatency - oldLink.roundLatency));
+}
+
+// The events of the chain `index` is a step of, from its first step on. A
+// chain's steps are listed one after another, each the next one's supplier:
+// boundEvents lists them so, and a scheduled list keeps them so.
+llvm::SmallVector<unsigned> chainOf(const EventList &events, unsigned index) {
+  const auto *comm = &std::get<CommEvent>(events.events[index].body);
+  while (comm->chainIndex > 0) {
+    assert(comm->supplier && "a chain's later step is supplied by the one "
+                             "before it");
+    index = *comm->supplier;
+    comm = &std::get<CommEvent>(events.events[index].body);
   }
-  comm.latency += std::llround(
-      rounds * (machine.roundLatency[newAxis] - machine.roundLatency[oldAxis]));
+  llvm::SmallVector<unsigned> chain{index};
+  for (unsigned next = index + 1; next < events.events.size(); ++next) {
+    const auto *step = std::get_if<CommEvent>(&events.events[next].body);
+    if (!step || step->supplier != next - 1 ||
+        step->chainIndex != comm->chainIndex + 1)
+      break;
+    chain.push_back(next);
+    comm = step;
+  }
+  return chain;
+}
+
+// Whether `move` changes how a critical collective's steps fill a ring or line
+// axis: for some chain in `chains` that a moved group takes part in, the set
+// of its mesh digits on a non-switch axis changes, with two or more on one
+// side. Merging steps on one axis can close a ring and save a launch, and
+// splitting them does the reverse; re-timing each event alone on a per-digit
+// link sees neither.
+bool changesClosure(const Machine &machine, const CriticalChainDigits &chains,
+                    llvm::ArrayRef<unsigned> binding, const Move &move) {
+  // Only the axes of the moved groups' digits can change.
+  llvm::SmallVector<unsigned, 4> axes;
+  for (unsigned group : move.groups)
+    for (unsigned meshDigit : {binding[group], move.trial[group]}) {
+      unsigned axis = machine.digitLevel[meshDigit];
+      if (!machine.isSwitch(axis) && !llvm::is_contained(axes, axis))
+        axes.push_back(axis);
+    }
+  if (axes.empty())
+    return false;
+  for (const llvm::SmallVector<unsigned> &before : chains) {
+    llvm::SmallVector<unsigned> after(before);
+    bool takesPart = false;
+    for (unsigned &meshDigit : after)
+      for (unsigned group : move.groups)
+        if (meshDigit == binding[group]) {
+          meshDigit = move.trial[group];
+          takesPart = true;
+          break;
+        }
+    if (!takesPart)
+      continue;
+    llvm::sort(after);
+    for (unsigned axis : axes) {
+      auto onAxis = [&](unsigned meshDigit) {
+        return machine.digitLevel[meshDigit] == axis;
+      };
+      llvm::SmallVector<unsigned> axisBefore =
+          llvm::to_vector(llvm::make_filter_range(before, onAxis));
+      llvm::SmallVector<unsigned> axisAfter =
+          llvm::to_vector(llvm::make_filter_range(after, onAxis));
+      if (axisBefore != axisAfter &&
+          std::max(axisBefore.size(), axisAfter.size()) >= 2)
+        return true;
+    }
+  }
+  return false;
+}
+
+// Whether `move` is a swap of two digits of one axis that `comm` both holds,
+// so that the step is the same at the trial binding.
+bool swapsWithinStep(const Machine &machine, const CommEvent &comm,
+                     llvm::ArrayRef<unsigned> binding, const Move &move) {
+  if (move.groups.size() != 2)
+    return false;
+  for (unsigned group : move.groups) {
+    unsigned oldDigit = binding[group];
+    unsigned newDigit = move.trial[group];
+    if (machine.digitLevel[oldDigit] != machine.digitLevel[newDigit] ||
+        llvm::is_contained(comm.meshDigits, oldDigit) !=
+            llvm::is_contained(comm.meshDigits, newDigit))
+      return false;
+  }
+  return true;
 }
 
 } // namespace
 
+CriticalChainDigits criticalChainDigits(const Machine &machine,
+                                        const EventList &events,
+                                        const ModelRecord &model) {
+  CriticalChainDigits chains;
+  if (llvm::all_of(machine.topology, [](AxisTopology topology) {
+        return topology == AxisTopology::Switch;
+      }))
+    return chains;
+  std::set<unsigned> chainsSeen;
+  for (unsigned index : model.critical) {
+    if (!std::holds_alternative<CommEvent>(events.events[index].body))
+      continue;
+    llvm::SmallVector<unsigned> chain = chainOf(events, index);
+    if (!chainsSeen.insert(chain.front()).second)
+      continue;
+    llvm::SmallVector<unsigned> digits;
+    for (unsigned step : chain)
+      llvm::append_range(
+          digits, std::get<CommEvent>(events.events[step].body).meshDigits);
+    llvm::sort(digits);
+    digits.erase(std::unique(digits.begin(), digits.end()), digits.end());
+    // A chain without a ring or line digit holds at most one after any move:
+    // a moved group enters a chain only from one of its digits.
+    if (llvm::any_of(digits, [&](unsigned meshDigit) {
+          return !machine.isSwitch(machine.digitLevel[meshDigit]);
+        }))
+      chains.push_back(std::move(digits));
+  }
+  return chains;
+}
+
 bool speedsCritical(const Machine &machine, const EventList &events,
                     const ModelRecord &model, llvm::ArrayRef<unsigned> binding,
-                    const Move &move) {
+                    const Move &move, const CriticalChainDigits &chains) {
   for (unsigned group : move.groups) {
     unsigned oldDigit = binding[group];
-    unsigned oldAxis = machine.digitLevel[oldDigit];
-    unsigned newAxis = machine.digitLevel[move.trial[group]];
     double before = 0;
     double after = 0;
     for (unsigned index : model.critical) {
       const Event &event = events.events[index];
       const auto *comm = std::get_if<CommEvent>(&event.body);
-      if (!comm || !llvm::is_contained(comm->meshDigits, oldDigit))
+      if (!comm || !llvm::is_contained(comm->meshDigits, oldDigit) ||
+          swapsWithinStep(machine, *comm, binding, move))
         continue;
       before += aloneSeconds(machine, event);
       Event moved = event;
-      moveToAxis(machine, std::get<CommEvent>(moved.body), oldAxis, newAxis);
+      moveToDigit(machine, std::get<CommEvent>(moved.body), oldDigit,
+                  move.trial[group]);
       after += aloneSeconds(machine, moved);
     }
     if (after < before)
       return true;
   }
-  return false;
+  return changesClosure(machine, chains, binding, move);
 }
 
 double movedModelTime(const Machine &machine, const EventList &events,
@@ -115,7 +244,8 @@ double movedModelTime(const Machine &machine, const EventList &events,
     unsigned oldAxis = machine.digitLevel[digitMoves.front().first];
     unsigned newAxis = machine.digitLevel[digitMoves.front().second];
     if (digitMoves.size() == 1) {
-      moveToAxis(machine, *comm, oldAxis, newAxis);
+      moveToDigit(machine, *comm, digitMoves.front().first,
+                  digitMoves.front().second);
     } else {
       double oldRounds =
           roundsOnAxis(machine, *comm, oldAxis, machine.roundLatency[oldAxis]);
@@ -232,8 +362,11 @@ private:
   // least movedModelTime, least first (the first listed of equal times first).
   llvm::SmallVector<Move> ratedMoves(const Point &at) {
     llvm::SmallVector<Move> moves = singleMoves(program, plan, at.binding);
+    CriticalChainDigits chains =
+        criticalChainDigits(machine, at.events, at.model);
     llvm::erase_if(moves, [&](const Move &move) {
-      return !speedsCritical(machine, at.events, at.model, at.binding, move);
+      return !speedsCritical(machine, at.events, at.model, at.binding, move,
+                             chains);
     });
     if (movesPerStep == 0 || moves.size() <= movesPerStep)
       return moves;
