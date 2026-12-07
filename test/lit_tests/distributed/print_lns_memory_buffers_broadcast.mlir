@@ -4,12 +4,13 @@
 // broadcasts a (8x16 f32, 512 bytes) to b (8x16x4, 2048 bytes), takes s =
 // sin(b) and reduces s back to r (512 bytes). b and s never leave the kernel,
 // and both are live at the sine: buffers 4096. Nothing is sharded. The
-// reduction's init constant is its own kernel's 4-byte result.
-//  - the constant's kernel: a 512 + init 4 = 516;
+// reduction's init constant is its own kernel's 4-byte result. r, which main
+// returns, is held at every point.
+//  - the constant's kernel: a 512 + init 4 + r 512 = 1028;
 //  - the kernel: a 512 + init 4 + r 512 + buffers 4096 = 5124;
 //  - end: a 512 + r 512 = 1024.
 // CHECK: remark: memory: capacity none
-// CHECK-NEXT: point 0 step 0: held 516 copies []{{$}}
+// CHECK-NEXT: point 0 step 0: held 1028 copies []{{$}}
 // CHECK-NEXT: point 1 step 1: held 5124 buffers 4096 copies []{{$}}
 // CHECK-NEXT: point 2 end: held 1024 copies []{{$}}
 // CHECK: remark: memory matches the parts

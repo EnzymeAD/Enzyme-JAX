@@ -1286,6 +1286,27 @@ HoistableEpilogue getHoistableEpilogue(Value castOutput, Operation *yield) {
   return slice;
 }
 
+FailureOr<SmallVector<std::optional<unsigned>>>
+getDonatedArguments(FunctionOpInterface function) {
+  SmallVector<std::optional<unsigned>> donated(function.getNumResults());
+  for (unsigned argument : llvm::seq(function.getNumArguments())) {
+    Attribute attribute =
+        function.getArgAttr(argument, kAliasingOutputAttrName);
+    if (!attribute)
+      continue;
+    auto result = dyn_cast<IntegerAttr>(attribute);
+    int64_t index = result && result.getType().isSignlessInteger()
+                        ? result.getValue().getSExtValue()
+                        : -1;
+    if (index < 0 || index >= int64_t(donated.size()) || donated[index])
+      return function.emitError()
+             << "argument " << argument << "'s " << kAliasingOutputAttrName
+             << " must name a result no other argument names";
+    donated[index] = argument;
+  }
+  return donated;
+}
+
 bool isEntryBoundaryCast(Operation *op) {
   auto function = dyn_cast_or_null<DistributedFunctionOp>(op->getParentOp());
   if (!function || function.getSymName() != kEntryFunctionName)

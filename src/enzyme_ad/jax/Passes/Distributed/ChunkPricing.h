@@ -193,8 +193,9 @@ private:
 // `plan`, from the memory account `account` of the program order `events`
 // were built in:
 // - a kernel event's tile is its step's results' tiles together, and a
-//   communication event's its edge's output tile; a unit's terms and pieces
-//   each take their step's whole result, an upper bound;
+//   communication event's its edge's output tile, none where it is written
+//   into a donated argument's buffer; a unit's terms and pieces each take
+//   their step's whole result, an upper bound;
 // - an event is at the first point at or after its step, as an edge's copy is
 //   first held at the point after it;
 // - the held bytes leave out kernel buffers, which exist only while their

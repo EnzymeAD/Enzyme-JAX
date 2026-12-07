@@ -1453,9 +1453,9 @@ def ScoreExportedProgramPass
       - the top regions by time times multiplicity, and the backend's
         invocations and cache hits;
       - peak memory per device over the regions in program order, with and
-        without donating the arguments the program returns updated, against
-        the mesh's device_memory_capacity. Whether a peak fits is reported
-        and never enforced;
+        without donating the arguments the program declares donated
+        (tf.aliasing_output), against the mesh's device_memory_capacity.
+        Whether a peak fits is reported and never enforced;
       - with reference-seconds, the heavy tier the regions would take: a
         region is big-ticket when its latency times the number of regions
         sharing its price reaches heavy-share times the reference, and each

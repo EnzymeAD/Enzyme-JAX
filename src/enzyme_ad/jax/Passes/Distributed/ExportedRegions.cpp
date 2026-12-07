@@ -490,16 +490,17 @@ FailureOr<func::FuncOp> findScoringEntry(ModuleOp module, StringRef name) {
          << "the module has neither @" << kPerDeviceEntryName << " nor @main";
 }
 
-SmallVector<std::optional<unsigned>> donations(func::FuncOp entry) {
-  ArrayRef<Type> arguments = entry.getArgumentTypes();
-  SmallVector<std::optional<unsigned>> donated(arguments.size());
-  for (auto [result, type] : llvm::enumerate(entry.getResultTypes()))
-    for (size_t argument = 0; argument < arguments.size(); ++argument)
-      if (!donated[argument] && arguments[argument] == type) {
-        donated[argument] = result;
-        break;
-      }
-  return donated;
+FailureOr<SmallVector<std::optional<unsigned>>>
+declaredDonations(func::FuncOp entry) {
+  FailureOr<SmallVector<std::optional<unsigned>>> donors =
+      getDonatedArguments(entry);
+  if (failed(donors))
+    return failure();
+  for (auto [result, argument] : llvm::enumerate(*donors))
+    if (argument &&
+        entry.getArgumentTypes()[*argument] != entry.getResultTypes()[result])
+      argument.reset();
+  return donors;
 }
 
 } // namespace mlir::enzyme::distributed

@@ -139,7 +139,8 @@ std::vector<int64_t> axisOverlapLimits(PhysicalMeshOp mesh);
 // scheduler's memory peak leaves the parameters out. Each result in
 // `donatedResults` (indices into the entry's results) shares a buffer with the
 // parameter it replaces and is counted once. The module's own input/output
-// aliases are ignored; the caller supplies the donations (see `donations`).
+// aliases are ignored; the caller supplies the donations
+// (declaredDonations).
 uint64_t
 entryInputOutputBytes(const xla::HloModule &module,
                       const xla::HloCostAnalysis::ShapeSizeFunction &shapeSize,

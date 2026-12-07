@@ -232,8 +232,9 @@ llvm::json::Object heavyJson(const Score &score, double share,
 //    is the value it updates. An argument's first update copies it.
 // With donation, an argument the program returns updated shares its buffer
 // with that result: the buffer is held at every point, as the argument's and
-// then the result's, and the result adds nothing. Arguments are paired with
-// results as donations (ExportedRegions.h) pairs them.
+// then the result's, and the result adds nothing. peakMemory's `donors` gives,
+// per result, the argument donated to it (declaredDonations); nothing else is
+// donated.
 struct Memory {
   double peak = 0;
   double peakDonated = 0;
@@ -262,6 +263,7 @@ double buffersHeld(const ExportedRegion &region) {
 }
 
 Memory peakMemory(const Score &score, func::FuncOp entry,
+                  ArrayRef<std::optional<unsigned>> donors,
                   std::optional<uint64_t> capacity) {
   const RegionCut &cut = score.cut;
   unsigned last = cut.regions.empty() ? 0 : cut.regions.size() - 1;
@@ -314,18 +316,18 @@ Memory peakMemory(const Score &score, func::FuncOp entry,
     return staticTensorBytes(value.getType()).value_or(0);
   };
 
-  SmallVector<std::optional<unsigned>> donatedTo = donations(entry);
-  DenseSet<unsigned> donatedResults;
-  for (auto [index, argument] : llvm::enumerate(entry.getArguments())) {
+  for (BlockArgument argument : entry.getArguments()) {
     double bytes = bytesOf(argument);
     memory.arguments += bytes;
     hold(plain, bytes, 0, last);
     hold(donated, bytes, 0, last);
-    if (donatedTo[index]) {
-      memory.donatedArguments += bytes;
-      donatedResults.insert(*donatedTo[index]);
-    }
   }
+  DenseSet<unsigned> donatedResults;
+  for (auto [result, argument] : llvm::enumerate(donors))
+    if (argument) {
+      memory.donatedArguments += bytesOf(entry.getArgument(*argument));
+      donatedResults.insert(result);
+    }
   for (Value result : terminator->getOperands())
     memory.results += bytesOf(result);
 
@@ -516,9 +518,14 @@ struct ScoreExportedProgramPass
       return signalPassFailure();
     std::vector<Memory> memories;
     for (auto [score, deviceClass] :
-         llvm::zip_equal(program->scores, program->classes))
+         llvm::zip_equal(program->scores, program->classes)) {
+      FailureOr<SmallVector<std::optional<unsigned>>> donors =
+          declaredDonations(deviceClass.entry);
+      if (failed(donors))
+        return signalPassFailure();
       memories.push_back(
-          peakMemory(score, deviceClass.entry, machine.capacity));
+          peakMemory(score, deviceClass.entry, *donors, machine.capacity));
+    }
     if (failed(writeReport(classesReportJson(*program, memories), this->report,
                            module)))
       return signalPassFailure();

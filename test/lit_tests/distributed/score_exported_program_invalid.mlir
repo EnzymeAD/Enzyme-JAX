@@ -244,3 +244,15 @@ func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
   }) : (tensor<i32>) -> tensor<4xf32>
   return %r : tensor<4xf32>
 }
+
+// -----
+
+// The program's donations come from the partitioner and are checked: a
+// donation must name a result of the entry.
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+
+// expected-error @below {{argument 0's tf.aliasing_output must name a result no other argument names}}
+func.func @main(%x: tensor<4xf32> {tf.aliasing_output = 1 : i32}) -> tensor<4xf32> {
+  %a = stablehlo.negate %x : tensor<4xf32>
+  return %a : tensor<4xf32>
+}

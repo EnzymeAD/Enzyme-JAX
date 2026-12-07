@@ -138,9 +138,25 @@ static LogicalResult convertFunctionToDistributedFunction(
         tensorType, *maybePartitioning, symbolToPartitioningAxisIdx));
   }
 
-  // Derive output sharding metadata from the yielded producer values.
+  // Derive output sharding metadata from the yielded producer values, except
+  // that a result an argument is donated to takes that argument's partitioning:
+  // XLA aliases the two only when their per-device shapes match. Where the
+  // producer's partitioning differs, the result passes through a reshard point
+  // breaking the dimensions that differ, and the anchor below ties its far
+  // side to the argument's axes. A result already anchored by a frozen
+  // contract keeps that contract.
+  // Only the entry's donations reach XLA.
+  FailureOr<SmallVector<std::optional<unsigned>>> donated =
+      SmallVector<std::optional<unsigned>>(returnOp.getNumOperands());
+  if (mainFunc.getSymName() == kEntryFunctionName)
+    donated = getDonatedArguments(mainFunc);
+  if (failed(donated))
+    return failure();
   SmallVector<IndexedTensorShardingAttr> outputShardings;
   SmallVector<std::optional<TensorPartitioningAxes>> outputPartitionings;
+  // Per donated result resharded to its argument's layout, the dimensions
+  // whose partitioning differs.
+  llvm::SmallDenseMap<unsigned, SmallVector<bool>> reshardedToArgument;
   outputShardings.reserve(returnOp.getNumOperands());
   outputPartitionings.reserve(returnOp.getNumOperands());
   for (OpOperand &operand : returnOp->getOpOperands()) {
@@ -155,6 +171,27 @@ static LogicalResult convertFunctionToDistributedFunction(
 
     std::optional<TensorPartitioningAxes> maybePartitioning =
         axisAnalysis.getProducerTensorPartitionDims(operand.get());
+    std::optional<unsigned> argument = (*donated)[operand.getOperandNumber()];
+    if (maybePartitioning && argument &&
+        mainBlock->getArgument(*argument).getType() == tensorType &&
+        !operand.get().getDefiningOp<AnchorPartitioningOp>()) {
+      std::optional<TensorPartitioningAxes> argumentPartitioning =
+          axisAnalysis.getTensorPartitionDims(
+              mainBlock->getArgument(*argument));
+      // Either list may leave out trailing unpartitioned dimensions.
+      TensorPartitioningAxes produced = *maybePartitioning;
+      TensorPartitioningAxes wanted = *argumentPartitioning;
+      produced.resize(tensorType.getRank());
+      wanted.resize(tensorType.getRank());
+      if (produced != wanted) {
+        SmallVector<bool> broken;
+        for (auto [producedDimension, wantedDimension] :
+             llvm::zip_equal(produced, wanted))
+          broken.push_back(producedDimension != wantedDimension);
+        reshardedToArgument[operand.getOperandNumber()] = std::move(broken);
+        maybePartitioning = std::move(argumentPartitioning);
+      }
+    }
     if (!maybePartitioning) {
       mainFunc.emitError() << "missing partitioning mapping for return operand "
                            << operand.getOperandNumber();
@@ -235,9 +272,13 @@ static LogicalResult convertFunctionToDistributedFunction(
                                                symbolToLogicalAxis));
       }
     }
+    Value returned = operand.get();
+    if (auto broken = reshardedToArgument.find(operand.getOperandNumber());
+        broken != reshardedToArgument.end())
+      returned = buildReshardPoint(builder, movedReturnOp.getLoc(), returned,
+                                   broken->second);
     yielded.push_back(builder.create<AnchorPartitioningOp>(
-        movedReturnOp.getLoc(), operand.get().getType(), operand.get(),
-        groups));
+        movedReturnOp.getLoc(), returned.getType(), returned, groups));
   }
   auto yieldOp =
       builder.create<DistributedYieldOp>(movedReturnOp.getLoc(), yielded);
