@@ -411,6 +411,21 @@ LogicalResult ChunkExpander::emitCopy(OpBuilder &builder,
   SmallVector<Value> inputs;
   for (size_t index = 0; index < item.operands.size(); ++index)
     inputs.push_back(readInput(builder, item, index, copy));
+  // A chain head's copy reads its chunks through a barrier with the chain's
+  // last collectives in the copy before, so that a backend can't merge the
+  // copies back into one collective.
+  auto ends = chainEnds.find(&item);
+  if (copy > 0 && ends != chainEnds.end()) {
+    SmallVector<Value> operands;
+    for (const ChunkedItem *end : ends->second)
+      operands.push_back(collectiveCopy(*end, copy - 1));
+    unsigned barriered = operands.size();
+    llvm::append_range(operands, inputs);
+    auto barrier = stablehlo::OptimizationBarrierOp::create(
+        builder, item.anchor->getLoc(), operands);
+    inputs.assign(barrier.getResults().begin() + barriered,
+                  barrier.getResults().end());
+  }
   FailureOr<SmallVector<Value>> outputs = item.emit(builder, copy, inputs);
   if (failed(outputs))
     return failure();
@@ -427,6 +442,21 @@ LogicalResult ChunkExpander::emitCopy(OpBuilder &builder,
       pendingJoins.push_back(result);
   }
   return success();
+}
+
+Value ChunkExpander::collectiveCopy(const ChunkedItem &item,
+                                    int64_t copy) const {
+  const Tiles &tiles = produced.find(item.results.front())->second;
+  assert(tiles.geometry && "a collective item's result is chunked");
+  return tiles.chunks[copy];
+}
+
+bool ChunkExpander::isChainReady(const ChunkedItem &item, int64_t copy) const {
+  auto ends = chainEnds.find(&item);
+  return copy == 0 || ends == chainEnds.end() ||
+         llvm::all_of(ends->second, [&](const ChunkedItem *end) {
+           return static_cast<bool>(collectiveCopy(*end, copy - 1));
+         });
 }
 
 void ChunkExpander::emitPendingJoins(OpBuilder &builder) {
@@ -504,6 +534,39 @@ LogicalResult ChunkExpander::expand(ArrayRef<const ChunkedItem *> group) {
   };
   llvm::stable_sort(kernels, byPlace);
   llvm::stable_sort(collectives, byPlace);
+
+  // The group's chains of collectives, each by its head, with the
+  // collectives that end it. A collective continues a chain when it reads,
+  // chunk by chunk, a collective of the group with as many chunks; any
+  // other is a head. A chain cut by an op that parts its collectives into
+  // two groups is chained in each part.
+  llvm::DenseMap<const ChunkedItem *, SmallVector<const ChunkedItem *>>
+      readersOf;
+  llvm::SmallPtrSet<const ChunkedItem *, 4> fed;
+  for (const ChunkedItem *collective : collectives)
+    for (OpOperand *operand : collective->operands) {
+      auto found = produced.find(throughAnchors(operand->get()));
+      if (!chunkReads.contains(operand) || found == produced.end() ||
+          !llvm::is_contained(collectives, found->second.item) ||
+          found->second.item->item.count() != collective->item.count())
+        continue;
+      readersOf[found->second.item].push_back(collective);
+      fed.insert(collective);
+    }
+  for (const ChunkedItem *head : collectives) {
+    if (fed.contains(head))
+      continue;
+    SmallVector<const ChunkedItem *> &ends = chainEnds[head];
+    SmallVector<const ChunkedItem *> pending{head};
+    while (!pending.empty()) {
+      const ChunkedItem *collective = pending.pop_back_val();
+      auto readers = readersOf.find(collective);
+      if (readers == readersOf.end())
+        ends.push_back(collective);
+      else
+        llvm::append_range(pending, readers->second);
+    }
+  }
   SmallVector<std::pair<const ChunkedItem *, int64_t>> turns;
   for (auto stage = kernels.begin(); stage != kernels.end();) {
     auto end = std::find_if(stage, kernels.end(), [&](const ChunkedItem *item) {
@@ -528,7 +591,8 @@ LogicalResult ChunkExpander::expand(ArrayRef<const ChunkedItem *> group) {
       progress = false;
       for (const ChunkedItem *collective : collectives) {
         int64_t &copy = nextCopy[collective];
-        if (copy == collective->item.count() || !isReady(*collective, copy))
+        if (copy == collective->item.count() || !isReady(*collective, copy) ||
+            !isChainReady(*collective, copy))
           continue;
         if (failed(emitCopy(builder, *collective, copy++)))
           return failure();
