@@ -116,6 +116,11 @@ void buildDistributedSearchPipelineBeforeCollectiveLowering(
   // constants each kernel keeps for itself, and any copy of a value a kernel
   // captured from outside (buildKernelBodyModule) with its outer original.
   pm.addPass(createCSEPass());
+  // Two base cases that communicate one value emit the same collective
+  // twice, which XLA cannot merge once each has its own channel id. Merged
+  // here, after the CSE above has made their input tensors the same values,
+  // and over the collectives as fused and atomized.
+  pm.addPass(createMergeIdenticalCollectivesPass());
   {
     DumpDistributedLoggingCheckpointPassOptions checkpointOptions;
     checkpointOptions.checkpointName = "02-before-collectives";

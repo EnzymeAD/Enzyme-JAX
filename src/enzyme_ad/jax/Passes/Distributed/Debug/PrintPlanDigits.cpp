@@ -489,17 +489,21 @@ struct PrintPlanDigitsPass
     return success();
   }
 
-  // Whether `time`, of `list`'s events, agrees with the sum of parts `parts`:
-  // they differ by at most half a nanosecond per communication event, since
-  // each step's isolatedDuration rounds its transfer time to a nanosecond
-  // where aloneSeconds does not, plus 1e-9 of the larger for summation.
-  // Kernel latencies are not rounded.
+  // Whether `time`, of `list`'s events, agrees with the sum of parts `parts`
+  // once the shared collectives' events (EventList::sharedSeconds), which the
+  // parts count and the events don't, are added back: they differ by at most
+  // half a nanosecond per communication event, since each step's
+  // isolatedDuration rounds its transfer time to a nanosecond where
+  // aloneSeconds does not, plus 1e-9 of the larger for summation. Kernel
+  // latencies are not rounded.
   static bool agreeWithParts(const lns::EventList &list, double time,
                              double parts) {
     double commEvents =
+        list.sharedEvents +
         llvm::count_if(list.events, [](const lns::Event &event) {
           return std::holds_alternative<lns::CommEvent>(event.body);
         });
+    time += list.sharedSeconds;
     double tolerance =
         0.5 * commEvents + 1e-9 * std::max(std::abs(time), std::abs(parts));
     return std::abs(time - parts) <= tolerance;
@@ -524,8 +528,11 @@ struct PrintPlanDigitsPass
              << " carries [" << formatCarries(event.carries) << "]";
     }
     double parts = sumLeafCost(pricedParts).total();
-    remark << "\n  events alone " << formatDouble("%.6g", alone)
-           << " ns, sum of parts " << formatDouble("%.6g", parts) << " ns";
+    remark << "\n  events alone " << formatDouble("%.6g", alone) << " ns, ";
+    if (list.sharedEvents)
+      remark << list.sharedEvents << " shared events "
+             << formatDouble("%.6g", list.sharedSeconds) << " ns, ";
+    remark << "sum of parts " << formatDouble("%.6g", parts) << " ns";
     remark.report();
 
     if (agreeWithParts(list, alone, parts))

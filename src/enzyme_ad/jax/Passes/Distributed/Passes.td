@@ -1391,6 +1391,43 @@ def FuseCollectivesPass
   }];
 }
 
+def MergeIdenticalCollectivesPass
+    : Pass<"distributed-merge-identical-collectives", "::mlir::ModuleOp"> {
+  let summary = "Merges a distributed.Collective into an identical earlier one "
+                "in the same block.";
+  let dependentDialects = ["enzyme::distributed::DistributedDialect"];
+  let description = [{
+    Two distributed.Collective ops are identical when they read the same
+    input_object value, produce the same output_type, have equivalent
+    reduction bodies, and their meshes, reduction groups and mapping describe
+    the same factors; discardable attributes are ignored. Each such pair
+    moves the same data, so the later one is erased and the readers of its
+    distributed.Await read the earlier collective's instead. Two base cases
+    that communicate one value (two gathers that all-gather the same table)
+    emit such pairs, as do two relayouts of one value to one layout. Once
+    lowered, each collective gets its own channel id, and XLA does not merge
+    collectives with different channel ids, so the pair has to be merged
+    here.
+
+    The axis metadata the collectives read is compared by structure: two
+    values of pure metadata ops (axis.factor, axis.product, axis.map,
+    distributed.GetPhysicalMeshAxes) are the same when their ops agree and
+    their operands are the same, whether or not CSE merged them. A
+    declarative one (distributed.LogicalMeshAxes) declares a distinct axis
+    each time, so it is the same only as itself.
+
+    Only collectives in one block merge, so the earlier one's result is
+    available wherever the later one's was. A collective inside a loop body,
+    a call's callee or another region never merges with one outside it. Only
+    tensor inputs merge: a memref input may be written between the two. The
+    collective's awaits merge to whichever of the two comes first, which
+    dominates every reader of the other.
+
+    Input tensors are compared by SSA value, so pure ops computing them
+    (casts) should have been CSE'd first.
+  }];
+}
+
 def ScoreExportedProgramPass
     : Pass<"distributed-score-exported-program", "::mlir::ModuleOp"> {
   let summary = "Prices an exported per-device StableHLO program, from any "
