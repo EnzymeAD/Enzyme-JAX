@@ -54,6 +54,7 @@
 
 #include "Interfaces/AutoDiffTypeInterface.h"
 
+#include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
@@ -4903,17 +4904,24 @@ struct ConvertConvertFloat final
       return failure();
 
     auto prev = conv0.getOperand();
-    if (isa<FloatType>(prev.getType().getElementType()) &&
-        isa<FloatType>(op.getType().getElementType()) &&
-        isa<FloatType>(conv0.getType().getElementType())) {
-      if (prev.getType() == op.getType()) {
-        rewriter.replaceOp(op, prev);
-        return success();
-      }
-      rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, op.getType(), prev);
+    auto prevTy = dyn_cast<FloatType>(prev.getType().getElementType());
+    auto midTy = dyn_cast<FloatType>(conv0.getType().getElementType());
+    if (!prevTy || !midTy || !isa<FloatType>(op.getType().getElementType()))
+      return failure();
+
+    // Fold only when the first convert is lossless (modulo NaN payloads),
+    // preserving observable rounding and double rounding.
+    if (!llvm::APFloatBase::isLosslesslyConvertibleTo(
+            prevTy.getFloatSemantics(), midTy.getFloatSemantics(),
+            /*IgnoreNaNs=*/true))
+      return rewriter.notifyMatchFailure(op, "intermediate convert is lossy");
+
+    if (prev.getType() == op.getType()) {
+      rewriter.replaceOp(op, prev);
       return success();
     }
-    return failure();
+    rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, op.getType(), prev);
+    return success();
   }
 };
 

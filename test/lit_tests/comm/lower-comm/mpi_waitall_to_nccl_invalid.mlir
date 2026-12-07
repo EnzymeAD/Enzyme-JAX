@@ -4,12 +4,12 @@
 // relative order of communication.
 func.func @interleaved_comm(%buffer: tensor<4xf64>, %dst: tensor<i32>,
                             %tag: tensor<i32>, %comm: !comm.mpi.comm) -> tensor<4xf64> {
-  %request = comm.mpi.isend %buffer, %dst, %tag, %comm :
-      (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.request
+  %buffer_alias, %request = comm.mpi.isend %buffer, %dst, %tag, %comm :
+      (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<4xf64>, !comm.mpi.request)
   comm.mpi.send %buffer, %dst, %tag, %comm :
       tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm
   // expected-error @+1 {{mpi.waitall is not in a form supported by MPI-to-NCCL legalization}}
-  %synced = comm.mpi.waitall requests = (%request), buffers = (%buffer) : tensor<4xf64>
+  %synced = comm.mpi.waitall requests = (%request), buffers = (%buffer_alias) : tensor<4xf64>
   return %synced : tensor<4xf64>
 }
 
@@ -34,12 +34,12 @@ func.func @early_use(%peer: tensor<i32>, %tag: tensor<i32>,
 func.func @dynamic_tags(%a: tensor<4xf64>, %b: tensor<4xf64>, %peer: tensor<i32>,
                         %tag: tensor<i32>, %comm: !comm.mpi.comm) {
   %c1 = stablehlo.constant dense<1> : tensor<i32>
-  %ra = comm.mpi.isend %a, %peer, %tag, %comm :
-      (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.request
-  %rb = comm.mpi.isend %b, %peer, %c1, %comm :
-      (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.request
+  %a_alias, %ra = comm.mpi.isend %a, %peer, %tag, %comm :
+      (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<4xf64>, !comm.mpi.request)
+  %b_alias, %rb = comm.mpi.isend %b, %peer, %c1, %comm :
+      (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<4xf64>, !comm.mpi.request)
   // expected-error @+1 {{mpi.waitall is not in a form supported by MPI-to-NCCL legalization}}
-  %synced:2 = comm.mpi.waitall requests = (%ra, %rb), buffers = (%a, %b) :
+  %synced:2 = comm.mpi.waitall requests = (%ra, %rb), buffers = (%a_alias, %b_alias) :
       tensor<4xf64>, tensor<4xf64>
   return
 }

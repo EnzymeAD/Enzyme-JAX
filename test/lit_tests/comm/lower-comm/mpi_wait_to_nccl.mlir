@@ -1,8 +1,8 @@
 // RUN: enzymexlamlir-opt --legalize-mpi-to-nccl %s | FileCheck %s
 
 func.func @isend(%buffer: tensor<4xf64>, %dst: tensor<i32>, %tag: tensor<i32>, %comm: !comm.mpi.comm) -> tensor<4xf64> {
-  %request = comm.mpi.isend %buffer, %dst, %tag, %comm : (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.request
-  %synced = comm.mpi.wait %request, %buffer : tensor<4xf64>
+  %buffer_alias, %request = comm.mpi.isend %buffer, %dst, %tag, %comm : (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> (tensor<4xf64>, !comm.mpi.request)
+  %synced = comm.mpi.wait %request, %buffer_alias : tensor<4xf64>
   return %synced : tensor<4xf64>
 }
 
