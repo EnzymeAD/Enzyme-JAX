@@ -50,8 +50,11 @@
 //   (ComputeCost.h) carried across steps, so every other step reading the
 //   operand's buffer can run before the kernel, and a main argument, donated
 //   or not, is copied by its first update. This follows OptimisticEstimate's
-//   in-place rule, which takes a kernel's operand as donated; ComputeCost's
-//   per-op price still charges such an update a copy.
+//   in-place rule, which takes a kernel's operand as donated. The per-op price
+//   of an ordinary kernel judges the same within one block
+//   (overwritableArguments, KernelCostQuery.h), so it charges a copy where the
+//   operand's buffer comes from another call instance; a derivation unit's
+//   price, and a kernel's on a chunk mesh, charge it a copy.
 // - Kernel buffers: the values a kernel's body makes and reads itself
 //   (RegionBuffers.h) are held op by op within the body, so its point also
 //   holds the most they hold at any one op. Each is tiled by its body op's

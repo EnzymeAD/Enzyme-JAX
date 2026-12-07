@@ -35,12 +35,13 @@ namespace mlir::enzyme::distributed {
 //         - gather reads at most what it returns: 2 * result + indices;
 //         - dynamic_update_slice writes in place when an op in the kernel
 //           materializes its operand (looking through free reshapes and
-//           the like) and every other reader of that buffer can run before
-//           it, as XLA's copy insertion orders them: 2 * update. Otherwise,
-//           on a kernel argument, a constant, a value the kernel returns,
-//           a value read by an op that depends on the update, or a value a
-//           later update overwrites in place, it copies the operand and pays
-//           the default.
+//           the like), or the operand is an argument its caller marks
+//           overwritable (kOverwritableAttrName), and every other reader of
+//           that buffer can run before it, as XLA's copy insertion orders
+//           them: 2 * update. Otherwise, on an unmarked kernel argument, a
+//           constant, a value the kernel returns, a value read by an op that
+//           depends on the update, or a value a later update overwrites in
+//           place, it copies the operand and pays the default.
 //   R4  No fusion: every op is costed alone everywhere, so a chain of
 //       elementwise ops pays for each intermediate's memory traffic and every
 //       transpose pays for its copy.
@@ -186,14 +187,24 @@ Value updatedBuffer(stablehlo::DynamicUpdateSliceOp update);
 // ops that pass it on) can run before `update` (readersCanRunBefore), and no
 // later update overwrites `buffer` in place by updatesInPlace: of two updates
 // of one buffer, one must copy it, and the later one is taken to write in place
-// when it can. When `buffer` is an argument of the block, its other updates
-// count as plain readers, so the caller decides between them.
+// when it can. When `buffer` is an unmarked argument of the block, its other
+// updates count as plain readers, so the caller decides between them.
 bool otherReadersRunFirst(Value buffer, stablehlo::DynamicUpdateSliceOp update);
 
+// A unit attribute on an argument of a priced function (the func.func @kernel
+// of a kernel or region module): the caller reads the argument's value nowhere
+// after the call, so the function may overwrite its buffer. The pricing
+// drivers set it, since only they see the caller (KernelCostQuery.h,
+// ExportedRegions.h).
+inline constexpr llvm::StringLiteral kOverwritableAttrName =
+    "distributed.overwritable";
+
 // Whether `update` writes in place within its block: an op of the block makes
-// its buffer, and otherReadersRunFirst holds. An argument of the block (a
-// kernel's operand) can't be overwritten without donation, so its first update
-// copies it; updates of that copy are then in place under the same rule.
+// its buffer, or the buffer is an argument of a function marked
+// kOverwritableAttrName, and otherReadersRunFirst holds. An unmarked argument
+// of the block (a kernel's operand) can't be overwritten without donation, so
+// its first update copies it; updates of that copy are then in place under the
+// same rule.
 bool updatesInPlace(stablehlo::DynamicUpdateSliceOp update);
 
 struct ComputeCostSummary {

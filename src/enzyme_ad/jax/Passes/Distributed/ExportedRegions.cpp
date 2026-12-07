@@ -320,6 +320,32 @@ OwningOpRef<ModuleOp> buildRegionModule(const ExportedRegion &region,
   return module;
 }
 
+namespace {
+
+// Marks the parameters of `module`, the module buildRegionModule built for
+// `region`, that an update of the region overwrites in place. Whether an update
+// is in place is judged on the whole entry (updatesInPlace), so no op after it,
+// in the region or outside, reads the original buffer.
+// buildRegionModule clones the region's ops in order, so the module's
+// top-level updates pair with the region's, in the same order.
+void markOverwritableInputs(const ExportedRegion &region, ModuleOp module) {
+  auto kernel = SymbolTable(module).lookup<func::FuncOp>("kernel");
+  auto updates =
+      kernel.getBody().front().getOps<stablehlo::DynamicUpdateSliceOp>();
+  auto originals = llvm::map_range(
+      llvm::make_filter_range(region.ops,
+                              llvm::IsaPred<stablehlo::DynamicUpdateSliceOp>),
+      [](Operation *op) { return cast<stablehlo::DynamicUpdateSliceOp>(op); });
+  for (auto [update, original] : llvm::zip_equal(updates, originals)) {
+    auto parameter = dyn_cast_or_null<BlockArgument>(updatedBuffer(update));
+    if (parameter && updatesInPlace(original))
+      kernel.setArgAttr(parameter.getArgNumber(), kOverwritableAttrName,
+                        UnitAttr::get(module.getContext()));
+  }
+}
+
+} // namespace
+
 FailureOr<RegionPricingStats>
 priceRegions(RegionCut &cut, const CostSetup &setup, bool normalizeOffsets) {
   MLIRContext *context = setup.mesh->getContext();
@@ -330,6 +356,7 @@ priceRegions(RegionCut &cut, const CostSetup &setup, bool normalizeOffsets) {
   llvm::StringMap<unsigned> representatives;
   for (auto [index, region] : llvm::enumerate(cut.regions)) {
     OwningOpRef<ModuleOp> module = buildRegionModule(region, context);
+    markOverwritableInputs(region, *module);
     if (failed(simplify(*module)))
       return failure(); // The failing pass already emitted a diagnostic.
     region.textKey = kernelTextKey(*setup.backend, setup.target, *module);

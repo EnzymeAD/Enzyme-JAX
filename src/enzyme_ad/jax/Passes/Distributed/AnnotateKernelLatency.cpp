@@ -71,6 +71,9 @@ private:
     if (failed(built))
       return failure(); // buildKernelBodyModule already emitted a diagnostic.
     OwningOpRef<ModuleOp> kernelModule(*built);
+    // As KernelCostQuery prices it, so the search's in-place updates keep
+    // their price here.
+    markOverwritableArguments(kernel, *kernelModule);
     if (failed(simplify(*kernelModule)))
       return failure(); // The failing pass already emitted a diagnostic.
 

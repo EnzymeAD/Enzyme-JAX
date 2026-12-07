@@ -237,13 +237,41 @@ sparseUnitOptionsError(const SparseUnitOptions &options);
 // [s(axis 1, 2)]` both print as `[d0:2][L2][d1:2]`.
 std::string canonicalSlots(const KernelReading &reading);
 
-// Everything that determines a kernel's lowering besides its slots: its
-// standalone body module, shardings and types, hashed. Fails with an error on
-// the kernel when its body module can't be built.
+// The arguments of `kernel`, by index, that a dynamic_update_slice of its body
+// may overwrite rather than copy, as XLA's copy insertion would order the
+// program. The pricing marks them on the kernel's module
+// (kOverwritableAttrName, ComputeCost.h). An argument qualifies when
+// - the body updates it in place by ComputeCost's rule for a marked argument
+//   (otherReadersRunFirst);
+// - its buffer, walked back through the casts, anchors, awaits and
+//   collectives between kernels, is a result of another kernel of the same
+//   block. Main's arguments are not donated, so their first update copies
+//   them, and a callee's arguments and a call's results belong to buffers this
+//   block doesn't see. A collective is taken to alias its input, as the plan
+//   search's memory account takes it, since a plan may leave it moving
+//   nothing;
+// - every other op of the block reading that buffer (through the same ops)
+//   can run before `kernel` (readersCanRunBefore), and `kernel` reads it
+//   through this argument alone;
+// - no later kernel meets these conditions for the same buffer: of two
+//   updates of one buffer the later one takes it, as within a body.
+llvm::SmallVector<unsigned> overwritableArguments(DistributedKernelOp kernel);
+
+// Marks the overwritableArguments of `kernel` on the func.func @kernel of
+// `kernelModule`, a module built from `kernel` or from its lowered clone, whose
+// arguments start with the kernel's, in order.
+void markOverwritableArguments(DistributedKernelOp kernel,
+                               ModuleOp kernelModule);
+
+// Everything that determines a kernel's lowering and price besides its slots:
+// its standalone body module, shardings, types and overwritableArguments,
+// hashed. Fails with an error on the kernel when its body module can't be
+// built.
 FailureOr<std::string> kernelFingerprint(DistributedKernelOp kernel);
 
 // kernelFingerprint's result for one kernel, or why it can't be built. It is
-// a function of the op alone, so callers pricing a kernel often build it once.
+// a function of the op and the block it sits in, which the plan search doesn't
+// change, so callers pricing a kernel often build it once.
 struct KernelFingerprint {
   // kernelFingerprint's digest; empty when it failed.
   std::optional<std::string> digest;
@@ -303,7 +331,8 @@ double minimumMovePrice(const MeshCostParams &params);
 //   kernel's results; the kernel is cloned into it over slots rebuilt from the
 //   reading's factors;
 // - refineKernel, lowerKernelPerDevice and hoistPartitionId run on the clone,
-//   then its body module is simplified and annotated.
+//   then its body module, with overwritableArguments marked unless it is
+//   lowered on a chunk mesh, is simplified and annotated.
 // A kernel that can't be lowered is cached as rejected, with the diagnostics
 // the lowering emitted.
 //

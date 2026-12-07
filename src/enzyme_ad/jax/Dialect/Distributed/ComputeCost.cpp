@@ -3,6 +3,7 @@
 #include "GrammarKinds/Solver.h"
 
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -270,8 +271,18 @@ bool otherReadersRunFirst(Value buffer,
 
 bool updatesInPlace(stablehlo::DynamicUpdateSliceOp update) {
   Value buffer = updatedBuffer(update);
-  return buffer && !isa<BlockArgument>(buffer) &&
-         otherReadersRunFirst(buffer, update);
+  if (!buffer)
+    return false;
+  if (auto argument = dyn_cast<BlockArgument>(buffer)) {
+    // A distributed.DistributedKernel's body is no function; its arguments
+    // are never marked.
+    auto function =
+        dyn_cast<FunctionOpInterface>(argument.getOwner()->getParentOp());
+    if (!function || !argument.getOwner()->isEntryBlock() ||
+        !function.getArgAttr(argument.getArgNumber(), kOverwritableAttrName))
+      return false;
+  }
+  return otherReadersRunFirst(buffer, update);
 }
 
 std::optional<double> staticTensorBytes(Type type) {

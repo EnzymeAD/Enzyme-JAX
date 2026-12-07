@@ -43,9 +43,11 @@
 // -------
 // Each region becomes a module holding one func.func @kernel, as
 // buildKernelBodyModule builds a kernel's: values from outside are arguments
-// and values read outside are results. It is simplified, keyed by
-// kernelTextKey and priced by annotateAndCache. Regions are deduplicated by
-// one of two keys:
+// and values read outside are results. An argument that an update of the
+// region overwrites in place, judged on the whole entry (updatesInPlace), is
+// marked kOverwritableAttrName (ComputeCost.h), so the update is priced in
+// place. The module is simplified, keyed by kernelTextKey and priced by
+// annotateAndCache. Regions are deduplicated by one of two keys:
 //  - the text key, exact;
 //  - the offset-normalized key: the text key of a copy whose slice starts and
 //    limits, pad edge paddings and constant values are set to fixed values,
