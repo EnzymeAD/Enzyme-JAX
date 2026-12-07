@@ -1,5 +1,6 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=none memory=true memory-check=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=NONE
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0 memory=true memory-check=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=ROWS
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1 memory=true memory-check=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=MOVES
 
 // A barrier whose value reaches it through an edge: the reduction r leaves
 // partial sums, an all-reduce edge completes them, and the barrier's kernel
@@ -17,6 +18,14 @@
 // ROWS: remark: memory: capacity none
 // ROWS: point 3 step 5: held 16768 copies []{{$}}
 // ROWS: remark: memory matches the parts
+
+// The reduced axis sharded (axis 1) halves a and makes both all-reduce edges,
+// r's and d's, move data. r and d are then needed only until their edges
+// run, so at the add only their copies (256 each) are held, with a (16384)
+// and e (256): 17152 bytes.
+// MOVES: remark: memory: capacity none
+// MOVES: point 3 step 5: held 17152 copies [2:256 3:256]{{$}}
+// MOVES: remark: memory matches the parts
 module @barrier_after_edge {
   func.func public @main(%a: tensor<64x128xf32>) -> (tensor<64xf32>) {
     %c = stablehlo.constant dense<0.0> : tensor<f32>

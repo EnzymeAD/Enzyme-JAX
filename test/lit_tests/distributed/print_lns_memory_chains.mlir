@@ -17,33 +17,36 @@
 // memory_alias_through_identity: axis 2 sharded halves a and b and makes the
 // sum edge move data, a whole 256-byte copy. The relayout keeps its axes, so
 // it is an identity that aliases the copy, which stays held through k3, the
-// relayout's reader, past kn. Every other tensor is 256 bytes: c, p (held to
-// k3, which reads it through the edges), k1's product (to k2), n (to end),
-// k2's product (to k3), and the result (to end).
+// relayout's reader, past kn. p is needed only until the sum edge runs, so it
+// is held through kn, the first point after that edge. Every other tensor is
+// 256 bytes: c, k1's product (to k2), n (to end), k2's product (to k3), and
+// the result (to end).
 //  - k0: a 256 + b 256 + c + p = 1024;
 //  - k1: a + b + c + p + k1's product = 1280;
 //  - kn: a + b + c + p + k1's product + copy + n = 1792;
-//  - k2: a + b + c + p + k1's product + copy + n + k2's product = 2048;
-//  - k3: a + b + c + p + copy + n + k2's product + result = 2048;
+//  - k2: a + b + c + k1's product + copy + n + k2's product = 1792;
+//  - k3: a + b + c + copy + n + k2's product + result = 1792;
 //  - end: a + b + c + n + result = 1280.
 // TWO: remark: memory: capacity none
 // TWO-NEXT: point 0 step 1: held 1024 copies []{{$}}
 // TWO-NEXT: point 1 step 2: held 1280 copies []{{$}}
 // TWO-NEXT: point 2 step 6: held 1792 copies [3:256]{{$}}
-// TWO-NEXT: point 3 step 7: held 2048 copies [3:256]{{$}}
-// TWO-NEXT: point 4 step 9: held 2048 copies [3:256]{{$}}
+// TWO-NEXT: point 3 step 7: held 1792 copies [3:256]{{$}}
+// TWO-NEXT: point 4 step 9: held 1792 copies [3:256]{{$}}
 // TWO-NEXT: point 5 end: held 1280 copies []{{$}}
 // TWO: remark: memory matches the parts
 
 // memory_moving_relayout: axis 3 sharded leaves the sum edge an identity, but
 // the relayout moves data: its copy is held from the first point after it,
-// kn, through its reader k3.
+// kn, through its reader k3. The identity sum edge aliases p, so p (128 bytes)
+// is held as long as the sum is used: through kn, its own reader and the first
+// point after the relayout, but not k2 and k3, which read only the copy.
 // THREE: remark: memory: capacity none
-// THREE: point 1 step 2: held {{[0-9]+}} copies []{{$}}
-// THREE-NEXT: point 2 step 6: held {{[0-9]+}} copies [5:256]{{$}}
-// THREE-NEXT: point 3 step 7: held {{[0-9]+}} copies [5:256]{{$}}
-// THREE-NEXT: point 4 step 9: held {{[0-9]+}} copies [5:256]{{$}}
-// THREE-NEXT: point 5 end: held {{[0-9]+}} copies []{{$}}
+// THREE: point 1 step 2: held 1408 copies []{{$}}
+// THREE-NEXT: point 2 step 6: held 1792 copies [5:256]{{$}}
+// THREE-NEXT: point 3 step 7: held 1920 copies [5:256]{{$}}
+// THREE-NEXT: point 4 step 9: held 1920 copies [5:256]{{$}}
+// THREE-NEXT: point 5 end: held 1408 copies []{{$}}
 // THREE: remark: memory matches the parts
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>

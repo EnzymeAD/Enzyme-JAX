@@ -26,18 +26,19 @@
 //
 // Plan 0 halves the rows of a and x, while the update's kernel reads x whole,
 // so the edge into it moves data: its 512-byte copy is the buffer the update
-// writes, held through the exponential, which reads y. x itself is held as
-// long, since an edge may alias its input. Arguments 324 (a 256):
+// writes, held through the exponential, which reads y. x itself is needed
+// only until that edge runs, so it is held through the update, the first
+// point after the edge. Arguments 324 (a 256):
 //  - negate: 324 + x 256 = 580;
 //  - barrier: 580;
 //  - update: x + the copy = 1092 (1604 with y a tensor of its own);
-//  - exponential: x + the copy + z = 1604;
+//  - exponential: the copy + z = 1348;
 //  - end: arguments + z = 836.
 // EDGE-LABEL: remark: memory: capacity none
 // EDGE-NEXT: point 0 step 0: held 580 copies []{{$}}
 // EDGE-NEXT: point 1 step 1: held 580 copies []{{$}}
 // EDGE-NEXT: point 2 step 3: held 1092 copies [2:512]{{$}}
-// EDGE-NEXT: point 3 step 5: held 1604 copies [2:512]{{$}}
+// EDGE-NEXT: point 3 step 5: held 1348 copies [2:512]{{$}}
 // EDGE-NEXT: point 4 end: held 836 copies []{{$}}
 // EDGE: remark: memory matches the parts
 module @in_place {

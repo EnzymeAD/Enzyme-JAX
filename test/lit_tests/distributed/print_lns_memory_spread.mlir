@@ -12,18 +12,18 @@
 // so sharding it alone halves a and x, and both edges move data, each copy
 // whole.
 //  - k0: a 256 + w 1024 + x 256 = 1536;
-//  - k1: a + w + x (held to k4, which reads it through edge step 2) + copy 1
-//    512 + copy 2 512 + y 512 = 3072;
-//  - k2: a + w + x + copy 2 + y 512 + its product 512 = 3072, and k3 the
-//    same with the next product;
-//  - k4: a + w + x + copy 2 + the third product 512 + z 512 = 3072;
+//  - k1: a + w + x (held through k1, the first point after both edges, which
+//    move it) + copy 1 512 + copy 2 512 + y 512 = 3072;
+//  - k2: a + w + copy 2 + y 512 + its product 512 = 2816, and k3 the same
+//    with the next product;
+//  - k4: a + w + copy 2 + the third product 512 + z 512 = 2816;
 //  - end: a + w + z = 1792.
 // CHECK: remark: memory: capacity none
 // CHECK-NEXT: point 0 step 0: held 1536 copies []{{$}}
 // CHECK-NEXT: point 1 step 3: held 3072 copies [1:512 2:512]{{$}}
-// CHECK-NEXT: point 2 step 5: held 3072 copies [2:512]{{$}}
-// CHECK-NEXT: point 3 step 7: held 3072 copies [2:512]{{$}}
-// CHECK-NEXT: point 4 step 9: held 3072 copies [2:512]{{$}}
+// CHECK-NEXT: point 2 step 5: held 2816 copies [2:512]{{$}}
+// CHECK-NEXT: point 3 step 7: held 2816 copies [2:512]{{$}}
+// CHECK-NEXT: point 4 step 9: held 2816 copies [2:512]{{$}}
 // CHECK-NEXT: point 5 end: held 1792 copies []{{$}}
 // CHECK: remark: memory matches the parts
 module {

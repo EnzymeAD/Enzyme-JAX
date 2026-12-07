@@ -25,11 +25,16 @@
 // - Point: a moment of the program at which memory is totalled. The points are
 //   ProgramOrder's kernel steps, then `end`. Edge steps are not points.
 // - Held tensors: main's arguments are held at every point. A kernel step's
-//   results are held from their step to the last point reading them, directly
-//   or through any chain of edges, since an edge may alias its input. A value
-//   main returns is read by `end`. A stablehlo.optimization_barrier's result
-//   is no new tensor: it is the value the barrier passes through, held until
-//   the last point reading either.
+//   results are held from their step to their last use, which, like a copy's
+//   (below), depends on the plan. A use is:
+//   - a kernel or `end` reading it, at that point;
+//   - an edge reading it that moves data, which uses it until that edge runs,
+//     through the first point after that edge;
+//   - an edge reading it that moves none, which aliases it, so uses it until
+//     that edge's copy's last use.
+//   A value main returns is read by `end`. A stablehlo.optimization_barrier's
+//   result is no new tensor: it is the value the barrier passes through, held
+//   until the last use of either.
 // - In-place updates: a kernel result that a stablehlo.dynamic_update_slice
 //   writes over one of the kernel's operands is no new tensor either, like a
 //   barrier's, when the update can run in place: updatesInPlace's condition
@@ -81,12 +86,6 @@
 //   memory-check accepts these over-counts and reports any other difference.
 // - Kernel buffers leave out values made inside a body op's own regions (a
 //   loop's body), an under-count where such a region makes large values.
-// - A kernel result is held to the last point reading it through any chain of
-//   edges. This over-counts when an edge on the chain moves data, as that edge
-//   needs the result only until it runs; the account accepts it. A later
-//   kernel's result that is a fused view of the edge's output extends the
-//   chain to that result's readers, so data such an edge moves is then held
-//   twice over that span: as the result before the edge and as its copy.
 // - A kernel result that is a one-input fused view of an elementwise op of
 //   several inputs is a tensor of its own, even where that op holds a buffer
 //   the result could pass on: an over-count of the view's bytes.
@@ -106,9 +105,15 @@ public:
     double bytes;
     // The logical axes sharding it, sorted.
     llvm::SmallVector<unsigned> axes;
-    // The first and last points holding it.
+    // The first point holding it, and the last point of a kernel or `end`
+    // reading it directly or through kernel results passing it on: at least
+    // `first`, and `end` for main's arguments. Edges reading it may hold it
+    // longer (heldTensorLasts).
     unsigned first;
     unsigned last;
+    // The indices in the account's copies of the edges reading it, directly
+    // or through kernel results passing it on, rising.
+    llvm::SmallVector<unsigned> edgeReaders;
   };
 
   // One factor of an edge side's dimension, major-first, of extent above 1
@@ -141,11 +146,11 @@ public:
     llvm::SmallVector<unsigned> reduced;
     // The first point after the edge's step.
     unsigned first;
-    // The last point of a kernel or `end` step reading the output directly;
-    // -1 for none.
+    // The last point of a kernel or `end` step reading the output directly
+    // or through kernel results passing it on; -1 for none.
     int lastReader;
     // The indices in the account's copies of the edges reading the output,
-    // rising.
+    // directly or through kernel results passing it on, rising.
     llvm::SmallVector<unsigned> edgeReaders;
   };
 
@@ -237,6 +242,10 @@ public:
   // point.
   llvm::SmallVector<std::optional<std::pair<unsigned, unsigned>>>
   heldCopies(const Plan &plan) const;
+
+  // Per tensor, the last point it is held at under `plan`: its last use
+  // (Model), at least Tensor::last.
+  llvm::SmallVector<unsigned> heldTensorLasts(const Plan &plan) const;
 
   // The step of each point, `end` last.
   llvm::ArrayRef<unsigned> getPointSteps() const { return pointSteps; }

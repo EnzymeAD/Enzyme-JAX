@@ -281,14 +281,20 @@ public:
   // reading wherever its own output is read, since it may alias the result. So
   // does a reader kernel's result passing the result's buffer on, since it is
   // the same buffer, or being a fused view of it, since its readers read it.
+  // With `edges`, a reader edge is appended there instead and not followed.
   void appendReadingSteps(unsigned step, unsigned result,
                           std::optional<unsigned> skip,
-                          llvm::SmallVector<unsigned> &steps) {
+                          llvm::SmallVector<unsigned> &steps,
+                          llvm::SmallVector<unsigned> *edges = nullptr) {
     for (unsigned reader : readers.lookup({step, result})) {
       if (reader == skip)
         continue;
-      steps.push_back(reader);
       const Step &readerStep = order.steps[reader];
+      if (readerStep.kind == Step::Kind::Edge && edges) {
+        edges->push_back(reader);
+        continue;
+      }
+      steps.push_back(reader);
       if (readerStep.kind == Step::Kind::Edge) {
         appendReadingSteps(reader, 0, skip, steps);
         continue;
@@ -307,24 +313,23 @@ public:
           if (operand &&
               readerStep.inputs[readerStep.operandInputs[*operand]] ==
                   Producer{step, result}) {
-            appendReadingSteps(reader, passed, skip, steps);
+            appendReadingSteps(reader, passed, skip, steps, edges);
             break;
           }
     }
   }
 
-  // The points reading result `result` of step `step` (appendReadingSteps),
-  // rising.
-  llvm::SmallVector<unsigned> readingPoints(unsigned step, unsigned result) {
-    llvm::SmallVector<unsigned> steps;
-    appendReadingSteps(step, result, std::nullopt, steps);
-    llvm::SmallVector<unsigned> points;
+  // The uses of result `result` of step `step` short of edges: the last
+  // point of a kernel or `end` reading it, directly or through kernel results
+  // passing it on (none when none does), and the edges reading it so.
+  std::pair<std::optional<unsigned>, llvm::SmallVector<unsigned>>
+  usesBeforeEdges(unsigned step, unsigned result) {
+    llvm::SmallVector<unsigned> steps, edges;
+    appendReadingSteps(step, result, std::nullopt, steps, &edges);
+    std::optional<unsigned> last;
     for (unsigned reader : steps)
-      if (order.steps[reader].kind != Step::Kind::Edge)
-        points.push_back(pointOf.at(reader));
-    llvm::sort(points);
-    points.erase(std::unique(points.begin(), points.end()), points.end());
-    return points;
+      last = std::max(last.value_or(0), pointOf.at(reader));
+    return {last, edges};
   }
 
   // The producer whose buffer `input` is: walked back through edges, which may
@@ -614,6 +619,10 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
   // kernel reads only earlier steps.
   llvm::DenseMap<std::pair<unsigned, unsigned>, Source> resultSource;
   llvm::DenseMap<unsigned, unsigned> edgeCopy;
+  // The edge steps reading each kernel tensor and copy through kernel results
+  // passing it on; their copies follow once every edge has one.
+  llvm::DenseMap<unsigned, llvm::SmallVector<unsigned>> tensorEdgeSteps,
+      copyEdgeSteps;
   for (auto [index, step] : llvm::enumerate(order.steps)) {
     if (step.kind == Step::Kind::Edge) {
       auto collective = cast<DistributedCollectiveOp>(step.op);
@@ -691,10 +700,11 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
     reads.results.assign(resultCount, Source{Source::Kind::Tensor, 0});
     reads.passedThrough.assign(resultCount, false);
     llvm::SmallVector<unsigned> lastPoints;
+    llvm::SmallVector<llvm::SmallVector<unsigned>> edgesReading;
     for (unsigned result : llvm::seq(resultCount)) {
-      llvm::SmallVector<unsigned> points = builder.readingPoints(index, result);
-      lastPoints.push_back(points.empty() ? point
-                                          : std::max(point, points.back()));
+      auto [last, edges] = builder.usesBeforeEdges(index, result);
+      lastPoints.push_back(std::max(point, last.value_or(point)));
+      edgesReading.push_back(std::move(edges));
     }
     auto resultLayout = [&](unsigned result) {
       return builder.layoutOf(
@@ -718,9 +728,11 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
             if (source->kind == Source::Kind::Tensor) {
               Tensor &tensor = account.tensors[source->index];
               tensor.last = std::max(tensor.last, last);
+              tensorEdgeSteps[source->index].append(edgesReading[result]);
             } else {
               Copy &copy = account.copies[source->index];
               copy.lastReader = std::max(copy.lastReader, int(last));
+              copyEdgeSteps[source->index].append(edgesReading[result]);
             }
             source->viewed |= viewed;
             reads.results[result] = *source;
@@ -758,9 +770,13 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
         // that value's for the kernel's other results too.
         if (held != value || (passesOn && !viewed))
           rootSource[root] = Source{source.kind, source.index};
+        tensorEdgeSteps[account.tensors.size()] = edgesReading[result];
         account.tensors.push_back(
             {bytesOf(held.getType()) / layout->physicalExtent,
-             std::move(layout->axes), point, last});
+             std::move(layout->axes),
+             point,
+             last,
+             {}});
       }
     }
     account.kernelReads.push_back(std::move(reads));
@@ -785,7 +801,7 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
   for (auto [index, copy] : llvm::enumerate(account.copies))
     for (unsigned reader : builder.readers.lookup({copy.step, 0})) {
       if (order.steps[reader].kind == Step::Kind::Edge) {
-        // heldCopies walks the copies in reverse, relying on this order.
+        // copyUsesUnder walks the copies in reverse, relying on this order.
         assert(edgeCopy.at(reader) > index &&
                "a reading edge's copy follows the copy it reads");
         copy.edgeReaders.push_back(edgeCopy.at(reader));
@@ -793,6 +809,21 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
         copy.lastReader =
             std::max(copy.lastReader, int(builder.pointOf.at(reader)));
     }
+  auto addEdgeReaders = [&](llvm::ArrayRef<unsigned> steps,
+                            llvm::SmallVector<unsigned> &readers) {
+    for (unsigned step : steps)
+      readers.push_back(edgeCopy.at(step));
+    llvm::sort(readers);
+    readers.erase(std::unique(readers.begin(), readers.end()), readers.end());
+  };
+  for (auto &[tensor, steps] : tensorEdgeSteps)
+    addEdgeReaders(steps, account.tensors[tensor].edgeReaders);
+  for (auto &[copy, steps] : copyEdgeSteps) {
+    addEdgeReaders(steps, account.copies[copy].edgeReaders);
+    assert((account.copies[copy].edgeReaders.empty() ||
+            account.copies[copy].edgeReaders.front() > copy) &&
+           "a reading edge's copy follows the copy it reads");
+  }
   return account;
 }
 
@@ -867,6 +898,67 @@ bool copyHeldUnder(const MemoryAccount::Copy &copy, const AxisShards &shards,
   return false;
 }
 
+// Per copy under `shards`, whether its edge moves data, and its last use; -1
+// for none.
+struct CopyUses {
+  llvm::SmallVector<bool> moves;
+  llvm::SmallVector<int> lastUse;
+
+  // The last use, at least `last`, of a buffer the edges of the copies
+  // `edgeReaders` read: a reading edge that moves data ends the use at the
+  // first point after it (the transfer may still be in flight); one that moves
+  // none aliases the buffer, so the use lasts to its own last use.
+  int lastUseThrough(llvm::ArrayRef<MemoryAccount::Copy> copies,
+                     llvm::ArrayRef<unsigned> edgeReaders, int last) const {
+    for (unsigned reader : edgeReaders)
+      last = std::max(last, moves[reader] ? int(copies[reader].first)
+                                          : lastUse[reader]);
+    return last;
+  }
+};
+
+CopyUses copyUsesUnder(llvm::ArrayRef<MemoryAccount::Copy> copies,
+                       const AxisShards &shards,
+                       llvm::ArrayRef<llvm::SmallVector<uint64_t>> axisPrimes) {
+  // Readers come after the edges they read, so a reverse walk knows each
+  // reading edge's last use first.
+  CopyUses uses;
+  uses.moves.resize(copies.size());
+  uses.lastUse.resize(copies.size());
+  for (size_t index = copies.size(); index-- > 0;) {
+    const MemoryAccount::Copy &copy = copies[index];
+    uses.moves[index] = copyHeldUnder(copy, shards, axisPrimes);
+    uses.lastUse[index] =
+        uses.lastUseThrough(copies, copy.edgeReaders, copy.lastReader);
+  }
+  return uses;
+}
+
+llvm::SmallVector<std::optional<std::pair<unsigned, unsigned>>>
+heldCopiesUnder(llvm::ArrayRef<MemoryAccount::Copy> copies,
+                const CopyUses &uses) {
+  llvm::SmallVector<std::optional<std::pair<unsigned, unsigned>>> ranges;
+  for (auto [index, copy] : llvm::enumerate(copies)) {
+    if (uses.moves[index] && uses.lastUse[index] >= int(copy.first))
+      ranges.push_back(
+          std::make_pair(copy.first, unsigned(uses.lastUse[index])));
+    else
+      ranges.push_back(std::nullopt);
+  }
+  return ranges;
+}
+
+llvm::SmallVector<unsigned>
+heldTensorLastsUnder(llvm::ArrayRef<MemoryAccount::Tensor> tensors,
+                     llvm::ArrayRef<MemoryAccount::Copy> copies,
+                     const CopyUses &uses) {
+  llvm::SmallVector<unsigned> lasts;
+  for (const MemoryAccount::Tensor &tensor : tensors)
+    lasts.push_back(
+        uses.lastUseThrough(copies, tensor.edgeReaders, int(tensor.last)));
+  return lasts;
+}
+
 } // namespace
 
 bool MemoryAccount::copyHeld(const Plan &plan, const Copy &copy) const {
@@ -875,30 +967,16 @@ bool MemoryAccount::copyHeld(const Plan &plan, const Copy &copy) const {
 
 llvm::SmallVector<std::optional<std::pair<unsigned, unsigned>>>
 MemoryAccount::heldCopies(const Plan &plan) const {
-  AxisShards shards = shardsOf(plan, axisPrimes.size());
-  // Readers come after the edges they read, so a reverse walk knows each
-  // reading edge's last use first. A reading edge that moves data ends the use
-  // at the first point after it (the transfer may still be in flight). One that
-  // moves none aliases the copy, so the use lasts to its own last use.
-  llvm::SmallVector<bool> moves(copies.size());
-  llvm::SmallVector<int> lastUse(copies.size());
-  for (size_t index = copies.size(); index-- > 0;) {
-    const Copy &copy = copies[index];
-    moves[index] = copyHeldUnder(copy, shards, axisPrimes);
-    int last = copy.lastReader;
-    for (unsigned reader : copy.edgeReaders)
-      last = std::max(last, moves[reader] ? int(copies[reader].first)
-                                          : lastUse[reader]);
-    lastUse[index] = last;
-  }
-  llvm::SmallVector<std::optional<std::pair<unsigned, unsigned>>> ranges;
-  for (auto [index, copy] : llvm::enumerate(copies)) {
-    if (moves[index] && lastUse[index] >= int(copy.first))
-      ranges.push_back(std::make_pair(copy.first, unsigned(lastUse[index])));
-    else
-      ranges.push_back(std::nullopt);
-  }
-  return ranges;
+  return heldCopiesUnder(
+      copies,
+      copyUsesUnder(copies, shardsOf(plan, axisPrimes.size()), axisPrimes));
+}
+
+llvm::SmallVector<unsigned>
+MemoryAccount::heldTensorLasts(const Plan &plan) const {
+  return heldTensorLastsUnder(
+      tensors, copies,
+      copyUsesUnder(copies, shardsOf(plan, axisPrimes.size()), axisPrimes));
 }
 
 namespace {
@@ -932,12 +1010,15 @@ llvm::SmallVector<double> MemoryAccount::held(const Plan &plan,
   AxisShards shards = shardsOf(plan, axisPrimes.size());
   // Interval adds as a difference array, then a prefix sum.
   llvm::SmallVector<double> held(pointSteps.size() + 1, 0);
-  for (const Tensor &tensor : tensors) {
+  CopyUses uses = copyUsesUnder(copies, shards, axisPrimes);
+  for (auto [tensor, last] :
+       llvm::zip_equal(tensors, heldTensorLastsUnder(tensors, copies, uses))) {
     double tile = tileOf(tensor.bytes, tensor.axes, shards);
     held[tensor.first] += tile;
-    held[tensor.last + 1] -= tile;
+    held[last + 1] -= tile;
   }
-  for (auto [copy, range] : llvm::zip_equal(copies, heldCopies(plan))) {
+  for (auto [copy, range] :
+       llvm::zip_equal(copies, heldCopiesUnder(copies, uses))) {
     if (!range)
       continue;
     double tile = tileOf(copy.bytes, copy.axes, shards);
@@ -998,10 +1079,30 @@ llvm::SmallVector<bool> hotAxes(const MemoryAccount &account,
     return hotBefore[last + 1] > hotBefore[first];
   };
   llvm::SmallVector<bool> hot(axisCount, false);
-  for (const MemoryAccount::Tensor &tensor : account.getTensors())
-    if (anyHot(tensor.first, tensor.last))
-      for (unsigned axis : tensor.axes)
-        hot[axis] = true;
+  // The axes deciding whether `copy`'s edge moves data.
+  auto markEdgeAxes = [&](const MemoryAccount::Copy &copy) {
+    for (unsigned axis : llvm::concat<const unsigned>(copy.axes, copy.reduced))
+      hot[axis] = true;
+    for (const auto &dimension :
+         llvm::concat<const llvm::SmallVector<MemoryAccount::Factor>>(
+             copy.input, copy.output))
+      for (const MemoryAccount::Factor &factor : dimension)
+        if (factor.kind == MemoryAccount::Factor::Kind::Logical)
+          hot[factor.index] = true;
+  };
+  for (auto [tensor, last] :
+       llvm::zip_equal(account.getTensors(), account.heldTensorLasts(plan))) {
+    if (!anyHot(tensor.first, last))
+      continue;
+    for (unsigned axis : tensor.axes)
+      hot[axis] = true;
+    // An edge that moves no data and keeps the tensor alive into a hot point
+    // would end it there if it moved data.
+    if (last > tensor.last && anyHot(tensor.last + 1, last))
+      for (unsigned reader : tensor.edgeReaders)
+        if (!account.copyHeld(plan, account.getCopies()[reader]))
+          markEdgeAxes(account.getCopies()[reader]);
+  }
   for (const MemoryAccount::KernelBuffers &kernel : account.getKernelBuffers())
     if (anyHot(kernel.point, kernel.point))
       for (auto [index, axes] : llvm::enumerate(kernel.classes))
@@ -1012,16 +1113,8 @@ llvm::SmallVector<bool> hotAxes(const MemoryAccount &account,
             hot[axis] = true;
   for (auto [copy, range] :
        llvm::zip_equal(account.getCopies(), account.heldCopies(plan))) {
-    if (!range || !anyHot(range->first, range->second))
-      continue;
-    for (unsigned axis : llvm::concat<const unsigned>(copy.axes, copy.reduced))
-      hot[axis] = true;
-    for (const auto &dimension :
-         llvm::concat<const llvm::SmallVector<MemoryAccount::Factor>>(
-             copy.input, copy.output))
-      for (const MemoryAccount::Factor &factor : dimension)
-        if (factor.kind == MemoryAccount::Factor::Kind::Logical)
-          hot[factor.index] = true;
+    if (range && anyHot(range->first, range->second))
+      markEdgeAxes(copy);
   }
   return hot;
 }
