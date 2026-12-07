@@ -66,3 +66,18 @@ func.func @negative_call_result_feeds_converted_op(%arg0: tensor<4xcomplex<f32>>
   %1 = stablehlo.add %0, %0 : tensor<4xcomplex<f32>>
   return %1 : tensor<4xcomplex<f32>>
 }
+
+// -----
+
+// A scatter keeps its summing combiner whole, so a converted value feeding it
+// is reported at the scatter.
+func.func @negative_converted_value_feeds_scatter_add(%re: tensor<4xf32>, %im: tensor<4xf32>, %i: tensor<1x1xi64>, %u: tensor<1xcomplex<f32>>) -> tensor<4xcomplex<f32>> {
+  %c = stablehlo.complex %re, %im : tensor<4xcomplex<f32>>
+  // expected-error @+1 {{lower-complex-operations: no conversion of 'stablehlo.scatter' on complex values}}
+  %0 = "stablehlo.scatter"(%c, %i, %u) <{scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>}> ({
+  ^bb0(%x: tensor<complex<f32>>, %y: tensor<complex<f32>>):
+    %sum = stablehlo.add %x, %y : tensor<complex<f32>>
+    stablehlo.return %sum : tensor<complex<f32>>
+  }) : (tensor<4xcomplex<f32>>, tensor<1x1xi64>, tensor<1xcomplex<f32>>) -> tensor<4xcomplex<f32>>
+  return %0 : tensor<4xcomplex<f32>>
+}

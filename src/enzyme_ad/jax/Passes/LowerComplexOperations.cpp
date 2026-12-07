@@ -394,6 +394,40 @@ std::optional<std::string> packedSharding(stablehlo::CustomCallOp op,
   return withPairDimension(sharding.getValue(), rank, concatDimension);
 }
 
+/// The `backend_config` a sharding custom call gets on the packed value (an
+/// empty string for none), or nothing for a config this does not understand.
+/// JAX writes the dimensions it leaves unconstrained as
+/// `unspecified_dims=[...]`; these move past a leading pair dimension.
+std::optional<std::string> packedBackendConfig(stablehlo::CustomCallOp op,
+                                               StringRef concatDimension) {
+  Attribute attribute = op.getBackendConfigAttr();
+  if (!attribute)
+    return std::string();
+  auto config = dyn_cast<StringAttr>(attribute);
+  if (!config)
+    return std::nullopt;
+  if (config.getValue().empty())
+    return std::string();
+  StringRef text = config.getValue();
+  constexpr StringLiteral prefix = "unspecified_dims=[";
+  if (!text.consume_front(prefix) || !text.consume_back("]"))
+    return std::nullopt;
+  if (concatDimension != "first")
+    return config.getValue().str();
+
+  SmallVector<StringRef> indices;
+  if (!text.empty())
+    text.split(indices, ',');
+  SmallVector<std::string> shifted;
+  for (StringRef index : indices) {
+    int64_t dimension;
+    if (index.trim().getAsInteger(10, dimension))
+      return std::nullopt;
+    shifted.push_back(std::to_string(dimension + 1));
+  }
+  return (prefix + llvm::join(shifted, ",") + "]").str();
+}
+
 /// Moves the dimension indices an op carries past a leading pair dimension.
 /// Every op `GenericOpConversion` handles needs an overload here.
 void shiftDimensionsPastPair(stablehlo::ReshapeOp) {}
@@ -1180,7 +1214,10 @@ struct ShardingCustomCallConversion
   matchAndRewrite(stablehlo::CustomCallOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     std::optional<std::string> sharding = packedSharding(op, concatDimension);
-    assert(sharding && "the target leaves only rewritable shardings here");
+    std::optional<std::string> backendConfig =
+        packedBackendConfig(op, concatDimension);
+    assert(sharding && backendConfig &&
+           "the target leaves only rewritable markers here");
 
     SmallVector<Type> resultTypes;
     if (failed(getTypeConverter()->convertTypes(op->getResultTypes(),
@@ -1192,6 +1229,9 @@ struct ShardingCustomCallConversion
     state.addAttributes(op->getAttrs());
     Operation *customCall = rewriter.create(state);
     customCall->setAttr("mhlo.sharding", rewriter.getStringAttr(*sharding));
+    if (op.getBackendConfigAttr())
+      customCall->setAttr("backend_config",
+                          rewriter.getStringAttr(*backendConfig));
     rewriter.replaceOp(op, customCall->getResults());
     return success();
   }
@@ -1370,7 +1410,7 @@ struct LowerComplexOperationsPass
     //   inputs, or an all-reduce mixing complex and real operands;
     // - a dot_general with a real operand;
     // - a custom call other than a sharding marker, or one whose
-    //   `mhlo.sharding` is not understood;
+    //   `mhlo.sharding` or `backend_config` is not understood;
     // - by default, any sharding marker: the markers lead from a complex
     //   argument to a call, both of which then keep their complex types.
     target.addDynamicallyLegalOp<stablehlo::ConstantOp>(
@@ -1396,6 +1436,17 @@ struct LowerComplexOperationsPass
     };
     target.addDynamicallyLegalOp<stablehlo::AllReduceOp>(allReduceStays);
     target.markOpRecursivelyLegal<stablehlo::AllReduceOp>(allReduceStays);
+    // Ops with a computation region and no conversion keep their bodies
+    // whole, so a complex add in a scatter's combiner is not converted apart
+    // from the scatter. A converted value feeding one is then reported at the
+    // op itself.
+    target.addLegalOp<stablehlo::ScatterOp, stablehlo::ReduceWindowOp,
+                      stablehlo::SelectAndScatterOp, stablehlo::MapOp,
+                      stablehlo::SortOp, stablehlo::ReduceScatterOp>();
+    target.markOpRecursivelyLegal<
+        stablehlo::ScatterOp, stablehlo::ReduceWindowOp,
+        stablehlo::SelectAndScatterOp, stablehlo::MapOp, stablehlo::SortOp,
+        stablehlo::ReduceScatterOp>();
     target.addDynamicallyLegalOp<stablehlo::DotGeneralOp>(
         [&](stablehlo::DotGeneralOp dot) {
           return isLegalOp(dot) || !isComplexType(dot.getLhs().getType()) ||
@@ -1405,7 +1456,8 @@ struct LowerComplexOperationsPass
         [&](stablehlo::CustomCallOp customCall) {
           return isLegalOp(customCall) || !packFunctionBoundaries ||
                  !isShardingCustomCall(customCall) ||
-                 !packedSharding(customCall, concatDimension);
+                 !packedSharding(customCall, concatDimension) ||
+                 !packedBackendConfig(customCall, concatDimension);
         });
 
     RewritePatternSet patterns(context);

@@ -398,13 +398,23 @@ func.func @reduce_sum_zero_start(%re: tensor<4x3xf32>, %im: tensor<4x3xf32>) -> 
 
 // A start with different parts sums each part from its own start.
 // CHECK-LABEL: func.func @reduce_sum_unequal_start(
-// CHECK: %[[REAL:.*]] = stablehlo.reduce(%{{.*}} init: %{{.*}}) applies stablehlo.add across dimensions = [0] : (tensor<4x3xf32>, tensor<f32>) -> tensor<3xf32>
-// CHECK: %[[IMAG:.*]] = stablehlo.reduce(%{{.*}} init: %{{.*}}) applies stablehlo.add across dimensions = [0] : (tensor<4x3xf32>, tensor<f32>) -> tensor<3xf32>
+// CHECK: %[[START:.*]] = stablehlo.constant dense<[1.000000e+00, 2.000000e+00]> : tensor<2xf32>
+// CHECK: %[[REAL_START_SLICE:.*]] = stablehlo.slice %[[START]] [0:1]
+// CHECK: %[[REAL_START:.*]] = stablehlo.reshape %[[REAL_START_SLICE]] : (tensor<1xf32>) -> tensor<f32>
+// CHECK: %[[REAL:.*]] = stablehlo.reduce(%{{.*}} init: %[[REAL_START]]) applies stablehlo.add across dimensions = [0] : (tensor<4x3xf32>, tensor<f32>) -> tensor<3xf32>
+// CHECK: %[[IMAG_START_SLICE:.*]] = stablehlo.slice %[[START]] [1:2]
+// CHECK: %[[IMAG_START:.*]] = stablehlo.reshape %[[IMAG_START_SLICE]] : (tensor<1xf32>) -> tensor<f32>
+// CHECK: %[[IMAG:.*]] = stablehlo.reduce(%{{.*}} init: %[[IMAG_START]]) applies stablehlo.add across dimensions = [0] : (tensor<4x3xf32>, tensor<f32>) -> tensor<3xf32>
 // CHECK: stablehlo.reshape %[[REAL]]
 // CHECK: stablehlo.reshape %[[IMAG]]
 // LAST-LABEL: func.func @reduce_sum_unequal_start(
-// LAST: %[[REAL:.*]] = stablehlo.reduce(%{{.*}} init: %{{.*}}) applies stablehlo.add across dimensions = [0] : (tensor<4x3xf32>, tensor<f32>) -> tensor<3xf32>
-// LAST: %[[IMAG:.*]] = stablehlo.reduce(%{{.*}} init: %{{.*}}) applies stablehlo.add across dimensions = [0] : (tensor<4x3xf32>, tensor<f32>) -> tensor<3xf32>
+// LAST: %[[START:.*]] = stablehlo.constant dense<[1.000000e+00, 2.000000e+00]> : tensor<2xf32>
+// LAST: %[[REAL_START_SLICE:.*]] = stablehlo.slice %[[START]] [0:1]
+// LAST: %[[REAL_START:.*]] = stablehlo.reshape %[[REAL_START_SLICE]] : (tensor<1xf32>) -> tensor<f32>
+// LAST: %[[REAL:.*]] = stablehlo.reduce(%{{.*}} init: %[[REAL_START]]) applies stablehlo.add across dimensions = [0] : (tensor<4x3xf32>, tensor<f32>) -> tensor<3xf32>
+// LAST: %[[IMAG_START_SLICE:.*]] = stablehlo.slice %[[START]] [1:2]
+// LAST: %[[IMAG_START:.*]] = stablehlo.reshape %[[IMAG_START_SLICE]] : (tensor<1xf32>) -> tensor<f32>
+// LAST: %[[IMAG:.*]] = stablehlo.reduce(%{{.*}} init: %[[IMAG_START]]) applies stablehlo.add across dimensions = [0] : (tensor<4x3xf32>, tensor<f32>) -> tensor<3xf32>
 // LAST: stablehlo.reshape %[[REAL]]
 // LAST: stablehlo.reshape %[[IMAG]]
 func.func @reduce_sum_unequal_start(%re: tensor<4x3xf32>, %im: tensor<4x3xf32>) -> tensor<3xcomplex<f32>> {
@@ -460,21 +470,38 @@ func.func @collective_permute(%re: tensor<3xf32>, %im: tensor<3xf32>) -> tensor<
 
 // A complex product is four real products of the parts:
 // (a + ib)(c + id) = (ac - bd) + i(ad + bc).
-// CHECK-LABEL: func.func @dot_general(
-// CHECK: %[[A:.*]] = stablehlo.reshape %{{.*}} : (tensor<1x2x4xf32>) -> tensor<2x4xf32>
-// CHECK: %[[B:.*]] = stablehlo.reshape %{{.*}} : (tensor<1x2x4xf32>) -> tensor<2x4xf32>
-// CHECK: %[[C:.*]] = stablehlo.reshape %{{.*}} : (tensor<1x4x3xf32>) -> tensor<4x3xf32>
-// CHECK: %[[D:.*]] = stablehlo.reshape %{{.*}} : (tensor<1x4x3xf32>) -> tensor<4x3xf32>
-// CHECK: %[[AC:.*]] = stablehlo.dot_general %[[A]], %[[C]], contracting_dims = [1] x [0]
-// CHECK: %[[BD:.*]] = stablehlo.dot_general %[[B]], %[[D]], contracting_dims = [1] x [0]
-// CHECK: %[[AD:.*]] = stablehlo.dot_general %[[A]], %[[D]], contracting_dims = [1] x [0]
-// CHECK: %[[BC:.*]] = stablehlo.dot_general %[[B]], %[[C]], contracting_dims = [1] x [0]
-// CHECK: %[[REAL:.*]] = stablehlo.subtract %[[AC]], %[[BD]] : tensor<2x3xf32>
-// CHECK: %[[IMAG:.*]] = stablehlo.add %[[AD]], %[[BC]] : tensor<2x3xf32>
-// CHECK: stablehlo.reshape %[[REAL]]
-// CHECK: stablehlo.reshape %[[IMAG]]
+// FIRST-LABEL: func.func @dot_general(
+// FIRST-SAME: %[[ARE:[^:]*]]: tensor<2x4xf32>, %[[AIM:[^:]*]]: tensor<2x4xf32>, %[[BRE:[^:]*]]: tensor<4x3xf32>, %[[BIM:[^:]*]]: tensor<4x3xf32>
+// FIRST-DAG: %[[PACKED_ARE:.*]] = stablehlo.reshape %[[ARE]] : (tensor<2x4xf32>) -> tensor<1x2x4xf32>
+// FIRST-DAG: %[[PACKED_AIM:.*]] = stablehlo.reshape %[[AIM]] : (tensor<2x4xf32>) -> tensor<1x2x4xf32>
+// FIRST-DAG: %[[PACKED_BRE:.*]] = stablehlo.reshape %[[BRE]] : (tensor<4x3xf32>) -> tensor<1x4x3xf32>
+// FIRST-DAG: %[[PACKED_BIM:.*]] = stablehlo.reshape %[[BIM]] : (tensor<4x3xf32>) -> tensor<1x4x3xf32>
+// FIRST-DAG: %[[A:.*]] = stablehlo.reshape %[[PACKED_ARE]] : (tensor<1x2x4xf32>) -> tensor<2x4xf32>
+// FIRST-DAG: %[[B:.*]] = stablehlo.reshape %[[PACKED_AIM]] : (tensor<1x2x4xf32>) -> tensor<2x4xf32>
+// FIRST-DAG: %[[C:.*]] = stablehlo.reshape %[[PACKED_BRE]] : (tensor<1x4x3xf32>) -> tensor<4x3xf32>
+// FIRST-DAG: %[[D:.*]] = stablehlo.reshape %[[PACKED_BIM]] : (tensor<1x4x3xf32>) -> tensor<4x3xf32>
+// FIRST-DAG: %[[AC:.*]] = stablehlo.dot_general %[[A]], %[[C]], contracting_dims = [1] x [0]
+// FIRST-DAG: %[[BD:.*]] = stablehlo.dot_general %[[B]], %[[D]], contracting_dims = [1] x [0]
+// FIRST-DAG: %[[AD:.*]] = stablehlo.dot_general %[[A]], %[[D]], contracting_dims = [1] x [0]
+// FIRST-DAG: %[[BC:.*]] = stablehlo.dot_general %[[B]], %[[C]], contracting_dims = [1] x [0]
+// FIRST-DAG: %[[REAL:.*]] = stablehlo.subtract %[[AC]], %[[BD]] : tensor<2x3xf32>
+// FIRST-DAG: %[[IMAG:.*]] = stablehlo.add %[[AD]], %[[BC]] : tensor<2x3xf32>
 // LAST-LABEL: func.func @dot_general(
-// LAST-COUNT-4: stablehlo.dot_general %{{.*}}, %{{.*}}, contracting_dims = [1] x [0] : (tensor<2x4xf32>, tensor<4x3xf32>) -> tensor<2x3xf32>
+// LAST-SAME: %[[ARE:[^:]*]]: tensor<2x4xf32>, %[[AIM:[^:]*]]: tensor<2x4xf32>, %[[BRE:[^:]*]]: tensor<4x3xf32>, %[[BIM:[^:]*]]: tensor<4x3xf32>
+// LAST-DAG: %[[PACKED_ARE:.*]] = stablehlo.reshape %[[ARE]] : (tensor<2x4xf32>) -> tensor<2x4x1xf32>
+// LAST-DAG: %[[PACKED_AIM:.*]] = stablehlo.reshape %[[AIM]] : (tensor<2x4xf32>) -> tensor<2x4x1xf32>
+// LAST-DAG: %[[PACKED_BRE:.*]] = stablehlo.reshape %[[BRE]] : (tensor<4x3xf32>) -> tensor<4x3x1xf32>
+// LAST-DAG: %[[PACKED_BIM:.*]] = stablehlo.reshape %[[BIM]] : (tensor<4x3xf32>) -> tensor<4x3x1xf32>
+// LAST-DAG: %[[A:.*]] = stablehlo.reshape %[[PACKED_ARE]] : (tensor<2x4x1xf32>) -> tensor<2x4xf32>
+// LAST-DAG: %[[B:.*]] = stablehlo.reshape %[[PACKED_AIM]] : (tensor<2x4x1xf32>) -> tensor<2x4xf32>
+// LAST-DAG: %[[C:.*]] = stablehlo.reshape %[[PACKED_BRE]] : (tensor<4x3x1xf32>) -> tensor<4x3xf32>
+// LAST-DAG: %[[D:.*]] = stablehlo.reshape %[[PACKED_BIM]] : (tensor<4x3x1xf32>) -> tensor<4x3xf32>
+// LAST-DAG: %[[AC:.*]] = stablehlo.dot_general %[[A]], %[[C]], contracting_dims = [1] x [0]
+// LAST-DAG: %[[BD:.*]] = stablehlo.dot_general %[[B]], %[[D]], contracting_dims = [1] x [0]
+// LAST-DAG: %[[AD:.*]] = stablehlo.dot_general %[[A]], %[[D]], contracting_dims = [1] x [0]
+// LAST-DAG: %[[BC:.*]] = stablehlo.dot_general %[[B]], %[[C]], contracting_dims = [1] x [0]
+// LAST-DAG: %[[REAL:.*]] = stablehlo.subtract %[[AC]], %[[BD]] : tensor<2x3xf32>
+// LAST-DAG: %[[IMAG:.*]] = stablehlo.add %[[AD]], %[[BC]] : tensor<2x3xf32>
 func.func @dot_general(%are: tensor<2x4xf32>, %aim: tensor<2x4xf32>, %bre: tensor<4x3xf32>, %bim: tensor<4x3xf32>) -> tensor<2x3xcomplex<f32>> {
   %a = stablehlo.complex %are, %aim : tensor<2x4xcomplex<f32>>
   %b = stablehlo.complex %bre, %bim : tensor<4x3xcomplex<f32>>
@@ -542,15 +569,19 @@ func.func @unconverted_op_alone(%arg0: tensor<2xcomplex<f32>>) -> tensor<2xcompl
   return %0 : tensor<2xcomplex<f32>>
 }
 
-// An op with no conversion keeps its region's terminator complex too.
-// FIRST-LABEL: func.func @scatter_alone(
-// FIRST: stablehlo.return %{{.*}} : tensor<complex<f32>>
-// LAST-LABEL: func.func @scatter_alone(
-// LAST: stablehlo.return %{{.*}} : tensor<complex<f32>>
-func.func @scatter_alone(%a: tensor<4xcomplex<f32>>, %i: tensor<1x1xi64>, %u: tensor<1xcomplex<f32>>) -> tensor<4xcomplex<f32>> {
+// An op with no conversion keeps its region whole: the scatter's summing
+// combiner stays complex, terminator included.
+// FIRST-LABEL: func.func @scatter_add_alone(
+// FIRST: %[[SUM:.*]] = stablehlo.add %{{.*}}, %{{.*}} : tensor<complex<f32>>
+// FIRST-NEXT: stablehlo.return %[[SUM]] : tensor<complex<f32>>
+// LAST-LABEL: func.func @scatter_add_alone(
+// LAST: %[[SUM:.*]] = stablehlo.add %{{.*}}, %{{.*}} : tensor<complex<f32>>
+// LAST-NEXT: stablehlo.return %[[SUM]] : tensor<complex<f32>>
+func.func @scatter_add_alone(%a: tensor<4xcomplex<f32>>, %i: tensor<1x1xi64>, %u: tensor<1xcomplex<f32>>) -> tensor<4xcomplex<f32>> {
   %0 = "stablehlo.scatter"(%a, %i, %u) <{scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>}> ({
   ^bb0(%x: tensor<complex<f32>>, %y: tensor<complex<f32>>):
-    stablehlo.return %y : tensor<complex<f32>>
+    %sum = stablehlo.add %x, %y : tensor<complex<f32>>
+    stablehlo.return %sum : tensor<complex<f32>>
   }) : (tensor<4xcomplex<f32>>, tensor<1x1xi64>, tensor<1xcomplex<f32>>) -> tensor<4xcomplex<f32>>
   return %0 : tensor<4xcomplex<f32>>
 }

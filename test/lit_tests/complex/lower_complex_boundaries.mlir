@@ -141,3 +141,17 @@ func.func @sharding_markers(%arg0: tensor<4x4xcomplex<f32>> {mhlo.sharding = "{r
   %4 = stablehlo.custom_call @SPMDShardToFullShape(%3) {mhlo.sharding = "{devices=[2,1,2]<=[4] last_tile_dim_replicate}"} : (tensor<2x4xcomplex<f32>>) -> tensor<4x4xcomplex<f32>>
   return %4 : tensor<4x4xcomplex<f32>>
 }
+
+// -----
+
+// A marker's unconstrained dimensions move past a leading pair dimension.
+// FIRST-LABEL: func.func @sharding_marker_unspecified_dims(
+// FIRST: stablehlo.custom_call @Sharding(%{{.*}}) {backend_config = "unspecified_dims=[2]", mhlo.sharding = "{devices=[1,2,1]<=[2]}"} : (tensor<2x4x8xf32>) -> tensor<2x4x8xf32>
+// LAST-LABEL: func.func @sharding_marker_unspecified_dims(
+// LAST: stablehlo.custom_call @Sharding(%{{.*}}) {backend_config = "unspecified_dims=[1]", mhlo.sharding = "{devices=[2,1,1]<=[2]}"} : (tensor<4x8x2xf32>) -> tensor<4x8x2xf32>
+// DEFAULT-LABEL: func.func @sharding_marker_unspecified_dims(
+// DEFAULT: stablehlo.custom_call @Sharding(%{{.*}}) {backend_config = "unspecified_dims=[1]", mhlo.sharding = "{devices=[2,1]<=[2]}"} : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
+func.func @sharding_marker_unspecified_dims(%arg0: tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>> {
+  %0 = stablehlo.custom_call @Sharding(%arg0) {backend_config = "unspecified_dims=[1]", mhlo.sharding = "{devices=[2,1]<=[2]}"} : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
+  return %0 : tensor<4x8xcomplex<f32>>
+}
