@@ -2,16 +2,17 @@
 
 // Kernel buffers in the memory account: a value a kernel's body makes and
 // reads itself is held from its op through its last reader in the body, and
-// the kernel's point adds the most such values hold at one op. Every tensor is
-// 8x16 f32 (512 bytes); the plan shards the rows (logical axis 0) on both mesh
-// digits, so each tile is 128 bytes. The ops making buffers have two inputs, as
-// one-input elementwise ops are fused views, which hold none
-// (print_lns_memory_views.mlir).
+// the kernel's point adds the most such values hold at one op. Elementwise
+// ops of the kernel's operands make none: the kernel holds its operands
+// throughout, so each such op is a fused view (FusionViews.h) that extends
+// nothing, and its readers read the operands. Every tensor is 8x16 f32 (512
+// bytes); the plan shards the rows (logical axis 0) on both mesh digits, so
+// each tile is 128 bytes.
 
-// A chain m = a*a, e = m*m, s = e+e, r = s + a: at most two of m, e, s
-// are live at one op, so the buffers hold 256. Held: a 128 + r 128 + 256.
+// A chain m = a*a, e = m*m, s = e+e, r = s + a is one fused view of a: no
+// buffers. Held: a 128 + r 128, which main returns, at every point.
 // CHECK-LABEL: remark: memory: capacity none
-// CHECK-NEXT: point 0 step 0: held 512 buffers 256 copies []{{$}}
+// CHECK-NEXT: point 0 step 0: held 256 copies []{{$}}
 // CHECK-NEXT: point 1 end: held 256 copies []{{$}}
 // CHECK: remark: memory matches the parts
 module @buffers_chain {
@@ -27,11 +28,11 @@ module @buffers_chain {
 
 // -----
 
-// A fork: m feeds both e = m*m and s = m+m, so m, e and s are live at s, and
-// e, s and their sum t at the sum. The buffers hold three tiles, 384. Held:
-// a 128 + r 128 + 384.
+// A fork: m feeds both e = m*m and s = m+m, whose sum t is added to a. Every
+// op is a fused view of a, so the fork holds no buffers either. Held: a 128 +
+// r 128.
 // CHECK-LABEL: remark: memory: capacity none
-// CHECK-NEXT: point 0 step 0: held 640 buffers 384 copies []{{$}}
+// CHECK-NEXT: point 0 step 0: held 256 copies []{{$}}
 // CHECK-NEXT: point 1 end: held 256 copies []{{$}}
 // CHECK: remark: memory matches the parts
 module @buffers_fork {

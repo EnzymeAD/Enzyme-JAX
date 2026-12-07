@@ -5,6 +5,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/LoweredCommunication.h"
 
 #include "stablehlo/dialect/StablehloOps.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 
 #include <algorithm>
@@ -127,7 +128,19 @@ bool FusedViews::isMaterialized(Value view) {
 bool FusedViews::isUnmaterializedView(Operation *op) {
   if (!isFusedView(op) || isMaterialized(op->getResult(0)))
     return false;
-  return op->getNumOperands() == 1 || inputsHeldAnyway(op);
+  if (op->getNumOperands() == 1)
+    return true;
+  decideBlock(op->getBlock());
+  return decided.lookup(op);
+}
+
+void FusedViews::decideBlock(Block *block) {
+  if (!decidedBlocks.insert(block).second)
+    return;
+  for (Operation &op : *block)
+    if (op.getNumOperands() > 1 && isFusedView(&op) &&
+        !isMaterialized(op.getResult(0)))
+      decided[&op] = extendsLessThanItHolds(&op);
 }
 
 llvm::SmallVector<OpOperand *> FusedViews::viewedReads(Value value) {
@@ -145,22 +158,45 @@ llvm::SmallVector<OpOperand *> FusedViews::viewedReads(Value value) {
   return reads;
 }
 
-bool FusedViews::inputsHeldAnyway(Operation *op) {
-  if (auto found = decided.find(op); found != decided.end())
-    return found->second;
-  decided[op] = false;
+bool FusedViews::extendsLessThanItHolds(Operation *op) {
+  std::optional<double> holds = staticTensorBytes(op->getResult(0).getType());
+  if (!holds)
+    return false;
   unsigned last = lastRead(op->getResult(0), nullptr);
-  bool held = llvm::all_of(op->getOperands(), [&](Value input) {
-    // An input that is a view of one input is held as long as that input.
+  // The bytes held longer if `input` is held to `last`: none when it is held
+  // that long anyway, or already charged for another input; for a view of
+  // several inputs, those its inputs add in turn; otherwise its own. None
+  // when a size is unknown, which keeps the buffer.
+  llvm::DenseSet<Value> charged;
+  auto cost = [&](auto &self, Value input) -> std::optional<double> {
+    // A view of one input is held as long as that input.
     while (Operation *producer = input.getDefiningOp()) {
       if (producer->getNumOperands() != 1 || !isUnmaterializedView(producer))
         break;
       input = producer->getOperand(0);
     }
-    return lastRead(input, op) >= last;
-  });
-  decided[op] = held;
-  return held;
+    if (!charged.insert(input).second || lastRead(input, op) >= last)
+      return 0.0;
+    Operation *producer = input.getDefiningOp();
+    if (!producer || !isUnmaterializedView(producer))
+      return staticTensorBytes(input.getType());
+    double through = 0;
+    for (Value operand : producer->getOperands()) {
+      std::optional<double> bytes = self(self, operand);
+      if (!bytes)
+        return std::nullopt;
+      through += *bytes;
+    }
+    return through;
+  };
+  double extended = 0;
+  for (Value input : op->getOperands()) {
+    std::optional<double> bytes = cost(cost, input);
+    if (!bytes)
+      return false;
+    extended += *bytes;
+  }
+  return extended == 0 || extended < *holds;
 }
 
 unsigned FusedViews::lastRead(Value value, Operation *skip) {
