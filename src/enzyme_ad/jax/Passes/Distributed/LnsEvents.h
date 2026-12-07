@@ -69,6 +69,11 @@ struct ProgramOrder {
     // DistributedCallOp is one where it opens and one where it returns, also
     // one whose callee has no step, so steps on either side of a call differ.
     unsigned callBorders = 0;
+    // For an edge, the first earlier edge step of the same call instance
+    // whose collective is identical (CollectiveIdentity): the lowering merges
+    // the two (distributed-merge-identical-collectives), so this edge moves
+    // nothing of its own.
+    std::optional<unsigned> sameEdge;
   };
 
   // In device order. The last step is `end`, which reads main's returned
@@ -275,6 +280,12 @@ struct EventList {
   // rejects, a collective the decomposer can't plan, or a unit its fixed plan
   // refuses. It describes the first such part met in device order.
   std::optional<std::string> infeasible;
+  // The communication events left out because an edge or a term kernel's
+  // collective shares an identical earlier one's events (boundEvents), and
+  // their aloneSeconds summed: the events' times plus these add up to the
+  // parts'.
+  unsigned sharedEvents = 0;
+  double sharedSeconds = 0;
 };
 
 // Nanoseconds the event takes with every channel to itself. A kernel event
@@ -302,7 +313,11 @@ double roundsOnAxis(const Machine &machine, const CommEvent &comm,
 //  - a kernel: one kernel event, except a term kernel whose term communicates
 //    (KernelCost::pieces): its pieces as a unit's kind term's below, with no
 //    term. Each piece waits only on the operands it reads, and each result
-//    is read after its own output's events;
+//    is read after its own output's events. A collective piece that reads
+//    only a kernel operand adds no events when an earlier term kernel's piece
+//    of the same normal form read the same value: it reads that piece's
+//    events, as the lowering merges the two collectives into one
+//    (distributed-merge-identical-collectives);
 //  - a unit: its plan's terms in order, kind terms as kernel events except as
 //    below, and relayout terms as their plans' steps. Under a fixed plan each
 //    term reads the one before; under a sparse plan each reads the operands
@@ -320,12 +335,15 @@ double roundsOnAxis(const Machine &machine, const CommEvent &comm,
 //    rounding. The search's gain estimate (OpEstimate) splits the term the
 //    same way, its runs as kernel time and the rest as communication, under
 //    every gain-links mode but median;
-//  - an edge with a collective part: its plan's steps in chain order;
+//  - an edge with a collective part: its plan's steps in chain order, or
+//    none when the lowering merges it into an earlier identical edge
+//    (Step::sameEdge), whose events its readers read;
 //  - an edge without one, an identity: nothing; its readers read its input;
 //  - `end`: a kernel event of no time and no bytes reading main's results.
 // Since every kernel and edge occurs its multiplicity times, the events'
-// times alone add up to sumLeafCost(parts), up to each step's rounding of its
-// transfer time and to memory binding a communication event.
+// times alone, with EventList::sharedSeconds, add up to sumLeafCost(parts),
+// up to each step's rounding of its transfer time and to memory binding a
+// communication event.
 EventList boundEvents(const ProgramOrder &order, const LeafPartsView &parts,
                       const Machine &machine);
 

@@ -3,6 +3,7 @@
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/CollectiveIdentity.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LeafParts.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LogicalAxisOverlap.h"
 
@@ -54,12 +55,33 @@ private:
   // ClusterDistributedKernels ran, so nested regions are not walked; the
   // multiplicity check in build() catches one that isn't.
   void walkBody(DistributedFunctionOp function, unsigned instance) {
+    // The instance's edge steps so far whose collective no earlier one
+    // matches, by CollectiveIdentity's hash.
+    llvm::DenseMap<llvm::hash_code, SmallVector<unsigned>> distinctEdges;
     for (Operation &op : function.getBody().front().without_terminator()) {
       if (auto kernel = dyn_cast<DistributedKernelOp>(op)) {
         addStep(Step::Kind::Kernel, kernel, instance, kernel.getArguments());
       } else if (auto collective = dyn_cast<DistributedCollectiveOp>(op)) {
         addStep(Step::Kind::Edge, collective, instance,
                 collective.getInputObject());
+        if (!isa<TensorType>(collective.getInputObject().getType()))
+          continue;
+        SmallVector<unsigned> &candidates =
+            distinctEdges[identity.hash(collective)];
+        const unsigned *found = llvm::find_if(candidates, [&](unsigned step) {
+          return identity.equal(
+              cast<DistributedCollectiveOp>(order.steps[step].op), collective);
+        });
+        if (found == candidates.end()) {
+          candidates.push_back(order.steps.size() - 1);
+          continue;
+        }
+        order.steps.back().sameEdge = *found;
+        // An edge reading the merged edge's await then matches one reading
+        // the kept edge's, as the lowering merges such chains whole.
+        if (collective->hasOneUse() && order.steps[*found].op->hasOneUse())
+          identity.alias(collective->user_begin()->getResult(0),
+                         order.steps[*found].op->user_begin()->getResult(0));
       } else if (auto call = dyn_cast<DistributedCallOp>(op)) {
         unsigned callee = instances.size();
         instances.push_back({call, instance});
@@ -126,6 +148,7 @@ private:
   }
 
   SmallVector<Instance> instances;
+  CollectiveIdentity identity;
   // The call borders passed so far (Step::callBorders).
   unsigned callBorders = 0;
   // (call instance, kernel or collective) to its step index.
@@ -308,6 +331,8 @@ public:
       }
       if (infeasible) {
         list.events.clear();
+        list.sharedEvents = 0;
+        list.sharedSeconds = 0;
         list.infeasible = std::move(infeasible);
         return std::move(list);
       }
@@ -414,10 +439,19 @@ private:
   // sparse plan's term records one read per input, and a term kernel's
   // operands each have their own producer, so either way a piece waits only
   // on the inputs it reads; a fixed plan's term has one input.
+  //
+  // - Sharing. For a term kernel, `kernelStep`, a collective piece that reads
+  //   only an operand of the kernel shares the events of the first collective
+  //   piece of the same normal form that read the same value (sharedKeyOf),
+  //   and adds none: the lowering merges the two collectives into one
+  //   (distributed-merge-identical-collectives), as two gathers of one table
+  //   all-gather it once. Its events' alone time is counted in
+  //   EventList::sharedSeconds instead.
   SmallVector<SmallVector<unsigned>>
   addTermPieces(unsigned step, std::optional<unsigned> term,
                 const CostCache::UnitEntry::Cut &cut,
-                function_ref<ArrayRef<unsigned>(unsigned)> inputEvents) {
+                function_ref<ArrayRef<unsigned>(unsigned)> inputEvents,
+                const ProgramOrder::Step *kernelStep = nullptr) {
     using Read = CostCache::UnitEntry::Piece::Read;
     // Per piece so far, the events a reader of its results waits on.
     SmallVector<SmallVector<unsigned>> pieceOutputs;
@@ -453,6 +487,21 @@ private:
             index)});
         continue;
       }
+      std::optional<SharedKey> sharedKey;
+      if (kernelStep &&
+          piece.kind == CostCache::UnitEntry::Piece::Kind::Collective &&
+          piece.reads.size() == 1 &&
+          piece.reads.front().kind == Read::Kind::TermInput) {
+        sharedKey =
+            sharedKeyOf(*kernelStep, piece.reads.front().index, piece.form);
+        auto found = sharedCollectives.find(*sharedKey);
+        if (found != sharedCollectives.end()) {
+          if (piece.steps)
+            addShared(step, term, *piece.steps);
+          pieceOutputs.push_back(found->second);
+          continue;
+        }
+      }
       // A communication event has one supplier, so several reads are joined
       // by a kernel event of no time. The join is an operator, and operators
       // run one at a time in timeline order, so it also holds the
@@ -463,6 +512,8 @@ private:
             addEvent(step, term, KernelEvent{0, 0, std::move(waits)}, index)};
       pieceOutputs.push_back(
           addChain(step, term, piece.steps, std::move(waits), index));
+      if (sharedKey)
+        sharedCollectives[*sharedKey] = pieceOutputs.back();
     }
     // A later relayout term, or an edge reading a term kernel's result, reads
     // each output through addChain, which takes one supplier, so each output
@@ -477,6 +528,45 @@ private:
                [](ArrayRef<unsigned> events) { return events.size() <= 1; }) &&
            "each output is at most one event");
     return outputEvents;
+  }
+
+  // Counts `chain`, a collective the lowering merges into an identical
+  // earlier one, as shared: its events' alone time goes to
+  // EventList::sharedSeconds rather than into events.
+  void addShared(unsigned step, std::optional<unsigned> term,
+                 ArrayRef<PrimitiveStep> chain) {
+    for (auto [chainIndex, primitive] : llvm::enumerate(chain)) {
+      ++list.sharedEvents;
+      list.sharedSeconds += aloneSeconds(
+          machine,
+          Event{step, term, commEventOf(machine, primitive, chainIndex)});
+    }
+  }
+
+  // A term kernel's collective piece that reads one operand (sharedKeyOf):
+  // the call instance, then the operand as an edge step or as a value, then
+  // the collective's normal form.
+  using SharedKey =
+      std::tuple<unsigned, std::optional<unsigned>, Value, llvm::StringRef>;
+
+  // The key of a collective of normal form `form` that the kernel at `step`
+  // runs on its operand `operand`. Two such collectives merge only within one
+  // block, so the key holds the call instance, and the operand as the kernel
+  // reads it in its body: its value, or for an edge of the same instance the
+  // first edge identical to it (Step::sameEdge), since the lowering's readers
+  // of the two edges read the kept one.
+  SharedKey sharedKeyOf(const ProgramOrder::Step &step, unsigned operand,
+                        llvm::StringRef form) const {
+    const Producer &producer = step.inputs[step.operandInputs[operand]];
+    if (producer.step) {
+      unsigned source = *producer.step;
+      const ProgramOrder::Step &sourceStep = order.steps[source];
+      if (sourceStep.kind == ProgramOrder::Step::Kind::Edge &&
+          sourceStep.call == step.call)
+        return {step.call, sourceStep.sameEdge.value_or(source), Value(), form};
+    }
+    return {step.call, std::nullopt,
+            cast<DistributedKernelOp>(step.op).getArguments()[operand], form};
   }
 
   // The kernel operands' events of the kernel at `step`: per operand, its
@@ -502,11 +592,12 @@ private:
     double bytes = *part.touchedBytes;
     if (hasPieceEvents(part.cost.pieces)) {
       SmallVector<SmallVector<unsigned>> operands = operandEvents(step);
-      outputs.push_back(
-          addTermPieces(index, std::nullopt, *part.cost.pieces,
-                        [&](unsigned operand) -> ArrayRef<unsigned> {
-                          return operands[operand];
-                        }));
+      outputs.push_back(addTermPieces(
+          index, std::nullopt, *part.cost.pieces,
+          [&](unsigned operand) -> ArrayRef<unsigned> {
+            return operands[operand];
+          },
+          &step));
       return std::nullopt;
     }
     if (!part.cost.unit) {
@@ -616,6 +707,13 @@ private:
     // leafParts gives every edge that is not an identity a part, an
     // unplannable one included, so an edge without one moves nothing.
     const EdgeCore *found = parts.edges()[step.part].core;
+    // An edge the lowering merges into an earlier one reads its events.
+    if (step.sameEdge) {
+      if (found && found->steps)
+        addShared(index, std::nullopt, *found->steps);
+      outputs.push_back(outputs[*step.sameEdge]);
+      return std::nullopt;
+    }
     if (!found) {
       addOutputs(step, std::move(inputs));
       return std::nullopt;
@@ -635,6 +733,9 @@ private:
   // Per step built so far, per result, the events a reader of that result
   // waits on.
   SmallVector<SmallVector<SmallVector<unsigned>>> outputs;
+  // Per SharedKey, the events a reader of the first matching collective piece's
+  // result waits on (addTermPieces).
+  llvm::DenseMap<SharedKey, SmallVector<unsigned>> sharedCollectives;
   EventList list;
 };
 

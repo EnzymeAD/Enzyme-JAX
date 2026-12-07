@@ -4,6 +4,8 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<1, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="machine=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNIT
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_memory_capacity = 1048576}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="machine=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CAPACITY
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 1>] {device_memory_capacity = 1048576}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="machine=true memory-capacity=4096" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=CAPACITY_OPTION
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<4, 2>, !distributed.physical_comm_axis<2, 1>] {axis_topologies = [\"ring\", \"switch\"]}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="machine=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=RING
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh device_target \"cpu\" axes [!distributed.physical_comm_axis<4, 2>, !distributed.physical_comm_axis<2, 1>] {axis_topologies = [\"ring\", \"switch\"], collective_groups = {}}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="machine=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=RING_GROUPS
 
 // The plan search's machine, read from the physical mesh, for a matmul. Each
 // RUN line is one case, named by its check prefix.
@@ -54,6 +56,27 @@
 // machine_capacity_option: memory-capacity replaces the mesh's capacity.
 // CAPACITY_OPTION: remark: machine
 // CAPACITY_OPTION: device: {{.*}} capacity 4096{{$}}
+
+// machine_ring: on [ring<4>, switch<2>] each ring digit has its lone-step
+// link, an all-gather's on that digit alone. Digit 0 (stride 2) closes a pair
+// round the ring, so each step crosses two links: half the port and two
+// rounds' latency. Digit 1 (stride 1) is an open pair, its traffic one way
+// on one link: half the port, one round. The switch digit's is its port, so
+// its line names none. The median is over the three lone-step links.
+// RING: remark: machine
+// RING: mesh digit 0: link 0 level 0 shared [] lone step: bandwidth 25 B/ns round latency 2000 ns{{$}}
+// RING-NEXT: mesh digit 1: link 0 level 0 shared [] lone step: bandwidth 25 B/ns round latency 1000 ns{{$}}
+// RING-NEXT: mesh digit 2: link 1 level 1 shared []{{$}}
+// RING-NEXT: median link: bandwidth 25 B/ns round latency 1000 ns
+
+// machine_ring_enclosing_group: with collective_groups the runtime does not
+// run the stride-2 pair, so its all-gather is the whole ring's, keeping the
+// device's own pair: each port carries three shards where a switch's would
+// carry one, a third of the port, in two rounds. The stride-1 pair is run as
+// it is.
+// RING_GROUPS: remark: machine
+// RING_GROUPS: mesh digit 0: {{.*}} lone step: bandwidth 16.6667 B/ns round latency 2000 ns{{$}}
+// RING_GROUPS-NEXT: mesh digit 1: {{.*}} lone step: bandwidth 25 B/ns round latency 1000 ns{{$}}
 func.func @main(%a: tensor<2x16xf32>, %b: tensor<16x32xf32>) -> tensor<2x32xf32> {
   %0 = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] : (tensor<2x16xf32>, tensor<16x32xf32>) -> tensor<2x32xf32>
   return %0 : tensor<2x32xf32>

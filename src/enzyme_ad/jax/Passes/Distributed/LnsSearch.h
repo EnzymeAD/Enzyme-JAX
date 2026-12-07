@@ -185,8 +185,22 @@ enum class EarlyStopRule {
 // "stall" or "idle-moves".
 llvm::StringRef describeEarlyStopRule(EarlyStopRule rule);
 
-// The early stop's rules (earlyStopReached, idleMovesReached). The numeric
-// defaults other than minStall are untuned.
+// What ended the search's moves.
+enum class SearchEnd {
+  // Settings::rollouts was spent.
+  Rollouts,
+  // Settings::moves were made.
+  Moves,
+  // A rule of the early stop held under EarlyStopMode::On.
+  EarlyStop,
+};
+
+// "rollouts", "moves" or "early-stop".
+llvm::StringRef describeSearchEnd(SearchEnd end);
+
+// The early stop's rules (earlyStopReached, idleMovesReached) and the floor
+// on the stall (SearchCore::floorReleased). The numeric defaults other than
+// minStall and minSeconds are untuned.
 struct EarlyStop {
   EarlyStopMode mode = EarlyStopMode::On;
   // The least relative fall in time from the last significant best that
@@ -206,6 +220,12 @@ struct EarlyStop {
   // plan overflows and the episode under way lowered its overflow within the
   // last Settings::patience moves (SearchCore::stopsEarly).
   bool overflowHold = false;
+  // The floor: the stall may not end the search before it has run minSeconds
+  // of CPU (ConvergenceTrace::Effort::cpuSeconds), or, when minRollouts is
+  // set, spent that many rollouts instead. 0 seconds is no floor.
+  // Non-negative and finite.
+  double minSeconds = 30;
+  std::optional<unsigned> minRollouts;
 };
 
 // The search's budget and move parameters. The numeric defaults rollouts,
@@ -539,9 +559,21 @@ struct ConvergenceTrace {
     LastRollout lastRollout;
   };
 
+  // How the search's moves ended, and the effort then.
+  struct End {
+    SearchEnd reason = SearchEnd::Rollouts;
+    Effort effort;
+  };
+
   std::vector<BestChange> bests;
   std::vector<EpisodeBest> episodes;
   std::optional<StopPoint> stop;
+  // The effort when the early stop's floor was released
+  // (SearchCore::floorReleased); none under EarlyStopMode::Off or while it
+  // holds.
+  std::optional<Effort> floorRelease;
+  // Set once the moves end.
+  std::optional<End> end;
 };
 
 llvm::StringRef describeBestSource(ConvergenceTrace::Source source);
@@ -1361,8 +1393,19 @@ private:
   bool noteEpisodeOverflow(bool restarted);
   // Under EarlyStopMode::On or Check, evaluates the early stop's rules and,
   // the first time either holds, records the stop point in the trace. True
-  // when the search ends there, under On.
+  // when the search ends there, under On. The stall holds only once
+  // floorReleased has; idle moves, the backstop for an exhausted plan space,
+  // aren't held by the floor.
   bool stopsEarly();
+  // Whether the early stop's floor (EarlyStop::minSeconds or minRollouts) has
+  // been released, recording the effort in the trace the first time.
+  //
+  // A floor in CPU seconds makes the stop depend on the machine, the build
+  // and its load. Its clock is read only at the first loop head of each
+  // rollout count, so it is released at the first loop head with some rollout
+  // count R, which is where a floor of R rollouts is released too: a run
+  // replays exactly under minRollouts = R.
+  bool floorReleased();
 
   Settings settings;
   Evaluator &evaluator;
@@ -1405,6 +1448,8 @@ private:
   ConvergenceTrace trace;
   // The start plan is the first rollout, before any move or restart.
   ConvergenceTrace::LastRollout lastRollout;
+  // The rollout count at which floorReleased last read its clock.
+  std::optional<unsigned> floorAskedAt;
   std::optional<JudgedAnswer> judged;
 };
 
@@ -1482,6 +1527,8 @@ finishSearch(ModuleOp module, const LnsOptions &options, Evaluator &evaluator,
 //   evaluated for the first time);
 // - an `lns` object of the counters, the budget, CPU seconds per component
 //   and for the whole search, the whole search's wall-clock seconds, and:
+//   - how the search's moves ended (`end`: its `reason`, describeSearchEnd,
+//     and the effort then);
 //   - the part caches' operator lookups (`part_cache` and
 //     `median_part_cache`: `hits` and `misses`; `part_cache.hits` includes
 //     the heuristics' re-reads of record bindings and of the nothing-sharded
