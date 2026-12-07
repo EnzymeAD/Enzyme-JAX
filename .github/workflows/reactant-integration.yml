@@ -40,10 +40,9 @@ jobs:
           - linux-x86-a2-48-a100-4gpu
           - linux-x86-ct6e-180-4tpu
     name: '${{ matrix.os }} Integration'
-    uses: EnzymeAD/Reactant.jl/.github/workflows/CommonCI.yml@4d0d979fe0ce639b9dc17d5973fabd2975fa449f
+    uses: EnzymeAD/Reactant.jl/.github/workflows/CommonCI.yml@main
     secrets: inherit
     with:
-      ref: '4d0d979fe0ce639b9dc17d5973fabd2975fa449f'
       enzymejax_commit: ${{ inputs.enzymejax_commit || github.sha }}
       julia_version: '1.12.6'
       os: ${{ matrix.os }}
