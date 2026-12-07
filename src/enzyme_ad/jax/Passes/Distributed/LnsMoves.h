@@ -101,8 +101,9 @@ struct Draft {
   unsigned removed;
   llvm::SmallVector<WantedDigit> wanted = {};
   // Per group of `plan`, the mesh digit its parent bound it to, which the gain
-  // estimate assumes it keeps (GainEstimator::linkOf). A group at or beyond
-  // `hints.size()`, or with no hint, is priced on the median link.
+  // estimate assumes it keeps under hinted and median links
+  // (GainEstimator::linkOf). There a group at or beyond `hints.size()`, or
+  // with no hint, is priced on the median link.
   llvm::SmallVector<std::optional<unsigned>> hints = {};
   // The axes the destroy took a digit from, sorted and distinct, which the
   // pressure repair's first relief may not seat again.

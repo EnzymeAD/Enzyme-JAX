@@ -585,6 +585,7 @@ LogicalResult writeLnsMainInfo(
       {"repairs", repairUsesToJson(counters)},
       {"estimates",
        llvm::json::Object{
+           {"links", gainLinksName(settings.gainLinks)},
            {"gains", static_cast<int64_t>(counters.estimates.gains)},
            {"unpriceable",
             static_cast<int64_t>(counters.estimates.unpriceable)}}},
@@ -1952,8 +1953,20 @@ HeuristicsMemo::criticalSteps(const Scored &scored, Counters &counters) {
   return llvm::ArrayRef<bool>((*scores)->criticalSteps);
 }
 
+namespace {
+
+// GainLinks::Random's generator for search seed `seed`: seeded apart from the
+// search's own, so that its stream doesn't repeat another seed's.
+std::mt19937 linkDrawsOf(unsigned seed) {
+  std::seed_seq sequence{seed, 1u};
+  return std::mt19937(sequence);
+}
+
+} // namespace
+
 SearchCore::SearchCore(const Settings &settings, Evaluator &evaluator)
     : settings(settings), evaluator(evaluator), rng(settings.seed),
+      linkDraws(linkDrawsOf(settings.seed)),
       neighborhoods(
           kernelNeighborhoods(evaluator.getOrder(), evaluator.getStepAxes())),
       heuristicsMemo(evaluator) {
@@ -2345,6 +2358,9 @@ FailureOr<const FixRanking *> SearchCore::fixesOf(const Scored &scored) {
 EstimateSources SearchCore::estimateSources() {
   EstimateSources sources = evaluator.estimateSources();
   sources.counts = &counters.estimates;
+  sources.links = settings.gainLinks;
+  if (settings.gainLinks == GainLinks::Random)
+    sources.linkDraws = &linkDraws;
   return sources;
 }
 

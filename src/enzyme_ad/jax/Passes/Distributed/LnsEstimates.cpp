@@ -3,13 +3,60 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
+#include "llvm/Support/ErrorHandling.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <map>
+#include <tuple>
 
 namespace mlir::enzyme::distributed::lns {
+
+std::optional<GainLinks> parseGainLinks(llvm::StringRef text) {
+  if (text == "median")
+    return GainLinks::Median;
+  if (text == "hinted")
+    return GainLinks::Hinted;
+  if (text == "optimistic")
+    return GainLinks::Optimistic;
+  if (text == "random")
+    return GainLinks::Random;
+  return std::nullopt;
+}
+
+llvm::StringRef gainLinksName(GainLinks links) {
+  switch (links) {
+  case GainLinks::Median:
+    return "median";
+  case GainLinks::Hinted:
+    return "hinted";
+  case GainLinks::Optimistic:
+    return "optimistic";
+  case GainLinks::Random:
+    return "random";
+  }
+  llvm_unreachable("unknown gain links");
+}
+
+namespace {
+
+// The link of `machine`'s mesh digit with the highest bandwidth, ties going to
+// the lowest round latency; `otherwise` when it has no mesh digit.
+Link fastestLinkOf(const Machine &machine, Link otherwise) {
+  std::optional<Link> fastest;
+  for (unsigned meshDigit : llvm::seq<unsigned>(machine.digitLevel.size())) {
+    Link link = machine.link(meshDigit);
+    if (!fastest ||
+        std::make_tuple(-link.bandwidth, link.roundLatency) <
+            std::make_tuple(-fastest->bandwidth, fastest->roundLatency))
+      fastest = link;
+  }
+  return fastest.value_or(otherwise);
+}
+
+} // namespace
 
 //===----------------------------------------------------------------------===//
 // GainEstimator
@@ -48,20 +95,36 @@ GainEstimator::GainEstimator(const EstimateSources &sources, Draft draft,
       criticalSteps(criticalSteps.begin(), criticalSteps.end()),
       roundLatency(medianRoundLatency(sources.machine)),
       machineMedianLink(sources.machine.medianLink()),
+      fastestLink(fastestLinkOf(sources.machine, machineMedianLink)),
       kernelsBefore(sources.prepared.kernels.size()),
       edgesBefore(sources.prepared.edges.size()) {
   assert((criticalSteps.empty() ||
           criticalSteps.size() == sources.order.steps.size()) &&
          "a critical flag per step, or none");
+  assert((sources.links == GainLinks::Random) == bool(sources.linkDraws) &&
+         "random links draw from a generator, and only they do");
   before = std::make_unique<PlanRead>(this->sources, this->draft.plan);
 }
 
 GainEstimator::~GainEstimator() = default;
 
 Link GainEstimator::linkOf(unsigned group) const {
-  if (group < draft.hints.size() && draft.hints[group])
-    return sources.machine.link(*draft.hints[group]);
-  return machineMedianLink;
+  const Machine &machine = sources.machine;
+  switch (sources.links) {
+  case GainLinks::Median:
+  case GainLinks::Hinted:
+    if (group < draft.hints.size() && draft.hints[group])
+      return machine.link(*draft.hints[group]);
+    return machineMedianLink;
+  case GainLinks::Optimistic:
+    return fastestLink;
+  case GainLinks::Random:
+    // A share's group is bound to a mesh digit, so the machine has one.
+    assert(!machine.digitLevel.empty() && "a share needs a mesh digit");
+    return machine.link(
+        uniform(*sources.linkDraws, 0, machine.digitLevel.size() - 1));
+  }
+  llvm_unreachable("unknown gain links");
 }
 
 double GainEstimator::commSeconds(const CommEvent &comm,
@@ -108,9 +171,12 @@ GainEstimator::kernelEstimate(size_t index, PlanRead &read) {
       return failure();
     return Estimate{};
   }
-  if (!(*part)->cost.latency)
+  const KernelCost &cost = (*part)->cost;
+  if (!cost.latency)
     return Estimate{};
-  return Estimate{OpEstimate{*(*part)->cost.latency, 0}};
+  if (splitsPieces() && cost.pieces && cost.pieces->communicates())
+    return Estimate{piecesEstimate(*cost.pieces, read.firstFit)};
+  return Estimate{OpEstimate{*cost.latency, 0}};
 }
 
 FailureOr<GainEstimator::Estimate> GainEstimator::unitEstimate(size_t index,
@@ -138,12 +204,31 @@ FailureOr<GainEstimator::Estimate> GainEstimator::unitEstimate(size_t index,
   assert(cost.unit && "a priced unit has its plan's terms");
   OpEstimate estimate{0, 0};
   for (const CostCache::UnitEntry::Term &term : cost.unit->terms) {
-    if (!isRelayout(term.kind))
+    if (isRelayout(term.kind)) {
+      if (term.steps)
+        estimate.exposed += chainSeconds(*term.steps, read.firstFit);
+    } else if (splitsPieces() && term.pieces && term.pieces->communicates()) {
+      OpEstimate pieces = piecesEstimate(*term.pieces, read.firstFit);
+      estimate.kernel += pieces.kernel;
+      estimate.exposed += pieces.exposed;
+    } else {
       estimate.kernel += term.latency;
-    else if (term.steps)
-      estimate.exposed += chainSeconds(*term.steps, read.firstFit);
+    }
   }
   return Estimate{estimate};
+}
+
+OpEstimate
+GainEstimator::piecesEstimate(const CostCache::UnitEntry::Cut &cut,
+                              llvm::ArrayRef<unsigned> binding) const {
+  OpEstimate estimate{0, 0};
+  for (const CostCache::UnitEntry::Piece &piece : cut.pieces) {
+    if (piece.kind == CostCache::UnitEntry::Piece::Kind::Run)
+      estimate.kernel += piece.latency;
+    else if (piece.steps)
+      estimate.exposed += chainSeconds(*piece.steps, binding);
+  }
+  return estimate;
 }
 
 FailureOr<GainEstimator::Estimate> GainEstimator::edgeEstimate(size_t index,

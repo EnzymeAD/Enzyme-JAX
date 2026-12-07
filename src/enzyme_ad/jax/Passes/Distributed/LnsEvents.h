@@ -317,8 +317,9 @@ double roundsOnAxis(const Machine &machine, const CommEvent &comm,
 //    A piece waits on what it reads: the term's inputs for a term input, an
 //    earlier piece's events for its result, nothing for the partition id or
 //    a copied op. Alone, the term's events take its price up to each step's
-//    rounding. The search's estimates (OpEstimate) see the term
-//    as one term at the sum of its pieces' prices;
+//    rounding. The search's gain estimate (OpEstimate) splits the term the
+//    same way, its runs as kernel time and the rest as communication, under
+//    every gain-links mode but median;
 //  - an edge with a collective part: its plan's steps in chain order;
 //  - an edge without one, an identity: nothing; its readers read its input;
 //  - `end`: a kernel event of no time and no bytes reading main's results.

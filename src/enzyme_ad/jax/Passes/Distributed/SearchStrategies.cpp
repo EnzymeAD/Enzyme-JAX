@@ -388,6 +388,10 @@ struct DistributedSearchStrategiesPass
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown rollout-order '"
              << rolloutOrder << "' (known: list, greedy, greedy-walk)";
+    if (!lns::parseGainLinks(gainLinks))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown gain-links '"
+             << gainLinks << "' (known: median, hinted, optimistic, random)";
     if (!lns::parseMemoryScreen(memoryScreen))
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown memory-screen '"
@@ -611,6 +615,7 @@ struct DistributedSearchStrategiesPass
       options.memory.capacity = memoryCapacity;
     options.memory.check = memoryCheck;
     options.settings.memoryScreen = *lns::parseMemoryScreen(memoryScreen);
+    options.settings.gainLinks = *lns::parseGainLinks(gainLinks);
     options.rolloutOrder = *lns::parseRolloutOrder(rolloutOrder);
     options.scheduleWinner = scheduleWinner;
     options.settings.memoryEntry = *lns::parseMemoryEntry(memoryEntry);

@@ -380,11 +380,7 @@ private:
   // price.
   static bool
   hasPieceEvents(const std::shared_ptr<const CostCache::UnitEntry::Cut> &cut) {
-    return cut && llvm::any_of(cut->pieces,
-                               [](const CostCache::UnitEntry::Piece &piece) {
-                                 return piece.kind !=
-                                        CostCache::UnitEntry::Piece::Kind::Run;
-                               });
+    return cut && cut->communicates();
   }
 
   // The events in `outputs` in order, without repeats.
@@ -412,9 +408,7 @@ private:
   //   after a kernel event of no time joining what it reads when that is
   //   several events, since a communication event has one supplier.
   // - Price. Alone the events take the term's price, the sum of its pieces',
-  //   up to each step's rounding of its transfer time. Only the rollout sees
-  //   the pieces: the search's estimates and charges see one term at that
-  //   sum.
+  //   up to each step's rounding of its transfer time.
   //
   // A unit term's pieces name its kernel's operands as their term inputs. A
   // sparse plan's term records one read per input, and a term kernel's

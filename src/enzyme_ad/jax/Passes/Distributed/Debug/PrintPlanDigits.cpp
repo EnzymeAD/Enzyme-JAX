@@ -33,6 +33,7 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <random>
 #include <set>
 #include <variant>
 
@@ -70,6 +71,11 @@ struct PrintPlanDigitsPass
     if (!source) {
       moduleOp.emitError() << "unknown unit-plans '" << unitPlans
                            << "' (known: fixed, sparse)";
+      return signalPassFailure();
+    }
+    if (!lns::parseGainLinks(gainLinks)) {
+      moduleOp.emitError() << "unknown gain-links '" << gainLinks
+                           << "' (known: median, hinted, optimistic, random)";
       return signalPassFailure();
     }
     if (!chunkPrices.empty() && !events) {
@@ -1407,19 +1413,24 @@ struct PrintPlanDigitsPass
 
   // What `gains` and `repair` read: the draft of the bound plan less
   // `remove`, the parent's critical steps and net scores, and a median part
-  // cache of their own, as `assignment` builds one. Its members refer to one
-  // another, so it stays where it is built.
+  // cache of their own, as `assignment` builds one, estimating under `links`.
+  // Its members refer to one another, so it stays where it is built.
   struct EstimateSetup {
     EstimateSetup(ModuleOp moduleOp, const lns::DigitProgram &program,
                   const lns::ProgramOrder &order, const lns::Machine &built,
-                  PreparedProgram prepared, lns::Draft draft, UnitPlans units)
+                  PreparedProgram prepared, lns::Draft draft, UnitPlans units,
+                  lns::GainLinks links)
         : draft(std::move(draft)),
           median(lns::preparedAtMedianLink(std::move(prepared))),
           query(median.setup, median.meshParams, "", units),
           axes(lns::OpAxes::build(median, order, program)),
           cache(median, query, program, axes, lns::PartCacheMode::On),
           factors(moduleOp, program),
-          sources{program, order, built, axes, median, cache, factors} {}
+          sources{program, order, built, axes, median, cache, factors} {
+      sources.links = links;
+      if (links == lns::GainLinks::Random)
+        sources.linkDraws = &linkDraws;
+    }
 
     lns::Draft draft;
     // An infeasible parent has neither: every step counts as critical.
@@ -1430,6 +1441,8 @@ struct PrintPlanDigitsPass
     lns::OpAxes axes;
     lns::PartCache cache;
     lns::LeafFactors factors;
+    // GainLinks::Random's draws, from a fixed seed so that a print repeats.
+    std::mt19937 linkDraws;
     lns::EstimateSources sources;
   };
 
@@ -1449,7 +1462,8 @@ struct PrintPlanDigitsPass
       return failure();
     auto setup = std::make_unique<EstimateSetup>(
         moduleOp, program, order, built, std::move(*prepared),
-        lns::takeOut(given, givenBinding, *removed), unitPlanSource());
+        lns::takeOut(given, givenBinding, *removed), unitPlanSource(),
+        *lns::parseGainLinks(gainLinks));
     if (!record.infeasible) {
       FailureOr<std::vector<double>> unsharded =
           unshardedSeconds(program, order, built);
@@ -1923,9 +1937,9 @@ struct PrintPlanDigitsPass
         FailureOr<PreparedProgram> prepared = PreparedProgram::build(moduleOp);
         if (failed(prepared))
           return failure();
-        setup = std::make_unique<EstimateSetup>(moduleOp, program, order, built,
-                                                std::move(*prepared), draft,
-                                                unitPlanSource());
+        setup = std::make_unique<EstimateSetup>(
+            moduleOp, program, order, built, std::move(*prepared), draft,
+            unitPlanSource(), *lns::parseGainLinks(gainLinks));
       }
       FailureOr<SmallVector<double>> gains =
           lns::placementGains(setup->sources, draft, tied);

@@ -246,6 +246,9 @@ struct Settings {
   double biasedPickPower = 3.0;
   // The greedy repair's chance of taking the second-best addition. Untuned.
   double skipBest = 0.05;
+  // How the repairs' and the opportunity destroy's gain estimates time
+  // communication.
+  GainLinks gainLinks = GainLinks::Hinted;
   // Ignored without a memory capacity, as are the two below.
   MemoryScreen memoryScreen = MemoryScreen::Dominance;
   MemoryEntry memoryEntry = MemoryEntry::Fit;
@@ -1364,6 +1367,9 @@ private:
   Settings settings;
   Evaluator &evaluator;
   std::mt19937 rng;
+  // GainLinks::Random's draws, apart from `rng` so that they don't shift the
+  // search's other draws.
+  std::mt19937 linkDraws;
   // kernelNeighborhoods of the evaluator's order.
   std::vector<llvm::SmallVector<unsigned>> neighborhoods;
   HeuristicsMemo heuristicsMemo;
