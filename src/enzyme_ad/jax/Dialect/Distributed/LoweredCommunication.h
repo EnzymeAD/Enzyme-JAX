@@ -54,6 +54,17 @@ int64_t digitValue(int64_t coordinate, const MeshDigit &digit);
 SmallVector<int64_t> decodeAxes(int64_t device,
                                 ArrayRef<PhysicalCommAxisType> axes);
 
+// The source-target pairs of a shift by `offset` over `group` (major first)
+// on the mesh with axes `axes`, one per device whose shift carries out of the
+// group's `carried` minor digits (every device when `carried` is 0). These are
+// the pairs buildShiftPermute emits.
+SmallVector<int64_t> buildShiftPairs(ArrayRef<MeshDigit> group, int64_t offset,
+                                     size_t carried,
+                                     ArrayRef<PhysicalCommAxisType> axes);
+
+// `pairs` (source, target, ...) as a collective_permute's source_target_pairs.
+DenseIntElementsAttr makePairs(MLIRContext *context, ArrayRef<int64_t> pairs);
+
 // What a communication op costs, as one line: its op name, operand and result
 // types, and summary. Device ids and the channel are left out, so a priced
 // op (without ids) and its lowering (with them) describe alike.

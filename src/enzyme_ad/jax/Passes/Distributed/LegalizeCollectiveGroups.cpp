@@ -28,6 +28,11 @@
 // digits. The swapFootprint of a cycle the rule rejects is the exchanges the
 // decomposer realizes it as: all-to-alls over one digit each, through a
 // scratch split of the payload.
+//
+// A collective_permute that shifts every device by one along a sequence of
+// digits, as a halo exchange does, sends its carries across several rings at
+// once. It is sent over runs of those digits in turn, minor first, each run's
+// shift a permute the rule runs, so a carry takes one link per run.
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/CollectiveCost.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/GrammarKinds/GatherScatter.h"
@@ -439,11 +444,151 @@ bool runsPermute(ArrayRef<int64_t> pairs, ArrayRef<PhysicalCommAxisType> axes,
   return sources == targets;
 }
 
-// A rejected permute's steps, one per digit cycle, each with the sources
-// buildPermuteStep reads, or why it can't be rewritten.
+// A permute that moves every device by `offset` (1 or -1) along `digits`,
+// major first: the device at position p of the digits' mixed-radix number
+// sends to the one at p + offset, wrapping around, its other digits
+// unchanged. A halo exchange over the digits holding a dimension is one
+// (buildShiftPermute).
+struct DigitShift {
+  SmallVector<MeshDigit> digits;
+  int64_t offset;
+};
+
+// The shift that the permute sending device d to targetOf[d] is, or none.
+// Device 0's orbit, followed forwards for offset 1 and backwards for -1, lists
+// the devices at positions 0, 1, ... as a group lists the product of its
+// digits, so listingOrder reads the digits off it. The shift is then checked
+// on every device.
+std::optional<DigitShift> digitShift(ArrayRef<int64_t> targetOf,
+                                     ArrayRef<PhysicalCommAxisType> axes) {
+  SmallVector<int64_t> sourceOf(targetOf.size());
+  for (auto [device, target] : llvm::enumerate(targetOf))
+    sourceOf[target] = device;
+  for (int64_t offset : {1, -1}) {
+    ArrayRef<int64_t> next = offset > 0 ? targetOf : ArrayRef(sourceOf);
+    SmallVector<int64_t> orbit{0};
+    while (next[orbit.back()] != 0)
+      orbit.push_back(next[orbit.back()]);
+    // Both directions' orbits hold the same devices, so a failure here holds
+    // for both.
+    if (orbit.size() < 2)
+      return std::nullopt;
+    DecodedGroup group = decodeGroup(orbit, axes);
+    if (!group.regular)
+      return std::nullopt;
+    std::optional<SmallVector<MeshDigit>> digits = listingOrder(group, axes);
+    if (!digits)
+      continue;
+    SmallVector<int64_t> pairs = buildShiftPairs(*digits, offset, 0, axes);
+    bool matches = true;
+    for (size_t index = 0; index < pairs.size(); index += 2)
+      matches &= targetOf[pairs[index]] == pairs[index + 1];
+    if (matches)
+      return DigitShift{std::move(*digits), offset};
+  }
+  return std::nullopt;
+}
+
+// The runs of `shift`'s digits it is sent over in turn, minor run first, each
+// given by the index of its major digit, or none when the rule rejects the
+// shift over some single digit. A carry out of several digits on different
+// rings crosses no single link, so the shift moves one run at a time; each run
+// is the longest, grown majorwards, whose own shift the rule runs as one
+// permute (a carry from a digit within a chip into a ring digit is one link).
+std::optional<SmallVector<size_t>>
+shiftRuns(const DigitShift &shift, ArrayRef<PhysicalCommAxisType> axes,
+          const MeshCostParams &params, std::string &reason) {
+  ArrayRef<MeshDigit> digits = shift.digits;
+  auto runs = [&](size_t begin, size_t end) {
+    return runsPermute(buildShiftPairs(digits.slice(begin, end - begin),
+                                       shift.offset, 0, axes),
+                       axes, params);
+  };
+  SmallVector<size_t> starts;
+  for (size_t end = digits.size(); end > 0; end = starts.back()) {
+    size_t begin = end - 1;
+    if (!runs(begin, end)) {
+      const MeshDigit &digit = digits[begin];
+      reason = "its shift over the digit (axis " + std::to_string(digit.axis) +
+               ", stride " + std::to_string(digit.stride) + ", extent " +
+               std::to_string(digit.extent) + ") is no single link";
+      return std::nullopt;
+    }
+    while (begin > 0 && runs(begin - 1, end))
+      --begin;
+    starts.push_back(begin);
+  }
+  return starts;
+}
+
+// `operand` shifted by `shift`, sent over the runs starting at `runStarts`,
+// minor run first (shiftRuns):
+//   - the minor run's shift moves every device's value;
+//   - each later run's shift moves on only what carried out of the runs
+//     before it. That arrived at the devices whose digits there are at their
+//     entry value (0 shifting up, the last value shifting down), and only
+//     those devices send;
+//   - a device keeps the value of the last run that reached it.
+Value buildShift(OpBuilder &builder, Location loc, Value operand,
+                 const DigitShift &shift, ArrayRef<size_t> runStarts,
+                 ArrayRef<PhysicalCommAxisType> axes) {
+  ArrayRef<MeshDigit> digits = shift.digits;
+  auto entryValue = [&](const MeshDigit &digit) {
+    return shift.offset > 0 ? 0 : digit.extent - 1;
+  };
+  assert(runStarts.size() > 1 && "a shift the rule runs whole is left as is");
+  // Only the digits of runs some later run carries out of need decoding.
+  size_t firstCarried = runStarts[runStarts.size() - 2];
+  SmallVector<Value> coordinates = decodeDeviceCoordinates(
+      builder, loc, digits.drop_front(firstCarried), axes);
+  auto scalarType = RankedTensorType::get({}, builder.getI64Type());
+  // `entered` holds on the devices where every digit of the runs sent so far
+  // is at its entry value.
+  Value moved = operand, result, entered;
+  size_t end = digits.size();
+  for (size_t begin : runStarts) {
+    SmallVector<int64_t> runPairs = buildShiftPairs(
+        digits.slice(begin, end - begin), shift.offset, 0, axes);
+    SmallVector<int64_t> pairs;
+    for (size_t index = 0; index < runPairs.size(); index += 2) {
+      SmallVector<int64_t> source = decodeAxes(runPairs[index], axes);
+      if (llvm::all_of(digits.drop_front(end), [&](const MeshDigit &digit) {
+            return digitValue(source[digit.axis], digit) == entryValue(digit);
+          }))
+        pairs.append({runPairs[index], runPairs[index + 1]});
+    }
+    moved = builder.create<stablehlo::CollectivePermuteOp>(
+        loc, moved.getType(), moved, makePairs(builder.getContext(), pairs),
+        createUniqueStablehloChannelHandle(builder.getContext()));
+    result = result ? Value(builder.create<stablehlo::SelectOp>(loc, entered,
+                                                                moved, result))
+                    : moved;
+    // The last run's digits need no predicate: no run follows it.
+    for (size_t index = begin; begin > 0 && index < end; ++index) {
+      Value entry = builder.create<stablehlo::ConstantOp>(
+          loc,
+          DenseIntElementsAttr::get(scalarType, entryValue(digits[index])));
+      Value atEntry = builder.create<stablehlo::CompareOp>(
+          loc, coordinates[index - firstCarried], entry,
+          stablehlo::ComparisonDirection::EQ);
+      entered =
+          entered
+              ? Value(builder.create<stablehlo::AndOp>(loc, entered, atEntry))
+              : atEntry;
+    }
+    end = begin;
+  }
+  return result;
+}
+
+// A rejected permute's plan, or why it can't be rewritten: for a permute of
+// digits, its steps, one per digit cycle, each with the sources
+// buildPermuteStep reads; for a shift, its runs (shiftRuns).
 struct PermuteChain {
   std::vector<PrimitiveStep> steps;
   std::vector<std::vector<size_t>> sources;
+  std::optional<DigitShift> shift;
+  SmallVector<size_t> shiftRuns;
   std::string reason;
 };
 
@@ -473,7 +618,14 @@ PermuteChain planPermute(ArrayRef<int64_t> pairs, int64_t payload,
   }
   std::optional<SmallVector<DigitCycle>> cycles = digitCycles(targetOf, axes);
   if (!cycles) {
-    chain.reason = "its pairs permute no mesh digits";
+    chain.shift = digitShift(targetOf, axes);
+    if (!chain.shift) {
+      chain.reason = "its pairs neither permute nor shift mesh digits";
+      return chain;
+    }
+    if (std::optional<SmallVector<size_t>> runs =
+            shiftRuns(*chain.shift, axes, params, chain.reason))
+      chain.shiftRuns = std::move(*runs);
     return chain;
   }
   for (const DigitCycle &cycle : *cycles) {
@@ -612,11 +764,14 @@ struct LegalizeCollectiveGroupsPass
           continue;
         PermuteChain chain =
             planPermute(pairs, decoded->bytes, axes, deviceCount, params);
-        if (chain.steps.empty()) {
+        if (!chain.reason.empty()) {
           leave(permute, decoded->kind, "pairs", chain.reason);
           continue;
         }
         replace(permute, [&](Value operand, Type) {
+          if (chain.shift)
+            return buildShift(builder, permute.getLoc(), operand, *chain.shift,
+                              chain.shiftRuns, axes);
           Value current = operand;
           for (auto [step, sources] :
                llvm::zip_equal(chain.steps, chain.sources))

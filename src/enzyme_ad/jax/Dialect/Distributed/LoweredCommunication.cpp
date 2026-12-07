@@ -89,9 +89,14 @@ int64_t encodeAxes(ArrayRef<int64_t> coordinates,
   return device;
 }
 
-// The source-target pairs of a shift by `offset` over `group` (major first)
-// on the mesh with axes `axes`, one per device whose shift carries out of the
-// group's `carried` minor digits (every device when `carried` is 0).
+} // namespace
+
+DenseIntElementsAttr makePairs(MLIRContext *context, ArrayRef<int64_t> pairs) {
+  auto type = RankedTensorType::get({(int64_t)pairs.size() / 2, 2},
+                                    IntegerType::get(context, 64));
+  return DenseIntElementsAttr::get(type, pairs);
+}
+
 SmallVector<int64_t> buildShiftPairs(ArrayRef<MeshDigit> group, int64_t offset,
                                      size_t carried,
                                      ArrayRef<PhysicalCommAxisType> axes) {
@@ -124,14 +129,6 @@ SmallVector<int64_t> buildShiftPairs(ArrayRef<MeshDigit> group, int64_t offset,
   }
   return pairs;
 }
-
-DenseIntElementsAttr makePairs(MLIRContext *context, ArrayRef<int64_t> pairs) {
-  auto type = RankedTensorType::get({(int64_t)pairs.size() / 2, 2},
-                                    IntegerType::get(context, 64));
-  return DenseIntElementsAttr::get(type, pairs);
-}
-
-} // namespace
 
 int64_t digitValue(int64_t coordinate, const MeshDigit &digit) {
   return (coordinate / digit.stride) % digit.extent;

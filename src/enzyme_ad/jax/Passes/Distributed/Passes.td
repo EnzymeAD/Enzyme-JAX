@@ -3551,10 +3551,17 @@ def LegalizeCollectiveGroupsPass
     rewritten into one step per cycle of digits, parallel cycles of prime
     digits merged: a cycle the rule runs stays a collective_permute, and any
     other becomes the exchanges swapFootprint realizes it as, all_to_alls
-    over one digit each through a scratch split of the payload. A rejected
+    over one digit each through a scratch split of the payload. One whose
+    pairs shift every device by one along a sequence of digits, wrapping
+    around (a halo exchange over the digits holding a dimension), is
+    rewritten into one permute per run of those digits, minor run first, each
+    run the longest whose own shift the rule runs: after the first, each
+    moves on only what carried out of the runs before it, and a select on the
+    device's digits keeps the last run's value that reached it. A rejected
     permute whose pairs don't close into cycles, as a pipeline's sends
-    between stages don't, miss a device or permute no digits, or whose
-    exchange lies on no ring the rule runs, is left unchanged with a warning.
+    between stages don't, miss a device, neither permute nor shift digits,
+    whose exchange lies on no ring the rule runs, or whose shift over a single
+    digit is no single link, is left unchanged with a warning.
   }];
 }
 
