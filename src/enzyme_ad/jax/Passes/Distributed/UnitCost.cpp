@@ -730,16 +730,6 @@ KernelCostQuery::annotatedLatency(ModuleOp simplifiedKernelModule,
 
 namespace {
 
-// The grammar kind `op` is a term of, or for a program op a recognizer
-// describes, its op name.
-std::string getKindName(Operation *op) {
-  if (auto term = dyn_cast<GrammarTermOp>(op))
-    return term.getKind().str();
-  if (auto term = dyn_cast<TermOp>(op))
-    return term.getKind().str();
-  return op->getName().getStringRef().str();
-}
-
 // The per-device bytes of `kernel`'s @kernel arguments and results, a run's
 // local tensors, the partition id among them.
 double runTouchedBytes(ModuleOp kernel) {
@@ -984,9 +974,9 @@ KernelCostQuery::priceTermKernel(DistributedKernelOp kernel,
                                  PhysicalMeshOp mesh) {
   if (!isTermKernel(kernel))
     return std::nullopt;
-  auto term = *kernel.getBody().front().getOps<TermOp>().begin();
+  Operation *term = getKernelTerm(kernel);
   // A kind without a base case is `lower`'s to reject.
-  const GrammarKindEntry *entry = getRegisteredBaseCase(term);
+  const GrammarKindEntry *entry = getKernelTermEntry(term);
   if (!entry)
     return std::nullopt;
   ErrorCollector errors(kernel.getContext(),

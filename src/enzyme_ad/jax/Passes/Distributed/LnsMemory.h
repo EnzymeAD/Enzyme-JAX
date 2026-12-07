@@ -35,12 +35,26 @@
 //   A value main returns is read by `end`. A stablehlo.optimization_barrier's
 //   result is no new tensor: it is the value the barrier passes through, held
 //   until the last use of either.
+// - Returned values: XLA gives each value main returns a buffer for the whole
+//   program, so the tensor main returns, and the copy of an edge it passes
+//   through on its way to `end`, are held from the first point. A value
+//   returned in a donated argument's buffer (kAliasingOutputAttrName) instead
+//   takes that buffer, which the argument holds throughout:
+//   - the kernel result, or edge output, it is made in is the argument's
+//     tensor and holds no bytes of its own, when it is laid out as the
+//     argument (ConvertMainToDistributedFunction reshards a donated result to
+//     its argument's layout), every other step of main reading the argument
+//     can run before it, and it is not a collective reading the argument;
+//   - laid out otherwise, as a frozen contract may make it, it is held as a
+//     value returned without donation, since XLA aliases only equal tiles;
+//   - otherwise XLA copies it into the argument's buffer at the end, and it is
+//     held from its own point as any tensor.
 // - In-place updates: a kernel result that a stablehlo.dynamic_update_slice
 //   writes over one of the kernel's operands is no new tensor either, like a
 //   barrier's, when the update can run in place: updatesInPlace's condition
 //   (ComputeCost.h) carried across steps, so every other step reading the
-//   operand's buffer can run before the kernel, and a main argument, not
-//   donated, is copied by its first update. This follows OptimisticEstimate's
+//   operand's buffer can run before the kernel, and a main argument, donated
+//   or not, is copied by its first update. This follows OptimisticEstimate's
 //   in-place rule, which takes a kernel's operand as donated; ComputeCost's
 //   per-op price still charges such an update a copy.
 // - Fused views (FusionViews.h): a kernel result that is a fused view of one
@@ -86,6 +100,12 @@
 //   memory-check accepts these over-counts and reports any other difference.
 // - Kernel buffers leave out values made inside a body op's own regions (a
 //   loop's body), an under-count where such a region makes large values.
+// - Steps in a callee reading a donated argument are not seen when judging
+//   whether its result can take its buffer, and a kernel reading the argument
+//   is taken to write its result over it, as an elementwise update does.
+// - A value returned through an edge that moves data is held from the first
+//   point both as the edge's copy and as the tensor before it, the tensor
+//   until the edge runs, though XLA reserves only the copy.
 // - A kernel result that is a one-input fused view of an elementwise op of
 //   several inputs is a tensor of its own, even where that op holds a buffer
 //   the result could pass on: an over-count of the view's bytes.
@@ -152,6 +172,11 @@ public:
     // The indices in the account's copies of the edges reading the output,
     // directly or through kernel results passing it on, rising.
     llvm::SmallVector<unsigned> edgeReaders;
+    // Whether main returns the output: in a buffer XLA reserves for the whole
+    // program, held from the first point, or in a donated argument's buffer,
+    // which holds no bytes of its own (the Model's Returned values).
+    enum class Returned { No, Reserved, Donated };
+    Returned returned = Returned::No;
   };
 
   // Where a kernel step's operand is held: a tensor or a copy, by index.

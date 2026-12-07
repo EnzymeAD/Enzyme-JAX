@@ -49,12 +49,15 @@ module {
 // as axis 0 and broadcast along axis 2 (size 2) before a reduction over axis 0.
 // Axes 0 and 2 conflict. The broadcast, doubled twice, is b (2048 bytes, axes
 // 0 and 2; the broadcast and the first doubling are fused views), read by the
-// reduction in its own kernel, so it is that kernel's buffer. Under the given
-// [2:{2}], which halves b and the 8-byte result, the points hold 1028, 2056
-// and 1028 bytes, against a capacity of 1600 (violation 456). As in
-// relieve_pair, either of axes 0 and 1 alone holds a copy across the edge and
-// raises the violation; the pair, seated in the one group in place of axis 2,
-// moves nothing, halves w and b, and fits (516, 1548 and 528).
+// reduction in its own kernel, so it is that kernel's buffer. Main returns
+// the 8-byte result, so it is held at every point. Under the given [2:{2}],
+// which halves b and the result, the points hold 1032, 2056 and 1028 bytes,
+// against a capacity of 1600 (violation 456). As in relieve_pair, either of
+// axes 0 and 1 alone holds a copy across the edge and raises the violation;
+// the pair, seated in the one group in place of axis 2, moves nothing across
+// that edge, halves w and b, and fits (532, 1556 and 528, with the result's
+// partial sums and their 8-byte all-reduce copy, which main returns, at every
+// point).
 // EVICT_PAIR: :[[@LINE+3]]:1: remark: relief of [2:{2}] to 1600
 // EVICT_PAIR-NEXT: place 0:2,1:2 in 0 evicting [2] relief 456
 // EVICT_PAIR-NEXT: fits [2:{0,1}]
@@ -77,13 +80,13 @@ module {
 // becomes axis 2) and summed to a 4-element s (axis 1), which is broadcast
 // and doubled twice into a 16 KiB tensor b (axes 1 and 3), whose square e is
 // moved (axis 3 becomes axis 4) before a sum. b is read only in its own
-// kernel, so it is that kernel's buffer, and that point holds 32792 bytes
+// kernel, so it is that kernel's buffer, and that point holds 32796 bytes
 // against a capacity of 20000. The given [2:{0}] shards only the first
 // tensor, held where nothing overflows. A digit of axis 1 halves b and e whether it joins group 0,
 // evicting axis 0, or a new group, so the two relieve exactly the same. The
 // one that evicts nothing is taken, though group 0 comes first.
 // FEWEST: :[[@LINE+3]]:1: remark: relief of [2:{0}] to 20000
-// FEWEST-NEXT: place 1:2 in new relief 12792
+// FEWEST-NEXT: place 1:2 in new relief 12796
 // FEWEST-NEXT: fits [2:{0} 2:{1}]
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>

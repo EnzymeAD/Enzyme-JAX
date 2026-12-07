@@ -1,5 +1,5 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=none memory=true memory-check=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=NONE
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_memory_capacity = 1200}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1 memory=true memory-check=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BREAK
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {device_memory_capacity = 1400}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1 memory=true memory-check=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=BREAK
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>]"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1,2 memory=true memory-check=true memory-capacity=700" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=SAME_GROUP
 
 // What one device holds at each point of a chain under a plan, and its
@@ -17,11 +17,11 @@
 // end.
 
 // memory_unsharded: every tile is whole. a and w are held at every point, and
-// z from k2 to end, which returns it. Nothing sharded makes the edge an
-// identity, so there is no copy: 512 * 2 at k1, 512 * 3 at k2 and at end. No
-// capacity, no overflow line.
+// so is z, which main returns, in a buffer XLA reserves for the whole program.
+// Nothing sharded makes the edge an identity, so there is no copy: 512 * 3 at
+// every point. No capacity, no overflow line.
 // NONE: remark: memory: capacity none
-// NONE-NEXT: point 0 step 0: held 1024 copies []{{$}}
+// NONE-NEXT: point 0 step 0: held 1536 copies []{{$}}
 // NONE-NEXT: point 1 step 2: held 1536 copies []{{$}}
 // NONE-NEXT: point 2 end: held 1536 copies []{{$}}
 // NONE-NOT: overflow
@@ -30,27 +30,26 @@
 // memory_break_copy: axis 1 sharded alone halves a. The edge's input reads
 // axis 1 in group 0 and its output reads axis 2 in none, so the edge moves
 // data and k2 holds a copy of its output, whole: 512 bytes.
-//  - k1: a 256 + w 512 = 768;
+//  - k1: a 256 + w 512 + z 512 = 1280;
 //  - k2: a 256 + w 512 + copy 512 + z 512 = 1792;
 //  - end: a 256 + w 512 + z 512 = 1280.
-// The mesh's capacity of 1200 lies between k1 and the others: the overflow is
-// 1792 - 1200 = 592, the violation 592 + 80 = 672.
-// BREAK: remark: memory: capacity 1200
-// BREAK-NEXT: point 0 step 0: held 768 copies []{{$}}
+// The mesh's capacity of 1400 lies between k2 and the others: the overflow
+// and the violation are both 1792 - 1400 = 392.
+// BREAK: remark: memory: capacity 1400
+// BREAK-NEXT: point 0 step 0: held 1280 copies []{{$}}
 // BREAK-NEXT: point 1 step 2: held 1792 copies [1:512]{{$}}
 // BREAK-NEXT: point 2 end: held 1280 copies []{{$}}
-// BREAK-NEXT: overflow 592 violation 672
+// BREAK-NEXT: overflow 392 violation 392
 // BREAK: remark: memory matches the parts
 
 // memory_same_group: axes 1 and 2 in one group read the same mesh digit, so
 // the edge is an identity and holds no copy, and every tensor is halved:
-// 256 * 2 at k1, 256 * 3 at k2 and at end. Both pass the capacity of 700, by
-// 68 bytes.
+// 256 * 3 at every point. Each exceeds the capacity of 700 by 68.
 // SAME_GROUP: remark: memory: capacity 700
-// SAME_GROUP-NEXT: point 0 step 0: held 512 copies []{{$}}
+// SAME_GROUP-NEXT: point 0 step 0: held 768 copies []{{$}}
 // SAME_GROUP-NEXT: point 1 step 2: held 768 copies []{{$}}
 // SAME_GROUP-NEXT: point 2 end: held 768 copies []{{$}}
-// SAME_GROUP-NEXT: overflow 68 violation 136
+// SAME_GROUP-NEXT: overflow 68 violation 204
 // SAME_GROUP: remark: memory matches the parts
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>

@@ -7,12 +7,12 @@
 // d keeps its buffer, as s is read no later than d's op, and never leaves the
 // kernel: buffers 2048.
 // Nothing is sharded. The reduction's init constant is its own kernel's 4-byte
-// result.
-//  - the constant's kernel: a 512 + init 4 = 516;
+// result. r, which main returns, is held at every point.
+//  - the constant's kernel: a 512 + init 4 + r 512 = 1028;
 //  - the kernel: a 512 + init 4 + r 512 + buffers 2048 = 3076;
 //  - end: a 512 + r 512 = 1024.
 // CHECK: remark: memory: capacity none
-// CHECK-NEXT: point 0 step 0: held 516 copies []{{$}}
+// CHECK-NEXT: point 0 step 0: held 1028 copies []{{$}}
 // CHECK-NEXT: point 1 step 1: held 3076 buffers 2048 copies []{{$}}
 // CHECK-NEXT: point 2 end: held 1024 copies []{{$}}
 // CHECK: remark: memory matches the parts

@@ -33,10 +33,11 @@ module {
 // axis 0 and reduced to a scalar. Sharding axis 1 alone halves w but makes the
 // edge move data, holding a whole copy where it is read; sharding axis 0 alone
 // holds a copy of half size as well. Either single placement raises the
-// violation (1028 + 1032 + 1028 bytes held, violation 88). The pair in one
-// group makes the edge move nothing, halves w and fits.
+// violation (1032 + 1032 + 1028 bytes held, the returned scalar at every
+// point: violation 92). The pair in one group makes the edge move nothing,
+// halves w and fits.
 // CHECK-LABEL: remark: relief of [] to 1000
-// CHECK-NEXT: place 0:2,1:2 in new relief 88
+// CHECK-NEXT: place 0:2,1:2 in new relief 92
 // CHECK-NEXT: fits [2:{0,1}]
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>
@@ -50,25 +51,27 @@ module {
 
 // -----
 
-// relieve_tie: b (6291464 bytes, axis 0) is summed into s, and a (4194304
-// bytes, axis 1) doubled into n, which main returns. Every point overflows.
+// relieve_tie: b (8388624 bytes, axis 0) is summed into s, and a (4194304
+// bytes, axis 1) negated into n. Main returns s and n, so both are held at
+// every point. Every point overflows.
 //  - A digit of b halves b at all four points, less the 4 bytes of partial
-//    sums its all-reduce holds at `end`: relief 4 * 3145732 - 4 = 12582924.
-//  - A digit of a halves a at all four points and n at its two: relief
-//    4 * 2097152 + 2 * 2097152 = 12582912.
+//    sums its all-reduce holds: main returns s through it, so the copy is
+//    held at every point: relief 4 * 4194312 - 4 * 4 = 16777232.
+//  - A digit of a halves a and n at all four points: relief
+//    4 * 2097152 + 4 * 2097152 = 16777216.
 // The two lie within the 1e-6 share, a tie. The estimated gain breaks it: a's
 // digit adds no communication, b's adds the all-reduce, so axis 1 is taken
 // although axis 0 relieves more and comes first in the fallback order.
 // CHECK-LABEL: remark: relief of [] to 1000
-// CHECK-NEXT: place 1:2 in new relief 12582912
-// CHECK-NEXT: place 0:2 in 0 relief 12582924
+// CHECK-NEXT: place 1:2 in new relief 16777216
+// CHECK-NEXT: place 0:2 in 0 relief 16777232
 // CHECK: unfit
 module {
   sdy.mesh @mesh = <["x"=2]>
-  func.func @main(%b: tensor<1572866xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}, %a: tensor<1048576xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<f32>, tensor<1048576xf32>) {
+  func.func @main(%b: tensor<2097156xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}, %a: tensor<1048576xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<f32>, tensor<1048576xf32>) {
     %zero = stablehlo.constant dense<0.0> : tensor<f32>
-    %s = stablehlo.reduce(%b init: %zero) applies stablehlo.add across dimensions = [0] : (tensor<1572866xf32>, tensor<f32>) -> tensor<f32>
-    %n = stablehlo.add %a, %a : tensor<1048576xf32>
+    %s = stablehlo.reduce(%b init: %zero) applies stablehlo.add across dimensions = [0] : (tensor<2097156xf32>, tensor<f32>) -> tensor<f32>
+    %n = stablehlo.negate %a : tensor<1048576xf32>
     return %s, %n : tensor<f32>, tensor<1048576xf32>
   }
 }
@@ -97,20 +100,25 @@ module {
 // first, axis 3 for the second). Each broadcasts a scalar and doubles it
 // twice into a 1600-byte tensor b, then squares b into e in one kernel. The
 // broadcast and the first doubling are fused views (FusionViews.h), b is that
-// kernel's buffer, and e is held into the next kernel, which reduces it. Each
-// chain holds 3208 to 3212 bytes at its first point and 1612 at its second.
-//  - A digit of axis 3 halves the second chain: relief 1600 + 612 = 2212.
-//  - One of axis 0 halves the first: 1600 + 612, less the 4-byte partial sum
-//    the second chain's reduction then holds a copy of: 2208.
-//  - A second digit of each brings its first point under the target: 616,
-//    then 608.
-// Each step leaves the other chain's points as full as before, so a rule
-// scoring the fullest point would take none of them.
+// kernel's buffer, and e is held into the next kernel, which reduces it. With
+// the 4-byte scalars, among them r2, which main returns and so is held at
+// every point, each chain holds 3212 to 3216 bytes at its first point and
+// 1612 to 1616 at its second.
+//  - A digit of axis 0 halves the first chain: relief 1600 + 616, less the
+//    4-byte copy of the all-reduce summing r1's partial sums, which the
+//    second chain's first point holds: 2212.
+//  - One of axis 3 then halves the second: 1600 + 612, less 4 bytes at each
+//    point still overflowing, the first point of each chain, for the copy of
+//    r2's all-reduce, which main returns and so is held at every point: 2204.
+//  - A second digit of each brings its first point under the target: 624,
+//    then 616.
+// Each step leaves the other chain's points at least as full as before, so a
+// rule scoring the fullest point would take none of them.
 // CHECK-LABEL: remark: relief of [] to 1000
-// CHECK-NEXT: place 3:2 in new relief 2212
-// CHECK-NEXT: place 0:2 in 0 relief 2208
-// CHECK-NEXT: place 3:2 in new relief 616
-// CHECK-NEXT: place 0:2 in 1 relief 608
+// CHECK-NEXT: place 0:2 in new relief 2212
+// CHECK-NEXT: place 3:2 in 0 relief 2204
+// CHECK-NEXT: place 3:2 in new relief 624
+// CHECK-NEXT: place 0:2 in 1 relief 616
 // CHECK-NEXT: fits [2:{0,3} 2:{0,3}]
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>
@@ -155,20 +163,20 @@ module {
 
 // -----
 
-// relieve_no_relief: on 2x3 devices a digit of axis 3 (the broadcast
+// relieve_no_relief: on 2x3 devices a digit of axis 4 (the broadcast
 // tensors' first dimension) takes the one mesh digit of 2 and halves the
 // 16 KiB tensors: b, the first kernel's buffer, and e, held into the
 // reduction. Relief is 16392 at the first kernel and 8208 at the reduction,
-// 24600, yet two points still overflow. What remains
-// placeable relieves nothing, such as axis 4's digit of 3, which shards only
-// the 12-byte result where nothing overflows, so relief stops unfit rather
-// than take it.
+// 24600, yet two points still overflow. What remains placeable relieves
+// nothing, such as axis 3's digit of 3, which shards only u (12 bytes), held
+// in the last kernel alone, where nothing overflows, as main returns its sum
+// v rather than u itself. So relief stops unfit rather than take it.
 // ZERO: :[[@LINE+3]]:1: remark: relief of [] to 1000
-// ZERO-NEXT: place 3:2 in new relief 24600
-// ZERO-NEXT: unfit [2:{3}]
+// ZERO-NEXT: place 4:2 in new relief 24600
+// ZERO-NEXT: unfit [2:{4}]
 module {
   sdy.mesh @mesh = <["x"=2, "y"=3]>
-  func.func @main(%x: tensor<f32>, %s: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<3xf32>) {
+  func.func @main(%x: tensor<f32>, %s: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<f32>) {
     %bv = stablehlo.broadcast_in_dim %s, dims = [0] : (tensor<4xf32>) -> tensor<4x1024xf32>
     %bd = stablehlo.add %bv, %bv : tensor<4x1024xf32>
     %b = stablehlo.add %bd, %bd : tensor<4x1024xf32>
@@ -183,6 +191,7 @@ module {
     %u0d = stablehlo.add %u0v, %u0v : tensor<3xf32>
     %u0 = stablehlo.add %u0d, %u0d : tensor<3xf32>
     %u = stablehlo.multiply %u0, %u0 : tensor<3xf32>
-    return %u : tensor<3xf32>
+    %v = stablehlo.reduce(%u init: %zero) applies stablehlo.add across dimensions = [0] : (tensor<3xf32>, tensor<f32>) -> tensor<f32>
+    return %v : tensor<f32>
   }
 }

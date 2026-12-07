@@ -100,17 +100,22 @@ void registerDynamicSliceKind(GrammarRegistry &registry);
 void registerSliceKind(GrammarRegistry &registry);
 
 // Registers the per-device base case of `stablehlo.gather` (Gather.cpp), which
-// lowers a gather that reduces over the mesh digits holding a collapsed
-// dimension: it reads each index's owning device from the layout, where
-// Shardy's lowering assumes a contiguous one on a mesh numbered row-major.
+// lowers a gather that holds an indexed collapsed dimension on the mesh, its
+// terminal factor: over the digits the indices share it all-gathers the table,
+// or the indices and reduce-scatters the result, whichever moves fewer bytes,
+// and over the others it masks and all-reduces, reading each index's owning
+// device from the layout.
 void registerGatherKind(GrammarRegistry &registry);
 
 // Registers the per-device base case of `stablehlo.scatter` (Scatter.cpp),
-// which lowers a scatter that holds an indexed inserted dimension or reduces
-// over the mesh digits holding an index batch dimension: it reads each index's
-// owner from the layout and identity-fills the inputs of all devices but one,
-// where Shardy's lowering assumes a contiguous layout on a mesh numbered
-// row-major.
+// which lowers a scatter that holds an indexed inserted dimension or holds its
+// index batch dimension, its terminal factor, on the mesh: it reads each
+// index's owner from the layout, where Shardy's lowering assumes a contiguous
+// layout on a mesh numbered row-major, and over the digits holding the index
+// batch dimension it scatters into the combiner's identity, combines the
+// devices' contributions with one collective and combines the input in after.
+// Over digits holding both it may instead all-gather the indices and updates,
+// when they are fewer bytes than the table.
 void registerScatterKind(GrammarRegistry &registry);
 
 // Registers the per-device base case of the batched custom calls that

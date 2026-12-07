@@ -334,12 +334,17 @@ public:
 
   // The producer whose buffer `input` is: walked back through edges, which may
   // alias their input, and through kernel results passing an operand's buffer
-  // on or being a fused view of it. None for a program input.
-  std::optional<Producer> bufferProducer(Producer input) {
+  // on or being a fused view of it. None for a program input. The edges
+  // walked through are appended to `edges` when given.
+  std::optional<Producer>
+  bufferProducer(Producer input,
+                 llvm::SmallVectorImpl<unsigned> *edges = nullptr) {
     while (input.step) {
       const Step &step = order.steps[*input.step];
       if (step.kind == Step::Kind::Edge) {
         assert(step.inputs.size() == 1 && "an edge reads one object");
+        if (edges)
+          edges->push_back(*input.step);
         input = step.inputs.front();
         continue;
       }
@@ -378,8 +383,8 @@ public:
   // the kernel's operands in place (inPlaceUpdates): the condition of
   // updatesInPlace (ComputeCost.h), carried from the body to the steps.
   // - In the body, otherReadersRunFirst holds for the operand.
-  // - The operand's buffer is a kernel's: main's arguments are not donated,
-  //   so their first update copies them.
+  // - The operand's buffer is a kernel's: a main argument's first update
+  //   copies it, donated or not (MemoryAccount's Model).
   // - The kernel reads that buffer through this operand alone, and every other
   //   step reading it (appendReadingSteps) can run first (canRunBefore).
   // - Of two such updates of one buffer, the later one takes it, so the steps,
@@ -437,6 +442,28 @@ public:
     }
   }
 
+  // Records, per value main returns into a donated argument's buffer, the
+  // producer whose buffer it is (bufferProducer), or the output of the last
+  // edge on its way to `end` when it passes one: the candidates
+  // donatedArgumentOf judges once their layouts are read. Also records the
+  // argument's layout and the steps of main reading it.
+  LogicalResult findDonationCandidates(DistributedFunctionOp main);
+
+  // The donated argument whose buffer result `result` of step `step`, laid out
+  // as `layout`, is written into, if any (MemoryAccount's Model: Returned
+  // values). A candidate qualifies when:
+  // - its layout is the argument's, so the two tile alike under every plan.
+  //   Otherwise XLA drops the alias where their tiles differ, and the result
+  //   is recorded in unaliasedResults, held as one without donation;
+  // - every other step reading the argument can run before `step`, as XLA
+  //   otherwise copies the result into the argument's buffer at the end;
+  // - `step` is a kernel or an edge not itself reading the argument. A kernel
+  //   reading it may write over it, as XLA's elementwise fusions do (an
+  //   under-count for one that can't, such as a transpose); a collective
+  //   can't.
+  std::optional<unsigned> donatedArgumentOf(unsigned step, unsigned result,
+                                            const Layout &layout);
+
   // The buffers of `kernel`'s body (MemoryAccount::KernelBuffers); none when
   // its body holds none.
   FailureOr<std::optional<MemoryAccount::KernelBuffers>>
@@ -467,6 +494,16 @@ public:
   llvm::DenseMap<unsigned, std::unique_ptr<FusedViews>> viewsOfStep;
   // materializedDownstream's answers, per (step, result).
   llvm::DenseMap<std::pair<unsigned, unsigned>, bool> materializedDownstreamOf;
+  // findDonationCandidates' answers: per result of main, the argument donated
+  // to it, of the result's type; per candidate (step, result), the argument;
+  // per donated argument, its layout and the steps reading it.
+  llvm::SmallVector<std::optional<unsigned>> donatedTo;
+  llvm::DenseMap<std::pair<unsigned, unsigned>, std::pair<unsigned, unsigned>>
+      donationCandidates;
+  // The results of main whose donated argument's layout differs from theirs.
+  llvm::DenseSet<unsigned> unaliasedResults;
+  llvm::DenseMap<unsigned, Layout> donatedLayouts;
+  llvm::DenseMap<unsigned, llvm::SmallVector<unsigned>> donatedReaders;
 };
 
 // The bytes of a value of `type`, 0 for a value that is not a tensor (a
@@ -493,6 +530,137 @@ std::optional<unsigned> mainArgumentOf(Value value, Block &mainBody) {
   assert(argument.getOwner() == &mainBody &&
          "a kernel of main reads main's arguments");
   return argument.getArgNumber();
+}
+
+// Whether two layouts place the same factors in every dimension, so they tile
+// alike under every plan.
+bool sameDimensions(
+    llvm::ArrayRef<llvm::SmallVector<MemoryAccount::Factor>> lhs,
+    llvm::ArrayRef<llvm::SmallVector<MemoryAccount::Factor>> rhs) {
+  auto sameFactor = [](const MemoryAccount::Factor &a,
+                       const MemoryAccount::Factor &b) {
+    return a.kind == b.kind && a.index == b.index && a.stride == b.stride &&
+           a.extent == b.extent;
+  };
+  return llvm::equal(lhs, rhs, [&](const auto &a, const auto &b) {
+    return llvm::equal(a, b, sameFactor);
+  });
+}
+
+LogicalResult
+AccountBuilder::findDonationCandidates(DistributedFunctionOp main) {
+  FailureOr<llvm::SmallVector<std::optional<unsigned>>> donated =
+      getDonatedArguments(main);
+  if (failed(donated))
+    return failure();
+  // XLA aliases only an argument and result of one type.
+  donatedTo = std::move(*donated);
+  for (auto [result, argument] : llvm::enumerate(donatedTo))
+    if (argument &&
+        main.getArgumentTypes()[*argument] != main.getResultTypes()[result])
+      argument.reset();
+  const Step &end = order.steps.back();
+  assert(end.kind == Step::Kind::End && "the order ends with `end`");
+  Block &mainBody = main.getBody().front();
+
+  // Per returned value, the output of the last edge on its way to `end`, else
+  // the producer whose buffer it is. A buffer main returns twice needs a
+  // second one for the other result, so it takes no argument's buffer.
+  auto candidateOf = [&](unsigned result) -> std::optional<Producer> {
+    llvm::SmallVector<unsigned> edges;
+    std::optional<Producer> buffer =
+        bufferProducer(end.inputs[end.operandInputs[result]], &edges);
+    if (!edges.empty())
+      return Producer{edges.front(), 0};
+    return buffer;
+  };
+  llvm::DenseMap<std::pair<unsigned, unsigned>, unsigned> returnedCount;
+  for (unsigned result : llvm::seq(donatedTo.size()))
+    if (std::optional<Producer> candidate = candidateOf(result))
+      ++returnedCount[{*candidate->step, candidate->result}];
+  for (auto [result, argument] : llvm::enumerate(donatedTo)) {
+    if (!argument)
+      continue;
+    std::optional<Producer> candidate = candidateOf(result);
+    if (!candidate ||
+        returnedCount.at({*candidate->step, candidate->result}) != 1)
+      continue;
+    donationCandidates[{*candidate->step, candidate->result}] = {
+        static_cast<unsigned>(result), *argument};
+    FailureOr<Layout> layout =
+        layoutOf(main.getArgumentShardings().getShardings()[*argument],
+                 main.getPartitioningAxes());
+    if (failed(layout))
+      return failure();
+    donatedLayouts[*argument] = std::move(*layout);
+    donatedReaders[*argument];
+  }
+
+  // The steps of main reading each donated argument: directly, and through
+  // the edges and kernel results passing its buffer on, as appendReadingSteps
+  // follows them. `end` returning the argument itself reads it too. A
+  // callee's steps read main's arguments as the callee's own parameters,
+  // which the order doesn't trace back, so they are not seen.
+  for (auto [index, step] : llvm::enumerate(order.steps)) {
+    if (step.call != 0)
+      continue;
+    llvm::SmallVector<Value> operands;
+    if (step.kind == Step::Kind::Kernel)
+      llvm::append_range(operands,
+                         cast<DistributedKernelOp>(step.op).getArguments());
+    else if (step.kind == Step::Kind::Edge)
+      operands.push_back(
+          cast<DistributedCollectiveOp>(step.op).getInputObject());
+    else
+      llvm::append_range(operands, step.op->getOperands());
+    for (auto [operand, value] : llvm::enumerate(operands)) {
+      std::optional<unsigned> argument = mainArgumentOf(value, mainBody);
+      if (!argument)
+        continue;
+      auto readers = donatedReaders.find(*argument);
+      if (readers == donatedReaders.end())
+        continue;
+      readers->second.push_back(index);
+      if (step.kind == Step::Kind::Edge) {
+        appendReadingSteps(index, 0, std::nullopt, readers->second);
+      } else if (step.kind == Step::Kind::Kernel) {
+        // A copy: appendReadingSteps may grow passedOperandsOf.
+        llvm::SmallVector<std::optional<unsigned>> passed(
+            passedOperands(index));
+        llvm::SmallVector<std::optional<unsigned>> viewed(
+            viewedOperands(index));
+        for (auto [result, passedOperand, viewedOperand] :
+             llvm::enumerate(passed, viewed))
+          if (passedOperand == operand || viewedOperand == operand)
+            appendReadingSteps(index, result, std::nullopt, readers->second);
+      }
+    }
+  }
+  return success();
+}
+
+std::optional<unsigned>
+AccountBuilder::donatedArgumentOf(unsigned step, unsigned result,
+                                  const Layout &layout) {
+  auto candidate = donationCandidates.find({step, result});
+  if (candidate == donationCandidates.end())
+    return std::nullopt;
+  auto [returned, argument] = candidate->second;
+  if (!sameDimensions(donatedLayouts.at(argument).dimensions,
+                      layout.dimensions)) {
+    unaliasedResults.insert(returned);
+    return std::nullopt;
+  }
+  llvm::SmallVector<unsigned> others;
+  for (unsigned reader : donatedReaders.at(argument)) {
+    if (reader != step)
+      others.push_back(reader);
+    else if (order.steps[step].kind == Step::Kind::Edge)
+      return std::nullopt;
+  }
+  if (!canRunBefore(others, step))
+    return std::nullopt;
+  return argument;
 }
 
 // The rows of `rows` that no other row matches or exceeds in every column,
@@ -578,6 +746,38 @@ AccountBuilder::kernelBuffersOf(unsigned step, unsigned point) {
   return std::optional<MemoryAccount::KernelBuffers>(std::move(result));
 }
 
+// The buffers holding a value main returns with no donated argument, or with
+// one laid out differently (AccountBuilder::unaliasedResults), each tensor or
+// copy on its way to `end`, by index into the account's tensors and copies.
+// XLA gives such a result a buffer of its own for the whole program, so they
+// are held from the first point (MemoryAccount's Model: Returned values). A
+// value returned into a donated argument's buffer is not one of them: it took
+// the argument's buffer, or is copied into it at the end.
+std::pair<llvm::SmallVector<unsigned>, llvm::SmallVector<unsigned>>
+reservedBuffers(AccountBuilder &builder,
+                const llvm::DenseMap<std::pair<unsigned, unsigned>,
+                                     MemoryAccount::Source> &resultSource,
+                const llvm::DenseMap<unsigned, unsigned> &edgeCopy) {
+  const Step &end = builder.order.steps.back();
+  llvm::SmallVector<unsigned> tensors, copies;
+  for (auto [result, argument] : llvm::enumerate(builder.donatedTo)) {
+    Producer input = end.inputs[end.operandInputs[result]];
+    if (argument && !builder.unaliasedResults.contains(result))
+      continue;
+    llvm::SmallVector<unsigned> edges;
+    std::optional<Producer> buffer = builder.bufferProducer(input, &edges);
+    for (unsigned edge : edges)
+      copies.push_back(edgeCopy.at(edge));
+    if (!buffer)
+      continue;
+    MemoryAccount::Source source =
+        resultSource.at({*buffer->step, buffer->result});
+    if (source.kind == MemoryAccount::Source::Kind::Tensor)
+      tensors.push_back(source.index);
+  }
+  return {tensors, copies};
+}
+
 } // namespace
 
 FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
@@ -600,9 +800,11 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
   }
   unsigned end = account.pointSteps.size() - 1;
   builder.findInPlaceUpdates();
+  auto main = module.lookupSymbol<DistributedFunctionOp>(kEntryFunctionName);
+  if (failed(builder.findDonationCandidates(main)))
+    return failure();
 
   // Main's arguments, held throughout.
-  auto main = module.lookupSymbol<DistributedFunctionOp>(kEntryFunctionName);
   Block &mainBody = main.getBody().front();
   for (BlockArgument argument : mainBody.getArguments()) {
     FailureOr<AccountBuilder::Layout> layout = builder.layoutOf(
@@ -636,6 +838,8 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
           builder.layoutOf(bindings->second);
       if (failed(input) || failed(output))
         return failure();
+      std::optional<unsigned> donatedTo =
+          builder.donatedArgumentOf(index, 0, *output);
       edgeCopy[index] = account.copies.size();
       account.copies.push_back(
           {static_cast<unsigned>(index),
@@ -648,7 +852,8 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
            axes[index].reduced,
            builder.pointAfter(index),
            -1,
-           {}});
+           {},
+           donatedTo ? Copy::Returned::Donated : Copy::Returned::No});
       continue;
     }
     if (step.kind != Step::Kind::Kernel)
@@ -672,6 +877,9 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
     }
     Block &body = kernel.getBody().front();
     Operation *yield = body.getTerminator();
+    // The results taking a donated argument's buffer, whose sources are set
+    // before the results passing a buffer on read them.
+    llvm::SmallDenseSet<unsigned> donatedResults;
     // Where the buffer a result passes on or is a fused view of
     // (AccountBuilder::bufferRoot) is held: an operand's source, a result this
     // kernel holds itself, or a body value an earlier result holds. Empty
@@ -688,7 +896,8 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
         return self(self, op->getOperand(0));
       for (OpOperand &yielded : yield->getOpOperands())
         if (yielded.get() == value &&
-            !reads.passedThrough[yielded.getOperandNumber()])
+            (!reads.passedThrough[yielded.getOperandNumber()] ||
+             donatedResults.contains(yielded.getOperandNumber())))
           return reads.results[yielded.getOperandNumber()];
       if (auto found = rootSource.find(value); found != rootSource.end())
         return found->second;
@@ -741,10 +950,23 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
             continue;
           }
         }
+        FailureOr<AccountBuilder::Layout> layout = resultLayout(result);
+        if (failed(layout))
+          return failure();
+        // A result main returns into a donated argument's buffer is that
+        // argument's tensor, as a result passing a buffer on is.
+        if (std::optional<unsigned> argument =
+                builder.donatedArgumentOf(index, result, *layout)) {
+          Source source{Source::Kind::Tensor, *argument};
+          reads.results[result] = source;
+          reads.passedThrough[result] = true;
+          donatedResults.insert(result);
+          resultSource[key] = source;
+          continue;
+        }
         // A fused view of a value the body makes holds that value, by its
         // body op's sharding.
         Value held = value;
-        FailureOr<AccountBuilder::Layout> layout = failure();
         Operation *maker = root.getDefiningOp();
         auto shardings =
             viewed && maker
@@ -756,11 +978,9 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
           layout = builder.layoutOf(
               shardings.getShardings()[cast<OpResult>(root).getResultNumber()],
               kernel.getPartitioningAxes());
-        } else {
-          layout = resultLayout(result);
+          if (failed(layout))
+            return failure();
         }
-        if (failed(layout))
-          return failure();
         Source source{Source::Kind::Tensor,
                       static_cast<unsigned>(account.tensors.size()),
                       held != value};
@@ -787,6 +1007,13 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
     if (*buffers)
       account.kernelBuffers.push_back(std::move(**buffers));
   }
+  auto [reservedTensors, reservedCopies] =
+      reservedBuffers(builder, resultSource, edgeCopy);
+  for (unsigned tensor : reservedTensors)
+    account.tensors[tensor].first = 0;
+  for (unsigned copy : reservedCopies)
+    account.copies[copy].returned = Copy::Returned::Reserved;
+
   // The pairs of axes an edge relates within a dimension.
   std::set<std::pair<unsigned, unsigned>> pairs;
   for (const Copy &copy : account.copies)
@@ -939,9 +1166,13 @@ heldCopiesUnder(llvm::ArrayRef<MemoryAccount::Copy> copies,
                 const CopyUses &uses) {
   llvm::SmallVector<std::optional<std::pair<unsigned, unsigned>>> ranges;
   for (auto [index, copy] : llvm::enumerate(copies)) {
-    if (uses.moves[index] && uses.lastUse[index] >= int(copy.first))
-      ranges.push_back(
-          std::make_pair(copy.first, unsigned(uses.lastUse[index])));
+    if (uses.moves[index] &&
+        copy.returned != MemoryAccount::Copy::Returned::Donated &&
+        uses.lastUse[index] >= int(copy.first))
+      ranges.push_back(std::make_pair(
+          copy.returned == MemoryAccount::Copy::Returned::Reserved ? 0u
+                                                                   : copy.first,
+          unsigned(uses.lastUse[index])));
     else
       ranges.push_back(std::nullopt);
   }

@@ -262,6 +262,26 @@ replicateFactors(::mlir::sdy::OpShardingRuleAttr rule,
       rule.isCustom());
 }
 
+// `rule` with the reduction factors `factors` made pass-through, so that no
+// edge combines partial results over them.
+static ::mlir::sdy::OpShardingRuleAttr
+passThroughFactors(::mlir::sdy::OpShardingRuleAttr rule,
+                   ::llvm::ArrayRef<int64_t> factors) {
+  assert(llvm::all_of(
+             factors,
+             [&](int64_t factor) { return rule.isReductionFactor(factor); }) &&
+         "only reduction factors are made pass-through");
+  llvm::SmallVector<int64_t> reduction;
+  for (int64_t factor : rule.getReductionFactors())
+    if (!llvm::is_contained(factors, factor))
+      reduction.push_back(factor);
+  return ::mlir::sdy::OpShardingRuleAttr::get(
+      rule.getContext(), rule.getFactorSizes(), rule.getOperandMappings(),
+      rule.getResultMappings(), reduction, rule.getNeedReplicationFactors(),
+      rule.getPermutationFactors(), rule.getBlockedPropagationFactors(),
+      rule.isCustom());
+}
+
 // The dimensions along which `op` moves elements to other positions while
 // keeping the dimension's size, or picks elements by their position in the
 // whole tensor:
@@ -448,13 +468,14 @@ getBaseCaseFactors(::mlir::Operation *op,
 // dimensions, index batch and explicit batch dimensions), or are lowered by
 // the op's base case, which reads positions from the layout on any mesh.
 // Holding one selects the base case: a gather's or a scatter's held reduction
-// factor makes it reduce over a mesh digit (selectsLoweringOnlyBaseCase), and
-// a scatter's held indexed dimension is held on its result (needsBaseCase).
+// factor, which getOrSynthesizeOpShardingRule then makes a terminal factor,
+// makes it reduce over a mesh digit (selectsLoweringOnlyBaseCase), and a
+// scatter's held indexed dimension is held on its result (needsBaseCase).
 //
 // The indexed dimensions come from the op's dimension numbers rather than the
 // rule's factor types, so a custom rule can't open them: one that makes a
 // gather's indexed collapsed dimension pass-through would let it be held on
-// the result too, which no partial result routes to the base case. Partially
+// the result too, which the base case doesn't lower. Partially
 // sliced non-indexed dimensions stay closed through the factor types of
 // Shardy's own rule.
 static ::mlir::sdy::OpShardingRuleAttr
@@ -619,7 +640,19 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
     } else if (auto scatter = dyn_cast<::mlir::stablehlo::ScatterOp>(op)) {
       reductionKind = classifyScatterAndRestrictRule(scatter, shardingRule);
     }
-    return {shardingRule, reductionKind, std::move(reductionBody)};
+    // The base case reduces over its terminal factors itself. Only those the
+    // restrictions above left reductions stay shardable.
+    ::llvm::SmallVector<int64_t> terminal;
+    if (entry && entry->terminalFactors)
+      for (int64_t factor : entry->terminalFactors(op, shardingRule))
+        if (shardingRule.isReductionFactor(factor))
+          terminal.push_back(factor);
+    if (!terminal.empty())
+      shardingRule = passThroughFactors(shardingRule, terminal);
+    OpShardingRuleAndReductionKind result(shardingRule, reductionKind,
+                                          std::move(reductionBody));
+    result.terminalFactors = std::move(terminal);
+    return result;
   }
 
   // Rule registry missing some cases for us, so we construct our own
@@ -703,6 +736,21 @@ getOrSynthesizeOpShardingRule(::mlir::Operation *op) {
     return {};
   }
   return {synthesizedRule, reductionKind, std::move(reductionBody)};
+}
+
+std::shared_ptr<::mlir::Region>
+buildReductionBody(::mlir::stablehlo::ReduceOpKind kind,
+                   ::mlir::Type elementType) {
+  std::shared_ptr<::mlir::Region> body;
+  buildSyntheticReductionBody(kind, elementType, body);
+  return body;
+}
+
+bool hasTerminalFactors(::mlir::Operation *op) {
+  const GrammarKindEntry *entry =
+      getGrammarRegistry(op->getContext()).lookupLoweringOnlyEntry(op);
+  return entry && entry->terminalFactors &&
+         !getOrSynthesizeOpShardingRule(op).terminalFactors.empty();
 }
 
 ::mlir::Region *OpShardingRuleAndReductionKind::getReductionBody(
@@ -1236,6 +1284,27 @@ HoistableEpilogue getHoistableEpilogue(Value castOutput, Operation *yield) {
     }
   }
   return slice;
+}
+
+FailureOr<SmallVector<std::optional<unsigned>>>
+getDonatedArguments(FunctionOpInterface function) {
+  SmallVector<std::optional<unsigned>> donated(function.getNumResults());
+  for (unsigned argument : llvm::seq(function.getNumArguments())) {
+    Attribute attribute =
+        function.getArgAttr(argument, kAliasingOutputAttrName);
+    if (!attribute)
+      continue;
+    auto result = dyn_cast<IntegerAttr>(attribute);
+    int64_t index = result && result.getType().isSignlessInteger()
+                        ? result.getValue().getSExtValue()
+                        : -1;
+    if (index < 0 || index >= int64_t(donated.size()) || donated[index])
+      return function.emitError()
+             << "argument " << argument << "'s " << kAliasingOutputAttrName
+             << " must name a result no other argument names";
+    donated[index] = argument;
+  }
+  return donated;
 }
 
 bool isEntryBoundaryCast(Operation *op) {

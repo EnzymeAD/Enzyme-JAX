@@ -716,6 +716,9 @@ kernelChunkRejection(const KernelReading &reading,
                      const KernelReading &onChunkAxis) {
   if (std::optional<std::string> stateful = statefulOpOf(reading.kernel))
     return *stateful;
+  if (isTermKernel(reading.kernel) &&
+      !isa<TermOp>(getKernelTerm(reading.kernel)))
+    return std::string(kPlainTermKernelChunkRejection);
   // readingOnChunkAxis cuts the chunk axis, the last, into the last digits.
   ArrayRef<distributed::MeshDigit> digits = onChunkAxis.mesh.mesh.digits;
   size_t chunkAxis = digits.back().axis;

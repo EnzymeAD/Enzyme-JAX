@@ -440,8 +440,9 @@ private:
   // Schedules `entry` as a whole, steps 2 to 5 of the pass's description, and
   // returns its report. Each case in `entry` is ordered as one op; only
   // scheduleBranches's schedule=sync call reaches an entry that has cases.
-  // Only the program's entry donates arguments (donations); a branch's
-  // parameters are its case's operands, which the case doesn't give up.
+  // Only the program's entry donates arguments (tf.aliasing_output); a
+  // branch's parameters are its case's operands, which the case doesn't give
+  // up.
   FailureOr<llvm::json::Object>
   scheduleFunction(const ScheduledProgram &program, func::FuncOp entry,
                    ArrayRef<OpenBranch> enclosing, ScheduleMode mode,
@@ -467,10 +468,15 @@ private:
     std::vector<xla::HloInstruction *> sequence = base;
     if (mode == ScheduleMode::LatencyHiding) {
       SmallVector<unsigned> donatedResults;
-      if (enclosing.empty())
-        for (std::optional<unsigned> result : donations(entry))
-          if (result)
-            donatedResults.push_back(*result);
+      if (enclosing.empty()) {
+        FailureOr<SmallVector<std::optional<unsigned>>> donors =
+            declaredDonations(entry);
+        if (failed(donors))
+          return failure();
+        for (auto [result, argument] : llvm::enumerate(*donors))
+          if (argument)
+            donatedResults.push_back(result);
+      }
       FailureOr<std::vector<xla::HloInstruction *>> scheduled =
           scheduleEntry(program, entry, enclosing, ops, **hlo, base,
                         donatedResults, reportJson, clock);

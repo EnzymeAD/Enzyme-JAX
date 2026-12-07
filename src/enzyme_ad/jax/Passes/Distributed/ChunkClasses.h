@@ -49,6 +49,14 @@ std::optional<std::string> termChunkRejection(const GrammarKindEntry &entry,
                                               const TermAssignment &assignment,
                                               const TermChunk &chunk);
 
+// Why a term kernel whose term is a program op rather than a distributed.Term
+// carries no chunk. Its chunk would repeat the whole term per chunk, the
+// collectives of its base case included, and the chunk rules read a term's
+// roles, which only a distributed.Term states.
+inline constexpr llvm::StringLiteral kPlainTermKernelChunkRejection =
+    "the kernel's term is a program op whose base case may communicate, "
+    "which isn't chunked";
+
 // Why the chunk `onChunkAxis` holds (readingOnChunkAxis of `reading`, the
 // kernel's own reading) is not an independent chunk of the kernel, or none
 // when it is. The rule above applies, along each digit the chunk axis holds,
@@ -64,7 +72,8 @@ std::optional<std::string> termChunkRejection(const GrammarKindEntry &entry,
 // whose chunks would each draw from the same state, or an op that isn't
 // known to be free of memory effects (infeed, outfeed, send, recv, a custom
 // call with side effects, a composite, a collective), which repeating per
-// chunk could reorder or duplicate.
+// chunk could reorder or duplicate. Nor does a term kernel whose term is a
+// program op (kPlainTermKernelChunkRejection).
 std::optional<std::string>
 kernelChunkRejection(const KernelReading &reading,
                      const KernelReading &onChunkAxis);

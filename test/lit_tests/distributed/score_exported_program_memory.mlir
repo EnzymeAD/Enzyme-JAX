@@ -18,7 +18,7 @@
 //       reduce-scatter in flight here), the reduce-scatter's 128 and the
 //       slice's 128: 1280
 //   r3: the reduce-scatter's 128, the slice's 128 and the result's 128: 896
-// No result has an argument's type, so nothing is donated, and the 600-byte
+// No argument is donated (tf.aliasing_output), and the 600-byte
 // capacity doesn't hold the peak.
 // CHECK-LABEL: {{^[{]$}}
 // CHECK:      "memory": {
@@ -115,7 +115,7 @@ func.func @main(%x: tensor<1024xf32>, %w: tensor<2x1024xf32>) -> tensor<512xf32>
 // CHECK-NEXT:   "peak_region": 2,
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
 
-func.func @main(%x: tensor<64xf32>, %y: tensor<64xf32>) -> tensor<64xf32> {
+func.func @main(%x: tensor<64xf32> {tf.aliasing_output = 0 : i32}, %y: tensor<64xf32>) -> tensor<64xf32> {
   %a = stablehlo.reverse %x, dims = [0] : tensor<64xf32>
   %c1 = "stablehlo.all_reduce"(%a) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
   ^bb0(%l: tensor<f32>, %m: tensor<f32>):
@@ -184,7 +184,7 @@ func.func @main(%x: tensor<256xf32>) -> tensor<16x64xf32> {
 // CHECK-NEXT:   "peak_region": 0,
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
 
-func.func @main(%x: tensor<64xf32>) -> tensor<64xf32> {
+func.func @main(%x: tensor<64xf32> {tf.aliasing_output = 0 : i32}) -> tensor<64xf32> {
   %a = stablehlo.reverse %x, dims = [0] : tensor<64xf32>
   %r = "stablehlo.all_reduce"(%a) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
   ^bb0(%l: tensor<f32>, %m: tensor<f32>):
@@ -213,7 +213,7 @@ func.func @main(%x: tensor<64xf32>) -> tensor<64xf32> {
 // CHECK-NEXT:   "results": 256
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {device_memory_capacity = 300 : i64}
 
-func.func @main(%w: tensor<64xf32>) -> tensor<64xf32> {
+func.func @main(%w: tensor<64xf32> {tf.aliasing_output = 0 : i32}) -> tensor<64xf32> {
   %u = stablehlo.reverse %w, dims = [0] : tensor<64xf32>
   return %u : tensor<64xf32>
 }
@@ -230,7 +230,7 @@ func.func @main(%w: tensor<64xf32>) -> tensor<64xf32> {
 // CHECK-NEXT:   "fits_donated": null,
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
 
-func.func @main(%w: tensor<64xf32>) -> tensor<64xf32> {
+func.func @main(%w: tensor<64xf32> {tf.aliasing_output = 0 : i32}) -> tensor<64xf32> {
   %u = stablehlo.reverse %w, dims = [0] : tensor<64xf32>
   return %u : tensor<64xf32>
 }
@@ -255,7 +255,7 @@ func.func @main(%w: tensor<64xf32>) -> tensor<64xf32> {
 // CHECK-NEXT:   "peak_region": 1,
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {device_memory_capacity = 100000 : i64}
 
-func.func @main(%w: tensor<64xf32>, %x: tensor<8xf32>) -> (tensor<64xf32>, tensor<32x8xf32>) {
+func.func @main(%w: tensor<64xf32> {tf.aliasing_output = 0 : i32}, %x: tensor<8xf32>) -> (tensor<64xf32>, tensor<32x8xf32>) {
   %u = stablehlo.reverse %w, dims = [0] : tensor<64xf32>
   %r = "stablehlo.all_reduce"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
   ^bb0(%l: tensor<f32>, %m: tensor<f32>):
@@ -268,22 +268,42 @@ func.func @main(%w: tensor<64xf32>, %x: tensor<8xf32>) -> (tensor<64xf32>, tenso
 
 // -----
 
-// Each result is paired with the first unmatched argument of its type, so a
-// scalar loss returned first doesn't keep the parameters from being paired:
-// the loss takes the scalar step argument, the update takes the 256-byte
-// parameter, and the step's own update finds no argument left.
+// Only what the program declares (tf.aliasing_output) is donated, whatever
+// the types: the 256-byte parameter, to its update returned second. The
+// scalar step argument isn't donated, though two results have its type, so
+// with donation the two scalar results still add 8 bytes to the 260 of
+// arguments.
 // CHECK-LABEL: {{^[{]$}}
 // CHECK:      "memory": {
 // CHECK-NEXT:   "arguments": 260,
 // CHECK-NEXT:   "capacity": null,
-// CHECK-NEXT:   "donated_arguments": 260,
+// CHECK-NEXT:   "donated_arguments": 256,
+// CHECK:        "peak_donated": 268,
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
 
-func.func @main(%w: tensor<64xf32>, %step: tensor<f32>) -> (tensor<f32>, tensor<64xf32>, tensor<f32>) {
+func.func @main(%w: tensor<64xf32> {tf.aliasing_output = 1 : i32}, %step: tensor<f32>) -> (tensor<f32>, tensor<64xf32>, tensor<f32>) {
   %u = stablehlo.reverse %w, dims = [0] : tensor<64xf32>
   %loss = stablehlo.negate %step : tensor<f32>
-  %next = stablehlo.negate %step : tensor<f32>
+  %next = stablehlo.exponential %step : tensor<f32>
   return %loss, %u, %next : tensor<f32>, tensor<64xf32>, tensor<f32>
+}
+
+// -----
+
+// A declared donation whose argument and result differ in type isn't counted:
+// XLA can't alias the 512-byte result into the 256-byte argument's buffer.
+// CHECK-LABEL: {{^[{]$}}
+// CHECK:      "memory": {
+// CHECK-NEXT:   "arguments": 256,
+// CHECK-NEXT:   "capacity": null,
+// CHECK-NEXT:   "donated_arguments": 0,
+// CHECK:        "peak": 768,
+// CHECK-NEXT:   "peak_donated": 768,
+distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
+
+func.func @main(%w: tensor<64xf32> {tf.aliasing_output = 0 : i32}) -> tensor<128xf32> {
+  %c = stablehlo.concatenate %w, %w, dim = 0 : (tensor<64xf32>, tensor<64xf32>) -> tensor<128xf32>
+  return %c : tensor<128xf32>
 }
 
 // -----
@@ -302,7 +322,7 @@ func.func @main(%w: tensor<64xf32>, %step: tensor<f32>) -> (tensor<f32>, tensor<
 // CHECK-NEXT:   "peak_region": 3,
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>]
 
-func.func @main(%x: tensor<64xf32>) -> tensor<64xf32> {
+func.func @main(%x: tensor<64xf32> {tf.aliasing_output = 0 : i32}) -> tensor<64xf32> {
   %a = stablehlo.reverse %x, dims = [0] : tensor<64xf32>
   %r = "stablehlo.all_reduce"(%a) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
   ^bb0(%l: tensor<f32>, %m: tensor<f32>):
@@ -333,7 +353,7 @@ func.func @main(%x: tensor<64xf32>) -> tensor<64xf32> {
 // CHECK:        "peak_donated": 5376,
 distributed.PhysicalMesh @mesh device_target "cpu" axes [!distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9], axis_latencies = [1.0e-6], launch_latency = 5.0e-6, device_flops = 1.0e9, device_mem_bandwidth = 1.0e12}
 
-func.func @main(%x: tensor<1024xf32>, %y: tensor<64xf32>) -> (tensor<1024xf32>, tensor<64xf32>) {
+func.func @main(%x: tensor<1024xf32> {tf.aliasing_output = 0 : i32}, %y: tensor<64xf32> {tf.aliasing_output = 1 : i32}) -> (tensor<1024xf32>, tensor<64xf32>) {
   %p = "stablehlo.collective_permute"(%x) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, source_target_pairs = dense<[[0, 1], [1, 0]]> : tensor<2x2xi64>}> : (tensor<1024xf32>) -> tensor<1024xf32>
   %b = stablehlo.optimization_barrier {distributed.schedule_wait} %p : tensor<1024xf32>
   %m = stablehlo.reverse %y, dims = [0] : tensor<64xf32>

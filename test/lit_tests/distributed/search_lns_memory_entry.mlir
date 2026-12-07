@@ -29,15 +29,15 @@
 // entry_unfit: no plan fits 1 byte, so every entry plan is the draw of least
 // overflow, then violation, among its draws (4 for the start plan), walked by
 // barred repairs (entry-kicks) that cannot bring it to fit, and the answer's
-// overflow is warned about. The least violation any plan has is 1277 bytes:
-// on two mesh digits every tensor is at best a quarter, 128 bytes, held 3, 4
-// and 3 deep at the three points (383 + 511 + 383); the square, a fused view
-// of the edge's output, holds nothing. Relief reaches it from
-// every draw on this chain, and the walk's plans are relief's too, so the
-// start plan has it whichever draw it keeps.
+// overflow is warned about. The least violation any plan has is 1405 bytes:
+// on two mesh digits every tensor is at best a quarter, 128 bytes, held 4, 4
+// and 3 deep at the three points (z, which main returns, at every point;
+// the square, a fused view of the edge's output, holds nothing): 511 + 511 +
+// 383. Relief reaches it from every draw on this chain, and the walk's plans
+// are relief's too, so the start plan has it whichever draw it keeps.
 // UNFIT: warning: distributed-search-strategies: the plan search's answer overflows the device memory capacity by {{[1-9][0-9]*}} bytes
 // UNFIT: lns memory: capacity 1, {{.*}} entry plans 0, entry unfit {{[1-9][0-9]*}}, entry draws {{[1-9][0-9]*}}, entry kicks {{[1-9][0-9]*}}, entry walked fit 0,
-// UNFIT: lns start: entry plan, draws 4, unfit, violation 1277{{$}}
+// UNFIT: lns start: entry plan, draws 4, unfit, violation 1405{{$}}
 
 // entry_no_walk_when_fit: as entry_fit_short_of_target, every entry plan
 // fits, so the walk (entry-kicks) never runs and draws no random number: the
