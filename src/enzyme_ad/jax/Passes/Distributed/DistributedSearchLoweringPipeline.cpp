@@ -18,6 +18,11 @@ void addManifestUnitsPass(OpPassManager &pm, const UnitLoweringOptions &units) {
 void buildDistributedSearchPipelineBeforeCollectiveLowering(
     OpPassManager &pm, llvm::StringRef dumpKernelModulesTo,
     const UnitLoweringOptions &units, bool checkOrder) {
+  // Merges identical edges first, as the search's rollout prices them
+  // (lns::ProgramOrder::Step::sameEdge): before chunk expansion splits one of
+  // them into chunks, and before fusion composes one with a neighbour, either
+  // of which leaves the two different.
+  pm.addPass(createMergeIdenticalCollectivesPass());
   // Replaces derivation units by their plans' term kernels and edges, which
   // the slot refinement and the per-device lowering then treat like any other.
   addManifestUnitsPass(pm, units);
@@ -119,7 +124,7 @@ void buildDistributedSearchPipelineBeforeCollectiveLowering(
   // Two base cases that communicate one value emit the same collective
   // twice, which XLA cannot merge once each has its own channel id. Merged
   // here, after the CSE above has made their input tensors the same values,
-  // and over the collectives as fused and atomized.
+  // together with any other identical pair the lowering left.
   pm.addPass(createMergeIdenticalCollectivesPass());
   {
     DumpDistributedLoggingCheckpointPassOptions checkpointOptions;

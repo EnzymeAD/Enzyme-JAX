@@ -238,3 +238,45 @@ module @negative_across_regions {
     stablehlo.return %v2 : tensor<1xf32>
   }) : (tensor<i32>) -> tensor<1xf32>
 }
+
+// -----
+
+// In a function body: the later collective goes, and the reader after it
+// reads the earlier await.
+// CHECK-LABEL: func.func @merge_in_function
+// CHECK: %[[HANDLE:.*]] = distributed.Collective
+// CHECK-NEXT: %[[VALUE:.*]] = distributed.Await %[[HANDLE]]
+// CHECK-NEXT: %[[NEGATED:.*]] = stablehlo.negate %[[VALUE]]
+// CHECK-NOT: distributed.Collective
+// CHECK: stablehlo.add %[[NEGATED]], %[[VALUE]]
+func.func @merge_in_function(%input: tensor<1xf32>) -> tensor<1xf32> {
+  %l = distributed.LogicalMeshAxes 2 : !distributed.logical_mesh_axis<2>
+  %f = axis.factor %l : !distributed.logical_mesh_axis<2><2, 1>
+  %mesh = axis.product (%f : !axis.axis_factor<!distributed.logical_mesh_axis<2>, 2, 1>)
+  %map = axis.map %mesh to %mesh : [!axis.factor_group<2>] [!axis.factor_group<2>]
+  %h0 = distributed.Collective %input : tensor<1xf32> on %mesh : !axis.factor_group<2> to tensor<1xf32> on %mesh : !axis.factor_group<2> reduces () maps %map : !axis.map
+  %v0 = distributed.Await %h0 : !distributed.asynch_handle<tensor<1xf32>> -> tensor<1xf32>
+  %n = stablehlo.negate %v0 : tensor<1xf32>
+  %h1 = distributed.Collective %input : tensor<1xf32> on %mesh : !axis.factor_group<2> to tensor<1xf32> on %mesh : !axis.factor_group<2> reduces () maps %map : !axis.map
+  %v1 = distributed.Await %h1 : !distributed.asynch_handle<tensor<1xf32>> -> tensor<1xf32>
+  %sum = stablehlo.add %n, %v1 : tensor<1xf32>
+  return %sum : tensor<1xf32>
+}
+
+// -----
+
+// A memref input may be written between two collectives that read it, so
+// they never merge.
+// CHECK-LABEL: module @negative_memref_input
+// CHECK-COUNT-2: distributed.Collective
+module @negative_memref_input {
+  %l = distributed.LogicalMeshAxes 2 : !distributed.logical_mesh_axis<2>
+  %f = axis.factor %l : !distributed.logical_mesh_axis<2><2, 1>
+  %mesh = axis.product (%f : !axis.axis_factor<!distributed.logical_mesh_axis<2>, 2, 1>)
+  %map = axis.map %mesh to %mesh : [!axis.factor_group<2>] [!axis.factor_group<2>]
+  %input = memref.alloc() : memref<1xf32>
+  %h0 = distributed.Collective %input : memref<1xf32> on %mesh : !axis.factor_group<2> to tensor<1xf32> on %mesh : !axis.factor_group<2> reduces () maps %map : !axis.map
+  %v0 = distributed.Await %h0 : !distributed.asynch_handle<tensor<1xf32>> -> tensor<1xf32>
+  %h1 = distributed.Collective %input : memref<1xf32> on %mesh : !axis.factor_group<2> to tensor<1xf32> on %mesh : !axis.factor_group<2> reduces () maps %map : !axis.map
+  %v1 = distributed.Await %h1 : !distributed.asynch_handle<tensor<1xf32>> -> tensor<1xf32>
+}

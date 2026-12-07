@@ -44,26 +44,34 @@ bool CollectiveIdentity::equal(DistributedCollectiveOp lhs,
       [&](Value left, Value right) { marked[left] = right; }, kCollectiveFlags);
 }
 
+Value CollectiveIdentity::getRepresentative(Value value) const {
+  while (Value representative = aliases.lookup(value))
+    value = representative;
+  return value;
+}
+
+// Pure axis metadata is acyclic, so neither recursion below needs to guard
+// against meeting a value again before it is done.
 llvm::hash_code CollectiveIdentity::hashValue(Value value) {
+  value = getRepresentative(value);
   if (auto found = hashes.find(value); found != hashes.end())
     return found->second;
-  // The value itself stands for it while its operands are hashed, so that a
-  // cycle, which a graph region allows, ends.
-  hashes[value] = hash_value(value);
   Operation *op = getPureMetadataOp(value);
-  if (!op)
-    return hashes[value];
-  llvm::hash_code hash = llvm::hash_combine(
-      OperationEquivalence::computeHash(
-          op, [&](Value operand) { return hashValue(operand); },
-          OperationEquivalence::ignoreHashValue,
-          OperationEquivalence::IgnoreLocations),
-      cast<OpResult>(value).getResultNumber());
+  llvm::hash_code hash =
+      op ? llvm::hash_combine(
+               OperationEquivalence::computeHash(
+                   op, [&](Value operand) { return hashValue(operand); },
+                   OperationEquivalence::ignoreHashValue,
+                   OperationEquivalence::IgnoreLocations),
+               cast<OpResult>(value).getResultNumber())
+         : hash_value(value);
   hashes[value] = hash;
   return hash;
 }
 
 bool CollectiveIdentity::sameValue(Value lhs, Value rhs) {
+  lhs = getRepresentative(lhs);
+  rhs = getRepresentative(rhs);
   if (lhs == rhs)
     return true;
   Operation *lhsOp = getPureMetadataOp(lhs);
@@ -75,8 +83,6 @@ bool CollectiveIdentity::sameValue(Value lhs, Value rhs) {
   std::pair<Value, Value> key{lhs, rhs};
   if (auto found = sameValues.find(key); found != sameValues.end())
     return found->second;
-  // Assumed the same while the operands are compared, so that a cycle ends.
-  sameValues[key] = true;
   bool same = OperationEquivalence::isEquivalentTo(
       lhsOp, rhsOp,
       [&](Value left, Value right) { return success(sameValue(left, right)); },

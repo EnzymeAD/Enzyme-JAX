@@ -72,10 +72,16 @@ private:
           return identity.equal(
               cast<DistributedCollectiveOp>(order.steps[step].op), collective);
         });
-        if (found == candidates.end())
+        if (found == candidates.end()) {
           candidates.push_back(order.steps.size() - 1);
-        else
-          order.steps.back().sameEdge = *found;
+          continue;
+        }
+        order.steps.back().sameEdge = *found;
+        // An edge reading the merged edge's await then matches one reading
+        // the kept edge's, as the lowering merges such chains whole.
+        if (collective->hasOneUse() && order.steps[*found].op->hasOneUse())
+          identity.alias(collective->user_begin()->getResult(0),
+                         order.steps[*found].op->user_begin()->getResult(0));
       } else if (auto call = dyn_cast<DistributedCallOp>(op)) {
         unsigned callee = instances.size();
         instances.push_back({call, instance});
@@ -325,6 +331,8 @@ public:
       }
       if (infeasible) {
         list.events.clear();
+        list.sharedEvents = 0;
+        list.sharedSeconds = 0;
         list.infeasible = std::move(infeasible);
         return std::move(list);
       }
@@ -542,25 +550,29 @@ private:
   }
 
   // A term kernel's collective piece that reads one operand (sharedKeyOf):
-  // the operand's producer step and result, or for a program input the call
-  // instance, ~0 and its value; then the collective's normal form.
-  using SharedKey = std::tuple<unsigned, unsigned, Value, llvm::StringRef>;
+  // the call instance, then the operand as an edge step or as a value, then
+  // the collective's normal form.
+  using SharedKey =
+      std::tuple<unsigned, std::optional<unsigned>, Value, llvm::StringRef>;
 
   // The key of a collective of normal form `form` that the kernel at `step`
-  // runs on its operand `operand`. The operand is named by its producer, an
-  // edge by the first edge identical to it (Step::sameEdge), so that two
-  // readers of identical edges' results match; a program input by its value
-  // in the step's call instance.
+  // runs on its operand `operand`. Two such collectives merge only within one
+  // block, so the key holds the call instance, and the operand as the kernel
+  // reads it in its body: its value, or for an edge of the same instance the
+  // first edge identical to it (Step::sameEdge), since the lowering's readers
+  // of the two edges read the kept one.
   SharedKey sharedKeyOf(const ProgramOrder::Step &step, unsigned operand,
                         llvm::StringRef form) const {
     const Producer &producer = step.inputs[step.operandInputs[operand]];
-    if (producer.isProgramInput())
-      return {step.call, ~0u,
-              cast<DistributedKernelOp>(step.op).getArguments()[operand], form};
-    unsigned source = *producer.step;
-    while (std::optional<unsigned> same = order.steps[source].sameEdge)
-      source = *same;
-    return {source, producer.result, Value(), form};
+    if (producer.step) {
+      unsigned source = *producer.step;
+      const ProgramOrder::Step &sourceStep = order.steps[source];
+      if (sourceStep.kind == ProgramOrder::Step::Kind::Edge &&
+          sourceStep.call == step.call)
+        return {step.call, sourceStep.sameEdge.value_or(source), Value(), form};
+    }
+    return {step.call, std::nullopt,
+            cast<DistributedKernelOp>(step.op).getArguments()[operand], form};
   }
 
   // The kernel operands' events of the kernel at `step`: per operand, its
