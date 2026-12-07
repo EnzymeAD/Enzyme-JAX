@@ -1,6 +1,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/RegionBuffers.h"
 
 #include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/FusionViews.h"
 
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/DenseMap.h"
@@ -11,10 +12,10 @@
 
 namespace mlir::enzyme::distributed {
 
-llvm::SmallVector<RegionBuffer> regionBuffers(llvm::ArrayRef<Operation *> ops) {
-  llvm::SmallVector<RegionBuffer> buffers;
+RegionMemory regionBuffers(llvm::ArrayRef<Operation *> ops, FusedViews &views) {
+  RegionMemory memory;
   if (ops.empty())
-    return buffers;
+    return memory;
   Block *block = ops.front()->getBlock();
   llvm::DenseMap<Operation *, unsigned> positionOf;
   for (auto [position, op] : llvm::enumerate(ops)) {
@@ -32,17 +33,18 @@ llvm::SmallVector<RegionBuffer> regionBuffers(llvm::ArrayRef<Operation *> ops) {
       return update.getResult();
     return {};
   };
-  // The last position reading `value`, at least `last`, following the results
-  // that pass it on; none when an op outside the region reads it.
+  // The last position reading `value`, at least `last`, through views of it
+  // that hold no buffer and the results passing it on; none when an op
+  // outside the region reads it.
   auto lastReader = [&](auto &self, Value value,
                         unsigned last) -> std::optional<unsigned> {
-    for (OpOperand &use : value.getUses()) {
-      Operation *reader = block->findAncestorOpInBlock(*use.getOwner());
+    for (OpOperand *read : views.viewedReads(value)) {
+      Operation *reader = block->findAncestorOpInBlock(*read->getOwner());
       auto found = reader ? positionOf.find(reader) : positionOf.end();
       if (found == positionOf.end())
         return std::nullopt;
       last = std::max(last, found->second);
-      if (Value result = passedOn(use)) {
+      if (Value result = passedOn(*read)) {
         std::optional<unsigned> passed = self(self, result, last);
         if (!passed)
           return std::nullopt;
@@ -57,12 +59,17 @@ llvm::SmallVector<RegionBuffer> regionBuffers(llvm::ArrayRef<Operation *> ops) {
     if (auto update = dyn_cast<stablehlo::DynamicUpdateSliceOp>(op);
         update && updatesInPlace(update))
       continue;
-    for (OpResult result : op->getResults())
+    if (views.isUnmaterializedView(op))
+      continue;
+    for (OpResult result : op->getResults()) {
       if (std::optional<unsigned> last =
               lastReader(lastReader, result, position))
-        buffers.push_back({result, unsigned(position), *last});
+        memory.buffers.push_back({result, unsigned(position), *last});
+      else
+        memory.outputs.push_back(result);
+    }
   }
-  return buffers;
+  return memory;
 }
 
 } // namespace mlir::enzyme::distributed

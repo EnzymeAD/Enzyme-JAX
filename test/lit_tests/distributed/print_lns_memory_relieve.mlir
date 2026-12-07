@@ -11,7 +11,7 @@
 // leaves nothing to evict, so each placement here is an add;
 // print_lns_memory_relieve_evict.mlir has the evicting ones.
 
-// relieve_singles: a 1 KiB argument negated and returned is held whole at the
+// relieve_singles: a 1 KiB argument doubled and returned is held whole at the
 // kernel and at `end`, 2048 bytes each: violation 2 * 1048 = 2096. One digit
 // halves both points to 1024 (violation 48, relief 2048), a second to 512
 // (relief 48), which fits. The steps come in falling relief.
@@ -22,7 +22,7 @@
 module {
   sdy.mesh @mesh = <["x"=2]>
   func.func @main(%a: tensor<256xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<256xf32>) {
-    %n = stablehlo.negate %a : tensor<256xf32>
+    %n = stablehlo.add %a, %a : tensor<256xf32>
     return %n : tensor<256xf32>
   }
 }
@@ -51,7 +51,7 @@ module {
 // -----
 
 // relieve_tie: b (6291464 bytes, axis 0) is summed into s, and a (4194304
-// bytes, axis 1) negated into n, which main returns. Every point overflows.
+// bytes, axis 1) doubled into n, which main returns. Every point overflows.
 //  - A digit of b halves b at all four points, less the 4 bytes of partial
 //    sums its all-reduce holds at `end`: relief 4 * 3145732 - 4 = 12582924.
 //  - A digit of a halves a at all four points and n at its two: relief
@@ -68,14 +68,14 @@ module {
   func.func @main(%b: tensor<1572866xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}, %a: tensor<1048576xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<f32>, tensor<1048576xf32>) {
     %zero = stablehlo.constant dense<0.0> : tensor<f32>
     %s = stablehlo.reduce(%b init: %zero) applies stablehlo.add across dimensions = [0] : (tensor<1572866xf32>, tensor<f32>) -> tensor<f32>
-    %n = stablehlo.negate %a : tensor<1048576xf32>
+    %n = stablehlo.add %a, %a : tensor<1048576xf32>
     return %s, %n : tensor<f32>, tensor<1048576xf32>
   }
 }
 
 // -----
 
-// relieve_unfit: a 4 KiB argument negated and returned is held twice over,
+// relieve_unfit: a 4 KiB argument doubled and returned is held twice over,
 // 8192 bytes, and at most two digits fit the mesh: 2048 bytes, above the
 // capacity: violation 2 * 7192, then 2 * 3096, then 2 * 1048. Relief takes
 // the two placements that relieve and reports unfit.
@@ -86,7 +86,7 @@ module {
 module {
   sdy.mesh @mesh = <["x"=2]>
   func.func @main(%a: tensor<1024xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<1024xf32>) {
-    %n = stablehlo.negate %a : tensor<1024xf32>
+    %n = stablehlo.add %a, %a : tensor<1024xf32>
     return %n : tensor<1024xf32>
   }
 }
@@ -94,10 +94,11 @@ module {
 // -----
 
 // relieve_two_peaks: two chains run one after the other (axis 0 for the
-// first, axis 3 for the second). Each broadcasts a scalar to a 1600-byte
-// tensor b and takes its exponential e in one kernel, so b is that kernel's
-// buffer, and e is held into the next kernel, which reduces it. Each chain
-// holds 3208 to 3212 bytes at its first point and 1612 at its second.
+// first, axis 3 for the second). Each broadcasts a scalar and doubles it
+// twice into a 1600-byte tensor b, then squares b into e in one kernel. The
+// broadcast and the first doubling are fused views (FusionViews.h), b is that
+// kernel's buffer, and e is held into the next kernel, which reduces it. Each
+// chain holds 3208 to 3212 bytes at its first point and 1612 at its second.
 //  - A digit of axis 3 halves the second chain: relief 1600 + 612 = 2212.
 //  - One of axis 0 halves the first: 1600 + 612, less the 4-byte partial sum
 //    the second chain's reduction then holds a copy of: 2208.
@@ -115,12 +116,16 @@ module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>
   func.func @main(%x: tensor<f32>) -> (tensor<f32>) {
     %zero = stablehlo.constant dense<0.0> : tensor<f32>
-    %b1 = stablehlo.broadcast_in_dim %x, dims = [] : (tensor<f32>) -> tensor<4x100xf32>
-    %e1 = stablehlo.exponential %b1 : tensor<4x100xf32>
+    %b1v = stablehlo.broadcast_in_dim %x, dims = [] : (tensor<f32>) -> tensor<4x100xf32>
+    %b1d = stablehlo.add %b1v, %b1v : tensor<4x100xf32>
+    %b1 = stablehlo.add %b1d, %b1d : tensor<4x100xf32>
+    %e1 = stablehlo.multiply %b1, %b1 : tensor<4x100xf32>
     %m1 = stablehlo.custom_call @enzymexla_reshard_point(%e1) {sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([i, k]) {i=4, j=100, k=100}, custom>} : (tensor<4x100xf32>) -> tensor<4x100xf32>
     %r1 = stablehlo.reduce(%m1 init: %zero) applies stablehlo.add across dimensions = [0, 1] : (tensor<4x100xf32>, tensor<f32>) -> tensor<f32>
-    %b2 = stablehlo.broadcast_in_dim %r1, dims = [] : (tensor<f32>) -> tensor<4x100xf32>
-    %e2 = stablehlo.exponential %b2 : tensor<4x100xf32>
+    %b2v = stablehlo.broadcast_in_dim %r1, dims = [] : (tensor<f32>) -> tensor<4x100xf32>
+    %b2d = stablehlo.add %b2v, %b2v : tensor<4x100xf32>
+    %b2 = stablehlo.add %b2d, %b2d : tensor<4x100xf32>
+    %e2 = stablehlo.multiply %b2, %b2 : tensor<4x100xf32>
     %m2 = stablehlo.custom_call @enzymexla_reshard_point(%e2) {sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([i, k]) {i=4, j=100, k=100}, custom>} : (tensor<4x100xf32>) -> tensor<4x100xf32>
     %r2 = stablehlo.reduce(%m2 init: %zero) applies stablehlo.add across dimensions = [0, 1] : (tensor<4x100xf32>, tensor<f32>) -> tensor<f32>
     return %r2 : tensor<f32>
@@ -129,7 +134,7 @@ module {
 
 // -----
 
-// relieve_margin: a 928-byte argument negated and returned is held twice,
+// relieve_margin: a 928-byte argument doubled and returned is held twice,
 // 1856 bytes at each of two points. One digit halves both to 928, which meets
 // the target of 1000; at memory-margin=0.1 the target is 900, and relief places
 // a second digit.
@@ -143,7 +148,7 @@ module {
 module {
   sdy.mesh @mesh = <["x"=2]>
   func.func @main(%a: tensor<232xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<232xf32>) {
-    %n = stablehlo.negate %a : tensor<232xf32>
+    %n = stablehlo.add %a, %a : tensor<232xf32>
     return %n : tensor<232xf32>
   }
 }
@@ -164,16 +169,20 @@ module {
 module {
   sdy.mesh @mesh = <["x"=2, "y"=3]>
   func.func @main(%x: tensor<f32>, %s: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<3xf32>) {
-    %b = stablehlo.broadcast_in_dim %s, dims = [0] : (tensor<4xf32>) -> tensor<4x1024xf32>
-    %e = stablehlo.exponential %b : tensor<4x1024xf32>
+    %bv = stablehlo.broadcast_in_dim %s, dims = [0] : (tensor<4xf32>) -> tensor<4x1024xf32>
+    %bd = stablehlo.add %bv, %bv : tensor<4x1024xf32>
+    %b = stablehlo.add %bd, %bd : tensor<4x1024xf32>
+    %e = stablehlo.multiply %b, %b : tensor<4x1024xf32>
     %b2 = stablehlo.custom_call @enzymexla_reshard_point(%e) {sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([i, k]) {i=4, j=1024, k=1024}, custom>} : (tensor<4x1024xf32>) -> tensor<4x1024xf32>
     %zero = stablehlo.constant dense<0.0> : tensor<f32>
     %r = stablehlo.reduce(%b2 init: %zero) applies stablehlo.add across dimensions = [1] : (tensor<4x1024xf32>, tensor<f32>) -> tensor<4xf32>
     %r2 = stablehlo.custom_call @enzymexla_reshard_point(%r) {sdy.sharding_rule = #sdy.op_sharding_rule<([i])->([j]) {i=4, j=4}, custom>} : (tensor<4xf32>) -> tensor<4xf32>
     %t = stablehlo.reduce(%r2 init: %zero) applies stablehlo.add across dimensions = [0] : (tensor<4xf32>, tensor<f32>) -> tensor<f32>
     %tx = stablehlo.add %t, %x : tensor<f32>
-    %u0 = stablehlo.broadcast_in_dim %tx, dims = [] : (tensor<f32>) -> tensor<3xf32>
-    %u = stablehlo.exponential %u0 : tensor<3xf32>
+    %u0v = stablehlo.broadcast_in_dim %tx, dims = [] : (tensor<f32>) -> tensor<3xf32>
+    %u0d = stablehlo.add %u0v, %u0v : tensor<3xf32>
+    %u0 = stablehlo.add %u0d, %u0d : tensor<3xf32>
+    %u = stablehlo.multiply %u0, %u0 : tensor<3xf32>
     return %u : tensor<3xf32>
   }
 }

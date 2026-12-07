@@ -46,8 +46,10 @@
 // RUN: test "$(grep -oE '"(color-group|random)":\{"unavailable":[0-9]+,"used":[0-9]+' %t.walk.logs/walk-*/Main/info.json | sed 's/.*://' | awk '{ s += $1 } END { print s }')" -eq "$(sed -nE 's/.*"pressure_repairs":([1-9][0-9]*).*/\1/p' %t.walk.logs/walk-*/Main/info.json)"
 
 // The pressure repair (memory-repair=pressure, the default) on
-// print_lns_memory.mlir's chain, whose plans hold 768 to 2048 bytes at their
-// fullest point; nothing sharded holds 2048. Each check prefix is one case. No
+// print_lns_memory.mlir's chain, its negation and exponential made two-input
+// ops so that they hold buffers (fused views hold none, FusionViews.h). Its
+// plans hold 768 to 2048 bytes at their fullest point; nothing sharded holds
+// 2048. Each check prefix is one case. No
 // winner is pinned.
 
 // pressure_over: without entry plans the search starts from nothing sharded,
@@ -116,9 +118,9 @@ module {
       %a: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
       %w: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>})
       -> (tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>}) {
-    %x = stablehlo.negate %a {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : tensor<8x16xf32>
+    %x = stablehlo.add %a, %a {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : tensor<8x16xf32>
     %x2 = stablehlo.custom_call @enzymexla_reshard_point(%x) {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>, sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([i, k]) {i=8, j=16, k=16}, custom>} : (tensor<8x16xf32>) -> tensor<8x16xf32>
-    %y = stablehlo.exponential %x2 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : tensor<8x16xf32>
+    %y = stablehlo.multiply %x2, %x2 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : tensor<8x16xf32>
     %z = stablehlo.add %y, %w {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : tensor<8x16xf32>
     return %z : tensor<8x16xf32>
   }

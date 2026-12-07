@@ -38,6 +38,13 @@
 //   donated, is copied by its first update. This follows OptimisticEstimate's
 //   in-place rule, which takes a kernel's operand as donated; ComputeCost's
 //   per-op price still charges such an update a copy.
+// - Fused views (FusionViews.h): a kernel result that is a fused view of one
+//   of the kernel's operands is no new tensor either: it passes that operand's
+//   buffer on, as a barrier's result does. One that is a fused view of a value
+//   the body makes holds that value, by its body op's sharding, in its place.
+//   Where a later kernel or `end` reads such a result and can't fuse it, it is
+//   materialized: a tensor of its own, held from its kernel's point as any
+//   other result.
 // - Kernel buffers: the values a kernel's body makes and reads itself
 //   (RegionBuffers.h) are held op by op within the body, so its point also
 //   holds the most they hold at any one op. Each is tiled by its body op's
@@ -76,7 +83,18 @@
 //   loop's body), an under-count where such a region makes large values.
 // - A kernel result is held to the last point reading it through any chain of
 //   edges. This over-counts when an edge on the chain moves data, as that edge
-//   needs the result only until it runs; the account accepts it.
+//   needs the result only until it runs; the account accepts it. A later
+//   kernel's result that is a fused view of the edge's output extends the
+//   chain to that result's readers, so data such an edge moves is then held
+//   twice over that span: as the result before the edge and as its copy.
+// - A kernel result that is a one-input fused view of an elementwise op of
+//   several inputs is a tensor of its own, even where that op holds a buffer
+//   the result could pass on: an over-count of the view's bytes.
+// - An edge is taken to alias a fused view it reads, as above, so a view only
+//   edges and kernels that fuse it read is not materialized, though an edge
+//   that moves data needs it whole: an under-count of the view's bytes while
+//   the transfer starts, which no point sees, unlike the exported-program
+//   scorer, whose collectives materialize it.
 // - The IR is read once, when the account is built.
 namespace mlir::enzyme::distributed::lns {
 
@@ -136,6 +154,9 @@ public:
     enum class Kind { Tensor, Copy };
     Kind kind;
     unsigned index;
+    // Whether the value is a fused view of what the source holds, which so
+    // differs from it in bytes.
+    bool viewed = false;
   };
 
   // The buffers of one kernel step's body (the Model above), reduced to what a
@@ -158,9 +179,9 @@ public:
     // callee).
     llvm::SmallVector<std::optional<Source>> operands;
     // Per result, where it is held: a tensor of its own, or, for a result
-    // passing an operand's buffer on (a stablehlo.optimization_barrier's, or an
-    // in-place update's), the tensor or copy holding that buffer, as XLA gives
-    // the result that buffer.
+    // passing an operand's buffer on (a stablehlo.optimization_barrier's, an
+    // in-place update's, or a fused view's), the tensor or copy holding that
+    // buffer, as XLA gives the result that buffer.
     llvm::SmallVector<Source> results;
     // Per result, whether it is such a result passing a buffer on, which holds
     // no bytes of its own.
@@ -341,7 +362,7 @@ FailureOr<PressureRepair> pressureRepair(const MemoryAccount &account,
 // plan's bound parts `parts`, one description per difference, empty when they
 // agree:
 //  - each kernel step's operand and result tiles against the local types of
-//    its part's assignment;
+//    its part's assignment, except those held as a fused view's input;
 //  - each edge's copy against whether its part moves data between devices:
 //    reduces over a mesh digit, or holds a mesh digit on one side only, in
 //    another dimension, or at another stride. A copy the account holds where

@@ -2,26 +2,26 @@
 
 // An optimization barrier's result is the buffer of the value it passes
 // through, so the memory account holds no second tensor for it. The program:
-// k1 negates main's argument a into x, the barrier's kernel passes x through
-// as b, and k3 adds exp(b) and x into y, which main returns. Every tensor is
+// k1 doubles main's argument a into x, the barrier's kernel passes x through
+// as b, and k3 adds b * b and x into y, which main returns. Every tensor is
 // 8x16 f32, 512 bytes, and nothing is sharded. x is held from k1 to k3, read
-// both directly and as b; b adds nothing. exp(b) never leaves k3, so it is
-// k3's buffer:
+// both directly and as b; b adds nothing. b * b is a fused view
+// (FusionViews.h), as k3's operand b is held anyway, so k3 holds no buffer:
 //  - k1: a + x = 1024;
 //  - barrier: a + x = 1024;
-//  - k3: a + x + y + exp(b) = 2048;
+//  - k3: a + x + y = 1536;
 //  - end: a + y = 1024.
 // CHECK: remark: memory: capacity none
 // CHECK-NEXT: point 0 step 0: held 1024 copies []{{$}}
 // CHECK-NEXT: point 1 step 1: held 1024 copies []{{$}}
-// CHECK-NEXT: point 2 step 2: held 2048 buffers 512 copies []{{$}}
+// CHECK-NEXT: point 2 step 2: held 1536 copies []{{$}}
 // CHECK-NEXT: point 3 end: held 1024 copies []{{$}}
 // CHECK: remark: memory matches the parts
 module @barrier_memory {
   func.func public @main(%a: tensor<8x16xf32>) -> tensor<8x16xf32> {
-    %x = stablehlo.negate %a : tensor<8x16xf32>
+    %x = stablehlo.add %a, %a : tensor<8x16xf32>
     %b = stablehlo.optimization_barrier %x : tensor<8x16xf32>
-    %z = stablehlo.exponential %b : tensor<8x16xf32>
+    %z = stablehlo.multiply %b, %b : tensor<8x16xf32>
     %y = stablehlo.add %z, %x : tensor<8x16xf32>
     return %y : tensor<8x16xf32>
   }

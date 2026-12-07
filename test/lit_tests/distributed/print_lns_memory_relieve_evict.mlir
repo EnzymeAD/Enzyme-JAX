@@ -47,10 +47,11 @@ module {
 
 // relieve_evict_pair: main's 1 KiB argument w (axis 1) is read through an edge
 // as axis 0 and broadcast along axis 2 (size 2) before a reduction over axis 0.
-// Axes 0 and 2 conflict. The broadcast b (2048 bytes, axes 0 and 2) is read
-// by the reduction in its own kernel, so it is that kernel's buffer. Under the
-// given [2:{2}], which halves b and the 8-byte result, the points hold 1028,
-// 2056 and 1028 bytes, against a capacity of 1600 (violation 456). As in
+// Axes 0 and 2 conflict. The broadcast, doubled twice, is b (2048 bytes, axes
+// 0 and 2; the broadcast and the first doubling are fused views), read by the
+// reduction in its own kernel, so it is that kernel's buffer. Under the given
+// [2:{2}], which halves b and the 8-byte result, the points hold 1028, 2056
+// and 1028 bytes, against a capacity of 1600 (violation 456). As in
 // relieve_pair, either of axes 0 and 1 alone holds a copy across the edge and
 // raises the violation; the pair, seated in the one group in place of axis 2,
 // moves nothing, halves w and b, and fits (516, 1548 and 528).
@@ -61,7 +62,9 @@ module {
   sdy.mesh @mesh = <["x"=2]>
   func.func @main(%w: tensor<256xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<2xf32>) {
     %w2 = stablehlo.custom_call @enzymexla_reshard_point(%w) {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>, sdy.sharding_rule = #sdy.op_sharding_rule<([i])->([j]) {i=256, j=256}, custom>} : (tensor<256xf32>) -> tensor<256xf32>
-    %b = stablehlo.broadcast_in_dim %w2, dims = [0] : (tensor<256xf32>) -> tensor<256x2xf32>
+    %bv = stablehlo.broadcast_in_dim %w2, dims = [0] : (tensor<256xf32>) -> tensor<256x2xf32>
+    %bd = stablehlo.add %bv, %bv : tensor<256x2xf32>
+    %b = stablehlo.add %bd, %bd : tensor<256x2xf32>
     %zero = stablehlo.constant dense<0.0> : tensor<f32>
     %r = stablehlo.reduce(%b init: %zero) applies stablehlo.add across dimensions = [0] : (tensor<256x2xf32>, tensor<f32>) -> tensor<2xf32>
     return %r : tensor<2xf32>
@@ -71,12 +74,12 @@ module {
 // -----
 
 // relieve_fewest: a 2x4 tensor (axes 0 and 1) is moved across an edge (axis 0
-// becomes axis 2) and summed to a 4-element s (axis 1), which is broadcast to
-// a 16 KiB tensor b (axes 1 and 3), whose exponential e is moved (axis 3
-// becomes axis 4) before a sum. b is read only in its own kernel, so it is
-// that kernel's buffer, and that point holds 32792 bytes against a capacity of
-// 20000. The given [2:{0}] shards only the first tensor, held where nothing
-// overflows. A digit of axis 1 halves b and e whether it joins group 0,
+// becomes axis 2) and summed to a 4-element s (axis 1), which is broadcast
+// and doubled twice into a 16 KiB tensor b (axes 1 and 3), whose square e is
+// moved (axis 3 becomes axis 4) before a sum. b is read only in its own
+// kernel, so it is that kernel's buffer, and that point holds 32792 bytes
+// against a capacity of 20000. The given [2:{0}] shards only the first
+// tensor, held where nothing overflows. A digit of axis 1 halves b and e whether it joins group 0,
 // evicting axis 0, or a new group, so the two relieve exactly the same. The
 // one that evicts nothing is taken, though group 0 comes first.
 // FEWEST: :[[@LINE+3]]:1: remark: relief of [2:{0}] to 20000
@@ -89,8 +92,10 @@ module {
     %t = stablehlo.broadcast_in_dim %x, dims = [] : (tensor<f32>) -> tensor<2x4xf32>
     %t2 = stablehlo.custom_call @enzymexla_reshard_point(%t) {sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([k, j]) {i=2, j=4, k=2}, custom>} : (tensor<2x4xf32>) -> tensor<2x4xf32>
     %s = stablehlo.reduce(%t2 init: %zero) applies stablehlo.add across dimensions = [0] : (tensor<2x4xf32>, tensor<f32>) -> tensor<4xf32>
-    %b = stablehlo.broadcast_in_dim %s, dims = [0] : (tensor<4xf32>) -> tensor<4x1024xf32>
-    %e = stablehlo.exponential %b : tensor<4x1024xf32>
+    %bv = stablehlo.broadcast_in_dim %s, dims = [0] : (tensor<4xf32>) -> tensor<4x1024xf32>
+    %bd = stablehlo.add %bv, %bv : tensor<4x1024xf32>
+    %b = stablehlo.add %bd, %bd : tensor<4x1024xf32>
+    %e = stablehlo.multiply %b, %b : tensor<4x1024xf32>
     %e2 = stablehlo.custom_call @enzymexla_reshard_point(%e) {sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([i, k]) {i=4, j=1024, k=1024}, custom>} : (tensor<4x1024xf32>) -> tensor<4x1024xf32>
     %r = stablehlo.reduce(%e2 init: %zero) applies stablehlo.add across dimensions = [0, 1] : (tensor<4x1024xf32>, tensor<f32>) -> tensor<f32>
     return %r : tensor<f32>

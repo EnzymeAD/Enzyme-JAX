@@ -116,13 +116,14 @@ module @in_place_other_reader_first {
 //  - negate: 580 + x = 1092;
 //  - barrier: 1092;
 //  - update: x + y = 1604;
-//  - exponential and add, one kernel: x + y + w, and z as its buffer = 2628;
+//  - exponential and add, one kernel: x + y + w = 2116, z being a fused view
+//    (FusionViews.h) the add reads;
 //  - end: arguments + w = 1092.
 // CHECK-LABEL: remark: memory: capacity none
 // CHECK-NEXT: point 0 step 0: held 1092 copies []{{$}}
 // CHECK-NEXT: point 1 step 1: held 1092 copies []{{$}}
 // CHECK-NEXT: point 2 step 3: held 1604 copies []{{$}}
-// CHECK-NEXT: point 3 step 5: held 2628 buffers 512 copies []{{$}}
+// CHECK-NEXT: point 3 step 5: held 2116 copies []{{$}}
 // CHECK-NEXT: point 4 end: held 1092 copies []{{$}}
 // CHECK: remark: memory matches the parts
 module @negative_dependent_reader_after {
