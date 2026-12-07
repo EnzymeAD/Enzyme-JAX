@@ -1287,10 +1287,10 @@ struct ShardingCustomCallConversion
   }
 };
 
-/// Converts the types of the values an op carries through its regions (a
-/// loop's carried values, the values a region returns), leaving what it
-/// computes unchanged. The regions move to the rebuilt op and their block
-/// arguments take the packed types.
+/// Converts the types of the values an op carries through itself or its
+/// regions (an optimization barrier's operands, a loop's carried values, the
+/// values a region returns), leaving what it computes unchanged. The regions
+/// move to the rebuilt op and their block arguments take the packed types.
 template <typename OpTy>
 struct StructuralOpConversion : public OpConversionPattern<OpTy> {
   using OpConversionPattern<OpTy>::OpConversionPattern;
@@ -1432,7 +1432,8 @@ struct LowerComplexOperationsPass
         stablehlo::BroadcastInDimOp, stablehlo::PadOp, stablehlo::ReshapeOp,
         stablehlo::DynamicSliceOp, stablehlo::ConcatenateOp, chlo::ConjOp,
         stablehlo::SelectOp, stablehlo::DynamicUpdateSliceOp,
-        stablehlo::GatherOp, stablehlo::CollectivePermuteOp>(isLegalOp);
+        stablehlo::GatherOp, stablehlo::CollectivePermuteOp,
+        stablehlo::OptimizationBarrierOp>(isLegalOp);
     // A loop or case whose regions carry complex values converts with them,
     // terminators included. Other region-holding ops either rebuild their
     // bodies (sums) or keep them whole.
@@ -1540,8 +1541,9 @@ struct LowerComplexOperationsPass
     patterns
         .add<AllReduceOpConversion, StructuralOpConversion<stablehlo::WhileOp>,
              StructuralOpConversion<stablehlo::CaseOp>,
-             StructuralOpConversion<stablehlo::ReturnOp>>(typeConverter,
-                                                          context);
+             StructuralOpConversion<stablehlo::ReturnOp>,
+             StructuralOpConversion<stablehlo::OptimizationBarrierOp>>(
+            typeConverter, context);
 
     if (packFunctionBoundaries) {
       populateFunctionOpInterfaceTypeConversionPattern<func::FuncOp>(

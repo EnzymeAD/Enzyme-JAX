@@ -507,6 +507,39 @@ func.func @collective_permute(%re: tensor<3xf32>, %im: tensor<3xf32>) -> tensor<
   return %0 : tensor<3xcomplex<f32>>
 }
 
+// An optimization barrier carries the packed values.
+// FIRST-LABEL: func.func @optimization_barrier_complex(
+// FIRST: %[[B:.*]]:2 = stablehlo.optimization_barrier %{{.*}}, %{{.*}} : tensor<2x3xf32>, tensor<2x3xf32>
+// FIRST-DAG: stablehlo.slice %[[B]]#0 [0:1, 0:3]
+// FIRST-DAG: stablehlo.slice %[[B]]#1 [0:1, 0:3]
+// LAST-LABEL: func.func @optimization_barrier_complex(
+// LAST: %[[B:.*]]:2 = stablehlo.optimization_barrier %{{.*}}, %{{.*}} : tensor<3x2xf32>, tensor<3x2xf32>
+// LAST-DAG: stablehlo.slice %[[B]]#0 [0:3, 0:1]
+// LAST-DAG: stablehlo.slice %[[B]]#1 [0:3, 0:1]
+func.func @optimization_barrier_complex(%re: tensor<3xf32>, %im: tensor<3xf32>) -> tensor<3xcomplex<f32>> {
+  %c = stablehlo.complex %re, %im : tensor<3xcomplex<f32>>
+  %d = stablehlo.add %c, %c : tensor<3xcomplex<f32>>
+  %0:2 = stablehlo.optimization_barrier %c, %d : tensor<3xcomplex<f32>>, tensor<3xcomplex<f32>>
+  %1 = stablehlo.add %0#0, %0#1 : tensor<3xcomplex<f32>>
+  return %1 : tensor<3xcomplex<f32>>
+}
+
+// An optimization barrier over complex and real values packs only the
+// complex ones.
+// FIRST-LABEL: func.func @optimization_barrier_mixed(
+// FIRST-SAME: %[[R:[^:]*]]: tensor<4xf32>
+// FIRST: %[[B:.*]]:2 = stablehlo.optimization_barrier %[[R]], %{{.*}} : tensor<4xf32>, tensor<2x3xf32>
+// FIRST: return %{{.*}}, %[[B]]#0 : tensor<3xcomplex<f32>>, tensor<4xf32>
+// LAST-LABEL: func.func @optimization_barrier_mixed(
+// LAST-SAME: %[[R:[^:]*]]: tensor<4xf32>
+// LAST: %[[B:.*]]:2 = stablehlo.optimization_barrier %[[R]], %{{.*}} : tensor<4xf32>, tensor<3x2xf32>
+// LAST: return %{{.*}}, %[[B]]#0 : tensor<3xcomplex<f32>>, tensor<4xf32>
+func.func @optimization_barrier_mixed(%re: tensor<3xf32>, %im: tensor<3xf32>, %r: tensor<4xf32>) -> (tensor<3xcomplex<f32>>, tensor<4xf32>) {
+  %c = stablehlo.complex %re, %im : tensor<3xcomplex<f32>>
+  %0:2 = stablehlo.optimization_barrier %r, %c : tensor<4xf32>, tensor<3xcomplex<f32>>
+  return %0#1, %0#0 : tensor<3xcomplex<f32>>, tensor<4xf32>
+}
+
 // A complex product is four real products of the parts:
 // (a + ib)(c + id) = (ac - bd) + i(ad + bc).
 // FIRST-LABEL: func.func @dot_general(
