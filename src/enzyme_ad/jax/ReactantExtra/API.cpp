@@ -613,8 +613,10 @@ REACTANT_ABI void ProfilerSessionCollectData(tsl::ProfilerSession *session,
   auto status = session->CollectData(&xspace);
   if (!status.ok())
     ReactantThrowError("cannot collect data for profiler");
-  tsl::profiler::ExportToTensorBoard(xspace, path,
-                                     /*also_export_trace_json*/ true);
+  status = tsl::profiler::ExportToTensorBoard(xspace, path,
+                                              /*also_export_trace_json*/ true);
+  if (!status.ok())
+    ReactantThrowError(status.ToString().c_str());
 }
 
 REACTANT_ABI void ProfilerSessionDelete(tsl::ProfilerSession *session) {
@@ -4822,7 +4824,10 @@ public:
                                gpu_performance_model_cache_) {}
 
   void RunAnalysisOnHloModule(std::shared_ptr<xla::HloModule> hlo_module) {
-    hlo_module->entry_computation()->Accept(&gpu_hlo_cost_analysis_);
+    auto status =
+        hlo_module->entry_computation()->Accept(&gpu_hlo_cost_analysis_);
+    if (!status.ok())
+      ReactantThrowError(status.ToString().c_str());
     ran_analysis_ = true;
   }
 
