@@ -464,30 +464,67 @@ static JITFusionInfo collectAdjacentFusionInfo(enzymexla::JITCallOp firstCall,
   return info;
 }
 
-static void mapCallInputs(LLVM::LLVMFuncOp wrapperFunc,
-                          LLVM::LLVMFuncOp fusedFunc,
-                          ArrayRef<unsigned> operandSlots, IRMapping &mapping) {
-  // Bind source wrapper arguments to their physical fused pointers.
+// Calls `fn` with each wrapper argument that is bound to a fused slot, and
+// that slot: inputs through `operandSlots`, appended result pointers through
+// `resultSlotMap`.
+static void
+forEachMappedWrapperArg(enzymexla::JITCallOp call, LLVM::LLVMFuncOp wrapperFunc,
+                        ArrayRef<unsigned> operandSlots,
+                        const DenseMap<Value, unsigned> &resultSlotMap,
+                        function_ref<void(BlockArgument, unsigned)> fn) {
   for (auto [argIdx, slot] : llvm::enumerate(operandSlots))
-    mapping.map(wrapperFunc.getArgument(argIdx), fusedFunc.getArgument(slot));
-}
+    fn(wrapperFunc.getArgument(argIdx), slot);
 
-static void mapCallResults(enzymexla::JITCallOp call,
-                           LLVM::LLVMFuncOp wrapperFunc,
-                           LLVM::LLVMFuncOp fusedFunc,
-                           const DenseMap<Value, unsigned> &resultSlotMap,
-                           IRMapping &mapping) {
   // JIT results name their aliased operand pointers, not LLVM return values.
   for (auto [resultIdx, result] : llvm::enumerate(call.getResults())) {
     auto slot = resultSlotMap.find(result);
     assert(slot != resultSlotMap.end() && "fusion mapping was not validated");
-    Value mappedResult = fusedFunc.getArgument(slot->second);
-
-    // Map an appended result pointer when the wrapper ABI contains one.
+    // Only map an appended result pointer when the wrapper ABI contains one.
     unsigned wrapperArgIdx = call.getNumOperands() + resultIdx;
     if (wrapperArgIdx < wrapperFunc.getNumArguments())
-      mapping.map(wrapperFunc.getArgument(wrapperArgIdx), mappedResult);
+      fn(wrapperFunc.getArgument(wrapperArgIdx), slot->second);
   }
+}
+
+// Types each fused slot as the pointer type of the wrapper arguments bound to
+// it. Slots whose wrappers disagree on the address space, or that no wrapper
+// argument uses, take the default address space.
+static SmallVector<Type> computeFusedArgTypes(const JITFusionInfo &info,
+                                              MLIRContext *context) {
+  auto defaultType = LLVM::LLVMPointerType::get(context);
+  SmallVector<Type> types(info.fusedArgs.size());
+  for (auto [call, wrapperFunc, operandSlots] : llvm::zip_equal(
+           info.fusionCalls, info.fusionFuncs, info.callOperandSlots)) {
+    forEachMappedWrapperArg(call, wrapperFunc, operandSlots, info.resultSlotMap,
+                            [&](BlockArgument arg, unsigned slot) {
+                              if (!types[slot])
+                                types[slot] = arg.getType();
+                              else if (types[slot] != arg.getType())
+                                types[slot] = defaultType;
+                            });
+  }
+  for (Type &type : types)
+    if (!type)
+      type = defaultType;
+  return types;
+}
+
+// Binds the wrapper arguments to their fused pointers. A fused pointer in a
+// different address space is cast at the current insertion point.
+static void mapWrapperArgs(RewriterBase &rewriter, enzymexla::JITCallOp call,
+                           LLVM::LLVMFuncOp wrapperFunc,
+                           LLVM::LLVMFuncOp fusedFunc,
+                           ArrayRef<unsigned> operandSlots,
+                           const DenseMap<Value, unsigned> &resultSlotMap,
+                           IRMapping &mapping) {
+  forEachMappedWrapperArg(call, wrapperFunc, operandSlots, resultSlotMap,
+                          [&](BlockArgument arg, unsigned slot) {
+                            Value fusedArg = fusedFunc.getArgument(slot);
+                            if (fusedArg.getType() != arg.getType())
+                              fusedArg = rewriter.create<LLVM::AddrSpaceCastOp>(
+                                  arg.getLoc(), arg.getType(), fusedArg);
+                            mapping.map(arg, fusedArg);
+                          });
 }
 
 // Purity is preserved only when every original call declares it.
@@ -521,9 +558,9 @@ LogicalResult rewriteFusion(RewriterBase &rewriter, JITFusionInfo &fusionInfo) {
   for (Operation *op : fusionInfo.opsToMove)
     rewriter.moveOpBefore(op, firstCall);
 
-  // The JIT wrapper ABI passes every tensor or scalar buffer as !llvm.ptr.
-  SmallVector<Type> llvmArgTypes(
-      fusedArgs.size(), LLVM::LLVMPointerType::get(rewriter.getContext()));
+  // The JIT wrapper ABI passes every tensor or scalar buffer as a pointer.
+  SmallVector<Type> llvmArgTypes =
+      computeFusedArgTypes(fusionInfo, rewriter.getContext());
 
   std::string fusedName =
       getAvailableFusedName(module, buildFusedName(fusionCalls));
@@ -556,9 +593,8 @@ LogicalResult rewriteFusion(RewriterBase &rewriter, JITFusionInfo &fusionInfo) {
       // Wrapper arguments are reused SSA keys, so each clone needs a fresh map.
       IRMapping mapping;
 
-      mapCallInputs(wrapperFunc, fusedFunc, fusionInfo.callOperandSlots[i],
-                    mapping);
-      mapCallResults(call, wrapperFunc, fusedFunc, resultSlotMap, mapping);
+      mapWrapperArgs(rewriter, call, wrapperFunc, fusedFunc,
+                     fusionInfo.callOperandSlots[i], resultSlotMap, mapping);
 
       for (auto &op : wrapperFunc.front().without_terminator())
         rewriter.clone(op, mapping);
