@@ -181,3 +181,10 @@ module @negative_after_later attributes {distributed.test_chunk_runs = "launch 1
 // expected-error @below {{event 'e' has more than one supplier}}
 module @negative_two_suppliers attributes {distributed.test_chunk_runs = "launch 1000; link x 1; op p seconds 1; op q seconds 1; event e uses x:1 latency 1 after p,q"} {
 }
+
+// -----
+
+// The overlap is one of the mesh's modes.
+// expected-error @below {{expected 'overlap <none|emit|backend>'}}
+module @negative_bad_overlap attributes {distributed.test_chunk_runs = "launch 1000; overlap sometimes"} {
+}

@@ -139,6 +139,13 @@ struct CommEvent {
   // supplier: it is released once both have finished. An earlier event; none
   // in boundEvents' lists.
   std::optional<unsigned> issueAfter = {};
+  // In a list built by `expand` (ChunkRuns.h), for a chain head's chunk
+  // when the chain's chunks are collectives of their own: the chain's last
+  // steps in the chunk before it, one per branch. It is released only once
+  // they have finished, so the chain's chunks go one after another, each
+  // paying the chain's whole latency. Earlier events; none outside expanded
+  // lists.
+  llvm::SmallVector<unsigned, 1> previousChunks = {};
 };
 
 // The mesh digits of each atom's physical axis whose strides lie within the
