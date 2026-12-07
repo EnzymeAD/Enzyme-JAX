@@ -7,7 +7,7 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh8 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e11, 1.0e9, 1.0e9], device_flops = 1.0e13, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=20 search-moves=100 gain-links=random search-seed=2 log-progress=true" %s > %t.first 2>&1
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh8 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e11, 1.0e9, 1.0e9], device_flops = 1.0e13, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="search-rollouts=20 search-moves=100 gain-links=random search-seed=2 log-progress=true" %s > %t.second 2>&1
 // RUN: FileCheck %s --check-prefix=SAME_SEED < %t.first
-// RUN: diff %t.first %t.second
+// RUN: diff <(sed 's/, [0-9.]* s CPU$//' %t.first) <(sed 's/, [0-9.]* s CPU$//' %t.second)
 // RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh8 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e11, 1.0e9, 1.0e9], device_flops = 1.0e13, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-search-strategies="gain-links=fastest" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN
 
 // The search's gain-links option, which selects how the repairs' gain
@@ -25,7 +25,7 @@
 // RANDOM: "estimates":{"gains":{{[1-9][0-9]*}},"links":"random",
 
 // Two searches with random links and one seed print the same progress, winner
-// and counters.
+// and counters, all but the end line's CPU seconds.
 // SAME_SEED: distributed-search-strategies: lns: {{[0-9]+}} rollouts, {{[0-9]+}} moves,
 
 // UNKNOWN: error: distributed-search-strategies: unknown gain-links 'fastest' (known: median, hinted, optimistic, random)
