@@ -20,6 +20,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/ExportedModules.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ExportedRegions.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/ExportedScore.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/FusionViews.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/HloCollectiveDecoding.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/KernelCostQuery.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LnsEvents.h"
@@ -213,7 +214,8 @@ llvm::json::Object heavyJson(const Score &score, double share,
 // local types (LnsMemory.h). The points are the regions in program order, so
 // a value is held where the program has it live:
 //  - an argument is held at every point;
-//  - a region's output is held from its region to its last reader;
+//  - a region's output (RegionBuffers.h) is held from its region to its last
+//    reader;
 //  - a collective's output is a new buffer, held from the first region after
 //    the collective (or the last region, if none follows) to its last reader;
 //  - a collective's operands are held while it is in flight: through the
@@ -223,6 +225,8 @@ llvm::json::Object heavyJson(const Score &score, double share,
 //  - a region's own buffers (RegionBuffers.h), the values it makes and reads
 //    itself, are held op by op within it, so its point also holds the most
 //    they hold at one of its ops;
+//  - a fused view that is not materialized (FusionViews.h) is no buffer: its
+//    readers read its input, which is held until the last of them;
 //  - a stablehlo.optimization_barrier's result is the buffer of the value it
 //    passes through, as XLA gives it: when that value is held by a rule above,
 //    the result adds nothing and that value is held until the last reader of
@@ -246,10 +250,11 @@ struct Memory {
   std::optional<uint64_t> capacity;
 };
 
-// The most bytes `region`'s own buffers hold at one of its ops.
-double buffersHeld(const ExportedRegion &region) {
+// The most bytes `buffers`, a region's own, hold at one of its ops.
+double buffersHeld(const ExportedRegion &region,
+                   ArrayRef<RegionBuffer> buffers) {
   SmallVector<double> live(region.ops.size() + 1, 0);
-  for (const RegionBuffer &buffer : regionBuffers(region.ops)) {
+  for (const RegionBuffer &buffer : buffers) {
     double bytes = staticTensorBytes(buffer.value.getType()).value_or(0);
     live[buffer.first] += bytes;
     live[buffer.last + 1] -= bytes;
@@ -269,10 +274,16 @@ Memory peakMemory(const Score &score, func::FuncOp entry,
   unsigned last = cut.regions.empty() ? 0 : cut.regions.size() - 1;
   Block &body = entry.getBody().front();
   Operation *terminator = body.getTerminator();
+  FusedViews views;
+  SmallVector<RegionMemory> regionMemory;
+  for (const ExportedRegion &region : cut.regions)
+    regionMemory.push_back(regionBuffers(region.ops, views));
 
   // A member's point is its region, and a collective's the first region
   // after it.
   auto pointOf = [&](Operation *op) -> unsigned {
+    if (op == terminator)
+      return last;
     if (auto it = cut.regionOf.find(op); it != cut.regionOf.end())
       return it->second;
     return std::min(cut.regionsBefore.lookup(op), last);
@@ -288,18 +299,22 @@ Memory peakMemory(const Score &score, func::FuncOp entry,
       until = it->second > 0 ? std::min(it->second - 1, last) : 0;
     inFlightUntil[op] = std::max(pointOf(op), until);
   }
-  // The last point at which `op` reads its operands.
-  auto readsUntil = [&](Operation *op) -> unsigned {
-    if (op == terminator)
-      return last;
+  auto readerOf = [&](OpOperand *read) {
+    return body.findAncestorOpInBlock(*read->getOwner());
+  };
+  // The last point at which `read` reads its value.
+  auto readsUntil = [&](OpOperand *read) -> unsigned {
+    Operation *op = readerOf(read);
     if (auto it = inFlightUntil.find(op); it != inFlightUntil.end())
       return it->second;
     return pointOf(op);
   };
+  // The last point reading `value`, through the views of it that hold no
+  // buffer (FusionViews.h).
   auto lastReader = [&](Value value) {
     unsigned point = 0;
-    for (Operation *user : value.getUsers())
-      point = std::max(point, readsUntil(body.findAncestorOpInBlock(*user)));
+    for (OpOperand *read : views.viewedReads(value))
+      point = std::max(point, readsUntil(read));
     return point;
   };
 
@@ -331,10 +346,15 @@ Memory peakMemory(const Score &score, func::FuncOp entry,
   for (Value result : terminator->getOperands())
     memory.results += bytesOf(result);
 
-  // A value returned in a donated argument's buffer adds nothing there.
+  // A value returned in a donated argument's buffer adds nothing there. A
+  // returned alias view (FusionViews.h) is its input's buffer.
   auto donatedValue = [&](Value value) {
     return llvm::any_of(terminator->getOpOperands(), [&](OpOperand &use) {
-      return use.get() == value &&
+      Value returned = use.get();
+      for (Operation *op = returned.getDefiningOp(); op && isAliasView(op);
+           op = returned.getDefiningOp())
+        returned = op->getOperand(0);
+      return returned == value &&
              donatedResults.contains(use.getOperandNumber());
     });
   };
@@ -342,7 +362,7 @@ Memory peakMemory(const Score &score, func::FuncOp entry,
   // result passing its buffer on (a barrier's or an in-place update's) is
   // read.
   DenseSet<Value> heldValues;
-  for (const ExportedRegion &region : cut.regions)
+  for (const RegionMemory &region : regionMemory)
     heldValues.insert(region.outputs.begin(), region.outputs.end());
   for (const ScoredCollective &collective : score.collectives)
     heldValues.insert(collective.op->getResults().begin(),
@@ -365,18 +385,28 @@ Memory peakMemory(const Score &score, func::FuncOp entry,
     return passed != value &&
            (isa<BlockArgument>(passed) || heldValues.contains(passed));
   };
+  // The results passing a buffer on that their region doesn't hold
+  // (RegionMemory::outputs leaves them out): those its outputs list or that
+  // are read past it through views.
+  SmallVector<std::pair<Value, unsigned>> passingOutputs;
+  for (auto [index, region] : llvm::enumerate(cut.regions))
+    for (Operation *op : region.ops)
+      for (Value result : op->getResults())
+        if (passedValue(result) != result &&
+            (llvm::is_contained(region.outputs, result) ||
+             lastReader(result) > index))
+          passingOutputs.push_back({result, index});
   DenseMap<Value, unsigned> aliasLastReader;
   // Values whose buffer is returned, through a result passing it on, in a
   // donated argument's buffer.
   DenseSet<Value> donatedThroughAlias;
-  for (const ExportedRegion &region : cut.regions)
-    for (Value output : region.outputs)
-      if (heldElsewhere(output)) {
-        unsigned &point = aliasLastReader[passedValue(output)];
-        if (donatedValue(output))
-          donatedThroughAlias.insert(passedValue(output));
-        point = std::max(point, lastReader(output));
-      }
+  for (auto [output, index] : passingOutputs)
+    if (heldElsewhere(output)) {
+      unsigned &point = aliasLastReader[passedValue(output)];
+      if (donatedValue(output))
+        donatedThroughAlias.insert(passedValue(output));
+      point = std::max(point, lastReader(output));
+    }
   auto holdValue = [&](Value value, unsigned first) {
     double bytes = bytesOf(value);
     unsigned to =
@@ -385,16 +415,18 @@ Memory peakMemory(const Score &score, func::FuncOp entry,
     if (!donatedValue(value) && !donatedThroughAlias.contains(value))
       hold(donated, bytes, first, to);
   };
-  for (auto [index, region] : llvm::enumerate(cut.regions))
+  for (auto [index, region] : llvm::enumerate(regionMemory))
     for (Value output : region.outputs)
-      if (!heldElsewhere(output))
-        holdValue(output, index);
+      holdValue(output, index);
+  for (auto [output, index] : passingOutputs)
+    if (!heldElsewhere(output))
+      holdValue(output, index);
   for (const ScoredCollective &collective : score.collectives)
     for (Value result : collective.op->getResults())
       holdValue(result, pointOf(collective.op));
   // A buffer is never returned, so donation doesn't change it.
   for (auto [index, region] : llvm::enumerate(cut.regions)) {
-    double bytes = buffersHeld(region);
+    double bytes = buffersHeld(region, regionMemory[index].buffers);
     hold(plain, bytes, index, index);
     hold(donated, bytes, index, index);
   }

@@ -5,6 +5,7 @@
 #include "src/enzyme_ad/jax/Dialect/Distributed/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/OpAssignments.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
+#include "src/enzyme_ad/jax/Passes/Distributed/FusionViews.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/LogicalAxisOverlap.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/RegionBuffers.h"
 
@@ -18,6 +19,7 @@
 #include <cassert>
 #include <cmath>
 #include <map>
+#include <memory>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -176,19 +178,123 @@ public:
     return found->second;
   }
 
+  // Kernel step `step`'s fused views (FusionViews.h). Its terminator's read
+  // materializes the view it reads where the result it yields is read where
+  // it can't be fused (materializedDownstream), or where the view reads
+  // several inputs, since a kernel's result passes at most one buffer on.
+  FusedViews &viewsOf(unsigned step) {
+    std::unique_ptr<FusedViews> &views = viewsOfStep[step];
+    if (!views)
+      views = std::make_unique<FusedViews>([this, step](OpOperand &read) {
+        return isa<DistributedYieldOp>(read.getOwner()) &&
+               (readsSeveralInputs(read.get()) ||
+                materializedDownstream(step, read.getOperandNumber()));
+      });
+    return *views;
+  }
+
+  // Whether `value` is an elementwise op of several inputs, or a chain of
+  // one-input fused views of one.
+  static bool readsSeveralInputs(Value value) {
+    while (Operation *op = value.getDefiningOp()) {
+      if (!isFusedView(op))
+        return false;
+      if (op->getNumOperands() > 1)
+        return true;
+      value = op->getOperand(0);
+    }
+    return false;
+  }
+
+  // Whether some reader of result `result` of step `step` can't fuse it:
+  // `end`, or a kernel whose body materializes its operand
+  // (FusionViews.h::isMaterialized), read directly or through edges, which
+  // are taken to alias it.
+  bool materializedDownstream(unsigned step, unsigned result) {
+    auto [found, inserted] =
+        materializedDownstreamOf.try_emplace({step, result}, false);
+    if (!inserted)
+      return found->second;
+    bool materialized = false;
+    for (unsigned reader : readers.lookup({step, result})) {
+      const Step &readerStep = order.steps[reader];
+      if (readerStep.kind == Step::Kind::Edge)
+        materialized = materializedDownstream(reader, 0);
+      else if (readerStep.kind == Step::Kind::End)
+        materialized = true;
+      else if (readerStep.kind == Step::Kind::Kernel) {
+        Block &body =
+            cast<DistributedKernelOp>(readerStep.op).getBody().front();
+        for (auto [operand, input] : llvm::enumerate(readerStep.operandInputs))
+          if (readerStep.inputs[input] == Producer{step, result} &&
+              viewsOf(reader).isMaterialized(body.getArgument(operand)))
+            materialized = true;
+      }
+      if (materialized)
+        break;
+    }
+    return materializedDownstreamOf[{step, result}] = materialized;
+  }
+
+  // What kernel step `step`'s body value `value` is a buffer of: the body
+  // value it is walked back to through the fused views of it that are not
+  // materialized (FusionViews.h) and the results passing a buffer on
+  // (passedOn). Whether a view was among them.
+  std::pair<Value, bool> bufferRoot(unsigned step, Value value) {
+    bool viewed = false;
+    while (true) {
+      Operation *op = value.getDefiningOp();
+      if (op && op->getNumOperands() == 1 &&
+          viewsOf(step).isUnmaterializedView(op)) {
+        value = op->getOperand(0);
+        viewed = true;
+      } else if (Value passed = passedOn(step, value)) {
+        value = passed;
+      } else {
+        return {value, viewed};
+      }
+    }
+  }
+
+  // Per result of kernel step `step`, the operand a fused view of which it
+  // is (bufferRoot); none for a result that is no view of an operand. The view
+  // lasts until viewedOperands is next called.
+  llvm::ArrayRef<std::optional<unsigned>> viewedOperands(unsigned step) {
+    auto [found, inserted] = viewedOperandsOf.try_emplace(step);
+    if (!inserted)
+      return found->second;
+    Operation *yield = cast<DistributedKernelOp>(order.steps[step].op)
+                           .getBody()
+                           .front()
+                           .getTerminator();
+    for (Value value : yield->getOperands()) {
+      std::optional<unsigned> &operand = found->second.emplace_back();
+      auto [root, viewed] = bufferRoot(step, value);
+      if (auto argument = dyn_cast<BlockArgument>(root); argument && viewed)
+        operand = argument.getArgNumber();
+    }
+    return found->second;
+  }
+
   // Appends the steps other than `skip` reading result `result` of step
   // `step`, directly or through edges, once per read. A reader edge counts as
   // reading wherever its own output is read, since it may alias the result. So
   // does a reader kernel's result passing the result's buffer on, since it is
-  // the same buffer.
+  // the same buffer, or being a fused view of it, since its readers read it.
+  // With `edges`, a reader edge is appended there instead and not followed.
   void appendReadingSteps(unsigned step, unsigned result,
                           std::optional<unsigned> skip,
-                          llvm::SmallVector<unsigned> &steps) {
+                          llvm::SmallVector<unsigned> &steps,
+                          llvm::SmallVector<unsigned> *edges = nullptr) {
     for (unsigned reader : readers.lookup({step, result})) {
       if (reader == skip)
         continue;
-      steps.push_back(reader);
       const Step &readerStep = order.steps[reader];
+      if (readerStep.kind == Step::Kind::Edge && edges) {
+        edges->push_back(reader);
+        continue;
+      }
+      steps.push_back(reader);
       if (readerStep.kind == Step::Kind::Edge) {
         appendReadingSteps(reader, 0, skip, steps);
         continue;
@@ -198,31 +304,38 @@ public:
       // A copy: the recursion may grow passedOperandsOf and move its values.
       llvm::SmallVector<std::optional<unsigned>> passedOperandsOfReader(
           passedOperands(reader));
-      for (auto [passed, operand] : llvm::enumerate(passedOperandsOfReader))
-        if (operand && readerStep.inputs[readerStep.operandInputs[*operand]] ==
-                           Producer{step, result})
-          appendReadingSteps(reader, passed, skip, steps);
+      llvm::SmallVector<std::optional<unsigned>> viewedOperandsOfReader(
+          viewedOperands(reader));
+      for (auto [passed, operands] : llvm::enumerate(
+               llvm::zip_equal(passedOperandsOfReader, viewedOperandsOfReader)))
+        for (std::optional<unsigned> operand :
+             {std::get<0>(operands), std::get<1>(operands)})
+          if (operand &&
+              readerStep.inputs[readerStep.operandInputs[*operand]] ==
+                  Producer{step, result}) {
+            appendReadingSteps(reader, passed, skip, steps, edges);
+            break;
+          }
     }
   }
 
-  // The points reading result `result` of step `step` (appendReadingSteps),
-  // rising.
-  llvm::SmallVector<unsigned> readingPoints(unsigned step, unsigned result) {
-    llvm::SmallVector<unsigned> steps;
-    appendReadingSteps(step, result, std::nullopt, steps);
-    llvm::SmallVector<unsigned> points;
+  // The uses of result `result` of step `step` short of edges: the last
+  // point of a kernel or `end` reading it, directly or through kernel results
+  // passing it on (none when none does), and the edges reading it so.
+  std::pair<std::optional<unsigned>, llvm::SmallVector<unsigned>>
+  usesBeforeEdges(unsigned step, unsigned result) {
+    llvm::SmallVector<unsigned> steps, edges;
+    appendReadingSteps(step, result, std::nullopt, steps, &edges);
+    std::optional<unsigned> last;
     for (unsigned reader : steps)
-      if (order.steps[reader].kind != Step::Kind::Edge)
-        points.push_back(pointOf.at(reader));
-    llvm::sort(points);
-    points.erase(std::unique(points.begin(), points.end()), points.end());
-    return points;
+      last = std::max(last.value_or(0), pointOf.at(reader));
+    return {last, edges};
   }
 
   // The producer whose buffer `input` is: walked back through edges, which may
   // alias their input, and through kernel results passing an operand's buffer
-  // on. None for a program input. The edges walked through are appended to
-  // `edges` when given.
+  // on or being a fused view of it. None for a program input. The edges
+  // walked through are appended to `edges` when given.
   std::optional<Producer>
   bufferProducer(Producer input,
                  llvm::SmallVectorImpl<unsigned> *edges = nullptr) {
@@ -237,6 +350,8 @@ public:
       }
       std::optional<unsigned> operand =
           passedOperands(*input.step)[input.result];
+      if (!operand)
+        operand = viewedOperands(*input.step)[input.result];
       if (!operand)
         return input;
       input = step.inputs[step.operandInputs[*operand]];
@@ -322,6 +437,7 @@ public:
         inPlaceUpdates.insert({step, update.getOperation()});
         taken.insert({*buffer->step, buffer->result});
         passedOperandsOf.erase(step);
+        viewedOperandsOf.erase(step);
       }
     }
   }
@@ -351,7 +467,7 @@ public:
   // The buffers of `kernel`'s body (MemoryAccount::KernelBuffers); none when
   // its body holds none.
   FailureOr<std::optional<MemoryAccount::KernelBuffers>>
-  kernelBuffersOf(DistributedKernelOp kernel, unsigned point);
+  kernelBuffersOf(unsigned step, unsigned point);
 
   // The first point after step `step`; the `end` step comes after every edge.
   unsigned pointAfter(unsigned step) const {
@@ -369,9 +485,15 @@ public:
       readers;
   // (kernel step, update) for each update findInPlaceUpdates finds.
   llvm::DenseSet<std::pair<unsigned, Operation *>> inPlaceUpdates;
-  // passedOperands' answers, per kernel step.
+  // passedOperands' and viewedOperands' answers, per kernel step.
   llvm::DenseMap<unsigned, llvm::SmallVector<std::optional<unsigned>>>
       passedOperandsOf;
+  llvm::DenseMap<unsigned, llvm::SmallVector<std::optional<unsigned>>>
+      viewedOperandsOf;
+  // viewsOf's views, per kernel step.
+  llvm::DenseMap<unsigned, std::unique_ptr<FusedViews>> viewsOfStep;
+  // materializedDownstream's answers, per (step, result).
+  llvm::DenseMap<std::pair<unsigned, unsigned>, bool> materializedDownstreamOf;
   // findDonationCandidates' answers: per result of main, the argument donated
   // to it, of the result's type; per candidate (step, result), the argument;
   // per donated argument, its layout and the steps reading it.
@@ -505,8 +627,11 @@ AccountBuilder::findDonationCandidates(DistributedFunctionOp main) {
         // A copy: appendReadingSteps may grow passedOperandsOf.
         llvm::SmallVector<std::optional<unsigned>> passed(
             passedOperands(index));
-        for (auto [result, passedOperand] : llvm::enumerate(passed))
-          if (passedOperand == operand)
+        llvm::SmallVector<std::optional<unsigned>> viewed(
+            viewedOperands(index));
+        for (auto [result, passedOperand, viewedOperand] :
+             llvm::enumerate(passed, viewed))
+          if (passedOperand == operand || viewedOperand == operand)
             appendReadingSteps(index, result, std::nullopt, readers->second);
       }
     }
@@ -567,12 +692,14 @@ undominatedRows(llvm::SmallVector<llvm::SmallVector<double>> rows) {
 }
 
 FailureOr<std::optional<MemoryAccount::KernelBuffers>>
-AccountBuilder::kernelBuffersOf(DistributedKernelOp kernel, unsigned point) {
+AccountBuilder::kernelBuffersOf(unsigned step, unsigned point) {
+  auto kernel = cast<DistributedKernelOp>(order.steps[step].op);
   Block &body = kernel.getBody().front();
   llvm::SmallVector<Operation *> ops;
   for (Operation &op : body.without_terminator())
     ops.push_back(&op);
-  llvm::SmallVector<RegionBuffer> buffers = regionBuffers(ops);
+  llvm::SmallVector<RegionBuffer> buffers =
+      regionBuffers(ops, viewsOf(step)).buffers;
   if (buffers.empty())
     return std::optional<MemoryAccount::KernelBuffers>();
 
@@ -694,6 +821,10 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
   // kernel reads only earlier steps.
   llvm::DenseMap<std::pair<unsigned, unsigned>, Source> resultSource;
   llvm::DenseMap<unsigned, unsigned> edgeCopy;
+  // The edge steps reading each kernel tensor and copy through kernel results
+  // passing it on; their copies follow once every edge has one.
+  llvm::DenseMap<unsigned, llvm::SmallVector<unsigned>> tensorEdgeSteps,
+      copyEdgeSteps;
   for (auto [index, step] : llvm::enumerate(order.steps)) {
     if (step.kind == Step::Kind::Edge) {
       auto collective = cast<DistributedCollectiveOp>(step.op);
@@ -749,19 +880,27 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
     // The results taking a donated argument's buffer, whose sources are set
     // before the results passing a buffer on read them.
     llvm::SmallDenseSet<unsigned> donatedResults;
-    // Where the buffer a result passes on (AccountBuilder::passedOn) is held:
-    // an operand's source, or a result this kernel holds itself. Empty when
-    // it is neither, or the operand has no source.
+    // Where the buffer a result passes on or is a fused view of
+    // (AccountBuilder::bufferRoot) is held: an operand's source, a result this
+    // kernel holds itself, or a body value an earlier result holds. Empty
+    // when it is none of these, or the operand has no source.
+    llvm::DenseMap<Value, Source> rootSource;
+    FusedViews &views = builder.viewsOf(index);
     auto passedSource = [&](auto &self, Value value) -> std::optional<Source> {
       if (auto argument = dyn_cast<BlockArgument>(value))
         return reads.operands[argument.getArgNumber()];
       if (Value passed = builder.passedOn(reads.step, value))
         return self(self, passed);
+      if (Operation *op = value.getDefiningOp();
+          op && op->getNumOperands() == 1 && views.isUnmaterializedView(op))
+        return self(self, op->getOperand(0));
       for (OpOperand &yielded : yield->getOpOperands())
         if (yielded.get() == value &&
             (!reads.passedThrough[yielded.getOperandNumber()] ||
              donatedResults.contains(yielded.getOperandNumber())))
           return reads.results[yielded.getOperandNumber()];
+      if (auto found = rootSource.find(value); found != rootSource.end())
+        return found->second;
       return std::nullopt;
     };
     // Every result passing a buffer on aliases that buffer, so the kernel's
@@ -770,17 +909,26 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
     reads.results.assign(resultCount, Source{Source::Kind::Tensor, 0});
     reads.passedThrough.assign(resultCount, false);
     llvm::SmallVector<unsigned> lastPoints;
+    llvm::SmallVector<llvm::SmallVector<unsigned>> edgesReading;
     for (unsigned result : llvm::seq(resultCount)) {
-      llvm::SmallVector<unsigned> points = builder.readingPoints(index, result);
-      lastPoints.push_back(points.empty() ? point
-                                          : std::max(point, points.back()));
+      auto [last, edges] = builder.usesBeforeEdges(index, result);
+      lastPoints.push_back(std::max(point, last.value_or(point)));
+      edgesReading.push_back(std::move(edges));
     }
+    auto resultLayout = [&](unsigned result) {
+      return builder.layoutOf(
+          kernel.getOutputShardings().getShardings()[result],
+          kernel.getPartitioningAxes());
+    };
     for (bool passingResults : {false, true}) {
       for (auto [result, value] : llvm::enumerate(yield->getOperands())) {
-        bool passesOn = bool(builder.passedOn(index, value));
+        auto [root, viewed] = builder.bufferRoot(index, value);
+        bool passesOn = root != value;
         if (passesOn != passingResults)
           continue;
         unsigned last = lastPoints[result];
+        std::pair<unsigned, unsigned> key = {static_cast<unsigned>(index),
+                                             static_cast<unsigned>(result)};
         if (passesOn) {
           if (std::optional<Source> source =
                   passedSource(passedSource, value)) {
@@ -789,20 +937,20 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
             if (source->kind == Source::Kind::Tensor) {
               Tensor &tensor = account.tensors[source->index];
               tensor.last = std::max(tensor.last, last);
+              tensorEdgeSteps[source->index].append(edgesReading[result]);
             } else {
               Copy &copy = account.copies[source->index];
               copy.lastReader = std::max(copy.lastReader, int(last));
+              copyEdgeSteps[source->index].append(edgesReading[result]);
             }
+            source->viewed |= viewed;
             reads.results[result] = *source;
             reads.passedThrough[result] = true;
-            resultSource[{static_cast<unsigned>(index),
-                          static_cast<unsigned>(result)}] = *source;
+            resultSource[key] = *source;
             continue;
           }
         }
-        FailureOr<AccountBuilder::Layout> layout =
-            builder.layoutOf(kernel.getOutputShardings().getShardings()[result],
-                             kernel.getPartitioningAxes());
+        FailureOr<AccountBuilder::Layout> layout = resultLayout(result);
         if (failed(layout))
           return failure();
         // A result main returns into a donated argument's buffer is that
@@ -813,23 +961,47 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
           reads.results[result] = source;
           reads.passedThrough[result] = true;
           donatedResults.insert(result);
-          resultSource[{static_cast<unsigned>(index),
-                        static_cast<unsigned>(result)}] = source;
+          resultSource[key] = source;
           continue;
         }
+        // A fused view of a value the body makes holds that value, by its
+        // body op's sharding.
+        Value held = value;
+        Operation *maker = root.getDefiningOp();
+        auto shardings =
+            viewed && maker
+                ? maker->getAttrOfType<IndexedTensorShardingPerValueAttr>(
+                      "distributed.output_shardings")
+                : IndexedTensorShardingPerValueAttr();
+        if (shardings) {
+          held = root;
+          layout = builder.layoutOf(
+              shardings.getShardings()[cast<OpResult>(root).getResultNumber()],
+              kernel.getPartitioningAxes());
+          if (failed(layout))
+            return failure();
+        }
         Source source{Source::Kind::Tensor,
-                      static_cast<unsigned>(account.tensors.size())};
+                      static_cast<unsigned>(account.tensors.size()),
+                      held != value};
         reads.results[result] = source;
-        resultSource[{static_cast<unsigned>(index),
-                      static_cast<unsigned>(result)}] = source;
+        resultSource[key] = source;
+        // A tensor holding the body value a result passes on or views is
+        // that value's for the kernel's other results too.
+        if (held != value || (passesOn && !viewed))
+          rootSource[root] = Source{source.kind, source.index};
+        tensorEdgeSteps[account.tensors.size()] = edgesReading[result];
         account.tensors.push_back(
-            {bytesOf(value.getType()) / layout->physicalExtent,
-             std::move(layout->axes), point, last});
+            {bytesOf(held.getType()) / layout->physicalExtent,
+             std::move(layout->axes),
+             point,
+             last,
+             {}});
       }
     }
     account.kernelReads.push_back(std::move(reads));
     FailureOr<std::optional<KernelBuffers>> buffers =
-        builder.kernelBuffersOf(kernel, point);
+        builder.kernelBuffersOf(index, point);
     if (failed(buffers))
       return failure();
     if (*buffers)
@@ -856,7 +1028,7 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
   for (auto [index, copy] : llvm::enumerate(account.copies))
     for (unsigned reader : builder.readers.lookup({copy.step, 0})) {
       if (order.steps[reader].kind == Step::Kind::Edge) {
-        // heldCopies walks the copies in reverse, relying on this order.
+        // copyUsesUnder walks the copies in reverse, relying on this order.
         assert(edgeCopy.at(reader) > index &&
                "a reading edge's copy follows the copy it reads");
         copy.edgeReaders.push_back(edgeCopy.at(reader));
@@ -864,6 +1036,21 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
         copy.lastReader =
             std::max(copy.lastReader, int(builder.pointOf.at(reader)));
     }
+  auto addEdgeReaders = [&](llvm::ArrayRef<unsigned> steps,
+                            llvm::SmallVector<unsigned> &readers) {
+    for (unsigned step : steps)
+      readers.push_back(edgeCopy.at(step));
+    llvm::sort(readers);
+    readers.erase(std::unique(readers.begin(), readers.end()), readers.end());
+  };
+  for (auto &[tensor, steps] : tensorEdgeSteps)
+    addEdgeReaders(steps, account.tensors[tensor].edgeReaders);
+  for (auto &[copy, steps] : copyEdgeSteps) {
+    addEdgeReaders(steps, account.copies[copy].edgeReaders);
+    assert((account.copies[copy].edgeReaders.empty() ||
+            account.copies[copy].edgeReaders.front() > copy) &&
+           "a reading edge's copy follows the copy it reads");
+  }
   return account;
 }
 
@@ -938,6 +1125,71 @@ bool copyHeldUnder(const MemoryAccount::Copy &copy, const AxisShards &shards,
   return false;
 }
 
+// Per copy under `shards`, whether its edge moves data, and its last use; -1
+// for none.
+struct CopyUses {
+  llvm::SmallVector<bool> moves;
+  llvm::SmallVector<int> lastUse;
+
+  // The last use, at least `last`, of a buffer the edges of the copies
+  // `edgeReaders` read: a reading edge that moves data ends the use at the
+  // first point after it (the transfer may still be in flight); one that moves
+  // none aliases the buffer, so the use lasts to its own last use.
+  int lastUseThrough(llvm::ArrayRef<MemoryAccount::Copy> copies,
+                     llvm::ArrayRef<unsigned> edgeReaders, int last) const {
+    for (unsigned reader : edgeReaders)
+      last = std::max(last, moves[reader] ? int(copies[reader].first)
+                                          : lastUse[reader]);
+    return last;
+  }
+};
+
+CopyUses copyUsesUnder(llvm::ArrayRef<MemoryAccount::Copy> copies,
+                       const AxisShards &shards,
+                       llvm::ArrayRef<llvm::SmallVector<uint64_t>> axisPrimes) {
+  // Readers come after the edges they read, so a reverse walk knows each
+  // reading edge's last use first.
+  CopyUses uses;
+  uses.moves.resize(copies.size());
+  uses.lastUse.resize(copies.size());
+  for (size_t index = copies.size(); index-- > 0;) {
+    const MemoryAccount::Copy &copy = copies[index];
+    uses.moves[index] = copyHeldUnder(copy, shards, axisPrimes);
+    uses.lastUse[index] =
+        uses.lastUseThrough(copies, copy.edgeReaders, copy.lastReader);
+  }
+  return uses;
+}
+
+llvm::SmallVector<std::optional<std::pair<unsigned, unsigned>>>
+heldCopiesUnder(llvm::ArrayRef<MemoryAccount::Copy> copies,
+                const CopyUses &uses) {
+  llvm::SmallVector<std::optional<std::pair<unsigned, unsigned>>> ranges;
+  for (auto [index, copy] : llvm::enumerate(copies)) {
+    if (uses.moves[index] &&
+        copy.returned != MemoryAccount::Copy::Returned::Donated &&
+        uses.lastUse[index] >= int(copy.first))
+      ranges.push_back(std::make_pair(
+          copy.returned == MemoryAccount::Copy::Returned::Reserved ? 0u
+                                                                   : copy.first,
+          unsigned(uses.lastUse[index])));
+    else
+      ranges.push_back(std::nullopt);
+  }
+  return ranges;
+}
+
+llvm::SmallVector<unsigned>
+heldTensorLastsUnder(llvm::ArrayRef<MemoryAccount::Tensor> tensors,
+                     llvm::ArrayRef<MemoryAccount::Copy> copies,
+                     const CopyUses &uses) {
+  llvm::SmallVector<unsigned> lasts;
+  for (const MemoryAccount::Tensor &tensor : tensors)
+    lasts.push_back(
+        uses.lastUseThrough(copies, tensor.edgeReaders, int(tensor.last)));
+  return lasts;
+}
+
 } // namespace
 
 bool MemoryAccount::copyHeld(const Plan &plan, const Copy &copy) const {
@@ -946,33 +1198,16 @@ bool MemoryAccount::copyHeld(const Plan &plan, const Copy &copy) const {
 
 llvm::SmallVector<std::optional<std::pair<unsigned, unsigned>>>
 MemoryAccount::heldCopies(const Plan &plan) const {
-  AxisShards shards = shardsOf(plan, axisPrimes.size());
-  // Readers come after the edges they read, so a reverse walk knows each
-  // reading edge's last use first. A reading edge that moves data ends the use
-  // at the first point after it (the transfer may still be in flight). One that
-  // moves none aliases the copy, so the use lasts to its own last use.
-  llvm::SmallVector<bool> moves(copies.size());
-  llvm::SmallVector<int> lastUse(copies.size());
-  for (size_t index = copies.size(); index-- > 0;) {
-    const Copy &copy = copies[index];
-    moves[index] = copyHeldUnder(copy, shards, axisPrimes);
-    int last = copy.lastReader;
-    for (unsigned reader : copy.edgeReaders)
-      last = std::max(last, moves[reader] ? int(copies[reader].first)
-                                          : lastUse[reader]);
-    lastUse[index] = last;
-  }
-  llvm::SmallVector<std::optional<std::pair<unsigned, unsigned>>> ranges;
-  for (auto [index, copy] : llvm::enumerate(copies)) {
-    if (moves[index] && copy.returned != Copy::Returned::Donated &&
-        lastUse[index] >= int(copy.first))
-      ranges.push_back(std::make_pair(
-          copy.returned == Copy::Returned::Reserved ? 0u : copy.first,
-          unsigned(lastUse[index])));
-    else
-      ranges.push_back(std::nullopt);
-  }
-  return ranges;
+  return heldCopiesUnder(
+      copies,
+      copyUsesUnder(copies, shardsOf(plan, axisPrimes.size()), axisPrimes));
+}
+
+llvm::SmallVector<unsigned>
+MemoryAccount::heldTensorLasts(const Plan &plan) const {
+  return heldTensorLastsUnder(
+      tensors, copies,
+      copyUsesUnder(copies, shardsOf(plan, axisPrimes.size()), axisPrimes));
 }
 
 namespace {
@@ -1006,12 +1241,15 @@ llvm::SmallVector<double> MemoryAccount::held(const Plan &plan,
   AxisShards shards = shardsOf(plan, axisPrimes.size());
   // Interval adds as a difference array, then a prefix sum.
   llvm::SmallVector<double> held(pointSteps.size() + 1, 0);
-  for (const Tensor &tensor : tensors) {
+  CopyUses uses = copyUsesUnder(copies, shards, axisPrimes);
+  for (auto [tensor, last] :
+       llvm::zip_equal(tensors, heldTensorLastsUnder(tensors, copies, uses))) {
     double tile = tileOf(tensor.bytes, tensor.axes, shards);
     held[tensor.first] += tile;
-    held[tensor.last + 1] -= tile;
+    held[last + 1] -= tile;
   }
-  for (auto [copy, range] : llvm::zip_equal(copies, heldCopies(plan))) {
+  for (auto [copy, range] :
+       llvm::zip_equal(copies, heldCopiesUnder(copies, uses))) {
     if (!range)
       continue;
     double tile = tileOf(copy.bytes, copy.axes, shards);
@@ -1072,10 +1310,30 @@ llvm::SmallVector<bool> hotAxes(const MemoryAccount &account,
     return hotBefore[last + 1] > hotBefore[first];
   };
   llvm::SmallVector<bool> hot(axisCount, false);
-  for (const MemoryAccount::Tensor &tensor : account.getTensors())
-    if (anyHot(tensor.first, tensor.last))
-      for (unsigned axis : tensor.axes)
-        hot[axis] = true;
+  // The axes deciding whether `copy`'s edge moves data.
+  auto markEdgeAxes = [&](const MemoryAccount::Copy &copy) {
+    for (unsigned axis : llvm::concat<const unsigned>(copy.axes, copy.reduced))
+      hot[axis] = true;
+    for (const auto &dimension :
+         llvm::concat<const llvm::SmallVector<MemoryAccount::Factor>>(
+             copy.input, copy.output))
+      for (const MemoryAccount::Factor &factor : dimension)
+        if (factor.kind == MemoryAccount::Factor::Kind::Logical)
+          hot[factor.index] = true;
+  };
+  for (auto [tensor, last] :
+       llvm::zip_equal(account.getTensors(), account.heldTensorLasts(plan))) {
+    if (!anyHot(tensor.first, last))
+      continue;
+    for (unsigned axis : tensor.axes)
+      hot[axis] = true;
+    // An edge that moves no data and keeps the tensor alive into a hot point
+    // would end it there if it moved data.
+    if (last > tensor.last && anyHot(tensor.last + 1, last))
+      for (unsigned reader : tensor.edgeReaders)
+        if (!account.copyHeld(plan, account.getCopies()[reader]))
+          markEdgeAxes(account.getCopies()[reader]);
+  }
   for (const MemoryAccount::KernelBuffers &kernel : account.getKernelBuffers())
     if (anyHot(kernel.point, kernel.point))
       for (auto [index, axes] : llvm::enumerate(kernel.classes))
@@ -1086,16 +1344,8 @@ llvm::SmallVector<bool> hotAxes(const MemoryAccount &account,
             hot[axis] = true;
   for (auto [copy, range] :
        llvm::zip_equal(account.getCopies(), account.heldCopies(plan))) {
-    if (!range || !anyHot(range->first, range->second))
-      continue;
-    for (unsigned axis : llvm::concat<const unsigned>(copy.axes, copy.reduced))
-      hot[axis] = true;
-    for (const auto &dimension :
-         llvm::concat<const llvm::SmallVector<MemoryAccount::Factor>>(
-             copy.input, copy.output))
-      for (const MemoryAccount::Factor &factor : dimension)
-        if (factor.kind == MemoryAccount::Factor::Kind::Logical)
-          hot[factor.index] = true;
+    if (range && anyHot(range->first, range->second))
+      markEdgeAxes(copy);
   }
   return hot;
 }
@@ -1365,13 +1615,14 @@ describeMemoryMismatch(const MemoryAccount &account, const ProgramOrder &order,
     DistributedKernelOp kernel = part.kernel;
     Block &body = kernel.getBody().front();
     for (auto [index, source] : llvm::enumerate(reads.operands))
-      if (source)
+      if (source && !source->viewed)
         compare(reads.step, "operand", index, tileOfSource(*source),
                 part.assignment.inputs[index], body.getArgument(index));
     for (auto [index, source] : llvm::enumerate(reads.results))
-      compare(reads.step, "result", index, tileOfSource(source),
-              part.assignment.outputs[index],
-              body.getTerminator()->getOperand(index));
+      if (!source.viewed)
+        compare(reads.step, "result", index, tileOfSource(source),
+                part.assignment.outputs[index],
+                body.getTerminator()->getOperand(index));
   }
   AxisShards shards = shardsOf(plan, account.getAxisCount());
   std::vector<const CollectivePart *> collectives = collectivesByEdge(parts);

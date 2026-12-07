@@ -13,10 +13,10 @@
 // but waits for device 0, then computes 2 ops. Device 1 finishes last:
 // 12288 + 22384 + 8192 = 42864 ns, against the 38768 ns of device 0, which
 // pricing each class alone would take as the headline. Device 0 holds the
-// most, 81920 bytes where it reads the all-reduce's result: %x, %n0, the
+// most, 65536 bytes where it reads the all-reduce's result: %x, the
 // all-reduce's operand %n2 (held at the all-reduce's own point), its result
-// and %g; device 1 holds 65536 (%x, the result, %f and %e, a buffer of its
-// region held from the exponential through the add).
+// and %g; %n0 is a fused view of %x (FusionViews.h). Device 1 holds 49152
+// (%x, the result and %f, the exponential %e being fused into the add).
 // CHECK-LABEL: {{^[{]$}}
 // CHECK:      "classes": [
 // CHECK-NEXT:   {
@@ -24,7 +24,7 @@
 // CHECK-NEXT:       0
 // CHECK-NEXT:     ],
 // CHECK-NEXT:     "overlap": {{3.8768(0*[1-9]?)e-05}},
-// CHECK-NEXT:     "peak": 81920,
+// CHECK-NEXT:     "peak": 65536,
 // CHECK-NEXT:     "serial": {{3.8768(0*[1-9]?)e-05}},
 // CHECK-NEXT:     "waiting": 0
 // CHECK-NEXT:   },
@@ -33,13 +33,13 @@
 // CHECK-NEXT:       1
 // CHECK-NEXT:     ],
 // CHECK-NEXT:     "overlap": {{4.2864(0*[1-9]?)e-05}},
-// CHECK-NEXT:     "peak": 65536,
+// CHECK-NEXT:     "peak": 49152,
 // CHECK-NEXT:     "serial": {{3.0576(0*[1-9]?)e-05}},
 // CHECK-NEXT:     "waiting": {{1.2288(0*[1-9]?)e-05}}
 // CHECK-NEXT:   }
 // CHECK-NEXT: ],
 // CHECK:      "memory": {
-// CHECK:        "peak": 81920,
+// CHECK:        "peak": 65536,
 // CHECK:      "program": {
 // CHECK:        "device_classes": 2,
 // CHECK:      "time": {

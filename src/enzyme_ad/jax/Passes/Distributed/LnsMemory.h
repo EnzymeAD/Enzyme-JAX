@@ -25,11 +25,16 @@
 // - Point: a moment of the program at which memory is totalled. The points are
 //   ProgramOrder's kernel steps, then `end`. Edge steps are not points.
 // - Held tensors: main's arguments are held at every point. A kernel step's
-//   results are held from their step to the last point reading them, directly
-//   or through any chain of edges, since an edge may alias its input. A value
-//   main returns is read by `end`. A stablehlo.optimization_barrier's result
-//   is no new tensor: it is the value the barrier passes through, held until
-//   the last point reading either.
+//   results are held from their step to their last use, which, like a copy's
+//   (below), depends on the plan. A use is:
+//   - a kernel or `end` reading it, at that point;
+//   - an edge reading it that moves data, which uses it until that edge runs,
+//     through the first point after that edge;
+//   - an edge reading it that moves none, which aliases it, so uses it until
+//     that edge's copy's last use.
+//   A value main returns is read by `end`. A stablehlo.optimization_barrier's
+//   result is no new tensor: it is the value the barrier passes through, held
+//   until the last use of either.
 // - Returned values: XLA gives each value main returns a buffer for the whole
 //   program, so the tensor main returns, and the copy of an edge it passes
 //   through on its way to `end`, are held from the first point. A value
@@ -55,6 +60,13 @@
 //   (overwritableArguments, KernelCostQuery.h), so it charges a copy where the
 //   operand's buffer comes from another call instance; a derivation unit's
 //   price, and a kernel's on a chunk mesh, charge it a copy.
+// - Fused views (FusionViews.h): a kernel result that is a fused view of one
+//   of the kernel's operands is no new tensor either: it passes that operand's
+//   buffer on, as a barrier's result does. One that is a fused view of a value
+//   the body makes holds that value, by its body op's sharding, in its place.
+//   Where a later kernel or `end` reads such a result and can't fuse it, it is
+//   materialized: a tensor of its own, held from its kernel's point as any
+//   other result.
 // - Kernel buffers: the values a kernel's body makes and reads itself
 //   (RegionBuffers.h) are held op by op within the body, so its point also
 //   holds the most they hold at any one op. Each is tiled by its body op's
@@ -95,11 +107,16 @@
 //   whether its result can take its buffer, and a kernel reading the argument
 //   is taken to write its result over it, as an elementwise update does.
 // - A value returned through an edge that moves data is held from the first
-//   point both as the edge's copy and as the tensor before it, though XLA
-//   reserves only the copy.
-// - A kernel result is held to the last point reading it through any chain of
-//   edges. This over-counts when an edge on the chain moves data, as that edge
-//   needs the result only until it runs; the account accepts it.
+//   point both as the edge's copy and as the tensor before it, the tensor
+//   until the edge runs, though XLA reserves only the copy.
+// - A kernel result that is a one-input fused view of an elementwise op of
+//   several inputs is a tensor of its own, even where that op holds a buffer
+//   the result could pass on: an over-count of the view's bytes.
+// - An edge is taken to alias a fused view it reads, as above, so a view only
+//   edges and kernels that fuse it read is not materialized, though an edge
+//   that moves data needs it whole: an under-count of the view's bytes while
+//   the transfer starts, which no point sees, unlike the exported-program
+//   scorer, whose collectives materialize it.
 // - The IR is read once, when the account is built.
 namespace mlir::enzyme::distributed::lns {
 
@@ -111,9 +128,15 @@ public:
     double bytes;
     // The logical axes sharding it, sorted.
     llvm::SmallVector<unsigned> axes;
-    // The first and last points holding it.
+    // The first point holding it, and the last point of a kernel or `end`
+    // reading it directly or through kernel results passing it on: at least
+    // `first`, and `end` for main's arguments. Edges reading it may hold it
+    // longer (heldTensorLasts).
     unsigned first;
     unsigned last;
+    // The indices in the account's copies of the edges reading it, directly
+    // or through kernel results passing it on, rising.
+    llvm::SmallVector<unsigned> edgeReaders;
   };
 
   // One factor of an edge side's dimension, major-first, of extent above 1
@@ -146,11 +169,11 @@ public:
     llvm::SmallVector<unsigned> reduced;
     // The first point after the edge's step.
     unsigned first;
-    // The last point of a kernel or `end` step reading the output directly;
-    // -1 for none.
+    // The last point of a kernel or `end` step reading the output directly
+    // or through kernel results passing it on; -1 for none.
     int lastReader;
     // The indices in the account's copies of the edges reading the output,
-    // rising.
+    // directly or through kernel results passing it on, rising.
     llvm::SmallVector<unsigned> edgeReaders;
     // Whether main returns the output: in a buffer XLA reserves for the whole
     // program, held from the first point, or in a donated argument's buffer,
@@ -164,6 +187,9 @@ public:
     enum class Kind { Tensor, Copy };
     Kind kind;
     unsigned index;
+    // Whether the value is a fused view of what the source holds, which so
+    // differs from it in bytes.
+    bool viewed = false;
   };
 
   // The buffers of one kernel step's body (the Model above), reduced to what a
@@ -186,9 +212,9 @@ public:
     // callee).
     llvm::SmallVector<std::optional<Source>> operands;
     // Per result, where it is held: a tensor of its own, or, for a result
-    // passing an operand's buffer on (a stablehlo.optimization_barrier's, or an
-    // in-place update's), the tensor or copy holding that buffer, as XLA gives
-    // the result that buffer.
+    // passing an operand's buffer on (a stablehlo.optimization_barrier's, an
+    // in-place update's, or a fused view's), the tensor or copy holding that
+    // buffer, as XLA gives the result that buffer.
     llvm::SmallVector<Source> results;
     // Per result, whether it is such a result passing a buffer on, which holds
     // no bytes of its own.
@@ -244,6 +270,10 @@ public:
   // point.
   llvm::SmallVector<std::optional<std::pair<unsigned, unsigned>>>
   heldCopies(const Plan &plan) const;
+
+  // Per tensor, the last point it is held at under `plan`: its last use
+  // (Model), at least Tensor::last.
+  llvm::SmallVector<unsigned> heldTensorLasts(const Plan &plan) const;
 
   // The step of each point, `end` last.
   llvm::ArrayRef<unsigned> getPointSteps() const { return pointSteps; }
@@ -369,7 +399,7 @@ FailureOr<PressureRepair> pressureRepair(const MemoryAccount &account,
 // plan's bound parts `parts`, one description per difference, empty when they
 // agree:
 //  - each kernel step's operand and result tiles against the local types of
-//    its part's assignment;
+//    its part's assignment, except those held as a fused view's input;
 //  - each edge's copy against whether its part moves data between devices:
 //    reduces over a mesh digit, or holds a mesh digit on one side only, in
 //    another dimension, or at another stride. A copy the account holds where
