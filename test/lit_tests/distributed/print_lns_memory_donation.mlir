@@ -13,14 +13,14 @@
 // dimension its own axis, so ConvertMainToDistributedFunction reshards z to
 // w's layout through an edge into `end`. Under no sharding that edge moves no
 // data, but z is not laid out as w, so the account holds it as a tensor of its
-// own up to `end`, where XLA could alias it: an upper bound. The kernel holds
-// x as its buffer, and y is held through the exponential, which reads it
-// through an edge:
-//  - negate and add: 1024 + y 512, and the buffer x 512 = 2048;
+// own up to `end`, where XLA could alias it: an upper bound. x is a fused
+// view (FusionViews.h) the add reads, so the kernel holds no buffer, and y is
+// held through the exponential, which reads it through an edge:
+//  - negate and add: 1024 + y 512 = 1536;
 //  - exponential: 1024 + y + z = 2048;
 //  - end: 1024 + z = 1536.
 // CHECK-LABEL: remark: memory: capacity none
-// CHECK-NEXT: point 0 step 0: held 2048 buffers 512 copies []{{$}}
+// CHECK-NEXT: point 0 step 0: held 1536 copies []{{$}}
 // CHECK-NEXT: point 1 step 2: held 2048 copies []{{$}}
 // CHECK-NEXT: point 2 end: held 1536 copies []{{$}}
 // CHECK: remark: memory matches the parts
@@ -30,11 +30,11 @@
 // gathers z back into w's whole layout. Its copy is written in w's buffer and
 // holds no bytes of its own; without donation it would be held from the
 // first point.
-//  - negate and add: 2048;
+//  - negate and add: 1536;
 //  - exponential: 1024 + y + the first copy 256 + z 256 = 2048;
 //  - end: 1024 + z = 1280.
 // GATHER-LABEL: remark: memory: capacity none
-// GATHER-NEXT: point 0 step 0: held 2048 buffers 512 copies []{{$}}
+// GATHER-NEXT: point 0 step 0: held 1536 copies []{{$}}
 // GATHER-NEXT: point 1 step 2: held 2048 copies [1:256]{{$}}
 // GATHER-NEXT: point 2 end: held 1280 copies []{{$}}
 // GATHER: remark: memory matches the parts

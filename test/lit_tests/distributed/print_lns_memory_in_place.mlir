@@ -26,18 +26,20 @@
 //
 // Plan 0 halves the rows of a and x, while the update's kernel reads x whole,
 // so the edge into it moves data: its 512-byte copy is the buffer the update
-// writes, held through the exponential, which reads y. x itself is held as
-// long, since an edge may alias its input. Arguments 324 (a 256):
-//  - negate: 324 + x 256 + z 512 = 1092;
+// writes, held through the exponential, which reads y. x itself is needed
+// only until that edge runs, so it is held through the update, the first
+// point after the edge. z (512 bytes), which main returns, is held at every
+// point. Arguments 324 (a 256):
+//  - negate: 324 + x 256 + z = 1092;
 //  - barrier: 1092;
 //  - update: x + the copy + z = 1604 (2116 with y a tensor of its own);
-//  - exponential: x + the copy + z = 1604;
+//  - exponential: the copy + z = 1348;
 //  - end: arguments + z = 836.
 // EDGE-LABEL: remark: memory: capacity none
 // EDGE-NEXT: point 0 step 0: held 1092 copies []{{$}}
 // EDGE-NEXT: point 1 step 1: held 1092 copies []{{$}}
 // EDGE-NEXT: point 2 step 3: held 1604 copies [2:512]{{$}}
-// EDGE-NEXT: point 3 step 5: held 1604 copies [2:512]{{$}}
+// EDGE-NEXT: point 3 step 5: held 1348 copies [2:512]{{$}}
 // EDGE-NEXT: point 4 end: held 836 copies []{{$}}
 // EDGE: remark: memory matches the parts
 module @in_place {
@@ -116,13 +118,14 @@ module @in_place_other_reader_first {
 //  - negate: 580 + x + w = 1604;
 //  - barrier: 1604;
 //  - update: x + y + w = 2116;
-//  - exponential and add, one kernel: x + y + w, and z as its buffer = 2628;
+//  - exponential and add, one kernel: x + y + w = 2116, z being a fused view
+//    (FusionViews.h) the add reads;
 //  - end: arguments + w = 1092.
 // CHECK-LABEL: remark: memory: capacity none
 // CHECK-NEXT: point 0 step 0: held 1604 copies []{{$}}
 // CHECK-NEXT: point 1 step 1: held 1604 copies []{{$}}
 // CHECK-NEXT: point 2 step 3: held 2116 copies []{{$}}
-// CHECK-NEXT: point 3 step 5: held 2628 buffers 512 copies []{{$}}
+// CHECK-NEXT: point 3 step 5: held 2116 copies []{{$}}
 // CHECK-NEXT: point 4 end: held 1092 copies []{{$}}
 // CHECK: remark: memory matches the parts
 module @negative_dependent_reader_after {
