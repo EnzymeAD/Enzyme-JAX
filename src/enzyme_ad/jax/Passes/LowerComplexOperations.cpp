@@ -581,6 +581,18 @@ struct MulOpConversion : public OpConversionPattern<stablehlo::MulOp> {
   }
 };
 
+/// Divides with Smith's algorithm, as XLA does for complex division, so that
+/// the lowered program rounds like the complex one. The naive quotient
+/// ((ac + bd) + i(bc - ad)) / (c^2 + d^2) rounds differently, which matters
+/// where a result is ill-conditioned: in a singular tridiagonal solve it can
+/// turn a pivot that complex arithmetic leaves at a tiny nonzero value into
+/// an exact zero. With the larger part p of the divisor c + id and the other
+/// part q, r = q / p and denominator p + qr:
+/// - if |c| >= |d|: ((a + br) + i(b - ar)) / (c + dr);
+/// - otherwise:     ((b + ar) - i(a - br)) / (cr + d).
+/// The second is the first with a and b swapped and the imaginary part
+/// negated. XLA's special cases for a zero or infinite divisor are not
+/// reproduced: there the result is NaN where XLA's may be infinite.
 struct DivOpConversion : public OpConversionPattern<stablehlo::DivOp> {
   StringRef concatDimension;
 
@@ -602,21 +614,35 @@ struct DivOpConversion : public OpConversionPattern<stablehlo::DivOp> {
     Value c = extractLimb(rhs, 0, rewriter, loc, concatDimension);
     Value d = extractLimb(rhs, 1, rewriter, loc, concatDimension);
 
-    Value ac = stablehlo::MulOp::create(rewriter, loc, a, c);
-    Value bd = stablehlo::MulOp::create(rewriter, loc, b, d);
-    Value bc = stablehlo::MulOp::create(rewriter, loc, b, c);
-    Value ad = stablehlo::MulOp::create(rewriter, loc, a, d);
+    Value absC = stablehlo::AbsOp::create(rewriter, loc, c);
+    Value absD = stablehlo::AbsOp::create(rewriter, loc, d);
+    Value realLarger = stablehlo::CompareOp::create(
+        rewriter, loc, absC, absD, stablehlo::ComparisonDirection::GE);
 
-    Value c2 = stablehlo::MulOp::create(rewriter, loc, c, c);
-    Value d2 = stablehlo::MulOp::create(rewriter, loc, d, d);
+    Value larger = stablehlo::SelectOp::create(rewriter, loc, realLarger, c, d);
+    Value smaller =
+        stablehlo::SelectOp::create(rewriter, loc, realLarger, d, c);
+    Value ratio = stablehlo::DivOp::create(rewriter, loc, smaller, larger);
+    Value smallerTimesRatio =
+        stablehlo::MulOp::create(rewriter, loc, smaller, ratio);
+    Value denominator =
+        stablehlo::AddOp::create(rewriter, loc, larger, smallerTimesRatio);
 
-    Value denom = stablehlo::AddOp::create(rewriter, loc, c2, d2);
-
-    Value real_num = stablehlo::AddOp::create(rewriter, loc, ac, bd);
-    Value imag_num = stablehlo::SubtractOp::create(rewriter, loc, bc, ad);
-
-    Value real = stablehlo::DivOp::create(rewriter, loc, real_num, denom);
-    Value imag = stablehlo::DivOp::create(rewriter, loc, imag_num, denom);
+    Value x = stablehlo::SelectOp::create(rewriter, loc, realLarger, a, b);
+    Value y = stablehlo::SelectOp::create(rewriter, loc, realLarger, b, a);
+    Value yTimesRatio = stablehlo::MulOp::create(rewriter, loc, y, ratio);
+    Value xTimesRatio = stablehlo::MulOp::create(rewriter, loc, x, ratio);
+    Value realNumerator =
+        stablehlo::AddOp::create(rewriter, loc, x, yTimesRatio);
+    Value imagNumerator =
+        stablehlo::SubtractOp::create(rewriter, loc, y, xTimesRatio);
+    Value real =
+        stablehlo::DivOp::create(rewriter, loc, realNumerator, denominator);
+    Value imagOrNegated =
+        stablehlo::DivOp::create(rewriter, loc, imagNumerator, denominator);
+    Value negated = stablehlo::NegOp::create(rewriter, loc, imagOrNegated);
+    Value imag = stablehlo::SelectOp::create(rewriter, loc, realLarger,
+                                             imagOrNegated, negated);
 
     Value packed = packLimbs(real, imag, rewriter, loc, concatDimension);
     rewriter.replaceOp(op, packed);

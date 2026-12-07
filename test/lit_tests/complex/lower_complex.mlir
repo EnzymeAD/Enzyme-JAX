@@ -23,6 +23,45 @@ func.func @mul_complex(%arg0: tensor<complex<f32>>, %arg1: tensor<complex<f32>>)
   return %0 : tensor<complex<f32>>
 }
 
+// A quotient uses Smith's algorithm: the smaller part of the divisor over the
+// larger, chosen per element, and the dividend's parts swapped and the
+// imaginary part negated where the imaginary part of the divisor is larger.
+// CHECK-LABEL: func.func @div_complex(
+// CHECK-SAME: %[[ARE:[^:]*]]: tensor<4xf32>, %[[AIM:[^:]*]]: tensor<4xf32>, %[[BRE:[^:]*]]: tensor<4xf32>, %[[BIM:[^:]*]]: tensor<4xf32>
+// CHECK-DAG: %[[A:.*]] = stablehlo.reshape %[[ARE]] : (tensor<4xf32>) -> tensor<1x4xf32>
+// CHECK-DAG: %[[B:.*]] = stablehlo.reshape %[[AIM]] : (tensor<4xf32>) -> tensor<1x4xf32>
+// CHECK-DAG: %[[C:.*]] = stablehlo.reshape %[[BRE]] : (tensor<4xf32>) -> tensor<1x4xf32>
+// CHECK-DAG: %[[D:.*]] = stablehlo.reshape %[[BIM]] : (tensor<4xf32>) -> tensor<1x4xf32>
+// CHECK: %[[ABS_C:.*]] = stablehlo.abs %[[C]]
+// CHECK: %[[ABS_D:.*]] = stablehlo.abs %[[D]]
+// CHECK: %[[REAL_LARGER:.*]] = stablehlo.compare GE, %[[ABS_C]], %[[ABS_D]]
+// CHECK: %[[LARGER:.*]] = stablehlo.select %[[REAL_LARGER]], %[[C]], %[[D]]
+// CHECK: %[[SMALLER:.*]] = stablehlo.select %[[REAL_LARGER]], %[[D]], %[[C]]
+// CHECK: %[[RATIO:.*]] = stablehlo.divide %[[SMALLER]], %[[LARGER]]
+// CHECK: %[[SMALLER_RATIO:.*]] = stablehlo.multiply %[[SMALLER]], %[[RATIO]]
+// CHECK: %[[DENOMINATOR:.*]] = stablehlo.add %[[LARGER]], %[[SMALLER_RATIO]]
+// CHECK: %[[X:.*]] = stablehlo.select %[[REAL_LARGER]], %[[A]], %[[B]]
+// CHECK: %[[Y:.*]] = stablehlo.select %[[REAL_LARGER]], %[[B]], %[[A]]
+// CHECK: %[[Y_RATIO:.*]] = stablehlo.multiply %[[Y]], %[[RATIO]]
+// CHECK: %[[X_RATIO:.*]] = stablehlo.multiply %[[X]], %[[RATIO]]
+// CHECK: %[[REAL_NUMERATOR:.*]] = stablehlo.add %[[X]], %[[Y_RATIO]]
+// CHECK: %[[IMAG_NUMERATOR:.*]] = stablehlo.subtract %[[Y]], %[[X_RATIO]]
+// CHECK: %[[REAL:.*]] = stablehlo.divide %[[REAL_NUMERATOR]], %[[DENOMINATOR]]
+// CHECK: %[[IMAG_OR_NEGATED:.*]] = stablehlo.divide %[[IMAG_NUMERATOR]], %[[DENOMINATOR]]
+// CHECK: %[[NEGATED:.*]] = stablehlo.negate %[[IMAG_OR_NEGATED]]
+// CHECK: %[[IMAG:.*]] = stablehlo.select %[[REAL_LARGER]], %[[IMAG_OR_NEGATED]], %[[NEGATED]]
+// CHECK: stablehlo.reshape %[[REAL]]
+// CHECK: stablehlo.reshape %[[IMAG]]
+// LAST-LABEL: func.func @div_complex(
+// LAST: stablehlo.compare GE, %{{.*}}, %{{.*}} : (tensor<4x1xf32>, tensor<4x1xf32>) -> tensor<4x1xi1>
+// LAST: stablehlo.negate %{{.*}} : tensor<4x1xf32>
+func.func @div_complex(%are: tensor<4xf32>, %aim: tensor<4xf32>, %bre: tensor<4xf32>, %bim: tensor<4xf32>) -> tensor<4xcomplex<f32>> {
+  %a = stablehlo.complex %are, %aim : tensor<4xcomplex<f32>>
+  %b = stablehlo.complex %bre, %bim : tensor<4xcomplex<f32>>
+  %0 = stablehlo.divide %a, %b : tensor<4xcomplex<f32>>
+  return %0 : tensor<4xcomplex<f32>>
+}
+
 // CHECK-LABEL: @real_imag
 func.func @real_imag(%arg0: tensor<complex<f32>>) -> (tensor<f32>, tensor<f32>) {
   // CHECK: stablehlo.real %arg0
