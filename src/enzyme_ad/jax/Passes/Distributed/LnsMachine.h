@@ -20,6 +20,16 @@
 //    physical axis (CollectiveCost.h, N1 and N3);
 //  - one level per physical axis and no shared channels;
 //  - the device's memory capacity, if the mesh or the options give one.
+//
+// Two links describe a mesh digit:
+//  - its port link, the axis's port bandwidth and round latency. A bound
+//    event's volume and latency already hold its topology's cost, so the
+//    readers of bound events (the rollout's shares) time them on it;
+//  - its lone-step link, what a group alone on the digit sees once its
+//    topology is priced (loneStepLink). Estimates that time raw bytes and
+//    switch round counts, priced at the median link where every axis is a
+//    switch (atMedianLink), read it, so a ring digit's stride and closure
+//    reach the binding. On a switch axis the two are equal.
 namespace mlir::enzyme::distributed::lns {
 
 struct Channel {
@@ -74,8 +84,12 @@ struct Machine {
   // Per mesh digit, the shared channels its traffic also crosses; empty, as
   // the mesh declares no shared channels.
   llvm::SmallVector<llvm::SmallVector<unsigned>> digitShared;
+  // Per mesh digit, its lone-step link (loneStepLink).
+  llvm::SmallVector<Link> digitLoneLink;
   // Per physical axis, nanoseconds of one communication round.
   llvm::SmallVector<int64_t> roundLatency;
+  // Per physical axis, how its devices are connected.
+  llvm::SmallVector<AxisTopology> topology;
   // Per physical axis, the most collectives in flight on its link (none for
   // no limit), which the rollout admits in release order and serves in
   // admission order (LnsSimulation.h).
@@ -117,23 +131,45 @@ struct Machine {
             static_cast<double>(roundLatency[digitLevel[meshDigit]])};
   }
 
-  // The link a group alone on `meshDigit` sees: what estimates that time raw
-  // bytes take. Every axis is priced as a switch, so it is the port link.
-  Link link(unsigned meshDigit) const { return portLink(meshDigit); }
+  // The link a group alone on `meshDigit` sees, its lone-step link: what
+  // estimates that time raw bytes take.
+  Link link(unsigned meshDigit) const { return digitLoneLink[meshDigit]; }
+
+  // Whether physical axis `axis` is a switch.
+  bool isSwitch(unsigned axis) const {
+    return topology[axis] == AxisTopology::Switch;
+  }
 
   // The link an estimate assumes for a group not yet bound to a mesh digit:
-  // the medians, over mesh digits, of their links' bandwidths and round
-  // latencies, so an axis with more digits weighs more. An even count takes
-  // the mean of the middle two. A mesh without mesh digits (one device) gives
-  // its first physical axis's link: nothing crosses a link there, so any link
-  // serves.
+  // the medians, over mesh digits, of their lone-step links' bandwidths and
+  // round latencies, so an axis with more digits counts for more. An even count
+  // takes the mean of the middle two. A mesh without mesh digits (one device)
+  // gives its first physical axis's link: nothing crosses a link there, so
+  // any link serves.
   Link medianLink() const;
 };
 
+// The lone-step link of the prime digit (`axis`, `stride`, `prime`) of
+// `params`'s mesh: the link a switch-priced estimate times a group alone on
+// the digit with, so that it pays what the footprints charge there. It is
+// read off the footprint of an all-gather over the digit alone
+// (CollectiveCost.h):
+//  - bandwidth: the port's, times the switch volume over the priced volume,
+//    so raw bytes take the priced transfer time;
+//  - round latency: the latency past the launch over the switch round count,
+//    so switch rounds take the priced hops.
+// Every kind but a shift has one gamma on a pair (R3), so on a pair the
+// all-gather stands for them all; on a wider prime's digit it approximates
+// the others. A group the mesh's CollectiveGroupRule rejects is priced as its
+// enclosing ring's realization, here as in the footprints. On a switch axis
+// it is the port link.
+Link loneStepLink(const MeshCostParams &params, size_t axis, uint64_t stride,
+                  uint64_t prime);
+
 // Machine::medianLink's rule on mesh cost parameters: the medians over the
-// mesh's prime digits, each physical axis contributing one digit per prime
-// factor of its extent. Equals Machine::medianLink of a machine built from
-// the same mesh, a one-device mesh included.
+// lone-step links of the mesh's prime digits, each physical axis contributing
+// one digit per prime factor of its extent. Equals Machine::medianLink of a
+// machine built from the same mesh, a one-device mesh included.
 Link medianLink(const MeshCostParams &params);
 
 // `params` with every physical axis a switch at medianLink(params), its round

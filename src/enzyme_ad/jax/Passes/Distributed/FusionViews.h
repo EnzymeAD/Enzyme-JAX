@@ -4,6 +4,7 @@
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Value.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 
 #include <functional>
@@ -17,10 +18,14 @@
 //   A view of a view reads the first view's inputs in turn. Fused views are:
 //   - unary elementwise ops (convert, negate, exponential, ...), broadcasts,
 //     reshapes, transposes and bitcast_converts;
-//   - elementwise ops of several inputs (add, divide, select, ...) whose every
-//     input is held past the op's last reader anyway, so that fusing it
-//     extends no input's life. One that would extend an input keeps its
-//     buffer.
+//   - elementwise ops of several inputs (add, divide, select, ...) for which
+//     fusing holds less than the op's own buffer would: the inputs whose
+//     lives fusing extends past where they are last read anyway, together
+//     smaller than its result. Extending an input that is itself such a view
+//     extends its inputs in turn. So an input held anyway costs nothing, and
+//     a small input (a broadcast row sum, say) extended under a large result
+//     costs little. An op whose extended inputs are as large as its result or
+//     larger, or of unknown size, keeps its buffer.
 // - A view is materialized where a reader can't fuse it (materializesView): a
 //   collective, a dot or convolution operand (a library call on GPU), a custom
 //   call or other op XLA emits on its own, a buffer an update or scatter
@@ -43,9 +48,12 @@
 // - A materialized view is held from where the program computes it, though
 //   XLA's scheduler may compute it later, nearer its readers.
 // - Whether an input is held past an op's last reader is judged in the
-//   block's op order, an input read by a collective only to that collective,
-//   and an input that is itself a view of several inputs only by its own
-//   readers. Each errs towards keeping the buffer.
+//   block's op order, and an input read by a collective only to that
+//   collective. Extending an input is priced by its bytes alone, not by how
+//   long it is extended. Both err towards keeping the buffer.
+// - The ops of several inputs are decided in block order, each taking its
+//   readers' decisions to be buffers: a view's readers that are decided views
+//   later extend its inputs further than it was decided for.
 namespace mlir::enzyme::distributed {
 
 // Whether a read by one of the plan search's own ops (DistributedDialect),
@@ -87,9 +95,13 @@ public:
   llvm::SmallVector<OpOperand *> viewedReads(Value value);
 
 private:
-  // Whether every input of `op`, an elementwise op of several inputs, is held
-  // past its last reader anyway.
-  bool inputsHeldAnyway(Operation *op);
+  // Decides every elementwise op of several inputs in `block`, in order, once.
+  // Each is decided after its operands' producers and before its readers,
+  // which count as buffers while it is decided.
+  void decideBlock(Block *block);
+  // Whether fusing `op`, an elementwise op of several inputs, extends inputs
+  // smaller in total than its own buffer (the rule above).
+  bool extendsLessThanItHolds(Operation *op);
   // The position in its block of the last op reading `value` (viewedReads),
   // its readers `skip` left out; past every op for a value its block holds
   // throughout (a block argument or a constant).
@@ -97,9 +109,10 @@ private:
   unsigned positionOf(Operation *op);
 
   BoundaryReads boundary;
-  // Per op of several inputs, whether it is a view; false while being decided,
-  // which breaks a cycle by keeping a buffer.
+  // Per op of several inputs, whether it is a view (decideBlock), and the
+  // blocks decided.
   llvm::DenseMap<Operation *, bool> decided;
+  llvm::DenseSet<Block *> decidedBlocks;
   llvm::DenseMap<Operation *, unsigned> positions;
 };
 

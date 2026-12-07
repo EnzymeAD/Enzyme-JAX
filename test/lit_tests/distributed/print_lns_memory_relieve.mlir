@@ -97,45 +97,42 @@ module {
 // -----
 
 // relieve_two_peaks: two chains run one after the other (axis 0 for the
-// first, axis 3 for the second). Each broadcasts a scalar and doubles it
-// twice into a 1600-byte tensor b, then squares b into e in one kernel. The
-// broadcast and the first doubling are fused views (FusionViews.h), b is that
-// kernel's buffer, and e is held into the next kernel, which reduces it. With
-// the 4-byte scalars, among them r2, which main returns and so is held at
-// every point, each chain holds 3212 to 3216 bytes at its first point and
-// 1612 to 1616 at its second.
-//  - A digit of axis 0 halves the first chain: relief 1600 + 616, less the
-//    4-byte copy of the all-reduce summing r1's partial sums, which the
-//    second chain's first point holds: 2212.
-//  - One of axis 3 then halves the second: 1600 + 612, less 4 bytes at each
-//    point still overflowing, the first point of each chain, for the copy of
-//    r2's all-reduce, which main returns and so is held at every point: 2204.
-//  - A second digit of each brings its first point under the target: 624,
-//    then 616.
+// first, axis 3 for the second). Each broadcasts a scalar, doubles it twice
+// into b and squares b into a 3200-byte tensor e in one kernel. The whole
+// chain is fused (FusionViews.h), so that kernel holds e alone, its result,
+// which the next kernel reduces. With the 4-byte scalars, among them r2,
+// which main returns and so is held at every point, each chain holds 3212 to
+// 3216 bytes at both its points.
+//  - A digit of axis 0 halves the first chain at its two points: relief
+//    1600 + 1600, less the 4-byte copies of the all-reduce summing r1's
+//    partial sums: 3196.
+//  - One of axis 3 then halves the second the same way: 3184.
+//  - A second digit of each brings its points under the target: 1240, then
+//    1236.
 // Each step leaves the other chain's points at least as full as before, so a
 // rule scoring the fullest point would take none of them.
 // CHECK-LABEL: remark: relief of [] to 1000
-// CHECK-NEXT: place 0:2 in new relief 2212
-// CHECK-NEXT: place 3:2 in 0 relief 2204
-// CHECK-NEXT: place 3:2 in new relief 624
-// CHECK-NEXT: place 0:2 in 1 relief 616
+// CHECK-NEXT: place 0:2 in new relief 3196
+// CHECK-NEXT: place 3:2 in 0 relief 3184
+// CHECK-NEXT: place 3:2 in new relief 1240
+// CHECK-NEXT: place 0:2 in 1 relief 1236
 // CHECK-NEXT: fits [2:{0,3} 2:{0,3}]
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>
   func.func @main(%x: tensor<f32>) -> (tensor<f32>) {
     %zero = stablehlo.constant dense<0.0> : tensor<f32>
-    %b1v = stablehlo.broadcast_in_dim %x, dims = [] : (tensor<f32>) -> tensor<4x100xf32>
-    %b1d = stablehlo.add %b1v, %b1v : tensor<4x100xf32>
-    %b1 = stablehlo.add %b1d, %b1d : tensor<4x100xf32>
-    %e1 = stablehlo.multiply %b1, %b1 : tensor<4x100xf32>
-    %m1 = stablehlo.custom_call @enzymexla_reshard_point(%e1) {sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([i, k]) {i=4, j=100, k=100}, custom>} : (tensor<4x100xf32>) -> tensor<4x100xf32>
-    %r1 = stablehlo.reduce(%m1 init: %zero) applies stablehlo.add across dimensions = [0, 1] : (tensor<4x100xf32>, tensor<f32>) -> tensor<f32>
-    %b2v = stablehlo.broadcast_in_dim %r1, dims = [] : (tensor<f32>) -> tensor<4x100xf32>
-    %b2d = stablehlo.add %b2v, %b2v : tensor<4x100xf32>
-    %b2 = stablehlo.add %b2d, %b2d : tensor<4x100xf32>
-    %e2 = stablehlo.multiply %b2, %b2 : tensor<4x100xf32>
-    %m2 = stablehlo.custom_call @enzymexla_reshard_point(%e2) {sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([i, k]) {i=4, j=100, k=100}, custom>} : (tensor<4x100xf32>) -> tensor<4x100xf32>
-    %r2 = stablehlo.reduce(%m2 init: %zero) applies stablehlo.add across dimensions = [0, 1] : (tensor<4x100xf32>, tensor<f32>) -> tensor<f32>
+    %b1v = stablehlo.broadcast_in_dim %x, dims = [] : (tensor<f32>) -> tensor<4x200xf32>
+    %b1d = stablehlo.add %b1v, %b1v : tensor<4x200xf32>
+    %b1 = stablehlo.add %b1d, %b1d : tensor<4x200xf32>
+    %e1 = stablehlo.multiply %b1, %b1 : tensor<4x200xf32>
+    %m1 = stablehlo.custom_call @enzymexla_reshard_point(%e1) {sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([i, k]) {i=4, j=200, k=200}, custom>} : (tensor<4x200xf32>) -> tensor<4x200xf32>
+    %r1 = stablehlo.reduce(%m1 init: %zero) applies stablehlo.add across dimensions = [0, 1] : (tensor<4x200xf32>, tensor<f32>) -> tensor<f32>
+    %b2v = stablehlo.broadcast_in_dim %r1, dims = [] : (tensor<f32>) -> tensor<4x200xf32>
+    %b2d = stablehlo.add %b2v, %b2v : tensor<4x200xf32>
+    %b2 = stablehlo.add %b2d, %b2d : tensor<4x200xf32>
+    %e2 = stablehlo.multiply %b2, %b2 : tensor<4x200xf32>
+    %m2 = stablehlo.custom_call @enzymexla_reshard_point(%e2) {sdy.sharding_rule = #sdy.op_sharding_rule<([i, j])->([i, k]) {i=4, j=200, k=200}, custom>} : (tensor<4x200xf32>) -> tensor<4x200xf32>
+    %r2 = stablehlo.reduce(%m2 init: %zero) applies stablehlo.add across dimensions = [0, 1] : (tensor<4x200xf32>, tensor<f32>) -> tensor<f32>
     return %r2 : tensor<f32>
   }
 }
@@ -164,15 +161,15 @@ module {
 // -----
 
 // relieve_no_relief: on 2x3 devices a digit of axis 4 (the broadcast
-// tensors' first dimension) takes the one mesh digit of 2 and halves the
-// 16 KiB tensors: b, the first kernel's buffer, and e, held into the
-// reduction. Relief is 16392 at the first kernel and 8208 at the reduction,
-// 24600, yet two points still overflow. What remains placeable relieves
-// nothing, such as axis 3's digit of 3, which shards only u (12 bytes), held
-// in the last kernel alone, where nothing overflows, as main returns its sum
-// v rather than u itself. So relief stops unfit rather than take it.
+// tensor's first dimension) takes the one mesh digit of 2 and halves the
+// 16 KiB tensor e, the first kernel's result, into which the broadcast chain
+// is fused (FusionViews.h), held into the reduction: relief 16408 over the
+// two points, yet both still overflow. What remains placeable relieves
+// nothing, such as axis 3's digit of 3, which shards only u (12 bytes), fused
+// into the last kernel's sum, where nothing overflows, as main returns that
+// sum v rather than u itself. So relief stops unfit rather than take it.
 // ZERO: :[[@LINE+3]]:1: remark: relief of [] to 1000
-// ZERO-NEXT: place 4:2 in new relief 24600
+// ZERO-NEXT: place 4:2 in new relief 16408
 // ZERO-NEXT: unfit [2:{4}]
 module {
   sdy.mesh @mesh = <["x"=2, "y"=3]>

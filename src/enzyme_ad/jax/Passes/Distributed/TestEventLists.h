@@ -55,6 +55,9 @@ private:
   /// `launch <ns>`: the machine's launch latency, the stall threshold.
   LogicalResult parseLaunch(ArrayRef<StringRef> tokens);
 
+  /// `overlap <none|emit|backend>`: the machine's overlap, none by default.
+  LogicalResult parseOverlap(ArrayRef<StringRef> tokens);
+
   /// `memory <bandwidth> [factor <f>] [capacity <bytes>]`.
   LogicalResult parseMemory(ArrayRef<StringRef> tokens);
 

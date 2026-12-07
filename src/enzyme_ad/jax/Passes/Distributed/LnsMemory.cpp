@@ -840,6 +840,10 @@ FailureOr<MemoryAccount> MemoryAccount::build(ModuleOp module,
         return failure();
       std::optional<unsigned> donatedTo =
           builder.donatedArgumentOf(index, 0, *output);
+      // An edge the lowering merges into an identical earlier one
+      // (Step::sameEdge) keeps its own copy here, though the lowered program
+      // holds one buffer: the account errs high and may report an overflow
+      // near capacity that the lowered program would not have.
       edgeCopy[index] = account.copies.size();
       account.copies.push_back(
           {static_cast<unsigned>(index),

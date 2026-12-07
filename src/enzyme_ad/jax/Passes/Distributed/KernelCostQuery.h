@@ -179,9 +179,10 @@ struct KernelCost {
   // lowering emits them (priceTermKernel): the glue kernel before the term,
   // the term's cut, then the glue kernel after it. Their reads name the
   // kernel's operands as TermInput, and the term's pieces read a folded glue
-  // chain where the lowering does. Only the rollout reads them, as it reads a
-  // unit's communicating term; `latency` stays their serial sum. Null for any
-  // other kernel. Shared, so that copying a part doesn't copy it.
+  // chain where the lowering does. The rollout and the gain estimate read
+  // them, as they read a unit's communicating term; `latency` stays their
+  // serial sum. Null for any other kernel. Shared, so that copying a part
+  // doesn't copy it.
   std::shared_ptr<const CostCache::UnitEntry::Cut> pieces;
 };
 

@@ -77,7 +77,8 @@
 // PRESSURE_BAND_SHARE: error: distributed-search-strategies: pressure-band-share must be in [0, 1], got 1.5
 
 // An unknown early-stop mode, an epsilon outside [0, 1), a negative or
-// non-finite factor, and a min stall or idle moves past an unsigned count.
+// non-finite factor or floor in seconds, and a min stall, idle moves or floor
+// in rollouts past an unsigned count.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="early-stop=sometimes" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_EARLY_STOP
 // UNKNOWN_EARLY_STOP: error: distributed-search-strategies: unknown early-stop 'sometimes' (known: on, off, check)
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="early-stop-epsilon=1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EARLY_STOP_EPSILON
@@ -90,6 +91,12 @@
 // EARLY_STOP_MIN_STALL: error: distributed-search-strategies: early-stop-min-stall must be at most 4294967295, got 4294967296
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="early-stop-idle-moves=4294967296" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EARLY_STOP_IDLE_MOVES
 // EARLY_STOP_IDLE_MOVES: error: distributed-search-strategies: early-stop-idle-moves must be at most 4294967295, got 4294967296
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="early-stop-min-seconds=-1" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EARLY_STOP_MIN_SECONDS
+// EARLY_STOP_MIN_SECONDS: error: distributed-search-strategies: early-stop-min-seconds must be finite and non-negative, got -1
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="early-stop-min-seconds=inf" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EARLY_STOP_MIN_SECONDS_INFINITE
+// EARLY_STOP_MIN_SECONDS_INFINITE: error: distributed-search-strategies: early-stop-min-seconds must be finite and non-negative, got inf
+// RUN: not enzymexlamlir-opt --distributed-search-strategies="early-stop-min-rollouts=4294967296" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EARLY_STOP_MIN_ROLLOUTS
+// EARLY_STOP_MIN_ROLLOUTS: error: distributed-search-strategies: early-stop-min-rollouts must be at most 4294967295, got 4294967296
 
 // A forced pricing fault names a known check, and a known phase after '@'.
 // RUN: not enzymexlamlir-opt --distributed-search-strategies="unit-plans=sparse force-pricing-fault=cost" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=UNKNOWN_FORCED_CHECK

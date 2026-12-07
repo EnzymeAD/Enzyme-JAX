@@ -65,21 +65,41 @@ llvm::SmallVector<Move> singleMoves(const DigitProgram &program,
                                     const Plan &plan,
                                     llvm::ArrayRef<unsigned> binding);
 
+// The mesh digits, rising, of each chain holding one of `model`'s critical
+// communication events, kept only for chains holding a digit of a ring or
+// line axis: what speedsCritical's closure test reads. Empty on a mesh of
+// switch axes.
+using CriticalChainDigits = llvm::SmallVector<llvm::SmallVector<unsigned>>;
+CriticalChainDigits criticalChainDigits(const Machine &machine,
+                                        const EventList &events,
+                                        const ModelRecord &model);
+
 // Whether `move` may speed up `binding`'s model: the filter choosing which
-// moves the descent rates. `events` and `model` are `binding`'s.
+// moves the descent rates. `events` and `model` are `binding`'s, and `chains`
+// is criticalChainDigits of them. The move passes when either holds:
+//  - Re-timing. A moved group's critical events are the communication events
+//    on the model's critical path whose mesh digits hold its old digit. Each
+//    is re-timed alone with its part on the old digit's physical axis (its
+//    volume and rounds there) moved to the new digit, scaled by the two
+//    digits' lone-step links (Machine::link). The move passes when, for some
+//    moved group, the re-timed events sum to less than the originals. A step
+//    holding both digits of a swap within one axis is unchanged by it and is
+//    left out.
+//  - Closure. For a chain in `chains` that a moved group takes part in, the
+//    set of its mesh digits on some ring or line axis changes, with two or
+//    more on one side: the decomposer then merges or splits steps there,
+//    closing or opening a ring and saving or adding a launch, which no
+//    per-digit link shows. It reads mesh digits only, so it is a coarse
+//    filter: such a move is rated.
 //
-// A moved group's critical events are the communication events on the
-// model's critical path whose mesh digits hold its old digit. Each is re-timed
-// alone with its part on the old digit's physical axis (its volume and rounds
-// there) moved to the new digit's axis. The move passes when, for some moved
-// group, the re-timed events sum to less than the originals.
-//
-// The estimate is exact for a step over the moved digit alone; elsewhere the
+// The re-timing is exact for a pair step over the moved digit alone (a wider
+// prime's kinds and algorithms differ in their ring factors); elsewhere the
 // decomposer re-plans the step at the trial binding, which only the rating
-// sees.
+// sees. On a mesh of switch axes the lone-step links are the ports and the
+// closure test never passes.
 bool speedsCritical(const Machine &machine, const EventList &events,
                     const ModelRecord &model, llvm::ArrayRef<unsigned> binding,
-                    const Move &move);
+                    const Move &move, const CriticalChainDigits &chains);
 
 // The surrogate a capped walk ranks a step's moves by: the model time of
 // `binding`'s `events` with every communication event over a moved group's

@@ -97,6 +97,37 @@ static void logEarlyStop(const lns::ConvergenceTrace &trace,
   llvm::errs() << "\n";
 }
 
+// log-progress's floor line under early-stop=on or check: the floor and where
+// it was released. Under a floor in seconds the release depends on the
+// machine; the rollouts it gives, as early-stop-min-rollouts, replay the run.
+static void logStopFloor(const lns::ConvergenceTrace &trace,
+                         const lns::EarlyStop &rule) {
+  if (rule.mode == lns::EarlyStopMode::Off)
+    return;
+  llvm::errs() << "distributed-search-strategies: lns floor: ";
+  if (rule.minRollouts)
+    llvm::errs() << *rule.minRollouts << " rollouts, ";
+  else
+    llvm::errs() << llvm::format("%g", rule.minSeconds) << " s, ";
+  if (!trace.floorRelease) {
+    llvm::errs() << "not released\n";
+    return;
+  }
+  llvm::errs() << "released after " << trace.floorRelease->moves << " moves, "
+               << trace.floorRelease->rollouts << " rollouts\n";
+}
+
+// log-progress's end line: what ended the search's moves, and the moves,
+// rollouts and CPU seconds then.
+static void logSearchEnd(const lns::ConvergenceTrace &trace) {
+  const lns::ConvergenceTrace::End &end = *trace.end;
+  llvm::errs() << "distributed-search-strategies: lns end: "
+               << lns::describeSearchEnd(end.reason) << " after "
+               << end.effort.moves << " moves, " << end.effort.rollouts
+               << " rollouts, " << llvm::format("%.1f", end.effort.cpuSeconds)
+               << " s CPU\n";
+}
+
 // Writes <loggingRoot>/Main/logical_axes.json: every logical/device-local
 // axis in the module, keyed by a distributed.logging_id that this walk mints
 // and stamps on each axis op.
@@ -388,6 +419,10 @@ struct DistributedSearchStrategiesPass
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown rollout-order '"
              << rolloutOrder << "' (known: list, greedy, greedy-walk)";
+    if (!lns::parseGainLinks(gainLinks))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: unknown gain-links '"
+             << gainLinks << "' (known: median, hinted, optimistic, random)";
     if (!lns::parseMemoryScreen(memoryScreen))
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown memory-screen '"
@@ -458,6 +493,17 @@ struct DistributedSearchStrategiesPass
                 "at most "
              << std::numeric_limits<unsigned>::max() << ", got "
              << earlyStopIdleMoves.getValue();
+    if (!(std::isfinite(earlyStopMinSeconds) && earlyStopMinSeconds >= 0))
+      return moduleOp.emitError()
+             << "distributed-search-strategies: early-stop-min-seconds must "
+                "be finite and non-negative, got "
+             << general(earlyStopMinSeconds);
+    if (earlyStopMinRollouts > std::numeric_limits<unsigned>::max())
+      return moduleOp.emitError()
+             << "distributed-search-strategies: early-stop-min-rollouts must "
+                "be at most "
+             << std::numeric_limits<unsigned>::max() << ", got "
+             << earlyStopMinRollouts.getValue();
     if (!lns::parseChunkMode(chunks))
       return moduleOp.emitError()
              << "distributed-search-strategies: unknown chunks '" << chunks
@@ -591,6 +637,10 @@ struct DistributedSearchStrategiesPass
       options.settings.earlyStop.idleMoves =
           static_cast<unsigned>(earlyStopIdleMoves);
     options.settings.earlyStop.overflowHold = earlyStopOverflowHold;
+    options.settings.earlyStop.minSeconds = earlyStopMinSeconds;
+    if (earlyStopMinRollouts >= 0)
+      options.settings.earlyStop.minRollouts =
+          static_cast<unsigned>(earlyStopMinRollouts);
     options.dumpKernelModulesTo = dumpKernelModulesTo;
     // checkStrategyOptions has parsed these.
     options.partCache = *lns::parsePartCacheMode(partCache);
@@ -611,6 +661,7 @@ struct DistributedSearchStrategiesPass
       options.memory.capacity = memoryCapacity;
     options.memory.check = memoryCheck;
     options.settings.memoryScreen = *lns::parseMemoryScreen(memoryScreen);
+    options.settings.gainLinks = *lns::parseGainLinks(gainLinks);
     options.rolloutOrder = *lns::parseRolloutOrder(rolloutOrder);
     options.scheduleWinner = scheduleWinner;
     options.settings.memoryEntry = *lns::parseMemoryEntry(memoryEntry);
@@ -745,6 +796,8 @@ struct DistributedSearchStrategiesPass
       }
       logConvergenceTrace(winner->trace, winner->capacity || memoryCheck);
       logEarlyStop(winner->trace, options.settings.earlyStop.mode);
+      logStopFloor(winner->trace, options.settings.earlyStop);
+      logSearchEnd(winner->trace);
     }
   }
 

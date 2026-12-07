@@ -14,11 +14,13 @@
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
 
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -30,9 +32,17 @@
 //   part cache, the cache the plan's assignment reads at. With every physical
 //   axis at the median link the binding changes no step's price; it only names
 //   the groups each communication step's shares go to.
-// - Links. Each share is timed on the link its group is assumed to get: the
-//   parent's mesh digit for a group the draft kept (Draft::hints), else the
-//   median link.
+// - Links. Each share is timed on the link GainLinks picks for it: under
+//   Hinted and Median the link its group is assumed to get, the parent's mesh
+//   digit for a group the draft kept (Draft::hints), else the median link;
+//   under Optimistic the fastest mesh digit's; under Random a fresh draw.
+// - Pieces. Under every GainLinks mode but Median, a term kernel or a unit's
+//   kind term whose term communicates (KernelCost::pieces,
+//   CostCache::UnitEntry::Term::pieces) is split as the rollout runs it: its
+//   runs are kernel time, and its collectives and communication ops are
+//   communication, timed per share as an edge's steps are. Its whole price as
+//   kernel time would read its communication at the median link, which on a
+//   multi-node mesh is the slow one, and would count it only on critical steps.
 // - Gain. Adding a digit changes the ops that read its axis. Their kernel
 //   time saved counts only on the parent's critical steps, and the
 //   communication they add counts on every step, each event timed alone (no
@@ -50,6 +60,30 @@
 // placement is already its entry, and turning one into nanoseconds costs about
 // as much as hashing a key would.
 namespace mlir::enzyme::distributed::lns {
+
+// How the gain estimate times the communication a digit adds (the search's
+// `gain-links`).
+enum class GainLinks {
+  // Each share on its group's assumed link, as under Hinted. A communicating
+  // term is not split: its whole price, which reads its communication at the
+  // median link, counts as kernel time.
+  Median,
+  // Each share on its group's assumed link, with communicating terms split
+  // into their pieces.
+  Hinted,
+  // Each share on the fastest mesh digit's link, pieces split.
+  Optimistic,
+  // Each share on the link of a mesh digit drawn uniformly, independently per
+  // share and estimate, pieces split. The draft's estimate and a candidate's
+  // draw apart, so communication the digit leaves unchanged need not cancel
+  // in the gain.
+  Random,
+};
+
+// "median", "hinted", "optimistic" or "random"; nullopt for any other text.
+std::optional<GainLinks> parseGainLinks(llvm::StringRef text);
+// The option text of `links`, as parseGainLinks reads it.
+llvm::StringRef gainLinksName(GainLinks links);
 
 // How many gains the estimators computed, and how many of those were
 // unpriceable (-inf).
@@ -73,15 +107,21 @@ struct EstimateSources {
   // Where every gain computed (GainEstimator::terms) is counted; null counts
   // nothing.
   EstimateCounts *counts = nullptr;
+  GainLinks links = GainLinks::Hinted;
+  // The generator GainLinks::Random draws mesh digits from; set exactly under
+  // it. Its own stream, so that the draws leave the search's other choices
+  // as they would be under another mode.
+  std::mt19937 *linkDraws = nullptr;
 };
 
 // One op's estimated time per occurrence, in nanoseconds.
 struct OpEstimate {
-  // The kernel's time; a fixed or sparse plan's non-relayout terms. 0 for an
-  // edge.
+  // The kernel's time: its price, or the runs of a term kernel whose term
+  // communicates; for a unit, its kind terms', likewise. 0 for an edge.
   double kernel;
-  // The communication events the op's part expands to (an edge's steps, a
-  // fixed or sparse plan's relayout terms' steps), each timed alone.
+  // The communication events the op's part expands to, each timed alone: an
+  // edge's steps, a unit's relayout terms' steps, and the collectives and
+  // communication ops of a communicating term kernel or kind term.
   double exposed;
 };
 
@@ -132,8 +172,10 @@ public:
   FailureOr<llvm::SmallVector<std::pair<double, unsigned>>>
   bestGroups(Digit digit, llvm::ArrayRef<unsigned> groups);
 
-  // The link the estimate assumes for the draft's group `group`: its hint's
-  // link, or the median link for a group without one.
+  // The link a share of the draft's group `group` is timed on (GainLinks):
+  // under Median and Hinted its hint's link, or the median link for a group
+  // without one; under Optimistic the fastest mesh digit's; under Random a
+  // fresh draw on each call.
   Link linkOf(unsigned group) const;
 
   const Draft &getDraft() const { return draft; }
@@ -156,6 +198,13 @@ private:
   // relayouts summed.
   FailureOr<Estimate> unitEstimate(size_t index, PlanRead &read);
   FailureOr<Estimate> edgeEstimate(size_t index, PlanRead &read);
+  // Whether a communicating term is split into its pieces: every mode but
+  // GainLinks::Median.
+  bool splitsPieces() const { return sources.links != GainLinks::Median; }
+  // `cut`'s runs as kernel time and its collectives' and communication ops'
+  // steps under `binding` as exposed time (chainSeconds).
+  OpEstimate piecesEstimate(const CostCache::UnitEntry::Cut &cut,
+                            llvm::ArrayRef<unsigned> binding) const;
   // The draft's estimate of an op, read once.
   FailureOr<Estimate> kernelBefore(size_t index);
   FailureOr<Estimate> edgeBefore(size_t index);
@@ -183,6 +232,10 @@ private:
   // Kept since the machine is fixed for the estimator's life and its median
   // takes two sorts.
   Link machineMedianLink;
+  // The link of the mesh digit with the highest bandwidth (ties: the lowest
+  // round latency), GainLinks::Optimistic's; the median link without a mesh
+  // digit.
+  Link fastestLink;
   std::unique_ptr<PlanRead> before;
   // Per kernel and edge, its estimate under the draft once read.
   std::vector<std::optional<Estimate>> kernelsBefore;

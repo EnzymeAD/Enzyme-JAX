@@ -33,6 +33,7 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <random>
 #include <set>
 #include <variant>
 
@@ -70,6 +71,11 @@ struct PrintPlanDigitsPass
     if (!source) {
       moduleOp.emitError() << "unknown unit-plans '" << unitPlans
                            << "' (known: fixed, sparse)";
+      return signalPassFailure();
+    }
+    if (!lns::parseGainLinks(gainLinks)) {
+      moduleOp.emitError() << "unknown gain-links '" << gainLinks
+                           << "' (known: median, hinted, optimistic, random)";
       return signalPassFailure();
     }
     if (!chunkPrices.empty() && !events) {
@@ -489,17 +495,21 @@ struct PrintPlanDigitsPass
     return success();
   }
 
-  // Whether `time`, of `list`'s events, agrees with the sum of parts `parts`:
-  // they differ by at most half a nanosecond per communication event, since
-  // each step's isolatedDuration rounds its transfer time to a nanosecond
-  // where aloneSeconds does not, plus 1e-9 of the larger for summation.
-  // Kernel latencies are not rounded.
+  // Whether `time`, of `list`'s events, agrees with the sum of parts `parts`
+  // once the shared collectives' events (EventList::sharedSeconds), which the
+  // parts count and the events don't, are added back: they differ by at most
+  // half a nanosecond per communication event, since each step's
+  // isolatedDuration rounds its transfer time to a nanosecond where
+  // aloneSeconds does not, plus 1e-9 of the larger for summation. Kernel
+  // latencies are not rounded.
   static bool agreeWithParts(const lns::EventList &list, double time,
                              double parts) {
     double commEvents =
+        list.sharedEvents +
         llvm::count_if(list.events, [](const lns::Event &event) {
           return std::holds_alternative<lns::CommEvent>(event.body);
         });
+    time += list.sharedSeconds;
     double tolerance =
         0.5 * commEvents + 1e-9 * std::max(std::abs(time), std::abs(parts));
     return std::abs(time - parts) <= tolerance;
@@ -524,8 +534,11 @@ struct PrintPlanDigitsPass
              << " carries [" << formatCarries(event.carries) << "]";
     }
     double parts = sumLeafCost(pricedParts).total();
-    remark << "\n  events alone " << formatDouble("%.6g", alone)
-           << " ns, sum of parts " << formatDouble("%.6g", parts) << " ns";
+    remark << "\n  events alone " << formatDouble("%.6g", alone) << " ns, ";
+    if (list.sharedEvents)
+      remark << list.sharedEvents << " shared events "
+             << formatDouble("%.6g", list.sharedSeconds) << " ns, ";
+    remark << "sum of parts " << formatDouble("%.6g", parts) << " ns";
     remark.report();
 
     if (agreeWithParts(list, alone, parts))
@@ -1407,19 +1420,24 @@ struct PrintPlanDigitsPass
 
   // What `gains` and `repair` read: the draft of the bound plan less
   // `remove`, the parent's critical steps and net scores, and a median part
-  // cache of their own, as `assignment` builds one. Its members refer to one
-  // another, so it stays where it is built.
+  // cache of their own, as `assignment` builds one, estimating under `links`.
+  // Its members refer to one another, so it stays where it is built.
   struct EstimateSetup {
     EstimateSetup(ModuleOp moduleOp, const lns::DigitProgram &program,
                   const lns::ProgramOrder &order, const lns::Machine &built,
-                  PreparedProgram prepared, lns::Draft draft, UnitPlans units)
+                  PreparedProgram prepared, lns::Draft draft, UnitPlans units,
+                  lns::GainLinks links)
         : draft(std::move(draft)),
           median(lns::preparedAtMedianLink(std::move(prepared))),
           query(median.setup, median.meshParams, "", units),
           axes(lns::OpAxes::build(median, order, program)),
           cache(median, query, program, axes, lns::PartCacheMode::On),
           factors(moduleOp, program),
-          sources{program, order, built, axes, median, cache, factors} {}
+          sources{program, order, built, axes, median, cache, factors} {
+      sources.links = links;
+      if (links == lns::GainLinks::Random)
+        sources.linkDraws = &linkDraws;
+    }
 
     lns::Draft draft;
     // An infeasible parent has neither: every step counts as critical.
@@ -1430,6 +1448,8 @@ struct PrintPlanDigitsPass
     lns::OpAxes axes;
     lns::PartCache cache;
     lns::LeafFactors factors;
+    // GainLinks::Random's draws, from a fixed seed so that a print repeats.
+    std::mt19937 linkDraws;
     lns::EstimateSources sources;
   };
 
@@ -1449,7 +1469,8 @@ struct PrintPlanDigitsPass
       return failure();
     auto setup = std::make_unique<EstimateSetup>(
         moduleOp, program, order, built, std::move(*prepared),
-        lns::takeOut(given, givenBinding, *removed), unitPlanSource());
+        lns::takeOut(given, givenBinding, *removed), unitPlanSource(),
+        *lns::parseGainLinks(gainLinks));
     if (!record.infeasible) {
       FailureOr<std::vector<double>> unsharded =
           unshardedSeconds(program, order, built);
@@ -1923,9 +1944,9 @@ struct PrintPlanDigitsPass
         FailureOr<PreparedProgram> prepared = PreparedProgram::build(moduleOp);
         if (failed(prepared))
           return failure();
-        setup = std::make_unique<EstimateSetup>(moduleOp, program, order, built,
-                                                std::move(*prepared), draft,
-                                                unitPlanSource());
+        setup = std::make_unique<EstimateSetup>(
+            moduleOp, program, order, built, std::move(*prepared), draft,
+            unitPlanSource(), *lns::parseGainLinks(gainLinks));
       }
       FailureOr<SmallVector<double>> gains =
           lns::placementGains(setup->sources, draft, tied);
@@ -2072,10 +2093,18 @@ struct PrintPlanDigitsPass
            << " per ns launch latency " << built.launchLatency
            << " ns vector width " << built.vectorWidth << " capacity "
            << (built.capacity ? std::to_string(*built.capacity) : "none");
-    for (auto [meshDigit, level] : llvm::enumerate(built.digitLevel))
+    for (auto [meshDigit, level] : llvm::enumerate(built.digitLevel)) {
       remark << "\n  mesh digit " << meshDigit << ": link "
              << built.digitLink(meshDigit) << " level " << level << " shared ["
              << formatList(built.digitShared[meshDigit]) << "]";
+      // On a switch axis the lone-step link is the port, which the link line
+      // gives.
+      if (!built.isSwitch(level)) {
+        lns::Link lone = built.link(meshDigit);
+        remark << " lone step: bandwidth " << general(lone.bandwidth)
+               << " B/ns round latency " << general(lone.roundLatency) << " ns";
+      }
+    }
     if (built.digitLevel.empty())
       return;
     lns::Link median = built.medianLink();

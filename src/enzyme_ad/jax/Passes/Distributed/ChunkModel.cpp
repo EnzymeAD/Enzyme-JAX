@@ -445,8 +445,10 @@ CreditedRollout creditedRollout(const EventList &events,
                      prices, machine, options.runs, options.sections);
     if (!result.credits.credits.empty()) {
       // Each credit lets its chain's reader start ahead of the chain by the
-      // credit. The chain keeps its whole time on its links, as a run's
-      // chunks do, so collectives queued behind it are not moved.
+      // credit. The chain keeps its whole time on its links, so collectives
+      // queued behind it are not moved. A run's chunks take about that time
+      // when they are pieces of one collective; chunks that are collectives
+      // of their own hold the links (k - 1) L longer, which this leaves out.
       for (const StallCredit &credit : result.credits.credits)
         leads.push_back({credit.stall.op, credit.chainEnd, credit.credit});
       // Both models are plain, without memory passes. Where a link's

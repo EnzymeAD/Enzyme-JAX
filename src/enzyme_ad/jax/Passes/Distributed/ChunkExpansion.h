@@ -34,6 +34,15 @@
 //   a collective when what it reads is done, wherever it sits, so placing it
 //   early costs the schedule nothing and leaves a backend that runs ops in
 //   order the most room.
+// Collectives reading one another's chunks form a chain. Copy `j + 1` of a
+// chain's head reads its chunks through an optimization barrier with copy
+// `j` of the collectives ending the chain, and goes only once they are
+// emitted. The search prices a chain's copies as collectives of their own,
+// one after another (`expand` in ChunkRuns.h), and the dependence keeps a
+// backend's combiner (XLA's) from merging them back into one collective,
+// which would leave the splits and joins with no overlap to pay for. The
+// later collectives of a chain read the head's copies directly, so passes
+// that fuse a chain's collectives still see them.
 // An item of the run not next to the others is a group of its own, expanded
 // where it is; its tiles still pass chunk by chunk.
 
@@ -185,6 +194,11 @@ private:
                   int64_t copy);
   LogicalResult emitCopy(OpBuilder &builder, const ChunkedItem &item,
                          int64_t copy);
+  // Copy `copy` of the collective `item`'s result, null until emitted.
+  Value collectiveCopy(const ChunkedItem &item, int64_t copy) const;
+  // Whether a chain head's copy `copy` can go: the chain's copy before it
+  // has been emitted.
+  bool isChainReady(const ChunkedItem &item, int64_t copy) const;
   // Joins the tiles whose last chunk was emitted since the last call.
   void emitPendingJoins(OpBuilder &builder);
 
@@ -201,6 +215,10 @@ private:
   SmallVector<const ChunkedItem *> expanded;
   SmallVector<Value> pendingJoins;
   SmallVector<Operation *> joins;
+  // Per head of a chain of collective items in a group, the items ending the
+  // chain: a head's copy j + 1 is chained to their copies j.
+  llvm::DenseMap<const ChunkedItem *, SmallVector<const ChunkedItem *>>
+      chainEnds;
 };
 
 } // namespace mlir::enzyme::distributed

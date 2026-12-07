@@ -126,6 +126,15 @@ public:
     struct Cut {
       std::vector<Piece> pieces;
       std::vector<Piece::Read> outputs;
+
+      // Whether a piece is a collective or a communication op. The rollout
+      // and the gain estimate split exactly such a cut into its pieces.
+      bool communicates() const {
+        for (const Piece &piece : pieces)
+          if (piece.kind != Piece::Kind::Run)
+            return true;
+        return false;
+      }
     };
     // A digit of a tensor of the plan, as chunking names it:
     // - Inner: on a tensor inside the unit, the plan's digit number. It is an

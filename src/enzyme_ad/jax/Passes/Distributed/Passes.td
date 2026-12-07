@@ -1239,7 +1239,7 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"dumpKernelModulesTo", "dump-kernel-modules-to", "std::string", "\"\"", "If non-empty, write each kernel the search lowers to price it, as a standalone module of its per-device body, under this directory. A kernel already priced for another plan is not lowered again, so it is written once. Useful for measuring how many distinct kernel shapes a real search actually visits. Default: \"\"">,
     Option<"dumpBest", "dump-best", "bool", "false", "Print the lowered IR of the best search candidate, with its rollout time and sum of part prices, for debugging. Default: false">,
     Option<"disableVerifier", "disable-verifier", "bool", "true", "Disable the MLIR verifier when binding decisions onto, and running the internal lowering pipeline on, candidate clones (dump-best and check-parts), for runtime reasons. Default: true">,
-    Option<"logProgress", "log-progress", "bool", "false", "Log one line of the search's counters once it ends, then its convergence trace: a line per change of the best plan (the start plan, a move's child or a restart plan) with the time the search ranks it by, its overflow under a capacity or memory-check, whether it is significant to early-stop, its relative gain over the previous best when both are feasible with equal overflow, and the moves, rollouts, plans and restarts until then. When finalists are judged, a last finish line gives the answer as judged: it may repeat the last best's uid and carries the whole budget's effort, so a reader of the effort at the last improvement skips it. Whenever a logging root is set, whether or not log-progress is, Main/info.json holds the same trace as lns.best_trace, whose entries also give the CPU and elapsed seconds, the keys the sparse archives hold under unit-plans=sparse and the peak resident memory where the platform reports it, and the best plan of each episode between restarts as lns.episodes. Default: false">,
+    Option<"logProgress", "log-progress", "bool", "false", "Log one line of the search's counters once it ends, then its convergence trace: a line per change of the best plan (the start plan, a move's child or a restart plan) with the time the search ranks it by, its overflow under a capacity or memory-check, whether it is significant to early-stop, its relative gain over the previous best when both are feasible with equal overflow, and the moves, rollouts, plans and restarts until then. When finalists are judged, a last finish line gives the answer as judged: it may repeat the last best's uid and carries the whole budget's effort, so a reader of the effort at the last improvement skips it. Under early-stop on or check, a floor line gives where the floor (early-stop-min-seconds) was released, in moves and rollouts. A last end line gives what ended the search's moves (rollouts, moves or early-stop) and the moves, rollouts and CPU seconds then; its CPU seconds vary between runs of one seed. Whenever a logging root is set, whether or not log-progress is, Main/info.json holds the same trace as lns.best_trace, whose entries also give the CPU and elapsed seconds, the keys the sparse archives hold under unit-plans=sparse and the peak resident memory where the platform reports it, the best plan of each episode between restarts as lns.episodes, and the end as lns.end. Default: false">,
     Option<"memoryCapacity", "memory-capacity", "uint64_t", "0", "Bytes one device holds, in place of the physical mesh's device_memory_capacity; 0 keeps the mesh's. Under a capacity each plan's record carries its overflow: the bytes past the capacity at the fullest point of its memory account (main's arguments throughout, each kernel's results until their last reader, the output of each edge that moves data from the first point after the edge to its last use), and plans that overflow less rank first, then by time. log-progress then logs a memory line, and Main/info.json gains lns.memory. Default: 0">,
     Option<"rolloutOrder", "rollout-order", "std::string", "\"greedy\"", "The order a plan's events are rolled out in, which sets the time the search ranks it by. greedy: their greedy schedule (LnsSchedule.h), so every binding rolled out is ranked by its schedule: a kernel waiting on communication lets a ready kernel among the next 16 run first, a collective chain with slack is held while a more urgent chain needs its links, and holds that delay the device are shortened over up to four model passes, the fastest kept. The walk still rates bindings by the model of their list order, and only the bindings rolled out are scheduled. greedy-walk: as greedy, and the walk rates bindings by the model of their schedule. list: as the program lists them, with no rollout scheduled. Under greedy and greedy-walk, a memory capacity keeps kernel moves within the memory account's budget, and a call instance's kernels are not moved across its border. Chunk runs are planned on the events in rollout order, and no held chain is chunked; their split and join bytes are still checked against the memory account's points in program order. Main/info.json's lns.schedule counts what the schedules did, with lns.cpu_seconds.schedule. Default: greedy">,
     Option<"scheduleWinner", "schedule-winner", "bool", "true", "Write the answer's greedy schedule into its IR, whatever rollout-order is: each function body's kernels in the schedule's order, each collective as early as its operands allow, and a collective the schedule held after the kernel it is issued after. A callee called more than once takes its first call's order, or keeps its own when its calls hold collectives differently. Under rollout-order=list, an answer whose chunk runs are written keeps list order, the order its runs were planned in. Under greedy and greedy-walk it is required when chunks is not off, since the runs are planned on the schedule's order, which only schedule-winner writes; a callee that keeps its own order still has its runs written onto list order. Default: true">,
@@ -1264,15 +1264,18 @@ def DistributedSearchStrategiesPass : Pass<"distributed-search-strategies", "::m
     Option<"patience", "patience", "unsigned", "100", "Moves without a new best (of the scope patience-scope names) before the search restarts from a random plan, or under a memory capacity with patience-on-overflow, without a new best or a fall of the episode's least overflow. Default: 100">,
     Option<"patienceScope", "patience-scope", "std::string", "\"overall\"", "Whose best a new best must beat to restart the patience count. overall: the whole search's, so that an episode that improves on its restart plan without beating the best of earlier episodes is still counted from the search's last new best or its restart, whichever is later. episode: the episode's own, so that an episode ends only once it has stalled. Main/info.json's lns.episodes gives each episode's best_moves, the moves made when its best was found. Default: overall">,
     Option<"patienceOnOverflow", "patience-on-overflow", "bool", "true", "Under a memory capacity, whether a move that lowers the least memory account overflow of the plans the episode under way has accepted also restarts the patience count, so that an episode still lowering its overflow is not cut short for failing to beat the best of earlier episodes. Only feasible plans count, and it applies whether or not some plan already fits. false: only a new best restarts it. Default: true">,
-    Option<"earlyStop", "early-stop", "std::string", "\"on\"", "Whether the search ends before its budget once its significant bests stop arriving. A new best is significant when its time falls by at least early-stop-epsilon, relatively, from the last significant best's, or its feasibility or overflow differs; the start plan is. With t the rollouts spent when the last significant best was found, the search stops once the rollouts since reach max(early-stop-min-stall, early-stop-factor x t) and at least early-stop-restarts restarts have begun since. Since a move whose child was met before, or was screened (memory-screen), spends no rollout, it also stops once the moves since its last rollout reach early-stop-idle-moves and at least early-stop-restarts restarts have begun since that rollout. Under a memory capacity, early-stop-overflow-hold may hold the stop off. Every new best is still kept as the answer. on: the search stops at the first of the two. off: it runs its whole budget. check: it runs its whole budget, and records where and by which rule it would have stopped and what it found after. Under on and check, log-progress logs the stop and Main/info.json's lns.early_stop gives it, with the rules' parameters. Default: on">,
+    Option<"earlyStop", "early-stop", "std::string", "\"on\"", "Whether the search ends before its budget once its significant bests stop arriving. A new best is significant when its time falls by at least early-stop-epsilon, relatively, from the last significant best's, or its feasibility or overflow differs; the start plan is. With t the rollouts spent when the last significant best was found, the search stops once the rollouts since reach max(early-stop-min-stall, early-stop-factor x t) and at least early-stop-restarts restarts have begun since, once its floor (early-stop-min-seconds or early-stop-min-rollouts) is released. Since a move whose child was met before, or was screened (memory-screen), spends no rollout, it also stops once the moves since its last rollout reach early-stop-idle-moves and at least early-stop-restarts restarts have begun since that rollout. Under a memory capacity, early-stop-overflow-hold may hold the stop off. Every new best is still kept as the answer. on: the search stops at the first of the two. off: it runs its whole budget. check: it runs its whole budget, and records where and by which rule it would have stopped and what it found after. Under on and check, log-progress logs the stop and Main/info.json's lns.early_stop gives it, with the rules' parameters. Default: on">,
     Option<"earlyStopEpsilon", "early-stop-epsilon", "double", "0.005", "The least relative fall in time from the last significant best that makes a new best significant (early-stop). In [0, 1). Untuned. Default: 0.005">,
     Option<"earlyStopRestarts", "early-stop-restarts", "unsigned", "2", "The restarts that must begin after the last significant best, or for early-stop-idle-moves after the last rollout, before the search stops early (early-stop). Untuned. Default: 2">,
     Option<"earlyStopMinStall", "early-stop-min-stall", "int64_t", "60", "The least rollouts since the last significant best before the search stops early (early-stop); below 0, twice patience. Default: 60">,
     Option<"earlyStopFactor", "early-stop-factor", "double", "1", "The rollouts since the last significant best must also reach this multiple of the rollouts spent when it was found before the search stops early (early-stop). Finite and non-negative. Untuned. Default: 1">,
     Option<"earlyStopIdleMoves", "early-stop-idle-moves", "int64_t", "-1", "The least moves since the last rollout before the search stops early for having rolled out no plan (early-stop); below 0, twice patience. Untuned. Default: -1">,
     Option<"earlyStopOverflowHold", "early-stop-overflow-hold", "bool", "false", "Under a memory capacity, whether the early stop (early-stop) is held off while the best plan's memory account overflows and the episode under way has lowered the least overflow of its accepted feasible plans within the last patience moves, however far above the best's. log-progress's memory line and Main/info.json's lns.memory count the moves at which a rule held but was held off. false: the stop is taken when a rule holds. Default: false">,
+    Option<"earlyStopMinSeconds", "early-stop-min-seconds", "double", "30", "The floor on the early stop's stall rule: it can't end the search before the search has run this many seconds of CPU (its process CPU since it began, less logging, as Main/info.json's lns.best_trace counts it), so that a fast search that stalls early still gets a fair chance. The idle-moves rule, the backstop for an exhausted plan space, isn't held, nor are search-rollouts and search-moves, which end the search whatever the floor. CPU seconds depend on the machine, the build and, less than wall time does, the machine's load, so where the floor is released varies from run to run. The clock is read only before the first move at each rollout count, so the rollouts at the release, given as early-stop-min-rollouts, replay the run exactly. log-progress's floor line and Main/info.json's lns.early_stop.floor_release give the release. 0: no floor. Finite and non-negative. Default: 30">,
+    Option<"earlyStopMinRollouts", "early-stop-min-rollouts", "int64_t", "-1", "A floor in rollouts in place of early-stop-min-seconds: the stall rule can't end the search before it has spent this many rollouts. The rollouts at which a run's floor was released (log-progress's floor line) replay that run exactly; for a run whose floor was never released, search-rollouts does. Below 0: none, early-stop-min-seconds applies. Default: -1">,
     Option<"lnsDestroys", "lns-destroys", "std::string", "\"random,blamed,opportunity,color-group,operator-neighborhood\"", "The destroys a move draws among, uniformly, as a comma list. random: a uniform sample of the current plan's sharded digits. blamed: a sample biased toward digits of low net score: the compute a digit saves on the critical path less the delay its communication causes critical kernels; an infeasible current plan, which has no scores, gets random's sample. opportunity: for an unsharded digit with no legal group, the members of one group of its prime that conflict with it (the group whose conflicting members' net scores sum least), removed so that the repair first places the digit there; the digit is drawn biased toward high estimated gain less the net scores given up; it is available only when some digit is blocked with such a group, and an infeasible current plan gets random's sample; its opportunity costs count in Main/info.json's lns.estimates. color-group: every digit of a uniformly drawn group. operator-neighborhood: every sharded digit a uniformly drawn kernel's slots read. fix: a Kempe exchange between two groups of one prime that the critical-path model expects to gain from under the inherited binding, taken apart so that the repair first places each moved digit where the exchange sends it; it is available only when some exchange gains more than 1e-9 of the current plan's model time, and its exchanges are ranked only when it is drawn. An unavailable draw is counted (lns.destroys.<kind>.unavailable) and another destroy drawn, spending no move. An unknown, empty or repeated name is an error, and so is a list of destroys that can be unavailable (opportunity, fix) only. Main/info.json's lns.destroys counts each kind's uses. Default: every destroy but fix">,
     Option<"lnsRepairs", "lns-repairs", "std::string", "\"greedy,regret\"", "The repairs a move draws among, uniformly, as a comma list. random: a uniform number of uniformly drawn digits added at uniformly drawn legal groups. greedy: the digit and group of highest estimated gain, one at a time while it is positive, now and then (5%) the second best instead, when it also gains. regret: one at a time, among the digits whose best estimated gain is positive, the one whose best group gains most over its second best, into its best group. The estimates count kernel time saved on the current plan's critical steps and communication added on every step, each event timed alone; Main/info.json's lns.estimates counts the gains and cpu_seconds.estimates their CPU. An unknown, empty or repeated name is an error. Main/info.json's lns.repairs counts each kind's uses. Default: greedy,regret">,
+    Option<"gainLinks", "gain-links", "std::string", "\"hinted\"", "How the gain estimates of the greedy and regret repairs, the opportunity destroy and memory relief time the communication a digit adds (lns::GainLinks). A communicating term kernel or kind term counts its runs as kernel time and its collectives and communication ops as communication, under every mode but median. hinted: each share on its group's link in the parent (the median link for a new group). median: as hinted, but a communicating term's whole price counts as kernel time, priced at the median link. optimistic: each share on the fastest mesh digit's link. random: each share on a uniformly drawn mesh digit's link, drawn per share and estimate from a stream seeded by search-seed. Main/info.json's lns.estimates.links names the mode. Default: hinted">,
     Option<"searchSeed", "search-seed", "unsigned", "0", "Random seed of the search, so a run is reproducible from its command line. Default: 0">,
     Option<"unitPlans", "unit-plans", "std::string", "\"sparse\"", "Where a derivation unit's plan, and so its price, comes from: 'fixed' (the first string of its operator that dominates its contract, priced term by term) or 'sparse' (each unit priced by a sparse deriver over segment plans within unit-budget-doublings, read from an archive of first answers per mask, one at the mesh's own links and one at the median link; a plan is infeasible only where a unit refuses it, with a budget below its tile or a contract segment plans can't express; an operator with no derivation unit is a bad candidate, and any other failure to price a unit (the deriver's, a budget that never fits, an archived price its terms disagree with) fails the search as a fault of the pricing, at either link; the best plan is the answer; the repairs' gain estimates read units through the median archive; lns.units counts each archive's answers and their widenings per read of a unit (part-cache=check re-reads included, and a unit read again widens again), its keys and its deriver's work, lns.cpu_seconds.units.sparse their CPU, and lns.winner_units gives each unit of the answer with its plan text; the answer's unit plans are kept in the cost cache, where distributed-manifest-units with unit-plans=sparse and the same unit-budget-doublings reads them in the same context). Under sparse, dump-best lowers the winner's units as the search priced them. Default: sparse">,
     Option<"checkUnitPrices", "check-unit-prices", "bool", "false", "Debug check under unit-plans=sparse: each unit the search prices at the mesh's own links is compared with its plan text priced afresh with positional atom keys, and a difference fails the search. Default: false">,
@@ -1388,6 +1391,43 @@ def FuseCollectivesPass
 
     Expects distributed-make-replications-explicit to have run, so that every
     mesh atom appears on both sides of both collectives. Idempotent.
+  }];
+}
+
+def MergeIdenticalCollectivesPass
+    : Pass<"distributed-merge-identical-collectives", "::mlir::ModuleOp"> {
+  let summary = "Merges a distributed.Collective into an identical earlier one "
+                "in the same block.";
+  let dependentDialects = ["enzyme::distributed::DistributedDialect"];
+  let description = [{
+    Two distributed.Collective ops are identical when they read the same
+    input_object value, produce the same output_type, have equivalent
+    reduction bodies, and their meshes, reduction groups and mapping describe
+    the same factors; discardable attributes are ignored. Each such pair
+    moves the same data, so the later one is erased and the readers of its
+    distributed.Await read the earlier collective's instead. Two base cases
+    that communicate one value (two gathers that all-gather the same table)
+    emit such pairs, as do two relayouts of one value to one layout. Once
+    lowered, each collective gets its own channel id, and XLA does not merge
+    collectives with different channel ids, so the pair has to be merged
+    here.
+
+    The axis metadata the collectives read is compared by structure: two
+    values of pure metadata ops (axis.factor, axis.product, axis.map,
+    distributed.GetPhysicalMeshAxes) are the same when their ops agree and
+    their operands are the same, whether or not CSE merged them. A
+    declarative one (distributed.LogicalMeshAxes) declares a distinct axis
+    each time, so it is the same only as itself.
+
+    Only collectives in one block merge, so the earlier one's result is
+    available wherever the later one's was. A collective inside a loop body,
+    a call's callee or another region never merges with one outside it. Only
+    tensor inputs merge: a memref input may be written between the two. The
+    collective's awaits merge to whichever of the two comes first, which
+    dominates every reader of the other.
+
+    Input tensors are compared by SSA value, so pure ops computing them
+    (casts) should have been CSE'd first.
   }];
 }
 
@@ -2100,13 +2140,16 @@ def PrintPlanDigitsPass
         link <a>: bandwidth <B/ns> B/ns round latency <ns> ns in flight <n|unbounded>[ topology ring|line]
         memory: bandwidth <B/ns> B/ns event factor <f>
         device: flops <per ns> per ns launch latency <ns> ns vector width <n> capacity <bytes>|none
-        mesh digit <m>: link <a> level <a> shared []
+        mesh digit <m>: link <a> level <a> shared [][ lone step: bandwidth <B/ns> B/ns round latency <ns> ns]
         median link: bandwidth <B/ns> B/ns round latency <ns> ns
 
     with a link line per physical axis, giving the most collectives in flight
     on it and, on a ring or line axis, its topology, and a mesh digit line per
-    mesh digit. The capacity is `memory-capacity`, else the mesh's
-    device_memory_capacity.
+    mesh digit. A mesh digit on a ring or line axis also gives its lone-step
+    link (lns::loneStepLink), the link estimates time a group alone on it
+    with; on a switch axis that is the axis's link. The median link is over
+    the mesh digits' lone-step links. The capacity is `memory-capacity`, else
+    the mesh's device_memory_capacity.
     The median link line is left out on a mesh without mesh digits. A zero
     `vector-width` or a negative or non-finite `event-memory-factor` is an
     error that fails the pass.
@@ -2599,6 +2642,10 @@ def PrintPlanDigitsPass
            "Report the estimated gain of each digit the draft of `plan` "
            "less `remove` can take, in each of its legal groups, with each "
            "digit's regret and each blocked digit's opportunity cost.">,
+    Option<"gainLinks", "gain-links", "std::string", "\"hinted\"",
+           "How `gains`, `repair` and `relief` time communication, as the "
+           "search's `gain-links`: median, hinted, optimistic or random "
+           "(drawn from a fixed seed).">,
     Option<"remove", "remove", "std::string", "\"\"",
            "Comma-separated sharded digits `<axis>@<group>` of `plan` that "
            "`gains` and `repair` take out of it to make their draft; empty "
@@ -2953,6 +3000,7 @@ def TestChunkRunsPass
     The list is statements separated by `;`:
 
       launch <ns>
+      overlap <none|emit|backend>
       memory <bandwidth> [factor <f>] [capacity <bytes>]
       link <name> <bandwidth> [in-flight <n>]
       op <name> seconds <s> [after <event>,...] [bytes <b>] [chunk <c>]
@@ -2962,7 +3010,11 @@ def TestChunkRunsPass
           [issue <op>] [out <bytes>] [held <bytes>] [carries <digit>,...]
 
     Bandwidths are bytes per ns, times ns. `launch` is required: the
-    machine's launch latency, the stall threshold. `memory` defaults to an
+    machine's launch latency, the stall threshold. `overlap` is the mesh's
+    (default none): under `emit` a chunked collective's chunks are
+    collectives of their own, each released after the one before it and
+    paying its whole latency; otherwise they are pieces of one, whose
+    latencies the in-flight rule overlaps. `memory` defaults to an
     unbounded channel, no memory traffic for events (`factor`, the event
     memory factor, 0) and no capacity. Each `link` is a physical axis's link
     under the in-flight rule, at most `n` in flight (no limit without the
@@ -3503,6 +3555,44 @@ def LegalizeCollectiveGroupsPass
     permute whose pairs don't close into cycles, as a pipeline's sends
     between stages don't, miss a device or permute no digits, or whose
     exchange lies on no ring the rule runs, is left unchanged with a warning.
+  }];
+}
+
+def SplitRuntimeOffsetAccessesPass
+    : Pass<"distributed-split-runtime-offset-accesses", "::mlir::ModuleOp"> {
+  let summary = "Splits runtime-offset accesses whose static offsets pass a "
+                "target's limit into accesses under it.";
+  let dependentDialects = ["mlir::stablehlo::StablehloDialect"];
+  let options = [
+    Option<"staticOffsetLimit", "static-offset-limit", "int64_t", "0",
+           "The largest static offset span, in bytes, the target encodes for "
+           "a runtime-offset access; 0, the default, for no limit">,
+    Option<"summary", "summary", "bool", "false",
+           "Report a remark on the module counting the accesses split and "
+           "left over the limit">,
+  ];
+  let description = [{
+    For targets that encode the static part of a runtime-offset access's
+    address in a narrow field (neuronx-cc refuses one past 4 GiB), run on a
+    per-device StableHLO program from any partitioner. Without a limit the
+    program is left unchanged.
+
+    The static offset span of a dynamic_slice, dynamic_update_slice, gather
+    or scatter is the bytes, from the start of the tensor it reads or writes,
+    up to the last element it reaches with every runtime start at 0. One
+    over the limit is cut along one dimension into the fewest, equal pieces
+    whose spans are under it:
+    - a dimension a dynamic_slice or dynamic_update_slice starts at a runtime
+      position: each piece moves the start, clamped first, by its place, and
+      the tensor is not cut;
+    - a dimension whose start is known (a constant, a dimension the access
+      covers whole, or one a gather or scatter does not index): the tensor is
+      sliced into the pieces, each accessed at start 0, and the results (for
+      dynamic_update_slice and scatter, with the positions outside the access
+      kept) are concatenated.
+    A cut that keeps the tensor whole is taken first. A gather or scatter is
+    not cut along a dimension it indexes or batches over. An access no one
+    dimension can be cut to fit is left unchanged, with a warning.
   }];
 }
 

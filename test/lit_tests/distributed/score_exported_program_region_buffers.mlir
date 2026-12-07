@@ -4,8 +4,8 @@
 // and reads itself is held from its op through its last reader in the region,
 // and the region's point adds the most such values hold at one op. Every
 // 64-element f32 tensor is 256 bytes. The ops making buffers are reverses, as
-// elementwise ops of values held anyway are fused views, which hold none
-// (score_exported_program_memory_views.mlir).
+// elementwise ops whose fusing extends inputs smaller than their results are
+// fused views, which hold none (score_exported_program_memory_views.mlir).
 
 // A chain of reverses a = rev(x), b = rev(a), c = rev(b) in one region, c
 // returned. a and b are both live at b's reverse: buffers 512. Held: x 256 +

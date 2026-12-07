@@ -124,11 +124,12 @@ struct ModelRecord {
 // each event taking its time alone (aloneSeconds) once it runs:
 //  - a kernel event starts once the kernel event before it and every event it
 //    reads have finished;
-//  - a communication event is released once its supplier and its issue point
-//    (CommEvent::issueAfter) have finished, or at 0 if it has neither, and
-//    admitted as in the rollout (FlightGate). Past its latency it moves only
-//    while it holds every link it uses: at each moment, in admission order,
-//    an event past its latency takes its links if none is taken yet.
+//  - a communication event is released once its supplier, its issue point
+//    (CommEvent::issueAfter) and its previous chunks
+//    (CommEvent::previousChunks) have finished, or at 0 if it has none of
+//    them, and admitted as in the rollout (FlightGate). Past its latency it
+//    moves only while it holds every link it uses: at each moment, in admission
+//    order, an event past its latency takes its links if none is taken yet.
 // Against the rollout:
 //  - the model equals it wherever memory never fills while activities share
 //    it and no event moves on several links, since there the rollout's links,

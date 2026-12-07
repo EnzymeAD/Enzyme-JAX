@@ -296,6 +296,23 @@ HolderKind holderKindOf(const EventList &events, const FrozenTimes &times,
   return HolderKind::Unread;
 }
 
+// Whether a chunked chain's chunks are collectives of their own, as the
+// program emits them under overlap=emit: each then pays the chain's whole
+// latency, and the chunks go one after another (CommEvent::previousChunks),
+// so k chunks take k latencies and the chain's bytes. A backend that streams
+// a collective by itself runs its chunks as pieces of one, whose latencies
+// overlap under the in-flight rule.
+bool chunksAreCollectives(const Machine &machine) {
+  return machine.overlap == Overlap::Emit;
+}
+
+// The latency cutting a chain of latency `latency` into `count` chunks adds:
+// (count - 1) latencies when the chunks are collectives of their own, none
+// otherwise.
+double addedLatency(const Machine &machine, double latency, unsigned count) {
+  return chunksAreCollectives(machine) ? (count - 1) * latency : 0;
+}
+
 // One chunk of a communication step: the step at its latency, moving
 // 1 / count of its volume.
 CommEvent chunkOf(const CommEvent &comm, unsigned count) {
@@ -401,6 +418,9 @@ struct Placed {
   // any.
   SmallVector<Ref> inputs;
   std::optional<Ref> supplier, issueAfter;
+  // A chain head's chunk after the first: the chain's last steps in the
+  // chunk before it.
+  SmallVector<Ref, 1> previousChunks;
   // The bytes a split or join copies: its whole tile when charged, else 0.
   double bytes = 0;
 };
@@ -430,6 +450,7 @@ public:
     countOf.assign(count, 1);
     stageOf.assign(count, 0);
     chunks.resize(count);
+    chainEnds.resize(count);
     joinOf.assign(count, std::nullopt);
     originalOf.assign(count, std::nullopt);
     emitted.assign(count, false);
@@ -441,6 +462,7 @@ public:
         runOf[item.event] = index;
         countOf[item.event] = run.count(item);
         chunks[item.event].assign(run.count(item), std::nullopt);
+        chainEnds[item.event].assign(run.count(item), {});
       }
       for (auto [stage, kernels] : llvm::enumerate(run.stages))
         for (unsigned kernel : kernels)
@@ -476,6 +498,9 @@ public:
   // Per event, its placed Original, its join and its chunks.
   SmallVector<std::optional<unsigned>> originalOf, joinOf;
   SmallVector<SmallVector<std::optional<unsigned>>> chunks;
+  // Per chain head, per chunk, the last step placed for that chunk of the
+  // chain.
+  SmallVector<SmallVector<SmallVector<unsigned, 1>>> chainEnds;
   SmallVector<std::optional<unsigned>> runOf;
 
   // The collective `event` outside the run, with its releasers: a placed
@@ -643,30 +668,50 @@ private:
   }
 
   // Chunk `chunk` of the communication item `step`, then the same chunk of
-  // the steps it supplies.
+  // the steps it supplies, adding to `ends` the chain's last steps placed.
+  // A chain's head (a step no step of the run supplies) goes after the
+  // chain's last steps in the chunk before.
   void emitCommChunk(unsigned step, unsigned chunk) {
+    SmallVector<unsigned, 1> ends;
+    emitCommChunk(step, chunk, ends);
+  }
+  void emitCommChunk(unsigned step, unsigned chunk,
+                     SmallVectorImpl<unsigned> &ends) {
     unsigned run = *runOf[step];
     unsigned count = countOf[step];
     emitted[step] = true;
     Placed entry{Placed::Kind::Chunk, step, chunk, count};
     entry.communication = true;
+    bool head = true;
     if (std::optional<unsigned> supplier =
             std::get<CommEvent>(events.events[step].body).supplier) {
       if (inRun(*supplier, run)) {
         unsigned last = coveringChunks(countOf[*supplier], count, chunk).second;
         entry.supplier = Ref{true, *chunks[*supplier][last]};
+        head = isKernel(events.events[*supplier]);
       } else {
         entry.supplier = splitChunk(*supplier, run, count, chunk);
       }
     }
-    chunks[step][chunk] = place(std::move(entry));
+    if (head && chunk > 0) {
+      assert(!chainEnds[step][chunk - 1].empty() &&
+             "a chain's chunks go in order");
+      for (unsigned end : chainEnds[step][chunk - 1])
+        entry.previousChunks.push_back(Ref{true, end});
+    }
+    unsigned placedAt = place(std::move(entry));
+    chunks[step][chunk] = placedAt;
+    SmallVectorImpl<unsigned> &chainEnd = head ? chainEnds[step][chunk] : ends;
+    size_t before = chainEnd.size();
     for (unsigned reader : readers[step]) {
       if (isKernel(events.events[reader]) || !inRun(reader, run))
         continue;
       assert(countOf[reader] == count &&
              "the steps of a chain are chunked alike");
-      emitCommChunk(reader, chunk);
+      emitCommChunk(reader, chunk, chainEnd);
     }
+    if (chainEnd.size() == before)
+      chainEnd.push_back(placedAt);
   }
 
   // The run's kernel items adjacent to `first` in device order, emitted
@@ -826,18 +871,23 @@ using LayoutOrder = std::pair<Tier, unsigned>;
 // is timed: the device's entries in turn, and the frozen-timed entries
 // (outside collectives, and those the window places off the run's links) as
 // soon as their releasers are, so a transfer is released no earlier than any
-// time read before it was added. Transfers released at 0 or at frozen times
-// alone are added first. Hence what has been read of the schedule stays
-// final.
+// time read before it was added. Transfers released at 0, at frozen times
+// or by other transfers alone (a later chunk of a chain, which goes after the
+// chain's earlier chunks when chunks are collectives of their own) are added
+// first. Hence what has been read of the schedule stays final.
 class ChunkStreams {
 public:
   explicit ChunkStreams(const Machine &machine) : machine(machine) {}
 
   // A chunk of `comm`, released at `release`, or when transfer `after`
-  // finishes. Returns its index.
+  // finishes, and not before the transfers `previous`, its chain's last
+  // steps in the chunk before, finish. Returns its index.
   unsigned add(const CommEvent &comm, std::optional<double> release,
-               std::optional<unsigned> after, LayoutOrder order) {
-    transfers.push_back(makeTransfer(comm, release, after, order));
+               std::optional<unsigned> after, LayoutOrder order,
+               ArrayRef<unsigned> previous = {}) {
+    Transfer transfer = makeTransfer(comm, release, after, order);
+    transfer.previous.assign(previous.begin(), previous.end());
+    transfers.push_back(transfer);
     scheduled = false;
     return transfers.size() - 1;
   }
@@ -895,6 +945,7 @@ private:
     SmallVector<unsigned> links;
     std::optional<double> release;
     std::optional<unsigned> after;
+    SmallVector<unsigned, 1> previous;
     LayoutOrder order;
     // An outside collective's frozen times, and its releasers' shift.
     std::optional<Frozen> frozen;
@@ -946,6 +997,13 @@ private:
         std::optional<double> release = transfer.release;
         if (transfer.after && done[*transfer.after])
           release = transfers[*transfer.after].finish;
+        for (unsigned earlier : transfer.previous) {
+          if (!release)
+            break;
+          release = done[earlier] ? std::optional<double>(std::max(
+                                        *release, transfers[earlier].finish))
+                                  : std::nullopt;
+        }
         if (release && transfer.frozen)
           release = std::max(*release, transfer.frozen->admission);
         if (release && (*release < nextRelease ||
@@ -1039,7 +1097,11 @@ public:
                           };
                           return llvm::all_of(entry.inputs, beforeWindow) &&
                                  beforeWindow(entry.supplier) &&
-                                 beforeWindow(entry.issueAfter);
+                                 beforeWindow(entry.issueAfter) &&
+                                 llvm::all_of(entry.previousChunks,
+                                              [](Ref earlier) {
+                                                return earlier.placed;
+                                              });
                         }) &&
            "an entry reads an unplaced event only before the window");
     start.assign(placed.size(), 0);
@@ -1048,14 +1110,25 @@ public:
     timed.assign(placed.size(), false);
     for (const OutsideCollective &collective : outside)
       outsideTransfer[collective.event] = std::nullopt;
-    // Chunks of a program input's collective don't wait on the device.
-    for (auto [index, entry] : llvm::enumerate(placed))
-      if (entry.communication && entry.kind == Placed::Kind::Chunk &&
-          !entry.supplier)
-        transferOf[index] = streams.add(
-            chunkOf(std::get<CommEvent>(events.events[entry.event].body),
-                    entry.count),
-            0, std::nullopt, {Tier::Placed, index});
+    // Chunks of a program input's collective don't wait on the device, nor
+    // do the chain's later steps, which only transfers release.
+    for (auto [index, entry] : llvm::enumerate(placed)) {
+      if (!entry.communication || entry.kind != Placed::Kind::Chunk)
+        continue;
+      std::optional<unsigned> after;
+      if (entry.supplier) {
+        if (!entry.supplier->placed ||
+            placed[entry.supplier->index].kind != Placed::Kind::Chunk ||
+            !transferOf[entry.supplier->index])
+          continue;
+        after = transferOf[entry.supplier->index];
+      }
+      transferOf[index] = streams.add(
+          chunkOf(std::get<CommEvent>(events.events[entry.event].body),
+                  entry.count),
+          after ? std::nullopt : std::optional<double>(0), after,
+          {Tier::Placed, index}, previousTransfers(entry));
+    }
     SmallVector<OutsideCollective> pending(outside);
     SmallVector<unsigned> offLink;
     for (auto [index, entry] : llvm::enumerate(placed))
@@ -1259,16 +1332,33 @@ private:
       finish[index] = times.finish[entry.event] + shift;
       return;
     }
-    if (!entry.supplier)
+    if (transferOf[index])
       return;
+    assert(entry.supplier && "a program input's chunks are added first");
     std::optional<double> release;
     std::optional<unsigned> after;
     if (entry.supplier->placed && transferOf[entry.supplier->index])
       after = transferOf[entry.supplier->index];
     else
       release = ready(*entry.supplier);
-    transferOf[index] = streams.add(chunkOf(comm, entry.count), release, after,
-                                    {Tier::Placed, index});
+    transferOf[index] =
+        streams.add(chunkOf(comm, entry.count), release, after,
+                    {Tier::Placed, index}, previousTransfers(entry));
+  }
+
+  // The transfers of a chain head's previous chunks when the chunks are
+  // collectives of their own (chunksAreCollectives). Chunks are added in
+  // layout order, so they are already in the streams.
+  SmallVector<unsigned, 1> previousTransfers(const Placed &entry) const {
+    SmallVector<unsigned, 1> previous;
+    if (!chunksAreCollectives(machine))
+      return previous;
+    for (Ref earlier : entry.previousChunks) {
+      assert(earlier.placed && transferOf[earlier.index] &&
+             "a chain's previous chunk is added before it");
+      previous.push_back(*transferOf[earlier.index]);
+    }
+    return previous;
   }
 
   const EventList &events;
@@ -1854,9 +1944,13 @@ private:
             std::optional<SideItem> consumer) {
     double k = candidate.k;
     bool twoSided = candidate.shape == RunShape::TwoSided;
-    candidate.budget = twoSided
-                           ? std::min(latency + transfer, recover) * k / (k - 1)
-                           : std::min(transfer, recover * k / (k - 1));
+    double budget = twoSided
+                        ? std::min(latency + transfer, recover) * k / (k - 1)
+                        : std::min(transfer, recover * k / (k - 1));
+    // And the work that hides the latencies the chunks add, at 1 - 1/k of it.
+    if (budget > 0)
+      budget += addedLatency(machine, latency, candidate.k) * k / (k - 1);
+    candidate.budget = budget;
     double producerWork = 0, consumerWork = 0;
     auto admits = takes();
     SideWalk producerWalk(walks, Side::Producer, producer, candidate.itemDigits,
@@ -2703,11 +2797,12 @@ walkCreditSides(const WalkContext &walks, unsigned op, ArrayRef<unsigned> chain,
 }
 
 // The best credit of the chain ending at `chainEnd`, read by the stalled
-// `stall.op` and exposed for `exposure`, over the chain's digits: the most
-// credit, then the most work walked. Adds the chosen digit's unlinked stops
-// to `counters`. None when no digit allows a count or the chain leaves the
-// operator's section.
+// `stall.op` and exposed for `exposure`, over the chain's digits and the
+// counts credited: the most credit, then the most work walked. Adds the chosen
+// digit's unlinked stops to `counters`. None when no digit allows a count or
+// the chain leaves the operator's section.
 std::optional<StallCredit> creditChain(const WalkContext &walks,
+                                       const Machine &machine,
                                        const Stall &stall, unsigned chainEnd,
                                        double exposure,
                                        CreditCounters &counters) {
@@ -2726,23 +2821,32 @@ std::optional<StallCredit> creditChain(const WalkContext &walks,
         allowedChunkCounts(digit, walks.options.maxChunks);
     if (counts.empty())
       continue;
-    double k = counts.back();
-    // A side hides at most (1 - 1/K) of its work, so work past
-    // exposure K/(K-1) hides nothing more.
-    double cap = exposure * k / (k - 1);
-    auto [prefix, suffix] = walkCreditSides(walks, stall.op, chain, digit, cap);
-    double hidden = (1 - 1 / k) * (prefix.work + suffix.work);
-    double credit = std::max(0.0, std::min(exposure, hidden) - latency);
-    if (best &&
-        std::make_pair(credit, prefix.work + suffix.work) <=
-            std::make_pair(best->credit, best->prefixWork + best->suffixWork))
-      continue;
-    std::reverse(prefix.items.begin(), prefix.items.end());
-    best = StallCredit{stall,        chainEnd,    digit,        counts.back(),
-                       prefix.items, prefix.work, suffix.items, suffix.work,
-                       exposure,     latency,     credit};
-    bestUnlinked[0] = prefix.unlinked;
-    bestUnlinked[1] = suffix.unlinked;
+    // Chunks that are collectives of their own add a latency per chunk, so a
+    // smaller count may credit more; otherwise the largest count does.
+    if (!chunksAreCollectives(machine))
+      counts.erase(counts.begin(), counts.end() - 1);
+    for (unsigned count : counts) {
+      double k = count;
+      // A side hides at most (1 - 1/k) of its work, and must first hide the
+      // latencies the chunks add, so work past (exposure + added) k/(k-1)
+      // hides nothing more.
+      double added = addedLatency(machine, latency, count);
+      double cap = (exposure + added) * k / (k - 1);
+      auto [prefix, suffix] =
+          walkCreditSides(walks, stall.op, chain, digit, cap);
+      double hidden = (1 - 1 / k) * (prefix.work + suffix.work) - added;
+      double credit = std::max(0.0, std::min(exposure, hidden) - latency);
+      if (best &&
+          std::make_pair(credit, prefix.work + suffix.work) <=
+              std::make_pair(best->credit, best->prefixWork + best->suffixWork))
+        continue;
+      std::reverse(prefix.items.begin(), prefix.items.end());
+      best = StallCredit{stall,        chainEnd,    digit,        count,
+                         prefix.items, prefix.work, suffix.items, suffix.work,
+                         exposure,     latency,     credit};
+      bestUnlinked[0] = prefix.unlinked;
+      bestUnlinked[1] = suffix.unlinked;
+    }
   }
   for (std::optional<unsigned> unlinked : bestUnlinked)
     if (unlinked) {
@@ -2764,7 +2868,7 @@ StallCredits stallCredits(const EventList &events, const FrozenTimes &times,
   StallCredits result;
   auto add = [&](const Stall &stall, unsigned chainEnd, double exposure) {
     std::optional<StallCredit> credit =
-        creditChain(walks, stall, chainEnd, exposure, result.counters);
+        creditChain(walks, machine, stall, chainEnd, exposure, result.counters);
     if (credit && credit->credit > 0)
       result.credits.push_back(std::move(*credit));
   };
@@ -2934,6 +3038,10 @@ ExpandedList expand(const EventList &events, ArrayRef<ChunkRun> runs,
       comm.issueAfter.reset();
       if (entry.issueAfter)
         comm.issueAfter = index(*entry.issueAfter);
+      comm.previousChunks.clear();
+      if (chunksAreCollectives(machine))
+        for (Ref earlier : entry.previousChunks)
+          comm.previousChunks.push_back(index(earlier));
       event.body = comm;
     } else {
       KernelEvent kernel;
