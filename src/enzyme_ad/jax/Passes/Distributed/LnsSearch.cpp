@@ -484,13 +484,25 @@ traceToJson(const ConvergenceTrace &trace, bool accountsMemory,
   return {std::move(bests), std::move(episodes)};
 }
 
+// The effort counts of `effort` and its CPU and elapsed seconds.
+llvm::json::Object effortToJson(const ConvergenceTrace::Effort &effort) {
+  return llvm::json::Object{{"moves", static_cast<int64_t>(effort.moves)},
+                            {"rollouts", static_cast<int64_t>(effort.rollouts)},
+                            {"plans", static_cast<int64_t>(effort.plans)},
+                            {"restarts", static_cast<int64_t>(effort.restarts)},
+                            {"cpu_seconds", effort.cpuSeconds},
+                            {"elapsed_seconds", effort.elapsedSeconds}};
+}
+
 // `lns.early_stop`: the rules' `mode`, `epsilon`, `restarts`, `min_stall`
-// and `idle_moves` (both resolved), `factor` and `overflow_hold`, and its
-// `stop`, null unless a rule held: which `rule` (describeEarlyStopRule), the
-// effort then (`moves`, `rollouts`, `restarts`, `cpu_seconds`,
-// `elapsed_seconds`), the `last_rollout`'s moves and restarts, the uid and
-// time of the best then (`best_uid`, `best_time`), and what the search found
-// after (foundAfterStop: `bests_after`, `gain_after`).
+// and `idle_moves` (both resolved), `factor` and `overflow_hold`, the floor
+// (`min_seconds`, and `min_rollouts`, null unless it replaces the seconds)
+// and its release (`floor_release`, null unless released: the effort then,
+// effortToJson), and its `stop`, null unless a rule held: which `rule`
+// (describeEarlyStopRule), the effort then (`moves`, `rollouts`, `restarts`,
+// `cpu_seconds`, `elapsed_seconds`), the `last_rollout`'s moves and restarts,
+// the uid and time of the best then (`best_uid`, `best_time`), and what the
+// search found after (foundAfterStop: `bests_after`, `gain_after`).
 llvm::json::Object earlyStopToJson(const ConvergenceTrace &trace,
                                    const Settings &settings) {
   const EarlyStop &rule = settings.earlyStop;
@@ -502,6 +514,14 @@ llvm::json::Object earlyStopToJson(const ConvergenceTrace &trace,
       {"factor", rule.factor},
       {"idle_moves", static_cast<int64_t>(settings.earlyStopIdleMoves())},
       {"overflow_hold", rule.overflowHold},
+      {"min_seconds", rule.minSeconds},
+      {"min_rollouts",
+       rule.minRollouts
+           ? llvm::json::Value(static_cast<int64_t>(*rule.minRollouts))
+           : llvm::json::Value(nullptr)},
+      {"floor_release",
+       trace.floorRelease ? llvm::json::Value(effortToJson(*trace.floorRelease))
+                          : llvm::json::Value(nullptr)},
       {"stop", nullptr}};
   if (!trace.stop)
     return object;
@@ -615,6 +635,9 @@ LogicalResult writeLnsMainInfo(
     llvm::json::Object &lns = *info.getObject("lns");
     lns["best_trace"] = std::move(bests);
     lns["episodes"] = std::move(episodes);
+    llvm::json::Object end = effortToJson(trace.end->effort);
+    end["reason"] = describeSearchEnd(trace.end->reason);
+    lns["end"] = std::move(end);
     lns["early_stop"] = earlyStopToJson(trace, settings);
   }
   if (sparseStats) {
@@ -971,6 +994,18 @@ llvm::StringRef describeEarlyStopMode(EarlyStopMode mode) {
     return "check";
   }
   llvm_unreachable("unknown early-stop mode");
+}
+
+llvm::StringRef describeSearchEnd(SearchEnd end) {
+  switch (end) {
+  case SearchEnd::Rollouts:
+    return "rollouts";
+  case SearchEnd::Moves:
+    return "moves";
+  case SearchEnd::EarlyStop:
+    return "early-stop";
+  }
+  llvm_unreachable("unknown search end");
 }
 
 llvm::StringRef describeEarlyStopRule(EarlyStopRule rule) {
@@ -2502,10 +2537,20 @@ FailureOr<const Scored *> SearchCore::run() {
     if (counters.rollouts != rolloutsBefore)
       lastRollout = {counters.moves, counters.restarts};
   };
-  while (counters.rollouts < settings.rollouts &&
-         counters.moves < settings.moves) {
-    if (stopsEarly())
+  SearchEnd end;
+  while (true) {
+    if (counters.rollouts >= settings.rollouts) {
+      end = SearchEnd::Rollouts;
       break;
+    }
+    if (counters.moves >= settings.moves) {
+      end = SearchEnd::Moves;
+      break;
+    }
+    if (stopsEarly()) {
+      end = SearchEnd::EarlyStop;
+      break;
+    }
     unsigned rolloutsBefore = counters.rollouts;
     ++counters.moves;
     Plan childPlan;
@@ -2627,6 +2672,7 @@ FailureOr<const Scored *> SearchCore::run() {
     }
   }
   endEpisode(/*restarted=*/false);
+  trace.end = ConvergenceTrace::End{end, effortSoFar()};
   if (!evaluator.judgesFinalists() || !best->feasible())
     return best;
   FailureOr<JudgedAnswer> answer = judgeFinalists(evaluator, counters);
@@ -2650,11 +2696,16 @@ void SearchCore::traceBest(const Scored &found, ConvergenceTrace::Source source,
 
 bool SearchCore::stopsEarly() {
   const EarlyStop &rule = settings.earlyStop;
-  if (rule.mode == EarlyStopMode::Off || trace.stop)
+  if (rule.mode == EarlyStopMode::Off)
+    return false;
+  // Asked before the stop point is checked, so that under Check the release
+  // is recorded even when idle moves held first.
+  bool released = floorReleased();
+  if (trace.stop)
     return false;
   std::optional<EarlyStopRule> held;
-  if (earlyStopReached(trace, counters.rollouts, counters.restarts, rule,
-                       settings.earlyStopMinStall()))
+  if (released && earlyStopReached(trace, counters.rollouts, counters.restarts,
+                                   rule, settings.earlyStopMinStall()))
     held = EarlyStopRule::Stall;
   else if (idleMovesReached(counters.moves, counters.restarts, lastRollout,
                             rule, settings.earlyStopIdleMoves()))
@@ -2673,6 +2724,24 @@ bool SearchCore::stopsEarly() {
   trace.stop = ConvergenceTrace::StopPoint{*held, effortSoFar(),
                                            trace.bests.size(), lastRollout};
   return rule.mode == EarlyStopMode::On;
+}
+
+bool SearchCore::floorReleased() {
+  if (trace.floorRelease)
+    return true;
+  const EarlyStop &rule = settings.earlyStop;
+  if (rule.minRollouts) {
+    if (counters.rollouts < *rule.minRollouts)
+      return false;
+  } else if (rule.minSeconds > 0) {
+    if (floorAskedAt == counters.rollouts)
+      return false;
+    floorAskedAt = counters.rollouts;
+    if (effortSoFar().cpuSeconds < rule.minSeconds)
+      return false;
+  }
+  trace.floorRelease = effortSoFar();
+  return true;
 }
 
 bool SearchCore::noteEpisodeOverflow(bool restarted) {
