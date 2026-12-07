@@ -28,8 +28,8 @@
 
 // A program within the device's capacity is scheduled against the capacity
 // less the entry's parameters and result, which the scheduler's memory peak
-// leaves out. The result counts once with %x, the first parameter of its
-// type, as donated to it (2 x 16 KiB).
+// leaves out. The result counts once with %x, which is donated to it
+// (2 x 16 KiB).
 // FITS: "memory_input_output": 32768,
 // FITS: "memory_limit": 1073709056,
 // FITS: "memory_limit_exceeded": false,
@@ -51,7 +51,7 @@
 // A report that can't be written fails the pass.
 // UNWRITABLE: error: can't write the report to {{.*}}.missing/report.json
 
-func.func @main(%x: tensor<4096xf32>, %y: tensor<4096xf32>) -> tensor<4096xf32> {
+func.func @main(%x: tensor<4096xf32> {tf.aliasing_output = 0 : i32}, %y: tensor<4096xf32>) -> tensor<4096xf32> {
   %a = stablehlo.negate %x : tensor<4096xf32>
   %b = stablehlo.exponential %y : tensor<4096xf32>
   %r = "stablehlo.all_reduce"(%a) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 0>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
