@@ -10,9 +10,37 @@ func.func @negative_argument_feeds_unconverted_op(%arg0: tensor<8xcomplex<f32>>)
 
 // -----
 
-// An mhlo.sharding that names dimensions cannot follow the packed argument.
-// expected-error @+1 {{lower-complex-operations: cannot pack argument 0 of @negative_mhlo_sharding_per_dimension: its attribute 'mhlo.sharding' describes each dimension}}
-func.func @negative_mhlo_sharding_per_dimension(%arg0: tensor<4x8xcomplex<f32>> {mhlo.sharding = "{devices=[2,1]<=[2]}"}) -> tensor<4x8xcomplex<f32>> {
+// An mhlo.sharding with fewer tile counts than the value has dimensions
+// cannot take a pair dimension.
+// expected-error @+1 {{lower-complex-operations: cannot pack argument 0 of @negative_mhlo_sharding_short_tile_counts: its attribute 'mhlo.sharding' is not a sharding this rewrites}}
+func.func @negative_mhlo_sharding_short_tile_counts(%arg0: tensor<4x8xcomplex<f32>> {mhlo.sharding = "{devices=[2]<=[2]}"}) -> tensor<4x8xcomplex<f32>> {
+  %0 = stablehlo.add %arg0, %arg0 : tensor<4x8xcomplex<f32>>
+  return %0 : tensor<4x8xcomplex<f32>>
+}
+
+// -----
+
+// A result's tuple mhlo.sharding cannot take a pair dimension.
+// expected-error @+1 {{lower-complex-operations: cannot pack result 0 of @negative_mhlo_sharding_tuple: its attribute 'mhlo.sharding' is not a sharding this rewrites}}
+func.func @negative_mhlo_sharding_tuple(%arg0: tensor<4xcomplex<f32>>) -> (tensor<4xcomplex<f32>> {mhlo.sharding = "{{replicated}}"}) {
+  return %arg0 : tensor<4xcomplex<f32>>
+}
+
+// -----
+
+// A layout that orders each dimension cannot follow the packed argument.
+// expected-error @+1 {{lower-complex-operations: cannot pack argument 0 of @negative_layout_per_dimension: its attribute 'mhlo.layout_mode' describes each dimension}}
+func.func @negative_layout_per_dimension(%arg0: tensor<4x8xcomplex<f32>> {mhlo.layout_mode = "{0,1}"}) -> tensor<4x8xcomplex<f32>> {
+  %0 = stablehlo.add %arg0, %arg0 : tensor<4x8xcomplex<f32>>
+  return %0 : tensor<4x8xcomplex<f32>>
+}
+
+// -----
+
+// A Shardy sharding kept in frontend attributes cannot follow the packed
+// argument.
+// expected-error @+1 {{lower-complex-operations: cannot pack argument 0 of @negative_frontend_sdy_sharding: its attribute 'mhlo.frontend_attributes' describes each dimension}}
+func.func @negative_frontend_sdy_sharding(%arg0: tensor<4x8xcomplex<f32>> {mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding<@mesh, [{}, {\"x\"}]>"}}) -> tensor<4x8xcomplex<f32>> {
   %0 = stablehlo.add %arg0, %arg0 : tensor<4x8xcomplex<f32>>
   return %0 : tensor<4x8xcomplex<f32>>
 }

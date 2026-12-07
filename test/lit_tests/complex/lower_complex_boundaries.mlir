@@ -112,6 +112,72 @@ func.func @boundary_rank_agnostic_attributes(%arg0: tensor<4xcomplex<f32>> {mhlo
 
 // -----
 
+// A shard_map-style entry: the tiled shardings of @main's arguments and
+// results get an unsplit pair dimension, and the private functions it reaches
+// through calls take and return packed values.
+// FIRST-LABEL: func.func private @fft_like(
+// FIRST-SAME: tensor<2x4x2xf32>) -> tensor<2x4x2xf32>
+// FIRST-LABEL: func.func private @per_device_entry(
+// FIRST-SAME: %[[A:[^:]*]]: tensor<2x4x2xf32>) -> tensor<2x4x2xf32>
+// FIRST: call @fft_like(%[[A]]) : (tensor<2x4x2xf32>) -> tensor<2x4x2xf32>
+// FIRST-LABEL: func.func @main_tiled_sharding(
+// FIRST-SAME: tensor<2x4x8xf32> {mhlo.sharding = "{devices=[1,1,4]<=[4]}"}
+// FIRST-SAME: -> (tensor<2x4x8xf32> {{.*}}mhlo.sharding = "{devices=[1,2,1,2]<=[4] last_tile_dim_replicate}"})
+// FIRST: call @per_device_entry(%{{.*}}) : (tensor<2x4x2xf32>) -> tensor<2x4x2xf32>
+// LAST-LABEL: func.func private @fft_like(
+// LAST-SAME: tensor<4x2x2xf32>) -> tensor<4x2x2xf32>
+// LAST-LABEL: func.func private @per_device_entry(
+// LAST-SAME: %[[A:[^:]*]]: tensor<4x2x2xf32>) -> tensor<4x2x2xf32>
+// LAST: call @fft_like(%[[A]]) : (tensor<4x2x2xf32>) -> tensor<4x2x2xf32>
+// LAST-LABEL: func.func @main_tiled_sharding(
+// LAST-SAME: tensor<4x8x2xf32> {mhlo.sharding = "{devices=[1,4,1]<=[4]}"}
+// LAST-SAME: -> (tensor<4x8x2xf32> {{.*}}mhlo.sharding = "{devices=[2,1,1,2]<=[4] last_tile_dim_replicate}"})
+// LAST: call @per_device_entry(%{{.*}}) : (tensor<4x2x2xf32>) -> tensor<4x2x2xf32>
+func.func private @fft_like(%arg0: tensor<4x2xcomplex<f32>>) -> tensor<4x2xcomplex<f32>> {
+  %0 = stablehlo.multiply %arg0, %arg0 : tensor<4x2xcomplex<f32>>
+  return %0 : tensor<4x2xcomplex<f32>>
+}
+
+func.func private @per_device_entry(%arg0: tensor<4x2xcomplex<f32>>) -> tensor<4x2xcomplex<f32>> {
+  %0 = call @fft_like(%arg0) : (tensor<4x2xcomplex<f32>>) -> tensor<4x2xcomplex<f32>>
+  return %0 : tensor<4x2xcomplex<f32>>
+}
+
+func.func @main_tiled_sharding(%arg0: tensor<4x8xcomplex<f32>> {mhlo.sharding = "{devices=[1,4]<=[4]}"}) -> (tensor<4x8xcomplex<f32>> {jax.result_info = "result[0]", mhlo.sharding = "{devices=[2,1,2]<=[4] last_tile_dim_replicate}"}) {
+  %0 = stablehlo.custom_call @Sharding(%arg0) {mhlo.sharding = "{devices=[1,4]<=[4]}"} : (tensor<4x8xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
+  %1 = stablehlo.custom_call @SPMDFullToShardShape(%0) {mhlo.sharding = "{manual}"} : (tensor<4x8xcomplex<f32>>) -> tensor<4x2xcomplex<f32>>
+  %2 = func.call @per_device_entry(%1) : (tensor<4x2xcomplex<f32>>) -> tensor<4x2xcomplex<f32>>
+  %3 = stablehlo.custom_call @Sharding(%2) {mhlo.sharding = "{manual}"} : (tensor<4x2xcomplex<f32>>) -> tensor<4x2xcomplex<f32>>
+  %4 = stablehlo.custom_call @SPMDShardToFullShape(%3) {mhlo.sharding = "{devices=[1,4]<=[4]}"} : (tensor<4x2xcomplex<f32>>) -> tensor<4x8xcomplex<f32>>
+  return %4 : tensor<4x8xcomplex<f32>>
+}
+
+// -----
+
+// An mhlo.copy between an argument and a call moves the packed value. By
+// default it keeps its complex type, as the argument and the call do.
+// FIRST-LABEL: func.func @boundary_copy(
+// FIRST-SAME: %[[A:[^:]*]]: tensor<2x4xf32>
+// FIRST: %[[C:.*]] = mhlo.copy %[[A]] : tensor<2x4xf32>
+// FIRST: call @boundary_copy_callee(%[[C]]) : (tensor<2x4xf32>) -> tensor<2x4xf32>
+// LAST-LABEL: func.func @boundary_copy(
+// LAST-SAME: %[[A:[^:]*]]: tensor<4x2xf32>
+// LAST: %[[C:.*]] = mhlo.copy %[[A]] : tensor<4x2xf32>
+// LAST: call @boundary_copy_callee(%[[C]]) : (tensor<4x2xf32>) -> tensor<4x2xf32>
+// DEFAULT-LABEL: func.func @boundary_copy(
+// DEFAULT: mhlo.copy %{{.*}} : tensor<4xcomplex<f32>>
+func.func private @boundary_copy_callee(%arg0: tensor<4xcomplex<f32>>) -> tensor<4xcomplex<f32>> {
+  return %arg0 : tensor<4xcomplex<f32>>
+}
+
+func.func @boundary_copy(%arg0: tensor<4xcomplex<f32>>) -> tensor<4xcomplex<f32>> {
+  %0 = mhlo.copy %arg0 : tensor<4xcomplex<f32>>
+  %1 = call @boundary_copy_callee(%0) : (tensor<4xcomplex<f32>>) -> tensor<4xcomplex<f32>>
+  return %1 : tensor<4xcomplex<f32>>
+}
+
+// -----
+
 // The SPMD partitioner's sharding markers move the packed value, their
 // sharding leaving the pair dimension unsplit. By default they keep their
 // complex types, as the argument and the call they connect do.

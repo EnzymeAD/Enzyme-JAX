@@ -7,6 +7,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "mhlo/IR/hlo_ops.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Func/Transforms/FuncConversions.h"
@@ -125,19 +126,52 @@ sdy::TensorShardingAttr withPairDimension(sdy::TensorShardingAttr sharding,
                                       sharding.getUnreducedAxes());
 }
 
-/// Whether a boundary attribute other than `sdy.sharding` holds an entry per
+/// Returns the HloSharding text `sharding` of a value of rank `rank` with an
+/// unsplit pair dimension added, or nothing for text this does not parse.
+///
+/// A tiled sharding lists, in `devices=[...]`, the tile count of each
+/// dimension followed by those of any trailing subgroup
+/// (`last_tile_dim_replicate`, `last_tile_dims`); the pair dimension gets a
+/// tile count of 1 at its position. Text that names no dimension (replicated,
+/// manual, maximal) is unchanged. A tuple sharding is not handled.
+std::optional<std::string> withPairDimension(StringRef sharding, int64_t rank,
+                                             StringRef concatDimension) {
+  if (sharding.starts_with("{{"))
+    return std::nullopt;
+  constexpr StringLiteral tileCountsPrefix = "devices=[";
+  size_t prefixStart = sharding.find(tileCountsPrefix);
+  if (prefixStart == StringRef::npos)
+    return sharding.str();
+  size_t countsStart = prefixStart + tileCountsPrefix.size();
+  size_t countsEnd = sharding.find(']', countsStart);
+  if (countsEnd == StringRef::npos)
+    return std::nullopt;
+
+  SmallVector<StringRef> tileCounts;
+  sharding.slice(countsStart, countsEnd).split(tileCounts, ',');
+  if (static_cast<int64_t>(tileCounts.size()) < rank)
+    return std::nullopt;
+  tileCounts.insert(concatDimension == "first" ? tileCounts.begin()
+                                               : tileCounts.begin() + rank,
+                    "1");
+  return (sharding.take_front(countsStart) + llvm::join(tileCounts, ",") +
+          sharding.drop_front(countsEnd))
+      .str();
+}
+
+/// Whether a boundary attribute other than a sharding holds an entry per
 /// dimension of its value, which packing would leave one dimension short.
-/// Shardings and layouts that name no dimension, such as a replicated
-/// `mhlo.sharding`, do not.
+/// Layouts that name no dimension do not.
 bool describesEachDimension(NamedAttribute attribute) {
   StringRef name = attribute.getName().strref();
   if (name.starts_with("distributed."))
     return true;
+  // A Shardy sharding kept as text for the round trip through HLO.
+  if (name == "mhlo.frontend_attributes") {
+    auto frontend = dyn_cast<DictionaryAttr>(attribute.getValue());
+    return frontend && frontend.contains("xla.sdy.sharding");
+  }
   auto text = dyn_cast<StringAttr>(attribute.getValue());
-  if (name == "mhlo.sharding")
-    return !text || !(text.getValue() == "{replicated}" ||
-                      text.getValue() == "{manual}" ||
-                      text.getValue().starts_with("{maximal"));
   if (name == "mhlo.layout_mode")
     return !text ||
            !(text.getValue() == "default" || text.getValue() == "auto");
@@ -176,9 +210,12 @@ LogicalResult rejectPackedFunctionReferences(
 }
 
 /// Prepares the complex arguments and results of `func` for packing:
-/// - each `sdy.sharding` on one gets a replicated entry at the pair dimension;
-/// - any other attribute describing each dimension is an error, as is a
-///   function attribute holding per-argument or per-result shardings.
+/// - each `sdy.sharding` on one gets a replicated entry at the pair dimension,
+///   and each `mhlo.sharding` an unsplit one, so the pair stays whole on every
+///   device;
+/// - an `mhlo.sharding` this cannot rewrite, or any other attribute describing
+///   each dimension, is an error, as is a function attribute holding
+///   per-argument or per-result shardings.
 LogicalResult prepareBoundaryPacking(func::FuncOp func,
                                      StringRef concatDimension) {
   FunctionType type = func.getFunctionType();
@@ -198,30 +235,48 @@ LogicalResult prepareBoundaryPacking(func::FuncOp func,
   for (bool isResult : {false, true}) {
     ArrayRef<Type> types = isResult ? type.getResults() : type.getInputs();
     for (auto [index, valueType] : llvm::enumerate(types)) {
-      if (!isComplexType(valueType))
+      // Only ranked tensors take the packed type.
+      auto tensorType = dyn_cast<RankedTensorType>(valueType);
+      if (!tensorType || !isComplexType(tensorType))
         continue;
       DictionaryAttr attributes =
           isResult ? func.getResultAttrDict(index) : func.getArgAttrDict(index);
       if (!attributes)
         continue;
       for (NamedAttribute attribute : attributes) {
-        if (auto sharding =
-                dyn_cast<sdy::TensorShardingAttr>(attribute.getValue())) {
-          auto packed = withPairDimension(sharding, concatDimension);
+        auto setAttribute = [&](Attribute packed) {
           if (isResult)
             func.setResultAttr(index, attribute.getName(), packed);
           else
             func.setArgAttr(index, attribute.getName(), packed);
+        };
+        auto reject = [&](StringRef reason) {
+          func.emitError() << "lower-complex-operations: cannot pack "
+                           << (isResult ? "result " : "argument ") << index
+                           << " of @" << func.getSymName()
+                           << ": its attribute '"
+                           << attribute.getName().strref() << "' " << reason;
+          rejected = true;
+        };
+        if (auto sharding =
+                dyn_cast<sdy::TensorShardingAttr>(attribute.getValue())) {
+          setAttribute(withPairDimension(sharding, concatDimension));
           continue;
         }
-        if (!describesEachDimension(attribute))
+        if (attribute.getName() == "mhlo.sharding") {
+          auto text = dyn_cast<StringAttr>(attribute.getValue());
+          std::optional<std::string> packed =
+              text ? withPairDimension(text.getValue(), tensorType.getRank(),
+                                       concatDimension)
+                   : std::nullopt;
+          if (packed)
+            setAttribute(StringAttr::get(func.getContext(), *packed));
+          else
+            reject("is not a sharding this rewrites");
           continue;
-        func.emitError() << "lower-complex-operations: cannot pack "
-                         << (isResult ? "result " : "argument ") << index
-                         << " of @" << func.getSymName() << ": its attribute '"
-                         << attribute.getName().strref()
-                         << "' describes each dimension";
-        rejected = true;
+        }
+        if (describesEachDimension(attribute))
+          reject("describes each dimension");
       }
     }
   }
@@ -348,39 +403,6 @@ bool isShardingCustomCall(stablehlo::CustomCallOp op) {
          target == "SPMDShardToFullShape";
 }
 
-/// Returns the HloSharding text `sharding` of a value of rank `rank` with an
-/// unsplit pair dimension added, or nothing for text this does not parse.
-///
-/// A tiled sharding lists, in `devices=[...]`, the tile count of each
-/// dimension followed by those of any trailing subgroup
-/// (`last_tile_dim_replicate`, `last_tile_dims`); the pair dimension gets a
-/// tile count of 1 at its position. Text that names no dimension (replicated,
-/// manual, maximal) is unchanged. A tuple sharding is not handled.
-std::optional<std::string> withPairDimension(StringRef sharding, int64_t rank,
-                                             StringRef concatDimension) {
-  if (sharding.starts_with("{{"))
-    return std::nullopt;
-  constexpr StringLiteral tileCountsPrefix = "devices=[";
-  size_t prefixStart = sharding.find(tileCountsPrefix);
-  if (prefixStart == StringRef::npos)
-    return sharding.str();
-  size_t countsStart = prefixStart + tileCountsPrefix.size();
-  size_t countsEnd = sharding.find(']', countsStart);
-  if (countsEnd == StringRef::npos)
-    return std::nullopt;
-
-  SmallVector<StringRef> tileCounts;
-  sharding.slice(countsStart, countsEnd).split(tileCounts, ',');
-  if (static_cast<int64_t>(tileCounts.size()) < rank)
-    return std::nullopt;
-  tileCounts.insert(concatDimension == "first" ? tileCounts.begin()
-                                               : tileCounts.begin() + rank,
-                    "1");
-  return (sharding.take_front(countsStart) + llvm::join(tileCounts, ",") +
-          sharding.drop_front(countsEnd))
-      .str();
-}
-
 /// The `mhlo.sharding` a sharding custom call gets on the packed value, or
 /// nothing if its sharding cannot be rewritten.
 std::optional<std::string> packedSharding(stablehlo::CustomCallOp op,
@@ -433,6 +455,8 @@ std::optional<std::string> packedBackendConfig(stablehlo::CustomCallOp op,
 void shiftDimensionsPastPair(stablehlo::ReshapeOp) {}
 
 void shiftDimensionsPastPair(stablehlo::CollectivePermuteOp) {}
+
+void shiftDimensionsPastPair(mhlo::CopyOp) {}
 
 void shiftDimensionsPastPair(stablehlo::ConcatenateOp op) {
   op.setDimension(op.getDimension() + 1);
@@ -1437,8 +1461,9 @@ struct LowerComplexOperationsPass
     // - a dot_general with a real operand;
     // - a custom call other than a sharding marker, or one whose
     //   `mhlo.sharding` or `backend_config` is not understood;
-    // - by default, any sharding marker: the markers lead from a complex
-    //   argument to a call, both of which then keep their complex types.
+    // - by default, any sharding marker or mhlo.copy: XLA's partitioner puts
+    //   them between a complex argument and a call, both of which then keep
+    //   their complex types.
     target.addDynamicallyLegalOp<stablehlo::ConstantOp>(
         [&](stablehlo::ConstantOp constant) {
           return isLegalOp(constant) ||
@@ -1478,6 +1503,9 @@ struct LowerComplexOperationsPass
           return isLegalOp(dot) || !isComplexType(dot.getLhs().getType()) ||
                  !isComplexType(dot.getRhs().getType());
         });
+    target.addDynamicallyLegalOp<mhlo::CopyOp>([&](mhlo::CopyOp copy) {
+      return isLegalOp(copy) || !packFunctionBoundaries;
+    });
     target.addDynamicallyLegalOp<stablehlo::CustomCallOp>(
         [&](stablehlo::CustomCallOp customCall) {
           return isLegalOp(customCall) || !packFunctionBoundaries ||
@@ -1504,8 +1532,9 @@ struct LowerComplexOperationsPass
                  GenericOpConversion<stablehlo::AllGatherOp>,
                  GenericOpConversion<stablehlo::AllToAllOp>,
                  GenericOpConversion<stablehlo::CollectivePermuteOp>,
-                 SelectOpConversion, DynamicUpdateSliceOpConversion,
-                 GatherOpConversion, ReduceOpConversion, DotGeneralOpConversion,
+                 GenericOpConversion<mhlo::CopyOp>, SelectOpConversion,
+                 DynamicUpdateSliceOpConversion, GatherOpConversion,
+                 ReduceOpConversion, DotGeneralOpConversion,
                  ShardingCustomCallConversion>(typeConverter, context,
                                                concatDimension);
     patterns

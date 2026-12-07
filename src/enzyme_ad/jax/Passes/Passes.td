@@ -144,9 +144,9 @@ def LowerComplexOperationsPass : Pass<"lower-complex-operations"> {
     Option<"packFunctionBoundaries", "pack-function-boundaries", "bool", "false",
            "Also convert complex function arguments and results, and the "
            "operands and results of func.call, to the packed real form, "
-           "adding a replicated pair-dimension entry to their sdy.sharding. "
-           "Other per-dimension boundary attributes, and uses of a packed "
-           "function other than func.call, are errors. By default the "
+           "adding an unsplit pair dimension to their sdy.sharding and "
+           "mhlo.sharding. Other per-dimension boundary attributes, and uses "
+           "of a packed function other than func.call, are errors. By default the "
            "boundary stays complex, with stablehlo.real, stablehlo.imag and "
            "stablehlo.complex at its edges">,
   ];
