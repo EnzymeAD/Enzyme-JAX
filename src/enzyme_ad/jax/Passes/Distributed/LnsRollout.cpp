@@ -49,6 +49,7 @@ Activity commActivity(const CommEvent &comm, const Machine &machine) {
   activity.latency = comm.latency;
   activity.supplier = comm.supplier;
   activity.issueAfter = comm.issueAfter;
+  activity.follows = comm.previousChunks;
   double largestVolume = 0;
   for (auto [axis, volume] : llvm::enumerate(comm.volume)) {
     if (volume == 0)
@@ -206,11 +207,18 @@ public:
                                 std::holds_alternative<KernelEvent>(
                                     events.events[*comm.issueAfter].body))) &&
           "an issue point is an earlier kernel event");
+      assert(llvm::all_of(comm.previousChunks,
+                          [&](unsigned earlier) { return earlier < index; }) &&
+             "a previous chunk is an earlier event");
+      SmallVector<unsigned> releasers(comm.previousChunks.begin(),
+                                      comm.previousChunks.end());
       for (std::optional<unsigned> releaser : {comm.supplier, comm.issueAfter})
-        if (releaser) {
-          dependents[*releaser].push_back(index);
-          ++gatesLeft[index];
-        }
+        if (releaser)
+          releasers.push_back(*releaser);
+      for (unsigned releaser : releasers) {
+        dependents[releaser].push_back(index);
+        ++gatesLeft[index];
+      }
       if (gatesLeft[index] == 0)
         releasedFirst.push_back(index);
     }
@@ -518,9 +526,9 @@ private:
   // kernels while it moves.
   SmallVector<double> latencyEnd, left, memoryRate;
   SmallVector<SmallVector<unsigned>> links;
-  // Per event, the communication events it supplies or is the issue point
-  // of, and per communication event, how many of its supplier and issue
-  // point have not finished.
+  // Per event, the communication events it releases (as their supplier,
+  // issue point or previous chunk), and per communication event, how many of
+  // its releasers have not finished.
   SmallVector<SmallVector<unsigned>> dependents;
   SmallVector<unsigned> gatesLeft;
   // The kernel events in list order, how many have started, the one started
@@ -606,15 +614,21 @@ ModelRecord criticalPathModel(const EventList &events, const Machine &machine,
       if (*issuer)
         reach(**issuer);
     } else {
-      // What released it: its supplier, or its issue point if that finished
-      // later.
+      // What released it: of its supplier, its issue point and its previous
+      // chunks, the one that finished last.
       const CommEvent &comm = std::get<CommEvent>(event.body);
-      std::optional<unsigned> releaser = comm.supplier;
-      if (comm.issueAfter && (!releaser || model.finish[*comm.issueAfter] >
-                                               model.finish[*releaser]))
-        releaser = comm.issueAfter;
-      if (releaser)
-        reach(*releaser);
+      std::optional<unsigned> last;
+      auto consider = [&](unsigned releaser) {
+        if (!last || model.finish[releaser] > model.finish[*last])
+          last = releaser;
+      };
+      for (std::optional<unsigned> releaser : {comm.supplier, comm.issueAfter})
+        if (releaser)
+          consider(*releaser);
+      for (unsigned releaser : comm.previousChunks)
+        consider(releaser);
+      if (last)
+        reach(*last);
     }
   }
   for (unsigned index = 0; index < count; ++index)

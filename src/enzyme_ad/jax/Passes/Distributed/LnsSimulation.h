@@ -84,13 +84,16 @@ struct Activity {
   llvm::SmallVector<Use> uses;
   /// Activities an operator waits on before it starts (its inputs).
   llvm::SmallVector<unsigned> waitsOn;
-  /// The activity an event waits on before it starts. An event with neither
-  /// a supplier nor an issue point is released at 0.
+  /// The activity an event waits on before it starts. An event with no
+  /// supplier, issue point or event it follows is released at 0.
   std::optional<unsigned> supplier;
   /// The event's issue point: an operator it is also held behind, so it is
   /// released only once both have finished. It comes before the event in
   /// statement order, as a supplier does.
   std::optional<unsigned> issueAfter;
+  /// Earlier events it goes after: it is released only once they have
+  /// finished too (CommEvent::previousChunks).
+  llvm::SmallVector<unsigned, 1> follows;
 };
 
 /// How a channel serves the activities using it.
@@ -102,8 +105,9 @@ struct Service {
   std::optional<unsigned> inFlight;
 };
 
-/// Activities refer to each other by index. A supplier, an issue point and
-/// everything an operator waits on come before it in `activities`.
+/// Activities refer to each other by index. A supplier, an issue point, the
+/// event an event follows and everything an operator waits on come before it
+/// in `activities`.
 struct Timeline {
   /// Bytes per ns, per channel.
   llvm::SmallVector<double> capacity;

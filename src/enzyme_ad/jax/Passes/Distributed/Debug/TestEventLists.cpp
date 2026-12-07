@@ -1,6 +1,7 @@
 #include "src/enzyme_ad/jax/Passes/Distributed/TestEventLists.h"
 
 #include "llvm/ADT/StringSet.h"
+#include "llvm/ADT/StringSwitch.h"
 
 #include <cmath>
 #include <variant>
@@ -33,6 +34,8 @@ LogicalResult EventListParser::parseStatement(ArrayRef<StringRef> tokens) {
   StringRef keyword = tokens.front();
   if (keyword == "launch")
     return parseLaunch(tokens);
+  if (keyword == "overlap")
+    return parseOverlap(tokens);
   if (keyword == "memory")
     return parseMemory(tokens);
   if (keyword == "link")
@@ -55,6 +58,20 @@ LogicalResult EventListParser::parseLaunch(ArrayRef<StringRef> tokens) {
   if (failed(parseNumber(tokens[1], value)))
     return failure();
   launch = value;
+  return success();
+}
+
+LogicalResult EventListParser::parseOverlap(ArrayRef<StringRef> tokens) {
+  std::optional<lns::Overlap> overlap;
+  if (tokens.size() == 2)
+    overlap = llvm::StringSwitch<std::optional<lns::Overlap>>(tokens[1])
+                  .Case("none", lns::Overlap::None)
+                  .Case("emit", lns::Overlap::Emit)
+                  .Case("backend", lns::Overlap::Backend)
+                  .Default(std::nullopt);
+  if (!overlap)
+    return fail("expected 'overlap <none|emit|backend>'");
+  machine.overlap = *overlap;
   return success();
 }
 

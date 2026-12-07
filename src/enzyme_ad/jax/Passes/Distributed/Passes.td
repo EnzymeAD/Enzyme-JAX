@@ -2995,6 +2995,7 @@ def TestChunkRunsPass
     The list is statements separated by `;`:
 
       launch <ns>
+      overlap <none|emit|backend>
       memory <bandwidth> [factor <f>] [capacity <bytes>]
       link <name> <bandwidth> [in-flight <n>]
       op <name> seconds <s> [after <event>,...] [bytes <b>] [chunk <c>]
@@ -3004,7 +3005,11 @@ def TestChunkRunsPass
           [issue <op>] [out <bytes>] [held <bytes>] [carries <digit>,...]
 
     Bandwidths are bytes per ns, times ns. `launch` is required: the
-    machine's launch latency, the stall threshold. `memory` defaults to an
+    machine's launch latency, the stall threshold. `overlap` is the mesh's
+    (default none): under `emit` a chunked collective's chunks are
+    collectives of their own, each released after the one before it and
+    paying its whole latency; otherwise they are pieces of one, whose
+    latencies the in-flight rule overlaps. `memory` defaults to an
     unbounded channel, no memory traffic for events (`factor`, the event
     memory factor, 0) and no capacity. Each `link` is a physical axis's link
     under the in-flight rule, at most `n` in flight (no limit without the

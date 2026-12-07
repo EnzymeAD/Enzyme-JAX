@@ -809,6 +809,8 @@ ScheduledList scheduledList(const EventList &events, const Schedule &schedule) {
         input = renumbered[input];
     } else {
       CommEvent &comm = std::get<CommEvent>(event.body);
+      assert(comm.previousChunks.empty() &&
+             "only lists built by expand chain chunks, and none is scheduled");
       if (comm.supplier)
         comm.supplier = renumbered[*comm.supplier];
       if (heldLate[index])

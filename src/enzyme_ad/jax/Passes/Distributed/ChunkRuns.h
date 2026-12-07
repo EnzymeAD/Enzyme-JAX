@@ -517,7 +517,10 @@ struct HeldMemory {
 // - two-sided, P2(k) = min(L + a, E') k/(k-1), starting from an item on each
 //   side and taking the next item on the side with less work so far: the
 //   producer side covers the first chunk's transfer and the consumer side the
-//   last's, so together they can hide the whole collective.
+//   last's, so together they can hide the whole collective;
+// - when the chunks are collectives of their own (overlap=emit), each pays L,
+//   so a budget above 0 grows by k L, the work that hides the (k - 1) L the
+//   chunks add.
 // Every item of a candidate is in the stalled operator's section
 // (`sections`, per event; empty puts every event in one): the stalled chain,
 // the supplier, the co-stall's chain, the walks and the readers joined, so a
@@ -542,6 +545,8 @@ struct HeldMemory {
 // - each collective's chunks pass the in-flight rule on their links, at most
 //   the link's count in flight, admitted in release order and served in
 //   admission order, each the whole's step at its latency and bytes / k;
+//   chunks that are collectives of their own go one after another, as in
+//   `expand`;
 // - the collectives outside the run that use one of those links and
 //   were in flight, by the frozen times, between the earliest release of the
 //   run's chunks (0 with a program input's collective, else the device's free
@@ -596,7 +601,9 @@ struct StallCredit {
   Stall stall;
   // The last step of the credited chain: the stall's input, or its co-stall.
   unsigned chainEnd;
-  // The chain's digit credited, and K, the largest count it allows.
+  // The chain's digit and count credited: K, the largest count the digit
+  // allows, unless the chunks are collectives of their own, when every
+  // allowed count is tried.
   CarriedDigit digit;
   unsigned k;
   // The kernels of each side in list order, and their summed whole prices.
@@ -607,7 +614,9 @@ struct StallCredit {
   // E', the chain's exposure, and L, its latency.
   double exposure;
   double latency;
-  // max(0, min(E', (1 - 1/K) (prefixWork + suffixWork)) - L).
+  // max(0, min(E', (1 - 1/k) (prefixWork + suffixWork) - A) - L), with A
+  // the latency the chunks add: (k - 1) L when they are collectives of their
+  // own, else 0.
   double credit;
 };
 
@@ -654,6 +663,10 @@ struct StallCredits {
 // operator, which already overlap the collective, are on neither side, and a
 // kernel placed before the supplier with no link to it ends the prefix. The
 // digit of most credit is taken, then of most work.
+//
+// When the chunks are collectives of their own, each count k the digit
+// allows is credited in place of K, each walk reaching (E' + (k - 1) L)
+// k/(k-1), and the count of most credit is taken with its digit.
 StallCredits stallCredits(const EventList &events, const FrozenTimes &times,
                           llvm::ArrayRef<Stall> stalls, ChunkPrices &prices,
                           const Machine &machine,
@@ -667,7 +680,13 @@ StallCredits stallCredits(const EventList &events, const FrozenTimes &times,
 //   turn every few steps (ChunkExpansion.h);
 // - a collective's step by `count` steps at its latency and volume / count,
 //   each released by the supplier's chunk it reads, or for a collective read
-//   from outside the run, by the split chunk at the collective's own place;
+//   from outside the run, by the split chunk at the collective's own place.
+//   When the chunks are collectives of their own (overlap=emit), a chain's
+//   chunk is also released only once the chain's chunk before it has
+//   finished, its head waiting on the last step (CommEvent::previousChunk):
+//   k chunks then take k latencies and the chain's bytes, however the
+//   in-flight rule would overlap them. A backend that streams a collective
+//   runs them as pieces of one, under that rule;
 // - a split by `count` kernel events, each just before its first reader's
 //   chunk, and a join by one kernel event reading every chunk, after a
 //   kernel item's last chunk or before a collective's first reader outside

@@ -181,6 +181,12 @@ public:
               (*activity.issueAfter < index &&
                timeline.activities[*activity.issueAfter].isOperator)) &&
              "an issue point is an earlier operator");
+      assert(llvm::all_of(activity.follows,
+                          [&](unsigned earlier) {
+                            return earlier < index &&
+                                   !timeline.activities[earlier].isOperator;
+                          }) &&
+             "an event follows earlier events");
       if (activity.isOperator) {
         if (!operators.empty())
           previousOperator[index] = operators.back();
@@ -307,7 +313,10 @@ private:
       for (unsigned index : extractIf(pending, [&](unsigned index) {
              const Activity &activity = timeline.activities[index];
              return (!activity.supplier || isDone(*activity.supplier)) &&
-                    (!activity.issueAfter || isDone(*activity.issueAfter));
+                    (!activity.issueAfter || isDone(*activity.issueAfter)) &&
+                    llvm::all_of(activity.follows, [&](unsigned earlier) {
+                      return isDone(earlier);
+                    });
            })) {
         state[index] = State::Queued;
         gate.release(index, t, links[index]);
@@ -412,13 +421,21 @@ private:
   unsigned bottleneck(unsigned input) const {
     while (true) {
       if (state[input] == State::Pending) {
-        assert(timeline.activities[input].supplier &&
-               "an event without a supplier is released by its issue point, "
-               "which has run");
-        assert((!timeline.activities[input].issueAfter ||
-                isDone(*timeline.activities[input].issueAfter)) &&
+        const Activity &activity = timeline.activities[input];
+        assert((!activity.issueAfter || isDone(*activity.issueAfter)) &&
                "an event's issue point runs before the operators after it");
-        input = *timeline.activities[input].supplier;
+        // Releases settle before operators wait, so some releaser of a
+        // pending event is unfinished.
+        if (activity.supplier && !isDone(*activity.supplier)) {
+          input = *activity.supplier;
+          continue;
+        }
+        const unsigned *earlier = llvm::find_if(
+            activity.follows, [&](unsigned event) { return !isDone(event); });
+        assert(earlier != activity.follows.end() &&
+               "a pending event waits on its supplier or an event it "
+               "follows; its issue point has run");
+        input = *earlier;
       } else if (std::optional<unsigned> holder = waitingBehind(input)) {
         input = *holder;
       } else {
@@ -562,15 +579,22 @@ private:
     }
   }
 
-  /// Of an event's supplier and issue point, the one that finished last,
-  /// whose finish released it; none for an event released at 0.
+  /// Of an event's supplier, issue point and the events it follows, the one
+  /// that finished last, whose finish released it; none for an event
+  /// released at 0. Ties go to the supplier, then the issue point.
   std::optional<unsigned> releasedBy(const Activity &activity) const {
-    if (!activity.supplier || !activity.issueAfter)
-      return activity.supplier ? activity.supplier : activity.issueAfter;
-    return result.finish[*activity.issueAfter] >
-                   result.finish[*activity.supplier]
-               ? activity.issueAfter
-               : activity.supplier;
+    std::optional<unsigned> last;
+    auto consider = [&](unsigned releaser) {
+      if (!last || result.finish[releaser] > result.finish[*last])
+        last = releaser;
+    };
+    for (std::optional<unsigned> releaser :
+         {activity.supplier, activity.issueAfter})
+      if (releaser)
+        consider(*releaser);
+    for (unsigned releaser : activity.follows)
+      consider(releaser);
+    return last;
   }
 
   void recordDelays() {
