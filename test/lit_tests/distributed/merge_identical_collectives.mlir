@@ -280,3 +280,24 @@ module @negative_memref_input {
   %h1 = distributed.Collective %input : memref<1xf32> on %mesh : !axis.factor_group<2> to tensor<1xf32> on %mesh : !axis.factor_group<2> reduces () maps %map : !axis.map
   %v1 = distributed.Await %h1 : !distributed.asynch_handle<tensor<1xf32>> -> tensor<1xf32>
 }
+
+// -----
+
+// The search's chunk item sits on the await of the edge it priced, here the
+// later one. It moves to the kept await; the later await's order tag does not.
+// CHECK-LABEL: module @merge_keeps_chunk_item
+// CHECK: %[[HANDLE:.*]] = distributed.Collective
+// CHECK-NEXT: distributed.Await %[[HANDLE]] {distributed.chunk = {{.*}}digit = 0
+// CHECK-NOT: distributed.order
+// CHECK-NOT: distributed.Collective
+module @merge_keeps_chunk_item {
+  %l = distributed.LogicalMeshAxes 2 : !distributed.logical_mesh_axis<2>
+  %f = axis.factor %l : !distributed.logical_mesh_axis<2><2, 1>
+  %mesh = axis.product (%f : !axis.axis_factor<!distributed.logical_mesh_axis<2>, 2, 1>)
+  %map = axis.map %mesh to %mesh : [!axis.factor_group<2>] [!axis.factor_group<2>]
+  %input = tensor.empty() : tensor<1x1xf32>
+  %h0 = distributed.Collective %input : tensor<1x1xf32> on %mesh : !axis.factor_group<2> to tensor<1x1xf32> on %mesh : !axis.factor_group<2> reduces () maps %map : !axis.map
+  %v0 = distributed.Await %h0 : !distributed.asynch_handle<tensor<1x1xf32>> -> tensor<1x1xf32>
+  %h1 = distributed.Collective %input : tensor<1x1xf32> on %mesh : !axis.factor_group<2> to tensor<1x1xf32> on %mesh : !axis.factor_group<2> reduces () maps %map : !axis.map
+  %v1 = distributed.Await %h1 {distributed.chunk = {run = 0, dimension = 1, digit = 0, extents = array<i64: 2>, stage = 0, position = 0}, distributed.order = 3 : i64} : !distributed.asynch_handle<tensor<1x1xf32>> -> tensor<1x1xf32>
+}
