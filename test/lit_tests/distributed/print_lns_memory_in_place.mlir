@@ -6,20 +6,20 @@
 // held until the last point reading either. Each op below is a kernel of its
 // own (the barriers keep the update's slice in a kernel apart). x, y, z and w
 // are 8x16 f32, 512 bytes. Main's arguments a (512), u (64), v (64) and i (4)
-// are held throughout. The first RUN line shards nothing, so every edge moves
-// no data and aliases its input; the second applies plan 0 to the first case
-// only (check prefix EDGE).
+// are held throughout, and so is each value main returns. The first RUN line
+// shards nothing, so every edge moves no data and aliases its input; the
+// second applies plan 0 to the first case only (check prefix EDGE).
 
 // The update writes x in place, as nothing else reads x:
-//  - negate: arguments 580 + x = 1092;
-//  - barrier: 1092;
-//  - update: y is x's tensor, 1092 (1604 with a copy);
+//  - negate: arguments 580 + x + z = 1604;
+//  - barrier: 1604;
+//  - update: y is x's tensor, 1604 (2116 with a copy);
 //  - exponential: x + z = 1604;
 //  - end: arguments + z = 1092.
 // CHECK-LABEL: remark: memory: capacity none
-// CHECK-NEXT: point 0 step 0: held 1092 copies []{{$}}
-// CHECK-NEXT: point 1 step 1: held 1092 copies []{{$}}
-// CHECK-NEXT: point 2 step 3: held 1092 copies []{{$}}
+// CHECK-NEXT: point 0 step 0: held 1604 copies []{{$}}
+// CHECK-NEXT: point 1 step 1: held 1604 copies []{{$}}
+// CHECK-NEXT: point 2 step 3: held 1604 copies []{{$}}
 // CHECK-NEXT: point 3 step 5: held 1604 copies []{{$}}
 // CHECK-NEXT: point 4 end: held 1092 copies []{{$}}
 // CHECK: remark: memory matches the parts
@@ -28,15 +28,15 @@
 // so the edge into it moves data: its 512-byte copy is the buffer the update
 // writes, held through the exponential, which reads y. x itself is held as
 // long, since an edge may alias its input. Arguments 324 (a 256):
-//  - negate: 324 + x 256 = 580;
-//  - barrier: 580;
-//  - update: x + the copy = 1092 (1604 with y a tensor of its own);
+//  - negate: 324 + x 256 + z 512 = 1092;
+//  - barrier: 1092;
+//  - update: x + the copy + z = 1604 (2116 with y a tensor of its own);
 //  - exponential: x + the copy + z = 1604;
 //  - end: arguments + z = 836.
 // EDGE-LABEL: remark: memory: capacity none
-// EDGE-NEXT: point 0 step 0: held 580 copies []{{$}}
-// EDGE-NEXT: point 1 step 1: held 580 copies []{{$}}
-// EDGE-NEXT: point 2 step 3: held 1092 copies [2:512]{{$}}
+// EDGE-NEXT: point 0 step 0: held 1092 copies []{{$}}
+// EDGE-NEXT: point 1 step 1: held 1092 copies []{{$}}
+// EDGE-NEXT: point 2 step 3: held 1604 copies [2:512]{{$}}
 // EDGE-NEXT: point 3 step 5: held 1604 copies [2:512]{{$}}
 // EDGE-NEXT: point 4 end: held 836 copies []{{$}}
 // EDGE: remark: memory matches the parts
@@ -55,16 +55,16 @@ module @in_place {
 // Two updates in a row, which land in one kernel: the first writes the
 // kernel's operand x in place, the second the first's result in place within
 // the body, so the kernel's result is x's tensor. Arguments 644:
-//  - negate: 644 + x = 1156;
-//  - barriers: 1156;
-//  - updates: 1156 (1668 with a copy);
+//  - negate: 644 + x + z = 1668;
+//  - barriers: 1668;
+//  - updates: 1668 (2180 with a copy);
 //  - exponential: x + z = 1668;
 //  - end: arguments + z = 1156.
 // CHECK-LABEL: remark: memory: capacity none
-// CHECK-NEXT: point 0 step 0: held 1156 copies []{{$}}
-// CHECK-NEXT: point 1 step 1: held 1156 copies []{{$}}
-// CHECK-NEXT: point 2 step 2: held 1156 copies []{{$}}
-// CHECK-NEXT: point 3 step 4: held 1156 copies []{{$}}
+// CHECK-NEXT: point 0 step 0: held 1668 copies []{{$}}
+// CHECK-NEXT: point 1 step 1: held 1668 copies []{{$}}
+// CHECK-NEXT: point 2 step 2: held 1668 copies []{{$}}
+// CHECK-NEXT: point 3 step 4: held 1668 copies []{{$}}
 // CHECK-NEXT: point 4 step 6: held 1668 copies []{{$}}
 // CHECK-NEXT: point 5 end: held 1156 copies []{{$}}
 // CHECK: remark: memory matches the parts
@@ -84,17 +84,17 @@ module @in_place_chain {
 
 // Another reader of x, w = sin(x), which the program returns, runs before the
 // update, so the update still writes x in place:
-//  - negate: 580 + x = 1092;
-//  - barrier: 1092;
-//  - sine: x + w = 1604;
-//  - update: y is x's tensor, 1604 (2116 with a copy);
+//  - negate: 580 + x + w + z = 2116;
+//  - barrier: 2116;
+//  - sine: 2116;
+//  - update: y is x's tensor, 2116 (2628 with a copy);
 //  - exponential: x + w + z = 2116;
 //  - end: arguments + z + w = 1604.
 // CHECK-LABEL: remark: memory: capacity none
-// CHECK-NEXT: point 0 step 0: held 1092 copies []{{$}}
-// CHECK-NEXT: point 1 step 1: held 1092 copies []{{$}}
-// CHECK-NEXT: point 2 step 3: held 1604 copies []{{$}}
-// CHECK-NEXT: point 3 step 4: held 1604 copies []{{$}}
+// CHECK-NEXT: point 0 step 0: held 2116 copies []{{$}}
+// CHECK-NEXT: point 1 step 1: held 2116 copies []{{$}}
+// CHECK-NEXT: point 2 step 3: held 2116 copies []{{$}}
+// CHECK-NEXT: point 3 step 4: held 2116 copies []{{$}}
 // CHECK-NEXT: point 4 step 6: held 2116 copies []{{$}}
 // CHECK-NEXT: point 5 end: held 1604 copies []{{$}}
 // CHECK: remark: memory matches the parts
@@ -113,15 +113,15 @@ module @in_place_other_reader_first {
 
 // x is read again by the add, which depends on the update through z, so the
 // update copies x and y is a tensor of its own:
-//  - negate: 580 + x = 1092;
-//  - barrier: 1092;
-//  - update: x + y = 1604;
+//  - negate: 580 + x + w = 1604;
+//  - barrier: 1604;
+//  - update: x + y + w = 2116;
 //  - exponential and add, one kernel: x + y + w, and z as its buffer = 2628;
 //  - end: arguments + w = 1092.
 // CHECK-LABEL: remark: memory: capacity none
-// CHECK-NEXT: point 0 step 0: held 1092 copies []{{$}}
-// CHECK-NEXT: point 1 step 1: held 1092 copies []{{$}}
-// CHECK-NEXT: point 2 step 3: held 1604 copies []{{$}}
+// CHECK-NEXT: point 0 step 0: held 1604 copies []{{$}}
+// CHECK-NEXT: point 1 step 1: held 1604 copies []{{$}}
+// CHECK-NEXT: point 2 step 3: held 2116 copies []{{$}}
 // CHECK-NEXT: point 3 step 5: held 2628 buffers 512 copies []{{$}}
 // CHECK-NEXT: point 4 end: held 1092 copies []{{$}}
 // CHECK: remark: memory matches the parts
@@ -139,13 +139,13 @@ module @negative_dependent_reader_after {
 // -----
 
 // The update writes main's argument a, which is not donated, so it copies a:
-//  - barrier: 580;
-//  - update: a + y = 1092 (580 in place);
+//  - barrier: arguments 580 + z = 1092;
+//  - update: a + y + z = 1604 (1092 in place);
 //  - exponential: y + z = 1604;
 //  - end: arguments + z = 1092.
 // CHECK-LABEL: remark: memory: capacity none
-// CHECK-NEXT: point 0 step 1: held 580 copies []{{$}}
-// CHECK-NEXT: point 1 step 2: held 1092 copies []{{$}}
+// CHECK-NEXT: point 0 step 1: held 1092 copies []{{$}}
+// CHECK-NEXT: point 1 step 2: held 1604 copies []{{$}}
 // CHECK-NEXT: point 2 step 4: held 1604 copies []{{$}}
 // CHECK-NEXT: point 3 end: held 1092 copies []{{$}}
 // CHECK: remark: memory matches the parts
@@ -163,16 +163,16 @@ module @negative_argument {
 // Two updates of x land in one kernel, which reads x through two operands.
 // The body's check sees the readers of one operand only, so neither update
 // writes in place, though one could:
-//  - negate: 644 + x = 1156;
-//  - barriers: 1156;
-//  - updates: x + y + y2 = 2180;
+//  - negate: 644 + x + z = 1668;
+//  - barriers: 1668;
+//  - updates: x + y + y2 + z = 2692;
 //  - add: y + y2 + z = 2180, x having no reader left;
 //  - end: arguments + z = 1156.
 // CHECK-LABEL: remark: memory: capacity none
-// CHECK-NEXT: point 0 step 0: held 1156 copies []{{$}}
-// CHECK-NEXT: point 1 step 1: held 1156 copies []{{$}}
-// CHECK-NEXT: point 2 step 2: held 1156 copies []{{$}}
-// CHECK-NEXT: point 3 step 5: held 2180 copies []{{$}}
+// CHECK-NEXT: point 0 step 0: held 1668 copies []{{$}}
+// CHECK-NEXT: point 1 step 1: held 1668 copies []{{$}}
+// CHECK-NEXT: point 2 step 2: held 1668 copies []{{$}}
+// CHECK-NEXT: point 3 step 5: held 2692 copies []{{$}}
 // CHECK-NEXT: point 4 step 8: held 2180 copies []{{$}}
 // CHECK-NEXT: point 5 end: held 1156 copies []{{$}}
 // CHECK: remark: memory matches the parts

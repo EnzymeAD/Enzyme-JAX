@@ -5,14 +5,16 @@
 // of the whole stack. The plan shards the layers (logical axis 0) on both mesh
 // digits, so each device holds 2 layers (128 bytes). Each slice leaves a
 // partial window, which its reduction edge sums into a window copy; no device
-// gathers the stack.
-//  - the slices' kernel: stack 128 + two partial windows 64 + 64 = 256;
-//  - the multiply: stack 128 + partials 128 + product 128 = 384;
-//  - end: stack 128 + partials 128 + product 128 + the edges' copies 64 + 64
-//    = 512.
+// gathers the stack. Main returns the windows and the product, so the
+// product, the edges' copies and the partial windows before them are held at
+// every point:
+//  - the slices' kernel: stack 128 + two partial windows 64 + 64 + product
+//    128 + the edges' copies 64 + 64 = 512;
+//  - the multiply: 512;
+//  - end: 512.
 // CHECK: remark: memory: capacity none
-// CHECK-NEXT: point 0 step 0: held 256 copies []{{$}}
-// CHECK-NEXT: point 1 step 1: held 384 copies []{{$}}
+// CHECK-NEXT: point 0 step 0: held 512 copies [{{[0-9]+}}:64 {{[0-9]+}}:64]{{$}}
+// CHECK-NEXT: point 1 step 1: held 512 copies [{{[0-9]+}}:64 {{[0-9]+}}:64]{{$}}
 // CHECK-NEXT: point 2 end: held 512 copies [{{[0-9]+}}:64 {{[0-9]+}}:64]{{$}}
 // CHECK: remark: memory matches the parts
 module {

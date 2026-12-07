@@ -18,19 +18,20 @@
 // sum edge move data, a whole 256-byte copy. The relayout keeps its axes, so
 // it is an identity that aliases the copy, which stays held through k3, the
 // relayout's reader, past kn. Every other tensor is 256 bytes: c, p (held to
-// k3, which reads it through the edges), k1's product (to k2), n (to end),
-// k2's product (to k3), and the result (to end).
-//  - k0: a 256 + b 256 + c + p = 1024;
-//  - k1: a + b + c + p + k1's product = 1280;
-//  - kn: a + b + c + p + k1's product + copy + n = 1792;
-//  - k2: a + b + c + p + k1's product + copy + n + k2's product = 2048;
+// k3, which reads it through the edges), k1's product (to k2), k2's product
+// (to k3), and n and the result, which main returns, at every point.
+//  - k0: a 256 + b 256 + c + p + n + result = 1536;
+//  - k1: a + b + c + p + k1's product + n + result = 1792;
+//  - kn: a + b + c + p + k1's product + copy + n + result = 2048;
+//  - k2: a + b + c + p + k1's product + copy + n + k2's product + result
+//    = 2304;
 //  - k3: a + b + c + p + copy + n + k2's product + result = 2048;
 //  - end: a + b + c + n + result = 1280.
 // TWO: remark: memory: capacity none
-// TWO-NEXT: point 0 step 1: held 1024 copies []{{$}}
-// TWO-NEXT: point 1 step 2: held 1280 copies []{{$}}
-// TWO-NEXT: point 2 step 6: held 1792 copies [3:256]{{$}}
-// TWO-NEXT: point 3 step 7: held 2048 copies [3:256]{{$}}
+// TWO-NEXT: point 0 step 1: held 1536 copies []{{$}}
+// TWO-NEXT: point 1 step 2: held 1792 copies []{{$}}
+// TWO-NEXT: point 2 step 6: held 2048 copies [3:256]{{$}}
+// TWO-NEXT: point 3 step 7: held 2304 copies [3:256]{{$}}
 // TWO-NEXT: point 4 step 9: held 2048 copies [3:256]{{$}}
 // TWO-NEXT: point 5 end: held 1280 copies []{{$}}
 // TWO: remark: memory matches the parts

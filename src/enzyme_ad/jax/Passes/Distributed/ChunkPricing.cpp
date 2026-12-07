@@ -191,7 +191,10 @@ EventMemory eventMemory(const MemoryAccount &account, const Plan &plan,
     tileOfStep[reads.step] = bytes;
   }
   for (const MemoryAccount::Copy &copy : account.getCopies())
-    tileOfStep[copy.step] = account.tile(plan, copy.bytes, copy.axes);
+    tileOfStep[copy.step] =
+        copy.returned == MemoryAccount::Copy::Returned::Donated
+            ? 0
+            : account.tile(plan, copy.bytes, copy.axes);
 
   SmallVector<double> held = account.held(plan, /*withBuffers=*/false);
   ArrayRef<unsigned> points = account.getPointSteps();

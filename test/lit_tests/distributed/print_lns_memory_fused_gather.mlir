@@ -14,21 +14,24 @@
 // so the edge both reduces and gathers.
 
 // The memory account: the gathered copy (256 bytes) is held from k2, the first
-// point after the edge, through k3. Arguments: a 128, b 256, c 256.
-//  - k0: arguments 640 + p 128 = 768;
+// point after the edge, through k3. Arguments: a 128, b 256, c 256. The
+// result (256 bytes), which main returns, is held at every point.
+//  - k0: arguments 640 + p 128 + result = 1024;
 //  - k1: arguments + p (held to k3, which reads it through the edge) + k1's
-//    product 256 = 1024;
-//  - k2: arguments + p + k1's product + copy + k2's product 256 = 1536;
-//  - k3: arguments + p + copy + k2's product + result 256 = 1536;
+//    product 256 + result = 1280;
+//  - k2: arguments + p + k1's product + copy + k2's product 256 + result
+//    = 1792;
+//  - k3: arguments + p + copy + k2's product + result = 1536;
 //  - end: arguments + result = 896.
-// Both points holding the copy exceed the capacity of 1400 by 136.
+// The two points holding the copy, and only they, exceed the capacity of
+// 1400: k2 by 392 and k3 by 136.
 // CHECK: remark: memory: capacity 1400
-// CHECK-NEXT: point 0 step 1: held 768 copies []{{$}}
-// CHECK-NEXT: point 1 step 2: held 1024 copies []{{$}}
-// CHECK-NEXT: point 2 step 5: held 1536 copies [3:256]{{$}}
+// CHECK-NEXT: point 0 step 1: held 1024 copies []{{$}}
+// CHECK-NEXT: point 1 step 2: held 1280 copies []{{$}}
+// CHECK-NEXT: point 2 step 5: held 1792 copies [3:256]{{$}}
 // CHECK-NEXT: point 3 step 7: held 1536 copies [3:256]{{$}}
 // CHECK-NEXT: point 4 end: held 896 copies []{{$}}
-// CHECK-NEXT: overflow 136 violation 272
+// CHECK-NEXT: overflow 392 violation 528
 // CHECK: remark: memory matches the parts
 
 // The price: edge step 3 is one collective, an all-reduce over mesh digit 1

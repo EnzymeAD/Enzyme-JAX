@@ -5,15 +5,15 @@
 // k1 negates main's argument a into x, the barrier's kernel passes x through
 // as b, and k3 adds exp(b) and x into y, which main returns. Every tensor is
 // 8x16 f32, 512 bytes, and nothing is sharded. x is held from k1 to k3, read
-// both directly and as b; b adds nothing. exp(b) never leaves k3, so it is
-// k3's buffer:
-//  - k1: a + x = 1024;
-//  - barrier: a + x = 1024;
+// both directly and as b; b adds nothing. y, which main returns, is held at
+// every point. exp(b) never leaves k3, so it is k3's buffer:
+//  - k1: a + x + y = 1536;
+//  - barrier: a + x + y = 1536;
 //  - k3: a + x + y + exp(b) = 2048;
 //  - end: a + y = 1024.
 // CHECK: remark: memory: capacity none
-// CHECK-NEXT: point 0 step 0: held 1024 copies []{{$}}
-// CHECK-NEXT: point 1 step 1: held 1024 copies []{{$}}
+// CHECK-NEXT: point 0 step 0: held 1536 copies []{{$}}
+// CHECK-NEXT: point 1 step 1: held 1536 copies []{{$}}
 // CHECK-NEXT: point 2 step 2: held 2048 buffers 512 copies []{{$}}
 // CHECK-NEXT: point 3 end: held 1024 copies []{{$}}
 // CHECK: remark: memory matches the parts
