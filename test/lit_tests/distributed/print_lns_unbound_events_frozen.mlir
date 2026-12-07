@@ -32,12 +32,15 @@
 // digit 0, 10001.28 ns on mesh digit 1.
 
 // owner_frozen_arrivals: axis 0 bound to mesh digit 1 and axis 1 to mesh digit
-// 0, against the argument's x by y. The argument is frozen, so each input edge
+// 0, against the argument's x by y. The argument is frozen, so the input edge
 // has no logical axes on its input side, and the axes arriving there own its
-// permute, by share time: axis 0 10001.28 / 12001.92 = 0.83, axis 1 0.17.
+// permute, by share time: axis 0 10001.28 / 12001.92 = 0.83, axis 1 0.17. The
+// add's two operands are the same argument, so their edges are identical and
+// share one permute, as the lowering merges them.
 // OWNER_ARRIVING: rollout time
 // OWNER_ARRIVING: event 0: {{.*}} owners [0@0:0.83 1@1:0.17]{{$}}
-// OWNER_ARRIVING: event 1: {{.*}} owners [0@0:0.83 1@1:0.17]{{$}}
+// OWNER_ARRIVING-NOT: owners [0@0:0.83 1@1:0.17]
+// OWNER_ARRIVING: rollout matches the sum of parts
 
 // owner_weighted_by_share_time: the argument's own layout, so only the result's
 // edge moves data: both axes leave their mesh digits for the result's y by x.
@@ -47,14 +50,13 @@
 // OWNER_WEIGHTED: op 2: step 4 {{.*}} delays [0@0:2667 1@1:13334]{{$}}
 // OWNER_WEIGHTED: event 1: {{.*}} owners [0@0:0.17 1@1:0.83]{{$}}
 
-// owner_unowned_mesh_digit: axis 0 alone, on mesh digit 0. Each input's
+// owner_unowned_mesh_digit: axis 0 alone, on mesh digit 0. The inputs' shared
 // all-gather runs on mesh digit 1, which no group is bound to, so its exposed
 // time has no owner; the result edge's all-to-all is owned by axis 0, which
 // leaves mesh digit 0.
 // OWNER_UNOWNED: rollout time
 // OWNER_UNOWNED: event 0: {{.*}} owners []{{$}}
-// OWNER_UNOWNED: event 1: {{.*}} owners []{{$}}
-// OWNER_UNOWNED: event 3: {{.*}} owners [0@0:1.00]{{$}}
+// OWNER_UNOWNED: event 2: {{.*}} owners [0@0:1.00]{{$}}
 module {
   sdy.mesh @mesh = <["x"=2, "y"=2]>
   func.func @main(
