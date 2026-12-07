@@ -609,16 +609,18 @@ struct LowerJITPass
     if (failed(embedGPUBinaries(getOperation())))
       return signalPassFailure();
 
-    // Thread tokens through the calls marked by earlier passes.
-    SmallVector<JITCallOp> orderedCalls;
+    // Wrap the calls marked by earlier passes in call_ordered operations;
+    // lower-call-ordered threads tokens through them afterwards.
+    SmallVector<JITCallOp> markedCalls;
     getOperation()->walk([&](JITCallOp op) {
-      if (!op->hasAttr(kRequireJITOrderingAttrName))
-        return;
-      op->removeAttr(kRequireJITOrderingAttrName);
-      orderedCalls.push_back(op);
+      if (op->hasAttr(kRequireJITOrderingAttrName))
+        markedCalls.push_back(op);
     });
-    if (failed(orderJITCalls(orderedCalls)))
-      return signalPassFailure();
+    OpBuilder builder(&getContext());
+    for (JITCallOp call : markedCalls) {
+      call->removeAttr(kRequireJITOrderingAttrName);
+      wrapInCallOrdered(builder, call);
+    }
 
     SymbolTableCollection symbolTable;
     symbolTable.getSymbolTable(getOperation());

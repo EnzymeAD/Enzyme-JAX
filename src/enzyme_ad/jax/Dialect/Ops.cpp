@@ -1658,6 +1658,29 @@ LogicalResult JITRegionOp::verifyRegions() {
   return success();
 }
 
+CallOrderedYieldOp CallOrderedOp::getYield() {
+  return cast<CallOrderedYieldOp>(getBodyBlock()->getTerminator());
+}
+
+LogicalResult CallOrderedOp::verifyRegions() {
+  Block *block = getBodyBlock();
+  if (block->getNumArguments() != 1 ||
+      !isa<stablehlo::TokenType>(block->getArgument(0).getType()))
+    return emitOpError() << "expects a single !stablehlo.token block argument";
+
+  // SingleBlock does not require the block to have a terminator.
+  if (block->empty() || !isa<CallOrderedYieldOp>(block->back()))
+    return emitOpError() << "expects the body to end with "
+                         << CallOrderedYieldOp::getOperationName();
+
+  TypeRange yieldTypes = getYield().getResults().getTypes();
+  if (yieldTypes != getResultTypes())
+    return emitOpError() << "yields values of types " << yieldTypes
+                         << " for results of types " << getResultTypes();
+
+  return success();
+}
+
 LogicalResult enzymexla::MemcpyOp::verify() {
   auto srcType = getSource().getType();
   auto dstType = getTarget().getType();

@@ -300,6 +300,77 @@ def JITRegionYieldOp : EnzymeXLA_Op<"jit_region_yield", [
   let assemblyFormat = "attr-dict";
 }
 
+def CallOrderedOp : EnzymeXLA_Op<"call_ordered", [
+  SingleBlock
+]> {
+  let summary = "Region executed in program order with the other call_ordered";
+  let description = [{
+    Runs its single block in the order in which the `call_ordered` operations
+    of the enclosing function execute. The block takes a `!stablehlo.token`
+    argument, which the operations of the block thread through their
+    side-effecting operations, and ends with a `call_ordered_yield` returning
+    the token and the results of the operation.
+
+    The `lower-call-ordered` pass threads a single token through every
+    `call_ordered` of a function and inlines their bodies, turning the order
+    of the operations into a data dependence between their bodies.
+
+    The operation does not declare its memory effects: it is neither erased
+    nor moved across other operations with memory effects.
+
+    Example:
+
+    ```mlir
+    %r = enzymexla.call_ordered -> tensor<f32> {
+    ^bb0(%token: !stablehlo.token):
+      %v, %t = enzymexla.jit_call @f (%a, %token) ...
+          : (tensor<f32>, !stablehlo.token) -> (tensor<f32>, !stablehlo.token)
+      enzymexla.call_ordered_yield %t, %v : tensor<f32>
+    }
+    ```
+  }];
+
+  let results = (outs Variadic<AnyType>:$results);
+  let regions = (region SizedRegion<1>:$body);
+
+  let assemblyFormat = [{
+    (`->` type($results)^)? $body attr-dict
+  }];
+
+  let extraClassDeclaration = [{
+    Block *getBodyBlock() { return &getBody().front(); }
+
+    // The token the body receives.
+    BlockArgument getToken() { return getBodyBlock()->getArgument(0); }
+
+    // The terminator of the body.
+    CallOrderedYieldOp getYield();
+  }];
+
+  let hasRegionVerifier = 1;
+}
+
+def EnzymeXLA_Token : Type<
+    CPred<"::llvm::isa<::mlir::stablehlo::TokenType>($_self)">, "token",
+    "::mlir::stablehlo::TokenType">,
+  BuildableType<"::mlir::stablehlo::TokenType::get($_builder.getContext())">;
+
+def CallOrderedYieldOp : EnzymeXLA_Op<"call_ordered_yield", [
+  Pure, ReturnLike, Terminator, HasParent<"CallOrderedOp">
+]> {
+  let summary = "Terminator of a call_ordered";
+  let description = [{
+    Returns the token threaded through the body of the parent `call_ordered`
+    and the values of its results.
+  }];
+
+  let arguments = (ins EnzymeXLA_Token:$token, Variadic<AnyType>:$results);
+
+  let assemblyFormat = [{
+    $token (`,` $results^ `:` type($results))? attr-dict
+  }];
+}
+
 def GetStreamOp : EnzymeXLA_Op<"get_stream", [Pure]> {
   let summary = "Get current execution stream within a jit_call operation";
   let description = [{

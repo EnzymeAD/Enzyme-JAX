@@ -951,7 +951,6 @@ def LowerJITPass : Pass<"lower-jit"> {
   let summary = "Lower jit call to custom call";
   let dependentDialects = [
     "stablehlo::StablehloDialect",
-    "enzyme::EnzymeDialect",
     "LLVM::LLVMDialect"
   ];
 
@@ -968,6 +967,19 @@ def LowerJITPass : Pass<"lower-jit"> {
         /*type=*/"bool",
         /*default=*/"false",
         /*description=*/"whether to dump the final module before jit">,
+  ];
+}
+
+def LowerCallOrderedPass : Pass<"lower-call-ordered"> {
+  let summary = "Thread tokens through enzymexla.call_ordered operations";
+  let description = [{
+    Inlines the body of every `enzymexla.call_ordered`, passing it the token
+    returned by the previous `call_ordered` of the same function in program
+    order. The first `call_ordered` of a function receives a fresh token.
+  }];
+  let dependentDialects = [
+    "stablehlo::StablehloDialect",
+    "enzyme::EnzymeDialect",
   ];
 }
 

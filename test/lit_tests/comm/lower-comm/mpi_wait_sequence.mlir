@@ -1,7 +1,7 @@
-// RUN: enzymexlamlir-opt --map-symbol="symbols=MPI_Isend=0x1,MPI_Irecv=0x2,MPI_Wait=0x3,MPI_DOUBLE=0x4,MPI_STATUS_IGNORE=0x0" --lower-comm-to-jit --lower-jit="jit=false" %s | FileCheck %s --check-prefix=MPI
-// RUN: enzymexlamlir-opt --map-symbol="symbols=MPI_Isend=0x1,MPI_Irecv=0x2,MPI_Wait=0x3,MPI_DOUBLE=0x4,MPI_STATUS_IGNORE=0x0" --lower-comm-to-jit --fuse-jit="dag=false adjacent=true" --lower-jit="jit=false" %s | FileCheck %s --check-prefix=MPI-LOWERED
-// RUN: enzymexlamlir-opt --legalize-mpi-to-nccl --lower-comm-to-jit --lower-jit="jit=false" %s | FileCheck %s --check-prefix=NCCL
-// RUN: enzymexlamlir-opt --legalize-mpi-to-nccl --lower-comm-to-jit --fuse-jit="dag=false adjacent=true" --lower-jit="jit=false" %s | FileCheck %s --check-prefix=NCCL-LOWERED
+// RUN: enzymexlamlir-opt --map-symbol="symbols=MPI_Isend=0x1,MPI_Irecv=0x2,MPI_Wait=0x3,MPI_DOUBLE=0x4,MPI_STATUS_IGNORE=0x0" --lower-comm-to-jit --lower-jit="jit=false" --lower-call-ordered %s | FileCheck %s --check-prefix=MPI
+// RUN: enzymexlamlir-opt --map-symbol="symbols=MPI_Isend=0x1,MPI_Irecv=0x2,MPI_Wait=0x3,MPI_DOUBLE=0x4,MPI_STATUS_IGNORE=0x0" --lower-comm-to-jit --fuse-jit="dag=false adjacent=true" --lower-jit="jit=false" --lower-call-ordered %s | FileCheck %s --check-prefix=MPI-LOWERED
+// RUN: enzymexlamlir-opt --legalize-mpi-to-nccl --lower-comm-to-jit --lower-jit="jit=false" --lower-call-ordered %s | FileCheck %s --check-prefix=NCCL
+// RUN: enzymexlamlir-opt --legalize-mpi-to-nccl --lower-comm-to-jit --fuse-jit="dag=false adjacent=true" --lower-jit="jit=false" --lower-call-ordered %s | FileCheck %s --check-prefix=NCCL-LOWERED
 
 // Each mpi.wait completes its request separately. If XLA reordered the
 // resulting calls, they could deadlock against the peer.

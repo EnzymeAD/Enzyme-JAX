@@ -5,11 +5,29 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/LogicalResult.h"
 
-/// Unit attribute marking a JIT call that `lower-jit` must order with respect
-/// to the other marked calls in the module.
+namespace mlir {
+class OpBuilder;
+} // namespace mlir
+
+/// Unit attribute marking a JIT call that `lower-jit` wraps in a
+/// `call_ordered`, ordering it with respect to the other `call_ordered` of its
+/// function.
 inline constexpr llvm::StringLiteral kRequireJITOrderingAttrName =
     "enzymexla.require_jit_ordering";
 
-/// Adds token dependencies to JIT calls and promotes their token slots.
+/// Builds a copy of `call` taking `token` as an extra last operand and
+/// returning a token aliasing it as an extra last result. `call` is left in
+/// place.
+mlir::enzymexla::JITCallOp
+createTokenThreadedJITCall(mlir::OpBuilder &builder,
+                           mlir::enzymexla::JITCallOp call, mlir::Value token);
+
+/// Replaces `call` by a `call_ordered` whose body runs its token-threaded
+/// copy.
+mlir::enzymexla::CallOrderedOp
+wrapInCallOrdered(mlir::OpBuilder &builder, mlir::enzymexla::JITCallOp call);
+
+/// Inlines the bodies of `ops`, threading one token through the
+/// `call_ordered` operations of each function in program order.
 llvm::LogicalResult
-orderJITCalls(llvm::ArrayRef<mlir::enzymexla::JITCallOp> callOps);
+lowerCallOrderedOps(llvm::ArrayRef<mlir::enzymexla::CallOrderedOp> ops);

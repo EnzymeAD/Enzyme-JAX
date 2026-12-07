@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --map-symbol="symbols=MPI_Isend=0x1,MPI_Irecv=0x2,MPI_Wait=0x3,MPI_DOUBLE=0x4,MPI_Waitall=0x5,MPI_COMM_WORLD=0x6,MPI_STATUS_IGNORE=0x0,MPI_STATUSES_IGNORE=0x0" --lower-comm-to-jit --canonicalize --mark-func-memory-effects --canonicalize --lower-jit="jit=false" --drop-unsupported-attributes %s | FileCheck %s
+// RUN: enzymexlamlir-opt --map-symbol="symbols=MPI_Isend=0x1,MPI_Irecv=0x2,MPI_Wait=0x3,MPI_DOUBLE=0x4,MPI_Waitall=0x5,MPI_COMM_WORLD=0x6,MPI_STATUS_IGNORE=0x0,MPI_STATUSES_IGNORE=0x0" --lower-comm-to-jit --canonicalize --mark-func-memory-effects --canonicalize --lower-jit="jit=false" --lower-call-ordered --drop-unsupported-attributes %s | FileCheck %s
 
 // Two-sided halo exchange with the same peer
 
