@@ -2,6 +2,7 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0;1 binding=0,1 fixes=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FIX_SAME_PLAN
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0,2;1,3 binding=0,1 fixes=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FIX_CHAIN
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh8 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e10, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0,3 binding=0 fixes=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FIX_NEW_GROUP
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh8 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 4>, !distributed.physical_comm_axis<4, 1>] {axis_bandwidths = [1.0e9, 1.0e11], axis_topologies = [\"switch\", \"ring\"], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=0,3 binding=0 fixes=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FIX_NEW_GROUP_RING
 // RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --distributed-print-plan-digits="plan=0;3 fixes=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FIX_NO_BINDING
 // RUN: not enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --distributed-print-plan-digits="plan=0,1 binding=0 fixes=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FIX_ILLEGAL_PLAN
 
@@ -43,6 +44,14 @@
 // fastest, though it is not the lowest-numbered free digit.
 // FIX_NEW_GROUP: remark: fixes model 10097.1
 // FIX_NEW_GROUP: 4055.04 chain 1: [2:{3} 2:{0}] binding [0 2]{{$}}
+
+// fix_new_group_ring: the slow switch digit 0, then a ring of 4 at 100 B/ns
+// whose digits 1 (stride 2) and 2 (stride 1) are swap classes of their own,
+// with the group {0,3} on digit 0. Axis 0 moved to a new group tries both
+// free ring digits and takes digit 2, whose pair steps cross one link where
+// digit 1's cross two.
+// FIX_NEW_GROUP_RING: remark: fixes model 10097.1
+// FIX_NEW_GROUP_RING: chain 1: [2:{3} 2:{0}] binding [0 2]{{$}}
 
 // fix_no_binding, fix_illegal_plan: the print needs a binding and a legal plan.
 // FIX_NO_BINDING: error: fixes needs a plan and a binding

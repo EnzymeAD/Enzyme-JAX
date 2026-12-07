@@ -3,7 +3,8 @@
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=4;1 walk=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=REORDERED
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1 binding=1 walk=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=FAST
 // RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<2, 2>, !distributed.physical_comm_axis<2, 1>] {axis_bandwidths = [1.0e9, 1.0e11], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="walk=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=EMPTY
-// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<4, 1>] {axis_topologies = [\"ring\"], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1 walk=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=RING-EQUAL
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<4, 1>] {axis_topologies = [\"ring\"], axis_latencies = [0.0], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1 walk=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=RING-EQUAL
+// RUN: enzymexlamlir-opt --insert-physical-mesh=$'configuration-string="distributed.PhysicalMesh @mesh4 device_target \"cpu\" axes [!distributed.physical_comm_axis<4, 1>] {axis_topologies = [\"ring\"], device_flops = 1.0e15, device_mem_bandwidth = 1.0e18}"' --mlir-print-op-on-diagnostic=false --shardy-to-distributed-pipeline=whole-program=true --cse --canonicalize --verify-each --distributed-print-plan-digits="plan=1 walk=true" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=RING-HOPS
 
 // The binding walk on plans of two independent matmuls on a 2x2 mesh whose
 // physical axis 0 carries 1 B/ns and axis 1 100 B/ns, so mesh digit 0 is slow
@@ -46,12 +47,22 @@
 // FAST: remark: walk start [1] rollout [[TIME:[0-9]+]] ns
 // FAST-NEXT: walk end [1] rollout [[TIME]] ns, 0 trials, 0 ratings
 
-// walk_ring_equal_links_no_trial: the first dot's axis on a ring of 4, whose
-// two digits are swap classes of their own but price alike. The one move, to
-// the ring's other digit, would not speed the all-reduce, so the filter
-// rejects it: no rating, no trial.
+// walk_ring_equal_links_no_trial: the first dot's axis on a ring of 4 with
+// no round latency, whose two digits are swap classes of their own and whose
+// lone-step links are equal (half the port: a closed pair at stride 2, an
+// open pair at stride 1). The one move, to the ring's other digit, would not
+// speed the all-reduce, so the filter rejects it: no rating, no trial.
 // RING-EQUAL: remark: walk start [0] rollout [[TIME:[0-9]+]] ns
 // RING-EQUAL-NEXT: walk end [0] rollout [[TIME]] ns, 0 trials, 0 ratings
+
+// walk_ring_one_hop: the same at the default round latency. The stride-2
+// digit's pair steps cross two links and the stride-1 digit's one, so the
+// stride-1 digit's lone-step link has half the round latency: the move passes
+// the filter and is kept.
+// RING-HOPS: remark: walk start [0] rollout {{[0-9]+}} ns
+// RING-HOPS-NEXT: path 0: [1] model {{[0-9]+}} ns
+// RING-HOPS-NEXT: trial [1] rollout {{[0-9]+}} ns kept
+// RING-HOPS-NEXT: walk end [1] rollout {{[0-9]+}} ns, 1 trials,
 
 // negative_walk_no_groups: without `plan`, the plan without groups, which is
 // not walked.

@@ -2072,10 +2072,18 @@ struct PrintPlanDigitsPass
            << " per ns launch latency " << built.launchLatency
            << " ns vector width " << built.vectorWidth << " capacity "
            << (built.capacity ? std::to_string(*built.capacity) : "none");
-    for (auto [meshDigit, level] : llvm::enumerate(built.digitLevel))
+    for (auto [meshDigit, level] : llvm::enumerate(built.digitLevel)) {
       remark << "\n  mesh digit " << meshDigit << ": link "
              << built.digitLink(meshDigit) << " level " << level << " shared ["
              << formatList(built.digitShared[meshDigit]) << "]";
+      // On a switch axis the lone-step link is the port, which the link line
+      // gives.
+      if (!built.isSwitch(level)) {
+        lns::Link lone = built.link(meshDigit);
+        remark << " lone step: bandwidth " << general(lone.bandwidth)
+               << " B/ns round latency " << general(lone.roundLatency) << " ns";
+      }
+    }
     if (built.digitLevel.empty())
       return;
     lns::Link median = built.medianLink();

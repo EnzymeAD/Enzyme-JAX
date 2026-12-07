@@ -283,6 +283,7 @@ void EventListParser::buildMachine() {
     machine.channels.push_back({lns::Channel::Kind::Link, bandwidth});
     machine.axisLink.push_back(axis);
     machine.roundLatency.push_back(0);
+    machine.topology.push_back(AxisTopology::Switch);
   }
   machine.inFlight.assign(inFlights.begin(), inFlights.end());
   machine.memory = machine.channels.size();

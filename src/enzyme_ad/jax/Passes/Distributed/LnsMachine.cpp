@@ -24,7 +24,40 @@ double median(llvm::SmallVector<double> values) {
   return (values[middle - 1] + values[middle]) / 2;
 }
 
+// The medians of `links`' bandwidths and round latencies.
+Link medianOf(llvm::ArrayRef<Link> links) {
+  llvm::SmallVector<double> bandwidths, latencies;
+  for (const Link &link : links) {
+    bandwidths.push_back(link.bandwidth);
+    latencies.push_back(link.roundLatency);
+  }
+  return {median(std::move(bandwidths)), median(std::move(latencies))};
+}
+
 } // namespace
+
+Link loneStepLink(const MeshCostParams &params, size_t axis, uint64_t stride,
+                  uint64_t prime) {
+  Link port{params.bandwidth[axis],
+            static_cast<double>(params.roundLatency[axis])};
+  if (params.topology[axis] == AxisTopology::Switch)
+    return port;
+  std::vector<StepAtom> atoms{{axis, 0, prime, stride}};
+  MeshCostParams asSwitch = params;
+  llvm::fill(asSwitch.topology, AxisTopology::Switch);
+  // Volumes and latencies are linear in the payload and the round latency, so
+  // any payload gives the same ratios.
+  PrimitiveStep priced = allGatherFootprint(atoms, 1, params);
+  PrimitiveStep switched = allGatherFootprint(atoms, 1, asSwitch);
+  Link link = port;
+  link.bandwidth *= switched.volume[axis] / priced.volume[axis];
+  // A zero round latency leaves no rounds to read.
+  if (params.roundLatency[axis] != 0)
+    link.roundLatency *=
+        static_cast<double>(priced.latency - params.launchLatency) /
+        static_cast<double>(switched.latency - params.launchLatency);
+  return link;
+}
 
 Machine Machine::build(PhysicalMeshOp mesh, const DigitProgram &program,
                        const MachineOptions &options) {
@@ -48,9 +81,12 @@ Machine Machine::build(PhysicalMeshOp mesh, const DigitProgram &program,
     machine.digitStride.push_back(digit.stride);
     machine.digitPrime.push_back(digit.prime);
     machine.digitShared.emplace_back();
+    machine.digitLoneLink.push_back(
+        loneStepLink(params, digit.physicalAxis, digit.stride, digit.prime));
   }
   machine.roundLatency.assign(params.roundLatency.begin(),
                               params.roundLatency.end());
+  machine.topology.assign(params.topology.begin(), params.topology.end());
   llvm::append_range(machine.inFlight,
                      collectivesInFlightFromPhysicalMesh(mesh));
   machine.launchLatency = params.launchLatency;
@@ -84,26 +120,20 @@ Link Machine::medianLink() const {
   if (digitLevel.empty())
     return {channels[axisLink[0]].capacity,
             static_cast<double>(roundLatency[0])};
-  llvm::SmallVector<double> bandwidths, latencies;
-  for (unsigned meshDigit : llvm::seq<unsigned>(digitLevel.size())) {
-    Link digit = link(meshDigit);
-    bandwidths.push_back(digit.bandwidth);
-    latencies.push_back(digit.roundLatency);
-  }
-  return {median(std::move(bandwidths)), median(std::move(latencies))};
+  return medianOf(digitLoneLink);
 }
 
 Link medianLink(const MeshCostParams &params) {
-  llvm::SmallVector<double> bandwidths, latencies;
-  for (size_t axis : llvm::seq<size_t>(params.numAxes()))
-    for ([[maybe_unused]] uint64_t prime :
-         getPrimeFactors(params.axisExtents[axis])) {
-      bandwidths.push_back(params.bandwidth[axis]);
-      latencies.push_back(params.roundLatency[axis]);
-    }
-  if (bandwidths.empty())
+  llvm::SmallVector<Link> links;
+  for (size_t axis : llvm::seq<size_t>(params.numAxes())) {
+    uint64_t extent = params.axisExtents[axis];
+    for (auto [prime, stride] :
+         llvm::zip_equal(getPrimeFactors(extent), getPrimeDigitStrides(extent)))
+      links.push_back(loneStepLink(params, axis, stride, prime));
+  }
+  if (links.empty())
     return {params.bandwidth[0], static_cast<double>(params.roundLatency[0])};
-  return {median(std::move(bandwidths)), median(std::move(latencies))};
+  return medianOf(links);
 }
 
 MeshCostParams atMedianLink(const MeshCostParams &params) {
