@@ -55,8 +55,11 @@
 //   (ComputeCost.h) carried across steps, so every other step reading the
 //   operand's buffer can run before the kernel, and a main argument, donated
 //   or not, is copied by its first update. This follows OptimisticEstimate's
-//   in-place rule, which takes a kernel's operand as donated; ComputeCost's
-//   per-op price still charges such an update a copy.
+//   in-place rule, which takes a kernel's operand as donated. The per-op price
+//   of an ordinary kernel judges the same within one block
+//   (overwritableArguments, KernelCostQuery.h), so it charges a copy where the
+//   operand's buffer comes from another call instance; a derivation unit's
+//   price, and a kernel's on a chunk mesh, charge it a copy.
 // - Fused views (FusionViews.h): a kernel result that is a fused view of one
 //   of the kernel's operands is no new tensor either: it passes that operand's
 //   buffer on, as a barrier's result does. One that is a fused view of a value

@@ -8,6 +8,8 @@
 #include "mlir/Transforms/Passes.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "shardy/dialect/sdy/ir/utils.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FileSystem.h"
@@ -17,6 +19,7 @@
 
 #include "src/enzyme_ad/jax/Dialect/Axis/Utilities.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/ChunkAxis.h"
+#include "src/enzyme_ad/jax/Dialect/Distributed/ComputeCost.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/MeshCostMetadata.h"
 #include "src/enzyme_ad/jax/Dialect/Distributed/Utilities.h"
 #include "src/enzyme_ad/jax/Passes/Distributed/Passes.h"
@@ -189,6 +192,121 @@ std::string canonicalSlots(const KernelReading &reading) {
   return text;
 }
 
+namespace {
+
+// The ops between kernels that pass a buffer on: the ops ProgramOrder's
+// producerOf walks through, with a collective taken to alias its input.
+bool passesBufferOn(Operation *op) {
+  return isa<DistributedCastGlobalToLocalOp, DistributedCastLocalToGlobalOp,
+             AnchorPartitioningOp, DistributedAwait, DistributedCollectiveOp>(
+      op);
+}
+
+// The value whose buffer `value` is, walked back through passesBufferOn ops.
+Value bufferSource(Value value) {
+  while (Operation *op = value.getDefiningOp()) {
+    if (!passesBufferOn(op))
+      break;
+    value = op->getOperand(0);
+  }
+  return value;
+}
+
+// A buffer a kernel may overwrite through one of its arguments, before the
+// rule that the later of two overwriting kernels takes it.
+struct OverwriteCandidate {
+  Value buffer;
+  // The ops of the block, other than the kernel, reading the buffer.
+  SmallVector<Operation *> readers;
+};
+
+// The buffer `kernel` may overwrite through argument `index`: the body updates
+// the argument in place once it is marked, the buffer is another kernel's
+// result in the same block, `kernel` reads it through this argument alone,
+// and every other reader of the block can run first. None otherwise.
+std::optional<OverwriteCandidate> overwriteCandidate(DistributedKernelOp kernel,
+                                                     unsigned index) {
+  BlockArgument bodyArgument = kernel.getBody().front().getArgument(index);
+  bool updated = llvm::any_of(
+      bodyArgument.getParentBlock()->getOps<stablehlo::DynamicUpdateSliceOp>(),
+      [&](stablehlo::DynamicUpdateSliceOp update) {
+        return updatedBuffer(update) == bodyArgument &&
+               otherReadersRunFirst(bodyArgument, update);
+      });
+  if (!updated)
+    return std::nullopt;
+  Block *block = kernel->getBlock();
+  // A kernel outside a function (a module's top level, in tests) has no
+  // caller to judge.
+  if (!block->mightHaveTerminator())
+    return std::nullopt;
+  OpOperand &argument = kernel.getArgumentsMutable()[index];
+  OverwriteCandidate candidate{bufferSource(argument.get()), {}};
+  auto producer = candidate.buffer.getDefiningOp<DistributedKernelOp>();
+  if (!producer || producer->getBlock() != block)
+    return std::nullopt;
+  SmallVector<Value> pending = {candidate.buffer};
+  while (!pending.empty()) {
+    Value value = pending.pop_back_val();
+    for (OpOperand &use : value.getUses()) {
+      if (&use == &argument)
+        continue;
+      Operation *user = use.getOwner();
+      if (user->getBlock() == block && passesBufferOn(user)) {
+        pending.push_back(user->getResult(0));
+        continue;
+      }
+      Operation *reader = block->findAncestorOpInBlock(*user);
+      assert(reader && "a value of the block is read within it");
+      if (reader == kernel)
+        return std::nullopt;
+      candidate.readers.push_back(reader);
+    }
+  }
+  if (!readersCanRunBefore(candidate.readers, kernel))
+    return std::nullopt;
+  return candidate;
+}
+
+// overwritableArguments' rule for one argument. Of the kernels that are
+// candidates for one buffer, the last in the block takes it: the others read
+// the buffer, so each can run before it.
+bool overwritesArgument(DistributedKernelOp kernel, unsigned index) {
+  std::optional<OverwriteCandidate> candidate =
+      overwriteCandidate(kernel, index);
+  if (!candidate)
+    return false;
+  return llvm::none_of(candidate->readers, [&](Operation *reader) {
+    auto later = dyn_cast<DistributedKernelOp>(reader);
+    if (!later || !kernel->isBeforeInBlock(later))
+      return false;
+    return llvm::any_of(llvm::enumerate(later.getArguments()), [&](auto entry) {
+      return bufferSource(entry.value()) == candidate->buffer &&
+             overwriteCandidate(later, entry.index()).has_value();
+    });
+  });
+}
+
+} // namespace
+
+SmallVector<unsigned> overwritableArguments(DistributedKernelOp kernel) {
+  SmallVector<unsigned> overwritable;
+  for (unsigned index : llvm::seq(kernel.getArguments().size()))
+    if (overwritesArgument(kernel, index))
+      overwritable.push_back(index);
+  return overwritable;
+}
+
+void markOverwritableArguments(DistributedKernelOp kernel,
+                               ModuleOp kernelModule) {
+  auto function = SymbolTable(kernelModule).lookup<func::FuncOp>("kernel");
+  assert(function.getNumArguments() >= kernel.getArguments().size() &&
+         "@kernel takes the kernel's arguments first");
+  for (unsigned index : overwritableArguments(kernel))
+    function.setArgAttr(index, kOverwritableAttrName,
+                        UnitAttr::get(kernel.getContext()));
+}
+
 FailureOr<std::string> kernelFingerprint(DistributedKernelOp kernel) {
   FailureOr<ModuleOp> body = buildKernelBodyModule(kernel);
   if (failed(body))
@@ -202,6 +320,12 @@ FailureOr<std::string> kernelFingerprint(DistributedKernelOp kernel) {
   llvm::interleaveComma(kernel.getOperandTypes(), os);
   os << "\n";
   llvm::interleaveComma(kernel.getResultTypes(), os);
+  // The line is left out when no argument is overwritable.
+  SmallVector<unsigned> overwritable = overwritableArguments(kernel);
+  if (!overwritable.empty()) {
+    os << "\noverwritable ";
+    llvm::interleaveComma(overwritable, os);
+  }
   return sha256Hex(text);
 }
 
@@ -365,6 +489,10 @@ FailureOr<std::string> KernelCostQuery::lower(DistributedKernelOp kernel,
   if (failed(built))
     return failure();
   OwningOpRef<ModuleOp> kernelModule(*built);
+  // A kernel lowered on a chunk mesh runs as copies, each of which may read
+  // the whole argument, so no copy may overwrite it.
+  if (mesh == setup.mesh)
+    markOverwritableArguments(kernel, *kernelModule);
   if (failed(simplifier(*kernelModule)))
     return failure();
   if (!dumpKernelModulesTo.empty() &&

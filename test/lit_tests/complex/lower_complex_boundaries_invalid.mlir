@@ -63,3 +63,12 @@ func.func @negative_function_constant_elsewhere(%arg0: tensor<4xcomplex<f32>>) -
   %1 = func.call_indirect %0(%arg0) : (tensor<4xcomplex<f32>>) -> tensor<4xcomplex<f32>>
   return %1 : tensor<4xcomplex<f32>>
 }
+
+// -----
+
+// A sharding marker whose sharding is a tuple has no conversion.
+func.func @negative_tuple_sharding_marker(%arg0: tensor<4xcomplex<f32>>) -> tensor<4xcomplex<f32>> {
+  // expected-error @+1 {{lower-complex-operations: no conversion of 'stablehlo.custom_call' on complex values}}
+  %0 = stablehlo.custom_call @Sharding(%arg0) {mhlo.sharding = "{{replicated}}"} : (tensor<4xcomplex<f32>>) -> tensor<4xcomplex<f32>>
+  return %0 : tensor<4xcomplex<f32>>
+}

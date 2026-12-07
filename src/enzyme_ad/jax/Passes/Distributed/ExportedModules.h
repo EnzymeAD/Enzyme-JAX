@@ -16,9 +16,9 @@
 // the price of every region that shares it.
 //
 // A region's module is its @kernel from buildRegionModule after
-// KernelModuleSimplifier: the module priceRegions hands the backend, with
-// its inputs as parameters (partition_id last), its outputs as results and
-// the constants it reads cloned in. Before it is named and written:
+// KernelModuleSimplifier, as priceRegions builds it, with its inputs as
+// parameters (partition_id last), its outputs as results and the constants it
+// reads cloned in. Before it is named and written:
 //  - each barrier the downstream schedule wrote (kScheduleWaitAttrName) whose
 //    operands are all @kernel parameters is replaced by them. Such a barrier
 //    starts the region: it orders the region after what produced its inputs,
@@ -29,8 +29,10 @@
 //    original) keep XLA from merging the two;
 //  - the backend annotates every op with its distributed.latency, as in the
 //    calibration harness's kernels.
-// No parameter is donated: the roofline prices an in-place update of a
-// parameter as a copy, and XLA then copies too.
+// Unlike the module priceRegions prices, no parameter is marked overwritable
+// (kOverwritableAttrName, ComputeCost.h): measured alone, the module's
+// parameters are not donated, so XLA copies a parameter it updates, and the
+// roofline prices that update as a copy too.
 //
 // Regions share a module when their keys agree under one of two keys
 // (ModuleKey):
@@ -99,7 +101,8 @@ FailureOr<RegionModules> collectRegionModules(const RegionCut &cut,
 //  - price_ns: the scorer's price for the representative region. The
 //    module's own annotations can differ from it by what the backend charges
 //    the optimization barriers dropped at the region's start (the roofline
-//    charges nothing) and, under the text key with normalized offsets, by
+//    charges nothing), by the copies of parameters the scorer prices as
+//    updated in place, and, under the text key with normalized offsets, by
 //    what normalization hid: the scorer prices the region's pricing class.
 // The manifest lists this run's modules only; module files already in
 // `directory` stay.
