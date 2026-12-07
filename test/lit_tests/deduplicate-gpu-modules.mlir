@@ -194,9 +194,8 @@ module attributes {gpu.container_module} {
       gpu.return
     }
   }
-  // OperationEquivalence::isRegionEquivalentTo populates its value map in
-  // lexical block order, so non-topological CFG blocks conservatively stay
-  // distinct while hashing handles forward-defined SSA operands cleanly.
+  // OperationEquivalence::isRegionEquivalentTo handles lexical/dominance
+  // inversion, so equivalent non-topological CFG blocks are deduplicated.
   // CHECK: gpu.module @cfg_non_topo_a
   gpu.module @cfg_non_topo_a [#nvvm.target<O = 3, chip = "sm_80">] {
     gpu.func @k4(%cond: i1, %out: !llvm.ptr) kernel {
@@ -211,7 +210,7 @@ module attributes {gpu.container_module} {
       gpu.return
     }
   }
-  // CHECK: gpu.module @cfg_non_topo_b
+  // CHECK-NOT: gpu.module @cfg_non_topo_b
   gpu.module @cfg_non_topo_b [#nvvm.target<O = 3, chip = "sm_80">] {
     gpu.func @k5(%cond: i1, %out: !llvm.ptr) kernel {
       cf.br ^bb2
