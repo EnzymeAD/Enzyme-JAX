@@ -15,29 +15,33 @@ func.func @main(%send_buffer: tensor<4xf64>, %peer: tensor<i32>, %tag: tensor<i3
 }
 
 
-// Without fusion, the token chains the four calls in program order. Each wait
-// writes its buffer in place, so the result reads the receive wait's output.
+// The token chains the four calls in program order. Each wait only takes its
+// request; the buffer it completes is tied to the token the wait returns.
 
 // MPI-LABEL: func.func @main
 // MPI-SAME:                 (%[[SEND_BUFFER:[^:]+]]: tensor<4xf64>
 // MPI: %[[TOKEN:.+]] = stablehlo.after_all : !stablehlo.token
 // MPI: %[[SEND:.+]]:2 = stablehlo.custom_call @enzymexla_compile_cpu(%[[SEND_BUFFER]], {{.*}}, %[[TOKEN]]) {{.*}} -> (tensor<i64>, !stablehlo.token)
-// MPI: %[[SEND_WAIT:.+]]:3 = stablehlo.custom_call @enzymexla_compile_cpu(%[[SEND]]#0, %[[SEND_BUFFER]], %[[SEND]]#1) {{.*}} -> (tensor<i64>, tensor<4xf64>, !stablehlo.token)
-// MPI: %[[RECV:.+]]:3 = stablehlo.custom_call @enzymexla_compile_cpu({{.*}}, %[[SEND_WAIT]]#2) {{.*}} -> (tensor<4xf64>, tensor<i64>, !stablehlo.token)
-// MPI: %[[RECV_WAIT:.+]]:3 = stablehlo.custom_call @enzymexla_compile_cpu(%[[RECV]]#1, %[[RECV]]#0, %[[RECV]]#2) {{.*}} -> (tensor<i64>, tensor<4xf64>, !stablehlo.token)
-// MPI: return %[[RECV_WAIT]]#1 : tensor<4xf64>
+// MPI: %[[SEND_WAIT:.+]]:2 = stablehlo.custom_call @enzymexla_compile_cpu(%[[SEND]]#0, %[[SEND]]#1) {{.*}} -> (tensor<i64>, !stablehlo.token)
+// MPI: %[[SEND_SYNCED:.+]]:2 = stablehlo.optimization_barrier %[[SEND_BUFFER]], %[[SEND_WAIT]]#1 : tensor<4xf64>, !stablehlo.token
+// MPI: %[[RECV:.+]]:3 = stablehlo.custom_call @enzymexla_compile_cpu({{.*}}, %[[SEND_SYNCED]]#1) {{.*}} -> (tensor<4xf64>, tensor<i64>, !stablehlo.token)
+// MPI: %[[RECV_WAIT:.+]]:2 = stablehlo.custom_call @enzymexla_compile_cpu(%[[RECV]]#1, %[[RECV]]#2) {{.*}} -> (tensor<i64>, !stablehlo.token)
+// MPI: %[[RECV_SYNCED:.+]]:2 = stablehlo.optimization_barrier %[[RECV]]#0, %[[RECV_WAIT]]#1 : tensor<4xf64>, !stablehlo.token
+// MPI: return %[[RECV_SYNCED]]#0 : tensor<4xf64>
 
 
-// The fused call takes a token and returns it as its last result. The send
-// buffer is passed twice: to the isend, and as the storage the send wait
-// writes in place. The result reads the storage of the receive buffer, which
-// the receive wait writes.
+// The waits are not jit_calls fuse-jit sees, so no two ordered calls are
+// adjacent and nothing is fused.
 
 // MPI-LOWERED-LABEL: func.func @main
-// MPI-LOWERED-SAME: (%[[SEND_BUFFER:[^:]+]]: tensor<4xf64>
 // MPI-LOWERED: %[[TOKEN:.+]] = stablehlo.after_all : !stablehlo.token
-// MPI-LOWERED: %[[RESULT:.+]]:5 = stablehlo.custom_call @enzymexla_compile_cpu(%[[SEND_BUFFER]], {{.*}}, %[[SEND_BUFFER]], {{.*}}, %[[TOKEN]]) {{.*}}output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 8, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 6, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [2], operand_index = 7, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [3], operand_index = 11, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [4], operand_index = 12, operand_tuple_indices = []>]{{.*}} -> (tensor<4xf64>, tensor<i64>, tensor<4xf64>, tensor<i64>, !stablehlo.token)
-// MPI-LOWERED: return %[[RESULT]]#0 : tensor<4xf64>
+// MPI-LOWERED: %[[SEND:.+]]:2 = stablehlo.custom_call @enzymexla_compile_cpu({{.*}}, %[[TOKEN]])
+// MPI-LOWERED: %[[SEND_WAIT:.+]]:2 = stablehlo.custom_call @enzymexla_compile_cpu(%[[SEND]]#0, %[[SEND]]#1)
+// MPI-LOWERED: %[[SEND_SYNCED:.+]]:2 = stablehlo.optimization_barrier {{.*}}, %[[SEND_WAIT]]#1
+// MPI-LOWERED: %[[RECV:.+]]:3 = stablehlo.custom_call @enzymexla_compile_cpu({{.*}}, %[[SEND_SYNCED]]#1)
+// MPI-LOWERED: %[[RECV_WAIT:.+]]:2 = stablehlo.custom_call @enzymexla_compile_cpu(%[[RECV]]#1, %[[RECV]]#2)
+// MPI-LOWERED: %[[RECV_SYNCED:.+]]:2 = stablehlo.optimization_barrier %[[RECV]]#0, %[[RECV_WAIT]]#1
+// MPI-LOWERED: return %[[RECV_SYNCED]]#0 : tensor<4xf64>
 
 
 // Without fusion, the token chains the send and the receive in program order.

@@ -16,13 +16,18 @@ func.func @single(%req : !comm.mpi.request, %buf : tensor<4xf32>) -> tensor<4xf3
 // JIT-LABEL: llvm.func @MPI_Waitall
 // JIT-SAME:                        (i32, !llvm.ptr, !llvm.ptr) -> i32
 // JIT-LABEL: llvm.func @enzymexla_jitwrap_MPI_Waitall_1
-// JIT-SAME:                                                 (%arg0: !llvm.ptr, %arg1: !llvm.ptr) attributes {enzymexla.comm} {
+// JIT-SAME:                                                 (%arg0: !llvm.ptr) attributes {enzymexla.comm} {
 // JIT:          llvm.call @MPI_Waitall
-// JIT:          llvm.inline_asm has_side_effects "", "r,~{memory}" %arg1 : (!llvm.ptr) -> ()
+// JIT-NEXT:     llvm.return
 // JIT-LABEL: func.func @single
 // JIT-SAME:                   (%[[REQ:.*]]: tensor<i64>, %[[BUF:.*]]: tensor<4xf32>) -> tensor<4xf32> {
-// JIT-NEXT: %[[DONE:.*]] = enzymexla.jit_call @enzymexla_jitwrap_MPI_Waitall_1 (%[[REQ]], %[[BUF]]) <output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [], operand_index = 1, operand_tuple_indices = []>]> {enzymexla.require_jit_ordering} : (tensor<i64>, tensor<4xf32>) -> tensor<4xf32>
-// JIT-NEXT: return %[[DONE]] : tensor<4xf32>
+// JIT-NEXT: %[[RESULT:.*]] = enzymexla.call_ordered -> tensor<4xf32> {
+// JIT-NEXT: ^bb0(%[[TOKEN:.*]]: !stablehlo.token):
+// JIT-NEXT: %[[DONE:.*]]:2 = enzymexla.jit_call @enzymexla_jitwrap_MPI_Waitall_1 (%[[REQ]], %[[TOKEN]]) <output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 0, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 1, operand_tuple_indices = []>]> : (tensor<i64>, !stablehlo.token) -> (tensor<i64>, !stablehlo.token)
+// JIT-NEXT: %[[BARRIER:.*]]:2 = stablehlo.optimization_barrier %[[BUF]], %[[DONE]]#1 : tensor<4xf32>, !stablehlo.token
+// JIT-NEXT: enzymexla.call_ordered_yield %[[BARRIER]]#1, %[[BARRIER]]#0 : tensor<4xf32>
+// JIT-NEXT: }
+// JIT-NEXT: return %[[RESULT]] : tensor<4xf32>
 
 // -----
 
@@ -40,21 +45,27 @@ func.func @multiple(%req1 : !comm.mpi.request, %req2 : !comm.mpi.request, %buf1 
 // JIT-LABEL: llvm.func @MPI_Waitall
 // JIT-SAME:                        (i32, !llvm.ptr, !llvm.ptr) -> i32
 // JIT-LABEL: llvm.func @enzymexla_jitwrap_MPI_Waitall_2
-// JIT-SAME:                                            (%arg0: !llvm.ptr, %arg1: !llvm.ptr, %arg2: !llvm.ptr, %arg3: !llvm.ptr) attributes {enzymexla.comm} {
+// JIT-SAME:                                            (%arg0: !llvm.ptr, %arg1: !llvm.ptr) attributes {enzymexla.comm} {
 // JIT:       llvm.call @MPI_Waitall
-// JIT:       llvm.inline_asm has_side_effects "", "r,~{memory}" %arg2 : (!llvm.ptr) -> ()
-// JIT:       llvm.inline_asm has_side_effects "", "r,~{memory}" %arg3 : (!llvm.ptr) -> ()
 // JIT-NEXT:   llvm.return
 // JIT-NEXT: }
 // JIT-LABEL: func.func @multiple
 // JIT-SAME:                     (%[[REQ1:.*]]: tensor<i64>, %[[REQ2:.*]]: tensor<i64>, %[[BUF1:.*]]: tensor<4xf32>, %[[BUF2:.*]]: tensor<8xi32>) -> (tensor<4xf32>, tensor<8xi32>) {
-// JIT-NEXT: %[[DONE:.*]]:2 = enzymexla.jit_call @enzymexla_jitwrap_MPI_Waitall_2 (%[[REQ1]], %[[REQ2]], %[[BUF1]], %[[BUF2]]) <output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 2, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 3, operand_tuple_indices = []>]> {enzymexla.require_jit_ordering} : (tensor<i64>, tensor<i64>, tensor<4xf32>, tensor<8xi32>) -> (tensor<4xf32>, tensor<8xi32>)
-// JIT-NEXT: return %[[DONE]]#0, %[[DONE]]#1 : tensor<4xf32>, tensor<8xi32>
+// JIT-NEXT: %[[RESULT:.*]]:2 = enzymexla.call_ordered -> tensor<4xf32>, tensor<8xi32> {
+// JIT-NEXT: ^bb0(%[[TOKEN:.*]]: !stablehlo.token):
+// JIT-NEXT: %[[DONE:.*]]:3 = enzymexla.jit_call @enzymexla_jitwrap_MPI_Waitall_2 (%[[REQ1]], %[[REQ2]], %[[TOKEN]]) <output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 0, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 1, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [2], operand_index = 2, operand_tuple_indices = []>]> : (tensor<i64>, tensor<i64>, !stablehlo.token) -> (tensor<i64>, tensor<i64>, !stablehlo.token)
+// JIT-NEXT: %[[BARRIER:.*]]:3 = stablehlo.optimization_barrier %[[BUF1]], %[[BUF2]], %[[DONE]]#2 : tensor<4xf32>, tensor<8xi32>, !stablehlo.token
+// JIT-NEXT: enzymexla.call_ordered_yield %[[BARRIER]]#2, %[[BARRIER]]#0, %[[BARRIER]]#1 : tensor<4xf32>, tensor<8xi32>
+// JIT-NEXT: }
+// JIT-NEXT: return %[[RESULT]]#0, %[[RESULT]]#1 : tensor<4xf32>, tensor<8xi32>
 
 // JIT32-LABEL: llvm.func @enzymexla_jitwrap_MPI_Waitall_2
 // JIT32:         %1 = llvm.alloca %0 x i32 : (i32) -> !llvm.ptr
 // JIT32-NEXT:    %2 = llvm.load %arg0 : !llvm.ptr -> i32
 // JIT32-LABEL: func.func @multiple
 // JIT32-SAME:                     (%[[REQ1:.*]]: tensor<i32>, %[[REQ2:.*]]: tensor<i32>, %[[BUF1:.*]]: tensor<4xf32>, %[[BUF2:.*]]: tensor<8xi32>) -> (tensor<4xf32>, tensor<8xi32>) {
-// JIT32-NEXT: %[[DONE:.*]]:2 = enzymexla.jit_call @enzymexla_jitwrap_MPI_Waitall_2 (%[[REQ1]], %[[REQ2]], %[[BUF1]], %[[BUF2]]) {{.*}} : (tensor<i32>, tensor<i32>, tensor<4xf32>, tensor<8xi32>) -> (tensor<4xf32>, tensor<8xi32>)
-// JIT32-NEXT: return %[[DONE]]#0, %[[DONE]]#1 : tensor<4xf32>, tensor<8xi32>
+// JIT32-NEXT: %[[RESULT:.*]]:2 = enzymexla.call_ordered -> tensor<4xf32>, tensor<8xi32> {
+// JIT32-NEXT: ^bb0(%[[TOKEN:.*]]: !stablehlo.token):
+// JIT32-NEXT: %[[DONE:.*]]:3 = enzymexla.jit_call @enzymexla_jitwrap_MPI_Waitall_2 (%[[REQ1]], %[[REQ2]], %[[TOKEN]]) {{.*}} : (tensor<i32>, tensor<i32>, !stablehlo.token) -> (tensor<i32>, tensor<i32>, !stablehlo.token)
+// JIT32-NEXT: %[[BARRIER:.*]]:3 = stablehlo.optimization_barrier %[[BUF1]], %[[BUF2]], %[[DONE]]#2
+// JIT32: return %[[RESULT]]#0, %[[RESULT]]#1 : tensor<4xf32>, tensor<8xi32>

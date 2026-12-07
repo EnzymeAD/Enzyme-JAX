@@ -15,9 +15,11 @@ func.func @one_side_halo_exchange_wait(%send_buffer: tensor<5xf64>) -> (tensor<5
 // CHECK-SAME:                                        (%[[SEND_BUFFER:[^:]+]]: tensor<5xf64>) -> (tensor<5xf64>, tensor<5xf64>)
 // CHECK: %[[RECV:.+]]:3 = stablehlo.custom_call @enzymexla_compile_cpu({{.*}}) {{.*}} -> (tensor<5xf64>, tensor<i64>, !stablehlo.token)
 // CHECK: %[[SEND:.+]]:2 = stablehlo.custom_call @enzymexla_compile_cpu(%[[SEND_BUFFER]], {{.*}}, %[[RECV]]#2) {{.*}} -> (tensor<i64>, !stablehlo.token)
-// CHECK: %[[RECV_WAIT:.+]]:3 = stablehlo.custom_call @enzymexla_compile_cpu(%[[RECV]]#1, %[[RECV]]#0, %[[SEND]]#1) {{.*}}output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 0, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 1, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [2], operand_index = 2, operand_tuple_indices = []>]{{.*}} -> (tensor<i64>, tensor<5xf64>, !stablehlo.token)
-// CHECK: %[[SEND_WAIT:.+]]:3 = stablehlo.custom_call @enzymexla_compile_cpu(%[[SEND]]#0, %[[SEND_BUFFER]], %[[RECV_WAIT]]#2) {{.*}}output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 0, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 1, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [2], operand_index = 2, operand_tuple_indices = []>]{{.*}} -> (tensor<i64>, tensor<5xf64>, !stablehlo.token)
-// CHECK: return %[[SEND_WAIT]]#1, %[[RECV_WAIT]]#1 : tensor<5xf64>, tensor<5xf64>
+// CHECK: %[[RECV_WAIT:.+]]:2 = stablehlo.custom_call @enzymexla_compile_cpu(%[[RECV]]#1, %[[SEND]]#1) {{.*}} -> (tensor<i64>, !stablehlo.token)
+// CHECK: %[[RECV_SYNCED:.+]]:2 = stablehlo.optimization_barrier %[[RECV]]#0, %[[RECV_WAIT]]#1 : tensor<5xf64>, !stablehlo.token
+// CHECK: %[[SEND_WAIT:.+]]:2 = stablehlo.custom_call @enzymexla_compile_cpu(%[[SEND]]#0, %[[RECV_SYNCED]]#1) {{.*}} -> (tensor<i64>, !stablehlo.token)
+// CHECK: %[[SEND_SYNCED:.+]]:2 = stablehlo.optimization_barrier %[[SEND_BUFFER]], %[[SEND_WAIT]]#1 : tensor<5xf64>, !stablehlo.token
+// CHECK: return %[[SEND_SYNCED]]#0, %[[RECV_SYNCED]]#0 : tensor<5xf64>, tensor<5xf64>
 
 func.func @one_side_halo_exchange_waitall(%send_buffer: tensor<5xf64>) -> (tensor<5xf64>, tensor<5xf64>) {
   %comm = comm.mpi.constant #comm.mpi.comm<MPI_COMM_WORLD> : !comm.mpi.comm
@@ -33,5 +35,6 @@ func.func @one_side_halo_exchange_waitall(%send_buffer: tensor<5xf64>) -> (tenso
 // CHECK-SAME:                                           (%[[SEND_BUFFER:[^:]+]]: tensor<5xf64>) -> (tensor<5xf64>, tensor<5xf64>)
 // CHECK: %[[RECV:.+]]:3 = stablehlo.custom_call @enzymexla_compile_cpu({{.*}}) {{.*}} -> (tensor<5xf64>, tensor<i64>, !stablehlo.token)
 // CHECK: %[[SEND:.+]]:2 = stablehlo.custom_call @enzymexla_compile_cpu(%[[SEND_BUFFER]], {{.*}}, %[[RECV]]#2) {{.*}} -> (tensor<i64>, !stablehlo.token)
-// CHECK: %[[WAIT:.+]]:3 = stablehlo.custom_call @enzymexla_compile_cpu(%[[RECV]]#1, %[[SEND]]#0, %[[RECV]]#0, %[[SEND_BUFFER]], %[[SEND]]#1) {{.*}}output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 2, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 3, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [2], operand_index = 4, operand_tuple_indices = []>]{{.*}} -> (tensor<5xf64>, tensor<5xf64>, !stablehlo.token)
-// CHECK: return %[[WAIT]]#1, %[[WAIT]]#0 : tensor<5xf64>, tensor<5xf64>
+// CHECK: %[[WAIT:.+]] = stablehlo.custom_call @enzymexla_compile_cpu(%[[RECV]]#1, %[[SEND]]#0, %[[SEND]]#1) {{.*}} -> !stablehlo.token
+// CHECK: %[[SYNCED:.+]]:3 = stablehlo.optimization_barrier %[[RECV]]#0, %[[SEND_BUFFER]], %[[WAIT]] : tensor<5xf64>, tensor<5xf64>, !stablehlo.token
+// CHECK: return %[[SYNCED]]#1, %[[SYNCED]]#0 : tensor<5xf64>, tensor<5xf64>
