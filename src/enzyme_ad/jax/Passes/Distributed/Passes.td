@@ -3506,4 +3506,42 @@ def LegalizeCollectiveGroupsPass
   }];
 }
 
+def SplitRuntimeOffsetAccessesPass
+    : Pass<"distributed-split-runtime-offset-accesses", "::mlir::ModuleOp"> {
+  let summary = "Splits runtime-offset accesses whose static offsets pass a "
+                "target's limit into accesses under it.";
+  let dependentDialects = ["mlir::stablehlo::StablehloDialect"];
+  let options = [
+    Option<"staticOffsetLimit", "static-offset-limit", "int64_t", "0",
+           "The largest static offset span, in bytes, the target encodes for "
+           "a runtime-offset access; 0, the default, for no limit">,
+    Option<"summary", "summary", "bool", "false",
+           "Report a remark on the module counting the accesses split and "
+           "left over the limit">,
+  ];
+  let description = [{
+    For targets that encode the static part of a runtime-offset access's
+    address in a narrow field (neuronx-cc refuses one past 4 GiB), run on a
+    per-device StableHLO program from any partitioner. Without a limit the
+    program is left unchanged.
+
+    The static offset span of a dynamic_slice, dynamic_update_slice, gather
+    or scatter is the bytes, from the start of the tensor it reads or writes,
+    up to the last element it reaches with every runtime start at 0. One
+    over the limit is cut along one dimension into the fewest, equal pieces
+    whose spans are under it:
+    - a dimension a dynamic_slice or dynamic_update_slice starts at a runtime
+      position: each piece moves the start, clamped first, by its place, and
+      the tensor is not cut;
+    - a dimension whose start is known (a constant, a dimension the access
+      covers whole, or one a gather or scatter does not index): the tensor is
+      sliced into the pieces, each accessed at start 0, and the results (for
+      dynamic_update_slice and scatter, with the positions outside the access
+      kept) are concatenated.
+    A cut that keeps the tensor whole is taken first. A gather or scatter is
+    not cut along a dimension it indexes or batches over. An access no one
+    dimension can be cut to fit is left unchanged, with a warning.
+  }];
+}
+
 #endif // ENZYME_AD_JAX_DISTRIBUTED_PASSES
