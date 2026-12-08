@@ -1,5 +1,6 @@
 // RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=attn_mha outfn= retTys=enzyme_active argTys=enzyme_active,enzyme_active,enzyme_active mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops | FileCheck %s --check-prefix=MHA-REV
 // RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=attn_mha outfn= retTys=enzyme_active argTys=enzyme_active,enzyme_active,enzyme_active mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --lower-enzymexla-math="backend=cuda" | FileCheck %s --check-prefix=MHA-REV-CUDA
+// RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=attn_f32_prec outfn= retTys=enzyme_active argTys=enzyme_active,enzyme_active,enzyme_active mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --lower-enzymexla-math="backend=cuda" | FileCheck %s --check-prefix=PREC-REV-CUDA
 // RUN: enzymexlamlir-opt %s --enzyme="postpasses=arith-raise{stablehlo=true},enzyme-batch-to-stablehlo,canonicalize,cse,canonicalize,remove-unnecessary-enzyme-ops,enzyme-simplify-math,canonicalize,cse,canonicalize,arith-raise{stablehlo=true}" --enzyme-batch-to-stablehlo --canonicalize --remove-unnecessary-enzyme-ops --lower-enzymexla-math --inline --chlo-legalize-to-stablehlo --canonicalize --arith-raise | stablehlo-translate - --interpret
 
 module {
@@ -10,6 +11,11 @@ module {
 
   func.func @attn_f32(%q: tensor<1x2x2x2xf32>, %k: tensor<1x2x2x2xf32>, %v: tensor<1x2x2x2xf32>) -> tensor<1x2x2x2xf32> {
     %out, %lse = "enzymexla.ml.attention"(%q, %k, %v) <{is_causal = false, operandSegmentSizes = array<i32: 1, 1, 1, 0, 0, 0, 0>, scale = 0.5 : f64}> : (tensor<1x2x2x2xf32>, tensor<1x2x2x2xf32>, tensor<1x2x2x2xf32>) -> (tensor<1x2x2x2xf32>, tensor<1x2x2xf32>)
+    return %out : tensor<1x2x2x2xf32>
+  }
+
+  func.func @attn_f32_prec(%q: tensor<1x2x2x2xf32>, %k: tensor<1x2x2x2xf32>, %v: tensor<1x2x2x2xf32>) -> tensor<1x2x2x2xf32> {
+    %out, %lse = "enzymexla.ml.attention"(%q, %k, %v) <{is_causal = false, operandSegmentSizes = array<i32: 1, 1, 1, 0, 0, 0, 0>, precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>], scale = 0.5 : f64}> : (tensor<1x2x2x2xf32>, tensor<1x2x2x2xf32>, tensor<1x2x2x2xf32>) -> (tensor<1x2x2x2xf32>, tensor<1x2x2xf32>)
     return %out : tensor<1x2x2x2xf32>
   }
 
@@ -756,3 +762,11 @@ module {
 // MHA-REV-CUDA-LABEL: func.func @attn_mha
 // MHA-REV-CUDA: stablehlo.custom_call @__cudnn$fmhaSoftmax(
 // MHA-REV-CUDA: stablehlo.custom_call @__cudnn$fmhaSoftmaxBackward(
+
+// PREC-REV-CUDA-LABEL: func.func @attn_f32_prec
+// PREC-REV-CUDA: stablehlo.dot_general
+// PREC-REV-CUDA-SAME: precision = [HIGHEST, HIGHEST]
+// PREC-REV-CUDA: stablehlo.dot_general
+// PREC-REV-CUDA-SAME: precision = [HIGHEST, HIGHEST]
+// PREC-REV-CUDA: stablehlo.dot_general
+// PREC-REV-CUDA-SAME: precision = [HIGHEST, HIGHEST]
