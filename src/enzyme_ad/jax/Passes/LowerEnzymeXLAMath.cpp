@@ -560,8 +560,9 @@ struct AttentionOpLowering : public OpRewritePattern<enzymexla::AttentionOp> {
     auto qkDims = stablehlo::DotDimensionNumbersAttr::get(
         rewriter.getContext(), /*lhsBatch=*/{0, 2}, /*rhsBatch=*/{0, 2},
         /*lhsContract=*/{3}, /*rhsContract=*/{3});
+    ArrayAttr precConfig = op.getPrecisionConfigAttr();
     Value scores = stablehlo::DotGeneralOp::create(
-        rewriter, loc, bntsTy, qC, kC, qkDims, nullptr, nullptr);
+        rewriter, loc, bntsTy, qC, kC, qkDims, precConfig, nullptr);
 
     if (scaleVal != 1.0) {
       Value scaleConst = createSplatConst(rewriter, loc, bntsTy, scaleVal);
@@ -652,7 +653,7 @@ struct AttentionOpLowering : public OpRewritePattern<enzymexla::AttentionOp> {
         /*lhsContract=*/{3}, /*rhsContract=*/{1});
     auto outBntdTy = RankedTensorType::get({B, N_q, T, D_v}, computeTy);
     Value outBntd = stablehlo::DotGeneralOp::create(
-        rewriter, loc, outBntdTy, probs, vC, pvDims, nullptr, nullptr);
+        rewriter, loc, outBntdTy, probs, vC, pvDims, precConfig, nullptr);
     Value outBtnd = stablehlo::TransposeOp::create(
         rewriter, loc, outBntd, rewriter.getDenseI64ArrayAttr({0, 2, 1, 3}));
 
@@ -811,8 +812,9 @@ struct AttentionGradOpLowering
     auto qkDims = stablehlo::DotDimensionNumbersAttr::get(
         rewriter.getContext(), /*lhsBatch=*/{0, 2}, /*rhsBatch=*/{0, 2},
         /*lhsContract=*/{3}, /*rhsContract=*/{3});
+    ArrayAttr precConfig = op.getPrecisionConfigAttr();
     Value scores = stablehlo::DotGeneralOp::create(
-        rewriter, loc, bntsTy, qC, kC, qkDims, nullptr, nullptr);
+        rewriter, loc, bntsTy, qC, kC, qkDims, precConfig, nullptr);
 
     if (scaleVal != 1.0) {
       Value scaleConst = createSplatConst(rewriter, loc, bntsTy, scaleVal);
@@ -889,7 +891,7 @@ struct AttentionGradOpLowering
         /*lhsContract=*/{2}, /*rhsContract=*/{1});
     auto dvBnsdTy = RankedTensorType::get({B, N_q, S, D_v}, computeTy);
     Value dvBnsd = stablehlo::DotGeneralOp::create(
-        rewriter, loc, dvBnsdTy, probs, safeDOut, dvDims, nullptr, nullptr);
+        rewriter, loc, dvBnsdTy, probs, safeDOut, dvDims, precConfig, nullptr);
     Value dvBsnd = stablehlo::TransposeOp::create(
         rewriter, loc, dvBnsd, rewriter.getDenseI64ArrayAttr({0, 2, 1, 3}));
     if (G > 1) {
@@ -904,7 +906,7 @@ struct AttentionGradOpLowering
         rewriter.getContext(), /*lhsBatch=*/{0, 2}, /*rhsBatch=*/{0, 2},
         /*lhsContract=*/{3}, /*rhsContract=*/{3});
     Value dP = stablehlo::DotGeneralOp::create(rewriter, loc, bntsTy, safeDOut,
-                                               vC, dpDims, nullptr, nullptr);
+                                               vC, dpDims, precConfig, nullptr);
 
     // delta = sum_d(safeDOut * safeOut) -> (B, T, N_q) -> transpose (B, N_q, T)
     Value dOutMulOut =
@@ -949,7 +951,7 @@ struct AttentionGradOpLowering
         /*lhsContract=*/{3}, /*rhsContract=*/{1});
     auto dqBntdTy = RankedTensorType::get({B, N_q, T, D_qk}, computeTy);
     Value dqBntd = stablehlo::DotGeneralOp::create(
-        rewriter, loc, dqBntdTy, dSScaled, kC, dqDims, nullptr, nullptr);
+        rewriter, loc, dqBntdTy, dSScaled, kC, dqDims, precConfig, nullptr);
     Value dqBtnd = stablehlo::TransposeOp::create(
         rewriter, loc, dqBntd, rewriter.getDenseI64ArrayAttr({0, 2, 1, 3}));
 
@@ -959,7 +961,7 @@ struct AttentionGradOpLowering
         /*lhsContract=*/{2}, /*rhsContract=*/{1});
     auto dkBnsdTy = RankedTensorType::get({B, N_q, S, D_qk}, computeTy);
     Value dkBnsd = stablehlo::DotGeneralOp::create(
-        rewriter, loc, dkBnsdTy, dSScaled, qC, dkDims, nullptr, nullptr);
+        rewriter, loc, dkBnsdTy, dSScaled, qC, dkDims, precConfig, nullptr);
     Value dkBsnd = stablehlo::TransposeOp::create(
         rewriter, loc, dkBnsd, rewriter.getDenseI64ArrayAttr({0, 2, 1, 3}));
     if (G > 1) {

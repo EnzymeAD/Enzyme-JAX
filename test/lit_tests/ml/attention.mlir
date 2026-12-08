@@ -87,6 +87,50 @@ func.func @attn_f32_fallback(%q: tensor<1x2x2x4xf32>, %k: tensor<1x2x2x4xf32>, %
 // CUDA-NOT: __cudnn$fmha
 // CUDA: stablehlo.dot_general
 
+func.func @attn_f32_precision(%q: tensor<1x2x2x4xf32>, %k: tensor<1x2x2x4xf32>, %v: tensor<1x2x2x4xf32>) -> tensor<1x2x2x4xf32> {
+  %out, %lse = "enzymexla.ml.attention"(%q, %k, %v) <{
+    is_causal = false,
+    operandSegmentSizes = array<i32: 1, 1, 1, 0, 0, 0, 0>,
+    precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>],
+    scale = 0.5 : f64
+  }> : (tensor<1x2x2x4xf32>, tensor<1x2x2x4xf32>, tensor<1x2x2x4xf32>) -> (tensor<1x2x2x4xf32>, tensor<1x2x2xf32>)
+  return %out : tensor<1x2x2x4xf32>
+}
+
+// CPU-LABEL: func.func @attn_f32_precision
+// CPU: stablehlo.dot_general
+// CPU-SAME: precision = [HIGHEST, HIGHEST]
+// CPU: stablehlo.dot_general
+// CPU-SAME: precision = [HIGHEST, HIGHEST]
+
+func.func @attn_grad_f32_precision(
+    %q: tensor<1x2x2x4xf32>,
+    %k: tensor<1x2x2x4xf32>,
+    %v: tensor<1x2x2x4xf32>,
+    %out: tensor<1x2x2x4xf32>,
+    %lse: tensor<1x2x2xf32>,
+    %dout: tensor<1x2x2x4xf32>) -> (tensor<1x2x2x4xf32>, tensor<1x2x2x4xf32>, tensor<1x2x2x4xf32>) {
+  %dq, %dk, %dv = "enzymexla.ml.attention_grad"(%q, %k, %v, %out, %lse, %dout) <{
+    is_causal = false,
+    operandSegmentSizes = array<i32: 1, 1, 1, 1, 1, 1, 0, 0, 0, 0>,
+    precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>],
+    scale = 0.5 : f64
+  }> : (tensor<1x2x2x4xf32>, tensor<1x2x2x4xf32>, tensor<1x2x2x4xf32>, tensor<1x2x2x4xf32>, tensor<1x2x2xf32>, tensor<1x2x2x4xf32>) -> (tensor<1x2x2x4xf32>, tensor<1x2x2x4xf32>, tensor<1x2x2x4xf32>)
+  return %dq, %dk, %dv : tensor<1x2x2x4xf32>, tensor<1x2x2x4xf32>, tensor<1x2x2x4xf32>
+}
+
+// CPU-LABEL: func.func @attn_grad_f32_precision
+// CPU: stablehlo.dot_general
+// CPU-SAME: precision = [HIGHEST, HIGHEST]
+// CPU: stablehlo.dot_general
+// CPU-SAME: precision = [HIGHEST, HIGHEST]
+// CPU: stablehlo.dot_general
+// CPU-SAME: precision = [HIGHEST, HIGHEST]
+// CPU: stablehlo.dot_general
+// CPU-SAME: precision = [HIGHEST, HIGHEST]
+// CPU: stablehlo.dot_general
+// CPU-SAME: precision = [HIGHEST, HIGHEST]
+
 func.func @batch_caller(%q: tensor<3x2x4x8x64xbf16>, %k: tensor<3x2x4x8x64xbf16>, %v: tensor<3x2x4x8x64xbf16>) -> (tensor<3x2x4x8x64xbf16>, tensor<3x2x8x4xf32>) {
   %out, %lse = enzyme.batch @attn_bf16(%q, %k, %v) <{batch_shape = array<i64: 3>}> : (tensor<3x2x4x8x64xbf16>, tensor<3x2x4x8x64xbf16>, tensor<3x2x4x8x64xbf16>) -> (tensor<3x2x4x8x64xbf16>, tensor<3x2x8x4xf32>)
   return %out, %lse : tensor<3x2x4x8x64xbf16>, tensor<3x2x8x4xf32>
