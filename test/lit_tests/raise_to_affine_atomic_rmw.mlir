@@ -42,3 +42,16 @@ module {
     return
   }
 }
+
+// -----
+
+module {
+  // CHECK-LABEL:   func.func @affine_fastmath(
+  func.func @affine_fastmath(%arg0: f32, %arg1: memref<f32>) {
+    affine.parallel (%arg2) = (0) to (4) {
+      // CHECK: enzyme.affine_atomic_rmw addf %{{.*}}, %{{.*}}, (#{{.*}}) [] monotonic fastmath<fast> <alignment = 128> : (f32, memref<f32>) -> f32
+      %0 = enzyme.atomic_rmw addf %arg0, %arg1[] monotonic fastmath<fast> <{alignment = 128}> : (f32, memref<f32>) -> f32
+    }
+    return
+  }
+}
