@@ -50,6 +50,12 @@ void addAbsOfExpSimplify(RewritePatternSet &patterns,
 void addDotGeneralSimplify(RewritePatternSet &patterns,
                            bool allowOnFloatingPointMath, MLIRContext &context,
                            PatternBenefit benefit);
+void addNotCompare(RewritePatternSet &patterns, bool allowOnFloatingPointMath,
+                   MLIRContext &context, PatternBenefit benefit);
+void addCommonCompareExpressionRewrite(RewritePatternSet &patterns,
+                                       bool allowOnFloatingPointMath,
+                                       MLIRContext &context,
+                                       PatternBenefit benefit);
 void addIotaSimplify(RewritePatternSet &patterns, int64_t maxConstantExpansion,
                      MLIRContext &context, PatternBenefit benefit);
 void addRecognizeFromConstant(RewritePatternSet &patterns, int64_t minFoldSize,
