@@ -54,6 +54,7 @@
 
 #include "Interfaces/AutoDiffTypeInterface.h"
 
+#include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
@@ -4728,17 +4729,20 @@ private:
     auto reduceInfo = matchAndRewriteReduce(op, rewriter, pad, input);
     Value res = reduceInfo.res;
 
-    // compute padValue ^ numElementsReduced and multiply this to the result
     auto cType = RankedTensorType::get(
         {}, cast<RankedTensorType>(pad.getPaddingValue().getType())
                 .getElementType());
-    auto mulConst = stablehlo::PowOp::create(
-        rewriter, op.getLoc(), pad.getPaddingValue(),
-        stablehlo::ConstantOp::create(
-            rewriter, op.getLoc(), cType,
-            cast<ElementsAttr>(
-                makeAttr(cType, reduceInfo.numElementsReduced))));
-    res = stablehlo::MulOpCreate(rewriter, op.getLoc(), res, mulConst);
+
+    if (reduceInfo.numElementsReduced > 0) {
+      // compute padValue ^ numElementsReduced and multiply this to the result
+      auto mulConst = stablehlo::PowOp::create(
+          rewriter, op.getLoc(), pad.getPaddingValue(),
+          stablehlo::ConstantOp::create(
+              rewriter, op.getLoc(), cType,
+              cast<ElementsAttr>(
+                  makeAttr(cType, reduceInfo.numElementsReduced))));
+      res = stablehlo::MulOpCreate(rewriter, op.getLoc(), res, mulConst);
+    }
 
     if (reduceInfo.needsPostPad) {
       auto padRowExponent = stablehlo::ConstantOp::create(
@@ -4767,20 +4771,22 @@ private:
         {}, cast<RankedTensorType>(pad.getPaddingValue().getType())
                 .getElementType());
 
-    Attribute padValAttr;
-    bool padValConst =
-        matchPattern(pad.getPaddingValue(), m_Constant(&padValAttr));
-    if (!padValConst || (!matchPattern(padValAttr, m_AnyZeroFloat()) &&
-                         !matchPattern(padValAttr, m_AnyZeroComplex()) &&
-                         !matchPattern(padValAttr, m_Zero()))) {
-      // compute padValue * numElementsReduced and add this to the result
-      auto mulConst = stablehlo::MulOp::create(
-          rewriter, op.getLoc(), pad.getPaddingValue(),
-          stablehlo::ConstantOp::create(
-              rewriter, op.getLoc(), cType,
-              cast<ElementsAttr>(
-                  makeAttr(cType, reduceInfo.numElementsReduced))));
-      res = stablehlo::AddOpCreate(rewriter, op.getLoc(), res, mulConst);
+    if (reduceInfo.numElementsReduced > 0) {
+      Attribute padValAttr;
+      bool padValConst =
+          matchPattern(pad.getPaddingValue(), m_Constant(&padValAttr));
+      if (!padValConst || (!matchPattern(padValAttr, m_AnyZeroFloat()) &&
+                           !matchPattern(padValAttr, m_AnyZeroComplex()) &&
+                           !matchPattern(padValAttr, m_Zero()))) {
+        // compute padValue * numElementsReduced and add this to the result
+        auto mulConst = stablehlo::MulOp::create(
+            rewriter, op.getLoc(), pad.getPaddingValue(),
+            stablehlo::ConstantOp::create(
+                rewriter, op.getLoc(), cType,
+                cast<ElementsAttr>(
+                    makeAttr(cType, reduceInfo.numElementsReduced))));
+        res = stablehlo::AddOpCreate(rewriter, op.getLoc(), res, mulConst);
+      }
     }
 
     if (reduceInfo.needsPostPad) {
@@ -4810,10 +4816,14 @@ private:
     for (auto en : llvm::enumerate(operandShape)) {
       if (llvm::is_contained(op.getDimensions(), en.index()))
         continue;
-      low.push_back(pad.getEdgePaddingLow()[en.index()]);
-      high.push_back(pad.getEdgePaddingHigh()[en.index()]);
-      inner.push_back(pad.getInteriorPadding()[en.index()]);
-      needsPostPad = true;
+      int64_t lowPad = pad.getEdgePaddingLow()[en.index()];
+      int64_t highPad = pad.getEdgePaddingHigh()[en.index()];
+      int64_t interiorPad = pad.getInteriorPadding()[en.index()];
+      low.push_back(lowPad);
+      high.push_back(highPad);
+      inner.push_back(interiorPad);
+      if (lowPad != 0 || highPad != 0 || interiorPad != 0)
+        needsPostPad = true;
     }
     auto paddedShape = cast<RankedTensorType>(pad.getType()).getShape();
     int64_t numElementsPerPadRow = 1;
@@ -4894,17 +4904,24 @@ struct ConvertConvertFloat final
       return failure();
 
     auto prev = conv0.getOperand();
-    if (isa<FloatType>(prev.getType().getElementType()) &&
-        isa<FloatType>(op.getType().getElementType()) &&
-        isa<FloatType>(conv0.getType().getElementType())) {
-      if (prev.getType() == op.getType()) {
-        rewriter.replaceOp(op, prev);
-        return success();
-      }
-      rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, op.getType(), prev);
+    auto prevTy = dyn_cast<FloatType>(prev.getType().getElementType());
+    auto midTy = dyn_cast<FloatType>(conv0.getType().getElementType());
+    if (!prevTy || !midTy || !isa<FloatType>(op.getType().getElementType()))
+      return failure();
+
+    // Fold only when the first convert is lossless (modulo NaN payloads),
+    // preserving observable rounding and double rounding.
+    if (!llvm::APFloatBase::isLosslesslyConvertibleTo(
+            prevTy.getFloatSemantics(), midTy.getFloatSemantics(),
+            /*IgnoreNaNs=*/true))
+      return rewriter.notifyMatchFailure(op, "intermediate convert is lossy");
+
+    if (prev.getType() == op.getType()) {
+      rewriter.replaceOp(op, prev);
       return success();
     }
-    return failure();
+    rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, op.getType(), prev);
+    return success();
   }
 };
 
@@ -12337,20 +12354,23 @@ struct BroadcastIotaSimplify
 };
 
 struct DotGeneralSimplify
-    : public CheckedOpRewritePattern<stablehlo::DotGeneralOp,
-                                     DotGeneralSimplify> {
-  using CheckedOpRewritePattern<stablehlo::DotGeneralOp,
-                                DotGeneralSimplify>::CheckedOpRewritePattern;
+    : public NoNanCheckedOpRewritePattern<stablehlo::DotGeneralOp,
+                                          DotGeneralSimplify> {
+  using NoNanCheckedOpRewritePattern<
+      stablehlo::DotGeneralOp,
+      DotGeneralSimplify>::NoNanCheckedOpRewritePattern;
 
   LogicalResult matchAndRewriteImpl(stablehlo::DotGeneralOp op,
                                     PatternRewriter &rewriter) const {
     Attribute lhsAttr, rhsAttr;
     matchPattern(op.getLhs(), m_Constant(&lhsAttr));
     matchPattern(op.getRhs(), m_Constant(&rhsAttr));
-    if ((lhsAttr && (matchPattern(lhsAttr, m_AnyZeroFloat()) ||
-                     matchPattern(lhsAttr, m_AnyZeroComplex()))) ||
-        (rhsAttr && (matchPattern(rhsAttr, m_AnyZeroFloat()) ||
-                     matchPattern(rhsAttr, m_AnyZeroComplex())))) {
+    if (((lhsAttr && (matchPattern(lhsAttr, m_AnyZeroFloat()) ||
+                      matchPattern(lhsAttr, m_AnyZeroComplex()))) ||
+         (rhsAttr && (matchPattern(rhsAttr, m_AnyZeroFloat()) ||
+                      matchPattern(rhsAttr, m_AnyZeroComplex())))) &&
+        canApplyNoNanPattern(allowOnFloatingPointMath, op.getType(),
+                             op.getLhs().getType(), op, rewriter)) {
       rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
           op, op.getType(), cast<ElementsAttr>(makeAttr(op.getType(), 0)));
       return success();
@@ -14553,6 +14573,11 @@ struct ConcatReduce
     // form is not handled here.
     for (ArrayRef<int64_t> perm : perms)
       if (!perm.empty())
+        return failure();
+    // The inputs stack only if they have one shape. Results of one type do
+    // not show it: the inputs can still differ in a reduced dimension.
+    for (ArrayRef<int64_t> shape : shapes)
+      if (shape != ArrayRef<int64_t>(shapes[0]))
         return failure();
     int64_t c = concat.getDimension();
     auto resultType = cast<RankedTensorType>(reduces[0].getType(0));
@@ -18600,8 +18625,7 @@ struct DUSSliceSimplify final
         });
 
     LLVM_DEBUG(
-        for (auto [idx, operandSize, updateSize]
-             : llvm::zip_equal(
+        for (auto [idx, operandSize, updateSize] : llvm::zip_equal(
                  newDusIndices,
                  cast<RankedTensorType>(preSliceOperand.getType()).getShape(),
                  cast<RankedTensorType>(preSliceUpdate.getType()).getShape())) {
@@ -20598,14 +20622,31 @@ struct DivideSqrtToMultiplyRsqrt final
 
   LogicalResult matchAndRewriteImpl(stablehlo::DivOp op,
                                     PatternRewriter &rewriter) const {
-    auto rhsOp = op.getRhs().getDefiningOp<stablehlo::SqrtOp>();
-    if ((!rhsOp) || !rhsOp->hasOneUse())
-      return failure();
-
-    rewriter.replaceOpWithNewOp<stablehlo::MulOp>(
-        op, op.getLhs(),
-        stablehlo::RsqrtOp::create(rewriter, op.getLoc(), rhsOp.getOperand()));
-    return success();
+    llvm::SmallVector<Operation *> shapeChain;
+    Value cur = op.getRhs();
+    while (Operation *defOp = cur.getDefiningOp()) {
+      if (!defOp->hasOneUse())
+        return failure();
+      if (auto sqrtOp = dyn_cast<stablehlo::SqrtOp>(defOp)) {
+        Value val = stablehlo::RsqrtOp::create(rewriter, op.getLoc(),
+                                               sqrtOp.getOperand());
+        for (Operation *shapeOp : llvm::reverse(shapeChain)) {
+          IRMapping mapper;
+          mapper.map(shapeOp->getOperand(0), val);
+          val = rewriter.clone(*shapeOp, mapper)->getResult(0);
+        }
+        rewriter.replaceOpWithNewOp<stablehlo::MulOp>(op, op.getLhs(), val);
+        return success();
+      }
+      if (isa<stablehlo::BroadcastInDimOp, stablehlo::ReshapeOp,
+              stablehlo::TransposeOp>(defOp)) {
+        shapeChain.push_back(defOp);
+        cur = defOp->getOperand(0);
+      } else {
+        return failure();
+      }
+    }
+    return failure();
   }
 };
 
@@ -28856,9 +28897,32 @@ struct NotSelectSimplify
   }
 };
 
+// Returns true if not(cmp(a, b, dir)) == cmp(a, b, negated dir) for all
+// inputs. This fails only for a FLOAT LT/LE/GT/GE comparison that contains a
+// NaN since comparisons with NaN are always false.
+static bool canNegateComparison(stablehlo::CompareOp cmp,
+                                bool allowOnFloatingPointMath,
+                                PatternRewriter &rewriter) {
+  auto lhsTy = cmp.getLhs().getType();
+  if (!isa<FloatType>(getElementTypeOrSelf(lhsTy)))
+    return true;
+
+  auto cmpType = cmp.getCompareType();
+  if (cmpType && (*cmpType == stablehlo::ComparisonType::TOTALORDER ||
+                  *cmpType == stablehlo::ComparisonType::WEAKORDER))
+    return true;
+
+  auto dir = cmp.getComparisonDirection();
+  if (dir == stablehlo::ComparisonDirection::EQ ||
+      dir == stablehlo::ComparisonDirection::NE)
+    return true;
+
+  return canApplyNoNanPattern(allowOnFloatingPointMath, lhsTy, cmp, rewriter);
+}
+
 struct NotCompare
-    : public CheckedOpRewritePattern<stablehlo::NotOp, NotCompare> {
-  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+    : public NoNanCheckedOpRewritePattern<stablehlo::NotOp, NotCompare> {
+  using NoNanCheckedOpRewritePattern::NoNanCheckedOpRewritePattern;
 
   LogicalResult matchAndRewriteImpl(stablehlo::NotOp op,
                                     PatternRewriter &rewriter) const {
@@ -28869,16 +28933,8 @@ struct NotCompare
     if (!llvm::hasSingleElement(cmp->getUsers()))
       return failure();
 
-    auto dir = cmp.getComparisonDirection();
-    auto elemTy = getElementTypeOrSelf(cmp.getLhs().getType());
-    if (isa<FloatType>(elemTy)) {
-      auto cmpType = cmp.getCompareType();
-      bool totalOrder =
-          cmpType && *cmpType == stablehlo::ComparisonType::TOTALORDER;
-      if (!totalOrder && dir != stablehlo::ComparisonDirection::EQ &&
-          dir != stablehlo::ComparisonDirection::NE)
-        return failure();
-    }
+    if (!canNegateComparison(cmp, allowOnFloatingPointMath, rewriter))
+      return failure();
 
     rewriter.replaceOpWithNewOp<stablehlo::CompareOp>(
         op, cmp.getLhs(), cmp.getRhs(),
@@ -28892,17 +28948,29 @@ struct NotCompare
 };
 
 struct CommonCompareExpressionRewrite
-    : public CheckedOpRewritePattern<stablehlo::CompareOp,
-                                     CommonCompareExpressionRewrite> {
-  using CheckedOpRewritePattern<
+    : public NoNanCheckedOpRewritePattern<stablehlo::CompareOp,
+                                          CommonCompareExpressionRewrite> {
+  using NoNanCheckedOpRewritePattern<
       stablehlo::CompareOp,
-      CommonCompareExpressionRewrite>::CheckedOpRewritePattern;
+      CommonCompareExpressionRewrite>::NoNanCheckedOpRewritePattern;
 
   LogicalResult matchAndRewriteImpl(stablehlo::CompareOp op,
                                     PatternRewriter &rewriter) const {
     auto lhs = op.getLhs();
     auto rhs = op.getRhs();
 
+    auto floatCmpType = [](stablehlo::CompareOp cmp) {
+      auto t = cmp.getCompareType();
+      return (!t || *t == stablehlo::ComparisonType::NOTYPE)
+                 ? stablehlo::ComparisonType::FLOAT
+                 : *t;
+    };
+
+    if (!canNegateComparison(op, allowOnFloatingPointMath, rewriter))
+      return failure();
+
+    bool isFloat = isa<FloatType>(getElementTypeOrSelf(lhs.getType()));
+    auto opCmpType = floatCmpType(op);
     auto negDir = negatedComparisonDirection(op.getComparisonDirection());
 
     // Check for equivalent users for the value with the fewest other users to
@@ -28918,6 +28986,9 @@ struct CommonCompareExpressionRewrite
         continue;
 
       if (user->getBlock() != op->getBlock())
+        continue;
+
+      if (isFloat && opCmpType != floatCmpType(userCompareOp))
         continue;
 
       if (userCompareOp.getLhs() == lhs && userCompareOp.getRhs() == rhs) {
@@ -46050,6 +46121,28 @@ void mlir::transform::addAbsOfExpSimplify(RewritePatternSet &patterns,
                                     benefit);
 }
 
+void mlir::transform::addDotGeneralSimplify(RewritePatternSet &patterns,
+                                            bool allowOnFloatingPointMath,
+                                            MLIRContext &context,
+                                            PatternBenefit benefit) {
+  patterns.insert<DotGeneralSimplify>(allowOnFloatingPointMath, &context,
+                                      benefit);
+}
+
+void mlir::transform::addNotCompare(RewritePatternSet &patterns,
+                                    bool allowOnFloatingPointMath,
+                                    MLIRContext &context,
+                                    PatternBenefit benefit) {
+  patterns.insert<NotCompare>(allowOnFloatingPointMath, &context, benefit);
+}
+
+void mlir::transform::addCommonCompareExpressionRewrite(
+    RewritePatternSet &patterns, bool allowOnFloatingPointMath,
+    MLIRContext &context, PatternBenefit benefit) {
+  patterns.insert<CommonCompareExpressionRewrite>(allowOnFloatingPointMath,
+                                                  &context, benefit);
+}
+
 void mlir::transform::addNoNanSelfSubSimplify(RewritePatternSet &patterns,
                                               bool allowOnFloatingPointMath,
                                               MLIRContext &context,
@@ -46212,37 +46305,37 @@ struct EnzymeHLOOptPass
     patterns.add<SelectPad>(context);
     patterns.add<BitcastConvertCancellation>(context);
 
-    patterns.add<
-        AddSimplify, SubSimplify, AndSimplify, ReduceOrAndPad, ReduceOrAnd,
-        MaxSimplify, MinSimplify, OrSimplify, XorSimplify, MulSimplify,
-        FmaSimplify, DivSimplify, RemSimplify, PowSimplify, NoopSlice,
-        NoopReverse, SliceReverse, SliceSlice, DynamicSliceDynamicSlice,
-        DynamicSliceSlice, SliceDynamicSlice, LogSimplify, Log2Simplify,
-        ShiftRightLogicalSimplify, NegativePadToSlice, SliceSimplify,
-        ConvertSimplify, TransposeSimplify, DotGeneralSimplify,
-        DotGeneralReshape, DiagonalTensorDotGeneralRewrite,
-        DynamicSliceToStatic, DynamicUpdateSliceElim, ReduceToReshape,
-        BroadcastToReshape, ReshapeEmptyBroadcast, ReshapeBroadcast,
-        BroadcastReshape, FftSimplify, ConstPropThroughBarrier,
-        ReplaceNegAddWithSubtract, ReplaceSubtractNegWithAdd, SignAbsSimplify,
-        AbsPositiveSimplify, SimplifyBoundary<enzymexla::ExtendOp>,
-        SimplifyBoundary<enzymexla::WrapOp>,
-        SimplifyBoundary<enzymexla::RotateOp>, TransposeReshapeToBroadcast,
-        ReshapeTransposeToBroadcast, SelectBroadcastInDim, PowerMultiplyToPower,
-        NegMulConstSimplify, NegDivConstSimplify,
-        NegatedConstantMulFactoring<stablehlo::AddOp>,
-        NegatedConstantMulFactoring<stablehlo::SubtractOp>,
-        ReshapeDeletionsBroadcastInDimSimplify,
-        ReshapeInsertionsBroadcastInDimSimplify, CompareIotaConstSimplify,
-        ConvertIotaSimplify, MinMaxIotaConstSimplify<stablehlo::MaxOp>,
-        MinMaxIotaConstSimplify<stablehlo::MinOp>, ClampIotaConstSimplify,
-        ReduceMinMaxIotaLike, CompareMul, CompareConvert, AddSelects,
-        CompareNegateConstSimplify, CompareSubtractConstSimplify,
-        SelectSimplify, DynamicSliceReshapeDynamicSlice,
-        DynamicSliceReshapeSlice, SliceReshapeDynamicSlice, SliceReshapeSlice,
-        ExponentialMinusOneFuse, ExponentialMinusOneAddFuse,
-        SelectSelectCommonBranch, SelectKnownPredicateOperand>(
-        context, PatternBenefit(65000));
+    patterns
+        .add<AddSimplify, SubSimplify, AndSimplify, ReduceOrAndPad, ReduceOrAnd,
+             MaxSimplify, MinSimplify, OrSimplify, XorSimplify, MulSimplify,
+             FmaSimplify, DivSimplify, RemSimplify, PowSimplify, NoopSlice,
+             NoopReverse, SliceReverse, SliceSlice, DynamicSliceDynamicSlice,
+             DynamicSliceSlice, SliceDynamicSlice, LogSimplify, Log2Simplify,
+             ShiftRightLogicalSimplify, NegativePadToSlice, SliceSimplify,
+             ConvertSimplify, TransposeSimplify, DotGeneralReshape,
+             DiagonalTensorDotGeneralRewrite, DynamicSliceToStatic,
+             DynamicUpdateSliceElim, ReduceToReshape, BroadcastToReshape,
+             ReshapeEmptyBroadcast, ReshapeBroadcast, BroadcastReshape,
+             FftSimplify, ConstPropThroughBarrier, ReplaceNegAddWithSubtract,
+             ReplaceSubtractNegWithAdd, SignAbsSimplify, AbsPositiveSimplify,
+             SimplifyBoundary<enzymexla::ExtendOp>,
+             SimplifyBoundary<enzymexla::WrapOp>,
+             SimplifyBoundary<enzymexla::RotateOp>, TransposeReshapeToBroadcast,
+             ReshapeTransposeToBroadcast, SelectBroadcastInDim,
+             PowerMultiplyToPower, NegMulConstSimplify, NegDivConstSimplify,
+             NegatedConstantMulFactoring<stablehlo::AddOp>,
+             NegatedConstantMulFactoring<stablehlo::SubtractOp>,
+             ReshapeDeletionsBroadcastInDimSimplify,
+             ReshapeInsertionsBroadcastInDimSimplify, CompareIotaConstSimplify,
+             ConvertIotaSimplify, MinMaxIotaConstSimplify<stablehlo::MaxOp>,
+             MinMaxIotaConstSimplify<stablehlo::MinOp>, ClampIotaConstSimplify,
+             ReduceMinMaxIotaLike, CompareMul, CompareConvert, AddSelects,
+             CompareNegateConstSimplify, CompareSubtractConstSimplify,
+             SelectSimplify, DynamicSliceReshapeDynamicSlice,
+             DynamicSliceReshapeSlice, SliceReshapeDynamicSlice,
+             SliceReshapeSlice, ExponentialMinusOneFuse,
+             ExponentialMinusOneAddFuse, SelectSelectCommonBranch,
+             SelectKnownPredicateOperand>(context, PatternBenefit(65000));
 
     patterns.add<IotaSimplify, BroadcastInDimSimplify, ConcatConstProp,
                  DynamicUpdateSliceConstProp, PadSimplify, ScatterConstFold,
@@ -46524,10 +46617,13 @@ struct EnzymeHLOOptPass
       patterns.add<AllFiniteIsFinite, AllFiniteIsInf, AllFiniteIsPosInf,
                    AllFiniteIsNegInf>(context);
 
-    patterns.add<NoNanCompareSimplify, NoNanSelfSubSimplify,
-                 NoNanAddSubSimplify, NoNanMulSimplify, NoNanDivSimplify,
-                 NoNanCompareAbs, AbsOfExpSimplify>((no_nan || all_finite),
-                                                    context);
+    patterns
+        .add<NoNanCompareSimplify, NoNanSelfSubSimplify, NoNanAddSubSimplify,
+             NoNanMulSimplify, NoNanDivSimplify, NoNanCompareAbs,
+             AbsOfExpSimplify, NotCompare, CommonCompareExpressionRewrite>(
+            (no_nan || all_finite), context);
+    patterns.add<DotGeneralSimplify>((no_nan || all_finite), context,
+                                     PatternBenefit(65000));
 
     patterns.add<TransposeSymmetricSimplify, TransposePartialSymmetrySimplify>(
         context);
@@ -46608,7 +46704,6 @@ struct EnzymeHLOOptPass
         ZeroExtentTensorCanon,
         CompareSelectSimplify,
         NotSelectSimplify,
-        CommonCompareExpressionRewrite,
         ScatterUpdateComputationConstProp,
         ScatterIndicesAreUnique, ScatterOutOfBoundsNoop,
         GatherOfMaskedScatter, GatherOfBroadcastBatchingDims,
@@ -46618,7 +46713,6 @@ struct EnzymeHLOOptPass
         BroadcastIotaSimplify,
         BroadcastIota,
         BroadcastCompare,
-        NotCompare,
         SliceInternal,
         SquareAbsSimplify,
         DivideDivideSimplify,

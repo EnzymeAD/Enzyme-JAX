@@ -1,4 +1,5 @@
 // RUN: enzymexlamlir-opt --pass-pipeline="builtin.module(enzyme-hlo-opt{max_constant_expansion=1})" %s | FileCheck %s
+// RUN: enzymexlamlir-opt --pass-pipeline="builtin.module(enzyme-hlo-generate-td{patterns=reduce_pad},transform-interpreter,enzyme-hlo-remove-transform)" %s | FileCheck %s --check-prefix=REDUCEPAD
 
 module {
   func.func @main(%a : tensor<2x3x1xf32>, %b : tensor<f32>) -> tensor<6x1xf32> {
@@ -150,3 +151,82 @@ module {
 // CHECK-NEXT:     %2 = stablehlo.pad %0, %1, low = [1], high = [1], interior = [0] : (tensor<2xf32>, tensor<f32>) -> tensor<4xf32>
 // CHECK-NEXT:     return %2 : tensor<4xf32>
 // CHECK-NEXT: }
+
+module {
+  func.func @mul_zero_reduced_pad(%arg0: tensor<1x3xf32>, %padVal: tensor<f32>) -> tensor<5xf32> {
+    %init = stablehlo.constant dense<1.000000e+00> : tensor<f32>
+    %pad = stablehlo.pad %arg0, %padVal, low = [2, 0], high = [2, 0], interior = [0, 0] : (tensor<1x3xf32>, tensor<f32>) -> tensor<5x3xf32>
+    %red = stablehlo.reduce(%pad init: %init) applies stablehlo.multiply across dimensions = [1] : (tensor<5x3xf32>, tensor<f32>) -> tensor<5xf32>
+    return %red : tensor<5xf32>
+  }
+}
+
+// CHECK-LABEL: func.func @mul_zero_reduced_pad(
+// CHECK-SAME:    %[[ARG0:.+]]: tensor<1x3xf32>, %[[PADVAL:.+]]: tensor<f32>) -> tensor<5xf32> {
+// CHECK:         %[[RED:.+]] = stablehlo.reduce(%[[ARG0]] init: %{{.+}}) applies stablehlo.multiply across dimensions = [1] : (tensor<1x3xf32>, tensor<f32>) -> tensor<1xf32>
+// CHECK-NEXT:    %[[ROW:.+]] = stablehlo.power %[[PADVAL]], %{{.+}} : tensor<f32>
+// CHECK-NEXT:    %[[PAD:.+]] = stablehlo.pad %[[RED]], %[[ROW]], low = [2], high = [2], interior = [0] : (tensor<1xf32>, tensor<f32>) -> tensor<5xf32>
+// CHECK-NEXT:    return %[[PAD]] : tensor<5xf32>
+// CHECK-NEXT:  }
+
+// REDUCEPAD-LABEL: func.func @mul_zero_reduced_pad(
+// REDUCEPAD-SAME:    %[[ARG0:.+]]: tensor<1x3xf32>, %[[PADVAL:.+]]: tensor<f32>) -> tensor<5xf32> {
+// REDUCEPAD:         %[[RED:.+]] = stablehlo.reduce(%[[ARG0]] init: %{{.+}}) applies stablehlo.multiply across dimensions = [1] : (tensor<1x3xf32>, tensor<f32>) -> tensor<1xf32>
+// REDUCEPAD-NOT:     stablehlo.multiply %[[RED]]
+// REDUCEPAD:         %[[ROW:.+]] = stablehlo.power %[[PADVAL]], %{{.+}} : tensor<f32>
+// REDUCEPAD:         %[[PAD:.+]] = stablehlo.pad %[[RED]], %{{.+}}, low = [2], high = [2], interior = [0] : (tensor<1xf32>, tensor<f32>) -> tensor<5xf32>
+// REDUCEPAD-NEXT:    return %[[PAD]] : tensor<5xf32>
+// REDUCEPAD-NEXT:  }
+
+module {
+  func.func @add_zero_reduced_pad(%arg0: tensor<1x3xf32>, %padVal: tensor<f32>) -> tensor<5xf32> {
+    %init = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+    %pad = stablehlo.pad %arg0, %padVal, low = [2, 0], high = [2, 0], interior = [0, 0] : (tensor<1x3xf32>, tensor<f32>) -> tensor<5x3xf32>
+    %red = stablehlo.reduce(%pad init: %init) applies stablehlo.add across dimensions = [1] : (tensor<5x3xf32>, tensor<f32>) -> tensor<5xf32>
+    return %red : tensor<5xf32>
+  }
+}
+
+// CHECK-LABEL: func.func @add_zero_reduced_pad(
+// CHECK-SAME:    %[[ARG0:.+]]: tensor<1x3xf32>, %[[PADVAL:.+]]: tensor<f32>) -> tensor<5xf32> {
+// CHECK:         %[[RED:.+]] = stablehlo.reduce(%[[ARG0]] init: %{{.+}}) applies stablehlo.add across dimensions = [1] : (tensor<1x3xf32>, tensor<f32>) -> tensor<1xf32>
+// CHECK-NEXT:    %[[ROW:.+]] = stablehlo.multiply %[[PADVAL]], %{{.+}} : tensor<f32>
+// CHECK-NEXT:    %[[PAD:.+]] = stablehlo.pad %[[RED]], %[[ROW]], low = [2], high = [2], interior = [0] : (tensor<1xf32>, tensor<f32>) -> tensor<5xf32>
+// CHECK-NEXT:    return %[[PAD]] : tensor<5xf32>
+// CHECK-NEXT:  }
+
+// REDUCEPAD-LABEL: func.func @add_zero_reduced_pad(
+// REDUCEPAD-SAME:    %[[ARG0:.+]]: tensor<1x3xf32>, %[[PADVAL:.+]]: tensor<f32>) -> tensor<5xf32> {
+// REDUCEPAD:         %[[RED:.+]] = stablehlo.reduce(%[[ARG0]] init: %{{.+}}) applies stablehlo.add across dimensions = [1] : (tensor<1x3xf32>, tensor<f32>) -> tensor<1xf32>
+// REDUCEPAD-NOT:     stablehlo.add %[[RED]]
+// REDUCEPAD:         %[[ROW:.+]] = stablehlo.multiply %[[PADVAL]], %{{.+}} : tensor<f32>
+// REDUCEPAD:         %[[PAD:.+]] = stablehlo.pad %[[RED]], %{{.+}}, low = [2], high = [2], interior = [0] : (tensor<1xf32>, tensor<f32>) -> tensor<5xf32>
+// REDUCEPAD-NEXT:    return %[[PAD]] : tensor<5xf32>
+// REDUCEPAD-NEXT:  }
+
+module {
+  func.func @no_post_pad_when_unreduced_dim_unpadded(%arg0: tensor<2x3xf32>, %init: tensor<f32>) -> tensor<2xf32> {
+    %pv = stablehlo.constant dense<1.000000e+00> : tensor<f32>
+    %pad = stablehlo.pad %arg0, %pv, low = [0, 1], high = [0, 1], interior = [0, 0] : (tensor<2x3xf32>, tensor<f32>) -> tensor<2x5xf32>
+    %red = stablehlo.reduce(%pad init: %init) applies stablehlo.add across dimensions = [1] : (tensor<2x5xf32>, tensor<f32>) -> tensor<2xf32>
+    return %red : tensor<2xf32>
+  }
+}
+
+// CHECK-LABEL: func.func @no_post_pad_when_unreduced_dim_unpadded(
+// CHECK-SAME:    %[[ARG0:.+]]: tensor<2x3xf32>, %[[INIT:.+]]: tensor<f32>) -> tensor<2xf32> {
+// CHECK-NOT:     stablehlo.pad
+// CHECK:         %[[RED:.+]] = stablehlo.reduce(%[[ARG0]] init: %[[INIT]]) applies stablehlo.add across dimensions = [1] : (tensor<2x3xf32>, tensor<f32>) -> tensor<2xf32>
+// CHECK:         %[[ADJ:.+]] = stablehlo.add %[[RED]], %{{.+}} : tensor<2xf32>
+// CHECK-NOT:     stablehlo.pad
+// CHECK:         return %[[ADJ]] : tensor<2xf32>
+// CHECK-NEXT:  }
+
+// REDUCEPAD-LABEL: func.func @no_post_pad_when_unreduced_dim_unpadded(
+// REDUCEPAD-SAME:    %[[ARG0:.+]]: tensor<2x3xf32>, %[[INIT:.+]]: tensor<f32>) -> tensor<2xf32> {
+// REDUCEPAD-NOT:     stablehlo.pad
+// REDUCEPAD:         %[[RED:.+]] = stablehlo.reduce(%[[ARG0]] init: %[[INIT]]) applies stablehlo.add across dimensions = [1] : (tensor<2x3xf32>, tensor<f32>) -> tensor<2xf32>
+// REDUCEPAD:         %[[ADJ:.+]] = stablehlo.add %[[RED]], %{{.+}} : tensor<2xf32>
+// REDUCEPAD-NOT:     stablehlo.pad
+// REDUCEPAD:         return %[[ADJ]] : tensor<2xf32>
+// REDUCEPAD-NEXT:  }

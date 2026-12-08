@@ -4870,9 +4870,18 @@ public:
   }
 };
 
+// Whether every user of the index cast `cast` is a division or remainder,
+// which SplitParallelInductions rewrites in terms of the two variables.
+static bool castFeedsOnlyDivRem(Operation *cast) {
+  return llvm::all_of(cast->getResult(0).getUsers(), [](Operation *user) {
+    return isa<arith::FloorDivSIOp, arith::DivUIOp, arith::RemUIOp>(user);
+  });
+}
+
 // Reductions or min-max are not supported yet.
 // When all uses of an IV are of the form (%i % cst) or (%i // cst), replace
-// with two ivs: %i1 = (0) to (ub[i] // cst) %i0 = (0) to (cst)
+// with two ivs: %i1 = (0) to (ub[i] // cst) %i0 = (0) to (cst). Any other use
+// reads the IV recombined from the two.
 struct SplitParallelInductions
     : public OpRewritePattern<affine::AffineParallelOp> {
   using OpRewritePattern<affine::AffineParallelOp>::OpRewritePattern;
@@ -4986,15 +4995,12 @@ struct SplitParallelInductions
           operands = AA.getMapOperands();
           auto map = AA.getMap();
           exprs.append(map.getResults().begin(), map.getResults().end());
-        } else if (auto cstOp = dyn_cast<arith::IndexCastUIOp>(U)) {
-          for (auto UU : cstOp.getResult().getUsers()) {
-            users.emplace_back(UU, cstOp->getResult(0));
-          }
-          continue;
-        } else if (auto cstOp = dyn_cast<arith::IndexCastOp>(U)) {
-          for (auto UU : cstOp.getResult().getUsers()) {
-            users.emplace_back(UU, cstOp->getResult(0));
-          }
+        } else if (isa<arith::IndexCastUIOp, arith::IndexCastOp>(U)) {
+          // A cast read only by divisions and remainders is split with them;
+          // any other cast reads the IV recombined from the two.
+          if (castFeedsOnlyDivRem(U))
+            for (auto UU : U->getResult(0).getUsers())
+              users.emplace_back(UU, U->getResult(0));
           continue;
         } else if (isa<arith::FloorDivSIOp, arith::DivUIOp, arith::RemUIOp>(
                        U)) {
@@ -5343,7 +5349,8 @@ struct SplitParallelInductions
               AI.setIntegerSet(newIntegerSet);
               AI->insertOperands(is.getNumDims(), newIv);
             });
-          } else if (isa<arith::IndexCastUIOp, arith::IndexCastOp>(U)) {
+          } else if (isa<arith::IndexCastUIOp, arith::IndexCastOp>(U) &&
+                     castFeedsOnlyDivRem(U)) {
             OpBuilder::InsertionGuard guard(rewriter);
             rewriter.setInsertionPoint(U);
 
@@ -5400,6 +5407,8 @@ struct SplitParallelInductions
                 iv, replacement.getResult(),
                 [&](OpOperand &op) { return op.getOwner() == U; });
           } else {
+            // Any other use, including a cast feeding other arithmetic, reads
+            // the variable as major * base + minor.
             rewriter.setInsertionPoint(U);
             auto replacement = arith::MulIOp::create(
                 rewriter, U->getLoc(), iv,
@@ -8102,12 +8111,14 @@ struct ExtremumInAffineLoop : public OpRewritePattern<LoopOp> {
 // without results or else of such ops, or a pure op.
 static bool noOpUnless(Operation *op, IntegerSet cond, ValueRange operands) {
   SmallVector<Value> runsOperands;
-  if (auto forOp = dyn_cast<AffineForOp>(op))
-    return setImplies(runsOnceSet(forOp, runsOperands), runsOperands, cond,
-                      operands);
-  if (auto par = dyn_cast<AffineParallelOp>(op))
-    return setImplies(runsOnceSet(par, runsOperands), runsOperands, cond,
-                      operands);
+  if (auto forOp = dyn_cast<AffineForOp>(op)) {
+    IntegerSet runs = runsOnceSet(forOp, runsOperands);
+    return setImplies(runs, runsOperands, cond, operands);
+  }
+  if (auto par = dyn_cast<AffineParallelOp>(op)) {
+    IntegerSet runs = runsOnceSet(par, runsOperands);
+    return setImplies(runs, runsOperands, cond, operands);
+  }
   if (auto ifOp = dyn_cast<AffineIfOp>(op))
     return !ifOp.hasElse() && ifOp.getNumResults() == 0 &&
            llvm::all_of(ifOp.getThenBlock()->without_terminator(),

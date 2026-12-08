@@ -1,0 +1,36 @@
+diff --git a/xla/backends/gpu/core/autotuner/cudnn.cc b/xla/backends/gpu/core/autotuner/cudnn.cc
+index 1a68cd5..e5638e4 100644
+--- a/xla/backends/gpu/core/autotuner/cudnn.cc
++++ b/xla/backends/gpu/core/autotuner/cudnn.cc
+@@ -177,8 +177,12 @@ bool IsSupportedCudnnFusion(const HloInstruction& instr,
+     return false;
+   }
+ 
+-  if (hero->opcode() == HloOpcode::kConvolution) {
+-    return true;
++  if (auto* conv = DynCast<HloConvolutionInstruction>(hero)) {
++    // Only a convolution that ConvKindAssignment gave a kind is a cuDNN
++    // convolution. One without a kind is a convolution that no cuDNN rewrite
++    // matched and that FusionWrapper wrapped for the generic emitter; the
++    // cuDNN fusion compiler cannot build a graph for it.
++    return conv->convolution_kind() != CONVOLUTION_KIND_UNSET;
+   }
+ 
+   if (hero->opcode() == HloOpcode::kRaggedDot) {
+diff --git a/xla/backends/gpu/hlo/transforms/cudnn_fusion_compiler.cc b/xla/backends/gpu/hlo/transforms/cudnn_fusion_compiler.cc
+index 4599d15..9220f28 100644
+--- a/xla/backends/gpu/hlo/transforms/cudnn_fusion_compiler.cc
++++ b/xla/backends/gpu/hlo/transforms/cudnn_fusion_compiler.cc
+@@ -476,8 +476,10 @@ class ConvDimensionAdapter {
+     ConvolutionKind convolution_kind =
+         DynCast<HloConvolutionInstruction>(maybe_conv)->convolution_kind();
+     if (convolution_kind == CONVOLUTION_KIND_UNSET) {
+-      LOG(ERROR) << "Conv kind is not set.";
+-      return std::nullopt;
++      // Not std::nullopt: the fusion does hold a convolution, and the
++      // convolution lowering below reads the adapter unconditionally.
++      return absl::FailedPreconditionError(absl::StrCat(
++          "Convolution kind is not set for: ", maybe_conv->ToString()));
+     }
+ 
+     ConvolutionDimensionNumbers dnums_for_layout =

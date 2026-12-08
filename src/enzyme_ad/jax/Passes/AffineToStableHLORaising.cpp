@@ -4291,6 +4291,77 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
       }
     }
 
+    // OR-reduces any mask axis that neither the destination address nor the
+    // stored value depends on (e.g., a single-lane guard like tid == 0).
+    auto reduceInvariantMaskAxes = [&](Value &mask,
+                                       affine::AffineValueMap &maskMap) {
+      SmallVector<int64_t> reduceDims;
+      for (auto [i, expr] :
+           llvm::enumerate(maskMap.getAffineMap().getResults())) {
+        Value iv = getIVForExpr(maskMap, expr);
+        if (!iv || llvm::is_contained(accessValueMap.getOperands(), iv))
+          continue;
+        bool usedByUpdate =
+            llvm::any_of(updateValueMap.getAffineMap().getResults(),
+                         [&](AffineExpr updExpr) {
+                           return getIVForExpr(updateValueMap, updExpr) == iv;
+                         });
+        if (!usedByUpdate)
+          reduceDims.push_back(static_cast<int64_t>(i));
+      }
+      if (reduceDims.empty())
+        return;
+
+      Location loc =
+          rewriteLocation(op->getLoc(), pc.options.strip_llvm_debuginfo);
+      auto maskTy = cast<RankedTensorType>(mask.getType());
+      auto boolTy = RankedTensorType::get({}, maskTy.getElementType());
+      Value initFalse = stablehlo::ConstantOp::create(
+          builder, loc, boolTy,
+          SplatElementsAttr::get(boolTy, builder.getBoolAttr(false)));
+      auto reduce = stablehlo::ReduceOp::create(
+          builder, loc, ValueRange{mask}, ValueRange{initFalse},
+          builder.getDenseI64ArrayAttr(reduceDims));
+      {
+        Block *body = new Block();
+        reduce.getBody().push_back(body);
+        body->addArgument(boolTy, loc);
+        body->addArgument(boolTy, loc);
+        OpBuilder::InsertionGuard guard(builder);
+        builder.setInsertionPointToStart(body);
+        Value ored = stablehlo::OrOp::create(builder, loc, body->getArgument(0),
+                                             body->getArgument(1));
+        stablehlo::ReturnOp::create(builder, loc, ored);
+      }
+      mask = reduce.getResult(0);
+      SmallVector<AffineExpr> keptExprs;
+      for (auto [i, expr] :
+           llvm::enumerate(maskMap.getAffineMap().getResults()))
+        if (!llvm::is_contained(reduceDims, static_cast<int64_t>(i)))
+          keptExprs.push_back(expr);
+      maskMap = affine::AffineValueMap(
+          AffineMap::get(maskMap.getAffineMap().getNumDims(),
+                         maskMap.getAffineMap().getNumSymbols(), keptExprs,
+                         op->getContext()),
+          maskMap.getOperands());
+      maskMap.composeSimplifyAndCanonicalize();
+      maps[mask] = maskMap;
+    };
+
+    Value storeMask = pc.mask;
+    if (storeMask) {
+      affine::AffineValueMap storeMaskMap = maps.lookup(storeMask);
+      // Expand flattened multi-axis guard masks before inspecting per-dimension
+      // IVs, matching the update-value expansion above.
+      auto expandedMaskMap =
+          expandAffineValueMap(storeMask, storeMaskMap, builder, pc);
+      if (failed(expandedMaskMap))
+        return failure();
+      storeMaskMap = *expandedMaskMap;
+      maps[storeMask] = storeMaskMap;
+      reduceInvariantMaskAxes(storeMask, storeMaskMap);
+    }
+
     // A value varying along an axis the destination does not index is a racy
     // write: every lane along that axis stores to the same location, and the
     // original program does not define which lane wins. Refining to lane 0
@@ -4302,8 +4373,8 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
         if (dim == -1)
           raceDims.push_back((int64_t)updateIdx);
       bool refine = !raceDims.empty();
-      if (refine && pc.mask) {
-        affine::AffineValueMap mm = maps.lookup(pc.mask);
+      if (refine && storeMask) {
+        affine::AffineValueMap mm = maps.lookup(storeMask);
         for (int64_t ri : raceDims) {
           Value riv = getIVForExpr(updateValueMap,
                                    updateValueMap.getAffineMap().getResult(ri));
@@ -4317,10 +4388,10 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
       // a one-hot guard that is the writing lane; equal racing values give
       // the same answer; a genuine race permits any).
       bool maskedPick = false;
-      if (!refine && !raceDims.empty() && pc.mask) {
-        Value mAligned = pc.mask;
+      if (!refine && !raceDims.empty() && storeMask) {
+        Value mAligned = storeMask;
         Value updAligned = update;
-        affine::AffineValueMap mm = maps.lookup(pc.mask);
+        affine::AffineValueMap mm = maps.lookup(storeMask);
         auto aligned = alignMemoryAccess(mAligned, mm, updAligned,
                                          updateValueMap, builder, pc);
         bool alignOk = succeeded(aligned);
@@ -4587,64 +4658,13 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
       }
     }
 
-    if (pc.mask) {
-      Value mask = pc.mask;
+    if (storeMask) {
+      Value mask = storeMask;
       affine::AffineValueMap maskMap = maps.lookup(mask);
 
-      // A mask axis the destination does not index (a single-lane broadcast
-      // store like tid==0) writes one representative value: when the stored
-      // value is invariant along that axis, or-reduce the mask over it and
-      // store under the reduced predicate.
-      {
-        SmallVector<int64_t> reduceDims;
-        bool invariant = true;
-        for (auto [i, E] :
-             llvm::enumerate(maskMap.getAffineMap().getResults())) {
-          Value iv = getIVForExpr(maskMap, E);
-          if (!iv || llvm::is_contained(accessValueMap.getOperands(), iv))
-            continue;
-          for (auto EE : updateValueMap.getAffineMap().getResults())
-            if (getIVForExpr(updateValueMap, EE) == iv)
-              invariant = false;
-          reduceDims.push_back(i);
-        }
-        if (!reduceDims.empty() && invariant) {
-          auto loc =
-              rewriteLocation(op->getLoc(), pc.options.strip_llvm_debuginfo);
-          auto maskTy = cast<RankedTensorType>(mask.getType());
-          auto boolTy = RankedTensorType::get({}, maskTy.getElementType());
-          Value initFalse = stablehlo::ConstantOp::create(
-              builder, loc, boolTy,
-              SplatElementsAttr::get(boolTy, builder.getBoolAttr(false)));
-          auto reduce = stablehlo::ReduceOp::create(
-              builder, loc, ValueRange{mask}, ValueRange{initFalse},
-              builder.getDenseI64ArrayAttr(reduceDims));
-          {
-            Block *body = new Block();
-            reduce.getBody().push_back(body);
-            body->addArgument(boolTy, loc);
-            body->addArgument(boolTy, loc);
-            OpBuilder::InsertionGuard guard(builder);
-            builder.setInsertionPointToStart(body);
-            Value ored = stablehlo::OrOp::create(
-                builder, loc, body->getArgument(0), body->getArgument(1));
-            stablehlo::ReturnOp::create(builder, loc, ored);
-          }
-          mask = reduce.getResult(0);
-          SmallVector<AffineExpr> keptExprs;
-          for (auto [i, E] :
-               llvm::enumerate(maskMap.getAffineMap().getResults()))
-            if (!llvm::is_contained(reduceDims, (int64_t)i))
-              keptExprs.push_back(E);
-          maskMap = affine::AffineValueMap(
-              AffineMap::get(maskMap.getAffineMap().getNumDims(),
-                             maskMap.getAffineMap().getNumSymbols(), keptExprs,
-                             op->getContext()),
-              maskMap.getOperands());
-          maskMap.composeSimplifyAndCanonicalize();
-          maps[mask] = maskMap;
-        }
-      }
+      // Racy-write refinement above may have dropped axes from updateValueMap,
+      // making additional mask axes invariant.
+      reduceInvariantMaskAxes(mask, maskMap);
 
       // here this is a bit annoying but alignMemoryAccess expects non constant
       // dims in its value maps. as such, we remove constant dims from the
@@ -5302,7 +5322,8 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
           arith::ShLIOp, arith::MinimumFOp, arith::MaximumFOp, arith::MaxNumFOp,
           arith::MinNumFOp, arith::MinUIOp, arith::MinSIOp, arith::MaxUIOp,
           arith::MaxSIOp, arith::RemSIOp, arith::RemUIOp, arith::RemFOp,
-          math::CopySignOp, math::Atan2Op, math::PowFOp>(op)) {
+          math::CopySignOp, math::Atan2Op, math::PowFOp, enzymexla::HypotOp>(
+          op)) {
     assert(op->getNumOperands() == 2 && op->getNumResults() == 1);
 
     Value a = mapping.lookupOrNull(op->getOperand(0)),

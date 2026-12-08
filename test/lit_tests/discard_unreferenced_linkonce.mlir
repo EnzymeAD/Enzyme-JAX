@@ -23,11 +23,30 @@ llvm.func linkonce_odr @dead_chain_caller() {
   llvm.return
 }
 
+llvm.func linkonce_odr @dead_self_recursive() {
+  llvm.call @dead_self_recursive() : () -> ()
+  llvm.return
+}
+
+llvm.func linkonce @dead_cycle_a() {
+  llvm.call @dead_cycle_b() : () -> ()
+  llvm.return
+}
+
+llvm.func linkonce_odr @dead_cycle_b() {
+  llvm.call @dead_cycle_a() : () -> ()
+  llvm.return
+}
 llvm.func weak_odr @instantiation() {
   llvm.return
 }
 
+llvm.func linkonce_odr @live_transitive_odr() {
+  llvm.return
+}
+
 llvm.func linkonce_odr @live_odr() comdat(@__llvm_global_comdat::@live_odr) {
+  llvm.call @live_transitive_odr() : () -> ()
   llvm.return
 }
 
@@ -50,7 +69,11 @@ llvm.func @main() {
 // CHECK-NEXT:  llvm.func weak_odr @instantiation() {
 // CHECK-NEXT:    llvm.return
 // CHECK-NEXT:  }
+// CHECK-NEXT:  llvm.func linkonce_odr @live_transitive_odr() {
+// CHECK-NEXT:    llvm.return
+// CHECK-NEXT:  }
 // CHECK-NEXT:  llvm.func linkonce_odr @live_odr() comdat(@__llvm_global_comdat::@live_odr) {
+// CHECK-NEXT:    llvm.call @live_transitive_odr() : () -> ()
 // CHECK-NEXT:    llvm.return
 // CHECK-NEXT:  }
 // CHECK-NEXT:  llvm.func @decl()

@@ -1,7 +1,7 @@
-JAX_COMMIT = "1aaa5b23a98521da367ed391c32705af94be6a7c"
+JAX_COMMIT = "3c4bdb7b8cde3eba03bee1732856543f1076dd76"
 JAX_SHA256 = ""
 
-ENZYME_COMMIT = "7beb1cecc6cf9a93555f39bb42243b1f9a736cd5"
+ENZYME_COMMIT = "c942ff6569864058fca2b4fc3123eafb119a3497"
 ENZYME_SHA256 = ""
 
 ML_TOOLCHAIN_COMMIT = "30ef4a9096f9490e8f198faa5ce5bbddd1b72fdb"
@@ -28,7 +28,7 @@ XLA_PATCHES = [
     # token and by its resolved path, since the dependency file can
     # spell it either way depending on how the distribution was reached.
     sed -i.bak1 "s|cxx_builtin_include_directories = _LOCAL_CLANG.include_directories,|cxx_builtin_include_directories = _LOCAL_CLANG.include_directories + [\\\"%package(@local_config_rocm//rocm)%/rocm_dist/lib/llvm/lib/clang/22/include\\\", \\\"%{hipcc_resource_dir}\\\", \\\"%{hipcc_resource_dir_realpath}\\\"],|" third_party/gpus/crosstool/BUILD.rocm.tpl
-    perl -0777 -pi -e 's|(tpl_paths\\["crosstool:BUILD.rocm"\\],)|$1\\n        {"%{hipcc_resource_dir}": str(repository_ctx.path("rocm/rocm_dist/lib/llvm/lib/clang/22/include")), "%{hipcc_resource_dir_realpath}": str(repository_ctx.path("rocm/rocm_dist/lib/llvm/lib/clang/22/include").realpath)},|' third_party/gpus/rocm_configure.bzl
+    perl -0777 -pi -e 's|(tpl_paths\\["crosstool:BUILD\\.rocm"\\],\\s*\\{)|$1\\n            "%{hipcc_resource_dir}": str(repository_ctx.path("rocm/rocm_dist/lib/llvm/lib/clang/22/include")),\\n            "%{hipcc_resource_dir_realpath}": str(repository_ctx.path("rocm/rocm_dist/lib/llvm/lib/clang/22/include").realpath),|' third_party/gpus/rocm_configure.bzl
     """,
     """
     sed -i.bak0 "s/#include \\"xla\\/mosaic\\/dialect\\/tpu\\/tpu_enums.h.inc/#undef ARG_MAX\\n#include \\"xla\\/mosaic\\/dialect\\/tpu\\/tpu_enums.h.inc/g" xla/mosaic/dialect/tpu/tpu_dialect.h

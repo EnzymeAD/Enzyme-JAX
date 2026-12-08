@@ -27,7 +27,7 @@ module attributes {transform.with_named_sequence} {
       transform.apply_patterns.enzyme_hlo.replace_subtract_neg_with_add
       transform.apply_patterns.enzyme_hlo.binop_const_simplify
       transform.apply_patterns.enzyme_hlo.not_select_simplify
-      transform.apply_patterns.enzyme_hlo.common_compare_expression_rewrite
+      transform.apply_patterns.enzyme_hlo.common_compare_expression_rewrite <parameter = false>
       transform.apply_patterns.enzyme_hlo.compare_select_simplify
       transform.apply_patterns.enzyme_hlo.while_simplify <parameter = true>
       transform.apply_patterns.enzyme_hlo.greedy_while_loop_batch_fission

@@ -1,7 +1,7 @@
-diff --git a/xla/backends/gpu/transforms/conv_kind_assignment.cc b/xla/backends/gpu/transforms/conv_kind_assignment.cc
+diff --git a/xla/backends/gpu/hlo/transforms/conv_kind_assignment.cc b/xla/backends/gpu/hlo/transforms/conv_kind_assignment.cc
 index 213cd49..e4da390 100644
---- a/xla/backends/gpu/transforms/conv_kind_assignment.cc
-+++ b/xla/backends/gpu/transforms/conv_kind_assignment.cc
+--- a/xla/backends/gpu/hlo/transforms/conv_kind_assignment.cc
++++ b/xla/backends/gpu/hlo/transforms/conv_kind_assignment.cc
 @@ -101,87 +101,24 @@ absl::Status CheckTypes(HloInstruction* conv, const se::GpuComputeCapability cc,
    return absl::OkStatus();
  }
@@ -111,10 +111,10 @@ index 213cd49..e4da390 100644
      conv = reversed_wgrad;
    } else if (CanImplementAsGpuForwardConv(conv)) {
      // If all else fails, try a forward convolution.
-diff --git a/xla/backends/gpu/transforms/conv_rewriter.cc b/xla/backends/gpu/transforms/conv_rewriter.cc
+diff --git a/xla/backends/gpu/hlo/transforms/conv_rewriter.cc b/xla/backends/gpu/hlo/transforms/conv_rewriter.cc
 index a3d94c0..19e09a9 100644
---- a/xla/backends/gpu/transforms/conv_rewriter.cc
-+++ b/xla/backends/gpu/transforms/conv_rewriter.cc
+--- a/xla/backends/gpu/hlo/transforms/conv_rewriter.cc
++++ b/xla/backends/gpu/hlo/transforms/conv_rewriter.cc
 @@ -18,6 +18,7 @@ limitations under the License.
  #include <cstdint>
  #include <optional>
@@ -195,10 +195,10 @@ index a3d94c0..19e09a9 100644
  }
  
  }  // namespace gpu
-diff --git a/xla/backends/gpu/transforms/conv_rewriter_test.cc b/xla/backends/gpu/transforms/conv_rewriter_test.cc
+diff --git a/xla/backends/gpu/hlo/transforms/conv_rewriter_test.cc b/xla/backends/gpu/hlo/transforms/conv_rewriter_test.cc
 index ea296b3..8676c43 100644
---- a/xla/backends/gpu/transforms/conv_rewriter_test.cc
-+++ b/xla/backends/gpu/transforms/conv_rewriter_test.cc
+--- a/xla/backends/gpu/hlo/transforms/conv_rewriter_test.cc
++++ b/xla/backends/gpu/hlo/transforms/conv_rewriter_test.cc
 @@ -881,6 +881,70 @@ ENTRY main {
    EXPECT_FALSE(changed);
  }
@@ -494,8 +494,8 @@ diff --git a/xla/service/cpu/cpu_compiler_internals_test.cc b/xla/service/cpu/cp
 index f275355..67b7269 100644
 --- a/xla/service/cpu/cpu_compiler_internals_test.cc
 +++ b/xla/service/cpu/cpu_compiler_internals_test.cc
-@@ -483,6 +483,44 @@ TEST_F(CpuCompilerInternalsTest, CollectiveThunksUseInstructionUniqueIdAsOpId) {
-   EXPECT_EQ(unique_op_ids.size(), 3);
+@@ -833,6 +833,44 @@ TEST_F(CpuCompilerInternalsTest, AotCompileSetsSmallPicAndNoDirectAccess) {
+   EXPECT_THAT(direct_access_external_data, Each(false));
  }
  
 +TEST_F(CpuCompilerInternalsTest,
@@ -539,11 +539,11 @@ index f275355..67b7269 100644
  }  // namespace
  }  // namespace cpu
  }  // namespace xla
-diff --git a/xla/service/gpu/conv_utils.cc b/xla/service/gpu/conv_utils.cc
+diff --git a/xla/backends/gpu/hlo/utils/conv_utils.cc b/xla/backends/gpu/hlo/utils/conv_utils.cc
 index 367f537..3a81d9e 100644
---- a/xla/service/gpu/conv_utils.cc
-+++ b/xla/service/gpu/conv_utils.cc
-@@ -282,6 +282,87 @@ std::optional<ConvolutionMatch> MatchBackwardFilter(HloInstruction* conv) {
+--- a/xla/backends/gpu/hlo/utils/conv_utils.cc
++++ b/xla/backends/gpu/hlo/utils/conv_utils.cc
+@@ -279,6 +279,87 @@ std::optional<ConvolutionMatch> MatchBackwardFilter(HloInstruction* conv) {
    return ConvolutionMatch{*backward_conv_window, backward_conv_dnums, lhs};
  }
  
@@ -631,26 +631,25 @@ index 367f537..3a81d9e 100644
  // Try to match a backward input pattern that contains "conv".
  // Precondition: "conv" is a kConvolution.
  std::optional<ConvolutionMatch> MatchBackwardInput(HloInstruction* conv) {
-diff --git a/xla/service/gpu/conv_utils.h b/xla/service/gpu/conv_utils.h
+diff --git a/xla/backends/gpu/hlo/utils/conv_utils.h b/xla/backends/gpu/hlo/utils/conv_utils.h
 index 50dd43c..b399a99 100644
---- a/xla/service/gpu/conv_utils.h
-+++ b/xla/service/gpu/conv_utils.h
-@@ -16,12 +16,14 @@ limitations under the License.
- #ifndef XLA_SERVICE_GPU_CONV_UTILS_H_
- #define XLA_SERVICE_GPU_CONV_UTILS_H_
+--- a/xla/backends/gpu/hlo/utils/conv_utils.h
++++ b/xla/backends/gpu/hlo/utils/conv_utils.h
+@@ -16,11 +16,13 @@ limitations under the License.
+ #ifndef XLA_BACKENDS_GPU_HLO_UTILS_CONV_UTILS_H_
+ #define XLA_BACKENDS_GPU_HLO_UTILS_CONV_UTILS_H_
  
 +#include <memory>
  #include <optional>
  
  #include "xla/hlo/ir/hlo_instruction.h"
  #include "xla/hlo/ir/hlo_instructions.h"
- #include "xla/service/gpu/backend_configs.pb.h"
  #include "xla/stream_executor/device_description.h"
 +#include "xla/util.h"
  #include "xla/xla_data.pb.h"
  
  namespace xla {
-@@ -33,10 +35,18 @@ struct ConvolutionMatch {
+@@ -30,10 +32,18 @@ struct ConvolutionMatch {
    HloInstruction* instr;
  };
  

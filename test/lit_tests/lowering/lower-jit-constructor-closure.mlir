@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt %s --map-symbol="symbols=shared_runtime=0x1" --pass-pipeline="builtin.module(lower-jit{dump_final_module=true})" 2>&1 | FileCheck %s
+// RUN: enzymexlamlir-opt %s --map-symbol="symbols=shared_runtime=0x1" --lower-jit="dump_final_module=true" 2>&1 | FileCheck %s
 
 // Two jitted calls, each with a constructor that stores the address of the
 // same runtime declaration into the slot its call reads. Each call's module

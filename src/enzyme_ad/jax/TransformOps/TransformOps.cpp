@@ -40,6 +40,19 @@ void ApplyAbsOfExpSimplify::populatePatterns(RewritePatternSet &patterns) {
   addAbsOfExpSimplify(patterns, getParameter(), *getContext(),
                       PatternBenefit(getBenefit().value_or(1)));
 }
+void ApplyDotGeneralSimplify::populatePatterns(RewritePatternSet &patterns) {
+  addDotGeneralSimplify(patterns, getParameter(), *getContext(),
+                        PatternBenefit(getBenefit().value_or(1)));
+}
+void ApplyNotCompare::populatePatterns(RewritePatternSet &patterns) {
+  addNotCompare(patterns, getParameter(), *getContext(),
+                PatternBenefit(getBenefit().value_or(1)));
+}
+void ApplyCommonCompareExpressionRewrite::populatePatterns(
+    RewritePatternSet &patterns) {
+  addCommonCompareExpressionRewrite(patterns, getParameter(), *getContext(),
+                                    PatternBenefit(getBenefit().value_or(1)));
+}
 void ApplyNoNanSelfSubSimplify::populatePatterns(RewritePatternSet &patterns) {
   addNoNanSelfSubSimplify(patterns, getParameter(), *getContext(),
                           PatternBenefit(getBenefit().value_or(1)));

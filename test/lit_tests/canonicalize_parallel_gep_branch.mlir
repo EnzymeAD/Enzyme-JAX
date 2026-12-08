@@ -246,3 +246,125 @@ module {
 // CHECK-NEXT: %3 = llvm.getelementptr inbounds|nuw %2[16] : (!llvm.ptr) -> !llvm.ptr, i8
 // CHECK-NEXT: return %3 : !llvm.ptr
 // CHECK-NEXT: }
+
+// -----
+
+// Multi-hop single-index GEP chains with mixed element types collapse into a
+// single GEP over the largest element type whose byte size divides all steps.
+
+!elem48 = !llvm.struct<(f64, f64, f64, f64, f64, f64)>
+module {
+  func.func private @sel_multihop(%b: !llvm.ptr, %i: i64, %c: i1) -> !llvm.ptr {
+    %g1 = llvm.getelementptr inbounds %b[%i] : (!llvm.ptr, i64) -> !llvm.ptr, !elem48
+    %g2 = llvm.getelementptr inbounds %g1[-48] : (!llvm.ptr) -> !llvm.ptr, i8
+    %r = arith.select %c, %g2, %b : !llvm.ptr
+    return %r : !llvm.ptr
+  }
+  func.func private @if_multihop(%b: !llvm.ptr, %i: i64, %c: i1) -> !llvm.ptr {
+    %r = scf.if %c -> (!llvm.ptr) {
+      %g1 = llvm.getelementptr inbounds %b[%i] : (!llvm.ptr, i64) -> !llvm.ptr, !elem48
+      %g2 = llvm.getelementptr inbounds %g1[-48] : (!llvm.ptr) -> !llvm.ptr, i8
+      scf.yield %g2 : !llvm.ptr
+    } else {
+      scf.yield %b : !llvm.ptr
+    }
+    return %r : !llvm.ptr
+  }
+}
+
+// CHECK-LABEL: func.func private @sel_multihop(
+// CHECK-SAME: %[[B:.+]]: !llvm.ptr, %[[I:.+]]: i64, %[[C:.+]]: i1) -> !llvm.ptr {
+// CHECK-DAG: %[[C0:.+]] = arith.constant 0 : i64
+// CHECK-DAG: %[[CM1:.+]] = arith.constant -1 : i64
+// CHECK: %[[PREV:.+]] = arith.addi %[[I]], %[[CM1]] : i64
+// CHECK-NEXT: %[[IDX:.+]] = arith.select %[[C]], %[[PREV]], %[[C0]] : i64
+// CHECK-NEXT: %[[GEP:.+]] = llvm.getelementptr inbounds %[[B]][%[[IDX]]] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.struct<(f64, f64, f64, f64, f64, f64)>
+// CHECK-NEXT: return %[[GEP]] : !llvm.ptr
+// CHECK-NEXT: }
+
+// CHECK-LABEL: func.func private @if_multihop(
+// CHECK-SAME: %[[B:.+]]: !llvm.ptr, %[[I:.+]]: i64, %[[C:.+]]: i1) -> !llvm.ptr {
+// CHECK-DAG: %[[C0:.+]] = arith.constant 0 : i64
+// CHECK-DAG: %[[CM1:.+]] = arith.constant -1 : i64
+// CHECK: %[[IDX:.+]] = scf.if %[[C]] -> (i64) {
+// CHECK-NEXT: %[[PREV:.+]] = arith.addi %[[I]], %[[CM1]] : i64
+// CHECK-NEXT: scf.yield %[[PREV]] : i64
+// CHECK-NEXT: } else {
+// CHECK-NEXT: scf.yield %[[C0]] : i64
+// CHECK-NEXT: }
+// CHECK-NEXT: %[[GEP:.+]] = llvm.getelementptr inbounds %[[B]][%[[IDX]]] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.struct<(f64, f64, f64, f64, f64, f64)>
+// CHECK-NEXT: return %[[GEP]] : !llvm.ptr
+// CHECK-NEXT: }
+
+// -----
+
+// Multi-hop wrap flag handling: standalone `nusw` must be stripped (not
+// preserved by `nusw & inbounds`), and `nuw` is stripped while `inbounds` is
+// preserved when all hops carry `inbounds`.
+
+module {
+  func.func private @sel_multihop_nusw_dropped(%b: !llvm.ptr, %i: i64, %c: i1) -> !llvm.ptr {
+    %g1 = llvm.getelementptr nusw %b[%i] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+    %g2 = llvm.getelementptr nusw %g1[1] : (!llvm.ptr) -> !llvm.ptr, i8
+    %r = arith.select %c, %g2, %b : !llvm.ptr
+    return %r : !llvm.ptr
+  }
+  func.func private @sel_multihop_inbounds_nuw(%b: !llvm.ptr, %i: i64, %c: i1) -> !llvm.ptr {
+    %g1 = llvm.getelementptr inbounds|nuw %b[%i] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+    %g2 = llvm.getelementptr inbounds|nuw %g1[1] : (!llvm.ptr) -> !llvm.ptr, i8
+    %r = arith.select %c, %g2, %b : !llvm.ptr
+    return %r : !llvm.ptr
+  }
+  // Heterogeneous dynamic index widths (i32 and i64) normalize to pointer
+  // index width (i64) via arith.extsi.
+  func.func private @sel_mixed_dynamic_widths(%b: !llvm.ptr, %i32: i32, %i64: i64, %c: i1) -> !llvm.ptr {
+    %g1 = llvm.getelementptr inbounds %b[%i32] : (!llvm.ptr, i32) -> !llvm.ptr, f64
+    %g2 = llvm.getelementptr inbounds %b[%i64] : (!llvm.ptr, i64) -> !llvm.ptr, f64
+    %r = arith.select %c, %g1, %g2 : !llvm.ptr
+    return %r : !llvm.ptr
+  }
+}
+
+// CHECK-LABEL: func.func private @sel_multihop_nusw_dropped(
+// CHECK-SAME: %[[B:.+]]: !llvm.ptr, %[[I:.+]]: i64, %[[C:.+]]: i1) -> !llvm.ptr {
+// CHECK: %[[IDX:.+]] = arith.select %[[C]], %{{.+}}, %{{.+}} : i64
+// CHECK-NEXT: %[[GEP:.+]] = llvm.getelementptr %[[B]][%[[IDX]]] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+// CHECK-NEXT: return %[[GEP]] : !llvm.ptr
+// CHECK-NEXT: }
+
+// CHECK-LABEL: func.func private @sel_multihop_inbounds_nuw(
+// CHECK-SAME: %[[B:.+]]: !llvm.ptr, %[[I:.+]]: i64, %[[C:.+]]: i1) -> !llvm.ptr {
+// CHECK: %[[IDX:.+]] = arith.select %[[C]], %{{.+}}, %{{.+}} : i64
+// CHECK-NEXT: %[[GEP:.+]] = llvm.getelementptr inbounds %[[B]][%[[IDX]]] : (!llvm.ptr, i64) -> !llvm.ptr, i8
+// CHECK-NEXT: return %[[GEP]] : !llvm.ptr
+// CHECK-NEXT: }
+
+// CHECK-LABEL: func.func private @sel_mixed_dynamic_widths(
+// CHECK-SAME: %[[B:.+]]: !llvm.ptr, %[[I32:.+]]: i32, %[[I64:.+]]: i64, %[[C:.+]]: i1) -> !llvm.ptr {
+// CHECK: %[[EXT:.+]] = arith.extsi %[[I32]] : i32 to i64
+// CHECK-NEXT: %[[IDX:.+]] = arith.select %[[C]], %[[EXT]], %[[I64]] : i64
+// CHECK-NEXT: %[[GEP:.+]] = llvm.getelementptr inbounds %[[B]][%[[IDX]]] : (!llvm.ptr, i64) -> !llvm.ptr, f64
+// CHECK-NEXT: return %[[GEP]] : !llvm.ptr
+// CHECK-NEXT: }
+
+// -----
+
+// Heterogeneous dynamic index widths on a 32-bit pointer address space
+// normalize via both arith.trunci (i64 -> i32) and arith.extsi (i16 -> i32).
+module attributes {dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<!llvm.ptr<1>, dense<[32, 32, 32, 32]> : vector<4xi64>>>} {
+  func.func private @sel_mixed_widths_ptr32(%b: !llvm.ptr<1>, %i64: i64, %i16: i16, %c: i1) -> !llvm.ptr<1> {
+    %g1 = llvm.getelementptr inbounds %b[%i64] : (!llvm.ptr<1>, i64) -> !llvm.ptr<1>, f64
+    %g2 = llvm.getelementptr inbounds %b[%i16] : (!llvm.ptr<1>, i16) -> !llvm.ptr<1>, f64
+    %r = arith.select %c, %g1, %g2 : !llvm.ptr<1>
+    return %r : !llvm.ptr<1>
+  }
+}
+
+// CHECK-LABEL: func.func private @sel_mixed_widths_ptr32(
+// CHECK-SAME: %[[B:.+]]: !llvm.ptr<1>, %[[I64:.+]]: i64, %[[I16:.+]]: i16, %[[C:.+]]: i1) -> !llvm.ptr<1> {
+// CHECK-DAG: %[[TRUNC:.+]] = arith.trunci %[[I64]] : i64 to i32
+// CHECK-DAG: %[[EXT:.+]] = arith.extsi %[[I16]] : i16 to i32
+// CHECK: %[[IDX:.+]] = arith.select %[[C]], %[[TRUNC]], %[[EXT]] : i32
+// CHECK-NEXT: %[[GEP:.+]] = llvm.getelementptr inbounds %[[B]][%[[IDX]]] : (!llvm.ptr<1>, i32) -> !llvm.ptr<1>, f64
+// CHECK-NEXT: return %[[GEP]] : !llvm.ptr<1>
+// CHECK-NEXT: }

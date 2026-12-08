@@ -134,7 +134,8 @@ REAL_CLANGXX_BIN="$(dirname "${REAL_CLANG_BIN}")/clang++"
 [[ -x "${REAL_CLANGXX_BIN}" ]] || REAL_CLANGXX_BIN="${REAL_CLANG_BIN}"
 REAL_RESOURCE_DIR="$("${REAL_CLANG_BIN}" -print-resource-dir)"
 CLANG_RESOURCE_VERSION="$(basename "${REAL_RESOURCE_DIR}")"
-OVERLAY_RESOURCE_DIR="${BUILD_ROOT}/.rocm/llvm/lib/clang/${CLANG_RESOURCE_VERSION}"
+# Canonical: hipcc_configure requires it below the overlay's realpath.
+OVERLAY_RESOURCE_DIR="$(readlink -f "${BUILD_ROOT}/.rocm")/llvm/lib/clang/${CLANG_RESOURCE_VERSION}"
 mkdir -p "${BUILD_ROOT}/.rocm/llvm/bin" "$(dirname "${OVERLAY_RESOURCE_DIR}")"
 rm -rf "${OVERLAY_RESOURCE_DIR}"
 cp -a "${REAL_RESOURCE_DIR}" "${OVERLAY_RESOURCE_DIR}"
@@ -145,7 +146,10 @@ for v in "${CLANG_RESOURCE_VERSION}" 22; do
   ln -sfn "${OVERLAY_RESOURCE_DIR}" "${BUILD_ROOT}/.rocm/lib/llvm/lib/clang/${v}"
 done
 # One wrapper per driver, also linked into bin/ (HIP calls bin/clang++ directly,
-# bypassing PATH). The wrapper forces -resource-dir and maps gold -> lld.
+# bypassing PATH) and into lib/llvm/bin/ (rules_ml_toolchain's hipcc_configure
+# asks that clang for its version and resource dir). The wrapper forces
+# -resource-dir and maps gold -> lld. See md: "clang wrapper + HIP_CLANG_PATH".
+mkdir -p "${BUILD_ROOT}/.rocm/lib/llvm/bin"
 for drv in clang clang++; do
   if [[ "${drv}" == "clang" ]]; then real="${REAL_CLANG_BIN}"; else real="${REAL_CLANGXX_BIN}"; fi
   cat > "${BUILD_ROOT}/.rocm/llvm/bin/${drv}" << WRAPPER
@@ -166,6 +170,7 @@ exec "${real}" -resource-dir "${OVERLAY_RESOURCE_DIR}" "\${args[@]}"
 WRAPPER
   chmod +x "${BUILD_ROOT}/.rocm/llvm/bin/${drv}"
   ln -sfn "${BUILD_ROOT}/.rocm/llvm/bin/${drv}" "${BUILD_ROOT}/.rocm/bin/${drv}"
+  ln -sfn "${BUILD_ROOT}/.rocm/llvm/bin/${drv}" "${BUILD_ROOT}/.rocm/lib/llvm/bin/${drv}"
 done
 CLANG_BIN="${BUILD_ROOT}/.rocm/llvm/bin/clang"
 CLANGXX_BIN="${BUILD_ROOT}/.rocm/llvm/bin/clang++"
@@ -177,7 +182,7 @@ echo "=== ROCm overlay check ==="
 for f in rocm-core/rocm_version.h hip/hip_version.h miopen/version.h          rocblas/internal/rocblas-version.h rocrand/rocrand_version.h          rocfft/rocfft-version.h hipfft/hipfft-version.h          roctracer/roctracer.h hipsparse/hipsparse-version.h          hipsolver/internal/hipsolver-version.h rocsolver/rocsolver-version.h          rocm_smi/rocm_smi.h; do
   [[ -e "${BUILD_ROOT}/.rocm/include/${f}" ]] && echo "  ok   ${f}" || echo "  MISS ${f}"
 done
-for b in amdgcn/bitcode/ocml.bc lib/llvm/amdgcn/bitcode/ocml.bc          lib/llvm/lib/clang/22/include/stddef.h; do
+for b in amdgcn/bitcode/ocml.bc lib/llvm/amdgcn/bitcode/ocml.bc          lib/llvm/lib/clang/22/include/stddef.h lib/llvm/bin/clang; do
   [[ -e "${BUILD_ROOT}/.rocm/${b}" ]] && echo "  ok   ${b}" || echo "  MISS ${b}"
 done
 for d in llvm mlir clang fmt; do

@@ -174,7 +174,7 @@ module {
 // CHECK-NEXT:    %18 = stablehlo.broadcast_in_dim %arg6, dims = [] : (tensor<f32>) -> tensor<3x2xf32>
 // CHECK-NEXT:    %19 = stablehlo.multiply %18, %12 : tensor<3x2xf32>
 // CHECK-NEXT:    %20 = stablehlo.add %19, %19 : tensor<3x2xf32>
-// CHECK-NEXT:    %21 = stablehlo.compare GE, %11#3, %cst_8 : (tensor<3x2xf32>, tensor<3x2xf32>) -> tensor<3x2xi1>
+// CHECK-NEXT:    %21 = stablehlo.compare GE, %11#3, %cst_8 {enzymexla.no_nan = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<3x2xf32>, tensor<3x2xf32>) -> tensor<3x2xi1>
 // CHECK-NEXT:    %22 = stablehlo.negate %20 : tensor<3x2xf32>
 // CHECK-NEXT:    %23 = stablehlo.select %21, %20, %22 : tensor<3x2xi1>, tensor<3x2xf32>
 // CHECK-NEXT:    %24:7 = stablehlo.while(%iterArg = %c_4, %iterArg_9 = %17, %iterArg_10 = %16, %iterArg_11 = %arg10, %iterArg_12 = %arg11, %iterArg_13 = %23, %iterArg_14 = %c) : tensor<i64>, tensor<3x3xf32>, tensor<3x3xf32>, tensor<3xf32>, tensor<3xf32>, tensor<3x2xf32>, tensor<i64>

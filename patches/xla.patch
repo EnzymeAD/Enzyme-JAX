@@ -2,8 +2,8 @@ diff --git a/third_party/gpus/rocm/BUILD.tpl b/third_party/gpus/rocm/BUILD.tpl
 index 8f48454..baae9b9 100644
 --- a/third_party/gpus/rocm/BUILD.tpl
 +++ b/third_party/gpus/rocm/BUILD.tpl
-@@ -608,6 +608,36 @@ cc_library(
-     deps = [":system_libs"],
+@@ -722,6 +722,36 @@ cc_library(
+     ],
  )
  
 +sh_binary(
@@ -117,3 +117,4 @@ index d295892..cef1728 100644
 -    },
 +    actual = "@local_config_rocm//rocm:ocml"
  )
+
