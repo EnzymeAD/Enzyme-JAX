@@ -127,7 +127,7 @@ def MpiWaitOp : Comm_Op<"mpi.wait", [
   }];
   let arguments = (ins MpiRequested : $requested);
   let results = (outs AnyTensor : $buffer);
-  let assemblyFormat = "$requested attr-dict `:` type($requested)";
+  let assemblyFormat = "$requested attr-dict `:` qualified(type($requested))";
 }
 
 def MpiWaitallOp : Comm_Op<"mpi.waitall", []> {
