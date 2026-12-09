@@ -1191,6 +1191,28 @@ struct ParallelizeBlockOps : public OpRewritePattern<scf::ParallelOp> {
       SmallVector<Value> todo(pop->getOperands().begin(),
                               pop->getOperands().end());
       llvm::append_range(todo, outerBlock->getTerminator()->getOperands());
+      // The same goes for the values read by the next sibling parallel or
+      // after it, which this application does not rewrite either. Only pure
+      // values can stay; others would have to be passed on through memory.
+      Operation *terminator = outerBlock->getTerminator();
+      auto usedPastWalkEnd = [&](Operation &op) {
+        return llvm::any_of(op.getUsers(), [&](Operation *user) {
+          Operation *anc = ancestorOpInBlock(user, outerBlock);
+          return anc != terminator &&
+                 (anc == &*walkEnd || walkEnd->isBeforeInBlock(anc));
+        });
+      };
+      for (auto it = walkBegin; it != walkEnd; ++it) {
+        Operation &op = *it;
+        if (&op == pop.getOperation() ||
+            isa<memref::AllocaOp, LLVM::AllocaOp>(&op) || !usedPastWalkEnd(op))
+          continue;
+        if (pop->isBeforeInBlock(&op) || op.getNumRegions() != 0 ||
+            !isMemoryEffectFree(&op))
+          return rewriter.notifyMatchFailure(
+              pop, "a value used past the next sibling parallel cannot stay");
+        llvm::append_range(todo, op.getResults());
+      }
       while (!todo.empty()) {
         Value cur = todo.pop_back_val();
         Operation *def = cur.getDefiningOp();
