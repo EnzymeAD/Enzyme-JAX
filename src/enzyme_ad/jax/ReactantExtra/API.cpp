@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1382,9 +1383,9 @@ static size_t BufferHostSizeInBytes(PjRtBuffer *buffer) {
   return xla::ShapeUtil::ByteSizeOfElements(shape);
 }
 
-REACTANT_ABI void CopyToBuffer(PjRtClient *client, PjRtBuffer *buffer,
-                               void *data, size_t offset, size_t size,
-                               PjRtBuffer **bufferP) {
+static void CopyToBufferImpl(PjRtClient *client, PjRtBuffer *buffer, void *data,
+                             size_t offset, size_t size, PjRtBuffer **bufferP,
+                             bool freeOldBeforeUpload) {
   if (buffer->IsOnCpu()) {
     auto unsafe =
         (char *)MyValueOrThrow(buffer->client()->UnsafeBufferPointer(buffer));
@@ -1406,26 +1407,40 @@ REACTANT_ABI void CopyToBuffer(PjRtClient *client, PjRtBuffer *buffer,
           "CopyToBuffer: on TPU the device buffer is replaced, so a non-null "
           "`bufferP` out-parameter is required");
     }
-    auto dims = buffer->on_device_shape().dimensions();
+    absl::Span<const int64_t> span = buffer->on_device_shape().dimensions();
+    std::vector<int64_t> dims(span.begin(), span.end());
+    xla::PrimitiveType elementType = buffer->element_type();
+    PjRtDevice *device = buffer->device();
     size_t total = BufferHostSizeInBytes(buffer);
     if (offset + size > total) {
       ReactantThrowError("CopyToBuffer: offset + size exceeds buffer size");
     }
     PjRtBuffer *buf2;
     if (offset == 0 && size == total) {
-      buf2 = ArrayFromHostBuffer(client, data, buffer->element_type(),
-                                 dims.size(), dims.data(), buffer->device());
+      if (freeOldBeforeUpload) {
+        *bufferP = nullptr;
+        PjRtBufferFree((PjRtBuffer *)buffer);
+      }
+      buf2 = ArrayFromHostBuffer(client, data, elementType, dims.size(),
+                                 dims.data(), device);
+      if (!freeOldBeforeUpload)
+        PjRtBufferFree((PjRtBuffer *)buffer);
     } else {
       // Partial copy: fetch the current contents (row-major), patch the
       // requested range on the host and upload the whole thing again.
       std::vector<char> host(total);
       BufferToHost(buffer, host.data());
       memcpy(host.data() + offset, data, size);
-      buf2 = ArrayFromHostBuffer(client, host.data(), buffer->element_type(),
-                                 dims.size(), dims.data(), buffer->device());
+      if (freeOldBeforeUpload) {
+        *bufferP = nullptr;
+        PjRtBufferFree((PjRtBuffer *)buffer);
+      }
+      buf2 = ArrayFromHostBuffer(client, host.data(), elementType, dims.size(),
+                                 dims.data(), device);
+      if (!freeOldBeforeUpload)
+        PjRtBufferFree((PjRtBuffer *)buffer);
     }
     *bufferP = buf2;
-    PjRtBufferFree((PjRtBuffer *)buffer);
     return;
   }
 
@@ -1465,6 +1480,13 @@ REACTANT_ABI void CopyToBuffer(PjRtClient *client, PjRtBuffer *buffer,
   absl::
   auto atm = MyValueOrThrow(client->CreateBuffersForAsyncHostToDevice({buffer->on_device_shape()}, buffer->memory_space()));
 #endif
+}
+
+REACTANT_ABI void CopyToBuffer(PjRtClient *client, PjRtBuffer *buffer,
+                               void *data, size_t offset, size_t size,
+                               PjRtBuffer **bufferP) {
+  CopyToBufferImpl(client, buffer, data, offset, size, bufferP,
+                   /*freeOldBeforeUpload=*/false);
 }
 
 REACTANT_ABI void BufferToHost(PjRtBuffer *buffer, void *data) {
@@ -3961,6 +3983,11 @@ struct LinkableRuntime {
   struct AllocationInfo {
     xla::PjRtBuffer *buffer;
     size_t size;
+    // Host-side staging buffer used only while `buffer == nullptr` (deferred 1D
+    // S8 allocation awaiting the first kernel launch to determine the element
+    // type). Populated by host-to-device copies and uploaded + cleared once
+    // materialized.
+    std::vector<uint8_t> host_staging;
   };
   std::map<void *, AllocationInfo, std::greater<void *>> allocations;
 
@@ -4042,7 +4069,8 @@ struct LinkableRuntime {
     for (auto &allocationEntry : allocations) {
       reactantReleaseAddressRange(allocationEntry.first,
                                   allocationEntry.second.size);
-      PjRtBufferFree(allocationEntry.second.buffer);
+      if (allocationEntry.second.buffer)
+        PjRtBufferFree(allocationEntry.second.buffer);
     }
     if (client && shouldFreeClient) {
       delete client;
@@ -4050,8 +4078,10 @@ struct LinkableRuntime {
   }
 };
 
-static std::tuple<PjRtBuffer *, /*offset*/ size_t, PjRtBuffer **>
-bufferAndOffset(LinkableRuntime *__restrict__ lrt, void *ptr) {
+/// Resolves `ptr` to its owning allocation and byte offset, aborting if `ptr`
+/// is not inside any live allocation.
+static std::pair<LinkableRuntime::AllocationInfo *, size_t>
+lookupAllocation(LinkableRuntime *__restrict__ lrt, void *ptr) {
   auto found = lrt->allocations.lower_bound(ptr);
   if (found == lrt->allocations.end() ||
       (size_t)ptr >= (size_t)found->first + found->second.size) {
@@ -4059,9 +4089,7 @@ bufferAndOffset(LinkableRuntime *__restrict__ lrt, void *ptr) {
                  << " does not belong to any reactant allocation\n";
     exit(1);
   }
-  return std::tuple<PjRtBuffer *, /*offset*/ size_t, PjRtBuffer **>(
-      found->second.buffer, (size_t)ptr - (size_t)found->first,
-      &found->second.buffer);
+  return {&found->second, (size_t)ptr - (size_t)found->first};
 }
 
 REACTANT_ABI void reactantXLAThrow(const char *str) {
@@ -4142,14 +4170,54 @@ REACTANT_ABI void reactantXLAMemcpy(LinkableRuntime **__restrict__ lrtP,
     break;
   case 1: // cudaMemcpyHostToDevice
   {
-    auto &&[dstB, dstO, start] = bufferAndOffset(lrt, dst);
-    CopyToBuffer(lrt->client, dstB, src, dstO, size, start);
+    auto [dstAlloc, dstOffset] = lookupAllocation(lrt, dst);
+    if (!dstAlloc->buffer) {
+      // Buffer creation was deferred (controlled by REACTANT_DEFER_BYTE_ALLOC)
+      // until the first kernel launch reveals the element type. Stage bytes on
+      // the host rather than in an S8 device buffer because PJRT buffers lock
+      // in an element type at creation time and cannot be reinterpreted or
+      // slice-written in place on TPU (where layouts are tiled per element
+      // type); allocating an S8 device buffer upfront would either reintroduce
+      // bitcast_convert ops or require a D2H/H2D round-trip at first launch.
+      if (size > dstAlloc->size - dstOffset) {
+        if (ReactantThrowError)
+          ReactantThrowError(
+              "reactantXLAMemcpy: offset + size exceeds allocation size");
+        else
+          llvm::errs()
+              << "reactantXLAMemcpy: offset + size exceeds allocation size\n";
+        return;
+      }
+      if (dstAlloc->host_staging.size() < dstAlloc->size)
+        dstAlloc->host_staging.resize(dstAlloc->size, 0);
+      memcpy(dstAlloc->host_staging.data() + dstOffset, src, size);
+      break;
+    }
+    CopyToBufferImpl(lrt->client, dstAlloc->buffer, src, dstOffset, size,
+                     &dstAlloc->buffer, /*freeOldBeforeUpload=*/true);
     break;
   }
   case 2: // cudaMemcpyDeviceToHost
   {
-    auto &&[srcB, srcO, start] = bufferAndOffset(lrt, src);
-    CopyFromBuffer(lrt->client, srcB, dst, srcO, size, start);
+    auto [srcAlloc, srcOffset] = lookupAllocation(lrt, src);
+    if (!srcAlloc->buffer) {
+      if (size > srcAlloc->size - srcOffset) {
+        if (ReactantThrowError)
+          ReactantThrowError(
+              "reactantXLAMemcpy: offset + size exceeds allocation size");
+        else
+          llvm::errs()
+              << "reactantXLAMemcpy: offset + size exceeds allocation size\n";
+        return;
+      }
+      if (!srcAlloc->host_staging.empty())
+        memcpy(dst, srcAlloc->host_staging.data() + srcOffset, size);
+      else
+        memset(dst, 0, size);
+      break;
+    }
+    CopyFromBuffer(lrt->client, srcAlloc->buffer, dst, srcOffset, size,
+                   &srcAlloc->buffer);
     break;
   }
   case 3: // cudaMemcpyDeviceToDevice
@@ -4161,6 +4229,53 @@ REACTANT_ABI void reactantXLAMemcpy(LinkableRuntime **__restrict__ lrtP,
     // one per size, cached under a stable module string.
     if (!size)
       break;
+    auto [srcAlloc, srcOffset] = lookupAllocation(lrt, src);
+    auto [dstAlloc, dstOffset] = lookupAllocation(lrt, dst);
+    if (!srcAlloc->buffer || !dstAlloc->buffer) {
+      // Stage unmaterialized D2D copies on the host rather than calling
+      // copyModule: copyModule takes i8 tensors, so passing an unmaterialized
+      // buffer through reactantXLAExec would lock it to S8 before its first
+      // typed kernel launch (and PJRT buffers cannot change element type or be
+      // slice-written in place).
+      if (size > srcAlloc->size - srcOffset ||
+          size > dstAlloc->size - dstOffset) {
+        if (ReactantThrowError)
+          ReactantThrowError(
+              "reactantXLAMemcpy: offset + size exceeds allocation size");
+        else
+          llvm::errs()
+              << "reactantXLAMemcpy: offset + size exceeds allocation size\n";
+        return;
+      }
+      if (!srcAlloc->buffer && !dstAlloc->buffer) {
+        if (dstAlloc->host_staging.size() < dstAlloc->size)
+          dstAlloc->host_staging.resize(dstAlloc->size, 0);
+        if (!srcAlloc->host_staging.empty())
+          memmove(dstAlloc->host_staging.data() + dstOffset,
+                  srcAlloc->host_staging.data() + srcOffset, size);
+        else
+          memset(dstAlloc->host_staging.data() + dstOffset, 0, size);
+      } else if (srcAlloc->buffer) {
+        if (dstAlloc->host_staging.size() < dstAlloc->size)
+          dstAlloc->host_staging.resize(dstAlloc->size, 0);
+        CopyFromBuffer(lrt->client, srcAlloc->buffer,
+                       dstAlloc->host_staging.data() + dstOffset, srcOffset,
+                       size, &srcAlloc->buffer);
+      } else {
+        if (!srcAlloc->host_staging.empty()) {
+          CopyToBufferImpl(lrt->client, dstAlloc->buffer,
+                           srcAlloc->host_staging.data() + srcOffset, dstOffset,
+                           size, &dstAlloc->buffer,
+                           /*freeOldBeforeUpload=*/true);
+        } else {
+          std::vector<uint8_t> zeros(size, 0);
+          CopyToBufferImpl(lrt->client, dstAlloc->buffer, zeros.data(),
+                           dstOffset, size, &dstAlloc->buffer,
+                           /*freeOldBeforeUpload=*/true);
+        }
+      }
+      break;
+    }
     void *copyArgs[2] = {dst, src};
     reactantXLAExec(lrtP, copyModule(size), 2, copyArgs, 0, nullptr);
     break;
@@ -4171,31 +4286,51 @@ REACTANT_ABI void reactantXLAMemcpy(LinkableRuntime **__restrict__ lrtP,
   }
 }
 
+/// Returns whether 1D S8 allocations should defer device buffer creation until
+/// the first kernel launch reveals the element type. Controlled by
+/// `REACTANT_DEFER_BYTE_ALLOC` ("0" disables, "1" enables; defaults to enabled
+/// on TPU).
+static bool shouldDeferByteAllocation(xla::PjRtClient *client) {
+  if (const char *env = getenv("REACTANT_DEFER_BYTE_ALLOC");
+      env && env[0] != '\0')
+    return std::string_view(env) != "0" && std::string_view(env) != "false";
+  return client->platform_id() == xla::TpuId();
+}
+
 REACTANT_ABI void *reactantXLAMalloc(LinkableRuntime **__restrict__ lrtP,
                                      uint64_t ptype, uint64_t shapeLen,
                                      uint64_t *__restrict__ shape) {
   auto lrt = *lrtP;
-  PjRtDevice *device = ClientGetDevice(lrt->client, lrt->device);
-
-  auto xbuffer0 = UninitPJRTBuffer(lrt->client, device, ptype, shapeLen, shape);
+  xla::PjRtBuffer *xbuffer0 = nullptr;
   size_t nbytes = 1;
-  {
+  if (shouldDeferByteAllocation(lrt->client) &&
+      ptype == xla::PrimitiveType::S8 && shapeLen == 1) {
+    nbytes = shape[0] ? shape[0] : 1;
+  } else {
+    PjRtDevice *device = ClientGetDevice(lrt->client, lrt->device);
+    xbuffer0 = (xla::PjRtBuffer *)UninitPJRTBuffer(lrt->client, device, ptype,
+                                                   shapeLen, shape);
     auto sz = xbuffer0->GetOnDeviceSizeInBytes();
     if (sz.ok() && *sz)
       nbytes = *sz;
   }
   void *base = reactantReserveAddressRange(nbytes);
   if (!base) {
-    llvm::errs() << "failed to reserve handle range of " << nbytes
-                 << " bytes\n";
-    exit(1);
+    if (xbuffer0)
+      PjRtBufferFree(xbuffer0);
+    std::string msg = "failed to reserve handle range of " +
+                      std::to_string(nbytes) + " bytes";
+    if (ReactantThrowError)
+      ReactantThrowError(msg.c_str());
+    else
+      llvm::errs() << msg << "\n";
+    return nullptr;
   }
-  auto pair = lrt->allocations.try_emplace(
-      base,
-      LinkableRuntime::AllocationInfo{(xla::PjRtBuffer *)xbuffer0, nbytes});
-  (void)pair;
-  // Assert that it was actually inserted
-  assert(pair.second);
+  auto [it, inserted] = lrt->allocations.try_emplace(
+      base, LinkableRuntime::AllocationInfo{xbuffer0, nbytes, {}});
+  (void)it;
+  assert(inserted &&
+         "reactantReserveAddressRange returned an already-mapped handle");
   return base;
 }
 
@@ -4213,7 +4348,9 @@ REACTANT_ABI void reactantXLAFree(LinkableRuntime **__restrict__ lrtP,
   PjRtBuffer *buffer = found->second.buffer;
   reactantReleaseAddressRange(buffer0, found->second.size);
   lrt->allocations.erase(found);
-  PjRtBufferFree(buffer);
+  if (buffer) {
+    PjRtBufferFree(buffer);
+  }
 }
 
 REACTANT_ABI void reactantXLAExec(LinkableRuntime **__restrict__ lrtP,
@@ -4225,13 +4362,126 @@ REACTANT_ABI void reactantXLAExec(LinkableRuntime **__restrict__ lrtP,
   std::vector<PjRtBuffer *> baseArrays(argcnt);
   std::vector<PjRtBuffer **> basePtrs(argcnt);
 
-  std::vector<std::vector<int64_t>> sizeKey;
-  sizeKey.reserve(argcnt + (constcnt ? 1 : 0));
   // An argument may point into the middle of an allocation (a block
   // operator's sub-vector view). The executable then takes the whole base
   // buffer and addresses the view as a slice of it; the offsets select the
   // executable, so they are part of the cache key.
+  bool anyUnmaterialized = false;
+  std::vector<LinkableRuntime::AllocationInfo *> argAllocs(argcnt, nullptr);
   std::vector<int64_t> viewOffset(argcnt, 0);
+  for (int64_t i = 0; i < argcnt; i++) {
+    if (!args[i])
+      continue;
+    auto [alloc, offset] = lookupAllocation(lrt, args[i]);
+    argAllocs[i] = alloc;
+    viewOffset[i] = offset;
+    if (!alloc->buffer)
+      anyUnmaterialized = true;
+  }
+
+  // Lazily parsed MLIR module reused on executable cache miss so `modstr` is
+  // not parsed twice when materializing deferred allocations.
+  std::optional<MLIRContext> parsedContext;
+  mlir::OwningOpRef<mlir::ModuleOp> parsedModule;
+  auto parseModule = [&](bool verifyAfterParse) -> bool {
+    parsedContext.emplace(lrt->registry);
+    RegisterDialects(wrap(&*parsedContext));
+    parsedModule = mlir::OwningOpRef<mlir::ModuleOp>(mlir::ModuleOp::create(
+        mlir::OpBuilder(&*parsedContext).getUnknownLoc()));
+    ParserConfig parserConfig(&*parsedContext, verifyAfterParse);
+    if (failed(
+            parseSourceString(modstr, parsedModule->getBody(), parserConfig))) {
+      const char *msg = "reactantXLAExec: failed to parse MLIR module";
+      if (ReactantThrowError)
+        ReactantThrowError(msg);
+      else
+        llvm::errs() << msg << "\n";
+      return false;
+    }
+    return true;
+  };
+
+  // Materialize any deferred byte allocations using the element type of
+  // the kernel's tensor arguments when all non-byte references agree on one
+  // element type.
+  if (anyUnmaterialized) {
+    if (!parseModule(/*verifyAfterParse=*/true))
+      return;
+    auto funcOp = cast<func::FuncOp>(&parsedModule->getBody()->back());
+    PjRtDevice *device = ClientGetDevice(lrt->client, lrt->device);
+    for (int64_t i = 0; i < argcnt; i++) {
+      LinkableRuntime::AllocationInfo *alloc = argAllocs[i];
+      if (!alloc || alloc->buffer)
+        continue;
+      xla::PrimitiveType chosenType = xla::PRIMITIVE_TYPE_INVALID;
+      int64_t chosenBytes = 1;
+      bool uniform = true;
+      for (int64_t j = i; j < argcnt; j++) {
+        if (argAllocs[j] != alloc)
+          continue;
+        if (j >= static_cast<int64_t>(funcOp.getNumArguments())) {
+          uniform = false;
+          break;
+        }
+        auto tensorType =
+            dyn_cast<mlir::RankedTensorType>(funcOp.getArgument(j).getType());
+        if (!tensorType || !tensorType.getElementType().isIntOrFloat()) {
+          uniform = false;
+          break;
+        }
+        xla::PrimitiveType elemType =
+            xla::ConvertMlirTypeToPrimitiveType(tensorType.getElementType());
+        int64_t elemBits = tensorType.getElementTypeBitWidth();
+        int64_t elemBytes = elemBits / 8;
+        if (elemType == xla::PRIMITIVE_TYPE_INVALID || elemBits % 8 != 0 ||
+            elemBytes <= 0 || alloc->size % elemBytes != 0 ||
+            viewOffset[j] % elemBytes != 0) {
+          uniform = false;
+          break;
+        }
+        if (elemType == xla::PrimitiveType::S8)
+          continue;
+        if (chosenType == xla::PRIMITIVE_TYPE_INVALID) {
+          chosenType = elemType;
+          chosenBytes = elemBytes;
+        } else if (chosenType != elemType) {
+          uniform = false;
+          break;
+        }
+      }
+      if (!uniform || chosenType == xla::PRIMITIVE_TYPE_INVALID) {
+        chosenType = xla::PrimitiveType::S8;
+        chosenBytes = 1;
+      } else {
+        // Every aliased view offset must be aligned to chosenBytes, including
+        // views typed as S8.
+        for (int64_t j = i; j < argcnt; j++) {
+          if (argAllocs[j] == alloc && viewOffset[j] % chosenBytes != 0) {
+            chosenType = xla::PrimitiveType::S8;
+            chosenBytes = 1;
+            break;
+          }
+        }
+      }
+      assert(alloc->size > 0 && "allocation size must be positive");
+      int64_t numElems = static_cast<int64_t>(alloc->size) / chosenBytes;
+      if (!alloc->host_staging.empty()) {
+        int64_t hostShape[1] = {numElems};
+        alloc->buffer = ArrayFromHostBuffer(
+            lrt->client, alloc->host_staging.data(),
+            static_cast<uint64_t>(chosenType), 1, hostShape, device);
+        std::vector<uint8_t>().swap(alloc->host_staging);
+      } else {
+        uint64_t deviceShape[1] = {static_cast<uint64_t>(numElems)};
+        alloc->buffer =
+            UninitPJRTBuffer(lrt->client, device,
+                             static_cast<uint64_t>(chosenType), 1, deviceShape);
+      }
+    }
+  }
+
+  std::vector<std::vector<int64_t>> sizeKey;
+  sizeKey.reserve(argcnt + (constcnt ? 1 : 0));
   // Per argument: -1 for a parameter of the executable; j >= 0 when it
   // resolves to the buffer of argument j (mfem's in-place add(r, a, z, r), a
   // BlockVector next to one of its blocks), in which case it is folded into
@@ -4247,12 +4497,15 @@ REACTANT_ABI void reactantXLAExec(LinkableRuntime **__restrict__ lrtP,
       sizeKey.emplace_back();
       continue;
     }
-    auto &&[argB, argO, argP] = bufferAndOffset(lrt, args[i]);
-    viewOffset[i] = argO;
+    PjRtBuffer *argB = argAllocs[i]->buffer;
     baseArrays[i] = argB;
-    basePtrs[i] = argP;
+    basePtrs[i] = &argAllocs[i]->buffer;
     auto dims = argB->on_device_shape().dimensions();
-    sizeKey.emplace_back(dims.begin(), dims.end());
+    std::vector<int64_t> argKey(dims.begin(), dims.end());
+    // Deferred materializations can produce different same-width element
+    // types with identical shapes, so include the element type in the key.
+    argKey.push_back(static_cast<int64_t>(argB->element_type()));
+    sizeKey.push_back(std::move(argKey));
     for (int64_t j = 0; j < i; j++)
       if (baseArrays[j] == argB) {
         dupOf[i] = dupOf[j] < 0 ? j : dupOf[j];
@@ -4270,17 +4523,9 @@ REACTANT_ABI void reactantXLAExec(LinkableRuntime **__restrict__ lrtP,
   auto iter = cache.find(sizeKey);
 
   if (iter == cache.end()) {
-    MLIRContext context(lrt->registry);
-    RegisterDialects(wrap(&context));
-
-    mlir::OwningOpRef<mlir::ModuleOp> module(
-        mlir::ModuleOp::create(mlir::OpBuilder(&context).getUnknownLoc()));
-
-    ParserConfig config(&context, /*verify_after_parse*/ true);
-    if (failed(parseSourceString(modstr, module->getBody(), config))) {
-      llvm::errs() << " failed to parse module:\n";
-      exit(1);
-    }
+    if (!parsedModule && !parseModule(/*verifyAfterParse=*/true))
+      return;
+    mlir::OwningOpRef<mlir::ModuleOp> &module = parsedModule;
 
     auto funcOp = cast<func::FuncOp>(&module->getBody()->back());
 
@@ -4366,7 +4611,16 @@ REACTANT_ABI void reactantXLAExec(LinkableRuntime **__restrict__ lrtP,
       pm.addPass(mlir::stablehlo::createStablehloRefineShapesPass());
     }
     pm.addPass(mlir::enzyme::createEnzymeRefineArgumentsPass(types));
-    pm.addPass(mlir::stablehlo::createStablehloRefineShapesPass());
+    // TODO: Consider raising StablehloRefineShapesPass's internal
+    // greedy rewriter iteration limit above 2 so this fixed-point wrapper is
+    // not needed.
+    // StablehloRefineShapesPass caps its internal greedy rewriter at 2
+    // iterations, so run it to a fixed point to let nested while-loop result
+    // types and function signatures converge before dynamism canonicalization.
+    pm.addPass(mlir::createCompositeFixedPointPass(
+        "RefineShapesFixedPoint", [](OpPassManager &nestedPm) {
+          nestedPm.addPass(mlir::stablehlo::createStablehloRefineShapesPass());
+        }));
     pm.addNestedPass<mlir::func::FuncOp>(
         stablehlo::createStablehloCanonicalizeDynamismPass());
     // The exec-time optimizer runs the pattern list the Julia compiler runs
@@ -4472,7 +4726,10 @@ REACTANT_ABI void reactantXLAExec(LinkableRuntime **__restrict__ lrtP,
         exit(1);
       }
     }
-
+    // Re-refine shapes exposed by optimization and strip Enzyme-specific
+    // attributes rejected by the XLA StableHLO importer.
+    pm.addPass(mlir::stablehlo::createStablehloRefineShapesPass());
+    pm.addPass(mlir::enzyme::createDropUnsupportedAttributesPass());
     if (getenv("REACTANT_EXEC_DUMP")) {
       llvm::errs() << "EXEC_DUMP before\n";
       for (int64_t i = 0; i < argcnt; i++)
@@ -4630,6 +4887,21 @@ REACTANT_ABI void reactantXLAExec(LinkableRuntime **__restrict__ lrtP,
       funcOp.setType(mlir::FunctionType::get(
           module->getContext(), funcOp.getBody().front().getArgumentTypes(),
           keptTypes));
+      // Clean up redundant ops introduced when folding aliased or null
+      // arguments before handing the module to PJRT compilation.
+      PassManager postPassManager(module->getContext());
+      mlir::GreedyRewriteConfig postConfig;
+      postConfig.enableCSEBetweenIterations();
+      postPassManager.addPass(mlir::createCanonicalizerPass(postConfig));
+      if (failed(postPassManager.run(*module))) {
+        const char *msg =
+            "reactantXLAExec: failed to run post-folding cleanup passes";
+        if (ReactantThrowError)
+          ReactantThrowError(msg);
+        else
+          llvm::errs() << msg << "\n";
+        return;
+      }
       for (auto [pos, res] : aliasing)
         funcOp.setArgAttr(pos, "tf.aliasing_output",
                           builder.getI64IntegerAttr(res));
