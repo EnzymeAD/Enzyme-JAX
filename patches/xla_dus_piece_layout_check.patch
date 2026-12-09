@@ -1,0 +1,15 @@
+diff --git a/xla/service/spmd/spmd_partitioner.cc b/xla/service/spmd/spmd_partitioner.cc
+index 1ccd382..9b469bc 100644
+--- a/xla/service/spmd/spmd_partitioner.cc
++++ b/xla/service/spmd/spmd_partitioner.cc
+@@ -6212,7 +6212,9 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
+             }
+           }
+         }
+-        CHECK_EQ(newOperand->shape(), current_input->shape());
++        TF_RET_CHECK(
++            ShapeUtil::Compatible(newOperand->shape(), current_input->shape()))
++            << newOperand->shape() << " vs. " << current_input->shape();
+       }
+     }
+   }
