@@ -5,10 +5,10 @@ func.func @main(%req : !comm.mpi.requested<tensor<4xf32>>) -> !comm.mpi.requeste
     return %req : !comm.mpi.requested<tensor<4xf32>>
 }
 
-// SHLO-LABEL: func.func @requested
+// SHLO-LABEL: func.func @main
 // SHLO-SAME: (%[[BUF:.*]]: tensor<4xf32>, %[[REQ:.*]]: tensor<i64>) -> (tensor<4xf32>, tensor<i64>) {
 // SHLO-NEXT: return %[[BUF]], %[[REQ]] : tensor<4xf32>, tensor<i64>
 
-// JIT-LABEL: func.func @requested
+// JIT-LABEL: func.func @main
 // JIT-SAME: (%[[BUF:.*]]: tensor<4xf32>, %[[REQ:.*]]: tensor<i64>) -> (tensor<4xf32>, tensor<i64>) {
 // JIT-NEXT: return %[[BUF]], %[[REQ]] : tensor<4xf32>, tensor<i64>
