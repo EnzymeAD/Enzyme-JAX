@@ -821,6 +821,8 @@ static void addLoopRaisingPasses(std::vector<std::string> &list) {
   list.push_back("while_elementwise_reduction_to_reduce");
   list.push_back("remove_loop_carried_dependencies_from_while_load_operations");
   list.push_back("parallel_while_to_batched_scatter<2>");
+  list.push_back("fuse_contiguous_strided_gathers");
+  list.push_back("small_batched_gather_to_select");
 }
 
 static void addLICMPasses(std::vector<std::string> &list,

@@ -361,6 +361,51 @@ struct ParallelWhileToBatchedScatter
                       mlir::PatternRewriter &rewriter) const;
 };
 
+/// Lowers single-element batched 2D `stablehlo.gather` ops on small per-lane
+/// arrays (`numCols <= maxCols`) into static column slices and select chains.
+struct SmallBatchedGatherToSelect
+    : public mlir::enzyme::CheckedOpRewritePattern<mlir::stablehlo::GatherOp,
+                                                   SmallBatchedGatherToSelect> {
+  using Base =
+      mlir::enzyme::CheckedOpRewritePattern<mlir::stablehlo::GatherOp,
+                                            SmallBatchedGatherToSelect>;
+
+  SmallBatchedGatherToSelect(mlir::MLIRContext *context,
+                             mlir::PatternBenefit benefit = 1,
+                             int64_t maxCols = 16)
+      : Base(context, benefit), maxCols(maxCols) {}
+
+  int64_t maxCols;
+
+  mlir::LogicalResult
+  matchAndRewriteImpl(mlir::stablehlo::GatherOp gatherOp,
+                      mlir::PatternRewriter &rewriter) const;
+};
+
+/// Fuses contiguous strided 1D `stablehlo.gather` ops in the same block into a
+/// 2D row gather followed by static column slices.
+struct FuseContiguousStridedGathers
+    : public mlir::enzyme::CheckedOpRewritePattern<
+          mlir::stablehlo::GatherOp, FuseContiguousStridedGathers> {
+  using Base =
+      mlir::enzyme::CheckedOpRewritePattern<mlir::stablehlo::GatherOp,
+                                            FuseContiguousStridedGathers>;
+
+  FuseContiguousStridedGathers(mlir::MLIRContext *context,
+                               mlir::PatternBenefit benefit = 1,
+                               int64_t maxStride = 32,
+                               int64_t maxTableBytes = int64_t{1} << 23)
+      : Base(context, benefit), maxStride(maxStride),
+        maxTableBytes(maxTableBytes) {}
+
+  int64_t maxStride;
+  int64_t maxTableBytes;
+
+  mlir::LogicalResult
+  matchAndRewriteImpl(mlir::stablehlo::GatherOp gatherOp,
+                      mlir::PatternRewriter &rewriter) const;
+};
+
 namespace mlir {
 namespace enzyme {
 
@@ -374,6 +419,10 @@ struct AutoBatchingPassPipelineOptions {
   bool enableParallelWhileToBatchedScatter;
   int64_t parallelWhileMaxNestedBatchSize = 100000;
   int64_t parallelWhileMinChunkSize = 1024;
+  bool enableGatherFusion = true;
+  int64_t maxSmallArrayGatherCols = 16;
+  int64_t maxRowGatherStride = 32;
+  int64_t maxRowGatherTableBytes = int64_t{1} << 23;
 };
 
 void populateAutoBatchingPassPatterns(RewritePatternSet &patterns,

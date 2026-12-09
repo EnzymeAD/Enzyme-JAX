@@ -1664,6 +1664,30 @@ def AutoBatchingPass : Pass<"auto-batching"> {
       /*default=*/"1024",
       /*description=*/"Minimum chunk size when strip-mining parallel while loops with nested while loops">,
     Option<
+      /*C++ variable name=*/"gather_fusion_passes",
+      /*CLI argument=*/"gather_fusion_passes",
+      /*type=*/"bool",
+      /*default=*/"true",
+      /*description=*/"Whether to run strided gather fusion and small-array gather-to-select patterns">,
+    Option<
+      /*C++ variable name=*/"max_small_array_gather_cols",
+      /*CLI argument=*/"max_small_array_gather_cols",
+      /*type=*/"int64_t",
+      /*default=*/"16",
+      /*description=*/"Maximum column count for lowering batched 2D gathers to static slices and selects">,
+    Option<
+      /*C++ variable name=*/"max_row_gather_stride",
+      /*CLI argument=*/"max_row_gather_stride",
+      /*type=*/"int64_t",
+      /*default=*/"32",
+      /*description=*/"Maximum stride for fusing contiguous 1D strided gathers into a 2D row gather">,
+    Option<
+      /*C++ variable name=*/"max_row_gather_table_bytes",
+      /*CLI argument=*/"max_row_gather_table_bytes",
+      /*type=*/"int64_t",
+      /*default=*/"8388608",
+      /*description=*/"Maximum 1D table byte size for fusing contiguous strided gathers into a 2D row gather">,
+    Option<
         /*C++ variable name=*/"max_iterations",
         /*CLI argument=*/"max_iterations",
         /*type=*/"int64_t",
