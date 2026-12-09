@@ -395,6 +395,16 @@ def StripDeadPersonalityPass : Pass<"strip-dead-personality"> {
   ];
 }
 
+def RaiseAllocFuncsPass : Pass<"raise-alloc-funcs"> {
+  let summary = "Raise calls to malloc, free, operator new and operator delete "
+                "to llvm_ext.alloc and llvm_ext.free, which differentiation "
+                "handles";
+  let dependentDialects = [
+    "LLVM::LLVMDialect",
+    "mlir::enzyme::llvm_ext::LLVMExtDialect",
+  ];
+}
+
 def DiscardUnreferencedLinkoncePass
     : Pass<"discard-unreferenced-linkonce"> {
   let summary = "Erase linkonce function definitions nothing references";

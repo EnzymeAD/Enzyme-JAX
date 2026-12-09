@@ -166,7 +166,10 @@ extern "C" std::string runLLVMToMLIRRoundTrip(std::string input,
   if (outfile.size() && getenv("EXPORT_REACTANT")) {
     pass_pipeline += "print{filename="+outfile+".mlir},";
   }
-  pass_pipeline += "symbol-dce,raise-llvm-ext,outline-enzyme-regions,";
+  // Allocator calls become llvm_ext.alloc/free only here, at the door of
+  // differentiation: the passes above recognize malloc and free by name.
+  pass_pipeline += "symbol-dce,raise-llvm-ext,raise-alloc-funcs,"
+                   "outline-enzyme-regions,";
   if (options->preADLowerAffine)
     pass_pipeline += "lower-aligned-affine-accesses,lower-affine,";
 
