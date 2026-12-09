@@ -1770,6 +1770,16 @@ def ConvertAllConstantsToSplattedConstantPass : Pass<"convert-all-constants-to-s
   ];
 }
 
+def AffineParallelReductionsPass : Pass<"affine-parallel-reductions"> {
+  let summary = "Raise atomic accumulations in affine.parallel loops to "
+                "reductions of those loops";
+  let dependentDialects = [
+    "affine::AffineDialect",
+    "arith::ArithDialect",
+    "enzyme::EnzymeDialect",
+  ];
+}
+
 def RemoveAtomicsPass : Pass<"remove-atomics"> {
   let summary = "Remove unnecessary atomics";
   let dependentDialects = [
