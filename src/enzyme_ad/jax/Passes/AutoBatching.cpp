@@ -8,12 +8,14 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "src/enzyme_ad/jax/Dialect/Dialect.h"
 #include "src/enzyme_ad/jax/Implementations/WhileLoopInfo.h"
 #include "src/enzyme_ad/jax/Passes/Passes.h"
 #include "src/enzyme_ad/jax/Utils.h"
 #include "stablehlo/dialect/StablehloOps.h"
 
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SetOperations.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
@@ -1737,8 +1739,8 @@ LogicalResult GreedyWhileLoopBatchFission::matchAndRewriteImpl(
   // divides the trip count evenly (LoopCheckpointing::segmentLength returns the
   // constant nInner rather than a select), so without this guard peak memory
   // silently depends on that divisibility.
-  if (isOrContainsCheckpointSegmentLoop(whileOp))
-    return rewriter.notifyMatchFailure(whileOp, "checkpoint segment loop");
+  if (isOrContainsNonMaterializableLoop(whileOp))
+    return rewriter.notifyMatchFailure(whileOp, "non-materializable loop");
 
   bool anyOpRewritten = false;
   SmallPtrSet<Operation *, 8> alreadyHoisted;
@@ -2673,8 +2675,8 @@ mlir::LogicalResult WhileElementwiseReductionToReduce::matchAndRewriteImpl(
 
   // Same reasoning as GreedyWhileLoopBatchFission: lifting the reduction
   // materializes every iteration of the segment at once.
-  if (isOrContainsCheckpointSegmentLoop(whileOp))
-    return rewriter.notifyMatchFailure(whileOp, "checkpoint segment loop");
+  if (isOrContainsNonMaterializableLoop(whileOp))
+    return rewriter.notifyMatchFailure(whileOp, "non-materializable loop");
 
   bool anyRewritten = false;
   SmallVector<SliceInfo<stablehlo::DynamicSliceOp>> slices; // dummy
@@ -3238,9 +3240,17 @@ struct ParallelWhileBatcher {
   DenseMap<Value, unsigned> chainRoot; // buffer value -> carried arg number
   // the operand a link of a chain takes the buffer in as -> carried arg number
   DenseMap<OpOperand *, unsigned> chainLinks;
-  IRMapping map; // body value -> value emitted in its place
+  // Outer parallel loop configuration (one batcher per enzymexla.parallel
+  // loop).
+  Region *loopBody; // the parallel loop's body
+  // Analysis state across the outer loop body and any nested while loops.
   DenseMap<Operation *, unsigned> innerIv; // nested while -> its iv arg
-  Region *loopBody;                        // the parallel loop's body
+  DenseSet<Operation *> maskedWhile;       // nested while with per-lane mask
+  // Emission state: `activeMask` is dynamically scoped (saved/restored around
+  // each recursive emitWhile call) and holds the conjunction of per-lane
+  // conditions for all currently enclosing masked nested while loops.
+  IRMapping map; // body value -> value emitted in its place
+  Value activeMask;
 
   ParallelWhileBatcher(PatternRewriter &rewriter, Location loc,
                        enzyme::WhileLoopInfo &info, int64_t numIters,
@@ -3352,38 +3362,87 @@ struct ParallelWhileBatcher {
     return false;
   }
 
-  // A loop nested in the body runs the same number of times in every
-  // iteration of the parallel loop, over values that may vary with it.
-  LogicalResult analyzeWhile(stablehlo::WhileOp w) {
-    enzyme::WhileLoopInfo wi(w);
-    if (failed(wi.computeInfo()) || !wi.isValid() || !wi.isConstantStart() ||
-        !wi.isConstantStep() || !isMemoryEffectFree(w))
+  // A loop nested in the body runs either the same number of times in every
+  // iteration of the parallel loop, or until all lanes exit (masking per-lane
+  // updates for lanes whose condition has become false).
+  LogicalResult analyzeWhile(stablehlo::WhileOp whileOp) {
+    if (!isMemoryEffectFree(whileOp))
       return failure();
-    Value wiv = wi.getInductionVariable();
-    if (!wiv)
-      return failure();
-    unsigned ivn = cast<BlockArgument>(wiv).getArgNumber();
-    innerIv[w] = ivn;
-    // Nothing the condition reads varies with the parallel iteration.
-    for (Operation &c : w.getCond().front())
-      for (Value v : c.getOperands()) {
-        if (auto ca = dyn_cast<BlockArgument>(v);
-            ca && ca.getOwner() == &w.getCond().front()) {
-          if (ca.getArgNumber() != ivn)
-            return failure();
-        } else if (isBatched(v) || chainRoot.count(v)) {
+    enzyme::WhileLoopInfo loopInfo(whileOp);
+    bool uniformCond =
+        !maskedWhile.contains(whileOp) && succeeded(loopInfo.computeInfo()) &&
+        loopInfo.isValid() && loopInfo.isConstantStart() &&
+        loopInfo.isConstantStep() && loopInfo.getInductionVariable() != nullptr;
+    Block &condBlock = whileOp.getCond().front();
+    Block &bodyBlock = whileOp.getBody().front();
+    Operation *bodyReturn = bodyBlock.getTerminator();
+    unsigned ivArgIdx = 0;
+    if (uniformCond) {
+      ivArgIdx =
+          cast<BlockArgument>(loopInfo.getInductionVariable()).getArgNumber();
+      // Nothing the condition reads (including inside nested regions) varies
+      // with the parallel iteration.
+      condBlock.walk([&](Operation *condOp) {
+        for (Value operandVal : condOp->getOperands()) {
+          if (auto condArg = dyn_cast<BlockArgument>(operandVal);
+              condArg && condArg.getOwner() == &condBlock) {
+            if (condArg.getArgNumber() != ivArgIdx)
+              uniformCond = false;
+          } else if (isBatched(operandVal) || chainRoot.count(operandVal)) {
+            uniformCond = false;
+          }
+        }
+      });
+    }
+    if (!uniformCond) {
+      for (Value init : whileOp->getOperands()) {
+        // Carried buffer chains are rejected because predicating per-lane
+        // scatter/slice writes inside a masked loop is not supported.
+        if (chainRoot.count(init))
           return failure();
+        // Masked state updates broadcast the 1D lane mask to carried tensor
+        // shapes, which requires static dimensions.
+        auto initTy = dyn_cast<RankedTensorType>(init.getType());
+        if (!initTy || (initTy.getRank() > 0 && !initTy.hasStaticShape()))
+          return failure();
+      }
+      innerIv.erase(whileOp);
+      maskedWhile.insert(whileOp);
+      for (BlockArgument arg : bodyBlock.getArguments()) {
+        unsigned argIdx = arg.getArgNumber();
+        Value init = whileOp->getOperand(argIdx);
+        if (isBatched(init) || bodyReturn->getOperand(argIdx) != arg) {
+          batched.insert(arg);
+          batched.insert(condBlock.getArgument(argIdx));
         }
       }
-    Block &b = w.getBody().front();
-    Operation *wret = b.getTerminator();
-    for (auto arg : b.getArguments()) {
-      unsigned k = arg.getArgNumber();
-      if (k == ivn)
+      size_t prevBatchedSize;
+      do {
+        prevBatchedSize = batched.size();
+        if (failed(analyzeBlock(condBlock)) || failed(analyzeBlock(bodyBlock)))
+          return failure();
+        for (BlockArgument arg : bodyBlock.getArguments()) {
+          unsigned argIdx = arg.getArgNumber();
+          if (isBatched(bodyReturn->getOperand(argIdx))) {
+            batched.insert(arg);
+            batched.insert(condBlock.getArgument(argIdx));
+          }
+        }
+      } while (prevBatchedSize != batched.size());
+      for (BlockArgument arg : bodyBlock.getArguments())
+        if (isBatched(arg))
+          batched.insert(whileOp.getResult(arg.getArgNumber()));
+      return success();
+    }
+    maskedWhile.erase(whileOp);
+    innerIv[whileOp] = ivArgIdx;
+    for (BlockArgument arg : bodyBlock.getArguments()) {
+      unsigned argIdx = arg.getArgNumber();
+      if (argIdx == ivArgIdx)
         continue;
-      Value init = w->getOperand(k);
+      Value init = whileOp->getOperand(argIdx);
       if (chainRoot.count(init)) {
-        if (failed(analyzeChain(arg, wret, chainRoot.lookup(init))))
+        if (failed(analyzeChain(arg, bodyReturn, chainRoot.lookup(init))))
           return failure();
       } else if (isBatched(init)) {
         batched.insert(arg);
@@ -3391,20 +3450,21 @@ struct ParallelWhileBatcher {
     }
     // A carried value varies with the parallel iteration when its initial
     // value or the value the body yields does.
-    size_t before;
+    size_t prevBatchedSize;
     do {
-      before = batched.size();
-      if (failed(analyzeBlock(b)))
+      prevBatchedSize = batched.size();
+      if (failed(analyzeBlock(bodyBlock)))
         return failure();
-      for (auto arg : b.getArguments()) {
-        unsigned k = arg.getArgNumber();
-        if (k != ivn && !chainRoot.count(arg) && isBatched(wret->getOperand(k)))
+      for (BlockArgument arg : bodyBlock.getArguments()) {
+        unsigned argIdx = arg.getArgNumber();
+        if (argIdx != ivArgIdx && !chainRoot.count(arg) &&
+            isBatched(bodyReturn->getOperand(argIdx)))
           batched.insert(arg);
       }
-    } while (before != batched.size());
-    for (auto arg : b.getArguments())
-      if (arg.getArgNumber() != ivn && isBatched(arg))
-        batched.insert(w.getResult(arg.getArgNumber()));
+    } while (prevBatchedSize != batched.size());
+    for (BlockArgument arg : bodyBlock.getArguments())
+      if (arg.getArgNumber() != ivArgIdx && isBatched(arg))
+        batched.insert(whileOp.getResult(arg.getArgNumber()));
     return success();
   }
 
@@ -3585,38 +3645,127 @@ struct ParallelWhileBatcher {
            stablehlo::TransposeOpCreate(rewriter, loc, nd.getResult(), perm));
   }
 
-  void emitWhile(stablehlo::WhileOp w) {
-    Block &b = w.getBody().front();
-    Operation *wret = b.getTerminator();
+  void emitWhile(stablehlo::WhileOp whileOp) {
+    Block &condBlock = whileOp.getCond().front();
+    Block &bodyBlock = whileOp.getBody().front();
+    Operation *condReturn = condBlock.getTerminator();
+    Operation *bodyReturn = bodyBlock.getTerminator();
     SmallVector<Value> inits;
     SmallVector<Type> types;
-    for (auto arg : b.getArguments()) {
-      Value init = w->getOperand(arg.getArgNumber());
+    for (BlockArgument arg : bodyBlock.getArguments()) {
+      Value init = whileOp->getOperand(arg.getArgNumber());
       inits.push_back(isBatched(arg) ? operand(init)
                                      : map.lookupOrDefault(init));
       types.push_back(inits.back().getType());
     }
-    auto nw = stablehlo::WhileOp::create(rewriter, loc, types, inits);
-    {
-      IRMapping cm = map;
-      w.getCond().cloneInto(&nw.getCond(), cm);
-      for (auto [na, t] : llvm::zip(nw.getCond().front().getArguments(), types))
-        na.setType(t);
+    if (!maskedWhile.contains(whileOp)) {
+      auto newWhileOp = stablehlo::WhileOp::create(rewriter, loc, types, inits);
+      newWhileOp->setDiscardableAttrs(whileOp->getDiscardableAttrDictionary());
+      SmallVector<Location> locs(types.size(), loc);
+      {
+        IRMapping condMapping = map;
+        whileOp.getCond().cloneInto(&newWhileOp.getCond(), condMapping);
+        for (auto [newArg, argType] :
+             llvm::zip(newWhileOp.getCond().front().getArguments(), types))
+          newArg.setType(argType);
+      }
+      Block *newBodyBlock =
+          rewriter.createBlock(&newWhileOp.getBody(), {}, types, locs);
+      map.map(bodyBlock.getArguments(), newBodyBlock->getArguments());
+      emitBlock(bodyBlock);
+      SmallVector<Value> yields;
+      for (BlockArgument arg : bodyBlock.getArguments()) {
+        Value yieldVal = bodyReturn->getOperand(arg.getArgNumber());
+        yields.push_back(isBatched(arg) ? operand(yieldVal)
+                                        : map.lookupOrDefault(yieldVal));
+      }
+      stablehlo::ReturnOp::create(rewriter, loc, yields);
+      rewriter.setInsertionPointAfter(newWhileOp);
+      map.map(whileOp.getResults(), newWhileOp.getResults());
+      return;
     }
+
+    auto emitLaneCond = [&](ValueRange argValues) -> Value {
+      llvm::scope_exit restoreMap(
+          [&, savedMap = map]() mutable { map = std::move(savedMap); });
+      map.map(condBlock.getArguments(), argValues);
+      emitBlock(condBlock);
+      Value laneCond = operand(condReturn->getOperand(0));
+      if (activeMask)
+        laneCond =
+            stablehlo::AndOp::create(rewriter, loc, laneCond, activeMask);
+      return laneCond;
+    };
+
+    // Carry the per-lane condition as an extra loop argument so condBlock is
+    // evaluated once per iteration (before the loop and at the end of body).
+    Value initLaneCond = emitLaneCond(inits);
+    inits.push_back(initLaneCond);
+    types.push_back(initLaneCond.getType());
+    auto newWhileOp = stablehlo::WhileOp::create(rewriter, loc, types, inits);
+    newWhileOp->setDiscardableAttrs(whileOp->getDiscardableAttrDictionary());
     SmallVector<Location> locs(types.size(), loc);
-    Block *nb = rewriter.createBlock(&nw.getBody(), {}, types, locs);
-    for (auto [oa, na] : llvm::zip(b.getArguments(), nb->getArguments()))
-      map.map(oa, na);
-    emitBlock(b);
-    SmallVector<Value> yields;
-    for (auto arg : b.getArguments()) {
-      Value y = wret->getOperand(arg.getArgNumber());
-      yields.push_back(isBatched(arg) ? operand(y) : map.lookupOrDefault(y));
+
+    {
+      Block *newCondBlock =
+          rewriter.createBlock(&newWhileOp.getCond(), {}, types, locs);
+      rewriter.setInsertionPointToStart(newCondBlock);
+      Value laneCond = newCondBlock->getArguments().back();
+      auto scalarI1 = RankedTensorType::get({}, rewriter.getI1Type());
+      Value falseVal = stablehlo::ConstantOp::create(
+          rewriter, loc, DenseElementsAttr::get(scalarI1, false));
+      auto reduce = stablehlo::ReduceOp::create(
+          rewriter, loc, TypeRange{scalarI1}, ValueRange{laneCond},
+          ValueRange{falseVal}, rewriter.getDenseI64ArrayAttr({0}));
+      Block *reduceBlock = rewriter.createBlock(
+          &reduce.getBody(), {}, {scalarI1, scalarI1}, {loc, loc});
+      rewriter.setInsertionPointToStart(reduceBlock);
+      Value orVal =
+          stablehlo::OrOp::create(rewriter, loc, reduceBlock->getArgument(0),
+                                  reduceBlock->getArgument(1));
+      stablehlo::ReturnOp::create(rewriter, loc, orVal);
+      rewriter.setInsertionPointAfter(reduce);
+      stablehlo::ReturnOp::create(rewriter, loc, reduce.getResult(0));
     }
+
+    Block *newBodyBlock =
+        rewriter.createBlock(&newWhileOp.getBody(), {}, types, locs);
+    rewriter.setInsertionPointToStart(newBodyBlock);
+    Value laneCond = newBodyBlock->getArguments().back();
+    map.map(bodyBlock.getArguments(), newBodyBlock->getArguments().drop_back());
+    {
+      llvm::scope_exit restoreMask(
+          [&, prevMask = activeMask]() { activeMask = prevMask; });
+      activeMask = laneCond;
+      emitBlock(bodyBlock);
+    }
+
+    SmallVector<Value> yields;
+    for (BlockArgument arg : bodyBlock.getArguments()) {
+      unsigned argIdx = arg.getArgNumber();
+      Value yieldVal = bodyReturn->getOperand(argIdx);
+      if (yieldVal == arg) {
+        yields.push_back(newBodyBlock->getArgument(argIdx));
+        continue;
+      }
+      Value nextVal = operand(yieldVal);
+      Value curVal = newBodyBlock->getArgument(argIdx);
+      auto valTy = cast<RankedTensorType>(curVal.getType());
+      Value condForVal = laneCond;
+      if (valTy.getRank() > 1) {
+        auto maskTy =
+            RankedTensorType::get(valTy.getShape(), rewriter.getI1Type());
+        condForVal = stablehlo::BroadcastInDimOp::create(
+            rewriter, loc, maskTy, laneCond,
+            rewriter.getDenseI64ArrayAttr({0}));
+      }
+      yields.push_back(stablehlo::SelectOp::create(rewriter, loc, condForVal,
+                                                   nextVal, curVal));
+    }
+    yields.push_back(emitLaneCond(yields));
     stablehlo::ReturnOp::create(rewriter, loc, yields);
-    rewriter.setInsertionPointAfter(nw);
-    for (auto [o, n] : llvm::zip(w.getResults(), nw.getResults()))
-      map.map(o, n);
+    rewriter.setInsertionPointAfter(newWhileOp);
+    map.map(whileOp.getResults(), newWhileOp.getResults().drop_back());
   }
 
   void emitBlock(Block &body) {
@@ -3687,8 +3836,8 @@ struct ParallelWhileBatcher {
             othersInvariant &= invariance.isConstantAcrossIterations(st);
         }
         Value windows;
-        if (othersInvariant && dims.size() == 1 &&
-            info.canHoistOperationFromLoop(src, ds, dims) &&
+        if (numIters == info.getConstantNumIters() && othersInvariant &&
+            dims.size() == 1 && info.canHoistOperationFromLoop(src, ds, dims) &&
             info.hoistOperationFromLoop(rewriter, src, ds, dims[0], windows)) {
           // The windows lie one after the other along the sliced dimension:
           // split it into (iteration, window), then put the iteration first.
@@ -3794,10 +3943,33 @@ static Value emitReduction(PatternRewriter &rewriter, Location loc,
   return rewriter.create(state)->getResult(0);
 }
 
+/// Returns the largest divisor of `numIters` in `[minChunk, maxChunk]`, or
+/// `maxChunk` when `numIters > maxChunk` has no exact divisor in that range
+/// (so the caller chunks by `maxChunk` and peels the remainder). Returns
+/// `numIters` if `numIters <= maxChunk` or the bounds are invalid.
+static int64_t findParallelChunkSize(int64_t numIters, int64_t maxChunk,
+                                     int64_t minChunk) {
+  if (numIters <= maxChunk || maxChunk < minChunk || minChunk <= 0)
+    return numIters;
+  int64_t best = 0;
+  for (int64_t d = 1; d * d <= numIters; ++d) {
+    if (numIters % d != 0)
+      continue;
+    int64_t paired = numIters / d;
+    if (paired >= minChunk && paired <= maxChunk)
+      return paired;
+    if (d >= minChunk && d <= maxChunk)
+      best = d;
+  }
+  return best > 0 ? best : maxChunk;
+}
+
 LogicalResult ParallelWhileToBatchedScatter::matchAndRewriteImpl(
     stablehlo::WhileOp whileOp, PatternRewriter &rewriter) const {
-  if (!whileOp->hasAttr("enzymexla.parallel"))
+  if (!whileOp->hasAttr(enzymexla::EnzymeXLADialect::getParallelAttrName()))
     return failure();
+  if (isOrContainsNonMaterializableLoop(whileOp))
+    return rewriter.notifyMatchFailure(whileOp, "non-materializable loop");
   enzyme::WhileLoopInfo info(whileOp);
   if (failed(info.computeInfo()) || !info.isValid() || !info.isConstant())
     return failure();
@@ -3811,7 +3983,16 @@ LogicalResult ParallelWhileToBatchedScatter::matchAndRewriteImpl(
   auto ret = cast<stablehlo::ReturnOp>(body.getTerminator());
   unsigned ivNum = cast<BlockArgument>(iv).getArgNumber();
 
-  ParallelWhileBatcher batcher(rewriter, whileOp.getLoc(), info, numIters,
+  bool hasNestedWhile =
+      llvm::any_of(body.without_terminator(),
+                   [](Operation &op) { return isa<stablehlo::WhileOp>(&op); });
+
+  int64_t batchIters =
+      hasNestedWhile ? findParallelChunkSize(numIters, maxNestedWhileBatchSize,
+                                             minParallelChunkSize)
+                     : numIters;
+
+  ParallelWhileBatcher batcher(rewriter, whileOp.getLoc(), info, batchIters,
                                &whileOp.getBody());
   batcher.batched.insert(iv);
   // Every carried value other than the induction variable is either
@@ -3836,54 +4017,151 @@ LogicalResult ParallelWhileToBatchedScatter::matchAndRewriteImpl(
   if (failed(batcher.analyzeBlock(body)))
     return failure();
 
-  // Emit before the loop.
   Location loc = whileOp.getLoc();
   rewriter.setInsertionPoint(whileOp);
   auto ivTy = cast<RankedTensorType>(iv.getType());
-  Value iota = stablehlo::IotaOp::create(
-      rewriter, loc, RankedTensorType::get({numIters}, ivTy.getElementType()),
-      0);
   int64_t start = *info.getConstantStart(), step = *info.getConstantStep();
-  if (step != 1)
-    iota = stablehlo::MulOp::create(
-        rewriter, loc, iota,
-        stablehlo::ConstantOp::create(
-            rewriter, loc, cast<ElementsAttr>(makeAttr(iota.getType(), step))));
-  if (start != 0)
-    iota = stablehlo::AddOp::create(
-        rewriter, loc, iota,
-        stablehlo::ConstantOp::create(
+
+  auto emitBatchedBody = [&](ValueRange initValues, Value ivOffset,
+                             int64_t chunkWidth) -> DenseMap<unsigned, Value> {
+    batcher.numIters = chunkWidth;
+    batcher.map.clear();
+    Value iota = stablehlo::IotaOp::create(
+        rewriter, loc,
+        RankedTensorType::get({chunkWidth}, ivTy.getElementType()), 0);
+    if (step != 1)
+      iota = stablehlo::MulOp::create(
+          rewriter, loc, iota,
+          stablehlo::ConstantOp::create(
+              rewriter, loc,
+              cast<ElementsAttr>(makeAttr(iota.getType(), step))));
+    if (ivOffset)
+      iota = stablehlo::AddOp::create(rewriter, loc, iota, ivOffset);
+    batcher.map.map(iv, iota);
+    for (auto arg : body.getArguments())
+      if (unchanged[arg.getArgNumber()] || batcher.chainRoot.count(arg))
+        batcher.map.map(arg, initValues[arg.getArgNumber()]);
+    // A reduction starts every iteration from the identity, so each combines
+    // in only its own value; the reduce below combines them all.
+    for (auto &[k, combiner] : reductions) {
+      auto ty = cast<RankedTensorType>(body.getArgument(k).getType());
+      Value identity = stablehlo::getIdentityValue(
+          rewriter, loc, ty.getElementType(), combiner);
+      if (identity.getType() != ty)
+        identity = stablehlo::BroadcastInDimOp::create(
+            rewriter, loc, ty, identity, ArrayRef<int64_t>{});
+      batcher.map.map(body.getArgument(k), identity);
+    }
+    batcher.emitBlock(body);
+    DenseMap<unsigned, Value> reduced;
+    for (auto &[k, combiner] : reductions) {
+      Value v = combiner->getResult(0);
+      Value values = batcher.map.lookup(v);
+      // A value no iteration changes is combined in by every one of them.
+      if (!batcher.isBatched(v))
+        values = stablehlo::BroadcastInDimOp::create(
+            rewriter, loc, batcher.batchedType(values.getType()), values,
+            llvm::to_vector(llvm::seq<int64_t>(
+                1, cast<RankedTensorType>(values.getType()).getRank() + 1)));
+      reduced[k] =
+          emitReduction(rewriter, loc, combiner, values, initValues[k]);
+    }
+    return reduced;
+  };
+
+  if (batchIters < numIters) {
+    int64_t mainIters = (numIters / batchIters) * batchIters;
+    int64_t remIters = numIters - mainIters;
+    auto outerWhile = stablehlo::WhileOp::create(
+        rewriter, loc, whileOp.getResultTypes(), whileOp->getOperands());
+    markNoLoopMaterialization(outerWhile);
+    SmallVector<Location> locs(body.getNumArguments(), loc);
+    if (remIters == 0) {
+      IRMapping cm;
+      whileOp.getCond().cloneInto(&outerWhile.getCond(), cm);
+    } else {
+      Block *outerCond = rewriter.createBlock(&outerWhile.getCond(), {},
+                                              whileOp.getResultTypes(), locs);
+      rewriter.setInsertionPointToStart(outerCond);
+      Value mainLimit = stablehlo::ConstantOp::create(
+          rewriter, loc,
+          cast<ElementsAttr>(makeAttr(ivTy, start + mainIters * step)));
+      auto dir = step > 0 ? stablehlo::ComparisonDirection::LT
+                          : stablehlo::ComparisonDirection::GT;
+      Value cond = stablehlo::CompareOp::create(
+          rewriter, loc, outerCond->getArgument(ivNum), mainLimit, dir);
+      stablehlo::ReturnOp::create(rewriter, loc, cond);
+    }
+    Block *outerBody = rewriter.createBlock(&outerWhile.getBody(), {},
+                                            whileOp.getResultTypes(), locs);
+    rewriter.setInsertionPointToStart(outerBody);
+
+    Value baseIv = broadcastToIterations(
+        rewriter, loc, outerBody->getArgument(ivNum), batchIters);
+    DenseMap<unsigned, Value> reduced =
+        emitBatchedBody(outerBody->getArguments(), baseIv, batchIters);
+    SmallVector<Value> yields;
+    for (auto arg : body.getArguments()) {
+      unsigned k = arg.getArgNumber();
+      if (k == ivNum) {
+        Value stepConst = stablehlo::ConstantOp::create(
             rewriter, loc,
-            cast<ElementsAttr>(makeAttr(iota.getType(), start))));
-  batcher.map.map(iv, iota);
-  for (auto arg : body.getArguments())
-    if (unchanged[arg.getArgNumber()] || batcher.chainRoot.count(arg))
-      batcher.map.map(arg, whileOp->getOperand(arg.getArgNumber()));
-  // A reduction starts every iteration from the identity, so each combines
-  // in only its own value; the reduce below combines them all.
-  for (auto &[k, combiner] : reductions) {
-    auto ty = cast<RankedTensorType>(body.getArgument(k).getType());
-    Value identity = stablehlo::getIdentityValue(rewriter, loc,
-                                                 ty.getElementType(), combiner);
-    if (identity.getType() != ty)
-      identity = stablehlo::BroadcastInDimOp::create(
-          rewriter, loc, ty, identity, ArrayRef<int64_t>{});
-    batcher.map.map(body.getArgument(k), identity);
+            cast<ElementsAttr>(makeAttr(ivTy, batchIters * step)));
+        yields.push_back(stablehlo::AddOp::create(
+            rewriter, loc, outerBody->getArgument(ivNum), stepConst));
+      } else if (reduced.count(k)) {
+        yields.push_back(reduced[k]);
+      } else if (unchanged[k]) {
+        yields.push_back(outerBody->getArgument(k));
+      } else {
+        yields.push_back(batcher.map.lookup(ret.getOperand(k)));
+      }
+    }
+    stablehlo::ReturnOp::create(rewriter, loc, yields);
+    if (remIters == 0) {
+      rewriter.replaceOp(whileOp, outerWhile.getResults());
+      return success();
+    }
+
+    // Peel the remaining iterations when `numIters` is not divisible by
+    // `batchIters`.
+    rewriter.setInsertionPointAfter(outerWhile);
+    Value remStartOffset = stablehlo::ConstantOp::create(
+        rewriter, loc,
+        cast<ElementsAttr>(
+            makeAttr(RankedTensorType::get({remIters}, ivTy.getElementType()),
+                     start + mainIters * step)));
+    DenseMap<unsigned, Value> remReduced =
+        emitBatchedBody(outerWhile.getResults(), remStartOffset, remIters);
+    SmallVector<Value> results;
+    for (auto arg : body.getArguments()) {
+      unsigned k = arg.getArgNumber();
+      if (k == ivNum) {
+        results.push_back(stablehlo::ConstantOp::create(
+            rewriter, loc,
+            cast<ElementsAttr>(makeAttr(ivTy, start + numIters * step))));
+      } else if (remReduced.count(k)) {
+        results.push_back(remReduced[k]);
+      } else if (unchanged[k]) {
+        results.push_back(outerWhile.getResult(k));
+      } else {
+        results.push_back(batcher.map.lookup(ret.getOperand(k)));
+      }
+    }
+    rewriter.replaceOp(whileOp, results);
+    return success();
   }
-  batcher.emitBlock(body);
-  DenseMap<unsigned, Value> reduced;
-  for (auto &[k, combiner] : reductions) {
-    Value v = combiner->getResult(0);
-    Value values = batcher.map.lookup(v);
-    // a value no iteration changes is combined in by every one of them
-    if (!batcher.isBatched(v))
-      values = stablehlo::BroadcastInDimOp::create(
-          rewriter, loc, batcher.batchedType(values.getType()), values,
-          llvm::to_vector(llvm::seq<int64_t>(
-              1, cast<RankedTensorType>(values.getType()).getRank() + 1)));
-    reduced[k] =
-        emitReduction(rewriter, loc, combiner, values, whileOp->getOperand(k));
-  }
+
+  // Emit before the loop.
+  Value startOffset;
+  if (start != 0)
+    startOffset = stablehlo::ConstantOp::create(
+        rewriter, loc,
+        cast<ElementsAttr>(
+            makeAttr(RankedTensorType::get({batchIters}, ivTy.getElementType()),
+                     start)));
+  DenseMap<unsigned, Value> reduced =
+      emitBatchedBody(whileOp->getOperands(), startOffset, batchIters);
 
   SmallVector<Value> results;
   for (auto arg : body.getArguments()) {
@@ -3958,7 +4236,12 @@ void populateAutoBatchingPassPatterns(RewritePatternSet &patterns,
   }
 
   if (options.enableParallelWhileToBatchedScatter) {
-    patterns.add<ParallelWhileToBatchedScatter>(ctx);
+    // Higher benefit than GreedyWhileLoopBatchFission and
+    // WhileElementwiseReductionToReduce so those still act as fallbacks when a
+    // parallel loop cannot be lowered to batched scatters.
+    patterns.add<ParallelWhileToBatchedScatter>(
+        ctx, /*benefit=*/2, options.parallelWhileMaxNestedBatchSize,
+        options.parallelWhileMinChunkSize);
   }
 }
 
@@ -3980,7 +4263,9 @@ struct AutoBatchingPass
         while_elementwise_reduction_to_reduce_passes,
         while_is_copy_simplify_passes,
         while_remove_loop_carried_dependencies_from_load_operations,
-        parallel_while_to_batched_scatter_passes};
+        parallel_while_to_batched_scatter_passes,
+        parallel_while_max_nested_batch_size,
+        parallel_while_min_chunk_size};
     mlir::enzyme::populateAutoBatchingPassPatterns(patterns, context, options);
 
     GreedyRewriteConfig config;
