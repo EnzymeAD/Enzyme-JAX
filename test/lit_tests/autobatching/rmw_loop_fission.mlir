@@ -82,11 +82,12 @@ func.func @rmw_shifted(%a: tensor<16x8xf64>, %c: tensor<16x8xf64>, %beta: tensor
 // -----
 
 // `alpha * a[k]` is consumed inside the nested loop, so it is recomputed on
-// every one of its iterations. The inner loop's own fission lifts it into the
-// outer body, and the outer loop's fission then batches it across the outer
-// trip count as well, so that both loops are left with nothing but slices of a
-// 4x8 product. Both loops are scatters into a carried buffer, and both
-// survive.
+// every one of its iterations. The inner loop's own fission lifts `(alpha *
+// a[k]) * b[j]` into the outer body (since the inner loop stores into a
+// carried buffer). The outer loop's fission then batches `alpha * a[k]` across
+// the outer trip count (same size as `a`), but leaves the broadcast-multiply
+// with `b` in the outer body rather than materializing a 4x8 outer product
+// across a surviving outer loop. Both loops survive.
 
 func.func @nested_consumer(%a: tensor<4xf64>, %b: tensor<8xf64>, %alpha: tensor<f64>, %out: tensor<8xf64>) -> tensor<8xf64> {
   %c0 = stablehlo.constant dense<0> : tensor<i64>
@@ -125,13 +126,14 @@ func.func @nested_consumer(%a: tensor<4xf64>, %b: tensor<8xf64>, %alpha: tensor<
 
 // CHECK-LABEL: func.func @nested_consumer
 // CHECK:         %[[SCALED:.+]] = stablehlo.multiply %{{.+}}, %arg0 : tensor<4xf64>
-// CHECK:         %[[PROD:.+]] = stablehlo.multiply %{{.+}}, %{{.+}} : tensor<4x8xf64>
+// CHECK-NOT:     tensor<4x8xf64>
 // CHECK:         stablehlo.while
-// CHECK-NOT:       stablehlo.multiply
-// CHECK:           %[[ROW:.+]] = stablehlo.dynamic_slice %[[PROD]]
+// CHECK:           %[[ROW:.+]] = stablehlo.dynamic_slice %[[SCALED]]
 // CHECK:           %[[FLAT:.+]] = stablehlo.reshape %[[ROW]]
+// CHECK:           %[[BCAST:.+]] = stablehlo.broadcast_in_dim %[[FLAT]]
+// CHECK:           %[[PROD:.+]] = stablehlo.multiply %[[BCAST]], %arg1 : tensor<8xf64>
 // CHECK:           stablehlo.while
-// CHECK:             stablehlo.dynamic_slice %[[FLAT]]
+// CHECK:             stablehlo.dynamic_slice %[[PROD]]
 // CHECK-NOT:         stablehlo.multiply
 // CHECK:           stablehlo.return
 
