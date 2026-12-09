@@ -25,7 +25,7 @@ func.func @one_side_halo_exchange_waitall(%send_buffer: tensor<5xf64>) -> (tenso
   %tag = stablehlo.constant dense<10> : tensor<i32>
   %recv_request = comm.mpi.irecv %peer, %tag, %comm : (tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<5xf64>>
   %send_request = comm.mpi.isend %send_buffer, %peer, %tag, %comm : (tensor<5xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<5xf64>>
-  %synced:2 = comm.mpi.waitall %recv_request, %send_request : (!comm.mpi.requested<tensor<5xf64>>, !comm.mpi.requested<tensor<5xf64>>) -> (tensor<5xf64>, tensor<5xf64>)
+  %synced:2 = comm.mpi.waitall %recv_request, %send_request : !comm.mpi.requested<tensor<5xf64>>, !comm.mpi.requested<tensor<5xf64>>
   return %synced#1, %synced#0 : tensor<5xf64>, tensor<5xf64>
 }
 

@@ -15,25 +15,24 @@ using namespace mlir::comm;
 
 OpFoldResult MpiConstantOp::fold(FoldAdaptor adaptor) { return getValueAttr(); }
 
+LogicalResult MpiWaitallOp::inferReturnTypes(
+    MLIRContext *context, std::optional<Location> location, Adaptor adaptor,
+    SmallVectorImpl<Type> &inferredReturnTypes) {
+  // Operand types are not verified yet when parsing or building the op.
+  for (Value requested : adaptor.getRequesteds()) {
+    auto requestedType = dyn_cast<MpiRequestedType>(requested.getType());
+    if (!requestedType)
+      return emitOptionalError(location,
+                               "expected '!comm.mpi.requested', but got ",
+                               requested.getType());
+    inferredReturnTypes.push_back(requestedType.getBufferType());
+  }
+  return success();
+}
+
 LogicalResult MpiWaitallOp::verify() {
   if (getRequesteds().empty())
     return emitOpError("expected at least one request");
-
-  if (getRequesteds().size() != getBuffers().size())
-    return emitOpError("expected one result per request, but got ")
-           << getBuffers().size() << " results for " << getRequesteds().size()
-           << " requests";
-
-  for (auto [i, requested, buffer] :
-       llvm::enumerate(getRequesteds(), getBuffers())) {
-    auto bufferType =
-        cast<MpiRequestedType>(requested.getType()).getBufferType();
-    if (buffer.getType() != bufferType)
-      return emitOpError("expected result #")
-             << i << " to be " << bufferType << ", but got "
-             << buffer.getType();
-  }
-
   return success();
 }
 

@@ -3,6 +3,7 @@
 
 include "Dialect.td"
 
+include "mlir/Interfaces/InferTypeOpInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 
 include "Utils.td"
@@ -130,14 +131,14 @@ def MpiWaitOp : Comm_Op<"mpi.wait", [
   let assemblyFormat = "$requested attr-dict `:` qualified(type($requested))";
 }
 
-def MpiWaitallOp : Comm_Op<"mpi.waitall", []> {
+def MpiWaitallOp : Comm_Op<"mpi.waitall", [InferTypeOpAdaptor]> {
   let summary = "Equivalent to `MPI_Waitall`";
   let description = [{
     Completes the requests and returns the buffers they hold, in the same order.
   }];
   let arguments = (ins Variadic<MpiRequested> : $requesteds);
   let results = (outs Variadic<AnyTensor> : $buffers);
-  let assemblyFormat = "$requesteds attr-dict `:` functional-type($requesteds, $buffers)";
+  let assemblyFormat = "$requesteds attr-dict `:` qualified(type($requesteds))";
   let hasVerifier = 1;
 }
 

@@ -3,7 +3,7 @@
 // RUN: enzymexlamlir-opt --map-symbol="symbols=MPI_STATUSES_IGNORE=0x0" --lower-comm-to-jit="mpi_request_width=32" %s -split-input-file | FileCheck %s --check-prefix=JIT32
 
 func.func @single(%req : !comm.mpi.requested<tensor<4xf32>>) -> tensor<4xf32> {
-    %0 = comm.mpi.waitall %req : (!comm.mpi.requested<tensor<4xf32>>) -> tensor<4xf32>
+    %0 = comm.mpi.waitall %req : !comm.mpi.requested<tensor<4xf32>>
     return %0 : tensor<4xf32>
 }
 
@@ -27,7 +27,7 @@ func.func @single(%req : !comm.mpi.requested<tensor<4xf32>>) -> tensor<4xf32> {
 // -----
 
 func.func @multiple(%req1 : !comm.mpi.requested<tensor<4xf32>>, %req2 : !comm.mpi.requested<tensor<8xi32>>) -> (tensor<4xf32>, tensor<8xi32>) {
-    %0:2 = comm.mpi.waitall %req1, %req2 : (!comm.mpi.requested<tensor<4xf32>>, !comm.mpi.requested<tensor<8xi32>>) -> (tensor<4xf32>, tensor<8xi32>)
+    %0:2 = comm.mpi.waitall %req1, %req2 : !comm.mpi.requested<tensor<4xf32>>, !comm.mpi.requested<tensor<8xi32>>
     return %0#0, %0#1 : tensor<4xf32>, tensor<8xi32>
 }
 

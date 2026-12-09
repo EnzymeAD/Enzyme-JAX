@@ -7,7 +7,7 @@ func.func @interleaved_comm(%buffer: tensor<4xf64>, %dst: tensor<i32>, %tag: ten
   %request = comm.mpi.isend %buffer, %dst, %tag, %comm : (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<4xf64>>
   comm.mpi.send %buffer, %dst, %tag, %comm : tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm
   // expected-error @+1 {{mpi.waitall is not in a form supported by MPI-to-NCCL legalization}}
-  %synced = comm.mpi.waitall %request : (!comm.mpi.requested<tensor<4xf64>>) -> tensor<4xf64>
+  %synced = comm.mpi.waitall %request : !comm.mpi.requested<tensor<4xf64>>
   return %synced : tensor<4xf64>
 }
 
@@ -21,6 +21,6 @@ func.func @dynamic_tags(%a: tensor<4xf64>, %b: tensor<4xf64>, %peer: tensor<i32>
   %ra = comm.mpi.isend %a, %peer, %tag, %comm : (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<4xf64>>
   %rb = comm.mpi.isend %b, %peer, %c1, %comm : (tensor<4xf64>, tensor<i32>, tensor<i32>, !comm.mpi.comm) -> !comm.mpi.requested<tensor<4xf64>>
   // expected-error @+1 {{mpi.waitall is not in a form supported by MPI-to-NCCL legalization}}
-  %synced:2 = comm.mpi.waitall %ra, %rb : (!comm.mpi.requested<tensor<4xf64>>, !comm.mpi.requested<tensor<4xf64>>) -> (tensor<4xf64>, tensor<4xf64>)
+  %synced:2 = comm.mpi.waitall %ra, %rb : !comm.mpi.requested<tensor<4xf64>>, !comm.mpi.requested<tensor<4xf64>>
   return
 }
