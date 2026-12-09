@@ -19,6 +19,16 @@ package(
     default_visibility = ["//:__subpackages__"],
 )
 
+# The binaries below contain close to a million weak C++ definitions (template
+# and inline instantiations). An executable exports them by default, which
+# makes dyld coalesce each one against every loaded image at startup and costs
+# seconds per launch. Exporting only the entry point lets the static linker
+# resolve them all instead.
+EXECUTABLE_LINKOPTS = select({
+    "@platforms//os:macos": ["-Wl,-exported_symbol,_main"],
+    "//conditions:default": [],
+})
+
 py_package(
     name = "enzyme_jax_data",
     # Only include these Python packages.
@@ -41,6 +51,7 @@ cc_binary(
         "-Wno-unused-variable",
         "-Wno-return-type",
     ],
+    linkopts = EXECUTABLE_LINKOPTS,
     visibility = ["//visibility:public"],
     deps = [
         "//src/enzyme_ad/jax:RegistryUtils",
@@ -84,6 +95,7 @@ cc_binary(
         "-Wno-unused-variable",
         "-Wno-return-type",
     ],
+    linkopts = EXECUTABLE_LINKOPTS,
     visibility = ["//visibility:public"],
     deps = [
         "//src/enzyme_ad/jax:RegistryUtils",
