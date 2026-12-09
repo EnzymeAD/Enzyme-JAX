@@ -37384,6 +37384,23 @@ struct ConcatenateBroadcastInDim
         return failure();
     }
 
+    // Otherwise a broadcast is left around the concatenation. When it expands
+    // nothing, and only reorders the dimensions and inserts unit ones,
+    // transpose_like_broadcast_concat moves it straight back onto the
+    // operands, where broadcast_reshape folds the views made below into it,
+    // giving the input again. The check on the first operand above does not
+    // see this when that operand is a splat constant, or a permutation that
+    // keeps its unit dimensions.
+    if (!hoist && !expanded && (int64_t)dims.size() != op.getType().getRank() &&
+        !isIotaRange(dims)) {
+      bool expands = false;
+      for (int64_t d = 0, e = op.getType().getRank(); d < e; d++)
+        if (!llvm::is_contained(dims, d) && op.getType().getDimSize(d) != 1)
+          expands = true;
+      if (!expands)
+        return failure();
+    }
+
     // Views only: the rest reordered by a transpose (its expanded unit
     // dimensions dropped by a reshape first), or reshaped where it is only
     // those dimensions that differ (to the stacked shape directly when the
