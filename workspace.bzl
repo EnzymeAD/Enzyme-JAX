@@ -21,16 +21,6 @@ XLA_PATCHES = [
     sed -i.bak0 "s|clang/18/include|clang/22/include|g" third_party/gpus/rocm_configure.bzl
     """,
     """
-    # The hermetic rocm toolchain compiles through the repository's own
-    # rocm_dist copy of hipcc, whose resource headers the crosstool never
-    # declared: the absolute-path inclusion check then rejects every
-    # device compile. Declare that resource directory both by package
-    # token and by its resolved path, since the dependency file can
-    # spell it either way depending on how the distribution was reached.
-    sed -i.bak1 "s|cxx_builtin_include_directories = _LOCAL_CLANG.include_directories,|cxx_builtin_include_directories = _LOCAL_CLANG.include_directories + [\\\"%package(@local_config_rocm//rocm)%/rocm_dist/lib/llvm/lib/clang/22/include\\\", \\\"%{hipcc_resource_dir}\\\", \\\"%{hipcc_resource_dir_realpath}\\\"],|" third_party/gpus/crosstool/BUILD.rocm.tpl
-    perl -0777 -pi -e 's|(tpl_paths\\["crosstool:BUILD\\.rocm"\\],\\s*\\{)|$1\\n            "%{hipcc_resource_dir}": str(repository_ctx.path("rocm/rocm_dist/lib/llvm/lib/clang/22/include")),\\n            "%{hipcc_resource_dir_realpath}": str(repository_ctx.path("rocm/rocm_dist/lib/llvm/lib/clang/22/include").realpath),|' third_party/gpus/rocm_configure.bzl
-    """,
-    """
     sed -i.bak0 "s/#include \\"xla\\/mosaic\\/dialect\\/tpu\\/tpu_enums.h.inc/#undef ARG_MAX\\n#include \\"xla\\/mosaic\\/dialect\\/tpu\\/tpu_enums.h.inc/g" xla/mosaic/dialect/tpu/tpu_dialect.h
     """,
     """

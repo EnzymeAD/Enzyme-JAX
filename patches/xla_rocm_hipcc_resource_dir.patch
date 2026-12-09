@@ -1,0 +1,54 @@
+diff --git a/third_party/gpus/crosstool/BUILD.rocm.tpl b/third_party/gpus/crosstool/BUILD.rocm.tpl
+index 328d3d0..63201e4 100644
+--- a/third_party/gpus/crosstool/BUILD.rocm.tpl
++++ b/third_party/gpus/crosstool/BUILD.rocm.tpl
+@@ -80,7 +80,11 @@ cc_toolchain_config(
+     coverage_link_flags = ["--coverage"],
+     cpu = "local",
+     # Include directories detected from local clang + ROCm includes
+-    cxx_builtin_include_directories = _LOCAL_CLANG.include_directories,
++    cxx_builtin_include_directories = _LOCAL_CLANG.include_directories + [
++        "%package(@local_config_rocm//rocm)%/rocm_dist/lib/llvm/lib/clang/%{hipcc_resource_version}/include",
++        "%{hipcc_resource_dir}",
++        "%{hipcc_resource_dir_realpath}",
++    ],
+     cxx_flags = ["-std=c++17"],
+     dbg_compile_flags = ["-g"],
+     host_compiler_path = "clang/bin/crosstool_wrapper_driver_is_not_gcc",
+diff --git a/third_party/gpus/rocm_configure.bzl b/third_party/gpus/rocm_configure.bzl
+index 6970995..10425bd 100644
+--- a/third_party/gpus/rocm_configure.bzl
++++ b/third_party/gpus/rocm_configure.bzl
+@@ -449,6 +449,15 @@ def _setup_rocm_distro_dir(repository_ctx):
+     repository_ctx.report_progress("Downloading hermetic ROCm distribution: {}".format(rocm_distro_version))
+     return _setup_rocm_distro_dir_impl(repository_ctx, rocm_redist[rocm_distro_version])
+ 
++def _hipcc_resource_dir(repository_ctx):
++    """Returns the directory of the resource headers of the distribution's clang.
++
++    hipcc compiles device code with them, so the crosstool has to declare them
++    as builtin includes. Their directory is named after the clang version.
++    """
++    versions = repository_ctx.path("rocm/rocm_dist/lib/llvm/lib/clang").readdir()
++    return sorted(versions, key = lambda path: path.basename)[-1].get_child("include")
++
+ def _create_local_rocm_repository(repository_ctx):
+     """Creates the repository containing files set up to build with ROCm."""
+ 
+@@ -499,10 +508,16 @@ def _create_local_rocm_repository(repository_ctx):
+     )
+ 
+     # Only expand template variables in the BUILD file
++    hipcc_resource_dir = _hipcc_resource_dir(repository_ctx)
+     repository_ctx.template(
+         "crosstool/BUILD",
+         tpl_paths["crosstool:BUILD.rocm"],
+         {
++            "%{hipcc_resource_version}": hipcc_resource_dir.dirname.basename,
++            "%{hipcc_resource_dir}": str(hipcc_resource_dir),
++            # A dependency file can name the headers by the resolved path of a
++            # distribution that is symlinked into the repository.
++            "%{hipcc_resource_dir_realpath}": str(hipcc_resource_dir.realpath),
+             "%{host_compiler_prefix}": get_host_environ(
+                 repository_ctx,
+                 _GCC_HOST_COMPILER_PREFIX,
