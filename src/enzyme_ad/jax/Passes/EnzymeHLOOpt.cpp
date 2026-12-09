@@ -33595,8 +33595,8 @@ struct SliceRotate final
 };
 
 struct SquareAbsSimplify
-    : public CheckedOpRewritePattern<stablehlo::MulOp, SquareAbsSimplify> {
-  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+    : public NoNanCheckedOpRewritePattern<stablehlo::MulOp, SquareAbsSimplify> {
+  using NoNanCheckedOpRewritePattern::NoNanCheckedOpRewritePattern;
 
   LogicalResult matchAndRewriteImpl(stablehlo::MulOp op,
                                     PatternRewriter &rewriter) const {
@@ -33621,6 +33621,11 @@ struct SquareAbsSimplify
       if (!isOnlyUsedInOperation(absOp, op)) {
         return failure();
       }
+      // with z = inf + i*nan calculating abs(inf, nan) = inf,
+      // but real(z)^2 + imag(z)^2 = nan
+      if (!canApplyNoNanPattern(allowOnFloatingPointMath, op.getType(), op,
+                                rewriter))
+        return failure();
       auto real = stablehlo::RealOp::create(rewriter, op.getLoc(), operand);
       auto imag = stablehlo::ImagOp::create(rewriter, op.getLoc(), operand);
       auto realSq = stablehlo::MulOp::create(rewriter, op.getLoc(), real, real);
@@ -46160,6 +46165,14 @@ void mlir::transform::addCommonCompareExpressionRewrite(
                                                   &context, benefit);
 }
 
+void mlir::transform::addSquareAbsSimplify(RewritePatternSet &patterns,
+                                           bool allowOnFloatingPointMath,
+                                           MLIRContext &context,
+                                           PatternBenefit benefit) {
+  patterns.insert<SquareAbsSimplify>(allowOnFloatingPointMath, &context,
+                                     benefit);
+}
+
 void mlir::transform::addNoNanSelfSubSimplify(RewritePatternSet &patterns,
                                               bool allowOnFloatingPointMath,
                                               MLIRContext &context,
@@ -46634,11 +46647,11 @@ struct EnzymeHLOOptPass
       patterns.add<AllFiniteIsFinite, AllFiniteIsInf, AllFiniteIsPosInf,
                    AllFiniteIsNegInf>(context);
 
-    patterns
-        .add<NoNanCompareSimplify, NoNanSelfSubSimplify, NoNanAddSubSimplify,
-             NoNanMulSimplify, NoNanDivSimplify, NoNanCompareAbs,
-             AbsOfExpSimplify, NotCompare, CommonCompareExpressionRewrite>(
-            (no_nan || all_finite), context);
+    patterns.add<NoNanCompareSimplify, NoNanSelfSubSimplify,
+                 NoNanAddSubSimplify, NoNanMulSimplify, NoNanDivSimplify,
+                 NoNanCompareAbs, AbsOfExpSimplify, NotCompare,
+                 CommonCompareExpressionRewrite, SquareAbsSimplify>(
+        (no_nan || all_finite), context);
     patterns.add<DotGeneralSimplify>((no_nan || all_finite), context,
                                      PatternBenefit(65000));
 
@@ -46731,7 +46744,6 @@ struct EnzymeHLOOptPass
         BroadcastIota,
         BroadcastCompare,
         SliceInternal,
-        SquareAbsSimplify,
         DivideDivideSimplify,
         ConcatReshapeSlice,
         ConcatBroadcastSlice,

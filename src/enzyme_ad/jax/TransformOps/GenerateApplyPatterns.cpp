@@ -194,6 +194,7 @@ LogicalResult parseTransform(OpBuilder &builder, Location loc,
           opName == "no_nan_compare_abs" || opName == "abs_of_exp_simplify" ||
           opName == "dot_general_simplify" || opName == "not_compare" ||
           opName == "common_compare_expression_rewrite" ||
+          opName == "square_abs_simplify" ||
           opName == "self_subtract_to_convolution_like" ||
           opName == "self_add_to_convolution_like" ||
           opName == "self_mul_to_convolution_like")
