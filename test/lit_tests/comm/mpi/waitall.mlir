@@ -28,7 +28,8 @@ func.func @no_requests() {
 // -----
 
 func.func @extra_result(%req : !comm.mpi.requested<tensor<4xf32>>) -> (tensor<4xf32>, tensor<4xf32>) {
-    // expected-error @+1 {{are incompatible with return type(s) of operation}}
+    // expected-error @+2 {{are incompatible with return type(s) of operation}}
+    // expected-error @+1 {{failed to infer returned types}}
     %0:2 = "comm.mpi.waitall"(%req) : (!comm.mpi.requested<tensor<4xf32>>) -> (tensor<4xf32>, tensor<4xf32>)
     return %0#0, %0#1 : tensor<4xf32>, tensor<4xf32>
 }
@@ -36,7 +37,17 @@ func.func @extra_result(%req : !comm.mpi.requested<tensor<4xf32>>) -> (tensor<4x
 // -----
 
 func.func @mismatched_buffer(%req : !comm.mpi.requested<tensor<4xf32>>) -> tensor<8xf32> {
-    // expected-error @+1 {{are incompatible with return type(s) of operation}}
+    // expected-note @+1 {{prior use here}}
+    %0 = comm.mpi.waitall %req : !comm.mpi.requested<tensor<4xf32>>
+    // expected-error @+1 {{expects different type than prior uses}}
+    return %0 : tensor<8xf32>
+}
+
+// -----
+
+func.func @mismatched_buffer_generic_syntax(%req : !comm.mpi.requested<tensor<4xf32>>) -> tensor<8xf32> {
+    // expected-error @+2 {{op inferred type(s) 'tensor<4xf32>' are incompatible with return type(s) of operation 'tensor<8xf32>'}}
+    // expected-error @+1 {{failed to infer returned types}}
     %0 = "comm.mpi.waitall"(%req) : (!comm.mpi.requested<tensor<4xf32>>) -> tensor<8xf32>
     return %0 : tensor<8xf32>
 }
