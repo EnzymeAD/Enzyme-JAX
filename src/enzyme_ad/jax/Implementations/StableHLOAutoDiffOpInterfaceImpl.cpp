@@ -1631,7 +1631,6 @@ public:
       for (auto &&[active, operand] :
            llvm::zip(operandsActive, term->getOperands())) {
         if (active) {
-          // A constant yielded value takes no adjoint.
           if (!gutils->isConstantValue(operand))
             gutils->addToDiffe(operand, body->getArgument(revIdx), bodyBuilder);
           revIdx++;
