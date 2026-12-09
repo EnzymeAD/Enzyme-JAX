@@ -50,6 +50,21 @@ TEST_F(LinkableRuntimeTest, FreeNullIsNoOp) {
   reactantXLAFree(&runtime_, nullptr);
 }
 
+TEST_F(LinkableRuntimeTest, GetClientAndDeviceReturnActiveHandle) {
+  EXPECT_EQ(reactantXLAGetClient(nullptr), nullptr);
+  EXPECT_EQ(reactantXLAGetDevice(nullptr), -1);
+
+  LinkableRuntime *empty = nullptr;
+  EXPECT_EQ(reactantXLAGetClient(&empty), nullptr);
+  EXPECT_EQ(reactantXLAGetDevice(&empty), -1);
+
+  void *client = reactantXLAGetClient(&runtime_);
+  ASSERT_NE(client, nullptr);
+  int device_id = reactantXLAGetDevice(&runtime_);
+  EXPECT_EQ(device_id, 0);
+  EXPECT_NE(ClientGetDevice(client, device_id), nullptr);
+}
+
 TEST_F(LinkableRuntimeTest, MallocMemcpyHostDeviceAndDeviceToDevice) {
   uint64_t size_in_bytes = 64;
   void *device_a = reactantXLAMalloc(&runtime_, XlaPrimitiveType::kS8,
