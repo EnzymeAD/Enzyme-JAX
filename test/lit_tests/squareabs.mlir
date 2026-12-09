@@ -21,8 +21,8 @@ func.func @squareabscomplex(%arg0: tensor<2x2xcomplex<f32>>) -> tensor<2x2xf32> 
 }
 
 // CHECK: func.func @squareabscomplex(%arg0: tensor<2x2xcomplex<f32>>) -> tensor<2x2xf32>
-// NAN-NEXT:     %0 = stablehlo.abs %arg0 : (tensor<2x2xcomplex<f32>>) -> tensor<2x2xf32>
-// NAN-NEXT:     %1 = stablehlo.multiply %0, %0 : tensor<2x2xf32>
+// NAN-NEXT:     %0 = stablehlo.abs %arg0 {enzymexla.finite = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<2x2xcomplex<f32>>) -> tensor<2x2xf32>
+// NAN-NEXT:     %1 = stablehlo.multiply %0, %0 {enzymexla.no_nan = [#enzymexla.guaranteed<NOTGUARANTEED>]} : tensor<2x2xf32>
 // NAN-NEXT:     return %1 : tensor<2x2xf32>
 // NONAN-NEXT:   %0 = stablehlo.real %arg0 : (tensor<2x2xcomplex<f32>>) -> tensor<2x2xf32>
 // NONAN-NEXT:   %1 = stablehlo.imag %arg0 : (tensor<2x2xcomplex<f32>>) -> tensor<2x2xf32>
