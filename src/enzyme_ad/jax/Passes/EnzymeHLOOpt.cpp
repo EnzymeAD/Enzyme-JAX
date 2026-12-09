@@ -39252,6 +39252,7 @@ struct DynamicPadToPad
                                  highs, interiors, inferred)) ||
           failed(stablehlo::refineReturnTypes(rewriter, op, inferred)))
         return failure();
+      rewriter.setInsertionPoint(op);
     }
 
     rewriter.replaceOpWithNewOp<stablehlo::PadOp>(
