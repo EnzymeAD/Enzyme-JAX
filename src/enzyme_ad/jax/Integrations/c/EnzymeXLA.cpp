@@ -1066,8 +1066,12 @@ static void addTransposePropagateUpPasses(std::vector<std::string> &list,
   }
 }
 
-static void addTransposePropagateDownPasses(std::vector<std::string> &list) {
-  list.push_back("reorder_elementwise_and_shape_op<16>");
+static void
+addTransposePropagateDownPasses(std::vector<std::string> &list,
+                                EnzymeXLAPropagateDirection reshapePropagate) {
+  list.push_back(
+      passWithBenefitAndArg("reorder_elementwise_and_shape_op", 16,
+                            reshapePropagate != ENZYMEXLA_PROPAGATE_DOWN));
   list.push_back("elementwise_all_transpose_operands_simplify");
   list.push_back("broadcasting_elementwise_all_transpose_operands_simplify");
   list.push_back("slice_transpose");
@@ -1233,7 +1237,7 @@ void enzymexlaGetTransformPassesList(
   if (options->transpose_propagate == ENZYMEXLA_PROPAGATE_UP) {
     addTransposePropagateUpPasses(list, aggressive);
   } else if (options->transpose_propagate == ENZYMEXLA_PROPAGATE_DOWN) {
-    addTransposePropagateDownPasses(list);
+    addTransposePropagateDownPasses(list, options->reshape_propagate);
   }
 
   // no_nan passes (always added, parameterized by flag)

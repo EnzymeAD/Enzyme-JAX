@@ -1859,7 +1859,7 @@ def ZeroExtentTensorCanonPatterns : EnzymeHLOPatternOp<
   let patterns = ["ZeroExtentTensorCanon"];
 }
 
-def ReorderElementwiseAndShapeOpPatterns : EnzymeHLOPatternOp<
+def ReorderElementwiseAndShapeOpPatterns : EnzymeHLOOptionalParameterPatternOp<
     "reorder_elementwise_and_shape_op"> {
   let patterns = ["ReorderElementwiseAndShapeOp"];
 }

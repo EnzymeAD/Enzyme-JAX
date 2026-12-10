@@ -28663,7 +28663,18 @@ struct ZeroExtentTensorCanon final : RewritePattern {
 struct ReorderElementwiseAndShapeOp final
     : CheckedOpTraitRewritePattern<OpTrait::Elementwise,
                                    ReorderElementwiseAndShapeOp> {
-  using CheckedOpTraitRewritePattern::CheckedOpTraitRewritePattern;
+  // 0: reshape, transpose, and broadcast (default)
+  // 1: transpose only (avoid fighting reshape_elementwise when
+  //    reshape_propagate != :down)
+  bool onlyTranspose;
+
+  ReorderElementwiseAndShapeOp(MLIRContext *context, PatternBenefit benefit = 1)
+      : CheckedOpTraitRewritePattern(context, benefit), onlyTranspose(false) {}
+
+  ReorderElementwiseAndShapeOp(int64_t onlyTranspose, MLIRContext *context,
+                               PatternBenefit benefit = 1)
+      : CheckedOpTraitRewritePattern(context, benefit),
+        onlyTranspose(onlyTranspose != 0) {}
 
   LogicalResult matchAndRewriteImpl(Operation *op,
                                     PatternRewriter &rewriter) const {
@@ -28675,11 +28686,16 @@ struct ReorderElementwiseAndShapeOp final
       return rewriter.notifyMatchFailure(
           op, "expected to have an op before elementise op");
 
-    if (!isa<stablehlo::ReshapeOp>(definingOp) &&
-        !isa<stablehlo::TransposeOp>(definingOp) &&
-        !isa<stablehlo::BroadcastOp>(definingOp))
+    if (onlyTranspose) {
+      if (!isa<stablehlo::TransposeOp>(definingOp))
+        return rewriter.notifyMatchFailure(
+            op, "defining operation is not a transpose");
+    } else if (!isa<stablehlo::ReshapeOp>(definingOp) &&
+               !isa<stablehlo::TransposeOp>(definingOp) &&
+               !isa<stablehlo::BroadcastOp>(definingOp)) {
       return rewriter.notifyMatchFailure(
           op, "defining operation of unexpected type");
+    }
 
     // Only reorder if the defining op has no other uses.
     if (!llvm::hasSingleElement(definingOp->getResult(0).getUses()))
