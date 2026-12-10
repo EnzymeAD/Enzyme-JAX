@@ -28675,9 +28675,14 @@ struct ReorderElementwiseAndShapeOp final
       return rewriter.notifyMatchFailure(
           op, "expected to have an op before elementise op");
 
+    auto isTransposeLikeBcast = [](Operation *defOp) {
+      auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(defOp);
+      return bcast && isTransposeReshapeLikeBroadcast(bcast);
+    };
     if (!isa<stablehlo::ReshapeOp>(definingOp) &&
         !isa<stablehlo::TransposeOp>(definingOp) &&
-        !isa<stablehlo::BroadcastOp>(definingOp))
+        !isa<stablehlo::BroadcastOp>(definingOp) &&
+        !isTransposeLikeBcast(definingOp))
       return rewriter.notifyMatchFailure(
           op, "defining operation of unexpected type");
 
@@ -34077,6 +34082,15 @@ struct ElementwiseReshapeLike
 
       if (!isa<stablehlo::ReshapeOp, stablehlo::BroadcastInDimOp>(defOp))
         return failure();
+
+      // Transpose-like broadcasts are governed by transpose propagation (not
+      // reshape propagation); moving them down here cycles with
+      // transpose_like_broadcast_elementwise when reshape_propagate = :down
+      // and transpose_propagate = :up.
+      if (auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(defOp)) {
+        if (isTransposeReshapeLikeBroadcast(bcast))
+          return failure();
+      }
 
       auto defOpOperation = defOp->getOperand(0).getDefiningOp();
       if (defOpOperation) {
