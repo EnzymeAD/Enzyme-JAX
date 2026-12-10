@@ -2214,18 +2214,22 @@ LogicalResult raiseAtomicRMW(Op rmw, PatternRewriter &rewriter) {
   assert(map.getNumInputs() == operands.size());
   auto alignment = rmw->template getAttrOfType<IntegerAttr>(
       memref::AllocOp::getAlignmentAttrStrName());
-  // The enzyme atomic names an ordering and fast-math flags, and the memref
-  // one does not. What memref.atomic_rmw means on its own is what its lowering
-  // gives it, which upstream MemRefToLLVM makes acq_rel, without flags.
+  // The enzyme atomic names an ordering, fast-math flags and a denormal flag,
+  // and the memref one does not. What memref.atomic_rmw means on its own is
+  // what its lowering gives it, which upstream MemRefToLLVM makes acq_rel,
+  // without flags.
   enzyme::Ordering ordering = enzyme::Ordering::acq_rel;
   arith::FastMathFlags fastmath = arith::FastMathFlags::none;
+  bool ignoreDenormalMode = false;
   if constexpr (std::is_same_v<Op, enzyme::AtomicRMWOp>) {
     ordering = rmw.getOrdering();
     fastmath = rmw.getFastmath();
+    ignoreDenormalMode = rmw.getIgnoreDenormalMode();
   }
   auto affineLoad = enzyme::AffineAtomicRMWOp::create(
       rewriter, rmw.getLoc(), rmw.getValue().getType(), rmw.getKind(), ordering,
-      rmw.getValue(), rmw.getMemref(), operands, map, alignment, fastmath);
+      rmw.getValue(), rmw.getMemref(), operands, map, alignment, fastmath,
+      ignoreDenormalMode);
   rmw.getResult().replaceAllUsesWith(affineLoad.getResult());
   rewriter.eraseOp(rmw);
   return success();
