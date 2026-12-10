@@ -1168,7 +1168,8 @@ struct CEnzymeAtomicRMWOpLowering
     rewriter.replaceOpWithNewOp<LLVM::AtomicRMWOp>(
         atomicOp, *maybeKind, dataPtr, adaptor.getValue(),
         convertAtomicOrdering(atomicOp.getOrdering()),
-        /*syncscope=*/StringRef(), atomicOp.getAlignment().value_or(0));
+        /*syncscope=*/StringRef(), atomicOp.getAlignment().value_or(0),
+        /*isVolatile=*/false, atomicOp.getIgnoreDenormalMode());
     return success();
   }
 };

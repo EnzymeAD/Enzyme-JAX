@@ -282,6 +282,8 @@ void *ReactantGetCompileOptions(size_t *size_in_bytes);
 void reactantXLAThrow(const char *message);
 void reactantXLAInit(LinkableRuntime **runtime, const char *backend);
 void reactantXLADeInit(LinkableRuntime **runtime);
+void *reactantXLAGetClient(LinkableRuntime **runtime);
+int reactantXLAGetDevice(LinkableRuntime **runtime);
 void *reactantXLAMalloc(LinkableRuntime **runtime, uint64_t primitive_type,
                         uint64_t rank, uint64_t *shape);
 void reactantXLAFree(LinkableRuntime **runtime, void *buffer);

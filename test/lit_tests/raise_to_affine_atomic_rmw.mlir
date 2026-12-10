@@ -55,3 +55,16 @@ module {
     return
   }
 }
+
+// -----
+
+module {
+  // CHECK-LABEL:   func.func @affine_denormal(
+  func.func @affine_denormal(%arg0: f32, %arg1: memref<f32>) {
+    affine.parallel (%arg2) = (0) to (4) {
+      // CHECK: enzyme.affine_atomic_rmw addf %{{.*}}, %{{.*}}, (#{{.*}}) [] monotonic ignore_denormal_mode : (f32, memref<f32>) -> f32
+      %0 = enzyme.atomic_rmw addf %arg0, %arg1[] monotonic ignore_denormal_mode : (f32, memref<f32>) -> f32
+    }
+    return
+  }
+}
