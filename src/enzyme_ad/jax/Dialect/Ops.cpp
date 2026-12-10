@@ -919,7 +919,7 @@ void LoadStorePointer2MemrefGEP<enzyme::AtomicRMWOp>::createNewOp(
   rewriter.replaceOpWithNewOp<enzyme::AtomicRMWOp>(
       op, op.getResult().getType(), op.getKindAttr(), op.getOrderingAttr(),
       op.getValue(), baseMemref, idxs, op.getAlignmentAttr(),
-      op.getFastmathAttr());
+      op.getFastmathAttr(), op.getIgnoreDenormalModeAttr());
 }
 
 template <>
@@ -978,7 +978,7 @@ void LoadStorePointer2MemrefGEP<enzyme::AffineAtomicRMWOp>::createNewOp(
       op, op.getResult().getType(), op.getKindAttr(),
       enzyme::OrderingAttr::get(op.getContext(), op.getOrdering()),
       op.getValue(), baseMemref, idxs, op.getAlignmentAttr(),
-      op.getFastmathAttr());
+      op.getFastmathAttr(), op.getIgnoreDenormalModeAttr());
 }
 
 /// Simplify load (pointer2memref(x)) to llvm.load x
