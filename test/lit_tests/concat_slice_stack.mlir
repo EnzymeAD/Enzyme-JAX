@@ -271,3 +271,84 @@ func.func @fewer_views(%x: tensor<4x1x8xf32>, %y: tensor<4x8xf32>) -> tensor<2x8
 
 // CHECK-LABEL: func.func @fewer_views(
 // CHECK: stablehlo.concatenate
+
+// Single window with extra trailing unit dimensions (1x10x1x1 -> 10x1x1) next
+// to a wide window read through transpose+reshape: the reshape's unit dim
+// mapping is ambiguous, so the single window resolves its run dim against the
+// wide carrier (dim 0, not trailing unit dim 2) and merges into one slice.
+func.func @single_and_wide_extra_unit_dims_up(%x: tensor<4x10x1x1xcomplex<f64>>) -> tensor<10x4x1xcomplex<f64>> {
+  %0 = stablehlo.slice %x [0:1, 0:10, 0:1, 0:1] : (tensor<4x10x1x1xcomplex<f64>>) -> tensor<1x10x1x1xcomplex<f64>>
+  %1 = stablehlo.reshape %0 : (tensor<1x10x1x1xcomplex<f64>>) -> tensor<10x1x1xcomplex<f64>>
+  %2 = stablehlo.transpose %x, dims = [1, 0, 2, 3] : (tensor<4x10x1x1xcomplex<f64>>) -> tensor<10x4x1x1xcomplex<f64>>
+  %3 = stablehlo.reshape %2 : (tensor<10x4x1x1xcomplex<f64>>) -> tensor<10x4x1xcomplex<f64>>
+  %4 = stablehlo.slice %3 [0:10, 1:4, 0:1] : (tensor<10x4x1xcomplex<f64>>) -> tensor<10x3x1xcomplex<f64>>
+  %5 = stablehlo.concatenate %1, %4, dim = 1 : (tensor<10x1x1xcomplex<f64>>, tensor<10x3x1xcomplex<f64>>) -> tensor<10x4x1xcomplex<f64>>
+  return %5 : tensor<10x4x1xcomplex<f64>>
+}
+
+// CHECK-LABEL: func.func @single_and_wide_extra_unit_dims_up(
+// CHECK-SAME: %[[X:[^ ,:)]+]]: tensor<4x10x1x1xcomplex<f64>>) -> tensor<10x4x1xcomplex<f64>> {
+// CHECK-NEXT: %[[T:[^ ,:)]+]] = stablehlo.transpose %[[X]], dims = [1, 0, 2, 3] : (tensor<4x10x1x1xcomplex<f64>>) -> tensor<10x4x1x1xcomplex<f64>>
+// CHECK-NEXT: %[[R:[^ ,:)]+]] = stablehlo.reshape %[[T]] : (tensor<10x4x1x1xcomplex<f64>>) -> tensor<10x4x1xcomplex<f64>>
+// CHECK-NEXT: return %[[R]] : tensor<10x4x1xcomplex<f64>>
+// CHECK-NEXT: }
+
+// Same pattern with slices below transpose (same slice operand, different views
+// on the pieces) and three pieces [0:1], [1:3], [3:4].
+func.func @single_and_wide_extra_unit_dims_down(%x: tensor<4x5x1x1xcomplex<f64>>) -> tensor<5x4x1xcomplex<f64>> {
+  %0 = stablehlo.slice %x [0:1, 0:5, 0:1, 0:1] : (tensor<4x5x1x1xcomplex<f64>>) -> tensor<1x5x1x1xcomplex<f64>>
+  %1 = stablehlo.reshape %0 : (tensor<1x5x1x1xcomplex<f64>>) -> tensor<5x1x1xcomplex<f64>>
+  %2 = stablehlo.slice %x [1:3, 0:5, 0:1, 0:1] : (tensor<4x5x1x1xcomplex<f64>>) -> tensor<2x5x1x1xcomplex<f64>>
+  %3 = stablehlo.transpose %2, dims = [1, 0, 2, 3] : (tensor<2x5x1x1xcomplex<f64>>) -> tensor<5x2x1x1xcomplex<f64>>
+  %4 = stablehlo.reshape %3 : (tensor<5x2x1x1xcomplex<f64>>) -> tensor<5x2x1xcomplex<f64>>
+  %5 = stablehlo.slice %x [3:4, 0:5, 0:1, 0:1] : (tensor<4x5x1x1xcomplex<f64>>) -> tensor<1x5x1x1xcomplex<f64>>
+  %6 = stablehlo.reshape %5 : (tensor<1x5x1x1xcomplex<f64>>) -> tensor<5x1x1xcomplex<f64>>
+  %7 = stablehlo.concatenate %1, %4, %6, dim = 1 : (tensor<5x1x1xcomplex<f64>>, tensor<5x2x1xcomplex<f64>>, tensor<5x1x1xcomplex<f64>>) -> tensor<5x4x1xcomplex<f64>>
+  return %7 : tensor<5x4x1xcomplex<f64>>
+}
+
+// CHECK-LABEL: func.func @single_and_wide_extra_unit_dims_down(
+// CHECK-SAME: %[[X:[^ ,:)]+]]: tensor<4x5x1x1xcomplex<f64>>) -> tensor<5x4x1xcomplex<f64>> {
+// CHECK-NEXT: %[[T:[^ ,:)]+]] = stablehlo.transpose %[[X]], dims = [1, 0, 2, 3] : (tensor<4x5x1x1xcomplex<f64>>) -> tensor<5x4x1x1xcomplex<f64>>
+// CHECK-NEXT: %[[R:[^ ,:)]+]] = stablehlo.reshape %[[T]] : (tensor<5x4x1x1xcomplex<f64>>) -> tensor<5x4x1xcomplex<f64>>
+// CHECK-NEXT: return %[[R]] : tensor<5x4x1xcomplex<f64>>
+// CHECK-NEXT: }
+
+// Two wide runs [0:2] and [2:4] reading the same base through different views
+// (transpose+reshape vs reshape+broadcast_in_dim) where trailing unit base dims
+// differ in layout: merges into one slice of the carrier's operand.
+func.func @two_wide_different_unit_layout(%x: tensor<4x10x1x1xcomplex<f64>>) -> tensor<10x4x1xcomplex<f64>> {
+  %0 = stablehlo.transpose %x, dims = [1, 0, 2, 3] : (tensor<4x10x1x1xcomplex<f64>>) -> tensor<10x4x1x1xcomplex<f64>>
+  %1 = stablehlo.reshape %0 : (tensor<10x4x1x1xcomplex<f64>>) -> tensor<10x4x1xcomplex<f64>>
+  %2 = stablehlo.slice %1 [0:10, 0:2, 0:1] : (tensor<10x4x1xcomplex<f64>>) -> tensor<10x2x1xcomplex<f64>>
+  %3 = stablehlo.reshape %x : (tensor<4x10x1x1xcomplex<f64>>) -> tensor<4x10xcomplex<f64>>
+  %4 = stablehlo.broadcast_in_dim %3, dims = [1, 0] : (tensor<4x10xcomplex<f64>>) -> tensor<10x4x1xcomplex<f64>>
+  %5 = stablehlo.slice %4 [0:10, 2:4, 0:1] : (tensor<10x4x1xcomplex<f64>>) -> tensor<10x2x1xcomplex<f64>>
+  %6 = stablehlo.concatenate %2, %5, dim = 1 : (tensor<10x2x1xcomplex<f64>>, tensor<10x2x1xcomplex<f64>>) -> tensor<10x4x1xcomplex<f64>>
+  return %6 : tensor<10x4x1xcomplex<f64>>
+}
+
+// CHECK-LABEL: func.func @two_wide_different_unit_layout(
+// CHECK-SAME: %[[X:[^ ,:)]+]]: tensor<4x10x1x1xcomplex<f64>>) -> tensor<10x4x1xcomplex<f64>> {
+// CHECK-NEXT: %[[T:[^ ,:)]+]] = stablehlo.transpose %[[X]], dims = [1, 0, 2, 3] : (tensor<4x10x1x1xcomplex<f64>>) -> tensor<10x4x1x1xcomplex<f64>>
+// CHECK-NEXT: %[[R:[^ ,:)]+]] = stablehlo.reshape %[[T]] : (tensor<10x4x1x1xcomplex<f64>>) -> tensor<10x4x1xcomplex<f64>>
+// CHECK-NEXT: return %[[R]] : tensor<10x4x1xcomplex<f64>>
+// CHECK-NEXT: }
+
+// Carrier whose outermost reshape inserts a trailing unit dimension (10x3 -> 10x3x1).
+func.func @reapply_trailing_unit_dim(%x: tensor<4x10xf64>) -> tensor<10x4x1xf64> {
+  %0 = stablehlo.slice %x [0:1, 0:10] : (tensor<4x10xf64>) -> tensor<1x10xf64>
+  %1 = stablehlo.reshape %0 : (tensor<1x10xf64>) -> tensor<10x1x1xf64>
+  %2 = stablehlo.slice %x [1:4, 0:10] : (tensor<4x10xf64>) -> tensor<3x10xf64>
+  %3 = stablehlo.transpose %2, dims = [1, 0] : (tensor<3x10xf64>) -> tensor<10x3xf64>
+  %4 = stablehlo.reshape %3 : (tensor<10x3xf64>) -> tensor<10x3x1xf64>
+  %5 = stablehlo.concatenate %1, %4, dim = 1 : (tensor<10x1x1xf64>, tensor<10x3x1xf64>) -> tensor<10x4x1xf64>
+  return %5 : tensor<10x4x1xf64>
+}
+
+// CHECK-LABEL: func.func @reapply_trailing_unit_dim(
+// CHECK-SAME: %[[X:[^ ,:)]+]]: tensor<4x10xf64>) -> tensor<10x4x1xf64> {
+// CHECK-NEXT: %[[T:[^ ,:)]+]] = stablehlo.transpose %[[X]], dims = [1, 0] : (tensor<4x10xf64>) -> tensor<10x4xf64>
+// CHECK-NEXT: %[[R:[^ ,:)]+]] = stablehlo.reshape %[[T]] : (tensor<10x4xf64>) -> tensor<10x4x1xf64>
+// CHECK-NEXT: return %[[R]] : tensor<10x4x1xf64>
+// CHECK-NEXT: }
