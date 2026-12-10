@@ -137,4 +137,18 @@ module {
     }
     return
   }
+
+// The accumulation after the loop keeps ignore_denormal_mode, without which
+// an f32 addf lowers to a compare-and-swap loop instead of a native atomic.
+
+// CHECK-LABEL:   func.func @ignore_denormal_mode(
+// CHECK:           %[[RED:.*]] = affine.parallel (%{{.*}}) = (0) to (128) reduce ("addf") -> (f32) {
+// CHECK:           enzyme.affine_atomic_rmw addf %[[RED]], %{{.*}}, ({{.*}}) [] monotonic ignore_denormal_mode : (f32, memref<f32>) -> f32
+  func.func @ignore_denormal_mode(%arr: memref<128xf32>, %acc: memref<f32>) {
+    affine.parallel (%i) = (0) to (128) {
+      %v = affine.load %arr[%i] : memref<128xf32>
+      %r = enzyme.affine_atomic_rmw addf %v, %acc, (#map) [] monotonic ignore_denormal_mode : (f32, memref<f32>) -> f32
+    }
+    return
+  }
 }

@@ -188,7 +188,8 @@ struct RaiseAtomicsToParallelReductions
       enzyme::AffineAtomicRMWOp::create(
           rewriter, op.getLoc(), op.getValue().getType(), op.getKind(),
           op.getOrdering(), reduced, op.getMemref(), op.getIndices(),
-          op.getMap(), op.getAlignmentAttr(), op.getFastmath());
+          op.getMap(), op.getAlignmentAttr(), op.getFastmath(),
+          op.getIgnoreDenormalMode());
       rewriter.eraseOp(op);
     }
 
