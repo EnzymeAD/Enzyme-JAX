@@ -3329,6 +3329,11 @@ static bool isTransposeReshapeLikeBroadcast(stablehlo::BroadcastInDimOp op) {
   return false;
 }
 
+static bool isTransposeReshapeLikeBroadcast(Operation *op) {
+  auto bcast = dyn_cast_or_null<stablehlo::BroadcastInDimOp>(op);
+  return bcast && isTransposeReshapeLikeBroadcast(bcast);
+}
+
 // reshape(gather(x, idx)) where every slice is one element (no offset
 // dimensions) and nothing is batched: the gather reads x at each position of
 // the index grid, so its reshape is the gather at the reshaped grid, with the
@@ -28675,14 +28680,10 @@ struct ReorderElementwiseAndShapeOp final
       return rewriter.notifyMatchFailure(
           op, "expected to have an op before elementise op");
 
-    auto isTransposeLikeBcast = [](Operation *defOp) {
-      auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(defOp);
-      return bcast && isTransposeReshapeLikeBroadcast(bcast);
-    };
     if (!isa<stablehlo::ReshapeOp>(definingOp) &&
         !isa<stablehlo::TransposeOp>(definingOp) &&
         !isa<stablehlo::BroadcastOp>(definingOp) &&
-        !isTransposeLikeBcast(definingOp))
+        !isTransposeReshapeLikeBroadcast(definingOp))
       return rewriter.notifyMatchFailure(
           op, "defining operation of unexpected type");
 
@@ -34087,10 +34088,8 @@ struct ElementwiseReshapeLike
       // reshape propagation); moving them down here cycles with
       // transpose_like_broadcast_elementwise when reshape_propagate = :down
       // and transpose_propagate = :up.
-      if (auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(defOp)) {
-        if (isTransposeReshapeLikeBroadcast(bcast))
-          return failure();
-      }
+      if (isTransposeReshapeLikeBroadcast(defOp))
+        return failure();
 
       auto defOpOperation = defOp->getOperand(0).getDefiningOp();
       if (defOpOperation) {
