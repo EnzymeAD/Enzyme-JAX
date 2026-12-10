@@ -90,3 +90,53 @@ module {
 // CHECK-NEXT:    %[[S:.+]] = stablehlo.slice %[[DUS]] [9:12, 3:11, 3:11] : (tensor<15x14x14xf64>) -> tensor<3x8x8xf64>
 // CHECK-NEXT:    return %[[S]] : tensor<3x8x8xf64>
 // CHECK-NEXT:  }
+
+// -----
+
+module {
+  func.func @strided(%in: tensor<1x14x22xf64>, %update: tensor<1x8x1xf64>) -> tensor<1x8x8xf64> {
+    %c0 = stablehlo.constant dense<0> : tensor<i32>
+    %c3 = stablehlo.constant dense<3> : tensor<i32>
+    %c19 = stablehlo.constant dense<19> : tensor<i32>
+    %dus = stablehlo.dynamic_update_slice %in, %update, %c0, %c3, %c19 : (tensor<1x14x22xf64>, tensor<1x8x1xf64>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x14x22xf64>
+    %s = stablehlo.slice %dus [0:1, 3:11, 4:20:2] : (tensor<1x14x22xf64>) -> tensor<1x8x8xf64>
+    return %s : tensor<1x8x8xf64>
+  }
+}
+
+// CHECK-LABEL: func.func @strided(
+// CHECK-SAME:    %[[IN:.*]]: tensor<1x14x22xf64>, %[[UPD:.*]]: tensor<1x8x1xf64>) -> tensor<1x8x8xf64> {
+// CHECK-DAG:     %[[C0:.*]] = stablehlo.constant dense<0> : tensor<i32>
+// CHECK-DAG:     %[[C15:.*]] = stablehlo.constant dense<15> : tensor<i32>
+// CHECK:         %[[SL_IN:.*]] = stablehlo.slice %[[IN]] [0:1, 3:11, 4:20] : (tensor<1x14x22xf64>) -> tensor<1x8x16xf64>
+// CHECK:         %[[SL_UPD:.*]] = stablehlo.slice %[[UPD]] [0:1, 0:8, 0:1] : (tensor<1x8x1xf64>) -> tensor<1x8x1xf64>
+// CHECK:         %[[DUS:.*]] = stablehlo.dynamic_update_slice %[[SL_IN]], %[[SL_UPD]], %[[C0]], %[[C0]], %[[C15]] : (tensor<1x8x16xf64>, tensor<1x8x1xf64>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<1x8x16xf64>
+// CHECK:         %[[RES:.*]] = stablehlo.slice %[[DUS]] [0:1, 0:8, 0:16:2] : (tensor<1x8x16xf64>) -> tensor<1x8x8xf64>
+// CHECK:         return %[[RES]] : tensor<1x8x8xf64>
+// CHECK:       }
+
+// -----
+
+module {
+  func.func @strided_multi(%in: tensor<24x16x1xf64>, %update: tensor<1x8x1xf64>) -> (tensor<8x8x1xf64>, tensor<8x8x1xf64>) {
+    %c0 = stablehlo.constant dense<0> : tensor<i32>
+    %c4 = stablehlo.constant dense<4> : tensor<i32>
+    %c20 = stablehlo.constant dense<20> : tensor<i32>
+    %dus = stablehlo.dynamic_update_slice %in, %update, %c20, %c4, %c0 : (tensor<24x16x1xf64>, tensor<1x8x1xf64>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<24x16x1xf64>
+    %s1 = stablehlo.slice %dus [4:20:2, 4:12, 0:1] : (tensor<24x16x1xf64>) -> tensor<8x8x1xf64>
+    %s2 = stablehlo.slice %dus [5:21:2, 4:12, 0:1] : (tensor<24x16x1xf64>) -> tensor<8x8x1xf64>
+    return %s1, %s2 : tensor<8x8x1xf64>, tensor<8x8x1xf64>
+  }
+}
+
+// CHECK-LABEL: func.func @strided_multi(
+// CHECK-SAME:    %[[IN:.*]]: tensor<24x16x1xf64>, %[[UPD:.*]]: tensor<1x8x1xf64>) -> (tensor<8x8x1xf64>, tensor<8x8x1xf64>) {
+// CHECK-DAG:     %[[C0:.*]] = stablehlo.constant dense<0> : tensor<i32>
+// CHECK-DAG:     %[[C16:.*]] = stablehlo.constant dense<16> : tensor<i32>
+// CHECK:         %[[SL_IN:.*]] = stablehlo.slice %[[IN]] [4:21, 4:12, 0:1] : (tensor<24x16x1xf64>) -> tensor<17x8x1xf64>
+// CHECK:         %[[SL_UPD:.*]] = stablehlo.slice %[[UPD]] [0:1, 0:8, 0:1] : (tensor<1x8x1xf64>) -> tensor<1x8x1xf64>
+// CHECK:         %[[DUS:.*]] = stablehlo.dynamic_update_slice %[[SL_IN]], %[[SL_UPD]], %[[C16]], %[[C0]], %[[C0]] : (tensor<17x8x1xf64>, tensor<1x8x1xf64>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<17x8x1xf64>
+// CHECK-DAG:     %[[R2:.*]] = stablehlo.slice %[[DUS]] [1:17:2, 0:8, 0:1] : (tensor<17x8x1xf64>) -> tensor<8x8x1xf64>
+// CHECK-DAG:     %[[R1:.*]] = stablehlo.slice %[[DUS]] [0:16:2, 0:8, 0:1] : (tensor<17x8x1xf64>) -> tensor<8x8x1xf64>
+// CHECK:         return %[[R1]], %[[R2]] : tensor<8x8x1xf64>, tensor<8x8x1xf64>
+// CHECK:       }

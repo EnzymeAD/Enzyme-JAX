@@ -18774,22 +18774,26 @@ struct DUSSliceSimplify final
         rewriter, loc, preSliceOperand, preSliceUpdate, newDusIndices);
 
     for (auto slice : slices) {
-      SmallVector<int64_t> starts(slice.getStartIndices());
-      SmallVector<int64_t> sizes(slice.getResult().getType().getShape());
-      SmallVector<int64_t> limits;
-      starts = llvm::map_to_vector(llvm::zip(starts, ignoredStart),
-                                   [](auto p) -> int64_t {
-                                     auto &[s, i] = p;
-                                     assert(s >= i);
-                                     return s - i;
-                                   });
-      limits =
-          llvm::map_to_vector(llvm::zip(starts, sizes), [](auto p) -> int64_t {
-            auto &[start, size] = p;
-            return start + size;
+      SmallVector<int64_t> starts = llvm::map_to_vector(
+          llvm::zip_equal(slice.getStartIndices(), ignoredStart),
+          [](auto p) -> int64_t {
+            auto [s, i] = p;
+            assert(s >= i);
+            return s - i;
           });
-      rewriter.replaceOpWithNewOp<stablehlo::SliceOp>(
+      SmallVector<int64_t> limits = llvm::map_to_vector(
+          llvm::zip_equal(slice.getLimitIndices(), ignoredStart),
+          [](auto p) -> int64_t {
+            auto [l, i] = p;
+            assert(l >= i);
+            return l - i;
+          });
+      auto resTy = slice.getType();
+      auto newSlice = rewriter.replaceOpWithNewOp<stablehlo::SliceOp>(
           slice, newDus, starts, limits, slice.getStrides());
+      assert(newSlice.getType() == resTy);
+      (void)newSlice;
+      (void)resTy;
     }
     rewriter.eraseOp(dusOp);
 
