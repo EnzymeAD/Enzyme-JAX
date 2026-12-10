@@ -61,6 +61,46 @@ module attributes {gpu.container_module} {
     }
   }
 
+  // CHECK-LABEL: gpu.module @atomic attributes {dlti.dl_spec = #dlti.dl_spec<index = 32 : i64>}
+  gpu.module @atomic {
+    gpu.func @kernel(%mem: memref<?xf32>, %v: f32) kernel attributes {known_block_size = array<i32: 32, 1, 1>, known_grid_size = array<i32: 1, 1, 1>} {
+      %tid = gpu.thread_id x
+      %r = enzyme.atomic_rmw addf %v, %mem[%tid] monotonic : (f32, memref<?xf32>) -> f32
+      gpu.return
+    }
+  }
+
+  // The accesses through a subview are offset by the offset of the subview.
+  // CHECK-LABEL: gpu.module @subview attributes {dlti.dl_spec = #dlti.dl_spec<index = 32 : i64>}
+  gpu.module @subview {
+    gpu.func @kernel(%mem: memref<32x128x9xf32>) kernel attributes {known_block_size = array<i32: 128, 1, 1>, known_grid_size = array<i32: 32, 1, 1>} {
+      %c0 = arith.constant 0 : index
+      %c8 = arith.constant 8 : index
+      %bid = gpu.block_id x
+      %tid = gpu.thread_id x
+      %sub = memref.subview %mem[%bid, %tid, 0] [1, 1, 9] [1, 1, 1] : memref<32x128x9xf32> to memref<1x1x9xf32, strided<[1152, 9, 1], offset: ?>>
+      %v = memref.load %sub[%c0, %c0, %c8] : memref<1x1x9xf32, strided<[1152, 9, 1], offset: ?>>
+      memref.store %v, %sub[%c0, %c0, %c0] : memref<1x1x9xf32, strided<[1152, 9, 1], offset: ?>>
+      gpu.return
+    }
+  }
+
+  // Each offset of the subview fits, but the element offset of its result does
+  // not.
+  // CHECK-LABEL: gpu.module @subview_offset {
+  gpu.module @subview_offset {
+    gpu.func @kernel(%mem: memref<65536x65536xf32>) kernel attributes {known_block_size = array<i32: 64, 1, 1>, known_grid_size = array<i32: 65536, 1, 1>} {
+      %c0 = arith.constant 0 : index
+      %bid = gpu.block_id x
+      %tid = gpu.thread_id x
+      // expected-remark @below {{GPU module 'subview_offset' keeps its index bitwidth: subview offset may not fit in i32}}
+      %sub = memref.subview %mem[%bid, %tid] [1, 1] [1, 1] : memref<65536x65536xf32> to memref<1x1xf32, strided<[65536, 1], offset: ?>>
+      %v = memref.load %sub[%c0, %c0] : memref<1x1xf32, strided<[65536, 1], offset: ?>>
+      memref.store %v, %mem[%c0, %c0] : memref<65536x65536xf32>
+      gpu.return
+    }
+  }
+
   // CHECK-LABEL: gpu.module @unknown_arg {
   gpu.module @unknown_arg {
     // expected-remark @below {{GPU module 'unknown_arg' keeps its index bitwidth: index value in [-9223372036854775808, 9223372036854775807] may not fit in i32}}

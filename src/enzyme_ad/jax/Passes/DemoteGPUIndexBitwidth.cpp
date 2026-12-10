@@ -23,6 +23,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "Enzyme/MLIR/Dialect/Ops.h"
 #include "mlir/Analysis/DataFlow/IntegerRangeAnalysis.h"
 #include "mlir/Analysis/DataFlow/Utils.h"
 #include "mlir/Analysis/DataFlowFramework.h"
@@ -34,6 +35,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Interfaces/LoopLikeInterface.h"
@@ -48,6 +50,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 
 namespace mlir {
@@ -170,29 +173,84 @@ private:
     return success();
   }
 
+  /// Returns the largest magnitude `value` takes, or std::nullopt if no
+  /// execution computes it.
+  std::optional<uint64_t> getMaxMagnitude(OpFoldResult value) const {
+    if (std::optional<int64_t> constant = getConstantIntValue(value))
+      return static_cast<uint64_t>(std::abs(*constant));
+    const ConstantIntRanges *range = getRange(cast<Value>(value));
+    if (!range)
+      return std::nullopt;
+    return getMaxMagnitude(*range);
+  }
+
+  /// Returns the largest magnitude of the element offset of `memref`, which a
+  /// memref lowered to a descriptor holds in the index type, or failure if it
+  /// is unknown.
+  FailureOr<uint64_t> getMaxOffset(Value memref) const {
+    SmallVector<int64_t> strides;
+    int64_t offset;
+    if (failed(cast<MemRefType>(memref.getType())
+                   .getStridesAndOffset(strides, offset)))
+      return failure();
+    if (!ShapedType::isDynamic(offset))
+      return static_cast<uint64_t>(std::abs(offset));
+    auto subview = memref.getDefiningOp<memref::SubViewOp>();
+    if (!subview ||
+        failed(subview.getSourceType().getStridesAndOffset(strides, offset)) ||
+        llvm::any_of(strides, ShapedType::isDynamic))
+      return failure();
+    FailureOr<uint64_t> bound = getMaxOffset(subview.getSource());
+    if (failed(bound))
+      return failure();
+    for (auto [subviewOffset, stride] :
+         llvm::zip_equal(subview.getMixedOffsets(), strides)) {
+      std::optional<uint64_t> maxOffset = getMaxMagnitude(subviewOffset);
+      // The subview is dead, and so are the accesses through it.
+      if (!maxOffset)
+        return uint64_t(0);
+      *bound = llvm::SaturatingMultiplyAdd(
+          *maxOffset, static_cast<uint64_t>(std::abs(stride)), *bound);
+    }
+    return bound;
+  }
+
   /// Checks a memory access. A memref lowered to a descriptor linearizes the
   /// indices of the access into an element offset in the index type, so the
   /// offset has to fit as well.
-  LogicalResult checkAccess(Operation *op, MemRefType type,
-                            ValueRange indices) {
+  LogicalResult checkAccess(Operation *op, Value memref, ValueRange indices) {
     SmallVector<int64_t> strides;
     int64_t offset;
-    if (failed(type.getStridesAndOffset(strides, offset)) ||
-        ShapedType::isDynamic(offset) ||
+    FailureOr<uint64_t> bound = getMaxOffset(memref);
+    if (failed(bound) ||
+        failed(cast<MemRefType>(memref.getType())
+                   .getStridesAndOffset(strides, offset)) ||
         llvm::any_of(strides, ShapedType::isDynamic))
       return fail(op, "memory access with a dynamic layout");
-    uint64_t bound = std::abs(offset);
     for (auto [index, stride] : llvm::zip_equal(indices, strides)) {
       const ConstantIntRanges *range = getRange(index);
       // The access is dead.
       if (!range)
         return success();
-      bound = llvm::SaturatingMultiplyAdd(
+      *bound = llvm::SaturatingMultiplyAdd(
           getMaxMagnitude(*range), static_cast<uint64_t>(std::abs(stride)),
-          bound);
+          *bound);
     }
-    if (bound > kDemotedMax)
+    if (*bound > kDemotedMax)
       return fail(op, "linearized memory access offset may not fit in i32");
+    return success();
+  }
+
+  /// Checks a subview, whose lowering computes the offset of its result, and
+  /// the strides of its result if they are dynamic, in the index type.
+  LogicalResult checkSubView(memref::SubViewOp subview) {
+    if (llvm::any_of(subview.getStaticStrides(), ShapedType::isDynamic))
+      return fail(subview, "subview with dynamic strides");
+    FailureOr<uint64_t> bound = getMaxOffset(subview.getResult());
+    if (failed(bound))
+      return fail(subview, "subview of a memref with a dynamic layout");
+    if (*bound > kDemotedMax)
+      return fail(subview, "subview offset may not fit in i32");
     return success();
   }
 
@@ -306,21 +364,24 @@ private:
   LogicalResult checkSemantics(Operation *op) {
     return TypeSwitch<Operation *, LogicalResult>(op)
         .Case([&](memref::LoadOp load) {
-          return checkAccess(op, load.getMemRefType(), load.getIndices());
+          return checkAccess(op, load.getMemRef(), load.getIndices());
         })
         .Case([&](memref::StoreOp store) {
-          return checkAccess(op, store.getMemRefType(), store.getIndices());
+          return checkAccess(op, store.getMemRef(), store.getIndices());
         })
         .Case([&](memref::AtomicRMWOp rmw) {
-          return checkAccess(op, rmw.getMemRefType(), rmw.getIndices());
+          return checkAccess(op, rmw.getMemref(), rmw.getIndices());
         })
         .Case([&](memref::GenericAtomicRMWOp rmw) {
-          return checkAccess(op, rmw.getMemref().getType(), rmw.getIndices());
+          return checkAccess(op, rmw.getMemref(), rmw.getIndices());
+        })
+        .Case([&](enzyme::AtomicRMWOp rmw) {
+          return checkAccess(op, rmw.getMemref(), rmw.getIndices());
         })
         .Case([&](memref::PrefetchOp prefetch) {
-          return checkAccess(op, prefetch.getMemRefType(),
-                             prefetch.getIndices());
+          return checkAccess(op, prefetch.getMemref(), prefetch.getIndices());
         })
+        .Case([&](memref::SubViewOp subview) { return checkSubView(subview); })
         .Case([&](memref::AllocaOp alloca) {
           return checkAlloc(op, alloca.getType(), alloca.getDynamicSizes());
         })
