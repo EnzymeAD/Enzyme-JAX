@@ -5674,7 +5674,7 @@ struct DUSSinkSlicesComm
     }
 
     static void copySharding(Value from, Value to) {
-      if (auto sharding = sdy::getSharding(from))
+      if (auto sharding = getEffectiveSharding(from))
         sdy::setSharding(to, sharding);
     }
 
@@ -5696,7 +5696,7 @@ struct DUSSinkSlicesComm
       int64_t a = starts[dim], b = limits[dim], m = xTy.getDimSize(dim);
       int64_t na = a - lo, nb = b + hi;
       int64_t devices = 1;
-      if (auto xs = sdy::getSharding(x))
+      if (auto xs = getEffectiveSharding(x))
         devices = getNumDevicesAlongDimension(xs, dim, op);
       // Target row i of the widened value reads source row i + na.
       const bool originMoves = windowReadMovesData(m, na, devices);
@@ -5714,7 +5714,7 @@ struct DUSSinkSlicesComm
               (starts[d] == 0 && limits[d] == xTy.getDimSize(d)))
             continue;
           int64_t dev = 1;
-          if (auto xs = sdy::getSharding(x))
+          if (auto xs = getEffectiveSharding(x))
             dev = getNumDevicesAlongDimension(xs, d, op);
           if (dev > 1)
             continue;
@@ -6359,31 +6359,38 @@ struct PadSinkSlicesComm : public OpRewritePattern<stablehlo::PadOp> {
     auto slice = update.getDefiningOp<stablehlo::SliceOp>();
     Value wide = slice ? slice.getOperand() : update;
     auto wideTy = cast<RankedTensorType>(wide.getType());
+    auto wideSharding = getEffectiveSharding(wide);
+    if (!wideSharding)
+      wideSharding = sharding;
+    auto setWideSharding = [&](Value v) {
+      if (wideSharding)
+        sdy::setSharding(v, wideSharding);
+    };
     auto loc = pad.getLoc();
     Value mask;
     auto i32Ty =
         RankedTensorType::get(wideTy.getShape(), rewriter.getI32Type());
     for (int64_t d : dims) {
       Value iota = stablehlo::IotaOp::create(rewriter, loc, i32Ty, d);
-      Widener::copySharding(wide, iota);
+      setWideSharding(iota);
       Value lo = stablehlo::ConstantOp::create(
           rewriter, loc, cast<ElementsAttr>(makeAttr(i32Ty, starts[d])));
-      Widener::copySharding(wide, lo);
+      setWideSharding(lo);
       Value hi = stablehlo::ConstantOp::create(
           rewriter, loc,
           cast<ElementsAttr>(makeAttr(i32Ty, starts[d] + updTy.getDimSize(d))));
-      Widener::copySharding(wide, hi);
+      setWideSharding(hi);
       Value ge = stablehlo::CompareOp::create(
           rewriter, loc, iota, lo, stablehlo::ComparisonDirection::GE);
-      Widener::copySharding(wide, ge);
+      setWideSharding(ge);
       Value lt = stablehlo::CompareOp::create(
           rewriter, loc, iota, hi, stablehlo::ComparisonDirection::LT);
-      Widener::copySharding(wide, lt);
+      setWideSharding(lt);
       Value in = stablehlo::AndOp::create(rewriter, loc, ge, lt);
-      Widener::copySharding(wide, in);
+      setWideSharding(in);
       if (mask) {
         mask = stablehlo::AndOp::create(rewriter, loc, mask, in);
-        Widener::copySharding(wide, mask);
+        setWideSharding(mask);
       } else {
         mask = in;
       }
@@ -6392,9 +6399,9 @@ struct PadSinkSlicesComm : public OpRewritePattern<stablehlo::PadOp> {
         rewriter, loc,
         cast<ElementsAttr>(
             SplatElementsAttr::get(wideTy, splat.getSplatValue<Attribute>())));
-    Widener::copySharding(wide, fill);
+    setWideSharding(fill);
     Value res = stablehlo::SelectOp::create(rewriter, loc, mask, wide, fill);
-    Widener::copySharding(wide, res);
+    setWideSharding(res);
     if (wideTy.getShape() != ty.getShape()) {
       SmallVector<int64_t> low(pad.getEdgePaddingLow()),
           high(pad.getEdgePaddingHigh()), interior(ty.getRank(), 0);
