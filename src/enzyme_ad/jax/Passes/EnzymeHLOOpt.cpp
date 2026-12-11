@@ -19345,9 +19345,17 @@ static bool extractSplatInt(Value v, int64_t &out) {
 // A constant predicate that, along one dimension, is a run of one value
 // followed by a run of the other and does not vary along the remaining
 // dimensions is `iota_dim < K` (prefix true) or `iota_dim >= K` (prefix
-// false), the mask of an unrolled tree reduction step (`lane < k`).
+// false), the mask of an unrolled tree reduction step (`lane < k`). A
+// broadcast of such a constant is one too, along the dimension the split
+// maps to.
 static bool matchConstantPrefixMask(Value pred, int64_t &dim, int64_t &K,
                                     stablehlo::ComparisonDirection &direction) {
+  if (auto bcast = pred.getDefiningOp<stablehlo::BroadcastInDimOp>()) {
+    if (!matchConstantPrefixMask(bcast.getOperand(), dim, K, direction))
+      return false;
+    dim = bcast.getBroadcastDimensions()[dim];
+    return true;
+  }
   auto type = dyn_cast<RankedTensorType>(pred.getType());
   if (!type || !type.hasStaticShape() || type.getRank() == 0)
     return false;
