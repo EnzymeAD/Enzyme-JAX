@@ -2196,7 +2196,7 @@ struct RotateSpmdOptimize : public OpRewritePattern<enzymexla::RotateOp> {
           ",left_amount=" + std::to_string(rotateAmount) +
           ",right_amount=0,bufferize=" + std::to_string(bufferize);
 
-      auto fnSym = rewriter.getStringAttr("_SPMDInternalOp_MultiRotate");
+      auto fnSym = rewriter.getStringAttr(kSpmdInternalOpMultiRotate);
 
       SmallVector<Type, 2> resultTypes(rotateAmount + 1, rotate.getType());
 
@@ -2241,7 +2241,7 @@ struct RotateSpmdOptimize : public OpRewritePattern<enzymexla::RotateOp> {
           ",left_amount=0,right_amount=" + std::to_string(right_amount) +
           ",bufferize=" + std::to_string(bufferize);
 
-      auto fnSym = rewriter.getStringAttr("_SPMDInternalOp_MultiRotate");
+      auto fnSym = rewriter.getStringAttr(kSpmdInternalOpMultiRotate);
 
       SmallVector<Type, 2> resultTypes(right_amount + 1, rotate.getType());
 
@@ -2282,7 +2282,7 @@ struct RotateSpmdOptimize : public OpRewritePattern<enzymexla::RotateOp> {
     std::string opaque = "dimension=" + std::to_string(rotateDimension) +
                          ",amount=" + std::to_string(fullSize - rotateAmount);
 
-    auto fnSym = rewriter.getStringAttr("_SPMDInternalOp_RotateRight");
+    auto fnSym = rewriter.getStringAttr(kSpmdInternalOpRotateRight);
 
     // Replace with a custom call
     auto ccall = rewriter.replaceOpWithNewOp<stablehlo::CustomCallOp>(
@@ -2345,7 +2345,7 @@ struct MultiRotateCustomCallOptimize
         ",right_amount=" + std::to_string(rotate.getRightAmount()) +
         ",bufferize=" + std::to_string(bufferize);
 
-    auto fnSym = rewriter.getStringAttr("_SPMDInternalOp_MultiRotate");
+    auto fnSym = rewriter.getStringAttr(kSpmdInternalOpMultiRotate);
 
     SmallVector<TensorShardingAttr> opShardings(rotate.getNumResults(),
                                                 rotateSharding);
@@ -2419,7 +2419,7 @@ struct MultiPadCustomCallOptimize
                          ",amt=" + std::to_string(pad.getAmount()) +
                          ",bufferize=" + std::to_string(bufferize);
 
-    auto fnSym = rewriter.getStringAttr("_SPMDInternalOp_MultiPad");
+    auto fnSym = rewriter.getStringAttr(kSpmdInternalOpMultiPad);
 
     SmallVector<TensorShardingAttr> opShardings(pad.getNumResults(),
                                                 padSharding);
@@ -2640,7 +2640,7 @@ struct MultiSliceCustomCallOptimize
                          ",strides=" + strides_str +
                          ",bufferize=" + std::to_string(bufferize);
 
-    auto fnSym = rewriter.getStringAttr("_SPMDInternalOp_MultiSlice");
+    auto fnSym = rewriter.getStringAttr(kSpmdInternalOpMultiSlice);
 
     SmallVector<TensorShardingAttr> opShardings(slice.getAmount() + 1,
                                                 sliceSharding);
@@ -2702,7 +2702,7 @@ struct WrapCustomCallOptimize : public OpRewritePattern<enzymexla::WrapOp> {
                          ",left_amount=" + std::to_string(leftAmount) +
                          ",right_amount=" + std::to_string(rightAmount);
 
-    auto fnSym = rewriter.getStringAttr("_SPMDInternalOp_Wrap");
+    auto fnSym = rewriter.getStringAttr(kSpmdInternalOpWrap);
 
     auto ccall = rewriter.replaceOpWithNewOp<stablehlo::CustomCallOp>(
         wrap, wrap->getResultTypes(), wrap->getOperands(), fnSym,
@@ -5785,10 +5785,12 @@ struct DUSSinkSlicesComm
         res = widenSlice(op, ms.getOperand(), dim, starts, limits,
                          ms.getStrides(), lo, hi);
       } else if (auto cc = dyn_cast<stablehlo::CustomCallOp>(op);
-                 cc && cc.getNumOperands() == 1 &&
-                 (cc.getCallTargetName() == "_SPMDInternalOp_MultiSlice" ||
-                  cc.getCallTargetName() == "_SPMDInternalOp_MultiRotate" ||
-                  cc.getCallTargetName() == "_SPMDInternalOp_Wrap")) {
+                 cc && cc.getNumOperands() == 1) {
+        SpmdInternalOpKind spmdKind = classifySpmdInternalOp(cc);
+        if (spmdKind != SpmdInternalOpKind::MultiSlice &&
+            spmdKind != SpmdInternalOpKind::MultiRotate &&
+            spmdKind != SpmdInternalOpKind::Wrap)
+          return nullptr;
         // The lowered forms of a multislice, multirotate or wrap.
         auto cfg = cc->getAttrOfType<StringAttr>("backend_config");
         if (!cfg)
@@ -5796,29 +5798,35 @@ struct DUSSinkSlicesComm
         auto ccDim = parseMultiSliceConfigInt(cfg.getValue(), "dimension");
         if (!ccDim)
           return nullptr;
-        bool isMultiSlice =
-            cc.getCallTargetName() == "_SPMDInternalOp_MultiSlice";
         int64_t idx = cast<OpResult>(v).getResultNumber();
-        if (isMultiSlice && *ccDim == dim) {
-          // Result i is the slice shifted by i along the multislice dimension.
-          auto starts =
-              parseMultiSliceConfigList(cfg.getValue(), "start_indices");
-          auto limits =
-              parseMultiSliceConfigList(cfg.getValue(), "limit_indices");
-          auto strides = parseMultiSliceConfigList(cfg.getValue(), "strides");
-          if (!starts || !limits || !strides || *ccDim < 0 ||
-              *ccDim >= ty.getRank() ||
-              (int64_t)starts->size() != ty.getRank() ||
-              (int64_t)limits->size() != ty.getRank() ||
-              (int64_t)strides->size() != ty.getRank())
+        if (*ccDim == dim) {
+          switch (spmdKind) {
+          case SpmdInternalOpKind::MultiSlice: {
+            // Result i is the slice shifted by i along the multislice
+            // dimension.
+            auto starts =
+                parseMultiSliceConfigList(cfg.getValue(), "start_indices");
+            auto limits =
+                parseMultiSliceConfigList(cfg.getValue(), "limit_indices");
+            auto strides = parseMultiSliceConfigList(cfg.getValue(), "strides");
+            if (!starts || !limits || !strides || *ccDim < 0 ||
+                *ccDim >= ty.getRank() ||
+                (int64_t)starts->size() != ty.getRank() ||
+                (int64_t)limits->size() != ty.getRank() ||
+                (int64_t)strides->size() != ty.getRank())
+              return nullptr;
+            (*starts)[*ccDim] += idx;
+            (*limits)[*ccDim] += idx;
+            res = widenSlice(op, cc.getOperand(0), dim, *starts, *limits,
+                             *strides, lo, hi);
+            break;
+          }
+          case SpmdInternalOpKind::MultiRotate:
+          case SpmdInternalOpKind::Wrap:
+          default:
+            // A rotation or wrap along the widened dimension itself.
             return nullptr;
-          (*starts)[*ccDim] += idx;
-          (*limits)[*ccDim] += idx;
-          res = widenSlice(op, cc.getOperand(0), dim, *starts, *limits,
-                           *strides, lo, hi);
-        } else if (*ccDim == dim) {
-          // A rotation or wrap along the widened dimension itself.
-          return nullptr;
+          }
         } else {
           // Along another dimension: the same call on the widened operand.
           // Every result widens with it; a multislice's window grows along
@@ -5827,7 +5835,7 @@ struct DUSSinkSlicesComm
           if (!x)
             return nullptr;
           std::string newCfg = cfg.getValue().str();
-          if (isMultiSlice) {
+          if (spmdKind == SpmdInternalOpKind::MultiSlice) {
             auto limits =
                 parseMultiSliceConfigList(cfg.getValue(), "limit_indices");
             if (!limits || dim >= (int64_t)limits->size())
