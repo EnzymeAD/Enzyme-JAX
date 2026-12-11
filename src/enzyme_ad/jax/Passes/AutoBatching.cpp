@@ -22,6 +22,7 @@
 #include "llvm/ADT/TypeSwitch.h"
 
 #include <algorithm>
+#include <limits>
 #include <llvm/ADT/STLExtras.h>
 #include <numeric>
 #include <tuple>
@@ -1260,9 +1261,36 @@ static bool isTransparentForBatching(Operation *op) {
   return isa<stablehlo::ReshapeOp>(op);
 }
 
-// The computation a candidate dynamic_slice feeds, grown as far as it can be
-// batched, so that the decision to hoist can be taken over the whole thing
-// rather than one op at a time.
+static std::optional<int64_t> elementByteSize(Type elemTy) {
+  if (auto complexTy = dyn_cast<ComplexType>(elemTy)) {
+    auto elem = elementByteSize(complexTy.getElementType());
+    return elem ? std::optional<int64_t>(2 * *elem) : std::nullopt;
+  }
+  if (!elemTy.isIntOrFloat()) {
+    return std::nullopt;
+  }
+  return (elemTy.getIntOrFloatBitWidth() + 7) / 8;
+}
+
+static std::optional<int64_t> tensorByteSize(Type ty) {
+  auto rt = dyn_cast<RankedTensorType>(ty);
+  if (!rt || !rt.hasStaticShape()) {
+    return std::nullopt;
+  }
+  auto elemBytes = elementByteSize(rt.getElementType());
+  if (!elemBytes) {
+    return std::nullopt;
+  }
+  int64_t numElements = rt.getNumElements();
+  if (numElements > std::numeric_limits<int64_t>::max() / *elemBytes) {
+    return std::nullopt;
+  }
+  return numElements * *elemBytes;
+}
+
+// The computation a candidate dynamic_slice (or affine-index user) feeds,
+// grown as far as it can be batched, so that the decision to hoist can be
+// taken over the whole thing rather than one op at a time.
 struct HoistableSliceComputation {
   // What the computations rooted at every candidate slice of one loop share:
   // whether a value can be batched does not depend on which computation asks,
@@ -1278,6 +1306,7 @@ struct HoistableSliceComputation {
         &userOpToSlicesMap;
     SmallPtrSet<Operation *, 8> candidateSliceOps;
     DenseMap<Value, bool> batchableCache;
+    CarriedStoreCache carriedStores;
 
     LoopContext(
         stablehlo::WhileOp whileOp, WhileLoopInfo &info,
@@ -1302,7 +1331,8 @@ struct HoistableSliceComputation {
                         SmallVector<SliceInfo<stablehlo::DynamicSliceOp>>>
       *userOpToSlicesMap;
 
-  SliceInfo<stablehlo::DynamicSliceOp> sInfo;
+  Operation *rootOp;
+  bool rootIsSlice;
   SetVector<Operation *> ops; // topologically ordered
   SetVector<Value> results;   // frontier: values escaping `ops`
 
@@ -1315,15 +1345,34 @@ struct HoistableSliceComputation {
                             SliceInfo<stablehlo::DynamicSliceOp> sInfo)
       : ctx(&ctx), whileOp(ctx.whileOp), info(&ctx.info),
         invariance(&ctx.invariance), userOpToSlicesMap(&ctx.userOpToSlicesMap),
-        sInfo(sInfo) {
-    ops.insert(sInfo.sliceOp);
+        rootOp(sInfo.sliceOp), rootIsSlice(true) {
+    ops.insert(rootOp);
     results.insert(sInfo.sliceOp.getResult());
+    checkpoint();
+  }
+
+  HoistableSliceComputation(LoopContext &ctx, Operation *rootOp)
+      : ctx(&ctx), whileOp(ctx.whileOp), info(&ctx.info),
+        invariance(&ctx.invariance), userOpToSlicesMap(&ctx.userOpToSlicesMap),
+        rootOp(rootOp), rootIsSlice(false) {
+    ops.insert(rootOp);
+    if (rootOp->getNumResults() == 1) {
+      results.insert(rootOp->getResult(0));
+    }
     checkpoint();
   }
 
   Block &body() { return whileOp.getBody().front(); }
 
   void grow() {
+    if (!rootIsSlice && !llvm::all_of(rootOp->getOperands(), [&](Value v) {
+          return isBatchableValue(v);
+        })) {
+      return;
+    }
+    if (isProfitable()) {
+      checkpoint();
+    }
     while (absorbOneLayer()) {
       if (isProfitable()) {
         checkpoint();
@@ -1335,25 +1384,39 @@ struct HoistableSliceComputation {
 
   bool isProfitable() {
     // A DAG of nothing but the slice and some reshapes has nothing to batch.
-    if (!llvm::any_of(ops, [&](Operation *op) {
-          return op != sInfo.sliceOp.getOperation() &&
-                 !isTransparentForBatching(op);
-        })) {
+    if (rootIsSlice) {
+      if (!llvm::any_of(ops, [&](Operation *op) {
+            return op != rootOp && !isTransparentForBatching(op);
+          })) {
+        return false;
+      }
+    } else if (!llvm::all_of(rootOp->getOperands(),
+                             [&](Value v) { return isBatchableValue(v); })) {
       return false;
     }
 
-    // A single value is always worth hoisting: whatever stays behind in the
-    // loop, the batched computation replaces a per-iteration one.
-    if (results.size() == 1) {
+    if (results.empty()) {
+      return false;
+    }
+
+    // Every branch goes on to shrink or eliminate the loop (carried store or
+    // reduction feeding the terminator).
+    if (llvm::all_of(results, [&](Value result) { return endsWell(result); })) {
       return true;
     }
 
-    // Every value of a forked frontier is materialized across the whole trip
-    // count and sliced back in the loop, so it is only worth it when every
-    // branch goes on to empty the loop. Otherwise grow() falls back to the
-    // last single value.
-    return llvm::all_of(results,
-                        [&](Value result) { return endsWell(result); });
+    // Otherwise the loop survives and every value of the frontier is
+    // materialized across the whole trip count and sliced back in the loop.
+    // A forked frontier multiplies materialized tensors without shrinking the
+    // loop, and even a single escaping value must not expand memory beyond
+    // the already-batched slices that feed it (for example, hoisting
+    // `select(iv == 0, x, y)` or `dt[t] * y` would multiply loop-invariant
+    // arrays by the trip count).
+    if (results.size() == 1) {
+      return fitsWithinBackedSlices(results.front());
+    }
+
+    return false;
   }
 
   // Does hoisting the computation that produces `result` actually shrink the
@@ -1410,6 +1473,56 @@ struct HoistableSliceComputation {
 
 private:
   bool isTerminator(Operation *op) { return op == body().getTerminator(); }
+
+  // Whether materializing `result` across all iterations stays within the
+  // per-iteration memory footprint of the already-batched slices feeding it.
+  bool fitsWithinBackedSlices(Value result) {
+    auto resultBytes = tensorByteSize(result.getType());
+    if (!resultBytes || *resultBytes == 0) {
+      return false;
+    }
+
+    int64_t backedBytes = 0;
+    SmallVector<Value> worklist = {result};
+    llvm::SmallDenseSet<Value, 16> visited;
+    visited.insert(result);
+
+    while (!worklist.empty()) {
+      Value v = worklist.pop_back_val();
+      if (invariance->isConstantAcrossIterations(v) ||
+          info->getAffineIndexInfo().contains(v)) {
+        continue;
+      }
+
+      Operation *defOp = v.getDefiningOp();
+      if (!defOp || defOp->getBlock() != &body()) {
+        continue;
+      }
+
+      if (auto dsOp = dyn_cast<stablehlo::DynamicSliceOp>(defOp)) {
+        if (ctx->candidateSliceOps.contains(dsOp) ||
+            isSelfLaneCarriedLoad(dsOp, whileOp, *info,
+                                  /*permutationOut=*/nullptr,
+                                  /*argNumOut=*/nullptr, &ctx->carriedStores)) {
+          if (auto sliceBytes = tensorByteSize(dsOp.getType())) {
+            if (backedBytes >= *resultBytes - *sliceBytes) {
+              return true;
+            }
+            backedBytes += *sliceBytes;
+          }
+          continue;
+        }
+      }
+
+      for (Value operand : defOp->getOperands()) {
+        if (visited.insert(operand).second) {
+          worklist.push_back(operand);
+        }
+      }
+    }
+
+    return backedBytes > 0 && backedBytes >= *resultBytes;
+  }
 
   // Absorb every op that consumes the current frontier and can be batched.
   // Returns whether anything was added.
@@ -1469,9 +1582,15 @@ private:
       return true;
     }
 
-    if (!isTransparentForBatching(op) &&
-        (avoidBatching(op) || op->getNumResults() != 1)) {
-      return false;
+    if (!isTransparentForBatching(op)) {
+      if (avoidBatching(op) || op->getNumResults() != 1 ||
+          !::utils::regionsCaptureOnlyConstants(op)) {
+        return false;
+      }
+      if (!isa<stablehlo::DynamicSliceOp>(op) && !isa<BatchOpInterface>(op) &&
+          !stablehlo::hasTraitElementwise(op)) {
+        return false;
+      }
     }
 
     return llvm::all_of(op->getOperands(), [&](Value v) {
@@ -1485,15 +1604,31 @@ private:
   // dependency -- but the loop is then a reduction over the batched dimension,
   // which liftReduceLikeOperation turns into a stablehlo.reduce.
   bool isCarriedAccumulator(Value v, Operation *op) {
+    if (op->getNumOperands() != 2 || op->getNumResults() != 1) {
+      return false;
+    }
     auto blockArg = dyn_cast<BlockArgument>(v);
-    if (!blockArg || blockArg.getOwner() != &body() ||
-        op->getNumResults() != 1) {
+    if (!blockArg || blockArg.getOwner() != &body() || !blockArg.hasOneUse()) {
+      return false;
+    }
+    if (op->getOperand(0) == op->getOperand(1)) {
+      return false;
+    }
+    bool specialOps = isa<stablehlo::SubtractOp, stablehlo::DivOp>(op);
+    if (!specialOps && !stablehlo::canFuseIntoReduce(op)) {
+      return false;
+    }
+    if (specialOps && op->getOperand(1) == v) {
       return false;
     }
 
     auto *term = body().getTerminator();
-    return term && blockArg.getArgNumber() < term->getNumOperands() &&
-           term->getOperand(blockArg.getArgNumber()) == op->getResult(0);
+    unsigned argNum = blockArg.getArgNumber();
+    return term && argNum < term->getNumOperands() &&
+           argNum < whileOp->getNumResults() &&
+           !whileOp->getResult(argNum).use_empty() &&
+           llvm::hasSingleElement(op->getResult(0).getUsers()) &&
+           term->getOperand(argNum) == op->getResult(0);
   }
 
   bool isAdmissibleOperand(Value v) {
@@ -1548,14 +1683,23 @@ private:
       if (ctx->candidateSliceOps.contains(dsOp)) {
         return true;
       }
-      if (isSelfLaneCarriedLoad(dsOp, whileOp, *info)) {
+      if (isSelfLaneCarriedLoad(dsOp, whileOp, *info,
+                                /*permutationOut=*/nullptr,
+                                /*argNumOut=*/nullptr, &ctx->carriedStores)) {
         return true;
       }
     }
 
-    if (!isTransparentForBatching(defOp) &&
-        (avoidBatching(defOp) || defOp->getNumResults() != 1)) {
-      return false;
+    if (!isTransparentForBatching(defOp)) {
+      if (avoidBatching(defOp) || defOp->getNumResults() != 1 ||
+          !::utils::regionsCaptureOnlyConstants(defOp)) {
+        return false;
+      }
+      if (!isa<stablehlo::DynamicSliceOp>(defOp) &&
+          !isa<BatchOpInterface>(defOp) &&
+          !stablehlo::hasTraitElementwise(defOp)) {
+        return false;
+      }
     }
 
     return llvm::all_of(defOp->getOperands(), [&](Value operand) {
@@ -1716,7 +1860,7 @@ LogicalResult GreedyWhileLoopBatchFission::matchAndRewriteImpl(
   // those out of the loop and then perform indirect indexing
   for (auto &[val, info] : affineIndexInfoMap) {
     for (auto user : val.getUsers()) {
-      if (avoidBatching(user)) {
+      if (user->getBlock() != &whileBody || avoidBatching(user)) {
         continue;
       }
 
@@ -1757,22 +1901,20 @@ LogicalResult GreedyWhileLoopBatchFission::matchAndRewriteImpl(
     }
   }
 
-  for (auto &computation : profitable) {
-    if (computation.hoistOut(rewriter, alreadyHoisted).succeeded()) {
-      anyOpRewritten = true;
+  for (auto &[op, slices] : userOpToSlicesMap) {
+    if (isAffineIndexOnlyUser(slices)) {
+      HoistableSliceComputation computation(computationCtx, op);
+      computation.grow();
+
+      if (computation.isProfitable()) {
+        profitable.push_back(std::move(computation));
+      }
     }
   }
 
-  for (auto &[op, slices] : userOpToSlicesMap) {
-    if (!alreadyHoisted.count(op) && isAffineIndexOnlyUser(slices)) {
-      alreadyHoisted.insert(op);
-      if (liftOperationByBatching(rewriter, whileOp, slices, op, info,
-                                  invariance)) {
-        anyOpRewritten = true;
-      } else if (liftReduceLikeOperation(rewriter, whileOp, slices, op, info,
-                                         invariance)) {
-        anyOpRewritten = true;
-      }
+  for (auto &computation : profitable) {
+    if (computation.hoistOut(rewriter, alreadyHoisted).succeeded()) {
+      anyOpRewritten = true;
     }
   }
 
