@@ -5646,12 +5646,15 @@ struct DUSSinkSlicesComm
           nb -= na;
           na = 0;
         } else {
+          // A pad of a slice that is whole along `dim` would only be rebuilt
+          // as itself: nothing to sink. This is checked on the slice rather
+          // than on its slab below, which is a new op when the slice is not
+          // found among the first users of `x` that `findExisting` scans.
+          if (isa<stablehlo::PadOp>(anchor) &&
+              anchor->getOperand(0) == op->getResult(0) && a == 0 && b == m)
+            return nullptr;
           preSlice();
           xw = x;
-          // A pad whose operand is that slab would only be rebuilt as itself
-          // (the slab is whole along `dim`): nothing to sink.
-          if (isa<stablehlo::PadOp>(anchor) && anchor->getOperand(0) == x)
-            return nullptr;
           if (nb - na == m) {
             // `x` cannot be recomputed on the wider window (an argument, or an
             // op the widener does not know), but the window has its size: the
