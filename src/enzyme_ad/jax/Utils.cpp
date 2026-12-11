@@ -3728,6 +3728,323 @@ concatBroadcastSliceSimplify(PatternRewriter &rewriter,
   return success(changed);
 }
 
+namespace {
+// How concatReshapeSliceSimplify merges two reshaped slices concatenated
+// along `dim`: the slices are adjacent along sliceDim, which the reshape
+// either leaves at the position of `dim` or, when needsTranspose, has to be
+// moved to targetDim first.
+struct ReshapedSliceMerge {
+  int64_t sliceDim;
+  bool needsTranspose;
+  int64_t targetDim;
+};
+} // namespace
+
+static std::optional<ReshapedSliceMerge>
+planReshapedSliceMerge(stablehlo::ReshapeOp reshape,
+                       stablehlo::ReshapeOp otherReshape, int64_t dim) {
+  if (!reshape || !otherReshape)
+    return std::nullopt;
+
+  auto slice = reshape.getOperand().getDefiningOp<stablehlo::SliceOp>();
+  auto otherSlice =
+      otherReshape.getOperand().getDefiningOp<stablehlo::SliceOp>();
+  if (!slice || !otherSlice)
+    return std::nullopt;
+
+  auto sliceTy = dyn_cast<RankedTensorType>(slice.getType());
+  auto reshapeTy = dyn_cast<RankedTensorType>(reshape.getType());
+  if (!sliceTy || !reshapeTy || !sliceTy.hasStaticShape() ||
+      !reshapeTy.hasStaticShape() || sliceTy.getNumElements() == 0 ||
+      dim >= reshapeTy.getRank())
+    return std::nullopt;
+
+  int64_t sliceRank = sliceTy.getRank();
+  int64_t sliceDim = -1;
+  for (int64_t d = 0; d < sliceRank; ++d) {
+    if (canMergeSlicesAlongAxis(d, slice, otherSlice)) {
+      sliceDim = d;
+      break;
+    }
+  }
+  if (sliceDim == -1)
+    return std::nullopt;
+
+  int64_t pSlice = 1;
+  for (int64_t d = 0; d < sliceDim; ++d)
+    pSlice *= sliceTy.getDimSize(d);
+
+  int64_t pConcat = 1;
+  for (int64_t d = 0; d < dim; ++d)
+    pConcat *= reshapeTy.getDimSize(d);
+
+  bool needsTranspose = (pSlice != pConcat);
+  int64_t targetDim = -1;
+
+  if (needsTranspose) {
+    if (sliceTy.getDimSize(sliceDim) != 1)
+      return std::nullopt;
+
+    SmallVector<int64_t> srcWithoutSliceDim;
+    srcWithoutSliceDim.reserve(sliceRank - 1);
+    for (int64_t d = 0; d < sliceRank; ++d) {
+      if (d != sliceDim)
+        srcWithoutSliceDim.push_back(sliceTy.getDimSize(d));
+    }
+
+    int64_t prefixProd = 1;
+    for (int64_t t = 0, te = srcWithoutSliceDim.size(); t <= te; ++t) {
+      if (prefixProd == pConcat) {
+        if (targetDim == -1 || t == dim)
+          targetDim = t;
+      }
+      if (t < te)
+        prefixProd *= srcWithoutSliceDim[t];
+    }
+
+    if (targetDim == -1)
+      return std::nullopt;
+  }
+
+  return ReshapedSliceMerge{sliceDim, needsTranspose, targetDim};
+}
+
+bool canMergeReshapedSlicesAlongAxis(int64_t dim, Value v, Value other) {
+  auto reshape = v.getDefiningOp<stablehlo::ReshapeOp>();
+  auto otherReshape = other.getDefiningOp<stablehlo::ReshapeOp>();
+  auto plan = planReshapedSliceMerge(reshape, otherReshape, dim);
+  if (!plan)
+    return false;
+  return !plan->needsTranspose || otherReshape.getType() == reshape.getType();
+}
+
+bool analyzeWindowView(Value v, WindowView &view) {
+  auto type = dyn_cast<RankedTensorType>(v.getType());
+  if (!type || !type.hasStaticShape() || type.getNumElements() == 0)
+    return false;
+
+  // The window as a start, a stride and a number of elements along each
+  // dimension of the base, which starts out as v itself.
+  Value base = v;
+  SmallVector<int64_t> starts(type.getRank(), 0), strides(type.getRank(), 1);
+  SmallVector<int64_t> counts = llvm::to_vector(type.getShape());
+  SmallVector<int64_t> map;
+  for (int64_t i = 0, e = type.getRank(); i < e; i++)
+    map.push_back(type.getDimSize(i) == 1 ? -1 : i);
+
+  // Moves the window to `newBase`, whose dimension onto[j] is dimension j of
+  // the current base (-1 for a unit dimension that newBase does not have).
+  auto rebase = [&](Value newBase, ArrayRef<int64_t> onto) {
+    int64_t rank = cast<RankedTensorType>(newBase.getType()).getRank();
+    SmallVector<int64_t> newStarts(rank, 0), newStrides(rank, 1),
+        newCounts(rank, 1);
+    for (auto [j, k] : llvm::enumerate(onto)) {
+      if (k < 0)
+        continue;
+      newStarts[k] = starts[j];
+      newStrides[k] = strides[j];
+      newCounts[k] = counts[j];
+    }
+    for (int64_t &m : map)
+      if (m >= 0)
+        m = onto[m];
+    starts = newStarts;
+    strides = newStrides;
+    counts = newCounts;
+    base = newBase;
+  };
+
+  while (Operation *def = base.getDefiningOp()) {
+    if (auto slice = dyn_cast<stablehlo::SliceOp>(def)) {
+      auto inType = dyn_cast<RankedTensorType>(slice.getOperand().getType());
+      if (!inType || !inType.hasStaticShape())
+        break;
+      for (int64_t j = 0, e = starts.size(); j < e; j++) {
+        starts[j] =
+            slice.getStartIndices()[j] + starts[j] * slice.getStrides()[j];
+        strides[j] *= slice.getStrides()[j];
+      }
+      base = slice.getOperand();
+      continue;
+    }
+    if (auto transpose = dyn_cast<stablehlo::TransposeOp>(def)) {
+      auto inType =
+          dyn_cast<RankedTensorType>(transpose.getOperand().getType());
+      if (!inType || !inType.hasStaticShape())
+        break;
+      rebase(transpose.getOperand(),
+             llvm::to_vector(transpose.getPermutation()));
+      continue;
+    }
+    if (auto reshape = dyn_cast<stablehlo::ReshapeOp>(def)) {
+      // Only a reshape that inserts and deletes unit dimensions: the other
+      // dimensions of its operand and of its result are the same, in order.
+      auto inType = dyn_cast<RankedTensorType>(reshape.getOperand().getType());
+      auto outType = cast<RankedTensorType>(reshape.getType());
+      if (!inType || !inType.hasStaticShape())
+        break;
+      SmallVector<int64_t> onto(outType.getRank(), -1);
+      int64_t k = 0, inRank = inType.getRank();
+      bool unitOnly = true;
+      for (int64_t j = 0, e = outType.getRank(); j < e; j++) {
+        if (outType.getDimSize(j) == 1)
+          continue;
+        while (k < inRank && inType.getDimSize(k) == 1)
+          k++;
+        if (k == inRank || inType.getDimSize(k) != outType.getDimSize(j)) {
+          unitOnly = false;
+          break;
+        }
+        onto[j] = k++;
+      }
+      while (k < inRank && inType.getDimSize(k) == 1)
+        k++;
+      if (!unitOnly || k != inRank)
+        break;
+      rebase(reshape.getOperand(), onto);
+      continue;
+    }
+    if (auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(def)) {
+      // Only a broadcast that permutes dimensions and inserts unit ones.
+      auto inType = dyn_cast<RankedTensorType>(bcast.getOperand().getType());
+      auto outType = cast<RankedTensorType>(bcast.getType());
+      if (!inType || !inType.hasStaticShape() ||
+          inType.getNumElements() != outType.getNumElements())
+        break;
+      SmallVector<int64_t> onto(outType.getRank(), -1);
+      bool preserving = true;
+      for (auto [k, j] : llvm::enumerate(bcast.getBroadcastDimensions())) {
+        if (inType.getDimSize(k) != outType.getDimSize(j))
+          preserving = false;
+        onto[j] = k;
+      }
+      if (!preserving)
+        break;
+      rebase(bcast.getOperand(), onto);
+      continue;
+    }
+    break;
+  }
+
+  view.base = base;
+  view.map = map;
+  view.starts = starts;
+  view.strides = strides;
+  view.limits.clear();
+  for (int64_t j = 0, e = starts.size(); j < e; j++) {
+    // One element is the same window at any stride.
+    if (counts[j] == 1)
+      view.strides[j] = 1;
+    view.limits.push_back(starts[j] + (counts[j] - 1) * view.strides[j] + 1);
+  }
+  return true;
+}
+
+// Extends `a` by `b`, the operand after it in a concatenate along `dim`, when
+// the two are adjacent windows of one value laid out the same way.
+static bool mergeWindowViews(WindowView &a, const WindowView &b, int64_t dim) {
+  if (a.base != b.base || a.map.size() != b.map.size() ||
+      dim >= (int64_t)a.map.size())
+    return false;
+
+  int64_t d = -1;
+  for (int64_t j = 0, e = a.starts.size(); j < e; j++) {
+    if (a.starts[j] == b.starts[j] && a.limits[j] == b.limits[j] &&
+        a.strides[j] == b.strides[j])
+      continue;
+    if (d != -1)
+      return false;
+    d = j;
+  }
+  if (d == -1 || !canMergeSlicesAlongAxis(d, a.starts, b.starts, a.limits,
+                                          b.limits, a.strides, b.strides))
+    return false;
+
+  // The dimension concatenated along is the one the windows are adjacent in,
+  // and every other dimension is the same dimension of the value in both.
+  for (int64_t i = 0, e = a.map.size(); i < e; i++) {
+    if (i == dim) {
+      if ((a.map[i] != -1 && a.map[i] != d) ||
+          (b.map[i] != -1 && b.map[i] != d))
+        return false;
+    } else if (a.map[i] != b.map[i] || a.map[i] == d) {
+      return false;
+    }
+  }
+
+  a.limits[d] = b.limits[d];
+  a.map[dim] = d;
+  return true;
+}
+
+bool canMergeWindowViewsAlongAxis(int64_t dim, Value v, Value other) {
+  WindowView a, b;
+  return analyzeWindowView(v, a) && analyzeWindowView(other, b) &&
+         mergeWindowViews(a, b, dim);
+}
+
+LogicalResult concatWindowViewSimplify(PatternRewriter &rewriter,
+                                       SmallVectorImpl<Value> &operands,
+                                       int64_t dim,
+                                       SmallVectorImpl<Value> &newOperands) {
+  bool changed = false;
+
+  for (size_t i = 0, e = operands.size(); i < e; ++i) {
+    Value operand = operands[i];
+    WindowView view;
+    if (i + 1 >= e || !analyzeWindowView(operand, view)) {
+      newOperands.push_back(operand);
+      continue;
+    }
+
+    auto type = cast<RankedTensorType>(operand.getType());
+    int64_t total = type.getDimSize(dim);
+    size_t next = i + 1;
+    for (; next < e; ++next) {
+      WindowView nextView;
+      if (!analyzeWindowView(operands[next], nextView) ||
+          !mergeWindowViews(view, nextView, dim))
+        break;
+      total += cast<RankedTensorType>(operands[next].getType()).getDimSize(dim);
+    }
+    if (next == i + 1) {
+      newOperands.push_back(operand);
+      continue;
+    }
+
+    Location loc = operand.getLoc();
+    Value merged = stablehlo::SliceOp::create(
+        rewriter, loc, view.base, view.starts, view.limits, view.strides);
+
+    // Order the dimensions of the value that the result keeps as the result
+    // has them, leaving the unit dimensions it drops where they are.
+    SmallVector<int64_t> kept;
+    for (int64_t m : view.map)
+      if (m >= 0)
+        kept.push_back(m);
+    SmallVector<int64_t> positions = kept;
+    llvm::sort(positions);
+    SmallVector<int64_t> permutation =
+        llvm::to_vector(llvm::seq<int64_t>(0, view.starts.size()));
+    for (auto [position, m] : llvm::zip(positions, kept))
+      permutation[position] = m;
+    if (!llvm::is_sorted(permutation))
+      merged =
+          stablehlo::TransposeOp::create(rewriter, loc, merged, permutation);
+
+    SmallVector<int64_t> shape = llvm::to_vector(type.getShape());
+    shape[dim] = total;
+    auto mergedType = RankedTensorType::get(shape, type.getElementType());
+    if (merged.getType() != mergedType)
+      merged = stablehlo::ReshapeOp::create(rewriter, loc, mergedType, merged);
+
+    newOperands.push_back(merged);
+    changed = true;
+    i = next - 1;
+  }
+  return success(changed);
+}
+
 LogicalResult concatReshapeSliceSimplify(PatternRewriter &rewriter,
                                          SmallVectorImpl<Value> &operands,
                                          int64_t dim,
@@ -3742,92 +4059,19 @@ LogicalResult concatReshapeSliceSimplify(PatternRewriter &rewriter,
     }
 
     auto reshape = operand.getDefiningOp<stablehlo::ReshapeOp>();
-    if (!reshape) {
+    auto plan = planReshapedSliceMerge(
+        reshape, operands[i + 1].getDefiningOp<stablehlo::ReshapeOp>(), dim);
+    if (!plan) {
       newOperands.push_back(operand);
       continue;
     }
 
     auto slice = reshape.getOperand().getDefiningOp<stablehlo::SliceOp>();
-    if (!slice) {
-      newOperands.push_back(operand);
-      continue;
-    }
-
-    auto otherReshape = operands[i + 1].getDefiningOp<stablehlo::ReshapeOp>();
-    if (!otherReshape) {
-      newOperands.push_back(operand);
-      continue;
-    }
-
-    auto otherSlice =
-        otherReshape.getOperand().getDefiningOp<stablehlo::SliceOp>();
-    if (!otherSlice) {
-      newOperands.push_back(operand);
-      continue;
-    }
-
-    auto sliceTy = dyn_cast<RankedTensorType>(slice.getType());
-    auto reshapeTy = dyn_cast<RankedTensorType>(reshape.getType());
-    if (!sliceTy || !reshapeTy || !sliceTy.hasStaticShape() ||
-        !reshapeTy.hasStaticShape() || sliceTy.getNumElements() == 0 ||
-        dim >= reshapeTy.getRank()) {
-      newOperands.push_back(operand);
-      continue;
-    }
-
-    int64_t sliceRank = sliceTy.getRank();
-    int64_t sliceDim = -1;
-    for (int64_t d = 0; d < sliceRank; ++d) {
-      if (canMergeSlicesAlongAxis(d, slice, otherSlice)) {
-        sliceDim = d;
-        break;
-      }
-    }
-
-    if (sliceDim == -1) {
-      newOperands.push_back(operand);
-      continue;
-    }
-
-    int64_t pSlice = 1;
-    for (int64_t d = 0; d < sliceDim; ++d)
-      pSlice *= sliceTy.getDimSize(d);
-
-    int64_t pConcat = 1;
-    for (int64_t d = 0; d < dim; ++d)
-      pConcat *= reshapeTy.getDimSize(d);
-
-    bool needsTranspose = (pSlice != pConcat);
-    int64_t targetDim = -1;
-
-    if (needsTranspose) {
-      if (sliceTy.getDimSize(sliceDim) != 1) {
-        newOperands.push_back(operand);
-        continue;
-      }
-
-      SmallVector<int64_t> srcWithoutSliceDim;
-      srcWithoutSliceDim.reserve(sliceRank - 1);
-      for (int64_t d = 0; d < sliceRank; ++d) {
-        if (d != sliceDim)
-          srcWithoutSliceDim.push_back(sliceTy.getDimSize(d));
-      }
-
-      int64_t prefixProd = 1;
-      for (int64_t t = 0, te = srcWithoutSliceDim.size(); t <= te; ++t) {
-        if (prefixProd == pConcat) {
-          if (targetDim == -1 || t == dim)
-            targetDim = t;
-        }
-        if (t < te)
-          prefixProd *= srcWithoutSliceDim[t];
-      }
-
-      if (targetDim == -1) {
-        newOperands.push_back(operand);
-        continue;
-      }
-    }
+    auto reshapeTy = cast<RankedTensorType>(reshape.getType());
+    int64_t sliceRank = cast<RankedTensorType>(slice.getType()).getRank();
+    int64_t sliceDim = plan->sliceDim;
+    bool needsTranspose = plan->needsTranspose;
+    int64_t targetDim = plan->targetDim;
 
     int64_t totalMergeSize = reshapeTy.getDimSize(dim);
     Value newOperand = operand;

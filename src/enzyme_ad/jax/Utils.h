@@ -1656,6 +1656,39 @@ LogicalResult concatReshapeSliceSimplify(PatternRewriter &rewriter,
                                          SmallVectorImpl<Value> &operands,
                                          int64_t dim,
                                          SmallVectorImpl<Value> &newOperands);
+// Whether concatReshapeSliceSimplify merges `v` and `other`, adjacent operands
+// of a concatenate along `dim`, into one reshaped slice: both are reshapes of
+// slices that are adjacent windows of one value, along a dimension that the
+// reshape maps (possibly after moving it, when it has size one) onto `dim`.
+bool canMergeReshapedSlicesAlongAxis(int64_t dim, Value v, Value other);
+
+// A value as a window of `base`, seen through any chain of slices,
+// transposes, and reshapes and broadcasts that only insert, delete and
+// permute unit dimensions: the elements of base from starts to limits by
+// strides (as in a slice), with the value's dimension i being base's
+// dimension map[i], or -1 when it has size 1. The dimensions of base that no
+// dimension of the value maps to have one element in the window.
+struct WindowView {
+  Value base;
+  SmallVector<int64_t> starts, limits, strides;
+  SmallVector<int64_t> map;
+};
+// Fills in `view` for `v`, following its definition down to the first value
+// that is not such an operation (v itself if it is none). False when v has
+// no static shape or no elements.
+bool analyzeWindowView(Value v, WindowView &view);
+// Whether concatWindowViewSimplify merges `v` and `other`, adjacent operands
+// of a concatenate along `dim`.
+bool canMergeWindowViewsAlongAxis(int64_t dim, Value v, Value other);
+// Merges each run of operands of a concatenate along `dim` that are adjacent
+// windows of one value, laid out the same way, into one slice of that value
+// (transposed and reshaped to the layout of the operands when needed).
+// Unlike concatSliceSimplify and concatReshapeSliceSimplify, the operands
+// need not be built the same way, only be such windows.
+LogicalResult concatWindowViewSimplify(PatternRewriter &rewriter,
+                                       SmallVectorImpl<Value> &operands,
+                                       int64_t dim,
+                                       SmallVectorImpl<Value> &newOperands);
 LogicalResult concatBroadcastSliceSimplify(PatternRewriter &rewriter,
                                            SmallVectorImpl<Value> &operands,
                                            int64_t dim,

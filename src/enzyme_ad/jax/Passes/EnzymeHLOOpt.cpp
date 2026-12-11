@@ -32857,6 +32857,13 @@ bool isAxisFusible(int dimension, ArrayRef<Value> vals) {
   }
 
   for (int i = 1; i < vals.size(); i++) {
+    if (canMergeReshapedSlicesAlongAxis(dimension, vals[i - 1], vals[i]) ||
+        canMergeWindowViewsAlongAxis(dimension, vals[i - 1], vals[i])) {
+      return true;
+    }
+  }
+
+  for (int i = 1; i < vals.size(); i++) {
     auto pad0 = vals[i - 1].getDefiningOp<stablehlo::PadOp>();
     auto pad1 = vals[i].getDefiningOp<stablehlo::PadOp>();
     if (pad0 && pad1 && canMergePadsAlongAxis(dimension, pad0, pad1)) {
@@ -33843,10 +33850,20 @@ struct ConcatReshapeSlice
     SmallVector<Value> newOperands;
 
     auto oldOperands = llvm::to_vector(op.getOperands());
-    auto res =
-        concatReshapeSliceSimplify(rewriter, oldOperands, dim, newOperands);
-    if (!res.succeeded())
-      return res;
+    bool changed = succeeded(
+        concatReshapeSliceSimplify(rewriter, oldOperands, dim, newOperands));
+
+    // The operands that are adjacent windows of one value without being
+    // reshapes of slices of it, such as ones merged earlier and rewritten
+    // since.
+    SmallVector<Value> merged;
+    if (succeeded(
+            concatWindowViewSimplify(rewriter, newOperands, dim, merged))) {
+      newOperands = merged;
+      changed = true;
+    }
+    if (!changed)
+      return failure();
 
     rewriter.modifyOpInPlace(op, [&]() { op->setOperands(newOperands); });
     return success();
