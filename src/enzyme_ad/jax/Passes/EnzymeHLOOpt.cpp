@@ -5366,19 +5366,33 @@ struct ConcatSliceStack final
     return matchWindows(op, rewriter);
   }
 
-  // Every operand a single window of the same value, read through the same
-  // views.
-  LogicalResult matchSame(stablehlo::ConcatenateOp op,
-                          PatternRewriter &rewriter) const {
-    int64_t n = op.getNumOperands();
-    if (n < 2)
-      return failure();
-    int64_t d = op.getDimension();
+  // Whether matchSame rewrites a concatenate of `operands` along `d`.
+  static bool stacksSameWindows(ArrayRef<Value> operands, int64_t d) {
+    SameWindows same;
+    return matchSameWindows(operands, d, same);
+  }
 
-    // The slices, seen through views every operand applies (outermost first).
+  // What matchSame matches: the views every operand applies to its slice
+  // (outermost first), the slices, the dimension of the sliced value the
+  // windows move along, and by how much from one operand to the next.
+  struct SameWindows {
     SmallVector<Operation *> views;
     SmallVector<stablehlo::SliceOp> slices;
-    for (auto [k, operand] : llvm::enumerate(op.getOperands())) {
+    int64_t e, step;
+  };
+
+  // Every operand a single window of the same value, read through the same
+  // views.
+  static bool matchSameWindows(ArrayRef<Value> operands, int64_t d,
+                               SameWindows &same) {
+    int64_t n = operands.size();
+    if (n < 2)
+      return false;
+
+    // The slices, seen through views every operand applies (outermost first).
+    SmallVector<Operation *> &views = same.views;
+    SmallVector<stablehlo::SliceOp> &slices = same.slices;
+    for (auto [k, operand] : llvm::enumerate(operands)) {
       Value v = operand;
       for (size_t level = 0;; level++) {
         if (k != 0 && level == views.size())
@@ -5387,7 +5401,7 @@ struct ConcatSliceStack final
         if (!view || !isView(view)) {
           // Every operand applies all the first's views.
           if (k != 0)
-            return failure();
+            return false;
           break;
         }
         if (k == 0)
@@ -5397,17 +5411,17 @@ struct ConcatSliceStack final
                      views[level]->getAttrDictionary() ||
                  view->getResultTypes() != views[level]->getResultTypes() ||
                  view->getOperandTypes() != views[level]->getOperandTypes())
-          return failure();
+          return false;
         v = view->getOperand(0);
       }
       auto slice = v.getDefiningOp<stablehlo::SliceOp>();
       if (!slice)
-        return failure();
+        return false;
       slices.push_back(slice);
     }
-    auto reshaped = cast<RankedTensorType>(op.getOperands()[0].getType());
+    auto reshaped = cast<RankedTensorType>(operands[0].getType());
     if (!views.empty() && reshaped.getDimSize(d) != 1)
-      return failure();
+      return false;
     stablehlo::SliceOp first = slices[0], second = slices[1];
     Value x = first.getOperand();
     ArrayRef<int64_t> shape = cast<RankedTensorType>(x.getType()).getShape();
@@ -5419,27 +5433,48 @@ struct ConcatSliceStack final
       if (first.getStartIndices()[i] == second.getStartIndices()[i])
         continue;
       if (e != -1)
-        return failure();
+        return false;
       e = i;
     }
     if (e == -1 || (views.empty() && e == d))
-      return failure();
+      return false;
     int64_t step = second.getStartIndices()[e] - first.getStartIndices()[e];
     int64_t start = first.getStartIndices()[e];
     int64_t size = first.getLimitIndices()[e] - start;
     if (step <= 0 || shape[e] % step != 0 || start % step + size > step)
-      return failure();
+      return false;
     for (auto [k, slice] : llvm::enumerate(slices)) {
       if (slice.getOperand() != x)
-        return failure();
+        return false;
       for (int64_t i = 0; i < rank; i++) {
         int64_t shift = i == e ? (int64_t)k * step : 0;
         if (slice.getStrides()[i] != 1 ||
             slice.getStartIndices()[i] != first.getStartIndices()[i] + shift ||
             slice.getLimitIndices()[i] != first.getLimitIndices()[i] + shift)
-          return failure();
+          return false;
       }
     }
+    same.e = e;
+    same.step = step;
+    return true;
+  }
+
+  LogicalResult matchSame(stablehlo::ConcatenateOp op,
+                          PatternRewriter &rewriter) const {
+    int64_t n = op.getNumOperands();
+    int64_t d = op.getDimension();
+    SameWindows same;
+    if (!matchSameWindows(llvm::to_vector(op.getOperands()), d, same))
+      return failure();
+    ArrayRef<Operation *> views = same.views;
+    auto reshaped = cast<RankedTensorType>(op.getOperands()[0].getType());
+    stablehlo::SliceOp first = same.slices[0];
+    Value x = first.getOperand();
+    ArrayRef<int64_t> shape = cast<RankedTensorType>(x.getType()).getShape();
+    int64_t rank = shape.size();
+    int64_t e = same.e, step = same.step;
+    int64_t start = first.getStartIndices()[e];
+    int64_t size = first.getLimitIndices()[e] - start;
 
     // x with e split into (blocks, step), and the window of every block.
     SmallVector<int64_t> blocked(shape.take_front(e));
@@ -32847,6 +32882,11 @@ bool isAxisFusible(int dimension, ArrayRef<Value> vals) {
         return true;
     }
   }
+
+  // Windows of one value read through the same views, which
+  // concat_slice_stack turns into one slice of it.
+  if (ConcatSliceStack::stacksSameWindows(vals, dimension))
+    return true;
 
   for (int i = 1; i < vals.size(); i++) {
     auto sl0 = vals[i - 1].getDefiningOp<stablehlo::SliceOp>();
