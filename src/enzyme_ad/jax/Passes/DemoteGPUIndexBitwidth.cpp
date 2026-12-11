@@ -196,15 +196,17 @@ private:
     if (!ShapedType::isDynamic(offset))
       return static_cast<uint64_t>(std::abs(offset));
     auto subview = memref.getDefiningOp<memref::SubViewOp>();
+    SmallVector<int64_t> sourceStrides;
     if (!subview ||
-        failed(subview.getSourceType().getStridesAndOffset(strides, offset)) ||
-        llvm::any_of(strides, ShapedType::isDynamic))
+        failed(subview.getSourceType().getStridesAndOffset(sourceStrides,
+                                                           offset)) ||
+        llvm::any_of(sourceStrides, ShapedType::isDynamic))
       return failure();
     FailureOr<uint64_t> bound = getMaxOffset(subview.getSource());
     if (failed(bound))
       return failure();
     for (auto [subviewOffset, stride] :
-         llvm::zip_equal(subview.getMixedOffsets(), strides)) {
+         llvm::zip_equal(subview.getMixedOffsets(), sourceStrides)) {
       std::optional<uint64_t> maxOffset = getMaxMagnitude(subviewOffset);
       // The subview is dead, and so are the accesses through it.
       if (!maxOffset)

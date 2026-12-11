@@ -1001,14 +1001,51 @@ protected:
       return nullptr;
     }
 
-    SmallVector<LLVM::GEPArg> args = llvm::to_vector(llvm::map_range(
-        adaptor.getIndices(), [](Value v) { return LLVM::GEPArg(v); }));
     auto elTy = convertMemrefElementTypeForLLVMPointer(
         originalType, *this->getTypeConverter());
     if (!elTy) {
       (void)rewriter.notifyMatchFailure(loc, "unsupported memref type");
       return nullptr;
     }
+
+    if (originalType.hasStaticShape() && originalType.getRank() > 0) {
+      // Compute offset in index space
+      Value offset;
+
+      int64_t stride = 1;
+
+      for (int i = adaptor.getIndices().size() - 1; i >= 0; --i) {
+        Value index = adaptor.getIndices()[i];
+
+        if (stride != 1) {
+          Value strideVal = LLVM::ConstantOp::create(
+              rewriter, index.getLoc(), index.getType(),
+              enzyme::makeAttr(index.getType(), stride));
+          index =
+              LLVM::MulOp::create(rewriter, index.getLoc(), index, strideVal,
+                                  LLVM::IntegerOverflowFlags::nsw);
+        }
+
+        offset = !offset ? index
+                         : LLVM::AddOp::create(rewriter, index.getLoc(), index,
+                                               offset,
+                                               LLVM::IntegerOverflowFlags::nsw);
+        stride *= originalType.getDimSize(i);
+      }
+
+      auto scalarTy =
+          this->getTypeConverter()->convertType(originalType.getElementType());
+      assert(scalarTy);
+
+      return LLVM::GEPOp::create(
+          rewriter, loc,
+          LLVM::LLVMPointerType::get(op.getContext(),
+                                     originalType.getMemorySpaceAsInt()),
+          scalarTy, adaptor.getMemref(), LLVM::GEPArg{offset});
+    }
+
+    SmallVector<LLVM::GEPArg> args = llvm::to_vector(llvm::map_range(
+        adaptor.getIndices(), [](Value v) { return LLVM::GEPArg(v); }));
     return LLVM::GEPOp::create(
         rewriter, loc,
         LLVM::LLVMPointerType::get(op.getContext(),
@@ -5073,24 +5110,24 @@ struct ConvertPolygeistToLLVMPass
         return LLVM::LLVMPointerType::get(type.getContext(),
                                           type.getMemorySpaceAsInt());
       });
-      conv->addTargetMaterialization(
-          [](OpBuilder &builder, Type resultType, ValueRange inputs,
-             Location loc, Type originalType) -> Value {
-            if (inputs.size() != 1)
-              return Value();
+      conv->addTargetMaterialization([](OpBuilder &builder, Type resultType,
+                                        ValueRange inputs, Location loc,
+                                        Type originalType) -> Value {
+        if (inputs.size() != 1)
+          return Value();
 
-            auto resPtrType = dyn_cast<LLVM::LLVMPointerType>(resultType);
-            auto inPtrType =
-                dyn_cast<LLVM::LLVMPointerType>(inputs.front().getType());
-            if (resPtrType && inPtrType &&
-                resPtrType.getAddressSpace() != inPtrType.getAddressSpace()) {
-              emitWarning(inputs.front().getLoc())
-                  << "mismatched address space, emitting addrspacecast";
-              return LLVM::AddrSpaceCastOp::create(builder, loc, resultType,
-                                                   inputs.front());
-            }
-            return Value();
-          });
+        auto resPtrType = dyn_cast<LLVM::LLVMPointerType>(resultType);
+        auto inPtrType =
+            dyn_cast<LLVM::LLVMPointerType>(inputs.front().getType());
+        if (resPtrType && inPtrType &&
+            resPtrType.getAddressSpace() != inPtrType.getAddressSpace()) {
+          emitWarning(inputs.front().getLoc())
+              << "mismatched address space, emitting addrspacecast";
+          return LLVM::AddrSpaceCastOp::create(builder, loc, resultType,
+                                               inputs.front());
+        }
+        return Value();
+      });
     }
     addOpaquePointerConversion<gpu::AsyncTokenType>(*converter);
     return converter;
