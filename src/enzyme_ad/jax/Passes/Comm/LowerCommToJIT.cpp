@@ -1312,7 +1312,7 @@ struct LowerCommMpiWaitOpToJIT : public OpConversionPattern<comm::MpiWaitOp> {
 
     auto aliases = rewriter.getArrayAttr({
         /* buffer */
-        stablehlo::OutputOperandAliasAttr::get(context, {1}, 1, {}),
+        stablehlo::OutputOperandAliasAttr::get(context, {}, 1, {}),
     });
 
     auto jitOp = mlir::enzymexla::JITCallOp::create(
@@ -1326,7 +1326,7 @@ struct LowerCommMpiWaitOpToJIT : public OpConversionPattern<comm::MpiWaitOp> {
         /*output_operand_aliases=*/aliases,
         /*xla_side_effect_free=*/nullptr);
     jitOp->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
-    rewriter.replaceOp(op, jitOp.getResult(1));
+    rewriter.replaceOp(op, jitOp.getResult(0));
 
     return success();
   }

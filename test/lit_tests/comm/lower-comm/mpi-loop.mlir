@@ -31,6 +31,6 @@ func.func @while_loop_wait(%src: tensor<i32>, %tag: tensor<i32>, %comm: !comm.mp
 // CHECK-NEXT:     %[[RECV:.*]]:2 = enzymexla.jit_call @enzymexla_jitwrap_MPI_Irecv
 // CHECK-NEXT:     stablehlo.return %[[RECV]]#0, %[[RECV]]#1 : tensor<4xf64>, tensor<i64>
 // CHECK-NEXT:   }
-// CHECK-NEXT:   %[[DONE:[^:]+] = enzymexla.jit_call @enzymexla_jitwrap_MPI_Wait (%[[LOOP]]#1, %[[LOOP]]#0)
+// CHECK-NEXT:   %[[DONE:[^:]+]] = enzymexla.jit_call @enzymexla_jitwrap_MPI_Wait (%[[LOOP]]#1, %[[LOOP]]#0)
 // CHECK-NEXT:   return %[[DONE]] : tensor<4xf64>
 // CHECK-NEXT: }

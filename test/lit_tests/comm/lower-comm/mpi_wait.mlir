@@ -20,5 +20,5 @@ func.func @main(%req : !comm.mpi.requested<tensor<4xf32>>) -> tensor<4xf32> {
 // JIT:   llvm.inline_asm has_side_effects "", "r,~{memory}" %arg1 : (!llvm.ptr) -> ()
 // JIT-LABEL: func.func @main
 // JIT-SAME:                 (%[[BUF:.*]]: tensor<4xf32>, %[[REQ:.*]]: tensor<i64>) -> tensor<4xf32> {
-// JIT-NEXT: %[[DONE:.*]] = enzymexla.jit_call @enzymexla_jitwrap_MPI_Wait (%[[REQ]], %[[BUF]]) <output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 1, operand_tuple_indices = []>]> {enzymexla.require_jit_ordering} : (tensor<i64>, tensor<4xf32>) -> (tensor<i64>, tensor<4xf32>)
-// JIT-NEXT: return %[[DONE]]#1 : tensor<4xf32>
+// JIT-NEXT: %[[DONE:.*]] = enzymexla.jit_call @enzymexla_jitwrap_MPI_Wait (%[[REQ]], %[[BUF]]) <output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [], operand_index = 1, operand_tuple_indices = []>]> {enzymexla.require_jit_ordering} : (tensor<i64>, tensor<4xf32>) -> tensor<4xf32>
+// JIT-NEXT: return %[[DONE]] : tensor<4xf32>

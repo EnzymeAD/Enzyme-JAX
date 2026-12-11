@@ -22,10 +22,10 @@ func.func @main(%send_buffer: tensor<4xf64>, %peer: tensor<i32>, %tag: tensor<i3
 // MPI-SAME:                 (%[[SEND_BUFFER:[^:]+]]: tensor<4xf64>
 // MPI: %[[TOKEN:.+]] = stablehlo.after_all : !stablehlo.token
 // MPI: %[[SEND:.+]]:3 = stablehlo.custom_call @enzymexla_compile_cpu(%[[SEND_BUFFER]], {{.*}}, %[[TOKEN]]) {{.*}} -> (tensor<4xf64>, tensor<i64>, !stablehlo.token)
-// MPI: %[[SEND_WAIT:.+]]:3 = stablehlo.custom_call @enzymexla_compile_cpu(%[[SEND]]#1, %[[SEND]]#0, %[[SEND]]#2) {{.*}} -> (tensor<i64>, tensor<4xf64>, !stablehlo.token)
-// MPI: %[[RECV:.+]]:3 = stablehlo.custom_call @enzymexla_compile_cpu({{.*}}, %[[SEND_WAIT]]#2) {{.*}} -> (tensor<4xf64>, tensor<i64>, !stablehlo.token)
-// MPI: %[[RECV_WAIT:.+]]:3 = stablehlo.custom_call @enzymexla_compile_cpu(%[[RECV]]#1, %[[RECV]]#0, %[[RECV]]#2) {{.*}} -> (tensor<i64>, tensor<4xf64>, !stablehlo.token)
-// MPI: return %[[RECV_WAIT]]#1 : tensor<4xf64>
+// MPI: %[[SEND_WAIT:.+]]:2 = stablehlo.custom_call @enzymexla_compile_cpu(%[[SEND]]#1, %[[SEND]]#0, %[[SEND]]#2) {{.*}} -> (tensor<4xf64>, !stablehlo.token)
+// MPI: %[[RECV:.+]]:3 = stablehlo.custom_call @enzymexla_compile_cpu({{.*}}, %[[SEND_WAIT]]#1) {{.*}} -> (tensor<4xf64>, tensor<i64>, !stablehlo.token)
+// MPI: %[[RECV_WAIT:.+]]:2 = stablehlo.custom_call @enzymexla_compile_cpu(%[[RECV]]#1, %[[RECV]]#0, %[[RECV]]#2) {{.*}} -> (tensor<4xf64>, !stablehlo.token)
+// MPI: return %[[RECV_WAIT]]#0 : tensor<4xf64>
 
 
 // The fused call takes a token and returns it as its last result
