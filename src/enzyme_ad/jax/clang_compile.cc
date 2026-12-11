@@ -25,6 +25,7 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/AsmParser/LLLexer.h"
 #include "llvm/AsmParser/LLParser.h"
 #include "llvm/AsmParser/LLToken.h"
