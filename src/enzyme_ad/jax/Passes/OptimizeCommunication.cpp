@@ -5377,6 +5377,9 @@ struct DUSSinkSlicesComm
     // widenings, but their narrow versions keep their other users (the
     // narrow call stays for them, so a redirect would only add a shift).
     DenseMap<std::tuple<Value, int64_t, int64_t, int64_t>, Value> aliases;
+    // Memoized failed widen attempts within this Widener to avoid exponential
+    // re-traversal of failing DAG subgraphs.
+    DenseSet<std::tuple<Value, int64_t, int64_t, int64_t>> failed;
     // The DUS window along the dimension being widened: the target's extent,
     // the window's start and size. Rows of the widened values outside the
     // window are never read, so only the window decides whether a fallback
@@ -5411,6 +5414,7 @@ struct DUSSinkSlicesComm
       createdSet.clear();
       cache.clear();
       aliases.clear();
+      failed.clear();
       duplicates.clear();
     }
 
@@ -5641,6 +5645,17 @@ struct DUSSinkSlicesComm
         return it->second;
       if (auto it = aliases.find(key); it != aliases.end())
         return it->second;
+      if (failed.contains(key))
+        return nullptr;
+      Value res = widenImpl(v, dim, lo, hi);
+      if (res)
+        cache.try_emplace(key, res);
+      else
+        failed.insert(key);
+      return res;
+    }
+
+    Value widenImpl(Value v, int64_t dim, int64_t lo, int64_t hi) {
       auto ty = dyn_cast<RankedTensorType>(v.getType());
       if (!ty || !ty.hasStaticShape())
         return nullptr;
@@ -5939,10 +5954,6 @@ struct DUSSinkSlicesComm
       } else {
         return nullptr;
       }
-      // A failed attempt is not cached: a caller may still succeed by other
-      // means (the rotate or pad of a source that could not be widened).
-      if (res)
-        cache.try_emplace(key, res);
       return res;
     }
 
