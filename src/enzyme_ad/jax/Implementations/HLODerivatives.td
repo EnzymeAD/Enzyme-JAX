@@ -1257,12 +1257,12 @@ def : HLODerivative<"AbsOp", (Op $x),
                   [
                     (SelectIfComplex $x,
                       (Complex
-                        (CheckedMul (DiffeRet), (Div (Real $x), (Abs $x))),
-                        (Neg (CheckedMul (DiffeRet), (Div (Imag $x), (Abs $x))))
+                        (CheckedMul (DiffeRet), (Select (Compare (Abs $x), (HLOConstantFP<"0">), (EQ)), (HLOConstantFP<"0">), (Div (Real $x), (Abs $x)))),
+                        (Neg (CheckedMul (DiffeRet), (Select (Compare (Abs $x), (HLOConstantFP<"0">), (EQ)), (HLOConstantFP<"0">), (Div (Imag $x), (Abs $x)))))
                       ),
                       (Select (Compare $x, (HLOConstantFP<"0"> $x), (GE)), (DiffeRet), (Neg (DiffeRet))))
                   ], (SelectIfComplex $x,
-                      (Div (Real (Mul (Shadow $x), (Conj $x))), (Abs $x)),
+                      (Select (Compare (Abs $x), (HLOConstantFP<"0">), (EQ)), (HLOConstantFP<"0">), (Div (Real (Mul (Shadow $x), (Conj $x))), (Abs $x))),
                       (Select (Compare $x, (HLOConstantFP<"0"> $x), (GE)), (Shadow $x), (Neg (Shadow $x)))
                     )>;
 
