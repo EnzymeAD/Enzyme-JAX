@@ -3329,6 +3329,11 @@ static bool isTransposeReshapeLikeBroadcast(stablehlo::BroadcastInDimOp op) {
   return false;
 }
 
+static bool isTransposeReshapeLikeBroadcast(Operation *op) {
+  auto bcast = dyn_cast_or_null<stablehlo::BroadcastInDimOp>(op);
+  return bcast && isTransposeReshapeLikeBroadcast(bcast);
+}
+
 // reshape(gather(x, idx)) where every slice is one element (no offset
 // dimensions) and nothing is batched: the gather reads x at each position of
 // the index grid, so its reshape is the gather at the reshaped grid, with the
@@ -5596,6 +5601,35 @@ private:
       if (!rereadBlocked(pc, blocked))
         return failure();
     }
+    // Find an unmerged wide piece (extent > 1 along d) to serve as the
+    // carrier, whose run dimension e is unambiguous.
+    int64_t carrier = -1;
+    for (auto [k, pc] : llvm::enumerate(pieces)) {
+      if (!pc.merged && pc.e >= 0 &&
+          cast<RankedTensorType>(op.getOperand(k).getType()).getDimSize(d) >
+              1) {
+        carrier = k;
+        break;
+      }
+    }
+    if (carrier < 0)
+      return failure();
+    Piece &c = pieces[carrier];
+    int64_t e = c.e;
+    // Any unmerged unit-extent piece along d had its run dimension deferred
+    // because unit dimensions are interchangeable under reshapes; resolve it
+    // against the carrier's run dimension e.
+    for (auto [k, pc] : llvm::enumerate(pieces)) {
+      if (pc.e >= 0)
+        continue;
+      if (cast<RankedTensorType>(op.getOperand(k).getType()).getDimSize(d) !=
+              1 ||
+          pc.limits[e] - pc.starts[e] != 1)
+        return failure();
+      pc.e = e;
+      pc.first = pc.starts[e];
+      pc.count = 1;
+    }
     // The run dimension is the operand's concatenated dimension itself: the
     // same extent (a piece whose views split or merge it is not a window
     // run along it).
@@ -5603,51 +5637,34 @@ private:
       if (pc.count !=
           cast<RankedTensorType>(op.getOperand(k).getType()).getDimSize(d))
         return failure();
-    // One run dimension e for all, consecutive windows, at least one piece
-    // of extent > 1 (otherwise concat_slice_stack) and one of extent 1.
-    int64_t e = pieces[0].e;
-    bool wide = false, single = false;
+    // One run dimension e for all, consecutive windows.
     int64_t next = pieces[0].first;
     for (Piece &pc : pieces) {
       if (pc.e != e || pc.first != next)
         return failure();
       next += pc.count;
-      wide |= pc.count > 1;
-      single |= pc.count == 1;
     }
-    if (!wide || !single)
-      return failure();
     int64_t total = next - pieces[0].first;
-    // The same layout, and the same other slice bounds.
-    int64_t carrier = -1;
-    for (auto [k, pc] : llvm::enumerate(pieces))
-      if (pc.count > 1) {
-        carrier = k;
-        break;
-      }
-    Piece &c = pieces[carrier];
-    // The run is the carrier's own slice widened: it must read the blocked
-    // value itself.
-    if (c.merged)
-      return failure();
-    // Pieces whose slices read the same value are consecutive slices of it,
-    // concat_slice's case; this pattern is for windows read through
-    // different values (the base directly, and a transpose of it), which
-    // only the base-dimension bookkeeping above relates.
+    // Pieces whose slices read the same value directly (with no views on the
+    // carrier) are consecutive slices of it, concat_slice's case; leave those
+    // alone, while still merging pieces that read the same value through
+    // different view chains (e.g. reshape vs transpose+reshape).
     bool sameOperand = true;
     for (Piece &pc : pieces)
       sameOperand &= pc.slice.getOperand() == c.slice.getOperand();
-    if (sameOperand)
+    if (sameOperand && c.views.empty())
       return failure();
-    // The same layout, and the same slice bounds on the base's other
-    // dimensions (each piece's slice reads the base through its own perm).
+    // The same slice bounds on the base's other dimensions, and the same
+    // layout on every non-unit sliced dimension (unit-extent base dimensions
+    // contribute only a constant index regardless of where/whether they land
+    // in the output).
     for (Piece &pc : pieces) {
-      if (pc.layout != c.layout)
-        return failure();
       for (int64_t bd = 0, r = pc.starts.size(); bd < r; bd++) {
         if (bd == e)
           continue;
         if (pc.starts[bd] != c.starts[bd] || pc.limits[bd] != c.limits[bd])
+          return failure();
+        if (c.limits[bd] - c.starts[bd] != 1 && pc.layout[bd] != c.layout[bd])
           return failure();
       }
     }
@@ -5801,82 +5818,35 @@ private:
     int64_t br = pc.baseShape.size();
     // Output position of each slice-result dimension through the views.
     SmallVector<int64_t> pos = llvm::to_vector(llvm::seq<int64_t>(0, rank));
-    int64_t unitPos = -1; // where an inserted dimension lands, if any
     for (Operation *view : llvm::reverse(pc.views)) {
       SmallVector<int64_t> m = viewMap(view);
       for (int64_t &x : pos)
         if (x >= 0)
           x = m[x];
-      if (unitPos >= 0)
-        unitPos = m[unitPos];
-      if (unitPos < 0 && !isa<stablehlo::TransposeOp>(view)) {
-        // An inserted unit output dimension: one of extent 1 no input
-        // dimension starts at (a split input dimension covers the output
-        // dimensions from its start up to the next start).
-        auto outType = cast<RankedTensorType>(view->getResult(0).getType());
-        SmallVector<int64_t> starts(m.begin(), m.end());
-        llvm::sort(starts);
-        for (int64_t o = 0; o < outType.getRank(); o++) {
-          if (outType.getDimSize(o) != 1 || llvm::is_contained(m, o))
-            continue;
-          // Covered by a split dimension before it?
-          bool covered = false;
-          for (auto [i, st] : llvm::enumerate(m)) {
-            if (st < 0 || st >= o)
-              continue;
-            int64_t nextStart = outType.getRank();
-            for (int64_t s2 : starts)
-              if (s2 > st) {
-                nextStart = s2;
-                break;
-              }
-            if (o < nextStart)
-              covered = true;
-          }
-          if (!covered) {
-            unitPos = o;
-            break;
-          }
-        }
-      }
     }
-    // The run dimension: the slice dimension that lands at d (a k-window
-    // piece) or, for a unit piece, the slice dimension of extent 1 whose
-    // base dim no other piece... we take the one whose output position is
-    // d when present, else the inserted unit landed at d and e is the
-    // slice dimension of extent 1 that the views deleted (position -1).
-    // A unit dimension a view below the slice inserted is read whole; the
-    // one landing at d is the concatenated dimension.
+    // A unit dimension a view below the slice inserted is read whole.
     for (int64_t i = 0; i < rank; i++) {
       if (pc.perm[i] >= 0)
         continue;
       if (pc.slice.getLimitIndices()[i] - pc.slice.getStartIndices()[i] != 1)
         return false;
-      if (pos[i] == d)
-        unitPos = d;
     }
-    int64_t se = -1;
-    for (int64_t i = 0; i < rank; i++)
-      if (pos[i] == d && pc.perm[i] >= 0)
-        se = i;
-    if (se < 0) {
-      if (unitPos != d)
-        return false;
+    int64_t outExtent = cast<RankedTensorType>(operand.getType()).getDimSize(d);
+    if (outExtent == 1) {
+      // Defer choosing the run dimension for unit-extent pieces: when a
+      // slice has multiple unit dimensions, reshapes can map any of them to
+      // d. matchWindows resolves pc.e against the wide carrier (or
+      // rereadBlocked if this piece reads a merged reshape of root).
+      pc.unitInserted = true;
+      pc.unitAt = d;
+      pc.e = -1;
+    } else {
+      int64_t se = -1;
       for (int64_t i = 0; i < rank; i++)
-        if (pos[i] < 0 && pc.perm[i] >= 0 &&
-            pc.slice.getLimitIndices()[i] - pc.slice.getStartIndices()[i] == 1)
+        if (pos[i] == d && pc.perm[i] >= 0)
           se = i;
-      if (se < 0) {
-        // No unit slice dimension carries it: the piece reads a merged
-        // reshape of the root, where the run dimension is the merged one,
-        // decided against the blocked value by rereadBlocked (pc.e = -1).
-        pc.unitInserted = true;
-        pc.unitAt = d;
-        pc.e = -1;
-      } else
-        pos[se] = d;
-    }
-    if (se >= 0) {
+      if (se < 0)
+        return false;
       pc.e = pc.perm[se];
       pc.first = pc.slice.getStartIndices()[se];
       pc.count = pc.slice.getLimitIndices()[se] - pc.first;
@@ -6058,13 +6028,9 @@ private:
     for (auto [i, o] : llvm::enumerate(m)) {
       if (o < 0 || vType.getDimSize(i) == in[i])
         continue;
-      // A dimension whose extent changed must be whole in the output (its
-      // start is the only output dimension before the next start).
-      int64_t nextStart = shape.size();
-      for (int64_t o2 : m)
-        if (o2 > o && o2 < nextStart)
-          nextStart = o2;
-      if (nextStart - o != 1)
+      // A dimension whose extent changed must be whole in the output (not
+      // split across multiple output dimensions).
+      if (shape[o] != in[i])
         return nullptr;
       shape[o] = vType.getDimSize(i);
     }
@@ -9552,6 +9518,39 @@ struct ScatterToDynamicUpdateSlice final
   }
 };
 
+bool is_broadcastable_compare(Value operand);
+
+// Returns true if `bcastOp` can fuse with its producer (directly or after
+// TransposeAllUsersSlice pushes a transpose through an intervening slice).
+// Deferring lets those fusions cancel or merge transposes before pushing
+// `bcastOp` past elementwise consumers.
+static bool canFuseBroadcastProducer(stablehlo::BroadcastInDimOp bcastOp) {
+  Operation *inputDef = bcastOp.getOperand().getDefiningOp();
+  if (!inputDef)
+    return false;
+  if (isa<stablehlo::TransposeOp, stablehlo::BroadcastInDimOp>(inputDef))
+    return true;
+  if (auto reshape = dyn_cast<stablehlo::ReshapeOp>(inputDef))
+    return isInsertDimOp(reshape);
+  auto checkSliceOfTranspose = [&](auto sliceOp) {
+    auto srcTranspose =
+        sliceOp.getOperand().template getDefiningOp<stablehlo::TransposeOp>();
+    if (!srcTranspose || srcTranspose->getBlock() != sliceOp->getBlock())
+      return false;
+    if (stablehlo::OpIsReshapeLike(
+            srcTranspose, cast<RankedTensorType>(sliceOp.getType()).getShape()))
+      return true;
+    return llvm::all_of(sliceOp->getUsers(), [&](Operation *user) {
+      return isFusible(srcTranspose, user);
+    });
+  };
+  if (auto sliceOp = dyn_cast<stablehlo::SliceOp>(inputDef))
+    return checkSliceOfTranspose(sliceOp);
+  if (auto dsOp = dyn_cast<stablehlo::DynamicSliceOp>(inputDef))
+    return checkSliceOfTranspose(dsOp);
+  return false;
+}
+
 template <template <typename> class Trait>
 struct ElementwiseAllTransposeOperandsSimplifyBase
     : public CheckedOpTraitRewritePattern<
@@ -9565,11 +9564,19 @@ struct ElementwiseAllTransposeOperandsSimplifyBase
     if (op->getNumOperands() < 2)
       return rewriter.notifyMatchFailure(
           op, "ElementwiseAllTransposeOperandsSimplify needs >= 2 operands");
+    if (op->getNumResults() != 1 || op->getNumRegions() != 0)
+      return failure();
+    auto resultType = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+    if (!resultType)
+      return failure();
 
     SmallVector<Value> operands;
     SmallVector<OperandKind> kinds;
     DenseI64ArrayAttr permutation;
+    DenseI64ArrayAttr bcastDims;
+    SmallVector<int64_t> bcastInputShape;
     bool foundTranspose = false;
+    bool foundBcast = false;
     bool hasNonConstantTranspose = false;
     for (auto operand : op->getOperands()) {
       auto type = dyn_cast<RankedTensorType>(operand.getType());
@@ -9588,6 +9595,10 @@ struct ElementwiseAllTransposeOperandsSimplifyBase
         continue;
       } else if (auto transposeOp =
                      operand.getDefiningOp<stablehlo::TransposeOp>()) {
+        if (foundBcast)
+          return rewriter.notifyMatchFailure(
+              op, "ElementwiseAllTransposeOperandsSimplify cannot mix "
+                  "transpose and broadcast_in_dim operands");
         hasNonConstantTranspose |=
             !matchPattern(transposeOp.getOperand(), m_Constant());
         if (!foundTranspose) {
@@ -9602,12 +9613,54 @@ struct ElementwiseAllTransposeOperandsSimplifyBase
         kinds.push_back(OperandKind::Transpose);
         operands.push_back(transposeOp.getOperand());
         continue;
+      } else if (auto bcastOp =
+                     operand.getDefiningOp<stablehlo::BroadcastInDimOp>();
+                 bcastOp && isTransposeReshapeLikeBroadcast(bcastOp)) {
+        if (foundTranspose)
+          return rewriter.notifyMatchFailure(
+              op, "ElementwiseAllTransposeOperandsSimplify cannot mix "
+                  "transpose and broadcast_in_dim operands");
+        if (canFuseBroadcastProducer(bcastOp))
+          return failure();
+        if (bcastOp.getType().getShape() != resultType.getShape())
+          return failure();
+        auto inType = bcastOp.getOperand().getType();
+        hasNonConstantTranspose |=
+            !matchPattern(bcastOp.getOperand(), m_Constant());
+        if (!foundBcast) {
+          foundBcast = true;
+          bcastDims = bcastOp.getBroadcastDimensionsAttr();
+          bcastInputShape.assign(inType.getShape().begin(),
+                                 inType.getShape().end());
+          // Verify that the broadcast truly only permutes and inserts unit
+          // dimensions (matters when a zero-extent dimension makes
+          // getNumElements() == 0).
+          SmallVector<bool> mapped(resultType.getRank(), false);
+          for (auto [inIdx, outDim] : llvm::enumerate(bcastDims.asArrayRef())) {
+            if (inType.getDimSize(inIdx) != resultType.getDimSize(outDim))
+              return failure();
+            mapped[outDim] = true;
+          }
+          for (int64_t outDim = 0; outDim < resultType.getRank(); ++outDim) {
+            if (!mapped[outDim] && resultType.getDimSize(outDim) != 1)
+              return failure();
+          }
+        } else if (bcastDims != bcastOp.getBroadcastDimensionsAttr() ||
+                   ArrayRef<int64_t>(bcastInputShape) != inType.getShape()) {
+          return rewriter.notifyMatchFailure(
+              op,
+              "ElementwiseAllTransposeOperandsSimplify needs all operands to "
+              "have the same broadcast_dimensions and input shape");
+        }
+        kinds.push_back(OperandKind::TransposeLikeBroadcast);
+        operands.push_back(bcastOp.getOperand());
+        continue;
       }
 
       return rewriter.notifyMatchFailure(
           op,
           "ElementwiseAllTransposeOperandsSimplify needs all operands to be "
-          "either constants or transpose ops");
+          "either constants, transpose ops, or transpose-like broadcast ops");
     }
 
     // Constant transposes can fold. Factoring them can move a transpose between
@@ -9617,11 +9670,94 @@ struct ElementwiseAllTransposeOperandsSimplifyBase
           op, "ElementwiseAllTransposeOperandsSimplify needs at least one "
               "nonconstant transpose operand");
 
+    if (foundBcast) {
+      for (size_t i = 0; i < operands.size(); i++) {
+        if (kinds[i] == OperandKind::Const &&
+            cast<RankedTensorType>(operands[i].getType()).getShape() !=
+                resultType.getShape())
+          return failure();
+      }
+
+      // Avoid cycling with BroadcastCompare, which pushes BroadcastInDimOp up
+      // through compare(iota|splat, iota|splat) and and(broadcastable_compare).
+      if (isa<stablehlo::CompareOp, stablehlo::AndOp>(op) &&
+          op->getNumOperands() == 2) {
+        auto isBroadcastCompareOperand = [&](size_t i) -> bool {
+          if (isa<stablehlo::CompareOp>(op)) {
+            if (operands[i].getDefiningOp<stablehlo::IotaOp>())
+              return true;
+            DenseElementsAttr attr;
+            return matchPattern(operands[i], m_Constant(&attr)) &&
+                   attr.isSplat();
+          }
+          return is_broadcastable_compare(operands[i]);
+        };
+        if (isBroadcastCompareOperand(0) && isBroadcastCompareOperand(1))
+          return rewriter.notifyMatchFailure(
+              op, "ElementwiseAllTransposeOperandsSimplify skips "
+                  "BroadcastCompare patterns to avoid cycling");
+      }
+
+      DenseI64ArrayAttr constPerm;
+      bool needsConstTranspose = !llvm::is_sorted(bcastDims.asArrayRef());
+      if (needsConstTranspose) {
+        SmallVector<int64_t> fullPerm(bcastDims.asArrayRef().begin(),
+                                      bcastDims.asArrayRef().end());
+        for (int64_t d = 0; d < resultType.getRank(); ++d) {
+          if (!llvm::is_contained(bcastDims.asArrayRef(), d))
+            fullPerm.push_back(d);
+        }
+        constPerm = rewriter.getDenseI64ArrayAttr(fullPerm);
+      }
+
+      for (size_t i = 0; i < operands.size(); i++) {
+        switch (kinds[i]) {
+        case OperandKind::Transpose:
+        case OperandKind::TransposeLikeBroadcast:
+        case OperandKind::Scalar:
+          break;
+        case OperandKind::Const: {
+          auto origConstType = cast<RankedTensorType>(operands[i].getType());
+          auto targetType = RankedTensorType::get(
+              bcastInputShape, origConstType.getElementType());
+          if (SplatElementsAttr splatAttr;
+              targetType.getNumElements() > 0 &&
+              matchPattern(operands[i], m_Constant(&splatAttr))) {
+            operands[i] = stablehlo::ConstantOp::create(
+                rewriter, op->getLoc(), targetType,
+                splatAttr.resizeSplat(targetType));
+          } else {
+            Value constVal = operands[i];
+            if (needsConstTranspose) {
+              constVal = stablehlo::TransposeOp::create(rewriter, op->getLoc(),
+                                                        constVal, constPerm);
+            }
+            operands[i] = stablehlo::ReshapeOp::create(rewriter, op->getLoc(),
+                                                       targetType, constVal);
+          }
+          break;
+        }
+        }
+      }
+
+      auto newOp = Operation::create(
+          op->getLoc(), op->getName(),
+          {RankedTensorType::get(bcastInputShape, resultType.getElementType())},
+          operands, op->getAttrs(), mlir::PropertyRef(), op->getSuccessors(),
+          0);
+      rewriter.insert(newOp);
+      auto newBcastOp = stablehlo::BroadcastInDimOp::create(
+          rewriter, op->getLoc(), resultType, newOp->getResult(0), bcastDims);
+      rewriter.replaceOp(op, newBcastOp);
+      return success();
+    }
+
     auto invPerm =
         rewriter.getDenseI64ArrayAttr(getInversePermutation(permutation));
     for (size_t i = 0; i < operands.size(); i++) {
       switch (kinds[i]) {
       case OperandKind::Transpose:
+      case OperandKind::TransposeLikeBroadcast:
       case OperandKind::Scalar:
         break;
       case OperandKind::Const:
@@ -9634,7 +9770,6 @@ struct ElementwiseAllTransposeOperandsSimplifyBase
       }
     }
 
-    auto resultType = cast<RankedTensorType>(op->getResult(0).getType());
     SmallVector<int64_t> elemResShape;
     for (int64_t dim : invPerm.asArrayRef())
       elemResShape.push_back(resultType.getDimSize(dim));
@@ -9650,7 +9785,7 @@ struct ElementwiseAllTransposeOperandsSimplifyBase
   }
 
 private:
-  enum class OperandKind { Transpose, Const, Scalar };
+  enum class OperandKind { Transpose, TransposeLikeBroadcast, Const, Scalar };
 };
 
 using ElementwiseAllTransposeOperandsSimplify =
@@ -11662,6 +11797,20 @@ struct NoNanCompareAbs
                                     rewriter);
       };
 
+      // The folds below compare x itself against zero. A complex x has a real
+      // abs, so the zero compared against it must be rebuilt as a complex one.
+      Value zero = cmpOp->getOperand(1 - i);
+      auto xType = abs.getOperand().getType();
+      if (zero.getType() != xType && !xType.hasStaticShape())
+        continue;
+      auto getZero = [&]() -> Value {
+        if (zero.getType() == xType)
+          return zero;
+        return stablehlo::ConstantOp::create(
+            rewriter, cmpOp.getLoc(), xType,
+            cast<ElementsAttr>(makeAttr(xType, 0)));
+      };
+
       // abs(x) < 0 -> false
       if (dir == stablehlo::ComparisonDirection::LT) {
         rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
@@ -11673,7 +11822,7 @@ struct NoNanCompareAbs
       // abs(x) <= 0 -> x == 0
       if (dir == stablehlo::ComparisonDirection::LE) {
         rewriter.replaceOpWithNewOp<stablehlo::CompareOp>(
-            cmpOp, abs.getOperand(), cmpOp->getOperand(1 - i),
+            cmpOp, abs.getOperand(), getZero(),
             stablehlo::ComparisonDirection::EQ);
         return success();
       }
@@ -11692,7 +11841,7 @@ struct NoNanCompareAbs
         if (!knownNoNan())
           return failure();
         rewriter.replaceOpWithNewOp<stablehlo::CompareOp>(
-            cmpOp, abs.getOperand(), cmpOp->getOperand(1 - i),
+            cmpOp, abs.getOperand(), getZero(),
             stablehlo::ComparisonDirection::NE);
         return success();
       }
@@ -11700,7 +11849,7 @@ struct NoNanCompareAbs
       // abs(x) == 0 -> x == 0
       if (dir == stablehlo::ComparisonDirection::EQ) {
         rewriter.replaceOpWithNewOp<stablehlo::CompareOp>(
-            cmpOp, abs.getOperand(), cmpOp->getOperand(1 - i),
+            cmpOp, abs.getOperand(), getZero(),
             stablehlo::ComparisonDirection::EQ);
         return success();
       }
@@ -11708,7 +11857,7 @@ struct NoNanCompareAbs
       // abs(x) != 0 -> x != 0
       if (dir == stablehlo::ComparisonDirection::NE) {
         rewriter.replaceOpWithNewOp<stablehlo::CompareOp>(
-            cmpOp, abs.getOperand(), cmpOp->getOperand(1 - i),
+            cmpOp, abs.getOperand(), getZero(),
             stablehlo::ComparisonDirection::NE);
         return success();
       }
@@ -19365,9 +19514,17 @@ static bool extractSplatInt(Value v, int64_t &out) {
 // A constant predicate that, along one dimension, is a run of one value
 // followed by a run of the other and does not vary along the remaining
 // dimensions is `iota_dim < K` (prefix true) or `iota_dim >= K` (prefix
-// false), the mask of an unrolled tree reduction step (`lane < k`).
+// false), the mask of an unrolled tree reduction step (`lane < k`). A
+// broadcast of such a constant is one too, along the dimension the split
+// maps to.
 static bool matchConstantPrefixMask(Value pred, int64_t &dim, int64_t &K,
                                     stablehlo::ComparisonDirection &direction) {
+  if (auto bcast = pred.getDefiningOp<stablehlo::BroadcastInDimOp>()) {
+    if (!matchConstantPrefixMask(bcast.getOperand(), dim, K, direction))
+      return false;
+    dim = bcast.getBroadcastDimensions()[dim];
+    return true;
+  }
   auto type = dyn_cast<RankedTensorType>(pred.getType());
   if (!type || !type.hasStaticShape() || type.getRank() == 0)
     return false;
@@ -28677,7 +28834,8 @@ struct ReorderElementwiseAndShapeOp final
 
     if (!isa<stablehlo::ReshapeOp>(definingOp) &&
         !isa<stablehlo::TransposeOp>(definingOp) &&
-        !isa<stablehlo::BroadcastOp>(definingOp))
+        !isa<stablehlo::BroadcastOp>(definingOp) &&
+        !isTransposeReshapeLikeBroadcast(definingOp))
       return rewriter.notifyMatchFailure(
           op, "defining operation of unexpected type");
 
@@ -34076,6 +34234,13 @@ struct ElementwiseReshapeLike
         return failure();
 
       if (!isa<stablehlo::ReshapeOp, stablehlo::BroadcastInDimOp>(defOp))
+        return failure();
+
+      // Transpose-like broadcasts are governed by transpose propagation (not
+      // reshape propagation); moving them down here cycles with
+      // transpose_like_broadcast_elementwise when reshape_propagate = :down
+      // and transpose_propagate = :up.
+      if (isTransposeReshapeLikeBroadcast(defOp))
         return failure();
 
       auto defOpOperation = defOp->getOperand(0).getDefiningOp();

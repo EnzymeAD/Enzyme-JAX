@@ -189,6 +189,7 @@ cc_library(
         "@llvm-project//clang:parse",
         "@llvm-project//clang:sema",
         "@llvm-project//clang:serialization",
+        "@llvm-project//llvm:Analysis",
         "@llvm-project//llvm:AsmParser",
         "@llvm-project//llvm:CodeGen",
         "@llvm-project//llvm:Core",
