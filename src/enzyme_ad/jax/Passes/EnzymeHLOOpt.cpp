@@ -11797,6 +11797,20 @@ struct NoNanCompareAbs
                                     rewriter);
       };
 
+      // The folds below compare x itself against zero. A complex x has a real
+      // abs, so the zero compared against it must be rebuilt as a complex one.
+      Value zero = cmpOp->getOperand(1 - i);
+      auto xType = abs.getOperand().getType();
+      if (zero.getType() != xType && !xType.hasStaticShape())
+        continue;
+      auto getZero = [&]() -> Value {
+        if (zero.getType() == xType)
+          return zero;
+        return stablehlo::ConstantOp::create(
+            rewriter, cmpOp.getLoc(), xType,
+            cast<ElementsAttr>(makeAttr(xType, 0)));
+      };
+
       // abs(x) < 0 -> false
       if (dir == stablehlo::ComparisonDirection::LT) {
         rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
@@ -11808,7 +11822,7 @@ struct NoNanCompareAbs
       // abs(x) <= 0 -> x == 0
       if (dir == stablehlo::ComparisonDirection::LE) {
         rewriter.replaceOpWithNewOp<stablehlo::CompareOp>(
-            cmpOp, abs.getOperand(), cmpOp->getOperand(1 - i),
+            cmpOp, abs.getOperand(), getZero(),
             stablehlo::ComparisonDirection::EQ);
         return success();
       }
@@ -11827,7 +11841,7 @@ struct NoNanCompareAbs
         if (!knownNoNan())
           return failure();
         rewriter.replaceOpWithNewOp<stablehlo::CompareOp>(
-            cmpOp, abs.getOperand(), cmpOp->getOperand(1 - i),
+            cmpOp, abs.getOperand(), getZero(),
             stablehlo::ComparisonDirection::NE);
         return success();
       }
@@ -11835,7 +11849,7 @@ struct NoNanCompareAbs
       // abs(x) == 0 -> x == 0
       if (dir == stablehlo::ComparisonDirection::EQ) {
         rewriter.replaceOpWithNewOp<stablehlo::CompareOp>(
-            cmpOp, abs.getOperand(), cmpOp->getOperand(1 - i),
+            cmpOp, abs.getOperand(), getZero(),
             stablehlo::ComparisonDirection::EQ);
         return success();
       }
@@ -11843,7 +11857,7 @@ struct NoNanCompareAbs
       // abs(x) != 0 -> x != 0
       if (dir == stablehlo::ComparisonDirection::NE) {
         rewriter.replaceOpWithNewOp<stablehlo::CompareOp>(
-            cmpOp, abs.getOperand(), cmpOp->getOperand(1 - i),
+            cmpOp, abs.getOperand(), getZero(),
             stablehlo::ComparisonDirection::NE);
         return success();
       }
