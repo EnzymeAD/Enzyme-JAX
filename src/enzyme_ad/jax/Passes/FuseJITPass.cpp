@@ -202,6 +202,23 @@ validateFusionExtension(enzymexla::JITCallOp call, LLVM::LLVMFuncOp wrapperFunc,
     // Internal results reuse their producer's storage slot.
     auto source = info.resultSlotMap.find(operand);
     if (source != info.resultSlotMap.end()) {
+      // Writing in place into the slot clobbers the value for every user that
+      // reads it later. Only members already in the group read it first.
+      // DAG mode lists all members up front, so take the committed ones.
+      ArrayRef<enzymexla::JITCallOp> earlierMembers =
+          ArrayRef(info.fusionCalls).take_front(info.fusionFuncs.size());
+      unsigned operandNumber =
+          call.getInputs().getBeginOperandIndex() + operandIdx;
+      auto readsFirst = [&](OpOperand &use) {
+        if (use.getOwner() == call.getOperation())
+          return use.getOperandNumber() == operandNumber;
+        return llvm::any_of(earlierMembers, [&](enzymexla::JITCallOp member) {
+          return member.getOperation() == use.getOwner();
+        });
+      };
+      if (llvm::is_contained(aliasedOperands, operandIdx) &&
+          !llvm::all_of(operand.getUses(), readsFirst))
+        return failure();
       extension.operandSlots.push_back(source->second);
       continue;
     }
