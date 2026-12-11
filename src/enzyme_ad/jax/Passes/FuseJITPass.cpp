@@ -19,6 +19,7 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
 #include <iterator>
+#include <optional>
 
 #define DEBUG_TYPE "fuse-jit"
 
@@ -291,6 +292,29 @@ commitFusionExtension(JITFusionInfo &info, enzymexla::JITCallOp call,
     info.resultSlotMap[result] = extension.resultSlots[resultIdx];
 }
 
+// A fusion group that grows one call at a time. Every member moves to
+// `firstOp`; a call that cannot join leaves the group unchanged.
+struct JITFusionGroup {
+  JITFusionGroup(Operation *firstOp, bool hoistPureOps)
+      : firstOp(firstOp), hoistPureOps(hoistPureOps) {}
+
+  LogicalResult tryAppend(enzymexla::JITCallOp call, LLVM::LLVMFuncOp func) {
+    JITFusionExtension extension;
+    if (failed(validateFusionExtension(call, func, firstOp, info, readOnlyArgs,
+                                       movedOps, hoistPureOps, extension)))
+      return failure();
+    info.fusionCalls.push_back(call);
+    commitFusionExtension(info, call, func, extension, readOnlyArgs, movedOps);
+    return success();
+  }
+
+  JITFusionInfo info;
+  Operation *firstOp;
+  bool hoistPureOps;
+  DenseMap<Value, unsigned> readOnlyArgs;
+  SmallPtrSet<Operation *, 8> movedOps;
+};
+
 // Chooses the fused call's results. Fails if the group is unobservable: no
 // member has effects and no result is used outside the group.
 static LogicalResult collectFusedReturns(JITFusionInfo &info) {
@@ -364,51 +388,50 @@ collectDependencyFusionInfo(enzymexla::JITCallOp seedCall) {
                        worklist);
   }
 
-  if (seenCalls.size() < 2)
+  if (seenCalls.size() < 2 || mayBeGraphRegion(*block->getParent()))
     return info;
+  SmallVector<enzymexla::JITCallOp> components;
   for (Operation *op : seenCalls)
-    info.fusionCalls.push_back(cast<enzymexla::JITCallOp>(op));
-  llvm::sort(info.fusionCalls,
+    components.push_back(cast<enzymexla::JITCallOp>(op));
+  llvm::sort(components,
              [](enzymexla::JITCallOp lhs, enzymexla::JITCallOp rhs) {
                return lhs->isBeforeInBlock(rhs);
              });
 
-  SmallPtrSet<Operation *, 8> memberOps;
-  for (enzymexla::JITCallOp call : info.fusionCalls)
-    memberOps.insert(call.getOperation());
-
-  // Moving the group to its first call must preserve every outside effect.
-  Operation *firstOp = info.fusionCalls.front().getOperation();
-  Operation *lastOp = info.fusionCalls.back().getOperation();
-  for (Operation *op = firstOp->getNextNode(); op && op != lastOp;
-       op = op->getNextNode()) {
-    if (!memberOps.contains(op) && !isMemoryEffectFree(op))
-      return JITFusionInfo();
-  }
-
-  if (mayBeGraphRegion(*block->getParent()))
-    return JITFusionInfo();
-
+  // Split the component into runs of consecutive members that can all move to
+  // the run's first call. A run ends before an outside op with effects, a
+  // member whose inputs are computed after the run's first call, or a member
+  // that cannot be fused. Results used by later runs become fused results.
   ModuleOp module = seedCall->getParentOfType<ModuleOp>();
-  DenseMap<Value, unsigned> readOnlyArgs;
-  SmallPtrSet<Operation *, 8> movedOps;
-  for (enzymexla::JITCallOp call : info.fusionCalls) {
+  std::optional<JITFusionGroup> group;
+  auto containsSeed = [&] {
+    return llvm::is_contained(group->info.fusionCalls, seedCall);
+  };
+  for (auto [idx, call] : llvm::enumerate(components)) {
     FailureOr<LLVM::LLVMFuncOp> func = lookupFusionFunction(module, call);
-    if (failed(func))
-      return JITFusionInfo();
-
-    JITFusionExtension extension;
-    if (failed(validateFusionExtension(call, func.value(), firstOp, info,
-                                       readOnlyArgs, movedOps,
-                                       /*hoistPureOps=*/false, extension)))
-      return JITFusionInfo();
-    commitFusionExtension(info, call, func.value(), extension, readOnlyArgs,
-                          movedOps);
+    if (group) {
+      Operation *prev = components[idx - 1];
+      bool crossesEffect = llvm::any_of(
+          llvm::make_range(std::next(prev->getIterator()), call->getIterator()),
+          [](Operation &op) { return !isMemoryEffectFree(&op); });
+      if (failed(func) || crossesEffect ||
+          failed(group->tryAppend(call, func.value()))) {
+        if (containsSeed())
+          break;
+        group.reset();
+      }
+    }
+    if (!group && succeeded(func)) {
+      group.emplace(call, /*hoistPureOps=*/false);
+      if (failed(group->tryAppend(call, func.value())))
+        group.reset();
+    }
   }
 
-  if (failed(collectFusedReturns(info)))
+  if (!group || !containsSeed() || group->info.fusionCalls.size() < 2 ||
+      failed(collectFusedReturns(group->info)))
     return JITFusionInfo();
-  return info;
+  return std::move(group->info);
 }
 
 // Adjacent fusion is restricted to comm wrappers for now. Dropping this check
@@ -430,8 +453,7 @@ static JITFusionInfo collectAdjacentFusionInfo(enzymexla::JITCallOp firstCall,
     return info;
 
   ModuleOp module = firstCall->getParentOfType<ModuleOp>();
-  DenseMap<Value, unsigned> readOnlyArgs;
-  SmallPtrSet<Operation *, 8> movedOps;
+  JITFusionGroup group(firstCall, /*hoistPureOps=*/true);
   Operation *op = firstCall;
   for (; op && !op->hasTrait<OpTrait::IsTerminator>(); op = op->getNextNode()) {
     auto call = dyn_cast<enzymexla::JITCallOp>(op);
@@ -446,22 +468,17 @@ static JITFusionInfo collectAdjacentFusionInfo(enzymexla::JITCallOp firstCall,
       continue;
     }
 
-    JITFusionExtension extension;
-    if (failed(validateFusionExtension(call, func.value(), firstCall, info,
-                                       readOnlyArgs, movedOps,
-                                       /*hoistPureOps=*/true, extension)))
+    if (failed(group.tryAppend(call, func.value())))
       break;
-    info.fusionCalls.push_back(call);
-    commitFusionExtension(info, call, func.value(), extension, readOnlyArgs,
-                          movedOps);
   }
 
   // The op that ended the run may start the next one.
-  if (!info.fusionCalls.empty())
+  if (!group.info.fusionCalls.empty())
     resume = op;
-  if (info.fusionCalls.size() < 2 || failed(collectFusedReturns(info)))
+  if (group.info.fusionCalls.size() < 2 ||
+      failed(collectFusedReturns(group.info)))
     return JITFusionInfo();
-  return info;
+  return std::move(group.info);
 }
 
 static void mapCallInputs(LLVM::LLVMFuncOp wrapperFunc,
