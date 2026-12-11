@@ -954,9 +954,40 @@ bool WhileLoopInfo::canHoistOperationFromLoop(
     mlir::stablehlo::DynamicUpdateSliceOp dusOp,
     SmallVectorImpl<int64_t> &dimensions) {
   propagateAffineIndexInfo();
+  auto operandTy = dyn_cast<RankedTensorType>(dusOp.getOperand().getType());
+  auto updateTy = dyn_cast<RankedTensorType>(dusOp.getUpdate().getType());
   for (auto dim : dimensions) {
-    if (!affineIndexInfo.contains(dusOp.getStartIndices()[dim]))
+    auto depIndex = dusOp.getStartIndices()[dim];
+    if (!affineIndexInfo.contains(depIndex) ||
+        affineIndexInfo[depIndex].scale.isZero())
       return false;
+
+    if (isConstant() && operandTy && updateTy) {
+      int64_t numIters = getConstantNumIters();
+      if (numIters > 0) {
+        if (operandTy.isDynamicDim(dim) || updateTy.isDynamicDim(dim))
+          return false;
+        int64_t dimSize = operandTy.getDimSize(dim);
+        int64_t winSize = updateTy.getDimSize(dim);
+        int64_t lb = getConstantStart().value();
+        int64_t step = getConstantStep().value();
+        const auto &indexInfo = affineIndexInfo[depIndex];
+        unsigned w = std::max<unsigned>({256, indexInfo.scale.getBitWidth(),
+                                         indexInfo.offset.getBitWidth()});
+        llvm::APInt scale = indexInfo.scale.sext(w);
+        llvm::APInt offset = indexInfo.offset.sext(w);
+        llvm::APInt lbAP(w, lb, true);
+        llvm::APInt stepAP(w, step, true);
+        llvm::APInt lastIterAP(w, numIters - 1, true);
+        llvm::APInt first = scale * lbAP + offset;
+        llvm::APInt last = scale * (lbAP + lastIterAP * stepAP) + offset;
+        llvm::APInt rawMin = first.slt(last) ? first : last;
+        llvm::APInt rawMax = first.sgt(last) ? first : last;
+        if (rawMin.isNegative() || (rawMax + llvm::APInt(w, winSize, true))
+                                       .sgt(llvm::APInt(w, dimSize, true)))
+          return false;
+      }
+    }
   }
 
   return true;
@@ -970,10 +1001,6 @@ bool WhileLoopInfo::hoistOperationFromLoop(
   if (!canHoistOperationFromLoop(dusOp, dimensions) || !isStepOne())
     return false;
 
-  SmallVector<Value> dusStartIndices;
-  mlir::enzyme::hoistStartIndicesOutsideLoop(dusOp, builder, dusStartIndices,
-                                             dimensions, *this);
-
   auto depIndex = dusOp.getStartIndices()[dusIndex];
   auto indexTy = depIndex.getType();
   auto indexInfo = affineIndexInfo[depIndex];
@@ -981,6 +1008,10 @@ bool WhileLoopInfo::hoistOperationFromLoop(
   if (!indexInfo.scale.isOne()) {
     return false;
   }
+
+  SmallVector<Value> dusStartIndices;
+  mlir::enzyme::hoistStartIndicesOutsideLoop(dusOp, builder, dusStartIndices,
+                                             dimensions, *this);
 
   // move the update dim = 0 to dusIndex
   SmallVector<int64_t> perm(dusOp.getStartIndices().size() - 1);
