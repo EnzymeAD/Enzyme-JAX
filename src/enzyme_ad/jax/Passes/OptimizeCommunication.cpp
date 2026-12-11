@@ -5624,14 +5624,24 @@ struct DUSSinkSlicesComm
             // Rotations of one value by several amounts are later grouped.
             // Never trade a read that moved no data for one that does.
             int64_t amount = ((na % m) + m) % m;
-            if (amount != 0 && !originMoves) {
-              return nullptr;
+            Value shardingSrc = x;
+            if (auto prevRot = x.getDefiningOp<enzymexla::RotateOp>();
+                prevRot && prevRot.getDimension() == dim) {
+              x = prevRot.getOperand();
+              amount = (((amount + prevRot.getAmount()) % m) + m) % m;
             }
-            xw = enzymexla::RotateOp::create(rewriter, op->getLoc(), x,
-                                             static_cast<int32_t>(amount),
-                                             static_cast<int32_t>(dim));
-            copySharding(x, xw);
-            xw = finish(xw);
+            if (amount == 0) {
+              xw = x;
+            } else {
+              if (!originMoves) {
+                return nullptr;
+              }
+              xw = enzymexla::RotateOp::create(rewriter, op->getLoc(), x,
+                                               static_cast<int32_t>(amount),
+                                               static_cast<int32_t>(dim));
+              copySharding(shardingSrc, xw);
+              xw = finish(xw);
+            }
             na = 0;
             nb = m;
           } else {
@@ -5775,6 +5785,16 @@ struct DUSSinkSlicesComm
                          llvm::to_vector(slice.getStartIndices()),
                          llvm::to_vector(slice.getLimitIndices()),
                          slice.getStrides(), lo, hi);
+      } else if (auto rot = dyn_cast<enzymexla::RotateOp>(op)) {
+        // Pure cancellation: a shift that exactly undoes an existing rotation
+        // returns its operand directly with zero new communication.
+        if (rot.getDimension() != dim || lo + hi != 0)
+          return nullptr;
+        int64_t m = ty.getDimSize(dim);
+        int64_t newAmt = ((rot.getAmount() - lo) % m + m) % m;
+        if (newAmt != 0)
+          return nullptr;
+        res = rot.getOperand();
       } else if (auto ms = dyn_cast<enzymexla::MultiSliceOp>(op)) {
         // Result i is the slice shifted by i along the multislice dimension.
         int64_t shift = cast<OpResult>(v).getResultNumber();
