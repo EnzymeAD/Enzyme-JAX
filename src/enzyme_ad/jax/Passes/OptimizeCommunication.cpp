@@ -5420,6 +5420,71 @@ static bool isSliceAtDUSWindow(stablehlo::DynamicUpdateSliceOp dus,
   return true;
 }
 
+// Shifts a non-splat constant along `dim`: the result has type `newTy`, with
+// `lo` more entries below and `hi` more above (fewer where negative), and
+// zeros wherever the original has no entry. Null when the constant is not
+// folded: above kMaxFoldedElements entries, or for an element type that is
+// not stored as whole bytes.
+static DenseElementsAttr widenDenseConstantAttr(DenseElementsAttr dense,
+                                                RankedTensorType ty,
+                                                RankedTensorType newTy,
+                                                int64_t dim, int64_t lo,
+                                                int64_t hi) {
+  constexpr int64_t kMaxFoldedElements = 1LL << 20;
+  int64_t inNumElems = ty.getNumElements();
+  int64_t outNumElems = newTy.getNumElements();
+  if (inNumElems <= 0 || outNumElems <= 0 || outNumElems > kMaxFoldedElements)
+    return nullptr;
+
+  // The entries [srcStart, srcStart + copyLen) along `dim` move to dstStart.
+  int64_t inDim = ty.getDimSize(dim);
+  int64_t outDim = newTy.getDimSize(dim);
+  int64_t srcStart = std::max<int64_t>(0, -lo);
+  int64_t dstStart = std::max<int64_t>(0, lo);
+  int64_t copyLen = std::min<int64_t>(inDim, inDim + hi) - srcStart;
+  if (copyLen <= 0)
+    return nullptr;
+
+  // In row-major order, that is one run of entries for each index along the
+  // dimensions before `dim`.
+  int64_t outer = 1, inner = 1;
+  for (int64_t d = 0; d < dim; ++d)
+    outer *= ty.getDimSize(d);
+  for (int64_t d = dim + 1; d < ty.getRank(); ++d)
+    inner *= ty.getDimSize(d);
+  auto shift = [&](auto src, auto dst, int64_t elemSize) {
+    for (int64_t o = 0; o < outer; ++o)
+      std::copy_n(src + (o * inDim + srcStart) * inner * elemSize,
+                  copyLen * inner * elemSize,
+                  dst + (o * outDim + dstStart) * inner * elemSize);
+  };
+
+  Type elemTy = ty.getElementType();
+  if (elemTy.isInteger(1)) {
+    auto values = dense.getValues<bool>();
+    SmallVector<bool> src(values.begin(), values.end());
+    SmallVector<bool> dst(outNumElems, false);
+    shift(src.begin(), dst.begin(), 1);
+    return DenseElementsAttr::get(newTy, ArrayRef<bool>(dst));
+  }
+
+  // The other integer, float and complex types are stored as whole bytes.
+  if (auto complexTy = dyn_cast<ComplexType>(elemTy))
+    elemTy = complexTy.getElementType();
+  if (!elemTy.isIntOrFloat() || elemTy.getIntOrFloatBitWidth() % 8 != 0)
+    return nullptr;
+  ArrayRef<char> raw = dense.getRawData();
+  int64_t elemBytes = raw.size() / inNumElems;
+  if (elemBytes == 0 ||
+      raw.size() != static_cast<size_t>(elemBytes * inNumElems))
+    return nullptr;
+  SmallVector<char, 0> out(outNumElems * elemBytes, 0);
+  shift(raw.begin(), out.begin(), elemBytes);
+  if (!DenseElementsAttr::isValidRawBuffer(newTy, out))
+    return nullptr;
+  return DenseElementsAttr::getFromRawBuffer(newTy, out);
+}
+
 // Moves the slices feeding the update of a DUS down to the DUS itself.
 //
 // After `select_comp_iota_to_dus` and friends, an update written into the
@@ -5774,48 +5839,24 @@ struct DUSSinkSlicesComm
       Value res;
       if (isa<stablehlo::ConstantOp, sdy::ConstantOp>(op)) {
         auto attr = cast<ElementsAttr>(op->getAttr("value"));
+        DenseElementsAttr newAttr;
         if (auto splat = dyn_cast<SplatElementsAttr>(attr)) {
-          auto newAttr =
+          newAttr =
               SplatElementsAttr::get(newTy, splat.getSplatValue<Attribute>());
-          if (isa<sdy::ConstantOp>(op))
-            res = sdy::ConstantOp::create(rewriter, loc, newAttr);
-          else
-            res = stablehlo::ConstantOp::create(rewriter, loc, newAttr);
-          copySharding(v, res);
-          res = finish(res);
-        } else {
-          // Drop the rows that leave the window, and pad zeros into the rows
-          // that are never read; both fold on a constant.
-          int64_t size = ty.getDimSize(dim);
-          if (-lo >= size || -hi >= size)
-            return nullptr;
-          Value cur = v;
-          if (lo < 0 || hi < 0) {
-            SmallVector<int64_t> starts(ty.getRank(), 0), limits(ty.getShape()),
-                strides(ty.getRank(), 1);
-            starts[dim] = std::max<int64_t>(0, -lo);
-            limits[dim] = size - std::max<int64_t>(0, -hi);
-            cur = stablehlo::SliceOp::create(rewriter, loc, cur, starts, limits,
-                                             strides);
-            copySharding(v, cur);
-            cur = finish(cur);
-          }
-          if (lo > 0 || hi > 0) {
-            SmallVector<int64_t> low(ty.getRank(), 0), high(ty.getRank(), 0),
-                interior(ty.getRank(), 0);
-            low[dim] = std::max<int64_t>(0, lo);
-            high[dim] = std::max<int64_t>(0, hi);
-            auto zero = track(stablehlo::ConstantOp::create(
-                rewriter, loc,
-                cast<ElementsAttr>(makeAttr(
-                    RankedTensorType::get({}, ty.getElementType()), 0))));
-            cur = stablehlo::PadOp::create(rewriter, loc, cur, zero, low, high,
-                                           interior);
-            copySharding(v, cur);
-            cur = finish(cur);
-          }
-          res = cur;
+        } else if (auto dense = dyn_cast<DenseElementsAttr>(attr)) {
+          // Fold the shifted constant here. A slice and a pad of it would not
+          // fold in this pass: PadSinkSlicesComm would match the new pad and
+          // widen the constant again, without end.
+          newAttr = widenDenseConstantAttr(dense, ty, newTy, dim, lo, hi);
         }
+        if (!newAttr)
+          return nullptr;
+        if (isa<sdy::ConstantOp>(op))
+          res = sdy::ConstantOp::create(rewriter, loc, newAttr);
+        else
+          res = stablehlo::ConstantOp::create(rewriter, loc, newAttr);
+        copySharding(v, res);
+        res = finish(res);
       } else if (auto slice = dyn_cast<stablehlo::SliceOp>(op)) {
         res = widenSlice(op, slice.getOperand(), dim,
                          llvm::to_vector(slice.getStartIndices()),
