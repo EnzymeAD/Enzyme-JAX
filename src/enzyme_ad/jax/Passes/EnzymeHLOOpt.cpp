@@ -9532,6 +9532,9 @@ struct ElementwiseAllTransposeOperandsSimplifyBase
       return rewriter.notifyMatchFailure(
           op, "ElementwiseAllTransposeOperandsSimplify needs >= 2 operands");
 
+    if (succeeded(sinkTransposeLikeBroadcasts(op, rewriter)))
+      return success();
+
     SmallVector<Value> operands;
     SmallVector<OperandKind> kinds;
     DenseI64ArrayAttr permutation;
@@ -9617,6 +9620,73 @@ struct ElementwiseAllTransposeOperandsSimplifyBase
 
 private:
   enum class OperandKind { Transpose, Const, Scalar };
+
+  // elementwise(broadcast_in_dim(a, dims), broadcast_in_dim(b, dims)) ->
+  // broadcast_in_dim(elementwise(a, b), dims), when one of the broadcasts only
+  // permutes and inserts unit dimensions (see isTransposeReshapeLikeBroadcast).
+  // This is the transpose rewrite above for such broadcasts, which transpose
+  // propagation moves rather than ElementwiseReshapeLike.
+  LogicalResult sinkTransposeLikeBroadcasts(Operation *op,
+                                            PatternRewriter &rewriter) const {
+    stablehlo::BroadcastInDimOp first;
+    for (Value operand : op->getOperands()) {
+      auto bcast = operand.getDefiningOp<stablehlo::BroadcastInDimOp>();
+      if (bcast && isTransposeReshapeLikeBroadcast(bcast) &&
+          !matchPattern(bcast.getOperand(), m_Constant())) {
+        first = bcast;
+        break;
+      }
+    }
+    if (!first)
+      return failure();
+
+    ArrayRef<int64_t> dims = first.getBroadcastDimensions();
+    ArrayRef<int64_t> inputShape = first.getOperand().getType().getShape();
+    for (Value operand : op->getOperands()) {
+      auto type = dyn_cast<RankedTensorType>(operand.getType());
+      if (!type)
+        return failure();
+      // Select predicates and clamp bounds may be scalars.
+      if (type.getRank() == 0)
+        continue;
+      if (auto bcast = operand.getDefiningOp<stablehlo::BroadcastInDimOp>()) {
+        if (bcast.getBroadcastDimensions() != dims ||
+            bcast.getOperand().getType().getShape() != inputShape)
+          return failure();
+        continue;
+      }
+      if (!matchPattern(operand, m_Constant<SplatElementsAttr>(nullptr)))
+        return failure();
+    }
+
+    SmallVector<Value> operands;
+    for (Value operand : op->getOperands()) {
+      auto type = cast<RankedTensorType>(operand.getType());
+      if (type.getRank() == 0) {
+        operands.push_back(operand);
+      } else if (auto bcast =
+                     operand.getDefiningOp<stablehlo::BroadcastInDimOp>()) {
+        operands.push_back(bcast.getOperand());
+      } else {
+        SplatElementsAttr splat;
+        matchPattern(operand, m_Constant(&splat));
+        auto splatType =
+            RankedTensorType::get(inputShape, type.getElementType());
+        operands.push_back(stablehlo::ConstantOp::create(
+            rewriter, op->getLoc(), splat.resizeSplat(splatType)));
+      }
+    }
+
+    auto resultType = cast<RankedTensorType>(op->getResult(0).getType());
+    auto newOp = Operation::create(
+        op->getLoc(), op->getName(),
+        {RankedTensorType::get(inputShape, resultType.getElementType())},
+        operands, op->getAttrs(), mlir::PropertyRef(), op->getSuccessors(), 0);
+    rewriter.insert(newOp);
+    rewriter.replaceOpWithNewOp<stablehlo::BroadcastInDimOp>(
+        op, resultType, newOp->getResult(0), dims);
+    return success();
+  }
 };
 
 using ElementwiseAllTransposeOperandsSimplify =
