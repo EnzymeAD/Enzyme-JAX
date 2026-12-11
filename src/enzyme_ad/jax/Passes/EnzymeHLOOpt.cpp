@@ -33715,6 +33715,17 @@ struct SliceRotate final
     auto newBaseRotateOp =
         enzymexla::RotateOp::create(rewriter, loc, newBaseRotateType,
                                     baseOperand, targetAmount, targetRotateDim);
+    if (auto baseSharding = sdy::getSharding(baseOperand)) {
+      sdy::setSharding(newBaseRotateOp.getResult(), baseSharding);
+    } else if (isa<BlockArgument>(baseOperand)) {
+      if (auto firstSharding = sdy::getSharding(triggerRotateOp.getResult())) {
+        bool allMatch = llvm::all_of(candidates, [&](CandidateInfo c) {
+          return sdy::getSharding(c.rotateOp.getResult()) == firstSharding;
+        });
+        if (allMatch)
+          sdy::setSharding(newBaseRotateOp.getResult(), firstSharding);
+      }
+    }
     Value newBaseRotateResult = newBaseRotateOp.getResult();
     RankedTensorType newBaseRotateResultType = newBaseRotateType;
 
@@ -33744,6 +33755,8 @@ struct SliceRotate final
                 .getType(), // Use original extend op's result type
             newBaseRotateResult, newSliceStarts, newSliceLimits,
             newSliceStrides);
+        if (auto oldSharding = sdy::getShardingPerValue(oldRotateOp))
+          sdy::setShardings(newSlice, oldSharding);
         rewriter.replaceAllOpUsesWith(oldRotateOp, newSlice.getResult());
       }
     }
