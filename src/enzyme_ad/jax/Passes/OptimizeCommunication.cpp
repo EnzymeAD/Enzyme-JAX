@@ -5877,10 +5877,31 @@ struct DUSSinkSlicesComm
                              *strides, lo, hi);
             break;
           }
-          case SpmdInternalOpKind::MultiRotate:
+          case SpmdInternalOpKind::MultiRotate: {
+            // Reuse an existing result of a same-dimension MultiRotate when the
+            // shift lands within its already-computed [right_amount,
+            // left_amount] range (zero new ops or communication).
+            if (lo + hi != 0)
+              return nullptr;
+            auto leftAmt =
+                parseMultiSliceConfigInt(cfg.getValue(), "left_amount");
+            auto rightAmt =
+                parseMultiSliceConfigInt(cfg.getValue(), "right_amount");
+            if (!leftAmt || !rightAmt || *leftAmt < 0 || *rightAmt < 0 ||
+                *leftAmt + *rightAmt + 1 != (int64_t)cc.getNumResults())
+              return nullptr;
+            int64_t m = ty.getDimSize(dim);
+            int64_t origShift = *leftAmt - idx;
+            int64_t newAmt = (((origShift - lo) % m) + m) % m;
+            int64_t signedShift = (newAmt <= m / 2) ? newAmt : (newAmt - m);
+            if (signedShift < -*rightAmt || signedShift > *leftAmt)
+              return nullptr;
+            res = cc.getResult(*leftAmt - signedShift);
+            break;
+          }
           case SpmdInternalOpKind::Wrap:
           default:
-            // A rotation or wrap along the widened dimension itself.
+            // A wrap along the widened dimension itself.
             return nullptr;
           }
         } else {
