@@ -145,6 +145,9 @@ MLIR_CAPI_EXPORTED MlirAttribute enzymexlaMPIOpAttrGet(MlirContext ctx,
 
 MLIR_CAPI_EXPORTED MlirType enzymexlaCommMpiCommTypeGet(MlirContext ctx);
 MLIR_CAPI_EXPORTED MlirType enzymexlaCommMpiRequestTypeGet(MlirContext ctx);
+// `bufferType` must be a tensor type
+MLIR_CAPI_EXPORTED MlirType
+enzymexlaCommMpiRequestedTypeGet(MlirType bufferType);
 
 // values from MPI 5 ABI
 typedef enum {
