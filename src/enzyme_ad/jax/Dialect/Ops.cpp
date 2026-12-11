@@ -43,6 +43,7 @@
 
 #include "llvm/ADT/TypeSwitch.h"
 
+#include <limits>
 #include <numeric>
 
 #define DEBUG_TYPE "enzymexla"
@@ -3702,6 +3703,25 @@ void SubIndexOp::getCanonicalizationPatterns(RewritePatternSet &results,
 OpFoldResult RotateOp::fold(FoldAdaptor adaptor) {
   if (getAmount() == 0) {
     return getOperand();
+  }
+  if (auto prev = getOperand().getDefiningOp<RotateOp>();
+      prev && prev.getDimension() == getDimension()) {
+    auto type = dyn_cast<RankedTensorType>(getType());
+    int64_t dim = getDimension();
+    if (type && dim >= 0 && dim < type.getRank() && !type.isDynamicDim(dim)) {
+      int64_t size = type.getDimSize(dim);
+      if (size > 0 && size <= std::numeric_limits<int32_t>::max()) {
+        int64_t amount =
+            ((int64_t(prev.getAmount()) + int64_t(getAmount())) % size + size) %
+            size;
+        if (amount == 0) {
+          return prev.getOperand();
+        }
+        setOperand(prev.getOperand());
+        setAmount(static_cast<int32_t>(amount));
+        return getResult();
+      }
+    }
   }
   return nullptr;
 }
