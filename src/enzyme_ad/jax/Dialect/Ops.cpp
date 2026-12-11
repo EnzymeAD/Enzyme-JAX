@@ -1332,7 +1332,7 @@ WrapOp::inferReturnTypes(MLIRContext * /*context*/,
     return failure();
 
   SmallVector<int64_t> resShape = llvm::to_vector(RT.getShape());
-  if (resShape[adaptor.getDimension()] != -1)
+  if (!ShapedType::isDynamic(resShape[adaptor.getDimension()]))
     resShape[adaptor.getDimension()] += adaptor.getLhs() + adaptor.getRhs();
   inferredReturnTypes.push_back(
       RankedTensorType::get(resShape, RT.getElementType()));
@@ -1372,7 +1372,7 @@ ExtendOp::inferReturnTypes(MLIRContext * /*context*/,
     return failure();
 
   SmallVector<int64_t> resShape = llvm::to_vector(RT.getShape());
-  if (resShape[adaptor.getDimension()] != -1)
+  if (!ShapedType::isDynamic(resShape[adaptor.getDimension()]))
     resShape[adaptor.getDimension()] += adaptor.getLhs() + adaptor.getRhs();
   inferredReturnTypes.push_back(
       RankedTensorType::get(resShape, RT.getElementType()));
