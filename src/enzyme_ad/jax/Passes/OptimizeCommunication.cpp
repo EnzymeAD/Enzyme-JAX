@@ -2144,6 +2144,94 @@ struct RotateCommOptimize : public OpRewritePattern<enzymexla::RotateOp> {
   }
 };
 
+// Returns the sharding of `v`, resolving `stablehlo.while` block arguments
+// through their corresponding `while` result or init operand (which carry
+// `sdy.sharding` in Shardy IR).
+static sdy::TensorShardingAttr getEffectiveSharding(Value v) {
+  while (v) {
+    if (auto sh = sdy::getSharding(v))
+      return sh;
+    auto barg = dyn_cast<BlockArgument>(v);
+    if (!barg)
+      return nullptr;
+    auto whileOp =
+        dyn_cast_or_null<stablehlo::WhileOp>(barg.getOwner()->getParentOp());
+    if (!whileOp)
+      return nullptr;
+    unsigned idx = barg.getArgNumber();
+    if (idx < whileOp->getNumResults()) {
+      if (auto sh = sdy::getSharding(whileOp->getResult(idx)))
+        return sh;
+    }
+    if (idx >= whileOp->getNumOperands())
+      return nullptr;
+    v = whileOp->getOperand(idx);
+  }
+  return nullptr;
+}
+
+// Returns true if `root` is computed purely from compile-time constants/iotas
+// (no runtime arguments or side effects). XLA's HloConstantFolding can fold
+// such expressions into unsharded constants/broadcasts before
+// TpuSpmdPartitioner, triggering ConstructHaloExchangeSuperShard's sharding
+// RET_CHECK; lowering them via slice/concat lets XLA constant-fold them with
+// zero cross-device communication instead.
+static bool isConstantLikeTree(Value root) {
+  constexpr size_t kMaxVisited = 128;
+  SmallVector<Value, 32> worklist{root};
+  SmallPtrSet<Value, 32> visited;
+  while (!worklist.empty()) {
+    Value v = worklist.pop_back_val();
+    if (!visited.insert(v).second)
+      continue;
+    if (visited.size() > kMaxVisited)
+      return false;
+    if (auto barg = dyn_cast<BlockArgument>(v)) {
+      // Follow loop-invariant `stablehlo.while` arguments back to their init
+      // operand; XLA's WhileLoopConstantSinking folds them into constants.
+      auto whileOp =
+          dyn_cast_or_null<stablehlo::WhileOp>(barg.getOwner()->getParentOp());
+      if (!whileOp || whileOp.getBody().empty())
+        return false;
+      unsigned idx = barg.getArgNumber();
+      Block &bodyBlock = whileOp.getBody().front();
+      Operation *term = bodyBlock.getTerminator();
+      if (!term || idx >= whileOp->getNumOperands() ||
+          idx >= bodyBlock.getNumArguments() || idx >= term->getNumOperands())
+        return false;
+      if (term->getOperand(idx) != bodyBlock.getArgument(idx))
+        return false;
+      worklist.push_back(whileOp->getOperand(idx));
+      continue;
+    }
+    Operation *op = v.getDefiningOp();
+    if (!op)
+      return false;
+    if (isa<stablehlo::ConstantOp, sdy::ConstantOp, stablehlo::IotaOp>(op))
+      continue;
+    // Require isPure (not just isSpeculatable): StableHLO collectives implement
+    // ConditionallySpeculatable without NoMemoryEffect.
+    if (op->getNumRegions() != 0 || op->getNumOperands() == 0 ||
+        !mlir::isPure(op) || isa<stablehlo::CustomCallOp>(op))
+      return false;
+    for (Value operand : op->getOperands())
+      worklist.push_back(operand);
+  }
+  return true;
+}
+
+// XLA SPMD's ConstructHaloExchangeSuperShard requires the custom-call input
+// operand to carry the tiled sharding of the result (an unsharded op or
+// function argument defaults to replicated during Shardy->HLO export and
+// triggers a RET_CHECK failure in custom_call_handler.cc). Also reject
+// compile-time constant trees, which XLA constant-folds into unsharded
+// constants/broadcasts before SPMD partitioning.
+static bool isValidSpmdHaloOperand(Value operand,
+                                   sdy::TensorShardingAttr resultSharding) {
+  return !isConstantLikeTree(operand) &&
+         getEffectiveSharding(operand) == resultSharding;
+}
+
 struct SpmdHaloShardBounds {
   int64_t shardSize;
   int64_t participatingShards;
@@ -2203,6 +2291,12 @@ struct RotateSpmdOptimize : public OpRewritePattern<enzymexla::RotateOp> {
       return rewriter.notifyMatchFailure(
           rotate,
           "numDevicesAlongDimension == 1. Communication is already optimized.");
+    }
+    if (!isValidSpmdHaloOperand(rotate.getOperand(), rotateSharding)) {
+      // Not a halo exchange XLA can partition: lower it here, so that the
+      // rotate does not outlive the pass.
+      lowerRotate(rotate, rewriter, /*replace=*/true);
+      return success();
     }
 
     auto bounds = getSpmdHaloShardBounds(fullSize, numDevicesAlongDimension);
@@ -2352,7 +2446,8 @@ struct MultiRotateCustomCallOptimize
     int64_t numDevicesAlongDimension =
         getNumDevicesAlongDimension(rotateSharding, rotateDimension, rotate);
 
-    if (numDevicesAlongDimension == 1) {
+    if (numDevicesAlongDimension == 1 ||
+        !isValidSpmdHaloOperand(rotate.getOperand(), rotateSharding)) {
       return lowerMultiRotateToRotates(rotate, rewriter);
     }
 
@@ -2425,7 +2520,8 @@ struct MultiPadCustomCallOptimize
     int64_t numDevicesAlongDimension =
         getNumDevicesAlongDimension(padSharding, padDimension, pad);
 
-    if (numDevicesAlongDimension == 1) {
+    if (numDevicesAlongDimension == 1 ||
+        !isValidSpmdHaloOperand(pad.getOperand(), padSharding)) {
       return failure();
     }
 
@@ -2485,7 +2581,7 @@ bool detectCrossShardPattern(Value operand, Operation *op,
   auto operandType = dyn_cast<RankedTensorType>(operand.getType());
   if (!operandType || !operandType.hasStaticShape())
     return false;
-  auto operandSharding = mlir::sdy::getSharding(operand);
+  auto operandSharding = getEffectiveSharding(operand);
   if (!operandSharding) {
     return false;
   }
@@ -2575,13 +2671,9 @@ struct MultiSliceCustomCallOptimize
       return rewriter.notifyMatchFailure(slice,
                                          "Expected static ranked tensor type.");
     }
-    auto operandSharding = mlir::sdy::getSharding(customCallOperand);
-    if (!operandSharding) {
-      return rewriter.notifyMatchFailure(slice, "No operand shardings");
-    }
-    if (sliceSharding != operandSharding) {
-      return rewriter.notifyMatchFailure(slice,
-                                         "Mismatched input/output sharding");
+    if (!isValidSpmdHaloOperand(customCallOperand, sliceSharding)) {
+      return rewriter.notifyMatchFailure(
+          slice, "Operand is not a valid sharded SPMD halo operand.");
     }
 
     // Only lower to custom call if the cross-shard pattern is detected.
@@ -2611,7 +2703,7 @@ struct MultiSliceCustomCallOptimize
       ArrayRef<int64_t> shape = operandType.getShape();
       int64_t rank = shape.size();
 
-      auto operandSharding = sdy::getSharding(slice.getOperand());
+      auto operandSharding = getEffectiveSharding(slice.getOperand());
 
       SmallVector<int64_t> preStart(rank);
       SmallVector<int64_t> preLimit(rank);
@@ -2725,7 +2817,8 @@ struct WrapCustomCallOptimize : public OpRewritePattern<enzymexla::WrapOp> {
     }
 
     auto bounds = getSpmdHaloShardBounds(fullSize, numDevicesAlongDimension);
-    if (bounds.lastShardSize <= 0 || leftAmount > bounds.lastShardSize ||
+    if (!isValidSpmdHaloOperand(wrap.getOperand(), rotateSharding) ||
+        bounds.lastShardSize <= 0 || leftAmount > bounds.lastShardSize ||
         rightAmount > bounds.lastShardSize) {
       auto concat =
           mlir::stablehlo::lowerWrap(wrap, rewriter, /*replace=*/true);
