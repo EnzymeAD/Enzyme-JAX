@@ -134,6 +134,67 @@ struct GPUWrapperOpEnzymeOpsRemover
     if (caches.empty())
       return success();
 
+    OpBuilder::InsertionGuard guard(rewriter);
+    // Assume caches are in global memory (address space 1)
+    auto globalMemSpace = rewriter.getI64IntegerAttr(1);
+
+    // A value computed from memory in the wrapper, such as a load at its top
+    // level, cannot be recomputed in front of it, where it would run on the
+    // host. Cache such a value through a device buffer instead: the forward
+    // kernel stores it where it was pushed, and the reverse kernel loads it
+    // back where it was popped.
+    auto readsMemory = [&](Value pushed) {
+      SmallVector<Value> worklist{pushed};
+      DenseSet<Value> seen{pushed};
+      while (!worklist.empty()) {
+        Operation *definingOp = worklist.pop_back_val().getDefiningOp();
+        if (!definingOp ||
+            definingOp->getBlock() != &wrapOp.getBodyRegion().front())
+          continue;
+        if (hasEffect<MemoryEffects::Read>(definingOp) ||
+            hasEffect<MemoryEffects::Write>(definingOp))
+          return true;
+        for (Value operand : definingOp->getOperands())
+          if (seen.insert(operand).second)
+            worklist.push_back(operand);
+      }
+      return false;
+    };
+    llvm::SmallPtrSet<Operation *, 4> bufferedPops;
+    for (CacheInfo &info : caches) {
+      Value pushed = info.pushedValue();
+      if (!MemRefType::isValidElementType(pushed.getType()) ||
+          !readsMemory(pushed))
+        continue;
+
+      Location loc = info.pushOp.getLoc();
+      auto bufferType = MemRefType::get(
+          {}, pushed.getType(), MemRefLayoutAttrInterface{}, globalMemSpace);
+      rewriter.setInsertionPoint(wrapOp);
+      Value buffer = gpu::AllocOp::create(rewriter, loc, bufferType,
+                                          /*asyncDependencies=*/ValueRange(),
+                                          /*dynamicSizes=*/ValueRange(),
+                                          /*symbolOperands=*/ValueRange())
+                         .getMemref();
+      rewriter.setInsertionPoint(info.pushOp);
+      memref::StoreOp::create(rewriter, loc, pushed, buffer, ValueRange());
+
+      auto cacheType =
+          enzyme::CacheType::get(rewriter.getContext(), bufferType);
+      rewriter.modifyOpInPlace(
+          info.initOp, [&] { info.initOp.getResult().setType(cacheType); });
+      rewriter.modifyOpInPlace(
+          info.pushOp, [&] { info.pushOp.getValueMutable().assign(buffer); });
+
+      Value popped = info.popOp.getResult();
+      rewriter.modifyOpInPlace(info.popOp, [&] { popped.setType(bufferType); });
+      rewriter.setInsertionPointAfter(info.popOp);
+      auto reload = memref::LoadOp::create(rewriter, info.popOp.getLoc(),
+                                           popped, ValueRange());
+      rewriter.replaceAllUsesExcept(popped, reload.getResult(), reload);
+      bufferedPops.insert(info.popOp);
+    }
+
     SetVector<Value> visited;
     getUsedValuesDefinedAbove(wrapOp.getBodyRegion(), visited);
     SmallVector<Value> frontier = llvm::map_to_vector(
@@ -169,11 +230,8 @@ struct GPUWrapperOpEnzymeOpsRemover
     }
 
     // Move the push and dependent values outside of the wrapper
-    OpBuilder::InsertionGuard guard(rewriter);
     IRMapping map;
     rewriter.setInsertionPoint(wrapOp);
-    // Assume caches are in global memory (address space 1)
-    auto globalMemSpace = rewriter.getI64IntegerAttr(1);
     for (Operation *toMove : llvm::reverse(opsToMove)) {
       Operation *cloned = rewriter.clone(*toMove, map);
       toMove->replaceAllUsesWith(cloned->getResults());
@@ -215,6 +273,11 @@ struct GPUWrapperOpEnzymeOpsRemover
                   "gpu_wrapper (in "
                << info.popOp->getParentOp()->getName() << ")";
       rewriter.moveOpBefore(info.popOp, revWrapper);
+      if (bufferedPops.contains(info.popOp)) {
+        rewriter.setInsertionPointAfter(revWrapper);
+        gpu::DeallocOp::create(rewriter, wrapOp.getLoc(), TypeRange(),
+                               info.popOp.getResult());
+      }
 
       SmallVector<Value> frontier{info.popOp.getResult()};
       traverseDownDefUseChains(frontier, [globalMemSpace](Operation *op) {
