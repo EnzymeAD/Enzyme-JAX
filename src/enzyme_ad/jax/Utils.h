@@ -1464,6 +1464,105 @@ void privatizeSharedMemory(mlir::RewriterBase &rewriter, mlir::Operation *root,
                            mlir::Block *blockBody,
                            mlir::SymbolTableCollection &symbolTables);
 
+/// Represents a 1D clamped-affine index function over a discrete coordinate
+/// `iterIdx` in `[0, numIters)` (`numIters >= 1`):
+///   `f(iterIdx) = clamp(stride * iterIdx + offset, minBound, maxBound)`
+/// where an absent `minBound` or `maxBound` represents an unbounded side, and
+/// `minBound <= maxBound` holds whenever both bounds are present. When
+/// `isConstant()` (`stride == 0`), `f(iterIdx) == offset` for every `iterIdx`.
+struct ClampedAffineAxis {
+  /// Number of discrete domain points (`numIters >= 1`).
+  int64_t numIters = 1;
+  /// Step per unit increase in `iterIdx` (`0` for a constant axis).
+  int64_t stride = 0;
+  /// Unclamped value at `iterIdx == 0`, or the constant value when `stride ==
+  /// 0`.
+  int64_t offset = 0;
+  /// Optional inclusive lower clamp bound.
+  std::optional<int64_t> minBound;
+  /// Optional inclusive upper clamp bound.
+  std::optional<int64_t> maxBound;
+
+  /// Creates a constant axis returning `value` across `[0, numIters)`.
+  static ClampedAffineAxis constant(int64_t value, int64_t numIters = 1) {
+    return ClampedAffineAxis{numIters, 0, value, std::nullopt, std::nullopt};
+  }
+
+  /// Returns true if the axis evaluates to `offset` for every `iterIdx`.
+  bool isConstant() const { return stride == 0; }
+
+  /// Returns true if either a lower or an upper clamp bound is active.
+  bool isClamped() const {
+    return minBound.has_value() || maxBound.has_value();
+  }
+
+  /// Canonicalizes bounds and collapses degenerate constant axes in place.
+  /// Returns failure if `numIters < 1`, bounds are inverted, or the unclamped
+  /// endpoint overflows signed 64-bit integer range.
+  mlir::LogicalResult normalize();
+
+  /// Evaluates the clamped function at `iterIdx` (requires `0 <= iterIdx <
+  /// numIters`).
+  int64_t evalAt(int64_t iterIdx) const;
+
+  /// Returns the inclusive `[min, max]` value range over `[0, numIters)`, or
+  /// `std::nullopt` if invalid or if endpoint arithmetic overflows `int64_t`.
+  std::optional<std::pair<int64_t, int64_t>> getRange() const;
+
+  /// Shifts the function output by `delta` (`f(iterIdx) + delta`) in place.
+  /// Returns failure on signed 64-bit overflow or invalid axis state.
+  mlir::LogicalResult addConst(int64_t delta);
+
+  /// Scales the function output by `factor` (`f(iterIdx) * factor`) in place.
+  /// Returns failure on signed 64-bit overflow or invalid axis state.
+  mlir::LogicalResult mulConst(int64_t factor);
+
+  /// Applies an inclusive lower clamp `max(f(iterIdx), lowerBound)` in place.
+  /// Returns failure if normalization fails.
+  mlir::LogicalResult applyLowerClamp(int64_t lowerBound);
+
+  /// Applies an inclusive upper clamp `min(f(iterIdx), upperBound)` in place.
+  /// Returns failure if normalization fails.
+  mlir::LogicalResult applyUpperClamp(int64_t upperBound);
+
+  /// Returns `f(iterIdx) / divisor` when `divisor > 0` divides `stride`,
+  /// `offset`, and any active bounds exactly, or `std::nullopt` otherwise.
+  std::optional<ClampedAffineAxis> divExact(int64_t divisor) const;
+
+  /// Structural equality over all canonicalized axis fields.
+  bool operator==(const ClampedAffineAxis &other) const {
+    return numIters == other.numIters && stride == other.stride &&
+           offset == other.offset && minBound == other.minBound &&
+           maxBound == other.maxBound;
+  }
+};
+
+/// Matches `select(lhs <direction> rhs, onTrue, onFalse)` over `[0, numIters)`
+/// when it is equivalent to a single `ClampedAffineAxis`, covering direct
+/// min/max selects and boundary-comparison selects. Returns `std::nullopt` if
+/// no exact clamped-affine representation exists.
+std::optional<ClampedAffineAxis>
+matchClampedAffineSelect(int64_t numIters, const ClampedAffineAxis &lhs,
+                         const ClampedAffineAxis &rhs,
+                         mlir::stablehlo::ComparisonDirection direction,
+                         const ClampedAffineAxis &onTrue,
+                         const ClampedAffineAxis &onFalse);
+
+/// Recognizes whether `values` forms an exact clamped-affine progression over
+/// `[0, values.size())`, returning `std::nullopt` otherwise.
+std::optional<ClampedAffineAxis>
+detectClampedAffineRamp(llvm::ArrayRef<int64_t> values);
+
+/// Emits a gather-free StableHLO view of `operand` indexed along each dimension
+/// `dim` by `axes[dim]` via `slice`, optional edge `broadcast_in_dim` and
+/// `concatenate`, and optional `reverse`. Constant axes remain as size-1
+/// dimensions for the caller to drop or broadcast. Returns nullptr if `operand`
+/// has dynamic or empty dimensions, `axes.size()` does not match rank, or any
+/// indexed coordinate falls outside `[0, dimSize)`.
+mlir::Value emitClampedAxesView(mlir::OpBuilder &builder, mlir::Location loc,
+                                mlir::Value operand,
+                                llvm::ArrayRef<ClampedAffineAxis> axes);
+
 } // namespace enzyme
 
 namespace stablehlo {
