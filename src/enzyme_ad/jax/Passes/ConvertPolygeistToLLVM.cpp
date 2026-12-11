@@ -982,6 +982,75 @@ public:
   }
 };
 
+/// Emits the address of the element at `indices` in the memref of type `type`
+/// held as the bare pointer `base`. A memref with a static shape is addressed
+/// through an offset linearized in the index type, and any other memref
+/// through one GEP index per dimension. Returns null if `type` is not
+/// supported.
+static Value getElementAddress(ConversionPatternRewriter &rewriter,
+                               const LLVMTypeConverter &converter, Location loc,
+                               MemRefType type, Value base,
+                               ArrayRef<OpFoldResult> indices) {
+  auto elTy = convertMemrefElementTypeForLLVMPointer(type, converter);
+  if (!elTy)
+    return nullptr;
+
+  auto ptrTy = LLVM::LLVMPointerType::get(rewriter.getContext(),
+                                          type.getMemorySpaceAsInt());
+
+  if (!type.hasStaticShape() || type.getRank() == 0) {
+    SmallVector<LLVM::GEPArg> args;
+    for (OpFoldResult index : indices) {
+      if (auto attr = dyn_cast<Attribute>(index))
+        args.push_back(cast<IntegerAttr>(attr).getInt());
+      else
+        args.push_back(cast<Value>(index));
+    }
+    return LLVM::GEPOp::create(rewriter, loc, ptrTy, elTy, base, args);
+  }
+
+  Value offset;
+  int64_t constantOffset = 0;
+  int64_t stride = 1;
+  for (int64_t dim = indices.size() - 1; dim >= 0; --dim) {
+    OpFoldResult index = indices[dim];
+    if (auto attr = dyn_cast<Attribute>(index)) {
+      constantOffset += cast<IntegerAttr>(attr).getInt() * stride;
+    } else {
+      auto value = cast<Value>(index);
+      if (stride != 1) {
+        Value strideVal =
+            LLVM::ConstantOp::create(rewriter, loc, value.getType(),
+                                     enzyme::makeAttr(value.getType(), stride));
+        value = LLVM::MulOp::create(rewriter, loc, value, strideVal,
+                                    LLVM::IntegerOverflowFlags::nsw);
+      }
+      offset = !offset ? value
+                       : LLVM::AddOp::create(rewriter, loc, value, offset,
+                                             LLVM::IntegerOverflowFlags::nsw);
+    }
+    stride *= type.getDimSize(dim);
+  }
+
+  Type scalarTy = converter.convertType(type.getElementType());
+  if (!scalarTy)
+    return nullptr;
+
+  if (!offset && llvm::isInt<32>(constantOffset))
+    return LLVM::GEPOp::create(rewriter, loc, ptrTy, scalarTy, base,
+                               LLVM::GEPArg(constantOffset));
+  if (!offset || constantOffset != 0) {
+    Type offsetTy = offset ? offset.getType() : converter.getIndexType();
+    Value constantVal = LLVM::ConstantOp::create(
+        rewriter, loc, offsetTy, enzyme::makeAttr(offsetTy, constantOffset));
+    offset = !offset ? constantVal
+                     : LLVM::AddOp::create(rewriter, loc, offset, constantVal,
+                                           LLVM::IntegerOverflowFlags::nsw);
+  }
+  return LLVM::GEPOp::create(rewriter, loc, ptrTy, scalarTy, base,
+                             LLVM::GEPArg(offset));
+}
+
 /// Base class for patterns lowering memory access operations.
 template <typename OpTy>
 struct CLoadStoreOpLowering : public ConvertOpToLLVMPattern<OpTy> {
@@ -992,65 +1061,19 @@ protected:
   Value getAddress(OpTy op,
                    typename ConvertOpToLLVMPattern<OpTy>::OpAdaptor adaptor,
                    ConversionPatternRewriter &rewriter) const {
-    Location loc = op.getLoc();
     MemRefType originalType = op.getMemRefType();
-    auto convertedType = dyn_cast_or_null<LLVM::LLVMPointerType>(
-        this->getTypeConverter()->convertType(originalType));
-    if (!convertedType) {
-      (void)rewriter.notifyMatchFailure(loc, "unsupported memref type");
+    if (!isa_and_nonnull<LLVM::LLVMPointerType>(
+            this->getTypeConverter()->convertType(originalType))) {
+      (void)rewriter.notifyMatchFailure(op, "unsupported memref type");
       return nullptr;
     }
 
-    auto elTy = convertMemrefElementTypeForLLVMPointer(
-        originalType, *this->getTypeConverter());
-    if (!elTy) {
-      (void)rewriter.notifyMatchFailure(loc, "unsupported memref type");
-      return nullptr;
-    }
-
-    if (originalType.hasStaticShape() && originalType.getRank() > 0) {
-      // Compute offset in index space
-      Value offset;
-
-      int64_t stride = 1;
-
-      for (int i = adaptor.getIndices().size() - 1; i >= 0; --i) {
-        Value index = adaptor.getIndices()[i];
-
-        if (stride != 1) {
-          Value strideVal = LLVM::ConstantOp::create(
-              rewriter, index.getLoc(), index.getType(),
-              enzyme::makeAttr(index.getType(), stride));
-          index =
-              LLVM::MulOp::create(rewriter, index.getLoc(), index, strideVal,
-                                  LLVM::IntegerOverflowFlags::nsw);
-        }
-
-        offset = !offset ? index
-                         : LLVM::AddOp::create(rewriter, index.getLoc(), index,
-                                               offset,
-                                               LLVM::IntegerOverflowFlags::nsw);
-        stride *= originalType.getDimSize(i);
-      }
-
-      auto scalarTy =
-          this->getTypeConverter()->convertType(originalType.getElementType());
-      assert(scalarTy);
-
-      return LLVM::GEPOp::create(
-          rewriter, loc,
-          LLVM::LLVMPointerType::get(op.getContext(),
-                                     originalType.getMemorySpaceAsInt()),
-          scalarTy, adaptor.getMemref(), LLVM::GEPArg{offset});
-    }
-
-    SmallVector<LLVM::GEPArg> args = llvm::to_vector(llvm::map_range(
-        adaptor.getIndices(), [](Value v) { return LLVM::GEPArg(v); }));
-    return LLVM::GEPOp::create(
-        rewriter, loc,
-        LLVM::LLVMPointerType::get(op.getContext(),
-                                   originalType.getMemorySpaceAsInt()),
-        elTy, adaptor.getMemref(), args);
+    Value address = getElementAddress(
+        rewriter, *this->getTypeConverter(), op.getLoc(), originalType,
+        adaptor.getMemref(), SmallVector<OpFoldResult>(adaptor.getIndices()));
+    if (!address)
+      (void)rewriter.notifyMatchFailure(op, "unsupported memref type");
+    return address;
   }
 };
 
@@ -1064,31 +1087,17 @@ struct CSubViewOpLowering : public ConvertOpToLLVMPattern<memref::SubViewOp> {
   LogicalResult
   matchAndRewrite(memref::SubViewOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Location loc = op.getLoc();
-    MemRefType sourceType = op.getSourceType();
-
-    auto resultPtrType = dyn_cast_or_null<LLVM::LLVMPointerType>(
-        getTypeConverter()->convertType(op.getType()));
-    if (!resultPtrType)
+    if (!isa_and_nonnull<LLVM::LLVMPointerType>(
+            getTypeConverter()->convertType(op.getType())))
       return rewriter.notifyMatchFailure(op, "unsupported result memref type");
 
-    auto elTy = convertMemrefElementTypeForLLVMPointer(
-        sourceType, *this->getTypeConverter());
-    if (!elTy)
+    Value address = getElementAddress(
+        rewriter, *getTypeConverter(), op.getLoc(), op.getSourceType(),
+        adaptor.getSource(),
+        getMixedValues(op.getStaticOffsets(), adaptor.getOffsets(), rewriter));
+    if (!address)
       return rewriter.notifyMatchFailure(op, "unsupported source memref type");
-
-    SmallVector<LLVM::GEPArg> args;
-    unsigned dynamicIdx = 0;
-    for (OpFoldResult ofr : op.getMixedOffsets()) {
-      if (auto attr = llvm::dyn_cast_if_present<Attribute>(ofr))
-        args.push_back(LLVM::GEPArg(cast<IntegerAttr>(attr).getInt()));
-      else
-        args.push_back(LLVM::GEPArg(adaptor.getOffsets()[dynamicIdx++]));
-    }
-
-    Value newPtr = LLVM::GEPOp::create(rewriter, loc, resultPtrType, elTy,
-                                       adaptor.getSource(), args);
-    rewriter.replaceOp(op, newPtr);
+    rewriter.replaceOp(op, address);
     return success();
   }
 };

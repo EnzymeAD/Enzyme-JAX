@@ -19,7 +19,7 @@ func.func @dynamic_offset(%arg0: memref<?xf32>, %off: index, %i: index) -> f32 {
 // CHECK-LABEL: llvm.func @rows(
 // CHECK-SAME: %[[BASE:.+]]: !llvm.ptr, %[[I:.+]]: i64, %[[J:.+]]: i64)
 // CHECK: %[[STRIDE:.+]] = llvm.mlir.constant(8 : i64) : i64
-// CHECK: %[[VIEW:.+]] = llvm.getelementptr %[[BASE]][1, 0] : (!llvm.ptr) -> !llvm.ptr, !llvm.array<8 x f32>
+// CHECK: %[[VIEW:.+]] = llvm.getelementptr %[[BASE]][8] : (!llvm.ptr) -> !llvm.ptr, f32
 // CHECK: %[[ROW:.+]] = llvm.mul %[[I]], %[[STRIDE]] overflow<nsw> : i64
 // CHECK: %[[OFF:.+]] = llvm.add %[[ROW]], %[[J]] overflow<nsw> : i64
 // CHECK: %[[PTR:.+]] = llvm.getelementptr %[[VIEW]][%[[OFF]]] : (!llvm.ptr, i64) -> !llvm.ptr, f32
