@@ -4098,6 +4098,19 @@ REACTANT_ABI void reactantXLADeInit(LinkableRuntime **__restrict__ lrt) {
   *lrt = nullptr;
 }
 
+REACTANT_ABI PjRtClient *
+reactantXLAGetClient(LinkableRuntime **__restrict__ lrtP) {
+  if (!lrtP || !*lrtP)
+    return nullptr;
+  return (*lrtP)->client;
+}
+
+REACTANT_ABI int reactantXLAGetDevice(LinkableRuntime **__restrict__ lrtP) {
+  if (!lrtP || !*lrtP)
+    return -1;
+  return (*lrtP)->device;
+}
+
 REACTANT_ABI void reactantXLAExec(LinkableRuntime **__restrict__ lrtP,
                                   const char *modstr, int64_t argcnt,
                                   void **args, int64_t constcnt,

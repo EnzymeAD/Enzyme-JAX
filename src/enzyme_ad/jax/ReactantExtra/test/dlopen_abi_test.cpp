@@ -323,6 +323,8 @@ TEST_F(DlopenAbiTest, ExportedCSymbolsAreUnmangledAndResolvable) {
       "reactantXLADeInit",
       "reactantXLAExec",
       "reactantXLAFree",
+      "reactantXLAGetClient",
+      "reactantXLAGetDevice",
       "reactantXLAInit",
       "reactantXLAMalloc",
       "reactantXLAMemcpy",

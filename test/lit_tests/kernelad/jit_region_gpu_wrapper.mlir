@@ -67,7 +67,7 @@ module {
 // CHECK-NEXT:            %5 = math.exp %3 fastmath<fast> : f32
 // CHECK-NEXT:            %6 = arith.mulf %4, %5 fastmath<fast> : f32
 // CHECK-NEXT:            %7 = arith.mulf %6, %cst_0 fastmath<fast> : f32
-// CHECK-NEXT:            %8 = enzyme.atomic_rmw addf %7, %arg2[%arg4] monotonic fastmath<fast> : (f32, memref<100xf32>) -> f32
+// CHECK-NEXT:            %8 = enzyme.atomic_rmw addf %7, %arg2[%arg4] monotonic ignore_denormal_mode fastmath<fast> : (f32, memref<100xf32>) -> f32
 // CHECK-NEXT:            scf.reduce
 // CHECK-NEXT:          }
 // CHECK-NEXT:          "enzymexla.polygeist_yield"() : () -> ()
