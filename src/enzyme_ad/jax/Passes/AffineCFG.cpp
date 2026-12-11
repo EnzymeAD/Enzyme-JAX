@@ -189,19 +189,28 @@ static LoweredDiv matchLoweredDiv(Value v, Value &lhs, Value &rhs) {
     return LoweredDiv::FloorDiv;
   }
   if (cmp.getPredicate() == CmpIPredicate::sle) {
-    // x ceildiv c: select(x <= 0, 0 - ((0 - x) divsi c), (x - 1) divsi c + 1).
-    auto negatedQuotient = sel.getTrueValue().getDefiningOp<SubIOp>();
+    // x ceildiv c:
+    //   new: select(x <= 0, x divsi c, (x - 1) divsi c + 1)
+    //   old: select(x <= 0, 0 - ((0 - x) divsi c), (x - 1) divsi c + 1)
     auto incrementedQuotient = sel.getFalseValue().getDefiningOp<AddIOp>();
-    if (!negatedQuotient || !incrementedQuotient ||
-        !isConstantInt(negatedQuotient.getLhs(), 0) ||
-        !isConstantInt(incrementedQuotient.getRhs(), 1))
+    if (!incrementedQuotient || !isConstantInt(incrementedQuotient.getRhs(), 1))
       return LoweredDiv::None;
-    auto quotient = negatedQuotient.getRhs().getDefiningOp<DivSIOp>();
+    DivSIOp quotient;
+    int64_t negSign = 1;
+    if (auto directQuotient = sel.getTrueValue().getDefiningOp<DivSIOp>()) {
+      quotient = directQuotient;
+      negSign = 1;
+    } else if (auto negatedQuotient =
+                   sel.getTrueValue().getDefiningOp<SubIOp>();
+               negatedQuotient && isConstantInt(negatedQuotient.getLhs(), 0)) {
+      quotient = negatedQuotient.getRhs().getDefiningOp<DivSIOp>();
+      negSign = -1;
+    }
     if (!quotient || incrementedQuotient.getLhs() != quotient.getResult())
       return LoweredDiv::None;
     auto dividend = quotient.getLhs().getDefiningOp<SelectOp>();
     if (!dividend || dividend.getCondition() != cmp.getResult() ||
-        !isLinearIn(dividend.getTrueValue(), x, -1, 0) ||
+        !isLinearIn(dividend.getTrueValue(), x, negSign, 0) ||
         !isLinearIn(dividend.getFalseValue(), x, 1, -1))
       return LoweredDiv::None;
     lhs = x;

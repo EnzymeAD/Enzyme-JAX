@@ -3903,14 +3903,86 @@ static Operation *reductionCombiner(BlockArgument arg,
   if (!arg.hasOneUse())
     return nullptr;
   Operation *combiner = *arg.getUsers().begin();
-  if (!stablehlo::canFuseIntoReduce(combiner) ||
+  if (combiner->getNumResults() != 1 ||
       combiner->getBlock() != arg.getOwner() ||
-      combiner->getOperand(0) == combiner->getOperand(1) ||
       ret.getOperand(arg.getArgNumber()) != combiner->getResult(0) ||
       llvm::any_of(combiner->getUsers(),
                    [&](Operation *u) { return u != ret.getOperation(); }))
     return nullptr;
+  if (auto selectOp = dyn_cast<stablehlo::SelectOp>(combiner)) {
+    if (selectOp.getPred() == arg ||
+        (selectOp.getOnTrue() == arg) == (selectOp.getOnFalse() == arg))
+      return nullptr;
+    auto predTy = dyn_cast<RankedTensorType>(selectOp.getPred().getType());
+    auto onTrueTy = dyn_cast<RankedTensorType>(selectOp.getOnTrue().getType());
+    auto onFalseTy =
+        dyn_cast<RankedTensorType>(selectOp.getOnFalse().getType());
+    auto resTy = dyn_cast<RankedTensorType>(selectOp.getType());
+    if (!predTy || !onTrueTy || !onFalseTy || !resTy ||
+        !predTy.hasStaticShape() || !onTrueTy.hasStaticShape() ||
+        !onFalseTy.hasStaticShape() || !resTy.hasStaticShape())
+      return nullptr;
+    if (predTy.getRank() != 0 && predTy.getShape() != resTy.getShape())
+      return nullptr;
+    if (!isa<IntegerType, FloatType, ComplexType>(resTy.getElementType()))
+      return nullptr;
+    return combiner;
+  }
+  if (!stablehlo::canFuseIntoReduce(combiner) ||
+      combiner->getOperand(0) == combiner->getOperand(1))
+    return nullptr;
   return combiner;
+}
+
+static Value emitSelectReduction(PatternRewriter &rewriter, Location loc,
+                                 stablehlo::SelectOp selectOp,
+                                 BlockArgument arg,
+                                 ParallelWhileBatcher &batcher, Value init) {
+  bool writeOnTrue = (selectOp.getOnFalse() == arg);
+  Value rawCond = selectOp.getPred();
+  Value rawVal = writeOnTrue ? selectOp.getOnTrue() : selectOp.getOnFalse();
+  Value cond = batcher.operand(rawCond);
+  if (!writeOnTrue)
+    cond = stablehlo::NotOp::create(rewriter, loc, cond);
+  Value values = batcher.operand(rawVal);
+  auto batchedValTy = cast<RankedTensorType>(values.getType());
+  auto expectedCondTy =
+      RankedTensorType::get(batchedValTy.getShape(), rewriter.getI1Type());
+  if (cond.getType() != expectedCondTy) {
+    assert(cast<RankedTensorType>(cond.getType()).getRank() == 1 &&
+           "expected scalar predicate batched to rank-1 before broadcast");
+    cond =
+        stablehlo::BroadcastInDimOp::create(rewriter, loc, expectedCondTy, cond,
+                                            rewriter.getDenseI64ArrayAttr({0}));
+  }
+  auto ty = cast<RankedTensorType>(init.getType());
+  auto condResTy = RankedTensorType::get(ty.getShape(), rewriter.getI1Type());
+  auto scalarI1 = RankedTensorType::get({}, rewriter.getI1Type());
+  auto scalarElem = RankedTensorType::get({}, ty.getElementType());
+  Value falseInit = stablehlo::ConstantOp::create(
+      rewriter, loc, DenseElementsAttr::get(scalarI1, false));
+  Value zeroInit = stablehlo::getIdentityValueForOp<stablehlo::AddOp>(
+      rewriter, loc, ty.getElementType());
+  auto reduce = stablehlo::ReduceOp::create(
+      rewriter, loc, TypeRange{condResTy, ty}, ValueRange{cond, values},
+      ValueRange{falseInit, zeroInit}, rewriter.getDenseI64ArrayAttr({0}));
+  Block *block = rewriter.createBlock(
+      &reduce.getBody(), {}, {scalarI1, scalarElem, scalarI1, scalarElem},
+      {loc, loc, loc, loc});
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(block);
+    Value lhsC = block->getArgument(0);
+    Value lhsV = block->getArgument(1);
+    Value rhsC = block->getArgument(2);
+    Value rhsV = block->getArgument(3);
+    Value nextC = stablehlo::OrOp::create(rewriter, loc, lhsC, rhsC);
+    Value nextV = stablehlo::SelectOp::create(rewriter, loc, rhsC, rhsV, lhsV);
+    stablehlo::ReturnOp::create(rewriter, loc, ValueRange{nextC, nextV});
+  }
+  rewriter.setInsertionPointAfter(reduce);
+  return stablehlo::SelectOp::create(rewriter, loc, reduce.getResult(0),
+                                     reduce.getResult(1), init);
 }
 
 // The reduction of `values` over the iterations (dimension 0) by
@@ -4044,6 +4116,10 @@ LogicalResult ParallelWhileToBatchedScatter::matchAndRewriteImpl(
     // A reduction starts every iteration from the identity, so each combines
     // in only its own value; the reduce below combines them all.
     for (auto &[k, combiner] : reductions) {
+      if (isa<stablehlo::SelectOp>(combiner)) {
+        batcher.map.map(body.getArgument(k), initValues[k]);
+        continue;
+      }
       auto ty = cast<RankedTensorType>(body.getArgument(k).getType());
       Value identity = stablehlo::getIdentityValue(
           rewriter, loc, ty.getElementType(), combiner);
@@ -4055,6 +4131,12 @@ LogicalResult ParallelWhileToBatchedScatter::matchAndRewriteImpl(
     batcher.emitBlock(body);
     DenseMap<unsigned, Value> reduced;
     for (auto &[k, combiner] : reductions) {
+      if (auto selectOp = dyn_cast<stablehlo::SelectOp>(combiner)) {
+        reduced[k] =
+            emitSelectReduction(rewriter, loc, selectOp, body.getArgument(k),
+                                batcher, initValues[k]);
+        continue;
+      }
       Value v = combiner->getResult(0);
       Value values = batcher.map.lookup(v);
       // A value no iteration changes is combined in by every one of them.

@@ -32,24 +32,33 @@ func.func @abs_complex(%arg0 : tensor<2xcomplex<f32>>) -> tensor<2xf32> {
 }
 
 // FORWARD-COMPLEX:  func.func @abs_complex(%arg0: tensor<2xcomplex<f32>>, %arg1: tensor<2xcomplex<f32>>) -> (tensor<2xf32>, tensor<2xf32>) {
-// FORWARD-COMPLEX-NEXT:    %0 = chlo.conj %arg0 : tensor<2xcomplex<f32>> -> tensor<2xcomplex<f32>>
-// FORWARD-COMPLEX-NEXT:    %1 = stablehlo.multiply %arg1, %0 {enzymexla.complex_is_purely_imaginary = [#enzymexla.guaranteed<NOTGUARANTEED>]} : tensor<2xcomplex<f32>>
-// FORWARD-COMPLEX-NEXT:    %2 = stablehlo.real %1 : (tensor<2xcomplex<f32>>) -> tensor<2xf32>
-// FORWARD-COMPLEX-NEXT:    %3 = stablehlo.abs %arg0 : (tensor<2xcomplex<f32>>) -> tensor<2xf32>
-// FORWARD-COMPLEX-NEXT:    %4 = stablehlo.divide %2, %3 : tensor<2xf32>
-// FORWARD-COMPLEX-NEXT:    return %3, %4 : tensor<2xf32>, tensor<2xf32>
+// FORWARD-COMPLEX-NEXT:    %cst = stablehlo.constant dense<(0.000000e+00,0.000000e+00)> : tensor<2xcomplex<f32>>
+// FORWARD-COMPLEX-NEXT:    %cst_0 = stablehlo.constant dense<0.000000e+00> : tensor<2xf32>
+// FORWARD-COMPLEX-NEXT:    %0 = stablehlo.abs %arg0 : (tensor<2xcomplex<f32>>) -> tensor<2xf32>
+// FORWARD-COMPLEX-NEXT:    %1 = stablehlo.compare  EQ, %arg0, %cst : (tensor<2xcomplex<f32>>, tensor<2xcomplex<f32>>) -> tensor<2xi1>
+// FORWARD-COMPLEX-NEXT:    %2 = chlo.conj %arg0 : tensor<2xcomplex<f32>> -> tensor<2xcomplex<f32>>
+// FORWARD-COMPLEX-NEXT:    %3 = stablehlo.multiply %arg1, %2 {enzymexla.complex_is_purely_imaginary = [#enzymexla.guaranteed<NOTGUARANTEED>]} : tensor<2xcomplex<f32>>
+// FORWARD-COMPLEX-NEXT:    %4 = stablehlo.real %3 : (tensor<2xcomplex<f32>>) -> tensor<2xf32>
+// FORWARD-COMPLEX-NEXT:    %5 = stablehlo.divide %4, %0 : tensor<2xf32>
+// FORWARD-COMPLEX-NEXT:    %6 = stablehlo.select %1, %cst_0, %5 : tensor<2xi1>, tensor<2xf32>
+// FORWARD-COMPLEX-NEXT:    return %0, %6 : tensor<2xf32>, tensor<2xf32>
 // FORWARD-COMPLEX-NEXT:  }
 
 // REVERSE-COMPLEX:  func.func @abs_complex(%arg0: tensor<2xcomplex<f32>>, %arg1: tensor<2xf32>) -> tensor<2xcomplex<f32>> {
-// REVERSE-COMPLEX-NEXT:    %0 = stablehlo.real %arg0 : (tensor<2xcomplex<f32>>) -> tensor<2xf32>
-// REVERSE-COMPLEX-NEXT:    %1 = stablehlo.abs %arg0 : (tensor<2xcomplex<f32>>) -> tensor<2xf32>
-// REVERSE-COMPLEX-NEXT:    %2 = stablehlo.divide %0, %1 : tensor<2xf32>
-// REVERSE-COMPLEX-NEXT:    %3 = stablehlo.multiply %arg1, %2 : tensor<2xf32>
-// REVERSE-COMPLEX-NEXT:    %4 = stablehlo.imag %arg0 : (tensor<2xcomplex<f32>>) -> tensor<2xf32>
-// REVERSE-COMPLEX-NEXT:    %5 = stablehlo.divide %4, %1 : tensor<2xf32>
-// REVERSE-COMPLEX-NEXT:    %6 = stablehlo.multiply %arg1, %5 : tensor<2xf32>
-// REVERSE-COMPLEX-NEXT:    %7 = stablehlo.complex %3, %6 : tensor<2xcomplex<f32>>
-// REVERSE-COMPLEX-NEXT:    return %7 : tensor<2xcomplex<f32>>
+// REVERSE-COMPLEX-NEXT:    %cst = stablehlo.constant dense<(0.000000e+00,0.000000e+00)> : tensor<2xcomplex<f32>>
+// REVERSE-COMPLEX-NEXT:    %cst_0 = stablehlo.constant dense<0.000000e+00> : tensor<2xf32>
+// REVERSE-COMPLEX-NEXT:    %0 = stablehlo.abs %arg0 : (tensor<2xcomplex<f32>>) -> tensor<2xf32>
+// REVERSE-COMPLEX-NEXT:    %1 = stablehlo.compare  EQ, %arg0, %cst : (tensor<2xcomplex<f32>>, tensor<2xcomplex<f32>>) -> tensor<2xi1>
+// REVERSE-COMPLEX-NEXT:    %2 = stablehlo.real %arg0 : (tensor<2xcomplex<f32>>) -> tensor<2xf32>
+// REVERSE-COMPLEX-NEXT:    %3 = stablehlo.divide %2, %0 : tensor<2xf32>
+// REVERSE-COMPLEX-NEXT:    %4 = stablehlo.select %1, %cst_0, %3 : tensor<2xi1>, tensor<2xf32>
+// REVERSE-COMPLEX-NEXT:    %5 = stablehlo.multiply %arg1, %4 : tensor<2xf32>
+// REVERSE-COMPLEX-NEXT:    %6 = stablehlo.imag %arg0 : (tensor<2xcomplex<f32>>) -> tensor<2xf32>
+// REVERSE-COMPLEX-NEXT:    %7 = stablehlo.divide %6, %0 : tensor<2xf32>
+// REVERSE-COMPLEX-NEXT:    %8 = stablehlo.select %1, %cst_0, %7 : tensor<2xi1>, tensor<2xf32>
+// REVERSE-COMPLEX-NEXT:    %9 = stablehlo.multiply %arg1, %8 : tensor<2xf32>
+// REVERSE-COMPLEX-NEXT:    %10 = stablehlo.complex %5, %9 : tensor<2xcomplex<f32>>
+// REVERSE-COMPLEX-NEXT:    return %10 : tensor<2xcomplex<f32>>
 // REVERSE-COMPLEX-NEXT:  }
 
 func.func @main() {
@@ -106,6 +115,25 @@ func.func @main() {
 
   check.expect_almost_eq %crev#0, %coutput : tensor<2xf32>
   check.expect_almost_eq_const %crev#1, dense <[(-1.0, 0.0), (0.6, -0.8)]> : tensor<2xcomplex<f32>>
+
+  // complex zero: the derivative is 0
+  %czero = stablehlo.constant dense<(0.0, 0.0)> : tensor<2xcomplex<f32>>
+
+  %zfwd:2 = enzyme.fwddiff @abs_complex(%czero, %dcinput) <{
+    activity=[#enzyme.activity<enzyme_dup>],
+    ret_activity=[#enzyme.activity<enzyme_dup>]
+  }> : (tensor<2xcomplex<f32>>, tensor<2xcomplex<f32>>) -> (tensor<2xf32>, tensor<2xf32>)
+
+  check.expect_almost_eq_const %zfwd#0, dense <[0.0, 0.0]> : tensor<2xf32>
+  check.expect_almost_eq_const %zfwd#1, dense <[0.0, 0.0]> : tensor<2xf32>
+
+  %zrev:2 = enzyme.autodiff @abs_complex(%czero, %dinput) <{
+    activity=[#enzyme.activity<enzyme_active>],
+    ret_activity=[#enzyme.activity<enzyme_active>]
+  }> : (tensor<2xcomplex<f32>>, tensor<2xf32>) -> (tensor<2xf32>, tensor<2xcomplex<f32>>)
+
+  check.expect_almost_eq_const %zrev#0, dense <[0.0, 0.0]> : tensor<2xf32>
+  check.expect_almost_eq_const %zrev#1, dense <[(0.0, 0.0), (0.0, 0.0)]> : tensor<2xcomplex<f32>>
 
   func.return
 }
