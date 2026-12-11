@@ -2144,6 +2144,26 @@ struct RotateCommOptimize : public OpRewritePattern<enzymexla::RotateOp> {
   }
 };
 
+struct SpmdHaloShardBounds {
+  int64_t shardSize;
+  int64_t participatingShards;
+  int64_t lastShardSize;
+};
+
+// Computes the per-shard size, participating shard count, and final
+// participating shard size along `dim`, matching XLA SPMD's
+// ConstructHaloExchangeSuperShard and MultiPad bounds checks.
+static SpmdHaloShardBounds getSpmdHaloShardBounds(int64_t fullSize,
+                                                  int64_t numDevicesAlongDim) {
+  int64_t shardSize = (fullSize + numDevicesAlongDim - 1) / numDevicesAlongDim;
+  int64_t participatingShards = (fullSize + shardSize - 1) / shardSize;
+  int64_t lastShardSize =
+      (fullSize % participatingShards == 0)
+          ? shardSize
+          : (fullSize - (participatingShards - 1) * shardSize);
+  return {shardSize, participatingShards, lastShardSize};
+}
+
 struct RotateSpmdOptimize : public OpRewritePattern<enzymexla::RotateOp> {
   int64_t bufferize;
   RotateSpmdOptimize(int64_t bufferize, MLIRContext *context,
@@ -2185,11 +2205,10 @@ struct RotateSpmdOptimize : public OpRewritePattern<enzymexla::RotateOp> {
           "numDevicesAlongDimension == 1. Communication is already optimized.");
     }
 
-    int64_t shard_size = (rotate.getType().getShape()[rotateDimension] +
-                          numDevicesAlongDimension - 1) /
-                         numDevicesAlongDimension;
+    auto bounds = getSpmdHaloShardBounds(fullSize, numDevicesAlongDimension);
+    int64_t last_shard_size = bounds.lastShardSize;
 
-    if (rotateAmount <= shard_size) {
+    if (last_shard_size > 0 && rotateAmount <= last_shard_size) {
       // Our op is rotate left:
       std::string opaque =
           "dimension=" + std::to_string(rotateDimension) +
@@ -2231,10 +2250,8 @@ struct RotateSpmdOptimize : public OpRewritePattern<enzymexla::RotateOp> {
       return success();
     }
 
-    if (rotate.getType().getShape()[rotateDimension] - rotateAmount <=
-        shard_size) {
-      int64_t right_amount =
-          rotate.getType().getShape()[rotateDimension] - rotateAmount;
+    if (last_shard_size > 0 && fullSize - rotateAmount <= last_shard_size) {
+      int64_t right_amount = fullSize - rotateAmount;
       // Our op is rotate left:
       std::string opaque =
           "dimension=" + std::to_string(rotateDimension) +
@@ -2339,6 +2356,13 @@ struct MultiRotateCustomCallOptimize
       return lowerMultiRotateToRotates(rotate, rewriter);
     }
 
+    auto bounds = getSpmdHaloShardBounds(fullSize, numDevicesAlongDimension);
+    if (bounds.lastShardSize <= 0 ||
+        rotate.getRightAmount() > bounds.lastShardSize ||
+        rotate.getLeftAmount() > bounds.lastShardSize) {
+      return lowerMultiRotateToRotates(rotate, rewriter);
+    }
+
     std::string opaque =
         "dimension=" + std::to_string(rotateDimension) +
         ",left_amount=" + std::to_string(rotate.getLeftAmount()) +
@@ -2405,13 +2429,15 @@ struct MultiPadCustomCallOptimize
       return failure();
     }
 
-    if ((cast<RankedTensorType>(pad.getResult(0).getType())
-             .getShape()[padDimension] +
-         numDevicesAlongDimension - 1) /
-            numDevicesAlongDimension !=
-        (pad.getOperand().getType().getShape()[padDimension] +
-         numDevicesAlongDimension - 1) /
-            numDevicesAlongDimension) {
+    auto bounds = getSpmdHaloShardBounds(fullSize, numDevicesAlongDimension);
+    if (bounds.lastShardSize <= 0 || pad.getAmount() > bounds.lastShardSize) {
+      return failure();
+    }
+
+    int64_t resultSize = resultTy.getDimSize(padDimension);
+    if ((resultSize + bounds.participatingShards - 1) /
+            bounds.participatingShards !=
+        bounds.shardSize) {
       return failure();
     }
 
@@ -2696,6 +2722,16 @@ struct WrapCustomCallOptimize : public OpRewritePattern<enzymexla::WrapOp> {
       return rewriter.notifyMatchFailure(
           wrap,
           "numDevicesAlongDimension == 1. Communication is already optimized.");
+    }
+
+    auto bounds = getSpmdHaloShardBounds(fullSize, numDevicesAlongDimension);
+    if (bounds.lastShardSize <= 0 || leftAmount > bounds.lastShardSize ||
+        rightAmount > bounds.lastShardSize) {
+      auto concat =
+          mlir::stablehlo::lowerWrap(wrap, rewriter, /*replace=*/true);
+      if (concat.getInputs().size() == 1)
+        rewriter.replaceOp(concat, concat.getInputs()[0]);
+      return success();
     }
 
     std::string opaque = "dimension=" + std::to_string(rotateDimension) +
