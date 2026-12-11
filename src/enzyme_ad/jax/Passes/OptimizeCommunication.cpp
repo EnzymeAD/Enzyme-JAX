@@ -2154,8 +2154,24 @@ struct RotateSpmdOptimize : public OpRewritePattern<enzymexla::RotateOp> {
     if (rotate->getParentOfType<sdy::ManualComputationOp>())
       return failure();
 
+    auto ty = dyn_cast<RankedTensorType>(rotate.getType());
+    if (!ty || !ty.hasStaticShape())
+      return rewriter.notifyMatchFailure(rotate,
+                                         "Expected static ranked tensor type.");
     auto rotateDimension = rotate.getDimension();
+    if (rotateDimension < 0 || rotateDimension >= ty.getRank())
+      return rewriter.notifyMatchFailure(rotate,
+                                         "Rotate dimension out of range.");
+    int64_t fullSize = ty.getDimSize(rotateDimension);
     auto rotateAmount = rotate.getAmount();
+    if (rotateAmount == 0) {
+      rewriter.replaceOp(rotate, rotate.getOperand());
+      return success();
+    }
+    if (fullSize <= 0 || rotateAmount < 0 || rotateAmount >= fullSize)
+      return rewriter.notifyMatchFailure(rotate,
+                                         "Invalid rotate size or amount.");
+
     auto rotateSharding = mlir::sdy::getSharding(rotate);
     if (!rotateSharding)
       return rewriter.notifyMatchFailure(rotate, "No sharding found.");
@@ -2168,8 +2184,6 @@ struct RotateSpmdOptimize : public OpRewritePattern<enzymexla::RotateOp> {
           rotate,
           "numDevicesAlongDimension == 1. Communication is already optimized.");
     }
-    assert(rotate.getType().getShape()[rotateDimension] > 0);
-    assert(rotateAmount < rotate.getType().getShape()[rotateDimension]);
 
     int64_t shard_size = (rotate.getType().getShape()[rotateDimension] +
                           numDevicesAlongDimension - 1) /
@@ -2265,10 +2279,8 @@ struct RotateSpmdOptimize : public OpRewritePattern<enzymexla::RotateOp> {
 
     // Our op is rotate left, the spmd one is rotate right. rotateleft(x) =
     // rotateright(-x), which we add the dim size to make positive.
-    std::string opaque =
-        "dimension=" + std::to_string(rotateDimension) + ",amount=" +
-        std::to_string(rotate.getType().getShape()[rotateDimension] -
-                       rotate.getAmount());
+    std::string opaque = "dimension=" + std::to_string(rotateDimension) +
+                         ",amount=" + std::to_string(fullSize - rotateAmount);
 
     auto fnSym = rewriter.getStringAttr("_SPMDInternalOp_RotateRight");
 
@@ -2299,7 +2311,21 @@ struct MultiRotateCustomCallOptimize
     if (rotate->getParentOfType<sdy::ManualComputationOp>())
       return failure();
 
+    auto operandTy = dyn_cast<RankedTensorType>(rotate.getOperand().getType());
+    if (!operandTy || !operandTy.hasStaticShape())
+      return rewriter.notifyMatchFailure(rotate,
+                                         "Expected static ranked tensor type.");
     auto rotateDimension = rotate.getDimension();
+    if (rotateDimension < 0 || rotateDimension >= operandTy.getRank())
+      return rewriter.notifyMatchFailure(rotate,
+                                         "MultiRotate dimension out of range.");
+    int64_t fullSize = operandTy.getDimSize(rotateDimension);
+    if (fullSize <= 0 || rotate.getLeftAmount() < 0 ||
+        rotate.getRightAmount() < 0 || rotate.getLeftAmount() >= fullSize ||
+        rotate.getRightAmount() >= fullSize)
+      return rewriter.notifyMatchFailure(
+          rotate, "Invalid multi_rotate size or amount.");
+
     auto shardings = mlir::sdy::getShardingPerValue(rotate);
     if (!shardings) {
       return lowerMultiRotateToRotates(rotate, rewriter);
@@ -2312,11 +2338,6 @@ struct MultiRotateCustomCallOptimize
     if (numDevicesAlongDimension == 1) {
       return lowerMultiRotateToRotates(rotate, rewriter);
     }
-
-    auto rotateShape =
-        cast<RankedTensorType>(rotate.getOperand().getType()).getShape();
-    (void)rotateShape;
-    assert(rotateShape[rotateDimension] > 0);
 
     std::string opaque =
         "dimension=" + std::to_string(rotateDimension) +
@@ -2357,7 +2378,20 @@ struct MultiPadCustomCallOptimize
     if (pad->getParentOfType<sdy::ManualComputationOp>())
       return failure();
 
+    auto operandTy = dyn_cast<RankedTensorType>(pad.getOperand().getType());
+    auto resultTy = dyn_cast<RankedTensorType>(pad.getResult(0).getType());
+    if (!operandTy || !operandTy.hasStaticShape() || !resultTy ||
+        !resultTy.hasStaticShape())
+      return rewriter.notifyMatchFailure(pad,
+                                         "Expected static ranked tensor type.");
     auto padDimension = pad.getDimension();
+    if (padDimension < 0 || padDimension >= operandTy.getRank())
+      return rewriter.notifyMatchFailure(pad,
+                                         "MultiPad dimension out of range.");
+    int64_t fullSize = operandTy.getDimSize(padDimension);
+    if (fullSize <= 0)
+      return rewriter.notifyMatchFailure(pad, "Expected positive dim size.");
+
     auto shardings = mlir::sdy::getShardingPerValue(pad);
     if (!shardings) {
       return failure();
@@ -2422,7 +2456,9 @@ bool detectCrossShardPattern(Value operand, Operation *op,
   if (!llvm::all_of(strides, [](int64_t s) { return s == 1; }))
     return false;
 
-  auto operandType = cast<RankedTensorType>(operand.getType());
+  auto operandType = dyn_cast<RankedTensorType>(operand.getType());
+  if (!operandType || !operandType.hasStaticShape())
+    return false;
   auto operandSharding = mlir::sdy::getSharding(operand);
   if (!operandSharding) {
     return false;
@@ -2507,6 +2543,12 @@ struct MultiSliceCustomCallOptimize
     }
 
     Value customCallOperand = slice.getOperand();
+    auto sliceOperandType =
+        dyn_cast<RankedTensorType>(customCallOperand.getType());
+    if (!sliceOperandType || !sliceOperandType.hasStaticShape()) {
+      return rewriter.notifyMatchFailure(slice,
+                                         "Expected static ranked tensor type.");
+    }
     auto operandSharding = mlir::sdy::getSharding(customCallOperand);
     if (!operandSharding) {
       return rewriter.notifyMatchFailure(slice, "No operand shardings");
@@ -2627,7 +2669,22 @@ struct WrapCustomCallOptimize : public OpRewritePattern<enzymexla::WrapOp> {
     if (wrap->getParentOfType<sdy::ManualComputationOp>())
       return failure();
 
+    auto operandTy = dyn_cast<RankedTensorType>(wrap.getOperand().getType());
+    auto resultTy = dyn_cast<RankedTensorType>(wrap.getType());
+    if (!operandTy || !operandTy.hasStaticShape() || !resultTy ||
+        !resultTy.hasStaticShape())
+      return rewriter.notifyMatchFailure(wrap,
+                                         "Expected static ranked tensor type.");
     auto rotateDimension = wrap.getDimension();
+    if (rotateDimension < 0 || rotateDimension >= operandTy.getRank())
+      return rewriter.notifyMatchFailure(wrap, "Wrap dimension out of range.");
+    int64_t fullSize = operandTy.getDimSize(rotateDimension);
+    auto leftAmount = wrap.getLhs();
+    auto rightAmount = wrap.getRhs();
+    if (fullSize <= 0 || leftAmount < 0 || rightAmount < 0 ||
+        leftAmount > fullSize || rightAmount > fullSize)
+      return rewriter.notifyMatchFailure(wrap, "Invalid wrap size or amount.");
+
     auto rotateSharding = mlir::sdy::getSharding(wrap);
     if (!rotateSharding)
       return failure();
@@ -2640,9 +2697,6 @@ struct WrapCustomCallOptimize : public OpRewritePattern<enzymexla::WrapOp> {
           wrap,
           "numDevicesAlongDimension == 1. Communication is already optimized.");
     }
-
-    auto leftAmount = wrap.getLhs();
-    auto rightAmount = wrap.getRhs();
 
     std::string opaque = "dimension=" + std::to_string(rotateDimension) +
                          ",left_amount=" + std::to_string(leftAmount) +
