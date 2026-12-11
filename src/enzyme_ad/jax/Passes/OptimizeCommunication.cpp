@@ -6420,6 +6420,8 @@ struct OptimizeCommunicationPass
       DenseMap<Block *, Value> map;
       for (auto &u : llvm::make_early_inc_range(slice.getResult().getUses())) {
         auto blk = u.getOwner()->getBlock();
+        if (blk == slice->getBlock())
+          continue;
         if (!map.contains(blk)) {
           OpBuilder b(u.getOwner());
           b.setInsertionPointToStart(blk);
