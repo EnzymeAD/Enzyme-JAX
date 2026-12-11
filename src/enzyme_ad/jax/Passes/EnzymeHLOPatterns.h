@@ -176,10 +176,20 @@ class PatternRewriter;
 
 namespace enzymexla {
 class MultiRotateOp;
+class RotateOp;
 } // namespace enzymexla
+
+namespace stablehlo {
+class ConcatenateOp;
+} // namespace stablehlo
 
 // Helper function to lower MultiRotateOp into individual RotateOps
 LogicalResult lowerMultiRotateToRotates(enzymexla::MultiRotateOp op,
                                         PatternRewriter &rewriter);
+
+// Helper function to lower RotateOp into two slices and a concatenate, which
+// keep its sharding. Replaces the rotate when `replace` is set.
+stablehlo::ConcatenateOp lowerRotate(enzymexla::RotateOp rotate,
+                                     PatternRewriter &rewriter, bool replace);
 
 } // namespace mlir

@@ -1655,6 +1655,9 @@ struct LowerExtend
   }
 };
 
+} // namespace
+
+namespace mlir {
 stablehlo::ConcatenateOp lowerRotate(enzymexla::RotateOp rotate,
                                      PatternRewriter &rewriter, bool replace) {
   OpBuilder::InsertionGuard guard(rewriter);
@@ -1691,6 +1694,9 @@ stablehlo::ConcatenateOp lowerRotate(enzymexla::RotateOp rotate,
   }
   return newConcat;
 }
+} // namespace mlir
+
+namespace {
 
 struct LowerRotate
     : public CheckedOpRewritePattern<enzymexla::RotateOp, LowerRotate> {
