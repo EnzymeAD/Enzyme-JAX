@@ -1311,14 +1311,12 @@ struct LowerCommMpiWaitOpToJIT : public OpConversionPattern<comm::MpiWaitOp> {
     Value request = adaptor.getRequested()[1];
 
     auto aliases = rewriter.getArrayAttr({
-        /* request */
-        stablehlo::OutputOperandAliasAttr::get(context, {0}, 0, {}),
         /* buffer */
         stablehlo::OutputOperandAliasAttr::get(context, {1}, 1, {}),
     });
 
     auto jitOp = mlir::enzymexla::JITCallOp::create(
-        rewriter, op.getLoc(), TypeRange{request.getType(), buffer.getType()},
+        rewriter, op.getLoc(), TypeRange{buffer.getType()},
         mlir::FlatSymbolRefAttr::get(context, wrapper_name),
         ValueRange{request, buffer},
         /*backend_config=*/rewriter.getStringAttr(""),
