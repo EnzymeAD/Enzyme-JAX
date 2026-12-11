@@ -1,6 +1,11 @@
+load("@rules_python//python:py_test.bzl", "py_test")
 load("@bazel_skylib//rules:common_settings.bzl", "string_flag")
 load("@llvm-project//llvm:lit_test.bzl", "lit_expand_template", "lit_test")
-load("@rules_python//python:py_test.bzl", "py_test")
+
+package(
+    default_visibility = ["//visibility:public"],
+    features = ["layering_check"],
+)
 
 lit_expand_template(
     name = "lit_site_cfg_py",
@@ -48,15 +53,13 @@ config_setting(
 
 TEST_DEPS = [
     "//:enzyme_ad",
-    "@pypi_jax//:pkg",
-    "@pypi_absl_py//:pkg",
     "@pypi_xprof//:pkg",
 ] + select({
     ":use_tpu": [
         "@pypi_libtpu_nightly//:pkg",
         "@pypi_requests//:pkg",
     ],
-    "@bazel_tools//src/conditions:linux_x86_64": [],
+    "@bazel_tools//src/conditions:linux_x86_64": ["@pypi_gcsfs//:pkg"],
     "//conditions:default": [],
 })
 
@@ -67,11 +70,11 @@ TEST_DEPS = [
         data = [
             ":lit.cfg.py",
             ":lit_site_cfg_py",
-            "//:enzyme_ad",
             "@llvm-project//clang:builtin_headers_gen",
             "@llvm-project//llvm:FileCheck",
             "@llvm-project//llvm:count",
             "@llvm-project//llvm:not",
+            "//third_party/py/enzyme_ad",
         ] + glob(["**/*.h"]),
         deps = TEST_DEPS,
     )
@@ -91,6 +94,7 @@ py_test(
     ],
     imports = ["."],
     tags = ["pypi_name=enzyme-ad"],
+    type_checking = False,
     deps = TEST_DEPS,
 )
 
@@ -104,6 +108,7 @@ py_test(
     ],
     imports = ["."],
     tags = ["exclusive"],
+    type_checking = False,
     deps = TEST_DEPS,
 )
 
@@ -116,12 +121,12 @@ py_test(
     ],
     imports = ["."],
     tags = ["exclusive"],
+    type_checking = False,
     deps = TEST_DEPS,
 )
 
 py_test(
     name = "llama",
-    timeout = "eternal",
     srcs = [
         "llama.py",
         "test_utils.py",
@@ -129,6 +134,7 @@ py_test(
     ],
     imports = ["."],
     tags = ["exclusive"],
+    type_checking = False,
     deps = TEST_DEPS,
 )
 
@@ -142,6 +148,7 @@ py_test(
     ],
     imports = ["."],
     tags = ["exclusive"],
+    type_checking = False,
     deps = TEST_DEPS + select({
         "@bazel_tools//src/conditions:linux_x86_64": [
             "@pypi_jax_md//:pkg",
@@ -161,6 +168,7 @@ py_test(
     ],
     imports = ["."],
     tags = ["exclusive"],
+    type_checking = False,
     deps = TEST_DEPS + ["@pypi_jaxpi//:pkg"],
 )
 
@@ -174,10 +182,8 @@ py_test(
     ],
     imports = ["."],
     tags = ["exclusive"],
-    deps = TEST_DEPS + ["@pypi_neuralgcm//:pkg"] + select({
-        "@bazel_tools//src/conditions:linux_x86_64": ["@pypi_gcsfs//:pkg"],
-        "//conditions:default": [],
-    }),
+    type_checking = False,
+    deps = TEST_DEPS + ["@pypi_neuralgcm//:pkg"],
 )
 
 # py_test(

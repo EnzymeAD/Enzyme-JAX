@@ -4,10 +4,7 @@ load("@local_config_rocm//rocm:build_defs.bzl", "if_rocm")
 
 licenses(["notice"])
 
-package(
-    default_applicable_licenses = [],
-    default_visibility = ["//:__subpackages__"],
-)
+package(default_visibility = ["//:__subpackages__"])
 
 bool_flag(
     name = "enable_profiler",
@@ -408,20 +405,6 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
     ] + select({
         ":with_profiler": [
-            "@org_xprof//plugin/xprof/worker:stub_factory",
-            "@org_xprof//xprof/convert:tool_options",
-            "@org_xprof//xprof/pywrap:profiler_plugin_impl",
-            "@tsl//tsl/profiler/lib:profiler_controller",
-            "@tsl//tsl/profiler/lib:profiler_factory_impl",
-            "@tsl//tsl/profiler/lib:profiler_session",
-            "@tsl//tsl/profiler/lib:profiler_session_impl",
-            "@tsl//tsl/profiler/protobuf:profile_proto_cc_impl",
-            "@tsl//tsl/profiler/protobuf:profiler_analysis_proto_cc_impl",
-            "@tsl//tsl/profiler/protobuf:profiler_options_proto_cc_impl",
-            "@tsl//tsl/profiler/protobuf:profiler_service_monitor_result_proto_cc_impl",
-            "@tsl//tsl/profiler/protobuf:profiler_service_proto_cc_impl",
-            "@tsl//tsl/profiler/protobuf:trace_events_proto_cc_impl",
-            "@tsl//tsl/profiler/protobuf:xplane_proto_cc_impl",
             "@xla//xla/backends/profiler/cpu:host_tracer",
             "@xla//xla/backends/profiler/cpu:host_tracer_impl",
             "@xla//xla/backends/profiler/cpu:metadata_collector",
@@ -433,6 +416,20 @@ cc_library(
             "@xla//xla/tsl/profiler/rpc/client:capture_profile",
             "@xla//xla/tsl/profiler/rpc/client:profiler_client",
             "@xla//xla/tsl/profiler/utils:time_utils_impl",
+            "@tsl//tsl/profiler/lib:profiler_controller",
+            "@tsl//tsl/profiler/lib:profiler_factory_impl",
+            "@tsl//tsl/profiler/lib:profiler_session",
+            "@tsl//tsl/profiler/lib:profiler_session_impl",
+            "@tsl//tsl/profiler/protobuf:profile_proto_cc_impl",
+            "@tsl//tsl/profiler/protobuf:profiler_analysis_proto_cc_impl",
+            "@tsl//tsl/profiler/protobuf:profiler_options_proto_cc_impl",
+            "@tsl//tsl/profiler/protobuf:profiler_service_monitor_result_proto_cc_impl",
+            "@tsl//tsl/profiler/protobuf:profiler_service_proto_cc_impl",
+            "@tsl//tsl/profiler/protobuf:trace_events_proto_cc_impl",
+            "@tsl//tsl/profiler/protobuf:xplane_proto_cc_impl",
+            "@org_xprof//xprof/convert:tool_options",
+            "@org_xprof//plugin/xprof/worker:stub_factory",
+            "@org_xprof//xprof/pywrap:profiler_plugin_impl",
         ],
         "//conditions:default": [],
     }) + select({
@@ -448,20 +445,23 @@ cc_library(
         ],
         "//conditions:default": [],
     }) + if_cuda([
+        "@xla//xla/stream_executor/cuda:cuda_compute_capability",
         "@xla//xla/stream_executor/cuda:cuda_compute_capability_proto_cc_impl",
         "@xla//xla/service:gpu_plugin",
-        "@xla//xla/pjrt/c:pjrt_c_api_gpu",
         "@xla//xla/pjrt/plugin/xla_gpu:xla_gpu_client_options",
         "@xla//xla/pjrt/plugin/xla_gpu:xla_gpu_pjrt_client",
         "@jax//jaxlib/cuda:cuda_gpu_kernels",
-        "@xla//xla/backends/profiler:profiler_backends",
         "@xla//xla/backends/profiler/gpu:device_tracer",
         "@xla//xla/pjrt/c:pjrt_c_api_gpu_internal",
         "@xla//xla/service/gpu:gpu_transfer_manager",
         "@xla//xla/backends/gpu:nvptx_compiler",
+        "@xla//xla/backends/gpu/hlo/analysis/cost_model:gpu_hlo_cost_analysis",
+        "@xla//xla/backends/gpu/hlo/analysis/cost_model:gpu_performance_model",
+        "@xla//xla/backends/gpu/hlo/analysis/cost_model:gpu_performance_model_base",
         "@xla//xla/backends/gpu/cost_model:hlo_op_profile_proto_cc_impl",
         "@xla//xla/backends/gpu/cost_model:hlo_op_profiles",
         "@xla//xla/stream_executor:cuda_platform",
+        "@xla//xla/stream_executor:device_description",
         "@xla//xla/stream_executor:kernel",
         "@xla//xla/stream_executor/cuda:all_runtime",
     ]) + if_rocm([
