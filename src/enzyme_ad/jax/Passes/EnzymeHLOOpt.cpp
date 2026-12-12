@@ -4395,8 +4395,9 @@ struct SliceElementwise final
       if (ints[en.index()] != 1) {
         changed = true;
       }
-      sizes.push_back((stops[en.index()] - starts[en.index()]) /
-                      ints[en.index()]);
+      sizes.push_back(
+          (stops[en.index()] - starts[en.index()] + ints[en.index()] - 1) /
+          ints[en.index()]);
     }
     if (!changed)
       return failure();
@@ -4421,8 +4422,8 @@ struct SliceElementwise final
            llvm::zip(sl.getStartIndices(), sl.getLimitIndices(),
                      sl.getStrides(), starts, stops, ints)) {
         if (stride == ostride) {
-          sstarts.push_back(start - ostart);
-          sstops.push_back((stop - ostart) / stride);
+          sstarts.push_back((start - ostart) / stride);
+          sstops.push_back((stop - ostart + stride - 1) / stride);
           sints.push_back(1);
         } else {
           assert(ostride == 1);
@@ -4431,8 +4432,12 @@ struct SliceElementwise final
           sints.push_back(stride);
         }
       }
-      rewriter.replaceOpWithNewOp<stablehlo::SliceOp>(sl, nex->getResult(0),
-                                                      sstarts, sstops, sints);
+      auto resTy = sl.getType();
+      auto newSlice = rewriter.replaceOpWithNewOp<stablehlo::SliceOp>(
+          sl, nex->getResult(0), sstarts, sstops, sints);
+      assert(newSlice.getType() == resTy);
+      (void)newSlice;
+      (void)resTy;
     }
     rewriter.eraseOp(elem);
     return success();
