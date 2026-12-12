@@ -1182,7 +1182,7 @@ def ConvertParallelToGPU1 : Pass<"convert-parallel-to-gpu1"> {
 
 def ConvertParallelToGPU2 : Pass<"convert-parallel-to-gpu2"> {
   let summary = "Convert parallel loops to gpu";
-  let dependentDialects = ["func::FuncDialect", "LLVM::LLVMDialect", "memref::MemRefDialect", "gpu::GPUDialect", "mlir::NVVM::NVVMDialect", "mlir::ROCDL::ROCDLDialect"];
+  let dependentDialects = ["func::FuncDialect", "LLVM::LLVMDialect", "memref::MemRefDialect", "gpu::GPUDialect", "mlir::NVVM::NVVMDialect", "mlir::ROCDL::ROCDLDialect", "arith::ArithDialect", "enzymexla::EnzymeXLADialect"];
   let options = [
     Option<
        /*C++ variable name=*/"emitGPUKernelLaunchBounds",
@@ -1854,6 +1854,128 @@ def GpuModuleToBinarySink : Pass<"enzymexla-gpu-module-to-binary", ""> {
               "Serialize gpu.modules concurrently on the context's thread "
               "pool (ignored when dump is set)">];
   let dependentDialects = ["gpu::GPUDialect", "LLVM::LLVMDialect", ];
+}
+
+def TestLoopSeamAnalysisPass : Pass<"test-loop-seam-analysis", "ModuleOp"> {
+  let summary = "Print what LoopSeam recovers for each host loop of kernel "
+                "launches";
+  let description = [{
+    Prints the recovered loop (logical iterations, kernels, state buffers and
+    parity), each kernel's version and access facts, the carries, and why the
+    loop is rejected, if it is. For lit tests.
+  }];
+  let options = [
+    Option<"candidates", "candidates", "bool", "false",
+           "Print the candidate count, the best plan or a rejection per "
+           "construction, and the automatic selection">,
+    Option<"carries", "carries", "bool", "false",
+           "Also print the source model (producers, uses, host events, "
+           "loop-carried state)">,
+    Option<"plan", "plan", "std::string", [{""}],
+           "Check the first plan these loop-seam options enumerate and print "
+           "its verdict, e.g. \"construction=R k=2 tile=8,2 threads=32\"">,
+    Option<"nearMiss", "near-miss", "std::string", [{""}],
+           "Alter the plan before checking it (in-place-output, "
+           "unwritten-from-input, publish-version-buffer, late-publish, "
+           "no-tail, odd-band-count, cycle-odd-bands, halo-short, "
+           "host-every-plus-one, reverse-publish, checkpoint-two-buffers, "
+           "drop-edge, unfilled-copies, first-band-ahead)">,
+    Option<"obligations", "obligations", "bool", "false",
+           "Print every obligation of the plan and how it was checked">,
+    ListOption<"steps", "steps", "int64_t",
+               "Print the plan's realization at these iteration counts">,
+  ];
+  let dependentDialects = [
+    "affine::AffineDialect",
+    "enzymexla::EnzymeXLADialect",
+  ];
+}
+
+def LoopSeamPass : Pass<"loop-seam", "ModuleOp"> {
+  let summary = "Transform host loops of kernel launches across iterations";
+  let description = [{
+    Rewrites host loops that launch a fixed kernel sequence per iteration and
+    exchange state buffers between iterations, as one of these constructions.
+
+      G   the kernels over the whole domain or over slabs, in source order
+      L2  slab launches in time-skewed bands, for L2 reuse
+      R   thread blocks that advance a tile k iterations in shared memory,
+          recomputing halos
+      RL2 the band kernels of R over slabs of whole tile layers, in skewed
+          bands as in L2
+
+    A plan must preserve the recovered dependences, storage reuse and host
+    observations, and fit the target. A failed run-time disjointness check
+    runs the original loop. Automatic selection keeps the original unless the
+    estimated speedup reaches the margin. The estimates are fitted on CUDA
+    GPUs, so on ROCm name a construction.
+  }];
+  let options = [
+    Option<"backend", "backend", "std::string", [{"cuda"}],
+           "Target backend: cuda, rocm or cpu">,
+    Option<"construction", "construction", "std::string", [{"auto"}],
+           "auto, G, L2, R, RL2 or none">,
+    Option<"slabRows", "slab-rows", "int64_t", "0",
+           "Rows of the outer launch dimension per slab (G, L2, RL2; whole "
+           "tile layers for RL2)">,
+    Option<"band", "band", "int64_t", "0",
+           "Logical iterations per time-skewed band (L2), or band kernels "
+           "per band (RL2)">,
+    Option<"backpressure", "backpressure", "int64_t", "0",
+           "Slabs an L2 or RL2 graph may run ahead. 0 chooses, -1 adds no "
+           "capacity edges">,
+    Option<"slabOrder", "slab-order", "int64_t", "-1",
+           "Edge between adjacent slabs of a phase in L2 and RL2 graphs. 1 "
+           "adds it, 0 omits it, -1 omits it only for RL2 whose state "
+           "exceeds L2 and whose unordered read window stays in L2">,
+    Option<"protocol", "protocol", "std::string", [{"auto"}],
+           "Launch ordering for L2 and RL2. stream issues serial launches in "
+           "skewed order, graph captures explicit dependences, auto chooses">,
+    Option<"depth", "k", "int64_t", "0",
+           "Logical iterations per thread block (R, RL2), at least 2">,
+    ListOption<"tile", "tile", "int64_t",
+               "Tile of one thread block (R, RL2), innermost dimension "
+               "first">,
+    Option<"threads", "threads", "int64_t", "0",
+           "Threads per block of the generated kernel (R, RL2)">,
+    Option<"l2Bytes", "l2-bytes", "int64_t", "0",
+           "L2 capacity of the target; 0 takes it from the target name">,
+    Option<"l2Fraction", "l2-fraction", "double", "0.7",
+           "Share of the L2 capacity a schedule may plan to use">,
+    Option<"maxSharedBytes", "max-shared-bytes", "int64_t", "0",
+           "Shared memory one block may use; 0 takes it from the target name">,
+    Option<"speculate", "speculate", "bool", "true",
+           "Allow speculation across a data-dependent loop exit">,
+    Option<"horizon", "horizon", "int64_t", "0",
+           "Logical iterations per speculative band">,
+    Option<"verbose", "verbose", "bool", "false",
+           "Remark on the rewrite chosen for each loop, or why it was left "
+           "alone">,
+    Option<"report", "report", "std::string", [{""}],
+           "Append to this file, per loop, why it was skipped or its "
+           "candidates' estimates, options and legality failures, and the "
+           "rewrite and timings">,
+    Option<"captureAfter", "capture-after", "int64_t", "-1",
+           "Speculative bands to run before capturing the graph. -1 derives "
+           "it from the estimated capture cost and per-band savings">,
+    Option<"plainBands", "plain-bands", "std::string", [{"auto"}],
+           "For speculation over a graph over slabs, where the bands that do "
+           "not replay the graph run. whole is the whole domain, slabs the "
+           "slabs on the stream, auto the cheaper estimate">,
+    Option<"flatBlockThreads", "flat-block-threads", "int64_t", "0",
+           "Block size limit the cost model assumes, as the lowering applies "
+           "it (POLYGEIST_GPU_KERNEL_BLOCK_SIZE in Reactant). 0 models the "
+           "source block size">,
+  ];
+  let dependentDialects = [
+    "affine::AffineDialect",
+    "arith::ArithDialect",
+    "async::AsyncDialect",
+    "enzymexla::EnzymeXLADialect",
+    "LLVM::LLVMDialect",
+    "memref::MemRefDialect",
+    "scf::SCFDialect",
+  ];
 }
 
 #endif
