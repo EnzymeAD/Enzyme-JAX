@@ -1691,7 +1691,8 @@ def AttentionOp : EnzymeXLA_Op<"ml.attention", [Pure, AttrSizedOperandSegments]>
     Optional<HLO_Tensor>:$q_lengths,
     Optional<HLO_Tensor>:$kv_lengths,
     F64Attr:$scale,
-    DefaultValuedAttr<BoolAttr, "false">:$is_causal
+    DefaultValuedAttr<BoolAttr, "false">:$is_causal,
+    OptionalAttr<ArrayAttr>:$precision_config
   );
 
   let results = (outs
@@ -1721,7 +1722,8 @@ def AttentionGradOp : EnzymeXLA_Op<"ml.attention_grad", [Pure, AttrSizedOperandS
     Optional<HLO_Tensor>:$q_lengths,
     Optional<HLO_Tensor>:$kv_lengths,
     F64Attr:$scale,
-    DefaultValuedAttr<BoolAttr, "false">:$is_causal
+    DefaultValuedAttr<BoolAttr, "false">:$is_causal,
+    OptionalAttr<ArrayAttr>:$precision_config
   );
 
   let results = (outs

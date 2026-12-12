@@ -4026,6 +4026,16 @@ static LogicalResult verifyAttentionCommon(Operation *op, Value query,
       failed(checkLengths(kvLengths, "kv_lengths")))
     return failure();
 
+  if (auto prec = op->getAttrOfType<ArrayAttr>("precision_config")) {
+    if (prec.size() != 2)
+      return op->emitOpError("precision_config must have 2 elements");
+    for (Attribute attr : prec) {
+      if (!isa<mlir::stablehlo::PrecisionAttr>(attr))
+        return op->emitOpError(
+            "precision_config elements must be stablehlo::PrecisionAttr");
+    }
+  }
+
   return success();
 }
 
