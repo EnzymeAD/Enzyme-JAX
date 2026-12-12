@@ -2173,6 +2173,18 @@ def ParallelWhileToBatchedScatterPatterns : EnzymeHLOPatternOp<
   let patterns = ["ParallelWhileToBatchedScatter"];
 }
 
+def FuseContiguousStridedGathersPatterns : EnzymeHLOPatternOp<
+  "fuse_contiguous_strided_gathers"
+> {
+  let patterns = ["FuseContiguousStridedGathers"];
+}
+
+def SmallBatchedGatherToSelectPatterns : EnzymeHLOPatternOp<
+  "small_batched_gather_to_select"
+> {
+  let patterns = ["SmallBatchedGatherToSelect"];
+}
+
 def TransposeWhilePatterns : EnzymeHLOPatternOp<
   "transpose_while"
 > {

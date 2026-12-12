@@ -4636,6 +4636,562 @@ LogicalResult ParallelWhileToBatchedScatter::matchAndRewriteImpl(
   return success();
 }
 
+/// Returns the signed 64-bit value of a splat integer constant (looking through
+/// any number of broadcasts), or std::nullopt if not representable.
+static std::optional<int64_t> getSplatIntConstant(Value val) {
+  while (auto bcast = val.getDefiningOp<stablehlo::BroadcastInDimOp>())
+    val = bcast.getOperand();
+  DenseIntElementsAttr attr;
+  if (!matchPattern(val, m_Constant(&attr)) || !attr.isSplat())
+    return std::nullopt;
+  auto intTy = dyn_cast<IntegerType>(attr.getElementType());
+  if (!intTy)
+    return std::nullopt;
+  APInt splat = attr.getSplatValue<APInt>();
+  if (splat.getBitWidth() > 64)
+    return std::nullopt;
+  if (intTy.isUnsignedInteger()) {
+    if (splat.getActiveBits() > 63)
+      return std::nullopt;
+    return static_cast<int64_t>(splat.getZExtValue());
+  }
+  return splat.getSExtValue();
+}
+
+static bool fitsInIntegerType(const APInt &lo, const APInt &hi,
+                              IntegerType intTy) {
+  unsigned width = intTy.getWidth();
+  bool isUns = intTy.isUnsignedInteger() || width == 1;
+  APInt typeMin =
+      isUns ? APInt::getZero(128) : APInt::getSignedMinValue(width).sext(128);
+  APInt typeMax = isUns ? APInt::getMaxValue(width).zext(128)
+                        : APInt::getSignedMaxValue(width).sext(128);
+  return lo.sge(typeMin) && hi.sle(typeMax);
+}
+
+/// Walks past sign-preserving widening integer `stablehlo.convert` ops without
+/// modifying the IR.
+static Value lookThroughWideningIntConverts(Value val) {
+  while (auto conv = val.getDefiningOp<stablehlo::ConvertOp>()) {
+    auto srcTy = dyn_cast<RankedTensorType>(conv.getOperand().getType());
+    auto dstTy = dyn_cast<RankedTensorType>(conv.getType());
+    if (!srcTy || !dstTy)
+      break;
+    auto srcInt = dyn_cast<IntegerType>(srcTy.getElementType());
+    auto dstInt = dyn_cast<IntegerType>(dstTy.getElementType());
+    if (!srcInt || !dstInt || srcInt.getWidth() == 1 ||
+        dstInt.getWidth() < srcInt.getWidth() ||
+        srcInt.getSignedness() != dstInt.getSignedness())
+      break;
+    val = conv.getOperand();
+  }
+  return val;
+}
+
+/// Decomposes `idx1D` into a base tensor and accumulated constant offset
+/// (`base + offset`) by walking `stablehlo.add` ops with splat constants.
+/// Only crosses a widening integer `stablehlo.convert` when the narrow
+/// addition is provably non-wrapping.
+static std::pair<Value, int64_t> extractBaseAndConstOffset(Value idx1D) {
+  auto targetIntTy = cast<IntegerType>(
+      cast<RankedTensorType>(idx1D.getType()).getElementType());
+  unsigned targetWidth = targetIntTy.getWidth();
+  Value base = idx1D;
+  int64_t offset = 0;
+  while (true) {
+    Value unwrapped = lookThroughWideningIntConverts(base);
+    auto add = unwrapped.getDefiningOp<stablehlo::AddOp>();
+    if (!add)
+      break;
+    auto addIntTy = cast<IntegerType>(
+        cast<RankedTensorType>(add.getType()).getElementType());
+    Value nextBase;
+    int64_t delta = 0;
+    if (auto rhs = getSplatIntConstant(add.getRhs())) {
+      nextBase = add.getLhs();
+      delta = *rhs;
+    } else if (auto lhs = getSplatIntConstant(add.getLhs())) {
+      nextBase = add.getRhs();
+      delta = *lhs;
+    } else {
+      break;
+    }
+    int64_t newOffset = 0;
+    if (llvm::AddOverflow(offset, delta, newOffset))
+      break;
+    APInt newOffAP(128, newOffset, /*isSigned=*/true);
+    if (!fitsInIntegerType(newOffAP, newOffAP, addIntTy))
+      break;
+    if (addIntTy.getWidth() < targetWidth) {
+      auto [lo, hi] = enzyme::getProvableIntegerRange(nextBase);
+      APInt d(128, delta, /*isSigned=*/true);
+      if (!fitsInIntegerType(lo + d, hi + d, addIntTy))
+        break;
+    }
+    base = nextBase;
+    offset = newOffset;
+  }
+  return {lookThroughWideningIntConverts(base), offset};
+}
+
+/// Decomposes `base` into `(rowIdx, stride)` for `rowIdx * stride` (via
+/// multiply or left shift by a splat constant), defaulting to `(base, 1)`.
+/// Only crosses a widening integer `stablehlo.convert` when the narrow
+/// multiply/shift is provably non-wrapping.
+static std::pair<Value, int64_t> extractStrideAndRow(Value base,
+                                                     unsigned targetWidth) {
+  Value unwrapped = lookThroughWideningIntConverts(base);
+  Value rowIdx;
+  int64_t stride = 1;
+  if (auto mul = unwrapped.getDefiningOp<stablehlo::MulOp>()) {
+    if (auto rhs = getSplatIntConstant(mul.getRhs()); rhs && *rhs > 1) {
+      rowIdx = mul.getLhs();
+      stride = *rhs;
+    } else if (auto lhs = getSplatIntConstant(mul.getLhs()); lhs && *lhs > 1) {
+      rowIdx = mul.getRhs();
+      stride = *lhs;
+    }
+  } else if (auto shl = unwrapped.getDefiningOp<stablehlo::ShiftLeftOp>()) {
+    if (auto rhs = getSplatIntConstant(shl.getRhs());
+        rhs && *rhs > 0 && *rhs < 62) {
+      rowIdx = shl.getLhs();
+      stride = int64_t{1} << *rhs;
+    }
+  }
+  if (!rowIdx)
+    return {base, 1};
+  auto opIntTy = cast<IntegerType>(
+      cast<RankedTensorType>(unwrapped.getType()).getElementType());
+  if (opIntTy.getWidth() < targetWidth) {
+    auto [lo, hi] = enzyme::getProvableIntegerRange(rowIdx);
+    APInt s(128, stride, /*isSigned=*/true);
+    if (!fitsInIntegerType(lo * s, hi * s, opIntTy))
+      return {base, 1};
+  }
+  return {lookThroughWideningIntConverts(rowIdx), stride};
+}
+
+/// Walks out of invariant `stablehlo.while` body block arguments to the
+/// underlying defining value outside the loop(s).
+static Value resolveLoopInvariantValue(Value val) {
+  while (auto blockArg = dyn_cast<BlockArgument>(val)) {
+    Operation *parentOp = blockArg.getOwner()->getParentOp();
+    auto whileOp = dyn_cast_if_present<stablehlo::WhileOp>(parentOp);
+    if (!whileOp || blockArg.getOwner() != &whileOp.getBody().front())
+      break;
+    auto ret = dyn_cast<stablehlo::ReturnOp>(
+        whileOp.getBody().front().getTerminator());
+    unsigned argNum = blockArg.getArgNumber();
+    if (!ret || ret.getOperand(argNum) != blockArg)
+      break;
+    val = whileOp->getOperand(argNum);
+  }
+  return val;
+}
+
+/// If `gatherOp`'s start_indices is a `reshape` from a static 1D index tensor
+/// to `tensor<batchSize x 1>`, returns `(idx1D, batchSize)`.
+static std::optional<std::pair<Value, int64_t>>
+getSingleElementGather1DIndex(stablehlo::GatherOp gatherOp) {
+  auto indicesReshape =
+      gatherOp.getStartIndices().getDefiningOp<stablehlo::ReshapeOp>();
+  if (!indicesReshape)
+    return std::nullopt;
+  Value idx1D = indicesReshape.getOperand();
+  auto idx1DTy = dyn_cast<RankedTensorType>(idx1D.getType());
+  auto indicesTy =
+      dyn_cast<RankedTensorType>(gatherOp.getStartIndices().getType());
+  if (!idx1DTy || !indicesTy || idx1DTy.getRank() != 1 ||
+      !idx1DTy.hasStaticShape() || indicesTy.getRank() != 2 ||
+      !indicesTy.hasStaticShape() || indicesTy.getDimSize(1) != 1)
+    return std::nullopt;
+  if (gatherOp.getDimensionNumbers().getIndexVectorDim() != 1)
+    return std::nullopt;
+  return std::make_pair(idx1D, idx1DTy.getDimSize(0));
+}
+
+/// Returns true if `gatherOp` gathers one element per batch lane from a 1D
+/// operand (`tensor<N>`).
+static bool isSingleElement1DGather(stablehlo::GatherOp gatherOp) {
+  auto operandTy = dyn_cast<RankedTensorType>(gatherOp.getOperand().getType());
+  if (!operandTy || operandTy.getRank() != 1)
+    return false;
+  auto dn = gatherOp.getDimensionNumbers();
+  if (!dn.getOperandBatchingDims().empty() ||
+      !dn.getStartIndicesBatchingDims().empty() ||
+      dn.getStartIndexMap() != ArrayRef<int64_t>{0} ||
+      gatherOp.getSliceSizes() != ArrayRef<int64_t>{1})
+    return false;
+  bool uncollapsed = dn.getOffsetDims() == ArrayRef<int64_t>{1} &&
+                     dn.getCollapsedSliceDims().empty();
+  bool collapsed = dn.getOffsetDims().empty() &&
+                   dn.getCollapsedSliceDims() == ArrayRef<int64_t>{0};
+  return uncollapsed || collapsed;
+}
+
+/// Returns true if `gatherOp` gathers one element per batch lane from a 2D
+/// batched operand (`tensor<batchSize x numCols>`).
+static bool isSingleElementBatched2DGather(stablehlo::GatherOp gatherOp,
+                                           int64_t batchSize) {
+  auto operandTy = dyn_cast<RankedTensorType>(gatherOp.getOperand().getType());
+  if (!operandTy || operandTy.getRank() != 2 ||
+      operandTy.getDimSize(0) != batchSize)
+    return false;
+  auto dn = gatherOp.getDimensionNumbers();
+  if (dn.getOperandBatchingDims() != ArrayRef<int64_t>{0} ||
+      dn.getStartIndicesBatchingDims() != ArrayRef<int64_t>{0} ||
+      dn.getStartIndexMap() != ArrayRef<int64_t>{1} ||
+      gatherOp.getSliceSizes() != ArrayRef<int64_t>{1, 1})
+    return false;
+  bool uncollapsed = dn.getOffsetDims() == ArrayRef<int64_t>{1} &&
+                     dn.getCollapsedSliceDims().empty();
+  bool collapsed = dn.getOffsetDims().empty() &&
+                   dn.getCollapsedSliceDims() == ArrayRef<int64_t>{1};
+  return uncollapsed || collapsed;
+}
+
+LogicalResult SmallBatchedGatherToSelect::matchAndRewriteImpl(
+    stablehlo::GatherOp gatherOp, PatternRewriter &rewriter) const {
+  auto idxInfo = getSingleElementGather1DIndex(gatherOp);
+  if (!idxInfo)
+    return failure();
+  auto [idx1D, batchSize] = *idxInfo;
+  if (!isSingleElementBatched2DGather(gatherOp, batchSize))
+    return failure();
+
+  Value operand = gatherOp.getOperand();
+  auto operandTy = cast<RankedTensorType>(operand.getType());
+  if (operandTy.isDynamicDim(1) || operandTy.getDimSize(1) < 1 ||
+      operandTy.getDimSize(1) > maxCols)
+    return failure();
+
+  int64_t numCols = operandTy.getDimSize(1);
+  auto indicesTy = cast<RankedTensorType>(gatherOp.getStartIndices().getType());
+  auto idxElemTy = cast<IntegerType>(indicesTy.getElementType());
+  bool isUnsigned = idxElemTy.isUnsignedInteger();
+  auto cmpType = isUnsigned ? stablehlo::ComparisonType::UNSIGNED
+                            : stablehlo::ComparisonType::SIGNED;
+
+  auto [base, offset] = extractBaseAndConstOffset(idx1D);
+  auto [rowIdx, stride] = extractStrideAndRow(base, idxElemTy.getWidth());
+  if (stride <= 0 || numCols % stride != 0) {
+    stride = 1;
+    rowIdx = base;
+  }
+
+  Value src = resolveLoopInvariantValue(operand);
+  SmallVector<Value> colSlices(numCols);
+  Location loc = gatherOp.getLoc();
+  auto resTy = cast<RankedTensorType>(gatherOp.getType());
+  auto getColVal = [&](int64_t col) -> Value {
+    if (!colSlices[col]) {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointAfterValue(src);
+      colSlices[col] = stablehlo::SliceOp::create(
+          rewriter, src.getLoc(), src, rewriter.getDenseI64ArrayAttr({0, col}),
+          rewriter.getDenseI64ArrayAttr({batchSize, col + 1}),
+          rewriter.getDenseI64ArrayAttr({1, 1}));
+    }
+    Value sliceVal = colSlices[col];
+    if (resTy.getRank() == 1)
+      sliceVal = stablehlo::ReshapeOp::create(rewriter, loc, resTy, sliceVal);
+    return sliceVal;
+  };
+
+  auto emitSelect = [&](Value cmpIdx, int64_t rhsVal,
+                        stablehlo::ComparisonDirection dir, Value onTrue,
+                        Value onFalse) -> Value {
+    auto cmpIdxTy = cast<RankedTensorType>(cmpIdx.getType());
+    Value rhsConst = stablehlo::ConstantOp::create(
+        rewriter, loc,
+        DenseElementsAttr::get(
+            cmpIdxTy,
+            rewriter.getIntegerAttr(cmpIdxTy.getElementType(), rhsVal)));
+    Value cond = stablehlo::CompareOp::create(rewriter, loc, cmpIdx, rhsConst,
+                                              dir, cmpType);
+    if (resTy.getRank() == 2) {
+      auto maskTy =
+          RankedTensorType::get(resTy.getShape(), rewriter.getI1Type());
+      cond = stablehlo::BroadcastInDimOp::create(
+          rewriter, loc, maskTy, cond, rewriter.getDenseI64ArrayAttr({0}));
+    }
+    return stablehlo::SelectOp::create(rewriter, loc, cond, onTrue, onFalse);
+  };
+
+  bool useStride = (stride > 1 && offset >= 0 && offset < stride);
+  if (!useStride) {
+    Value acc = getColVal(numCols - 1);
+    for (int64_t col = numCols - 2; col >= 0; --col) {
+      auto dir = (col == 0 && !isUnsigned) ? stablehlo::ComparisonDirection::LE
+                                           : stablehlo::ComparisonDirection::EQ;
+      acc = emitSelect(idx1D, col, dir, getColVal(col), acc);
+    }
+    rewriter.replaceOp(gatherOp, acc);
+    return success();
+  }
+
+  int64_t numChoices = numCols / stride;
+  Value cmpIdx = rowIdx;
+  auto cmpIdxTy = cast<RankedTensorType>(cmpIdx.getType());
+  if (cmpIdxTy.getElementType() != idxElemTy) {
+    cmpIdxTy = RankedTensorType::get(cmpIdxTy.getShape(), idxElemTy);
+    cmpIdx = stablehlo::ConvertOp::create(rewriter, loc, cmpIdxTy, cmpIdx);
+  }
+
+  // Start with the high-end clamped column (numCols - 1) so over-bounds row
+  // indices clamp to the last column per StableHLO gather semantics.
+  Value acc = getColVal(numCols - 1);
+  for (int64_t choice = numChoices - 1; choice >= 0; --choice) {
+    int64_t col = choice * stride + offset;
+    if (choice == numChoices - 1 && col == numCols - 1)
+      continue;
+    auto dir = (choice == 0 && col == 0 && !isUnsigned)
+                   ? stablehlo::ComparisonDirection::LE
+                   : stablehlo::ComparisonDirection::EQ;
+    acc = emitSelect(cmpIdx, choice, dir, getColVal(col), acc);
+  }
+  // Negative row indices yield negative element indices (row * stride + offset
+  // < 0) and must clamp to column 0 rather than column `offset`.
+  if (offset > 0 && !isUnsigned) {
+    auto [rowLo, rowHi] = enzyme::getProvableIntegerRange(cmpIdx);
+    if (rowLo.isNegative())
+      acc = emitSelect(cmpIdx, 0, stablehlo::ComparisonDirection::LT,
+                       getColVal(0), acc);
+  }
+  rewriter.replaceOp(gatherOp, acc);
+  return success();
+}
+
+LogicalResult FuseContiguousStridedGathers::matchAndRewriteImpl(
+    stablehlo::GatherOp gatherOp, PatternRewriter &rewriter) const {
+  auto idxInfo = getSingleElementGather1DIndex(gatherOp);
+  if (!idxInfo)
+    return failure();
+  auto [idx1D, batchSize] = *idxInfo;
+  if (!isSingleElement1DGather(gatherOp))
+    return failure();
+
+  Value operand = gatherOp.getOperand();
+  auto operandTy = cast<RankedTensorType>(operand.getType());
+  if (operandTy.isDynamicDim(0) || !operandTy.getElementType().isIntOrFloat())
+    return failure();
+
+  auto idxElemTy = cast<IntegerType>(
+      cast<RankedTensorType>(gatherOp.getStartIndices().getType())
+          .getElementType());
+  bool isUnsigned = idxElemTy.isUnsignedInteger();
+  auto cmpType = isUnsigned ? stablehlo::ComparisonType::UNSIGNED
+                            : stablehlo::ComparisonType::SIGNED;
+
+  auto [base, offset] = extractBaseAndConstOffset(idx1D);
+  auto [rowIdx, stride] = extractStrideAndRow(base, idxElemTy.getWidth());
+  if (stride <= 1 || stride > maxStride ||
+      operandTy.getDimSize(0) % stride != 0)
+    return failure();
+
+  int64_t numElems = operandTy.getDimSize(0);
+  int64_t numRows = numElems / stride;
+  int64_t elemBytes = operandTy.getElementTypeBitWidth() / 8;
+  if (numRows <= 1 || elemBytes <= 0 || numElems > maxTableBytes / elemBytes)
+    return failure();
+
+  int64_t targetRowShift = llvm::divideFloorSigned(offset, stride);
+  APInt shiftAP(128, targetRowShift, /*isSigned=*/true);
+  if ((isUnsigned && targetRowShift < 0) ||
+      !fitsInIntegerType(shiftAP, shiftAP, idxElemTy))
+    return failure();
+  struct GatherItem {
+    stablehlo::GatherOp op;
+    int64_t col;
+  };
+  SmallVector<GatherItem> bucket;
+  llvm::SmallDenseSet<int64_t, 8> distinctCols;
+  int64_t minCol = stride, maxCol = -1;
+  for (Operation &sibling : *gatherOp->getBlock()) {
+    auto sibGather = dyn_cast<stablehlo::GatherOp>(&sibling);
+    if (!sibGather || sibGather.getOperand() != operand)
+      continue;
+    auto sibIdxInfo = getSingleElementGather1DIndex(sibGather);
+    if (!sibIdxInfo || sibIdxInfo->second != batchSize ||
+        !isSingleElement1DGather(sibGather))
+      continue;
+    if (cast<RankedTensorType>(sibGather.getStartIndices().getType())
+            .getElementType() != idxElemTy)
+      continue;
+    auto [sibBase, sibOffset] = extractBaseAndConstOffset(sibIdxInfo->first);
+    if (sibBase != base)
+      continue;
+    if (llvm::divideFloorSigned(sibOffset, stride) == targetRowShift) {
+      int64_t col = llvm::mod(sibOffset, stride);
+      bucket.push_back({sibGather, col});
+      distinctCols.insert(col);
+      minCol = std::min(minCol, col);
+      maxCol = std::max(maxCol, col);
+    }
+  }
+  // Require a strictly contiguous span of at least two distinct columns so
+  // duplicate or gapped reads are not widened across unreferenced columns.
+  int64_t spanWidth = maxCol - minCol + 1;
+  if (distinctCols.size() < 2 ||
+      spanWidth != static_cast<int64_t>(distinctCols.size()))
+    return failure();
+
+  Value src = resolveLoopInvariantValue(operand);
+  Value gatherOperand;
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointAfterValue(src);
+    auto reshapedTy =
+        RankedTensorType::get({numRows, stride}, operandTy.getElementType());
+    gatherOperand =
+        stablehlo::ReshapeOp::create(rewriter, src.getLoc(), reshapedTy, src);
+    if (minCol > 0 || maxCol < stride - 1) {
+      gatherOperand = stablehlo::SliceOp::create(
+          rewriter, src.getLoc(), gatherOperand,
+          rewriter.getDenseI64ArrayAttr({0, minCol}),
+          rewriter.getDenseI64ArrayAttr({numRows, maxCol + 1}),
+          rewriter.getDenseI64ArrayAttr({1, 1}));
+    }
+  }
+
+  stablehlo::GatherOp firstGather = bucket.front().op;
+  rewriter.setInsertionPoint(firstGather);
+  Location loc = firstGather.getLoc();
+  auto indicesTy =
+      cast<RankedTensorType>(firstGather.getStartIndices().getType());
+  auto row1DTy = cast<RankedTensorType>(rowIdx.getType());
+  Value row1D = rowIdx;
+  if (row1DTy.getElementType() != idxElemTy) {
+    row1DTy = RankedTensorType::get(row1DTy.getShape(), idxElemTy);
+    row1D = stablehlo::ConvertOp::create(rewriter, loc, row1DTy, row1D);
+  }
+  if (targetRowShift != 0) {
+    Value shiftConst = stablehlo::ConstantOp::create(
+        rewriter, loc,
+        DenseElementsAttr::get(
+            row1DTy, rewriter.getIntegerAttr(idxElemTy, targetRowShift)));
+    row1D = stablehlo::AddOp::create(rewriter, loc, row1D, shiftConst);
+  }
+  Value fusedIndices =
+      stablehlo::ReshapeOp::create(rewriter, loc, indicesTy, row1D);
+  auto fusedDn = stablehlo::GatherDimensionNumbersAttr::get(
+      rewriter.getContext(), /*offsetDims=*/{1},
+      /*collapsedSliceDims=*/{0}, /*operandBatchingDims=*/{},
+      /*startIndicesBatchingDims=*/{}, /*startIndexMap=*/{0},
+      /*indexVectorDim=*/1);
+  auto fusedGather = stablehlo::GatherOp::create(
+      rewriter, loc, gatherOperand, fusedIndices, fusedDn,
+      rewriter.getDenseI64ArrayAttr({1, spanWidth}),
+      /*indices_are_sorted=*/false);
+
+  // Preserve StableHLO 1D gather clamping to table[0] and table[N - 1] when
+  // row1D is not provably within [0, numRows - 1].
+  auto [rowLo, rowHi] = enzyme::getProvableIntegerRange(row1D);
+  bool needLowClamp = !isUnsigned && rowLo.isNegative() && maxCol > 0;
+  bool needHighClamp = rowHi.sge(APInt(128, numRows)) && minCol < stride - 1;
+
+  Value underflowCond, overflowCond, firstScalar, lastScalar;
+  auto scalarTy = RankedTensorType::get({}, operandTy.getElementType());
+  if (needLowClamp) {
+    Value zeroConst = stablehlo::ConstantOp::create(
+        rewriter, loc,
+        DenseElementsAttr::get(row1DTy, rewriter.getIntegerAttr(idxElemTy, 0)));
+    underflowCond = stablehlo::CompareOp::create(
+        rewriter, loc, row1D, zeroConst, stablehlo::ComparisonDirection::LT,
+        cmpType);
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointAfterValue(src);
+    Value firstElem = stablehlo::SliceOp::create(
+        rewriter, src.getLoc(), src, rewriter.getDenseI64ArrayAttr({0}),
+        rewriter.getDenseI64ArrayAttr({1}), rewriter.getDenseI64ArrayAttr({1}));
+    firstScalar = stablehlo::ReshapeOp::create(rewriter, src.getLoc(), scalarTy,
+                                               firstElem);
+  }
+  if (needHighClamp) {
+    Value numRowsConst = stablehlo::ConstantOp::create(
+        rewriter, loc,
+        DenseElementsAttr::get(row1DTy,
+                               rewriter.getIntegerAttr(idxElemTy, numRows)));
+    overflowCond = stablehlo::CompareOp::create(
+        rewriter, loc, row1D, numRowsConst, stablehlo::ComparisonDirection::GE,
+        cmpType);
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointAfterValue(src);
+    Value lastElem = stablehlo::SliceOp::create(
+        rewriter, src.getLoc(), src,
+        rewriter.getDenseI64ArrayAttr({numElems - 1}),
+        rewriter.getDenseI64ArrayAttr({numElems}),
+        rewriter.getDenseI64ArrayAttr({1}));
+    lastScalar = stablehlo::ReshapeOp::create(rewriter, src.getLoc(), scalarTy,
+                                              lastElem);
+  }
+
+  // Hoist one shared broadcast per boundary and result type across the bucket.
+  Operation *clampInsertAnchor =
+      overflowCond ? overflowCond.getDefiningOp()
+                   : (underflowCond ? underflowCond.getDefiningOp()
+                                    : fusedGather.getOperation());
+  DenseMap<Type, Value> lowBcasts, highBcasts, lowMasks, highMasks;
+  auto getSharedBcast = [&](DenseMap<Type, Value> &cache, Value scalar,
+                            RankedTensorType itemTy) -> Value {
+    auto it = cache.find(itemTy);
+    if (it != cache.end())
+      return it->second;
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointAfter(clampInsertAnchor);
+    Value bcast = stablehlo::BroadcastInDimOp::create(
+        rewriter, loc, itemTy, scalar, rewriter.getDenseI64ArrayAttr({}));
+    cache[itemTy] = bcast;
+    return bcast;
+  };
+  auto getSharedMask = [&](DenseMap<Type, Value> &cache, Value cond,
+                           RankedTensorType itemTy) -> Value {
+    if (itemTy.getRank() == 1)
+      return cond;
+    auto it = cache.find(itemTy);
+    if (it != cache.end())
+      return it->second;
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointAfter(clampInsertAnchor);
+    auto maskTy =
+        RankedTensorType::get(itemTy.getShape(), rewriter.getI1Type());
+    Value mask = stablehlo::BroadcastInDimOp::create(
+        rewriter, loc, maskTy, cond, rewriter.getDenseI64ArrayAttr({0}));
+    cache[itemTy] = mask;
+    return mask;
+  };
+
+  for (GatherItem &item : bucket) {
+    int64_t localCol = item.col - minCol;
+    rewriter.setInsertionPoint(item.op);
+    Location itemLoc = item.op.getLoc();
+    auto itemTy = cast<RankedTensorType>(item.op.getType());
+    Value sliced = stablehlo::SliceOp::create(
+        rewriter, itemLoc, fusedGather.getResult(),
+        rewriter.getDenseI64ArrayAttr({0, localCol}),
+        rewriter.getDenseI64ArrayAttr({batchSize, localCol + 1}),
+        rewriter.getDenseI64ArrayAttr({1, 1}));
+    if (itemTy.getRank() == 1)
+      sliced = stablehlo::ReshapeOp::create(rewriter, itemLoc, itemTy, sliced);
+
+    if (underflowCond && item.col > 0) {
+      Value mask = getSharedMask(lowMasks, underflowCond, itemTy);
+      Value bcast = getSharedBcast(lowBcasts, firstScalar, itemTy);
+      sliced =
+          stablehlo::SelectOp::create(rewriter, itemLoc, mask, bcast, sliced);
+    }
+    if (overflowCond && item.col < stride - 1) {
+      Value mask = getSharedMask(highMasks, overflowCond, itemTy);
+      Value bcast = getSharedBcast(highBcasts, lastScalar, itemTy);
+      sliced =
+          stablehlo::SelectOp::create(rewriter, itemLoc, mask, bcast, sliced);
+    }
+
+    rewriter.replaceOp(item.op, sliced);
+  }
+  return success();
+}
+
 namespace mlir {
 namespace enzyme {
 
@@ -4699,6 +5255,14 @@ void populateAutoBatchingPassPatterns(RewritePatternSet &patterns,
         ctx, /*benefit=*/2, options.parallelWhileMaxNestedBatchSize,
         options.parallelWhileMinChunkSize);
   }
+
+  if (options.enableGatherFusion) {
+    patterns.add<SmallBatchedGatherToSelect>(ctx, /*benefit=*/1,
+                                             options.maxSmallArrayGatherCols);
+    patterns.add<FuseContiguousStridedGathers>(ctx, /*benefit=*/1,
+                                               options.maxRowGatherStride,
+                                               options.maxRowGatherTableBytes);
+  }
 }
 
 } // namespace enzyme
@@ -4721,7 +5285,11 @@ struct AutoBatchingPass
         while_remove_loop_carried_dependencies_from_load_operations,
         parallel_while_to_batched_scatter_passes,
         parallel_while_max_nested_batch_size,
-        parallel_while_min_chunk_size};
+        parallel_while_min_chunk_size,
+        gather_fusion_passes,
+        max_small_array_gather_cols,
+        max_row_gather_stride,
+        max_row_gather_table_bytes};
     mlir::enzyme::populateAutoBatchingPassPatterns(patterns, context, options);
 
     GreedyRewriteConfig config;

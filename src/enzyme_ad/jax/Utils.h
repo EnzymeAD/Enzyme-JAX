@@ -680,9 +680,10 @@ inline std::pair<APInt, APInt> getProvableIntegerRange(Value v, int depth = 0) {
   if (auto cvt = dyn_cast<stablehlo::ConvertOp>(def)) {
     auto inEty = dyn_cast<IntegerType>(
         cast<RankedTensorType>(cvt.getOperand().getType()).getElementType());
-    // Only a widening integer conversion preserves the operand's range.
-    if (inEty && inEty.getWidth() <= width)
-      return getProvableIntegerRange(cvt.getOperand(), depth + 1);
+    // A conversion preserves the operand's range only when every value in that
+    // range is representable in the destination type.
+    if (inEty)
+      return fit(getProvableIntegerRange(cvt.getOperand(), depth + 1));
     return typeRange();
   }
   if (auto clamp = dyn_cast<stablehlo::ClampOp>(def)) {
@@ -726,7 +727,8 @@ inline std::pair<APInt, APInt> getProvableIntegerRange(Value v, int depth = 0) {
     for (int i = 0; i < 2; ++i) {
       SplatElementsAttr cs;
       if (matchPattern(def->getOperand(i), m_Constant(&cs))) {
-        APInt c = cs.getSplatValue<APInt>().sext(128);
+        APInt raw = cs.getSplatValue<APInt>();
+        APInt c = isUns ? raw.zext(128) : raw.sext(128);
         auto a = getProvableIntegerRange(def->getOperand(1 - i), depth + 1);
         if (c.isNonNegative())
           return fit({a.first * c, a.second * c});
