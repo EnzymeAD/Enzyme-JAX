@@ -39,7 +39,9 @@
 
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
 #include "stablehlo/dialect/StablehloOps.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallSet.h"
+#include "llvm/Support/MathExtras.h"
 #include <cassert>
 #include <isl/ctx.h>
 #include <isl/ilp.h>
@@ -112,7 +114,7 @@ struct InductionVariableRange {
   int64_t ub;
   int64_t step;
 
-  int64_t getNumIters() {
+  int64_t getNumIters() const {
     if (ub <= lb) {
       if (step < 0)
         return (lb - ub + (-step) - 1) / (-step);
@@ -1457,6 +1459,715 @@ static Value buildGatherScatterIndices(
   }
 
   return indices;
+}
+
+namespace {
+
+/// One parallel induction variable paired with a non-constant clamped-affine
+/// function over that variable's iteration range.
+struct SeparableAxisTerm {
+  /// Parallel loop induction variable for this term.
+  Value inductionVar;
+  /// Non-constant clamped-affine axis evaluated over `inductionVar`.
+  enzyme::ClampedAffineAxis axis;
+};
+
+/// Sum of a constant offset and pairwise-independent clamped-affine terms over
+/// distinct parallel induction variables.
+struct SeparableIndexExpr {
+  /// Constant term summed with all axis terms.
+  int64_t constant = 0;
+  /// Non-constant per-induction-variable terms (each IV appears at most once).
+  SmallVector<SeparableAxisTerm> terms;
+  /// True if any clamping operation contributed to this expression.
+  bool sawClamp = false;
+
+  /// Creates a purely constant separable expression.
+  static SeparableIndexExpr fromConst(int64_t value) {
+    SeparableIndexExpr expr;
+    expr.constant = value;
+    return expr;
+  }
+
+  /// Returns the inclusive `[min, max]` range over all loop iterations, or
+  /// `std::nullopt` if any term is invalid or the summed range overflows
+  /// `int64_t`.
+  std::optional<std::pair<int64_t, int64_t>> getRange() const;
+};
+
+/// Euclidean quotient and remainder of a `SeparableIndexExpr`.
+struct SeparableDivRem {
+  /// Quotient expression satisfying `expr == quotient * divisor + remainder`.
+  SeparableIndexExpr quotient;
+  /// Remainder expression bounded in `[0, divisor)`.
+  SeparableIndexExpr remainder;
+};
+
+} // namespace
+
+/// Bit width used for overflow-free intermediate integer arithmetic.
+static constexpr unsigned kWideIntBits = 128;
+
+/// Sign-extends `value` to a 128-bit `APInt` for overflow-free arithmetic.
+static APInt toWideAPInt(int64_t value) {
+  return APInt(kWideIntBits, static_cast<uint64_t>(value), /*isSigned=*/true);
+}
+
+std::optional<std::pair<int64_t, int64_t>>
+SeparableIndexExpr::getRange() const {
+  APInt rangeMin = toWideAPInt(constant);
+  APInt rangeMax = toWideAPInt(constant);
+  for (const SeparableAxisTerm &term : terms) {
+    auto termRange = term.axis.getRange();
+    if (!termRange)
+      return std::nullopt;
+    rangeMin += toWideAPInt(termRange->first);
+    rangeMax += toWideAPInt(termRange->second);
+  }
+  std::optional<int64_t> minVal = rangeMin.trySExtValue();
+  std::optional<int64_t> maxVal = rangeMax.trySExtValue();
+  if (!minVal || !maxVal)
+    return std::nullopt;
+  return std::make_pair(*minVal, *maxVal);
+}
+
+/// Returns true if `[lowerBound, upperBound]` fits without wrapping in an
+/// `IndexType` or signed `IntegerType` of width in `[2, 64]`, optionally
+/// requiring `lowerBound >= 0`.
+static bool fitsIndexIntType(Type type, int64_t lowerBound, int64_t upperBound,
+                             bool requireNonNegative) {
+  unsigned width = 0;
+  if (isa<IndexType>(type))
+    width = 64;
+  else if (auto intType = dyn_cast<IntegerType>(type))
+    width = intType.getWidth();
+  else
+    return false;
+  if (width <= 1 || width > 64)
+    return false;
+  if (requireNonNegative && lowerBound < 0)
+    return false;
+  return llvm::isIntN(width, lowerBound) && llvm::isIntN(width, upperBound);
+}
+
+/// Adds two separable index expressions, merging unclamped terms on shared IVs.
+/// Returns `std::nullopt` on overflow or if two clamped terms share an IV.
+static std::optional<SeparableIndexExpr>
+addSeparable(const SeparableIndexExpr &lhs, const SeparableIndexExpr &rhs) {
+  std::optional<int64_t> sumConst =
+      (toWideAPInt(lhs.constant) + toWideAPInt(rhs.constant)).trySExtValue();
+  if (!sumConst)
+    return std::nullopt;
+
+  SeparableIndexExpr sum;
+  sum.constant = *sumConst;
+  sum.terms = lhs.terms;
+  sum.sawClamp = lhs.sawClamp || rhs.sawClamp;
+
+  for (const SeparableAxisTerm &rhsTerm : rhs.terms) {
+    bool merged = false;
+    for (size_t termIdx = 0; termIdx < sum.terms.size(); ++termIdx) {
+      if (sum.terms[termIdx].inductionVar != rhsTerm.inductionVar)
+        continue;
+      enzyme::ClampedAffineAxis &lhsAxis = sum.terms[termIdx].axis;
+      if (lhsAxis.isClamped() || rhsTerm.axis.isClamped())
+        return std::nullopt;
+      std::optional<int64_t> sumStride =
+          (toWideAPInt(lhsAxis.stride) + toWideAPInt(rhsTerm.axis.stride))
+              .trySExtValue();
+      std::optional<int64_t> sumOffset =
+          (toWideAPInt(lhsAxis.offset) + toWideAPInt(rhsTerm.axis.offset))
+              .trySExtValue();
+      if (!sumStride || !sumOffset)
+        return std::nullopt;
+      lhsAxis.stride = *sumStride;
+      lhsAxis.offset = *sumOffset;
+      if (failed(lhsAxis.normalize()))
+        return std::nullopt;
+      if (lhsAxis.isConstant()) {
+        std::optional<int64_t> mergedConst =
+            (toWideAPInt(sum.constant) + toWideAPInt(lhsAxis.offset))
+                .trySExtValue();
+        if (!mergedConst)
+          return std::nullopt;
+        sum.constant = *mergedConst;
+        sum.terms.erase(sum.terms.begin() + termIdx);
+      }
+      merged = true;
+      break;
+    }
+    if (!merged)
+      sum.terms.push_back(rhsTerm);
+  }
+  return sum;
+}
+
+/// Scales `expr` by `factor`, returning `std::nullopt` on signed 64-bit
+/// overflow or invalid axis normalization.
+static std::optional<SeparableIndexExpr>
+mulSeparable(const SeparableIndexExpr &expr, int64_t factor) {
+  if (factor == 0) {
+    SeparableIndexExpr zeroExpr = SeparableIndexExpr::fromConst(0);
+    zeroExpr.sawClamp = expr.sawClamp;
+    return zeroExpr;
+  }
+  std::optional<int64_t> scaledConst =
+      (toWideAPInt(expr.constant) * toWideAPInt(factor)).trySExtValue();
+  if (!scaledConst)
+    return std::nullopt;
+
+  SeparableIndexExpr product;
+  product.constant = *scaledConst;
+  product.sawClamp = expr.sawClamp;
+  for (const SeparableAxisTerm &term : expr.terms) {
+    enzyme::ClampedAffineAxis scaledAxis = term.axis;
+    if (failed(scaledAxis.mulConst(factor)))
+      return std::nullopt;
+    if (scaledAxis.isConstant()) {
+      std::optional<int64_t> updatedConst =
+          (toWideAPInt(product.constant) + toWideAPInt(scaledAxis.offset))
+              .trySExtValue();
+      if (!updatedConst)
+        return std::nullopt;
+      product.constant = *updatedConst;
+    } else {
+      product.terms.push_back({term.inductionVar, scaledAxis});
+    }
+  }
+  return product;
+}
+
+/// Applies an inclusive lower (`isLower`) or upper clamp at `bound` to a
+/// constant or single-IV expression, returning `std::nullopt` for multi-IV
+/// expressions or on overflow.
+static std::optional<SeparableIndexExpr>
+clampSeparable(const SeparableIndexExpr &expr, int64_t bound, bool isLower) {
+  if (expr.terms.size() > 1)
+    return std::nullopt;
+  if (expr.terms.empty()) {
+    SeparableIndexExpr folded =
+        SeparableIndexExpr::fromConst(isLower ? std::max(expr.constant, bound)
+                                              : std::min(expr.constant, bound));
+    folded.sawClamp = true;
+    return folded;
+  }
+  Value inductionVar = expr.terms[0].inductionVar;
+  enzyme::ClampedAffineAxis axis = expr.terms[0].axis;
+  if (failed(axis.addConst(expr.constant)))
+    return std::nullopt;
+  LogicalResult clampStatus =
+      isLower ? axis.applyLowerClamp(bound) : axis.applyUpperClamp(bound);
+  if (failed(clampStatus))
+    return std::nullopt;
+  SeparableIndexExpr clamped;
+  clamped.sawClamp = true;
+  if (axis.isConstant())
+    clamped.constant = axis.offset;
+  else
+    clamped.terms.push_back({inductionVar, axis});
+  return clamped;
+}
+
+/// Splits a non-negative `expr` into Euclidean quotient and remainder modulo
+/// `divisor > 0` by factoring terms divisible by `divisor`. Returns
+/// `std::nullopt` unless `quotient >= 0` and `remainder` lies in `[0,
+/// divisor)`.
+static std::optional<SeparableDivRem>
+divRemSeparable(const SeparableIndexExpr &expr, int64_t divisor) {
+  if (divisor <= 0)
+    return std::nullopt;
+  auto exprRange = expr.getRange();
+  if (!exprRange || exprRange->first < 0)
+    return std::nullopt;
+
+  APInt wideConst = toWideAPInt(expr.constant);
+  APInt wideDivisor = toWideAPInt(divisor);
+  APInt constQuotAP = llvm::APIntOps::RoundingSDiv(wideConst, wideDivisor,
+                                                   APInt::Rounding::DOWN);
+  APInt constRemAP = wideConst - constQuotAP * wideDivisor;
+  std::optional<int64_t> constQuot = constQuotAP.trySExtValue();
+  std::optional<int64_t> constRem = constRemAP.trySExtValue();
+  if (!constQuot || !constRem)
+    return std::nullopt;
+
+  SeparableIndexExpr quot;
+  quot.constant = *constQuot;
+  quot.sawClamp = expr.sawClamp;
+  SeparableIndexExpr rem;
+  rem.constant = *constRem;
+  rem.sawClamp = expr.sawClamp;
+
+  for (const SeparableAxisTerm &term : expr.terms) {
+    if (auto quotAxis = term.axis.divExact(divisor)) {
+      if (quotAxis->isConstant()) {
+        std::optional<int64_t> updatedConst =
+            (toWideAPInt(quot.constant) + toWideAPInt(quotAxis->offset))
+                .trySExtValue();
+        if (!updatedConst)
+          return std::nullopt;
+        quot.constant = *updatedConst;
+      } else {
+        quot.terms.push_back({term.inductionVar, *quotAxis});
+      }
+    } else {
+      rem.terms.push_back(term);
+    }
+  }
+
+  auto quotRange = quot.getRange();
+  auto remRange = rem.getRange();
+  if (!quotRange || !remRange)
+    return std::nullopt;
+  if (quotRange->first < 0 || remRange->first < 0 ||
+      remRange->second >= divisor)
+    return std::nullopt;
+  return SeparableDivRem{std::move(quot), std::move(rem)};
+}
+
+/// Maps an `arith::CmpIPredicate` to a `stablehlo::ComparisonDirection` and
+/// sets `isUnsigned` for unsigned comparison predicates.
+static stablehlo::ComparisonDirection
+toComparisonDirection(arith::CmpIPredicate predicate, bool &isUnsigned) {
+  isUnsigned = false;
+  switch (predicate) {
+  case arith::CmpIPredicate::eq:
+    return stablehlo::ComparisonDirection::EQ;
+  case arith::CmpIPredicate::ne:
+    return stablehlo::ComparisonDirection::NE;
+  case arith::CmpIPredicate::slt:
+    return stablehlo::ComparisonDirection::LT;
+  case arith::CmpIPredicate::sle:
+    return stablehlo::ComparisonDirection::LE;
+  case arith::CmpIPredicate::sgt:
+    return stablehlo::ComparisonDirection::GT;
+  case arith::CmpIPredicate::sge:
+    return stablehlo::ComparisonDirection::GE;
+  case arith::CmpIPredicate::ult:
+    isUnsigned = true;
+    return stablehlo::ComparisonDirection::LT;
+  case arith::CmpIPredicate::ule:
+    isUnsigned = true;
+    return stablehlo::ComparisonDirection::LE;
+  case arith::CmpIPredicate::ugt:
+    isUnsigned = true;
+    return stablehlo::ComparisonDirection::GT;
+  case arith::CmpIPredicate::uge:
+    isUnsigned = true;
+    return stablehlo::ComparisonDirection::GE;
+  }
+  llvm_unreachable("unhandled CmpIPredicate");
+}
+
+/// Evaluates `affineExpr` over `mapOperands` into a `SeparableIndexExpr`,
+/// delegating leaf operand analysis to `analyzeOperand`. Returns `std::nullopt`
+/// for unsupported affine operations or overflow.
+static std::optional<SeparableIndexExpr>
+evalAffineExpr(AffineExpr affineExpr, ValueRange mapOperands, unsigned numDims,
+               llvm::function_ref<std::optional<SeparableIndexExpr>(Value)>
+                   analyzeOperand) {
+  if (auto constExpr = dyn_cast<AffineConstantExpr>(affineExpr))
+    return SeparableIndexExpr::fromConst(constExpr.getValue());
+  if (auto dimExpr = dyn_cast<AffineDimExpr>(affineExpr))
+    return analyzeOperand(mapOperands[dimExpr.getPosition()]);
+  if (auto symExpr = dyn_cast<AffineSymbolExpr>(affineExpr))
+    return analyzeOperand(mapOperands[numDims + symExpr.getPosition()]);
+  auto binExpr = dyn_cast<AffineBinaryOpExpr>(affineExpr);
+  if (!binExpr)
+    return std::nullopt;
+  auto lhs =
+      evalAffineExpr(binExpr.getLHS(), mapOperands, numDims, analyzeOperand);
+  auto rhs =
+      evalAffineExpr(binExpr.getRHS(), mapOperands, numDims, analyzeOperand);
+  if (!lhs || !rhs)
+    return std::nullopt;
+  switch (binExpr.getKind()) {
+  case AffineExprKind::Add:
+    return addSeparable(*lhs, *rhs);
+  case AffineExprKind::Mul:
+    if (lhs->terms.empty())
+      return mulSeparable(*rhs, lhs->constant);
+    if (rhs->terms.empty())
+      return mulSeparable(*lhs, rhs->constant);
+    return std::nullopt;
+  case AffineExprKind::FloorDiv:
+  case AffineExprKind::Mod: {
+    if (!rhs->terms.empty() || rhs->constant <= 0)
+      return std::nullopt;
+    auto divRem = divRemSeparable(*lhs, rhs->constant);
+    if (!divRem)
+      return std::nullopt;
+    return binExpr.getKind() == AffineExprKind::FloorDiv ? divRem->quotient
+                                                         : divRem->remainder;
+  }
+  default:
+    return std::nullopt;
+  }
+}
+
+/// Analyzes `value` as a `SeparableIndexExpr` over the parallel IVs in `pc`,
+/// memoizing results in `memo` up to a fixed recursion depth. Returns
+/// `std::nullopt` if `value` cannot be proven wrap-free and separable.
+static std::optional<SeparableIndexExpr>
+analyzeSeparableIndex(Value value, const ParallelContext &pc,
+                      DenseMap<Value, std::optional<SeparableIndexExpr>> &memo,
+                      unsigned depth = 0) {
+  if (depth > 32)
+    return std::nullopt;
+  if (auto it = memo.find(value); it != memo.end())
+    return it->second;
+
+  auto cache = [&](std::optional<SeparableIndexExpr> result) {
+    memo[value] = result;
+    return result;
+  };
+
+  for (size_t ivIdx = 0; ivIdx < pc.ivs.size(); ++ivIdx) {
+    if (pc.ivs[ivIdx] != value)
+      continue;
+    InductionVariableRange ivRange = pc.ranges[ivIdx];
+    int64_t numIters = ivRange.getNumIters();
+    if (ivRange.step <= 0 || numIters < 1)
+      return cache(std::nullopt);
+    enzyme::ClampedAffineAxis axis{numIters, ivRange.step, ivRange.lb,
+                                   std::nullopt, std::nullopt};
+    if (failed(axis.normalize()))
+      return cache(std::nullopt);
+    SeparableIndexExpr expr;
+    if (axis.isConstant())
+      expr.constant = axis.offset;
+    else
+      expr.terms.push_back({value, axis});
+    return cache(expr);
+  }
+
+  APInt constVal;
+  if (matchPattern(value, m_ConstantInt(&constVal))) {
+    if (constVal.getBitWidth() > 64)
+      return cache(std::nullopt);
+    return cache(SeparableIndexExpr::fromConst(constVal.getSExtValue()));
+  }
+
+  Operation *defOp = value.getDefiningOp();
+  if (!defOp)
+    return cache(std::nullopt);
+
+  auto checkResult =
+      [&](std::optional<SeparableIndexExpr> expr,
+          bool requireNonNegative) -> std::optional<SeparableIndexExpr> {
+    if (!expr)
+      return cache(std::nullopt);
+    auto range = expr->getRange();
+    if (!range || !fitsIndexIntType(value.getType(), range->first,
+                                    range->second, requireNonNegative))
+      return cache(std::nullopt);
+    return cache(expr);
+  };
+
+  if (isa<arith::IndexCastOp, arith::ExtSIOp, arith::TruncIOp>(defOp)) {
+    return checkResult(
+        analyzeSeparableIndex(defOp->getOperand(0), pc, memo, depth + 1),
+        /*requireNonNegative=*/false);
+  }
+
+  if (isa<arith::IndexCastUIOp, arith::ExtUIOp>(defOp)) {
+    Value input = defOp->getOperand(0);
+    auto inner = analyzeSeparableIndex(input, pc, memo, depth + 1);
+    if (!inner)
+      return cache(std::nullopt);
+    auto range = inner->getRange();
+    if (!range || !fitsIndexIntType(input.getType(), range->first,
+                                    range->second, /*requireNonNegative=*/true))
+      return cache(std::nullopt);
+    return checkResult(inner, /*requireNonNegative=*/true);
+  }
+
+  if (auto addOp = dyn_cast<arith::AddIOp>(defOp)) {
+    auto lhs = analyzeSeparableIndex(addOp.getLhs(), pc, memo, depth + 1);
+    auto rhs = analyzeSeparableIndex(addOp.getRhs(), pc, memo, depth + 1);
+    if (!lhs || !rhs)
+      return cache(std::nullopt);
+    return checkResult(addSeparable(*lhs, *rhs), /*requireNonNegative=*/false);
+  }
+
+  if (auto subOp = dyn_cast<arith::SubIOp>(defOp)) {
+    auto lhs = analyzeSeparableIndex(subOp.getLhs(), pc, memo, depth + 1);
+    auto rhs = analyzeSeparableIndex(subOp.getRhs(), pc, memo, depth + 1);
+    if (!lhs || !rhs)
+      return cache(std::nullopt);
+    auto negRhs = mulSeparable(*rhs, -1);
+    if (!negRhs)
+      return cache(std::nullopt);
+    return checkResult(addSeparable(*lhs, *negRhs),
+                       /*requireNonNegative=*/false);
+  }
+
+  if (auto mulOp = dyn_cast<arith::MulIOp>(defOp)) {
+    auto lhs = analyzeSeparableIndex(mulOp.getLhs(), pc, memo, depth + 1);
+    auto rhs = analyzeSeparableIndex(mulOp.getRhs(), pc, memo, depth + 1);
+    if (!lhs || !rhs)
+      return cache(std::nullopt);
+    if (lhs->terms.empty()) {
+      auto scaled = mulSeparable(*rhs, lhs->constant);
+      if (scaled)
+        scaled->sawClamp |= lhs->sawClamp;
+      return checkResult(scaled, /*requireNonNegative=*/false);
+    }
+    if (rhs->terms.empty()) {
+      auto scaled = mulSeparable(*lhs, rhs->constant);
+      if (scaled)
+        scaled->sawClamp |= rhs->sawClamp;
+      return checkResult(scaled, /*requireNonNegative=*/false);
+    }
+    return cache(std::nullopt);
+  }
+
+  if (auto shlOp = dyn_cast<arith::ShLIOp>(defOp)) {
+    auto lhs = analyzeSeparableIndex(shlOp.getLhs(), pc, memo, depth + 1);
+    auto rhs = analyzeSeparableIndex(shlOp.getRhs(), pc, memo, depth + 1);
+    if (!lhs || !rhs || !rhs->terms.empty() || rhs->constant < 0 ||
+        rhs->constant >= 63)
+      return cache(std::nullopt);
+    auto scaled = mulSeparable(*lhs, int64_t{1} << rhs->constant);
+    if (scaled)
+      scaled->sawClamp |= rhs->sawClamp;
+    return checkResult(scaled, /*requireNonNegative=*/false);
+  }
+
+  if (auto applyOp = dyn_cast<affine::AffineApplyOp>(defOp)) {
+    AffineMap map = applyOp.getAffineMap();
+    if (map.getNumResults() != 1)
+      return cache(std::nullopt);
+    auto analyzeOperand = [&](Value operand) {
+      return analyzeSeparableIndex(operand, pc, memo, depth + 1);
+    };
+    return checkResult(evalAffineExpr(map.getResult(0),
+                                      applyOp.getMapOperands(),
+                                      map.getNumDims(), analyzeOperand),
+                       /*requireNonNegative=*/false);
+  }
+
+  if (isa<arith::MaxSIOp, arith::MinSIOp, arith::MaxUIOp, arith::MinUIOp>(
+          defOp)) {
+    bool isLower = isa<arith::MaxSIOp, arith::MaxUIOp>(defOp);
+    bool isUnsigned = isa<arith::MaxUIOp, arith::MinUIOp>(defOp);
+    auto lhs = analyzeSeparableIndex(defOp->getOperand(0), pc, memo, depth + 1);
+    auto rhs = analyzeSeparableIndex(defOp->getOperand(1), pc, memo, depth + 1);
+    if (!lhs || !rhs)
+      return cache(std::nullopt);
+    if (isUnsigned) {
+      auto lhsRange = lhs->getRange();
+      auto rhsRange = rhs->getRange();
+      if (!lhsRange || !rhsRange ||
+          !fitsIndexIntType(value.getType(), lhsRange->first, lhsRange->second,
+                            /*requireNonNegative=*/true) ||
+          !fitsIndexIntType(value.getType(), rhsRange->first, rhsRange->second,
+                            /*requireNonNegative=*/true))
+        return cache(std::nullopt);
+    }
+    if (lhs->terms.empty())
+      return checkResult(clampSeparable(*rhs, lhs->constant, isLower),
+                         isUnsigned);
+    if (rhs->terms.empty())
+      return checkResult(clampSeparable(*lhs, rhs->constant, isLower),
+                         isUnsigned);
+    return cache(std::nullopt);
+  }
+
+  if (auto selOp = dyn_cast<arith::SelectOp>(defOp)) {
+    auto cmpOp = selOp.getCondition().getDefiningOp<arith::CmpIOp>();
+    if (!cmpOp)
+      return cache(std::nullopt);
+    bool isUnsigned = false;
+    stablehlo::ComparisonDirection cmpDir =
+        toComparisonDirection(cmpOp.getPredicate(), isUnsigned);
+
+    auto lhsExpr = analyzeSeparableIndex(cmpOp.getLhs(), pc, memo, depth + 1);
+    auto rhsExpr = analyzeSeparableIndex(cmpOp.getRhs(), pc, memo, depth + 1);
+    auto trueExpr =
+        analyzeSeparableIndex(selOp.getTrueValue(), pc, memo, depth + 1);
+    auto falseExpr =
+        analyzeSeparableIndex(selOp.getFalseValue(), pc, memo, depth + 1);
+    if (!lhsExpr || !rhsExpr || !trueExpr || !falseExpr)
+      return cache(std::nullopt);
+
+    if (isUnsigned) {
+      auto lhsRange = lhsExpr->getRange();
+      auto rhsRange = rhsExpr->getRange();
+      if (!lhsRange || !rhsRange ||
+          !fitsIndexIntType(cmpOp.getLhs().getType(), lhsRange->first,
+                            lhsRange->second, /*requireNonNegative=*/true) ||
+          !fitsIndexIntType(cmpOp.getRhs().getType(), rhsRange->first,
+                            rhsRange->second, /*requireNonNegative=*/true))
+        return cache(std::nullopt);
+    }
+
+    Value commonIV = nullptr;
+    int64_t numIters = 1;
+    for (const SeparableIndexExpr *operandExpr :
+         {&*lhsExpr, &*rhsExpr, &*trueExpr, &*falseExpr}) {
+      if (operandExpr->terms.size() > 1)
+        return cache(std::nullopt);
+      if (operandExpr->terms.size() == 1) {
+        if (!commonIV) {
+          commonIV = operandExpr->terms[0].inductionVar;
+          numIters = operandExpr->terms[0].axis.numIters;
+        } else if (commonIV != operandExpr->terms[0].inductionVar) {
+          return cache(std::nullopt);
+        }
+      }
+    }
+
+    auto toAxis = [&](const SeparableIndexExpr &operandExpr)
+        -> std::optional<enzyme::ClampedAffineAxis> {
+      if (operandExpr.terms.empty())
+        return enzyme::ClampedAffineAxis::constant(operandExpr.constant,
+                                                   numIters);
+      enzyme::ClampedAffineAxis axis = operandExpr.terms[0].axis;
+      if (failed(axis.addConst(operandExpr.constant)))
+        return std::nullopt;
+      return axis;
+    };
+    auto lhsAxis = toAxis(*lhsExpr);
+    auto rhsAxis = toAxis(*rhsExpr);
+    auto trueAxis = toAxis(*trueExpr);
+    auto falseAxis = toAxis(*falseExpr);
+    if (!lhsAxis || !rhsAxis || !trueAxis || !falseAxis)
+      return cache(std::nullopt);
+
+    auto matched = enzyme::matchClampedAffineSelect(
+        numIters, *lhsAxis, *rhsAxis, cmpDir, *trueAxis, *falseAxis);
+    if (!matched)
+      return cache(std::nullopt);
+
+    SeparableIndexExpr result;
+    result.sawClamp = true;
+    if (matched->isConstant()) {
+      result.constant = matched->offset;
+    } else {
+      assert(commonIV && "non-constant matched select requires an IV");
+      result.terms.push_back({commonIV, *matched});
+    }
+    return checkResult(result, /*requireNonNegative=*/false);
+  }
+
+  if (isa<arith::DivUIOp, arith::RemUIOp, arith::DivSIOp, arith::RemSIOp>(
+          defOp)) {
+    bool isDiv = isa<arith::DivUIOp, arith::DivSIOp>(defOp);
+    bool isUnsigned = isa<arith::DivUIOp, arith::RemUIOp>(defOp);
+    auto lhs = analyzeSeparableIndex(defOp->getOperand(0), pc, memo, depth + 1);
+    auto rhs = analyzeSeparableIndex(defOp->getOperand(1), pc, memo, depth + 1);
+    if (!lhs || !rhs || !rhs->terms.empty() || rhs->constant <= 0)
+      return cache(std::nullopt);
+    auto lhsRange = lhs->getRange();
+    if (!lhsRange ||
+        !fitsIndexIntType(value.getType(), lhsRange->first, lhsRange->second,
+                          /*requireNonNegative=*/true))
+      return cache(std::nullopt);
+    auto divRem = divRemSeparable(*lhs, rhs->constant);
+    if (!divRem)
+      return cache(std::nullopt);
+    return checkResult(isDiv ? divRem->quotient : divRem->remainder,
+                       isUnsigned);
+  }
+
+  return cache(std::nullopt);
+}
+
+/// Raises a `memref.load` with at least one clamped-affine index expression to
+/// `emitClampedAxesView` + reshape, avoiding `stablehlo.gather` fallback.
+static Value
+tryEmitClampedAffineLoad(Location loc, Value mappedMemref,
+                         memref::LoadOp loadOp, OpBuilder &builder,
+                         llvm::DenseMap<Value, affine::AffineValueMap> &maps,
+                         const ParallelContext &pc) {
+  auto memTy = dyn_cast<RankedTensorType>(mappedMemref.getType());
+  if (!memTy || !memTy.hasStaticShape())
+    return nullptr;
+
+  SmallVector<Value> axisIVs;
+  SmallVector<enzyme::ClampedAffineAxis> axes;
+  SmallPtrSet<Value, 4> usedIVs;
+
+  // Prepend lane dimensions if `memref` is a lane-private scratch allocation.
+  if (auto it = maps.find(loadOp.getMemref()); it != maps.end()) {
+    for (Value laneIV : it->second.getOperands()) {
+      int64_t ivPos = -1;
+      for (size_t ivIdx = 0; ivIdx < pc.ivs.size(); ++ivIdx) {
+        if (pc.ivs[ivIdx] == laneIV) {
+          ivPos = static_cast<int64_t>(ivIdx);
+          break;
+        }
+      }
+      if (ivPos < 0)
+        return nullptr;
+      int64_t numIters = pc.ranges[ivPos].getNumIters();
+      if (numIters < 1 || !usedIVs.insert(laneIV).second)
+        return nullptr;
+      axisIVs.push_back(laneIV);
+      axes.push_back(enzyme::ClampedAffineAxis{numIters, 1, 0, std::nullopt,
+                                               std::nullopt});
+    }
+  }
+
+  DenseMap<Value, std::optional<SeparableIndexExpr>> memo;
+  bool anySawClamp = false;
+  for (Value idx : loadOp.getIndices()) {
+    auto expr = analyzeSeparableIndex(idx, pc, memo);
+    if (!expr || expr->terms.size() > 1)
+      return nullptr;
+    anySawClamp |= expr->sawClamp;
+    if (expr->terms.empty()) {
+      axisIVs.push_back(nullptr);
+      axes.push_back(enzyme::ClampedAffineAxis::constant(expr->constant));
+    } else {
+      Value inductionVar = expr->terms[0].inductionVar;
+      enzyme::ClampedAffineAxis axis = expr->terms[0].axis;
+      if (failed(axis.addConst(expr->constant)))
+        return nullptr;
+      if (axis.isConstant()) {
+        axisIVs.push_back(nullptr);
+        axes.push_back(axis);
+      } else {
+        if (!usedIVs.insert(inductionVar).second)
+          return nullptr;
+        axisIVs.push_back(inductionVar);
+        axes.push_back(axis);
+      }
+    }
+  }
+
+  // Only handle clamped loads so unclamped raising stays unchanged.
+  if (!anySawClamp || static_cast<int64_t>(axes.size()) != memTy.getRank())
+    return nullptr;
+
+  Value view = enzyme::emitClampedAxesView(builder, loc, mappedMemref, axes);
+  if (!view)
+    return nullptr;
+
+  SmallVector<int64_t> dynShape;
+  SmallVector<Value> dynIVs;
+  ArrayRef<int64_t> viewShape =
+      cast<RankedTensorType>(view.getType()).getShape();
+  for (size_t dim = 0; dim < axes.size(); ++dim) {
+    if (axisIVs[dim] && !axes[dim].isConstant()) {
+      dynShape.push_back(viewShape[dim]);
+      dynIVs.push_back(axisIVs[dim]);
+    }
+  }
+
+  Value result = stablehlo::ReshapeOpCreate(builder, loc, view, dynShape);
+  affine::AffineValueMap outputMap(
+      AffineMap::getMultiDimIdentityMap(dynIVs.size(), loc.getContext()),
+      dynIVs);
+  auto recorded = maps.find(result);
+  if (recorded != maps.end() &&
+      (recorded->second.getAffineMap() != outputMap.getAffineMap() ||
+       recorded->second.getOperands() != outputMap.getOperands())) {
+    result =
+        stablehlo::ReshapeOp::create(builder, loc, result.getType(), result);
+  }
+  maps[result] = outputMap;
+  return result;
 }
 
 static Value emitLoadAsGather(
@@ -4839,6 +5550,16 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
 
   if (auto loadOp = dyn_cast<memref::LoadOp>(op)) {
     auto memref = loadOp.getMemref();
+    if (!mapping.lookupOrNull(memref))
+      return failure();
+
+    Location loc =
+        rewriteLocation(op->getLoc(), pc.options.strip_llvm_debuginfo);
+    if (Value res = tryEmitClampedAffineLoad(loc, mapping.lookup(memref),
+                                             loadOp, builder, maps, pc)) {
+      mapping.map(loadOp.getResult(), res);
+      return success();
+    }
 
     auto lIndicesOr = laneIndices(memref, mapping, maps);
     if (!lIndicesOr)
@@ -4850,12 +5571,9 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
         return failure();
       lIndices.push_back(mapped);
     }
-    if (!mapping.lookupOrNull(memref))
-      return failure();
 
-    Value res = emitLoadAsGather(
-        rewriteLocation(op->getLoc(), pc.options.strip_llvm_debuginfo),
-        mapping.lookup(memref), lIndices, builder, maps, pc);
+    Value res = emitLoadAsGather(loc, mapping.lookup(memref), lIndices, builder,
+                                 maps, pc);
     if (!res) {
       return failure();
     }

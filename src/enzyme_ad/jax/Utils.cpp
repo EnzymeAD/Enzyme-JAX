@@ -31,6 +31,7 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/IntegerSet.h"
 
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
@@ -44,8 +45,10 @@
 #include <cassert>
 #include <cmath>
 #include <iterator>
+#include <limits>
 #include <mlir/IR/BuiltinAttributes.h>
 #include <mlir/IR/Value.h>
+#include <numeric>
 #include <optional>
 #include <set>
 
@@ -4860,4 +4863,835 @@ mlir::enzyme::homogeneousLeaves(Type type, const DataLayout &dataLayout,
           (int64_t)paths.size() * dataLayout.getTypeSize(leaf))
     return std::nullopt;
   return leaf;
+}
+
+/// Bit width used for overflow-free intermediate integer arithmetic.
+static constexpr unsigned kWideIntBits = 128;
+
+/// Sign-extends `value` to a 128-bit `APInt` for overflow-free arithmetic.
+static APInt toWideAPInt(int64_t value) {
+  return APInt(kWideIntBits, static_cast<uint64_t>(value), /*isSigned=*/true);
+}
+
+/// Clamps `value` to `[lowerBound, upperBound]` and narrows it to `int64_t`.
+static int64_t clampAPIntToRange(const APInt &value, int64_t lowerBound,
+                                 int64_t upperBound) {
+  if (value.sle(toWideAPInt(lowerBound)))
+    return lowerBound;
+  if (value.sge(toWideAPInt(upperBound)))
+    return upperBound;
+  return value.getSExtValue();
+}
+
+/// Evaluates `lhs <direction> rhs` using signed 64-bit integer ordering.
+static bool evalSignedComparison(int64_t lhs, int64_t rhs,
+                                 stablehlo::ComparisonDirection direction) {
+  switch (direction) {
+  case stablehlo::ComparisonDirection::EQ:
+    return lhs == rhs;
+  case stablehlo::ComparisonDirection::NE:
+    return lhs != rhs;
+  case stablehlo::ComparisonDirection::LT:
+    return lhs < rhs;
+  case stablehlo::ComparisonDirection::LE:
+    return lhs <= rhs;
+  case stablehlo::ComparisonDirection::GT:
+    return lhs > rhs;
+  case stablehlo::ComparisonDirection::GE:
+    return lhs >= rhs;
+  }
+  llvm_unreachable("unhandled ComparisonDirection");
+}
+
+LogicalResult mlir::enzyme::ClampedAffineAxis::normalize() {
+  if (numIters < 1)
+    return failure();
+  if (minBound && maxBound && *minBound > *maxBound)
+    return failure();
+  if (stride == 0 || numIters == 1) {
+    int64_t clampedValue = offset;
+    if (minBound && clampedValue < *minBound)
+      clampedValue = *minBound;
+    if (maxBound && clampedValue > *maxBound)
+      clampedValue = *maxBound;
+    stride = 0;
+    offset = clampedValue;
+    minBound = std::nullopt;
+    maxBound = std::nullopt;
+    return success();
+  }
+  APInt wideEnd =
+      toWideAPInt(offset) + toWideAPInt(stride) * toWideAPInt(numIters - 1);
+  std::optional<int64_t> endVal = wideEnd.trySExtValue();
+  if (!endVal)
+    return failure();
+  int64_t rawMin = std::min(offset, *endVal);
+  int64_t rawMax = std::max(offset, *endVal);
+
+  if (minBound && *minBound <= rawMin)
+    minBound = std::nullopt;
+  if (maxBound && *maxBound >= rawMax)
+    maxBound = std::nullopt;
+
+  if (minBound && *minBound >= rawMax) {
+    int64_t clampedValue = *minBound;
+    if (maxBound && clampedValue > *maxBound)
+      clampedValue = *maxBound;
+    stride = 0;
+    offset = clampedValue;
+    minBound = std::nullopt;
+    maxBound = std::nullopt;
+    return success();
+  }
+  if (maxBound && *maxBound <= rawMin) {
+    int64_t clampedValue = *maxBound;
+    if (minBound && clampedValue < *minBound)
+      clampedValue = *minBound;
+    stride = 0;
+    offset = clampedValue;
+    minBound = std::nullopt;
+    maxBound = std::nullopt;
+    return success();
+  }
+  return success();
+}
+
+int64_t mlir::enzyme::ClampedAffineAxis::evalAt(int64_t iterIdx) const {
+  assert(iterIdx >= 0 && iterIdx < numIters && "iteration index out of range");
+  APInt value =
+      toWideAPInt(offset) + toWideAPInt(stride) * toWideAPInt(iterIdx);
+  if (minBound) {
+    APInt lower = toWideAPInt(*minBound);
+    if (value.slt(lower))
+      value = lower;
+  }
+  if (maxBound) {
+    APInt upper = toWideAPInt(*maxBound);
+    if (value.sgt(upper))
+      value = upper;
+  }
+  return value.getSExtValue();
+}
+
+std::optional<std::pair<int64_t, int64_t>>
+mlir::enzyme::ClampedAffineAxis::getRange() const {
+  if (numIters < 1)
+    return std::nullopt;
+  if (stride == 0)
+    return std::make_pair(offset, offset);
+  APInt wideEnd =
+      toWideAPInt(offset) + toWideAPInt(stride) * toWideAPInt(numIters - 1);
+  std::optional<int64_t> endVal = wideEnd.trySExtValue();
+  if (!endVal)
+    return std::nullopt;
+  int64_t rangeMin = std::min(offset, *endVal);
+  int64_t rangeMax = std::max(offset, *endVal);
+  if (minBound) {
+    rangeMin = std::max(rangeMin, *minBound);
+    rangeMax = std::max(rangeMax, *minBound);
+  }
+  if (maxBound) {
+    rangeMin = std::min(rangeMin, *maxBound);
+    rangeMax = std::min(rangeMax, *maxBound);
+  }
+  return std::make_pair(rangeMin, rangeMax);
+}
+
+LogicalResult mlir::enzyme::ClampedAffineAxis::addConst(int64_t delta) {
+  APInt wideDelta = toWideAPInt(delta);
+  std::optional<int64_t> newOffset =
+      (toWideAPInt(offset) + wideDelta).trySExtValue();
+  if (!newOffset)
+    return failure();
+  std::optional<int64_t> newMin;
+  std::optional<int64_t> newMax;
+  if (minBound) {
+    newMin = (toWideAPInt(*minBound) + wideDelta).trySExtValue();
+    if (!newMin)
+      return failure();
+  }
+  if (maxBound) {
+    newMax = (toWideAPInt(*maxBound) + wideDelta).trySExtValue();
+    if (!newMax)
+      return failure();
+  }
+  offset = *newOffset;
+  minBound = newMin;
+  maxBound = newMax;
+  return normalize();
+}
+
+LogicalResult mlir::enzyme::ClampedAffineAxis::mulConst(int64_t factor) {
+  if (factor == 0) {
+    stride = 0;
+    offset = 0;
+    minBound = std::nullopt;
+    maxBound = std::nullopt;
+    return success();
+  }
+  APInt wideFactor = toWideAPInt(factor);
+  std::optional<int64_t> newStride =
+      (toWideAPInt(stride) * wideFactor).trySExtValue();
+  std::optional<int64_t> newOffset =
+      (toWideAPInt(offset) * wideFactor).trySExtValue();
+  if (!newStride || !newOffset)
+    return failure();
+  std::optional<int64_t> newMin;
+  std::optional<int64_t> newMax;
+  if (factor > 0) {
+    if (minBound) {
+      newMin = (toWideAPInt(*minBound) * wideFactor).trySExtValue();
+      if (!newMin)
+        return failure();
+    }
+    if (maxBound) {
+      newMax = (toWideAPInt(*maxBound) * wideFactor).trySExtValue();
+      if (!newMax)
+        return failure();
+    }
+  } else {
+    // Negating swaps lower and upper clamp bounds.
+    if (maxBound) {
+      newMin = (toWideAPInt(*maxBound) * wideFactor).trySExtValue();
+      if (!newMin)
+        return failure();
+    }
+    if (minBound) {
+      newMax = (toWideAPInt(*minBound) * wideFactor).trySExtValue();
+      if (!newMax)
+        return failure();
+    }
+  }
+  stride = *newStride;
+  offset = *newOffset;
+  minBound = newMin;
+  maxBound = newMax;
+  return normalize();
+}
+
+LogicalResult
+mlir::enzyme::ClampedAffineAxis::applyLowerClamp(int64_t lowerBound) {
+  // max(min(x, upper), lower) collapses to `lower` when `lower >= upper`.
+  if (maxBound && lowerBound >= *maxBound) {
+    stride = 0;
+    offset = lowerBound;
+    minBound = std::nullopt;
+    maxBound = std::nullopt;
+    return success();
+  }
+  if (isConstant()) {
+    offset = std::max(offset, lowerBound);
+    return success();
+  }
+  minBound = minBound ? std::max(*minBound, lowerBound) : lowerBound;
+  return normalize();
+}
+
+LogicalResult
+mlir::enzyme::ClampedAffineAxis::applyUpperClamp(int64_t upperBound) {
+  // min(max(x, lower), upper) collapses to `upper` when `upper <= lower`.
+  if (minBound && upperBound <= *minBound) {
+    stride = 0;
+    offset = upperBound;
+    minBound = std::nullopt;
+    maxBound = std::nullopt;
+    return success();
+  }
+  if (isConstant()) {
+    offset = std::min(offset, upperBound);
+    return success();
+  }
+  maxBound = maxBound ? std::min(*maxBound, upperBound) : upperBound;
+  return normalize();
+}
+
+std::optional<mlir::enzyme::ClampedAffineAxis>
+mlir::enzyme::ClampedAffineAxis::divExact(int64_t divisor) const {
+  if (divisor <= 0)
+    return std::nullopt;
+  if (stride % divisor != 0 || offset % divisor != 0)
+    return std::nullopt;
+  if (minBound && *minBound % divisor != 0)
+    return std::nullopt;
+  if (maxBound && *maxBound % divisor != 0)
+    return std::nullopt;
+  ClampedAffineAxis quotient;
+  quotient.numIters = numIters;
+  quotient.stride = stride / divisor;
+  quotient.offset = offset / divisor;
+  if (minBound)
+    quotient.minBound = *minBound / divisor;
+  if (maxBound)
+    quotient.maxBound = *maxBound / divisor;
+  if (failed(quotient.normalize()))
+    return std::nullopt;
+  return quotient;
+}
+
+std::optional<mlir::enzyme::ClampedAffineAxis>
+mlir::enzyme::matchClampedAffineSelect(int64_t numIters,
+                                       const ClampedAffineAxis &lhs,
+                                       const ClampedAffineAxis &rhs,
+                                       stablehlo::ComparisonDirection direction,
+                                       const ClampedAffineAxis &onTrue,
+                                       const ClampedAffineAxis &onFalse) {
+  if (numIters < 1)
+    return std::nullopt;
+  using stablehlo::ComparisonDirection;
+
+  if (lhs.isConstant() && rhs.isConstant()) {
+    ClampedAffineAxis folded =
+        evalSignedComparison(lhs.offset, rhs.offset, direction) ? onTrue
+                                                                : onFalse;
+    folded.numIters = numIters;
+    if (failed(folded.normalize()))
+      return std::nullopt;
+    return folded;
+  }
+
+  // Direct clamp select: `select(expr <dir> bound, bound, expr)` or swapped.
+  {
+    ClampedAffineAxis cmpExpr = lhs;
+    ClampedAffineAxis cmpConst = rhs;
+    ComparisonDirection cmpDir = direction;
+    bool hasDirectShape = false;
+    if (!lhs.isConstant() && rhs.isConstant()) {
+      hasDirectShape = true;
+    } else if (lhs.isConstant() && !rhs.isConstant()) {
+      cmpExpr = rhs;
+      cmpConst = lhs;
+      cmpDir = stablehlo::reversedComparisonDirection(direction);
+      hasDirectShape = true;
+    }
+    if (hasDirectShape) {
+      int64_t clampBound = cmpConst.offset;
+      if (onTrue.isConstant() && onTrue.offset == clampBound &&
+          onFalse == cmpExpr) {
+        if (cmpDir == ComparisonDirection::LT ||
+            cmpDir == ComparisonDirection::LE) {
+          ClampedAffineAxis clamped = cmpExpr;
+          if (failed(clamped.applyLowerClamp(clampBound)))
+            return std::nullopt;
+          return clamped;
+        }
+        if (cmpDir == ComparisonDirection::GT ||
+            cmpDir == ComparisonDirection::GE) {
+          ClampedAffineAxis clamped = cmpExpr;
+          if (failed(clamped.applyUpperClamp(clampBound)))
+            return std::nullopt;
+          return clamped;
+        }
+      }
+      if (onFalse.isConstant() && onFalse.offset == clampBound &&
+          onTrue == cmpExpr) {
+        if (cmpDir == ComparisonDirection::GT ||
+            cmpDir == ComparisonDirection::GE) {
+          ClampedAffineAxis clamped = cmpExpr;
+          if (failed(clamped.applyLowerClamp(clampBound)))
+            return std::nullopt;
+          return clamped;
+        }
+        if (cmpDir == ComparisonDirection::LT ||
+            cmpDir == ComparisonDirection::LE) {
+          ClampedAffineAxis clamped = cmpExpr;
+          if (failed(clamped.applyUpperClamp(clampBound)))
+            return std::nullopt;
+          return clamped;
+        }
+      }
+    }
+  }
+
+  // Boundary-comparison select: require unclamped comparison operands so the
+  // predicate `slope * iterIdx + constantTerm <dir> 0` holds on one interval.
+  if (lhs.isClamped() || rhs.isClamped())
+    return std::nullopt;
+
+  std::optional<int64_t> slopeOpt =
+      (toWideAPInt(lhs.stride) - toWideAPInt(rhs.stride)).trySExtValue();
+  std::optional<int64_t> constantTermOpt =
+      (toWideAPInt(lhs.offset) - toWideAPInt(rhs.offset)).trySExtValue();
+  if (!slopeOpt || !constantTermOpt)
+    return std::nullopt;
+  int64_t slope = *slopeOpt;
+  int64_t constantTerm = *constantTermOpt;
+  ComparisonDirection cmpDir = direction;
+  ClampedAffineAxis trueBranch = onTrue;
+  ClampedAffineAxis falseBranch = onFalse;
+
+  if (slope == 0) {
+    ClampedAffineAxis folded = evalSignedComparison(constantTerm, 0, cmpDir)
+                                   ? trueBranch
+                                   : falseBranch;
+    folded.numIters = numIters;
+    if (failed(folded.normalize()))
+      return std::nullopt;
+    return folded;
+  }
+
+  if (cmpDir == ComparisonDirection::NE) {
+    cmpDir = ComparisonDirection::EQ;
+    std::swap(trueBranch, falseBranch);
+  }
+  if (slope < 0) {
+    std::optional<int64_t> negatedSlope = (-toWideAPInt(slope)).trySExtValue();
+    std::optional<int64_t> negatedConstant =
+        (-toWideAPInt(constantTerm)).trySExtValue();
+    if (!negatedSlope || !negatedConstant)
+      return std::nullopt;
+    slope = *negatedSlope;
+    constantTerm = *negatedConstant;
+    cmpDir = stablehlo::reversedComparisonDirection(cmpDir);
+  }
+
+  int64_t matchStart = 0;
+  int64_t matchEnd = numIters;
+  APInt negatedOffset = -toWideAPInt(constantTerm);
+  APInt wideSlope = toWideAPInt(slope);
+  switch (cmpDir) {
+  case ComparisonDirection::EQ: {
+    APInt quotient;
+    APInt remainder;
+    APInt::sdivrem(negatedOffset, wideSlope, quotient, remainder);
+    if (!remainder.isZero() || quotient.isNegative() ||
+        quotient.sge(toWideAPInt(numIters))) {
+      matchStart = 0;
+      matchEnd = 0;
+    } else {
+      matchStart = quotient.getSExtValue();
+      matchEnd = matchStart + 1;
+    }
+    break;
+  }
+  case ComparisonDirection::LT: {
+    APInt ceilRoot = llvm::APIntOps::RoundingSDiv(negatedOffset, wideSlope,
+                                                  APInt::Rounding::UP);
+    matchStart = 0;
+    matchEnd = clampAPIntToRange(ceilRoot, 0, numIters);
+    break;
+  }
+  case ComparisonDirection::LE: {
+    APInt floorRoot = llvm::APIntOps::RoundingSDiv(negatedOffset, wideSlope,
+                                                   APInt::Rounding::DOWN);
+    matchStart = 0;
+    matchEnd = clampAPIntToRange(floorRoot + 1, 0, numIters);
+    break;
+  }
+  case ComparisonDirection::GT: {
+    APInt floorRoot = llvm::APIntOps::RoundingSDiv(negatedOffset, wideSlope,
+                                                   APInt::Rounding::DOWN);
+    matchStart = clampAPIntToRange(floorRoot + 1, 0, numIters);
+    matchEnd = numIters;
+    break;
+  }
+  case ComparisonDirection::GE: {
+    APInt ceilRoot = llvm::APIntOps::RoundingSDiv(negatedOffset, wideSlope,
+                                                  APInt::Rounding::UP);
+    matchStart = clampAPIntToRange(ceilRoot, 0, numIters);
+    matchEnd = numIters;
+    break;
+  }
+  case ComparisonDirection::NE:
+    llvm_unreachable("NE normalized above");
+  }
+
+  if (matchStart >= matchEnd) {
+    falseBranch.numIters = numIters;
+    if (failed(falseBranch.normalize()))
+      return std::nullopt;
+    return falseBranch;
+  }
+  if (matchStart == 0 && matchEnd == numIters) {
+    trueBranch.numIters = numIters;
+    if (failed(trueBranch.normalize()))
+      return std::nullopt;
+    return trueBranch;
+  }
+
+  // Only a prefix/suffix split can match a monotonic clamped-affine axis.
+  bool isPrefix = (matchStart == 0);
+  bool isSuffix = (matchEnd == numIters);
+  if (!isPrefix && !isSuffix)
+    return std::nullopt;
+
+  int64_t constStart = 0;
+  int64_t constEnd = 0;
+  int64_t exprStart = 0;
+  int64_t exprEnd = 0;
+  int64_t constValue = 0;
+  ClampedAffineAxis varyingExpr;
+  if (trueBranch.isConstant() && !falseBranch.isConstant()) {
+    constValue = trueBranch.offset;
+    varyingExpr = falseBranch;
+    constStart = matchStart;
+    constEnd = matchEnd;
+    if (isPrefix) {
+      exprStart = matchEnd;
+      exprEnd = numIters;
+    } else {
+      exprStart = 0;
+      exprEnd = matchStart;
+    }
+  } else if (falseBranch.isConstant() && !trueBranch.isConstant()) {
+    constValue = falseBranch.offset;
+    varyingExpr = trueBranch;
+    exprStart = matchStart;
+    exprEnd = matchEnd;
+    if (isPrefix) {
+      constStart = matchEnd;
+      constEnd = numIters;
+    } else {
+      constStart = 0;
+      constEnd = matchStart;
+    }
+  } else {
+    return std::nullopt;
+  }
+
+  // Monotonicity lets us verify exact equivalence on both intervals from their
+  // endpoints alone.
+  auto checkCandidate =
+      [&](bool isLowerClamp) -> std::optional<ClampedAffineAxis> {
+    ClampedAffineAxis candidate = varyingExpr;
+    LogicalResult clampStatus = isLowerClamp
+                                    ? candidate.applyLowerClamp(constValue)
+                                    : candidate.applyUpperClamp(constValue);
+    if (failed(clampStatus))
+      return std::nullopt;
+    if (candidate.evalAt(constStart) != constValue ||
+        candidate.evalAt(constEnd - 1) != constValue)
+      return std::nullopt;
+    int64_t exprFirst = varyingExpr.evalAt(exprStart);
+    int64_t exprLast = varyingExpr.evalAt(exprEnd - 1);
+    if (isLowerClamp ? std::min(exprFirst, exprLast) < constValue
+                     : std::max(exprFirst, exprLast) > constValue)
+      return std::nullopt;
+    return candidate;
+  };
+
+  if (auto candidate = checkCandidate(/*isLowerClamp=*/true))
+    return candidate;
+  if (auto candidate = checkCandidate(/*isLowerClamp=*/false))
+    return candidate;
+  return std::nullopt;
+}
+
+std::optional<mlir::enzyme::ClampedAffineAxis>
+mlir::enzyme::detectClampedAffineRamp(ArrayRef<int64_t> values) {
+  int64_t numValues = static_cast<int64_t>(values.size());
+  if (numValues < 1)
+    return std::nullopt;
+  if (numValues == 1)
+    return ClampedAffineAxis::constant(values[0], 1);
+
+  int64_t prefixEnd = 0;
+  while (prefixEnd + 1 < numValues && values[prefixEnd + 1] == values[0])
+    ++prefixEnd;
+  if (prefixEnd == numValues - 1)
+    return ClampedAffineAxis::constant(values[0], numValues);
+
+  int64_t suffixStart = numValues - 1;
+  while (suffixStart > 0 && values[suffixStart - 1] == values[numValues - 1])
+    --suffixStart;
+  if (prefixEnd >= suffixStart)
+    return std::nullopt;
+
+  auto tryAnchor = [&](int64_t candStride,
+                       int64_t anchorIdx) -> std::optional<ClampedAffineAxis> {
+    if (candStride == 0)
+      return std::nullopt;
+    std::optional<int64_t> offsetOpt =
+        (toWideAPInt(values[anchorIdx]) -
+         toWideAPInt(candStride) * toWideAPInt(anchorIdx))
+            .trySExtValue();
+    if (!offsetOpt)
+      return std::nullopt;
+    ClampedAffineAxis candidate;
+    candidate.numIters = numValues;
+    candidate.stride = candStride;
+    candidate.offset = *offsetOpt;
+    if (candStride > 0) {
+      if (prefixEnd > 0)
+        candidate.minBound = values[0];
+      if (suffixStart < numValues - 1)
+        candidate.maxBound = values[numValues - 1];
+    } else {
+      if (suffixStart < numValues - 1)
+        candidate.minBound = values[numValues - 1];
+      if (prefixEnd > 0)
+        candidate.maxBound = values[0];
+    }
+    if (failed(candidate.normalize()))
+      return std::nullopt;
+    for (int64_t iterIdx = 0; iterIdx < numValues; ++iterIdx) {
+      if (candidate.evalAt(iterIdx) != values[iterIdx])
+        return std::nullopt;
+    }
+    return candidate;
+  };
+
+  /// Candidate ramp step paired with an interior anchor index in `values`.
+  struct RampCandidate {
+    /// Hypothesized constant stride between adjacent unclamped elements.
+    int64_t stride;
+    /// Index in `values` used to derive the candidate offset.
+    int64_t anchorIdx;
+  };
+  SmallVector<RampCandidate, 3> candidates;
+  if (suffixStart - prefixEnd >= 3) {
+    // Both `prefixEnd + 1` and `prefixEnd + 2` are strictly interior.
+    if (std::optional<int64_t> strideOpt = (toWideAPInt(values[prefixEnd + 2]) -
+                                            toWideAPInt(values[prefixEnd + 1]))
+                                               .trySExtValue())
+      candidates.push_back({*strideOpt, prefixEnd + 1});
+  } else if (suffixStart - prefixEnd == 2) {
+    if (std::optional<int64_t> leftStride =
+            (toWideAPInt(values[prefixEnd + 1]) -
+             toWideAPInt(values[prefixEnd]))
+                .trySExtValue())
+      candidates.push_back({*leftStride, prefixEnd + 1});
+    if (std::optional<int64_t> rightStride =
+            (toWideAPInt(values[suffixStart]) -
+             toWideAPInt(values[prefixEnd + 1]))
+                .trySExtValue())
+      candidates.push_back({*rightStride, prefixEnd + 1});
+  } else {
+    if (std::optional<int64_t> stepStride =
+            (toWideAPInt(values[suffixStart]) - toWideAPInt(values[prefixEnd]))
+                .trySExtValue())
+      candidates.push_back({*stepStride, prefixEnd});
+  }
+
+  for (const RampCandidate &cand : candidates) {
+    if (auto matched = tryAnchor(cand.stride, cand.anchorIdx))
+      return matched;
+  }
+  return std::nullopt;
+}
+
+Value mlir::enzyme::emitClampedAxesView(OpBuilder &builder, Location loc,
+                                        Value operand,
+                                        ArrayRef<ClampedAffineAxis> axes) {
+  auto operandTy = dyn_cast<RankedTensorType>(operand.getType());
+  if (!operandTy || !operandTy.hasStaticShape())
+    return nullptr;
+  int64_t rank = operandTy.getRank();
+  if (static_cast<int64_t>(axes.size()) != rank)
+    return nullptr;
+
+  /// Per-axis slice, edge-repeat, and reversal plan for `emitClampedAxesView`.
+  struct AxisPlan {
+    /// True if this axis collapses to a single constant index.
+    bool isConst = false;
+    /// True if the original stride was negative and must be reversed last.
+    bool needsReverse = false;
+    /// True if at least one clamped prefix or suffix repeat is needed.
+    bool activeClamp = false;
+    /// Positive step magnitude after factoring out any axis reversal.
+    int64_t posStride = 1;
+    /// Operand index repeated for the lower-clamped prefix.
+    int64_t lowerClampVal = 0;
+    /// Operand index repeated for the upper-clamped suffix.
+    int64_t upperClampVal = 0;
+    /// Number of leading elements clamped to `lowerClampVal`.
+    int64_t lowRepeatCount = 0;
+    /// Number of unclamped interior elements sliced linearly.
+    int64_t midCount = 0;
+    /// Number of trailing elements clamped to `upperClampVal`.
+    int64_t highRepeatCount = 0;
+    /// First operand index of the unclamped interior segment.
+    int64_t midStart = 0;
+    /// Last operand index of the unclamped interior segment.
+    int64_t midLast = 0;
+    /// Inclusive lower bound of the axis bounding box in `operand`.
+    int64_t minIdx = 0;
+    /// Inclusive upper bound of the axis bounding box in `operand`.
+    int64_t maxIdx = 0;
+  };
+
+  SmallVector<AxisPlan> plans(rank);
+  SmallVector<int64_t> boxStarts(rank);
+  SmallVector<int64_t> boxLimits(rank);
+  SmallVector<int64_t> boxStrides(rank);
+  SmallVector<int64_t> reverseDims;
+
+  for (int64_t dim = 0; dim < rank; ++dim) {
+    int64_t dimSize = operandTy.getDimSize(dim);
+    if (dimSize <= 0)
+      return nullptr;
+
+    ClampedAffineAxis axis = axes[dim];
+    if (failed(axis.normalize()))
+      return nullptr;
+    auto range = axis.getRange();
+    if (!range || range->first < 0 || range->second >= dimSize)
+      return nullptr;
+
+    AxisPlan &plan = plans[dim];
+    if (axis.isConstant()) {
+      plan.isConst = true;
+      plan.minIdx = axis.offset;
+      plan.maxIdx = axis.offset;
+      boxStarts[dim] = axis.offset;
+      boxLimits[dim] = axis.offset + 1;
+      boxStrides[dim] = 1;
+      continue;
+    }
+
+    int64_t numIters = axis.numIters;
+    int64_t stride = axis.stride;
+    int64_t offset = axis.offset;
+    if (stride < 0) {
+      plan.needsReverse = true;
+      reverseDims.push_back(dim);
+      std::optional<int64_t> revOffset =
+          (toWideAPInt(offset) +
+           toWideAPInt(stride) * toWideAPInt(numIters - 1))
+              .trySExtValue();
+      std::optional<int64_t> posStride = (-toWideAPInt(stride)).trySExtValue();
+      if (!revOffset || !posStride)
+        return nullptr;
+      stride = *posStride;
+      offset = *revOffset;
+    }
+    plan.posStride = stride;
+
+    int64_t lowerClampCount = 0;
+    if (axis.minBound) {
+      plan.lowerClampVal = *axis.minBound;
+      APInt diff = toWideAPInt(plan.lowerClampVal) - toWideAPInt(offset);
+      if (diff.isStrictlyPositive()) {
+        APInt ceilCount = llvm::APIntOps::RoundingSDiv(
+            diff, toWideAPInt(stride), APInt::Rounding::UP);
+        lowerClampCount = clampAPIntToRange(ceilCount, 0, numIters);
+      }
+    }
+    int64_t upperClampStart = numIters;
+    if (axis.maxBound) {
+      plan.upperClampVal = *axis.maxBound;
+      APInt diff = toWideAPInt(plan.upperClampVal) - toWideAPInt(offset);
+      if (diff.isNegative()) {
+        upperClampStart = 0;
+      } else {
+        APInt floorIdx = llvm::APIntOps::RoundingSDiv(diff, toWideAPInt(stride),
+                                                      APInt::Rounding::DOWN);
+        upperClampStart = clampAPIntToRange(floorIdx + 1, 0, numIters);
+      }
+    }
+
+    if (lowerClampCount > upperClampStart)
+      return nullptr;
+
+    plan.lowRepeatCount = lowerClampCount;
+    plan.midCount = upperClampStart - lowerClampCount;
+    plan.highRepeatCount = numIters - upperClampStart;
+    plan.activeClamp = (plan.lowRepeatCount > 0 || plan.highRepeatCount > 0);
+
+    int64_t minIdx = std::numeric_limits<int64_t>::max();
+    int64_t maxIdx = std::numeric_limits<int64_t>::min();
+    if (plan.lowRepeatCount > 0) {
+      minIdx = std::min(minIdx, plan.lowerClampVal);
+      maxIdx = std::max(maxIdx, plan.lowerClampVal);
+    }
+    if (plan.midCount > 0) {
+      std::optional<int64_t> midStartOpt =
+          (toWideAPInt(offset) +
+           toWideAPInt(stride) * toWideAPInt(lowerClampCount))
+              .trySExtValue();
+      std::optional<int64_t> midLastOpt =
+          (toWideAPInt(offset) +
+           toWideAPInt(stride) * toWideAPInt(upperClampStart - 1))
+              .trySExtValue();
+      if (!midStartOpt || !midLastOpt)
+        return nullptr;
+      plan.midStart = *midStartOpt;
+      plan.midLast = *midLastOpt;
+      minIdx = std::min(minIdx, plan.midStart);
+      maxIdx = std::max(maxIdx, plan.midLast);
+    }
+    if (plan.highRepeatCount > 0) {
+      minIdx = std::min(minIdx, plan.upperClampVal);
+      maxIdx = std::max(maxIdx, plan.upperClampVal);
+    }
+    if (minIdx < 0 || maxIdx >= dimSize)
+      return nullptr;
+
+    plan.minIdx = minIdx;
+    plan.maxIdx = maxIdx;
+    if (!plan.activeClamp) {
+      boxStarts[dim] = plan.midStart;
+      boxLimits[dim] = plan.midLast + 1;
+      boxStrides[dim] = plan.posStride;
+    } else {
+      boxStarts[dim] = minIdx;
+      boxLimits[dim] = maxIdx + 1;
+      boxStrides[dim] = 1;
+    }
+  }
+
+  Value current = stablehlo::SliceOpCreate(builder, loc, operand, boxStarts,
+                                           boxLimits, boxStrides);
+
+  SmallVector<int64_t> identityDims(rank);
+  std::iota(identityDims.begin(), identityDims.end(), 0);
+  SmallVector<int64_t> unitStrides(rank, 1);
+
+  for (int64_t dim = 0; dim < rank; ++dim) {
+    const AxisPlan &plan = plans[dim];
+    if (!plan.activeClamp)
+      continue;
+
+    auto currentTy = cast<RankedTensorType>(current.getType());
+    SmallVector<int64_t> currentShape(currentTy.getShape());
+    SmallVector<Value, 3> pieces;
+
+    auto makeRepeatedEdge = [&](int64_t idxInOperand, int64_t count) -> Value {
+      SmallVector<int64_t> starts(rank, 0);
+      SmallVector<int64_t> limits(currentShape);
+      starts[dim] = idxInOperand - plan.minIdx;
+      limits[dim] = starts[dim] + 1;
+      Value edge = stablehlo::SliceOpCreate(builder, loc, current, starts,
+                                            limits, unitStrides);
+      if (count > 1) {
+        SmallVector<int64_t> bcastShape(currentShape);
+        bcastShape[dim] = count;
+        edge = stablehlo::BroadcastInDimOpCreate(builder, loc, edge, bcastShape,
+                                                 identityDims);
+      }
+      return edge;
+    };
+
+    if (plan.lowRepeatCount > 0)
+      pieces.push_back(
+          makeRepeatedEdge(plan.lowerClampVal, plan.lowRepeatCount));
+
+    if (plan.midCount > 0) {
+      if (plan.posStride == 1 && plan.midStart == plan.minIdx &&
+          plan.midLast == plan.maxIdx) {
+        pieces.push_back(current);
+      } else {
+        SmallVector<int64_t> starts(rank, 0);
+        SmallVector<int64_t> limits(currentShape);
+        SmallVector<int64_t> strides(rank, 1);
+        starts[dim] = plan.midStart - plan.minIdx;
+        limits[dim] = plan.midLast - plan.minIdx + 1;
+        strides[dim] = plan.posStride;
+        pieces.push_back(stablehlo::SliceOpCreate(builder, loc, current, starts,
+                                                  limits, strides));
+      }
+    }
+
+    if (plan.highRepeatCount > 0)
+      pieces.push_back(
+          makeRepeatedEdge(plan.upperClampVal, plan.highRepeatCount));
+
+    current = stablehlo::ConcatenateOpCreate(builder, loc, pieces, dim);
+  }
+
+  if (!reverseDims.empty()) {
+    current = stablehlo::ReverseOp::create(
+        builder, loc, current, builder.getDenseI64ArrayAttr(reverseDims));
+  }
+
+  return current;
 }
