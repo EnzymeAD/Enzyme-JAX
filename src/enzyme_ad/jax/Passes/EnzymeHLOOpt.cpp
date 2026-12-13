@@ -18867,10 +18867,17 @@ struct DUSToI32 final
       if (!matchPattern(idx, m_ConstantInt(&val)))
         return failure();
 
-      if (val.getSignificantBits() > 32)
-        return failure();
-
-      newStartIndicesConst.push_back(val.getZExtValue());
+      auto elementType = cast<IntegerType>(
+          cast<RankedTensorType>(idx.getType()).getElementType());
+      if (elementType.isUnsigned()) {
+        if (val.getActiveBits() > 31)
+          return failure();
+        newStartIndicesConst.push_back(val.getZExtValue());
+      } else {
+        if (val.getSignificantBits() > 32)
+          return failure();
+        newStartIndicesConst.push_back(val.getSExtValue());
+      }
     }
 
     SmallVector<Value> newStartIndices;
