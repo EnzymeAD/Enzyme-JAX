@@ -302,6 +302,7 @@ cc_library(
         "@llvm-project//mlir:NVVMDialect",
         "@llvm-project//mlir:OpenMPDialect",
         "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:QuantOps",
         "@llvm-project//mlir:SCFDialect",
         "@llvm-project//mlir:TransformDialect",
         "@llvm-project//mlir:Transforms",
@@ -381,6 +382,7 @@ cc_library(
         "@com_google_absl//absl/base",
         "@llvm-project//mlir:CAPIIRObjects",
         "@llvm-project//mlir:CAPILLVMObjects",
+        "@llvm-project//mlir:CAPIQuantObjects",
 
         # Broken upstream x/ref https://github.com/jax-ml/jax/issues/33344
         # "@xla//xla/mosaic:tpu_dialect_capi_objects",
