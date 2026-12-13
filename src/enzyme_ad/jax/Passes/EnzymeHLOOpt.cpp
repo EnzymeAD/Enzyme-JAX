@@ -16002,9 +16002,11 @@ struct PadPad : public CheckedOpRewritePattern<stablehlo::PadOp, PadPad> {
 
     // A crop followed by a pad, or the reverse, is not a single pad.
     auto sameSign = [](ArrayRef<int64_t> a, ArrayRef<int64_t> b) {
-      return llvm::all_of(llvm::zip_equal(a, b), [](auto ab) {
-        return std::get<0>(ab) * std::get<1>(ab) >= 0;
-      });
+      for (auto [x, y] : llvm::zip_equal(a, b)) {
+        if ((x > 0 && y < 0) || (x < 0 && y > 0))
+          return false;
+      }
+      return true;
     };
     if (!sameSign(op.getEdgePaddingLow(), definingPad.getEdgePaddingLow()) ||
         !sameSign(op.getEdgePaddingHigh(), definingPad.getEdgePaddingHigh())) {
