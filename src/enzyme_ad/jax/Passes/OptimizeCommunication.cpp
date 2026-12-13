@@ -6270,9 +6270,14 @@ struct PadSinkSlicesComm : public OpRewritePattern<stablehlo::PadOp> {
     auto updTy = pad.getOperand().getType();
     if (!ty.hasStaticShape() || !updTy.hasStaticShape())
       return failure();
-    // A pad of a constant has no slice to sink, and the widener would widen
-    // a non-splat constant by padding it: that is this pad again, forever.
-    if (DUSSinkSlicesComm::isConstantValue(pad.getOperand()))
+    // A pad of a constant has nothing to sink, and neither has a pad of a
+    // slice of one. The widener widens a non-splat constant by padding it,
+    // and shifts one by slicing and padding it: sinking either would build
+    // this pad again, forever.
+    Value operand = pad.getOperand();
+    while (auto slice = operand.getDefiningOp<stablehlo::SliceOp>())
+      operand = slice.getOperand();
+    if (DUSSinkSlicesComm::isConstantValue(operand))
       return failure();
     SmallVector<int64_t> starts(pad.getEdgePaddingLow());
     SmallVector<int64_t> dims;
