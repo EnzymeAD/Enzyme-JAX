@@ -6341,14 +6341,12 @@ bool isSliceOf(Value wrapOperand, Value widenOperand, int dim,
     SmallVector<int64_t> wrapStrides(wrapType.getShape().size(), 1);
 
     if (sliceWiden.getOperand() != wrapOperand) {
-      if (auto sliceWrap = wrapOperand.getDefiningOp<stablehlo::SliceOp>()) {
-        wrapStarts = llvm::to_vector(sliceWrap.getStartIndices());
-        wrapLimits = llvm::to_vector(sliceWrap.getLimitIndices());
-        wrapStrides = llvm::to_vector(sliceWrap.getStrides());
-        if (sliceWiden.getOperand() != sliceWrap.getOperand()) {
-          return false;
-        }
-      }
+      auto sliceWrap = wrapOperand.getDefiningOp<stablehlo::SliceOp>();
+      if (!sliceWrap || sliceWiden.getOperand() != sliceWrap.getOperand())
+        return false;
+      wrapStarts = llvm::to_vector(sliceWrap.getStartIndices());
+      wrapLimits = llvm::to_vector(sliceWrap.getLimitIndices());
+      wrapStrides = llvm::to_vector(sliceWrap.getStrides());
     }
 
     for (int j = 0; j < wrapType.getShape().size(); j++) {
@@ -6420,15 +6418,12 @@ bool isExtendOf(Value extendOperand, Value widenOperand, int dim,
     SmallVector<int64_t> extendStrides(extendType.getShape().size(), 1);
 
     if (sliceWiden.getOperand() != extendOperand) {
-      if (auto sliceExtend =
-              extendOperand.getDefiningOp<stablehlo::SliceOp>()) {
-        extendStarts = llvm::to_vector(sliceExtend.getStartIndices());
-        extendLimits = llvm::to_vector(sliceExtend.getLimitIndices());
-        extendStrides = llvm::to_vector(sliceExtend.getStrides());
-        if (sliceWiden.getOperand() != sliceExtend.getOperand()) {
-          return false;
-        }
-      }
+      auto sliceExtend = extendOperand.getDefiningOp<stablehlo::SliceOp>();
+      if (!sliceExtend || sliceWiden.getOperand() != sliceExtend.getOperand())
+        return false;
+      extendStarts = llvm::to_vector(sliceExtend.getStartIndices());
+      extendLimits = llvm::to_vector(sliceExtend.getLimitIndices());
+      extendStrides = llvm::to_vector(sliceExtend.getStrides());
     }
 
     for (int j = 0; j < extendType.getShape().size(); j++) {
@@ -6615,7 +6610,9 @@ struct WidenExtend final
       auto operand = op->getOperand(i);
       auto extend = operand.getDefiningOp<enzymexla::ExtendOp>();
 
-      if (!extend || extend.getDimension() != dim) {
+      if (!extend || extend.getDimension() != dim ||
+          cast<RankedTensorType>(extend.getOperand().getType())
+                  .getShape()[dim] == 0) {
         newOperands.push_back(operand);
         continue;
       }
