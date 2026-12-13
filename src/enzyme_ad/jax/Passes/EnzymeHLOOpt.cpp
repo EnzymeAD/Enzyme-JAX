@@ -460,6 +460,25 @@ SmallVector<Value> promoteToLargestBitWidth(SmallVector<Value> values,
   return promotedValues;
 }
 
+// The start index a dynamic_slice reads at: v limited to [0, maxStart].
+static Value clampStartIndex(PatternRewriter &rewriter, Location loc, Value v,
+                             int64_t maxStart) {
+  APInt constant;
+  if (matchPattern(v, m_ConstantInt(&constant)) && constant.isNonNegative() &&
+      constant.getSExtValue() <= maxStart)
+    return v;
+  auto ty = cast<RankedTensorType>(v.getType());
+  auto lo = stablehlo::ConstantOp::create(rewriter, loc, ty,
+                                          cast<ElementsAttr>(makeAttr(ty, 0)));
+  auto hi = stablehlo::ConstantOp::create(
+      rewriter, loc, ty, cast<ElementsAttr>(makeAttr(ty, maxStart)));
+  return stablehlo::ClampOp::create(rewriter, loc, lo, v, hi);
+}
+
+// Rewrites the starts of a slice of prev (the starts and sizes of the outer
+// dynamic_slice, null for a start of zero) to starts into prev's operand.
+// Both starts are clamped as the dynamic_slices would, as the sum of the
+// unclamped starts can clamp differently.
 void sliceSliceHelper(stablehlo::DynamicSliceOp prev,
                       SmallVector<Value> &startIndices,
                       SmallVector<int64_t> &sliceSizes,
@@ -467,15 +486,22 @@ void sliceSliceHelper(stablehlo::DynamicSliceOp prev,
   assert(startIndices.size() == prev.getType().getShape().size());
   assert(sliceSizes.size() == prev.getType().getShape().size());
 
+  auto prevShape = prev.getType().getShape();
+  auto operandShape = prev.getOperand().getType().getShape();
   auto prevStartIndices = prev.getStartIndices();
   for (size_t i = 0; i < startIndices.size(); ++i) {
+    Value prevStart =
+        clampStartIndex(rewriter, prev.getLoc(), prevStartIndices[i],
+                        operandShape[i] - prevShape[i]);
     if (startIndices[i]) {
-      SmallVector<Value> addInputs = promoteToLargestBitWidth(
-          {startIndices[i], prevStartIndices[i]}, rewriter);
+      Value start = clampStartIndex(rewriter, prev.getLoc(), startIndices[i],
+                                    prevShape[i] - sliceSizes[i]);
+      SmallVector<Value> addInputs =
+          promoteToLargestBitWidth({start, prevStart}, rewriter);
       startIndices[i] = stablehlo::AddOp::create(rewriter, prev.getLoc(),
                                                  addInputs[0], addInputs[1]);
     } else {
-      startIndices[i] = prevStartIndices[i];
+      startIndices[i] = prevStart;
     }
   }
 }
