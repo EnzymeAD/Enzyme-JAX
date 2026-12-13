@@ -2221,10 +2221,10 @@ struct ConcatConcatToDUS final
                                   stablehlo::ConstantOp::create(
                                       rewriter, outer.getLoc(), iTy,
                                       cast<ElementsAttr>(makeAttr(iTy, 0))));
-        starts[outer.getDimension()] = stablehlo::ConstantOp::create(
+        starts[inners[0].getDimension()] = stablehlo::ConstantOp::create(
             rewriter, outer.getLoc(),
-            cast<ElementsAttr>(
-                makeAttr(iTy, lhs.getType().getShape()[outer.getDimension()])));
+            cast<ElementsAttr>(makeAttr(
+                iTy, lhs.getType().getShape()[inners[0].getDimension()])));
         rewriter.replaceOpWithNewOp<stablehlo::DynamicUpdateSliceOp>(
             outer, newSlice, newOuter, starts);
         return success();

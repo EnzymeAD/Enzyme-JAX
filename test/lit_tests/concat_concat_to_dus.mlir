@@ -39,7 +39,7 @@ module @"reactant_loop!" attributes {mhlo.num_partitions = 1 : i64, mhlo.num_rep
 }
 
 // CHECK:  func.func @main(%arg0: tensor<1x24x96xf64>, %arg1: tensor<1x8x80xf64>) -> tensor<1x24x96xf64> {
-// CHECK-NEXT:    %c = stablehlo.constant dense<8> : tensor<i64>
+// CHECK-NEXT:    %c = stablehlo.constant dense<7> : tensor<i64>
 // CHECK-NEXT:    %c_0 = stablehlo.constant dense<0> : tensor<i64>
 // CHECK-NEXT:    %0 = stablehlo.slice %arg1 [0:1, 0:1, 72:80] : (tensor<1x8x80xf64>) -> tensor<1x1x8xf64>
 // CHECK-NEXT:    %1 = stablehlo.slice %arg1 [0:1, 0:8, 72:80] : (tensor<1x8x80xf64>) -> tensor<1x8x8xf64>
@@ -53,6 +53,6 @@ module @"reactant_loop!" attributes {mhlo.num_partitions = 1 : i64, mhlo.num_rep
 // CHECK-NEXT:    %9 = stablehlo.concatenate %3, %arg1, %4, dim = 1 : (tensor<1x1x80xf64>, tensor<1x8x80xf64>, tensor<1x1x80xf64>) -> tensor<1x10x80xf64>
 // CHECK-NEXT:    %10 = stablehlo.concatenate %5, %6, %7, dim = 1 : (tensor<1x1x8xf64>, tensor<1x8x8xf64>, tensor<1x1x8xf64>) -> tensor<1x10x8xf64>
 // CHECK-NEXT:    %11 = stablehlo.concatenate %8, %9, %10, dim = 2 : (tensor<1x10x8xf64>, tensor<1x10x80xf64>, tensor<1x10x8xf64>) -> tensor<1x10x96xf64>
-// CHECK-NEXT:    %12 = stablehlo.dynamic_update_slice %arg0, %11, %c_0, %c_0, %c : (tensor<1x24x96xf64>, tensor<1x10x96xf64>, tensor<i64>, tensor<i64>, tensor<i64>) -> tensor<1x24x96xf64>
+// CHECK-NEXT:    %12 = stablehlo.dynamic_update_slice %arg0, %11, %c_0, %c, %c_0 : (tensor<1x24x96xf64>, tensor<1x10x96xf64>, tensor<i64>, tensor<i64>, tensor<i64>) -> tensor<1x24x96xf64>
 // CHECK-NEXT:    return %12 : tensor<1x24x96xf64>
 // CHECK-NEXT:  }
