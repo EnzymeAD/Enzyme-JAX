@@ -4228,14 +4228,18 @@ struct DynamicSliceElementwise final
     SmallVector<int64_t> newSliceSizes(op.getSliceSizes().begin(),
                                        op.getSliceSizes().end());
 
+    // A start that is out of range clamps, and one that is not constant
+    // clamps against its own slice size, so only starts that stay within the
+    // operand are merged, and those that are not constant must agree in size.
+    auto operandShape =
+        cast<RankedTensorType>(elem->getResult(0).getType()).getShape();
+    SmallVector<bool> isConstant(op.getStartIndices().size());
     SmallVector<int64_t> constantStarts(op.getStartIndices().size());
     for (auto [i, startIndex] : llvm::enumerate(newStartIndices)) {
       APInt idx;
-      if (matchPattern(startIndex, m_ConstantInt(&idx))) {
+      isConstant[i] = matchPattern(startIndex, m_ConstantInt(&idx));
+      if (isConstant[i])
         constantStarts[i] = idx.getSExtValue();
-      } else {
-        constantStarts[i] = -1;
-      }
     }
 
     llvm::SetVector<stablehlo::DynamicSliceOp> allDSUsers;
@@ -4269,7 +4273,11 @@ struct DynamicSliceElementwise final
       for (size_t i = 0; i < startIndices.size(); ++i) {
         APInt constIdx;
         if (matchPattern(startIndices[i], m_ConstantInt(&constIdx))) {
-          if (constantStarts[i] == -1) {
+          if (!isConstant[i]) {
+            return failure();
+          }
+          if (constIdx.getSExtValue() < 0 ||
+              constIdx.getSExtValue() + sliceSizes[i] > operandShape[i]) {
             return failure();
           }
           int64_t startIdx =
@@ -4281,19 +4289,19 @@ struct DynamicSliceElementwise final
           constantStarts[i] = startIdx;
           newSliceSizes[i] = newLimit - startIdx;
         } else {
-          if (startIndices[i] != newStartIndices[i]) {
+          if (isConstant[i] || startIndices[i] != newStartIndices[i]) {
             return failure(); // require all non-constant starts to be the same
                               // value
           }
-          // take the biggest slice
-          newSliceSizes[i] = std::max(newSliceSizes[i], sliceSizes[i]);
+          if (sliceSizes[i] != newSliceSizes[i])
+            return failure();
         }
       }
     }
 
     auto indexElemType = newStartIndices[0].getType();
     for (size_t i = 0; i < newStartIndices.size(); ++i) {
-      if (constantStarts[i] != -1) { // construct new constant indices
+      if (isConstant[i]) { // construct new constant indices
         newStartIndices[i] = stablehlo::ConstantOp::create(
             rewriter, op->getLoc(), indexElemType,
             cast<ElementsAttr>(makeAttr(indexElemType, constantStarts[i])));
@@ -4322,7 +4330,7 @@ struct DynamicSliceElementwise final
       SmallVector<int64_t> sliceStrides(dsOp.getStartIndices().size(), 1);
 
       for (size_t i = 0; i < sliceStarts.size(); i++) {
-        if (constantStarts[i] == -1) {
+        if (!isConstant[i]) {
           sliceStarts[i] = 0;
           sliceLimits[i] = dsOp.getSliceSizes()[i];
         } else {
