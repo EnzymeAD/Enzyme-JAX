@@ -330,7 +330,8 @@ public:
       return false;
 
     return a.starts()[dim] == b.starts()[dim] &&
-           a.limits()[dim] == b.limits()[dim];
+           a.limits()[dim] == b.limits()[dim] &&
+           a.strides()[dim] == b.strides()[dim];
   }
 
   static bool isPrefixInDim(const StaticSlice &a, const StaticSlice &b,
