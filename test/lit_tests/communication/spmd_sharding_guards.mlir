@@ -93,3 +93,114 @@ func.func @multipad_participating_shards_growth_guard(
 // CHECK-LABEL: func.func @multipad_participating_shards_growth_guard
 // CHECK-NOT: _SPMDInternalOp_MultiPad
 // CHECK: "enzymexla.multi_pad"(%arg0
+
+// -----
+
+// The operand of an _SPMDInternalOp_* call has to carry the sharding of the
+// results: XLA exchanges the halos between the shards of the operand, as the
+// operand itself is sharded (ConstructHaloExchangeSuperShard). With an operand
+// that is replicated, or not annotated at all, a rotation is left alone, a
+// multi_rotate becomes rotations and a wrap is lowered to slices.
+sdy.mesh @mesh = <["y"=2]>
+func.func @operand_without_result_sharding(
+    %replicated: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>},
+    %unannotated: tensor<16xf32>)
+    -> (tensor<16xf32>, tensor<16xf32>, tensor<16xf32>, tensor<16xf32>, tensor<18xf32>) {
+  %negated = stablehlo.negate %replicated : tensor<16xf32>
+  %r0 = "enzymexla.rotate"(%negated) <{amount = 1 : i32, dimension = 0 : i32}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>} : (tensor<16xf32>) -> tensor<16xf32>
+  %r1 = "enzymexla.rotate"(%unannotated) <{amount = 1 : i32, dimension = 0 : i32}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>} : (tensor<16xf32>) -> tensor<16xf32>
+  %mr:3 = "enzymexla.multi_rotate"(%replicated) <{dimension = 0 : i32, left_amount = 1 : i32, right_amount = 1 : i32}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>, <@mesh, [{"y"}]>, <@mesh, [{"y"}]>]>} : (tensor<16xf32>) -> (tensor<16xf32>, tensor<16xf32>, tensor<16xf32>)
+  %w = "enzymexla.wrap"(%replicated) <{dimension = 0 : i64, lhs = 1 : i64, rhs = 1 : i64}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>} : (tensor<16xf32>) -> tensor<18xf32>
+  return %r0, %r1, %mr#0, %mr#2, %w : tensor<16xf32>, tensor<16xf32>, tensor<16xf32>, tensor<16xf32>, tensor<18xf32>
+}
+
+// CHECK-LABEL: func.func @operand_without_result_sharding
+// CHECK-NEXT: %[[NEG:.+]] = stablehlo.negate %arg0
+// CHECK-NEXT: "enzymexla.rotate"(%[[NEG]]) <{amount = 1 : i32, dimension = 0 : i32}>
+// CHECK-NEXT: "enzymexla.rotate"(%arg1) <{amount = 1 : i32, dimension = 0 : i32}>
+// CHECK-NEXT: "enzymexla.rotate"(%arg0) <{amount = 1 : i32, dimension = 0 : i32}>
+// CHECK-NEXT: "enzymexla.rotate"(%arg0) <{amount = 15 : i32, dimension = 0 : i32}>
+// CHECK-NEXT: stablehlo.slice %arg0 [15:16]
+// CHECK-NEXT: stablehlo.slice %arg0 [0:1]
+// CHECK-NEXT: stablehlo.concatenate
+// CHECK-NEXT: return
+
+// -----
+
+// A constant expression is not exchanged either: XLA simplifies it before
+// partitioning, after which it need not carry the sharding.
+sdy.mesh @mesh = <["y"=2]>
+func.func @constant_expression_operand() -> (tensor<16xf32>, tensor<16xf32>) {
+  %cst = sdy.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>} dense<1.0> : tensor<16xf32>
+  %r0 = "enzymexla.rotate"(%cst) <{amount = 1 : i32, dimension = 0 : i32}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>} : (tensor<16xf32>) -> tensor<16xf32>
+  %row = sdy.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} dense<[[1.0, 2.0, 3.0, 4.0]]> : tensor<1x4xf32>
+  %column = stablehlo.transpose %row, dims = [1, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : (tensor<1x4xf32>) -> tensor<4x1xf32>
+  %grid = stablehlo.broadcast_in_dim %column, dims = [0, 1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {}]>]>} : (tensor<4x1xf32>) -> tensor<4x4xf32>
+  %table = stablehlo.reshape %grid {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>} : (tensor<4x4xf32>) -> tensor<16xf32>
+  %r1 = "enzymexla.rotate"(%table) <{amount = 1 : i32, dimension = 0 : i32}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>} : (tensor<16xf32>) -> tensor<16xf32>
+  return %r0, %r1 : tensor<16xf32>, tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @constant_expression_operand
+// CHECK-NEXT: %[[CST:.+]] = sdy.constant
+// CHECK-NEXT: "enzymexla.rotate"(%[[CST]])
+// CHECK-NEXT: sdy.constant
+// CHECK-NEXT: stablehlo.transpose
+// CHECK-NEXT: stablehlo.broadcast_in_dim
+// CHECK-NEXT: %[[TABLE:.+]] = stablehlo.reshape
+// CHECK-NEXT: "enzymexla.rotate"(%[[TABLE]])
+// CHECK-NEXT: return
+
+// -----
+
+// A loop-carried value has the sharding of the matching loop result: the
+// sharded one is exchanged, the replicated one is not.
+sdy.mesh @mesh = <["y"=2]>
+func.func @loop_carried_operands(
+    %field: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}]>},
+    %replicated: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>})
+    -> (tensor<16xf32>, tensor<16xf32>) {
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  %res:3 = stablehlo.while(%i = %c0, %f = %field, %r = %replicated) : tensor<i32>, tensor<16xf32>, tensor<16xf32> attributes {sdy.sharding = #sdy.sharding_per_value<[<@mesh, []>, <@mesh, [{"y"}]>, <@mesh, [{}]>]>}
+    cond {
+      %cond = stablehlo.compare LT, %i, %c1 : (tensor<i32>, tensor<i32>) -> tensor<i1>
+      stablehlo.return %cond : tensor<i1>
+    } do {
+      %ni = stablehlo.add %i, %c1 : tensor<i32>
+      %rf = "enzymexla.rotate"(%f) <{amount = 1 : i32, dimension = 0 : i32}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>} : (tensor<16xf32>) -> tensor<16xf32>
+      %rr = "enzymexla.rotate"(%r) <{amount = 1 : i32, dimension = 0 : i32}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>} : (tensor<16xf32>) -> tensor<16xf32>
+      %nf = stablehlo.add %rf, %rr {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>} : tensor<16xf32>
+      stablehlo.return %ni, %nf, %r : tensor<i32>, tensor<16xf32>, tensor<16xf32>
+    }
+  return %res#1, %res#2 : tensor<16xf32>, tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @loop_carried_operands
+// CHECK: stablehlo.while(%{{.+}} = %{{.+}}, %[[F:.+]] = %arg0, %[[R:.+]] = %arg1)
+// CHECK: } do {
+// CHECK-NEXT: stablehlo.add
+// CHECK-NEXT: %[[HALO:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%[[F]]) {backend_config = "dimension=0,left_amount=1,right_amount=0,bufferize=0"
+// CHECK-NEXT: %[[ROT:.+]] = "enzymexla.rotate"(%[[R]])
+// CHECK-NEXT: stablehlo.add %[[HALO]]#0, %[[ROT]]
+// CHECK-NEXT: stablehlo.return
+
+// -----
+
+// MultiPad and MultiSlice are held to the same: they are left alone.
+sdy.mesh @mesh = <["y"=3]>
+func.func @multipad_and_multislice_operands(
+    %replicated: tensor<10xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>})
+    -> (tensor<11xf32>, tensor<11xf32>, tensor<8xf32>, tensor<8xf32>) {
+  %pad_val = stablehlo.constant dense<0.0> : tensor<f32>
+  %cst = stablehlo.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>} dense<1.0> : tensor<10xf32>
+  %mp:2 = "enzymexla.multi_pad"(%replicated, %pad_val) <{amount = 1 : i64, dimension = 0 : i32}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>, <@mesh, [{"y"}]>]>} : (tensor<10xf32>, tensor<f32>) -> (tensor<11xf32>, tensor<11xf32>)
+  %ms:2 = "enzymexla.multi_slice"(%cst) <{amount = 1 : i32, dimension = 0 : i32, limit_indices = array<i64: 8>, start_indices = array<i64: 0>, strides = array<i64: 1>}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>, <@mesh, [{"y"}]>]>} : (tensor<10xf32>) -> (tensor<8xf32>, tensor<8xf32>)
+  return %mp#0, %mp#1, %ms#0, %ms#1 : tensor<11xf32>, tensor<11xf32>, tensor<8xf32>, tensor<8xf32>
+}
+
+// CHECK-LABEL: func.func @multipad_and_multislice_operands
+// CHECK-NOT: _SPMDInternalOp_
+// CHECK: "enzymexla.multi_pad"(%arg0
+// CHECK-NEXT: "enzymexla.multi_slice"(%
+// CHECK-NEXT: return

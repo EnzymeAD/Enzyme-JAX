@@ -2144,6 +2144,41 @@ struct RotateCommOptimize : public OpRewritePattern<enzymexla::RotateOp> {
   }
 };
 
+// Is `root` computed from constants alone?
+static bool isConstantExpression(Value root) {
+  SmallVector<Value, 32> worklist{root};
+  SmallPtrSet<Value, 32> visited;
+  while (!worklist.empty()) {
+    Value v = worklist.pop_back_val();
+    if (!visited.insert(v).second)
+      continue;
+    Operation *op = v.getDefiningOp();
+    if (!op)
+      return false;
+    if (isa<stablehlo::ConstantOp, sdy::ConstantOp, stablehlo::IotaOp>(op))
+      continue;
+    if (op->getNumOperands() == 0 || op->getNumRegions() != 0 ||
+        !mlir::isPure(op))
+      return false;
+    llvm::append_range(worklist, op->getOperands());
+  }
+  return true;
+}
+
+// Can an `_SPMDInternalOp_*` call whose results have `resultSharding` take
+// `operand`? XLA exchanges the halos between the shards of the operand, as
+// the operand itself is sharded, and takes the results to be laid out the
+// same way (ConstructHaloExchangeSuperShard in XLA's custom_call_handler.cc):
+// the operand has to carry the sharding of the results. A constant expression
+// does not qualify either. XLA simplifies it before partitioning, after which
+// the operand need not carry that sharding, and data known at compile time
+// needs no exchange in the first place.
+static bool isValidSpmdHaloOperand(Value operand,
+                                   sdy::TensorShardingAttr resultSharding) {
+  return sdy::getSharding(operand) == resultSharding &&
+         !isConstantExpression(operand);
+}
+
 struct SpmdHaloShardBounds {
   int64_t shardSize;
   int64_t participatingShards;
@@ -2203,6 +2238,10 @@ struct RotateSpmdOptimize : public OpRewritePattern<enzymexla::RotateOp> {
       return rewriter.notifyMatchFailure(
           rotate,
           "numDevicesAlongDimension == 1. Communication is already optimized.");
+    }
+    if (!isValidSpmdHaloOperand(rotate.getOperand(), rotateSharding)) {
+      return rewriter.notifyMatchFailure(
+          rotate, "Operand cannot take part in a halo exchange.");
     }
 
     auto bounds = getSpmdHaloShardBounds(fullSize, numDevicesAlongDimension);
@@ -2352,7 +2391,8 @@ struct MultiRotateCustomCallOptimize
     int64_t numDevicesAlongDimension =
         getNumDevicesAlongDimension(rotateSharding, rotateDimension, rotate);
 
-    if (numDevicesAlongDimension == 1) {
+    if (numDevicesAlongDimension == 1 ||
+        !isValidSpmdHaloOperand(rotate.getOperand(), rotateSharding)) {
       return lowerMultiRotateToRotates(rotate, rewriter);
     }
 
@@ -2425,7 +2465,8 @@ struct MultiPadCustomCallOptimize
     int64_t numDevicesAlongDimension =
         getNumDevicesAlongDimension(padSharding, padDimension, pad);
 
-    if (numDevicesAlongDimension == 1) {
+    if (numDevicesAlongDimension == 1 ||
+        !isValidSpmdHaloOperand(pad.getOperand(), padSharding)) {
       return failure();
     }
 
@@ -2575,13 +2616,9 @@ struct MultiSliceCustomCallOptimize
       return rewriter.notifyMatchFailure(slice,
                                          "Expected static ranked tensor type.");
     }
-    auto operandSharding = mlir::sdy::getSharding(customCallOperand);
-    if (!operandSharding) {
-      return rewriter.notifyMatchFailure(slice, "No operand shardings");
-    }
-    if (sliceSharding != operandSharding) {
-      return rewriter.notifyMatchFailure(slice,
-                                         "Mismatched input/output sharding");
+    if (!isValidSpmdHaloOperand(customCallOperand, sliceSharding)) {
+      return rewriter.notifyMatchFailure(
+          slice, "Operand cannot take part in a halo exchange.");
     }
 
     // Only lower to custom call if the cross-shard pattern is detected.
@@ -2725,7 +2762,8 @@ struct WrapCustomCallOptimize : public OpRewritePattern<enzymexla::WrapOp> {
     }
 
     auto bounds = getSpmdHaloShardBounds(fullSize, numDevicesAlongDimension);
-    if (bounds.lastShardSize <= 0 || leftAmount > bounds.lastShardSize ||
+    if (!isValidSpmdHaloOperand(wrap.getOperand(), rotateSharding) ||
+        bounds.lastShardSize <= 0 || leftAmount > bounds.lastShardSize ||
         rightAmount > bounds.lastShardSize) {
       auto concat =
           mlir::stablehlo::lowerWrap(wrap, rewriter, /*replace=*/true);
