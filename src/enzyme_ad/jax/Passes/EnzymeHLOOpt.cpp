@@ -16001,6 +16001,19 @@ struct PadPad : public CheckedOpRewritePattern<stablehlo::PadOp, PadPad> {
       return rewriter.notifyMatchFailure(op, "cannot combine interior padding");
     }
 
+    // A crop followed by a pad, or the reverse, is not a single pad.
+    auto sameSign = [](ArrayRef<int64_t> a, ArrayRef<int64_t> b) {
+      for (auto [x, y] : llvm::zip_equal(a, b)) {
+        if ((x > 0 && y < 0) || (x < 0 && y > 0))
+          return false;
+      }
+      return true;
+    };
+    if (!sameSign(op.getEdgePaddingLow(), definingPad.getEdgePaddingLow()) ||
+        !sameSign(op.getEdgePaddingHigh(), definingPad.getEdgePaddingHigh())) {
+      return rewriter.notifyMatchFailure(op, "edge paddings differ in sign");
+    }
+
     rewriter.replaceOpWithNewOp<stablehlo::PadOp>(
         op, definingPad.getOperand(), definingPad.getPaddingValue(),
         addLists(op.getEdgePaddingLowAttr(),
