@@ -12,15 +12,14 @@
 // CHECK:             %[[VAL_9:.*]] = stablehlo.slice %[[VAL_7]] [0:144, 1008:1016, 0:1008] : (tensor<144x1016x1008xf64>) -> tensor<144x8x1008xf64>
 // CHECK:             %[[VAL_10:.*]] = stablehlo.slice %[[VAL_8]] [0:8, 0:1008, 0:1008] : (tensor<144x1008x1008xf64>) -> tensor<8x1008x1008xf64>
 // CHECK:             %[[VAL_11:.*]] = stablehlo.slice %[[VAL_8]] [8:144, 0:1008, 0:1008] : (tensor<144x1008x1008xf64>) -> tensor<136x1008x1008xf64>
-// CHECK:             %[[VAL_12:.*]] = stablehlo.slice %[[VAL_11]] [0:128, 0:1008, 0:1008] : (tensor<136x1008x1008xf64>) -> tensor<128x1008x1008xf64>
-// CHECK:             %[[VAL_13:.*]] = stablehlo.slice %[[VAL_11]] [128:136, 0:1008, 0:1008] : (tensor<136x1008x1008xf64>) -> tensor<8x1008x1008xf64>
-// CHECK:             %[[VAL_14:.*]] = stablehlo.concatenate %[[VAL_12]], %[[VAL_13]], dim = 0 : (tensor<128x1008x1008xf64>, tensor<8x1008x1008xf64>) -> tensor<136x1008x1008xf64>
-// CHECK:             %[[VAL_15:.*]] = stablehlo.concatenate %[[VAL_10]], %[[VAL_14]], dim = 0 : (tensor<8x1008x1008xf64>, tensor<136x1008x1008xf64>) -> tensor<144x1008x1008xf64>
-// CHECK:             %[[VAL_16:.*]] = stablehlo.concatenate %[[VAL_15]], %[[VAL_9]], dim = 1 : (tensor<144x1008x1008xf64>, tensor<144x8x1008xf64>) -> tensor<144x1016x1008xf64>
-// CHECK:             %[[VAL_17:.*]] = stablehlo.concatenate %[[VAL_6]], %[[VAL_16]], dim = 1 : (tensor<144x8x1008xf64>, tensor<144x1016x1008xf64>) -> tensor<144x1024x1008xf64>
-// CHECK:             %[[VAL_18:.*]] = stablehlo.concatenate %[[VAL_17]], %[[VAL_5]], dim = 2 : (tensor<144x1024x1008xf64>, tensor<144x1024x8xf64>) -> tensor<144x1024x1016xf64>
-// CHECK:             %[[VAL_19:.*]] = stablehlo.concatenate %[[VAL_2]], %[[VAL_18]], dim = 2 : (tensor<144x1024x8xf64>, tensor<144x1024x1016xf64>) -> tensor<144x1024x1024xf64>
-// CHECK:             return %[[VAL_19]] : tensor<144x1024x1024xf64>
+// CHECK:             %[[VAL_12:.*]] = stablehlo.slice %[[VAL_11]] [128:136, 0:1008, 0:1008] : (tensor<136x1008x1008xf64>) -> tensor<8x1008x1008xf64>
+// CHECK:             %[[VAL_13:.*]] = stablehlo.concatenate %[[VAL_1]], %[[VAL_12]], dim = 0 : (tensor<128x1008x1008xf64>, tensor<8x1008x1008xf64>) -> tensor<136x1008x1008xf64>
+// CHECK:             %[[VAL_14:.*]] = stablehlo.concatenate %[[VAL_10]], %[[VAL_13]], dim = 0 : (tensor<8x1008x1008xf64>, tensor<136x1008x1008xf64>) -> tensor<144x1008x1008xf64>
+// CHECK:             %[[VAL_15:.*]] = stablehlo.concatenate %[[VAL_14]], %[[VAL_9]], dim = 1 : (tensor<144x1008x1008xf64>, tensor<144x8x1008xf64>) -> tensor<144x1016x1008xf64>
+// CHECK:             %[[VAL_16:.*]] = stablehlo.concatenate %[[VAL_6]], %[[VAL_15]], dim = 1 : (tensor<144x8x1008xf64>, tensor<144x1016x1008xf64>) -> tensor<144x1024x1008xf64>
+// CHECK:             %[[VAL_17:.*]] = stablehlo.concatenate %[[VAL_16]], %[[VAL_5]], dim = 2 : (tensor<144x1024x1008xf64>, tensor<144x1024x8xf64>) -> tensor<144x1024x1016xf64>
+// CHECK:             %[[VAL_18:.*]] = stablehlo.concatenate %[[VAL_2]], %[[VAL_17]], dim = 2 : (tensor<144x1024x8xf64>, tensor<144x1024x1016xf64>) -> tensor<144x1024x1024xf64>
+// CHECK:             return %[[VAL_18]] : tensor<144x1024x1024xf64>
 // CHECK:           }
 
   func.func @dus_concat_test2(
