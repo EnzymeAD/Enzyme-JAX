@@ -19864,6 +19864,8 @@ struct SelectCompIotaConstToDUS final
               sl.getOperand().getDefiningOp<stablehlo::IotaOp>()) {
         dimension = iota.getIotaDimension();
         start = sl.getStartIndices()[dimension];
+        if (sl.getStrides()[dimension] != 1)
+          return failure();
       }
     }
 
