@@ -18,10 +18,11 @@ func.func @partial_overlap_starts_aligned(%arg0: tensor<4x3xf32>, %arg1: tensor<
   return %1 : tensor<3x2xf32>
 }
 
-// CHECK: func.func @partial_overlap_starts_aligned(%arg0: tensor<4x3xf32>, %arg1: tensor<i32>, %arg2: tensor<i32>) -> tensor<3x2xf32> {
-// CHECK-NEXT:   %0 = stablehlo.slice %arg0 [0:3, 0:2] : (tensor<4x3xf32>) -> tensor<3x2xf32>
-// CHECK-NEXT:   return %0 : tensor<3x2xf32>
-// CHECK-NEXT: }
+// The runtime start clamps differently for the update and the slice, whose
+// sizes differ, so the slice cannot be read from the update.
+// CHECK: func.func @partial_overlap_starts_aligned(
+// CHECK: stablehlo.dynamic_update_slice
+// CHECK: stablehlo.dynamic_slice
 
 func.func @partial_overlap_starts_not_aligned(%arg0: tensor<8x3xf32>, %arg1: tensor<i32>) -> (tensor<3x2xf32>) {
   %cst = stablehlo.constant dense<0.000000e+00> : tensor<32x32xf32>
@@ -32,10 +33,11 @@ func.func @partial_overlap_starts_not_aligned(%arg0: tensor<8x3xf32>, %arg1: ten
   return %1 : tensor<3x2xf32>
 }
 
-// CHECK: func.func @partial_overlap_starts_not_aligned(%arg0: tensor<8x3xf32>, %arg1: tensor<i32>) -> tensor<3x2xf32> {
-// CHECK-NEXT:   %0 = stablehlo.slice %arg0 [3:6, 0:2] : (tensor<8x3xf32>) -> tensor<3x2xf32>
-// CHECK-NEXT:   return %0 : tensor<3x2xf32>
-// CHECK-NEXT: }
+// The runtime start clamps differently for the update and the slice, whose
+// sizes differ, so the slice cannot be read from the update.
+// CHECK: func.func @partial_overlap_starts_not_aligned(
+// CHECK: stablehlo.dynamic_update_slice
+// CHECK: stablehlo.dynamic_slice
 
 func.func @partial_overlap_starts_not_aligned_pad(%arg0: tensor<8x3xf32>, %arg1: tensor<i32>) -> (tensor<3x2xf32>) {
   %cst = stablehlo.constant dense<2.000000e+00> : tensor<32x32xf32>
@@ -46,12 +48,11 @@ func.func @partial_overlap_starts_not_aligned_pad(%arg0: tensor<8x3xf32>, %arg1:
   return %1 : tensor<3x2xf32>
 }
 
-// CHECK: func.func @partial_overlap_starts_not_aligned_pad(%arg0: tensor<8x3xf32>, %arg1: tensor<i32>) -> tensor<3x2xf32> {
-// CHECK-NEXT:   %cst = stablehlo.constant dense<2.000000e+00> : tensor<f32>
-// CHECK-NEXT:   %0 = stablehlo.slice %arg0 [0:1, 0:2] : (tensor<8x3xf32>) -> tensor<1x2xf32>
-// CHECK-NEXT:   %1 = stablehlo.pad %0, %cst, low = [2, 0], high = [0, 0], interior = [0, 0] : (tensor<1x2xf32>, tensor<f32>) -> tensor<3x2xf32>
-// CHECK-NEXT:   return %1 : tensor<3x2xf32>
-// CHECK-NEXT: }
+// The runtime start clamps differently for the update and the slice, whose
+// sizes differ, so the slice cannot be read from the update.
+// CHECK: func.func @partial_overlap_starts_not_aligned_pad(
+// CHECK: stablehlo.dynamic_update_slice
+// CHECK: stablehlo.dynamic_slice
 
 func.func @partial_overlap_starts_not_aligned_pad2(%arg0: tensor<8x3xf32>, %arg1: tensor<i32>) -> (tensor<9x2xf32>) {
   %cst = stablehlo.constant dense<3.000000e+00> : tensor<32x32xf32>
@@ -62,12 +63,11 @@ func.func @partial_overlap_starts_not_aligned_pad2(%arg0: tensor<8x3xf32>, %arg1
   return %1 : tensor<9x2xf32>
 }
 
-// CHECK: func.func @partial_overlap_starts_not_aligned_pad2(%arg0: tensor<8x3xf32>, %arg1: tensor<i32>) -> tensor<9x2xf32> {
-// CHECK-NEXT:   %cst = stablehlo.constant dense<3.000000e+00> : tensor<f32>
-// CHECK-NEXT:   %0 = stablehlo.slice %arg0 [1:8, 0:2] : (tensor<8x3xf32>) -> tensor<7x2xf32>
-// CHECK-NEXT:   %1 = stablehlo.pad %0, %cst, low = [0, 0], high = [2, 0], interior = [0, 0] : (tensor<7x2xf32>, tensor<f32>) -> tensor<9x2xf32>
-// CHECK-NEXT:   return %1 : tensor<9x2xf32>
-// CHECK-NEXT: }
+// The runtime start clamps differently for the update and the slice, whose
+// sizes differ, so the slice cannot be read from the update.
+// CHECK: func.func @partial_overlap_starts_not_aligned_pad2(
+// CHECK: stablehlo.dynamic_update_slice
+// CHECK: stablehlo.dynamic_slice
 
 func.func @partial_overlap_starts_not_aligned_cant_simplify(%input: tensor<32x32xf32>, %arg0: tensor<8x3xf32>, %arg1: tensor<i32>) -> (tensor<9x2xf32>) {
   %idx1 = stablehlo.constant dense<4> : tensor<i32>
