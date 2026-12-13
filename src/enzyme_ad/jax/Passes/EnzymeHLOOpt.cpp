@@ -26600,19 +26600,32 @@ struct WhilePadInductionReduction
   }
 };
 
+// The offset along dimension dim at which the dynamic_update_slice writes
+// when that start is constant. Starts that are out of range are clamped, as
+// the operation defines.
+static std::optional<int64_t>
+getClampedConstantStart(stablehlo::DynamicUpdateSliceOp dus, unsigned dim) {
+  DenseIntElementsAttr startattr;
+  if (!matchPattern(dus.getStartIndices()[dim], m_Constant(&startattr)))
+    return std::nullopt;
+  int64_t start = (*startattr.begin()).getSExtValue();
+  int64_t maxStart = dus.getOperand().getType().getShape()[dim] -
+                     dus.getUpdate().getType().getShape()[dim];
+  return std::clamp<int64_t>(start, 0, maxStart);
+}
+
 static bool mayReadMemoryWrittenTo(stablehlo::SliceOp slice,
                                    stablehlo::DynamicUpdateSliceOp DUS) {
 
   size_t i = 0;
-  for (auto &&[sstart, slimit, dstartv] :
-       llvm::zip(slice.getStartIndices(), slice.getLimitIndices(),
-                 DUS.getStartIndices())) {
-    DenseIntElementsAttr startattr;
-    if (!matchPattern(dstartv, m_Constant(&startattr))) {
+  for (auto &&[sstart, slimit] :
+       llvm::zip(slice.getStartIndices(), slice.getLimitIndices())) {
+    auto clampedStart = getClampedConstantStart(DUS, i);
+    if (!clampedStart) {
       i++;
       continue;
     }
-    int64_t dstart = (*startattr.begin()).getSExtValue();
+    int64_t dstart = *clampedStart;
     int64_t dlimit = dstart + DUS.getUpdate().getType().getShape()[i];
     i++;
     if (slimit <= dstart)
@@ -26627,14 +26640,13 @@ static bool mustReadMemoryWrittenTo(stablehlo::SliceOp slice,
                                     stablehlo::DynamicUpdateSliceOp DUS) {
 
   size_t i = 0;
-  for (auto &&[sstart, slimit, dstartv] :
-       llvm::zip(slice.getStartIndices(), slice.getLimitIndices(),
-                 DUS.getStartIndices())) {
-    DenseIntElementsAttr startattr;
-    if (!matchPattern(dstartv, m_Constant(&startattr))) {
+  for (auto &&[sstart, slimit] :
+       llvm::zip(slice.getStartIndices(), slice.getLimitIndices())) {
+    auto clampedStart = getClampedConstantStart(DUS, i);
+    if (!clampedStart) {
       return false;
     }
-    int64_t dstart = (*startattr.begin()).getSExtValue();
+    int64_t dstart = *clampedStart;
     int64_t dlimit = dstart + DUS.getUpdate().getType().getShape()[i];
     i++;
     if (sstart < dstart)
