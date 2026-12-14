@@ -21,6 +21,5 @@ func.func @branches(%out: memref<8xi32>, %a: i32, %b: i32, %c: i32) {
 // CHECK: Schedule:
 // CHECK-DAG: S0_affine_store[i0] : 2 <= i0 <= 5
 // CHECK-DAG: S2_affine_store[0]
-// CHECK-DAG: S4_affine_store[1]
-// CHECK-DAG: S4_affine_store[i0] : 6 <= i0 <= 7
+// CHECK-DAG: S4_affine_store[i0] : 0 <= i0 <= 7
 // CHECK: child:

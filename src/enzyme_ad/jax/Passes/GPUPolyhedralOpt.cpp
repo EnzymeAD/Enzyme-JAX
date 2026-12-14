@@ -17,7 +17,6 @@
 #include "mlir/Conversion/Polymer/Target/ISL.h"
 #endif
 
-#include "mlir/Conversion/AffineToStandard/AffineToStandard.h"
 #include "mlir/Dialect/Affine/Analysis/AffineAnalysis.h"
 #include "mlir/Dialect/Affine/Analysis/Utils.h"
 #include "mlir/Dialect/Affine/IR/AffineMemoryOpInterfaces.h"
@@ -28,7 +27,6 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
-#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/AffineMap.h"
 #include "mlir/IR/Builders.h"
@@ -39,7 +37,6 @@
 #include "mlir/IR/IntegerSet.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
-#include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -294,6 +291,38 @@ reverseLeadingParallelMembers(__isl_take isl_schedule_node *band,
   return newBand;
 }
 
+/// Whether every dependence in `allDeps` between instances that share the
+/// prefix schedule at `prefixNode` has zero distance along the partial
+/// schedule of `band`.
+static bool hasZeroDistanceAlong(__isl_keep isl_schedule_node *prefixNode,
+                                 __isl_keep isl_schedule_node *band,
+                                 __isl_keep isl_union_map *allDeps) {
+  if (!allDeps)
+    return false;
+  isl_union_map *prefix =
+      isl_schedule_node_get_prefix_schedule_relation(prefixNode);
+  isl_union_map *reversePrefix =
+      isl_union_map_reverse(isl_union_map_copy(prefix));
+  isl_union_map *samePrefix = isl_union_map_apply_range(prefix, reversePrefix);
+  isl_union_map *subDeps =
+      isl_union_map_intersect(isl_union_map_copy(allDeps), samePrefix);
+
+  isl_union_map *bandMap =
+      isl_schedule_node_band_get_partial_schedule_union_map(band);
+  isl_union_map *schedPairs =
+      isl_union_map_apply_domain(subDeps, isl_union_map_copy(bandMap));
+  schedPairs = isl_union_map_apply_range(schedPairs, bandMap);
+
+  isl_space *bandSpace = isl_schedule_node_band_get_space(band);
+  isl_map *idMap = isl_map_identity(isl_space_map_from_set(bandSpace));
+  idMap = isl_map_align_params(idMap, isl_union_map_get_space(schedPairs));
+  isl_union_map *idUmap = isl_union_map_from_map(idMap);
+  isl_bool zeroDelta = isl_union_map_is_subset(schedPairs, idUmap);
+  isl_union_map_free(schedPairs);
+  isl_union_map_free(idUmap);
+  return zeroDelta == isl_bool_true;
+}
+
 /// If `band` consists solely of `nPar` parallel dimensions (`totalMembers == nPar`),
 /// `seqTileSize > 1`, and its single child is a sequential band `seqBand`
 /// (`countLeadingCoincident(seqBand) == 0`, with `nSeq == 1` or `permutable`),
@@ -326,28 +355,7 @@ tryMergeSequentialChildBand(__isl_take isl_schedule_node *band, unsigned nPar,
     return band;
   }
 
-  isl_union_map *prefix = isl_schedule_node_get_prefix_schedule_relation(band);
-  isl_union_map *reversePrefix =
-      isl_union_map_reverse(isl_union_map_copy(prefix));
-  isl_union_map *samePrefix = isl_union_map_apply_range(prefix, reversePrefix);
-  isl_union_map *subDeps =
-      isl_union_map_intersect(isl_union_map_copy(allDeps), samePrefix);
-
-  isl_union_map *bandMap =
-      isl_schedule_node_band_get_partial_schedule_union_map(band);
-  isl_union_map *schedPairs =
-      isl_union_map_apply_domain(subDeps, isl_union_map_copy(bandMap));
-  schedPairs = isl_union_map_apply_range(schedPairs, bandMap);
-
-  isl_space *bandSpace = isl_schedule_node_band_get_space(band);
-  isl_map *idMap = isl_map_identity(isl_space_map_from_set(bandSpace));
-  idMap = isl_map_align_params(idMap, isl_union_map_get_space(schedPairs));
-  isl_union_map *idUmap = isl_union_map_from_map(idMap);
-  isl_bool zeroDelta = isl_union_map_is_subset(schedPairs, idUmap);
-  isl_union_map_free(schedPairs);
-  isl_union_map_free(idUmap);
-
-  if (zeroDelta != isl_bool_true) {
+  if (!hasZeroDistanceAlong(band, band, allDeps)) {
     isl_schedule_node_free(child);
     return band;
   }
@@ -553,6 +561,31 @@ mapBandToGPU(__isl_take isl_schedule_node *band, ArrayRef<int64_t> blockSizes,
 
   if (totalMembers > nPar)
     pointBand = isl_schedule_node_band_split(pointBand, nPar);
+
+  // `ConvertParallelToGPU1` expects the block-parallel loop directly inside
+  // the grid-parallel loop. Move the point-parallel band above the serial tile
+  // band when no dependence crosses threads, so each thread runs the serial
+  // tile loop on its own without synchronization.
+  bool hoistedPointBand = false;
+  if (totalMembers > nPar) {
+    isl_schedule_node *tileSeq =
+        isl_schedule_node_parent(isl_schedule_node_copy(pointBand));
+    if (hasZeroDistanceAlong(tileSeq, pointBand, allDeps)) {
+      isl_multi_union_pw_aff *tileSeqSched =
+          isl_schedule_node_band_get_partial_schedule(tileSeq);
+      isl_schedule_node_free(pointBand);
+      pointBand = isl_schedule_node_delete(tileSeq);
+      isl_schedule_node *pointSeq = isl_schedule_node_get_child(pointBand, 0);
+      isl_schedule_node_free(pointBand);
+      pointSeq =
+          isl_schedule_node_insert_partial_schedule(pointSeq, tileSeqSched);
+      pointBand = isl_schedule_node_parent(pointSeq);
+      hoistedPointBand = true;
+    } else {
+      isl_schedule_node_free(tileSeq);
+    }
+  }
+
   for (unsigned i = 0; i < nPar; ++i)
     pointBand = isl_schedule_node_band_member_set_ast_loop_type(
         pointBand, i, isl_ast_loop_atomic);
@@ -567,7 +600,7 @@ mapBandToGPU(__isl_take isl_schedule_node *band, ArrayRef<int64_t> blockSizes,
 
   // Walk back up to `band` (grid band) and insert `grid_parallel` mark.
   isl_schedule_node *cur = isl_schedule_node_parent(pointBand);
-  if (totalMembers > nPar)
+  if (totalMembers > nPar && !hoistedPointBand)
     cur = isl_schedule_node_parent(cur);
   isl_id *gridMark = isl_id_alloc(
       ctx, polymer::gridParallelMark,
@@ -1456,6 +1489,23 @@ private:
       }
     });
 
+    // `ScopStmt` drops enclosing `affine.if` ops whose else region holds the
+    // statement, so its domain over-approximates the executed instances.
+    // Re-apply those guards around the cloned statement.
+    SmallVector<Operation *, 8> allEnclosing;
+    affine::getEnclosingAffineOps(*origOp, &allEnclosing);
+    SmallVector<affine::AffineIfOp, 4> elseGuards;
+    for (Operation *enc : allEnclosing) {
+      auto ifOp = dyn_cast<affine::AffineIfOp>(enc);
+      if (ifOp && ifOp.getElseRegion().isAncestor(origOp->getParentRegion())) {
+        elseGuards.push_back(ifOp);
+        extValues.insert(ifOp.getOperands().begin(), ifOp.getOperands().end());
+      }
+    }
+    // Results defined under a re-applied guard would not dominate their uses.
+    if (!elseGuards.empty() && !origOp->use_empty())
+      return false;
+
     SmallVector<Operation *, 8> enclosing;
     foundStmt->getEnclosingAffineOps(enclosing);
 
@@ -1487,6 +1537,20 @@ private:
       }
     }
 
+    if (origOp->hasTrait<OpTrait::IsTerminator>())
+      return true;
+
+    OpBuilder::InsertionGuard insertionGuard(b);
+    for (affine::AffineIfOp ifOp : elseGuards) {
+      SmallVector<Value, 4> operands = llvm::map_to_vector(
+          ifOp.getOperands(),
+          [&](Value v) { return stmtMapping.lookupOrDefault(v); });
+      auto guard = affine::AffineIfOp::create(b, ifOp.getLoc(), TypeRange(),
+                                              ifOp.getIntegerSet(), operands,
+                                              /*withElseRegion=*/true);
+      b.setInsertionPointToStart(guard.getElseBlock());
+    }
+
     SmallVector<Operation *, 8> clonedOps;
     if (auto groupIf = dyn_cast<affine::AffineIfOp>(origOp);
         groupIf && groupIf->hasAttr(kStmtGroupAttr)) {
@@ -1494,8 +1558,6 @@ private:
         Operation *cloned = b.clone(inner, stmtMapping);
         clonedOps.push_back(cloned);
       }
-    } else if (origOp->hasTrait<OpTrait::IsTerminator>()) {
-      return true;
     } else {
       Operation *cloned = b.clone(*origOp, stmtMapping);
       cloned->removeAttr("polymer.stmt.name");
@@ -1930,37 +1992,6 @@ static LogicalResult scheduleAndTileRegion(Operation *rootOp,
   return success();
 }
 
-static LogicalResult lowerRegionAffineToSCF(Operation *rootOp) {
-  MLIRContext *ctx = rootOp->getContext();
-  RewritePatternSet patterns(ctx);
-  populateAffineToStdConversionPatterns(patterns);
-  populateAffineToVectorConversionPatterns(patterns);
-  affine::populateAffineExpandIndexOpsPatterns(patterns);
-
-  ConversionTarget target(*ctx);
-  target.addLegalDialect<arith::ArithDialect, memref::MemRefDialect,
-                         scf::SCFDialect, vector::VectorDialect,
-                         enzymexla::EnzymeXLADialect, func::FuncDialect>();
-  target.addIllegalDialect<affine::AffineDialect>();
-
-  if (failed(applyPartialConversion(rootOp, target, std::move(patterns))))
-    return failure();
-
-  // Hoist `ConstantLike` ops (such as `arith.constant` bounds materialized for
-  // inner `scf.parallel` block loops) out of `scf.parallel` to `rootOp` entry
-  // so `ConvertParallelToGPU1` sees only `memref.alloca` ops before `blockPop`.
-  Block &entry = rootOp->getRegion(0).front();
-  SmallVector<Operation *, 16> constantsToHoist;
-  rootOp->walk([&](Operation *op) {
-    if (op->getBlock() != &entry && op->hasTrait<OpTrait::ConstantLike>())
-      constantsToHoist.push_back(op);
-  });
-  for (Operation *cst : constantsToHoist)
-    cst->moveBefore(&entry.front());
-
-  return success();
-}
-
 } // namespace
 #endif // DISABLE_POLYMER
 
@@ -2016,13 +2047,6 @@ struct GPUPolyhedralOptPass
       if (reschedule) {
         if (failed(scheduleAndTileRegion(target, blockSizes, tileSize,
                                          maxSharedMemBytes))) {
-          signalPassFailure();
-          return;
-        }
-      }
-
-      if (lowerToSCF) {
-        if (failed(lowerRegionAffineToSCF(target))) {
           signalPassFailure();
           return;
         }

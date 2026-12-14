@@ -1865,7 +1865,6 @@ def GPUPolyhedralOptPass : Pass<"gpu-polyhedral-opt"> {
     "func::FuncDialect",
     "memref::MemRefDialect",
     "scf::SCFDialect",
-    "vector::VectorDialect",
   ];
   let options = [
     Option<"blockSizeX", "block-size-x", "int64_t", "16",
@@ -1880,8 +1879,6 @@ def GPUPolyhedralOptPass : Pass<"gpu-polyhedral-opt"> {
            "Cache capacity in bytes used by the ISL scheduler">,
     Option<"reschedule", "reschedule", "bool", "true",
            "Run ISL polyhedral scheduling and GPU tiling">,
-    Option<"lowerToSCF", "lower-to-scf", "bool", "false",
-           "Lower generated affine loops/accesses to SCF/MemRef for ConvertParallelToGPU">,
     Option<"processFuncs", "process-funcs", "bool", "false",
            "Also process func.func ops without gpu.polyhedral / gpu.par.kernel attrs">,
   ];

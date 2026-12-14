@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(gpu-polyhedral-opt{block-size-x=16 block-size-y=16 tile-size=16 lower-to-scf=true},convert-parallel-to-gpu1,gpu-kernel-outlining,convert-parallel-to-gpu2{backend=cuda})" | FileCheck %s
+// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(gpu-polyhedral-opt{block-size-x=16 block-size-y=16 tile-size=16},lower-affine,convert-parallel-to-gpu1,gpu-kernel-outlining,convert-parallel-to-gpu2{backend=cuda})" | FileCheck %s
 
 module {
   func.func @matmul_e2e(%A: memref<64x64xf32>, %B: memref<64x64xf32>, %C: memref<64x64xf32>) {
@@ -23,7 +23,15 @@ module {
 }
 
 // CHECK-LABEL: func.func @matmul_e2e
-// CHECK: gpu.launch_func
+// CHECK-DAG: %[[C4:.+]] = arith.constant 4 : index
+// CHECK-DAG: %[[C16:.+]] = arith.constant 16 : index
+// CHECK-DAG: %[[C1:.+]] = arith.constant 1 : index
+// CHECK: gpu.launch_func @{{.+}} blocks in (%[[C4]], %[[C4]], %[[C1]]) threads in (%[[C16]], %[[C16]], %[[C1]])
 // CHECK: gpu.module
 // CHECK: gpu.func @{{.+}} kernel
-// CHECK: gpu.thread_id
+// CHECK-DAG: gpu.block_id x
+// CHECK-DAG: gpu.block_id y
+// CHECK-DAG: gpu.thread_id x
+// CHECK-DAG: gpu.thread_id y
+// CHECK: scf.for
+// CHECK: scf.for
