@@ -75,26 +75,15 @@ void ScopStmt::initializeDomainAndEnclosingOps() {
   // enclosingOps list.
   affine::getEnclosingAffineOps(*op, &enclosingOps);
 
-  SmallVector<Operation *> domainOps;
-  SmallVector<affine::AffineIfOp> elseGuards;
-  for (Operation *ancestor : enclosingOps) {
-    auto ifOp = dyn_cast<affine::AffineIfOp>(ancestor);
-    if (ifOp && ifOp.getElseRegion().isAncestor(op->getParentRegion()))
-      elseGuards.push_back(ifOp);
-    else
-      domainOps.push_back(ancestor);
-  }
-  auto res = succeeded(getIndexSet(domainOps, &domain));
+  llvm::erase_if(enclosingOps, [&](Operation *affineOp) {
+    auto ifOp = dyn_cast<affine::AffineIfOp>(affineOp);
+    return ifOp && ifOp.hasElse() &&
+           ifOp.getElseRegion().isAncestor(op->getParentRegion());
+  });
+
+  auto res = succeeded(affine::getIndexSet(enclosingOps, &domain));
   (void)res;
   assert(res);
-
-  // Include operands used only by else guards. Their complements may be
-  // non-convex, so subtract them after conversion to ISL.
-  for (auto ifOp : elseGuards) {
-    auto guarded = domain;
-    guarded.addAffineIfOpDomain(ifOp);
-    domain.mergeAndAlignVarsWithOther(0, &guarded);
-  }
 
   // Symbol values, which could be a BlockArgument, or the result of DimOp or
   // IndexCastOp, or even an affine.apply. Here we limit the cases to be either
