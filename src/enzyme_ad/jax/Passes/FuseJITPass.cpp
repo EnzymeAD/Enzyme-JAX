@@ -7,6 +7,7 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/RegionUtils.h"
+#include "src/enzyme_ad/jax/BlockOpOrder.h"
 #include "src/enzyme_ad/jax/Dialect/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
 #include "src/enzyme_ad/jax/Passes/JITCallOrdering.h"
@@ -38,7 +39,7 @@ namespace {
 // the first one; a call that cannot join leaves the group unchanged.
 struct JITFusionInfo {
   LogicalResult tryAppend(enzymexla::JITCallOp call, LLVM::LLVMFuncOp func,
-                          bool hoistPureOps);
+                          bool hoistPureOps, BlockOpOrder &blockOrder);
 
   SmallVector<enzymexla::JITCallOp> fusionCalls;
   SmallVector<LLVM::LLVMFuncOp> fusionFuncs;
@@ -139,10 +140,11 @@ struct JITFusionExtension {
 // and null if `value` is already available before `op`. `value` must be used
 // in `op`'s block, which has SSA dominance, so any other definition is
 // available.
-static Operation *getLaterDefiningOp(Value value, Operation *op) {
+static Operation *getLaterDefiningOp(Value value, Operation *op,
+                                     BlockOpOrder &blockOrder) {
   Operation *defOp = value.getDefiningOp();
   if (!defOp || defOp->getBlock() != op->getBlock() ||
-      defOp->isBeforeInBlock(op))
+      blockOrder.isBeforeInBlock(defOp, op))
     return nullptr;
   return defOp;
 }
@@ -153,13 +155,14 @@ static Operation *getLaterDefiningOp(Value value, Operation *op) {
 static LogicalResult
 collectHoistableOps(Value value, Operation *firstOp, const JITFusionInfo &info,
                     llvm::SmallPtrSetImpl<Operation *> &newOps,
-                    SmallVectorImpl<Operation *> &opsToMove) {
+                    SmallVectorImpl<Operation *> &opsToMove,
+                    BlockOpOrder &blockOrder) {
   SmallVector<Value> worklist{value};
   while (!worklist.empty()) {
     Value current = worklist.pop_back_val();
     if (info.resultSlotMap.contains(current))
       return failure();
-    Operation *defOp = getLaterDefiningOp(current, firstOp);
+    Operation *defOp = getLaterDefiningOp(current, firstOp, blockOrder);
     if (!defOp)
       continue;
     if (!isMemoryEffectFree(defOp))
@@ -179,12 +182,12 @@ static LogicalResult validateFusionExtension(enzymexla::JITCallOp call,
                                              LLVM::LLVMFuncOp wrapperFunc,
                                              const JITFusionInfo &info,
                                              bool hoistPureOps,
-                                             JITFusionExtension &extension) {
+                                             JITFusionExtension &extension,
+                                             BlockOpOrder &blockOrder) {
   // Members move to the first one. The first call's own operands are already
   // available before it.
   Operation *firstOp =
       info.fusionCalls.empty() ? call : info.fusionCalls.front();
-
   auto layouts = dyn_cast_or_null<ArrayAttr>(call.getOperandLayoutsAttr());
   if (call.getOperandLayoutsAttr() &&
       (!layouts || layouts.size() != call.getNumOperands()))
@@ -239,9 +242,10 @@ static LogicalResult validateFusionExtension(enzymexla::JITCallOp call,
     if (hoistPureOps) {
       // Inputs computed between the calls move above the group.
       if (failed(collectHoistableOps(operand, firstOp, info, newOps,
-                                     extension.opsToMove)))
+                                     extension.opsToMove, blockOrder)))
         return failure();
-    } else if (Operation *defOp = getLaterDefiningOp(operand, firstOp)) {
+    } else if (Operation *defOp =
+                   getLaterDefiningOp(operand, firstOp, blockOrder)) {
       // MPI request initializers may be placed next to later calls. Only
       // operand-free constants can move; a late computed input ends the group.
       if (!isa<stablehlo::ConstantOp>(defOp) || defOp->getNumOperands() != 0)
@@ -301,11 +305,11 @@ static void commitFusionExtension(JITFusionInfo &info,
 }
 
 LogicalResult JITFusionInfo::tryAppend(enzymexla::JITCallOp call,
-                                       LLVM::LLVMFuncOp func,
-                                       bool hoistPureOps) {
+                                       LLVM::LLVMFuncOp func, bool hoistPureOps,
+                                       BlockOpOrder &blockOrder) {
   JITFusionExtension extension;
-  if (failed(
-          validateFusionExtension(call, func, *this, hoistPureOps, extension)))
+  if (failed(validateFusionExtension(call, func, *this, hoistPureOps, extension,
+                                     blockOrder)))
     return failure();
   commitFusionExtension(*this, call, func, extension);
   return success();
@@ -361,8 +365,8 @@ static void addRelatedCall(enzymexla::JITCallOp related, Block *block,
     worklist.push_back(related);
 }
 
-static JITFusionInfo
-collectDependencyFusionInfo(enzymexla::JITCallOp seedCall) {
+static JITFusionInfo collectDependencyFusionInfo(enzymexla::JITCallOp seedCall,
+                                                 BlockOpOrder &blockOrder) {
   // Collect the same-block component connected by direct JIT result/operand
   // edges. Unrelated calls are excluded even when they are adjacent.
   Block *block = seedCall->getBlock();
@@ -389,8 +393,8 @@ collectDependencyFusionInfo(enzymexla::JITCallOp seedCall) {
   for (Operation *op : seenCalls)
     components.push_back(cast<enzymexla::JITCallOp>(op));
   llvm::sort(components,
-             [](enzymexla::JITCallOp lhs, enzymexla::JITCallOp rhs) {
-               return lhs->isBeforeInBlock(rhs);
+             [&](enzymexla::JITCallOp lhs, enzymexla::JITCallOp rhs) {
+               return blockOrder.isBeforeInBlock(lhs, rhs);
              });
 
   // Split the component into runs of consecutive members that can all move to
@@ -411,7 +415,7 @@ collectDependencyFusionInfo(enzymexla::JITCallOp seedCall) {
           [](Operation &op) { return !isMemoryEffectFree(&op); });
       if (failed(func) || crossesEffect ||
           failed(group->tryAppend(call, func.value(),
-                                  /*hoistPureOps=*/false))) {
+                                  /*hoistPureOps=*/false, blockOrder))) {
         if (containsSeed())
           break;
         group.reset();
@@ -419,7 +423,8 @@ collectDependencyFusionInfo(enzymexla::JITCallOp seedCall) {
     }
     if (!group && succeeded(func)) {
       group.emplace();
-      if (failed(group->tryAppend(call, func.value(), /*hoistPureOps=*/false)))
+      if (failed(group->tryAppend(call, func.value(), /*hoistPureOps=*/false,
+                                  blockOrder)))
         group.reset();
     }
   }
@@ -442,7 +447,8 @@ static bool isAdjacentFusionCandidate(LLVM::LLVMFuncOp func) {
 // calls are hoisted above the run. `resume` is set to the op where the
 // scan for the next run should continue.
 static JITFusionInfo collectAdjacentFusionInfo(enzymexla::JITCallOp firstCall,
-                                               Operation *&resume) {
+                                               Operation *&resume,
+                                               BlockOpOrder &blockOrder) {
   JITFusionInfo info;
   resume = firstCall->getNextNode();
   if (mayBeGraphRegion(*firstCall->getParentRegion()))
@@ -463,7 +469,8 @@ static JITFusionInfo collectAdjacentFusionInfo(enzymexla::JITCallOp firstCall,
       continue;
     }
 
-    if (failed(info.tryAppend(call, func.value(), /*hoistPureOps=*/true)))
+    if (failed(info.tryAppend(call, func.value(), /*hoistPureOps=*/true,
+                              blockOrder)))
       break;
   }
 
@@ -513,7 +520,8 @@ getFusedSideEffectFreeAttr(ArrayRef<enzymexla::JITCallOp> fusionCalls) {
   return UnitAttr();
 }
 
-LogicalResult rewriteFusion(RewriterBase &rewriter, JITFusionInfo &fusionInfo) {
+LogicalResult rewriteFusion(RewriterBase &rewriter, JITFusionInfo &fusionInfo,
+                            BlockOpOrder &blockOrder) {
   SmallVector<enzymexla::JITCallOp> &fusionCalls = fusionInfo.fusionCalls;
   // The matched call may be any group member. Anchor on the first call, since
   // collection checked dominance and effects against it.
@@ -527,8 +535,8 @@ LogicalResult rewriteFusion(RewriterBase &rewriter, JITFusionInfo &fusionInfo) {
   // Collection has completed all checks; no IR moves on a failed match.
   // Hoisted ops keep their relative order so that they stay well-formed.
   SmallVector<Operation *> opsToMove = fusionInfo.opsToMove.takeVector();
-  llvm::sort(opsToMove, [](Operation *lhs, Operation *rhs) {
-    return lhs->isBeforeInBlock(rhs);
+  llvm::sort(opsToMove, [&](Operation *lhs, Operation *rhs) {
+    return blockOrder.isBeforeInBlock(lhs, rhs);
   });
   for (Operation *op : opsToMove)
     rewriter.moveOpBefore(op, firstCall);
@@ -637,15 +645,19 @@ LogicalResult rewriteFusion(RewriterBase &rewriter, JITFusionInfo &fusionInfo) {
 
 // fuses SSA-connected calls
 struct FuseDAG : public OpRewritePattern<enzymexla::JITCallOp> {
-  using OpRewritePattern<enzymexla::JITCallOp>::OpRewritePattern;
+  BlockOpOrder &blockOrder;
+  FuseDAG(MLIRContext *context, BlockOpOrder &blockOrder)
+      : OpRewritePattern<enzymexla::JITCallOp>(context),
+        blockOrder(blockOrder) {}
   void initialize() { setHasBoundedRewriteRecursion(); }
 
   LogicalResult matchAndRewrite(enzymexla::JITCallOp jitCallOp,
                                 PatternRewriter &rewriter) const override {
-    JITFusionInfo fusionInfo = collectDependencyFusionInfo(jitCallOp);
+    JITFusionInfo fusionInfo =
+        collectDependencyFusionInfo(jitCallOp, blockOrder);
     if (fusionInfo.fusionCalls.size() < 2)
       return failure();
-    return rewriteFusion(rewriter, fusionInfo);
+    return rewriteFusion(rewriter, fusionInfo, blockOrder);
   }
 };
 
@@ -653,7 +665,8 @@ static void fuseAdjacent(ModuleOp module) {
   SmallVector<Block *> blocks;
   module.walk([&](Block *block) { blocks.push_back(block); });
 
-  IRRewriter rewriter(module.getContext());
+  BlockOpOrder blockOrder;
+  IRRewriter rewriter(module.getContext(), &blockOrder);
   for (Block *block : blocks) {
     Operation *op = block->empty() ? nullptr : &block->front();
     while (op) {
@@ -664,10 +677,11 @@ static void fuseAdjacent(ModuleOp module) {
       }
       // `resume` is never a member or a hoisted op, so it survives the rewrite.
       Operation *resume = nullptr;
-      JITFusionInfo fusionInfo = collectAdjacentFusionInfo(call, resume);
+      JITFusionInfo fusionInfo =
+          collectAdjacentFusionInfo(call, resume, blockOrder);
       if (fusionInfo.fusionCalls.size() >= 2) {
         rewriter.setInsertionPoint(call);
-        (void)rewriteFusion(rewriter, fusionInfo);
+        (void)rewriteFusion(rewriter, fusionInfo, blockOrder);
       }
       op = resume;
     }
@@ -681,10 +695,12 @@ struct FuseJITPass : public impl::FuseJITPassBase<FuseJITPass> {
     MLIRContext *context = &getContext();
 
     if (dag) {
+      BlockOpOrder blockOrder;
       RewritePatternSet patterns(context);
-      patterns.add<FuseDAG>(context);
+      patterns.add<FuseDAG>(context, blockOrder);
       GreedyRewriteConfig config;
       config.setUseTopDownTraversal(top_down);
+      config.setListener(&blockOrder);
       if (failed(applyPatternsGreedily(getOperation(), std::move(patterns),
                                        config)))
         return signalPassFailure();

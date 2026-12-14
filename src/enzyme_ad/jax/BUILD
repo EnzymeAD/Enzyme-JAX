@@ -1667,6 +1667,7 @@ cc_library(
     ] + triton_copts + if_cuda(["-DENZYMEJAX_CUDA=1"]),
     visibility = ["//visibility:public"],
     deps = [
+        ":BlockOpOrder",
         ":CheckedRewrite",
         ":CommPassesIncGen",
         ":CudaTileExtDialect",
