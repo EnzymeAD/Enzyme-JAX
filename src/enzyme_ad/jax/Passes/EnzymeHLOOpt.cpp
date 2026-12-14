@@ -18843,20 +18843,22 @@ struct DUSSliceSimplify final
         rewriter, loc, preSliceOperand, preSliceUpdate, newDusIndices);
 
     for (auto slice : slices) {
-      SmallVector<int64_t> starts(slice.getStartIndices());
-      SmallVector<int64_t> sizes(slice.getResult().getType().getShape());
-      SmallVector<int64_t> limits;
-      starts = llvm::map_to_vector(llvm::zip(starts, ignoredStart),
-                                   [](auto p) -> int64_t {
-                                     auto &[s, i] = p;
-                                     assert(s >= i);
-                                     return s - i;
-                                   });
-      limits =
-          llvm::map_to_vector(llvm::zip(starts, sizes), [](auto p) -> int64_t {
-            auto &[start, size] = p;
-            return start + size;
-          });
+      // Shift the slice's own bounds by the ignored start. Its limit is kept
+      // rather than rebuilt from the result size, which is only right for
+      // unit strides.
+      SmallVector<int64_t> starts =
+          llvm::map_to_vector(llvm::zip(slice.getStartIndices(), ignoredStart),
+                              [](auto p) -> int64_t {
+                                auto &[s, i] = p;
+                                assert(s >= i);
+                                return s - i;
+                              });
+      SmallVector<int64_t> limits =
+          llvm::map_to_vector(llvm::zip(slice.getLimitIndices(), ignoredStart),
+                              [](auto p) -> int64_t {
+                                auto &[l, i] = p;
+                                return l - i;
+                              });
       rewriter.replaceOpWithNewOp<stablehlo::SliceOp>(
           slice, newDus, starts, limits, slice.getStrides());
     }
