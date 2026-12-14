@@ -133,6 +133,18 @@ struct ppcg_scop {
 
   isl_union_map *independence;
 
+  /// Pairs of access-tagged statement instances that are accesses of
+  /// commutative atomic read-modify-writes of the same kind: the dependences
+  /// between them are dropped.
+  isl_union_map *commutative_pairs;
+  /// The array elements that only commutative atomic read-modify-writes
+  /// access, left out of the live-in and live-out of the forced dependences.
+  isl_union_set *commutative_elements;
+  /// The statement instances of commutative atomic read-modify-writes, which
+  /// dead code elimination keeps: without their dependences between each
+  /// other, only the last update of an element would otherwise be live.
+  isl_union_set *commutative_instances;
+
   isl_union_map *dep_flow;
   isl_union_map *tagged_dep_flow;
   isl_union_map *atagged_dep_flow;

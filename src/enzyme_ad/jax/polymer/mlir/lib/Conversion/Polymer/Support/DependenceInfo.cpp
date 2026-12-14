@@ -19,6 +19,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
+
 #include "isl/aff.h"
 #include "isl/aff_type.h"
 #include "isl/ctx.h"
@@ -30,6 +31,7 @@
 #include "isl/union_map.h"
 #include "isl/union_map_type.h"
 #include "isl/union_set.h"
+#include <map>
 
 #include <cstdlib>
 
@@ -97,6 +99,69 @@ static __isl_give isl_map *tag(__isl_take isl_map *Relation, MemoryAccess *MA,
     return tag(Relation, MA->getId().release());
 
   return Relation;
+}
+
+/// Collect in `Pairs` the pairs of access-tagged statement instances of
+/// commutative atomic read-modify-writes of the same kind, in `Elements` the
+/// array elements that no other access accesses, and in `Instances` the
+/// statement instances of these read-modify-writes.
+static void collectCommutativeAccesses(Scop &S, isl_union_map *&Pairs,
+                                       isl_union_set *&Elements,
+                                       isl_union_set *&Instances) {
+  isl_space *Space = S.getParamSpace().release();
+  std::map<unsigned, isl_union_set *> TaggedByKind;
+  isl_union_set *Atomic = isl_union_set_empty(isl_space_copy(Space));
+  isl_union_set *Other = isl_union_set_empty(isl_space_copy(Space));
+  Instances = isl_union_set_empty(isl_space_copy(Space));
+  Pairs = isl_union_map_empty(Space);
+
+  for (ScopStmt &Stmt : S) {
+    for (MemoryAccess *MA : Stmt) {
+      isl_map *Acc = isl_map_intersect_domain(MA->getAccessRelation().release(),
+                                              Stmt.getDomain().release());
+      isl_union_set *Accessed =
+          isl_union_set_from_set(isl_map_range(isl_map_copy(Acc)));
+      if (!MA->ReductionKind) {
+        Other = isl_union_set_union(Other, Accessed);
+        isl_map_free(Acc);
+        continue;
+      }
+      Atomic = isl_union_set_union(Atomic, Accessed);
+      Instances = isl_union_set_union(
+          Instances, isl_union_set_from_set(isl_map_domain(isl_map_copy(Acc))));
+      isl_union_set *Tagged = isl_union_set_from_set(
+          isl_map_domain(tag(Acc, MA, Dependences::AL_Access)));
+      auto [It, Inserted] =
+          TaggedByKind.try_emplace(*MA->ReductionKind, Tagged);
+      if (!Inserted)
+        It->second = isl_union_set_union(It->second, Tagged);
+    }
+  }
+
+  for (auto &[Kind, Tagged] : TaggedByKind)
+    Pairs = isl_union_map_union(Pairs, isl_union_map_from_domain_and_range(
+                                           isl_union_set_copy(Tagged), Tagged));
+  Elements = isl_union_set_subtract(Atomic, Other);
+}
+
+/// Drop from the access-tagged dependences `Deps` those between commutative
+/// atomic read-modify-writes of the same kind.
+static __isl_give isl_union_map *
+subtractCommutativePairs(__isl_take isl_union_map *Deps, ppcg_scop *ps) {
+  if (!ps->commutative_pairs)
+    return Deps;
+  return isl_union_map_subtract(Deps,
+                                isl_union_map_copy(ps->commutative_pairs));
+}
+
+/// Leave the elements only commutative atomic read-modify-writes access out of
+/// `Accesses`.
+static __isl_give isl_union_map *
+subtractCommutativeElements(__isl_take isl_union_map *Accesses, ppcg_scop *ps) {
+  if (!ps->commutative_elements)
+    return Accesses;
+  return isl_union_map_subtract_range(
+      Accesses, isl_union_set_copy(ps->commutative_elements));
 }
 
 static void collectAsyncCopyInfo(Scop &S, isl_union_map *&CopyMustWrite,
@@ -793,7 +858,7 @@ static void compute_tagged_flow_dep_only(struct ppcg_scop *ps) {
   flow = isl_union_access_info_compute_flow(access);
   tagged_flow = isl_union_flow_get_may_dependence(flow);
   tagged_flow = subtractSameIterationTaggedDeps(tagged_flow, ps->tagger);
-  ps->tagged_dep_flow = tagged_flow;
+  ps->tagged_dep_flow = subtractCommutativePairs(tagged_flow, ps);
   live_in = isl_union_flow_get_may_no_source(flow);
   ps->live_in = project_out_tags(live_in);
   isl_union_flow_free(flow);
@@ -832,6 +897,7 @@ static void compute_order_dependences(struct ppcg_scop *ps) {
   shared_access = isl_union_flow_get_may_dependence(flow);
   isl_union_flow_free(flow);
   shared_access = subtractSameIterationTaggedDeps(shared_access, ps->tagger);
+  shared_access = subtractCommutativePairs(shared_access, ps);
 
   ps->tagged_dep_order = isl_union_map_copy(shared_access);
   ps->dep_order = isl_union_map_factor_domain(shared_access);
@@ -847,7 +913,7 @@ static void compute_forced_dependences(struct ppcg_scop *ps) {
   isl_union_flow *flow;
   isl_schedule *schedule;
 
-  exposed = isl_union_map_copy(ps->live_out);
+  exposed = subtractCommutativeElements(isl_union_map_copy(ps->live_out), ps);
   schedule = isl_schedule_copy(ps->schedule);
   access = isl_union_access_info_from_sink(exposed);
   access = isl_union_access_info_set_may_source(
@@ -862,7 +928,7 @@ static void compute_forced_dependences(struct ppcg_scop *ps) {
   access = isl_union_access_info_from_sink(
       isl_union_map_copy(ps->may_writes));
   access = isl_union_access_info_set_may_source(
-      access, isl_union_map_copy(ps->live_in));
+      access, subtractCommutativeElements(isl_union_map_copy(ps->live_in), ps));
   access = isl_union_access_info_set_schedule(access, schedule);
   flow = isl_union_access_info_compute_flow(access);
   live_in = isl_union_flow_get_may_dependence(flow);
@@ -978,6 +1044,7 @@ static void compute_dependences(struct ppcg_scop *scop) {
     isl_union_map *tagged_false = isl_union_flow_get_may_dependence(flow);
     isl_union_flow_free(flow);
     tagged_false = subtractSameIterationTaggedDeps(tagged_false, scop->tagger);
+    tagged_false = subtractCommutativePairs(tagged_false, scop);
     scop->dep_false =
         isl_union_map_coalesce(isl_union_map_factor_domain(tagged_false));
   } else {
@@ -1024,6 +1091,9 @@ static void eliminate_dead_code(struct ppcg_scop *ps) {
   isl_union_pw_multi_aff *tagger;
 
   live = isl_union_map_domain(isl_union_map_copy(ps->live_out));
+  if (ps->commutative_instances)
+    live = isl_union_set_union(live,
+                               isl_union_set_copy(ps->commutative_instances));
   if (ps->call && !isl_union_set_is_empty(ps->call)) {
     live = isl_union_set_union(live, isl_union_set_copy(ps->call));
     live = isl_union_set_coalesce(live);
@@ -1145,8 +1215,12 @@ static ppcg_scop *computeDeps(Scop &S,
   ps->independence = S.getIndependence().release();
 
   compute_tagger(ps);
-  if (level == polymer::Dependences::AL_Access)
+  if (level == polymer::Dependences::AL_Access) {
     ps->tagged_schedule = buildAccessOrderedTaggedSchedule(S, ps);
+    collectCommutativeAccesses(S, ps->commutative_pairs,
+                               ps->commutative_elements,
+                               ps->commutative_instances);
+  }
   compute_dependences(ps);
   eliminate_dead_code(ps);
   collect_order_dependences(S, ps);
@@ -1185,6 +1259,9 @@ void freePpcgScop(ppcg_scop *ps) {
   isl_union_pw_multi_aff_free(ps->tagger);
   isl_union_pw_multi_aff_free(ps->atagger);
   isl_union_map_free(ps->independence);
+  isl_union_map_free(ps->commutative_pairs);
+  isl_union_set_free(ps->commutative_elements);
+  isl_union_set_free(ps->commutative_instances);
   isl_union_map_free(ps->dep_flow);
   isl_union_map_free(ps->tagged_dep_flow);
   isl_union_map_free(ps->atagged_dep_flow);

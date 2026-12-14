@@ -183,6 +183,28 @@ mapToDimensionMUPA(__isl_take isl_union_set *uset, unsigned N) {
       mapToDimensionUPMA(uset, N));
 }
 
+/// Whether atomic read-modify-writes of `kind` commute with each other, so that
+/// they need no order between them.
+static bool isCommutativeAtomic(arith::AtomicRMWKind kind) {
+  switch (kind) {
+  case arith::AtomicRMWKind::addf:
+  case arith::AtomicRMWKind::addi:
+  case arith::AtomicRMWKind::mulf:
+  case arith::AtomicRMWKind::muli:
+  case arith::AtomicRMWKind::maximumf:
+  case arith::AtomicRMWKind::minimumf:
+  case arith::AtomicRMWKind::maxs:
+  case arith::AtomicRMWKind::mins:
+  case arith::AtomicRMWKind::maxu:
+  case arith::AtomicRMWKind::minu:
+  case arith::AtomicRMWKind::andi:
+  case arith::AtomicRMWKind::ori:
+    return true;
+  default:
+    return false;
+  }
+}
+
 static bool isMark(isl_id *id, StringRef mark) {
   return mark.str() == isl_id_get_name(id);
 }
@@ -1841,7 +1863,7 @@ void IslScop::rescopeStatements(
         LLVM_DEBUG(isl_map_dump(rescopedAccRel.get()));
         newStmt.memoryAccesses.push_back(
             new MemoryAccess{ma->Id, rescopedAccRel, ma->Kind, ma->AccType,
-                             ma->getScopArrayInfo()});
+                             ma->getScopArrayInfo(), ma->ReductionKind});
       }
 
       nested->removeAttr("polymer.stmt.name");
@@ -2030,11 +2052,16 @@ IslScopBuilder::build(Operation *f, bool allowScfIfConditionalWritesAsMay) {
           map = rmw.getMap();
           vMap.reset(map, indices);
           addLoad(rmw.getValue(), polymer::MemoryAccess::MT_Value, unitVMap);
+          size_t firstMemrefAccess = stmt.size();
           addLoad(memref, polymer::MemoryAccess::MT_Array, vMap);
           if (conditionalWritesAsMay)
             addMayStore(memref, polymer::MemoryAccess::MT_Array, vMap);
           else
             addMustStore(memref, polymer::MemoryAccess::MT_Array, vMap);
+          if (isCommutativeAtomic(rmw.getKind()))
+            for (auto it = stmt.begin() + firstMemrefAccess; it != stmt.end();
+                 ++it)
+              (*it)->ReductionKind = static_cast<unsigned>(rmw.getKind());
           addMustStore(rmw.getResult(), polymer::MemoryAccess::MT_Value,
                        unitVMap);
           return true;

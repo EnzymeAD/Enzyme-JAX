@@ -17,6 +17,8 @@
 #include "polly/ScopInfo.h"
 #include "polly/Support/ScopHelper.h"
 
+#include <optional>
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -97,15 +99,20 @@ public:
   };
 
   MemoryAccess(isl::id Id, isl::map AccessRelation, MemoryKind Kind,
-               AccessType AccType, ScopArrayInfo *AI)
+               AccessType AccType, ScopArrayInfo *AI,
+               std::optional<unsigned> ReductionKind = std::nullopt)
       : Id(Id), AccessRelation(AccessRelation), Kind(Kind), AccType(AccType),
-        AI(AI) {}
+        AI(AI), ReductionKind(ReductionKind) {}
 
   isl::id Id;
   isl::map AccessRelation;
   MemoryKind Kind;
   AccessType AccType;
   ScopArrayInfo *AI;
+  /// For the read and write of a commutative atomic read-modify-write, its
+  /// kind (an `arith::AtomicRMWKind`): such accesses of the same kind need no
+  /// order between them.
+  std::optional<unsigned> ReductionKind;
 
   isl::map getAccessRelation() { return AccessRelation; }
   ScopArrayInfo *getScopArrayInfo() const { return AI; }
