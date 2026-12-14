@@ -1,4 +1,5 @@
 // RUN: enzymexlamlir-opt %s --gpu-polyhedral-opt="block-size-x=16 block-size-y=16" | FileCheck %s
+// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(func.func(gpu-polyhedral-opt{block-size-x=16 block-size-y=16}))" | FileCheck %s
 
 module {
   func.func @transpose(%in: memref<64x64xf32>, %out: memref<64x64xf32>) {

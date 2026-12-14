@@ -2028,10 +2028,9 @@ struct GPUPolyhedralOptPass
       return WalkResult::advance();
     };
 
-    if (isa<enzymexla::GPUWrapperOp, func::FuncOp>(moduleOrRoot))
-      considerOp(moduleOrRoot);
-    else
-      moduleOrRoot->walk(considerOp);
+    // Walk in pre-order, also when the pass is anchored on a function, so that
+    // the wrappers of a function are visited after the function itself.
+    moduleOrRoot->walk<WalkOrder::PreOrder>(considerOp);
 
     SmallVector<int64_t, 3> blockSizes;
     if (blockSizeX > 0)
