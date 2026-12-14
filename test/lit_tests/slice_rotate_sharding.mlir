@@ -19,16 +19,13 @@ func.func @slice_rotate_preserves_sharding(%arg0: tensor<8x16x32xf32> {sdy.shard
 
 // -----
 
-// SliceRotate's BlockArgument fallback: inside a stablehlo.while body, the
-// loop-carried block argument has no direct sdy.sharding attribute; SliceRotate
-// propagates the common sharding of the candidate RotateOps onto the hoisted
-// RotateOp, and RotateSpmdOptimize resolves the while block argument's sharding
-// from its sharded init operand.
+// The same inside a stablehlo.while body: the loop-carried block argument has
+// the sharding of the matching result of the loop.
 sdy.mesh @mesh = <["x"=2, "y"=2]>
-func.func @slice_rotate_while_block_arg_fallback(%arg0: tensor<8x16x32xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}, {"x"}]>}) -> tensor<8x16x32xf32> {
+func.func @slice_rotate_while_block_arg(%arg0: tensor<8x16x32xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}, {"x"}]>}) -> tensor<8x16x32xf32> {
   %c0 = stablehlo.constant dense<0> : tensor<i32>
   %c1 = stablehlo.constant dense<1> : tensor<i32>
-  %res:2 = stablehlo.while(%iter0 = %c0, %iter1 = %arg0) : tensor<i32>, tensor<8x16x32xf32>
+  %res:2 = stablehlo.while(%iter0 = %c0, %iter1 = %arg0) : tensor<i32>, tensor<8x16x32xf32> attributes {sdy.sharding = #sdy.sharding_per_value<[<@mesh, []>, <@mesh, [{}, {"y"}, {"x"}]>]>}
     cond {
       %cond = stablehlo.compare LT, %iter0, %c1 : (tensor<i32>, tensor<i32>) -> tensor<i1>
       stablehlo.return %cond : tensor<i1>
@@ -44,7 +41,7 @@ func.func @slice_rotate_while_block_arg_fallback(%arg0: tensor<8x16x32xf32> {sdy
   return %res#1 : tensor<8x16x32xf32>
 }
 
-// CHECK-LABEL: func.func @slice_rotate_while_block_arg_fallback
+// CHECK-LABEL: func.func @slice_rotate_while_block_arg
 // CHECK: stablehlo.while(%{{.+}} = %{{.+}}, %[[IT:.+]] = %arg0)
 // CHECK: do {
 // CHECK: %[[MR:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%[[IT]]) {backend_config = "dimension=1,left_amount=1,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {"x"}]>, <@mesh, [{}, {"y"}, {"x"}]>]>}
