@@ -1,5 +1,6 @@
 # -*clang- Python -*-
 
+import inspect
 import os
 import platform
 import re
@@ -19,7 +20,15 @@ config.name = "Enzyme-JaX"
 # For now we require '&&' between commands, until they get globally killed and
 # the test runner updated.
 execute_external = platform.system() != "Windows"
-config.test_format = lit.formats.ShTest(execute_external, force_execute_external=True)
+_shtest_params = inspect.signature(lit.formats.ShTest.__init__).parameters
+if "force_execute_external" in _shtest_params:
+    config.test_format = lit.formats.ShTest(
+        execute_external, force_execute_external=True
+    )
+elif "execute_external" in _shtest_params:
+    config.test_format = lit.formats.ShTest(execute_external)
+else:
+    config.test_format = lit.formats.ShTest()
 
 # suffixes: A list of file extensions to treat as test files.
 config.suffixes = [".pyt", ".mlir"]
