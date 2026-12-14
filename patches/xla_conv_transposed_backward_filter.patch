@@ -274,14 +274,14 @@ diff --git a/xla/hlo/transforms/simplifiers/BUILD b/xla/hlo/transforms/simplifie
 index 4eb2893..34174f0 100644
 --- a/xla/hlo/transforms/simplifiers/BUILD
 +++ b/xla/hlo/transforms/simplifiers/BUILD
-@@ -590,6 +590,7 @@ cc_library(
+@@ -607,6 +607,7 @@ cc_library(
      copts = tsl_copts(),
      deps = [
          "//xla:util",
 +        "//xla:window_util",
+         "//xla:xla_data_proto_cc",
          "//xla/hlo/ir:hlo",
          "//xla/hlo/pass:hlo_pass",
-         "//xla/service:hlo_creation_utils",
 diff --git a/xla/hlo/transforms/simplifiers/conv_operand_swapper.cc b/xla/hlo/transforms/simplifiers/conv_operand_swapper.cc
 index 34b44e1..d6f86be 100644
 --- a/xla/hlo/transforms/simplifiers/conv_operand_swapper.cc
@@ -294,7 +294,7 @@ index 34b44e1..d6f86be 100644
  #include <cstdint>
  
  #include "absl/container/flat_hash_set.h"
-@@ -24,10 +25,12 @@ limitations under the License.
+@@ -24,11 +25,13 @@ limitations under the License.
  #include "xla/hlo/ir/hlo_casting_utils.h"
  #include "xla/hlo/ir/hlo_instruction.h"
  #include "xla/hlo/ir/hlo_instructions.h"
@@ -304,6 +304,7 @@ index 34b44e1..d6f86be 100644
  #include "xla/tsl/platform/statusor.h"
  #include "xla/util.h"
 +#include "xla/window_util.h"
+ #include "xla/xla_data.pb.h"
  
  namespace xla {
  
@@ -478,8 +479,7 @@ diff --git a/xla/service/cpu/cpu_compiler.cc b/xla/service/cpu/cpu_compiler.cc
 index 8e5681b..664c320 100644
 --- a/xla/service/cpu/cpu_compiler.cc
 +++ b/xla/service/cpu/cpu_compiler.cc
-@@ -960,6 +960,11 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
- 
+@@ -857,5 +857,10 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
    pipeline.AddPass(CreateSimplificationPipeline("simplification", module,
                                                  use_onednn_custom_call));
 +  // AlgebraicSimplifier's operand swapper can produce convolutions with
@@ -488,8 +488,8 @@ index 8e5681b..664c320 100644
 +  // simplification pipeline folds the resulting transposes.
 +  pipeline.AddPass<ConvCanonicalization>(target_machine_features);
  
-   // Scatter expander is sandwiched between two simplification pipelines to
-   // enable constant folding with the original scatter instructions (which is
+   // Expand shuffles after DynamicPadder and initial simplification so
+   // algebraic simplification and constant folding see the original kShuffle.
 diff --git a/xla/service/cpu/cpu_compiler_internals_test.cc b/xla/service/cpu/cpu_compiler_internals_test.cc
 index f275355..67b7269 100644
 --- a/xla/service/cpu/cpu_compiler_internals_test.cc
