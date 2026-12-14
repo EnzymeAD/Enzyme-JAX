@@ -926,21 +926,23 @@ SliceToBatchBase::matchAndRewriteImpl(stablehlo::SliceOp sliceOp,
   auto sortedRelated = mlir::topologicalSort(relatedOpsInRange);
   auto sortedPostOps = mlir::topologicalSort(postOps);
 
-  // Move all ops in order: preOps, then relatedOps, then postOps
-  // Strategy: insert all ops just before rangeEnd in reverse order
+  // Move all ops in order: preOps, then relatedOps, then postOps.
+  // Update blockOrder directly rather than calling rewriter.moveOpBefore so
+  // unrelated ops are not re-queued onto the greedy worklist.
   Operation *insertionPoint = &*rangeEnd;
-  for (Operation *op : llvm::reverse(sortedPostOps)) {
+  auto moveBeforePoint = [&](Operation *op) {
     op->moveBefore(insertionPoint);
+    if (blockOrder)
+      blockOrder->notifyOperationInserted(
+          op, OpBuilder::InsertPoint(block, block->end()));
     insertionPoint = op;
-  }
-  for (Operation *op : llvm::reverse(sortedRelated)) {
-    op->moveBefore(insertionPoint);
-    insertionPoint = op;
-  }
-  for (Operation *op : llvm::reverse(sortedPreOps)) {
-    op->moveBefore(insertionPoint);
-    insertionPoint = op;
-  }
+  };
+  for (Operation *op : llvm::reverse(sortedPostOps))
+    moveBeforePoint(op);
+  for (Operation *op : llvm::reverse(sortedRelated))
+    moveBeforePoint(op);
+  for (Operation *op : llvm::reverse(sortedPreOps))
+    moveBeforePoint(op);
 
   // The last related op is now the insertion point
   rewriter.setInsertionPoint(lastRelatedOp);
@@ -4641,7 +4643,8 @@ namespace enzyme {
 
 void populateAutoBatchingPassPatterns(RewritePatternSet &patterns,
                                       MLIRContext *ctx,
-                                      AutoBatchingPassPipelineOptions options) {
+                                      AutoBatchingPassPipelineOptions options,
+                                      BlockOpOrder *blockOrder) {
   if (options.enableSliceToBatch) {
     patterns
         .add<SliceToBatch<stablehlo::DotGeneralOp>,
@@ -4656,7 +4659,7 @@ void populateAutoBatchingPassPatterns(RewritePatternSet &patterns,
              SliceToBatch<stablehlo::ScatterOp>,
              SliceToBatchWithReshapeLikeCheck<stablehlo::BroadcastInDimOp>,
              SliceToBatchWithReshapeLikeCheck<stablehlo::TransposeOp>,
-             SliceToBatchElementwise>(ctx);
+             SliceToBatchElementwise>(ctx, PatternBenefit(1), blockOrder);
   }
 
   if (options.enableConcatInsertDimToBatch) {
