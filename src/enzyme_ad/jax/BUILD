@@ -1064,6 +1064,24 @@ gentbl_cc_library(
 )
 
 cc_library(
+    name = "BlockOpOrder",
+    srcs = ["BlockOpOrder.cpp"],
+    hdrs = ["BlockOpOrder.h"],
+    copts = [
+        "-Werror=implicit-fallthrough",
+        "-Werror=switch",
+        "-Werror=unused-variable",
+        "-Werror=unused-result",
+        "-Werror=unused-but-set-variable",
+        "-Werror=return-type",
+    ],
+    deps = [
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+    ],
+)
+
+cc_library(
     name = "CheckedRewrite",
     hdrs = ["CheckedRewrite.h"],
     deps = [
