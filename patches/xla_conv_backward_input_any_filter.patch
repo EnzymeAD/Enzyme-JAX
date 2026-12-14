@@ -1,5 +1,5 @@
---- a/xla/service/gpu/conv_utils.cc
-+++ b/xla/service/gpu/conv_utils.cc
+--- a/xla/backends/gpu/hlo/utils/conv_utils.cc
++++ b/xla/backends/gpu/hlo/utils/conv_utils.cc
 @@ -325,16 +325,24 @@
    //
    // OR

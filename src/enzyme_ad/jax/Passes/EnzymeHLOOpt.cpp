@@ -54,6 +54,7 @@
 
 #include "Interfaces/AutoDiffTypeInterface.h"
 
+#include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
@@ -329,7 +330,8 @@ public:
       return false;
 
     return a.starts()[dim] == b.starts()[dim] &&
-           a.limits()[dim] == b.limits()[dim];
+           a.limits()[dim] == b.limits()[dim] &&
+           a.strides()[dim] == b.strides()[dim];
   }
 
   static bool isPrefixInDim(const StaticSlice &a, const StaticSlice &b,
@@ -3328,6 +3330,11 @@ static bool isTransposeReshapeLikeBroadcast(stablehlo::BroadcastInDimOp op) {
   return false;
 }
 
+static bool isTransposeReshapeLikeBroadcast(Operation *op) {
+  auto bcast = dyn_cast_or_null<stablehlo::BroadcastInDimOp>(op);
+  return bcast && isTransposeReshapeLikeBroadcast(bcast);
+}
+
 // reshape(gather(x, idx)) where every slice is one element (no offset
 // dimensions) and nothing is batched: the gather reads x at each position of
 // the index grid, so its reshape is the gather at the reshaped grid, with the
@@ -4728,17 +4735,20 @@ private:
     auto reduceInfo = matchAndRewriteReduce(op, rewriter, pad, input);
     Value res = reduceInfo.res;
 
-    // compute padValue ^ numElementsReduced and multiply this to the result
     auto cType = RankedTensorType::get(
         {}, cast<RankedTensorType>(pad.getPaddingValue().getType())
                 .getElementType());
-    auto mulConst = stablehlo::PowOp::create(
-        rewriter, op.getLoc(), pad.getPaddingValue(),
-        stablehlo::ConstantOp::create(
-            rewriter, op.getLoc(), cType,
-            cast<ElementsAttr>(
-                makeAttr(cType, reduceInfo.numElementsReduced))));
-    res = stablehlo::MulOpCreate(rewriter, op.getLoc(), res, mulConst);
+
+    if (reduceInfo.numElementsReduced > 0) {
+      // compute padValue ^ numElementsReduced and multiply this to the result
+      auto mulConst = stablehlo::PowOp::create(
+          rewriter, op.getLoc(), pad.getPaddingValue(),
+          stablehlo::ConstantOp::create(
+              rewriter, op.getLoc(), cType,
+              cast<ElementsAttr>(
+                  makeAttr(cType, reduceInfo.numElementsReduced))));
+      res = stablehlo::MulOpCreate(rewriter, op.getLoc(), res, mulConst);
+    }
 
     if (reduceInfo.needsPostPad) {
       auto padRowExponent = stablehlo::ConstantOp::create(
@@ -4767,20 +4777,22 @@ private:
         {}, cast<RankedTensorType>(pad.getPaddingValue().getType())
                 .getElementType());
 
-    Attribute padValAttr;
-    bool padValConst =
-        matchPattern(pad.getPaddingValue(), m_Constant(&padValAttr));
-    if (!padValConst || (!matchPattern(padValAttr, m_AnyZeroFloat()) &&
-                         !matchPattern(padValAttr, m_AnyZeroComplex()) &&
-                         !matchPattern(padValAttr, m_Zero()))) {
-      // compute padValue * numElementsReduced and add this to the result
-      auto mulConst = stablehlo::MulOp::create(
-          rewriter, op.getLoc(), pad.getPaddingValue(),
-          stablehlo::ConstantOp::create(
-              rewriter, op.getLoc(), cType,
-              cast<ElementsAttr>(
-                  makeAttr(cType, reduceInfo.numElementsReduced))));
-      res = stablehlo::AddOpCreate(rewriter, op.getLoc(), res, mulConst);
+    if (reduceInfo.numElementsReduced > 0) {
+      Attribute padValAttr;
+      bool padValConst =
+          matchPattern(pad.getPaddingValue(), m_Constant(&padValAttr));
+      if (!padValConst || (!matchPattern(padValAttr, m_AnyZeroFloat()) &&
+                           !matchPattern(padValAttr, m_AnyZeroComplex()) &&
+                           !matchPattern(padValAttr, m_Zero()))) {
+        // compute padValue * numElementsReduced and add this to the result
+        auto mulConst = stablehlo::MulOp::create(
+            rewriter, op.getLoc(), pad.getPaddingValue(),
+            stablehlo::ConstantOp::create(
+                rewriter, op.getLoc(), cType,
+                cast<ElementsAttr>(
+                    makeAttr(cType, reduceInfo.numElementsReduced))));
+        res = stablehlo::AddOpCreate(rewriter, op.getLoc(), res, mulConst);
+      }
     }
 
     if (reduceInfo.needsPostPad) {
@@ -4810,10 +4822,14 @@ private:
     for (auto en : llvm::enumerate(operandShape)) {
       if (llvm::is_contained(op.getDimensions(), en.index()))
         continue;
-      low.push_back(pad.getEdgePaddingLow()[en.index()]);
-      high.push_back(pad.getEdgePaddingHigh()[en.index()]);
-      inner.push_back(pad.getInteriorPadding()[en.index()]);
-      needsPostPad = true;
+      int64_t lowPad = pad.getEdgePaddingLow()[en.index()];
+      int64_t highPad = pad.getEdgePaddingHigh()[en.index()];
+      int64_t interiorPad = pad.getInteriorPadding()[en.index()];
+      low.push_back(lowPad);
+      high.push_back(highPad);
+      inner.push_back(interiorPad);
+      if (lowPad != 0 || highPad != 0 || interiorPad != 0)
+        needsPostPad = true;
     }
     auto paddedShape = cast<RankedTensorType>(pad.getType()).getShape();
     int64_t numElementsPerPadRow = 1;
@@ -4894,17 +4910,24 @@ struct ConvertConvertFloat final
       return failure();
 
     auto prev = conv0.getOperand();
-    if (isa<FloatType>(prev.getType().getElementType()) &&
-        isa<FloatType>(op.getType().getElementType()) &&
-        isa<FloatType>(conv0.getType().getElementType())) {
-      if (prev.getType() == op.getType()) {
-        rewriter.replaceOp(op, prev);
-        return success();
-      }
-      rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, op.getType(), prev);
+    auto prevTy = dyn_cast<FloatType>(prev.getType().getElementType());
+    auto midTy = dyn_cast<FloatType>(conv0.getType().getElementType());
+    if (!prevTy || !midTy || !isa<FloatType>(op.getType().getElementType()))
+      return failure();
+
+    // Fold only when the first convert is lossless (modulo NaN payloads),
+    // preserving observable rounding and double rounding.
+    if (!llvm::APFloatBase::isLosslesslyConvertibleTo(
+            prevTy.getFloatSemantics(), midTy.getFloatSemantics(),
+            /*IgnoreNaNs=*/true))
+      return rewriter.notifyMatchFailure(op, "intermediate convert is lossy");
+
+    if (prev.getType() == op.getType()) {
+      rewriter.replaceOp(op, prev);
       return success();
     }
-    return failure();
+    rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, op.getType(), prev);
+    return success();
   }
 };
 
@@ -5344,19 +5367,33 @@ struct ConcatSliceStack final
     return matchWindows(op, rewriter);
   }
 
-  // Every operand a single window of the same value, read through the same
-  // views.
-  LogicalResult matchSame(stablehlo::ConcatenateOp op,
-                          PatternRewriter &rewriter) const {
-    int64_t n = op.getNumOperands();
-    if (n < 2)
-      return failure();
-    int64_t d = op.getDimension();
+  // Whether matchSame rewrites a concatenate of `operands` along `d`.
+  static bool stacksSameWindows(ArrayRef<Value> operands, int64_t d) {
+    SameWindows same;
+    return matchSameWindows(operands, d, same);
+  }
 
-    // The slices, seen through views every operand applies (outermost first).
+  // What matchSame matches: the views every operand applies to its slice
+  // (outermost first), the slices, the dimension of the sliced value the
+  // windows move along, and by how much from one operand to the next.
+  struct SameWindows {
     SmallVector<Operation *> views;
     SmallVector<stablehlo::SliceOp> slices;
-    for (auto [k, operand] : llvm::enumerate(op.getOperands())) {
+    int64_t e, step;
+  };
+
+  // Every operand a single window of the same value, read through the same
+  // views.
+  static bool matchSameWindows(ArrayRef<Value> operands, int64_t d,
+                               SameWindows &same) {
+    int64_t n = operands.size();
+    if (n < 2)
+      return false;
+
+    // The slices, seen through views every operand applies (outermost first).
+    SmallVector<Operation *> &views = same.views;
+    SmallVector<stablehlo::SliceOp> &slices = same.slices;
+    for (auto [k, operand] : llvm::enumerate(operands)) {
       Value v = operand;
       for (size_t level = 0;; level++) {
         if (k != 0 && level == views.size())
@@ -5365,7 +5402,7 @@ struct ConcatSliceStack final
         if (!view || !isView(view)) {
           // Every operand applies all the first's views.
           if (k != 0)
-            return failure();
+            return false;
           break;
         }
         if (k == 0)
@@ -5375,17 +5412,17 @@ struct ConcatSliceStack final
                      views[level]->getAttrDictionary() ||
                  view->getResultTypes() != views[level]->getResultTypes() ||
                  view->getOperandTypes() != views[level]->getOperandTypes())
-          return failure();
+          return false;
         v = view->getOperand(0);
       }
       auto slice = v.getDefiningOp<stablehlo::SliceOp>();
       if (!slice)
-        return failure();
+        return false;
       slices.push_back(slice);
     }
-    auto reshaped = cast<RankedTensorType>(op.getOperands()[0].getType());
+    auto reshaped = cast<RankedTensorType>(operands[0].getType());
     if (!views.empty() && reshaped.getDimSize(d) != 1)
-      return failure();
+      return false;
     stablehlo::SliceOp first = slices[0], second = slices[1];
     Value x = first.getOperand();
     ArrayRef<int64_t> shape = cast<RankedTensorType>(x.getType()).getShape();
@@ -5397,27 +5434,48 @@ struct ConcatSliceStack final
       if (first.getStartIndices()[i] == second.getStartIndices()[i])
         continue;
       if (e != -1)
-        return failure();
+        return false;
       e = i;
     }
     if (e == -1 || (views.empty() && e == d))
-      return failure();
+      return false;
     int64_t step = second.getStartIndices()[e] - first.getStartIndices()[e];
     int64_t start = first.getStartIndices()[e];
     int64_t size = first.getLimitIndices()[e] - start;
     if (step <= 0 || shape[e] % step != 0 || start % step + size > step)
-      return failure();
+      return false;
     for (auto [k, slice] : llvm::enumerate(slices)) {
       if (slice.getOperand() != x)
-        return failure();
+        return false;
       for (int64_t i = 0; i < rank; i++) {
         int64_t shift = i == e ? (int64_t)k * step : 0;
         if (slice.getStrides()[i] != 1 ||
             slice.getStartIndices()[i] != first.getStartIndices()[i] + shift ||
             slice.getLimitIndices()[i] != first.getLimitIndices()[i] + shift)
-          return failure();
+          return false;
       }
     }
+    same.e = e;
+    same.step = step;
+    return true;
+  }
+
+  LogicalResult matchSame(stablehlo::ConcatenateOp op,
+                          PatternRewriter &rewriter) const {
+    int64_t n = op.getNumOperands();
+    int64_t d = op.getDimension();
+    SameWindows same;
+    if (!matchSameWindows(llvm::to_vector(op.getOperands()), d, same))
+      return failure();
+    ArrayRef<Operation *> views = same.views;
+    auto reshaped = cast<RankedTensorType>(op.getOperands()[0].getType());
+    stablehlo::SliceOp first = same.slices[0];
+    Value x = first.getOperand();
+    ArrayRef<int64_t> shape = cast<RankedTensorType>(x.getType()).getShape();
+    int64_t rank = shape.size();
+    int64_t e = same.e, step = same.step;
+    int64_t start = first.getStartIndices()[e];
+    int64_t size = first.getLimitIndices()[e] - start;
 
     // x with e split into (blocks, step), and the window of every block.
     SmallVector<int64_t> blocked(shape.take_front(e));
@@ -5579,6 +5637,35 @@ private:
       if (!rereadBlocked(pc, blocked))
         return failure();
     }
+    // Find an unmerged wide piece (extent > 1 along d) to serve as the
+    // carrier, whose run dimension e is unambiguous.
+    int64_t carrier = -1;
+    for (auto [k, pc] : llvm::enumerate(pieces)) {
+      if (!pc.merged && pc.e >= 0 &&
+          cast<RankedTensorType>(op.getOperand(k).getType()).getDimSize(d) >
+              1) {
+        carrier = k;
+        break;
+      }
+    }
+    if (carrier < 0)
+      return failure();
+    Piece &c = pieces[carrier];
+    int64_t e = c.e;
+    // Any unmerged unit-extent piece along d had its run dimension deferred
+    // because unit dimensions are interchangeable under reshapes; resolve it
+    // against the carrier's run dimension e.
+    for (auto [k, pc] : llvm::enumerate(pieces)) {
+      if (pc.e >= 0)
+        continue;
+      if (cast<RankedTensorType>(op.getOperand(k).getType()).getDimSize(d) !=
+              1 ||
+          pc.limits[e] - pc.starts[e] != 1)
+        return failure();
+      pc.e = e;
+      pc.first = pc.starts[e];
+      pc.count = 1;
+    }
     // The run dimension is the operand's concatenated dimension itself: the
     // same extent (a piece whose views split or merge it is not a window
     // run along it).
@@ -5586,51 +5673,34 @@ private:
       if (pc.count !=
           cast<RankedTensorType>(op.getOperand(k).getType()).getDimSize(d))
         return failure();
-    // One run dimension e for all, consecutive windows, at least one piece
-    // of extent > 1 (otherwise concat_slice_stack) and one of extent 1.
-    int64_t e = pieces[0].e;
-    bool wide = false, single = false;
+    // One run dimension e for all, consecutive windows.
     int64_t next = pieces[0].first;
     for (Piece &pc : pieces) {
       if (pc.e != e || pc.first != next)
         return failure();
       next += pc.count;
-      wide |= pc.count > 1;
-      single |= pc.count == 1;
     }
-    if (!wide || !single)
-      return failure();
     int64_t total = next - pieces[0].first;
-    // The same layout, and the same other slice bounds.
-    int64_t carrier = -1;
-    for (auto [k, pc] : llvm::enumerate(pieces))
-      if (pc.count > 1) {
-        carrier = k;
-        break;
-      }
-    Piece &c = pieces[carrier];
-    // The run is the carrier's own slice widened: it must read the blocked
-    // value itself.
-    if (c.merged)
-      return failure();
-    // Pieces whose slices read the same value are consecutive slices of it,
-    // concat_slice's case; this pattern is for windows read through
-    // different values (the base directly, and a transpose of it), which
-    // only the base-dimension bookkeeping above relates.
+    // Pieces whose slices read the same value directly (with no views on the
+    // carrier) are consecutive slices of it, concat_slice's case; leave those
+    // alone, while still merging pieces that read the same value through
+    // different view chains (e.g. reshape vs transpose+reshape).
     bool sameOperand = true;
     for (Piece &pc : pieces)
       sameOperand &= pc.slice.getOperand() == c.slice.getOperand();
-    if (sameOperand)
+    if (sameOperand && c.views.empty())
       return failure();
-    // The same layout, and the same slice bounds on the base's other
-    // dimensions (each piece's slice reads the base through its own perm).
+    // The same slice bounds on the base's other dimensions, and the same
+    // layout on every non-unit sliced dimension (unit-extent base dimensions
+    // contribute only a constant index regardless of where/whether they land
+    // in the output).
     for (Piece &pc : pieces) {
-      if (pc.layout != c.layout)
-        return failure();
       for (int64_t bd = 0, r = pc.starts.size(); bd < r; bd++) {
         if (bd == e)
           continue;
         if (pc.starts[bd] != c.starts[bd] || pc.limits[bd] != c.limits[bd])
+          return failure();
+        if (c.limits[bd] - c.starts[bd] != 1 && pc.layout[bd] != c.layout[bd])
           return failure();
       }
     }
@@ -5784,82 +5854,35 @@ private:
     int64_t br = pc.baseShape.size();
     // Output position of each slice-result dimension through the views.
     SmallVector<int64_t> pos = llvm::to_vector(llvm::seq<int64_t>(0, rank));
-    int64_t unitPos = -1; // where an inserted dimension lands, if any
     for (Operation *view : llvm::reverse(pc.views)) {
       SmallVector<int64_t> m = viewMap(view);
       for (int64_t &x : pos)
         if (x >= 0)
           x = m[x];
-      if (unitPos >= 0)
-        unitPos = m[unitPos];
-      if (unitPos < 0 && !isa<stablehlo::TransposeOp>(view)) {
-        // An inserted unit output dimension: one of extent 1 no input
-        // dimension starts at (a split input dimension covers the output
-        // dimensions from its start up to the next start).
-        auto outType = cast<RankedTensorType>(view->getResult(0).getType());
-        SmallVector<int64_t> starts(m.begin(), m.end());
-        llvm::sort(starts);
-        for (int64_t o = 0; o < outType.getRank(); o++) {
-          if (outType.getDimSize(o) != 1 || llvm::is_contained(m, o))
-            continue;
-          // Covered by a split dimension before it?
-          bool covered = false;
-          for (auto [i, st] : llvm::enumerate(m)) {
-            if (st < 0 || st >= o)
-              continue;
-            int64_t nextStart = outType.getRank();
-            for (int64_t s2 : starts)
-              if (s2 > st) {
-                nextStart = s2;
-                break;
-              }
-            if (o < nextStart)
-              covered = true;
-          }
-          if (!covered) {
-            unitPos = o;
-            break;
-          }
-        }
-      }
     }
-    // The run dimension: the slice dimension that lands at d (a k-window
-    // piece) or, for a unit piece, the slice dimension of extent 1 whose
-    // base dim no other piece... we take the one whose output position is
-    // d when present, else the inserted unit landed at d and e is the
-    // slice dimension of extent 1 that the views deleted (position -1).
-    // A unit dimension a view below the slice inserted is read whole; the
-    // one landing at d is the concatenated dimension.
+    // A unit dimension a view below the slice inserted is read whole.
     for (int64_t i = 0; i < rank; i++) {
       if (pc.perm[i] >= 0)
         continue;
       if (pc.slice.getLimitIndices()[i] - pc.slice.getStartIndices()[i] != 1)
         return false;
-      if (pos[i] == d)
-        unitPos = d;
     }
-    int64_t se = -1;
-    for (int64_t i = 0; i < rank; i++)
-      if (pos[i] == d && pc.perm[i] >= 0)
-        se = i;
-    if (se < 0) {
-      if (unitPos != d)
-        return false;
+    int64_t outExtent = cast<RankedTensorType>(operand.getType()).getDimSize(d);
+    if (outExtent == 1) {
+      // Defer choosing the run dimension for unit-extent pieces: when a
+      // slice has multiple unit dimensions, reshapes can map any of them to
+      // d. matchWindows resolves pc.e against the wide carrier (or
+      // rereadBlocked if this piece reads a merged reshape of root).
+      pc.unitInserted = true;
+      pc.unitAt = d;
+      pc.e = -1;
+    } else {
+      int64_t se = -1;
       for (int64_t i = 0; i < rank; i++)
-        if (pos[i] < 0 && pc.perm[i] >= 0 &&
-            pc.slice.getLimitIndices()[i] - pc.slice.getStartIndices()[i] == 1)
+        if (pos[i] == d && pc.perm[i] >= 0)
           se = i;
-      if (se < 0) {
-        // No unit slice dimension carries it: the piece reads a merged
-        // reshape of the root, where the run dimension is the merged one,
-        // decided against the blocked value by rereadBlocked (pc.e = -1).
-        pc.unitInserted = true;
-        pc.unitAt = d;
-        pc.e = -1;
-      } else
-        pos[se] = d;
-    }
-    if (se >= 0) {
+      if (se < 0)
+        return false;
       pc.e = pc.perm[se];
       pc.first = pc.slice.getStartIndices()[se];
       pc.count = pc.slice.getLimitIndices()[se] - pc.first;
@@ -6041,13 +6064,9 @@ private:
     for (auto [i, o] : llvm::enumerate(m)) {
       if (o < 0 || vType.getDimSize(i) == in[i])
         continue;
-      // A dimension whose extent changed must be whole in the output (its
-      // start is the only output dimension before the next start).
-      int64_t nextStart = shape.size();
-      for (int64_t o2 : m)
-        if (o2 > o && o2 < nextStart)
-          nextStart = o2;
-      if (nextStart - o != 1)
+      // A dimension whose extent changed must be whole in the output (not
+      // split across multiple output dimensions).
+      if (shape[o] != in[i])
         return nullptr;
       shape[o] = vType.getDimSize(i);
     }
@@ -9535,6 +9554,39 @@ struct ScatterToDynamicUpdateSlice final
   }
 };
 
+bool is_broadcastable_compare(Value operand);
+
+// Returns true if `bcastOp` can fuse with its producer (directly or after
+// TransposeAllUsersSlice pushes a transpose through an intervening slice).
+// Deferring lets those fusions cancel or merge transposes before pushing
+// `bcastOp` past elementwise consumers.
+static bool canFuseBroadcastProducer(stablehlo::BroadcastInDimOp bcastOp) {
+  Operation *inputDef = bcastOp.getOperand().getDefiningOp();
+  if (!inputDef)
+    return false;
+  if (isa<stablehlo::TransposeOp, stablehlo::BroadcastInDimOp>(inputDef))
+    return true;
+  if (auto reshape = dyn_cast<stablehlo::ReshapeOp>(inputDef))
+    return isInsertDimOp(reshape);
+  auto checkSliceOfTranspose = [&](auto sliceOp) {
+    auto srcTranspose =
+        sliceOp.getOperand().template getDefiningOp<stablehlo::TransposeOp>();
+    if (!srcTranspose || srcTranspose->getBlock() != sliceOp->getBlock())
+      return false;
+    if (stablehlo::OpIsReshapeLike(
+            srcTranspose, cast<RankedTensorType>(sliceOp.getType()).getShape()))
+      return true;
+    return llvm::all_of(sliceOp->getUsers(), [&](Operation *user) {
+      return isFusible(srcTranspose, user);
+    });
+  };
+  if (auto sliceOp = dyn_cast<stablehlo::SliceOp>(inputDef))
+    return checkSliceOfTranspose(sliceOp);
+  if (auto dsOp = dyn_cast<stablehlo::DynamicSliceOp>(inputDef))
+    return checkSliceOfTranspose(dsOp);
+  return false;
+}
+
 template <template <typename> class Trait>
 struct ElementwiseAllTransposeOperandsSimplifyBase
     : public CheckedOpTraitRewritePattern<
@@ -9548,11 +9600,19 @@ struct ElementwiseAllTransposeOperandsSimplifyBase
     if (op->getNumOperands() < 2)
       return rewriter.notifyMatchFailure(
           op, "ElementwiseAllTransposeOperandsSimplify needs >= 2 operands");
+    if (op->getNumResults() != 1 || op->getNumRegions() != 0)
+      return failure();
+    auto resultType = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+    if (!resultType)
+      return failure();
 
     SmallVector<Value> operands;
     SmallVector<OperandKind> kinds;
     DenseI64ArrayAttr permutation;
+    DenseI64ArrayAttr bcastDims;
+    SmallVector<int64_t> bcastInputShape;
     bool foundTranspose = false;
+    bool foundBcast = false;
     bool hasNonConstantTranspose = false;
     for (auto operand : op->getOperands()) {
       auto type = dyn_cast<RankedTensorType>(operand.getType());
@@ -9571,6 +9631,10 @@ struct ElementwiseAllTransposeOperandsSimplifyBase
         continue;
       } else if (auto transposeOp =
                      operand.getDefiningOp<stablehlo::TransposeOp>()) {
+        if (foundBcast)
+          return rewriter.notifyMatchFailure(
+              op, "ElementwiseAllTransposeOperandsSimplify cannot mix "
+                  "transpose and broadcast_in_dim operands");
         hasNonConstantTranspose |=
             !matchPattern(transposeOp.getOperand(), m_Constant());
         if (!foundTranspose) {
@@ -9585,12 +9649,54 @@ struct ElementwiseAllTransposeOperandsSimplifyBase
         kinds.push_back(OperandKind::Transpose);
         operands.push_back(transposeOp.getOperand());
         continue;
+      } else if (auto bcastOp =
+                     operand.getDefiningOp<stablehlo::BroadcastInDimOp>();
+                 bcastOp && isTransposeReshapeLikeBroadcast(bcastOp)) {
+        if (foundTranspose)
+          return rewriter.notifyMatchFailure(
+              op, "ElementwiseAllTransposeOperandsSimplify cannot mix "
+                  "transpose and broadcast_in_dim operands");
+        if (canFuseBroadcastProducer(bcastOp))
+          return failure();
+        if (bcastOp.getType().getShape() != resultType.getShape())
+          return failure();
+        auto inType = bcastOp.getOperand().getType();
+        hasNonConstantTranspose |=
+            !matchPattern(bcastOp.getOperand(), m_Constant());
+        if (!foundBcast) {
+          foundBcast = true;
+          bcastDims = bcastOp.getBroadcastDimensionsAttr();
+          bcastInputShape.assign(inType.getShape().begin(),
+                                 inType.getShape().end());
+          // Verify that the broadcast truly only permutes and inserts unit
+          // dimensions (matters when a zero-extent dimension makes
+          // getNumElements() == 0).
+          SmallVector<bool> mapped(resultType.getRank(), false);
+          for (auto [inIdx, outDim] : llvm::enumerate(bcastDims.asArrayRef())) {
+            if (inType.getDimSize(inIdx) != resultType.getDimSize(outDim))
+              return failure();
+            mapped[outDim] = true;
+          }
+          for (int64_t outDim = 0; outDim < resultType.getRank(); ++outDim) {
+            if (!mapped[outDim] && resultType.getDimSize(outDim) != 1)
+              return failure();
+          }
+        } else if (bcastDims != bcastOp.getBroadcastDimensionsAttr() ||
+                   ArrayRef<int64_t>(bcastInputShape) != inType.getShape()) {
+          return rewriter.notifyMatchFailure(
+              op,
+              "ElementwiseAllTransposeOperandsSimplify needs all operands to "
+              "have the same broadcast_dimensions and input shape");
+        }
+        kinds.push_back(OperandKind::TransposeLikeBroadcast);
+        operands.push_back(bcastOp.getOperand());
+        continue;
       }
 
       return rewriter.notifyMatchFailure(
           op,
           "ElementwiseAllTransposeOperandsSimplify needs all operands to be "
-          "either constants or transpose ops");
+          "either constants, transpose ops, or transpose-like broadcast ops");
     }
 
     // Constant transposes can fold. Factoring them can move a transpose between
@@ -9600,11 +9706,94 @@ struct ElementwiseAllTransposeOperandsSimplifyBase
           op, "ElementwiseAllTransposeOperandsSimplify needs at least one "
               "nonconstant transpose operand");
 
+    if (foundBcast) {
+      for (size_t i = 0; i < operands.size(); i++) {
+        if (kinds[i] == OperandKind::Const &&
+            cast<RankedTensorType>(operands[i].getType()).getShape() !=
+                resultType.getShape())
+          return failure();
+      }
+
+      // Avoid cycling with BroadcastCompare, which pushes BroadcastInDimOp up
+      // through compare(iota|splat, iota|splat) and and(broadcastable_compare).
+      if (isa<stablehlo::CompareOp, stablehlo::AndOp>(op) &&
+          op->getNumOperands() == 2) {
+        auto isBroadcastCompareOperand = [&](size_t i) -> bool {
+          if (isa<stablehlo::CompareOp>(op)) {
+            if (operands[i].getDefiningOp<stablehlo::IotaOp>())
+              return true;
+            DenseElementsAttr attr;
+            return matchPattern(operands[i], m_Constant(&attr)) &&
+                   attr.isSplat();
+          }
+          return is_broadcastable_compare(operands[i]);
+        };
+        if (isBroadcastCompareOperand(0) && isBroadcastCompareOperand(1))
+          return rewriter.notifyMatchFailure(
+              op, "ElementwiseAllTransposeOperandsSimplify skips "
+                  "BroadcastCompare patterns to avoid cycling");
+      }
+
+      DenseI64ArrayAttr constPerm;
+      bool needsConstTranspose = !llvm::is_sorted(bcastDims.asArrayRef());
+      if (needsConstTranspose) {
+        SmallVector<int64_t> fullPerm(bcastDims.asArrayRef().begin(),
+                                      bcastDims.asArrayRef().end());
+        for (int64_t d = 0; d < resultType.getRank(); ++d) {
+          if (!llvm::is_contained(bcastDims.asArrayRef(), d))
+            fullPerm.push_back(d);
+        }
+        constPerm = rewriter.getDenseI64ArrayAttr(fullPerm);
+      }
+
+      for (size_t i = 0; i < operands.size(); i++) {
+        switch (kinds[i]) {
+        case OperandKind::Transpose:
+        case OperandKind::TransposeLikeBroadcast:
+        case OperandKind::Scalar:
+          break;
+        case OperandKind::Const: {
+          auto origConstType = cast<RankedTensorType>(operands[i].getType());
+          auto targetType = RankedTensorType::get(
+              bcastInputShape, origConstType.getElementType());
+          if (SplatElementsAttr splatAttr;
+              targetType.getNumElements() > 0 &&
+              matchPattern(operands[i], m_Constant(&splatAttr))) {
+            operands[i] = stablehlo::ConstantOp::create(
+                rewriter, op->getLoc(), targetType,
+                splatAttr.resizeSplat(targetType));
+          } else {
+            Value constVal = operands[i];
+            if (needsConstTranspose) {
+              constVal = stablehlo::TransposeOp::create(rewriter, op->getLoc(),
+                                                        constVal, constPerm);
+            }
+            operands[i] = stablehlo::ReshapeOp::create(rewriter, op->getLoc(),
+                                                       targetType, constVal);
+          }
+          break;
+        }
+        }
+      }
+
+      auto newOp = Operation::create(
+          op->getLoc(), op->getName(),
+          {RankedTensorType::get(bcastInputShape, resultType.getElementType())},
+          operands, op->getAttrs(), mlir::PropertyRef(), op->getSuccessors(),
+          0);
+      rewriter.insert(newOp);
+      auto newBcastOp = stablehlo::BroadcastInDimOp::create(
+          rewriter, op->getLoc(), resultType, newOp->getResult(0), bcastDims);
+      rewriter.replaceOp(op, newBcastOp);
+      return success();
+    }
+
     auto invPerm =
         rewriter.getDenseI64ArrayAttr(getInversePermutation(permutation));
     for (size_t i = 0; i < operands.size(); i++) {
       switch (kinds[i]) {
       case OperandKind::Transpose:
+      case OperandKind::TransposeLikeBroadcast:
       case OperandKind::Scalar:
         break;
       case OperandKind::Const:
@@ -9617,7 +9806,6 @@ struct ElementwiseAllTransposeOperandsSimplifyBase
       }
     }
 
-    auto resultType = cast<RankedTensorType>(op->getResult(0).getType());
     SmallVector<int64_t> elemResShape;
     for (int64_t dim : invPerm.asArrayRef())
       elemResShape.push_back(resultType.getDimSize(dim));
@@ -9633,7 +9821,7 @@ struct ElementwiseAllTransposeOperandsSimplifyBase
   }
 
 private:
-  enum class OperandKind { Transpose, Const, Scalar };
+  enum class OperandKind { Transpose, TransposeLikeBroadcast, Const, Scalar };
 };
 
 using ElementwiseAllTransposeOperandsSimplify =
@@ -11645,6 +11833,20 @@ struct NoNanCompareAbs
                                     rewriter);
       };
 
+      // The folds below compare x itself against zero. A complex x has a real
+      // abs, so the zero compared against it must be rebuilt as a complex one.
+      Value zero = cmpOp->getOperand(1 - i);
+      auto xType = abs.getOperand().getType();
+      if (zero.getType() != xType && !xType.hasStaticShape())
+        continue;
+      auto getZero = [&]() -> Value {
+        if (zero.getType() == xType)
+          return zero;
+        return stablehlo::ConstantOp::create(
+            rewriter, cmpOp.getLoc(), xType,
+            cast<ElementsAttr>(makeAttr(xType, 0)));
+      };
+
       // abs(x) < 0 -> false
       if (dir == stablehlo::ComparisonDirection::LT) {
         rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
@@ -11656,7 +11858,7 @@ struct NoNanCompareAbs
       // abs(x) <= 0 -> x == 0
       if (dir == stablehlo::ComparisonDirection::LE) {
         rewriter.replaceOpWithNewOp<stablehlo::CompareOp>(
-            cmpOp, abs.getOperand(), cmpOp->getOperand(1 - i),
+            cmpOp, abs.getOperand(), getZero(),
             stablehlo::ComparisonDirection::EQ);
         return success();
       }
@@ -11675,7 +11877,7 @@ struct NoNanCompareAbs
         if (!knownNoNan())
           return failure();
         rewriter.replaceOpWithNewOp<stablehlo::CompareOp>(
-            cmpOp, abs.getOperand(), cmpOp->getOperand(1 - i),
+            cmpOp, abs.getOperand(), getZero(),
             stablehlo::ComparisonDirection::NE);
         return success();
       }
@@ -11683,7 +11885,7 @@ struct NoNanCompareAbs
       // abs(x) == 0 -> x == 0
       if (dir == stablehlo::ComparisonDirection::EQ) {
         rewriter.replaceOpWithNewOp<stablehlo::CompareOp>(
-            cmpOp, abs.getOperand(), cmpOp->getOperand(1 - i),
+            cmpOp, abs.getOperand(), getZero(),
             stablehlo::ComparisonDirection::EQ);
         return success();
       }
@@ -11691,7 +11893,7 @@ struct NoNanCompareAbs
       // abs(x) != 0 -> x != 0
       if (dir == stablehlo::ComparisonDirection::NE) {
         rewriter.replaceOpWithNewOp<stablehlo::CompareOp>(
-            cmpOp, abs.getOperand(), cmpOp->getOperand(1 - i),
+            cmpOp, abs.getOperand(), getZero(),
             stablehlo::ComparisonDirection::NE);
         return success();
       }
@@ -12337,20 +12539,23 @@ struct BroadcastIotaSimplify
 };
 
 struct DotGeneralSimplify
-    : public CheckedOpRewritePattern<stablehlo::DotGeneralOp,
-                                     DotGeneralSimplify> {
-  using CheckedOpRewritePattern<stablehlo::DotGeneralOp,
-                                DotGeneralSimplify>::CheckedOpRewritePattern;
+    : public NoNanCheckedOpRewritePattern<stablehlo::DotGeneralOp,
+                                          DotGeneralSimplify> {
+  using NoNanCheckedOpRewritePattern<
+      stablehlo::DotGeneralOp,
+      DotGeneralSimplify>::NoNanCheckedOpRewritePattern;
 
   LogicalResult matchAndRewriteImpl(stablehlo::DotGeneralOp op,
                                     PatternRewriter &rewriter) const {
     Attribute lhsAttr, rhsAttr;
     matchPattern(op.getLhs(), m_Constant(&lhsAttr));
     matchPattern(op.getRhs(), m_Constant(&rhsAttr));
-    if ((lhsAttr && (matchPattern(lhsAttr, m_AnyZeroFloat()) ||
-                     matchPattern(lhsAttr, m_AnyZeroComplex()))) ||
-        (rhsAttr && (matchPattern(rhsAttr, m_AnyZeroFloat()) ||
-                     matchPattern(rhsAttr, m_AnyZeroComplex())))) {
+    if (((lhsAttr && (matchPattern(lhsAttr, m_AnyZeroFloat()) ||
+                      matchPattern(lhsAttr, m_AnyZeroComplex()))) ||
+         (rhsAttr && (matchPattern(rhsAttr, m_AnyZeroFloat()) ||
+                      matchPattern(rhsAttr, m_AnyZeroComplex())))) &&
+        canApplyNoNanPattern(allowOnFloatingPointMath, op.getType(),
+                             op.getLhs().getType(), op, rewriter)) {
       rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
           op, op.getType(), cast<ElementsAttr>(makeAttr(op.getType(), 0)));
       return success();
@@ -14554,6 +14759,11 @@ struct ConcatReduce
     for (ArrayRef<int64_t> perm : perms)
       if (!perm.empty())
         return failure();
+    // The inputs stack only if they have one shape. Results of one type do
+    // not show it: the inputs can still differ in a reduced dimension.
+    for (ArrayRef<int64_t> shape : shapes)
+      if (shape != ArrayRef<int64_t>(shapes[0]))
+        return failure();
     int64_t c = concat.getDimension();
     auto resultType = cast<RankedTensorType>(reduces[0].getType(0));
     auto pieceType = cast<RankedTensorType>(concat.getOperand(0).getType());
@@ -15789,6 +15999,19 @@ struct PadPad : public CheckedOpRewritePattern<stablehlo::PadOp, PadPad> {
     if (!allZero(op.getInteriorPadding()) ||
         !allZero(definingPad.getInteriorPadding())) {
       return rewriter.notifyMatchFailure(op, "cannot combine interior padding");
+    }
+
+    // A crop followed by a pad, or the reverse, is not a single pad.
+    auto sameSign = [](ArrayRef<int64_t> a, ArrayRef<int64_t> b) {
+      for (auto [x, y] : llvm::zip_equal(a, b)) {
+        if ((x > 0 && y < 0) || (x < 0 && y > 0))
+          return false;
+      }
+      return true;
+    };
+    if (!sameSign(op.getEdgePaddingLow(), definingPad.getEdgePaddingLow()) ||
+        !sameSign(op.getEdgePaddingHigh(), definingPad.getEdgePaddingHigh())) {
+      return rewriter.notifyMatchFailure(op, "edge paddings differ in sign");
     }
 
     rewriter.replaceOpWithNewOp<stablehlo::PadOp>(
@@ -18600,8 +18823,7 @@ struct DUSSliceSimplify final
         });
 
     LLVM_DEBUG(
-        for (auto [idx, operandSize, updateSize]
-             : llvm::zip_equal(
+        for (auto [idx, operandSize, updateSize] : llvm::zip_equal(
                  newDusIndices,
                  cast<RankedTensorType>(preSliceOperand.getType()).getShape(),
                  cast<RankedTensorType>(preSliceUpdate.getType()).getShape())) {
@@ -18659,10 +18881,17 @@ struct DUSToI32 final
       if (!matchPattern(idx, m_ConstantInt(&val)))
         return failure();
 
-      if (val.getSignificantBits() > 32)
-        return failure();
-
-      newStartIndicesConst.push_back(val.getZExtValue());
+      auto elementType = cast<IntegerType>(
+          cast<RankedTensorType>(idx.getType()).getElementType());
+      if (elementType.isUnsigned()) {
+        if (val.getActiveBits() > 31)
+          return failure();
+        newStartIndicesConst.push_back(val.getZExtValue());
+      } else {
+        if (val.getSignificantBits() > 32)
+          return failure();
+        newStartIndicesConst.push_back(val.getSExtValue());
+      }
     }
 
     SmallVector<Value> newStartIndices;
@@ -19341,9 +19570,17 @@ static bool extractSplatInt(Value v, int64_t &out) {
 // A constant predicate that, along one dimension, is a run of one value
 // followed by a run of the other and does not vary along the remaining
 // dimensions is `iota_dim < K` (prefix true) or `iota_dim >= K` (prefix
-// false), the mask of an unrolled tree reduction step (`lane < k`).
+// false), the mask of an unrolled tree reduction step (`lane < k`). A
+// broadcast of such a constant is one too, along the dimension the split
+// maps to.
 static bool matchConstantPrefixMask(Value pred, int64_t &dim, int64_t &K,
                                     stablehlo::ComparisonDirection &direction) {
+  if (auto bcast = pred.getDefiningOp<stablehlo::BroadcastInDimOp>()) {
+    if (!matchConstantPrefixMask(bcast.getOperand(), dim, K, direction))
+      return false;
+    dim = bcast.getBroadcastDimensions()[dim];
+    return true;
+  }
   auto type = dyn_cast<RankedTensorType>(pred.getType());
   if (!type || !type.hasStaticShape() || type.getRank() == 0)
     return false;
@@ -19648,6 +19885,8 @@ struct SelectCompIotaConstToDUS final
               sl.getOperand().getDefiningOp<stablehlo::IotaOp>()) {
         dimension = iota.getIotaDimension();
         start = sl.getStartIndices()[dimension];
+        if (sl.getStrides()[dimension] != 1)
+          return failure();
       }
     }
 
@@ -20131,7 +20370,7 @@ struct AndPadPad final : CheckedOpRewritePattern<stablehlo::AndOp, AndPadPad> {
     if (operandRHSV == paddedRHSV)
       return failure();
 
-    for (auto pv : padLHS.getInteriorPadding()) {
+    for (auto pv : padRHS.getInteriorPadding()) {
       if (pv != 0)
         return failure();
     }
@@ -20598,14 +20837,31 @@ struct DivideSqrtToMultiplyRsqrt final
 
   LogicalResult matchAndRewriteImpl(stablehlo::DivOp op,
                                     PatternRewriter &rewriter) const {
-    auto rhsOp = op.getRhs().getDefiningOp<stablehlo::SqrtOp>();
-    if ((!rhsOp) || !rhsOp->hasOneUse())
-      return failure();
-
-    rewriter.replaceOpWithNewOp<stablehlo::MulOp>(
-        op, op.getLhs(),
-        stablehlo::RsqrtOp::create(rewriter, op.getLoc(), rhsOp.getOperand()));
-    return success();
+    llvm::SmallVector<Operation *> shapeChain;
+    Value cur = op.getRhs();
+    while (Operation *defOp = cur.getDefiningOp()) {
+      if (!defOp->hasOneUse())
+        return failure();
+      if (auto sqrtOp = dyn_cast<stablehlo::SqrtOp>(defOp)) {
+        Value val = stablehlo::RsqrtOp::create(rewriter, op.getLoc(),
+                                               sqrtOp.getOperand());
+        for (Operation *shapeOp : llvm::reverse(shapeChain)) {
+          IRMapping mapper;
+          mapper.map(shapeOp->getOperand(0), val);
+          val = rewriter.clone(*shapeOp, mapper)->getResult(0);
+        }
+        rewriter.replaceOpWithNewOp<stablehlo::MulOp>(op, op.getLhs(), val);
+        return success();
+      }
+      if (isa<stablehlo::BroadcastInDimOp, stablehlo::ReshapeOp,
+              stablehlo::TransposeOp>(defOp)) {
+        shapeChain.push_back(defOp);
+        cur = defOp->getOperand(0);
+      } else {
+        return failure();
+      }
+    }
+    return failure();
   }
 };
 
@@ -28636,7 +28892,8 @@ struct ReorderElementwiseAndShapeOp final
 
     if (!isa<stablehlo::ReshapeOp>(definingOp) &&
         !isa<stablehlo::TransposeOp>(definingOp) &&
-        !isa<stablehlo::BroadcastOp>(definingOp))
+        !isa<stablehlo::BroadcastOp>(definingOp) &&
+        !isTransposeReshapeLikeBroadcast(definingOp))
       return rewriter.notifyMatchFailure(
           op, "defining operation of unexpected type");
 
@@ -28856,9 +29113,32 @@ struct NotSelectSimplify
   }
 };
 
+// Returns true if not(cmp(a, b, dir)) == cmp(a, b, negated dir) for all
+// inputs. This fails only for a FLOAT LT/LE/GT/GE comparison that contains a
+// NaN since comparisons with NaN are always false.
+static bool canNegateComparison(stablehlo::CompareOp cmp,
+                                bool allowOnFloatingPointMath,
+                                PatternRewriter &rewriter) {
+  auto lhsTy = cmp.getLhs().getType();
+  if (!isa<FloatType>(getElementTypeOrSelf(lhsTy)))
+    return true;
+
+  auto cmpType = cmp.getCompareType();
+  if (cmpType && (*cmpType == stablehlo::ComparisonType::TOTALORDER ||
+                  *cmpType == stablehlo::ComparisonType::WEAKORDER))
+    return true;
+
+  auto dir = cmp.getComparisonDirection();
+  if (dir == stablehlo::ComparisonDirection::EQ ||
+      dir == stablehlo::ComparisonDirection::NE)
+    return true;
+
+  return canApplyNoNanPattern(allowOnFloatingPointMath, lhsTy, cmp, rewriter);
+}
+
 struct NotCompare
-    : public CheckedOpRewritePattern<stablehlo::NotOp, NotCompare> {
-  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+    : public NoNanCheckedOpRewritePattern<stablehlo::NotOp, NotCompare> {
+  using NoNanCheckedOpRewritePattern::NoNanCheckedOpRewritePattern;
 
   LogicalResult matchAndRewriteImpl(stablehlo::NotOp op,
                                     PatternRewriter &rewriter) const {
@@ -28869,16 +29149,8 @@ struct NotCompare
     if (!llvm::hasSingleElement(cmp->getUsers()))
       return failure();
 
-    auto dir = cmp.getComparisonDirection();
-    auto elemTy = getElementTypeOrSelf(cmp.getLhs().getType());
-    if (isa<FloatType>(elemTy)) {
-      auto cmpType = cmp.getCompareType();
-      bool totalOrder =
-          cmpType && *cmpType == stablehlo::ComparisonType::TOTALORDER;
-      if (!totalOrder && dir != stablehlo::ComparisonDirection::EQ &&
-          dir != stablehlo::ComparisonDirection::NE)
-        return failure();
-    }
+    if (!canNegateComparison(cmp, allowOnFloatingPointMath, rewriter))
+      return failure();
 
     rewriter.replaceOpWithNewOp<stablehlo::CompareOp>(
         op, cmp.getLhs(), cmp.getRhs(),
@@ -28892,17 +29164,29 @@ struct NotCompare
 };
 
 struct CommonCompareExpressionRewrite
-    : public CheckedOpRewritePattern<stablehlo::CompareOp,
-                                     CommonCompareExpressionRewrite> {
-  using CheckedOpRewritePattern<
+    : public NoNanCheckedOpRewritePattern<stablehlo::CompareOp,
+                                          CommonCompareExpressionRewrite> {
+  using NoNanCheckedOpRewritePattern<
       stablehlo::CompareOp,
-      CommonCompareExpressionRewrite>::CheckedOpRewritePattern;
+      CommonCompareExpressionRewrite>::NoNanCheckedOpRewritePattern;
 
   LogicalResult matchAndRewriteImpl(stablehlo::CompareOp op,
                                     PatternRewriter &rewriter) const {
     auto lhs = op.getLhs();
     auto rhs = op.getRhs();
 
+    auto floatCmpType = [](stablehlo::CompareOp cmp) {
+      auto t = cmp.getCompareType();
+      return (!t || *t == stablehlo::ComparisonType::NOTYPE)
+                 ? stablehlo::ComparisonType::FLOAT
+                 : *t;
+    };
+
+    if (!canNegateComparison(op, allowOnFloatingPointMath, rewriter))
+      return failure();
+
+    bool isFloat = isa<FloatType>(getElementTypeOrSelf(lhs.getType()));
+    auto opCmpType = floatCmpType(op);
     auto negDir = negatedComparisonDirection(op.getComparisonDirection());
 
     // Check for equivalent users for the value with the fewest other users to
@@ -28918,6 +29202,9 @@ struct CommonCompareExpressionRewrite
         continue;
 
       if (user->getBlock() != op->getBlock())
+        continue;
+
+      if (isFloat && opCmpType != floatCmpType(userCompareOp))
         continue;
 
       if (userCompareOp.getLhs() == lhs && userCompareOp.getRhs() == rhs) {
@@ -32619,6 +32906,11 @@ bool isAxisFusible(int dimension, ArrayRef<Value> vals) {
     }
   }
 
+  // Windows of one value read through the same views, which
+  // concat_slice_stack turns into one slice of it.
+  if (ConcatSliceStack::stacksSameWindows(vals, dimension))
+    return true;
+
   for (int i = 1; i < vals.size(); i++) {
     auto sl0 = vals[i - 1].getDefiningOp<stablehlo::SliceOp>();
     auto sl1 = vals[i].getDefiningOp<stablehlo::SliceOp>();
@@ -33486,6 +33778,17 @@ struct SliceRotate final
     auto newBaseRotateOp =
         enzymexla::RotateOp::create(rewriter, loc, newBaseRotateType,
                                     baseOperand, targetAmount, targetRotateDim);
+    if (auto baseSharding = sdy::getSharding(baseOperand)) {
+      sdy::setSharding(newBaseRotateOp.getResult(), baseSharding);
+    } else if (isa<BlockArgument>(baseOperand)) {
+      if (auto firstSharding = sdy::getSharding(triggerRotateOp.getResult())) {
+        bool allMatch = llvm::all_of(candidates, [&](CandidateInfo c) {
+          return sdy::getSharding(c.rotateOp.getResult()) == firstSharding;
+        });
+        if (allMatch)
+          sdy::setSharding(newBaseRotateOp.getResult(), firstSharding);
+      }
+    }
     Value newBaseRotateResult = newBaseRotateOp.getResult();
     RankedTensorType newBaseRotateResultType = newBaseRotateType;
 
@@ -33515,6 +33818,8 @@ struct SliceRotate final
                 .getType(), // Use original extend op's result type
             newBaseRotateResult, newSliceStarts, newSliceLimits,
             newSliceStrides);
+        if (auto oldSharding = sdy::getShardingPerValue(oldRotateOp))
+          sdy::setShardings(newSlice, oldSharding);
         rewriter.replaceAllOpUsesWith(oldRotateOp, newSlice.getResult());
       }
     }
@@ -33524,8 +33829,8 @@ struct SliceRotate final
 };
 
 struct SquareAbsSimplify
-    : public CheckedOpRewritePattern<stablehlo::MulOp, SquareAbsSimplify> {
-  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+    : public NoNanCheckedOpRewritePattern<stablehlo::MulOp, SquareAbsSimplify> {
+  using NoNanCheckedOpRewritePattern::NoNanCheckedOpRewritePattern;
 
   LogicalResult matchAndRewriteImpl(stablehlo::MulOp op,
                                     PatternRewriter &rewriter) const {
@@ -33550,6 +33855,11 @@ struct SquareAbsSimplify
       if (!isOnlyUsedInOperation(absOp, op)) {
         return failure();
       }
+      // with z = inf + i*nan calculating abs(inf, nan) = inf,
+      // but real(z)^2 + imag(z)^2 = nan
+      if (!canApplyNoNanPattern(allowOnFloatingPointMath, op.getType(), op,
+                                rewriter))
+        return failure();
       auto real = stablehlo::RealOp::create(rewriter, op.getLoc(), operand);
       auto imag = stablehlo::ImagOp::create(rewriter, op.getLoc(), operand);
       auto realSq = stablehlo::MulOp::create(rewriter, op.getLoc(), real, real);
@@ -34000,6 +34310,13 @@ struct ElementwiseReshapeLike
         return failure();
 
       if (!isa<stablehlo::ReshapeOp, stablehlo::BroadcastInDimOp>(defOp))
+        return failure();
+
+      // Transpose-like broadcasts are governed by transpose propagation (not
+      // reshape propagation); moving them down here cycles with
+      // transpose_like_broadcast_elementwise when reshape_propagate = :down
+      // and transpose_propagate = :up.
+      if (isTransposeReshapeLikeBroadcast(defOp))
         return failure();
 
       auto defOpOperation = defOp->getOperand(0).getDefiningOp();
@@ -37313,6 +37630,23 @@ struct ConcatenateBroadcastInDim
         return failure();
     }
 
+    // Otherwise a broadcast is left around the concatenation. When it expands
+    // nothing, and only reorders the dimensions and inserts unit ones,
+    // transpose_like_broadcast_concat moves it straight back onto the
+    // operands, where broadcast_reshape folds the views made below into it,
+    // giving the input again. The check on the first operand above does not
+    // see this when that operand is a splat constant, or a permutation that
+    // keeps its unit dimensions.
+    if (!hoist && !expanded && (int64_t)dims.size() != op.getType().getRank() &&
+        !isIotaRange(dims)) {
+      bool expands = false;
+      for (int64_t d = 0, e = op.getType().getRank(); d < e; d++)
+        if (!llvm::is_contained(dims, d) && op.getType().getDimSize(d) != 1)
+          expands = true;
+      if (!expands)
+        return failure();
+    }
+
     // Views only: the rest reordered by a transpose (its expanded unit
     // dimensions dropped by a reshape first), or reshaped where it is only
     // those dimensions that differ (to the stacked shape directly when the
@@ -39159,6 +39493,7 @@ struct DynamicPadToPad
                                  highs, interiors, inferred)) ||
           failed(stablehlo::refineReturnTypes(rewriter, op, inferred)))
         return failure();
+      rewriter.setInsertionPoint(op);
     }
 
     rewriter.replaceOpWithNewOp<stablehlo::PadOp>(
@@ -46050,6 +46385,36 @@ void mlir::transform::addAbsOfExpSimplify(RewritePatternSet &patterns,
                                     benefit);
 }
 
+void mlir::transform::addDotGeneralSimplify(RewritePatternSet &patterns,
+                                            bool allowOnFloatingPointMath,
+                                            MLIRContext &context,
+                                            PatternBenefit benefit) {
+  patterns.insert<DotGeneralSimplify>(allowOnFloatingPointMath, &context,
+                                      benefit);
+}
+
+void mlir::transform::addNotCompare(RewritePatternSet &patterns,
+                                    bool allowOnFloatingPointMath,
+                                    MLIRContext &context,
+                                    PatternBenefit benefit) {
+  patterns.insert<NotCompare>(allowOnFloatingPointMath, &context, benefit);
+}
+
+void mlir::transform::addCommonCompareExpressionRewrite(
+    RewritePatternSet &patterns, bool allowOnFloatingPointMath,
+    MLIRContext &context, PatternBenefit benefit) {
+  patterns.insert<CommonCompareExpressionRewrite>(allowOnFloatingPointMath,
+                                                  &context, benefit);
+}
+
+void mlir::transform::addSquareAbsSimplify(RewritePatternSet &patterns,
+                                           bool allowOnFloatingPointMath,
+                                           MLIRContext &context,
+                                           PatternBenefit benefit) {
+  patterns.insert<SquareAbsSimplify>(allowOnFloatingPointMath, &context,
+                                     benefit);
+}
+
 void mlir::transform::addNoNanSelfSubSimplify(RewritePatternSet &patterns,
                                               bool allowOnFloatingPointMath,
                                               MLIRContext &context,
@@ -46212,37 +46577,37 @@ struct EnzymeHLOOptPass
     patterns.add<SelectPad>(context);
     patterns.add<BitcastConvertCancellation>(context);
 
-    patterns.add<
-        AddSimplify, SubSimplify, AndSimplify, ReduceOrAndPad, ReduceOrAnd,
-        MaxSimplify, MinSimplify, OrSimplify, XorSimplify, MulSimplify,
-        FmaSimplify, DivSimplify, RemSimplify, PowSimplify, NoopSlice,
-        NoopReverse, SliceReverse, SliceSlice, DynamicSliceDynamicSlice,
-        DynamicSliceSlice, SliceDynamicSlice, LogSimplify, Log2Simplify,
-        ShiftRightLogicalSimplify, NegativePadToSlice, SliceSimplify,
-        ConvertSimplify, TransposeSimplify, DotGeneralSimplify,
-        DotGeneralReshape, DiagonalTensorDotGeneralRewrite,
-        DynamicSliceToStatic, DynamicUpdateSliceElim, ReduceToReshape,
-        BroadcastToReshape, ReshapeEmptyBroadcast, ReshapeBroadcast,
-        BroadcastReshape, FftSimplify, ConstPropThroughBarrier,
-        ReplaceNegAddWithSubtract, ReplaceSubtractNegWithAdd, SignAbsSimplify,
-        AbsPositiveSimplify, SimplifyBoundary<enzymexla::ExtendOp>,
-        SimplifyBoundary<enzymexla::WrapOp>,
-        SimplifyBoundary<enzymexla::RotateOp>, TransposeReshapeToBroadcast,
-        ReshapeTransposeToBroadcast, SelectBroadcastInDim, PowerMultiplyToPower,
-        NegMulConstSimplify, NegDivConstSimplify,
-        NegatedConstantMulFactoring<stablehlo::AddOp>,
-        NegatedConstantMulFactoring<stablehlo::SubtractOp>,
-        ReshapeDeletionsBroadcastInDimSimplify,
-        ReshapeInsertionsBroadcastInDimSimplify, CompareIotaConstSimplify,
-        ConvertIotaSimplify, MinMaxIotaConstSimplify<stablehlo::MaxOp>,
-        MinMaxIotaConstSimplify<stablehlo::MinOp>, ClampIotaConstSimplify,
-        ReduceMinMaxIotaLike, CompareMul, CompareConvert, AddSelects,
-        CompareNegateConstSimplify, CompareSubtractConstSimplify,
-        SelectSimplify, DynamicSliceReshapeDynamicSlice,
-        DynamicSliceReshapeSlice, SliceReshapeDynamicSlice, SliceReshapeSlice,
-        ExponentialMinusOneFuse, ExponentialMinusOneAddFuse,
-        SelectSelectCommonBranch, SelectKnownPredicateOperand>(
-        context, PatternBenefit(65000));
+    patterns
+        .add<AddSimplify, SubSimplify, AndSimplify, ReduceOrAndPad, ReduceOrAnd,
+             MaxSimplify, MinSimplify, OrSimplify, XorSimplify, MulSimplify,
+             FmaSimplify, DivSimplify, RemSimplify, PowSimplify, NoopSlice,
+             NoopReverse, SliceReverse, SliceSlice, DynamicSliceDynamicSlice,
+             DynamicSliceSlice, SliceDynamicSlice, LogSimplify, Log2Simplify,
+             ShiftRightLogicalSimplify, NegativePadToSlice, SliceSimplify,
+             ConvertSimplify, TransposeSimplify, DotGeneralReshape,
+             DiagonalTensorDotGeneralRewrite, DynamicSliceToStatic,
+             DynamicUpdateSliceElim, ReduceToReshape, BroadcastToReshape,
+             ReshapeEmptyBroadcast, ReshapeBroadcast, BroadcastReshape,
+             FftSimplify, ConstPropThroughBarrier, ReplaceNegAddWithSubtract,
+             ReplaceSubtractNegWithAdd, SignAbsSimplify, AbsPositiveSimplify,
+             SimplifyBoundary<enzymexla::ExtendOp>,
+             SimplifyBoundary<enzymexla::WrapOp>,
+             SimplifyBoundary<enzymexla::RotateOp>, TransposeReshapeToBroadcast,
+             ReshapeTransposeToBroadcast, SelectBroadcastInDim,
+             PowerMultiplyToPower, NegMulConstSimplify, NegDivConstSimplify,
+             NegatedConstantMulFactoring<stablehlo::AddOp>,
+             NegatedConstantMulFactoring<stablehlo::SubtractOp>,
+             ReshapeDeletionsBroadcastInDimSimplify,
+             ReshapeInsertionsBroadcastInDimSimplify, CompareIotaConstSimplify,
+             ConvertIotaSimplify, MinMaxIotaConstSimplify<stablehlo::MaxOp>,
+             MinMaxIotaConstSimplify<stablehlo::MinOp>, ClampIotaConstSimplify,
+             ReduceMinMaxIotaLike, CompareMul, CompareConvert, AddSelects,
+             CompareNegateConstSimplify, CompareSubtractConstSimplify,
+             SelectSimplify, DynamicSliceReshapeDynamicSlice,
+             DynamicSliceReshapeSlice, SliceReshapeDynamicSlice,
+             SliceReshapeSlice, ExponentialMinusOneFuse,
+             ExponentialMinusOneAddFuse, SelectSelectCommonBranch,
+             SelectKnownPredicateOperand>(context, PatternBenefit(65000));
 
     patterns.add<IotaSimplify, BroadcastInDimSimplify, ConcatConstProp,
                  DynamicUpdateSliceConstProp, PadSimplify, ScatterConstFold,
@@ -46526,8 +46891,11 @@ struct EnzymeHLOOptPass
 
     patterns.add<NoNanCompareSimplify, NoNanSelfSubSimplify,
                  NoNanAddSubSimplify, NoNanMulSimplify, NoNanDivSimplify,
-                 NoNanCompareAbs, AbsOfExpSimplify>((no_nan || all_finite),
-                                                    context);
+                 NoNanCompareAbs, AbsOfExpSimplify, NotCompare,
+                 CommonCompareExpressionRewrite, SquareAbsSimplify>(
+        (no_nan || all_finite), context);
+    patterns.add<DotGeneralSimplify>((no_nan || all_finite), context,
+                                     PatternBenefit(65000));
 
     patterns.add<TransposeSymmetricSimplify, TransposePartialSymmetrySimplify>(
         context);
@@ -46608,7 +46976,6 @@ struct EnzymeHLOOptPass
         ZeroExtentTensorCanon,
         CompareSelectSimplify,
         NotSelectSimplify,
-        CommonCompareExpressionRewrite,
         ScatterUpdateComputationConstProp,
         ScatterIndicesAreUnique, ScatterOutOfBoundsNoop,
         GatherOfMaskedScatter, GatherOfBroadcastBatchingDims,
@@ -46618,9 +46985,7 @@ struct EnzymeHLOOptPass
         BroadcastIotaSimplify,
         BroadcastIota,
         BroadcastCompare,
-        NotCompare,
         SliceInternal,
-        SquareAbsSimplify,
         DivideDivideSimplify,
         ConcatReshapeSlice,
         ConcatBroadcastSlice,

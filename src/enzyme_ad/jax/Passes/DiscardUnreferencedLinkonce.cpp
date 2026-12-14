@@ -45,22 +45,47 @@ struct DiscardUnreferencedLinkoncePass
 
   void runOnOperation() override {
     Operation *root = getOperation();
-    // Erasing one definition can leave another unreferenced.
-    bool changed = true;
-    while (changed) {
-      changed = false;
-      SmallVector<LLVM::LLVMFuncOp> dead;
-      root->walk([&](LLVM::LLVMFuncOp fn) {
-        if (fn.isExternal() || !isDiscardableLinkage(fn.getLinkage()))
-          return;
-        if (SymbolTable::symbolKnownUseEmpty(fn, root))
-          dead.push_back(fn);
-      });
-      for (auto fn : dead) {
-        fn.erase();
-        changed = true;
+    DenseMap<StringAttr, LLVM::LLVMFuncOp> candidates;
+    SmallVector<LLVM::LLVMFuncOp> candidateList;
+    SmallVector<Operation *, 16> worklist;
+
+    for (Region &region : root->getRegions()) {
+      for (Block &block : region) {
+        for (Operation &op : block) {
+          if (auto func = dyn_cast<LLVM::LLVMFuncOp>(&op);
+              func && !func.isExternal() &&
+              isDiscardableLinkage(func.getLinkage())) {
+            candidates.try_emplace(func.getSymNameAttr(), func);
+            candidateList.push_back(func);
+          } else {
+            worklist.push_back(&op);
+          }
+        }
       }
     }
+    if (candidateList.empty())
+      return;
+
+    // Single-pass mark-and-sweep from non-discardable roots: O(N) regardless of
+    // dead-chain depth, and also reclaims unreachable recursive linkonce
+    // cycles.
+    DenseSet<Operation *> liveCandidates;
+    while (!worklist.empty()) {
+      Operation *op = worklist.pop_back_val();
+      std::optional<SymbolTable::UseRange> uses =
+          SymbolTable::getSymbolUses(op);
+      if (!uses)
+        return;
+      for (const SymbolTable::SymbolUse &use : *uses) {
+        auto it = candidates.find(use.getSymbolRef().getRootReference());
+        if (it != candidates.end() && liveCandidates.insert(it->second).second)
+          worklist.push_back(it->second);
+      }
+    }
+
+    for (LLVM::LLVMFuncOp func : candidateList)
+      if (!liveCandidates.contains(func))
+        func.erase();
   }
 };
 } // namespace

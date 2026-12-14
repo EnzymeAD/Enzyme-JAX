@@ -13,6 +13,8 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/Error.h"
 #include <llvm/Support/LogicalResult.h>
 #include <mlir/IR/Value.h>
@@ -84,6 +86,36 @@ homogeneousLeaves(Type type, const DataLayout &dataLayout,
 void commonLowerUpdateWithoutCorners(enzymexla::UpdateWithoutCornersOp extend,
                                      PatternRewriter &rewriter);
 
+inline constexpr StringLiteral kSpmdInternalOpPrefix = "_SPMDInternalOp_";
+inline constexpr StringLiteral kSpmdInternalOpMultiRotate =
+    "_SPMDInternalOp_MultiRotate";
+inline constexpr StringLiteral kSpmdInternalOpRotateRight =
+    "_SPMDInternalOp_RotateRight";
+inline constexpr StringLiteral kSpmdInternalOpMultiPad =
+    "_SPMDInternalOp_MultiPad";
+inline constexpr StringLiteral kSpmdInternalOpMultiSlice =
+    "_SPMDInternalOp_MultiSlice";
+inline constexpr StringLiteral kSpmdInternalOpWrap = "_SPMDInternalOp_Wrap";
+
+enum class SpmdInternalOpKind {
+  None,
+  MultiRotate,
+  RotateRight,
+  MultiPad,
+  MultiSlice,
+  Wrap,
+};
+
+inline SpmdInternalOpKind classifySpmdInternalOp(stablehlo::CustomCallOp call) {
+  return llvm::StringSwitch<SpmdInternalOpKind>(call.getCallTargetName())
+      .Case(kSpmdInternalOpMultiRotate, SpmdInternalOpKind::MultiRotate)
+      .Case(kSpmdInternalOpRotateRight, SpmdInternalOpKind::RotateRight)
+      .Case(kSpmdInternalOpMultiPad, SpmdInternalOpKind::MultiPad)
+      .Case(kSpmdInternalOpMultiSlice, SpmdInternalOpKind::MultiSlice)
+      .Case(kSpmdInternalOpWrap, SpmdInternalOpKind::Wrap)
+      .Default(SpmdInternalOpKind::None);
+}
+
 /// Returns true if `op` performs an explicit halo exchange or SPMD collective
 /// window operation whose operand should not be redirected through another
 /// MultiRotate's neutral result.
@@ -93,7 +125,7 @@ inline bool isHaloExchangeOp(Operation *op) {
           enzymexla::ExtendOp>(op))
     return true;
   if (auto call = dyn_cast<stablehlo::CustomCallOp>(op))
-    return call.getCallTargetName().starts_with("_SPMDInternalOp_");
+    return call.getCallTargetName().starts_with(kSpmdInternalOpPrefix);
   return false;
 }
 
@@ -489,32 +521,54 @@ inline void markCheckpointSegmentLoop(mlir::Operation *op) {
               mlir::UnitAttr::get(op->getContext()));
 }
 
+/// Marks a `stablehlo.while` whose iteration space must not be materialized
+/// (via unrolling, batch fission, or reduction lifting) because the loop exists
+/// to bound peak memory (for example, a strip-mined chunk loop).
+constexpr llvm::StringLiteral kNoLoopMaterializationAttrName =
+    "enzymexla.no_loop_materialization";
+
+inline void markNoLoopMaterialization(mlir::Operation *op) {
+  op->setAttr(kNoLoopMaterializationAttrName,
+              mlir::UnitAttr::get(op->getContext()));
+}
+
+/// True if `op` explicitly opts out of loop-iteration-space materialization.
+inline bool hasNoLoopMaterialization(mlir::Operation *op) {
+  return op->hasAttr(kNoLoopMaterializationAttrName);
+}
+
 /// True if `op` is a checkpoint-segment loop whose iteration space must not be
 /// materialized. See `markCheckpointSegmentLoop` for the rationale.
 inline bool isCheckpointSegmentLoop(mlir::Operation *op) {
   return op->hasAttr(kCheckpointSegmentAttrName);
 }
 
-/// True if `op` is a checkpoint-segment loop, or encloses one.
+/// True if `op`'s iteration space must not be materialized, either because it
+/// carries `enzymexla.no_loop_materialization` or because it is a checkpoint
+/// segment loop (`enzymexla.checkpoint_segment`).
+inline bool shouldNotMaterializeLoop(mlir::Operation *op) {
+  return hasNoLoopMaterialization(op) || isCheckpointSegmentLoop(op);
+}
+
+/// True if `op` must not have its iteration space materialized, or encloses a
+/// loop that must not.
 ///
-/// The mark is not guaranteed to survive on every loop of the scaffold. A
-/// rewrite that has to widen a loop -- to carry the checkpoint snapshots out,
+/// The mark is not guaranteed to survive on every loop of a scaffold. A
+/// rewrite that has to widen a loop -- to carry checkpoint snapshots out,
 /// say -- cannot mutate results in place, so it builds a fresh op, and a fresh
-/// op does not inherit discardable attributes. An outer scaffold loop can
-/// therefore lose the mark while the segment loop nested inside it keeps it.
+/// op does not inherit discardable attributes. An outer loop can therefore
+/// lose the mark while a nested loop inside it keeps it.
 ///
-/// Materializing the outer loop rebuilds the same tape as materializing the
-/// inner one, so enclosing a marked loop counts the same as carrying the mark.
-/// This is deliberately conservative: it also covers a user loop that happens
-/// to wrap a checkpointed region, where fission would undo the checkpointing
-/// just as thoroughly.
-inline bool isOrContainsCheckpointSegmentLoop(mlir::Operation *op) {
-  if (isCheckpointSegmentLoop(op))
+/// Materializing the outer loop rebuilds the same full iteration space as
+/// materializing the inner one, so enclosing a marked loop counts the same as
+/// carrying the mark.
+inline bool isOrContainsNonMaterializableLoop(mlir::Operation *op) {
+  if (shouldNotMaterializeLoop(op))
     return true;
   return op
       ->walk([](mlir::Operation *nested) {
-        return isCheckpointSegmentLoop(nested) ? mlir::WalkResult::interrupt()
-                                               : mlir::WalkResult::advance();
+        return shouldNotMaterializeLoop(nested) ? mlir::WalkResult::interrupt()
+                                                : mlir::WalkResult::advance();
       })
       .wasInterrupted();
 }
@@ -585,7 +639,9 @@ inline std::pair<APInt, APInt> getProvableIntegerRange(Value v, int depth = 0) {
   auto ty = cast<RankedTensorType>(v.getType());
   auto ety = cast<IntegerType>(ty.getElementType());
   unsigned width = ety.getWidth();
-  bool isUns = ety.isUnsignedInteger();
+  // i1 is a boolean in StableHLO, holding 0 or 1 (convert zero-extends it),
+  // not a signed integer holding -1 or 0.
+  bool isUns = ety.isUnsignedInteger() || width == 1;
   auto typeRange = [&]() -> std::pair<APInt, APInt> {
     if (isUns)
       return {APInt::getZero(128), APInt::getMaxValue(width).zext(128)};

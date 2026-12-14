@@ -189,6 +189,7 @@ cc_library(
         "@llvm-project//clang:parse",
         "@llvm-project//clang:sema",
         "@llvm-project//clang:serialization",
+        "@llvm-project//llvm:Analysis",
         "@llvm-project//llvm:AsmParser",
         "@llvm-project//llvm:CodeGen",
         "@llvm-project//llvm:Core",
@@ -1908,6 +1909,7 @@ cc_library(
                "@llvm-project//mlir:LLVMCommonConversion",
                "@llvm-project//mlir:Transforms",
                "@llvm-project//mlir:PDLDialect",
+               "@llvm-project//mlir:QuantOps",
            ] + if_triton +
            if_z3 + [
         # Shardy stuff

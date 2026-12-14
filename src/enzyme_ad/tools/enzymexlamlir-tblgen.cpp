@@ -116,7 +116,11 @@ static bool emitPopulatePatternsFuncDefs(llvm::raw_ostream &os,
         os << "  patterns.add<" << pattern
            << ">(parameter, &context, benefit);\n";
       else
-        os << "  patterns.add<" << pattern << ">(&context);\n";
+        os << "  if constexpr (std::is_constructible_v<" << pattern
+           << ", ::mlir::MLIRContext *, ::mlir::PatternBenefit>)\n"
+           << "    patterns.add<" << pattern << ">(&context, benefit);\n"
+           << "  else\n"
+           << "    patterns.add<" << pattern << ">(&context);\n";
     }
     os << "}\n\n";
   }

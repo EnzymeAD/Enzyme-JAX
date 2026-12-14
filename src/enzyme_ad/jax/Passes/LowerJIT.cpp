@@ -13,6 +13,7 @@
 
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
 
+#include "mlir/Bytecode/BytecodeWriter.h"
 #include "mlir/Conversion/AffineToStandard/AffineToStandard.h"
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
 #include "mlir/Conversion/FuncToLLVM/ConvertFuncToLLVMPass.h"
@@ -51,6 +52,7 @@
 #include "stablehlo/dialect/ChloOps.h"
 #include "stablehlo/dialect/StablehloOps.h"
 
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ExecutionEngine/Orc/CompileUtils.h"
 #include "llvm/ExecutionEngine/Orc/Core.h"
 #include "llvm/ExecutionEngine/Orc/ExecutionUtils.h"
@@ -64,6 +66,7 @@
 #include "llvm/ExecutionEngine/Orc/ThreadSafeModule.h"
 #include "llvm/ExecutionEngine/SectionMemoryManager.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Support/raw_sha1_ostream.h"
 
 #define DEBUG_TYPE "lower-jit"
 
@@ -273,8 +276,7 @@ bool initJIT() {
   return true;
 }
 
-CallInfo CompileHostModule(std::string &key, mlir::ModuleOp modOp,
-                           bool dump_final_module) {
+CallInfo CompileHostModule(mlir::ModuleOp modOp, bool dump_final_module) {
   std::unique_ptr<llvm::LLVMContext> ctx(new llvm::LLVMContext);
   auto llvmModule = translateModuleToLLVMIR(modOp, *ctx);
   if (!llvmModule) {
@@ -394,17 +396,26 @@ CallInfo CompileCall(SymbolTableCollection &symbolTable, mlir::Location loc,
 
   // Static constructors (e.g. the fat binary registration emitted by
   // convert-polygeist-to-llvm) are only reachable through
-  // llvm.mlir.global_ctors: keep those referring to a copied symbol, they run
-  // when the module is jitted.
+  // llvm.mlir.global_ctors: keep those referring to a copied definition, they
+  // run when the module is jitted. A reference to a copied declaration does
+  // not count: every constructor calls the same runtime declarations
+  // (`__cudaRegisterFatBinary`, ...), so once the call's own constructor had
+  // brought them along, every other constructor, with the fat binary it
+  // registers, would become part of this call too.
   auto refersToCopied = [&](Operation *fn) {
     auto uses = SymbolTable::getSymbolUses(fn);
     if (!uses)
       return false;
-    for (auto use : *uses)
-      if (auto sym = symbolTable.lookupNearestSymbolFrom(parentModule,
-                                                         use.getSymbolRef()))
-        if (done.contains(sym))
-          return true;
+    for (auto use : *uses) {
+      auto sym =
+          symbolTable.lookupNearestSymbolFrom(parentModule, use.getSymbolRef());
+      if (!sym || !done.contains(sym))
+        continue;
+      if (auto callee = dyn_cast<FunctionOpInterface>(sym))
+        if (callee.isExternal())
+          continue;
+      return true;
+    }
     return false;
   };
   SmallVector<Attribute> ctors, priorities, data;
@@ -504,11 +515,6 @@ CallInfo CompileCall(SymbolTableCollection &symbolTable, mlir::Location loc,
     op.erase();
   });
 
-  std::string modstr;
-  llvm::raw_string_ostream ss(modstr);
-
-  ss << submod;
-
   if (!jit) {
     submod.erase();
     return {};
@@ -522,9 +528,18 @@ CallInfo CompileCall(SymbolTableCollection &symbolTable, mlir::Location loc,
     return {};
   }
 
-  llvm::sys::SmartScopedWriter<true> jit_lock(jit_kernel_mutex);
+  BytecodeWriterConfig config;
+  config.setElideLocations();
+  llvm::raw_sha1_ostream stream;
+  if (failed(writeBytecodeToFile(submod, stream, config))) {
+    submod.erase();
+    return {};
+  }
+  auto digest = stream.sha1();
+  StringRef key = llvm::toStringRef(digest);
 
-  auto found = jitkernels.find(ss.str());
+  llvm::sys::SmartScopedWriter<true> jit_lock(jit_kernel_mutex);
+  auto found = jitkernels.find(key);
   if (found != jitkernels.end()) {
     submod.erase();
     return found->second;
@@ -549,8 +564,8 @@ CallInfo CompileCall(SymbolTableCollection &symbolTable, mlir::Location loc,
     return {};
   }
 
-  auto ptr = CompileHostModule(ss.str(), submod, dump_final_module);
-  jitkernels[ss.str()] = ptr;
+  auto ptr = CompileHostModule(submod, dump_final_module);
+  jitkernels[key] = ptr;
   submod.erase();
   return ptr;
 }

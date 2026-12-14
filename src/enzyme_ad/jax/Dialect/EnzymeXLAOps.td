@@ -1624,11 +1624,11 @@ def HypotOp: EnzymeXLA_Op<"math.hypot", [Pure, SameOperandsAndResultType, Elemen
   let summary = "Computes the hypot function (sqrt(x^2 + y^2))";
 
   let arguments = (ins
-    TensorFloatAnyRank:$lhs,
-    TensorFloatAnyRank:$rhs
+    FloatLike:$lhs,
+    FloatLike:$rhs
   );
 
-  let results = (outs TensorFloatAnyRank:$result);
+  let results = (outs FloatLike:$result);
 
   let assemblyFormat = [{
     $lhs `,` $rhs attr-dict `:` functional-type(operands, results)

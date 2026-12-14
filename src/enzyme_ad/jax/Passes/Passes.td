@@ -1125,6 +1125,8 @@ def GPULaunchRecognition : Pass<"gpu-launch-recognition"> {
         /*type=*/"std::string",
         /*default=*/"\"cuda\"",
         /*description=*/"HW backend">,
+    Option<"indexBitwidth", "index-bitwidth", "unsigned", /*default=*/"64",
+           "Bitwidth of the index type in the data layout of created GPU modules">
     ];
 }
 
@@ -1139,13 +1141,42 @@ def DeduplicateGPUModulesPass
   let dependentDialects = ["gpu::GPUDialect"];
 }
 
+def DemoteGPUIndexBitwidthPass
+    : Pass<"demote-gpu-index-bitwidth", "mlir::gpu::GPUModuleOp"> {
+  let summary = "Use a 32-bit index in GPU modules where it provably cannot "
+                "overflow";
+  let description = [{
+    Sets `index = 32` in the data layout of a `gpu.module` whose `index`
+    values provably fit in a signed 32-bit integer, so that
+    `convert-polygeist-to-llvm` lowers the module's `index` to `i32`.
+
+    The proof runs an integer range analysis over the module. The launch
+    sizes of a kernel are bounded by its `known_block_size` and
+    `known_grid_size` attributes, which `gpu-kernel-outlining` sets from
+    constant launch sizes, or else by the hardware limits; its integer
+    arguments are unbounded. A module keeps its index bitwidth if any of its
+    live `index` values may not fit, if an operation lowers to arithmetic on
+    `index` the analysis does not see (a loop increment, a linearized memory
+    address or an allocation size) that may not fit, or if it contains an
+    operation the pass does not know how a narrower `index` affects.
+  }];
+  let dependentDialects = ["mlir::DLTIDialect"];
+  let options = [
+    Option<"emitRemarks", "emit-remarks", "bool", /*default=*/"false",
+           "Emit a remark on the operation that keeps a GPU module from "
+           "being demoted">
+  ];
+}
+
 def ConvertParallelToGPU1 : Pass<"convert-parallel-to-gpu1"> {
   let summary = "Convert parallel loops to gpu";
   let dependentDialects = ["func::FuncDialect", "LLVM::LLVMDialect", "memref::MemRefDialect", "gpu::GPUDialect", "scf::SCFDialect"];
   let options = [
     Option<"arch", "arch", "std::string", /*default=*/"\"sm_60\"", "Target GPU architecture">,
     Option<"emitAlternatives", "emit-alternatives", "bool", /*default=*/"false",
-           "Emit multiple block-size alternatives for autotuning">
+           "Emit multiple block-size alternatives for autotuning">,
+    Option<"blockSize", "block-size", "unsigned", /*default=*/"0",
+           "Block size to split kernels with; 0 picks one automatically">
   ];
 }
 
@@ -1164,7 +1195,9 @@ def ConvertParallelToGPU2 : Pass<"convert-parallel-to-gpu2"> {
        /*CLI argument=*/"backend",
        /*type=*/"std::string",
        /*default=*/"\"cuda\"",
-       /*description=*/"Target backend (cuda or rocm)">
+       /*description=*/"Target backend (cuda or rocm)">,
+    Option<"indexBitwidth", "index-bitwidth", "unsigned", /*default=*/"64",
+           "Bitwidth of the index type in the data layout of created GPU modules">
   ];
 }
 
@@ -1645,6 +1678,18 @@ def AutoBatchingPass : Pass<"auto-batching"> {
       /*type=*/"bool",
       /*default=*/"true",
       /*description=*/"A parallel while of a raised kernel with a constant trip count becomes a batched scatter">,
+    Option<
+      /*C++ variable name=*/"parallel_while_max_nested_batch_size",
+      /*CLI argument=*/"parallel_while_max_nested_batch_size",
+      /*type=*/"int64_t",
+      /*default=*/"100000",
+      /*description=*/"Maximum batch chunk size when strip-mining parallel while loops with nested while loops">,
+    Option<
+      /*C++ variable name=*/"parallel_while_min_chunk_size",
+      /*CLI argument=*/"parallel_while_min_chunk_size",
+      /*type=*/"int64_t",
+      /*default=*/"1024",
+      /*description=*/"Minimum chunk size when strip-mining parallel while loops with nested while loops">,
     Option<
         /*C++ variable name=*/"max_iterations",
         /*CLI argument=*/"max_iterations",

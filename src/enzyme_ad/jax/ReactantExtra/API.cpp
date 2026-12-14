@@ -208,9 +208,9 @@ void reactantReleaseAddressRange(void *base, size_t nbytes);
 #include "xla/xla.pb.h"
 
 #if defined(REACTANT_CUDA) || defined(REACTANT_ROCM)
-#include "xla/service/gpu/model/gpu_hlo_cost_analysis.h"
-#include "xla/service/gpu/model/gpu_performance_model.h"
-#include "xla/service/gpu/model/gpu_performance_model_base.h"
+#include "xla/backends/gpu/cost_model/gpu_hlo_cost_analysis.h"
+#include "xla/backends/gpu/cost_model/gpu_performance_model.h"
+#include "xla/backends/gpu/cost_model/gpu_performance_model_base.h"
 #include "xla/stream_executor/device_description.h"
 #endif
 
@@ -613,8 +613,10 @@ REACTANT_ABI void ProfilerSessionCollectData(tsl::ProfilerSession *session,
   auto status = session->CollectData(&xspace);
   if (!status.ok())
     ReactantThrowError("cannot collect data for profiler");
-  tsl::profiler::ExportToTensorBoard(xspace, path,
-                                     /*also_export_trace_json*/ true);
+  status = tsl::profiler::ExportToTensorBoard(xspace, path,
+                                              /*also_export_trace_json*/ true);
+  if (!status.ok())
+    ReactantThrowError(status.ToString().c_str());
 }
 
 REACTANT_ABI void ProfilerSessionDelete(tsl::ProfilerSession *session) {
@@ -2347,7 +2349,7 @@ REACTANT_ABI HeldIfrtArray *ifrt_client_make_array_from_host_buffer(
       std::nullopt, // byte_strides
       sharding->obj(),
       nullptr, // layout
-      static_cast<ifrt::Client::HostBufferSemantics>(c_semantics), [] {})));
+      static_cast<ifrt::Client::HostBufferSemantics>(c_semantics), nullptr)));
 }
 
 REACTANT_ABI HeldIfrtArray *
@@ -4096,6 +4098,19 @@ REACTANT_ABI void reactantXLADeInit(LinkableRuntime **__restrict__ lrt) {
   *lrt = nullptr;
 }
 
+REACTANT_ABI PjRtClient *
+reactantXLAGetClient(LinkableRuntime **__restrict__ lrtP) {
+  if (!lrtP || !*lrtP)
+    return nullptr;
+  return (*lrtP)->client;
+}
+
+REACTANT_ABI int reactantXLAGetDevice(LinkableRuntime **__restrict__ lrtP) {
+  if (!lrtP || !*lrtP)
+    return -1;
+  return (*lrtP)->device;
+}
+
 REACTANT_ABI void reactantXLAExec(LinkableRuntime **__restrict__ lrtP,
                                   const char *modstr, int64_t argcnt,
                                   void **args, int64_t constcnt,
@@ -4822,7 +4837,10 @@ public:
                                gpu_performance_model_cache_) {}
 
   void RunAnalysisOnHloModule(std::shared_ptr<xla::HloModule> hlo_module) {
-    hlo_module->entry_computation()->Accept(&gpu_hlo_cost_analysis_);
+    auto status =
+        hlo_module->entry_computation()->Accept(&gpu_hlo_cost_analysis_);
+    if (!status.ok())
+      ReactantThrowError(status.ToString().c_str());
     ran_analysis_ = true;
   }
 
