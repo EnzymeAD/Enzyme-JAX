@@ -2755,12 +2755,11 @@ struct DUSDUSConcat final
 
       SmallVector<int64_t> limits =
           llvm::to_vector(dus2.getUpdate().getType().getShape());
-      limits[diffidx] = idxs[1] + tys[1].getShape()[diffidx] -
-                        (idxs[0] + tys[0].getShape()[diffidx]);
-      SmallVector<int64_t> zeros(starts.size(), 0);
+      SmallVector<int64_t> tailStarts(starts.size(), 0);
+      tailStarts[diffidx] = idxs[0] + tys[0].getShape()[diffidx] - idxs[1];
       SmallVector<int64_t> ones(starts.size(), 1);
       auto end = stablehlo::SliceOp::create(
-          rewriter, dus.getLoc(), dus2.getUpdate(), zeros, limits, ones);
+          rewriter, dus.getLoc(), dus2.getUpdate(), tailStarts, limits, ones);
       Value operands[2] = {dus.getUpdate(), end};
       auto concat = stablehlo::ConcatenateOp::create(rewriter, dus.getLoc(),
                                                      operands, diffidx);
