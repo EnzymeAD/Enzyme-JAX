@@ -544,17 +544,17 @@ module {
   gpu.module @test_module_40 {
     llvm.func @__nv_copysignf(f32, f32) -> f32
     llvm.func @__nv_copysign(f64, f64) -> f64
-    llvm.func @gpu_copysign(%arg0: f32, %arg1: f64) -> !llvm.struct<(f32, f64)> attributes {llvm.emit_c_interface} {
+    llvm.func @gpu_copysign(%arg0: f32, %arg1: f64, %arg2: f32, %arg3: f64) -> !llvm.struct<(f32, f64)> attributes {llvm.emit_c_interface} {
       // CHECK-COUNT-2: math.copysign
-      %0 = llvm.call @__nv_copysignf(%arg0, %arg0) : (f32, f32) -> f32
-      %1 = llvm.call @__nv_copysign(%arg1, %arg1) : (f64, f64) -> f64
+      %0 = llvm.call @__nv_copysignf(%arg0, %arg2) : (f32, f32) -> f32
+      %1 = llvm.call @__nv_copysign(%arg1, %arg3) : (f64, f64) -> f64
       %2 = llvm.mlir.undef : !llvm.struct<(f32, f64)>
       %3 = llvm.insertvalue %0, %2[0] : !llvm.struct<(f32, f64)> 
       %4 = llvm.insertvalue %1, %3[1] : !llvm.struct<(f32, f64)> 
       llvm.return %4 : !llvm.struct<(f32, f64)>
     }
-    llvm.func @_mlir_ciface_gpu_copysign(%arg0: !llvm.ptr, %arg1: f32, %arg2: f64) attributes {llvm.emit_c_interface} {
-      %0 = llvm.call @gpu_copysign(%arg1, %arg2) : (f32, f64) -> !llvm.struct<(f32, f64)>
+    llvm.func @_mlir_ciface_gpu_copysign(%arg0: !llvm.ptr, %arg1: f32, %arg2: f64, %arg3: f32, %arg4: f64) attributes {llvm.emit_c_interface} {
+      %0 = llvm.call @gpu_copysign(%arg1, %arg2, %arg3, %arg4) : (f32, f64, f32, f64) -> !llvm.struct<(f32, f64)>
       llvm.store %0, %arg0 : !llvm.struct<(f32, f64)>, !llvm.ptr
       llvm.return
     }

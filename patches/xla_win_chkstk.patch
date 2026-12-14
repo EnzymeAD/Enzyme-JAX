@@ -1,0 +1,63 @@
+diff --git a/xla/backends/cpu/codegen/builtin_symbols.cc b/xla/backends/cpu/codegen/builtin_symbols.cc
+index 33b50b3..292f4de 100644
+--- a/xla/backends/cpu/codegen/builtin_symbols.cc
++++ b/xla/backends/cpu/codegen/builtin_symbols.cc
+@@ -36,18 +36,28 @@ limitations under the License.
+ 
+ namespace xla::cpu {
+ 
+-#if defined(PLATFORM_WINDOWS)
+-#ifdef __MINGW32__
+-#if defined(__i386__)
++#if defined(_WIN32)
++// Windows stack-probe helper emitted by LLVM for functions whose stack frame
++// exceeds one page (see LLVM's RuntimeLibcalls.td for RTLIB::STACK_PROBE).
++// On 32-bit x86 COFF, BuiltinDefinitionGenerator strips the single leading
++// underscore added by the data layout's global prefix before lookup.
++#if defined(__MINGW32__) && defined(__i386__)
+ #undef _alloca
+ extern "C" void _alloca(void);
+-#elif defined(__x86_64__)
++constexpr absl::string_view kStackProbeSymbolName = "_alloca";
++constexpr void (*kStackProbeSymbol)(void) = _alloca;
++#elif defined(__MINGW32__) && defined(__x86_64__)
+ extern "C" void ___chkstk_ms(void);
++constexpr absl::string_view kStackProbeSymbolName = "___chkstk_ms";
++constexpr void (*kStackProbeSymbol)(void) = ___chkstk_ms;
++#elif !defined(__MINGW32__) && (defined(_M_IX86) || defined(__i386__))
++extern "C" void _chkstk(void);
++constexpr absl::string_view kStackProbeSymbolName = "_chkstk";
++constexpr void (*kStackProbeSymbol)(void) = _chkstk;
+ #else
+ extern "C" void __chkstk(void);
+-#endif
+-#else
+-extern "C" void __chkstk(void);
++constexpr absl::string_view kStackProbeSymbolName = "__chkstk";
++constexpr void (*kStackProbeSymbol)(void) = __chkstk;
+ #endif
+ #endif
+ 
+@@ -214,20 +224,8 @@ Registry CreateRegistry() {
+   registry["memset_pattern16"] = SymbolAddress(memset_pattern16);
+ #endif
+ 
+-#if defined(PLATFORM_WINDOWS)
+-
+-#ifdef __MINGW32__
+-#if defined(__i386__)
+-  registry["__chkstk"] = SymbolAddress(_alloca);
+-#elif defined(__x86_64__)
+-  registry["__chkstk"] = SymbolAddress(___chkstk_ms);
+-#else
+-  registry["__chkstk"] = SymbolAddress(__chkstk);
+-#endif
+-#else
+-  registry["__chkstk"] = SymbolAddress(__chkstk);
+-#endif
+-
++#if defined(_WIN32)
++  registry[kStackProbeSymbolName] = SymbolAddress(kStackProbeSymbol);
+ #endif
+ 
+   registry[kMsanEmutlsGetAddressBridgeSymbolName] =

@@ -888,16 +888,16 @@ struct LowerCommMpiIsendOpToJIT : public OpConversionPattern<comm::MpiIsendOp> {
         cast<ElementsAttr>(makeAttr(
             type_tensor_i64, reinterpret_cast<int64_t>(datatype_val.get()))));
 
-    auto aliases =
-        rewriter.getArrayAttr({stablehlo::OutputOperandAliasAttr::get(
-            context,
-            /*outputTupleIndices=*/ArrayRef<int64_t>{},
-            /*operandIndex=*/6,
-            /*operandTupleIndices=*/ArrayRef<int64_t>{})});
+    auto aliases = rewriter.getArrayAttr({
+        /* buffer */
+        stablehlo::OutputOperandAliasAttr::get(context, {0}, 0, {}),
+        /* request */
+        stablehlo::OutputOperandAliasAttr::get(context, {1}, 6, {}),
+    });
 
     // TODO revise if it is side effect free
     replaceWithOrderedJITCall(
-        rewriter, op, type_tensor_request,
+        rewriter, op, TypeRange{buffer.getType(), type_tensor_request},
         mlir::FlatSymbolRefAttr::get(context, wrapper_name),
         ValueRange{buffer, count, datatype, dest, tag, comm,
                    request_placeholder},
@@ -1259,7 +1259,8 @@ struct LowerCommMpiWaitOpToJIT : public OpConversionPattern<comm::MpiWaitOp> {
       rewriter.setInsertionPointToStart(moduleOp.getBody());
 
       // we are ignoring `MPI_Status` argument for now
-      auto funcType = LLVM::LLVMFunctionType::get(type_void, {type_ptr}, false);
+      auto funcType =
+          LLVM::LLVMFunctionType::get(type_void, {type_ptr, type_ptr}, false);
 
       auto wrapperFunc = LLVM::LLVMFuncOp::create(rewriter, op.getLoc(),
                                                   wrapper_name, funcType);
@@ -1269,6 +1270,7 @@ struct LowerCommMpiWaitOpToJIT : public OpConversionPattern<comm::MpiWaitOp> {
       rewriter.setInsertionPointToStart(entryBlock);
 
       Value arg_request_ptr = entryBlock->getArgument(0);
+      Value arg_buffer_ptr = entryBlock->getArgument(1);
       Value status_ptr =
           createMpiPtrConstant(rewriter, op.getLoc(), status_ignore_val.get());
 
@@ -1276,6 +1278,16 @@ struct LowerCommMpiWaitOpToJIT : public OpConversionPattern<comm::MpiWaitOp> {
       LLVM::CallOp::create(rewriter, op.getLoc(), TypeRange{type_i32},
                            SymbolRefAttr::get(context, function_name),
                            ValueRange{arg_request_ptr, status_ptr});
+
+      // prevent JITCallOp canonicalizers and MarkFuncMemoryEffectsPass from
+      // optimizing away the buffer argument
+      LLVM::InlineAsmOp::create(
+          rewriter, op.getLoc(), /*resultTypes=*/TypeRange(),
+          /*operands=*/ValueRange{arg_buffer_ptr}, /*asm_string=*/"",
+          /*constraints=*/"r,~{memory}", /*has_side_effects=*/true,
+          /*is_align_stack=*/false, LLVM::TailCallKind::None,
+          /*convergent=*/false, /*asm_dialect=*/LLVM::AsmDialectAttr(),
+          /*operand_attrs=*/ArrayAttr());
 
       LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
     }
@@ -1294,16 +1306,17 @@ struct LowerCommMpiWaitOpToJIT : public OpConversionPattern<comm::MpiWaitOp> {
     auto request = adaptor.getRequest();
     auto buffer = adaptor.getBuffer();
 
-    auto aliases =
-        rewriter.getArrayAttr({stablehlo::OutputOperandAliasAttr::get(
-            context, /*outputTupleIndices=*/ArrayRef<int64_t>{},
-            /*operandIndex=*/0,
-            /*operandTupleIndices=*/ArrayRef<int64_t>{})});
+    auto aliases = rewriter.getArrayAttr({
+        /* request */
+        stablehlo::OutputOperandAliasAttr::get(context, {0}, 0, {}),
+        /* buffer */
+        stablehlo::OutputOperandAliasAttr::get(context, {1}, 1, {}),
+    });
 
     auto jitOp = mlir::enzymexla::JITCallOp::create(
-        rewriter, op.getLoc(), TypeRange{request.getType()},
+        rewriter, op.getLoc(), TypeRange{request.getType(), buffer.getType()},
         mlir::FlatSymbolRefAttr::get(context, wrapper_name),
-        ValueRange{request},
+        ValueRange{request, buffer},
         /*backend_config=*/rewriter.getStringAttr(""),
         /*operand_layouts=*/nullptr,
         /*arg_attrs=*/nullptr,
@@ -1311,12 +1324,7 @@ struct LowerCommMpiWaitOpToJIT : public OpConversionPattern<comm::MpiWaitOp> {
         /*output_operand_aliases=*/aliases,
         /*xla_side_effect_free=*/nullptr);
     jitOp->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
-
-    // tie the buffer to the completed request, so that its uses are not
-    // scheduled before the wait
-    auto barrier = stablehlo::OptimizationBarrierOp::create(
-        rewriter, op.getLoc(), ValueRange{buffer, jitOp.getResult(0)});
-    rewriter.replaceOp(op, barrier.getResults().front());
+    rewriter.replaceOp(op, jitOp.getResult(1));
 
     return success();
   }
@@ -1357,7 +1365,8 @@ struct LowerCommMpiWaitallOpToJIT
       rewriter.setInsertionPointToStart(moduleOp.getBody());
 
       // we are ignoring `MPI_Status` argument for now
-      SmallVector<Type> argTypes(num_requests, type_ptr);
+      // takes the requests, then one buffer per request
+      SmallVector<Type> argTypes(2 * num_requests, type_ptr);
       auto funcType = LLVM::LLVMFunctionType::get(type_void, argTypes, false);
 
       auto wrapperFunc = LLVM::LLVMFuncOp::create(rewriter, op.getLoc(),
@@ -1396,6 +1405,17 @@ struct LowerCommMpiWaitallOpToJIT
                            SymbolRefAttr::get(context, function_name),
                            ValueRange{count, array_of_requests, status_ptr});
 
+      // report each buffer as read and written, as in `MPI_Wait`
+      for (int32_t i = 0; i < num_requests; ++i)
+        LLVM::InlineAsmOp::create(
+            rewriter, op.getLoc(), /*resultTypes=*/TypeRange(),
+            /*operands=*/ValueRange{entryBlock->getArgument(num_requests + i)},
+            /*asm_string=*/"", /*constraints=*/"r,~{memory}",
+            /*has_side_effects=*/true, /*is_align_stack=*/false,
+            LLVM::TailCallKind::None, /*convergent=*/false,
+            /*asm_dialect=*/LLVM::AsmDialectAttr(),
+            /*operand_attrs=*/ArrayAttr());
+
       LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
     }
 
@@ -1410,20 +1430,22 @@ struct LowerCommMpiWaitallOpToJIT
                                LLVM::Linkage::External);
     }
 
-    // a single result is aliased with empty `output_tuple_indices`
+    SmallVector<Value> operands;
+    llvm::append_range(operands, adaptor.getRequests());
+    llvm::append_range(operands, adaptor.getBuffers());
+
     SmallVector<Attribute> aliases;
-    for (int32_t i = 0; i < num_requests; ++i) {
+    for (int64_t i = 0; i < num_requests; ++i) {
       SmallVector<int64_t> outputTupleIndices;
       if (num_requests > 1)
         outputTupleIndices.push_back(i);
       aliases.push_back(stablehlo::OutputOperandAliasAttr::get(
-          context, outputTupleIndices, i, {}));
+          context, outputTupleIndices, num_requests + i, {}));
     }
 
-    ValueRange requests = adaptor.getRequests();
     auto jitOp = mlir::enzymexla::JITCallOp::create(
-        rewriter, op.getLoc(), TypeRange(requests.getTypes()),
-        mlir::FlatSymbolRefAttr::get(context, wrapper_name), requests,
+        rewriter, op.getLoc(), TypeRange(adaptor.getBuffers().getTypes()),
+        mlir::FlatSymbolRefAttr::get(context, wrapper_name), operands,
         /*backend_config=*/rewriter.getStringAttr(""),
         /*operand_layouts=*/nullptr,
         /*arg_attrs=*/nullptr,
@@ -1431,15 +1453,7 @@ struct LowerCommMpiWaitallOpToJIT
         /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
         /*xla_side_effect_free=*/nullptr);
     jitOp->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
-
-    // tie the buffers to the completed requests, so that their uses are not
-    // scheduled before the wait
-    SmallVector<Value> barrierOperands;
-    llvm::append_range(barrierOperands, adaptor.getBuffers());
-    llvm::append_range(barrierOperands, jitOp.getResults());
-    auto barrier = stablehlo::OptimizationBarrierOp::create(
-        rewriter, op.getLoc(), barrierOperands);
-    rewriter.replaceOp(op, barrier.getResults().take_front(num_requests));
+    rewriter.replaceOp(op, jitOp.getResults());
 
     return success();
   }

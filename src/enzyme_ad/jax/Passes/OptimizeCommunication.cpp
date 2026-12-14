@@ -2144,6 +2144,61 @@ struct RotateCommOptimize : public OpRewritePattern<enzymexla::RotateOp> {
   }
 };
 
+// Is `root` computed from constants alone?
+static bool isConstantExpression(Value root) {
+  SmallVector<Value, 32> worklist{root};
+  SmallPtrSet<Value, 32> visited;
+  while (!worklist.empty()) {
+    Value v = worklist.pop_back_val();
+    if (!visited.insert(v).second)
+      continue;
+    Operation *op = v.getDefiningOp();
+    if (!op)
+      return false;
+    if (isa<stablehlo::ConstantOp, sdy::ConstantOp, stablehlo::IotaOp>(op))
+      continue;
+    if (op->getNumOperands() == 0 || op->getNumRegions() != 0 ||
+        !mlir::isPure(op))
+      return false;
+    llvm::append_range(worklist, op->getOperands());
+  }
+  return true;
+}
+
+// Can an `_SPMDInternalOp_*` call whose results have `resultSharding` take
+// `operand`? XLA exchanges the halos between the shards of the operand, as
+// the operand itself is sharded, and takes the results to be laid out the
+// same way (ConstructHaloExchangeSuperShard in XLA's custom_call_handler.cc):
+// the operand has to carry the sharding of the results. A constant expression
+// does not qualify either. XLA simplifies it before partitioning, after which
+// the operand need not carry that sharding, and data known at compile time
+// needs no exchange in the first place.
+static bool isValidSpmdHaloOperand(Value operand,
+                                   sdy::TensorShardingAttr resultSharding) {
+  return sdy::getSharding(operand) == resultSharding &&
+         !isConstantExpression(operand);
+}
+
+struct SpmdHaloShardBounds {
+  int64_t shardSize;
+  int64_t participatingShards;
+  int64_t lastShardSize;
+};
+
+// Computes the per-shard size, participating shard count, and final
+// participating shard size along `dim`, matching XLA SPMD's
+// ConstructHaloExchangeSuperShard and MultiPad bounds checks.
+static SpmdHaloShardBounds getSpmdHaloShardBounds(int64_t fullSize,
+                                                  int64_t numDevicesAlongDim) {
+  int64_t shardSize = (fullSize + numDevicesAlongDim - 1) / numDevicesAlongDim;
+  int64_t participatingShards = (fullSize + shardSize - 1) / shardSize;
+  int64_t lastShardSize =
+      (fullSize % participatingShards == 0)
+          ? shardSize
+          : (fullSize - (participatingShards - 1) * shardSize);
+  return {shardSize, participatingShards, lastShardSize};
+}
+
 struct RotateSpmdOptimize : public OpRewritePattern<enzymexla::RotateOp> {
   int64_t bufferize;
   RotateSpmdOptimize(int64_t bufferize, MLIRContext *context,
@@ -2154,8 +2209,24 @@ struct RotateSpmdOptimize : public OpRewritePattern<enzymexla::RotateOp> {
     if (rotate->getParentOfType<sdy::ManualComputationOp>())
       return failure();
 
+    auto ty = dyn_cast<RankedTensorType>(rotate.getType());
+    if (!ty || !ty.hasStaticShape())
+      return rewriter.notifyMatchFailure(rotate,
+                                         "Expected static ranked tensor type.");
     auto rotateDimension = rotate.getDimension();
+    if (rotateDimension < 0 || rotateDimension >= ty.getRank())
+      return rewriter.notifyMatchFailure(rotate,
+                                         "Rotate dimension out of range.");
+    int64_t fullSize = ty.getDimSize(rotateDimension);
     auto rotateAmount = rotate.getAmount();
+    if (rotateAmount == 0) {
+      rewriter.replaceOp(rotate, rotate.getOperand());
+      return success();
+    }
+    if (fullSize <= 0 || rotateAmount < 0 || rotateAmount >= fullSize)
+      return rewriter.notifyMatchFailure(rotate,
+                                         "Invalid rotate size or amount.");
+
     auto rotateSharding = mlir::sdy::getSharding(rotate);
     if (!rotateSharding)
       return rewriter.notifyMatchFailure(rotate, "No sharding found.");
@@ -2168,21 +2239,22 @@ struct RotateSpmdOptimize : public OpRewritePattern<enzymexla::RotateOp> {
           rotate,
           "numDevicesAlongDimension == 1. Communication is already optimized.");
     }
-    assert(rotate.getType().getShape()[rotateDimension] > 0);
-    assert(rotateAmount < rotate.getType().getShape()[rotateDimension]);
+    if (!isValidSpmdHaloOperand(rotate.getOperand(), rotateSharding)) {
+      return rewriter.notifyMatchFailure(
+          rotate, "Operand cannot take part in a halo exchange.");
+    }
 
-    int64_t shard_size = (rotate.getType().getShape()[rotateDimension] +
-                          numDevicesAlongDimension - 1) /
-                         numDevicesAlongDimension;
+    auto bounds = getSpmdHaloShardBounds(fullSize, numDevicesAlongDimension);
+    int64_t last_shard_size = bounds.lastShardSize;
 
-    if (rotateAmount <= shard_size) {
+    if (last_shard_size > 0 && rotateAmount <= last_shard_size) {
       // Our op is rotate left:
       std::string opaque =
           "dimension=" + std::to_string(rotateDimension) +
           ",left_amount=" + std::to_string(rotateAmount) +
           ",right_amount=0,bufferize=" + std::to_string(bufferize);
 
-      auto fnSym = rewriter.getStringAttr("_SPMDInternalOp_MultiRotate");
+      auto fnSym = rewriter.getStringAttr(kSpmdInternalOpMultiRotate);
 
       SmallVector<Type, 2> resultTypes(rotateAmount + 1, rotate.getType());
 
@@ -2217,17 +2289,15 @@ struct RotateSpmdOptimize : public OpRewritePattern<enzymexla::RotateOp> {
       return success();
     }
 
-    if (rotate.getType().getShape()[rotateDimension] - rotateAmount <=
-        shard_size) {
-      int64_t right_amount =
-          rotate.getType().getShape()[rotateDimension] - rotateAmount;
+    if (last_shard_size > 0 && fullSize - rotateAmount <= last_shard_size) {
+      int64_t right_amount = fullSize - rotateAmount;
       // Our op is rotate left:
       std::string opaque =
           "dimension=" + std::to_string(rotateDimension) +
           ",left_amount=0,right_amount=" + std::to_string(right_amount) +
           ",bufferize=" + std::to_string(bufferize);
 
-      auto fnSym = rewriter.getStringAttr("_SPMDInternalOp_MultiRotate");
+      auto fnSym = rewriter.getStringAttr(kSpmdInternalOpMultiRotate);
 
       SmallVector<Type, 2> resultTypes(right_amount + 1, rotate.getType());
 
@@ -2265,12 +2335,10 @@ struct RotateSpmdOptimize : public OpRewritePattern<enzymexla::RotateOp> {
 
     // Our op is rotate left, the spmd one is rotate right. rotateleft(x) =
     // rotateright(-x), which we add the dim size to make positive.
-    std::string opaque =
-        "dimension=" + std::to_string(rotateDimension) + ",amount=" +
-        std::to_string(rotate.getType().getShape()[rotateDimension] -
-                       rotate.getAmount());
+    std::string opaque = "dimension=" + std::to_string(rotateDimension) +
+                         ",amount=" + std::to_string(fullSize - rotateAmount);
 
-    auto fnSym = rewriter.getStringAttr("_SPMDInternalOp_RotateRight");
+    auto fnSym = rewriter.getStringAttr(kSpmdInternalOpRotateRight);
 
     // Replace with a custom call
     auto ccall = rewriter.replaceOpWithNewOp<stablehlo::CustomCallOp>(
@@ -2299,7 +2367,21 @@ struct MultiRotateCustomCallOptimize
     if (rotate->getParentOfType<sdy::ManualComputationOp>())
       return failure();
 
+    auto operandTy = dyn_cast<RankedTensorType>(rotate.getOperand().getType());
+    if (!operandTy || !operandTy.hasStaticShape())
+      return rewriter.notifyMatchFailure(rotate,
+                                         "Expected static ranked tensor type.");
     auto rotateDimension = rotate.getDimension();
+    if (rotateDimension < 0 || rotateDimension >= operandTy.getRank())
+      return rewriter.notifyMatchFailure(rotate,
+                                         "MultiRotate dimension out of range.");
+    int64_t fullSize = operandTy.getDimSize(rotateDimension);
+    if (fullSize <= 0 || rotate.getLeftAmount() < 0 ||
+        rotate.getRightAmount() < 0 || rotate.getLeftAmount() >= fullSize ||
+        rotate.getRightAmount() >= fullSize)
+      return rewriter.notifyMatchFailure(
+          rotate, "Invalid multi_rotate size or amount.");
+
     auto shardings = mlir::sdy::getShardingPerValue(rotate);
     if (!shardings) {
       return lowerMultiRotateToRotates(rotate, rewriter);
@@ -2309,14 +2391,17 @@ struct MultiRotateCustomCallOptimize
     int64_t numDevicesAlongDimension =
         getNumDevicesAlongDimension(rotateSharding, rotateDimension, rotate);
 
-    if (numDevicesAlongDimension == 1) {
+    if (numDevicesAlongDimension == 1 ||
+        !isValidSpmdHaloOperand(rotate.getOperand(), rotateSharding)) {
       return lowerMultiRotateToRotates(rotate, rewriter);
     }
 
-    auto rotateShape =
-        cast<RankedTensorType>(rotate.getOperand().getType()).getShape();
-    (void)rotateShape;
-    assert(rotateShape[rotateDimension] > 0);
+    auto bounds = getSpmdHaloShardBounds(fullSize, numDevicesAlongDimension);
+    if (bounds.lastShardSize <= 0 ||
+        rotate.getRightAmount() > bounds.lastShardSize ||
+        rotate.getLeftAmount() > bounds.lastShardSize) {
+      return lowerMultiRotateToRotates(rotate, rewriter);
+    }
 
     std::string opaque =
         "dimension=" + std::to_string(rotateDimension) +
@@ -2324,7 +2409,7 @@ struct MultiRotateCustomCallOptimize
         ",right_amount=" + std::to_string(rotate.getRightAmount()) +
         ",bufferize=" + std::to_string(bufferize);
 
-    auto fnSym = rewriter.getStringAttr("_SPMDInternalOp_MultiRotate");
+    auto fnSym = rewriter.getStringAttr(kSpmdInternalOpMultiRotate);
 
     SmallVector<TensorShardingAttr> opShardings(rotate.getNumResults(),
                                                 rotateSharding);
@@ -2357,7 +2442,20 @@ struct MultiPadCustomCallOptimize
     if (pad->getParentOfType<sdy::ManualComputationOp>())
       return failure();
 
+    auto operandTy = dyn_cast<RankedTensorType>(pad.getOperand().getType());
+    auto resultTy = dyn_cast<RankedTensorType>(pad.getResult(0).getType());
+    if (!operandTy || !operandTy.hasStaticShape() || !resultTy ||
+        !resultTy.hasStaticShape())
+      return rewriter.notifyMatchFailure(pad,
+                                         "Expected static ranked tensor type.");
     auto padDimension = pad.getDimension();
+    if (padDimension < 0 || padDimension >= operandTy.getRank())
+      return rewriter.notifyMatchFailure(pad,
+                                         "MultiPad dimension out of range.");
+    int64_t fullSize = operandTy.getDimSize(padDimension);
+    if (fullSize <= 0)
+      return rewriter.notifyMatchFailure(pad, "Expected positive dim size.");
+
     auto shardings = mlir::sdy::getShardingPerValue(pad);
     if (!shardings) {
       return failure();
@@ -2367,17 +2465,20 @@ struct MultiPadCustomCallOptimize
     int64_t numDevicesAlongDimension =
         getNumDevicesAlongDimension(padSharding, padDimension, pad);
 
-    if (numDevicesAlongDimension == 1) {
+    if (numDevicesAlongDimension == 1 ||
+        !isValidSpmdHaloOperand(pad.getOperand(), padSharding)) {
       return failure();
     }
 
-    if ((cast<RankedTensorType>(pad.getResult(0).getType())
-             .getShape()[padDimension] +
-         numDevicesAlongDimension - 1) /
-            numDevicesAlongDimension !=
-        (pad.getOperand().getType().getShape()[padDimension] +
-         numDevicesAlongDimension - 1) /
-            numDevicesAlongDimension) {
+    auto bounds = getSpmdHaloShardBounds(fullSize, numDevicesAlongDimension);
+    if (bounds.lastShardSize <= 0 || pad.getAmount() > bounds.lastShardSize) {
+      return failure();
+    }
+
+    int64_t resultSize = resultTy.getDimSize(padDimension);
+    if ((resultSize + bounds.participatingShards - 1) /
+            bounds.participatingShards !=
+        bounds.shardSize) {
       return failure();
     }
 
@@ -2385,7 +2486,7 @@ struct MultiPadCustomCallOptimize
                          ",amt=" + std::to_string(pad.getAmount()) +
                          ",bufferize=" + std::to_string(bufferize);
 
-    auto fnSym = rewriter.getStringAttr("_SPMDInternalOp_MultiPad");
+    auto fnSym = rewriter.getStringAttr(kSpmdInternalOpMultiPad);
 
     SmallVector<TensorShardingAttr> opShardings(pad.getNumResults(),
                                                 padSharding);
@@ -2422,7 +2523,9 @@ bool detectCrossShardPattern(Value operand, Operation *op,
   if (!llvm::all_of(strides, [](int64_t s) { return s == 1; }))
     return false;
 
-  auto operandType = cast<RankedTensorType>(operand.getType());
+  auto operandType = dyn_cast<RankedTensorType>(operand.getType());
+  if (!operandType || !operandType.hasStaticShape())
+    return false;
   auto operandSharding = mlir::sdy::getSharding(operand);
   if (!operandSharding) {
     return false;
@@ -2507,13 +2610,15 @@ struct MultiSliceCustomCallOptimize
     }
 
     Value customCallOperand = slice.getOperand();
-    auto operandSharding = mlir::sdy::getSharding(customCallOperand);
-    if (!operandSharding) {
-      return rewriter.notifyMatchFailure(slice, "No operand shardings");
-    }
-    if (sliceSharding != operandSharding) {
+    auto sliceOperandType =
+        dyn_cast<RankedTensorType>(customCallOperand.getType());
+    if (!sliceOperandType || !sliceOperandType.hasStaticShape()) {
       return rewriter.notifyMatchFailure(slice,
-                                         "Mismatched input/output sharding");
+                                         "Expected static ranked tensor type.");
+    }
+    if (!isValidSpmdHaloOperand(customCallOperand, sliceSharding)) {
+      return rewriter.notifyMatchFailure(
+          slice, "Operand cannot take part in a halo exchange.");
     }
 
     // Only lower to custom call if the cross-shard pattern is detected.
@@ -2598,7 +2703,7 @@ struct MultiSliceCustomCallOptimize
                          ",strides=" + strides_str +
                          ",bufferize=" + std::to_string(bufferize);
 
-    auto fnSym = rewriter.getStringAttr("_SPMDInternalOp_MultiSlice");
+    auto fnSym = rewriter.getStringAttr(kSpmdInternalOpMultiSlice);
 
     SmallVector<TensorShardingAttr> opShardings(slice.getAmount() + 1,
                                                 sliceSharding);
@@ -2627,7 +2732,22 @@ struct WrapCustomCallOptimize : public OpRewritePattern<enzymexla::WrapOp> {
     if (wrap->getParentOfType<sdy::ManualComputationOp>())
       return failure();
 
+    auto operandTy = dyn_cast<RankedTensorType>(wrap.getOperand().getType());
+    auto resultTy = dyn_cast<RankedTensorType>(wrap.getType());
+    if (!operandTy || !operandTy.hasStaticShape() || !resultTy ||
+        !resultTy.hasStaticShape())
+      return rewriter.notifyMatchFailure(wrap,
+                                         "Expected static ranked tensor type.");
     auto rotateDimension = wrap.getDimension();
+    if (rotateDimension < 0 || rotateDimension >= operandTy.getRank())
+      return rewriter.notifyMatchFailure(wrap, "Wrap dimension out of range.");
+    int64_t fullSize = operandTy.getDimSize(rotateDimension);
+    auto leftAmount = wrap.getLhs();
+    auto rightAmount = wrap.getRhs();
+    if (fullSize <= 0 || leftAmount < 0 || rightAmount < 0 ||
+        leftAmount > fullSize || rightAmount > fullSize)
+      return rewriter.notifyMatchFailure(wrap, "Invalid wrap size or amount.");
+
     auto rotateSharding = mlir::sdy::getSharding(wrap);
     if (!rotateSharding)
       return failure();
@@ -2641,14 +2761,22 @@ struct WrapCustomCallOptimize : public OpRewritePattern<enzymexla::WrapOp> {
           "numDevicesAlongDimension == 1. Communication is already optimized.");
     }
 
-    auto leftAmount = wrap.getLhs();
-    auto rightAmount = wrap.getRhs();
+    auto bounds = getSpmdHaloShardBounds(fullSize, numDevicesAlongDimension);
+    if (!isValidSpmdHaloOperand(wrap.getOperand(), rotateSharding) ||
+        bounds.lastShardSize <= 0 || leftAmount > bounds.lastShardSize ||
+        rightAmount > bounds.lastShardSize) {
+      auto concat =
+          mlir::stablehlo::lowerWrap(wrap, rewriter, /*replace=*/true);
+      if (concat.getInputs().size() == 1)
+        rewriter.replaceOp(concat, concat.getInputs()[0]);
+      return success();
+    }
 
     std::string opaque = "dimension=" + std::to_string(rotateDimension) +
                          ",left_amount=" + std::to_string(leftAmount) +
                          ",right_amount=" + std::to_string(rightAmount);
 
-    auto fnSym = rewriter.getStringAttr("_SPMDInternalOp_Wrap");
+    auto fnSym = rewriter.getStringAttr(kSpmdInternalOpWrap);
 
     auto ccall = rewriter.replaceOpWithNewOp<stablehlo::CustomCallOp>(
         wrap, wrap->getResultTypes(), wrap->getOperands(), fnSym,
@@ -5377,6 +5505,9 @@ struct DUSSinkSlicesComm
     // widenings, but their narrow versions keep their other users (the
     // narrow call stays for them, so a redirect would only add a shift).
     DenseMap<std::tuple<Value, int64_t, int64_t, int64_t>, Value> aliases;
+    // Memoized failed widen attempts within this Widener to avoid exponential
+    // re-traversal of failing DAG subgraphs.
+    DenseSet<std::tuple<Value, int64_t, int64_t, int64_t>> failed;
     // The DUS window along the dimension being widened: the target's extent,
     // the window's start and size. Rows of the widened values outside the
     // window are never read, so only the window decides whether a fallback
@@ -5411,6 +5542,7 @@ struct DUSSinkSlicesComm
       createdSet.clear();
       cache.clear();
       aliases.clear();
+      failed.clear();
       duplicates.clear();
     }
 
@@ -5552,12 +5684,15 @@ struct DUSSinkSlicesComm
           nb -= na;
           na = 0;
         } else {
+          // A pad of a slice that is whole along `dim` would only be rebuilt
+          // as itself: nothing to sink. This is checked on the slice rather
+          // than on its slab below, which is a new op when the slice is not
+          // found among the first users of `x` that `findExisting` scans.
+          if (isa<stablehlo::PadOp>(anchor) &&
+              anchor->getOperand(0) == op->getResult(0) && a == 0 && b == m)
+            return nullptr;
           preSlice();
           xw = x;
-          // A pad whose operand is that slab would only be rebuilt as itself
-          // (the slab is whole along `dim`): nothing to sink.
-          if (isa<stablehlo::PadOp>(anchor) && anchor->getOperand(0) == x)
-            return nullptr;
           if (nb - na == m) {
             // `x` cannot be recomputed on the wider window (an argument, or an
             // op the widener does not know), but the window has its size: the
@@ -5566,14 +5701,24 @@ struct DUSSinkSlicesComm
             // Rotations of one value by several amounts are later grouped.
             // Never trade a read that moved no data for one that does.
             int64_t amount = ((na % m) + m) % m;
-            if (amount != 0 && !originMoves) {
-              return nullptr;
+            Value shardingSrc = x;
+            if (auto prevRot = x.getDefiningOp<enzymexla::RotateOp>();
+                prevRot && prevRot.getDimension() == dim) {
+              x = prevRot.getOperand();
+              amount = (((amount + prevRot.getAmount()) % m) + m) % m;
             }
-            xw = enzymexla::RotateOp::create(rewriter, op->getLoc(), x,
-                                             static_cast<int32_t>(amount),
-                                             static_cast<int32_t>(dim));
-            copySharding(x, xw);
-            xw = finish(xw);
+            if (amount == 0) {
+              xw = x;
+            } else {
+              if (!originMoves) {
+                return nullptr;
+              }
+              xw = enzymexla::RotateOp::create(rewriter, op->getLoc(), x,
+                                               static_cast<int32_t>(amount),
+                                               static_cast<int32_t>(dim));
+              copySharding(shardingSrc, xw);
+              xw = finish(xw);
+            }
             na = 0;
             nb = m;
           } else {
@@ -5641,6 +5786,17 @@ struct DUSSinkSlicesComm
         return it->second;
       if (auto it = aliases.find(key); it != aliases.end())
         return it->second;
+      if (failed.contains(key))
+        return nullptr;
+      Value res = widenImpl(v, dim, lo, hi);
+      if (res)
+        cache.try_emplace(key, res);
+      else
+        failed.insert(key);
+      return res;
+    }
+
+    Value widenImpl(Value v, int64_t dim, int64_t lo, int64_t hi) {
       auto ty = dyn_cast<RankedTensorType>(v.getType());
       if (!ty || !ty.hasStaticShape())
         return nullptr;
@@ -5706,6 +5862,16 @@ struct DUSSinkSlicesComm
                          llvm::to_vector(slice.getStartIndices()),
                          llvm::to_vector(slice.getLimitIndices()),
                          slice.getStrides(), lo, hi);
+      } else if (auto rot = dyn_cast<enzymexla::RotateOp>(op)) {
+        // Pure cancellation: a shift that exactly undoes an existing rotation
+        // returns its operand directly with zero new communication.
+        if (rot.getDimension() != dim || lo + hi != 0)
+          return nullptr;
+        int64_t m = ty.getDimSize(dim);
+        int64_t newAmt = ((rot.getAmount() - lo) % m + m) % m;
+        if (newAmt != 0)
+          return nullptr;
+        res = rot.getOperand();
       } else if (auto ms = dyn_cast<enzymexla::MultiSliceOp>(op)) {
         // Result i is the slice shifted by i along the multislice dimension.
         int64_t shift = cast<OpResult>(v).getResultNumber();
@@ -5716,10 +5882,12 @@ struct DUSSinkSlicesComm
         res = widenSlice(op, ms.getOperand(), dim, starts, limits,
                          ms.getStrides(), lo, hi);
       } else if (auto cc = dyn_cast<stablehlo::CustomCallOp>(op);
-                 cc && cc.getNumOperands() == 1 &&
-                 (cc.getCallTargetName() == "_SPMDInternalOp_MultiSlice" ||
-                  cc.getCallTargetName() == "_SPMDInternalOp_MultiRotate" ||
-                  cc.getCallTargetName() == "_SPMDInternalOp_Wrap")) {
+                 cc && cc.getNumOperands() == 1) {
+        SpmdInternalOpKind spmdKind = classifySpmdInternalOp(cc);
+        if (spmdKind != SpmdInternalOpKind::MultiSlice &&
+            spmdKind != SpmdInternalOpKind::MultiRotate &&
+            spmdKind != SpmdInternalOpKind::Wrap)
+          return nullptr;
         // The lowered forms of a multislice, multirotate or wrap.
         auto cfg = cc->getAttrOfType<StringAttr>("backend_config");
         if (!cfg)
@@ -5727,29 +5895,56 @@ struct DUSSinkSlicesComm
         auto ccDim = parseMultiSliceConfigInt(cfg.getValue(), "dimension");
         if (!ccDim)
           return nullptr;
-        bool isMultiSlice =
-            cc.getCallTargetName() == "_SPMDInternalOp_MultiSlice";
         int64_t idx = cast<OpResult>(v).getResultNumber();
-        if (isMultiSlice && *ccDim == dim) {
-          // Result i is the slice shifted by i along the multislice dimension.
-          auto starts =
-              parseMultiSliceConfigList(cfg.getValue(), "start_indices");
-          auto limits =
-              parseMultiSliceConfigList(cfg.getValue(), "limit_indices");
-          auto strides = parseMultiSliceConfigList(cfg.getValue(), "strides");
-          if (!starts || !limits || !strides || *ccDim < 0 ||
-              *ccDim >= ty.getRank() ||
-              (int64_t)starts->size() != ty.getRank() ||
-              (int64_t)limits->size() != ty.getRank() ||
-              (int64_t)strides->size() != ty.getRank())
+        if (*ccDim == dim) {
+          switch (spmdKind) {
+          case SpmdInternalOpKind::MultiSlice: {
+            // Result i is the slice shifted by i along the multislice
+            // dimension.
+            auto starts =
+                parseMultiSliceConfigList(cfg.getValue(), "start_indices");
+            auto limits =
+                parseMultiSliceConfigList(cfg.getValue(), "limit_indices");
+            auto strides = parseMultiSliceConfigList(cfg.getValue(), "strides");
+            if (!starts || !limits || !strides || *ccDim < 0 ||
+                *ccDim >= ty.getRank() ||
+                (int64_t)starts->size() != ty.getRank() ||
+                (int64_t)limits->size() != ty.getRank() ||
+                (int64_t)strides->size() != ty.getRank())
+              return nullptr;
+            (*starts)[*ccDim] += idx;
+            (*limits)[*ccDim] += idx;
+            res = widenSlice(op, cc.getOperand(0), dim, *starts, *limits,
+                             *strides, lo, hi);
+            break;
+          }
+          case SpmdInternalOpKind::MultiRotate: {
+            // Reuse an existing result of a same-dimension MultiRotate when the
+            // shift lands within its already-computed [right_amount,
+            // left_amount] range (zero new ops or communication).
+            if (lo + hi != 0)
+              return nullptr;
+            auto leftAmt =
+                parseMultiSliceConfigInt(cfg.getValue(), "left_amount");
+            auto rightAmt =
+                parseMultiSliceConfigInt(cfg.getValue(), "right_amount");
+            if (!leftAmt || !rightAmt || *leftAmt < 0 || *rightAmt < 0 ||
+                *leftAmt + *rightAmt + 1 != (int64_t)cc.getNumResults())
+              return nullptr;
+            int64_t m = ty.getDimSize(dim);
+            int64_t origShift = *leftAmt - idx;
+            int64_t newAmt = (((origShift - lo) % m) + m) % m;
+            int64_t signedShift = (newAmt <= m / 2) ? newAmt : (newAmt - m);
+            if (signedShift < -*rightAmt || signedShift > *leftAmt)
+              return nullptr;
+            res = cc.getResult(*leftAmt - signedShift);
+            break;
+          }
+          case SpmdInternalOpKind::Wrap:
+          default:
+            // A wrap along the widened dimension itself.
             return nullptr;
-          (*starts)[*ccDim] += idx;
-          (*limits)[*ccDim] += idx;
-          res = widenSlice(op, cc.getOperand(0), dim, *starts, *limits,
-                           *strides, lo, hi);
-        } else if (*ccDim == dim) {
-          // A rotation or wrap along the widened dimension itself.
-          return nullptr;
+          }
         } else {
           // Along another dimension: the same call on the widened operand.
           // Every result widens with it; a multislice's window grows along
@@ -5758,7 +5953,7 @@ struct DUSSinkSlicesComm
           if (!x)
             return nullptr;
           std::string newCfg = cfg.getValue().str();
-          if (isMultiSlice) {
+          if (spmdKind == SpmdInternalOpKind::MultiSlice) {
             auto limits =
                 parseMultiSliceConfigList(cfg.getValue(), "limit_indices");
             if (!limits || dim >= (int64_t)limits->size())
@@ -5939,10 +6134,6 @@ struct DUSSinkSlicesComm
       } else {
         return nullptr;
       }
-      // A failed attempt is not cached: a caller may still succeed by other
-      // means (the rotate or pad of a source that could not be widened).
-      if (res)
-        cache.try_emplace(key, res);
       return res;
     }
 
@@ -6117,9 +6308,14 @@ struct PadSinkSlicesComm : public OpRewritePattern<stablehlo::PadOp> {
     auto updTy = pad.getOperand().getType();
     if (!ty.hasStaticShape() || !updTy.hasStaticShape())
       return failure();
-    // A pad of a constant has no slice to sink, and the widener would widen
-    // a non-splat constant by padding it: that is this pad again, forever.
-    if (DUSSinkSlicesComm::isConstantValue(pad.getOperand()))
+    // A pad of a constant has nothing to sink, and neither has a pad of a
+    // slice of one. The widener widens a non-splat constant by padding it,
+    // and shifts one by slicing and padding it: sinking either would build
+    // this pad again, forever.
+    Value operand = pad.getOperand();
+    while (auto slice = operand.getDefiningOp<stablehlo::SliceOp>())
+      operand = slice.getOperand();
+    if (DUSSinkSlicesComm::isConstantValue(operand))
       return failure();
     SmallVector<int64_t> starts(pad.getEdgePaddingLow());
     SmallVector<int64_t> dims;
@@ -6355,6 +6551,8 @@ struct OptimizeCommunicationPass
       DenseMap<Block *, Value> map;
       for (auto &u : llvm::make_early_inc_range(slice.getResult().getUses())) {
         auto blk = u.getOwner()->getBlock();
+        if (blk == slice->getBlock())
+          continue;
         if (!map.contains(blk)) {
           OpBuilder b(u.getOwner());
           b.setInsertionPointToStart(blk);

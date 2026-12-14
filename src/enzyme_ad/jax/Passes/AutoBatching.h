@@ -339,12 +339,22 @@ struct ParallelWhileToBatchedScatter
   using Base =
       mlir::enzyme::CheckedOpRewritePattern<mlir::stablehlo::WhileOp,
                                             ParallelWhileToBatchedScatter>;
-  using Base::Base;
+
+  ParallelWhileToBatchedScatter(mlir::MLIRContext *context,
+                                mlir::PatternBenefit benefit = 1,
+                                int64_t maxNestedWhileBatchSize = 100000,
+                                int64_t minParallelChunkSize = 1024)
+      : Base(context, benefit),
+        maxNestedWhileBatchSize(maxNestedWhileBatchSize),
+        minParallelChunkSize(minParallelChunkSize) {}
 
   // Invariant operands broadcast to the batch are materialized; refuse when
   // that would be large (a table read through dynamic_slice is gathered, not
   // broadcast).
   static constexpr int64_t kMaxBroadcastElements = int64_t(1) << 24;
+
+  int64_t maxNestedWhileBatchSize;
+  int64_t minParallelChunkSize;
 
   mlir::LogicalResult
   matchAndRewriteImpl(mlir::stablehlo::WhileOp whileOp,
@@ -362,6 +372,8 @@ struct AutoBatchingPassPipelineOptions {
   bool enableWhileIsCopySimplify;
   bool enableRemoveLoopCarriedDependenciesFromWhileLoadOperations;
   bool enableParallelWhileToBatchedScatter;
+  int64_t parallelWhileMaxNestedBatchSize = 100000;
+  int64_t parallelWhileMinChunkSize = 1024;
 };
 
 void populateAutoBatchingPassPatterns(RewritePatternSet &patterns,

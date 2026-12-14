@@ -189,19 +189,28 @@ static LoweredDiv matchLoweredDiv(Value v, Value &lhs, Value &rhs) {
     return LoweredDiv::FloorDiv;
   }
   if (cmp.getPredicate() == CmpIPredicate::sle) {
-    // x ceildiv c: select(x <= 0, 0 - ((0 - x) divsi c), (x - 1) divsi c + 1).
-    auto negatedQuotient = sel.getTrueValue().getDefiningOp<SubIOp>();
+    // x ceildiv c:
+    //   new: select(x <= 0, x divsi c, (x - 1) divsi c + 1)
+    //   old: select(x <= 0, 0 - ((0 - x) divsi c), (x - 1) divsi c + 1)
     auto incrementedQuotient = sel.getFalseValue().getDefiningOp<AddIOp>();
-    if (!negatedQuotient || !incrementedQuotient ||
-        !isConstantInt(negatedQuotient.getLhs(), 0) ||
-        !isConstantInt(incrementedQuotient.getRhs(), 1))
+    if (!incrementedQuotient || !isConstantInt(incrementedQuotient.getRhs(), 1))
       return LoweredDiv::None;
-    auto quotient = negatedQuotient.getRhs().getDefiningOp<DivSIOp>();
+    DivSIOp quotient;
+    int64_t negSign = 1;
+    if (auto directQuotient = sel.getTrueValue().getDefiningOp<DivSIOp>()) {
+      quotient = directQuotient;
+      negSign = 1;
+    } else if (auto negatedQuotient =
+                   sel.getTrueValue().getDefiningOp<SubIOp>();
+               negatedQuotient && isConstantInt(negatedQuotient.getLhs(), 0)) {
+      quotient = negatedQuotient.getRhs().getDefiningOp<DivSIOp>();
+      negSign = -1;
+    }
     if (!quotient || incrementedQuotient.getLhs() != quotient.getResult())
       return LoweredDiv::None;
     auto dividend = quotient.getLhs().getDefiningOp<SelectOp>();
     if (!dividend || dividend.getCondition() != cmp.getResult() ||
-        !isLinearIn(dividend.getTrueValue(), x, -1, 0) ||
+        !isLinearIn(dividend.getTrueValue(), x, negSign, 0) ||
         !isLinearIn(dividend.getFalseValue(), x, 1, -1))
       return LoweredDiv::None;
     lhs = x;
@@ -2214,15 +2223,22 @@ LogicalResult raiseAtomicRMW(Op rmw, PatternRewriter &rewriter) {
   assert(map.getNumInputs() == operands.size());
   auto alignment = rmw->template getAttrOfType<IntegerAttr>(
       memref::AllocOp::getAlignmentAttrStrName());
-  // The enzyme atomic names an ordering and the memref one does not. What
-  // memref.atomic_rmw means on its own is what its lowering gives it, which
-  // upstream MemRefToLLVM makes acq_rel.
+  // The enzyme atomic names an ordering, fast-math flags and a denormal flag,
+  // and the memref one does not. What memref.atomic_rmw means on its own is
+  // what its lowering gives it, which upstream MemRefToLLVM makes acq_rel,
+  // without flags.
   enzyme::Ordering ordering = enzyme::Ordering::acq_rel;
-  if constexpr (std::is_same_v<Op, enzyme::AtomicRMWOp>)
+  arith::FastMathFlags fastmath = arith::FastMathFlags::none;
+  bool ignoreDenormalMode = false;
+  if constexpr (std::is_same_v<Op, enzyme::AtomicRMWOp>) {
     ordering = rmw.getOrdering();
+    fastmath = rmw.getFastmath();
+    ignoreDenormalMode = rmw.getIgnoreDenormalMode();
+  }
   auto affineLoad = enzyme::AffineAtomicRMWOp::create(
       rewriter, rmw.getLoc(), rmw.getValue().getType(), rmw.getKind(), ordering,
-      rmw.getValue(), rmw.getMemref(), operands, map, alignment);
+      rmw.getValue(), rmw.getMemref(), operands, map, alignment, fastmath,
+      ignoreDenormalMode);
   rmw.getResult().replaceAllUsesWith(affineLoad.getResult());
   rewriter.eraseOp(rmw);
   return success();
@@ -4870,9 +4886,18 @@ public:
   }
 };
 
+// Whether every user of the index cast `cast` is a division or remainder,
+// which SplitParallelInductions rewrites in terms of the two variables.
+static bool castFeedsOnlyDivRem(Operation *cast) {
+  return llvm::all_of(cast->getResult(0).getUsers(), [](Operation *user) {
+    return isa<arith::FloorDivSIOp, arith::DivUIOp, arith::RemUIOp>(user);
+  });
+}
+
 // Reductions or min-max are not supported yet.
 // When all uses of an IV are of the form (%i % cst) or (%i // cst), replace
-// with two ivs: %i1 = (0) to (ub[i] // cst) %i0 = (0) to (cst)
+// with two ivs: %i1 = (0) to (ub[i] // cst) %i0 = (0) to (cst). Any other use
+// reads the IV recombined from the two.
 struct SplitParallelInductions
     : public OpRewritePattern<affine::AffineParallelOp> {
   using OpRewritePattern<affine::AffineParallelOp>::OpRewritePattern;
@@ -4986,15 +5011,12 @@ struct SplitParallelInductions
           operands = AA.getMapOperands();
           auto map = AA.getMap();
           exprs.append(map.getResults().begin(), map.getResults().end());
-        } else if (auto cstOp = dyn_cast<arith::IndexCastUIOp>(U)) {
-          for (auto UU : cstOp.getResult().getUsers()) {
-            users.emplace_back(UU, cstOp->getResult(0));
-          }
-          continue;
-        } else if (auto cstOp = dyn_cast<arith::IndexCastOp>(U)) {
-          for (auto UU : cstOp.getResult().getUsers()) {
-            users.emplace_back(UU, cstOp->getResult(0));
-          }
+        } else if (isa<arith::IndexCastUIOp, arith::IndexCastOp>(U)) {
+          // A cast read only by divisions and remainders is split with them;
+          // any other cast reads the IV recombined from the two.
+          if (castFeedsOnlyDivRem(U))
+            for (auto UU : U->getResult(0).getUsers())
+              users.emplace_back(UU, U->getResult(0));
           continue;
         } else if (isa<arith::FloorDivSIOp, arith::DivUIOp, arith::RemUIOp>(
                        U)) {
@@ -5343,7 +5365,8 @@ struct SplitParallelInductions
               AI.setIntegerSet(newIntegerSet);
               AI->insertOperands(is.getNumDims(), newIv);
             });
-          } else if (isa<arith::IndexCastUIOp, arith::IndexCastOp>(U)) {
+          } else if (isa<arith::IndexCastUIOp, arith::IndexCastOp>(U) &&
+                     castFeedsOnlyDivRem(U)) {
             OpBuilder::InsertionGuard guard(rewriter);
             rewriter.setInsertionPoint(U);
 
@@ -5400,6 +5423,8 @@ struct SplitParallelInductions
                 iv, replacement.getResult(),
                 [&](OpOperand &op) { return op.getOwner() == U; });
           } else {
+            // Any other use, including a cast feeding other arithmetic, reads
+            // the variable as major * base + minor.
             rewriter.setInsertionPoint(U);
             auto replacement = arith::MulIOp::create(
                 rewriter, U->getLoc(), iv,
