@@ -1813,7 +1813,8 @@ static bool canAnalyzePolyhedrally(Operation *rootOp) {
 static LogicalResult scheduleAndTileRegion(Operation *rootOp,
                                            ArrayRef<int64_t> blockSizes,
                                            int64_t seqTileSize,
-                                           int64_t maxSharedMemBytes) {
+                                           int64_t maxSharedMemBytes,
+                                           int64_t maxIslOperations) {
   if (!canAnalyzePolyhedrally(rootOp))
     return success();
 
@@ -1846,7 +1847,24 @@ static LogicalResult scheduleAndTileRegion(Operation *rootOp,
   };
 
   std::unique_ptr<polymer::IslScop> scop = polymer::createIslFromFuncOp(rootOp);
-  if (!scop || failed(scop->buildSchedule())) {
+  if (!scop) {
+    cleanupOnExit();
+    return success();
+  }
+
+  // Bound the work ISL may spend on this region. Past the bound, ISL
+  // operations fail and return null, and the region is left unchanged.
+  isl_ctx *ctx = scop->getIslCtx();
+  if (maxIslOperations > 0) {
+    isl_options_set_on_error(ctx, ISL_ON_ERROR_CONTINUE);
+    isl_ctx_reset_operations(ctx);
+    isl_ctx_set_max_operations(ctx, maxIslOperations);
+  }
+  auto outOfOperations = [&]() {
+    return isl_ctx_last_error(ctx) == isl_error_quota;
+  };
+
+  if (failed(scop->buildSchedule()) || outOfOperations()) {
     cleanupOnExit();
     return success();
   }
@@ -1863,13 +1881,14 @@ static LogicalResult scheduleAndTileRegion(Operation *rootOp,
         [](Operation *) { return false; });
   }
 
-  if (failed(scop->buildSchedule())) {
+  if (failed(scop->buildSchedule()) || outOfOperations()) {
     cleanupOnExit();
     return success();
   }
 
   ppcg_scop *ps = polymer::computeDeps(*scop);
-  if (!ps || isl_union_set_is_empty(ps->domain) == isl_bool_true) {
+  if (!ps || outOfOperations() ||
+      isl_union_set_is_empty(ps->domain) == isl_bool_true) {
     polymer::freePpcgScop(ps);
     cleanupOnExit();
     return success();
@@ -1877,13 +1896,13 @@ static LogicalResult scheduleAndTileRegion(Operation *rootOp,
 
   isl_schedule_constraints *sc =
       constructScheduleConstraints(ps, *scop, maxSharedMemBytes);
-  if (!sc) {
+  if (!sc || outOfOperations()) {
+    isl_schedule_constraints_free(sc);
     polymer::freePpcgScop(ps);
     cleanupOnExit();
     return success();
   }
 
-  isl_ctx *ctx = scop->getIslCtx();
   isl_options_set_schedule_whole_component(ctx, 1);
   isl_options_set_schedule_serialize_sccs(ctx, 0);
   isl_options_set_schedule_maximize_band_depth(ctx, 1);
@@ -1902,7 +1921,7 @@ static LogicalResult scheduleAndTileRegion(Operation *rootOp,
       isl::manage(isl_schedule_constraints_compute_schedule(sc));
   polymer::freePpcgScop(ps);
 
-  if (newSchedule.is_null()) {
+  if (newSchedule.is_null() || outOfOperations()) {
     cleanupOnExit();
     return success();
   }
@@ -1910,7 +1929,7 @@ static LogicalResult scheduleAndTileRegion(Operation *rootOp,
   std::vector<std::unique_ptr<BlockParallelMarkInfo>> bpMarks;
   isl::schedule gpuSchedule = tileScheduleForGPU(
       newSchedule, blockSizes, seqTileSize, hasGridPar, allDeps.get(), bpMarks);
-  if (gpuSchedule.is_null()) {
+  if (gpuSchedule.is_null() || outOfOperations()) {
     cleanupOnExit();
     return success();
   }
@@ -1965,6 +1984,13 @@ static LogicalResult scheduleAndTileRegion(Operation *rootOp,
   isl_ast_node *astRoot =
       isl_ast_build_node_from_schedule(build, gpuSchedule.copy());
   isl_ast_build_free(build);
+
+  if (!astRoot || outOfOperations()) {
+    isl_ast_node_free(astRoot);
+    newRoot->erase();
+    cleanupOnExit();
+    return success();
+  }
 
   bool emittedOk = affineCodegen.emit(astRoot);
   if (!emittedOk) {
@@ -2045,7 +2071,8 @@ struct GPUPolyhedralOptPass
     for (Operation *target : targets) {
       if (reschedule) {
         if (failed(scheduleAndTileRegion(target, blockSizes, tileSize,
-                                         maxSharedMemBytes))) {
+                                         maxSharedMemBytes,
+                                         maxIslOperations))) {
           signalPassFailure();
           return;
         }
