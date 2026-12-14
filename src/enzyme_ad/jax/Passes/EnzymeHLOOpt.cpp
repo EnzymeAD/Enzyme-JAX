@@ -31,6 +31,7 @@
 #include "mlir/Transforms/RegionUtils.h"
 #include "shardy/dialect/sdy/ir/utils.h"
 #include "src/enzyme_ad/jax/Analysis/PartialSymmetryAnalysis.h"
+#include "src/enzyme_ad/jax/BlockOpOrder.h"
 #include "src/enzyme_ad/jax/CheckedRewrite.h"
 #include "src/enzyme_ad/jax/Dialect/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
@@ -384,6 +385,11 @@ public:
     return res;
   }
 };
+
+static bool isBeforeInBlock(enzyme::BlockOpOrder *blockOrder, Operation *a,
+                            Operation *b) {
+  return blockOrder ? blockOrder->isBeforeInBlock(a, b) : a->isBeforeInBlock(b);
+}
 
 template <typename OpTy, typename Child>
 struct NoNanCheckedOpRewritePattern
@@ -3224,7 +3230,7 @@ template <typename T> struct LICM : public CheckedOpRewritePattern<T, LICM<T>> {
         }
       }
     }
-    rewriter.modifyOpInPlace(op, [&]() { op->moveBefore(whileOp); });
+    rewriter.moveOpBefore(op, whileOp);
     return success();
   }
 };
@@ -3258,7 +3264,7 @@ struct LICMElementwise
         }
       }
     }
-    rewriter.modifyOpInPlace(op, [&]() { op->moveBefore(op->getParentOp()); });
+    rewriter.moveOpBefore(op, op->getParentOp());
     return success();
   }
 };
@@ -4172,7 +4178,12 @@ private:
 struct DynamicSliceElementwise final
     : CheckedOpRewritePattern<stablehlo::DynamicSliceOp,
                               DynamicSliceElementwise> {
-  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+  enzyme::BlockOpOrder *blockOrder;
+  DynamicSliceElementwise(MLIRContext *context, PatternBenefit benefit = 1,
+                          enzyme::BlockOpOrder *blockOrder = nullptr)
+      : CheckedOpRewritePattern<stablehlo::DynamicSliceOp,
+                                DynamicSliceElementwise>(context, benefit),
+        blockOrder(blockOrder) {}
 
   LogicalResult matchAndRewriteImpl(stablehlo::DynamicSliceOp op,
                                     PatternRewriter &rewriter) const {
@@ -4246,7 +4257,7 @@ struct DynamicSliceElementwise final
       allDSUsers.insert(dsOp);
       if (!firstDSOp) {
         firstDSOp = dsOp;
-      } else if (dsOp->isBeforeInBlock(firstDSOp)) {
+      } else if (isBeforeInBlock(blockOrder, dsOp, firstDSOp)) {
         firstDSOp = dsOp;
       }
 
@@ -18052,7 +18063,12 @@ bool isCommutativeEquivalent(ValueRange lhs, ValueRange rhs) {
 // concatenate with no other user, so the earlier one is kept.
 struct ConcatViewCSE final
     : CheckedOpRewritePattern<stablehlo::ConcatenateOp, ConcatViewCSE> {
-  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+  enzyme::BlockOpOrder *blockOrder;
+  ConcatViewCSE(MLIRContext *context, PatternBenefit benefit = 1,
+                enzyme::BlockOpOrder *blockOrder = nullptr)
+      : CheckedOpRewritePattern<stablehlo::ConcatenateOp, ConcatViewCSE>(
+            context, benefit),
+        blockOrder(blockOrder) {}
 
   LogicalResult matchAndRewriteImpl(stablehlo::ConcatenateOp op,
                                     PatternRewriter &rewriter) const {
@@ -18078,7 +18094,7 @@ struct ConcatViewCSE final
         // left the original; building on it would bring the reshape back).
         if (!other || other == op || other->use_empty() ||
             other->getBlock() != op->getBlock() ||
-            !other->isBeforeInBlock(op) ||
+            !isBeforeInBlock(blockOrder, other, op) ||
             other.getNumOperands() != op.getNumOperands())
           continue;
         SmallVector<int64_t> dims;
@@ -18223,7 +18239,12 @@ private:
 struct CSEDotGeneralTransposed final
     : CheckedOpRewritePattern<stablehlo::DotGeneralOp,
                               CSEDotGeneralTransposed> {
-  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+  enzyme::BlockOpOrder *blockOrder;
+  CSEDotGeneralTransposed(MLIRContext *context, PatternBenefit benefit = 1,
+                          enzyme::BlockOpOrder *blockOrder = nullptr)
+      : CheckedOpRewritePattern<stablehlo::DotGeneralOp,
+                                CSEDotGeneralTransposed>(context, benefit),
+        blockOrder(blockOrder) {}
 
   LogicalResult matchAndRewriteImpl(stablehlo::DotGeneralOp op,
                                     PatternRewriter &rewriter) const {
@@ -18250,7 +18271,8 @@ struct CSEDotGeneralTransposed final
         // again forever.
         if (!other || other == op ||
             llvm::all_of(other->getUsers(), isOpTriviallyDead) ||
-            other->getBlock() != op->getBlock() || !other->isBeforeInBlock(op))
+            other->getBlock() != op->getBlock() ||
+            !isBeforeInBlock(blockOrder, other, op))
           continue;
         SmallVector<int64_t> perm;
         if (!matches(op, form, other, perm))
@@ -18356,7 +18378,12 @@ private:
 // different layouts otherwise each reduce it.
 struct CSEReduceTransposed final
     : CheckedOpRewritePattern<stablehlo::ReduceOp, CSEReduceTransposed> {
-  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+  enzyme::BlockOpOrder *blockOrder;
+  CSEReduceTransposed(MLIRContext *context, PatternBenefit benefit = 1,
+                      enzyme::BlockOpOrder *blockOrder = nullptr)
+      : CheckedOpRewritePattern<stablehlo::ReduceOp, CSEReduceTransposed>(
+            context, benefit),
+        blockOrder(blockOrder) {}
 
   LogicalResult matchAndRewriteImpl(stablehlo::ReduceOp op,
                                     PatternRewriter &rewriter) const {
@@ -18400,7 +18427,7 @@ struct CSEReduceTransposed final
     if (candidates.empty())
       return failure();
     for (stablehlo::ReduceOp other : candidates) {
-      if (!other->isBeforeInBlock(op))
+      if (!isBeforeInBlock(blockOrder, other, op))
         continue;
       SmallVector<int64_t> perm;
       if (!matches(op, other, perm))
@@ -18605,7 +18632,11 @@ private:
 };
 
 template <typename T> struct CSE final : CheckedOpRewritePattern<T, CSE<T>> {
-  using CheckedOpRewritePattern<T, CSE<T>>::CheckedOpRewritePattern;
+  enzyme::BlockOpOrder *blockOrder;
+  CSE(MLIRContext *context, PatternBenefit benefit = 1,
+      enzyme::BlockOpOrder *blockOrder = nullptr)
+      : CheckedOpRewritePattern<T, CSE<T>>(context, benefit),
+        blockOrder(blockOrder) {}
 
   bool supportsDynamicShapes() { return true; }
 
@@ -18665,7 +18696,7 @@ template <typename T> struct CSE final : CheckedOpRewritePattern<T, CSE<T>> {
         }
       }
 
-      if (nop->isBeforeInBlock(op)) {
+      if (isBeforeInBlock(blockOrder, nop, op)) {
         rewriter.replaceOp(op, nop);
         return success();
       } else {
@@ -23374,7 +23405,7 @@ struct SpeculateIfPadToSelect final
         if (auto pad = falseVal.getDefiningOp<stablehlo::PadOp>()) {
           if (pad.getOperand().getParentRegion() != &op.getFalseBranch() &&
               pad.getPaddingValue().getParentRegion() != &op.getFalseBranch()) {
-            rewriter.modifyOpInPlace(pad, [&]() { pad->moveBefore(op); });
+            rewriter.moveOpBefore(pad, op);
             anyPad = true;
             continue;
           }
@@ -23386,7 +23417,7 @@ struct SpeculateIfPadToSelect final
         if (auto pad = trueVal.getDefiningOp<stablehlo::PadOp>()) {
           if (pad.getOperand().getParentRegion() != &op.getTrueBranch() &&
               pad.getPaddingValue().getParentRegion() != &op.getTrueBranch()) {
-            rewriter.modifyOpInPlace(pad, [&]() { pad->moveBefore(op); });
+            rewriter.moveOpBefore(pad, op);
             anyPad = true;
             continue;
           }
@@ -26462,7 +26493,12 @@ static Value rematerializeByConcat(RewriterBase &rewriter, Location loc,
 struct DUSDUSSubsuming
     : public CheckedOpRewritePattern<stablehlo::DynamicUpdateSliceOp,
                                      DUSDUSSubsuming> {
-  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+  enzyme::BlockOpOrder *blockOrder;
+  DUSDUSSubsuming(MLIRContext *context, PatternBenefit benefit = 1,
+                  enzyme::BlockOpOrder *blockOrder = nullptr)
+      : CheckedOpRewritePattern<stablehlo::DynamicUpdateSliceOp,
+                                DUSDUSSubsuming>(context, benefit),
+        blockOrder(blockOrder) {}
 
   LogicalResult matchAndRewriteImpl(stablehlo::DynamicUpdateSliceOp dus,
                                     PatternRewriter &rewriter) const {
@@ -26492,7 +26528,7 @@ struct DUSDUSSubsuming
     if (!replacement || replacement == dus)
       return failure();
 
-    DominanceInfo domInfo;
+    std::optional<DominanceInfo> domInfo;
     llvm::MapVector<Operation *, Operation *> movedSlices;
     SmallVector<Operation *> originalUsers =
         llvm::to_vector(dus2.getResult().getUsers());
@@ -26506,7 +26542,11 @@ struct DUSDUSSubsuming
       bool isSliceMovable = true;
       // Find if there is any user of the slice that would need to be moved.
       for (Operation *sliceUser : slice.getResult().getUsers()) {
-        if (!domInfo.dominates(sliceUser, dus))
+        bool sliceUserDominates =
+            blockOrder ? blockOrder->dominates(sliceUser, dus, domInfo)
+                       : (domInfo ? *domInfo : domInfo.emplace())
+                             .dominates(sliceUser, dus);
+        if (!sliceUserDominates)
           continue;
 
         isSliceMovable = false;
@@ -28529,8 +28569,7 @@ struct LoopUnswitch
       rewriter.setInsertionPoint(clonedIf);
       for (Operation &innerOp : llvm::make_early_inc_range(
                inlineBranch.front().without_terminator()))
-        rewriter.modifyOpInPlace(&innerOp,
-                                 [&] { innerOp.moveBefore(clonedIf); });
+        rewriter.moveOpBefore(&innerOp, clonedIf);
 
       rewriter.replaceOp(clonedIf, branchReturns);
       return newWhile;
@@ -28887,7 +28926,13 @@ struct ZeroExtentTensorCanon final : RewritePattern {
 struct ReorderElementwiseAndShapeOp final
     : CheckedOpTraitRewritePattern<OpTrait::Elementwise,
                                    ReorderElementwiseAndShapeOp> {
-  using CheckedOpTraitRewritePattern::CheckedOpTraitRewritePattern;
+  enzyme::BlockOpOrder *blockOrder;
+  ReorderElementwiseAndShapeOp(MLIRContext *context, PatternBenefit benefit = 1,
+                               enzyme::BlockOpOrder *blockOrder = nullptr)
+      : CheckedOpTraitRewritePattern<OpTrait::Elementwise,
+                                     ReorderElementwiseAndShapeOp>(context,
+                                                                   benefit),
+        blockOrder(blockOrder) {}
 
   LogicalResult matchAndRewriteImpl(Operation *op,
                                     PatternRewriter &rewriter) const {
@@ -28930,8 +28975,14 @@ struct ReorderElementwiseAndShapeOp final
       }
     }
 
-    // Reorder the operation and rewire the inputs/outputs.
+    // Reorder the operation and rewire the inputs/outputs. Update blockOrder
+    // directly rather than calling rewriter.moveOpBefore so `op` is not
+    // re-queued ahead of sibling ops on the greedy worklist.
+    Block *previousBlock = op->getBlock();
     op->moveBefore(definingOp);
+    if (blockOrder)
+      blockOrder->notifyOperationInserted(
+          op, OpBuilder::InsertPoint(previousBlock, previousBlock->end()));
     definingOp->getResult(0).setType(result.getType());
     rewriter.replaceAllUsesWith(result, definingOp->getResult(0));
     result.setType(intermediateType);
@@ -29175,9 +29226,15 @@ struct NotCompare
 struct CommonCompareExpressionRewrite
     : public NoNanCheckedOpRewritePattern<stablehlo::CompareOp,
                                           CommonCompareExpressionRewrite> {
-  using NoNanCheckedOpRewritePattern<
-      stablehlo::CompareOp,
-      CommonCompareExpressionRewrite>::NoNanCheckedOpRewritePattern;
+  enzyme::BlockOpOrder *blockOrder;
+  CommonCompareExpressionRewrite(bool allowOnFloatingPointMath,
+                                 MLIRContext *context,
+                                 PatternBenefit benefit = 1,
+                                 enzyme::BlockOpOrder *blockOrder = nullptr)
+      : NoNanCheckedOpRewritePattern<stablehlo::CompareOp,
+                                     CommonCompareExpressionRewrite>(
+            allowOnFloatingPointMath, context, benefit),
+        blockOrder(blockOrder) {}
 
   LogicalResult matchAndRewriteImpl(stablehlo::CompareOp op,
                                     PatternRewriter &rewriter) const {
@@ -29217,7 +29274,7 @@ struct CommonCompareExpressionRewrite
         continue;
 
       if (userCompareOp.getLhs() == lhs && userCompareOp.getRhs() == rhs) {
-        if (user->isBeforeInBlock(op)) {
+        if (isBeforeInBlock(blockOrder, user, op)) {
           auto negatedCondition = stablehlo::NotOp::create(
               rewriter, op.getLoc(), userCompareOp.getResult());
           rewriter.replaceOp(op, negatedCondition);
@@ -34837,7 +34894,7 @@ struct IfOpLiftCommonOps final
 
     for (auto [trueOp, falseOp] : opsToLift) {
       Operation *trueOpCopy = trueOp;
-      rewriter.modifyOpInPlace(trueOp, [&]() { trueOpCopy->moveBefore(op); });
+      rewriter.moveOpBefore(trueOpCopy, op);
       rewriter.replaceOp(falseOp, trueOp);
     }
 
@@ -40754,9 +40811,14 @@ struct DotGeneralNoContractionToMul final
 struct SplitReduceAddMulToAddDotGeneral final
     : public CheckedOpRewritePattern<stablehlo::ReduceOp,
                                      SplitReduceAddMulToAddDotGeneral> {
-  using CheckedOpRewritePattern<
-      stablehlo::ReduceOp,
-      SplitReduceAddMulToAddDotGeneral>::CheckedOpRewritePattern;
+  enzyme::BlockOpOrder *blockOrder;
+  SplitReduceAddMulToAddDotGeneral(MLIRContext *context,
+                                   PatternBenefit benefit = 1,
+                                   enzyme::BlockOpOrder *blockOrder = nullptr)
+      : CheckedOpRewritePattern<stablehlo::ReduceOp,
+                                SplitReduceAddMulToAddDotGeneral>(context,
+                                                                  benefit),
+        blockOrder(blockOrder) {}
 
   LogicalResult matchAndRewriteImpl(stablehlo::ReduceOp op,
                                     PatternRewriter &rewriter) const {
@@ -40814,7 +40876,7 @@ struct SplitReduceAddMulToAddDotGeneral final
         Block *b = rewriter.getInsertionBlock();
         auto ip = rewriter.getInsertionPoint();
         if (init && init->getBlock() == b && ip != b->end() &&
-            !init->isBeforeInBlock(&*ip))
+            !isBeforeInBlock(blockOrder, init, &*ip))
           rewriter.setInsertionPoint(op);
         else if (init && init->getBlock() != b &&
                  !init->getBlock()->getParent()->isAncestor(b->getParent()))
@@ -46571,6 +46633,7 @@ struct EnzymeHLOOptPass
   void runOnOperation() override {
     auto context = getOperation()->getContext();
 
+    enzyme::BlockOpOrder blockOrder;
     RewritePatternSet patterns(context);
     mlir::enzyme::populateWithGenerated(patterns);
 
@@ -46623,12 +46686,15 @@ struct EnzymeHLOOptPass
                  RecognizeFromConstant>(max_constant_expansion, context,
                                         PatternBenefit(65000));
 
+    patterns.add<ConvertConcat, DynamicUpdateToConcat, SliceOfDynamicUpdate,
+                 SliceOfUpdateWithoutCorners, SliceElementwise,
+                 SliceReshapeElementwise>(context);
+    patterns.add<DynamicSliceElementwise>(context, PatternBenefit(1),
+                                          &blockOrder);
     patterns.add<
-        ConvertConcat, DynamicUpdateToConcat, SliceOfDynamicUpdate,
-        SliceOfUpdateWithoutCorners, SliceElementwise, SliceReshapeElementwise,
-        DynamicSliceElementwise, SlicePad, SliceReshapePad, ReshapeSliceReshape,
-        DotReshapeDot, ChloInfConstProp, CHLOLGammaConstProp, GammaConstProp,
-        TGammaConstProp, LGammaConstProp, BinomialProgressConstProp, ConcatFuse,
+        SlicePad, SliceReshapePad, ReshapeSliceReshape, DotReshapeDot,
+        ChloInfConstProp, CHLOLGammaConstProp, GammaConstProp, TGammaConstProp,
+        LGammaConstProp, BinomialProgressConstProp, ConcatFuse,
         ConcatToBroadcast, ConcatPeriodic, ConcatSlicesToReverse, PadPad,
         PadReshapePad, ConcatPushBinop<stablehlo::AddOp>,
         ConcatPushBinop<stablehlo::MulOp>, ScatterToDynamicUpdateSlice,
@@ -46722,8 +46788,9 @@ struct EnzymeHLOOptPass
                    TransposeConvolution, EinsumTranspose, TransposeEinsum,
                    ConvertConvertFloat, ConvertConvertInt, ConcatToPad,
                    ConcatAppendingReshape, ReshapeIota, DUSDUS, DUSDUSConcat,
-                   DUSConcat, DUSPad, DUSDUSSubsuming, SliceDUSToConcat,
-                   ConcatConcatToDUS>(context);
+                   DUSConcat, DUSPad>(context);
+      patterns.add<DUSDUSSubsuming>(context, PatternBenefit(1), &blockOrder);
+      patterns.add<SliceDUSToConcat, ConcatConcatToDUS>(context);
       patterns.add<LICM<stablehlo::DynamicUpdateSliceOp>,
                    LICM<stablehlo::DynamicSliceOp>>(false, context);
     }
@@ -46768,6 +46835,7 @@ struct EnzymeHLOOptPass
       patterns.add<ReshapePad>(context);
 
     if (cse) {
+      patterns.add<CSEIota>(context, PatternBenefit(65000));
       patterns.add<
           CSE<stablehlo::BroadcastInDimOp>, CSE<stablehlo::SliceOp>,
           CSE<stablehlo::TransposeOp>, CSE<stablehlo::ConvertOp>,
@@ -46778,7 +46846,7 @@ struct EnzymeHLOOptPass
           CSE<stablehlo::MinOp>, CSE<stablehlo::ConcatenateOp>,
           CSE<stablehlo::MaxOp>, CSE<stablehlo::NegOp>, CSE<stablehlo::AbsOp>,
           CSE<enzymexla::RotateOp>, CSE<enzymexla::WrapOp>,
-          CSE<enzymexla::ExtendOp>, CSEIota, CSE<stablehlo::CompareOp>,
+          CSE<enzymexla::ExtendOp>, CSE<stablehlo::CompareOp>,
           CSE<stablehlo::GatherOp>, CSE<stablehlo::ScatterOp>,
           CSE<stablehlo::ReduceOp>, CSEReduceTransposed,
           CSEDotGeneralTransposed, ConcatViewCSE, CSE<stablehlo::SelectOp>,
@@ -46798,7 +46866,8 @@ struct EnzymeHLOOptPass
           CSE<stablehlo::OrOp>, CSE<stablehlo::XorOp>,
           CSE<stablehlo::ConvolutionOp>, CSE<stablehlo::FftOp>,
           CSE<stablehlo::DynamicSliceOp>, CSE<stablehlo::DynamicUpdateSliceOp>,
-          CSE<stablehlo::ReverseOp>>(context, PatternBenefit(65000));
+          CSE<stablehlo::ReverseOp>>(context, PatternBenefit(65000),
+                                     &blockOrder);
     }
 
     if (passses & 256)
@@ -46898,11 +46967,13 @@ struct EnzymeHLOOptPass
       patterns.add<AllFiniteIsFinite, AllFiniteIsInf, AllFiniteIsPosInf,
                    AllFiniteIsNegInf>(context);
 
-    patterns.add<NoNanCompareSimplify, NoNanSelfSubSimplify,
-                 NoNanAddSubSimplify, NoNanMulSimplify, NoNanDivSimplify,
-                 NoNanCompareAbs, AbsOfExpSimplify, NotCompare,
-                 CommonCompareExpressionRewrite, SquareAbsSimplify>(
-        (no_nan || all_finite), context);
+    patterns
+        .add<NoNanCompareSimplify, NoNanSelfSubSimplify, NoNanAddSubSimplify,
+             NoNanMulSimplify, NoNanDivSimplify, NoNanCompareAbs,
+             AbsOfExpSimplify, NotCompare, SquareAbsSimplify>(
+            (no_nan || all_finite), context);
+    patterns.add<CommonCompareExpressionRewrite>(
+        (no_nan || all_finite), context, PatternBenefit(1), &blockOrder);
     patterns.add<DotGeneralSimplify>((no_nan || all_finite), context,
                                      PatternBenefit(65000));
 
@@ -46966,7 +47037,6 @@ struct EnzymeHLOOptPass
         NoopReduceOpCanon,
         ReduceConstProp,
         RealOpCanon,
-        ReorderElementwiseAndShapeOp,
         ReshapeOpCanon,
         SelectCompIotaConstToDUS,
         SelectCompIotaConstSimplify,
@@ -47033,7 +47103,6 @@ struct EnzymeHLOOptPass
         ElementwiseExtend,
         SubtractMultiplyConstToAddMulConst,
         ReduceMulToDotGeneral,
-        SplitReduceAddMulToAddDotGeneral,
         DotGeneralNoContractionToMul,
         DotGeneralDistributiveSimplify<stablehlo::AddOp>,
         DotGeneralDistributiveSimplify<stablehlo::SubtractOp>,
@@ -47076,6 +47145,9 @@ struct EnzymeHLOOptPass
         BinaryOpComplexSimplifyBase<stablehlo::SubtractOp>
       >(context);
 
+    patterns.add<ReorderElementwiseAndShapeOp,
+                 SplitReduceAddMulToAddDotGeneral>(context, PatternBenefit(1),
+                                                   &blockOrder);
     patterns.add<ReshapeElementwise>(true, true, context);
 
     patterns.add<
@@ -47102,14 +47174,15 @@ struct EnzymeHLOOptPass
     if (enable_auto_batching_passes) {
       mlir::enzyme::AutoBatchingPassPipelineOptions options{
           true, true, "greedy", true, true, true, true};
-      mlir::enzyme::populateAutoBatchingPassPatterns(patterns, context,
-                                                     options);
+      mlir::enzyme::populateAutoBatchingPassPatterns(patterns, context, options,
+                                                     &blockOrder);
     }
 
     GreedyRewriteConfig config;
     config.setMaxIterations(max_iterations);
     config.setUseTopDownTraversal(top_down);
     config.enableFolding();
+    config.setListener(&blockOrder);
     // The canonicalizer's default: no identical-block merging. Merging adds
     // successor operands for the values the blocks differed in, and e.g.
     // llvm.invoke cannot carry an index-typed successor operand.
