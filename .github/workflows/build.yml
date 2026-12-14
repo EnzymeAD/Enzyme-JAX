@@ -175,7 +175,8 @@ jobs:
             --test_output=errors \
             --experimental_ui_max_stdouterr_bytes=-1 \
             --test_verbose_timeout_warnings \
-            //test/lit_tests/...
+            //test/lit_tests/... \
+            //src/enzyme_ad/jax:block_op_order_test
       - name: Run lit tests (dbg)
         if: steps.lit_tests.outcome == 'failure'
         run: |
@@ -185,7 +186,8 @@ jobs:
             --test_output=errors \
             --experimental_ui_max_stdouterr_bytes=-1 \
             --test_verbose_timeout_warnings \
-            //test/lit_tests/...
+            //test/lit_tests/... \
+            //src/enzyme_ad/jax:block_op_order_test
 
       - name: Build wheel
         if: ${{ !contains(matrix.os, 'tpu') && !contains(matrix.os, 'gpu') }}

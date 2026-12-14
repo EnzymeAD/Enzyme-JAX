@@ -1064,6 +1064,41 @@ gentbl_cc_library(
 )
 
 cc_library(
+    name = "BlockOpOrder",
+    srcs = ["BlockOpOrder.cpp"],
+    hdrs = ["BlockOpOrder.h"],
+    copts = [
+        "-Werror=implicit-fallthrough",
+        "-Werror=switch",
+        "-Werror=unused-variable",
+        "-Werror=unused-result",
+        "-Werror=unused-but-set-variable",
+        "-Werror=return-type",
+    ],
+    deps = [
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+    ],
+)
+
+cc_test(
+    name = "block_op_order_test",
+    size = "small",
+    srcs = ["BlockOpOrderTest.cpp"],
+    deps = [
+        ":BlockOpOrder",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:ArithDialect",
+        "@llvm-project//mlir:ControlFlowDialect",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:SCFDialect",
+        "@llvm-project//mlir:Transforms",
+    ],
+)
+
+cc_library(
     name = "CheckedRewrite",
     hdrs = ["CheckedRewrite.h"],
     deps = [
@@ -1649,6 +1684,7 @@ cc_library(
     ] + triton_copts + if_cuda(["-DENZYMEJAX_CUDA=1"]),
     visibility = ["//visibility:public"],
     deps = [
+        ":BlockOpOrder",
         ":CheckedRewrite",
         ":CommPassesIncGen",
         ":CudaTileExtDialect",
