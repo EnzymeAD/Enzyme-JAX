@@ -1,7 +1,7 @@
-JAX_COMMIT = "8b6339b2c694023e211f3592b013533805e4437f"
+JAX_COMMIT = "a5cfa4b3da4110766d80dd57fbe3b7109393557b"
 JAX_SHA256 = ""
 
-ENZYME_COMMIT = "99ffcd64c3555e4cc5c6926bf39842af50988ea3"
+ENZYME_COMMIT = "b5dbeedad7043c02ef6a13fcd741ffc8644e8587"
 ENZYME_SHA256 = ""
 
 ML_TOOLCHAIN_COMMIT = "30ef4a9096f9490e8f198faa5ce5bbddd1b72fdb"
@@ -221,7 +221,7 @@ sed -i.bak0 "s/Shlwapi/shlwapi/g" xla/tsl/platform/windows/load_library.cc xla/t
 sed -i.bak0 "1s/^/#ifdef PLATFORM_WINDOWS\\n#include <immintrin.h>\\n#include <intrin.h>\\n#endif/g" third_party/tsl/tsl/platform/cpu_info.cc
 """,
     """
-sed -i.bak0 "1s/^/#define _USE_MATH_DEFINES\\n/g" xla/fp_util.h xla/hlo/builder/lib/prng.cc xla/literal_comparison.cc xla/hlo/builder/lib/math.cc xla/service/spmd/fft_handler.cc xla/service/cpu/onednn_contraction_rewriter.cc xla/hlo/evaluator/hlo_evaluator.cc
+sed -i.bak0 "1s/^/#define _USE_MATH_DEFINES\\n/g" xla/fp_util.h xla/hlo/builder/lib/prng.cc xla/literal_comparison.cc xla/hlo/builder/lib/math.cc xla/service/spmd/fft_handler.cc xla/backends/cpu/transforms/onednn_contraction_rewriter.cc xla/hlo/evaluator/hlo_evaluator.cc
 """,
     """
 sed -i.bak0 "s/Windows\\.h/windows\\.h/g" xla/tsl/platform/windows/port.cc xla/tsl/platform/windows/wide_char.cc xla/tsl/platform/windows/env.cc xla/tsl/platform/windows/windows_file_system.cc
