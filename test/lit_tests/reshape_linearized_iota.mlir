@@ -201,6 +201,99 @@ func.func @no_fold_dim_exceeds_type() -> tensor<600xi8> {
 // CHECK-LABEL: func.func @no_fold_dim_exceeds_type() -> tensor<600xi8>
 // CHECK:         stablehlo.reshape
 
+// 14. Multi-axis tiled affine reshape with non-splat dense affine constants
+// and cancelling cross-terms:
+// 11 + 10*(2*j0 + j1) + (2*i0 + i1) : 2x2x2x2x2x1 -> 2x4x4x1.
+func.func @tiled_multi_axis_dense_const_cancel() -> tensor<2x4x4x1xi64> {
+  %c_pos = stablehlo.constant dense<[[0, 2], [4, 6]]> : tensor<2x2xi64>
+  %c_neg = stablehlo.constant dense<[[0, -2], [-4, -6]]> : tensor<2x2xi64>
+  %c_y = stablehlo.constant dense<[[10, 20], [30, 40]]> : tensor<2x2xi64>
+  %c_x = stablehlo.constant dense<[[1, 2], [3, 4]]> : tensor<2x2xi64>
+  %c2 = stablehlo.constant dense<2> : tensor<2x2x2x2xi64>
+
+  %pos3 = stablehlo.broadcast_in_dim %c_pos, dims = [0, 1] : (tensor<2x2xi64>) -> tensor<2x2x2xi64>
+  %i0 = stablehlo.iota dim = 2 : tensor<2x2x2xi64>
+  %s0 = stablehlo.add %pos3, %i0 : tensor<2x2x2xi64>
+  %s0b = stablehlo.broadcast_in_dim %s0, dims = [0, 1, 3] : (tensor<2x2x2xi64>) -> tensor<2x2x2x2xi64>
+  %j1 = stablehlo.iota dim = 2 : tensor<2x2x2x2xi64>
+  %s1 = stablehlo.subtract %s0b, %j1 : tensor<2x2x2x2xi64>
+  %neg4 = stablehlo.broadcast_in_dim %c_neg, dims = [0, 1] : (tensor<2x2xi64>) -> tensor<2x2x2x2xi64>
+  %s2 = stablehlo.add %neg4, %s1 : tensor<2x2x2x2xi64>
+  %s3 = stablehlo.multiply %s2, %c2 : tensor<2x2x2x2xi64>
+  %s3b = stablehlo.broadcast_in_dim %s3, dims = [0, 1, 2, 3] : (tensor<2x2x2x2xi64>) -> tensor<2x2x2x2x2x1xi64>
+  %xb = stablehlo.broadcast_in_dim %c_x, dims = [2, 4] : (tensor<2x2xi64>) -> tensor<2x2x2x2x2x1xi64>
+  %s4 = stablehlo.add %xb, %s3b : tensor<2x2x2x2x2x1xi64>
+  %yb = stablehlo.broadcast_in_dim %c_y, dims = [1, 2] : (tensor<2x2xi64>) -> tensor<2x2x2x2x2x1xi64>
+  %sum = stablehlo.add %yb, %s4 : tensor<2x2x2x2x2x1xi64>
+  %res = stablehlo.reshape %sum : (tensor<2x2x2x2x2x1xi64>) -> tensor<2x4x4x1xi64>
+  return %res : tensor<2x4x4x1xi64>
+}
+// CHECK-LABEL: func.func @tiled_multi_axis_dense_const_cancel() -> tensor<2x4x4x1xi64>
+// CHECK-NOT:     stablehlo.reshape
+// CHECK:         %[[C11:.+]] = stablehlo.constant dense<11> : tensor<2x4x4x1xi64>
+// CHECK-NEXT:    %[[C10:.+]] = stablehlo.constant dense<10> : tensor<2x4x4x1xi64>
+// CHECK-NEXT:    %[[Y:.+]] = stablehlo.iota dim = 1 : tensor<2x4x4x1xi64>
+// CHECK-NEXT:    %[[Y10:.+]] = stablehlo.multiply %[[Y]], %[[C10]] : tensor<2x4x4x1xi64>
+// CHECK-NEXT:    %[[X:.+]] = stablehlo.iota dim = 2 : tensor<2x4x4x1xi64>
+// CHECK-NEXT:    %[[YX:.+]] = stablehlo.add %[[Y10]], %[[X]] : tensor<2x4x4x1xi64>
+// CHECK-NEXT:    %[[RES:.+]] = stablehlo.add %[[YX]], %[[C11]] : tensor<2x4x4x1xi64>
+// CHECK-NEXT:    return %[[RES]] : tensor<2x4x4x1xi64>
+
+// 15. Cancellation to a pure constant folds directly to a splat.
+func.func @tiled_cancels_to_constant() -> tensor<4xi64> {
+  %c = stablehlo.constant dense<[[5, 6], [7, 8]]> : tensor<2x2xi64>
+  %a = stablehlo.iota dim = 0 : tensor<2x2xi64>
+  %b = stablehlo.iota dim = 1 : tensor<2x2xi64>
+  %c2 = stablehlo.constant dense<2> : tensor<2x2xi64>
+  %a2 = stablehlo.multiply %a, %c2 : tensor<2x2xi64>
+  %lin = stablehlo.add %a2, %b : tensor<2x2xi64>
+  %diff = stablehlo.subtract %c, %lin : tensor<2x2xi64>
+  %res = stablehlo.reshape %diff : (tensor<2x2xi64>) -> tensor<4xi64>
+  return %res : tensor<4xi64>
+}
+// CHECK-LABEL: func.func @tiled_cancels_to_constant() -> tensor<4xi64>
+// CHECK-NEXT:    %[[C5:.+]] = stablehlo.constant dense<5> : tensor<4xi64>
+// CHECK-NEXT:    return %[[C5]] : tensor<4xi64>
+
+// 16. Negative test: non-affine dense constant must not fold.
+func.func @no_fold_non_affine_dense_const() -> tensor<4xi64> {
+  %c = stablehlo.constant dense<[[0, 1], [3, 7]]> : tensor<2x2xi64>
+  %z = stablehlo.iota dim = 1 : tensor<2x2xi64>
+  %s = stablehlo.add %c, %z : tensor<2x2xi64>
+  %res = stablehlo.reshape %s : (tensor<2x2xi64>) -> tensor<4xi64>
+  return %res : tensor<4xi64>
+}
+// CHECK-LABEL: func.func @no_fold_non_affine_dense_const() -> tensor<4xi64>
+// CHECK:         stablehlo.reshape
+
+// 17. Negative test: narrow-width non-splat dense constant with an extent
+// larger than 2^width must not hit APInt assertions.
+func.func @no_fold_narrow_dense_const_exceeds_type() -> tensor<10xi2> {
+  %c = stablehlo.constant dense<[[0, 1, -2, -1, 0], [1, -2, -1, 0, 1]]> : tensor<2x5xi2>
+  %a = stablehlo.iota dim = 0 : tensor<2x5xi2>
+  %s = stablehlo.add %c, %a : tensor<2x5xi2>
+  %res = stablehlo.reshape %s : (tensor<2x5xi2>) -> tensor<10xi2>
+  return %res : tensor<10xi2>
+}
+// CHECK-LABEL: func.func @no_fold_narrow_dense_const_exceeds_type() -> tensor<10xi2>
+// CHECK:         stablehlo.reshape
+
+// 18. Negative test: multi-axis affine sum where no varying dimension is
+// merged across the reshape must not be rewritten (keeps shared %sum).
+func.func @no_fold_multi_axis_no_merge() -> (tensor<2x3x2x2xi64>, tensor<2x3x4xi64>) {
+  %y = stablehlo.iota dim = 0 : tensor<2x3x2x2xi64>
+  %x = stablehlo.iota dim = 1 : tensor<2x3x2x2xi64>
+  %c3 = stablehlo.constant dense<3> : tensor<2x3x2x2xi64>
+  %y3 = stablehlo.multiply %y, %c3 : tensor<2x3x2x2xi64>
+  %sum = stablehlo.add %y3, %x : tensor<2x3x2x2xi64>
+  %res = stablehlo.reshape %sum : (tensor<2x3x2x2xi64>) -> tensor<2x3x4xi64>
+  return %sum, %res : tensor<2x3x2x2xi64>, tensor<2x3x4xi64>
+}
+// CHECK-LABEL: func.func @no_fold_multi_axis_no_merge()
+// CHECK:         %[[SUM:.+]] = stablehlo.add
+// CHECK:         %[[RES:.+]] = stablehlo.reshape %[[SUM]] : (tensor<2x3x2x2xi64>) -> tensor<2x3x4xi64>
+// CHECK:         return %[[SUM]], %[[RES]]
+
 func.func @main() {
   %r1 = func.call @tiled_2d_to_1d() : () -> tensor<8xi64>
   check.expect_eq_const %r1, dense<[0, 1, 2, 3, 4, 5, 6, 7]> : tensor<8xi64>
@@ -238,5 +331,28 @@ func.func @main() {
   %r11 = func.call @tiled_unsigned_extent_fits_ui8() : () -> tensor<200xui8>
   %e11 = stablehlo.iota dim = 0 : tensor<200xui8>
   check.expect_eq %r11, %e11 : tensor<200xui8>
+
+  %r14 = func.call @tiled_multi_axis_dense_const_cancel() : () -> tensor<2x4x4x1xi64>
+  %ey = stablehlo.iota dim = 1 : tensor<2x4x4x1xi64>
+  %ex = stablehlo.iota dim = 2 : tensor<2x4x4x1xi64>
+  %ec10 = stablehlo.constant dense<10> : tensor<2x4x4x1xi64>
+  %ec11 = stablehlo.constant dense<11> : tensor<2x4x4x1xi64>
+  %ey10 = stablehlo.multiply %ey, %ec10 : tensor<2x4x4x1xi64>
+  %eyx = stablehlo.add %ey10, %ex : tensor<2x4x4x1xi64>
+  %e14 = stablehlo.add %eyx, %ec11 : tensor<2x4x4x1xi64>
+  check.expect_eq %r14, %e14 : tensor<2x4x4x1xi64>
+
+  %r15 = func.call @tiled_cancels_to_constant() : () -> tensor<4xi64>
+  check.expect_eq_const %r15, dense<5> : tensor<4xi64>
+
+  %r16 = func.call @no_fold_non_affine_dense_const() : () -> tensor<4xi64>
+  check.expect_eq_const %r16, dense<[0, 2, 3, 8]> : tensor<4xi64>
+
+  %r17 = func.call @no_fold_narrow_dense_const_exceeds_type() : () -> tensor<10xi2>
+  check.expect_eq_const %r17, dense<[0, 1, -2, -1, 0, -2, -1, 0, 1, -2]> : tensor<10xi2>
+
+  %r18_sum, %r18_res = func.call @no_fold_multi_axis_no_merge() : () -> (tensor<2x3x2x2xi64>, tensor<2x3x4xi64>)
+  %e18_sum = stablehlo.reshape %r18_sum : (tensor<2x3x2x2xi64>) -> tensor<2x3x4xi64>
+  check.expect_eq %r18_res, %e18_sum : tensor<2x3x4xi64>
   return
 }

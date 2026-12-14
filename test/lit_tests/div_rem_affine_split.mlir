@@ -306,6 +306,179 @@ func.func @shl_overflow_in_rem_kept() -> (tensor<2x3xi8>, tensor<2x3xi8>) {
 // CHECK:         stablehlo.divide
 // CHECK:         stablehlo.remainder
 
+// 16. Broadcast non-splat dense constant multiple:
+// (broadcast([64, 64, 128, 192]) + 8 * y + x + 10) / 64 and / 8, % 8.
+func.func @bcast_dense_const_multiple() -> (tensor<4x4x4xi64>, tensor<4x4x4xi64>, tensor<4x4x4xi64>) {
+  %k_scaled = stablehlo.constant dense<[64, 64, 128, 192]> : tensor<4xi64>
+  %kb = stablehlo.broadcast_in_dim %k_scaled, dims = [0] : (tensor<4xi64>) -> tensor<4x4x4xi64>
+  %y = stablehlo.iota dim = 1 : tensor<4x4x4xi64>
+  %x = stablehlo.iota dim = 2 : tensor<4x4x4xi64>
+  %c8 = stablehlo.constant dense<8> : tensor<4x4x4xi64>
+  %c10 = stablehlo.constant dense<10> : tensor<4x4x4xi64>
+  %c64 = stablehlo.constant dense<64> : tensor<4x4x4xi64>
+  %y8 = stablehlo.multiply %y, %c8 : tensor<4x4x4xi64>
+  %s0 = stablehlo.add %kb, %y8 : tensor<4x4x4xi64>
+  %s1 = stablehlo.add %s0, %x : tensor<4x4x4xi64>
+  %lin = stablehlo.add %s1, %c10 : tensor<4x4x4xi64>
+
+  %d0 = stablehlo.divide %lin, %c64 : tensor<4x4x4xi64>
+  %t1 = stablehlo.divide %lin, %c8 : tensor<4x4x4xi64>
+  %d1 = stablehlo.remainder %t1, %c8 : tensor<4x4x4xi64>
+  %d2 = stablehlo.remainder %lin, %c8 : tensor<4x4x4xi64>
+  return %d0, %d1, %d2 : tensor<4x4x4xi64>, tensor<4x4x4xi64>, tensor<4x4x4xi64>
+}
+// CHECK-LABEL: func.func @bcast_dense_const_multiple()
+// CHECK-NOT:     stablehlo.divide
+// CHECK-NOT:     stablehlo.remainder
+// CHECK-DAG:     %[[K1:.+]] = stablehlo.constant dense<[1, 1, 2, 3]> : tensor<4xi64>
+// CHECK-DAG:     %[[C1:.+]] = stablehlo.constant dense<1> : tensor<4x4x4xi64>
+// CHECK-DAG:     %[[C2:.+]] = stablehlo.constant dense<2> : tensor<4x4x4xi64>
+// CHECK-DAG:     %[[Y:.+]] = stablehlo.iota dim = 1 : tensor<4x4x4xi64>
+// CHECK-DAG:     %[[X:.+]] = stablehlo.iota dim = 2 : tensor<4x4x4xi64>
+// CHECK-NOT:     stablehlo.divide
+// CHECK-NOT:     stablehlo.remainder
+// CHECK-DAG:     %[[KB:.+]] = stablehlo.broadcast_in_dim %[[K1]], dims = [0] : (tensor<4xi64>) -> tensor<4x4x4xi64>
+// CHECK-DAG:     %[[D1:.+]] = stablehlo.add %[[Y]], %[[C1]] : tensor<4x4x4xi64>
+// CHECK-DAG:     %[[D2:.+]] = stablehlo.add %[[X]], %[[C2]] : tensor<4x4x4xi64>
+// CHECK-NOT:     stablehlo.divide
+// CHECK-NOT:     stablehlo.remainder
+// CHECK:         return %[[KB]], %[[D1]], %[[D2]] : tensor<4x4x4xi64>, tensor<4x4x4xi64>, tensor<4x4x4xi64>
+
+// 17. Broadcast-wrapped multiply multiple:
+// (broadcast(k * 16) + y) / 16 -> broadcast(k), % 16 -> y.
+func.func @bcast_mul_multiple() -> (tensor<4x8xi64>, tensor<4x8xi64>) {
+  %k = stablehlo.iota dim = 0 : tensor<4xi64>
+  %c16_1d = stablehlo.constant dense<16> : tensor<4xi64>
+  %k16 = stablehlo.multiply %k, %c16_1d : tensor<4xi64>
+  %kb = stablehlo.broadcast_in_dim %k16, dims = [0] : (tensor<4xi64>) -> tensor<4x8xi64>
+  %y = stablehlo.iota dim = 1 : tensor<4x8xi64>
+  %c16 = stablehlo.constant dense<16> : tensor<4x8xi64>
+  %lin = stablehlo.add %kb, %y : tensor<4x8xi64>
+  %q = stablehlo.divide %lin, %c16 : tensor<4x8xi64>
+  %r = stablehlo.remainder %lin, %c16 : tensor<4x8xi64>
+  return %q, %r : tensor<4x8xi64>, tensor<4x8xi64>
+}
+// CHECK-LABEL: func.func @bcast_mul_multiple()
+// CHECK-NOT:     stablehlo.divide
+// CHECK-NOT:     stablehlo.remainder
+// CHECK:         %[[K:.+]] = stablehlo.iota dim = 0 : tensor<4xi64>
+// CHECK-NEXT:    %[[Y:.+]] = stablehlo.iota dim = 1 : tensor<4x8xi64>
+// CHECK-NEXT:    %[[KB:.+]] = stablehlo.broadcast_in_dim %[[K]], dims = [0] : (tensor<4xi64>) -> tensor<4x8xi64>
+// CHECK-NEXT:    return %[[KB]], %[[Y]]
+
+// 18. Negative test: dense constant not divisible by divisor must NOT fold.
+func.func @bcast_dense_const_indivisible_kept() -> (tensor<3x4xi64>, tensor<3x4xi64>) {
+  %k_bad = stablehlo.constant dense<[8, 9, 16]> : tensor<3xi64>
+  %kb = stablehlo.broadcast_in_dim %k_bad, dims = [0] : (tensor<3xi64>) -> tensor<3x4xi64>
+  %y = stablehlo.iota dim = 1 : tensor<3x4xi64>
+  %c8 = stablehlo.constant dense<8> : tensor<3x4xi64>
+  %lin = stablehlo.add %kb, %y : tensor<3x4xi64>
+  %q = stablehlo.divide %lin, %c8 : tensor<3x4xi64>
+  %r = stablehlo.remainder %lin, %c8 : tensor<3x4xi64>
+  return %q, %r : tensor<3x4xi64>, tensor<3x4xi64>
+}
+// CHECK-LABEL: func.func @bcast_dense_const_indivisible_kept()
+// CHECK:         stablehlo.divide
+// CHECK:         stablehlo.remainder
+
+// 19. Rank-0 broadcast_in_dim wrapping multiply:
+// (broadcast(clamp(k, 0, 3) * 8, dims=[]) + y) / 8 -> broadcast(clamp(k, 0, 3), dims=[]), % 8 -> y.
+func.func @bcast_rank0_mul_multiple(%k_in: tensor<i64>) -> (tensor<4x8xi64>, tensor<4x8xi64>) {
+  %c0 = stablehlo.constant dense<0> : tensor<i64>
+  %c3 = stablehlo.constant dense<3> : tensor<i64>
+  %c8_0d = stablehlo.constant dense<8> : tensor<i64>
+  %k = stablehlo.clamp %c0, %k_in, %c3 : tensor<i64>
+  %k8 = stablehlo.multiply %k, %c8_0d : tensor<i64>
+  %kb = stablehlo.broadcast_in_dim %k8, dims = [] : (tensor<i64>) -> tensor<4x8xi64>
+  %y = stablehlo.iota dim = 1 : tensor<4x8xi64>
+  %c8 = stablehlo.constant dense<8> : tensor<4x8xi64>
+  %lin = stablehlo.add %kb, %y : tensor<4x8xi64>
+  %q = stablehlo.divide %lin, %c8 : tensor<4x8xi64>
+  %r = stablehlo.remainder %lin, %c8 : tensor<4x8xi64>
+  return %q, %r : tensor<4x8xi64>, tensor<4x8xi64>
+}
+// CHECK-LABEL: func.func @bcast_rank0_mul_multiple(
+// CHECK-NOT:     stablehlo.divide
+// CHECK-NOT:     stablehlo.remainder
+// CHECK:         %[[K:.+]] = stablehlo.clamp
+// CHECK:         %[[Y:.+]] = stablehlo.iota dim = 1 : tensor<4x8xi64>
+// CHECK-NEXT:    %[[KB:.+]] = stablehlo.broadcast_in_dim %[[K]], dims = [] : (tensor<i64>) -> tensor<4x8xi64>
+// CHECK-NOT:     stablehlo.divide
+// CHECK-NOT:     stablehlo.remainder
+// CHECK-NEXT:    return %[[KB]], %[[Y]] : tensor<4x8xi64>, tensor<4x8xi64>
+
+// 20. Rank-0 broadcast_in_dim wrapping a scalar constant:
+// (broadcast(dense<24> : tensor<i64>, dims=[]) + y) / 8 -> broadcast(dense<3>, dims=[]), % 8 -> y.
+func.func @bcast_rank0_const_multiple() -> (tensor<4x8xi64>, tensor<4x8xi64>) {
+  %c24 = stablehlo.constant dense<24> : tensor<i64>
+  %kb = stablehlo.broadcast_in_dim %c24, dims = [] : (tensor<i64>) -> tensor<4x8xi64>
+  %y = stablehlo.iota dim = 1 : tensor<4x8xi64>
+  %c8 = stablehlo.constant dense<8> : tensor<4x8xi64>
+  %lin = stablehlo.add %kb, %y : tensor<4x8xi64>
+  %q = stablehlo.divide %lin, %c8 : tensor<4x8xi64>
+  %r = stablehlo.remainder %lin, %c8 : tensor<4x8xi64>
+  return %q, %r : tensor<4x8xi64>, tensor<4x8xi64>
+}
+// CHECK-LABEL: func.func @bcast_rank0_const_multiple()
+// CHECK-NOT:     stablehlo.divide
+// CHECK-NOT:     stablehlo.remainder
+// CHECK:         %[[C3:.+]] = stablehlo.constant dense<3> : tensor<i64>
+// CHECK:         %[[Y:.+]] = stablehlo.iota dim = 1 : tensor<4x8xi64>
+// CHECK-NEXT:    %[[KB:.+]] = stablehlo.broadcast_in_dim %[[C3]], dims = [] : (tensor<i64>) -> tensor<4x8xi64>
+// CHECK-NOT:     stablehlo.divide
+// CHECK-NOT:     stablehlo.remainder
+// CHECK-NEXT:    return %[[KB]], %[[Y]] : tensor<4x8xi64>, tensor<4x8xi64>
+
+// 21. Unsigned ui8 non-splat dense constant multiple with high bit set:
+// (broadcast([128, 192]) + y) / 64 -> broadcast([2, 3]), % 64 -> y.
+func.func @bcast_dense_const_ui8() -> (tensor<2x4xui8>, tensor<2x4xui8>) {
+  %k_scaled = stablehlo.constant dense<[128, 192]> : tensor<2xui8>
+  %kb = stablehlo.broadcast_in_dim %k_scaled, dims = [0] : (tensor<2xui8>) -> tensor<2x4xui8>
+  %y = stablehlo.iota dim = 1 : tensor<2x4xui8>
+  %c64 = stablehlo.constant dense<64> : tensor<2x4xui8>
+  %lin = stablehlo.add %kb, %y : tensor<2x4xui8>
+  %q = stablehlo.divide %lin, %c64 : tensor<2x4xui8>
+  %r = stablehlo.remainder %lin, %c64 : tensor<2x4xui8>
+  return %q, %r : tensor<2x4xui8>, tensor<2x4xui8>
+}
+// CHECK-LABEL: func.func @bcast_dense_const_ui8()
+// CHECK-NOT:     stablehlo.divide
+// CHECK-NOT:     stablehlo.remainder
+// CHECK:         %[[K1:.+]] = stablehlo.constant dense<[2, 3]> : tensor<2xui8>
+// CHECK:         %[[Y:.+]] = stablehlo.iota dim = 1 : tensor<2x4xui8>
+// CHECK-NEXT:    %[[KB:.+]] = stablehlo.broadcast_in_dim %[[K1]], dims = [0] : (tensor<2xui8>) -> tensor<2x4xui8>
+// CHECK-NOT:     stablehlo.divide
+// CHECK-NOT:     stablehlo.remainder
+// CHECK-NEXT:    return %[[KB]], %[[Y]] : tensor<2x4xui8>, tensor<2x4xui8>
+
+// 22. Negative signed i8 non-splat dense constant multiple:
+// (broadcast([-128, -64]) + 64 + 64 + y) / 64 -> broadcast([-2, -1]) + 2, % 64 -> y.
+func.func @bcast_dense_const_signed_negative_i8() -> (tensor<2x4xi8>, tensor<2x4xi8>) {
+  %k_scaled = stablehlo.constant dense<[-128, -64]> : tensor<2xi8>
+  %kb = stablehlo.broadcast_in_dim %k_scaled, dims = [0] : (tensor<2xi8>) -> tensor<2x4xi8>
+  %y = stablehlo.iota dim = 1 : tensor<2x4xi8>
+  %c64 = stablehlo.constant dense<64> : tensor<2x4xi8>
+  %s0 = stablehlo.add %kb, %c64 : tensor<2x4xi8>
+  %s1 = stablehlo.add %s0, %c64 : tensor<2x4xi8>
+  %lin = stablehlo.add %s1, %y : tensor<2x4xi8>
+  %q = stablehlo.divide %lin, %c64 : tensor<2x4xi8>
+  %r = stablehlo.remainder %lin, %c64 : tensor<2x4xi8>
+  return %q, %r : tensor<2x4xi8>, tensor<2x4xi8>
+}
+// CHECK-LABEL: func.func @bcast_dense_const_signed_negative_i8()
+// CHECK-NOT:     stablehlo.divide
+// CHECK-NOT:     stablehlo.remainder
+// CHECK-DAG:     %[[K1:.+]] = stablehlo.constant dense<[-2, -1]> : tensor<2xi8>
+// CHECK-DAG:     %[[C2:.+]] = stablehlo.constant dense<2> : tensor<2x4xi8>
+// CHECK-DAG:     %[[Y:.+]] = stablehlo.iota dim = 1 : tensor<2x4xi8>
+// CHECK-NOT:     stablehlo.divide
+// CHECK-NOT:     stablehlo.remainder
+// CHECK:         %[[KB:.+]] = stablehlo.broadcast_in_dim %[[K1]], dims = [0] : (tensor<2xi8>) -> tensor<2x4xi8>
+// CHECK-NEXT:    %[[Q:.+]] = stablehlo.add %[[KB]], %[[C2]] : tensor<2x4xi8>
+// CHECK-NOT:     stablehlo.divide
+// CHECK-NOT:     stablehlo.remainder
+// CHECK-NEXT:    return %[[Q]], %[[Y]] : tensor<2x4xi8>, tensor<2x4xi8>
+
 func.func @main() {
   %d0, %d1, %d2 = func.call @delinearize_3d() : () -> (tensor<6x8x8xi64>, tensor<6x8x8xi64>, tensor<6x8x8xi64>)
   %exp_k1 = stablehlo.constant dense<[1, 2, 3, 4, 5, 5]> : tensor<6xi64>
@@ -397,5 +570,48 @@ func.func @main() {
   %soq_slice = stablehlo.slice %soq [0:1, 2:3] : (tensor<2x3xi8>) -> tensor<1x1xi8>
   // 2 << 6 wraps in i8 to -128; -128 / 65 = -1 (not 0).
   check.expect_eq_const %soq_slice, dense<[[-1]]> : tensor<1x1xi8>
+
+  %bc0, %bc1, %bc2 = func.call @bcast_dense_const_multiple() : () -> (tensor<4x4x4xi64>, tensor<4x4x4xi64>, tensor<4x4x4xi64>)
+  %exp_bc0_1d = stablehlo.constant dense<[1, 1, 2, 3]> : tensor<4xi64>
+  %exp_bc0 = stablehlo.broadcast_in_dim %exp_bc0_1d, dims = [0] : (tensor<4xi64>) -> tensor<4x4x4xi64>
+  %exp_bc_y = stablehlo.iota dim = 1 : tensor<4x4x4xi64>
+  %exp_bc_x = stablehlo.iota dim = 2 : tensor<4x4x4xi64>
+  %exp_bc_c1 = stablehlo.constant dense<1> : tensor<4x4x4xi64>
+  %exp_bc_c2 = stablehlo.constant dense<2> : tensor<4x4x4xi64>
+  %exp_bc1 = stablehlo.add %exp_bc_y, %exp_bc_c1 : tensor<4x4x4xi64>
+  %exp_bc2 = stablehlo.add %exp_bc_x, %exp_bc_c2 : tensor<4x4x4xi64>
+  check.expect_eq %bc0, %exp_bc0 : tensor<4x4x4xi64>
+  check.expect_eq %bc1, %exp_bc1 : tensor<4x4x4xi64>
+  check.expect_eq %bc2, %exp_bc2 : tensor<4x4x4xi64>
+
+  %bmq, %bmr = func.call @bcast_mul_multiple() : () -> (tensor<4x8xi64>, tensor<4x8xi64>)
+  check.expect_eq %bmq, %exp_sq : tensor<4x8xi64>
+  check.expect_eq %bmr, %exp_hr : tensor<4x8xi64>
+
+  %biq, %bir = func.call @bcast_dense_const_indivisible_kept() : () -> (tensor<3x4xi64>, tensor<3x4xi64>)
+  %bir_slice = stablehlo.slice %bir [1:2, 0:1] : (tensor<3x4xi64>) -> tensor<1x1xi64>
+  check.expect_eq_const %bir_slice, dense<[[1]]> : tensor<1x1xi64>
+
+  %r0_in = stablehlo.constant dense<2> : tensor<i64>
+  %r0mq, %r0mr = func.call @bcast_rank0_mul_multiple(%r0_in) : (tensor<i64>) -> (tensor<4x8xi64>, tensor<4x8xi64>)
+  check.expect_eq_const %r0mq, dense<2> : tensor<4x8xi64>
+  check.expect_eq %r0mr, %exp_hr : tensor<4x8xi64>
+
+  %r0cq, %r0cr = func.call @bcast_rank0_const_multiple() : () -> (tensor<4x8xi64>, tensor<4x8xi64>)
+  check.expect_eq_const %r0cq, dense<3> : tensor<4x8xi64>
+  check.expect_eq %r0cr, %exp_hr : tensor<4x8xi64>
+
+  %u8q, %u8r = func.call @bcast_dense_const_ui8() : () -> (tensor<2x4xui8>, tensor<2x4xui8>)
+  %exp_u8q_1d = stablehlo.constant dense<[2, 3]> : tensor<2xui8>
+  %exp_u8q = stablehlo.broadcast_in_dim %exp_u8q_1d, dims = [0] : (tensor<2xui8>) -> tensor<2x4xui8>
+  %exp_u8r = stablehlo.iota dim = 1 : tensor<2x4xui8>
+  check.expect_eq %u8q, %exp_u8q : tensor<2x4xui8>
+  check.expect_eq %u8r, %exp_u8r : tensor<2x4xui8>
+
+  %s8q, %s8r = func.call @bcast_dense_const_signed_negative_i8() : () -> (tensor<2x4xi8>, tensor<2x4xi8>)
+  %exp_s8q = stablehlo.iota dim = 0 : tensor<2x4xi8>
+  %exp_s8r = stablehlo.iota dim = 1 : tensor<2x4xi8>
+  check.expect_eq %s8q, %exp_s8q : tensor<2x4xi8>
+  check.expect_eq %s8r, %exp_s8r : tensor<2x4xi8>
   return
 }

@@ -1583,7 +1583,8 @@ template <> APFloat multiplyByIndex<APFloat>(APFloat value, int64_t index) {
 }
 
 template <> APInt multiplyByIndex<APInt>(APInt value, int64_t index) {
-  APInt indexInt(value.getBitWidth(), index, /*isSigned=*/true);
+  APInt indexInt(value.getBitWidth(), static_cast<uint64_t>(index),
+                 /*isSigned=*/false, /*implicitTrunc=*/true);
   return value * indexInt;
 }
 
@@ -1645,6 +1646,15 @@ detectIotaLikeTensorImpl(DenseElementsAttr denseAttr) {
   int64_t numElements = constType.getNumElements();
 
   for (int64_t dim = 0; dim < constType.getRank(); dim++) {
+    if (auto intTy = dyn_cast<IntegerType>(elemType)) {
+      unsigned width = intTy.getWidth();
+      if (shape[dim] > 1 &&
+          (intTy.isUnsigned()
+               ? !llvm::isUIntN(width, static_cast<uint64_t>(shape[dim] - 1))
+               : !llvm::isIntN(width, shape[dim] - 1))) {
+        continue;
+      }
+    }
     bool isIotaAlongDim = true;
     std::optional<T> detectedStart;
     std::optional<T> detectedScale;

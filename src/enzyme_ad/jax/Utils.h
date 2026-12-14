@@ -645,6 +645,36 @@ getBoundsFromIR(Value val, unsigned bitWidth) {
                         bounds->second.extOrTrunc(bitWidth));
 }
 
+/// Maximum element count scanned for non-splat dense constant analyses.
+inline constexpr int64_t kMaxNonSplatConstantElements = 4096;
+
+/// Returns the inclusive `[lo, hi]` range of integer `DenseElementsAttr`
+/// `attr` using `isUnsigned` signedness. Handles splats in O(1) and returns
+/// `std::nullopt` for empty constants or non-splat constants exceeding
+/// `kMaxNonSplatConstantElements`.
+inline std::optional<std::pair<llvm::APSInt, llvm::APSInt>>
+getDenseIntegerRange(DenseElementsAttr attr, bool isUnsigned) {
+  int64_t numElements = attr.getNumElements();
+  if (numElements <= 0)
+    return std::nullopt;
+  if (attr.isSplat()) {
+    llvm::APSInt element(attr.getSplatValue<APInt>(), isUnsigned);
+    return std::make_pair(element, element);
+  }
+  if (numElements > kMaxNonSplatConstantElements)
+    return std::nullopt;
+  auto values = attr.getValues<APInt>();
+  auto it = values.begin();
+  llvm::APSInt lo(*it, isUnsigned);
+  llvm::APSInt hi = lo;
+  for (++it; it != values.end(); ++it) {
+    llvm::APSInt element(*it, isUnsigned);
+    lo = std::min(lo, element);
+    hi = std::max(hi, element);
+  }
+  return std::make_pair(std::move(lo), std::move(hi));
+}
+
 /// Returns a conservative inclusive `[lo, hi]` range for integer tensor `v`
 /// at `v`'s native element bitwidth and signedness (`i1` is treated as unsigned
 /// `[0, 1]`).
@@ -681,24 +711,8 @@ getProvableIntegerRange(Value v, int depth = 0) {
     return fit(irBounds->first, irBounds->second);
   DenseElementsAttr denseConstant;
   if (matchPattern(v, m_Constant(&denseConstant))) {
-    if (denseConstant.isSplat()) {
-      llvm::APSInt element(denseConstant.getSplatValue<APInt>(), isUns);
-      return {element, element};
-    }
-    constexpr int64_t kMaxNonSplatConstantElements = 4096;
-    int64_t numElements = denseConstant.getNumElements();
-    if (numElements > 0 && numElements <= kMaxNonSplatConstantElements) {
-      auto values = denseConstant.getValues<APInt>();
-      auto it = values.begin();
-      llvm::APSInt lo(*it, isUns);
-      llvm::APSInt hi = lo;
-      for (++it; it != values.end(); ++it) {
-        llvm::APSInt element(*it, isUns);
-        lo = std::min(lo, element);
-        hi = std::max(hi, element);
-      }
-      return {lo, hi};
-    }
+    if (auto range = getDenseIntegerRange(denseConstant, isUns))
+      return *range;
     return typeRange();
   }
   Operation *def = v.getDefiningOp();
