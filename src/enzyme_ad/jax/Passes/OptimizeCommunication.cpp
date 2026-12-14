@@ -16,6 +16,7 @@
 #endif
 #include "shardy/dialect/sdy/ir/utils.h"
 
+#include "src/enzyme_ad/jax/BlockOpOrder.h"
 #include "src/enzyme_ad/jax/Dialect/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeHLOPatterns.h"
@@ -2201,9 +2202,32 @@ static SpmdHaloShardBounds getSpmdHaloShardBounds(int64_t fullSize,
 
 struct RotateSpmdOptimize : public OpRewritePattern<enzymexla::RotateOp> {
   int64_t bufferize;
+  BlockOpOrder *blockOrder;
   RotateSpmdOptimize(int64_t bufferize, MLIRContext *context,
+                     BlockOpOrder *blockOrder = nullptr,
                      PatternBenefit benefit = 1)
-      : OpRewritePattern(context, benefit), bufferize(bufferize) {}
+      : OpRewritePattern(context, benefit), bufferize(bufferize),
+        blockOrder(blockOrder) {}
+
+  // Redirects the uses of the call's operand that the call properly dominates
+  // to `neutral`, the result of the call that equals its operand.
+  void replaceDominatedOperandUses(PatternRewriter &rewriter,
+                                   stablehlo::CustomCallOp ccall,
+                                   Value neutral) const {
+    std::optional<DominanceInfo> domInfo;
+    rewriter.replaceUsesWithIf(
+        ccall.getOperands()[0], neutral, [&](OpOperand &use) {
+          Operation *user = use.getOwner();
+          if (isHaloExchangeOp(user))
+            return false;
+          if (blockOrder)
+            return blockOrder->properlyDominates(ccall, user, domInfo);
+          if (!domInfo)
+            domInfo.emplace();
+          return domInfo->properlyDominates(ccall, user);
+        });
+  }
+
   LogicalResult matchAndRewrite(enzymexla::RotateOp rotate,
                                 PatternRewriter &rewriter) const override {
     if (rotate->getParentOfType<sdy::ManualComputationOp>())
@@ -2276,16 +2300,8 @@ struct RotateSpmdOptimize : public OpRewritePattern<enzymexla::RotateOp> {
                                          rotate.getContext(), newShardings));
       rewriter.replaceOp(rotate, ValueRange(ccall->getResults()[0]));
 
-      Value neutral = ccall.getResult(rotateAmount);
-      DominanceInfo domInfo;
-      rewriter.replaceUsesWithIf(ccall.getOperands()[0], neutral,
-                                 [&](OpOperand &use) {
-                                   Operation *user = use.getOwner();
-                                   if (isHaloExchangeOp(user) ||
-                                       !domInfo.properlyDominates(ccall, user))
-                                     return false;
-                                   return true;
-                                 });
+      replaceDominatedOperandUses(rewriter, ccall,
+                                  ccall.getResult(rotateAmount));
       return success();
     }
 
@@ -2319,17 +2335,7 @@ struct RotateSpmdOptimize : public OpRewritePattern<enzymexla::RotateOp> {
                                          rotate.getContext(), newShardings));
       rewriter.replaceOp(rotate, ValueRange(ccall->getResults()[right_amount]));
 
-      Value neutral = ccall.getResult(0);
-      DominanceInfo domInfo;
-      rewriter.replaceUsesWithIf(ccall.getOperands()[0], neutral,
-                                 [&](OpOperand &use) {
-                                   Operation *user = use.getOwner();
-                                   if (isHaloExchangeOp(user) ||
-                                       !domInfo.properlyDominates(ccall, user))
-                                     return false;
-                                   return true;
-                                 });
-
+      replaceDominatedOperandUses(rewriter, ccall, ccall.getResult(0));
       return success();
     }
 
@@ -5482,9 +5488,11 @@ static bool isSliceAtDUSWindow(stablehlo::DynamicUpdateSliceOp dus,
 struct DUSSinkSlicesComm
     : public OpRewritePattern<stablehlo::DynamicUpdateSliceOp> {
   int maxExtraPercent;
+  BlockOpOrder *blockOrder;
   DUSSinkSlicesComm(MLIRContext *context, int maxExtraPercent,
-                    PatternBenefit benefit = 1)
-      : OpRewritePattern(context, benefit), maxExtraPercent(maxExtraPercent) {}
+                    BlockOpOrder *blockOrder, PatternBenefit benefit = 1)
+      : OpRewritePattern(context, benefit), maxExtraPercent(maxExtraPercent),
+        blockOrder(blockOrder) {}
 
   // Builds values whose dimension `dim` is `lo + size + hi` long and whose
   // entry i along it equals entry i - lo of the original wherever both
@@ -5498,6 +5506,7 @@ struct DUSSinkSlicesComm
     PatternRewriter &rewriter;
     // The DUS being rewritten.
     Operation *anchor;
+    BlockOpOrder *blockOrder;
     SmallVector<Operation *> created;
     DenseSet<Operation *> createdSet;
     llvm::MapVector<std::tuple<Value, int64_t, int64_t, int64_t>, Value> cache;
@@ -5532,8 +5541,14 @@ struct DUSSinkSlicesComm
       return false;
     }
 
-    Widener(PatternRewriter &rewriter, Operation *anchor)
-        : rewriter(rewriter), anchor(anchor) {}
+    Widener(PatternRewriter &rewriter, Operation *anchor,
+            BlockOpOrder *blockOrder)
+        : rewriter(rewriter), anchor(anchor), blockOrder(blockOrder) {}
+
+    bool isBeforeInBlock(Operation *a, Operation *b) const {
+      return blockOrder ? blockOrder->isBeforeInBlock(a, b)
+                        : a->isBeforeInBlock(b);
+    }
 
     void rollback() {
       for (Operation *op : llvm::reverse(created))
@@ -5574,7 +5589,7 @@ struct DUSSinkSlicesComm
           if (!OperationEquivalence::isEquivalentTo(
                   user, cand, OperationEquivalence::IgnoreLocations))
             continue;
-          if (user->isBeforeInBlock(cand))
+          if (isBeforeInBlock(user, cand))
             return user;
           if (!createdSet.contains(user))
             below.push_back(user);
@@ -5593,7 +5608,7 @@ struct DUSSinkSlicesComm
       DenseSet<Operation *> gone;
       for (auto [below, cand] : duplicates) {
         if (gone.contains(below) || !createdSet.contains(cand) ||
-            !cand->isBeforeInBlock(below))
+            !isBeforeInBlock(cand, below))
           continue;
         rewriter.replaceOp(below, cand->getResults());
         gone.insert(below);
@@ -6214,9 +6229,10 @@ struct DUSSinkSlicesComm
   // window; null when the update cannot be widened.
   static Value sinkUpdate(Operation *anchor, Value update, RankedTensorType ty,
                           ArrayRef<int64_t> starts, ArrayRef<int64_t> dims,
-                          PatternRewriter &rewriter) {
+                          PatternRewriter &rewriter,
+                          BlockOpOrder *blockOrder = nullptr) {
     auto updTy = cast<RankedTensorType>(update.getType());
-    Widener widener(rewriter, anchor);
+    Widener widener(rewriter, anchor, blockOrder);
     Value wide = update;
     for (int64_t d : dims) {
       widener.winExtent = ty.getDimSize(d);
@@ -6261,7 +6277,8 @@ struct DUSSinkSlicesComm
         isSliceAtDUSWindow(dus, starts, dims) ||
         isConstantValue(dus.getUpdate()))
       return failure();
-    Value update = sinkUpdate(dus, dus.getUpdate(), ty, starts, dims, rewriter);
+    Value update = sinkUpdate(dus, dus.getUpdate(), ty, starts, dims, rewriter,
+                              blockOrder);
     if (!update)
       return failure();
     rewriter.modifyOpInPlace(dus,
@@ -6279,10 +6296,12 @@ struct DUSSinkSlicesComm
 struct PadSinkSlicesComm : public OpRewritePattern<stablehlo::PadOp> {
   using Widener = DUSSinkSlicesComm::Widener;
   int maxExtraPercent;
+  BlockOpOrder *blockOrder;
   PadSinkSlicesComm(MLIRContext *context, int maxExtraPercent,
+                    BlockOpOrder *blockOrder = nullptr,
                     PatternBenefit benefit = 1)
       : OpRewritePattern<stablehlo::PadOp>(context, benefit),
-        maxExtraPercent(maxExtraPercent) {}
+        maxExtraPercent(maxExtraPercent), blockOrder(blockOrder) {}
 
   LogicalResult matchAndRewrite(stablehlo::PadOp pad,
                                 PatternRewriter &rewriter) const override {
@@ -6322,8 +6341,8 @@ struct PadSinkSlicesComm : public OpRewritePattern<stablehlo::PadOp> {
     if (!DUSSinkSlicesComm::narrowShardedDims(pad, ty, updTy, sharding,
                                               maxExtraPercent, dims))
       return failure();
-    Value update = DUSSinkSlicesComm::sinkUpdate(pad, pad.getOperand(), ty,
-                                                 starts, dims, rewriter);
+    Value update = DUSSinkSlicesComm::sinkUpdate(
+        pad, pad.getOperand(), ty, starts, dims, rewriter, blockOrder);
     if (!update)
       return failure();
     // The wide value, at the pad's extent along the sharded dimensions and
@@ -6392,6 +6411,7 @@ struct OptimizeCommunicationPass
 
   void runOnOperation() override {
     auto context = getOperation()->getContext();
+    BlockOpOrder blockOrder;
     RewritePatternSet patterns(context);
 
     int channel_id = 1;
@@ -6430,7 +6450,7 @@ struct OptimizeCommunicationPass
                                        PatternBenefit(rotate_comm));
 
     if (rotate_spmd > 0)
-      patterns.add<RotateSpmdOptimize>(multi_buffer, context,
+      patterns.add<RotateSpmdOptimize>(multi_buffer, context, &blockOrder,
                                        PatternBenefit(rotate_spmd));
 
     if (multirotate_spmd > 0)
@@ -6506,14 +6526,14 @@ struct OptimizeCommunicationPass
       patterns.add<DUSToPadComm>(context, PatternBenefit(dus_to_pad_comm));
 
     if (dus_sink_slices_comm > 0)
-      patterns.add<DUSSinkSlicesComm>(context,
-                                      dus_sink_slices_max_extra_percent,
-                                      PatternBenefit(dus_sink_slices_comm));
+      patterns.add<DUSSinkSlicesComm>(
+          context, dus_sink_slices_max_extra_percent, &blockOrder,
+          PatternBenefit(dus_sink_slices_comm));
 
     if (dus_sink_slices_comm > 0)
-      patterns.add<PadSinkSlicesComm>(context,
-                                      dus_sink_slices_max_extra_percent,
-                                      PatternBenefit(dus_sink_slices_comm));
+      patterns.add<PadSinkSlicesComm>(
+          context, dus_sink_slices_max_extra_percent, &blockOrder,
+          PatternBenefit(dus_sink_slices_comm));
 
     if (reorder_associative > 0) {
       patterns.add<ReorderAssociativeOp<stablehlo::AddOp>,
@@ -6528,6 +6548,7 @@ struct OptimizeCommunicationPass
 
     GreedyRewriteConfig config;
     config.enableFolding();
+    config.setListener(&blockOrder);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns),
                                      config))) {
       signalPassFailure();
