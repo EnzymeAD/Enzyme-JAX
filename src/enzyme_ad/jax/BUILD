@@ -1907,6 +1907,7 @@ cc_library(
                "@llvm-project//mlir:LLVMCommonConversion",
                "@llvm-project//mlir:Transforms",
                "@llvm-project//mlir:PDLDialect",
+               "@llvm-project//mlir:QuantOps",
            ] + if_triton +
            if_z3 + [
         # Shardy stuff

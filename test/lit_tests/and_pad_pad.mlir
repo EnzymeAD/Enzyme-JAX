@@ -24,3 +24,17 @@
 // CHECK-NEXT:    %0 = stablehlo.pad %c, %c_0, low = [3], high = [2], interior = [0] : (tensor<1515xi1>, tensor<i1>) -> tensor<1520xi1>
 // CHECK-NEXT:    return %0 : tensor<1520xi1>
 // CHECK-NEXT:  }
+
+// -----
+
+// CHECK-LABEL: func.func @rhs_interior_padding()
+func.func @rhs_interior_padding() -> tensor<3xi1> {
+  %ones = stablehlo.constant dense<true> : tensor<2xi1>
+  %false = stablehlo.constant dense<false> : tensor<i1>
+  %lhs = stablehlo.pad %ones, %false, low = [0], high = [1], interior = [0] : (tensor<2xi1>, tensor<i1>) -> tensor<3xi1>
+  %rhs = stablehlo.pad %ones, %false, low = [0], high = [0], interior = [1] : (tensor<2xi1>, tensor<i1>) -> tensor<3xi1>
+  // CHECK: %[[RESULT:.*]] = stablehlo.and
+  %result = stablehlo.and %lhs, %rhs : tensor<3xi1>
+  // CHECK: return %[[RESULT]] : tensor<3xi1>
+  return %result : tensor<3xi1>
+}

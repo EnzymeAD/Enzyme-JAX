@@ -13,6 +13,8 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/Error.h"
 #include <llvm/Support/LogicalResult.h>
 #include <mlir/IR/Value.h>
@@ -84,6 +86,36 @@ homogeneousLeaves(Type type, const DataLayout &dataLayout,
 void commonLowerUpdateWithoutCorners(enzymexla::UpdateWithoutCornersOp extend,
                                      PatternRewriter &rewriter);
 
+inline constexpr StringLiteral kSpmdInternalOpPrefix = "_SPMDInternalOp_";
+inline constexpr StringLiteral kSpmdInternalOpMultiRotate =
+    "_SPMDInternalOp_MultiRotate";
+inline constexpr StringLiteral kSpmdInternalOpRotateRight =
+    "_SPMDInternalOp_RotateRight";
+inline constexpr StringLiteral kSpmdInternalOpMultiPad =
+    "_SPMDInternalOp_MultiPad";
+inline constexpr StringLiteral kSpmdInternalOpMultiSlice =
+    "_SPMDInternalOp_MultiSlice";
+inline constexpr StringLiteral kSpmdInternalOpWrap = "_SPMDInternalOp_Wrap";
+
+enum class SpmdInternalOpKind {
+  None,
+  MultiRotate,
+  RotateRight,
+  MultiPad,
+  MultiSlice,
+  Wrap,
+};
+
+inline SpmdInternalOpKind classifySpmdInternalOp(stablehlo::CustomCallOp call) {
+  return llvm::StringSwitch<SpmdInternalOpKind>(call.getCallTargetName())
+      .Case(kSpmdInternalOpMultiRotate, SpmdInternalOpKind::MultiRotate)
+      .Case(kSpmdInternalOpRotateRight, SpmdInternalOpKind::RotateRight)
+      .Case(kSpmdInternalOpMultiPad, SpmdInternalOpKind::MultiPad)
+      .Case(kSpmdInternalOpMultiSlice, SpmdInternalOpKind::MultiSlice)
+      .Case(kSpmdInternalOpWrap, SpmdInternalOpKind::Wrap)
+      .Default(SpmdInternalOpKind::None);
+}
+
 /// Returns true if `op` performs an explicit halo exchange or SPMD collective
 /// window operation whose operand should not be redirected through another
 /// MultiRotate's neutral result.
@@ -93,7 +125,7 @@ inline bool isHaloExchangeOp(Operation *op) {
           enzymexla::ExtendOp>(op))
     return true;
   if (auto call = dyn_cast<stablehlo::CustomCallOp>(op))
-    return call.getCallTargetName().starts_with("_SPMDInternalOp_");
+    return call.getCallTargetName().starts_with(kSpmdInternalOpPrefix);
   return false;
 }
 
