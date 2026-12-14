@@ -6754,10 +6754,18 @@ struct PadSimplify final
     matchPattern(op.getOperand(), m_Constant(&operandAttr));
     matchPattern(op.getPaddingValue(), m_Constant(&pvAttr));
 
-    if (operandAttr && matchPattern(operandAttr, m_AnyZeroFloat())) {
-      if (pvAttr && matchPattern(pvAttr, m_AnyZeroFloat())) {
+    if (operandAttr && pvAttr) {
+      if (matchPattern(operandAttr, m_PosZeroFloat()) &&
+          matchPattern(pvAttr, m_PosZeroFloat())) {
         rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
             op, op.getType(), cast<ElementsAttr>(makeAttr(op.getType(), 0)));
+        return success();
+      }
+
+      if (matchPattern(operandAttr, m_NegZeroFloat()) &&
+          matchPattern(pvAttr, m_NegZeroFloat())) {
+        rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
+            op, op.getType(), cast<ElementsAttr>(makeAttr(op.getType(), -0.0)));
         return success();
       }
     }
