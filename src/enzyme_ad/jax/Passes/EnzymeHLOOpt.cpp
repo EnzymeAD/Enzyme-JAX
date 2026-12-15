@@ -11451,23 +11451,16 @@ struct ClampIotaConstSimplify
         replaceWithBound(maxCst, maxAttr);
         return success();
       }
-      // `getProvableIntegerRange` represents ranges as signed 128-bit APInts
-      // and requires element widths <= 64.
-      if (intTy.getWidth() > 64)
-        return failure();
-      auto [opLoRaw, opHiRaw] = enzyme::getProvableIntegerRange(operand);
-      llvm::APSInt opLo(opLoRaw, /*isUnsigned=*/false);
-      llvm::APSInt opHi(opHiRaw, /*isUnsigned=*/false);
-      if (llvm::APSInt::compareValues(opLo, maxV) >= 0) {
+      auto [opLo, opHi] = enzyme::getProvableIntegerRange(operand);
+      if (opLo >= maxV) {
         replaceWithBound(maxCst, maxAttr);
         return success();
       }
-      if (llvm::APSInt::compareValues(opHi, minV) <= 0) {
+      if (opHi <= minV) {
         replaceWithBound(minCst, minAttr);
         return success();
       }
-      if (llvm::APSInt::compareValues(minV, opLo) <= 0 &&
-          llvm::APSInt::compareValues(maxV, opHi) >= 0) {
+      if (minV <= opLo && maxV >= opHi) {
         rewriter.replaceOp(op, operand);
         return success();
       }
