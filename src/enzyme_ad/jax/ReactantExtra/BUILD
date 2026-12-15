@@ -278,6 +278,7 @@ cc_library(
     }),
     linkstatic = True,
     deps = [
+        "//src/enzyme_ad/jax:NoCfiCall",
         "//src/enzyme_ad/jax:RegistryUtils",
         "@enzyme//:EnzymeMLIR",
         "@enzyme//:CInterface",

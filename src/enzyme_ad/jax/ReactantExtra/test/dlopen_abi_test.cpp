@@ -13,9 +13,9 @@
 #include <string>
 #include <vector>
 
-namespace {
-
 // Opaque C++ runtime handle passed across dynamically resolved C ABI calls.
+// Kept at global scope so function pointer types match the exported C ABI in
+// libReactantExtra.so under indirect-call CFI.
 struct LinkableRuntime;
 
 // Minimal opaque C-API handles matching the MLIR C-API layout so the test can
@@ -33,8 +33,6 @@ struct MlirStringRef {
   const char *data;
   size_t length;
 };
-
-} // namespace
 
 // Locates libReactantExtra.so in the test runfiles tree across Google3 and OSS
 // Bazel layouts. Returns an empty string if the shared library is not found.

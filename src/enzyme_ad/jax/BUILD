@@ -90,17 +90,28 @@ if_z3 = select({
 })
 
 cc_library(
+    name = "NoCfiCall",
+    hdrs = ["NoCfiCall.h"],
+)
+
+cc_library(
     name = "gpu",
     srcs = ["gpu.cc"],
     copts = ["-Wno-vla-cxx-extension"],
-    deps = ["@xla//xla/ffi/api:ffi"],
+    deps = [
+        ":NoCfiCall",
+        "@xla//xla/ffi/api:ffi",
+    ],
 )
 
 cc_library(
     name = "cpu",
     srcs = ["cpu.cc"],
     copts = ["-Wno-vla-cxx-extension"],
-    deps = ["@xla//xla/ffi/api:ffi"],
+    deps = [
+        ":NoCfiCall",
+        "@xla//xla/ffi/api:ffi",
+    ],
 )
 
 cc_library(
@@ -131,6 +142,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":EnzymeXLADialect",
+        ":NoCfiCall",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings:str_format",
@@ -2112,6 +2124,7 @@ pybind_extension(
     visibility = ["//visibility:public"],
     deps = [
         ":CInterface",
+        ":NoCfiCall",
         ":RegistryUtils",
         ":TransformOps",
         ":XLADerivatives",
