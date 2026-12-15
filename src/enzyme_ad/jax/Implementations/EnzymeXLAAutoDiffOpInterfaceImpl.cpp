@@ -1055,6 +1055,28 @@ struct DimensionedOpBatchInterface
   }
 };
 
+struct LUFactorizationOpBatchInterface
+    : public BatchOpInterface::ExternalModel<LUFactorizationOpBatchInterface,
+                                             LUFactorizationOp> {
+  mlir::LogicalResult createBatch(Operation *src, OpBuilder &builder,
+                                  IRMapping &mapper,
+                                  ArrayRef<int64_t> batchSizes) const {
+    auto op = cast<LUFactorizationOp>(src);
+    SmallVector<Type> resTypes;
+    resTypes.reserve(op->getNumResults());
+    for (auto res : op->getResults()) {
+      resTypes.push_back(applyBatchSizes(res.getType(), batchSizes));
+    }
+    auto newOp = LUFactorizationOp::create(builder, op.getLoc(), resTypes,
+                                           mapper.lookup(op.getInput()));
+    for (auto &&[oldRes, newRes] :
+         llvm::zip(op->getResults(), newOp->getResults())) {
+      mapper.map(oldRes, newRes);
+    }
+    return success();
+  }
+};
+
 struct RotateOpBatchInterface
     : public BatchOpInterface::ExternalModel<RotateOpBatchInterface, RotateOp> {
   mlir::LogicalResult createBatch(Operation *src, OpBuilder &builder,
@@ -3257,6 +3279,8 @@ void mlir::enzyme::registerEnzymeXLADialectAutoDiffInterface(
     RotateOp::attachInterface<RotateOpBatchInterface>(*context);
     UpdateWithoutCornersOp::attachInterface<
         UpdateWithoutCornersOpBatchInterface>(*context);
+    LUFactorizationOp::attachInterface<LUFactorizationOpBatchInterface>(
+        *context);
 
     JITRegionOp::attachInterface<JITRegionOpADDataFlow>(*context);
     JITRegionOp::attachInterface<JITRegionOpInterfaceReverse>(*context);
