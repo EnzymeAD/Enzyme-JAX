@@ -73,6 +73,31 @@ func.func @ui8_high_bounds() -> tensor<4xui8> {
 // CHECK-NEXT:    %[[C200:.+]] = stablehlo.constant dense<200> : tensor<4xui8>
 // CHECK-NEXT:    return %[[C200]]
 
+// Unsigned operand whose range upper bound has the top bit set (255u8) must
+// stay unsigned (not be reinterpreted as -1i8 <= 200u8).
+func.func @ui8_unbounded_kept(%x: tensor<4xui8>) -> tensor<4xui8> {
+  %min = stablehlo.constant dense<200> : tensor<4xui8>
+  %max = stablehlo.constant dense<250> : tensor<4xui8>
+  %r = stablehlo.clamp %min, %x, %max : tensor<4xui8>
+  return %r : tensor<4xui8>
+}
+// CHECK-LABEL: func.func @ui8_unbounded_kept
+// CHECK:         stablehlo.clamp
+
+// Unsigned operand in [251, 254] (top bit set) clamped to [100, 200] -> 200.
+func.func @ui8_high_operand_above_max() -> tensor<4xui8> {
+  %min = stablehlo.constant dense<100> : tensor<4xui8>
+  %max = stablehlo.constant dense<200> : tensor<4xui8>
+  %c251 = stablehlo.constant dense<251> : tensor<4xui8>
+  %io = stablehlo.iota dim = 0 : tensor<4xui8>
+  %x = stablehlo.add %io, %c251 : tensor<4xui8>
+  %r = stablehlo.clamp %min, %x, %max : tensor<4xui8>
+  return %r : tensor<4xui8>
+}
+// CHECK-LABEL: func.func @ui8_high_operand_above_max()
+// CHECK-NEXT:    %[[C200:.+]] = stablehlo.constant dense<200> : tensor<4xui8>
+// CHECK-NEXT:    return %[[C200]]
+
 // 5. Large i64 values > 2^53 must not lose precision via double conversion:
 // 2^53 + [0..3] clamped to [2^53 + 1, 2^53 + 7] clamps element 0, so clamp stays.
 func.func @i64_large_precision_kept() -> tensor<4xi64> {
@@ -154,6 +179,13 @@ func.func @main() {
 
   %r6 = func.call @ui8_high_bounds() : () -> tensor<4xui8>
   check.expect_eq_const %r6, dense<200> : tensor<4xui8>
+
+  %u_in = stablehlo.constant dense<[0, 150, 220, 255]> : tensor<4xui8>
+  %r6b = func.call @ui8_unbounded_kept(%u_in) : (tensor<4xui8>) -> tensor<4xui8>
+  check.expect_eq_const %r6b, dense<[200, 200, 220, 250]> : tensor<4xui8>
+
+  %r6c = func.call @ui8_high_operand_above_max() : () -> tensor<4xui8>
+  check.expect_eq_const %r6c, dense<200> : tensor<4xui8>
 
   %r7 = func.call @i64_large_precision_kept() : () -> tensor<4xi64>
   check.expect_eq_const %r7, dense<[9007199254740993, 9007199254740993, 9007199254740994, 9007199254740995]> : tensor<4xi64>
