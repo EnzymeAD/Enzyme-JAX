@@ -23061,21 +23061,53 @@ static LogicalResult extractClampedGridExprFromAttr(DenseElementsAttr attr,
   return success();
 }
 
-/// Results of `extractClampedGridExpr` by (value, index vector dim, component),
-/// so that an index expression with several users is traced once rather than
-/// once per path leading to it.
+/// Cache of `extractClampedGridExpr` results keyed by `(value, indexVectorDim,
+/// comp)`, where `indexVectorDim` is the dimension of `value` holding gather
+/// index vectors (or `>= rank` for an implicit trailing unit dimension) and
+/// `comp` is the index along `indexVectorDim` corresponding to an entry of
+/// `start_index_map` (0 when `indexVectorDim` is implicit or has size 1).
+/// Ensures shared index operands are traced once per key rather than once per
+/// path leading to them.
 using ClampedGridMemo =
     llvm::DenseMap<std::tuple<Value, int64_t, int64_t>, ClampedGridExpr>;
 
+/// Unmemoized implementation of `extractClampedGridExpr`; defined below.
+static LogicalResult
+extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
+                           ClampedGridExpr &out, ClampedGridMemo &memo,
+                           unsigned depth);
+
+/// Traces entry `comp` along `indexVectorDim` of StableHLO integer tensor
+/// `value` into a single-dimension `ClampedGridExpr` `out`. Here
+/// `indexVectorDim` is the gather index-vector dimension (or `>= rank` for an
+/// implicit trailing unit dimension) and `comp` is the index along that
+/// dimension corresponding to an entry of `start_index_map` (0 when
+/// `indexVectorDim` is implicit or has size 1). Successful results are cached
+/// in `memo` and reused across shared operands; `depth` bounds recursion
+/// depth. Returns failure if `value` is dynamic, exceeds the recursion depth,
+/// wraps its integer type, or cannot be expressed as a clamped-affine
+/// progression along at most one dimension.
 static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
                                             int64_t comp, ClampedGridExpr &out,
                                             ClampedGridMemo &memo,
-                                            unsigned depth = 0);
+                                            unsigned depth = 0) {
+  auto key = std::make_tuple(value, indexVectorDim, comp);
+  if (auto it = memo.find(key); it != memo.end()) {
+    out = it->second;
+    return success();
+  }
+  if (failed(extractClampedGridExprImpl(value, indexVectorDim, comp, out, memo,
+                                        depth)))
+    return failure();
+  memo[key] = out;
+  return success();
+}
 
-/// Traces component `comp` along `indexVectorDim` of StableHLO integer tensor
-/// `value` into a single-dimension `ClampedGridExpr` `out`. Returns failure if
-/// `value` is dynamic, exceeds the recursion depth, wraps its integer type, or
-/// cannot be expressed as a clamped-affine progression along at most one dim.
+/// Unmemoized implementation of `extractClampedGridExpr`. Traces entry `comp`
+/// along `indexVectorDim` of `value` into `out`, forwarding `memo` and
+/// `depth + 1` to recursive `extractClampedGridExpr` calls and returning
+/// failure when `depth` exceeds the recursion limit or the expression cannot
+/// be represented as a single-dimension clamped-affine progression.
 static LogicalResult
 extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
                            ClampedGridExpr &out, ClampedGridMemo &memo,
@@ -23634,7 +23666,7 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
   }
 
   if (auto clampOp = value.getDefiningOp<stablehlo::ClampOp>()) {
-    // A scalar bound applies to every component of the index vector.
+    // A scalar bound applies to every entry along the index vector dim.
     auto boundComp = [&](Value bound) {
       return cast<RankedTensorType>(bound.getType()).getRank() == 0 ? 0 : comp;
     };
@@ -23772,22 +23804,6 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
   }
 
   return failure();
-}
-
-static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
-                                            int64_t comp, ClampedGridExpr &out,
-                                            ClampedGridMemo &memo,
-                                            unsigned depth) {
-  auto key = std::make_tuple(value, indexVectorDim, comp);
-  if (auto it = memo.find(key); it != memo.end()) {
-    out = it->second;
-    return success();
-  }
-  if (failed(extractClampedGridExprImpl(value, indexVectorDim, comp, out, memo,
-                                        depth)))
-    return failure();
-  memo[key] = out;
-  return success();
 }
 
 /// Converts gather ops to slice ops in case we have a single set of constant
