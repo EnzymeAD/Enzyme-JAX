@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "src/enzyme_ad/jax/NoCfiCall.h"
 #include "src/enzyme_ad/jax/Passes/Passes.h"
 #include "src/enzyme_ad/jax/TransformOps/TransformOps.h"
 
@@ -238,7 +239,7 @@ public:
       void *data = outs[i];
     }
     auto fn = (void (*)(void **outs, void **ins))addr;
-    fn(outs, ins);
+    enzymexla::noCfiCall(fn, outs, ins);
   }
 
 private:
