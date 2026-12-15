@@ -36161,14 +36161,8 @@ struct TransposeIf final
   }
 };
 
-// Lifts the operations that both branches of an `if` compute identically above
-// it. Two operations are common when they are equivalent up to locations and
-// their operands are the same values, or results of common operations that are
-// lifted first. The false branch is hashed once (operands by identity, results
-// ignored), and each operation of the true branch is looked up with its
-// operands mapped to the false branch, so a chain of common operations is
-// lifted in one application and the work is linear in the size of the
-// branches, instead of comparing every pair of operations on each application.
+// Lifts above an `if` the operations that both of its branches compute
+// identically: equivalent up to locations, on the same operands.
 struct IfOpLiftCommonOps final
     : public CheckedOpRewritePattern<stablehlo::IfOp, IfOpLiftCommonOps> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
@@ -36177,96 +36171,51 @@ struct IfOpLiftCommonOps final
                                     PatternRewriter &rewriter) const {
     Block &trueBlock = op.getTrueBranch().front();
     Block &falseBlock = op.getFalseBranch().front();
-
-    // Values of the true branch paired with values of the false branch: the
-    // results of the common operations found so far.
-    DenseMap<Value, Value> trueToFalse;
-    auto mapToFalse = [&](Value v) { return trueToFalse.lookup_or(v, v); };
+    auto trueOps = trueBlock.without_terminator();
+    auto falseOps = falseBlock.without_terminator();
+    if (trueOps.empty() || falseOps.empty())
+      return rewriter.notifyMatchFailure(op, "no common ops found");
 
     constexpr auto flags = OperationEquivalence::IgnoreLocations;
-    DenseMap<llvm::hash_code, SmallVector<Operation *, 1>> falseOpsByHash;
-    for (Operation &falseOp : falseBlock.without_terminator()) {
-      llvm::hash_code hash = OperationEquivalence::computeHash(
-          &falseOp, OperationEquivalence::directHashValue,
+    auto hash = [](Operation *o) {
+      return OperationEquivalence::computeHash(
+          o, OperationEquivalence::directHashValue,
           OperationEquivalence::ignoreHashValue, flags);
-      falseOpsByHash[hash].push_back(&falseOp);
-    }
+    };
 
-    SmallVector<std::pair<Operation *, Operation *>> opsToLift;
-    llvm::SmallPtrSet<Operation *, 8> falseOpsMatched;
+    // Index in reverse so the earliest matching candidate sits at the back
+    // for O(1) removal when duplicate operations are matched in order.
+    DenseMap<llvm::hash_code, SmallVector<Operation *, 1>> falseOpsByHash;
+    for (Operation &falseOp : llvm::reverse(falseOps))
+      falseOpsByHash[hash(&falseOp)].push_back(&falseOp);
 
-    for (Operation &trueOp : trueBlock.without_terminator()) {
-      // An operand defined in the true branch by an operation that is not
-      // common has no counterpart in the false branch.
-      if (llvm::any_of(trueOp.getOperands(), [&](Value v) {
-            return v.getParentRegion() == &op.getTrueBranch() &&
-                   !trueToFalse.contains(v);
+    // Replace each matched pair immediately so dependent operations see the
+    // lifted operands directly and a chain lifts in one walk.
+    bool changed = false;
+    for (Operation &trueOp : llvm::make_early_inc_range(trueOps)) {
+      if (llvm::any_of(trueOp.getOperands(), [&](Value operand) {
+            return operand.getParentBlock() == &trueBlock;
           }))
         continue;
 
-      llvm::hash_code hash = OperationEquivalence::computeHash(
-          &trueOp, [&](Value v) { return mlir::hash_value(mapToFalse(v)); },
-          OperationEquivalence::ignoreHashValue, flags);
-      auto candidates = falseOpsByHash.find(hash);
-      if (candidates == falseOpsByHash.end())
+      auto it = falseOpsByHash.find(hash(&trueOp));
+      if (it == falseOpsByHash.end())
         continue;
-
-      for (Operation *falseOp : candidates->second) {
-        if (falseOpsMatched.contains(falseOp))
+      auto &candidates = it->second;
+      for (size_t i = candidates.size(); i-- > 0;) {
+        Operation *falseOp = candidates[i];
+        if (!OperationEquivalence::isEquivalentTo(&trueOp, falseOp, flags))
           continue;
-
-        // Values paired while comparing this candidate: the results of the two
-        // operations and, for operations with regions, their block arguments
-        // and nested results.
-        DenseMap<Value, Value> local;
-        auto canonical = [&](Value v) {
-          return local.lookup_or(v, mapToFalse(v));
-        };
-        auto checkEquivalent = [&](Value lhs, Value rhs) -> LogicalResult {
-          return success(canonical(lhs) == rhs);
-        };
-        auto markEquivalent = [&](Value lhs, Value rhs) {
-          local.insert({lhs, rhs});
-        };
-        auto checkCommutativeEquivalent = [&](ValueRange lhs,
-                                              ValueRange rhs) -> LogicalResult {
-          if (lhs.size() != rhs.size())
-            return failure();
-          auto sorted = [&](ValueRange values, auto map) {
-            SmallVector<void *> keys = llvm::map_to_vector(
-                values, [&](Value v) { return map(v).getAsOpaquePointer(); });
-            llvm::sort(keys);
-            return keys;
-          };
-          return success(sorted(lhs, canonical) ==
-                         sorted(rhs, [](Value v) { return v; }));
-        };
-
-        if (!OperationEquivalence::isEquivalentTo(
-                &trueOp, falseOp, checkEquivalent, markEquivalent, flags,
-                checkCommutativeEquivalent))
-          continue;
-
-        opsToLift.emplace_back(&trueOp, falseOp);
-        falseOpsMatched.insert(falseOp);
-        for (auto [trueRes, falseRes] :
-             llvm::zip(trueOp.getResults(), falseOp->getResults()))
-          trueToFalse[trueRes] = falseRes;
+        candidates.erase(candidates.begin() + i);
+        rewriter.moveOpBefore(falseOp, op);
+        rewriter.replaceOp(&trueOp, falseOp);
+        changed = true;
         break;
       }
     }
 
-    if (opsToLift.empty())
+    if (!changed)
       return rewriter.notifyMatchFailure(op, "no common ops found");
-
-    // In program order of the true branch, so that every lifted operation
-    // follows the lifted operations it uses.
-    for (auto [trueOp, falseOp] : opsToLift) {
-      Operation *trueOpCopy = trueOp;
-      rewriter.moveOpBefore(trueOpCopy, op);
-      rewriter.replaceOp(falseOp, trueOp);
-    }
-
     return success();
   }
 };
