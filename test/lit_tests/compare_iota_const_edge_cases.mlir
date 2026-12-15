@@ -86,6 +86,20 @@ func.func @ui8_in_range() -> tensor<200xi1> {
 // CHECK-NEXT:    %[[CONC:.+]] = stablehlo.concatenate %[[TRUE]], %[[FALSE]], dim = 0 : (tensor<150xi1>, tensor<50xi1>) -> tensor<200xi1>
 // CHECK-NEXT:    return %[[CONC]]
 
+// 7. Full ui8 extent (256 elements: 0..255) compared against 255:
+// maxOffset == 255 fits in ui8 even though extent == 256 does not.
+func.func @ui8_full_range_eq_max() -> tensor<256xi1> {
+  %io = stablehlo.iota dim = 0 : tensor<256xui8>
+  %c255 = stablehlo.constant dense<255> : tensor<256xui8>
+  %cmp = stablehlo.compare EQ, %io, %c255, UNSIGNED : (tensor<256xui8>, tensor<256xui8>) -> tensor<256xi1>
+  return %cmp : tensor<256xi1>
+}
+// CHECK-LABEL: func.func @ui8_full_range_eq_max()
+// CHECK-NEXT:    %[[TRUE:.+]] = stablehlo.constant dense<true> : tensor<1xi1>
+// CHECK-NEXT:    %[[FALSE:.+]] = stablehlo.constant dense<false> : tensor<i1>
+// CHECK-NEXT:    %[[PAD:.+]] = stablehlo.pad %[[TRUE]], %[[FALSE]], low = [255], high = [0], interior = [0] : (tensor<1xi1>, tensor<i1>) -> tensor<256xi1>
+// CHECK-NEXT:    return %[[PAD]]
+
 func.func @main() {
   %r1 = func.call @convert_iota_lhs_lt() : () -> tensor<4xi1>
   check.expect_eq_const %r1, dense<true> : tensor<4xi1>
@@ -109,5 +123,9 @@ func.func @main() {
   %r7 = func.call @ui8_in_range() : () -> tensor<200xi1>
   %r7_mid = stablehlo.slice %r7 [149:151] : (tensor<200xi1>) -> tensor<2xi1>
   check.expect_eq_const %r7_mid, dense<[true, false]> : tensor<2xi1>
+
+  %r8 = func.call @ui8_full_range_eq_max() : () -> tensor<256xi1>
+  %r8_tail = stablehlo.slice %r8 [254:256] : (tensor<256xi1>) -> tensor<2xi1>
+  check.expect_eq_const %r8_tail, dense<[false, true]> : tensor<2xi1>
   return
 }
