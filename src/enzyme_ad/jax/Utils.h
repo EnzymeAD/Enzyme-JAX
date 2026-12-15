@@ -671,10 +671,25 @@ getProvableIntegerRange(Value v, int depth = 0) {
   };
   if (auto irBounds = getBoundsFromIR(v))
     return fit(irBounds->first, irBounds->second);
-  SplatElementsAttr splat;
-  if (matchPattern(v, m_Constant(&splat))) {
-    llvm::APSInt e(splat.getSplatValue<APInt>(), isUns);
-    return {e, e};
+  DenseElementsAttr denseCst;
+  if (matchPattern(v, m_Constant(&denseCst))) {
+    if (denseCst.isSplat()) {
+      llvm::APSInt e(denseCst.getSplatValue<APInt>(), isUns);
+      return {e, e};
+    }
+    int64_t numElems = denseCst.getNumElements();
+    if (numElems > 0 && numElems <= 4096) {
+      auto vals = denseCst.getValues<APInt>();
+      auto it = vals.begin();
+      llvm::APSInt lo(*it, isUns), hi = lo;
+      for (++it; it != vals.end(); ++it) {
+        llvm::APSInt e(*it, isUns);
+        lo = std::min(lo, e);
+        hi = std::max(hi, e);
+      }
+      return {lo, hi};
+    }
+    return typeRange();
   }
   Operation *def = v.getDefiningOp();
   if (!def || depth > 8)
@@ -785,6 +800,37 @@ getProvableIntegerRange(Value v, int depth = 0) {
       }
     }
     return typeRange();
+  }
+  if (auto shl = dyn_cast<stablehlo::ShiftLeftOp>(def)) {
+    SplatElementsAttr cs;
+    if (matchPattern(shl.getRhs(), m_Constant(&cs))) {
+      APInt sh = cs.getSplatValue<APInt>();
+      if (sh.ult(width)) {
+        auto a = getProvableIntegerRange(shl.getLhs(), depth + 1);
+        bool ov1 = false, ov2 = false;
+        APInt lo = isUns ? a.first.ushl_ov(sh, ov1) : a.first.sshl_ov(sh, ov1);
+        APInt hi =
+            isUns ? a.second.ushl_ov(sh, ov2) : a.second.sshl_ov(sh, ov2);
+        if (ov1 || ov2)
+          return typeRange();
+        return {llvm::APSInt(lo, isUns), llvm::APSInt(hi, isUns)};
+      }
+    }
+    return typeRange();
+  }
+  if (auto cat = dyn_cast<stablehlo::ConcatenateOp>(def)) {
+    std::optional<std::pair<llvm::APSInt, llvm::APSInt>> r;
+    for (Value in : cat.getInputs()) {
+      auto inTy = cast<RankedTensorType>(in.getType());
+      if (inTy.hasStaticShape() && inTy.getNumElements() == 0)
+        continue;
+      auto next = getProvableIntegerRange(in, depth + 1);
+      if (!r)
+        r = next;
+      else
+        r = {std::min(r->first, next.first), std::max(r->second, next.second)};
+    }
+    return r ? *r : typeRange();
   }
   return typeRange();
 }

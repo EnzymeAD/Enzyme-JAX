@@ -10590,6 +10590,238 @@ static bool dividendWithinDivisor(Value dividend, Value divisor) {
   return lo.isNonNegative() && hi < cv;
 }
 
+// Maximum number of binary add/subtract expansions performed when flattening an
+// affine dividend (producing at most `kMaxAffineDivRemExpansions + 1` leaves).
+static constexpr unsigned kMaxAffineDivRemExpansions = 32;
+
+// Exact-integer term `scale * val` with a signed exact-width `scale`.
+// Used by `trySimplifyEuclideanAffineDivRem`, where `exactWidth = 3 * width +
+// 8` guarantees no intermediate product or sum over <= 33 leaves overflows.
+struct AffineDivRemTerm {
+  Value val;
+  APInt scale;
+};
+
+// Inserts `scale * val` into `terms` in deterministic insertion order,
+// combining like `Value`s and dropping terms that cancel to zero.
+static void addAffineDivRemTerm(SmallVectorImpl<AffineDivRemTerm> &terms,
+                                Value val, APInt scale) {
+  if (scale.isZero())
+    return;
+  for (AffineDivRemTerm &t : terms) {
+    if (t.val == val) {
+      t.scale += scale;
+      if (t.scale.isZero())
+        terms.erase(&t);
+      return;
+    }
+  }
+  terms.push_back({val, std::move(scale)});
+}
+
+// If `v` is `base * k` (via `stablehlo.multiply` or `stablehlo.shift_left` by a
+// splat constant) with `divisor | k`, records `(+-k / divisor) * base` in
+// `quotTerms` and returns success; otherwise returns failure.
+static LogicalResult
+tryExtractDivisorMultiple(Value v, bool negated, const llvm::APSInt &divisor,
+                          unsigned exactWidth,
+                          SmallVectorImpl<AffineDivRemTerm> &quotTerms) {
+  auto recordQuot = [&](Value base, APInt q) -> LogicalResult {
+    if (negated)
+      q.negate();
+    addAffineDivRemTerm(quotTerms, base, std::move(q));
+    return success();
+  };
+
+  SplatElementsAttr splat;
+  if (auto mul = v.getDefiningOp<stablehlo::MulOp>()) {
+    for (int i = 0; i < 2; ++i) {
+      if (!matchPattern(mul->getOperand(1 - i), m_Constant(&splat)))
+        continue;
+      llvm::APSInt k(splat.getSplatValue<APInt>(), divisor.isUnsigned());
+      if ((k % divisor).isZero())
+        return recordQuot(mul->getOperand(i), (k / divisor).extend(exactWidth));
+    }
+    return failure();
+  }
+  if (auto shl = v.getDefiningOp<stablehlo::ShiftLeftOp>()) {
+    if (divisor.isPowerOf2() &&
+        matchPattern(shl.getRhs(), m_Constant(&splat))) {
+      APInt sh = splat.getSplatValue<APInt>();
+      unsigned logC = divisor.exactLogBase2();
+      if (sh.ult(divisor.getBitWidth()) && sh.uge(logC))
+        return recordQuot(
+            shl.getLhs(),
+            APInt::getOneBitSet(exactWidth, sh.getZExtValue() - logC));
+    }
+  }
+  return failure();
+}
+
+// Flattens up to `kMaxAffineDivRemExpansions` `stablehlo.add` /
+// `stablehlo.subtract` nodes starting from `lhs` and partitions leaves into
+// `quotTerms` (constant multiples of `divisor`), `remTerms` (remaining variable
+// leaves), and `constTerm`. Because two's-complement add, subtract, and
+// multiply are exact modulo 2^width,
+// `lhs == (sum(quotTerms) * divisor + sum(remTerms) + constTerm) (mod 2^width)`
+// regardless of intermediate wraparound.
+static void decomposeAffineDivRemSum(
+    Value lhs, const llvm::APSInt &divisor, unsigned exactWidth,
+    SmallVectorImpl<AffineDivRemTerm> &quotTerms,
+    SmallVectorImpl<AffineDivRemTerm> &remTerms, APInt &constTerm) {
+  SmallVector<std::pair<Value, bool>> worklist = {{lhs, false}};
+  unsigned expansions = 0;
+  while (!worklist.empty()) {
+    auto [v, negated] = worklist.pop_back_val();
+    Operation *def = v.getDefiningOp();
+    if (def && isa<stablehlo::AddOp, stablehlo::SubtractOp>(def) &&
+        expansions < kMaxAffineDivRemExpansions) {
+      ++expansions;
+      // Push LHS last so leaves are visited in source order.
+      worklist.push_back(
+          {def->getOperand(1), negated != isa<stablehlo::SubtractOp>(def)});
+      worklist.push_back({def->getOperand(0), negated});
+      continue;
+    }
+
+    SplatElementsAttr splat;
+    if (matchPattern(v, m_Constant(&splat))) {
+      APInt c = llvm::APSInt(splat.getSplatValue<APInt>(), divisor.isUnsigned())
+                    .extend(exactWidth);
+      if (negated)
+        constTerm -= c;
+      else
+        constTerm += c;
+      continue;
+    }
+    if (failed(tryExtractDivisorMultiple(v, negated, divisor, exactWidth,
+                                         quotTerms)))
+      addAffineDivRemTerm(
+          remTerms, v, APInt(exactWidth, negated ? -1 : 1, /*isSigned=*/true));
+  }
+}
+
+// Computes an exact signed `[lo, hi]` interval at `init`'s bitwidth for
+// `init + sum(t.scale * t.val)` using `enzyme::getProvableIntegerRange`.
+static std::pair<APInt, APInt>
+computeAffineSumRange(ArrayRef<AffineDivRemTerm> terms, APInt init) {
+  unsigned exactWidth = init.getBitWidth();
+  APInt lo = init, hi = init;
+  for (const AffineDivRemTerm &t : terms) {
+    auto [a, b] = enzyme::getProvableIntegerRange(t.val);
+    APInt p = t.scale * a.extend(exactWidth);
+    APInt q = t.scale * b.extend(exactWidth);
+    lo += llvm::APIntOps::smin(p, q);
+    hi += llvm::APIntOps::smax(p, q);
+  }
+  return {lo, hi};
+}
+
+// Replaces `op` with the StableHLO evaluation of `sum(t.scale * t.val) + cst`,
+// preserving `sdy.sharding` on `op`. Fails without modifying IR if the result
+// collapses directly to an existing SSA value with a different sharding.
+static LogicalResult replaceWithAffineLinearCombination(
+    Operation *op, ArrayRef<AffineDivRemTerm> terms, const APInt &cst,
+    PatternRewriter &rewriter) {
+  auto shard = sdy::getShardingPerValue(op);
+  if (terms.size() == 1 && terms[0].scale.isOne() && cst.isZero()) {
+    if (shard && sdy::getSharding(terms[0].val) != shard.getSharding(0))
+      return failure();
+    rewriter.replaceOp(op, terms[0].val);
+    return success();
+  }
+
+  // The target value fits in `ty`, so wrapping two's-complement arithmetic
+  // computes it exactly regardless of association or coefficient magnitudes.
+  auto ty = cast<RankedTensorType>(op->getResult(0).getType());
+  unsigned width = cast<IntegerType>(ty.getElementType()).getWidth();
+  Location loc = op->getLoc();
+  auto makeSplat = [&](const APInt &v) -> Value {
+    return stablehlo::ConstantOp::create(
+        rewriter, loc, ty, DenseElementsAttr::get(ty, v.trunc(width)));
+  };
+  Value pos, neg;
+  auto accumulate = [&](bool negative, Value term) {
+    Value &acc = negative ? neg : pos;
+    acc =
+        acc ? Value(stablehlo::AddOp::create(rewriter, loc, acc, term)) : term;
+  };
+  for (const AffineDivRemTerm &t : terms) {
+    APInt mag = t.scale.abs();
+    accumulate(t.scale.isNegative(),
+               mag.isOne() ? t.val
+                           : Value(stablehlo::MulOp::create(
+                                 rewriter, loc, t.val, makeSplat(mag))));
+  }
+  if (!cst.isZero() || terms.empty())
+    accumulate(cst.isNegative(), makeSplat(cst.abs()));
+
+  Value result =
+      !neg  ? pos
+      : pos ? Value(stablehlo::SubtractOp::create(rewriter, loc, pos, neg))
+            : Value(stablehlo::NegOp::create(rewriter, loc, neg));
+  if (shard)
+    sdy::setShardings(result.getDefiningOp(), shard);
+  rewriter.replaceOp(op, result);
+  return success();
+}
+
+// Simplifies integer `div(lhs, c)` or `rem(lhs, c)` for a splat constant
+// `c > 1` when `lhs` is congruent modulo 2^width to `Q * c + R` with provably
+// `Q >= 0`, `0 <= R < c`, and `Q * c + R <= typeHi`: `div` becomes `Q` and
+// `rem` becomes `R`.
+static LogicalResult
+trySimplifyEuclideanAffineDivRem(Operation *op, Value lhs, Value rhs,
+                                 bool isRem, PatternRewriter &rewriter) {
+  auto ty = cast<RankedTensorType>(lhs.getType());
+  auto intTy = dyn_cast<IntegerType>(ty.getElementType());
+  SplatElementsAttr divAttr;
+  if (!intTy || !matchPattern(rhs, m_Constant(&divAttr)))
+    return failure();
+
+  unsigned width = intTy.getWidth();
+  bool isUns = intTy.isUnsignedInteger() || width == 1;
+  llvm::APSInt cNative(divAttr.getSplatValue<APInt>(), isUns);
+  if (!cNative.isStrictlyPositive() || cNative.isOne())
+    return failure();
+
+  // With <= 33 leaves (< 2^6), each `val * (k / c)` is < 2^(2 * width), so
+  // `quotHi * c + remHi` fits comfortably in signed `3 * width + 8` bits.
+  unsigned exactWidth = 3 * width + 8;
+  APInt c = cNative.extend(exactWidth);
+
+  SmallVector<AffineDivRemTerm> quotTerms, remTerms;
+  APInt constTerm(exactWidth, 0);
+  decomposeAffineDivRemSum(lhs, cNative, exactWidth, quotTerms, remTerms,
+                           constTerm);
+
+  // Shift multiples of `c` from the remainder's constant into the quotient so
+  // that the remainder's lower bound lands in `[0, c)`.
+  auto [remLo, remHi] = computeAffineSumRange(remTerms, constTerm);
+  APInt qConst = llvm::APIntOps::RoundingSDiv(remLo, c, APInt::Rounding::DOWN);
+  // `qConst == 0` with no quotient terms is handled by `dividendWithinDivisor`;
+  // `qConst < 0` with no quotient terms violates `Q >= 0`.
+  if (quotTerms.empty() && !qConst.isStrictlyPositive())
+    return failure();
+  APInt remShift = qConst * c;
+  remHi -= remShift;
+  if (!remHi.slt(c))
+    return failure();
+
+  auto [quotLo, quotHi] = computeAffineSumRange(quotTerms, qConst);
+
+  // `Q >= 0` and `0 <= R < c` guarantee `Q * c + R >= 0`. When it also fits
+  // within `typeHi`, `Q * c + R` equals `lhs` as an exact integer (not merely
+  // mod 2^width), so `lhs / c == Q` and `lhs % c == R`.
+  APInt typeHi = llvm::APSInt::getMaxValue(width, isUns).extend(exactWidth);
+  if (quotLo.isNegative() || (quotHi * c + remHi).sgt(typeHi))
+    return failure();
+
+  return replaceWithAffineLinearCombination(
+      op, isRem ? remTerms : quotTerms, isRem ? constTerm - remShift : qConst,
+      rewriter);
+}
+
 struct DivSimplify
     : public CheckedOpRewritePattern<stablehlo::DivOp, DivSimplify> {
   using CheckedOpRewritePattern<stablehlo::DivOp,
@@ -10619,6 +10851,10 @@ struct DivSimplify
           op, cast<ElementsAttr>(makeAttr(op.getType(), 0)));
       return success();
     }
+
+    if (succeeded(trySimplifyEuclideanAffineDivRem(op, op.getLhs(), op.getRhs(),
+                                                   /*isRem=*/false, rewriter)))
+      return success();
 
     // x / const -> x * (1 / const)
     if (isa<FloatType>(op.getType().getElementType())) {
@@ -10709,6 +10945,10 @@ struct RemSimplify
       rewriter.replaceOp(op, op.getLhs());
       return success();
     }
+
+    if (succeeded(trySimplifyEuclideanAffineDivRem(op, op.getLhs(), op.getRhs(),
+                                                   /*isRem=*/true, rewriter)))
+      return success();
 
     return failure();
   }
