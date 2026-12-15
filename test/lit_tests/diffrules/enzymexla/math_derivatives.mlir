@@ -358,11 +358,14 @@ module {
 // HYPOT-REV-LABEL: func.func @hypot_fn(%arg0: tensor<6xf32>, %arg1: tensor<6xf32>, %arg2: tensor<6xf32>) -> (tensor<6xf32>, tensor<6xf32>)
 // HYPOT-REV-DAG: %[[ZERO:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<6xf32>
 // HYPOT-REV-DAG: %[[ONE:.*]] = stablehlo.constant dense<1.000000e+00> : tensor<6xf32>
+// HYPOT-REV-DAG: %[[INF:.*]] = stablehlo.constant dense<0x7F800000> : tensor<6xf32>
+// HYPOT-REV: %[[EITHER_INF:.*]] = stablehlo.or %{{.*}}, %{{.*}} : tensor<6xi1>
 // HYPOT-REV: %[[ABS_X:.*]] = stablehlo.abs %arg0 : tensor<6xf32>
 // HYPOT-REV: %[[ABS_Y:.*]] = stablehlo.abs %arg1 : tensor<6xf32>
 // HYPOT-REV: %[[MAX:.*]] = stablehlo.maximum %[[ABS_X]], %[[ABS_Y]] : tensor<6xf32>
 // HYPOT-REV: %[[SQRT:.*]] = stablehlo.sqrt %{{.*}} : tensor<6xf32>
-// HYPOT-REV: %[[HYP:.*]] = stablehlo.select %{{.*}}, %[[ZERO]], %{{.*}} : tensor<6xi1>, tensor<6xf32>
+// HYPOT-REV: %[[FINITE:.*]] = stablehlo.select %{{.*}}, %[[ZERO]], %{{.*}} : tensor<6xi1>, tensor<6xf32>
+// HYPOT-REV: %[[HYP:.*]] = stablehlo.select %[[EITHER_INF]], %[[INF]], %[[FINITE]] : tensor<6xi1>, tensor<6xf32>
 // HYPOT-REV: %[[DIV_X:.*]] = stablehlo.divide %arg0, %[[HYP]] : tensor<6xf32>
 // HYPOT-REV: %[[MUL_X:.*]] = stablehlo.multiply %arg2, %[[DIV_X]] : tensor<6xf32>
 // HYPOT-REV: %[[DIV_Y:.*]] = stablehlo.divide %arg1, %{{.*}} : tensor<6xf32>

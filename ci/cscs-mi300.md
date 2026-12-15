@@ -242,12 +242,19 @@ and symlink both.
 
 ### clang wrapper + HIP_CLANG_PATH
 
-`rocm_configure.bzl` hardcodes `${ROCM_PATH}/llvm/bin/clang` for
-`-print-resource-dir`. We wrap the UENV clang so its resource-dir is reported and
-forced (`-resource-dir <overlay>`) inside the overlay; otherwise clang reports a
+We wrap the UENV clang so its resource-dir is reported and forced
+(`-resource-dir <overlay>`) inside the overlay; otherwise clang reports a
 `/user-environment/.../lib/clang/<v>/include` path that Bazel treats as an
 undeclared absolute include (breaks assembly compiles). The wrapper also maps
 `-fuse-ld=gold` → `-fuse-ld=lld`.
+
+The wrappers live in `.rocm/llvm/bin` and are also linked into
+`.rocm/lib/llvm/bin`: `rules_ml_toolchain`'s `hipcc_configure.bzl` (repository
+`config_rocm_hipcc`, pinned by XLA's `workspace3.bzl`) runs
+`${ROCM_PATH}/lib/llvm/bin/clang -dumpversion` and `-print-resource-dir`, and
+requires the reported resource dir to lie below the overlay's realpath, so the
+wrapper reports the canonical path. Without the link the fetch fails with
+`ROCm Configuration Error: clang not found in the ROCm distribution`.
 
 `.rocm/bin` is a real dir (not a whole-dir symlink) so we can override
 `bin/clang{,++}` — HIP compiles invoke `${ROCM_PATH}/bin/clang++` directly,
@@ -411,7 +418,8 @@ timeout to get a fast failure.
 When `UENV:` (and thus the ROCm/LLVM toolchain) changes, re-verify:
 
 1. **Overlay check** output (printed each build): headers `OK`, both `amdgcn/bitcode`
-   and `lib/llvm/amdgcn/bitcode` `OK`, and `curated N runtime libs` with N > 0.
+   and `lib/llvm/amdgcn/bitcode` `OK`, `lib/llvm/bin/clang` `OK`, and
+   `curated N runtime libs` with N > 0.
 2. The **LLVM-header shadow guard** still passes (no `include/{llvm,mlir,clang}`).
 3. `clang -print-resource-dir` version dir still resolves (the wrapper cp's it),
    and `lib/llvm/lib/clang/22/include` still aliases onto it — see *hipcc resource

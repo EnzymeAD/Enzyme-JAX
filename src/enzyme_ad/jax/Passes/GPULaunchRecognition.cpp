@@ -178,11 +178,10 @@ struct GPULaunchRecognitionPass
     }
     gpuModule.setTargetsAttr(moduleBuilder.getArrayAttr({target}));
 
-    // Set index type size to 32 bits
     DataLayoutSpecInterface dataLayout = DataLayoutSpecAttr::get(
         ctx, {DataLayoutEntryAttr::get(
                  IndexType::get(ctx),
-                 IntegerAttr::get(IntegerType::get(ctx, 64), 32))});
+                 IntegerAttr::get(IntegerType::get(ctx, 64), indexBitwidth))});
     // gpuModule->setAttr(
     //     LLVM::LLVMDialect::getDataLayoutAttrName(),
     //     deviceModule->getAttr(LLVM::LLVMDialect::getDataLayoutAttrName()));
@@ -191,7 +190,7 @@ struct GPULaunchRecognitionPass
   void replaceRuntime() {
     SymbolTableCollection symbolTable;
     symbolTable.getSymbolTable(getOperation());
-    StringSet<> seenErrors;
+    [[maybe_unused]] StringSet<> seenErrors;
     // With exception handling preserved these runtime calls arrive in
     // invoke form; none of them throw, so turn each into a call plus a
     // branch to the normal destination so the rewrites below see them.

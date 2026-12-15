@@ -2768,7 +2768,8 @@ convertLLVMToAffineAccess(Operation *op,
               ic(mao.operands),
               AffineMap::get(mao.map.getNumDims(), mao.map.getNumSymbols(),
                              expr),
-              rmw.getAlignmentAttr());
+              rmw.getAlignmentAttr(), arith::FastMathFlags::none,
+              rmw.getIgnoreDenormalMode());
           for (auto &a2 : accessBuilders)
             a2->maybeReplaceBase(rmw, newRMW);
           mc.replace(rmw, newRMW);
@@ -2789,7 +2790,8 @@ convertLLVMToAffineAccess(Operation *op,
                               rewriter.getIndexAttr(
                                   rmw.getPtr().getType().getAddressSpace())),
               rmw.getPtr()),
-          idxs, rmw.getAlignmentAttr());
+          idxs, rmw.getAlignmentAttr(), arith::FastMathFlags::none,
+          rmw.getIgnoreDenormalMode());
       rewriter.replaceOp(rmw, newRMW);
     } else {
       llvm_unreachable("Unknown operation to raise");
@@ -2836,6 +2838,10 @@ namespace mlir {
 void populateRemoveIVPatterns(RewritePatternSet &patterns) {
   patterns.insert<mlir::transform::NormalizeLoop, mlir::transform::RemoveIVs>(
       patterns.getContext());
+}
+
+void enzyme::populateAffineIfDeadResultsPatterns(RewritePatternSet &patterns) {
+  patterns.add<AffineIfDeadResults>(patterns.getContext());
 }
 } // namespace mlir
 

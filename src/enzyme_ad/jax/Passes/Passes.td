@@ -644,6 +644,70 @@ def LowerKernelPass : Pass<"lower-kernel"> {
   ];
 }
 
+def LowerKernelToPolygeistPass
+    : Pass<"lower-kernel-to-polygeist", "mlir::ModuleOp"> {
+  let summary = "Expose kernel calls as differentiable parallel loops";
+  let description = [{
+    Replaces each kernel_call by a jit_call of a new function taking the
+    kernel's pointer arguments, which runs the kernel body over an
+    affine.parallel of its grid and blocks. With `gpu-wrapper`, the loop is
+    in a gpu_wrapper so that it runs on the device; without, it runs on the
+    host.
+  }];
+  let options = [
+    Option<
+      /*C++ variable name=*/"gpuWrapper",
+      /*CLI argument=*/"gpu-wrapper",
+      /*type=*/"bool",
+      /*default=*/"true",
+      /*description=*/"Run the kernel body in a gpu_wrapper, on the device, rather than on the host">
+  ];
+  let dependentDialects = [
+    "affine::AffineDialect",
+    "arith::ArithDialect",
+    "enzymexla::EnzymeXLADialect",
+    "func::FuncDialect",
+    "LLVM::LLVMDialect",
+    "memref::MemRefDialect",
+    "scf::SCFDialect",
+  ];
+}
+
+def JITCallToJITRegionPass : Pass<"jit-call-to-jit-region", "mlir::ModuleOp"> {
+  let summary = "Inline jit_calls into jit_regions";
+  let description = [{
+    Replaces each jit_call of a single-block function returning nothing, whose
+    arguments are pointers or memrefs holding its tensor operands, by a
+    jit_region running a copy of the function's body on the buffers of the
+    operands. Pointer arguments are pointers to the buffers. Calls of other
+    functions are left alone, and private functions left without uses are
+    erased.
+  }];
+  let dependentDialects = [
+    "enzymexla::EnzymeXLADialect",
+    "memref::MemRefDialect",
+  ];
+}
+
+def JITRegionToJITCallPass : Pass<"jit-region-to-jit-call", "mlir::ModuleOp"> {
+  let summary = "Outline jit_regions into functions called by jit_calls";
+  let description = [{
+    Moves the body of each jit_region into a new private function taking the
+    region's buffers as memref arguments, and replaces the region by a
+    jit_call of that function with the same operands, aliases and attributes.
+    Constants defined above the region and used in it are cloned into the
+    function. Its gpu_wrappers are placed in async.executes waiting on the
+    stream XLA runs the jit_call on, which convert-parallel-to-gpu1 gives to
+    the kernels it launches.
+  }];
+  let dependentDialects = [
+    "async::AsyncDialect",
+    "enzymexla::EnzymeXLADialect",
+    "func::FuncDialect",
+    "gpu::GPUDialect",
+  ];
+}
+
 def LowerEnzymeXLALinalgPass : Pass<"lower-enzymexla-linalg"> {
   let summary = "Lower enzymexla linalg ops";
   let dependentDialects = [
@@ -712,12 +776,13 @@ def FuseJITPass : Pass<"fuse-jit", "mlir::ModuleOp"> {
         /*type=*/"bool",
         /*default=*/"true",
         /*description=*/"Fuse JIT calls connected by data dependency">,
-    // Option<
-    //     /*C++ variable name=*/"adjacent",
-    //     /*CLI argument=*/"adjacent",
-    //     /*type=*/"bool",
-    //     /*default=*/"true",
-    //     /*description=*/"Fuse adjacent JIT calls">,
+    Option<
+        /*C++ variable name=*/"adjacent",
+        /*CLI argument=*/"adjacent",
+        /*type=*/"bool",
+        /*default=*/"false",
+        /*description=*/"Fuse communication JIT calls separated only by ops "
+                        "without memory effects">,
     ];
 }
 
@@ -840,6 +905,12 @@ def LowerEnzymeXLAMathPass : Pass<"lower-enzymexla-math"> {
         /*type=*/"std::string",
         /*default=*/"\"cpu\"",
         /*description=*/"HW backend">,
+    Option<
+        /*C++ variable name=*/"decomposeTpuFma",
+        /*CLI argument=*/"decompose-tpu-fma",
+        /*type=*/"bool",
+        /*default=*/"true",
+        /*description=*/"Always decompose stablehlo.fma to multiply and add on TPU">,
   ];
 }
 
@@ -858,6 +929,12 @@ def LowerEnzymeXLAMLPass : Pass<"lower-enzymexla-ml"> {
         /*type=*/"std::string",
         /*default=*/"\"cpu\"",
         /*description=*/"HW backend">,
+    Option<
+        /*C++ variable name=*/"decomposeTpuFma",
+        /*CLI argument=*/"decompose-tpu-fma",
+        /*type=*/"bool",
+        /*default=*/"true",
+        /*description=*/"Always decompose stablehlo.fma to multiply and add on TPU">,
   ];
 }
 
@@ -874,6 +951,7 @@ def LowerJITPass : Pass<"lower-jit"> {
   let summary = "Lower jit call to custom call";
   let dependentDialects = [
     "stablehlo::StablehloDialect",
+    "enzyme::EnzymeDialect",
     "LLVM::LLVMDialect"
   ];
 
@@ -1047,6 +1125,8 @@ def GPULaunchRecognition : Pass<"gpu-launch-recognition"> {
         /*type=*/"std::string",
         /*default=*/"\"cuda\"",
         /*description=*/"HW backend">,
+    Option<"indexBitwidth", "index-bitwidth", "unsigned", /*default=*/"64",
+           "Bitwidth of the index type in the data layout of created GPU modules">
     ];
 }
 
@@ -1055,11 +1135,48 @@ def MergeGPUModulesPass : Pass<"merge-gpu-modules", "mlir::ModuleOp"> {
   let dependentDialects = ["func::FuncDialect", "LLVM::LLVMDialect", "gpu::GPUDialect"];
 }
 
+def DeduplicateGPUModulesPass
+    : Pass<"deduplicate-gpu-modules", "mlir::ModuleOp"> {
+  let summary = "Deduplicate structurally equivalent gpu.module operations";
+  let dependentDialects = ["gpu::GPUDialect"];
+}
+
+def DemoteGPUIndexBitwidthPass
+    : Pass<"demote-gpu-index-bitwidth", "mlir::gpu::GPUModuleOp"> {
+  let summary = "Use a 32-bit index in GPU modules where it provably cannot "
+                "overflow";
+  let description = [{
+    Sets `index = 32` in the data layout of a `gpu.module` whose `index`
+    values provably fit in a signed 32-bit integer, so that
+    `convert-polygeist-to-llvm` lowers the module's `index` to `i32`.
+
+    The proof runs an integer range analysis over the module. The launch
+    sizes of a kernel are bounded by its `known_block_size` and
+    `known_grid_size` attributes, which `gpu-kernel-outlining` sets from
+    constant launch sizes, or else by the hardware limits; its integer
+    arguments are unbounded. A module keeps its index bitwidth if any of its
+    live `index` values may not fit, if an operation lowers to arithmetic on
+    `index` the analysis does not see (a loop increment, a linearized memory
+    address or an allocation size) that may not fit, or if it contains an
+    operation the pass does not know how a narrower `index` affects.
+  }];
+  let dependentDialects = ["mlir::DLTIDialect"];
+  let options = [
+    Option<"emitRemarks", "emit-remarks", "bool", /*default=*/"false",
+           "Emit a remark on the operation that keeps a GPU module from "
+           "being demoted">
+  ];
+}
+
 def ConvertParallelToGPU1 : Pass<"convert-parallel-to-gpu1"> {
   let summary = "Convert parallel loops to gpu";
   let dependentDialects = ["func::FuncDialect", "LLVM::LLVMDialect", "memref::MemRefDialect", "gpu::GPUDialect", "scf::SCFDialect"];
   let options = [
-  Option<"arch", "arch", "std::string", /*default=*/"\"sm_60\"", "Target GPU architecture">
+    Option<"arch", "arch", "std::string", /*default=*/"\"sm_60\"", "Target GPU architecture">,
+    Option<"emitAlternatives", "emit-alternatives", "bool", /*default=*/"false",
+           "Emit multiple block-size alternatives for autotuning">,
+    Option<"blockSize", "block-size", "unsigned", /*default=*/"0",
+           "Block size to split kernels with; 0 picks one automatically">
   ];
 }
 
@@ -1078,7 +1195,9 @@ def ConvertParallelToGPU2 : Pass<"convert-parallel-to-gpu2"> {
        /*CLI argument=*/"backend",
        /*type=*/"std::string",
        /*default=*/"\"cuda\"",
-       /*description=*/"Target backend (cuda or rocm)">
+       /*description=*/"Target backend (cuda or rocm)">,
+    Option<"indexBitwidth", "index-bitwidth", "unsigned", /*default=*/"64",
+           "Bitwidth of the index type in the data layout of created GPU modules">
   ];
 }
 
@@ -1559,6 +1678,18 @@ def AutoBatchingPass : Pass<"auto-batching"> {
       /*type=*/"bool",
       /*default=*/"true",
       /*description=*/"A parallel while of a raised kernel with a constant trip count becomes a batched scatter">,
+    Option<
+      /*C++ variable name=*/"parallel_while_max_nested_batch_size",
+      /*CLI argument=*/"parallel_while_max_nested_batch_size",
+      /*type=*/"int64_t",
+      /*default=*/"100000",
+      /*description=*/"Maximum batch chunk size when strip-mining parallel while loops with nested while loops">,
+    Option<
+      /*C++ variable name=*/"parallel_while_min_chunk_size",
+      /*CLI argument=*/"parallel_while_min_chunk_size",
+      /*type=*/"int64_t",
+      /*default=*/"1024",
+      /*description=*/"Minimum chunk size when strip-mining parallel while loops with nested while loops">,
     Option<
         /*C++ variable name=*/"max_iterations",
         /*CLI argument=*/"max_iterations",

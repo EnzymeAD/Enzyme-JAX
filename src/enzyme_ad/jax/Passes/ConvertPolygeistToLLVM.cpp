@@ -56,6 +56,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/ImplicitLocOpBuilder.h"
+#include "mlir/IR/Threading.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Target/LLVMIR/Import.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -95,6 +96,31 @@ using namespace mlir::enzymexla;
 
 mlir::LLVM::LLVMFuncOp GetOrCreateFreeFunction(ModuleOp module);
 
+// True when `type`'s layout describes exactly the row-major-contiguous
+// strides for its (static part of the) shape, regardless of offset. Bare
+// pointer lowering never encodes the offset in the type -- it gets folded
+// directly into the GEP that produces the pointer -- so a memref.subview
+// result (e.g. `strided<[1], offset: ?>`) is exactly as convertible as an
+// identity-layout memref of the same shape.
+static bool isContiguousLayoutIgnoringOffset(MemRefType type) {
+  SmallVector<int64_t> strides;
+  int64_t offset;
+  if (failed(type.getStridesAndOffset(strides, offset)))
+    return false;
+
+  int64_t running = 1;
+  for (int64_t i = type.getRank() - 1; i >= 0; --i) {
+    if (strides[i] != running)
+      return false;
+    int64_t size = type.getShape()[i];
+    // Only the leading dimension may be dynamic (checked by the caller).
+    if (ShapedType::isDynamic(size))
+      continue;
+    running *= size;
+  }
+  return true;
+}
+
 Type convertMemrefElementTypeForLLVMPointer(
     MemRefType type, const LLVMTypeConverter &converter) {
   Type converted = converter.convertType(type.getElementType());
@@ -109,10 +135,7 @@ Type convertMemrefElementTypeForLLVMPointer(
   if (llvm::any_of(type.getShape().drop_front(), ShapedType::isDynamic))
     return Type();
 
-  // Only identity layout is supported.
-  // TODO: detect the strided layout that is equivalent to identity
-  // given the static part of the shape.
-  if (!type.getLayout().isIdentity())
+  if (!type.getLayout().isIdentity() && !isContiguousLayoutIgnoringOffset(type))
     return Type();
 
   if (type.getRank() > 0) {
@@ -122,10 +145,30 @@ Type convertMemrefElementTypeForLLVMPointer(
   return converted;
 }
 
-// Runtime initialization must precede persistent temporary initialization;
-// destructor priorities run in the reverse order.
+// Runtime initialization must precede persistent temporary initialization.
+// Each constructor registers its teardown with atexit, so the teardowns run in
+// the reverse order.
 static constexpr int32_t xlaRuntimePriority = 65534;
 static constexpr int32_t xlaTempsPriority = 65535;
+
+// Emits, at the insertion point of `builder`, the registration of `teardown`
+// to run at exit. The XLA runtime teardown destroys compiled executables, which
+// uses function-local statics of XLA and LLVM. Those are destroyed by atexit
+// handlers, all of which run before the functions in llvm.global_dtors, so the
+// teardown must be an atexit handler as well, registered after the statics it
+// uses are constructed.
+static LogicalResult emitAtExit(OpBuilder &builder, Location loc,
+                                ModuleOp moduleOp, LLVM::LLVMFuncOp teardown) {
+  auto *context = moduleOp.getContext();
+  Type params[] = {LLVM::LLVMPointerType::get(context)};
+  auto atExitFn = LLVM::lookupOrCreateFn(builder, moduleOp, "atexit", params,
+                                         IntegerType::get(context, 32));
+  if (failed(atExitFn))
+    return moduleOp.emitError("atexit already exists with different types");
+  Value callee = LLVM::AddressOfOp::create(builder, loc, teardown);
+  LLVM::CallOp::create(builder, loc, atExitFn.value(), callee);
+  return success();
+}
 
 static Value insertXLAInitDeinit(mlir::ModuleOp moduleOp, StringRef backend,
                                  RewriterBase &rewriter) {
@@ -169,12 +212,6 @@ static Value insertXLAInitDeinit(mlir::ModuleOp moduleOp, StringRef backend,
     auto ctorSymbol = FlatSymbolRefAttr::get(ctor);
     LLVM::GlobalCtorsOp::create(
         rewriter, loc, rewriter.getArrayAttr({std::move(ctorSymbol)}),
-        rewriter.getI32ArrayAttr({xlaRuntimePriority}),
-        rewriter.getArrayAttr({LLVM::ZeroAttr::get(rewriter.getContext())}));
-
-    auto dtorSymbol = FlatSymbolRefAttr::get(dtor);
-    LLVM::GlobalDtorsOp::create(
-        rewriter, loc, rewriter.getArrayAttr({std::move(dtorSymbol)}),
         rewriter.getI32ArrayAttr({xlaRuntimePriority}),
         rewriter.getArrayAttr({LLVM::ZeroAttr::get(rewriter.getContext())}));
 
@@ -226,6 +263,9 @@ static Value insertXLAInitDeinit(mlir::ModuleOp moduleOp, StringRef backend,
         LLVM::AddressOfOp::create(rewriter, loc, ptrty, data.getSymNameAttr());
     Value args[] = {glob, stringval};
     LLVM::CallOp::create(rewriter, loc, xlaInitFn.value(), args);
+    // The runtime constructs the statics its teardown uses before returning.
+    if (failed(emitAtExit(rewriter, loc, moduleOp, dtor)))
+      return nullptr;
     LLVM::ReturnOp::create(rewriter, loc, ValueRange());
   }
 
@@ -321,16 +361,16 @@ static LogicalResult lowerGlobalTemps(ModuleOp module, StringRef backend,
   }
 
   rewriter.setInsertionPointToEnd(ctorBlock);
+  // Registered after the runtime teardown, so it runs before: the temporaries
+  // are released while the runtime that owns them still exists.
+  if (failed(emitAtExit(rewriter, loc, module, dtor)))
+    return failure();
   LLVM::ReturnOp::create(rewriter, loc, ValueRange());
   rewriter.setInsertionPointToEnd(dtorBlock);
   LLVM::ReturnOp::create(rewriter, loc, ValueRange());
   rewriter.setInsertionPointToEnd(module.getBody());
   LLVM::GlobalCtorsOp::create(
       rewriter, loc, rewriter.getArrayAttr({FlatSymbolRefAttr::get(ctor)}),
-      rewriter.getI32ArrayAttr({xlaTempsPriority}),
-      rewriter.getArrayAttr({LLVM::ZeroAttr::get(module.getContext())}));
-  LLVM::GlobalDtorsOp::create(
-      rewriter, loc, rewriter.getArrayAttr({FlatSymbolRefAttr::get(dtor)}),
       rewriter.getI32ArrayAttr({xlaTempsPriority}),
       rewriter.getArrayAttr({LLVM::ZeroAttr::get(module.getContext())}));
 
@@ -709,7 +749,16 @@ public:
 
     if (!convertedType)
       return rewriter.notifyMatchFailure(loc, "unsupported memref type");
-    if (adaptor.getAlignment() && adaptor.getAlignment().value() != 0)
+    // malloc already aligns for any fundamental type, which covers what an
+    // alignment usually asks for here: the cache differentiation makes of an
+    // aligned stack array carries the array's alignment. Anything stricter
+    // needs aligned_alloc.
+    uint64_t alignment =
+        adaptor.getAlignment() ? adaptor.getAlignment().value() : 0;
+    uint64_t mallocAlignment =
+        2 * cast<IntegerType>(getIndexType()).getWidth() / 8;
+    bool overAligned = alignment > mallocAlignment;
+    if (overAligned && !llvm::isPowerOf2_64(alignment))
       return rewriter.notifyMatchFailure(loc, "unsupported alignment");
 
     Value outerSize = getOuterSize(allocOp, adaptor, rewriter);
@@ -730,17 +779,49 @@ public:
     getMemRefDescriptorSizes(loc, originalType, adaptor.getDynamicSizes(),
                              rewriter, shape, strides, sizeBytes);
 
-    if (auto F = lookupFunc(allocOp, "malloc")) {
+    if (overAligned) {
+      FailureOr<LLVM::LLVMFuncOp> alignedAllocFunc =
+          LLVM::lookupOrCreateAlignedAllocFn(rewriter, module, getIndexType());
+      if (failed(alignedAllocFunc))
+        return failure();
+      // aligned_alloc wants a size that is a multiple of the alignment.
+      Value align =
+          createIndexAttrConstant(rewriter, loc, getIndexType(), alignment);
+      Value mask =
+          createIndexAttrConstant(rewriter, loc, getIndexType(), alignment - 1);
+      // Bind each op to a local so the emission order does not depend on the
+      // compiler's argument evaluation order.
+      Value padded = LLVM::AddOp::create(rewriter, loc, sizeBytes, mask);
+      Value allOnes =
+          createIndexAttrConstant(rewriter, loc, getIndexType(), -1);
+      Value notMask = LLVM::XOrOp::create(rewriter, loc, mask, allOnes);
+      Value rounded = LLVM::AndOp::create(rewriter, loc, padded, notMask);
+      Value allocated =
+          LLVM::CallOp::create(rewriter, loc, alignedAllocFunc.value(),
+                               ValueRange{align, rounded})
+              .getResult();
+      rewriter.replaceOpWithNewOp<LLVM::BitcastOp>(allocOp, convertedType,
+                                                   allocated);
+    } else if (auto F = lookupFunc(allocOp, "malloc")) {
       Value allocated =
           func::CallOp::create(rewriter, loc, F, sizeBytes).getResult(0);
       rewriter.replaceOpWithNewOp<enzymexla::Memref2PointerOp>(
           allocOp, convertedType, allocated);
     } else {
+      // The allocation functions take a size_t, which is as wide as a pointer
+      // even where the index type is narrower, e.g. in a GPU module with a
+      // 32-bit index.
+      auto sizeType =
+          rewriter.getIntegerType(getTypeConverter()->getPointerBitwidth(0));
+      unsigned indexWidth = getTypeConverter()->getIndexTypeBitwidth();
+      if (indexWidth < sizeType.getWidth())
+        sizeBytes = LLVM::ZExtOp::create(rewriter, loc, sizeType, sizeBytes);
+      else if (indexWidth > sizeType.getWidth())
+        sizeBytes = LLVM::TruncOp::create(rewriter, loc, sizeType, sizeBytes);
       FailureOr<LLVM::LLVMFuncOp> mallocFunc =
           getTypeConverter()->getOptions().useGenericFunctions
-              ? LLVM::lookupOrCreateGenericAllocFn(rewriter, module,
-                                                   getIndexType())
-              : LLVM::lookupOrCreateMallocFn(rewriter, module, getIndexType());
+              ? LLVM::lookupOrCreateGenericAllocFn(rewriter, module, sizeType)
+              : LLVM::lookupOrCreateMallocFn(rewriter, module, sizeType);
       if (failed(mallocFunc))
         return failure();
       Value allocated =
@@ -901,6 +982,75 @@ public:
   }
 };
 
+/// Emits the address of the element at `indices` in the memref of type `type`
+/// held as the bare pointer `base`. A memref with a static shape is addressed
+/// through an offset linearized in the index type, and any other memref
+/// through one GEP index per dimension. Returns null if `type` is not
+/// supported.
+static Value getElementAddress(ConversionPatternRewriter &rewriter,
+                               const LLVMTypeConverter &converter, Location loc,
+                               MemRefType type, Value base,
+                               ArrayRef<OpFoldResult> indices) {
+  auto elTy = convertMemrefElementTypeForLLVMPointer(type, converter);
+  if (!elTy)
+    return nullptr;
+
+  auto ptrTy = LLVM::LLVMPointerType::get(rewriter.getContext(),
+                                          type.getMemorySpaceAsInt());
+
+  if (!type.hasStaticShape() || type.getRank() == 0) {
+    SmallVector<LLVM::GEPArg> args;
+    for (OpFoldResult index : indices) {
+      if (auto attr = dyn_cast<Attribute>(index))
+        args.push_back(cast<IntegerAttr>(attr).getInt());
+      else
+        args.push_back(cast<Value>(index));
+    }
+    return LLVM::GEPOp::create(rewriter, loc, ptrTy, elTy, base, args);
+  }
+
+  Value offset;
+  int64_t constantOffset = 0;
+  int64_t stride = 1;
+  for (int64_t dim = indices.size() - 1; dim >= 0; --dim) {
+    OpFoldResult index = indices[dim];
+    if (auto attr = dyn_cast<Attribute>(index)) {
+      constantOffset += cast<IntegerAttr>(attr).getInt() * stride;
+    } else {
+      auto value = cast<Value>(index);
+      if (stride != 1) {
+        Value strideVal =
+            LLVM::ConstantOp::create(rewriter, loc, value.getType(),
+                                     enzyme::makeAttr(value.getType(), stride));
+        value = LLVM::MulOp::create(rewriter, loc, value, strideVal,
+                                    LLVM::IntegerOverflowFlags::nsw);
+      }
+      offset = !offset ? value
+                       : LLVM::AddOp::create(rewriter, loc, value, offset,
+                                             LLVM::IntegerOverflowFlags::nsw);
+    }
+    stride *= type.getDimSize(dim);
+  }
+
+  Type scalarTy = converter.convertType(type.getElementType());
+  if (!scalarTy)
+    return nullptr;
+
+  if (!offset && llvm::isInt<32>(constantOffset))
+    return LLVM::GEPOp::create(rewriter, loc, ptrTy, scalarTy, base,
+                               LLVM::GEPArg(constantOffset));
+  if (!offset || constantOffset != 0) {
+    Type offsetTy = offset ? offset.getType() : converter.getIndexType();
+    Value constantVal = LLVM::ConstantOp::create(
+        rewriter, loc, offsetTy, enzyme::makeAttr(offsetTy, constantOffset));
+    offset = !offset ? constantVal
+                     : LLVM::AddOp::create(rewriter, loc, offset, constantVal,
+                                           LLVM::IntegerOverflowFlags::nsw);
+  }
+  return LLVM::GEPOp::create(rewriter, loc, ptrTy, scalarTy, base,
+                             LLVM::GEPArg(offset));
+}
+
 /// Base class for patterns lowering memory access operations.
 template <typename OpTy>
 struct CLoadStoreOpLowering : public ConvertOpToLLVMPattern<OpTy> {
@@ -911,28 +1061,44 @@ protected:
   Value getAddress(OpTy op,
                    typename ConvertOpToLLVMPattern<OpTy>::OpAdaptor adaptor,
                    ConversionPatternRewriter &rewriter) const {
-    Location loc = op.getLoc();
     MemRefType originalType = op.getMemRefType();
-    auto convertedType = dyn_cast_or_null<LLVM::LLVMPointerType>(
-        this->getTypeConverter()->convertType(originalType));
-    if (!convertedType) {
-      (void)rewriter.notifyMatchFailure(loc, "unsupported memref type");
+    if (!isa_and_nonnull<LLVM::LLVMPointerType>(
+            this->getTypeConverter()->convertType(originalType))) {
+      (void)rewriter.notifyMatchFailure(op, "unsupported memref type");
       return nullptr;
     }
 
-    SmallVector<LLVM::GEPArg> args = llvm::to_vector(llvm::map_range(
-        adaptor.getIndices(), [](Value v) { return LLVM::GEPArg(v); }));
-    auto elTy = convertMemrefElementTypeForLLVMPointer(
-        originalType, *this->getTypeConverter());
-    if (!elTy) {
-      (void)rewriter.notifyMatchFailure(loc, "unsupported memref type");
-      return nullptr;
-    }
-    return LLVM::GEPOp::create(
-        rewriter, loc,
-        LLVM::LLVMPointerType::get(op.getContext(),
-                                   originalType.getMemorySpaceAsInt()),
-        elTy, adaptor.getMemref(), args);
+    Value address = getElementAddress(
+        rewriter, *this->getTypeConverter(), op.getLoc(), originalType,
+        adaptor.getMemref(), SmallVector<OpFoldResult>(adaptor.getIndices()));
+    if (!address)
+      (void)rewriter.notifyMatchFailure(op, "unsupported memref type");
+    return address;
+  }
+};
+
+/// Pattern for lowering a memref.subview to a GEP that offsets the base
+/// bare pointer by the subview's offsets. Sizes and strides need no codegen
+/// here: they only constrain what later ops may legally do with the result,
+/// which -- being itself just a bare pointer -- carries no shape of its own.
+struct CSubViewOpLowering : public ConvertOpToLLVMPattern<memref::SubViewOp> {
+  using ConvertOpToLLVMPattern<memref::SubViewOp>::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(memref::SubViewOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!isa_and_nonnull<LLVM::LLVMPointerType>(
+            getTypeConverter()->convertType(op.getType())))
+      return rewriter.notifyMatchFailure(op, "unsupported result memref type");
+
+    Value address = getElementAddress(
+        rewriter, *getTypeConverter(), op.getLoc(), op.getSourceType(),
+        adaptor.getSource(),
+        getMixedValues(op.getStaticOffsets(), adaptor.getOffsets(), rewriter));
+    if (!address)
+      return rewriter.notifyMatchFailure(op, "unsupported source memref type");
+    rewriter.replaceOp(op, address);
+    return success();
   }
 };
 
@@ -1048,7 +1214,8 @@ struct CEnzymeAtomicRMWOpLowering
     rewriter.replaceOpWithNewOp<LLVM::AtomicRMWOp>(
         atomicOp, *maybeKind, dataPtr, adaptor.getValue(),
         convertAtomicOrdering(atomicOp.getOrdering()),
-        /*syncscope=*/StringRef(), atomicOp.getAlignment().value_or(0));
+        /*syncscope=*/StringRef(), atomicOp.getAlignment().value_or(0),
+        /*isVolatile=*/false, atomicOp.getIgnoreDenormalMode());
     return success();
   }
 };
@@ -1818,7 +1985,8 @@ public:
 
 private:
   Value generateParamsArray(gpu::LaunchFuncOp launchOp, OpAdaptor adaptor,
-                            OpBuilder &builder, Block *allocaBlock) const;
+                            gpu::GPUModuleOp kernelModule, OpBuilder &builder,
+                            Block *allocaBlock) const;
 
   LogicalResult
   matchAndRewrite(gpu::LaunchFuncOp launchOp, OpAdaptor adaptor,
@@ -2334,7 +2502,8 @@ struct LowerGPUAlternativesOp
 //   llvm.store %fieldPtr, %elementPtr
 // return %array
 Value ConvertLaunchFuncOpToGpuRuntimeCallPattern::generateParamsArray(
-    gpu::LaunchFuncOp launchOp, OpAdaptor adaptor, OpBuilder &builder,
+    gpu::LaunchFuncOp launchOp, OpAdaptor adaptor,
+    gpu::GPUModuleOp kernelModule, OpBuilder &builder,
     Block *allocaBlock) const {
   auto loc = launchOp.getLoc();
   // The kernel operands are not the trailing operands: an async launch carries
@@ -2343,6 +2512,30 @@ Value ConvertLaunchFuncOpToGpuRuntimeCallPattern::generateParamsArray(
   SmallVector<Value, 4> arguments(adaptor.getKernelOperands().begin(),
                                   adaptor.getKernelOperands().end());
   auto numArguments = arguments.size();
+
+  // The kernel module is lowered with its own data layout, so its index type
+  // can be narrower than the host's. Pack each index argument with the width
+  // the lowered kernel reads.
+  if (auto kernel = kernelModule.lookupSymbol<LLVM::LLVMFuncOp>(
+          launchOp.getKernelName())) {
+    ArrayRef<Type> paramTypes = kernel.getFunctionType().getParams();
+    OperandRange operands = launchOp.getKernelOperands();
+    for (unsigned i = 0, e = std::min(numArguments, paramTypes.size()); i < e;
+         ++i) {
+      Value &argument = arguments[i];
+      if (!isa<IndexType>(operands[i].getType()))
+        continue;
+      auto hostType = dyn_cast<IntegerType>(argument.getType());
+      auto deviceType = dyn_cast<IntegerType>(paramTypes[i]);
+      if (!hostType || !deviceType || hostType == deviceType)
+        continue;
+      if (deviceType.getWidth() < hostType.getWidth())
+        argument = LLVM::TruncOp::create(builder, loc, deviceType, argument);
+      else
+        argument = LLVM::SExtOp::create(builder, loc, deviceType, argument);
+    }
+  }
+
   SmallVector<Type, 4> argumentTypes;
   argumentTypes.reserve(numArguments);
   for (auto argument : arguments)
@@ -2870,8 +3063,8 @@ LogicalResult ConvertLaunchFuncOpToGpuRuntimeCallPattern::matchAndRewrite(
                      : adaptor.getAsyncDependencies().front();
 
   // Create array of pointers to kernel arguments.
-  auto kernelParams =
-      generateParamsArray(launchOp, adaptor, rewriter, allocaBlock);
+  auto kernelParams = generateParamsArray(launchOp, adaptor, kernelModule,
+                                          rewriter, allocaBlock);
   Value dynamicSharedMemorySize = launchOp.getDynamicSharedMemorySize()
                                       ? launchOp.getDynamicSharedMemorySize()
                                       : zero;
@@ -4266,9 +4459,9 @@ populateCStyleMemRefLoweringPatterns(RewritePatternSet &patterns,
                                      StringRef backend) {
   patterns.add<CAllocaOpLowering, CAllocOpLowering, CDeallocOpLowering,
                GetGlobalOpLowering, GlobalOpLowering, CLoadOpLowering,
-               CStoreOpLowering, AllocaScopeOpLowering, CAtomicRMWOpLowering,
-               CEnzymeAtomicRMWOpLowering, CMemorySpaceCastOpLowering>(
-      typeConverter);
+               CStoreOpLowering, CSubViewOpLowering, AllocaScopeOpLowering,
+               CAtomicRMWOpLowering, CEnzymeAtomicRMWOpLowering,
+               CMemorySpaceCastOpLowering>(typeConverter);
   patterns.add<FillZeroOpLowering>(typeConverter);
   patterns.add<CMemcpyOpLowering>(typeConverter, backend);
   patterns.add<CMemsetOpLowering>(typeConverter, backend);
@@ -4899,13 +5092,202 @@ struct ConvertPolygeistToLLVMPass
           ConvertPolygeistToLLVMPass> {
   using ConvertPolygeistToLLVMBase::ConvertPolygeistToLLVMBase;
 
+  /// Creates the type converter lowering the ops nested in `scope`. Unless the
+  /// index-bitwidth option overrides it, the index bitwidth comes from the data
+  /// layout closest to `scope`, so a GPU module whose data layout sets a 32-bit
+  /// index lowers `index` to i32 even when the host lowers it to i64.
+  std::unique_ptr<LLVMTypeConverter>
+  createTypeConverter(Operation *scope,
+                      const DataLayoutAnalysis &dataLayoutAnalysis) const {
+    MLIRContext *ctx = scope->getContext();
+    LowerToLLVMOptions options(ctx, dataLayoutAnalysis.getAtOrAbove(scope));
+    options.useBarePtrCallConv = useBarePtrCallConv;
+    if (indexBitwidth != kDeriveIndexBitwidthFromDataLayout)
+      options.overrideIndexBitwidth(indexBitwidth);
+
+    options.dataLayout = llvm::DataLayout(this->dataLayout);
+
+    auto converter =
+        std::make_unique<LLVMTypeConverter>(ctx, options, &dataLayoutAnalysis);
+    // Override the default behavior for memrefs if requested.
+    if (useCStyleMemRef) {
+      LLVMTypeConverter *conv = converter.get();
+      conv->addConversion([conv](MemRefType type) -> std::optional<Type> {
+        auto elTy = convertMemrefElementTypeForLLVMPointer(type, *conv);
+        if (!elTy)
+          return Type();
+        return LLVM::LLVMPointerType::get(type.getContext(),
+                                          type.getMemorySpaceAsInt());
+      });
+      conv->addTargetMaterialization([](OpBuilder &builder, Type resultType,
+                                        ValueRange inputs, Location loc,
+                                        Type originalType) -> Value {
+        if (inputs.size() != 1)
+          return Value();
+
+        auto resPtrType = dyn_cast<LLVM::LLVMPointerType>(resultType);
+        auto inPtrType =
+            dyn_cast<LLVM::LLVMPointerType>(inputs.front().getType());
+        if (resPtrType && inPtrType &&
+            resPtrType.getAddressSpace() != inPtrType.getAddressSpace()) {
+          emitWarning(inputs.front().getLoc())
+              << "mismatched address space, emitting addrspacecast";
+          return LLVM::AddrSpaceCastOp::create(builder, loc, resultType,
+                                               inputs.front());
+        }
+        return Value();
+      });
+    }
+    addOpaquePointerConversion<gpu::AsyncTokenType>(*converter);
+    return converter;
+  }
+
+  /// Populates the patterns and legality shared by the host and the GPU module
+  /// lowerings.
+  void populateCommonConversion(LLVMTypeConverter &converter,
+                                RewritePatternSet &patterns,
+                                LLVMConversionTarget &target) const {
+    populatePolygeistToLLVMConversionPatterns(converter, patterns);
+    populateAffineToStdConversionPatterns(patterns);
+    populateSCFToControlFlowConversionPatterns(patterns);
+    // populateForBreakToWhilePatterns(patterns);
+    cf::populateControlFlowToLLVMConversionPatterns(converter, patterns);
+    if (useCStyleMemRef) {
+      populateCStyleMemRefLoweringPatterns(patterns, converter, backend);
+      populateCStyleFuncLoweringPatterns(patterns, converter);
+    } else {
+      populateFinalizeMemRefToLLVMConversionPatterns(converter, patterns);
+      populateFuncToLLVMConversionPatterns(converter, patterns);
+    }
+
+    ub::populateUBToLLVMConversionPatterns(converter, patterns);
+
+    // TODO use lower priority for libm pending
+    // https://github.com/llvm/llvm-project/pull/127291
+    populateMathToLLVMConversionPatterns(converter, patterns);
+    populateMathToLibmConversionPatterns(patterns);
+
+    populateOpenMPToLLVMConversionPatterns(converter, patterns);
+    arith::populateArithToLLVMConversionPatterns(converter, patterns);
+
+    patterns
+        .add<LLVMOpLowering, GlobalOpTypeConversion, ReturnOpTypeConversion>(
+            converter);
+    patterns.add<URLLVMOpLowering>(converter);
+
+    // Legality callback for operations that checks whether their operand and
+    // results types are converted.
+    LLVMTypeConverter *conv = &converter;
+    auto areAllTypesConverted = [conv](Operation *op) -> std::optional<bool> {
+      // Check if TyepAttrs got converted
+      for (auto &attr : op->getAttrs())
+        if (auto tyAttr = dyn_cast<TypeAttr>(attr.getValue()))
+          if (conv->convertType(tyAttr.getValue()) != tyAttr.getValue())
+            return std::nullopt;
+
+      SmallVector<Type> convertedResultTypes;
+      if (failed(
+              conv->convertTypes(op->getResultTypes(), convertedResultTypes)))
+        return std::nullopt;
+      SmallVector<Type> convertedOperandTypes;
+      if (failed(
+              conv->convertTypes(op->getOperandTypes(), convertedOperandTypes)))
+        return std::nullopt;
+
+      return convertedResultTypes == op->getResultTypes() &&
+             convertedOperandTypes == op->getOperandTypes();
+    };
+
+    configureOpenMPToLLVMConversionLegality(target, converter);
+    target.addIllegalOp<scf::ForOp, scf::IfOp, scf::ParallelOp, scf::WhileOp,
+                        scf::ExecuteRegionOp, func::FuncOp>();
+    target.addDynamicallyLegalDialect<LLVM::LLVMDialect>(areAllTypesConverted);
+    target.addDynamicallyLegalOp<LLVM::GlobalOp>(
+        [conv](LLVM::GlobalOp op) -> std::optional<bool> {
+          if (conv->convertType(op.getGlobalType()) == op.getGlobalType())
+            return true;
+          return std::nullopt;
+        });
+    target.addDynamicallyLegalOp<LLVM::ReturnOp>(
+        [conv, areAllTypesConverted](LLVM::ReturnOp op) -> std::optional<bool> {
+          // Outside global ops, defer to the normal type-based check. Note
+          // that the infrastructure will not do it automatically because
+          // per-op checks override dialect-level checks unconditionally.
+          if (!isa<LLVM::GlobalOp>(op->getParentOp()))
+            return areAllTypesConverted(op);
+
+          SmallVector<Type> convertedOperandTypes;
+          if (failed(conv->convertTypes(op->getOperandTypes(),
+                                        convertedOperandTypes)))
+            return std::nullopt;
+          return convertedOperandTypes == op->getOperandTypes();
+        });
+  }
+
+  /// Lowers the contents of `gpuModule` to LLVM with a type converter built
+  /// from the module's own data layout. The module is isolated from above and
+  /// only rewritten in place, so several modules can be lowered concurrently.
+  LogicalResult
+  lowerGPUModule(Operation *gpuModule,
+                 const DataLayoutAnalysis &dataLayoutAnalysis) const {
+    MLIRContext *ctx = gpuModule->getContext();
+    std::unique_ptr<LLVMTypeConverter> converter =
+        createTypeConverter(gpuModule, dataLayoutAnalysis);
+
+    // Lower the GPU intrinsics first and fold the result before the rest of
+    // the module.
+    {
+      RewritePatternSet patterns(ctx);
+      ConversionTarget target(*ctx);
+      if (useCStyleMemRef) {
+        populateCStyleGPUFuncLoweringPatterns(patterns, *converter, backend,
+                                              false);
+        if (backend == "cuda") {
+          target.addIllegalDialect<gpu::GPUDialect>();
+          target.addLegalOp<gpu::GPUModuleOp, gpu::GPUFuncOp, gpu::ReturnOp>();
+          target.addLegalDialect<NVVM::NVVMDialect, LLVM::LLVMDialect>();
+          target.addLegalOp<UnrealizedConversionCastOp>();
+        } else if (backend == "rocm") {
+          target.addIllegalDialect<gpu::GPUDialect>();
+          target.addLegalOp<gpu::GPUModuleOp, gpu::GPUFuncOp, gpu::ReturnOp>();
+          target.addLegalDialect<ROCDL::ROCDLDialect, LLVM::LLVMDialect>();
+          target.addLegalOp<UnrealizedConversionCastOp>();
+        }
+      }
+
+      if (failed(
+              applyPartialConversion(gpuModule, target, std::move(patterns))))
+        return gpuModule->emitError() << "failed to apply conversion patterns";
+      if (failed(applyPatternsGreedily(
+              gpuModule, {},
+              GreedyRewriteConfig()
+                  .enableFolding()
+                  .setRegionSimplificationLevel(
+                      GreedySimplifyRegionLevel::Normal))))
+        return gpuModule->emitError() << "failed to apply folding";
+    }
+
+    LLVMConversionTarget target(*ctx);
+    RewritePatternSet patterns(ctx);
+    populateCommonConversion(*converter, patterns, target);
+    // Insert our custom version of GPUFuncLowering
+    if (useCStyleMemRef)
+      populateCStyleGPUFuncLoweringPatterns(patterns, *converter, backend,
+                                            true);
+    // The host lowering registers the module itself with the runtime.
+    target.addLegalOp<gpu::GPUModuleOp>();
+    if (failed(applyPartialConversion(gpuModule, target, std::move(patterns))))
+      return gpuModule->emitError() << "failed to lower GPU module to LLVM";
+    return success();
+  }
+
   void convertModule(ModuleOp m, bool gpuModule) {
     const auto &dataLayoutAnalysis = getAnalysis<DataLayoutAnalysis>();
 
     if (m->walk([](enzymexla::AlternativesOp op) {
            emitError(op.getLoc())
-               << "Lowering of alternatives op not currently supported, set "
-                  "POLYGEIST_GPU_KERNEL_BLOCK_SIZE";
+               << "lowering of alternatives op not currently supported; set "
+                  "the block-size option of convert-parallel-to-gpu1";
            return WalkResult::interrupt();
          }).wasInterrupted()) {
       signalPassFailure();
@@ -4930,47 +5312,11 @@ struct ConvertPolygeistToLLVMPass
       }
     }
 
-    LowerToLLVMOptions options(&getContext(),
-                               dataLayoutAnalysis.getAtOrAbove(m));
-    // TODO need to tweak options.indexBitwidth in some cases? consult
-    // LowerGpuOpsToNVVMOpsPass
-    options.useBarePtrCallConv = useBarePtrCallConv;
-    if (indexBitwidth != kDeriveIndexBitwidthFromDataLayout)
-      options.overrideIndexBitwidth(indexBitwidth);
-
-    options.dataLayout = llvm::DataLayout(this->dataLayout);
-
-    // Define the type converter. Override the default behavior for memrefs if
-    // requested.
-    LLVMTypeConverter converter(&getContext(), options, &dataLayoutAnalysis);
-    if (useCStyleMemRef) {
-      converter.addConversion([&](MemRefType type) -> std::optional<Type> {
-        auto elTy = convertMemrefElementTypeForLLVMPointer(type, converter);
-        if (!elTy)
-          return Type();
-        return LLVM::LLVMPointerType::get(type.getContext(),
-                                          type.getMemorySpaceAsInt());
-      });
-      converter.addTargetMaterialization(
-          [&](OpBuilder &builder, Type resultType, ValueRange inputs,
-              Location loc, Type originalType) -> Value {
-            if (inputs.size() != 1)
-              return Value();
-
-            auto resPtrType = dyn_cast<LLVM::LLVMPointerType>(resultType);
-            auto inPtrType =
-                dyn_cast<LLVM::LLVMPointerType>(inputs.front().getType());
-            if (resPtrType && inPtrType &&
-                resPtrType.getAddressSpace() != inPtrType.getAddressSpace()) {
-              emitWarning(inputs.front().getLoc())
-                  << "mismatched address space, emitting addrspacecast";
-              return LLVM::AddrSpaceCastOp::create(builder, loc, resultType,
-                                                   inputs.front());
-            }
-            return Value();
-          });
-    }
-    addOpaquePointerConversion<gpu::AsyncTokenType>(converter);
+    // The host code is lowered with the data layout of the top-level module;
+    // each GPU module gets its own converter below.
+    std::unique_ptr<LLVMTypeConverter> hostConverter =
+        createTypeConverter(m, dataLayoutAnalysis);
+    LLVMTypeConverter &converter = *hostConverter;
 
     SmallVector<Operation *> gmods;
     m->walk([&](gpu::GPUModuleOp mod) { gmods.push_back(mod); });
@@ -4994,76 +5340,43 @@ struct ConvertPolygeistToLLVMPass
       (void)LLVM::lookupOrCreateFn(rewriter, m, launchFuncName, tys, i32);
     }
 
-    for (auto mod : gmods) {
+    std::string gpuTarget = backend;
+
+    // The host symbol each kernel registers under is decided while kernels are
+    // still gpu.func ops, and so is the registration of each GPU module with
+    // the runtime: lowering the modules turns their kernels into llvm.func ops.
+    HostStubNames hostStubNames;
+    if (useCStyleMemRef) {
+      hostStubNames = computeHostStubNames(m);
+
       RewritePatternSet patterns(&getContext());
-
-      // Insert our custom version of GPUFuncLowering
-      ConversionTarget target(*mod->getContext());
-      if (useCStyleMemRef) {
-        populateCStyleGPUFuncLoweringPatterns(patterns, converter, backend,
-                                              false);
-        if (backend == "cuda") {
-          target.addIllegalDialect<gpu::GPUDialect>();
-          target.addLegalOp<gpu::GPUModuleOp, gpu::GPUFuncOp, gpu::ReturnOp>();
-          target.addLegalDialect<NVVM::NVVMDialect, LLVM::LLVMDialect>();
-          target.addLegalOp<UnrealizedConversionCastOp>();
-        } else if (backend == "rocm") {
-          target.addIllegalDialect<gpu::GPUDialect>();
-          target.addLegalOp<gpu::GPUModuleOp, gpu::GPUFuncOp, gpu::ReturnOp>();
-          target.addLegalDialect<ROCDL::ROCDLDialect, LLVM::LLVMDialect>();
-          target.addLegalOp<UnrealizedConversionCastOp>();
-        }
-      }
-
-      ConversionConfig conversionConfig;
-      if (failed(applyPartialConversion(mod, target, std::move(patterns),
-                                        conversionConfig))) {
-        mod->emitError() << "failed to apply conversion patterns";
-        return signalPassFailure();
-      }
-      if (failed(applyPatternsGreedily(
-              mod, {},
-              GreedyRewriteConfig()
-                  .enableFolding()
-                  .setRegionSimplificationLevel(
-                      GreedySimplifyRegionLevel::Normal)))) {
-        mod->emitError() << "failed to apply folding";
+      patterns.add<ConvertGPUModuleOp>(converter, "gpu.binary", gpuTarget,
+                                       hostStubNames, cudaGetKernel);
+      ConversionTarget target(getContext());
+      target.addLegalDialect<LLVM::LLVMDialect>();
+      target.addDynamicallyLegalOp<gpu::GPUModuleOp>(
+          [](gpu::GPUModuleOp op) -> std::optional<bool> {
+            if (op->hasAttr("polygeist_stubs"))
+              return true;
+            return std::nullopt;
+          });
+      if (failed(applyPartialConversion(m, target, std::move(patterns)))) {
+        m->emitError() << "failed to register GPU modules with the runtime";
         return signalPassFailure();
       }
     }
+
+    // Each GPU module is lowered with its own type converter, so its index
+    // type follows its own data layout rather than the host's.
+    if (failed(
+            failableParallelForEach(&getContext(), gmods, [&](Operation *mod) {
+              return lowerGPUModule(mod, dataLayoutAnalysis);
+            })))
+      return signalPassFailure();
 
     LLVMConversionTarget target(getContext());
     RewritePatternSet patterns(&getContext());
-
-    std::string gpuTarget = backend;
-
-    populatePolygeistToLLVMConversionPatterns(converter, patterns);
-    populateAffineToStdConversionPatterns(patterns);
-    populateSCFToControlFlowConversionPatterns(patterns);
-    // populateForBreakToWhilePatterns(patterns);
-    cf::populateControlFlowToLLVMConversionPatterns(converter, patterns);
-    if (useCStyleMemRef) {
-      populateCStyleMemRefLoweringPatterns(patterns, converter, backend);
-      populateCStyleFuncLoweringPatterns(patterns, converter);
-    } else {
-      populateFinalizeMemRefToLLVMConversionPatterns(converter, patterns);
-      populateFuncToLLVMConversionPatterns(converter, patterns);
-    }
-
-    ub::populateUBToLLVMConversionPatterns(converter, patterns);
-
-    // TODO use lower priority for libm pending
-    // https://github.com/llvm/llvm-project/pull/127291
-    populateMathToLLVMConversionPatterns(converter, patterns);
-    populateMathToLibmConversionPatterns(patterns);
-
-    populateOpenMPToLLVMConversionPatterns(converter, patterns);
-    arith::populateArithToLLVMConversionPatterns(converter, patterns);
-
-    // Insert our custom version of GPUFuncLowering
-    if (useCStyleMemRef) {
-      populateCStyleGPUFuncLoweringPatterns(patterns, converter, backend, true);
-    }
+    populateCommonConversion(converter, patterns, target);
 
     if (backend == "cpu") {
       if (use_async)
@@ -5076,12 +5389,8 @@ struct ConvertPolygeistToLLVMPass
     }
     // Our custom versions of the gpu patterns
     if (useCStyleMemRef) {
-      auto hostStubNames = computeHostStubNames(m);
       patterns.add<ConvertLaunchFuncOpToGpuRuntimeCallPattern>(
           converter, "gpu.binary", gpuTarget, hostStubNames, cudaGetKernel);
-
-      patterns.add<ConvertGPUModuleOp>(converter, "gpu.binary", gpuTarget,
-                                       hostStubNames, cudaGetKernel);
       // patterns.add<LegalizeLaunchFuncOpPattern>(
       //     converter, /*kernelBarePtrCallConv*/ true,
       //     /*kernelIntersperseSizeCallConv*/ false);
@@ -5104,36 +5413,6 @@ struct ConvertPolygeistToLLVMPass
       patterns.add<ConvertXLAWrapperPattern<false>>(converter, gpuTarget);
     }
 
-    patterns
-        .add<LLVMOpLowering, GlobalOpTypeConversion, ReturnOpTypeConversion>(
-            converter);
-    patterns.add<URLLVMOpLowering>(converter);
-
-    // Legality callback for operations that checks whether their operand and
-    // results types are converted.
-    auto areAllTypesConverted = [&](Operation *op) -> std::optional<bool> {
-      // Check if TyepAttrs got converted
-      for (auto &attr : op->getAttrs())
-        if (auto tyAttr = dyn_cast<TypeAttr>(attr.getValue()))
-          if (converter.convertType(tyAttr.getValue()) != tyAttr.getValue())
-            return std::nullopt;
-
-      SmallVector<Type> convertedResultTypes;
-      if (failed(converter.convertTypes(op->getResultTypes(),
-                                        convertedResultTypes)))
-        return std::nullopt;
-      SmallVector<Type> convertedOperandTypes;
-      if (failed(converter.convertTypes(op->getOperandTypes(),
-                                        convertedOperandTypes)))
-        return std::nullopt;
-
-      return convertedResultTypes == op->getResultTypes() &&
-             convertedOperandTypes == op->getOperandTypes();
-    };
-
-    configureOpenMPToLLVMConversionLegality(target, converter);
-    target.addIllegalOp<scf::ForOp, scf::IfOp, scf::ParallelOp, scf::WhileOp,
-                        scf::ExecuteRegionOp, func::FuncOp>();
     if (preserveXLAFuncs) {
       // Functions belonging to the XLA host program (holding StableHLO or
       // taking/returning tensors) are kept as-is, body included. Functions
@@ -5180,33 +5459,9 @@ struct ConvertPolygeistToLLVMPass
             return xlaFuncs.contains(func);
           });
     }
-    target.addDynamicallyLegalDialect<LLVM::LLVMDialect>(areAllTypesConverted);
-    target.addDynamicallyLegalOp<LLVM::GlobalOp>(
-        [&](LLVM::GlobalOp op) -> std::optional<bool> {
-          if (converter.convertType(op.getGlobalType()) == op.getGlobalType())
-            return true;
-          return std::nullopt;
-        });
-    target.addDynamicallyLegalOp<gpu::GPUModuleOp>(
-        [&](gpu::GPUModuleOp op) -> std::optional<bool> {
-          if (op->hasAttr("polygeist_stubs"))
-            return true;
-          return std::nullopt;
-        });
-    target.addDynamicallyLegalOp<LLVM::ReturnOp>(
-        [&](LLVM::ReturnOp op) -> std::optional<bool> {
-          // Outside global ops, defer to the normal type-based check. Note
-          // that the infrastructure will not do it automatically because
-          // per-op checks override dialect-level checks unconditionally.
-          if (!isa<LLVM::GlobalOp>(op->getParentOp()))
-            return areAllTypesConverted(op);
-
-          SmallVector<Type> convertedOperandTypes;
-          if (failed(converter.convertTypes(op->getOperandTypes(),
-                                            convertedOperandTypes)))
-            return std::nullopt;
-          return convertedOperandTypes == op->getOperandTypes();
-        });
+    // The GPU modules are lowered above, each with its own type converter.
+    target.addLegalOp<gpu::GPUModuleOp>();
+    target.markOpRecursivelyLegal<gpu::GPUModuleOp>();
     /*
     target.addDynamicallyLegalOp<UnrealizedConversionCastOp>(
         [&](Operation *op) { return op->getOperand(0).getType() !=
@@ -5284,7 +5539,8 @@ struct ConvertPolygeistToLLVMPass
       });
     }
     if (StringRef(gpuTarget).starts_with("xla") || gpuTarget == "cpu") {
-      const char *toErase[] = {"cudaGetLastError", "cudaDeviceSynchronize"};
+      constexpr llvm::StringLiteral toErase[] = {
+          "cudaGetLastError", "cudaPeekAtLastError", "cudaDeviceSynchronize"};
       m->walk([=](LLVM::CallOp call) {
         if (auto callee = call.getCallee()) {
           for (auto e : toErase) {

@@ -11,6 +11,11 @@ module {
     return
   }
 
+  func.func @fadd_denormal(%p: !llvm.ptr, %v: f64) {
+    %old = llvm.atomicrmw ignore_denormal_mode fadd %p, %v monotonic <alignment = 8> : !llvm.ptr, f64
+    return
+  }
+
   func.func @add_seq_cst(%p: !llvm.ptr, %v: i32) {
     %old = llvm.atomicrmw add %p, %v seq_cst : !llvm.ptr, i32
     return
@@ -38,6 +43,12 @@ module {
 // CHECK:  func.func @fadd(%[[c1:.+]]: !llvm.ptr, %[[c2:.+]]: f64) {
 // CHECK-NEXT:  %[[c3:.+]] = "enzymexla.pointer2memref"(%[[c1]]) : (!llvm.ptr) -> memref<?xf64>
 // CHECK-NEXT:  %[[c4:.+]] = enzyme.affine_atomic_rmw addf %[[c2]], %[[c3]], (#map) [] monotonic <alignment = 8> : (f64, memref<?xf64>) -> f64
+// CHECK-NEXT:  return
+// CHECK-NEXT:  }
+
+// CHECK:  func.func @fadd_denormal(%[[c1:.+]]: !llvm.ptr, %[[c2:.+]]: f64) {
+// CHECK-NEXT:  %[[c3:.+]] = "enzymexla.pointer2memref"(%[[c1]]) : (!llvm.ptr) -> memref<?xf64>
+// CHECK-NEXT:  %[[c4:.+]] = enzyme.affine_atomic_rmw addf %[[c2]], %[[c3]], (#map) [] monotonic ignore_denormal_mode <alignment = 8> : (f64, memref<?xf64>) -> f64
 // CHECK-NEXT:  return
 // CHECK-NEXT:  }
 

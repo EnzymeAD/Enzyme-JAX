@@ -254,8 +254,7 @@ struct RaiseSinCos : public OpRewritePattern<math::SincosOp> {
   }
 };
 
-// stablehlo has no fused multiply-add, so the separate mul+add is the required
-// lowering for strict fma and the permitted one for fmuladd alike.
+// fmuladd only permits fusing, so the separate mul+add is a valid raising.
 template <typename SrcOp> struct RaiseMulAdd : public OpRewritePattern<SrcOp> {
   using OpRewritePattern<SrcOp>::OpRewritePattern;
 
@@ -267,6 +266,23 @@ template <typename SrcOp> struct RaiseMulAdd : public OpRewritePattern<SrcOp> {
     auto res = stablehlo::MulOp::create(rewriter, fma.getLoc(),
                                         fma.getOperand(0), fma.getOperand(1));
     rewriter.replaceOpWithNewOp<stablehlo::AddOp>(fma, res, fma.getOperand(2));
+    return success();
+  }
+};
+
+struct RaiseFma : public OpRewritePattern<math::FmaOp> {
+  using OpRewritePattern<math::FmaOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(math::FmaOp op,
+                                PatternRewriter &rewriter) const override {
+
+    Value x = op.getResult();
+    if (!isa<RankedTensorType>(x.getType()))
+      return failure();
+    auto res = stablehlo::FmaOp::create(rewriter, op.getLoc(), op.getOperand(0),
+                                        op.getOperand(1), op.getOperand(2));
+
+    rewriter.replaceOp(op, res);
     return success();
   }
 };
@@ -451,6 +467,55 @@ struct RaiseFPToSI : public OpRewritePattern<arith::FPToSIOp> {
   }
 };
 
+static bool isSupportedStablehloFloatType(Type type) {
+  return isa<Float4E2M1FNType, Float6E2M3FNType, Float6E3M2FNType,
+             Float8E3M4Type, Float8E4M3Type, Float8E4M3FNType,
+             Float8E4M3FNUZType, Float8E4M3B11FNUZType, Float8E5M2Type,
+             Float8E5M2FNUZType, Float8E5M3FNUType, Float8E8M0FNUType,
+             Float16Type, BFloat16Type, Float32Type, Float64Type>(type);
+}
+
+struct RaiseFPToUI : public OpRewritePattern<arith::FPToUIOp> {
+  using OpRewritePattern<arith::FPToUIOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::FPToUIOp op,
+                                PatternRewriter &rewriter) const override {
+    auto resultType = dyn_cast<RankedTensorType>(op.getType());
+    auto inputType = dyn_cast<RankedTensorType>(op.getIn().getType());
+    if (!resultType || !inputType ||
+        !isSupportedStablehloFloatType(inputType.getElementType()))
+      return failure();
+    auto elementType = cast<IntegerType>(resultType.getElementType());
+    unsigned width = elementType.getWidth();
+    if (!llvm::is_contained({1u, 2u, 4u, 8u, 16u, 32u, 64u}, width))
+      return failure();
+
+    // stablehlo.convert to i1 tests whether the float is non-zero (0.5 -> 1),
+    // whereas arith.fptoui truncates toward zero first (0.5 -> 0).
+    if (width == 1) {
+      auto ui8Type = RankedTensorType::get(
+          resultType.getShape(),
+          IntegerType::get(rewriter.getContext(), 8, IntegerType::Unsigned),
+          resultType.getEncoding());
+      Value truncated = stablehlo::ConvertOp::create(rewriter, op.getLoc(),
+                                                     ui8Type, op.getIn());
+      rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, resultType,
+                                                        truncated);
+      return success();
+    }
+
+    auto unsignedElementType =
+        IntegerType::get(rewriter.getContext(), width, IntegerType::Unsigned);
+    auto unsignedType = RankedTensorType::get(
+        resultType.getShape(), unsignedElementType, resultType.getEncoding());
+    Value unsignedResult = stablehlo::ConvertOp::create(
+        rewriter, op.getLoc(), unsignedType, op.getIn());
+    rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, resultType,
+                                                      unsignedResult);
+    return success();
+  }
+};
+
 struct RaiseSIToFP : public OpRewritePattern<arith::SIToFPOp> {
   using OpRewritePattern<arith::SIToFPOp>::OpRewritePattern;
 
@@ -477,16 +542,30 @@ struct RaiseUIToFP : public OpRewritePattern<arith::UIToFPOp> {
 
   LogicalResult matchAndRewrite(arith::UIToFPOp op,
                                 PatternRewriter &rewriter) const override {
-    if (!isa<RankedTensorType>(op->getResultTypes()[0]))
+    auto resultType = dyn_cast<RankedTensorType>(op.getType());
+    if (!resultType)
       return failure();
-    if (!cast<RankedTensorType>(op.getOperand().getType())
-             .getElementType()
-             .isInteger(1))
-      return failure();
+    auto inputType = cast<RankedTensorType>(op.getIn().getType());
+    auto elementType = cast<IntegerType>(inputType.getElementType());
 
-    rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(
-        op, op->getOperand(0),
-        cast<RankedTensorType>(op->getResult(0).getType()).getElementType());
+    // stablehlo.convert reads a signless integer as signed. That is the
+    // unsigned conversion for i1 (StableHLO treats it as a boolean, true -> 1)
+    // and for an operand the nneg flag promises has its sign bit clear.
+    if (elementType.getWidth() == 1 || op.getNonNeg()) {
+      rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, resultType,
+                                                        op.getIn());
+      return success();
+    }
+
+    // Otherwise reinterpret the bits as unsigned first, as RaiseExtUI does.
+    auto unsignedElementType = IntegerType::get(
+        rewriter.getContext(), elementType.getWidth(), IntegerType::Unsigned);
+    auto unsignedType = RankedTensorType::get(
+        inputType.getShape(), unsignedElementType, inputType.getEncoding());
+    Value unsignedInput = stablehlo::BitcastConvertOp::create(
+        rewriter, op.getLoc(), unsignedType, op.getIn());
+    rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, resultType,
+                                                      unsignedInput);
     return success();
   }
 };
@@ -781,11 +860,11 @@ struct ArithRaisingPass
           .add<RaiseBitcast, RaiseToConvert<arith::ConvertFOp>,
                RaiseToConvert<arith::TruncFOp>, RaiseToConvert<arith::ExtFOp>,
                RaiseExtUI, RaiseToConvert<arith::ExtSIOp>,
-               RaiseToConvert<arith::TruncIOp>, RaiseMulAdd<math::FmaOp>,
+               RaiseToConvert<arith::TruncIOp>, RaiseFma,
                RaiseMulAdd<enzymexla::FMulAddOp>, RaiseCopySign, RaiseTruncOp,
                RaiseLog10, RaiseMaxNumF, RaiseMinNumF, RaiseIsNaN,
-               RaiseConstant, RaiseFPToSI, RaiseSIToFP, RaiseUIToFP,
-               RaiseSelect, RaiseCmpI, RaiseSinCos>(context);
+               RaiseConstant, RaiseFPToSI, RaiseFPToUI, RaiseSIToFP,
+               RaiseUIToFP, RaiseSelect, RaiseCmpI, RaiseSinCos>(context);
 
     walkAndApplyPatterns(getOperation(), std::move(patterns));
   }

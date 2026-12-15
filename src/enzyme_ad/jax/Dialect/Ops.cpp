@@ -43,6 +43,7 @@
 
 #include "llvm/ADT/TypeSwitch.h"
 
+#include <limits>
 #include <numeric>
 
 #define DEBUG_TYPE "enzymexla"
@@ -223,12 +224,14 @@ template <>
 enzymexla::JITCallOp ReadOnlyArg<enzymexla::JITCallOp>::create(
     PatternRewriter &rewriter, enzymexla::JITCallOp launchOp,
     ArrayRef<Type> resTys, ArrayAttr outputAliases) const {
-  return enzymexla::JITCallOp::create(
+  auto newOp = enzymexla::JITCallOp::create(
       rewriter, launchOp.getLoc(), resTys, launchOp.getFn(),
       launchOp.getInputs(), launchOp.getBackendConfigAttr(),
       launchOp.getOperandLayoutsAttr(), launchOp.getArgAttrsAttr(),
       launchOp.getResAttrsAttr(), outputAliases,
       launchOp.getXlaSideEffectFreeAttr());
+  newOp->setDiscardableAttrs(launchOp->getDiscardableAttrDictionary());
+  return newOp;
 }
 
 template <>
@@ -917,7 +920,7 @@ void LoadStorePointer2MemrefGEP<enzyme::AtomicRMWOp>::createNewOp(
   rewriter.replaceOpWithNewOp<enzyme::AtomicRMWOp>(
       op, op.getResult().getType(), op.getKindAttr(), op.getOrderingAttr(),
       op.getValue(), baseMemref, idxs, op.getAlignmentAttr(),
-      op.getFastmathAttr());
+      op.getFastmathAttr(), op.getIgnoreDenormalModeAttr());
 }
 
 template <>
@@ -976,7 +979,7 @@ void LoadStorePointer2MemrefGEP<enzyme::AffineAtomicRMWOp>::createNewOp(
       op, op.getResult().getType(), op.getKindAttr(),
       enzyme::OrderingAttr::get(op.getContext(), op.getOrdering()),
       op.getValue(), baseMemref, idxs, op.getAlignmentAttr(),
-      op.getFastmathAttr());
+      op.getFastmathAttr(), op.getIgnoreDenormalModeAttr());
 }
 
 /// Simplify load (pointer2memref(x)) to llvm.load x
@@ -1330,7 +1333,7 @@ WrapOp::inferReturnTypes(MLIRContext * /*context*/,
     return failure();
 
   SmallVector<int64_t> resShape = llvm::to_vector(RT.getShape());
-  if (resShape[adaptor.getDimension()] != -1)
+  if (!ShapedType::isDynamic(resShape[adaptor.getDimension()]))
     resShape[adaptor.getDimension()] += adaptor.getLhs() + adaptor.getRhs();
   inferredReturnTypes.push_back(
       RankedTensorType::get(resShape, RT.getElementType()));
@@ -1370,7 +1373,7 @@ ExtendOp::inferReturnTypes(MLIRContext * /*context*/,
     return failure();
 
   SmallVector<int64_t> resShape = llvm::to_vector(RT.getShape());
-  if (resShape[adaptor.getDimension()] != -1)
+  if (!ShapedType::isDynamic(resShape[adaptor.getDimension()]))
     resShape[adaptor.getDimension()] += adaptor.getLhs() + adaptor.getRhs();
   inferredReturnTypes.push_back(
       RankedTensorType::get(resShape, RT.getElementType()));
@@ -1507,6 +1510,11 @@ LogicalResult JITRegionOp::verify() {
     return emitOpError() << "expects one operand_attrs entry per input, got "
                          << attrs.size() << " for " << getInputs().size()
                          << " inputs";
+  if (auto attrs = getArgAttrsAttr();
+      attrs && attrs.size() != getInputs().size())
+    return emitOpError() << "expects one arg_attrs entry per input, got "
+                         << attrs.size() << " for " << getInputs().size()
+                         << " inputs";
   if (auto attrs = getResultAttrsAttr();
       attrs && attrs.size() != getNumResults())
     return emitOpError() << "expects one result_attrs entry per result, got "
@@ -1537,15 +1545,25 @@ LogicalResult JITRegionOp::verify() {
   return success();
 }
 
-// The buffer of an input is dropped from the results when the result read
-// from it is unused.
+// As for a jit_call, an input is read only when the region never accesses its
+// buffer or its arg_attrs mark it readonly or readnone, so that the result
+// read from it is the input itself. A written buffer keeps its result even if
+// it is unused: its output_operand_alias is what tells XLA that the input is
+// updated in place.
 template <>
 BitVector
 ReadOnlyArg<JITRegionOp>::getReadOnlyOperands(JITRegionOp region) const {
+  ArrayAttr argAttrs = region.getArgAttrsAttr();
   BitVector readonly(region.getInputs().size(), false);
-  for (OpResult result : region.getResults())
-    readonly[region.getAliasedInputIndex(result.getResultNumber())] =
-        result.use_empty();
+  for (BlockArgument buffer : region.getBodyBlock()->getArguments()) {
+    unsigned input = buffer.getArgNumber();
+    auto attrs = argAttrs ? cast<DictionaryAttr>(argAttrs[input])
+                          : DictionaryAttr::get(region.getContext());
+    readonly[input] =
+        buffer.use_empty() ||
+        attrs.contains(LLVM::LLVMDialect::getReadonlyAttrName()) ||
+        attrs.contains(LLVM::LLVMDialect::getReadnoneAttrName());
+  }
   return readonly;
 }
 
@@ -1599,7 +1617,16 @@ ReadNoneArg<JITRegionOp>::matchAndRewrite(JITRegionOp region,
   if (deadInputs.none())
     return failure();
 
-  rewriter.modifyOpInPlace(region, [&] { body->eraseArguments(deadInputs); });
+  rewriter.modifyOpInPlace(region, [&] {
+    body->eraseArguments(deadInputs);
+    if (ArrayAttr argAttrs = region.getArgAttrsAttr()) {
+      SmallVector<Attribute> live;
+      for (auto [i, attr] : llvm::enumerate(argAttrs))
+        if (!deadInputs[i])
+          live.push_back(attr);
+      region.setArgAttrsAttr(rewriter.getArrayAttr(live));
+    }
+  });
   eraseInputs(region, deadInputs, rewriter);
   return success();
 }
@@ -3676,6 +3703,25 @@ void SubIndexOp::getCanonicalizationPatterns(RewritePatternSet &results,
 OpFoldResult RotateOp::fold(FoldAdaptor adaptor) {
   if (getAmount() == 0) {
     return getOperand();
+  }
+  if (auto prev = getOperand().getDefiningOp<RotateOp>();
+      prev && prev.getDimension() == getDimension()) {
+    auto type = dyn_cast<RankedTensorType>(getType());
+    int64_t dim = getDimension();
+    if (type && dim >= 0 && dim < type.getRank() && !type.isDynamicDim(dim)) {
+      int64_t size = type.getDimSize(dim);
+      if (size > 0 && size <= std::numeric_limits<int32_t>::max()) {
+        int64_t amount =
+            ((int64_t(prev.getAmount()) + int64_t(getAmount())) % size + size) %
+            size;
+        if (amount == 0) {
+          return prev.getOperand();
+        }
+        setOperand(prev.getOperand());
+        setAmount(static_cast<int32_t>(amount));
+        return getResult();
+      }
+    }
   }
   return nullptr;
 }
