@@ -23067,13 +23067,25 @@ static LogicalResult extractClampedGridExprFromAttr(DenseElementsAttr attr,
   return success();
 }
 
+/// Results of `extractClampedGridExpr` by (value, index vector dim, component),
+/// so that an index expression with several users is traced once rather than
+/// once per path leading to it.
+using ClampedGridMemo =
+    llvm::DenseMap<std::tuple<Value, int64_t, int64_t>, ClampedGridExpr>;
+
+static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
+                                            int64_t comp, ClampedGridExpr &out,
+                                            ClampedGridMemo &memo,
+                                            unsigned depth = 0);
+
 /// Traces component `comp` along `indexVectorDim` of StableHLO integer tensor
 /// `value` into a single-dimension `ClampedGridExpr` `out`. Returns failure if
 /// `value` is dynamic, exceeds the recursion depth, wraps its integer type, or
 /// cannot be expressed as a clamped-affine progression along at most one dim.
-static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
-                                            int64_t comp, ClampedGridExpr &out,
-                                            unsigned depth = 0) {
+static LogicalResult
+extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
+                           ClampedGridExpr &out, ClampedGridMemo &memo,
+                           unsigned depth) {
   if (depth > 64)
     return failure();
   auto tensorTy = dyn_cast<RankedTensorType>(value.getType());
@@ -23122,7 +23134,7 @@ static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
             cast<RankedTensorType>(input.getType()).getDimSize(indexVectorDim);
         if (remComp < inputSize)
           return extractClampedGridExpr(input, indexVectorDim, remComp, out,
-                                        depth + 1);
+                                        memo, depth + 1);
         remComp -= inputSize;
       }
       return failure();
@@ -23141,7 +23153,7 @@ static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
         continue;
       ClampedGridExpr piece;
       if (failed(extractClampedGridExpr(input, indexVectorDim, comp, piece,
-                                        depth + 1)))
+                                        memo, depth + 1)))
         return failure();
       if (piece.dim != -1 && piece.dim != catDim)
         return failure();
@@ -23265,7 +23277,7 @@ static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
     }
     ClampedGridExpr inner;
     if (failed(extractClampedGridExpr(bcast.getOperand(), innerDim, innerComp,
-                                      inner, depth + 1)))
+                                      inner, memo, depth + 1)))
       return failure();
     if (inner.dim < 0) {
       out = inner;
@@ -23310,7 +23322,7 @@ static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
     }
     ClampedGridExpr inner;
     if (failed(extractClampedGridExpr(reshape.getOperand(), innerVectorDim,
-                                      comp, inner, depth + 1)))
+                                      comp, inner, memo, depth + 1)))
       return failure();
     if (inner.dim < 0 || toNew[inner.dim] < 0) {
       out = ClampedGridExpr::makeConst(inner.axis.evalAt(0), inner.sawClamp);
@@ -23329,7 +23341,7 @@ static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
         !whole ? perm[indexVectorDim] : operandTy.getRank();
     ClampedGridExpr inner;
     if (failed(extractClampedGridExpr(transpose.getOperand(), innerVectorDim,
-                                      comp, inner, depth + 1)))
+                                      comp, inner, memo, depth + 1)))
       return failure();
     if (inner.dim < 0) {
       out = inner;
@@ -23351,7 +23363,7 @@ static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
             : 0;
     ClampedGridExpr inner;
     if (failed(extractClampedGridExpr(slice.getOperand(), indexVectorDim,
-                                      innerComp, inner, depth + 1)))
+                                      innerComp, inner, memo, depth + 1)))
       return failure();
     if (inner.dim < 0) {
       out = inner;
@@ -23396,13 +23408,13 @@ static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
       return success();
     }
     return extractClampedGridExpr(pad.getOperand(), indexVectorDim, comp - low,
-                                  out, depth + 1);
+                                  out, memo, depth + 1);
   }
 
   if (auto conv = value.getDefiningOp<stablehlo::ConvertOp>()) {
     ClampedGridExpr inner;
     if (failed(extractClampedGridExpr(conv.getOperand(), indexVectorDim, comp,
-                                      inner, depth + 1)))
+                                      inner, memo, depth + 1)))
       return failure();
     if (!axisFitsInIntType(inner.axis, intTy))
       return failure();
@@ -23413,7 +23425,7 @@ static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
   if (auto neg = value.getDefiningOp<stablehlo::NegOp>()) {
     ClampedGridExpr inner;
     if (failed(extractClampedGridExpr(neg.getOperand(), indexVectorDim, comp,
-                                      inner, depth + 1)))
+                                      inner, memo, depth + 1)))
       return failure();
     if (failed(inner.axis.mulConst(-1)) ||
         !axisFitsInIntType(inner.axis, intTy))
@@ -23428,9 +23440,9 @@ static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
   if (auto add = value.getDefiningOp<stablehlo::AddOp>()) {
     ClampedGridExpr lhs, rhs;
     if (failed(extractClampedGridExpr(add.getLhs(), indexVectorDim, comp, lhs,
-                                      depth + 1)) ||
+                                      memo, depth + 1)) ||
         failed(extractClampedGridExpr(add.getRhs(), indexVectorDim, comp, rhs,
-                                      depth + 1)))
+                                      memo, depth + 1)))
       return failure();
     bool sawClamp = lhs.sawClamp || rhs.sawClamp;
     if (lhs.dim < 0) {
@@ -23472,9 +23484,9 @@ static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
   if (auto sub = value.getDefiningOp<stablehlo::SubtractOp>()) {
     ClampedGridExpr lhs, rhs;
     if (failed(extractClampedGridExpr(sub.getLhs(), indexVectorDim, comp, lhs,
-                                      depth + 1)) ||
+                                      memo, depth + 1)) ||
         failed(extractClampedGridExpr(sub.getRhs(), indexVectorDim, comp, rhs,
-                                      depth + 1)))
+                                      memo, depth + 1)))
       return failure();
     bool sawClamp = lhs.sawClamp || rhs.sawClamp;
     if (rhs.dim < 0) {
@@ -23521,9 +23533,9 @@ static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
   if (auto mul = value.getDefiningOp<stablehlo::MulOp>()) {
     ClampedGridExpr lhs, rhs;
     if (failed(extractClampedGridExpr(mul.getLhs(), indexVectorDim, comp, lhs,
-                                      depth + 1)) ||
+                                      memo, depth + 1)) ||
         failed(extractClampedGridExpr(mul.getRhs(), indexVectorDim, comp, rhs,
-                                      depth + 1)))
+                                      memo, depth + 1)))
       return failure();
     bool sawClamp = lhs.sawClamp || rhs.sawClamp;
     if (lhs.dim < 0) {
@@ -23549,9 +23561,9 @@ static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
   if (auto shl = value.getDefiningOp<stablehlo::ShiftLeftOp>()) {
     ClampedGridExpr lhs, rhs;
     if (failed(extractClampedGridExpr(shl.getLhs(), indexVectorDim, comp, lhs,
-                                      depth + 1)) ||
+                                      memo, depth + 1)) ||
         failed(extractClampedGridExpr(shl.getRhs(), indexVectorDim, comp, rhs,
-                                      depth + 1)))
+                                      memo, depth + 1)))
       return failure();
     if (rhs.dim >= 0)
       return failure();
@@ -23572,9 +23584,9 @@ static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
   if (auto maxOp = value.getDefiningOp<stablehlo::MaxOp>()) {
     ClampedGridExpr lhs, rhs;
     if (failed(extractClampedGridExpr(maxOp.getLhs(), indexVectorDim, comp, lhs,
-                                      depth + 1)) ||
+                                      memo, depth + 1)) ||
         failed(extractClampedGridExpr(maxOp.getRhs(), indexVectorDim, comp, rhs,
-                                      depth + 1)))
+                                      memo, depth + 1)))
       return failure();
     if (lhs.dim < 0 && rhs.dim < 0) {
       out = ClampedGridExpr::makeConst(
@@ -23612,9 +23624,9 @@ static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
   if (auto minOp = value.getDefiningOp<stablehlo::MinOp>()) {
     ClampedGridExpr lhs, rhs;
     if (failed(extractClampedGridExpr(minOp.getLhs(), indexVectorDim, comp, lhs,
-                                      depth + 1)) ||
+                                      memo, depth + 1)) ||
         failed(extractClampedGridExpr(minOp.getRhs(), indexVectorDim, comp, rhs,
-                                      depth + 1)))
+                                      memo, depth + 1)))
       return failure();
     if (lhs.dim < 0 && rhs.dim < 0) {
       out = ClampedGridExpr::makeConst(
@@ -23657,12 +23669,12 @@ static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
     ClampedGridExpr minExpr, midExpr, maxExpr;
     if (failed(extractClampedGridExpr(clampOp.getMin(), indexVectorDim,
                                       boundComp(clampOp.getMin()), minExpr,
-                                      depth + 1)) ||
+                                      memo, depth + 1)) ||
         failed(extractClampedGridExpr(clampOp.getOperand(), indexVectorDim,
-                                      comp, midExpr, depth + 1)) ||
+                                      comp, midExpr, memo, depth + 1)) ||
         failed(extractClampedGridExpr(clampOp.getMax(), indexVectorDim,
                                       boundComp(clampOp.getMax()), maxExpr,
-                                      depth + 1)))
+                                      memo, depth + 1)))
       return failure();
     if (minExpr.dim >= 0 || maxExpr.dim >= 0)
       return failure();
@@ -23727,13 +23739,13 @@ static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
 
     ClampedGridExpr cmpLhs, cmpRhs, onTrue, onFalse;
     if (failed(extractClampedGridExpr(cmpOp.getLhs(), cmpIdxVecDim, cmpComp,
-                                      cmpLhs, depth + 1)) ||
+                                      cmpLhs, memo, depth + 1)) ||
         failed(extractClampedGridExpr(cmpOp.getRhs(), cmpIdxVecDim, cmpComp,
-                                      cmpRhs, depth + 1)) ||
+                                      cmpRhs, memo, depth + 1)) ||
         failed(extractClampedGridExpr(selectOp.getOnTrue(), indexVectorDim,
-                                      comp, onTrue, depth + 1)) ||
+                                      comp, onTrue, memo, depth + 1)) ||
         failed(extractClampedGridExpr(selectOp.getOnFalse(), indexVectorDim,
-                                      comp, onFalse, depth + 1)))
+                                      comp, onFalse, memo, depth + 1)))
       return failure();
 
     // Unsigned comparison on signed types matches signed ordering only when
@@ -23791,6 +23803,22 @@ static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
   }
 
   return failure();
+}
+
+static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
+                                            int64_t comp, ClampedGridExpr &out,
+                                            ClampedGridMemo &memo,
+                                            unsigned depth) {
+  auto key = std::make_tuple(value, indexVectorDim, comp);
+  if (auto it = memo.find(key); it != memo.end()) {
+    out = it->second;
+    return success();
+  }
+  if (failed(extractClampedGridExprImpl(value, indexVectorDim, comp, out, memo,
+                                        depth)))
+    return failure();
+  memo[key] = out;
+  return success();
 }
 
 /// Converts gather ops to slice ops in case we have a single set of constant
@@ -23909,13 +23937,15 @@ struct GatherOpCanon final
       assigned.set(opDim);
     }
 
+    ClampedGridMemo memo;
     for (auto [comp, opDim] : llvm::enumerate(startIndexMap)) {
       if (opDim < 0 || opDim >= operandRank || assigned[opDim])
         return failure();
       if (sliceSizes[opDim] != 1)
         return failure();
       ClampedGridExpr expr;
-      if (failed(extractClampedGridExpr(indices, indexVectorDim, comp, expr)))
+      if (failed(extractClampedGridExpr(indices, indexVectorDim, comp, expr,
+                                        memo)))
         return failure();
       auto range = expr.axis.getRange();
       if (!range || range->first < 0 ||

@@ -432,3 +432,74 @@ func.func @gather_slice_selects_component(%x: tensor<6x6xf32>) -> tensor<4x4xf32
 // CHECK: %[[EDGE:.+]] = stablehlo.slice %[[BOX]] [0:4, 2:3] : (tensor<4x3xf32>) -> tensor<4x1xf32>
 // CHECK: %[[CAT:.+]] = stablehlo.concatenate %[[BOX]], %[[EDGE]], dim = 1 : (tensor<4x3xf32>, tensor<4x1xf32>) -> tensor<4x4xf32>
 // CHECK: return %[[CAT]] : tensor<4x4xf32>
+
+// -----
+
+// An index operand with several users is traced once: without memoizing the
+// analysis, this chain of `v + v` takes 2^40 steps. The 5000 elements keep the
+// evaluating iota matcher (at most 4096) out of the way.
+func.func @gather_shared_index_operands(%x: tensor<5000xf32>) -> tensor<5000xf32> {
+  %v0 = stablehlo.iota dim = 0 : tensor<5000x1xi64>
+  %v1 = stablehlo.add %v0, %v0 : tensor<5000x1xi64>
+  %v2 = stablehlo.add %v1, %v1 : tensor<5000x1xi64>
+  %v3 = stablehlo.add %v2, %v2 : tensor<5000x1xi64>
+  %v4 = stablehlo.add %v3, %v3 : tensor<5000x1xi64>
+  %v5 = stablehlo.add %v4, %v4 : tensor<5000x1xi64>
+  %v6 = stablehlo.add %v5, %v5 : tensor<5000x1xi64>
+  %v7 = stablehlo.add %v6, %v6 : tensor<5000x1xi64>
+  %v8 = stablehlo.add %v7, %v7 : tensor<5000x1xi64>
+  %v9 = stablehlo.add %v8, %v8 : tensor<5000x1xi64>
+  %v10 = stablehlo.add %v9, %v9 : tensor<5000x1xi64>
+  %v11 = stablehlo.add %v10, %v10 : tensor<5000x1xi64>
+  %v12 = stablehlo.add %v11, %v11 : tensor<5000x1xi64>
+  %v13 = stablehlo.add %v12, %v12 : tensor<5000x1xi64>
+  %v14 = stablehlo.add %v13, %v13 : tensor<5000x1xi64>
+  %v15 = stablehlo.add %v14, %v14 : tensor<5000x1xi64>
+  %v16 = stablehlo.add %v15, %v15 : tensor<5000x1xi64>
+  %v17 = stablehlo.add %v16, %v16 : tensor<5000x1xi64>
+  %v18 = stablehlo.add %v17, %v17 : tensor<5000x1xi64>
+  %v19 = stablehlo.add %v18, %v18 : tensor<5000x1xi64>
+  %v20 = stablehlo.add %v19, %v19 : tensor<5000x1xi64>
+  %v21 = stablehlo.add %v20, %v20 : tensor<5000x1xi64>
+  %v22 = stablehlo.add %v21, %v21 : tensor<5000x1xi64>
+  %v23 = stablehlo.add %v22, %v22 : tensor<5000x1xi64>
+  %v24 = stablehlo.add %v23, %v23 : tensor<5000x1xi64>
+  %v25 = stablehlo.add %v24, %v24 : tensor<5000x1xi64>
+  %v26 = stablehlo.add %v25, %v25 : tensor<5000x1xi64>
+  %v27 = stablehlo.add %v26, %v26 : tensor<5000x1xi64>
+  %v28 = stablehlo.add %v27, %v27 : tensor<5000x1xi64>
+  %v29 = stablehlo.add %v28, %v28 : tensor<5000x1xi64>
+  %v30 = stablehlo.add %v29, %v29 : tensor<5000x1xi64>
+  %v31 = stablehlo.add %v30, %v30 : tensor<5000x1xi64>
+  %v32 = stablehlo.add %v31, %v31 : tensor<5000x1xi64>
+  %v33 = stablehlo.add %v32, %v32 : tensor<5000x1xi64>
+  %v34 = stablehlo.add %v33, %v33 : tensor<5000x1xi64>
+  %v35 = stablehlo.add %v34, %v34 : tensor<5000x1xi64>
+  %v36 = stablehlo.add %v35, %v35 : tensor<5000x1xi64>
+  %v37 = stablehlo.add %v36, %v36 : tensor<5000x1xi64>
+  %v38 = stablehlo.add %v37, %v37 : tensor<5000x1xi64>
+  %v39 = stablehlo.add %v38, %v38 : tensor<5000x1xi64>
+  %v40 = stablehlo.add %v39, %v39 : tensor<5000x1xi64>
+  %c0 = stablehlo.constant dense<0> : tensor<5000x1xi64>
+  %cmax = stablehlo.constant dense<4999> : tensor<5000x1xi64>
+  %lo = stablehlo.maximum %v40, %c0 : tensor<5000x1xi64>
+  %idx = stablehlo.minimum %lo, %cmax : tensor<5000x1xi64>
+  %g = "stablehlo.gather"(%x, %idx) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0],
+      start_index_map = [0],
+      index_vector_dim = 1
+    >,
+    indices_are_sorted = false,
+    slice_sizes = array<i64: 1>
+  }> : (tensor<5000xf32>, tensor<5000x1xi64>) -> tensor<5000xf32>
+  return %g : tensor<5000xf32>
+}
+
+// CHECK-LABEL: func.func @gather_shared_index_operands
+// CHECK-SAME: (%[[INPUT:.+]]: tensor<5000xf32>)
+// CHECK-NOT: stablehlo.gather
+// CHECK: %[[EDGE:.+]] = stablehlo.slice %[[INPUT]] [4999:5000] : (tensor<5000xf32>) -> tensor<1xf32>
+// CHECK: %[[REPEAT:.+]] = stablehlo.broadcast_in_dim %[[EDGE]], dims = [0] : (tensor<1xf32>) -> tensor<4999xf32>
+// CHECK: %[[CAT:.+]] = stablehlo.concatenate %{{.+}}, %[[REPEAT]], dim = 0
+// CHECK: return %[[CAT]] : tensor<5000xf32>
