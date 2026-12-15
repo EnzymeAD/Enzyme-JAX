@@ -57,6 +57,7 @@
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
@@ -11441,28 +11442,30 @@ struct ClampIotaConstSimplify
     // including when min > max (in which case the result is always max).
     Type elemTy = outTy.getElementType();
     if (auto intTy = dyn_cast<IntegerType>(elemTy)) {
+      bool isUns = intTy.isUnsignedInteger() || intTy.getWidth() == 1;
+      llvm::APSInt minV(minAttr.getSplatValue<APInt>(), isUns);
+      llvm::APSInt maxV(maxAttr.getSplatValue<APInt>(), isUns);
+      if (minV >= maxV) {
+        replaceWithBound(maxCst, maxAttr);
+        return success();
+      }
+      // `getProvableIntegerRange` represents ranges as signed 128-bit APInts
+      // and requires element widths <= 64.
       if (intTy.getWidth() > 64)
         return failure();
-      bool isUns = intTy.isUnsignedInteger() || intTy.getWidth() == 1;
-      auto to128 = [&](const APInt &v) -> APInt {
-        return isUns ? v.zext(128) : v.sext(128);
-      };
-      APInt minV = to128(minAttr.getSplatValue<APInt>());
-      APInt maxV = to128(maxAttr.getSplatValue<APInt>());
-      if (minV.sge(maxV)) {
+      auto [opLoRaw, opHiRaw] = enzyme::getProvableIntegerRange(operand);
+      llvm::APSInt opLo(opLoRaw, /*isUnsigned=*/false);
+      llvm::APSInt opHi(opHiRaw, /*isUnsigned=*/false);
+      if (llvm::APSInt::compareValues(opLo, maxV) >= 0) {
         replaceWithBound(maxCst, maxAttr);
         return success();
       }
-      auto [opLo, opHi] = enzyme::getProvableIntegerRange(operand);
-      if (opLo.sge(maxV)) {
-        replaceWithBound(maxCst, maxAttr);
-        return success();
-      }
-      if (opHi.sle(minV)) {
+      if (llvm::APSInt::compareValues(opHi, minV) <= 0) {
         replaceWithBound(minCst, minAttr);
         return success();
       }
-      if (minV.sle(opLo) && maxV.sge(opHi)) {
+      if (llvm::APSInt::compareValues(minV, opLo) <= 0 &&
+          llvm::APSInt::compareValues(maxV, opHi) >= 0) {
         rewriter.replaceOp(op, operand);
         return success();
       }
