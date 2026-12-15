@@ -20363,6 +20363,101 @@ struct SelectToLogical final
   }
 };
 
+// Canonicalizes integer `select(cmp(a, b), a, b)` (and broadcasted predicate
+// equivalents) into `stablehlo.maximum` / `stablehlo.minimum` when the
+// comparison's signedness matches the integer element type.
+struct SelectCompareToMinMax final
+    : CheckedOpRewritePattern<stablehlo::SelectOp, SelectCompareToMinMax> {
+  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+
+  static bool matchesOperand(Value selVal, Value cmpVal,
+                             stablehlo::BroadcastInDimOp predBcast,
+                             bool scalarPred) {
+    if (!predBcast && !scalarPred) {
+      if (selVal == cmpVal)
+        return true;
+    } else if (auto valBcast =
+                   selVal.getDefiningOp<stablehlo::BroadcastInDimOp>()) {
+      ArrayRef<int64_t> expectedDims =
+          predBcast ? predBcast.getBroadcastDimensions() : ArrayRef<int64_t>{};
+      if (valBcast.getOperand() == cmpVal &&
+          valBcast.getBroadcastDimensions() == expectedDims)
+        return true;
+    }
+    SplatElementsAttr selSplat, cmpSplat;
+    return matchPattern(selVal, m_Constant(&selSplat)) &&
+           matchPattern(cmpVal, m_Constant(&cmpSplat)) &&
+           selSplat.getSplatValue<APInt>() == cmpSplat.getSplatValue<APInt>();
+  }
+
+  LogicalResult matchAndRewriteImpl(stablehlo::SelectOp op,
+                                    PatternRewriter &rewriter) const {
+    auto resTy = dyn_cast<RankedTensorType>(op.getType());
+    auto intTy =
+        resTy ? dyn_cast<IntegerType>(resTy.getElementType()) : IntegerType();
+    if (!intTy || intTy.getWidth() < 2)
+      return failure();
+
+    Value pred = op.getPred();
+    auto predBcast = pred.getDefiningOp<stablehlo::BroadcastInDimOp>();
+    if (predBcast)
+      pred = predBcast.getOperand();
+    auto cmp = pred.getDefiningOp<stablehlo::CompareOp>();
+    if (!cmp)
+      return failure();
+
+    auto cmpElemTy =
+        cast<RankedTensorType>(cmp.getLhs().getType()).getElementType();
+    if (cmpElemTy != intTy)
+      return failure();
+
+    auto expectedCmpTy = intTy.isUnsigned()
+                             ? stablehlo::ComparisonType::UNSIGNED
+                             : stablehlo::ComparisonType::SIGNED;
+    if (getEffectiveComparisonType(cmp) != expectedCmpTy)
+      return failure();
+
+    using stablehlo::ComparisonDirection;
+    ComparisonDirection dir = cmp.getComparisonDirection();
+    if (dir != ComparisonDirection::LT && dir != ComparisonDirection::LE &&
+        dir != ComparisonDirection::GT && dir != ComparisonDirection::GE)
+      return failure();
+
+    bool scalarPred =
+        !predBcast &&
+        cast<RankedTensorType>(op.getPred().getType()).getRank() == 0 &&
+        resTy.getRank() > 0;
+    Value lhs = cmp.getLhs(), rhs = cmp.getRhs();
+    Value onTrue = op.getOnTrue(), onFalse = op.getOnFalse();
+
+    bool isLess =
+        dir == ComparisonDirection::LT || dir == ComparisonDirection::LE;
+    bool isMax = false;
+    if (matchesOperand(onTrue, lhs, predBcast, scalarPred) &&
+        matchesOperand(onFalse, rhs, predBcast, scalarPred)) {
+      // (lhs < rhs) ? lhs : rhs -> min; (lhs > rhs) ? lhs : rhs -> max
+      isMax = !isLess;
+    } else if (matchesOperand(onTrue, rhs, predBcast, scalarPred) &&
+               matchesOperand(onFalse, lhs, predBcast, scalarPred)) {
+      // (lhs < rhs) ? rhs : lhs -> max; (lhs > rhs) ? rhs : lhs -> min
+      isMax = isLess;
+    } else {
+      return failure();
+    }
+
+    auto shard = sdy::getShardingPerValue(op);
+    Operation *replacement =
+        isMax ? static_cast<Operation *>(stablehlo::MaxOp::create(
+                    rewriter, op.getLoc(), onTrue, onFalse))
+              : static_cast<Operation *>(stablehlo::MinOp::create(
+                    rewriter, op.getLoc(), onTrue, onFalse));
+    if (shard)
+      sdy::setShardings(replacement, shard);
+    rewriter.replaceOp(op, replacement->getResults());
+    return success();
+  }
+};
+
 struct AndPadPad final : CheckedOpRewritePattern<stablehlo::AndOp, AndPadPad> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
 
@@ -46680,6 +46775,7 @@ struct EnzymeHLOOptPass
              SliceReshapeSlice, ExponentialMinusOneFuse,
              ExponentialMinusOneAddFuse, SelectSelectCommonBranch,
              SelectKnownPredicateOperand>(context, PatternBenefit(65000));
+    patterns.add<SelectCompareToMinMax>(context, PatternBenefit(65000));
 
     patterns.add<IotaSimplify, BroadcastInDimSimplify, ConcatConstProp,
                  DynamicUpdateSliceConstProp, PadSimplify, ScatterConstFold,

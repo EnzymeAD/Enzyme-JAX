@@ -671,6 +671,7 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("compare_negate_const_simplify");
   list.push_back("compare_subtract_const_simplify");
   list.push_back("select_simplify");
+  list.push_back("select_compare_to_minmax<16>");
   list.push_back("select_select_same_cond");
   list.push_back("select_select_neg_cond");
   list.push_back("select_to_logical");
