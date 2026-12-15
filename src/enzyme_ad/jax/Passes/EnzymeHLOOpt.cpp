@@ -10576,16 +10576,18 @@ struct FmaSimplify
 // remainder itself.
 static bool dividendWithinDivisor(Value dividend, Value divisor) {
   auto ty = dyn_cast<RankedTensorType>(dividend.getType());
-  if (!ty || !isa<IntegerType>(ty.getElementType()))
+  auto intTy = ty ? dyn_cast<IntegerType>(ty.getElementType()) : IntegerType();
+  if (!intTy)
     return false;
   SplatElementsAttr c;
   if (!matchPattern(divisor, m_Constant(&c)))
     return false;
-  APInt cv = c.getSplatValue<APInt>();
-  if (!cv.sgt(0))
+  bool isUns = intTy.isUnsignedInteger() || intTy.getWidth() == 1;
+  llvm::APSInt cv(c.getSplatValue<APInt>(), isUns);
+  if (!cv.isStrictlyPositive())
     return false;
   auto [lo, hi] = enzyme::getProvableIntegerRange(dividend);
-  return lo.isNonNegative() && hi.slt(cv.sext(128));
+  return lo.isNonNegative() && hi < cv;
 }
 
 struct DivSimplify
@@ -19493,32 +19495,32 @@ struct CompareOpCanon final
       std::optional<bool> value;
       switch (direction) {
       case ComparisonDirection::LT:
-        if (ahi.slt(blo))
+        if (ahi < blo)
           value = true;
-        else if (alo.sge(bhi))
+        else if (alo >= bhi)
           value = false;
         break;
       case ComparisonDirection::LE:
-        if (ahi.sle(blo))
+        if (ahi <= blo)
           value = true;
-        else if (alo.sgt(bhi))
+        else if (alo > bhi)
           value = false;
         break;
       case ComparisonDirection::GT:
-        if (alo.sgt(bhi))
+        if (alo > bhi)
           value = true;
-        else if (ahi.sle(blo))
+        else if (ahi <= blo)
           value = false;
         break;
       case ComparisonDirection::GE:
-        if (alo.sge(bhi))
+        if (alo >= bhi)
           value = true;
-        else if (ahi.slt(blo))
+        else if (ahi < blo)
           value = false;
         break;
       case ComparisonDirection::EQ:
       case ComparisonDirection::NE:
-        if (ahi.slt(blo) || alo.sgt(bhi))
+        if (ahi < blo || alo > bhi)
           value = direction == ComparisonDirection::NE;
         break;
       }
@@ -46696,7 +46698,8 @@ private:
       if (!op->hasAttr("enzymexla.inbounds")) {
         auto [idxLo, idxHi] = enzyme::getProvableIntegerRange(indices);
         if (idxLo.isNegative() ||
-            idxHi.sgt(APInt(128, inputTy.getDimSize(0) - 1)))
+            llvm::APSInt::compareValues(
+                idxHi, llvm::APSInt::get(inputTy.getDimSize(0) - 1)) > 0)
           return failure();
       }
       auto scalarIndex =
