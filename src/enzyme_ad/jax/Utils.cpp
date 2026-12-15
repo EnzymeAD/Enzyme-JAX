@@ -5406,21 +5406,12 @@ mlir::enzyme::detectClampedAffineRamp(ArrayRef<int64_t> values) {
             .trySExtValue();
     if (!offsetOpt)
       return std::nullopt;
-    ClampedAffineAxis candidate;
-    candidate.numIters = numValues;
-    candidate.stride = candStride;
-    candidate.offset = *offsetOpt;
-    if (candStride > 0) {
-      if (prefixEnd > 0)
-        candidate.minBound = values[0];
-      if (suffixStart < numValues - 1)
-        candidate.maxBound = values[numValues - 1];
-    } else {
-      if (suffixStart < numValues - 1)
-        candidate.minBound = values[numValues - 1];
-      if (prefixEnd > 0)
-        candidate.maxBound = values[0];
-    }
+    // A clamped end need not repeat (`[0, 2, 5, 8]` is `max(3 * i - 1, 0)`),
+    // so seed both bounds from the endpoints; `normalize` drops whichever
+    // bound the ramp never reaches.
+    auto [lowerBound, upperBound] = std::minmax(values.front(), values.back());
+    ClampedAffineAxis candidate{numValues, candStride, *offsetOpt, lowerBound,
+                                upperBound};
     if (failed(candidate.normalize()))
       return std::nullopt;
     for (int64_t iterIdx = 0; iterIdx < numValues; ++iterIdx) {

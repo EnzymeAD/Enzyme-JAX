@@ -23344,11 +23344,11 @@ static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
   if (auto slice = value.getDefiningOp<stablehlo::SliceOp>()) {
     ArrayRef<int64_t> starts = slice.getStartIndices();
     ArrayRef<int64_t> strides = slice.getStrides();
-    int64_t innerComp = comp;
-    if (!whole)
-      innerComp = starts[indexVectorDim] + comp * strides[indexVectorDim];
-    else if (indexVectorDim < rank && starts[indexVectorDim] != 0)
-      return failure();
+    // A slice down to one entry along the index vector dim selects that entry.
+    int64_t innerComp =
+        indexVectorDim < rank
+            ? starts[indexVectorDim] + comp * strides[indexVectorDim]
+            : 0;
     ClampedGridExpr inner;
     if (failed(extractClampedGridExpr(slice.getOperand(), indexVectorDim,
                                       innerComp, inner, depth + 1)))
@@ -23650,13 +23650,19 @@ static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
   }
 
   if (auto clampOp = value.getDefiningOp<stablehlo::ClampOp>()) {
+    // A scalar bound applies to every component of the index vector.
+    auto boundComp = [&](Value bound) {
+      return cast<RankedTensorType>(bound.getType()).getRank() == 0 ? 0 : comp;
+    };
     ClampedGridExpr minExpr, midExpr, maxExpr;
-    if (failed(extractClampedGridExpr(clampOp.getMin(), indexVectorDim, comp,
-                                      minExpr, depth + 1)) ||
+    if (failed(extractClampedGridExpr(clampOp.getMin(), indexVectorDim,
+                                      boundComp(clampOp.getMin()), minExpr,
+                                      depth + 1)) ||
         failed(extractClampedGridExpr(clampOp.getOperand(), indexVectorDim,
                                       comp, midExpr, depth + 1)) ||
-        failed(extractClampedGridExpr(clampOp.getMax(), indexVectorDim, comp,
-                                      maxExpr, depth + 1)))
+        failed(extractClampedGridExpr(clampOp.getMax(), indexVectorDim,
+                                      boundComp(clampOp.getMax()), maxExpr,
+                                      depth + 1)))
       return failure();
     if (minExpr.dim >= 0 || maxExpr.dim >= 0)
       return failure();
@@ -23814,7 +23820,8 @@ struct GatherOpCanon final
   /// Rewrites a `stablehlo.gather` whose start indices are per-axis
   /// clamped-affine functions of distinct grid dimensions into `slice`,
   /// optional edge `broadcast_in_dim` and `concatenate`, and optional `reverse`
-  /// or `broadcast_in_dim`.
+  /// or `broadcast_in_dim`, carrying the gather's `sdy.sharding` over to the
+  /// result.
   LogicalResult
   tryRewriteGatherWithClampedIotaIndexing(stablehlo::GatherOp op,
                                           PatternRewriter &rewriter) const {
@@ -23975,20 +23982,18 @@ struct GatherOpCanon final
 
     if (static_cast<int64_t>(keptShape.size()) != operandRank)
       view = stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), view, keptShape);
+    view = stablehlo::BroadcastInDimOpCreate(rewriter, op.getLoc(), view,
+                                             outTy.getShape(), broadcastDims);
 
-    bool isIdentity = (view.getType() == outTy);
-    if (isIdentity) {
-      for (int64_t dimIdx = 0; dimIdx < outRank; ++dimIdx) {
-        if (broadcastDims[dimIdx] != dimIdx) {
-          isIdentity = false;
-          break;
-        }
-      }
-    }
-    if (!isIdentity) {
-      view = stablehlo::BroadcastInDimOp::create(
-          rewriter, op.getLoc(), outTy, view,
-          rewriter.getDenseI64ArrayAttr(broadcastDims));
+    if (auto sharding = sdy::getShardingPerValue(op)) {
+      // A view without uses was created above and takes the gather's sharding.
+      // Otherwise every step folded to an existing value, which is only a
+      // replacement if it already carries that sharding; nothing was built in
+      // that case, so failing leaves no dead ops behind.
+      if (view.use_empty())
+        sdy::setShardings(view.getDefiningOp(), sharding);
+      else if (sdy::getSharding(view) != sharding.getSharding(0))
+        return failure();
     }
 
     rewriter.replaceOp(op, view);
