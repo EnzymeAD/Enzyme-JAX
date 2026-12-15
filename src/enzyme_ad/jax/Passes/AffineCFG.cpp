@@ -189,19 +189,28 @@ static LoweredDiv matchLoweredDiv(Value v, Value &lhs, Value &rhs) {
     return LoweredDiv::FloorDiv;
   }
   if (cmp.getPredicate() == CmpIPredicate::sle) {
-    // x ceildiv c: select(x <= 0, 0 - ((0 - x) divsi c), (x - 1) divsi c + 1).
-    auto negatedQuotient = sel.getTrueValue().getDefiningOp<SubIOp>();
+    // x ceildiv c:
+    //   new: select(x <= 0, x divsi c, (x - 1) divsi c + 1)
+    //   old: select(x <= 0, 0 - ((0 - x) divsi c), (x - 1) divsi c + 1)
     auto incrementedQuotient = sel.getFalseValue().getDefiningOp<AddIOp>();
-    if (!negatedQuotient || !incrementedQuotient ||
-        !isConstantInt(negatedQuotient.getLhs(), 0) ||
-        !isConstantInt(incrementedQuotient.getRhs(), 1))
+    if (!incrementedQuotient || !isConstantInt(incrementedQuotient.getRhs(), 1))
       return LoweredDiv::None;
-    auto quotient = negatedQuotient.getRhs().getDefiningOp<DivSIOp>();
+    DivSIOp quotient;
+    int64_t negSign = 1;
+    if (auto directQuotient = sel.getTrueValue().getDefiningOp<DivSIOp>()) {
+      quotient = directQuotient;
+      negSign = 1;
+    } else if (auto negatedQuotient =
+                   sel.getTrueValue().getDefiningOp<SubIOp>();
+               negatedQuotient && isConstantInt(negatedQuotient.getLhs(), 0)) {
+      quotient = negatedQuotient.getRhs().getDefiningOp<DivSIOp>();
+      negSign = -1;
+    }
     if (!quotient || incrementedQuotient.getLhs() != quotient.getResult())
       return LoweredDiv::None;
     auto dividend = quotient.getLhs().getDefiningOp<SelectOp>();
     if (!dividend || dividend.getCondition() != cmp.getResult() ||
-        !isLinearIn(dividend.getTrueValue(), x, -1, 0) ||
+        !isLinearIn(dividend.getTrueValue(), x, negSign, 0) ||
         !isLinearIn(dividend.getFalseValue(), x, 1, -1))
       return LoweredDiv::None;
     lhs = x;
@@ -2214,15 +2223,22 @@ LogicalResult raiseAtomicRMW(Op rmw, PatternRewriter &rewriter) {
   assert(map.getNumInputs() == operands.size());
   auto alignment = rmw->template getAttrOfType<IntegerAttr>(
       memref::AllocOp::getAlignmentAttrStrName());
-  // The enzyme atomic names an ordering and the memref one does not. What
-  // memref.atomic_rmw means on its own is what its lowering gives it, which
-  // upstream MemRefToLLVM makes acq_rel.
+  // The enzyme atomic names an ordering, fast-math flags and a denormal flag,
+  // and the memref one does not. What memref.atomic_rmw means on its own is
+  // what its lowering gives it, which upstream MemRefToLLVM makes acq_rel,
+  // without flags.
   enzyme::Ordering ordering = enzyme::Ordering::acq_rel;
-  if constexpr (std::is_same_v<Op, enzyme::AtomicRMWOp>)
+  arith::FastMathFlags fastmath = arith::FastMathFlags::none;
+  bool ignoreDenormalMode = false;
+  if constexpr (std::is_same_v<Op, enzyme::AtomicRMWOp>) {
     ordering = rmw.getOrdering();
+    fastmath = rmw.getFastmath();
+    ignoreDenormalMode = rmw.getIgnoreDenormalMode();
+  }
   auto affineLoad = enzyme::AffineAtomicRMWOp::create(
       rewriter, rmw.getLoc(), rmw.getValue().getType(), rmw.getKind(), ordering,
-      rmw.getValue(), rmw.getMemref(), operands, map, alignment);
+      rmw.getValue(), rmw.getMemref(), operands, map, alignment, fastmath,
+      ignoreDenormalMode);
   rmw.getResult().replaceAllUsesWith(affineLoad.getResult());
   rewriter.eraseOp(rmw);
   return success();

@@ -565,7 +565,6 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("binop_const_simplify");
   list.push_back("bitcast_convert_cancellation");
   list.push_back("not_select_simplify");
-  list.push_back("common_compare_expression_rewrite");
   list.push_back("compare_select_simplify");
   list.push_back("while_simplify<1>(1)");
   list.push_back("if_remove_unused");
@@ -617,7 +616,6 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("select_comp_iota_to_dus");
   list.push_back("compare_cleanup");
   list.push_back("broadcast_compare");
-  list.push_back("not_compare");
   list.push_back("broadcast_iota");
   list.push_back("cse_iota");
   list.push_back("compare_iota_const_simplify");
@@ -628,7 +626,6 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("select_select_common_branch");
   list.push_back("select_known_predicate_operand");
   list.push_back("reshuffle_ands_compares");
-  list.push_back("square_abs_simplify");
   list.push_back("divide_divide_simplify");
   list.push_back("concat_reshape_slice");
   list.push_back("concat_broadcast_slice");
@@ -674,6 +671,7 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("compare_negate_const_simplify");
   list.push_back("compare_subtract_const_simplify");
   list.push_back("select_simplify");
+  list.push_back("select_compare_to_minmax<16>");
   list.push_back("select_select_same_cond");
   list.push_back("select_select_neg_cond");
   list.push_back("select_to_logical");
@@ -823,7 +821,7 @@ static void addLoopRaisingPasses(std::vector<std::string> &list) {
   list.push_back("greedy_while_loop_batch_fission");
   list.push_back("while_elementwise_reduction_to_reduce");
   list.push_back("remove_loop_carried_dependencies_from_while_load_operations");
-  list.push_back("parallel_while_to_batched_scatter");
+  list.push_back("parallel_while_to_batched_scatter<2>");
 }
 
 static void addLICMPasses(std::vector<std::string> &list,
@@ -1091,6 +1089,9 @@ static void addNoNanPasses(std::vector<std::string> &list, bool noNan) {
   list.push_back(passWithArg("no_nan_compare_abs", noNan));
   list.push_back(passWithArg("abs_of_exp_simplify", noNan));
   list.push_back(passWithBenefitAndArg("dot_general_simplify", 16, noNan));
+  list.push_back(passWithArg("not_compare", noNan));
+  list.push_back(passWithArg("common_compare_expression_rewrite", noNan));
+  list.push_back(passWithArg("square_abs_simplify", noNan));
 }
 
 static void addAllFinitePasses(std::vector<std::string> &list) {

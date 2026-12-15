@@ -148,6 +148,7 @@ struct FoldMpiWaitOp : public OpRewritePattern<comm::MpiWaitOp> {
       rewriter.create<comm::MpiSendOp>(isend.getLoc(), isend.getBuffer(),
                                        isend.getDest(), isend.getTag(),
                                        isend.getComm());
+      rewriter.replaceAllUsesWith(isend.getAliasedBuffer(), isend.getBuffer());
       rewriter.eraseOp(isend);
       return success();
     }
@@ -213,15 +214,13 @@ struct FoldMpiWaitallOp : public OpRewritePattern<comm::MpiWaitallOp> {
           op, "expected mpi.waitall to have at least one associated mpi.isend "
               "or mpi.irecv");
 
-    SmallVector<Operation *> orderedProducers;
-    for (Operation &candidate : *block) {
-      for (Operation *producer : producers) {
-        if (&candidate == producer) {
-          orderedProducers.push_back(producer);
-          break;
-        }
-      }
-    }
+    SmallVector<Operation *> orderedProducers = producers;
+    llvm::sort(orderedProducers, [](Operation *lhs, Operation *rhs) {
+      return lhs->isBeforeInBlock(rhs);
+    });
+    orderedProducers.erase(
+        std::unique(orderedProducers.begin(), orderedProducers.end()),
+        orderedProducers.end());
 
     // Don't allow unrelated communication between the first request producer
     // and mpi.waitall.
@@ -299,6 +298,9 @@ struct FoldMpiWaitallOp : public OpRewritePattern<comm::MpiWaitallOp> {
     for (auto [buffer, result] :
          llvm::zip_equal(receivedBuffers, group.getResults()))
       rewriter.replaceAllUsesWith(buffer, result);
+    // The sends are blocking now, so the aliased buffers are the original ones.
+    for (comm::MpiIsendOp isend : isends)
+      rewriter.replaceAllUsesWith(isend.getAliasedBuffer(), isend.getBuffer());
     for (Operation *producer : llvm::reverse(orderedProducers))
       rewriter.eraseOp(producer);
     return success();

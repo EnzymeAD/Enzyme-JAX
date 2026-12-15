@@ -35,3 +35,23 @@ func.func @yield_refined(%x: tensor<1xi8>, %n: tensor<i64>) -> tensor<1xi8> {
 // CHECK-NEXT:    }
 // CHECK-NEXT:    return %0#1 : tensor<1xi8>
 // CHECK-NEXT:  }
+
+// When the refined dynamic_pad is returned directly by func.return,
+// stablehlo::refineReturnTypes inserts an unrealized_conversion_cast after the
+// op and leaves the rewriter insertion point after that cast. DynamicPadToPad
+// must reset the insertion point to the op so stablehlo.pad precedes the cast.
+func.func @return_refined(%x: tensor<2xi8>) -> tensor<?xi8> {
+  %z = stablehlo.constant dense<0> : tensor<i8>
+  %low = stablehlo.constant dense<1> : tensor<1xi64>
+  %high = stablehlo.constant dense<2> : tensor<1xi64>
+  %interior = stablehlo.constant dense<0> : tensor<1xi64>
+  %p = stablehlo.dynamic_pad %x, %z, %low, %high, %interior : (tensor<2xi8>, tensor<i8>, tensor<1xi64>, tensor<1xi64>, tensor<1xi64>) -> tensor<?xi8>
+  return %p : tensor<?xi8>
+}
+
+// CHECK-LABEL: func.func @return_refined(%arg0: tensor<2xi8>) -> tensor<?xi8> {
+// CHECK-NEXT:    %[[Z:.+]] = stablehlo.constant dense<0> : tensor<i8>
+// CHECK-NEXT:    %[[PAD:.+]] = stablehlo.pad %arg0, %[[Z]], low = [1], high = [2], interior = [0] : (tensor<2xi8>, tensor<i8>) -> tensor<5xi8>
+// CHECK-NEXT:    %[[CAST:.+]] = builtin.unrealized_conversion_cast %[[PAD]] : tensor<5xi8> to tensor<?xi8>
+// CHECK-NEXT:    return %[[CAST]] : tensor<?xi8>
+// CHECK-NEXT:  }

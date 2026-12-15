@@ -3008,12 +3008,12 @@ gdgo->erase();
           if (target)
             gmod.setTargetsAttr(ArrayAttr::get(gmod.getContext(), target));
 
-          // Set index type size to 32 bits
           MLIRContext *ctx = gmod.getContext();
           DataLayoutSpecInterface dataLayout = DataLayoutSpecAttr::get(
-              ctx, {DataLayoutEntryAttr::get(
-                       IndexType::get(ctx),
-                       IntegerAttr::get(IntegerType::get(ctx, 64), 32))});
+              ctx,
+              {DataLayoutEntryAttr::get(
+                  IndexType::get(ctx),
+                  IntegerAttr::get(IntegerType::get(ctx, 64), indexBitwidth))});
           // gpuModule->setAttr(
           //     LLVM::LLVMDialect::getDataLayoutAttrName(),
           //     deviceModule->getAttr(LLVM::LLVMDialect::getDataLayoutAttrName()));

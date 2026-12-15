@@ -4487,11 +4487,11 @@ Value sliceTransposeHelper(stablehlo::TransposeOp transpose,
 Value sliceTransposeHelper(stablehlo::TransposeOp transpose,
                            PatternRewriter &rewriter,
                            stablehlo::DynamicUpdateSliceOp op) {
-  auto newUpdate =
-      TransposeOpCreate(rewriter, transpose->getLoc(), op.getUpdate(),
-                        transpose.getPermutation());
+  auto inversePermutation = getInversePermutation(transpose.getPermutation());
+  auto newUpdate = TransposeOpCreate(rewriter, transpose->getLoc(),
+                                     op.getUpdate(), inversePermutation);
   SmallVector<Value> starts;
-  for (auto ind : getInversePermutation(transpose.getPermutation())) {
+  for (auto ind : inversePermutation) {
     starts.push_back(op.getStartIndices()[ind]);
   }
   return stablehlo::DynamicUpdateSliceOp::create(

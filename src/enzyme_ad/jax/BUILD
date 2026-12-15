@@ -189,6 +189,7 @@ cc_library(
         "@llvm-project//clang:parse",
         "@llvm-project//clang:sema",
         "@llvm-project//clang:serialization",
+        "@llvm-project//llvm:Analysis",
         "@llvm-project//llvm:AsmParser",
         "@llvm-project//llvm:CodeGen",
         "@llvm-project//llvm:Core",
@@ -1063,6 +1064,24 @@ gentbl_cc_library(
 )
 
 cc_library(
+    name = "BlockOpOrder",
+    srcs = ["BlockOpOrder.cpp"],
+    hdrs = ["BlockOpOrder.h"],
+    copts = [
+        "-Werror=implicit-fallthrough",
+        "-Werror=switch",
+        "-Werror=unused-variable",
+        "-Werror=unused-result",
+        "-Werror=unused-but-set-variable",
+        "-Werror=return-type",
+    ],
+    deps = [
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+    ],
+)
+
+cc_library(
     name = "CheckedRewrite",
     hdrs = ["CheckedRewrite.h"],
     deps = [
@@ -1648,6 +1667,7 @@ cc_library(
     ] + triton_copts + if_cuda(["-DENZYMEJAX_CUDA=1"]),
     visibility = ["//visibility:public"],
     deps = [
+        ":BlockOpOrder",
         ":CheckedRewrite",
         ":CommPassesIncGen",
         ":CudaTileExtDialect",
@@ -1906,6 +1926,7 @@ cc_library(
                "@llvm-project//mlir:LLVMCommonConversion",
                "@llvm-project//mlir:Transforms",
                "@llvm-project//mlir:PDLDialect",
+               "@llvm-project//mlir:QuantOps",
            ] + if_triton +
            if_z3 + [
         # Shardy stuff

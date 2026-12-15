@@ -64,7 +64,7 @@ def MpiSendOp : Comm_Op<"mpi.send", []> {
   let assemblyFormat = "operands attr-dict `:` type(operands)";
 }
 
-def MpiIsendOp : Comm_Op<"mpi.isend", []> {
+def MpiIsendOp : Comm_Op<"mpi.isend", [AllTypesMatch<["buffer", "aliasedBuffer"]>]> {
   let summary = "Equivalent to `MPI_Isend`";
 
   // TODO add optional `count` operand for dynamic-shaped tensors?
@@ -75,7 +75,10 @@ def MpiIsendOp : Comm_Op<"mpi.isend", []> {
     MpiComm : $comm
   );
 
-  let results = (outs MpiRequest : $request);
+  let results = (outs
+    AnyTensor : $aliasedBuffer,
+    MpiRequest : $request
+  );
   let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
 }
 

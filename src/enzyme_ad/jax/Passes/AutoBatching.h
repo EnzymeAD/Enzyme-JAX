@@ -1,5 +1,6 @@
 #pragma once
 
+#include "src/enzyme_ad/jax/BlockOpOrder.h"
 #include "src/enzyme_ad/jax/CheckedRewrite.h"
 #include "src/enzyme_ad/jax/Implementations/WhileLoopInfo.h"
 #include "src/enzyme_ad/jax/Utils.h"
@@ -125,8 +126,10 @@ struct SliceToBatchBase
 
   SliceToBatchBase(
       std::function<mlir::Operation *(mlir::Operation *)> isValidTargetOp,
-      mlir::MLIRContext *ctx, mlir::PatternBenefit benefit = 1)
-      : Base(ctx, benefit), isValidTargetOp(isValidTargetOp) {}
+      mlir::MLIRContext *ctx, mlir::PatternBenefit benefit = 1,
+      mlir::enzyme::BlockOpOrder *blockOrder = nullptr)
+      : Base(ctx, benefit), isValidTargetOp(isValidTargetOp),
+        blockOrder(blockOrder) {}
 
   llvm::LogicalResult
   matchAndRewriteImpl(mlir::stablehlo::SliceOp sliceOp,
@@ -134,21 +137,24 @@ struct SliceToBatchBase
 
 protected:
   std::function<mlir::Operation *(mlir::Operation *)> isValidTargetOp;
+  mlir::enzyme::BlockOpOrder *blockOrder = nullptr;
 };
 
 template <typename OpTy> struct SliceToBatch : public SliceToBatchBase {
-  SliceToBatch(mlir::MLIRContext *ctx, mlir::PatternBenefit benefit = 1)
+  SliceToBatch(mlir::MLIRContext *ctx, mlir::PatternBenefit benefit = 1,
+               mlir::enzyme::BlockOpOrder *blockOrder = nullptr)
       : SliceToBatchBase(
             [](mlir::Operation *op) -> mlir::Operation * {
               return llvm::dyn_cast_or_null<OpTy>(op);
             },
-            ctx, benefit) {}
+            ctx, benefit, blockOrder) {}
 };
 
 template <typename OpTy>
 struct SliceToBatchWithReshapeLikeCheck : public SliceToBatchBase {
-  SliceToBatchWithReshapeLikeCheck(mlir::MLIRContext *ctx,
-                                   mlir::PatternBenefit benefit = 1)
+  SliceToBatchWithReshapeLikeCheck(
+      mlir::MLIRContext *ctx, mlir::PatternBenefit benefit = 1,
+      mlir::enzyme::BlockOpOrder *blockOrder = nullptr)
       : SliceToBatchBase(
             [](mlir::Operation *op) -> mlir::Operation * {
               if (!op) {
@@ -161,20 +167,23 @@ struct SliceToBatchWithReshapeLikeCheck : public SliceToBatchBase {
               }
               return nullptr;
             },
-            ctx, benefit) {}
+            ctx, benefit, blockOrder) {}
 };
 
 template <typename OpTy>
 struct SliceToBatchReduceLike : public SliceToBatchBase {
   SliceToBatchReduceLike(mlir::MLIRContext *ctx,
-                         mlir::PatternBenefit benefit = 1)
-      : SliceToBatchBase(checkValidReduceOpForBatching<OpTy>, ctx, benefit) {}
+                         mlir::PatternBenefit benefit = 1,
+                         mlir::enzyme::BlockOpOrder *blockOrder = nullptr)
+      : SliceToBatchBase(checkValidReduceOpForBatching<OpTy>, ctx, benefit,
+                         blockOrder) {}
 };
 
 struct SliceToBatchElementwise : public SliceToBatchBase {
   SliceToBatchElementwise(mlir::MLIRContext *ctx,
-                          mlir::PatternBenefit benefit = 1)
-      : SliceToBatchBase(CheckElementwise, ctx, benefit) {}
+                          mlir::PatternBenefit benefit = 1,
+                          mlir::enzyme::BlockOpOrder *blockOrder = nullptr)
+      : SliceToBatchBase(CheckElementwise, ctx, benefit, blockOrder) {}
 };
 
 bool raiseDynamicSliceToGather(
@@ -339,12 +348,22 @@ struct ParallelWhileToBatchedScatter
   using Base =
       mlir::enzyme::CheckedOpRewritePattern<mlir::stablehlo::WhileOp,
                                             ParallelWhileToBatchedScatter>;
-  using Base::Base;
+
+  ParallelWhileToBatchedScatter(mlir::MLIRContext *context,
+                                mlir::PatternBenefit benefit = 1,
+                                int64_t maxNestedWhileBatchSize = 100000,
+                                int64_t minParallelChunkSize = 1024)
+      : Base(context, benefit),
+        maxNestedWhileBatchSize(maxNestedWhileBatchSize),
+        minParallelChunkSize(minParallelChunkSize) {}
 
   // Invariant operands broadcast to the batch are materialized; refuse when
   // that would be large (a table read through dynamic_slice is gathered, not
   // broadcast).
   static constexpr int64_t kMaxBroadcastElements = int64_t(1) << 24;
+
+  int64_t maxNestedWhileBatchSize;
+  int64_t minParallelChunkSize;
 
   mlir::LogicalResult
   matchAndRewriteImpl(mlir::stablehlo::WhileOp whileOp,
@@ -362,11 +381,14 @@ struct AutoBatchingPassPipelineOptions {
   bool enableWhileIsCopySimplify;
   bool enableRemoveLoopCarriedDependenciesFromWhileLoadOperations;
   bool enableParallelWhileToBatchedScatter;
+  int64_t parallelWhileMaxNestedBatchSize = 100000;
+  int64_t parallelWhileMinChunkSize = 1024;
 };
 
 void populateAutoBatchingPassPatterns(RewritePatternSet &patterns,
                                       MLIRContext *ctx,
-                                      AutoBatchingPassPipelineOptions options);
+                                      AutoBatchingPassPipelineOptions options,
+                                      BlockOpOrder *blockOrder = nullptr);
 
 } // namespace enzyme
 } // namespace mlir

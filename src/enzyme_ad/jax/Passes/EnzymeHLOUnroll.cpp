@@ -134,10 +134,10 @@ LogicalResult unrollWhileOp(mlir::stablehlo::WhileOp op, RewriterBase &rewriter,
       return failure();
   }
 
-  // Unrolling a checkpoint segment loop makes every iteration of the segment
-  // live at once, which is what the checkpointing was paying recompute to
-  // avoid. See markCheckpointSegmentLoop.
-  if (isOrContainsCheckpointSegmentLoop(op))
+  // Unrolling a non-materializable loop (such as a checkpoint segment or
+  // strip-mined chunk loop) makes every iteration live at once, undoing the
+  // memory bound it was created to preserve.
+  if (isOrContainsNonMaterializableLoop(op))
     return failure();
 
   Block &condBlock = op.getCond().front();

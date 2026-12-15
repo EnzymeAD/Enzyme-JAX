@@ -28,3 +28,22 @@ module {
 // CHECK-NEXT:    %1 = stablehlo.multiply %cst, %0 : tensor<4x1x3x1xf32>
 // CHECK-NEXT:    return %1 : tensor<4x1x3x1xf32>
 // CHECK-NEXT:  }
+
+module {
+  func.func @t3_bcast_reshape(%arg0: tensor<10x16xf32>, %arg1: tensor<1x5x2xf32>) -> tensor<10x16xf32> {
+    %0 = stablehlo.sqrt %arg1 : tensor<1x5x2xf32>
+    %1 = stablehlo.broadcast_in_dim %0, dims = [2, 1, 0] : (tensor<1x5x2xf32>) -> tensor<2x5x16xf32>
+    %2 = stablehlo.reshape %1 : (tensor<2x5x16xf32>) -> tensor<10x16xf32>
+    %3 = stablehlo.divide %arg0, %2 : tensor<10x16xf32>
+    return %3 : tensor<10x16xf32>
+  }
+}
+
+// CHECK-LABEL: func.func @t3_bcast_reshape
+// CHECK-NOT: stablehlo.sqrt
+// CHECK-NOT: stablehlo.divide
+// CHECK: %[[R:.*]] = stablehlo.rsqrt %arg1 : tensor<1x5x2xf32>
+// CHECK: %[[B:.*]] = stablehlo.broadcast_in_dim %[[R]]
+// CHECK: %[[S:.*]] = stablehlo.reshape %[[B]]
+// CHECK: %[[M:.*]] = stablehlo.multiply %arg0, %[[S]]
+// CHECK: return %[[M]]
