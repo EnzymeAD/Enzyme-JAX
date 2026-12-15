@@ -11636,6 +11636,7 @@ struct CompareIotaConstSimplify
       return rewriter.notifyMatchFailure(cmpOp, "Requires single iota user");
 
     auto iota = lhsIota ? lhsIota : rhsIota;
+    Value iotaVal = lhsIota ? lhs : rhs;
     Value cst = lhsIota ? rhs : lhs;
 
     APInt cstAPInt;
@@ -11644,23 +11645,52 @@ struct CompareIotaConstSimplify
 
     std::optional<stablehlo::ComparisonType> compType =
         getEffectiveComparisonType(cmpOp);
-
-    int64_t cstI = compType == stablehlo::ComparisonType::SIGNED
-                       ? cstAPInt.getSExtValue()
-                       : cstAPInt.getZExtValue();
-    auto dir = cmpOp.getComparisonDirection();
+    if (compType != stablehlo::ComparisonType::SIGNED &&
+        compType != stablehlo::ComparisonType::UNSIGNED)
+      return rewriter.notifyMatchFailure(cmpOp, "Unsupported comparison type");
 
     auto T = cast<RankedTensorType>(iota.getType());
+    int64_t extent = T.getShape()[iota.getIotaDimension()];
+    if (extent <= 0)
+      return rewriter.notifyMatchFailure(cmpOp, "Empty iota dimension");
 
-    ssize_t max_offset = T.getShape()[iota.getIotaDimension()] - 1;
-    ssize_t min_offset = 0;
+    auto iotaElemTy = dyn_cast<IntegerType>(T.getElementType());
+    auto cmpElemTy = dyn_cast<IntegerType>(
+        cast<RankedTensorType>(iotaVal.getType()).getElementType());
+    if (!iotaElemTy || !cmpElemTy || iotaElemTy.getWidth() > 64 ||
+        cmpElemTy.getWidth() > 64)
+      return rewriter.notifyMatchFailure(cmpOp, "Unsupported integer width");
 
-    if (lhs != iota) {
+    // Ensure every element 0 .. extent-1 is faithfully represented in both the
+    // iota's element type and the compared element type without wraparound or
+    // i1 saturation, and stays non-negative under signed comparisons.
+    auto maxNonNeg = [](IntegerType intTy) -> APInt {
+      unsigned w = intTy.getWidth();
+      if (intTy.isUnsignedInteger() || w == 1)
+        return APInt::getMaxValue(w).zext(128);
+      return APInt::getSignedMaxValue(w).sext(128);
+    };
+    APInt maxOffset(128, extent - 1);
+    if (maxOffset.sgt(maxNonNeg(iotaElemTy)) ||
+        maxOffset.sgt(maxNonNeg(cmpElemTy)))
+      return rewriter.notifyMatchFailure(
+          cmpOp, "Iota extent exceeds representable integer range");
+    if (compType == stablehlo::ComparisonType::SIGNED &&
+        maxOffset.sgt(APInt::getSignedMaxValue(cmpElemTy.getWidth()).sext(128)))
+      return rewriter.notifyMatchFailure(
+          cmpOp, "Iota extent exceeds signed comparison range");
+
+    bool isUnsigned = compType == stablehlo::ComparisonType::UNSIGNED;
+    APInt cst128 = isUnsigned ? cstAPInt.zext(128) : cstAPInt.sext(128);
+    auto dir = cmpOp.getComparisonDirection();
+
+    if (!lhsIota) {
       dir = reversedComparisonDirection(dir);
     }
 
     auto boolType = rewriter.getI1Type();
-    int64_t lb = 0, ub = T.getShape()[iota.getIotaDimension()];
+    APInt minOffset(128, 0);
+    APInt ub128(128, extent);
 
     auto padInner = [&](bool valueIn, int64_t cstI, int64_t iotaDim) {
       SmallVector<int64_t> shape(T.getShape().begin(), T.getShape().end());
@@ -11687,24 +11717,24 @@ struct CompareIotaConstSimplify
 
     switch (dir) {
     case stablehlo::ComparisonDirection::EQ:
-      if (cstI < lb || cstI >= ub) {
+      if (cst128.slt(minOffset) || cst128.sge(ub128)) {
         rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
             cmpOp, SplatElementsAttr::get(cmpOp.getType(),
                                           rewriter.getBoolAttr(false)));
         return success();
       }
 
-      padInner(true, cstI, iota.getIotaDimension());
+      padInner(true, cst128.getSExtValue(), iota.getIotaDimension());
       return success();
     case stablehlo::ComparisonDirection::NE:
-      if (cstI < lb || cstI >= ub) {
+      if (cst128.slt(minOffset) || cst128.sge(ub128)) {
         rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
             cmpOp, SplatElementsAttr::get(cmpOp.getType(),
                                           rewriter.getBoolAttr(true)));
         return success();
       }
 
-      padInner(false, cstI, iota.getIotaDimension());
+      padInner(false, cst128.getSExtValue(), iota.getIotaDimension());
       return success();
     case stablehlo::ComparisonDirection::LE:
     case stablehlo::ComparisonDirection::LT:
@@ -11712,61 +11742,61 @@ struct CompareIotaConstSimplify
     case stablehlo::ComparisonDirection::GT: {
       // iota <= cst [0, 1, 2, 3] .<= 2 -> [1, 1, 1, 0]
 
-      // [0, 1, 2, 3] < 4   => all true if max_offset < cst
-      if (dir == stablehlo::ComparisonDirection::LT && max_offset < cstI) {
+      // [0, 1, 2, 3] < 4   => all true if maxOffset < cst
+      if (dir == stablehlo::ComparisonDirection::LT && maxOffset.slt(cst128)) {
         rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
             cmpOp, SplatElementsAttr::get(cmpOp.getType(),
                                           rewriter.getBoolAttr(true)));
         return success();
       }
-      // [0, 1, 2, 3] <= 3  => all true if max_offset <= cst
-      if (dir == stablehlo::ComparisonDirection::LE && max_offset <= cstI) {
+      // [0, 1, 2, 3] <= 3  => all true if maxOffset <= cst
+      if (dir == stablehlo::ComparisonDirection::LE && maxOffset.sle(cst128)) {
         rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
             cmpOp, SplatElementsAttr::get(cmpOp.getType(),
                                           rewriter.getBoolAttr(true)));
         return success();
       }
-      // [0, 1, 2, 3] > -1  => all true if min_offset > cst
-      if (dir == stablehlo::ComparisonDirection::GT && min_offset > cstI) {
+      // [0, 1, 2, 3] > -1  => all true if minOffset > cst
+      if (dir == stablehlo::ComparisonDirection::GT && minOffset.sgt(cst128)) {
         rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
             cmpOp, SplatElementsAttr::get(cmpOp.getType(),
                                           rewriter.getBoolAttr(true)));
         return success();
       }
-      // [0, 1, 2, 3] >= 0  => all true if min_offset > cst
-      if (dir == stablehlo::ComparisonDirection::GE && min_offset >= cstI) {
+      // [0, 1, 2, 3] >= 0  => all true if minOffset >= cst
+      if (dir == stablehlo::ComparisonDirection::GE && minOffset.sge(cst128)) {
         rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
             cmpOp, SplatElementsAttr::get(cmpOp.getType(),
                                           rewriter.getBoolAttr(true)));
         return success();
       }
 
-      // [0, 1, 2, 3] < 0   => all false if min_offset >= cst
-      if (dir == stablehlo::ComparisonDirection::LT && min_offset >= cstI) {
+      // [0, 1, 2, 3] < 0   => all false if minOffset >= cst
+      if (dir == stablehlo::ComparisonDirection::LT && minOffset.sge(cst128)) {
         rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
             cmpOp, SplatElementsAttr::get(cmpOp.getType(),
                                           rewriter.getBoolAttr(false)));
         return success();
       }
 
-      // [0, 1, 2, 3] <= -1  => all false if min_offset > cst
-      if (dir == stablehlo::ComparisonDirection::LE && min_offset > cstI) {
+      // [0, 1, 2, 3] <= -1  => all false if minOffset > cst
+      if (dir == stablehlo::ComparisonDirection::LE && minOffset.sgt(cst128)) {
         rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
             cmpOp, SplatElementsAttr::get(cmpOp.getType(),
                                           rewriter.getBoolAttr(false)));
         return success();
       }
 
-      // [0, 1, 2, 3] > 3   => all false if max_offset <= cst
-      if (dir == stablehlo::ComparisonDirection::GT && max_offset <= cstI) {
+      // [0, 1, 2, 3] > 3   => all false if maxOffset <= cst
+      if (dir == stablehlo::ComparisonDirection::GT && maxOffset.sle(cst128)) {
         rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
             cmpOp, SplatElementsAttr::get(cmpOp.getType(),
                                           rewriter.getBoolAttr(false)));
         return success();
       }
 
-      // [0, 1, 2, 3] >= 4   => all false if max_offset < cst
-      if (dir == stablehlo::ComparisonDirection::GE && max_offset < cstI) {
+      // [0, 1, 2, 3] >= 4   => all false if maxOffset < cst
+      if (dir == stablehlo::ComparisonDirection::GE && maxOffset.slt(cst128)) {
         rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
             cmpOp, SplatElementsAttr::get(cmpOp.getType(),
                                           rewriter.getBoolAttr(false)));
@@ -11775,6 +11805,7 @@ struct CompareIotaConstSimplify
 
       bool isLess = dir == stablehlo::ComparisonDirection::LE ||
                     dir == stablehlo::ComparisonDirection::LT;
+      int64_t cstI = cst128.getSExtValue();
 
       SmallVector<int64_t> leftShape;
       SmallVector<int64_t> rightShape;
@@ -11788,10 +11819,10 @@ struct CompareIotaConstSimplify
           // is < 2, left = [0, 1]
           // is >= 2, left = [0, 1]
           // is > 2, left = [0, 1, 2]
-          int left = (dir == stablehlo::ComparisonDirection::LE ||
-                      dir == stablehlo::ComparisonDirection::GT)
-                         ? cstI + 1
-                         : cstI;
+          int64_t left = (dir == stablehlo::ComparisonDirection::LE ||
+                          dir == stablehlo::ComparisonDirection::GT)
+                             ? cstI + 1
+                             : cstI;
           leftShape.push_back(left);
           rightShape.push_back(S - left);
           continue;
