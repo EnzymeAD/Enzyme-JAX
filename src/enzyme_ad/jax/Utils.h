@@ -680,15 +680,20 @@ inline std::pair<APInt, APInt> getProvableIntegerRange(Value v, int depth = 0) {
   if (auto cvt = dyn_cast<stablehlo::ConvertOp>(def)) {
     auto inEty = dyn_cast<IntegerType>(
         cast<RankedTensorType>(cvt.getOperand().getType()).getElementType());
-    // Only a widening integer conversion preserves the operand's range.
-    if (inEty && inEty.getWidth() <= width)
-      return getProvableIntegerRange(cvt.getOperand(), depth + 1);
+    // An integer conversion preserves every value the result type can hold.
+    if (inEty)
+      return fit(getProvableIntegerRange(cvt.getOperand(), depth + 1));
     return typeRange();
   }
   if (auto clamp = dyn_cast<stablehlo::ClampOp>(def)) {
+    // clamp(min, x, max) is minimum(maximum(x, min), max), even when min > max.
+    auto x = getProvableIntegerRange(clamp.getOperand(), depth + 1);
     auto lo = getProvableIntegerRange(clamp.getMin(), depth + 1);
     auto hi = getProvableIntegerRange(clamp.getMax(), depth + 1);
-    return {lo.first, hi.second};
+    return {
+        llvm::APIntOps::smin(llvm::APIntOps::smax(x.first, lo.first), hi.first),
+        llvm::APIntOps::smin(llvm::APIntOps::smax(x.second, lo.second),
+                             hi.second)};
   }
   if (auto mx = dyn_cast<stablehlo::MaxOp>(def)) {
     auto a = getProvableIntegerRange(mx.getLhs(), depth + 1);
