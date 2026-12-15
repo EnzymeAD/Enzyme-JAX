@@ -333,3 +333,329 @@ func.func @negative_gather_diagonal_clamped(%x: tensor<4x4xf32>) -> tensor<4xf32
 
 // CHECK-LABEL: func.func @negative_gather_diagonal_clamped(
 // CHECK: stablehlo.gather
+
+// -----
+
+// A clamped end need not repeat: [0, 2, 5, 8] is maximum(3 * iota - 1, 0).
+func.func @gather_single_element_clamped_endpoint(%x: tensor<9xf32>) -> tensor<4xf32> {
+  %idx = stablehlo.constant dense<[[0], [2], [5], [8]]> : tensor<4x1xi64>
+  %g = "stablehlo.gather"(%x, %idx) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0],
+      start_index_map = [0],
+      index_vector_dim = 1
+    >,
+    indices_are_sorted = false,
+    slice_sizes = array<i64: 1>
+  }> : (tensor<9xf32>, tensor<4x1xi64>) -> tensor<4xf32>
+  return %g : tensor<4xf32>
+}
+
+// CHECK-LABEL: func.func @gather_single_element_clamped_endpoint
+// CHECK-SAME: (%[[INPUT:.+]]: tensor<9xf32>)
+// CHECK-NOT: stablehlo.gather
+// CHECK: %[[EDGE:.+]] = stablehlo.slice %[[INPUT]] [0:1] : (tensor<9xf32>) -> tensor<1xf32>
+// CHECK: %[[MID:.+]] = stablehlo.slice %[[INPUT]] [2:9:3] : (tensor<9xf32>) -> tensor<3xf32>
+// CHECK: %[[CAT:.+]] = stablehlo.concatenate %[[EDGE]], %[[MID]], dim = 0 : (tensor<1xf32>, tensor<3xf32>) -> tensor<4xf32>
+// CHECK: return %[[CAT]] : tensor<4xf32>
+
+// -----
+
+// Scalar clamp bounds apply to every entry along index_vector_dim: both axes
+// read clamp(1, 2 * iota, 4) = [1, 2, 4, 4].
+func.func @gather_scalar_clamp_all_components(%x: tensor<6x6xf32>) -> tensor<4x4xf32> {
+  %k = stablehlo.iota dim = 0 : tensor<4x4x1xi64>
+  %j = stablehlo.iota dim = 1 : tensor<4x4x1xi64>
+  %base = stablehlo.concatenate %k, %j, dim = 2 : (tensor<4x4x1xi64>, tensor<4x4x1xi64>) -> tensor<4x4x2xi64>
+  %c2 = stablehlo.constant dense<2> : tensor<4x4x2xi64>
+  %scaled = stablehlo.multiply %base, %c2 : tensor<4x4x2xi64>
+  %lo = stablehlo.constant dense<1> : tensor<i64>
+  %hi = stablehlo.constant dense<4> : tensor<i64>
+  %idx = stablehlo.clamp %lo, %scaled, %hi : (tensor<i64>, tensor<4x4x2xi64>, tensor<i64>) -> tensor<4x4x2xi64>
+  %g = "stablehlo.gather"(%x, %idx) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0, 1],
+      start_index_map = [0, 1],
+      index_vector_dim = 2
+    >,
+    indices_are_sorted = false,
+    slice_sizes = array<i64: 1, 1>
+  }> : (tensor<6x6xf32>, tensor<4x4x2xi64>) -> tensor<4x4xf32>
+  return %g : tensor<4x4xf32>
+}
+
+// CHECK-LABEL: func.func @gather_scalar_clamp_all_components
+// CHECK-SAME: (%[[INPUT:.+]]: tensor<6x6xf32>)
+// CHECK-NOT: stablehlo.gather
+// CHECK: %[[BOX:.+]] = stablehlo.slice %[[INPUT]] [1:5, 1:5] : (tensor<6x6xf32>) -> tensor<4x4xf32>
+// CHECK: %[[LO0:.+]] = stablehlo.slice %[[BOX]] [0:1, 0:4]
+// CHECK: %[[MID0:.+]] = stablehlo.slice %[[BOX]] [1:4:2, 0:4]
+// CHECK: %[[HI0:.+]] = stablehlo.slice %[[BOX]] [3:4, 0:4]
+// CHECK: %[[CAT0:.+]] = stablehlo.concatenate %[[LO0]], %[[MID0]], %[[HI0]], dim = 0
+// CHECK: %[[LO1:.+]] = stablehlo.slice %[[CAT0]] [0:4, 0:1]
+// CHECK: %[[MID1:.+]] = stablehlo.slice %[[CAT0]] [0:4, 1:4:2]
+// CHECK: %[[HI1:.+]] = stablehlo.slice %[[CAT0]] [0:4, 3:4]
+// CHECK: %[[CAT1:.+]] = stablehlo.concatenate %[[LO1]], %[[MID1]], %[[HI1]], dim = 1
+// CHECK: return %[[CAT1]] : tensor<4x4xf32>
+
+// -----
+
+// A slice down to one entry along index_vector_dim selects that entry: the
+// second axis reads minimum(iota + 1, 3).
+func.func @gather_slice_selects_component(%x: tensor<6x6xf32>) -> tensor<4x4xf32> {
+  %k = stablehlo.iota dim = 0 : tensor<4x4x1xi64>
+  %j = stablehlo.iota dim = 1 : tensor<4x4x1xi64>
+  %base = stablehlo.concatenate %k, %j, dim = 2 : (tensor<4x4x1xi64>, tensor<4x4x1xi64>) -> tensor<4x4x2xi64>
+  %s0 = stablehlo.slice %base [0:4, 0:4, 0:1] : (tensor<4x4x2xi64>) -> tensor<4x4x1xi64>
+  %s1 = stablehlo.slice %base [0:4, 0:4, 1:2] : (tensor<4x4x2xi64>) -> tensor<4x4x1xi64>
+  %c1 = stablehlo.constant dense<1> : tensor<4x4x1xi64>
+  %c3 = stablehlo.constant dense<3> : tensor<4x4x1xi64>
+  %s1p = stablehlo.add %s1, %c1 : tensor<4x4x1xi64>
+  %s1c = stablehlo.minimum %s1p, %c3 : tensor<4x4x1xi64>
+  %idx = stablehlo.concatenate %s0, %s1c, dim = 2 : (tensor<4x4x1xi64>, tensor<4x4x1xi64>) -> tensor<4x4x2xi64>
+  %g = "stablehlo.gather"(%x, %idx) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0, 1],
+      start_index_map = [0, 1],
+      index_vector_dim = 2
+    >,
+    indices_are_sorted = false,
+    slice_sizes = array<i64: 1, 1>
+  }> : (tensor<6x6xf32>, tensor<4x4x2xi64>) -> tensor<4x4xf32>
+  return %g : tensor<4x4xf32>
+}
+
+// CHECK-LABEL: func.func @gather_slice_selects_component
+// CHECK-SAME: (%[[INPUT:.+]]: tensor<6x6xf32>)
+// CHECK-NOT: stablehlo.gather
+// CHECK: %[[BOX:.+]] = stablehlo.slice %[[INPUT]] [0:4, 1:4] : (tensor<6x6xf32>) -> tensor<4x3xf32>
+// CHECK: %[[EDGE:.+]] = stablehlo.slice %[[BOX]] [0:4, 2:3] : (tensor<4x3xf32>) -> tensor<4x1xf32>
+// CHECK: %[[CAT:.+]] = stablehlo.concatenate %[[BOX]], %[[EDGE]], dim = 1 : (tensor<4x3xf32>, tensor<4x1xf32>) -> tensor<4x4xf32>
+// CHECK: return %[[CAT]] : tensor<4x4xf32>
+
+// -----
+
+// An index operand with several users is traced once: without memoizing the
+// analysis, this chain of `v + v` takes 2^40 steps. The 5000 elements keep the
+// evaluating iota matcher (at most 4096) out of the way.
+func.func @gather_shared_index_operands(%x: tensor<5000xf32>) -> tensor<5000xf32> {
+  %v0 = stablehlo.iota dim = 0 : tensor<5000x1xi64>
+  %v1 = stablehlo.add %v0, %v0 : tensor<5000x1xi64>
+  %v2 = stablehlo.add %v1, %v1 : tensor<5000x1xi64>
+  %v3 = stablehlo.add %v2, %v2 : tensor<5000x1xi64>
+  %v4 = stablehlo.add %v3, %v3 : tensor<5000x1xi64>
+  %v5 = stablehlo.add %v4, %v4 : tensor<5000x1xi64>
+  %v6 = stablehlo.add %v5, %v5 : tensor<5000x1xi64>
+  %v7 = stablehlo.add %v6, %v6 : tensor<5000x1xi64>
+  %v8 = stablehlo.add %v7, %v7 : tensor<5000x1xi64>
+  %v9 = stablehlo.add %v8, %v8 : tensor<5000x1xi64>
+  %v10 = stablehlo.add %v9, %v9 : tensor<5000x1xi64>
+  %v11 = stablehlo.add %v10, %v10 : tensor<5000x1xi64>
+  %v12 = stablehlo.add %v11, %v11 : tensor<5000x1xi64>
+  %v13 = stablehlo.add %v12, %v12 : tensor<5000x1xi64>
+  %v14 = stablehlo.add %v13, %v13 : tensor<5000x1xi64>
+  %v15 = stablehlo.add %v14, %v14 : tensor<5000x1xi64>
+  %v16 = stablehlo.add %v15, %v15 : tensor<5000x1xi64>
+  %v17 = stablehlo.add %v16, %v16 : tensor<5000x1xi64>
+  %v18 = stablehlo.add %v17, %v17 : tensor<5000x1xi64>
+  %v19 = stablehlo.add %v18, %v18 : tensor<5000x1xi64>
+  %v20 = stablehlo.add %v19, %v19 : tensor<5000x1xi64>
+  %v21 = stablehlo.add %v20, %v20 : tensor<5000x1xi64>
+  %v22 = stablehlo.add %v21, %v21 : tensor<5000x1xi64>
+  %v23 = stablehlo.add %v22, %v22 : tensor<5000x1xi64>
+  %v24 = stablehlo.add %v23, %v23 : tensor<5000x1xi64>
+  %v25 = stablehlo.add %v24, %v24 : tensor<5000x1xi64>
+  %v26 = stablehlo.add %v25, %v25 : tensor<5000x1xi64>
+  %v27 = stablehlo.add %v26, %v26 : tensor<5000x1xi64>
+  %v28 = stablehlo.add %v27, %v27 : tensor<5000x1xi64>
+  %v29 = stablehlo.add %v28, %v28 : tensor<5000x1xi64>
+  %v30 = stablehlo.add %v29, %v29 : tensor<5000x1xi64>
+  %v31 = stablehlo.add %v30, %v30 : tensor<5000x1xi64>
+  %v32 = stablehlo.add %v31, %v31 : tensor<5000x1xi64>
+  %v33 = stablehlo.add %v32, %v32 : tensor<5000x1xi64>
+  %v34 = stablehlo.add %v33, %v33 : tensor<5000x1xi64>
+  %v35 = stablehlo.add %v34, %v34 : tensor<5000x1xi64>
+  %v36 = stablehlo.add %v35, %v35 : tensor<5000x1xi64>
+  %v37 = stablehlo.add %v36, %v36 : tensor<5000x1xi64>
+  %v38 = stablehlo.add %v37, %v37 : tensor<5000x1xi64>
+  %v39 = stablehlo.add %v38, %v38 : tensor<5000x1xi64>
+  %v40 = stablehlo.add %v39, %v39 : tensor<5000x1xi64>
+  %c0 = stablehlo.constant dense<0> : tensor<5000x1xi64>
+  %cmax = stablehlo.constant dense<4999> : tensor<5000x1xi64>
+  %lo = stablehlo.maximum %v40, %c0 : tensor<5000x1xi64>
+  %idx = stablehlo.minimum %lo, %cmax : tensor<5000x1xi64>
+  %g = "stablehlo.gather"(%x, %idx) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0],
+      start_index_map = [0],
+      index_vector_dim = 1
+    >,
+    indices_are_sorted = false,
+    slice_sizes = array<i64: 1>
+  }> : (tensor<5000xf32>, tensor<5000x1xi64>) -> tensor<5000xf32>
+  return %g : tensor<5000xf32>
+}
+
+// CHECK-LABEL: func.func @gather_shared_index_operands
+// CHECK-SAME: (%[[INPUT:.+]]: tensor<5000xf32>)
+// CHECK-NOT: stablehlo.gather
+// CHECK: %[[EDGE:.+]] = stablehlo.slice %[[INPUT]] [4999:5000] : (tensor<5000xf32>) -> tensor<1xf32>
+// CHECK: %[[REPEAT:.+]] = stablehlo.broadcast_in_dim %[[EDGE]], dims = [0] : (tensor<1xf32>) -> tensor<4999xf32>
+// CHECK: %[[CAT:.+]] = stablehlo.concatenate %{{.+}}, %[[REPEAT]], dim = 0
+// CHECK: return %[[CAT]] : tensor<5000xf32>
+
+// -----
+
+// Indices that involve no clamp take the same path: a constant index is a
+// slice broadcast over the batch.
+func.func @gather_constant_index(%x: tensor<5xf32>) -> tensor<4xf32> {
+  %idx = stablehlo.constant dense<2> : tensor<4x1xi64>
+  %g = "stablehlo.gather"(%x, %idx) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0],
+      start_index_map = [0],
+      index_vector_dim = 1
+    >,
+    indices_are_sorted = false,
+    slice_sizes = array<i64: 1>
+  }> : (tensor<5xf32>, tensor<4x1xi64>) -> tensor<4xf32>
+  return %g : tensor<4xf32>
+}
+
+// CHECK-LABEL: func.func @gather_constant_index
+// CHECK-SAME: (%[[INPUT:.+]]: tensor<5xf32>)
+// CHECK-NOT: stablehlo.gather
+// CHECK: %[[ELEMENT:.+]] = stablehlo.slice %[[INPUT]] [2:3] : (tensor<5xf32>) -> tensor<1xf32>
+// CHECK: %[[SCALAR:.+]] = stablehlo.reshape %[[ELEMENT]] : (tensor<1xf32>) -> tensor<f32>
+// CHECK: %[[BCAST:.+]] = stablehlo.broadcast_in_dim %[[SCALAR]], dims = [] : (tensor<f32>) -> tensor<4xf32>
+// CHECK: return %[[BCAST]] : tensor<4xf32>
+
+// -----
+
+// Unsigned ui32 clamped indices without wraparound: min(iota + 1, 3).
+func.func @gather_ui32_clamped(%x: tensor<4xf32>) -> tensor<4xf32> {
+  %k = stablehlo.iota dim = 0 : tensor<4x1xui32>
+  %c1 = stablehlo.constant dense<1> : tensor<4x1xui32>
+  %c3 = stablehlo.constant dense<3> : tensor<4x1xui32>
+  %kp1 = stablehlo.add %k, %c1 : tensor<4x1xui32>
+  %clamped = stablehlo.minimum %kp1, %c3 : tensor<4x1xui32>
+  %g = "stablehlo.gather"(%x, %clamped) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0],
+      start_index_map = [0],
+      index_vector_dim = 1
+    >,
+    indices_are_sorted = false,
+    slice_sizes = array<i64: 1>
+  }> : (tensor<4xf32>, tensor<4x1xui32>) -> tensor<4xf32>
+  return %g : tensor<4xf32>
+}
+
+// CHECK-LABEL: func.func @gather_ui32_clamped
+// CHECK-SAME: (%[[INPUT:.+]]: tensor<4xf32>)
+// CHECK-NOT: stablehlo.gather
+// CHECK: %[[BOX:.+]] = stablehlo.slice %[[INPUT]] [1:4] : (tensor<4xf32>) -> tensor<3xf32>
+// CHECK: %[[EDGE:.+]] = stablehlo.slice %[[BOX]] [2:3] : (tensor<3xf32>) -> tensor<1xf32>
+// CHECK: %[[CAT:.+]] = stablehlo.concatenate %[[BOX]], %[[EDGE]], dim = 0 : (tensor<3xf32>, tensor<1xf32>) -> tensor<4xf32>
+// CHECK: return %[[CAT]] : tensor<4xf32>
+
+// -----
+
+// Signed i8 wraparound (7 * 20 = 140 wraps to -116 -> max(-116, 0) = 0) must
+// keep the gather.
+func.func @negative_gather_i8_wrap(%x: tensor<8xf32>) -> tensor<8xf32> {
+  %k = stablehlo.iota dim = 0 : tensor<8x1xi8>
+  %c20 = stablehlo.constant dense<20> : tensor<8x1xi8>
+  %c0 = stablehlo.constant dense<0> : tensor<8x1xi8>
+  %c7 = stablehlo.constant dense<7> : tensor<8x1xi8>
+  %k20 = stablehlo.multiply %k, %c20 : tensor<8x1xi8>
+  %lo = stablehlo.maximum %k20, %c0 : tensor<8x1xi8>
+  %idx = stablehlo.minimum %lo, %c7 : tensor<8x1xi8>
+  %g = "stablehlo.gather"(%x, %idx) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0],
+      start_index_map = [0],
+      index_vector_dim = 1
+    >,
+    indices_are_sorted = false,
+    slice_sizes = array<i64: 1>
+  }> : (tensor<8xf32>, tensor<8x1xi8>) -> tensor<8xf32>
+  return %g : tensor<8xf32>
+}
+
+// CHECK-LABEL: func.func @negative_gather_i8_wrap(
+// CHECK: stablehlo.gather
+
+// -----
+
+// Clamped gather canonicalization preserves sdy.sharding on the rewritten
+// result, and when a no-op clamp folds to the operand itself it rewrites only
+// if the operand already carries the gather's sharding. The folded cases use
+// 5000 elements to bypass the evaluating iota matcher (capped at 4096) and
+// exercise the clamped path directly.
+sdy.mesh @mesh = <["x"=2, "y"=2]>
+
+func.func @gather_clamped_preserves_sharding(
+    %arg0: tensor<6x4x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}, {"x"}]>}) -> tensor<6x4x4xf32> {
+  %k = stablehlo.iota dim = 0 : tensor<6x4x4x1xi64>
+  %j = stablehlo.iota dim = 1 : tensor<6x4x4x1xi64>
+  %i = stablehlo.iota dim = 2 : tensor<6x4x4x1xi64>
+  %c1 = stablehlo.constant dense<1> : tensor<6x4x4x1xi64>
+  %c0 = stablehlo.constant dense<0> : tensor<6x4x4x1xi64>
+  %km1 = stablehlo.subtract %k, %c1 : tensor<6x4x4x1xi64>
+  %k_clamped = stablehlo.maximum %km1, %c0 : tensor<6x4x4x1xi64>
+  %idx = stablehlo.concatenate %k_clamped, %j, %i, dim = 3 : (tensor<6x4x4x1xi64>, tensor<6x4x4x1xi64>, tensor<6x4x4x1xi64>) -> tensor<6x4x4x3xi64>
+  %0 = "stablehlo.gather"(%arg0, %idx) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0, 1, 2],
+      index_vector_dim = 3,
+      start_index_map = [0, 1, 2]
+    >,
+    slice_sizes = array<i64: 1, 1, 1>
+  }> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {"x"}]>]>} : (tensor<6x4x4xf32>, tensor<6x4x4x3xi64>) -> tensor<6x4x4xf32>
+  return %0 : tensor<6x4x4xf32>
+}
+
+// CHECK-LABEL: func.func @gather_clamped_preserves_sharding
+// CHECK-NOT: stablehlo.gather
+// CHECK: stablehlo.concatenate {{.*}} {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {"x"}]>]>}
+
+func.func @gather_folded_same_sharding(
+    %arg0: tensor<5000xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<5000xf32> {
+  %k = stablehlo.iota dim = 0 : tensor<5000x1xi64>
+  %c0 = stablehlo.constant dense<0> : tensor<5000x1xi64>
+  %idx = stablehlo.maximum %k, %c0 : tensor<5000x1xi64>
+  %0 = "stablehlo.gather"(%arg0, %idx) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0],
+      index_vector_dim = 1,
+      start_index_map = [0]
+    >,
+    slice_sizes = array<i64: 1>
+  }> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<5000xf32>, tensor<5000x1xi64>) -> tensor<5000xf32>
+  return %0 : tensor<5000xf32>
+}
+
+// CHECK-LABEL: func.func @gather_folded_same_sharding
+// CHECK-NOT: stablehlo.gather
+// CHECK: return %arg0
+
+func.func @gather_folded_other_sharding(
+    %arg0: tensor<5000xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<5000xf32> {
+  %k = stablehlo.iota dim = 0 : tensor<5000x1xi64>
+  %c0 = stablehlo.constant dense<0> : tensor<5000x1xi64>
+  %idx = stablehlo.maximum %k, %c0 : tensor<5000x1xi64>
+  %0 = "stablehlo.gather"(%arg0, %idx) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0],
+      index_vector_dim = 1,
+      start_index_map = [0]
+    >,
+    slice_sizes = array<i64: 1>
+  }> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>} : (tensor<5000xf32>, tensor<5000x1xi64>) -> tensor<5000xf32>
+  return %0 : tensor<5000xf32>
+}
+
+// CHECK-LABEL: func.func @gather_folded_other_sharding
+// CHECK: stablehlo.gather
+// CHECK-SAME: {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>}
