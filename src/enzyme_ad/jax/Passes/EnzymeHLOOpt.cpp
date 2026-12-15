@@ -11412,47 +11412,109 @@ struct ClampIotaConstSimplify
 
   LogicalResult matchAndRewriteImpl(stablehlo::ClampOp op,
                                     PatternRewriter &rewriter) const {
-    auto min_cst = op.getMin();
-    auto max_cst = op.getMax();
-    auto operand = op.getOperand();
-
-    auto iotaLike = enzyme::detectIotaLikeTensor(operand);
-    if (!iotaLike)
+    auto outTy = op.getType();
+    if (outTy.getNumElements() == 0)
       return failure();
 
-    APInt minAPInt, maxAPInt;
-    APFloat minAPFloat(0.0), maxAPFloat(0.0);
-    double minF, maxF;
+    Value minCst = op.getMin();
+    Value maxCst = op.getMax();
+    Value operand = op.getOperand();
 
-    if (matchPattern(min_cst, m_ConstantInt(&minAPInt)))
-      minF = minAPInt.getSExtValue();
-    else if (matchPattern(min_cst, m_ConstantFloat(&minAPFloat)))
-      minF = minAPFloat.convertToDouble();
-    else
+    DenseElementsAttr minAttr, maxAttr;
+    if (!matchPattern(minCst, m_Constant(&minAttr)) || !minAttr.isSplat() ||
+        !matchPattern(maxCst, m_Constant(&maxAttr)) || !maxAttr.isSplat())
       return failure();
 
-    if (matchPattern(max_cst, m_ConstantInt(&maxAPInt)))
-      maxF = maxAPInt.getSExtValue();
-    else if (matchPattern(max_cst, m_ConstantFloat(&maxAPFloat)))
-      maxF = maxAPFloat.convertToDouble();
-    else
-      return failure();
+    auto replaceWithBound = [&](Value bound, DenseElementsAttr attr) {
+      if (bound.getType() == outTy) {
+        rewriter.replaceOp(op, bound);
+        return;
+      }
+      auto cstOp = stablehlo::ConstantOp::create(rewriter, op.getLoc(), outTy,
+                                                 attr.resizeSplat(outTy));
+      if (auto shard = sdy::getShardingPerValue(op))
+        sdy::setShardings(cstOp, shard);
+      rewriter.replaceOp(op, cstOp);
+    };
 
-    double iota_min, iota_max;
-    if (!getIotaLikeBounds(*iotaLike, iota_min, iota_max))
+    // StableHLO defines clamp(min, x, max) = minimum(maximum(x, min), max),
+    // including when min > max (in which case the result is always max).
+    Type elemTy = outTy.getElementType();
+    if (auto intTy = dyn_cast<IntegerType>(elemTy)) {
+      if (intTy.getWidth() > 64)
+        return failure();
+      bool isUns = intTy.isUnsignedInteger() || intTy.getWidth() == 1;
+      auto to128 = [&](const APInt &v) -> APInt {
+        return isUns ? v.zext(128) : v.sext(128);
+      };
+      APInt minV = to128(minAttr.getSplatValue<APInt>());
+      APInt maxV = to128(maxAttr.getSplatValue<APInt>());
+      if (minV.sge(maxV)) {
+        replaceWithBound(maxCst, maxAttr);
+        return success();
+      }
+      auto [opLo, opHi] = enzyme::getProvableIntegerRange(operand);
+      if (opLo.sge(maxV)) {
+        replaceWithBound(maxCst, maxAttr);
+        return success();
+      }
+      if (opHi.sle(minV)) {
+        replaceWithBound(minCst, minAttr);
+        return success();
+      }
+      if (minV.sle(opLo) && maxV.sge(opHi)) {
+        rewriter.replaceOp(op, operand);
+        return success();
+      }
       return failure();
-
-    if (minF <= iota_min && maxF >= iota_max) {
-      rewriter.replaceOp(op, operand);
-      return success();
     }
-    if (iota_max <= minF) {
-      rewriter.replaceOp(op, min_cst);
-      return success();
-    }
-    if (iota_min >= maxF) {
-      rewriter.replaceOp(op, max_cst);
-      return success();
+
+    if (isa<FloatType>(elemTy)) {
+      auto iotaLike = enzyme::detectIotaLikeTensor(operand);
+      if (!iotaLike)
+        return failure();
+      double iotaMin, iotaMax;
+      if (!getIotaLikeBounds(*iotaLike, iotaMin, iotaMax) ||
+          !std::isfinite(iotaMin) || !std::isfinite(iotaMax))
+        return failure();
+
+      APFloat minAPF = minAttr.getSplatValue<APFloat>();
+      APFloat maxAPF = maxAttr.getSplatValue<APFloat>();
+      if (minAPF.isNaN() || maxAPF.isNaN())
+        return failure();
+
+      double minF = FloatAttr::getValueAsDouble(minAPF);
+      double maxF = FloatAttr::getValueAsDouble(maxAPF);
+      // IEEE-754 minimum/maximum orders -0.0 < +0.0.
+      auto floatLE = [](double a, double b) {
+        if (a != b)
+          return a < b;
+        return std::signbit(a) || !std::signbit(b);
+      };
+      if (floatLE(maxF, minF)) {
+        replaceWithBound(maxCst, maxAttr);
+        return success();
+      }
+      auto startOpt = enzyme::getDoubleFromAttr(iotaLike->start);
+      bool negZeroStart =
+          startOpt && *startOpt == 0.0 && std::signbit(*startOpt);
+      double loBound =
+          (iotaMin == 0.0) ? (negZeroStart ? -0.0 : +0.0) : iotaMin;
+      double hiBound =
+          (iotaMax == 0.0) ? (negZeroStart ? -0.0 : +0.0) : iotaMax;
+
+      if (floatLE(maxF, loBound)) {
+        replaceWithBound(maxCst, maxAttr);
+        return success();
+      }
+      if (floatLE(hiBound, minF)) {
+        replaceWithBound(minCst, minAttr);
+        return success();
+      }
+      if (floatLE(minF, loBound) && floatLE(hiBound, maxF)) {
+        rewriter.replaceOp(op, operand);
+        return success();
+      }
     }
 
     return failure();
