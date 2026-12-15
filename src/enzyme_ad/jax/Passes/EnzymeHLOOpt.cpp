@@ -36161,50 +36161,61 @@ struct TransposeIf final
   }
 };
 
+// Lifts above an `if` the operations that both of its branches compute
+// identically: equivalent up to locations, on the same operands.
 struct IfOpLiftCommonOps final
     : public CheckedOpRewritePattern<stablehlo::IfOp, IfOpLiftCommonOps> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
 
   LogicalResult matchAndRewriteImpl(stablehlo::IfOp op,
                                     PatternRewriter &rewriter) const {
-    mlir::Region &trueRegion = op.getTrueBranch();
-    mlir::Region &falseRegion = op.getFalseBranch();
+    Block &trueBlock = op.getTrueBranch().front();
+    Block &falseBlock = op.getFalseBranch().front();
+    auto trueOps = trueBlock.without_terminator();
+    auto falseOps = falseBlock.without_terminator();
+    if (trueOps.empty() || falseOps.empty())
+      return rewriter.notifyMatchFailure(op, "no common ops found");
 
-    SmallVector<std::pair<Operation *, Operation *>> opsToLift;
-    llvm::SmallPtrSet<Operation *, 8> falseOpsMatched;
+    constexpr auto flags = OperationEquivalence::IgnoreLocations;
+    auto hash = [](Operation *o) {
+      return OperationEquivalence::computeHash(
+          o, OperationEquivalence::directHashValue,
+          OperationEquivalence::ignoreHashValue, flags);
+    };
 
-    auto &trueBlock = trueRegion.front();
-    auto &falseBlock = falseRegion.front();
+    // Index in reverse so the earliest matching candidate sits at the back
+    // for O(1) removal when duplicate operations are matched in order.
+    DenseMap<llvm::hash_code, SmallVector<Operation *, 1>> falseOpsByHash;
+    for (Operation &falseOp : llvm::reverse(falseOps))
+      falseOpsByHash[hash(&falseOp)].push_back(&falseOp);
 
-    for (auto trueIt = trueBlock.begin();
-         !trueIt->hasTrait<mlir::OpTrait::IsTerminator>(); ++trueIt) {
-      Operation *trueOp = &*trueIt;
+    // Replace each matched pair immediately so dependent operations see the
+    // lifted operands directly and a chain lifts in one walk.
+    bool changed = false;
+    for (Operation &trueOp : llvm::make_early_inc_range(trueOps)) {
+      if (llvm::any_of(trueOp.getOperands(), [&](Value operand) {
+            return operand.getParentBlock() == &trueBlock;
+          }))
+        continue;
 
-      for (auto falseIt = falseBlock.begin();
-           !falseIt->hasTrait<mlir::OpTrait::IsTerminator>(); ++falseIt) {
-        Operation *falseOp = &*falseIt;
-
-        if (falseOpsMatched.contains(falseOp))
+      auto it = falseOpsByHash.find(hash(&trueOp));
+      if (it == falseOpsByHash.end())
+        continue;
+      auto &candidates = it->second;
+      for (size_t i = candidates.size(); i-- > 0;) {
+        Operation *falseOp = candidates[i];
+        if (!OperationEquivalence::isEquivalentTo(&trueOp, falseOp, flags))
           continue;
-
-        if (OperationEquivalence::isEquivalentTo(
-                trueOp, falseOp, OperationEquivalence::IgnoreLocations)) {
-          opsToLift.emplace_back(trueOp, falseOp);
-          falseOpsMatched.insert(falseOp);
-          break;
-        }
+        candidates.erase(candidates.begin() + i);
+        rewriter.moveOpBefore(falseOp, op);
+        rewriter.replaceOp(&trueOp, falseOp);
+        changed = true;
+        break;
       }
     }
 
-    if (opsToLift.empty())
+    if (!changed)
       return rewriter.notifyMatchFailure(op, "no common ops found");
-
-    for (auto [trueOp, falseOp] : opsToLift) {
-      Operation *trueOpCopy = trueOp;
-      rewriter.moveOpBefore(trueOpCopy, op);
-      rewriter.replaceOp(falseOp, trueOp);
-    }
-
     return success();
   }
 };
