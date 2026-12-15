@@ -503,3 +503,29 @@ func.func @gather_shared_index_operands(%x: tensor<5000xf32>) -> tensor<5000xf32
 // CHECK: %[[REPEAT:.+]] = stablehlo.broadcast_in_dim %[[EDGE]], dims = [0] : (tensor<1xf32>) -> tensor<4999xf32>
 // CHECK: %[[CAT:.+]] = stablehlo.concatenate %{{.+}}, %[[REPEAT]], dim = 0
 // CHECK: return %[[CAT]] : tensor<5000xf32>
+
+// -----
+
+// Indices that involve no clamp take the same path: a constant index is a
+// slice broadcast over the batch.
+func.func @gather_constant_index(%x: tensor<5xf32>) -> tensor<4xf32> {
+  %idx = stablehlo.constant dense<2> : tensor<4x1xi64>
+  %g = "stablehlo.gather"(%x, %idx) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0],
+      start_index_map = [0],
+      index_vector_dim = 1
+    >,
+    indices_are_sorted = false,
+    slice_sizes = array<i64: 1>
+  }> : (tensor<5xf32>, tensor<4x1xi64>) -> tensor<4xf32>
+  return %g : tensor<4xf32>
+}
+
+// CHECK-LABEL: func.func @gather_constant_index
+// CHECK-SAME: (%[[INPUT:.+]]: tensor<5xf32>)
+// CHECK-NOT: stablehlo.gather
+// CHECK: %[[ELEMENT:.+]] = stablehlo.slice %[[INPUT]] [2:3] : (tensor<5xf32>) -> tensor<1xf32>
+// CHECK: %[[SCALAR:.+]] = stablehlo.reshape %[[ELEMENT]] : (tensor<1xf32>) -> tensor<f32>
+// CHECK: %[[BCAST:.+]] = stablehlo.broadcast_in_dim %[[SCALAR]], dims = [] : (tensor<f32>) -> tensor<4xf32>
+// CHECK: return %[[BCAST]] : tensor<4xf32>
