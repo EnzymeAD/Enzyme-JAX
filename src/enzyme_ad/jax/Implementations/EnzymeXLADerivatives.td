@@ -64,6 +64,7 @@ def Slice : Inst<"SliceOp", "stablehlo">;
 def Pad : Inst<"PadOp", "stablehlo">;
 def Rotate : Inst<"RotateOp", "enzymexla">;
 def Extend : Inst<"ExtendOp", "enzymexla">;
+def Wrap : Inst<"WrapOp", "enzymexla">;
 def CHLO_Polygamma: Inst<"PolygammaOp", "chlo">;
 def CHLO_Digamma: Inst<"DigammaOp", "chlo">;
 
@@ -572,4 +573,4 @@ def : EnzymeXLADerivative<"WrapOp", (Op $input), [
         (Slice (TypeOf $input), (DiffeRet),
                (SliceStart), (SliceLimit),
                (SliceStride)))
-]>;
+], (Wrap (Shadow $input), (ExtendLhs), (ExtendRhs), (ExtendDim))>;
