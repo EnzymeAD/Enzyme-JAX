@@ -394,6 +394,25 @@ static bool isBeforeInBlock(enzyme::BlockOpOrder *blockOrder, Operation *a,
   return blockOrder ? blockOrder->isBeforeInBlock(a, b) : a->isBeforeInBlock(b);
 }
 
+// Returns the value of the non-empty `operands` with the fewest users. Walks
+// the user lists in lockstep and takes the first to end: a buffer read by
+// thousands of gathers is never scanned when each gather has its own index.
+static Value getOperandWithFewestUsers(ValueRange operands) {
+  assert(!operands.empty() && "expected at least one operand");
+  SmallVector<Value::user_iterator> its, ends;
+  for (Value operand : operands) {
+    its.push_back(operand.user_begin());
+    ends.push_back(operand.user_end());
+  }
+  while (true) {
+    for (auto [i, operand] : llvm::enumerate(operands)) {
+      if (its[i] == ends[i])
+        return operand;
+      ++its[i];
+    }
+  }
+}
+
 template <typename OpTy, typename Child>
 struct NoNanCheckedOpRewritePattern
     : public CheckedOpRewritePattern<OpTy, Child> {
@@ -17475,72 +17494,78 @@ static constexpr unsigned kMaxFreeTransposeOps = 64;
 //
 // The ops form a DAG whose values are often read many times, by each other and
 // by several transposes. Each is rebuilt once per transpose, and not at all
-// when an earlier transpose left an equivalent op: pushing the transpose up one
-// op at a time would instead copy a value once per path that reaches it.
+// when an earlier transpose left an equivalent op.
 class FreeTranspose {
 public:
   FreeTranspose(stablehlo::TransposeOp transpose, PatternRewriter &rewriter)
-      : transpose(transpose), rewriter(rewriter) {}
+      : transpose(transpose), rewriter(rewriter),
+        inversePermutation(getInversePermutation(transpose.getPermutation())) {}
 
   // Collects the ops to rebuild. Fails if the transpose is not free.
   LogicalResult analyze() {
     Operation *root = transpose.getOperand().getDefiningOp();
+    if (!root || !canRebuildElementwise(root))
+      return failure();
     SmallVector<std::pair<Operation *, unsigned>> stack = {{root, 0}};
     SmallPtrSet<Operation *, 16> seen = {root};
     unsigned numElementwise = 1;
     while (!stack.empty()) {
       auto &[op, nextOperand] = stack.back();
-      if (isa<stablehlo::BroadcastInDimOp>(op) ||
-          nextOperand == op->getNumOperands()) {
+      if (nextOperand == op->getNumOperands()) {
         postOrder.push_back(op);
         stack.pop_back();
         continue;
       }
       Value operand = op->getOperand(nextOperand++);
-      if (matchPattern(operand, m_Constant<SplatElementsAttr>(nullptr)))
+      SplatElementsAttr splat;
+      if (matchPattern(operand, m_Constant(&splat)))
         continue;
       Operation *def = operand.getDefiningOp();
       if (!def)
         return failure();
       if (!seen.insert(def).second)
         continue;
-      if (!isa<stablehlo::BroadcastInDimOp>(def)) {
-        if (!stablehlo::hasTraitElementwise(def) ||
-            ++numElementwise > kMaxFreeTransposeOps)
-          return failure();
+      if (isa<stablehlo::BroadcastInDimOp>(def)) {
+        postOrder.push_back(def);
+        continue;
       }
+      if (!canRebuildElementwise(def) ||
+          ++numElementwise > kMaxFreeTransposeOps)
+        return failure();
       stack.push_back({def, 0});
     }
     return success();
   }
 
   // Returns the transposed value, reusing or creating ops as needed.
+  //
+  // The transpose of an op is always placed in the block of that op and not
+  // after it, so it dominates everything the op dominates.
   Value build() {
-    // The transposed op must precede the first op reading it, which is placed
-    // right after the first reader of the original.
-    DenseMap<Operation *, Operation *> firstReader;
-    auto addReader = [&](Operation *def, Operation *reader) {
-      reader = def->getBlock()->findAncestorOpInBlock(*reader);
-      Operation *&first = firstReader[def];
-      if (!first || reader->isBeforeInBlock(first))
-        first = reader;
-    };
-    addReader(postOrder.back(), transpose);
     for (Operation *op : postOrder) {
-      if (isa<stablehlo::BroadcastInDimOp>(op))
-        continue;
-      for (Value operand : op->getOperands())
-        if (!matchPattern(operand, m_Constant()))
-          addReader(operand.getDefiningOp(), op);
+      auto broadcast = dyn_cast<stablehlo::BroadcastInDimOp>(op);
+      Operation *newOp =
+          broadcast ? rebuildBroadcast(broadcast) : rebuildElementwise(op);
+      transposed[op->getResult(0)] = newOp->getResult(0);
     }
-
-    for (Operation *op : postOrder)
-      transposed[op->getResult(0)] =
-          rebuild(op, firstReader.lookup(op))->getResult(0);
     return transposed.lookup(transpose.getOperand());
   }
 
 private:
+  // The type of every value read by `op` is checked here, including the results
+  // of the broadcasts.
+  bool canRebuildElementwise(Operation *op) {
+    auto canTranspose = [&](Type t) {
+      auto type = dyn_cast<RankedTensorType>(t);
+      return type && type.hasStaticShape() && !type.getEncoding() &&
+             type.getRank() == (int64_t)inversePermutation.size();
+    };
+    return stablehlo::hasTraitElementwise(op) && op->getNumResults() == 1 &&
+           op->getNumRegions() == 0 && op->getNumSuccessors() == 0 &&
+           canTranspose(op->getResult(0).getType()) &&
+           llvm::all_of(op->getOperandTypes(), canTranspose);
+  }
+
   RankedTensorType getTransposedType(Value v) {
     auto type = cast<RankedTensorType>(v.getType());
     SmallVector<int64_t> shape;
@@ -17549,45 +17574,46 @@ private:
     return type.clone(shape);
   }
 
-  // The first of `candidates` in the block of `op` that `isEquivalent` accepts
-  // and `reader` can use. It may be `op`, when it is its own transpose.
+  // Returns a user of `key` that `isEquivalent` accepts as the transpose of
+  // `op`. It may be `op`, when it is its own transpose.
   static Operation *
-  findAvailable(Value::user_range candidates, Operation *op, Operation *reader,
+  findAvailable(Value key, Operation *op,
                 llvm::function_ref<bool(Operation *)> isEquivalent) {
-    for (Operation *other : candidates)
+    for (Operation *other : key.getUsers())
       if (other->getName() == op->getName() &&
           other->getBlock() == op->getBlock() && isEquivalent(other) &&
-          other->isBeforeInBlock(reader))
+          (other == op || other->isBeforeInBlock(op)))
         return other;
     return nullptr;
   }
 
-  Operation *rebuild(Operation *op, Operation *reader) {
-    RankedTensorType type = getTransposedType(op->getResult(0));
+  Operation *rebuildBroadcast(stablehlo::BroadcastInDimOp op) {
+    RankedTensorType type = getTransposedType(op);
+    SmallVector<int64_t> dims;
+    for (int64_t dim : op.getBroadcastDimensions())
+      dims.push_back(inversePermutation[dim]);
 
-    if (auto broadcast = dyn_cast<stablehlo::BroadcastInDimOp>(op)) {
-      SmallVector<int64_t> inverse =
-          getInversePermutation(transpose.getPermutation());
-      SmallVector<int64_t> dims;
-      for (int64_t dim : broadcast.getBroadcastDimensions())
-        dims.push_back(inverse[dim]);
-      auto isEquivalent = [&](Operation *other) {
-        return other->getResult(0).getType() == type &&
-               cast<stablehlo::BroadcastInDimOp>(other)
-                       .getBroadcastDimensions() == ArrayRef<int64_t>(dims);
-      };
-      if (Operation *other = findAvailable(broadcast.getOperand().getUsers(),
-                                           op, reader, isEquivalent))
-        return other;
-      rewriter.setInsertionPointAfter(op);
-      return stablehlo::BroadcastInDimOp::create(rewriter, op->getLoc(), type,
-                                                 broadcast.getOperand(), dims);
-    }
+    auto isEquivalent = [&](Operation *other) {
+      return other->getResult(0).getType() == type &&
+             other->getRawDictionaryAttrs().empty() &&
+             cast<stablehlo::BroadcastInDimOp>(other)
+                     .getBroadcastDimensions() == ArrayRef<int64_t>(dims);
+    };
+    if (Operation *other = findAvailable(op.getOperand(), op, isEquivalent))
+      return other;
+
+    rewriter.setInsertionPoint(op);
+    return stablehlo::BroadcastInDimOp::create(rewriter, op.getLoc(), type,
+                                               op.getOperand(), dims);
+  }
+
+  Operation *rebuildElementwise(Operation *op) {
+    RankedTensorType type = getTransposedType(op->getResult(0));
 
     // A null operand stands for the splat constant at the same position.
     SmallVector<Value> operands;
     SmallVector<SplatElementsAttr> splats;
-    Value key;
+    SmallVector<Value> nonSplats;
     for (Value operand : op->getOperands()) {
       SplatElementsAttr splat;
       if (matchPattern(operand, m_Constant(&splat))) {
@@ -17596,7 +17622,7 @@ private:
         operands.push_back(nullptr);
       } else {
         operands.push_back(transposed.lookup(operand));
-        key = operands.back();
+        nonSplats.push_back(operands.back());
       }
       splats.push_back(splat);
     }
@@ -17604,6 +17630,7 @@ private:
     auto isEquivalent = [&](Operation *other) {
       if (other->getResult(0).getType() != type ||
           other->getNumOperands() != operands.size() ||
+          other->getRawDictionaryAttrs() != op->getRawDictionaryAttrs() ||
           !op->getName().compareOpProperties(op->getPropertiesStorage(),
                                              other->getPropertiesStorage()))
         return false;
@@ -17621,21 +17648,27 @@ private:
       }
       return true;
     };
-    if (key)
-      if (Operation *other =
-              findAvailable(key.getUsers(), op, reader, isEquivalent))
+    if (!nonSplats.empty())
+      if (Operation *other = findAvailable(getOperandWithFewestUsers(nonSplats),
+                                           op, isEquivalent))
         return other;
 
-    rewriter.setInsertionPointAfter(op);
+    // Adjacent new ops make `isBeforeInBlock` renumber the whole block, so keep
+    // the constants away from the op.
+    rewriter.setInsertionPointToStart(op->getBlock());
     for (auto [operand, splat] : llvm::zip_equal(operands, splats))
       if (!operand)
         operand = stablehlo::ConstantOp::create(rewriter, op->getLoc(), splat);
-    return rewriter.create(op->getLoc(), op->getName().getIdentifier(),
-                           operands, TypeRange(type), op->getAttrs(), {}, {});
+    rewriter.setInsertionPoint(op);
+    return rewriter.insert(Operation::create(
+        op->getLoc(), op->getName(), TypeRange(type), operands,
+        op->getRawDictionaryAttrs(), op->getPropertiesStorage(), BlockRange(),
+        /*numRegions=*/0));
   }
 
   stablehlo::TransposeOp transpose;
   PatternRewriter &rewriter;
+  SmallVector<int64_t> inversePermutation;
   // The ops to rebuild, operands before their users.
   SmallVector<Operation *> postOrder;
   DenseMap<Value, Value> transposed;
@@ -17663,12 +17696,14 @@ struct TransposeElementwise final
       return failure();
 
     bool singleUser = llvm::hasSingleElement(elem->getUsers());
-    if (onlySingleUser && !singleUser) {
+    if (!singleUser) {
       FreeTranspose freeTranspose(op, rewriter);
-      if (failed(freeTranspose.analyze()))
+      if (succeeded(freeTranspose.analyze())) {
+        rewriter.replaceOp(op, freeTranspose.build());
+        return success();
+      }
+      if (onlySingleUser)
         return failure();
-      rewriter.replaceOp(op, freeTranspose.build());
-      return success();
     }
 
     SmallVector<Value> ops;
@@ -19360,24 +19395,8 @@ template <typename T> struct CSE final : CheckedOpRewritePattern<T, CSE<T>> {
     if (op->getNumOperands() == 0)
       return failure();
     // An equivalent op uses every operand of this one, so it is among the
-    // users of whichever operand has the fewest. Walk the user lists in
-    // lockstep and take the first to end: a buffer read by thousands of
-    // gathers is never scanned when each gather has its own index.
-    Value key;
-    SmallVector<Value::user_iterator> its, ends;
-    for (Value operand : op->getOperands()) {
-      its.push_back(operand.user_begin());
-      ends.push_back(operand.user_end());
-    }
-    while (!key) {
-      for (auto [i, operand] : llvm::enumerate(op->getOperands())) {
-        if (its[i] == ends[i]) {
-          key = operand;
-          break;
-        }
-        ++its[i];
-      }
-    }
+    // users of whichever operand has the fewest.
+    Value key = getOperandWithFewestUsers(op->getOperands());
     for (auto nop : key.getUsers()) {
       if (nop == op)
         continue;
