@@ -573,8 +573,11 @@ inline bool isOrContainsNonMaterializableLoop(mlir::Operation *op) {
     return true;
   return op
       ->walk([](mlir::Operation *nested) {
-        return shouldNotMaterializeLoop(nested) ? mlir::WalkResult::interrupt()
-                                                : mlir::WalkResult::advance();
+        // Only an op with regions can be a loop; the attribute lookups are too
+        // slow to run on every op of a large body.
+        return nested->getNumRegions() != 0 && shouldNotMaterializeLoop(nested)
+                   ? mlir::WalkResult::interrupt()
+                   : mlir::WalkResult::advance();
       })
       .wasInterrupted();
 }

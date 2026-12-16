@@ -30300,6 +30300,14 @@ struct LoopUnswitch
 
   LogicalResult matchAndRewriteImpl(stablehlo::WhileOp whileOp,
                                     PatternRewriter &rewriter) const {
+    // Unswitching duplicates every op of the body but the if and the
+    // terminator. Check their number first: it bounds the scan for the if.
+    int64_t opsOutside = -1;
+    for ([[maybe_unused]] Operation &op :
+         whileOp.getBody().front().without_terminator())
+      if (++opsOutside > maxOpsOutside)
+        return failure();
+
     // Find the first stablehlo.if in the body whose predicate is defined
     // outside the while loop.
     stablehlo::IfOp targetIf;
@@ -30312,15 +30320,6 @@ struct LoopUnswitch
       }
     }
     if (!targetIf)
-      return failure();
-
-    // Count ops in the body outside the target if (excluding the terminator).
-    // Unswitching duplicates all of these; skip if too many.
-    int64_t opsOutside = 0;
-    for (Operation &op : whileOp.getBody().front().without_terminator())
-      if (&op != targetIf.getOperation())
-        ++opsOutside;
-    if (opsOutside > maxOpsOutside)
       return failure();
 
     Value pred = targetIf.getPred();
@@ -44083,14 +44082,13 @@ LogicalResult DUSDSSimplifyWithSomeUpdateOverlapHelper(
       }
 
       if (loopInfo) {
-        auto &affineIndexInfoMap = loopInfo->getAffineIndexInfo();
-        if (affineIndexInfoMap.contains(dsStart) &&
-            affineIndexInfoMap.contains(dusStart)) {
-          auto dsIndexInfo = affineIndexInfoMap.lookup(dsStart);
-          auto dusIndexInfo = affineIndexInfoMap.lookup(dusStart);
-          if (dsIndexInfo.scale.isOne() && dusIndexInfo.scale.isOne()) {
-            sliceStarts[i] = dsIndexInfo.offset.getSExtValue() -
-                             dusIndexInfo.offset.getSExtValue();
+        auto dsIndexInfo = loopInfo->getAffineIndexInfo(dsStart);
+        auto dusIndexInfo =
+            dsIndexInfo ? loopInfo->getAffineIndexInfo(dusStart) : std::nullopt;
+        if (dsIndexInfo && dusIndexInfo) {
+          if (dsIndexInfo->scale.isOne() && dusIndexInfo->scale.isOne()) {
+            sliceStarts[i] = dsIndexInfo->offset.getSExtValue() -
+                             dusIndexInfo->offset.getSExtValue();
             continue;
           }
         }
@@ -44107,6 +44105,7 @@ LogicalResult DUSDSSimplifyWithSomeUpdateOverlapHelper(
           }
 
           LLVM_DEBUG(
+              loopInfo->propagateBounds();
               auto dsAccessBounds = loopInfo->getBounds(dsStart);
               if (dsAccessBounds.has_value()) {
                 needsDynamicSlice = true;
@@ -44260,19 +44259,19 @@ LogicalResult DUSDSSimplifyWithNoUpdateOverlapHelper(
       }
     } else {
       if (loopInfo) {
-        auto &affineIndexInfoMap = loopInfo->getAffineIndexInfo();
-        if (affineIndexInfoMap.contains(dsStart) &&
-            affineIndexInfoMap.contains(dusStart)) {
-          auto dsIndexInfo = affineIndexInfoMap.lookup(dsStart);
-          auto dusIndexInfo = affineIndexInfoMap.lookup(dusStart);
-          if (dsIndexInfo.scale.isOne() && dusIndexInfo.scale.isOne()) {
-            if (dsIndexInfo.offset.getSExtValue() + // ds ends before dus starts
+        auto dsIndexInfo = loopInfo->getAffineIndexInfo(dsStart);
+        auto dusIndexInfo =
+            dsIndexInfo ? loopInfo->getAffineIndexInfo(dusStart) : std::nullopt;
+        if (dsIndexInfo && dusIndexInfo) {
+          if (dsIndexInfo->scale.isOne() && dusIndexInfo->scale.isOne()) {
+            if (dsIndexInfo->offset
+                            .getSExtValue() + // ds ends before dus starts
                         sliceSizes[i] <=
-                    dusIndexInfo.offset.getSExtValue() ||
-                (dusIndexInfo.offset
+                    dusIndexInfo->offset.getSExtValue() ||
+                (dusIndexInfo->offset
                          .getSExtValue() + // dus ends before ds starts
                      updateTy.getDimSize(i) <=
-                 dsIndexInfo.offset.getSExtValue())) {
+                 dsIndexInfo->offset.getSExtValue())) {
               overlapWithUpdate = false;
               break;
             }
@@ -44336,7 +44335,6 @@ struct WhileDUSDSSimplify final
         info.getConstantStep() == 0) {
       return failure();
     }
-    info.propagateBounds();
 
     bool anyRewritten = false;
 
@@ -44420,15 +44418,15 @@ LogicalResult DUSDUSSimplifyHelper(stablehlo::DynamicUpdateSliceOp outerDUS,
       outerStarts[i] = outerStartAP.getSExtValue();
       innerStarts[i] = innerStartAP.getSExtValue();
       hasKnownIndices[i] = true;
-    } else if (loopInfo &&
-               loopInfo->getAffineIndexInfo().contains(outerStart) &&
-               loopInfo->getAffineIndexInfo().contains(innerStart)) {
-      auto &affineIndexInfoMap = loopInfo->getAffineIndexInfo();
-      auto outerIndexInfo = affineIndexInfoMap.lookup(outerStart);
-      auto innerIndexInfo = affineIndexInfoMap.lookup(innerStart);
-      if (outerIndexInfo.scale.isOne() && innerIndexInfo.scale.isOne()) {
-        outerStarts[i] = outerIndexInfo.offset.getSExtValue();
-        innerStarts[i] = innerIndexInfo.offset.getSExtValue();
+    } else if (loopInfo) {
+      auto outerIndexInfo = loopInfo->getAffineIndexInfo(outerStart);
+      auto innerIndexInfo = outerIndexInfo
+                                ? loopInfo->getAffineIndexInfo(innerStart)
+                                : std::nullopt;
+      if (outerIndexInfo && innerIndexInfo && outerIndexInfo->scale.isOne() &&
+          innerIndexInfo->scale.isOne()) {
+        outerStarts[i] = outerIndexInfo->offset.getSExtValue();
+        innerStarts[i] = innerIndexInfo->offset.getSExtValue();
         hasKnownIndices[i] = true;
       }
     }
@@ -44571,7 +44569,6 @@ struct WhileDUSDUSSimplify final
         info.getConstantStep() == 0) {
       return failure();
     }
-    info.propagateBounds();
 
     bool anyRewritten = false;
 
