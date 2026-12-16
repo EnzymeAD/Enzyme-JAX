@@ -1069,6 +1069,45 @@ struct RotateOpBatchInterface
   }
 };
 
+namespace {
+
+/// Batching model for `enzymexla.update_without_corners`. Prepends the batch
+/// dimensions to both operands and shifts `dimensionX` and `dimensionY` by the
+/// batch rank.
+struct UpdateWithoutCornersOpBatchInterface
+    : public BatchOpInterface::ExternalModel<
+          UpdateWithoutCornersOpBatchInterface, UpdateWithoutCornersOp> {
+  LogicalResult createBatch(Operation *src, OpBuilder &builder,
+                            IRMapping &mapper,
+                            ArrayRef<int64_t> batchSizes) const {
+    auto updateOp = cast<UpdateWithoutCornersOp>(src);
+    Value batchedOperand = mapper.lookup(updateOp.getOperand());
+    Value batchedUpdate = mapper.lookup(updateOp.getUpdate());
+    int64_t batchRank = static_cast<int64_t>(batchSizes.size());
+    int64_t shiftedDimX = updateOp.getDimensionX() + batchRank;
+    int64_t shiftedDimY = updateOp.getDimensionY() + batchRank;
+    [[maybe_unused]] auto batchedType =
+        cast<RankedTensorType>(batchedOperand.getType());
+    assert(shiftedDimX >= 0 && shiftedDimX < shiftedDimY &&
+           shiftedDimY < batchedType.getRank() &&
+           "shifted update_without_corners dimensions out of bounds");
+    [[maybe_unused]] int64_t extentX = batchedType.getDimSize(shiftedDimX);
+    [[maybe_unused]] int64_t extentY = batchedType.getDimSize(shiftedDimY);
+    assert(!ShapedType::isDynamic(extentX) && !ShapedType::isDynamic(extentY) &&
+           updateOp.getX2() < extentX && updateOp.getY2() < extentY &&
+           "update_without_corners bounds exceed tensor extents");
+
+    auto batchedOp = UpdateWithoutCornersOp::create(
+        builder, updateOp.getLoc(), batchedOperand, batchedUpdate, shiftedDimX,
+        updateOp.getX1(), updateOp.getX2(), shiftedDimY, updateOp.getY1(),
+        updateOp.getY2());
+    mapper.map(updateOp.getResult(), batchedOp.getResult());
+    return success();
+  }
+};
+
+} // namespace
+
 // Batches a `jit_call` to a function taking pointers or identity-layout memrefs
 // as a single `jit_call` on the batched buffers, calling a new function which
 // loops over the batch and calls the original function on each slice. The
@@ -3216,6 +3255,8 @@ void mlir::enzyme::registerEnzymeXLADialectAutoDiffInterface(
     WrapOp::attachInterface<DimensionedOpBatchInterface<WrapOp>>(*context);
     ExtendOp::attachInterface<DimensionedOpBatchInterface<ExtendOp>>(*context);
     RotateOp::attachInterface<RotateOpBatchInterface>(*context);
+    UpdateWithoutCornersOp::attachInterface<
+        UpdateWithoutCornersOpBatchInterface>(*context);
 
     JITRegionOp::attachInterface<JITRegionOpADDataFlow>(*context);
     JITRegionOp::attachInterface<JITRegionOpInterfaceReverse>(*context);
