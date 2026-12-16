@@ -62,3 +62,45 @@ func.func @data_leaf(%y: tensor<4x3x3xf64>, %z: tensor<4x3x3xf64>) -> (tensor<4x
 // CHECK-NEXT: %[[V5:[^ ,:)]+]] = stablehlo.multiply %[[V3]], %[[V1]] : tensor<4x3x3xf64>
 // CHECK-NEXT: return %[[V4]], %[[V5]] : tensor<4x3x3xf64>, tensor<4x3x3xf64>
 // CHECK-NEXT: }
+
+// Every level of %x3 is read twice by the next and the result is transposed
+// twice: each op is rebuilt once, not once per path or per transpose.
+func.func @shared_levels(%a: tensor<4xf64>, %c: tensor<5xf64>) -> (tensor<4x5xf64>, tensor<5x4xf64>, tensor<5x4xf64>) {
+  %two = stablehlo.constant dense<2.0> : tensor<4x5xf64>
+  %b = stablehlo.broadcast_in_dim %c, dims = [1] : (tensor<5xf64>) -> tensor<4x5xf64>
+  %x0 = stablehlo.broadcast_in_dim %a, dims = [0] : (tensor<4xf64>) -> tensor<4x5xf64>
+  %m1 = stablehlo.multiply %x0, %b : tensor<4x5xf64>
+  %x1 = stablehlo.add %m1, %x0 : tensor<4x5xf64>
+  %m2 = stablehlo.multiply %x1, %two : tensor<4x5xf64>
+  %x2 = stablehlo.add %m2, %x1 : tensor<4x5xf64>
+  %m3 = stablehlo.multiply %x2, %b : tensor<4x5xf64>
+  %x3 = stablehlo.add %m3, %x2 : tensor<4x5xf64>
+  %t = stablehlo.transpose %x3, dims = [1, 0] : (tensor<4x5xf64>) -> tensor<5x4xf64>
+  %s = stablehlo.subtract %x3, %x2 : tensor<4x5xf64>
+  %u = stablehlo.transpose %x2, dims = [1, 0] : (tensor<4x5xf64>) -> tensor<5x4xf64>
+  return %s, %t, %u : tensor<4x5xf64>, tensor<5x4xf64>, tensor<5x4xf64>
+}
+
+// CHECK-LABEL: func.func @shared_levels(
+// CHECK-SAME: %[[A:[^ ,:)]+]]: tensor<4xf64>, %[[C:[^ ,:)]+]]: tensor<5xf64>)
+// CHECK-DAG: %[[TWOT:[^ ,:)]+]] = stablehlo.constant dense<2.000000e+00> : tensor<5x4xf64>
+// CHECK-DAG: %[[TWO:[^ ,:)]+]] = stablehlo.constant dense<2.000000e+00> : tensor<4x5xf64>
+// CHECK-NEXT: %[[B:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[C]], dims = [1] : (tensor<5xf64>) -> tensor<4x5xf64>
+// CHECK-NEXT: %[[BT:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[C]], dims = [0] : (tensor<5xf64>) -> tensor<5x4xf64>
+// CHECK-NEXT: %[[X0:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[A]], dims = [0] : (tensor<4xf64>) -> tensor<4x5xf64>
+// CHECK-NEXT: %[[X0T:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[A]], dims = [1] : (tensor<4xf64>) -> tensor<5x4xf64>
+// CHECK-NEXT: %[[M1:[^ ,:)]+]] = stablehlo.multiply %[[X0]], %[[B]] : tensor<4x5xf64>
+// CHECK-NEXT: %[[M1T:[^ ,:)]+]] = stablehlo.multiply %[[X0T]], %[[BT]] : tensor<5x4xf64>
+// CHECK-NEXT: %[[X1:[^ ,:)]+]] = stablehlo.add %[[M1]], %[[X0]] : tensor<4x5xf64>
+// CHECK-NEXT: %[[X1T:[^ ,:)]+]] = stablehlo.add %[[M1T]], %[[X0T]] : tensor<5x4xf64>
+// CHECK-NEXT: %[[M2:[^ ,:)]+]] = stablehlo.multiply %[[X1]], %[[TWO]] : tensor<4x5xf64>
+// CHECK-NEXT: %[[M2T:[^ ,:)]+]] = stablehlo.multiply %[[X1T]], %[[TWOT]] : tensor<5x4xf64>
+// CHECK-NEXT: %[[X2:[^ ,:)]+]] = stablehlo.add %[[M2]], %[[X1]] : tensor<4x5xf64>
+// CHECK-NEXT: %[[X2T:[^ ,:)]+]] = stablehlo.add %[[M2T]], %[[X1T]] : tensor<5x4xf64>
+// CHECK-NEXT: %[[M3:[^ ,:)]+]] = stablehlo.multiply %[[X2]], %[[B]] : tensor<4x5xf64>
+// CHECK-NEXT: %[[M3T:[^ ,:)]+]] = stablehlo.multiply %[[X2T]], %[[BT]] : tensor<5x4xf64>
+// CHECK-NEXT: %[[X3:[^ ,:)]+]] = stablehlo.add %[[M3]], %[[X2]] : tensor<4x5xf64>
+// CHECK-NEXT: %[[X3T:[^ ,:)]+]] = stablehlo.add %[[M3T]], %[[X2T]] : tensor<5x4xf64>
+// CHECK-NEXT: %[[S:[^ ,:)]+]] = stablehlo.subtract %[[X3]], %[[X2]] : tensor<4x5xf64>
+// CHECK-NEXT: return %[[S]], %[[X3T]], %[[X2T]] : tensor<4x5xf64>, tensor<5x4xf64>, tensor<5x4xf64>
+// CHECK-NEXT: }

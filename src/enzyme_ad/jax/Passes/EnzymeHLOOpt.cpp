@@ -17464,37 +17464,182 @@ struct TransposeLikeBroadcastElementwise final
   }
 };
 
-// Bounds the elementwise ops `transposesForFree` visits.
+// Bounds the elementwise ops `FreeTranspose` visits.
 static constexpr unsigned kMaxFreeTransposeOps = 64;
 
-// Whether the elementwise op `root` can be had transposed without moving
-// data: every operand of it and of the elementwise ops it is computed from
-// bottoms out in a broadcast_in_dim (whose transpose permutes its dimensions)
-// or a splat constant. Rebuilt on transposed operands, it is a computation
-// its consumers fuse, unlike a transposed copy of its result.
-static bool transposesForFree(Operation *root) {
-  SmallVector<Operation *> worklist = {root};
-  SmallPtrSet<Operation *, 16> seen = {root};
-  while (!worklist.empty()) {
-    Operation *op = worklist.pop_back_val();
-    for (Value operand : op->getOperands()) {
+// The transpose of an elementwise op that can be had without moving data:
+// every operand of it and of the elementwise ops it is computed from bottoms
+// out in a broadcast_in_dim (whose transpose permutes its dimensions) or a
+// splat constant. Rebuilt on transposed operands, it is a computation its
+// consumers fuse, unlike a transposed copy of its result.
+//
+// The ops form a DAG whose values are often read many times, by each other and
+// by several transposes. Each is rebuilt once per transpose, and not at all
+// when an earlier transpose left an equivalent op: pushing the transpose up one
+// op at a time would instead copy a value once per path that reaches it.
+class FreeTranspose {
+public:
+  FreeTranspose(stablehlo::TransposeOp transpose, PatternRewriter &rewriter)
+      : transpose(transpose), rewriter(rewriter) {}
+
+  // Collects the ops to rebuild. Fails if the transpose is not free.
+  LogicalResult analyze() {
+    Operation *root = transpose.getOperand().getDefiningOp();
+    SmallVector<std::pair<Operation *, unsigned>> stack = {{root, 0}};
+    SmallPtrSet<Operation *, 16> seen = {root};
+    unsigned numElementwise = 1;
+    while (!stack.empty()) {
+      auto &[op, nextOperand] = stack.back();
+      if (isa<stablehlo::BroadcastInDimOp>(op) ||
+          nextOperand == op->getNumOperands()) {
+        postOrder.push_back(op);
+        stack.pop_back();
+        continue;
+      }
+      Value operand = op->getOperand(nextOperand++);
+      if (matchPattern(operand, m_Constant<SplatElementsAttr>(nullptr)))
+        continue;
       Operation *def = operand.getDefiningOp();
       if (!def)
-        return false;
-      if (isa<stablehlo::BroadcastInDimOp>(def) ||
-          matchPattern(operand, m_Constant<SplatElementsAttr>(nullptr)))
+        return failure();
+      if (!seen.insert(def).second)
         continue;
-      if (!stablehlo::hasTraitElementwise(def))
-        return false;
-      if (seen.insert(def).second) {
-        if (seen.size() > kMaxFreeTransposeOps)
-          return false;
-        worklist.push_back(def);
+      if (!isa<stablehlo::BroadcastInDimOp>(def)) {
+        if (!stablehlo::hasTraitElementwise(def) ||
+            ++numElementwise > kMaxFreeTransposeOps)
+          return failure();
       }
+      stack.push_back({def, 0});
     }
+    return success();
   }
-  return true;
-}
+
+  // Returns the transposed value, reusing or creating ops as needed.
+  Value build() {
+    // The transposed op must precede the first op reading it, which is placed
+    // right after the first reader of the original.
+    DenseMap<Operation *, Operation *> firstReader;
+    auto addReader = [&](Operation *def, Operation *reader) {
+      reader = def->getBlock()->findAncestorOpInBlock(*reader);
+      Operation *&first = firstReader[def];
+      if (!first || reader->isBeforeInBlock(first))
+        first = reader;
+    };
+    addReader(postOrder.back(), transpose);
+    for (Operation *op : postOrder) {
+      if (isa<stablehlo::BroadcastInDimOp>(op))
+        continue;
+      for (Value operand : op->getOperands())
+        if (!matchPattern(operand, m_Constant()))
+          addReader(operand.getDefiningOp(), op);
+    }
+
+    for (Operation *op : postOrder)
+      transposed[op->getResult(0)] =
+          rebuild(op, firstReader.lookup(op))->getResult(0);
+    return transposed.lookup(transpose.getOperand());
+  }
+
+private:
+  RankedTensorType getTransposedType(Value v) {
+    auto type = cast<RankedTensorType>(v.getType());
+    SmallVector<int64_t> shape;
+    for (int64_t dim : transpose.getPermutation())
+      shape.push_back(type.getDimSize(dim));
+    return type.clone(shape);
+  }
+
+  // The first of `candidates` in the block of `op` that `isEquivalent` accepts
+  // and `reader` can use. It may be `op`, when it is its own transpose.
+  static Operation *
+  findAvailable(Value::user_range candidates, Operation *op, Operation *reader,
+                llvm::function_ref<bool(Operation *)> isEquivalent) {
+    for (Operation *other : candidates)
+      if (other->getName() == op->getName() &&
+          other->getBlock() == op->getBlock() && isEquivalent(other) &&
+          other->isBeforeInBlock(reader))
+        return other;
+    return nullptr;
+  }
+
+  Operation *rebuild(Operation *op, Operation *reader) {
+    RankedTensorType type = getTransposedType(op->getResult(0));
+
+    if (auto broadcast = dyn_cast<stablehlo::BroadcastInDimOp>(op)) {
+      SmallVector<int64_t> inverse =
+          getInversePermutation(transpose.getPermutation());
+      SmallVector<int64_t> dims;
+      for (int64_t dim : broadcast.getBroadcastDimensions())
+        dims.push_back(inverse[dim]);
+      auto isEquivalent = [&](Operation *other) {
+        return other->getResult(0).getType() == type &&
+               cast<stablehlo::BroadcastInDimOp>(other)
+                       .getBroadcastDimensions() == ArrayRef<int64_t>(dims);
+      };
+      if (Operation *other = findAvailable(broadcast.getOperand().getUsers(),
+                                           op, reader, isEquivalent))
+        return other;
+      rewriter.setInsertionPointAfter(op);
+      return stablehlo::BroadcastInDimOp::create(rewriter, op->getLoc(), type,
+                                                 broadcast.getOperand(), dims);
+    }
+
+    // A null operand stands for the splat constant at the same position.
+    SmallVector<Value> operands;
+    SmallVector<SplatElementsAttr> splats;
+    Value key;
+    for (Value operand : op->getOperands()) {
+      SplatElementsAttr splat;
+      if (matchPattern(operand, m_Constant(&splat))) {
+        splat = cast<SplatElementsAttr>(
+            splat.resizeSplat(getTransposedType(operand)));
+        operands.push_back(nullptr);
+      } else {
+        operands.push_back(transposed.lookup(operand));
+        key = operands.back();
+      }
+      splats.push_back(splat);
+    }
+
+    auto isEquivalent = [&](Operation *other) {
+      if (other->getResult(0).getType() != type ||
+          other->getNumOperands() != operands.size() ||
+          !op->getName().compareOpProperties(op->getPropertiesStorage(),
+                                             other->getPropertiesStorage()))
+        return false;
+      for (auto [operand, splat, otherOperand] :
+           llvm::zip_equal(operands, splats, other->getOperands())) {
+        if (operand) {
+          if (operand != otherOperand)
+            return false;
+          continue;
+        }
+        SplatElementsAttr otherSplat;
+        if (!matchPattern(otherOperand, m_Constant(&otherSplat)) ||
+            otherSplat != splat)
+          return false;
+      }
+      return true;
+    };
+    if (key)
+      if (Operation *other =
+              findAvailable(key.getUsers(), op, reader, isEquivalent))
+        return other;
+
+    rewriter.setInsertionPointAfter(op);
+    for (auto [operand, splat] : llvm::zip_equal(operands, splats))
+      if (!operand)
+        operand = stablehlo::ConstantOp::create(rewriter, op->getLoc(), splat);
+    return rewriter.create(op->getLoc(), op->getName().getIdentifier(),
+                           operands, TypeRange(type), op->getAttrs(), {}, {});
+  }
+
+  stablehlo::TransposeOp transpose;
+  PatternRewriter &rewriter;
+  // The ops to rebuild, operands before their users.
+  SmallVector<Operation *> postOrder;
+  DenseMap<Value, Value> transposed;
+};
 
 struct TransposeElementwise final
     : CheckedOpRewritePattern<stablehlo::TransposeOp, TransposeElementwise> {
@@ -17518,8 +17663,13 @@ struct TransposeElementwise final
       return failure();
 
     bool singleUser = llvm::hasSingleElement(elem->getUsers());
-    if (onlySingleUser && !singleUser && !transposesForFree(elem))
-      return failure();
+    if (onlySingleUser && !singleUser) {
+      FreeTranspose freeTranspose(op, rewriter);
+      if (failed(freeTranspose.analyze()))
+        return failure();
+      rewriter.replaceOp(op, freeTranspose.build());
+      return success();
+    }
 
     SmallVector<Value> ops;
     for (auto v : elem->getOperands()) {
