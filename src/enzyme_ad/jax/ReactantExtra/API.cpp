@@ -4413,10 +4413,16 @@ REACTANT_ABI void reactantXLAExec(LinkableRuntime **__restrict__ lrtP,
     // mfem GPU suite, which compiles a kernel per test, takes 3204 s against
     // 2713 s. Thresholds below 8 leave the 5- to 8-trip loops rolled and
     // are slower still (star 0.114 s at 4); 16 runs as fast as 8.
+    // REACTANT_EXEC_BACKEND overrides the target backend string passed to the
+    // optimizer (otherwise derived from `lrt->client->platform_name()`).
     static const char *execOpt = getenv("REACTANT_EXEC_OPT");
     static const int unrollThreshold =
         getenv("REACTANT_EXEC_UNROLL") ? atoi(getenv("REACTANT_EXEC_UNROLL"))
                                        : 8;
+    const char *envBackend = getenv("REACTANT_EXEC_BACKEND");
+    std::string platform =
+        envBackend ? envBackend : std::string(lrt->client->platform_name());
+
     if (execOpt && std::string(execOpt) == "hlo-opt") {
       // The parallel loops of a raised kernel (its dynamic-extent dimensions,
       // peeled into host-driven whiles) are batched into scatters by the auto
@@ -4428,6 +4434,7 @@ REACTANT_ABI void reactantXLAExec(LinkableRuntime **__restrict__ lrtP,
       pm.addPass(mlir::enzyme::createEnzymeHLOUnrollPass(unroll));
       mlir::enzyme::EnzymeHLOOptPassOptions opts;
       opts.enable_auto_batching_passes = true;
+      opts.backend = platform;
       pm.addPass(mlir::enzyme::createEnzymeHLOOptPass(opts));
     } else {
       EnzymeXLATransformPassesOptions opts{};
@@ -4474,8 +4481,16 @@ REACTANT_ABI void reactantXLAExec(LinkableRuntime **__restrict__ lrtP,
         excludedPtrs.push_back(name.c_str());
       opts.excluded_passes = excludedPtrs.data();
       opts.num_excluded_passes = excludedPtrs.size();
+      EnzymeXLATransformPassesTargetOptions target{};
+      target.version = ENZYMEXLA_TRANSFORM_TARGET_OPTIONS_VERSION_1;
+      target.flags = ENZYMEXLA_TRANSFORM_FLAG_NONE;
+      target.backend = platform.c_str();
       char *mainPasses = nullptr, *lowerPasses = nullptr;
-      enzymexlaGetTransformPassesList(&opts, &mainPasses, &lowerPasses);
+      if (!enzymexlaGetTransformPassesListForTarget(&opts, &target, &mainPasses,
+                                                    &lowerPasses)) {
+        llvm::errs() << " failed to build the exec transform pass list\n";
+        exit(1);
+      }
       std::string patterns(mainPasses);
       enzymexlaFreeTransformPassesList(mainPasses);
       enzymexlaFreeTransformPassesList(lowerPasses);

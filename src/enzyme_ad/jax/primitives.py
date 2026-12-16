@@ -1,6 +1,6 @@
 """JAX primitives for Enzyme connection."""
 
-from functools import partial
+from functools import lru_cache, partial
 from collections.abc import Callable, Sequence
 from typing import Any
 import inspect
@@ -98,12 +98,100 @@ class XLAPipeline:
         return self.exportname
 
 
-class JaXPipeline:
-    def __init__(self, passes=""):
-        self.passes = passes
+# Internal template placeholders expanded lazily once JAX lowering knows the
+# active platform backend.
+_FULL_OPT_PLACEHOLDER = "__ENZYME_FULL_OPT__"
+_PRE_AD_OPT_PLACEHOLDER = "__ENZYME_OPT_PRE_AD__"
+_POST_AD_OPT_PLACEHOLDER = "__ENZYME_OPT_POST_AD__"
+_PIPELINE_PLACEHOLDERS = (
+    _FULL_OPT_PLACEHOLDER,
+    _PRE_AD_OPT_PLACEHOLDER,
+    _POST_AD_OPT_PLACEHOLDER,
+)
 
-    def pass_pipeline(self):
-        return self.passes
+
+def _freeze_option_value(value):
+    """Converts list/tuple option values (such as `excluded_passes`) into tuples."""
+    if isinstance(value, (list, tuple)):
+        return tuple(value)
+    return value
+
+
+@lru_cache(maxsize=64)
+def _cached_opt_pipeline(kind: str, backend: str, kwargs_items: tuple) -> str:
+    """Builds and caches target-specialized optimization pass strings.
+
+    Keyed only on `(kind, backend, kwargs_items)` (not the surrounding template)
+    so AD templates with different `retTys=`/`argTys=` signatures reuse cached
+    pass lists. An explicit `backend` in `kwargs_items` takes precedence over
+    the lowering platform `backend`.
+    """
+    kwargs = dict(kwargs_items)
+    if backend and "backend" not in kwargs:
+        kwargs["backend"] = backend
+    if kind == _FULL_OPT_PLACEHOLDER:
+        return full_optimization_pass_pipeline(**kwargs)
+    return optimization_passes(**{**kwargs, "pre_ad": kind == _PRE_AD_OPT_PLACEHOLDER})
+
+
+def _pipeline_template(pipeline_options) -> str:
+    """Returns the unexpanded template string for AD pipeline rewriting."""
+    if isinstance(pipeline_options, JaXPipeline):
+        return pipeline_options._template
+    return pipeline_options.pass_pipeline()
+
+
+def _with_pipeline_template(pipeline_options, template: str) -> "JaXPipeline":
+    """Returns a `JaXPipeline` with `template`, preserving option kwargs if any."""
+    if isinstance(pipeline_options, JaXPipeline):
+        return JaXPipeline(template, _kwargs_items=pipeline_options._kwargs_items)
+    return JaXPipeline(template)
+
+
+class JaXPipeline:
+    """Pipeline configuration for MLIR-based JAX lowering and autodiff.
+
+    Stores a pass-pipeline template string (either explicit MLIR pass syntax or
+    internal optimization placeholders) and optional frozen kwargs forwarded to
+    `full_optimization_pass_pipeline` / `optimization_passes` when
+    `pass_pipeline(backend)` expands placeholders for the active platform.
+    """
+
+    def __init__(self, passes: str = "", *, _kwargs_items: tuple = ()):
+        """Initializes a pipeline from an explicit pass string or template."""
+        self._template = passes
+        self._kwargs_items = _kwargs_items
+
+    @classmethod
+    def from_options(cls, **kwargs) -> "JaXPipeline":
+        """Creates a target-aware pipeline resolved lazily from option kwargs.
+
+        Keyword arguments are validated against `optimization_passes` eagerly
+        and forwarded to `full_optimization_pass_pipeline` at lowering time.
+        If `backend` is omitted, the lowering platform is injected when
+        `pass_pipeline(backend)` is called. Raises `TypeError` eagerly on
+        unknown option names or unhashable option values.
+        """
+        inspect.signature(optimization_passes).bind(**kwargs)
+        frozen = tuple(sorted((k, _freeze_option_value(v)) for k, v in kwargs.items()))
+        hash(frozen)
+        return cls(_FULL_OPT_PLACEHOLDER, _kwargs_items=frozen)
+
+    @property
+    def passes(self) -> str:
+        """Returns the expanded pass pipeline using generic target defaults."""
+        return self.pass_pipeline("")
+
+    def pass_pipeline(self, backend: str = "") -> str:
+        """Returns the MLIR pass pipeline specialized for `backend`."""
+        expanded = self._template
+        for placeholder in _PIPELINE_PLACEHOLDERS:
+            if placeholder in expanded:
+                expanded = expanded.replace(
+                    placeholder,
+                    _cached_opt_pipeline(placeholder, backend, self._kwargs_items),
+                )
+        return expanded
 
     def mlir_ad(self):
         return True
@@ -112,7 +200,18 @@ class JaXPipeline:
         return True
 
     def ad_level(self):
-        return self.passes.count("enzyme-wrap")
+        return self._template.count("enzyme-wrap")
+
+    def __eq__(self, other):
+        if not isinstance(other, JaXPipeline):
+            return NotImplemented
+        return (
+            self._template == other._template
+            and self._kwargs_items == other._kwargs_items
+        )
+
+    def __hash__(self):
+        return hash((self._template, self._kwargs_items))
 
 
 def optimization_passes(
@@ -138,6 +237,8 @@ def optimization_passes(
     enable_dot_formation_passes: bool = True,
     max_reused_const_prop_size: int = 1024,
     aggressive_propagation: bool = True,
+    backend: str = "",
+    pre_ad: bool = False,
 ):
     # Map propagation direction strings to C enum values
     propagate_map = {"none": 0, "up": 1, "down": 2}
@@ -176,7 +277,9 @@ def optimization_passes(
         enable_self_to_convolution_like_passes,  # enable_self_to_convolution_like_passes
         enable_dot_formation_passes,  # enable_dot_formation_passes
         max_reused_const_prop_size,  # max_reused_const_prop_size
-        excluded_passes,  # excluded_passes
+        list(excluded_passes),  # excluded_passes
+        backend=backend,
+        pre_ad=pre_ad,
     )
 
     transform_passes = ",".join(
@@ -228,7 +331,7 @@ def full_optimization_pass_pipeline(**kwargs):
 
 
 DefaultCPPPipeline = XLAPipeline()
-DefaultJaXPipeline = JaXPipeline(full_optimization_pass_pipeline())
+DefaultJaXPipeline = JaXPipeline.from_options()
 
 
 def pass_pipeline(options):
@@ -579,7 +682,15 @@ def _enzyme_primal_lowering(
 
     in_args = (*args_flat,)
 
-    pass_pipeline = pipeline_options.pass_pipeline()
+    if isinstance(pipeline_options, JaXPipeline):
+        platform = (
+            ctx.module_context.platforms[0]
+            if len(ctx.module_context.platforms) == 1
+            else ""
+        )
+        pass_pipeline = pipeline_options.pass_pipeline(platform)
+    else:
+        pass_pipeline = pipeline_options.pass_pipeline()
 
     out_idx_map = {i: -1 for i in range(len(out_shapes))}
 
@@ -1208,12 +1319,12 @@ def enzyme_jvp(arg_primals, arg_tangents, **kwargs):
         ret_act_tup = ",".join(["enzyme_dup"] * len(outshapes))
         afterad = (
             "arith-raise{stablehlo=true},enzyme-batch-to-stablehlo, "
-            + optimization_passes()
+            + _POST_AD_OPT_PLACEHOLDER
             + ", cse, canonicalize"
         )
         newpasses = (
             "inline{default-pipeline=canonicalize max-iterations=4},"
-            + optimization_passes()
+            + _PRE_AD_OPT_PLACEHOLDER
             + ", cse,enzyme-wrap{infn=main outfn= retTys="
             + ret_act_tup
             + " argTys="
@@ -1221,13 +1332,13 @@ def enzyme_jvp(arg_primals, arg_tangents, **kwargs):
             + " mode=ForwardMode},"
             + afterad
         )
-        if pipeline_options.pass_pipeline() != "":
-            oldpasses = pipeline_options.pass_pipeline()
+        oldpasses = _pipeline_template(pipeline_options)
+        if oldpasses != "":
             if "enzyme-wrap" in oldpasses:
                 newpasses = oldpasses + "," + newpasses
             else:
                 newpasses = newpasses + "," + oldpasses
-        pipeline_options = JaXPipeline(newpasses)
+        pipeline_options = _with_pipeline_template(pipeline_options, newpasses)
         outshapes2 = []
         for o in outshapes:
             outshapes2.append(o)
@@ -1340,7 +1451,8 @@ def primal_partial_eval(trace, *args, **kwargs):
     ):
         return trace.default_process_primitive(_enzyme_primal_p, args, kwargs)
 
-    _, acts, _ = arg_activity_from_pipeline(pipeline_options.pass_pipeline())
+    raw_passes = _pipeline_template(pipeline_options)
+    _, acts, _ = arg_activity_from_pipeline(raw_passes)
 
     in_tree, in_idx_map, out_idx_map, mfunc, jit_options = kwargs["source"]
     in_idx_map = dict(in_idx_map)
@@ -1373,14 +1485,23 @@ def primal_partial_eval(trace, *args, **kwargs):
         _enzyme_shadow_aug_p, shadow_aug_args, kwargs | {"out_shapes": out_shapes2}
     )
 
-    passes = pipeline_options.pass_pipeline()
+    passes = raw_passes
     start = passes.rindex("enzyme-wrap{")
     prev_passes = passes[:start]
+    # Demote the pre-AD optimization stage paired with the dropped
+    # `enzyme-wrap` pass so the primal-only stage uses post-AD target policy.
+    pre_ad_pos = prev_passes.rfind(_PRE_AD_OPT_PLACEHOLDER)
+    if pre_ad_pos != -1:
+        prev_passes = (
+            prev_passes[:pre_ad_pos]
+            + _POST_AD_OPT_PLACEHOLDER
+            + prev_passes[pre_ad_pos + len(_PRE_AD_OPT_PLACEHOLDER) :]
+        )
     end = passes.index("}", start)
     post_passes = passes[end + 1 :]
     newpasses = prev_passes + post_passes[1:]
 
-    pipeline_options = JaXPipeline(newpasses)
+    pipeline_options = _with_pipeline_template(pipeline_options, newpasses)
 
     outmap2 = {k // 2: v for k, v in out_idx_map.items() if k % 2 == 0}
     source = (in_tree, tuple(avals.items()), tuple(outmap2.items()), mfunc, jit_options)
@@ -1410,7 +1531,7 @@ pe.custom_partial_eval_rules[_enzyme_primal_p] = primal_partial_eval
 def enzyme_vjp(shadow_rets, *prim_args, **kwargs):
     pipeline_options = kwargs["pipeline_options"]
     if pipeline_options.mlir_ad() and kwargs["lang"] == LANG_MHLO:
-        passes = pipeline_options.pass_pipeline()
+        passes = _pipeline_template(pipeline_options)
         start = passes.rindex("enzyme-wrap{")
         prev_passes = passes[:start]
         end = passes.index("}", start)
@@ -1439,12 +1560,12 @@ def enzyme_vjp(shadow_rets, *prim_args, **kwargs):
             prev_passes
             + ad_pass
             + ",arith-raise{stablehlo=true},enzyme-batch-to-stablehlo,canonicalize, remove-unnecessary-enzyme-ops, enzyme-simplify-math, "
-            + optimization_passes()
+            + _POST_AD_OPT_PLACEHOLDER
             + ", canonicalize, cse"
             + post_passes
         )
 
-        pipeline_options = JaXPipeline(newpasses)
+        pipeline_options = _with_pipeline_template(pipeline_options, newpasses)
 
         in_tree, in_idx_map, out_idx_map, mfunc, jit_options = kwargs["source"]
         in_idx_map = dict(in_idx_map)

@@ -514,85 +514,122 @@ NB_MODULE(enzyme_call, m) {
     return llvm_ir;
   });
 
-  m.def("get_transform_passes_list",
-        [](int64_t max_constant_threshold, int64_t while_unroll_threshold,
-           int reshape_propagate, int transpose_propagate, bool no_nan,
-           bool all_finite, bool dus_to_concat, bool dus_slice_simplify,
-           bool sum_to_reducewindow, bool sum_to_conv,
-           bool aggressive_sum_to_conv, bool while_concat,
-           bool aggressive_propagation, bool is_sharded,
-           bool raise_shlo_to_blas_lapack, bool recognize_comms,
-           bool lower_comms, bool enable_structured_tensors_detection_passes,
-           bool enable_structured_tensors_passes,
-           bool enable_scatter_gather_optimization_passes,
-           bool enable_slice_to_batch_passes,
-           bool enable_reduce_slice_fusion_passes,
-           bool enable_concat_to_batch_passes, bool enable_loop_raising_passes,
-           bool enable_licm_optimization_passes,
-           int64_t loop_unswitch_threshold, bool enable_pad_optimization_passes,
-           bool enable_self_to_convolution_like_passes,
-           bool enable_dot_formation_passes, int64_t max_reused_const_prop_size,
-           std::vector<std::string> excluded_passes)
-            -> std::pair<std::string, std::string> {
-          EnzymeXLATransformPassesOptions options;
-          options.max_constant_threshold = max_constant_threshold;
-          options.while_unroll_threshold = while_unroll_threshold;
-          options.reshape_propagate =
-              (EnzymeXLAPropagateDirection)reshape_propagate;
-          options.transpose_propagate =
-              (EnzymeXLAPropagateDirection)transpose_propagate;
-          options.no_nan = no_nan;
-          options.all_finite = all_finite;
-          options.dus_to_concat = dus_to_concat;
-          options.dus_slice_simplify = dus_slice_simplify;
-          options.sum_to_reducewindow = sum_to_reducewindow;
-          options.sum_to_conv = sum_to_conv;
-          options.aggressive_sum_to_conv = aggressive_sum_to_conv;
-          options.while_concat = while_concat;
-          options.aggressive_propagation = aggressive_propagation;
-          options.is_sharded = is_sharded;
-          options.raise_shlo_to_blas_lapack = raise_shlo_to_blas_lapack;
-          options.recognize_comms = recognize_comms;
-          options.lower_comms = lower_comms;
-          options.enable_structured_tensors_detection_passes =
-              enable_structured_tensors_detection_passes;
-          options.enable_structured_tensors_passes =
-              enable_structured_tensors_passes;
-          options.enable_scatter_gather_optimization_passes =
-              enable_scatter_gather_optimization_passes;
-          options.enable_slice_to_batch_passes = enable_slice_to_batch_passes;
-          options.enable_reduce_slice_fusion_passes =
-              enable_reduce_slice_fusion_passes;
-          options.enable_concat_to_batch_passes = enable_concat_to_batch_passes;
-          options.enable_loop_raising_passes = enable_loop_raising_passes;
-          options.enable_licm_optimization_passes =
-              enable_licm_optimization_passes;
-          options.loop_unswitch_threshold = loop_unswitch_threshold;
-          options.enable_pad_optimization_passes =
-              enable_pad_optimization_passes;
-          options.enable_self_to_convolution_like_passes =
-              enable_self_to_convolution_like_passes;
-          options.enable_dot_formation_passes = enable_dot_formation_passes;
-          options.max_reused_const_prop_size = max_reused_const_prop_size;
+  m.def(
+      "get_transform_passes_list",
+      [](int64_t max_constant_threshold, int64_t while_unroll_threshold,
+         int reshape_propagate, int transpose_propagate, bool no_nan,
+         bool all_finite, bool dus_to_concat, bool dus_slice_simplify,
+         bool sum_to_reducewindow, bool sum_to_conv,
+         bool aggressive_sum_to_conv, bool while_concat,
+         bool aggressive_propagation, bool is_sharded,
+         bool raise_shlo_to_blas_lapack, bool recognize_comms, bool lower_comms,
+         bool enable_structured_tensors_detection_passes,
+         bool enable_structured_tensors_passes,
+         bool enable_scatter_gather_optimization_passes,
+         bool enable_slice_to_batch_passes,
+         bool enable_reduce_slice_fusion_passes,
+         bool enable_concat_to_batch_passes, bool enable_loop_raising_passes,
+         bool enable_licm_optimization_passes, int64_t loop_unswitch_threshold,
+         bool enable_pad_optimization_passes,
+         bool enable_self_to_convolution_like_passes,
+         bool enable_dot_formation_passes, int64_t max_reused_const_prop_size,
+         std::vector<std::string> excluded_passes, std::string backend,
+         bool pre_ad) -> std::pair<std::string, std::string> {
+        EnzymeXLATransformPassesOptions options{};
+        options.max_constant_threshold = max_constant_threshold;
+        options.while_unroll_threshold = while_unroll_threshold;
+        options.reshape_propagate =
+            (EnzymeXLAPropagateDirection)reshape_propagate;
+        options.transpose_propagate =
+            (EnzymeXLAPropagateDirection)transpose_propagate;
+        options.no_nan = no_nan;
+        options.all_finite = all_finite;
+        options.dus_to_concat = dus_to_concat;
+        options.dus_slice_simplify = dus_slice_simplify;
+        options.sum_to_reducewindow = sum_to_reducewindow;
+        options.sum_to_conv = sum_to_conv;
+        options.aggressive_sum_to_conv = aggressive_sum_to_conv;
+        options.while_concat = while_concat;
+        options.aggressive_propagation = aggressive_propagation;
+        options.is_sharded = is_sharded;
+        options.raise_shlo_to_blas_lapack = raise_shlo_to_blas_lapack;
+        options.recognize_comms = recognize_comms;
+        options.lower_comms = lower_comms;
+        options.enable_structured_tensors_detection_passes =
+            enable_structured_tensors_detection_passes;
+        options.enable_structured_tensors_passes =
+            enable_structured_tensors_passes;
+        options.enable_scatter_gather_optimization_passes =
+            enable_scatter_gather_optimization_passes;
+        options.enable_slice_to_batch_passes = enable_slice_to_batch_passes;
+        options.enable_reduce_slice_fusion_passes =
+            enable_reduce_slice_fusion_passes;
+        options.enable_concat_to_batch_passes = enable_concat_to_batch_passes;
+        options.enable_loop_raising_passes = enable_loop_raising_passes;
+        options.enable_licm_optimization_passes =
+            enable_licm_optimization_passes;
+        options.loop_unswitch_threshold = loop_unswitch_threshold;
+        options.enable_pad_optimization_passes = enable_pad_optimization_passes;
+        options.enable_self_to_convolution_like_passes =
+            enable_self_to_convolution_like_passes;
+        options.enable_dot_formation_passes = enable_dot_formation_passes;
+        options.max_reused_const_prop_size = max_reused_const_prop_size;
 
-          std::vector<const char *> excluded_cstrs;
-          excluded_cstrs.reserve(excluded_passes.size());
-          for (const auto &s : excluded_passes)
-            excluded_cstrs.push_back(s.c_str());
-          options.excluded_passes =
-              excluded_cstrs.empty() ? nullptr : excluded_cstrs.data();
-          options.num_excluded_passes = excluded_cstrs.size();
+        std::vector<const char *> excluded_cstrs;
+        excluded_cstrs.reserve(excluded_passes.size());
+        for (const auto &s : excluded_passes)
+          excluded_cstrs.push_back(s.c_str());
+        options.excluded_passes =
+            excluded_cstrs.empty() ? nullptr : excluded_cstrs.data();
+        options.num_excluded_passes = excluded_cstrs.size();
 
-          char *mainPasses = nullptr;
-          char *lowerPasses = nullptr;
-          enzymexlaGetTransformPassesList(&options, &mainPasses, &lowerPasses);
+        EnzymeXLATransformPassesTargetOptions target{};
+        target.version = ENZYMEXLA_TRANSFORM_TARGET_OPTIONS_VERSION_1;
+        target.flags = pre_ad ? ENZYMEXLA_TRANSFORM_FLAG_PRE_AD
+                              : ENZYMEXLA_TRANSFORM_FLAG_NONE;
+        target.backend = backend.c_str();
 
-          std::string main_str(mainPasses ? mainPasses : "");
-          std::string lower_str(lowerPasses ? lowerPasses : "");
+        char *mainPasses = nullptr;
+        char *lowerPasses = nullptr;
+        if (!enzymexlaGetTransformPassesListForTarget(
+                &options, &target, &mainPasses, &lowerPasses)) {
+          throw nanobind::value_error(
+              "failed to build the transform pass list");
+        }
 
-          enzymexlaFreeTransformPassesList(mainPasses);
-          enzymexlaFreeTransformPassesList(lowerPasses);
+        std::string main_str(mainPasses);
+        std::string lower_str(lowerPasses);
 
-          return std::make_pair(main_str, lower_str);
-        });
+        enzymexlaFreeTransformPassesList(mainPasses);
+        enzymexlaFreeTransformPassesList(lowerPasses);
+
+        return std::make_pair(main_str, lower_str);
+      },
+      nanobind::arg("max_constant_threshold"),
+      nanobind::arg("while_unroll_threshold"),
+      nanobind::arg("reshape_propagate"), nanobind::arg("transpose_propagate"),
+      nanobind::arg("no_nan"), nanobind::arg("all_finite"),
+      nanobind::arg("dus_to_concat"), nanobind::arg("dus_slice_simplify"),
+      nanobind::arg("sum_to_reducewindow"), nanobind::arg("sum_to_conv"),
+      nanobind::arg("aggressive_sum_to_conv"), nanobind::arg("while_concat"),
+      nanobind::arg("aggressive_propagation"), nanobind::arg("is_sharded"),
+      nanobind::arg("raise_shlo_to_blas_lapack"),
+      nanobind::arg("recognize_comms"), nanobind::arg("lower_comms"),
+      nanobind::arg("enable_structured_tensors_detection_passes"),
+      nanobind::arg("enable_structured_tensors_passes"),
+      nanobind::arg("enable_scatter_gather_optimization_passes"),
+      nanobind::arg("enable_slice_to_batch_passes"),
+      nanobind::arg("enable_reduce_slice_fusion_passes"),
+      nanobind::arg("enable_concat_to_batch_passes"),
+      nanobind::arg("enable_loop_raising_passes"),
+      nanobind::arg("enable_licm_optimization_passes"),
+      nanobind::arg("loop_unswitch_threshold"),
+      nanobind::arg("enable_pad_optimization_passes"),
+      nanobind::arg("enable_self_to_convolution_like_passes"),
+      nanobind::arg("enable_dot_formation_passes"),
+      nanobind::arg("max_reused_const_prop_size"),
+      nanobind::arg("excluded_passes"), nanobind::arg("backend") = "",
+      nanobind::arg("pre_ad") = false,
+      "Builds the main and lowering EnzymeXLA transform pattern lists for the "
+      "given pass options and optional target backend/phase.");
 }

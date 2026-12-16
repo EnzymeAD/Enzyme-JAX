@@ -243,7 +243,13 @@ def EnzymeHLOOptPass : Pass<"enzyme-hlo-opt"> {
         /*CLI argument=*/"structured_tensors_detection",
         /*type=*/"bool",
         /*default=*/"false",
-        /*description=*/"Enable detection of structured tensor operations (syrk, symm, etc.)">
+        /*description=*/"Enable detection of structured tensor operations (syrk, symm, etc.)">,
+    Option<
+        /*C++ variable name=*/"backend",
+        /*CLI argument=*/"backend",
+        /*type=*/"std::string",
+        /*default=*/"\"\"",
+        /*description=*/"Target HW backend; GPU names (cuda, rocm, gpu, xla-gpu) apply GPU defaults, others use generic defaults">
   ];
 }
 

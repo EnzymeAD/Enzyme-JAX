@@ -287,8 +287,53 @@ MLIR_CAPI_EXPORTED void
 enzymexlaGetTransformPassesList(const EnzymeXLATransformPassesOptions *options,
                                 char **mainPasses, char **lowerPasses);
 
-/// Free a string returned by enzymexlaGetTransformPassesList.
+/// Free a string returned by enzymexlaGetTransformPassesList or
+/// enzymexlaGetTransformPassesListForTarget.
 MLIR_CAPI_EXPORTED void enzymexlaFreeTransformPassesList(char *passes);
+
+/// Flags describing the compilation phase or context for target-aware pass
+/// generation.
+typedef enum {
+  ENZYMEXLA_TRANSFORM_FLAG_NONE = 0,
+  /// Pipeline runs before Enzyme AD on a module containing AD ops.
+  ENZYMEXLA_TRANSFORM_FLAG_PRE_AD = 1u << 0,
+} EnzymeXLATransformFlags;
+
+/// Numeric ABI versions for EnzymeXLATransformPassesTargetOptions.
+/// Future revisions append fields and introduce a new version constant.
+typedef enum {
+  ENZYMEXLA_TRANSFORM_TARGET_OPTIONS_VERSION_1 = 1,
+} EnzymeXLATransformTargetOptionsVersion;
+
+/// Versioned target description for enzymexlaGetTransformPassesListForTarget.
+/// Passed separately from EnzymeXLATransformPassesOptions so existing callers
+/// retain their exact ABI layout.
+typedef struct {
+  /// Numeric ABI version (must be
+  /// ENZYMEXLA_TRANSFORM_TARGET_OPTIONS_VERSION_1). Unsupported versions
+  /// (including 0) are rejected; pass `target == NULL` to select generic
+  /// defaults.
+  uint32_t version;
+  /// Bitmask of EnzymeXLATransformFlags. Unknown flag bits are rejected.
+  uint32_t flags;
+  /// Case-insensitive target backend name (e.g., "cuda", "rocm", "gpu",
+  /// "xla-gpu", "tpu", "cpu"). NULL, "", or unrecognized strings silently
+  /// select generic defaults.
+  const char *backend;
+} EnzymeXLATransformPassesTargetOptions;
+
+/// Target-aware variant of enzymexlaGetTransformPassesList.
+///
+/// Passing `target == NULL` preserves the legacy generic behavior of
+/// enzymexlaGetTransformPassesList. Returns true on success and assigns newly
+/// allocated strings to `*mainPasses` and `*lowerPasses` (freed via
+/// enzymexlaFreeTransformPassesList). Returns false on null required pointers,
+/// unsupported struct versions (including 0), unknown flag bits, or allocation
+/// failure, setting any non-null output pointer to NULL.
+MLIR_CAPI_EXPORTED bool enzymexlaGetTransformPassesListForTarget(
+    const EnzymeXLATransformPassesOptions *options,
+    const EnzymeXLATransformPassesTargetOptions *target, char **mainPasses,
+    char **lowerPasses);
 
 #ifdef __cplusplus
 } // extern "C"
