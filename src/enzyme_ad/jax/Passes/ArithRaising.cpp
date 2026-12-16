@@ -697,30 +697,45 @@ struct RaiseCmpF : public OpRewritePattern<arith::CmpFOp> {
     // TODO: check fast math flags?
     if (useStablehlo) {
       stablehlo::ComparisonDirection direction;
+      bool negate = false;
       switch (cmpOp.getPredicate()) {
       case arith::CmpFPredicate::UEQ:
       case arith::CmpFPredicate::OEQ:
         direction = stablehlo::ComparisonDirection::EQ;
         break;
-      case arith::CmpFPredicate::UGT:
       case arith::CmpFPredicate::OGT:
         direction = stablehlo::ComparisonDirection::GT;
         break;
-      case arith::CmpFPredicate::UGE:
       case arith::CmpFPredicate::OGE:
         direction = stablehlo::ComparisonDirection::GE;
         break;
-      case arith::CmpFPredicate::ULT:
       case arith::CmpFPredicate::OLT:
         direction = stablehlo::ComparisonDirection::LT;
         break;
-      case arith::CmpFPredicate::ULE:
       case arith::CmpFPredicate::OLE:
         direction = stablehlo::ComparisonDirection::LE;
         break;
       case arith::CmpFPredicate::UNE:
       case arith::CmpFPredicate::ONE:
         direction = stablehlo::ComparisonDirection::NE;
+        break;
+      // An unordered comparison is true if an operand is NaN, where every
+      // StableHLO inequality is false. Negate the opposite inequality instead.
+      case arith::CmpFPredicate::UGT:
+        direction = stablehlo::ComparisonDirection::LE;
+        negate = true;
+        break;
+      case arith::CmpFPredicate::UGE:
+        direction = stablehlo::ComparisonDirection::LT;
+        negate = true;
+        break;
+      case arith::CmpFPredicate::ULT:
+        direction = stablehlo::ComparisonDirection::GE;
+        negate = true;
+        break;
+      case arith::CmpFPredicate::ULE:
+        direction = stablehlo::ComparisonDirection::GT;
+        negate = true;
         break;
       case arith::CmpFPredicate::UNO: {
         Value isNaNLHS = emitIsNaN(rewriter, cmpOp.getLoc(), cmpOp.getLhs());
@@ -736,9 +751,12 @@ struct RaiseCmpF : public OpRewritePattern<arith::CmpFOp> {
       default:
         return failure();
       }
-      rewriter.replaceOpWithNewOp<stablehlo::CompareOp>(
-          cmpOp, cmpOp->getOperand(0), cmpOp->getOperand(1), direction,
+      Value compare = stablehlo::CompareOp::create(
+          rewriter, cmpOp.getLoc(), cmpOp.getLhs(), cmpOp.getRhs(), direction,
           stablehlo::ComparisonType::FLOAT);
+      if (negate)
+        compare = stablehlo::NotOp::create(rewriter, cmpOp.getLoc(), compare);
+      rewriter.replaceOp(cmpOp, compare);
     } else {
       mhlo::ComparisonDirection direction;
       switch (cmpOp.getPredicate()) {
