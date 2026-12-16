@@ -19,6 +19,7 @@
 #include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/OpImplementation.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
@@ -41,6 +42,7 @@
 #include "shardy/dialect/sdy/ir/utils.h"
 #include "stablehlo/dialect/ChloOps.h"
 #include "stablehlo/dialect/StablehloOps.h"
+#include "xla/mlir_hlo/utils/unregistered_attributes.h"
 
 #include <cassert>
 #include <cmath>
@@ -58,6 +60,69 @@ using namespace mlir::arith;
 
 namespace mlir {
 namespace enzyme {
+
+/// Returns true if `value` is a block argument owned by a non-entry block of a
+/// `FunctionOpInterface` operation.
+static bool isNonEntryFunctionBlockArg(Value value) {
+  auto blockArg = dyn_cast<BlockArgument>(value);
+  if (!blockArg)
+    return false;
+  Block *owner = blockArg.getOwner();
+  return isa_and_present<FunctionOpInterface>(owner->getParentOp()) &&
+         !owner->isEntryBlock();
+}
+
+/// Returns the `sdy.sharding` attached to `value`, or null when absent or when
+/// `sdy::getShardableValue` resolves to a non-entry `FunctionOpInterface` block
+/// argument. Shardy's `sdy::getSharding` forwards any `FunctionOpInterface`
+/// block argument directly to `getArgAttrOfType` without an entry-block check.
+static sdy::TensorShardingAttr getSdySharding(Value value) {
+  Value shardable = sdy::getShardableValue(value);
+  if (!shardable || isNonEntryFunctionBlockArg(shardable))
+    return sdy::TensorShardingAttr();
+  return sdy::getSharding(value);
+}
+
+/// Returns the single-value `mhlo.sharding` attribute attached to `value`, a
+/// null `Attribute` if none is attached, or `std::nullopt` when `value` is
+/// produced by a multi-result operation carrying `mhlo.sharding` (whose tuple
+/// sharding is not unpacked here).
+static std::optional<Attribute> getMhloSharding(Value value) {
+  if (Operation *definingOp = value.getDefiningOp()) {
+    Attribute shardingAttr = definingOp->getAttr(xla::kMhloSharding);
+    if (!shardingAttr)
+      return Attribute();
+    if (definingOp->getNumResults() != 1)
+      return std::nullopt;
+    return shardingAttr;
+  }
+  auto blockArg = cast<BlockArgument>(value);
+  Block *owner = blockArg.getOwner();
+  if (auto func =
+          dyn_cast_if_present<FunctionOpInterface>(owner->getParentOp());
+      func && owner->isEntryBlock()) {
+    if (Attribute shardingAttr =
+            func.getArgAttr(blockArg.getArgNumber(), xla::kMhloSharding))
+      return shardingAttr;
+  }
+  return Attribute();
+}
+
+bool hasCompatibleSharding(Value fromValue, Value toValue) {
+  if (sdy::TensorShardingAttr fromSdy = getSdySharding(fromValue)) {
+    if (getSdySharding(toValue) != fromSdy)
+      return false;
+  }
+  std::optional<Attribute> fromMhlo = getMhloSharding(fromValue);
+  if (!fromMhlo)
+    return false;
+  if (*fromMhlo) {
+    std::optional<Attribute> toMhlo = getMhloSharding(toValue);
+    if (!toMhlo || *toMhlo != *fromMhlo)
+      return false;
+  }
+  return true;
+}
 
 Block *getAllocaBlock(Operation *op) {
   Operation *currentOp = op;
