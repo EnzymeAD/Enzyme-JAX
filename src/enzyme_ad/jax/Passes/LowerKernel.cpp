@@ -132,16 +132,127 @@ static void replaceKernelCallWithJITCall(RewriterBase &rewriter,
   rewriter.replaceOp(kernelCall, replacement);
 }
 
-/// Lowers `kcall` to a `jit_call` invoking a new GPU launch wrapper in
-/// `parentSymTable`. Returns `failure()` after emitting a diagnostic if
+namespace {
+
+/// Cache key identifying a lowered kernel host wrapper function.
+/// Two `kernel_call` operations can share a wrapper iff they invoke the same
+/// callee with identical launch configuration (grid/block dims, plus shmem and
+/// cluster dims on GPU) and compatible call-site input types (on CPU).
+struct KernelWrapperKey {
+  /// Target kernel function operation being lowered.
+  Operation *callee;
+  /// Constant launch dimensions ordered as {gridX, gridY, gridZ, blockX,
+  /// blockY, blockZ}.
+  std::array<size_t, 6> launchDims;
+  /// Dynamic shared memory size in bytes (0 on CPU, which ignores shmem).
+  size_t shmem;
+  /// Constant cluster dimensions ordered as {clusterX, clusterY, clusterZ}.
+  std::array<size_t, 3> clusterDims;
+  /// Call-site input operand types encoded as a zero-result `FunctionType`
+  /// (populated on CPU so `llvm-to-memref-access` preserves static memref
+  /// types; null on GPU where wrappers forward raw pointers to
+  /// `gpu.launch_func`).
+  FunctionType inputTypes;
+};
+
+/// `DenseMapInfo` traits for `KernelWrapperKey`.
+/// Constructs pointer sentinels via `PointerLikeTypeTraits` alignment bits so
+/// the key works with both sentinel-free `DenseMap` and revisions that query
+/// `getEmptyKey`/`getTombstoneKey`.
+struct KernelWrapperKeyInfo {
+  /// Returns an aligned non-dereferenceable sentinel pointer for empty slots.
+  static Operation *getEmptySentinel() {
+    uintptr_t sentinelBits = static_cast<uintptr_t>(-1);
+    sentinelBits <<=
+        llvm::PointerLikeTypeTraits<Operation *>::NumLowBitsAvailable;
+    return reinterpret_cast<Operation *>(sentinelBits);
+  }
+
+  /// Returns an aligned non-dereferenceable sentinel pointer for tombstones.
+  static Operation *getTombstoneSentinel() {
+    uintptr_t sentinelBits = static_cast<uintptr_t>(-2);
+    sentinelBits <<=
+        llvm::PointerLikeTypeTraits<Operation *>::NumLowBitsAvailable;
+    return reinterpret_cast<Operation *>(sentinelBits);
+  }
+
+  /// Returns the `DenseMap` empty sentinel key.
+  static KernelWrapperKey getEmptyKey() {
+    return {getEmptySentinel(), {}, 0, {}, FunctionType()};
+  }
+
+  /// Returns the `DenseMap` tombstone sentinel key.
+  static KernelWrapperKey getTombstoneKey() {
+    return {getTombstoneSentinel(), {}, 0, {}, FunctionType()};
+  }
+
+  /// Computes a hash code combining callee pointer, launch dims, shmem,
+  /// cluster dims, and input types.
+  static unsigned getHashValue(const KernelWrapperKey &key) {
+    return static_cast<unsigned>(llvm::hash_combine(
+        key.callee, key.launchDims[0], key.launchDims[1], key.launchDims[2],
+        key.launchDims[3], key.launchDims[4], key.launchDims[5], key.shmem,
+        key.clusterDims[0], key.clusterDims[1], key.clusterDims[2],
+        static_cast<Type>(key.inputTypes)));
+  }
+
+  /// Returns true if `lhs` and `rhs` identify the same wrapper specialization.
+  static bool isEqual(const KernelWrapperKey &lhs,
+                      const KernelWrapperKey &rhs) {
+    return lhs.callee == rhs.callee && lhs.launchDims == rhs.launchDims &&
+           lhs.shmem == rhs.shmem && lhs.clusterDims == rhs.clusterDims &&
+           lhs.inputTypes == rhs.inputTypes;
+  }
+};
+
+/// Maps each unique kernel wrapper specialization to its emitted host wrapper
+/// function.
+using KernelWrapperCache =
+    llvm::DenseMap<KernelWrapperKey, func::FuncOp, KernelWrapperKeyInfo>;
+
+} // namespace
+
+/// Looks up `key` in `wrapperCache`, widening a cached `private` wrapper's
+/// visibility to `nested` when `isNestedRef` is set. Returns a null
+/// `func::FuncOp` on cache miss.
+static func::FuncOp lookupCachedWrapper(RewriterBase &rewriter,
+                                        KernelWrapperCache &wrapperCache,
+                                        const KernelWrapperKey &key,
+                                        bool isNestedRef) {
+  func::FuncOp wrapperFunc = wrapperCache.lookup(key);
+  if (wrapperFunc && isNestedRef && wrapperFunc.isPrivate()) {
+    // Widen visibility when a wrapper created for a local call is also
+    // referenced through a nested symbol path from an outer scope.
+    rewriter.modifyOpInPlace(wrapperFunc, [&]() {
+      wrapperFunc.setVisibility(SymbolTable::Visibility::Nested);
+    });
+  }
+  return wrapperFunc;
+}
+
+/// Lowers `kcall` to a `jit_call` invoking a cached GPU launch wrapper for
+/// `(op, launchDims, shmem, clusterDims)` in `parentSymTable`, creating the
+/// wrapper on cache miss. Returns `failure()` after emitting a diagnostic if
 /// lowering is unsupported.
 static LogicalResult
 CompileGPUKernel(RewriterBase &rewriter, SymbolTableCollection &symbolTable,
-                 SymbolTable &parentSymTable, size_t &nextCallId,
-                 mlir::Location loc, FunctionOpInterface op, size_t gridx,
-                 size_t gridy, size_t gridz, size_t blockx, size_t blocky,
-                 size_t blockz, size_t shmem, size_t clusterx, size_t clustery,
-                 size_t clusterz, enzymexla::KernelCallOp kcall) {
+                 SymbolTable &parentSymTable, KernelWrapperCache &wrapperCache,
+                 size_t &nextCallId, mlir::Location loc, FunctionOpInterface op,
+                 const std::array<size_t, 6> &launchDims, size_t shmem,
+                 const std::array<size_t, 3> &clusterDims,
+                 enzymexla::KernelCallOp kcall) {
+  bool isNestedRef = !kcall.getFn().getNestedReferences().empty();
+  // GPU host wrappers forward raw pointers to `gpu.launch_func` and are not
+  // raised by `llvm-to-memref-access`, so call-site input types need not be
+  // part of the cache key.
+  KernelWrapperKey key{op.getOperation(), launchDims, shmem, clusterDims,
+                       /*inputTypes=*/FunctionType()};
+  func::FuncOp func =
+      lookupCachedWrapper(rewriter, wrapperCache, key, isNestedRef);
+  if (func) {
+    replaceKernelCallWithJITCall(rewriter, kcall, func.getSymNameAttr());
+    return success();
+  }
 
   OpBuilder builder(op);
 
@@ -273,9 +384,11 @@ CompileGPUKernel(RewriterBase &rewriter, SymbolTableCollection &symbolTable,
     }
   }
 
-  func::FuncOp func = createUniqueWrapperFunc(
-      rewriter, parentSymTable, nextCallId, loc, op, "$call$", gpuTy,
-      SymbolTable::Visibility::Private);
+  SymbolTable::Visibility visibility = isNestedRef
+                                           ? SymbolTable::Visibility::Nested
+                                           : SymbolTable::Visibility::Private;
+  func = createUniqueWrapperFunc(rewriter, parentSymTable, nextCallId, loc, op,
+                                 "$call$", gpuTy, visibility);
 
   auto &entryBlock = *func.addEntryBlock();
   builder.setInsertionPointToStart(&entryBlock);
@@ -283,15 +396,15 @@ CompileGPUKernel(RewriterBase &rewriter, SymbolTableCollection &symbolTable,
   auto idx = builder.getIntegerType(64);
   auto i32 = builder.getIntegerType(32);
   gpu::KernelDim3 gridSize{
-      arith::ConstantIntOp::create(builder, loc, idx, gridx),
-      arith::ConstantIntOp::create(builder, loc, idx, gridy),
-      arith::ConstantIntOp::create(builder, loc, idx, gridz),
+      arith::ConstantIntOp::create(builder, loc, idx, launchDims[0]),
+      arith::ConstantIntOp::create(builder, loc, idx, launchDims[1]),
+      arith::ConstantIntOp::create(builder, loc, idx, launchDims[2]),
   };
 
   gpu::KernelDim3 blockSize{
-      arith::ConstantIntOp::create(builder, loc, idx, blockx),
-      arith::ConstantIntOp::create(builder, loc, idx, blocky),
-      arith::ConstantIntOp::create(builder, loc, idx, blockz),
+      arith::ConstantIntOp::create(builder, loc, idx, launchDims[3]),
+      arith::ConstantIntOp::create(builder, loc, idx, launchDims[4]),
+      arith::ConstantIntOp::create(builder, loc, idx, launchDims[5]),
   };
 
   auto dynshmem = arith::ConstantIntOp::create(builder, loc, i32, shmem);
@@ -299,11 +412,11 @@ CompileGPUKernel(RewriterBase &rewriter, SymbolTableCollection &symbolTable,
   Value stream = enzymexla::GetStreamOp::create(
       builder, loc, gpu::AsyncTokenType::get(kcall.getContext()));
 
-  if (clusterx != 1 || clustery != 1 || clusterz != 1) {
+  if (clusterDims[0] != 1 || clusterDims[1] != 1 || clusterDims[2] != 1) {
     gpu::KernelDim3 clusterSize{
-        arith::ConstantIntOp::create(builder, loc, idx, clusterx),
-        arith::ConstantIntOp::create(builder, loc, idx, clustery),
-        arith::ConstantIntOp::create(builder, loc, idx, clusterz),
+        arith::ConstantIntOp::create(builder, loc, idx, clusterDims[0]),
+        arith::ConstantIntOp::create(builder, loc, idx, clusterDims[1]),
+        arith::ConstantIntOp::create(builder, loc, idx, clusterDims[2]),
     };
 
     gpu::LaunchFuncOp::create(builder, loc, gpufunc, gridSize, blockSize,
@@ -323,77 +436,10 @@ CompileGPUKernel(RewriterBase &rewriter, SymbolTableCollection &symbolTable,
     op->getParentOp()->setAttr(gpu::GPUDialect::getContainerModuleAttrName(),
                                UnitAttr::get(kcall.getContext()));
 
+  wrapperCache.try_emplace(key, func);
   replaceKernelCallWithJITCall(rewriter, kcall, func.getSymNameAttr());
   return success();
 }
-
-namespace {
-
-/// Cache key identifying a lowered CPU kernel wrapper function.
-/// Two `kernel_call` operations can share a wrapper iff they invoke the same
-/// callee with identical launch dimensions and call-site input types.
-struct CPUKernelKey {
-  /// Target kernel function operation being lowered.
-  Operation *callee;
-  /// Constant launch dimensions ordered as {gridX, gridY, gridZ, blockX,
-  /// blockY, blockZ}.
-  std::array<size_t, 6> launchDims;
-  /// Call-site input operand types encoded as a zero-result `FunctionType`.
-  FunctionType inputTypes;
-};
-
-/// `DenseMapInfo` traits for `CPUKernelKey`.
-/// Constructs pointer sentinels via `PointerLikeTypeTraits` alignment bits so
-/// the key works with both sentinel-free `DenseMap` and revisions that query
-/// `getEmptyKey`/`getTombstoneKey`.
-struct CPUKernelKeyInfo {
-  /// Returns an aligned non-dereferenceable sentinel pointer for empty slots.
-  static Operation *getEmptySentinel() {
-    uintptr_t sentinelBits = static_cast<uintptr_t>(-1);
-    sentinelBits <<=
-        llvm::PointerLikeTypeTraits<Operation *>::NumLowBitsAvailable;
-    return reinterpret_cast<Operation *>(sentinelBits);
-  }
-
-  /// Returns an aligned non-dereferenceable sentinel pointer for tombstones.
-  static Operation *getTombstoneSentinel() {
-    uintptr_t sentinelBits = static_cast<uintptr_t>(-2);
-    sentinelBits <<=
-        llvm::PointerLikeTypeTraits<Operation *>::NumLowBitsAvailable;
-    return reinterpret_cast<Operation *>(sentinelBits);
-  }
-
-  /// Returns the `DenseMap` empty sentinel key.
-  static CPUKernelKey getEmptyKey() {
-    return {getEmptySentinel(), {}, FunctionType()};
-  }
-
-  /// Returns the `DenseMap` tombstone sentinel key.
-  static CPUKernelKey getTombstoneKey() {
-    return {getTombstoneSentinel(), {}, FunctionType()};
-  }
-
-  /// Computes a hash code combining callee pointer, launch dims, and inputs.
-  static unsigned getHashValue(const CPUKernelKey &key) {
-    return static_cast<unsigned>(llvm::hash_combine(
-        key.callee, key.launchDims[0], key.launchDims[1], key.launchDims[2],
-        key.launchDims[3], key.launchDims[4], key.launchDims[5],
-        static_cast<Type>(key.inputTypes)));
-  }
-
-  /// Returns true if `lhs` and `rhs` identify the same wrapper specialization.
-  static bool isEqual(const CPUKernelKey &lhs, const CPUKernelKey &rhs) {
-    return lhs.callee == rhs.callee && lhs.launchDims == rhs.launchDims &&
-           lhs.inputTypes == rhs.inputTypes;
-  }
-};
-
-/// Maps each unique `(callee, launchDims, inputTypes)` specialization to its
-/// emitted host wrapper function.
-using CPUKernelCache =
-    llvm::DenseMap<CPUKernelKey, func::FuncOp, CPUKernelKeyInfo>;
-
-} // namespace
 
 /// Returns the 0-based axis index (`0=x`, `1=y`, `2=z`) for `dimension`.
 static unsigned getDimensionOffset(gpu::Dimension dimension) {
@@ -510,7 +556,7 @@ createCPUKernelWrapper(RewriterBase &rewriter, SymbolTable &parentSymTable,
 /// diagnostic if lowering is unsupported.
 static LogicalResult compileCPUKernel(RewriterBase &rewriter,
                                       SymbolTable &parentSymTable,
-                                      CPUKernelCache &cpuKernelCache,
+                                      KernelWrapperCache &wrapperCache,
                                       size_t &nextParId, Location loc,
                                       FunctionOpInterface kernelOp,
                                       const std::array<size_t, 6> &launchDims,
@@ -535,10 +581,12 @@ static LogicalResult compileCPUKernel(RewriterBase &rewriter,
   // memref parameter types across all callers of a wrapper.
   FunctionType inputTypes = rewriter.getFunctionType(
       kernelCall.getInputs().getTypes(), /*results=*/{});
-  CPUKernelKey key{kernelOp.getOperation(), launchDims, inputTypes};
+  KernelWrapperKey key{kernelOp.getOperation(), launchDims, /*shmem=*/0,
+                       clusterDims, inputTypes};
 
   bool isNestedRef = !kernelCall.getFn().getNestedReferences().empty();
-  func::FuncOp wrapperFunc = cpuKernelCache.lookup(key);
+  func::FuncOp wrapperFunc =
+      lookupCachedWrapper(rewriter, wrapperCache, key, isNestedRef);
   if (!wrapperFunc) {
     SymbolTable::Visibility visibility = isNestedRef
                                              ? SymbolTable::Visibility::Nested
@@ -546,13 +594,7 @@ static LogicalResult compileCPUKernel(RewriterBase &rewriter,
     wrapperFunc =
         createCPUKernelWrapper(rewriter, parentSymTable, nextParId, loc,
                                kernelOp, wrapperType, launchDims, visibility);
-    cpuKernelCache.try_emplace(key, wrapperFunc);
-  } else if (isNestedRef && wrapperFunc.isPrivate()) {
-    // Widen visibility when a wrapper created for a local call is also
-    // referenced through a nested symbol path from an outer scope.
-    rewriter.modifyOpInPlace(wrapperFunc, [&]() {
-      wrapperFunc.setVisibility(SymbolTable::Visibility::Nested);
-    });
+    wrapperCache.try_emplace(key, wrapperFunc);
   }
   replaceKernelCallWithJITCall(rewriter, kernelCall,
                                wrapperFunc.getSymNameAttr());
@@ -599,7 +641,7 @@ struct LowerKernelPass
     SymbolTableCollection symbolTable;
     symbolTable.getSymbolTable(root);
     IRRewriter rewriter(root->getContext());
-    CPUKernelCache cpuKernelCache;
+    KernelWrapperCache wrapperCache;
     size_t nextCallId = 1;
     size_t nextParId = 0;
 
@@ -675,15 +717,13 @@ struct LowerKernelPass
       // Compiled kernel goes here once ready
       if (backend == "cuda") {
         if (failed(CompileGPUKernel(rewriter, symbolTable, **parentSymTable,
-                                    nextCallId, kernelCall.getLoc(), kernelOp,
-                                    launchDims[0], launchDims[1], launchDims[2],
-                                    launchDims[3], launchDims[4], launchDims[5],
-                                    *shmem, clusterDims[0], clusterDims[1],
-                                    clusterDims[2], kernelCall)))
+                                    wrapperCache, nextCallId,
+                                    kernelCall.getLoc(), kernelOp, launchDims,
+                                    *shmem, clusterDims, kernelCall)))
           return signalPassFailure();
         lowered.insert(kernelOp);
       } else if (backend == "cpu") {
-        if (failed(compileCPUKernel(rewriter, **parentSymTable, cpuKernelCache,
+        if (failed(compileCPUKernel(rewriter, **parentSymTable, wrapperCache,
                                     nextParId, kernelCall.getLoc(), kernelOp,
                                     launchDims, clusterDims, kernelCall)))
           return signalPassFailure();
