@@ -676,6 +676,7 @@ def UpdateWithoutCornersOp: EnzymeXLA_Op<
     I64Attr:$y2
   );
 
+  let hasFolder = 1;
   let results = (outs HLO_Tensor:$result);
 }
 
