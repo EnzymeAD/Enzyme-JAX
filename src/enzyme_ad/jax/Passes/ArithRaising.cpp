@@ -596,6 +596,17 @@ struct RaiseBroadcast : public OpRewritePattern<enzyme::BroadcastOp> {
   bool useStablehlo;
 };
 
+struct RaiseTranspose : public OpRewritePattern<enzyme::TransposeOp> {
+  using OpRewritePattern<enzyme::TransposeOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(enzyme::TransposeOp op,
+                                PatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<stablehlo::TransposeOp>(
+        op, op.getType(), op.getInput(), op.getPermutation());
+    return success();
+  }
+};
+
 struct RaiseSelect : public OpRewritePattern<arith::SelectOp> {
   using OpRewritePattern<arith::SelectOp>::OpRewritePattern;
 
@@ -874,15 +885,15 @@ struct ArithRaisingPass
 
     // Ops that only have a stablehlo raising.
     if (use_stablehlo)
-      patterns
-          .add<RaiseBitcast, RaiseToConvert<arith::ConvertFOp>,
-               RaiseToConvert<arith::TruncFOp>, RaiseToConvert<arith::ExtFOp>,
-               RaiseExtUI, RaiseToConvert<arith::ExtSIOp>,
-               RaiseToConvert<arith::TruncIOp>, RaiseFma,
-               RaiseMulAdd<enzymexla::FMulAddOp>, RaiseCopySign, RaiseTruncOp,
-               RaiseLog10, RaiseMaxNumF, RaiseMinNumF, RaiseIsNaN,
-               RaiseConstant, RaiseFPToSI, RaiseFPToUI, RaiseSIToFP,
-               RaiseUIToFP, RaiseSelect, RaiseCmpI, RaiseSinCos>(context);
+      patterns.add<
+          RaiseBitcast, RaiseToConvert<arith::ConvertFOp>,
+          RaiseToConvert<arith::TruncFOp>, RaiseToConvert<arith::ExtFOp>,
+          RaiseExtUI, RaiseToConvert<arith::ExtSIOp>,
+          RaiseToConvert<arith::TruncIOp>, RaiseFma,
+          RaiseMulAdd<enzymexla::FMulAddOp>, RaiseCopySign, RaiseTruncOp,
+          RaiseLog10, RaiseMaxNumF, RaiseMinNumF, RaiseIsNaN, RaiseConstant,
+          RaiseFPToSI, RaiseFPToUI, RaiseSIToFP, RaiseUIToFP, RaiseSelect,
+          RaiseCmpI, RaiseSinCos, RaiseTranspose>(context);
 
     walkAndApplyPatterns(getOperation(), std::move(patterns));
   }

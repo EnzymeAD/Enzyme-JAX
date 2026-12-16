@@ -13522,6 +13522,20 @@ struct NoNanCompareSimplify
   }
 };
 
+struct EnzymeTransposeToStableHLO
+    : public CheckedOpRewritePattern<enzyme::TransposeOp,
+                                     EnzymeTransposeToStableHLO> {
+  using CheckedOpRewritePattern<
+      enzyme::TransposeOp, EnzymeTransposeToStableHLO>::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(enzyme::TransposeOp op,
+                                    PatternRewriter &rewriter) const {
+    rewriter.replaceOpWithNewOp<stablehlo::TransposeOp>(
+        op, op.getType(), op.getInput(), op.getPermutation());
+    return success();
+  }
+};
+
 struct TransposeTranspose
     : public CheckedOpRewritePattern<stablehlo::TransposeOp,
                                      TransposeTranspose> {
@@ -48830,6 +48844,7 @@ struct EnzymeHLOOptPass
         ConcatBroadcastToPad,
         SliceBroadcast2,
         BroadcastInDimOpCanon,
+        EnzymeTransposeToStableHLO,
         ChainedDynamicBroadcastInDimCanonicalization,
         CompareOpCanon,
         CompareBoolConst,
