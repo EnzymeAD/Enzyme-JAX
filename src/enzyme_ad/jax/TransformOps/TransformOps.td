@@ -635,6 +635,11 @@ def ApplyTransposeConvertPatterns : EnzymeHLOPatternOp<
     "transpose_convert"> {
   let patterns = ["TransposeConvert"];
 }
+def ApplyEnzymeTransposeToStableHLOPatterns : EnzymeHLOPatternOp<
+    "enzyme_transpose_to_stablehlo"> {
+  let patterns = ["EnzymeTransposeToStableHLO"];
+}
+
 def ApplyTransposeTransposePatterns : EnzymeHLOPatternOp<
     "transpose_transpose"> {
   let patterns = ["TransposeTranspose"];

@@ -407,6 +407,7 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("compare_op_canon<16>");
   list.push_back("compare_bool_const<16>");
   list.push_back("compare_ext<16>");
+  list.push_back("enzyme_transpose_to_stablehlo<16>");
   list.push_back("transpose_transpose<16>");
   list.push_back("broadcast_in_dim_op_canon<16>");
   list.push_back("convert_op_canon<16>");
