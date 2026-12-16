@@ -185,6 +185,7 @@ cc_library(
             "-Wl,-exported_symbol,_ReactantRocmDeviceGetGcnArchName",
             "-Wl,-exported_symbol,_ReactantCudaDriverGetVersion",
             "-Wl,-exported_symbol,_ReactantCudaSetDevice",
+            "-Wl,-exported_symbol,_ReactantHipSetDevice",
             "-Wl,-exported_symbol,_ReactantLLVMParseCommandLineOptions",
             "-Wl,-exported_symbol,_ReactantCudaDeviceGetComputeCapalilityMajor",
             "-Wl,-exported_symbol,_ReactantCudaDeviceGetComputeCapalilityMinor",
