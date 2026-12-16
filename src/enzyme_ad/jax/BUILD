@@ -90,17 +90,28 @@ if_z3 = select({
 })
 
 cc_library(
+    name = "NoCfiCall",
+    hdrs = ["NoCfiCall.h"],
+)
+
+cc_library(
     name = "gpu",
     srcs = ["gpu.cc"],
     copts = ["-Wno-vla-cxx-extension"],
-    deps = ["@xla//xla/ffi/api:ffi"],
+    deps = [
+        ":NoCfiCall",
+        "@xla//xla/ffi/api:ffi",
+    ],
 )
 
 cc_library(
     name = "cpu",
     srcs = ["cpu.cc"],
     copts = ["-Wno-vla-cxx-extension"],
-    deps = ["@xla//xla/ffi/api:ffi"],
+    deps = [
+        ":NoCfiCall",
+        "@xla//xla/ffi/api:ffi",
+    ],
 )
 
 cc_library(
@@ -131,6 +142,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":EnzymeXLADialect",
+        ":NoCfiCall",
         "@com_google_absl//absl/base",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings:str_format",
@@ -1064,6 +1076,24 @@ gentbl_cc_library(
 )
 
 cc_library(
+    name = "BlockOpOrder",
+    srcs = ["BlockOpOrder.cpp"],
+    hdrs = ["BlockOpOrder.h"],
+    copts = [
+        "-Werror=implicit-fallthrough",
+        "-Werror=switch",
+        "-Werror=unused-variable",
+        "-Werror=unused-result",
+        "-Werror=unused-but-set-variable",
+        "-Werror=return-type",
+    ],
+    deps = [
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+    ],
+)
+
+cc_library(
     name = "CheckedRewrite",
     hdrs = ["CheckedRewrite.h"],
     deps = [
@@ -1649,6 +1679,7 @@ cc_library(
     ] + triton_copts + if_cuda(["-DENZYMEJAX_CUDA=1"]),
     visibility = ["//visibility:public"],
     deps = [
+        ":BlockOpOrder",
         ":CheckedRewrite",
         ":CommPassesIncGen",
         ":CudaTileExtDialect",
@@ -2093,6 +2124,7 @@ pybind_extension(
     visibility = ["//visibility:public"],
     deps = [
         ":CInterface",
+        ":NoCfiCall",
         ":RegistryUtils",
         ":TransformOps",
         ":XLADerivatives",

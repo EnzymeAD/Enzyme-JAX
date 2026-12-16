@@ -299,6 +299,90 @@ func.func @gather_reshaped_3d_iota_to_slice(%arg0: tensor<100xi64>) -> tensor<2x
 // CHECK-NEXT: %[[SLICE:.+]] = stablehlo.slice %[[RESHAPE]] [0:2, 0:2, 1:3] : (tensor<10x2x5xi64>) -> tensor<2x2x2xi64>
 // CHECK-NEXT: return %[[SLICE]]
 
+// Single-element clamped endpoint ramp: [0, 2, 5, 8] = max(3*i - 1, 0).
+func.func @gather_single_elem_clamped_ramp(%arg0: tensor<9xf32>) -> tensor<4xf32> {
+  %idx = stablehlo.constant dense<[[0], [2], [5], [8]]> : tensor<4x1xi64>
+  %0 = "stablehlo.gather"(%arg0, %idx) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0],
+      index_vector_dim = 1,
+      start_index_map = [0]
+    >,
+    slice_sizes = array<i64: 1>
+  }> : (tensor<9xf32>, tensor<4x1xi64>) -> tensor<4xf32>
+  return %0 : tensor<4xf32>
+}
+// CHECK-LABEL: func.func @gather_single_elem_clamped_ramp
+// CHECK-NOT: stablehlo.gather
+// CHECK: stablehlo.concatenate
+
+// Scalar-bound stablehlo.clamp on 2D index vectors.
+func.func @gather_scalar_clamp_2d(%arg0: tensor<6x6xf32>) -> tensor<4x4xf32> {
+  %k = stablehlo.iota dim = 0 : tensor<4x4x1xi64>
+  %j = stablehlo.iota dim = 1 : tensor<4x4x1xi64>
+  %base = stablehlo.concatenate %k, %j, dim = 2 : (tensor<4x4x1xi64>, tensor<4x4x1xi64>) -> tensor<4x4x2xi64>
+  %c2 = stablehlo.constant dense<2> : tensor<4x4x2xi64>
+  %scaled = stablehlo.multiply %base, %c2 : tensor<4x4x2xi64>
+  %lo = stablehlo.constant dense<1> : tensor<i64>
+  %hi = stablehlo.constant dense<4> : tensor<i64>
+  %idx = stablehlo.clamp %lo, %scaled, %hi : (tensor<i64>, tensor<4x4x2xi64>, tensor<i64>) -> tensor<4x4x2xi64>
+  %0 = "stablehlo.gather"(%arg0, %idx) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0, 1],
+      index_vector_dim = 2,
+      start_index_map = [0, 1]
+    >,
+    slice_sizes = array<i64: 1, 1>
+  }> : (tensor<6x6xf32>, tensor<4x4x2xi64>) -> tensor<4x4xf32>
+  return %0 : tensor<4x4xf32>
+}
+// CHECK-LABEL: func.func @gather_scalar_clamp_2d
+// CHECK-NOT: stablehlo.gather
+// CHECK: stablehlo.concatenate
+
+// Unsigned ui32 clamped indices: min(k + 1, 3).
+func.func @gather_ui32_clamped(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+  %k = stablehlo.iota dim = 0 : tensor<4x1xui32>
+  %c1 = stablehlo.constant dense<1> : tensor<4x1xui32>
+  %c3 = stablehlo.constant dense<3> : tensor<4x1xui32>
+  %kp1 = stablehlo.add %k, %c1 : tensor<4x1xui32>
+  %clamped = stablehlo.minimum %kp1, %c3 : tensor<4x1xui32>
+  %0 = "stablehlo.gather"(%arg0, %clamped) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0],
+      index_vector_dim = 1,
+      start_index_map = [0]
+    >,
+    slice_sizes = array<i64: 1>
+  }> : (tensor<4xf32>, tensor<4x1xui32>) -> tensor<4xf32>
+  return %0 : tensor<4xf32>
+}
+// CHECK-LABEL: func.func @gather_ui32_clamped
+// CHECK-NOT: stablehlo.gather
+// CHECK: stablehlo.concatenate
+
+// Signed i8 wraparound must not be rewritten.
+func.func @gather_i8_wrap_not_rewritten(%arg0: tensor<8xf32>) -> tensor<8xf32> {
+  %k = stablehlo.iota dim = 0 : tensor<8x1xi8>
+  %c20 = stablehlo.constant dense<20> : tensor<8x1xi8>
+  %c0 = stablehlo.constant dense<0> : tensor<8x1xi8>
+  %c7 = stablehlo.constant dense<7> : tensor<8x1xi8>
+  %k20 = stablehlo.multiply %k, %c20 : tensor<8x1xi8>
+  %lo = stablehlo.maximum %k20, %c0 : tensor<8x1xi8>
+  %idx = stablehlo.minimum %lo, %c7 : tensor<8x1xi8>
+  %0 = "stablehlo.gather"(%arg0, %idx) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0],
+      index_vector_dim = 1,
+      start_index_map = [0]
+    >,
+    slice_sizes = array<i64: 1>
+  }> : (tensor<8xf32>, tensor<8x1xi8>) -> tensor<8xf32>
+  return %0 : tensor<8xf32>
+}
+// CHECK-LABEL: func.func @gather_i8_wrap_not_rewritten
+// CHECK: stablehlo.gather
+
 func.func @main() {
     %input = stablehlo.constant dense<[10, 11, 12, 13, 14, 15, 16, 17, 18, 19]> : tensor<10xi64>
 
@@ -375,6 +459,39 @@ func.func @main() {
     %res14 = func.call @gather_reshaped_3d_iota_to_slice(%input_100) : (tensor<100xi64>) -> tensor<2x2x2xi64>
     %exp14 = stablehlo.constant dense<[[[1, 2], [6, 7]], [[11, 12], [16, 17]]]> : tensor<2x2x2xi64>
     "check.expect_eq"(%res14, %exp14) : (tensor<2x2x2xi64>, tensor<2x2x2xi64>) -> ()
+
+    // 15. @gather_single_elem_clamped_ramp
+    %x9_i = stablehlo.iota dim = 0 : tensor<9xi64>
+    %x9 = stablehlo.convert %x9_i : (tensor<9xi64>) -> tensor<9xf32>
+    %res15 = func.call @gather_single_elem_clamped_ramp(%x9) : (tensor<9xf32>) -> tensor<4xf32>
+    %exp15 = stablehlo.constant dense<[0.0, 2.0, 5.0, 8.0]> : tensor<4xf32>
+    "check.expect_eq"(%res15, %exp15) : (tensor<4xf32>, tensor<4xf32>) -> ()
+
+    // 16. @gather_scalar_clamp_2d
+    %m6_i = stablehlo.iota dim = 0 : tensor<6x6xi64>
+    %m6_j = stablehlo.iota dim = 1 : tensor<6x6xi64>
+    %c10_6 = stablehlo.constant dense<10> : tensor<6x6xi64>
+    %m6_t = stablehlo.multiply %m6_i, %c10_6 : tensor<6x6xi64>
+    %m6_s = stablehlo.add %m6_t, %m6_j : tensor<6x6xi64>
+    %m6 = stablehlo.convert %m6_s : (tensor<6x6xi64>) -> tensor<6x6xf32>
+    %res16 = func.call @gather_scalar_clamp_2d(%m6) : (tensor<6x6xf32>) -> tensor<4x4xf32>
+    %exp16 = stablehlo.constant dense<[[11.0, 12.0, 14.0, 14.0],
+                                       [21.0, 22.0, 24.0, 24.0],
+                                       [41.0, 42.0, 44.0, 44.0],
+                                       [41.0, 42.0, 44.0, 44.0]]> : tensor<4x4xf32>
+    "check.expect_eq"(%res16, %exp16) : (tensor<4x4xf32>, tensor<4x4xf32>) -> ()
+
+    // 17. @gather_ui32_clamped
+    %x4 = stablehlo.constant dense<[10.0, 20.0, 30.0, 40.0]> : tensor<4xf32>
+    %res17 = func.call @gather_ui32_clamped(%x4) : (tensor<4xf32>) -> tensor<4xf32>
+    %exp17 = stablehlo.constant dense<[20.0, 30.0, 40.0, 40.0]> : tensor<4xf32>
+    "check.expect_eq"(%res17, %exp17) : (tensor<4xf32>, tensor<4xf32>) -> ()
+
+    // 18. @gather_i8_wrap_not_rewritten
+    %x8 = stablehlo.constant dense<[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]> : tensor<8xf32>
+    %res18 = func.call @gather_i8_wrap_not_rewritten(%x8) : (tensor<8xf32>) -> tensor<8xf32>
+    %exp18 = stablehlo.constant dense<[0.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0, 0.0]> : tensor<8xf32>
+    "check.expect_eq"(%res18, %exp18) : (tensor<8xf32>, tensor<8xf32>) -> ()
 
     return
 }

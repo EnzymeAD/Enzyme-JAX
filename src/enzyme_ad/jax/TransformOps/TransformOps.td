@@ -1834,6 +1834,11 @@ def SelectToLogical : EnzymeHLOPatternOp<
   let patterns = ["SelectToLogical"];
 }
 
+def SelectCompareToMinMax : EnzymeHLOPatternOp<
+    "select_compare_to_minmax"> {
+  let patterns = ["SelectCompareToMinMax"];
+}
+
 def SelectSelectSameCond : EnzymeHLOPatternOp<
     "select_select_same_cond"> {
   let patterns = ["SelectSelectSameCond"];
