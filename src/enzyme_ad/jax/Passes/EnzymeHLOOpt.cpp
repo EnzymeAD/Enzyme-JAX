@@ -7616,52 +7616,255 @@ struct BinopPadToConcat final
   }
 };
 
+// A reshape of an iota is an iota when a result dimension enumerates the same
+// positions. So is a reshape of a row-major linearization of iotas, such as
+// `4 * iota(0) + iota(1) : tensor<2x4xi64>` reshaped to `tensor<8xi64>`.
 struct ReshapeIota final
     : CheckedOpRewritePattern<stablehlo::ReshapeOp, ReshapeIota> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
 
-  LogicalResult matchAndRewriteImpl(stablehlo::ReshapeOp op,
-                                    PatternRewriter &rewriter) const {
-    auto iota = op.getOperand().getDefiningOp<stablehlo::IotaOp>();
-    if (!iota)
-      return failure();
+  // An integer tensor whose element at index `i` is
+  // `offset + sum_d coeffs[d] * i[d]`, in the wrapping mod-2^width arithmetic
+  // of its element type. Size-1 dimensions only take coordinate 0, so their
+  // coefficients are kept as 0 and skipped when checking linearity.
+  struct AffineIota {
+    APInt offset;
+    SmallVector<APInt> coeffs;
 
-    // A scalar (rank-0) IotaOp is invalid in stableHLO. Bail out and let
-    // other passes (e.g. constant folding) handle this case.
-    if (op.getType().getRank() == 0)
-      return failure();
+    AffineIota &operator*=(const APInt &factor) {
+      offset *= factor;
+      for (APInt &coeff : coeffs)
+        coeff *= factor;
+      return *this;
+    }
+    AffineIota &operator+=(const AffineIota &rhs) {
+      offset += rhs.offset;
+      for (auto [coeff, rhsCoeff] : llvm::zip_equal(coeffs, rhs.coeffs))
+        coeff += rhsCoeff;
+      return *this;
+    }
+  };
 
-    // iota is zero
-    if (iota.getType().getDimSize(iota.getIotaDimension()) == 1)
+  // Iteratively extracts an exact modular affine form over `root` through
+  // iota, splat constants, broadcast_in_dim, transpose, negate, add, subtract,
+  // multiply-by-constant, and shift_left-by-constant.
+  static FailureOr<AffineIota> matchAffineIota(Value root) {
+    auto rootTy = dyn_cast<RankedTensorType>(root.getType());
+    if (!rootTy || !rootTy.hasStaticShape())
       return failure();
+    // Exclude i1 (add/multiply are logical or/and). For integer widths >= 2,
+    // StableHLO add, subtract, negate, multiply, and in-range shift_left have
+    // identical mod-2^width wrapping semantics on both signed and unsigned
+    // types; signedness only affects shift-amount validation and checking
+    // whether the final iota range fits in the element type.
+    auto intTy = dyn_cast<IntegerType>(rootTy.getElementType());
+    if (!intTy || intTy.getWidth() < 2)
+      return failure();
+    unsigned width = intTy.getWidth();
+    auto makeAffine = [&](int64_t rank, APInt offset) {
+      return AffineIota{std::move(offset),
+                        SmallVector<APInt>(rank, APInt::getZero(width))};
+    };
 
-    size_t curiotaidx = 0;
-    size_t iotadim = 0;
-    for (auto en : llvm::enumerate(op.getType().getShape())) {
-      if (en.value() == 1)
+    constexpr unsigned kMaxNodes = 64;
+    DenseMap<Value, AffineIota> computed;
+    SmallVector<std::pair<Value, bool>> worklist;
+    worklist.emplace_back(root, /*expanded=*/false);
+
+    while (!worklist.empty()) {
+      auto [v, expanded] = worklist.pop_back_val();
+      if (computed.contains(v))
         continue;
-
-      if (curiotaidx == iota.getType().getShape().size())
+      auto ty = dyn_cast<RankedTensorType>(v.getType());
+      if (!ty || !ty.hasStaticShape() || ty.getElementType() != intTy)
         return failure();
 
-      auto ival = iota.getType().getShape()[curiotaidx];
-      while (ival == 1 && curiotaidx < iota.getType().getShape().size()) {
-        if (curiotaidx == iota.getIotaDimension()) {
-          return failure();
-        }
-        curiotaidx++;
-        ival = iota.getType().getShape()[curiotaidx];
-      }
-      if (en.value() == ival) {
-        if (curiotaidx == iota.getIotaDimension()) {
-          iotadim = en.index();
-        }
-        curiotaidx++;
+      SplatElementsAttr splat;
+      if (matchPattern(v, m_Constant(&splat))) {
+        computed.try_emplace(
+            v, makeAffine(ty.getRank(), splat.getSplatValue<APInt>()));
         continue;
       }
+      Operation *def = v.getDefiningOp();
+      if (!def)
+        return failure();
+
+      if (auto iota = dyn_cast<stablehlo::IotaOp>(def)) {
+        AffineIota res = makeAffine(ty.getRank(), APInt::getZero(width));
+        int64_t dim = iota.getIotaDimension();
+        // Size-1 dimensions only take coordinate 0, so leave their coefficient
+        // at 0 (they are skipped in broadcast and linearity checks).
+        if (ty.getDimSize(dim) != 1)
+          res.coeffs[dim] = APInt(width, 1);
+        computed.try_emplace(v, std::move(res));
+        continue;
+      }
+
+      SmallVector<Value, 2> deps;
+      APInt scaleFactor;
+      bool hasScale = false;
+      if (isa<stablehlo::BroadcastInDimOp, stablehlo::TransposeOp>(def)) {
+        deps.push_back(def->getOperand(0));
+      } else if (isa<stablehlo::NegOp>(def)) {
+        deps.push_back(def->getOperand(0));
+        scaleFactor = APInt::getAllOnes(width);
+        hasScale = true;
+      } else if (isa<stablehlo::AddOp, stablehlo::SubtractOp>(def)) {
+        deps.push_back(def->getOperand(0));
+        deps.push_back(def->getOperand(1));
+      } else if (isa<stablehlo::MulOp>(def)) {
+        SplatElementsAttr factor;
+        if (matchPattern(def->getOperand(1), m_Constant(&factor)))
+          deps.push_back(def->getOperand(0));
+        else if (matchPattern(def->getOperand(0), m_Constant(&factor)))
+          deps.push_back(def->getOperand(1));
+        else
+          return failure();
+        scaleFactor = factor.getSplatValue<APInt>();
+        hasScale = true;
+      } else if (auto shl = dyn_cast<stablehlo::ShiftLeftOp>(def)) {
+        SplatElementsAttr shift;
+        if (!matchPattern(shl.getRhs(), m_Constant(&shift)))
+          return failure();
+        APInt amount = shift.getSplatValue<APInt>();
+        if ((!intTy.isUnsigned() && amount.isNegative()) || amount.uge(width))
+          return failure();
+        deps.push_back(shl.getLhs());
+        scaleFactor = APInt::getOneBitSet(width, amount.getZExtValue());
+        hasScale = true;
+      } else {
+        return failure();
+      }
+
+      if (!expanded) {
+        if (computed.size() + worklist.size() >= kMaxNodes)
+          return failure();
+        worklist.emplace_back(v, /*expanded=*/true);
+        for (Value dep : deps)
+          if (!computed.contains(dep))
+            worklist.emplace_back(dep, /*expanded=*/false);
+        continue;
+      }
+
+      if (hasScale) {
+        AffineIota res = computed.find(deps[0])->second;
+        res *= scaleFactor;
+        computed.try_emplace(v, std::move(res));
+      } else if (auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(def)) {
+        const AffineIota &in = computed.find(deps[0])->second;
+        AffineIota res = makeAffine(ty.getRank(), in.offset);
+        // Broadcast only expands size-1 dimensions, whose coefficients are 0.
+        for (auto [inDim, outDim] :
+             llvm::enumerate(bcast.getBroadcastDimensions()))
+          res.coeffs[outDim] = in.coeffs[inDim];
+        computed.try_emplace(v, std::move(res));
+      } else if (auto tr = dyn_cast<stablehlo::TransposeOp>(def)) {
+        const AffineIota &in = computed.find(deps[0])->second;
+        AffineIota res = makeAffine(ty.getRank(), in.offset);
+        for (auto [outDim, inDim] : llvm::enumerate(tr.getPermutation()))
+          res.coeffs[outDim] = in.coeffs[inDim];
+        computed.try_emplace(v, std::move(res));
+      } else {
+        // Combine two affine forms dimension-wise:
+        // (offA + sum_d cA[d]*i[d]) +/- (offB + sum_d cB[d]*i[d]).
+        AffineIota res = computed.find(deps[0])->second;
+        AffineIota rhs = computed.find(deps[1])->second;
+        if (isa<stablehlo::SubtractOp>(def))
+          rhs *= APInt::getAllOnes(width);
+        res += rhs;
+        computed.try_emplace(v, std::move(res));
+      }
+    }
+    return std::move(computed.find(root)->second);
+  }
+
+  LogicalResult matchAndRewriteImpl(stablehlo::ReshapeOp op,
+                                    PatternRewriter &rewriter) const {
+    RankedTensorType outTy = op.getType();
+    // A scalar (rank-0) IotaOp is invalid in stableHLO. Bail out and let
+    // other passes (e.g. constant folding) handle this case.
+    if (outTy.getRank() == 0 || outTy.getNumElements() == 0)
+      return failure();
+
+    Value operand = op.getOperand();
+    ArrayRef<int64_t> inShape =
+        cast<RankedTensorType>(operand.getType()).getShape();
+    SmallVector<int64_t> inStrides = computeStrides(inShape);
+
+    // The operand is `offset + scale * p`, where `p` is the row-major position
+    // within its dimensions [first, last].
+    int64_t first = -1, last = -1;
+    std::optional<AffineIota> affine;
+    if (auto iota = operand.getDefiningOp<stablehlo::IotaOp>()) {
+      first = last = iota.getIotaDimension();
+    } else if (auto matched = matchAffineIota(operand); succeeded(matched)) {
+      affine = std::move(*matched);
+      for (auto [d, coeff] : llvm::enumerate(affine->coeffs)) {
+        if (coeff.isZero())
+          continue;
+        if (first < 0)
+          first = d;
+        last = d;
+      }
+      // A single dimension is only moved, which the patterns pushing a reshape
+      // through its operand handle while keeping shared values shared.
+      if (first == last)
+        return failure();
+    } else {
       return failure();
     }
-    rewriter.replaceOpWithNewOp<stablehlo::IotaOp>(op, op.getType(), iotadim);
+
+    // `p` counts to `extent`, as does an iota along a result dimension of that
+    // size with the same trailing stride. Exclude `extent == 1`: a size-1 iota
+    // is identically zero (left to `IotaSimplify`) and multiple adjacent unit
+    // output dimensions would share the same stride.
+    int64_t extent = inStrides[first] * inShape[first] / inStrides[last];
+    if (extent <= 1)
+      return failure();
+    ArrayRef<int64_t> outShape = outTy.getShape();
+    SmallVector<int64_t> outStrides = computeStrides(outShape);
+    int64_t outDim = 0, outRank = outTy.getRank();
+    while (outDim < outRank && (outShape[outDim] != extent ||
+                                outStrides[outDim] != inStrides[last]))
+      ++outDim;
+    if (outDim == outRank)
+      return failure();
+
+    if (affine) {
+      auto intTy = cast<IntegerType>(outTy.getElementType());
+      unsigned width = intTy.getWidth();
+      // The iota counts to `extent - 1`, which its type must hold. That also
+      // bounds the stride ratios compared below.
+      if (intTy.isUnsigned() ? !llvm::isUIntN(width, extent - 1)
+                             : !llvm::isIntN(width, extent - 1))
+        return failure();
+      // Size-1 dimensions only take coordinate 0 and are skipped.
+      for (int64_t d = first; d < last; ++d)
+        if (inShape[d] != 1 &&
+            affine->coeffs[d] !=
+                affine->coeffs[last] *
+                    APInt(width, inStrides[d] / inStrides[last]))
+          return failure();
+    }
+
+    Location loc = op.getLoc();
+    Value res = stablehlo::IotaOp::create(rewriter, loc, outTy, outDim);
+    if (affine) {
+      auto constant = [&](const APInt &value) -> Value {
+        return stablehlo::ConstantOp::create(
+            rewriter, loc, outTy, DenseElementsAttr::get(outTy, value));
+      };
+      if (const APInt &scale = affine->coeffs[last]; scale.isAllOnes())
+        res = stablehlo::NegOp::create(rewriter, loc, res);
+      else if (!scale.isOne())
+        res = stablehlo::MulOp::create(rewriter, loc, res, constant(scale));
+      if (!affine->offset.isZero())
+        res = stablehlo::AddOp::create(rewriter, loc, res,
+                                       constant(affine->offset));
+    }
+    if (auto shard = sdy::getShardingPerValue(op))
+      sdy::setShardings(res.getDefiningOp(), shard);
+    rewriter.replaceOp(op, res);
     return success();
   }
 };
@@ -10590,6 +10793,269 @@ static bool dividendWithinDivisor(Value dividend, Value divisor) {
   return lo.isNonNegative() && hi < cv;
 }
 
+/// Maximum number of binary add/subtract expansions performed when flattening
+/// an affine dividend (producing at most `kMaxAffineDivRemExpansions + 1`
+/// leaves).
+static constexpr unsigned kMaxAffineDivRemExpansions = 32;
+
+namespace {
+/// Exact-integer term `scale * value` with a signed `scale`.
+struct AffineDivRemTerm {
+  /// Tensor operand of the term.
+  Value value;
+  /// Signed exact-width multiplier applied to `value`.
+  APInt scale;
+};
+} // namespace
+
+/// Inserts `scale * value` into `terms` in deterministic insertion order,
+/// combining like `Value`s and dropping terms that cancel to zero.
+static void addAffineDivRemTerm(SmallVectorImpl<AffineDivRemTerm> &terms,
+                                Value value, APInt scale) {
+  if (scale.isZero())
+    return;
+  auto *it = llvm::find_if(
+      terms, [&](const AffineDivRemTerm &term) { return term.value == value; });
+  if (it != terms.end()) {
+    it->scale += scale;
+    if (it->scale.isZero())
+      terms.erase(it);
+    return;
+  }
+  terms.push_back({value, std::move(scale)});
+}
+
+/// If `value` is `base * factor` (via `stablehlo.multiply` or
+/// `stablehlo.shift_left` by a splat constant) with `divisor | factor`, records
+/// `(+-factor / divisor) * base` in `quotientTerms` and returns success;
+/// otherwise returns failure.
+static LogicalResult
+tryExtractDivisorMultiple(Value value, bool negated,
+                          const llvm::APSInt &divisor, unsigned exactWidth,
+                          SmallVectorImpl<AffineDivRemTerm> &quotientTerms) {
+  auto recordQuotient = [&](Value base, APInt quotient) -> LogicalResult {
+    if (negated)
+      quotient.negate();
+    addAffineDivRemTerm(quotientTerms, base, std::move(quotient));
+    return success();
+  };
+
+  SplatElementsAttr splat;
+  if (auto mulOp = value.getDefiningOp<stablehlo::MulOp>()) {
+    for (int i = 0; i < 2; ++i) {
+      if (!matchPattern(mulOp->getOperand(1 - i), m_Constant(&splat)))
+        continue;
+      llvm::APSInt factor(splat.getSplatValue<APInt>(), divisor.isUnsigned());
+      if ((factor % divisor).isZero())
+        return recordQuotient(mulOp->getOperand(i),
+                              (factor / divisor).extend(exactWidth));
+    }
+    return failure();
+  }
+  auto shlOp = value.getDefiningOp<stablehlo::ShiftLeftOp>();
+  if (!shlOp || !divisor.isPowerOf2() ||
+      !matchPattern(shlOp.getRhs(), m_Constant(&splat)))
+    return failure();
+  APInt shiftAmount = splat.getSplatValue<APInt>();
+  unsigned logDivisor = divisor.exactLogBase2();
+  if (shiftAmount.ult(divisor.getBitWidth()) && shiftAmount.uge(logDivisor))
+    return recordQuotient(
+        shlOp.getLhs(),
+        APInt::getOneBitSet(exactWidth,
+                            shiftAmount.getZExtValue() - logDivisor));
+  return failure();
+}
+
+/// Flattens up to `kMaxAffineDivRemExpansions` `stablehlo.add` /
+/// `stablehlo.subtract` nodes starting from `lhs` and partitions leaves into
+/// `quotientTerms` (constant multiples of `divisor`), `remainderTerms`
+/// (remaining variable leaves), and `constantTerm`. Because two's-complement
+/// add, subtract, and multiply are exact modulo 2^width,
+/// `lhs == (sum(quotientTerms) * divisor + sum(remainderTerms) + constantTerm)`
+/// holds modulo 2^width regardless of intermediate wraparound.
+static void decomposeAffineDivRemSum(
+    Value lhs, const llvm::APSInt &divisor, unsigned exactWidth,
+    SmallVectorImpl<AffineDivRemTerm> &quotientTerms,
+    SmallVectorImpl<AffineDivRemTerm> &remainderTerms, APInt &constantTerm) {
+  SmallVector<std::pair<Value, bool>> worklist = {{lhs, false}};
+  unsigned expansions = 0;
+  while (!worklist.empty()) {
+    auto [value, negated] = worklist.pop_back_val();
+    Operation *definingOp = value.getDefiningOp();
+    if (isa_and_present<stablehlo::AddOp, stablehlo::SubtractOp>(definingOp) &&
+        expansions < kMaxAffineDivRemExpansions) {
+      ++expansions;
+      // Push LHS last so leaves are visited in source order.
+      worklist.push_back({definingOp->getOperand(1),
+                          negated != isa<stablehlo::SubtractOp>(definingOp)});
+      worklist.push_back({definingOp->getOperand(0), negated});
+      continue;
+    }
+
+    SplatElementsAttr splat;
+    if (matchPattern(value, m_Constant(&splat))) {
+      APInt constant =
+          llvm::APSInt(splat.getSplatValue<APInt>(), divisor.isUnsigned())
+              .extend(exactWidth);
+      if (negated)
+        constantTerm -= constant;
+      else
+        constantTerm += constant;
+      continue;
+    }
+    if (failed(tryExtractDivisorMultiple(value, negated, divisor, exactWidth,
+                                         quotientTerms)))
+      addAffineDivRemTerm(remainderTerms, value,
+                          APInt(exactWidth, negated ? -1 : 1,
+                                /*isSigned=*/true));
+  }
+}
+
+/// Computes an exact signed `[lo, hi]` interval at `initialValue`'s bitwidth
+/// for `initialValue + sum(term.scale * term.value)`.
+static std::pair<APInt, APInt>
+computeAffineSumRange(ArrayRef<AffineDivRemTerm> terms, APInt initialValue) {
+  unsigned exactWidth = initialValue.getBitWidth();
+  APInt lo = initialValue;
+  APInt hi = initialValue;
+  for (const AffineDivRemTerm &term : terms) {
+    auto [termLo, termHi] = enzyme::getProvableIntegerRange(term.value);
+    APInt scaledLo = term.scale * termLo.extend(exactWidth);
+    APInt scaledHi = term.scale * termHi.extend(exactWidth);
+    lo += llvm::APIntOps::smin(scaledLo, scaledHi);
+    hi += llvm::APIntOps::smax(scaledLo, scaledHi);
+  }
+  return {lo, hi};
+}
+
+/// Replaces `op` with the StableHLO evaluation of
+/// `sum(term.scale * term.value) + constant`, preserving `sdy.sharding` on
+/// `op`. Fails without modifying IR if the result collapses directly to an
+/// existing SSA value with a different sharding.
+static LogicalResult replaceWithAffineLinearCombination(
+    Operation *op, ArrayRef<AffineDivRemTerm> terms, const APInt &constant,
+    RewriterBase &rewriter) {
+  sdy::TensorShardingPerValueAttr sharding = sdy::getShardingPerValue(op);
+  if (terms.size() == 1 && terms[0].scale.isOne() && constant.isZero()) {
+    if (sharding && sdy::getSharding(terms[0].value) != sharding.getSharding(0))
+      return failure();
+    rewriter.replaceOp(op, terms[0].value);
+    return success();
+  }
+
+  // The target value fits in `tensorType`, so wrapping two's-complement
+  // arithmetic computes it exactly regardless of association or coefficient
+  // magnitudes.
+  auto tensorType = cast<RankedTensorType>(op->getResult(0).getType());
+  unsigned bitWidth = cast<IntegerType>(tensorType.getElementType()).getWidth();
+  Location loc = op->getLoc();
+  auto makeSplat = [&](const APInt &value) -> Value {
+    return stablehlo::ConstantOp::create(
+        rewriter, loc, tensorType,
+        DenseElementsAttr::get(tensorType, value.trunc(bitWidth)));
+  };
+  Value positive;
+  Value negative;
+  auto accumulate = [&](bool isNegative, Value term) {
+    Value &accumulator = isNegative ? negative : positive;
+    if (!accumulator) {
+      accumulator = term;
+      return;
+    }
+    accumulator = stablehlo::AddOp::create(rewriter, loc, accumulator, term);
+  };
+  for (const AffineDivRemTerm &term : terms) {
+    APInt magnitude = term.scale.abs();
+    Value scaled = term.value;
+    if (!magnitude.isOne()) {
+      Value factor = makeSplat(magnitude);
+      scaled = stablehlo::MulOp::create(rewriter, loc, term.value, factor);
+    }
+    accumulate(term.scale.isNegative(), scaled);
+  }
+  if (!constant.isZero() || terms.empty()) {
+    Value constantValue = makeSplat(constant.abs());
+    accumulate(constant.isNegative(), constantValue);
+  }
+
+  Value result = positive;
+  if (negative) {
+    if (positive)
+      result = stablehlo::SubtractOp::create(rewriter, loc, positive, negative);
+    else
+      result = stablehlo::NegOp::create(rewriter, loc, negative);
+  }
+  if (sharding)
+    sdy::setShardings(result.getDefiningOp(), sharding);
+  rewriter.replaceOp(op, result);
+  return success();
+}
+
+/// Simplifies integer `div(lhs, divisor)` or `rem(lhs, divisor)` for a splat
+/// constant `divisor > 1` when `lhs` is congruent modulo 2^width to
+/// `Q * divisor + R` with provably `Q >= 0`, `0 <= R < divisor`, and
+/// `Q * divisor + R <= typeMax`: `div` becomes `Q` and `rem` becomes `R`.
+static LogicalResult trySimplifyEuclideanAffineDivRem(Operation *op, Value lhs,
+                                                      Value rhs,
+                                                      bool isRemainder,
+                                                      RewriterBase &rewriter) {
+  auto tensorType = cast<RankedTensorType>(lhs.getType());
+  auto intType = dyn_cast<IntegerType>(tensorType.getElementType());
+  SplatElementsAttr divisorAttr;
+  if (!intType || !matchPattern(rhs, m_Constant(&divisorAttr)))
+    return failure();
+
+  unsigned bitWidth = intType.getWidth();
+  bool isUnsigned = intType.isUnsignedInteger() || bitWidth == 1;
+  llvm::APSInt nativeDivisor(divisorAttr.getSplatValue<APInt>(), isUnsigned);
+  if (!nativeDivisor.isStrictlyPositive() || nativeDivisor.isOne())
+    return failure();
+
+  // With at most `kMaxAffineDivRemExpansions + 1` (33 < 2^6) leaves, each
+  // `value * (factor / divisor)` is < 2^(2 * bitWidth), so
+  // `quotientHi * divisor + remainderHi` fits in signed `3 * bitWidth + 8`
+  // bits.
+  unsigned exactWidth = 3 * bitWidth + 8;
+  APInt divisor = nativeDivisor.extend(exactWidth);
+
+  SmallVector<AffineDivRemTerm> quotientTerms;
+  SmallVector<AffineDivRemTerm> remainderTerms;
+  APInt constantTerm(exactWidth, 0);
+  decomposeAffineDivRemSum(lhs, nativeDivisor, exactWidth, quotientTerms,
+                           remainderTerms, constantTerm);
+
+  // Shift multiples of `divisor` from the remainder's constant into the
+  // quotient so that the remainder's lower bound lands in `[0, divisor)`.
+  auto [remainderLo, remainderHi] =
+      computeAffineSumRange(remainderTerms, constantTerm);
+  APInt quotientConstant =
+      llvm::APIntOps::RoundingSDiv(remainderLo, divisor, APInt::Rounding::DOWN);
+  // Leave zero-quotient dividends untouched and reject negative quotients.
+  if (quotientTerms.empty() && !quotientConstant.isStrictlyPositive())
+    return failure();
+  APInt remainderShift = quotientConstant * divisor;
+  remainderHi -= remainderShift;
+  if (!remainderHi.slt(divisor))
+    return failure();
+
+  auto [quotientLo, quotientHi] =
+      computeAffineSumRange(quotientTerms, quotientConstant);
+
+  // `Q >= 0` and `0 <= R < divisor` guarantee `Q * divisor + R >= 0`. When it
+  // also fits within `typeMax`, `Q * divisor + R` equals `lhs` as an exact
+  // integer (not merely mod 2^bitWidth), so `lhs / divisor == Q` and
+  // `lhs % divisor == R`.
+  APInt typeMax =
+      llvm::APSInt::getMaxValue(bitWidth, isUnsigned).extend(exactWidth);
+  if (quotientLo.isNegative() ||
+      (quotientHi * divisor + remainderHi).sgt(typeMax))
+    return failure();
+
+  return replaceWithAffineLinearCombination(
+      op, isRemainder ? remainderTerms : quotientTerms,
+      isRemainder ? constantTerm - remainderShift : quotientConstant, rewriter);
+}
+
 struct DivSimplify
     : public CheckedOpRewritePattern<stablehlo::DivOp, DivSimplify> {
   using CheckedOpRewritePattern<stablehlo::DivOp,
@@ -10619,6 +11085,11 @@ struct DivSimplify
           op, cast<ElementsAttr>(makeAttr(op.getType(), 0)));
       return success();
     }
+
+    if (succeeded(trySimplifyEuclideanAffineDivRem(op, op.getLhs(), op.getRhs(),
+                                                   /*isRemainder=*/false,
+                                                   rewriter)))
+      return success();
 
     // x / const -> x * (1 / const)
     if (isa<FloatType>(op.getType().getElementType())) {
@@ -10709,6 +11180,11 @@ struct RemSimplify
       rewriter.replaceOp(op, op.getLhs());
       return success();
     }
+
+    if (succeeded(trySimplifyEuclideanAffineDivRem(op, op.getLhs(), op.getRhs(),
+                                                   /*isRemainder=*/true,
+                                                   rewriter)))
+      return success();
 
     return failure();
   }
@@ -36161,50 +36637,61 @@ struct TransposeIf final
   }
 };
 
+// Lifts above an `if` the operations that both of its branches compute
+// identically: equivalent up to locations, on the same operands.
 struct IfOpLiftCommonOps final
     : public CheckedOpRewritePattern<stablehlo::IfOp, IfOpLiftCommonOps> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
 
   LogicalResult matchAndRewriteImpl(stablehlo::IfOp op,
                                     PatternRewriter &rewriter) const {
-    mlir::Region &trueRegion = op.getTrueBranch();
-    mlir::Region &falseRegion = op.getFalseBranch();
+    Block &trueBlock = op.getTrueBranch().front();
+    Block &falseBlock = op.getFalseBranch().front();
+    auto trueOps = trueBlock.without_terminator();
+    auto falseOps = falseBlock.without_terminator();
+    if (trueOps.empty() || falseOps.empty())
+      return rewriter.notifyMatchFailure(op, "no common ops found");
 
-    SmallVector<std::pair<Operation *, Operation *>> opsToLift;
-    llvm::SmallPtrSet<Operation *, 8> falseOpsMatched;
+    constexpr auto flags = OperationEquivalence::IgnoreLocations;
+    auto hash = [](Operation *o) {
+      return OperationEquivalence::computeHash(
+          o, OperationEquivalence::directHashValue,
+          OperationEquivalence::ignoreHashValue, flags);
+    };
 
-    auto &trueBlock = trueRegion.front();
-    auto &falseBlock = falseRegion.front();
+    // Index in reverse so the earliest matching candidate sits at the back
+    // for O(1) removal when duplicate operations are matched in order.
+    DenseMap<llvm::hash_code, SmallVector<Operation *, 1>> falseOpsByHash;
+    for (Operation &falseOp : llvm::reverse(falseOps))
+      falseOpsByHash[hash(&falseOp)].push_back(&falseOp);
 
-    for (auto trueIt = trueBlock.begin();
-         !trueIt->hasTrait<mlir::OpTrait::IsTerminator>(); ++trueIt) {
-      Operation *trueOp = &*trueIt;
+    // Replace each matched pair immediately so dependent operations see the
+    // lifted operands directly and a chain lifts in one walk.
+    bool changed = false;
+    for (Operation &trueOp : llvm::make_early_inc_range(trueOps)) {
+      if (llvm::any_of(trueOp.getOperands(), [&](Value operand) {
+            return operand.getParentBlock() == &trueBlock;
+          }))
+        continue;
 
-      for (auto falseIt = falseBlock.begin();
-           !falseIt->hasTrait<mlir::OpTrait::IsTerminator>(); ++falseIt) {
-        Operation *falseOp = &*falseIt;
-
-        if (falseOpsMatched.contains(falseOp))
+      auto it = falseOpsByHash.find(hash(&trueOp));
+      if (it == falseOpsByHash.end())
+        continue;
+      auto &candidates = it->second;
+      for (size_t i = candidates.size(); i-- > 0;) {
+        Operation *falseOp = candidates[i];
+        if (!OperationEquivalence::isEquivalentTo(&trueOp, falseOp, flags))
           continue;
-
-        if (OperationEquivalence::isEquivalentTo(
-                trueOp, falseOp, OperationEquivalence::IgnoreLocations)) {
-          opsToLift.emplace_back(trueOp, falseOp);
-          falseOpsMatched.insert(falseOp);
-          break;
-        }
+        candidates.erase(candidates.begin() + i);
+        rewriter.moveOpBefore(falseOp, op);
+        rewriter.replaceOp(&trueOp, falseOp);
+        changed = true;
+        break;
       }
     }
 
-    if (opsToLift.empty())
+    if (!changed)
       return rewriter.notifyMatchFailure(op, "no common ops found");
-
-    for (auto [trueOp, falseOp] : opsToLift) {
-      Operation *trueOpCopy = trueOp;
-      rewriter.moveOpBefore(trueOpCopy, op);
-      rewriter.replaceOp(falseOp, trueOp);
-    }
-
     return success();
   }
 };

@@ -119,6 +119,14 @@ echo " llvm::Error evalPrintOp(PrintOp& op, InterpreterValue operand) {" >> thir
     sed -i.bak0 "s/llvm:generated.patch\\\",/llvm:generated.patch\\\", \\\"\\/\\/:patches\\/llvm_lower_matrix_intrinsics_cxx20.patch\\\",/g" third_party/llvm/workspace.bzl
     """,
     """
+    # Backport of llvm/llvm-project#252935: PromoteMem2Reg::ComputeLiveInBlocks()
+    # linearly scanned each def-use block from BB->begin() for every entry in
+    # Info.UsingBlocks, causing O(NumAllocas * AvgLoadsPerBB * |BB|) compile time
+    # on large blocks (EnzymeAD/Reactant.jl#3939). Drop once XLA's LLVM includes
+    # it.
+    sed -i.bak0 "s/llvm:generated.patch\\\",/llvm:generated.patch\\\", \\\"\\/\\/:patches\\/llvm_mem2reg_lbi_livein.patch\\\",/g" third_party/llvm/workspace.bzl
+    """,
+    """
     sed -i.bak0 "s/tf_http_archive/http_archive/g" third_party/llvm/workspace.bzl
     """,
     """

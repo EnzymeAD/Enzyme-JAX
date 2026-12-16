@@ -671,10 +671,27 @@ getProvableIntegerRange(Value v, int depth = 0) {
   };
   if (auto irBounds = getBoundsFromIR(v))
     return fit(irBounds->first, irBounds->second);
-  SplatElementsAttr splat;
-  if (matchPattern(v, m_Constant(&splat))) {
-    llvm::APSInt e(splat.getSplatValue<APInt>(), isUns);
-    return {e, e};
+  DenseElementsAttr denseConstant;
+  if (matchPattern(v, m_Constant(&denseConstant))) {
+    if (denseConstant.isSplat()) {
+      llvm::APSInt element(denseConstant.getSplatValue<APInt>(), isUns);
+      return {element, element};
+    }
+    constexpr int64_t kMaxNonSplatConstantElements = 4096;
+    int64_t numElements = denseConstant.getNumElements();
+    if (numElements > 0 && numElements <= kMaxNonSplatConstantElements) {
+      auto values = denseConstant.getValues<APInt>();
+      auto it = values.begin();
+      llvm::APSInt lo(*it, isUns);
+      llvm::APSInt hi = lo;
+      for (++it; it != values.end(); ++it) {
+        llvm::APSInt element(*it, isUns);
+        lo = std::min(lo, element);
+        hi = std::max(hi, element);
+      }
+      return {lo, hi};
+    }
+    return typeRange();
   }
   Operation *def = v.getDefiningOp();
   if (!def || depth > 8)
@@ -785,6 +802,39 @@ getProvableIntegerRange(Value v, int depth = 0) {
       }
     }
     return typeRange();
+  }
+  if (auto shlOp = dyn_cast<stablehlo::ShiftLeftOp>(def)) {
+    SplatElementsAttr splat;
+    if (!matchPattern(shlOp.getRhs(), m_Constant(&splat)))
+      return typeRange();
+    APInt shiftAmount = splat.getSplatValue<APInt>();
+    if (!shiftAmount.ult(width))
+      return typeRange();
+    auto [lhsLo, lhsHi] = getProvableIntegerRange(shlOp.getLhs(), depth + 1);
+    bool loOverflow = false;
+    bool hiOverflow = false;
+    APInt lo = isUns ? lhsLo.ushl_ov(shiftAmount, loOverflow)
+                     : lhsLo.sshl_ov(shiftAmount, loOverflow);
+    APInt hi = isUns ? lhsHi.ushl_ov(shiftAmount, hiOverflow)
+                     : lhsHi.sshl_ov(shiftAmount, hiOverflow);
+    if (loOverflow || hiOverflow)
+      return typeRange();
+    return {llvm::APSInt(lo, isUns), llvm::APSInt(hi, isUns)};
+  }
+  if (auto concatOp = dyn_cast<stablehlo::ConcatenateOp>(def)) {
+    std::optional<std::pair<llvm::APSInt, llvm::APSInt>> range;
+    for (Value input : concatOp.getInputs()) {
+      auto inputType = cast<RankedTensorType>(input.getType());
+      if (inputType.hasStaticShape() && inputType.getNumElements() == 0)
+        continue;
+      auto [nextLo, nextHi] = getProvableIntegerRange(input, depth + 1);
+      if (!range)
+        range = {nextLo, nextHi};
+      else
+        range = {std::min(range->first, nextLo),
+                 std::max(range->second, nextHi)};
+    }
+    return range ? *range : typeRange();
   }
   return typeRange();
 }
