@@ -9,26 +9,36 @@
 // This file implements a pass to print the MLIR module
 //===----------------------------------------------------------------------===//
 
-#include "mlir/Dialect/Tensor/IR/Tensor.h"
-#include "src/enzyme_ad/jax/Passes/Passes.h"
-
+#include "src/enzyme_ad/jax/Dialect/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
-
-#include "mlir/Dialect/SCF/IR/SCF.h"
-#include "mlir/IR/PatternMatch.h"
-#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "src/enzyme_ad/jax/Passes/Passes.h"
 #include "src/enzyme_ad/jax/Utils.h"
-#include "stablehlo/dialect/StablehloOps.h"
-
-#include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/LLVMIR/NVVMDialect.h"
-#include "llvm/Support/raw_ostream.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/LLVMIR/NVVMDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/SymbolTable.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+
+#include "stablehlo/dialect/StablehloOps.h"
+
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/Twine.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <array>
+#include <cstddef>
+#include <optional>
 
 #define DEBUG_TYPE "lower-kernel"
 
@@ -48,28 +58,83 @@ using namespace enzymexla;
 
 using namespace stablehlo;
 
-SymbolRefAttr SymRefAttrReplacingFunctionName(SymbolRefAttr origSymRef,
-                                              StringRef newName) {
-  auto newNameRef = FlatSymbolRefAttr::get(origSymRef.getContext(), newName);
-  auto nestedRefsAttr = origSymRef.getNestedReferences();
-  if (nestedRefsAttr.size() == 0) {
+/// Returns `origSymRef` with its leaf symbol name replaced by `newName`.
+static SymbolRefAttr replaceLeafSymbolName(SymbolRefAttr origSymRef,
+                                           StringAttr newName) {
+  FlatSymbolRefAttr newNameRef = FlatSymbolRefAttr::get(newName);
+  ArrayRef<FlatSymbolRefAttr> nestedRefsAttr = origSymRef.getNestedReferences();
+  if (nestedRefsAttr.empty())
     return newNameRef;
-  }
 
-  auto rootRef = origSymRef.getRootReference();
-  SmallVector<FlatSymbolRefAttr> nestedRefs;
-  for (int i = 0; i < nestedRefsAttr.size() - 1; i++) {
-    nestedRefs.push_back(nestedRefsAttr[i]);
-  }
+  SmallVector<FlatSymbolRefAttr> nestedRefs(nestedRefsAttr.drop_back());
   nestedRefs.push_back(newNameRef);
-  return SymbolRefAttr::get(origSymRef.getContext(), rootRef, nestedRefs);
+  return SymbolRefAttr::get(origSymRef.getRootReference(), nestedRefs);
 }
 
-bool CompileGPUKernel(SymbolTableCollection &symbolTable, mlir::Location loc,
-                      FunctionOpInterface op, size_t gridx, size_t gridy,
-                      size_t gridz, size_t blockx, size_t blocky, size_t blockz,
-                      size_t shmem, size_t clusterx, size_t clustery,
-                      size_t clusterz, enzymexla::KernelCallOp kcall) {
+/// Returns the `SymbolTable` of `symbolOp`'s immediate parent, or emits a
+/// diagnostic and returns `failure()` if `symbolOp` does not reside directly in
+/// a `SymbolTable` operation.
+static FailureOr<SymbolTable *>
+getParentSymbolTable(SymbolTableCollection &symbolTables, Operation *symbolOp) {
+  Operation *parentOp = symbolOp->getParentOp();
+  Operation *parentSymTableOp =
+      parentOp ? SymbolTable::getNearestSymbolTable(parentOp) : nullptr;
+  if (!parentSymTableOp || parentOp != parentSymTableOp)
+    return symbolOp->emitOpError(
+        "expected kernel function to reside directly in a symbol table");
+  return &symbolTables.getSymbolTable(parentSymTableOp);
+}
+
+/// Creates an empty `func.func` wrapper before `kernelOp` with a name of the
+/// form `<kernel><suffix><id>` unique in `parentSymTable`, copies discardable
+/// attributes from `kernelOp`, applies `visibility`, and registers the symbol
+/// in `parentSymTable`.
+static func::FuncOp createUniqueWrapperFunc(
+    RewriterBase &rewriter, SymbolTable &parentSymTable, size_t &nextId,
+    Location loc, FunctionOpInterface kernelOp, StringRef suffix,
+    FunctionType wrapperType, SymbolTable::Visibility visibility) {
+  SmallString<64> candidateName;
+  do {
+    candidateName.clear();
+    (kernelOp.getName() + suffix + Twine(nextId++)).toVector(candidateName);
+  } while (parentSymTable.lookup(candidateName));
+
+  OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPoint(kernelOp);
+  auto wrapperFunc =
+      func::FuncOp::create(rewriter, loc, candidateName, wrapperType);
+  wrapperFunc->setDiscardableAttrs(kernelOp->getDiscardableAttrDictionary());
+  wrapperFunc.setVisibility(visibility);
+  parentSymTable.insert(wrapperFunc);
+  return wrapperFunc;
+}
+
+/// Replaces `kernelCall` with an `enzymexla.jit_call` targeting `wrapperName`
+/// within the same symbol-table path.
+static void replaceKernelCallWithJITCall(RewriterBase &rewriter,
+                                         KernelCallOp kernelCall,
+                                         StringAttr wrapperName) {
+  rewriter.setInsertionPoint(kernelCall);
+  auto replacement = enzymexla::JITCallOp::create(
+      rewriter, kernelCall.getLoc(), kernelCall.getResultTypes(),
+      replaceLeafSymbolName(kernelCall.getFn(), wrapperName),
+      kernelCall.getInputs(), kernelCall.getBackendConfigAttr(),
+      kernelCall.getOperandLayoutsAttr(), kernelCall.getArgAttrsAttr(),
+      kernelCall.getResAttrsAttr(), kernelCall.getOutputOperandAliasesAttr(),
+      kernelCall.getXlaSideEffectFreeAttr());
+  rewriter.replaceOp(kernelCall, replacement);
+}
+
+/// Lowers `kcall` to a `jit_call` invoking a new GPU launch wrapper in
+/// `parentSymTable`. Returns `failure()` after emitting a diagnostic if
+/// lowering is unsupported.
+static LogicalResult
+CompileGPUKernel(RewriterBase &rewriter, SymbolTableCollection &symbolTable,
+                 SymbolTable &parentSymTable, size_t &nextCallId,
+                 mlir::Location loc, FunctionOpInterface op, size_t gridx,
+                 size_t gridy, size_t gridz, size_t blockx, size_t blocky,
+                 size_t blockz, size_t shmem, size_t clusterx, size_t clustery,
+                 size_t clusterz, enzymexla::KernelCallOp kcall) {
 
   OpBuilder builder(op);
 
@@ -78,9 +143,7 @@ bool CompileGPUKernel(SymbolTableCollection &symbolTable, mlir::Location loc,
     if (auto lty = dyn_cast<LLVM::LLVMFunctionType>(op.getFunctionType())) {
       gpuTy0 = builder.getFunctionType(lty.getParams(), {});
     } else {
-      op.emitError(
-          "Require target operand to have functiontype or llvmfunctiontype");
-      return false;
+      return op.emitOpError("expected FunctionType or LLVMFunctionType");
     }
   }
   SmallVector<Type, 1> newParams;
@@ -203,14 +266,9 @@ bool CompileGPUKernel(SymbolTableCollection &symbolTable, mlir::Location loc,
     }
   }
 
-  builder.setInsertionPoint(op);
-
-  static size_t callid = 0;
-  callid++;
-  auto callName = (op.getName() + "$call$" + std::to_string(callid)).str();
-  auto func = func::FuncOp::create(builder, loc, callName, gpuTy);
-  func->setDiscardableAttrs(op->getDiscardableAttrDictionary());
-  func.setVisibility(SymbolTable::Visibility::Private);
+  func::FuncOp func = createUniqueWrapperFunc(
+      rewriter, parentSymTable, nextCallId, loc, op, "$call$", gpuTy,
+      SymbolTable::Visibility::Private);
 
   auto &entryBlock = *func.addEntryBlock();
   builder.setInsertionPointToStart(&entryBlock);
@@ -258,40 +316,35 @@ bool CompileGPUKernel(SymbolTableCollection &symbolTable, mlir::Location loc,
     op->getParentOp()->setAttr(gpu::GPUDialect::getContainerModuleAttrName(),
                                UnitAttr::get(kcall.getContext()));
 
-  OpBuilder rewriter(kcall);
-  auto replacement = enzymexla::JITCallOp::create(
-      rewriter, kcall.getLoc(), kcall.getResultTypes(),
-      SymRefAttrReplacingFunctionName(kcall.getFn(), callName),
-      kcall.getInputs(), kcall.getBackendConfigAttr(),
-      kcall.getOperandLayoutsAttr(), kcall.getArgAttrsAttr(),
-      kcall.getResAttrsAttr(), kcall.getOutputOperandAliasesAttr(),
-      kcall.getXlaSideEffectFreeAttr());
-  kcall.replaceAllUsesWith(replacement);
-  kcall.erase();
-  return true;
-};
+  replaceKernelCallWithJITCall(rewriter, kcall, func.getSymNameAttr());
+  return success();
+}
 
-bool CompileCPUKernel(SymbolTableCollection &symbolTable, mlir::Location loc,
-                      FunctionOpInterface op, size_t gridx, size_t gridy,
-                      size_t gridz, size_t blockx, size_t blocky, size_t blockz,
-                      size_t shmem, size_t clusterx, size_t clustery,
-                      size_t clusterz, enzymexla::KernelCallOp kcall) {
+/// Lowers `kernelCall` to a `jit_call` invoking a new CPU wrapper function in
+/// `parentSymTable`. Returns `failure()` after emitting a diagnostic if
+/// lowering is unsupported.
+static LogicalResult CompileCPUKernel(RewriterBase &rewriter,
+                                      SymbolTable &parentSymTable,
+                                      size_t &nextParId, mlir::Location loc,
+                                      FunctionOpInterface op,
+                                      const std::array<size_t, 6> &launchDims,
+                                      const std::array<size_t, 3> &clusterDims,
+                                      enzymexla::KernelCallOp kernelCall) {
   OpBuilder builder(op);
 
-  if (clusterx != 1 || clustery != 1 || clusterz != 1) {
-    op.emitError("CPU kernels do not support cluster");
-    return false;
-  }
+  if (clusterDims[0] != 1 || clusterDims[1] != 1 || clusterDims[2] != 1)
+    return kernelCall.emitOpError(
+        "CPU backend does not support cluster launches");
 
   FunctionType gpuTy0 = dyn_cast<FunctionType>(op.getFunctionType());
-  if (!gpuTy0) {
-    if (auto lty = dyn_cast<LLVM::LLVMFunctionType>(op.getFunctionType())) {
-      gpuTy0 = builder.getFunctionType(lty.getParams(), {});
-    } else {
-      op.emitError(
-          "Require target operand to have functiontype or llvmfunctiontype");
-      return false;
-    }
+  if (gpuTy0) {
+    if (gpuTy0.getNumResults() != 0)
+      return op.emitOpError("expected kernel function with no results");
+  } else if (auto lty =
+                 dyn_cast<LLVM::LLVMFunctionType>(op.getFunctionType())) {
+    gpuTy0 = builder.getFunctionType(lty.getParams(), {});
+  } else {
+    return op.emitOpError("expected FunctionType or LLVMFunctionType");
   }
   SmallVector<Type, 1> newParams;
   for (Type p : gpuTy0.getInputs()) {
@@ -301,19 +354,16 @@ bool CompileCPUKernel(SymbolTableCollection &symbolTable, mlir::Location loc,
     newParams.push_back(p);
   }
 
-  static int id = 0;
-  auto callName = (op.getName() + "$" + "par" + std::to_string(id)).str();
-  id++;
-  auto func = func::FuncOp::create(builder, loc, callName, gpuTy0);
-  func->setDiscardableAttrs(op->getDiscardableAttrDictionary());
-  func.setVisibility(SymbolTable::Visibility::Private);
+  func::FuncOp func =
+      createUniqueWrapperFunc(rewriter, parentSymTable, nextParId, loc, op,
+                              "$par", gpuTy0, SymbolTable::Visibility::Private);
   auto &entryBlock = *func.addEntryBlock();
   builder.setInsertionPointToStart(&entryBlock);
 
   SmallVector<mlir::Value> inits;
   SmallVector<mlir::Value> finals;
   SmallVector<mlir::Value> incs;
-  for (auto val : {gridx, gridy, gridz, blockx, blocky, blockz}) {
+  for (size_t val : launchDims) {
     inits.push_back(arith::ConstantIndexOp::create(builder, loc, 0));
     incs.push_back(arith::ConstantIndexOp::create(builder, loc, 1));
     finals.push_back(arith::ConstantIndexOp::create(builder, loc, val));
@@ -434,18 +484,9 @@ bool CompileCPUKernel(SymbolTableCollection &symbolTable, mlir::Location loc,
     idxOp.erase();
   });
 
-  OpBuilder rewriter(kcall);
-  auto replacement = enzymexla::JITCallOp::create(
-      rewriter, kcall.getLoc(), kcall.getResultTypes(),
-      SymRefAttrReplacingFunctionName(kcall.getFn(), callName),
-      kcall.getInputs(), kcall.getBackendConfigAttr(),
-      kcall.getOperandLayoutsAttr(), kcall.getArgAttrsAttr(),
-      kcall.getResAttrsAttr(), kcall.getOutputOperandAliasesAttr(),
-      kcall.getXlaSideEffectFreeAttr());
-  kcall.replaceAllUsesWith(replacement);
-  kcall.erase();
-  return true;
-};
+  replaceKernelCallWithJITCall(rewriter, kernelCall, func.getSymNameAttr());
+  return success();
+}
 
 // Whether `op` is a symbol nothing outside of this module can refer to.
 static bool isLocalSymbol(Operation *op) {
@@ -470,62 +511,120 @@ struct LowerKernelPass
   using LowerKernelPassBase::LowerKernelPassBase;
 
   void runOnOperation() override {
+    Operation *root = getOperation();
+    if (!root->hasTrait<OpTrait::SymbolTable>()) {
+      root->emitError("expected operation with SymbolTable trait");
+      return signalPassFailure();
+    }
+
+    SmallVector<KernelCallOp> kernelCalls;
+    root->walk(
+        [&](KernelCallOp kernelCall) { kernelCalls.push_back(kernelCall); });
+    if (kernelCalls.empty()) {
+      markAllAnalysesPreserved();
+      return;
+    }
+
     SymbolTableCollection symbolTable;
-    symbolTable.getSymbolTable(getOperation());
+    symbolTable.getSymbolTable(root);
+    IRRewriter rewriter(root->getContext());
+    size_t nextCallId = 1;
+    size_t nextParId = 0;
 
     SetVector<Operation *> lowered;
-    getOperation()->walk([&](KernelCallOp op) {
-      size_t data[11];
-
-      auto *symbolOp = symbolTable.lookupNearestSymbolFrom(op, op.getFnAttr());
-      auto fn = cast<FunctionOpInterface>(symbolOp);
-      if (fn.getArguments().size() != op.getInputs().size()) {
-        op->emitError() << "Kernel_call had " << op.getInputs().size()
-                        << " whereas called kernel requires "
-                        << fn.getArguments().size() << "\n";
-        return;
+    for (KernelCallOp kernelCall : kernelCalls) {
+      Operation *symbolOp = symbolTable.lookupNearestSymbolFrom(
+          kernelCall, kernelCall.getFnAttr());
+      assert(isa_and_present<FunctionOpInterface>(symbolOp) &&
+             "expected verified kernel callee function");
+      auto kernelOp = cast<FunctionOpInterface>(symbolOp);
+      if (kernelOp.isExternal()) {
+        kernelCall.emitOpError("cannot lower external kernel function '")
+            << kernelOp.getName() << "'";
+        return signalPassFailure();
+      }
+      if (kernelOp.getNumArguments() != kernelCall.getInputs().size()) {
+        kernelCall.emitOpError("had ")
+            << kernelCall.getInputs().size()
+            << " inputs whereas called kernel requires "
+            << kernelOp.getNumArguments();
+        return signalPassFailure();
       }
 
-      Value vals[] = {op.getGridx(),  op.getGridy(),  op.getGridz(),
-                      op.getBlockx(), op.getBlocky(), op.getBlockz(),
-                      op.getShmem()};
-      for (auto en : llvm::enumerate(vals)) {
-        auto val = getConstantValue(op, en.value(), 0);
-        if (val == -1)
-          return;
-        data[1 + en.index()] = val;
+      FailureOr<SymbolTable *> parentSymTable =
+          getParentSymbolTable(symbolTable, kernelOp);
+      if (failed(parentSymTable))
+        return signalPassFailure();
+
+      constexpr StringLiteral launchDimNames[] = {
+          "grid x", "grid y", "grid z", "block x", "block y", "block z"};
+      Value launchDimValues[] = {
+          kernelCall.getGridx(),  kernelCall.getGridy(),
+          kernelCall.getGridz(),  kernelCall.getBlockx(),
+          kernelCall.getBlocky(), kernelCall.getBlockz()};
+      std::array<size_t, 6> launchDims;
+      for (auto [dimIndex, dimValue, dimName] :
+           llvm::enumerate(launchDimValues, launchDimNames)) {
+        std::optional<size_t> constantDim = getConstantValue(dimValue);
+        if (!constantDim) {
+          kernelCall.emitOpError("expected constant scalar integer tensor for ")
+              << dimName;
+          return signalPassFailure();
+        }
+        launchDims[dimIndex] = *constantDim;
       }
 
-      // Resolve the optional cluster dimensions
-      Value clusterVals[] = {op.getClusterx(), op.getClustery(),
-                             op.getClusterz()};
-      for (auto en : llvm::enumerate(clusterVals)) {
-        auto val = getConstantValue(op, en.value(), 1);
-        if (val == -1)
-          return;
-        data[8 + en.index()] = val;
+      std::optional<size_t> shmem = getConstantValue(kernelCall.getShmem());
+      if (!shmem) {
+        kernelCall.emitOpError(
+            "expected constant scalar integer tensor for shared memory size");
+        return signalPassFailure();
+      }
+
+      constexpr StringLiteral clusterDimNames[] = {"cluster x", "cluster y",
+                                                   "cluster z"};
+      Value clusterValues[] = {kernelCall.getClusterx(),
+                               kernelCall.getClustery(),
+                               kernelCall.getClusterz()};
+      std::array<size_t, 3> clusterDims = {1, 1, 1};
+      for (auto [dimIndex, dimValue, dimName] :
+           llvm::enumerate(clusterValues, clusterDimNames)) {
+        if (!dimValue)
+          continue;
+        std::optional<size_t> constantDim = getConstantValue(dimValue);
+        if (!constantDim) {
+          kernelCall.emitOpError("expected constant scalar integer tensor for ")
+              << dimName;
+          return signalPassFailure();
+        }
+        clusterDims[dimIndex] = *constantDim;
       }
 
       // Compiled kernel goes here once ready
       if (backend == "cuda") {
-        if (CompileGPUKernel(symbolTable, op.getLoc(), fn, data[1], data[2],
-                             data[3], data[4], data[5], data[6], data[7],
-                             data[8], data[9], data[10], op))
-          lowered.insert(fn);
+        if (failed(CompileGPUKernel(rewriter, symbolTable, **parentSymTable,
+                                    nextCallId, kernelCall.getLoc(), kernelOp,
+                                    launchDims[0], launchDims[1], launchDims[2],
+                                    launchDims[3], launchDims[4], launchDims[5],
+                                    *shmem, clusterDims[0], clusterDims[1],
+                                    clusterDims[2], kernelCall)))
+          return signalPassFailure();
+        lowered.insert(kernelOp);
       } else if (backend == "cpu") {
-        if (CompileCPUKernel(symbolTable, op.getLoc(), fn, data[1], data[2],
-                             data[3], data[4], data[5], data[6], data[7],
-                             data[8], data[9], data[10], op))
-          lowered.insert(fn);
+        if (failed(CompileCPUKernel(rewriter, **parentSymTable, nextParId,
+                                    kernelCall.getLoc(), kernelOp, launchDims,
+                                    clusterDims, kernelCall)))
+          return signalPassFailure();
+        lowered.insert(kernelOp);
       } else {
-        op->emitError() << "Cannot lower kernel to unknown backend \""
-                        << backend << "\"";
+        kernelCall.emitOpError("cannot lower kernel to unknown backend \"")
+            << backend << "\"";
+        return signalPassFailure();
       }
-    });
+    }
 
     // The lowered kernels were cloned into GPU modules or host functions:
     // erase the originals once unused, along with what only they referenced.
-    Operation *root = getOperation();
     SmallVector<Operation *> worklist(lowered.begin(), lowered.end());
     DenseSet<Operation *> erased;
     while (!worklist.empty()) {
@@ -546,21 +645,12 @@ struct LowerKernelPass
   }
 
 private:
-  size_t getConstantValue(KernelCallOp op, Value v, size_t defaultValue) {
-    if (!v)
-      return defaultValue;
-
+  /// Extracts a scalar constant integer tensor value from `value`, returning
+  /// `std::nullopt` if `value` is not a constant scalar integer tensor.
+  static std::optional<size_t> getConstantValue(Value value) {
     DenseIntElementsAttr stepAttr;
-    if (!matchPattern(v, m_Constant(&stepAttr))) {
-      op->emitError() << "Cannot lower kernel with a value which "
-                         "is not a constant integer tensor";
-      return -1;
-    }
-    if (stepAttr.size() != 1) {
-      op->emitError() << "Cannot lower kernel with a value which "
-                         "is not a constant integer tensor of size 1";
-      return -1;
-    }
+    if (!matchPattern(value, m_Constant(&stepAttr)) || stepAttr.size() != 1)
+      return std::nullopt;
     return (*stepAttr.begin()).getZExtValue();
   }
 };

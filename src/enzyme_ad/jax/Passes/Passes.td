@@ -623,7 +623,13 @@ def DelinearizeIndexingPass : Pass<"delinearize-indexing"> {
 
 
 def LowerKernelPass : Pass<"lower-kernel"> {
-  let summary = "Lower kernel to custom call";
+  let summary = "Lower kernel calls to backend-specific JIT wrappers";
+  let description = [{
+    Lowers `enzymexla.kernel_call` operations to `enzymexla.jit_call` wrappers
+    for the selected `backend` (`cuda` or `cpu`). On the `cpu` backend, lowers
+    each kernel body into an `affine.parallel` loop over its 6-D grid and block
+    dimensions.
+  }];
   let dependentDialects = [
     "stablehlo::StablehloDialect",
     "gpu::GPUDialect", 
@@ -631,7 +637,9 @@ def LowerKernelPass : Pass<"lower-kernel"> {
     "affine::AffineDialect",
     "scf::SCFDialect",
     "arith::ArithDialect",
-    "tensor::TensorDialect"
+    "tensor::TensorDialect",
+    "enzymexla::EnzymeXLADialect",
+    "LLVM::LLVMDialect"
   ];
 
   let options = [
