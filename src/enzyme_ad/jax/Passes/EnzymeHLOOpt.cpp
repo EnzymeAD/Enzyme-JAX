@@ -7616,52 +7616,255 @@ struct BinopPadToConcat final
   }
 };
 
+// A reshape of an iota is an iota when a result dimension enumerates the same
+// positions. So is a reshape of a row-major linearization of iotas, such as
+// `4 * iota(0) + iota(1) : tensor<2x4xi64>` reshaped to `tensor<8xi64>`.
 struct ReshapeIota final
     : CheckedOpRewritePattern<stablehlo::ReshapeOp, ReshapeIota> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
 
-  LogicalResult matchAndRewriteImpl(stablehlo::ReshapeOp op,
-                                    PatternRewriter &rewriter) const {
-    auto iota = op.getOperand().getDefiningOp<stablehlo::IotaOp>();
-    if (!iota)
-      return failure();
+  // An integer tensor whose element at index `i` is
+  // `offset + sum_d coeffs[d] * i[d]`, in the wrapping mod-2^width arithmetic
+  // of its element type. Size-1 dimensions only take coordinate 0, so their
+  // coefficients are kept as 0 and skipped when checking linearity.
+  struct AffineIota {
+    APInt offset;
+    SmallVector<APInt> coeffs;
 
-    // A scalar (rank-0) IotaOp is invalid in stableHLO. Bail out and let
-    // other passes (e.g. constant folding) handle this case.
-    if (op.getType().getRank() == 0)
-      return failure();
+    AffineIota &operator*=(const APInt &factor) {
+      offset *= factor;
+      for (APInt &coeff : coeffs)
+        coeff *= factor;
+      return *this;
+    }
+    AffineIota &operator+=(const AffineIota &rhs) {
+      offset += rhs.offset;
+      for (auto [coeff, rhsCoeff] : llvm::zip_equal(coeffs, rhs.coeffs))
+        coeff += rhsCoeff;
+      return *this;
+    }
+  };
 
-    // iota is zero
-    if (iota.getType().getDimSize(iota.getIotaDimension()) == 1)
+  // Iteratively extracts an exact modular affine form over `root` through
+  // iota, splat constants, broadcast_in_dim, transpose, negate, add, subtract,
+  // multiply-by-constant, and shift_left-by-constant.
+  static FailureOr<AffineIota> matchAffineIota(Value root) {
+    auto rootTy = dyn_cast<RankedTensorType>(root.getType());
+    if (!rootTy || !rootTy.hasStaticShape())
       return failure();
+    // Exclude i1 (add/multiply are logical or/and). For integer widths >= 2,
+    // StableHLO add, subtract, negate, multiply, and in-range shift_left have
+    // identical mod-2^width wrapping semantics on both signed and unsigned
+    // types; signedness only affects shift-amount validation and checking
+    // whether the final iota range fits in the element type.
+    auto intTy = dyn_cast<IntegerType>(rootTy.getElementType());
+    if (!intTy || intTy.getWidth() < 2)
+      return failure();
+    unsigned width = intTy.getWidth();
+    auto makeAffine = [&](int64_t rank, APInt offset) {
+      return AffineIota{std::move(offset),
+                        SmallVector<APInt>(rank, APInt::getZero(width))};
+    };
 
-    size_t curiotaidx = 0;
-    size_t iotadim = 0;
-    for (auto en : llvm::enumerate(op.getType().getShape())) {
-      if (en.value() == 1)
+    constexpr unsigned kMaxNodes = 64;
+    DenseMap<Value, AffineIota> computed;
+    SmallVector<std::pair<Value, bool>> worklist;
+    worklist.emplace_back(root, /*expanded=*/false);
+
+    while (!worklist.empty()) {
+      auto [v, expanded] = worklist.pop_back_val();
+      if (computed.contains(v))
         continue;
-
-      if (curiotaidx == iota.getType().getShape().size())
+      auto ty = dyn_cast<RankedTensorType>(v.getType());
+      if (!ty || !ty.hasStaticShape() || ty.getElementType() != intTy)
         return failure();
 
-      auto ival = iota.getType().getShape()[curiotaidx];
-      while (ival == 1 && curiotaidx < iota.getType().getShape().size()) {
-        if (curiotaidx == iota.getIotaDimension()) {
-          return failure();
-        }
-        curiotaidx++;
-        ival = iota.getType().getShape()[curiotaidx];
-      }
-      if (en.value() == ival) {
-        if (curiotaidx == iota.getIotaDimension()) {
-          iotadim = en.index();
-        }
-        curiotaidx++;
+      SplatElementsAttr splat;
+      if (matchPattern(v, m_Constant(&splat))) {
+        computed.try_emplace(
+            v, makeAffine(ty.getRank(), splat.getSplatValue<APInt>()));
         continue;
       }
+      Operation *def = v.getDefiningOp();
+      if (!def)
+        return failure();
+
+      if (auto iota = dyn_cast<stablehlo::IotaOp>(def)) {
+        AffineIota res = makeAffine(ty.getRank(), APInt::getZero(width));
+        int64_t dim = iota.getIotaDimension();
+        // Size-1 dimensions only take coordinate 0, so leave their coefficient
+        // at 0 (they are skipped in broadcast and linearity checks).
+        if (ty.getDimSize(dim) != 1)
+          res.coeffs[dim] = APInt(width, 1);
+        computed.try_emplace(v, std::move(res));
+        continue;
+      }
+
+      SmallVector<Value, 2> deps;
+      APInt scaleFactor;
+      bool hasScale = false;
+      if (isa<stablehlo::BroadcastInDimOp, stablehlo::TransposeOp>(def)) {
+        deps.push_back(def->getOperand(0));
+      } else if (isa<stablehlo::NegOp>(def)) {
+        deps.push_back(def->getOperand(0));
+        scaleFactor = APInt::getAllOnes(width);
+        hasScale = true;
+      } else if (isa<stablehlo::AddOp, stablehlo::SubtractOp>(def)) {
+        deps.push_back(def->getOperand(0));
+        deps.push_back(def->getOperand(1));
+      } else if (isa<stablehlo::MulOp>(def)) {
+        SplatElementsAttr factor;
+        if (matchPattern(def->getOperand(1), m_Constant(&factor)))
+          deps.push_back(def->getOperand(0));
+        else if (matchPattern(def->getOperand(0), m_Constant(&factor)))
+          deps.push_back(def->getOperand(1));
+        else
+          return failure();
+        scaleFactor = factor.getSplatValue<APInt>();
+        hasScale = true;
+      } else if (auto shl = dyn_cast<stablehlo::ShiftLeftOp>(def)) {
+        SplatElementsAttr shift;
+        if (!matchPattern(shl.getRhs(), m_Constant(&shift)))
+          return failure();
+        APInt amount = shift.getSplatValue<APInt>();
+        if ((!intTy.isUnsigned() && amount.isNegative()) || amount.uge(width))
+          return failure();
+        deps.push_back(shl.getLhs());
+        scaleFactor = APInt::getOneBitSet(width, amount.getZExtValue());
+        hasScale = true;
+      } else {
+        return failure();
+      }
+
+      if (!expanded) {
+        if (computed.size() + worklist.size() >= kMaxNodes)
+          return failure();
+        worklist.emplace_back(v, /*expanded=*/true);
+        for (Value dep : deps)
+          if (!computed.contains(dep))
+            worklist.emplace_back(dep, /*expanded=*/false);
+        continue;
+      }
+
+      if (hasScale) {
+        AffineIota res = computed.find(deps[0])->second;
+        res *= scaleFactor;
+        computed.try_emplace(v, std::move(res));
+      } else if (auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(def)) {
+        const AffineIota &in = computed.find(deps[0])->second;
+        AffineIota res = makeAffine(ty.getRank(), in.offset);
+        // Broadcast only expands size-1 dimensions, whose coefficients are 0.
+        for (auto [inDim, outDim] :
+             llvm::enumerate(bcast.getBroadcastDimensions()))
+          res.coeffs[outDim] = in.coeffs[inDim];
+        computed.try_emplace(v, std::move(res));
+      } else if (auto tr = dyn_cast<stablehlo::TransposeOp>(def)) {
+        const AffineIota &in = computed.find(deps[0])->second;
+        AffineIota res = makeAffine(ty.getRank(), in.offset);
+        for (auto [outDim, inDim] : llvm::enumerate(tr.getPermutation()))
+          res.coeffs[outDim] = in.coeffs[inDim];
+        computed.try_emplace(v, std::move(res));
+      } else {
+        // Combine two affine forms dimension-wise:
+        // (offA + sum_d cA[d]*i[d]) +/- (offB + sum_d cB[d]*i[d]).
+        AffineIota res = computed.find(deps[0])->second;
+        AffineIota rhs = computed.find(deps[1])->second;
+        if (isa<stablehlo::SubtractOp>(def))
+          rhs *= APInt::getAllOnes(width);
+        res += rhs;
+        computed.try_emplace(v, std::move(res));
+      }
+    }
+    return std::move(computed.find(root)->second);
+  }
+
+  LogicalResult matchAndRewriteImpl(stablehlo::ReshapeOp op,
+                                    PatternRewriter &rewriter) const {
+    RankedTensorType outTy = op.getType();
+    // A scalar (rank-0) IotaOp is invalid in stableHLO. Bail out and let
+    // other passes (e.g. constant folding) handle this case.
+    if (outTy.getRank() == 0 || outTy.getNumElements() == 0)
+      return failure();
+
+    Value operand = op.getOperand();
+    ArrayRef<int64_t> inShape =
+        cast<RankedTensorType>(operand.getType()).getShape();
+    SmallVector<int64_t> inStrides = computeStrides(inShape);
+
+    // The operand is `offset + scale * p`, where `p` is the row-major position
+    // within its dimensions [first, last].
+    int64_t first = -1, last = -1;
+    std::optional<AffineIota> affine;
+    if (auto iota = operand.getDefiningOp<stablehlo::IotaOp>()) {
+      first = last = iota.getIotaDimension();
+    } else if (auto matched = matchAffineIota(operand); succeeded(matched)) {
+      affine = std::move(*matched);
+      for (auto [d, coeff] : llvm::enumerate(affine->coeffs)) {
+        if (coeff.isZero())
+          continue;
+        if (first < 0)
+          first = d;
+        last = d;
+      }
+      // A single dimension is only moved, which the patterns pushing a reshape
+      // through its operand handle while keeping shared values shared.
+      if (first == last)
+        return failure();
+    } else {
       return failure();
     }
-    rewriter.replaceOpWithNewOp<stablehlo::IotaOp>(op, op.getType(), iotadim);
+
+    // `p` counts to `extent`, as does an iota along a result dimension of that
+    // size with the same trailing stride. Exclude `extent == 1`: a size-1 iota
+    // is identically zero (left to `IotaSimplify`) and multiple adjacent unit
+    // output dimensions would share the same stride.
+    int64_t extent = inStrides[first] * inShape[first] / inStrides[last];
+    if (extent <= 1)
+      return failure();
+    ArrayRef<int64_t> outShape = outTy.getShape();
+    SmallVector<int64_t> outStrides = computeStrides(outShape);
+    int64_t outDim = 0, outRank = outTy.getRank();
+    while (outDim < outRank && (outShape[outDim] != extent ||
+                                outStrides[outDim] != inStrides[last]))
+      ++outDim;
+    if (outDim == outRank)
+      return failure();
+
+    if (affine) {
+      auto intTy = cast<IntegerType>(outTy.getElementType());
+      unsigned width = intTy.getWidth();
+      // The iota counts to `extent - 1`, which its type must hold. That also
+      // bounds the stride ratios compared below.
+      if (intTy.isUnsigned() ? !llvm::isUIntN(width, extent - 1)
+                             : !llvm::isIntN(width, extent - 1))
+        return failure();
+      // Size-1 dimensions only take coordinate 0 and are skipped.
+      for (int64_t d = first; d < last; ++d)
+        if (inShape[d] != 1 &&
+            affine->coeffs[d] !=
+                affine->coeffs[last] *
+                    APInt(width, inStrides[d] / inStrides[last]))
+          return failure();
+    }
+
+    Location loc = op.getLoc();
+    Value res = stablehlo::IotaOp::create(rewriter, loc, outTy, outDim);
+    if (affine) {
+      auto constant = [&](const APInt &value) -> Value {
+        return stablehlo::ConstantOp::create(
+            rewriter, loc, outTy, DenseElementsAttr::get(outTy, value));
+      };
+      if (const APInt &scale = affine->coeffs[last]; scale.isAllOnes())
+        res = stablehlo::NegOp::create(rewriter, loc, res);
+      else if (!scale.isOne())
+        res = stablehlo::MulOp::create(rewriter, loc, res, constant(scale));
+      if (!affine->offset.isZero())
+        res = stablehlo::AddOp::create(rewriter, loc, res,
+                                       constant(affine->offset));
+    }
+    if (auto shard = sdy::getShardingPerValue(op))
+      sdy::setShardings(res.getDefiningOp(), shard);
+    rewriter.replaceOp(op, res);
     return success();
   }
 };
