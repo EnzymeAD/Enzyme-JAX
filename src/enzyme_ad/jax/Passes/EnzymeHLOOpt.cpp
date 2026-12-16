@@ -64,6 +64,7 @@
 #include "llvm/Support/MathExtras.h"
 
 #include "llvm/ADT/MapVector.h"
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -92,9 +93,10 @@ using namespace mlir::enzyme;
 using namespace mlir::stablehlo;
 
 // Steps the tensor provenance walk (DUSDUSSubsuming) takes through a chain of
-// slices, updates and pads before treating the rest as an opaque source. Each
-// step is Presburger work on a relation that grows with the chain; the cutoff
-// only loses precision.
+// slices, updates and pads before treating the rest as an opaque source, and
+// the visit and PresburgerSet disjunct budget used by DeadDUSWriteElim. Each
+// step is Presburger work on a set or relation that can grow with the chain;
+// the cutoff only loses precision.
 constexpr size_t kProvenanceWalkBudget = 128;
 
 namespace mlir {
@@ -28423,6 +28425,243 @@ struct DUSDUSSubsuming
   }
 };
 
+namespace {
+
+/// Worklist entry tracking an SSA value whose written region must be proven
+/// dead across all transitive users within `kProvenanceWalkBudget` visits.
+struct DeadRegionCheckItem {
+  /// SSA value whose users are inspected next.
+  Value value;
+  /// Remaining live region of the candidate write within `value`.
+  presburger::PresburgerSet remaining;
+};
+
+} // namespace
+
+/// Returns the exact clamped update polyhedron `[start, start + updateShape)`
+/// of `dus` per StableHLO `DynamicUpdateSliceOp` clamping semantics, or
+/// `std::nullopt` for dynamic, zero-rank, zero-extent, or non-constant-offset
+/// updates.
+static std::optional<presburger::IntegerPolyhedron>
+getClampedDUSDomain(stablehlo::DynamicUpdateSliceOp dus) {
+  auto operandType = dyn_cast<RankedTensorType>(dus.getOperand().getType());
+  auto updateType = dyn_cast<RankedTensorType>(dus.getUpdate().getType());
+  if (!operandType || !updateType || !operandType.hasStaticShape() ||
+      !updateType.hasStaticShape())
+    return std::nullopt;
+
+  int64_t rank = operandType.getRank();
+  assert(updateType.getRank() == rank &&
+         "DynamicUpdateSliceOp update rank must match operand rank");
+  if (rank == 0)
+    return std::nullopt;
+
+  SmallVector<int64_t> starts;
+  SmallVector<int64_t> extents;
+  starts.reserve(rank);
+  extents.reserve(rank);
+
+  for (int64_t dim = 0; dim < rank; ++dim) {
+    int64_t operandDim = operandType.getDimSize(dim);
+    int64_t updateDim = updateType.getDimSize(dim);
+    assert(updateDim >= 0 && updateDim <= operandDim &&
+           "DynamicUpdateSliceOp update extent must lie in [0, operandDim]");
+    if (updateDim == 0)
+      return std::nullopt;
+
+    int64_t maxStart = operandDim - updateDim;
+    if (maxStart == 0) {
+      // Clamping to [0, 0] yields 0 even for a dynamic start index.
+      starts.push_back(0);
+      extents.push_back(updateDim);
+      continue;
+    }
+
+    DenseIntElementsAttr startAttr;
+    if (!matchPattern(dus.getStartIndices()[dim], m_Constant(&startAttr)))
+      return std::nullopt;
+    assert(startAttr.getNumElements() == 1 &&
+           "DynamicUpdateSliceOp start index must be a scalar tensor");
+
+    APInt rawValue = *startAttr.begin();
+    assert(rawValue.getBitWidth() <= 64 &&
+           "DynamicUpdateSliceOp start index bitwidth must be <= 64");
+    int64_t clampedStart;
+    if (startAttr.getElementType().isUnsignedInteger()) {
+      uint64_t unsignedStart = rawValue.getZExtValue();
+      clampedStart = unsignedStart >= static_cast<uint64_t>(maxStart)
+                         ? maxStart
+                         : static_cast<int64_t>(unsignedStart);
+    } else {
+      clampedStart = std::clamp<int64_t>(rawValue.getSExtValue(), 0, maxStart);
+    }
+    starts.push_back(clampedStart);
+    extents.push_back(updateDim);
+  }
+
+  presburger::PresburgerSpace space =
+      presburger::PresburgerSpace::getSetSpace(rank);
+  return getBoundedDomain(space, starts, extents);
+}
+
+/// Subtracts `cover` from `remaining` in place, returning true if `remaining`
+/// becomes empty. If subtraction would exceed `kProvenanceWalkBudget`
+/// disjuncts, leaves `remaining` unchanged as a sound over-approximation.
+static bool subtractCoveredRegion(presburger::PresburgerSet &remaining,
+                                  const presburger::IntegerPolyhedron &cover) {
+  presburger::PresburgerSet diff =
+      remaining.subtract(presburger::PresburgerSet(cover));
+  if (diff.isIntegerEmpty())
+    return true;
+  if (diff.getNumDisjuncts() <= kProvenanceWalkBudget)
+    remaining = std::move(diff);
+  return false;
+}
+
+/// Returns the half-open axis band `lower <= coord[dim] < upperExclusive` in
+/// `space`.
+static presburger::IntegerPolyhedron
+getAxisBandDomain(const presburger::PresburgerSpace &space, int64_t dim,
+                  int64_t lower, int64_t upperExclusive) {
+  assert(dim >= 0 && static_cast<unsigned>(dim) < space.getNumSetDimVars() &&
+         "axis band dimension out of range");
+  assert(lower < upperExclusive && "axis band must be non-empty");
+  presburger::IntegerPolyhedron band =
+      presburger::IntegerPolyhedron::getUniverse(space);
+  band.addBound(presburger::BoundType::LB, dim, lower);
+  band.addBound(presburger::BoundType::UB, dim, upperExclusive - 1);
+  return band;
+}
+
+/// Returns true if every element inside `initialDomain` of `rootValue` is
+/// provably dead across all transitive users of `rootValue` (either skipped by
+/// disjoint `SliceOp`s or completely overwritten by downstream
+/// `DynamicUpdateSliceOp` or `UpdateWithoutCornersOp` ops).
+static bool isRegionDeadIn(Value rootValue,
+                           const presburger::IntegerPolyhedron &initialDomain) {
+  presburger::PresburgerSpace space = initialDomain.getSpace();
+  int64_t rank = static_cast<int64_t>(space.getNumSetDimVars());
+  // Explicit inline capacity 1 because `PresburgerSet` exceeds LLVM's default
+  // `SmallVector` inline-element size cap (256 bytes).
+  SmallVector<DeadRegionCheckItem, 1> worklist;
+  worklist.push_back(
+      DeadRegionCheckItem{rootValue, presburger::PresburgerSet(initialDomain)});
+  size_t visits = 0;
+
+  while (!worklist.empty()) {
+    DeadRegionCheckItem item = worklist.pop_back_val();
+    if (++visits > kProvenanceWalkBudget)
+      return false;
+
+    for (OpOperand &use : item.value.getUses()) {
+      Operation *user = use.getOwner();
+
+      if (auto slice = dyn_cast<stablehlo::SliceOp>(user)) {
+        ArrayRef<int64_t> starts = slice.getStartIndices();
+        ArrayRef<int64_t> limits = slice.getLimitIndices();
+        assert(static_cast<int64_t>(starts.size()) == rank &&
+               static_cast<int64_t>(limits.size()) == rank &&
+               "SliceOp rank must match region rank");
+        SmallVector<int64_t> extents;
+        extents.reserve(rank);
+        bool emptySlice = false;
+        for (int64_t dim = 0; dim < rank; ++dim) {
+          int64_t length = limits[dim] - starts[dim];
+          assert(length >= 0 && "SliceOp limit must be >= start");
+          if (length == 0) {
+            emptySlice = true;
+            break;
+          }
+          extents.push_back(length);
+        }
+        if (emptySlice)
+          continue;
+        // Strided slices are conservatively over-approximated by their bounding
+        // `[start, limit)` box.
+        presburger::IntegerPolyhedron sliceDomain =
+            getBoundedDomain(space, starts, extents);
+        if (item.remaining.intersect(presburger::PresburgerSet(sliceDomain))
+                .isIntegerEmpty())
+          continue;
+        return false;
+      }
+
+      if (auto nextDUS = dyn_cast<stablehlo::DynamicUpdateSliceOp>(user)) {
+        if (&use != &nextDUS.getOperandMutable())
+          return false;
+        presburger::PresburgerSet nextRemaining = item.remaining;
+        if (std::optional<presburger::IntegerPolyhedron> writeDomain =
+                getClampedDUSDomain(nextDUS)) {
+          assert(static_cast<int64_t>(
+                     writeDomain->getSpace().getNumSetDimVars()) == rank &&
+                 "DynamicUpdateSliceOp rank must match region rank");
+          if (subtractCoveredRegion(nextRemaining, *writeDomain))
+            continue;
+        }
+        // Forward edges follow operand 0 (`$operand`) only, so in SSACFG
+        // regions the visited subgraph is a tree (and `kProvenanceWalkBudget`
+        // bounds termination in graph regions as well).
+        worklist.push_back(
+            DeadRegionCheckItem{nextDUS.getResult(), std::move(nextRemaining)});
+        continue;
+      }
+
+      if (auto updateWithoutCorners =
+              dyn_cast<enzymexla::UpdateWithoutCornersOp>(user)) {
+        if (&use != &updateWithoutCorners.getOperandMutable())
+          return false;
+        presburger::PresburgerSet nextRemaining = item.remaining;
+        presburger::IntegerPolyhedron bandX = getAxisBandDomain(
+            space, updateWithoutCorners.getDimensionX(),
+            updateWithoutCorners.getX1(), updateWithoutCorners.getX2());
+        if (subtractCoveredRegion(nextRemaining, bandX))
+          continue;
+        presburger::IntegerPolyhedron bandY = getAxisBandDomain(
+            space, updateWithoutCorners.getDimensionY(),
+            updateWithoutCorners.getY1(), updateWithoutCorners.getY2());
+        if (subtractCoveredRegion(nextRemaining, bandY))
+          continue;
+        worklist.push_back(DeadRegionCheckItem{updateWithoutCorners.getResult(),
+                                               std::move(nextRemaining)});
+        continue;
+      }
+
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/// Eliminates a `DynamicUpdateSliceOp` whose updated region is provably dead
+/// across all transitive users (each user either reads a disjoint `SliceOp` or
+/// overwrites the region via downstream `DynamicUpdateSliceOp` or
+/// `UpdateWithoutCornersOp` ops).
+struct DeadDUSWriteElim final
+    : CheckedOpRewritePattern<stablehlo::DynamicUpdateSliceOp,
+                              DeadDUSWriteElim> {
+  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(stablehlo::DynamicUpdateSliceOp dus,
+                                    PatternRewriter &rewriter) const {
+    // Skip unused writes so DCE erases them directly without empty-use
+    // vacuous matches.
+    if (dus.use_empty())
+      return failure();
+
+    if (!hasCompatibleSharding(dus.getResult(), dus.getOperand()))
+      return failure();
+
+    std::optional<presburger::IntegerPolyhedron> domain =
+        getClampedDUSDomain(dus);
+    if (!domain || !isRegionDeadIn(dus.getResult(), *domain))
+      return failure();
+
+    rewriter.replaceOp(dus, dus.getOperand());
+    return success();
+  }
+};
+
 struct SliceBroadcast2
     : public CheckedOpRewritePattern<stablehlo::SliceOp, SliceBroadcast2> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
@@ -48629,6 +48868,7 @@ struct EnzymeHLOOptPass
                    DUSConcat, DUSPad>(context);
       patterns.add<DUSDUSSubsuming>(context, PatternBenefit(1), &blockOrder);
       patterns.add<SliceDUSToConcat, ConcatConcatToDUS>(context);
+      patterns.add<DeadDUSWriteElim>(context);
       patterns.add<LICM<stablehlo::DynamicUpdateSliceOp>,
                    LICM<stablehlo::DynamicSliceOp>>(false, context);
     }
