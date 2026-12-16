@@ -352,52 +352,71 @@ composeIotaSlice(const IotaSlice &slice,
 
 // The affine form of `v` in the induction variable, found by walking the
 // use-def chain of `v` back to it rather than propagating through the whole
-// body.
+// body. The result is recorded for every value of the chain.
 std::optional<WhileLoopInfo::AffineIndexInfo>
 WhileLoopInfo::traceAffineIndexInfo(Value v) {
   Value inductionVar = getInductionVariable();
-  SmallVector<std::pair<Operation *, std::optional<IotaSlice>>> chain;
-  while (v != inductionVar) {
+  SmallVector<std::pair<Value, std::optional<IotaSlice>>> chain;
+  std::optional<AffineIndexInfo> info;
+  while (true) {
+    if (v == inductionVar) {
+      info = getInductionVariableInfo();
+      break;
+    }
+    if (auto it = tracedAffineIndexInfo.find(v);
+        it != tracedAffineIndexInfo.end()) {
+      info = it->second;
+      break;
+    }
+
     Operation *def = v.getDefiningOp();
     if (!def)
-      return std::nullopt;
+      break;
 
     if (auto sliceOp = dyn_cast<DynamicSliceOp>(def)) {
       auto slice = matchIotaSlice(sliceOp);
+      chain.emplace_back(v, slice);
       if (!slice)
-        return std::nullopt;
+        break;
       v = slice->index;
-      chain.emplace_back(def, slice);
       continue;
     }
 
+    chain.emplace_back(v, std::nullopt);
     Value in;
+    bool hasSingleInput = true;
     for (Value operand : def->getOperands()) {
       APInt constVal;
       if (isConstantValue(operand, constVal))
         continue;
-      if (in)
-        return std::nullopt;
+      if (in) {
+        hasSingleInput = false;
+        break;
+      }
       in = operand;
     }
-    if (!in)
-      return std::nullopt;
+    if (!in || !hasSingleInput)
+      break;
     v = in;
-    chain.emplace_back(def, std::nullopt);
   }
 
-  AffineIndexInfo info = getInductionVariableInfo();
-  for (auto &[def, slice] : llvm::reverse(chain)) {
-    if (slice) {
-      info = composeIotaSlice(*slice, info);
-      continue;
-    }
-    auto next = getUserAffineIndexInfo(def, info);
-    if (!next)
-      return std::nullopt;
-    info = *next;
+  for (auto &[value, slice] : llvm::reverse(chain)) {
+    if (info)
+      info = slice ? composeIotaSlice(*slice, *info)
+                   : getUserAffineIndexInfo(value.getDefiningOp(), *info);
+    tracedAffineIndexInfo[value] = info;
   }
   return info;
+}
+
+std::optional<WhileLoopInfo::AffineIndexInfo>
+WhileLoopInfo::getAffineIndexInfo(Value v) {
+  if (!affineIndexInfoPropagated)
+    return traceAffineIndexInfo(v);
+  auto it = affineIndexInfo.find(v);
+  if (it == affineIndexInfo.end())
+    return std::nullopt;
+  return it->second;
 }
 
 void WhileLoopInfo::propagateAffineIndexInfo() {
