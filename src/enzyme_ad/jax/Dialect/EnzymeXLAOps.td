@@ -661,8 +661,7 @@ def ExtendOp: EnzymeXLA_Op<
 
 def UpdateWithoutCornersOp: EnzymeXLA_Op<
       "update_without_corners",
-      [Pure, SameOperandsAndResultElementType,
-       DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
+      [Pure, AllTypesMatch<["operand", "update", "result"]>]> {
   let summary = "Update without corners operation";
 
   let arguments = (ins
@@ -677,6 +676,7 @@ def UpdateWithoutCornersOp: EnzymeXLA_Op<
   );
 
   let hasFolder = 1;
+  let hasVerifier = 1;
   let results = (outs HLO_Tensor:$result);
 }
 
