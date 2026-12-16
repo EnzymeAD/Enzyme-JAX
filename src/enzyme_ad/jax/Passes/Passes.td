@@ -239,6 +239,12 @@ def EnzymeHLOOptPass : Pass<"enzyme-hlo-opt"> {
         /*default=*/"false",
         /*description=*/"Enable auto batching passes">,
     Option<
+        /*C++ variable name=*/"enable_shifted_elementwise_cse",
+        /*CLI argument=*/"enable_shifted_elementwise_cse",
+        /*type=*/"bool",
+        /*default=*/"false",
+        /*description=*/"Compute elementwise operands that overlap after a shift once">,
+    Option<
         /*C++ variable name=*/"structured_tensors_detection",
         /*CLI argument=*/"structured_tensors_detection",
         /*type=*/"bool",

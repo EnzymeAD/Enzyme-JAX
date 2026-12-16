@@ -39,6 +39,7 @@
 #include "src/enzyme_ad/jax/Implementations/WhileLoopInfo.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeHLOPatterns.h"
 #include "src/enzyme_ad/jax/Passes/Passes.h"
+#include "src/enzyme_ad/jax/Passes/ShiftedElementwiseCSE.h"
 #include "src/enzyme_ad/jax/Utils.h"
 #include "stablehlo/dialect/Base.h"
 #include "stablehlo/dialect/ChloOps.h"
@@ -18843,6 +18844,30 @@ private:
       if (!used[t] && toType.getDimSize(t) != 1)
         return false;
     return true;
+  }
+};
+
+// A flux-form stencil takes the difference of one flux function at both faces
+// of each cell. CSE cannot merge the two fluxes because their inputs are
+// different slices. Compute the flux at every face once and slice both operands
+// out of it:
+//   f(x[1:n]) - f(x[0:n-1]) --> y = f(x[0:n]), y[1:n] - y[0:n-1]
+template <typename OpTy>
+struct ShiftedElementwiseCSE final
+    : CheckedOpRewritePattern<OpTy, ShiftedElementwiseCSE<OpTy>> {
+  // Merging a short computation replaces it with about as many slices.
+  static constexpr int64_t kMinOps = 8;
+
+  enzyme::BlockOpOrder *blockOrder;
+  ShiftedElementwiseCSE(MLIRContext *context, PatternBenefit benefit = 1,
+                        enzyme::BlockOpOrder *blockOrder = nullptr)
+      : CheckedOpRewritePattern<OpTy, ShiftedElementwiseCSE<OpTy>>(context,
+                                                                   benefit),
+        blockOrder(blockOrder) {}
+
+  LogicalResult matchAndRewriteImpl(OpTy op, PatternRewriter &rewriter) const {
+    return enzyme::mergeShiftedElementwise(op.getLhs(), op.getRhs(), kMinOps,
+                                           rewriter, blockOrder);
   }
 };
 
@@ -49009,6 +49034,11 @@ struct EnzymeHLOOptPass
                                 PatternBenefit(65000));
     patterns.add<ConcatenateOpCanon>(max_constant_expansion, context,
                                      PatternBenefit(65000));
+
+    if (enable_shifted_elementwise_cse)
+      patterns.add<ShiftedElementwiseCSE<stablehlo::SubtractOp>,
+                   ShiftedElementwiseCSE<stablehlo::AddOp>>(
+          context, PatternBenefit(1), &blockOrder);
 
     if (enable_auto_batching_passes) {
       mlir::enzyme::AutoBatchingPassPipelineOptions options{

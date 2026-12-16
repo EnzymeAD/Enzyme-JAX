@@ -1240,6 +1240,11 @@ def ApplyCSEDotGeneralTransposedPatterns : EnzymeHLOPatternOp<
     "cse_dot_general_transposed"> {
   let patterns = ["CSEDotGeneralTransposed"];
 }
+def ApplyShiftedElementwiseCSEPatterns : EnzymeHLOPatternOp<
+    "shifted_elementwise_cse"> {
+  let patterns = ["ShiftedElementwiseCSE<stablehlo::SubtractOp>",
+                  "ShiftedElementwiseCSE<stablehlo::AddOp>"];
+}
 def ApplyCSEComparePatterns : EnzymeHLOPatternOp<
     "cse_compare"> {
   let patterns = ["CSE<stablehlo::CompareOp>"];
