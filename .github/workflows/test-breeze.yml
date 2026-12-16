@@ -136,7 +136,7 @@ jobs:
         timeout-minutes: 60
         run: |
           julia --project --color=yes -e 'using Pkg; Pkg.instantiate()'
-          julia --project --color=yes -O0 build_local.jl --cc=clang --gcc_host_compiler_path= --push-cache
+          julia --project --color=yes -O0 build_local.jl --cc=clang --gcc_host_compiler_path= --push-cache --extraopt=--experimental_remote_cache_eviction_retries=5
         working-directory: ${{ env.REACTANT_DIR }}/deps
       - name: Checkout Breeze
         uses: actions/checkout@v7
