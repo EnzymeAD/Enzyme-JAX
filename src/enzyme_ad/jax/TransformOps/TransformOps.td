@@ -157,6 +157,10 @@ def ApplyDynamicUpdateSliceElimPatterns : EnzymeHLOPatternOp<
     "dynamic_update_slice_elim"> {
   let patterns = ["DynamicUpdateSliceElim"];
 }
+def ApplyDeadDUSWriteElimPatterns : EnzymeHLOPatternOp<
+    "dead_dus_write_elim"> {
+  let patterns = ["DeadDUSWriteElim"];
+}
 def ApplyReduceToReshapePatterns : EnzymeHLOPatternOp<
     "reduce_to_reshape"> {
   let patterns = ["ReduceToReshape"];
