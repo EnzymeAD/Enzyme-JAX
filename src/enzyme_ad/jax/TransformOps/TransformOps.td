@@ -913,15 +913,18 @@ def TransposeBroadcastInDimToBroadcastInDimPatterns : EnzymeHLOPatternOp<
   let patterns = ["TransposeBroadcastInDimToBroadcastInDim", "BroadcastInDimTransposeToBroadcastInDim"];
 }
 
-def AddPadPadToConcatPatterns : EnzymeHLOPatternOp<
+// Optional integer parameter: 0 (default) allows concatenating along any
+// dimension; non-zero skips concatenating along the innermost non-unit
+// dimension (every trailing dimension has extent 1).
+def AddPadPadToConcatPatterns : EnzymeHLOOptionalParameterPatternOp<
     "add_pad_pad_to_concat"> {
   let patterns = ["AddPadPadToConcat"];
 }
-def ApplyBinopPadToConcatAddPatterns : EnzymeHLOPatternOp<
+def ApplyBinopPadToConcatAddPatterns : EnzymeHLOOptionalParameterPatternOp<
     "binop_pad_to_concat_add"> {
   let patterns = ["BinopPadToConcat<stablehlo::AddOp>"];
 }
-def ApplyBinopPadToConcatMulPatterns : EnzymeHLOPatternOp<
+def ApplyBinopPadToConcatMulPatterns : EnzymeHLOOptionalParameterPatternOp<
     "binop_pad_to_concat_mul"> {
   let patterns = ["BinopPadToConcat<stablehlo::MulOp>"];
 }
