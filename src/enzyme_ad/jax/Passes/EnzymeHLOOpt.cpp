@@ -7061,339 +7061,72 @@ struct WhileDeadResults final
 
   LogicalResult matchAndRewriteImpl(stablehlo::WhileOp op,
                                     PatternRewriter &rewriter) const {
-    std::map<int64_t, int> forwardIsPure;
-    std::map<int64_t, std::set<int64_t>> backwardsUsesOfArguments;
-    SmallVector<size_t> emptyResults;
-    size_t NumResults = op.getNumResults();
-    for (OpResult result : op.getResults()) {
-      if (result.use_empty())
-        emptyResults.push_back(result.getResultNumber());
-    }
-    if (emptyResults.size() == 0)
+    Block &cond = op.getCond().front();
+    Block &body = op.getBody().front();
+    Operation *bodyTerm = body.getTerminator();
+
+    // Positions of the carried values that are read after the loop, or that the
+    // condition, an op with side effects or another live position depends on.
+    llvm::BitVector live(op.getNumResults());
+    SmallVector<Value> worklist;
+    auto markLive = [&](unsigned position) {
+      if (live.test(position))
+        return;
+      live.set(position);
+      worklist.push_back(bodyTerm->getOperand(position));
+    };
+
+    for (OpResult result : op.getResults())
+      if (!result.use_empty())
+        markLive(result.getResultNumber());
+    if (live.all())
       return failure();
 
-    // A walk of every nested op; only worth it once the loop is known to have
-    // a result nobody reads. The greedy driver revisits a loop after every
-    // rewrite inside it, so most attempts end at the check above.
-    bool isTotalPure = isPure(op);
-
-    DenseMap<Value, llvm::SmallPtrSet<size_t, 3> *> users(
-        emptyResults.size() + op.getCond().front().getOperations().size());
-    llvm::SmallVector<std::unique_ptr<llvm::SmallPtrSet<size_t, 3>>, 3>
-        condCache;
-    condCache.reserve(emptyResults.size());
-    for (auto ores : emptyResults) {
-      auto ba = op.getCond().front().getArgument(ores);
-      auto up = std::make_unique<llvm::SmallPtrSet<size_t, 3>>();
-      up->insert(ores);
-      users[ba] = up.get();
-      condCache.emplace_back(std::move(up));
-    }
-
-    llvm::SmallPtrSet<size_t, 3> nonPure;
-
-    SmallVector<
-        std::pair<Operation *, std::unique_ptr<llvm::SmallPtrSet<size_t, 3>>>>
-        opUsers;
-    for (auto &sop : op.getCond().front().without_terminator()) {
-      auto setP = std::make_unique<llvm::SmallPtrSet<size_t, 3>>();
-      auto &set = *setP;
-      for (auto operand : sop.getOperands()) {
-        auto found = users.find(operand);
-        if (found != users.end()) {
-          set.insert(found->second->begin(), found->second->end());
-        }
-      }
-      if (!(sop.getNumRegions() == 0 ||
-            sop.hasTrait<OpTrait::IsIsolatedFromAbove>())) {
-        SmallVector<Operation *> todo;
-        for (auto &reg : sop.getRegions()) {
-          for (auto &blk : reg) {
-            for (auto &mop : blk) {
-              todo.push_back(&mop);
-            }
-          }
-        }
-        while (todo.size()) {
-          auto cur = todo.pop_back_val();
-          for (auto operand : cur->getOperands()) {
-            auto found = users.find(operand);
-            if (found != users.end()) {
-              set.insert(found->second->begin(), found->second->end());
-            }
-          }
-          if (!(cur->getNumRegions() == 0 ||
-                cur->hasTrait<OpTrait::IsIsolatedFromAbove>())) {
-            for (auto &reg : cur->getRegions()) {
-              for (auto &blk : reg) {
-                for (auto &mop : blk) {
-                  todo.push_back(&mop);
-                }
-              }
-            }
-          }
-        }
-      }
-      if (set.size() == 0)
-        continue;
-
-      if (!isTotalPure && !mlir::isPure(&sop)) {
-        for (auto arg : set)
-          nonPure.insert(arg);
-      }
-      for (auto res : sop.getResults())
-        if (!res.use_empty())
-          users.try_emplace(res, &set);
-      opUsers.emplace_back(&sop, std::move(setP));
-    }
-    llvm::SmallPtrSet<size_t, 3> terminatorUsers;
-    for (auto v : op.getCond().front().getTerminator()->getOperands()) {
-      auto found = users.find(v);
-      if (found != users.end()) {
-        terminatorUsers.insert(found->second->begin(), found->second->end());
-      }
-    }
-
-    SmallVector<size_t> emptyNonPure;
-    for (auto ores : emptyResults) {
-      if (nonPure.count(ores)) {
-        continue;
-      }
-      if (terminatorUsers.count(ores)) {
-        continue;
-      }
-      emptyNonPure.push_back(ores);
-    }
-    if (emptyNonPure.size() == 0) {
-      return failure();
-    }
-
-    DenseMap<Value, llvm::SmallPtrSet<size_t, 3> *> usersBody(
-        emptyNonPure.size() + op.getBody().front().getOperations().size());
-    SmallVector<
-        std::pair<Operation *, std::unique_ptr<llvm::SmallPtrSet<size_t, 3>>>>
-        opUsersBody;
-    terminatorUsers.clear();
-    nonPure.clear();
-
-    llvm::SmallVector<std::unique_ptr<llvm::SmallPtrSet<size_t, 3>>, 3>
-        bodyCache;
-    bodyCache.reserve(emptyNonPure.size());
-    for (auto ores : emptyNonPure) {
-      auto ba = op.getBody().front().getArgument(ores);
-      auto up = std::make_unique<llvm::SmallPtrSet<size_t, 3>>();
-      up->insert(ores);
-      usersBody[ba] = up.get();
-      bodyCache.emplace_back(std::move(up));
-    }
-
-    llvm::SmallSet<size_t, 3> nonPure2;
-
-    for (auto &sop : op.getBody().front().without_terminator()) {
-      auto setP = std::make_unique<llvm::SmallPtrSet<size_t, 3>>();
-      auto &set = *setP;
-      for (auto operand : sop.getOperands()) {
-        auto found = usersBody.find(operand);
-        if (found != usersBody.end()) {
-          set.insert(found->second->begin(), found->second->end());
-        }
-      }
-      if (!(sop.getNumRegions() == 0 ||
-            sop.hasTrait<OpTrait::IsIsolatedFromAbove>())) {
-        SmallVector<Operation *> todo;
-        for (auto &reg : sop.getRegions()) {
-          for (auto &blk : reg) {
-            for (auto &mop : blk) {
-              todo.push_back(&mop);
-            }
-          }
-        }
-        while (todo.size()) {
-          auto cur = todo.pop_back_val();
-          for (auto operand : cur->getOperands()) {
-            auto found = usersBody.find(operand);
-            if (found != usersBody.end()) {
-              set.insert(found->second->begin(), found->second->end());
-            }
-          }
-          if (!(cur->getNumRegions() == 0 ||
-                cur->hasTrait<OpTrait::IsIsolatedFromAbove>())) {
-            for (auto &reg : cur->getRegions()) {
-              for (auto &blk : reg) {
-                for (auto &mop : blk) {
-                  todo.push_back(&mop);
-                }
-              }
-            }
-          }
-        }
-      }
-      if (set.size() == 0)
-        continue;
-
-      if (!isTotalPure && !mlir::isPure(&sop)) {
-        for (auto arg : set)
-          nonPure2.insert(arg);
-      }
-      for (auto res : sop.getResults())
-        if (!res.use_empty())
-          usersBody.try_emplace(res, &set);
-      opUsersBody.emplace_back(&sop, std::move(setP));
-    }
-
-    llvm::SmallPtrSet<size_t, 3> emptyNonPure2;
-    if (isTotalPure)
-      emptyNonPure2.insert(emptyNonPure.begin(), emptyNonPure.end());
-    else {
-      for (auto ores : emptyNonPure) {
-        if (nonPure2.count(ores)) {
+    DenseSet<Operation *> visited;
+    auto visit = [&](Operation *def) {
+      if (!visited.insert(def).second)
+        return;
+      def->walk([&](Operation *nested) {
+        worklist.append(nested->operand_begin(), nested->operand_end());
+      });
+    };
+    // Returns true if every position is live.
+    auto propagate = [&]() {
+      while (!worklist.empty()) {
+        Value v = worklist.pop_back_val();
+        Block *block = v.getParentBlock();
+        if (block != &cond && block != &body)
+          continue;
+        if (Operation *def = v.getDefiningOp()) {
+          visit(def);
           continue;
         }
-        emptyNonPure2.insert(ores);
+        markLive(cast<BlockArgument>(v).getArgNumber());
+        if (live.all())
+          return true;
       }
-      if (emptyNonPure2.size() == 0) {
+      return false;
+    };
+
+    llvm::append_range(worklist, cond.getTerminator()->getOperands());
+    if (propagate())
+      return failure();
+
+    if (!isPure(op)) {
+      for (Block *block : {&cond, &body})
+        for (Operation &nested : block->without_terminator())
+          if (!isPure(&nested))
+            visit(&nested);
+      if (propagate())
         return failure();
-      }
     }
 
-    llvm::BitVector removedResults(NumResults, true);
-    llvm::BitVector seen(NumResults, false);
-    SmallVector<size_t> todo;
-    todo.reserve(NumResults);
-    for (size_t residx = 0; residx < NumResults; residx++) {
-      if (!emptyNonPure2.count(residx)) {
-        todo.push_back(residx);
-        seen.set(residx);
-      }
-    }
+    llvm::BitVector removedResults = live;
+    removedResults.flip();
 
-    // A live position keeps alive every dead-candidate position its yielded
-    // value depends on. Walking the defining ops backwards visits each body op
-    // once, instead of rescanning a per-value set of positions for every live
-    // position.
-    Block &bodyBlock = op.getBody().front();
-    DenseSet<Operation *> visitedOps;
-    SmallVector<Value> valueTodo;
-    while (todo.size()) {
-      auto cur = todo.pop_back_val();
-      if (!removedResults[cur])
-        continue;
-      removedResults.reset(cur);
-      valueTodo.push_back(bodyBlock.getTerminator()->getOperand(cur));
-      while (!valueTodo.empty()) {
-        Value v = valueTodo.pop_back_val();
-        if (auto ba = dyn_cast<BlockArgument>(v)) {
-          if (ba.getOwner() != &bodyBlock)
-            continue;
-          size_t arg = ba.getArgNumber();
-          if (emptyNonPure2.contains(arg) && !seen.test(arg)) {
-            todo.push_back(arg);
-            seen.set(arg);
-          }
-          continue;
-        }
-        Operation *def = v.getDefiningOp();
-        if (def->getBlock() != &bodyBlock || !visitedOps.insert(def).second)
-          continue;
-        def->walk([&](Operation *nested) {
-          valueTodo.append(nested->operand_begin(), nested->operand_end());
-        });
-      }
-    }
-    /*
-    llvm::BitVector todo(NumResults, false);
-    int start = NumResults;
-    for (size_t residx = 0; residx < NumResults; residx++) {
-      if (!emptyNonPure2.count(residx)) {
-        todo.set(residx);
-        if (residx < start) start = residx;
-      }
-    }
-
-    while (true) {
-      auto cur = todo.find_first_in(start, NumResults);
-      if (cur == -1) break;
-      start = cur+1;
-      todo.reset(cur);
-      if (!removedResults.test(cur))
-        continue;
-      removedResults.reset(cur);
-      auto v = op.getBody().front().getTerminator()->getOperands()[cur];
-      auto found = usersBody.find(v);
-      if (found != usersBody.end()) {
-        if (isTotalPure) {
-          for (auto arg : found->second) {
-            if (!removedResults.test(arg))
-              continue;
-            todo.set(arg);
-            if (arg < start) start = arg;
-          }
-        } else {
-          for (auto arg : found->second) {
-            if (emptyNonPure2.contains(arg)) {
-              if (!removedResults.test(arg))
-                continue;
-              todo.set(arg);
-              if (arg < start) start = arg;
-            }
-          }
-        }
-      }
-    }
-    */
-    /*
-    SmallVector<size_t> todo;
-    for (size_t residx = 0; residx < NumResults; residx++) {
-      if (!emptyNonPure2.count(residx))
-        todo.push_back(residx);
-    }
-
-    while (todo.size()) {
-      auto cur = todo.pop_back_val();
-      if (!removedResults[cur])
-        continue;
-      removedResults.reset(cur);
-      auto v = op.getBody().front().getTerminator()->getOperands()[cur];
-      auto found = usersBody.find(v);
-      if (found != usersBody.end()) {
-        if (isTotalPure)
-          todo.append(found->second.begin(), found->second.end());
-        else
-          for (auto arg : found->second) {
-            if (emptyNonPure2.contains(arg))
-              todo.push_back(arg);
-        }
-      }
-    }
-    */
-
-    if (!removedResults.any())
-      return failure();
-
-    op.getBody().front().getTerminator()->eraseOperands(removedResults);
-
-    for (auto &cop : llvm::reverse(opUsers)) {
-      bool hasDead = false;
-      for (auto i : *cop.second) {
-        if (removedResults.test(i)) {
-          hasDead = true;
-          break;
-        }
-      }
-      if (hasDead)
-        rewriter.eraseOp(cop.first);
-    }
-    for (auto &cop : llvm::reverse(opUsersBody)) {
-      bool hasDead = false;
-      for (auto i : *cop.second) {
-        if (removedResults.test(i)) {
-          hasDead = true;
-          break;
-        }
-      }
-      if (hasDead)
-        rewriter.eraseOp(cop.first);
-    }
+    bodyTerm->eraseOperands(removedResults);
+    eraseUsersOfArguments(cond, removedResults, rewriter);
+    eraseUsersOfArguments(body, removedResults, rewriter);
 
     SmallVector<Value> operands;
     SmallVector<Type> resultTypes;
@@ -7432,6 +7165,35 @@ struct WhileDeadResults final
 
     rewriter.replaceOp(op, resultReplacements);
     return success();
+  }
+
+private:
+  // Erases the ops of `block`, other than its terminator, that depend on one of
+  // the `arguments`.
+  static void eraseUsersOfArguments(Block &block,
+                                    const llvm::BitVector &arguments,
+                                    PatternRewriter &rewriter) {
+    DenseSet<Value> dependent;
+    for (unsigned i : arguments.set_bits())
+      dependent.insert(block.getArgument(i));
+
+    SmallVector<Operation *> toErase;
+    for (Operation &op : block.without_terminator()) {
+      bool isDependent = op.walk([&](Operation *nested) {
+                             return llvm::any_of(nested->getOperands(),
+                                                 [&](Value v) {
+                                                   return dependent.contains(v);
+                                                 })
+                                        ? WalkResult::interrupt()
+                                        : WalkResult::advance();
+                           }).wasInterrupted();
+      if (!isDependent)
+        continue;
+      dependent.insert(op.result_begin(), op.result_end());
+      toErase.push_back(&op);
+    }
+    for (Operation *op : llvm::reverse(toErase))
+      rewriter.eraseOp(op);
   }
 };
 
