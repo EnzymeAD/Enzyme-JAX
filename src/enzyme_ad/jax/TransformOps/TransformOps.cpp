@@ -9,8 +9,11 @@
 #include "src/enzyme_ad/jax/TransformOps/TransformOps.h"
 
 #include "mlir/Dialect/Transform/IR/TransformDialect.h"
-#include "mlir/IR/OpImplementation.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Transforms/CSE.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "src/enzyme_ad/jax/BlockOpOrder.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeHLOPatterns.h"
 #include "src/enzyme_ad/jax/TransformOps/OpInterfaces.cpp.inc"
 
@@ -50,8 +53,13 @@ void ApplyNotCompare::populatePatterns(RewritePatternSet &patterns) {
 }
 void ApplyCommonCompareExpressionRewrite::populatePatterns(
     RewritePatternSet &patterns) {
+  populatePatternsWithBlockOrder(patterns, nullptr);
+}
+void ApplyCommonCompareExpressionRewrite::populatePatternsWithBlockOrder(
+    RewritePatternSet &patterns, enzyme::BlockOpOrder *blockOrder) {
   addCommonCompareExpressionRewrite(patterns, getParameter(), *getContext(),
-                                    PatternBenefit(getBenefit().value_or(1)));
+                                    PatternBenefit(getBenefit().value_or(1)),
+                                    blockOrder);
 }
 void ApplySquareAbsSimplify::populatePatterns(RewritePatternSet &patterns) {
   addSquareAbsSimplify(patterns, getParameter(), *getContext(),
@@ -285,6 +293,149 @@ void EnzymeHLOUnroll::populatePatterns(RewritePatternSet &patterns) {
                      PatternBenefit(getBenefit().value_or(0)));
 }
 
+namespace {
+class BlockOpOrderForwardingListener : public RewriterBase::ForwardingListener {
+public:
+  BlockOpOrderForwardingListener(OpBuilder::Listener *base,
+                                 enzyme::BlockOpOrder &blockOrder)
+      : ForwardingListener(base), blockOrder(blockOrder) {}
+
+  void notifyOperationInserted(Operation *op,
+                               OpBuilder::InsertPoint previous) override {
+    blockOrder.notifyOperationInserted(op, previous);
+    ForwardingListener::notifyOperationInserted(op, previous);
+  }
+  void notifyBlockInserted(Block *block, Region *previous,
+                           Region::iterator previousIt) override {
+    blockOrder.notifyBlockInserted(block, previous, previousIt);
+    ForwardingListener::notifyBlockInserted(block, previous, previousIt);
+  }
+  void notifyBlockErased(Block *block) override {
+    blockOrder.notifyBlockErased(block);
+    ForwardingListener::notifyBlockErased(block);
+  }
+  void notifyOperationErased(Operation *op) override {
+    blockOrder.notifyOperationErased(op);
+    ForwardingListener::notifyOperationErased(op);
+  }
+
+private:
+  enzyme::BlockOpOrder &blockOrder;
+};
+} // namespace
+
+DiagnosedSilenceableFailure ApplyEnzymeHLOPatternsOp::applyToOne(
+    TransformRewriter &rewriter, Operation *target,
+    ApplyToEachResultList &results, TransformState &state) {
+  if (target->isAncestor(getOperation())) {
+    DiagnosedDefiniteFailure diag =
+        emitDefiniteFailure()
+        << "cannot apply transform to itself (or one of its ancestors)";
+    diag.attachNote(target->getLoc()) << "target payload op";
+    return diag;
+  }
+
+  enzyme::BlockOpOrder blockOrder;
+  MLIRContext *ctx = target->getContext();
+  RewritePatternSet patterns(ctx);
+  if (!getRegion().empty()) {
+    for (Operation &op : getRegion().front()) {
+      if (auto blockOrderDesc =
+              dyn_cast<BlockOrderPatternDescriptorOpInterface>(&op)) {
+        blockOrderDesc.populatePatternsWithBlockOrder(patterns, &blockOrder);
+      } else {
+        cast<PatternDescriptorOpInterface>(&op).populatePatternsWithState(
+            patterns, state);
+      }
+    }
+  }
+
+  BlockOpOrderForwardingListener listener(rewriter.getListener(), blockOrder);
+  GreedyRewriteConfig config;
+  config.setListener(&listener);
+  FrozenRewritePatternSet frozenPatterns(std::move(patterns));
+
+  config.setMaxIterations(getMaxIterations() == -1
+                              ? GreedyRewriteConfig::kNoLimit
+                              : getMaxIterations());
+  config.setMaxNumRewrites(getMaxNumRewrites() == -1
+                               ? GreedyRewriteConfig::kNoLimit
+                               : getMaxNumRewrites());
+
+  if (target->hasTrait<OpTrait::IsIsolatedFromAbove>()) {
+    config.enableCSEBetweenIterations(getApplyCse());
+    if (failed(applyPatternsGreedily(target, frozenPatterns, config))) {
+      return emitSilenceableFailure(target)
+             << "greedy pattern application failed";
+    }
+    return DiagnosedSilenceableFailure::success();
+  }
+
+  static constexpr int64_t kNumMaxIterations = 50;
+  int64_t iteration = 0;
+  bool cseChanged = false;
+  do {
+    SmallVector<Operation *> ops;
+    target->walk([&](Operation *nestedOp) {
+      if (target != nestedOp)
+        ops.push_back(nestedOp);
+    });
+
+    if (failed(applyOpPatternsGreedily(ops, frozenPatterns, config))) {
+      return emitSilenceableFailure(target)
+             << "greedy pattern application failed";
+    }
+
+    if (getApplyCse()) {
+      DominanceInfo domInfo;
+      mlir::eliminateCommonSubExpressions(rewriter, domInfo, target,
+                                          &cseChanged);
+      // CSE uses the outer rewriter rather than `listener`, so drop cached
+      // block labels before the next iteration.
+      if (cseChanged)
+        blockOrder.clear();
+    }
+  } while (cseChanged && ++iteration < kNumMaxIterations);
+
+  if (iteration == kNumMaxIterations)
+    return emitDefiniteFailure() << "fixpoint iteration did not converge";
+
+  return DiagnosedSilenceableFailure::success();
+}
+
+LogicalResult ApplyEnzymeHLOPatternsOp::verify() {
+  if (!getRegion().empty()) {
+    for (Operation &op : getRegion().front()) {
+      if (!isa<PatternDescriptorOpInterface>(&op)) {
+        InFlightDiagnostic diag = emitOpError()
+                                  << "expected children ops to implement "
+                                     "PatternDescriptorOpInterface";
+        diag.attachNote(op.getLoc()) << "op without interface";
+        return diag;
+      }
+    }
+  }
+  return success();
+}
+
+void ApplyEnzymeHLOPatternsOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  onlyReadsHandle(getTargetMutable(), effects);
+  modifiesPayload(effects);
+}
+
+void ApplyEnzymeHLOPatternsOp::build(
+    OpBuilder &builder, OperationState &result, Value target,
+    function_ref<void(OpBuilder &, Location)> bodyBuilder) {
+  result.addOperands(target);
+
+  OpBuilder::InsertionGuard g(builder);
+  Region *region = result.addRegion();
+  builder.createBlock(region);
+  if (bodyBuilder)
+    bodyBuilder(builder, result.location);
+}
+
 } // namespace transform
 } // namespace mlir
 
@@ -310,7 +461,14 @@ void mlir::enzyme::registerEnzymeJaxTransformExtension(
 }
 
 template <typename... OpType> static SmallVector<StringRef> extractNames() {
-  return {OpType::getOperationName()...};
+  SmallVector<StringRef> names;
+  (([&] {
+     if constexpr (OpType::template hasTrait<
+                       SearchablePatternDescriptorOpInterface::Trait>())
+       names.push_back(OpType::getOperationName());
+   }()),
+   ...);
+  return names;
 }
 
 SmallVector<StringRef> mlir::enzyme::getTransformOperationNames() {
