@@ -2753,6 +2753,11 @@ def SimplifyRotate : EnzymeHLOPatternOp<
   let patterns = ["SimplifyBoundary<enzymexla::RotateOp>"];
 }
 
+def ApplySimplifyUpdateWithoutCornersPatterns : EnzymeHLOPatternOp<
+  "simplify_updatewithoutcorners"> {
+  let patterns = ["SimplifyUpdateWithoutCorners"];
+}
+
 def ExtendPad : EnzymeHLOPatternOp<
   "extend_pad"> {
   let patterns = ["ExtendPad"];

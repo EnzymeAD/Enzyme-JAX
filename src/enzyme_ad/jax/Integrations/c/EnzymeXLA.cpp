@@ -503,6 +503,7 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("simplify_extend<16>");
   list.push_back("simplify_wrap<16>");
   list.push_back("simplify_rotate<16>");
+  list.push_back("simplify_updatewithoutcorners");
   list.push_back("extend_splat<16>");
   list.push_back("noop_slice<16>");
   list.push_back("noop_reverse<16>");

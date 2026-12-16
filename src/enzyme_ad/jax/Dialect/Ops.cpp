@@ -3740,6 +3740,13 @@ OpFoldResult ExtendOp::fold(FoldAdaptor adaptor) {
   return nullptr;
 }
 
+OpFoldResult UpdateWithoutCornersOp::fold(FoldAdaptor adaptor) {
+  if (getOperand() == getUpdate() &&
+      hasCompatibleSharding(getResult(), getOperand()))
+    return getOperand();
+  return nullptr;
+}
+
 LogicalResult enzymexla::MultiRotateOp::verify() {
   auto operandType = cast<RankedTensorType>(getOperand().getType());
   int64_t rank = operandType.getRank();

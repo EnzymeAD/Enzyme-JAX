@@ -1965,6 +1965,36 @@ struct SimplifyBoundary final
   }
 };
 
+/// Simplifies nested single-use `UpdateWithoutCornersOp` chains where the outer
+/// update completely covers the inner update's non-corner region. Identity
+/// `UpdateWithoutCornersOp(x, x)` folding is handled by
+/// `UpdateWithoutCornersOp::fold`.
+struct SimplifyUpdateWithoutCorners final
+    : CheckedOpRewritePattern<enzymexla::UpdateWithoutCornersOp,
+                              SimplifyUpdateWithoutCorners> {
+  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(enzymexla::UpdateWithoutCornersOp op,
+                                    PatternRewriter &rewriter) const {
+    // Require single use so bypassing `prev` immediately leaves it dead rather
+    // than keeping two concurrent full-tensor writers alive on `prev`'s base.
+    auto prev =
+        op.getOperand().getDefiningOp<enzymexla::UpdateWithoutCornersOp>();
+    if (!prev || !prev->hasOneUse() ||
+        prev.getDimensionX() != op.getDimensionX() ||
+        prev.getDimensionY() != op.getDimensionY() ||
+        op.getX1() > prev.getX1() || op.getX2() < prev.getX2() ||
+        op.getY1() > prev.getY1() || op.getY2() < prev.getY2() ||
+        !hasCompatibleSharding(prev.getResult(), prev.getOperand()))
+      return failure();
+
+    rewriter.modifyOpInPlace(
+        op, [&]() { op.getOperandMutable().set(prev.getOperand()); });
+    rewriter.eraseOp(prev);
+    return success();
+  }
+};
+
 struct SliceInternal final
     : CheckedOpRewritePattern<stablehlo::SliceOp, SliceInternal> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
@@ -48472,7 +48502,8 @@ struct EnzymeHLOOptPass
              SliceReshapeSlice, ExponentialMinusOneFuse,
              ExponentialMinusOneAddFuse, SelectSelectCommonBranch,
              SelectKnownPredicateOperand>(context, PatternBenefit(65000));
-    patterns.add<SelectCompareToMinMax>(context, PatternBenefit(65000));
+    patterns.add<SelectCompareToMinMax, SimplifyUpdateWithoutCorners>(
+        context, PatternBenefit(65000));
 
     patterns.add<IotaSimplify, BroadcastInDimSimplify, ConcatConstProp,
                  DynamicUpdateSliceConstProp, PadSimplify, ScatterConstFold,
