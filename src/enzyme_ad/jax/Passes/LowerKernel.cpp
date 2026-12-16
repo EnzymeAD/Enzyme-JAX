@@ -30,12 +30,15 @@
 
 #include "stablehlo/dialect/StablehloOps.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/ADT/TypeSwitch.h"
+#include "llvm/Support/PointerLikeTypeTraits.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <array>
@@ -324,6 +327,74 @@ CompileGPUKernel(RewriterBase &rewriter, SymbolTableCollection &symbolTable,
   return success();
 }
 
+namespace {
+
+/// Cache key identifying a lowered CPU kernel wrapper function.
+/// Two `kernel_call` operations can share a wrapper iff they invoke the same
+/// callee with identical launch dimensions and call-site input types.
+struct CPUKernelKey {
+  /// Target kernel function operation being lowered.
+  Operation *callee;
+  /// Constant launch dimensions ordered as {gridX, gridY, gridZ, blockX,
+  /// blockY, blockZ}.
+  std::array<size_t, 6> launchDims;
+  /// Call-site input operand types encoded as a zero-result `FunctionType`.
+  FunctionType inputTypes;
+};
+
+/// `DenseMapInfo` traits for `CPUKernelKey`.
+/// Constructs pointer sentinels via `PointerLikeTypeTraits` alignment bits so
+/// the key works with both sentinel-free `DenseMap` and revisions that query
+/// `getEmptyKey`/`getTombstoneKey`.
+struct CPUKernelKeyInfo {
+  /// Returns an aligned non-dereferenceable sentinel pointer for empty slots.
+  static Operation *getEmptySentinel() {
+    uintptr_t sentinelBits = static_cast<uintptr_t>(-1);
+    sentinelBits <<=
+        llvm::PointerLikeTypeTraits<Operation *>::NumLowBitsAvailable;
+    return reinterpret_cast<Operation *>(sentinelBits);
+  }
+
+  /// Returns an aligned non-dereferenceable sentinel pointer for tombstones.
+  static Operation *getTombstoneSentinel() {
+    uintptr_t sentinelBits = static_cast<uintptr_t>(-2);
+    sentinelBits <<=
+        llvm::PointerLikeTypeTraits<Operation *>::NumLowBitsAvailable;
+    return reinterpret_cast<Operation *>(sentinelBits);
+  }
+
+  /// Returns the `DenseMap` empty sentinel key.
+  static CPUKernelKey getEmptyKey() {
+    return {getEmptySentinel(), {}, FunctionType()};
+  }
+
+  /// Returns the `DenseMap` tombstone sentinel key.
+  static CPUKernelKey getTombstoneKey() {
+    return {getTombstoneSentinel(), {}, FunctionType()};
+  }
+
+  /// Computes a hash code combining callee pointer, launch dims, and inputs.
+  static unsigned getHashValue(const CPUKernelKey &key) {
+    return static_cast<unsigned>(llvm::hash_combine(
+        key.callee, key.launchDims[0], key.launchDims[1], key.launchDims[2],
+        key.launchDims[3], key.launchDims[4], key.launchDims[5],
+        static_cast<Type>(key.inputTypes)));
+  }
+
+  /// Returns true if `lhs` and `rhs` identify the same wrapper specialization.
+  static bool isEqual(const CPUKernelKey &lhs, const CPUKernelKey &rhs) {
+    return lhs.callee == rhs.callee && lhs.launchDims == rhs.launchDims &&
+           lhs.inputTypes == rhs.inputTypes;
+  }
+};
+
+/// Maps each unique `(callee, launchDims, inputTypes)` specialization to its
+/// emitted host wrapper function.
+using CPUKernelCache =
+    llvm::DenseMap<CPUKernelKey, func::FuncOp, CPUKernelKeyInfo>;
+
+} // namespace
+
 /// Returns the 0-based axis index (`0=x`, `1=y`, `2=z`) for `dimension`.
 static unsigned getDimensionOffset(gpu::Dimension dimension) {
   switch (dimension) {
@@ -433,11 +504,13 @@ createCPUKernelWrapper(RewriterBase &rewriter, SymbolTable &parentSymTable,
   return wrapperFunc;
 }
 
-/// Lowers `kernelCall` to a `jit_call` invoking a new CPU wrapper function in
-/// `parentSymTable`. Returns `failure()` after emitting a diagnostic if
-/// lowering is unsupported.
+/// Lowers `kernelCall` to a `jit_call` invoking a cached CPU wrapper for
+/// `(kernelOp, launchDims, call-site input types)` in `parentSymTable`,
+/// creating the wrapper on cache miss. Returns `failure()` after emitting a
+/// diagnostic if lowering is unsupported.
 static LogicalResult compileCPUKernel(RewriterBase &rewriter,
                                       SymbolTable &parentSymTable,
+                                      CPUKernelCache &cpuKernelCache,
                                       size_t &nextParId, Location loc,
                                       FunctionOpInterface kernelOp,
                                       const std::array<size_t, 6> &launchDims,
@@ -458,9 +531,29 @@ static LogicalResult compileCPUKernel(RewriterBase &rewriter,
     return kernelOp.emitOpError("expected FunctionType or LLVMFunctionType");
   }
 
-  func::FuncOp wrapperFunc = createCPUKernelWrapper(
-      rewriter, parentSymTable, nextParId, loc, kernelOp, wrapperType,
-      launchDims, SymbolTable::Visibility::Private);
+  // Include call-site input types because `llvm-to-memref-access` unifies
+  // memref parameter types across all callers of a wrapper.
+  FunctionType inputTypes = rewriter.getFunctionType(
+      kernelCall.getInputs().getTypes(), /*results=*/{});
+  CPUKernelKey key{kernelOp.getOperation(), launchDims, inputTypes};
+
+  bool isNestedRef = !kernelCall.getFn().getNestedReferences().empty();
+  func::FuncOp wrapperFunc = cpuKernelCache.lookup(key);
+  if (!wrapperFunc) {
+    SymbolTable::Visibility visibility = isNestedRef
+                                             ? SymbolTable::Visibility::Nested
+                                             : SymbolTable::Visibility::Private;
+    wrapperFunc =
+        createCPUKernelWrapper(rewriter, parentSymTable, nextParId, loc,
+                               kernelOp, wrapperType, launchDims, visibility);
+    cpuKernelCache.try_emplace(key, wrapperFunc);
+  } else if (isNestedRef && wrapperFunc.isPrivate()) {
+    // Widen visibility when a wrapper created for a local call is also
+    // referenced through a nested symbol path from an outer scope.
+    rewriter.modifyOpInPlace(wrapperFunc, [&]() {
+      wrapperFunc.setVisibility(SymbolTable::Visibility::Nested);
+    });
+  }
   replaceKernelCallWithJITCall(rewriter, kernelCall,
                                wrapperFunc.getSymNameAttr());
   return success();
@@ -506,6 +599,7 @@ struct LowerKernelPass
     SymbolTableCollection symbolTable;
     symbolTable.getSymbolTable(root);
     IRRewriter rewriter(root->getContext());
+    CPUKernelCache cpuKernelCache;
     size_t nextCallId = 1;
     size_t nextParId = 0;
 
@@ -589,9 +683,9 @@ struct LowerKernelPass
           return signalPassFailure();
         lowered.insert(kernelOp);
       } else if (backend == "cpu") {
-        if (failed(compileCPUKernel(rewriter, **parentSymTable, nextParId,
-                                    kernelCall.getLoc(), kernelOp, launchDims,
-                                    clusterDims, kernelCall)))
+        if (failed(compileCPUKernel(rewriter, **parentSymTable, cpuKernelCache,
+                                    nextParId, kernelCall.getLoc(), kernelOp,
+                                    launchDims, clusterDims, kernelCall)))
           return signalPassFailure();
         lowered.insert(kernelOp);
       } else {
