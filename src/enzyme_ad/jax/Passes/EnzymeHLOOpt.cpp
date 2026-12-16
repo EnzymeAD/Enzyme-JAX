@@ -394,6 +394,25 @@ static bool isBeforeInBlock(enzyme::BlockOpOrder *blockOrder, Operation *a,
   return blockOrder ? blockOrder->isBeforeInBlock(a, b) : a->isBeforeInBlock(b);
 }
 
+static bool dominates(enzyme::BlockOpOrder *blockOrder, Operation *a,
+                      Operation *b, std::optional<DominanceInfo> &domInfo) {
+  if (blockOrder)
+    return blockOrder->dominates(a, b, domInfo);
+  if (!domInfo)
+    domInfo.emplace();
+  return domInfo->dominates(a, b);
+}
+
+static bool properlyDominates(enzyme::BlockOpOrder *blockOrder, Operation *a,
+                              Operation *b,
+                              std::optional<DominanceInfo> &domInfo) {
+  if (blockOrder)
+    return blockOrder->properlyDominates(a, b, domInfo);
+  if (!domInfo)
+    domInfo.emplace();
+  return domInfo->properlyDominates(a, b);
+}
+
 template <typename OpTy, typename Child>
 struct NoNanCheckedOpRewritePattern
     : public CheckedOpRewritePattern<OpTy, Child> {
@@ -28355,11 +28374,7 @@ struct DUSDUSSubsuming
       bool isSliceMovable = true;
       // Find if there is any user of the slice that would need to be moved.
       for (Operation *sliceUser : slice.getResult().getUsers()) {
-        bool sliceUserDominates =
-            blockOrder ? blockOrder->dominates(sliceUser, dus, domInfo)
-                       : (domInfo ? *domInfo : domInfo.emplace())
-                             .dominates(sliceUser, dus);
-        if (!sliceUserDominates)
+        if (!dominates(blockOrder, sliceUser, dus, domInfo))
           continue;
 
         isSliceMovable = false;
@@ -29212,7 +29227,12 @@ struct WhileInductionReduction
 // that box of every other operand.
 struct WhileSliceElementwiseCarry final
     : CheckedOpRewritePattern<stablehlo::WhileOp, WhileSliceElementwiseCarry> {
-  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+  enzyme::BlockOpOrder *blockOrder;
+  WhileSliceElementwiseCarry(MLIRContext *context, PatternBenefit benefit = 1,
+                             enzyme::BlockOpOrder *blockOrder = nullptr)
+      : CheckedOpRewritePattern<stablehlo::WhileOp, WhileSliceElementwiseCarry>(
+            context, benefit),
+        blockOrder(blockOrder) {}
 
   static bool isElementwiseLike(Operation *op) {
     return op->getNumRegions() == 0 && op->getNumResults() == 1 &&
@@ -29282,7 +29302,7 @@ struct WhileSliceElementwiseCarry final
       if (!local || (next != arg && !chain.contains(next.getDefiningOp())))
         continue;
 
-      rewrite(whileOp, idx, lo, hi, chain, rewriter);
+      rewrite(whileOp, idx, lo, hi, chain, rewriter, blockOrder);
       return success();
     }
     return failure();
@@ -29290,8 +29310,8 @@ struct WhileSliceElementwiseCarry final
 
   static void rewrite(stablehlo::WhileOp whileOp, unsigned idx,
                       ArrayRef<int64_t> lo, ArrayRef<int64_t> hi,
-                      SetVector<Operation *> &chain,
-                      PatternRewriter &rewriter) {
+                      SetVector<Operation *> &chain, PatternRewriter &rewriter,
+                      enzyme::BlockOpOrder *blockOrder) {
     auto loc = whileOp.getLoc();
     auto ty = cast<RankedTensorType>(whileOp.getResult(idx).getType());
     SmallVector<int64_t> boxShape, strides(lo.size(), 1);
@@ -29316,8 +29336,8 @@ struct WhileSliceElementwiseCarry final
 
     // Every other operand of the chain enters it through the box.
     SmallVector<Operation *> ordered(chain.begin(), chain.end());
-    llvm::sort(ordered, [](Operation *a, Operation *b) {
-      return a->isBeforeInBlock(b);
+    llvm::sort(ordered, [&](Operation *a, Operation *b) {
+      return isBeforeInBlock(blockOrder, a, b);
     });
     for (Operation *op : ordered) {
       rewriter.setInsertionPoint(op);
@@ -46246,19 +46266,25 @@ struct ReduceUnusedMultiRotate final
 struct UseMultiRotateNeutralResult
     : public CheckedOpRewritePattern<enzymexla::MultiRotateOp,
                                      UseMultiRotateNeutralResult> {
-  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+  enzyme::BlockOpOrder *blockOrder;
+  UseMultiRotateNeutralResult(MLIRContext *context, PatternBenefit benefit = 1,
+                              enzyme::BlockOpOrder *blockOrder = nullptr)
+      : CheckedOpRewritePattern<enzymexla::MultiRotateOp,
+                                UseMultiRotateNeutralResult>(context, benefit),
+        blockOrder(blockOrder) {}
 
   LogicalResult matchAndRewriteImpl(enzymexla::MultiRotateOp op,
                                     PatternRewriter &rewriter) const {
     Value neutral = op.getResult(op.getLeftAmount());
-    DominanceInfo domInfo;
+    std::optional<DominanceInfo> domInfo;
     bool anyReplaced = false;
     rewriter.replaceUsesWithIf(op.getOperand(), neutral, [&](OpOperand &use) {
       Operation *user = use.getOwner();
       // Redirecting another halo exchange through `neutral` serializes
       // independent collectives that can otherwise overlap.
-      if (enzyme::isHaloExchangeOp(user) ||
-          !domInfo.properlyDominates(op, user))
+      if (enzyme::isHaloExchangeOp(user))
+        return false;
+      if (!properlyDominates(blockOrder, op, user, domInfo))
         return false;
 
       anyReplaced = true;
@@ -48295,9 +48321,10 @@ void mlir::transform::addNotCompare(RewritePatternSet &patterns,
 
 void mlir::transform::addCommonCompareExpressionRewrite(
     RewritePatternSet &patterns, bool allowOnFloatingPointMath,
-    MLIRContext &context, PatternBenefit benefit) {
-  patterns.insert<CommonCompareExpressionRewrite>(allowOnFloatingPointMath,
-                                                  &context, benefit);
+    MLIRContext &context, PatternBenefit benefit,
+    enzyme::BlockOpOrder *blockOrder) {
+  patterns.insert<CommonCompareExpressionRewrite>(
+      allowOnFloatingPointMath, &context, benefit, blockOrder);
 }
 
 void mlir::transform::addSquareAbsSimplify(RewritePatternSet &patterns,

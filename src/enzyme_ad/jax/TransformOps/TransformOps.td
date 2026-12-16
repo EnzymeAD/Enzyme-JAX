@@ -1,5 +1,7 @@
 include "mlir/Dialect/Transform/Interfaces/TransformInterfaces.td"
 include "mlir/Dialect/Transform/IR/TransformDialect.td"
+include "mlir/IR/RegionKindInterface.td"
+include "mlir/Interfaces/SideEffectInterfaces.td"
 
 def SearchablePatternDescriptorOpInterface :
     OpInterface<"SearchablePatternDescriptorOpInterface",
@@ -17,12 +19,67 @@ def SearchablePatternDescriptorOpInterface :
   ];
 }
 
+def BlockOrderPatternDescriptorOpInterface :
+    OpInterface<"BlockOrderPatternDescriptorOpInterface",
+                [PatternDescriptorOpInterface]> {
+  let cppNamespace = "::mlir::transform";
+  let methods = [
+    InterfaceMethod<
+      [{Populates patterns with an optional incremental block op order.}],
+      "void",
+      "populatePatternsWithBlockOrder",
+      (ins "::mlir::RewritePatternSet &":$patterns,
+           "::mlir::enzyme::BlockOpOrder *":$blockOrder)>,
+  ];
+}
+
+def ApplyEnzymeHLOPatternsOp : TransformDialectOp<"enzyme_hlo.apply_patterns",
+    [TransformOpInterface, TransformEachOpTrait,
+     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
+     ReportTrackingListenerFailuresOpTrait]
+        # GraphRegionNoTerminator.traits> {
+  let summary = "Greedily applies patterns with incremental block op ordering";
+  let description = [{
+    Applies the patterns listed in its region to the body of the target op,
+    mirroring `transform.apply_patterns` while maintaining an incremental
+    `mlir::enzyme::BlockOpOrder` alongside the transform tracking listener.
+  }];
+
+  let arguments = (ins
+    TransformHandleTypeInterface:$target,
+    UnitAttr:$apply_cse,
+    DefaultValuedAttr<I64Attr, "-1">:$max_iterations,
+    DefaultValuedAttr<I64Attr, "-1">:$max_num_rewrites);
+  let results = (outs);
+  let regions = (region MaxSizedRegion<1>:$patterns);
+
+  let assemblyFormat = "`to` $target $patterns oilist(`apply_cse` $apply_cse | `max_iterations` `=` $max_iterations | `max_num_rewrites` `=` $max_num_rewrites) attr-dict `:` type($target)";
+  let hasVerifier = 1;
+
+  let skipDefaultBuilders = 1;
+  let builders = [
+    OpBuilder<(ins
+        "Value":$target,
+        CArg<"function_ref<void(OpBuilder &, Location)>", "nullptr">:
+            $bodyBuilder)>,
+  ];
+
+  let extraClassDeclaration = [{
+    ::mlir::DiagnosedSilenceableFailure applyToOne(
+      ::mlir::transform::TransformRewriter &rewriter,
+      ::mlir::Operation *target,
+      ::mlir::transform::ApplyToEachResultList &results,
+      ::mlir::transform::TransformState &state);
+  }];
+}
+
 class EnzymeHLOPatternOp<string mnemonic, list<Trait> traits = []>
     : Op<Transform_Dialect,
          "apply_patterns.enzyme_hlo." # mnemonic,
           // For some reason, inherited methods are not getting declared...
          !listconcat(
             [DeclareOpInterfaceMethods<SearchablePatternDescriptorOpInterface>,
+             DeclareOpInterfaceMethods<BlockOrderPatternDescriptorOpInterface>,
              DeclareOpInterfaceMethods<PatternDescriptorOpInterface>],
             traits)> {
   let arguments = (ins OptionalAttr<I64Attr>:$benefit);
@@ -2020,7 +2077,8 @@ def NotSelectSimplifyPatterns : EnzymeHLOPatternOp<
 }
 
 def ApplyCommonCompareExpressionRewrite : EnzymeHLOParameterizedPatternOp<
-    "common_compare_expression_rewrite"> {
+    "common_compare_expression_rewrite",
+    [DeclareOpInterfaceMethods<BlockOrderPatternDescriptorOpInterface>]> {
   let arguments = (ins OptionalAttr<I64Attr>:$benefit, BoolAttr:$parameter);
   let assemblyFormat = "prop-dict attr-dict";
   // TODO: this should be made better searchable.
