@@ -33183,6 +33183,9 @@ struct TransposeSelect
 
     rewriter.replaceOpWithNewOp<stablehlo::SelectOp>(
         transposeOp, newPred, onTrueTransposed, onFalseTransposed);
+    // A dead select would still count as a user of its operands and block the
+    // patterns that require them to have a single one.
+    rewriter.eraseOp(selectOp);
     return success();
   }
 };
@@ -33222,6 +33225,9 @@ struct ReshapeSelect
 
     rewriter.replaceOpWithNewOp<stablehlo::SelectOp>(
         reshapeOp, newPred, onTrueReshaped, onFalseReshaped);
+    // A dead select would still count as a user of its operands and block the
+    // patterns that require them to have a single one.
+    rewriter.eraseOp(selectOp);
     return success();
   }
 };
