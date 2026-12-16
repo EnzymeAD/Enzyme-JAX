@@ -65,6 +65,11 @@
 namespace mlir {
 namespace enzyme {
 
+/// Returns true if replacing uses of `fromValue` with `toValue` preserves any
+/// explicit `sdy.sharding` or `mhlo.sharding` annotation attached to
+/// `fromValue`.
+bool hasCompatibleSharding(Value fromValue, Value toValue);
+
 /// Get the entry block of the nearest enclosing allocation scope or isolated
 /// operation. Return nullptr if there is no such operation.
 Block *getAllocaBlock(Operation *op);
