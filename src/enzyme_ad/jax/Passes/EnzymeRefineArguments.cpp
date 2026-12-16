@@ -132,6 +132,38 @@ LogicalResult refinementError(Operation *op, int64_t idx, Type argType,
                            << mlir::debugString(refinedType);
 }
 
+/// Computes the static tensor type obtained by bitcasting `srcType` to
+/// `dstElType` along the trailing dimension. Requires whole-byte integer/float
+/// element types, a static `srcType`, and divisible trailing-dimension bit
+/// counts. Returns failure if the conversion is not representable.
+static FailureOr<RankedTensorType>
+computeBitcastTargetType(RankedTensorType srcType, Type dstElType) {
+  Type srcElType = srcType.getElementType();
+  if (!srcElType.isIntOrFloat() || !dstElType.isIntOrFloat())
+    return failure();
+  if (!srcType.hasStaticShape())
+    return failure();
+
+  int64_t srcBits = srcElType.getIntOrFloatBitWidth();
+  int64_t dstBits = dstElType.getIntOrFloatBitWidth();
+  if (srcBits <= 0 || dstBits <= 0 || srcBits % 8 != 0 || dstBits % 8 != 0)
+    return failure();
+
+  if (srcBits == dstBits)
+    return RankedTensorType::get(srcType.getShape(), dstElType);
+
+  if (srcType.getShape().empty())
+    return failure();
+  if (srcBits % dstBits != 0 && dstBits % srcBits != 0)
+    return failure();
+  if ((srcType.getShape().back() * srcBits) % dstBits != 0)
+    return failure();
+
+  SmallVector<int64_t> dstShape = llvm::to_vector(srcType.getShape());
+  dstShape.back() = (dstShape.back() * srcBits) / dstBits;
+  return RankedTensorType::get(dstShape, dstElType);
+}
+
 LogicalResult validateRefinedTypes(Operation *op, TypeRange argTypes,
                                    TypeRange refinedTypes) {
   if (argTypes.size() != refinedTypes.size()) {
@@ -153,18 +185,23 @@ LogicalResult validateRefinedTypes(Operation *op, TypeRange argTypes,
       return refinementError(op, i, type, refinedType, "must be a tensor");
     }
 
+    if (isa<UnrankedTensorType>(refinedType)) {
+      return refinementError(op, i, type, refinedType, "must be ranked");
+    }
+
     if (tensorType.getElementType() != refinedTensorType.getElementType()) {
-      if (tensorType.getElementType().isInteger(8) ||
-          refinedTensorType.getElementType().isInteger(8)) {
-        // Allowed for bitcast handling
-      } else {
+      if (!tensorType.getElementType().isInteger(8) &&
+          !refinedTensorType.getElementType().isInteger(8)) {
         return refinementError(op, i, type, refinedType,
                                "element types must match or one must be i8");
       }
-    }
-
-    if (isa<UnrankedTensorType>(refinedType)) {
-      return refinementError(op, i, type, refinedType, "must be ranked");
+      auto rankedRefined = cast<RankedTensorType>(refinedTensorType);
+      if (failed(computeBitcastTargetType(rankedRefined,
+                                          tensorType.getElementType()))) {
+        return refinementError(
+            op, i, type, refinedType,
+            "must have static shape and divisible whole-byte element widths");
+      }
     }
 
     if (!tensorType.hasRank())
@@ -191,6 +228,48 @@ LogicalResult validateRefinedTypes(Operation *op, TypeRange argTypes,
   return success();
 }
 
+/// Bitcasts `input` to `dstType` by reshaping along the trailing dimension when
+/// element bitwidths differ by an integer multiple. Requires whole-byte
+/// integer/float element types and a static `dstType` (and static `input` when
+/// `srcBits > dstBits`). Returns nullptr if unsupported.
+static Value bitcastTensorElementType(OpBuilder &builder, Location loc,
+                                      Value input, RankedTensorType dstType) {
+  auto srcType = cast<RankedTensorType>(input.getType());
+  Type srcElType = srcType.getElementType();
+  Type dstElType = dstType.getElementType();
+  if (!srcElType.isIntOrFloat() || !dstElType.isIntOrFloat() ||
+      !dstType.hasStaticShape())
+    return nullptr;
+
+  int64_t srcBits = srcElType.getIntOrFloatBitWidth();
+  int64_t dstBits = dstElType.getIntOrFloatBitWidth();
+  if (srcBits <= 0 || dstBits <= 0 || srcBits % 8 != 0 || dstBits % 8 != 0)
+    return nullptr;
+
+  if (srcBits < dstBits && dstBits % srcBits == 0) {
+    SmallVector<int64_t> reshapeShape = llvm::to_vector(dstType.getShape());
+    reshapeShape.push_back(dstBits / srcBits);
+    auto reshapeType = RankedTensorType::get(reshapeShape, srcElType);
+    Value reshaped =
+        stablehlo::ReshapeOp::create(builder, loc, reshapeType, input);
+    return stablehlo::BitcastConvertOp::create(builder, loc, dstType, reshaped);
+  }
+  if (srcBits > dstBits && srcBits % dstBits == 0) {
+    if (!srcType.hasStaticShape())
+      return nullptr;
+    SmallVector<int64_t> bitcastShape = llvm::to_vector(srcType.getShape());
+    bitcastShape.push_back(srcBits / dstBits);
+    auto bitcastType = RankedTensorType::get(bitcastShape, dstElType);
+    Value bitcast =
+        stablehlo::BitcastConvertOp::create(builder, loc, bitcastType, input);
+    return stablehlo::ReshapeOp::create(builder, loc, dstType, bitcast);
+  }
+  if (srcBits == dstBits)
+    return stablehlo::BitcastConvertOp::create(builder, loc, dstType, input);
+
+  return nullptr;
+}
+
 LogicalResult
 EnzymeRefineArgumentsPass::refineArguments(func::FuncOp func,
                                            TypeRange refinedTypes) {
@@ -203,6 +282,9 @@ EnzymeRefineArgumentsPass::refineArguments(func::FuncOp func,
 
   SmallVector<stablehlo::CustomCallOp> wrappers(func.getNumArguments(),
                                                 nullptr);
+  // Target type on entry for arguments that undergo element-type bitcasting.
+  SmallVector<RankedTensorType> argBitcastTarget(func.getNumArguments(),
+                                                 nullptr);
 
   for (int64_t i = 0; i < body.getNumArguments(); ++i) {
     BlockArgument arg = body.getArgument(i);
@@ -242,36 +324,26 @@ EnzymeRefineArgumentsPass::refineArguments(func::FuncOp func,
         refinedTensorType.getElementType()) {
       builder.setInsertionPoint(wrapper); // Insert before wrapper
 
-      Type srcElType = refinedTensorType.getElementType();
-      Type dstElType = originalTensorType.getElementType();
+      auto finalDstType = computeBitcastTargetType(
+          refinedTensorType, originalTensorType.getElementType());
+      assert(succeeded(finalDstType) &&
+             "validateRefinedTypes must guarantee bitcast feasibility");
+      argBitcastTarget[i] = *finalDstType;
 
-      Value input = wrapper.getOperand(0);
+      Value convertedVal = bitcastTensorElementType(
+          builder, wrapper.getLoc(), wrapper.getOperand(0), *finalDstType);
+      assert(convertedVal && "validated element-type bitcast must succeed");
 
-      if (srcElType.isInteger(8) && !dstElType.isInteger(8)) {
-        int64_t dstSize = dstElType.getIntOrFloatBitWidth() / 8;
-        SmallVector<int64_t> reshapeShape =
-            llvm::to_vector(refinedTensorType.getShape());
-        assert(!reshapeShape.empty() && reshapeShape.back() % dstSize == 0);
-        reshapeShape.back() /= dstSize;
-        reshapeShape.push_back(dstSize);
-
-        auto reshapeType = RankedTensorType::get(reshapeShape, srcElType);
-        Value reshapedInput = stablehlo::ReshapeOp::create(
-            builder, wrapper.getLoc(), reshapeType, input);
-
-        SmallVector<int64_t> bitcastShape =
-            llvm::to_vector(refinedTensorType.getShape());
-        bitcastShape.back() /= dstSize;
-        auto bitcastType = RankedTensorType::get(bitcastShape, dstElType);
-
-        Value convertedVal = stablehlo::BitcastConvertOp::create(
-            builder, wrapper.getLoc(), bitcastType, reshapedInput);
-
-        // Update wrapper to use convertedVal
+      if (*finalDstType == originalTensorType) {
+        wrapper.getResult(0).replaceAllUsesWith(convertedVal);
+        Value oldShapeConst = wrapper.getOperand(1);
+        wrapper.erase();
+        if (oldShapeConst.use_empty())
+          if (Operation *def = oldShapeConst.getDefiningOp())
+            def->erase();
+      } else {
         wrapper.setOperand(0, convertedVal);
-
-        // Update shape operand of wrapper
-        auto newShapeAttr = builder.getI64TensorAttr(bitcastType.getShape());
+        auto newShapeAttr = builder.getI64TensorAttr(finalDstType->getShape());
         auto newShapeConst = stablehlo::ConstantOp::create(
             builder, wrapper.getLoc(), newShapeAttr);
         wrapper.setOperand(1, newShapeConst);
@@ -279,63 +351,42 @@ EnzymeRefineArgumentsPass::refineArguments(func::FuncOp func,
     }
   }
 
-  // Inverse conversion for return operands
+  // Inverse conversion for return operands whose corresponding argument was
+  // element-type bitcast on entry.
   func.walk([&](func::ReturnOp returnOp) {
     OpBuilder::InsertionGuard guard(builder);
     builder.setInsertionPoint(returnOp);
 
     SmallVector<Value> newReturnOperands;
     for (auto [idx, operand] : llvm::enumerate(returnOp.getOperands())) {
-      if (idx < refinedTypes.size()) {
-        Type refinedType = refinedTypes[idx];
-        Type originalType = operand.getType();
+      if (idx < argBitcastTarget.size() && argBitcastTarget[idx]) {
+        auto originalTensorType = dyn_cast<RankedTensorType>(operand.getType());
+        auto refinedTensorType = cast<RankedTensorType>(refinedTypes[idx]);
+        RankedTensorType expectedType = argBitcastTarget[idx];
 
-        auto originalTensorType = cast<RankedTensorType>(originalType);
-        auto refinedTensorType = cast<RankedTensorType>(refinedType);
-
-        if (originalTensorType.getElementType() !=
-            refinedTensorType.getElementType()) {
-          Type srcElType = originalTensorType.getElementType();
-          Type dstElType = refinedTensorType.getElementType();
-
-          Value val = operand;
-
-          if (!srcElType.isInteger(8) && dstElType.isInteger(8)) {
-            int64_t srcSize = srcElType.getIntOrFloatBitWidth() / 8;
-
-            // Assume we can reshape from dynamic to static if we know the
-            // static shape!
-            SmallVector<int64_t> staticShape =
-                llvm::to_vector(refinedTensorType.getShape());
-            assert(!staticShape.empty() && staticShape.back() % srcSize == 0);
-            staticShape.back() /= srcSize;
-
-            auto staticType = RankedTensorType::get(staticShape, srcElType);
-            val = stablehlo::ReshapeOp::create(builder, returnOp.getLoc(),
-                                               staticType, val);
-
-            SmallVector<int64_t> bitcastShape =
-                llvm::to_vector(refinedTensorType.getShape());
-            bitcastShape.back() /= srcSize;
-            bitcastShape.push_back(srcSize);
-
-            auto bitcastType = RankedTensorType::get(bitcastShape, dstElType);
-            val = stablehlo::BitcastConvertOp::create(
-                builder, returnOp.getLoc(), bitcastType, val);
-
-            val = stablehlo::ReshapeOp::create(builder, returnOp.getLoc(),
-                                               refinedType, val);
-
-            newReturnOperands.push_back(val);
-          } else {
-            newReturnOperands.push_back(operand);
+        if (originalTensorType &&
+            originalTensorType.getElementType() ==
+                expectedType.getElementType() &&
+            (!originalTensorType.hasStaticShape() ||
+             originalTensorType.getNumElements() ==
+                 expectedType.getNumElements())) {
+          int64_t srcBits =
+              originalTensorType.getElementType().getIntOrFloatBitWidth();
+          int64_t dstBits =
+              refinedTensorType.getElementType().getIntOrFloatBitWidth();
+          Value srcVal = operand;
+          if (srcBits >= dstBits && originalTensorType != expectedType) {
+            srcVal = stablehlo::ReshapeOp::create(builder, returnOp.getLoc(),
+                                                  expectedType, operand);
           }
-        } else {
-          newReturnOperands.push_back(operand);
+          Value convertedVal = bitcastTensorElementType(
+              builder, returnOp.getLoc(), srcVal, refinedTensorType);
+          assert(convertedVal && "validated inverse bitcast must succeed");
+          newReturnOperands.push_back(convertedVal);
+          continue;
         }
-      } else {
-        newReturnOperands.push_back(operand);
       }
+      newReturnOperands.push_back(operand);
     }
     returnOp.getOperation()->setOperands(newReturnOperands);
     // The result types follow the operands: static where the conversion
