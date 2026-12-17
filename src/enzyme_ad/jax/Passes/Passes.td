@@ -626,9 +626,12 @@ def LowerKernelPass : Pass<"lower-kernel"> {
   let summary = "Lower kernel calls to backend-specific JIT wrappers";
   let description = [{
     Lowers `enzymexla.kernel_call` operations to `enzymexla.jit_call` wrappers
-    for the selected `backend` (`cuda` or `cpu`). On the `cpu` backend, lowers
-    each kernel body into an `affine.parallel` loop over its 6-D grid and block
-    dimensions.
+    for the selected `backend` (`cuda` or `cpu`), deduplicating emitted wrappers
+    within each pass invocation. On the `cuda` backend, deduplicates launch
+    wrappers keyed on `(callee, launch dims, shmem, cluster dims)`. On the `cpu`
+    backend, lowers each kernel body into an `affine.parallel` loop over its 6-D
+    grid and block dimensions and deduplicates wrappers keyed on `(callee,
+    launch dims, call-site input types)`.
   }];
   let dependentDialects = [
     "stablehlo::StablehloDialect",
