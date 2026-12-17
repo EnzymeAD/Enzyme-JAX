@@ -56,7 +56,7 @@ index 0000000..5f36916
 + #else
 + 	#define XBYAK_WINSDK_HAS_CACHE_RELATIONSHIP_GROUPMASKS 0
 diff --git a/third_party/mkl_dnn/workspace.bzl b/third_party/mkl_dnn/workspace.bzl
-index de503be..93e1ba6 100644
+index 13972c0..0504a00 100644
 --- a/third_party/mkl_dnn/workspace.bzl
 +++ b/third_party/mkl_dnn/workspace.bzl
 @@ -30,6 +30,7 @@ def repo():
@@ -64,6 +64,6 @@ index de503be..93e1ba6 100644
          name = "onednn_async",
          build_file = "//third_party/mkl_dnn:mkldnn_v1_async.BUILD",
 +        patch_file = ["//third_party/mkl_dnn:onednn_xbyak_mingw.patch"],
-         sha256 = "3f2bc020ecc3d3ffcee48075d6bd0bf6894007b95a04bdf3531ebb0fd2ef00ac",
-         strip_prefix = "oneDNN-3.14.1",
-         urls = tf_mirror_urls("https://github.com/oneapi-src/oneDNN/archive/refs/tags/v3.14.1.tar.gz"),
+         sha256 = "ed509c84b9d73bacabff00e6aaedbde570568e26dedb129030fee9c8c196f168",
+         strip_prefix = "oneDNN-3.14.2",
+         urls = tf_mirror_urls("https://github.com/oneapi-src/oneDNN/archive/refs/tags/v3.14.2.tar.gz"),
