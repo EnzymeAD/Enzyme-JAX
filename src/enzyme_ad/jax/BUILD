@@ -1201,6 +1201,18 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "thrust_rewrite_test",
+    srcs = ["thrust_rewrite_test.cpp"],
+    deps = [
+        ":XLADerivatives",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Core",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:TargetParser",
+    ] + if_triton,
+)
+
 td_library(
     name = "MosaicExtDialectTdFiles",
     srcs = [
@@ -1727,6 +1739,7 @@ cc_library(
         "@jax//jaxlib/gpu:triton_cc_proto",
         "@llvm-project//llvm:Analysis",
         "@llvm-project//llvm:Core",
+        "@llvm-project//llvm:Demangle",
         "@llvm-project//llvm:ExecutionEngine",
         "@llvm-project//llvm:IPO",
         "@llvm-project//llvm:InstCombine",
@@ -1735,6 +1748,7 @@ cc_library(
         "@llvm-project//llvm:Passes",
         "@llvm-project//llvm:Scalar",
         "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:TargetParser",
         "@llvm-project//mlir:AMDGPUDialect",
         "@llvm-project//mlir:AMDGPUToROCDL",
         "@llvm-project//mlir:AMDGPUUtils",
