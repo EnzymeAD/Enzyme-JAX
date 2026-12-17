@@ -14,7 +14,8 @@
 // CHECK-SAME:    tensor<f64> {poseidon.bound = "max", poseidon.core = "sqrt_difference/0", poseidon.input = "x0"},
 // CHECK-SAME:    tensor<f64> {poseidon.core = "sqrt_difference/0", poseidon.sensitivity = "SumSens"},
 // CHECK-SAME:    tensor<f64> {poseidon.core = "sqrt_difference/0", poseidon.sensitivity = "SumGrad"},
-// CHECK-SAME:    tensor<f64> {poseidon.core = "sqrt_difference/0", poseidon.sensitivity = "SumAbsGrad"})
+// CHECK-SAME:    tensor<f64> {poseidon.core = "sqrt_difference/0", poseidon.sensitivity = "SumAbsGrad"},
+// CHECK-SAME:    tensor<f64> {poseidon.core = "sqrt_difference/0", poseidon.sensitivity = "NonFinite"})
 // CHECK:         %[[SUB:.*]] = stablehlo.subtract
 // CHECK-NEXT:    %[[D:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<1024xf64>
 // CHECK-NEXT:    %[[SEED:.*]] = stablehlo.constant dense<1.000000e+00> : tensor<1024xf64>
@@ -44,7 +45,14 @@
 // CHECK-NEXT:    %[[ABSGRAD:.*]] = stablehlo.select %[[OK]], %[[ABSG]], %[[ZERO]]
 // CHECK-NEXT:    stablehlo.constant
 // CHECK-NEXT:    %[[SUMABSGRAD:.*]] = stablehlo.reduce(%[[ABSGRAD]]
-// CHECK-NEXT:    return %[[SUB]], %[[MIN]], %[[MAX]], %[[SUMSENS]], %[[SUMGRAD]], %[[SUMABSGRAD]] :
+// The other elements count where the adjoint is not 0.
+// CHECK-NEXT:    %[[NZ:.*]] = stablehlo.compare NE, %[[G]], %[[ZERO]], FLOAT
+// CHECK-NEXT:    %[[ONE:.*]] = stablehlo.constant dense<1.000000e+00> : tensor<1024xf64>
+// CHECK-NEXT:    %[[INFLUENCED:.*]] = stablehlo.select %[[NZ]], %[[ONE]], %[[ZERO]]
+// CHECK-NEXT:    %[[LEFTOUT:.*]] = stablehlo.select %[[OK]], %[[ZERO]], %[[INFLUENCED]]
+// CHECK-NEXT:    stablehlo.constant
+// CHECK-NEXT:    %[[NONFINITE:.*]] = stablehlo.reduce(%[[LEFTOUT]]
+// CHECK-NEXT:    return %[[SUB]], %[[MIN]], %[[MAX]], %[[SUMSENS]], %[[SUMGRAD]], %[[SUMABSGRAD]], %[[NONFINITE]] :
 func.func @sqrt_difference(%x: tensor<1024xf64>) -> tensor<1024xf64> {
   %one = stablehlo.constant dense<1.0> : tensor<1024xf64>
   %0 = stablehlo.add %x, %one : tensor<1024xf64>
@@ -56,10 +64,10 @@ func.func @sqrt_difference(%x: tensor<1024xf64>) -> tensor<1024xf64> {
 
 // All dimensions are reduced, in the tensor's own precision.
 // CHECK-LABEL: func.func @one_minus_erf
-// CHECK-SAME:    -> (tensor<2x3xf32>, tensor<f32> {poseidon.bound = "min", poseidon.core = "one_minus_erf/0", poseidon.input = "x0"}, tensor<f32> {poseidon.bound = "max", poseidon.core = "one_minus_erf/0", poseidon.input = "x0"}, tensor<f32> {poseidon.core = "one_minus_erf/0", poseidon.sensitivity = "SumSens"}, tensor<f32> {poseidon.core = "one_minus_erf/0", poseidon.sensitivity = "SumGrad"}, tensor<f32> {poseidon.core = "one_minus_erf/0", poseidon.sensitivity = "SumAbsGrad"})
+// CHECK-SAME:    -> (tensor<2x3xf32>, tensor<f32> {poseidon.bound = "min", poseidon.core = "one_minus_erf/0", poseidon.input = "x0"}, tensor<f32> {poseidon.bound = "max", poseidon.core = "one_minus_erf/0", poseidon.input = "x0"}, tensor<f32> {poseidon.core = "one_minus_erf/0", poseidon.sensitivity = "SumSens"}, tensor<f32> {poseidon.core = "one_minus_erf/0", poseidon.sensitivity = "SumGrad"}, tensor<f32> {poseidon.core = "one_minus_erf/0", poseidon.sensitivity = "SumAbsGrad"}, tensor<f32> {poseidon.core = "one_minus_erf/0", poseidon.sensitivity = "NonFinite"})
 // CHECK:         stablehlo.reduce(%arg0 init: %{{.*}}) applies stablehlo.minimum across dimensions = [0, 1] : (tensor<2x3xf32>, tensor<f32>) -> tensor<f32>
 // CHECK:         stablehlo.reduce(%arg0 init: %{{.*}}) applies stablehlo.maximum across dimensions = [0, 1] : (tensor<2x3xf32>, tensor<f32>) -> tensor<f32>
-// CHECK-COUNT-3: stablehlo.reduce(%{{.*}} init: %{{.*}}) applies stablehlo.add across dimensions = [0, 1] : (tensor<2x3xf32>, tensor<f32>) -> tensor<f32>
+// CHECK-COUNT-4: stablehlo.reduce(%{{.*}} init: %{{.*}}) applies stablehlo.add across dimensions = [0, 1] : (tensor<2x3xf32>, tensor<f32>) -> tensor<f32>
 func.func @one_minus_erf(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {
   %one = stablehlo.constant dense<1.0> : tensor<2x3xf32>
   %0 = chlo.erf %x : tensor<2x3xf32> -> tensor<2x3xf32>

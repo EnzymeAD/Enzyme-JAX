@@ -1,12 +1,15 @@
 {
   "sqrt_difference/0": {"ranges": {"x0": [1e8, 1e15]},
-                        "sensitivity": {"SumSens": 2.5e-4, "SumGrad": -4, "SumAbsGrad": 4}},
+                        "sensitivity": {"SumSens": 2.5e-4, "SumGrad": -4, "SumAbsGrad": 4,
+                                        "NonFinite": 0}},
   "quadratic_root/0": {"ranges": {"x0": [100, 1e8], "x1": [0.001, 1], "x2": [0.001, 1]},
-                       "sensitivity": {"SumSens": 1, "SumGrad": 1, "SumAbsGrad": 1}},
+                       "sensitivity": {"SumSens": 1, "SumGrad": 1, "SumAbsGrad": 1, "NonFinite": 0}},
   "one_value/0": {"ranges": {"x0": [2, 2]},
-                  "sensitivity": {"SumSens": 1, "SumGrad": 1, "SumAbsGrad": 1}},
+                  "sensitivity": {"SumSens": 1, "SumGrad": 1, "SumAbsGrad": 1, "NonFinite": 0}},
   "unobserved/0": {"ranges": {"x0": [1, 2]},
-                   "sensitivity": {"SumSens": 0, "SumGrad": 0, "SumAbsGrad": 0}},
+                   "sensitivity": {"SumSens": 0, "SumGrad": 0, "SumAbsGrad": 0, "NonFinite": 0}},
+  "underflowing/0": {"ranges": {"x0": [-1000, -88], "x1": [-1000, -88]},
+                     "sensitivity": {"SumSens": 0, "SumGrad": 0, "SumAbsGrad": 0, "NonFinite": 4}},
   "missing/0": {"ranges": {"x0": [0, 1]},
-                "sensitivity": {"SumSens": 1, "SumGrad": 1, "SumAbsGrad": 1}}
+                "sensitivity": {"SumSens": 1, "SumGrad": 1, "SumAbsGrad": 1, "NonFinite": 0}}
 }
