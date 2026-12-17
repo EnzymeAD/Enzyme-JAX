@@ -4935,6 +4935,29 @@ struct ConcatToDUSOptimize : public OpRewritePattern<stablehlo::ConcatenateOp> {
                 .getShape()[concatDimension]);
     assert(concat.getType() == padStart.getType());
 
+    auto getSplatValue = [](Value value) -> Attribute {
+      SplatElementsAttr attr;
+      if (auto sdyConst = value.getDefiningOp<sdy::ConstantOp>())
+        attr = dyn_cast<SplatElementsAttr>(sdyConst.getValue());
+      else
+        matchPattern(value, m_Constant(&attr));
+      return attr ? attr.getSplatValue<Attribute>() : Attribute();
+    };
+
+    Attribute padSplatValue;
+    int64_t padLowExtent = 0;
+    int64_t padHighExtent = 0;
+    if (auto padOp = padStart.getDefiningOp<stablehlo::PadOp>()) {
+      int64_t low = padOp.getEdgePaddingLow()[concatDimension];
+      int64_t high = padOp.getEdgePaddingHigh()[concatDimension];
+      if (padOp.getInteriorPadding()[concatDimension] == 0 && low >= 0 &&
+          high >= 0) {
+        padSplatValue = getSplatValue(padOp.getPaddingValue());
+        padLowExtent = low;
+        padHighExtent = high;
+      }
+    }
+
     Value current = padStart;
 
     leftPadding = 0;
@@ -4950,6 +4973,14 @@ struct ConcatToDUSOptimize : public OpRewritePattern<stablehlo::ConcatenateOp> {
           cast<RankedTensorType>(operand.getType()).getShape()[concatDimension];
 
       if (i == largest_idx) {
+        leftPadding += operandConcatDimSize;
+        continue;
+      }
+
+      // Skip splat operands whose value already matches the pad margin.
+      if (padSplatValue && getSplatValue(operand) == padSplatValue &&
+          (leftPadding + operandConcatDimSize <= padLowExtent ||
+           leftPadding >= concatDimSize - padHighExtent)) {
         leftPadding += operandConcatDimSize;
         continue;
       }
