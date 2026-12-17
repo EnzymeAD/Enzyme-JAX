@@ -18234,6 +18234,12 @@ struct ReshapeElementwise final
     // Replace the reshape op with the reshaped version of the top-level
     // elementwise op
     rewriter.replaceOp(op, reshapedValues[elem->getResult(0)]);
+
+    // Left in place, the dead ops would still count as users of the leaves and
+    // block the single user check for a reshape of a leaf.
+    for (Operation *elemOp : llvm::reverse(chainOps))
+      if (elemOp->use_empty())
+        rewriter.eraseOp(elemOp);
     return success();
   }
 };
@@ -19327,13 +19333,14 @@ template <typename T> struct CSE final : CheckedOpRewritePattern<T, CSE<T>> {
         }
       }
 
-      if (isBeforeInBlock(blockOrder, nop, op)) {
-        rewriter.replaceOp(op, nop);
-        return success();
-      } else {
-        rewriter.replaceOp(nop, op);
-        return success();
-      }
+      Operation *kept = op, *erased = nop;
+      if (isBeforeInBlock(blockOrder, nop, op))
+        std::swap(kept, erased);
+      rewriter.replaceOp(erased, kept);
+      // The operands of `kept` lost a user, which can enable patterns rooted at
+      // `kept` that require them to have a single one.
+      rewriter.modifyOpInPlace(kept, [] {});
+      return success();
     }
     return failure();
   }
@@ -33478,6 +33485,9 @@ struct TransposeSelect
 
     rewriter.replaceOpWithNewOp<stablehlo::SelectOp>(
         transposeOp, newPred, onTrueTransposed, onFalseTransposed);
+    // A dead select would still count as a user of its operands and block the
+    // patterns that require them to have a single one.
+    rewriter.eraseOp(selectOp);
     return success();
   }
 };
@@ -33517,6 +33527,9 @@ struct ReshapeSelect
 
     rewriter.replaceOpWithNewOp<stablehlo::SelectOp>(
         reshapeOp, newPred, onTrueReshaped, onFalseReshaped);
+    // A dead select would still count as a user of its operands and block the
+    // patterns that require them to have a single one.
+    rewriter.eraseOp(selectOp);
     return success();
   }
 };
