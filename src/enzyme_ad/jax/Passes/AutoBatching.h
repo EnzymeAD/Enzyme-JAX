@@ -360,6 +360,45 @@ struct ParallelWhileToBatchedScatter
                       mlir::PatternRewriter &rewriter) const;
 };
 
+/// Lowers single-element batched 2D `stablehlo.gather` ops on small per-lane
+/// arrays (`numCols <= kMaxCols`) into static column slices and select chains.
+struct SmallBatchedGatherToSelect
+    : public mlir::enzyme::CheckedOpRewritePattern<mlir::stablehlo::GatherOp,
+                                                   SmallBatchedGatherToSelect> {
+  using Base =
+      mlir::enzyme::CheckedOpRewritePattern<mlir::stablehlo::GatherOp,
+                                            SmallBatchedGatherToSelect>;
+  using Base::Base;
+
+  /// Maximum column count of a per-lane array lowered to slices and selects.
+  static constexpr int64_t kMaxCols = 16;
+
+  mlir::LogicalResult
+  matchAndRewriteImpl(mlir::stablehlo::GatherOp gatherOp,
+                      mlir::PatternRewriter &rewriter) const;
+};
+
+/// Fuses contiguous strided 1D `stablehlo.gather` ops in the same block into a
+/// 2D row gather followed by static column slices.
+struct FuseContiguousStridedGathers
+    : public mlir::enzyme::CheckedOpRewritePattern<
+          mlir::stablehlo::GatherOp, FuseContiguousStridedGathers> {
+  using Base =
+      mlir::enzyme::CheckedOpRewritePattern<mlir::stablehlo::GatherOp,
+                                            FuseContiguousStridedGathers>;
+
+  using Base::Base;
+
+  /// Maximum stride of the 1D gathers fused into a 2D row gather.
+  static constexpr int64_t kMaxStride = 32;
+  /// Maximum byte size of the 1D table read by the fused gathers.
+  static constexpr int64_t kMaxTableBytes = int64_t(1) << 23;
+
+  mlir::LogicalResult
+  matchAndRewriteImpl(mlir::stablehlo::GatherOp gatherOp,
+                      mlir::PatternRewriter &rewriter) const;
+};
+
 namespace mlir {
 namespace enzyme {
 
@@ -373,6 +412,7 @@ struct AutoBatchingPassPipelineOptions {
   bool enableParallelWhileToBatchedScatter;
   int64_t parallelWhileMaxNestedBatchSize = 100000;
   int64_t parallelWhileMinChunkSize = 1024;
+  bool enableGatherFusion = true;
 };
 
 void populateAutoBatchingPassPatterns(RewritePatternSet &patterns,

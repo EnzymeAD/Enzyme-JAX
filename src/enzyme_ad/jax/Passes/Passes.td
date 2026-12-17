@@ -1708,6 +1708,12 @@ def AutoBatchingPass : Pass<"auto-batching"> {
       /*default=*/"1024",
       /*description=*/"Minimum chunk size when strip-mining parallel while loops with nested while loops">,
     Option<
+      /*C++ variable name=*/"gather_fusion_passes",
+      /*CLI argument=*/"gather_fusion_passes",
+      /*type=*/"bool",
+      /*default=*/"true",
+      /*description=*/"Whether to run strided gather fusion and small-array gather-to-select patterns">,
+    Option<
         /*C++ variable name=*/"max_iterations",
         /*CLI argument=*/"max_iterations",
         /*type=*/"int64_t",
