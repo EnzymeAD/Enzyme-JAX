@@ -201,6 +201,89 @@ func.func @no_fold_dim_exceeds_type() -> tensor<600xi8> {
 // CHECK-LABEL: func.func @no_fold_dim_exceeds_type() -> tensor<600xi8>
 // CHECK:         stablehlo.reshape
 
+// 14. A sum of linearizations over two groups of merged dimensions, built from
+// affine constants: 11 + 10 * (2*j0 + j1) + (2*i0 + i1) : 2x2x2x2 -> 4x4.
+func.func @tiled_multi_axis_affine_const() -> tensor<4x4xi64> {
+  %c_y = stablehlo.constant dense<[[10, 20], [30, 40]]> : tensor<2x2xi64>
+  %c_x = stablehlo.constant dense<[[1, 2], [3, 4]]> : tensor<2x2xi64>
+  %yb = stablehlo.broadcast_in_dim %c_y, dims = [0, 1] : (tensor<2x2xi64>) -> tensor<2x2x2x2xi64>
+  %xb = stablehlo.broadcast_in_dim %c_x, dims = [2, 3] : (tensor<2x2xi64>) -> tensor<2x2x2x2xi64>
+  %sum = stablehlo.add %yb, %xb : tensor<2x2x2x2xi64>
+  %res = stablehlo.reshape %sum : (tensor<2x2x2x2xi64>) -> tensor<4x4xi64>
+  return %res : tensor<4x4xi64>
+}
+// CHECK-LABEL: func.func @tiled_multi_axis_affine_const() -> tensor<4x4xi64>
+// CHECK-NEXT:    %[[C11:.+]] = stablehlo.constant dense<11> : tensor<4x4xi64>
+// CHECK-NEXT:    %[[C10:.+]] = stablehlo.constant dense<10> : tensor<4x4xi64>
+// CHECK-NEXT:    %[[Y:.+]] = stablehlo.iota dim = 0 : tensor<4x4xi64>
+// CHECK-NEXT:    %[[Y10:.+]] = stablehlo.multiply %[[Y]], %[[C10]] : tensor<4x4xi64>
+// CHECK-NEXT:    %[[X:.+]] = stablehlo.iota dim = 1 : tensor<4x4xi64>
+// CHECK-NEXT:    %[[YX:.+]] = stablehlo.add %[[Y10]], %[[X]] : tensor<4x4xi64>
+// CHECK-NEXT:    %[[RES:.+]] = stablehlo.add %[[YX]], %[[C11]] : tensor<4x4xi64>
+// CHECK-NEXT:    return %[[RES]] : tensor<4x4xi64>
+
+// 15. A dimension that the reshape keeps next to merged ones:
+// k + (2*j0 + j1) : 3x2x2 -> 3x4.
+func.func @tiled_next_to_kept_dim() -> tensor<3x4xi64> {
+  %k = stablehlo.iota dim = 0 : tensor<3x2x2xi64>
+  %j0 = stablehlo.iota dim = 1 : tensor<3x2x2xi64>
+  %j1 = stablehlo.iota dim = 2 : tensor<3x2x2xi64>
+  %c2 = stablehlo.constant dense<2> : tensor<3x2x2xi64>
+  %j0_2 = stablehlo.multiply %j0, %c2 : tensor<3x2x2xi64>
+  %j = stablehlo.add %j0_2, %j1 : tensor<3x2x2xi64>
+  %sum = stablehlo.add %k, %j : tensor<3x2x2xi64>
+  %res = stablehlo.reshape %sum : (tensor<3x2x2xi64>) -> tensor<3x4xi64>
+  return %res : tensor<3x4xi64>
+}
+// CHECK-LABEL: func.func @tiled_next_to_kept_dim() -> tensor<3x4xi64>
+// CHECK-NEXT:    %[[K:.+]] = stablehlo.iota dim = 0 : tensor<3x4xi64>
+// CHECK-NEXT:    %[[J:.+]] = stablehlo.iota dim = 1 : tensor<3x4xi64>
+// CHECK-NEXT:    %[[RES:.+]] = stablehlo.add %[[K]], %[[J]] : tensor<3x4xi64>
+// CHECK-NEXT:    return %[[RES]] : tensor<3x4xi64>
+
+// 16. Negative test: a constant that is not affine must not fold; with 2 in
+// place of 3 it is 2*iota0 and the sum folds to an iota.
+func.func @no_fold_non_affine_dense_const() -> tensor<4xi64> {
+  %c = stablehlo.constant dense<[[0, 0], [2, 3]]> : tensor<2x2xi64>
+  %z = stablehlo.iota dim = 1 : tensor<2x2xi64>
+  %s = stablehlo.add %c, %z : tensor<2x2xi64>
+  %res = stablehlo.reshape %s : (tensor<2x2xi64>) -> tensor<4xi64>
+  return %res : tensor<4xi64>
+}
+// CHECK-LABEL: func.func @no_fold_non_affine_dense_const() -> tensor<4xi64>
+// CHECK:         stablehlo.reshape
+
+// 17. Negative test: a sum that varies along dimensions that the reshape does
+// not merge must not fold; %sum has another user so that no pattern moves the
+// reshape into it.
+func.func @no_fold_multi_axis_no_merge() -> (tensor<2x3x2x2xi64>, tensor<2x3x4xi64>) {
+  %y = stablehlo.iota dim = 0 : tensor<2x3x2x2xi64>
+  %x = stablehlo.iota dim = 1 : tensor<2x3x2x2xi64>
+  %c3 = stablehlo.constant dense<3> : tensor<2x3x2x2xi64>
+  %y3 = stablehlo.multiply %y, %c3 : tensor<2x3x2x2xi64>
+  %sum = stablehlo.add %y3, %x : tensor<2x3x2x2xi64>
+  %res = stablehlo.reshape %sum : (tensor<2x3x2x2xi64>) -> tensor<2x3x4xi64>
+  return %sum, %res : tensor<2x3x2x2xi64>, tensor<2x3x4xi64>
+}
+// CHECK-LABEL: func.func @no_fold_multi_axis_no_merge()
+// CHECK:         %[[SUM:.+]] = stablehlo.add
+// CHECK:         %[[RES:.+]] = stablehlo.reshape %[[SUM]] : (tensor<2x3x2x2xi64>) -> tensor<2x3x4xi64>
+// CHECK:         return %[[SUM]], %[[RES]]
+
+// 18. Negative test: the reshape regroups the dimensions that the sum varies
+// along into several result dimensions.
+func.func @no_fold_regrouped() -> tensor<4x2xi64> {
+  %by = stablehlo.iota dim = 0 : tensor<2x4xi64>
+  %ty = stablehlo.iota dim = 1 : tensor<2x4xi64>
+  %c4 = stablehlo.constant dense<4> : tensor<2x4xi64>
+  %by4 = stablehlo.multiply %by, %c4 : tensor<2x4xi64>
+  %y2d = stablehlo.add %by4, %ty : tensor<2x4xi64>
+  %res = stablehlo.reshape %y2d : (tensor<2x4xi64>) -> tensor<4x2xi64>
+  return %res : tensor<4x2xi64>
+}
+// CHECK-LABEL: func.func @no_fold_regrouped() -> tensor<4x2xi64>
+// CHECK:         stablehlo.reshape
+
 func.func @main() {
   %r1 = func.call @tiled_2d_to_1d() : () -> tensor<8xi64>
   check.expect_eq_const %r1, dense<[0, 1, 2, 3, 4, 5, 6, 7]> : tensor<8xi64>
@@ -238,5 +321,21 @@ func.func @main() {
   %r11 = func.call @tiled_unsigned_extent_fits_ui8() : () -> tensor<200xui8>
   %e11 = stablehlo.iota dim = 0 : tensor<200xui8>
   check.expect_eq %r11, %e11 : tensor<200xui8>
+
+  %r14 = func.call @tiled_multi_axis_affine_const() : () -> tensor<4x4xi64>
+  check.expect_eq_const %r14, dense<[[11, 12, 13, 14], [21, 22, 23, 24], [31, 32, 33, 34], [41, 42, 43, 44]]> : tensor<4x4xi64>
+
+  %r15 = func.call @tiled_next_to_kept_dim() : () -> tensor<3x4xi64>
+  check.expect_eq_const %r15, dense<[[0, 1, 2, 3], [1, 2, 3, 4], [2, 3, 4, 5]]> : tensor<3x4xi64>
+
+  %r16 = func.call @no_fold_non_affine_dense_const() : () -> tensor<4xi64>
+  check.expect_eq_const %r16, dense<[0, 1, 2, 4]> : tensor<4xi64>
+
+  %r17_sum, %r17_res = func.call @no_fold_multi_axis_no_merge() : () -> (tensor<2x3x2x2xi64>, tensor<2x3x4xi64>)
+  %e17_res = stablehlo.reshape %r17_sum : (tensor<2x3x2x2xi64>) -> tensor<2x3x4xi64>
+  check.expect_eq %r17_res, %e17_res : tensor<2x3x4xi64>
+
+  %r18 = func.call @no_fold_regrouped() : () -> tensor<4x2xi64>
+  check.expect_eq_const %r18, dense<[[0, 1], [2, 3], [4, 5], [6, 7]]> : tensor<4x2xi64>
   return
 }
