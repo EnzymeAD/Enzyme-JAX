@@ -874,7 +874,8 @@ def ApplyFactorScalarsInDotGeneral : EnzymeHLOPatternOp<
 }
 
 def ApplyTransposeElementwisePatterns : EnzymeHLOParameterizedPatternOp<
-    "transpose_elementwise"> {
+    "transpose_elementwise",
+    [DeclareOpInterfaceMethods<BlockOrderPatternDescriptorOpInterface>]> {
   let arguments = (ins OptionalAttr<I64Attr>:$benefit, BoolAttr:$parameter);
   let assemblyFormat = "prop-dict attr-dict";
   // TODO: this should be made better searchable.
