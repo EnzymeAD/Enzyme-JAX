@@ -721,12 +721,19 @@ cacheWhileOnlineStablehloV2(stablehlo::WhileOp whileOp, int64_t budget,
         DenseElementsAttr::get(arrTy, builder.getI64IntegerAttr(0))));
   }
   initArgs.append(primalInits.begin(), primalInits.end()); // primal state
-  for (auto init : primalInits) {                          // ckpt buffers
+  // Checkpoint buffers start as copies of the initial state broadcast over the
+  // slots. Their contents are never read before a store (the index buffer
+  // starts at -1), and a broadcast works for every element type, unlike a
+  // zero constant: getZeroAttr has no complex case (e.g. FFT-based pressure
+  // solvers carry complex tensors), which crashed DenseElementsAttr::get.
+  for (auto init : primalInits) { // ckpt buffers
     auto ct = ckptTy(init);
-    auto elemTy = ct.getElementType();
-    initArgs.push_back(stablehlo::ConstantOp::create(
-        builder, loc, ct,
-        DenseElementsAttr::get(ct, builder.getZeroAttr(elemTy))));
+    auto initTy = cast<RankedTensorType>(init.getType());
+    SmallVector<int64_t> dims;
+    for (int64_t d = 0; d < initTy.getRank(); ++d)
+      dims.push_back(d + 1);
+    initArgs.push_back(
+        stablehlo::BroadcastInDimOp::create(builder, loc, ct, init, dims));
   }
   initArgs.push_back(stablehlo::ConstantOp::create( // ckpt idx buf
       builder, loc, ckptIdxTy,
