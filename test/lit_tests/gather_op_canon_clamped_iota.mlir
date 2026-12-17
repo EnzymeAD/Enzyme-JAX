@@ -659,3 +659,58 @@ func.func @gather_folded_other_sharding(
 // CHECK-LABEL: func.func @gather_folded_other_sharding
 // CHECK: stablehlo.gather
 // CHECK-SAME: {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>}
+
+// -----
+
+// Signed comparison on unsigned ui8 values with the sign bit set (128..131)
+// reverses ordering relative to unsigned integer values and must keep gather.
+func.func @negative_gather_unsigned_signed_compare(%x: tensor<5xf32>) -> tensor<5xf32> {
+  %iota = stablehlo.iota dim = 0 : tensor<5x1xui8>
+  %c127 = stablehlo.constant dense<127> : tensor<5x1xui8>
+  %c128 = stablehlo.constant dense<128> : tensor<5x1xui8>
+  %c1 = stablehlo.constant dense<1> : tensor<5x1xui8>
+  %shifted = stablehlo.add %iota, %c127 : tensor<5x1xui8>
+  %lt = stablehlo.compare LT, %shifted, %c128, SIGNED : (tensor<5x1xui8>, tensor<5x1xui8>) -> tensor<5x1xi1>
+  %idx = stablehlo.select %lt, %c1, %iota : tensor<5x1xi1>, tensor<5x1xui8>
+  %g = "stablehlo.gather"(%x, %idx) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0],
+      start_index_map = [0],
+      index_vector_dim = 1
+    >,
+    indices_are_sorted = false,
+    slice_sizes = array<i64: 1>
+  }> : (tensor<5xf32>, tensor<5x1xui8>) -> tensor<5xf32>
+  return %g : tensor<5xf32>
+}
+
+// CHECK-LABEL: func.func @negative_gather_unsigned_signed_compare
+// CHECK-SAME: (%[[INPUT:.+]]: tensor<5xf32>)
+// CHECK: %[[G:.+]] = "stablehlo.gather"(%[[INPUT]],
+// CHECK: return %[[G]] : tensor<5xf32>
+
+// -----
+
+// Unsigned ui64 constant >= 2^63 does not fit in signed int64_t and must keep
+// gather.
+func.func @negative_gather_ui64_overflow(%x: tensor<5x2xf32>) -> tensor<5x2xf32> {
+  %iota = stablehlo.iota dim = 0 : tensor<5x1xui64>
+  %big = stablehlo.constant dense<9223372036854775808> : tensor<5x1xui64>
+  %idx = stablehlo.minimum %iota, %big : tensor<5x1xui64>
+  %g = "stablehlo.gather"(%x, %idx) <{
+    dimension_numbers = #stablehlo.gather<
+      offset_dims = [1],
+      collapsed_slice_dims = [0],
+      start_index_map = [0],
+      index_vector_dim = 1
+    >,
+    indices_are_sorted = false,
+    slice_sizes = array<i64: 1, 2>
+  }> : (tensor<5x2xf32>, tensor<5x1xui64>) -> tensor<5x2xf32>
+  return %g : tensor<5x2xf32>
+}
+
+// CHECK-LABEL: func.func @negative_gather_ui64_overflow
+// CHECK-SAME: (%[[INPUT:.+]]: tensor<5x2xf32>)
+// CHECK: %[[G:.+]] = "stablehlo.gather"(%[[INPUT]],
+// CHECK: return %[[G]] : tensor<5x2xf32>

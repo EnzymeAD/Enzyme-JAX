@@ -24319,15 +24319,26 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
                                       comp, onFalse, memo, depth + 1)))
       return failure();
 
-    // Unsigned comparison on signed types matches signed ordering only when
-    // both operands are proven non-negative.
     if (auto cmpType = cmpOp.getCompareType()) {
+      // Unsigned comparison on signed types matches signed ordering only when
+      // both operands are proven non-negative.
       if (*cmpType == stablehlo::ComparisonType::UNSIGNED &&
           !cmpElemTy.isUnsigned()) {
         auto lhsRange = cmpLhs.axis.getRange();
         auto rhsRange = cmpRhs.axis.getRange();
         if (!lhsRange || !rhsRange || lhsRange->first < 0 ||
             rhsRange->first < 0)
+          return failure();
+      }
+      // Signed comparison on unsigned types matches unsigned ordering only when
+      // both operands have a zero sign bit.
+      if (*cmpType == stablehlo::ComparisonType::SIGNED &&
+          cmpElemTy.isUnsigned()) {
+        auto lhsRange = cmpLhs.axis.getRange();
+        auto rhsRange = cmpRhs.axis.getRange();
+        unsigned width = cmpElemTy.getWidth();
+        if (!lhsRange || !rhsRange || !llvm::isIntN(width, lhsRange->second) ||
+            !llvm::isIntN(width, rhsRange->second))
           return failure();
       }
     }
