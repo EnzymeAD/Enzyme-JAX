@@ -3692,6 +3692,389 @@ private:
   }
 };
 
+/// Lower stream, graph and allocation ops to CUDA or HIP calls and SCF.
+/// Both runtimes use 1 for non-blocking streams, dependency replacement and
+/// active capture, and 2 for relaxed capture. A pending error stays and skips
+/// stream creation, allocation, capture and submission. Failed attempts
+/// clear their own errors.
+class StreamGraphExpansion {
+public:
+  StreamGraphExpansion(ModuleOp module, StringRef backend)
+      : module(module), backend(backend), ctx(module.getContext()),
+        ptr(LLVM::LLVMPointerType::get(ctx)) {}
+
+  LogicalResult run() {
+    SmallVector<enzymexla::GPUGraphCaptureOp> captures;
+    bool any = false;
+    module->walk([&](Operation *op) {
+      if (isa<enzymexla::GPUStreamCreateOp, enzymexla::GPUStreamSynchronizeOp,
+              enzymexla::GPUStreamDestroyOp, enzymexla::GPUDeviceSynchronizeOp,
+              enzymexla::GPUGraphCaptureOp, enzymexla::GPUGraphLaunchOp,
+              enzymexla::GPUGraphDestroyOp, enzymexla::GPUTryAllocOp>(op))
+        any = true;
+      if (auto c = dyn_cast<enzymexla::GPUGraphCaptureOp>(op))
+        captures.push_back(c);
+    });
+    if (!any)
+      return success();
+    if (backend != "cuda" && backend != "rocm") {
+      module.emitError("stream, graph and device memory ops lower only for "
+                       "CUDA and ROCm");
+      return failure();
+    }
+    for (auto c : captures)
+      if (c->getParentOfType<enzymexla::GPUGraphCaptureOp>()) {
+        c.emitError("nested graph captures are not supported");
+        return failure();
+      }
+    // Captures also expand their dependency and record ops.
+    for (auto c : captures)
+      expandCapture(c);
+    SmallVector<Operation *> rest;
+    module->walk([&](Operation *op) {
+      if (isa<enzymexla::GPUStreamCreateOp, enzymexla::GPUStreamSynchronizeOp,
+              enzymexla::GPUStreamDestroyOp, enzymexla::GPUDeviceSynchronizeOp,
+              enzymexla::GPUGraphLaunchOp, enzymexla::GPUGraphDestroyOp,
+              enzymexla::GPUTryAllocOp>(op))
+        rest.push_back(op);
+    });
+    for (Operation *op : rest) {
+      if (auto c = dyn_cast<enzymexla::GPUStreamCreateOp>(op))
+        expandStreamCreate(c);
+      else if (auto a = dyn_cast<enzymexla::GPUTryAllocOp>(op))
+        expandTryAlloc(a);
+      else if (isa<enzymexla::GPUStreamSynchronizeOp>(op))
+        expandCall(op, "StreamSynchronize");
+      else if (isa<enzymexla::GPUStreamDestroyOp>(op))
+        expandCall(op, "StreamDestroy");
+      else if (auto s = dyn_cast<enzymexla::GPUDeviceSynchronizeOp>(op))
+        expandDeviceSynchronize(s);
+      else if (auto l = dyn_cast<enzymexla::GPUGraphLaunchOp>(op))
+        expandGraphLaunch(l);
+      else
+        expandCall(op, "GraphExecDestroy");
+    }
+    return success(!broken);
+  }
+
+private:
+  ModuleOp module;
+  StringRef backend;
+  MLIRContext *ctx;
+  Type ptr;
+  bool broken = false;
+
+  Type i1() const { return IntegerType::get(ctx, 1); }
+  Type i32() const { return IntegerType::get(ctx, 32); }
+  Type i64() const { return IntegerType::get(ctx, 64); }
+
+  Value cst(OpBuilder &b, Location loc, Type type, int64_t v) const {
+    return LLVM::ConstantOp::create(b, loc, type, b.getIntegerAttr(type, v));
+  }
+  Value null(OpBuilder &b, Location loc, Type type) const {
+    return LLVM::ZeroOp::create(b, loc, type);
+  }
+  Value isZero(OpBuilder &b, Location loc, Value v) const {
+    return LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::eq, v,
+                                cst(b, loc, v.getType(), 0));
+  }
+  Value notNull(OpBuilder &b, Location loc, Value p) const {
+    return LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::ne, p,
+                                null(b, loc, p.getType()));
+  }
+  Value both(OpBuilder &b, Location loc, Value x, Value y) const {
+    return LLVM::AndOp::create(b, loc, x, y);
+  }
+
+  /// Emit a CUDA or HIP runtime call returning an i32 status.
+  /// hipGraphInstantiateWithFlags takes cudaGraphInstantiate's arguments.
+  Value call(OpBuilder &b, Location loc, StringRef suffix, ValueRange args) {
+    std::string fn = ((backend == "rocm" ? "hip" : "cuda") + suffix).str();
+    if (suffix == "GraphInstantiate" && backend == "rocm")
+      fn = "hipGraphInstantiateWithFlags";
+    SmallVector<Type> types(args.getTypes());
+    FailureOr<LLVM::LLVMFuncOp> f =
+        LLVM::lookupOrCreateFn(b, module, fn, types, i32());
+    if (::mlir::failed(f)) {
+      module.emitError() << fn << " is declared with other types";
+      broken = true;
+      return cst(b, loc, i32(), -1);
+    }
+    return LLVM::CallOp::create(b, loc, *f, args).getResult();
+  }
+
+  /// Allocate `count` values of `type` in the nearest isolated op or
+  /// allocation scope other than scf.for, so that loop iterations reuse the
+  /// slot. Each expansion writes its slots before reading them.
+  Value slot(Operation *at, Type type, int64_t count = 1) {
+    Operation *inScope = at;
+    while (Operation *parent = inScope->getParentOp()) {
+      if (parent->mightHaveTrait<OpTrait::IsIsolatedFromAbove>() ||
+          (parent->mightHaveTrait<OpTrait::AutomaticAllocationScope>() &&
+           !isa<scf::ForOp>(parent)))
+        break;
+      inScope = parent;
+    }
+    assert(inScope->getParentOp() &&
+           "stream and graph ops must be inside a function");
+    OpBuilder b = OpBuilder::atBlockBegin(&inScope->getParentRegion()->front());
+    Location loc = at->getLoc();
+    return LLVM::AllocaOp::create(b, loc, ptr, type, cst(b, loc, i64(), count));
+  }
+
+  Value choose(OpBuilder &b, Location loc, Value cond, Type type,
+               function_ref<Value(OpBuilder &)> then,
+               function_ref<Value(OpBuilder &)> otherwise) {
+    auto ifOp = scf::IfOp::create(b, loc, TypeRange{type}, cond,
+                                  /*withElseRegion=*/true);
+    OpBuilder t = OpBuilder::atBlockEnd(ifOp.thenBlock());
+    scf::YieldOp::create(t, loc, then(t));
+    OpBuilder e = OpBuilder::atBlockEnd(ifOp.elseBlock());
+    scf::YieldOp::create(e, loc, otherwise(e));
+    return ifOp.getResult(0);
+  }
+
+  void when(OpBuilder &b, Location loc, Value cond,
+            function_ref<void(OpBuilder &)> then) {
+    auto ifOp = scf::IfOp::create(b, loc, cond, /*withElseRegion=*/false);
+    OpBuilder t(ifOp.thenBlock()->getTerminator());
+    then(t);
+  }
+
+  /// Run `obtain` only with a clear last-error state. Otherwise return zero.
+  Value unlessPending(OpBuilder &b, Location loc, Type type,
+                      function_ref<Value(OpBuilder &)> obtain) {
+    Value pending = LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::ne,
+                                         call(b, loc, "PeekAtLastError", {}),
+                                         cst(b, loc, i32(), 0));
+    return choose(
+        b, loc, pending, type, [&](OpBuilder &x) { return null(x, loc, type); },
+        obtain);
+  }
+
+  Value checked(OpBuilder &b, Location loc, Value status, Value slotted,
+                Type type) {
+    return choose(
+        b, loc, isZero(b, loc, status), type,
+        [&](OpBuilder &x) -> Value {
+          return LLVM::LoadOp::create(x, loc, type, slotted);
+        },
+        [&](OpBuilder &x) {
+          call(x, loc, "GetLastError", {});
+          return null(x, loc, type);
+        });
+  }
+
+  void expandStreamCreate(enzymexla::GPUStreamCreateOp op) {
+    Location loc = op.getLoc();
+    Value out = slot(op, ptr);
+    OpBuilder b(op);
+    Value stream = unlessPending(b, loc, ptr, [&](OpBuilder &x) {
+      LLVM::StoreOp::create(x, loc, null(x, loc, ptr), out);
+      Value status =
+          call(x, loc, "StreamCreateWithFlags", {out, cst(x, loc, i32(), 1)});
+      return checked(x, loc, status, out, ptr);
+    });
+    op.getStream().replaceAllUsesWith(stream);
+    op.erase();
+  }
+
+  void expandTryAlloc(enzymexla::GPUTryAllocOp op) {
+    Location loc = op.getLoc();
+    Type type = op.getPtr().getType();
+    Value out = slot(op, ptr);
+    OpBuilder b(op);
+    Value p = unlessPending(b, loc, type, [&](OpBuilder &x) {
+      LLVM::StoreOp::create(x, loc, null(x, loc, ptr), out);
+      Value bytes = arith::IndexCastOp::create(x, loc, i64(), op.getBytes());
+      Value status = call(x, loc, "Malloc", {out, bytes});
+      return checked(x, loc, status, out, type);
+    });
+    op.getPtr().replaceAllUsesWith(p);
+    op.erase();
+  }
+
+  /// Set the next launch's dependencies to the nodes with nonnegative IDs.
+  /// A missing node or a failed update clears `ok`.
+  void expandDependencies(enzymexla::GPUCaptureDependenciesOp op, Value ok) {
+    Location loc = op.getLoc();
+    size_t n = op.getIds().size();
+    Value array = slot(op, ptr, std::max<size_t>(n, 1));
+    OpBuilder b(op);
+    Value end = cst(b, loc, i64(), 0);
+    Value present = cst(b, loc, i1(), 1);
+    for (Value id : op.getIds()) {
+      Value i = arith::IndexCastOp::create(b, loc, i64(), id);
+      Value valid = LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::sge, i,
+                                         cst(b, loc, i64(), 0));
+      Value safe =
+          LLVM::SelectOp::create(b, loc, valid, i, cst(b, loc, i64(), 0));
+      Value from = LLVM::GEPOp::create(b, loc, ptr, ptr, op.getNodes(),
+                                       ValueRange{safe});
+      Value node = LLVM::LoadOp::create(b, loc, ptr, from);
+      Value known = notNull(b, loc, node);
+      Value to = LLVM::GEPOp::create(b, loc, ptr, ptr, array, ValueRange{end});
+      LLVM::StoreOp::create(b, loc, node, to);
+      Value take = both(b, loc, valid, known);
+      end = LLVM::AddOp::create(b, loc, end,
+                                LLVM::ZExtOp::create(b, loc, i64(), take));
+      Value invalid = LLVM::XOrOp::create(b, loc, valid, cst(b, loc, i1(), 1));
+      present =
+          both(b, loc, present, LLVM::OrOp::create(b, loc, invalid, known));
+    }
+    Value status = call(b, loc, "StreamUpdateCaptureDependencies",
+                        {op.getStream(), array, end, cst(b, loc, i32(), 1)});
+    Value good = both(b, loc, isZero(b, loc, status), present);
+    Value prev = LLVM::LoadOp::create(b, loc, i1(), ok);
+    LLVM::StoreOp::create(b, loc, both(b, loc, prev, good), ok);
+    op.erase();
+  }
+
+  /// Store at `id` the capture's single dependency, which after a launch is
+  /// its node, or null with `ok` cleared if the query does not give one.
+  void expandRecord(enzymexla::GPUCaptureRecordOp op, Value ok) {
+    Location loc = op.getLoc();
+    Value statusOut = slot(op, i32());
+    Value depsOut = slot(op, ptr);
+    Value countOut = slot(op, i64());
+    Value nullCell = slot(op, ptr);
+    OpBuilder b(op);
+    LLVM::StoreOp::create(b, loc, cst(b, loc, i32(), 0), statusOut);
+    LLVM::StoreOp::create(b, loc, null(b, loc, ptr), depsOut);
+    LLVM::StoreOp::create(b, loc, cst(b, loc, i64(), 0), countOut);
+    LLVM::StoreOp::create(b, loc, null(b, loc, ptr), nullCell);
+    Value none = null(b, loc, ptr);
+    Value status =
+        call(b, loc, "StreamGetCaptureInfo_v2",
+             {op.getStream(), statusOut, none, none, depsOut, countOut});
+    Value active = LLVM::ICmpOp::create(
+        b, loc, LLVM::ICmpPredicate::eq,
+        LLVM::LoadOp::create(b, loc, i32(), statusOut), cst(b, loc, i32(), 1));
+    Value list = LLVM::LoadOp::create(b, loc, ptr, depsOut);
+    Value one = LLVM::ICmpOp::create(
+        b, loc, LLVM::ICmpPredicate::eq,
+        LLVM::LoadOp::create(b, loc, i64(), countOut), cst(b, loc, i64(), 1));
+    Value good = both(b, loc, both(b, loc, isZero(b, loc, status), active),
+                      both(b, loc, one, notNull(b, loc, list)));
+    Value from = LLVM::SelectOp::create(b, loc, good, list, nullCell);
+    Value node = LLVM::LoadOp::create(b, loc, ptr, from);
+    Value id = arith::IndexCastOp::create(b, loc, i64(), op.getId());
+    Value to =
+        LLVM::GEPOp::create(b, loc, ptr, ptr, op.getNodes(), ValueRange{id});
+    LLVM::StoreOp::create(b, loc, node, to);
+    Value prev = LLVM::LoadOp::create(b, loc, i1(), ok);
+    LLVM::StoreOp::create(b, loc, both(b, loc, prev, good), ok);
+    op.erase();
+  }
+
+  /// Run the region under relaxed capture. Return an executable graph only
+  /// if capture, instantiation and all dependency and record ops succeed.
+  void expandCapture(enzymexla::GPUGraphCaptureOp op) {
+    Location loc = op.getLoc();
+    Value ok = slot(op, i1());
+    SmallVector<Operation *> inner;
+    op.getRegion().walk([&](Operation *x) {
+      if (isa<enzymexla::GPUCaptureDependenciesOp,
+              enzymexla::GPUCaptureRecordOp>(x))
+        inner.push_back(x);
+    });
+    for (Operation *x : inner) {
+      if (auto d = dyn_cast<enzymexla::GPUCaptureDependenciesOp>(x))
+        expandDependencies(d, ok);
+      else
+        expandRecord(cast<enzymexla::GPUCaptureRecordOp>(x), ok);
+    }
+    Value graphOut = slot(op, ptr);
+    Value execOut = slot(op, ptr);
+    Value stream = op.getStream();
+    OpBuilder b(op);
+    Value exec = unlessPending(b, loc, ptr, [&](OpBuilder &x) {
+      Value began = isZero(
+          x, loc,
+          call(x, loc, "StreamBeginCapture", {stream, cst(x, loc, i32(), 2)}));
+      Value captured = choose(
+          x, loc, began, ptr,
+          [&](OpBuilder &y) {
+            LLVM::StoreOp::create(y, loc, cst(y, loc, i1(), 1), ok);
+            Block &body = op.getRegion().front();
+            Block *into = y.getInsertionBlock();
+            into->getOperations().splice(into->end(), body.getOperations(),
+                                         body.begin(), std::prev(body.end()));
+            LLVM::StoreOp::create(y, loc, null(y, loc, ptr), graphOut);
+            Value ended = isZero(
+                y, loc, call(y, loc, "StreamEndCapture", {stream, graphOut}));
+            Value graph = LLVM::LoadOp::create(y, loc, ptr, graphOut);
+            Value haveGraph = notNull(y, loc, graph);
+            Value made = choose(
+                y, loc, both(y, loc, ended, haveGraph), ptr,
+                [&](OpBuilder &z) {
+                  LLVM::StoreOp::create(z, loc, null(z, loc, ptr), execOut);
+                  Value inst =
+                      isZero(z, loc,
+                             call(z, loc, "GraphInstantiate",
+                                  {execOut, graph, cst(z, loc, i64(), 0)}));
+                  Value e = LLVM::LoadOp::create(z, loc, ptr, execOut);
+                  Value built = both(z, loc, inst, notNull(z, loc, e));
+                  Value all = LLVM::LoadOp::create(z, loc, i1(), ok);
+                  Value lacking =
+                      LLVM::XOrOp::create(z, loc, all, cst(z, loc, i1(), 1));
+                  when(z, loc, both(z, loc, built, lacking), [&](OpBuilder &w) {
+                    call(w, loc, "GraphExecDestroy", {e});
+                  });
+                  return LLVM::SelectOp::create(z, loc,
+                                                both(z, loc, built, all), e,
+                                                null(z, loc, ptr))
+                      .getResult();
+                },
+                [&](OpBuilder &z) { return null(z, loc, ptr); });
+            when(y, loc, haveGraph,
+                 [&](OpBuilder &w) { call(w, loc, "GraphDestroy", {graph}); });
+            return made;
+          },
+          [&](OpBuilder &y) { return null(y, loc, ptr); });
+      Value lost = LLVM::ICmpOp::create(x, loc, LLVM::ICmpPredicate::eq,
+                                        captured, null(x, loc, ptr));
+      when(x, loc, lost,
+           [&](OpBuilder &w) { call(w, loc, "GetLastError", {}); });
+      return captured;
+    });
+    op.getGraph().replaceAllUsesWith(exec);
+    op.erase();
+  }
+
+  /// Return whether device synchronization succeeded. Errors stay pending.
+  void expandDeviceSynchronize(enzymexla::GPUDeviceSynchronizeOp op) {
+    OpBuilder b(op);
+    Location loc = op.getLoc();
+    Value ok = isZero(b, loc, call(b, loc, "DeviceSynchronize", {}));
+    op.getOk().replaceAllUsesWith(ok);
+    op.erase();
+  }
+
+  /// Return whether submission succeeded, clearing its error for fallback.
+  void expandGraphLaunch(enzymexla::GPUGraphLaunchOp op) {
+    OpBuilder b(op);
+    Location loc = op.getLoc();
+    Value launched = unlessPending(b, loc, i1(), [&](OpBuilder &x) {
+      Value ok = isZero(
+          x, loc, call(x, loc, "GraphLaunch", {op.getGraph(), op.getStream()}));
+      Value failed = LLVM::XOrOp::create(x, loc, ok, cst(x, loc, i1(), 1));
+      when(x, loc, failed,
+           [&](OpBuilder &w) { call(w, loc, "GetLastError", {}); });
+      return ok;
+    });
+    op.getLaunched().replaceAllUsesWith(launched);
+    op.erase();
+  }
+
+  /// Discard the call status and leave the runtime's last-error state intact.
+  void expandCall(Operation *op, StringRef suffix) {
+    OpBuilder b(op);
+    call(b, op->getLoc(), suffix, op->getOperands());
+    op->erase();
+  }
+};
+
 /// A rewrite pattern to convert gpu.alloc operations into a GPU runtime
 /// call. Currently it supports CUDA, ROCM, CPU, and XLA.
 template <bool cStyle>
@@ -5301,6 +5684,11 @@ struct ConvertPolygeistToLLVMPass
       return;
     }
     if (failed(lowerGlobalTemps(m, backend, useCStyleMemRef))) {
+      signalPassFailure();
+      return;
+    }
+    // Expand host GPU runtime operations before lowering SCF to LLVM.
+    if (!gpuModule && failed(StreamGraphExpansion(m, backend).run())) {
       signalPassFailure();
       return;
     }

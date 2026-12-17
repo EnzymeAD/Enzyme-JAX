@@ -2315,6 +2315,35 @@ ValueRange GPUWrapperOp::getSuccessorInputs(RegionSuccessor successor) {
   return ValueRange();
 }
 
+void GPUGraphCaptureOp::build(OpBuilder &builder, OperationState &result,
+                              Value stream) {
+  result.addOperands(stream);
+  result.addTypes(LLVM::LLVMPointerType::get(builder.getContext()));
+  OpBuilder::InsertionGuard g(builder);
+  Region *bodyRegion = result.addRegion();
+  builder.createBlock(bodyRegion);
+  GPUGraphCaptureOp::ensureTerminator(*bodyRegion, builder, result.location);
+}
+
+LogicalResult GPUGraphCaptureOp::verify() {
+  // Lowering splices the capture body into a branch with no block arguments.
+  if (getRegion().front().getNumArguments() != 0)
+    return emitOpError("region must not have block arguments");
+  return success();
+}
+
+LogicalResult GPUCaptureDependenciesOp::verify() {
+  if (!(*this)->getParentOfType<GPUGraphCaptureOp>())
+    return emitOpError("must be inside a gpu_graph_capture region");
+  return success();
+}
+
+LogicalResult GPUCaptureRecordOp::verify() {
+  if (!(*this)->getParentOfType<GPUGraphCaptureOp>())
+    return emitOpError("must be inside a gpu_graph_capture region");
+  return success();
+}
+
 LogicalResult fixupGetFunc(LLVM::CallOp op, OpBuilder &rewriter,
                            SmallVectorImpl<Value> &vals) {
   if (op.getCallee())
