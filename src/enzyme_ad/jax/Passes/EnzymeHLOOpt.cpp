@@ -24319,15 +24319,26 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
                                       comp, onFalse, memo, depth + 1)))
       return failure();
 
-    // Unsigned comparison on signed types matches signed ordering only when
-    // both operands are proven non-negative.
     if (auto cmpType = cmpOp.getCompareType()) {
+      // Unsigned comparison on signed types matches signed ordering only when
+      // both operands are proven non-negative.
       if (*cmpType == stablehlo::ComparisonType::UNSIGNED &&
           !cmpElemTy.isUnsigned()) {
         auto lhsRange = cmpLhs.axis.getRange();
         auto rhsRange = cmpRhs.axis.getRange();
         if (!lhsRange || !rhsRange || lhsRange->first < 0 ||
             rhsRange->first < 0)
+          return failure();
+      }
+      // Signed comparison on unsigned types matches unsigned ordering only when
+      // both operands have a zero sign bit.
+      if (*cmpType == stablehlo::ComparisonType::SIGNED &&
+          cmpElemTy.isUnsigned()) {
+        auto lhsRange = cmpLhs.axis.getRange();
+        auto rhsRange = cmpRhs.axis.getRange();
+        unsigned width = cmpElemTy.getWidth();
+        if (!lhsRange || !rhsRange || !llvm::isIntN(width, lhsRange->second) ||
+            !llvm::isIntN(width, rhsRange->second))
           return failure();
       }
     }
@@ -27866,17 +27877,37 @@ void computeTensorValueProvenanceImpl(
         continue;
       }
 
-      auto resultShape = cast<RankedTensorType>(dus.getType()).getShape();
-      auto updateShape =
-          cast<RankedTensorType>(dus.getUpdate().getType()).getShape();
+      auto resultType = cast<RankedTensorType>(dus.getType());
+      auto updateType = cast<RankedTensorType>(dus.getUpdate().getType());
+      if (!resultType.hasStaticShape() || !updateType.hasStaticShape()) {
+        addSelfProvenance(value, provenanceInfo2);
+        continue;
+      }
+      auto resultShape = resultType.getShape();
+      auto updateShape = updateType.getShape();
       size_t rank = resultShape.size();
 
-      // Try to extract constant start indices for each dimension
+      // Try to extract constant start indices for each dimension, clamping to
+      // [0, resultShape[i] - updateShape[i]] per StableHLO DUS semantics.
       SmallVector<std::optional<int64_t>> constantStarts(rank);
       for (size_t i = 0; i < rank; i++) {
+        int64_t maxStart = resultShape[i] - updateShape[i];
+        if (maxStart == 0) {
+          constantStarts[i] = 0;
+          continue;
+        }
         DenseIntElementsAttr startAttr;
         if (matchPattern(dus.getStartIndices()[i], m_Constant(&startAttr))) {
-          constantStarts[i] = (*startAttr.begin()).getSExtValue();
+          APInt rawValue = *startAttr.begin();
+          if (startAttr.getElementType().isUnsignedInteger()) {
+            uint64_t unsignedStart = rawValue.getZExtValue();
+            constantStarts[i] = unsignedStart >= static_cast<uint64_t>(maxStart)
+                                    ? maxStart
+                                    : static_cast<int64_t>(unsignedStart);
+          } else {
+            constantStarts[i] =
+                std::clamp<int64_t>(rawValue.getSExtValue(), 0, maxStart);
+          }
         }
       }
 

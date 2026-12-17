@@ -1531,23 +1531,34 @@ SeparableIndexExpr::getRange() const {
   return std::make_pair(*minVal, *maxVal);
 }
 
-/// Returns true if `[lowerBound, upperBound]` fits without wrapping in an
-/// `IndexType` or signed `IntegerType` of width in `[2, 64]`, optionally
-/// requiring `lowerBound >= 0`.
-static bool fitsIndexIntType(Type type, int64_t lowerBound, int64_t upperBound,
-                             bool requireNonNegative) {
+/// Returns the integer bit width of `type` (`64` for `IndexType`), or
+/// `std::nullopt` if `type` is not an `IndexType` or signless `IntegerType` of
+/// width in `[2, 64]`.
+static std::optional<unsigned> getSupportedIndexIntWidth(Type type) {
   unsigned width = 0;
   if (isa<IndexType>(type))
     width = 64;
-  else if (auto intType = dyn_cast<IntegerType>(type))
+  else if (auto intType = dyn_cast<IntegerType>(type);
+           intType && intType.isSignless())
     width = intType.getWidth();
   else
-    return false;
+    return std::nullopt;
   if (width <= 1 || width > 64)
+    return std::nullopt;
+  return width;
+}
+
+/// Returns true if `[lowerBound, upperBound]` fits without wrapping in an
+/// `IndexType` or signless `IntegerType` of width in `[2, 64]`, optionally
+/// requiring `lowerBound >= 0`.
+static bool fitsIndexIntType(Type type, int64_t lowerBound, int64_t upperBound,
+                             bool requireNonNegative) {
+  std::optional<unsigned> width = getSupportedIndexIntWidth(type);
+  if (!width)
     return false;
   if (requireNonNegative && lowerBound < 0)
     return false;
-  return llvm::isIntN(width, lowerBound) && llvm::isIntN(width, upperBound);
+  return llvm::isIntN(*width, lowerBound) && llvm::isIntN(*width, upperBound);
 }
 
 /// Adds two separable index expressions, merging unclamped terms on shared IVs.
@@ -1842,7 +1853,7 @@ analyzeSeparableIndex(Value value, const ParallelContext &pc,
 
   APInt constVal;
   if (matchPattern(value, m_ConstantInt(&constVal))) {
-    if (constVal.getBitWidth() > 64)
+    if (constVal.getBitWidth() == 0 || constVal.getBitWidth() > 64)
       return cache(std::nullopt);
     return cache(SeparableIndexExpr::fromConst(constVal.getSExtValue()));
   }
@@ -1922,10 +1933,13 @@ analyzeSeparableIndex(Value value, const ParallelContext &pc,
   }
 
   if (auto shlOp = dyn_cast<arith::ShLIOp>(defOp)) {
+    std::optional<unsigned> width = getSupportedIndexIntWidth(value.getType());
+    if (!width)
+      return cache(std::nullopt);
     auto lhs = analyzeSeparableIndex(shlOp.getLhs(), pc, memo, depth + 1);
     auto rhs = analyzeSeparableIndex(shlOp.getRhs(), pc, memo, depth + 1);
     if (!lhs || !rhs || !rhs->terms.empty() || rhs->constant < 0 ||
-        rhs->constant >= 63)
+        rhs->constant >= 63 || rhs->constant >= static_cast<int64_t>(*width))
       return cache(std::nullopt);
     auto scaled = mulSeparable(*lhs, int64_t{1} << rhs->constant);
     if (scaled)
@@ -1990,16 +2004,14 @@ analyzeSeparableIndex(Value value, const ParallelContext &pc,
     if (!lhsExpr || !rhsExpr || !trueExpr || !falseExpr)
       return cache(std::nullopt);
 
-    if (isUnsigned) {
-      auto lhsRange = lhsExpr->getRange();
-      auto rhsRange = rhsExpr->getRange();
-      if (!lhsRange || !rhsRange ||
-          !fitsIndexIntType(cmpOp.getLhs().getType(), lhsRange->first,
-                            lhsRange->second, /*requireNonNegative=*/true) ||
-          !fitsIndexIntType(cmpOp.getRhs().getType(), rhsRange->first,
-                            rhsRange->second, /*requireNonNegative=*/true))
-        return cache(std::nullopt);
-    }
+    auto lhsRange = lhsExpr->getRange();
+    auto rhsRange = rhsExpr->getRange();
+    if (!lhsRange || !rhsRange ||
+        !fitsIndexIntType(cmpOp.getLhs().getType(), lhsRange->first,
+                          lhsRange->second, isUnsigned) ||
+        !fitsIndexIntType(cmpOp.getRhs().getType(), rhsRange->first,
+                          rhsRange->second, isUnsigned))
+      return cache(std::nullopt);
 
     Value commonIV = nullptr;
     int64_t numIters = 1;
@@ -2061,6 +2073,8 @@ analyzeSeparableIndex(Value value, const ParallelContext &pc,
     auto lhsRange = lhs->getRange();
     if (!lhsRange ||
         !fitsIndexIntType(value.getType(), lhsRange->first, lhsRange->second,
+                          /*requireNonNegative=*/true) ||
+        !fitsIndexIntType(value.getType(), rhs->constant, rhs->constant,
                           /*requireNonNegative=*/true))
       return cache(std::nullopt);
     auto divRem = divRemSeparable(*lhs, rhs->constant);

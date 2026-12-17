@@ -20,6 +20,7 @@
 
 #include <gtest/gtest.h>
 #include <iterator>
+#include <limits>
 
 namespace mlir::enzyme {
 namespace {
@@ -251,6 +252,59 @@ TEST_F(HasCompatibleShardingTest, MhloSingleValueAndMultiResultConservative) {
   // Unannotated multi-result ops remain compatible with unannotated values.
   EXPECT_TRUE(hasCompatibleSharding(pairPlain->getResult(0), plain));
   EXPECT_TRUE(hasCompatibleSharding(plain, pairSharded->getResult(0)));
+}
+
+TEST(ClampedAffineAxisTest, NormalizeCollapsesEqualBoundsBeforeOverflow) {
+  ClampedAffineAxis axis{/*numIters=*/10,
+                         /*stride=*/std::numeric_limits<int64_t>::max(),
+                         /*offset=*/0, /*minBound=*/7, /*maxBound=*/7};
+  EXPECT_TRUE(succeeded(axis.normalize()));
+  EXPECT_TRUE(axis.isConstant());
+  EXPECT_EQ(axis.offset, 7);
+  EXPECT_FALSE(axis.minBound.has_value());
+  EXPECT_FALSE(axis.maxBound.has_value());
+}
+
+TEST(ClampedAffineAxisTest, GetRangeClampsUnnormalizedAndRejectsInverted) {
+  ClampedAffineAxis inverted{/*numIters=*/4, /*stride=*/0, /*offset=*/3,
+                             /*minBound=*/5, /*maxBound=*/2};
+  EXPECT_FALSE(inverted.getRange().has_value());
+
+  ClampedAffineAxis unnormalizedConst{/*numIters=*/4, /*stride=*/0,
+                                      /*offset=*/-3, /*minBound=*/0,
+                                      /*maxBound=*/5};
+  auto clampedRange = unnormalizedConst.getRange();
+  ASSERT_TRUE(clampedRange.has_value());
+  EXPECT_EQ(clampedRange->first, 0);
+  EXPECT_EQ(clampedRange->second, 0);
+}
+
+TEST(ClampedAffineAxisTest, AddAndMulConstLeaveAxisUnchangedOnOverflow) {
+  const int64_t maxI64 = std::numeric_limits<int64_t>::max();
+  ClampedAffineAxis validAdd{/*numIters=*/4, /*stride=*/2,
+                             /*offset=*/maxI64 - 6, /*minBound=*/std::nullopt,
+                             /*maxBound=*/std::nullopt};
+  ASSERT_TRUE(succeeded(validAdd.normalize()));
+  ClampedAffineAxis beforeAdd = validAdd;
+  EXPECT_TRUE(failed(validAdd.addConst(1)));
+  EXPECT_EQ(validAdd, beforeAdd);
+
+  ClampedAffineAxis validMul{/*numIters=*/4, /*stride=*/maxI64 / 4,
+                             /*offset=*/0, /*minBound=*/std::nullopt,
+                             /*maxBound=*/std::nullopt};
+  ASSERT_TRUE(succeeded(validMul.normalize()));
+  ClampedAffineAxis beforeMul = validMul;
+  EXPECT_TRUE(failed(validMul.mulConst(2)));
+  EXPECT_EQ(validMul, beforeMul);
+}
+
+TEST(ClampedAffineAxisTest, RejectsInvalidNumIters) {
+  ClampedAffineAxis invalid{/*numIters=*/0, /*stride=*/1, /*offset=*/0,
+                            /*minBound=*/std::nullopt,
+                            /*maxBound=*/std::nullopt};
+  EXPECT_TRUE(failed(invalid.mulConst(0)));
+  EXPECT_TRUE(failed(invalid.applyLowerClamp(0)));
+  EXPECT_TRUE(failed(invalid.applyUpperClamp(0)));
 }
 
 } // namespace

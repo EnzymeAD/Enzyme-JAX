@@ -4973,16 +4973,17 @@ LogicalResult mlir::enzyme::ClampedAffineAxis::normalize() {
     return failure();
   if (minBound && maxBound && *minBound > *maxBound)
     return failure();
+  if (minBound && maxBound && *minBound == *maxBound) {
+    *this = constant(*minBound, numIters);
+    return success();
+  }
   if (stride == 0 || numIters == 1) {
     int64_t clampedValue = offset;
     if (minBound && clampedValue < *minBound)
       clampedValue = *minBound;
     if (maxBound && clampedValue > *maxBound)
       clampedValue = *maxBound;
-    stride = 0;
-    offset = clampedValue;
-    minBound = std::nullopt;
-    maxBound = std::nullopt;
+    *this = constant(clampedValue, numIters);
     return success();
   }
   APInt wideEnd =
@@ -4999,23 +5000,11 @@ LogicalResult mlir::enzyme::ClampedAffineAxis::normalize() {
     maxBound = std::nullopt;
 
   if (minBound && *minBound >= rawMax) {
-    int64_t clampedValue = *minBound;
-    if (maxBound && clampedValue > *maxBound)
-      clampedValue = *maxBound;
-    stride = 0;
-    offset = clampedValue;
-    minBound = std::nullopt;
-    maxBound = std::nullopt;
+    *this = constant(*minBound, numIters);
     return success();
   }
   if (maxBound && *maxBound <= rawMin) {
-    int64_t clampedValue = *maxBound;
-    if (minBound && clampedValue < *minBound)
-      clampedValue = *minBound;
-    stride = 0;
-    offset = clampedValue;
-    minBound = std::nullopt;
-    maxBound = std::nullopt;
+    *this = constant(*maxBound, numIters);
     return success();
   }
   return success();
@@ -5042,15 +5031,19 @@ std::optional<std::pair<int64_t, int64_t>>
 mlir::enzyme::ClampedAffineAxis::getRange() const {
   if (numIters < 1)
     return std::nullopt;
-  if (stride == 0)
-    return std::make_pair(offset, offset);
-  APInt wideEnd =
-      toWideAPInt(offset) + toWideAPInt(stride) * toWideAPInt(numIters - 1);
-  std::optional<int64_t> endVal = wideEnd.trySExtValue();
-  if (!endVal)
+  if (minBound && maxBound && *minBound > *maxBound)
     return std::nullopt;
-  int64_t rangeMin = std::min(offset, *endVal);
-  int64_t rangeMax = std::max(offset, *endVal);
+  int64_t rangeMin = offset;
+  int64_t rangeMax = offset;
+  if (stride != 0 && numIters > 1) {
+    APInt wideEnd =
+        toWideAPInt(offset) + toWideAPInt(stride) * toWideAPInt(numIters - 1);
+    std::optional<int64_t> endVal = wideEnd.trySExtValue();
+    if (!endVal)
+      return std::nullopt;
+    rangeMin = std::min(offset, *endVal);
+    rangeMax = std::max(offset, *endVal);
+  }
   if (minBound) {
     rangeMin = std::max(rangeMin, *minBound);
     rangeMax = std::max(rangeMax, *minBound);
@@ -5080,18 +5073,18 @@ LogicalResult mlir::enzyme::ClampedAffineAxis::addConst(int64_t delta) {
     if (!newMax)
       return failure();
   }
-  offset = *newOffset;
-  minBound = newMin;
-  maxBound = newMax;
-  return normalize();
+  ClampedAffineAxis updated{numIters, stride, *newOffset, newMin, newMax};
+  if (failed(updated.normalize()))
+    return failure();
+  *this = updated;
+  return success();
 }
 
 LogicalResult mlir::enzyme::ClampedAffineAxis::mulConst(int64_t factor) {
+  if (numIters < 1)
+    return failure();
   if (factor == 0) {
-    stride = 0;
-    offset = 0;
-    minBound = std::nullopt;
-    maxBound = std::nullopt;
+    *this = constant(0, numIters);
     return success();
   }
   APInt wideFactor = toWideAPInt(factor);
@@ -5127,21 +5120,20 @@ LogicalResult mlir::enzyme::ClampedAffineAxis::mulConst(int64_t factor) {
         return failure();
     }
   }
-  stride = *newStride;
-  offset = *newOffset;
-  minBound = newMin;
-  maxBound = newMax;
-  return normalize();
+  ClampedAffineAxis updated{numIters, *newStride, *newOffset, newMin, newMax};
+  if (failed(updated.normalize()))
+    return failure();
+  *this = updated;
+  return success();
 }
 
 LogicalResult
 mlir::enzyme::ClampedAffineAxis::applyLowerClamp(int64_t lowerBound) {
+  if (numIters < 1)
+    return failure();
   // max(min(x, upper), lower) collapses to `lower` when `lower >= upper`.
   if (maxBound && lowerBound >= *maxBound) {
-    stride = 0;
-    offset = lowerBound;
-    minBound = std::nullopt;
-    maxBound = std::nullopt;
+    *this = constant(lowerBound, numIters);
     return success();
   }
   if (isConstant()) {
@@ -5154,12 +5146,11 @@ mlir::enzyme::ClampedAffineAxis::applyLowerClamp(int64_t lowerBound) {
 
 LogicalResult
 mlir::enzyme::ClampedAffineAxis::applyUpperClamp(int64_t upperBound) {
+  if (numIters < 1)
+    return failure();
   // min(max(x, lower), upper) collapses to `upper` when `upper <= lower`.
   if (minBound && upperBound <= *minBound) {
-    stride = 0;
-    offset = upperBound;
-    minBound = std::nullopt;
-    maxBound = std::nullopt;
+    *this = constant(upperBound, numIters);
     return success();
   }
   if (isConstant()) {
