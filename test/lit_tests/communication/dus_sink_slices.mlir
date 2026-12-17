@@ -448,6 +448,25 @@ func.func @pad_of_levels(%a: tensor<20x16xf32> {sdy.sharding = #sdy.sharding<@me
 
 // -----
 
+// A pad sharded differently from its operand, which is replicated: the mask
+// and the select that replace the pad take the pad's sharding, not that of
+// the operand.
+sdy.mesh @mesh = <["x"=2]>
+func.func @pad_replicated_operand(%a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> tensor<16xf32> {
+  %zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %s = stablehlo.slice %a [1:15] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}]>]>} : (tensor<16xf32>) -> tensor<14xf32>
+  %p = stablehlo.pad %s, %zero, low = [1], high = [1], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<14xf32>, tensor<f32>) -> tensor<16xf32>
+  return %p : tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @pad_replicated_operand
+// CHECK-NOT: stablehlo.pad
+// CHECK: stablehlo.iota dim = 0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>}
+// CHECK: %[[P:.+]] = stablehlo.select %{{.+}}, %arg0, %{{.+}} {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>}
+// CHECK-NEXT: return %[[P]]
+
+// -----
+
 // Two updates of the same window computed from the same shifted reads of
 // four levels of a field. The reads stay inside the field, so no widening
 // of it is needed, but their windows move: the four levels are taken first
@@ -560,3 +579,34 @@ func.func @concat_largest_outer_widens(
 // CHECK: %[[SL:.+]] = stablehlo.slice %[[CAT]] [0:4, 2:20]
 // CHECK: %[[RES:.+]] = stablehlo.dynamic_update_slice %[[DST]], %[[SL]]
 // CHECK: return %[[RES]]
+
+// -----
+
+// The field is an argument of a while that carries no sharding itself: the
+// argument takes the sharding of the operand it is initialized from, so the
+// shifted read still moves down to the DUS and the rotation is sharded.
+sdy.mesh @mesh = <["x"=2]>
+func.func @while_argument(%a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<16xf32> {
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  %res:2 = stablehlo.while(%i = %c0, %it = %a) : tensor<i32>, tensor<16xf32>
+    cond {
+      %cond = stablehlo.compare LT, %i, %c1 : (tensor<i32>, tensor<i32>) -> tensor<i1>
+      stablehlo.return %cond : tensor<i1>
+    } do {
+      %ni = stablehlo.add %i, %c1 : tensor<i32>
+      %s = stablehlo.slice %it [1:16] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<15xf32>
+      %u = stablehlo.negate %s {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<15xf32>
+      %d = stablehlo.dynamic_update_slice %it, %u, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>, tensor<15xf32>, tensor<i32>) -> tensor<16xf32>
+      stablehlo.return %ni, %d : tensor<i32>, tensor<16xf32>
+    }
+  return %res#1 : tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @while_argument
+// CHECK: stablehlo.while(%{{.+}} = %{{.+}}, %[[IT:.+]] = %arg0)
+// CHECK: do {
+// CHECK: %[[ROT:.+]] = "enzymexla.rotate"(%[[IT]]) <{amount = 1 : i32, dimension = 0 : i32}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<16xf32>
+// CHECK: %[[NEG:.+]] = stablehlo.negate %[[ROT]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<16xf32>
+// CHECK: %[[W:.+]] = stablehlo.slice %[[NEG]] [0:15]
+// CHECK: stablehlo.dynamic_update_slice %[[IT]], %[[W]]
