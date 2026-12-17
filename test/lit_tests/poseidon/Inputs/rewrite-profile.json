@@ -8,8 +8,9 @@
                   "sensitivity": {"SumSens": 1, "SumGrad": 1, "SumAbsGrad": 1, "NonFinite": 0}},
   "unobserved/0": {"ranges": {"x0": [1, 2]},
                    "sensitivity": {"SumSens": 0, "SumGrad": 0, "SumAbsGrad": 0, "NonFinite": 0}},
-  "underflowing/0": {"ranges": {"x0": [-1000, -88], "x1": [-1000, -88]},
-                     "sensitivity": {"SumSens": 0, "SumGrad": 0, "SumAbsGrad": 0, "NonFinite": 4}},
+  "nonfinite_output/0": {"ranges": {"x0": [1e20, 1e30]},
+                         "sensitivity": {"SumSens": 0, "SumGrad": 0, "SumAbsGrad": 0,
+                                         "NonFinite": 4}},
   "missing/0": {"ranges": {"x0": [0, 1]},
                 "sensitivity": {"SumSens": 1, "SumGrad": 1, "SumAbsGrad": 1, "NonFinite": 0}}
 }

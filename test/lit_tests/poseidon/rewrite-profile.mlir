@@ -47,14 +47,12 @@ func.func @unobserved(%x: tensor<4xf64>) -> tensor<4xf64> {
   return %1 : tensor<4xf64>
 }
 
-func.func @underflowing(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
-  %0 = stablehlo.exponential %a : tensor<4xf32>
-  %1 = stablehlo.exponential %b : tensor<4xf32>
-  %2 = stablehlo.add %0, %1 : tensor<4xf32>
-  // expected-remark@below {{(FPCore (x0 x1) :name "underflowing/0" :precision binary32 :pre (and (<= -1000 x0 -88) (<= -1000 x1 -88)) (log (+ (exp x0) (exp x1))))}}
-  // expected-remark@below {{poseidon-rewrite: underflowing/0: SumSens 0, SumGrad 0, SumAbsGrad 0, NonFinite 4}}
-  %3 = stablehlo.log %2 : tensor<4xf32>
-  return %3 : tensor<4xf32>
+func.func @nonfinite_output(%x: tensor<4xf32>) -> tensor<4xf32> {
+  %0 = stablehlo.multiply %x, %x : tensor<4xf32>
+  // expected-remark@below {{(FPCore (x0) :name "nonfinite_output/0" :precision binary32 :pre (<= 1.00000002e+20 x0 1.00000002e+30) (/ (* x0 x0) x0))}}
+  // expected-remark@below {{poseidon-rewrite: nonfinite_output/0: SumSens 0, SumGrad 0, SumAbsGrad 0, NonFinite 4}}
+  %1 = stablehlo.divide %0, %x : tensor<4xf32>
+  return %1 : tensor<4xf32>
 }
 
 // -----

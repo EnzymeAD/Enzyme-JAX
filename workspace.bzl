@@ -14,7 +14,7 @@ OVERRIDE_ENZYME_PATH = ""
 # Poseidon's MLIR passes are on an Enzyme branch that is not on main yet
 # (EnzymeAD/Enzyme#4232). They are fetched with Enzyme, as @poseidon, and only
 # Poseidon's targets are built from this commit.
-POSEIDON_COMMIT = "cb0dafc5ad0a84db4ecee9f4e2b37931358cdfd3"
+POSEIDON_COMMIT = "6b1d478090115bfe5feb7e95db63ad6df894867e"
 POSEIDON_SHA256 = ""
 
 # If the empty string this will automatically use the commit above
