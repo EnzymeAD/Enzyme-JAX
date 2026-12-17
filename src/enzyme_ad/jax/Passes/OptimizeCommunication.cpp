@@ -6117,13 +6117,65 @@ struct DUSSinkSlicesComm
         if (along && (lo < 0 || hi < 0))
           return nullptr;
         SmallVector<Value> operands;
-        int64_t last = concat.getNumOperands() - 1;
-        for (auto [i, operand] : llvm::enumerate(concat.getOperands())) {
-          Value w = widen(operand, dim, (!along || i == 0) ? lo : 0,
-                          (!along || (int64_t)i == last) ? hi : 0);
-          if (!w)
-            return nullptr;
-          operands.push_back(w);
+        if (!along) {
+          for (Value operand : concat.getOperands()) {
+            Value w = widen(operand, dim, lo, hi);
+            if (!w)
+              return nullptr;
+            operands.push_back(w);
+          }
+        } else {
+          int64_t last = concat.getNumOperands() - 1;
+          int64_t maxDimSize = 0;
+          for (Value operand : concat.getOperands())
+            maxDimSize = std::max(
+                maxDimSize,
+                cast<RankedTensorType>(operand.getType()).getDimSize(dim));
+          auto makeZeroMargin = [&](int64_t width) -> Value {
+            SmallVector<int64_t> shape(ty.getShape());
+            shape[dim] = width;
+            auto marginTy = RankedTensorType::get(shape, ty.getElementType());
+            auto zeroAttr =
+                dyn_cast_or_null<ElementsAttr>(rewriter.getZeroAttr(marginTy));
+            if (!zeroAttr)
+              return nullptr;
+            Value zero = stablehlo::ConstantOp::create(rewriter, loc, zeroAttr);
+            copySharding(v, zero);
+            return finish(zero);
+          };
+          for (auto [i, operand] : llvm::enumerate(concat.getOperands())) {
+            int64_t leftMargin = (i == 0) ? lo : 0;
+            int64_t rightMargin = ((int64_t)i == last) ? hi : 0;
+            if (leftMargin == 0 && rightMargin == 0) {
+              operands.push_back(operand);
+              continue;
+            }
+            // Only widen an outer operand when it has the largest extent along
+            // the concat dim; pad narrow boundary pieces with zero-margin
+            // constants instead to avoid synthesizing padding or shifting inner
+            // DUS indices on them.
+            if (cast<RankedTensorType>(operand.getType()).getDimSize(dim) ==
+                maxDimSize) {
+              Value w = widen(operand, dim, leftMargin, rightMargin);
+              if (!w)
+                return nullptr;
+              operands.push_back(w);
+              continue;
+            }
+            if (leftMargin > 0) {
+              Value margin = makeZeroMargin(leftMargin);
+              if (!margin)
+                return nullptr;
+              operands.push_back(margin);
+            }
+            operands.push_back(operand);
+            if (rightMargin > 0) {
+              Value margin = makeZeroMargin(rightMargin);
+              if (!margin)
+                return nullptr;
+              operands.push_back(margin);
+            }
+          }
         }
         res = stablehlo::ConcatenateOp::create(rewriter, loc, operands,
                                                concat.getDimension());
