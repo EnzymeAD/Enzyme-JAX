@@ -60,3 +60,8 @@ if getattr(config, "enable_triton", True):
 if "PYTHONPATH" in os.environ:
     config.environment["PYTHONPATH"] = os.environ["PYTHONPATH"]
 config.substitutions.append(("python", sys.executable))
+
+# The Herbie that poseidon-rewrite runs in tests that need a real one.
+if "POSEIDON_HERBIE" in os.environ:
+    config.available_features.add("herbie")
+    config.substitutions.append(("%herbie", os.environ["POSEIDON_HERBIE"]))

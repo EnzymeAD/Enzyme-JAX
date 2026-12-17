@@ -4,6 +4,7 @@
 #include "mlir/Dialect/LLVMIR/Transforms/InlinerInterfaceImpl.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 
+#include "src/enzyme_ad/jax/Implementations/StableHLOFPCoreInterfaceImpl.h"
 #include "src/enzyme_ad/jax/Implementations/XLADerivatives.h"
 
 #include "Dialect/Dialect.h"
@@ -13,6 +14,7 @@
 #include "Enzyme/MLIR/Dialect/Ops.h"
 #include "Enzyme/MLIR/Implementations/CoreDialectsAutoDiffImplementations.h"
 #include "Enzyme/MLIR/Passes/Passes.h"
+#include "Poseidon/MLIR/Passes.h"
 
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
 #include "mlir/Conversion/ComplexToLLVM/ComplexToLLVM.h"
@@ -347,6 +349,7 @@ void loadAllRegisteredDialects(mlir::MLIRContext &context) {
 
 void registerInterfaces(mlir::DialectRegistry &registry) {
   mlir::enzyme::registerXLAAutoDiffInterfaces(registry);
+  mlir::enzyme::registerStableHLOFPCoreInterface(registry);
 
   mlir::func::registerInlinerExtension(registry);
   mlir::LLVM::registerInlinerInterface(registry);
@@ -393,6 +396,7 @@ void initializePasses() {
   registerEnzymePasses();
   enzyme::registerenzymexlaPasses();
   mlir::enzyme::tessera::registertesseraPasses();
+  mlir::poseidon::registerPoseidonPasses();
   mlir::enzyme::perfify::registerperfifyPasses();
   mlir::comm::registercommPasses();
 
