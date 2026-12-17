@@ -2,6 +2,7 @@
 #include "Enzyme/MLIR/Passes/EnzymeBatchPass.h"
 #include "mhlo/IR/hlo_ops.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "src/enzyme_ad/jax/Dialect/Dialect.h"
@@ -252,6 +253,9 @@ struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
                       rank_input),
         /*output_operand_aliases*/ rewriter.getArrayAttr(aliases),
         /*result_tilings*/ nullptr);
+    if (rank_input > 2)
+      attachBatchShardingToCustomCall(
+          cusolver_call_op, type_input.getShape().drop_back(2));
 
     rewriter.replaceAllUsesWith(op.getResult(0), cusolver_call_op.getResult(0));
     rewriter.replaceAllUsesWith(op.getResult(1), cusolver_call_op.getResult(1));
@@ -726,6 +730,9 @@ struct OrgqrOpLowering : public OpRewritePattern<enzymexla::OrgqrOp> {
                       rank_input),
         /*output_operand_aliases*/ rewriter.getArrayAttr(aliases),
         /*result_tilings*/ nullptr);
+    if (rank_input > 2)
+      attachBatchShardingToCustomCall(
+          cusolver_call_op, type_input.getShape().drop_back(2));
 
     rewriter.replaceAllUsesWith(op.getResult(), cusolver_call_op.getResult(0));
     rewriter.eraseOp(op);
@@ -1824,6 +1831,9 @@ private:
             op.getContext(), std::vector<int64_t>{0}, 0,
             std::vector<int64_t>{})}),
         /*result_tilings*/ nullptr);
+    if (inputRank > 2)
+      attachBatchShardingToCustomCall(
+          gpusolverGetrfFFI, inputType.getShape().drop_back(2));
 
     // unused custom call not getting optimized away. so adding a manual
     // check
@@ -1863,6 +1873,9 @@ private:
                         inputRank),
           /*output_operand_aliases*/ nullptr,
           /*result_tilings*/ nullptr);
+      if (inputRank > 2)
+        attachBatchShardingToCustomCall(
+            permutation, inputType.getShape().drop_back(2));
       auto permutationOnes = stablehlo::ConstantOp::create(
           rewriter, op.getLoc(), permutationCuSolverType,
           cast<ElementsAttr>(makeAttr(permutationCuSolverType, 1)));
@@ -2553,6 +2566,9 @@ LogicalResult lowerSVDAlgorithmGPU(OpTy op, PatternRewriter &rewriter,
       getSHLOLayout(rewriter, ranks_results, isColMajorArrOutputs, rank_input),
       /*output_operand_aliases*/ rewriter.getArrayAttr(aliases),
       /*result_tilings*/ nullptr);
+  if (rank_input > 2)
+    attachBatchShardingToCustomCall(
+        gpusolverCallOp, type_input.getShape().drop_back(2));
 
   auto info = stablehlo::ConvertOp::create(rewriter, op.getLoc(),
                                            op.getResult(3).getType(),
@@ -3193,6 +3209,9 @@ private:
               op.getContext(), std::vector<int64_t>{}, 3,
               std::vector<int64_t>{})}),
           /*result_tilings*/ nullptr);
+      if (bRank > 2)
+        attachBatchShardingToCustomCall(gtsv2FFI,
+                                        bType.getShape().drop_back(2));
       solution = gtsv2FFI.getResult(0);
     }
 

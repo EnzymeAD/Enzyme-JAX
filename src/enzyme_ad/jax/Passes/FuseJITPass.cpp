@@ -11,6 +11,7 @@
 #include "src/enzyme_ad/jax/Dialect/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
 #include "src/enzyme_ad/jax/Passes/JITCallOrdering.h"
+#include "shardy/dialect/sdy/ir/constants.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -79,9 +80,10 @@ static std::string buildFusedName(ArrayRef<enzymexla::JITCallOp> fusionCalls) {
 
 static FailureOr<LLVM::LLVMFuncOp>
 lookupFusionFunction(ModuleOp module, enzymexla::JITCallOp call) {
-  // Backend config is opaque, and argument/result attrs need slot remapping.
+  // Backend config is opaque, sharding rules require factor remapping, and
+  // argument/result attrs need slot remapping.
   if (!call.getBackendConfig().empty() || call.getArgAttrsAttr() ||
-      call.getResAttrsAttr())
+      call.getResAttrsAttr() || call->hasAttr(sdy::kShardingRuleAttr))
     return failure();
 
   // Fusion currently supports single-block, pointer-only, void wrappers.

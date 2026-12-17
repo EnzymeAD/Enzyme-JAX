@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <cstring>
 #include <string_view>
 
@@ -25,11 +26,11 @@ namespace ffi = xla::ffi;
 template <bool withError> struct CallInfo;
 
 template <> struct CallInfo<false> {
-  void (*run)(const void **);
+  void (*run)(const void **, const int64_t *const *);
 };
 
 template <> struct CallInfo<true> {
-  char *(*run)(const void **);
+  char *(*run)(const void **, const int64_t *const *);
 };
 
 template <bool withError>
@@ -44,19 +45,21 @@ static ffi::Error execute(std::string_view attr, ffi::RemainingArgs args,
 
   // Results alias operands, so the jitted function only takes the operands.
   size_t numargs = args.size();
-  const void *ptrs[numargs];
+  const void *ptrs[numargs ? numargs : 1];
+  const int64_t *dims[numargs ? numargs : 1];
   for (size_t i = 0; i < numargs; i++) {
     auto buf = args.get<ffi::AnyBuffer>(i);
     if (!buf.has_value())
       return buf.error();
     ptrs[i] = buf->untyped_data();
+    dims[i] = buf->dimensions().begin();
   }
 
   if constexpr (withError) {
-    if (char *err = enzymexla::noCfiCall(cinfo.run, ptrs))
+    if (char *err = enzymexla::noCfiCall(cinfo.run, ptrs, dims))
       return ffi::Error::Internal(err);
   } else {
-    enzymexla::noCfiCall(cinfo.run, ptrs);
+    enzymexla::noCfiCall(cinfo.run, ptrs, dims);
   }
 
   return ffi::Error::Success();

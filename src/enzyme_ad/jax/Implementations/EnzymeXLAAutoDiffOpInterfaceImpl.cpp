@@ -23,6 +23,10 @@
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "shardy/dialect/sdy/ir/constants.h"
+#include "shardy/dialect/sdy/ir/dialect.h"
+#include "src/enzyme_ad/jax/Passes/JITCallOrdering.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -1199,6 +1203,17 @@ struct JITCallOpBatchInterface
         op, op.getFnAttr());
     if (!callee || callee.getNumArguments() != op.getInputs().size())
       return failure();
+    // Nested loop-batching of a wrapper that queries runtime dimensions of its
+    // arguments is not supported directly: the inner wrapper's arguments would
+    // no longer be entry-point arguments and inner batch dimensions could be
+    // sharded independently of the outer loop's static stride. Fall back to
+    // genericCreateBatch.
+    if (callee
+            ->walk([](enzymexla::GetArgDimOp) {
+              return WalkResult::interrupt();
+            })
+            .wasInterrupted())
+      return failure();
     if (auto llvmCallee = dyn_cast<LLVM::LLVMFuncOp>(*callee)) {
       if (llvmCallee.isVarArg() ||
           !isa<LLVM::LLVMVoidType>(
@@ -1276,9 +1291,17 @@ struct JITCallOpBatchInterface
       batchedLayouts.push_back(builder.getIndexTensorAttr(batchedLayout));
     }
 
-    FunctionOpInterface wrapper =
-        createLoopWrapper(builder, callee, batchSizes, numSlices, invariant,
-                          sliceSizes, addressSpaces, op.getLoc());
+    std::optional<unsigned> firstBatchedArg;
+    for (auto [i, isInv] : llvm::enumerate(invariant)) {
+      if (!isInv) {
+        firstBatchedArg = i;
+        break;
+      }
+    }
+
+    FunctionOpInterface wrapper = createLoopWrapper(
+        builder, callee, batchSizes, numSlices, invariant, sliceSizes,
+        addressSpaces, firstBatchedArg, op.getLoc());
 
     SmallVector<Value> inputs;
     for (auto [input, isInvariant] : llvm::zip_equal(op.getInputs(), invariant))
@@ -1300,6 +1323,19 @@ struct JITCallOpBatchInterface
         op.getArgAttrsAttr(), op.getResAttrsAttr(),
         op.getOutputOperandAliasesAttr(), op.getXlaSideEffectFreeAttr());
     newOp->setDiscardableAttrs(op->getDiscardableAttrDictionary());
+    newOp->removeAttr(sdy::kShardingRuleAttr);
+
+    bool isBatchShardable =
+        firstBatchedArg.has_value() &&
+        !op->hasAttr(kRequireJITOrderingAttrName) &&
+        (op.getXlaSideEffectFreeAttr() || isMemoryEffectFree(op)) &&
+        op->getContext()->getLoadedDialect<sdy::SdyDialect>() != nullptr;
+    if (isBatchShardable) {
+      if (auto rule = enzyme::buildBatchShardingRule(
+              op->getContext(), newOp.getOperandTypes(),
+              newOp.getResultTypes(), batchSizes, invariant))
+        newOp->setAttr(sdy::kShardingRuleAttr, rule);
+    }
 
     for (auto [oldRes, newRes] :
          llvm::zip_equal(op->getResults(), newOp->getResults()))
@@ -1308,14 +1344,18 @@ struct JITCallOpBatchInterface
   }
 
   // Creates, next to `callee`, a function taking the batched buffers of the
-  // arguments of `callee` and calling `callee` `numSlices` times, offsetting
-  // argument `i` by `sliceSizes[i]` bytes from one call to the next. Argument
-  // `i` is instead passed as is to every call if `invariant[i]`.
+  // arguments of `callee` and calling `callee` once per slice in the local
+  // batch, offsetting argument `i` by `sliceSizes[i]` bytes from one call to
+  // the next. Argument `i` is instead passed as is to every call if
+  // `invariant[i]`. When `firstBatchedArg` is present, the trip count is
+  // computed dynamically from the runtime batch dimensions of that argument so
+  // SPMD-partitioned shards iterate only over their local slice count.
   static FunctionOpInterface
   createLoopWrapper(OpBuilder &builder, FunctionOpInterface callee,
                     ArrayRef<int64_t> batchSizes, int64_t numSlices,
                     ArrayRef<bool> invariant, ArrayRef<int64_t> sliceSizes,
-                    ArrayRef<unsigned> addressSpaces, Location loc) {
+                    ArrayRef<unsigned> addressSpaces,
+                    std::optional<unsigned> firstBatchedArg, Location loc) {
     OpBuilder::InsertionGuard guard(builder);
     builder.clearInsertionPoint();
 
@@ -1370,11 +1410,31 @@ struct JITCallOpBatchInterface
       bases.push_back(base);
     }
 
-    auto loop = affine::AffineForOp::create(builder, loc, 0, numSlices);
-
-    builder.setInsertionPointToStart(loop.getBody());
-    Value iv = arith::IndexCastOp::create(builder, loc, builder.getI64Type(),
-                                          loop.getInductionVar());
+    Value iv;
+    if (firstBatchedArg.has_value() &&
+        builder.getContext()->getLoadedDialect<scf::SCFDialect>()) {
+      auto i64Ty = builder.getI64Type();
+      Value c0 = arith::ConstantIntOp::create(builder, loc, i64Ty, 0);
+      Value c1 = arith::ConstantIntOp::create(builder, loc, i64Ty, 1);
+      Value batchArg = entry->getArgument(*firstBatchedArg);
+      Value numSlicesVal;
+      for (int64_t d = 0, e = batchSizes.size(); d < e; ++d) {
+        Value dimVal = enzymexla::GetArgDimOp::create(
+            builder, loc, batchArg, builder.getI64IntegerAttr(d));
+        numSlicesVal = numSlicesVal
+                           ? arith::MulIOp::create(builder, loc, numSlicesVal,
+                                                   dimVal)
+                           : dimVal;
+      }
+      auto loop = scf::ForOp::create(builder, loc, c0, numSlicesVal, c1);
+      builder.setInsertionPointToStart(loop.getBody());
+      iv = loop.getInductionVar();
+    } else {
+      auto loop = affine::AffineForOp::create(builder, loc, 0, numSlices);
+      builder.setInsertionPointToStart(loop.getBody());
+      iv = arith::IndexCastOp::create(builder, loc, builder.getI64Type(),
+                                      loop.getInductionVar());
+    }
     SmallVector<Value> args;
     for (auto [base, isInvariant, ptrTy, sliceSize, argTy] :
          llvm::zip_equal(bases, invariant, ptrTypes, sliceSizes,

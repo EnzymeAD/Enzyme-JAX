@@ -307,6 +307,21 @@ def GetStreamOp : EnzymeXLA_Op<"get_stream", [Pure]> {
   let results = (outs AnyType:$result);
 }
 
+def GetArgDimOp : EnzymeXLA_Op<"get_arg_dim", [Pure]> {
+  let summary = "Get the runtime size of a dimension of a jit_call argument";
+  let description = [{
+    Returns the runtime extent of dimension `dim` of the buffer passed as
+    function argument `arg` to a `jit_call` callee. Lowered by `lower-jit`
+    to a load from the dimension metadata passed by the XLA FFI handler, so
+    that batched JIT wrappers iterate over the local shard's batch dimensions
+    after SPMD partitioning.
+  }];
+  let arguments = (ins AnyType:$arg, I64Attr:$dim);
+  let results = (outs I64:$result);
+  let assemblyFormat = "$arg `,` $dim attr-dict `:` type($arg)";
+  let hasVerifier = 1;
+}
+
 
 def GPUOccupancyOp : EnzymeXLA_Op<"gpu_occupancy", [Pure, DeclareOpInterfaceMethods<SymbolUserOpInterface>]> {
   let arguments = (ins

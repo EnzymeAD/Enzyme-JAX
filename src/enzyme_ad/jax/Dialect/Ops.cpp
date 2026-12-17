@@ -205,6 +205,13 @@ LogicalResult JITCallOp::verify() {
                                     getInputs().size());
 }
 
+LogicalResult GetArgDimOp::verify() {
+  if (getDim() < 0)
+    return emitOpError("dimension index must be non-negative, got ")
+           << getDim();
+  return success();
+}
+
 template <>
 enzymexla::KernelCallOp ReadOnlyArg<enzymexla::KernelCallOp>::create(
     PatternRewriter &rewriter, enzymexla::KernelCallOp launchOp,

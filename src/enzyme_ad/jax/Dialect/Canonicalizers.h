@@ -2,6 +2,8 @@
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/PatternMatch.h"
+#include "shardy/dialect/sdy/ir/constants.h"
+#include "shardy/dialect/sdy/ir/dialect.h"
 #include "stablehlo/dialect/StablehloOps.h"
 
 namespace mlir {
@@ -55,6 +57,92 @@ static SmallVector<int64_t> getCalleeArgIndices(OpTy call) {
   for (Value input : call.getInputs())
     indices.push_back(isa<stablehlo::TokenType>(input.getType()) ? -1 : next++);
   return indices;
+}
+
+/// Updates (or drops) an `sdy.sharding_rule` attribute on `op` after dropping
+/// operands marked in `deadOperands` and/or results marked in `deadResults`,
+/// compacting away factors that are no longer referenced.
+inline void filterOpShardingRule(Operation *op, const BitVector &deadOperands,
+                                 const BitVector &deadResults) {
+  auto rule = op->getAttrOfType<sdy::OpShardingRuleAttr>(sdy::kShardingRuleAttr);
+  if (!rule)
+    return;
+  if (rule.getOperandMappings().size() != deadOperands.size() ||
+      rule.getResultMappings().size() != deadResults.size()) {
+    op->removeAttr(sdy::kShardingRuleAttr);
+    return;
+  }
+
+  SmallVector<sdy::TensorMappingAttr> keptOperandMappings;
+  for (auto [i, m] : llvm::enumerate(rule.getOperandMappings()))
+    if (!deadOperands[i])
+      keptOperandMappings.push_back(m);
+
+  SmallVector<sdy::TensorMappingAttr> keptResultMappings;
+  for (auto [i, m] : llvm::enumerate(rule.getResultMappings()))
+    if (!deadResults[i])
+      keptResultMappings.push_back(m);
+
+  if (keptOperandMappings.empty() || keptResultMappings.empty()) {
+    op->removeAttr(sdy::kShardingRuleAttr);
+    return;
+  }
+
+  int64_t numFactors = rule.getNumFactors();
+  BitVector usedFactors(numFactors, false);
+  auto markUsed = [&](ArrayRef<sdy::TensorMappingAttr> mappings) {
+    for (sdy::TensorMappingAttr tm : mappings)
+      for (sdy::DimMappingAttr dm : tm.getDimMappings())
+        for (int64_t f : dm.getFactorIndices())
+          usedFactors.set(f);
+  };
+  markUsed(keptOperandMappings);
+  markUsed(keptResultMappings);
+
+  SmallVector<int64_t> oldToNew(numFactors, -1);
+  SmallVector<int64_t> newFactorSizes;
+  for (int64_t f = 0; f < numFactors; ++f) {
+    if (usedFactors[f]) {
+      oldToNew[f] = newFactorSizes.size();
+      newFactorSizes.push_back(rule.getFactorSizes()[f]);
+    }
+  }
+
+  MLIRContext *ctx = op->getContext();
+  auto remapMappings = [&](ArrayRef<sdy::TensorMappingAttr> mappings) {
+    SmallVector<sdy::TensorMappingAttr> remapped;
+    remapped.reserve(mappings.size());
+    for (sdy::TensorMappingAttr tm : mappings) {
+      SmallVector<sdy::DimMappingAttr> dimMappings;
+      dimMappings.reserve(tm.getRank());
+      for (sdy::DimMappingAttr dm : tm.getDimMappings()) {
+        SmallVector<int64_t> indices;
+        indices.reserve(dm.getFactorIndices().size());
+        for (int64_t f : dm.getFactorIndices())
+          indices.push_back(oldToNew[f]);
+        dimMappings.push_back(sdy::DimMappingAttr::get(ctx, indices));
+      }
+      remapped.push_back(sdy::TensorMappingAttr::get(ctx, dimMappings));
+    }
+    return remapped;
+  };
+  auto remapFactorSet = [&](ArrayRef<int64_t> factors) {
+    SmallVector<int64_t> remapped;
+    for (int64_t f : factors)
+      if (oldToNew[f] >= 0)
+        remapped.push_back(oldToNew[f]);
+    return remapped;
+  };
+
+  auto newRule = sdy::OpShardingRuleAttr::get(
+      ctx, newFactorSizes, remapMappings(keptOperandMappings),
+      remapMappings(keptResultMappings),
+      remapFactorSet(rule.getReductionFactors()),
+      remapFactorSet(rule.getNeedReplicationFactors()),
+      remapFactorSet(rule.getPermutationFactors()),
+      remapFactorSet(rule.getBlockedPropagationFactors()),
+      rule.getIsCustomRule());
+  op->setAttr(sdy::kShardingRuleAttr, newRule);
 }
 
 /// Replace cast(subindex(x, InterimType), FinalType) with subindex(x,
@@ -131,6 +219,16 @@ public:
 
     auto newOp = create(rewriter, launchOp, resTys,
                         ArrayAttr::get(launchOp->getContext(), outputAliases));
+    if (newOp->hasAttr(sdy::kShardingRuleAttr)) {
+      BitVector deadOperands(launchOp->getNumOperands(), false);
+      BitVector deadResults(launchOp->getNumResults(), false);
+      for (auto en : llvm::enumerate(operand_aliases)) {
+        auto alias = cast<stablehlo::OutputOperandAliasAttr>(en.value());
+        if (readonly[alias.getOperandIndex()])
+          deadResults.set(en.index());
+      }
+      filterOpShardingRule(newOp, deadOperands, deadResults);
+    }
 
     assert(outputAliases.size() == newOp.getNumResults());
     SmallVector<Value> replacements;
@@ -234,6 +332,10 @@ public:
     }
 
     rewriter.modifyOpInPlace(call, [&]() {
+      if (call->hasAttr(sdy::kShardingRuleAttr)) {
+        BitVector deadResults(call->getNumResults(), false);
+        filterOpShardingRule(call, nonLiveCallOperands, deadResults);
+      }
       call->eraseOperands(nonLiveCallOperands);
       updateOperandSegmentSizes(call, numLiveOperands, rewriter);
       auto filterLive = [&](ArrayAttr attrs) -> ArrayAttr {
