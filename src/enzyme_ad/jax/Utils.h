@@ -645,6 +645,9 @@ getBoundsFromIR(Value val, unsigned bitWidth) {
                         bounds->second.extOrTrunc(bitWidth));
 }
 
+/// Largest number of elements of a non-splat constant that analyses scan.
+inline constexpr int64_t kMaxNonSplatConstantElements = 4096;
+
 /// Returns a conservative inclusive `[lo, hi]` range for integer tensor `v`
 /// at `v`'s native element bitwidth and signedness (`i1` is treated as unsigned
 /// `[0, 1]`).
@@ -685,7 +688,6 @@ getProvableIntegerRange(Value v, int depth = 0) {
       llvm::APSInt element(denseConstant.getSplatValue<APInt>(), isUns);
       return {element, element};
     }
-    constexpr int64_t kMaxNonSplatConstantElements = 4096;
     int64_t numElements = denseConstant.getNumElements();
     if (numElements > 0 && numElements <= kMaxNonSplatConstantElements) {
       auto values = denseConstant.getValues<APInt>();
