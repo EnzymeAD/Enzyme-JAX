@@ -35113,7 +35113,12 @@ bool isAxisFusible(int dimension, ArrayRef<Value> vals) {
 
 struct SliceExtend final
     : CheckedOpRewritePattern<enzymexla::ExtendOp, SliceExtend> {
-  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+  enzyme::BlockOpOrder *blockOrder;
+  SliceExtend(MLIRContext *context, PatternBenefit benefit = 1,
+              enzyme::BlockOpOrder *blockOrder = nullptr)
+      : CheckedOpRewritePattern<enzymexla::ExtendOp, SliceExtend>(context,
+                                                                  benefit),
+        blockOrder(blockOrder) {}
 
   struct CandidateInfo {
     enzymexla::ExtendOp extendOp;
@@ -35144,10 +35149,54 @@ struct SliceExtend final
       return rewriter.notifyMatchFailure(triggerExtendOp,
                                          "Base operand requires static shape");
     }
-    if (triggerSliceOp.getStartIndices()[targetExtendDim] != 0 ||
-        triggerSliceOp.getLimitIndices()[targetExtendDim] !=
-            baseOperandType.getShape()[targetExtendDim] ||
-        triggerSliceOp.getStrides()[targetExtendDim] != 1) {
+
+    // Reuse an existing full-operand extend on the same dimension when this
+    // extend-of-slice is a boundary sub-slice of it (with narrower extent or
+    // fewer padded sides than the full extend).
+    int64_t sliceStart = triggerSliceOp.getStartIndices()[targetExtendDim];
+    int64_t sliceLimit = triggerSliceOp.getLimitIndices()[targetExtendDim];
+    int64_t sliceStride = triggerSliceOp.getStrides()[targetExtendDim];
+    int64_t baseExtent = baseOperandType.getShape()[targetExtendDim];
+    if (sliceStride == 1 && (targetLhs > 0 || targetRhs > 0)) {
+      auto triggerSharding = sdy::getSharding(triggerExtendOp);
+      auto triggerShardingPerValue = sdy::getShardingPerValue(triggerExtendOp);
+      for (Operation *userOp : baseOperand.getUsers()) {
+        auto directExtend = dyn_cast<enzymexla::ExtendOp>(userOp);
+        if (!directExtend ||
+            directExtend->getBlock() != triggerExtendOp->getBlock() ||
+            directExtend.getDimension() != targetExtendDim ||
+            sdy::getSharding(directExtend) != triggerSharding)
+          continue;
+        int64_t directLhs = directExtend.getLhs();
+        int64_t directRhs = directExtend.getRhs();
+        if (sliceStart == 0 && sliceLimit == baseExtent &&
+            directLhs == targetLhs && directRhs == targetRhs)
+          continue;
+        bool lhsOk =
+            targetLhs == 0 || (sliceStart == 0 && targetLhs == directLhs);
+        bool rhsOk = targetRhs == 0 ||
+                     (sliceLimit == baseExtent && targetRhs == directRhs);
+        if (!lhsOk || !rhsOk)
+          continue;
+        if (!isBeforeInBlock(blockOrder, directExtend, triggerExtendOp))
+          rewriter.moveOpBefore(directExtend, triggerExtendOp);
+        SmallVector<int64_t> newStarts =
+            llvm::to_vector(triggerSliceOp.getStartIndices());
+        SmallVector<int64_t> newLimits =
+            llvm::to_vector(triggerSliceOp.getLimitIndices());
+        SmallVector<int64_t> newStrides =
+            llvm::to_vector(triggerSliceOp.getStrides());
+        newStarts[targetExtendDim] = directLhs + sliceStart - targetLhs;
+        newLimits[targetExtendDim] = directLhs + sliceLimit + targetRhs;
+        auto newSlice = rewriter.replaceOpWithNewOp<stablehlo::SliceOp>(
+            triggerExtendOp, directExtend, newStarts, newLimits, newStrides);
+        if (triggerShardingPerValue)
+          sdy::setShardings(newSlice, triggerShardingPerValue);
+        return success();
+      }
+    }
+
+    if (sliceStart != 0 || sliceLimit != baseExtent || sliceStride != 1) {
       return rewriter.notifyMatchFailure(
           triggerExtendOp,
           "Trigger SliceOp modifies the dimension being extended");
@@ -35393,6 +35442,157 @@ struct SliceWrap final : CheckedOpRewritePattern<enzymexla::WrapOp, SliceWrap> {
       }
     }
 
+    return success();
+  }
+};
+
+/// Replaces `wrap(slice(root))` with a slice of an existing `wrap` in the same
+/// block whose operand already covers the sliced region (either `root`, a
+/// containing slice of `root`, or an orthogonal `extend` of `root`). Never
+/// creates a new `WrapOp`.
+struct ReuseWrap final : CheckedOpRewritePattern<enzymexla::WrapOp, ReuseWrap> {
+  enzyme::BlockOpOrder *blockOrder;
+  ReuseWrap(MLIRContext *context, PatternBenefit benefit = 1,
+            enzyme::BlockOpOrder *blockOrder = nullptr)
+      : CheckedOpRewritePattern<enzymexla::WrapOp, ReuseWrap>(context, benefit),
+        blockOrder(blockOrder) {}
+
+  LogicalResult matchAndRewriteImpl(enzymexla::WrapOp triggerWrap,
+                                    PatternRewriter &rewriter) const {
+    auto triggerSlice =
+        triggerWrap.getOperand().getDefiningOp<stablehlo::SliceOp>();
+    if (!triggerSlice)
+      return failure();
+
+    Value root = triggerSlice.getOperand();
+    auto rootType = dyn_cast<RankedTensorType>(root.getType());
+    if (!rootType || !rootType.hasStaticShape())
+      return failure();
+
+    int64_t wrapDim = triggerWrap.getDimension();
+    int64_t wrapLhs = triggerWrap.getLhs();
+    int64_t wrapRhs = triggerWrap.getRhs();
+    if (wrapLhs == 0 && wrapRhs == 0)
+      return failure();
+
+    ArrayRef<int64_t> starts = triggerSlice.getStartIndices();
+    ArrayRef<int64_t> limits = triggerSlice.getLimitIndices();
+    if (starts[wrapDim] != 0 || limits[wrapDim] != rootType.getDimSize(wrapDim))
+      return failure();
+    if (llvm::any_of(triggerSlice.getStrides(),
+                     [](int64_t s) { return s != 1; }))
+      return failure();
+
+    Block *block = triggerWrap->getBlock();
+    auto triggerSharding = sdy::getSharding(triggerWrap);
+    auto triggerShardingPerValue = sdy::getShardingPerValue(triggerWrap);
+
+    auto matchesWrap = [&](Operation *op) -> enzymexla::WrapOp {
+      auto wrap = dyn_cast<enzymexla::WrapOp>(op);
+      if (!wrap || wrap == triggerWrap || wrap->getBlock() != block)
+        return nullptr;
+      if (wrap.getDimension() != wrapDim || wrap.getLhs() < wrapLhs ||
+          wrap.getRhs() < wrapRhs)
+        return nullptr;
+      if (sdy::getSharding(wrap) != triggerSharding)
+        return nullptr;
+      return wrap;
+    };
+
+    auto findMatchingWrapUser = [&](Operation *producer) -> enzymexla::WrapOp {
+      for (Operation *user : producer->getUsers())
+        if (auto wrap = matchesWrap(user))
+          return wrap;
+      return nullptr;
+    };
+
+    enzymexla::WrapOp existingWrap;
+    Operation *intermediate = nullptr;
+    SmallVector<int64_t> newStarts(starts);
+    SmallVector<int64_t> newLimits(limits);
+
+    for (Operation *userOp : root.getUsers()) {
+      if (auto wrap = matchesWrap(userOp)) {
+        existingWrap = wrap;
+        break;
+      }
+      if (auto otherSlice = dyn_cast<stablehlo::SliceOp>(userOp)) {
+        if (otherSlice->getBlock() != block)
+          continue;
+        ArrayRef<int64_t> otherStarts = otherSlice.getStartIndices();
+        ArrayRef<int64_t> otherLimits = otherSlice.getLimitIndices();
+        if (otherStarts[wrapDim] != 0 ||
+            otherLimits[wrapDim] != rootType.getDimSize(wrapDim) ||
+            llvm::any_of(otherSlice.getStrides(),
+                         [](int64_t s) { return s != 1; }))
+          continue;
+        bool contains = true;
+        for (int64_t dim = 0; dim < rootType.getRank(); ++dim) {
+          if (otherStarts[dim] > starts[dim] ||
+              limits[dim] > otherLimits[dim]) {
+            contains = false;
+            break;
+          }
+        }
+        if (!contains)
+          continue;
+        if (auto wrap = findMatchingWrapUser(otherSlice)) {
+          existingWrap = wrap;
+          intermediate = otherSlice;
+          for (int64_t dim = 0; dim < rootType.getRank(); ++dim) {
+            newStarts[dim] = starts[dim] - otherStarts[dim];
+            newLimits[dim] = limits[dim] - otherStarts[dim];
+          }
+          break;
+        }
+      } else if (auto otherExtend = dyn_cast<enzymexla::ExtendOp>(userOp)) {
+        if (otherExtend->getBlock() != block ||
+            otherExtend.getDimension() == wrapDim)
+          continue;
+        if (auto wrap = findMatchingWrapUser(otherExtend)) {
+          existingWrap = wrap;
+          intermediate = otherExtend;
+          int64_t extendDim = otherExtend.getDimension();
+          newStarts[extendDim] += otherExtend.getLhs();
+          newLimits[extendDim] += otherExtend.getLhs();
+          break;
+        }
+      }
+    }
+
+    if (!existingWrap)
+      return failure();
+
+    if (!isBeforeInBlock(blockOrder, existingWrap, triggerWrap)) {
+      if (intermediate &&
+          !isBeforeInBlock(blockOrder, intermediate, triggerWrap))
+        rewriter.moveOpBefore(intermediate, triggerWrap);
+      rewriter.moveOpBefore(existingWrap, triggerWrap);
+    }
+
+    RankedTensorType existingType = existingWrap.getType();
+    newStarts[wrapDim] = existingWrap.getLhs() - wrapLhs;
+    newLimits[wrapDim] =
+        existingWrap.getLhs() + rootType.getDimSize(wrapDim) + wrapRhs;
+
+    bool isIdentity = true;
+    for (int64_t dim = 0; dim < existingType.getRank(); ++dim) {
+      if (newStarts[dim] != 0 ||
+          newLimits[dim] != existingType.getDimSize(dim)) {
+        isIdentity = false;
+        break;
+      }
+    }
+    if (isIdentity) {
+      rewriter.replaceOp(triggerWrap, existingWrap);
+      return success();
+    }
+
+    SmallVector<int64_t> newStrides(existingType.getRank(), 1);
+    auto newSlice = rewriter.replaceOpWithNewOp<stablehlo::SliceOp>(
+        triggerWrap, existingWrap, newStarts, newLimits, newStrides);
+    if (triggerShardingPerValue)
+      sdy::setShardings(newSlice, triggerShardingPerValue);
     return success();
   }
 };
@@ -48730,9 +48930,10 @@ struct EnzymeHLOOptPass
     RewritePatternSet patterns(context);
     mlir::enzyme::populateWithGenerated(patterns);
 
-    patterns.add<SliceExtend>(context);
+    patterns.add<SliceExtend>(context, PatternBenefit(1), &blockOrder);
     patterns.add<SliceRotate>(context);
     patterns.add<SliceWrap>(context);
+    patterns.add<ReuseWrap>(context, PatternBenefit(1), &blockOrder);
     patterns.add<ReshapeWrap>(context);
     patterns.add<ReshapeExtend>(context);
     patterns.add<ReshapeRotate>(context);

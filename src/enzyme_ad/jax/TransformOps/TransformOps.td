@@ -2855,6 +2855,11 @@ def SliceWrap : EnzymeHLOPatternOp<
   let patterns = ["SliceWrap"];
 }
 
+def ReuseWrap : EnzymeHLOPatternOp<
+  "reuse_wrap"> {
+  let patterns = ["ReuseWrap"];
+}
+
 def ReshapeWrap : EnzymeHLOPatternOp<
     "reshape_wrap"> {
   let patterns = ["ReshapeWrap"];
