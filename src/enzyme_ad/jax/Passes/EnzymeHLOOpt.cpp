@@ -33704,7 +33704,9 @@ bool isExtendRotateLike(int dimension, Value lhs, Value rhs,
         if (sl0.getStrides()[j] != 1 || sl1.getStrides()[j] != 1) {
           return false;
         }
-        if (sl0.getStartIndices()[j] >= sl1.getLimitIndices()[j]) {
+        if (sl1.getStartIndices()[j] > sl0.getStartIndices()[j] ||
+            sl0.getStartIndices()[j] >= sl1.getLimitIndices()[j] ||
+            sl1.getLimitIndices()[j] > sl0.getLimitIndices()[j]) {
           return false;
         }
       } else {
@@ -33720,10 +33722,12 @@ bool isExtendRotateLike(int dimension, Value lhs, Value rhs,
       }
     }
 
-    auto extAmt =
+    int64_t baseExtent =
+        sl0.getLimitIndices()[dimension] - sl1.getStartIndices()[dimension];
+    int64_t extAmt =
         sl1.getLimitIndices()[dimension] - sl0.getStartIndices()[dimension];
-    assert(extAmt > 0);
-    if (extAmt != 1)
+    assert(extAmt > 0 && "expected non-empty overlap between slices");
+    if (extAmt >= baseExtent)
       return false;
 
     if (rewriter) {
@@ -33748,37 +33752,24 @@ bool isExtendRotateLike(int dimension, Value lhs, Value rhs,
         base = slice2;
       }
 
-      auto A = sl0.getStartIndices()[dimension] - starts[dimension];
-
-      if (A == 0) {
-        auto wrap = rewriter->replaceOpWithNewOp<enzymexla::WrapOp>(
-            *concat, base, /*lhs*/ 0, /*rhs*/ 1, dimension);
+      int64_t rotateAmount =
+          sl0.getStartIndices()[dimension] - starts[dimension];
+      int64_t lhsWrap = 0;
+      int64_t rhsWrap = extAmt;
+      if (rotateAmount == baseExtent - extAmt) {
+        lhsWrap = extAmt;
+        rhsWrap = 0;
+      } else if (rotateAmount != 0) {
+        auto rot = enzymexla::RotateOp::create(*rewriter, concat->getLoc(),
+                                               base, rotateAmount, dimension);
         if (shard) {
-          sdy::setShardings(wrap, shard);
+          sdy::setShardings(rot, shard);
         }
-        return true;
+        base = rot;
       }
-
-      if (A ==
-          cast<RankedTensorType>(base.getType()).getShape()[dimension] - 1) {
-        auto shard = sdy::getShardingPerValue(*concat);
-        auto wrap = rewriter->replaceOpWithNewOp<enzymexla::WrapOp>(
-            *concat, base, /*lhs*/ 1, /*rhs*/ 0, dimension);
-        if (shard) {
-          sdy::setShardings(wrap, shard);
-        }
-        return true;
-      }
-
-      auto rot = enzymexla::RotateOp::create(*rewriter, concat->getLoc(), base,
-                                             A, dimension);
-      if (shard) {
-        sdy::setShardings(rot, shard);
-      }
-      base = rot;
 
       auto wrap = rewriter->replaceOpWithNewOp<enzymexla::WrapOp>(
-          *concat, base, /*lhs*/ 0, /*rhs*/ 1, dimension);
+          *concat, base, lhsWrap, rhsWrap, dimension);
       if (shard) {
         sdy::setShardings(wrap, shard);
       }
@@ -33914,9 +33905,9 @@ bool isExtendRotateLike(int dimension, Value lhs, Value rhs,
       }
     }
 
-    auto extAmt = shapeL[dimension];
-    assert(extAmt > 0);
-    if (extAmt != 1)
+    int64_t extAmt = shapeL[dimension];
+    assert(extAmt > 0 && "expected non-empty slice");
+    if (extAmt >= shapeR[dimension])
       return false;
 
     if (rewriter) {
