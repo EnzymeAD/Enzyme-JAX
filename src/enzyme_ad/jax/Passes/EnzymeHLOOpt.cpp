@@ -17562,8 +17562,9 @@ static constexpr unsigned kMaxFreeTransposeOps = 64;
 // when an earlier transpose left an equivalent op.
 class FreeTranspose {
 public:
-  FreeTranspose(stablehlo::TransposeOp transpose, PatternRewriter &rewriter)
-      : transpose(transpose), rewriter(rewriter),
+  FreeTranspose(stablehlo::TransposeOp transpose, PatternRewriter &rewriter,
+                enzyme::BlockOpOrder *blockOrder)
+      : transpose(transpose), rewriter(rewriter), blockOrder(blockOrder),
         inversePermutation(getInversePermutation(transpose.getPermutation())) {}
 
   // Collects the ops to rebuild. Fails if the transpose is not free.
@@ -17641,13 +17642,12 @@ private:
 
   // Returns a user of `key` that `isEquivalent` accepts as the transpose of
   // `op`. It may be `op`, when it is its own transpose.
-  static Operation *
-  findAvailable(Value key, Operation *op,
-                llvm::function_ref<bool(Operation *)> isEquivalent) {
+  Operation *findAvailable(Value key, Operation *op,
+                           llvm::function_ref<bool(Operation *)> isEquivalent) {
     for (Operation *other : key.getUsers())
       if (other->getName() == op->getName() &&
           other->getBlock() == op->getBlock() && isEquivalent(other) &&
-          (other == op || other->isBeforeInBlock(op)))
+          (other == op || isBeforeInBlock(blockOrder, other, op)))
         return other;
     return nullptr;
   }
@@ -17733,6 +17733,7 @@ private:
 
   stablehlo::TransposeOp transpose;
   PatternRewriter &rewriter;
+  enzyme::BlockOpOrder *blockOrder;
   SmallVector<int64_t> inversePermutation;
   // The ops to rebuild, operands before their users.
   SmallVector<Operation *> postOrder;
@@ -17744,12 +17745,13 @@ struct TransposeElementwise final
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
 
   bool onlySingleUser;
+  enzyme::BlockOpOrder *blockOrder;
 
   TransposeElementwise(bool onlySingleUser, MLIRContext *context,
                        PatternBenefit benefit = 1,
-                       ArrayRef<StringRef> generatedNames = {})
-      : CheckedOpRewritePattern(context, benefit, generatedNames),
-        onlySingleUser(onlySingleUser) {}
+                       enzyme::BlockOpOrder *blockOrder = nullptr)
+      : CheckedOpRewritePattern(context, benefit),
+        onlySingleUser(onlySingleUser), blockOrder(blockOrder) {}
 
   LogicalResult matchAndRewriteImpl(stablehlo::TransposeOp op,
                                     PatternRewriter &rewriter) const {
@@ -17762,7 +17764,7 @@ struct TransposeElementwise final
 
     bool singleUser = llvm::hasSingleElement(elem->getUsers());
     if (!singleUser) {
-      FreeTranspose freeTranspose(op, rewriter);
+      FreeTranspose freeTranspose(op, rewriter, blockOrder);
       if (succeeded(freeTranspose.analyze())) {
         rewriter.replaceOp(op, freeTranspose.build());
         return success();
@@ -49025,11 +49027,11 @@ void mlir::transform::addConcatenateOpCanon(RewritePatternSet &patterns,
   patterns.insert<ConcatenateOpCanon>(maxConstantExpansion, &context, benefit);
 }
 
-void mlir::transform::addTransposeElementwise(RewritePatternSet &patterns,
-                                              bool onlySingleUser,
-                                              MLIRContext &context,
-                                              PatternBenefit benefit) {
-  patterns.insert<TransposeElementwise>(onlySingleUser, &context, benefit);
+void mlir::transform::addTransposeElementwise(
+    RewritePatternSet &patterns, bool onlySingleUser, MLIRContext &context,
+    PatternBenefit benefit, enzyme::BlockOpOrder *blockOrder) {
+  patterns.insert<TransposeElementwise>(onlySingleUser, &context, benefit,
+                                        blockOrder);
 }
 
 void mlir::transform::addTransposeElementwiseTranspose(
@@ -49369,7 +49371,8 @@ struct EnzymeHLOOptPass
                TransposeReverse, TransposeBatchNormTraining,
                TransposeBatchNormInference, TransposeBatchNormGrad, TransposeIf,
                TransposeFFT, TransposeReshape>(context);
-      patterns.add<TransposeElementwise>(true, context);
+      patterns.add<TransposeElementwise>(true, context, PatternBenefit(1),
+                                         &blockOrder);
     }
 
     if (passses & (2048 * 64)) {

@@ -133,7 +133,8 @@ void addConcatenateOpCanon(RewritePatternSet &patterns,
                            int64_t maxConstantExpansion, MLIRContext &context,
                            PatternBenefit benefit);
 void addTransposeElementwise(RewritePatternSet &patterns, bool onlySingleUser,
-                             MLIRContext &context, PatternBenefit benefit);
+                             MLIRContext &context, PatternBenefit benefit,
+                             enzyme::BlockOpOrder *blockOrder = nullptr);
 void addTransposeElementwiseTranspose(RewritePatternSet &patterns,
                                       bool allowPartial, MLIRContext &context,
                                       PatternBenefit benefit);

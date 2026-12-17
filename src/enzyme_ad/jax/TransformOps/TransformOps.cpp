@@ -243,8 +243,12 @@ void SelectOpCanonPatterns::populatePatterns(RewritePatternSet &patterns) {
 }
 void ApplyTransposeElementwisePatterns::populatePatterns(
     RewritePatternSet &patterns) {
+  populatePatternsWithBlockOrder(patterns, nullptr);
+}
+void ApplyTransposeElementwisePatterns::populatePatternsWithBlockOrder(
+    RewritePatternSet &patterns, enzyme::BlockOpOrder *blockOrder) {
   addTransposeElementwise(patterns, getParameter(), *getContext(),
-                          PatternBenefit(getBenefit().value_or(1)));
+                          PatternBenefit(getBenefit().value_or(1)), blockOrder);
 }
 void ApplyTransposeElementwiseTransposeAbsPatterns::populatePatterns(
     RewritePatternSet &patterns) {
