@@ -11,6 +11,16 @@ ML_TOOLCHAIN_SHA256 = ""
 # otherwise this should be a path to the folder containing the BUILD file for enzyme
 OVERRIDE_ENZYME_PATH = ""
 
+# Poseidon's MLIR passes are on an Enzyme branch that is not on main yet
+# (EnzymeAD/Enzyme#4232). They are fetched with Enzyme, as @poseidon, and only
+# Poseidon's targets are built from this commit.
+POSEIDON_COMMIT = "6b1d478090115bfe5feb7e95db63ad6df894867e"
+POSEIDON_SHA256 = ""
+
+# If the empty string this will automatically use the commit above
+# otherwise this should be a path to the folder containing the BUILD file for enzyme
+OVERRIDE_POSEIDON_PATH = ""
+
 XLA_PATCHES = [
     """
     # Use clang not msvc
