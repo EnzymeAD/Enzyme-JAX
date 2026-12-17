@@ -1385,6 +1385,12 @@ def OptimizeCommunication : Pass<"optimize-communication"> {
        /*default=*/"2",
        /*description=*/"Optimize DUS of concat of slices">,
        Option<
+       /*C++ variable name=*/"dus_of_pad_comm",
+       /*CLI argument=*/"dus_of_pad_comm",
+       /*type=*/"int",
+       /*default=*/"1",
+       /*description=*/"Decompose narrow sharded DUS of a single-use pad into a fill DUS and an unpadded DUS">,
+       Option<
        /*C++ variable name=*/"wrap_to_pad_comm",
        /*CLI argument=*/"wrap_to_pad_comm",
        /*type=*/"int",
