@@ -87,6 +87,19 @@ cc_test(
 )
 
 cc_test(
+    name = "batch_partitioner_test",
+    srcs = [
+        "batch_partitioner_test.cpp",
+        "reactant_extra_test.h",
+        "//src/enzyme_ad/jax/ReactantExtra:libReactantExtra.so",
+    ],
+    data = ["//src/enzyme_ad/jax/ReactantExtra:libReactantExtra.so"],
+    env = {"LD_LIBRARY_PATH": LIBREACTANTEXTRA_DIRS},
+    linkstatic = True,
+    deps = ["@com_google_googletest//:gtest_main"],
+)
+
+cc_test(
     name = "dlopen_abi_test",
     srcs = ["dlopen_abi_test.cpp"],
     data = ["//src/enzyme_ad/jax/ReactantExtra:libReactantExtra.so"],

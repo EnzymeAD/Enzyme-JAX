@@ -1,4 +1,5 @@
 #include "absl/strings/str_format.h"
+#include "src/enzyme_ad/jax/ReactantExtra/batch_partitioner.h"
 
 #include "src/enzyme_ad/jax/NoCfiCall.h"
 #include "xla/ffi/api/c_api.h"
@@ -149,6 +150,7 @@ XLA_FFI_DEFINE_HANDLER(juliaCallbackHandlerROCM, juliaROCMCallback,
 #endif
 
 void registerReactantXLAInternalFFI() {
+  registerBatchCustomCallPartitioners();
   XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "reactant_julia_callback",
                            "Host", juliaCallbackHandlerHost);
 #if defined(REACTANT_CUDA)

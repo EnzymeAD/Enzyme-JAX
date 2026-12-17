@@ -802,6 +802,9 @@ def LowerEnzymeXLALapackPass : Pass<"lower-enzymexla-lapack"> {
     "enzymexla::EnzymeXLADialect",
     "LLVM::LLVMDialect",
     "enzyme::EnzymeDialect",
+    "arith::ArithDialect",
+    "scf::SCFDialect",
+    "sdy::SdyDialect",
   ];
 
   let options = [

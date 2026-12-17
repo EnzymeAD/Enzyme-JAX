@@ -21,12 +21,16 @@ module {
 // CPU-NEXT:    llvm.return
 // CPU-NEXT:  }
 // CPU-NEXT: llvm.func private @enzymexla_lapack_sgetrf_wrapper_batched(%arg0: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg1: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg2: !llvm.ptr {llvm.nofree}, %arg3: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg4: !llvm.ptr {llvm.nofree, llvm.writeonly}, %arg5: !llvm.ptr {llvm.nofree, llvm.writeonly}) {
-// CPU-NEXT:   affine.for %arg6 = 0 to 12 {
-// CPU-NEXT:     %0 = arith.index_cast %arg6 : index to i64
-// CPU-NEXT:     %1 = llvm.getelementptr inbounds %arg2[%0] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.array<16384 x i8>
-// CPU-NEXT:     %2 = llvm.getelementptr inbounds %arg4[%0] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.array<512 x i8>
-// CPU-NEXT:     %3 = llvm.getelementptr inbounds %arg5[%0] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.array<8 x i8>
-// CPU-NEXT:     llvm.call @enzymexla_lapack_sgetrf_wrapper(%arg0, %arg1, %1, %arg3, %2, %3) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr) -> ()
+// CPU-NEXT:   %c0_i64 = arith.constant 0 : i64
+// CPU-NEXT:   %c1_i64 = arith.constant 1 : i64
+// CPU-NEXT:   %0 = enzymexla.get_arg_dim %arg2, 0 : !llvm.ptr
+// CPU-NEXT:   %1 = enzymexla.get_arg_dim %arg2, 1 : !llvm.ptr
+// CPU-NEXT:   %2 = arith.muli %0, %1 : i64
+// CPU-NEXT:   scf.for %arg6 = %c0_i64 to %2 step %c1_i64 : i64 {
+// CPU-NEXT:     %3 = llvm.getelementptr inbounds %arg2[%arg6] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.array<16384 x i8>
+// CPU-NEXT:     %4 = llvm.getelementptr inbounds %arg4[%arg6] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.array<512 x i8>
+// CPU-NEXT:     %5 = llvm.getelementptr inbounds %arg5[%arg6] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.array<8 x i8>
+// CPU-NEXT:     llvm.call @enzymexla_lapack_sgetrf_wrapper(%arg0, %arg1, %3, %arg3, %4, %5) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr) -> ()
 // CPU-NEXT:   }
 // CPU-NEXT:   llvm.return
 // CPU-NEXT: }
@@ -66,16 +70,16 @@ module {
 // CPU-NEXT:   %c = stablehlo.constant dense<-1> : tensor<4x3x64xi64>
 // CPU-NEXT:   %c_0 = stablehlo.constant dense<-1> : tensor<4x3xi64>
 // CPU-NEXT:   %c_1 = stablehlo.constant dense<64> : tensor<i64>
-// CPU-NEXT:   %0:3 = enzymexla.jit_call @enzymexla_lapack_sgetrf_wrapper_batched (%c_1, %c_1, %arg0, %c_1, %c, %c_0) <operand_layouts = [dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<[2, 3, 1, 0]> : tensor<4xindex>, dense<> : tensor<0xindex>, dense<[2, 1, 0]> : tensor<3xindex>, dense<[1, 0]> : tensor<2xindex>], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 2, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 4, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [2], operand_index = 5, operand_tuple_indices = []>], xla_side_effect_free> : (tensor<i64>, tensor<i64>, tensor<4x3x64x64xf32>, tensor<i64>, tensor<4x3x64xi64>, tensor<4x3xi64>) -> (tensor<4x3x64x64xf32>, tensor<4x3x64xi64>, tensor<4x3xi64>)
+// CPU-NEXT:   %0:3 = enzymexla.jit_call @enzymexla_lapack_sgetrf_wrapper_batched (%c_1, %c_1, %arg0, %c_1, %c, %c_0) <operand_layouts = [dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<[2, 3, 1, 0]> : tensor<4xindex>, dense<> : tensor<0xindex>, dense<[2, 1, 0]> : tensor<3xindex>, dense<[1, 0]> : tensor<2xindex>], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 2, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 4, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [2], operand_index = 5, operand_tuple_indices = []>], xla_side_effect_free> {sdy.sharding_rule = #sdy.op_sharding_rule<([], [], [i, j, k, l], [], [i, j, m], [i, j])->([i, j, n, o], [i, j, p], [i, j]) {i=4, j=3, k=64, l=64, m=64, n=64, o=64, p=64} need_replication={k, l, m, n, o, p}, custom>} : (tensor<i64>, tensor<i64>, tensor<4x3x64x64xf32>, tensor<i64>, tensor<4x3x64xi64>, tensor<4x3xi64>) -> (tensor<4x3x64x64xf32>, tensor<4x3x64xi64>, tensor<4x3xi64>)
 // CPU-NEXT:   return %0#0, %0#1, %0#2 : tensor<4x3x64x64xf32>, tensor<4x3x64xi64>, tensor<4x3xi64>
 // CPU-NEXT: }
 
 
 // CUDA: func.func @main(%arg0: tensor<4x3x64x64xf32>) -> (tensor<4x3x64x64xf32>, tensor<4x3x64xi32>, tensor<4x3x64xi32>, tensor<4x3xi32>) {
 // CUDA-NEXT:    %c = stablehlo.constant dense<1> : tensor<4x3x64xi32>
-// CUDA-NEXT:    %0:3 = stablehlo.custom_call @cusolver_getrf_ffi(%arg0) {api_version = 4 : i32, operand_layouts = [dense<[2, 3, 1, 0]> : tensor<4xindex>], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 0, operand_tuple_indices = []>], result_layouts = [dense<[2, 3, 1, 0]> : tensor<4xindex>, dense<[2, 1, 0]> : tensor<3xindex>, dense<[1, 0]> : tensor<2xindex>]} : (tensor<4x3x64x64xf32>) -> (tensor<4x3x64x64xf32>, tensor<4x3x64xi32>, tensor<4x3xi32>)
+// CUDA-NEXT:    %0:3 = stablehlo.custom_call @cusolver_getrf_ffi(%arg0) {api_version = 4 : i32, mhlo.frontend_attributes = {num_batch_dims = "2"}, operand_layouts = [dense<[2, 3, 1, 0]> : tensor<4xindex>], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 0, operand_tuple_indices = []>], result_layouts = [dense<[2, 3, 1, 0]> : tensor<4xindex>, dense<[2, 1, 0]> : tensor<3xindex>, dense<[1, 0]> : tensor<2xindex>], sdy.sharding_rule = #sdy.op_sharding_rule<([i, j, k, l])->([i, j, m, n], [i, j, o], [i, j]) {i=4, j=3, k=64, l=64, m=64, n=64, o=64} need_replication={k, l, m, n, o}, custom>} : (tensor<4x3x64x64xf32>) -> (tensor<4x3x64x64xf32>, tensor<4x3x64xi32>, tensor<4x3xi32>)
 // CUDA-NEXT:    %1 = stablehlo.subtract %0#1, %c : tensor<4x3x64xi32>
-// CUDA-NEXT:    %2 = stablehlo.custom_call @cu_lu_pivots_to_permutation(%1) {api_version = 4 : i32, operand_layouts = [dense<[2, 1, 0]> : tensor<3xindex>], result_layouts = [dense<[2, 1, 0]> : tensor<3xindex>]} : (tensor<4x3x64xi32>) -> tensor<4x3x64xi32>
+// CUDA-NEXT:    %2 = stablehlo.custom_call @cu_lu_pivots_to_permutation(%1) {api_version = 4 : i32, mhlo.frontend_attributes = {num_batch_dims = "2"}, operand_layouts = [dense<[2, 1, 0]> : tensor<3xindex>], result_layouts = [dense<[2, 1, 0]> : tensor<3xindex>], sdy.sharding_rule = #sdy.op_sharding_rule<([i, j, k])->([i, j, l]) {i=4, j=3, k=64, l=64} need_replication={k, l}, custom>} : (tensor<4x3x64xi32>) -> tensor<4x3x64xi32>
 // CUDA-NEXT:    %3 = stablehlo.add %2, %c : tensor<4x3x64xi32>
 // CUDA-NEXT:    return %0#0, %0#1, %3, %0#2 : tensor<4x3x64x64xf32>, tensor<4x3x64xi32>, tensor<4x3x64xi32>, tensor<4x3xi32>
 // CUDA-NEXT:  }

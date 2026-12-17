@@ -39,6 +39,7 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/MathExtras.h"
 
+#include "shardy/dialect/sdy/ir/constants.h"
 #include "shardy/dialect/sdy/ir/utils.h"
 #include "stablehlo/dialect/ChloOps.h"
 #include "stablehlo/dialect/StablehloOps.h"
@@ -5750,4 +5751,111 @@ Value mlir::enzyme::emitClampedAxesView(OpBuilder &builder, Location loc,
   }
 
   return current;
+}
+
+sdy::OpShardingRuleAttr mlir::enzyme::buildBatchShardingRule(
+    MLIRContext *ctx, TypeRange operandTypes, TypeRange resultTypes,
+    ArrayRef<int64_t> batchSizes, ArrayRef<bool> invariantOperands) {
+  int64_t numBatchDims = batchSizes.size();
+  if (numBatchDims <= 0 || operandTypes.empty() || resultTypes.empty())
+    return {};
+  assert(invariantOperands.size() == operandTypes.size());
+
+  SmallVector<ShapedType> opShapedTypes;
+  opShapedTypes.reserve(operandTypes.size());
+  for (Type ty : operandTypes) {
+    auto st = dyn_cast<ShapedType>(ty);
+    if (!st || !st.hasStaticShape())
+      return {};
+    opShapedTypes.push_back(st);
+  }
+
+  SmallVector<ShapedType> resShapedTypes;
+  resShapedTypes.reserve(resultTypes.size());
+  for (Type ty : resultTypes) {
+    auto st = dyn_cast<ShapedType>(ty);
+    if (!st || !st.hasStaticShape())
+      return {};
+    resShapedTypes.push_back(st);
+  }
+
+  bool anyBatchedOperand = false;
+  for (auto [st, isInv] : llvm::zip_equal(opShapedTypes, invariantOperands)) {
+    if (isInv)
+      continue;
+    if (st.getRank() < numBatchDims ||
+        st.getShape().take_front(numBatchDims) != batchSizes)
+      return {};
+    anyBatchedOperand = true;
+  }
+
+  bool anyBatchedResult = false;
+  for (ShapedType st : resShapedTypes) {
+    if (st.getRank() >= numBatchDims &&
+        st.getShape().take_front(numBatchDims) == batchSizes)
+      anyBatchedResult = true;
+  }
+  if (!anyBatchedOperand || !anyBatchedResult)
+    return {};
+
+  SmallVector<int64_t> factorSizes(batchSizes.begin(), batchSizes.end());
+  SmallVector<int64_t> needReplicationFactors;
+
+  auto buildMappings = [&](ArrayRef<ShapedType> types,
+                           ArrayRef<bool> isInvariant) {
+    SmallVector<sdy::TensorMappingAttr> mappings;
+    mappings.reserve(types.size());
+    for (auto [idx, st] : llvm::enumerate(types)) {
+      SmallVector<sdy::DimMappingAttr> dimMappings;
+      dimMappings.reserve(st.getRank());
+      bool isBatched = !isInvariant[idx] && st.getRank() >= numBatchDims &&
+                       st.getShape().take_front(numBatchDims) == batchSizes;
+      int64_t startDim = 0;
+      if (isBatched) {
+        for (int64_t d = 0; d < numBatchDims; ++d)
+          dimMappings.push_back(sdy::DimMappingAttr::get(ctx, d));
+        startDim = numBatchDims;
+      }
+      for (int64_t d = startDim; d < st.getRank(); ++d) {
+        int64_t factorIdx = factorSizes.size();
+        factorSizes.push_back(st.getDimSize(d));
+        needReplicationFactors.push_back(factorIdx);
+        dimMappings.push_back(sdy::DimMappingAttr::get(ctx, factorIdx));
+      }
+      mappings.push_back(sdy::TensorMappingAttr::get(ctx, dimMappings));
+    }
+    return mappings;
+  };
+
+  SmallVector<bool> resultInvariant(resShapedTypes.size(), false);
+  auto operandMappings = buildMappings(opShapedTypes, invariantOperands);
+  auto resultMappings = buildMappings(resShapedTypes, resultInvariant);
+
+  return sdy::OpShardingRuleAttr::get(
+      ctx, factorSizes, operandMappings, resultMappings,
+      /*reductionFactors=*/{}, needReplicationFactors,
+      /*permutationFactors=*/{}, /*blockedPropagationFactors=*/{},
+      /*isCustomRule=*/true);
+}
+
+void mlir::enzyme::attachBatchShardingToCustomCall(
+    Operation *op, ArrayRef<int64_t> batchSizes) {
+  if (batchSizes.empty())
+    return;
+  MLIRContext *ctx = op->getContext();
+  SmallVector<bool> invariantOperands(op->getNumOperands(), false);
+  if (ctx->getLoadedDialect<sdy::SdyDialect>()) {
+    if (auto rule = buildBatchShardingRule(ctx, op->getOperandTypes(),
+                                           op->getResultTypes(), batchSizes,
+                                           invariantOperands))
+      op->setAttr(sdy::kShardingRuleAttr, rule);
+  }
+
+  NamedAttrList frontendAttrs;
+  if (auto existing =
+          op->getAttrOfType<DictionaryAttr>("mhlo.frontend_attributes"))
+    frontendAttrs.assign(existing.getValue());
+  frontendAttrs.set("num_batch_dims",
+                    StringAttr::get(ctx, std::to_string(batchSizes.size())));
+  op->setAttr("mhlo.frontend_attributes", frontendAttrs.getDictionary(ctx));
 }

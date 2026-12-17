@@ -147,6 +147,10 @@ MlirPassManager mlirPassManagerCreate(MlirContext context);
 void mlirPassManagerDestroy(MlirPassManager pass_manager);
 MlirOpPassManager
 mlirPassManagerGetAsOpPassManager(MlirPassManager pass_manager);
+MlirLogicalResult mlirParsePassPipeline(MlirOpPassManager pass_manager,
+                                        MlirStringRef pipeline,
+                                        MlirStringCallback callback,
+                                        void *user_data);
 MlirLogicalResult mlirPassManagerRunOnOp(MlirPassManager pass_manager,
                                          MlirOperation operation);
 
@@ -158,6 +162,8 @@ void InitializePasses(MlirDialectRegistry registry);
 void InitializeRegistry(MlirDialectRegistry registry);
 char *GetDefaultTargetTriple(void);
 void registerReactantXLAFFI(void);
+void RegisterEnzymeXLACPUHandler(void);
+void EnzymeJaXMapSymbol(const char *name, void *symbol);
 void RegisterCustomCallTarget(const char *name, void *address,
                               const char *platform);
 
@@ -413,6 +419,9 @@ void free_ifrt_memory_kind(void *memory_kind);
 void *ifrt_client_make_single_shard_array_from_host_buffer(
     void *client, void *data, int dtype_kind, int num_dimensions,
     const int64_t *shape, int semantics, void *device, void *memory_kind);
+void *ifrt_client_assemble_array_from_single_shards(
+    void *client, int32_t ndims, const int64_t *shape, void *sharding,
+    int32_t num_arrays, void **arrays, int32_t semantics);
 void ifrt_free_array(void *array);
 int64_t *ifrt_array_shape(void *array);
 int64_t ifrt_array_ndims(void *array);
