@@ -36,6 +36,7 @@
 #include "stablehlo/dialect/ChloOps.h"
 #include "stablehlo/dialect/StablehloOps.h"
 
+#include "src/enzyme_ad/jax/Implementations/OnlineCheckpointing.h"
 #include "src/enzyme_ad/jax/Implementations/WhileLoopInfo.h"
 #include "src/enzyme_ad/jax/Implementations/XLADerivatives.h"
 #include "src/enzyme_ad/jax/Utils.h"
@@ -1481,6 +1482,34 @@ public:
           !gutils->isConstantValue(orig->getResult(i));
     }
 
+    // Online_r2 checkpointing (non-canonical while loops).  Dispatched
+    // before periodic/binomial because online does not require a canonical
+    // for-loop or an induction variable at position 0.
+    if (mlir::enzyme::online::whileNeedsOnlineCheckpointing(whileOp)) {
+      auto budget = mlir::enzyme::online::whileGetCheckpointBudget(whileOp);
+      if (budget) {
+        // Online checkpointing treats ALL operands as carried (no IV).
+        SmallVector<Value> incomingGradients;
+        for (auto &&[active, res] :
+             llvm::zip_equal(operandsActive, orig->getResults())) {
+          if (active) {
+            incomingGradients.push_back(gutils->diffe(res, builder));
+            if (!gutils->isConstantValue(res))
+              gutils->zeroDiffe(res, builder);
+          }
+        }
+
+        Operation *scope = builder.getInsertionBlock()->getParentOp();
+        if (auto r =
+                markScaffoldLoops(scope, [&]() -> std::optional<LogicalResult> {
+                  return reverseOnlineV2(whileOp, *budget, builder, gutils,
+                                         caches, operandsActive,
+                                         incomingGradients);
+                }))
+          return *r;
+      }
+    }
+
     // Checkpointing cached a layout of its own (see
     // LoopCheckpointing::cachePeriodic / cacheBinomial), so it has to be
     // dispatched before any of `caches` is read as a trip count below.
@@ -1685,6 +1714,27 @@ public:
 
     Value numIters;
 
+    // Online_r2 checkpointing (non-canonical while loops with unknown
+    // trip count).  Dispatched FIRST because online does NOT require
+    // isCanonicalForLoop() or isValid() — it handles arbitrary while
+    // conditions including data-dependent convergence criteria.
+    {
+      auto whileOp = cast<stablehlo::WhileOp>(orig);
+      if (mlir::enzyme::online::whileNeedsOnlineCheckpointing(whileOp)) {
+        auto budget = mlir::enzyme::online::whileGetCheckpointBudget(whileOp);
+        if (budget) {
+          dropNestedShadowArgs(orig, gutils);
+          Operation *scope = newWhile->getParentOp();
+          if (auto caches = markScaffoldLoops(
+                  scope, [&]() -> std::optional<SmallVector<Value>> {
+                    return mlir::enzyme::online::cacheWhileOnlineStablehloV2(
+                        whileOp, *budget, gutils);
+                  }))
+            return *caches;
+        }
+      }
+    }
+
     WhileLoopInfo info(cast<WhileOp>(orig));
     if (info.computeInfo().succeeded()) {
       // no need to cache number of iterations if it is a known constant.
@@ -1805,6 +1855,261 @@ private:
       return builder.getI64Type();
 
     return lhsType.getElementType();
+  }
+
+  // ─── Online_r2 reverse (pure StableHLO) ─────────────────────────────────
+  // Uses the same Revolve reconstruction as binomial, but operates on the
+  // tensor-stacked checkpoint layout from cacheWhileOnlineStablehloV2.
+  static LogicalResult reverseOnlineV2(stablehlo::WhileOp whileOp,
+                                       int64_t budget, OpBuilder &builder,
+                                       MGradientUtilsReverse *gutils,
+                                       SmallVector<Value> caches,
+                                       ArrayRef<bool> operandsActive,
+                                       ArrayRef<Value> incomingGradients) {
+
+    using namespace mlir::enzyme::online;
+    Location loc = whileOp.getLoc();
+    size_t numCarried = whileOp.getNumOperands();
+    auto i64ty0 = RankedTensorType::get({}, builder.getI64Type());
+
+    // Pop caches (layout from cacheWhileOnlineStablehloV2):
+    //   [0..N-1] = stacked checkpoint tensors
+    //   [N]      = checkpoint index buffer  tensor<budget+1 × i64>
+    //   [N+1]    = numFwd                   tensor<i64>
+    SmallVector<Value> ckptTensors;
+    for (size_t i = 0; i < numCarried; ++i)
+      ckptTensors.push_back(gutils->popCache(caches[i], builder));
+    Value ckptIdxTensor = gutils->popCache(caches[numCarried], builder);
+    Value numItersV = gutils->popCache(caches[numCarried + 1], builder);
+
+    Value zero = shC(builder, loc, 0);
+    Value one = shC(builder, loc, 1);
+    Value negOne = shC(builder, loc, -1);
+    Value totalBudget = shC(builder, loc, budget);
+
+    SmallVector<RankedTensorType> primalCarriedTys;
+    for (auto ty : whileOp.getOperandTypes())
+      primalCarriedTys.push_back(cast<RankedTensorType>(ty));
+
+    // Outer reverse for-loop over numIters steps.
+    SmallVector<Value> outerInit(incomingGradients.begin(),
+                                 incomingGradients.end());
+    outerInit.append(ckptTensors.begin(), ckptTensors.end());
+    outerInit.push_back(ckptIdxTensor);
+
+    auto outerLoop = makeForLoop(builder, loc, zero, numItersV, one, outerInit);
+    outerLoop->setAttr("enzymexla.checkpoint_segment",
+                       mlir::UnitAttr::get(builder.getContext()));
+
+    bool valid = true;
+    {
+      Block *outerBody = &outerLoop.getBody().front();
+      OpBuilder::InsertionGuard outerGuard(builder);
+      // Insert before the existing terminator (makeForLoop creates one).
+      builder.setInsertionPoint(outerBody->getTerminator());
+
+      Value ivO = outerBody->getArgument(0);                  // induction var
+      auto allArgs = outerBody->getArguments().drop_front(1); // carried
+      size_t numGrads = incomingGradients.size();
+      auto adjArgs = allArgs.slice(0, numGrads);
+      auto liveCkpt = allArgs.slice(numGrads, numCarried);
+      Value liveIdxBuf = allArgs[numGrads + numCarried];
+
+      Value currentRevStep = shSub(builder, loc, numItersV, ivO);
+      Value targetStep = shSub(builder, loc, currentRevStep, one);
+
+      // Scan: find slot with highest stored step ≤ targetStep.
+      auto scanLoop = shWhile(
+          builder, loc, SmallVector<Value>{zero, zero, negOne},
+          [&](OpBuilder &b, Location l, ValueRange args) -> Value {
+            return shCmpLT(b, l, args[0], totalBudget);
+          },
+          [&](OpBuilder &b, Location l, ValueRange args) -> SmallVector<Value> {
+            Value slot = args[0], bestCapo = args[1], bestStep = args[2];
+            Value stepAtSlot = shLoad(b, l, liveIdxBuf, slot);
+            Value withinTarget = shCmpLE(b, l, stepAtSlot, targetStep);
+            Value isBetter = shCmpLT(b, l, bestStep, stepAtSlot);
+            Value update = shAnd(b, l, withinTarget, isBetter);
+            Value newBestCapo = shSel(b, l, update, slot, bestCapo);
+            Value newBestStep = shSel(b, l, update, stepAtSlot, bestStep);
+            return {shAdd(b, l, slot, one), newBestCapo, newBestStep};
+          });
+      Value capo = scanLoop->getResult(1);
+
+      // Load checkpoint state at capo.
+      SmallVector<Value> ckptState;
+      for (size_t i = 0; i < numCarried; ++i)
+        ckptState.push_back(
+            stackedLoad(builder, loc, liveCkpt[i], capo, primalCarriedTys[i]));
+      Value ckptStep = shLoad(builder, loc, liveIdxBuf, capo);
+
+      // Inner Revolve reconstruction while loop.
+      // Carry: (pos, acapo, primalState..., ckptTensors..., ckptIdxBuf)
+      SmallVector<Value> whileInitInner;
+      whileInitInner.push_back(ckptStep); // pos
+      whileInitInner.push_back(capo);     // acapo
+      whileInitInner.append(ckptState.begin(), ckptState.end());
+      whileInitInner.append(liveCkpt.begin(), liveCkpt.end());
+      whileInitInner.push_back(liveIdxBuf);
+
+      auto revWhile = shWhile(
+          builder, loc, whileInitInner,
+          [&](OpBuilder &b, Location l, ValueRange args) -> Value {
+            Value posPlus1 = shAdd(b, l, args[0], shC(b, l, 1));
+            return shCmpLT(b, l, posPlus1, currentRevStep);
+          },
+          [&](OpBuilder &b, Location l, ValueRange args) -> SmallVector<Value> {
+            Value pos = args[0];
+            Value acapo = args[1];
+            auto astate = args.slice(2, numCarried);
+            auto wCkpt = args.slice(2 + numCarried, numCarried);
+            Value wIdxBuf = args[2 + numCarried + numCarried];
+
+            Value remaining = shSub(b, l, currentRevStep, pos);
+            Value budgetRem = shSub(b, l, totalBudget, acapo);
+            budgetRem = shMin(b, l, budgetRem, remaining);
+            Value split = enzyme::BinomialProgressOp::create(
+                b, l, i64ty0, remaining, budgetRem);
+
+            // Store current state at acapo.
+            SmallVector<Value> updCkpt(wCkpt.begin(), wCkpt.end());
+            for (size_t i = 0; i < numCarried; ++i)
+              updCkpt[i] = stackedStore(b, l, updCkpt[i], acapo, astate[i]);
+            Value updIdxBuf = shStore(b, l, wIdxBuf, acapo, pos);
+
+            // Remat from pos to rematUB.
+            Value posPlusSplit = shAdd(b, l, pos, split);
+            Value isLast = shCmpEQ(b, l, posPlusSplit, currentRevStep);
+            Value rematUB =
+                shSel(b, l, isLast, shSub(b, l, posPlusSplit, shC(b, l, 1)),
+                      posPlusSplit);
+
+            // Inner remat for-loop via shWhile.
+            SmallVector<Value> rematInit = {pos};
+            rematInit.append(astate.begin(), astate.end());
+            auto rematLoop = shWhile(
+                b, l, rematInit,
+                [&](OpBuilder &b2, Location l2, ValueRange ra) -> Value {
+                  return shCmpLT(b2, l2, ra[0], rematUB);
+                },
+                [&](OpBuilder &b2, Location l2,
+                    ValueRange ra) -> SmallVector<Value> {
+                  auto rState = ra.slice(1, numCarried);
+                  IRMapping condMap, bodyMap;
+                  evalCondRegion(b2, l2, whileOp, gutils, rState, condMap);
+                  SmallVector<Value> newState =
+                      runBodyStep(b2, l2, whileOp, gutils, rState, bodyMap);
+                  SmallVector<Value> rematYields = {
+                      shAdd(b2, l2, ra[0], shC(b2, l2, 1))};
+                  rematYields.append(newState.begin(), newState.end());
+                  return rematYields;
+                });
+
+            Value newCapo = shAdd(b, l, acapo, shC(b, l, 1));
+            SmallVector<Value> afterYields;
+            afterYields.push_back(posPlusSplit); // new pos
+            afterYields.push_back(newCapo);      // new acapo
+            auto rematResults =
+                rematLoop->getResults().drop_front(1); // skip IV
+            afterYields.append(rematResults.begin(), rematResults.end());
+            afterYields.append(updCkpt.begin(), updCkpt.end());
+            afterYields.push_back(updIdxBuf);
+            return afterYields;
+          });
+
+      // After inner Revolve: reconstruct state is in revWhile results.
+      auto whileResults = revWhile->getResults();
+      auto reconState = whileResults.slice(2, numCarried);
+      auto newLiveCkpt = whileResults.slice(2 + numCarried, numCarried);
+      Value newLiveIdxBuf = whileResults[2 + numCarried + numCarried];
+
+      // Adjoint of one primal step using reconstructed state.
+      IRMapping adjCondMap, adjBodyMap;
+      evalCondRegion(builder, loc, whileOp, gutils, reconState, adjCondMap);
+
+      // Register cond op mappings so the reverse visitChild pass
+      // can find them via getNewFromOriginal (the initial clone's entries
+      // became stale when cacheWhileOnlineStablehloV2 erased newWhileOp).
+      // Only register op and result-value mappings — NOT block-arg
+      // mappings, which would overwrite body-op value lookups.
+      for (auto [oldOp, newOp] : adjCondMap.getOperationMap()) {
+        if (!newOp)
+          continue;
+        gutils->originalToNewFn.map(oldOp, newOp);
+        for (auto [oldRes, newRes] :
+             llvm::zip(oldOp->getResults(), newOp->getResults()))
+          gutils->originalToNewFn.map(oldRes, newRes);
+      }
+
+      Block *bodyBlock = &whileOp.getBody().front();
+      for (auto &&[old, nw] :
+           llvm::zip_equal(bodyBlock->getArguments(), reconState))
+        adjBodyMap.map(old, nw);
+      copyStablehloBlock(builder, bodyBlock, gutils, adjBodyMap);
+
+      auto retOp = cast<stablehlo::ReturnOp>(bodyBlock->getTerminator());
+      unsigned revIdx = 0;
+      for (auto &&[active, operand] :
+           llvm::zip_equal(operandsActive, retOp.getOperands())) {
+        if (active) {
+          gutils->addToDiffe(operand, adjArgs[revIdx], builder);
+          revIdx++;
+        }
+      }
+
+      {
+        SegmentCacheCreatorGuard cacheGuard(gutils, revWhile);
+        auto visitBlock = [&](Block *b) {
+          for (auto it = b->rbegin(); it != b->rend(); ++it) {
+            if (&*it == b->getTerminator())
+              continue;
+            valid &=
+                gutils->Logic.visitChild(&*it, builder, gutils).succeeded();
+          }
+        };
+        visitBlock(bodyBlock);
+        visitBlock(&whileOp.getCond().front());
+      }
+
+      SmallVector<Value> newAdjoints;
+      for (auto &&[active, arg] :
+           llvm::zip_equal(operandsActive, bodyBlock->getArguments())) {
+        if (active) {
+          newAdjoints.push_back(gutils->diffe(arg, builder));
+          if (!gutils->isConstantValue(arg))
+            gutils->zeroDiffe(arg, builder);
+        }
+      }
+
+      // Update the outer loop's terminator yields:
+      // (gradients..., ckptTensors..., ckptIdxBuf)
+      SmallVector<Value> outerYields = {outerBody->getArgument(0)};
+      outerYields.back() = stablehlo::AddOp::create(
+          builder, loc, outerBody->getArgument(0), one);
+      outerYields.append(newAdjoints.begin(), newAdjoints.end());
+      outerYields.append(newLiveCkpt.begin(), newLiveCkpt.end());
+      outerYields.push_back(newLiveIdxBuf);
+
+      // Replace the existing terminator's operands.
+      auto *term = outerBody->getTerminator();
+      for (size_t i = 0; i < outerYields.size(); ++i)
+        term->setOperand(i, outerYields[i]);
+    }
+
+    // After outer loop: accumulate gradients to init args.
+    builder.setInsertionPointAfter(outerLoop);
+    auto revOuterResults = outerLoop.getResults().drop_front(1);
+    unsigned revIdx = 0;
+    for (auto &&[active, initArg] :
+         llvm::zip_equal(operandsActive, whileOp.getOperands())) {
+      if (active) {
+        if (!gutils->isConstantValue(initArg))
+          gutils->addToDiffe(initArg, revOuterResults[revIdx], builder);
+        revIdx++;
+      }
+    }
+
+    return success(valid);
   }
 };
 
