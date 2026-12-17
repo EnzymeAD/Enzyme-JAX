@@ -4935,6 +4935,29 @@ struct ConcatToDUSOptimize : public OpRewritePattern<stablehlo::ConcatenateOp> {
                 .getShape()[concatDimension]);
     assert(concat.getType() == padStart.getType());
 
+    auto getSplatValue = [](Value value) -> Attribute {
+      SplatElementsAttr attr;
+      if (auto sdyConst = value.getDefiningOp<sdy::ConstantOp>())
+        attr = dyn_cast<SplatElementsAttr>(sdyConst.getValue());
+      else
+        matchPattern(value, m_Constant(&attr));
+      return attr ? attr.getSplatValue<Attribute>() : Attribute();
+    };
+
+    Attribute padSplatValue;
+    int64_t padLowExtent = 0;
+    int64_t padHighExtent = 0;
+    if (auto padOp = padStart.getDefiningOp<stablehlo::PadOp>()) {
+      int64_t low = padOp.getEdgePaddingLow()[concatDimension];
+      int64_t high = padOp.getEdgePaddingHigh()[concatDimension];
+      if (padOp.getInteriorPadding()[concatDimension] == 0 && low >= 0 &&
+          high >= 0) {
+        padSplatValue = getSplatValue(padOp.getPaddingValue());
+        padLowExtent = low;
+        padHighExtent = high;
+      }
+    }
+
     Value current = padStart;
 
     leftPadding = 0;
@@ -4950,6 +4973,14 @@ struct ConcatToDUSOptimize : public OpRewritePattern<stablehlo::ConcatenateOp> {
           cast<RankedTensorType>(operand.getType()).getShape()[concatDimension];
 
       if (i == largest_idx) {
+        leftPadding += operandConcatDimSize;
+        continue;
+      }
+
+      // Skip splat operands whose value already matches the pad margin.
+      if (padSplatValue && getSplatValue(operand) == padSplatValue &&
+          (leftPadding + operandConcatDimSize <= padLowExtent ||
+           leftPadding >= concatDimSize - padHighExtent)) {
         leftPadding += operandConcatDimSize;
         continue;
       }
@@ -6086,13 +6117,65 @@ struct DUSSinkSlicesComm
         if (along && (lo < 0 || hi < 0))
           return nullptr;
         SmallVector<Value> operands;
-        int64_t last = concat.getNumOperands() - 1;
-        for (auto [i, operand] : llvm::enumerate(concat.getOperands())) {
-          Value w = widen(operand, dim, (!along || i == 0) ? lo : 0,
-                          (!along || (int64_t)i == last) ? hi : 0);
-          if (!w)
-            return nullptr;
-          operands.push_back(w);
+        if (!along) {
+          for (Value operand : concat.getOperands()) {
+            Value w = widen(operand, dim, lo, hi);
+            if (!w)
+              return nullptr;
+            operands.push_back(w);
+          }
+        } else {
+          int64_t last = concat.getNumOperands() - 1;
+          int64_t maxDimSize = 0;
+          for (Value operand : concat.getOperands())
+            maxDimSize = std::max(
+                maxDimSize,
+                cast<RankedTensorType>(operand.getType()).getDimSize(dim));
+          auto makeZeroMargin = [&](int64_t width) -> Value {
+            SmallVector<int64_t> shape(ty.getShape());
+            shape[dim] = width;
+            auto marginTy = RankedTensorType::get(shape, ty.getElementType());
+            auto zeroAttr =
+                dyn_cast_or_null<ElementsAttr>(rewriter.getZeroAttr(marginTy));
+            if (!zeroAttr)
+              return nullptr;
+            Value zero = stablehlo::ConstantOp::create(rewriter, loc, zeroAttr);
+            copySharding(v, zero);
+            return finish(zero);
+          };
+          for (auto [i, operand] : llvm::enumerate(concat.getOperands())) {
+            int64_t leftMargin = (i == 0) ? lo : 0;
+            int64_t rightMargin = ((int64_t)i == last) ? hi : 0;
+            if (leftMargin == 0 && rightMargin == 0) {
+              operands.push_back(operand);
+              continue;
+            }
+            // Only widen an outer operand when it has the largest extent along
+            // the concat dim; pad narrow boundary pieces with zero-margin
+            // constants instead to avoid synthesizing padding or shifting inner
+            // DUS indices on them.
+            if (cast<RankedTensorType>(operand.getType()).getDimSize(dim) ==
+                maxDimSize) {
+              Value w = widen(operand, dim, leftMargin, rightMargin);
+              if (!w)
+                return nullptr;
+              operands.push_back(w);
+              continue;
+            }
+            if (leftMargin > 0) {
+              Value margin = makeZeroMargin(leftMargin);
+              if (!margin)
+                return nullptr;
+              operands.push_back(margin);
+            }
+            operands.push_back(operand);
+            if (rightMargin > 0) {
+              Value margin = makeZeroMargin(rightMargin);
+              if (!margin)
+                return nullptr;
+              operands.push_back(margin);
+            }
+          }
         }
         res = stablehlo::ConcatenateOp::create(rewriter, loc, operands,
                                                concat.getDimension());
@@ -6404,6 +6487,130 @@ struct PadSinkSlicesComm : public OpRewritePattern<stablehlo::PadOp> {
   }
 };
 
+/// Decomposes a sharded `dynamic_update_slice(base, pad(x, padVal, low, high,
+/// 0), starts)` with a single-use `pad` into a fill update for `padVal`
+/// followed by an update for `x` at `clamp(starts, 0, base - pad) + low`.
+struct DUSOfPadComm : public OpRewritePattern<stablehlo::DynamicUpdateSliceOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(stablehlo::DynamicUpdateSliceOp dus,
+                                PatternRewriter &rewriter) const override {
+    if (dus->getParentOfType<sdy::ManualComputationOp>())
+      return failure();
+    auto sharding = mlir::sdy::getSharding(dus);
+    if (!sharding)
+      return failure();
+    auto pad = dus.getUpdate().getDefiningOp<stablehlo::PadOp>();
+    if (!pad || !pad->hasOneUse())
+      return failure();
+    auto baseTy = dyn_cast<RankedTensorType>(dus.getOperand().getType());
+    auto padTy = dyn_cast<RankedTensorType>(pad.getType());
+    auto srcTy = dyn_cast<RankedTensorType>(pad.getOperand().getType());
+    if (!baseTy || !padTy || !srcTy || !baseTy.hasStaticShape() ||
+        !padTy.hasStaticShape() || !srcTy.hasStaticShape())
+      return failure();
+
+    ArrayRef<int64_t> low = pad.getEdgePaddingLow();
+    ArrayRef<int64_t> high = pad.getEdgePaddingHigh();
+    if (llvm::any_of(pad.getInteriorPadding(),
+                     [](int64_t p) { return p != 0; }) ||
+        llvm::any_of(low, [](int64_t p) { return p < 0; }) ||
+        llvm::any_of(high, [](int64_t p) { return p < 0; }))
+      return failure();
+
+    bool hasAnyPad = false;
+    bool hasNarrowShardedDim = false;
+    SmallVector<Value> srcStarts(dus.getStartIndices());
+    SmallVector<std::optional<APInt>> shiftedStarts(baseTy.getRank());
+    for (int64_t d = 0; d < baseTy.getRank(); ++d) {
+      if (padTy.getDimSize(d) < baseTy.getDimSize(d) &&
+          getNumDevicesAlongDimension(sharding, d, dus) > 1)
+        hasNarrowShardedDim = true;
+      if (low[d] == 0 && high[d] == 0)
+        continue;
+      hasAnyPad = true;
+      auto idxTy = cast<RankedTensorType>(srcStarts[d].getType());
+      auto intTy = dyn_cast<IntegerType>(idxTy.getElementType());
+      if (!intTy)
+        return failure();
+      DenseIntElementsAttr cst;
+      if (auto sdyConst = srcStarts[d].getDefiningOp<sdy::ConstantOp>())
+        cst = dyn_cast<DenseIntElementsAttr>(sdyConst.getValue());
+      else
+        matchPattern(srcStarts[d], m_Constant(&cst));
+      if (!cst)
+        return failure();
+      int64_t maxStart = baseTy.getDimSize(d) - padTy.getDimSize(d);
+      int64_t clampedStart;
+      if (intTy.isUnsigned()) {
+        uint64_t uval = (*cst.begin()).getZExtValue();
+        clampedStart = static_cast<int64_t>(
+            std::min<uint64_t>(uval, static_cast<uint64_t>(maxStart)));
+      } else {
+        clampedStart =
+            std::clamp<int64_t>((*cst.begin()).getSExtValue(), 0, maxStart);
+      }
+      int64_t newStart = clampedStart + low[d];
+      unsigned bitWidth = intTy.getWidth();
+      if (intTy.isUnsigned()) {
+        if (!llvm::isUIntN(bitWidth, static_cast<uint64_t>(newStart)))
+          return failure();
+      } else if (!llvm::isIntN(bitWidth, newStart)) {
+        return failure();
+      }
+      shiftedStarts[d] = APInt(bitWidth, static_cast<uint64_t>(newStart),
+                               /*isSigned=*/!intTy.isUnsigned());
+    }
+    if (!hasAnyPad || !hasNarrowShardedDim)
+      return failure();
+
+    Location loc = dus.getLoc();
+    Value fill;
+    SplatElementsAttr padSplat;
+    if (auto sdyConst = pad.getPaddingValue().getDefiningOp<sdy::ConstantOp>())
+      padSplat = dyn_cast<SplatElementsAttr>(sdyConst.getValue());
+    else
+      matchPattern(pad.getPaddingValue(), m_Constant(&padSplat));
+    if (padSplat) {
+      fill = stablehlo::ConstantOp::create(
+          rewriter, loc,
+          cast<ElementsAttr>(SplatElementsAttr::get(
+              padTy, padSplat.getSplatValue<Attribute>())));
+    } else {
+      fill = stablehlo::BroadcastInDimOp::create(
+          rewriter, loc, padTy, pad.getPaddingValue(),
+          rewriter.getDenseI64ArrayAttr({}));
+    }
+    if (auto padSharding = sdy::getSharding(pad))
+      sdy::setSharding(fill, padSharding);
+
+    Value filled = stablehlo::DynamicUpdateSliceOp::create(
+        rewriter, loc, dus.getOperand(), fill, dus.getStartIndices());
+    sdy::setSharding(filled, sharding);
+
+    if (llvm::any_of(srcTy.getShape(), [](int64_t dim) { return dim == 0; })) {
+      rewriter.replaceOp(dus, filled);
+      return success();
+    }
+
+    for (int64_t d = 0; d < baseTy.getRank(); ++d) {
+      if (!shiftedStarts[d])
+        continue;
+      auto idxTy = cast<RankedTensorType>(srcStarts[d].getType());
+      auto intTy = cast<IntegerType>(idxTy.getElementType());
+      srcStarts[d] = stablehlo::ConstantOp::create(
+          rewriter, loc,
+          DenseElementsAttr::get(
+              idxTy, rewriter.getIntegerAttr(intTy, *shiftedStarts[d])));
+    }
+
+    auto res = rewriter.replaceOpWithNewOp<stablehlo::DynamicUpdateSliceOp>(
+        dus, filled, pad.getOperand(), srcStarts);
+    sdy::setSharding(res, sharding);
+    return success();
+  }
+};
+
 struct OptimizeCommunicationPass
     : public enzyme::impl::OptimizeCommunicationBase<
           OptimizeCommunicationPass> {
@@ -6534,6 +6741,9 @@ struct OptimizeCommunicationPass
       patterns.add<PadSinkSlicesComm>(
           context, dus_sink_slices_max_extra_percent, &blockOrder,
           PatternBenefit(dus_sink_slices_comm));
+
+    if (dus_of_pad_comm > 0)
+      patterns.add<DUSOfPadComm>(context, PatternBenefit(dus_of_pad_comm));
 
     if (reorder_associative > 0) {
       patterns.add<ReorderAssociativeOp<stablehlo::AddOp>,

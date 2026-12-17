@@ -64,6 +64,7 @@
 #include "llvm/Support/MathExtras.h"
 
 #include "llvm/ADT/MapVector.h"
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -92,9 +93,10 @@ using namespace mlir::enzyme;
 using namespace mlir::stablehlo;
 
 // Steps the tensor provenance walk (DUSDUSSubsuming) takes through a chain of
-// slices, updates and pads before treating the rest as an opaque source. Each
-// step is Presburger work on a relation that grows with the chain; the cutoff
-// only loses precision.
+// slices, updates and pads before treating the rest as an opaque source, and
+// the visit and PresburgerSet disjunct budget used by DeadDUSWriteElim. Each
+// step is Presburger work on a set or relation that can grow with the chain;
+// the cutoff only loses precision.
 constexpr size_t kProvenanceWalkBudget = 128;
 
 namespace mlir {
@@ -392,6 +394,25 @@ public:
 static bool isBeforeInBlock(enzyme::BlockOpOrder *blockOrder, Operation *a,
                             Operation *b) {
   return blockOrder ? blockOrder->isBeforeInBlock(a, b) : a->isBeforeInBlock(b);
+}
+
+static bool dominates(enzyme::BlockOpOrder *blockOrder, Operation *a,
+                      Operation *b, std::optional<DominanceInfo> &domInfo) {
+  if (blockOrder)
+    return blockOrder->dominates(a, b, domInfo);
+  if (!domInfo)
+    domInfo.emplace();
+  return domInfo->dominates(a, b);
+}
+
+static bool properlyDominates(enzyme::BlockOpOrder *blockOrder, Operation *a,
+                              Operation *b,
+                              std::optional<DominanceInfo> &domInfo) {
+  if (blockOrder)
+    return blockOrder->properlyDominates(a, b, domInfo);
+  if (!domInfo)
+    domInfo.emplace();
+  return domInfo->properlyDominates(a, b);
 }
 
 // Returns the value of the non-empty `operands` with the fewest users. Walks
@@ -1980,6 +2001,36 @@ struct SimplifyBoundary final
     }
     rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
         op, op.getType(), elems.resizeSplat(op.getType()));
+    return success();
+  }
+};
+
+/// Simplifies nested single-use `UpdateWithoutCornersOp` chains where the outer
+/// update completely covers the inner update's non-corner region. Identity
+/// `UpdateWithoutCornersOp(x, x)` folding is handled by
+/// `UpdateWithoutCornersOp::fold`.
+struct SimplifyUpdateWithoutCorners final
+    : CheckedOpRewritePattern<enzymexla::UpdateWithoutCornersOp,
+                              SimplifyUpdateWithoutCorners> {
+  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(enzymexla::UpdateWithoutCornersOp op,
+                                    PatternRewriter &rewriter) const {
+    // Require single use so bypassing `prev` immediately leaves it dead rather
+    // than keeping two concurrent full-tensor writers alive on `prev`'s base.
+    auto prev =
+        op.getOperand().getDefiningOp<enzymexla::UpdateWithoutCornersOp>();
+    if (!prev || !prev->hasOneUse() ||
+        prev.getDimensionX() != op.getDimensionX() ||
+        prev.getDimensionY() != op.getDimensionY() ||
+        op.getX1() > prev.getX1() || op.getX2() < prev.getX2() ||
+        op.getY1() > prev.getY1() || op.getY2() < prev.getY2() ||
+        !hasCompatibleSharding(prev.getResult(), prev.getOperand()))
+      return failure();
+
+    rewriter.modifyOpInPlace(
+        op, [&]() { op.getOperandMutable().set(prev.getOperand()); });
+    rewriter.eraseOp(prev);
     return success();
   }
 };
@@ -13508,6 +13559,20 @@ struct NoNanCompareSimplify
       }
     }
     return failure();
+  }
+};
+
+struct EnzymeTransposeToStableHLO
+    : public CheckedOpRewritePattern<enzyme::TransposeOp,
+                                     EnzymeTransposeToStableHLO> {
+  using CheckedOpRewritePattern<
+      enzyme::TransposeOp, EnzymeTransposeToStableHLO>::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(enzyme::TransposeOp op,
+                                    PatternRewriter &rewriter) const {
+    rewriter.replaceOpWithNewOp<stablehlo::TransposeOp>(
+        op, op.getType(), op.getInput(), op.getPermutation());
+    return success();
   }
 };
 
@@ -28494,11 +28559,7 @@ struct DUSDUSSubsuming
       bool isSliceMovable = true;
       // Find if there is any user of the slice that would need to be moved.
       for (Operation *sliceUser : slice.getResult().getUsers()) {
-        bool sliceUserDominates =
-            blockOrder ? blockOrder->dominates(sliceUser, dus, domInfo)
-                       : (domInfo ? *domInfo : domInfo.emplace())
-                             .dominates(sliceUser, dus);
-        if (!sliceUserDominates)
+        if (!dominates(blockOrder, sliceUser, dus, domInfo))
           continue;
 
         isSliceMovable = false;
@@ -28544,6 +28605,243 @@ struct DUSDUSSubsuming
     for (auto [oldSliceOp, newSliceOp] : movedSlices)
       rewriter.replaceOp(oldSliceOp, newSliceOp->getResult(0));
     rewriter.replaceOp(dus, replacement);
+    return success();
+  }
+};
+
+namespace {
+
+/// Worklist entry tracking an SSA value whose written region must be proven
+/// dead across all transitive users within `kProvenanceWalkBudget` visits.
+struct DeadRegionCheckItem {
+  /// SSA value whose users are inspected next.
+  Value value;
+  /// Remaining live region of the candidate write within `value`.
+  presburger::PresburgerSet remaining;
+};
+
+} // namespace
+
+/// Returns the exact clamped update polyhedron `[start, start + updateShape)`
+/// of `dus` per StableHLO `DynamicUpdateSliceOp` clamping semantics, or
+/// `std::nullopt` for dynamic, zero-rank, zero-extent, or non-constant-offset
+/// updates.
+static std::optional<presburger::IntegerPolyhedron>
+getClampedDUSDomain(stablehlo::DynamicUpdateSliceOp dus) {
+  auto operandType = dyn_cast<RankedTensorType>(dus.getOperand().getType());
+  auto updateType = dyn_cast<RankedTensorType>(dus.getUpdate().getType());
+  if (!operandType || !updateType || !operandType.hasStaticShape() ||
+      !updateType.hasStaticShape())
+    return std::nullopt;
+
+  int64_t rank = operandType.getRank();
+  assert(updateType.getRank() == rank &&
+         "DynamicUpdateSliceOp update rank must match operand rank");
+  if (rank == 0)
+    return std::nullopt;
+
+  SmallVector<int64_t> starts;
+  SmallVector<int64_t> extents;
+  starts.reserve(rank);
+  extents.reserve(rank);
+
+  for (int64_t dim = 0; dim < rank; ++dim) {
+    int64_t operandDim = operandType.getDimSize(dim);
+    int64_t updateDim = updateType.getDimSize(dim);
+    assert(updateDim >= 0 && updateDim <= operandDim &&
+           "DynamicUpdateSliceOp update extent must lie in [0, operandDim]");
+    if (updateDim == 0)
+      return std::nullopt;
+
+    int64_t maxStart = operandDim - updateDim;
+    if (maxStart == 0) {
+      // Clamping to [0, 0] yields 0 even for a dynamic start index.
+      starts.push_back(0);
+      extents.push_back(updateDim);
+      continue;
+    }
+
+    DenseIntElementsAttr startAttr;
+    if (!matchPattern(dus.getStartIndices()[dim], m_Constant(&startAttr)))
+      return std::nullopt;
+    assert(startAttr.getNumElements() == 1 &&
+           "DynamicUpdateSliceOp start index must be a scalar tensor");
+
+    APInt rawValue = *startAttr.begin();
+    assert(rawValue.getBitWidth() <= 64 &&
+           "DynamicUpdateSliceOp start index bitwidth must be <= 64");
+    int64_t clampedStart;
+    if (startAttr.getElementType().isUnsignedInteger()) {
+      uint64_t unsignedStart = rawValue.getZExtValue();
+      clampedStart = unsignedStart >= static_cast<uint64_t>(maxStart)
+                         ? maxStart
+                         : static_cast<int64_t>(unsignedStart);
+    } else {
+      clampedStart = std::clamp<int64_t>(rawValue.getSExtValue(), 0, maxStart);
+    }
+    starts.push_back(clampedStart);
+    extents.push_back(updateDim);
+  }
+
+  presburger::PresburgerSpace space =
+      presburger::PresburgerSpace::getSetSpace(rank);
+  return getBoundedDomain(space, starts, extents);
+}
+
+/// Subtracts `cover` from `remaining` in place, returning true if `remaining`
+/// becomes empty. If subtraction would exceed `kProvenanceWalkBudget`
+/// disjuncts, leaves `remaining` unchanged as a sound over-approximation.
+static bool subtractCoveredRegion(presburger::PresburgerSet &remaining,
+                                  const presburger::IntegerPolyhedron &cover) {
+  presburger::PresburgerSet diff =
+      remaining.subtract(presburger::PresburgerSet(cover));
+  if (diff.isIntegerEmpty())
+    return true;
+  if (diff.getNumDisjuncts() <= kProvenanceWalkBudget)
+    remaining = std::move(diff);
+  return false;
+}
+
+/// Returns the half-open axis band `lower <= coord[dim] < upperExclusive` in
+/// `space`.
+static presburger::IntegerPolyhedron
+getAxisBandDomain(const presburger::PresburgerSpace &space, int64_t dim,
+                  int64_t lower, int64_t upperExclusive) {
+  assert(dim >= 0 && static_cast<unsigned>(dim) < space.getNumSetDimVars() &&
+         "axis band dimension out of range");
+  assert(lower < upperExclusive && "axis band must be non-empty");
+  presburger::IntegerPolyhedron band =
+      presburger::IntegerPolyhedron::getUniverse(space);
+  band.addBound(presburger::BoundType::LB, dim, lower);
+  band.addBound(presburger::BoundType::UB, dim, upperExclusive - 1);
+  return band;
+}
+
+/// Returns true if every element inside `initialDomain` of `rootValue` is
+/// provably dead across all transitive users of `rootValue` (either skipped by
+/// disjoint `SliceOp`s or completely overwritten by downstream
+/// `DynamicUpdateSliceOp` or `UpdateWithoutCornersOp` ops).
+static bool isRegionDeadIn(Value rootValue,
+                           const presburger::IntegerPolyhedron &initialDomain) {
+  presburger::PresburgerSpace space = initialDomain.getSpace();
+  int64_t rank = static_cast<int64_t>(space.getNumSetDimVars());
+  // Explicit inline capacity 1 because `PresburgerSet` exceeds LLVM's default
+  // `SmallVector` inline-element size cap (256 bytes).
+  SmallVector<DeadRegionCheckItem, 1> worklist;
+  worklist.push_back(
+      DeadRegionCheckItem{rootValue, presburger::PresburgerSet(initialDomain)});
+  size_t visits = 0;
+
+  while (!worklist.empty()) {
+    DeadRegionCheckItem item = worklist.pop_back_val();
+    if (++visits > kProvenanceWalkBudget)
+      return false;
+
+    for (OpOperand &use : item.value.getUses()) {
+      Operation *user = use.getOwner();
+
+      if (auto slice = dyn_cast<stablehlo::SliceOp>(user)) {
+        ArrayRef<int64_t> starts = slice.getStartIndices();
+        ArrayRef<int64_t> limits = slice.getLimitIndices();
+        assert(static_cast<int64_t>(starts.size()) == rank &&
+               static_cast<int64_t>(limits.size()) == rank &&
+               "SliceOp rank must match region rank");
+        SmallVector<int64_t> extents;
+        extents.reserve(rank);
+        bool emptySlice = false;
+        for (int64_t dim = 0; dim < rank; ++dim) {
+          int64_t length = limits[dim] - starts[dim];
+          assert(length >= 0 && "SliceOp limit must be >= start");
+          if (length == 0) {
+            emptySlice = true;
+            break;
+          }
+          extents.push_back(length);
+        }
+        if (emptySlice)
+          continue;
+        // Strided slices are conservatively over-approximated by their bounding
+        // `[start, limit)` box.
+        presburger::IntegerPolyhedron sliceDomain =
+            getBoundedDomain(space, starts, extents);
+        if (item.remaining.intersect(presburger::PresburgerSet(sliceDomain))
+                .isIntegerEmpty())
+          continue;
+        return false;
+      }
+
+      if (auto nextDUS = dyn_cast<stablehlo::DynamicUpdateSliceOp>(user)) {
+        if (&use != &nextDUS.getOperandMutable())
+          return false;
+        presburger::PresburgerSet nextRemaining = item.remaining;
+        if (std::optional<presburger::IntegerPolyhedron> writeDomain =
+                getClampedDUSDomain(nextDUS)) {
+          assert(static_cast<int64_t>(
+                     writeDomain->getSpace().getNumSetDimVars()) == rank &&
+                 "DynamicUpdateSliceOp rank must match region rank");
+          if (subtractCoveredRegion(nextRemaining, *writeDomain))
+            continue;
+        }
+        // Forward edges follow operand 0 (`$operand`) only, so in SSACFG
+        // regions the visited subgraph is a tree (and `kProvenanceWalkBudget`
+        // bounds termination in graph regions as well).
+        worklist.push_back(
+            DeadRegionCheckItem{nextDUS.getResult(), std::move(nextRemaining)});
+        continue;
+      }
+
+      if (auto updateWithoutCorners =
+              dyn_cast<enzymexla::UpdateWithoutCornersOp>(user)) {
+        if (&use != &updateWithoutCorners.getOperandMutable())
+          return false;
+        presburger::PresburgerSet nextRemaining = item.remaining;
+        presburger::IntegerPolyhedron bandX = getAxisBandDomain(
+            space, updateWithoutCorners.getDimensionX(),
+            updateWithoutCorners.getX1(), updateWithoutCorners.getX2());
+        if (subtractCoveredRegion(nextRemaining, bandX))
+          continue;
+        presburger::IntegerPolyhedron bandY = getAxisBandDomain(
+            space, updateWithoutCorners.getDimensionY(),
+            updateWithoutCorners.getY1(), updateWithoutCorners.getY2());
+        if (subtractCoveredRegion(nextRemaining, bandY))
+          continue;
+        worklist.push_back(DeadRegionCheckItem{updateWithoutCorners.getResult(),
+                                               std::move(nextRemaining)});
+        continue;
+      }
+
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/// Eliminates a `DynamicUpdateSliceOp` whose updated region is provably dead
+/// across all transitive users (each user either reads a disjoint `SliceOp` or
+/// overwrites the region via downstream `DynamicUpdateSliceOp` or
+/// `UpdateWithoutCornersOp` ops).
+struct DeadDUSWriteElim final
+    : CheckedOpRewritePattern<stablehlo::DynamicUpdateSliceOp,
+                              DeadDUSWriteElim> {
+  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(stablehlo::DynamicUpdateSliceOp dus,
+                                    PatternRewriter &rewriter) const {
+    // Skip unused writes so DCE erases them directly without empty-use
+    // vacuous matches.
+    if (dus.use_empty())
+      return failure();
+
+    if (!hasCompatibleSharding(dus.getResult(), dus.getOperand()))
+      return failure();
+
+    std::optional<presburger::IntegerPolyhedron> domain =
+        getClampedDUSDomain(dus);
+    if (!domain || !isRegionDeadIn(dus.getResult(), *domain))
+      return failure();
+
+    rewriter.replaceOp(dus, dus.getOperand());
     return success();
   }
 };
@@ -29351,7 +29649,12 @@ struct WhileInductionReduction
 // that box of every other operand.
 struct WhileSliceElementwiseCarry final
     : CheckedOpRewritePattern<stablehlo::WhileOp, WhileSliceElementwiseCarry> {
-  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+  enzyme::BlockOpOrder *blockOrder;
+  WhileSliceElementwiseCarry(MLIRContext *context, PatternBenefit benefit = 1,
+                             enzyme::BlockOpOrder *blockOrder = nullptr)
+      : CheckedOpRewritePattern<stablehlo::WhileOp, WhileSliceElementwiseCarry>(
+            context, benefit),
+        blockOrder(blockOrder) {}
 
   static bool isElementwiseLike(Operation *op) {
     return op->getNumRegions() == 0 && op->getNumResults() == 1 &&
@@ -29421,7 +29724,7 @@ struct WhileSliceElementwiseCarry final
       if (!local || (next != arg && !chain.contains(next.getDefiningOp())))
         continue;
 
-      rewrite(whileOp, idx, lo, hi, chain, rewriter);
+      rewrite(whileOp, idx, lo, hi, chain, rewriter, blockOrder);
       return success();
     }
     return failure();
@@ -29429,8 +29732,8 @@ struct WhileSliceElementwiseCarry final
 
   static void rewrite(stablehlo::WhileOp whileOp, unsigned idx,
                       ArrayRef<int64_t> lo, ArrayRef<int64_t> hi,
-                      SetVector<Operation *> &chain,
-                      PatternRewriter &rewriter) {
+                      SetVector<Operation *> &chain, PatternRewriter &rewriter,
+                      enzyme::BlockOpOrder *blockOrder) {
     auto loc = whileOp.getLoc();
     auto ty = cast<RankedTensorType>(whileOp.getResult(idx).getType());
     SmallVector<int64_t> boxShape, strides(lo.size(), 1);
@@ -29455,8 +29758,8 @@ struct WhileSliceElementwiseCarry final
 
     // Every other operand of the chain enters it through the box.
     SmallVector<Operation *> ordered(chain.begin(), chain.end());
-    llvm::sort(ordered, [](Operation *a, Operation *b) {
-      return a->isBeforeInBlock(b);
+    llvm::sort(ordered, [&](Operation *a, Operation *b) {
+      return isBeforeInBlock(blockOrder, a, b);
     });
     for (Operation *op : ordered) {
       rewriter.setInsertionPoint(op);
@@ -33570,7 +33873,9 @@ bool isExtendRotateLike(int dimension, Value lhs, Value rhs,
         if (sl0.getStrides()[j] != 1 || sl1.getStrides()[j] != 1) {
           return false;
         }
-        if (sl0.getStartIndices()[j] >= sl1.getLimitIndices()[j]) {
+        if (sl1.getStartIndices()[j] > sl0.getStartIndices()[j] ||
+            sl0.getStartIndices()[j] >= sl1.getLimitIndices()[j] ||
+            sl1.getLimitIndices()[j] > sl0.getLimitIndices()[j]) {
           return false;
         }
       } else {
@@ -33586,10 +33891,12 @@ bool isExtendRotateLike(int dimension, Value lhs, Value rhs,
       }
     }
 
-    auto extAmt =
+    int64_t baseExtent =
+        sl0.getLimitIndices()[dimension] - sl1.getStartIndices()[dimension];
+    int64_t extAmt =
         sl1.getLimitIndices()[dimension] - sl0.getStartIndices()[dimension];
-    assert(extAmt > 0);
-    if (extAmt != 1)
+    assert(extAmt > 0 && "expected non-empty overlap between slices");
+    if (extAmt >= baseExtent)
       return false;
 
     if (rewriter) {
@@ -33614,37 +33921,24 @@ bool isExtendRotateLike(int dimension, Value lhs, Value rhs,
         base = slice2;
       }
 
-      auto A = sl0.getStartIndices()[dimension] - starts[dimension];
-
-      if (A == 0) {
-        auto wrap = rewriter->replaceOpWithNewOp<enzymexla::WrapOp>(
-            *concat, base, /*lhs*/ 0, /*rhs*/ 1, dimension);
+      int64_t rotateAmount =
+          sl0.getStartIndices()[dimension] - starts[dimension];
+      int64_t lhsWrap = 0;
+      int64_t rhsWrap = extAmt;
+      if (rotateAmount == baseExtent - extAmt) {
+        lhsWrap = extAmt;
+        rhsWrap = 0;
+      } else if (rotateAmount != 0) {
+        auto rot = enzymexla::RotateOp::create(*rewriter, concat->getLoc(),
+                                               base, rotateAmount, dimension);
         if (shard) {
-          sdy::setShardings(wrap, shard);
+          sdy::setShardings(rot, shard);
         }
-        return true;
+        base = rot;
       }
-
-      if (A ==
-          cast<RankedTensorType>(base.getType()).getShape()[dimension] - 1) {
-        auto shard = sdy::getShardingPerValue(*concat);
-        auto wrap = rewriter->replaceOpWithNewOp<enzymexla::WrapOp>(
-            *concat, base, /*lhs*/ 1, /*rhs*/ 0, dimension);
-        if (shard) {
-          sdy::setShardings(wrap, shard);
-        }
-        return true;
-      }
-
-      auto rot = enzymexla::RotateOp::create(*rewriter, concat->getLoc(), base,
-                                             A, dimension);
-      if (shard) {
-        sdy::setShardings(rot, shard);
-      }
-      base = rot;
 
       auto wrap = rewriter->replaceOpWithNewOp<enzymexla::WrapOp>(
-          *concat, base, /*lhs*/ 0, /*rhs*/ 1, dimension);
+          *concat, base, lhsWrap, rhsWrap, dimension);
       if (shard) {
         sdy::setShardings(wrap, shard);
       }
@@ -33780,9 +34074,9 @@ bool isExtendRotateLike(int dimension, Value lhs, Value rhs,
       }
     }
 
-    auto extAmt = shapeL[dimension];
-    assert(extAmt > 0);
-    if (extAmt != 1)
+    int64_t extAmt = shapeL[dimension];
+    assert(extAmt > 0 && "expected non-empty slice");
+    if (extAmt >= shapeR[dimension])
       return false;
 
     if (rewriter) {
@@ -34988,7 +35282,12 @@ bool isAxisFusible(int dimension, ArrayRef<Value> vals) {
 
 struct SliceExtend final
     : CheckedOpRewritePattern<enzymexla::ExtendOp, SliceExtend> {
-  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+  enzyme::BlockOpOrder *blockOrder;
+  SliceExtend(MLIRContext *context, PatternBenefit benefit = 1,
+              enzyme::BlockOpOrder *blockOrder = nullptr)
+      : CheckedOpRewritePattern<enzymexla::ExtendOp, SliceExtend>(context,
+                                                                  benefit),
+        blockOrder(blockOrder) {}
 
   struct CandidateInfo {
     enzymexla::ExtendOp extendOp;
@@ -35019,10 +35318,54 @@ struct SliceExtend final
       return rewriter.notifyMatchFailure(triggerExtendOp,
                                          "Base operand requires static shape");
     }
-    if (triggerSliceOp.getStartIndices()[targetExtendDim] != 0 ||
-        triggerSliceOp.getLimitIndices()[targetExtendDim] !=
-            baseOperandType.getShape()[targetExtendDim] ||
-        triggerSliceOp.getStrides()[targetExtendDim] != 1) {
+
+    // Reuse an existing full-operand extend on the same dimension when this
+    // extend-of-slice is a boundary sub-slice of it (with narrower extent or
+    // fewer padded sides than the full extend).
+    int64_t sliceStart = triggerSliceOp.getStartIndices()[targetExtendDim];
+    int64_t sliceLimit = triggerSliceOp.getLimitIndices()[targetExtendDim];
+    int64_t sliceStride = triggerSliceOp.getStrides()[targetExtendDim];
+    int64_t baseExtent = baseOperandType.getShape()[targetExtendDim];
+    if (sliceStride == 1 && (targetLhs > 0 || targetRhs > 0)) {
+      auto triggerSharding = sdy::getSharding(triggerExtendOp);
+      auto triggerShardingPerValue = sdy::getShardingPerValue(triggerExtendOp);
+      for (Operation *userOp : baseOperand.getUsers()) {
+        auto directExtend = dyn_cast<enzymexla::ExtendOp>(userOp);
+        if (!directExtend ||
+            directExtend->getBlock() != triggerExtendOp->getBlock() ||
+            directExtend.getDimension() != targetExtendDim ||
+            sdy::getSharding(directExtend) != triggerSharding)
+          continue;
+        int64_t directLhs = directExtend.getLhs();
+        int64_t directRhs = directExtend.getRhs();
+        if (sliceStart == 0 && sliceLimit == baseExtent &&
+            directLhs == targetLhs && directRhs == targetRhs)
+          continue;
+        bool lhsOk =
+            targetLhs == 0 || (sliceStart == 0 && targetLhs == directLhs);
+        bool rhsOk = targetRhs == 0 ||
+                     (sliceLimit == baseExtent && targetRhs == directRhs);
+        if (!lhsOk || !rhsOk)
+          continue;
+        if (!isBeforeInBlock(blockOrder, directExtend, triggerExtendOp))
+          rewriter.moveOpBefore(directExtend, triggerExtendOp);
+        SmallVector<int64_t> newStarts =
+            llvm::to_vector(triggerSliceOp.getStartIndices());
+        SmallVector<int64_t> newLimits =
+            llvm::to_vector(triggerSliceOp.getLimitIndices());
+        SmallVector<int64_t> newStrides =
+            llvm::to_vector(triggerSliceOp.getStrides());
+        newStarts[targetExtendDim] = directLhs + sliceStart - targetLhs;
+        newLimits[targetExtendDim] = directLhs + sliceLimit + targetRhs;
+        auto newSlice = rewriter.replaceOpWithNewOp<stablehlo::SliceOp>(
+            triggerExtendOp, directExtend, newStarts, newLimits, newStrides);
+        if (triggerShardingPerValue)
+          sdy::setShardings(newSlice, triggerShardingPerValue);
+        return success();
+      }
+    }
+
+    if (sliceStart != 0 || sliceLimit != baseExtent || sliceStride != 1) {
       return rewriter.notifyMatchFailure(
           triggerExtendOp,
           "Trigger SliceOp modifies the dimension being extended");
@@ -35268,6 +35611,157 @@ struct SliceWrap final : CheckedOpRewritePattern<enzymexla::WrapOp, SliceWrap> {
       }
     }
 
+    return success();
+  }
+};
+
+/// Replaces `wrap(slice(root))` with a slice of an existing `wrap` in the same
+/// block whose operand already covers the sliced region (either `root`, a
+/// containing slice of `root`, or an orthogonal `extend` of `root`). Never
+/// creates a new `WrapOp`.
+struct ReuseWrap final : CheckedOpRewritePattern<enzymexla::WrapOp, ReuseWrap> {
+  enzyme::BlockOpOrder *blockOrder;
+  ReuseWrap(MLIRContext *context, PatternBenefit benefit = 1,
+            enzyme::BlockOpOrder *blockOrder = nullptr)
+      : CheckedOpRewritePattern<enzymexla::WrapOp, ReuseWrap>(context, benefit),
+        blockOrder(blockOrder) {}
+
+  LogicalResult matchAndRewriteImpl(enzymexla::WrapOp triggerWrap,
+                                    PatternRewriter &rewriter) const {
+    auto triggerSlice =
+        triggerWrap.getOperand().getDefiningOp<stablehlo::SliceOp>();
+    if (!triggerSlice)
+      return failure();
+
+    Value root = triggerSlice.getOperand();
+    auto rootType = dyn_cast<RankedTensorType>(root.getType());
+    if (!rootType || !rootType.hasStaticShape())
+      return failure();
+
+    int64_t wrapDim = triggerWrap.getDimension();
+    int64_t wrapLhs = triggerWrap.getLhs();
+    int64_t wrapRhs = triggerWrap.getRhs();
+    if (wrapLhs == 0 && wrapRhs == 0)
+      return failure();
+
+    ArrayRef<int64_t> starts = triggerSlice.getStartIndices();
+    ArrayRef<int64_t> limits = triggerSlice.getLimitIndices();
+    if (starts[wrapDim] != 0 || limits[wrapDim] != rootType.getDimSize(wrapDim))
+      return failure();
+    if (llvm::any_of(triggerSlice.getStrides(),
+                     [](int64_t s) { return s != 1; }))
+      return failure();
+
+    Block *block = triggerWrap->getBlock();
+    auto triggerSharding = sdy::getSharding(triggerWrap);
+    auto triggerShardingPerValue = sdy::getShardingPerValue(triggerWrap);
+
+    auto matchesWrap = [&](Operation *op) -> enzymexla::WrapOp {
+      auto wrap = dyn_cast<enzymexla::WrapOp>(op);
+      if (!wrap || wrap == triggerWrap || wrap->getBlock() != block)
+        return nullptr;
+      if (wrap.getDimension() != wrapDim || wrap.getLhs() < wrapLhs ||
+          wrap.getRhs() < wrapRhs)
+        return nullptr;
+      if (sdy::getSharding(wrap) != triggerSharding)
+        return nullptr;
+      return wrap;
+    };
+
+    auto findMatchingWrapUser = [&](Operation *producer) -> enzymexla::WrapOp {
+      for (Operation *user : producer->getUsers())
+        if (auto wrap = matchesWrap(user))
+          return wrap;
+      return nullptr;
+    };
+
+    enzymexla::WrapOp existingWrap;
+    Operation *intermediate = nullptr;
+    SmallVector<int64_t> newStarts(starts);
+    SmallVector<int64_t> newLimits(limits);
+
+    for (Operation *userOp : root.getUsers()) {
+      if (auto wrap = matchesWrap(userOp)) {
+        existingWrap = wrap;
+        break;
+      }
+      if (auto otherSlice = dyn_cast<stablehlo::SliceOp>(userOp)) {
+        if (otherSlice->getBlock() != block)
+          continue;
+        ArrayRef<int64_t> otherStarts = otherSlice.getStartIndices();
+        ArrayRef<int64_t> otherLimits = otherSlice.getLimitIndices();
+        if (otherStarts[wrapDim] != 0 ||
+            otherLimits[wrapDim] != rootType.getDimSize(wrapDim) ||
+            llvm::any_of(otherSlice.getStrides(),
+                         [](int64_t s) { return s != 1; }))
+          continue;
+        bool contains = true;
+        for (int64_t dim = 0; dim < rootType.getRank(); ++dim) {
+          if (otherStarts[dim] > starts[dim] ||
+              limits[dim] > otherLimits[dim]) {
+            contains = false;
+            break;
+          }
+        }
+        if (!contains)
+          continue;
+        if (auto wrap = findMatchingWrapUser(otherSlice)) {
+          existingWrap = wrap;
+          intermediate = otherSlice;
+          for (int64_t dim = 0; dim < rootType.getRank(); ++dim) {
+            newStarts[dim] = starts[dim] - otherStarts[dim];
+            newLimits[dim] = limits[dim] - otherStarts[dim];
+          }
+          break;
+        }
+      } else if (auto otherExtend = dyn_cast<enzymexla::ExtendOp>(userOp)) {
+        if (otherExtend->getBlock() != block ||
+            otherExtend.getDimension() == wrapDim)
+          continue;
+        if (auto wrap = findMatchingWrapUser(otherExtend)) {
+          existingWrap = wrap;
+          intermediate = otherExtend;
+          int64_t extendDim = otherExtend.getDimension();
+          newStarts[extendDim] += otherExtend.getLhs();
+          newLimits[extendDim] += otherExtend.getLhs();
+          break;
+        }
+      }
+    }
+
+    if (!existingWrap)
+      return failure();
+
+    if (!isBeforeInBlock(blockOrder, existingWrap, triggerWrap)) {
+      if (intermediate &&
+          !isBeforeInBlock(blockOrder, intermediate, triggerWrap))
+        rewriter.moveOpBefore(intermediate, triggerWrap);
+      rewriter.moveOpBefore(existingWrap, triggerWrap);
+    }
+
+    RankedTensorType existingType = existingWrap.getType();
+    newStarts[wrapDim] = existingWrap.getLhs() - wrapLhs;
+    newLimits[wrapDim] =
+        existingWrap.getLhs() + rootType.getDimSize(wrapDim) + wrapRhs;
+
+    bool isIdentity = true;
+    for (int64_t dim = 0; dim < existingType.getRank(); ++dim) {
+      if (newStarts[dim] != 0 ||
+          newLimits[dim] != existingType.getDimSize(dim)) {
+        isIdentity = false;
+        break;
+      }
+    }
+    if (isIdentity) {
+      rewriter.replaceOp(triggerWrap, existingWrap);
+      return success();
+    }
+
+    SmallVector<int64_t> newStrides(existingType.getRank(), 1);
+    auto newSlice = rewriter.replaceOpWithNewOp<stablehlo::SliceOp>(
+        triggerWrap, existingWrap, newStarts, newLimits, newStrides);
+    if (triggerShardingPerValue)
+      sdy::setShardings(newSlice, triggerShardingPerValue);
     return success();
   }
 };
@@ -46385,19 +46879,25 @@ struct ReduceUnusedMultiRotate final
 struct UseMultiRotateNeutralResult
     : public CheckedOpRewritePattern<enzymexla::MultiRotateOp,
                                      UseMultiRotateNeutralResult> {
-  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+  enzyme::BlockOpOrder *blockOrder;
+  UseMultiRotateNeutralResult(MLIRContext *context, PatternBenefit benefit = 1,
+                              enzyme::BlockOpOrder *blockOrder = nullptr)
+      : CheckedOpRewritePattern<enzymexla::MultiRotateOp,
+                                UseMultiRotateNeutralResult>(context, benefit),
+        blockOrder(blockOrder) {}
 
   LogicalResult matchAndRewriteImpl(enzymexla::MultiRotateOp op,
                                     PatternRewriter &rewriter) const {
     Value neutral = op.getResult(op.getLeftAmount());
-    DominanceInfo domInfo;
+    std::optional<DominanceInfo> domInfo;
     bool anyReplaced = false;
     rewriter.replaceUsesWithIf(op.getOperand(), neutral, [&](OpOperand &use) {
       Operation *user = use.getOwner();
       // Redirecting another halo exchange through `neutral` serializes
       // independent collectives that can otherwise overlap.
-      if (enzyme::isHaloExchangeOp(user) ||
-          !domInfo.properlyDominates(op, user))
+      if (enzyme::isHaloExchangeOp(user))
+        return false;
+      if (!properlyDominates(blockOrder, op, user, domInfo))
         return false;
 
       anyReplaced = true;
@@ -48434,9 +48934,10 @@ void mlir::transform::addNotCompare(RewritePatternSet &patterns,
 
 void mlir::transform::addCommonCompareExpressionRewrite(
     RewritePatternSet &patterns, bool allowOnFloatingPointMath,
-    MLIRContext &context, PatternBenefit benefit) {
-  patterns.insert<CommonCompareExpressionRewrite>(allowOnFloatingPointMath,
-                                                  &context, benefit);
+    MLIRContext &context, PatternBenefit benefit,
+    enzyme::BlockOpOrder *blockOrder) {
+  patterns.insert<CommonCompareExpressionRewrite>(
+      allowOnFloatingPointMath, &context, benefit, blockOrder);
 }
 
 void mlir::transform::addSquareAbsSimplify(RewritePatternSet &patterns,
@@ -48598,9 +49099,10 @@ struct EnzymeHLOOptPass
     RewritePatternSet patterns(context);
     mlir::enzyme::populateWithGenerated(patterns);
 
-    patterns.add<SliceExtend>(context);
+    patterns.add<SliceExtend>(context, PatternBenefit(1), &blockOrder);
     patterns.add<SliceRotate>(context);
     patterns.add<SliceWrap>(context);
+    patterns.add<ReuseWrap>(context, PatternBenefit(1), &blockOrder);
     patterns.add<ReshapeWrap>(context);
     patterns.add<ReshapeExtend>(context);
     patterns.add<ReshapeRotate>(context);
@@ -48641,7 +49143,8 @@ struct EnzymeHLOOptPass
              SliceReshapeSlice, ExponentialMinusOneFuse,
              ExponentialMinusOneAddFuse, SelectSelectCommonBranch,
              SelectKnownPredicateOperand>(context, PatternBenefit(65000));
-    patterns.add<SelectCompareToMinMax>(context, PatternBenefit(65000));
+    patterns.add<SelectCompareToMinMax, SimplifyUpdateWithoutCorners>(
+        context, PatternBenefit(65000));
 
     patterns.add<IotaSimplify, BroadcastInDimSimplify, ConcatConstProp,
                  DynamicUpdateSliceConstProp, PadSimplify, ScatterConstFold,
@@ -48753,6 +49256,7 @@ struct EnzymeHLOOptPass
                    DUSConcat, DUSPad>(context);
       patterns.add<DUSDUSSubsuming>(context, PatternBenefit(1), &blockOrder);
       patterns.add<SliceDUSToConcat, ConcatConcatToDUS>(context);
+      patterns.add<DeadDUSWriteElim>(context);
       patterns.add<LICM<stablehlo::DynamicUpdateSliceOp>,
                    LICM<stablehlo::DynamicSliceOp>>(false, context);
     }
@@ -48968,6 +49472,7 @@ struct EnzymeHLOOptPass
         ConcatBroadcastToPad,
         SliceBroadcast2,
         BroadcastInDimOpCanon,
+        EnzymeTransposeToStableHLO,
         ChainedDynamicBroadcastInDimCanonicalization,
         CompareOpCanon,
         CompareBoolConst,

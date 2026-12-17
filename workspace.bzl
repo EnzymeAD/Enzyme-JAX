@@ -1,7 +1,7 @@
-JAX_COMMIT = "a5cfa4b3da4110766d80dd57fbe3b7109393557b"
+JAX_COMMIT = "07f5739c4ff07fd9bdb7beeefd2ec7c91ce57c18"
 JAX_SHA256 = ""
 
-ENZYME_COMMIT = "b5dbeedad7043c02ef6a13fcd741ffc8644e8587"
+ENZYME_COMMIT = "be706e3e2a5a0468ae3365474ac207b4041011de"
 ENZYME_SHA256 = ""
 
 ML_TOOLCHAIN_COMMIT = "30ef4a9096f9490e8f198faa5ce5bbddd1b72fdb"
@@ -117,14 +117,6 @@ echo " llvm::Error evalPrintOp(PrintOp& op, InterpreterValue operand) {" >> thir
     # members from a constructor instead. LLVM itself builds as C++17 and does
     # not see this.
     sed -i.bak0 "s/llvm:generated.patch\\\",/llvm:generated.patch\\\", \\\"\\/\\/:patches\\/llvm_lower_matrix_intrinsics_cxx20.patch\\\",/g" third_party/llvm/workspace.bzl
-    """,
-    """
-    # Backport of llvm/llvm-project#252935: PromoteMem2Reg::ComputeLiveInBlocks()
-    # linearly scanned each def-use block from BB->begin() for every entry in
-    # Info.UsingBlocks, causing O(NumAllocas * AvgLoadsPerBB * |BB|) compile time
-    # on large blocks (EnzymeAD/Reactant.jl#3939). Drop once XLA's LLVM includes
-    # it.
-    sed -i.bak0 "s/llvm:generated.patch\\\",/llvm:generated.patch\\\", \\\"\\/\\/:patches\\/llvm_mem2reg_lbi_livein.patch\\\",/g" third_party/llvm/workspace.bzl
     """,
     """
     sed -i.bak0 "s/tf_http_archive/http_archive/g" third_party/llvm/workspace.bzl

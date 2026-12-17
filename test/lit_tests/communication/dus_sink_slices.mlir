@@ -503,3 +503,60 @@ module {
     return %r : tensor<50xf64>
   }
 }
+
+// -----
+
+// Widening a concatenation along the sharded dimension pads around narrow
+// boundary pieces with zero-margin constants rather than widening the boundary
+// pieces themselves (which would pad them and shift any inner DUS starts).
+sdy.mesh @mesh = <["y"=2]>
+func.func @concat_boundary_margins(
+    %dst: tensor<4x20xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}]>},
+    %mid: tensor<4x14xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}]>},
+    %src: tensor<4x14xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}]>},
+    %u: tensor<2x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}]>}) -> tensor<4x20xf32> {
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  %c2 = stablehlo.constant dense<2> : tensor<i32>
+  %b0 = stablehlo.slice %src [0:4, 0:1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<4x14xf32>) -> tensor<4x1xf32>
+  %lo = stablehlo.dynamic_update_slice %b0, %u, %c1, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<4x1xf32>, tensor<2x1xf32>, tensor<i32>, tensor<i32>) -> tensor<4x1xf32>
+  %hi = stablehlo.slice %src [0:4, 13:14] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<4x14xf32>) -> tensor<4x1xf32>
+  %cat = stablehlo.concatenate %lo, %mid, %hi, dim = 1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<4x1xf32>, tensor<4x14xf32>, tensor<4x1xf32>) -> tensor<4x16xf32>
+  %res = stablehlo.dynamic_update_slice %dst, %cat, %c0, %c2 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<4x20xf32>, tensor<4x16xf32>, tensor<i32>, tensor<i32>) -> tensor<4x20xf32>
+  return %res : tensor<4x20xf32>
+}
+
+// CHECK-LABEL: func.func @concat_boundary_margins
+// CHECK-SAME: (%[[DST:.+]]: tensor<4x20xf32>{{.+}}, %[[MID:.+]]: tensor<4x14xf32>{{.+}}, %[[SRC:.+]]: tensor<4x14xf32>{{.+}}, %[[U:.+]]: tensor<2x1xf32>
+// CHECK-NOT: stablehlo.pad
+// CHECK: %[[Z:.+]] = stablehlo.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} dense<0.000000e+00> : tensor<4x2xf32>
+// CHECK: %[[LO:.+]] = stablehlo.dynamic_update_slice %{{.+}}, %[[U]], %{{.+}}, %{{.+}} {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<4x1xf32>, tensor<2x1xf32>, tensor<i32>, tensor<i32>) -> tensor<4x1xf32>
+// CHECK: %[[CAT:.+]] = stablehlo.concatenate %[[Z]], %[[LO]], %[[MID]], %{{.+}}, %[[Z]], dim = 1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<4x2xf32>, tensor<4x1xf32>, tensor<4x14xf32>, tensor<4x1xf32>, tensor<4x2xf32>) -> tensor<4x20xf32>
+// CHECK: %[[SL:.+]] = stablehlo.slice %[[CAT]] [0:4, 2:18]
+// CHECK: %[[RES:.+]] = stablehlo.dynamic_update_slice %[[DST]], %[[SL]]
+// CHECK: return %[[RES]]
+
+// -----
+
+// When the outer operand IS the largest operand of the concat, widen it
+// directly so its slice absorbs the margin without adding a zero constant.
+sdy.mesh @mesh = <["y"=2]>
+func.func @concat_largest_outer_widens(
+    %dst: tensor<4x20xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}]>},
+    %src: tensor<4x20xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}]>},
+    %hi: tensor<4x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}]>}) -> tensor<4x20xf32> {
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %c2 = stablehlo.constant dense<2> : tensor<i32>
+  %sl = stablehlo.slice %src [0:4, 2:18] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<4x20xf32>) -> tensor<4x16xf32>
+  %cat = stablehlo.concatenate %sl, %hi, dim = 1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<4x16xf32>, tensor<4x2xf32>) -> tensor<4x18xf32>
+  %res = stablehlo.dynamic_update_slice %dst, %cat, %c0, %c2 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<4x20xf32>, tensor<4x18xf32>, tensor<i32>, tensor<i32>) -> tensor<4x20xf32>
+  return %res : tensor<4x20xf32>
+}
+
+// CHECK-LABEL: func.func @concat_largest_outer_widens
+// CHECK-SAME: (%[[DST:.+]]: tensor<4x20xf32>{{.+}}, %[[SRC:.+]]: tensor<4x20xf32>{{.+}}, %[[HI:.+]]: tensor<4x2xf32>
+// CHECK: %[[WS:.+]] = stablehlo.slice %[[SRC]] [0:4, 0:18]
+// CHECK: %[[CAT:.+]] = stablehlo.concatenate %[[WS]], %[[HI]], dim = 1
+// CHECK: %[[SL:.+]] = stablehlo.slice %[[CAT]] [0:4, 2:20]
+// CHECK: %[[RES:.+]] = stablehlo.dynamic_update_slice %[[DST]], %[[SL]]
+// CHECK: return %[[RES]]

@@ -64,6 +64,8 @@ def Slice : Inst<"SliceOp", "stablehlo">;
 def Pad : Inst<"PadOp", "stablehlo">;
 def Rotate : Inst<"RotateOp", "enzymexla">;
 def Extend : Inst<"ExtendOp", "enzymexla">;
+def Wrap : Inst<"WrapOp", "enzymexla">;
+def UpdateWithoutCorners : Inst<"UpdateWithoutCornersOp", "enzymexla">;
 def CHLO_Polygamma: Inst<"PolygammaOp", "chlo">;
 def CHLO_Digamma: Inst<"DigammaOp", "chlo">;
 
@@ -572,4 +574,48 @@ def : EnzymeXLADerivative<"WrapOp", (Op $input), [
         (Slice (TypeOf $input), (DiffeRet),
                (SliceStart), (SliceLimit),
                (SliceStride)))
-]>;
+], (Wrap (Shadow $input), (ExtendLhs), (ExtendRhs), (ExtendDim))>;
+
+def UpdateWithoutCornersDimX : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
+    op.getDimensionXAttr();
+}]>;
+def UpdateWithoutCornersX1 : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
+    op.getX1Attr();
+}]>;
+def UpdateWithoutCornersX2 : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
+    op.getX2Attr();
+}]>;
+def UpdateWithoutCornersDimY : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
+    op.getDimensionYAttr();
+}]>;
+def UpdateWithoutCornersY1 : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
+    op.getY1Attr();
+}]>;
+def UpdateWithoutCornersY2 : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
+    op.getY2Attr();
+}]>;
+
+def : EnzymeXLADerivative<"UpdateWithoutCornersOp", (Op $operand, $update), [
+    (UpdateWithoutCorners (DiffeRet), (HLOConstantFP<"0"> $operand),
+                          (UpdateWithoutCornersDimX),
+                          (UpdateWithoutCornersX1),
+                          (UpdateWithoutCornersX2),
+                          (UpdateWithoutCornersDimY),
+                          (UpdateWithoutCornersY1),
+                          (UpdateWithoutCornersY2)),
+    (UpdateWithoutCorners (HLOConstantFP<"0"> $update), (DiffeRet),
+                          (UpdateWithoutCornersDimX),
+                          (UpdateWithoutCornersX1),
+                          (UpdateWithoutCornersX2),
+                          (UpdateWithoutCornersDimY),
+                          (UpdateWithoutCornersY1),
+                          (UpdateWithoutCornersY2))
+], (UpdateWithoutCorners
+      (SelectIfActive $operand, (Shadow $operand), (HLOConstantFP<"0"> $operand)),
+      (SelectIfActive $update, (Shadow $update), (HLOConstantFP<"0"> $update)),
+      (UpdateWithoutCornersDimX),
+      (UpdateWithoutCornersX1),
+      (UpdateWithoutCornersX2),
+      (UpdateWithoutCornersDimY),
+      (UpdateWithoutCornersY1),
+      (UpdateWithoutCornersY2))>;

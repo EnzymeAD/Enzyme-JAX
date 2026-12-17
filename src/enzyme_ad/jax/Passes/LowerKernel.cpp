@@ -22,6 +22,7 @@
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
@@ -34,10 +35,12 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 
 #define DEBUG_TYPE "lower-kernel"
@@ -110,7 +113,7 @@ static func::FuncOp createUniqueWrapperFunc(
 }
 
 /// Replaces `kernelCall` with an `enzymexla.jit_call` targeting `wrapperName`
-/// within the same symbol-table path.
+/// within the same symbol-table path, forwarding discardable attributes.
 static void replaceKernelCallWithJITCall(RewriterBase &rewriter,
                                          KernelCallOp kernelCall,
                                          StringAttr wrapperName) {
@@ -122,6 +125,7 @@ static void replaceKernelCallWithJITCall(RewriterBase &rewriter,
       kernelCall.getOperandLayoutsAttr(), kernelCall.getArgAttrsAttr(),
       kernelCall.getResAttrsAttr(), kernelCall.getOutputOperandAliasesAttr(),
       kernelCall.getXlaSideEffectFreeAttr());
+  replacement->setDiscardableAttrs(kernelCall->getDiscardableAttrDictionary());
   rewriter.replaceOp(kernelCall, replacement);
 }
 
@@ -320,171 +324,145 @@ CompileGPUKernel(RewriterBase &rewriter, SymbolTableCollection &symbolTable,
   return success();
 }
 
+/// Returns the 0-based axis index (`0=x`, `1=y`, `2=z`) for `dimension`.
+static unsigned getDimensionOffset(gpu::Dimension dimension) {
+  switch (dimension) {
+  case gpu::Dimension::x:
+    return 0;
+  case gpu::Dimension::y:
+    return 1;
+  case gpu::Dimension::z:
+    return 2;
+  }
+  llvm_unreachable("unknown gpu::Dimension value");
+}
+
+/// Replaces an NVVM thread or block index op with an unsigned index cast of
+/// `inductionVar` at `indexOp`'s location using `rewriter`.
+static void replaceNVVMIdWithIV(RewriterBase &rewriter, Operation *indexOp,
+                                Value inductionVar) {
+  rewriter.setInsertionPoint(indexOp);
+  rewriter.replaceOpWithNewOp<arith::IndexCastUIOp>(
+      indexOp, indexOp->getResult(0).getType(), inductionVar);
+}
+
+/// Creates a CPU host wrapper function for `kernelOp` executing its body inside
+/// a 6-D `affine.parallel` loop over `launchDims`, registers it in
+/// `parentSymTable`, and returns the new `func.func`.
+static func::FuncOp
+createCPUKernelWrapper(RewriterBase &rewriter, SymbolTable &parentSymTable,
+                       size_t &nextParId, Location loc,
+                       FunctionOpInterface kernelOp, FunctionType wrapperType,
+                       const std::array<size_t, 6> &launchDims,
+                       SymbolTable::Visibility visibility) {
+  OpBuilder::InsertionGuard guard(rewriter);
+  func::FuncOp wrapperFunc =
+      createUniqueWrapperFunc(rewriter, parentSymTable, nextParId, loc,
+                              kernelOp, "$par", wrapperType, visibility);
+
+  Block *entryBlock = wrapperFunc.addEntryBlock();
+  rewriter.setInsertionPointToStart(entryBlock);
+
+  SmallVector<Value> upperBounds;
+  upperBounds.reserve(launchDims.size());
+  for (size_t dimExtent : launchDims)
+    upperBounds.push_back(
+        arith::ConstantIndexOp::create(rewriter, loc, dimExtent));
+
+  IRMapping valueMap;
+  valueMap.map(kernelOp.getArguments(), entryBlock->getArguments());
+
+  MLIRContext *context = loc.getContext();
+  SmallVector<AffineMap> lowerMaps(6, AffineMap::getConstantMap(0, context));
+  SmallVector<AffineMap> upperMaps;
+  upperMaps.reserve(6);
+  for (unsigned dimIndex = 0; dimIndex < 6; ++dimIndex)
+    upperMaps.push_back(
+        AffineMap::get(0, 6, getAffineSymbolExpr(dimIndex, context)));
+
+  SmallVector<int64_t> steps(6, 1);
+  auto parallelOp = affine::AffineParallelOp::create(
+      rewriter, loc, TypeRange(), ArrayRef<arith::AtomicRMWKind>(), lowerMaps,
+      ValueRange(), upperMaps, upperBounds, steps);
+  func::ReturnOp::create(rewriter, loc);
+
+  rewriter.setInsertionPointToStart(&parallelOp.getRegion().front());
+  auto executeRegion = scf::ExecuteRegionOp::create(rewriter, loc, TypeRange());
+  rewriter.cloneRegionBefore(kernelOp.getFunctionBody(),
+                             executeRegion.getRegion(),
+                             executeRegion.getRegion().end(), valueMap);
+
+  ValueRange inductionVars = parallelOp.getIVs();
+  executeRegion.walk([&](Operation *nestedOp) {
+    llvm::TypeSwitch<Operation *>(nestedOp)
+        .Case<LLVM::ReturnOp, func::ReturnOp, LLVM::UnreachableOp>(
+            [&](Operation *termOp) {
+              rewriter.setInsertionPoint(termOp);
+              rewriter.replaceOpWithNewOp<scf::YieldOp>(termOp);
+            })
+        .Case<NVVM::BlockIdXOp>([&](NVVM::BlockIdXOp indexOp) {
+          replaceNVVMIdWithIV(rewriter, indexOp, inductionVars[0]);
+        })
+        .Case<NVVM::BlockIdYOp>([&](NVVM::BlockIdYOp indexOp) {
+          replaceNVVMIdWithIV(rewriter, indexOp, inductionVars[1]);
+        })
+        .Case<NVVM::BlockIdZOp>([&](NVVM::BlockIdZOp indexOp) {
+          replaceNVVMIdWithIV(rewriter, indexOp, inductionVars[2]);
+        })
+        .Case<NVVM::ThreadIdXOp>([&](NVVM::ThreadIdXOp indexOp) {
+          replaceNVVMIdWithIV(rewriter, indexOp, inductionVars[3]);
+        })
+        .Case<NVVM::ThreadIdYOp>([&](NVVM::ThreadIdYOp indexOp) {
+          replaceNVVMIdWithIV(rewriter, indexOp, inductionVars[4]);
+        })
+        .Case<NVVM::ThreadIdZOp>([&](NVVM::ThreadIdZOp indexOp) {
+          replaceNVVMIdWithIV(rewriter, indexOp, inductionVars[5]);
+        })
+        .Case<gpu::BlockIdOp>([&](gpu::BlockIdOp indexOp) {
+          rewriter.replaceOp(
+              indexOp,
+              inductionVars[getDimensionOffset(indexOp.getDimension())]);
+        })
+        .Case<gpu::ThreadIdOp>([&](gpu::ThreadIdOp indexOp) {
+          rewriter.replaceOp(
+              indexOp,
+              inductionVars[3 + getDimensionOffset(indexOp.getDimension())]);
+        });
+  });
+
+  return wrapperFunc;
+}
+
 /// Lowers `kernelCall` to a `jit_call` invoking a new CPU wrapper function in
 /// `parentSymTable`. Returns `failure()` after emitting a diagnostic if
 /// lowering is unsupported.
-static LogicalResult CompileCPUKernel(RewriterBase &rewriter,
+static LogicalResult compileCPUKernel(RewriterBase &rewriter,
                                       SymbolTable &parentSymTable,
-                                      size_t &nextParId, mlir::Location loc,
-                                      FunctionOpInterface op,
+                                      size_t &nextParId, Location loc,
+                                      FunctionOpInterface kernelOp,
                                       const std::array<size_t, 6> &launchDims,
                                       const std::array<size_t, 3> &clusterDims,
                                       enzymexla::KernelCallOp kernelCall) {
-  OpBuilder builder(op);
-
   if (clusterDims[0] != 1 || clusterDims[1] != 1 || clusterDims[2] != 1)
     return kernelCall.emitOpError(
         "CPU backend does not support cluster launches");
 
-  FunctionType gpuTy0 = dyn_cast<FunctionType>(op.getFunctionType());
-  if (gpuTy0) {
-    if (gpuTy0.getNumResults() != 0)
-      return op.emitOpError("expected kernel function with no results");
-  } else if (auto lty =
-                 dyn_cast<LLVM::LLVMFunctionType>(op.getFunctionType())) {
-    gpuTy0 = builder.getFunctionType(lty.getParams(), {});
+  FunctionType wrapperType = dyn_cast<FunctionType>(kernelOp.getFunctionType());
+  if (wrapperType) {
+    if (wrapperType.getNumResults() != 0)
+      return kernelOp.emitOpError("expected kernel function with no results");
+  } else if (auto llvmFuncType =
+                 dyn_cast<LLVM::LLVMFunctionType>(kernelOp.getFunctionType())) {
+    wrapperType = rewriter.getFunctionType(llvmFuncType.getParams(), {});
   } else {
-    return op.emitOpError("expected FunctionType or LLVMFunctionType");
-  }
-  SmallVector<Type, 1> newParams;
-  for (Type p : gpuTy0.getInputs()) {
-    if (auto AT = dyn_cast<LLVM::LLVMArrayType>(p)) {
-      p = AT.getElementType();
-    }
-    newParams.push_back(p);
+    return kernelOp.emitOpError("expected FunctionType or LLVMFunctionType");
   }
 
-  func::FuncOp func =
-      createUniqueWrapperFunc(rewriter, parentSymTable, nextParId, loc, op,
-                              "$par", gpuTy0, SymbolTable::Visibility::Private);
-  auto &entryBlock = *func.addEntryBlock();
-  builder.setInsertionPointToStart(&entryBlock);
-
-  SmallVector<mlir::Value> inits;
-  SmallVector<mlir::Value> finals;
-  SmallVector<mlir::Value> incs;
-  for (size_t val : launchDims) {
-    inits.push_back(arith::ConstantIndexOp::create(builder, loc, 0));
-    incs.push_back(arith::ConstantIndexOp::create(builder, loc, 1));
-    finals.push_back(arith::ConstantIndexOp::create(builder, loc, val));
-  }
-
-  IRMapping map;
-  map.map(op.getArguments(), entryBlock.getArguments());
-
-  auto context = loc.getContext();
-  SmallVector<AffineMap> idMaps, zeroMaps;
-  auto zeroMap = AffineMap::getConstantMap(0, context);
-  zeroMaps.insert(zeroMaps.begin(), 6, zeroMap);
-  for (unsigned i = 0; i < 6; i++) {
-    auto idMap = AffineMap::get(0, 6, getAffineSymbolExpr(i, context));
-    idMaps.push_back(idMap);
-  }
-
-  SmallVector<int64_t> steps(6, 1);
-  auto par = affine::AffineParallelOp::create(
-      builder, loc, TypeRange(), ArrayRef<arith::AtomicRMWKind>(), zeroMaps,
-      ValueRange(), idMaps, finals, steps);
-
-  mlir::func::ReturnOp::create(builder, loc);
-
-  builder.setInsertionPointToStart(&par.getRegion().front());
-  auto executeRegion =
-      scf::ExecuteRegionOp::create(builder, loc, ArrayRef<mlir::Type>());
-
-  op.getFunctionBody().cloneInto(&executeRegion.getRegion(), map);
-
-  executeRegion->walk([](LLVM::ReturnOp op) {
-    OpBuilder rewriter(op);
-    scf::YieldOp::create(rewriter, op.getLoc());
-    op.erase();
-  });
-
-  executeRegion->walk([](func::ReturnOp op) {
-    OpBuilder rewriter(op);
-    scf::YieldOp::create(rewriter, op.getLoc());
-    op.erase();
-  });
-
-  executeRegion->walk([](LLVM::UnreachableOp op) {
-    OpBuilder rewriter(op);
-    scf::YieldOp::create(rewriter, op.getLoc());
-    op.erase();
-  });
-
-  // block idx
-  executeRegion->walk([&](NVVM::BlockIdXOp idxOp) {
-    OpBuilder rewriter(idxOp);
-    auto rep = arith::IndexCastUIOp::create(rewriter, op.getLoc(),
-                                            idxOp.getType(), par.getIVs()[0]);
-    idxOp.replaceAllUsesWith(rep.getResult());
-    idxOp.erase();
-  });
-  executeRegion->walk([&](NVVM::BlockIdYOp idxOp) {
-    OpBuilder rewriter(idxOp);
-    auto rep = arith::IndexCastUIOp::create(rewriter, op.getLoc(),
-                                            idxOp.getType(), par.getIVs()[1]);
-    idxOp.replaceAllUsesWith(rep.getResult());
-    idxOp.erase();
-  });
-  executeRegion->walk([&](NVVM::BlockIdZOp idxOp) {
-    OpBuilder rewriter(idxOp);
-    auto rep = arith::IndexCastUIOp::create(rewriter, op.getLoc(),
-                                            idxOp.getType(), par.getIVs()[2]);
-    idxOp.replaceAllUsesWith(rep.getResult());
-    idxOp.erase();
-  });
-  executeRegion->walk([&](gpu::BlockIdOp idxOp) {
-    Value val = nullptr;
-    if (idxOp.getDimension() == gpu::Dimension::x)
-      val = par.getIVs()[0];
-    else if (idxOp.getDimension() == gpu::Dimension::y)
-      val = par.getIVs()[1];
-    else if (idxOp.getDimension() == gpu::Dimension::z)
-      val = par.getIVs()[2];
-    else
-      llvm_unreachable("illegal dimension");
-    idxOp.replaceAllUsesWith(val);
-    idxOp.erase();
-  });
-
-  // thread idx
-  executeRegion->walk([&](NVVM::ThreadIdXOp idxOp) {
-    OpBuilder rewriter(idxOp);
-    auto rep = arith::IndexCastUIOp::create(rewriter, op.getLoc(),
-                                            idxOp.getType(), par.getIVs()[3]);
-    idxOp.replaceAllUsesWith(rep.getResult());
-    idxOp.erase();
-  });
-  executeRegion->walk([&](NVVM::ThreadIdYOp idxOp) {
-    OpBuilder rewriter(idxOp);
-    auto rep = arith::IndexCastUIOp::create(rewriter, op.getLoc(),
-                                            idxOp.getType(), par.getIVs()[4]);
-    idxOp.replaceAllUsesWith(rep.getResult());
-    idxOp.erase();
-  });
-  executeRegion->walk([&](NVVM::ThreadIdZOp idxOp) {
-    OpBuilder rewriter(idxOp);
-    auto rep = arith::IndexCastUIOp::create(rewriter, op.getLoc(),
-                                            idxOp.getType(), par.getIVs()[5]);
-    idxOp.replaceAllUsesWith(rep.getResult());
-    idxOp.erase();
-  });
-  executeRegion->walk([&](gpu::ThreadIdOp idxOp) {
-    Value val = nullptr;
-    if (idxOp.getDimension() == gpu::Dimension::x)
-      val = par.getIVs()[3];
-    else if (idxOp.getDimension() == gpu::Dimension::y)
-      val = par.getIVs()[4];
-    else if (idxOp.getDimension() == gpu::Dimension::z)
-      val = par.getIVs()[5];
-    else
-      llvm_unreachable("illegal dimension");
-    idxOp.replaceAllUsesWith(val);
-    idxOp.erase();
-  });
-
-  replaceKernelCallWithJITCall(rewriter, kernelCall, func.getSymNameAttr());
+  func::FuncOp wrapperFunc = createCPUKernelWrapper(
+      rewriter, parentSymTable, nextParId, loc, kernelOp, wrapperType,
+      launchDims, SymbolTable::Visibility::Private);
+  replaceKernelCallWithJITCall(rewriter, kernelCall,
+                               wrapperFunc.getSymNameAttr());
   return success();
 }
 
@@ -611,7 +589,7 @@ struct LowerKernelPass
           return signalPassFailure();
         lowered.insert(kernelOp);
       } else if (backend == "cpu") {
-        if (failed(CompileCPUKernel(rewriter, **parentSymTable, nextParId,
+        if (failed(compileCPUKernel(rewriter, **parentSymTable, nextParId,
                                     kernelCall.getLoc(), kernelOp, launchDims,
                                     clusterDims, kernelCall)))
           return signalPassFailure();

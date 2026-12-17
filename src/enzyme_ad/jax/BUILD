@@ -241,6 +241,8 @@ td_library(
         "TransformOps/TransformOps.td",
     ],
     deps = [
+        "@llvm-project//mlir:OpBaseTdFiles",
+        "@llvm-project//mlir:SideEffectInterfacesTdFiles",
         "@llvm-project//mlir:TransformDialectTdFiles",
     ],
 )
@@ -383,16 +385,20 @@ cc_library(
         "//conditions:default": ["-fbracket-depth=768"],
     }),
     deps = [
+        ":BlockOpOrder",
         ":TransformOpsImplIncGen",
         ":TransformOpsIncGen",
         ":XLADerivatives",
         "@enzyme//:EnzymeMLIR",
+        "@llvm-project//llvm:Support",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:LinalgTransformOps",
         "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:SideEffectInterfaces",
         "@llvm-project//mlir:TransformDialect",
         "@llvm-project//mlir:TransformDialectInterfaces",
+        "@llvm-project//mlir:TransformUtils",
     ],
 )
 
