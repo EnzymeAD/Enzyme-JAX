@@ -1873,4 +1873,35 @@ def GpuModuleToBinarySink : Pass<"enzymexla-gpu-module-to-binary", ""> {
   let dependentDialects = ["gpu::GPUDialect", "LLVM::LLVMDialect", ];
 }
 
+def GPUPolyhedralOptPass : Pass<"gpu-polyhedral-opt"> {
+  let summary = "Polyhedral GPU scheduling and tiling";
+  let dependentDialects = [
+    "affine::AffineDialect",
+    "arith::ArithDialect",
+    "enzymexla::EnzymeXLADialect",
+    "func::FuncDialect",
+    "memref::MemRefDialect",
+    "scf::SCFDialect",
+  ];
+  let options = [
+    Option<"blockSizeX", "block-size-x", "int64_t", "16",
+           "Thread block size along x (contiguous) dimension">,
+    Option<"blockSizeY", "block-size-y", "int64_t", "16",
+           "Thread block size along y dimension">,
+    Option<"blockSizeZ", "block-size-z", "int64_t", "1",
+           "Thread block size along z dimension">,
+    Option<"tileSize", "tile-size", "int64_t", "16",
+           "Tile size for sequential / reduction bands">,
+    Option<"maxSharedMemBytes", "max-shared-mem", "int64_t", "49152",
+           "Cache capacity in bytes used by the ISL scheduler">,
+    Option<"maxIslOperations", "max-isl-operations", "int64_t", "1000000",
+           "Maximum number of ISL operations spent on one region before it "
+           "is left unchanged (0 for no bound)">,
+    Option<"reschedule", "reschedule", "bool", "true",
+           "Run ISL polyhedral scheduling and GPU tiling">,
+    Option<"processFuncs", "process-funcs", "bool", "false",
+           "Also process func.func ops without gpu.polyhedral / gpu.par.kernel attrs">,
+  ];
+}
+
 #endif
