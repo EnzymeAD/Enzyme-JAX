@@ -534,7 +534,35 @@ func.func @bcast_mul_combine_terms() -> (tensor<4x8xi64>, tensor<4x8xi64>) {
 // CHECK:         %[[KB:.+]] = stablehlo.broadcast_in_dim %[[K]], dims = [0] : (tensor<4xi64>) -> tensor<4x8xi64>
 // CHECK:         return %[[KB]], %[[Y]]
 
-// 26. Negative test: i8 wraparound under broadcast(k * 16) must NOT fold.
+// 26. The same multiple broadcast along different dimensions gives distinct
+// quotient terms:
+// (broadcast(k * 8, [0]) + broadcast(k * 8, [1]) + 3) / 8
+//   -> broadcast(k, [0]) + broadcast(k, [1]), % 8 -> 3.
+func.func @bcast_mul_distinct_dims() -> (tensor<4x4xi64>, tensor<4x4xi64>) {
+  %k = stablehlo.iota dim = 0 : tensor<4xi64>
+  %c8_1d = stablehlo.constant dense<8> : tensor<4xi64>
+  %k8_1d = stablehlo.multiply %k, %c8_1d : tensor<4xi64>
+  %k8_0 = stablehlo.broadcast_in_dim %k8_1d, dims = [0] : (tensor<4xi64>) -> tensor<4x4xi64>
+  %k8_1 = stablehlo.broadcast_in_dim %k8_1d, dims = [1] : (tensor<4xi64>) -> tensor<4x4xi64>
+  %c3 = stablehlo.constant dense<3> : tensor<4x4xi64>
+  %c8 = stablehlo.constant dense<8> : tensor<4x4xi64>
+  %sum = stablehlo.add %k8_0, %k8_1 : tensor<4x4xi64>
+  %lin = stablehlo.add %sum, %c3 : tensor<4x4xi64>
+  %q = stablehlo.divide %lin, %c8 : tensor<4x4xi64>
+  %r = stablehlo.remainder %lin, %c8 : tensor<4x4xi64>
+  return %q, %r : tensor<4x4xi64>, tensor<4x4xi64>
+}
+// CHECK-LABEL: func.func @bcast_mul_distinct_dims()
+// CHECK-NOT:     stablehlo.divide
+// CHECK-NOT:     stablehlo.remainder
+// CHECK:         %[[C3:.+]] = stablehlo.constant dense<3> : tensor<4x4xi64>
+// CHECK:         %[[K:.+]] = stablehlo.iota dim = 0 : tensor<4xi64>
+// CHECK:         %[[K0:.+]] = stablehlo.broadcast_in_dim %[[K]], dims = [0] : (tensor<4xi64>) -> tensor<4x4xi64>
+// CHECK:         %[[K1:.+]] = stablehlo.broadcast_in_dim %[[K]], dims = [1] : (tensor<4xi64>) -> tensor<4x4xi64>
+// CHECK:         %[[Q:.+]] = stablehlo.add %[[K0]], %[[K1]]
+// CHECK:         return %[[Q]], %[[C3]]
+
+// 27. Negative test: i8 wraparound under broadcast(k * 16) must NOT fold.
 func.func @bcast_mul_i8_wrap_kept() -> (tensor<10x4xi8>, tensor<10x4xi8>) {
   %k = stablehlo.iota dim = 0 : tensor<10xi8>
   %c16_1d = stablehlo.constant dense<16> : tensor<10xi8>
@@ -551,7 +579,7 @@ func.func @bcast_mul_i8_wrap_kept() -> (tensor<10x4xi8>, tensor<10x4xi8>) {
 // CHECK:         stablehlo.divide
 // CHECK:         stablehlo.remainder
 
-// 27. End-to-end invariant-dim broadcast + delinearization + clamped gather
+// 28. End-to-end invariant-dim broadcast + delinearization + clamped gather
 // verified by the StableHLO interpreter under max_constant_expansion=1.
 func.func @invariant_bcast_delinearized_gather(%arg0: tensor<8x10x12xf32>) -> (tensor<4x6x8xf32>, tensor<4x6x8xf32>) {
   %c12 = stablehlo.constant dense<12> : tensor<4x6x8x1xi64>
@@ -767,6 +795,10 @@ func.func @main() {
   %bcq, %bcr = func.call @bcast_mul_combine_terms() : () -> (tensor<4x8xi64>, tensor<4x8xi64>)
   check.expect_eq %bcq, %exp_sq : tensor<4x8xi64>
   check.expect_eq %bcr, %exp_hr : tensor<4x8xi64>
+
+  %bdq, %bdr = func.call @bcast_mul_distinct_dims() : () -> (tensor<4x4xi64>, tensor<4x4xi64>)
+  check.expect_eq_const %bdq, dense<[[0, 1, 2, 3], [1, 2, 3, 4], [2, 3, 4, 5], [3, 4, 5, 6]]> : tensor<4x4xi64>
+  check.expect_eq_const %bdr, dense<3> : tensor<4x4xi64>
 
   %bwq, %bwr = func.call @bcast_mul_i8_wrap_kept() : () -> (tensor<10x4xi8>, tensor<10x4xi8>)
   %bwq_slice = stablehlo.slice %bwq [9:10, 0:1] : (tensor<10x4xi8>) -> tensor<1x1xi8>

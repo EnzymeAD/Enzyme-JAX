@@ -97,28 +97,47 @@ func.func @invariant_dim_elementwise_dag_multi_use() -> (tensor<64x30x16xi64>, t
 // DEFAULT:       %[[B:.+]] = stablehlo.broadcast_in_dim %{{.+}}, dims = [0] : (tensor<64xi64>) -> tensor<64x30x16xi64>
 // DEFAULT:       return %[[B]], %{{.+}} : tensor<64x30x16xi64>, tensor<64x30xi64>
 
-// Diamond DAG with unit-dim broadcast leaf, scalar-predicate select, and
-// scalar-bounded clamp drops the invariant dimension without duplicating the
-// shared node.
-func.func @invariant_dim_elementwise_dag_diamond_select_clamp(%arg0: tensor<64x1xi64>, %pred: tensor<i1>, %lo: tensor<i64>, %hi: tensor<i64>) -> tensor<64x30x16xi64> {
-  %b0 = stablehlo.broadcast_in_dim %arg0, dims = [0, 1] : (tensor<64x1xi64>) -> tensor<64x30xi64>
-  %c1 = stablehlo.constant dense<1> : tensor<64x30xi64>
-  %inc = stablehlo.add %b0, %c1 : tensor<64x30xi64>
-  %sq = stablehlo.multiply %inc, %inc : tensor<64x30xi64>
-  %clamped = stablehlo.clamp %lo, %sq, %hi : (tensor<i64>, tensor<64x30xi64>, tensor<i64>) -> tensor<64x30xi64>
-  %sel = stablehlo.select %pred, %clamped, %inc : tensor<i1>, tensor<64x30xi64>
-  %out = stablehlo.broadcast_in_dim %sel, dims = [0, 1] : (tensor<64x30xi64>) -> tensor<64x30x16xi64>
-  return %out : tensor<64x30x16xi64>
+// The kept dimension becomes the first one, and a shared op is recomputed
+// once, with its inherent attributes.
+func.func @invariant_leading_dim_elementwise_dag() -> tensor<16x30x64xi64> {
+  %iota = stablehlo.iota dim = 1 : tensor<30x64xi64>
+  %c1 = stablehlo.constant dense<1> : tensor<30x64xi64>
+  %c40 = stablehlo.constant dense<40> : tensor<30x64xi64>
+  %inc = stablehlo.add %iota, %c1 : tensor<30x64xi64>
+  %sq = stablehlo.multiply %inc, %inc : tensor<30x64xi64>
+  %lt = stablehlo.compare LT, %sq, %c40 : (tensor<30x64xi64>, tensor<30x64xi64>) -> tensor<30x64xi1>
+  %sel = stablehlo.select %lt, %sq, %inc : tensor<30x64xi1>, tensor<30x64xi64>
+  %out = stablehlo.broadcast_in_dim %sel, dims = [1, 2] : (tensor<30x64xi64>) -> tensor<16x30x64xi64>
+  return %out : tensor<16x30x64xi64>
 }
-// CHECK-LABEL: func.func @invariant_dim_elementwise_dag_diamond_select_clamp(
-// CHECK-SAME:    %[[ARG0:.+]]: tensor<64x1xi64>, %[[PRED:.+]]: tensor<i1>, %[[LO:.+]]: tensor<i64>, %[[HI:.+]]: tensor<i64>)
-// CHECK:         %[[R:.+]] = stablehlo.reshape %[[ARG0]] : (tensor<64x1xi64>) -> tensor<64xi64>
-// CHECK:         %[[INC:.+]] = stablehlo.add %[[R]], %{{.+}} : tensor<64xi64>
-// CHECK:         %[[SQ:.+]] = stablehlo.multiply %[[INC]], %[[INC]] : tensor<64xi64>
-// CHECK:         %[[CL:.+]] = stablehlo.clamp %[[LO]], %[[SQ]], %[[HI]] : (tensor<i64>, tensor<64xi64>, tensor<i64>) -> tensor<64xi64>
-// CHECK:         %[[SEL:.+]] = stablehlo.select %[[PRED]], %[[CL]], %[[INC]] : tensor<i1>, tensor<64xi64>
-// CHECK:         %[[OUT:.+]] = stablehlo.broadcast_in_dim %[[SEL]], dims = [0] : (tensor<64xi64>) -> tensor<64x30x16xi64>
-// CHECK:         return %[[OUT]]
+// CHECK-LABEL: func.func @invariant_leading_dim_elementwise_dag()
+// NOEXP:         %[[I:.+]] = stablehlo.iota dim = 0 : tensor<64xi64>
+// NOEXP:         %[[INC:.+]] = stablehlo.add %[[I]], %{{.+}} : tensor<64xi64>
+// NOEXP:         %[[SQ:.+]] = stablehlo.multiply %[[INC]], %[[INC]]
+// NOEXP:         %[[LT:.+]] = stablehlo.compare LT, %[[SQ]], %{{.+}} : (tensor<64xi64>, tensor<64xi64>) -> tensor<64xi1>
+// NOEXP:         %[[SEL:.+]] = stablehlo.select %[[LT]], %[[SQ]], %[[INC]] : tensor<64xi1>, tensor<64xi64>
+// NOEXP:         %[[OUT:.+]] = stablehlo.broadcast_in_dim %[[SEL]], dims = [2] : (tensor<64xi64>) -> tensor<16x30x64xi64>
+// NOEXP:         return %[[OUT]]
+// DEFAULT:       %[[OUT:.+]] = stablehlo.broadcast_in_dim %{{.+}}, dims = [2] : (tensor<64xi64>) -> tensor<16x30x64xi64>
+// DEFAULT:       return %[[OUT]]
+
+// Results of analyses cached on the ops do not prevent dropping the dimension,
+// and the ops recomputed without it do not keep them.
+func.func @invariant_dim_elementwise_dag_analysis_attr() -> tensor<64x30x16xi64> {
+  %iota = stablehlo.iota dim = 0 : tensor<64x30xi64>
+  %c1 = stablehlo.constant {enzymexla.non_negative = [#enzymexla.guaranteed<GUARANTEED>]} dense<1> : tensor<64x30xi64>
+  %max = stablehlo.maximum %iota, %c1 {enzymexla.non_negative = [#enzymexla.guaranteed<GUARANTEED>]} : tensor<64x30xi64>
+  %b = stablehlo.broadcast_in_dim %max, dims = [0, 1] : (tensor<64x30xi64>) -> tensor<64x30x16xi64>
+  return %b : tensor<64x30x16xi64>
+}
+// CHECK-LABEL: func.func @invariant_dim_elementwise_dag_analysis_attr()
+// NOEXP:         %[[C1:.+]] = stablehlo.constant dense<1> : tensor<64xi64>
+// NOEXP:         %[[I:.+]] = stablehlo.iota dim = 0 : tensor<64xi64>
+// NOEXP:         %[[MAX:.+]] = stablehlo.maximum %[[I]], %[[C1]] : tensor<64xi64>
+// NOEXP:         %[[B:.+]] = stablehlo.broadcast_in_dim %[[MAX]], dims = [0] : (tensor<64xi64>) -> tensor<64x30x16xi64>
+// NOEXP:         return %[[B]]
+// DEFAULT:       %[[B:.+]] = stablehlo.broadcast_in_dim %{{.+}}, dims = [0] : (tensor<64xi64>) -> tensor<64x30x16xi64>
+// DEFAULT:       return %[[B]]
 
 // Negative test: interior op with sdy.sharding must not drop dimensions.
 func.func @invariant_dim_elementwise_dag_interior_sharding_kept() -> tensor<64x30x16xi64> {
