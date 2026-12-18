@@ -4791,6 +4791,23 @@ struct SHLOReduceWindowOpBatchInterface
   }
 };
 
+struct SHLOTriangularSolveOpBatchInterface
+    : public BatchOpInterface::ExternalModel<SHLOTriangularSolveOpBatchInterface,
+                                             stablehlo::TriangularSolveOp> {
+  mlir::LogicalResult createBatch(Operation *src, OpBuilder &builder,
+                                  IRMapping &mapper,
+                                  ArrayRef<int64_t> batchSizes) const {
+    auto op = cast<stablehlo::TriangularSolveOp>(src);
+    auto resTy = applyBatchSizes(op.getType(), batchSizes);
+    auto newOp = stablehlo::TriangularSolveOp::create(
+        builder, op.getLoc(), resTy, mapper.lookup(op.getA()),
+        mapper.lookup(op.getB()), op.getLeftSide(), op.getLower(),
+        op.getUnitDiagonal(), op.getTransposeA());
+    mapper.map(op.getResult(), newOp.getResult());
+    return success();
+  }
+};
+
 struct SHLODotGeneralOpBatchInterface
     : public BatchOpInterface::ExternalModel<SHLODotGeneralOpBatchInterface,
                                              DotGeneralOp> {
@@ -5755,6 +5772,7 @@ void mlir::enzyme::registerStableHLODialectAutoDiffInterface(
     PadOp::attachInterface<SHLOPadOpBatchInterface>(*context);
 
     ScatterOp::attachInterface<SHLOScatterOpBatchInterface>(*context);
+    stablehlo::TriangularSolveOp::attachInterface<SHLOTriangularSolveOpBatchInterface>(*context);
 
     AddOp::attachInterface<StablehloAddSimplifyMathInterface>(*context);
     SubtractOp::attachInterface<StablehloSubSimplifyMathInterface>(*context);
