@@ -336,7 +336,7 @@ cc_library(
         "@stablehlo//:chlo_ops",
         "@xla//xla/pjrt:maybe_owning_mlir_module",
         "@xla//xla/pjrt:pjrt_api",
-        "@xla//xla/pjrt:pjrt_c_api_client",
+        "@xla//xla/pjrt/c_api_client:pjrt_c_api_client",
         "@xla//xla/pjrt:raw_buffer",
         "@xla//xla/pjrt/plugin/xla_cpu:cpu_client_options",
         "@xla//xla/pjrt/distributed",

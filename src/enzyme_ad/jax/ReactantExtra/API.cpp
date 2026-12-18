@@ -114,14 +114,6 @@ void reactantReleaseAddressRange(void *base, size_t nbytes);
 #include "xla/pjrt/plugin/xla_gpu/xla_gpu_client_options.h"
 #include "xla/pjrt/plugin/xla_gpu/xla_gpu_pjrt_client.h"
 #endif
-#include "xla/pjrt/c/pjrt_c_api_cpu_internal.h"
-#include "xla/pjrt/pjrt_api.h"
-#include "xla/pjrt/pjrt_c_api_client.h"
-#include "xla/pjrt/pjrt_executable.h"
-#include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
-#include "xla/pjrt/raw_buffer.h"
-#include "xla/shape_util.h"
-
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -129,6 +121,13 @@ void reactantReleaseAddressRange(void *base, size_t nbytes);
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/translate/hlo_to_mhlo/hlo_utils.h"
 #include "xla/hlo/translate/stablehlo.h"
+#include "xla/pjrt/c/pjrt_c_api_cpu_internal.h"
+#include "xla/pjrt/c_api_client/pjrt_c_api_client.h"
+#include "xla/pjrt/pjrt_api.h"
+#include "xla/pjrt/pjrt_executable.h"
+#include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
+#include "xla/pjrt/raw_buffer.h"
+#include "xla/shape_util.h"
 
 // CPU collectives
 #ifdef REACTANT_ENABLE_CPU_COLLECTIVES
