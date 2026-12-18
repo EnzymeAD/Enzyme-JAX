@@ -13,6 +13,6 @@ module {
 
 // CHECK:  func.func @main(%arg0: tensor<3056xf64>) -> tensor<3056xi1> {
 // CHECK-NEXT:    %cst = stablehlo.constant dense<0.000000e+00> : tensor<3056xf64>
-// CHECK-NEXT:    %0 = stablehlo.compare  GT, %arg0, %cst : (tensor<3056xf64>, tensor<3056xf64>) -> tensor<3056xi1>
+// CHECK-NEXT:    %0 = stablehlo.compare GT, %arg0, %cst {enzymexla.no_nan = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<3056xf64>, tensor<3056xf64>) -> tensor<3056xi1>
 // CHECK-NEXT:    return %0 : tensor<3056xi1> 
 // CHECK-NEXT:  }

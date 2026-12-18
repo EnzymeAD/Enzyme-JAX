@@ -1,5 +1,6 @@
 #include "absl/strings/str_format.h"
 
+#include "src/enzyme_ad/jax/NoCfiCall.h"
 #include "xla/ffi/api/c_api.h"
 #include "xla/ffi/api/ffi.h"
 #include "xla/ffi/ffi_api.h"
@@ -92,7 +93,8 @@ xla::ffi::Error juliaCallback(void *stream, ffi::RemainingArgs args,
     output_ptrs[i] = (*buf)->untyped_data();
   }
 
-  bool ok = fn(input_ptrs.data(), output_ptrs.data(), Backend, stream);
+  bool ok = enzymexla::noCfiCall(fn, input_ptrs.data(), output_ptrs.data(),
+                                 Backend, stream);
   if (!ok) {
     return ffi::Error(ffi::ErrorCode::kInternal,
                       "reactant_julia_callback: callback returned false");

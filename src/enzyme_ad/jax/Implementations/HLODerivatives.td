@@ -1088,8 +1088,11 @@ def : HLODerivative<"ClampOp", (Op $min, $operand, $max), [
 // which is defined and smooth for x < 0, rather than through pow(x, -2/3),
 // which is NaN on negative bases (StableHLO power spec: power([-36],[1.1]) = -nan).
 // Mirrors jax.lax.cbrt's JVP (g * (1/3) * integer_pow(ans, -2)). See issue #2571.
+// At x = 0 the derivative is infinite. Like SqrtOp, return 0 there, so that a
+// zero input does not put inf (or 0/0 = NaN) into the gradient.
 def : HLODerivative<"CbrtOp", (Op $x), [
-  (CheckedDiv (DiffeRet), (Mul (HLOConstantFP<"3">), (Mul (Cbrt $x), (Cbrt $x)))),
+  (Select (Compare $x, (HLOConstantFP<"0">), (EQ)), (HLOConstantFP<"0">),
+    (CheckedDiv (DiffeRet), (Mul (HLOConstantFP<"3">), (Mul (Cbrt $x), (Cbrt $x))))),
 ]>;
 
 def : HLOInactiveOp<"CompareOp">;
@@ -1246,10 +1249,15 @@ def : HLOMemoryIdentityOp<"PadOp", [], [-1], (Op $op, $padval), [
 
 def : HLOInactiveOp<"PartitionIdOp">;
 
+// Guards follow jax.lax.pow's JVPs:
+// - d/dx = 0 when y = 0, since y * x^(y - 1) is 0 * inf = NaN at x = 0.
+// - d/dy uses log(1) = 0 when x = 0, since x^y * log(x) is 0 * -inf = NaN.
 def : HLODerivative<"PowOp", (Op $x, $y),
                   [
-                    (CheckedMul (DiffeRet), (Mul $y, (Pow $x, (Sub $y, (HLOConstantFP<"1"> $y))))),
-                    (CheckedMul (DiffeRet), (Mul (Pow $x, $y), (Log $x)))
+                    (Select (Compare $y, (HLOConstantFP<"0"> $y), (EQ)), (HLOConstantFP<"0"> $y),
+                      (CheckedMul (DiffeRet), (Mul $y, (Pow $x, (Sub $y, (HLOConstantFP<"1"> $y)))))),
+                    (CheckedMul (DiffeRet), (Mul (Pow $x, $y),
+                      (Log (Select (Compare $x, (HLOConstantFP<"0"> $x), (EQ)), (HLOConstantFP<"1"> $x), $x))))
                   ]
                   >;
 
@@ -1257,12 +1265,12 @@ def : HLODerivative<"AbsOp", (Op $x),
                   [
                     (SelectIfComplex $x,
                       (Complex
-                        (CheckedMul (DiffeRet), (Div (Real $x), (Abs $x))),
-                        (Neg (CheckedMul (DiffeRet), (Div (Imag $x), (Abs $x))))
+                        (CheckedMul (DiffeRet), (Select (Compare (Abs $x), (HLOConstantFP<"0">), (EQ)), (HLOConstantFP<"0">), (Div (Real $x), (Abs $x)))),
+                        (Neg (CheckedMul (DiffeRet), (Select (Compare (Abs $x), (HLOConstantFP<"0">), (EQ)), (HLOConstantFP<"0">), (Div (Imag $x), (Abs $x)))))
                       ),
                       (Select (Compare $x, (HLOConstantFP<"0"> $x), (GE)), (DiffeRet), (Neg (DiffeRet))))
                   ], (SelectIfComplex $x,
-                      (Div (Real (Mul (Shadow $x), (Conj $x))), (Abs $x)),
+                      (Select (Compare (Abs $x), (HLOConstantFP<"0">), (EQ)), (HLOConstantFP<"0">), (Div (Real (Mul (Shadow $x), (Conj $x))), (Abs $x))),
                       (Select (Compare $x, (HLOConstantFP<"0"> $x), (GE)), (Shadow $x), (Neg (Shadow $x)))
                     )>;
 

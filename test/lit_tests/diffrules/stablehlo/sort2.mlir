@@ -24,7 +24,7 @@ module {
 // CHECK-NEXT:   %c = stablehlo.constant dense<[0, 1]> : tensor<2xui32>
 // CHECK-NEXT:   %0:2 = "stablehlo.sort"(%arg0, %c) <{dimension = 0 : i64, is_stable = false}> ({
 // CHECK-NEXT:   ^bb0(%arg1: tensor<f64>, %arg2: tensor<f64>, %arg3: tensor<ui32>, %arg4: tensor<ui32>):
-// CHECK-NEXT:     %3 = stablehlo.compare  LT, %arg1, %arg2 : (tensor<f64>, tensor<f64>) -> tensor<i1>
+// CHECK-NEXT:     %3 = stablehlo.compare LT, %arg1, %arg2 {enzymexla.no_nan = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<f64>, tensor<f64>) -> tensor<i1>
 // CHECK-NEXT:     stablehlo.return %3 : tensor<i1>
 // CHECK-NEXT:   }) : (tensor<2xf64>, tensor<2xui32>) -> (tensor<2xf64>, tensor<2xui32>)
 // CHECK-NEXT:   %1 = stablehlo.reshape %0#1 : (tensor<2xui32>) -> tensor<2x1xui32>
@@ -61,7 +61,7 @@ module {
 // CHECK-NEXT:   %0 = stablehlo.transpose %arg0, dims = [3, 2, 1, 0] : (tensor<5x4x3x2xf32>) -> tensor<2x3x4x5xf32>
 // CHECK-NEXT:   %1:2 = "stablehlo.sort"(%0, %c) <{dimension = 2 : i64, is_stable = false}> ({
 // CHECK-NEXT:   ^bb0(%arg1: tensor<f32>, %arg2: tensor<f32>, %arg3: tensor<ui32>, %arg4: tensor<ui32>):
-// CHECK-NEXT:     %6 = stablehlo.compare  LT, %arg1, %arg2 : (tensor<f32>, tensor<f32>) -> tensor<i1>
+// CHECK-NEXT:     %6 = stablehlo.compare LT, %arg1, %arg2 {enzymexla.no_nan = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<f32>, tensor<f32>) -> tensor<i1>
 // CHECK-NEXT:     stablehlo.return %6 : tensor<i1>
 // CHECK-NEXT:   }) : (tensor<2x3x4x5xf32>, tensor<2x3x4x5xui32>) -> (tensor<2x3x4x5xf32>, tensor<2x3x4x5xui32>)
 // CHECK-NEXT:   %2 = arith.addf %1#0, %1#0 fastmath<fast> : tensor<2x3x4x5xf32>

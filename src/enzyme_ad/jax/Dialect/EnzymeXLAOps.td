@@ -711,8 +711,7 @@ def ExtendOp: EnzymeXLA_Op<
 
 def UpdateWithoutCornersOp: EnzymeXLA_Op<
       "update_without_corners",
-      [Pure, SameOperandsAndResultElementType,
-       DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
+      [Pure, AllTypesMatch<["operand", "update", "result"]>]> {
   let summary = "Update without corners operation";
 
   let arguments = (ins
@@ -726,6 +725,8 @@ def UpdateWithoutCornersOp: EnzymeXLA_Op<
     I64Attr:$y2
   );
 
+  let hasFolder = 1;
+  let hasVerifier = 1;
   let results = (outs HLO_Tensor:$result);
 }
 
@@ -1674,11 +1675,11 @@ def HypotOp: EnzymeXLA_Op<"math.hypot", [Pure, SameOperandsAndResultType, Elemen
   let summary = "Computes the hypot function (sqrt(x^2 + y^2))";
 
   let arguments = (ins
-    TensorFloatAnyRank:$lhs,
-    TensorFloatAnyRank:$rhs
+    FloatLike:$lhs,
+    FloatLike:$rhs
   );
 
-  let results = (outs TensorFloatAnyRank:$result);
+  let results = (outs FloatLike:$result);
 
   let assemblyFormat = [{
     $lhs `,` $rhs attr-dict `:` functional-type(operands, results)

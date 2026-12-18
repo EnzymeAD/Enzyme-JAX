@@ -160,26 +160,34 @@ jobs:
           path: "bazel-bin/enzymexlamlir-opt"
           retention-days: 90
 
-      - name: Run lit tests
+      # Run lit tests with the local test runner strategy: each lit_test already
+      # executes in its own runfiles tree, and skipping per-test sandboxing
+      # avoids ~40-75 s of gVisor symlink overhead (and 60 s short timeouts)
+      # when /dev/shm is too small for --sandbox_base=/dev/shm.
+      - name: Run lit and unit tests
         id: lit_tests
         if: ${{ !contains(matrix.os, 'tpu') && !contains(matrix.os, 'gpu') }}
         continue-on-error: true
         run: |
           bazel test $BAZEL_FLAGS \
+            --strategy=TestRunner=local \
             --color=yes \
             --test_output=errors \
             --experimental_ui_max_stdouterr_bytes=-1 \
             --test_verbose_timeout_warnings \
-            //test/lit_tests/...
-      - name: Run lit tests (dbg)
+            //test/lit_tests/... \
+            //test/unit/...
+      - name: Run lit and unit tests (dbg)
         if: steps.lit_tests.outcome == 'failure'
         run: |
           bazel test $BAZEL_FLAGS -c dbg \
+            --strategy=TestRunner=local \
             --color=yes \
             --test_output=errors \
             --experimental_ui_max_stdouterr_bytes=-1 \
             --test_verbose_timeout_warnings \
-            //test/lit_tests/...
+            //test/lit_tests/... \
+            //test/unit/...
 
       - name: Build wheel
         if: ${{ !contains(matrix.os, 'tpu') && !contains(matrix.os, 'gpu') }}

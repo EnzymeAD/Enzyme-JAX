@@ -87,6 +87,59 @@ func.func @split_varying_dim(%input: tensor<16xi64>) -> tensor<2x3xi64> {
 // CHECK-NEXT: %[[RESULT:.*]] = stablehlo.reshape %[[ODD]] : (tensor<2x3x1xi64>) -> tensor<2x3xi64>
 // CHECK-NEXT: return %[[RESULT]]
 
+// A gather of a tiled 3-D field with a clamped z index, as raised from a
+// stencil kernel: the index is linearized through constant-folded tables and
+// a reshape that merges the tiles, then split again by divide and remainder.
+func.func @gather_tiled_folded_clamped(%input: tensor<6x6x6xi64>) -> tensor<4x4x4xi64> {
+  // Clamped z-index = 36 * [1, 1, 2, 3], stored as a 4x2 constant invariant along dim 1.
+  %cz = stablehlo.constant dense<[[36, 36], [36, 36], [72, 72], [108, 108]]> : tensor<4x2xi64>
+  %zb = stablehlo.broadcast_in_dim %cz, dims = [0, 1] : (tensor<4x2xi64>) -> tensor<4x2x2x2x2x1xi64>
+  %zr = stablehlo.reshape %zb : (tensor<4x2x2x2x2x1xi64>) -> tensor<4x4x4x1xi64>
+
+  // Tiled (y, x) = 6 * (1 + (2*j0 + j1)) + (1 + (2*i0 + i1)) with folded 2D tables.
+  %cy = stablehlo.constant dense<[[6, 12], [18, 24]]> : tensor<2x2xi64>
+  %cx = stablehlo.constant dense<[[1, 2], [3, 4]]> : tensor<2x2xi64>
+  %c_pos = stablehlo.constant dense<[[0, 2], [4, 6], [8, 10], [12, 14]]> : tensor<4x2xi64>
+  %c_neg = stablehlo.constant dense<[[0, -2], [-4, -6], [-8, -10], [-12, -14]]> : tensor<4x2xi64>
+  %c2 = stablehlo.constant dense<2> : tensor<4x2x2x2xi64>
+
+  %pos3 = stablehlo.broadcast_in_dim %c_pos, dims = [0, 1] : (tensor<4x2xi64>) -> tensor<4x2x2xi64>
+  %i0 = stablehlo.iota dim = 2 : tensor<4x2x2xi64>
+  %t0 = stablehlo.add %pos3, %i0 : tensor<4x2x2xi64>
+  %t0b = stablehlo.broadcast_in_dim %t0, dims = [0, 1, 3] : (tensor<4x2x2xi64>) -> tensor<4x2x2x2xi64>
+  %j1 = stablehlo.iota dim = 2 : tensor<4x2x2x2xi64>
+  %t1 = stablehlo.subtract %t0b, %j1 : tensor<4x2x2x2xi64>
+  %neg4 = stablehlo.broadcast_in_dim %c_neg, dims = [0, 1] : (tensor<4x2xi64>) -> tensor<4x2x2x2xi64>
+  %t2 = stablehlo.add %neg4, %t1 : tensor<4x2x2x2xi64>
+  %t3 = stablehlo.multiply %t2, %c2 : tensor<4x2x2x2xi64>
+  %t3b = stablehlo.broadcast_in_dim %t3, dims = [0, 1, 2, 3] : (tensor<4x2x2x2xi64>) -> tensor<4x2x2x2x2x1xi64>
+  %xb = stablehlo.broadcast_in_dim %cx, dims = [2, 4] : (tensor<2x2xi64>) -> tensor<4x2x2x2x2x1xi64>
+  %t4 = stablehlo.add %xb, %t3b : tensor<4x2x2x2x2x1xi64>
+  %yb = stablehlo.broadcast_in_dim %cy, dims = [1, 2] : (tensor<2x2xi64>) -> tensor<4x2x2x2x2x1xi64>
+  %yx = stablehlo.add %yb, %t4 : tensor<4x2x2x2x2x1xi64>
+  %yxr = stablehlo.reshape %yx : (tensor<4x2x2x2x2x1xi64>) -> tensor<4x4x4x1xi64>
+
+  %lin = stablehlo.add %zr, %yxr : tensor<4x4x4x1xi64>
+  %c36 = stablehlo.constant dense<36> : tensor<4x4x4x1xi64>
+  %c6 = stablehlo.constant dense<6> : tensor<4x4x4x1xi64>
+  %d0 = stablehlo.divide %lin, %c36 : tensor<4x4x4x1xi64>
+  %q1 = stablehlo.divide %lin, %c6 : tensor<4x4x4x1xi64>
+  %d1 = stablehlo.remainder %q1, %c6 : tensor<4x4x4x1xi64>
+  %d2 = stablehlo.remainder %lin, %c6 : tensor<4x4x4x1xi64>
+  %idx = stablehlo.concatenate %d0, %d1, %d2, dim = 3 : (tensor<4x4x4x1xi64>, tensor<4x4x4x1xi64>, tensor<4x4x4x1xi64>) -> tensor<4x4x4x3xi64>
+  %gather = "stablehlo.gather"(%input, %idx) <{
+    dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0, 1, 2], start_index_map = [0, 1, 2], index_vector_dim = 3>,
+    indices_are_sorted = false, slice_sizes = array<i64: 1, 1, 1>
+  }> : (tensor<6x6x6xi64>, tensor<4x4x4x3xi64>) -> tensor<4x4x4xi64>
+  return %gather : tensor<4x4x4xi64>
+}
+// CHECK-LABEL: @gather_tiled_folded_clamped
+// CHECK-SAME: (%[[IN:.+]]: tensor<6x6x6xi64>)
+// CHECK-NEXT: %[[BODY:.+]] = stablehlo.slice %[[IN]] [1:4, 1:5, 1:5]
+// CHECK-NEXT: %[[EDGE:.+]] = stablehlo.slice %[[IN]] [1:2, 1:5, 1:5]
+// CHECK-NEXT: %[[OUT:.+]] = stablehlo.concatenate %[[EDGE]], %[[BODY]], dim = 0
+// CHECK-NEXT: return %[[OUT]]
+
 func.func @main() {
   %input = stablehlo.iota dim = 0 : tensor<8xi64>
   %insert = func.call @insert_unit_dims(%input) : (tensor<8xi64>) -> tensor<1x2x3xi64>
@@ -102,5 +155,13 @@ func.func @main() {
   %split = func.call @split_varying_dim(%input16) : (tensor<16xi64>) -> tensor<2x3xi64>
   %split_expected = stablehlo.constant dense<[[1,3,5], [7,9,11]]> : tensor<2x3xi64>
   "check.expect_eq"(%split, %split_expected) : (tensor<2x3xi64>, tensor<2x3xi64>) -> ()
+
+  %in6_flat = stablehlo.iota dim = 0 : tensor<216xi64>
+  %in6 = stablehlo.reshape %in6_flat : (tensor<216xi64>) -> tensor<6x6x6xi64>
+  %g_res = func.call @gather_tiled_folded_clamped(%in6) : (tensor<6x6x6xi64>) -> tensor<4x4x4xi64>
+  %g_edge = stablehlo.slice %in6 [1:2, 1:5, 1:5] : (tensor<6x6x6xi64>) -> tensor<1x4x4xi64>
+  %g_body = stablehlo.slice %in6 [1:4, 1:5, 1:5] : (tensor<6x6x6xi64>) -> tensor<3x4x4xi64>
+  %g_exp = stablehlo.concatenate %g_edge, %g_body, dim = 0 : (tensor<1x4x4xi64>, tensor<3x4x4xi64>) -> tensor<4x4x4xi64>
+  "check.expect_eq"(%g_res, %g_exp) : (tensor<4x4x4xi64>, tensor<4x4x4xi64>) -> ()
   return
 }

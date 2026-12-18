@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "src/enzyme_ad/jax/NoCfiCall.h"
 #include "src/enzyme_ad/jax/Passes/Passes.h"
 #include "src/enzyme_ad/jax/TransformOps/TransformOps.h"
 
@@ -238,7 +239,7 @@ public:
       void *data = outs[i];
     }
     auto fn = (void (*)(void **outs, void **ins))addr;
-    fn(outs, ins);
+    enzymexla::noCfiCall(fn, outs, ins);
   }
 
 private:
@@ -256,7 +257,7 @@ std::unique_ptr<llvm::orc::LLJIT> CpuKernel::JIT = nullptr;
 // CpuKernel::ES(std::move(*llvm::orc::SelfExecutorProcessControl::Create()));
 } // namespace
 
-void Callback(void *out, void **ins, void *opaque, size_t opaque_len,
+void Callback(void *out, void **ins, const char *opaque, size_t opaque_len,
               void *status) {
   int64_t identifier = *reinterpret_cast<int64_t *>(ins[0]);
   CpuKernel *kernel = CpuKernel::get(identifier);
@@ -301,7 +302,7 @@ NB_MODULE(enzyme_call, m) {
   mlir::registerAsyncPasses();
   mlir::arith::registerArithPasses();
   mlir::memref::registerMemRefPasses();
-  mlir::enzyme::registerenzymePasses();
+  mlir::enzyme::registerEnzymePasses();
   mlir::enzyme::registerenzymexlaPasses();
   mlir::enzyme::registerGenerateApplyPatternsPass();
   mlir::enzyme::registerRemoveTransformPass();

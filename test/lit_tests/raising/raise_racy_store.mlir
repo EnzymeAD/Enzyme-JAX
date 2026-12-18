@@ -96,3 +96,73 @@ func.func @racy_scatter(%out: memref<16xf64, 1>, %in: memref<?xf64, 1>) {
 // CHECK-NEXT:     }) : (tensor<16xf64>, tensor<8x1xi64>, tensor<8xf64>) -> tensor<16xf64>
 // CHECK-NEXT:     return %20, %arg1 : tensor<16xf64>, tensor<?xf64>
 // CHECK-NEXT:   }
+// -----
+
+// Masked racy store with both a racy axis (%t, used by %v and %cond) and an
+// unrelated mask axis (%u, used only by %cond): pre-reduction reduces %u
+// before masked-pick (so %v is never broadcast across %u), and post-refinement
+// re-reduction reduces %t after masked-pick drops %t from updateValueMap.
+func.func @masked_racy_with_invariant_axis(%out: memref<8xf64, 1>, %in: memref<8x4xf64, 1>) {
+  %c0_i32 = arith.constant 0 : i32
+  %c4_i32 = arith.constant 4 : i32
+  affine.parallel (%e, %t, %u) = (0, 0, 0) to (8, 4, 16) {
+    %ei = arith.index_cast %e : index to i32
+    %ti = arith.index_cast %t : index to i32
+    %ui = arith.index_cast %u : index to i32
+    %ce = arith.cmpi slt, %ei, %c4_i32 : i32
+    %ct = arith.cmpi eq, %ti, %c0_i32 : i32
+    %cu = arith.cmpi eq, %ui, %c0_i32 : i32
+    %c1 = arith.andi %ce, %ct : i1
+    %cond = arith.andi %c1, %cu : i1
+    scf.if %cond {
+      %v = affine.load %in[%e, %t] : memref<8x4xf64, 1>
+      // expected-warning @below {{racy store: the stored value varies along a parallel axis the destination does not index; raising an admitted write}}
+      affine.store %v, %out[%e] : memref<8xf64, 1>
+    }
+  }
+  return
+}
+
+// CHECK-LABEL: func.func private @masked_racy_with_invariant_axis_raised(
+// CHECK:       %[[M_NO_U:.+]] = stablehlo.reduce({{.+}}) applies stablehlo.or across dimensions = [2] : (tensor<8x4x16xi1>, tensor<i1>) -> tensor<8x4xi1>
+// CHECK-NOT:   tensor<8x4x16xf64>
+// CHECK:       %[[M_NO_TU:.+]] = stablehlo.reduce(%[[M_NO_U]] init: {{.+}}) applies stablehlo.or across dimensions = [1] : (tensor<8x4xi1>, tensor<i1>) -> tensor<8xi1>
+// CHECK:       stablehlo.select %[[M_NO_TU]], %{{.+}}, %{{.+}} : tensor<8xi1>, tensor<8xf64>
+// -----
+
+// Flattened multi-axis mask (unused axis %u first: %u * 8 + %e): must expand
+// to tensor<4x8xi1> before reducing dim 0 (%u).
+func.func @masked_flattened_unused_axis_first(%out: memref<8xf64, 1>, %in: memref<8xf64, 1>, %mask: memref<32xi1, 1>) {
+  affine.parallel (%e, %u) = (0, 0) to (8, 4) {
+    %cond = affine.load %mask[%u * 8 + %e] : memref<32xi1, 1>
+    scf.if %cond {
+      %v = affine.load %in[%e] : memref<8xf64, 1>
+      affine.store %v, %out[%e] : memref<8xf64, 1>
+    }
+  }
+  return
+}
+
+// CHECK-LABEL: func.func private @masked_flattened_unused_axis_first_raised(
+// CHECK:       %[[M2D:.+]] = stablehlo.reshape %{{.+}} : (tensor<32xi1>) -> tensor<4x8xi1>
+// CHECK:       %[[M1D:.+]] = stablehlo.reduce(%[[M2D]] init: {{.+}}) applies stablehlo.or across dimensions = [0] : (tensor<4x8xi1>, tensor<i1>) -> tensor<8xi1>
+// CHECK:       stablehlo.select %[[M1D]], %{{.+}}, %{{.+}} : tensor<8xi1>, tensor<8xf64>
+// -----
+
+// Flattened multi-axis mask (destination axis %e first: %e * 4 + %u): must
+// expand to tensor<8x4xi1> before reducing dim 1 (%u).
+func.func @masked_flattened_dest_axis_first(%out: memref<8xf64, 1>, %in: memref<8xf64, 1>, %mask: memref<32xi1, 1>) {
+  affine.parallel (%e, %u) = (0, 0) to (8, 4) {
+    %cond = affine.load %mask[%e * 4 + %u] : memref<32xi1, 1>
+    scf.if %cond {
+      %v = affine.load %in[%e] : memref<8xf64, 1>
+      affine.store %v, %out[%e] : memref<8xf64, 1>
+    }
+  }
+  return
+}
+
+// CHECK-LABEL: func.func private @masked_flattened_dest_axis_first_raised(
+// CHECK:       %[[M2D:.+]] = stablehlo.reshape %{{.+}} : (tensor<32xi1>) -> tensor<8x4xi1>
+// CHECK:       %[[M1D:.+]] = stablehlo.reduce(%[[M2D]] init: {{.+}}) applies stablehlo.or across dimensions = [1] : (tensor<8x4xi1>, tensor<i1>) -> tensor<8xi1>
+// CHECK:       stablehlo.select %[[M1D]], %{{.+}}, %{{.+}} : tensor<8xi1>, tensor<8xf64>

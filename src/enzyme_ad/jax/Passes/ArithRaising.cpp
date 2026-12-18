@@ -467,6 +467,55 @@ struct RaiseFPToSI : public OpRewritePattern<arith::FPToSIOp> {
   }
 };
 
+static bool isSupportedStablehloFloatType(Type type) {
+  return isa<Float4E2M1FNType, Float6E2M3FNType, Float6E3M2FNType,
+             Float8E3M4Type, Float8E4M3Type, Float8E4M3FNType,
+             Float8E4M3FNUZType, Float8E4M3B11FNUZType, Float8E5M2Type,
+             Float8E5M2FNUZType, Float8E5M3FNUType, Float8E8M0FNUType,
+             Float16Type, BFloat16Type, Float32Type, Float64Type>(type);
+}
+
+struct RaiseFPToUI : public OpRewritePattern<arith::FPToUIOp> {
+  using OpRewritePattern<arith::FPToUIOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::FPToUIOp op,
+                                PatternRewriter &rewriter) const override {
+    auto resultType = dyn_cast<RankedTensorType>(op.getType());
+    auto inputType = dyn_cast<RankedTensorType>(op.getIn().getType());
+    if (!resultType || !inputType ||
+        !isSupportedStablehloFloatType(inputType.getElementType()))
+      return failure();
+    auto elementType = cast<IntegerType>(resultType.getElementType());
+    unsigned width = elementType.getWidth();
+    if (!llvm::is_contained({1u, 2u, 4u, 8u, 16u, 32u, 64u}, width))
+      return failure();
+
+    // stablehlo.convert to i1 tests whether the float is non-zero (0.5 -> 1),
+    // whereas arith.fptoui truncates toward zero first (0.5 -> 0).
+    if (width == 1) {
+      auto ui8Type = RankedTensorType::get(
+          resultType.getShape(),
+          IntegerType::get(rewriter.getContext(), 8, IntegerType::Unsigned),
+          resultType.getEncoding());
+      Value truncated = stablehlo::ConvertOp::create(rewriter, op.getLoc(),
+                                                     ui8Type, op.getIn());
+      rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, resultType,
+                                                        truncated);
+      return success();
+    }
+
+    auto unsignedElementType =
+        IntegerType::get(rewriter.getContext(), width, IntegerType::Unsigned);
+    auto unsignedType = RankedTensorType::get(
+        resultType.getShape(), unsignedElementType, resultType.getEncoding());
+    Value unsignedResult = stablehlo::ConvertOp::create(
+        rewriter, op.getLoc(), unsignedType, op.getIn());
+    rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, resultType,
+                                                      unsignedResult);
+    return success();
+  }
+};
+
 struct RaiseSIToFP : public OpRewritePattern<arith::SIToFPOp> {
   using OpRewritePattern<arith::SIToFPOp>::OpRewritePattern;
 
@@ -545,6 +594,17 @@ struct RaiseBroadcast : public OpRewritePattern<enzyme::BroadcastOp> {
   }
 
   bool useStablehlo;
+};
+
+struct RaiseTranspose : public OpRewritePattern<enzyme::TransposeOp> {
+  using OpRewritePattern<enzyme::TransposeOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(enzyme::TransposeOp op,
+                                PatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<stablehlo::TransposeOp>(
+        op, op.getType(), op.getInput(), op.getPermutation());
+    return success();
+  }
 };
 
 struct RaiseSelect : public OpRewritePattern<arith::SelectOp> {
@@ -648,30 +708,45 @@ struct RaiseCmpF : public OpRewritePattern<arith::CmpFOp> {
     // TODO: check fast math flags?
     if (useStablehlo) {
       stablehlo::ComparisonDirection direction;
+      bool negate = false;
       switch (cmpOp.getPredicate()) {
       case arith::CmpFPredicate::UEQ:
       case arith::CmpFPredicate::OEQ:
         direction = stablehlo::ComparisonDirection::EQ;
         break;
-      case arith::CmpFPredicate::UGT:
       case arith::CmpFPredicate::OGT:
         direction = stablehlo::ComparisonDirection::GT;
         break;
-      case arith::CmpFPredicate::UGE:
       case arith::CmpFPredicate::OGE:
         direction = stablehlo::ComparisonDirection::GE;
         break;
-      case arith::CmpFPredicate::ULT:
       case arith::CmpFPredicate::OLT:
         direction = stablehlo::ComparisonDirection::LT;
         break;
-      case arith::CmpFPredicate::ULE:
       case arith::CmpFPredicate::OLE:
         direction = stablehlo::ComparisonDirection::LE;
         break;
       case arith::CmpFPredicate::UNE:
       case arith::CmpFPredicate::ONE:
         direction = stablehlo::ComparisonDirection::NE;
+        break;
+      // An unordered comparison is true if an operand is NaN, where every
+      // StableHLO inequality is false. Negate the opposite inequality instead.
+      case arith::CmpFPredicate::UGT:
+        direction = stablehlo::ComparisonDirection::LE;
+        negate = true;
+        break;
+      case arith::CmpFPredicate::UGE:
+        direction = stablehlo::ComparisonDirection::LT;
+        negate = true;
+        break;
+      case arith::CmpFPredicate::ULT:
+        direction = stablehlo::ComparisonDirection::GE;
+        negate = true;
+        break;
+      case arith::CmpFPredicate::ULE:
+        direction = stablehlo::ComparisonDirection::GT;
+        negate = true;
         break;
       case arith::CmpFPredicate::UNO: {
         Value isNaNLHS = emitIsNaN(rewriter, cmpOp.getLoc(), cmpOp.getLhs());
@@ -687,9 +762,12 @@ struct RaiseCmpF : public OpRewritePattern<arith::CmpFOp> {
       default:
         return failure();
       }
-      rewriter.replaceOpWithNewOp<stablehlo::CompareOp>(
-          cmpOp, cmpOp->getOperand(0), cmpOp->getOperand(1), direction,
+      Value compare = stablehlo::CompareOp::create(
+          rewriter, cmpOp.getLoc(), cmpOp.getLhs(), cmpOp.getRhs(), direction,
           stablehlo::ComparisonType::FLOAT);
+      if (negate)
+        compare = stablehlo::NotOp::create(rewriter, cmpOp.getLoc(), compare);
+      rewriter.replaceOp(cmpOp, compare);
     } else {
       mhlo::ComparisonDirection direction;
       switch (cmpOp.getPredicate()) {
@@ -807,15 +885,15 @@ struct ArithRaisingPass
 
     // Ops that only have a stablehlo raising.
     if (use_stablehlo)
-      patterns
-          .add<RaiseBitcast, RaiseToConvert<arith::ConvertFOp>,
-               RaiseToConvert<arith::TruncFOp>, RaiseToConvert<arith::ExtFOp>,
-               RaiseExtUI, RaiseToConvert<arith::ExtSIOp>,
-               RaiseToConvert<arith::TruncIOp>, RaiseFma,
-               RaiseMulAdd<enzymexla::FMulAddOp>, RaiseCopySign, RaiseTruncOp,
-               RaiseLog10, RaiseMaxNumF, RaiseMinNumF, RaiseIsNaN,
-               RaiseConstant, RaiseFPToSI, RaiseSIToFP, RaiseUIToFP,
-               RaiseSelect, RaiseCmpI, RaiseSinCos>(context);
+      patterns.add<
+          RaiseBitcast, RaiseToConvert<arith::ConvertFOp>,
+          RaiseToConvert<arith::TruncFOp>, RaiseToConvert<arith::ExtFOp>,
+          RaiseExtUI, RaiseToConvert<arith::ExtSIOp>,
+          RaiseToConvert<arith::TruncIOp>, RaiseFma,
+          RaiseMulAdd<enzymexla::FMulAddOp>, RaiseCopySign, RaiseTruncOp,
+          RaiseLog10, RaiseMaxNumF, RaiseMinNumF, RaiseIsNaN, RaiseConstant,
+          RaiseFPToSI, RaiseFPToUI, RaiseSIToFP, RaiseUIToFP, RaiseSelect,
+          RaiseCmpI, RaiseSinCos, RaiseTranspose>(context);
 
     walkAndApplyPatterns(getOperation(), std::move(patterns));
   }

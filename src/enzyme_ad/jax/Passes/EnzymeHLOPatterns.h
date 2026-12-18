@@ -14,6 +14,9 @@ namespace mlir {
 class MLIRContext;
 class PatternBenefit;
 class RewritePatternSet;
+namespace enzyme {
+class BlockOpOrder;
+} // namespace enzyme
 } // namespace mlir
 
 #include "src/enzyme_ad/jax/Passes/EnzymeHLOPatterns.h.inc"
@@ -47,6 +50,18 @@ void addNoNanCompareAbs(RewritePatternSet &patterns,
 void addAbsOfExpSimplify(RewritePatternSet &patterns,
                          bool allowOnFloatingPointMath, MLIRContext &context,
                          PatternBenefit benefit);
+void addDotGeneralSimplify(RewritePatternSet &patterns,
+                           bool allowOnFloatingPointMath, MLIRContext &context,
+                           PatternBenefit benefit);
+void addNotCompare(RewritePatternSet &patterns, bool allowOnFloatingPointMath,
+                   MLIRContext &context, PatternBenefit benefit);
+void addCommonCompareExpressionRewrite(
+    RewritePatternSet &patterns, bool allowOnFloatingPointMath,
+    MLIRContext &context, PatternBenefit benefit,
+    enzyme::BlockOpOrder *blockOrder = nullptr);
+void addSquareAbsSimplify(RewritePatternSet &patterns,
+                          bool allowOnFloatingPointMath, MLIRContext &context,
+                          PatternBenefit benefit);
 void addIotaSimplify(RewritePatternSet &patterns, int64_t maxConstantExpansion,
                      MLIRContext &context, PatternBenefit benefit);
 void addRecognizeFromConstant(RewritePatternSet &patterns, int64_t minFoldSize,
@@ -118,7 +133,8 @@ void addConcatenateOpCanon(RewritePatternSet &patterns,
                            int64_t maxConstantExpansion, MLIRContext &context,
                            PatternBenefit benefit);
 void addTransposeElementwise(RewritePatternSet &patterns, bool onlySingleUser,
-                             MLIRContext &context, PatternBenefit benefit);
+                             MLIRContext &context, PatternBenefit benefit,
+                             enzyme::BlockOpOrder *blockOrder = nullptr);
 void addTransposeElementwiseTranspose(RewritePatternSet &patterns,
                                       bool allowPartial, MLIRContext &context,
                                       PatternBenefit benefit);

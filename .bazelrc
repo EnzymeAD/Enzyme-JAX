@@ -1,12 +1,15 @@
-# Public read-only cache
-common:public_cache --remote_cache="https://storage.googleapis.com/enzyme-presubmit-bazel-cache/" --remote_upload_local_results=false
-common:jll_cache --remote_cache="https://storage.googleapis.com/jll-gcp-cache/" --remote_upload_local_results=false
+# Public read-only cache. GCS expires objects by age without tracking AC->CAS
+# references, so enable in-build action rewinding to regenerate evicted remote
+# inputs in place instead of aborting or livelocking on parallel evictions.
+common:public_cache --remote_cache="https://storage.googleapis.com/enzyme-presubmit-bazel-cache/" --remote_upload_local_results=false --rewind_lost_inputs
+common:jll_cache --remote_cache="https://storage.googleapis.com/jll-gcp-cache/" --remote_upload_local_results=false --rewind_lost_inputs
 
 # Cache pushes are limited to Enzyme's CI system.
 common:public_cache_push --config=public_cache --remote_upload_local_results=true --google_default_credentials
 common:jll_cache_push --config=jll_cache --remote_upload_local_results=true --google_default_credentials
 
-common --noenable_bzlmod
+common --noenable_bzlmod --enable_workspace
+common --incompatible_disallow_empty_glob=false
 
 # Lay out external repositories once in runfiles (<runfiles>/<repo>), without
 # the duplicate under <runfiles>/__main__/external/<repo>: that copy doubled
@@ -48,7 +51,7 @@ common --cxxopt=-Wno-range-loop-construct --host_cxxopt=-Wno-range-loop-construc
 # common --cxxopt=-Wno-maybe-uninitialized --host_cxxopt=-Wno-maybe-uninitialized
 # common --cxxopt=-Wno-stringop-overread --host_cxxopt=-Wno-stringop-overread
 
-common --cxxopt=-std=c++17 --host_cxxopt=-std=c++17
+common --cxxopt=-std=c++20 --host_cxxopt=-std=c++20
 common:macos --cxxopt=-faligned-allocation --host_cxxopt=-faligned-allocation
 
 common --color=yes

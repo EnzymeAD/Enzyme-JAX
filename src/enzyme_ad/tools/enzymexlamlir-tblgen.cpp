@@ -40,7 +40,7 @@ static llvm::cl::opt<ActionType> action(
                                 "gen-populate-raising-patterns-interface-impl",
                                 "")));
 
-llvm::StringRef getPopulateFunctionNameSuffix(const llvm::Record *rec) {
+static llvm::StringRef getPopulateFunctionNameSuffix(const llvm::Record *rec) {
   return rec->getName().ends_with("Op") ? rec->getName().drop_back(2)
                                         : rec->getName();
 }
@@ -53,29 +53,52 @@ static bool hasParameter(const llvm::Record *rec) {
 
 static bool emitPopulatePatterns(llvm::raw_ostream &os,
                                  const llvm::RecordKeeper &records,
-                                 llvm::StringRef patternOpStr) {
+                                 llvm::StringRef patternOpStr,
+                                 bool withBlockOrder) {
   for (const llvm::Record *rec :
        records.getAllDerivedDefinitions(patternOpStr)) {
-    os << "void ";
     llvm::StringRef ns = rec->getValueAsString("cppNamespace");
-    if (!ns.empty())
-      os << ns << "::";
-    os << rec->getName()
-       << "::populatePatterns(::mlir::RewritePatternSet &patterns) {\n";
-    os << "  " << ns << "::populate" << getPopulateFunctionNameSuffix(rec)
+    auto emitNsPrefix = [&] {
+      if (!ns.empty())
+        os << ns << "::";
+    };
+    auto emitQualName = [&] {
+      emitNsPrefix();
+      os << rec->getName();
+    };
+    if (withBlockOrder) {
+      os << "void ";
+      emitQualName();
+      os << "::populatePatterns(::mlir::RewritePatternSet &patterns) {\n"
+         << "  populatePatternsWithBlockOrder(patterns, nullptr);\n"
+         << "}\n\n"
+         << "void ";
+      emitQualName();
+      os << "::populatePatternsWithBlockOrder(::mlir::RewritePatternSet "
+            "&patterns, ::mlir::enzyme::BlockOpOrder *blockOrder) {\n";
+    } else {
+      os << "void ";
+      emitQualName();
+      os << "::populatePatterns(::mlir::RewritePatternSet &patterns) {\n";
+    }
+    os << "  ";
+    emitNsPrefix();
+    os << "populate" << getPopulateFunctionNameSuffix(rec)
        << "(patterns, *getContext(), "
        << "getBenefit() ? PatternBenefit(*getBenefit()) : PatternBenefit(1)";
     if (hasParameter(rec))
       os << ", getParameter().value_or(0)";
-    os << ");\n";
-    os << "}\n\n";
+    if (withBlockOrder)
+      os << ", blockOrder";
+    os << ");\n}\n\n";
   }
   return false;
 }
 
 static bool emitPopulatePatternsFuncDecls(llvm::raw_ostream &os,
                                           const llvm::RecordKeeper &records,
-                                          llvm::StringRef patternOpStr) {
+                                          llvm::StringRef patternOpStr,
+                                          bool withBlockOrder) {
   for (const llvm::Record *rec :
        records.getAllDerivedDefinitions(patternOpStr)) {
     llvm::StringRef ns = rec->getValueAsString("cppNamespace");
@@ -87,6 +110,8 @@ static bool emitPopulatePatternsFuncDecls(llvm::raw_ostream &os,
           "&context, ::mlir::PatternBenefit benefit";
     if (hasParameter(rec))
       os << ", int64_t parameter";
+    if (withBlockOrder)
+      os << ", ::mlir::enzyme::BlockOpOrder *blockOrder = nullptr";
     os << ");\n";
     os << "} // namespace " << ns << "\n\n";
   }
@@ -95,28 +120,55 @@ static bool emitPopulatePatternsFuncDecls(llvm::raw_ostream &os,
 
 static bool emitPopulatePatternsFuncDefs(llvm::raw_ostream &os,
                                          const llvm::RecordKeeper &records,
-                                         llvm::StringRef patternOpStr) {
+                                         llvm::StringRef patternOpStr,
+                                         bool withBlockOrder) {
   for (const llvm::Record *rec :
        records.getAllDerivedDefinitions(patternOpStr)) {
     os << "void ";
     llvm::StringRef ns = rec->getValueAsString("cppNamespace");
     if (!ns.empty())
-      os << ns;
-    os << "::populate" << getPopulateFunctionNameSuffix(rec)
+      os << ns << "::";
+    os << "populate" << getPopulateFunctionNameSuffix(rec)
        << "(::mlir::RewritePatternSet &patterns,\n"
        << "    ::mlir::MLIRContext &context,\n"
        << "    ::mlir::PatternBenefit benefit";
     bool parameterized = hasParameter(rec);
     if (parameterized)
       os << ",\n    int64_t parameter";
+    if (withBlockOrder)
+      os << ",\n    ::mlir::enzyme::BlockOpOrder *blockOrder";
     os << ") {\n";
+    if (withBlockOrder)
+      os << "  (void)blockOrder;\n";
 
     for (llvm::StringRef pattern : rec->getValueAsListOfStrings("patterns")) {
-      if (parameterized)
+      if (parameterized) {
+        if (withBlockOrder) {
+          os << "  if constexpr (std::is_constructible_v<" << pattern
+             << ", int64_t, ::mlir::MLIRContext *, ::mlir::PatternBenefit, "
+                "::mlir::enzyme::BlockOpOrder *>)\n"
+             << "    patterns.add<" << pattern
+             << ">(parameter, &context, benefit, blockOrder);\n"
+             << "  else\n  ";
+        }
         os << "  patterns.add<" << pattern
            << ">(parameter, &context, benefit);\n";
-      else
-        os << "  patterns.add<" << pattern << ">(&context);\n";
+      } else {
+        os << "  ";
+        if (withBlockOrder) {
+          os << "if constexpr (std::is_constructible_v<" << pattern
+             << ", ::mlir::MLIRContext *, ::mlir::PatternBenefit, "
+                "::mlir::enzyme::BlockOpOrder *>)\n"
+             << "    patterns.add<" << pattern
+             << ">(&context, benefit, blockOrder);\n"
+             << "  else ";
+        }
+        os << "if constexpr (std::is_constructible_v<" << pattern
+           << ", ::mlir::MLIRContext *, ::mlir::PatternBenefit>)\n"
+           << "    patterns.add<" << pattern << ">(&context, benefit);\n"
+           << "  else\n"
+           << "    patterns.add<" << pattern << ">(&context);\n";
+      }
     }
     os << "}\n\n";
   }
@@ -127,17 +179,23 @@ static bool tablegenMain(llvm::raw_ostream &os,
                          const llvm::RecordKeeper &records) {
   switch (action) {
   case GenPopulatePatternsFuncDecl:
-    return emitPopulatePatternsFuncDecls(os, records, "EnzymeHLOPatternOp");
+    return emitPopulatePatternsFuncDecls(os, records, "EnzymeHLOPatternOp",
+                                         /*withBlockOrder=*/true);
   case GenPopulatePatternsFuncDef:
-    return emitPopulatePatternsFuncDefs(os, records, "EnzymeHLOPatternOp");
+    return emitPopulatePatternsFuncDefs(os, records, "EnzymeHLOPatternOp",
+                                        /*withBlockOrder=*/true);
   case GenPopulatePatternsInterfaceImpl:
-    return emitPopulatePatterns(os, records, "EnzymeHLOPatternOp");
+    return emitPopulatePatterns(os, records, "EnzymeHLOPatternOp",
+                                /*withBlockOrder=*/true);
   case GenPopulateRaisingPatternsFuncDecl:
-    return emitPopulatePatternsFuncDecls(os, records, "RaisingPatternOp");
+    return emitPopulatePatternsFuncDecls(os, records, "RaisingPatternOp",
+                                         /*withBlockOrder=*/false);
   case GenPopulateRaisingPatternsFuncDef:
-    return emitPopulatePatternsFuncDefs(os, records, "RaisingPatternOp");
+    return emitPopulatePatternsFuncDefs(os, records, "RaisingPatternOp",
+                                        /*withBlockOrder=*/false);
   case GenPopulateRaisingPatternsInterfaceImpl:
-    return emitPopulatePatterns(os, records, "RaisingPatternOp");
+    return emitPopulatePatterns(os, records, "RaisingPatternOp",
+                                /*withBlockOrder=*/false);
   default:
     llvm::report_fatal_error("unknown action");
     return true;

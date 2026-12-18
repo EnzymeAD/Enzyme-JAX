@@ -58,6 +58,7 @@ void reactantReleaseAddressRange(void *base, size_t nbytes);
 #include "src/enzyme_ad/jax/Dialect/Dialect.h"
 #include "src/enzyme_ad/jax/Implementations/XLADerivatives.h"
 #include "src/enzyme_ad/jax/Integrations/c/EnzymeXLA.h"
+#include "src/enzyme_ad/jax/NoCfiCall.h"
 #include "src/enzyme_ad/jax/Passes/Passes.h"
 #include "src/enzyme_ad/jax/RegistryUtils.h"
 #include "src/enzyme_ad/jax/clang_compile.h"
@@ -208,9 +209,9 @@ void reactantReleaseAddressRange(void *base, size_t nbytes);
 #include "xla/xla.pb.h"
 
 #if defined(REACTANT_CUDA) || defined(REACTANT_ROCM)
-#include "xla/service/gpu/model/gpu_hlo_cost_analysis.h"
-#include "xla/service/gpu/model/gpu_performance_model.h"
-#include "xla/service/gpu/model/gpu_performance_model_base.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model.h"
+#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
 #include "xla/stream_executor/device_description.h"
 #endif
 
@@ -368,10 +369,15 @@ using HeldDistributedRuntimeClient =
 
 REACTANT_ABI void (*ReactantThrowError)(const char *) = nullptr;
 
+// Invokes the Julia-installed `@cfunction` error callback without CFI checks.
+static void callReactantThrowError(const char *msg) {
+  ::enzymexla::noCfiCall(ReactantThrowError, msg);
+}
+
 // Utilities for `StatusOr`.
 template <typename T> T MyValueOrThrow(absl::StatusOr<T> v) {
   if (!v.ok()) {
-    ReactantThrowError(v.status().ToString().c_str());
+    callReactantThrowError(v.status().ToString().c_str());
   }
   return std::move(v).value();
 }
@@ -380,7 +386,7 @@ REACTANT_ABI void ReactantHandleCuResult(uint32_t curesult) {
   if (curesult != 0) {
     std::string err = "Bad Cuda Result = " + std::to_string(curesult);
     if (ReactantThrowError) {
-      ReactantThrowError(err.c_str());
+      callReactantThrowError(err.c_str());
     }
   }
 }
@@ -426,7 +432,7 @@ REACTANT_ABI MlirType mlirGetFunctionTypeFromOperation(MlirOperation op) {
   if (auto funcOp = dyn_cast<mlir::FunctionOpInterface>(unwrap(op))) {
     return wrap(funcOp.getFunctionType());
   }
-  ReactantThrowError("Not a function op");
+  callReactantThrowError("Not a function op");
   return MlirType{nullptr};
 }
 
@@ -612,9 +618,11 @@ REACTANT_ABI void ProfilerSessionCollectData(tsl::ProfilerSession *session,
   tensorflow::profiler::XSpace xspace;
   auto status = session->CollectData(&xspace);
   if (!status.ok())
-    ReactantThrowError("cannot collect data for profiler");
-  tsl::profiler::ExportToTensorBoard(xspace, path,
-                                     /*also_export_trace_json*/ true);
+    callReactantThrowError("cannot collect data for profiler");
+  status = tsl::profiler::ExportToTensorBoard(xspace, path,
+                                              /*also_export_trace_json*/ true);
+  if (!status.ok())
+    callReactantThrowError(status.ToString().c_str());
 }
 
 REACTANT_ABI void ProfilerSessionDelete(tsl::ProfilerSession *session) {
@@ -627,13 +635,15 @@ REACTANT_ABI void *CreateProfilerSession(uint32_t device_tracer_level,
                                          const char **advanced_config_values,
                                          int n_advanced) {
   if (ReactantThrowError)
-    ReactantThrowError("Profiler session support is not enabled in this build");
+    callReactantThrowError(
+        "Profiler session support is not enabled in this build");
   return nullptr;
 }
 
 REACTANT_ABI void ProfilerSessionCollectData(void *session, const char *path) {
   if (ReactantThrowError)
-    ReactantThrowError("Profiler session support is not enabled in this build");
+    callReactantThrowError(
+        "Profiler session support is not enabled in this build");
 }
 
 REACTANT_ABI void ProfilerSessionDelete(void *session) {}
@@ -660,7 +670,8 @@ REACTANT_ABI void ProfilerServerStop(tsl::profiler::ProfilerServer *server) {
 #else
 REACTANT_ABI void *ProfilerServerStart(int32_t port) {
   if (ReactantThrowError)
-    ReactantThrowError("Profiler server support is not enabled in this build");
+    callReactantThrowError(
+        "Profiler server support is not enabled in this build");
   return nullptr;
 }
 
@@ -937,7 +948,7 @@ REACTANT_ABI void PjRtDeviceGetAllocatorStats(PjRtDevice *device,
 REACTANT_ABI void ifrt_device_get_allocator_stats(ifrt::Device *device,
                                                   JLAllocatorStats *jlstats) {
   if (!ifrt::isa<ifrt::PjRtDevice>(device)) {
-    ReactantThrowError(
+    callReactantThrowError(
         "ifrt_device_get_allocator_stats: only supported for ifrt-pjrt.");
   }
   auto ifrt_pjrt_device = ifrt::dyn_cast<ifrt::PjRtDevice>(device);
@@ -951,13 +962,13 @@ REACTANT_ABI void ifrt_device_get_allocator_stats(ifrt::Device *device,
 REACTANT_ABI void PjRtDeviceClearMemoryStats(PjRtDevice *device) {
   auto status = device->ClearMemoryStats();
   if (!status.ok()) {
-    ReactantThrowError(status.ToString().c_str());
+    callReactantThrowError(status.ToString().c_str());
   }
 }
 
 REACTANT_ABI void ifrt_device_clear_memory_stats(ifrt::Device *device) {
   if (!ifrt::isa<ifrt::PjRtDevice>(device)) {
-    ReactantThrowError(
+    callReactantThrowError(
         "ifrt_device_clear_memory_stats: only supported for ifrt-pjrt.");
   }
   auto ifrt_pjrt_device = ifrt::dyn_cast<ifrt::PjRtDevice>(device);
@@ -1329,6 +1340,11 @@ REACTANT_ABI void ReactantRocmDeviceGetGcnArchName(char *buffer, int32_t size,
   strncpy(buffer, props.gcnArchName, size - 1);
   buffer[size - 1] = 0;
 }
+
+REACTANT_ABI int32_t ReactantHipSetDevice(int32_t device_id) {
+  return static_cast<int32_t>(hipSetDevice(device_id));
+}
+
 #else
 REACTANT_ABI void ReactantRocmDeviceGetProperties(DeviceProperties *jlprops,
                                                   int32_t device_id) {
@@ -1339,6 +1355,9 @@ REACTANT_ABI void ReactantRocmDeviceGetGcnArchName(char *buffer, int32_t size,
   if (size > 0)
     buffer[0] = 0;
 }
+
+REACTANT_ABI int32_t ReactantHipSetDevice(int32_t) { return -1; }
+
 #endif
 
 REACTANT_ABI const char *
@@ -1400,14 +1419,14 @@ REACTANT_ABI void CopyToBuffer(PjRtClient *client, PjRtBuffer *buffer,
     // PJRT C API, so a *new* buffer holding the updated contents is created
     // and handed back through `bufferP`, and the old buffer is freed.
     if (bufferP == nullptr) {
-      ReactantThrowError(
+      callReactantThrowError(
           "CopyToBuffer: on TPU the device buffer is replaced, so a non-null "
           "`bufferP` out-parameter is required");
     }
     auto dims = buffer->on_device_shape().dimensions();
     size_t total = BufferHostSizeInBytes(buffer);
     if (offset + size > total) {
-      ReactantThrowError("CopyToBuffer: offset + size exceeds buffer size");
+      callReactantThrowError("CopyToBuffer: offset + size exceeds buffer size");
     }
     PjRtBuffer *buf2;
     if (offset == 0 && size == total) {
@@ -1432,7 +1451,7 @@ REACTANT_ABI void CopyToBuffer(PjRtClient *client, PjRtBuffer *buffer,
   auto future = raw_buffer->CopyRawHostToDevice(data, offset, size);
   auto status = future.Await();
   if (!status.ok()) {
-    ReactantThrowError(status.ToString().c_str());
+    callReactantThrowError(status.ToString().c_str());
   }
 #if 0
   if (buffer->IsOnCpu()) {
@@ -1478,7 +1497,7 @@ REACTANT_ABI void BufferToHost(PjRtBuffer *buffer, void *data) {
     // memory, and a caller that reads it would silently compute on garbage
     // (e.g. after a device-side allocation failure whose only prior sign was
     // an allocator warning in the C++ logs).
-    ReactantThrowError(status.ToString().c_str());
+    callReactantThrowError(status.ToString().c_str());
   }
 }
 
@@ -1492,7 +1511,8 @@ REACTANT_ABI void CopyFromBuffer(PjRtClient *client, PjRtBuffer *buffer,
     // literal rather than a raw copy.
     size_t total = BufferHostSizeInBytes(buffer);
     if (offset + size > total) {
-      ReactantThrowError("CopyFromBuffer: offset + size exceeds buffer size");
+      callReactantThrowError(
+          "CopyFromBuffer: offset + size exceeds buffer size");
     }
     if (offset == 0 && size == total) {
       BufferToHost(buffer, data);
@@ -1509,7 +1529,7 @@ REACTANT_ABI void CopyFromBuffer(PjRtClient *client, PjRtBuffer *buffer,
   if (!status.ok()) {
     // See BufferToHost: returning here would hand the caller uninitialized
     // host memory with no signal that anything failed.
-    ReactantThrowError(status.ToString().c_str());
+    callReactantThrowError(status.ToString().c_str());
   }
 #if 0
   if (buffer->IsOnCpu()) {
@@ -1606,7 +1626,7 @@ REACTANT_ABI MlirModule ConvertLLVMToMLIR(LLVMModuleRef lmod,
 // than continuing on with a module they failed to parse.
 static void ReportLLVMToMLIRError(llvm::StringRef msg) {
   if (ReactantThrowError) {
-    ReactantThrowError(msg.str().c_str());
+    callReactantThrowError(msg.str().c_str());
     return;
   }
   llvm::errs() << "LLVMToMLIR: " << msg << "\n";
@@ -1684,7 +1704,7 @@ REACTANT_ABI void FutureAwait(FutureType *Future) {
   // caller to read whatever happens to be in the output buffers.
   auto status = Future->Await();
   if (!status.ok()) {
-    ReactantThrowError(status.ToString().c_str());
+    callReactantThrowError(status.ToString().c_str());
   }
 }
 
@@ -1792,12 +1812,12 @@ xla::CompileOptions GenerateCompileOptions(const uint8_t *compile_options_proto,
   xla::CompileOptionsProto proto;
   if (!proto.ParseFromArray(compile_options_proto,
                             compile_options_proto_size)) {
-    ReactantThrowError("Failed to parse CompileOptionsProto protobuf");
+    callReactantThrowError("Failed to parse CompileOptionsProto protobuf");
   }
 
   auto options_or = xla::CompileOptions::FromProto(proto);
   if (!options_or.ok()) {
-    ReactantThrowError(options_or.status().ToString().c_str());
+    callReactantThrowError(options_or.status().ToString().c_str());
   }
 
   return std::move(options_or).value();
@@ -1813,7 +1833,7 @@ xla::PjRtLoadedExecutable *ClientCompileInternal(PjRtClient *client,
     // https://github.com/openxla/xla/blob/b3c641b05692f3712fb3c272e38665fdfa28bdf8/xla/python/py_client.cc#L460
     auto status = xla::ExportShardyForHloRoundTrip(cmod_op);
     if (!status.ok()) {
-      ReactantThrowError(status.ToString().c_str());
+      callReactantThrowError(status.ToString().c_str());
     }
   }
 
@@ -1825,7 +1845,7 @@ xla::PjRtLoadedExecutable *ClientCompileInternal(PjRtClient *client,
     llvm::raw_string_ostream err_stream(err_str);
     err_stream << cmod_op << "\n";
     err_stream << exec_err.status().ToString();
-    ReactantThrowError(err_stream.str().c_str());
+    callReactantThrowError(err_stream.str().c_str());
   }
   return std::move(exec_err).value().release();
 }
@@ -1940,13 +1960,13 @@ PjRtLoadedExecutableGetOuputShardings(xla::PjRtLoadedExecutable *exec,
                                       int32_t num_op_shardings) {
   std::optional<std::vector<OpSharding>> shardings = exec->GetOutputShardings();
   if (!shardings.has_value()) {
-    ReactantThrowError(
+    callReactantThrowError(
         "No sharding found for the output of the loaded executable");
   }
 
   std::vector<xla::OpSharding> hlo_op_shardings = shardings.value();
   if (num_op_shardings != hlo_op_shardings.size()) {
-    ReactantThrowError(("Expected " + std::to_string(num_op_shardings) +
+    callReactantThrowError(("Expected " + std::to_string(num_op_shardings) +
                         " shardings, got " +
                         std::to_string(hlo_op_shardings.size()))
                            .c_str());
@@ -1964,13 +1984,13 @@ PjRtLoadedExecutableGetParameterShardings(xla::PjRtLoadedExecutable *exec,
   std::optional<std::vector<OpSharding>> shardings =
       exec->GetParameterShardings();
   if (!shardings.has_value()) {
-    ReactantThrowError(
+    callReactantThrowError(
         "No sharding found for the output of the loaded executable");
   }
 
   std::vector<xla::OpSharding> hlo_op_shardings = shardings.value();
   if (num_op_shardings != hlo_op_shardings.size()) {
-    ReactantThrowError(("Expected " + std::to_string(num_op_shardings) +
+    callReactantThrowError(("Expected " + std::to_string(num_op_shardings) +
                         " shardings, got " +
                         std::to_string(hlo_op_shardings.size()))
                            .c_str());
@@ -2007,7 +2027,7 @@ REACTANT_ABI void XLAExecuteSharded(xla::PjRtLoadedExecutable *exec,
 
   // Validate the number of results.
   if (results.size() != num_results) {
-    ReactantThrowError(
+    callReactantThrowError(
         ("Error: results.size()=" + std::to_string(results.size()) +
          " does not match num_results=" + std::to_string(num_results) + "\n")
             .c_str());
@@ -2087,15 +2107,16 @@ REACTANT_ABI void XLAExecute(xla::PjRtLoadedExecutable *exec, int op_args_len,
           options, returned_futures));
 
   if (results.size() != num_devices) {
-    ReactantThrowError((" results.size()=" + std::to_string(results.size()) +
-                        " num_devices=" + std::to_string(num_devices) + "\n")
-                           .c_str());
+    callReactantThrowError(
+        (" results.size()=" + std::to_string(results.size()) +
+         " num_devices=" + std::to_string(num_devices) + "\n")
+            .c_str());
   }
 
   for (int device_idx = 0; device_idx < num_devices; ++device_idx) {
     // Remove mesh_id lookup since we're using device_idx ordering
     if (results[device_idx].size() != num_results) {
-      ReactantThrowError(
+      callReactantThrowError(
           (" results[" + std::to_string(device_idx) +
            "].size()=" + std::to_string(results[device_idx].size()) +
            " num_results=" + std::to_string(num_results) + "\n")
@@ -2108,7 +2129,7 @@ REACTANT_ABI void XLAExecute(xla::PjRtLoadedExecutable *exec, int op_args_len,
   *futures = future_val;
   if (future_val) {
     if (returned_futures->size() != num_devices) {
-      ReactantThrowError((" returned_futures->size()=" +
+      callReactantThrowError((" returned_futures->size()=" +
                           std::to_string(returned_futures->size()) +
                           " num_devices=" + std::to_string(num_devices) + "\n")
                              .c_str());
@@ -2347,7 +2368,7 @@ REACTANT_ABI HeldIfrtArray *ifrt_client_make_array_from_host_buffer(
       std::nullopt, // byte_strides
       sharding->obj(),
       nullptr, // layout
-      static_cast<ifrt::Client::HostBufferSemantics>(c_semantics), [] {})));
+      static_cast<ifrt::Client::HostBufferSemantics>(c_semantics), nullptr)));
 }
 
 REACTANT_ABI HeldIfrtArray *
@@ -2405,7 +2426,7 @@ ifrt_compile_internal(ifrt::Client *client, MlirModule cmod,
     // https://github.com/openxla/xla/blob/b3c641b05692f3712fb3c272e38665fdfa28bdf8/xla/python/py_client.cc#L460
     auto status = xla::ExportShardyForHloRoundTrip(cmod_op);
     if (!status.ok()) {
-      ReactantThrowError(status.ToString().c_str());
+      callReactantThrowError(status.ToString().c_str());
     }
   }
 
@@ -2487,7 +2508,7 @@ HloPrintOptions getHloPrintOptions(int32_t print_options) {
   case 4:
     return HloPrintOptions::ModuleFingerprint();
   default:
-    ReactantThrowError("Invalid print_options");
+    callReactantThrowError("Invalid print_options");
     return HloPrintOptions::Default();
   }
 }
@@ -2600,20 +2621,20 @@ REACTANT_ABI void ifrt_proxy_grpc_server_dtor(void *server) {}
 
 REACTANT_ABI const char *ifrt_proxy_grpc_server_address(void *server) {
   if (ReactantThrowError)
-    ReactantThrowError("IFRT proxy support is not enabled in this build");
+    callReactantThrowError("IFRT proxy support is not enabled in this build");
   return nullptr;
 }
 
 REACTANT_ABI void ifrt_proxy_grpc_server_wait(void *server) {
   if (ReactantThrowError)
-    ReactantThrowError("IFRT proxy support is not enabled in this build");
+    callReactantThrowError("IFRT proxy support is not enabled in this build");
 }
 
 REACTANT_ABI ifrt::Client *
 ifrt_proxy_create_client(const char *c_proxy_server_address,
                          int connection_timeout_in_minutes) {
   if (ReactantThrowError)
-    ReactantThrowError("IFRT proxy support is not enabled in this build");
+    callReactantThrowError("IFRT proxy support is not enabled in this build");
   return nullptr;
 }
 #endif
@@ -2681,7 +2702,7 @@ ifrt_make_pjrt_cpu_client(uint8_t asynchronous, int node_id, int num_nodes,
       collectives = mpi_collectives;
       static_cast<xla::cpu::MpiCollectives *>(mpi_collectives.get())->Init();
 #else
-      ReactantThrowError(
+      callReactantThrowError(
           "MPI TCP Collectives only implemented for linux and macos");
 #endif
     } else {
@@ -2707,7 +2728,7 @@ ifrt_make_pjrt_cpu_client(uint8_t asynchronous, int node_id, int num_nodes,
       collectives = std::make_shared<xla::cpu::GlooCollectives>(
           std::move(gloo_kv_store), std::move(uv_device));
 #else
-      ReactantThrowError(
+      callReactantThrowError(
           "Gloo TCP Collectives only implemented for linux and macos");
 #endif
     }
@@ -2716,7 +2737,7 @@ ifrt_make_pjrt_cpu_client(uint8_t asynchronous, int node_id, int num_nodes,
       *error = "CPU collectives support is not enabled in this build";
     }
     if (ReactantThrowError) {
-      ReactantThrowError(
+      callReactantThrowError(
           "CPU collectives support is not enabled in this build");
     }
     return nullptr;
@@ -2845,7 +2866,7 @@ REACTANT_ABI bool ifrt_DeviceIsAddressable(ifrt::Device *device) {
 
 REACTANT_ABI int64_t ifrt_DeviceGetLocalHardwareId(ifrt::Device *device) {
   if (!ifrt::isa<ifrt::PjRtDevice>(device)) {
-    ReactantThrowError(
+    callReactantThrowError(
         "ifrt_DeviceGetLocalHardwareId: only supported for ifrt-pjrt.");
   }
   auto ifrt_pjrt_device = ifrt::dyn_cast<ifrt::PjRtDevice>(device);
@@ -3090,7 +3111,7 @@ REACTANT_ABI xla::HloSharding *
 ifrt_sharding_to_xla_hlo_sharding(HeldIfrtSharding *sharding) {
   const ifrt::Sharding *val = sharding->obj().get();
   if (!ifrt::isa<ifrt::HloSharding>(val))
-    ReactantThrowError("Expected a HloSharding");
+    callReactantThrowError("Expected a HloSharding");
   auto ifrt_hlo_sharding = ifrt::dyn_cast<ifrt::HloSharding>(val);
   xla::HloSharding *xla_hlo_sharding =
       new xla::HloSharding(ifrt_hlo_sharding->xla_hlo_sharding());
@@ -3258,7 +3279,7 @@ REACTANT_ABI void ifrt_future_await(IfRtFutureType *Future) {
   // See FutureAwait: the status carries execution failure.
   auto status = Future->Await();
   if (!status.ok()) {
-    ReactantThrowError(status.ToString().c_str());
+    callReactantThrowError(status.ToString().c_str());
   }
 }
 
@@ -3303,7 +3324,7 @@ REACTANT_ABI void ifrt_array_copy_to_host_buffer(HeldIfrtArray *array,
   if (!status.ok()) {
     // See BufferToHost: returning here would hand the caller uninitialized
     // host memory with no signal that anything failed.
-    ReactantThrowError(status.ToString().c_str());
+    callReactantThrowError(status.ToString().c_str());
   }
   return;
 }
@@ -3415,14 +3436,14 @@ REACTANT_ABI void
 distributed_runtime_client_connect(HeldDistributedRuntimeClient *client) {
   auto status = client->obj()->Connect();
   if (!status.ok())
-    ReactantThrowError(status.ToString().c_str());
+    callReactantThrowError(status.ToString().c_str());
 }
 
 REACTANT_ABI void
 distributed_runtime_client_shutdown(HeldDistributedRuntimeClient *client) {
   auto status = client->obj()->Shutdown();
   if (!status.ok())
-    ReactantThrowError(status.ToString().c_str());
+    callReactantThrowError(status.ToString().c_str());
 }
 
 struct DistributedRuntimeServiceOptions {
@@ -3606,7 +3627,7 @@ ifrt_pjrt_loaded_executable_unwrap(HeldIfrtLoadedExecutable *exec,
                                    const char *caller) {
   auto *pjrt_exec = ifrt::dyn_cast<ifrt::PjRtLoadedExecutable>(exec->ptr());
   if (pjrt_exec == nullptr) {
-    ReactantThrowError(
+    callReactantThrowError(
         (std::string(caller) + ": only supported for ifrt-pjrt.").c_str());
   }
   return pjrt_exec->pjrt_loaded_executable();
@@ -3665,13 +3686,13 @@ ifrt_loaded_executable_get_parameter_shardings(HeldIfrtLoadedExecutable *exec,
   std::optional<std::vector<xla::OpSharding>> shardings =
       exec->obj()->GetParameterShardings();
   if (!shardings.has_value()) {
-    ReactantThrowError(
+    callReactantThrowError(
         "No sharding found for the output of the loaded executable");
   }
 
   std::vector<xla::OpSharding> hlo_op_shardings = shardings.value();
   if (num_op_shardings != hlo_op_shardings.size()) {
-    ReactantThrowError(("Expected " + std::to_string(num_op_shardings) +
+    callReactantThrowError(("Expected " + std::to_string(num_op_shardings) +
                         " shardings, got " +
                         std::to_string(hlo_op_shardings.size()))
                            .c_str());
@@ -3689,13 +3710,13 @@ ifrt_loaded_executable_get_output_shardings(HeldIfrtLoadedExecutable *exec,
   std::optional<std::vector<xla::OpSharding>> shardings =
       exec->obj()->GetOutputShardings();
   if (!shardings.has_value()) {
-    ReactantThrowError(
+    callReactantThrowError(
         "No sharding found for the output of the loaded executable");
   }
 
   std::vector<xla::OpSharding> hlo_op_shardings = shardings.value();
   if (num_op_shardings != hlo_op_shardings.size()) {
-    ReactantThrowError(("Expected " + std::to_string(num_op_shardings) +
+    callReactantThrowError(("Expected " + std::to_string(num_op_shardings) +
                         " shardings, got " +
                         std::to_string(hlo_op_shardings.size()))
                            .c_str());
@@ -3751,7 +3772,7 @@ REACTANT_ABI void pjrt_hlo_module_cost_analysis_properties(
   auto analysis = MyValueOrThrow(client->GetHloCostAnalysis());
   auto err = hlo_module->obj()->entry_computation()->Accept(analysis.get());
   if (!err.ok()) {
-    ReactantThrowError(err.ToString().c_str());
+    callReactantThrowError(err.ToString().c_str());
   }
   auto properties = analysis->properties();
 
@@ -3777,7 +3798,7 @@ REACTANT_ABI void ifrt_hlo_module_cost_analysis_properties(
     return pjrt_hlo_module_cost_analysis_properties(
         ifrt_pjrt_client->pjrt_client(), hlo_module, jlproperties);
   }
-  ReactantThrowError(("Cost analysis not supported for this client: " +
+  callReactantThrowError(("Cost analysis not supported for this client: " +
                       std::string(client->runtime_type()))
                          .c_str());
 }
@@ -3929,7 +3950,7 @@ REACTANT_ABI HeldIfrtArray *ifrt_copy_array(HeldIfrtArray *array) {
         devices, memory_kind, static_cast<ifrt::ArrayCopySemantics>(0)));
     return reactant::capture(res);
   }
-  ReactantThrowError("Only ifrt-pjrt arrays are supported for now");
+  callReactantThrowError("Only ifrt-pjrt arrays are supported for now");
   return nullptr;
 }
 
@@ -4094,6 +4115,19 @@ REACTANT_ABI void reactantXLADeInit(LinkableRuntime **__restrict__ lrt) {
   // One teardown per translation unit reaches the shared slot too.
   delete *lrt;
   *lrt = nullptr;
+}
+
+REACTANT_ABI PjRtClient *
+reactantXLAGetClient(LinkableRuntime **__restrict__ lrtP) {
+  if (!lrtP || !*lrtP)
+    return nullptr;
+  return (*lrtP)->client;
+}
+
+REACTANT_ABI int reactantXLAGetDevice(LinkableRuntime **__restrict__ lrtP) {
+  if (!lrtP || !*lrtP)
+    return -1;
+  return (*lrtP)->device;
 }
 
 REACTANT_ABI void reactantXLAExec(LinkableRuntime **__restrict__ lrtP,
@@ -4698,7 +4732,7 @@ parseAndReturnUnverifiedHloModule(const char *cstr) {
   absl::string_view str(cstr);
   auto hlo_module_status = xla::ParseAndReturnUnverifiedModule(str);
   if (!hlo_module_status.ok()) {
-    ReactantThrowError(hlo_module_status.status().ToString().c_str());
+    callReactantThrowError(hlo_module_status.status().ToString().c_str());
   }
   std::shared_ptr<xla::HloModule> hlo_module =
       std::move(hlo_module_status.value());
@@ -4777,7 +4811,8 @@ hloInstructionGetFusionKind(HloInstruction *hlo_instruction) {
           dynamic_cast<HloFusionInstruction *>(hlo_instruction)) {
     return static_cast<uint8_t>(hlo_instruction_fusion->fusion_kind());
   }
-  ReactantThrowError("hloInstructionGetFusionKind: not a fusion instruction");
+  callReactantThrowError(
+      "hloInstructionGetFusionKind: not a fusion instruction");
   return 0;
 }
 
@@ -4792,8 +4827,8 @@ hloInstructionFusedInstructionsComputation(HloInstruction *hlo_instruction) {
           dynamic_cast<HloFusionInstruction *>(hlo_instruction)) {
     return hlo_instruction_fusion->fused_instructions_computation();
   }
-  ReactantThrowError("hloInstructionFusedInstructionsComputation: not a fusion "
-                     "instruction");
+  callReactantThrowError(
+      "hloInstructionFusedInstructionsComputation: not a fusion instruction");
   return nullptr;
 }
 
@@ -4822,15 +4857,18 @@ public:
                                gpu_performance_model_cache_) {}
 
   void RunAnalysisOnHloModule(std::shared_ptr<xla::HloModule> hlo_module) {
-    hlo_module->entry_computation()->Accept(&gpu_hlo_cost_analysis_);
+    auto status =
+        hlo_module->entry_computation()->Accept(&gpu_hlo_cost_analysis_);
+    if (!status.ok())
+      callReactantThrowError(status.ToString().c_str());
     ran_analysis_ = true;
   }
 
   xla::gpu::EstimateRunTimeData
   EstimateRunTimeForInstruction(HloInstruction *hlo_instruction) {
     if (!ran_analysis_) {
-      ReactantThrowError("Must call RunAnalysisOnHloModule before calling "
-                         "EstimateRunTimeForInstruction");
+      callReactantThrowError("Must call RunAnalysisOnHloModule before calling "
+                             "EstimateRunTimeForInstruction");
     }
     return gpu_performance_model_.EstimateRunTimeForInstruction(
         hlo_instruction, &gpu_hlo_cost_analysis_);
@@ -4882,14 +4920,14 @@ REACTANT_ABI void *CreateGPUPerformanceModel(
 
 REACTANT_ABI void RunAnalysisOnHloModule(void *gpu_performance_model,
                                          HloModule *hlo_module) {
-  ReactantThrowError("RunAnalysisOnHloModule is only supported if Reactant "
+  callReactantThrowError("RunAnalysisOnHloModule is only supported if Reactant "
                      "was compiled with CUDA or ROCM support.");
 }
 
 REACTANT_ABI void EstimateRunTimeForInstruction(void *gpu_performance_model,
                                                 HloInstruction *hlo_instruction,
                                                 JLEstimateRunTimeData *jldata) {
-  ReactantThrowError(
+  callReactantThrowError(
       "EstimateRunTimeForInstruction is only supported if Reactant "
       "was compiled with CUDA or ROCM support.");
 }
@@ -5002,12 +5040,12 @@ REACTANT_ABI int XSpaceToToolsData(
 REACTANT_ABI void
 InitializeXProfStubs(const char *cstr_worker_service_address) {
   if (ReactantThrowError)
-    ReactantThrowError("XProf support is not enabled in this build");
+    callReactantThrowError("XProf support is not enabled in this build");
 }
 
 REACTANT_ABI void StartGrpcServer(int port) {
   if (ReactantThrowError)
-    ReactantThrowError("XProf support is not enabled in this build");
+    callReactantThrowError("XProf support is not enabled in this build");
 }
 
 REACTANT_ABI int XSpaceToToolsData(
