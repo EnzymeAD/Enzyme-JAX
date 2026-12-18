@@ -376,8 +376,11 @@ nvshmem_redist_init_repository(
 
 load("//third_party/cuda_tile:workspace.bzl", cuda_tile_workspace = "repo")
 load("//third_party/enzyme:workspace.bzl", enzyme_workspace = "repo")
+load("//third_party/poseidon:workspace.bzl", poseidon_workspace = "repo")
 
 enzyme_workspace()
+
+poseidon_workspace()
 
 cuda_tile_workspace()
 

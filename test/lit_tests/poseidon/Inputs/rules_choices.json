@@ -1,0 +1,11 @@
+{"difference/r2": "merge-sums",
+ "widened/r0": "wide-accumulator",
+ "dot_sums/r0": "merge-sums",
+ "norm/r0": "scaled-norm",
+ "row_norms/r0": "scaled-norm",
+ "composed/0": "(/.f64 #s(literal 1 binary64) (+.f64 (sqrt.f64 (+.f64 x0 #s(literal 1 binary64))) (sqrt.f64 x0)))",
+ "composed/r0": "merge-sums",
+ "through/r0": "wide-through",
+ "through/r1": "wide-through",
+ "residual/r0": "wide-product-through",
+ "matmul/r0": "wide-product"}

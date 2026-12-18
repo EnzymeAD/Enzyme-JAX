@@ -1,0 +1,270 @@
+//===- StableHLOFPCoreInterfaceImpl.cpp - StableHLO ops as FPCore ---------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// The StableHLO and CHLO ops that Poseidon's poseidon-rewrite pass reads as
+// FPCore operators and builds its rewrites from.
+//
+//===----------------------------------------------------------------------===//
+
+#include "src/enzyme_ad/jax/Implementations/StableHLOFPCoreInterfaceImpl.h"
+
+#include "Poseidon/MLIR/FPCoreInterface.h"
+#include "src/enzyme_ad/jax/Utils.h"
+
+#include "mlir/IR/DialectRegistry.h"
+#include "mlir/IR/TypeUtilities.h"
+#include "stablehlo/dialect/ChloOps.h"
+#include "stablehlo/dialect/StablehloOps.h"
+
+using namespace mlir;
+using namespace mlir::poseidon;
+
+namespace {
+
+template <typename OpTy>
+constexpr FPCoreOp fpcoreOp(StringRef fpcore, unsigned arity) {
+  return {OpTy::getOperationName(), fpcore, arity};
+}
+
+// stablehlo.maximum and stablehlo.minimum return NaN when either operand is
+// NaN, so they are not FPCore's fmax and fmin. stablehlo.remainder subtracts a
+// quotient rounded toward zero to a float, not to an integer, so it is not
+// fmod. Where both dialects have an op, the StableHLO one comes first and is
+// the one built.
+const FPCoreOp stablehloOps[] = {
+    fpcoreOp<stablehlo::AddOp>("+", 2),
+    fpcoreOp<stablehlo::SubtractOp>("-", 2),
+    fpcoreOp<stablehlo::MulOp>("*", 2),
+    fpcoreOp<stablehlo::DivOp>("/", 2),
+    fpcoreOp<stablehlo::NegOp>("-", 1),
+    fpcoreOp<stablehlo::AbsOp>("fabs", 1),
+    fpcoreOp<stablehlo::SqrtOp>("sqrt", 1),
+    fpcoreOp<stablehlo::CbrtOp>("cbrt", 1),
+    fpcoreOp<stablehlo::ExpOp>("exp", 1),
+    fpcoreOp<stablehlo::Expm1Op>("expm1", 1),
+    fpcoreOp<stablehlo::LogOp>("log", 1),
+    fpcoreOp<stablehlo::Log1pOp>("log1p", 1),
+    fpcoreOp<stablehlo::PowOp>("pow", 2),
+    fpcoreOp<stablehlo::SineOp>("sin", 1),
+    fpcoreOp<stablehlo::CosineOp>("cos", 1),
+    fpcoreOp<stablehlo::TanOp>("tan", 1),
+    fpcoreOp<stablehlo::Atan2Op>("atan2", 2),
+    fpcoreOp<stablehlo::TanhOp>("tanh", 1),
+    fpcoreOp<stablehlo::FloorOp>("floor", 1),
+    fpcoreOp<stablehlo::CeilOp>("ceil", 1),
+    fpcoreOp<stablehlo::RoundOp>("round", 1),
+    fpcoreOp<chlo::TanOp>("tan", 1),
+    fpcoreOp<chlo::AsinOp>("asin", 1),
+    fpcoreOp<chlo::AcosOp>("acos", 1),
+    fpcoreOp<chlo::AtanOp>("atan", 1),
+    fpcoreOp<chlo::SinhOp>("sinh", 1),
+    fpcoreOp<chlo::CoshOp>("cosh", 1),
+    fpcoreOp<chlo::AsinhOp>("asinh", 1),
+    fpcoreOp<chlo::AcoshOp>("acosh", 1),
+    fpcoreOp<chlo::AtanhOp>("atanh", 1),
+    fpcoreOp<chlo::ErfOp>("erf", 1),
+    fpcoreOp<chlo::ErfcOp>("erfc", 1),
+};
+
+stablehlo::ComparisonDirection comparisonDirection(FPCoreComparison predicate) {
+  switch (predicate) {
+  case FPCoreComparison::LT:
+    return stablehlo::ComparisonDirection::LT;
+  case FPCoreComparison::LE:
+    return stablehlo::ComparisonDirection::LE;
+  case FPCoreComparison::GT:
+    return stablehlo::ComparisonDirection::GT;
+  case FPCoreComparison::GE:
+    return stablehlo::ComparisonDirection::GE;
+  case FPCoreComparison::EQ:
+    return stablehlo::ComparisonDirection::EQ;
+  case FPCoreComparison::NE:
+    return stablehlo::ComparisonDirection::NE;
+  }
+  llvm_unreachable("unknown FPCoreComparison");
+}
+
+struct StableHLOFPCore : public FPCoreDialectInterface {
+  using FPCoreDialectInterface::FPCoreDialectInterface;
+
+  ArrayRef<FPCoreOp> getOps() const override { return stablehloOps; }
+
+  Value buildConstant(OpBuilder &builder, Location loc,
+                      DenseElementsAttr value) const override {
+    return stablehlo::ConstantOp::create(builder, loc, value);
+  }
+
+  // FLOAT comparisons are IEEE-754's: false when either side is NaN, except
+  // NE, which is true then.
+  Value buildCompare(OpBuilder &builder, Location loc,
+                     FPCoreComparison predicate, Value lhs,
+                     Value rhs) const override {
+    return stablehlo::CompareOp::create(builder, loc, lhs, rhs,
+                                        comparisonDirection(predicate),
+                                        stablehlo::ComparisonType::FLOAT);
+  }
+
+  Value buildAnd(OpBuilder &builder, Location loc, Value lhs,
+                 Value rhs) const override {
+    return stablehlo::AndOp::create(builder, loc, lhs, rhs);
+  }
+
+  Value buildOr(OpBuilder &builder, Location loc, Value lhs,
+                Value rhs) const override {
+    return stablehlo::OrOp::create(builder, loc, lhs, rhs);
+  }
+
+  Value buildSelect(OpBuilder &builder, Location loc, Value condition,
+                    Value trueValue, Value falseValue) const override {
+    return stablehlo::SelectOp::create(builder, loc, condition, trueValue,
+                                       falseValue);
+  }
+
+  // A stablehlo.reduce of one tensor from the identity, or a
+  // stablehlo.dot_general of two tensors of one type that contracts or
+  // batches every dimension, its batch dimensions the same on both sides and
+  // in order: the sum of their elementwise product over the contracting
+  // dimensions.
+  std::optional<FPCoreReduce> matchReduce(Operation *op) const override {
+    if (auto reduce = dyn_cast<stablehlo::ReduceOp>(op)) {
+      if (reduce.getInputs().size() != 1 ||
+          !isa<FloatType>(getElementTypeOrSelf(reduce.getInputs()[0])))
+        return std::nullopt;
+      std::optional<FPCoreReduction> kind;
+      switch (stablehlo::CheckCommonReduceOp(reduce).kind) {
+      case stablehlo::ReduceOpKind::Add:
+        kind = FPCoreReduction::Sum;
+        break;
+      case stablehlo::ReduceOpKind::Min:
+        kind = FPCoreReduction::Min;
+        break;
+      case stablehlo::ReduceOpKind::Max:
+        kind = FPCoreReduction::Max;
+        break;
+      default:
+        return std::nullopt;
+      }
+      if (!isReductionIdentity(reduce.getInitValues()[0], *kind))
+        return std::nullopt;
+      return FPCoreReduce{*kind,
+                          {reduce.getInputs()[0]},
+                          llvm::to_vector(reduce.getDimensions())};
+    }
+    auto dot = dyn_cast<stablehlo::DotGeneralOp>(op);
+    if (!dot || dot.getAlgorithm() ||
+        dot.getLhs().getType() != dot.getRhs().getType() ||
+        !isa<FloatType>(getElementTypeOrSelf(dot.getLhs())) ||
+        getElementTypeOrSelf(dot.getLhs()) != getElementTypeOrSelf(dot))
+      return std::nullopt;
+    stablehlo::DotDimensionNumbersAttr dims = dot.getDotDimensionNumbers();
+    ArrayRef<int64_t> batch = dims.getLhsBatchingDimensions();
+    ArrayRef<int64_t> contracting = dims.getLhsContractingDimensions();
+    if (batch != dims.getRhsBatchingDimensions() ||
+        contracting != dims.getRhsContractingDimensions() ||
+        !llvm::is_sorted(batch) ||
+        batch.size() + contracting.size() !=
+            static_cast<size_t>(dot.getLhs().getType().getRank()))
+      return std::nullopt;
+    return FPCoreReduce{FPCoreReduction::Sum,
+                        {dot.getLhs(), dot.getRhs()},
+                        llvm::to_vector(contracting)};
+  }
+
+  // A stablehlo.dot_general with dimensions it neither contracts nor batches,
+  // whose operands and result have one floating-point element type.
+  bool isContraction(Operation *op) const override {
+    auto dot = dyn_cast<stablehlo::DotGeneralOp>(op);
+    if (!dot || dot.getAlgorithm() || matchReduce(op))
+      return false;
+    Type element = getElementTypeOrSelf(dot);
+    return isa<FloatType>(element) &&
+           getElementTypeOrSelf(dot.getLhs()) == element &&
+           getElementTypeOrSelf(dot.getRhs()) == element;
+  }
+
+  Value buildContraction(OpBuilder &builder, Location loc, Operation *like,
+                         Value lhs, Value rhs, FloatType type) const override {
+    auto dot = cast<stablehlo::DotGeneralOp>(like);
+    return stablehlo::DotGeneralOp::create(
+        builder, loc, dot.getType().clone(type), lhs, rhs,
+        dot.getDotDimensionNumbers(), dot.getPrecisionConfigAttr(),
+        dot.getAlgorithmAttr());
+  }
+
+  // stablehlo.minimum and stablehlo.maximum return NaN when either operand is
+  // NaN.
+  Value buildReduce(OpBuilder &builder, Location loc, FPCoreReduction reduction,
+                    Value tensor, ArrayRef<int64_t> dims) const override {
+    auto type = cast<RankedTensorType>(tensor.getType());
+    auto scalar = RankedTensorType::get({}, type.getElementType());
+    APFloat identity = reductionIdentity(
+        reduction, cast<FloatType>(type.getElementType()).getFloatSemantics());
+    Value init = stablehlo::ConstantOp::create(
+        builder, loc, DenseElementsAttr::get(scalar, ArrayRef(identity)));
+    auto reduce = stablehlo::ReduceOp::create(
+        builder, loc, TypeRange{reducedType(type, dims)}, ValueRange{tensor},
+        ValueRange{init}, builder.getDenseI64ArrayAttr(dims));
+    {
+      OpBuilder::InsertionGuard guard(builder);
+      Block *body = builder.createBlock(&reduce.getBody(), {}, {scalar, scalar},
+                                        {loc, loc});
+      Value lhs = body->getArgument(0), rhs = body->getArgument(1);
+      Value combined;
+      switch (reduction) {
+      case FPCoreReduction::Min:
+        combined = stablehlo::MinOp::create(builder, loc, lhs, rhs);
+        break;
+      case FPCoreReduction::Max:
+        combined = stablehlo::MaxOp::create(builder, loc, lhs, rhs);
+        break;
+      case FPCoreReduction::Sum:
+        combined = stablehlo::AddOp::create(builder, loc, lhs, rhs);
+        break;
+      }
+      stablehlo::ReturnOp::create(builder, loc, combined);
+    }
+    return reduce.getResult(0);
+  }
+
+  Value buildBroadcast(OpBuilder &builder, Location loc, Value value,
+                       RankedTensorType type,
+                       ArrayRef<int64_t> dims) const override {
+    return stablehlo::BroadcastInDimOp::create(builder, loc, type, value, dims);
+  }
+
+  FloatType getWiderFloatType(FloatType type) const override {
+    if (type.getWidth() < 32)
+      return Float32Type::get(type.getContext());
+    if (type.isF32())
+      return Float64Type::get(type.getContext());
+    return nullptr;
+  }
+
+  Value buildConvert(OpBuilder &builder, Location loc, Value value,
+                     FloatType type) const override {
+    return stablehlo::ConvertOp::create(
+        builder, loc, cast<RankedTensorType>(value.getType()).clone(type),
+        value);
+  }
+};
+
+} // namespace
+
+void mlir::enzyme::registerStableHLOFPCoreInterface(DialectRegistry &registry) {
+  // A rewrite of a StableHLO chain may need CHLO ops, and of a CHLO chain
+  // StableHLO ops, so loading either dialect loads the other.
+  registry.addExtension(
+      +[](MLIRContext *context, stablehlo::StablehloDialect *dialect) {
+        dialect->addInterfaces<StableHLOFPCore>();
+        context->loadDialect<chlo::ChloDialect>();
+      });
+  registry.addExtension(+[](MLIRContext *context, chlo::ChloDialect *dialect) {
+    dialect->addInterfaces<StableHLOFPCore>();
+    context->loadDialect<stablehlo::StablehloDialect>();
+  });
+}

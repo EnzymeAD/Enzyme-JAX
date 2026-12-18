@@ -11,6 +11,14 @@ ML_TOOLCHAIN_SHA256 = ""
 # otherwise this should be a path to the folder containing the BUILD file for enzyme
 OVERRIDE_ENZYME_PATH = ""
 
+# Poseidon (the poseidon-rewrite pass) from an Enzyme branch that has it. Separate
+# from the Enzyme above, of which only Poseidon's targets are built.
+POSEIDON_COMMIT = "66c8b7857cec6863af8fdcedac12eaa971fc021b"
+POSEIDON_SHA256 = ""
+
+# If set, the folder containing the BUILD file of a local Enzyme checkout.
+OVERRIDE_POSEIDON_PATH = ""
+
 XLA_PATCHES = [
     """
     # Use clang not msvc
