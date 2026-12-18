@@ -3,7 +3,10 @@
 // RUN: FileCheck %s --check-prefix=NORM < %t/norm.json
 // RUN: FileCheck %s --check-prefix=RESIDUAL < %t/residual.json
 // RUN: FileCheck %s --check-prefix=MATMUL < %t/matmul.json
-// RUN: not ls %t/unmatched.json
+// RUN: FileCheck %s --check-prefix=PRODUCT < %t/exact_product.json
+// RUN: FileCheck %s --check-prefix=FROMONE < %t/from_one.json
+// RUN: rm -rf %t.cap && enzymexlamlir-opt --poseidon-rewrite="choice=measured candidates=%t.cap limb-product-max-terms=23" %s -o /dev/null
+// RUN: not ls %t.cap/exact_product.json
 // RUN: enzymexlamlir-opt --poseidon-rewrite="choice=measured choices=%S/Inputs/rules_choices.json" %s | FileCheck %s
 // RUN: not enzymexlamlir-opt --poseidon-rewrite="choice=measured choices=%S/Inputs/rules_wrong.json" %s -o /dev/null 2>&1 | FileCheck %s --check-prefix=WRONG
 
@@ -12,14 +15,22 @@
 // f32 sum can accumulate in f64 and be rounded at once (wide-accumulator) or,
 // where an add or subtract consumes it, after them (wide-through); a
 // difference of two sums over the same dimensions can be one sum (merge-sums),
-// also in f64 (merge-sums-wide). A function without a match gets no file.
-// DIFFERENCE: {"difference/r0":{"candidates":[{"cost":null,"error":null,"expr":"wide-accumulator"},{"cost":null,"error":null,"expr":"wide-through"}],"start":null},"difference/r1":{"candidates":[{"cost":null,"error":null,"expr":"wide-accumulator"},{"cost":null,"error":null,"expr":"wide-through"}],"start":null},"difference/r2":{"candidates":[{"cost":null,"error":null,"expr":"merge-sums"},{"cost":null,"error":null,"expr":"merge-sums-wide"}],"start":null}}
+// also in f64 (merge-sums-wide). Each wide candidate is also offered in limbs,
+// rung by rung: 2 and 3 f32 and 2 f64 for an f32 root, 2 and 3 f64 for an f64
+// one. A function without a match gets no file.
+// DIFFERENCE: {"difference/r0":{"candidates":[{"cost":null,"error":null,"expr":"wide-accumulator"},{"cost":null,"error":null,"expr":"wide-through"},{"cost":null,"error":null,"expr":"wide-accumulator-2xf32"},{"cost":null,"error":null,"expr":"wide-through-2xf32"},{"cost":null,"error":null,"expr":"wide-accumulator-3xf32"},{"cost":null,"error":null,"expr":"wide-through-3xf32"},{"cost":null,"error":null,"expr":"wide-accumulator-2xf64"},{"cost":null,"error":null,"expr":"wide-through-2xf64"}],"start":null},"difference/r1":{"candidates":[{"cost":null,"error":null,"expr":"wide-accumulator"},{"cost":null,"error":null,"expr":"wide-through"},{"cost":null,"error":null,"expr":"wide-accumulator-2xf32"},{"cost":null,"error":null,"expr":"wide-through-2xf32"},{"cost":null,"error":null,"expr":"wide-accumulator-3xf32"},{"cost":null,"error":null,"expr":"wide-through-3xf32"},{"cost":null,"error":null,"expr":"wide-accumulator-2xf64"},{"cost":null,"error":null,"expr":"wide-through-2xf64"}],"start":null},"difference/r2":{"candidates":[{"cost":null,"error":null,"expr":"merge-sums"},{"cost":null,"error":null,"expr":"merge-sums-wide"},{"cost":null,"error":null,"expr":"merge-sums-wide-2xf32"},{"cost":null,"error":null,"expr":"merge-sums-wide-3xf32"},{"cost":null,"error":null,"expr":"merge-sums-wide-2xf64"}],"start":null}}
 // A dot_general with free dimensions is a product unit: computed in f64 and
 // rounded at once (wide-product) or after the add or subtract ops that
-// consume it (wide-product-through).
-// RESIDUAL: {"residual/r0":{"candidates":[{"cost":null,"error":null,"expr":"wide-product"},{"cost":null,"error":null,"expr":"wide-product-through"}],"start":null}}
+// consume it (wide-product-through), and in limbs.
+// RESIDUAL: {"residual/r0":{"candidates":[{"cost":null,"error":null,"expr":"wide-product"},{"cost":null,"error":null,"expr":"wide-product-through"},{"cost":null,"error":null,"expr":"wide-product-2xf32"},{"cost":null,"error":null,"expr":"wide-product-through-2xf32"},{"cost":null,"error":null,"expr":"wide-product-3xf32"},{"cost":null,"error":null,"expr":"wide-product-through-3xf32"},{"cost":null,"error":null,"expr":"wide-product-2xf64"},{"cost":null,"error":null,"expr":"wide-product-through-2xf64"}],"start":null}}
+// bf16 has no limbs.
 // MATMUL: {"matmul/r0":{"candidates":[{"cost":null,"error":null,"expr":"wide-product"}],"start":null}}
-// NORM: {"norm/r0":{"candidates":[{"cost":null,"error":null,"expr":"scaled-norm"}],"start":null}}
+// An f64 sum of squares has limbs, and is a norm.
+// NORM: {"norm/r0":{"candidates":[{"cost":null,"error":null,"expr":"wide-accumulator-2xf64"},{"cost":null,"error":null,"expr":"wide-accumulator-3xf64"}],"start":null},"norm/r1":{"candidates":[{"cost":null,"error":null,"expr":"scaled-norm"}],"start":null}}
+// In limbs, a product with free dimensions builds its terms, here 4x2x3; with
+// more than limb-product-max-terms of them it has no limbs, and in f64 no
+// candidate at all.
+// PRODUCT: {"exact_product/r0":{"candidates":[{"cost":null,"error":null,"expr":"wide-product-2xf64"},{"cost":null,"error":null,"expr":"wide-product-3xf64"}],"start":null}}
 
 // With choices, the rule choices names is built, and the ops it replaces are
 // erased.
@@ -188,14 +199,110 @@ func.func @composed(%x: tensor<8xf64>, %y: tensor<8xf64>) -> tensor<f64> {
   return %d : tensor<f64>
 }
 
-// No match: a dot_general with dimensions it neither contracts nor batches is
-// no reduction of a product, and in f64 has no wider type to compute in; a
-// reduction from 1 is not a sum.
-// CHECK-LABEL: func.func @unmatched
+// wide-accumulator-2xf32: each element a pair (x, 0), summed by one variadic
+// reduce whose body is the two-limb add, and rounded as hi + lo.
+// CHECK-LABEL: func.func @pair
+// CHECK-NEXT:    %[[CONSTANT_0:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<8xf32>
+// CHECK-NEXT:    %[[CONSTANT_1:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+// CHECK-NEXT:    %[[CONSTANT_2:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+// CHECK-NEXT:    %[[REDUCE_0:.*]]:2 = stablehlo.reduce(%arg0 init: %[[CONSTANT_1]]), (%[[CONSTANT_0]] init: %[[CONSTANT_2]]) across dimensions = [0] : (tensor<8xf32>, tensor<8xf32>, tensor<f32>, tensor<f32>) -> (tensor<f32>, tensor<f32>)
+// CHECK-NEXT:     reducer(%[[VAL_0:.*]]: tensor<f32>, %[[VAL_1:.*]]: tensor<f32>) (%[[VAL_2:.*]]: tensor<f32>, %[[VAL_3:.*]]: tensor<f32>)  {
+// CHECK-NEXT:      %[[ADD_0:.*]] = stablehlo.add %[[VAL_0]], %[[VAL_1]] : tensor<f32>
+// CHECK-NEXT:      %[[SUBTRACT_0:.*]] = stablehlo.subtract %[[ADD_0]], %[[VAL_1]] : tensor<f32>
+// CHECK-NEXT:      %[[SUBTRACT_1:.*]] = stablehlo.subtract %[[ADD_0]], %[[SUBTRACT_0]] : tensor<f32>
+// CHECK-NEXT:      %[[SUBTRACT_2:.*]] = stablehlo.subtract %[[VAL_0]], %[[SUBTRACT_0]] : tensor<f32>
+// CHECK-NEXT:      %[[SUBTRACT_3:.*]] = stablehlo.subtract %[[VAL_1]], %[[SUBTRACT_1]] : tensor<f32>
+// CHECK-NEXT:      %[[ADD_1:.*]] = stablehlo.add %[[SUBTRACT_2]], %[[SUBTRACT_3]] : tensor<f32>
+// CHECK-NEXT:      %[[ADD_2:.*]] = stablehlo.add %[[VAL_2]], %[[VAL_3]] : tensor<f32>
+// CHECK-NEXT:      %[[SUBTRACT_4:.*]] = stablehlo.subtract %[[ADD_2]], %[[VAL_3]] : tensor<f32>
+// CHECK-NEXT:      %[[SUBTRACT_5:.*]] = stablehlo.subtract %[[ADD_2]], %[[SUBTRACT_4]] : tensor<f32>
+// CHECK-NEXT:      %[[SUBTRACT_6:.*]] = stablehlo.subtract %[[VAL_2]], %[[SUBTRACT_4]] : tensor<f32>
+// CHECK-NEXT:      %[[SUBTRACT_7:.*]] = stablehlo.subtract %[[VAL_3]], %[[SUBTRACT_5]] : tensor<f32>
+// CHECK-NEXT:      %[[ADD_3:.*]] = stablehlo.add %[[SUBTRACT_6]], %[[SUBTRACT_7]] : tensor<f32>
+// CHECK-NEXT:      %[[ADD_4:.*]] = stablehlo.add %[[ADD_0]], %[[ADD_2]] : tensor<f32>
+// CHECK-NEXT:      %[[SUBTRACT_8:.*]] = stablehlo.subtract %[[ADD_4]], %[[ADD_0]] : tensor<f32>
+// CHECK-NEXT:      %[[SUBTRACT_9:.*]] = stablehlo.subtract %[[ADD_2]], %[[SUBTRACT_8]] : tensor<f32>
+// CHECK-NEXT:      %[[ADD_5:.*]] = stablehlo.add %[[ADD_1]], %[[ADD_3]] : tensor<f32>
+// CHECK-NEXT:      %[[ADD_6:.*]] = stablehlo.add %[[ADD_5]], %[[SUBTRACT_9]] : tensor<f32>
+// CHECK-NEXT:      %[[ADD_7:.*]] = stablehlo.add %[[ADD_4]], %[[ADD_6]] : tensor<f32>
+// CHECK-NEXT:      %[[SUBTRACT_10:.*]] = stablehlo.subtract %[[ADD_7]], %[[ADD_4]] : tensor<f32>
+// CHECK-NEXT:      %[[SUBTRACT_11:.*]] = stablehlo.subtract %[[ADD_6]], %[[SUBTRACT_10]] : tensor<f32>
+// CHECK-NEXT:      stablehlo.return %[[ADD_7]], %[[SUBTRACT_11]] : tensor<f32>, tensor<f32>
+// CHECK-NEXT:    }
+// CHECK-NEXT:    %[[ADD_8:.*]] = stablehlo.add %[[REDUCE_0]]#0, %[[REDUCE_0]]#1 : tensor<f32>
+// CHECK-NEXT:    return %[[ADD_8]] : tensor<f32>
+func.func @pair(%a: tensor<8xf32>) -> tensor<f32> {
+  %zero = stablehlo.constant dense<0.0> : tensor<f32>
+  %s = stablehlo.reduce(%a init: %zero) applies stablehlo.add across dimensions = [0] : (tensor<8xf32>, tensor<f32>) -> tensor<f32>
+  return %s : tensor<f32>
+}
+
+// wide-product-2xf64 with free dimensions: the terms m[i, k] n[k, j], with n
+// transposed so that its free dimension comes first, broadcast to 4x2x3,
+// each product exact by Dekker's two-product (Veltkamp's split by 2^27 + 1),
+// and the pairs summed over k.
+// CHECK-LABEL: func.func @exact_product
+// CHECK-NEXT:    %[[BROADCAST_IN_DIM_0:.*]] = stablehlo.broadcast_in_dim %arg0, dims = [0, 2] : (tensor<4x3xf64>) -> tensor<4x2x3xf64>
+// CHECK-NEXT:    %[[TRANSPOSE_0:.*]] = stablehlo.transpose %arg1, dims = [1, 0] : (tensor<3x2xf64>) -> tensor<2x3xf64>
+// CHECK-NEXT:    %[[BROADCAST_IN_DIM_1:.*]] = stablehlo.broadcast_in_dim %[[TRANSPOSE_0]], dims = [1, 2] : (tensor<2x3xf64>) -> tensor<4x2x3xf64>
+// CHECK-NEXT:    %[[MULTIPLY_0:.*]] = stablehlo.multiply %[[BROADCAST_IN_DIM_0]], %[[BROADCAST_IN_DIM_1]] : tensor<4x2x3xf64>
+// CHECK-NEXT:    %[[CONSTANT_0:.*]] = stablehlo.constant dense<0x41A0000002000000> : tensor<4x2x3xf64>
+// CHECK-NEXT:    %[[MULTIPLY_1:.*]] = stablehlo.multiply %[[BROADCAST_IN_DIM_0]], %[[CONSTANT_0]] : tensor<4x2x3xf64>
+// CHECK-NEXT:    %[[SUBTRACT_0:.*]] = stablehlo.subtract %[[MULTIPLY_1]], %[[BROADCAST_IN_DIM_0]] : tensor<4x2x3xf64>
+// CHECK-NEXT:    %[[SUBTRACT_1:.*]] = stablehlo.subtract %[[MULTIPLY_1]], %[[SUBTRACT_0]] : tensor<4x2x3xf64>
+// CHECK-NEXT:    %[[SUBTRACT_2:.*]] = stablehlo.subtract %[[BROADCAST_IN_DIM_0]], %[[SUBTRACT_1]] : tensor<4x2x3xf64>
+// CHECK-NEXT:    %[[MULTIPLY_2:.*]] = stablehlo.multiply %[[BROADCAST_IN_DIM_1]], %[[CONSTANT_0]] : tensor<4x2x3xf64>
+// CHECK-NEXT:    %[[SUBTRACT_3:.*]] = stablehlo.subtract %[[MULTIPLY_2]], %[[BROADCAST_IN_DIM_1]] : tensor<4x2x3xf64>
+// CHECK-NEXT:    %[[SUBTRACT_4:.*]] = stablehlo.subtract %[[MULTIPLY_2]], %[[SUBTRACT_3]] : tensor<4x2x3xf64>
+// CHECK-NEXT:    %[[SUBTRACT_5:.*]] = stablehlo.subtract %[[BROADCAST_IN_DIM_1]], %[[SUBTRACT_4]] : tensor<4x2x3xf64>
+// CHECK-NEXT:    %[[MULTIPLY_3:.*]] = stablehlo.multiply %[[SUBTRACT_1]], %[[SUBTRACT_4]] : tensor<4x2x3xf64>
+// CHECK-NEXT:    %[[MULTIPLY_4:.*]] = stablehlo.multiply %[[SUBTRACT_1]], %[[SUBTRACT_5]] : tensor<4x2x3xf64>
+// CHECK-NEXT:    %[[MULTIPLY_5:.*]] = stablehlo.multiply %[[SUBTRACT_2]], %[[SUBTRACT_4]] : tensor<4x2x3xf64>
+// CHECK-NEXT:    %[[MULTIPLY_6:.*]] = stablehlo.multiply %[[SUBTRACT_2]], %[[SUBTRACT_5]] : tensor<4x2x3xf64>
+// CHECK-NEXT:    %[[SUBTRACT_6:.*]] = stablehlo.subtract %[[MULTIPLY_3]], %[[MULTIPLY_0]] : tensor<4x2x3xf64>
+// CHECK-NEXT:    %[[ADD_0:.*]] = stablehlo.add %[[MULTIPLY_4]], %[[MULTIPLY_5]] : tensor<4x2x3xf64>
+// CHECK-NEXT:    %[[ADD_1:.*]] = stablehlo.add %[[SUBTRACT_6]], %[[ADD_0]] : tensor<4x2x3xf64>
+// CHECK-NEXT:    %[[ADD_2:.*]] = stablehlo.add %[[ADD_1]], %[[MULTIPLY_6]] : tensor<4x2x3xf64>
+// CHECK-NEXT:    %[[CONSTANT_1:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<f64>
+// CHECK-NEXT:    %[[CONSTANT_2:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<f64>
+// CHECK-NEXT:    %[[REDUCE_0:.*]]:2 = stablehlo.reduce(%[[MULTIPLY_0]] init: %[[CONSTANT_1]]), (%[[ADD_2]] init: %[[CONSTANT_2]]) across dimensions = [2] : (tensor<4x2x3xf64>, tensor<4x2x3xf64>, tensor<f64>, tensor<f64>) -> (tensor<4x2xf64>, tensor<4x2xf64>)
+// CHECK-NEXT:     reducer(%[[VAL_0:.*]]: tensor<f64>, %[[VAL_1:.*]]: tensor<f64>) (%[[VAL_2:.*]]: tensor<f64>, %[[VAL_3:.*]]: tensor<f64>)  {
+// CHECK-NEXT:      %[[ADD_3:.*]] = stablehlo.add %[[VAL_0]], %[[VAL_1]] : tensor<f64>
+// CHECK-NEXT:      %[[SUBTRACT_7:.*]] = stablehlo.subtract %[[ADD_3]], %[[VAL_1]] : tensor<f64>
+// CHECK-NEXT:      %[[SUBTRACT_8:.*]] = stablehlo.subtract %[[ADD_3]], %[[SUBTRACT_7]] : tensor<f64>
+// CHECK-NEXT:      %[[SUBTRACT_9:.*]] = stablehlo.subtract %[[VAL_0]], %[[SUBTRACT_7]] : tensor<f64>
+// CHECK-NEXT:      %[[SUBTRACT_10:.*]] = stablehlo.subtract %[[VAL_1]], %[[SUBTRACT_8]] : tensor<f64>
+// CHECK-NEXT:      %[[ADD_4:.*]] = stablehlo.add %[[SUBTRACT_9]], %[[SUBTRACT_10]] : tensor<f64>
+// CHECK-NEXT:      %[[ADD_5:.*]] = stablehlo.add %[[VAL_2]], %[[VAL_3]] : tensor<f64>
+// CHECK-NEXT:      %[[SUBTRACT_11:.*]] = stablehlo.subtract %[[ADD_5]], %[[VAL_3]] : tensor<f64>
+// CHECK-NEXT:      %[[SUBTRACT_12:.*]] = stablehlo.subtract %[[ADD_5]], %[[SUBTRACT_11]] : tensor<f64>
+// CHECK-NEXT:      %[[SUBTRACT_13:.*]] = stablehlo.subtract %[[VAL_2]], %[[SUBTRACT_11]] : tensor<f64>
+// CHECK-NEXT:      %[[SUBTRACT_14:.*]] = stablehlo.subtract %[[VAL_3]], %[[SUBTRACT_12]] : tensor<f64>
+// CHECK-NEXT:      %[[ADD_6:.*]] = stablehlo.add %[[SUBTRACT_13]], %[[SUBTRACT_14]] : tensor<f64>
+// CHECK-NEXT:      %[[ADD_7:.*]] = stablehlo.add %[[ADD_3]], %[[ADD_5]] : tensor<f64>
+// CHECK-NEXT:      %[[SUBTRACT_15:.*]] = stablehlo.subtract %[[ADD_7]], %[[ADD_3]] : tensor<f64>
+// CHECK-NEXT:      %[[SUBTRACT_16:.*]] = stablehlo.subtract %[[ADD_5]], %[[SUBTRACT_15]] : tensor<f64>
+// CHECK-NEXT:      %[[ADD_8:.*]] = stablehlo.add %[[ADD_4]], %[[ADD_6]] : tensor<f64>
+// CHECK-NEXT:      %[[ADD_9:.*]] = stablehlo.add %[[ADD_8]], %[[SUBTRACT_16]] : tensor<f64>
+// CHECK-NEXT:      %[[ADD_10:.*]] = stablehlo.add %[[ADD_7]], %[[ADD_9]] : tensor<f64>
+// CHECK-NEXT:      %[[SUBTRACT_17:.*]] = stablehlo.subtract %[[ADD_10]], %[[ADD_7]] : tensor<f64>
+// CHECK-NEXT:      %[[SUBTRACT_18:.*]] = stablehlo.subtract %[[ADD_9]], %[[SUBTRACT_17]] : tensor<f64>
+// CHECK-NEXT:      stablehlo.return %[[ADD_10]], %[[SUBTRACT_18]] : tensor<f64>, tensor<f64>
+// CHECK-NEXT:    }
+// CHECK-NEXT:    %[[ADD_11:.*]] = stablehlo.add %[[REDUCE_0]]#0, %[[REDUCE_0]]#1 : tensor<4x2xf64>
+// CHECK-NEXT:    return %[[ADD_11]] : tensor<4x2xf64>
+func.func @exact_product(%m: tensor<4x3xf64>, %n: tensor<3x2xf64>) -> tensor<4x2xf64> {
+  %p = stablehlo.dot_general %m, %n, contracting_dims = [1] x [0] : (tensor<4x3xf64>, tensor<3x2xf64>) -> tensor<4x2xf64>
+  return %p : tensor<4x2xf64>
+}
+
+// A reduction from 1 is not a sum: only the f64 dot_general is a unit.
+// FROMONE: {"from_one/r0":{"candidates":[{"cost":null,"error":null,"expr":"wide-product-2xf64"},{"cost":null,"error":null,"expr":"wide-product-through-2xf64"},{"cost":null,"error":null,"expr":"wide-product-3xf64"},{"cost":null,"error":null,"expr":"wide-product-through-3xf64"}],"start":null}}
+// CHECK-LABEL: func.func @from_one
 // CHECK:         stablehlo.dot_general %arg0, %arg1
 // CHECK:         stablehlo.reduce
 // CHECK:         stablehlo.sqrt
-func.func @unmatched(%a: tensor<4x8xf64>, %b: tensor<8x4xf64>) -> tensor<4x4xf64> {
+func.func @from_one(%a: tensor<4x8xf64>, %b: tensor<8x4xf64>) -> tensor<4x4xf64> {
   %one = stablehlo.constant dense<1.0> : tensor<f64>
   %m = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] : (tensor<4x8xf64>, tensor<8x4xf64>) -> tensor<4x4xf64>
   %s = stablehlo.reduce(%m init: %one) applies stablehlo.add across dimensions = [0] : (tensor<4x4xf64>, tensor<f64>) -> tensor<4xf64>
@@ -207,4 +314,4 @@ func.func @unmatched(%a: tensor<4x8xf64>, %b: tensor<8x4xf64>) -> tensor<4x4xf64
 }
 
 // A rule unit's choice must name its rule.
-// WRONG: poseidon-rewrite: choices {{.*}}rules_wrong.json: norm/r0: cannot build merge-sums: the candidates here are scaled-norm
+// WRONG: poseidon-rewrite: choices {{.*}}rules_wrong.json: norm/r1: cannot build merge-sums: the candidates here are scaled-norm

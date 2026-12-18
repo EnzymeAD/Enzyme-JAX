@@ -1,2 +1,3 @@
 {"cumsum/r0": "wide-accumulator",
- "sliding/r0": "wide-through"}
+ "sliding/r0": "wide-through",
+ "pair_window/r0": "wide-accumulator-2xf32"}

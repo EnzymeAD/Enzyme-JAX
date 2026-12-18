@@ -206,6 +206,23 @@ struct StableHLOFPCore : public FPCoreDialectInterface {
     return sum.getResult(0);
   }
 
+  SmallVector<Value> buildWindowSum(OpBuilder &builder, Location loc,
+                                    Operation *like, ValueRange values,
+                                    SumCombiner combine) const override {
+    auto window = cast<stablehlo::ReduceWindowOp>(like);
+    auto resultType = cast<RankedTensorType>(window.getResult(0).getType());
+    SmallVector<Type> types;
+    for (Value value : values)
+      types.push_back(resultType.clone(getElementTypeOrSelf(value)));
+    auto sum = stablehlo::ReduceWindowOp::create(
+        builder, loc, types, values, zeros(builder, loc, values),
+        window.getWindowDimensionsAttr(), window.getWindowStridesAttr(),
+        window.getBaseDilationsAttr(), window.getWindowDilationsAttr(),
+        window.getPaddingAttr());
+    buildBody(builder, loc, sum.getBody(), values, combine);
+    return llvm::to_vector_of<Value>(sum.getResults());
+  }
+
   // A stablehlo.dot_general with dimensions it neither contracts nor batches,
   // whose operands and result have one floating-point element type.
   bool isContraction(Operation *op) const override {
@@ -227,6 +244,60 @@ struct StableHLOFPCore : public FPCoreDialectInterface {
         dot.getAlgorithmAttr());
   }
 
+  RankedTensorType getContractionTermsType(Operation *like) const override {
+    auto dot = cast<stablehlo::DotGeneralOp>(like);
+    SmallVector<int64_t> shape = llvm::to_vector(dot.getType().getShape());
+    for (int64_t dim :
+         dot.getDotDimensionNumbers().getLhsContractingDimensions())
+      shape.push_back(dot.getLhs().getType().getDimSize(dim));
+    return RankedTensorType::get(shape, dot.getType().getElementType());
+  }
+
+  // Each operand's dimension goes where dot_general puts it in the result:
+  // the batching dimensions first, then the lhs's free ones, then the rhs's;
+  // the contracting dimensions follow the result's. A transpose puts them in
+  // that order first, so that each broadcast_in_dim keeps its dimensions in
+  // order.
+  std::pair<Value, Value> buildContractionTerms(OpBuilder &builder,
+                                                Location loc, Operation *like,
+                                                Value lhs,
+                                                Value rhs) const override {
+    auto dot = cast<stablehlo::DotGeneralOp>(like);
+    stablehlo::DotDimensionNumbersAttr numbers = dot.getDotDimensionNumbers();
+    int64_t rank = dot.getType().getRank();
+    RankedTensorType termsType =
+        getContractionTermsType(like).clone(getElementTypeOrSelf(lhs));
+    int64_t free = numbers.getLhsBatchingDimensions().size();
+    auto terms = [&](Value operand, ArrayRef<int64_t> batching,
+                     ArrayRef<int64_t> contracting) {
+      int64_t operandRank = cast<RankedTensorType>(operand.getType()).getRank();
+      SmallVector<int64_t> to(operandRank);
+      for (auto [i, dim] : llvm::enumerate(batching))
+        to[dim] = i;
+      for (auto [i, dim] : llvm::enumerate(contracting))
+        to[dim] = rank + i;
+      for (int64_t dim : llvm::seq<int64_t>(0, operandRank))
+        if (!llvm::is_contained(batching, dim) &&
+            !llvm::is_contained(contracting, dim))
+          to[dim] = free++;
+      SmallVector<int64_t> order =
+          llvm::to_vector(llvm::seq<int64_t>(0, operandRank));
+      llvm::sort(order, [&](int64_t a, int64_t b) { return to[a] < to[b]; });
+      if (!llvm::is_sorted(order))
+        operand = stablehlo::TransposeOp::create(builder, loc, operand, order);
+      SmallVector<int64_t> dims =
+          llvm::map_to_vector(order, [&](int64_t dim) { return to[dim]; });
+      return stablehlo::BroadcastInDimOp::create(builder, loc, termsType,
+                                                 operand, dims)
+          .getResult();
+    };
+    Value lhsTerms = terms(lhs, numbers.getLhsBatchingDimensions(),
+                           numbers.getLhsContractingDimensions());
+    Value rhsTerms = terms(rhs, numbers.getRhsBatchingDimensions(),
+                           numbers.getRhsContractingDimensions());
+    return {lhsTerms, rhsTerms};
+  }
+
   // stablehlo.minimum and stablehlo.maximum return NaN when either operand is
   // NaN.
   Value buildReduce(OpBuilder &builder, Location loc, FPCoreReduction reduction,
@@ -242,6 +313,51 @@ struct StableHLOFPCore : public FPCoreDialectInterface {
         ValueRange{init}, builder.getDenseI64ArrayAttr(dims));
     buildCombiner(builder, loc, reduce.getBody(), scalar, reduction);
     return reduce.getResult(0);
+  }
+
+  SmallVector<Value> buildSumReduce(OpBuilder &builder, Location loc,
+                                    ValueRange tensors, ArrayRef<int64_t> dims,
+                                    SumCombiner combine) const override {
+    SmallVector<Type> types;
+    for (Value tensor : tensors)
+      types.push_back(
+          reducedType(cast<RankedTensorType>(tensor.getType()), dims));
+    auto reduce = stablehlo::ReduceOp::create(
+        builder, loc, types, tensors, zeros(builder, loc, tensors),
+        builder.getDenseI64ArrayAttr(dims));
+    buildBody(builder, loc, reduce.getBody(), tensors, combine);
+    return llvm::to_vector_of<Value>(reduce.getResults());
+  }
+
+  // A 0-d 0 of the element type of each of `values`.
+  static SmallVector<Value> zeros(OpBuilder &builder, Location loc,
+                                  ValueRange values) {
+    return llvm::map_to_vector(values, [&](Value value) -> Value {
+      Type element = getElementTypeOrSelf(value);
+      return stablehlo::ConstantOp::create(
+          builder, loc,
+          DenseElementsAttr::get(RankedTensorType::get({}, element),
+                                 builder.getFloatAttr(element, 0)));
+    });
+  }
+
+  // The body of a reduce or reduce_window of `values`, which `combine` builds
+  // on 0-d tensors.
+  static void buildBody(OpBuilder &builder, Location loc, Region &region,
+                        ValueRange values, SumCombiner combine) {
+    OpBuilder::InsertionGuard guard(builder);
+    SmallVector<Type> scalars;
+    for (int i = 0; i < 2; ++i)
+      for (Value value : values)
+        scalars.push_back(
+            RankedTensorType::get({}, getElementTypeOrSelf(value)));
+    Block *body = builder.createBlock(
+        &region, {}, scalars, SmallVector<Location>(scalars.size(), loc));
+    ValueRange args = body->getArguments();
+    stablehlo::ReturnOp::create(builder, loc,
+                                combine(builder, loc,
+                                        args.take_front(values.size()),
+                                        args.drop_front(values.size())));
   }
 
   // The body of a reduce or reduce_window of `scalar` elements: one op that

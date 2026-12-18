@@ -13,7 +13,7 @@ OVERRIDE_ENZYME_PATH = ""
 
 # Poseidon (the poseidon-rewrite pass) from an Enzyme branch that has it. Separate
 # from the Enzyme above, of which only Poseidon's targets are built.
-POSEIDON_COMMIT = "a237143167f317c9edcf9a5916dc3f3b3a42042f"
+POSEIDON_COMMIT = "b8f3f1311263e18d1d8e36eedb6ca2cb3ebaaa5d"
 POSEIDON_SHA256 = ""
 
 # If set, the folder containing the BUILD file of a local Enzyme checkout.
