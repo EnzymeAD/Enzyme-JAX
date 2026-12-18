@@ -15,17 +15,24 @@ using namespace mlir::comm;
 
 OpFoldResult MpiConstantOp::fold(FoldAdaptor adaptor) { return getValueAttr(); }
 
+LogicalResult MpiWaitallOp::inferReturnTypes(
+    MLIRContext *context, std::optional<Location> location, Adaptor adaptor,
+    SmallVectorImpl<Type> &inferredReturnTypes) {
+  // Operand types are not verified yet when parsing or building the op.
+  for (Value requested : adaptor.getRequesteds()) {
+    auto requestedType = dyn_cast<MpiRequestedType>(requested.getType());
+    if (!requestedType)
+      return emitOptionalError(location,
+                               "expected '!comm.mpi.requested', but got ",
+                               requested.getType());
+    inferredReturnTypes.push_back(requestedType.getBufferType());
+  }
+  return success();
+}
+
 LogicalResult MpiWaitallOp::verify() {
-  // `SameVariadicOperandSize` splits the operands evenly between requests and
-  // buffers without checking that it can, so a trailing operand would
-  // otherwise be silently ignored.
-  if (getNumOperands() == 0)
-    return emitOpError("expected at least one request and one buffer");
-
-  else if (getNumOperands() % 2 != 0)
-    return emitOpError("expected one buffer per request, but got ")
-           << getNumOperands() << " operands";
-
+  if (getRequesteds().empty())
+    return emitOpError("expected at least one request");
   return success();
 }
 

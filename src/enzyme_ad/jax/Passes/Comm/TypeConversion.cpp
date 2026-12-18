@@ -29,16 +29,33 @@ StablehloTypeConverter::StablehloTypeConverter(unsigned requestWidth) {
     return convertMpiRequest(type, requestWidth);
   });
 
+  // a requested buffer is lowered to the buffer followed by its request
+  addConversion(
+      [requestWidth](MpiRequestedType type, SmallVectorImpl<Type> &results)
+          -> std::optional<LogicalResult> {
+        results.push_back(type.getBufferType());
+        results.push_back(RankedTensorType::get(
+            {}, IntegerType::get(type.getContext(), requestWidth)));
+        return success();
+      });
+
   // Bridge converted values with users that are not converted (e.g. the casts
   // that carry a request across a `stablehlo.while`), so that
   // `--reconcile-unrealized-casts` can fold them away afterwards.
-  auto materializeCast = [](OpBuilder &builder, Type type, ValueRange inputs,
-                            Location loc) -> Value {
+  addSourceMaterialization([](OpBuilder &builder, Type type, ValueRange inputs,
+                              Location loc) -> Value {
     return UnrealizedConversionCastOp::create(builder, loc, type, inputs)
         .getResult(0);
-  };
-  addSourceMaterialization(materializeCast);
-  addTargetMaterialization(materializeCast);
+  });
+  // Target materializations may be 1:N, since a requested buffer converts to
+  // two values.
+  addTargetMaterialization([](OpBuilder &builder, TypeRange types,
+                              ValueRange inputs,
+                              Location loc) -> SmallVector<Value> {
+    return llvm::to_vector_of<Value>(
+        UnrealizedConversionCastOp::create(builder, loc, types, inputs)
+            .getResults());
+  });
 }
 
 Type convertCommMpiToNccl(MpiCommType type) {
