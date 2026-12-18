@@ -64,3 +64,21 @@ func.func @bcast_const_inherits_sharding() -> tensor<4x8xi64> {
 // CHECK-NEXT:    %[[C:.+]] = stablehlo.constant dense<[1, 2, 3, 4]> : tensor<4xi64>
 // CHECK-NEXT:    %[[Q:.+]] = stablehlo.broadcast_in_dim %[[C]], dims = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<4xi64>) -> tensor<4x8xi64>
 // CHECK-NEXT:    return %[[Q]]
+
+// The broadcast rebuilt from a broadcast-of-multiply term inherits the divide's
+// sdy.sharding, not the inner operand.
+func.func @bcast_mul_inherits_sharding() -> tensor<4x8xi64> {
+  %k = stablehlo.iota dim = 0 : tensor<4xi64>
+  %c8_1d = stablehlo.constant dense<8> : tensor<4xi64>
+  %k8_1d = stablehlo.multiply %k, %c8_1d : tensor<4xi64>
+  %kb = stablehlo.broadcast_in_dim %k8_1d, dims = [0] : (tensor<4xi64>) -> tensor<4x8xi64>
+  %y = stablehlo.iota dim = 1 : tensor<4x8xi64>
+  %c8 = stablehlo.constant dense<8> : tensor<4x8xi64>
+  %lin = stablehlo.add %kb, %y : tensor<4x8xi64>
+  %q = stablehlo.divide %lin, %c8 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : tensor<4x8xi64>
+  return %q : tensor<4x8xi64>
+}
+// CHECK-LABEL: func.func @bcast_mul_inherits_sharding()
+// CHECK-NEXT:    %[[K:.+]] = stablehlo.iota dim = 0 : tensor<4xi64>
+// CHECK-NEXT:    %[[Q:.+]] = stablehlo.broadcast_in_dim %[[K]], dims = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<4xi64>) -> tensor<4x8xi64>
+// CHECK-NEXT:    return %[[Q]]

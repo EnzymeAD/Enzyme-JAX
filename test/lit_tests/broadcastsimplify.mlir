@@ -1,4 +1,5 @@
-// RUN: enzymexlamlir-opt --enzyme-hlo-opt %s | FileCheck %s
+// RUN: enzymexlamlir-opt --enzyme-hlo-opt %s | FileCheck %s --check-prefixes=CHECK,DEFAULT
+// RUN: enzymexlamlir-opt --pass-pipeline="builtin.module(enzyme-hlo-opt{max_constant_expansion=1})" %s | FileCheck %s --check-prefixes=CHECK,NOEXP
 
 func.func @r(%5017: tensor<1xf32>) -> tensor<1x3056xf32> {
   %5028 = stablehlo.broadcast_in_dim %5017, dims = [1] : (tensor<1xf32>) -> tensor<1x3056xf32> 
@@ -52,4 +53,182 @@ func.func @invariant_dim_float() -> tensor<4x2x512xf32> {
 }
 // CHECK-LABEL: func.func @invariant_dim_float()
 // CHECK:         stablehlo.broadcast_in_dim %{{.+}}, dims = [0, 1] : (tensor<4x2xf32>) -> tensor<4x2x512xf32>
+
+// Non-constant elementwise DAG feeding broadcast_in_dim drops the invariant
+// dimension while preserving sdy.sharding on the broadcast.
+func.func @invariant_dim_elementwise_dag_sharding() -> tensor<64x30x16xi64> {
+  %iota = stablehlo.iota dim = 0 : tensor<64x30xi64>
+  %c1 = stablehlo.constant dense<1> : tensor<64x30xi64>
+  %c2 = stablehlo.constant dense<2> : tensor<64x30xi64>
+  %c472384 = stablehlo.constant dense<472384> : tensor<64x30xi64>
+  %max = stablehlo.maximum %iota, %c1 : tensor<64x30xi64>
+  %add = stablehlo.add %max, %c2 : tensor<64x30xi64>
+  %mul = stablehlo.multiply %add, %c472384 : tensor<64x30xi64>
+  %b = stablehlo.broadcast_in_dim %mul, dims = [0, 1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}, {"y"}]>]>} : (tensor<64x30xi64>) -> tensor<64x30x16xi64>
+  return %b : tensor<64x30x16xi64>
+}
+// CHECK-LABEL: func.func @invariant_dim_elementwise_dag_sharding()
+// NOEXP-DAG:     %[[C1:.+]] = stablehlo.constant dense<1> : tensor<64xi64>
+// NOEXP-DAG:     %[[C2:.+]] = stablehlo.constant dense<2> : tensor<64xi64>
+// NOEXP-DAG:     %[[CS:.+]] = stablehlo.constant dense<472384> : tensor<64xi64>
+// NOEXP:         %[[I:.+]] = stablehlo.iota dim = 0 : tensor<64xi64>
+// NOEXP:         %[[MAX:.+]] = stablehlo.maximum %[[I]], %[[C1]] : tensor<64xi64>
+// NOEXP:         %[[ADD:.+]] = stablehlo.add %[[MAX]], %[[C2]] : tensor<64xi64>
+// NOEXP:         %[[MUL:.+]] = stablehlo.multiply %[[ADD]], %[[CS]] : tensor<64xi64>
+// NOEXP:         %[[B:.+]] = stablehlo.broadcast_in_dim %[[MUL]], dims = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}, {"y"}]>]>} : (tensor<64xi64>) -> tensor<64x30x16xi64>
+// NOEXP:         return %[[B]]
+// DEFAULT:       %[[B:.+]] = stablehlo.broadcast_in_dim %{{.+}}, dims = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}, {"y"}]>]>} : (tensor<64xi64>) -> tensor<64x30x16xi64>
+// DEFAULT:       return %[[B]]
+
+// Multi-use DAG root: the broadcast shrinks to the varying dimension while the
+// other user keeps the original 2D result.
+func.func @invariant_dim_elementwise_dag_multi_use() -> (tensor<64x30x16xi64>, tensor<64x30xi64>) {
+  %iota = stablehlo.iota dim = 0 : tensor<64x30xi64>
+  %c1 = stablehlo.constant dense<1> : tensor<64x30xi64>
+  %max = stablehlo.maximum %iota, %c1 : tensor<64x30xi64>
+  %b = stablehlo.broadcast_in_dim %max, dims = [0, 1] : (tensor<64x30xi64>) -> tensor<64x30x16xi64>
+  return %b, %max : tensor<64x30x16xi64>, tensor<64x30xi64>
+}
+// CHECK-LABEL: func.func @invariant_dim_elementwise_dag_multi_use()
+// NOEXP:         %[[I1D:.+]] = stablehlo.iota dim = 0 : tensor<64xi64>
+// NOEXP:         %[[MAX1D:.+]] = stablehlo.maximum %[[I1D]], %{{.+}} : tensor<64xi64>
+// NOEXP:         %[[B:.+]] = stablehlo.broadcast_in_dim %[[MAX1D]], dims = [0] : (tensor<64xi64>) -> tensor<64x30x16xi64>
+// NOEXP:         return %[[B]], %{{.+}} : tensor<64x30x16xi64>, tensor<64x30xi64>
+// DEFAULT:       %[[B:.+]] = stablehlo.broadcast_in_dim %{{.+}}, dims = [0] : (tensor<64xi64>) -> tensor<64x30x16xi64>
+// DEFAULT:       return %[[B]], %{{.+}} : tensor<64x30x16xi64>, tensor<64x30xi64>
+
+// Diamond DAG with unit-dim broadcast leaf, scalar-predicate select, and
+// scalar-bounded clamp drops the invariant dimension without duplicating the
+// shared node.
+func.func @invariant_dim_elementwise_dag_diamond_select_clamp(%arg0: tensor<64x1xi64>, %pred: tensor<i1>, %lo: tensor<i64>, %hi: tensor<i64>) -> tensor<64x30x16xi64> {
+  %b0 = stablehlo.broadcast_in_dim %arg0, dims = [0, 1] : (tensor<64x1xi64>) -> tensor<64x30xi64>
+  %c1 = stablehlo.constant dense<1> : tensor<64x30xi64>
+  %inc = stablehlo.add %b0, %c1 : tensor<64x30xi64>
+  %sq = stablehlo.multiply %inc, %inc : tensor<64x30xi64>
+  %clamped = stablehlo.clamp %lo, %sq, %hi : (tensor<i64>, tensor<64x30xi64>, tensor<i64>) -> tensor<64x30xi64>
+  %sel = stablehlo.select %pred, %clamped, %inc : tensor<i1>, tensor<64x30xi64>
+  %out = stablehlo.broadcast_in_dim %sel, dims = [0, 1] : (tensor<64x30xi64>) -> tensor<64x30x16xi64>
+  return %out : tensor<64x30x16xi64>
+}
+// CHECK-LABEL: func.func @invariant_dim_elementwise_dag_diamond_select_clamp(
+// CHECK-SAME:    %[[ARG0:.+]]: tensor<64x1xi64>, %[[PRED:.+]]: tensor<i1>, %[[LO:.+]]: tensor<i64>, %[[HI:.+]]: tensor<i64>)
+// CHECK:         %[[R:.+]] = stablehlo.reshape %[[ARG0]] : (tensor<64x1xi64>) -> tensor<64xi64>
+// CHECK:         %[[INC:.+]] = stablehlo.add %[[R]], %{{.+}} : tensor<64xi64>
+// CHECK:         %[[SQ:.+]] = stablehlo.multiply %[[INC]], %[[INC]] : tensor<64xi64>
+// CHECK:         %[[CL:.+]] = stablehlo.clamp %[[LO]], %[[SQ]], %[[HI]] : (tensor<i64>, tensor<64xi64>, tensor<i64>) -> tensor<64xi64>
+// CHECK:         %[[SEL:.+]] = stablehlo.select %[[PRED]], %[[CL]], %[[INC]] : tensor<i1>, tensor<64xi64>
+// CHECK:         %[[OUT:.+]] = stablehlo.broadcast_in_dim %[[SEL]], dims = [0] : (tensor<64xi64>) -> tensor<64x30x16xi64>
+// CHECK:         return %[[OUT]]
+
+// Negative test: interior op with sdy.sharding must not drop dimensions.
+func.func @invariant_dim_elementwise_dag_interior_sharding_kept() -> tensor<64x30x16xi64> {
+  %iota = stablehlo.iota dim = 0 : tensor<64x30xi64>
+  %c1 = stablehlo.constant dense<1> : tensor<64x30xi64>
+  %max = stablehlo.maximum %iota, %c1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : tensor<64x30xi64>
+  %b = stablehlo.broadcast_in_dim %max, dims = [0, 1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}, {}]>]>} : (tensor<64x30xi64>) -> tensor<64x30x16xi64>
+  return %b : tensor<64x30x16xi64>
+}
+// CHECK-LABEL: func.func @invariant_dim_elementwise_dag_interior_sharding_kept()
+// CHECK:         stablehlo.maximum %{{.+}}, %{{.+}} {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : tensor<64x30xi64>
+// CHECK:         stablehlo.broadcast_in_dim %{{.+}}, dims = [0, 1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}, {}]>]>} : (tensor<64x30xi64>) -> tensor<64x30x16xi64>
+
+// Negative test: both operand dimensions vary.
+func.func @invariant_dim_elementwise_dag_all_dims_vary() -> tensor<64x30x16xi64> {
+  %i0 = stablehlo.iota dim = 0 : tensor<64x30xi64>
+  %i1 = stablehlo.iota dim = 1 : tensor<64x30xi64>
+  %sum = stablehlo.add %i0, %i1 : tensor<64x30xi64>
+  %b = stablehlo.broadcast_in_dim %sum, dims = [0, 1] : (tensor<64x30xi64>) -> tensor<64x30x16xi64>
+  return %b : tensor<64x30x16xi64>
+}
+// CHECK-LABEL: func.func @invariant_dim_elementwise_dag_all_dims_vary()
+// CHECK:         stablehlo.broadcast_in_dim %{{.+}}, dims = [0, 1] : (tensor<64x30xi64>) -> tensor<64x30x16xi64>
+
+// Negative test: external block argument of full shape varies along all dims.
+func.func @invariant_dim_elementwise_dag_block_arg(%arg0: tensor<64x30xi64>) -> tensor<64x30x16xi64> {
+  %c1 = stablehlo.constant dense<1> : tensor<64x30xi64>
+  %add = stablehlo.add %arg0, %c1 : tensor<64x30xi64>
+  %b = stablehlo.broadcast_in_dim %add, dims = [0, 1] : (tensor<64x30xi64>) -> tensor<64x30x16xi64>
+  return %b : tensor<64x30x16xi64>
+}
+// CHECK-LABEL: func.func @invariant_dim_elementwise_dag_block_arg(
+// CHECK:         stablehlo.broadcast_in_dim %{{.+}}, dims = [0, 1] : (tensor<64x30xi64>) -> tensor<64x30x16xi64>
+
+// End-to-end 3D clamped-iota gather elimination when the z-axis index is
+// computed on a 2D tile above broadcast_in_dim + reshape and delinearized via
+// divide/remainder (eliminated even when max_constant_expansion=1).
+func.func @invariant_dim_delinearized_clamped_gather(%arg0: tensor<70x488x968xf32>) -> (tensor<64x480x960xf32>, tensor<64x480x960xf32>) {
+  %c968 = stablehlo.constant dense<968> : tensor<64x480x960x1xi64>
+  %c3873 = stablehlo.constant dense<3873> : tensor<64x480x960x1xi64>
+  %c1 = stablehlo.constant dense<1> : tensor<64x30xi64>
+  %c2 = stablehlo.constant dense<2> : tensor<64x30xi64>
+  %c64 = stablehlo.constant dense<64> : tensor<64x30xi64>
+  %c472384_small = stablehlo.constant dense<472384> : tensor<64x30xi64>
+  %c3 = stablehlo.constant dense<3> : tensor<64x480x960x1xi64>
+  %c488 = stablehlo.constant dense<488> : tensor<64x480x960x1xi64>
+  %c472384 = stablehlo.constant dense<472384> : tensor<64x480x960x1xi64>
+
+  %ik = stablehlo.iota dim = 0 : tensor<64x30xi64>
+  %ix = stablehlo.iota dim = 2 : tensor<64x480x960x1xi64>
+  %iy = stablehlo.iota dim = 1 : tensor<64x480x960x1xi64>
+  %y968 = stablehlo.multiply %iy, %c968 : tensor<64x480x960x1xi64>
+  %yx = stablehlo.add %y968, %ix : tensor<64x480x960x1xi64>
+  %yx_off = stablehlo.add %yx, %c3873 : tensor<64x480x960x1xi64>
+
+  %lo_clamped = stablehlo.maximum %ik, %c1 : tensor<64x30xi64>
+  %ka = stablehlo.add %lo_clamped, %c2 : tensor<64x30xi64>
+  %ka_mul = stablehlo.multiply %ka, %c472384_small : tensor<64x30xi64>
+  %ka_bcast = stablehlo.broadcast_in_dim %ka_mul, dims = [0, 1] : (tensor<64x30xi64>) -> tensor<64x30x16x60x16x1xi64>
+  %ka_4d = stablehlo.reshape %ka_bcast : (tensor<64x30x16x60x16x1xi64>) -> tensor<64x480x960x1xi64>
+  %lin_a0 = stablehlo.add %ka_4d, %yx_off : tensor<64x480x960x1xi64>
+  %lin_a = stablehlo.add %lin_a0, %c3 : tensor<64x480x960x1xi64>
+  %az = stablehlo.divide %lin_a, %c472384 : tensor<64x480x960x1xi64>
+  %ay0 = stablehlo.divide %lin_a, %c968 : tensor<64x480x960x1xi64>
+  %ay = stablehlo.remainder %ay0, %c488 : tensor<64x480x960x1xi64>
+  %ax = stablehlo.remainder %lin_a, %c968 : tensor<64x480x960x1xi64>
+  %idx_a = stablehlo.concatenate %az, %ay, %ax, dim = 3 : (tensor<64x480x960x1xi64>, tensor<64x480x960x1xi64>, tensor<64x480x960x1xi64>) -> tensor<64x480x960x3xi64>
+  %ga = "stablehlo.gather"(%arg0, %idx_a) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0, 1, 2],
+      start_index_map = [0, 1, 2],
+      index_vector_dim = 3
+    >,
+    slice_sizes = array<i64: 1, 1, 1>
+  }> : (tensor<70x488x968xf32>, tensor<64x480x960x3xi64>) -> tensor<64x480x960xf32>
+
+  %kb0 = stablehlo.add %ik, %c2 : tensor<64x30xi64>
+  %hi_clamped = stablehlo.minimum %kb0, %c64 : tensor<64x30xi64>
+  %kb = stablehlo.add %hi_clamped, %c2 : tensor<64x30xi64>
+  %kb_mul = stablehlo.multiply %kb, %c472384_small : tensor<64x30xi64>
+  %kb_bcast = stablehlo.broadcast_in_dim %kb_mul, dims = [0, 1] : (tensor<64x30xi64>) -> tensor<64x30x16x60x16x1xi64>
+  %kb_4d = stablehlo.reshape %kb_bcast : (tensor<64x30x16x60x16x1xi64>) -> tensor<64x480x960x1xi64>
+  %lin_b0 = stablehlo.add %kb_4d, %yx_off : tensor<64x480x960x1xi64>
+  %lin_b = stablehlo.add %lin_b0, %c3 : tensor<64x480x960x1xi64>
+  %bz = stablehlo.divide %lin_b, %c472384 : tensor<64x480x960x1xi64>
+  %by0 = stablehlo.divide %lin_b, %c968 : tensor<64x480x960x1xi64>
+  %by = stablehlo.remainder %by0, %c488 : tensor<64x480x960x1xi64>
+  %bx = stablehlo.remainder %lin_b, %c968 : tensor<64x480x960x1xi64>
+  %idx_b = stablehlo.concatenate %bz, %by, %bx, dim = 3 : (tensor<64x480x960x1xi64>, tensor<64x480x960x1xi64>, tensor<64x480x960x1xi64>) -> tensor<64x480x960x3xi64>
+  %gb = "stablehlo.gather"(%arg0, %idx_b) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0, 1, 2],
+      start_index_map = [0, 1, 2],
+      index_vector_dim = 3
+    >,
+    slice_sizes = array<i64: 1, 1, 1>
+  }> : (tensor<70x488x968xf32>, tensor<64x480x960x3xi64>) -> tensor<64x480x960xf32>
+
+  return %ga, %gb : tensor<64x480x960xf32>, tensor<64x480x960xf32>
+}
+// CHECK-LABEL: func.func @invariant_dim_delinearized_clamped_gather(
+// CHECK-SAME:    %[[ARG0:.+]]: tensor<70x488x968xf32>)
+// CHECK-NOT:     stablehlo.gather
+// CHECK-NOT:     stablehlo.divide
+// CHECK-NOT:     stablehlo.remainder
+// CHECK:         %[[S0:.+]] = stablehlo.slice %[[ARG0]] [3:66, 4:484, 4:964]
+// CHECK:         %[[S1:.+]] = stablehlo.slice %[[ARG0]] [3:4, 4:484, 4:964]
+// CHECK:         %[[CA:.+]] = stablehlo.concatenate %[[S1]], %[[S0]], dim = 0
+// CHECK:         %[[S2:.+]] = stablehlo.slice %[[ARG0]] [4:67, 4:484, 4:964]
+// CHECK:         %[[S3:.+]] = stablehlo.slice %[[ARG0]] [66:67, 4:484, 4:964]
+// CHECK:         %[[CB:.+]] = stablehlo.concatenate %[[S2]], %[[S3]], dim = 0
+// CHECK:         return %[[CA]], %[[CB]]
 
