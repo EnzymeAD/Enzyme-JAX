@@ -175,6 +175,37 @@ struct StableHLOFPCore : public FPCoreDialectInterface {
                         llvm::to_vector(contracting)};
   }
 
+  // A stablehlo.reduce_window of one tensor whose body adds, from 0.
+  Value matchWindowSum(Operation *op) const override {
+    auto window = dyn_cast<stablehlo::ReduceWindowOp>(op);
+    if (!window || window.getInputs().size() != 1 ||
+        !isa<FloatType>(getElementTypeOrSelf(window.getInputs()[0])) ||
+        stablehlo::CheckCommonReduceWindowOp(window).kind !=
+            stablehlo::ReduceOpKind::Add ||
+        !isReductionIdentity(window.getInitValues()[0], FPCoreReduction::Sum))
+      return nullptr;
+    return window.getInputs()[0];
+  }
+
+  Value buildWindowSum(OpBuilder &builder, Location loc, Operation *like,
+                       Value value) const override {
+    auto window = cast<stablehlo::ReduceWindowOp>(like);
+    Type element = getElementTypeOrSelf(value);
+    auto scalar = RankedTensorType::get({}, element);
+    Value zero = stablehlo::ConstantOp::create(
+        builder, loc,
+        DenseElementsAttr::get(scalar, builder.getFloatAttr(element, 0)));
+    auto sum = stablehlo::ReduceWindowOp::create(
+        builder, loc,
+        TypeRange{cast<RankedTensorType>(window.getResult(0).getType())
+                      .clone(element)},
+        ValueRange{value}, ValueRange{zero}, window.getWindowDimensionsAttr(),
+        window.getWindowStridesAttr(), window.getBaseDilationsAttr(),
+        window.getWindowDilationsAttr(), window.getPaddingAttr());
+    buildCombiner(builder, loc, sum.getBody(), scalar, FPCoreReduction::Sum);
+    return sum.getResult(0);
+  }
+
   // A stablehlo.dot_general with dimensions it neither contracts nor batches,
   // whose operands and result have one floating-point element type.
   bool isContraction(Operation *op) const override {
@@ -209,26 +240,32 @@ struct StableHLOFPCore : public FPCoreDialectInterface {
     auto reduce = stablehlo::ReduceOp::create(
         builder, loc, TypeRange{reducedType(type, dims)}, ValueRange{tensor},
         ValueRange{init}, builder.getDenseI64ArrayAttr(dims));
-    {
-      OpBuilder::InsertionGuard guard(builder);
-      Block *body = builder.createBlock(&reduce.getBody(), {}, {scalar, scalar},
-                                        {loc, loc});
-      Value lhs = body->getArgument(0), rhs = body->getArgument(1);
-      Value combined;
-      switch (reduction) {
-      case FPCoreReduction::Min:
-        combined = stablehlo::MinOp::create(builder, loc, lhs, rhs);
-        break;
-      case FPCoreReduction::Max:
-        combined = stablehlo::MaxOp::create(builder, loc, lhs, rhs);
-        break;
-      case FPCoreReduction::Sum:
-        combined = stablehlo::AddOp::create(builder, loc, lhs, rhs);
-        break;
-      }
-      stablehlo::ReturnOp::create(builder, loc, combined);
-    }
+    buildCombiner(builder, loc, reduce.getBody(), scalar, reduction);
     return reduce.getResult(0);
+  }
+
+  // The body of a reduce or reduce_window of `scalar` elements: one op that
+  // combines its two arguments as `reduction` does.
+  static void buildCombiner(OpBuilder &builder, Location loc, Region &region,
+                            RankedTensorType scalar,
+                            FPCoreReduction reduction) {
+    OpBuilder::InsertionGuard guard(builder);
+    Block *body =
+        builder.createBlock(&region, {}, {scalar, scalar}, {loc, loc});
+    Value lhs = body->getArgument(0), rhs = body->getArgument(1);
+    Value combined;
+    switch (reduction) {
+    case FPCoreReduction::Min:
+      combined = stablehlo::MinOp::create(builder, loc, lhs, rhs);
+      break;
+    case FPCoreReduction::Max:
+      combined = stablehlo::MaxOp::create(builder, loc, lhs, rhs);
+      break;
+    case FPCoreReduction::Sum:
+      combined = stablehlo::AddOp::create(builder, loc, lhs, rhs);
+      break;
+    }
+    stablehlo::ReturnOp::create(builder, loc, combined);
   }
 
   Value buildBroadcast(OpBuilder &builder, Location loc, Value value,
