@@ -10769,28 +10769,33 @@ static constexpr unsigned kMaxAffineDivRemExpansions = 32;
 namespace {
 /// Exact-integer term `scale * value` with a signed `scale`, or
 /// `scale * (value / divisor)` if `isDivided`, for the divisor of the division
-/// being simplified.
+/// being simplified, broadcast along `broadcastDims` if set.
 struct AffineDivRemTerm {
   /// Tensor operand of the term.
   Value value;
   /// Signed exact-width multiplier applied to `value`.
   APInt scale;
-  /// Whether `value`, a constant or a `stablehlo.broadcast_in_dim` of one whose
-  /// elements are all multiples of the divisor, is divided by it.
+  /// Dimensions of the `stablehlo.broadcast_in_dim` that broadcasts `value` to
+  /// the shape of the dividend, if it is under one.
+  std::optional<ArrayRef<int64_t>> broadcastDims;
+  /// Whether `value`, a constant whose elements are all multiples of the
+  /// divisor, is divided by it.
   bool isDivided = false;
 };
 } // namespace
 
-/// Inserts `scale * value`, divided if `isDivided`, into `terms` in
-/// deterministic insertion order, combining like terms and dropping terms that
-/// cancel to zero.
-static void addAffineDivRemTerm(SmallVectorImpl<AffineDivRemTerm> &terms,
-                                Value value, APInt scale,
-                                bool isDivided = false) {
+/// Inserts `scale * value`, broadcast along `broadcastDims` if set and divided
+/// if `isDivided`, into `terms` in deterministic insertion order, combining
+/// like terms and dropping terms that cancel to zero.
+static void addAffineDivRemTerm(
+    SmallVectorImpl<AffineDivRemTerm> &terms, Value value, APInt scale,
+    std::optional<ArrayRef<int64_t>> broadcastDims = std::nullopt,
+    bool isDivided = false) {
   if (scale.isZero())
     return;
   auto *it = llvm::find_if(terms, [&](const AffineDivRemTerm &term) {
-    return term.value == value && term.isDivided == isDivided;
+    return term.value == value && term.broadcastDims == broadcastDims &&
+           term.isDivided == isDivided;
   });
   if (it != terms.end()) {
     it->scale += scale;
@@ -10798,31 +10803,36 @@ static void addAffineDivRemTerm(SmallVectorImpl<AffineDivRemTerm> &terms,
       terms.erase(it);
     return;
   }
-  terms.push_back({value, std::move(scale), isDivided});
+  terms.push_back({value, std::move(scale), broadcastDims, isDivided});
 }
 
 /// If `value` is `base * factor` (via `stablehlo.multiply` or
 /// `stablehlo.shift_left` by a splat constant) with `divisor | factor`, records
 /// `(+-factor / divisor) * base` in `quotientTerms` and returns success. If
-/// `value` is a constant or a `stablehlo.broadcast_in_dim` of one whose
-/// elements are all multiples of `divisor`, records `+-value / divisor`
-/// instead. Otherwise returns failure.
+/// `value` is a constant whose elements are all multiples of `divisor`,
+/// records `+-value / divisor` instead. Either may be under a
+/// `stablehlo.broadcast_in_dim`, along whose dimensions the recorded term is
+/// then broadcast. Otherwise returns failure.
 static LogicalResult
 tryExtractDivisorMultiple(Value value, bool negated,
                           const llvm::APSInt &divisor, unsigned exactWidth,
                           SmallVectorImpl<AffineDivRemTerm> &quotientTerms) {
+  std::optional<ArrayRef<int64_t>> broadcastDims;
+  if (auto broadcast = value.getDefiningOp<stablehlo::BroadcastInDimOp>()) {
+    broadcastDims = broadcast.getBroadcastDimensions();
+    value = broadcast.getOperand();
+  }
   auto recordQuotient = [&](Value base, APInt quotient,
                             bool isDivided = false) -> LogicalResult {
     if (negated)
       quotient.negate();
-    addAffineDivRemTerm(quotientTerms, base, std::move(quotient), isDivided);
+    addAffineDivRemTerm(quotientTerms, base, std::move(quotient), broadcastDims,
+                        isDivided);
     return success();
   };
 
-  auto broadcast = value.getDefiningOp<stablehlo::BroadcastInDimOp>();
   DenseIntElementsAttr elements;
-  if (matchPattern(broadcast ? broadcast.getOperand() : value,
-                   m_Constant(&elements))) {
+  if (matchPattern(value, m_Constant(&elements))) {
     auto isMultiple = [&](const APInt &element) {
       return (llvm::APSInt(element, divisor.isUnsigned()) % divisor).isZero();
     };
@@ -10943,7 +10953,7 @@ static LogicalResult replaceWithAffineLinearCombination(
     const llvm::APSInt &divisor, RewriterBase &rewriter) {
   sdy::TensorShardingPerValueAttr sharding = sdy::getShardingPerValue(op);
   if (terms.size() == 1 && terms[0].scale.isOne() && constant.isZero() &&
-      !terms[0].isDivided) {
+      !terms[0].isDivided && !terms[0].broadcastDims) {
     if (sharding && sdy::getSharding(terms[0].value) != sharding.getSharding(0))
       return failure();
     rewriter.replaceOp(op, terms[0].value);
@@ -10974,10 +10984,9 @@ static LogicalResult replaceWithAffineLinearCombination(
   for (const AffineDivRemTerm &term : terms) {
     Value base = term.value;
     if (term.isDivided) {
-      auto broadcast = base.getDefiningOp<stablehlo::BroadcastInDimOp>();
       DenseIntElementsAttr elements;
-      [[maybe_unused]] bool isConstant = matchPattern(
-          broadcast ? broadcast.getOperand() : base, m_Constant(&elements));
+      [[maybe_unused]] bool isConstant =
+          matchPattern(base, m_Constant(&elements));
       assert(isConstant && "expected a divided term to be a constant");
       base = stablehlo::ConstantOp::create(
           rewriter, loc,
@@ -10985,11 +10994,10 @@ static LogicalResult replaceWithAffineLinearCombination(
               elements.getElementType(), [&](const APInt &element) -> APInt {
                 return llvm::APSInt(element, divisor.isUnsigned()) / divisor;
               }));
-      if (broadcast)
-        base = stablehlo::BroadcastInDimOp::create(
-            rewriter, loc, tensorType, base,
-            broadcast.getBroadcastDimensions());
     }
+    if (term.broadcastDims)
+      base = stablehlo::BroadcastInDimOp::create(rewriter, loc, tensorType,
+                                                 base, *term.broadcastDims);
     APInt magnitude = term.scale.abs();
     Value scaled = base;
     if (!magnitude.isOne()) {
@@ -11862,6 +11870,95 @@ struct BroadcastInDimSimplify
     return success();
   }
 
+  /// Drops from the operand of `op` the dimensions that it does not vary
+  /// along, which the broadcast then adds, when it is computed elementwise from
+  /// `stablehlo.iota`s and splat constants: it then only varies along the
+  /// dimensions that the iotas count along, and is recomputed on those. Fails
+  /// if it varies along all of its dimensions, or if an op computing it has a
+  /// sharding, which the recomputed op could not keep.
+  static LogicalResult dropInvariantDims(stablehlo::BroadcastInDimOp op,
+                                         PatternRewriter &rewriter) {
+    auto type = cast<RankedTensorType>(op.getOperand().getType());
+    if (!type.hasStaticShape() || type.getRank() == 0)
+      return failure();
+
+    // Collect the ops computing the operand, each after its operands, and the
+    // dimensions that the iotas among them count along.
+    constexpr unsigned kMaxOps = 64;
+    llvm::SmallSetVector<Operation *, 16> ops;
+    llvm::BitVector varying(type.getRank());
+    SmallVector<std::pair<Value, bool>> worklist = {{op.getOperand(), false}};
+    while (!worklist.empty()) {
+      auto [value, operandsCollected] = worklist.pop_back_val();
+      Operation *def = value.getDefiningOp();
+      auto valueType = dyn_cast<RankedTensorType>(value.getType());
+      if (!def || def->getNumResults() != 1 || sdy::getShardingPerValue(def) ||
+          !valueType || valueType.getShape() != type.getShape())
+        return failure();
+      if (ops.contains(def))
+        continue;
+      SplatElementsAttr splat;
+      if (auto iota = dyn_cast<stablehlo::IotaOp>(def)) {
+        varying.set(iota.getIotaDimension());
+      } else if (!operandsCollected && !matchPattern(def, m_Constant(&splat))) {
+        if (!stablehlo::hasTraitElementwise(def) ||
+            worklist.size() + ops.size() >= kMaxOps)
+          return failure();
+        worklist.emplace_back(value, /*operandsCollected=*/true);
+        for (Value operand : llvm::reverse(def->getOperands()))
+          worklist.emplace_back(operand, /*operandsCollected=*/false);
+        continue;
+      }
+      ops.insert(def);
+    }
+    if (varying.all())
+      return failure();
+
+    SmallVector<int64_t> newShape, newBroadcastDims;
+    SmallVector<int64_t> newDims(type.getRank(), -1);
+    for (int64_t dim : varying.set_bits()) {
+      newDims[dim] = newShape.size();
+      newShape.push_back(type.getDimSize(dim));
+      newBroadcastDims.push_back(op.getBroadcastDimensions()[dim]);
+    }
+
+    DenseMap<Operation *, Value> newValues;
+    for (Operation *def : ops) {
+      auto newType = RankedTensorType::get(
+          newShape,
+          cast<RankedTensorType>(def->getResult(0).getType()).getElementType());
+      SplatElementsAttr splat;
+      Value newValue;
+      if (auto iota = dyn_cast<stablehlo::IotaOp>(def)) {
+        newValue = stablehlo::IotaOp::create(rewriter, def->getLoc(), newType,
+                                             newDims[iota.getIotaDimension()]);
+      } else if (matchPattern(def, m_Constant(&splat))) {
+        newValue = stablehlo::ConstantOp::create(rewriter, def->getLoc(),
+                                                 splat.resizeSplat(newType));
+      } else {
+        // Discardable attributes, such as the results of analyses, may not
+        // hold for the new shape.
+        NamedAttrList attrs(def->getAttrs());
+        for (NamedAttribute attr : def->getDiscardableAttrs())
+          attrs.erase(attr.getName());
+        SmallVector<Value> newOperands;
+        for (Value operand : def->getOperands())
+          newOperands.push_back(newValues.lookup(operand.getDefiningOp()));
+        Operation *newOp =
+            rewriter.create(def->getLoc(), def->getName().getIdentifier(),
+                            newOperands, TypeRange(newType), attrs, {}, {});
+        newValue = newOp->getResult(0);
+      }
+      newValues[def] = newValue;
+    }
+    rewriter.modifyOpInPlace(op, [&] {
+      op.getOperandMutable().assign(
+          newValues.lookup(op.getOperand().getDefiningOp()));
+      op.setBroadcastDimensions(newBroadcastDims);
+    });
+    return success();
+  }
+
   LogicalResult matchAndRewriteImpl(stablehlo::BroadcastInDimOp op,
                                     PatternRewriter &rewriter) const {
     DenseElementsAttr inp;
@@ -11885,7 +11982,7 @@ struct BroadcastInDimSimplify
       return success();
     }
 
-    return failure();
+    return dropInvariantDims(op, rewriter);
   }
 };
 
