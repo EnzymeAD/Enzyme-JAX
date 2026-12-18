@@ -21,6 +21,8 @@
 #include "stablehlo/dialect/ChloOps.h"
 #include "stablehlo/dialect/StablehloOps.h"
 
+#include "llvm/ADT/TypeSwitch.h"
+
 using namespace mlir;
 using namespace mlir::poseidon;
 
@@ -403,6 +405,69 @@ struct StableHLOFPCore : public FPCoreDialectInterface {
     return stablehlo::ConvertOp::create(
         builder, loc, cast<RankedTensorType>(value.getType()).clone(type),
         value);
+  }
+
+  // The lowest bit of each element of a stablehlo.rng_bit_generator of the
+  // THREE_FRY algorithm from the state [seed, 0].
+  Value buildRandomSigns(OpBuilder &builder, Location loc,
+                         RankedTensorType type, uint64_t seed) const override {
+    auto u64 =
+        IntegerType::get(builder.getContext(), 64, IntegerType::Unsigned);
+    auto stateType = RankedTensorType::get({2}, u64);
+    auto bitsType = type.clone(u64);
+    Value state = stablehlo::ConstantOp::create(
+        builder, loc,
+        DenseElementsAttr::get(stateType, {APInt(64, seed), APInt(64, 0)}));
+    auto bits = stablehlo::RngBitGeneratorOp::create(
+        builder, loc, stateType, bitsType,
+        stablehlo::RngAlgorithmAttr::get(builder.getContext(),
+                                         stablehlo::RngAlgorithm::THREE_FRY),
+        state);
+    Value one = stablehlo::ConstantOp::create(
+        builder, loc, DenseElementsAttr::get(bitsType, APInt(64, 1)));
+    Value set = stablehlo::CompareOp::create(
+        builder, loc,
+        stablehlo::AndOp::create(builder, loc, bits.getOutput(), one), one,
+        stablehlo::ComparisonDirection::EQ,
+        stablehlo::ComparisonType::UNSIGNED);
+    Type element = type.getElementType();
+    auto sign = [&](double value) -> Value {
+      return stablehlo::ConstantOp::create(
+          builder, loc,
+          DenseElementsAttr::get(type, builder.getFloatAttr(element, value)));
+    };
+    return stablehlo::SelectOp::create(builder, loc, set, sign(1.0),
+                                       sign(-1.0));
+  }
+
+  // A FLOAT or TOTALORDER comparison orders two values of a narrower float
+  // type as it orders them widened.
+  SmallVector<unsigned> getCarriedOperands(Operation *op) const override {
+    using Operands = SmallVector<unsigned>;
+    return llvm::TypeSwitch<Operation *, Operands>(op)
+        .Case<stablehlo::SliceOp, stablehlo::DynamicSliceOp,
+              stablehlo::ReshapeOp, stablehlo::BroadcastInDimOp,
+              stablehlo::TransposeOp, stablehlo::ReverseOp>(
+            [](auto) { return Operands{0}; })
+        .Case<stablehlo::PadOp, stablehlo::DynamicUpdateSliceOp>([](auto) {
+          return Operands{0, 1};
+        })
+        .Case<stablehlo::SelectOp>([](auto) {
+          return Operands{1, 2};
+        })
+        .Case<stablehlo::ConcatenateOp>([](stablehlo::ConcatenateOp concat) {
+          return llvm::to_vector(
+              llvm::seq<unsigned>(0, concat->getNumOperands()));
+        })
+        .Case<stablehlo::CompareOp>([](stablehlo::CompareOp compare) {
+          std::optional<stablehlo::ComparisonType> type =
+              compare.getCompareType();
+          if (type && *type != stablehlo::ComparisonType::FLOAT &&
+              *type != stablehlo::ComparisonType::TOTALORDER)
+            return Operands();
+          return Operands{0, 1};
+        })
+        .Default([](Operation *) { return Operands(); });
   }
 };
 
