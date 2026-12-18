@@ -1203,7 +1203,8 @@ CudaGetStreamExecutorDeviceDescription(int32_t device_id) {
   cudaGetDeviceProperties(&props, device_id);
 
   device_description->set_gpu_compute_capability(
-      stream_executor::CudaComputeCapability(props.major, props.minor));
+      stream_executor::GpuComputeCapability(
+          stream_executor::CudaComputeCapability(props.major, props.minor)));
 
   device_description->set_threads_per_block_limit(props.maxThreadsPerBlock);
   device_description->set_threads_per_warp(props.warpSize);
