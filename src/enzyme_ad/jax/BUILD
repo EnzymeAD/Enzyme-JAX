@@ -1109,6 +1109,14 @@ cc_library(
 )
 
 cc_library(
+    name = "TargetPolicy",
+    hdrs = ["TargetPolicy.h"],
+    deps = [
+        "@llvm-project//llvm:Support",
+    ],
+)
+
+cc_library(
     name = "EnzymeXLADialect",
     srcs = [
         "Dialect/Dialect.cpp",
@@ -1166,6 +1174,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":EnzymeXLADialect",
+        ":TargetPolicy",
         "//src/enzyme_ad/jax/Dialect/Comm:CommDialect",
         "@com_google_absl//absl/strings",
         "@llvm-project//llvm:Support",
@@ -1708,6 +1717,7 @@ cc_library(
         ":RaisingTransformOpsIncGen",
         ":RaisingTransformPatternsIncGen",
         ":StablehloOptPatternsIncGen",
+        ":TargetPolicy",
         ":TesseraAttrsIncGen",
         ":TesseraDialectIncGen",
         ":TesseraOpsIncGen",

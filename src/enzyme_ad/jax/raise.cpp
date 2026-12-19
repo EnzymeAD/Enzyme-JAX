@@ -231,7 +231,7 @@ extern "C" std::string runLLVMToMLIRRoundTrip(std::string input,
       if (options->specializeIntScalars)
         pass_pipeline += " specialize_int_scalars=true";
       pass_pipeline += "}," + canonicalize + ",arith-raise{stablehlo=true},"
-      "cse,enzyme-hlo-opt," + canonicalize + ","
+      "cse,enzyme-hlo-opt{backend=" + backend + "}," + canonicalize + ","
       "symbol-dce";
       pass_pipeline += ",xla-megakernelize,symbol-dce";
       if (outfile.size() && getenv("EXPORT_REACTANT")) {

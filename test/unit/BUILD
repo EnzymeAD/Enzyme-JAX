@@ -41,3 +41,14 @@ cc_test(
         "@stablehlo//:stablehlo_ops",
     ],
 )
+
+cc_test(
+    name = "enzyme_xla_capi_test",
+    size = "small",
+    srcs = ["EnzymeXLACAPITest.cpp"],
+    deps = [
+        "//src/enzyme_ad/jax:CInterface",
+        "//src/enzyme_ad/jax:TargetPolicy",
+        "@com_google_googletest//:gtest_main",
+    ],
+)

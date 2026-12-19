@@ -9,11 +9,13 @@
 
 #include "mlir/CAPI/IR.h"
 #include "mlir/CAPI/Support.h"
+#include "llvm/ADT/StringRef.h"
 
 #include "src/enzyme_ad/jax/Dialect/Comm/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Comm/Ops.h"
 #include "src/enzyme_ad/jax/Dialect/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
+#include "src/enzyme_ad/jax/TargetPolicy.h"
 
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
@@ -856,7 +858,14 @@ static void addLICMPasses(std::vector<std::string> &list,
 }
 
 static void addPadPasses(std::vector<std::string> &list,
-                         int64_t maxConstThreshold, bool enableLICM) {
+                         int64_t maxConstThreshold, bool enableLICM,
+                         bool skipMinorDimPadToConcat) {
+  auto addPadToConcat = [&](const char *name) {
+    if (skipMinorDimPadToConcat)
+      list.push_back(passWithBenefitAndArg(name, 1, 1));
+    else
+      list.push_back(absl::StrCat(name, "<1>"));
+  };
   list.push_back("extend_pad");
   list.push_back("dus_pad");
   list.push_back("cse_pad<16>");
@@ -867,7 +876,7 @@ static void addPadPasses(std::vector<std::string> &list,
   list.push_back("slice_pad<1>");
   list.push_back("pad_reshape_pad<1>");
   list.push_back("pad_pad<1>");
-  list.push_back("add_pad_pad_to_concat<1>");
+  addPadToConcat("add_pad_pad_to_concat");
   list.push_back("concat_pad<1>");
   list.push_back("reduce_pad<1>");
   list.push_back("broadcast_pad<1>");
@@ -875,8 +884,8 @@ static void addPadPasses(std::vector<std::string> &list,
   list.push_back("mul_zero_pad<1>");
   list.push_back("div_zero_pad<1>");
   list.push_back("binop_const_reshape_pad<1>");
-  list.push_back("binop_pad_to_concat_add<1>");
-  list.push_back("binop_pad_to_concat_mul<1>");
+  addPadToConcat("binop_pad_to_concat_add");
+  addPadToConcat("binop_pad_to_concat_mul");
   list.push_back("binop_const_pad_add<1>");
   list.push_back("binop_const_pad_subtract<1>");
   list.push_back("binop_const_pad_mul<1>");
@@ -1136,6 +1145,45 @@ static char *strdupCopy(const std::string &s) {
 void enzymexlaGetTransformPassesList(
     const EnzymeXLATransformPassesOptions *options, char **mainPasses,
     char **lowerPasses) {
+  enzymexlaGetTransformPassesListForTarget(options, /*target=*/nullptr,
+                                           mainPasses, lowerPasses);
+}
+
+bool enzymexlaGetTransformPassesListForTarget(
+    const EnzymeXLATransformPassesOptions *options,
+    const EnzymeXLATransformPassesTargetOptions *target, char **mainPasses,
+    char **lowerPasses) {
+  if (mainPasses)
+    *mainPasses = nullptr;
+  if (lowerPasses)
+    *lowerPasses = nullptr;
+  if (!options || !mainPasses || !lowerPasses)
+    return false;
+  if (options->num_excluded_passes > 0) {
+    if (!options->excluded_passes)
+      return false;
+    for (size_t i = 0; i < options->num_excluded_passes; ++i) {
+      if (!options->excluded_passes[i])
+        return false;
+    }
+  }
+
+  llvm::StringRef backend;
+  bool preAD = false;
+  if (target) {
+    if (target->version != ENZYMEXLA_TRANSFORM_TARGET_OPTIONS_VERSION_1)
+      return false;
+    constexpr uint32_t kKnownFlags = ENZYMEXLA_TRANSFORM_FLAG_PRE_AD;
+    if ((target->flags & ~kKnownFlags) != 0)
+      return false;
+    preAD = (target->flags & ENZYMEXLA_TRANSFORM_FLAG_PRE_AD) != 0;
+    if (target->backend)
+      backend = target->backend;
+  }
+
+  mlir::enzymexla::TargetPolicy policy =
+      mlir::enzymexla::getTargetPolicy(backend, preAD);
+
   std::vector<std::string> list;
   int64_t maxConst = options->max_constant_threshold;
   int64_t whileUnroll = options->while_unroll_threshold;
@@ -1199,7 +1247,8 @@ void enzymexlaGetTransformPassesList(
 
   // Pad passes
   if (options->enable_pad_optimization_passes) {
-    addPadPasses(list, maxConst, options->enable_licm_optimization_passes);
+    addPadPasses(list, maxConst, options->enable_licm_optimization_passes,
+                 policy.skipMinorDimPadToConcat);
   }
 
   // Constant propagation
@@ -1262,11 +1311,19 @@ void enzymexlaGetTransformPassesList(
     addLowerCommsPasses(lowerList);
   }
 
-  // Exclude passes by base name (everything before the first '(' or '<').
-  if (options->num_excluded_passes > 0) {
-    std::unordered_set<std::string> excluded(options->excluded_passes,
-                                             options->excluded_passes +
-                                                 options->num_excluded_passes);
+  // Exclude passes by base name (everything before the first '(' or '<'),
+  // including target-suppressed select-to-concat/DUS patterns.
+  if (options->num_excluded_passes > 0 || !policy.enableSelectToConcat) {
+    std::unordered_set<std::string> excluded;
+    if (options->num_excluded_passes > 0) {
+      excluded.insert(options->excluded_passes,
+                      options->excluded_passes + options->num_excluded_passes);
+    }
+    if (!policy.enableSelectToConcat) {
+      excluded.insert("select_comp_iota_const_simplify");
+      excluded.insert("select_comp_iota_to_dus");
+      excluded.insert("select_pad_to_dus");
+    }
     auto baseName = [](const std::string &pass) -> std::string {
       auto end = pass.find_first_of("(<");
       return end == std::string::npos ? pass : pass.substr(0, end);
@@ -1287,6 +1344,14 @@ void enzymexlaGetTransformPassesList(
 
   *mainPasses = strdupCopy(mainStr);
   *lowerPasses = strdupCopy(lowerStr);
+  if (!*mainPasses || !*lowerPasses) {
+    free(*mainPasses);
+    free(*lowerPasses);
+    *mainPasses = nullptr;
+    *lowerPasses = nullptr;
+    return false;
+  }
+  return true;
 }
 
 void enzymexlaFreeTransformPassesList(char *passes) { free(passes); }

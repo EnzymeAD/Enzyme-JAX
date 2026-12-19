@@ -39,6 +39,7 @@
 #include "src/enzyme_ad/jax/Implementations/WhileLoopInfo.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeHLOPatterns.h"
 #include "src/enzyme_ad/jax/Passes/Passes.h"
+#include "src/enzyme_ad/jax/TargetPolicy.h"
 #include "src/enzyme_ad/jax/Utils.h"
 #include "stablehlo/dialect/Base.h"
 #include "stablehlo/dialect/ChloOps.h"
@@ -7307,11 +7308,26 @@ static bool readBySlicesLeavingSomeUnread(Operation *root, int64_t dim) {
 
 %1193 = arith.addf %1191, %1192 : tensor<2xf32>
 */
+/// Returns true if `dim` is the innermost (contiguous) non-unit dimension of
+/// `shape` (i.e., every trailing dimension after `dim` has static extent 1).
+/// Under row-major layout, concatenating along such a dimension splices
+/// contiguous spans (e.g., dim 0 of `tensor<4xf32>` or `tensor<4x1xf32>`, and
+/// dim 1 of `tensor<4x4xf32>` or `tensor<1x4xf32>`).
+static bool isMinorMostDim(ArrayRef<int64_t> shape, int64_t dim) {
+  return llvm::all_of(shape.drop_front(dim + 1),
+                      [](int64_t extent) { return extent == 1; });
+}
+
 template <typename T>
 struct BinopPadToConcat final
     : CheckedOpRewritePattern<T, BinopPadToConcat<T>> {
-  using CheckedOpRewritePattern<T,
-                                BinopPadToConcat<T>>::CheckedOpRewritePattern;
+  /// Whether to skip concatenating along the innermost non-unit dimension.
+  bool skipMinorDim = false;
+
+  BinopPadToConcat(bool skipMinorDim, MLIRContext *context,
+                   PatternBenefit benefit = 1)
+      : CheckedOpRewritePattern<T, BinopPadToConcat<T>>(context, benefit),
+        skipMinorDim(skipMinorDim) {}
 
   LogicalResult matchAndRewriteImpl(T op, PatternRewriter &rewriter) const {
     auto type = dyn_cast<RankedTensorType>(op.getType());
@@ -7368,6 +7384,11 @@ struct BinopPadToConcat final
             lhs.getOperand().getType().getShape()[idxs[0]] * 2 <=
                 type.getShape()[idxs[0]]) {
           auto idx = idxs[0];
+          // Skip concatenating along the innermost non-unit dimension when
+          // requested by target policy.
+          if (skipMinorDim &&
+              isMinorMostDim(type.getShape(), static_cast<int64_t>(idx)))
+            continue;
           int64_t size = type.getShape()[idx];
           int64_t midStart = lhs.getEdgePaddingLow()[idx];
           int64_t midLimit = size - lhs.getEdgePaddingHigh()[idx];
@@ -16341,8 +16362,14 @@ struct BinopPadPad : public CheckedOpRewritePattern<T, BinopPadPad<T>> {
 
 struct AddPadPadToConcat
     : public CheckedOpRewritePattern<stablehlo::AddOp, AddPadPadToConcat> {
-  using CheckedOpRewritePattern<stablehlo::AddOp,
-                                AddPadPadToConcat>::CheckedOpRewritePattern;
+  /// Whether to skip concatenating along the innermost non-unit dimension.
+  bool skipMinorDim = false;
+
+  AddPadPadToConcat(bool skipMinorDim, MLIRContext *context,
+                    PatternBenefit benefit = 1)
+      : CheckedOpRewritePattern<stablehlo::AddOp, AddPadPadToConcat>(context,
+                                                                     benefit),
+        skipMinorDim(skipMinorDim) {}
 
   LogicalResult matchAndRewriteImpl(stablehlo::AddOp op,
                                     PatternRewriter &rewriter) const {
@@ -16360,7 +16387,8 @@ struct AddPadPadToConcat
     if (!matchPattern(pad2.getPaddingValue(), m_AnyZeroFloat()))
       return failure();
 
-    for (auto en : llvm::enumerate(op.getType().getShape())) {
+    ArrayRef<int64_t> outShape = op.getType().getShape();
+    for (auto en : llvm::enumerate(outShape)) {
       auto h1 = pad1.getEdgePaddingHigh()[en.index()];
       auto h2 = pad2.getEdgePaddingHigh()[en.index()];
 
@@ -16372,9 +16400,16 @@ struct AddPadPadToConcat
       if (pad2.getInteriorPadding()[en.index()])
         continue;
 
+      // Only guard concatenate-producing branches on the innermost non-unit
+      // dimension; overlapping containment branches below rewrite to
+      // pad(add(...)) without introducing concatenate.
+      bool allowConcatDim =
+          !skipMinorDim ||
+          !isMinorMostDim(outShape, static_cast<int64_t>(en.index()));
+
       //  pad1: [ 0s ][ 0s   ][ data ][ 0s ]
       //  pad2: [ 0s ][ data ][ 0s   ][ 0s ]
-      if (h2 == h1 + p1) {
+      if (allowConcatDim && h2 == h1 + p1) {
         bool legal = true;
         for (auto en2 : llvm::enumerate(op.getType().getShape())) {
           if (en2.index() == en.index())
@@ -16408,7 +16443,7 @@ struct AddPadPadToConcat
 
       //  pad2: [ 0s ][ 0s   ][ data ][ 0s ]
       //  pad1: [ 0s ][ data ][ 0s   ][ 0s ]
-      if (h1 == h2 + p2) {
+      if (allowConcatDim && h1 == h2 + p2) {
         bool legal = true;
         for (auto en2 : llvm::enumerate(op.getType().getShape())) {
           if (en2.index() == en.index())
@@ -49253,6 +49288,7 @@ struct EnzymeHLOOptPass
 
   void runOnOperation() override {
     auto context = getOperation()->getContext();
+    enzymexla::TargetPolicy policy = enzymexla::getTargetPolicy(backend);
 
     enzyme::BlockOpOrder blockOrder;
     RewritePatternSet patterns(context);
@@ -49403,8 +49439,9 @@ struct EnzymeHLOOptPass
         context, PatternBenefit(1), /*allowPartial=*/true);
 
     patterns.add<BinopPadToConcat<stablehlo::AddOp>,
-                 BinopPadToConcat<stablehlo::MulOp>, ConcatPad,
-                 PadConcatToConcatPad, SliceSelect, PadReduceWindow,
+                 BinopPadToConcat<stablehlo::MulOp>>(
+        policy.skipMinorDimPadToConcat, context);
+    patterns.add<ConcatPad, PadConcatToConcatPad, SliceSelect, PadReduceWindow,
                  ConvolutionPad>(context);
 
     if (passses & 512) {
@@ -49439,13 +49476,15 @@ struct EnzymeHLOOptPass
                    BinopConstPad<stablehlo::MulOp>,
                    BinopConstPad<stablehlo::DivOp>>(context);
 
-    if (passses & 16)
+    if (passses & 16) {
+      patterns.add<AddPadPadToConcat>(policy.skipMinorDimPadToConcat, context);
       patterns.add<
-          BinopBinopPadPad<stablehlo::AddOp>, AddPadPadToConcat,
+          BinopBinopPadPad<stablehlo::AddOp>,
           BinopBinopPadPad<stablehlo::MulOp>, BinopPadPad<stablehlo::AddOp>,
           BinopPadPad<stablehlo::SubtractOp>, BinopPadPad<stablehlo::MulOp>,
           BinopPadPad<stablehlo::DivOp>, BinopPadPad<stablehlo::MinOp>,
           BinopPadPad<stablehlo::MaxOp>>(context);
+    }
 
     if (passses & 32)
       patterns
@@ -49664,10 +49703,17 @@ struct EnzymeHLOOptPass
         NoopReduceOpCanon,
         ReduceConstProp,
         RealOpCanon,
-        ReshapeOpCanon,
-        SelectCompIotaConstToDUS,
-        SelectCompIotaConstSimplify,
-        SelectPadToDUS,
+        ReshapeOpCanon
+      >(context);
+    // clang-format on
+
+    if (policy.enableSelectToConcat) {
+      patterns.add<SelectCompIotaConstToDUS, SelectCompIotaConstSimplify,
+                   SelectPadToDUS>(context);
+    }
+
+    // clang-format off
+    patterns.add<
         SelectSelectSameCond,
         SelectSelectNegCond,
         SelectToLogical,
