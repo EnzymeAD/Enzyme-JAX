@@ -49,6 +49,8 @@
 #include "src/enzyme_ad/jax/Passes/JITCallOrdering.h"
 #include "src/enzyme_ad/jax/Utils.h"
 
+#include "shardy/dialect/sdy/ir/constants.h"
+#include "shardy/dialect/sdy/ir/dialect.h"
 #include "stablehlo/dialect/ChloOps.h"
 #include "stablehlo/dialect/StablehloOps.h"
 
@@ -123,10 +125,11 @@ gpu::ObjectAttr getSelectedObject(gpu::BinaryOp op) {
 
 } // namespace
 
-// Entry point of a jitted call: `run(buffers)`, or `run(buffers, stream)` when
-// the call needs the stream it is executed on (see `enzymexla.get_stream`).
+// Entry point of a jitted call: `run(buffers, dims)`, or
+// `run(buffers, dims, stream)` when the call needs the stream it is executed on
+// (see `enzymexla.get_stream`).
 struct CallInfo {
-  void (*run)(void *, void *);
+  void (*run)(const void **, const int64_t *const *, void *);
 };
 
 llvm::StringMap<CallInfo> jitkernels;
@@ -320,7 +323,8 @@ CallInfo CompileHostModule(mlir::ModuleOp modOp, bool dump_final_module) {
 
   auto ptr = (void *)Entry->getValue();
 
-  return CallInfo{(void (*)(void *, void *))ptr};
+  return CallInfo{
+      (void (*)(const void **, const int64_t *const *, void *))ptr};
 }
 
 // Replaces `enzymexla.get_stream` (and the casts convert-polygeist-to-llvm left
@@ -333,7 +337,7 @@ static LogicalResult replaceGetStreamOpsWithStreamArg(mlir::ModuleOp submod) {
     if (!pfunc || pfunc.getName() != "entry")
       return op.emitError("enzymexla.get_stream must be used directly in the "
                           "body of the jitted function");
-    mlir::Value stream = pfunc.getBody().front().getArgument(1);
+    mlir::Value stream = pfunc.getBody().front().getArgument(2);
     for (auto u : llvm::make_early_inc_range(op.getResult().getUsers())) {
       if (auto ur = dyn_cast<UnrealizedConversionCastOp>(u)) {
         if (ur->getResult(0).getType() != stream.getType())
@@ -351,12 +355,153 @@ static LogicalResult replaceGetStreamOpsWithStreamArg(mlir::ModuleOp submod) {
   return success();
 }
 
+// Replaces `enzymexla.get_arg_dim` ops inside `entry` with loads from the
+// `dims` metadata pointer passed as argument 1 of `entry`.
+static LogicalResult
+replaceGetArgDimOpsWithDimsArg(mlir::ModuleOp submod,
+                               const DenseMap<Value, unsigned> &argValToIndex) {
+  SmallVector<enzymexla::GetArgDimOp> dimOps;
+  submod.walk([&](enzymexla::GetArgDimOp op) { dimOps.push_back(op); });
+  for (auto op : dimOps) {
+    auto pfunc = op->getParentOfType<LLVM::LLVMFuncOp>();
+    if (!pfunc || pfunc.getName() != "entry")
+      return op.emitError("enzymexla.get_arg_dim must be used directly in the "
+                          "body of the jitted function");
+    Value argVal = op.getArg();
+    while (true) {
+      if (auto cast = argVal.getDefiningOp<LLVM::AddrSpaceCastOp>()) {
+        argVal = cast.getArg();
+      } else if (auto ur = argVal.getDefiningOp<UnrealizedConversionCastOp>();
+                 ur && ur.getNumOperands() == 1) {
+        argVal = ur.getOperand(0);
+      } else {
+        break;
+      }
+    }
+    auto it = argValToIndex.find(argVal);
+    if (it == argValToIndex.end())
+      return op.emitError(
+          "enzymexla.get_arg_dim operand must be an argument of the jitted "
+          "function");
+    OpBuilder builder(op);
+    auto ptrty = LLVM::LLVMPointerType::get(builder.getContext());
+    auto i64ty = builder.getI64Type();
+    Value dims = pfunc.getBody().front().getArgument(1);
+    LLVM::GEPArg argIdx[1] = {static_cast<int32_t>(it->second)};
+    auto dimPtrPtr = LLVM::GEPOp::create(builder, op.getLoc(), ptrty, ptrty,
+                                         dims, argIdx,
+                                         LLVM::GEPNoWrapFlags::inbounds);
+    auto dimPtr =
+        LLVM::LoadOp::create(builder, op.getLoc(), ptrty, dimPtrPtr);
+    LLVM::GEPArg dimIdx[1] = {static_cast<int32_t>(op.getDim())};
+    auto elemPtr = LLVM::GEPOp::create(builder, op.getLoc(), ptrty, i64ty,
+                                       dimPtr, dimIdx,
+                                       LLVM::GEPNoWrapFlags::inbounds);
+    auto dimVal = LLVM::LoadOp::create(builder, op.getLoc(), i64ty, elemPtr);
+    op.getResult().replaceAllUsesWith(dimVal);
+    op.erase();
+  }
+  return success();
+}
+
+struct BatchPartitionMetadata {
+  int64_t numBatchDims;
+  SmallVector<int64_t> batchedOperands;
+};
+
+// Extracts leading batch dimensions and batched operand indices from a custom
+// `sdy.sharding_rule` attached to a batched `JITCallOp`.
+static std::optional<BatchPartitionMetadata>
+extractBatchMetadataFromShardingRule(sdy::OpShardingRuleAttr rule) {
+  if (!rule || rule.getOperandMappings().empty() ||
+      rule.getResultMappings().empty())
+    return std::nullopt;
+
+  auto operandMappings = rule.getOperandMappings();
+  auto resultMappings = rule.getResultMappings();
+
+  int64_t numBatchDims = 0;
+  for (int64_t f = 0, e = rule.getNumFactors(); f < e; ++f) {
+    if (!rule.isPassThroughFactor(f) || rule.isBlockedPropagationFactor(f))
+      break;
+    bool inAllResults = llvm::all_of(resultMappings, [&](sdy::TensorMappingAttr m) {
+      if (m.getRank() <= f)
+        return false;
+      auto factors = m.getDimMappings()[f].getFactorIndices();
+      return factors.size() == 1 && factors[0] == f;
+    });
+    if (!inAllResults)
+      break;
+    bool inSomeOperand =
+        llvm::any_of(operandMappings, [&](sdy::TensorMappingAttr m) {
+          if (m.getRank() <= f)
+            return false;
+          auto factors = m.getDimMappings()[f].getFactorIndices();
+          return factors.size() == 1 && factors[0] == f;
+        });
+    if (!inSomeOperand)
+      break;
+    ++numBatchDims;
+  }
+  if (numBatchDims == 0)
+    return std::nullopt;
+
+  // Verify every result has batch factors 0..numBatchDims-1 on its leading dims
+  // and nowhere else.
+  for (sdy::TensorMappingAttr m : resultMappings) {
+    if (m.getRank() < numBatchDims)
+      return std::nullopt;
+    for (int64_t d = 0; d < numBatchDims; ++d) {
+      auto factors = m.getDimMappings()[d].getFactorIndices();
+      if (factors.size() != 1 || factors[0] != d)
+        return std::nullopt;
+    }
+    for (int64_t d = numBatchDims; d < m.getRank(); ++d) {
+      for (int64_t f : m.getDimMappings()[d].getFactorIndices())
+        if (f < numBatchDims)
+          return std::nullopt;
+    }
+  }
+
+  // Classify each operand as either batched (leading dims 0..numBatchDims-1) or
+  // invariant (no batch factors anywhere).
+  SmallVector<int64_t> batchedOperands;
+  for (auto [idx, m] : llvm::enumerate(operandMappings)) {
+    bool matchesLeading = m.getRank() >= numBatchDims;
+    for (int64_t d = 0; d < numBatchDims && matchesLeading; ++d) {
+      auto factors = m.getDimMappings()[d].getFactorIndices();
+      if (factors.size() != 1 || factors[0] != d)
+        matchesLeading = false;
+    }
+    if (matchesLeading) {
+      for (int64_t d = numBatchDims; d < m.getRank(); ++d) {
+        for (int64_t f : m.getDimMappings()[d].getFactorIndices())
+          if (f < numBatchDims)
+            return std::nullopt;
+      }
+      batchedOperands.push_back(idx);
+    } else {
+      for (int64_t d = 0; d < m.getRank(); ++d) {
+        for (int64_t f : m.getDimMappings()[d].getFactorIndices())
+          if (f < numBatchDims)
+            return std::nullopt;
+      }
+    }
+  }
+
+  if (batchedOperands.empty())
+    return std::nullopt;
+
+  return BatchPartitionMetadata{numBatchDims, std::move(batchedOperands)};
+}
+
 CallInfo CompileCall(SymbolTableCollection &symbolTable, mlir::Location loc,
                      FunctionOpInterface op, bool jit, bool returnPtr,
-                     bool dump_final_module, bool &usesStream) {
+                     bool dump_final_module, bool &usesStream, bool &errored) {
   if (!isa<LLVM::LLVMFuncOp>(op)) {
     op.emitError("jitted function must be lowered to llvm.func (e.g. by "
                  "convert-polygeist-to-llvm) before lower-jit");
+    errored = true;
     return {};
   }
 
@@ -453,7 +598,7 @@ CallInfo CompileCall(SymbolTableCollection &symbolTable, mlir::Location loc,
 
   builder.setInsertionPointToEnd(&submod.getBodyRegion().front());
 
-  SmallVector<mlir::Type, 2> intys = {ptrty};
+  SmallVector<mlir::Type, 3> intys = {ptrty, ptrty};
   if (usesStream)
     intys.push_back(ptrty);
   Type retty =
@@ -481,6 +626,7 @@ CallInfo CompileCall(SymbolTableCollection &symbolTable, mlir::Location loc,
   }
 
   IRMapping map;
+  DenseMap<Value, unsigned> argValToIndex;
   for (auto &&[oldarg, newarg] : zip(op.getArguments(), arguments)) {
     Value newval = newarg;
 
@@ -493,6 +639,7 @@ CallInfo CompileCall(SymbolTableCollection &symbolTable, mlir::Location loc,
     }
 
     map.map(oldarg, newval);
+    argValToIndex[newval] = oldarg.getArgNumber();
   }
 
   op.getFunctionBody().cloneInto(&func.getBody(), map);
@@ -502,6 +649,12 @@ CallInfo CompileCall(SymbolTableCollection &symbolTable, mlir::Location loc,
                                     second->getOperations());
 
   second->erase();
+
+  if (failed(replaceGetArgDimOpsWithDimsArg(submod, argValToIndex))) {
+    submod.erase();
+    errored = true;
+    return {};
+  }
 
   // Reaching an unreachable (e.g. after a device `exit`) ends the call.
   func.getBody().walk([&](LLVM::UnreachableOp op) {
@@ -672,10 +825,17 @@ struct LowerJITPass
       }
 
       auto [it, inserted] = compiledCallees.try_emplace(fn, CompiledCallee{});
-      if (inserted)
+      if (inserted) {
+        bool compileErrored = false;
         it->second.info =
             CompileCall(symbolTable, op.getLoc(), fn, jit, hasReturn,
-                        dump_final_module, it->second.usesStream);
+                        dump_final_module, it->second.usesStream,
+                        compileErrored);
+        if (compileErrored) {
+          failed = true;
+          return;
+        }
+      }
       CallInfo cdata = it->second.info;
       bool usesStream = it->second.usesStream;
 
@@ -717,6 +877,36 @@ struct LowerJITPass
               mlir::stablehlo::CustomCallApiVersion::API_VERSION_TYPED_FFI),
           /*calledcomputations*/ nullptr, operand_layouts, result_layouts,
           output_operand_aliases, /*result_tilings*/ nullptr);
+
+      if (auto shardingAttr = op->getAttr(sdy::kShardingAttr))
+        replacement->setAttr(sdy::kShardingAttr, shardingAttr);
+
+      if (auto rule =
+              op->getAttrOfType<sdy::OpShardingRuleAttr>(sdy::kShardingRuleAttr)) {
+        replacement->setAttr(sdy::kShardingRuleAttr, rule);
+        if (!hasSideEffectAttr.getValue()) {
+          if (auto batchMeta = extractBatchMetadataFromShardingRule(rule)) {
+            NamedAttrList frontendAttrs;
+            if (auto existing = op->getAttrOfType<DictionaryAttr>(
+                    "mhlo.frontend_attributes"))
+              frontendAttrs.assign(existing.getValue());
+            frontendAttrs.set(
+                "enzymexla.num_batch_dims",
+                rewriter.getStringAttr(
+                    std::to_string(batchMeta->numBatchDims)));
+            std::string batchedOpsStr;
+            llvm::raw_string_ostream os(batchedOpsStr);
+            llvm::interleave(batchMeta->batchedOperands, os, ",");
+            frontendAttrs.set("enzymexla.batched_operands",
+                              rewriter.getStringAttr(batchedOpsStr));
+            replacement->setAttr("mhlo.frontend_attributes",
+                                 frontendAttrs.getDictionary(op.getContext()));
+          }
+        }
+      } else if (auto existing = op->getAttrOfType<DictionaryAttr>(
+                     "mhlo.frontend_attributes")) {
+        replacement->setAttr("mhlo.frontend_attributes", existing);
+      }
 
       op.replaceAllUsesWith(replacement);
       op.erase();

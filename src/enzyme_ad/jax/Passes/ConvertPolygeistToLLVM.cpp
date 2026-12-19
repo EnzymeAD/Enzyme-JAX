@@ -601,6 +601,19 @@ struct LLVMOpLowering : public ConversionPattern {
   }
 };
 
+struct GetArgDimOpTypeConversion
+    : public ConvertOpToLLVMPattern<enzymexla::GetArgDimOp> {
+  using ConvertOpToLLVMPattern<enzymexla::GetArgDimOp>::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(enzymexla::GetArgDimOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<enzymexla::GetArgDimOp>(op, adaptor.getArg(),
+                                                        op.getDimAttr());
+    return success();
+  }
+};
+
 struct URLLVMOpLowering
     : public ConvertOpToLLVMPattern<UnrealizedConversionCastOp> {
   using ConvertOpToLLVMPattern<
@@ -5173,7 +5186,7 @@ struct ConvertPolygeistToLLVMPass
     patterns
         .add<LLVMOpLowering, GlobalOpTypeConversion, ReturnOpTypeConversion>(
             converter);
-    patterns.add<URLLVMOpLowering>(converter);
+    patterns.add<URLLVMOpLowering, GetArgDimOpTypeConversion>(converter);
 
     // Legality callback for operations that checks whether their operand and
     // results types are converted.
@@ -5201,6 +5214,7 @@ struct ConvertPolygeistToLLVMPass
     configureOpenMPToLLVMConversionLegality(target, converter);
     target.addIllegalOp<scf::ForOp, scf::IfOp, scf::ParallelOp, scf::WhileOp,
                         scf::ExecuteRegionOp, func::FuncOp>();
+    target.addDynamicallyLegalOp<enzymexla::GetArgDimOp>(areAllTypesConverted);
     target.addDynamicallyLegalDialect<LLVM::LLVMDialect>(areAllTypesConverted);
     target.addDynamicallyLegalOp<LLVM::GlobalOp>(
         [conv](LLVM::GlobalOp op) -> std::optional<bool> {

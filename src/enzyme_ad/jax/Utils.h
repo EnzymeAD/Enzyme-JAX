@@ -92,6 +92,23 @@ homogeneousLeaves(Type type, const DataLayout &dataLayout,
 void commonLowerUpdateWithoutCorners(enzymexla::UpdateWithoutCornersOp extend,
                                      PatternRewriter &rewriter);
 
+/// Builds a custom `sdy.sharding_rule` whose leading `batchSizes.size()`
+/// dimensions are shared pass-through batch factors across all non-invariant
+/// operands and all results matching `batchSizes`, while all other dimensions
+/// receive distinct need-replication factors. Returns a null attribute if the
+/// operation has no batch dimensions, no batched operands/results, or non-static
+/// shaped types.
+sdy::OpShardingRuleAttr buildBatchShardingRule(
+    MLIRContext *ctx, TypeRange operandTypes, TypeRange resultTypes,
+    ArrayRef<int64_t> batchSizes, ArrayRef<bool> invariantOperands);
+
+/// Attaches a custom `sdy.sharding_rule` and `mhlo.frontend_attributes =
+/// {num_batch_dims = "..."}` to a batched `stablehlo.custom_call` (when
+/// `batchSizes` is non-empty and all operands have `batchSizes` as leading
+/// batch dimensions).
+void attachBatchShardingToCustomCall(Operation *op,
+                                     ArrayRef<int64_t> batchSizes);
+
 inline constexpr StringLiteral kSpmdInternalOpPrefix = "_SPMDInternalOp_";
 inline constexpr StringLiteral kSpmdInternalOpMultiRotate =
     "_SPMDInternalOp_MultiRotate";
