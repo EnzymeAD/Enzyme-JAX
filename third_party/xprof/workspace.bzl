@@ -2,7 +2,7 @@
 
 load("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
 
-XPROF_COMMIT = "b1c784fa44347221a10a603366aaae1ba246f7ec"
+XPROF_COMMIT = "81b7717aba600e880232a75298255c639ae28142"
 XPROF_SHA256 = ""
 
 def repo(repo_name = ""):
