@@ -2998,16 +2998,40 @@ mlir::LogicalResult WhileElementwiseReductionToReduce::matchAndRewriteImpl(
 mlir::LogicalResult
 RemoveLoopCarriedDependenciesFromWhileLoadOperations::matchAndRewriteImpl(
     stablehlo::WhileOp whileOp, PatternRewriter &rewriter) const {
-  auto info = WhileLoopInfo(whileOp);
-  auto computeInfoSuccess = info.computeInfo();
-  if (computeInfoSuccess.failed()) {
-    return computeInfoSuccess;
-  }
-
   auto &whileBody = whileOp.getBody().front();
   auto *term = whileBody.getTerminator();
   if (!term) {
     return failure();
+  }
+
+  // First collect loop-carried arguments fed back via a DynamicUpdateSliceOp
+  // chain so loops with no carried stores skip WhileLoopInfo entirely.
+  unsigned numArgs =
+      std::min<unsigned>({whileBody.getNumArguments(), term->getNumOperands(),
+                          whileOp.getNumOperands()});
+  SmallVector<std::pair<unsigned, Operation *>, 4> carriedArgs;
+  for (unsigned argNum = 0; argNum < numArgs; ++argNum) {
+    BlockArgument blockArg = whileBody.getArgument(argNum);
+    Operation *cur = term->getOperand(argNum).getDefiningOp();
+    while (auto dusOp =
+               dyn_cast_or_null<stablehlo::DynamicUpdateSliceOp>(cur)) {
+      if (dusOp->getBlock() != &whileBody)
+        break;
+      if (dusOp.getOperand() == blockArg) {
+        carriedArgs.push_back({argNum, dusOp});
+        break;
+      }
+      cur = dusOp.getOperand().getDefiningOp();
+    }
+  }
+  if (carriedArgs.empty()) {
+    return failure();
+  }
+
+  auto info = WhileLoopInfo(whileOp);
+  auto computeInfoSuccess = info.computeInfo();
+  if (computeInfoSuccess.failed()) {
+    return computeInfoSuccess;
   }
 
   struct RewriteCandidate {
@@ -3015,63 +3039,19 @@ RemoveLoopCarriedDependenciesFromWhileLoadOperations::matchAndRewriteImpl(
     SmallVector<int64_t> permutation;
   };
 
-  llvm::MapVector<unsigned, SmallVector<RewriteCandidate>> candidatesByArg;
   CarriedStoreCache carriedStores;
-
-  whileBody.walk([&](stablehlo::DynamicSliceOp dsOp) {
-    SmallVector<int64_t> permutation;
-    unsigned argNum;
-    if (isSelfLaneCarriedLoad(dsOp, whileOp, info, &permutation, &argNum,
-                              &carriedStores)) {
-      candidatesByArg[argNum].push_back({dsOp, std::move(permutation)});
-    }
-    return WalkResult::advance();
-  });
-
-  if (candidatesByArg.empty()) {
-    return failure();
-  }
-
   bool anyOpRewritten = false;
 
-  for (auto &[argNum, candidates] : candidatesByArg) {
-    if (argNum >= whileBody.getNumArguments() ||
-        argNum >= term->getNumOperands() ||
-        argNum >= whileOp.getNumOperands()) {
-      continue;
-    }
+  for (auto [argNum, baseDus] : carriedArgs) {
     BlockArgument blockArg = whileBody.getArgument(argNum);
 
-    // Find the base DynamicUpdateSliceOp in the terminator's update chain.
-    Operation *baseDus = nullptr;
-    Operation *cur = term->getOperand(argNum).getDefiningOp();
-    while (auto dusOp =
-               dyn_cast_or_null<stablehlo::DynamicUpdateSliceOp>(cur)) {
-      if (dusOp->getBlock() != &whileBody)
-        break;
-      if (dusOp.getOperand() == blockArg) {
-        baseDus = dusOp;
-        break;
-      }
-      cur = dusOp.getOperand().getDefiningOp();
-    }
-
-    if (!baseDus) {
-      continue;
-    }
-
-    DenseSet<Operation *> candidateDsOps;
-    for (auto &cand : candidates) {
-      candidateDsOps.insert(cand.dsOp.getOperation());
-    }
-
     // Verify that every use of blockArg (and any intermediate TransposeOps)
-    // is either the baseDus update operand or one of the candidate self-lane
-    // loads. If blockArg has any other use, it carries a cross-iteration
-    // dependency or other reference that cannot be eliminated, so reading
-    // from the loop operand would force a buffer copy without removing the
-    // loop-carried dependency.
+    // is either the baseDus update operand or a self-lane load. If blockArg
+    // has any other use, it carries a cross-iteration dependency or other
+    // reference that cannot be eliminated, so reading from the loop operand
+    // would force a buffer copy without removing the loop-carried dependency.
     bool allUsesAreBypassed = true;
+    SmallVector<RewriteCandidate> candidates;
     SmallVector<Value> worklist = {blockArg};
     DenseSet<Value> visited = {blockArg};
 
@@ -3095,8 +3075,15 @@ RemoveLoopCarriedDependenciesFromWhileLoadOperations::matchAndRewriteImpl(
           }
         }
         if (auto dsOp = dyn_cast<stablehlo::DynamicSliceOp>(user)) {
-          if (use.getOperandNumber() == 0 && candidateDsOps.contains(dsOp)) {
-            continue;
+          if (use.getOperandNumber() == 0) {
+            SmallVector<int64_t> permutation;
+            unsigned dsArgNum;
+            if (isSelfLaneCarriedLoad(dsOp, whileOp, info, &permutation,
+                                      &dsArgNum, &carriedStores) &&
+                dsArgNum == argNum) {
+              candidates.push_back({dsOp, std::move(permutation)});
+              continue;
+            }
           }
         }
         allUsesAreBypassed = false;
@@ -3107,7 +3094,7 @@ RemoveLoopCarriedDependenciesFromWhileLoadOperations::matchAndRewriteImpl(
       }
     }
 
-    if (!allUsesAreBypassed) {
+    if (!allUsesAreBypassed || candidates.empty()) {
       continue;
     }
 
