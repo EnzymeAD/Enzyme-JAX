@@ -2,8 +2,8 @@
 // RUN: enzymexlamlir-opt %s --enzyme-batch --enzyme | FileCheck %s --check-prefix=AD
 
 // `stablehlo.triangular_solve` natively takes leading batch dimensions with no
-// attribute changes, so `enzyme.batch` handles it via the default cloning path
-// in `EnzymeBatchPass` (see #152).
+// attribute changes, batched via `LeadingBatchOpInterface` (preserving
+// inherent properties and discardable attributes; see #152).
 module {
   func.func private @ts_ll(%A: tensor<2x2xf64>, %b: tensor<2x1xf64>) -> tensor<2x1xf64> {
     %x = "stablehlo.triangular_solve"(%A, %b) <{left_side = true, lower = true, transpose_a = #stablehlo<transpose NO_TRANSPOSE>, unit_diagonal = true}> : (tensor<2x2xf64>, tensor<2x1xf64>) -> tensor<2x1xf64>

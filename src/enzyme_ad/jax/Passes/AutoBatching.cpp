@@ -1236,13 +1236,6 @@ static bool isSelfLaneCarriedLoad(stablehlo::DynamicSliceOp dsOp,
                                /*argNumOut=*/nullptr, /*cache=*/nullptr);
 }
 
-// Ops that natively accept arbitrary leading batch dimensions with no attribute
-// updates, so EnzymeBatchPass's default cloning path batches them without a
-// dedicated BatchOpInterface.
-static bool isNativelyBatchable(Operation *op) {
-  return isa<stablehlo::TriangularSolveOp, stablehlo::CholeskyOp>(op);
-}
-
 // Ops that must not be handed to the batcher: either they are pure metadata
 // (a reshape costs nothing inside the loop) or their batched form lowers back
 // to a loop, which defeats the point.
@@ -1710,8 +1703,7 @@ struct HoistableSliceComputation {
           anyOpRewritten = true;
         }
       } else if ((dyn_cast<BatchOpInterface>(op) ||
-                  stablehlo::hasTraitElementwise(op) ||
-                  isNativelyBatchable(op)) &&
+                  stablehlo::hasTraitElementwise(op)) &&
                  op->getNumResults() == 1) {
         if (liftOperationByBatching(rewriter, whileOp, slices, op, *info,
                                     *invariance)) {
@@ -3941,8 +3933,8 @@ struct ParallelWhileBatcher {
              invariantElements(sc.getInputs()[0]) < 0))
           return failure();
       } else if (isa<enzymexla::WrapOp, enzymexla::ExtendOp,
-                     enzymexla::RotateOp>(&op) ||
-                 isNativelyBatchable(&op)) {
+                     enzymexla::RotateOp, stablehlo::TriangularSolveOp,
+                     stablehlo::CholeskyOp>(&op)) {
         // batched along the new leading dimension
         if (!llvm::all_of(op.getOperands(), broadcastable))
           return failure();

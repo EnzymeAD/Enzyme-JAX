@@ -341,6 +341,24 @@ struct SHLOGenericBatchOpInterface
   }
 };
 
+// Batching model for regionless ops that natively accept arbitrary leading
+// batch dimensions without modifying attributes or properties.
+template <typename OpTy>
+struct LeadingBatchOpInterface
+    : public BatchOpInterface::ExternalModel<LeadingBatchOpInterface<OpTy>,
+                                             OpTy> {
+  LogicalResult createBatch(Operation *src, OpBuilder &builder,
+                            IRMapping &mapper,
+                            ArrayRef<int64_t> batchSizes) const {
+    assert(src->getNumRegions() == 0 &&
+           "LeadingBatchOpInterface does not batch nested regions");
+    Operation *cloned = builder.clone(*src, mapper);
+    for (Value res : cloned->getResults())
+      res.setType(applyBatchSizes(res.getType(), batchSizes));
+    return success();
+  }
+};
+
 template <typename OpTy>
 struct HLOConstantOpBatchInterface
     : public BatchOpInterface::ExternalModel<HLOConstantOpBatchInterface<OpTy>,

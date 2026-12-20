@@ -1,8 +1,8 @@
 // RUN: enzymexlamlir-opt %s --enzyme-batch | FileCheck %s
 
 // `stablehlo.cholesky` natively takes leading batch dimensions with no
-// attribute changes, so `enzyme.batch` handles it via the default cloning path
-// in `EnzymeBatchPass` (see #152).
+// attribute changes, batched via `LeadingBatchOpInterface` (preserving
+// inherent properties and discardable attributes; see #152).
 module {
   func.func private @chol_lower(%A: tensor<2x2xf64>) -> tensor<2x2xf64> {
     %x = stablehlo.cholesky %A, lower = true : tensor<2x2xf64>
