@@ -11,9 +11,14 @@
 
 #if ENZYME_JAX_ENABLE_TRITON
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/ADT/SetVector.h"
 #endif
 
 namespace mlir::enzyme {
@@ -54,6 +59,156 @@ struct FoldExpandedSum : OpRewritePattern<tt::ReduceOp> {
   }
 };
 
+// These operations preserve the identity of the underlying pointer argument.
+static bool isAddressOp(Operation *op) {
+  return isa<tt::AddPtrOp, tt::SplatOp, tt::BroadcastOp, tt::ExpandDimsOp,
+             tt::TransOp, tt::ReshapeOp>(op);
+}
+
+// A contract covers aliases outside the function as well. Reject visible
+// conflicting accesses and escapes before making any changes to the kernel.
+template <typename AccessOp> static Operation *findInvalidUse(Value arg) {
+  SmallVector<Value> worklist{arg};
+  while (!worklist.empty()) {
+    Value ptr = worklist.pop_back_val();
+    for (OpOperand &use : ptr.getUses()) {
+      Operation *op = use.getOwner();
+      if (use.getOperandNumber() != 0)
+        return op;
+      if (isa<AccessOp>(op))
+        continue;
+      if (!isAddressOp(op))
+        return op;
+      worklist.push_back(op->getResult(0));
+    }
+  }
+  return nullptr;
+}
+
+static Value pointerRoot(Value ptr) {
+  while (Operation *op = ptr.getDefiningOp()) {
+    if (!isAddressOp(op))
+      break;
+    ptr = op->getOperand(0);
+  }
+  return ptr;
+}
+
+// Rebuild only address and mask arithmetic. Loop-carried values, additional
+// memory reads and control flow invalidate this recipe.
+static bool collectRecipe(Value value, scf::ForOp loop, tt::LoadOp source,
+                          llvm::SetVector<Operation *> &recipe) {
+  if (value == loop.getInductionVar() || loop.isDefinedOutsideOfLoop(value))
+    return true;
+  Operation *op = value.getDefiningOp();
+  if (!op || op->getBlock() != loop.getBody())
+    return false;
+  if (recipe.contains(op))
+    return true;
+  if (op != source &&
+      !isa<arith::ConstantOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
+           arith::CmpIOp, arith::AndIOp, arith::OrIOp, tt::AddPtrOp,
+           tt::MakeRangeOp, tt::SplatOp, tt::ExpandDimsOp, tt::BroadcastOp,
+           tt::TransOp>(op))
+    return false;
+  for (Value operand : op->getOperands())
+    if (!collectRecipe(operand, loop, source, recipe))
+      return false;
+  recipe.insert(op);
+  return true;
+}
+
+static bool visitsAllSlots(scf::ForOp loop, int64_t length) {
+  return loop.getInductionVar().getType().isInteger(32) &&
+         matchPattern(loop.getLowerBound(), m_Zero()) &&
+         getConstantIntValue(loop.getUpperBound()) == length &&
+         matchPattern(loop.getStep(), m_One());
+}
+
+// Restrict this optimization to Enzyme's two sibling unit-stride loops.
+// The producer stores slot i exactly once. The consumer reads slot n-1-j,
+// so cloning the load with i := n-1-j reproduces the captured tile.
+struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
+  ReplayImmutableLoad(MLIRContext *ctx, ArrayRef<Value> immutable)
+      : OpRewritePattern(ctx), immutable(immutable) {}
+
+  LogicalResult matchAndRewrite(memref::AllocOp alloc,
+                                PatternRewriter &rewriter) const override {
+    auto type = alloc.getType();
+    if (type.getRank() != 1 || !type.hasStaticShape() ||
+        type.getDimSize(0) <= 0 || !type.getLayout().isIdentity() ||
+        type.getMemorySpace())
+      return failure();
+    memref::StoreOp store;
+    memref::LoadOp load;
+    memref::DeallocOp dealloc;
+    for (Operation *user : alloc->getUsers()) {
+      if (!store && isa<memref::StoreOp>(user))
+        store = cast<memref::StoreOp>(user);
+      else if (!load && isa<memref::LoadOp>(user))
+        load = cast<memref::LoadOp>(user);
+      else if (!dealloc && isa<memref::DeallocOp>(user))
+        dealloc = cast<memref::DeallocOp>(user);
+      else
+        return failure();
+    }
+    // A memref can itself be the value stored into a different memref.
+    // Such an escape is not a write of a slot in this allocation.
+    if (!store || !load || store.getMemRef() != alloc.getResult() ||
+        store.getIndices().size() != 1 || load.getIndices().size() != 1)
+      return failure();
+    auto forward = dyn_cast<scf::ForOp>(store->getParentOp());
+    auto reverse = dyn_cast<scf::ForOp>(load->getParentOp());
+    int64_t length = type.getDimSize(0);
+    if (!forward || !reverse || forward == reverse ||
+        forward->getBlock() != alloc->getBlock() ||
+        reverse->getBlock() != alloc->getBlock() ||
+        !forward->isBeforeInBlock(reverse) ||
+        !visitsAllSlots(forward, length) || !visitsAllSlots(reverse, length) ||
+        (dealloc && (dealloc->getBlock() != alloc->getBlock() ||
+                     !reverse->isBeforeInBlock(dealloc))))
+      return failure();
+
+    auto write = store.getIndices()[0].getDefiningOp<arith::IndexCastUIOp>();
+    auto read = load.getIndices()[0].getDefiningOp<arith::IndexCastUIOp>();
+    if (!write || !read || write.getIn() != forward.getInductionVar())
+      return failure();
+    auto slot = read.getIn().getDefiningOp<arith::SubIOp>();
+    if (!slot || slot.getRhs() != reverse.getInductionVar() ||
+        getConstantIntValue(slot.getLhs()) != length - 1)
+      return failure();
+
+    Value saved = store.getValue();
+    Value tile = saved;
+    if (auto trans = tile.getDefiningOp<tt::TransOp>())
+      tile = trans.getSrc();
+    auto source = tile.getDefiningOp<tt::LoadOp>();
+    if (!source || source->getBlock() != forward.getBody() ||
+        source.getIsVolatile() || (source.getMask() && !source.getOther()) ||
+        !llvm::is_contained(immutable, pointerRoot(source.getPtr())))
+      return failure();
+    llvm::SetVector<Operation *> recipe;
+    if (!collectRecipe(saved, forward, source, recipe))
+      return failure();
+
+    rewriter.setInsertionPoint(load);
+    IRMapping mapping;
+    mapping.map(forward.getInductionVar(), read.getIn());
+    for (Operation *op : recipe)
+      rewriter.clone(*op, mapping);
+    rewriter.replaceOp(load, mapping.lookup(saved));
+    rewriter.eraseOp(store);
+    if (dealloc)
+      rewriter.eraseOp(dealloc);
+
+    rewriter.eraseOp(alloc);
+    return success();
+  }
+
+private:
+  SmallVector<Value> immutable;
+};
+
 using Options = enzyme::EnzymeTritonOptPassOptions;
 
 // Register the selected patterns together so a rewrite can expose matches
@@ -64,6 +219,18 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
   MLIRContext *ctx = patterns.getContext();
   if (options.foldExpandedSum)
     patterns.add<FoldExpandedSum>(ctx);
+
+  SmallVector<Value> immutable;
+  for (int64_t index : options.readonlyArgs) {
+    if (index < 0 || index >= fn.getNumArguments() ||
+        !isa<tt::PointerType>(fn.getArgument(index).getType()) ||
+        findInvalidUse<tt::LoadOp>(fn.getArgument(index)))
+      return fn.emitError("expected a read-only pointer argument at index ")
+             << index;
+    immutable.push_back(fn.getArgument(index));
+  }
+  if (!immutable.empty())
+    patterns.add<ReplayImmutableLoad>(ctx, immutable);
 
   return success();
 }
@@ -100,6 +267,9 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     return run(fn);
   }
 
+  if (!options.readonlyArgs.empty())
+    return module.emitError("readonly-args requires a function name");
+
   WalkResult result = module.walk([&](tt::FuncOp fn) {
     if (!fn.isExternal() && failed(run(fn)))
       return WalkResult::interrupt();
@@ -121,6 +291,7 @@ struct EnzymeTritonOptPass final
     options.top_down = top_down;
     options.foldExpandedSum = foldExpandedSum;
     options.function = function;
+    options.readonlyArgs.assign(readonlyArgs.begin(), readonlyArgs.end());
 
     if (failed(optimize(getOperation(), options)))
       signalPassFailure();
