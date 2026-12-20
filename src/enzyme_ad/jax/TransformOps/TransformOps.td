@@ -3488,6 +3488,10 @@ def ApplyConcatInsertDimCholeskyPatterns : EnzymeHLOPatternOp<
     "concat_insert_dim_cholesky"> {
   let patterns = ["ConcatInsertDimToBatch<stablehlo::CholeskyOp>"];
 }
+def ApplyConcatInsertDimLUPatterns : EnzymeHLOPatternOp<
+    "concat_insert_dim_lu"> {
+  let patterns = ["ConcatInsertDimToBatch<enzymexla::LUFactorizationOp>"];
+}
 
 def ApplyConcatInsertDimElementwisePatterns : EnzymeHLOPatternOp<
     "concat_insert_dim_elementwise"> {
@@ -3554,6 +3558,10 @@ def ApplyTriangularSolveSliceToBatchPatterns : EnzymeHLOPatternOp<
 def ApplyCholeskySliceToBatchPatterns : EnzymeHLOPatternOp<
     "cholesky_slice_to_batch"> {
   let patterns = ["SliceToBatch<stablehlo::CholeskyOp>"];
+}
+def ApplyLUSliceToBatchPatterns : EnzymeHLOPatternOp<
+    "lu_slice_to_batch"> {
+  let patterns = ["SliceToBatch<enzymexla::LUFactorizationOp>"];
 }
 
 def ApplyElementwiseSliceToBatchPatterns : EnzymeHLOPatternOp<

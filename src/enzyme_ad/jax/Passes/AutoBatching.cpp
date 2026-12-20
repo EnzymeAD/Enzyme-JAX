@@ -265,8 +265,7 @@ func::FuncOp CreateWrapperUnbatchedFunction(
 
 func::FuncOp CreateWrapperUnbatchedFunction(
     mlir::ModuleOp modOp, PatternRewriter &rewriter, std::string funcName,
-    SmallVector<BatchLiftingMode> batchLiftingModes, Operation *op,
-    std::optional<SmallVector<int64_t>> outShape) {
+    SmallVector<BatchLiftingMode> batchLiftingModes, Operation *op) {
   SmallVector<Type> argTypes;
   for (auto [i, v] : llvm::enumerate(op->getOperands())) {
     if (batchLiftingModes[i] == BatchLiftingMode::CONSTANT) {
@@ -281,7 +280,7 @@ func::FuncOp CreateWrapperUnbatchedFunction(
   SmallVector<Operation *> opList = {op};
   return CreateWrapperUnbatchedFunction(modOp, rewriter, funcName,
                                         batchLiftingModes, opList, std::nullopt,
-                                        outShape, calleeType);
+                                        std::nullopt, calleeType);
 }
 
 func::FuncOp
@@ -568,6 +567,30 @@ void ComputeSliceDimension(ArrayRef<SliceInfo<mlir::stablehlo::SliceOp>> slices,
   return;
 }
 
+static SmallVector<int64_t> prepend(int64_t n, ArrayRef<int64_t> shape) {
+  SmallVector<int64_t> r{n};
+  r.append(shape.begin(), shape.end());
+  return r;
+}
+
+static bool isStaticRankedTensor(Type t) {
+  auto rt = dyn_cast<RankedTensorType>(t);
+  return rt && rt.hasStaticShape();
+}
+
+static bool collectBatchedResultTypes(Operation *op, int64_t batchSize,
+                                      SmallVectorImpl<Type> &out) {
+  out.reserve(op->getNumResults());
+  for (Type resTy : op->getResultTypes()) {
+    if (!isStaticRankedTensor(resTy))
+      return false;
+    auto rankedTy = cast<RankedTensorType>(resTy);
+    out.push_back(RankedTensorType::get(prepend(batchSize, rankedTy.getShape()),
+                                        rankedTy.getElementType()));
+  }
+  return true;
+}
+
 LogicalResult ConcatInsertDimToBatchBase::matchAndRewriteImpl(
     stablehlo::ConcatenateOp concatOp, PatternRewriter &rewriter) const {
   if (concatOp.getNumOperands() <= 1) {
@@ -580,6 +603,7 @@ LogicalResult ConcatInsertDimToBatchBase::matchAndRewriteImpl(
 
   SmallVector<Operation *> concatOpOperands;
   SmallVector<int64_t> extraIntermediateInsertions;
+  unsigned resultIdx = 0;
 
   for (auto [i, v] : llvm::enumerate(concatOp.getOperands())) {
     auto definingOp = v.getDefiningOp();
@@ -609,14 +633,21 @@ LogicalResult ConcatInsertDimToBatchBase::matchAndRewriteImpl(
       return rewriter.notifyMatchFailure(concatOp, "operand is not a valid op");
     }
 
-    auto vdefOp = isValidTargetOp(definingOp->getOperand(0).getDefiningOp());
+    auto innerRes = dyn_cast<OpResult>(definingOp->getOperand(0));
+    auto vdefOp = innerRes ? isValidTargetOp(innerRes.getOwner()) : nullptr;
     if (vdefOp && !::utils::regionsCaptureOnlyConstants(vdefOp))
       vdefOp = nullptr;
     if (!vdefOp) {
       return rewriter.notifyMatchFailure(concatOp, "not a valid target op");
     }
 
-    if (concatOpOperands.size() != 0) {
+    if (concatOpOperands.empty()) {
+      resultIdx = innerRes.getResultNumber();
+    } else {
+      if (innerRes.getResultNumber() != resultIdx) {
+        return rewriter.notifyMatchFailure(concatOp,
+                                           "op results have different indices");
+      }
       if (!::utils::IsEquivalentUpToOperandRenaming(concatOpOperands[0],
                                                     vdefOp)) {
         return rewriter.notifyMatchFailure(concatOp,
@@ -630,6 +661,19 @@ LogicalResult ConcatInsertDimToBatchBase::matchAndRewriteImpl(
     }
 
     concatOpOperands.push_back(vdefOp);
+  }
+
+  if (!llvm::all_of(concatOpOperands[0]->getOperandTypes(),
+                    isStaticRankedTensor)) {
+    return rewriter.notifyMatchFailure(
+        concatOp, "target op has a non-static tensor operand");
+  }
+
+  SmallVector<Type> batchResultTypes;
+  if (!collectBatchedResultTypes(concatOpOperands[0], concatShape[concatDim],
+                                 batchResultTypes)) {
+    return rewriter.notifyMatchFailure(
+        concatOp, "target op has a non-static tensor result");
   }
 
   SmallVector<Value> batchOpOperands;
@@ -646,21 +690,16 @@ LogicalResult ConcatInsertDimToBatchBase::matchAndRewriteImpl(
     outputShape.push_back(concatShape[i]);
   }
 
-  std::optional<SmallVector<int64_t>> explicitReshapeShape;
-  if (!extraIntermediateInsertions.empty()) {
-    explicitReshapeShape = outputShape;
-  }
   auto moduleOp = concatOp->getParentOfType<ModuleOp>();
   func::FuncOp func = ::utils::CreateWrapperUnbatchedFunction(
       moduleOp, rewriter, "enzymexla_unbatched_ConcatInsertDimToBatch_",
-      liftingModes, concatOpOperands[0], explicitReshapeShape);
+      liftingModes, concatOpOperands[0]);
   if (!func)
     return failure();
 
   outputShape.insert(outputShape.begin(), concatShape[concatDim]);
   auto batchOp = enzyme::BatchOp::create(
-      rewriter, concatOp.getLoc(),
-      RankedTensorType::get(outputShape, concatType.getElementType()),
+      rewriter, concatOp.getLoc(), batchResultTypes,
       mlir::FlatSymbolRefAttr::get(concatOp.getContext(), func.getName()),
       ValueRange(batchOpOperands),
       rewriter.getDenseI64ArrayAttr({concatShape[concatDim]}));
@@ -674,8 +713,10 @@ LogicalResult ConcatInsertDimToBatchBase::matchAndRewriteImpl(
     permutation.push_back(i);
   }
 
-  rewriter.replaceOpWithNewOp<stablehlo::TransposeOp>(
-      concatOp, batchOp->getResult(0), permutation);
+  Value batched = stablehlo::ReshapeOpCreate(
+      rewriter, concatOp.getLoc(), batchOp->getResult(resultIdx), outputShape);
+  rewriter.replaceOpWithNewOp<stablehlo::TransposeOp>(concatOp, batched,
+                                                      permutation);
 
   enzyme::batchutils::batchOperationInline(
       rewriter, batchOp, cast<FunctionOpInterface>(func.getOperation()));
@@ -963,7 +1004,7 @@ SliceToBatchBase::matchAndRewriteImpl(stablehlo::SliceOp sliceOp,
   auto moduleOp = sliceOp->getParentOfType<ModuleOp>();
   func::FuncOp func = ::utils::CreateWrapperUnbatchedFunction(
       moduleOp, rewriter, "enzymexla_unbatched_SliceToBatch_", liftingModes,
-      relatedOps[0], std::nullopt);
+      relatedOps[0]);
   if (!func)
     return failure();
 
@@ -1702,9 +1743,8 @@ struct HoistableSliceComputation {
                                       *invariance)) {
           anyOpRewritten = true;
         }
-      } else if ((dyn_cast<BatchOpInterface>(op) ||
-                  stablehlo::hasTraitElementwise(op)) &&
-                 op->getNumResults() == 1) {
+      } else if (isa<BatchOpInterface>(op) ||
+                 stablehlo::hasTraitElementwise(op)) {
         if (liftOperationByBatching(rewriter, whileOp, slices, op, *info,
                                     *invariance)) {
           anyOpRewritten = true;
@@ -1780,7 +1820,8 @@ private:
     }
 
     if (!isTransparentForBatching(op) &&
-        (avoidBatching(op) || op->getNumResults() != 1)) {
+        (avoidBatching(op) || op->getNumResults() == 0 ||
+         (op->getNumResults() != 1 && !isa<BatchOpInterface>(op)))) {
       return false;
     }
 
@@ -1864,7 +1905,8 @@ private:
     }
 
     if (!isTransparentForBatching(defOp) &&
-        (avoidBatching(defOp) || defOp->getNumResults() != 1)) {
+        (avoidBatching(defOp) ||
+         (defOp->getNumResults() != 1 && !isa<BatchOpInterface>(defOp)))) {
       return false;
     }
 
@@ -2826,6 +2868,14 @@ bool liftOperationByBatching(
     PatternRewriter &rewriter, stablehlo::WhileOp whileOp,
     ArrayRef<SliceInfo<stablehlo::DynamicSliceOp>> slices, Operation *op,
     WhileLoopInfo &info, WhileLoopInvariance &invariance) {
+  if (op->use_empty())
+    return false;
+
+  int64_t numIters = info.getConstantNumIters();
+  SmallVector<Type> outputTypes;
+  if (!collectBatchedResultTypes(op, numIters, outputTypes))
+    return false;
+
   auto moduleOp = op->getParentOfType<ModuleOp>();
 
   SmallVector<BatchLiftingMode> batchLiftingModes;
@@ -2860,7 +2910,7 @@ bool liftOperationByBatching(
 
   func::FuncOp func = ::utils::CreateWrapperUnbatchedFunction(
       moduleOp, rewriter, "enzymexla_unbatched_WhileLoopBatchFission_",
-      batchLiftingModes, op, std::nullopt);
+      batchLiftingModes, op);
   if (!func)
     return false;
 
@@ -2880,19 +2930,10 @@ bool liftOperationByBatching(
 
   auto inductionVar = info.getInductionVariable();
 
-  auto resultType = cast<RankedTensorType>(op->getResult(0).getType());
-  auto resultShape = resultType.getShape();
-  SmallVector<int64_t> outputShape(resultShape.size() + 1);
-  outputShape[0] = info.getConstantNumIters();
-  for (int i = 0; i < resultShape.size(); i++)
-    outputShape[i + 1] = resultShape[i];
-
   auto batchOp = enzyme::BatchOp::create(
-      rewriter, whileOp->getLoc(),
-      RankedTensorType::get(outputShape, resultType.getElementType()),
+      rewriter, whileOp->getLoc(), outputTypes,
       mlir::FlatSymbolRefAttr::get(func.getContext(), func.getName()),
-      ValueRange(newOperands),
-      rewriter.getDenseI64ArrayAttr({info.getConstantNumIters()}));
+      ValueRange(newOperands), rewriter.getDenseI64ArrayAttr({numIters}));
 
   rewriter.setInsertionPointAfter(op);
 
@@ -2900,7 +2941,6 @@ bool liftOperationByBatching(
   auto constZero = stablehlo::ConstantOp::create(
       rewriter, whileOp->getLoc(), inductionVarType,
       cast<ElementsAttr>(makeAttr(inductionVarType, 0)));
-  SmallVector<Value> dynamicSliceStarts(outputShape.size(), constZero);
   Value resIndex;
   if (info.isConstantStart() && info.getConstantStart() == 0) {
     resIndex = info.getInductionVariable();
@@ -2913,19 +2953,22 @@ bool liftOperationByBatching(
     resIndex = stablehlo::DivOp::create(rewriter, whileOp->getLoc(), resIndex,
                                         info.getStep(rewriter));
   }
-  dynamicSliceStarts[0] = resIndex;
 
-  SmallVector<int64_t> dynamicSliceSizes(outputShape.begin(),
-                                         outputShape.end());
-  dynamicSliceSizes[0] = 1;
-
-  auto dynamicSlice = stablehlo::DynamicSliceOpCreate(
-      rewriter, whileOp->getLoc(), batchOp->getResult(0), dynamicSliceStarts,
-      dynamicSliceSizes);
-  auto newReshape = stablehlo::ReshapeOpCreate(
-      rewriter, whileOp->getLoc(), dynamicSlice,
-      cast<ShapedType>(op->getResult(0).getType()).getShape());
-  rewriter.replaceOp(op, newReshape);
+  for (auto [origRes, batchedRes] :
+       llvm::zip_equal(op->getResults(), batchOp->getResults())) {
+    if (origRes.use_empty())
+      continue;
+    auto origShape = cast<RankedTensorType>(origRes.getType()).getShape();
+    SmallVector<Value> dynamicSliceStarts(origShape.size() + 1, constZero);
+    dynamicSliceStarts[0] = resIndex;
+    auto dynamicSlice = stablehlo::DynamicSliceOpCreate(
+        rewriter, whileOp->getLoc(), batchedRes, dynamicSliceStarts,
+        prepend(1, origShape));
+    auto newReshape = stablehlo::ReshapeOpCreate(rewriter, whileOp->getLoc(),
+                                                 dynamicSlice, origShape);
+    rewriter.replaceAllUsesWith(origRes, newReshape);
+  }
+  rewriter.eraseOp(op);
   // `op` is gone and new ops now live in the body: the invariance memo must
   // not be read against them.
   invariance.invalidate();
@@ -3574,11 +3617,6 @@ SmallVector<int64_t> WhileIsCopySimplify::getInductionVariableDimension(
   return inductionVarDimensions;
 }
 
-static SmallVector<int64_t> prepend(int64_t n, ArrayRef<int64_t> shape) {
-  SmallVector<int64_t> r{n};
-  r.append(shape.begin(), shape.end());
-  return r;
-}
 static SmallVector<int64_t> shifted(ArrayRef<int64_t> dims) {
   SmallVector<int64_t> r;
   for (int64_t d : dims)
@@ -3934,7 +3972,8 @@ struct ParallelWhileBatcher {
           return failure();
       } else if (isa<enzymexla::WrapOp, enzymexla::ExtendOp,
                      enzymexla::RotateOp, stablehlo::TriangularSolveOp,
-                     stablehlo::CholeskyOp>(&op)) {
+                     stablehlo::CholeskyOp, enzymexla::LUFactorizationOp>(
+                     &op)) {
         // batched along the new leading dimension
         if (!llvm::all_of(op.getOperands(), broadcastable))
           return failure();
@@ -4648,6 +4687,7 @@ void populateAutoBatchingPassPatterns(RewritePatternSet &patterns,
              SliceToBatch<stablehlo::ScatterOp>,
              SliceToBatch<stablehlo::TriangularSolveOp>,
              SliceToBatch<stablehlo::CholeskyOp>,
+             SliceToBatch<enzymexla::LUFactorizationOp>,
              SliceToBatchWithReshapeLikeCheck<stablehlo::BroadcastInDimOp>,
              SliceToBatchWithReshapeLikeCheck<stablehlo::TransposeOp>,
              SliceToBatchElementwise>(ctx, PatternBenefit(1), blockOrder);
@@ -4668,6 +4708,7 @@ void populateAutoBatchingPassPatterns(RewritePatternSet &patterns,
                  ConcatInsertDimToBatch<stablehlo::ConvolutionOp>,
                  ConcatInsertDimToBatch<stablehlo::TriangularSolveOp>,
                  ConcatInsertDimToBatch<stablehlo::CholeskyOp>,
+                 ConcatInsertDimToBatch<enzymexla::LUFactorizationOp>,
                  ConcatInsertDimElementwiseToBatch>(ctx);
   }
 

@@ -800,6 +800,7 @@ static void addSliceToBatchPasses(std::vector<std::string> &list) {
   list.push_back("convolution_slice_to_batch");
   list.push_back("triangular_solve_slice_to_batch");
   list.push_back("cholesky_slice_to_batch");
+  list.push_back("lu_slice_to_batch");
 }
 
 static void addReduceSliceFusionPasses(std::vector<std::string> &list) {
@@ -823,6 +824,7 @@ static void addConcatToBatchPasses(std::vector<std::string> &list) {
   list.push_back("concat_insert_dim_convolution");
   list.push_back("concat_insert_dim_triangular_solve");
   list.push_back("concat_insert_dim_cholesky");
+  list.push_back("concat_insert_dim_lu");
 }
 
 static void addLoopRaisingPasses(std::vector<std::string> &list) {

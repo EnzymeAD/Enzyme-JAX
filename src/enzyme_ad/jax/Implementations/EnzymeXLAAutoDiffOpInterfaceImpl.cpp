@@ -3257,6 +3257,8 @@ void mlir::enzyme::registerEnzymeXLADialectAutoDiffInterface(
     RotateOp::attachInterface<RotateOpBatchInterface>(*context);
     UpdateWithoutCornersOp::attachInterface<
         UpdateWithoutCornersOpBatchInterface>(*context);
+    LUFactorizationOp::attachInterface<
+        LeadingBatchOpInterface<LUFactorizationOp>>(*context);
 
     JITRegionOp::attachInterface<JITRegionOpADDataFlow>(*context);
     JITRegionOp::attachInterface<JITRegionOpInterfaceReverse>(*context);
