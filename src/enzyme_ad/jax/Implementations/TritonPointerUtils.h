@@ -1,0 +1,53 @@
+//===- TritonPointerUtils.h - TTIR pointer analysis -------------*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef ENZYME_JAX_IMPLEMENTATIONS_TRITONPOINTERUTILS_H
+#define ENZYME_JAX_IMPLEMENTATIONS_TRITONPOINTERUTILS_H
+
+#include "triton/Dialect/Triton/IR/Dialect.h"
+
+namespace mlir::enzyme::triton_detail {
+
+// These operations preserve the identity of the underlying pointer argument.
+inline bool isAddressOp(Operation *op) {
+  return isa<triton::AddPtrOp, triton::SplatOp, triton::BroadcastOp,
+             triton::ExpandDimsOp, triton::TransOp, triton::ReshapeOp>(op);
+}
+
+// A contract covers aliases outside the function as well. Reject visible
+// conflicting accesses and escapes before making any changes to the kernel.
+template <typename AccessOp> inline Operation *findInvalidUse(Value arg) {
+  SmallVector<Value> worklist{arg};
+  while (!worklist.empty()) {
+    Value ptr = worklist.pop_back_val();
+    for (OpOperand &use : ptr.getUses()) {
+      Operation *op = use.getOwner();
+      if (use.getOperandNumber() != 0)
+        return op;
+      if (isa<AccessOp>(op))
+        continue;
+      if (!isAddressOp(op))
+        return op;
+      worklist.push_back(op->getResult(0));
+    }
+  }
+  return nullptr;
+}
+
+inline Value pointerRoot(Value ptr) {
+  while (Operation *op = ptr.getDefiningOp()) {
+    if (!isAddressOp(op))
+      break;
+    ptr = op->getOperand(0);
+  }
+  return ptr;
+}
+
+} // namespace mlir::enzyme::triton_detail
+
+#endif
