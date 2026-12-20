@@ -87,11 +87,54 @@ static bool collectRecipe(Value value, scf::ForOp loop, tt::LoadOp source,
   return true;
 }
 
-static bool visitsAllSlots(scf::ForOp loop, int64_t length) {
-  return loop.getInductionVar().getType().isInteger(32) &&
+static bool isUnitLoop(scf::ForOp loop) {
+  return !loop.getUnsignedCmp() &&
+         loop.getInductionVar().getType().isInteger(32) &&
          matchPattern(loop.getLowerBound(), m_Zero()) &&
-         getConstantIntValue(loop.getUpperBound()) == length &&
          matchPattern(loop.getStep(), m_One());
+}
+
+// Enzyme may materialize max(upper, 0) independently in each sweep.
+// The unclamped bound is equivalent whenever the loop body executes.
+static bool isTripCount(Value count, Value upper) {
+  if (count == upper)
+    return true;
+  auto max = count.getDefiningOp<arith::MaxSIOp>();
+  return max &&
+         ((max.getLhs() == upper && matchPattern(max.getRhs(), m_Zero())) ||
+          (max.getRhs() == upper && matchPattern(max.getLhs(), m_Zero())));
+}
+
+static bool visitsAllSlots(memref::AllocOp alloc, scf::ForOp forward,
+                           scf::ForOp reverse, Value last) {
+  if (!isUnitLoop(forward) || !isUnitLoop(reverse))
+    return false;
+  Value upper = forward.getUpperBound();
+  if (alloc.getType().hasStaticShape()) {
+    int64_t length = alloc.getType().getDimSize(0);
+    return length > 0 && getConstantIntValue(upper) == length &&
+           getConstantIntValue(reverse.getUpperBound()) == length &&
+           getConstantIntValue(last) == length - 1;
+  }
+
+  auto extent =
+      alloc.getDynamicSizes()[0].getDefiningOp<arith::IndexCastUIOp>();
+  auto sub = last.getDefiningOp<arith::SubIOp>();
+  return reverse.getUpperBound() == upper && extent &&
+         isTripCount(extent.getIn(), upper) && sub &&
+         matchPattern(sub.getRhs(), m_One()) &&
+         isTripCount(sub.getLhs(), upper);
+}
+
+// Enzyme's annotated loads/stores can carry dynamic sizes after the indices.
+template <typename PlainOp, typename AnnotatedOp>
+static arith::IndexCastUIOp getTapeIndex(Operation *access) {
+  OperandRange indices = isa<PlainOp>(access)
+                             ? cast<PlainOp>(access).getIndices()
+                             : cast<AnnotatedOp>(access).getIndices();
+  if (indices.size() != 1)
+    return {};
+  return indices.front().getDefiningOp<arith::IndexCastUIOp>();
 }
 
 // Restrict this optimization to Enzyme's two sibling unit-stride loops.
@@ -104,18 +147,16 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
   LogicalResult matchAndRewrite(memref::AllocOp alloc,
                                 PatternRewriter &rewriter) const override {
     auto type = alloc.getType();
-    if (type.getRank() != 1 || !type.hasStaticShape() ||
-        type.getDimSize(0) <= 0 || !type.getLayout().isIdentity() ||
+    if (type.getRank() != 1 || !type.getLayout().isIdentity() ||
         type.getMemorySpace())
       return failure();
-    memref::StoreOp store;
-    memref::LoadOp load;
+    Operation *store = nullptr, *load = nullptr;
     memref::DeallocOp dealloc;
     for (Operation *user : alloc->getUsers()) {
-      if (!store && isa<memref::StoreOp>(user))
-        store = cast<memref::StoreOp>(user);
-      else if (!load && isa<memref::LoadOp>(user))
-        load = cast<memref::LoadOp>(user);
+      if (!store && isa<memref::StoreOp, enzyme::StoreOp>(user))
+        store = user;
+      else if (!load && isa<memref::LoadOp, enzyme::LoadOp>(user))
+        load = user;
       else if (!dealloc && isa<memref::DeallocOp>(user))
         dealloc = cast<memref::DeallocOp>(user);
       else
@@ -123,31 +164,28 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
     }
     // A memref can itself be the value stored into a different memref.
     // Such an escape is not a write of a slot in this allocation.
-    if (!store || !load || store.getMemRef() != alloc.getResult() ||
-        store.getIndices().size() != 1 || load.getIndices().size() != 1)
+    if (!store || !load || store->getOperand(1) != alloc.getResult())
       return failure();
     auto forward = dyn_cast<scf::ForOp>(store->getParentOp());
     auto reverse = dyn_cast<scf::ForOp>(load->getParentOp());
-    int64_t length = type.getDimSize(0);
     if (!forward || !reverse || forward == reverse ||
         forward->getBlock() != alloc->getBlock() ||
         reverse->getBlock() != alloc->getBlock() ||
         !forward->isBeforeInBlock(reverse) ||
-        !visitsAllSlots(forward, length) || !visitsAllSlots(reverse, length) ||
         (dealloc && (dealloc->getBlock() != alloc->getBlock() ||
                      !reverse->isBeforeInBlock(dealloc))))
       return failure();
 
-    auto write = store.getIndices()[0].getDefiningOp<arith::IndexCastUIOp>();
-    auto read = load.getIndices()[0].getDefiningOp<arith::IndexCastUIOp>();
+    auto write = getTapeIndex<memref::StoreOp, enzyme::StoreOp>(store);
+    auto read = getTapeIndex<memref::LoadOp, enzyme::LoadOp>(load);
     if (!write || !read || write.getIn() != forward.getInductionVar())
       return failure();
     auto slot = read.getIn().getDefiningOp<arith::SubIOp>();
     if (!slot || slot.getRhs() != reverse.getInductionVar() ||
-        getConstantIntValue(slot.getLhs()) != length - 1)
+        !visitsAllSlots(alloc, forward, reverse, slot.getLhs()))
       return failure();
 
-    Value saved = store.getValue();
+    Value saved = store->getOperand(0);
     Value tile = saved;
     if (auto trans = tile.getDefiningOp<tt::TransOp>())
       tile = trans.getSrc();
