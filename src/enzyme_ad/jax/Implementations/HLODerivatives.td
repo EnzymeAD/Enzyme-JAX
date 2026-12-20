@@ -443,8 +443,13 @@ def InversePermutation : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
   getI64Attr(builder, res);
 }]>;
 
+// In vector mode a shadow has a leading dimension holding one tangent per
+// direction, so every other dimension moves up by one.
 def Dimensions : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
-  op.getDimensions();
+  SmallVector<int64_t> res;
+  for (auto dim : op.getDimensions())
+    res.push_back(to_i64(dim) + (gutils->width > 1));
+  getI64Attr(builder, res);
 }]>;
 
 // ConvolutionOp
@@ -986,12 +991,33 @@ def : HLODerivative<"Atan2Op", (Op $y, $x),
 def : HLOReadOnlyIdentityOp<"BroadcastInDimOp">;
 
 // Gather Adjoint
+// In vector mode the shadow operand has a leading dimension holding one
+// tangent per direction, and the start indices are broadcast to the same
+// leading dimension. That dimension is a batching dimension of both, and every
+// other dimension moves up by one.
 def ResultDimensionNumbers : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
-  op.getDimensionNumbers();
+  auto attr = op.getDimensionNumbers();
+  if (gutils->width > 1) {
+    attr = GatherDimensionNumbersAttr::get(
+      attr.getContext(),
+      shiftDimensions(attr.getOffsetDims(), {}, 1),
+      shiftDimensions(attr.getCollapsedSliceDims(), {}, 1),
+      shiftDimensions(attr.getOperandBatchingDims(), {0}, 1),
+      shiftDimensions(attr.getStartIndicesBatchingDims(), {0}, 1),
+      shiftDimensions(attr.getStartIndexMap(), {}, 1),
+      attr.getIndexVectorDim() + 1
+    );
+  }
+  attr;
 }]>;
 
 def ResultSliceSizes : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
-  op.getSliceSizes();
+  SmallVector<int64_t> res;
+  if (gutils->width > 1)
+    res.push_back(1);
+  for (auto size : op.getSliceSizes())
+    res.push_back(to_i64(size));
+  getI64Attr(builder, res);
 }]>;
 
 def GatherToScatterDimNumbers : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
@@ -1041,7 +1067,7 @@ def : HLODerivative<"GatherOp", (Op $operand, $start_indices),
                     // Forward shadow rule
                     (SelectIfActive $operand,
                       (Gather
-                        (ResultTypes),
+                        (ResultShadowTypes),
                         (Shadow $operand),
                         $start_indices,
                         (ResultDimensionNumbers),
