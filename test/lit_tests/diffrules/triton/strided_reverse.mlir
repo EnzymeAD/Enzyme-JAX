@@ -35,7 +35,7 @@ tt.func @dynamic(%x: f32, %ub: i32) -> f32 {
 // STATIC: scf.for
 // STATIC: %[[Q:.*]] = arith.divui {{.*}}, %c3_i32
 // STATIC: %[[SLOT:.*]] = arith.subi %c2_i32, %[[Q]]
-// STATIC: %[[INDEX:.*]] = arith.index_cast %[[SLOT]]
+// STATIC: %[[INDEX:.*]] = arith.index_castui %[[SLOT]]
 // STATIC: %[[OFFSET:.*]] = arith.muli %[[SLOT]], %c3_i32
 // STATIC: %[[IV:.*]] = arith.addi %[[OFFSET]], %c2_i32
 // STATIC: memref.load {{.*}}[%[[INDEX]]]
@@ -46,7 +46,7 @@ tt.func @dynamic(%x: f32, %ub: i32) -> f32 {
 // DYNAMIC: %[[END:.*]] = arith.maxsi %arg1, %c2_i32
 // DYNAMIC: %[[SPAN:.*]] = arith.subi %[[END]], %c2_i32
 // DYNAMIC: %[[COUNT:.*]] = arith.ceildivui %[[SPAN]], %c3_i32
-// DYNAMIC: %[[SIZE:.*]] = arith.index_cast %[[COUNT]]
+// DYNAMIC: %[[SIZE:.*]] = arith.index_castui %[[COUNT]]
 // DYNAMIC: memref.alloc(%[[SIZE]]) : memref<?xf32>
 // DYNAMIC: enzyme.store
 // DYNAMIC: scf.for
