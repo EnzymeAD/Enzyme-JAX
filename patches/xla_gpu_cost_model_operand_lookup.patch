@@ -1,0 +1,206 @@
+diff --git a/xla/backends/gpu/hlo/analysis/cost_model/combined_gpu_performance_model.cc b/xla/backends/gpu/hlo/analysis/cost_model/combined_gpu_performance_model.cc
+index b19c79cdd355c..0ceedb12966f2 100644
+--- a/xla/backends/gpu/hlo/analysis/cost_model/combined_gpu_performance_model.cc
++++ b/xla/backends/gpu/hlo/analysis/cost_model/combined_gpu_performance_model.cc
+@@ -172,13 +172,16 @@ absl::Duration CombinedGpuPerformanceModel::EstimateRunTimeForFusionUncached(
+   CoalescingAnalysis coalescing_analysis = CoalescingAnalysis::Create(
+       producer, consumer, fusion_operands, fusion_analysis);
+ 
++  const float producer_utilization_by_consumer =
++      GetOperandUtilization(cost_analysis, consumer, producer);
+   absl::Duration read_time;
+   int64_t bytes_read = 0;
+   for (const auto* operand : fusion_operands) {
+     int64_t operand_size = cost_analysis->GetShapeSize(operand->shape());
+ 
+     int64_t n_bytes_total = GetSharedOperandBytesAccessed(
+-        cost_analysis, producer, consumer, operand);
++        cost_analysis, producer, consumer, operand,
++        producer_utilization_by_consumer, operand_size);
+     int64_t n_bytes_net = std::min(operand_size, n_bytes_total);
+     bytes_read += n_bytes_total;
+ 
+diff --git a/xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model.cc b/xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model.cc
+index 7361e1d2e26a6..ff0ddc5d8249b 100644
+--- a/xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model.cc
++++ b/xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model.cc
+@@ -156,13 +156,16 @@ absl::Duration GpuPerformanceModel::EstimateRunTimeForFusionImpl(
+   CoalescingAnalysis coalescing_analysis = CoalescingAnalysis::Create(
+       producer, consumer, fusion_operands, fusion_analysis);
+ 
++  const float producer_utilization_by_consumer =
++      GetOperandUtilization(cost_analysis, consumer, producer);
+   absl::Duration read_time;
+   int64_t bytes_read = 0;
+   for (const auto* operand : fusion_operands) {
+     int64_t operand_size = cost_analysis->GetShapeSize(operand->shape());
+ 
+     int64_t n_bytes_total = GetSharedOperandBytesAccessed(
+-        cost_analysis, producer, consumer, operand);
++        cost_analysis, producer, consumer, operand,
++        producer_utilization_by_consumer, operand_size);
+     int64_t n_bytes_net = std::min(operand_size, n_bytes_total);
+     bytes_read += n_bytes_total;
+ 
+diff --git a/xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.cc b/xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.cc
+index e2f7d27e45ab1..25d166ba9993c 100644
+--- a/xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.cc
++++ b/xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.cc
+@@ -47,6 +47,20 @@ namespace xla::gpu {
+ 
+ namespace {
+ 
++// Returns the first operand index of `operand` in `instr`, avoiding
++// `IsUserOf()` which scans `operand->users()` (potentially much larger than
++// `instr->operands()`).
++std::optional<int64_t> FindOperandIndex(const HloInstruction* instr,
++                                        const HloInstruction* operand) {
++  const auto& operands = instr->operands();
++  for (int64_t i = 0; i < operands.size(); ++i) {
++    if (operands[i] == operand) {
++      return i;
++    }
++  }
++  return std::nullopt;
++}
++
+ // Returns whether a fusion uses the parameter at the given index elementwise
+ // from its root. Also works if 'fusion' is a multi-output fusion.
+ bool FusionUsesParameterElementwiseFromRoot(
+@@ -194,12 +208,12 @@ int64_t GpuPerformanceModelBase::GetOperandBytesAccessed(
+   // When called for a producer-consumer fusion, the operand can be from a
+   // different instruction. GpuHloCostAnalysis can't fail gracefully in this
+   // case, so we need an explicit check.
+-  if (!instr->IsUserOf(operand)) {
++  std::optional<int64_t> idx = FindOperandIndex(instr, operand);
++  if (!idx.has_value()) {
+     return 0;
+   }
+ 
+-  return cost_analysis->operand_bytes_accessed(*instr,
+-                                               instr->operand_index(operand));
++  return cost_analysis->operand_bytes_accessed(*instr, *idx);
+ }
+ 
+ /*static*/
+@@ -221,12 +235,12 @@ float GpuPerformanceModelBase::GetOperandUtilization(
+   // When called for a producer-consumer fusion, the operand can be from a
+   // different instruction. GpuHloCostAnalysis can't fail gracefully in this
+   // case, so we need an explicit check.
+-  if (!instr->IsUserOf(operand)) {
++  std::optional<int64_t> idx = FindOperandIndex(instr, operand);
++  if (!idx.has_value()) {
+     return 0.f;
+   }
+ 
+-  return cost_analysis->operand_utilization(*instr,
+-                                            instr->operand_index(operand));
++  return cost_analysis->operand_utilization(*instr, *idx);
+ }
+ 
+ /*static*/
+@@ -235,7 +249,12 @@ float GpuPerformanceModelBase::GetCommonUtilization(
+     int64_t producer_idx_of_operand, const HloInstruction* consumer) {
+   const auto* operand = producer->operand(producer_idx_of_operand);
+ 
+-  if (!consumer || !consumer->IsUserOf(operand)) {
++  if (!consumer) {
++    return 0.f;
++  }
++  std::optional<int64_t> consumer_idx_of_common_operand =
++      FindOperandIndex(consumer, operand);
++  if (!consumer_idx_of_common_operand.has_value()) {
+     return 0.f;
+   }
+ 
+@@ -244,24 +263,20 @@ float GpuPerformanceModelBase::GetCommonUtilization(
+        FusionUsesParameterElementwiseFromRoot(producer, producer_idx_of_operand,
+                                               cost_analysis))) {
+     if (consumer->opcode() == HloOpcode::kFusion) {
+-      int64_t consumer_idx_of_common_operand = consumer->operand_index(operand);
+       float res = 0.f;
+-      std::vector<int64_t> consumer_indices_of_producer;
+       if (producer->IsMultiOutputFusion()) {
+         for (int64_t i = 0; i < consumer->operand_count(); ++i) {
+           if (consumer->operand(i)->opcode() == HloOpcode::kGetTupleElement &&
+               consumer->operand(i)->operand(0) == producer) {
+-            consumer_indices_of_producer.push_back(i);
++            res += cost_analysis->CommonElementwiseUtilization(
++                consumer->fused_parameter(*consumer_idx_of_common_operand),
++                consumer->fused_parameter(i));
+           }
+         }
+       } else {
+-        consumer_indices_of_producer.push_back(
+-            consumer->operand_index(producer));
+-      }
+-      for (int64_t consumer_idx_of_producer : consumer_indices_of_producer) {
+         res += cost_analysis->CommonElementwiseUtilization(
+-            consumer->fused_parameter(consumer_idx_of_common_operand),
+-            consumer->fused_parameter(consumer_idx_of_producer));
++            consumer->fused_parameter(*consumer_idx_of_common_operand),
++            consumer->fused_parameter(consumer->operand_index(producer)));
+       }
+       return res;
+     }
+@@ -276,22 +291,35 @@ float GpuPerformanceModelBase::GetCommonUtilization(
+ int64_t GpuPerformanceModelBase::GetSharedOperandBytesAccessed(
+     const GpuHloCostAnalysis* cost_analysis, const HloInstruction* producer,
+     const HloInstruction* consumer, const HloInstruction* operand) {
+-  float producer_utilization_by_consumer =
+-      GetOperandUtilization(cost_analysis, consumer, producer);
++  return GetSharedOperandBytesAccessed(
++      cost_analysis, producer, consumer, operand,
++      GetOperandUtilization(cost_analysis, consumer, producer),
++      cost_analysis->GetShapeSize(operand->shape()));
++}
+ 
++/*static*/
++int64_t GpuPerformanceModelBase::GetSharedOperandBytesAccessed(
++    const GpuHloCostAnalysis* cost_analysis, const HloInstruction* producer,
++    const HloInstruction* consumer, const HloInstruction* operand,
++    float producer_utilization_by_consumer, int64_t operand_size) {
++  std::optional<int64_t> producer_idx = FindOperandIndex(producer, operand);
+   int64_t bytes_accessed_by_producer =
+-      GetOperandBytesAccessed(cost_analysis, producer, operand);
++      producer_idx.has_value()
++          ? cost_analysis->operand_bytes_accessed(*producer, *producer_idx)
++          : 0;
+ 
++  std::optional<int64_t> consumer_idx = FindOperandIndex(consumer, operand);
+   int64_t bytes_accessed_by_consumer =
+-      GetOperandBytesAccessed(cost_analysis, consumer, operand);
++      consumer_idx.has_value()
++          ? cost_analysis->operand_bytes_accessed(*consumer, *consumer_idx)
++          : 0;
+ 
+   float common_utilization =
+-      producer->IsUserOf(operand)
+-          ? GetCommonUtilization(cost_analysis, producer,
+-                                 producer->operand_index(operand), consumer)
++      (producer_idx.has_value() && consumer_idx.has_value())
++          ? GetCommonUtilization(cost_analysis, producer, *producer_idx,
++                                 consumer)
+           : 0.f;
+ 
+-  int64_t operand_size = cost_analysis->GetShapeSize(operand->shape());
+   int64_t common_bytes_accessed =
+       std::llround(operand_size * common_utilization);
+ 
+diff --git a/xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h b/xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h
+index 9a8520f1eeeb5..59c921ad6e167 100644
+--- a/xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h
++++ b/xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h
+@@ -233,6 +233,12 @@ class GpuPerformanceModelBase {
+   static int64_t GetSharedOperandBytesAccessed(
+       const GpuHloCostAnalysis* cost_analysis, const HloInstruction* producer,
+       const HloInstruction* consumer, const HloInstruction* operand);
++  // Same as above, reusing precomputed `producer_utilization_by_consumer` and
++  // `operand_size` when iterating over all operands of a fused pair.
++  static int64_t GetSharedOperandBytesAccessed(
++      const GpuHloCostAnalysis* cost_analysis, const HloInstruction* producer,
++      const HloInstruction* consumer, const HloInstruction* operand,
++      float producer_utilization_by_consumer, int64_t operand_size);
+ 
+   // Estimate read time of n_bytes_total bytes from global memory on a
+   // given GPU.
