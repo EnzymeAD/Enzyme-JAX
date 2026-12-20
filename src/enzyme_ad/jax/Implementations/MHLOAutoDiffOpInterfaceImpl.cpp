@@ -83,6 +83,7 @@ static inline SmallVector<int64_t> shiftDimensions(ArrayRef<int64_t> dims,
 }
 
 namespace {
+using mlir::mhlo::TransposeOp;
 #include "src/enzyme_ad/jax/Implementations/MHLODerivatives.inc"
 } // namespace
 
