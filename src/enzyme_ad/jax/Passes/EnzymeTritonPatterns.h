@@ -1,0 +1,27 @@
+//===- EnzymeTritonPatterns.h - TTIR pattern population ---------*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef ENZYME_JAX_PASSES_ENZYMETRITONPATTERNS_H
+#define ENZYME_JAX_PASSES_ENZYMETRITONPATTERNS_H
+
+#include "mlir/IR/PatternMatch.h"
+
+namespace mlir::enzyme {
+void addFoldExpandedSum(RewritePatternSet &patterns,
+                        PatternBenefit benefit = 1);
+void addDetachSoftmaxShift(RewritePatternSet &patterns,
+                           PatternBenefit benefit = 1);
+void addNarrowDotInputs(RewritePatternSet &patterns, StringRef function,
+                        PatternBenefit benefit = 1);
+void addReplayImmutableLoad(RewritePatternSet &patterns, StringRef function,
+                            ArrayRef<int64_t> readonlyArgs,
+                            ArrayRef<int64_t> noaliasArgs,
+                            PatternBenefit benefit = 1);
+} // namespace mlir::enzyme
+
+#endif

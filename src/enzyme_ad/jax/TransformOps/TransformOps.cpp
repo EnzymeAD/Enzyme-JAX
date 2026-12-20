@@ -21,11 +21,39 @@
 #include "src/enzyme_ad/jax/TransformOps/TransformOps.cpp.inc"
 #include "src/enzyme_ad/jax/TransformOps/TransformOpsImpl.cpp.inc"
 
+#if ENZYME_JAX_ENABLE_TRITON
+#include "Enzyme/MLIR/Dialect/Dialect.h"
+#include "src/enzyme_ad/jax/Passes/EnzymeTritonPatterns.h"
+#define GET_OP_CLASSES
+#include "src/enzyme_ad/jax/TransformOps/TritonTransformOps.h.inc"
+#define GET_OP_CLASSES
+#include "src/enzyme_ad/jax/TransformOps/TritonTransformOps.cpp.inc"
+#endif
+
 using namespace mlir;
 using namespace mlir::enzyme;
 
 namespace mlir {
 namespace transform {
+
+#if ENZYME_JAX_ENABLE_TRITON
+void ApplyTritonFoldExpandedSum::populatePatterns(RewritePatternSet &patterns) {
+  addFoldExpandedSum(patterns, getBenefit().value_or(1));
+}
+void ApplyTritonDetachSoftmaxShift::populatePatterns(
+    RewritePatternSet &patterns) {
+  addDetachSoftmaxShift(patterns, getBenefit().value_or(1));
+}
+void ApplyTritonNarrowDotInputs::populatePatterns(RewritePatternSet &patterns) {
+  addNarrowDotInputs(patterns, getFunction(), getBenefit().value_or(1));
+}
+void ApplyTritonReplayImmutableLoad::populatePatterns(
+    RewritePatternSet &patterns) {
+  addReplayImmutableLoad(
+      patterns, getFunction(), getReadonlyArgs().value_or(ArrayRef<int64_t>()),
+      getNoaliasArgs().value_or(ArrayRef<int64_t>()), getBenefit().value_or(1));
+}
+#endif
 
 void ApplyPadDotGeneralPatterns::populatePatterns(RewritePatternSet &patterns) {
   addPadDotGeneral(patterns, getParameter(), *getContext(),
@@ -468,6 +496,13 @@ public:
 #define GET_OP_LIST
 #include "src/enzyme_ad/jax/TransformOps/TransformOps.cpp.inc"
         >();
+#if ENZYME_JAX_ENABLE_TRITON
+    declareGeneratedDialect<mlir::enzyme::EnzymeDialect>();
+    registerTransformOps<
+#define GET_OP_LIST
+#include "src/enzyme_ad/jax/TransformOps/TritonTransformOps.cpp.inc"
+        >();
+#endif
   }
 };
 } // namespace
