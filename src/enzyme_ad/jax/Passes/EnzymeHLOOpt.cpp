@@ -10742,25 +10742,6 @@ struct FmaSimplify
   }
 };
 
-// Whether every element of the integer `dividend` provably lies in [0, c)
-// for the positive splat constant `divisor` c: its quotient by c is 0 and its
-// remainder itself.
-static bool dividendWithinDivisor(Value dividend, Value divisor) {
-  auto ty = dyn_cast<RankedTensorType>(dividend.getType());
-  auto intTy = ty ? dyn_cast<IntegerType>(ty.getElementType()) : IntegerType();
-  if (!intTy)
-    return false;
-  SplatElementsAttr c;
-  if (!matchPattern(divisor, m_Constant(&c)))
-    return false;
-  bool isUns = intTy.isUnsignedInteger() || intTy.getWidth() == 1;
-  llvm::APSInt cv(c.getSplatValue<APInt>(), isUns);
-  if (!cv.isStrictlyPositive())
-    return false;
-  auto [lo, hi] = enzyme::getProvableIntegerRange(dividend);
-  return lo.isNonNegative() && hi < cv;
-}
-
 /// Maximum number of binary add/subtract expansions performed when flattening
 /// an affine dividend (producing at most `kMaxAffineDivRemExpansions + 1`
 /// leaves).
@@ -10921,10 +10902,12 @@ static void decomposeAffineDivRemSum(
 
 /// Computes an exact signed `[lo, hi]` interval at `initialValue`'s bitwidth
 /// for `initialValue` plus the sum of `terms`, whose divided terms are divided
-/// by `divisor`.
-static std::pair<APInt, APInt>
+/// by `divisor`. If `maxSpan` is set, bails out early as soon as `hi - lo >=
+/// *maxSpan` (since the span is monotonically non-decreasing across terms).
+static std::optional<std::pair<APInt, APInt>>
 computeAffineSumRange(ArrayRef<AffineDivRemTerm> terms, APInt initialValue,
-                      const llvm::APSInt &divisor) {
+                      const llvm::APSInt &divisor,
+                      const APInt *maxSpan = nullptr) {
   unsigned exactWidth = initialValue.getBitWidth();
   APInt lo = initialValue;
   APInt hi = initialValue;
@@ -10940,8 +10923,10 @@ computeAffineSumRange(ArrayRef<AffineDivRemTerm> terms, APInt initialValue,
     APInt scaledHi = term.scale * termHi.extend(exactWidth);
     lo += llvm::APIntOps::smin(scaledLo, scaledHi);
     hi += llvm::APIntOps::smax(scaledLo, scaledHi);
+    if (maxSpan && !(hi - lo).ult(*maxSpan))
+      return std::nullopt;
   }
-  return {lo, hi};
+  return std::make_pair(std::move(lo), std::move(hi));
 }
 
 /// Replaces `op` with the StableHLO evaluation of the sum of `terms`, whose
@@ -11028,21 +11013,15 @@ static LogicalResult replaceWithAffineLinearCombination(
 /// constant `divisor > 1` when `lhs` is congruent modulo 2^width to
 /// `Q * divisor + R` with provably `Q >= 0`, `0 <= R < divisor`, and
 /// `Q * divisor + R <= typeMax`: `div` becomes `Q` and `rem` becomes `R`.
-static LogicalResult trySimplifyEuclideanAffineDivRem(Operation *op, Value lhs,
-                                                      Value rhs,
-                                                      bool isRemainder,
-                                                      RewriterBase &rewriter) {
-  auto tensorType = cast<RankedTensorType>(lhs.getType());
-  auto intType = dyn_cast<IntegerType>(tensorType.getElementType());
-  SplatElementsAttr divisorAttr;
-  if (!intType || !matchPattern(rhs, m_Constant(&divisorAttr)))
-    return failure();
-
-  unsigned bitWidth = intType.getWidth();
-  bool isUnsigned = intType.isUnsignedInteger() || bitWidth == 1;
-  llvm::APSInt nativeDivisor(divisorAttr.getSplatValue<APInt>(), isUnsigned);
+static LogicalResult
+trySimplifyEuclideanAffineDivRem(Operation *op, Value lhs,
+                                 const llvm::APSInt &nativeDivisor,
+                                 bool isRemainder, RewriterBase &rewriter) {
   if (!nativeDivisor.isStrictlyPositive() || nativeDivisor.isOne())
     return failure();
+
+  unsigned bitWidth = nativeDivisor.getBitWidth();
+  bool isUnsigned = nativeDivisor.isUnsigned();
 
   // With at most `kMaxAffineDivRemExpansions + 1` (33 < 2^6) leaves, each
   // `value * (factor / divisor)` is < 2^(2 * bitWidth), so
@@ -11059,8 +11038,11 @@ static LogicalResult trySimplifyEuclideanAffineDivRem(Operation *op, Value lhs,
 
   // Shift multiples of `divisor` from the remainder's constant into the
   // quotient so that the remainder's lower bound lands in `[0, divisor)`.
-  auto [remainderLo, remainderHi] =
-      computeAffineSumRange(remainderTerms, constantTerm, nativeDivisor);
+  auto remainderRange = computeAffineSumRange(remainderTerms, constantTerm,
+                                              nativeDivisor, &divisor);
+  if (!remainderRange)
+    return failure();
+  auto [remainderLo, remainderHi] = std::move(*remainderRange);
   APInt quotientConstant =
       llvm::APIntOps::RoundingSDiv(remainderLo, divisor, APInt::Rounding::DOWN);
   // Leave zero-quotient dividends untouched and reject negative quotients.
@@ -11071,8 +11053,11 @@ static LogicalResult trySimplifyEuclideanAffineDivRem(Operation *op, Value lhs,
   if (!remainderHi.slt(divisor))
     return failure();
 
-  auto [quotientLo, quotientHi] =
+  auto quotientRange =
       computeAffineSumRange(quotientTerms, quotientConstant, nativeDivisor);
+  if (!quotientRange)
+    return failure();
+  auto [quotientLo, quotientHi] = std::move(*quotientRange);
 
   // `Q >= 0` and `0 <= R < divisor` guarantee `Q * divisor + R >= 0`. When it
   // also fits within `typeMax`, `Q * divisor + R` equals `lhs` as an exact
@@ -11090,6 +11075,53 @@ static LogicalResult trySimplifyEuclideanAffineDivRem(Operation *op, Value lhs,
       nativeDivisor, rewriter);
 }
 
+static bool isAffineDivRemRoot(Value lhs) {
+  Operation *def = lhs.getDefiningOp();
+  if (!def)
+    return false;
+  return isa<stablehlo::AddOp, stablehlo::SubtractOp, stablehlo::MulOp,
+             stablehlo::ShiftLeftOp, stablehlo::BroadcastInDimOp>(def) ||
+         matchPattern(lhs, m_Constant());
+}
+
+// Simplifies integer `div(lhs, divisor)` or `rem(lhs, divisor)` by a positive
+// splat constant divisor, checking both `0 <= lhs < divisor` and affine
+// Euclidean decomposition while avoiding redundant range queries and wide APInt
+// work on non-affine unconstrained dividends.
+static LogicalResult simplifyIntegerDivRemBySplat(Operation *op, Value lhs,
+                                                  Attribute rhsAttr,
+                                                  bool isRemainder,
+                                                  PatternRewriter &rewriter) {
+  auto tensorType = cast<RankedTensorType>(lhs.getType());
+  auto intType = dyn_cast<IntegerType>(tensorType.getElementType());
+  auto divisorAttr = dyn_cast_or_null<SplatElementsAttr>(rhsAttr);
+  if (!intType || !divisorAttr)
+    return failure();
+
+  bool isUnsigned = intType.isUnsignedInteger() || intType.getWidth() == 1;
+  llvm::APSInt divisor(divisorAttr.getSplatValue<APInt>(), isUnsigned);
+  if (!divisor.isStrictlyPositive())
+    return failure();
+
+  auto [lo, hi] = enzyme::getProvableIntegerRange(lhs);
+  if (lo.isNonNegative() && hi < divisor) {
+    if (isRemainder)
+      rewriter.replaceOp(op, lhs);
+    else
+      rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
+          op, cast<ElementsAttr>(makeAttr(tensorType, 0)));
+    return success();
+  }
+
+  // Non-affine dividends cannot decompose further; Euclidean simplification
+  // requires `lo >= divisor` and `hi - lo < divisor`.
+  if (!isAffineDivRemRoot(lhs) && (lo < divisor || !(hi - lo).ult(divisor)))
+    return failure();
+
+  return trySimplifyEuclideanAffineDivRem(op, lhs, divisor, isRemainder,
+                                          rewriter);
+}
+
 struct DivSimplify
     : public CheckedOpRewritePattern<stablehlo::DivOp, DivSimplify> {
   using CheckedOpRewritePattern<stablehlo::DivOp,
@@ -11098,31 +11130,25 @@ struct DivSimplify
   LogicalResult matchAndRewriteImpl(stablehlo::DivOp op,
                                     PatternRewriter &rewriter) const {
     Attribute rhsAttr;
-    bool rhsConst = matchPattern(op.getRhs(), m_Constant(&rhsAttr));
+    if (!matchPattern(op.getRhs(), m_Constant(&rhsAttr)))
+      return failure();
 
     // x / 1 -> x
-    if (rhsConst && (matchPattern(rhsAttr, m_OneFloat()) ||
-                     matchPattern(rhsAttr, m_One()))) {
+    if (matchPattern(rhsAttr, m_OneFloat()) || matchPattern(rhsAttr, m_One())) {
       rewriter.replaceOp(op, op.getLhs());
       return success();
     }
 
     // x / -1 -> negate x
-    if (rhsConst && (matchPattern(rhsAttr, m_NegOneFloat()) ||
-                     matchPattern(rhsAttr, m_NegOne()))) {
+    if (matchPattern(rhsAttr, m_NegOneFloat()) ||
+        matchPattern(rhsAttr, m_NegOne())) {
       rewriter.replaceOpWithNewOp<stablehlo::NegOp>(op, op.getLhs());
       return success();
     }
-    // x / c -> 0 when 0 <= x < c (an iota shorter than c, a lane index).
-    if (dividendWithinDivisor(op.getLhs(), op.getRhs())) {
-      rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
-          op, cast<ElementsAttr>(makeAttr(op.getType(), 0)));
-      return success();
-    }
 
-    if (succeeded(trySimplifyEuclideanAffineDivRem(op, op.getLhs(), op.getRhs(),
-                                                   /*isRemainder=*/false,
-                                                   rewriter)))
+    if (succeeded(simplifyIntegerDivRemBySplat(op, op.getLhs(), rhsAttr,
+                                               /*isRemainder=*/false,
+                                               rewriter)))
       return success();
 
     // x / const -> x * (1 / const)
@@ -11202,25 +11228,18 @@ struct RemSimplify
 
   LogicalResult matchAndRewriteImpl(stablehlo::RemOp op,
                                     PatternRewriter &rewriter) const {
+    Attribute rhsAttr;
+    if (!matchPattern(op.getRhs(), m_Constant(&rhsAttr)))
+      return failure();
 
-    if (matchPattern(op.getRhs(), m_One())) {
+    if (matchPattern(rhsAttr, m_One())) {
       rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
           op, cast<ElementsAttr>(makeAttr(op.getType(), 0)));
       return success();
     }
 
-    // x % c -> x when 0 <= x < c (an iota shorter than c, a lane index).
-    if (dividendWithinDivisor(op.getLhs(), op.getRhs())) {
-      rewriter.replaceOp(op, op.getLhs());
-      return success();
-    }
-
-    if (succeeded(trySimplifyEuclideanAffineDivRem(op, op.getLhs(), op.getRhs(),
-                                                   /*isRemainder=*/true,
-                                                   rewriter)))
-      return success();
-
-    return failure();
+    return simplifyIntegerDivRemBySplat(op, op.getLhs(), rhsAttr,
+                                        /*isRemainder=*/true, rewriter);
   }
 };
 
