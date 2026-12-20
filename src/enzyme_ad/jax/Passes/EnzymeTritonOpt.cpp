@@ -18,10 +18,10 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/IRMapping.h"
-#include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
+#include "src/enzyme_ad/jax/Passes/EnzymeTritonPatterns.h"
 #include "llvm/ADT/SetVector.h"
 #endif
 
@@ -64,6 +64,20 @@ struct FoldExpandedSum : OpRewritePattern<tt::ReduceOp> {
     return success();
   }
 };
+
+// A transform descriptor can be populated before any payload is selected.
+// Resolve argument indices in the actual kernel when matching the pattern.
+static BlockArgument kernelArgument(Value ptr, StringRef function) {
+  auto arg = dyn_cast<BlockArgument>(pointerRoot(ptr));
+  if (!arg)
+    return {};
+  auto fn = dyn_cast<tt::FuncOp>(arg.getOwner()->getParentOp());
+  if (!fn || fn.getName() != function ||
+      arg.getOwner() != &fn.getBody().front() ||
+      !isa<tt::PointerType>(arg.getType()))
+    return {};
+  return arg;
+}
 
 // Disjoint arguments do not rule out a store through a pointer loaded from
 // memory or constructed from an integer. Account for every write in the
@@ -172,8 +186,11 @@ static arith::IndexCastUIOp getTapeIndex(Operation *access) {
 // The producer stores slot i exactly once. The consumer reads slot n-1-j,
 // so cloning the load with i := n-1-j reproduces the captured tile.
 struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
-  ReplayImmutableLoad(MLIRContext *ctx, ArrayRef<Value> immutable)
-      : OpRewritePattern(ctx), immutable(immutable) {}
+  ReplayImmutableLoad(MLIRContext *ctx, StringRef function,
+                      ArrayRef<int64_t> readonlyArgs,
+                      ArrayRef<int64_t> noaliasArgs, PatternBenefit benefit)
+      : OpRewritePattern(ctx, benefit), function(function),
+        readonlyArgs(readonlyArgs), noaliasArgs(noaliasArgs) {}
 
   LogicalResult matchAndRewrite(memref::AllocOp alloc,
                                 PatternRewriter &rewriter) const override {
@@ -223,7 +240,7 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
     auto source = tile.getDefiningOp<tt::LoadOp>();
     if (!source || source->getBlock() != forward.getBody() ||
         source.getIsVolatile() || (source.getMask() && !source.getOther()) ||
-        !llvm::is_contained(immutable, pointerRoot(source.getPtr())))
+        !isImmutable(source.getPtr()))
       return failure();
     llvm::SetVector<Operation *> recipe;
     if (!collectRecipe(saved, forward, source, recipe))
@@ -244,7 +261,19 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
   }
 
 private:
-  SmallVector<Value> immutable;
+  bool isImmutable(Value ptr) const {
+    BlockArgument arg = kernelArgument(ptr, function);
+    if (!arg || findInvalidUse<tt::LoadOp>(arg))
+      return false;
+    int64_t index = arg.getArgNumber();
+    if (llvm::is_contained(readonlyArgs, index))
+      return true;
+    return llvm::is_contained(noaliasArgs, index) &&
+           hasOnlyKnownWrites(cast<tt::FuncOp>(arg.getOwner()->getParentOp()));
+  }
+
+  std::string function;
+  SmallVector<int64_t> readonlyArgs, noaliasArgs;
 };
 
 // Dot pullbacks can have one primal tile extended from f16 and an f32
@@ -252,7 +281,8 @@ private:
 // changes the derivative. Require both an explicit policy and an f16 result
 // consumer and leave the f32 accumulator untouched.
 struct NarrowDotInputs : OpRewritePattern<tt::DotOp> {
-  using OpRewritePattern::OpRewritePattern;
+  NarrowDotInputs(MLIRContext *ctx, StringRef function, PatternBenefit benefit)
+      : OpRewritePattern(ctx, benefit), function(function) {}
 
   static Value halfInput(Value operand) {
     if (auto ext = operand.getDefiningOp<arith::ExtFOp>())
@@ -265,7 +295,8 @@ struct NarrowDotInputs : OpRewritePattern<tt::DotOp> {
 
   LogicalResult matchAndRewrite(tt::DotOp op,
                                 PatternRewriter &rewriter) const override {
-    if (!op->hasOneUse() ||
+    auto fn = op->getParentOfType<tt::FuncOp>();
+    if (!fn || fn.getName() != function || !op->hasOneUse() ||
         op.getInputPrecision() != tt::InputPrecision::IEEE ||
         op.getMaxNumImpreciseAcc() != 0)
       return failure();
@@ -300,6 +331,9 @@ struct NarrowDotInputs : OpRewritePattern<tt::DotOp> {
     });
     return success();
   }
+
+private:
+  std::string function;
 };
 
 template <class Combiner> bool reducesRow(tt::ReduceOp reduce, Value input) {
@@ -353,6 +387,31 @@ struct DetachSoftmaxShift : OpRewritePattern<arith::SubFOp> {
   }
 };
 
+} // namespace
+
+namespace mlir::enzyme {
+void addFoldExpandedSum(RewritePatternSet &patterns, PatternBenefit benefit) {
+  patterns.add<FoldExpandedSum>(patterns.getContext(), benefit);
+}
+void addDetachSoftmaxShift(RewritePatternSet &patterns,
+                           PatternBenefit benefit) {
+  patterns.add<DetachSoftmaxShift>(patterns.getContext(), benefit);
+}
+void addNarrowDotInputs(RewritePatternSet &patterns, StringRef function,
+                        PatternBenefit benefit) {
+  patterns.add<NarrowDotInputs>(patterns.getContext(), function, benefit);
+}
+void addReplayImmutableLoad(RewritePatternSet &patterns, StringRef function,
+                            ArrayRef<int64_t> readonlyArgs,
+                            ArrayRef<int64_t> noaliasArgs,
+                            PatternBenefit benefit) {
+  patterns.add<ReplayImmutableLoad>(patterns.getContext(), function,
+                                    readonlyArgs, noaliasArgs, benefit);
+}
+} // namespace mlir::enzyme
+
+namespace {
+
 using Options = enzyme::EnzymeTritonOptPassOptions;
 
 // Register the selected patterns together so a rewrite can expose matches
@@ -360,38 +419,30 @@ using Options = enzyme::EnzymeTritonOptPassOptions;
 static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                             tt::FuncOp fn,
                                             const Options &options) {
-  MLIRContext *ctx = patterns.getContext();
   if (options.foldExpandedSum)
-    patterns.add<FoldExpandedSum>(ctx);
+    enzyme::addFoldExpandedSum(patterns);
 
-  SmallVector<Value> immutable;
   for (int64_t index : options.readonlyArgs) {
     if (index < 0 || index >= fn.getNumArguments() ||
         !isa<tt::PointerType>(fn.getArgument(index).getType()) ||
         findInvalidUse<tt::LoadOp>(fn.getArgument(index)))
       return fn.emitError("expected a read-only pointer argument at index ")
              << index;
-    immutable.push_back(fn.getArgument(index));
   }
-  if (!options.noaliasArgs.empty()) {
-    bool knownWrites = hasOnlyKnownWrites(fn);
-    for (int64_t index : options.noaliasArgs) {
-      if (index < 0 || index >= fn.getNumArguments() ||
-          !isa<tt::PointerType>(fn.getArgument(index).getType()))
-        return fn.emitError("expected a pointer argument at index ") << index;
-      Value arg = fn.getArgument(index);
-      if (knownWrites && !findInvalidUse<tt::LoadOp>(arg))
-        immutable.push_back(arg);
-    }
+  for (int64_t index : options.noaliasArgs) {
+    if (index < 0 || index >= fn.getNumArguments() ||
+        !isa<tt::PointerType>(fn.getArgument(index).getType()))
+      return fn.emitError("expected a pointer argument at index ") << index;
   }
-  if (!immutable.empty())
-    patterns.add<ReplayImmutableLoad>(ctx, immutable);
+  if (!options.readonlyArgs.empty() || !options.noaliasArgs.empty())
+    enzyme::addReplayImmutableLoad(patterns, fn.getName(), options.readonlyArgs,
+                                   options.noaliasArgs);
 
   if (options.allowFp16Dot)
-    patterns.add<NarrowDotInputs>(ctx);
+    enzyme::addNarrowDotInputs(patterns, fn.getName());
 
   if (options.detachSoftmaxShift)
-    patterns.add<DetachSoftmaxShift>(ctx);
+    enzyme::addDetachSoftmaxShift(patterns);
 
   return success();
 }
