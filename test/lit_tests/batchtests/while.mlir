@@ -73,6 +73,23 @@ module {
     return %r#1 : tensor<2xi64>
   }
 
+  func.func private @count_disable_batch_cf(%n: tensor<i64>) -> tensor<i64> {
+    %c0 = stablehlo.constant dense<0> : tensor<i64>
+    %c1 = stablehlo.constant dense<1> : tensor<i64>
+    %c2 = stablehlo.constant dense<2> : tensor<i64>
+    %r:2 = "stablehlo.while"(%c0, %c0) ({
+    ^bb0(%i: tensor<i64>, %a: tensor<i64>):
+      %p = stablehlo.compare LT, %i, %n : (tensor<i64>, tensor<i64>) -> tensor<i1>
+      stablehlo.return %p : tensor<i1>
+    }, {
+    ^bb0(%i: tensor<i64>, %a: tensor<i64>):
+      %i1 = stablehlo.add %i, %c1 : tensor<i64>
+      %a1 = stablehlo.add %a, %c2 : tensor<i64>
+      stablehlo.return %i1, %a1 : tensor<i64>, tensor<i64>
+    }) {enzymexla.batch_control_flow = false} : (tensor<i64>, tensor<i64>) -> (tensor<i64>, tensor<i64>)
+    return %r#1 : tensor<i64>
+  }
+
   func.func @main() {
     %n = stablehlo.constant dense<[0, 3, 5, 2]> : tensor<4xi64>
     %0 = enzyme.batch @count(%n) <{batch_shape = array<i64: 4>}> : (tensor<4xi64>) -> tensor<4xi64>
@@ -84,6 +101,8 @@ module {
     %2 = enzyme.batch @call_in_while(%nv, %vv) <{batch_shape = array<i64: 2>}> : (tensor<2xi64>, tensor<2x2xi64>) -> tensor<2x2xi64>
     // iter 0 (i=0): [1,2]+2 -> [3,4] + (0+2) = [5,6]; iter 1 (i=1): [5,6]+2 -> [7,8] + (1+2) = [10,11]
     check.expect_eq_const %2, dense<[[10, 20], [10, 11]]> : tensor<2x2xi64>
+    %3 = enzyme.batch @count_disable_batch_cf(%n) <{batch_shape = array<i64: 4>}> : (tensor<4xi64>) -> tensor<4xi64>
+    check.expect_eq_const %3, dense<[0, 6, 10, 4]> : tensor<4xi64>
     return
   }
 }
@@ -108,3 +127,6 @@ module {
 // CHECK: stablehlo.select
 // CHECK-NOT: stablehlo.dynamic_slice
 // CHECK-NOT: stablehlo.dynamic_update_slice
+// CHECK-LABEL: func.func private @batched_count_disable_batch_cf(
+// CHECK: stablehlo.while
+// CHECK: stablehlo.dynamic_slice

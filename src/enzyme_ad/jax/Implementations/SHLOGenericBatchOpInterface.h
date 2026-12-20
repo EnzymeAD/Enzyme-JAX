@@ -21,6 +21,8 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Support/LogicalResult.h"
 
+#include <optional>
+
 using namespace mlir;
 using namespace mlir::enzyme;
 using namespace mlir::stablehlo;
@@ -240,12 +242,25 @@ inline bool isBatchablePure(Operation *op) {
   return isBatchablePure(op, visited);
 }
 
+inline std::optional<bool> lookupBoolAttr(Operation *op, StringRef name) {
+  if (auto attr = op->getAttrOfType<BoolAttr>(name))
+    return attr.getValue();
+  if (auto fn = op->getParentOfType<FunctionOpInterface>()) {
+    if (auto attr = fn->getAttrOfType<BoolAttr>(name))
+      return attr.getValue();
+  }
+  return std::nullopt;
+}
+
 // Batches a `stablehlo.while` by keeping a per-batch-element `active` mask:
 // the batched loop runs while any element is active and elements whose
 // condition is false hold their state.
 inline LogicalResult tryToBatchWhile(stablehlo::WhileOp whileOp,
                                      OpBuilder &builder, IRMapping &mapper,
                                      ArrayRef<int64_t> batchSizes) {
+  if (auto cf = lookupBoolAttr(whileOp, "enzymexla.batch_control_flow");
+      cf && !*cf)
+    return failure();
   if (!isBatchablePure(whileOp))
     return failure();
   if (!whileOp.getCond().hasOneBlock() || !whileOp.getBody().hasOneBlock())
