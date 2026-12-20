@@ -209,6 +209,61 @@ private:
   SmallVector<Value> immutable;
 };
 
+// Dot pullbacks can have one primal tile extended from f16 and an f32
+// cotangent. Rounding the cotangent to f16 can enable tensor cores, but
+// changes the derivative. Require both an explicit policy and an f16 result
+// consumer and leave the f32 accumulator untouched.
+struct NarrowDotInputs : OpRewritePattern<tt::DotOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  static Value halfInput(Value operand) {
+    if (auto ext = operand.getDefiningOp<arith::ExtFOp>())
+      if (cast<RankedTensorType>(ext.getIn().getType())
+              .getElementType()
+              .isF16())
+        return ext.getIn();
+    return {};
+  }
+
+  LogicalResult matchAndRewrite(tt::DotOp op,
+                                PatternRewriter &rewriter) const override {
+    if (!op->hasOneUse() ||
+        op.getInputPrecision() != tt::InputPrecision::IEEE ||
+        op.getMaxNumImpreciseAcc() != 0)
+      return failure();
+    auto trunc = dyn_cast<arith::TruncFOp>(*op->getUsers().begin());
+    if (!trunc ||
+        !cast<RankedTensorType>(trunc.getType()).getElementType().isF16())
+      return failure();
+    for (Value value : op->getOperands()) {
+      auto type = cast<RankedTensorType>(value.getType());
+      if (type.getRank() != 2 || !type.getElementType().isF32() ||
+          type.getEncoding() || !type.hasStaticShape() ||
+          type.getDimSize(0) < 16 || type.getDimSize(1) < 16)
+        return failure();
+    }
+    Value lhs = halfInput(op.getA());
+    Value rhs = halfInput(op.getB());
+    if (!lhs && !rhs)
+      return failure();
+    auto narrow = [&](TypedValue<RankedTensorType> x) {
+      return arith::TruncFOp::create(rewriter, op.getLoc(),
+                                     x.getType().clone(rewriter.getF16Type()),
+                                     x)
+          .getResult();
+    };
+    if (!lhs)
+      lhs = narrow(op.getA());
+    if (!rhs)
+      rhs = narrow(op.getB());
+    rewriter.modifyOpInPlace(op, [&] {
+      op.getAMutable().set(lhs);
+      op.getBMutable().set(rhs);
+    });
+    return success();
+  }
+};
+
 using Options = enzyme::EnzymeTritonOptPassOptions;
 
 // Register the selected patterns together so a rewrite can expose matches
@@ -231,6 +286,9 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
   }
   if (!immutable.empty())
     patterns.add<ReplayImmutableLoad>(ctx, immutable);
+
+  if (options.allowFp16Dot)
+    patterns.add<NarrowDotInputs>(ctx);
 
   return success();
 }
@@ -270,6 +328,9 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
   if (!options.readonlyArgs.empty())
     return module.emitError("readonly-args requires a function name");
 
+  if (options.allowFp16Dot)
+    return module.emitError("allow-fp16-dot requires a function name");
+
   WalkResult result = module.walk([&](tt::FuncOp fn) {
     if (!fn.isExternal() && failed(run(fn)))
       return WalkResult::interrupt();
@@ -292,6 +353,7 @@ struct EnzymeTritonOptPass final
     options.foldExpandedSum = foldExpandedSum;
     options.function = function;
     options.readonlyArgs.assign(readonlyArgs.begin(), readonlyArgs.end());
+    options.allowFp16Dot = allowFp16Dot;
 
     if (failed(optimize(getOperation(), options)))
       signalPassFailure();
