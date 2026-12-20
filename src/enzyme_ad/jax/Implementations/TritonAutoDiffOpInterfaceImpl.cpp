@@ -474,7 +474,9 @@ struct MemoryRev : ReverseAutoDiffOpInterface::ExternalModel<
         triton::DescriptorStoreOp::create(b, loc, ptr, z, indices);
       } else {
         grad = triton::LoadOp::create(b, loc, ptr, mask, mask ? z : Value());
-        triton::StoreOp::create(b, loc, ptr, z, mask);
+        if (!g->shadowClearElidable(orig, orig->getOperand(0),
+                                    triton_detail::isAddressOp))
+          triton::StoreOp::create(b, loc, ptr, z, mask);
       }
       if (!g->isConstantValue(input))
         g->addToDiffe(input, grad, b);
