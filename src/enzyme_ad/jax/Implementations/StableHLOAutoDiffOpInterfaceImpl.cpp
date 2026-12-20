@@ -245,6 +245,7 @@ static inline SmallVector<int64_t> shiftDimensions(ArrayRef<int64_t> dims,
 
 namespace {
 
+using mlir::stablehlo::TransposeOp;
 #include "src/enzyme_ad/jax/Implementations/StableHLODerivatives.inc"
 
 // From
@@ -5723,7 +5724,8 @@ void mlir::enzyme::registerStableHLODialectAutoDiffInterface(
 
     ConstantOp::attachInterface<
         HLOConstantOpBatchInterface<stablehlo::ConstantOp>>(*context);
-    TransposeOp::attachInterface<SHLOTransposeOpBatchInterface>(*context);
+    stablehlo::TransposeOp::attachInterface<SHLOTransposeOpBatchInterface>(
+        *context);
     stablehlo::IfOp::attachInterface<
         SHLOGenericBatchOpInterface<stablehlo::IfOp>>(*context);
     WhileOp::attachInterface<SHLOGenericBatchOpInterface<WhileOp>>(*context);
