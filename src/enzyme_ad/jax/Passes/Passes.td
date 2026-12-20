@@ -1737,6 +1737,16 @@ def TrimCallsites : Pass<"trim-callsites"> {
   ];
 }
 
+def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
+  let summary = "Simplify Triton IR before or after automatic differentiation";
+  let description = [{
+    Run on TTIR before enzyme-wrap or after derivative cleanup, while
+    reductions and tapes are still explicit. Fold a reduction along a
+    dimension just introduced by tt.expand_dims. This also removes the
+    redundant second reduction in the pullback of a row broadcast.
+  }];
+}
+
 def SCFCPUify : Pass<"cpuify"> {
   let summary = "remove barrier ig";
   let dependentDialects =
