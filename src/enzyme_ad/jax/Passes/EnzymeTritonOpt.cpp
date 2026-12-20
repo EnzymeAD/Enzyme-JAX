@@ -169,6 +169,61 @@ static void rematerialize(memref::AllocOp alloc, ArrayRef<Value> immutable) {
   rewriter.eraseOp(alloc);
 }
 
+// Dot pullbacks can have one primal tile extended from f16 and an f32
+// cotangent. Rounding the cotangent to f16 can enable tensor cores, but
+// changes the derivative. Require both an explicit policy and an f16 result
+// consumer and leave the f32 accumulator untouched.
+struct NarrowDotInputs : OpRewritePattern<tt::DotOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  static Value halfInput(Value operand) {
+    if (auto ext = operand.getDefiningOp<arith::ExtFOp>())
+      if (cast<RankedTensorType>(ext.getIn().getType())
+              .getElementType()
+              .isF16())
+        return ext.getIn();
+    return {};
+  }
+
+  LogicalResult matchAndRewrite(tt::DotOp op,
+                                PatternRewriter &rewriter) const override {
+    if (!op->hasOneUse() ||
+        op.getInputPrecision() != tt::InputPrecision::IEEE ||
+        op.getMaxNumImpreciseAcc() != 0)
+      return failure();
+    auto trunc = dyn_cast<arith::TruncFOp>(*op->getUsers().begin());
+    if (!trunc ||
+        !cast<RankedTensorType>(trunc.getType()).getElementType().isF16())
+      return failure();
+    for (Value value : op->getOperands()) {
+      auto type = cast<RankedTensorType>(value.getType());
+      if (type.getRank() != 2 || !type.getElementType().isF32() ||
+          type.getEncoding() || !type.hasStaticShape() ||
+          type.getDimSize(0) < 16 || type.getDimSize(1) < 16)
+        return failure();
+    }
+    Value lhs = halfInput(op.getA());
+    Value rhs = halfInput(op.getB());
+    if (!lhs && !rhs)
+      return failure();
+    auto narrow = [&](TypedValue<RankedTensorType> x) {
+      return arith::TruncFOp::create(rewriter, op.getLoc(),
+                                     x.getType().clone(rewriter.getF16Type()),
+                                     x)
+          .getResult();
+    };
+    if (!lhs)
+      lhs = narrow(op.getA());
+    if (!rhs)
+      rhs = narrow(op.getB());
+    rewriter.modifyOpInPlace(op, [&] {
+      op.getAMutable().set(lhs);
+      op.getBMutable().set(rhs);
+    });
+    return success();
+  }
+};
+
 // The pullback of a broadcast followed by the pullback of expand_dims
 // often sums a row, expands it again and sums the new singleton axis.
 // Only the first sum combines any values. Preserve the original row even
@@ -224,6 +279,9 @@ struct EnzymeTritonOptPass final
         }
         immutable.push_back(fn.getArgument(index));
       }
+    } else if (allowFp16Dot) {
+      module.emitError("allow-fp16-dot requires a function name");
+      return signalPassFailure();
     } else if (!readonlyArgs.empty()) {
       module.emitError("readonly-args requires a function name");
       return signalPassFailure();
@@ -231,6 +289,8 @@ struct EnzymeTritonOptPass final
 
     RewritePatternSet patterns(&getContext());
     patterns.add<FoldExpandedSum>(&getContext());
+    if (allowFp16Dot)
+      patterns.add<NarrowDotInputs>(&getContext());
     walkAndApplyPatterns(scope, std::move(patterns));
     if (!immutable.empty()) {
       SmallVector<memref::AllocOp> tapes;
