@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Enzyme/MLIR/Dialect/Ops.h"
 #include "Enzyme/MLIR/Implementations/CoreDialectsAutoDiffImplementations.h"
 #include "Enzyme/MLIR/Interfaces/AutoDiffOpInterface.h"
 #include "Enzyme/MLIR/Interfaces/GradientUtils.h"
@@ -7,7 +8,11 @@
 #include "Enzyme/MLIR/Passes/EnzymeBatchPass.h"
 #include "Enzyme/MLIR/Passes/RemovalUtils.h"
 
+#include "Dialect/Ops.h"
 #include "stablehlo/dialect/StablehloOps.h"
+
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/SymbolTable.h"
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -120,6 +125,231 @@ inline void batchCloneBlock(Block *srcBlock, Block *destBlock,
                                       batchedFunctionCache, false);
 }
 
+// Clones the operations of `src` (including its terminator) into the end of
+// `dest` with batching applied. Block arguments of `src` must already be
+// mapped in `mapper`.
+inline void batchCloneOps(Block *src, Block *dest, IRMapping &mapper,
+                          ArrayRef<int64_t> batchSizes) {
+  OpBuilder builder(dest, dest->end());
+  std::map<enzyme::batchutils::BatchCacheKey, FunctionOpInterface>
+      batchedFunctionCache;
+  enzyme::batchutils::batchCloneBlock(builder, src, mapper, batchSizes,
+                                      batchedFunctionCache, false);
+}
+
+// Broadcasts a per-batch-element predicate (shape `batchSizes`) to the shape
+// of `target` (shape `batchSizes ++ elementShape`).
+inline Value broadcastBatchPred(OpBuilder &builder, Location loc, Value pred,
+                                Type target, size_t nbatch) {
+  auto tt = cast<RankedTensorType>(target);
+  auto predTy = RankedTensorType::get(tt.getShape(), builder.getI1Type());
+  if (pred.getType() == predTy)
+    return pred;
+  SmallVector<int64_t> dims(nbatch);
+  for (size_t i = 0; i < nbatch; i++)
+    dims[i] = i;
+  return stablehlo::BroadcastInDimOp::create(
+      builder, loc, predTy, pred, builder.getDenseI64ArrayAttr(dims));
+}
+
+struct ScopedActiveMask {
+  static Value &current() {
+    static thread_local Value mask;
+    return mask;
+  }
+  Value prev;
+  explicit ScopedActiveMask(Value next) : prev(current()) { current() = next; }
+  ~ScopedActiveMask() { current() = prev; }
+  ScopedActiveMask(const ScopedActiveMask &) = delete;
+  ScopedActiveMask &operator=(const ScopedActiveMask &) = delete;
+};
+
+inline Value getActiveMask(Block *insertBlock, ArrayRef<int64_t> batchSizes) {
+  Value m = ScopedActiveMask::current();
+  if (!m)
+    return {};
+  Region *r = m.getParentRegion();
+  if (!r || !insertBlock || !r->isAncestor(insertBlock->getParent()))
+    return {};
+  auto tt = dyn_cast<RankedTensorType>(m.getType());
+  if (!tt || !tt.getElementType().isInteger(1) || tt.getShape() != batchSizes)
+    return {};
+  return m;
+}
+
+inline FunctionOpInterface lookupBatchCallTarget(Operation *op) {
+  if (auto callOp = dyn_cast<func::CallOp>(op))
+    return SymbolTable::lookupNearestSymbolFrom<FunctionOpInterface>(
+        op, callOp.getCalleeAttr());
+  if (auto batchOp = dyn_cast<enzyme::BatchOp>(op))
+    return SymbolTable::lookupNearestSymbolFrom<FunctionOpInterface>(
+        op, batchOp.getFnAttr());
+  if (auto fwdOp = dyn_cast<enzyme::ForwardDiffOp>(op))
+    return SymbolTable::lookupNearestSymbolFrom<FunctionOpInterface>(
+        op, fwdOp.getFnAttr());
+  if (auto revOp = dyn_cast<enzyme::AutoDiffOp>(op))
+    return SymbolTable::lookupNearestSymbolFrom<FunctionOpInterface>(
+        op, revOp.getFnAttr());
+  return nullptr;
+}
+
+// Conservative purity check that sees through call-like ops (`func.call`,
+// `enzyme.batch`, `enzyme.fwddiff`, `enzyme.autodiff`), `enzyme.transpose`,
+// and region-bearing StableHLO / Enzyme diff ops inside `stablehlo.if` /
+// `stablehlo.while` bodies.
+inline bool isBatchablePure(Operation *op,
+                            SmallPtrSetImpl<Operation *> &visited) {
+  if (auto callee = lookupBatchCallTarget(op)) {
+    if (callee.isExternal()) {
+      if (auto memEff =
+              callee->getAttrOfType<ArrayAttr>("enzymexla.memory_effects"))
+        return memEff.empty();
+      return false;
+    }
+    if (!visited.insert(callee.getOperation()).second)
+      return true;
+    for (Block &block : callee.getFunctionBody()) {
+      for (Operation &inner : block) {
+        if (!isBatchablePure(&inner, visited))
+          return false;
+      }
+    }
+    return true;
+  }
+  if (isa<enzyme::TransposeOp>(op))
+    return true;
+  if (isa<stablehlo::IfOp, stablehlo::WhileOp, stablehlo::ReduceOp,
+          stablehlo::ReduceWindowOp, stablehlo::ScatterOp, stablehlo::SortOp,
+          stablehlo::MapOp, enzyme::ForwardDiffRegionOp,
+          enzyme::AutoDiffRegionOp>(op)) {
+    for (Region &reg : op->getRegions()) {
+      for (Block &block : reg) {
+        for (Operation &inner : block) {
+          if (!isBatchablePure(&inner, visited))
+            return false;
+        }
+      }
+    }
+    return true;
+  }
+  return isMemoryEffectFree(op);
+}
+
+inline bool isBatchablePure(Operation *op) {
+  SmallPtrSet<Operation *, 16> visited;
+  return isBatchablePure(op, visited);
+}
+
+// Batches a `stablehlo.while` by keeping a per-batch-element `active` mask:
+// the batched loop runs while any element is active and elements whose
+// condition is false hold their state.
+inline LogicalResult tryToBatchWhile(stablehlo::WhileOp whileOp,
+                                     OpBuilder &builder, IRMapping &mapper,
+                                     ArrayRef<int64_t> batchSizes) {
+  if (!isBatchablePure(whileOp))
+    return failure();
+  if (!whileOp.getCond().hasOneBlock() || !whileOp.getBody().hasOneBlock())
+    return failure();
+
+  Location loc = whileOp.getLoc();
+  Value outerMask = getActiveMask(builder.getInsertionBlock(), batchSizes);
+  SmallVector<Value> inits;
+  SmallVector<Type> types;
+  for (auto operand : whileOp->getOperands()) {
+    Value v = mapper.lookup(operand);
+    inits.push_back(v);
+    types.push_back(v.getType());
+  }
+
+  auto newWhile = stablehlo::WhileOp::create(builder, loc, types, inits);
+  Block *condBlock = new Block();
+  Block *bodyBlock = new Block();
+  newWhile.getCond().push_back(condBlock);
+  newWhile.getBody().push_back(bodyBlock);
+
+  Block *srcCond = &whileOp.getCond().front();
+  Block *srcBody = &whileOp.getBody().front();
+
+  // Condition: any(active).
+  {
+    IRMapping condMapper = mapper;
+    for (auto [arg, ty] : llvm::zip(srcCond->getArguments(), types)) {
+      Value newArg = condBlock->addArgument(ty, loc);
+      condMapper.map(arg, newArg);
+    }
+    batchCloneOps(srcCond, condBlock, condMapper, batchSizes);
+    Operation *term = condBlock->getTerminator();
+    Value pred = term->getOperand(0);
+    term->erase();
+
+    OpBuilder cb(condBlock, condBlock->end());
+    if (outerMask)
+      pred = stablehlo::AndOp::create(cb, loc, pred, outerMask);
+    auto scalarI1 = RankedTensorType::get({}, cb.getI1Type());
+    Value falseInit = stablehlo::ConstantOp::create(
+        cb, loc, DenseElementsAttr::get(scalarI1, false));
+    SmallVector<int64_t> dims(batchSizes.size());
+    for (size_t i = 0; i < dims.size(); i++)
+      dims[i] = i;
+    auto red = stablehlo::ReduceOp::create(
+        cb, loc, TypeRange{scalarI1}, ValueRange{pred}, ValueRange{falseInit},
+        cb.getDenseI64ArrayAttr(dims));
+    Block *redBlock = new Block();
+    red.getBody().push_back(redBlock);
+    Value a = redBlock->addArgument(scalarI1, loc);
+    Value b = redBlock->addArgument(scalarI1, loc);
+    OpBuilder rb(redBlock, redBlock->end());
+    Value orv = stablehlo::OrOp::create(rb, loc, a, b);
+    stablehlo::ReturnOp::create(rb, loc, ValueRange{orv});
+    stablehlo::ReturnOp::create(cb, loc, ValueRange{red.getResult(0)});
+  }
+
+  // Body: recompute the active mask, step, and select.
+  {
+    IRMapping bodyMapper = mapper;
+    SmallVector<Value> args;
+    for (auto [i, ty] : llvm::enumerate(types)) {
+      Value newArg = bodyBlock->addArgument(ty, loc);
+      args.push_back(newArg);
+      bodyMapper.map(srcCond->getArgument(i), newArg);
+      bodyMapper.map(srcBody->getArgument(i), newArg);
+    }
+
+    batchCloneOps(srcCond, bodyBlock, bodyMapper, batchSizes);
+    Operation *condTerm = bodyBlock->getTerminator();
+    Value active = condTerm->getOperand(0);
+    condTerm->erase();
+
+    if (outerMask) {
+      OpBuilder ab(bodyBlock, bodyBlock->end());
+      active = stablehlo::AndOp::create(ab, loc, active, outerMask);
+    }
+
+    {
+      ScopedActiveMask maskGuard(active);
+      batchCloneOps(srcBody, bodyBlock, bodyMapper, batchSizes);
+    }
+    Operation *bodyTerm = bodyBlock->getTerminator();
+    SmallVector<Value> stepped(bodyTerm->getOperands().begin(),
+                               bodyTerm->getOperands().end());
+    bodyTerm->erase();
+
+    OpBuilder bb(bodyBlock, bodyBlock->end());
+    SmallVector<Value> outs;
+    for (auto [next, prev] : llvm::zip(stepped, args)) {
+      Value p = broadcastBatchPred(bb, loc, active, next.getType(),
+                                   batchSizes.size());
+      outs.push_back(stablehlo::SelectOp::create(bb, loc, p, next, prev));
+    }
+    stablehlo::ReturnOp::create(bb, loc, outs);
+  }
+
+  for (auto &&[oldRes, newRes] :
+       llvm::zip(whileOp->getResults(), newWhile->getResults()))
+    mapper.map(oldRes, newRes);
+  return success();
+}
+
 inline LogicalResult tryToBatchInner(Operation *src, OpBuilder &builder,
                                      IRMapping &mapper,
                                      ArrayRef<int64_t> batchSizes) {
@@ -176,6 +406,9 @@ inline LogicalResult tryToBatchInner(Operation *src, OpBuilder &builder,
 
     return success();
   }
+
+  if (auto whileOp = dyn_cast<stablehlo::WhileOp>(src))
+    return tryToBatchWhile(whileOp, builder, mapper, batchSizes);
 
   return failure();
 }
