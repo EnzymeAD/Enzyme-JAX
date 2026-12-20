@@ -1765,6 +1765,27 @@ def TrimCallsites : Pass<"trim-callsites"> {
   ];
 }
 
+def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
+  let summary = "Simplify Triton IR before or after automatic differentiation";
+  let description = [{
+    Apply patterns greedily within defined tt.func bodies.
+    Run on TTIR before enzyme-wrap or after derivative cleanup, while
+    reductions and tapes are still explicit. Fold a reduction along a
+    dimension just introduced by tt.expand_dims. This also removes the
+    redundant second reduction in the pullback of a row broadcast.
+  }];
+  let options = [
+    Option<"max_iterations", "max_iterations", "int64_t", "100",
+           "Maximum number of greedy rewrite iterations (-1 for no limit)">,
+    Option<"top_down", "top_down", "bool", "false",
+           "Use top-down traversal for the initial worklist">,
+    Option<"foldExpandedSum", "fold-expanded-sum", "bool", "true",
+           "Fold sums along a newly expanded dimension">,
+    Option<"function", "function", "std::string", "\"\"",
+           "Limit optimization to this tt.func (required for argument indices)">
+  ];
+}
+
 def SCFCPUify : Pass<"cpuify"> {
   let summary = "remove barrier ig";
   let dependentDialects =
