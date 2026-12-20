@@ -751,32 +751,45 @@ getProvableIntegerRange(Value v, int depth = 0) {
     return {std::min(a.first, b.first), std::min(a.second, b.second)};
   }
   if (auto sel = dyn_cast<stablehlo::SelectOp>(def)) {
+    auto full = typeRange();
     auto a = getProvableIntegerRange(sel.getOnTrue(), depth + 1);
+    if (a == full)
+      return full;
     auto b = getProvableIntegerRange(sel.getOnFalse(), depth + 1);
     return {std::min(a.first, b.first), std::max(a.second, b.second)};
   }
   if (auto add = dyn_cast<stablehlo::AddOp>(def)) {
+    auto full = typeRange();
     auto a = getProvableIntegerRange(add.getLhs(), depth + 1);
+    if (a == full)
+      return full;
     auto b = getProvableIntegerRange(add.getRhs(), depth + 1);
+    if (b == full)
+      return full;
     bool ov1 = false, ov2 = false;
     APInt lo =
         isUns ? a.first.uadd_ov(b.first, ov1) : a.first.sadd_ov(b.first, ov1);
     APInt hi = isUns ? a.second.uadd_ov(b.second, ov2)
                      : a.second.sadd_ov(b.second, ov2);
     if (ov1 || ov2)
-      return typeRange();
+      return full;
     return {llvm::APSInt(lo, isUns), llvm::APSInt(hi, isUns)};
   }
   if (auto sub = dyn_cast<stablehlo::SubtractOp>(def)) {
+    auto full = typeRange();
     auto a = getProvableIntegerRange(sub.getLhs(), depth + 1);
+    if (a == full)
+      return full;
     auto b = getProvableIntegerRange(sub.getRhs(), depth + 1);
+    if (b == full)
+      return full;
     bool ov1 = false, ov2 = false;
     APInt lo =
         isUns ? a.first.usub_ov(b.second, ov1) : a.first.ssub_ov(b.second, ov1);
     APInt hi =
         isUns ? a.second.usub_ov(b.first, ov2) : a.second.ssub_ov(b.first, ov2);
     if (ov1 || ov2)
-      return typeRange();
+      return full;
     return {llvm::APSInt(lo, isUns), llvm::APSInt(hi, isUns)};
   }
   if (auto neg = dyn_cast<stablehlo::NegOp>(def)) {
@@ -832,6 +845,7 @@ getProvableIntegerRange(Value v, int depth = 0) {
     return {llvm::APSInt(lo, isUns), llvm::APSInt(hi, isUns)};
   }
   if (auto concatOp = dyn_cast<stablehlo::ConcatenateOp>(def)) {
+    auto full = typeRange();
     std::optional<std::pair<llvm::APSInt, llvm::APSInt>> range;
     for (Value input : concatOp.getInputs()) {
       auto inputType = cast<RankedTensorType>(input.getType());
@@ -843,8 +857,10 @@ getProvableIntegerRange(Value v, int depth = 0) {
       else
         range = {std::min(range->first, nextLo),
                  std::max(range->second, nextHi)};
+      if (*range == full)
+        return full;
     }
-    return range ? *range : typeRange();
+    return range ? *range : full;
   }
   return typeRange();
 }
