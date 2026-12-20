@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Enzyme/MLIR/Dialect/Ops.h"
 #include "Enzyme/MLIR/Implementations/CoreDialectsAutoDiffImplementations.h"
 #include "Enzyme/MLIR/Interfaces/AutoDiffOpInterface.h"
 #include "Enzyme/MLIR/Interfaces/GradientUtils.h"
@@ -7,7 +8,11 @@
 #include "Enzyme/MLIR/Passes/EnzymeBatchPass.h"
 #include "Enzyme/MLIR/Passes/RemovalUtils.h"
 
+#include "Dialect/Ops.h"
 #include "stablehlo/dialect/StablehloOps.h"
+
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/SymbolTable.h"
 
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -120,6 +125,176 @@ inline void batchCloneBlock(Block *srcBlock, Block *destBlock,
                                       batchedFunctionCache, false);
 }
 
+// Clones the operations of `src` (including its terminator) into the end of
+// `dest` with batching applied. Block arguments of `src` must already be
+// mapped in `mapper`.
+inline void batchCloneOps(Block *src, Block *dest, IRMapping &mapper,
+                          ArrayRef<int64_t> batchSizes) {
+  OpBuilder builder(dest, dest->end());
+  std::map<enzyme::batchutils::BatchCacheKey, FunctionOpInterface>
+      batchedFunctionCache;
+  enzyme::batchutils::batchCloneBlock(builder, src, mapper, batchSizes,
+                                      batchedFunctionCache, false);
+}
+
+// Broadcasts a per-batch-element predicate (shape `batchSizes`) to the shape
+// of `target` (shape `batchSizes ++ elementShape`).
+inline Value broadcastBatchPred(OpBuilder &builder, Location loc, Value pred,
+                                Type target, size_t nbatch) {
+  auto tt = cast<RankedTensorType>(target);
+  auto predTy = RankedTensorType::get(tt.getShape(), builder.getI1Type());
+  if (pred.getType() == predTy)
+    return pred;
+  SmallVector<int64_t> dims(nbatch);
+  for (size_t i = 0; i < nbatch; i++)
+    dims[i] = i;
+  return stablehlo::BroadcastInDimOp::create(
+      builder, loc, predTy, pred, builder.getDenseI64ArrayAttr(dims));
+}
+
+inline FunctionOpInterface lookupBatchCallTarget(Operation *op) {
+  if (auto callOp = dyn_cast<func::CallOp>(op))
+    return SymbolTable::lookupNearestSymbolFrom<FunctionOpInterface>(
+        op, callOp.getCalleeAttr());
+  if (auto batchOp = dyn_cast<enzyme::BatchOp>(op))
+    return SymbolTable::lookupNearestSymbolFrom<FunctionOpInterface>(
+        op, batchOp.getFnAttr());
+  if (auto fwdOp = dyn_cast<enzyme::ForwardDiffOp>(op))
+    return SymbolTable::lookupNearestSymbolFrom<FunctionOpInterface>(
+        op, fwdOp.getFnAttr());
+  if (auto revOp = dyn_cast<enzyme::AutoDiffOp>(op))
+    return SymbolTable::lookupNearestSymbolFrom<FunctionOpInterface>(
+        op, revOp.getFnAttr());
+  return nullptr;
+}
+
+inline bool functionContainsWhile(FunctionOpInterface callee,
+                                  SmallPtrSetImpl<Operation *> &visited) {
+  if (!callee || callee.isExternal())
+    return false;
+  if (!visited.insert(callee.getOperation()).second)
+    return false;
+  bool found = false;
+  callee.getFunctionBody().walk([&](Operation *child) {
+    if (isa<stablehlo::WhileOp>(child)) {
+      found = true;
+      return WalkResult::interrupt();
+    }
+    if (auto nested = lookupBatchCallTarget(child)) {
+      if (functionContainsWhile(nested, visited)) {
+        found = true;
+        return WalkResult::interrupt();
+      }
+    }
+    return WalkResult::advance();
+  });
+  return found;
+}
+
+inline bool containsWhile(Operation *op) {
+  SmallPtrSet<Operation *, 16> visited;
+  bool found = false;
+  op->walk([&](Operation *child) {
+    if (isa<stablehlo::WhileOp>(child)) {
+      found = true;
+      return WalkResult::interrupt();
+    }
+    if (auto callee = lookupBatchCallTarget(child)) {
+      if (functionContainsWhile(callee, visited)) {
+        found = true;
+        return WalkResult::interrupt();
+      }
+    }
+    return WalkResult::advance();
+  });
+  return found;
+}
+
+// Conservative purity check that sees through call-like ops (`func.call`,
+// `enzyme.batch`, `enzyme.fwddiff`, `enzyme.autodiff`), `enzyme.transpose`,
+// and region-bearing StableHLO / Enzyme diff ops inside `stablehlo.if` bodies.
+inline bool isBatchablePure(Operation *op,
+                            SmallPtrSetImpl<Operation *> &visited) {
+  if (auto callee = lookupBatchCallTarget(op)) {
+    if (callee.isExternal()) {
+      if (auto memEff =
+              callee->getAttrOfType<ArrayAttr>("enzymexla.memory_effects"))
+        return memEff.empty();
+      return false;
+    }
+    if (!visited.insert(callee.getOperation()).second)
+      return true;
+    for (Block &block : callee.getFunctionBody()) {
+      for (Operation &inner : block) {
+        if (!isBatchablePure(&inner, visited))
+          return false;
+      }
+    }
+    return true;
+  }
+  if (isa<enzyme::TransposeOp>(op))
+    return true;
+  if (isa<stablehlo::IfOp, stablehlo::WhileOp, stablehlo::ReduceOp,
+          stablehlo::ReduceWindowOp, stablehlo::ScatterOp, stablehlo::SortOp,
+          stablehlo::MapOp, enzyme::ForwardDiffRegionOp,
+          enzyme::AutoDiffRegionOp>(op)) {
+    for (Region &reg : op->getRegions()) {
+      for (Block &block : reg) {
+        for (Operation &inner : block) {
+          if (!isBatchablePure(&inner, visited))
+            return false;
+        }
+      }
+    }
+    return true;
+  }
+  return isMemoryEffectFree(op);
+}
+
+inline bool isBatchablePure(Operation *op) {
+  SmallPtrSet<Operation *, 16> visited;
+  return isBatchablePure(op, visited);
+}
+
+// Batches a `stablehlo.if` whose predicate varies across the batch by
+// evaluating both (side-effect free, while-free) branches and selecting per
+// batch element.
+inline LogicalResult tryToBatchPredicatedIf(stablehlo::IfOp ifOp,
+                                            OpBuilder &builder,
+                                            IRMapping &mapper,
+                                            ArrayRef<int64_t> batchSizes) {
+  if (!ifOp.getTrueBranch().hasOneBlock() ||
+      !ifOp.getFalseBranch().hasOneBlock())
+    return failure();
+  if (!isBatchablePure(ifOp) || containsWhile(ifOp))
+    return failure();
+
+  Block *insertBlock = builder.getInsertionBlock();
+  Value pred = mapper.lookup(ifOp.getPred());
+
+  SmallVector<Value> trueVals, falseVals;
+  for (auto &&[branch, vals] :
+       {std::make_pair(&ifOp.getTrueBranch(), &trueVals),
+        std::make_pair(&ifOp.getFalseBranch(), &falseVals)}) {
+    IRMapping branchMapper = mapper;
+    batchCloneOps(&branch->front(), insertBlock, branchMapper, batchSizes);
+    Operation *term = insertBlock->getTerminator();
+    for (auto operand : term->getOperands())
+      vals->push_back(operand);
+    term->erase();
+  }
+
+  builder.setInsertionPointToEnd(insertBlock);
+  for (auto &&[res, tv, fv] :
+       llvm::zip(ifOp->getResults(), trueVals, falseVals)) {
+    Value p = broadcastBatchPred(builder, ifOp.getLoc(), pred, tv.getType(),
+                                 batchSizes.size());
+    auto sel = stablehlo::SelectOp::create(builder, ifOp.getLoc(), p, tv, fv);
+    mapper.map(res, sel.getResult());
+  }
+  return success();
+}
+
 inline LogicalResult tryToBatchInner(Operation *src, OpBuilder &builder,
                                      IRMapping &mapper,
                                      ArrayRef<int64_t> batchSizes) {
@@ -157,7 +332,7 @@ inline LogicalResult tryToBatchInner(Operation *src, OpBuilder &builder,
     auto isone = matchPattern(ifOp.getPred(), m_One());
 
     if (!iszero && !isone)
-      return failure();
+      return tryToBatchPredicatedIf(ifOp, builder, mapper, batchSizes);
 
     auto &reg = isone ? ifOp.getTrueBranch() : ifOp.getFalseBranch();
 
