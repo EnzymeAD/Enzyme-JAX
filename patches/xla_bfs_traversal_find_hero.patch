@@ -1,0 +1,211 @@
+diff --git a/xla/backends/gpu/hlo/analysis/BUILD b/xla/backends/gpu/hlo/analysis/BUILD
+index 00707d09ffcf9..63858549be45c 100644
+--- a/xla/backends/gpu/hlo/analysis/BUILD
++++ b/xla/backends/gpu/hlo/analysis/BUILD
+@@ -150,6 +150,7 @@ cc_library(
+         "//xla/backends/gpu/core:backend_configs_proto_cc",
+         "//xla/backends/gpu/runtime:gpu_constants",
+         "//xla/codegen:hlo_fusion_spec",
++        "//xla/codegen:hlo_fusion_utils",
+         "//xla/codegen:ir_emission_utils",
+         "//xla/codegen/xtile:xtile_config_proto_cc",
+         "//xla/hlo/ir:hlo",
+diff --git a/xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.cc b/xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.cc
+index 3daddfaacee61..efb2bd5fab89b 100644
+--- a/xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.cc
++++ b/xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.cc
+@@ -40,6 +40,7 @@ limitations under the License.
+ #include "xla/backends/gpu/hlo/analysis/reduction_utils.h"
+ #include "xla/backends/gpu/runtime/gpu_constants.h"
+ #include "xla/codegen/hlo_fusion_spec.h"
++#include "xla/codegen/hlo_fusion_utils.h"
+ #include "xla/codegen/ir_emission_utils.h"
+ #include "xla/codegen/xtile/xtile_config.pb.h"
+ #include "xla/hlo/ir/hlo_casting_utils.h"
+@@ -723,18 +724,51 @@ HloInstructionAdaptor FindNonTrivialHero(const HloInstructionAdaptor& instr) {
+ 
+   // Try a bit harder to find a transpose or concat hero. The shared memory
+   // transpose and concat emitters also work if there are elementwise ops with
+-  // more than 1 operand on the path between root and the root op.
+-  auto is_transpose = [](const HloInstruction& node) {
+-    return GetDescriptionForTiledTransposeEmitter(node).has_value();
++  // more than 1 operand on the path between root and the root op. Search for
++  // both in a single traversal, keeping transpose precedence over concatenate.
++  std::optional<HloInstructionAdaptor> transpose_hero;
++  std::optional<HloInstructionAdaptor> concat_hero;
++  bool multiple_transposes = false;
++  bool multiple_concats = false;
++  auto record_candidate = [](std::optional<HloInstructionAdaptor>& slot,
++                             bool& multiple, HloInstructionAdaptor node) {
++    if (slot.has_value()) {
++      multiple = true;
++      slot = std::nullopt;
++    } else if (!multiple) {
++      slot = node;
++    }
+   };
+-  if (auto transpose = FindHero(hero, std::move(is_transpose))) {
+-    return *transpose;
+-  }
+-  auto is_concatenate = [](const HloInstruction& node) {
+-    return node.opcode() == HloOpcode::kConcatenate;
++  HloBfsConsumersFirstTraversal(
++      {hero}, hero.parent(), [&](HloInstructionAdaptor node) {
++        const HloInstruction& hlo = node.instruction();
++        if (GetDescriptionForTiledTransposeEmitter(hlo).has_value()) {
++          record_candidate(transpose_hero, multiple_transposes, node);
++          return (multiple_transposes && multiple_concats)
++                     ? TraversalResult::kInterrupt
++                     : TraversalResult::kSkip;
++        }
++        if (hlo.opcode() == HloOpcode::kConcatenate) {
++          record_candidate(concat_hero, multiple_concats, node);
++          return (multiple_transposes && multiple_concats)
++                     ? TraversalResult::kInterrupt
++                     : TraversalResult::kSkip;
++        }
++        if (!IsIntermediate(&hlo, /*allowed_operand_count=*/3)) {
++          return TraversalResult::kSkip;
++        }
++        return TraversalResult::kAdvance;
++      });
++  auto is_valid_hero = [](const std::optional<HloInstructionAdaptor>& cand) {
++    return cand.has_value() &&
++           !HloBfsAnyOf(cand->GetUsers(), cand->parent(), IsNonTrivialHeroUser,
++                        /*visit_operands=*/false);
+   };
+-  if (auto concatenate = FindHero(hero, std::move(is_concatenate))) {
+-    return *concatenate;
++  if (is_valid_hero(transpose_hero)) {
++    return *transpose_hero;
++  }
++  if (is_valid_hero(concat_hero)) {
++    return *concat_hero;
+   }
+   if (hero.opcode() != HloOpcode::kReduce) {
+     return instr;
+diff --git a/xla/hlo/utils/hlo_traversal.cc b/xla/hlo/utils/hlo_traversal.cc
+index fa9f6f98fb660..9e8482c95ccd6 100644
+--- a/xla/hlo/utils/hlo_traversal.cc
++++ b/xla/hlo/utils/hlo_traversal.cc
+@@ -14,6 +14,7 @@ limitations under the License.
+ ==============================================================================*/
+ #include "xla/hlo/utils/hlo_traversal.h"
+ 
++#include <cstddef>
+ #include <cstdint>
+ #include <functional>
+ #include <memory>
+@@ -81,32 +82,36 @@ void ResolveUsers(int64_t user_operand_index, const HloInstruction* user,
+ 
+ const HloInstruction* ResolveOperand(const HloInstruction* operand,
+                                      const HloFusionAdaptor& fusion_adaptor) {
+-  // Deal with multi-output fusion operands, which are reached via a
+-  // get-tuple-element op.
+-  if (operand->opcode() == HloOpcode::kGetTupleElement &&
+-      operand->operand(0)->opcode() == HloOpcode::kFusion) {
+-    HloInstruction* root = operand->operand(0)->fused_expression_root();
+-    if (root->opcode() == HloOpcode::kTuple &&
+-        fusion_adaptor.ContainsInstruction(root)) {
+-      return root->operand(operand->tuple_index());
+-    }
+-  }
+-
+-  if (!fusion_adaptor.ContainsInstruction(operand)) {
+-    if (operand->opcode() == HloOpcode::kFusion &&  // Not a nested fusion.
+-        fusion_adaptor.ContainsInstruction(operand->fused_expression_root())) {
+-      return operand->fused_expression_root();
+-    }
+-    return operand;
+-  }
+-
+-  if (operand->opcode() == HloOpcode::kParameter) {
+-    if (auto* fusion = operand->parent()->FusionInstruction()) {
+-      return ResolveOperand(fusion->operand(operand->parameter_number()),
+-                            fusion_adaptor);
+-    }
++  switch (operand->opcode()) {
++    case HloOpcode::kGetTupleElement:
++      // Deal with multi-output fusion operands, which are reached via a
++      // get-tuple-element op.
++      if (operand->operand(0)->opcode() == HloOpcode::kFusion) {
++        HloInstruction* root = operand->operand(0)->fused_expression_root();
++        if (root->opcode() == HloOpcode::kTuple &&
++            fusion_adaptor.ContainsInstruction(root)) {
++          return root->operand(operand->tuple_index());
++        }
++      }
++      return operand;
++    case HloOpcode::kFusion:  // Not a nested fusion.
++      if (!fusion_adaptor.ContainsInstruction(operand) &&
++          fusion_adaptor.ContainsInstruction(
++              operand->fused_expression_root())) {
++        return operand->fused_expression_root();
++      }
++      return operand;
++    case HloOpcode::kParameter:
++      if (fusion_adaptor.ContainsInstruction(operand)) {
++        if (auto* fusion = operand->parent()->FusionInstruction()) {
++          return ResolveOperand(fusion->operand(operand->parameter_number()),
++                                fusion_adaptor);
++        }
++      }
++      return operand;
++    default:
++      return operand;
+   }
+-  return operand;
+ }
+ }  // namespace
+ 
+@@ -733,25 +738,37 @@ void HloBfsTraversal(
+     const std::function<TraversalResult(HloInstructionAdaptor node)>&
+         visit_node,
+     bool visit_operands) {
+-  absl::flat_hash_set<HloInstructionAdaptor> visited;
+-  std::queue<HloInstructionAdaptor> q;
++  absl::flat_hash_set<const HloInstruction*> visited;
++  absl::InlinedVector<HloInstructionAdaptor, 32> q;
++  size_t head = 0;
++  auto try_push = [&](const HloInstruction* instr) {
++    if (visited.insert(instr).second) {
++      q.emplace_back(*instr, &fusion);
++    }
++  };
+   auto enqueue = [&](const HloInstructionAdaptor& node) {
+-    const auto& adjacent_nodes =
++    if (visit_operands && node.opcode() != HloOpcode::kParameter) {
++      for (const HloInstruction* operand : node.instruction().operands()) {
++        const HloInstruction* resolved = ResolveOperand(operand, fusion);
++        if (fusion.ContainsInstruction(resolved)) {
++          try_push(resolved);
++        }
++      }
++      return;
++    }
++    const auto adjacent_nodes =
+         visit_operands ? node.GetOperands() : node.GetUsers();
+-    for (const auto& node : adjacent_nodes) {
+-      if (fusion.ContainsInstruction(node) && visited.insert(node).second) {
+-        q.push(node);
++    for (const auto& adj : adjacent_nodes) {
++      if (fusion.ContainsInstruction(adj)) {
++        try_push(&adj.instruction());
+       }
+     }
+   };
+-  for (auto root : roots) {
+-    if (visited.insert(root).second) {
+-      q.push(root);
+-    }
++  for (const auto& root : roots) {
++    try_push(&root.instruction());
+   }
+-  while (!q.empty()) {
+-    HloInstructionAdaptor node = q.front();
+-    q.pop();
++  while (head < q.size()) {
++    HloInstructionAdaptor node = q[head++];
+     switch (visit_node(node)) {
+       case TraversalResult::kAdvance:
+         enqueue(node);
