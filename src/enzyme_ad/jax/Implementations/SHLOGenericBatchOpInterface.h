@@ -22,6 +22,8 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Support/LogicalResult.h"
 
+#include <optional>
+
 using namespace mlir;
 using namespace mlir::enzyme;
 using namespace mlir::stablehlo;
@@ -257,6 +259,16 @@ inline bool isBatchablePure(Operation *op) {
   return isBatchablePure(op, visited);
 }
 
+inline std::optional<bool> lookupBoolAttr(Operation *op, StringRef name) {
+  if (auto attr = op->getAttrOfType<BoolAttr>(name))
+    return attr.getValue();
+  if (auto fn = op->getParentOfType<FunctionOpInterface>()) {
+    if (auto attr = fn->getAttrOfType<BoolAttr>(name))
+      return attr.getValue();
+  }
+  return std::nullopt;
+}
+
 // Reduces a batch-shaped i1 predicate tensor to a scalar tensor<i1> via OR.
 inline Value reduceOrBatch(OpBuilder &builder, Location loc, Value pred,
                            size_t nbatch) {
@@ -337,6 +349,9 @@ inline LogicalResult tryToBatchPredicatedIf(stablehlo::IfOp ifOp,
                                             OpBuilder &builder,
                                             IRMapping &mapper,
                                             ArrayRef<int64_t> batchSizes) {
+  if (auto cf = lookupBoolAttr(ifOp, "enzymexla.batch_control_flow");
+      cf && !*cf)
+    return failure();
   if (!ifOp.getTrueBranch().hasOneBlock() ||
       !ifOp.getFalseBranch().hasOneBlock())
     return failure();
@@ -352,8 +367,14 @@ inline LogicalResult tryToBatchPredicatedIf(stablehlo::IfOp ifOp,
   for (auto resTy : ifOp->getResultTypes())
     resTypes.push_back(applyBatchSizes(resTy, batchSizes));
 
-  bool trueHeavy = isHeavyBranch(ifOp.getTrueBranch().front());
-  bool falseHeavy = isHeavyBranch(ifOp.getFalseBranch().front());
+  std::optional<bool> guardOverride =
+      lookupBoolAttr(ifOp, "enzymexla.if_branch_guard");
+  bool trueHeavy = guardOverride.has_value()
+                       ? *guardOverride
+                       : isHeavyBranch(ifOp.getTrueBranch().front());
+  bool falseHeavy = guardOverride.has_value()
+                        ? *guardOverride
+                        : isHeavyBranch(ifOp.getFalseBranch().front());
   SmallVector<ElementsAttr> zeroAttrs;
   bool canGuard = (trueHeavy || falseHeavy) && !resTypes.empty() &&
                   collectZeroAttrs(resTypes, zeroAttrs);
