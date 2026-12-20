@@ -12,12 +12,14 @@
 #if ENZYME_JAX_ENABLE_TRITON
 #include "Enzyme/MLIR/Dialect/Ops.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
 #include "llvm/ADT/SetVector.h"
@@ -62,6 +64,35 @@ struct FoldExpandedSum : OpRewritePattern<tt::ReduceOp> {
     return success();
   }
 };
+
+// Disjoint arguments do not rule out a store through a pointer loaded from
+// memory or constructed from an integer. Account for every write in the
+// differentiated kernel, including the gradient atomics in the reverse sweep.
+static bool hasOnlyKnownWrites(tt::FuncOp fn) {
+  auto result = fn.walk([&](Operation *op) {
+    // The barrier between sweeps orders accesses but writes no data.
+    if (op == fn || isa<tt::LoadOp, gpu::BarrierOp, memref::AllocOp,
+                        memref::LoadOp, enzyme::LoadOp>(op))
+      return WalkResult::advance();
+    if (isa<tt::StoreOp, tt::AtomicRMWOp, tt::AtomicCASOp>(op)) {
+      auto arg = dyn_cast<BlockArgument>(pointerRoot(op->getOperand(0)));
+      if (!arg || arg.getOwner() != &fn.getBody().front())
+        return WalkResult::interrupt();
+      return WalkResult::advance();
+    }
+    if (isa<memref::StoreOp, enzyme::StoreOp, memref::DeallocOp>(op)) {
+      Value buffer = op->getOperand(isa<memref::DeallocOp>(op) ? 0 : 1);
+      return buffer.getDefiningOp<memref::AllocOp>() ? WalkResult::advance()
+                                                     : WalkResult::interrupt();
+    }
+    // Nested operations are themselves visited by walk.
+    if (op->hasTrait<OpTrait::HasRecursiveMemoryEffects>() ||
+        isMemoryEffectFree(op))
+      return WalkResult::advance();
+    return WalkResult::interrupt();
+  });
+  return !result.wasInterrupted();
+}
 
 // Rebuild only address and mask arithmetic. Loop-carried values, additional
 // memory reads and control flow invalidate this recipe.
@@ -342,6 +373,17 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
              << index;
     immutable.push_back(fn.getArgument(index));
   }
+  if (!options.noaliasArgs.empty()) {
+    bool knownWrites = hasOnlyKnownWrites(fn);
+    for (int64_t index : options.noaliasArgs) {
+      if (index < 0 || index >= fn.getNumArguments() ||
+          !isa<tt::PointerType>(fn.getArgument(index).getType()))
+        return fn.emitError("expected a pointer argument at index ") << index;
+      Value arg = fn.getArgument(index);
+      if (knownWrites && !findInvalidUse<tt::LoadOp>(arg))
+        immutable.push_back(arg);
+    }
+  }
   if (!immutable.empty())
     patterns.add<ReplayImmutableLoad>(ctx, immutable);
 
@@ -389,6 +431,9 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
   if (!options.readonlyArgs.empty())
     return module.emitError("readonly-args requires a function name");
 
+  if (!options.noaliasArgs.empty())
+    return module.emitError("noalias-args requires a function name");
+
   if (options.allowFp16Dot)
     return module.emitError("allow-fp16-dot requires a function name");
 
@@ -414,6 +459,7 @@ struct EnzymeTritonOptPass final
     options.foldExpandedSum = foldExpandedSum;
     options.function = function;
     options.readonlyArgs.assign(readonlyArgs.begin(), readonlyArgs.end());
+    options.noaliasArgs.assign(noaliasArgs.begin(), noaliasArgs.end());
     options.allowFp16Dot = allowFp16Dot;
     options.detachSoftmaxShift = detachSoftmaxShift;
 
