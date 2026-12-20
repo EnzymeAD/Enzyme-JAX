@@ -288,6 +288,35 @@ gentbl_cc_library(
 )
 
 td_library(
+    name = "TritonTransformOpsTdFiles",
+    srcs = [
+        "TransformOps/TritonTransformOps.td",
+    ],
+    deps = [
+        "@llvm-project//mlir:TransformDialectTdFiles",
+    ],
+)
+
+gentbl_cc_library(
+    name = "TritonTransformOpsIncGen",
+    tbl_outs = [
+        (
+            ["-gen-op-decls"],
+            "TransformOps/TritonTransformOps.h.inc",
+        ),
+        (
+            ["-gen-op-defs"],
+            "TransformOps/TritonTransformOps.cpp.inc",
+        ),
+    ],
+    tblgen = "@llvm-project//mlir:mlir-tblgen",
+    td_file = "TransformOps/TritonTransformOps.td",
+    deps = [
+        ":TritonTransformOpsTdFiles",
+    ],
+)
+
+td_library(
     name = "RaisingTransformOpsTdFiles",
     srcs = [
         "TransformOps/RaisingTransformOps.td",
@@ -383,11 +412,12 @@ cc_library(
     copts = select({
         "@rules_cc//cc/compiler:gcc": [],
         "//conditions:default": ["-fbracket-depth=768"],
-    }),
+    }) + triton_copts,
     deps = [
         ":BlockOpOrder",
         ":TransformOpsImplIncGen",
         ":TransformOpsIncGen",
+        ":TritonTransformOpsIncGen",
         ":XLADerivatives",
         "@enzyme//:EnzymeMLIR",
         "@llvm-project//llvm:Support",
