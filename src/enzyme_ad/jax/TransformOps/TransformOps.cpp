@@ -14,6 +14,7 @@
 #include "mlir/Transforms/CSE.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "src/enzyme_ad/jax/BlockOpOrder.h"
+#include "src/enzyme_ad/jax/CheckedRewrite.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeHLOPatterns.h"
 #include "src/enzyme_ad/jax/TransformOps/OpInterfaces.cpp.inc"
 
@@ -306,9 +307,20 @@ public:
 
   void notifyOperationInserted(Operation *op,
                                OpBuilder::InsertPoint previous) override {
+    enzyme::updateCheckedRewriteContextForOp(op);
     blockOrder.notifyOperationInserted(op, previous);
     ForwardingListener::notifyOperationInserted(op, previous);
   }
+  void notifyOperationModified(Operation *op) override {
+    enzyme::updateCheckedRewriteContextForOp(op);
+    ForwardingListener::notifyOperationModified(op);
+  }
+  // Do not forward pattern match failures to TransformRewriter's
+  // ErrorCheckingTrackingListener, which unconditionally constructs and
+  // formats a Diagnostic on every failed match even though greedy rewriting
+  // never inspects it.
+  void notifyMatchFailure(
+      Location loc, function_ref<void(Diagnostic &)> reasonCallback) override {}
   void notifyBlockInserted(Block *block, Region *previous,
                            Region::iterator previousIt) override {
     blockOrder.notifyBlockInserted(block, previous, previousIt);
@@ -338,6 +350,12 @@ DiagnosedSilenceableFailure ApplyEnzymeHLOPatternsOp::applyToOne(
     diag.attachNote(target->getLoc()) << "target payload op";
     return diag;
   }
+
+  if (enzyme::hasDisablePatternAttr(target))
+    return DiagnosedSilenceableFailure::success();
+
+  enzyme::ScopedCheckedRewriteContext scopedRewriteCtx(
+      enzyme::analyzeCheckedRewriteContext(target));
 
   enzyme::BlockOpOrder blockOrder;
   MLIRContext *ctx = target->getContext();
