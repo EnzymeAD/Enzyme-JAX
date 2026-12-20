@@ -1773,6 +1773,14 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     reductions and tapes are still explicit. Fold a reduction along a
     dimension just introduced by tt.expand_dims. This also removes the
     redundant second reduction in the pullback of a row broadcast.
+
+    After AD and before lowering tapes, optionally replay loads from
+    caller-designated immutable inputs instead of saving their tiles.
+    The caller guarantees that the memory read via each listed argument
+    remains unchanged for the whole launch, including via other arguments
+    and other programs. Indices refer to the selected TTIR function's ABI.
+    Only direct read-only pointer uses and matching forward and reverse
+    unit-stride loops are supported. Unmatched tapes are left intact.
   }];
   let options = [
     Option<"max_iterations", "max_iterations", "int64_t", "100",
@@ -1782,7 +1790,9 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     Option<"foldExpandedSum", "fold-expanded-sum", "bool", "true",
            "Fold sums along a newly expanded dimension">,
     Option<"function", "function", "std::string", "\"\"",
-           "Limit optimization to this tt.func (required for argument indices)">
+           "Limit optimization to this tt.func (required for argument indices)">,
+    ListOption<"readonlyArgs", "readonly-args", "int64_t",
+               "Zero-based pointer arguments with immutable pointees">
   ];
 }
 
