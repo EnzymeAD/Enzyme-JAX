@@ -309,6 +309,10 @@ public:
     blockOrder.notifyOperationInserted(op, previous);
     ForwardingListener::notifyOperationInserted(op, previous);
   }
+  void notifyOperationModified(Operation *op) override {
+    blockOrder.notifyOperationModified(op);
+    ForwardingListener::notifyOperationModified(op);
+  }
   void notifyBlockInserted(Block *block, Region *previous,
                            Region::iterator previousIt) override {
     blockOrder.notifyBlockInserted(block, previous, previousIt);

@@ -418,19 +418,27 @@ static bool properlyDominates(enzyme::BlockOpOrder *blockOrder, Operation *a,
 // Returns the value of the non-empty `operands` with the fewest users. Walks
 // the user lists in lockstep and takes the first to end: a buffer read by
 // thousands of gathers is never scanned when each gather has its own index.
-static Value getOperandWithFewestUsers(ValueRange operands) {
+// When `maxUsers` is non-zero and every operand has strictly more than
+// `maxUsers` users, returns a null Value so callers can fall back to an index.
+static Value getOperandWithFewestUsers(ValueRange operands,
+                                       unsigned maxUsers = 0) {
   assert(!operands.empty() && "expected at least one operand");
-  SmallVector<Value::user_iterator> its, ends;
+  if (operands.size() == 1 && maxUsers == 0)
+    return operands[0];
+  SmallVector<Value::user_iterator, 4> its, ends;
   for (Value operand : operands) {
     its.push_back(operand.user_begin());
     ends.push_back(operand.user_end());
   }
+  unsigned steps = 0;
   while (true) {
     for (auto [i, operand] : llvm::enumerate(operands)) {
       if (its[i] == ends[i])
         return operand;
       ++its[i];
     }
+    if (maxUsers && ++steps > maxUsers)
+      return Value();
   }
 }
 
@@ -19577,54 +19585,71 @@ template <typename T> struct CSE final : CheckedOpRewritePattern<T, CSE<T>> {
 
   bool supportsDynamicShapes() { return true; }
 
+  bool tryMatchCandidate(T op, Operation *nop,
+                         PatternRewriter &rewriter) const {
+    if (nop == op)
+      return false;
+    if (!isa<T>(nop))
+      return false;
+    if (nop->getBlock() != op->getBlock())
+      return false;
+    if (op->getName() != nop->getName())
+      return false;
+
+    OperationEquivalence::Flags flags =
+        OperationEquivalence::IgnoreLocations |
+        OperationEquivalence::IgnoreDiscardableAttrs;
+
+    // OperationEquivalence only checks for mlir::OpTrait::IsCommutative
+    if constexpr (!std::is_base_of_v<::mlir::OpTrait::IsCommutative<T>, T>) {
+      flags |= OperationEquivalence::IgnoreCommutativity;
+    }
+
+    if (!OperationEquivalence::isEquivalentTo(op, nop, flags)) {
+      // stablehlo defines a special trait for commutative operations.
+      // check for that here.
+      if constexpr (std::is_base_of_v<::mlir::hlo::OpTrait::IsCommutative<T>,
+                                      T>) {
+        auto opRange = op->getOperands();
+        auto nopRange = nop->getOperands();
+        if (!isCommutativeEquivalent(opRange, nopRange))
+          return false;
+      } else {
+        return false;
+      }
+    }
+
+    Operation *kept = op, *erased = nop;
+    if (isBeforeInBlock(blockOrder, nop, op))
+      std::swap(kept, erased);
+    rewriter.replaceOp(erased, kept);
+    // The operands of `kept` lost a user, which can enable patterns rooted at
+    // `kept` that require them to have a single one.
+    rewriter.modifyOpInPlace(kept, [] {});
+    return true;
+  }
+
   LogicalResult matchAndRewriteImpl(T op, PatternRewriter &rewriter) const {
     if (op->getNumOperands() == 0)
       return failure();
-    // An equivalent op uses every operand of this one, so it is among the
-    // users of whichever operand has the fewest.
-    Value key = getOperandWithFewestUsers(op->getOperands());
-    for (auto nop : key.getUsers()) {
-      if (nop == op)
-        continue;
-      if (!isa<T>(nop))
-        continue;
-      if (nop->getBlock() != op->getBlock())
-        continue;
 
-      if (op->getName() != nop->getName())
-        continue;
-
-      OperationEquivalence::Flags flags =
-          OperationEquivalence::IgnoreLocations |
-          OperationEquivalence::IgnoreDiscardableAttrs;
-
-      // OperationEquivalence only checks for mlir::OpTrait::IsCommutative
-      if constexpr (!std::is_base_of_v<::mlir::OpTrait::IsCommutative<T>, T>) {
-        flags |= OperationEquivalence::IgnoreCommutativity;
+    // When every operand is a high-fanout hub (e.g. constants/tables shared
+    // across unrolled iterations), use BlockOpOrder's lazy per-block hash
+    // index instead of walking thousands of users.
+    static constexpr unsigned kUserScanThreshold = 16;
+    Value key = getOperandWithFewestUsers(op->getOperands(),
+                                          blockOrder ? kUserScanThreshold : 0);
+    if (key) {
+      for (Operation *nop : key.getUsers()) {
+        if (tryMatchCandidate(op, nop, rewriter))
+          return success();
       }
+      return failure();
+    }
 
-      if (!OperationEquivalence::isEquivalentTo(op, nop, flags)) {
-        // stablehlo defines a special trait for commutative operations.
-        // check for that here.
-        if constexpr (std::is_base_of_v<::mlir::hlo::OpTrait::IsCommutative<T>,
-                                        T>) {
-          auto opRange = op->getOperands();
-          auto nopRange = nop->getOperands();
-          if (!isCommutativeEquivalent(opRange, nopRange))
-            continue;
-        } else {
-          continue;
-        }
-      }
-
-      Operation *kept = op, *erased = nop;
-      if (isBeforeInBlock(blockOrder, nop, op))
-        std::swap(kept, erased);
-      rewriter.replaceOp(erased, kept);
-      // The operands of `kept` lost a user, which can enable patterns rooted at
-      // `kept` that require them to have a single one.
-      rewriter.modifyOpInPlace(kept, [] {});
-      return success();
+    for (Operation *nop : blockOrder->lookupCSECandidates(op)) {
+      if (tryMatchCandidate(op, nop, rewriter))
+        return success();
     }
     return failure();
   }
