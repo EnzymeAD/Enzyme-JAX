@@ -2,10 +2,16 @@
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt | FileCheck %s --check-prefix=DEFAULT
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=rev readonly-args=0,1" --canonicalize --cse | FileCheck %s
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="top_down=true function=rev readonly-args=0,1" --canonicalize --cse | FileCheck %s
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=rev noalias-args=0,1,2" --canonicalize --cse | FileCheck %s
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=rev noalias-args=1,2" | FileCheck %s --check-prefix=DEFAULT
+// RUN: not enzymexlamlir-opt %s --enzyme-triton-opt="noalias-args=0" 2>&1 | FileCheck %s --check-prefix=NOALIAS
+// RUN: not enzymexlamlir-opt %s --enzyme-triton-opt="function=rev noalias-args=3" 2>&1 | FileCheck %s --check-prefix=SCALAR
 // RUN: not enzymexlamlir-opt %s --enzyme-triton-opt="readonly-args=0" 2>&1 | FileCheck %s --check-prefix=NOFUNC
 // RUN: not enzymexlamlir-opt %s --enzyme-triton-opt="function=rev readonly-args=2" 2>&1 | FileCheck %s --check-prefix=WRITTEN
 // RUN: not enzymexlamlir-opt %s --enzyme-triton-opt="function=rev readonly-args=5" 2>&1 | FileCheck %s --check-prefix=MISSING
 
+// NOALIAS: noalias-args requires a function name
+// SCALAR: expected a pointer argument at index 3
 // NOFUNC: readonly-args requires a function name
 // WRITTEN: expected a read-only pointer argument at index 2
 // MISSING: expected a read-only pointer argument at index 5
@@ -35,6 +41,7 @@ tt.func @rev(%k: !tt.ptr<f16>, %v: !tt.ptr<f16>, %out: !tt.ptr<f16>, %mask: tens
     memref.store %prev, %b[%slot] : memref<4xf16>
     scf.yield %val : f16
   }
+  gpu.barrier
   %r = scf.for %j = %c0 to %c4 step %c1 iter_args(%acc = %init) -> (tensor<4x2xf16>) : i32 {
     %rev = arith.subi %c3, %j : i32
     %slot = arith.index_castui %rev : i32 to index
