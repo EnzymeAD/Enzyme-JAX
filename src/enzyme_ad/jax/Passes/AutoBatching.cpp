@@ -3933,9 +3933,10 @@ struct ParallelWhileBatcher {
              invariantElements(sc.getInputs()[0]) < 0))
           return failure();
       } else if (isa<enzymexla::WrapOp, enzymexla::ExtendOp,
-                     enzymexla::RotateOp>(&op)) {
-        // along the same dimension past the batch one
-        if (!broadcastable(op.getOperand(0)))
+                     enzymexla::RotateOp, stablehlo::TriangularSolveOp,
+                     stablehlo::CholeskyOp>(&op)) {
+        // batched along the new leading dimension
+        if (!llvm::all_of(op.getOperands(), broadcastable))
           return failure();
       } else {
         return failure();
@@ -4645,6 +4646,8 @@ void populateAutoBatchingPassPatterns(RewritePatternSet &patterns,
              SliceToBatch<stablehlo::ReverseOp>,
              SliceToBatch<stablehlo::ConvolutionOp>,
              SliceToBatch<stablehlo::ScatterOp>,
+             SliceToBatch<stablehlo::TriangularSolveOp>,
+             SliceToBatch<stablehlo::CholeskyOp>,
              SliceToBatchWithReshapeLikeCheck<stablehlo::BroadcastInDimOp>,
              SliceToBatchWithReshapeLikeCheck<stablehlo::TransposeOp>,
              SliceToBatchElementwise>(ctx, PatternBenefit(1), blockOrder);
@@ -4663,6 +4666,8 @@ void populateAutoBatchingPassPatterns(RewritePatternSet &patterns,
                  ConcatInsertDimToBatch<stablehlo::ReverseOp>,
                  ConcatInsertDimToBatch<stablehlo::ReduceWindowOp>,
                  ConcatInsertDimToBatch<stablehlo::ConvolutionOp>,
+                 ConcatInsertDimToBatch<stablehlo::TriangularSolveOp>,
+                 ConcatInsertDimToBatch<stablehlo::CholeskyOp>,
                  ConcatInsertDimElementwiseToBatch>(ctx);
   }
 

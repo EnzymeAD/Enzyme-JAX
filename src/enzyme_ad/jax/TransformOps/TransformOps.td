@@ -3480,6 +3480,15 @@ def ApplyConcatInsertDimScatterPatterns : EnzymeHLOPatternOp<
   let patterns = ["ConcatInsertDimToBatch<stablehlo::ScatterOp>"];
 }
 
+def ApplyConcatInsertDimTriangularSolvePatterns : EnzymeHLOPatternOp<
+    "concat_insert_dim_triangular_solve"> {
+  let patterns = ["ConcatInsertDimToBatch<stablehlo::TriangularSolveOp>"];
+}
+def ApplyConcatInsertDimCholeskyPatterns : EnzymeHLOPatternOp<
+    "concat_insert_dim_cholesky"> {
+  let patterns = ["ConcatInsertDimToBatch<stablehlo::CholeskyOp>"];
+}
+
 def ApplyConcatInsertDimElementwisePatterns : EnzymeHLOPatternOp<
     "concat_insert_dim_elementwise"> {
   let patterns = ["ConcatInsertDimElementwiseToBatch"];
@@ -3536,6 +3545,15 @@ def ApplyReduceWindowSliceToBatchPatterns : EnzymeHLOPatternOp<
 def ApplyConvolutionSliceToBatchPatterns : EnzymeHLOPatternOp<
     "convolution_slice_to_batch"> {
   let patterns = ["SliceToBatch<stablehlo::ConvolutionOp>"];
+}
+
+def ApplyTriangularSolveSliceToBatchPatterns : EnzymeHLOPatternOp<
+    "triangular_solve_slice_to_batch"> {
+  let patterns = ["SliceToBatch<stablehlo::TriangularSolveOp>"];
+}
+def ApplyCholeskySliceToBatchPatterns : EnzymeHLOPatternOp<
+    "cholesky_slice_to_batch"> {
+  let patterns = ["SliceToBatch<stablehlo::CholeskyOp>"];
 }
 
 def ApplyElementwiseSliceToBatchPatterns : EnzymeHLOPatternOp<
