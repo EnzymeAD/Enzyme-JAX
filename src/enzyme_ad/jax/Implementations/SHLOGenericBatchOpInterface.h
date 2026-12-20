@@ -9,6 +9,7 @@
 #include "Enzyme/MLIR/Passes/RemovalUtils.h"
 
 #include "Dialect/Ops.h"
+#include "src/enzyme_ad/jax/Dialect/Ops.h"
 #include "stablehlo/dialect/StablehloOps.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -256,9 +257,82 @@ inline bool isBatchablePure(Operation *op) {
   return isBatchablePure(op, visited);
 }
 
+// Reduces a batch-shaped i1 predicate tensor to a scalar tensor<i1> via OR.
+inline Value reduceOrBatch(OpBuilder &builder, Location loc, Value pred,
+                           size_t nbatch) {
+  auto predTy = cast<RankedTensorType>(pred.getType());
+  if (predTy.getRank() == 0)
+    return pred;
+  auto scalarI1 = RankedTensorType::get({}, builder.getI1Type());
+  Value falseInit = stablehlo::ConstantOp::create(
+      builder, loc, scalarI1,
+      SplatElementsAttr::get(scalarI1, builder.getBoolAttr(false)));
+  SmallVector<int64_t> dims(nbatch);
+  for (size_t i = 0; i < nbatch; i++)
+    dims[i] = i;
+  auto red = stablehlo::ReduceOp::create(
+      builder, loc, TypeRange{scalarI1}, ValueRange{pred},
+      ValueRange{falseInit}, builder.getDenseI64ArrayAttr(dims));
+  Block *redBlock = new Block();
+  red.getBody().push_back(redBlock);
+  Value a = redBlock->addArgument(scalarI1, loc);
+  Value b = redBlock->addArgument(scalarI1, loc);
+  OpBuilder rb(redBlock, redBlock->end());
+  Value orv = stablehlo::OrOp::create(rb, loc, a, b);
+  stablehlo::ReturnOp::create(rb, loc, ValueRange{orv});
+  return red.getResult(0);
+}
+
+// Returns true when a branch contains enough compute, a call, nested control
+// flow, or a heavy op that skipping it via an `any(pred)` scalar guard beats
+// unconditional branchless evaluation.
+inline bool isHeavyBranch(Block &block) {
+  constexpr unsigned kHeavyOpThreshold = 8;
+  unsigned numOps = 0;
+  bool heavy = false;
+  block.walk([&](Operation *op) {
+    if (op->hasTrait<OpTrait::IsTerminator>())
+      return WalkResult::advance();
+    if (++numOps > kHeavyOpThreshold) {
+      heavy = true;
+      return WalkResult::interrupt();
+    }
+    if (lookupBatchCallTarget(op) != nullptr ||
+        isa<stablehlo::DotGeneralOp, stablehlo::DotOp, stablehlo::ConvolutionOp,
+            stablehlo::TriangularSolveOp, stablehlo::CholeskyOp,
+            stablehlo::FftOp, stablehlo::SortOp, stablehlo::ScatterOp,
+            stablehlo::ReduceOp, stablehlo::ReduceWindowOp,
+            stablehlo::CustomCallOp, stablehlo::IfOp, stablehlo::WhileOp,
+            enzymexla::LUFactorizationOp>(op)) {
+      heavy = true;
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  return heavy;
+}
+
+inline bool collectZeroAttrs(ArrayRef<Type> resTypes,
+                             SmallVectorImpl<ElementsAttr> &zeroAttrs) {
+  zeroAttrs.clear();
+  zeroAttrs.reserve(resTypes.size());
+  for (Type ty : resTypes) {
+    auto adTy = dyn_cast<AutoDiffTypeInterface>(ty);
+    if (!adTy)
+      return false;
+    auto nullAttr = dyn_cast_or_null<ElementsAttr>(adTy.createNullAttr());
+    if (!nullAttr)
+      return false;
+    zeroAttrs.push_back(nullAttr);
+  }
+  return true;
+}
+
 // Batches a `stablehlo.if` whose predicate varies across the batch by
 // evaluating both (side-effect free, while-free) branches and selecting per
-// batch element.
+// batch element. Heavy branches are individually wrapped in a single-clone
+// `stablehlo.if(reduce_or(pred))` (or `reduce_or(not(pred))`) guard so
+// unvisited branches are skipped at 0% divergence without duplicating IR.
 inline LogicalResult tryToBatchPredicatedIf(stablehlo::IfOp ifOp,
                                             OpBuilder &builder,
                                             IRMapping &mapper,
@@ -269,27 +343,76 @@ inline LogicalResult tryToBatchPredicatedIf(stablehlo::IfOp ifOp,
   if (!isBatchablePure(ifOp) || containsWhile(ifOp))
     return failure();
 
+  Location loc = ifOp.getLoc();
   Block *insertBlock = builder.getInsertionBlock();
   Value pred = mapper.lookup(ifOp.getPred());
 
+  SmallVector<Type> resTypes;
+  resTypes.reserve(ifOp->getNumResults());
+  for (auto resTy : ifOp->getResultTypes())
+    resTypes.push_back(applyBatchSizes(resTy, batchSizes));
+
+  bool trueHeavy = isHeavyBranch(ifOp.getTrueBranch().front());
+  bool falseHeavy = isHeavyBranch(ifOp.getFalseBranch().front());
+  SmallVector<ElementsAttr> zeroAttrs;
+  bool canGuard = (trueHeavy || falseHeavy) && !resTypes.empty() &&
+                  collectZeroAttrs(resTypes, zeroAttrs);
+
   SmallVector<Value> trueVals, falseVals;
-  for (auto &&[branch, vals] :
-       {std::make_pair(&ifOp.getTrueBranch(), &trueVals),
-        std::make_pair(&ifOp.getFalseBranch(), &falseVals)}) {
+  struct BranchSpec {
+    Region *region;
+    SmallVector<Value> *vals;
+    bool isHeavy;
+    bool isTrue;
+  };
+  BranchSpec branches[] = {
+      {&ifOp.getTrueBranch(), &trueVals, trueHeavy, true},
+      {&ifOp.getFalseBranch(), &falseVals, falseHeavy, false},
+  };
+  for (const BranchSpec &spec : branches) {
+    builder.setInsertionPointToEnd(insertBlock);
     IRMapping branchMapper = mapper;
-    batchCloneOps(&branch->front(), insertBlock, branchMapper, batchSizes);
-    Operation *term = insertBlock->getTerminator();
-    for (auto operand : term->getOperands())
-      vals->push_back(operand);
-    term->erase();
+    if (canGuard && spec.isHeavy) {
+      Value branchPred =
+          spec.isTrue
+              ? pred
+              : stablehlo::NotOp::create(builder, loc, pred).getResult();
+      Value anyActive =
+          reduceOrBatch(builder, loc, branchPred, batchSizes.size());
+      auto guardedIf =
+          stablehlo::IfOp::create(builder, loc, resTypes, anyActive);
+      Block *execBlock = new Block();
+      Block *zeroBlock = new Block();
+      guardedIf.getTrueBranch().push_back(execBlock);
+      guardedIf.getFalseBranch().push_back(zeroBlock);
+
+      batchCloneOps(&spec.region->front(), execBlock, branchMapper, batchSizes);
+
+      OpBuilder zeroBuilder(zeroBlock, zeroBlock->end());
+      SmallVector<Value> zeros;
+      zeros.reserve(zeroAttrs.size());
+      for (ElementsAttr attr : zeroAttrs)
+        zeros.push_back(stablehlo::ConstantOp::create(zeroBuilder, loc, attr));
+      stablehlo::ReturnOp::create(zeroBuilder, loc, zeros);
+
+      for (Value res : guardedIf->getResults())
+        spec.vals->push_back(res);
+    } else {
+      batchCloneOps(&spec.region->front(), insertBlock, branchMapper,
+                    batchSizes);
+      Operation *term = insertBlock->getTerminator();
+      for (auto operand : term->getOperands())
+        spec.vals->push_back(operand);
+      term->erase();
+    }
   }
 
   builder.setInsertionPointToEnd(insertBlock);
   for (auto &&[res, tv, fv] :
        llvm::zip(ifOp->getResults(), trueVals, falseVals)) {
-    Value p = broadcastBatchPred(builder, ifOp.getLoc(), pred, tv.getType(),
-                                 batchSizes.size());
-    auto sel = stablehlo::SelectOp::create(builder, ifOp.getLoc(), p, tv, fv);
+    Value p =
+        broadcastBatchPred(builder, loc, pred, tv.getType(), batchSizes.size());
+    auto sel = stablehlo::SelectOp::create(builder, loc, p, tv, fv);
     mapper.map(res, sel.getResult());
   }
   return success();
