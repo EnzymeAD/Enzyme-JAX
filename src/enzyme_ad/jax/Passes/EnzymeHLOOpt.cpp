@@ -28775,26 +28775,26 @@ struct DeadRegionCheckItem {
 
 } // namespace
 
-/// Returns the exact clamped update polyhedron `[start, start + updateShape)`
-/// of `dus` per StableHLO `DynamicUpdateSliceOp` clamping semantics, or
-/// `std::nullopt` for dynamic, zero-rank, zero-extent, or non-constant-offset
-/// updates.
-static std::optional<presburger::IntegerPolyhedron>
-getClampedDUSDomain(stablehlo::DynamicUpdateSliceOp dus) {
+/// Extracts the exact clamped update box `[starts[d], starts[d] + extents[d])`
+/// of `dus` per StableHLO `DynamicUpdateSliceOp` clamping semantics, returning
+/// false for dynamic, zero-rank, zero-extent, or non-constant-offset updates.
+static bool getClampedDUSBox(stablehlo::DynamicUpdateSliceOp dus,
+                             SmallVectorImpl<int64_t> &starts,
+                             SmallVectorImpl<int64_t> &extents) {
   auto operandType = dyn_cast<RankedTensorType>(dus.getOperand().getType());
   auto updateType = dyn_cast<RankedTensorType>(dus.getUpdate().getType());
   if (!operandType || !updateType || !operandType.hasStaticShape() ||
       !updateType.hasStaticShape())
-    return std::nullopt;
+    return false;
 
   int64_t rank = operandType.getRank();
   assert(updateType.getRank() == rank &&
          "DynamicUpdateSliceOp update rank must match operand rank");
   if (rank == 0)
-    return std::nullopt;
+    return false;
 
-  SmallVector<int64_t> starts;
-  SmallVector<int64_t> extents;
+  starts.clear();
+  extents.clear();
   starts.reserve(rank);
   extents.reserve(rank);
 
@@ -28804,7 +28804,7 @@ getClampedDUSDomain(stablehlo::DynamicUpdateSliceOp dus) {
     assert(updateDim >= 0 && updateDim <= operandDim &&
            "DynamicUpdateSliceOp update extent must lie in [0, operandDim]");
     if (updateDim == 0)
-      return std::nullopt;
+      return false;
 
     int64_t maxStart = operandDim - updateDim;
     if (maxStart == 0) {
@@ -28816,7 +28816,7 @@ getClampedDUSDomain(stablehlo::DynamicUpdateSliceOp dus) {
 
     DenseIntElementsAttr startAttr;
     if (!matchPattern(dus.getStartIndices()[dim], m_Constant(&startAttr)))
-      return std::nullopt;
+      return false;
     assert(startAttr.getNumElements() == 1 &&
            "DynamicUpdateSliceOp start index must be a scalar tensor");
 
@@ -28835,9 +28835,16 @@ getClampedDUSDomain(stablehlo::DynamicUpdateSliceOp dus) {
     starts.push_back(clampedStart);
     extents.push_back(updateDim);
   }
+  return true;
+}
 
+static std::optional<presburger::IntegerPolyhedron>
+getClampedDUSDomain(stablehlo::DynamicUpdateSliceOp dus) {
+  SmallVector<int64_t, 4> starts, extents;
+  if (!getClampedDUSBox(dus, starts, extents))
+    return std::nullopt;
   presburger::PresburgerSpace space =
-      presburger::PresburgerSpace::getSetSpace(rank);
+      presburger::PresburgerSpace::getSetSpace(starts.size());
   return getBoundedDomain(space, starts, extents);
 }
 
@@ -28870,20 +28877,20 @@ getAxisBandDomain(const presburger::PresburgerSpace &space, int64_t dim,
   return band;
 }
 
-/// Returns true if every element inside `initialDomain` of `rootValue` is
+/// Returns true if every element inside `initialRemaining` of `rootValue` is
 /// provably dead across all transitive users of `rootValue` (either skipped by
 /// disjoint `SliceOp`s or completely overwritten by downstream
 /// `DynamicUpdateSliceOp` or `UpdateWithoutCornersOp` ops).
-static bool isRegionDeadIn(Value rootValue,
-                           const presburger::IntegerPolyhedron &initialDomain) {
-  presburger::PresburgerSpace space = initialDomain.getSpace();
+static bool isRegionDeadInPresburger(Value rootValue,
+                                     presburger::PresburgerSet initialRemaining,
+                                     size_t &visits) {
+  presburger::PresburgerSpace space = initialRemaining.getSpace();
   int64_t rank = static_cast<int64_t>(space.getNumSetDimVars());
   // Explicit inline capacity 1 because `PresburgerSet` exceeds LLVM's default
   // `SmallVector` inline-element size cap (256 bytes).
   SmallVector<DeadRegionCheckItem, 1> worklist;
   worklist.push_back(
-      DeadRegionCheckItem{rootValue, presburger::PresburgerSet(initialDomain)});
-  size_t visits = 0;
+      DeadRegionCheckItem{rootValue, std::move(initialRemaining)});
 
   while (!worklist.empty()) {
     DeadRegionCheckItem item = worklist.pop_back_val();
@@ -28970,6 +28977,166 @@ static bool isRegionDeadIn(Value rootValue,
   return true;
 }
 
+static presburger::PresburgerSet
+makeBoxPresburgerSet(const presburger::PresburgerSpace &space,
+                     ArrayRef<int64_t> starts, ArrayRef<int64_t> limits) {
+  int64_t rank = static_cast<int64_t>(starts.size());
+  SmallVector<int64_t, 4> extents(rank);
+  for (int64_t d = 0; d < rank; ++d)
+    extents[d] = limits[d] - starts[d];
+  return presburger::PresburgerSet(getBoundedDomain(space, starts, extents));
+}
+
+static bool isSupportedDeadRegionUse(OpOperand &use) {
+  Operation *user = use.getOwner();
+  if (isa<stablehlo::SliceOp>(user))
+    return true;
+  if (auto nextDUS = dyn_cast<stablehlo::DynamicUpdateSliceOp>(user))
+    return &use == &nextDUS.getOperandMutable();
+  if (auto uwc = dyn_cast<enzymexla::UpdateWithoutCornersOp>(user))
+    return &use == &uwc.getOperandMutable();
+  return false;
+}
+
+// Fast axis-aligned box path for DeadDUSWriteElim: handles disjoint slices,
+// full overwrites, and single-axis trims with integer interval comparisons,
+// falling back to Presburger only when an overwrite splits the box.
+static bool isBoxRegionDeadIn(Value rootValue, ArrayRef<int64_t> initialStarts,
+                              ArrayRef<int64_t> initialExtents) {
+  int64_t rank = static_cast<int64_t>(initialStarts.size());
+  struct BoxItem {
+    Value value;
+    SmallVector<int64_t, 4> starts;
+    SmallVector<int64_t, 4> limits;
+  };
+  SmallVector<BoxItem, 4> worklist;
+  BoxItem root{rootValue, SmallVector<int64_t, 4>(initialStarts), {}};
+  root.limits.reserve(rank);
+  for (int64_t d = 0; d < rank; ++d)
+    root.limits.push_back(initialStarts[d] + initialExtents[d]);
+  worklist.push_back(std::move(root));
+
+  size_t visits = 0;
+  SmallVector<int64_t, 4> nextStarts, nextExtents;
+
+  while (!worklist.empty()) {
+    BoxItem item = worklist.pop_back_val();
+    if (++visits > kProvenanceWalkBudget)
+      return false;
+
+    for (OpOperand &use : item.value.getUses()) {
+      Operation *user = use.getOwner();
+
+      if (auto slice = dyn_cast<stablehlo::SliceOp>(user)) {
+        ArrayRef<int64_t> sStarts = slice.getStartIndices();
+        ArrayRef<int64_t> sLimits = slice.getLimitIndices();
+        bool disjoint = false;
+        for (int64_t d = 0; d < rank; ++d) {
+          if (sLimits[d] <= sStarts[d] || sLimits[d] <= item.starts[d] ||
+              item.limits[d] <= sStarts[d]) {
+            disjoint = true;
+            break;
+          }
+        }
+        if (disjoint)
+          continue;
+        return false;
+      }
+
+      if (auto nextDUS = dyn_cast<stablehlo::DynamicUpdateSliceOp>(user)) {
+        if (&use != &nextDUS.getOperandMutable())
+          return false;
+        if (!getClampedDUSBox(nextDUS, nextStarts, nextExtents)) {
+          worklist.push_back({nextDUS.getResult(), item.starts, item.limits});
+          continue;
+        }
+        bool disjoint = false;
+        int64_t partialDim = -1;
+        bool multiPartial = false;
+        for (int64_t d = 0; d < rank; ++d) {
+          int64_t nLo = nextStarts[d];
+          int64_t nHi = nLo + nextExtents[d];
+          if (nHi <= item.starts[d] || item.limits[d] <= nLo) {
+            disjoint = true;
+            break;
+          }
+          if (nLo > item.starts[d] || nHi < item.limits[d]) {
+            if (partialDim == -1)
+              partialDim = d;
+            else
+              multiPartial = true;
+          }
+        }
+        if (disjoint) {
+          worklist.push_back({nextDUS.getResult(), item.starts, item.limits});
+          continue;
+        }
+        if (partialDim == -1)
+          continue; // completely overwritten
+
+        if (!multiPartial) {
+          int64_t nLo = nextStarts[partialDim];
+          int64_t nHi = nLo + nextExtents[partialDim];
+          if (nLo <= item.starts[partialDim]) {
+            BoxItem shrunk{nextDUS.getResult(), item.starts, item.limits};
+            shrunk.starts[partialDim] = nHi;
+            worklist.push_back(std::move(shrunk));
+            continue;
+          }
+          if (nHi >= item.limits[partialDim]) {
+            BoxItem shrunk{nextDUS.getResult(), item.starts, item.limits};
+            shrunk.limits[partialDim] = nLo;
+            worklist.push_back(std::move(shrunk));
+            continue;
+          }
+        }
+
+        // Overwrite splits the box into multiple pieces: fall back to
+        // Presburger on this branch.
+        presburger::PresburgerSpace space =
+            presburger::PresburgerSpace::getSetSpace(rank);
+        presburger::PresburgerSet rem =
+            makeBoxPresburgerSet(space, item.starts, item.limits);
+        presburger::IntegerPolyhedron cover =
+            getBoundedDomain(space, nextStarts, nextExtents);
+        if (subtractCoveredRegion(rem, cover))
+          continue;
+        if (!isRegionDeadInPresburger(nextDUS.getResult(), std::move(rem),
+                                      visits))
+          return false;
+        continue;
+      }
+
+      if (auto uwc = dyn_cast<enzymexla::UpdateWithoutCornersOp>(user)) {
+        if (&use != &uwc.getOperandMutable())
+          return false;
+        int64_t dx = uwc.getDimensionX(), dy = uwc.getDimensionY();
+        if ((uwc.getX1() <= item.starts[dx] &&
+             item.limits[dx] <= uwc.getX2()) ||
+            (uwc.getY1() <= item.starts[dy] && item.limits[dy] <= uwc.getY2()))
+          continue;
+        presburger::PresburgerSpace space =
+            presburger::PresburgerSpace::getSetSpace(rank);
+        presburger::PresburgerSet rem =
+            makeBoxPresburgerSet(space, item.starts, item.limits);
+        if (subtractCoveredRegion(
+                rem, getAxisBandDomain(space, dx, uwc.getX1(), uwc.getX2())))
+          continue;
+        if (subtractCoveredRegion(
+                rem, getAxisBandDomain(space, dy, uwc.getY1(), uwc.getY2())))
+          continue;
+        if (!isRegionDeadInPresburger(uwc.getResult(), std::move(rem), visits))
+          return false;
+        continue;
+      }
+
+      return false;
+    }
+  }
+
+  return true;
+}
+
 /// Eliminates a `DynamicUpdateSliceOp` whose updated region is provably dead
 /// across all transitive users (each user either reads a disjoint `SliceOp` or
 /// overwrites the region via downstream `DynamicUpdateSliceOp` or
@@ -28989,9 +29156,16 @@ struct DeadDUSWriteElim final
     if (!hasCompatibleSharding(dus.getResult(), dus.getOperand()))
       return failure();
 
-    std::optional<presburger::IntegerPolyhedron> domain =
-        getClampedDUSDomain(dus);
-    if (!domain || !isRegionDeadIn(dus.getResult(), *domain))
+    // Quick reject before extracting clamped indices if any immediate user
+    // reads the result in an unsupported way.
+    for (OpOperand &use : dus.getResult().getUses()) {
+      if (!isSupportedDeadRegionUse(use))
+        return failure();
+    }
+
+    SmallVector<int64_t, 4> starts, extents;
+    if (!getClampedDUSBox(dus, starts, extents) ||
+        !isBoxRegionDeadIn(dus.getResult(), starts, extents))
       return failure();
 
     rewriter.replaceOp(dus, dus.getOperand());
