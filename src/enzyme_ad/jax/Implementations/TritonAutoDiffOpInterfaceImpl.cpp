@@ -497,13 +497,17 @@ struct MemoryRev : ReverseAutoDiffOpInterface::ExternalModel<
                                                 /*cachePolicy=*/Attribute());
         triton::DescriptorStoreOp::create(b, loc, ptr, z, indices);
       } else {
+        bool clear = !g->shadowClearElidable(orig, orig->getOperand(0),
+                                             triton_detail::isAddressOp);
         if (!g->isConstantValue(input)) {
           grad = triton::LoadOp::create(b, loc, ptr, mask, mask ? z : Value());
           // A layout may replicate a seed across warps. Every reader must
           // finish before a representative lane clears the global address.
-          mlir::gpu::BarrierOp::create(b, loc);
+          if (clear)
+            mlir::gpu::BarrierOp::create(b, loc);
         }
-        triton::StoreOp::create(b, loc, ptr, z, mask);
+        if (clear)
+          triton::StoreOp::create(b, loc, ptr, z, mask);
       }
       if (!g->isConstantValue(input))
         g->addToDiffe(input, grad, b);
