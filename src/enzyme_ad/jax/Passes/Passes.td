@@ -1788,6 +1788,20 @@ def ConvertTritonToTritonGPUPreservingModuleAttributesPass : Pass<
       >];
 }
 
+def LowerEnzymeTritonPass : Pass<"lower-enzyme-triton", "mlir::ModuleOp"> {
+  let summary = "Lower bounded reverse-mode loop caches in TTIR to per-program scratch";
+  let description = [{
+    Run after remove-unnecessary-enzyme-ops and canonicalization on a
+    combined reverse kernel. Replace contiguous tapes of scalars or tiles
+    by Triton global scratch and ordinary Triton loads and stores. Compose
+    subview offsets and strides and linearize nested loop coordinates in
+    row-major order. Reserve the product of the dimension bounds and use
+    the actual runtime sizes for indexing. Each dimension must be bounded.
+    The launcher supplies the scratch allocation for the lifetime of the
+    kernel. Run canonicalize afterwards to remove dead index computations.
+  }];
+}
+
 def LowerTritonPass : Pass<"lower-triton", "mlir::ModuleOp"> {
   let summary = "Lower Triton to xla custom call";
   let dependentDialects = [
