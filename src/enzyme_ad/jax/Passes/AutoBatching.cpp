@@ -1614,12 +1614,21 @@ struct HoistableSliceComputation {
 
   SliceInfo<stablehlo::DynamicSliceOp> sInfo;
   SetVector<Operation *> ops; // topologically ordered
-  SetVector<Value> results;   // frontier: values escaping `ops`
 
-  // The last state whose frontier was profitable; grow() falls back to it
-  // rather than leaving the computation forked.
-  SetVector<Operation *> checkpointedOps;
-  SetVector<Value> checkpointedResults;
+  struct FrontierInfo {
+    unsigned outsideUses;
+    bool endsWell;
+  };
+  // Values produced inside `ops` that still have at least one use outside
+  // `ops`.
+  DenseMap<Value, FrontierInfo> frontier;
+  unsigned badFrontierCount = 0;
+  bool hasNonTransparentOp = false;
+
+  // The last prefix of `ops` whose frontier was profitable; grow() falls back
+  // to it rather than leaving the computation forked.
+  size_t checkpointedOpsSize = 1;
+  bool hasProfitableCheckpoint = false;
 
   HoistableSliceComputation(LoopContext &ctx,
                             SliceInfo<stablehlo::DynamicSliceOp> sInfo)
@@ -1627,15 +1636,20 @@ struct HoistableSliceComputation {
         invariance(&ctx.invariance), userOpToSlicesMap(&ctx.userOpToSlicesMap),
         sInfo(sInfo) {
     ops.insert(sInfo.sliceOp);
-    results.insert(sInfo.sliceOp.getResult());
-    checkpoint();
+    registerNewOpResults(sInfo.sliceOp);
   }
 
   Block &body() { return whileOp.getBody().front(); }
 
   void grow() {
-    while (absorbOneLayer()) {
-      if (isProfitable()) {
+    size_t scanFrom = 0;
+    while (true) {
+      size_t prevSize = ops.size();
+      if (!absorbOneLayer(scanFrom)) {
+        break;
+      }
+      scanFrom = prevSize;
+      if (isCurrentFrontierProfitable()) {
         checkpoint();
       }
     }
@@ -1643,18 +1657,17 @@ struct HoistableSliceComputation {
     restoreCheckpoint();
   }
 
-  bool isProfitable() {
+  bool isProfitable() const { return hasProfitableCheckpoint; }
+
+  bool isCurrentFrontierProfitable() const {
     // A DAG of nothing but the slice and some reshapes has nothing to batch.
-    if (!llvm::any_of(ops, [&](Operation *op) {
-          return op != sInfo.sliceOp.getOperation() &&
-                 !isTransparentForBatching(op);
-        })) {
+    if (!hasNonTransparentOp) {
       return false;
     }
 
     // A single value is always worth hoisting: whatever stays behind in the
     // loop, the batched computation replaces a per-iteration one.
-    if (results.size() == 1) {
+    if (frontier.size() == 1) {
       return true;
     }
 
@@ -1662,8 +1675,7 @@ struct HoistableSliceComputation {
     // count and sliced back in the loop, so it is only worth it when every
     // branch goes on to empty the loop. Otherwise grow() falls back to the
     // last single value.
-    return llvm::all_of(results,
-                        [&](Value result) { return endsWell(result); });
+    return badFrontierCount == 0;
   }
 
   // Does hoisting the computation that produces `result` actually shrink the
@@ -1721,48 +1733,82 @@ struct HoistableSliceComputation {
 private:
   bool isTerminator(Operation *op) { return op == body().getTerminator(); }
 
-  // Absorb every op that consumes the current frontier and can be batched.
-  // Returns whether anything was added.
-  bool absorbOneLayer() {
-    SmallVector<Value> frontier(results.begin(), results.end());
-    bool changed = false;
+  // Absorb every op that consumes an op added in the previous layer
+  // (`ops[scanFrom .. prevSize)`) and can be batched. Any op whose absorption
+  // was blocked on an earlier layer can only become absorbable once another of
+  // its operands enters `ops`, at which point that newly added producer is in
+  // the next layer's scan range.
+  bool absorbOneLayer(size_t scanFrom) {
+    size_t prevSize = ops.size();
 
-    for (Value v : frontier) {
-      for (Operation *user : v.getUsers()) {
-        if (ops.contains(user) || !canAbsorb(user)) {
-          continue;
+    for (size_t i = scanFrom; i < prevSize; ++i) {
+      for (Value v : ops[i]->getResults()) {
+        for (Operation *user : v.getUsers()) {
+          if (ops.contains(user) || !canAbsorb(user)) {
+            continue;
+          }
+          ops.insert(user);
+          if (!isTransparentForBatching(user)) {
+            hasNonTransparentOp = true;
+          }
         }
-        ops.insert(user);
-        changed = true;
       }
     }
 
-    if (changed) {
-      recomputeResults();
+    if (ops.size() == prevSize) {
+      return false;
     }
-    return changed;
+
+    // Update the escaping frontier incrementally: decrement outside-use counts
+    // for operands consumed by newly absorbed ops, then record any results of
+    // those ops that still escape `ops`.
+    for (size_t i = prevSize; i < ops.size(); ++i) {
+      for (OpOperand &operand : ops[i]->getOpOperands()) {
+        auto it = frontier.find(operand.get());
+        if (it == frontier.end()) {
+          continue;
+        }
+        if (--it->second.outsideUses == 0) {
+          if (!it->second.endsWell) {
+            --badFrontierCount;
+          }
+          frontier.erase(it);
+        }
+      }
+    }
+
+    for (size_t i = prevSize; i < ops.size(); ++i) {
+      registerNewOpResults(ops[i]);
+    }
+    return true;
+  }
+
+  void registerNewOpResults(Operation *op) {
+    for (Value result : op->getResults()) {
+      unsigned outsideUses = 0;
+      for (OpOperand &use : result.getUses()) {
+        if (!ops.contains(use.getOwner())) {
+          ++outsideUses;
+        }
+      }
+      if (outsideUses > 0) {
+        bool good = endsWell(result);
+        if (!good) {
+          ++badFrontierCount;
+        }
+        frontier[result] = {outsideUses, good};
+      }
+    }
   }
 
   void checkpoint() {
-    checkpointedOps = ops;
-    checkpointedResults = results;
+    checkpointedOpsSize = ops.size();
+    hasProfitableCheckpoint = true;
   }
 
   void restoreCheckpoint() {
-    ops = checkpointedOps;
-    results = checkpointedResults;
-  }
-
-  void recomputeResults() {
-    results.clear();
-    for (Operation *op : ops) {
-      for (Value result : op->getResults()) {
-        if (llvm::any_of(result.getUsers(), [&](Operation *user) {
-              return !ops.contains(user);
-            })) {
-          results.insert(result);
-        }
-      }
+    while (ops.size() > checkpointedOpsSize) {
+      ops.pop_back();
     }
   }
 
@@ -1836,8 +1882,7 @@ private:
   }
 
   bool computeIsBatchableValue(Value v) {
-    // Loop invariant, or hoistable to loop invariant.
-    if (invariance->isConstantAcrossIterations(v)) {
+    if (isDirectlyInvariant(whileOp, v)) {
       return true;
     }
 
@@ -1863,14 +1908,21 @@ private:
       }
     }
 
+    // For normal single-result batchable ops in the body, loop invariance is
+    // already implied when all operands are batchable, so only query the
+    // recursive invariance cache when the op itself would otherwise be
+    // rejected.
     if (!isTransparentForBatching(defOp) &&
         (avoidBatching(defOp) || defOp->getNumResults() != 1)) {
-      return false;
+      return invariance->isConstantAcrossIterations(v);
     }
 
-    return llvm::all_of(defOp->getOperands(), [&](Value operand) {
-      return isBatchableValue(operand);
-    });
+    for (Value operand : defOp->getOperands()) {
+      if (!isBatchableValue(operand)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   // A dynamic_update_slice writing this iteration's lane of a loop-carried

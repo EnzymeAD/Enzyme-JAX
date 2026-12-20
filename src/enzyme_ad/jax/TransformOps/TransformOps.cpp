@@ -328,6 +328,11 @@ private:
 };
 } // namespace
 
+static bool shouldDeferPatternOp(Operation &op) {
+  auto bf = dyn_cast<ApplyGreedyWhileLoopBatchFissionPatterns>(&op);
+  return bf && (!bf.getBenefit() || *bf.getBenefit() <= 1);
+}
+
 DiagnosedSilenceableFailure ApplyEnzymeHLOPatternsOp::applyToOne(
     TransformRewriter &rewriter, Operation *target,
     ApplyToEachResultList &results, TransformState &state) {
@@ -342,14 +347,32 @@ DiagnosedSilenceableFailure ApplyEnzymeHLOPatternsOp::applyToOne(
   enzyme::BlockOpOrder blockOrder;
   MLIRContext *ctx = target->getContext();
   RewritePatternSet patterns(ctx);
+  RewritePatternSet deferredWhilePatterns(ctx);
+  bool canDefer = false;
+  if (target->hasTrait<OpTrait::IsIsolatedFromAbove>() &&
+      getMaxIterations() == -1 && getMaxNumRewrites() == -1 &&
+      !getRegion().empty()) {
+    bool hasDeferred = false;
+    bool hasOther = false;
+    for (Operation &op : getRegion().front()) {
+      if (shouldDeferPatternOp(op))
+        hasDeferred = true;
+      else
+        hasOther = true;
+    }
+    canDefer = hasDeferred && hasOther;
+  }
   if (!getRegion().empty()) {
     for (Operation &op : getRegion().front()) {
+      RewritePatternSet &dst = (canDefer && shouldDeferPatternOp(op))
+                                   ? deferredWhilePatterns
+                                   : patterns;
       if (auto blockOrderDesc =
               dyn_cast<BlockOrderPatternDescriptorOpInterface>(&op)) {
-        blockOrderDesc.populatePatternsWithBlockOrder(patterns, &blockOrder);
+        blockOrderDesc.populatePatternsWithBlockOrder(dst, &blockOrder);
       } else {
         cast<PatternDescriptorOpInterface>(&op).populatePatternsWithState(
-            patterns, state);
+            dst, state);
       }
     }
   }
@@ -368,11 +391,53 @@ DiagnosedSilenceableFailure ApplyEnzymeHLOPatternsOp::applyToOne(
 
   if (target->hasTrait<OpTrait::IsIsolatedFromAbove>()) {
     config.enableCSEBetweenIterations(getApplyCse());
-    if (failed(applyPatternsGreedily(target, frozenPatterns, config))) {
-      return emitSilenceableFailure(target)
-             << "greedy pattern application failed";
+    if (deferredWhilePatterns.getNativePatterns().empty()) {
+      if (failed(applyPatternsGreedily(target, frozenPatterns, config))) {
+        return emitSilenceableFailure(target)
+               << "greedy pattern application failed";
+      }
+      return DiagnosedSilenceableFailure::success();
     }
-    return DiagnosedSilenceableFailure::success();
+
+    // Run whole-loop batch fission after local patterns converge so each inner
+    // rewrite inside a large while body does not immediately re-trigger full
+    // loop-body analysis on the enclosing while op.
+    FrozenRewritePatternSet frozenDeferred(std::move(deferredWhilePatterns));
+    GreedyRewriteConfig deferredConfig = config;
+    deferredConfig.setStrictness(GreedyRewriteStrictness::ExistingAndNewOps);
+    if (target->getNumRegions() == 1)
+      deferredConfig.setScope(&target->getRegion(0));
+
+    while (true) {
+      if (failed(applyPatternsGreedily(target, frozenPatterns, config))) {
+        return emitSilenceableFailure(target)
+               << "greedy pattern application failed";
+      }
+      SmallVector<Operation *> whileOps;
+      target->walk([&](Operation *nestedOp) {
+        if (nestedOp != target &&
+            nestedOp->getName().getStringRef() == "stablehlo.while")
+          whileOps.push_back(nestedOp);
+      });
+      if (whileOps.empty())
+        return DiagnosedSilenceableFailure::success();
+      bool deferredChanged = false;
+      if (failed(applyOpPatternsGreedily(whileOps, frozenDeferred,
+                                         deferredConfig, &deferredChanged))) {
+        return emitSilenceableFailure(target)
+               << "greedy pattern application failed";
+      }
+      if (!deferredChanged)
+        return DiagnosedSilenceableFailure::success();
+      if (getApplyCse()) {
+        DominanceInfo domInfo;
+        bool cseChanged = false;
+        mlir::eliminateCommonSubExpressions(rewriter, domInfo, target,
+                                            &cseChanged);
+        if (cseChanged)
+          blockOrder.clear();
+      }
+    }
   }
 
   static constexpr int64_t kNumMaxIterations = 50;
