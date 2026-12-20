@@ -28,6 +28,7 @@
 #include "mlir/IR/TypeUtilities.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
+#include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
 #include "src/enzyme_ad/jax/Implementations/XLADerivatives.h"
 
 using namespace mlir;
@@ -491,6 +492,15 @@ struct MemoryRev : ReverseAutoDiffOpInterface::ExternalModel<
       }
       if (!g->isConstantValue(input))
         g->addToDiffe(input, grad, b);
+
+      if constexpr (!Descriptor) {
+        // Activity belongs to the original argument, even for a tile of
+        // pointers. A readback or escape can still need the primal store.
+        Value root = triton_detail::pointerRoot(orig->getOperand(0));
+        if (g->primalStoreElidable(root) &&
+            !triton_detail::findInvalidUse<triton::StoreOp>(root))
+          g->erase(g->getNewFromOriginal(orig));
+      }
     }
     return success();
   }

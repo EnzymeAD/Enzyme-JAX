@@ -19,7 +19,7 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
-#include "triton/Dialect/Triton/IR/Dialect.h"
+#include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
 #include "llvm/ADT/SetVector.h"
 #endif
 
@@ -33,6 +33,8 @@ using namespace mlir;
 namespace {
 #if ENZYME_JAX_ENABLE_TRITON
 namespace tt = mlir::triton;
+using enzyme::triton_detail::findInvalidUse;
+using enzyme::triton_detail::pointerRoot;
 
 // The pullback of a broadcast followed by the pullback of expand_dims
 // often sums a row, expands it again and sums the new singleton axis.
@@ -60,41 +62,6 @@ struct FoldExpandedSum : OpRewritePattern<tt::ReduceOp> {
     return success();
   }
 };
-
-// These operations preserve the identity of the underlying pointer argument.
-static bool isAddressOp(Operation *op) {
-  return isa<tt::AddPtrOp, tt::SplatOp, tt::BroadcastOp, tt::ExpandDimsOp,
-             tt::TransOp, tt::ReshapeOp>(op);
-}
-
-// A contract covers aliases outside the function as well. Reject visible
-// conflicting accesses and escapes before making any changes to the kernel.
-template <typename AccessOp> static Operation *findInvalidUse(Value arg) {
-  SmallVector<Value> worklist{arg};
-  while (!worklist.empty()) {
-    Value ptr = worklist.pop_back_val();
-    for (OpOperand &use : ptr.getUses()) {
-      Operation *op = use.getOwner();
-      if (use.getOperandNumber() != 0)
-        return op;
-      if (isa<AccessOp>(op))
-        continue;
-      if (!isAddressOp(op))
-        return op;
-      worklist.push_back(op->getResult(0));
-    }
-  }
-  return nullptr;
-}
-
-static Value pointerRoot(Value ptr) {
-  while (Operation *op = ptr.getDefiningOp()) {
-    if (!isAddressOp(op))
-      break;
-    ptr = op->getOperand(0);
-  }
-  return ptr;
-}
 
 // Rebuild only address and mask arithmetic. Loop-carried values, additional
 // memory reads and control flow invalidate this recipe.
