@@ -10582,7 +10582,7 @@ static bool dividendWithinDivisor(Value dividend, Value divisor) {
   SplatElementsAttr c;
   if (!matchPattern(divisor, m_Constant(&c)))
     return false;
-  bool isUns = intTy.isUnsignedInteger() || intTy.getWidth() == 1;
+  bool isUns = isUnsignedOrBool(intTy);
   llvm::APSInt cv(c.getSplatValue<APInt>(), isUns);
   if (!cv.isStrictlyPositive())
     return false;
@@ -11444,7 +11444,7 @@ struct ClampIotaConstSimplify
     // including when min > max (in which case the result is always max).
     Type elemTy = outTy.getElementType();
     if (auto intTy = dyn_cast<IntegerType>(elemTy)) {
-      bool isUns = intTy.isUnsignedInteger() || intTy.getWidth() == 1;
+      bool isUns = isUnsignedOrBool(intTy);
       llvm::APSInt minV(minAttr.getSplatValue<APInt>(), isUns);
       llvm::APSInt maxV(maxAttr.getSplatValue<APInt>(), isUns);
       if (minV >= maxV) {
@@ -19014,7 +19014,7 @@ struct DUSToI32 final
 
       auto elementType = cast<IntegerType>(
           cast<RankedTensorType>(idx.getType()).getElementType());
-      if (elementType.isUnsigned()) {
+      if (isUnsignedOrBool(elementType)) {
         if (val.getActiveBits() > 31)
           return failure();
         newStartIndicesConst.push_back(val.getZExtValue());
@@ -21255,7 +21255,7 @@ struct ReduceConstProp final
       return acc & v;
     if (isa<stablehlo::OrOp>(fold))
       return acc | v;
-    bool less = ty.isUnsigned() ? v.ult(acc) : v.slt(acc);
+    bool less = isUnsignedOrBool(ty) ? v.ult(acc) : v.slt(acc);
     if (isa<stablehlo::MinOp>(fold))
       return less ? v : acc;
     return less ? acc : v; // max
@@ -21416,8 +21416,8 @@ struct ReduceConstProp final
         auto &o = best[outputIndex(i, ty.getShape(), reduced)];
         if (!o)
           o = e;
-        else if (largest ? (ity.isUnsigned() ? e.ugt(*o) : e.sgt(*o))
-                         : (ity.isUnsigned() ? e.ult(*o) : e.slt(*o)))
+        else if (largest ? (isUnsignedOrBool(ity) ? e.ugt(*o) : e.sgt(*o))
+                         : (isUnsignedOrBool(ity) ? e.ult(*o) : e.slt(*o)))
           o = e;
       }
       SmallVector<APInt> values;
@@ -21554,7 +21554,7 @@ struct ReduceConstProp final
         left = true;
       }
       APInt c = k.getSplatValue<APInt>();
-      bool neg = ity.isUnsigned() ? false : c.isNegative();
+      bool neg = isUnsignedOrBool(ity) ? false : c.isNegative();
       if (isa<stablehlo::DivOp>(op) && c.isZero())
         return std::nullopt;
       auto other = extremum(left ? rhs : lhs, dims, neg ? !largest : largest, b,
@@ -23003,7 +23003,7 @@ static APInt toWideAPInt(int64_t value) {
 /// `int64_t`, returning `std::nullopt` if it does not fit in signed 64 bits.
 static std::optional<int64_t> apIntToCheckedI64(const APInt &value,
                                                 IntegerType intType) {
-  if (intType.isUnsigned()) {
+  if (isUnsignedOrBool(intType)) {
     if (!value.isIntN(63))
       return std::nullopt;
     return static_cast<int64_t>(value.getZExtValue());
@@ -23018,7 +23018,7 @@ static bool rangeFitsInIntType(int64_t lowerBound, int64_t upperBound,
   unsigned width = intType.getWidth();
   if (width == 0 || width > 64)
     return false;
-  if (intType.isUnsigned()) {
+  if (isUnsignedOrBool(intType)) {
     return lowerBound >= 0 &&
            llvm::isUIntN(width, static_cast<uint64_t>(upperBound));
   }

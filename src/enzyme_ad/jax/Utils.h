@@ -637,6 +637,13 @@ getBoundsFromIR(Value val, unsigned bitWidth) {
                         bounds->second.extOrTrunc(bitWidth));
 }
 
+/// Returns true if values of `ty` are ordered and extended as unsigned. `i1` is
+/// a boolean in StableHLO (0 or 1, zero-extended), not a signed integer holding
+/// -1 or 0, but `IntegerType::isUnsigned()` is false for it.
+inline bool isUnsignedOrBool(IntegerType ty) {
+  return ty.isUnsigned() || ty.getWidth() == 1;
+}
+
 /// Returns a conservative inclusive `[lo, hi]` range for integer tensor `v`
 /// at `v`'s native element bitwidth and signedness (`i1` is treated as unsigned
 /// `[0, 1]`).
@@ -647,7 +654,7 @@ getProvableIntegerRange(Value v, int depth = 0) {
   unsigned width = ety.getWidth();
   // i1 is a boolean in StableHLO, holding 0 or 1 (convert zero-extends it),
   // not a signed integer holding -1 or 0.
-  bool isUns = ety.isUnsignedInteger() || width == 1;
+  bool isUns = isUnsignedOrBool(ety);
   auto typeRange = [&]() -> std::pair<llvm::APSInt, llvm::APSInt> {
     if (isUns)
       return {llvm::APSInt(APInt::getZero(width), /*isUnsigned=*/true),
