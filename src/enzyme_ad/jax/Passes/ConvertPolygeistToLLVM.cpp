@@ -457,6 +457,67 @@ struct FMulAddOpLowering : public ConvertOpToLLVMPattern<enzymexla::FMulAddOp> {
   }
 };
 
+// Back to the intrinsic it was raised from where that intrinsic exists: an f32
+// or f64 in a CUDA GPU module. Elsewhere, a division between explicit flushes
+// of the input and the result, since no fastmath flag carries the flushing.
+struct RcpApproxFtzOpLowering
+    : public ConvertOpToLLVMPattern<enzymexla::RcpApproxFtzOp> {
+  RcpApproxFtzOpLowering(LLVMTypeConverter &converter, StringRef backend)
+      : ConvertOpToLLVMPattern<enzymexla::RcpApproxFtzOp>(converter),
+        backend(backend) {}
+
+  LogicalResult
+  matchAndRewrite(enzymexla::RcpApproxFtzOp op, OpAdaptor transformed,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value input = transformed.getInput();
+    Type type = input.getType();
+    if (backend == "cuda" && op->getParentOfType<gpu::GPUModuleOp>()) {
+      if (type.isF32()) {
+        rewriter.replaceOpWithNewOp<NVVM::RcpApproxFtzF32Op>(op, type, input);
+        return success();
+      }
+      // The NVVM dialect has no op for the f64 form of the intrinsic.
+      if (type.isF64()) {
+        rewriter.replaceOpWithNewOp<LLVM::CallIntrinsicOp>(
+            op, type, rewriter.getStringAttr("llvm.nvvm.rcp.approx.ftz.d"),
+            ValueRange{input});
+        return success();
+      }
+    }
+
+    auto floatType = dyn_cast<FloatType>(type);
+    if (!floatType)
+      return rewriter.notifyMatchFailure(op, "expected a scalar float");
+
+    Location loc = op.getLoc();
+    Value zero = LLVM::ConstantOp::create(rewriter, loc, type,
+                                          rewriter.getFloatAttr(type, 0.0));
+    Value smallestNormal = LLVM::ConstantOp::create(
+        rewriter, loc, type,
+        rewriter.getFloatAttr(type, APFloat::getSmallestNormalized(
+                                        floatType.getFloatSemantics())));
+    // A subnormal becomes the zero of its sign; anything else, a zero
+    // included, is kept.
+    auto flush = [&](Value v) -> Value {
+      Value isSubnormal = LLVM::FCmpOp::create(
+          rewriter, loc, LLVM::FCmpPredicate::olt,
+          LLVM::FAbsOp::create(rewriter, loc, v), smallestNormal);
+      Value signedZero = LLVM::CopySignOp::create(rewriter, loc, zero, v);
+      return LLVM::SelectOp::create(rewriter, loc, isSubnormal, signedZero, v);
+    };
+
+    Value one = LLVM::ConstantOp::create(rewriter, loc, type,
+                                         rewriter.getFloatAttr(type, 1.0));
+    Value rcp = LLVM::FDivOp::create(rewriter, loc, one, flush(input),
+                                     LLVM::FastmathFlags::afn);
+    rewriter.replaceOp(op, flush(rcp));
+    return success();
+  }
+
+private:
+  StringRef backend;
+};
+
 struct Pointer2MemrefOpLowering
     : public ConvertOpToLLVMPattern<Pointer2MemrefOp> {
   using ConvertOpToLLVMPattern<Pointer2MemrefOp>::ConvertOpToLLVMPattern;
@@ -521,7 +582,8 @@ struct Pointer2MemrefOpLowering
 };
 
 void populatePolygeistToLLVMConversionPatterns(LLVMTypeConverter &converter,
-                                               RewritePatternSet &patterns) {
+                                               RewritePatternSet &patterns,
+                                               StringRef backend) {
   // clang-format off
   //patterns.add<TypeSizeOpLowering>(converter);
   //patterns.add<TypeAlignOpLowering>(converter);
@@ -531,6 +593,7 @@ void populatePolygeistToLLVMConversionPatterns(LLVMTypeConverter &converter,
   patterns.add<Memref2PointerOpLowering>(converter);
   patterns.add<Pointer2MemrefOpLowering>(converter);
   patterns.add<FMulAddOpLowering>(converter);
+  patterns.add<RcpApproxFtzOpLowering>(converter, backend);
   // clang-format on
 }
 
@@ -5147,7 +5210,7 @@ struct ConvertPolygeistToLLVMPass
   void populateCommonConversion(LLVMTypeConverter &converter,
                                 RewritePatternSet &patterns,
                                 LLVMConversionTarget &target) const {
-    populatePolygeistToLLVMConversionPatterns(converter, patterns);
+    populatePolygeistToLLVMConversionPatterns(converter, patterns, backend);
     populateAffineToStdConversionPatterns(patterns);
     populateSCFToControlFlowConversionPatterns(patterns);
     // populateForBreakToWhilePatterns(patterns);
@@ -5200,7 +5263,8 @@ struct ConvertPolygeistToLLVMPass
 
     configureOpenMPToLLVMConversionLegality(target, converter);
     target.addIllegalOp<scf::ForOp, scf::IfOp, scf::ParallelOp, scf::WhileOp,
-                        scf::ExecuteRegionOp, func::FuncOp>();
+                        scf::ExecuteRegionOp, func::FuncOp,
+                        enzymexla::RcpApproxFtzOp>();
     target.addDynamicallyLegalDialect<LLVM::LLVMDialect>(areAllTypesConverted);
     target.addDynamicallyLegalOp<LLVM::GlobalOp>(
         [conv](LLVM::GlobalOp op) -> std::optional<bool> {
@@ -5270,6 +5334,9 @@ struct ConvertPolygeistToLLVMPass
     LLVMConversionTarget target(*ctx);
     RewritePatternSet patterns(ctx);
     populateCommonConversion(*converter, patterns, target);
+    // Math ops with no LLVM counterpart lower to target intrinsics.
+    if (backend == "cuda")
+      target.addLegalDialect<NVVM::NVVMDialect>();
     // Insert our custom version of GPUFuncLowering
     if (useCStyleMemRef)
       populateCStyleGPUFuncLoweringPatterns(patterns, *converter, backend,

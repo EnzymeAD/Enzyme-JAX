@@ -46,6 +46,57 @@ createConstantOpFromScalar(PatternRewriter &rewriter, Location loc, Type type,
 namespace {
 #include "src/enzyme_ad/jax/Passes/LowerEnzymeXLAMathPatterns.cpp.inc"
 
+// Lower a tensor-typed enzymexla.math.rcp_approx_ftz to a correctly rounded
+// division between explicit flushes of the input and the result: stablehlo
+// has neither an approximate reciprocal nor a flush-to-zero mode.
+struct LowerRcpApproxFtzOpToStableHLO
+    : public OpRewritePattern<enzymexla::RcpApproxFtzOp> {
+  using OpRewritePattern<enzymexla::RcpApproxFtzOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(enzymexla::RcpApproxFtzOp op,
+                                PatternRewriter &rewriter) const override {
+    // Scalar operands are polygeist-to-llvm's to lower.
+    auto type = dyn_cast<RankedTensorType>(op.getType());
+    if (!type)
+      return failure();
+
+    Location loc = op.getLoc();
+    auto elemType = cast<FloatType>(type.getElementType());
+    Value zero = createConstantOpFromScalar(rewriter, loc, type, 0.0);
+    Value negZero = createConstantOpFromScalar(rewriter, loc, type, -0.0);
+    Value one = createConstantOpFromScalar(rewriter, loc, type, 1.0);
+    // Exact in a double for every float type that has subnormals.
+    Value smallestNormal = createConstantOpFromScalar(
+        rewriter, loc, type,
+        APFloat::getSmallestNormalized(elemType.getFloatSemantics())
+            .convertToDouble());
+
+    // A nonzero value below the smallest normal becomes the zero of its sign.
+    // The sign comes from a comparison, not a multiplication by zero, which a
+    // later simplification could fold to an unsigned zero.
+    auto flush = [&](Value v) -> Value {
+      Value isSmall = stablehlo::CompareOp::create(
+          rewriter, loc, stablehlo::AbsOp::create(rewriter, loc, v),
+          smallestNormal, stablehlo::ComparisonDirection::LT);
+      Value isNonzero = stablehlo::CompareOp::create(
+          rewriter, loc, v, zero, stablehlo::ComparisonDirection::NE);
+      Value isSubnormal =
+          stablehlo::AndOp::create(rewriter, loc, isSmall, isNonzero);
+      Value isNegative = stablehlo::CompareOp::create(
+          rewriter, loc, v, zero, stablehlo::ComparisonDirection::LT);
+      Value signedZero =
+          stablehlo::SelectOp::create(rewriter, loc, isNegative, negZero, zero);
+      return stablehlo::SelectOp::create(rewriter, loc, isSubnormal, signedZero,
+                                         v);
+    };
+
+    Value rcp =
+        stablehlo::DivOp::create(rewriter, loc, one, flush(op.getInput()));
+    rewriter.replaceOp(op, flush(rcp));
+    return success();
+  }
+};
+
 // Lower a tensor-typed enzyme.binomial_progress(n, s) to the Revolve advance
 // distance. Enzyme's own lower-enzyme-binomial-progress handles the scalar form
 // on scf/arith and skips tensors, leaving them to this pattern; the two mirror
@@ -1061,9 +1112,9 @@ void lowerEnzymeXLAMath(Operation *op, std::string backend,
 
   populateWithGenerated(patterns);
 
-  patterns
-      .add<LowerBinomialProgressOpToStableHLO, LowerEnzymeTransposeToStableHLO>(
-          context);
+  patterns.add<LowerBinomialProgressOpToStableHLO,
+               LowerEnzymeTransposeToStableHLO, LowerRcpApproxFtzOpToStableHLO>(
+      context);
   patterns.add<AttentionOpLowering, AttentionGradOpLowering>(backend, context);
   patterns.add<FmaOpLowering>(backend, decomposeTpuFma, context);
 

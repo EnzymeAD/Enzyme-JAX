@@ -1507,6 +1507,31 @@ def FMulAddOp: EnzymeXLA_Op<"math.fmuladd", [Pure, SameOperandsAndResultType, El
   }];
 }
 
+def RcpApproxFtzOp: EnzymeXLA_Op<"math.rcp_approx_ftz", [Pure, SameOperandsAndResultType, Elementwise]> {
+  let summary = "Approximate reciprocal that flushes subnormals to zero";
+
+  let description = [{
+    Carries the semantics of `llvm.nvvm.rcp.approx.ftz.f` and
+    `llvm.nvvm.rcp.approx.ftz.d` through the round trip: an approximation of
+    `1 / x` in which a subnormal input is read as a zero of the same sign, and
+    a subnormal result is flushed to a zero of the same sign. `arith.divf`
+    cannot express the flushing: no fastmath flag covers it. Raised from either
+    intrinsic; lowered back to the one matching its type in a CUDA GPU module,
+    and otherwise to a correctly rounded division with explicit flushing of
+    the input and the result.
+  }];
+
+  let arguments = (ins
+    FloatLike:$input
+  );
+
+  let results = (outs FloatLike:$result);
+
+  let assemblyFormat = [{
+    $input attr-dict `:` type($result)
+  }];
+}
+
 def TGammaOp: EnzymeXLA_Op<"math.tgamma", [Pure, SameOperandsAndResultType, Elementwise]> {
   let summary = "Computes the true gamma function";
 
