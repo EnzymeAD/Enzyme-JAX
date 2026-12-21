@@ -59,6 +59,7 @@
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/Support/MathExtras.h"
@@ -9347,7 +9348,8 @@ struct ReshapeEmptyBroadcast final
 // singleton dims, we can avoid constructing those dims in the first place.
 //
 // The broadcast also produces the result of a reshape that keeps every dim
-// that a dim of the broadcast operand maps to.
+// that a dim of the broadcast operand maps to, or regroups contiguous non-unit
+// operand dims in order by reshaping the operand before the broadcast.
 struct ReshapeBroadcast final
     : CheckedOpRewritePattern<stablehlo::ReshapeOp, ReshapeBroadcast> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
@@ -9361,30 +9363,156 @@ struct ReshapeBroadcast final
     // operand for this reshape alone duplicates nothing, and the reshape
     // (a copy when it moves dimensions) goes away.
 
+    auto inputType = cast<RankedTensorType>(bcast.getOperand().getType());
+    auto broadcastType = cast<RankedTensorType>(bcast.getType());
+    auto outputType = cast<RankedTensorType>(op.getType());
+    ArrayRef<int64_t> inputShape = inputType.getShape();
+    ArrayRef<int64_t> broadcastShape = broadcastType.getShape();
+    ArrayRef<int64_t> outputShape = outputType.getShape();
+
     // The reshape may freely regroup or insert/delete dimensions that the
-    // broadcast adds, as long as it keeps every dimension that holds a
-    // dimension of the broadcast operand.
-    if (auto groups = computeReshapeDimGroups(bcast.getType().getShape(),
-                                              op.getType().getShape());
-        succeeded(groups)) {
-      SmallVector<int64_t> newBroadcastDims;
-      bool allKept = true;
-      for (int64_t dim : bcast.getBroadcastDimensions()) {
-        std::optional<int64_t> keptDim = findKeptDim(*groups, dim);
-        if (!keptDim) {
-          allKept = false;
-          break;
+    // broadcast adds, and may also regroup contiguous non-unit operand
+    // dimensions in order by reshaping the unbroadcast operand first.
+    if (inputType.hasStaticShape() &&
+        llvm::all_of(inputShape, [](int64_t dim) { return dim > 0; })) {
+      if (auto groups = computeReshapeDimGroups(broadcastShape, outputShape);
+          succeeded(groups)) {
+        SmallVector<int64_t> broadcastToOperandDim(broadcastShape.size(), -1);
+        SmallVector<int64_t> operandPosition(inputShape.size(), -1);
+        SmallVector<int64_t> nonUnitOperandDims;
+        SmallVector<int64_t> unexpandedUnitOperandDims, expandedUnitOperandDims;
+        for (auto [inputDim, broadcastDim] :
+             llvm::enumerate(bcast.getBroadcastDimensions())) {
+          if (inputShape[inputDim] != 1) {
+            assert(broadcastShape[broadcastDim] == inputShape[inputDim] &&
+                   "non-unit broadcast operand dim must match result dim");
+            broadcastToOperandDim[broadcastDim] = inputDim;
+            operandPosition[inputDim] = nonUnitOperandDims.size();
+            nonUnitOperandDims.push_back(inputDim);
+          } else if (broadcastShape[broadcastDim] == 1) {
+            unexpandedUnitOperandDims.push_back(inputDim);
+          } else {
+            expandedUnitOperandDims.push_back(inputDim);
+          }
         }
-        newBroadcastDims.push_back(*keptDim);
-      }
-      if (allKept) {
-        auto newBcast = stablehlo::BroadcastInDimOp::create(
-            rewriter, op.getLoc(), op.getType(), bcast.getOperand(),
-            newBroadcastDims);
-        if (auto shard = sdy::getShardingPerValue(op))
-          sdy::setShardings(newBcast, shard);
-        rewriter.replaceOp(op, newBcast);
-        return success();
+
+        int64_t numNonUnitOperandDims = nonUnitOperandDims.size();
+        SmallVector<int64_t> groupLength(numNonUnitOperandDims, 0);
+        SmallVector<ArrayRef<int64_t>> groupOutputDims(numNonUnitOperandDims);
+        bool valid = true;
+        bool needsOperandReshape = false;
+        for (const ReshapeDimGroup &group : *groups) {
+          int64_t operandDimCount = 0;
+          for (int64_t broadcastDim : group.inputDims)
+            if (broadcastToOperandDim[broadcastDim] != -1)
+              ++operandDimCount;
+
+          if (operandDimCount == 0)
+            continue;
+          if (operandDimCount != static_cast<int64_t>(group.inputDims.size())) {
+            valid = false;
+            break;
+          }
+
+          int64_t startPosition =
+              operandPosition[broadcastToOperandDim[group.inputDims[0]]];
+          for (size_t i = 1; i < group.inputDims.size(); ++i) {
+            if (operandPosition[broadcastToOperandDim[group.inputDims[i]]] !=
+                startPosition + static_cast<int64_t>(i)) {
+              valid = false;
+              break;
+            }
+          }
+          if (!valid)
+            break;
+
+          if (group.inputDims.size() != 1 || group.outputDims.size() != 1)
+            needsOperandReshape = true;
+          groupLength[startPosition] = group.inputDims.size();
+          groupOutputDims[startPosition] = group.outputDims;
+        }
+
+        if (valid) {
+          if (!needsOperandReshape && inputShape.size() <= outputShape.size()) {
+            SmallVector<int64_t> newBroadcastDims(inputShape.size(), -1);
+            llvm::SmallBitVector usedOutputDims(outputShape.size());
+            for (int64_t position = 0; position < numNonUnitOperandDims;
+                 ++position) {
+              assert(groupLength[position] == 1 &&
+                     groupOutputDims[position].size() == 1 &&
+                     "kept non-unit operand dim must map one-to-one");
+              int64_t outputDim = groupOutputDims[position][0];
+              newBroadcastDims[nonUnitOperandDims[position]] = outputDim;
+              usedOutputDims.set(outputDim);
+            }
+            SmallVector<int64_t> unusedUnitDims, unusedNonUnitDims;
+            for (int64_t dim = 0, rank = outputShape.size(); dim < rank;
+                 ++dim) {
+              if (usedOutputDims.test(dim))
+                continue;
+              if (outputShape[dim] == 1)
+                unusedUnitDims.push_back(dim);
+              else
+                unusedNonUnitDims.push_back(dim);
+            }
+            // Do not expand previously unexpanded unit operand dimensions onto
+            // non-unit output dimensions, which hides broadcast-added dims.
+            if (unexpandedUnitOperandDims.size() <= unusedUnitDims.size()) {
+              size_t unitIndex = 0, nonUnitIndex = 0;
+              for (int64_t inputDim : unexpandedUnitOperandDims)
+                newBroadcastDims[inputDim] = unusedUnitDims[unitIndex++];
+              for (int64_t inputDim : expandedUnitOperandDims) {
+                if (unitIndex < unusedUnitDims.size()) {
+                  newBroadcastDims[inputDim] = unusedUnitDims[unitIndex++];
+                } else {
+                  assert(nonUnitIndex < unusedNonUnitDims.size() &&
+                         "insufficient unused output dimensions");
+                  newBroadcastDims[inputDim] =
+                      unusedNonUnitDims[nonUnitIndex++];
+                }
+              }
+              auto newBcast = stablehlo::BroadcastInDimOp::create(
+                  rewriter, op.getLoc(), outputType, bcast.getOperand(),
+                  newBroadcastDims);
+              if (auto shard = sdy::getShardingPerValue(op))
+                sdy::setShardings(newBcast, shard);
+              rewriter.replaceOp(op, newBcast);
+              return success();
+            }
+            valid = false;
+          }
+
+          if (valid) {
+            SmallVector<int64_t> newInputShape, newBroadcastDims;
+            for (int64_t position = 0; position < numNonUnitOperandDims;) {
+              assert(groupLength[position] > 0 &&
+                     "every non-unit operand dim must belong to a group");
+              for (int64_t outputDim : groupOutputDims[position]) {
+                newInputShape.push_back(outputShape[outputDim]);
+                newBroadcastDims.push_back(outputDim);
+              }
+              position += groupLength[position];
+            }
+            if (ArrayRef<int64_t>(newInputShape) == outputShape &&
+                isIotaRange(newBroadcastDims)) {
+              auto newReshape = stablehlo::ReshapeOp::create(
+                  rewriter, op.getLoc(), outputType, bcast.getOperand());
+              if (auto shard = sdy::getShardingPerValue(op))
+                sdy::setShardings(newReshape, shard);
+              rewriter.replaceOp(op, newReshape);
+              return success();
+            }
+            Value reshapedOperand = stablehlo::ReshapeOpCreate(
+                rewriter, op.getLoc(), bcast.getOperand(), newInputShape);
+            auto newBcast = stablehlo::BroadcastInDimOp::create(
+                rewriter, op.getLoc(), outputType, reshapedOperand,
+                newBroadcastDims);
+            if (auto shard = sdy::getShardingPerValue(op))
+              sdy::setShardings(newBcast, shard);
+            rewriter.replaceOp(op, newBcast);
+            return success();
+          }
+        }
       }
     }
 
@@ -11816,57 +11944,113 @@ struct BroadcastInDimSimplify
 
   /// Drops from the constant operand `elements` of `op` the dimensions that
   /// its elements do not vary along, which the broadcast then adds. Fails if
-  /// `elements` is not a small integer constant or varies along all of its
-  /// dimensions.
+  /// `elements` is not a small integer or floating-point constant or varies
+  /// along all of its dimensions.
   static LogicalResult dropInvariantDims(stablehlo::BroadcastInDimOp op,
                                          DenseElementsAttr elements,
                                          PatternRewriter &rewriter) {
-    auto intElements = dyn_cast<DenseIntElementsAttr>(elements);
     int64_t numElements = elements.getNumElements();
-    if (!intElements || numElements == 0 ||
-        numElements > enzyme::kMaxNonSplatConstantElements)
+    if (numElements == 0 || numElements > enzyme::kMaxNonSplatConstantElements)
       return failure();
     ArrayRef<int64_t> shape = elements.getType().getShape();
     SmallVector<int64_t> strides = computeStrides(shape);
-    auto values = intElements.getValues<APInt>();
 
-    // The elements vary along a dimension if one differs from the previous one
-    // along it.
-    SmallVector<int64_t> invariantDims, newShape, newBroadcastDims;
-    int64_t newNumElements = 1;
-    for (auto [dim, broadcastDim] :
-         llvm::enumerate(op.getBroadcastDimensions())) {
-      bool varies = false;
-      if (shape[dim] > 1) {
-        int64_t stride = strides[dim];
-        int64_t block = stride * shape[dim];
-        for (int64_t base = 0; base < numElements && !varies; base += block)
-          for (int64_t off = stride; off < block && !varies; ++off)
-            varies = values[base + off] != values[base + off - stride];
+    auto dropForValues = [&](auto values, auto isEqual) -> LogicalResult {
+      // The elements vary along a dimension if one differs from the previous
+      // one along it.
+      SmallVector<int64_t> invariantDims, newShape, newBroadcastDims;
+      int64_t newNumElements = 1;
+      for (auto [dim, broadcastDim] :
+           llvm::enumerate(op.getBroadcastDimensions())) {
+        bool varies = false;
+        if (shape[dim] > 1) {
+          int64_t stride = strides[dim];
+          int64_t block = stride * shape[dim];
+          for (int64_t base = 0; base < numElements && !varies; base += block)
+            for (int64_t offset = stride; offset < block && !varies; ++offset)
+              varies = !isEqual(values[base + offset],
+                                values[base + offset - stride]);
+        }
+        if (!varies) {
+          invariantDims.push_back(dim);
+          continue;
+        }
+        newShape.push_back(shape[dim]);
+        newBroadcastDims.push_back(broadcastDim);
+        newNumElements *= shape[dim];
       }
-      if (!varies) {
-        invariantDims.push_back(dim);
-        continue;
-      }
-      newShape.push_back(shape[dim]);
-      newBroadcastDims.push_back(broadcastDim);
-      newNumElements *= shape[dim];
-    }
-    if (invariantDims.empty())
+      if (invariantDims.empty())
+        return failure();
+
+      using ElementType = std::decay_t<decltype(*values.begin())>;
+      SmallVector<ElementType> newValues;
+      newValues.reserve(newNumElements);
+      for (int64_t index = 0; index < numElements; ++index)
+        if (llvm::all_of(invariantDims, [&](int64_t dim) {
+              return (index / strides[dim]) % shape[dim] == 0;
+            }))
+          newValues.push_back(values[index]);
+      Value newConstant = stablehlo::ConstantOp::create(
+          rewriter, op.getLoc(),
+          DenseElementsAttr::get(
+              RankedTensorType::get(newShape, elements.getElementType()),
+              newValues));
+      rewriter.modifyOpInPlace(op, [&] {
+        op.getOperandMutable().assign(newConstant);
+        op.setBroadcastDimensions(newBroadcastDims);
+      });
+      return success();
+    };
+
+    if (auto intElements = dyn_cast<DenseIntElementsAttr>(elements))
+      return dropForValues(intElements.getValues<APInt>(),
+                           std::equal_to<APInt>());
+    if (auto fpElements = dyn_cast<DenseFPElementsAttr>(elements))
+      return dropForValues(fpElements.getValues<APFloat>(),
+                           [](const APFloat &lhs, const APFloat &rhs) {
+                             return lhs.bitwiseIsEqual(rhs);
+                           });
+    return failure();
+  }
+
+  /// Transposes a small constant operand whose broadcast dimensions are not in
+  /// ascending order so the broadcast reads its dimensions in order.
+  static LogicalResult sortConstantBroadcastDims(stablehlo::BroadcastInDimOp op,
+                                                 DenseElementsAttr elements,
+                                                 PatternRewriter &rewriter) {
+    ArrayRef<int64_t> broadcastDims = op.getBroadcastDimensions();
+    if (llvm::is_sorted(broadcastDims))
+      return failure();
+    int64_t numElements = elements.getNumElements();
+    if (numElements == 0 || numElements > enzyme::kMaxNonSplatConstantElements)
+      return failure();
+    ArrayRef<int64_t> shape = elements.getType().getShape();
+    // Skip operands with unit dimensions so unit-dimension repositioning
+    // cannot re-unsort the broadcast dimensions.
+    if (llvm::any_of(shape, [](int64_t dim) { return dim <= 1; }))
       return failure();
 
-    SmallVector<APInt> newValues;
-    newValues.reserve(newNumElements);
-    for (int64_t index = 0; index < numElements; ++index)
-      if (llvm::all_of(invariantDims, [&](int64_t dim) {
-            return (index / strides[dim]) % shape[dim] == 0;
-          }))
-        newValues.push_back(values[index]);
-    Value newConstant = stablehlo::ConstantOp::create(
-        rewriter, op.getLoc(),
-        DenseElementsAttr::get(
-            RankedTensorType::get(newShape, elements.getElementType()),
-            newValues));
+    SmallVector<int64_t> permutation(broadcastDims.size());
+    std::iota(permutation.begin(), permutation.end(), 0);
+    llvm::sort(permutation, [&](int64_t lhs, int64_t rhs) {
+      return broadcastDims[lhs] < broadcastDims[rhs];
+    });
+
+    SmallVector<int64_t> newShape, newBroadcastDims;
+    newShape.reserve(permutation.size());
+    newBroadcastDims.reserve(permutation.size());
+    for (int64_t dim : permutation) {
+      newShape.push_back(shape[dim]);
+      newBroadcastDims.push_back(broadcastDims[dim]);
+    }
+
+    RankedTensorType newType =
+        RankedTensorType::get(newShape, elements.getElementType());
+    DenseElementsAttr transposed = fromTensor(
+        stablehlo::transposeOp(stablehlo::constantOp(elements),
+                               stablehlo::Axes(permutation), newType));
+    Value newConstant =
+        stablehlo::ConstantOp::create(rewriter, op.getLoc(), transposed);
     rewriter.modifyOpInPlace(op, [&] {
       op.getOperandMutable().assign(newConstant);
       op.setBroadcastDimensions(newBroadcastDims);
@@ -11975,8 +12159,11 @@ struct BroadcastInDimSimplify
         size_t size = 1;
         for (auto sz : op.getType().getShape())
           size *= sz;
-        if (size >= max_constant_expansion)
-          return dropInvariantDims(op, inp, rewriter);
+        if (size >= max_constant_expansion) {
+          if (succeeded(dropInvariantDims(op, inp, rewriter)))
+            return success();
+          return sortConstantBroadcastDims(op, inp, rewriter);
+        }
         auto ten = stablehlo::constantOp(inp);
         out = fromTensor(stablehlo::broadcastInDimOp(
             ten, stablehlo::Axes(op.getBroadcastDimensions()), op.getType()));
@@ -18431,8 +18618,39 @@ struct ReshapeElementwise final
                                     PatternRewriter &rewriter) const {
     auto elem = op.getOperand().getDefiningOp();
     if (!elem || !stablehlo::hasTraitElementwise(elem) ||
-        (onlySingleUser && !llvm::hasSingleElement(elem->getUsers()))) {
+        elem->getNumResults() != 1 || op->use_empty()) {
       return failure();
+    }
+
+    SmallVector<stablehlo::ReshapeOp> otherReshapeUsers;
+    if (onlySingleUser && !llvm::hasSingleElement(elem->getUsers())) {
+      auto elemType = dyn_cast<RankedTensorType>(elem->getResult(0).getType());
+      auto opType = dyn_cast<RankedTensorType>(op.getType());
+      if (!elemType || !opType || !elemType.hasStaticShape() ||
+          !opType.hasStaticShape())
+        return failure();
+      auto getNonUnitShape = [](RankedTensorType type) {
+        SmallVector<int64_t> nonUnit;
+        for (int64_t dim : type.getShape())
+          if (dim != 1)
+            nonUnit.push_back(dim);
+        return nonUnit;
+      };
+      SmallVector<int64_t> opNonUnit = getNonUnitShape(opType);
+      if (getNonUnitShape(elemType) == opNonUnit)
+        return failure();
+      for (Operation *user : elem->getUsers()) {
+        if (user == op)
+          continue;
+        auto otherReshape = dyn_cast<stablehlo::ReshapeOp>(user);
+        if (!otherReshape)
+          return failure();
+        auto otherType = dyn_cast<RankedTensorType>(otherReshape.getType());
+        if (!otherType || !otherType.hasStaticShape() ||
+            getNonUnitShape(otherType) != opNonUnit)
+          return failure();
+        otherReshapeUsers.push_back(otherReshape);
+      }
     }
 
     // Collect all elementwise operations in the chain using recursive DFS.
@@ -18475,6 +18693,27 @@ struct ReshapeElementwise final
 
     if (chainOps.empty()) {
       return failure();
+    }
+
+    // With sibling reshape users, only rewrite when every leaf is already a
+    // reshape, broadcast, or constant and at least one leaf is a reshape, so we
+    // simplify sandwiched shape ops without moving broadcast-only ops into an
+    // arbitrary sibling reshape shape.
+    if (!otherReshapeUsers.empty()) {
+      bool hasReshapeLeaf = false;
+      for (Value leaf : leafOperands) {
+        if (matchPattern(leaf, m_Constant()))
+          continue;
+        Operation *defOp = leaf.getDefiningOp();
+        if (isa_and_nonnull<stablehlo::ReshapeOp>(defOp)) {
+          hasReshapeLeaf = true;
+          continue;
+        }
+        if (!isa_and_nonnull<stablehlo::BroadcastInDimOp>(defOp))
+          return failure();
+      }
+      if (!hasReshapeLeaf)
+        return failure();
     }
 
     // Check fusibility constraint on all leaf operands after collection
@@ -18548,9 +18787,14 @@ struct ReshapeElementwise final
       reshapedValues[elemOp->getResult(0)] = newOp->getResult(0);
     }
 
-    // Replace the reshape op with the reshaped version of the top-level
-    // elementwise op
-    rewriter.replaceOp(op, reshapedValues[elem->getResult(0)]);
+    // Redirect sibling reshape users to the rewritten op so `elem` becomes
+    // dead without duplicating computation.
+    Value newElem = reshapedValues[elem->getResult(0)];
+    rewriter.replaceOp(op, newElem);
+    for (stablehlo::ReshapeOp otherReshape : otherReshapeUsers) {
+      rewriter.modifyOpInPlace(otherReshape,
+                               [&] { otherReshape.setOperand(newElem); });
+    }
 
     // Left in place, the dead ops would still count as users of the leaves and
     // block the single user check for a reshape of a leaf.

@@ -23,3 +23,77 @@ func.func @chain(%x0: tensor<4xf64>, %c: tensor<4xf64>) -> tensor<6x4xf64> {
   %res = stablehlo.concatenate %r0, %r1, %r2, %r3, %r4, %r5, dim = 0 : (tensor<1x4xf64>, tensor<1x4xf64>, tensor<1x4xf64>, tensor<1x4xf64>, tensor<1x4xf64>, tensor<1x4xf64>) -> tensor<6x4xf64>
   return %res : tensor<6x4xf64>
 }
+
+// An elementwise op whose only users are reshapes (even to distinct shapes)
+// moves into one target shape and redirects sibling reshapes when its leaves
+// are already reshapes, broadcasts, or constants.
+// CHECK-LABEL: func.func @sibling_reshape_users(
+// CHECK-SAME: %[[A:.+]]: tensor<1x12xf32>, %[[S:.+]]: tensor<1xf32>)
+// CHECK-NOT: stablehlo.add {{.+}} : tensor<3x4xf32>
+// CHECK: stablehlo.add
+// CHECK-NOT: stablehlo.add
+func.func @sibling_reshape_users(%a: tensor<1x12xf32>, %s: tensor<1xf32>) -> (tensor<12xf32>, tensor<1x12xf32>) {
+  %a_blk = stablehlo.reshape %a : (tensor<1x12xf32>) -> tensor<3x4xf32>
+  %s_bcast = stablehlo.broadcast_in_dim %s, dims = [0] : (tensor<1xf32>) -> tensor<3x4xf32>
+  %sum = stablehlo.add %a_blk, %s_bcast : tensor<3x4xf32>
+  %r1 = stablehlo.reshape %sum : (tensor<3x4xf32>) -> tensor<12xf32>
+  %r2 = stablehlo.reshape %sum : (tensor<3x4xf32>) -> tensor<1x12xf32>
+  return %r1, %r2 : tensor<12xf32>, tensor<1x12xf32>
+}
+
+// Negative test: with sibling reshape users and unreshaped leaves, rewriting
+// would introduce fresh reshapes on the leaves without eliminating the sibling
+// reshapes.
+// CHECK-LABEL: func.func @sibling_reshape_users_unreshaped_leaves(
+// CHECK-SAME: %[[A:.+]]: tensor<3x4xf32>, %[[B:.+]]: tensor<3x4xf32>)
+// CHECK-NEXT: %[[SUM:.+]] = stablehlo.add %[[A]], %[[B]] : tensor<3x4xf32>
+// CHECK-NEXT: %[[R1:.+]] = stablehlo.reshape %[[SUM]] : (tensor<3x4xf32>) -> tensor<12xf32>
+// CHECK-NEXT: %[[R2:.+]] = stablehlo.reshape %[[SUM]] : (tensor<3x4xf32>) -> tensor<1x12xf32>
+// CHECK-NEXT: return %[[R1]], %[[R2]]
+func.func @sibling_reshape_users_unreshaped_leaves(%a: tensor<3x4xf32>, %b: tensor<3x4xf32>) -> (tensor<12xf32>, tensor<1x12xf32>) {
+  %sum = stablehlo.add %a, %b : tensor<3x4xf32>
+  %r1 = stablehlo.reshape %sum : (tensor<3x4xf32>) -> tensor<12xf32>
+  %r2 = stablehlo.reshape %sum : (tensor<3x4xf32>) -> tensor<1x12xf32>
+  return %r1, %r2 : tensor<12xf32>, tensor<1x12xf32>
+}
+
+// Negative test: with sibling reshape users and broadcast-only leaves (no
+// reshape leaf), keep the elementwise op in its broadcast shape.
+// CHECK-LABEL: func.func @sibling_reshape_users_broadcast_leaves(
+// CHECK-SAME: %[[A:.+]]: tensor<3xf32>, %[[B:.+]]: tensor<3xf32>)
+// CHECK: stablehlo.add {{.+}} : tensor<3x4xf32>
+func.func @sibling_reshape_users_broadcast_leaves(%a: tensor<3xf32>, %b: tensor<3xf32>) -> (tensor<12xf32>, tensor<1x12xf32>) {
+  %ba = stablehlo.broadcast_in_dim %a, dims = [0] : (tensor<3xf32>) -> tensor<3x4xf32>
+  %bb = stablehlo.broadcast_in_dim %b, dims = [0] : (tensor<3xf32>) -> tensor<3x4xf32>
+  %sum = stablehlo.add %ba, %bb : tensor<3x4xf32>
+  %r1 = stablehlo.reshape %sum : (tensor<3x4xf32>) -> tensor<12xf32>
+  %r2 = stablehlo.reshape %sum : (tensor<3x4xf32>) -> tensor<1x12xf32>
+  return %r1, %r2 : tensor<12xf32>, tensor<1x12xf32>
+}
+
+// Negative test: sibling reshapes that only add or remove unit dimensions
+// without changing the non-unit shape do not trigger multi-user rewriting.
+// CHECK-LABEL: func.func @sibling_reshape_users_unit_dims_only(
+// CHECK-SAME: %[[A:.+]]: tensor<1x12xf32>, %[[S:.+]]: tensor<1xf32>)
+// CHECK: stablehlo.add {{.+}} : tensor<12x1x1xf32>
+func.func @sibling_reshape_users_unit_dims_only(%a: tensor<1x12xf32>, %s: tensor<1xf32>) -> (tensor<12xf32>, tensor<12x1x1x1xf32>) {
+  %a_blk = stablehlo.reshape %a : (tensor<1x12xf32>) -> tensor<12x1x1xf32>
+  %s_bcast = stablehlo.broadcast_in_dim %s, dims = [0] : (tensor<1xf32>) -> tensor<12x1x1xf32>
+  %sum = stablehlo.add %a_blk, %s_bcast : tensor<12x1x1xf32>
+  %r1 = stablehlo.reshape %sum : (tensor<12x1x1xf32>) -> tensor<12xf32>
+  %r2 = stablehlo.reshape %sum : (tensor<12x1x1xf32>) -> tensor<12x1x1x1xf32>
+  return %r1, %r2 : tensor<12xf32>, tensor<12x1x1x1xf32>
+}
+
+// Negative test: a non-reshape sibling user prevents rewriting under
+// onlySingleUser so the elementwise op is not duplicated.
+// CHECK-LABEL: func.func @non_reshape_sibling_user(
+// CHECK-SAME: %[[A:.+]]: tensor<1x12xf32>, %[[B:.+]]: tensor<1x12xf32>)
+// CHECK: stablehlo.add {{.+}} : tensor<3x4xf32>
+func.func @non_reshape_sibling_user(%a: tensor<1x12xf32>, %b: tensor<1x12xf32>) -> (tensor<12xf32>, tensor<3x4xf32>) {
+  %a_blk = stablehlo.reshape %a : (tensor<1x12xf32>) -> tensor<3x4xf32>
+  %b_blk = stablehlo.reshape %b : (tensor<1x12xf32>) -> tensor<3x4xf32>
+  %sum = stablehlo.add %a_blk, %b_blk : tensor<3x4xf32>
+  %r = stablehlo.reshape %sum : (tensor<3x4xf32>) -> tensor<12xf32>
+  return %r, %sum : tensor<12xf32>, tensor<3x4xf32>
+}
