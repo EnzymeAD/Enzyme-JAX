@@ -5197,6 +5197,10 @@ SmallVector<Value> computeBatchedStartIndices(Operation *op, OpBuilder &builder,
                                               SmallVector<Value> startIndices,
                                               IRMapping &mapper,
                                               ArrayRef<int64_t> batchSizes) {
+  if (startIndices.empty())
+    return SmallVector<Value>(batchSizes.size(),
+                              makeI64Constant(op->getLoc(), builder, 0));
+
   auto startIndicesType = cast<RankedTensorType>(startIndices[0].getType());
   auto startIndicesElemType = startIndicesType.getElementType();
   auto zeroStart =
@@ -5454,6 +5458,47 @@ struct SHLOReverseOpBatchInterface
   }
 };
 
+static Value
+batchPadWithVaryingValue(Location loc, Value batchedOperand,
+                         Value batchedPadValue, Type elemTy,
+                         RankedTensorType batchedResTy, int64_t nBatches,
+                         DenseI64ArrayAttr lowAttr, DenseI64ArrayAttr highAttr,
+                         DenseI64ArrayAttr interiorAttr, OpBuilder &builder) {
+  if (!elemTy.isIntOrFloat() && !isa<ComplexType>(elemTy))
+    return Value();
+
+  Value paddedOperand;
+  if (SplatElementsAttr splat; matchPattern(batchedOperand, m_Constant(&splat)))
+    paddedOperand = stablehlo::ConstantOp::create(
+        builder, loc, batchedResTy,
+        cast<ElementsAttr>(splat.resizeSplat(batchedResTy)));
+  else
+    paddedOperand = stablehlo::PadOp::create(
+        builder, loc, batchedOperand,
+        makeZero(builder, loc, RankedTensorType::get({}, elemTy)), lowAttr,
+        highAttr, interiorAttr);
+
+  SmallVector<int64_t> padBcastDims(nBatches);
+  std::iota(padBcastDims.begin(), padBcastDims.end(), 0);
+  Value bcastPadVal = stablehlo::BroadcastInDimOp::create(
+      builder, loc, batchedResTy, batchedPadValue,
+      builder.getDenseI64ArrayAttr(padBcastDims));
+
+  Type i1Ty = builder.getI1Type();
+  auto maskInTy = RankedTensorType::get(
+      cast<RankedTensorType>(batchedOperand.getType()).getShape(), i1Ty);
+  auto maskScalarTy = RankedTensorType::get({}, i1Ty);
+  Value trueMask = stablehlo::ConstantOp::create(
+      builder, loc, maskInTy, DenseElementsAttr::get(maskInTy, true));
+  Value falseScalar = stablehlo::ConstantOp::create(
+      builder, loc, maskScalarTy, DenseElementsAttr::get(maskScalarTy, false));
+  Value batchedMask = stablehlo::PadOp::create(
+      builder, loc, trueMask, falseScalar, lowAttr, highAttr, interiorAttr);
+
+  return stablehlo::SelectOp::create(builder, loc, batchedMask, paddedOperand,
+                                     bcastPadVal);
+}
+
 struct SHLOPadOpBatchInterface
     : public BatchOpInterface::ExternalModel<SHLOPadOpBatchInterface,
                                              stablehlo::PadOp> {
@@ -5461,13 +5506,6 @@ struct SHLOPadOpBatchInterface
                                   IRMapping &mapper,
                                   ArrayRef<int64_t> batchSizes) const {
     auto op = cast<stablehlo::PadOp>(src);
-
-    auto batchedPadValue = mapper.lookup(op.getPaddingValue());
-    auto scalarPadValue =
-        getScalarValue(batchedPadValue.getDefiningOp(), builder);
-    if (!scalarPadValue) {
-      return genericCreateBatch(src, builder, mapper, batchSizes);
-    }
 
     int64_t nBatches = batchSizes.size();
     SmallVector<int64_t> newLow(nBatches, 0);
@@ -5479,11 +5517,34 @@ struct SHLOPadOpBatchInterface
     newInterior.append(op.getInteriorPadding().begin(),
                        op.getInteriorPadding().end());
 
-    auto newPadOp = stablehlo::PadOp::create(
-        builder, op.getLoc(), mapper.lookup(op.getOperand()), scalarPadValue,
-        builder.getDenseI64ArrayAttr(newLow),
-        builder.getDenseI64ArrayAttr(newHigh),
-        builder.getDenseI64ArrayAttr(newInterior));
+    auto lowAttr = builder.getDenseI64ArrayAttr(newLow);
+    auto highAttr = builder.getDenseI64ArrayAttr(newHigh);
+    auto interiorAttr = builder.getDenseI64ArrayAttr(newInterior);
+
+    Value batchedOperand = mapper.lookup(op.getOperand());
+    Value batchedPadValue = mapper.lookup(op.getPaddingValue());
+    auto scalarPadValue =
+        getScalarValue(batchedPadValue.getDefiningOp(), builder);
+    if (!scalarPadValue) {
+      auto operandTy = cast<RankedTensorType>(op.getOperand().getType());
+      auto resTy = cast<RankedTensorType>(op.getType());
+      auto batchedResTy =
+          cast<RankedTensorType>(applyBatchSizes(resTy, batchSizes));
+      if (!operandTy.hasStaticShape() || !batchedResTy.hasStaticShape())
+        return failure();
+      if (Value batched = batchPadWithVaryingValue(
+              op.getLoc(), batchedOperand, batchedPadValue,
+              operandTy.getElementType(), batchedResTy, nBatches, lowAttr,
+              highAttr, interiorAttr, builder)) {
+        mapper.map(src->getResult(0), batched);
+        return success();
+      }
+      return genericCreateBatch(src, builder, mapper, batchSizes);
+    }
+
+    auto newPadOp = stablehlo::PadOp::create(builder, op.getLoc(),
+                                             batchedOperand, scalarPadValue,
+                                             lowAttr, highAttr, interiorAttr);
 
     mapper.map(src->getResult(0), newPadOp.getResult());
     return success();
