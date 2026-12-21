@@ -661,14 +661,8 @@ public:
 
   LogicalResult matchAndRewrite(NVVM::RcpApproxFtzF32Op op,
                                 PatternRewriter &rewriter) const override {
-    Location loc = op.getLoc();
-    Type type = op.getResult().getType();
-    Value one = arith::ConstantOp::create(rewriter, loc, type,
-                                          rewriter.getFloatAttr(type, 1.0));
-    auto fmfAttr = arith::FastMathFlagsAttr::get(op.getContext(),
-                                                 arith::FastMathFlags::afn);
-    rewriter.replaceOpWithNewOp<arith::DivFOp>(op, one, op->getOperands()[0],
-                                               fmfAttr);
+    // Not arith.divf: no fastmath flag carries the flushing of subnormals.
+    rewriter.replaceOpWithNewOp<enzymexla::RcpApproxFtzOp>(op, op.getOperand());
     return success();
   }
 };
@@ -1069,6 +1063,25 @@ struct NVVMRsqrtApproxRaising : public OpRewritePattern<LLVM::CallIntrinsicOp> {
                                                  arith::FastMathFlags::afn);
     rewriter.replaceOp(op, math::RsqrtOp::create(rewriter, op.getLoc(),
                                                  op.getArgs()[0], fmfAttr));
+    return success();
+  }
+};
+
+// The NVVM dialect has an op only for the f32 form; the f64 form, and the f32
+// form when nothing turned it into that op, arrive as generic intrinsic calls.
+struct NVVMRcpApproxFtzIntrinsicRaising
+    : public OpRewritePattern<LLVM::CallIntrinsicOp> {
+  using OpRewritePattern<LLVM::CallIntrinsicOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(LLVM::CallIntrinsicOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getIntrin() != "llvm.nvvm.rcp.approx.ftz.f" &&
+        op.getIntrin() != "llvm.nvvm.rcp.approx.ftz.d")
+      return failure();
+    if (op.getArgs().size() != 1 || op.getNumResults() != 1)
+      return failure();
+
+    rewriter.replaceOpWithNewOp<enzymexla::RcpApproxFtzOp>(op, op.getArgs()[0]);
     return success();
   }
 };
@@ -1623,6 +1636,7 @@ void populateLLVMToMathPatterns(MLIRContext *context,
 
   patterns.add<BarrierConvert>(converter);
   patterns.add<NVVMRsqrtApproxRaising>(converter);
+  patterns.add<NVVMRcpApproxFtzIntrinsicRaising>(converter);
 
   patterns
       .add<GPUConvert<NVVM::BlockDimXOp, gpu::BlockDimOp, gpu::Dimension::x>>(

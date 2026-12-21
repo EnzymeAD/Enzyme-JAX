@@ -1507,6 +1507,25 @@ def FMulAddOp: EnzymeXLA_Op<"math.fmuladd", [Pure, SameOperandsAndResultType, El
   }];
 }
 
+def RcpApproxFtzOp: EnzymeXLA_Op<"math.rcp_approx_ftz", [Pure, SameOperandsAndResultType, Elementwise]> {
+  let summary = "Approximate reciprocal that flushes subnormals to zero";
+
+  let description = [{
+    Carries the semantics of `llvm.nvvm.rcp.approx.ftz.f` and
+    `llvm.nvvm.rcp.approx.ftz.d`.
+  }];
+
+  let arguments = (ins
+    FloatLike:$input
+  );
+
+  let results = (outs FloatLike:$result);
+
+  let assemblyFormat = [{
+    $input attr-dict `:` type($result)
+  }];
+}
+
 def TGammaOp: EnzymeXLA_Op<"math.tgamma", [Pure, SameOperandsAndResultType, Elementwise]> {
   let summary = "Computes the true gamma function";
 

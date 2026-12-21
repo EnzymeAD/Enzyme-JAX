@@ -571,6 +571,7 @@ def ConvertPolygeistToLLVM
     "arith::ArithDialect",
     "cf::ControlFlowDialect",
     "scf::SCFDialect",
+    "NVVM::NVVMDialect",
     "ROCDL::ROCDLDialect"
   ];
   let options =

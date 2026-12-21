@@ -42,6 +42,7 @@ class HLOConstantFP<string m> : ConstantFP<m, "stablehlo", "ConstantOp", "mlir::
 def Gelu : EnzymeXLAInst<"GeluOp">;
 def Relu : EnzymeXLAInst<"ReluOp">;
 def TGamma : EnzymeXLAInst<"TGammaOp">;
+def RcpApproxFtz : EnzymeXLAInst<"RcpApproxFtzOp">;
 def Hypot : EnzymeXLAInst<"HypotOp">;
 def Sinc : EnzymeXLAInst<"SincOp">;
 def Cosc : EnzymeXLAInst<"CoscOp">;
@@ -333,6 +334,14 @@ def : EnzymeXLADerivative<"FMulAddOp", (Op $x, $y, $z),
     (CheckedMulF (DiffeRet), $y),
     (CheckedMulF (DiffeRet), $x),
     (DiffeRet)
+  ]
+>;
+
+// d(1/x) = -1/x^2
+def : EnzymeXLADerivative<"RcpApproxFtzOp", (Op $x),
+  [
+    (NegF (CheckedMulF (CheckedMulF (DiffeRet), (RcpApproxFtz $x)),
+                       (RcpApproxFtz $x)))
   ]
 >;
 
