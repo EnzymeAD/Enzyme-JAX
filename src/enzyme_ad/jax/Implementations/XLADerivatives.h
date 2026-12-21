@@ -17,6 +17,7 @@ void registerEnzymeXLADialectAutoDiffInterface(mlir::DialectRegistry &registry);
 void registerTritonDialectAutoDiffInterface(mlir::DialectRegistry &registry);
 void registerTritonExtDialectAutoDiffInterface(mlir::DialectRegistry &registry);
 void registerSdyDialectAutoDiffInterface(mlir::DialectRegistry &registry);
+void registerCommDialectAutoDiffInterface(mlir::DialectRegistry &registry);
 
 static inline void
 registerXLAAutoDiffInterfaces(mlir::DialectRegistry &registry) {
@@ -27,6 +28,7 @@ registerXLAAutoDiffInterfaces(mlir::DialectRegistry &registry) {
   registerTritonDialectAutoDiffInterface(registry);
   registerTritonExtDialectAutoDiffInterface(registry);
   registerSdyDialectAutoDiffInterface(registry);
+  registerCommDialectAutoDiffInterface(registry);
 }
 } // namespace enzyme
 } // namespace mlir
