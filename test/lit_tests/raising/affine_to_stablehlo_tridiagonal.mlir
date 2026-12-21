@@ -1,4 +1,5 @@
-// RUN:enzymexlamlir-opt %s --raise-affine-to-stablehlo | FileCheck %s
+// RUN:enzymexlamlir-opt %s --raise-affine-to-stablehlo="raise_tridiagonal_solve=false" | FileCheck %s
+// RUN:enzymexlamlir-opt %s --raise-affine-to-stablehlo | FileCheck %s --check-prefix=SOLVE
 
 #set = affine_set<(d0, d1) : (d1 + d0 * 16 - 36 >= 0)>
 #set1 = affine_set<(d0) : (-d0 >= 0)>
@@ -683,4 +684,4 @@ module {
 
 // The two kernels with a back substitution solve each of their 648 columns
 // (2x16x3x16 lanes, some guarded off) with one tridiagonal solve.
-// CHECK:      enzymexla.linalg.tridiagonal_solve {{.+}} : (tensor<2x16x3x16x50xf32>, tensor<2x16x3x16x50xf32>, tensor<2x16x3x16x50xf32>, tensor<2x16x3x16x50x1xf32>) -> (tensor<2x16x3x16x50x1xf32>, tensor<2x16x3x16xi32>)
+// SOLVE:      enzymexla.linalg.tridiagonal_solve {{.+}} : (tensor<2x16x3x16x50xf32>, tensor<2x16x3x16x50xf32>, tensor<2x16x3x16x50xf32>, tensor<2x16x3x16x50x1xf32>) -> (tensor<2x16x3x16x50x1xf32>, tensor<2x16x3x16xi32>)

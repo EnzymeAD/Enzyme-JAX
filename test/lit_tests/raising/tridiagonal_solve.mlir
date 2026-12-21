@@ -1,5 +1,5 @@
-// RUN: enzymexlamlir-opt %s --raise-affine-to-stablehlo="prefer_while_raising=false" | FileCheck %s
-// RUN: enzymexlamlir-opt %s --raise-affine-to-stablehlo="prefer_while_raising=false raise_tridiagonal_solve=false" | FileCheck %s --check-prefix=DISABLED
+// RUN: enzymexlamlir-opt %s --raise-affine-to-stablehlo="prefer_while_raising=false" --split-input-file | FileCheck %s
+// RUN: enzymexlamlir-opt %s --raise-affine-to-stablehlo="prefer_while_raising=false raise_tridiagonal_solve=false" --split-input-file | FileCheck %s --check-prefix=DISABLED
 
 // A Thomas sweep over 8 levels of 4x4 columns, as Oceananigans writes it: the
 // back substitution carries the solution of the level above, and the
@@ -41,7 +41,7 @@ func.func private @thomas(%phi: memref<8x4x4xf32>, %a: memref<8x4x4xf32>, %b: me
   return
 }
 
-// CHECK-LABEL: func.func private @thomas(
+// CHECK-LABEL: func.func private @thomas_raised(
 // Unmasked, a non-finite row spreads in the sweep as in the solve.
 // CHECK-NOT:     stablehlo.is_finite
 // CHECK:         enzymexla.linalg.tridiagonal_solve %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : (tensor<4x4x8xf32>, tensor<4x4x8xf32>, tensor<4x4x8xf32>, tensor<4x4x8x1xf32>) -> (tensor<4x4x8x1xf32>, tensor<4x4xi32>)
@@ -51,6 +51,8 @@ func.func private @thomas(%phi: memref<8x4x4xf32>, %a: memref<8x4x4xf32>, %b: me
 // CHECK:         return
 
 // DISABLED-NOT:  enzymexla.linalg.tridiagonal_solve
+
+// -----
 
 // The same sweep with the off-diagonal products masked where the
 // off-diagonal is zero, as Julia lowers `x * y * (x != 0)`.
@@ -96,12 +98,14 @@ func.func private @thomas_masked(%phi: memref<8x4x4xf64>, %a: memref<8x4x4xf64>,
   return
 }
 
-// CHECK-LABEL: func.func private @thomas_masked(
+// CHECK-LABEL: func.func private @thomas_masked_raised(
 // Masked, rows decoupled from both neighbours with a non-finite diagonal or
 // right-hand side are solved as 1 * x = 0.
 // CHECK:         stablehlo.is_finite
 // CHECK:         stablehlo.is_finite
 // CHECK:         enzymexla.linalg.tridiagonal_solve {{.+}} -> (tensor<4x4x8x1xf64>, tensor<4x4xi32>)
+
+// -----
 
 // The back substitution masks its product on the solution rather than the
 // ratio, which does not stop a non-finite ratio, so inactive rows get no
@@ -148,9 +152,11 @@ func.func private @thomas_masked_on_solution(%phi: memref<8x4x4xf64>, %a: memref
   return
 }
 
-// CHECK-LABEL: func.func private @thomas_masked_on_solution(
+// CHECK-LABEL: func.func private @thomas_masked_on_solution_raised(
 // CHECK-NOT:     stablehlo.is_finite
 // CHECK:         enzymexla.linalg.tridiagonal_solve {{.+}} -> (tensor<4x4x8x1xf64>, tensor<4x4xi32>)
+
+// -----
 
 // Not a sweep: the back substitution reads the ratio of its own level rather
 // than the level above, so the loops raise as they would without the option.
@@ -187,6 +193,6 @@ func.func private @not_thomas(%phi: memref<8x4x4xf32>, %a: memref<8x4x4xf32>, %b
   return
 }
 
-// CHECK-LABEL: func.func private @not_thomas(
+// CHECK-LABEL: func.func private @not_thomas_raised(
 // CHECK-NOT:     enzymexla.linalg.tridiagonal_solve
 // CHECK:         return
