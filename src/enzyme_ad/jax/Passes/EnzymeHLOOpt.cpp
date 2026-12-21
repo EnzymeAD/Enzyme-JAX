@@ -446,7 +446,7 @@ struct NoNanCheckedOpRewritePattern
   }
 
 protected:
-  bool allowOnFloatingPointMath;
+  bool allowOnFloatingPointMath = false;
 };
 
 struct NoopSlice final
@@ -7309,9 +7309,9 @@ static bool readBySlicesLeavingSomeUnread(Operation *root, int64_t dim) {
 */
 template <typename T>
 struct BinopPadToConcat final
-    : CheckedOpRewritePattern<T, BinopPadToConcat<T>> {
-  using CheckedOpRewritePattern<T,
-                                BinopPadToConcat<T>>::CheckedOpRewritePattern;
+    : NoNanCheckedOpRewritePattern<T, BinopPadToConcat<T>> {
+  using NoNanCheckedOpRewritePattern<
+      T, BinopPadToConcat<T>>::NoNanCheckedOpRewritePattern;
 
   LogicalResult matchAndRewriteImpl(T op, PatternRewriter &rewriter) const {
     auto type = dyn_cast<RankedTensorType>(op.getType());
@@ -7333,11 +7333,18 @@ struct BinopPadToConcat final
         bool padIsOne = padValAttr && (matchPattern(padValAttr, m_OneFloat()) ||
                                        matchPattern(padValAttr, m_One()));
 
+        // The padded elements of a multiplication by a zero pad are 0 * y,
+        // which is only 0 if y cannot be infinite or NaN.
+        bool mulByZero =
+            isa<stablehlo::MulOp>(op) && padIsZero &&
+            canApplyNoNanPattern(this->allowOnFloatingPointMath, op.getType(),
+                                 rhs.getType(), op, rewriter);
+
         bool match = false;
         if (isa<stablehlo::AddOp>(op)) {
           match = padIsZero;
         } else if (isa<stablehlo::MulOp>(op)) {
-          match = padIsOne || padIsZero;
+          match = padIsOne || mulByZero;
         }
 
         bool legal = true;
@@ -7418,7 +7425,7 @@ struct BinopPadToConcat final
               vals.push_back(padding());
               return;
             }
-            if (!operand && isa<stablehlo::MulOp>(op) && padIsZero) {
+            if (!operand && mulByZero) {
               // If multiplying by 0, broadcast the zero
               vals.push_back(padding());
               return;
@@ -16671,9 +16678,9 @@ struct BinopBinopPadConst
 };
 
 struct MulZeroPad
-    : public CheckedOpRewritePattern<stablehlo::MulOp, MulZeroPad> {
-  using CheckedOpRewritePattern<stablehlo::MulOp,
-                                MulZeroPad>::CheckedOpRewritePattern;
+    : public NoNanCheckedOpRewritePattern<stablehlo::MulOp, MulZeroPad> {
+  using NoNanCheckedOpRewritePattern<
+      stablehlo::MulOp, MulZeroPad>::NoNanCheckedOpRewritePattern;
 
   LogicalResult matchAndRewriteImpl(stablehlo::MulOp op,
                                     PatternRewriter &rewriter) const {
@@ -16684,6 +16691,12 @@ struct MulZeroPad
       return failure();
     if (anyPadSizesNegative(pad))
       return failure();
+
+    // The padded elements become 0 * y, which is only 0 if the result cannot
+    // be NaN (y infinite or NaN).
+    if (!canApplyNoNanPattern(allowOnFloatingPointMath, op.getType(),
+                              otherArg.getType(), op, rewriter))
+      return rewriter.notifyMatchFailure(op, "result may be NaN");
 
     auto otherArgType = cast<TensorType>(otherArg.getType());
     SmallVector<int64_t> limitDims = llvm::to_vector(otherArgType.getShape());
@@ -16714,9 +16727,9 @@ struct MulZeroPad
 };
 
 struct DivZeroPad
-    : public CheckedOpRewritePattern<stablehlo::DivOp, DivZeroPad> {
-  using CheckedOpRewritePattern<stablehlo::DivOp,
-                                DivZeroPad>::CheckedOpRewritePattern;
+    : public NoNanCheckedOpRewritePattern<stablehlo::DivOp, DivZeroPad> {
+  using NoNanCheckedOpRewritePattern<
+      stablehlo::DivOp, DivZeroPad>::NoNanCheckedOpRewritePattern;
 
   LogicalResult matchAndRewriteImpl(stablehlo::DivOp op,
                                     PatternRewriter &rewriter) const {
@@ -16730,6 +16743,12 @@ struct DivZeroPad
 
     if (otherIsLHS)
       return failure();
+
+    // The padded elements become 0 / y, which is only 0 if the result cannot
+    // be NaN (y zero or NaN).
+    if (!canApplyNoNanPattern(allowOnFloatingPointMath, op.getType(),
+                              otherArg.getType(), op, rewriter))
+      return rewriter.notifyMatchFailure(op, "result may be NaN");
 
     auto otherArgType = cast<TensorType>(otherArg.getType());
     SmallVector<int64_t> limitDims = llvm::to_vector(otherArgType.getShape());
@@ -49403,8 +49422,9 @@ struct EnzymeHLOOptPass
         context, PatternBenefit(1), /*allowPartial=*/true);
 
     patterns.add<BinopPadToConcat<stablehlo::AddOp>,
-                 BinopPadToConcat<stablehlo::MulOp>, ConcatPad,
-                 PadConcatToConcatPad, SliceSelect, PadReduceWindow,
+                 BinopPadToConcat<stablehlo::MulOp>>((no_nan || all_finite),
+                                                     context);
+    patterns.add<ConcatPad, PadConcatToConcatPad, SliceSelect, PadReduceWindow,
                  ConvolutionPad>(context);
 
     if (passses & 512) {
@@ -49432,7 +49452,8 @@ struct EnzymeHLOOptPass
     if (passses & 2)
       patterns.add<ReducePad, BroadcastPad>(context);
     if (passses & 4)
-      patterns.add<MulZeroPad, DivZeroPad, ZeroProductReshapePad>(context);
+      patterns.add<MulZeroPad, DivZeroPad>((no_nan || all_finite), context);
+      patterns.add<ZeroProductReshapePad>(context);
     if (passses & 8)
       patterns.add<BinopConstReshapePad, BinopConstPad<stablehlo::AddOp>,
                    BinopConstPad<stablehlo::SubtractOp>,
