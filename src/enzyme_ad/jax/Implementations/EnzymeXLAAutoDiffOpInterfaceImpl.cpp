@@ -464,6 +464,37 @@ struct JITRegionOpInterfaceReverse
     return active;
   }
 
+  // The name `loc` gives the op at it: that of its first named location,
+  // looking through a call site to its callee and joining the names in a fused
+  // location with ';'. XLA names an HLO instruction's op_name the same way.
+  static std::string getLocName(Location loc) {
+    if (auto named = dyn_cast<NameLoc>(loc))
+      return named.getName().str();
+    if (auto callSite = dyn_cast<CallSiteLoc>(loc))
+      return getLocName(callSite.getCallee());
+    std::string names;
+    if (auto fused = dyn_cast<FusedLoc>(loc)) {
+      for (Location inner : fused.getLocations()) {
+        std::string name = getLocName(inner);
+        if (name.empty())
+          continue;
+        if (!names.empty())
+          names += ";";
+        names += name;
+      }
+    }
+    return names;
+  }
+
+  // The location of the adjoint of a jit_region at `loc`: `loc`, named after
+  // the region with "/adjoint" appended, so that profiles tell the kernels of
+  // the two apart.
+  static Location getAdjointLoc(Location loc) {
+    std::string name = getLocName(loc);
+    name = name.empty() ? "adjoint" : name + "/adjoint";
+    return NameLoc::get(StringAttr::get(loc.getContext(), name), loc);
+  }
+
   // The layout of the input `i` of a jit_region, or null if it has no
   // operand_layouts.
   static Attribute getInputLayout(JITRegionOp region, unsigned i) {
@@ -570,7 +601,7 @@ struct JITRegionOpInterfaceReverse
         region.getOutputOperandAliasesAttrName(),
         getOneResultPerInputAliases(builder.getContext(), seeds.size()));
     auto revRegion =
-        JITRegionOp::create(builder, region.getLoc(),
+        JITRegionOp::create(builder, getAdjointLoc(region.getLoc()),
                             ValueRange(seeds).getTypes(), seeds, revAttrs);
     // The kernels index a shadow like its primal buffer.
     if (region.getOperandLayoutsAttr()) {
