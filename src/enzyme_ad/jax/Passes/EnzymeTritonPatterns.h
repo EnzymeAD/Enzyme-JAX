@@ -23,6 +23,11 @@ void addStoreZeroedGradient(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> widthArgs, int64_t rowWidth,
                             int64_t columnTiles, bool fp32AtomicFtz,
                             PatternBenefit benefit = 1);
+void addRemoveTritonAtomics(RewritePatternSet &patterns, StringRef function,
+                            ArrayRef<int64_t> gradientArgs,
+                            ArrayRef<int64_t> gradientGrid,
+                            ArrayRef<int64_t> zeroedArgs, bool fp32AtomicFtz,
+                            bool cudaAtomicAdd, PatternBenefit benefit = 1);
 void addReplayImmutableLoad(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> readonlyArgs,
                             ArrayRef<int64_t> noaliasArgs,
