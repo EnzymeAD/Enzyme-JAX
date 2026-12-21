@@ -337,9 +337,7 @@ def : EnzymeXLADerivative<"FMulAddOp", (Op $x, $y, $z),
   ]
 >;
 
-// d(1/x) = -1/x^2, recomputed through the op itself so that the adjoint
-// flushes subnormals the same way the primal does. Arith ops, as for
-// FMulAddOp: the op comes from the raised-LLVM path.
+// d(1/x) = -1/x^2
 def : EnzymeXLADerivative<"RcpApproxFtzOp", (Op $x),
   [
     (NegF (CheckedMulF (CheckedMulF (DiffeRet), (RcpApproxFtz $x)),
