@@ -23,6 +23,7 @@
 #include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeTritonPatterns.h"
 #include "llvm/ADT/SetVector.h"
+#include <limits>
 #endif
 
 namespace mlir::enzyme {
@@ -79,16 +80,17 @@ static BlockArgument kernelArgument(Value ptr, StringRef function) {
   return arg;
 }
 
-// Disjoint arguments do not rule out a store through a pointer loaded from
-// memory or constructed from an integer. Account for every write in the
-// differentiated kernel, including the gradient atomics in the reverse sweep.
-static bool hasOnlyKnownWrites(tt::FuncOp fn) {
+// Arguments may be disjoint while indirect accesses still alias. Replay
+// needs to account for writes. Replacing an atomic also requires checking
+// that reads cannot observe the destination through another pointer.
+static bool hasOnlyKnownAccesses(tt::FuncOp fn, bool checkLoads) {
   auto result = fn.walk([&](Operation *op) {
     // The barrier between sweeps orders accesses but writes no data.
-    if (op == fn || isa<tt::LoadOp, gpu::BarrierOp, memref::AllocOp,
-                        memref::LoadOp, enzyme::LoadOp>(op))
+    if (op == fn || (!checkLoads && isa<tt::LoadOp>(op)) ||
+        isa<gpu::BarrierOp, memref::AllocOp, memref::LoadOp, enzyme::LoadOp>(
+            op))
       return WalkResult::advance();
-    if (isa<tt::StoreOp, tt::AtomicRMWOp, tt::AtomicCASOp>(op)) {
+    if (isa<tt::LoadOp, tt::StoreOp, tt::AtomicRMWOp, tt::AtomicCASOp>(op)) {
       auto arg = dyn_cast<BlockArgument>(pointerRoot(op->getOperand(0)));
       if (!arg || arg.getOwner() != &fn.getBody().front())
         return WalkResult::interrupt();
@@ -107,6 +109,165 @@ static bool hasOnlyKnownWrites(tt::FuncOp fn) {
   });
   return !result.wasInterrupted();
 }
+
+// Prove that (program x, program y, lane) maps bijectively to a dense
+// gradient buffer. A single atomic op by itself says nothing about races
+// between dynamic instances of that op.
+struct StoreZeroedGradient : OpRewritePattern<tt::AtomicRMWOp> {
+  StoreZeroedGradient(MLIRContext *ctx, StringRef function,
+                      ArrayRef<int64_t> zeroedArgs, ArrayRef<int64_t> widthArgs,
+                      int64_t rowWidth, int64_t columnTiles, bool fp32AtomicFtz,
+                      PatternBenefit benefit)
+      : OpRewritePattern(ctx, benefit), function(function),
+        zeroedArgs(zeroedArgs), widthArgs(widthArgs), rowWidth(rowWidth),
+        columnTiles(columnTiles), fp32AtomicFtz(fp32AtomicFtz) {}
+
+  LogicalResult matchAndRewrite(tt::AtomicRMWOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getAtomicRmwOp() != tt::RMWOp::FADD ||
+        op.getSem() != tt::MemSemantic::RELAXED ||
+        op.getScope() != tt::MemSyncScope::GPU || !op.getResult().use_empty())
+      return failure();
+    auto type = dyn_cast<RankedTensorType>(op.getVal().getType());
+    if (!type || type.getRank() != 1 || rowWidth <= 0 || rowWidth > INT32_MAX)
+      return failure();
+    Type elem = type.getElementType();
+    if (!elem.isBF16() && !elem.isF16() && !(elem.isF32() && fp32AtomicFtz))
+      return failure();
+    auto arg = kernelArgument(op.getPtr(), function);
+    if (!arg ||
+        cast<tt::PointerType>(arg.getType()).getAddressSpace() !=
+            tt::PtrAddrSpace::Global ||
+        !llvm::is_contained(zeroedArgs, arg.getArgNumber()) ||
+        op->getBlock() != arg.getOwner() ||
+        !arg.getOwner()->getParent()->hasOneBlock())
+      return failure();
+
+    // No second access, including through another derived pointer, and no
+    // escape. A loop body or a conditional is not the entry block.
+    auto ptr = op.getPtr().getDefiningOp<tt::AddPtrOp>();
+    if (!ptr || !ptr->hasOneUse())
+      return failure();
+    auto base = ptr.getPtr().getDefiningOp<tt::SplatOp>();
+    if (!base || !base->hasOneUse())
+      return failure();
+    auto row = base.getSrc().getDefiningOp<tt::AddPtrOp>();
+    if (!row || !row->hasOneUse() || row.getPtr() != arg || !arg.hasOneUse() ||
+        !isRowOffset(row.getOffset(), arg.getOwner()) ||
+        !isColumn(ptr.getOffset(), op.getMask(), arg.getOwner()))
+      return failure();
+    auto fn = cast<tt::FuncOp>(arg.getOwner()->getParentOp());
+    if (!hasOnlyKnownAccesses(fn, /*checkLoads=*/true))
+      return failure();
+
+    // Adding an already rounded contribution to +0 maps -0 to +0. A
+    // select also prevents contraction with a preceding multiply that
+    // underflows to -0. On targets with FTZ global FP32 atomics, either
+    // sign of a subnormal input produces +0 as well.
+    Location loc = op.getLoc();
+    Value val = op.getVal();
+    Value zero =
+        arith::ConstantOp::create(rewriter, loc, rewriter.getZeroAttr(type));
+    Value isZero;
+    if (elem.isF32()) {
+      auto minNormal =
+          rewriter.getF32FloatAttr(std::numeric_limits<float>::min());
+      Value threshold = arith::ConstantOp::create(
+          rewriter, loc, DenseElementsAttr::get(type, minNormal));
+      Value abs = math::AbsFOp::create(rewriter, loc, val);
+      isZero = arith::CmpFOp::create(rewriter, loc, arith::CmpFPredicate::OLT,
+                                     abs, threshold);
+    } else {
+      isZero = arith::CmpFOp::create(rewriter, loc, arith::CmpFPredicate::OEQ,
+                                     val, zero);
+    }
+    val = arith::SelectOp::create(rewriter, loc, isZero, zero, val);
+    tt::StoreOp::create(rewriter, loc, op.getPtr(), val, op.getMask());
+    rewriter.eraseOp(op);
+    return success();
+  }
+
+private:
+  static bool isPid(Value v, tt::ProgramIDDim axis) {
+    auto pid = v.getDefiningOp<tt::GetProgramIdOp>();
+    return pid && pid.getAxis() == axis;
+  }
+
+  bool isWidth(Value v, Block *entry) const {
+    if (auto splat = v.getDefiningOp<tt::SplatOp>())
+      v = splat.getSrc();
+    if (auto ext = v.getDefiningOp<arith::ExtSIOp>())
+      v = ext.getIn();
+    APInt c;
+    if (matchPattern(v, m_ConstantInt(&c)))
+      return c.getSExtValue() == rowWidth;
+    auto arg = dyn_cast<BlockArgument>(v);
+    return arg && arg.getOwner() == entry && arg.getType().isInteger(32) &&
+           llvm::is_contained(widthArgs, arg.getArgNumber());
+  }
+
+  // Signed i32 program ids and widths fit in a widened i64 product.
+  bool isRowOffset(Value offset, Block *entry) const {
+    auto mul = offset.getDefiningOp<arith::MulIOp>();
+    if (!mul || !offset.getType().isInteger(64))
+      return false;
+    auto match = [&](Value row, Value stride) {
+      auto ext = row.getDefiningOp<arith::ExtSIOp>();
+      return ext && isPid(ext.getIn(), tt::ProgramIDDim::X) &&
+             isWidth(stride, entry);
+    };
+    return match(mul.getLhs(), mul.getRhs()) ||
+           match(mul.getRhs(), mul.getLhs());
+  }
+
+  // col = pid_y * B + arange(0, B), or just arange for a single tile.
+  // Division and remainder by B recover the unique tile and lane. Check
+  // the padded extent too, since the comparison is signed i32.
+  bool isColumn(Value col, Value mask, Block *entry) const {
+    auto type = dyn_cast<RankedTensorType>(col.getType());
+    if (!type || type.getRank() != 1 || !type.getElementType().isInteger(32))
+      return false;
+    int64_t block = type.getDimSize(0);
+    if (block <= 0 || columnTiles != 1 + (rowWidth - 1) / block ||
+        columnTiles * block > (int64_t{1} << 31))
+      return false;
+    if (mask) {
+      auto cmp = mask.getDefiningOp<arith::CmpIOp>();
+      if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt ||
+          cmp.getLhs() != col || !isWidth(cmp.getRhs(), entry))
+        return false;
+    } else if (rowWidth != columnTiles * block) {
+      return false;
+    }
+
+    auto isRange = [&](Value v) {
+      auto range = v.getDefiningOp<tt::MakeRangeOp>();
+      return range && range.getStart() == 0 && range.getEnd() == block;
+    };
+    if (columnTiles == 1 && isRange(col))
+      return true;
+    auto add = col.getDefiningOp<arith::AddIOp>();
+    if (!add)
+      return false;
+    auto match = [&](Value lanes, Value start) {
+      auto splat = start.getDefiningOp<tt::SplatOp>();
+      if (!splat || !isRange(lanes))
+        return false;
+      auto mul = splat.getSrc().getDefiningOp<arith::MulIOp>();
+      return mul && ((isPid(mul.getLhs(), tt::ProgramIDDim::Y) &&
+                      getConstantIntValue(mul.getRhs()) == block) ||
+                     (isPid(mul.getRhs(), tt::ProgramIDDim::Y) &&
+                      getConstantIntValue(mul.getLhs()) == block));
+    };
+    return match(add.getLhs(), add.getRhs()) ||
+           match(add.getRhs(), add.getLhs());
+  }
+
+  std::string function;
+  SmallVector<int64_t> zeroedArgs, widthArgs;
+  int64_t rowWidth, columnTiles;
+  bool fp32AtomicFtz;
+};
 
 // Rebuild only address and mask arithmetic. Loop-carried values, additional
 // memory reads and control flow invalidate this recipe.
@@ -269,7 +430,8 @@ private:
     if (llvm::is_contained(readonlyArgs, index))
       return true;
     return llvm::is_contained(noaliasArgs, index) &&
-           hasOnlyKnownWrites(cast<tt::FuncOp>(arg.getOwner()->getParentOp()));
+           hasOnlyKnownAccesses(cast<tt::FuncOp>(arg.getOwner()->getParentOp()),
+                                /*checkLoads=*/false);
   }
 
   std::string function;
@@ -401,6 +563,15 @@ void addNarrowDotInputs(RewritePatternSet &patterns, StringRef function,
                         PatternBenefit benefit) {
   patterns.add<NarrowDotInputs>(patterns.getContext(), function, benefit);
 }
+void addStoreZeroedGradient(RewritePatternSet &patterns, StringRef function,
+                            ArrayRef<int64_t> zeroedArgs,
+                            ArrayRef<int64_t> widthArgs, int64_t rowWidth,
+                            int64_t columnTiles, bool fp32AtomicFtz,
+                            PatternBenefit benefit) {
+  patterns.add<StoreZeroedGradient>(patterns.getContext(), function, zeroedArgs,
+                                    widthArgs, rowWidth, columnTiles,
+                                    fp32AtomicFtz, benefit);
+}
 void addReplayImmutableLoad(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> readonlyArgs,
                             ArrayRef<int64_t> noaliasArgs,
@@ -437,6 +608,24 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
   if (!options.readonlyArgs.empty() || !options.noaliasArgs.empty())
     enzyme::addReplayImmutableLoad(patterns, fn.getName(), options.readonlyArgs,
                                    options.noaliasArgs);
+
+  if (!options.zeroedArgs.empty()) {
+    if (options.rowWidth <= 0 || options.rowWidth > INT32_MAX ||
+        options.columnTiles <= 0 || options.columnTiles > INT32_MAX)
+      return fn.emitError(
+          "zeroed-args requires positive i32 row-width and column-tiles");
+    for (int64_t index : options.zeroedArgs)
+      if (index < 0 || index >= fn.getNumArguments() ||
+          !isa<tt::PointerType>(fn.getArgument(index).getType()))
+        return fn.emitError("expected a gradient pointer at index ") << index;
+    for (int64_t index : options.widthArgs)
+      if (index < 0 || index >= fn.getNumArguments() ||
+          !fn.getArgument(index).getType().isInteger(32))
+        return fn.emitError("expected an i32 width at index ") << index;
+    enzyme::addStoreZeroedGradient(patterns, fn.getName(), options.zeroedArgs,
+                                   options.widthArgs, options.rowWidth,
+                                   options.columnTiles, options.fp32AtomicFtz);
+  }
 
   if (options.allowFp16Dot)
     enzyme::addNarrowDotInputs(patterns, fn.getName());
@@ -479,6 +668,9 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     return run(fn);
   }
 
+  if (!options.zeroedArgs.empty())
+    return module.emitError("zeroed-args requires a function name");
+
   if (!options.readonlyArgs.empty())
     return module.emitError("readonly-args requires a function name");
 
@@ -511,6 +703,11 @@ struct EnzymeTritonOptPass final
     options.function = function;
     options.readonlyArgs.assign(readonlyArgs.begin(), readonlyArgs.end());
     options.noaliasArgs.assign(noaliasArgs.begin(), noaliasArgs.end());
+    options.zeroedArgs.assign(zeroedArgs.begin(), zeroedArgs.end());
+    options.widthArgs.assign(widthArgs.begin(), widthArgs.end());
+    options.rowWidth = rowWidth;
+    options.columnTiles = columnTiles;
+    options.fp32AtomicFtz = fp32AtomicFtz;
     options.allowFp16Dot = allowFp16Dot;
     options.detachSoftmaxShift = detachSoftmaxShift;
 
