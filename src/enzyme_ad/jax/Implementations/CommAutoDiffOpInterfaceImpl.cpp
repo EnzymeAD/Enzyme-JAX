@@ -76,7 +76,7 @@ struct MpiSendRev
     if (gutils->isConstantValue(op.getBuffer()))
       return {};
 
-    OpBuilder cacheBuilder(gutils->getNewFromOriginal(op));
+    OpBuilder cacheBuilder(gutils->getNewFromOriginal(orig));
     SmallVector<Value> caches;
     caches.push_back(gutils->initAndPushCache(
         gutils->getNewFromOriginal(op.getDest()), cacheBuilder));
@@ -138,7 +138,7 @@ struct MpiRecvRev
     if (gutils->isConstantValue(op.getBuffer()))
       return {};
 
-    OpBuilder cacheBuilder(gutils->getNewFromOriginal(op));
+    OpBuilder cacheBuilder(gutils->getNewFromOriginal(orig));
     SmallVector<Value> caches;
     caches.push_back(gutils->initAndPushCache(
         gutils->getNewFromOriginal(op.getSource()), cacheBuilder));
