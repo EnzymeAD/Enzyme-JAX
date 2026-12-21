@@ -29,9 +29,11 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/TinyPtrVector.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 
 #define DEBUG_TYPE "optimize-communication"
 
@@ -5520,6 +5522,231 @@ static bool isSliceAtDUSWindow(stablehlo::DynamicUpdateSliceOp dus,
   return true;
 }
 
+/// Tracks per-block operation ordering and an index of single-result
+/// zero-operand ops (`ConstantOp`, `sdy::ConstantOp`, `IotaOp`) for O(1)
+/// deduplication across anchors.
+struct OptimizeCommBlockOrder : public BlockOpOrder {
+  static bool isIndexedZeroOperandOp(Operation *op) {
+    return op && op->getNumOperands() == 0 && op->getNumResults() == 1 &&
+           op->getNumRegions() == 0 &&
+           isa<stablehlo::ConstantOp, sdy::ConstantOp, stablehlo::IotaOp>(op);
+  }
+
+  static size_t hashZeroOperandOp(Operation *op) {
+    return static_cast<size_t>(OperationEquivalence::computeHash(
+        op, OperationEquivalence::ignoreHashValue,
+        OperationEquivalence::ignoreHashValue,
+        OperationEquivalence::IgnoreLocations));
+  }
+
+  void eraseFromBucket(Operation *op, Block *block, size_t hash) {
+    auto blockIt = zeroOpBuckets.find(block);
+    if (blockIt == zeroOpBuckets.end())
+      return;
+    auto bucketIt = blockIt->second.find(hash);
+    if (bucketIt == blockIt->second.end())
+      return;
+    auto &ops = bucketIt->second;
+    auto it = llvm::find(ops, op);
+    if (it != ops.end())
+      ops.erase(it);
+    if (ops.empty())
+      blockIt->second.erase(bucketIt);
+  }
+
+  void recordZeroOperandOp(Operation *op) {
+    if (!isIndexedZeroOperandOp(op))
+      return;
+    Block *block = op->getBlock();
+    auto prevIt = zeroOpKeys.find(op);
+    if (!block) {
+      if (prevIt != zeroOpKeys.end()) {
+        eraseFromBucket(op, prevIt->second.first, prevIt->second.second);
+        zeroOpKeys.erase(prevIt);
+      }
+      return;
+    }
+    auto blockIt = zeroOpBuckets.find(block);
+    if (blockIt == zeroOpBuckets.end()) {
+      if (prevIt != zeroOpKeys.end()) {
+        eraseFromBucket(op, prevIt->second.first, prevIt->second.second);
+        zeroOpKeys.erase(prevIt);
+      }
+      return;
+    }
+    size_t hash = hashZeroOperandOp(op);
+    if (prevIt != zeroOpKeys.end()) {
+      if (prevIt->second.first == block && prevIt->second.second == hash)
+        return;
+      eraseFromBucket(op, prevIt->second.first, prevIt->second.second);
+    }
+    blockIt->second[hash].push_back(op);
+    zeroOpKeys[op] = {block, hash};
+  }
+
+  ArrayRef<Operation *> findZeroOperandCandidates(Operation *candidate) {
+    if (!isIndexedZeroOperandOp(candidate))
+      return {};
+    Block *block = candidate->getBlock();
+    if (!block)
+      return {};
+    auto [blockIt, inserted] = zeroOpBuckets.try_emplace(block);
+    if (inserted) {
+      for (Operation &op : *block) {
+        if (!isIndexedZeroOperandOp(&op))
+          continue;
+        size_t hash = hashZeroOperandOp(&op);
+        blockIt->second[hash].push_back(&op);
+        zeroOpKeys[&op] = {block, hash};
+      }
+    }
+    auto bucketIt = blockIt->second.find(hashZeroOperandOp(candidate));
+    if (bucketIt == blockIt->second.end())
+      return {};
+    return bucketIt->second;
+  }
+
+  void notifyOperationInserted(Operation *op,
+                               OpBuilder::InsertPoint previous) override {
+    BlockOpOrder::notifyOperationInserted(op, previous);
+    recordZeroOperandOp(op);
+  }
+
+  void notifyOperationErased(Operation *op) override {
+    BlockOpOrder::notifyOperationErased(op);
+    if (auto it = zeroOpKeys.find(op); it != zeroOpKeys.end()) {
+      eraseFromBucket(op, it->second.first, it->second.second);
+      zeroOpKeys.erase(it);
+    }
+  }
+
+  void notifyBlockErased(Block *block) override {
+    BlockOpOrder::notifyBlockErased(block);
+    auto blockIt = zeroOpBuckets.find(block);
+    if (blockIt == zeroOpBuckets.end())
+      return;
+    for (auto &[hash, ops] : blockIt->second)
+      for (Operation *op : ops)
+        zeroOpKeys.erase(op);
+    zeroOpBuckets.erase(blockIt);
+  }
+
+private:
+  DenseMap<Block *, DenseMap<size_t, TinyPtrVector<Operation *>>> zeroOpBuckets;
+  DenseMap<Operation *, std::pair<Block *, size_t>> zeroOpKeys;
+};
+
+/// Matches `iota(dim)` optionally shifted by signed constant-splat `subtract`
+/// or `add` ops (`v[i] = i - offset`), then adds `lo` and verifies the combined
+/// offset fits in `v`'s signed integer element type.
+static bool matchShiftedIotaWithShift(Value v, int64_t dim, int64_t lo,
+                                      stablehlo::IotaOp &iota,
+                                      int64_t &totalOffset) {
+  auto type = dyn_cast<RankedTensorType>(v.getType());
+  if (!type)
+    return false;
+  auto intType = dyn_cast<IntegerType>(type.getElementType());
+  if (!intType || intType.isUnsigned() || intType.getWidth() > 64)
+    return false;
+  int64_t accumulatedOffset = 0;
+  Value current = v;
+  for (int depth = 0; depth < 32; ++depth) {
+    if (auto op = current.getDefiningOp<stablehlo::IotaOp>()) {
+      if (static_cast<int64_t>(op.getIotaDimension()) != dim)
+        return false;
+      if ((lo > 0 &&
+           accumulatedOffset > std::numeric_limits<int64_t>::max() - lo) ||
+          (lo < 0 &&
+           accumulatedOffset < std::numeric_limits<int64_t>::min() - lo))
+        return false;
+      int64_t combined = accumulatedOffset + lo;
+      if (!llvm::isIntN(intType.getWidth(), combined))
+        return false;
+      iota = op;
+      totalOffset = combined;
+      return true;
+    }
+    Operation *def = current.getDefiningOp();
+    if (!def || !isa<stablehlo::SubtractOp, stablehlo::AddOp>(def))
+      return false;
+    SplatElementsAttr splat;
+    Value rhs = def->getOperand(1);
+    if (auto sdyCst = rhs.getDefiningOp<sdy::ConstantOp>())
+      splat = dyn_cast<SplatElementsAttr>(sdyCst.getValue());
+    else
+      matchPattern(rhs, m_Constant(&splat));
+    if (!splat)
+      return false;
+    auto rhsIntType = dyn_cast<IntegerType>(splat.getElementType());
+    if (!rhsIntType || rhsIntType.isUnsigned() || rhsIntType.getWidth() > 64)
+      return false;
+    int64_t constantValue = splat.getSplatValue<APInt>().getSExtValue();
+    if (isa<stablehlo::AddOp>(def) &&
+        constantValue == std::numeric_limits<int64_t>::min())
+      return false;
+    int64_t delta =
+        isa<stablehlo::SubtractOp>(def) ? constantValue : -constantValue;
+    if ((delta > 0 &&
+         accumulatedOffset > std::numeric_limits<int64_t>::max() - delta) ||
+        (delta < 0 &&
+         accumulatedOffset < std::numeric_limits<int64_t>::min() - delta))
+      return false;
+    accumulatedOffset += delta;
+    current = def->getOperand(0);
+  }
+  return false;
+}
+
+/// Maps `dim` across a reshape that only inserts or removes unit dimensions,
+/// returning the corresponding input dimension or `std::nullopt`.
+static std::optional<int64_t> mapReshapeUnitDim(RankedTensorType outType,
+                                                RankedTensorType inType,
+                                                int64_t dim) {
+  int64_t sourceDim = -1;
+  int64_t j = 0;
+  for (int64_t i = 0; i < outType.getRank(); ++i) {
+    if (outType.getDimSize(i) == 1)
+      continue;
+    while (j < inType.getRank() && inType.getDimSize(j) == 1)
+      ++j;
+    if (j >= inType.getRank() || inType.getDimSize(j) != outType.getDimSize(i))
+      return std::nullopt;
+    if (i == dim)
+      sourceDim = j;
+    ++j;
+  }
+  for (; j < inType.getRank(); ++j)
+    if (inType.getDimSize(j) != 1)
+      return std::nullopt;
+  if (sourceDim < 0)
+    return std::nullopt;
+  return sourceDim;
+}
+
+/// Returns the existing result of a same-dimension
+/// `_SPMDInternalOp_MultiRotate` call when shifting result `resultIndex` by
+/// `(lo, hi)` (`lo + hi == 0`) lands within `[right_amount, left_amount]`, or
+/// null otherwise.
+static Value lookupMultiRotateShift(stablehlo::CustomCallOp customCall,
+                                    StringRef config, int64_t resultIndex,
+                                    int64_t extent, int64_t lo, int64_t hi) {
+  if (lo + hi != 0)
+    return nullptr;
+  auto leftAmount = parseMultiSliceConfigInt(config, "left_amount");
+  auto rightAmount = parseMultiSliceConfigInt(config, "right_amount");
+  if (!leftAmount || !rightAmount || *leftAmount < 0 || *rightAmount < 0 ||
+      *leftAmount + *rightAmount + 1 !=
+          static_cast<int64_t>(customCall.getNumResults()))
+    return nullptr;
+  int64_t originalShift = *leftAmount - resultIndex;
+  int64_t newAmount = (((originalShift - lo) % extent) + extent) % extent;
+  int64_t signedShift =
+      (newAmount <= extent / 2) ? newAmount : (newAmount - extent);
+  if (signedShift < -*rightAmount || signedShift > *leftAmount)
+    return nullptr;
+  return customCall.getResult(*leftAmount - signedShift);
+}
+
 // Moves the slices feeding the update of a DUS down to the DUS itself.
 //
 // After `select_comp_iota_to_dus` and friends, an update written into the
@@ -5544,9 +5771,10 @@ static bool isSliceAtDUSWindow(stablehlo::DynamicUpdateSliceOp dus,
 struct DUSSinkSlicesComm
     : public OpRewritePattern<stablehlo::DynamicUpdateSliceOp> {
   int maxExtraPercent;
-  BlockOpOrder *blockOrder;
+  OptimizeCommBlockOrder *blockOrder;
   DUSSinkSlicesComm(MLIRContext *context, int maxExtraPercent,
-                    BlockOpOrder *blockOrder, PatternBenefit benefit = 1)
+                    OptimizeCommBlockOrder *blockOrder,
+                    PatternBenefit benefit = 1)
       : OpRewritePattern(context, benefit), maxExtraPercent(maxExtraPercent),
         blockOrder(blockOrder) {}
 
@@ -5559,13 +5787,21 @@ struct DUSSinkSlicesComm
   // on both sides and sliced again. Every op it creates is recorded so that
   // a failed attempt can be undone.
   struct Widener {
+    static constexpr int kMaxShiftRecomputeOps = 16;
+
     PatternRewriter &rewriter;
     // The DUS being rewritten.
     Operation *anchor;
-    BlockOpOrder *blockOrder;
+    OptimizeCommBlockOrder *blockOrder;
     SmallVector<Operation *> created;
     DenseSet<Operation *> createdSet;
     llvm::MapVector<std::tuple<Value, int64_t, int64_t, int64_t>, Value> cache;
+    // First non-negative widening of a non-trivial value along `dim` to a given
+    // target extent `(v, dim, targetSize) -> (lo, wide)`. Later requests for
+    // the same value at another shift of the same extent rotate `wide` instead
+    // of cloning the upstream DAG again.
+    DenseMap<std::tuple<Value, int64_t, int64_t>, std::pair<int64_t, Value>>
+        wideByExtent;
     // The other results of a widened multi-result call: reused by later
     // widenings, but their narrow versions keep their other users (the
     // narrow call stays for them, so a redirect would only add a shift).
@@ -5598,7 +5834,7 @@ struct DUSSinkSlicesComm
     }
 
     Widener(PatternRewriter &rewriter, Operation *anchor,
-            BlockOpOrder *blockOrder)
+            OptimizeCommBlockOrder *blockOrder)
         : rewriter(rewriter), anchor(anchor), blockOrder(blockOrder) {}
 
     bool isBeforeInBlock(Operation *a, Operation *b) const {
@@ -5612,33 +5848,33 @@ struct DUSSinkSlicesComm
       created.clear();
       createdSet.clear();
       cache.clear();
+      wideByExtent.clear();
       aliases.clear();
       failed.clear();
       duplicates.clear();
     }
 
     Value track(Value v) {
-      created.push_back(v.getDefiningOp());
-      createdSet.insert(v.getDefiningOp());
+      Operation *op = v.getDefiningOp();
+      created.push_back(op);
+      createdSet.insert(op);
+      if (blockOrder)
+        blockOrder->recordZeroOperandOp(op);
       return v;
     }
 
     // An op equivalent to `cand` that already exists ahead of it, if any.
-    // Looked for among the users of the first non-constant operand. One
-    // placed after `cand` cannot be reused (the ops being built sit between
-    // the two), but `cand` can take its place once the widening has
-    // succeeded: it is remembered for `dedupe`. (The anchors are visited
-    // from the last up, so an earlier anchor's copy is usually below.)
+    // Looked for in the zero-operand index for constants/iotas, or among the
+    // users of the first non-constant operand (falling back to operand 0 when
+    // all operands are constants). One placed after `cand` cannot be reused
+    // (the ops being built sit between the two), but `cand` can take its place
+    // once the widening has succeeded: it is remembered for `dedupe`. (The
+    // anchors are visited from the last up, so an earlier anchor's copy is
+    // usually below.)
     Operation *findExisting(Operation *cand) {
-      for (Value operand : cand->getOperands()) {
-        if (matchPattern(operand, m_Constant()) ||
-            operand.getDefiningOp<sdy::ConstantOp>())
-          continue;
-        int seen = 0;
+      if (blockOrder && OptimizeCommBlockOrder::isIndexedZeroOperandOp(cand)) {
         SmallVector<Operation *> below;
-        for (Operation *user : operand.getUsers()) {
-          if (++seen > 256)
-            break;
+        for (Operation *user : blockOrder->findZeroOperandCandidates(cand)) {
           if (user == cand || user == anchor ||
               user->getBlock() != cand->getBlock())
             continue;
@@ -5652,9 +5888,220 @@ struct DUSSinkSlicesComm
         }
         for (Operation *user : below)
           duplicates.emplace_back(user, cand);
+        return nullptr;
+      }
+      Value searchOperand;
+      for (Value operand : cand->getOperands()) {
+        if (matchPattern(operand, m_Constant()) ||
+            operand.getDefiningOp<sdy::ConstantOp>())
+          continue;
+        searchOperand = operand;
         break;
       }
+      if (!searchOperand && cand->getNumOperands() > 0)
+        searchOperand = cand->getOperand(0);
+      if (!searchOperand)
+        return nullptr;
+      int seen = 0;
+      SmallVector<Operation *> below;
+      for (Operation *user : searchOperand.getUsers()) {
+        if (++seen > 256)
+          break;
+        if (user == cand || user == anchor ||
+            user->getBlock() != cand->getBlock())
+          continue;
+        if (!OperationEquivalence::isEquivalentTo(
+                user, cand, OperationEquivalence::IgnoreLocations))
+          continue;
+        if (isBeforeInBlock(user, cand))
+          return user;
+        if (!createdSet.contains(user))
+          below.push_back(user);
+      }
+      for (Operation *user : below)
+        duplicates.emplace_back(user, cand);
       return nullptr;
+    }
+
+    static bool isCheapViewOrConstant(Operation *op, int64_t dim) {
+      if (!op)
+        return true;
+      if (isa<stablehlo::ConstantOp, sdy::ConstantOp, stablehlo::IotaOp,
+              stablehlo::SliceOp, enzymexla::RotateOp, enzymexla::MultiSliceOp,
+              stablehlo::BroadcastInDimOp, stablehlo::ReshapeOp>(op))
+        return true;
+      if (auto cc = dyn_cast<stablehlo::CustomCallOp>(op);
+          cc && cc.getNumOperands() == 1) {
+        SpmdInternalOpKind kind = classifySpmdInternalOp(cc);
+        if (kind == SpmdInternalOpKind::MultiSlice ||
+            kind == SpmdInternalOpKind::MultiRotate) {
+          if (auto cfg = cc->getAttrOfType<StringAttr>("backend_config")) {
+            auto ccDim = parseMultiSliceConfigInt(cfg.getValue(), "dimension");
+            if (ccDim && *ccDim == dim)
+              return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    // Read-only pre-check for shifted recomputation (`lo < 0 || hi < 0`):
+    // returns true only if `v` can be shifted within `budget` ops without
+    // crossing DUS/Pad/Concat or introducing fallback rotates/pads. Otherwise
+    // rotating `v` directly is cheaper than duplicating its upstream DAG.
+    bool canCheaplyShift(
+        Value v, int64_t dim, int64_t lo, int64_t hi, int &budget,
+        DenseSet<std::tuple<Value, int64_t, int64_t, int64_t>> &visited) const {
+      if (lo == 0 && hi == 0)
+        return true;
+      auto key = std::make_tuple(v, dim, lo, hi);
+      if (cache.contains(key) || aliases.contains(key))
+        return true;
+      if (failed.contains(key))
+        return false;
+      if (!visited.insert(key).second)
+        return true;
+      auto ty = dyn_cast<RankedTensorType>(v.getType());
+      if (!ty || !ty.hasStaticShape())
+        return false;
+      int64_t m = ty.getDimSize(dim);
+      int64_t targetSize = m + lo + hi;
+      if (targetSize <= 0)
+        return false;
+      if (wideByExtent.contains(std::make_tuple(v, dim, targetSize)))
+        return true;
+      Operation *op = v.getDefiningOp();
+      if (!op)
+        return false;
+      if (isa<stablehlo::ConstantOp, sdy::ConstantOp>(op)) {
+        auto attr = cast<ElementsAttr>(op->getAttr("value"));
+        if (isa<SplatElementsAttr>(attr))
+          return true;
+        return -lo < m && -hi < m;
+      }
+      stablehlo::IotaOp shiftedIota;
+      int64_t totalOffset = 0;
+      if (matchShiftedIotaWithShift(v, dim, lo, shiftedIota, totalOffset))
+        return true;
+      if (isa<stablehlo::IotaOp>(op))
+        return true;
+      if (auto rot = dyn_cast<enzymexla::RotateOp>(op)) {
+        if (rot.getDimension() != dim || lo + hi != 0)
+          return false;
+        return ((rot.getAmount() - lo) % m + m) % m == 0;
+      }
+      if (auto slice = dyn_cast<stablehlo::SliceOp>(op)) {
+        if (slice.getStrides()[dim] != 1)
+          return false;
+        auto xTy = cast<RankedTensorType>(slice.getOperand().getType());
+        int64_t na = slice.getStartIndices()[dim] - lo;
+        int64_t nb = slice.getLimitIndices()[dim] + hi;
+        int64_t operandExtent = xTy.getDimSize(dim);
+        if (na >= 0 && nb <= operandExtent)
+          return --budget >= 0;
+        return canCheaplyShift(slice.getOperand(), dim, -na, nb - operandExtent,
+                               budget, visited);
+      }
+      if (auto ms = dyn_cast<enzymexla::MultiSliceOp>(op)) {
+        if (ms.getStrides()[dim] != 1)
+          return false;
+        int64_t shift = cast<OpResult>(v).getResultNumber();
+        int64_t a = ms.getStartIndices()[dim];
+        int64_t b = ms.getLimitIndices()[dim];
+        if (ms.getDimension() == dim) {
+          a += shift;
+          b += shift;
+        }
+        auto xTy = cast<RankedTensorType>(ms.getOperand().getType());
+        int64_t na = a - lo;
+        int64_t nb = b + hi;
+        int64_t operandExtent = xTy.getDimSize(dim);
+        if (na >= 0 && nb <= operandExtent)
+          return --budget >= 0;
+        return canCheaplyShift(ms.getOperand(), dim, -na, nb - operandExtent,
+                               budget, visited);
+      }
+      if (auto cc = dyn_cast<stablehlo::CustomCallOp>(op);
+          cc && cc.getNumOperands() == 1) {
+        SpmdInternalOpKind kind = classifySpmdInternalOp(cc);
+        auto cfg = cc->getAttrOfType<StringAttr>("backend_config");
+        if (!cfg)
+          return false;
+        auto ccDim = parseMultiSliceConfigInt(cfg.getValue(), "dimension");
+        if (!ccDim || *ccDim != dim)
+          return false;
+        int64_t idx = cast<OpResult>(v).getResultNumber();
+        if (kind == SpmdInternalOpKind::MultiRotate)
+          return static_cast<bool>(
+              lookupMultiRotateShift(cc, cfg.getValue(), idx, m, lo, hi));
+        if (kind == SpmdInternalOpKind::MultiSlice) {
+          auto starts =
+              parseMultiSliceConfigList(cfg.getValue(), "start_indices");
+          auto limits =
+              parseMultiSliceConfigList(cfg.getValue(), "limit_indices");
+          auto strides = parseMultiSliceConfigList(cfg.getValue(), "strides");
+          if (!starts || !limits || !strides || *ccDim < 0 ||
+              *ccDim >= ty.getRank() ||
+              static_cast<int64_t>(starts->size()) != ty.getRank() ||
+              static_cast<int64_t>(limits->size()) != ty.getRank() ||
+              static_cast<int64_t>(strides->size()) != ty.getRank() ||
+              (*strides)[dim] != 1)
+            return false;
+          int64_t a = (*starts)[dim] + idx;
+          int64_t b = (*limits)[dim] + idx;
+          auto xTy = cast<RankedTensorType>(cc.getOperand(0).getType());
+          int64_t na = a - lo;
+          int64_t nb = b + hi;
+          int64_t operandExtent = xTy.getDimSize(dim);
+          if (na >= 0 && nb <= operandExtent)
+            return --budget >= 0;
+          return canCheaplyShift(cc.getOperand(0), dim, -na, nb - operandExtent,
+                                 budget, visited);
+        }
+        return false;
+      }
+      if (auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(op)) {
+        if (--budget < 0)
+          return false;
+        Value x = bcast.getOperand();
+        auto xTy = cast<RankedTensorType>(x.getType());
+        int64_t srcDim = -1;
+        for (auto [i, d] : llvm::enumerate(bcast.getBroadcastDimensions()))
+          if (d == dim)
+            srcDim = i;
+        if (srcDim < 0 || xTy.getDimSize(srcDim) == 1)
+          return true;
+        return canCheaplyShift(x, srcDim, lo, hi, budget, visited);
+      }
+      if (auto reshape = dyn_cast<stablehlo::ReshapeOp>(op)) {
+        if (--budget < 0)
+          return false;
+        auto inTy = cast<RankedTensorType>(reshape.getOperand().getType());
+        std::optional<int64_t> srcDim = mapReshapeUnitDim(ty, inTy, dim);
+        if (!srcDim)
+          return false;
+        return canCheaplyShift(reshape.getOperand(), *srcDim, lo, hi, budget,
+                               visited);
+      }
+      if (op->getNumResults() == 1 && op->getNumRegions() == 0 &&
+          (op->hasTrait<OpTrait::Elementwise>() ||
+           isa<stablehlo::SelectOp, stablehlo::ClampOp>(op))) {
+        if (--budget < 0)
+          return false;
+        for (Value operand : op->getOperands()) {
+          auto operandType = dyn_cast<RankedTensorType>(operand.getType());
+          if (!operandType)
+            return false;
+          if (operandType.getRank() == 0)
+            continue;
+          if (operandType.getShape() != ty.getShape())
+            return false;
+          if (!canCheaplyShift(operand, dim, lo, hi, budget, visited))
+            return false;
+        }
+        return true;
+      }
+      return false;
     }
 
     // Equivalent ops below a created op, replaced by it once the widening
@@ -5750,7 +6197,14 @@ struct DUSSinkSlicesComm
       };
       Value xw = x;
       if (na < 0 || nb > m) {
-        xw = widen(x, dim, -na, nb - m);
+        int64_t reqLo = -na, reqHi = nb - m;
+        bool tryWiden = true;
+        if (reqLo < 0 || reqHi < 0) {
+          int budget = kMaxShiftRecomputeOps;
+          DenseSet<std::tuple<Value, int64_t, int64_t, int64_t>> visited;
+          tryWiden = canCheaplyShift(x, dim, reqLo, reqHi, budget, visited);
+        }
+        xw = tryWiden ? widen(x, dim, reqLo, reqHi) : Value();
         if (xw) {
           nb -= na;
           na = 0;
@@ -5793,28 +6247,11 @@ struct DUSSinkSlicesComm
             na = 0;
             nb = m;
           } else {
-            // Otherwise pad: the padded entries are never read either. Again
-            // only if that does not move data where the original did not.
-            {
-              int64_t padLo = std::max<int64_t>(0, -na),
-                      padHi = std::max<int64_t>(0, nb - m);
-              int64_t padded = m + padLo + padHi;
-              // The padded tensor's own layout against the source's, then the
-              // window read out of it.
-              bool moves =
-                  shiftedReadMovesData(padded, na + padLo, nb - na, devices);
-              int64_t cp = (padded + devices - 1) / devices,
-                      cm = (m + devices - 1) / devices;
-              for (int64_t k = 0; k < devices && !moves; k++) {
-                int64_t r0 = std::max<int64_t>(0, k * cp - padLo);
-                int64_t r1 = std::min(m, (k + 1) * cp - padLo);
-                if (r0 < r1 && (r0 < k * cm || r1 > std::min(m, (k + 1) * cm)))
-                  moves = true;
-              }
-              if (moves && !originMoves) {
-                return nullptr;
-              }
-            }
+            // Padding an unwidenable sharded tensor along a sharded dimension
+            // turns one anchor collective into per-input sharded pads (and
+            // inflates downstream tensor shapes); only pad when unsharded.
+            if (devices > 1)
+              return nullptr;
             Value zero = finish(stablehlo::ConstantOp::create(
                 rewriter, op->getLoc(),
                 cast<ElementsAttr>(makeAttr(
@@ -5859,11 +6296,68 @@ struct DUSSinkSlicesComm
         return it->second;
       if (failed.contains(key))
         return nullptr;
+      auto ty = dyn_cast<RankedTensorType>(v.getType());
+      Operation *op = v.getDefiningOp();
+      if (ty && ty.hasStaticShape() && op && !isCheapViewOrConstant(op, dim)) {
+        int64_t m = ty.getDimSize(dim);
+        int64_t targetSize = m + lo + hi;
+        if (targetSize > 0) {
+          auto extentKey = std::make_tuple(v, dim, targetSize);
+          if (auto extentIt = wideByExtent.find(extentKey);
+              extentIt != wideByExtent.end()) {
+            auto [baseLo, baseWide] = extentIt->second;
+            int64_t delta = baseLo - lo;
+            int64_t amount = ((delta % targetSize) + targetSize) % targetSize;
+            Value rotateOperand = baseWide;
+            Value shardingSource = baseWide;
+            if (auto prevRot =
+                    rotateOperand.getDefiningOp<enzymexla::RotateOp>();
+                prevRot && prevRot.getDimension() == dim) {
+              rotateOperand = prevRot.getOperand();
+              amount =
+                  (((amount + prevRot.getAmount()) % targetSize) + targetSize) %
+                  targetSize;
+            }
+            Value res;
+            if (amount == 0) {
+              res = rotateOperand;
+            } else {
+              int64_t devices = 1;
+              if (auto vs = getEffectiveSharding(v))
+                devices = getNumDevicesAlongDimension(vs, dim, anchor);
+              if (devices > 1 && !windowReadMovesData(m, -lo, devices)) {
+                failed.insert(key);
+                return nullptr;
+              }
+              OpBuilder::InsertionGuard guard(rewriter);
+              Operation *sourceOp = rotateOperand.getDefiningOp();
+              if (sourceOp && sourceOp->getBlock() == op->getBlock())
+                rewriter.setInsertionPointAfter(sourceOp);
+              else
+                rewriter.setInsertionPointAfter(op);
+              res = enzymexla::RotateOp::create(
+                  rewriter, op->getLoc(), rotateOperand,
+                  static_cast<int32_t>(amount), static_cast<int32_t>(dim));
+              copySharding(shardingSource, res);
+              res = finish(res);
+            }
+            cache.try_emplace(key, res);
+            return res;
+          }
+        }
+      }
       Value res = widenImpl(v, dim, lo, hi);
-      if (res)
+      if (res) {
         cache.try_emplace(key, res);
-      else
+        if (lo >= 0 && hi >= 0 && ty && ty.hasStaticShape() && op &&
+            !isCheapViewOrConstant(op, dim)) {
+          int64_t targetSize = ty.getDimSize(dim) + lo + hi;
+          wideByExtent.try_emplace(std::make_tuple(v, dim, targetSize), lo,
+                                   res);
+        }
+      } else {
         failed.insert(key);
+      }
       return res;
     }
 
@@ -5990,25 +6484,10 @@ struct DUSSinkSlicesComm
             break;
           }
           case SpmdInternalOpKind::MultiRotate: {
-            // Reuse an existing result of a same-dimension MultiRotate when the
-            // shift lands within its already-computed [right_amount,
-            // left_amount] range (zero new ops or communication).
-            if (lo + hi != 0)
+            res = lookupMultiRotateShift(cc, cfg.getValue(), idx,
+                                         ty.getDimSize(dim), lo, hi);
+            if (!res)
               return nullptr;
-            auto leftAmt =
-                parseMultiSliceConfigInt(cfg.getValue(), "left_amount");
-            auto rightAmt =
-                parseMultiSliceConfigInt(cfg.getValue(), "right_amount");
-            if (!leftAmt || !rightAmt || *leftAmt < 0 || *rightAmt < 0 ||
-                *leftAmt + *rightAmt + 1 != (int64_t)cc.getNumResults())
-              return nullptr;
-            int64_t m = ty.getDimSize(dim);
-            int64_t origShift = *leftAmt - idx;
-            int64_t newAmt = (((origShift - lo) % m) + m) % m;
-            int64_t signedShift = (newAmt <= m / 2) ? newAmt : (newAmt - m);
-            if (signedShift < -*rightAmt || signedShift > *leftAmt)
-              return nullptr;
-            res = cc.getResult(*leftAmt - signedShift);
             break;
           }
           case SpmdInternalOpKind::Wrap:
@@ -6067,7 +6546,7 @@ struct DUSSinkSlicesComm
           res = ncc->getResult(idx);
         }
       } else if (auto pad = dyn_cast<stablehlo::PadOp>(op)) {
-        if (pad.getInteriorPadding()[dim] != 0)
+        if (lo < 0 || hi < 0 || pad.getInteriorPadding()[dim] != 0)
           return nullptr;
         SmallVector<int64_t> low(pad.getEdgePaddingLow()),
             high(pad.getEdgePaddingHigh());
@@ -6106,32 +6585,11 @@ struct DUSSinkSlicesComm
           res = finish(res);
         }
       } else if (auto reshape = dyn_cast<stablehlo::ReshapeOp>(op)) {
-        // A reshape that only inserts or removes unit dimensions: the
-        // widened dimension maps to the operand's dimension of the same
-        // size, in order among the non-unit dimensions.
         auto inTy = cast<RankedTensorType>(reshape.getOperand().getType());
-        int64_t srcDim = -1;
-        {
-          int64_t j = 0;
-          bool ok = true;
-          for (int64_t i = 0; i < ty.getRank() && ok; i++) {
-            if (ty.getDimSize(i) == 1)
-              continue;
-            while (j < inTy.getRank() && inTy.getDimSize(j) == 1)
-              j++;
-            if (j >= inTy.getRank() || inTy.getDimSize(j) != ty.getDimSize(i))
-              ok = false;
-            else if (i == dim)
-              srcDim = j;
-            j++;
-          }
-          for (; j < inTy.getRank() && ok; j++)
-            if (inTy.getDimSize(j) != 1)
-              ok = false;
-          if (!ok || srcDim < 0)
-            return nullptr;
-        }
-        Value x = widen(reshape.getOperand(), srcDim, lo, hi);
+        std::optional<int64_t> srcDim = mapReshapeUnitDim(ty, inTy, dim);
+        if (!srcDim)
+          return nullptr;
+        Value x = widen(reshape.getOperand(), *srcDim, lo, hi);
         if (!x)
           return nullptr;
         res = stablehlo::ReshapeOp::create(rewriter, loc, newTy, x);
@@ -6207,8 +6665,10 @@ struct DUSSinkSlicesComm
         copySharding(v, res);
         res = finish(res);
       } else if (auto dus = dyn_cast<stablehlo::DynamicUpdateSliceOp>(op)) {
-        // The widened DUS writes the same update at a shifted window; it is
-        // then a candidate for this pattern itself.
+        // Only widen a narrow DUS monotonically; shifting an already-full DUS
+        // would spawn shifted DUS clones that cascade across stencil levels.
+        if (lo < 0 || hi < 0)
+          return nullptr;
         int64_t off;
         if (!getConstantDUSIndex(dus.getStartIndices()[dim], off))
           return nullptr;
@@ -6224,7 +6684,7 @@ struct DUSSinkSlicesComm
           return nullptr;
         SmallVector<Value> starts(dus.getStartIndices());
         auto idxTy = cast<RankedTensorType>(starts[dim].getType());
-        starts[dim] = track(stablehlo::ConstantOp::create(
+        starts[dim] = finish(stablehlo::ConstantOp::create(
             rewriter, loc, cast<ElementsAttr>(makeAttr(idxTy, off + lo))));
         res = stablehlo::DynamicUpdateSliceOp::create(rewriter, loc, base,
                                                       dus.getUpdate(), starts);
@@ -6233,6 +6693,21 @@ struct DUSSinkSlicesComm
       } else if (op->getNumResults() == 1 && op->getNumRegions() == 0 &&
                  (op->hasTrait<OpTrait::Elementwise>() ||
                   isa<stablehlo::SelectOp, stablehlo::ClampOp>(op))) {
+        stablehlo::IotaOp shiftedIota;
+        int64_t totalOffset = 0;
+        if (matchShiftedIotaWithShift(v, dim, lo, shiftedIota, totalOffset)) {
+          res = stablehlo::IotaOp::create(rewriter, loc, newTy,
+                                          shiftedIota.getIotaDimension());
+          copySharding(v, res);
+          res = finish(res);
+          if (totalOffset != 0) {
+            res = stablehlo::SubtractOp::create(
+                rewriter, loc, res, splat(loc, newTy, totalOffset, v));
+            copySharding(v, res);
+            res = finish(res);
+          }
+          return res;
+        }
         SmallVector<Value> operands;
         for (Value operand : op->getOperands()) {
           auto oTy = dyn_cast<RankedTensorType>(operand.getType());
@@ -6261,44 +6736,76 @@ struct DUSSinkSlicesComm
     }
 
     // Redirects the users of a narrow intermediate outside the widened chain
-    // to a slice of its wide version, so that the narrow chain dies and
-    // nothing is computed twice. Called once widening has succeeded.
+    // to a slice of its final wide version (chaining across multi-dimensional
+    // widenings so intermediate 1D-widened ops die), so that the narrow chain
+    // dies and nothing is computed twice. Called once widening has succeeded.
     void sinkOtherUses() {
       DenseSet<Operation *> narrowOps;
-      for (auto &[key, wide] : cache)
-        if (Operation *op = std::get<0>(key).getDefiningOp())
+      DenseMap<Value, std::tuple<int64_t, int64_t, Value>> nextWide;
+      for (auto &[key, wide] : cache) {
+        auto [v, dim, lo, hi] = key;
+        if (Operation *op = v.getDefiningOp())
           narrowOps.insert(op);
+        if (wide && wide != v && lo >= 0 && hi >= 0)
+          nextWide.try_emplace(v, dim, lo, wide);
+      }
       auto inChain = [&](Operation *user) {
         return user == anchor || createdSet.contains(user) ||
                narrowOps.contains(user);
       };
+      DenseSet<Value> redirected;
       for (auto &[key, wide] : cache) {
         auto [v, dim, lo, hi] = key;
         Operation *op = v.getDefiningOp();
-        // A shifted version does not contain the narrow one.
+        // A shifted version does not contain the narrow one; intermediates
+        // created during earlier dimensions of this Widener have no external
+        // uses and should stay dead so cleanup erases them.
         if (!wide || wide == v || lo < 0 || hi < 0 || !op ||
+            createdSet.contains(op) ||
             isa<stablehlo::ConstantOp, sdy::ConstantOp>(op))
+          continue;
+        if (!redirected.insert(v).second)
           continue;
         if (llvm::none_of(v.getUsers(), std::not_fn(inChain)))
           continue;
         auto ty = cast<RankedTensorType>(v.getType());
         SmallVector<int64_t> starts(ty.getRank(), 0), limits(ty.getShape()),
             strides(ty.getRank(), 1);
-        starts[dim] = lo;
-        limits[dim] += lo;
+        Value cur = v;
+        SmallPtrSet<Value, 4> visited;
+        while (visited.insert(cur).second) {
+          auto it = nextWide.find(cur);
+          if (it == nextWide.end())
+            break;
+          auto [stepDim, stepLo, stepWide] = it->second;
+          starts[stepDim] += stepLo;
+          limits[stepDim] += stepLo;
+          cur = stepWide;
+        }
         OpBuilder::InsertionGuard guard(rewriter);
-        if (Operation *wideOp = wide.getDefiningOp())
+        if (Operation *wideOp = cur.getDefiningOp())
           rewriter.setInsertionPointAfter(wideOp);
         else
           rewriter.setInsertionPointToStart(
-              cast<BlockArgument>(wide).getOwner());
-        Value narrow = stablehlo::SliceOp::create(rewriter, op->getLoc(), wide,
+              cast<BlockArgument>(cur).getOwner());
+        Value narrow = stablehlo::SliceOp::create(rewriter, op->getLoc(), cur,
                                                   starts, limits, strides);
         copySharding(v, narrow);
         track(narrow);
         rewriter.replaceUsesWithIf(v, narrow, [&](OpOperand &use) {
           return !inChain(use.getOwner());
         });
+      }
+    }
+
+    // Erases dead intermediates created by earlier dimensions of a multi-dim
+    // widening before `dedupe` runs so they do not linger or re-queue anchors.
+    void eraseDeadCreated() {
+      for (Operation *op : llvm::reverse(created)) {
+        if (op->use_empty()) {
+          createdSet.erase(op);
+          rewriter.eraseOp(op);
+        }
       }
     }
   };
@@ -6338,7 +6845,7 @@ struct DUSSinkSlicesComm
   static Value sinkUpdate(Operation *anchor, Value update, RankedTensorType ty,
                           ArrayRef<int64_t> starts, ArrayRef<int64_t> dims,
                           PatternRewriter &rewriter,
-                          BlockOpOrder *blockOrder = nullptr) {
+                          OptimizeCommBlockOrder *blockOrder = nullptr) {
     auto updTy = cast<RankedTensorType>(update.getType());
     Widener widener(rewriter, anchor, blockOrder);
     Value wide = update;
@@ -6353,8 +6860,6 @@ struct DUSSinkSlicesComm
         return nullptr;
       }
     }
-    widener.sinkOtherUses();
-    widener.dedupe();
 
     SmallVector<int64_t> sliceStarts(ty.getRank(), 0), limits(updTy.getShape()),
         strides(ty.getRank(), 1);
@@ -6365,6 +6870,10 @@ struct DUSSinkSlicesComm
     Value res = stablehlo::SliceOp::create(rewriter, anchor->getLoc(), wide,
                                            sliceStarts, limits, strides);
     Widener::copySharding(update, res);
+
+    widener.sinkOtherUses();
+    widener.eraseDeadCreated();
+    widener.dedupe();
     return res;
   }
 
@@ -6404,9 +6913,9 @@ struct DUSSinkSlicesComm
 struct PadSinkSlicesComm : public OpRewritePattern<stablehlo::PadOp> {
   using Widener = DUSSinkSlicesComm::Widener;
   int maxExtraPercent;
-  BlockOpOrder *blockOrder;
+  OptimizeCommBlockOrder *blockOrder;
   PadSinkSlicesComm(MLIRContext *context, int maxExtraPercent,
-                    BlockOpOrder *blockOrder = nullptr,
+                    OptimizeCommBlockOrder *blockOrder = nullptr,
                     PatternBenefit benefit = 1)
       : OpRewritePattern<stablehlo::PadOp>(context, benefit),
         maxExtraPercent(maxExtraPercent), blockOrder(blockOrder) {}
@@ -6466,16 +6975,37 @@ struct PadSinkSlicesComm : public OpRewritePattern<stablehlo::PadOp> {
     Value mask;
     auto i32Ty =
         RankedTensorType::get(wideTy.getShape(), rewriter.getI32Type());
+    auto reuseOrRecord = [&](Value v) -> Value {
+      Operation *op = v.getDefiningOp();
+      if (!blockOrder || !op)
+        return v;
+      for (Operation *cand : blockOrder->findZeroOperandCandidates(op)) {
+        if (cand == op || cand->getBlock() != op->getBlock())
+          continue;
+        if (!OperationEquivalence::isEquivalentTo(
+                cand, op, OperationEquivalence::IgnoreLocations))
+          continue;
+        if (blockOrder->isBeforeInBlock(cand, op)) {
+          rewriter.eraseOp(op);
+          return cand->getResult(0);
+        }
+      }
+      blockOrder->recordZeroOperandOp(op);
+      return v;
+    };
     for (int64_t d : dims) {
       Value iota = stablehlo::IotaOp::create(rewriter, loc, i32Ty, d);
       sdy::setSharding(iota, sharding);
+      iota = reuseOrRecord(iota);
       Value lo = stablehlo::ConstantOp::create(
           rewriter, loc, cast<ElementsAttr>(makeAttr(i32Ty, starts[d])));
       sdy::setSharding(lo, sharding);
+      lo = reuseOrRecord(lo);
       Value hi = stablehlo::ConstantOp::create(
           rewriter, loc,
           cast<ElementsAttr>(makeAttr(i32Ty, starts[d] + updTy.getDimSize(d))));
       sdy::setSharding(hi, sharding);
+      hi = reuseOrRecord(hi);
       Value ge = stablehlo::CompareOp::create(
           rewriter, loc, iota, lo, stablehlo::ComparisonDirection::GE);
       sdy::setSharding(ge, sharding);
@@ -6496,6 +7026,7 @@ struct PadSinkSlicesComm : public OpRewritePattern<stablehlo::PadOp> {
         cast<ElementsAttr>(
             SplatElementsAttr::get(wideTy, splat.getSplatValue<Attribute>())));
     sdy::setSharding(fill, sharding);
+    fill = reuseOrRecord(fill);
     Value res = stablehlo::SelectOp::create(rewriter, loc, mask, wide, fill);
     sdy::setSharding(res, sharding);
     if (wideTy.getShape() != ty.getShape()) {
@@ -6645,7 +7176,7 @@ struct OptimizeCommunicationPass
 
   void runOnOperation() override {
     auto context = getOperation()->getContext();
-    BlockOpOrder blockOrder;
+    OptimizeCommBlockOrder blockOrder;
     RewritePatternSet patterns(context);
 
     int channel_id = 1;
