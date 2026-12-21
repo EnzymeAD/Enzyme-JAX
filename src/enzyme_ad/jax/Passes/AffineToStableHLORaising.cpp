@@ -37,6 +37,7 @@
 #include "Interfaces/AutoDiffTypeInterface.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 
+#include "src/enzyme_ad/jax/Dialect/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/APInt.h"
@@ -4737,7 +4738,7 @@ matchThomasSweep(affine::AffineForOp forward) {
 // Raising the forward loop also raises the back substitution after it, which
 // it marks raised by mapping the back substitution op.
 static LogicalResult tryRaisingThomasSweepToStableHLO(
-    const ThomasSweep &sweep, IRMapping &parentMapping, OpBuilder &builder,
+    ThomasSweep &sweep, IRMapping &parentMapping, OpBuilder &builder,
     llvm::DenseMap<Value, affine::AffineValueMap> &maps, ParallelContext pc) {
   IRMapping mapping = parentMapping;
   affine::AffineForOp forward = sweep.forward;
