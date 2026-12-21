@@ -425,7 +425,7 @@ bool mayAliasForAtomicRemoval(Value lhs, Value rhs) {
 // Determines whether it is safe to "remove", i.e. convert an atomic rmw to
 // non-atomic read-modify-store.
 //
-// This is safe when there is no other racy atomic rmw w.r.t. this rmw. Regular
+// This is safe when no concurrent atomic can access the same element. Regular
 // load/store races are ignored because those races already exist in the input.
 bool isSafeToRemoveAtomicImpl(enzyme::AffineAtomicRMWOp rmw, IslScop &scop,
                               ArrayRef<enzyme::AffineAtomicRMWOp> rmws,
@@ -457,6 +457,17 @@ bool isSafeToRemoveAtomicImpl(enzyme::AffineAtomicRMWOp rmw, IslScop &scop,
     LDBG() << "Found atomic operation to an aliasing memref: " << *memrefAtomic;
     return false;
   }
+
+  // Two executions of this RMW can race even if it is the only atomic.
+  // Pair distinct iterations that write the same element. An overlap is safe
+  // if it is carried only by sequential loops.
+  isl::set domain = rmwStmt->getDomain();
+  isl::map writes = theArrayWrite->getAccessRelation().intersect_domain(domain);
+  isl::map conflicts =
+      writes.apply_range(writes.reverse()).subtract(domain.identity());
+  if (conflicts.is_null() ||
+      isAccessRacy(scop.getScheduleTree().get_root().child(0), conflicts))
+    return false;
 
   for (auto otherRmw : rmws) {
     if (otherRmw == rmw)
