@@ -1,7 +1,7 @@
 // RUN: enzymexlamlir-opt %s --raise-affine-to-stablehlo --canonicalize --arith-raise --lower-enzymexla-math | FileCheck %s
 
 // enzymexla.math.rcp_approx_ftz is tensorized by the affine raising like any
-// elementwise op, then lowered with its flushing spelled out.
+// elementwise op, then lowered to a plain division.
 
 module {
   func.func @rcp(%out: memref<8xf32>, %a: memref<8xf32>) {

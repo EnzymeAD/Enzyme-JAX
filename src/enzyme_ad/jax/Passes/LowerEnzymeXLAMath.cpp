@@ -46,9 +46,10 @@ createConstantOpFromScalar(PatternRewriter &rewriter, Location loc, Type type,
 namespace {
 #include "src/enzyme_ad/jax/Passes/LowerEnzymeXLAMathPatterns.cpp.inc"
 
-// Lower a tensor-typed enzymexla.math.rcp_approx_ftz to a correctly rounded
-// division between explicit flushes of the input and the result: stablehlo
-// has neither an approximate reciprocal nor a flush-to-zero mode.
+// Lower a tensor-typed enzymexla.math.rcp_approx_ftz to a plain division,
+// which refines the approximation. The flushing of subnormals is dropped:
+// outside a kernel, XLA's floating-point mode governs subnormals, as for the
+// rest of the program.
 struct LowerRcpApproxFtzOpToStableHLO
     : public OpRewritePattern<enzymexla::RcpApproxFtzOp> {
   using OpRewritePattern<enzymexla::RcpApproxFtzOp>::OpRewritePattern;
@@ -56,43 +57,12 @@ struct LowerRcpApproxFtzOpToStableHLO
   LogicalResult matchAndRewrite(enzymexla::RcpApproxFtzOp op,
                                 PatternRewriter &rewriter) const override {
     // Scalar operands are polygeist-to-llvm's to lower.
-    auto type = dyn_cast<RankedTensorType>(op.getType());
-    if (!type)
+    if (!isa<RankedTensorType>(op.getType()))
       return failure();
 
-    Location loc = op.getLoc();
-    auto elemType = cast<FloatType>(type.getElementType());
-    Value zero = createConstantOpFromScalar(rewriter, loc, type, 0.0);
-    Value negZero = createConstantOpFromScalar(rewriter, loc, type, -0.0);
-    Value one = createConstantOpFromScalar(rewriter, loc, type, 1.0);
-    // Exact in a double for every float type that has subnormals.
-    Value smallestNormal = createConstantOpFromScalar(
-        rewriter, loc, type,
-        APFloat::getSmallestNormalized(elemType.getFloatSemantics())
-            .convertToDouble());
-
-    // A nonzero value below the smallest normal becomes the zero of its sign.
-    // The sign comes from a comparison, not a multiplication by zero, which a
-    // later simplification could fold to an unsigned zero.
-    auto flush = [&](Value v) -> Value {
-      Value isSmall = stablehlo::CompareOp::create(
-          rewriter, loc, stablehlo::AbsOp::create(rewriter, loc, v),
-          smallestNormal, stablehlo::ComparisonDirection::LT);
-      Value isNonzero = stablehlo::CompareOp::create(
-          rewriter, loc, v, zero, stablehlo::ComparisonDirection::NE);
-      Value isSubnormal =
-          stablehlo::AndOp::create(rewriter, loc, isSmall, isNonzero);
-      Value isNegative = stablehlo::CompareOp::create(
-          rewriter, loc, v, zero, stablehlo::ComparisonDirection::LT);
-      Value signedZero =
-          stablehlo::SelectOp::create(rewriter, loc, isNegative, negZero, zero);
-      return stablehlo::SelectOp::create(rewriter, loc, isSubnormal, signedZero,
-                                         v);
-    };
-
-    Value rcp =
-        stablehlo::DivOp::create(rewriter, loc, one, flush(op.getInput()));
-    rewriter.replaceOp(op, flush(rcp));
+    Value one =
+        createConstantOpFromScalar(rewriter, op.getLoc(), op.getType(), 1.0);
+    rewriter.replaceOpWithNewOp<stablehlo::DivOp>(op, one, op.getInput());
     return success();
   }
 };

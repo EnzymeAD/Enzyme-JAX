@@ -1517,8 +1517,9 @@ def RcpApproxFtzOp: EnzymeXLA_Op<"math.rcp_approx_ftz", [Pure, SameOperandsAndRe
     a subnormal result is flushed to a zero of the same sign. `arith.divf`
     cannot express the flushing: no fastmath flag covers it. Raised from either
     intrinsic; lowered back to the one matching its type in a CUDA GPU module,
-    and otherwise to a correctly rounded division with explicit flushing of
-    the input and the result.
+    and otherwise to LLVM as a division with explicit flushing of the input
+    and the result. In tensor form it lowers to a plain stablehlo division,
+    leaving subnormals to XLA's floating-point mode.
   }];
 
   let arguments = (ins
