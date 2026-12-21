@@ -4294,8 +4294,9 @@ struct ThomasSweep {
   // and, in order, those that depend on the pivot only.
   llvm::SmallPtrSet<Operation *, 16> recurrenceOps;
   SmallVector<Operation *> pivotOps;
-  // Whether every product is masked, which confines a non-finite value to a
-  // row whose off-diagonals are zero, such as an inactive cell.
+  // Whether every product is masked on its off-diagonal factor (the lower
+  // coefficient forward, the ratio backward), which confines a non-finite
+  // value to a row whose off-diagonals are zero, such as an inactive cell.
   bool masked = false;
 };
 
@@ -4303,31 +4304,36 @@ static bool isZeroFloat(Value v) { return matchPattern(v, m_AnyZeroFloat()); }
 
 // The factors of `v` if it is `x * y`, possibly masked as Julia lowers
 // `x * y * (x != 0)`: `select(x != 0, x * y, copysign(0, x * y))` or
-// `x * y * uitofp(x != 0)`. Sets `masked` to whether it is masked.
-static std::optional<std::pair<Value, Value>> matchProduct(Value v,
-                                                           bool &masked) {
-  masked = true;
-  // Whether `cond` is `x != 0` (or, `negated`, `x == 0`) for a factor x.
-  auto testsFactor = [](Value cond, arith::MulFOp product, bool negated) {
+// `x * y * uitofp(x != 0)`. Sets `maskedFactor` to x if it is masked, to null
+// otherwise.
+static std::optional<std::pair<Value, Value>>
+matchProduct(Value v, Value &maskedFactor) {
+  maskedFactor = nullptr;
+  // The factor x if `cond` is `x != 0` (or, `negated`, `x == 0`).
+  auto testedFactor = [](Value cond, arith::MulFOp product,
+                         bool negated) -> Value {
     auto cmp = cond.getDefiningOp<arith::CmpFOp>();
     if (!cmp || !isZeroFloat(cmp.getRhs()) ||
         (cmp.getLhs() != product.getLhs() && cmp.getLhs() != product.getRhs()))
-      return false;
+      return nullptr;
     auto pred = cmp.getPredicate();
-    return negated ? pred == arith::CmpFPredicate::OEQ ||
-                         pred == arith::CmpFPredicate::UEQ
-                   : pred == arith::CmpFPredicate::ONE ||
-                         pred == arith::CmpFPredicate::UNE;
+    bool tests = negated ? pred == arith::CmpFPredicate::OEQ ||
+                               pred == arith::CmpFPredicate::UEQ
+                         : pred == arith::CmpFPredicate::ONE ||
+                               pred == arith::CmpFPredicate::UNE;
+    return tests ? cmp.getLhs() : nullptr;
   };
   if (auto mul = v.getDefiningOp<arith::MulFOp>()) {
     for (auto [product, mask] : {std::pair(mul.getLhs(), mul.getRhs()),
                                  std::pair(mul.getRhs(), mul.getLhs())}) {
       auto inner = product.getDefiningOp<arith::MulFOp>();
       auto toFloat = mask.getDefiningOp<arith::UIToFPOp>();
-      if (inner && toFloat && testsFactor(toFloat.getIn(), inner, false))
+      if (!inner || !toFloat)
+        continue;
+      maskedFactor = testedFactor(toFloat.getIn(), inner, false);
+      if (maskedFactor)
         return std::pair(inner.getLhs(), inner.getRhs());
     }
-    masked = false;
     return std::pair(mul.getLhs(), mul.getRhs());
   }
   auto select = v.getDefiningOp<arith::SelectOp>();
@@ -4341,7 +4347,10 @@ static std::optional<std::pair<Value, Value>> matchProduct(Value v,
     bool isZeroed =
         isZeroFloat(zeroed) || (copysign && isZeroFloat(copysign.getLhs()) &&
                                 copysign.getRhs() == product);
-    if (inner && isZeroed && testsFactor(select.getCondition(), inner, !kept))
+    if (!inner || !isZeroed)
+      continue;
+    maskedFactor = testedFactor(select.getCondition(), inner, !kept);
+    if (maskedFactor)
       return std::pair(inner.getLhs(), inner.getRhs());
   }
   return std::nullopt;
@@ -4465,9 +4474,9 @@ static bool matchThomasForward(ThomasSweep &sweep, unsigned pivotPosition) {
 
   // nextPivot = diagonal - lower * (upper / pivot)
   auto pivotUpdate = nextPivot.getDefiningOp<arith::SubFOp>();
-  bool pivotMasked, solutionMasked;
+  Value pivotMask, solutionMask;
   auto pivotProduct = pivotUpdate
-                          ? matchProduct(pivotUpdate.getRhs(), pivotMasked)
+                          ? matchProduct(pivotUpdate.getRhs(), pivotMask)
                           : std::nullopt;
   if (!pivotProduct)
     return false;
@@ -4506,8 +4515,8 @@ static bool matchThomasForward(ThomasSweep &sweep, unsigned pivotPosition) {
   auto numerator = division && division.getRhs() == nextPivot
                        ? division.getLhs().getDefiningOp<arith::SubFOp>()
                        : nullptr;
-  auto product = numerator ? matchProduct(numerator.getRhs(), solutionMasked)
-                           : std::nullopt;
+  auto product =
+      numerator ? matchProduct(numerator.getRhs(), solutionMask) : std::nullopt;
   if (!product || (product->first != solution && product->second != solution))
     return false;
   Value rhs = numerator.getLhs();
@@ -4590,7 +4599,8 @@ static bool matchThomasForward(ThomasSweep &sweep, unsigned pivotPosition) {
   sweep.ratio = ratio;
   sweep.nextPivot = nextPivot;
   sweep.nextSolution = nextSolution;
-  sweep.masked = pivotMasked && solutionMasked;
+  sweep.masked = pivotMask && pivotMask == lower && solutionMask &&
+                 solutionMask == solutionLower;
   return true;
 }
 
@@ -4674,8 +4684,8 @@ static bool matchThomasBackward(ThomasSweep &sweep) {
   auto update = solution.getDefiningOp<arith::SubFOp>();
   auto current =
       update ? update.getLhs().getDefiningOp<affine::AffineLoadOp>() : nullptr;
-  bool masked;
-  auto product = update ? matchProduct(update.getRhs(), masked) : std::nullopt;
+  Value mask;
+  auto product = update ? matchProduct(update.getRhs(), mask) : std::nullopt;
   if (!current || !product || current->getBlock() != body ||
       !current->isBeforeInBlock(store) ||
       !sameElement(current, m, store, m, 0, 1))
@@ -4704,7 +4714,7 @@ static bool matchThomasBackward(ThomasSweep &sweep) {
 
   sweep.backward = backward;
   sweep.solution = solution;
-  sweep.masked &= masked;
+  sweep.masked &= mask && isRatio(mask);
   sweep.solutionStore = store;
   return true;
 }
