@@ -1777,6 +1777,16 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     argument. Infer immutability only for non-escaping load-only arguments
     when all writes are accounted for. Other candidates retain their tapes.
 
+    For a dense row launch, zeroed-args names private input adjoints
+    initially filled with positive zero and disjoint from all other
+    accesses. The caller guarantees a grid of (rows, column-tiles, 1),
+    with positive signed i32 dimensions, and complete rows of row-width
+    elements. The i32 arguments in width-args have that value at launch.
+    Replace a single relaxed FP16 or BF16 atomic addition with a masked
+    store only after proving exclusive ownership across programs and lanes.
+    These types must preserve subnormals. Only enable FP32 on targets
+    with flush-to-zero global atomics, via fp32-atomic-ftz.
+
     Optionally round dot inputs to FP16 when one was extended from FP16
     and the only result consumer truncates to FP16. Accumulation remains
     FP32. This approximation can overflow, underflow or lose accuracy.
@@ -1800,6 +1810,16 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
                "Zero-based pointer arguments with immutable pointees">,
     ListOption<"noaliasArgs", "noalias-args", "int64_t",
                "Disjoint pointer arguments to analyze for immutable replay">,
+    ListOption<"zeroedArgs", "zeroed-args", "int64_t",
+               "Disjoint, initially zero gradient buffers for the row launch">,
+    ListOption<"widthArgs", "width-args", "int64_t",
+               "Indices of i32 arguments equal to row-width">,
+    Option<"rowWidth", "row-width", "int64_t", "0",
+           "Number of contiguous elements in each gradient row">,
+    Option<"columnTiles", "column-tiles", "int64_t", "0",
+           "Number of programs along y (requires a unit z dimension)">,
+    Option<"fp32AtomicFtz", "fp32-atomic-ftz", "bool", "false",
+           "Target flushes subnormals in global FP32 atomic additions">,
     Option<"allowFp16Dot", "allow-fp16-dot", "bool", "false",
            "Allow rounding promoted dot operands to FP16">,
     Option<"detachSoftmaxShift", "detach-softmax-shift", "bool", "false",

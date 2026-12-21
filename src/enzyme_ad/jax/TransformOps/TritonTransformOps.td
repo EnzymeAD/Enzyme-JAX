@@ -30,6 +30,22 @@ def ApplyTritonNarrowDotInputs : EnzymeTritonPatternOp<"narrow_dot_inputs"> {
   let arguments = (ins StrAttr:$function, OptionalAttr<I64Attr>:$benefit);
 }
 
+def ApplyTritonStoreZeroedGradient
+    : EnzymeTritonPatternOp<"store_zeroed_gradient"> {
+  let summary = "Store single-writer gradients into zeroed private buffers";
+  let description = [{
+    As in enzyme-triton-opt, the caller guarantees disjoint zeroed gradient
+    buffers, a (rows, column_tiles, 1) launch, and the value row_width for
+    each listed width argument. Indices refer to the named TTIR function.
+    fp32_atomic_ftz promises that global FP32 atomics flush subnormals.
+  }];
+  let arguments = (ins StrAttr:$function, DenseI64ArrayAttr:$zeroed_args,
+                       OptionalAttr<DenseI64ArrayAttr>:$width_args,
+                       I64Attr:$row_width, I64Attr:$column_tiles,
+                       OptionalAttr<BoolAttr>:$fp32_atomic_ftz,
+                       OptionalAttr<I64Attr>:$benefit);
+}
+
 def ApplyTritonReplayImmutableLoad
     : EnzymeTritonPatternOp<"replay_immutable_load"> {
   let summary = "Recreate immutable input tiles in the reverse loop";

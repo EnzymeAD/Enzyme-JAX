@@ -47,6 +47,14 @@ void ApplyTritonDetachSoftmaxShift::populatePatterns(
 void ApplyTritonNarrowDotInputs::populatePatterns(RewritePatternSet &patterns) {
   addNarrowDotInputs(patterns, getFunction(), getBenefit().value_or(1));
 }
+void ApplyTritonStoreZeroedGradient::populatePatterns(
+    RewritePatternSet &patterns) {
+  addStoreZeroedGradient(patterns, getFunction(), getZeroedArgs(),
+                         getWidthArgs().value_or(ArrayRef<int64_t>()),
+                         getRowWidth(), getColumnTiles(),
+                         getFp32AtomicFtz().value_or(false),
+                         getBenefit().value_or(1));
+}
 void ApplyTritonReplayImmutableLoad::populatePatterns(
     RewritePatternSet &patterns) {
   addReplayImmutableLoad(
