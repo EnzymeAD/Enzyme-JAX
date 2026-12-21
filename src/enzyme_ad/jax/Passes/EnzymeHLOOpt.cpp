@@ -4486,8 +4486,9 @@ struct SliceElementwise final
       if (ints[en.index()] != 1) {
         changed = true;
       }
-      sizes.push_back((stops[en.index()] - starts[en.index()]) /
-                      ints[en.index()]);
+      sizes.push_back(
+          (stops[en.index()] - starts[en.index()] + ints[en.index()] - 1) /
+          ints[en.index()]);
     }
     if (!changed)
       return failure();
@@ -4508,19 +4509,15 @@ struct SliceElementwise final
       SmallVector<int64_t> sstops;
       SmallVector<int64_t> sints;
 
+      // Rebase the user onto the hoisted slice, whose stride divides both the
+      // user's stride and the distance between their starts.
       for (auto &&[start, stop, stride, ostart, ostop, ostride] :
            llvm::zip(sl.getStartIndices(), sl.getLimitIndices(),
                      sl.getStrides(), starts, stops, ints)) {
-        if (stride == ostride) {
-          sstarts.push_back(start - ostart);
-          sstops.push_back((stop - ostart) / stride);
-          sints.push_back(1);
-        } else {
-          assert(ostride == 1);
-          sstarts.push_back(start - ostart);
-          sstops.push_back(stop - ostart);
-          sints.push_back(stride);
-        }
+        assert(stride % ostride == 0 && (start - ostart) % ostride == 0);
+        sstarts.push_back((start - ostart) / ostride);
+        sstops.push_back((stop - ostart + ostride - 1) / ostride);
+        sints.push_back(stride / ostride);
       }
       rewriter.replaceOpWithNewOp<stablehlo::SliceOp>(sl, nex->getResult(0),
                                                       sstarts, sstops, sints);
