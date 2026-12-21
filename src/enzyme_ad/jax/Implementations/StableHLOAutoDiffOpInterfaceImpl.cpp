@@ -133,77 +133,65 @@ static Value createWindowIndex(OpBuilder &builder, Location loc,
                                      cast<ElementsAttr>(makeAttr(idxTy, 0)));
 }
 
-// Computes, alongside a reduce maximum/minimum of `input`, the window index
-// (see createWindowIndex) of the element its result is taken from: the last
-// one on ties, a NaN over any number, and -1 when the init value wins.
-static Value createWinnerIndex(OpBuilder &builder, Location loc, bool isMax,
-                               Value input, Value init,
-                               ArrayRef<int64_t> reducedDims) {
+// Computes the window index (see createWindowIndex) of the element that
+// `result`, a reduce maximum/minimum of `input`, is taken from: the last one on
+// ties, a NaN over any number, and -1 when the init value wins.
+//
+// The winners are the elements equal to the result, which is NaN exactly when
+// some element or the init value is. Comparing with the result and taking the
+// largest matching index keeps both steps elementwise or a plain reduction, so
+// they vectorize, unlike a reduction that carries the value and its index.
+static Value createWinnerIndex(OpBuilder &builder, Location loc, Value input,
+                               Value result, ArrayRef<int64_t> reducedDims) {
   auto inTy = cast<RankedTensorType>(input.getType());
   int64_t windowSize = 1;
-  SmallVector<int64_t> resShape;
+  SmallVector<int64_t> resShape, keptDims;
   for (auto [i, size] : llvm::enumerate(inTy.getShape())) {
-    if (llvm::is_contained(reducedDims, (int64_t)i))
+    if (llvm::is_contained(reducedDims, (int64_t)i)) {
       windowSize *= size;
-    else
+    } else {
       resShape.push_back(size);
+      keptDims.push_back(i);
+    }
   }
   Type idxElTy = windowSize <= std::numeric_limits<int32_t>::max()
                      ? builder.getI32Type()
                      : builder.getI64Type();
 
   auto idxTy = RankedTensorType::get(inTy.getShape(), idxElTy);
-  auto valScalarTy = RankedTensorType::get({}, inTy.getElementType());
   auto idxScalarTy = RankedTensorType::get({}, idxElTy);
 
-  Value linIdx = createWindowIndex(builder, loc, idxTy, reducedDims);
-  auto red = ReduceOp::create(
-      builder, loc,
-      TypeRange{RankedTensorType::get(resShape, inTy.getElementType()),
-                RankedTensorType::get(resShape, idxElTy)},
-      ValueRange{input, linIdx},
-      ValueRange{init, ConstantOp::create(
-                           builder, loc,
-                           cast<ElementsAttr>(makeAttr(idxScalarTy, -1)))},
-      reducedDims);
-
-  Block *block = new Block();
-  red.getBody().push_back(block);
-  block->addArguments({valScalarTy, idxScalarTy, valScalarTy, idxScalarTy},
-                      {loc, loc, loc, loc});
-  OpBuilder::InsertionGuard guard(builder);
-  builder.setInsertionPointToEnd(block);
-  Value a = block->getArgument(0), ia = block->getArgument(1);
-  Value b = block->getArgument(2), ib = block->getArgument(3);
   auto cmp = [&](Value x, Value y, ComparisonDirection dir) -> Value {
     return CompareOp::create(builder, loc, x, y, dir);
   };
-  auto bAnd = [&](Value x, Value y) -> Value {
-    return stablehlo::AndOp::create(builder, loc, x, y);
-  };
-  auto bOr = [&](Value x, Value y) -> Value {
-    return stablehlo::OrOp::create(builder, loc, x, y);
-  };
+  Value resultBc = BroadcastInDimOp::create(
+      builder, loc, inTy, result, builder.getDenseI64ArrayAttr(keptDims));
+  Value bothNan = stablehlo::AndOp::create(
+      builder, loc, cmp(input, input, ComparisonDirection::NE),
+      cmp(resultBc, resultBc, ComparisonDirection::NE));
+  Value isWinner = stablehlo::OrOp::create(
+      builder, loc, cmp(input, resultBc, ComparisonDirection::EQ), bothNan);
 
-  // Order by value with NaN above everything, then by window index, so the
-  // reducer stays associative and commutative.
-  Value aNan = cmp(a, a, ComparisonDirection::NE);
-  Value bNan = cmp(b, b, ComparisonDirection::NE);
-  Value strictlyBetter =
-      cmp(a, b, isMax ? ComparisonDirection::GT : ComparisonDirection::LT);
-  Value bNotNan = stablehlo::NotOp::create(builder, loc, bNan);
-  Value onlyANan = bAnd(aNan, bNotNan);
-  Value aBetter = bOr(strictlyBetter, onlyANan);
-  Value eq = cmp(a, b, ComparisonDirection::EQ);
-  Value bothNan = bAnd(aNan, bNan);
-  Value same = bOr(eq, bothNan);
-  Value aLater = cmp(ia, ib, ComparisonDirection::GT);
-  Value tieA = bAnd(same, aLater);
-  Value pickA = bOr(aBetter, tieA);
-  Value val = SelectOp::create(builder, loc, pickA, a, b);
-  Value idx = SelectOp::create(builder, loc, pickA, ia, ib);
-  ReturnOp::create(builder, loc, ValueRange{val, idx});
-  return red.getResult(1);
+  Value linIdx = createWindowIndex(builder, loc, idxTy, reducedDims);
+  Value notFound = ConstantOp::create(
+      builder, loc, cast<ElementsAttr>(makeAttr(idxScalarTy, -1)));
+  Value candidates = SelectOp::create(
+      builder, loc, isWinner, linIdx,
+      ConstantOp::create(builder, loc,
+                         cast<ElementsAttr>(makeAttr(idxTy, -1))));
+  auto red = ReduceOp::create(
+      builder, loc, TypeRange{RankedTensorType::get(resShape, idxElTy)},
+      ValueRange{candidates}, ValueRange{notFound}, reducedDims);
+
+  Block *block = new Block();
+  red.getBody().push_back(block);
+  block->addArguments({idxScalarTy, idxScalarTy}, {loc, loc});
+  OpBuilder::InsertionGuard guard(builder);
+  builder.setInsertionPointToEnd(block);
+  Value later = stablehlo::MaxOp::create(builder, loc, block->getArgument(0),
+                                         block->getArgument(1));
+  ReturnOp::create(builder, loc, ValueRange{later});
+  return red.getResult(0);
 }
 
 Operation *cloneWithNewResultTypes(Operation *op, OpBuilder &builder,
@@ -2426,10 +2414,9 @@ public:
       OpBuilder cacheBuilder(newOp);
       cacheBuilder.setInsertionPointAfter(newOp);
       Value winner =
-          createWinnerIndex(cacheBuilder, op.getLoc(), isa<MaxOp>(innerOp),
+          createWinnerIndex(cacheBuilder, op.getLoc(),
                             gutils->getNewFromOriginal(op.getInputs()[0]),
-                            gutils->getNewFromOriginal(op.getInitValues()[0]),
-                            op.getDimensions());
+                            newOp->getResult(0), op.getDimensions());
       return {gutils->initAndPushCache(winner, cacheBuilder)};
     }
 
