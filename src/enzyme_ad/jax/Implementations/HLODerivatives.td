@@ -1314,13 +1314,31 @@ def : HLODerivative<"ConvertOp", (Op $x),
                     (Convert (ResultTypes), (Shadow $x))
                   >;
 
+// In vector mode a shadow has a leading dimension holding one tangent per
+// direction, and the predicate is broadcast to the same leading dimension. A
+// scalar predicate would then no longer be either a scalar or of the shape of
+// the values it selects between, so give it that shape first.
+def SelectPredicate : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
+  Value pred = gutils->getNewFromOriginal(op.getPred());
+  auto predType = cast<ShapedType>(pred.getType());
+  auto resType = cast<ShapedType>(op.getType());
+  if (gutils->width > 1 && predType.hasRank() && predType.getRank() == 0 &&
+      resType.hasStaticShape() && resType.getRank() != 0) {
+    pred = BroadcastInDimOp::create(
+        builder, op.getLoc(),
+        RankedTensorType::get(resType.getShape(), predType.getElementType()),
+        pred, getI64Attr(builder, {}));
+  }
+  pred;
+}]>;
+
 def : HLODerivative<"SelectOp", (Op $cond, $lhs, $rhs),
                     [
                         (AssertingInactiveArg),
                         (Select $cond, (DiffeRet), (HLOConstantFP<"0">)),
                         (Select $cond, (HLOConstantFP<"0">), (DiffeRet)),
                       ],
-                      (Select $cond, (SelectIfActive $lhs, (Shadow $lhs), (HLOConstantFP<"0">)), (SelectIfActive $rhs, (Shadow $rhs), (HLOConstantFP<"0">)))
+                      (Select (SelectPredicate), (SelectIfActive $lhs, (Shadow $lhs), (HLOConstantFP<"0">)), (SelectIfActive $rhs, (Shadow $rhs), (HLOConstantFP<"0">)))
                   >;
 
 def : HLOInactiveOp<"SignOp">;
