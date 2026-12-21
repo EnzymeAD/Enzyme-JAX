@@ -25209,6 +25209,461 @@ struct GatherOpCanon final
   }
 };
 
+/// The most runs `GatherIndexRunsToSlices` cuts the start indices of a gather
+/// into, each of which becomes a slice. Indices that wrap around at the two
+/// ends of a dimension make up to three runs, and one more seam makes four;
+/// indices of more runs are closer to a permutation, which a gather states
+/// more compactly than its runs do.
+static constexpr size_t kMaxGatherIndexRuns = 4;
+
+/// Bounds the elements of each value `evaluateIntegerConstant` computes for
+/// gather start indices that are not a literal constant.
+static constexpr int64_t kMaxEvaluatedGatherIndexElements = 1 << 16;
+
+/// Bounds the operations `isComputedFromConstants` visits for gather start
+/// indices.
+static constexpr unsigned kMaxGatherIndexOps = 128;
+
+/// Returns true if `value` is computed from constants and iotas alone, by at
+/// most `maxOps` operations.
+static bool isComputedFromConstants(Value value, unsigned maxOps) {
+  SmallVector<Value> worklist = {value};
+  SmallPtrSet<Operation *, 16> visited;
+  while (!worklist.empty()) {
+    Operation *op = worklist.pop_back_val().getDefiningOp();
+    if (!op)
+      return false;
+    if (!visited.insert(op).second)
+      continue;
+    if (visited.size() > maxOps)
+      return false;
+    if (op->getNumOperands() == 0 && !op->hasTrait<OpTrait::ConstantLike>() &&
+        !isa<stablehlo::IotaOp>(op))
+      return false;
+    llvm::append_range(worklist, op->getOperands());
+  }
+  return true;
+}
+
+namespace {
+
+/// Constant gather start indices as `analyzeGatherIndexRuns` decomposes them.
+/// The index grid is the start indices without the index vector dimension. The
+/// grid dimensions in `splitDims`, flattened row-major, form the split axis;
+/// every other grid dimension of more than one element is plain and moves one
+/// component of the index vector by `plainStep` per position. `runs` cut the
+/// split axis into stretches along which only component `splitComp` changes,
+/// by `Run::step` per position. The index vector at a grid point is the one of
+/// `indexVectors` at the point's position along the split axis, with each
+/// component moved by `plainStep` times the point's coordinate along the
+/// component's `plainDim`.
+struct GatherIndexRuns {
+  struct Run {
+    /// First position along the split axis.
+    int64_t start;
+    /// Number of positions.
+    int64_t length;
+    /// Change of component `splitComp` per position: 1 or -1, or 0 for a run
+    /// of one position.
+    int64_t step;
+  };
+
+  /// Shape of the index grid.
+  SmallVector<int64_t> gridShape;
+  /// Per component, the plain grid dimension that moves it, or -1.
+  SmallVector<int64_t> plainDim;
+  /// Per component, its change per position along `plainDim`: 1 or -1.
+  SmallVector<int64_t> plainStep;
+  /// Grid dimensions flattened into the split axis, outermost first.
+  SmallVector<int64_t> splitDims;
+  /// Component that changes along the runs, or -1 without `splitDims`.
+  int64_t splitComp = -1;
+  /// Index vectors along the split axis at the origin of the plain dimensions,
+  /// one position after the other.
+  SmallVector<int64_t> indexVectors;
+  SmallVector<Run> runs;
+};
+
+} // namespace
+
+/// Decomposes the constant gather start indices `indices`, whose index vectors
+/// lie along `indexVectorDim`, into `result`. `dimSizes` holds the size of the
+/// operand dimension each component indexes. Fails if a component lies outside
+/// its dimension (the gather clamps it there), if the indices repeat along a
+/// grid dimension, or if they are not `GatherIndexRuns` of at most
+/// `kMaxGatherIndexRuns` runs along at most two split dimensions. Several runs
+/// must average two positions each, which leaves scattered indices to the
+/// gather. The indices are read along the grid lines through the origin and
+/// along the split axis first, and in full only once these fit.
+static LogicalResult analyzeGatherIndexRuns(DenseIntElementsAttr indices,
+                                            int64_t indexVectorDim,
+                                            ArrayRef<int64_t> dimSizes,
+                                            GatherIndexRuns &result) {
+  auto indicesTy = cast<RankedTensorType>(indices.getType());
+  auto intTy = dyn_cast<IntegerType>(indicesTy.getElementType());
+  if (!intTy)
+    return failure();
+  int64_t rank = indicesTy.getRank();
+  bool hasVectorDim = indexVectorDim < rank;
+  int64_t numComps = hasVectorDim ? indicesTy.getDimSize(indexVectorDim) : 1;
+  assert(numComps == static_cast<int64_t>(dimSizes.size()) &&
+         "expected one dimension size per index component");
+
+  SmallVector<int64_t> strides = computeStrides(indicesTy.getShape());
+  int64_t compStride = hasVectorDim ? strides[indexVectorDim] : 0;
+  SmallVector<int64_t> gridStrides;
+  for (int64_t dim = 0; dim < rank; ++dim) {
+    if (dim == indexVectorDim)
+      continue;
+    result.gridShape.push_back(indicesTy.getDimSize(dim));
+    gridStrides.push_back(strides[dim]);
+  }
+  ArrayRef<int64_t> gridShape = result.gridShape;
+  int64_t gridRank = gridShape.size();
+
+  auto values = indices.getValues<APInt>();
+  // Reads the index vector whose first component is element `offset` of the
+  // indices. Fails where a component lies outside its dimension: the gather
+  // clamps it there, which a slice does not.
+  auto readVector = [&](int64_t offset,
+                        MutableArrayRef<int64_t> vector) -> LogicalResult {
+    for (int64_t comp = 0; comp < numComps; ++comp) {
+      std::optional<int64_t> value =
+          apIntToCheckedI64(values[offset + comp * compStride], intTy);
+      if (!value || *value < 0 || *value >= dimSizes[comp])
+        return failure();
+      vector[comp] = *value;
+    }
+    return success();
+  };
+
+  // A grid dimension is plain when, along its line through the origin, the
+  // index vector moves by one in one component at every position, and split
+  // otherwise. `movedBySplit` marks the components that change along the line
+  // of a split dimension.
+  result.plainDim.assign(numComps, -1);
+  result.plainStep.assign(numComps, 0);
+  llvm::BitVector movedBySplit(numComps);
+  SmallVector<int64_t> origin(numComps), previous(numComps), current(numComps),
+      step(numComps);
+  if (failed(readVector(0, origin)))
+    return failure();
+  for (int64_t dim = 0; dim < gridRank; ++dim) {
+    if (gridShape[dim] == 1)
+      continue;
+    bool uniform = true;
+    llvm::BitVector changed(numComps);
+    previous = origin;
+    for (int64_t pos = 1; pos < gridShape[dim]; ++pos) {
+      if (failed(readVector(pos * gridStrides[dim], current)))
+        return failure();
+      for (int64_t comp = 0; comp < numComps; ++comp) {
+        int64_t change = current[comp] - previous[comp];
+        if (pos == 1)
+          step[comp] = change;
+        else if (change != step[comp])
+          uniform = false;
+        if (change != 0)
+          changed.set(comp);
+      }
+      std::swap(previous, current);
+    }
+    // The indices repeat along `dim`: the gather broadcasts there.
+    if (changed.none())
+      return failure();
+    int64_t moved = changed.find_first();
+    if (uniform && changed.count() == 1 && std::abs(step[moved]) == 1 &&
+        result.plainDim[moved] < 0) {
+      result.plainDim[moved] = dim;
+      result.plainStep[moved] = step[moved];
+      continue;
+    }
+    if (result.splitDims.size() == 2)
+      return failure();
+    result.splitDims.push_back(dim);
+    movedBySplit |= changed;
+  }
+
+  // Cuts the split axis, `splitDims` flattened in their current order, into
+  // runs, and stops at the first run past `kMaxGatherIndexRuns`.
+  auto findRuns = [&]() -> LogicalResult {
+    int64_t numPositions = 1;
+    for (int64_t dim : result.splitDims)
+      numPositions *= gridShape[dim];
+    result.indexVectors.clear();
+    result.runs.clear();
+    result.splitComp = -1;
+    for (int64_t pos = 0; pos < numPositions; ++pos) {
+      int64_t offset = 0, rest = pos;
+      for (int64_t dim : llvm::reverse(result.splitDims)) {
+        offset += (rest % gridShape[dim]) * gridStrides[dim];
+        rest /= gridShape[dim];
+      }
+      result.indexVectors.resize((pos + 1) * numComps);
+      MutableArrayRef<int64_t> vectors = result.indexVectors;
+      MutableArrayRef<int64_t> vector = vectors.take_back(numComps);
+      if (failed(readVector(offset, vector)))
+        return failure();
+      if (pos == 0) {
+        result.runs.push_back({0, 1, 0});
+        continue;
+      }
+      // The component that alone changes from the previous position, and by
+      // one, continues the run.
+      ArrayRef<int64_t> before =
+          vectors.drop_back(numComps).take_back(numComps);
+      int64_t moved = -1, change = 0;
+      bool unit = true;
+      for (int64_t comp = 0; comp < numComps; ++comp) {
+        if (vector[comp] == before[comp])
+          continue;
+        change = vector[comp] - before[comp];
+        if (moved >= 0 || std::abs(change) != 1)
+          unit = false;
+        moved = comp;
+      }
+      GatherIndexRuns::Run &run = result.runs.back();
+      if (unit && moved >= 0 && result.plainDim[moved] < 0 &&
+          (result.splitComp < 0 || result.splitComp == moved) &&
+          (run.length == 1 || run.step == change)) {
+        result.splitComp = moved;
+        run.step = change;
+        ++run.length;
+        continue;
+      }
+      if (result.runs.size() == kMaxGatherIndexRuns)
+        return failure();
+      result.runs.push_back({pos, 1, 0});
+    }
+    // Runs that average fewer than two positions are scattered indices, which
+    // a gather states more compactly than a slice of each.
+    int64_t numRuns = result.runs.size();
+    return success(numRuns == 1 || numPositions >= 2 * numRuns);
+  };
+
+  // Checks every index vector against `result`.
+  SmallVector<int64_t> coordStrides = computeStrides(gridShape);
+  int64_t numPoints = 1;
+  for (int64_t size : gridShape)
+    numPoints *= size;
+  auto verifyIndexVectors = [&]() -> LogicalResult {
+    SmallVector<int64_t> coord;
+    for (int64_t point = 0; point < numPoints; ++point) {
+      linearToMultiIndex(point, coordStrides, coord);
+      if (failed(readVector(multiToLinearIndex(coord, gridStrides), current)))
+        return failure();
+      int64_t pos = 0;
+      for (int64_t dim : result.splitDims)
+        pos = pos * gridShape[dim] + coord[dim];
+      for (int64_t comp = 0; comp < numComps; ++comp) {
+        int64_t expected = result.indexVectors[pos * numComps + comp];
+        if (result.plainDim[comp] >= 0)
+          expected += result.plainStep[comp] * coord[result.plainDim[comp]];
+        if (current[comp] != expected)
+          return failure();
+      }
+    }
+    return success();
+  };
+
+  // Two split dimensions flatten in either order.
+  auto decompose = [&]() -> LogicalResult {
+    if (succeeded(findRuns()) && succeeded(verifyIndexVectors()))
+      return success();
+    if (result.splitDims.size() != 2)
+      return failure();
+    std::swap(result.splitDims[0], result.splitDims[1]);
+    return success(succeeded(findRuns()) && succeeded(verifyIndexVectors()));
+  };
+  if (succeeded(decompose()))
+    return success();
+
+  // Indices linearized over two grid dimensions look plain along the inner
+  // one wherever its line through the origin misses their seams. Such a
+  // dimension moves a component the split dimension changes too, and joins the
+  // split axis inside it.
+  if (result.splitDims.size() != 1)
+    return failure();
+  for (int64_t comp : movedBySplit.set_bits()) {
+    if (result.plainDim[comp] < 0)
+      continue;
+    result.splitDims.push_back(result.plainDim[comp]);
+    result.plainDim[comp] = -1;
+    result.plainStep[comp] = 0;
+    return decompose();
+  }
+  return failure();
+}
+
+/// Rewrites a `stablehlo.gather` whose start indices are constant and read the
+/// operand in at most `kMaxGatherIndexRuns` boxes laid end to end along one
+/// axis of the index grid (see `GatherIndexRuns`) into a `concatenate` of the
+/// boxes, each a `slice` with a `reverse` where it is read backwards, followed
+/// by the `reshape` and `transpose` to the gather's result layout. Every
+/// indexed dimension must have slice size 1 and every index must lie within
+/// the operand; batching dimensions are not handled. The gather's
+/// `sdy.sharding` is carried over to the result.
+struct GatherIndexRunsToSlices final
+    : CheckedOpRewritePattern<stablehlo::GatherOp, GatherIndexRunsToSlices> {
+  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(stablehlo::GatherOp op,
+                                    PatternRewriter &rewriter) const {
+    Value operand = op.getOperand();
+    Value indices = op.getStartIndices();
+    auto operandTy = cast<RankedTensorType>(operand.getType());
+    auto resultTy = cast<RankedTensorType>(op.getType());
+    if (resultTy.getNumElements() == 0)
+      return failure();
+
+    auto dnums = op.getDimensionNumbers();
+    ArrayRef<int64_t> sliceSizes = op.getSliceSizes();
+    ArrayRef<int64_t> startIndexMap = dnums.getStartIndexMap();
+    ArrayRef<int64_t> collapsedSliceDims = dnums.getCollapsedSliceDims();
+    ArrayRef<int64_t> offsetDims = dnums.getOffsetDims();
+    int64_t operandRank = operandTy.getRank();
+    if (!dnums.getOperandBatchingDims().empty())
+      return failure();
+
+    // A window of more than one element is clamped as a whole, not index by
+    // index.
+    SmallVector<int64_t> compOf(operandRank, -1);
+    SmallVector<int64_t> indexedDimSizes;
+    for (auto [comp, dim] : llvm::enumerate(startIndexMap)) {
+      if (sliceSizes[dim] != 1)
+        return failure();
+      compOf[dim] = comp;
+      indexedDimSizes.push_back(operandTy.getDimSize(dim));
+    }
+
+    DenseIntElementsAttr indexAttr;
+    if (!matchPattern(indices, m_Constant(&indexAttr))) {
+      if (!isComputedFromConstants(indices, kMaxGatherIndexOps))
+        return failure();
+      std::optional<DenseElementsAttr> evaluated =
+          evaluateIntegerConstant(indices, kMaxEvaluatedGatherIndexElements);
+      if (!evaluated)
+        return failure();
+      indexAttr = dyn_cast<DenseIntElementsAttr>(*evaluated);
+      if (!indexAttr)
+        return failure();
+    }
+
+    GatherIndexRuns runs;
+    if (failed(analyzeGatherIndexRuns(indexAttr, dnums.getIndexVectorDim(),
+                                      indexedDimSizes, runs)))
+      return failure();
+    ArrayRef<int64_t> gridShape = runs.gridShape;
+    int64_t numComps = startIndexMap.size();
+
+    // The grid dimensions are the result dimensions that are not offset ones,
+    // in order.
+    SmallVector<int64_t> gridResultDims;
+    for (int64_t dim = 0, rank = resultTy.getRank(); dim < rank; ++dim) {
+      if (!llvm::is_contained(offsetDims, dim))
+        gridResultDims.push_back(dim);
+    }
+    assert(gridResultDims.size() == gridShape.size() &&
+           "expected one result dimension per grid dimension");
+
+    // The pieces are concatenated in the operand's layout. Its dimensions
+    // that the result keeps, each with the result dimension it becomes: the
+    // grid dimensions an indexed dimension follows, and the offset dimension
+    // a dimension that is not indexed is. The other dimensions have one
+    // element, as have the result dimensions not listed.
+    SmallVector<int64_t> keptSizes, keptResultDims;
+    size_t numOffsetDims = 0;
+    for (int64_t dim = 0; dim < operandRank; ++dim) {
+      int64_t comp = compOf[dim];
+      if (!llvm::is_contained(collapsedSliceDims, dim)) {
+        assert(numOffsetDims < offsetDims.size() &&
+               "expected an offset dimension per uncollapsed dimension");
+        if (comp < 0) {
+          keptSizes.push_back(sliceSizes[dim]);
+          keptResultDims.push_back(offsetDims[numOffsetDims]);
+        }
+        ++numOffsetDims;
+      }
+      if (comp < 0)
+        continue;
+      ArrayRef<int64_t> gridDims;
+      if (comp == runs.splitComp)
+        gridDims = runs.splitDims;
+      else if (runs.plainDim[comp] >= 0)
+        gridDims = ArrayRef<int64_t>(runs.plainDim).slice(comp, 1);
+      for (int64_t gridDim : gridDims) {
+        keptSizes.push_back(gridShape[gridDim]);
+        keptResultDims.push_back(gridResultDims[gridDim]);
+      }
+    }
+    assert(numOffsetDims == offsetDims.size() &&
+           "expected an uncollapsed dimension per offset dimension");
+    SmallVector<int64_t> permutation =
+        llvm::to_vector(llvm::seq<int64_t>(0, keptSizes.size()));
+    llvm::sort(permutation, [&](int64_t lhs, int64_t rhs) {
+      return keptResultDims[lhs] < keptResultDims[rhs];
+    });
+
+    SmallVector<Value> pieces;
+    for (const GatherIndexRuns::Run &run : runs.runs) {
+      ArrayRef<int64_t> first = ArrayRef<int64_t>(runs.indexVectors)
+                                    .slice(run.start * numComps, numComps);
+      SmallVector<int64_t> starts(operandRank, 0), limits(sliceSizes),
+          strides(operandRank, 1), reversed;
+      for (int64_t dim = 0; dim < operandRank; ++dim) {
+        int64_t comp = compOf[dim];
+        if (comp < 0)
+          continue;
+        int64_t size = 1, step = 0;
+        if (comp == runs.splitComp) {
+          size = run.length;
+          step = run.step;
+        } else if (runs.plainDim[comp] >= 0) {
+          size = gridShape[runs.plainDim[comp]];
+          step = runs.plainStep[comp];
+        }
+        starts[dim] = step < 0 ? first[comp] - (size - 1) : first[comp];
+        limits[dim] = starts[dim] + size;
+        if (step < 0)
+          reversed.push_back(dim);
+      }
+      Value piece = stablehlo::SliceOpCreate(rewriter, op.getLoc(), operand,
+                                             starts, limits, strides);
+      if (!reversed.empty())
+        piece = stablehlo::ReverseOp::create(
+            rewriter, op.getLoc(), piece,
+            rewriter.getDenseI64ArrayAttr(reversed));
+      pieces.push_back(piece);
+    }
+    // Without a split component there is one piece, and the dimension is not
+    // used.
+    Value result = stablehlo::ConcatenateOpCreate(
+        rewriter, op.getLoc(), pieces,
+        runs.splitComp < 0 ? 0 : startIndexMap[runs.splitComp]);
+    if (!llvm::is_sorted(permutation)) {
+      result =
+          stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), result, keptSizes);
+      result = stablehlo::TransposeOpCreate(rewriter, op.getLoc(), result,
+                                            permutation);
+    }
+    result = stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), result,
+                                        resultTy.getShape());
+
+    if (auto sharding = sdy::getShardingPerValue(op)) {
+      // A result without uses was created above and takes the gather's
+      // sharding. Otherwise the gather reads its whole operand in order and
+      // nothing was created, so failing leaves no dead ops behind.
+      if (result.use_empty())
+        sdy::setShardings(result.getDefiningOp(), sharding);
+      else if (sdy::getSharding(result) != sharding.getSharding(0))
+        return failure();
+    }
+
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
 struct ReshapeOpCanon final
     : CheckedOpRewritePattern<stablehlo::ReshapeOp, ReshapeOpCanon> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
