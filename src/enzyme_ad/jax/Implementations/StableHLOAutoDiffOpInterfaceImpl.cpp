@@ -166,11 +166,11 @@ static Value createWinnerIndex(OpBuilder &builder, Location loc, Value input,
   };
   Value resultBc = BroadcastInDimOp::create(
       builder, loc, inTy, result, builder.getDenseI64ArrayAttr(keptDims));
-  Value bothNan = stablehlo::AndOp::create(
-      builder, loc, cmp(input, input, ComparisonDirection::NE),
-      cmp(resultBc, resultBc, ComparisonDirection::NE));
-  Value isWinner = stablehlo::OrOp::create(
-      builder, loc, cmp(input, resultBc, ComparisonDirection::EQ), bothNan);
+  Value resultNan = cmp(resultBc, resultBc, ComparisonDirection::NE);
+  Value inputNan = cmp(input, input, ComparisonDirection::NE);
+  Value bothNan = stablehlo::AndOp::create(builder, loc, inputNan, resultNan);
+  Value equal = cmp(input, resultBc, ComparisonDirection::EQ);
+  Value isWinner = stablehlo::OrOp::create(builder, loc, equal, bothNan);
 
   Value linIdx = createWindowIndex(builder, loc, idxTy, reducedDims);
   Value notFound = ConstantOp::create(
