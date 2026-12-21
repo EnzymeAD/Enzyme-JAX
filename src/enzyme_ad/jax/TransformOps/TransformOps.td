@@ -672,13 +672,33 @@ def ApplyBroadcastPadPatterns : EnzymeHLOPatternOp<
     "broadcast_pad"> {
   let patterns = ["BroadcastPad"];
 }
-def ApplyMulZeroPadPatterns : EnzymeHLOPatternOp<
+def ApplyMulZeroPadPatterns : EnzymeHLOParameterizedPatternOp<
     "mul_zero_pad"> {
-  let patterns = ["MulZeroPad"];
+  let arguments = (ins OptionalAttr<I64Attr>:$benefit,
+                   DefaultValuedAttr<BoolAttr, "true">:$parameter);
+  let assemblyFormat = "prop-dict attr-dict";
+  let extraClassDeclaration = [{
+    ::llvm::SmallVector<::mlir::DictionaryAttr>
+    static getPossibleAttrCombinations(::mlir::Builder &builder) {
+      return {builder.getDictionaryAttr(
+                  builder.getNamedAttr("parameter",
+                                       builder.getBoolAttr(true)))};
+    }
+  }];
 }
-def ApplyDivZeroPadPatterns : EnzymeHLOPatternOp<
+def ApplyDivZeroPadPatterns : EnzymeHLOParameterizedPatternOp<
     "div_zero_pad"> {
-  let patterns = ["DivZeroPad"];
+  let arguments = (ins OptionalAttr<I64Attr>:$benefit,
+                   DefaultValuedAttr<BoolAttr, "true">:$parameter);
+  let assemblyFormat = "prop-dict attr-dict";
+  let extraClassDeclaration = [{
+    ::llvm::SmallVector<::mlir::DictionaryAttr>
+    static getPossibleAttrCombinations(::mlir::Builder &builder) {
+      return {builder.getDictionaryAttr(
+                  builder.getNamedAttr("parameter",
+                                       builder.getBoolAttr(true)))};
+    }
+  }];
 }
 def ApplyTransposePadPatterns : EnzymeHLOPatternOp<
     "transpose_pad"> {
@@ -983,9 +1003,19 @@ def ApplyBinopPadToConcatAddPatterns : EnzymeHLOPatternOp<
     "binop_pad_to_concat_add"> {
   let patterns = ["BinopPadToConcat<stablehlo::AddOp>"];
 }
-def ApplyBinopPadToConcatMulPatterns : EnzymeHLOPatternOp<
+def ApplyBinopPadToConcatMulPatterns : EnzymeHLOParameterizedPatternOp<
     "binop_pad_to_concat_mul"> {
-  let patterns = ["BinopPadToConcat<stablehlo::MulOp>"];
+  let arguments = (ins OptionalAttr<I64Attr>:$benefit,
+                   DefaultValuedAttr<BoolAttr, "true">:$parameter);
+  let assemblyFormat = "prop-dict attr-dict";
+  let extraClassDeclaration = [{
+    ::llvm::SmallVector<::mlir::DictionaryAttr>
+    static getPossibleAttrCombinations(::mlir::Builder &builder) {
+      return {builder.getDictionaryAttr(
+                  builder.getNamedAttr("parameter",
+                                       builder.getBoolAttr(true)))};
+    }
+  }];
 }
 def ApplyBinopConstPadAddPatterns : EnzymeHLOPatternOp<
     "binop_const_pad_add"> {

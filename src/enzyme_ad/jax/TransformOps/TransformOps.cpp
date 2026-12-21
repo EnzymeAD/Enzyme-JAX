@@ -77,6 +77,19 @@ void ApplyNoNanMulSimplify::populatePatterns(RewritePatternSet &patterns) {
   addNoNanMulSimplify(patterns, getParameter(), *getContext(),
                       PatternBenefit(getBenefit().value_or(1)));
 }
+void ApplyMulZeroPadPatterns::populatePatterns(RewritePatternSet &patterns) {
+  addMulZeroPad(patterns, getParameter(), *getContext(),
+                PatternBenefit(getBenefit().value_or(1)));
+}
+void ApplyDivZeroPadPatterns::populatePatterns(RewritePatternSet &patterns) {
+  addDivZeroPad(patterns, getParameter(), *getContext(),
+                PatternBenefit(getBenefit().value_or(1)));
+}
+void ApplyBinopPadToConcatMulPatterns::populatePatterns(
+    RewritePatternSet &patterns) {
+  addBinopPadToConcatMul(patterns, getParameter(), *getContext(),
+                         PatternBenefit(getBenefit().value_or(1)));
+}
 void ApplyNoNanDivSimplify::populatePatterns(RewritePatternSet &patterns) {
   addNoNanDivSimplify(patterns, getParameter(), *getContext(),
                       PatternBenefit(getBenefit().value_or(1)));
