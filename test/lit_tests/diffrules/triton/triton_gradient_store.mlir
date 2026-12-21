@@ -1,4 +1,5 @@
 // REQUIRES: triton
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=tile gradient-args=0 gradient-grid=32,2,1 zeroed-args=0 width-args=1,2 row-width=7 column-tiles=2" | FileCheck %s --check-prefix=TILE
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=tile zeroed-args=0 width-args=1,2 row-width=7 column-tiles=2" --enzyme-triton-opt="function=row zeroed-args=0 width-args=1 row-width=4 column-tiles=1" --enzyme-triton-opt="function=fp32 zeroed-args=0 width-args=1 row-width=4 column-tiles=1" --enzyme-triton-opt="function=unsafe zeroed-args=0,1,2,3,4,5 width-args=6 row-width=4 column-tiles=1" | FileCheck %s
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=fp32 zeroed-args=0 width-args=1 row-width=4 column-tiles=1 fp32-atomic-ftz=true" | FileCheck %s --check-prefix=FTZ
 // RUN: enzymexlamlir-opt %s --transform-interpreter --enzyme-hlo-remove-transform | FileCheck %s --check-prefix=TILE

@@ -1788,6 +1788,16 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     argument. Infer immutability only for non-escaping load-only arguments
     when all writes are accounted for. Other candidates retain their tapes.
 
+    For tiled gradients, gradient-grid gives three positive signed i32
+    upper bounds on the number of programs along x, y and z. Each pointer
+    in gradient-args denotes a disjoint allocation. All accesses through
+    kernel arguments must stay within their respective storage. Only
+    entries in zeroed-args are known to start at positive zero. Prove
+    exclusive access over programs and active tile elements before
+    replacing a relaxed add with a masked store. On NVIDIA targets,
+    cuda-atomic-add with fp32-atomic-ftz also permits a masked load,
+    non-contracting FP32 add and store for prefilled accumulators.
+
     For a dense row launch, zeroed-args names private input adjoints
     initially filled with positive zero and disjoint from all other
     accesses. The caller guarantees a grid of (rows, column-tiles, 1),
@@ -1821,8 +1831,14 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
                "Zero-based pointer arguments with immutable pointees">,
     ListOption<"noaliasArgs", "noalias-args", "int64_t",
                "Disjoint pointer arguments to analyze for immutable replay">,
+    ListOption<"gradientArgs", "gradient-args", "int64_t",
+               "Disjoint gradient pointer arguments to check for unique writers">,
+    ListOption<"gradientGrid", "gradient-grid", "int64_t",
+               "Upper bounds on the three launch dimensions (x,y,z)">,
+    Option<"cudaAtomicAdd", "cuda-atomic-add", "bool", "false",
+           "Allow PTX for non-contracting updates of private FP32 gradients">,
     ListOption<"zeroedArgs", "zeroed-args", "int64_t",
-               "Disjoint, initially zero gradient buffers for the row launch">,
+               "Disjoint, initially zero gradient buffers">,
     ListOption<"widthArgs", "width-args", "int64_t",
                "Indices of i32 arguments equal to row-width">,
     Option<"rowWidth", "row-width", "int64_t", "0",
