@@ -42,6 +42,8 @@ func.func private @thomas(%phi: memref<8x4x4xf32>, %a: memref<8x4x4xf32>, %b: me
 }
 
 // CHECK-LABEL: func.func private @thomas
+// Unmasked, a non-finite row spreads in the sweep as in the solve.
+// CHECK-NOT:     stablehlo.is_finite
 // CHECK:         enzymexla.linalg.tridiagonal_solve %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}} : (tensor<4x4x8xf32>, tensor<4x4x8xf32>, tensor<4x4x8xf32>, tensor<4x4x8x1xf32>) -> (tensor<4x4x8x1xf32>, tensor<4x4xi32>)
 // The ratios the sweep stores come from a loop over the pivots.
 // CHECK:         stablehlo.while
@@ -95,6 +97,10 @@ func.func private @thomas_masked(%phi: memref<8x4x4xf64>, %a: memref<8x4x4xf64>,
 }
 
 // CHECK-LABEL: func.func private @thomas_masked
+// Masked, rows decoupled from both neighbours with a non-finite diagonal or
+// right-hand side are solved as 1 * x = 0.
+// CHECK:         stablehlo.is_finite
+// CHECK:         stablehlo.is_finite
 // CHECK:         enzymexla.linalg.tridiagonal_solve {{.+}} -> (tensor<4x4x8x1xf64>, tensor<4x4xi32>)
 
 // Not a sweep: the back substitution reads the ratio of its own level rather

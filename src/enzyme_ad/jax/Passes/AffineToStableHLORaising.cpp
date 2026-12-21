@@ -4293,14 +4293,19 @@ struct ThomasSweep {
   // and, in order, those that depend on the pivot only.
   llvm::SmallPtrSet<Operation *, 16> recurrenceOps;
   SmallVector<Operation *> pivotOps;
+  // Whether every product is masked, which confines a non-finite value to a
+  // row whose off-diagonals are zero, such as an inactive cell.
+  bool masked = false;
 };
 
 static bool isZeroFloat(Value v) { return matchPattern(v, m_AnyZeroFloat()); }
 
 // The factors of `v` if it is `x * y`, possibly masked as Julia lowers
 // `x * y * (x != 0)`: `select(x != 0, x * y, copysign(0, x * y))` or
-// `x * y * uitofp(x != 0)`.
-static std::optional<std::pair<Value, Value>> matchProduct(Value v) {
+// `x * y * uitofp(x != 0)`. Sets `masked` to whether it is masked.
+static std::optional<std::pair<Value, Value>> matchProduct(Value v,
+                                                           bool &masked) {
+  masked = true;
   // Whether `cond` is `x != 0` (or, `negated`, `x == 0`) for a factor x.
   auto testsFactor = [](Value cond, arith::MulFOp product, bool negated) {
     auto cmp = cond.getDefiningOp<arith::CmpFOp>();
@@ -4321,6 +4326,7 @@ static std::optional<std::pair<Value, Value>> matchProduct(Value v) {
       if (inner && toFloat && testsFactor(toFloat.getIn(), inner, false))
         return std::pair(inner.getLhs(), inner.getRhs());
     }
+    masked = false;
     return std::pair(mul.getLhs(), mul.getRhs());
   }
   auto select = v.getDefiningOp<arith::SelectOp>();
@@ -4458,8 +4464,10 @@ static bool matchThomasForward(ThomasSweep &sweep, unsigned pivotPosition) {
 
   // nextPivot = diagonal - lower * (upper / pivot)
   auto pivotUpdate = nextPivot.getDefiningOp<arith::SubFOp>();
-  auto pivotProduct =
-      pivotUpdate ? matchProduct(pivotUpdate.getRhs()) : std::nullopt;
+  bool pivotMasked, solutionMasked;
+  auto pivotProduct = pivotUpdate
+                          ? matchProduct(pivotUpdate.getRhs(), pivotMasked)
+                          : std::nullopt;
   if (!pivotProduct)
     return false;
   Value ratio, lower, upper;
@@ -4497,7 +4505,8 @@ static bool matchThomasForward(ThomasSweep &sweep, unsigned pivotPosition) {
   auto numerator = division && division.getRhs() == nextPivot
                        ? division.getLhs().getDefiningOp<arith::SubFOp>()
                        : nullptr;
-  auto product = numerator ? matchProduct(numerator.getRhs()) : std::nullopt;
+  auto product = numerator ? matchProduct(numerator.getRhs(), solutionMasked)
+                           : std::nullopt;
   if (!product || (product->first != solution && product->second != solution))
     return false;
   Value rhs = numerator.getLhs();
@@ -4580,6 +4589,7 @@ static bool matchThomasForward(ThomasSweep &sweep, unsigned pivotPosition) {
   sweep.ratio = ratio;
   sweep.nextPivot = nextPivot;
   sweep.nextSolution = nextSolution;
+  sweep.masked = pivotMasked && solutionMasked;
   return true;
 }
 
@@ -4663,7 +4673,8 @@ static bool matchThomasBackward(ThomasSweep &sweep) {
   auto update = solution.getDefiningOp<arith::SubFOp>();
   auto current =
       update ? update.getLhs().getDefiningOp<affine::AffineLoadOp>() : nullptr;
-  auto product = update ? matchProduct(update.getRhs()) : std::nullopt;
+  bool masked;
+  auto product = update ? matchProduct(update.getRhs(), masked) : std::nullopt;
   if (!current || !product || current->getBlock() != body ||
       !current->isBeforeInBlock(store) ||
       !sameElement(current, m, store, m, 0, 1))
@@ -4692,6 +4703,7 @@ static bool matchThomasBackward(ThomasSweep &sweep) {
 
   sweep.backward = backward;
   sweep.solution = solution;
+  sweep.masked &= masked;
   sweep.solutionStore = store;
   return true;
 }
@@ -4805,18 +4817,52 @@ static LogicalResult tryRaisingThomasSweepToStableHLO(
       builder, loc, ValueRange{upper, zeroLevel}, levelAxis);
   Value b = stablehlo::ConcatenateOp::create(
       builder, loc, ValueRange{firstRhs, rhs}, levelAxis);
+  auto slice = [&](Value v, int64_t start, int64_t limit) -> Value {
+    SmallVector<int64_t> starts(levelAxis + 1, 0),
+        limits(withTrailing({limit})), strides(levelAxis + 1, 1);
+    starts[levelAxis] = start;
+    return stablehlo::SliceOpCreate(builder, loc, v, starts, limits, strides);
+  };
+  if (sweep.masked) {
+    // The masked sweep keeps a non-finite diagonal or right-hand side in a
+    // row that no off-diagonal couples to its neighbours, such as an inactive
+    // cell, while the solve would spread it. Such rows are solved as
+    // 1 * x = 0 instead.
+    auto levelsTy = cast<RankedTensorType>(d.getType());
+    auto boolTy = levelsTy.clone(builder.getI1Type());
+    Value zeros = stablehlo::ConstantOp::create(
+        builder, loc, levelsTy, cast<ElementsAttr>(makeAttr(levelsTy, 0)));
+    Value ones = stablehlo::ConstantOp::create(
+        builder, loc, levelsTy, cast<ElementsAttr>(makeAttr(levelsTy, 1)));
+    // dl[k + 1] couples row k + 1 to row k, du[k - 1] row k - 1 to row k.
+    Value dlBelow = stablehlo::ConcatenateOp::create(
+        builder, loc, ValueRange{slice(dl, 1, numLevels), zeroLevel},
+        levelAxis);
+    Value duAbove = stablehlo::ConcatenateOp::create(
+        builder, loc, ValueRange{zeroLevel, slice(du, 0, numIterations)},
+        levelAxis);
+    Value inactive = stablehlo::NotOp::create(
+        builder, loc,
+        stablehlo::AndOp::create(
+            builder, loc,
+            stablehlo::IsFiniteOp::create(builder, loc, boolTy, d),
+            stablehlo::IsFiniteOp::create(builder, loc, boolTy, b)));
+    for (Value coupling : {dl, du, dlBelow, duAbove})
+      inactive = stablehlo::AndOp::create(
+          builder, loc, inactive,
+          stablehlo::CompareOp::create(builder, loc, coupling, zeros,
+                                       stablehlo::ComparisonDirection::EQ));
+    d = stablehlo::SelectOp::create(builder, loc, inactive, ones, d);
+    b = stablehlo::SelectOp::create(builder, loc, inactive, zeros, b);
+  }
   b = stablehlo::ReshapeOpCreate(builder, loc, b, withTrailing({numLevels, 1}));
   auto infoTy = RankedTensorType::get(batchShape, builder.getI32Type());
   auto solve = enzymexla::TridiagonalSolveOp::create(builder, loc, b.getType(),
                                                      infoTy, dl, d, du, b);
   Value solution = stablehlo::ReshapeOpCreate(builder, loc, solve.getX(),
                                               withTrailing({numLevels}));
-  auto levels = [&](int64_t start, int64_t limit) -> Value {
-    SmallVector<int64_t> starts(levelAxis + 1, 0),
-        limits(withTrailing({limit})), strides(levelAxis + 1, 1);
-    starts[levelAxis] = start;
-    return stablehlo::SliceOpCreate(builder, loc, solution, starts, limits,
-                                    strides);
+  auto levels = [&](int64_t start, int64_t limit) {
+    return slice(solution, start, limit);
   };
 
   // The ratios, from a loop over the pivots: the pivot ops of the forward
