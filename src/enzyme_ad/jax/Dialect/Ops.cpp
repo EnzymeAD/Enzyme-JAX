@@ -43,6 +43,7 @@
 
 #include "llvm/ADT/TypeSwitch.h"
 
+#include <limits>
 #include <numeric>
 
 #define DEBUG_TYPE "enzymexla"
@@ -1332,7 +1333,7 @@ WrapOp::inferReturnTypes(MLIRContext * /*context*/,
     return failure();
 
   SmallVector<int64_t> resShape = llvm::to_vector(RT.getShape());
-  if (resShape[adaptor.getDimension()] != -1)
+  if (!ShapedType::isDynamic(resShape[adaptor.getDimension()]))
     resShape[adaptor.getDimension()] += adaptor.getLhs() + adaptor.getRhs();
   inferredReturnTypes.push_back(
       RankedTensorType::get(resShape, RT.getElementType()));
@@ -1372,47 +1373,46 @@ ExtendOp::inferReturnTypes(MLIRContext * /*context*/,
     return failure();
 
   SmallVector<int64_t> resShape = llvm::to_vector(RT.getShape());
-  if (resShape[adaptor.getDimension()] != -1)
+  if (!ShapedType::isDynamic(resShape[adaptor.getDimension()]))
     resShape[adaptor.getDimension()] += adaptor.getLhs() + adaptor.getRhs();
   inferredReturnTypes.push_back(
       RankedTensorType::get(resShape, RT.getElementType()));
   return success();
 }
 
-LogicalResult UpdateWithoutCornersOp::inferReturnTypes(
-    MLIRContext * /*context*/, std::optional<Location> location,
-    ValueRange operands, DictionaryAttr attributes,
-    mlir::PropertyRef properties, RegionRange regions,
-    SmallVectorImpl<Type> &inferredReturnTypes) {
-  UpdateWithoutCornersOpAdaptor adaptor(operands, attributes, properties,
-                                        regions);
-  auto RT = cast<RankedTensorType>(adaptor.getOperand().getType());
-  if (adaptor.getDimensionX() < 0 ||
-      adaptor.getDimensionX() >= RT.getShape().size())
-    return failure();
-  if (adaptor.getDimensionY() < 0 ||
-      adaptor.getDimensionY() >= RT.getShape().size())
-    return failure();
-  if (adaptor.getDimensionX() >= adaptor.getDimensionY())
-    return failure();
-  if (adaptor.getX1() < 0)
-    return failure();
-  if (adaptor.getX2() < 0)
-    return failure();
-  if (adaptor.getX1() >= adaptor.getX2())
-    return failure();
-  if (adaptor.getX2() >= RT.getShape()[adaptor.getDimensionX()])
-    return failure();
-  if (adaptor.getY1() < 0)
-    return failure();
-  if (adaptor.getY2() < 0)
-    return failure();
-  if (adaptor.getY1() >= adaptor.getY2())
-    return failure();
-  if (adaptor.getY2() >= RT.getShape()[adaptor.getDimensionY()])
-    return failure();
+LogicalResult enzymexla::UpdateWithoutCornersOp::verify() {
+  auto tensorType = cast<RankedTensorType>(getOperand().getType());
+  int64_t rank = tensorType.getRank();
+  int64_t dimX = static_cast<int64_t>(getDimensionX());
+  int64_t dimY = static_cast<int64_t>(getDimensionY());
+  if (dimX < 0 || dimX >= rank)
+    return emitOpError("dimensionX (")
+           << dimX << ") out of bounds for tensor of rank " << rank;
+  if (dimY < 0 || dimY >= rank)
+    return emitOpError("dimensionY (")
+           << dimY << ") out of bounds for tensor of rank " << rank;
+  if (dimX >= dimY)
+    return emitOpError("dimensionX (")
+           << dimX << ") must be less than dimensionY (" << dimY << ")";
 
-  inferredReturnTypes.push_back(RT);
+  auto verifyBounds = [&](StringRef axis, int64_t dim, int64_t lo,
+                          int64_t hi) -> LogicalResult {
+    if (lo < 0 || lo >= hi)
+      return emitOpError(axis) << " bounds [" << lo << ", " << hi
+                               << ") must satisfy 0 <= lo < hi";
+    int64_t extent = tensorType.getDimSize(dim);
+    if (!ShapedType::isDynamic(extent) && hi >= extent)
+      return emitOpError(axis)
+             << " upper bound " << hi << " must be less than extent " << extent
+             << " along dimension " << dim;
+    return success();
+  };
+
+  if (failed(verifyBounds("x", dimX, static_cast<int64_t>(getX1()),
+                          static_cast<int64_t>(getX2()))) ||
+      failed(verifyBounds("y", dimY, static_cast<int64_t>(getY1()),
+                          static_cast<int64_t>(getY2()))))
+    return failure();
   return success();
 }
 
@@ -3703,6 +3703,25 @@ OpFoldResult RotateOp::fold(FoldAdaptor adaptor) {
   if (getAmount() == 0) {
     return getOperand();
   }
+  if (auto prev = getOperand().getDefiningOp<RotateOp>();
+      prev && prev.getDimension() == getDimension()) {
+    auto type = dyn_cast<RankedTensorType>(getType());
+    int64_t dim = getDimension();
+    if (type && dim >= 0 && dim < type.getRank() && !type.isDynamicDim(dim)) {
+      int64_t size = type.getDimSize(dim);
+      if (size > 0 && size <= std::numeric_limits<int32_t>::max()) {
+        int64_t amount =
+            ((int64_t(prev.getAmount()) + int64_t(getAmount())) % size + size) %
+            size;
+        if (amount == 0) {
+          return prev.getOperand();
+        }
+        setOperand(prev.getOperand());
+        setAmount(static_cast<int32_t>(amount));
+        return getResult();
+      }
+    }
+  }
   return nullptr;
 }
 
@@ -3717,6 +3736,13 @@ OpFoldResult ExtendOp::fold(FoldAdaptor adaptor) {
   if (getLhs() == 0 && getRhs() == 0) {
     return getOperand();
   }
+  return nullptr;
+}
+
+OpFoldResult UpdateWithoutCornersOp::fold(FoldAdaptor adaptor) {
+  if (getOperand() == getUpdate() &&
+      hasCompatibleSharding(getResult(), getOperand()))
+    return getOperand();
   return nullptr;
 }
 

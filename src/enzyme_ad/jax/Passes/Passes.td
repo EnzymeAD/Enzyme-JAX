@@ -571,6 +571,7 @@ def ConvertPolygeistToLLVM
     "arith::ArithDialect",
     "cf::ControlFlowDialect",
     "scf::SCFDialect",
+    "NVVM::NVVMDialect",
     "ROCDL::ROCDLDialect"
   ];
   let options =
@@ -623,7 +624,16 @@ def DelinearizeIndexingPass : Pass<"delinearize-indexing"> {
 
 
 def LowerKernelPass : Pass<"lower-kernel"> {
-  let summary = "Lower kernel to custom call";
+  let summary = "Lower kernel calls to backend-specific JIT wrappers";
+  let description = [{
+    Lowers `enzymexla.kernel_call` operations to `enzymexla.jit_call` wrappers
+    for the selected `backend` (`cuda` or `cpu`), deduplicating emitted wrappers
+    within each pass invocation. On the `cuda` backend, deduplicates launch
+    wrappers keyed on `(callee, launch dims, shmem, cluster dims)`. On the `cpu`
+    backend, lowers each kernel body into an `affine.parallel` loop over its 6-D
+    grid and block dimensions and deduplicates wrappers keyed on `(callee,
+    launch dims, call-site input types)`.
+  }];
   let dependentDialects = [
     "stablehlo::StablehloDialect",
     "gpu::GPUDialect", 
@@ -631,7 +641,9 @@ def LowerKernelPass : Pass<"lower-kernel"> {
     "affine::AffineDialect",
     "scf::SCFDialect",
     "arith::ArithDialect",
-    "tensor::TensorDialect"
+    "tensor::TensorDialect",
+    "enzymexla::EnzymeXLADialect",
+    "LLVM::LLVMDialect"
   ];
 
   let options = [
@@ -1141,6 +1153,33 @@ def DeduplicateGPUModulesPass
   let dependentDialects = ["gpu::GPUDialect"];
 }
 
+def DemoteGPUIndexBitwidthPass
+    : Pass<"demote-gpu-index-bitwidth", "mlir::gpu::GPUModuleOp"> {
+  let summary = "Use a 32-bit index in GPU modules where it provably cannot "
+                "overflow";
+  let description = [{
+    Sets `index = 32` in the data layout of a `gpu.module` whose `index`
+    values provably fit in a signed 32-bit integer, so that
+    `convert-polygeist-to-llvm` lowers the module's `index` to `i32`.
+
+    The proof runs an integer range analysis over the module. The launch
+    sizes of a kernel are bounded by its `known_block_size` and
+    `known_grid_size` attributes, which `gpu-kernel-outlining` sets from
+    constant launch sizes, or else by the hardware limits; its integer
+    arguments are unbounded. A module keeps its index bitwidth if any of its
+    live `index` values may not fit, if an operation lowers to arithmetic on
+    `index` the analysis does not see (a loop increment, a linearized memory
+    address or an allocation size) that may not fit, or if it contains an
+    operation the pass does not know how a narrower `index` affects.
+  }];
+  let dependentDialects = ["mlir::DLTIDialect"];
+  let options = [
+    Option<"emitRemarks", "emit-remarks", "bool", /*default=*/"false",
+           "Emit a remark on the operation that keeps a GPU module from "
+           "being demoted">
+  ];
+}
+
 def ConvertParallelToGPU1 : Pass<"convert-parallel-to-gpu1"> {
   let summary = "Convert parallel loops to gpu";
   let dependentDialects = ["func::FuncDialect", "LLVM::LLVMDialect", "memref::MemRefDialect", "gpu::GPUDialect", "scf::SCFDialect"];
@@ -1349,6 +1388,12 @@ def OptimizeCommunication : Pass<"optimize-communication"> {
        /*type=*/"int",
        /*default=*/"2",
        /*description=*/"Optimize DUS of concat of slices">,
+       Option<
+       /*C++ variable name=*/"dus_of_pad_comm",
+       /*CLI argument=*/"dus_of_pad_comm",
+       /*type=*/"int",
+       /*default=*/"1",
+       /*description=*/"Decompose narrow sharded DUS of a single-use pad into a fill DUS and an unpadded DUS">,
        Option<
        /*C++ variable name=*/"wrap_to_pad_comm",
        /*CLI argument=*/"wrap_to_pad_comm",
@@ -1779,6 +1824,16 @@ def ConvertAllConstantsToSplattedConstantPass : Pass<"convert-all-constants-to-s
   let summary = "Convert all constants to splatted constants. This is supposed to be used for debugging purposes when dumping the module.";
   let dependentDialects = [
     "stablehlo::StablehloDialect",
+  ];
+}
+
+def AffineParallelReductionsPass : Pass<"affine-parallel-reductions"> {
+  let summary = "Raise atomic accumulations in affine.parallel loops to "
+                "reductions of those loops";
+  let dependentDialects = [
+    "affine::AffineDialect",
+    "arith::ArithDialect",
+    "enzyme::EnzymeDialect",
   ];
 }
 

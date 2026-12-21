@@ -265,8 +265,7 @@ func::FuncOp CreateWrapperUnbatchedFunction(
 
 func::FuncOp CreateWrapperUnbatchedFunction(
     mlir::ModuleOp modOp, PatternRewriter &rewriter, std::string funcName,
-    SmallVector<BatchLiftingMode> batchLiftingModes, Operation *op,
-    std::optional<SmallVector<int64_t>> outShape) {
+    SmallVector<BatchLiftingMode> batchLiftingModes, Operation *op) {
   SmallVector<Type> argTypes;
   for (auto [i, v] : llvm::enumerate(op->getOperands())) {
     if (batchLiftingModes[i] == BatchLiftingMode::CONSTANT) {
@@ -281,7 +280,7 @@ func::FuncOp CreateWrapperUnbatchedFunction(
   SmallVector<Operation *> opList = {op};
   return CreateWrapperUnbatchedFunction(modOp, rewriter, funcName,
                                         batchLiftingModes, opList, std::nullopt,
-                                        outShape, calleeType);
+                                        std::nullopt, calleeType);
 }
 
 func::FuncOp
@@ -568,6 +567,30 @@ void ComputeSliceDimension(ArrayRef<SliceInfo<mlir::stablehlo::SliceOp>> slices,
   return;
 }
 
+static SmallVector<int64_t> prepend(int64_t n, ArrayRef<int64_t> shape) {
+  SmallVector<int64_t> r{n};
+  r.append(shape.begin(), shape.end());
+  return r;
+}
+
+static bool isStaticRankedTensor(Type t) {
+  auto rt = dyn_cast<RankedTensorType>(t);
+  return rt && rt.hasStaticShape();
+}
+
+static bool collectBatchedResultTypes(Operation *op, int64_t batchSize,
+                                      SmallVectorImpl<Type> &out) {
+  out.reserve(op->getNumResults());
+  for (Type resTy : op->getResultTypes()) {
+    if (!isStaticRankedTensor(resTy))
+      return false;
+    auto rankedTy = cast<RankedTensorType>(resTy);
+    out.push_back(RankedTensorType::get(prepend(batchSize, rankedTy.getShape()),
+                                        rankedTy.getElementType()));
+  }
+  return true;
+}
+
 LogicalResult ConcatInsertDimToBatchBase::matchAndRewriteImpl(
     stablehlo::ConcatenateOp concatOp, PatternRewriter &rewriter) const {
   if (concatOp.getNumOperands() <= 1) {
@@ -580,6 +603,7 @@ LogicalResult ConcatInsertDimToBatchBase::matchAndRewriteImpl(
 
   SmallVector<Operation *> concatOpOperands;
   SmallVector<int64_t> extraIntermediateInsertions;
+  unsigned resultIdx = 0;
 
   for (auto [i, v] : llvm::enumerate(concatOp.getOperands())) {
     auto definingOp = v.getDefiningOp();
@@ -609,14 +633,21 @@ LogicalResult ConcatInsertDimToBatchBase::matchAndRewriteImpl(
       return rewriter.notifyMatchFailure(concatOp, "operand is not a valid op");
     }
 
-    auto vdefOp = isValidTargetOp(definingOp->getOperand(0).getDefiningOp());
+    auto innerRes = dyn_cast<OpResult>(definingOp->getOperand(0));
+    auto vdefOp = innerRes ? isValidTargetOp(innerRes.getOwner()) : nullptr;
     if (vdefOp && !::utils::regionsCaptureOnlyConstants(vdefOp))
       vdefOp = nullptr;
     if (!vdefOp) {
       return rewriter.notifyMatchFailure(concatOp, "not a valid target op");
     }
 
-    if (concatOpOperands.size() != 0) {
+    if (concatOpOperands.empty()) {
+      resultIdx = innerRes.getResultNumber();
+    } else {
+      if (innerRes.getResultNumber() != resultIdx) {
+        return rewriter.notifyMatchFailure(concatOp,
+                                           "op results have different indices");
+      }
       if (!::utils::IsEquivalentUpToOperandRenaming(concatOpOperands[0],
                                                     vdefOp)) {
         return rewriter.notifyMatchFailure(concatOp,
@@ -630,6 +661,19 @@ LogicalResult ConcatInsertDimToBatchBase::matchAndRewriteImpl(
     }
 
     concatOpOperands.push_back(vdefOp);
+  }
+
+  if (!llvm::all_of(concatOpOperands[0]->getOperandTypes(),
+                    isStaticRankedTensor)) {
+    return rewriter.notifyMatchFailure(
+        concatOp, "target op has a non-static tensor operand");
+  }
+
+  SmallVector<Type> batchResultTypes;
+  if (!collectBatchedResultTypes(concatOpOperands[0], concatShape[concatDim],
+                                 batchResultTypes)) {
+    return rewriter.notifyMatchFailure(
+        concatOp, "target op has a non-static tensor result");
   }
 
   SmallVector<Value> batchOpOperands;
@@ -646,21 +690,16 @@ LogicalResult ConcatInsertDimToBatchBase::matchAndRewriteImpl(
     outputShape.push_back(concatShape[i]);
   }
 
-  std::optional<SmallVector<int64_t>> explicitReshapeShape;
-  if (!extraIntermediateInsertions.empty()) {
-    explicitReshapeShape = outputShape;
-  }
   auto moduleOp = concatOp->getParentOfType<ModuleOp>();
   func::FuncOp func = ::utils::CreateWrapperUnbatchedFunction(
       moduleOp, rewriter, "enzymexla_unbatched_ConcatInsertDimToBatch_",
-      liftingModes, concatOpOperands[0], explicitReshapeShape);
+      liftingModes, concatOpOperands[0]);
   if (!func)
     return failure();
 
   outputShape.insert(outputShape.begin(), concatShape[concatDim]);
   auto batchOp = enzyme::BatchOp::create(
-      rewriter, concatOp.getLoc(),
-      RankedTensorType::get(outputShape, concatType.getElementType()),
+      rewriter, concatOp.getLoc(), batchResultTypes,
       mlir::FlatSymbolRefAttr::get(concatOp.getContext(), func.getName()),
       ValueRange(batchOpOperands),
       rewriter.getDenseI64ArrayAttr({concatShape[concatDim]}));
@@ -674,8 +713,10 @@ LogicalResult ConcatInsertDimToBatchBase::matchAndRewriteImpl(
     permutation.push_back(i);
   }
 
-  rewriter.replaceOpWithNewOp<stablehlo::TransposeOp>(
-      concatOp, batchOp->getResult(0), permutation);
+  Value batched = stablehlo::ReshapeOpCreate(
+      rewriter, concatOp.getLoc(), batchOp->getResult(resultIdx), outputShape);
+  rewriter.replaceOpWithNewOp<stablehlo::TransposeOp>(concatOp, batched,
+                                                      permutation);
 
   enzyme::batchutils::batchOperationInline(
       rewriter, batchOp, cast<FunctionOpInterface>(func.getOperation()));
@@ -926,21 +967,23 @@ SliceToBatchBase::matchAndRewriteImpl(stablehlo::SliceOp sliceOp,
   auto sortedRelated = mlir::topologicalSort(relatedOpsInRange);
   auto sortedPostOps = mlir::topologicalSort(postOps);
 
-  // Move all ops in order: preOps, then relatedOps, then postOps
-  // Strategy: insert all ops just before rangeEnd in reverse order
+  // Move all ops in order: preOps, then relatedOps, then postOps.
+  // Update blockOrder directly rather than calling rewriter.moveOpBefore so
+  // unrelated ops are not re-queued onto the greedy worklist.
   Operation *insertionPoint = &*rangeEnd;
-  for (Operation *op : llvm::reverse(sortedPostOps)) {
+  auto moveBeforePoint = [&](Operation *op) {
     op->moveBefore(insertionPoint);
+    if (blockOrder)
+      blockOrder->notifyOperationInserted(
+          op, OpBuilder::InsertPoint(block, block->end()));
     insertionPoint = op;
-  }
-  for (Operation *op : llvm::reverse(sortedRelated)) {
-    op->moveBefore(insertionPoint);
-    insertionPoint = op;
-  }
-  for (Operation *op : llvm::reverse(sortedPreOps)) {
-    op->moveBefore(insertionPoint);
-    insertionPoint = op;
-  }
+  };
+  for (Operation *op : llvm::reverse(sortedPostOps))
+    moveBeforePoint(op);
+  for (Operation *op : llvm::reverse(sortedRelated))
+    moveBeforePoint(op);
+  for (Operation *op : llvm::reverse(sortedPreOps))
+    moveBeforePoint(op);
 
   // The last related op is now the insertion point
   rewriter.setInsertionPoint(lastRelatedOp);
@@ -961,7 +1004,7 @@ SliceToBatchBase::matchAndRewriteImpl(stablehlo::SliceOp sliceOp,
   auto moduleOp = sliceOp->getParentOfType<ModuleOp>();
   func::FuncOp func = ::utils::CreateWrapperUnbatchedFunction(
       moduleOp, rewriter, "enzymexla_unbatched_SliceToBatch_", liftingModes,
-      relatedOps[0], std::nullopt);
+      relatedOps[0]);
   if (!func)
     return failure();
 
@@ -1197,7 +1240,6 @@ static bool isSelfLaneCarriedLoad(stablehlo::DynamicSliceOp dsOp,
     dsSliceSizes[argDim] = dsOp.getSliceSizes()[dsDim];
   }
 
-  auto &affineIndexInfo = info.getAffineIndexInfo();
   bool foundDepIndex = false;
   for (auto [dsStart, dusStart, dsSliceSize, dusSliceSize] :
        llvm::zip_equal(dsStartIndices, store->startIndices, dsSliceSizes,
@@ -1207,7 +1249,7 @@ static bool isSelfLaneCarriedLoad(stablehlo::DynamicSliceOp dsOp,
     }
 
     if (!isDirectlyInvariant(whileOp, dsStart) &&
-        affineIndexInfo.contains(dsStart)) {
+        info.getAffineIndexInfo(dsStart)) {
       foundDepIndex = true;
       if (dsSliceSize != 1) {
         return false;
@@ -1260,6 +1302,259 @@ static bool isTransparentForBatching(Operation *op) {
   return isa<stablehlo::ReshapeOp>(op);
 }
 
+// Collect the chain of dynamic_update_slice ops updating `blockArg` up to
+// `returnValue` in execution order (first applied to `blockArg` first).
+static bool
+collectCarriedDUSChain(Block &whileBody, BlockArgument blockArg,
+                       Value returnValue,
+                       SmallVectorImpl<stablehlo::DynamicUpdateSliceOp> &chain,
+                       bool requireSingleChainUse = false) {
+  chain.clear();
+  Value cur = returnValue;
+  while (cur != blockArg) {
+    auto dusOp = cur.getDefiningOp<stablehlo::DynamicUpdateSliceOp>();
+    if (!dusOp || dusOp->getBlock() != &whileBody) {
+      return false;
+    }
+    if (requireSingleChainUse && cur != returnValue && !cur.hasOneUse()) {
+      return false;
+    }
+    chain.push_back(dusOp);
+    cur = dusOp.getOperand();
+  }
+  if (chain.empty()) {
+    return false;
+  }
+  std::reverse(chain.begin(), chain.end());
+  return true;
+}
+
+// Summary of the index range written by one DynamicUpdateSliceOp along a
+// single dimension across all iterations t in [0, numIters - 1].
+struct DUSDimWriteInfo {
+  enum class Kind { Unknown, Constant, Affine, Indirect };
+  Kind kind = Kind::Unknown;
+  int64_t width = 0;
+  // Clamped bounding box [minIdx, maxEnd) of all written coordinates.
+  int64_t minIdx = 0;
+  int64_t maxEnd = 0;
+  // Exact unclamped affine form s(t) = stride * t + base (for Kind::Affine).
+  llvm::APInt stride = llvm::APInt(256, 0, true);
+  llvm::APInt base = llvm::APInt(256, 0, true);
+  bool inBounds = false;
+};
+
+static bool matchLoopConstantInt(stablehlo::WhileOp whileOp, Value v,
+                                 llvm::APInt &constVal) {
+  if (matchPattern(v, m_ConstantInt(&constVal))) {
+    return true;
+  }
+  Value outerValue;
+  return isDirectlyInvariant(whileOp, v, outerValue) &&
+         matchPattern(outerValue, m_ConstantInt(&constVal));
+}
+
+static DUSDimWriteInfo
+classifyDUSDim(stablehlo::DynamicUpdateSliceOp dusOp, int64_t dim,
+               stablehlo::WhileOp whileOp, WhileLoopInfo &info,
+               int64_t indirectDim = -1,
+               std::pair<int64_t, int64_t> indirectMinMax = {0, 0}) {
+  DUSDimWriteInfo result;
+  auto operandTy = dyn_cast<RankedTensorType>(dusOp.getOperand().getType());
+  auto updateTy = dyn_cast<RankedTensorType>(dusOp.getUpdate().getType());
+  if (!operandTy || !updateTy || operandTy.isDynamicDim(dim) ||
+      updateTy.isDynamicDim(dim)) {
+    return result;
+  }
+
+  int64_t dimSize = operandTy.getDimSize(dim);
+  int64_t width = updateTy.getDimSize(dim);
+  if (width <= 0 || width > dimSize) {
+    return result;
+  }
+  result.width = width;
+  int64_t maxStart = dimSize - width;
+
+  if (dim == indirectDim) {
+    result.kind = DUSDimWriteInfo::Kind::Indirect;
+    result.minIdx = indirectMinMax.first;
+    result.maxEnd = indirectMinMax.second + width;
+    result.inBounds = true;
+    return result;
+  }
+
+  Value startIdx = dusOp.getStartIndices()[dim];
+  llvm::APInt constVal;
+  if (matchLoopConstantInt(whileOp, startIdx, constVal)) {
+    unsigned w = std::max<unsigned>(256, constVal.getBitWidth());
+    llvm::APInt c = constVal.sext(w);
+    llvm::APInt zero(w, 0, true);
+    llvm::APInt maxStartAP(w, maxStart, true);
+    llvm::APInt clamped =
+        c.slt(zero) ? zero : (c.sgt(maxStartAP) ? maxStartAP : c);
+    result.kind = DUSDimWriteInfo::Kind::Constant;
+    result.minIdx = clamped.getSExtValue();
+    result.maxEnd = result.minIdx + width;
+    result.inBounds = c.sge(zero) && c.sle(maxStartAP);
+    return result;
+  }
+
+  const auto &affineIndexInfo = info.getAffineIndexInfo();
+  auto it = affineIndexInfo.find(startIdx);
+  if (it != affineIndexInfo.end() && info.isConstant()) {
+    int64_t numIters = info.getConstantNumIters();
+    if (numIters <= 0) {
+      return result;
+    }
+    int64_t lb = info.getConstantStart().value();
+    int64_t step = info.getConstantStep().value();
+    const auto &idxInfo = it->second;
+    unsigned w = std::max<unsigned>(
+        {256, idxInfo.scale.getBitWidth(), idxInfo.offset.getBitWidth()});
+    llvm::APInt scale = idxInfo.scale.sext(w);
+    llvm::APInt offset = idxInfo.offset.sext(w);
+    llvm::APInt stride = scale * llvm::APInt(w, step, true);
+    llvm::APInt base = scale * llvm::APInt(w, lb, true) + offset;
+    llvm::APInt last = base + stride * llvm::APInt(w, numIters - 1, true);
+    llvm::APInt rawMin = base.slt(last) ? base : last;
+    llvm::APInt rawMax = base.sgt(last) ? base : last;
+    llvm::APInt zero(w, 0, true);
+    llvm::APInt maxStartAP(w, maxStart, true);
+    llvm::APInt clampedMin =
+        rawMin.slt(zero) ? zero
+                         : (rawMin.sgt(maxStartAP) ? maxStartAP : rawMin);
+    llvm::APInt clampedMax =
+        rawMax.slt(zero) ? zero
+                         : (rawMax.sgt(maxStartAP) ? maxStartAP : rawMax);
+    result.kind = DUSDimWriteInfo::Kind::Affine;
+    result.minIdx = clampedMin.getSExtValue();
+    result.maxEnd = clampedMax.getSExtValue() + width;
+    result.stride = stride;
+    result.base = base;
+    result.inBounds = rawMin.sge(zero) && rawMax.sle(maxStartAP);
+    return result;
+  }
+
+  return result;
+}
+
+// Returns true if we can prove that for DUS `a` executing before DUS `b` in
+// each iteration, their written intervals along this dimension never overlap
+// with inverted order across iterations: I_a(t_a) ∩ I_b(t_b) = ∅ for all
+// 0 <= t_b < t_a < numIters.
+static bool dimsHaveNoCrossIterConflict(const DUSDimWriteInfo &a,
+                                        const DUSDimWriteInfo &b,
+                                        int64_t numIters) {
+  if (numIters <= 1) {
+    return true;
+  }
+  if (a.kind == DUSDimWriteInfo::Kind::Unknown ||
+      b.kind == DUSDimWriteInfo::Kind::Unknown) {
+    return false;
+  }
+
+  // Disjoint clamped bounding boxes across all iterations.
+  if (a.maxEnd <= b.minIdx || b.maxEnd <= a.minIdx) {
+    return true;
+  }
+
+  if (a.kind == DUSDimWriteInfo::Kind::Affine &&
+      b.kind == DUSDimWriteInfo::Kind::Affine && a.inBounds && b.inBounds) {
+    // Modular disjointness for strided accesses (e.g. 2*i and 2*i + 1).
+    llvm::APInt absSa = a.stride.abs();
+    llvm::APInt absSb = b.stride.abs();
+    if (!absSa.isZero() && !absSb.isZero() && absSa.getActiveBits() <= 63 &&
+        absSb.getActiveBits() <= 63) {
+      int64_t g = static_cast<int64_t>(
+          std::gcd(absSa.getZExtValue(), absSb.getZExtValue()));
+      unsigned w = std::max(a.base.getBitWidth(), b.base.getBitWidth());
+      llvm::APInt diff = b.base.sext(w) - a.base.sext(w);
+      llvm::APInt gAP(w, g, true);
+      llvm::APInt rem = diff.srem(gAP);
+      if (rem.isNegative()) {
+        rem += gAP;
+      }
+      int64_t r = rem.getSExtValue();
+      if (a.width <= r && r + b.width <= g) {
+        return true;
+      }
+    }
+
+    // Equal-stride directional non-overlap for t_b < t_a:
+    // s_a(t_a) - s_b(t_b) = stride * (t_a - t_b) + (base_a - base_b).
+    unsigned w = std::max({a.stride.getBitWidth(), b.stride.getBitWidth(),
+                           a.base.getBitWidth(), b.base.getBitWidth()}) +
+                 2;
+    llvm::APInt sa = a.stride.sext(w);
+    llvm::APInt sb = b.stride.sext(w);
+    if (sa == sb) {
+      llvm::APInt delta = sa + (a.base.sext(w) - b.base.sext(w));
+      if (sa.isStrictlyPositive() && delta.sge(llvm::APInt(w, b.width, true))) {
+        return true;
+      }
+      if (sa.isNegative() && (delta + llvm::APInt(w, a.width, true))
+                                 .sle(llvm::APInt(w, 0, true))) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// Reordering `for t: { dus[0](t); ...; dus[K-1](t); }` into sequential hoisted
+// writes `{ for t: dus[0](t); ...; for t: dus[K-1](t); }` is sound iff for
+// every a < b and t_b < t_a, Box_a(t_a) and Box_b(t_b) are disjoint along at
+// least one dimension.
+static bool
+canReorderDUSChain(ArrayRef<stablehlo::DynamicUpdateSliceOp> chain,
+                   stablehlo::WhileOp whileOp, WhileLoopInfo &info,
+                   ArrayRef<std::pair<int64_t, std::pair<int64_t, int64_t>>>
+                       indirectInfo = {}) {
+  if (chain.size() <= 1) {
+    return true;
+  }
+  if (!info.isConstant()) {
+    return false;
+  }
+  int64_t numIters = info.getConstantNumIters();
+  if (numIters <= 1) {
+    return true;
+  }
+
+  auto firstDus = chain.front();
+  auto rank = cast<RankedTensorType>(firstDus.getOperand().getType()).getRank();
+  SmallVector<SmallVector<DUSDimWriteInfo>> writeInfos(chain.size());
+  for (auto [m, dusOp] : llvm::enumerate(chain)) {
+    int64_t indirectDim = m < indirectInfo.size() ? indirectInfo[m].first : -1;
+    std::pair<int64_t, int64_t> indirectMinMax =
+        m < indirectInfo.size() ? indirectInfo[m].second
+                                : std::pair<int64_t, int64_t>{0, 0};
+    writeInfos[m].reserve(rank);
+    for (int64_t d = 0; d < rank; ++d) {
+      writeInfos[m].push_back(
+          classifyDUSDim(dusOp, d, whileOp, info, indirectDim, indirectMinMax));
+    }
+  }
+
+  for (size_t a = 0; a < chain.size(); ++a) {
+    for (size_t b = a + 1; b < chain.size(); ++b) {
+      bool disjoint = false;
+      for (int64_t d = 0; d < rank; ++d) {
+        if (dimsHaveNoCrossIterConflict(writeInfos[a][d], writeInfos[b][d],
+                                        numIters)) {
+          disjoint = true;
+          break;
+        }
+      }
+      if (!disjoint) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 // The computation a candidate dynamic_slice feeds, grown as far as it can be
 // batched, so that the decision to hoist can be taken over the whole thing
 // rather than one op at a time.
@@ -1278,6 +1573,10 @@ struct HoistableSliceComputation {
         &userOpToSlicesMap;
     SmallPtrSet<Operation *, 8> candidateSliceOps;
     DenseMap<Value, bool> batchableCache;
+    SmallVector<SmallVector<stablehlo::DynamicUpdateSliceOp>>
+        carriedStoreChains;
+    DenseMap<Operation *, size_t> dusToCarriedChain;
+    DenseMap<size_t, bool> carriedChainBatchableCache;
 
     LoopContext(
         stablehlo::WhileOp whileOp, WhileLoopInfo &info,
@@ -1291,6 +1590,58 @@ struct HoistableSliceComputation {
           userOpToSlicesMap(userOpToSlicesMap) {
       for (auto &slice : candidateSlices)
         candidateSliceOps.insert(slice.sliceOp);
+
+      auto &body = whileOp.getBody().front();
+      auto *term = body.getTerminator();
+      if (!term)
+        return;
+      const auto &affineIndexInfo = info.getAffineIndexInfo();
+      for (auto blockArg : body.getArguments()) {
+        unsigned argNum = blockArg.getArgNumber();
+        if (argNum >= term->getNumOperands())
+          continue;
+        SmallVector<stablehlo::DynamicUpdateSliceOp> chain;
+        if (!collectCarriedDUSChain(body, blockArg, term->getOperand(argNum),
+                                    chain, /*requireSingleChainUse=*/true))
+          continue;
+        bool validChain = true;
+        for (auto dusOp : chain) {
+          SmallVector<int64_t> dusDims;
+          for (auto [d, startIndex] :
+               llvm::enumerate(dusOp.getStartIndices())) {
+            if (isDirectlyInvariant(whileOp, startIndex))
+              continue;
+            if (!affineIndexInfo.contains(startIndex)) {
+              validChain = false;
+              break;
+            }
+            dusDims.push_back(d);
+          }
+          if (!validChain || dusDims.empty()) {
+            validChain = false;
+            break;
+          }
+          if (chain.size() > 1) {
+            auto updateTy =
+                dyn_cast<RankedTensorType>(dusOp.getUpdate().getType());
+            if (!updateTy || !info.canHoistOperationFromLoop(dusOp, dusDims) ||
+                llvm::any_of(dusDims, [&](int64_t d) {
+                  return updateTy.getDimSize(d) != 1;
+                })) {
+              validChain = false;
+              break;
+            }
+          }
+        }
+        if (!validChain)
+          continue;
+        if (chain.size() > 1 && !canReorderDUSChain(chain, whileOp, info))
+          continue;
+        size_t chainIdx = carriedStoreChains.size();
+        for (auto dusOp : chain)
+          dusToCarriedChain[dusOp.getOperation()] = chainIdx;
+        carriedStoreChains.push_back(std::move(chain));
+      }
     }
   };
 
@@ -1392,9 +1743,8 @@ struct HoistableSliceComputation {
                                       *invariance)) {
           anyOpRewritten = true;
         }
-      } else if ((dyn_cast<BatchOpInterface>(op) ||
-                  stablehlo::hasTraitElementwise(op)) &&
-                 op->getNumResults() == 1) {
+      } else if (isa<BatchOpInterface>(op) ||
+                 stablehlo::hasTraitElementwise(op)) {
         if (liftOperationByBatching(rewriter, whileOp, slices, op, *info,
                                     *invariance)) {
           anyOpRewritten = true;
@@ -1470,7 +1820,8 @@ private:
     }
 
     if (!isTransparentForBatching(op) &&
-        (avoidBatching(op) || op->getNumResults() != 1)) {
+        (avoidBatching(op) || op->getNumResults() == 0 ||
+         (op->getNumResults() != 1 && !isa<BatchOpInterface>(op)))) {
       return false;
     }
 
@@ -1554,7 +1905,8 @@ private:
     }
 
     if (!isTransparentForBatching(defOp) &&
-        (avoidBatching(defOp) || defOp->getNumResults() != 1)) {
+        (avoidBatching(defOp) ||
+         (defOp->getNumResults() != 1 && !isa<BatchOpInterface>(defOp)))) {
       return false;
     }
 
@@ -1564,46 +1916,41 @@ private:
   }
 
   // A dynamic_update_slice writing this iteration's lane of a loop-carried
-  // buffer straight back to the terminator -- the sink of an array-to-array
-  // map, absorbed so that growth reaches the terminator.
+  // buffer (either directly or as part of a hoistable chain of non-conflicting
+  // stores whose updates are all batchable) back to the terminator -- the sink
+  // of an array-to-array map, absorbed so that growth reaches the terminator.
   bool isCarriedStore(Operation *op) {
-    auto dusOp = dyn_cast<stablehlo::DynamicUpdateSliceOp>(op);
-    if (!dusOp) {
+    auto it = ctx->dusToCarriedChain.find(op);
+    if (it == ctx->dusToCarriedChain.end()) {
       return false;
     }
-
-    auto blockArg = dyn_cast<BlockArgument>(dusOp.getOperand());
-    if (!blockArg || blockArg.getOwner() != &body()) {
-      return false;
+    size_t chainIdx = it->second;
+    const auto &chain = ctx->carriedStoreChains[chainIdx];
+    if (chain.size() == 1) {
+      return true;
     }
-
-    auto *term = body().getTerminator();
-    if (!term || blockArg.getArgNumber() >= term->getNumOperands() ||
-        term->getOperand(blockArg.getArgNumber()) != dusOp.getResult()) {
-      return false;
+    auto batchIt = ctx->carriedChainBatchableCache.find(chainIdx);
+    if (batchIt != ctx->carriedChainBatchableCache.end()) {
+      return batchIt->second;
     }
-
-    auto &affineIndexInfo = info->getAffineIndexInfo();
-    bool foundDepIndex = false;
-    for (Value startIndex : dusOp.getStartIndices()) {
-      if (isDirectlyInvariant(whileOp, startIndex)) {
-        continue;
-      }
-      if (!affineIndexInfo.contains(startIndex)) {
-        return false;
-      }
-      foundDepIndex = true;
-    }
-    return foundDepIndex;
+    bool allBatchable =
+        llvm::all_of(chain, [&](stablehlo::DynamicUpdateSliceOp dus) {
+          return isBatchableValue(dus.getUpdate());
+        });
+    ctx->carriedChainBatchableCache[chainIdx] = allBatchable;
+    return allBatchable;
   }
 
   // Follow `v` through reshapes to see whether it is stored into a carried
   // buffer. Growth normally absorbs such a store, so this only fires when the
   // store itself could not be absorbed.
   bool reachesCarriedStore(Value v) {
-    for (Operation *user : v.getUsers()) {
-      if (isCarriedStore(user)) {
-        return true;
+    for (OpOperand &use : v.getUses()) {
+      Operation *user = use.getOwner();
+      if (auto dusOp = dyn_cast<stablehlo::DynamicUpdateSliceOp>(user)) {
+        if (&use == &dusOp.getUpdateMutable() && isCarriedStore(dusOp)) {
+          return true;
+        }
       }
       if (isTransparentForBatching(user) && user->getNumResults() == 1 &&
           reachesCarriedStore(user->getResult(0))) {
@@ -2521,6 +2868,14 @@ bool liftOperationByBatching(
     PatternRewriter &rewriter, stablehlo::WhileOp whileOp,
     ArrayRef<SliceInfo<stablehlo::DynamicSliceOp>> slices, Operation *op,
     WhileLoopInfo &info, WhileLoopInvariance &invariance) {
+  if (op->use_empty())
+    return false;
+
+  int64_t numIters = info.getConstantNumIters();
+  SmallVector<Type> outputTypes;
+  if (!collectBatchedResultTypes(op, numIters, outputTypes))
+    return false;
+
   auto moduleOp = op->getParentOfType<ModuleOp>();
 
   SmallVector<BatchLiftingMode> batchLiftingModes;
@@ -2555,7 +2910,7 @@ bool liftOperationByBatching(
 
   func::FuncOp func = ::utils::CreateWrapperUnbatchedFunction(
       moduleOp, rewriter, "enzymexla_unbatched_WhileLoopBatchFission_",
-      batchLiftingModes, op, std::nullopt);
+      batchLiftingModes, op);
   if (!func)
     return false;
 
@@ -2575,19 +2930,10 @@ bool liftOperationByBatching(
 
   auto inductionVar = info.getInductionVariable();
 
-  auto resultType = cast<RankedTensorType>(op->getResult(0).getType());
-  auto resultShape = resultType.getShape();
-  SmallVector<int64_t> outputShape(resultShape.size() + 1);
-  outputShape[0] = info.getConstantNumIters();
-  for (int i = 0; i < resultShape.size(); i++)
-    outputShape[i + 1] = resultShape[i];
-
   auto batchOp = enzyme::BatchOp::create(
-      rewriter, whileOp->getLoc(),
-      RankedTensorType::get(outputShape, resultType.getElementType()),
+      rewriter, whileOp->getLoc(), outputTypes,
       mlir::FlatSymbolRefAttr::get(func.getContext(), func.getName()),
-      ValueRange(newOperands),
-      rewriter.getDenseI64ArrayAttr({info.getConstantNumIters()}));
+      ValueRange(newOperands), rewriter.getDenseI64ArrayAttr({numIters}));
 
   rewriter.setInsertionPointAfter(op);
 
@@ -2595,7 +2941,6 @@ bool liftOperationByBatching(
   auto constZero = stablehlo::ConstantOp::create(
       rewriter, whileOp->getLoc(), inductionVarType,
       cast<ElementsAttr>(makeAttr(inductionVarType, 0)));
-  SmallVector<Value> dynamicSliceStarts(outputShape.size(), constZero);
   Value resIndex;
   if (info.isConstantStart() && info.getConstantStart() == 0) {
     resIndex = info.getInductionVariable();
@@ -2608,19 +2953,22 @@ bool liftOperationByBatching(
     resIndex = stablehlo::DivOp::create(rewriter, whileOp->getLoc(), resIndex,
                                         info.getStep(rewriter));
   }
-  dynamicSliceStarts[0] = resIndex;
 
-  SmallVector<int64_t> dynamicSliceSizes(outputShape.begin(),
-                                         outputShape.end());
-  dynamicSliceSizes[0] = 1;
-
-  auto dynamicSlice = stablehlo::DynamicSliceOpCreate(
-      rewriter, whileOp->getLoc(), batchOp->getResult(0), dynamicSliceStarts,
-      dynamicSliceSizes);
-  auto newReshape = stablehlo::ReshapeOpCreate(
-      rewriter, whileOp->getLoc(), dynamicSlice,
-      cast<ShapedType>(op->getResult(0).getType()).getShape());
-  rewriter.replaceOp(op, newReshape);
+  for (auto [origRes, batchedRes] :
+       llvm::zip_equal(op->getResults(), batchOp->getResults())) {
+    if (origRes.use_empty())
+      continue;
+    auto origShape = cast<RankedTensorType>(origRes.getType()).getShape();
+    SmallVector<Value> dynamicSliceStarts(origShape.size() + 1, constZero);
+    dynamicSliceStarts[0] = resIndex;
+    auto dynamicSlice = stablehlo::DynamicSliceOpCreate(
+        rewriter, whileOp->getLoc(), batchedRes, dynamicSliceStarts,
+        prepend(1, origShape));
+    auto newReshape = stablehlo::ReshapeOpCreate(rewriter, whileOp->getLoc(),
+                                                 dynamicSlice, origShape);
+    rewriter.replaceAllUsesWith(origRes, newReshape);
+  }
+  rewriter.eraseOp(op);
   // `op` is gone and new ops now live in the body: the invariance memo must
   // not be read against them.
   invariance.invalidate();
@@ -2693,16 +3041,40 @@ mlir::LogicalResult WhileElementwiseReductionToReduce::matchAndRewriteImpl(
 mlir::LogicalResult
 RemoveLoopCarriedDependenciesFromWhileLoadOperations::matchAndRewriteImpl(
     stablehlo::WhileOp whileOp, PatternRewriter &rewriter) const {
-  auto info = WhileLoopInfo(whileOp);
-  auto computeInfoSuccess = info.computeInfo();
-  if (computeInfoSuccess.failed()) {
-    return computeInfoSuccess;
-  }
-
   auto &whileBody = whileOp.getBody().front();
   auto *term = whileBody.getTerminator();
   if (!term) {
     return failure();
+  }
+
+  // First collect loop-carried arguments fed back via a DynamicUpdateSliceOp
+  // chain so loops with no carried stores skip WhileLoopInfo entirely.
+  unsigned numArgs =
+      std::min<unsigned>({whileBody.getNumArguments(), term->getNumOperands(),
+                          whileOp.getNumOperands()});
+  SmallVector<std::pair<unsigned, Operation *>, 4> carriedArgs;
+  for (unsigned argNum = 0; argNum < numArgs; ++argNum) {
+    BlockArgument blockArg = whileBody.getArgument(argNum);
+    Operation *cur = term->getOperand(argNum).getDefiningOp();
+    while (auto dusOp =
+               dyn_cast_or_null<stablehlo::DynamicUpdateSliceOp>(cur)) {
+      if (dusOp->getBlock() != &whileBody)
+        break;
+      if (dusOp.getOperand() == blockArg) {
+        carriedArgs.push_back({argNum, dusOp});
+        break;
+      }
+      cur = dusOp.getOperand().getDefiningOp();
+    }
+  }
+  if (carriedArgs.empty()) {
+    return failure();
+  }
+
+  auto info = WhileLoopInfo(whileOp);
+  auto computeInfoSuccess = info.computeInfo();
+  if (computeInfoSuccess.failed()) {
+    return computeInfoSuccess;
   }
 
   struct RewriteCandidate {
@@ -2710,63 +3082,19 @@ RemoveLoopCarriedDependenciesFromWhileLoadOperations::matchAndRewriteImpl(
     SmallVector<int64_t> permutation;
   };
 
-  llvm::MapVector<unsigned, SmallVector<RewriteCandidate>> candidatesByArg;
   CarriedStoreCache carriedStores;
-
-  whileBody.walk([&](stablehlo::DynamicSliceOp dsOp) {
-    SmallVector<int64_t> permutation;
-    unsigned argNum;
-    if (isSelfLaneCarriedLoad(dsOp, whileOp, info, &permutation, &argNum,
-                              &carriedStores)) {
-      candidatesByArg[argNum].push_back({dsOp, std::move(permutation)});
-    }
-    return WalkResult::advance();
-  });
-
-  if (candidatesByArg.empty()) {
-    return failure();
-  }
-
   bool anyOpRewritten = false;
 
-  for (auto &[argNum, candidates] : candidatesByArg) {
-    if (argNum >= whileBody.getNumArguments() ||
-        argNum >= term->getNumOperands() ||
-        argNum >= whileOp.getNumOperands()) {
-      continue;
-    }
+  for (auto [argNum, baseDus] : carriedArgs) {
     BlockArgument blockArg = whileBody.getArgument(argNum);
 
-    // Find the base DynamicUpdateSliceOp in the terminator's update chain.
-    Operation *baseDus = nullptr;
-    Operation *cur = term->getOperand(argNum).getDefiningOp();
-    while (auto dusOp =
-               dyn_cast_or_null<stablehlo::DynamicUpdateSliceOp>(cur)) {
-      if (dusOp->getBlock() != &whileBody)
-        break;
-      if (dusOp.getOperand() == blockArg) {
-        baseDus = dusOp;
-        break;
-      }
-      cur = dusOp.getOperand().getDefiningOp();
-    }
-
-    if (!baseDus) {
-      continue;
-    }
-
-    DenseSet<Operation *> candidateDsOps;
-    for (auto &cand : candidates) {
-      candidateDsOps.insert(cand.dsOp.getOperation());
-    }
-
     // Verify that every use of blockArg (and any intermediate TransposeOps)
-    // is either the baseDus update operand or one of the candidate self-lane
-    // loads. If blockArg has any other use, it carries a cross-iteration
-    // dependency or other reference that cannot be eliminated, so reading
-    // from the loop operand would force a buffer copy without removing the
-    // loop-carried dependency.
+    // is either the baseDus update operand or a self-lane load. If blockArg
+    // has any other use, it carries a cross-iteration dependency or other
+    // reference that cannot be eliminated, so reading from the loop operand
+    // would force a buffer copy without removing the loop-carried dependency.
     bool allUsesAreBypassed = true;
+    SmallVector<RewriteCandidate> candidates;
     SmallVector<Value> worklist = {blockArg};
     DenseSet<Value> visited = {blockArg};
 
@@ -2790,8 +3118,15 @@ RemoveLoopCarriedDependenciesFromWhileLoadOperations::matchAndRewriteImpl(
           }
         }
         if (auto dsOp = dyn_cast<stablehlo::DynamicSliceOp>(user)) {
-          if (use.getOperandNumber() == 0 && candidateDsOps.contains(dsOp)) {
-            continue;
+          if (use.getOperandNumber() == 0) {
+            SmallVector<int64_t> permutation;
+            unsigned dsArgNum;
+            if (isSelfLaneCarriedLoad(dsOp, whileOp, info, &permutation,
+                                      &dsArgNum, &carriedStores) &&
+                dsArgNum == argNum) {
+              candidates.push_back({dsOp, std::move(permutation)});
+              continue;
+            }
           }
         }
         allUsesAreBypassed = false;
@@ -2802,7 +3137,7 @@ RemoveLoopCarriedDependenciesFromWhileLoadOperations::matchAndRewriteImpl(
       }
     }
 
-    if (!allUsesAreBypassed) {
+    if (!allUsesAreBypassed || candidates.empty()) {
       continue;
     }
 
@@ -2856,274 +3191,342 @@ WhileIsCopySimplify::matchAndRewriteImpl(stablehlo::WhileOp whileOp,
   bool anyOpRewritten = false;
   SmallVector<std::tuple<enzyme::BatchOp, func::FuncOp>> batchOps;
 
+  struct DUSHoistPlan {
+    stablehlo::DynamicUpdateSliceOp dusOp;
+    SmallVector<int64_t> dusInductionVarDims;
+    int64_t indirectDim = -1;
+    stablehlo::DynamicSliceOp indexSlice = nullptr;
+    SmallVector<int64_t> indexInductionDims;
+    std::pair<int64_t, int64_t> indirectMinMax = {0, 0};
+    bool isInvariantUpdate = false;
+    Value invariantOuterValue = nullptr;
+    SmallVector<Operation *> invariantCanBeHoisted;
+    SmallVector<Operation *> updateChain;
+    stablehlo::DynamicSliceOp dsOp = nullptr;
+    SmallVector<int64_t> dsInductionVarDims;
+  };
+
   for (auto [idx, returnValue] : llvm::enumerate(returnOp.getOperands())) {
-    auto dusOp = returnValue.getDefiningOp<stablehlo::DynamicUpdateSliceOp>();
-    if (!dusOp) {
-      continue;
-    }
-
-    // check if operand is a loop caried variable
-    auto blockArg = dyn_cast<BlockArgument>(dusOp.getOperand());
-    if (!blockArg || blockArg.getOwner() != &whileBody ||
-        blockArg.getArgNumber() != idx) {
-      continue;
-    }
-
     if (whileOp.getResult(idx).getUses().empty()) {
       continue;
     }
 
-    auto &affineIndexInfo = info.getAffineIndexInfo();
-    auto dusInductionVarDims =
-        getInductionVariableDimension(dusOp, affineIndexInfo, whileOp, info);
-    Value indirectScatterIndices;
-    if (dusInductionVarDims.empty()) {
-      // Handle a common non-contiguous copy idiom:
-      //
-      //   dst[index_table[iv]] = src[iv]
-      //
-      // The destination index is not affine, so it cannot be raised as one
-      // large dynamic_update_slice.  If the index table is a constant set of
-      // unique indices, hoist its per-iteration load and use it to build a
-      // scatter instead.  Requiring uniqueness preserves the sequential
-      // overwrite semantics of the original loop.
-      int64_t indirectDim = -1;
-      stablehlo::DynamicSliceOp indexSlice;
-      for (auto [dim, startIndex] : llvm::enumerate(dusOp.getStartIndices())) {
-        if (isDirectlyInvariant(whileOp, startIndex))
-          continue;
-        if (indirectDim != -1) {
-          indirectDim = -1;
-          break;
-        }
-
-        Value indexValue = startIndex;
-        if (auto reshape = indexValue.getDefiningOp<stablehlo::ReshapeOp>())
-          indexValue = reshape.getOperand();
-        indexSlice = indexValue.getDefiningOp<stablehlo::DynamicSliceOp>();
-        if (!indexSlice)
-          break;
-        indirectDim = dim;
-      }
-
-      DenseElementsAttr indexTable;
-      if (indirectDim >= 0 && indexSlice &&
-          matchPattern(indexSlice.getOperand(), m_Constant(&indexTable)) &&
-          indexTable.getNumElements() ==
-              static_cast<size_t>(info.getConstantNumIters())) {
-        llvm::SmallDenseSet<APInt> seenIndices;
-        bool allUniqueAndInBounds = true;
-        int64_t maxIndex = cast<RankedTensorType>(dusOp.getOperand().getType())
-                               .getDimSize(indirectDim) -
-                           cast<RankedTensorType>(dusOp.getUpdate().getType())
-                               .getDimSize(indirectDim);
-        for (APInt index : indexTable.getValues<APInt>()) {
-          if (index.isNegative() || index.getSExtValue() > maxIndex ||
-              !seenIndices.insert(index).second) {
-            allUniqueAndInBounds = false;
-            break;
-          }
-        }
-
-        auto indexInductionDims = getInductionVariableDimension(
-            indexSlice, affineIndexInfo, whileOp, info);
-        if (allUniqueAndInBounds && indexInductionDims.size() == 1 &&
-            info.canHoistOperationFromLoop(indexSlice, indexInductionDims)) {
-          rewriter.setInsertionPoint(whileOp);
-          if (info.hoistOperationFromLoop(rewriter, indexSlice.getOperand(),
-                                          indexSlice, indexInductionDims,
-                                          indirectScatterIndices)) {
-            indirectScatterIndices = stablehlo::ReshapeOpCreate(
-                rewriter, whileOp.getLoc(), indirectScatterIndices,
-                {info.getConstantNumIters(), 1});
-            dusInductionVarDims.push_back(indirectDim);
-          }
-        }
-      }
-    }
-
-    if (dusInductionVarDims.empty() ||
-        (!indirectScatterIndices &&
-         !info.canHoistOperationFromLoop(dusOp, dusInductionVarDims))) {
+    auto blockArg = whileBody.getArgument(idx);
+    SmallVector<stablehlo::DynamicUpdateSliceOp> dusChain;
+    if (!collectCarriedDUSChain(whileBody, blockArg, returnValue, dusChain)) {
       continue;
     }
 
-    Value newDUSUpdate;
-    SmallVector<Operation *> canBeHoisted;
-    Value outerValue;
-    auto origUpdate = dusOp.getUpdate();
-    if (invariance.isConstantAcrossIterations(origUpdate, outerValue,
-                                              canBeHoisted)) {
-      RankedTensorType origUpdateTy = origUpdate.getType();
-      if (llvm::any_of(dusInductionVarDims, [&](auto i) {
-            return origUpdateTy.getDimSize(i) != 1;
-          })) {
-        continue;
-      }
+    // Phase 1: validate every DUS in the chain before creating any IR.
+    SmallVector<DUSHoistPlan, 4> plans;
+    plans.reserve(dusChain.size());
+    bool allValid = true;
+    for (auto dusOp : dusChain) {
+      DUSHoistPlan plan;
+      plan.dusOp = dusOp;
+      plan.dusInductionVarDims =
+          getInductionVariableDimension(dusOp, whileOp, info);
 
-      anyOpRewritten = true;
-      if (outerValue) {
-        newDUSUpdate = outerValue;
-      } else {
-        DenseMap<Value, SmallVector<Operation *>> hoistMap;
-        hoistMap[origUpdate] = canBeHoisted;
-        DenseMap<Value, Value> hoistedValues;
-        hoistChainOfOps(hoistMap, rewriter, whileOp, info, hoistedValues);
-        newDUSUpdate = hoistedValues[origUpdate];
-      }
+      if (plan.dusInductionVarDims.empty()) {
+        // Handle a common non-contiguous copy idiom:
+        //
+        //   dst[index_table[iv]] = src[iv]
+        //
+        // The destination index is not affine, so it cannot be raised as one
+        // large dynamic_update_slice.  If the index table is a constant set of
+        // unique indices, hoist its per-iteration load and use it to build a
+        // scatter instead.  Requiring uniqueness preserves the sequential
+        // overwrite semantics of the original loop.
+        int64_t indirectDim = -1;
+        stablehlo::DynamicSliceOp indexSlice;
+        for (auto [dim, startIndex] :
+             llvm::enumerate(dusOp.getStartIndices())) {
+          if (isDirectlyInvariant(whileOp, startIndex))
+            continue;
+          if (indirectDim != -1) {
+            indirectDim = -1;
+            break;
+          }
 
-      SmallVector<int64_t> newUpdateShapeWithoutIndVarDims;
-      for (auto [i, sz] : llvm::enumerate(
-               cast<RankedTensorType>(newDUSUpdate.getType()).getShape())) {
-        if (llvm::is_contained(dusInductionVarDims, i)) {
-          continue;
-        }
-        newUpdateShapeWithoutIndVarDims.push_back(sz);
-      }
-
-      newDUSUpdate =
-          stablehlo::ReshapeOpCreate(rewriter, whileOp.getLoc(), newDUSUpdate,
-                                     newUpdateShapeWithoutIndVarDims);
-
-      auto newDusUpdateTy = cast<RankedTensorType>(newDUSUpdate.getType());
-      SmallVector<int64_t> mapping(newDusUpdateTy.getRank());
-      std::iota(mapping.begin(), mapping.end(), 1);
-
-      auto newUpdateShape = llvm::to_vector(newDusUpdateTy.getShape());
-      newUpdateShape.insert(newUpdateShape.begin(), info.getConstantNumIters());
-
-      newDUSUpdate = stablehlo::BroadcastInDimOp::create(
-          rewriter, whileOp.getLoc(),
-          RankedTensorType::get(newUpdateShape,
-                                newDusUpdateTy.getElementType()),
-          newDUSUpdate, rewriter.getDenseI64ArrayAttr(mapping));
-    } else {
-      auto updateChainOrNone = extractValidUpdateChain(rewriter, dusOp, whileOp,
-                                                       affineIndexInfo, info);
-      if (!updateChainOrNone.has_value()) {
-        continue;
-      }
-
-      auto updateChain = updateChainOrNone.value();
-      if (updateChain.empty()) {
-        continue;
-      }
-
-      auto dsOp = dyn_cast<stablehlo::DynamicSliceOp>(updateChain.back());
-      auto dsInductionVarDims =
-          getInductionVariableDimension(dsOp, affineIndexInfo, whileOp, info);
-      if (dsInductionVarDims.empty() ||
-          !info.canHoistOperationFromLoop(dsOp, dsInductionVarDims)) {
-        continue;
-      }
-
-      anyOpRewritten = true;
-
-      rewriter.setInsertionPoint(whileOp);
-      Value dsResult;
-      auto successfulHoist = info.hoistOperationFromLoop(
-          rewriter, dsOp.getOperand(), dsOp, dsInductionVarDims, dsResult);
-      if (!successfulHoist) {
-        return failure(); // can happen if user is doing an out of bounds access
-      }
-      auto dsResTy = cast<RankedTensorType>(dsResult.getType());
-
-      // move the induction var to the front
-      SmallVector<int64_t> dsPerm;
-      dsPerm.push_back(dsInductionVarDims[0]);
-      for (size_t i = 0; i < dsResTy.getRank(); i++) {
-        if (dsInductionVarDims[0] != i) {
-          dsPerm.push_back(i);
-        }
-      }
-
-      dsResult =
-          stablehlo::TransposeOp::create(rewriter, whileOp.getLoc(), dsResult,
-                                         rewriter.getDenseI64ArrayAttr(dsPerm));
-
-      SmallVector<Operation *> opList;
-      for (size_t i = updateChain.size() - 2; i >= 1; i--) {
-        opList.push_back(updateChain[i]);
-      }
-
-      auto fnInTy =
-          removeBatchedDims(dsOp.getResult().getType(), dsInductionVarDims);
-      auto fnOutTy =
-          removeBatchedDims(dusOp.getUpdate().getType(), dusInductionVarDims);
-
-      if (opList.empty()) {
-        auto resShape = llvm::to_vector(fnOutTy.getShape());
-        resShape.insert(resShape.begin(), info.getConstantNumIters());
-        newDUSUpdate = stablehlo::ReshapeOpCreate(rewriter, whileOp.getLoc(),
-                                                  dsResult, resShape);
-      } else {
-        auto funcOp = ::utils::CreateWrapperUnbatchedFunction(
-            modOp, rewriter, "__enzymexla__copy_inside_while_loop_", opList,
-            fnInTy, fnOutTy,
-            llvm::to_vector(
-                cast<RankedTensorType>(dsOp.getResult().getType()).getShape()),
-            llvm::to_vector(fnOutTy.getShape()));
-        if (!funcOp) {
-          continue;
+          Value indexValue = startIndex;
+          if (auto reshape = indexValue.getDefiningOp<stablehlo::ReshapeOp>())
+            indexValue = reshape.getOperand();
+          indexSlice = indexValue.getDefiningOp<stablehlo::DynamicSliceOp>();
+          if (!indexSlice)
+            break;
+          indirectDim = dim;
         }
 
-        auto dusOpUpdateTy =
-            cast<RankedTensorType>(dusOp.getUpdate().getType());
+        DenseElementsAttr indexTable;
+        if (indirectDim >= 0 && indexSlice &&
+            matchPattern(indexSlice.getOperand(), m_Constant(&indexTable)) &&
+            indexTable.getNumElements() ==
+                static_cast<size_t>(info.getConstantNumIters())) {
+          llvm::SmallDenseSet<APInt> seenIndices;
+          bool allUniqueAndInBounds = true;
+          int64_t maxIndex =
+              cast<RankedTensorType>(dusOp.getOperand().getType())
+                  .getDimSize(indirectDim) -
+              cast<RankedTensorType>(dusOp.getUpdate().getType())
+                  .getDimSize(indirectDim);
+          int64_t minVal = std::numeric_limits<int64_t>::max();
+          int64_t maxVal = std::numeric_limits<int64_t>::min();
+          for (APInt index : indexTable.getValues<APInt>()) {
+            int64_t v = index.getSExtValue();
+            if (index.isNegative() || v > maxIndex ||
+                !seenIndices.insert(index).second) {
+              allUniqueAndInBounds = false;
+              break;
+            }
+            minVal = std::min(minVal, v);
+            maxVal = std::max(maxVal, v);
+          }
 
-        SmallVector<int64_t> dusOpUpdateShapePreTranspose = {
-            info.getConstantNumIters()};
-        for (auto [i, sz] : llvm::enumerate(dusOpUpdateTy.getShape())) {
-          if (!llvm::is_contained(dusInductionVarDims, i)) {
-            dusOpUpdateShapePreTranspose.push_back(sz);
+          auto indexInductionDims =
+              getInductionVariableDimension(indexSlice, whileOp, info);
+          if (allUniqueAndInBounds && indexInductionDims.size() == 1 &&
+              info.canHoistOperationFromLoop(indexSlice.getOperand(),
+                                             indexSlice, indexInductionDims)) {
+            plan.indirectDim = indirectDim;
+            plan.indexSlice = indexSlice;
+            plan.indexInductionDims = std::move(indexInductionDims);
+            plan.indirectMinMax = {minVal, maxVal};
+            plan.dusInductionVarDims.push_back(indirectDim);
           }
         }
-        auto batchOpOutTy = RankedTensorType::get(
-            dusOpUpdateShapePreTranspose, dusOpUpdateTy.getElementType());
+      }
 
-        auto batchOp = enzyme::BatchOp::create(
-            rewriter, whileOp.getLoc(), batchOpOutTy, funcOp.getSymName(),
-            ValueRange(dsResult),
-            rewriter.getDenseI64ArrayAttr({info.getConstantNumIters()}));
-        batchOps.push_back({batchOp, funcOp});
+      if (plan.dusInductionVarDims.empty() ||
+          (!plan.indexSlice &&
+           !info.canHoistOperationFromLoop(dusOp, plan.dusInductionVarDims))) {
+        allValid = false;
+        break;
+      }
 
-        newDUSUpdate = batchOp.getResult(0);
+      auto origUpdate = dusOp.getUpdate();
+      RankedTensorType origUpdateTy = origUpdate.getType();
+      if (llvm::any_of(plan.dusInductionVarDims, [&](auto i) {
+            return origUpdateTy.getDimSize(i) != 1;
+          })) {
+        allValid = false;
+        break;
+      }
+
+      if (invariance.isConstantAcrossIterations(origUpdate,
+                                                plan.invariantOuterValue,
+                                                plan.invariantCanBeHoisted)) {
+        plan.isInvariantUpdate = true;
+      } else {
+        auto updateChainOrNone =
+            extractValidUpdateChain(rewriter, dusOp, whileOp, info);
+        if (!updateChainOrNone.has_value() || updateChainOrNone->empty()) {
+          allValid = false;
+          break;
+        }
+        plan.updateChain = std::move(*updateChainOrNone);
+        plan.dsOp =
+            dyn_cast<stablehlo::DynamicSliceOp>(plan.updateChain.back());
+        if (!plan.dsOp) {
+          allValid = false;
+          break;
+        }
+        plan.dsInductionVarDims =
+            getInductionVariableDimension(plan.dsOp, whileOp, info);
+        if (plan.dsInductionVarDims.empty() ||
+            !info.canHoistOperationFromLoop(plan.dsOp.getOperand(), plan.dsOp,
+                                            plan.dsInductionVarDims)) {
+          allValid = false;
+          break;
+        }
+      }
+
+      plans.push_back(std::move(plan));
+    }
+
+    if (!allValid) {
+      continue;
+    }
+
+    if (plans.size() > 1) {
+      SmallVector<std::pair<int64_t, std::pair<int64_t, int64_t>>> indirectInfo;
+      indirectInfo.reserve(plans.size());
+      for (const auto &plan : plans) {
+        indirectInfo.push_back({plan.indirectDim, plan.indirectMinMax});
+      }
+      if (!canReorderDUSChain(dusChain, whileOp, info, indirectInfo)) {
+        continue;
       }
     }
 
-    Value newDUS;
-    if (indirectScatterIndices) {
-      auto operandTy =
-          cast<RankedTensorType>(whileOp.getOperands()[idx].getType());
-      auto updateTy = cast<RankedTensorType>(newDUSUpdate.getType());
-      SmallVector<int64_t> updateWindowDims(updateTy.getRank() - 1);
-      std::iota(updateWindowDims.begin(), updateWindowDims.end(), 1);
+    // Phase 2: hoist all DUS operations in the chain sequentially before
+    // `whileOp`.
+    Value curTensor = whileOp.getOperands()[idx];
+    for (auto &plan : plans) {
+      rewriter.setInsertionPoint(whileOp);
+      auto dusOp = plan.dusOp;
 
-      auto scatter = stablehlo::ScatterOp::create(
-          rewriter, dusOp.getLoc(), ValueRange{whileOp.getOperands()[idx]},
-          indirectScatterIndices, ValueRange{newDUSUpdate},
-          stablehlo::ScatterDimensionNumbersAttr::get(
-              dusOp.getContext(), updateWindowDims, dusInductionVarDims,
-              /*inputBatchingDims=*/{}, /*scatterIndicesBatchingDims=*/{},
-              dusInductionVarDims, /*indexVectorDim=*/1),
-          /*indicesAreSorted=*/false, /*uniqueIndices=*/true);
-      Block *updateBody = rewriter.createBlock(
-          &scatter.getUpdateComputation(), {},
-          {RankedTensorType::get({}, operandTy.getElementType()),
-           RankedTensorType::get({}, operandTy.getElementType())},
-          {dusOp.getLoc(), dusOp.getLoc()});
-      rewriter.setInsertionPointToStart(updateBody);
-      stablehlo::ReturnOp::create(rewriter, dusOp.getLoc(),
-                                  updateBody->getArgument(1));
-      newDUS = scatter.getResult(0);
-    } else {
-      bool successfulHoist = info.hoistOperationFromLoop(
-          rewriter, whileOp.getOperands()[idx], newDUSUpdate, dusOp,
-          dusInductionVarDims, newDUS);
-      if (!successfulHoist)
-        return failure();
+      Value indirectScatterIndices;
+      if (plan.indexSlice) {
+        bool ok = info.hoistOperationFromLoop(
+            rewriter, plan.indexSlice.getOperand(), plan.indexSlice,
+            plan.indexInductionDims, indirectScatterIndices);
+        assert(ok && "pre-validated indexSlice hoist failed");
+        (void)ok;
+        indirectScatterIndices = stablehlo::ReshapeOpCreate(
+            rewriter, whileOp.getLoc(), indirectScatterIndices,
+            {info.getConstantNumIters(), 1});
+      }
+
+      Value newDUSUpdate;
+      auto origUpdate = dusOp.getUpdate();
+      if (plan.isInvariantUpdate) {
+        if (plan.invariantOuterValue) {
+          newDUSUpdate = plan.invariantOuterValue;
+        } else {
+          DenseMap<Value, SmallVector<Operation *>> hoistMap;
+          hoistMap[origUpdate] = plan.invariantCanBeHoisted;
+          DenseMap<Value, Value> hoistedValues;
+          hoistChainOfOps(hoistMap, rewriter, whileOp, info, hoistedValues);
+          newDUSUpdate = hoistedValues[origUpdate];
+        }
+
+        SmallVector<int64_t> newUpdateShapeWithoutIndVarDims;
+        for (auto [i, sz] : llvm::enumerate(
+                 cast<RankedTensorType>(newDUSUpdate.getType()).getShape())) {
+          if (llvm::is_contained(plan.dusInductionVarDims, i)) {
+            continue;
+          }
+          newUpdateShapeWithoutIndVarDims.push_back(sz);
+        }
+
+        newDUSUpdate =
+            stablehlo::ReshapeOpCreate(rewriter, whileOp.getLoc(), newDUSUpdate,
+                                       newUpdateShapeWithoutIndVarDims);
+
+        auto newDusUpdateTy = cast<RankedTensorType>(newDUSUpdate.getType());
+        SmallVector<int64_t> mapping(newDusUpdateTy.getRank());
+        std::iota(mapping.begin(), mapping.end(), 1);
+
+        auto newUpdateShape = llvm::to_vector(newDusUpdateTy.getShape());
+        newUpdateShape.insert(newUpdateShape.begin(),
+                              info.getConstantNumIters());
+
+        newDUSUpdate = stablehlo::BroadcastInDimOp::create(
+            rewriter, whileOp.getLoc(),
+            RankedTensorType::get(newUpdateShape,
+                                  newDusUpdateTy.getElementType()),
+            newDUSUpdate, rewriter.getDenseI64ArrayAttr(mapping));
+      } else {
+        Value dsResult;
+        bool successfulHoist = info.hoistOperationFromLoop(
+            rewriter, plan.dsOp.getOperand(), plan.dsOp,
+            plan.dsInductionVarDims, dsResult);
+        assert(successfulHoist && "pre-validated dsOp hoist failed");
+        (void)successfulHoist;
+        auto dsResTy = cast<RankedTensorType>(dsResult.getType());
+
+        // move the induction var to the front
+        SmallVector<int64_t> dsPerm;
+        dsPerm.push_back(plan.dsInductionVarDims[0]);
+        for (size_t i = 0; i < dsResTy.getRank(); i++) {
+          if (plan.dsInductionVarDims[0] != i) {
+            dsPerm.push_back(i);
+          }
+        }
+
+        dsResult = stablehlo::TransposeOp::create(
+            rewriter, whileOp.getLoc(), dsResult,
+            rewriter.getDenseI64ArrayAttr(dsPerm));
+
+        SmallVector<Operation *> opList;
+        for (size_t i = plan.updateChain.size() - 2; i >= 1; i--) {
+          opList.push_back(plan.updateChain[i]);
+        }
+
+        auto fnInTy = removeBatchedDims(plan.dsOp.getResult().getType(),
+                                        plan.dsInductionVarDims);
+        auto fnOutTy = removeBatchedDims(dusOp.getUpdate().getType(),
+                                         plan.dusInductionVarDims);
+
+        if (opList.empty()) {
+          auto resShape = llvm::to_vector(fnOutTy.getShape());
+          resShape.insert(resShape.begin(), info.getConstantNumIters());
+          newDUSUpdate = stablehlo::ReshapeOpCreate(rewriter, whileOp.getLoc(),
+                                                    dsResult, resShape);
+        } else {
+          auto funcOp = ::utils::CreateWrapperUnbatchedFunction(
+              modOp, rewriter, "__enzymexla__copy_inside_while_loop_", opList,
+              fnInTy, fnOutTy,
+              llvm::to_vector(
+                  cast<RankedTensorType>(plan.dsOp.getResult().getType())
+                      .getShape()),
+              llvm::to_vector(fnOutTy.getShape()));
+          assert(funcOp && "unexpected capture in copy update chain");
+
+          auto dusOpUpdateTy =
+              cast<RankedTensorType>(dusOp.getUpdate().getType());
+
+          SmallVector<int64_t> dusOpUpdateShapePreTranspose = {
+              info.getConstantNumIters()};
+          for (auto [i, sz] : llvm::enumerate(dusOpUpdateTy.getShape())) {
+            if (!llvm::is_contained(plan.dusInductionVarDims, i)) {
+              dusOpUpdateShapePreTranspose.push_back(sz);
+            }
+          }
+          auto batchOpOutTy = RankedTensorType::get(
+              dusOpUpdateShapePreTranspose, dusOpUpdateTy.getElementType());
+
+          auto batchOp = enzyme::BatchOp::create(
+              rewriter, whileOp.getLoc(), batchOpOutTy, funcOp.getSymName(),
+              ValueRange(dsResult),
+              rewriter.getDenseI64ArrayAttr({info.getConstantNumIters()}));
+          batchOps.push_back({batchOp, funcOp});
+
+          newDUSUpdate = batchOp.getResult(0);
+        }
+      }
+
+      rewriter.setInsertionPoint(whileOp);
+      Value newDUS;
+      if (indirectScatterIndices) {
+        auto operandTy = cast<RankedTensorType>(curTensor.getType());
+        auto updateTy = cast<RankedTensorType>(newDUSUpdate.getType());
+        SmallVector<int64_t> updateWindowDims(updateTy.getRank() - 1);
+        std::iota(updateWindowDims.begin(), updateWindowDims.end(), 1);
+
+        auto scatter = stablehlo::ScatterOp::create(
+            rewriter, dusOp.getLoc(), ValueRange{curTensor},
+            indirectScatterIndices, ValueRange{newDUSUpdate},
+            stablehlo::ScatterDimensionNumbersAttr::get(
+                dusOp.getContext(), updateWindowDims, plan.dusInductionVarDims,
+                /*inputBatchingDims=*/{}, /*scatterIndicesBatchingDims=*/{},
+                plan.dusInductionVarDims, /*indexVectorDim=*/1),
+            /*indicesAreSorted=*/false, /*uniqueIndices=*/true);
+        {
+          OpBuilder::InsertionGuard guard(rewriter);
+          Block *updateBody = rewriter.createBlock(
+              &scatter.getUpdateComputation(), {},
+              {RankedTensorType::get({}, operandTy.getElementType()),
+               RankedTensorType::get({}, operandTy.getElementType())},
+              {dusOp.getLoc(), dusOp.getLoc()});
+          rewriter.setInsertionPointToStart(updateBody);
+          stablehlo::ReturnOp::create(rewriter, dusOp.getLoc(),
+                                      updateBody->getArgument(1));
+        }
+        newDUS = scatter.getResult(0);
+      } else {
+        bool successfulHoist = info.hoistOperationFromLoop(
+            rewriter, curTensor, newDUSUpdate, dusOp, plan.dusInductionVarDims,
+            newDUS);
+        assert(successfulHoist && "pre-validated dusOp hoist failed");
+        (void)successfulHoist;
+      }
+
+      curTensor = newDUS;
     }
 
-    whileOp.getResult(idx).replaceAllUsesWith(newDUS);
+    anyOpRewritten = true;
+    whileOp.getResult(idx).replaceAllUsesWith(curTensor);
   }
 
   if (!batchOps.empty()) {
@@ -3139,10 +3542,7 @@ WhileIsCopySimplify::matchAndRewriteImpl(stablehlo::WhileOp whileOp,
 std::optional<SmallVector<Operation *>>
 WhileIsCopySimplify::extractValidUpdateChain(
     PatternRewriter &rewriter, stablehlo::DynamicUpdateSliceOp dusOp,
-    stablehlo::WhileOp whileOp,
-    const llvm::MapVector<Value, WhileLoopInfo::AffineIndexInfo>
-        &affineIndexInfo,
-    WhileLoopInfo &info) const {
+    stablehlo::WhileOp whileOp, WhileLoopInfo &info) const {
   SmallVector<Operation *> updateChain;
   updateChain.push_back(dusOp);
 
@@ -3180,19 +3580,13 @@ bool WhileIsCopySimplify::extractValidUpdateChainInner(
 
 template <typename OpTy>
 SmallVector<int64_t> WhileIsCopySimplify::getInductionVariableDimension(
-    OpTy op,
-    const llvm::MapVector<Value, WhileLoopInfo::AffineIndexInfo>
-        &affineIndexInfo,
-    stablehlo::WhileOp whileOp, WhileLoopInfo &info) const {
-  return getInductionVariableDimension(op.getStartIndices(), affineIndexInfo,
-                                       whileOp, info);
+    OpTy op, stablehlo::WhileOp whileOp, WhileLoopInfo &info) const {
+  return getInductionVariableDimension(op.getStartIndices(), whileOp, info);
 }
 
 SmallVector<int64_t> WhileIsCopySimplify::getInductionVariableDimension(
-    mlir::OperandRange startIndices,
-    const llvm::MapVector<Value, WhileLoopInfo::AffineIndexInfo>
-        &affineIndexInfo,
-    stablehlo::WhileOp whileOp, WhileLoopInfo &info) const {
+    mlir::OperandRange startIndices, stablehlo::WhileOp whileOp,
+    WhileLoopInfo &info) const {
   SmallVector<int64_t> inductionVarDimensions;
 
   for (auto [i, startIndex] : llvm::enumerate(startIndices)) {
@@ -3201,7 +3595,7 @@ SmallVector<int64_t> WhileIsCopySimplify::getInductionVariableDimension(
       continue;
     }
 
-    if (!affineIndexInfo.contains(startIndex)) {
+    if (!info.getAffineIndexInfo(startIndex)) {
       return {};
     }
 
@@ -3210,11 +3604,6 @@ SmallVector<int64_t> WhileIsCopySimplify::getInductionVariableDimension(
   return inductionVarDimensions;
 }
 
-static SmallVector<int64_t> prepend(int64_t n, ArrayRef<int64_t> shape) {
-  SmallVector<int64_t> r{n};
-  r.append(shape.begin(), shape.end());
-  return r;
-}
 static SmallVector<int64_t> shifted(ArrayRef<int64_t> dims) {
   SmallVector<int64_t> r;
   for (int64_t d : dims)
@@ -3569,9 +3958,11 @@ struct ParallelWhileBatcher {
              invariantElements(sc.getInputs()[0]) < 0))
           return failure();
       } else if (isa<enzymexla::WrapOp, enzymexla::ExtendOp,
-                     enzymexla::RotateOp>(&op)) {
-        // along the same dimension past the batch one
-        if (!broadcastable(op.getOperand(0)))
+                     enzymexla::RotateOp, stablehlo::TriangularSolveOp,
+                     stablehlo::CholeskyOp, enzymexla::LUFactorizationOp>(
+                     &op)) {
+        // batched along the new leading dimension
+        if (!llvm::all_of(op.getOperands(), broadcastable))
           return failure();
       } else {
         return failure();
@@ -3903,14 +4294,86 @@ static Operation *reductionCombiner(BlockArgument arg,
   if (!arg.hasOneUse())
     return nullptr;
   Operation *combiner = *arg.getUsers().begin();
-  if (!stablehlo::canFuseIntoReduce(combiner) ||
+  if (combiner->getNumResults() != 1 ||
       combiner->getBlock() != arg.getOwner() ||
-      combiner->getOperand(0) == combiner->getOperand(1) ||
       ret.getOperand(arg.getArgNumber()) != combiner->getResult(0) ||
       llvm::any_of(combiner->getUsers(),
                    [&](Operation *u) { return u != ret.getOperation(); }))
     return nullptr;
+  if (auto selectOp = dyn_cast<stablehlo::SelectOp>(combiner)) {
+    if (selectOp.getPred() == arg ||
+        (selectOp.getOnTrue() == arg) == (selectOp.getOnFalse() == arg))
+      return nullptr;
+    auto predTy = dyn_cast<RankedTensorType>(selectOp.getPred().getType());
+    auto onTrueTy = dyn_cast<RankedTensorType>(selectOp.getOnTrue().getType());
+    auto onFalseTy =
+        dyn_cast<RankedTensorType>(selectOp.getOnFalse().getType());
+    auto resTy = dyn_cast<RankedTensorType>(selectOp.getType());
+    if (!predTy || !onTrueTy || !onFalseTy || !resTy ||
+        !predTy.hasStaticShape() || !onTrueTy.hasStaticShape() ||
+        !onFalseTy.hasStaticShape() || !resTy.hasStaticShape())
+      return nullptr;
+    if (predTy.getRank() != 0 && predTy.getShape() != resTy.getShape())
+      return nullptr;
+    if (!isa<IntegerType, FloatType, ComplexType>(resTy.getElementType()))
+      return nullptr;
+    return combiner;
+  }
+  if (!stablehlo::canFuseIntoReduce(combiner) ||
+      combiner->getOperand(0) == combiner->getOperand(1))
+    return nullptr;
   return combiner;
+}
+
+static Value emitSelectReduction(PatternRewriter &rewriter, Location loc,
+                                 stablehlo::SelectOp selectOp,
+                                 BlockArgument arg,
+                                 ParallelWhileBatcher &batcher, Value init) {
+  bool writeOnTrue = (selectOp.getOnFalse() == arg);
+  Value rawCond = selectOp.getPred();
+  Value rawVal = writeOnTrue ? selectOp.getOnTrue() : selectOp.getOnFalse();
+  Value cond = batcher.operand(rawCond);
+  if (!writeOnTrue)
+    cond = stablehlo::NotOp::create(rewriter, loc, cond);
+  Value values = batcher.operand(rawVal);
+  auto batchedValTy = cast<RankedTensorType>(values.getType());
+  auto expectedCondTy =
+      RankedTensorType::get(batchedValTy.getShape(), rewriter.getI1Type());
+  if (cond.getType() != expectedCondTy) {
+    assert(cast<RankedTensorType>(cond.getType()).getRank() == 1 &&
+           "expected scalar predicate batched to rank-1 before broadcast");
+    cond =
+        stablehlo::BroadcastInDimOp::create(rewriter, loc, expectedCondTy, cond,
+                                            rewriter.getDenseI64ArrayAttr({0}));
+  }
+  auto ty = cast<RankedTensorType>(init.getType());
+  auto condResTy = RankedTensorType::get(ty.getShape(), rewriter.getI1Type());
+  auto scalarI1 = RankedTensorType::get({}, rewriter.getI1Type());
+  auto scalarElem = RankedTensorType::get({}, ty.getElementType());
+  Value falseInit = stablehlo::ConstantOp::create(
+      rewriter, loc, DenseElementsAttr::get(scalarI1, false));
+  Value zeroInit = stablehlo::getIdentityValueForOp<stablehlo::AddOp>(
+      rewriter, loc, ty.getElementType());
+  auto reduce = stablehlo::ReduceOp::create(
+      rewriter, loc, TypeRange{condResTy, ty}, ValueRange{cond, values},
+      ValueRange{falseInit, zeroInit}, rewriter.getDenseI64ArrayAttr({0}));
+  Block *block = rewriter.createBlock(
+      &reduce.getBody(), {}, {scalarI1, scalarElem, scalarI1, scalarElem},
+      {loc, loc, loc, loc});
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(block);
+    Value lhsC = block->getArgument(0);
+    Value lhsV = block->getArgument(1);
+    Value rhsC = block->getArgument(2);
+    Value rhsV = block->getArgument(3);
+    Value nextC = stablehlo::OrOp::create(rewriter, loc, lhsC, rhsC);
+    Value nextV = stablehlo::SelectOp::create(rewriter, loc, rhsC, rhsV, lhsV);
+    stablehlo::ReturnOp::create(rewriter, loc, ValueRange{nextC, nextV});
+  }
+  rewriter.setInsertionPointAfter(reduce);
+  return stablehlo::SelectOp::create(rewriter, loc, reduce.getResult(0),
+                                     reduce.getResult(1), init);
 }
 
 // The reduction of `values` over the iterations (dimension 0) by
@@ -4044,6 +4507,10 @@ LogicalResult ParallelWhileToBatchedScatter::matchAndRewriteImpl(
     // A reduction starts every iteration from the identity, so each combines
     // in only its own value; the reduce below combines them all.
     for (auto &[k, combiner] : reductions) {
+      if (isa<stablehlo::SelectOp>(combiner)) {
+        batcher.map.map(body.getArgument(k), initValues[k]);
+        continue;
+      }
       auto ty = cast<RankedTensorType>(body.getArgument(k).getType());
       Value identity = stablehlo::getIdentityValue(
           rewriter, loc, ty.getElementType(), combiner);
@@ -4055,6 +4522,12 @@ LogicalResult ParallelWhileToBatchedScatter::matchAndRewriteImpl(
     batcher.emitBlock(body);
     DenseMap<unsigned, Value> reduced;
     for (auto &[k, combiner] : reductions) {
+      if (auto selectOp = dyn_cast<stablehlo::SelectOp>(combiner)) {
+        reduced[k] =
+            emitSelectReduction(rewriter, loc, selectOp, body.getArgument(k),
+                                batcher, initValues[k]);
+        continue;
+      }
       Value v = combiner->getResult(0);
       Value values = batcher.map.lookup(v);
       // A value no iteration changes is combined in by every one of them.
@@ -4185,7 +4658,8 @@ namespace enzyme {
 
 void populateAutoBatchingPassPatterns(RewritePatternSet &patterns,
                                       MLIRContext *ctx,
-                                      AutoBatchingPassPipelineOptions options) {
+                                      AutoBatchingPassPipelineOptions options,
+                                      BlockOpOrder *blockOrder) {
   if (options.enableSliceToBatch) {
     patterns
         .add<SliceToBatch<stablehlo::DotGeneralOp>,
@@ -4198,9 +4672,12 @@ void populateAutoBatchingPassPatterns(RewritePatternSet &patterns,
              SliceToBatch<stablehlo::ReverseOp>,
              SliceToBatch<stablehlo::ConvolutionOp>,
              SliceToBatch<stablehlo::ScatterOp>,
+             SliceToBatch<stablehlo::TriangularSolveOp>,
+             SliceToBatch<stablehlo::CholeskyOp>,
+             SliceToBatch<enzymexla::LUFactorizationOp>,
              SliceToBatchWithReshapeLikeCheck<stablehlo::BroadcastInDimOp>,
              SliceToBatchWithReshapeLikeCheck<stablehlo::TransposeOp>,
-             SliceToBatchElementwise>(ctx);
+             SliceToBatchElementwise>(ctx, PatternBenefit(1), blockOrder);
   }
 
   if (options.enableConcatInsertDimToBatch) {
@@ -4216,6 +4693,9 @@ void populateAutoBatchingPassPatterns(RewritePatternSet &patterns,
                  ConcatInsertDimToBatch<stablehlo::ReverseOp>,
                  ConcatInsertDimToBatch<stablehlo::ReduceWindowOp>,
                  ConcatInsertDimToBatch<stablehlo::ConvolutionOp>,
+                 ConcatInsertDimToBatch<stablehlo::TriangularSolveOp>,
+                 ConcatInsertDimToBatch<stablehlo::CholeskyOp>,
+                 ConcatInsertDimToBatch<enzymexla::LUFactorizationOp>,
                  ConcatInsertDimElementwiseToBatch>(ctx);
   }
 

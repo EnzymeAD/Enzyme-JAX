@@ -9,11 +9,8 @@
 
 import collections
 import glob
-import os
 import json
-import re
-import tempfile
-import zipfile
+import os
 
 import pandas as pd
 from absl import app, flags, logging
@@ -29,53 +26,26 @@ _JSON_FILE = flags.DEFINE_string(
 )
 
 
-def get_machine_name(filename: str) -> str:
-    pattern = re.compile(r"benchmark-(.+?)-\d+\.\d+")
-    match = pattern.search(filename)
-    if match:
-        return match.group(1)
-    raise ValueError(f"Could not find machine name in filename: {filename}")
-
-
 def main(_) -> None:
-    # unzip the outputs.zip
-    tempdir_results = tempfile.TemporaryDirectory()
-    logging.info("Extracting outputs to %s", tempdir_results.name)
-
-    zip_files = sorted(
+    # Merge the CSVs into a single dataframe
+    combined_dfs = collections.defaultdict(list)
+    csv_files = sorted(
         glob.glob(
-            os.path.join(_ARTIFACT_DIR.value, "**", "outputs.zip"), recursive=True
+            os.path.join(_ARTIFACT_DIR.value, "**", "results_*.csv"), recursive=True
         )
     )
-    logging.info("Found %d outputs.zip file(s)", len(zip_files))
+    logging.info("Found %d results_*.csv file(s)", len(csv_files))
+    if not csv_files:
+        raise ValueError(f"No results_*.csv files found under {_ARTIFACT_DIR.value}")
 
-    for file in zip_files:
-        logging.info("Parsing zip: %s", file)
-
+    for file in csv_files:
+        logging.info("Parsing CSV: %s", file)
         # Use the first path segment under artifact_dir as the machine bucket.
         rel_dir = os.path.relpath(os.path.dirname(file), _ARTIFACT_DIR.value)
         machine_name = (
             rel_dir.split(os.sep, 1)[0] if rel_dir != os.curdir else "unknown"
         )
-
-        extract_dir = os.path.join(tempdir_results.name, machine_name)
-        with zipfile.ZipFile(file, "r") as zip_ref:
-            zip_ref.extractall(extract_dir)
-
-    # Merge the CSVs into a single dataframe
-    combined_dfs = collections.defaultdict(list)
-    csv_files = sorted(
-        glob.glob(
-            os.path.join(tempdir_results.name, "**", "results_*.csv"), recursive=True
-        )
-    )
-    logging.info("Found %d results_*.csv file(s)", len(csv_files))
-
-    for file in csv_files:
-        logging.info("Parsing CSV: %s", file)
-        rel_csv = os.path.relpath(file, tempdir_results.name)
-        machine_name = rel_csv.split(os.sep, 1)[0]
-        expt = os.path.basename(file).replace("results_", "").replace(".csv", "")
+        expt = os.path.basename(file).removeprefix("results_").removesuffix(".csv")
 
         df = pd.read_csv(file)
         df["machine"] = machine_name

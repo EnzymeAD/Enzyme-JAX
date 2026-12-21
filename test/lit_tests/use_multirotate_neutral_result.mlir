@@ -32,8 +32,8 @@ func.func @preserve_independent_halo_exchanges(%arg0: tensor<4x8x16xf32>) -> (te
 }
 
 // SPMD-LABEL:    func.func @preserve_independent_rotates_spmd
-// SPMD-SAME:          (%[[ARG:.+]]: tensor<4x8x16xf32>)
-func.func @preserve_independent_rotates_spmd(%arg0: tensor<4x8x16xf32>) -> (tensor<4x8x16xf32>, tensor<4x8x16xf32>, tensor<4x8x16xf32>) {
+// SPMD-SAME:          (%[[ARG:.+]]: tensor<4x8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}, {"x"}]>})
+func.func @preserve_independent_rotates_spmd(%arg0: tensor<4x8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}, {"x"}]>}) -> (tensor<4x8x16xf32>, tensor<4x8x16xf32>, tensor<4x8x16xf32>) {
     // SPMD: %[[XROT:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%[[ARG]]) {backend_config = "dimension=2,left_amount=1,right_amount=0,bufferize=0"
     // SPMD: %[[YROT:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%[[ARG]]) {backend_config = "dimension=1,left_amount=0,right_amount=1,bufferize=0"
     // SPMD: stablehlo.add %[[YROT]]#0, %[[XROT]]#0

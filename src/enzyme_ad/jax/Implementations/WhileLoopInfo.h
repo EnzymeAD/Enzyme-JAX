@@ -130,6 +130,12 @@ struct WhileLoopInfo {
     return affineIndexInfo;
   }
 
+  // The affine form of `v` in the induction variable, or nullopt if it has
+  // none. Unlike getAffineIndexInfo(), does not walk the body. Results are
+  // memoized, so do not query again after erasing an op that `v`, or the `v` of
+  // an earlier query, is computed from.
+  std::optional<AffineIndexInfo> getAffineIndexInfo(Value v);
+
   llvm::MapVector<Value, Bounds> &getBoundsMap() { return boundsMap; }
 
   unsigned getBoundsBitWidth() const { return boundsBitWidth; }
@@ -184,6 +190,8 @@ private:
   llvm::MapVector<Value, AffineIndexInfo> affineIndexInfo;
   DenseSet<Value> affineIndexPropagationVisited;
   bool affineIndexInfoPropagated = false;
+  // Memo of traceAffineIndexInfo(); nullopt for a value that is not affine.
+  DenseMap<Value, std::optional<AffineIndexInfo>> tracedAffineIndexInfo;
 
   WhileLoopInvariance invariance;
 
