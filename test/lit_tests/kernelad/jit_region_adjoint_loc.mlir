@@ -1,7 +1,9 @@
 // RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=main outfn= argTys=enzyme_active retTys=enzyme_active mode=ReverseModeCombined" --canonicalize --mlir-print-debuginfo --mlir-print-local-scope | FileCheck %s
+// RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=main outfn= argTys=enzyme_active retTys=enzyme_active mode=ReverseModeCombined" --mlir-print-debuginfo --mlir-print-local-scope | FileCheck %s --check-prefix=ACCUMULATE
 
 // The adjoint of a jit_region keeps its location, named after the region with
-// "/adjoint" appended, so that profiles tell their kernels apart.
+// "/adjoint" appended, so that profiles tell their kernels apart; so do the
+// adjoint of each kernel in it, and the ops that accumulate its gradients.
 
 module {
   func.func @main(%arg0: tensor<50xf32>) -> tensor<50xf32> {
@@ -18,7 +20,7 @@ module {
           scf.reduce
         }
         "enzymexla.polygeist_yield"() : () -> ()
-      }) : (index, index, index, index, index, index) -> index
+      }) : (index, index, index, index, index, index) -> index loc(fused<"enzymexla.kernel">["gpu__exp!"("kernel.jl":4:0)])
       "enzymexla.jit_region_yield"() : () -> ()
     }) : (tensor<50xf32>) -> tensor<50xf32> loc(callsite("kernel"("kernel.jl":3:0) at "main.jl":10:0))
     return %0 : tensor<50xf32>
@@ -30,4 +32,9 @@ module {
 // CHECK:         }) : (tensor<{{.*}} loc(callsite("kernel"("kernel.jl":3:0) at "main.jl":10:0))
 // CHECK:         "enzymexla.jit_region"
 // CHECK:           enzyme.atomic_rmw
+// CHECK:           }) : (index, index, index, index, index, index) -> index loc("gpu__exp!/adjoint"(fused<"enzymexla.kernel">["gpu__exp!"("kernel.jl":4:0)]))
 // CHECK:         }) : (tensor<{{.*}} loc("kernel/adjoint"(callsite("kernel"("kernel.jl":3:0) at "main.jl":10:0)))
+
+// ACCUMULATE-LABEL: func.func @main
+// ACCUMULATE:         }) : (tensor<{{.*}} loc("kernel/adjoint"(callsite("kernel"("kernel.jl":3:0) at "main.jl":10:0)))
+// ACCUMULATE:         {{arith.addf|stablehlo.add}} {{.*}} loc("kernel/adjoint"(callsite("kernel"("kernel.jl":3:0) at "main.jl":10:0)))

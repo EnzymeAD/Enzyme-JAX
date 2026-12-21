@@ -351,7 +351,10 @@ struct GPUWrapperOpInterfaceReverse
       operands.push_back(gutils->popCache(v, builder));
     }
 
-    auto repFor = GPUWrapperOp::create(builder, wrapOp.getLoc(), operands);
+    // The adjoint kernel is named after the primal one, with "/adjoint"
+    // appended.
+    auto repFor =
+        GPUWrapperOp::create(builder, getAdjointLoc(wrapOp.getLoc()), operands);
     for (auto atname : {"passthrough", "target_features", "target_cpu"})
       if (auto attr = wrapOp->getAttr(atname))
         repFor->setAttr(atname, attr);
@@ -464,37 +467,6 @@ struct JITRegionOpInterfaceReverse
     return active;
   }
 
-  // The name `loc` gives the op at it: that of its first named location,
-  // looking through a call site to its callee and joining the names in a fused
-  // location with ';'. XLA names an HLO instruction's op_name the same way.
-  static std::string getLocName(Location loc) {
-    if (auto named = dyn_cast<NameLoc>(loc))
-      return named.getName().str();
-    if (auto callSite = dyn_cast<CallSiteLoc>(loc))
-      return getLocName(callSite.getCallee());
-    std::string names;
-    if (auto fused = dyn_cast<FusedLoc>(loc)) {
-      for (Location inner : fused.getLocations()) {
-        std::string name = getLocName(inner);
-        if (name.empty())
-          continue;
-        if (!names.empty())
-          names += ";";
-        names += name;
-      }
-    }
-    return names;
-  }
-
-  // The location of the adjoint of a jit_region at `loc`: `loc`, named after
-  // the region with "/adjoint" appended, so that profiles tell the kernels of
-  // the two apart.
-  static Location getAdjointLoc(Location loc) {
-    std::string name = getLocName(loc);
-    name = name.empty() ? "adjoint" : name + "/adjoint";
-    return NameLoc::get(StringAttr::get(loc.getContext(), name), loc);
-  }
-
   // The layout of the input `i` of a jit_region, or null if it has no
   // operand_layouts.
   static Attribute getInputLayout(JITRegionOp region, unsigned i) {
@@ -565,6 +537,12 @@ struct JITRegionOpInterfaceReverse
                                          SmallVector<Value> caches) const {
     auto region = cast<JITRegionOp>(op);
     Block *oBB = region.getBodyBlock();
+
+    // The ops created here around the reverse region, which seed it and
+    // accumulate its gradients, are inserted before `next`.
+    Block *block = builder.getInsertionBlock();
+    Block::iterator next = builder.getInsertionPoint();
+    Operation *previous = next == block->begin() ? nullptr : &*std::prev(next);
 
     for (BlockArgument arg : oBB->getArguments()) {
       OpResult result = region.getAliasingResult(arg.getArgNumber());
@@ -658,6 +636,17 @@ struct JITRegionOpInterfaceReverse
       Value input = region.getInputs()[arg.getArgNumber()];
       if (!gutils->isConstantValue(input))
         gutils->addToDiffe(input, gradient, builder);
+    }
+
+    // Those ops are part of the adjoint too, so that profiles count them with
+    // its kernels.
+    if (builder.getInsertionBlock() == block) {
+      Location adjointLoc = revRegion.getLoc();
+      Block::iterator first =
+          previous ? std::next(previous->getIterator()) : block->begin();
+      for (Operation &created : llvm::make_range(first, next))
+        if (&created != revRegion.getOperation())
+          created.setLoc(adjointLoc);
     }
 
     return success(valid);
