@@ -32,6 +32,33 @@ namespace {
 } // namespace
 
 namespace {
+// barrier => barrier
+struct MpiBarrierRev
+    : public ReverseAutoDiffOpInterface::ExternalModel<MpiBarrierRev,
+                                                       comm::MpiBarrierOp> {
+  LogicalResult createReverseModeAdjoint(Operation *orig, OpBuilder &builder,
+                                         MGradientUtilsReverse *gutils,
+                                         SmallVector<Value> caches) const {
+    auto op = cast<comm::MpiBarrierOp>(orig);
+    Value comm = gutils->popCache(caches[0], builder);
+    comm::MpiBarrierOp::create(builder, op.getLoc(), comm);
+    return success();
+  }
+
+  SmallVector<Value> cacheValues(Operation *orig,
+                                 MGradientUtilsReverse *gutils) const {
+    auto op = cast<comm::MpiBarrierOp>(orig);
+    OpBuilder cacheBuilder(gutils->getNewFromOriginal(orig));
+    return {gutils->initAndPushCache(gutils->getNewFromOriginal(op.getComm()),
+                                     cacheBuilder)};
+  }
+
+  LogicalResult createShadowValues(Operation *op, OpBuilder &builder,
+                                   MGradientUtilsReverse *gutils) const {
+    return success();
+  }
+};
+
 struct MpiSendFwd
     : public AutoDiffOpInterface::ExternalModel<MpiSendFwd, comm::MpiSendOp> {
   LogicalResult createForwardModeTangent(Operation *orig, OpBuilder &builder,
@@ -161,6 +188,7 @@ void mlir::enzyme::registerCommDialectAutoDiffInterface(
   registry.addExtension(+[](MLIRContext *context, comm::CommDialect *) {
     registerInterfaces(context);
 
+    comm::MpiBarrierOp::attachInterface<MpiBarrierRev>(*context);
     comm::MpiSendOp::attachInterface<MpiSendFwd>(*context);
     comm::MpiSendOp::attachInterface<MpiSendRev>(*context);
     comm::MpiRecvOp::attachInterface<MpiRecvFwd>(*context);
