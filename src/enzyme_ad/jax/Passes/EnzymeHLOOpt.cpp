@@ -49451,9 +49451,10 @@ struct EnzymeHLOOptPass
 
     if (passses & 2)
       patterns.add<ReducePad, BroadcastPad>(context);
-    if (passses & 4)
+    if (passses & 4) {
       patterns.add<MulZeroPad, DivZeroPad>((no_nan || all_finite), context);
-    patterns.add<ZeroProductReshapePad>(context);
+      patterns.add<ZeroProductReshapePad>(context);
+    }
     if (passses & 8)
       patterns.add<BinopConstReshapePad, BinopConstPad<stablehlo::AddOp>,
                    BinopConstPad<stablehlo::SubtractOp>,
