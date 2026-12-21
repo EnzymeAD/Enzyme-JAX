@@ -443,8 +443,13 @@ def InversePermutation : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
   getI64Attr(builder, res);
 }]>;
 
+// In vector mode a shadow has a leading dimension holding one tangent per
+// direction, so every other dimension moves up by one.
 def Dimensions : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
-  op.getDimensions();
+  SmallVector<int64_t> res;
+  for (auto dim : op.getDimensions())
+    res.push_back(to_i64(dim) + (gutils->width > 1));
+  getI64Attr(builder, res);
 }]>;
 
 // ConvolutionOp
@@ -986,12 +991,33 @@ def : HLODerivative<"Atan2Op", (Op $y, $x),
 def : HLOReadOnlyIdentityOp<"BroadcastInDimOp">;
 
 // Gather Adjoint
+// In vector mode the shadow operand has a leading dimension holding one
+// tangent per direction, and the start indices are broadcast to the same
+// leading dimension. That dimension is a batching dimension of both, and every
+// other dimension moves up by one.
 def ResultDimensionNumbers : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
-  op.getDimensionNumbers();
+  auto attr = op.getDimensionNumbers();
+  if (gutils->width > 1) {
+    attr = GatherDimensionNumbersAttr::get(
+      attr.getContext(),
+      shiftDimensions(attr.getOffsetDims(), {}, 1),
+      shiftDimensions(attr.getCollapsedSliceDims(), {}, 1),
+      shiftDimensions(attr.getOperandBatchingDims(), {0}, 1),
+      shiftDimensions(attr.getStartIndicesBatchingDims(), {0}, 1),
+      shiftDimensions(attr.getStartIndexMap(), {}, 1),
+      attr.getIndexVectorDim() + 1
+    );
+  }
+  attr;
 }]>;
 
 def ResultSliceSizes : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
-  op.getSliceSizes();
+  SmallVector<int64_t> res;
+  if (gutils->width > 1)
+    res.push_back(1);
+  for (auto size : op.getSliceSizes())
+    res.push_back(to_i64(size));
+  getI64Attr(builder, res);
 }]>;
 
 def GatherToScatterDimNumbers : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
@@ -1041,7 +1067,7 @@ def : HLODerivative<"GatherOp", (Op $operand, $start_indices),
                     // Forward shadow rule
                     (SelectIfActive $operand,
                       (Gather
-                        (ResultTypes),
+                        (ResultShadowTypes),
                         (Shadow $operand),
                         $start_indices,
                         (ResultDimensionNumbers),
@@ -1088,8 +1114,11 @@ def : HLODerivative<"ClampOp", (Op $min, $operand, $max), [
 // which is defined and smooth for x < 0, rather than through pow(x, -2/3),
 // which is NaN on negative bases (StableHLO power spec: power([-36],[1.1]) = -nan).
 // Mirrors jax.lax.cbrt's JVP (g * (1/3) * integer_pow(ans, -2)). See issue #2571.
+// At x = 0 the derivative is infinite. Like SqrtOp, return 0 there, so that a
+// zero input does not put inf (or 0/0 = NaN) into the gradient.
 def : HLODerivative<"CbrtOp", (Op $x), [
-  (CheckedDiv (DiffeRet), (Mul (HLOConstantFP<"3">), (Mul (Cbrt $x), (Cbrt $x)))),
+  (Select (Compare $x, (HLOConstantFP<"0">), (EQ)), (HLOConstantFP<"0">),
+    (CheckedDiv (DiffeRet), (Mul (HLOConstantFP<"3">), (Mul (Cbrt $x), (Cbrt $x))))),
 ]>;
 
 def : HLOInactiveOp<"CompareOp">;
@@ -1246,10 +1275,15 @@ def : HLOMemoryIdentityOp<"PadOp", [], [-1], (Op $op, $padval), [
 
 def : HLOInactiveOp<"PartitionIdOp">;
 
+// Guards follow jax.lax.pow's JVPs:
+// - d/dx = 0 when y = 0, since y * x^(y - 1) is 0 * inf = NaN at x = 0.
+// - d/dy uses log(1) = 0 when x = 0, since x^y * log(x) is 0 * -inf = NaN.
 def : HLODerivative<"PowOp", (Op $x, $y),
                   [
-                    (CheckedMul (DiffeRet), (Mul $y, (Pow $x, (Sub $y, (HLOConstantFP<"1"> $y))))),
-                    (CheckedMul (DiffeRet), (Mul (Pow $x, $y), (Log $x)))
+                    (Select (Compare $y, (HLOConstantFP<"0"> $y), (EQ)), (HLOConstantFP<"0"> $y),
+                      (CheckedMul (DiffeRet), (Mul $y, (Pow $x, (Sub $y, (HLOConstantFP<"1"> $y)))))),
+                    (CheckedMul (DiffeRet), (Mul (Pow $x, $y),
+                      (Log (Select (Compare $x, (HLOConstantFP<"0"> $x), (EQ)), (HLOConstantFP<"1"> $x), $x))))
                   ]
                   >;
 
@@ -1306,13 +1340,31 @@ def : HLODerivative<"ConvertOp", (Op $x),
                     (Convert (ResultTypes), (Shadow $x))
                   >;
 
+// In vector mode a shadow has a leading dimension holding one tangent per
+// direction, and the predicate is broadcast to the same leading dimension. A
+// scalar predicate would then no longer be either a scalar or of the shape of
+// the values it selects between, so give it that shape first.
+def SelectPredicate : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
+  Value pred = gutils->getNewFromOriginal(op.getPred());
+  auto predType = cast<ShapedType>(pred.getType());
+  auto resType = cast<ShapedType>(op.getType());
+  if (gutils->width > 1 && predType.hasRank() && predType.getRank() == 0 &&
+      resType.hasStaticShape() && resType.getRank() != 0) {
+    pred = BroadcastInDimOp::create(
+        builder, op.getLoc(),
+        RankedTensorType::get(resType.getShape(), predType.getElementType()),
+        pred, getI64Attr(builder, {}));
+  }
+  pred;
+}]>;
+
 def : HLODerivative<"SelectOp", (Op $cond, $lhs, $rhs),
                     [
                         (AssertingInactiveArg),
                         (Select $cond, (DiffeRet), (HLOConstantFP<"0">)),
                         (Select $cond, (HLOConstantFP<"0">), (DiffeRet)),
                       ],
-                      (Select $cond, (SelectIfActive $lhs, (Shadow $lhs), (HLOConstantFP<"0">)), (SelectIfActive $rhs, (Shadow $rhs), (HLOConstantFP<"0">)))
+                      (Select (SelectPredicate), (SelectIfActive $lhs, (Shadow $lhs), (HLOConstantFP<"0">)), (SelectIfActive $rhs, (Shadow $rhs), (HLOConstantFP<"0">)))
                   >;
 
 def : HLOInactiveOp<"SignOp">;

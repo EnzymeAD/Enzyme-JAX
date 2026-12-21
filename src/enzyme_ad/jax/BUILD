@@ -241,6 +241,8 @@ td_library(
         "TransformOps/TransformOps.td",
     ],
     deps = [
+        "@llvm-project//mlir:OpBaseTdFiles",
+        "@llvm-project//mlir:SideEffectInterfacesTdFiles",
         "@llvm-project//mlir:TransformDialectTdFiles",
     ],
 )
@@ -383,16 +385,20 @@ cc_library(
         "//conditions:default": ["-fbracket-depth=768"],
     }),
     deps = [
+        ":BlockOpOrder",
         ":TransformOpsImplIncGen",
         ":TransformOpsIncGen",
         ":XLADerivatives",
         "@enzyme//:EnzymeMLIR",
+        "@llvm-project//llvm:Support",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:LinalgTransformOps",
         "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:SideEffectInterfaces",
         "@llvm-project//mlir:TransformDialect",
         "@llvm-project//mlir:TransformDialectInterfaces",
+        "@llvm-project//mlir:TransformUtils",
     ],
 )
 
@@ -1131,6 +1137,7 @@ cc_library(
         "@llvm-project//mlir:ControlFlowInterfaces",
         "@llvm-project//mlir:DataLayoutInterfaces",
         "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:FunctionInterfaces",
         "@llvm-project//mlir:GPUDialect",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:InferTypeOpInterface",
@@ -1148,6 +1155,7 @@ cc_library(
         "@stablehlo//:base",
         "@stablehlo//:chlo_ops",
         "@stablehlo//:stablehlo_ops",
+        "@xla//xla/mlir_hlo:unregistered_attributes",
     ],
 )
 
@@ -1833,6 +1841,7 @@ cc_library(
     ] + if_triton_passes + [
         "@xla//xla/mlir/utils:type_util",
         "@xla//xla/mlir_hlo",
+        "@xla//xla/mlir_hlo:unregistered_attributes",
         "@xla//xla/mosaic:tpu_dialect",
         "@zlib",
     ] + if_z3 + if_cuda([

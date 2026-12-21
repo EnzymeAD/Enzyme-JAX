@@ -623,7 +623,16 @@ def DelinearizeIndexingPass : Pass<"delinearize-indexing"> {
 
 
 def LowerKernelPass : Pass<"lower-kernel"> {
-  let summary = "Lower kernel to custom call";
+  let summary = "Lower kernel calls to backend-specific JIT wrappers";
+  let description = [{
+    Lowers `enzymexla.kernel_call` operations to `enzymexla.jit_call` wrappers
+    for the selected `backend` (`cuda` or `cpu`), deduplicating emitted wrappers
+    within each pass invocation. On the `cuda` backend, deduplicates launch
+    wrappers keyed on `(callee, launch dims, shmem, cluster dims)`. On the `cpu`
+    backend, lowers each kernel body into an `affine.parallel` loop over its 6-D
+    grid and block dimensions and deduplicates wrappers keyed on `(callee,
+    launch dims, call-site input types)`.
+  }];
   let dependentDialects = [
     "stablehlo::StablehloDialect",
     "gpu::GPUDialect", 
@@ -631,7 +640,9 @@ def LowerKernelPass : Pass<"lower-kernel"> {
     "affine::AffineDialect",
     "scf::SCFDialect",
     "arith::ArithDialect",
-    "tensor::TensorDialect"
+    "tensor::TensorDialect",
+    "enzymexla::EnzymeXLADialect",
+    "LLVM::LLVMDialect"
   ];
 
   let options = [
@@ -1377,6 +1388,12 @@ def OptimizeCommunication : Pass<"optimize-communication"> {
        /*default=*/"2",
        /*description=*/"Optimize DUS of concat of slices">,
        Option<
+       /*C++ variable name=*/"dus_of_pad_comm",
+       /*CLI argument=*/"dus_of_pad_comm",
+       /*type=*/"int",
+       /*default=*/"1",
+       /*description=*/"Decompose narrow sharded DUS of a single-use pad into a fill DUS and an unpadded DUS">,
+       Option<
        /*C++ variable name=*/"wrap_to_pad_comm",
        /*CLI argument=*/"wrap_to_pad_comm",
        /*type=*/"int",
@@ -1806,6 +1823,16 @@ def ConvertAllConstantsToSplattedConstantPass : Pass<"convert-all-constants-to-s
   let summary = "Convert all constants to splatted constants. This is supposed to be used for debugging purposes when dumping the module.";
   let dependentDialects = [
     "stablehlo::StablehloDialect",
+  ];
+}
+
+def AffineParallelReductionsPass : Pass<"affine-parallel-reductions"> {
+  let summary = "Raise atomic accumulations in affine.parallel loops to "
+                "reductions of those loops";
+  let dependentDialects = [
+    "affine::AffineDialect",
+    "arith::ArithDialect",
+    "enzyme::EnzymeDialect",
   ];
 }
 

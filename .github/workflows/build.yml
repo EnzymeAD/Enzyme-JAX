@@ -237,7 +237,7 @@ jobs:
         with:
           name: Enzyme-JAX-benchmark-${{ matrix.os }}-${{ matrix.python }}
           path: |
-            bazel-testlogs/test/**/test.outputs/*.zip
+            bazel-testlogs/test/**/test.outputs/results_*.csv
           retention-days: 90
           
       - name: Extract opt and debug enzymexlamlir-opt for release

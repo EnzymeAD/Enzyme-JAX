@@ -1041,6 +1041,18 @@ struct FmaOpLowering : public OpRewritePattern<stablehlo::FmaOp> {
   }
 };
 
+struct LowerEnzymeTransposeToStableHLO
+    : public OpRewritePattern<enzyme::TransposeOp> {
+  using OpRewritePattern<enzyme::TransposeOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(enzyme::TransposeOp op,
+                                PatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<stablehlo::TransposeOp>(
+        op, op.getType(), op.getInput(), op.getPermutation());
+    return success();
+  }
+};
+
 void lowerEnzymeXLAMath(Operation *op, std::string backend,
                         bool decomposeTpuFma,
                         std::function<void()> signalPassFailure) {
@@ -1049,7 +1061,9 @@ void lowerEnzymeXLAMath(Operation *op, std::string backend,
 
   populateWithGenerated(patterns);
 
-  patterns.add<LowerBinomialProgressOpToStableHLO>(context);
+  patterns
+      .add<LowerBinomialProgressOpToStableHLO, LowerEnzymeTransposeToStableHLO>(
+          context);
   patterns.add<AttentionOpLowering, AttentionGradOpLowering>(backend, context);
   patterns.add<FmaOpLowering>(backend, decomposeTpuFma, context);
 

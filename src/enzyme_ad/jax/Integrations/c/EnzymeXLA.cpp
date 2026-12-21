@@ -407,6 +407,7 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("compare_op_canon<16>");
   list.push_back("compare_bool_const<16>");
   list.push_back("compare_ext<16>");
+  list.push_back("enzyme_transpose_to_stablehlo<16>");
   list.push_back("transpose_transpose<16>");
   list.push_back("broadcast_in_dim_op_canon<16>");
   list.push_back("convert_op_canon<16>");
@@ -503,6 +504,7 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("simplify_extend<16>");
   list.push_back("simplify_wrap<16>");
   list.push_back("simplify_rotate<16>");
+  list.push_back("simplify_updatewithoutcorners");
   list.push_back("extend_splat<16>");
   list.push_back("noop_slice<16>");
   list.push_back("noop_reverse<16>");
@@ -572,6 +574,7 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("transpose_reshape_to_broadcast");
   list.push_back("reshape_transpose_to_broadcast");
   list.push_back("dus_dus");
+  list.push_back("dead_dus_write_elim");
   list.push_back("dus_dus_concat");
   list.push_back("abs_positive_simplify");
   list.push_back("transpose_elementwise_transpose(1)");
@@ -603,6 +606,7 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("slice_if");
   list.push_back("dus_to_i32");
   list.push_back("slice_extend");
+  list.push_back("reuse_wrap");
   list.push_back("slice_of_updatewithoutcorners");
   list.push_back("concat_wrap");
   list.push_back("concat_rotate");
@@ -794,6 +798,9 @@ static void addSliceToBatchPasses(std::vector<std::string> &list) {
   list.push_back("reducewindow_slice_to_batch");
   list.push_back("elementwise_slice_to_batch");
   list.push_back("convolution_slice_to_batch");
+  list.push_back("triangular_solve_slice_to_batch");
+  list.push_back("cholesky_slice_to_batch");
+  list.push_back("lu_slice_to_batch");
 }
 
 static void addReduceSliceFusionPasses(std::vector<std::string> &list) {
@@ -815,6 +822,9 @@ static void addConcatToBatchPasses(std::vector<std::string> &list) {
   list.push_back("concat_insert_dim_reduce_window");
   list.push_back("concat_insert_dim_elementwise");
   list.push_back("concat_insert_dim_convolution");
+  list.push_back("concat_insert_dim_triangular_solve");
+  list.push_back("concat_insert_dim_cholesky");
+  list.push_back("concat_insert_dim_lu");
 }
 
 static void addLoopRaisingPasses(std::vector<std::string> &list) {

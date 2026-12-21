@@ -1340,6 +1340,11 @@ REACTANT_ABI void ReactantRocmDeviceGetGcnArchName(char *buffer, int32_t size,
   strncpy(buffer, props.gcnArchName, size - 1);
   buffer[size - 1] = 0;
 }
+
+REACTANT_ABI int32_t ReactantHipSetDevice(int32_t device_id) {
+  return static_cast<int32_t>(hipSetDevice(device_id));
+}
+
 #else
 REACTANT_ABI void ReactantRocmDeviceGetProperties(DeviceProperties *jlprops,
                                                   int32_t device_id) {
@@ -1350,6 +1355,9 @@ REACTANT_ABI void ReactantRocmDeviceGetGcnArchName(char *buffer, int32_t size,
   if (size > 0)
     buffer[0] = 0;
 }
+
+REACTANT_ABI int32_t ReactantHipSetDevice(int32_t) { return -1; }
+
 #endif
 
 REACTANT_ABI const char *

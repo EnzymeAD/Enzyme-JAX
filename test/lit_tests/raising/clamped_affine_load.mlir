@@ -1,4 +1,5 @@
 // RUN: enzymexlamlir-opt %s --raise-affine-to-stablehlo --canonicalize --arith-raise=stablehlo=true --enzyme-hlo-opt --split-input-file | FileCheck %s
+// RUN: enzymexlamlir-opt %s --raise-affine-to-stablehlo --split-input-file | FileCheck %s --check-prefix=RAISE
 
 // 1. Lower clamp: maxsi(k - 1, 0) on 1D memref.
 module {
@@ -355,4 +356,83 @@ module {
 
 // CHECK-LABEL: func.func private @negative_dynamic_bound_raised(
 // CHECK: stablehlo.gather
+
+// -----
+
+// Single-axis shli + unsigned select compare (ult) + divsi/remsi raises cleanly.
+module {
+  func.func @shift_and_unsigned_select_1d(%out: memref<4x2xf32>, %in: memref<2x6xf32>) {
+    %c1 = arith.constant 1 : index
+    %c4 = arith.constant 4 : index
+    %c6 = arith.constant 6 : index
+    affine.parallel (%k, %j) = (0, 0) to (4, 2) {
+      %lt = arith.cmpi ult, %k, %c1 : index
+      %k_clamped = arith.select %lt, %c1, %k : index
+      %shl = arith.shli %k_clamped, %c1 : index
+      %col = arith.minsi %shl, %c4 : index
+      %lin = arith.muli %j, %c6 : index
+      %total = arith.addi %lin, %col : index
+      %row = arith.divsi %total, %c6 : index
+      %rem = arith.remsi %total, %c6 : index
+      %v = memref.load %in[%row, %rem] : memref<2x6xf32>
+      affine.store %v, %out[%k, %j] : memref<4x2xf32>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func private @shift_and_unsigned_select_1d_raised
+// CHECK-SAME: (%{{.+}}: tensor<4x2xf32>, %[[IN:.+]]: tensor<2x6xf32>)
+// CHECK-NOT: stablehlo.gather
+// CHECK: %[[CAT:.+]] = stablehlo.concatenate
+// CHECK: %[[TRANS:.+]] = stablehlo.transpose %[[CAT]], dims = [1, 0] : (tensor<2x4xf32>) -> tensor<4x2xf32>
+// CHECK: return %[[TRANS]], %[[IN]] : tensor<4x2xf32>, tensor<2x6xf32>
+
+// -----
+
+// Unsigned maxui on a potentially negative signed value (k - 1 wraps at 0)
+// must fall back to gather.
+module {
+  func.func @negative_maxui_negative_operand(%out: memref<4xf32>, %in: memref<4xf32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    affine.parallel (%k) = (0) to (4) {
+      %km1 = arith.subi %k, %c1 : index
+      %idx = arith.maxui %km1, %c0 : index
+      %v = memref.load %in[%idx] : memref<4xf32>
+      affine.store %v, %out[%k] : memref<4xf32>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func private @negative_maxui_negative_operand_raised(
+// CHECK: stablehlo.gather
+
+// -----
+
+// Shift by >= bitwidth on i8 is MLIR poison even when the clamped LHS is 0, so
+// affine-to-StableHLO raising must not fold it into a clamped slice load.
+module {
+  func.func @negative_shli_overshift_i8(%out: memref<4xf32>, %in: memref<4xf32>) {
+    %c0_i8 = arith.constant 0 : i8
+    %c8_i8 = arith.constant 8 : i8
+    %c1 = arith.constant 1 : index
+    affine.parallel (%k) = (0) to (4) {
+      %k_i8 = arith.index_cast %k : index to i8
+      %zero = arith.minsi %k_i8, %c0_i8 : i8
+      %shl = arith.shli %zero, %c8_i8 : i8
+      %shl_idx = arith.index_cast %shl : i8 to index
+      %idx = arith.maxsi %shl_idx, %c1 : index
+      %v = memref.load %in[%idx] : memref<4xf32>
+      affine.store %v, %out[%k] : memref<4xf32>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func private @negative_shli_overshift_i8_raised(
+// RAISE-LABEL: func.func private @negative_shli_overshift_i8_raised(
+// RAISE: arith.shli
+// RAISE: stablehlo.gather
 

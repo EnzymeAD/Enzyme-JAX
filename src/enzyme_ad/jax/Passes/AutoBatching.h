@@ -299,14 +299,11 @@ struct WhileIsCopySimplify
                       mlir::PatternRewriter &rewriter) const;
 
 private:
-  std::optional<llvm::SmallVector<mlir::Operation *>> extractValidUpdateChain(
-      mlir::PatternRewriter &rewriter,
-      mlir::stablehlo::DynamicUpdateSliceOp dusOp,
-      mlir::stablehlo::WhileOp whileOp,
-      const llvm::MapVector<mlir::Value,
-                            mlir::enzyme::WhileLoopInfo::AffineIndexInfo>
-          &affineIndexInfo,
-      mlir::enzyme::WhileLoopInfo &info) const;
+  std::optional<llvm::SmallVector<mlir::Operation *>>
+  extractValidUpdateChain(mlir::PatternRewriter &rewriter,
+                          mlir::stablehlo::DynamicUpdateSliceOp dusOp,
+                          mlir::stablehlo::WhileOp whileOp,
+                          mlir::enzyme::WhileLoopInfo &info) const;
 
   bool extractValidUpdateChainInner(
       mlir::PatternRewriter &rewriter, mlir::Operation *op,
@@ -314,21 +311,14 @@ private:
       llvm::SmallVectorImpl<mlir::Operation *> &updateChain) const;
 
   template <typename OpTy>
-  llvm::SmallVector<int64_t> getInductionVariableDimension(
-      OpTy op,
-      const llvm::MapVector<mlir::Value,
-                            mlir::enzyme::WhileLoopInfo::AffineIndexInfo>
-          &affineIndexInfo,
-      mlir::stablehlo::WhileOp whileOp,
-      mlir::enzyme::WhileLoopInfo &info) const;
+  llvm::SmallVector<int64_t>
+  getInductionVariableDimension(OpTy op, mlir::stablehlo::WhileOp whileOp,
+                                mlir::enzyme::WhileLoopInfo &info) const;
 
-  llvm::SmallVector<int64_t> getInductionVariableDimension(
-      mlir::OperandRange startIndices,
-      const llvm::MapVector<mlir::Value,
-                            mlir::enzyme::WhileLoopInfo::AffineIndexInfo>
-          &affineIndexInfo,
-      mlir::stablehlo::WhileOp whileOp,
-      mlir::enzyme::WhileLoopInfo &info) const;
+  llvm::SmallVector<int64_t>
+  getInductionVariableDimension(mlir::OperandRange startIndices,
+                                mlir::stablehlo::WhileOp whileOp,
+                                mlir::enzyme::WhileLoopInfo &info) const;
 };
 
 // A while loop tagged enzymexla.parallel iterates a raised kernel's parallel
