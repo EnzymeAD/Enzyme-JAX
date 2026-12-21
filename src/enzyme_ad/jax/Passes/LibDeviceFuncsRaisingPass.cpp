@@ -650,6 +650,29 @@ public:
       return success();
     }
 
+    if (callee.getLeafReference() == "__nv_signbitd" ||
+        callee.getLeafReference() == "__nv_signbitf") {
+      if (op->getNumOperands() != 1 || op->getNumResults() != 1)
+        return failure();
+      Value input = op->getOperand(0);
+      auto floatType = dyn_cast<FloatType>(input.getType());
+      if (!floatType)
+        return failure();
+      Location loc = op.getLoc();
+
+      // -0.0 and NaNs with the sign bit set do not compare less than zero, so
+      // test the bit itself: reinterpreted as a signed integer of the same
+      // width, the value is negative exactly when its sign bit is set.
+      IntegerType bitsType = rewriter.getIntegerType(floatType.getWidth());
+      Value bits = arith::BitcastOp::create(rewriter, loc, bitsType, input);
+      Value zero = arith::ConstantIntOp::create(rewriter, loc, bitsType, 0);
+      Value signBit = arith::CmpIOp::create(
+          rewriter, loc, arith::CmpIPredicate::slt, bits, zero);
+      rewriter.replaceOpWithNewOp<LLVM::ZExtOp>(op, op->getResultTypes(),
+                                                signBit);
+      return success();
+    }
+
     return failure();
   }
 };
