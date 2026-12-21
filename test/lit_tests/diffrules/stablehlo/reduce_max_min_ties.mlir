@@ -41,6 +41,12 @@ func.func @main() {
   %n:2 = enzyme.autodiff @g(%z, %init4, %seed2) <{activity=[#enzyme.activity<enzyme_active>, #enzyme.activity<enzyme_active>], ret_activity=[#enzyme.activity<enzyme_activenoneed>]}> : (tensor<2x3xf32>, tensor<f32>, tensor<2xf32>) -> (tensor<2x3xf32>, tensor<f32>)
   check.expect_almost_eq_const %n#0, dense<[[0.0, 1.0, 0.0], [0.0, 0.0, 10.0]]> : tensor<2x3xf32>
   check.expect_almost_eq_const %n#1, dense<0.0> : tensor<f32>
+  // NaN init. row 0: the NaN element wins over it; row 1: no NaN element -> init wins
+  %w = stablehlo.constant dense<[[1.0, 0x7FC00000, 3.0], [1.0, 2.0, 3.0]]> : tensor<2x3xf32>
+  %init5 = stablehlo.constant dense<0x7FC00000> : tensor<f32>
+  %p:2 = enzyme.autodiff @g(%w, %init5, %seed2) <{activity=[#enzyme.activity<enzyme_active>, #enzyme.activity<enzyme_active>], ret_activity=[#enzyme.activity<enzyme_activenoneed>]}> : (tensor<2x3xf32>, tensor<f32>, tensor<2xf32>) -> (tensor<2x3xf32>, tensor<f32>)
+  check.expect_almost_eq_const %p#0, dense<[[0.0, 1.0, 0.0], [0.0, 0.0, 0.0]]> : tensor<2x3xf32>
+  check.expect_almost_eq_const %p#1, dense<10.0> : tensor<f32>
   func.return
 }
 
@@ -50,16 +56,21 @@ func.func @main() {
 // CHECK-NEXT:    %[[NEG1:.+]] = stablehlo.constant dense<-1> : tensor<2x3x2xi32>
 // CHECK-NEXT:    %[[NEG1S:.+]] = stablehlo.constant dense<-1> : tensor<i32>
 // CHECK-NEXT:    %[[STRIDE:.+]] = stablehlo.constant dense<2> : tensor<2x3x2xi32>
+// CHECK-NEXT:    %[[FALSE:.+]] = stablehlo.constant dense<false> : tensor<i1>
 // CHECK-NEXT:    %[[ZEROR:.+]] = stablehlo.constant dense<0.000000e+00> : tensor<3xf32>
 // CHECK-NEXT:    %[[ZERO:.+]] = stablehlo.constant dense<0.000000e+00> : tensor<2x3x2xf32>
 // CHECK-NEXT:    %[[ZEROS:.+]] = stablehlo.constant dense<0.000000e+00> : tensor<f32>
 // CHECK-NEXT:    %[[RES:.+]] = stablehlo.reduce(%[[X]] init: %[[INIT]]) applies stablehlo.maximum across dimensions = [0, 2] : (tensor<2x3x2xf32>, tensor<f32>) -> tensor<3xf32>
 // CHECK-NEXT:    %[[RESBC:.+]] = stablehlo.broadcast_in_dim %[[RES]], dims = [1] : (tensor<3xf32>) -> tensor<2x3x2xf32>
-// CHECK-NEXT:    %[[RESNAN:.+]] = stablehlo.compare NE, %[[RESBC]], %[[RESBC]]
-// CHECK-NEXT:    %[[XNAN:.+]] = stablehlo.compare NE, %[[X]], %[[X]]
-// CHECK-NEXT:    %[[BOTHNAN:.+]] = stablehlo.and %[[XNAN]], %[[RESNAN]]
 // CHECK-NEXT:    %[[EQ:.+]] = stablehlo.compare EQ, %[[X]], %[[RESBC]]
-// CHECK-NEXT:    %[[MATCH:.+]] = stablehlo.or %[[EQ]], %[[BOTHNAN]]
+// CHECK-NEXT:    %[[XNAN:.+]] = stablehlo.compare NE, %[[X]], %[[X]]
+// CHECK-NEXT:    %[[ANYNAN:.+]] = stablehlo.reduce(%[[XNAN]] init: %[[FALSE]]) applies stablehlo.or across dimensions = [0, 2] : (tensor<2x3x2xi1>, tensor<i1>) -> tensor<3xi1>
+// CHECK-NEXT:    %[[ANYNANBC:.+]] = stablehlo.broadcast_in_dim %[[ANYNAN]], dims = [1] : (tensor<3xi1>) -> tensor<2x3x2xi1>
+// CHECK-NEXT:    %[[INITNAN:.+]] = stablehlo.compare NE, %[[INIT]], %[[INIT]]
+// CHECK-NEXT:    %[[INITOK:.+]] = stablehlo.not %[[INITNAN]]
+// CHECK-NEXT:    %[[INITOKBC:.+]] = stablehlo.broadcast_in_dim %[[INITOK]], dims = [] : (tensor<i1>) -> tensor<2x3x2xi1>
+// CHECK-NEXT:    %[[EQOK:.+]] = stablehlo.and %[[EQ]], %[[INITOKBC]]
+// CHECK-NEXT:    %[[MATCH:.+]] = stablehlo.select %[[ANYNANBC]], %[[XNAN]], %[[EQOK]]
 // CHECK-NEXT:    %[[IOTA2:.+]] = stablehlo.iota dim = 2 : tensor<2x3x2xi32>
 // CHECK-NEXT:    %[[IOTA0:.+]] = stablehlo.iota dim = 0 : tensor<2x3x2xi32>
 // CHECK-NEXT:    %[[SCALED:.+]] = stablehlo.multiply %[[IOTA0]], %[[STRIDE]]
