@@ -104,27 +104,12 @@ computeMeshStrides(const SmallVector<int64_t, 6> &shape) {
   return strides;
 }
 
-SmallVector<int64_t, 16>
-getShardingDevices(const sdy::TensorShardingAttr &shardingAttr, int dimension,
-                   Operation *op) {
-  TensorShardingAttr op_shardings[] = {shardingAttr};
-
-  auto meshAttr = mlir::sdy::getCommonMesh(op_shardings, op_shardings, op);
-
-  SmallVector<int64_t, 16> devices;
-  for (auto dimSharding : shardingAttr.getDimShardings()) {
-    int64_t totalSize = 1;
-    for (auto axis : dimSharding.getAxes()) {
-      totalSize *= meshAttr.getAxisSize(axis.getName());
-    }
-    devices.push_back(totalSize);
-  }
-
-  return devices;
-}
-
 int64_t getNumDevicesAlongDimension(const sdy::TensorShardingAttr &shardingAttr,
                                     int dimension, Operation *op) {
+  // A single-device sharding has no dimension shardings.
+  if (shardingAttr.getDimShardings().empty())
+    return 1;
+
   TensorShardingAttr op_shardings[] = {shardingAttr};
 
   auto meshAttr = mlir::sdy::getCommonMesh(op_shardings, op_shardings, op);
@@ -246,10 +231,8 @@ void updateManualComputationAxesShape(TensorShardingAttr shardingAttr,
     manualAxes.push_back(rewriter.getStringAttr(meshAxis.getName()));
   }
 
-  auto ndevices = getShardingDevices(shardingAttr, dimension, op);
-
   for (int i = 0; i < localShape.size(); i++) {
-    localShape[i] /= ndevices[i];
+    localShape[i] /= getNumDevicesAlongDimension(shardingAttr, i, op);
   }
 }
 
@@ -868,8 +851,8 @@ struct PeriodicConcatSimplify
     auto concatSharding = mlir::sdy::getSharding(concat);
     if (!concatSharding)
       return failure();
-    auto ndevices = getShardingDevices(concatSharding, concatDim, concat);
-    int64_t numDevicesAlongDimension = ndevices[concatDim];
+    int64_t numDevicesAlongDimension =
+        getNumDevicesAlongDimension(concatSharding, concatDim, concat);
 
     if (numDevicesAlongDimension == 1) {
       return rewriter.notifyMatchFailure(
@@ -1173,8 +1156,8 @@ struct WrapCommOptimize : public OpRewritePattern<enzymexla::WrapOp> {
     updateManualComputationAxesShape(wrapSharding, rewriter, wrap, manualAxes,
                                      localShape, wrapDimension);
 
-    auto ndevices = getShardingDevices(wrapSharding, wrapDimension, wrap);
-    int64_t numDevicesAlongDimension = ndevices[wrapDimension];
+    int64_t numDevicesAlongDimension =
+        getNumDevicesAlongDimension(wrapSharding, wrapDimension, wrap);
 
     if (numDevicesAlongDimension == 1) {
       return rewriter.notifyMatchFailure(
@@ -1441,8 +1424,8 @@ struct WrapToRotateOptimize : public OpRewritePattern<enzymexla::WrapOp> {
     auto wrapSharding = mlir::sdy::getSharding(wrap);
     int64_t numDevicesAlongDimension = -1;
     if (wrapSharding) {
-      auto ndevices = getShardingDevices(wrapSharding, wrapDimension, wrap);
-      numDevicesAlongDimension = ndevices[wrapDimension];
+      numDevicesAlongDimension =
+          getNumDevicesAlongDimension(wrapSharding, wrapDimension, wrap);
     }
 
     if (numDevicesAlongDimension == 1) {
@@ -1571,8 +1554,8 @@ struct ExtendCommOptimize : public OpRewritePattern<enzymexla::ExtendOp> {
     updateManualComputationAxesShape(extendSharding, rewriter, extend,
                                      manualAxes, localShape, extendDimension);
 
-    auto ndevices = getShardingDevices(extendSharding, extendDimension, extend);
-    int64_t numDevicesAlongDimension = ndevices[extendDimension];
+    int64_t numDevicesAlongDimension =
+        getNumDevicesAlongDimension(extendSharding, extendDimension, extend);
 
     if (numDevicesAlongDimension == 1) {
       return rewriter.notifyMatchFailure(
@@ -3292,8 +3275,14 @@ struct ConcatTwoOperandsCommOptimize
     if (!concatSharding)
       return failure();
 
-    auto ndevices = getShardingDevices(concatSharding, concatDimension, concat);
-    int64_t numDevicesAlongDimension = ndevices[concatDimension];
+    int64_t numDevicesAlongDimension =
+        getNumDevicesAlongDimension(concatSharding, concatDimension, concat);
+
+    if (numDevicesAlongDimension == 1) {
+      return rewriter.notifyMatchFailure(
+          concat,
+          "numDevicesAlongDimension == 1. Communication is already optimized.");
+    }
 
     auto allOperands = llvm::to_vector(concat.getOperands());
 
@@ -3757,8 +3746,7 @@ void multiDimensionalSelect(Location loc, PatternRewriter &rewriter,
     for (int i = 0; i < localResultType.getShape().size(); i++) {
       auto globalSz = globalResultType.getShape()[i];
       auto localSz = localResultType.getShape()[i];
-      auto ndevices = getShardingDevices(sharding, i, op);
-      int64_t nDevices = ndevices[i];
+      int64_t nDevices = getNumDevicesAlongDimension(sharding, i, op);
 
       if (globalSz == localSz || nDevices == 1) {
         multiDimIdxs.push_back(getOrCreateConstant(0));
@@ -4163,8 +4151,8 @@ struct ConcatTwoDUSLike : public OpRewritePattern<stablehlo::ConcatenateOp> {
       if (meshAxes.size() != 1)
         return failure();
 
-      auto ndevices = getShardingDevices(sharding, i, concat);
-      int64_t numDevicesAlongDimension = ndevices[i];
+      int64_t numDevicesAlongDimension =
+          getNumDevicesAlongDimension(sharding, i, concat);
 
       for (auto axis : meshAxes)
         manualAxes.push_back(rewriter.getStringAttr(axis.getName()));
@@ -4320,8 +4308,8 @@ struct ExtendDUSLike : public OpRewritePattern<enzymexla::ExtendOp> {
       if (meshAxes.size() != 1)
         return failure();
 
-      auto ndevices = getShardingDevices(sharding, i, concat);
-      int64_t numDevicesAlongDimension = ndevices[i];
+      int64_t numDevicesAlongDimension =
+          getNumDevicesAlongDimension(sharding, i, concat);
 
       for (auto axis : meshAxes)
         manualAxes.push_back(rewriter.getStringAttr(axis.getName()));
@@ -4580,6 +4568,8 @@ struct DUSToPadManualCompComm
     auto sharding = mlir::sdy::getSharding(dus);
     if (!sharding)
       return rewriter.notifyMatchFailure(dus, "No sharding found.");
+    if (sharding.getDimShardings().empty())
+      return rewriter.notifyMatchFailure(dus, "Single-device sharding.");
 
     /*
     {
@@ -4666,8 +4656,8 @@ struct DUSToPadManualCompComm
 
       if (localType.getShape()[i] == 0 ||
           dus.getType().getShape()[i] % localType.getShape()[i] != 0) {
-        auto ndevices = getShardingDevices(sharding, i, dus);
-        int64_t numDevicesAlongDimension = ndevices[i];
+        int64_t numDevicesAlongDimension =
+            getNumDevicesAlongDimension(sharding, i, dus);
         extraPad = numDevicesAlongDimension -
                    (dus.getType().getShape()[i] % numDevicesAlongDimension);
         extraSlice = true;
