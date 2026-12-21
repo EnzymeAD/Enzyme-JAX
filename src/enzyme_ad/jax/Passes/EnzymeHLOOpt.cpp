@@ -41635,25 +41635,71 @@ template <typename BinaryOpType, typename Child>
 struct ReduceSliceFusionBase
     : public CheckedOpRewritePattern<
           BinaryOpType, ReduceSliceFusionBase<BinaryOpType, Child>> {
-  using CheckedOpRewritePattern<
-      BinaryOpType,
-      ReduceSliceFusionBase<BinaryOpType, Child>>::CheckedOpRewritePattern;
+  using Base =
+      CheckedOpRewritePattern<BinaryOpType,
+                              ReduceSliceFusionBase<BinaryOpType, Child>>;
+
+  mlir::enzyme::BlockOpOrder *blockOrder = nullptr;
+
+  ReduceSliceFusionBase(MLIRContext *context, PatternBenefit benefit = 1,
+                        mlir::enzyme::BlockOpOrder *blockOrder = nullptr)
+      : Base(context, benefit), blockOrder(blockOrder) {}
 
   LogicalResult matchAndRewriteImpl(BinaryOpType binaryOp,
                                     PatternRewriter &rewriter) const {
     SmallVector<SliceInfo, 4> slices;
-    SmallVector<Value> extraValues;
+    if (blockOrder) {
+      if (auto *summary = blockOrder->lookupReduceSliceSummary(binaryOp)) {
+        if (isSummaryFailed(binaryOp, summary))
+          return failure();
+      } else {
+        bool lhsNoSlice = hasNoSlicesKnown(binaryOp.getLhs());
+        bool rhsNoSlice = hasNoSlicesKnown(binaryOp.getRhs());
+        if (lhsNoSlice && rhsNoSlice) {
+          blockOrder->setReduceSliceSummary(binaryOp, {nullptr, true});
+          return failure();
+        }
+        if (lhsNoSlice || rhsNoSlice) {
+          Value other = lhsNoSlice ? binaryOp.getRhs() : binaryOp.getLhs();
+          if (auto otherBin = other.template getDefiningOp<BinaryOpType>()) {
+            if (auto *otherSummary =
+                    blockOrder->lookupReduceSliceSummary(otherBin);
+                otherSummary && isSummaryFailed(otherBin, otherSummary)) {
+              blockOrder->setReduceSliceSummary(
+                  binaryOp, {otherSummary->skipTarget, true});
+              return failure();
+            }
+          }
+        }
+      }
 
+      if (!probeSlicesInChain(binaryOp, slices) ||
+          extractSliceDim(slices) == -1) {
+        markFailed(binaryOp);
+        return failure();
+      }
+      slices.clear();
+    }
+
+    SmallVector<Value> extraValues;
     if (!collectSlicesInChain(binaryOp, slices, extraValues)) {
+      if (blockOrder)
+        markFailed(binaryOp);
       return failure();
     }
 
     int64_t sliceDim = extractSliceDim(slices);
     if (sliceDim == -1) {
+      if (blockOrder)
+        markFailed(binaryOp);
       return failure();
     }
 
-    return createFusedReduce(rewriter, binaryOp, slices, extraValues, sliceDim);
+    LogicalResult res =
+        createFusedReduce(rewriter, binaryOp, slices, extraValues, sliceDim);
+    if (failed(res) && blockOrder)
+      markFailed(binaryOp);
+    return res;
   };
 
 private:
@@ -41782,6 +41828,139 @@ private:
     return slices[0].sliceOp.getOperand() == slice.getOperand();
   }
 
+  std::optional<SliceInfo> extractLeafSlice(Value current) const {
+    if (auto reshape = current.template getDefiningOp<stablehlo::ReshapeOp>()) {
+      // slice -> reduce -> single insert dim along reduction dim -> ...
+      auto [isMatchRRS, infoRRS] = matchReshapeReduceSlice(reshape);
+      if (isMatchRRS)
+        return infoRRS;
+      // slice -> drop dim -> ...
+      auto [isMatchRS, infoRS] = matchReshapeSlice(reshape);
+      if (isMatchRS)
+        return infoRS;
+      return std::nullopt;
+    }
+    if (auto slice = current.template getDefiningOp<stablehlo::SliceOp>()) {
+      SliceInfo info = extractSliceInfo(slice);
+      if (info.sliceOp)
+        return info;
+      return std::nullopt;
+    }
+    if (auto reduce = current.template getDefiningOp<stablehlo::ReduceOp>()) {
+      auto [isMatchRR, infoRR] = matchReduceSlice(reduce);
+      if (isMatchRR)
+        return infoRR;
+      return std::nullopt;
+    }
+    return std::nullopt;
+  }
+
+  bool isSummaryFailed(
+      Operation *op,
+      mlir::enzyme::BlockOpOrder::ReduceSliceSummary *summary) const {
+    if (!summary->skipTarget || summary->failed)
+      return true;
+    if (summary->skipTarget != op) {
+      if (auto *targetSummary =
+              blockOrder->lookupReduceSliceSummary(summary->skipTarget);
+          targetSummary && targetSummary->failed) {
+        summary->failed = true;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool hasNoSlicesKnown(Value v) const {
+    if (auto bin = v.template getDefiningOp<BinaryOpType>()) {
+      auto *summary = blockOrder->lookupReduceSliceSummary(bin);
+      return summary && !summary->skipTarget;
+    }
+    return !extractLeafSlice(v).has_value();
+  }
+
+  void markFailed(BinaryOpType startOp) const {
+    auto *summary = blockOrder->lookupReduceSliceSummary(startOp);
+    if (!summary)
+      return;
+    summary->failed = true;
+    if (summary->skipTarget && summary->skipTarget != startOp) {
+      if (auto *targetSummary =
+              blockOrder->lookupReduceSliceSummary(summary->skipTarget))
+        targetSummary->failed = true;
+    }
+  }
+
+  // Fast probe matching collectSlicesInChain's exact slice collection order
+  // while skipping cached no-slice subtrees and populating post-order
+  // skip-pointer summaries in `blockOrder`.
+  bool probeSlicesInChain(BinaryOpType startOp,
+                          SmallVectorImpl<SliceInfo> &slices) const {
+    SmallVector<std::pair<Value, bool>, 16> worklist;
+    DenseSet<Value> visited;
+    DenseSet<Value> sliceLeaves;
+    worklist.push_back({startOp.getResult(), false});
+
+    while (!worklist.empty()) {
+      auto [current, isPostOrder] = worklist.pop_back_val();
+      if (isPostOrder) {
+        auto bin = current.template getDefiningOp<BinaryOpType>();
+        if (blockOrder->lookupReduceSliceSummary(bin))
+          continue;
+        Value lhs = bin.getLhs();
+        Value rhs = bin.getRhs();
+        auto lhsBin = lhs.template getDefiningOp<BinaryOpType>();
+        auto rhsBin = rhs.template getDefiningOp<BinaryOpType>();
+        auto *lhsSummary =
+            lhsBin ? blockOrder->lookupReduceSliceSummary(lhsBin) : nullptr;
+        auto *rhsSummary =
+            rhsBin ? blockOrder->lookupReduceSliceSummary(rhsBin) : nullptr;
+        bool lhsNoSlice = lhsBin ? (lhsSummary && !lhsSummary->skipTarget)
+                                 : !sliceLeaves.contains(lhs);
+        bool rhsNoSlice = rhsBin ? (rhsSummary && !rhsSummary->skipTarget)
+                                 : !sliceLeaves.contains(rhs);
+
+        if (lhsNoSlice && rhsNoSlice) {
+          blockOrder->setReduceSliceSummary(bin, {nullptr, true});
+        } else if (rhsNoSlice && lhsSummary) {
+          blockOrder->setReduceSliceSummary(bin,
+                                            {lhsSummary->skipTarget, false});
+        } else if (lhsNoSlice && rhsSummary) {
+          blockOrder->setReduceSliceSummary(bin,
+                                            {rhsSummary->skipTarget, false});
+        } else {
+          blockOrder->setReduceSliceSummary(bin, {bin, false});
+        }
+        continue;
+      }
+
+      if (auto bin = current.template getDefiningOp<BinaryOpType>()) {
+        if (auto *summary = blockOrder->lookupReduceSliceSummary(bin)) {
+          if (!summary->skipTarget)
+            continue;
+          current = summary->skipTarget->getResult(0);
+          bin = cast<BinaryOpType>(summary->skipTarget);
+        }
+        if (!visited.insert(current).second)
+          continue;
+        if (!blockOrder->lookupReduceSliceSummary(bin))
+          worklist.push_back({current, true});
+        worklist.push_back({bin.getLhs(), false});
+        worklist.push_back({bin.getRhs(), false});
+      } else {
+        if (!visited.insert(current).second)
+          continue;
+        if (auto info = extractLeafSlice(current)) {
+          sliceLeaves.insert(current);
+          if (matchingSourceOperand(slices, info->sliceOp))
+            slices.push_back(std::move(*info));
+        }
+      }
+    }
+
+    return slices.size() > 1;
+  }
+
   // Collect all slices in the binary operation chain
   bool collectSlicesInChain(BinaryOpType startOp,
                             SmallVectorImpl<SliceInfo> &slices,
@@ -41806,48 +41985,11 @@ private:
       if (auto binaryOp = current.template getDefiningOp<BinaryOpType>()) {
         worklist.push_back(binaryOp.getLhs());
         worklist.push_back(binaryOp.getRhs());
-      } else if (auto reshape =
-                     current.template getDefiningOp<stablehlo::ReshapeOp>()) {
-        // slice -> reduce -> single insert dim along reduction dim -> ...
-        auto [isMatchRRS, infoRRS] = matchReshapeReduceSlice(reshape);
-        if (isMatchRRS && matchingSourceOperand(slices, infoRRS.sliceOp)) {
-          slices.push_back(infoRRS);
-        } else {
-          // slice -> drop dim -> ...
-          auto [isMatchRS, infoRS] = matchReshapeSlice(reshape);
-          if (isMatchRS && matchingSourceOperand(slices, infoRS.sliceOp)) {
-            slices.push_back(infoRS);
-          } else {
-            extraValues.push_back(current);
-            continue;
-          }
-        }
-      } else if (auto slice =
-                     current.template getDefiningOp<stablehlo::SliceOp>()) {
-        if (matchingSourceOperand(slices, slice)) {
-          SliceInfo info = extractSliceInfo(slice);
-          if (info.sliceOp) {
-            slices.push_back(info);
-          } else {
-            extraValues.push_back(current);
-            continue;
-          }
-        } else {
-          extraValues.push_back(current);
-          continue;
-        }
-      } else if (auto reduce =
-                     current.template getDefiningOp<stablehlo::ReduceOp>()) {
-        auto [isMatchRR, infoRR] = matchReduceSlice(reduce);
-        if (isMatchRR && matchingSourceOperand(slices, infoRR.sliceOp)) {
-          slices.push_back(infoRR);
-        } else {
-          extraValues.push_back(current);
-          continue;
-        }
+      } else if (auto info = extractLeafSlice(current);
+                 info && matchingSourceOperand(slices, info->sliceOp)) {
+        slices.push_back(std::move(*info));
       } else {
         extraValues.push_back(current);
-        continue;
       }
     }
 
@@ -49734,14 +49876,20 @@ struct EnzymeHLOOptPass
         DotGeneralDistributiveSimplify<stablehlo::AddOp>,
         DotGeneralDistributiveSimplify<stablehlo::SubtractOp>,
         TrivialReduceWindowToReduceOp,
-        NoopReduceWindowOpCanon,
+        NoopReduceWindowOpCanon
+      >(context);
+
+    patterns.add<
         AddReduceSliceFusion,
         MulReduceSliceFusion,
         MinReduceSliceFusion,
         MaxReduceSliceFusion,
         AndReduceSliceFusion,
         OrReduceSliceFusion,
-        XorReduceSliceFusion,
+        XorReduceSliceFusion
+      >(context, PatternBenefit(1), &blockOrder);
+
+    patterns.add<
         CaseToIf,
         DUSToDynamicPad,
         DynamicPadToPad,
