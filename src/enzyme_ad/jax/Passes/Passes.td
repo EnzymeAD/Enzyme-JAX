@@ -1429,6 +1429,7 @@ def AffineToStableHLORaising : Pass<"raise-affine-to-stablehlo"> {
     "stablehlo::StablehloDialect",
     "func::FuncDialect",
     "gpu::GPUDialect",
+    "enzymexla::EnzymeXLADialect",
   ];
   let options =
       [Option<
@@ -1470,6 +1471,16 @@ def AffineToStableHLORaising : Pass<"raise-affine-to-stablehlo"> {
            /*description=*/
            "Raise a constant-bound loop as a while instead of unrolling when "
            "its nested unrolled op count exceeds this. -1 for no budget">,
+       Option<
+           /*C++ variable name=*/"raise_tridiagonal_solve",
+           /*CLI argument=*/"raise_tridiagonal_solve",
+           /*type=*/"bool",
+           /*default=*/"false",
+           /*description=*/
+           "Raise a Thomas sweep (a forward elimination loop followed by a "
+           "back substitution loop) to one enzymexla.linalg.tridiagonal_solve. "
+           "The solve neither keeps the right-hand side where a pivot is "
+           "nearly zero nor masks off-diagonal products, as some sweeps do">,
        Option<
            /*C++ variable name=*/"specialize_loop_bounds",
            /*CLI argument=*/"specialize_loop_bounds",

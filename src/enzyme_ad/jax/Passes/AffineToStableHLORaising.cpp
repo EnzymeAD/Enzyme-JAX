@@ -13,6 +13,7 @@
 #include "src/enzyme_ad/jax/Passes/AffineUtils.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeHLOUnroll.h"
 #include "src/enzyme_ad/jax/Passes/Passes.h"
+#include "src/enzyme_ad/jax/Passes/TridiagonalSweep.h"
 #include "src/enzyme_ad/jax/Utils.h"
 
 #include "Enzyme/MLIR/Dialect/Ops.h"
@@ -287,6 +288,7 @@ struct ParallelContext {
     bool preferWhileRaising = true;
     bool strip_llvm_debuginfo = false;
     int64_t unrollBudget = 1 << 16;
+    bool raiseTridiagonalSolve = false;
   } options;
 
   explicit ParallelContext(Options &options) : options(options) {}
@@ -4267,6 +4269,232 @@ static int64_t unrollCost(Operation *op) {
   return std::min(std::max(trip, (int64_t)1) * body, (int64_t)1 << 40);
 }
 
+// Raises a Thomas sweep (see TridiagonalSweep.h) to one tridiagonal solve of
+// every column. The coefficients are raised in lockstep across the levels and
+// solved together; a loop over the pivots alone recomputes the ratios the
+// sweep stores; the sweep's stores then write the ratios and the solution.
+//
+// Raising the forward loop also raises the back substitution after it. That
+// maps the back substitution's induction variable, which is how its own turn
+// recognizes it as raised.
+static LogicalResult tryRaisingThomasSweepToStableHLO(
+    const ThomasSweep &sweep, IRMapping &parentMapping, OpBuilder &builder,
+    llvm::DenseMap<Value, affine::AffineValueMap> &maps, ParallelContext pc) {
+  IRMapping mapping = parentMapping;
+  affine::AffineForOp forward = sweep.forward;
+  affine::AffineForOp backward = sweep.backward;
+  bool strip = pc.options.strip_llvm_debuginfo;
+  Location loc = rewriteLocation(forward.getLoc(), strip);
+  MLIRContext *ctx = forward.getContext();
+  int64_t numIterations = sweep.numIterations;
+  int64_t numLevels = numIterations + 1;
+  Type elemTy = forward.getRegionIterArgs()[0].getType();
+
+  Value forwardIV = forward.getInductionVar();
+  auto forwardRange = getIVRange(forwardIV);
+  auto forwardPc = pc.add(forward);
+  if (!forwardRange || !forwardPc)
+    return failure();
+  Value backwardIV = backward.getInductionVar();
+  auto backwardRange = getIVRange(backwardIV);
+  auto backwardPc = pc.add(backward);
+  if (!backwardRange || !backwardPc)
+    return failure();
+
+  // A raised value as a tensor over every lane of `lanePc`, in its IV order.
+  auto lanes = [&](IRMapping &m, Value v, ParallelContext &lanePc) -> Value {
+    Value raised = m.lookupOrNull(v);
+    if (!raised || !maps.count(raised))
+      return nullptr;
+    auto broadcast =
+        expandAndBroadcast(builder, raised, maps.lookup(raised), lanePc);
+    return broadcast ? broadcast->v : nullptr;
+  };
+  auto identityMap = [&](ParallelContext &lanePc) {
+    return affine::AffineValueMap(
+        AffineMap::getMultiDimIdentityMap(lanePc.ivs.size(), ctx), lanePc.ivs);
+  };
+
+  // The coefficients of every level, in lockstep across the forward loop.
+  emitIVToStableHLO(builder, forwardIV, *forwardRange, mapping, maps, strip);
+  for (Operation &op : forward.getBody()->without_terminator()) {
+    if (sweep.recurrenceOps.contains(&op))
+      continue;
+    if (tryRaisingOpToStableHLO(&op, mapping, builder, maps, *forwardPc)
+            .failed())
+      return failure();
+  }
+  Value lower = lanes(mapping, sweep.lower, *forwardPc);
+  Value diagonal = lanes(mapping, sweep.diagonal, *forwardPc);
+  Value upper = lanes(mapping, sweep.upper, *forwardPc);
+  Value rhs = lanes(mapping, sweep.rhs, *forwardPc);
+  Value firstDiagonal = lanes(mapping, sweep.firstDiagonal, pc);
+  Value firstRhs = lanes(mapping, sweep.firstRhs, pc);
+  if (!lower || !diagonal || !upper || !rhs || !firstDiagonal || !firstRhs)
+    return failure();
+  Value firstPivot = firstDiagonal;
+
+  // The diagonals and right-hand side of every column, [lanes..., level],
+  // and their solution.
+  auto batchShape = pc.getTensorType(elemTy).getShape();
+  int64_t levelAxis = batchShape.size();
+  auto withTrailing = [&](ArrayRef<int64_t> trailing) {
+    SmallVector<int64_t> shape(batchShape);
+    shape.append(trailing.begin(), trailing.end());
+    return shape;
+  };
+  auto levelTy = RankedTensorType::get(withTrailing({1}), elemTy);
+  Value zeroLevel = stablehlo::ConstantOp::create(
+      builder, loc, levelTy, cast<ElementsAttr>(makeAttr(levelTy, 0)));
+  firstDiagonal = stablehlo::ReshapeOpCreate(builder, loc, firstDiagonal,
+                                             levelTy.getShape());
+  firstRhs =
+      stablehlo::ReshapeOpCreate(builder, loc, firstRhs, levelTy.getShape());
+  Value dl = stablehlo::ConcatenateOp::create(
+      builder, loc, ValueRange{zeroLevel, lower}, levelAxis);
+  Value d = stablehlo::ConcatenateOp::create(
+      builder, loc, ValueRange{firstDiagonal, diagonal}, levelAxis);
+  Value du = stablehlo::ConcatenateOp::create(
+      builder, loc, ValueRange{upper, zeroLevel}, levelAxis);
+  Value b = stablehlo::ConcatenateOp::create(
+      builder, loc, ValueRange{firstRhs, rhs}, levelAxis);
+  b = stablehlo::ReshapeOpCreate(builder, loc, b, withTrailing({numLevels, 1}));
+  auto infoTy = RankedTensorType::get(batchShape, builder.getI32Type());
+  auto solve = enzymexla::TridiagonalSolveOp::create(builder, loc, b.getType(),
+                                                     infoTy, dl, d, du, b);
+  Value solution = stablehlo::ReshapeOpCreate(builder, loc, solve.getX(),
+                                              withTrailing({numLevels}));
+  auto levels = [&](int64_t start, int64_t limit) -> Value {
+    SmallVector<int64_t> starts(levelAxis + 1, 0),
+        limits(withTrailing({limit})), strides(levelAxis + 1, 1);
+    starts[levelAxis] = start;
+    return stablehlo::SliceOpCreate(builder, loc, solution, starts, limits,
+                                    strides);
+  };
+
+  // The ratios, from a loop over the pivots: the pivot ops of the forward
+  // body, raised again with each level's coefficients.
+  auto indexTy = RankedTensorType::get({}, builder.getI64Type());
+  auto indexConst = [&](int64_t v) -> Value {
+    return stablehlo::ConstantOp::create(
+        builder, loc, indexTy, cast<ElementsAttr>(makeAttr(indexTy, v)));
+  };
+  auto ratiosTy = forwardPc->getTensorType(elemTy);
+  auto lanesTy = pc.getTensorType(elemTy);
+  Value inits[] = {
+      indexConst(0), firstPivot,
+      stablehlo::ConstantOp::create(builder, loc, ratiosTy,
+                                    cast<ElementsAttr>(makeAttr(ratiosTy, 0)))};
+  auto pivotLoop = stablehlo::WhileOp::create(builder, loc, inits);
+  Block *cond = new Block(), *body = new Block();
+  pivotLoop->getRegion(0).push_back(cond);
+  pivotLoop->getRegion(1).push_back(body);
+  for (Block *block : {cond, body})
+    for (Value init : inits)
+      block->addArgument(init.getType(), loc);
+  {
+    OpBuilder::InsertionGuard guard(builder);
+    builder.setInsertionPointToStart(cond);
+    Value inBounds = stablehlo::CompareOp::create(
+        builder, loc, cond->getArgument(0), indexConst(numIterations),
+        stablehlo::ComparisonDirection::LT);
+    stablehlo::ReturnOp::create(builder, loc, inBounds);
+  }
+  {
+    OpBuilder::InsertionGuard guard(builder);
+    builder.setInsertionPointToStart(body);
+    Value level = body->getArgument(0);
+    Value pivot = body->getArgument(1);
+    Value ratios = body->getArgument(2);
+    IRMapping levelMapping = mapping;
+    levelMapping.map(sweep.forward.getRegionIterArgs()[sweep.pivotPosition],
+                     pivot);
+    maps[pivot] = identityMap(pc);
+
+    // Each value of the forward body the pivot ops read, at this level.
+    SmallVector<Value> levelStarts(levelAxis, indexConst(0));
+    levelStarts.push_back(level);
+    // The induction variable is the level itself; values defined outside
+    // the forward body keep their raised value.
+    levelMapping.map(forwardIV, level);
+    maps[level] = affine::AffineValueMap(AffineMap::get(ctx), {});
+    Block *forwardBody = forward.getBody();
+    llvm::SmallPtrSet<Value, 8> atLevels;
+    for (Operation *op : sweep.pivotOps) {
+      for (Value operand : op->getOperands()) {
+        Operation *def = operand.getDefiningOp();
+        if (!def || def->getBlock() != forwardBody ||
+            sweep.recurrenceOps.contains(def) ||
+            !atLevels.insert(operand).second)
+          continue;
+        Value all = lanes(mapping, operand, *forwardPc);
+        if (!all)
+          return abandonWhileBody(body, builder, loc);
+        Value atLevel = stablehlo::DynamicSliceOp::create(
+            builder, loc, all, levelStarts, levelTy.getShape());
+        atLevel = stablehlo::ReshapeOpCreate(builder, loc, atLevel, batchShape);
+        levelMapping.map(operand, atLevel);
+        maps[atLevel] = identityMap(pc);
+      }
+      if (tryRaisingOpToStableHLO(op, levelMapping, builder, maps, pc).failed())
+        return abandonWhileBody(body, builder, loc);
+    }
+    Value ratio = lanes(levelMapping, sweep.ratio, pc);
+    Value nextPivot = lanes(levelMapping, sweep.nextPivot, pc);
+    if (!ratio || !nextPivot)
+      return abandonWhileBody(body, builder, loc);
+    ratio = stablehlo::ReshapeOpCreate(builder, loc, ratio, levelTy.getShape());
+    ratios = stablehlo::DynamicUpdateSliceOp::create(builder, loc, ratios,
+                                                     ratio, levelStarts);
+    Value nextLevel =
+        stablehlo::AddOp::create(builder, loc, level, indexConst(1));
+    stablehlo::ReturnOp::create(builder, loc,
+                                ValueRange{nextLevel, nextPivot, ratios});
+  }
+  Value lastPivot = pivotLoop.getResult(1);
+  Value ratios = pivotLoop.getResult(2);
+  assert(lastPivot.getType() == lanesTy);
+  maps[lastPivot] = identityMap(pc);
+  maps[ratios] = identityMap(*forwardPc);
+
+  // The forward loop stores the ratios, and for the solution of levels 1 to
+  // L what the back substitution leaves there.
+  Value solvedLevels = levels(1, numLevels);
+  maps[solvedLevels] = identityMap(*forwardPc);
+  mapping.map(sweep.ratio, ratios);
+  mapping.map(sweep.nextSolution, solvedLevels);
+  for (Operation *store :
+       {sweep.ratioStore.getOperation(), sweep.eliminatedStore.getOperation()})
+    if (tryRaisingOpToStableHLO(store, mapping, builder, maps, *forwardPc)
+            .failed())
+      return failure();
+
+  // Iteration m of the back substitution solves level L - 1 - m.
+  emitIVToStableHLO(builder, backwardIV, *backwardRange, mapping, maps, strip);
+  Value backwardLevels = stablehlo::ReverseOp::create(
+      builder, loc, levels(0, numIterations), SmallVector<int64_t>{levelAxis});
+  maps[backwardLevels] = identityMap(*backwardPc);
+  mapping.map(sweep.solution, backwardLevels);
+  if (tryRaisingOpToStableHLO(sweep.solutionStore, mapping, builder, maps,
+                              *backwardPc)
+          .failed())
+    return failure();
+
+  auto level = [&](int64_t k) -> Value {
+    Value v =
+        stablehlo::ReshapeOpCreate(builder, loc, levels(k, k + 1), batchShape);
+    maps[v] = identityMap(pc);
+    return v;
+  };
+  mapping.map(forward.getResult(sweep.pivotPosition), lastPivot);
+  mapping.map(forward.getResult(sweep.solutionPosition), level(numIterations));
+  if (backward.getNumResults())
+    mapping.map(backward.getResult(0), level(0));
+
+  parentMapping = mapping;
+  return success();
+}
+
 // A constant global with a dense initializer (a kernel-local lookup table
 // the optimizer promoted to rodata) is a tensor the module already holds.
 static DenseElementsAttr constantGlobalInitializer(LLVM::AddressOfOp addr) {
@@ -6277,6 +6505,16 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
 
   // Inner for op
   if (auto forOp = dyn_cast<affine::AffineForOp>(op)) {
+    if (pc.options.raiseTridiagonalSolve) {
+      // The back substitution of a Thomas sweep, raised with its forward
+      // loop.
+      if (mapping.contains(forOp.getInductionVar()))
+        return success();
+      if (auto sweep = matchThomasSweep(forOp))
+        if (tryRaisingThomasSweepToStableHLO(*sweep, mapping, builder, maps, pc)
+                .succeeded())
+          return success();
+    }
     if (pc.options.enableLockstepFor && forOp.hasConstantBounds() &&
         tryRaisingLockStepForOpToStableHLO(forOp, mapping, builder, maps, pc)
             .succeeded()) {
@@ -8017,9 +8255,9 @@ struct AffineToStableHLORaisingPass
   }
 
   void runOnOperation() override {
-    ParallelContext::Options options{enable_lockstep_for, dump_failed_lockstep,
-                                     prefer_while_raising, strip_llvm_debuginfo,
-                                     unroll_budget};
+    ParallelContext::Options options{
+        enable_lockstep_for,  dump_failed_lockstep, prefer_while_raising,
+        strip_llvm_debuginfo, unroll_budget,        raise_tridiagonal_solve};
     std::vector<func::FuncOp> funcs;
 
     auto context = getOperation()->getContext();
