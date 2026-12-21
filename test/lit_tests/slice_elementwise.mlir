@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt --split-input-file --pass-pipeline="builtin.module(enzyme-hlo-generate-td{patterns=slice_elementwise<1>},transform-interpreter,enzyme-hlo-remove-transform)" %s | FileCheck %s
+// RUN: enzymexlamlir-opt --pass-pipeline="builtin.module(enzyme-hlo-generate-td{patterns=slice_elementwise<1>},transform-interpreter,enzyme-hlo-remove-transform)" %s | FileCheck %s
 
 func.func @main(%arg0: tensor<16xf64>) -> (tensor<3xf64>, tensor<3xf64>, tensor<3xf64>) {
   %27 = stablehlo.convert %arg0 : tensor<16xf64>
@@ -17,8 +17,6 @@ func.func @main(%arg0: tensor<16xf64>) -> (tensor<3xf64>, tensor<3xf64>, tensor<
 // CHECK-NEXT:    return %4, %3, %2 : tensor<3xf64>, tensor<3xf64>, tensor<3xf64>
 // CHECK-NEXT:  }
 
-// -----
-
 func.func @strided_aligned_odd_span(%arg0: tensor<16xf64>) -> (tensor<5xf64>, tensor<5xf64>) {
   %0 = stablehlo.negate %arg0 : tensor<16xf64>
   %1 = stablehlo.slice %0 [1:10:2] : (tensor<16xf64>) -> tensor<5xf64>
@@ -34,8 +32,6 @@ func.func @strided_aligned_odd_span(%arg0: tensor<16xf64>) -> (tensor<5xf64>, te
 // CHECK-DAG:     %[[R1:.*]] = stablehlo.slice %[[NEG]] [0:5] : (tensor<6xf64>) -> tensor<5xf64>
 // CHECK:         return %[[R1]], %[[R2]] : tensor<5xf64>, tensor<5xf64>
 // CHECK-NEXT:  }
-
-// -----
 
 func.func @strided_aligned_even_span(%arg0: tensor<16xf64>) -> (tensor<4xf64>, tensor<4xf64>) {
   %0 = stablehlo.negate %arg0 : tensor<16xf64>
