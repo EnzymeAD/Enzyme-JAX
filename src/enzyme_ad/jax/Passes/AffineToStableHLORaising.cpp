@@ -4842,12 +4842,12 @@ static LogicalResult tryRaisingThomasSweepToStableHLO(
     Value duAbove = stablehlo::ConcatenateOp::create(
         builder, loc, ValueRange{zeroLevel, slice(du, 0, numIterations)},
         levelAxis);
+    Value finiteDiagonal =
+        stablehlo::IsFiniteOp::create(builder, loc, boolTy, d);
+    Value finiteRhs = stablehlo::IsFiniteOp::create(builder, loc, boolTy, b);
     Value inactive = stablehlo::NotOp::create(
         builder, loc,
-        stablehlo::AndOp::create(
-            builder, loc,
-            stablehlo::IsFiniteOp::create(builder, loc, boolTy, d),
-            stablehlo::IsFiniteOp::create(builder, loc, boolTy, b)));
+        stablehlo::AndOp::create(builder, loc, finiteDiagonal, finiteRhs));
     for (Value coupling : {dl, du, dlBelow, duAbove})
       inactive = stablehlo::AndOp::create(
           builder, loc, inactive,
@@ -4874,7 +4874,6 @@ static LogicalResult tryRaisingThomasSweepToStableHLO(
         builder, loc, indexTy, cast<ElementsAttr>(makeAttr(indexTy, v)));
   };
   auto ratiosTy = forwardPc->getTensorType(elemTy);
-  auto lanesTy = pc.getTensorType(elemTy);
   Value inits[] = {
       indexConst(0), firstPivot,
       stablehlo::ConstantOp::create(builder, loc, ratiosTy,
@@ -4947,7 +4946,7 @@ static LogicalResult tryRaisingThomasSweepToStableHLO(
   }
   Value lastPivot = pivotLoop.getResult(1);
   Value ratios = pivotLoop.getResult(2);
-  assert(lastPivot.getType() == lanesTy);
+  assert(lastPivot.getType() == pc.getTensorType(elemTy));
   maps[lastPivot] = identityMap(pc);
   maps[ratios] = identityMap(*forwardPc);
 
