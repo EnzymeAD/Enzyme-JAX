@@ -6,9 +6,11 @@ general LLVM style.
 
 ---
 
-# Fast Local Development Builds
+# Fast Local Development Builds (Bazel Only)
 
-Concise, repo-specific instructions for fast local builds and targeted iteration in Enzyme-JAX.
+> **Scope**: The instructions in this section apply **only when building with Bazel**. If you are using another build tool or internal build system, disregard this section.
+
+Concise, repo-specific instructions for fast local Bazel builds and targeted iteration in Enzyme-JAX.
 
 ## 1. Fast Local Bazel Builds (Default Agent Workflow)
 
