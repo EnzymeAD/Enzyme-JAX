@@ -446,7 +446,7 @@ struct NoNanCheckedOpRewritePattern
   }
 
 protected:
-  bool allowOnFloatingPointMath = false;
+  bool allowOnFloatingPointMath = true;
 };
 
 struct NoopSlice final
@@ -49140,6 +49140,28 @@ void mlir::transform::addNoNanMulSimplify(RewritePatternSet &patterns,
                                           PatternBenefit benefit) {
   patterns.insert<NoNanMulSimplify>(allowOnFloatingPointMath, &context,
                                     benefit);
+}
+
+void mlir::transform::addMulZeroPad(RewritePatternSet &patterns,
+                                    bool allowOnFloatingPointMath,
+                                    MLIRContext &context,
+                                    PatternBenefit benefit) {
+  patterns.insert<MulZeroPad>(allowOnFloatingPointMath, &context, benefit);
+}
+
+void mlir::transform::addDivZeroPad(RewritePatternSet &patterns,
+                                    bool allowOnFloatingPointMath,
+                                    MLIRContext &context,
+                                    PatternBenefit benefit) {
+  patterns.insert<DivZeroPad>(allowOnFloatingPointMath, &context, benefit);
+}
+
+void mlir::transform::addBinopPadToConcatMul(RewritePatternSet &patterns,
+                                             bool allowOnFloatingPointMath,
+                                             MLIRContext &context,
+                                             PatternBenefit benefit) {
+  patterns.insert<BinopPadToConcat<stablehlo::MulOp>>(allowOnFloatingPointMath,
+                                                      &context, benefit);
 }
 
 void mlir::transform::addNoNanDivSimplify(RewritePatternSet &patterns,

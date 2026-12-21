@@ -41,6 +41,13 @@ void addNoNanMulSimplify(RewritePatternSet &patterns,
 void addNoNanDivSimplify(RewritePatternSet &patterns,
                          bool allowOnFloatingPointMath, MLIRContext &context,
                          PatternBenefit benefit);
+void addMulZeroPad(RewritePatternSet &patterns, bool allowOnFloatingPointMath,
+                   MLIRContext &context, PatternBenefit benefit);
+void addDivZeroPad(RewritePatternSet &patterns, bool allowOnFloatingPointMath,
+                   MLIRContext &context, PatternBenefit benefit);
+void addBinopPadToConcatMul(RewritePatternSet &patterns,
+                            bool allowOnFloatingPointMath, MLIRContext &context,
+                            PatternBenefit benefit);
 void addNoNanZeroBasePowSimplify(RewritePatternSet &patterns,
                                  bool allowOnFloatingPointMath,
                                  MLIRContext &context, PatternBenefit benefit);

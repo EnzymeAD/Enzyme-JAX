@@ -878,11 +878,8 @@ static void addPadPasses(std::vector<std::string> &list,
   list.push_back("reduce_pad<1>");
   list.push_back("broadcast_pad<1>");
   list.push_back("zero_product_reshape_pad<1>");
-  list.push_back("mul_zero_pad<1>");
-  list.push_back("div_zero_pad<1>");
   list.push_back("binop_const_reshape_pad<1>");
   list.push_back("binop_pad_to_concat_add<1>");
-  list.push_back("binop_pad_to_concat_mul<1>");
   list.push_back("binop_const_pad_add<1>");
   list.push_back("binop_const_pad_subtract<1>");
   list.push_back("binop_const_pad_mul<1>");
@@ -1102,6 +1099,9 @@ static void addNoNanPasses(std::vector<std::string> &list, bool noNan) {
   list.push_back(passWithArg("not_compare", noNan));
   list.push_back(passWithArg("common_compare_expression_rewrite", noNan));
   list.push_back(passWithArg("square_abs_simplify", noNan));
+  list.push_back(passWithArg("mul_zero_pad", noNan));
+  list.push_back(passWithArg("div_zero_pad", noNan));
+  list.push_back(passWithArg("binop_pad_to_concat_mul", noNan));
 }
 
 static void addAllFinitePasses(std::vector<std::string> &list) {

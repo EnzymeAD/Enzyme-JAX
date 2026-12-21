@@ -1,5 +1,7 @@
 // RUN: enzymexlamlir-opt --pass-pipeline="builtin.module(enzyme-hlo-opt{no_nan=true})" %s | FileCheck %s
 // RUN: enzymexlamlir-opt --enzyme-hlo-opt %s | FileCheck %s --check-prefix=IEEE
+// RUN: enzymexlamlir-opt --enzyme-hlo-generate-td="patterns=div_zero_pad" --transform-interpreter --enzyme-hlo-remove-transform %s | FileCheck %s
+// RUN: enzymexlamlir-opt --enzyme-hlo-generate-td="patterns=div_zero_pad(0)" --transform-interpreter --enzyme-hlo-remove-transform %s | FileCheck %s --check-prefix=IEEE
 
 func.func @pad_div(%4: tensor<1x3x1024xf32>, %2: tensor<1x3x2048xf32>) -> tensor<1x3x2048xf32> {
   %constant_0 = stablehlo.constant dense<0.0> : tensor<f32>
