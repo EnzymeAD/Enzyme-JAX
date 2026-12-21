@@ -2795,9 +2795,12 @@ Value getIdentityValueForOp<stablehlo::MinOp>(OpBuilder &builder, Location loc,
     return stablehlo::ConstantOp::create(
         builder, loc, builder.getFloatAttr(elemType, negInf));
   } else if (auto intType = dyn_cast<IntegerType>(elemType)) {
-    auto minVal = APInt::getSignedMaxValue(intType.getWidth());
+    // i1 (bool) and unsigned integers compare as unsigned.
+    bool isUnsigned = intType.isUnsigned() || intType.getWidth() == 1;
+    auto maxVal = isUnsigned ? APInt::getMaxValue(intType.getWidth())
+                             : APInt::getSignedMaxValue(intType.getWidth());
     return stablehlo::ConstantOp::create(
-        builder, loc, builder.getIntegerAttr(elemType, minVal));
+        builder, loc, builder.getIntegerAttr(elemType, maxVal));
   }
   return nullptr;
 }
@@ -2811,9 +2814,12 @@ Value getIdentityValueForOp<stablehlo::MaxOp>(OpBuilder &builder, Location loc,
     return stablehlo::ConstantOp::create(builder, loc,
                                          builder.getFloatAttr(elemType, inf));
   } else if (auto intType = dyn_cast<IntegerType>(elemType)) {
-    auto maxVal = APInt::getSignedMinValue(intType.getWidth());
+    // i1 (bool) and unsigned integers compare as unsigned.
+    bool isUnsigned = intType.isUnsigned() || intType.getWidth() == 1;
+    auto minVal = isUnsigned ? APInt::getMinValue(intType.getWidth())
+                             : APInt::getSignedMinValue(intType.getWidth());
     return stablehlo::ConstantOp::create(
-        builder, loc, builder.getIntegerAttr(elemType, maxVal));
+        builder, loc, builder.getIntegerAttr(elemType, minVal));
   }
   return nullptr;
 }
