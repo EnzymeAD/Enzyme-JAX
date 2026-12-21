@@ -16679,8 +16679,8 @@ struct BinopBinopPadConst
 
 struct MulZeroPad
     : public NoNanCheckedOpRewritePattern<stablehlo::MulOp, MulZeroPad> {
-  using NoNanCheckedOpRewritePattern<
-      stablehlo::MulOp, MulZeroPad>::NoNanCheckedOpRewritePattern;
+  using NoNanCheckedOpRewritePattern<stablehlo::MulOp,
+                                     MulZeroPad>::NoNanCheckedOpRewritePattern;
 
   LogicalResult matchAndRewriteImpl(stablehlo::MulOp op,
                                     PatternRewriter &rewriter) const {
@@ -16728,8 +16728,8 @@ struct MulZeroPad
 
 struct DivZeroPad
     : public NoNanCheckedOpRewritePattern<stablehlo::DivOp, DivZeroPad> {
-  using NoNanCheckedOpRewritePattern<
-      stablehlo::DivOp, DivZeroPad>::NoNanCheckedOpRewritePattern;
+  using NoNanCheckedOpRewritePattern<stablehlo::DivOp,
+                                     DivZeroPad>::NoNanCheckedOpRewritePattern;
 
   LogicalResult matchAndRewriteImpl(stablehlo::DivOp op,
                                     PatternRewriter &rewriter) const {
@@ -49453,7 +49453,7 @@ struct EnzymeHLOOptPass
       patterns.add<ReducePad, BroadcastPad>(context);
     if (passses & 4)
       patterns.add<MulZeroPad, DivZeroPad>((no_nan || all_finite), context);
-      patterns.add<ZeroProductReshapePad>(context);
+    patterns.add<ZeroProductReshapePad>(context);
     if (passses & 8)
       patterns.add<BinopConstReshapePad, BinopConstPad<stablehlo::AddOp>,
                    BinopConstPad<stablehlo::SubtractOp>,
