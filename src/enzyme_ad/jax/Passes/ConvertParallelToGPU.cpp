@@ -33,6 +33,7 @@
 // #include "enzymexla/Passes/Passes.h"
 // #include "enzymexla/Passes/Utils.h"
 #include "src/enzyme_ad/jax/Utils.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -3211,6 +3212,116 @@ struct ConvertParallelToGPU1Pass
   }
 };
 
+/// Returns the value that \p v is a view or offset of, looking through the ops
+/// that derive one pointer or memref from another.
+static Value getUnderlyingPointer(Value v) {
+  while (Operation *op = v.getDefiningOp()) {
+    if (auto view = dyn_cast<ViewLikeOpInterface>(op))
+      v = view.getViewSource();
+    else if (auto gep = dyn_cast<LLVM::GEPOp>(op))
+      v = gep.getBase();
+    else if (auto cast = dyn_cast<LLVM::AddrSpaceCastOp>(op))
+      v = cast.getArg();
+    else if (auto p2m = dyn_cast<enzymexla::Pointer2MemrefOp>(op))
+      v = p2m.getSource();
+    else if (auto m2p = dyn_cast<enzymexla::Memref2PointerOp>(op))
+      v = m2p.getSource();
+    else
+      break;
+  }
+  return v;
+}
+
+/// Returns true if \p v cannot be based on the host function argument \p arg:
+/// it is not a pointer, or it is a view of another argument, an allocation or
+/// a global.
+static bool isNotBasedOn(Value v, BlockArgument arg) {
+  if (!isa<LLVM::LLVMPointerType, MemRefType>(v.getType()))
+    return true;
+  Value root = getUnderlyingPointer(v);
+  if (auto rootArg = dyn_cast<BlockArgument>(root))
+    return rootArg != arg && rootArg.getOwner() == arg.getOwner();
+  Operation *def = root.getDefiningOp();
+  if (isa<LLVM::AddressOfOp, memref::GetGlobalOp>(def))
+    return true;
+  auto memEffects = dyn_cast<MemoryEffectOpInterface>(def);
+  return memEffects &&
+         memEffects.getEffectOnValue<MemoryEffects::Allocate>(root).has_value();
+}
+
+/// Returns the LLVM argument attributes of the host function argument that
+/// \p launch passes as kernel operand \p idx, keeping only those that still
+/// hold for the kernel argument.
+static NamedAttrList getHostArgAttrs(gpu::LaunchFuncOp launch, unsigned idx) {
+  NamedAttrList attrs;
+  auto arg = dyn_cast<BlockArgument>(launch.getKernelOperand(idx));
+  if (!arg)
+    return attrs;
+  auto func = dyn_cast<FunctionOpInterface>(arg.getOwner()->getParentOp());
+  if (!func || arg.getOwner() != &func.getFunctionBody().front() ||
+      !func->isProperAncestor(launch))
+    return attrs;
+  DictionaryAttr argAttrs = func.getArgAttrDict(arg.getArgNumber());
+  if (!argAttrs)
+    return attrs;
+
+  // These describe the value or the accesses through it within the host
+  // function, so they hold for the kernel, which runs within it. Attributes
+  // describing the calling convention, such as byval, do not.
+  static constexpr StringLiteral kValueAttrs[] = {
+      "llvm.align",     "llvm.dereferenceable", "llvm.dereferenceable_or_null",
+      "llvm.nocapture", "llvm.nofree",          "llvm.nonnull",
+      "llvm.noundef",   "llvm.readnone",        "llvm.readonly",
+      "llvm.writeonly"};
+  for (StringRef name : kValueAttrs)
+    if (Attribute attr = argAttrs.get(name))
+      attrs.set(name, attr);
+
+  // noalias only holds if the kernel does not also get another pointer based
+  // on the argument.
+  StringRef noAlias = LLVM::LLVMDialect::getNoAliasAttrName();
+  if (Attribute attr = argAttrs.get(noAlias)) {
+    bool othersDisjoint = true;
+    for (auto [i, operand] : llvm::enumerate(launch.getKernelOperands()))
+      if (i != idx && !isNotBasedOn(operand, arg))
+        othersDisjoint = false;
+    if (othersDisjoint)
+      attrs.set(noAlias, attr);
+  }
+  return attrs;
+}
+
+/// Outlining a kernel into a gpu.func drops the LLVM attributes of the host
+/// function arguments it uses. Copy those that hold for every launch back onto
+/// the kernel arguments.
+static void propagateHostArgAttrs(Operation *root,
+                                  SymbolTableCollection &symbolTable) {
+  llvm::MapVector<gpu::GPUFuncOp, SmallVector<gpu::LaunchFuncOp>> launches;
+  root->walk([&](gpu::LaunchFuncOp launch) {
+    if (auto func = dyn_cast_or_null<gpu::GPUFuncOp>(
+            symbolTable.lookupNearestSymbolFrom(launch, launch.getKernel())))
+      launches[func].push_back(launch);
+  });
+
+  for (auto &[func, funcLaunches] : launches) {
+    for (unsigned idx = 0, e = func.getNumArguments(); idx < e; ++idx) {
+      if (funcLaunches.front().getKernelOperand(idx).getType() !=
+          func.getArgumentTypes()[idx])
+        continue;
+      NamedAttrList attrs = getHostArgAttrs(funcLaunches.front(), idx);
+      for (gpu::LaunchFuncOp launch : ArrayRef(funcLaunches).drop_front()) {
+        NamedAttrList other = getHostArgAttrs(launch, idx);
+        for (NamedAttribute attr : llvm::to_vector(attrs))
+          if (other.get(attr.getName()) != attr.getValue())
+            attrs.erase(attr.getName());
+      }
+      for (NamedAttribute attr : attrs)
+        if (!func.getArgAttr(idx, attr.getName()))
+          func.setArgAttr(idx, attr.getName(), attr.getValue());
+    }
+  }
+}
+
 struct ConvertParallelToGPU2Pass
     : public enzyme::impl::ConvertParallelToGPU2Base<
           ConvertParallelToGPU2Pass> {
@@ -3284,6 +3395,7 @@ gdgo->erase();
     }
     SymbolTableCollection symbolTable;
     symbolTable.getSymbolTable(getOperation());
+    propagateHostArgAttrs(getOperation(), symbolTable);
     getOperation()->walk([&](GPUErrorOp err) {
       std::string sm;
       // The host symbol whose address the program passes around; outlined

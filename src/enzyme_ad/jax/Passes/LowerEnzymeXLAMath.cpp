@@ -46,6 +46,27 @@ createConstantOpFromScalar(PatternRewriter &rewriter, Location loc, Type type,
 namespace {
 #include "src/enzyme_ad/jax/Passes/LowerEnzymeXLAMathPatterns.cpp.inc"
 
+// Lower a tensor-typed enzymexla.math.rcp_approx_ftz to a plain division,
+// which refines the approximation. The flushing of subnormals is dropped:
+// outside a kernel, XLA's floating-point mode governs subnormals, as for the
+// rest of the program.
+struct LowerRcpApproxFtzOpToStableHLO
+    : public OpRewritePattern<enzymexla::RcpApproxFtzOp> {
+  using OpRewritePattern<enzymexla::RcpApproxFtzOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(enzymexla::RcpApproxFtzOp op,
+                                PatternRewriter &rewriter) const override {
+    // Scalar operands are polygeist-to-llvm's to lower.
+    if (!isa<RankedTensorType>(op.getType()))
+      return failure();
+
+    Value one =
+        createConstantOpFromScalar(rewriter, op.getLoc(), op.getType(), 1.0);
+    rewriter.replaceOpWithNewOp<stablehlo::DivOp>(op, one, op.getInput());
+    return success();
+  }
+};
+
 // Lower a tensor-typed enzyme.binomial_progress(n, s) to the Revolve advance
 // distance. Enzyme's own lower-enzyme-binomial-progress handles the scalar form
 // on scf/arith and skips tensors, leaving them to this pattern; the two mirror
@@ -1061,9 +1082,9 @@ void lowerEnzymeXLAMath(Operation *op, std::string backend,
 
   populateWithGenerated(patterns);
 
-  patterns
-      .add<LowerBinomialProgressOpToStableHLO, LowerEnzymeTransposeToStableHLO>(
-          context);
+  patterns.add<LowerBinomialProgressOpToStableHLO,
+               LowerEnzymeTransposeToStableHLO, LowerRcpApproxFtzOpToStableHLO>(
+      context);
   patterns.add<AttentionOpLowering, AttentionGradOpLowering>(backend, context);
   patterns.add<FmaOpLowering>(backend, decomposeTpuFma, context);
 
