@@ -4267,6 +4267,192 @@ public:
   }
 };
 
+namespace {
+/// Caches pushed in distinct branches of a region op. As at most one branch
+/// executes, they can share a single stack once hoisted out of it.
+struct BranchCacheGroup {
+  /// The type stored in the shared stack.
+  Type type;
+  /// The members of the group, with the index of the branch pushing each.
+  SmallVector<std::pair<unsigned, CacheInfo>> members;
+};
+} // namespace
+
+/// Returns the type a stack holding values of types \p a and \p b could use,
+/// or null if sharing it would take more storage than two separate stacks.
+static Type getSharedCacheType(Type a, Type b) {
+  if (a == b)
+    return a;
+
+  auto tensorA = dyn_cast<RankedTensorType>(a);
+  auto tensorB = dyn_cast<RankedTensorType>(b);
+  if (!tensorA || !tensorB || !tensorA.hasStaticShape() ||
+      !tensorB.hasStaticShape() || tensorA.getRank() != tensorB.getRank() ||
+      tensorA.getElementType() != tensorB.getElementType() ||
+      tensorA.getEncoding() != tensorB.getEncoding())
+    return {};
+
+  SmallVector<int64_t> shape;
+  for (auto [dimA, dimB] :
+       llvm::zip_equal(tensorA.getShape(), tensorB.getShape()))
+    shape.push_back(std::max(dimA, dimB));
+  auto shared = tensorA.clone(shape);
+  if (shared.getNumElements() >=
+      tensorA.getNumElements() + tensorB.getNumElements())
+    return {};
+  return shared;
+}
+
+/// Partitions the caches pushed in \p blocks, the branches of a region op,
+/// into groups that can share a stack. Two caches are grouped when their pops
+/// are in the same reverse op, preferring caches of the same type, then those
+/// whose shared stack saves the most storage.
+static SmallVector<BranchCacheGroup>
+groupBranchCaches(ArrayRef<Block *> blocks,
+                  llvm::MapVector<Value, CacheInfo> &caches) {
+  SmallVector<BranchCacheGroup> groups;
+  for (auto &[pushedValue, info] : caches) {
+    unsigned branch =
+        llvm::find(blocks, pushedValue.getParentBlock()) - blocks.begin();
+    assert(branch < blocks.size() && "cache not pushed in a branch");
+    Type cachedType = info.cachedType();
+
+    BranchCacheGroup *best = nullptr;
+    Type bestType;
+    int64_t bestSaving = 0;
+    for (BranchCacheGroup &group : groups) {
+      CacheInfo &leader = group.members.front().second;
+      if (llvm::any_of(group.members,
+                       [&](auto &member) { return member.first == branch; }) ||
+          leader.popOp->getParentOp() != info.popOp->getParentOp() ||
+          leader.initOp->getBlock() != info.initOp->getBlock())
+        continue;
+
+      if (group.type == cachedType) {
+        best = &group;
+        bestType = cachedType;
+        break;
+      }
+
+      Type shared = getSharedCacheType(group.type, cachedType);
+      if (!shared)
+        continue;
+      int64_t saving = cast<RankedTensorType>(group.type).getNumElements() +
+                       cast<RankedTensorType>(cachedType).getNumElements() -
+                       cast<RankedTensorType>(shared).getNumElements();
+      if (saving > bestSaving) {
+        best = &group;
+        bestType = shared;
+        bestSaving = saving;
+      }
+    }
+
+    if (!best) {
+      groups.push_back({cachedType, {{branch, info}}});
+      continue;
+    }
+    best->type = bestType;
+    best->members.emplace_back(branch, info);
+  }
+  return groups;
+}
+
+/// Appends to \p terms, the terminators of the branches of a region op, the
+/// value each branch pushes in \p groups, padded to the type of its group, or
+/// zero for branches pushing no value of a group.
+static void yieldBranchCaches(MutableArrayRef<BranchCacheGroup> groups,
+                              ArrayRef<Operation *> terms,
+                              PatternRewriter &rewriter) {
+  for (BranchCacheGroup &group : groups) {
+    Value dummy;
+    for (auto [branch, term] : llvm::enumerate(terms)) {
+      unsigned branchIdx = branch;
+      auto member = llvm::find_if(group.members, [&](auto &member) {
+        return member.first == branchIdx;
+      });
+      Value value;
+      if (member == group.members.end()) {
+        if (!dummy)
+          dummy = makeZero(rewriter, term->getLoc(), group.type);
+        value = dummy;
+      } else {
+        value = member->second.pushedValue();
+        if (value.getType() != group.type) {
+          OpBuilder::InsertionGuard guard(rewriter);
+          rewriter.setInsertionPoint(term);
+          auto type = cast<RankedTensorType>(group.type);
+          SmallVector<int64_t> high;
+          for (auto [dim, sharedDim] : llvm::zip_equal(
+                   cast<RankedTensorType>(value.getType()).getShape(),
+                   type.getShape()))
+            high.push_back(sharedDim - dim);
+          Value padValue = makeZero(rewriter, value.getLoc(),
+                                    type.clone(ArrayRef<int64_t>{}));
+          value = stablehlo::PadOp::create(
+              rewriter, value.getLoc(), type, value, padValue,
+              SmallVector<int64_t>(type.getRank(), 0), high,
+              SmallVector<int64_t>(type.getRank(), 0));
+        }
+      }
+      term->insertOperands(term->getNumOperands(), ValueRange(value));
+    }
+  }
+}
+
+/// Pushes \p results, the values yielded by yieldBranchCaches for \p groups,
+/// after the new region op, and pops them before the reverse op, slicing the
+/// popped value back to the type of each member.
+static void pushPopBranchCaches(MutableArrayRef<BranchCacheGroup> groups,
+                                ValueRange results, PatternRewriter &rewriter) {
+  for (auto [group, result] : llvm::zip_equal(groups, results)) {
+    CacheInfo &leader = group.members.front().second;
+    bool shared = group.members.size() > 1;
+
+    Value cache = leader.initOp.getResult();
+    if (shared) {
+      Operation *firstInit = leader.initOp;
+      for (auto &[branch, info] : group.members)
+        if (info.initOp->isBeforeInBlock(firstInit))
+          firstInit = info.initOp;
+
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPoint(firstInit);
+      cache = enzyme::InitOp::create(
+          rewriter, leader.initOp->getLoc(),
+          enzyme::CacheType::get(rewriter.getContext(), group.type));
+    }
+
+    enzyme::PushOp::create(rewriter, leader.pushOp->getLoc(), cache, result);
+
+    Value popped;
+    {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPoint(leader.popOp->getParentOp());
+      popped = enzyme::PopOp::create(rewriter, leader.popOp->getLoc(),
+                                     group.type, cache);
+    }
+
+    for (auto &[branch, info] : group.members) {
+      rewriter.eraseOp(info.pushOp);
+
+      Value value = popped;
+      if (info.cachedType() != group.type) {
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPoint(info.popOp);
+        auto type = cast<RankedTensorType>(info.cachedType());
+        value = stablehlo::SliceOp::create(
+            rewriter, info.popOp->getLoc(), type, popped,
+            SmallVector<int64_t>(type.getRank(), 0), type.getShape(),
+            SmallVector<int64_t>(type.getRank(), 1));
+      }
+      rewriter.replaceOp(info.popOp, value);
+
+      if (shared)
+        rewriter.eraseOp(info.initOp);
+    }
+  }
+}
+
 struct IfOpEnzymeOpsRemover
     : public EnzymeOpsRemoverOpInterface::ExternalModel<IfOpEnzymeOpsRemover,
                                                         stablehlo::IfOp> {
@@ -4296,10 +4482,11 @@ struct IfOpEnzymeOpsRemover
     // Caches:
     //
     // For each push, push after the if instead add a dummy value in the other
-    // branch.
+    // branch. Caches pushed in different branches share a single push, padding
+    // the smaller value if their shapes differ.
     //
     // For each pop in the reverse if, pop before the if instead of inside a
-    // branch.
+    // branch, slicing the popped value back to its shape if needed.
 
     auto ifOp = cast<stablehlo::IfOp>(op);
 
@@ -4346,20 +4533,9 @@ struct IfOpEnzymeOpsRemover
                                 ValueRange(falseValue));
     }
 
-    for (auto &[pushedValue, info] : pushedCaches) {
-      Value dummy =
-          makeZero(rewriter, pushedValue.getLoc(), pushedValue.getType());
-
-      Value trueValue =
-          pushedValue.getParentBlock() == trueBlock ? pushedValue : dummy;
-      Value falseValue =
-          pushedValue.getParentBlock() == falseBlock ? pushedValue : dummy;
-
-      trueTerm->insertOperands(trueTerm->getNumOperands(),
-                               ValueRange(trueValue));
-      falseTerm->insertOperands(falseTerm->getNumOperands(),
-                                ValueRange(falseValue));
-    }
+    SmallVector<BranchCacheGroup> cacheGroups =
+        groupBranchCaches({trueBlock, falseBlock}, pushedCaches);
+    yieldBranchCaches(cacheGroups, {trueTerm, falseTerm}, rewriter);
 
     auto newIf = stablehlo::IfOp::create(
         rewriter, ifOp->getLoc(), trueTerm->getOperandTypes(), ifOp.getPred());
@@ -4373,22 +4549,9 @@ struct IfOpEnzymeOpsRemover
       idx++;
     }
 
-    for (auto &[pushedValue, info] : pushedCaches) {
-      enzyme::PushOp::create(rewriter, info.pushOp->getLoc(),
-                             info.initOp.getResult(), newIf->getResult(idx));
-      rewriter.eraseOp(info.pushOp);
-
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPoint(info.popOp->getParentOp());
-
-      auto newPop = enzyme::PopOp::create(rewriter, info.popOp->getLoc(),
-                                          info.popOp.getResult().getType(),
-                                          info.popOp.getCache());
-      rewriter.replaceAllUsesWith(info.popOp.getResult(), newPop);
-      rewriter.eraseOp(info.popOp);
-
-      idx++;
-    }
+    pushPopBranchCaches(cacheGroups,
+                        newIf->getResults().slice(idx, cacheGroups.size()),
+                        rewriter);
 
     rewriter.replaceAllUsesWith(
         ifOp->getResults(),
@@ -4439,15 +4602,9 @@ struct CaseOpEnzymeOpsRemover
       }
     }
 
-    for (auto &[pushedValue, info] : pushedCaches) {
-      Value dummy =
-          makeZero(rewriter, pushedValue.getLoc(), pushedValue.getType());
-      for (auto &&[bb, term] : llvm::zip(blocks, terminators)) {
-        Value branchValue =
-            pushedValue.getParentBlock() == bb ? pushedValue : dummy;
-        term->insertOperands(term->getNumOperands(), ValueRange(branchValue));
-      }
-    }
+    SmallVector<BranchCacheGroup> cacheGroups =
+        groupBranchCaches(blocks, pushedCaches);
+    yieldBranchCaches(cacheGroups, terminators, rewriter);
 
     auto newCase = stablehlo::CaseOp::create(rewriter, caseOp->getLoc(),
                                              terminators[0]->getOperandTypes(),
@@ -4463,22 +4620,9 @@ struct CaseOpEnzymeOpsRemover
       idx++;
     }
 
-    for (auto &[pushedValue, info] : pushedCaches) {
-      enzyme::PushOp::create(rewriter, info.pushOp->getLoc(),
-                             info.initOp.getResult(), newCase->getResult(idx));
-      rewriter.eraseOp(info.pushOp);
-
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPoint(info.popOp->getParentOp());
-
-      auto newPop = enzyme::PopOp::create(rewriter, info.popOp->getLoc(),
-                                          info.popOp.getResult().getType(),
-                                          info.popOp.getCache());
-      rewriter.replaceAllUsesWith(info.popOp.getResult(), newPop);
-      rewriter.eraseOp(info.popOp);
-
-      idx++;
-    }
+    pushPopBranchCaches(cacheGroups,
+                        newCase->getResults().slice(idx, cacheGroups.size()),
+                        rewriter);
 
     rewriter.replaceAllUsesWith(
         caseOp->getResults(),
