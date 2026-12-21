@@ -78,9 +78,12 @@ struct MpiSendRev
 
     OpBuilder cacheBuilder(gutils->getNewFromOriginal(op));
     SmallVector<Value> caches;
-    for (Value v : {op.getDest(), op.getTag(), op.getComm()})
-      caches.push_back(gutils->initAndPushCache(gutils->getNewFromOriginal(v),
-                                                cacheBuilder));
+    caches.push_back(gutils->initAndPushCache(
+        gutils->getNewFromOriginal(op.getDest()), cacheBuilder));
+    caches.push_back(gutils->initAndPushCache(
+        gutils->getNewFromOriginal(op.getTag()), cacheBuilder));
+    caches.push_back(gutils->initAndPushCache(
+        gutils->getNewFromOriginal(op.getComm()), cacheBuilder));
     return caches;
   }
 
@@ -137,9 +140,12 @@ struct MpiRecvRev
 
     OpBuilder cacheBuilder(gutils->getNewFromOriginal(op));
     SmallVector<Value> caches;
-    for (Value v : {op.getDest(), op.getSource(), op.getComm()})
-      caches.push_back(gutils->initAndPushCache(gutils->getNewFromOriginal(v),
-                                                cacheBuilder));
+    caches.push_back(gutils->initAndPushCache(
+        gutils->getNewFromOriginal(op.getSource()), cacheBuilder));
+    caches.push_back(gutils->initAndPushCache(
+        gutils->getNewFromOriginal(op.getTag()), cacheBuilder));
+    caches.push_back(gutils->initAndPushCache(
+        gutils->getNewFromOriginal(op.getComm()), cacheBuilder));
     return caches;
   }
 
