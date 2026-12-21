@@ -122,6 +122,54 @@ module {
 
 // -----
 
+// One RMW, but four parallel iterations update a[0].
+#map = affine_map<() -> (0)>
+module {
+// CHECK-LABEL: func.func @parallel_self_dependence(
+// CHECK: affine.parallel
+// CHECK: enzyme.affine_atomic_rmw addf
+  func.func @parallel_self_dependence(%v: f32, %a: memref<?xf32>) {
+    %c1 = arith.constant 1 : index
+    %c4 = arith.constant 4 : index
+    %0 = "enzymexla.gpu_wrapper"(%c1, %c1, %c1, %c4, %c1, %c1) ({
+      affine.parallel (%i) = (0) to (4) {
+        %r = enzyme.affine_atomic_rmw addf %v, %a, (#map) [] monotonic : (f32, memref<?xf32>) -> f32
+      }
+      "enzymexla.polygeist_yield"() : () -> ()
+    }) : (index, index, index, index, index, index) -> index
+    return
+  }
+}
+
+// -----
+
+// Repeated updates to a[i] are safe when only the serial loop repeats them.
+#map = affine_map<(d0) -> (d0)>
+module {
+// CHECK-LABEL: func.func @serial_self_dependence(
+// CHECK: affine.parallel
+// CHECK: affine.for
+// CHECK-NOT: enzyme.affine_atomic_rmw
+// CHECK: affine.load
+// CHECK: arith.addf
+// CHECK: affine.store
+  func.func @serial_self_dependence(%v: f32, %a: memref<?xf32>) {
+    %c1 = arith.constant 1 : index
+    %c4 = arith.constant 4 : index
+    %0 = "enzymexla.gpu_wrapper"(%c1, %c1, %c1, %c4, %c1, %c1) ({
+      affine.parallel (%i) = (0) to (4) {
+        affine.for %j = 0 to 2 {
+          %r = enzyme.affine_atomic_rmw addf %v, %a, (#map) [%i] monotonic : (f32, memref<?xf32>) -> f32
+        }
+      }
+      "enzymexla.polygeist_yield"() : () -> ()
+    }) : (index, index, index, index, index, index) -> index
+    return
+  }
+}
+
+// -----
+
 #map = affine_map<(d0) -> (0)>
 module {
 // CHECK-LABEL:   func.func @two_racy_atomics_keep_atomics(
@@ -290,9 +338,7 @@ module {
 // CHECK:               affine.store %[[CONSTANT_0]], %[[ARG4]]{{\[}}%[[VAL_2]]] : memref<?xf32>
 // CHECK:               %[[MULF_1:.*]] = arith.mulf %[[LOAD_2]], %[[ARG0]] : f32
 // CHECK:               %[[MULF_2:.*]] = arith.mulf %[[LOAD_2]], %[[LOAD_1]] : f32
-// CHECK:               %[[LOAD_3:.*]] = affine.load %[[ARG2]][0] : memref<?xf32>
-// CHECK:               %[[ADDF_0:.*]] = arith.addf %[[LOAD_3]], %[[MULF_1]] : f32
-// CHECK:               affine.store %[[ADDF_0]], %[[ARG2]][0] : memref<?xf32>
+// CHECK:               enzyme.affine_atomic_rmw addf %[[MULF_1]], %[[ARG2]],
 // CHECK:               affine.yield %[[MULF_2]] : f32
 // CHECK:             }
 // CHECK:             memref.dealloc %[[ALLOC_0]] : memref<4xf32>
@@ -416,9 +462,7 @@ module {
 // CHECK:               affine.store %[[CONSTANT_0]], %[[ARG4]]{{\[}}%[[VAL_2]]] : memref<?xf32>
 // CHECK:               %[[MULF_1:.*]] = arith.mulf %[[LOAD_2]], %[[ARG0]] : f32
 // CHECK:               %[[MULF_2:.*]] = arith.mulf %[[LOAD_2]], %[[LOAD_1]] : f32
-// CHECK:               %[[LOAD_3:.*]] = affine.load %[[ARG2]][0] : memref<?xf32>
-// CHECK:               %[[ADDF_0:.*]] = arith.addf %[[LOAD_3]], %[[MULF_1]] : f32
-// CHECK:               affine.store %[[ADDF_0]], %[[ARG2]][0] : memref<?xf32>
+// CHECK:               enzyme.affine_atomic_rmw addf %[[MULF_1]], %[[ARG2]],
 // CHECK:               affine.yield %[[MULF_2]] : f32
 // CHECK:             }
 // CHECK:             memref.dealloc %[[ALLOC_0]] : memref<4xf32>
