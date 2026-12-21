@@ -1475,12 +1475,10 @@ def AffineToStableHLORaising : Pass<"raise-affine-to-stablehlo"> {
            /*C++ variable name=*/"raise_tridiagonal_solve",
            /*CLI argument=*/"raise_tridiagonal_solve",
            /*type=*/"bool",
-           /*default=*/"false",
+           /*default=*/"true",
            /*description=*/
            "Raise a Thomas sweep (a forward elimination loop followed by a "
-           "back substitution loop) to one enzymexla.linalg.tridiagonal_solve. "
-           "The solve neither keeps the right-hand side where a pivot is "
-           "nearly zero nor masks off-diagonal products, as some sweeps do">,
+           "back substitution loop) to one enzymexla.linalg.tridiagonal_solve">,
        Option<
            /*C++ variable name=*/"specialize_loop_bounds",
            /*CLI argument=*/"specialize_loop_bounds",

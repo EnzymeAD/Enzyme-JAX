@@ -680,3 +680,7 @@ module {
 // CHECK:      %[[ALIGN1:.+]] = stablehlo.broadcast_in_dim %{{.+}}, dims = [0, 3, 1, 2] : (tensor<2x16x16x3xf32>) -> tensor<2x16x3x16xf32>
 // CHECK:      %[[ALIGN2:.+]] = stablehlo.broadcast_in_dim %{{.+}}, dims = [0, 3, 1, 2] : (tensor<2x16x16x3xf32>) -> tensor<2x16x3x16xf32>
 // CHECK:      stablehlo.while(%iterArg = %{{.+}}, %iterArg_{{.+}} = %[[ALIGN1]], %iterArg_{{.+}} = %[[ALIGN2]],
+
+// The two kernels with a back substitution solve each of their 648 columns
+// (2x16x3x16 lanes, some guarded off) with one tridiagonal solve.
+// CHECK:      enzymexla.linalg.tridiagonal_solve {{.+}} : (tensor<2x16x3x16x50xf32>, tensor<2x16x3x16x50xf32>, tensor<2x16x3x16x50xf32>, tensor<2x16x3x16x50x1xf32>) -> (tensor<2x16x3x16x50x1xf32>, tensor<2x16x3x16xi32>)

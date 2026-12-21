@@ -1,5 +1,5 @@
-// RUN: enzymexlamlir-opt %s --raise-affine-to-stablehlo="prefer_while_raising=false raise_tridiagonal_solve=true" | FileCheck %s
-// RUN: enzymexlamlir-opt %s --raise-affine-to-stablehlo="prefer_while_raising=false" | FileCheck %s --check-prefix=DEFAULT
+// RUN: enzymexlamlir-opt %s --raise-affine-to-stablehlo="prefer_while_raising=false" | FileCheck %s
+// RUN: enzymexlamlir-opt %s --raise-affine-to-stablehlo="prefer_while_raising=false raise_tridiagonal_solve=false" | FileCheck %s --check-prefix=DISABLED
 
 // A Thomas sweep over 8 levels of 4x4 columns, as Oceananigans writes it: the
 // back substitution carries the solution of the level above, and the
@@ -48,8 +48,7 @@ func.func private @thomas(%phi: memref<8x4x4xf32>, %a: memref<8x4x4xf32>, %b: me
 // CHECK-NOT:     stablehlo.while
 // CHECK:         return
 
-// DEFAULT-LABEL: func.func private @thomas
-// DEFAULT-NOT:   enzymexla.linalg.tridiagonal_solve
+// DISABLED-NOT:  enzymexla.linalg.tridiagonal_solve
 
 // The same sweep with the off-diagonal products masked where the
 // off-diagonal is zero, as Julia lowers `x * y * (x != 0)`.
