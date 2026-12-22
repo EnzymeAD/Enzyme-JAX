@@ -29,9 +29,11 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/TinyPtrVector.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 
 #define DEBUG_TYPE "optimize-communication"
 
@@ -5412,6 +5414,140 @@ struct ReorderAssociativeOp : public OpRewritePattern<opTy> {
 // Readers for the backend_config of an _SPMDInternalOp_MultiSlice custom
 // call: "dimension=1,amount=2,start_indices=[0, 1, 0],limit_indices=[...],
 // strides=[1, 1, 1],bufferize=0".
+/// Tracks per-block operation ordering and an index of single-result
+/// zero-operand ops (`ConstantOp`, `sdy::ConstantOp`, `IotaOp`) for O(1)
+/// deduplication across anchors.
+struct OptimizeCommBlockOrder : public BlockOpOrder {
+  static bool isIndexedZeroOperandOp(Operation *op) {
+    return op && op->getNumOperands() == 0 && op->getNumResults() == 1 &&
+           op->getNumRegions() == 0 &&
+           isa<stablehlo::ConstantOp, sdy::ConstantOp, stablehlo::IotaOp>(op);
+  }
+
+  static size_t hashZeroOperandOp(Operation *op) {
+    // Clear the top bit so the key never collides with DenseMapInfo<size_t>'s
+    // empty (~0) or tombstone (~0 - 1) sentinels in upstream LLVM.
+    return static_cast<size_t>(OperationEquivalence::computeHash(
+               op, OperationEquivalence::ignoreHashValue,
+               OperationEquivalence::ignoreHashValue,
+               OperationEquivalence::IgnoreLocations)) &
+           (std::numeric_limits<size_t>::max() >> 1);
+  }
+
+  void eraseFromBucket(Operation *op, Block *block, size_t hash) {
+    auto blockIt = zeroOpBuckets.find(block);
+    if (blockIt == zeroOpBuckets.end())
+      return;
+    auto bucketIt = blockIt->second.find(hash);
+    if (bucketIt == blockIt->second.end())
+      return;
+    auto &ops = bucketIt->second;
+    if (auto it = llvm::find(ops, op); it != ops.end())
+      ops.erase(it);
+    if (ops.empty())
+      blockIt->second.erase(bucketIt);
+  }
+
+  void recordZeroOperandOp(Operation *op) {
+    if (!isIndexedZeroOperandOp(op))
+      return;
+    Block *block = op->getBlock();
+    auto prevIt = zeroOpKeys.find(op);
+    auto blockIt = block ? zeroOpBuckets.find(block) : zeroOpBuckets.end();
+    if (blockIt == zeroOpBuckets.end()) {
+      if (prevIt != zeroOpKeys.end()) {
+        eraseFromBucket(op, prevIt->second.first, prevIt->second.second);
+        zeroOpKeys.erase(prevIt);
+      }
+      return;
+    }
+    size_t hash = hashZeroOperandOp(op);
+    if (prevIt != zeroOpKeys.end()) {
+      if (prevIt->second.first == block && prevIt->second.second == hash)
+        return;
+      eraseFromBucket(op, prevIt->second.first, prevIt->second.second);
+    }
+    blockIt->second[hash].push_back(op);
+    zeroOpKeys[op] = {block, hash};
+  }
+
+  ArrayRef<Operation *> findZeroOperandCandidates(Operation *candidate) {
+    if (!isIndexedZeroOperandOp(candidate))
+      return {};
+    Block *block = candidate->getBlock();
+    if (!block)
+      return {};
+    auto [blockIt, inserted] = zeroOpBuckets.try_emplace(block);
+    if (inserted) {
+      for (Operation &op : *block) {
+        if (!isIndexedZeroOperandOp(&op))
+          continue;
+        size_t hash = hashZeroOperandOp(&op);
+        blockIt->second[hash].push_back(&op);
+        zeroOpKeys[&op] = {block, hash};
+      }
+    }
+    auto bucketIt = blockIt->second.find(hashZeroOperandOp(candidate));
+    return bucketIt == blockIt->second.end()
+               ? ArrayRef<Operation *>{}
+               : ArrayRef<Operation *>{bucketIt->second};
+  }
+
+  // Reuses an earlier equivalent zero-operand op in the same block (erasing
+  // `v`'s defining op), or records `v`'s op and replaces later equivalents.
+  Value deduplicateZeroOperandOp(Value v, PatternRewriter &rewriter) {
+    Operation *op = v.getDefiningOp();
+    if (!op)
+      return v;
+    SmallVector<Operation *> below;
+    for (Operation *cand : findZeroOperandCandidates(op)) {
+      if (cand == op || cand->getBlock() != op->getBlock())
+        continue;
+      if (!OperationEquivalence::isEquivalentTo(
+              cand, op, OperationEquivalence::IgnoreLocations))
+        continue;
+      if (isBeforeInBlock(cand, op)) {
+        rewriter.eraseOp(op);
+        return cand->getResult(0);
+      }
+      below.push_back(cand);
+    }
+    recordZeroOperandOp(op);
+    for (Operation *dup : below)
+      rewriter.replaceOp(dup, op->getResults());
+    return v;
+  }
+
+  void notifyOperationInserted(Operation *op,
+                               OpBuilder::InsertPoint previous) override {
+    BlockOpOrder::notifyOperationInserted(op, previous);
+    recordZeroOperandOp(op);
+  }
+
+  void notifyOperationErased(Operation *op) override {
+    BlockOpOrder::notifyOperationErased(op);
+    if (auto it = zeroOpKeys.find(op); it != zeroOpKeys.end()) {
+      eraseFromBucket(op, it->second.first, it->second.second);
+      zeroOpKeys.erase(it);
+    }
+  }
+
+  void notifyBlockErased(Block *block) override {
+    BlockOpOrder::notifyBlockErased(block);
+    auto blockIt = zeroOpBuckets.find(block);
+    if (blockIt == zeroOpBuckets.end())
+      return;
+    for (auto &[hash, ops] : blockIt->second)
+      for (Operation *op : ops)
+        zeroOpKeys.erase(op);
+    zeroOpBuckets.erase(blockIt);
+  }
+
+private:
+  DenseMap<Block *, DenseMap<size_t, TinyPtrVector<Operation *>>> zeroOpBuckets;
+  DenseMap<Operation *, std::pair<Block *, size_t>> zeroOpKeys;
+};
+
 static std::optional<int64_t> parseMultiSliceConfigInt(StringRef cfg,
                                                        StringRef key) {
   SmallVector<StringRef> items;
@@ -5544,9 +5680,10 @@ static bool isSliceAtDUSWindow(stablehlo::DynamicUpdateSliceOp dus,
 struct DUSSinkSlicesComm
     : public OpRewritePattern<stablehlo::DynamicUpdateSliceOp> {
   int maxExtraPercent;
-  BlockOpOrder *blockOrder;
+  OptimizeCommBlockOrder *blockOrder;
   DUSSinkSlicesComm(MLIRContext *context, int maxExtraPercent,
-                    BlockOpOrder *blockOrder, PatternBenefit benefit = 1)
+                    OptimizeCommBlockOrder *blockOrder,
+                    PatternBenefit benefit = 1)
       : OpRewritePattern(context, benefit), maxExtraPercent(maxExtraPercent),
         blockOrder(blockOrder) {}
 
@@ -5562,7 +5699,7 @@ struct DUSSinkSlicesComm
     PatternRewriter &rewriter;
     // The DUS being rewritten.
     Operation *anchor;
-    BlockOpOrder *blockOrder;
+    OptimizeCommBlockOrder *blockOrder;
     SmallVector<Operation *> created;
     DenseSet<Operation *> createdSet;
     llvm::MapVector<std::tuple<Value, int64_t, int64_t, int64_t>, Value> cache;
@@ -5598,7 +5735,7 @@ struct DUSSinkSlicesComm
     }
 
     Widener(PatternRewriter &rewriter, Operation *anchor,
-            BlockOpOrder *blockOrder)
+            OptimizeCommBlockOrder *blockOrder)
         : rewriter(rewriter), anchor(anchor), blockOrder(blockOrder) {}
 
     bool isBeforeInBlock(Operation *a, Operation *b) const {
@@ -5618,43 +5755,63 @@ struct DUSSinkSlicesComm
     }
 
     Value track(Value v) {
-      created.push_back(v.getDefiningOp());
-      createdSet.insert(v.getDefiningOp());
+      Operation *op = v.getDefiningOp();
+      created.push_back(op);
+      createdSet.insert(op);
+      // Re-index after callers attach attributes such as `sdy.sharding`.
+      if (blockOrder)
+        blockOrder->recordZeroOperandOp(op);
       return v;
     }
 
+    template <typename Range>
+    Operation *findExistingIn(Operation *cand, Range &&candidates, int limit) {
+      int seen = 0;
+      SmallVector<Operation *> below;
+      for (Operation *user : candidates) {
+        if (limit > 0 && ++seen > limit)
+          break;
+        if (user == cand || user == anchor ||
+            user->getBlock() != cand->getBlock())
+          continue;
+        if (!OperationEquivalence::isEquivalentTo(
+                user, cand, OperationEquivalence::IgnoreLocations))
+          continue;
+        if (isBeforeInBlock(user, cand))
+          return user;
+        if (!createdSet.contains(user))
+          below.push_back(user);
+      }
+      for (Operation *user : below)
+        duplicates.emplace_back(user, cand);
+      return nullptr;
+    }
+
     // An op equivalent to `cand` that already exists ahead of it, if any.
-    // Looked for among the users of the first non-constant operand. One
-    // placed after `cand` cannot be reused (the ops being built sit between
-    // the two), but `cand` can take its place once the widening has
-    // succeeded: it is remembered for `dedupe`. (The anchors are visited
-    // from the last up, so an earlier anchor's copy is usually below.)
+    // Looked for in the zero-operand index for constants/iotas, or among the
+    // users of the first non-constant operand (falling back to operand 0 when
+    // all operands are constants). One placed after `cand` cannot be reused
+    // (the ops being built sit between the two), but `cand` can take its place
+    // once the widening has succeeded: it is remembered for `dedupe`. (The
+    // anchors are visited from the last up, so an earlier anchor's copy is
+    // usually below.)
     Operation *findExisting(Operation *cand) {
+      if (blockOrder && OptimizeCommBlockOrder::isIndexedZeroOperandOp(cand))
+        return findExistingIn(cand, blockOrder->findZeroOperandCandidates(cand),
+                              /*limit=*/0);
+      Value searchOperand;
       for (Value operand : cand->getOperands()) {
         if (matchPattern(operand, m_Constant()) ||
             operand.getDefiningOp<sdy::ConstantOp>())
           continue;
-        int seen = 0;
-        SmallVector<Operation *> below;
-        for (Operation *user : operand.getUsers()) {
-          if (++seen > 256)
-            break;
-          if (user == cand || user == anchor ||
-              user->getBlock() != cand->getBlock())
-            continue;
-          if (!OperationEquivalence::isEquivalentTo(
-                  user, cand, OperationEquivalence::IgnoreLocations))
-            continue;
-          if (isBeforeInBlock(user, cand))
-            return user;
-          if (!createdSet.contains(user))
-            below.push_back(user);
-        }
-        for (Operation *user : below)
-          duplicates.emplace_back(user, cand);
+        searchOperand = operand;
         break;
       }
-      return nullptr;
+      if (!searchOperand && cand->getNumOperands() > 0)
+        searchOperand = cand->getOperand(0);
+      if (!searchOperand)
+        return nullptr;
+      return findExistingIn(cand, searchOperand.getUsers(), /*limit=*/256);
     }
 
     // Equivalent ops below a created op, replaced by it once the widening
@@ -6224,7 +6381,7 @@ struct DUSSinkSlicesComm
           return nullptr;
         SmallVector<Value> starts(dus.getStartIndices());
         auto idxTy = cast<RankedTensorType>(starts[dim].getType());
-        starts[dim] = track(stablehlo::ConstantOp::create(
+        starts[dim] = finish(stablehlo::ConstantOp::create(
             rewriter, loc, cast<ElementsAttr>(makeAttr(idxTy, off + lo))));
         res = stablehlo::DynamicUpdateSliceOp::create(rewriter, loc, base,
                                                       dus.getUpdate(), starts);
@@ -6338,7 +6495,7 @@ struct DUSSinkSlicesComm
   static Value sinkUpdate(Operation *anchor, Value update, RankedTensorType ty,
                           ArrayRef<int64_t> starts, ArrayRef<int64_t> dims,
                           PatternRewriter &rewriter,
-                          BlockOpOrder *blockOrder = nullptr) {
+                          OptimizeCommBlockOrder *blockOrder = nullptr) {
     auto updTy = cast<RankedTensorType>(update.getType());
     Widener widener(rewriter, anchor, blockOrder);
     Value wide = update;
@@ -6404,9 +6561,9 @@ struct DUSSinkSlicesComm
 struct PadSinkSlicesComm : public OpRewritePattern<stablehlo::PadOp> {
   using Widener = DUSSinkSlicesComm::Widener;
   int maxExtraPercent;
-  BlockOpOrder *blockOrder;
+  OptimizeCommBlockOrder *blockOrder;
   PadSinkSlicesComm(MLIRContext *context, int maxExtraPercent,
-                    BlockOpOrder *blockOrder = nullptr,
+                    OptimizeCommBlockOrder *blockOrder = nullptr,
                     PatternBenefit benefit = 1)
       : OpRewritePattern<stablehlo::PadOp>(context, benefit),
         maxExtraPercent(maxExtraPercent), blockOrder(blockOrder) {}
@@ -6469,13 +6626,19 @@ struct PadSinkSlicesComm : public OpRewritePattern<stablehlo::PadOp> {
     for (int64_t d : dims) {
       Value iota = stablehlo::IotaOp::create(rewriter, loc, i32Ty, d);
       sdy::setSharding(iota, sharding);
+      if (blockOrder)
+        iota = blockOrder->deduplicateZeroOperandOp(iota, rewriter);
       Value lo = stablehlo::ConstantOp::create(
           rewriter, loc, cast<ElementsAttr>(makeAttr(i32Ty, starts[d])));
       sdy::setSharding(lo, sharding);
+      if (blockOrder)
+        lo = blockOrder->deduplicateZeroOperandOp(lo, rewriter);
       Value hi = stablehlo::ConstantOp::create(
           rewriter, loc,
           cast<ElementsAttr>(makeAttr(i32Ty, starts[d] + updTy.getDimSize(d))));
       sdy::setSharding(hi, sharding);
+      if (blockOrder)
+        hi = blockOrder->deduplicateZeroOperandOp(hi, rewriter);
       Value ge = stablehlo::CompareOp::create(
           rewriter, loc, iota, lo, stablehlo::ComparisonDirection::GE);
       sdy::setSharding(ge, sharding);
@@ -6496,6 +6659,8 @@ struct PadSinkSlicesComm : public OpRewritePattern<stablehlo::PadOp> {
         cast<ElementsAttr>(
             SplatElementsAttr::get(wideTy, splat.getSplatValue<Attribute>())));
     sdy::setSharding(fill, sharding);
+    if (blockOrder)
+      fill = blockOrder->deduplicateZeroOperandOp(fill, rewriter);
     Value res = stablehlo::SelectOp::create(rewriter, loc, mask, wide, fill);
     sdy::setSharding(res, sharding);
     if (wideTy.getShape() != ty.getShape()) {
@@ -6645,7 +6810,7 @@ struct OptimizeCommunicationPass
 
   void runOnOperation() override {
     auto context = getOperation()->getContext();
-    BlockOpOrder blockOrder;
+    OptimizeCommBlockOrder blockOrder;
     RewritePatternSet patterns(context);
 
     int channel_id = 1;
