@@ -1,9 +1,9 @@
 // RUN: enzymexlamlir-opt %s --enzyme | FileCheck %s
 // RUN: enzymexlamlir-opt %s --enzyme --arith-raise --enzyme-batch-to-stablehlo | stablehlo-translate - --interpret
 
-// In vector forward mode, the zero shadow of an inactive operand holds one value
-// per direction, like any other shadow, and each per-direction copy of the
-// operation takes its own.
+// In vector forward mode, pad, concatenate, and dynamic_update_slice delegate
+// to BatchOpInterface and emit a single batched op instead of extracting and
+// cloning once per direction.
 
 func.func private @pad(%x: tensor<2xf32>) -> tensor<5xf32> {
   %cst = stablehlo.constant dense<3.140000e+00> : tensor<f32>
@@ -41,40 +41,24 @@ func.func @main() {
 
 // CHECK:  func.func private @fwddiffe2pad(%[[x:.+]]: tensor<2xf32>, %[[dx:.+]]: tensor<2x2xf32>) -> tensor<2x5xf32> {
 // CHECK-NEXT:    %[[pv:.+]] = stablehlo.constant dense<3.140000e+00> : tensor<f32>
-// CHECK-NEXT:    %[[zero:.+]] = arith.constant dense<0.000000e+00> : tensor<2xf32>
-// CHECK-NEXT:    %[[dx0:.+]] = enzyme.extract %[[dx]][0] : (tensor<2x2xf32>) -> tensor<2xf32>
-// CHECK-NEXT:    %[[z0:.+]] = enzyme.extract %[[zero]][0] : (tensor<2xf32>) -> tensor<f32>
-// CHECK-NEXT:    %[[r0:.+]] = stablehlo.pad %[[dx0]], %[[z0]], low = [1], high = [1], interior = [1] : (tensor<2xf32>, tensor<f32>) -> tensor<5xf32>
-// CHECK-NEXT:    %[[dx1:.+]] = enzyme.extract %[[dx]][1] : (tensor<2x2xf32>) -> tensor<2xf32>
-// CHECK-NEXT:    %[[z1:.+]] = enzyme.extract %[[zero]][1] : (tensor<2xf32>) -> tensor<f32>
-// CHECK-NEXT:    %[[r1:.+]] = stablehlo.pad %[[dx1]], %[[z1]], low = [1], high = [1], interior = [1] : (tensor<2xf32>, tensor<f32>) -> tensor<5xf32>
-// CHECK-NEXT:    %[[r:.+]] = enzyme.concat(%[[r0]], %[[r1]]) : (tensor<5xf32>, tensor<5xf32>) -> tensor<2x5xf32>
+// CHECK-NEXT:    %{{.+}} = arith.constant dense<0.000000e+00> : tensor<2xf32>
+// CHECK-NEXT:    %[[z0:.+]] = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+// CHECK-NEXT:    %[[r:.+]] = stablehlo.pad %[[dx]], %[[z0]], low = [0, 1], high = [0, 1], interior = [0, 1] : (tensor<2x2xf32>, tensor<f32>) -> tensor<2x5xf32>
 // CHECK-NEXT:    %{{.+}} = stablehlo.pad %[[x]], %[[pv]], low = [1], high = [1], interior = [1] : (tensor<2xf32>, tensor<f32>) -> tensor<5xf32>
 // CHECK-NEXT:    return %[[r]] : tensor<2x5xf32>
 // CHECK-NEXT:  }
 
 // CHECK:  func.func private @fwddiffe2concat(%[[x:.+]]: tensor<2xf32>, %[[dx:.+]]: tensor<2x2xf32>, %[[c:.+]]: tensor<3xf32>) -> tensor<2x5xf32> {
 // CHECK-NEXT:    %[[zero:.+]] = arith.constant dense<0.000000e+00> : tensor<2x3xf32>
-// CHECK-NEXT:    %[[dx0:.+]] = enzyme.extract %[[dx]][0] : (tensor<2x2xf32>) -> tensor<2xf32>
-// CHECK-NEXT:    %[[z0:.+]] = enzyme.extract %[[zero]][0] : (tensor<2x3xf32>) -> tensor<3xf32>
-// CHECK-NEXT:    %[[r0:.+]] = stablehlo.concatenate %[[dx0]], %[[z0]], dim = 0 : (tensor<2xf32>, tensor<3xf32>) -> tensor<5xf32>
-// CHECK-NEXT:    %[[dx1:.+]] = enzyme.extract %[[dx]][1] : (tensor<2x2xf32>) -> tensor<2xf32>
-// CHECK-NEXT:    %[[z1:.+]] = enzyme.extract %[[zero]][1] : (tensor<2x3xf32>) -> tensor<3xf32>
-// CHECK-NEXT:    %[[r1:.+]] = stablehlo.concatenate %[[dx1]], %[[z1]], dim = 0 : (tensor<2xf32>, tensor<3xf32>) -> tensor<5xf32>
-// CHECK-NEXT:    %[[r:.+]] = enzyme.concat(%[[r0]], %[[r1]]) : (tensor<5xf32>, tensor<5xf32>) -> tensor<2x5xf32>
+// CHECK-NEXT:    %[[r:.+]] = stablehlo.concatenate %[[dx]], %[[zero]], dim = 1 : (tensor<2x2xf32>, tensor<2x3xf32>) -> tensor<2x5xf32>
 // CHECK-NEXT:    %{{.+}} = stablehlo.concatenate %[[x]], %[[c]], dim = 0 : (tensor<2xf32>, tensor<3xf32>) -> tensor<5xf32>
 // CHECK-NEXT:    return %[[r]] : tensor<2x5xf32>
 // CHECK-NEXT:  }
 
 // CHECK:  func.func private @fwddiffe2dus(%[[x:.+]]: tensor<2xf32>, %[[dx:.+]]: tensor<2x2xf32>, %[[c:.+]]: tensor<5xf32>, %[[i:.+]]: tensor<i32>) -> tensor<2x5xf32> {
 // CHECK-NEXT:    %[[zero:.+]] = arith.constant dense<0.000000e+00> : tensor<2x5xf32>
-// CHECK-NEXT:    %[[z0:.+]] = enzyme.extract %[[zero]][0] : (tensor<2x5xf32>) -> tensor<5xf32>
-// CHECK-NEXT:    %[[dx0:.+]] = enzyme.extract %[[dx]][0] : (tensor<2x2xf32>) -> tensor<2xf32>
-// CHECK-NEXT:    %[[r0:.+]] = stablehlo.dynamic_update_slice %[[z0]], %[[dx0]], %[[i]] : (tensor<5xf32>, tensor<2xf32>, tensor<i32>) -> tensor<5xf32>
-// CHECK-NEXT:    %[[z1:.+]] = enzyme.extract %[[zero]][1] : (tensor<2x5xf32>) -> tensor<5xf32>
-// CHECK-NEXT:    %[[dx1:.+]] = enzyme.extract %[[dx]][1] : (tensor<2x2xf32>) -> tensor<2xf32>
-// CHECK-NEXT:    %[[r1:.+]] = stablehlo.dynamic_update_slice %[[z1]], %[[dx1]], %[[i]] : (tensor<5xf32>, tensor<2xf32>, tensor<i32>) -> tensor<5xf32>
-// CHECK-NEXT:    %[[r:.+]] = enzyme.concat(%[[r0]], %[[r1]]) : (tensor<5xf32>, tensor<5xf32>) -> tensor<2x5xf32>
+// CHECK-NEXT:    %[[c0:.+]] = stablehlo.constant dense<0> : tensor<i32>
+// CHECK-NEXT:    %[[r:.+]] = stablehlo.dynamic_update_slice %[[zero]], %[[dx]], %[[c0]], %[[i]] : (tensor<2x5xf32>, tensor<2x2xf32>, tensor<i32>, tensor<i32>) -> tensor<2x5xf32>
 // CHECK-NEXT:    %{{.+}} = stablehlo.dynamic_update_slice %[[c]], %[[x]], %[[i]] : (tensor<5xf32>, tensor<2xf32>, tensor<i32>) -> tensor<5xf32>
 // CHECK-NEXT:    return %[[r]] : tensor<2x5xf32>
 // CHECK-NEXT:  }
