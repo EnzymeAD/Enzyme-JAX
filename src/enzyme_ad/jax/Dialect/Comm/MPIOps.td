@@ -3,6 +3,7 @@
 
 include "Dialect.td"
 
+include "mlir/Interfaces/InferTypeOpInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 
 include "Utils.td"
@@ -64,8 +65,15 @@ def MpiSendOp : Comm_Op<"mpi.send", []> {
   let assemblyFormat = "operands attr-dict `:` type(operands)";
 }
 
-def MpiIsendOp : Comm_Op<"mpi.isend", [AllTypesMatch<["buffer", "aliasedBuffer"]>]> {
+def MpiIsendOp : Comm_Op<"mpi.isend", [
+    TypesMatchWith<"result holds the type of the sent buffer", "buffer", "requested",
+                   "::mlir::comm::MpiRequestedType::get($_self.getContext(), ::llvm::cast<::mlir::TensorType>($_self))">
+  ]> {
   let summary = "Equivalent to `MPI_Isend`";
+  let description = [{
+    The sent buffer is held by the result until `comm.mpi.wait` or `comm.mpi.waitall` returns it, since modifying or
+    freeing it is not valid before the request completes.
+  }];
 
   // TODO add optional `count` operand for dynamic-shaped tensors?
   let arguments = (ins
@@ -75,10 +83,7 @@ def MpiIsendOp : Comm_Op<"mpi.isend", [AllTypesMatch<["buffer", "aliasedBuffer"]
     MpiComm : $comm
   );
 
-  let results = (outs
-    AnyTensor : $aliasedBuffer,
-    MpiRequest : $request
-  );
+  let results = (outs MpiRequested : $requested);
   let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
 }
 
@@ -98,6 +103,10 @@ def MpiRecvOp : Comm_Op<"mpi.recv", []> {
 
 def MpiIrecvOp : Comm_Op<"mpi.irecv", []> {
   let summary = "Equivalent to `MPI_Irecv`";
+  let description = [{
+    The receive buffer is held by the result until `comm.mpi.wait` or `comm.mpi.waitall` returns it, since reading it
+    is not valid before the request completes.
+  }];
 
   // TODO add optional `count` operand for dynamic-shaped tensors?
   let arguments = (ins
@@ -105,39 +114,31 @@ def MpiIrecvOp : Comm_Op<"mpi.irecv", []> {
     TensorI32 : $tag,
     MpiComm : $comm
   );
-  let results = (outs
-    AnyTensor : $buffer,
-    MpiRequest : $request
-  );
+  let results = (outs MpiRequested : $requested);
   let assemblyFormat = "operands attr-dict `:` functional-type(operands, results)";
 }
 
-def MpiWaitOp : Comm_Op<"mpi.wait", [AllTypesMatch<["buffer", "aliasedBuffer"]>]> {
-  let summary = "Equivalent to `MPI_Wait` but aliases the input buffer to the output buffer";
+def MpiWaitOp : Comm_Op<"mpi.wait", [
+    TypesMatchWith<"result is the buffer held by the request", "requested", "buffer",
+                   "::llvm::cast<::mlir::comm::MpiRequestedType>($_self).getBufferType()">
+  ]> {
+  let summary = "Equivalent to `MPI_Wait`";
   let description = [{
-    It takes an input buffer and a request, and produces an output buffer that aliases the input buffer.
-    This is required for guarding the use of the buffer after the wait, since using or freeing the buffer is not guaranteed to be valid before the wait operation.
+    Completes the request and returns the buffer it holds.
   }];
-  let arguments = (ins
-    MpiRequest : $request,
-    AnyTensor : $buffer
-  );
-  let results = (outs AnyTensor : $aliasedBuffer);
-  let assemblyFormat = "$request `,` $buffer attr-dict `:` type($buffer)";
+  let arguments = (ins MpiRequested : $requested);
+  let results = (outs AnyTensor : $buffer);
+  let assemblyFormat = "$requested attr-dict `:` qualified(type($requested))";
 }
 
-def MpiWaitallOp : Comm_Op<"mpi.waitall", [SameVariadicOperandSize, AllTypesMatch<["buffers", "aliasedBuffers"]>]> {
-  let summary = "Equivalent to `MPI_Waitall` but aliases the input buffers to the output buffers";
+def MpiWaitallOp : Comm_Op<"mpi.waitall", [InferTypeOpAdaptor]> {
+  let summary = "Equivalent to `MPI_Waitall`";
   let description = [{
-    It takes multiple input buffers and requests, and produces multiple output buffers that alias the input buffers.
-    This is required for guarding the use of the buffers after the wait, since using or freeing the buffers is not guaranteed to be valid before the wait operation.
+    Completes the requests and returns the buffers they hold, in the same order.
   }];
-  let arguments = (ins
-    Variadic<MpiRequest> : $requests,
-    Variadic<AnyTensor> : $buffers
-  );
-  let results = (outs Variadic<AnyTensor> : $aliasedBuffers);
-  let assemblyFormat = "`requests` `=` `(` $requests `)` `,` `buffers` `=` `(` $buffers `)` attr-dict `:` type($buffers)";
+  let arguments = (ins Variadic<MpiRequested> : $requesteds);
+  let results = (outs Variadic<AnyTensor> : $buffers);
+  let assemblyFormat = "$requesteds attr-dict `:` qualified(type($requesteds))";
   let hasVerifier = 1;
 }
 

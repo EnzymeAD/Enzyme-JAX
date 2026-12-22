@@ -43,6 +43,7 @@ jobs:
     uses: EnzymeAD/Reactant.jl/.github/workflows/CommonCI.yml@main
     secrets: inherit
     with:
+      ref: b4cfb5b3917bee2f5f24e16c444f3c198083978c
       enzymejax_commit: ${{ inputs.enzymejax_commit || github.sha }}
       julia_version: '1.12.6'
       os: ${{ matrix.os }}

@@ -298,6 +298,11 @@ MlirType enzymexlaCommMpiRequestTypeGet(MlirContext ctx) {
   return wrap(mlir::comm::MpiRequestType::get(unwrap(ctx)));
 }
 
+MlirType enzymexlaCommMpiRequestedTypeGet(MlirType bufferType) {
+  auto type = llvm::cast<mlir::TensorType>(unwrap(bufferType));
+  return wrap(mlir::comm::MpiRequestedType::get(type.getContext(), type));
+}
+
 MlirAttribute enzymexlaCommMpiCommAttrGet(MlirContext ctx,
                                           EnzymeXlaCommMpiComm comm) {
   switch (comm) {
