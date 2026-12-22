@@ -45,14 +45,81 @@ func.func @no_invariant_dim() -> tensor<4x2x512xi64> {
 // CHECK-LABEL: func.func @no_invariant_dim()
 // CHECK:         stablehlo.broadcast_in_dim %{{.+}}, dims = [0, 1] : (tensor<4x2xi64>) -> tensor<4x2x512xi64>
 
-// Negative test: only integer constants drop dimensions.
+// Floating-point constants also drop dimensions they do not vary along, using
+// bitwise equality so -0.0 and +0.0 remain distinct.
 func.func @invariant_dim_float() -> tensor<4x2x512xf32> {
   %c = stablehlo.constant dense<[[1.0, 1.0], [1.0, 1.0], [2.0, 2.0], [3.5, 3.5]]> : tensor<4x2xf32>
   %b = stablehlo.broadcast_in_dim %c, dims = [0, 1] : (tensor<4x2xf32>) -> tensor<4x2x512xf32>
   return %b : tensor<4x2x512xf32>
 }
 // CHECK-LABEL: func.func @invariant_dim_float()
-// CHECK:         stablehlo.broadcast_in_dim %{{.+}}, dims = [0, 1] : (tensor<4x2xf32>) -> tensor<4x2x512xf32>
+// CHECK-NEXT:    %[[C:.+]] = stablehlo.constant dense<[1.000000e+00, 1.000000e+00, 2.000000e+00, 3.500000e+00]> : tensor<4xf32>
+// CHECK-NEXT:    %[[B:.+]] = stablehlo.broadcast_in_dim %[[C]], dims = [0] : (tensor<4xf32>) -> tensor<4x2x512xf32>
+// CHECK-NEXT:    return %[[B]]
+
+// Negative test: -0.0 and +0.0 differ bitwise, so the dimension is kept.
+func.func @invariant_dim_float_signed_zero() -> tensor<2x2x512xf32> {
+  %c = stablehlo.constant dense<[[0.0, -0.0], [1.0, 1.0]]> : tensor<2x2xf32>
+  %b = stablehlo.broadcast_in_dim %c, dims = [0, 1] : (tensor<2x2xf32>) -> tensor<2x2x512xf32>
+  return %b : tensor<2x2x512xf32>
+}
+// CHECK-LABEL: func.func @invariant_dim_float_signed_zero()
+// CHECK:         stablehlo.broadcast_in_dim %{{.+}}, dims = [0, 1] : (tensor<2x2xf32>) -> tensor<2x2x512xf32>
+
+// Unsorted broadcast dimensions on a small constant are canonicalized to
+// ascending order by transposing the constant.
+func.func @sort_constant_broadcast_dims() -> tensor<10x3x2x256xi32> {
+  %c = stablehlo.constant dense<[[1, 2, 3], [4, 5, 6]]> : tensor<2x3xi32>
+  %b = stablehlo.broadcast_in_dim %c, dims = [2, 1] : (tensor<2x3xi32>) -> tensor<10x3x2x256xi32>
+  return %b : tensor<10x3x2x256xi32>
+}
+// CHECK-LABEL: func.func @sort_constant_broadcast_dims()
+// CHECK-NEXT:    %[[C:.+]] = stablehlo.constant dense<[{{\[}}1, 4], [2, 5], [3, 6]]> : tensor<3x2xi32>
+// CHECK-NEXT:    %[[B:.+]] = stablehlo.broadcast_in_dim %[[C]], dims = [1, 2] : (tensor<3x2xi32>) -> tensor<10x3x2x256xi32>
+// CHECK-NEXT:    return %[[B]]
+
+// Unit (invariant) dimensions are dropped while sorting the remaining
+// broadcast dimensions into ascending order.
+func.func @drop_unit_and_sort_constant_broadcast_dims() -> tensor<10x3x1x2x256xi32> {
+  %c = stablehlo.constant dense<[[[1, 2, 3]], [[4, 5, 6]]]> : tensor<2x1x3xi32>
+  %b = stablehlo.broadcast_in_dim %c, dims = [3, 2, 1] : (tensor<2x1x3xi32>) -> tensor<10x3x1x2x256xi32>
+  return %b : tensor<10x3x1x2x256xi32>
+}
+// CHECK-LABEL: func.func @drop_unit_and_sort_constant_broadcast_dims()
+// CHECK-NEXT:    %[[C:.+]] = stablehlo.constant dense<[{{\[}}1, 4], [2, 5], [3, 6]]> : tensor<3x2xi32>
+// CHECK-NEXT:    %[[B:.+]] = stablehlo.broadcast_in_dim %[[C]], dims = [1, 3] : (tensor<3x2xi32>) -> tensor<10x3x1x2x256xi32>
+// CHECK-NEXT:    return %[[B]]
+
+// Negative test: distinct NaN payloads differ bitwise, so the dimension stays.
+func.func @invariant_dim_float_distinct_nan() -> tensor<2x2x512xf32> {
+  %c = stablehlo.constant dense<[[0x7FC00000, 0x7FC00001], [1.0, 1.0]]> : tensor<2x2xf32>
+  %b = stablehlo.broadcast_in_dim %c, dims = [0, 1] : (tensor<2x2xf32>) -> tensor<2x2x512xf32>
+  return %b : tensor<2x2x512xf32>
+}
+// CHECK-LABEL: func.func @invariant_dim_float_distinct_nan()
+// CHECK:         stablehlo.broadcast_in_dim %{{.+}}, dims = [0, 1] : (tensor<2x2xf32>) -> tensor<2x2x512xf32>
+
+// Complex constants are handled like the others: an element is the pair of
+// its parts.
+func.func @drop_unit_and_sort_constant_broadcast_dims_complex() -> tensor<10x3x1x2x256xcomplex<f32>> {
+  %c = stablehlo.constant dense<[[[(1.0, -1.0), (2.0, -2.0), (3.0, -3.0)]], [[(4.0, -4.0), (5.0, -5.0), (6.0, -6.0)]]]> : tensor<2x1x3xcomplex<f32>>
+  %b = stablehlo.broadcast_in_dim %c, dims = [3, 2, 1] : (tensor<2x1x3xcomplex<f32>>) -> tensor<10x3x1x2x256xcomplex<f32>>
+  return %b : tensor<10x3x1x2x256xcomplex<f32>>
+}
+// CHECK-LABEL: func.func @drop_unit_and_sort_constant_broadcast_dims_complex()
+// CHECK-NEXT:    %[[C:.+]] = stablehlo.constant dense<[{{\[}}(1.000000e+00,-1.000000e+00), (4.000000e+00,-4.000000e+00)], [(2.000000e+00,-2.000000e+00), (5.000000e+00,-5.000000e+00)], [(3.000000e+00,-3.000000e+00), (6.000000e+00,-6.000000e+00)]]> : tensor<3x2xcomplex<f32>>
+// CHECK-NEXT:    %[[B:.+]] = stablehlo.broadcast_in_dim %[[C]], dims = [1, 3] : (tensor<3x2xcomplex<f32>>) -> tensor<10x3x1x2x256xcomplex<f32>>
+// CHECK-NEXT:    return %[[B]]
+
+// Negative test: the imaginary parts 0.0 and -0.0 differ bitwise, so the
+// dimension is kept.
+func.func @invariant_dim_complex_signed_zero() -> tensor<2x2x512xcomplex<f32>> {
+  %c = stablehlo.constant dense<[[(1.0, 0.0), (1.0, -0.0)], [(2.0, 0.0), (2.0, 0.0)]]> : tensor<2x2xcomplex<f32>>
+  %b = stablehlo.broadcast_in_dim %c, dims = [0, 1] : (tensor<2x2xcomplex<f32>>) -> tensor<2x2x512xcomplex<f32>>
+  return %b : tensor<2x2x512xcomplex<f32>>
+}
+// CHECK-LABEL: func.func @invariant_dim_complex_signed_zero()
+// CHECK:         stablehlo.broadcast_in_dim %{{.+}}, dims = [0, 1] : (tensor<2x2xcomplex<f32>>) -> tensor<2x2x512xcomplex<f32>>
 
 // Non-constant elementwise DAG feeding broadcast_in_dim drops the invariant
 // dimension while preserving sdy.sharding on the broadcast.
