@@ -4819,6 +4819,8 @@ void PolygeistMem2Reg::runOnOperation(Operation *f,
   // memrefs etc, we may need to do multiple passes (first
   // to eliminate the outermost one, then inner ones)
   bool changed;
+  constexpr unsigned kMaxMem2RegIterations = 128;
+  unsigned iter = 0;
   do {
     changed = false;
 
@@ -4846,51 +4848,56 @@ void PolygeistMem2Reg::runOnOperation(Operation *f,
     changed |= !undefStores.empty();
 
     // Walk all load's and perform store to load forwarding.
+    SmallVector<mlir::Value, 4> toPromoteAlloca, toPromoteAlloc,
+        toPromoteLLVMAlloca, toPromoteGetGlobal;
+    f->walk([&](Operation *op) {
+      if (auto AI = dyn_cast<mlir::memref::AllocaOp>(op)) {
+        if (isPromotable(AI, symbolTables))
+          toPromoteAlloca.push_back(AI);
+      } else if (auto AI = dyn_cast<mlir::memref::AllocOp>(op)) {
+        if (isPromotable(AI, symbolTables))
+          toPromoteAlloc.push_back(AI);
+      } else if (auto AI = dyn_cast<LLVM::AllocaOp>(op)) {
+        if (isPromotable(AI, symbolTables))
+          toPromoteLLVMAlloca.push_back(AI);
+      } else if (auto AI = dyn_cast<memref::GetGlobalOp>(op)) {
+        if (isPromotable(AI, symbolTables))
+          toPromoteGetGlobal.push_back(AI);
+      }
+    });
     SmallVector<mlir::Value, 4> toPromote;
-    f->walk([&](mlir::memref::AllocaOp AI) {
-      if (isPromotable(AI, symbolTables)) {
-        toPromote.push_back(AI);
+    toPromote.reserve(toPromoteAlloca.size() + toPromoteAlloc.size() +
+                      toPromoteLLVMAlloca.size() + toPromoteGetGlobal.size());
+    toPromote.append(toPromoteAlloca.begin(), toPromoteAlloca.end());
+    toPromote.append(toPromoteAlloc.begin(), toPromoteAlloc.end());
+    toPromote.append(toPromoteLLVMAlloca.begin(), toPromoteLLVMAlloca.end());
+    toPromote.append(toPromoteGetGlobal.begin(), toPromoteGetGlobal.end());
+    if (!toPromote.empty()) {
+      FunctionOrderInfo orderInfo;
+      DominanceInfo domInfo(f);
+      for (auto AI : toPromote) {
+        LLVM_DEBUG(llvm::dbgs() << " attempting to promote " << AI << "\n");
+        if (splitSelectIndexedAccesses(AI)) {
+          changed = true;
+          orderInfo.clear();
+        }
+        // A nested region may carry a layout of its own, so the sizes an offset
+        // is counted in are the ones in force where the allocation is.
+        auto lastStored =
+            getLastStored(AI, DataLayout::closest(AI.getDefiningOp()));
+        for (const auto &vec : lastStored) {
+          LLVM_DEBUG(llvm::dbgs() << " + forwarding vec to promote {" << vec
+                                  << "} of " << AI << "\n");
+          // llvm::errs() << " PRE " << AI << "\n";
+          // f.dump();
+          changed |= forwardStoreToLoad(AI, vec, loadOpsToErase, orderInfo,
+                                        symbolTables, domInfo);
+          // llvm::errs() << " POST " << AI << "\n";
+          // f.dump();
+        }
+        if (!AI.getDefiningOp<memref::GetGlobalOp>())
+          memrefsToErase.insert(AI);
       }
-    });
-    f->walk([&](mlir::memref::AllocOp AI) {
-      if (isPromotable(AI, symbolTables)) {
-        toPromote.push_back(AI);
-      }
-    });
-    f->walk([&](LLVM::AllocaOp AI) {
-      if (isPromotable(AI, symbolTables)) {
-        toPromote.push_back(AI);
-      }
-    });
-    f->walk([&](memref::GetGlobalOp AI) {
-      if (isPromotable(AI, symbolTables)) {
-        toPromote.push_back(AI);
-      }
-    });
-    FunctionOrderInfo orderInfo;
-    DominanceInfo domInfo(f);
-    for (auto AI : toPromote) {
-      LLVM_DEBUG(llvm::dbgs() << " attempting to promote " << AI << "\n");
-      if (splitSelectIndexedAccesses(AI)) {
-        changed = true;
-        orderInfo.clear();
-      }
-      // A nested region may carry a layout of its own, so the sizes an offset
-      // is counted in are the ones in force where the allocation is.
-      auto lastStored =
-          getLastStored(AI, DataLayout::closest(AI.getDefiningOp()));
-      for (const auto &vec : lastStored) {
-        LLVM_DEBUG(llvm::dbgs() << " + forwarding vec to promote {" << vec
-                                << "} of " << AI << "\n");
-        // llvm::errs() << " PRE " << AI << "\n";
-        // f.dump();
-        changed |= forwardStoreToLoad(AI, vec, loadOpsToErase, orderInfo,
-                                      symbolTables, domInfo);
-        // llvm::errs() << " POST " << AI << "\n";
-        // f.dump();
-      }
-      if (!AI.getDefiningOp<memref::GetGlobalOp>())
-        memrefsToErase.insert(AI);
     }
 
     // Erase all load op's whose results were replaced with store fwd'ed ones.
@@ -4978,5 +4985,5 @@ void PolygeistMem2Reg::runOnOperation(Operation *f,
     // through, which forwarding then gets another go at.
     if (!changed)
       changed = splitAggregateAllocas(f);
-  } while (changed);
+  } while (changed && ++iter < kMaxMem2RegIterations);
 }
