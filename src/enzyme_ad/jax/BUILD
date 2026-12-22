@@ -1828,6 +1828,7 @@ cc_library(
         "@llvm-project//mlir:VectorToLLVM",
         "@llvm-project//mlir:VectorToSCF",
         "@llvm-project//mlir:ViewLikeInterface",
+        "@poseidon//:PoseidonMLIR",
         "@shardy//shardy/dialect/sdy/ir:dialect",
         "@shardy//shardy/dialect/sdy/transforms/propagation:op_sharding_rule_builder",
         "@stablehlo//:base",
@@ -1961,6 +1962,9 @@ cc_library(
         # EnzymeMLIR
         "@enzyme//:EnzymeMLIR",
         "@enzyme//:LLVMExtDialect",
+
+        # Poseidon
+        "@poseidon//:PoseidonMLIR",
 
         # Mosaic
         ":MosaicExtDialect",

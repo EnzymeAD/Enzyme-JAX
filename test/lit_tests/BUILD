@@ -13,7 +13,10 @@ load("@llvm-project//llvm:lit_test.bzl", "lit_test")
             "@llvm-project//llvm:count",
             "@llvm-project//llvm:not",
             "@stablehlo//:stablehlo-translate",
-        ] + glob(["**/*.h"]),
+        ] + glob([
+            "**/*.h",
+            "**/Inputs/*",
+        ]),
     )
     for src in glob(
         [
