@@ -111,6 +111,24 @@ def NcclAllReduceOp : Comm_Op<"nccl.allreduce", []> {
   let assemblyFormat = "$sendbuf `,` $reduceOp `,` $comm attr-dict `:` functional-type(operands, results)";
 }
 
+def NcclReduceOp : Comm_Op<"nccl.reduce", [AllTypesMatch<["sendbuff", "recvbuff"]>]> {
+  let summary = "Equivalent to `ncclReduce`";
+  let description = [{
+    Reduces `sendbuff` across all ranks in `comm` with `reduceOp`, and stores the result on rank `root`.
+    On every other rank, `recvbuff` is filled with zeros.
+  }];
+
+  let arguments = (ins
+    AnyTensor : $sendbuff,
+    NcclRedOpAttr : $reduceOp,
+    TensorI32 : $root,
+    NcclComm : $comm
+  );
+
+  let results = (outs AnyTensor : $recvbuff);
+  let assemblyFormat = "$sendbuff `,` $reduceOp `,` $root `,` $comm attr-dict `:` type($sendbuff)";
+}
+
 def NcclBroadcastOp : Comm_Op<"nccl.broadcast", []> {
   let summary = "Equivalent to `ncclBroadcast`";
 

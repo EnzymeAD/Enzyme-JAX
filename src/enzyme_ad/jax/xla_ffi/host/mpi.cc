@@ -1,3 +1,4 @@
+#include <cstring>
 #include <string_view>
 #include <type_traits>
 
@@ -490,6 +491,57 @@ XLA_FFI_DEFINE_HANDLER(MpiAllreduceFfi, MpiAllreduceImpl,
                            .Ret<ffi::AnyBuffer>()        // recvbuf
 );
 
+ffi::Error MpiReduceImpl(ffi::AnyBuffer sendbuf, std::string_view op_str,
+                         IntBuffer root_ptr, MpiCommBuffer comm_ptr,
+                         Result<ffi::AnyBuffer> recvbuf) {
+  if (recvbuf->element_count() < sendbuf.element_count()) {
+    return ffi::Error::InvalidArgument(
+        absl::StrFormat("MPI_Reduce: recvbuf size (%d) must be at least "
+                        "sendbuf size (%d)",
+                        recvbuf->element_count(), sendbuf.element_count()));
+  }
+  if (sendbuf.element_type() != recvbuf->element_type()) {
+    std::ostringstream oss_send, oss_recv;
+    oss_send << sendbuf.element_type();
+    oss_recv << recvbuf->element_type();
+    return ffi::Error::InvalidArgument(absl::StrFormat(
+        "MPI_Reduce: sendbuf type (%s) must match recvbuf type (%s)",
+        oss_send.str(), oss_recv.str()));
+  }
+  MPI_Comm comm = *reinterpret_cast<MPI_Comm *>(comm_ptr.typed_data());
+  auto datatype = convertPrimitiveTypeToMpiDatatype(sendbuf.element_type());
+  if (datatype.has_error())
+    return datatype.error();
+
+  auto fptr = lookupSymbolOrXlaError<decltype(MPI_Reduce) *>("MPI_Reduce");
+  if (!fptr)
+    return fptr.error();
+
+  auto op = lookupSymbolOrXlaError<MPI_Op>(op_str.data());
+  if (!op)
+    return op.error();
+
+  // `MPI_Reduce` only writes `recvbuf` on `root`, so zero it for the other
+  // ranks
+  std::memset(recvbuf->untyped_data(), 0, recvbuf->size_bytes());
+
+  int root = *root_ptr.typed_data();
+  int count = sendbuf.element_count();
+  int err =
+      noCfiCall(fptr.value(), sendbuf.untyped_data(), recvbuf->untyped_data(),
+                count, datatype.value(), op.value(), root, comm);
+  return checkMpiError("MPI_Reduce", err);
+}
+
+XLA_FFI_DEFINE_HANDLER(MpiReduceFfi, MpiReduceImpl,
+                       xla::ffi::Ffi::Bind()
+                           .Arg<ffi::AnyBuffer>()        // sendbuf
+                           .Attr<std::string_view>("op") // op
+                           .Arg<IntBuffer>()             // root
+                           .Arg<MpiCommBuffer>()         // comm
+                           .Ret<ffi::AnyBuffer>()        // recvbuf
+);
+
 ffi::Error MpiBcastImpl(ffi::AnyBuffer buf, IntBuffer root_ptr,
                         MpiCommBuffer comm_ptr) {
   auto fptr = lookupSymbolOrXlaError<decltype(MPI_Bcast) *>("MPI_Bcast");
@@ -538,6 +590,8 @@ void registerEnzymeJaXXLAHostMPIFFI() {
                            MpiWaitallFfi);
   XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "MpiAllreduce", "Host",
                            MpiAllreduceFfi);
+  XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "MpiReduce", "Host",
+                           MpiReduceFfi);
   XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "MpiBcast", "Host",
                            MpiBcastFfi);
 }
