@@ -2000,6 +2000,29 @@ evaluateConstantOp(Operation *op, RankedTensorType ty,
       return at;
     });
   }
+  if (auto pad = dyn_cast<stablehlo::PadOp>(op)) {
+    auto operandTy = cast<RankedTensorType>(pad.getOperand().getType());
+    auto strides = computeStrides(operandTy.getShape());
+    auto low = pad.getEdgePaddingLow();
+    auto interior = pad.getInteriorPadding();
+    // the padding value, after the operand's elements
+    ConstantValues from = *args[0];
+    int64_t padding = from.size();
+    from.push_back((*args[1])[0]);
+    return moveConstantElements(from, ty, [&](ArrayRef<int64_t> c) {
+      int64_t at = 0;
+      for (int64_t d = 0, e = c.size(); d < e; ++d) {
+        // the operand's elements are `interior + 1` apart from `low` on,
+        // which crops the operand when it is negative
+        int64_t offset = c[d] - low[d], step = interior[d] + 1;
+        if (offset < 0 || offset % step != 0 ||
+            offset / step >= operandTy.getDimSize(d))
+          return padding;
+        at += offset / step * strides[d];
+      }
+      return at;
+    });
+  }
   auto cat = cast<stablehlo::ConcatenateOp>(op);
   int64_t dim = cat.getDimension();
   ConstantValues out;
@@ -2058,7 +2081,7 @@ evaluateIntegerConstantImpl(Value v, int64_t maxElements, bool iotas,
                                 /*isSigned=*/false, /*implicitTrunc=*/true));
     }
   } else if (isEvaluatedElementwise(op) || isEvaluatedMovement(op) ||
-             isa<stablehlo::ConcatenateOp>(op)) {
+             isa<stablehlo::ConcatenateOp, stablehlo::PadOp>(op)) {
     SmallVector<EvaluatedConstant> args;
     splat = true;
     for (Value operand : op->getOperands()) {
@@ -2071,10 +2094,11 @@ evaluateIntegerConstantImpl(Value v, int64_t maxElements, bool iotas,
     }
     if (splat) {
       // one element, whatever the shape: moving it gives itself, a
-      // concatenation of one value is it, the rest act on it alone
+      // concatenation of one value is it, as is a pad of it with itself, the
+      // rest act on it alone
       if (isEvaluatedMovement(op)) {
         values = *args[0].values;
-      } else if (isa<stablehlo::ConcatenateOp>(op)) {
+      } else if (isa<stablehlo::ConcatenateOp, stablehlo::PadOp>(op)) {
         if (llvm::all_of(args, [&](const EvaluatedConstant &arg) {
               return (*arg.values)[0] == (*args[0].values)[0];
             }))
