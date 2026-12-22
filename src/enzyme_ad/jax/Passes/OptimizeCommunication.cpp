@@ -6273,7 +6273,7 @@ struct DUSSinkSlicesComm
           narrowOps.insert(op);
         // `widen` returns `v` when `lo == hi == 0`, so every non-negative entry
         // strictly grows the tensor and cannot form a cycle.
-        if (wide && wide != v && lo >= 0 && hi >= 0)
+        if (lo >= 0 && hi >= 0)
           nextWide.try_emplace(v, dim, lo, wide);
       }
       auto inChain = [&](Operation *user) {
@@ -6283,11 +6283,8 @@ struct DUSSinkSlicesComm
       for (auto &[key, wide] : cache) {
         auto [v, dim, lo, hi] = key;
         Operation *op = v.getDefiningOp();
-        // A shifted version does not contain the narrow one; intermediates
-        // created during earlier dimensions of this Widener have no external
-        // uses and should stay dead so `eraseDeadCreated` removes them.
+        // A shifted version does not contain the narrow one.
         if (!wide || wide == v || lo < 0 || hi < 0 || !op ||
-            createdSet.contains(op) ||
             isa<stablehlo::ConstantOp, sdy::ConstantOp>(op))
           continue;
         if (llvm::none_of(v.getUsers(), std::not_fn(inChain)))
