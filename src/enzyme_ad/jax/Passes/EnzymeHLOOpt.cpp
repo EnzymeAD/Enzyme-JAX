@@ -11814,54 +11814,60 @@ struct BroadcastInDimSimplify
       : CheckedOpRewritePattern(context, benefit, generatedNames),
         max_constant_expansion(max_constant_expansion) {}
 
-  /// Drops from the constant operand `elements` of `op` the dimensions that
-  /// its elements do not vary along, which the broadcast then adds. Fails if
-  /// `elements` is not a small integer constant or varies along all of its
-  /// dimensions.
-  static LogicalResult dropInvariantDims(stablehlo::BroadcastInDimOp op,
-                                         DenseElementsAttr elements,
-                                         PatternRewriter &rewriter) {
-    auto intElements = dyn_cast<DenseIntElementsAttr>(elements);
+  /// Keeps of the constant operand `elements` of `op` only the dimensions that
+  /// its elements vary along, the broadcast adding the others, and puts them
+  /// in the order of the dimensions that they are broadcast to. Fails if
+  /// `elements` is not a small integer or floating-point constant, or if that
+  /// leaves it as it is.
+  static LogicalResult simplifyConstantOperand(stablehlo::BroadcastInDimOp op,
+                                               DenseElementsAttr elements,
+                                               PatternRewriter &rewriter) {
     int64_t numElements = elements.getNumElements();
-    if (!intElements || numElements == 0 ||
+    if (!elements.getElementType().isIntOrFloat() || numElements == 0 ||
         numElements > enzyme::kMaxNonSplatConstantElements)
       return failure();
     ArrayRef<int64_t> shape = elements.getType().getShape();
+    ArrayRef<int64_t> broadcastDims = op.getBroadcastDimensions();
     SmallVector<int64_t> strides = computeStrides(shape);
-    auto values = intElements.getValues<APInt>();
+    // Attributes are equal when their bits are: -0.0 differs from 0.0.
+    SmallVector<Attribute> values(elements.getValues<Attribute>());
 
     // The elements vary along a dimension if one differs from the previous one
-    // along it.
-    SmallVector<int64_t> invariantDims, newShape, newBroadcastDims;
-    int64_t newNumElements = 1;
-    for (auto [dim, broadcastDim] :
-         llvm::enumerate(op.getBroadcastDimensions())) {
+    // along it. Each such dimension, after the one it is broadcast to.
+    SmallVector<std::pair<int64_t, int64_t>> keptDims;
+    for (auto [dim, broadcastDim] : llvm::enumerate(broadcastDims)) {
       bool varies = false;
-      if (shape[dim] > 1) {
-        int64_t stride = strides[dim];
-        int64_t block = stride * shape[dim];
-        for (int64_t base = 0; base < numElements && !varies; base += block)
-          for (int64_t off = stride; off < block && !varies; ++off)
-            varies = values[base + off] != values[base + off - stride];
-      }
-      if (!varies) {
-        invariantDims.push_back(dim);
-        continue;
-      }
+      int64_t stride = strides[dim];
+      int64_t block = stride * shape[dim];
+      for (int64_t base = 0; base < numElements && !varies; base += block)
+        for (int64_t off = stride; off < block && !varies; ++off)
+          varies = values[base + off] != values[base + off - stride];
+      if (varies)
+        keptDims.emplace_back(broadcastDim, dim);
+    }
+    if (keptDims.size() == shape.size() && llvm::is_sorted(keptDims))
+      return failure();
+    llvm::sort(keptDims);
+
+    SmallVector<int64_t> newShape, newBroadcastDims;
+    for (auto [broadcastDim, dim] : keptDims) {
       newShape.push_back(shape[dim]);
       newBroadcastDims.push_back(broadcastDim);
-      newNumElements *= shape[dim];
     }
-    if (invariantDims.empty())
-      return failure();
+    SmallVector<int64_t> newStrides = computeStrides(newShape);
 
-    SmallVector<APInt> newValues;
+    // Each element of the new constant is the one of `elements` at the same
+    // index along the kept dimensions, and at index 0 along the others.
+    int64_t newNumElements = ShapedType::getNumElements(newShape);
+    SmallVector<Attribute> newValues;
     newValues.reserve(newNumElements);
-    for (int64_t index = 0; index < numElements; ++index)
-      if (llvm::all_of(invariantDims, [&](int64_t dim) {
-            return (index / strides[dim]) % shape[dim] == 0;
-          }))
-        newValues.push_back(values[index]);
+    for (int64_t newIndex = 0; newIndex < newNumElements; ++newIndex) {
+      int64_t index = 0;
+      for (auto [newDim, kept] : llvm::enumerate(keptDims))
+        index += (newIndex / newStrides[newDim]) % newShape[newDim] *
+                 strides[kept.second];
+      newValues.push_back(values[index]);
+    }
     Value newConstant = stablehlo::ConstantOp::create(
         rewriter, op.getLoc(),
         DenseElementsAttr::get(
@@ -11976,7 +11982,7 @@ struct BroadcastInDimSimplify
         for (auto sz : op.getType().getShape())
           size *= sz;
         if (size >= max_constant_expansion)
-          return dropInvariantDims(op, inp, rewriter);
+          return simplifyConstantOperand(op, inp, rewriter);
         auto ten = stablehlo::constantOp(inp);
         out = fromTensor(stablehlo::broadcastInDimOp(
             ten, stablehlo::Axes(op.getBroadcastDimensions()), op.getType()));
