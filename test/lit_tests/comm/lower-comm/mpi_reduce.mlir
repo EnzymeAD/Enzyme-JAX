@@ -1,5 +1,6 @@
 // RUN: enzymexlamlir-opt --lower-comm-to-stablehlo %s | FileCheck %s --check-prefix=SHLO
 // RUN: enzymexlamlir-opt --map-symbol="symbols=MPI_Reduce=0x2,MPI_SUM=0x3,MPI_DOUBLE=0x4" --lower-comm-to-jit %s | FileCheck %s --check-prefix=JIT
+// RUN: enzymexlamlir-opt --legalize-mpi-to-nccl %s | FileCheck %s --check-prefix=NCCL
 
 func.func @main(%buf : tensor<4xf64>, %root : tensor<i32>, %comm : !comm.mpi.comm) -> tensor<4xf64> {
     %0 = comm.mpi.reduce %buf, #comm.mpi.op<MPI_SUM>, %root, %comm : tensor<4xf64>
@@ -31,3 +32,9 @@ func.func @main(%buf : tensor<4xf64>, %root : tensor<i32>, %comm : !comm.mpi.com
 // JIT-NEXT: %[[OP:.*]] = stablehlo.constant dense<3> : tensor<i64>
 // JIT-NEXT: %[[v0:.*]] = enzymexla.jit_call @enzymexla_jitwrap_MPI_Reduce (%[[BUF]], %[[RECVBUF]], %[[COUNT]], %[[DATATYPE]], %[[OP]], %[[ROOT]], %[[COMM]]) <output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [], operand_index = 1, operand_tuple_indices = []>]> {enzymexla.require_jit_ordering} : (tensor<4xf64>, tensor<4xf64>, tensor<i32>, tensor<i64>, tensor<i64>, tensor<i32>, tensor<i64>) -> tensor<4xf64>
 // JIT-NEXT: return %[[v0]] : tensor<4xf64>
+
+// NCCL-LABEL: func.func @main
+// NCCL-SAME: (%[[BUF:.*]]: tensor<4xf64>, %[[ROOT:.*]]: tensor<i32>, %[[COMM:.*]]: !comm.nccl.comm) -> tensor<4xf64> {
+// NCCL-NEXT: %[[RESULT:.*]] = comm.nccl.reduce %[[BUF]], <ncclSum>, %[[ROOT]], %[[COMM]] : tensor<4xf64>
+// NCCL-NEXT: return %[[RESULT]] : tensor<4xf64>
+// NCCL-NEXT: }
