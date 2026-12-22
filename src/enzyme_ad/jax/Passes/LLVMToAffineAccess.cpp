@@ -1000,36 +1000,75 @@ struct MemrefLoadAffineApply : public OpRewritePattern<memref::LoadOp> {
                                 PatternRewriter &rewriter) const override {
     if (cast<MemRefType>(ld.getMemRef().getType()).getShape().size() != 1)
       return failure();
-    SmallVector<std::pair<bool, Value>> todo;
-    todo.emplace_back(false, ld.getIndices()[0]);
     SmallVector<std::pair<bool, Value>> irreducible;
-
     SmallVector<Value> operands;
     AffineExpr expr = rewriter.getAffineConstantExpr(0);
     auto scope = getLocalAffineScope(ld);
 
-    while (todo.size()) {
-      auto cur = todo.pop_back_val();
-      if (isValidIndex(cur.second, scope)) {
+    Value root = ld.getIndices()[0];
+    DenseSet<Value> visited;
+    SmallVector<Value> postOrder;
+    SmallVector<std::pair<Value, bool>> dfsStack;
+    dfsStack.emplace_back(root, false);
+    while (!dfsStack.empty()) {
+      auto [v, expanded] = dfsStack.pop_back_val();
+      if (expanded) {
+        postOrder.push_back(v);
+        continue;
+      }
+      if (!visited.insert(v).second)
+        continue;
+      if (visited.size() > 4096)
+        return failure();
+      dfsStack.emplace_back(v, true);
+      if (isValidIndex(v, scope))
+        continue;
+      if (auto add = v.getDefiningOp<arith::AddIOp>()) {
+        dfsStack.emplace_back(add.getRhs(), false);
+        dfsStack.emplace_back(add.getLhs(), false);
+      } else if (auto sub = v.getDefiningOp<arith::SubIOp>()) {
+        dfsStack.emplace_back(sub.getRhs(), false);
+        dfsStack.emplace_back(sub.getLhs(), false);
+      }
+    }
+
+    DenseMap<Value, int64_t> coeffs;
+    coeffs[root] = 1;
+    for (Value v : llvm::reverse(postOrder)) {
+      int64_t c = coeffs.lookup(v);
+      if (c == 0)
+        continue;
+      if (isValidIndex(v, scope)) {
         auto d2 = rewriter.getAffineSymbolExpr(operands.size());
-        operands.push_back(cur.second);
-        if (cur.first)
-          expr = expr - d2;
-        else
-          expr = expr + d2;
+        operands.push_back(v);
+        expr = expr + c * d2;
         continue;
       }
-      if (auto add = cur.second.getDefiningOp<arith::AddIOp>()) {
-        todo.emplace_back(cur.first, add.getLhs());
-        todo.emplace_back(cur.first, add.getRhs());
+      if (auto add = v.getDefiningOp<arith::AddIOp>()) {
+        int64_t &lhsCoeff = coeffs[add.getLhs()];
+        if (__builtin_add_overflow(lhsCoeff, c, &lhsCoeff))
+          return failure();
+        int64_t &rhsCoeff = coeffs[add.getRhs()];
+        if (__builtin_add_overflow(rhsCoeff, c, &rhsCoeff))
+          return failure();
         continue;
       }
-      if (auto add = cur.second.getDefiningOp<arith::SubIOp>()) {
-        todo.emplace_back(cur.first, add.getLhs());
-        todo.emplace_back(!cur.first, add.getRhs());
+      if (auto sub = v.getDefiningOp<arith::SubIOp>()) {
+        int64_t &lhsCoeff = coeffs[sub.getLhs()];
+        if (__builtin_add_overflow(lhsCoeff, c, &lhsCoeff))
+          return failure();
+        int64_t &rhsCoeff = coeffs[sub.getRhs()];
+        if (__builtin_sub_overflow(rhsCoeff, c, &rhsCoeff))
+          return failure();
         continue;
       }
-      irreducible.push_back(cur);
+      if (c == std::numeric_limits<int64_t>::min())
+        return failure();
+      int64_t mag = std::abs(c);
+      if (mag > 8)
+        return failure();
+      for (int64_t i = 0; i < mag; ++i)
+        irreducible.emplace_back(c < 0, v);
     }
     if (operands.size() == 0)
       return failure();
@@ -1044,6 +1083,8 @@ struct MemrefLoadAffineApply : public OpRewritePattern<memref::LoadOp> {
     SmallVector<Value> preApplyOperands;
     if (preoperands.size() == 1) {
       matchPattern(preoperands[0], m_Constant(&preConstant));
+      if (preConstant)
+        return failure();
       if (auto app = preoperands[0].getDefiningOp<affine::AffineApplyOp>()) {
         preApplyMap = app.getAffineMap();
         preApplyOperands = llvm::to_vector(app.getMapOperands());
@@ -1063,8 +1104,6 @@ struct MemrefLoadAffineApply : public OpRewritePattern<memref::LoadOp> {
     map = mlir::enzyme::recreateExpr(map);
 
     if (preoperands.size() == 1) {
-      if (preConstant)
-        return failure();
       if (preoperands == operands)
         return failure();
       if (preApplyMap && preApplyMap == map &&
