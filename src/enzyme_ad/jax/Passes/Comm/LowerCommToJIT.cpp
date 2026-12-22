@@ -1612,6 +1612,160 @@ struct LowerCommMpiAllreduceOpToJIT
   }
 };
 
+struct LowerCommMpiReduceOpToJIT
+    : public OpConversionPattern<comm::MpiReduceOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(comm::MpiReduceOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto context = op->getContext();
+
+    auto moduleOp = op->getParentOfType<ModuleOp>();
+    auto type_ptr = LLVM::LLVMPointerType::get(context);
+    auto type_void = LLVM::LLVMVoidType::get(context);
+    auto type_i32 = IntegerType::get(context, 32);
+    auto type_i64 = IntegerType::get(context, 64);
+    auto type_tensor_i32 = RankedTensorType::get({}, type_i32);
+    auto type_tensor_i64 = RankedTensorType::get({}, type_i64);
+
+    std::string function_name = "MPI_Reduce";
+    std::string wrapper_name = "enzymexla_jitwrap_" + function_name;
+
+    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name)) {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToStart(moduleOp.getBody());
+
+      auto funcType =
+          LLVM::LLVMFunctionType::get(type_void,
+                                      {type_ptr, type_ptr, type_ptr, type_ptr,
+                                       type_ptr, type_ptr, type_ptr},
+                                      false);
+
+      auto wrapperFunc = LLVM::LLVMFuncOp::create(rewriter, op.getLoc(),
+                                                  wrapper_name, funcType);
+      markCommWrapper(wrapperFunc);
+
+      Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
+      rewriter.setInsertionPointToStart(entryBlock);
+
+      Value arg_sendbuf_ptr = entryBlock->getArgument(0);
+      Value arg_recvbuf_ptr = entryBlock->getArgument(1);
+      Value arg_count_ptr = entryBlock->getArgument(2);
+      Value arg_datatype_ptr = entryBlock->getArgument(3);
+      Value arg_op_ptr = entryBlock->getArgument(4);
+      Value arg_root_ptr = entryBlock->getArgument(5);
+      Value arg_comm_ptr = entryBlock->getArgument(6);
+
+      Value count =
+          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_count_ptr)
+              .getResult();
+      Value datatype = LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr,
+                                            arg_datatype_ptr)
+                           .getResult();
+      Value op_val =
+          LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr, arg_op_ptr)
+              .getResult();
+      Value root =
+          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_root_ptr)
+              .getResult();
+      Value comm =
+          LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr, arg_comm_ptr)
+              .getResult();
+
+      // TODO error checking: currently, we ignore the int return code
+      LLVM::CallOp::create(rewriter, op.getLoc(), TypeRange{type_i32},
+                           SymbolRefAttr::get(context, function_name),
+                           ValueRange{arg_sendbuf_ptr, arg_recvbuf_ptr, count,
+                                      datatype, op_val, root, comm});
+
+      LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
+    }
+
+    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(function_name)) {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToStart(moduleOp.getBody());
+
+      auto funcType =
+          LLVM::LLVMFunctionType::get(type_i32,
+                                      {type_ptr, type_ptr, type_i32, type_ptr,
+                                       type_ptr, type_i32, type_ptr},
+                                      false);
+
+      LLVM::LLVMFuncOp::create(rewriter, op.getLoc(), function_name, funcType,
+                               LLVM::Linkage::External);
+    }
+
+    if (!op.getResult().getType().hasStaticShape()) {
+      return op.emitOpError("dynamic buffer shape is not supported");
+    }
+
+    auto sendbuf = adaptor.getSendbuf();
+    auto type_buffer = op.getResult().getType();
+    auto len = std::reduce(type_buffer.getShape().begin(),
+                           type_buffer.getShape().end(), 1,
+                           std::multiplies<int64_t>());
+
+    // `MPI_Reduce` only writes `recvbuf` on `root`, so the other ranks keep
+    // these zeros
+    auto recvbuf_placeholder = stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(), type_buffer,
+        cast<ElementsAttr>(makeAttr(type_buffer, 0)));
+
+    auto count = stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(), type_tensor_i32,
+        cast<ElementsAttr>(
+            makeAttr(type_tensor_i32, static_cast<int32_t>(len))));
+
+    auto root = adaptor.getRoot();
+    auto comm = adaptor.getComm();
+
+    auto datatype_name =
+        convertMlirTypeToMpiDatatypeName(type_buffer.getElementType(),
+                                         /*allow_cast=*/false);
+    auto datatype_val = lookupSymbol(datatype_name);
+    if (auto err = datatype_val.takeError())
+      return op.emitOpError(toString(std::move(err)));
+
+    Value datatype = stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(), type_tensor_i64,
+        cast<ElementsAttr>(makeAttr(
+            type_tensor_i64, reinterpret_cast<int64_t>(datatype_val.get()))));
+
+    auto mpi_op_name =
+        comm::stringifyMpiOpEnum(adaptor.getReduceOp().getValue());
+    auto mpi_op_val = lookupSymbol(mpi_op_name.data());
+    if (auto err = mpi_op_val.takeError())
+      return op.emitOpError(toString(std::move(err)));
+
+    Value mpi_op = stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(), type_tensor_i64,
+        cast<ElementsAttr>(makeAttr(
+            type_tensor_i64, reinterpret_cast<int64_t>(mpi_op_val.get()))));
+
+    auto aliases =
+        rewriter.getArrayAttr({stablehlo::OutputOperandAliasAttr::get(
+            context,
+            /*outputTupleIndices=*/ArrayRef<int64_t>{},
+            /*operandIndex=*/1,
+            /*operandTupleIndices=*/ArrayRef<int64_t>{})});
+
+    replaceWithOrderedJITCall(
+        rewriter, op, type_buffer,
+        mlir::FlatSymbolRefAttr::get(context, wrapper_name),
+        ValueRange{sendbuf, recvbuf_placeholder, count, datatype, mpi_op, root,
+                   comm},
+        /*backend_config=*/rewriter.getStringAttr(""),
+        /*operand_layouts=*/nullptr,
+        /*arg_attrs=*/nullptr,
+        /*res_attrs=*/nullptr,
+        /*output_operand_aliases=*/aliases,
+        /*xla_side_effect_free=*/nullptr);
+
+    return success();
+  }
+};
+
 struct LowerCommMpiBcastOpToJIT : public OpConversionPattern<comm::MpiBcastOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -2605,7 +2759,8 @@ struct LowerCommToJITPass
                  LowerCommMpiIsendOpToJIT, LowerCommMpiRecvOpToJIT,
                  LowerCommMpiIrecvOpToJIT, LowerCommMpiWaitOpToJIT,
                  LowerCommMpiWaitallOpToJIT, LowerCommMpiAllreduceOpToJIT,
-                 LowerCommMpiBcastOpToJIT>(converter, context);
+                 LowerCommMpiReduceOpToJIT, LowerCommMpiBcastOpToJIT>(converter,
+                                                                      context);
 
     // TODO enable LowerCommNcclBarrierOpToJIT once tested
     patterns.add<LowerCommNcclGetCommWorldOpToJIT, LowerCommNcclGroupOpToJIT,
