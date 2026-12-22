@@ -485,10 +485,18 @@ struct Pointer2MemrefOfAddrSpaceCast
 /// Whether a value is a constant, or a result of an if of flavour IfT with an
 /// else region whose arms yield such values again: a choice between
 /// constants, however many ways.
-template <typename IfT> static bool isBranchedChoiceOfConstants(Value value) {
+static constexpr size_t kMaxBranchedConstantNodes = 64;
+
+template <typename IfT>
+static bool isBranchedChoiceOfConstants(Value value,
+                                        DenseSet<Value> &visited) {
   SmallVector<Value> worklist{value};
   while (!worklist.empty()) {
     Value current = worklist.pop_back_val();
+    if (!visited.insert(current).second)
+      continue;
+    if (visited.size() > kMaxBranchedConstantNodes)
+      return false;
     Attribute cst;
     if (matchPattern(current, m_Constant(&cst)))
       continue;
@@ -559,10 +567,12 @@ struct SinkThroughIfOfConstants : public OpRewritePattern<OpT> {
       return failure();
     // The regions of both flavours of if are the arms, in order.
     unsigned resultNo = branched.getResultNumber();
+    DenseSet<Value> visited;
     for (unsigned arm = 0; arm < 2; ++arm)
       if (!isBranchedChoiceOfConstants<IfT>(
               ifOp->getRegion(arm).front().getTerminator()->getOperand(
-                  resultNo)))
+                  resultNo),
+              visited))
         return failure();
 
     // The branch grown by the op's results: the arms move over, and each
