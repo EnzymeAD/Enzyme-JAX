@@ -42,7 +42,7 @@ func.func @gather_iota_offset_to_slice(%arg0: tensor<10xi64>) -> tensor<4xi64> {
 // CHECK-NEXT: %[[SLICE:.+]] = stablehlo.slice %arg0 [2:6]
 // CHECK-NEXT: return %[[SLICE]]
 
-// Iota with stride: gather with indices [0, 2, 4, 6] should become slice [0:8:2]
+// Iota with stride: gather with indices [0, 2, 4, 6] should become slice [0:7:2]
 func.func @gather_iota_stride_to_slice(%arg0: tensor<10xi64>) -> tensor<4xi64> {
     %c = stablehlo.constant dense<2> : tensor<4x1xi64>
     %iota = stablehlo.iota dim = 0 : tensor<4x1xi64>
@@ -58,10 +58,10 @@ func.func @gather_iota_stride_to_slice(%arg0: tensor<10xi64>) -> tensor<4xi64> {
     return %0 : tensor<4xi64>
 }
 // CHECK-LABEL: func.func @gather_iota_stride_to_slice
-// CHECK-NEXT: %[[SLICE:.+]] = stablehlo.slice %arg0 [0:8:2]
+// CHECK-NEXT: %[[SLICE:.+]] = stablehlo.slice %arg0 [0:7:2]
 // CHECK-NEXT: return %[[SLICE]]
 
-// Iota with offset and stride: gather with indices [1, 3, 5, 7] should become slice [1:9:2]
+// Iota with offset and stride: gather with indices [1, 3, 5, 7] should become slice [1:8:2]
 func.func @gather_iota_offset_stride_to_slice(%arg0: tensor<10xi64>) -> tensor<4xi64> {
     %c_offset = stablehlo.constant dense<1> : tensor<4x1xi64>
     %c_scale = stablehlo.constant dense<2> : tensor<4x1xi64>
@@ -79,7 +79,7 @@ func.func @gather_iota_offset_stride_to_slice(%arg0: tensor<10xi64>) -> tensor<4
     return %0 : tensor<4xi64>
 }
 // CHECK-LABEL: func.func @gather_iota_offset_stride_to_slice
-// CHECK-NEXT: %[[SLICE:.+]] = stablehlo.slice %arg0 [1:9:2]
+// CHECK-NEXT: %[[SLICE:.+]] = stablehlo.slice %arg0 [1:8:2]
 // CHECK-NEXT: return %[[SLICE]]
 
 // Constant iota-like indices: dense constant that forms an iota pattern

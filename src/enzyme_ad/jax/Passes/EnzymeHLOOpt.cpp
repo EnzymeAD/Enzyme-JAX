@@ -24767,11 +24767,14 @@ struct GatherOpCanon final
       return success();
     }
 
-    if (tryRewriteGatherWithIotaIndexing(gather, rewriter).succeeded()) {
+    // Tried before the grid rewrite, which reads the operand as its
+    // flattening: this one slices the operand in its own layout and carries
+    // the gather's sharding over.
+    if (tryRewriteGatherWithClampedIotaIndexing(gather, rewriter).succeeded()) {
       return success();
     }
 
-    if (tryRewriteGatherWithClampedIotaIndexing(gather, rewriter).succeeded()) {
+    if (tryRewriteGatherWithIotaIndexing(gather, rewriter).succeeded()) {
       return success();
     }
 

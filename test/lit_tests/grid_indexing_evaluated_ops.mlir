@@ -44,10 +44,9 @@ func.func @transpose_slice_convert(%x: tensor<4x3xf64>) -> tensor<3x2xf64> {
 }
 
 // CHECK-LABEL: func.func @transpose_slice_convert(%arg0: tensor<4x3xf64>) -> tensor<3x2xf64> {
-// CHECK-NEXT: %0 = stablehlo.reshape %arg0 : (tensor<4x3xf64>) -> tensor<2x6xf64>
-// CHECK-NEXT: %1 = stablehlo.slice %0 [0:2, 0:3] : (tensor<2x6xf64>) -> tensor<2x3xf64>
-// CHECK-NEXT: %2 = stablehlo.broadcast_in_dim %1, dims = [1, 0] : (tensor<2x3xf64>) -> tensor<3x2xf64>
-// CHECK-NEXT: return %2 : tensor<3x2xf64>
+// CHECK-NEXT: %0 = stablehlo.slice %arg0 [0:3:2, 0:3] : (tensor<4x3xf64>) -> tensor<2x3xf64>
+// CHECK-NEXT: %1 = stablehlo.broadcast_in_dim %0, dims = [1, 0] : (tensor<2x3xf64>) -> tensor<3x2xf64>
+// CHECK-NEXT: return %1 : tensor<3x2xf64>
 // CHECK-NEXT: }
 
 // A remainder of a negative dividend keeps its sign, so -1 - i rem 8 is not
