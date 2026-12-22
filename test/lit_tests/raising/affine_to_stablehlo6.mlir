@@ -108,47 +108,55 @@ module {
 // CHECK-NEXT:    %cst_1 = stablehlo.constant dense<708422877652.48376> : tensor<185xf64>
 // CHECK-NEXT:    %c_2 = stablehlo.constant {enzymexla.non_negative = [#enzymexla.guaranteed<NOTGUARANTEED>]} dense<-91> : tensor<185xi64>
 // CHECK-NEXT:    %cst_3 = stablehlo.constant dense<5.000000e-01> : tensor<185xf64>
-// CHECK-NEXT:    %c_4 = stablehlo.constant {enzymexla.non_negative = [#enzymexla.guaranteed<NOTGUARANTEED>]} dense<-92> : tensor<185xi64>
+// CHECK-NEXT:    %cst_4 = stablehlo.constant {enzymexla.finite = [#enzymexla.guaranteed<GUARANTEED>], enzymexla.no_nan = [#enzymexla.guaranteed<GUARANTEED>]} dense<0.000000e+00> : tensor<185xf64>
+// CHECK-NEXT:    %c_5 = stablehlo.constant {enzymexla.non_negative = [#enzymexla.guaranteed<NOTGUARANTEED>]} dense<-92> : tensor<185xi64>
 // CHECK-NEXT:    %0 = stablehlo.iota dim = 0 {enzymexla.non_negative = [#enzymexla.guaranteed<GUARANTEED>]} : tensor<185xi64>
-// CHECK-NEXT:    %1 = stablehlo.add %0, %c_4 {enzymexla.non_negative = [#enzymexla.guaranteed<NOTGUARANTEED>]} : tensor<185xi64>
+// CHECK-NEXT:    %1 = stablehlo.add %0, %c_5 {enzymexla.non_negative = [#enzymexla.guaranteed<NOTGUARANTEED>]} : tensor<185xi64>
 // CHECK-NEXT:    %2 = stablehlo.convert %1 {enzymexla.finite = [#enzymexla.guaranteed<GUARANTEED>], enzymexla.no_nan = [#enzymexla.guaranteed<GUARANTEED>], enzymexla.non_negative = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<185xi64>) -> tensor<185xf64>
-// CHECK-NEXT:    %3 = stablehlo.add %2, %cst_3 {enzymexla.finite = [#enzymexla.guaranteed<GUARANTEED>]} : tensor<185xf64>
-// CHECK-NEXT:    %4 = stablehlo.multiply %3, %cst_0 : tensor<185xf64>
-// CHECK-NEXT:    %5 = stablehlo.cosine %4 : tensor<185xf64>
-// CHECK-NEXT:    %6 = stablehlo.multiply %5, %cst : tensor<185xf64>
-// CHECK-NEXT:    %7 = stablehlo.slice %arg0 [0:1] : (tensor<186xf64>) -> tensor<1xf64>
-// CHECK-NEXT:    %8 = stablehlo.concatenate %7, %6, dim = 0 : (tensor<1xf64>, tensor<185xf64>) -> tensor<186xf64>
-// CHECK-NEXT:    %9 = stablehlo.multiply %2, %cst_0 : tensor<185xf64>
-// CHECK-NEXT:    %10 = stablehlo.cosine %9 : tensor<185xf64>
-// CHECK-NEXT:    %11 = stablehlo.multiply %10, %cst : tensor<185xf64>
-// CHECK-NEXT:    %12 = stablehlo.slice %arg1 [0:1] : (tensor<186xf64>) -> tensor<1xf64>
-// CHECK-NEXT:    %13 = stablehlo.concatenate %12, %11, dim = 0 : (tensor<1xf64>, tensor<185xf64>) -> tensor<186xf64>
-// CHECK-NEXT:    %14 = stablehlo.slice %arg2 [0:1] : (tensor<186xf64>) -> tensor<1xf64>
-// CHECK-NEXT:    %15 = stablehlo.concatenate %14, %11, dim = 0 : (tensor<1xf64>, tensor<185xf64>) -> tensor<186xf64>
-// CHECK-NEXT:    %16 = stablehlo.slice %arg3 [0:1] : (tensor<186xf64>) -> tensor<1xf64>
-// CHECK-NEXT:    %17 = stablehlo.concatenate %16, %6, dim = 0 : (tensor<1xf64>, tensor<185xf64>) -> tensor<186xf64>
-// CHECK-NEXT:    %18 = stablehlo.add %0, %c_2 {enzymexla.non_negative = [#enzymexla.guaranteed<NOTGUARANTEED>]} : tensor<185xi64>
-// CHECK-NEXT:    %19 = stablehlo.convert %18 {enzymexla.finite = [#enzymexla.guaranteed<GUARANTEED>], enzymexla.no_nan = [#enzymexla.guaranteed<GUARANTEED>]} : (tensor<185xi64>) -> tensor<185xf64>
-// CHECK-NEXT:    %20 = stablehlo.multiply %19, %cst_0 : tensor<185xf64>
-// CHECK-NEXT:    %21 = stablehlo.sine %20 : tensor<185xf64>
-// CHECK-NEXT:    %22 = stablehlo.sine %9 : tensor<185xf64>
-// CHECK-NEXT:    %23 = stablehlo.subtract %21, %22 : tensor<185xf64>
-// CHECK-NEXT:    %24 = stablehlo.multiply %23, %cst_1 : tensor<185xf64>
-// CHECK-NEXT:    %25 = stablehlo.slice %arg4 [0:1] : (tensor<186xf64>) -> tensor<1xf64>
-// CHECK-NEXT:    %26 = stablehlo.concatenate %25, %24, dim = 0 : (tensor<1xf64>, tensor<185xf64>) -> tensor<186xf64>
-// CHECK-NEXT:    %27 = stablehlo.sine %4 : tensor<185xf64>
-// CHECK-NEXT:    %28 = stablehlo.add %0, %c : tensor<185xi64>
-// CHECK-NEXT:    %29 = stablehlo.convert %28 {enzymexla.finite = [#enzymexla.guaranteed<GUARANTEED>], enzymexla.no_nan = [#enzymexla.guaranteed<GUARANTEED>], enzymexla.non_negative = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<185xi64>) -> tensor<185xf64>
-// CHECK-NEXT:    %30 = stablehlo.add %29, %cst_3 {enzymexla.finite = [#enzymexla.guaranteed<GUARANTEED>]} : tensor<185xf64>
-// CHECK-NEXT:    %31 = stablehlo.multiply %30, %cst_0 : tensor<185xf64>
-// CHECK-NEXT:    %32 = stablehlo.sine %31 : tensor<185xf64>
-// CHECK-NEXT:    %33 = stablehlo.subtract %27, %32 : tensor<185xf64>
-// CHECK-NEXT:    %34 = stablehlo.multiply %33, %cst_1 : tensor<185xf64>
-// CHECK-NEXT:    %35 = stablehlo.slice %arg5 [0:1] : (tensor<186xf64>) -> tensor<1xf64>
-// CHECK-NEXT:    %36 = stablehlo.concatenate %35, %34, dim = 0 : (tensor<1xf64>, tensor<185xf64>) -> tensor<186xf64>
-// CHECK-NEXT:    %37 = stablehlo.slice %arg6 [0:1] : (tensor<186xf64>) -> tensor<1xf64>
-// CHECK-NEXT:    %38 = stablehlo.concatenate %37, %34, dim = 0 : (tensor<1xf64>, tensor<185xf64>) -> tensor<186xf64>
-// CHECK-NEXT:    %39 = stablehlo.slice %arg7 [0:1] : (tensor<186xf64>) -> tensor<1xf64>
-// CHECK-NEXT:    %40 = stablehlo.concatenate %39, %24, dim = 0 : (tensor<1xf64>, tensor<185xf64>) -> tensor<186xf64>
-// CHECK-NEXT:    return %8, %13, %15, %17, %26, %36, %38, %40 : tensor<186xf64>, tensor<186xf64>, tensor<186xf64>, tensor<186xf64>, tensor<186xf64>, tensor<186xf64>, tensor<186xf64>, tensor<186xf64>
+// CHECK-NEXT:    %3 = stablehlo.multiply %2, %cst_4 {enzymexla.no_nan = [#enzymexla.guaranteed<GUARANTEED>]} : tensor<185xf64>
+// CHECK-NEXT:    %4 = stablehlo.add %2, %cst_3 {enzymexla.finite = [#enzymexla.guaranteed<GUARANTEED>]} : tensor<185xf64>
+// CHECK-NEXT:    %5 = stablehlo.add %4, %3 : tensor<185xf64>
+// CHECK-NEXT:    %6 = stablehlo.multiply %5, %cst_0 : tensor<185xf64>
+// CHECK-NEXT:    %7 = stablehlo.cosine %6 : tensor<185xf64>
+// CHECK-NEXT:    %8 = stablehlo.multiply %7, %cst : tensor<185xf64>
+// CHECK-NEXT:    %9 = stablehlo.slice %arg0 [0:1] : (tensor<186xf64>) -> tensor<1xf64>
+// CHECK-NEXT:    %10 = stablehlo.concatenate %9, %8, dim = 0 : (tensor<1xf64>, tensor<185xf64>) -> tensor<186xf64>
+// CHECK-NEXT:    %11 = stablehlo.add %2, %3 : tensor<185xf64>
+// CHECK-NEXT:    %12 = stablehlo.multiply %11, %cst_0 : tensor<185xf64>
+// CHECK-NEXT:    %13 = stablehlo.cosine %12 : tensor<185xf64>
+// CHECK-NEXT:    %14 = stablehlo.multiply %13, %cst : tensor<185xf64>
+// CHECK-NEXT:    %15 = stablehlo.slice %arg1 [0:1] : (tensor<186xf64>) -> tensor<1xf64>
+// CHECK-NEXT:    %16 = stablehlo.concatenate %15, %14, dim = 0 : (tensor<1xf64>, tensor<185xf64>) -> tensor<186xf64>
+// CHECK-NEXT:    %17 = stablehlo.slice %arg2 [0:1] : (tensor<186xf64>) -> tensor<1xf64>
+// CHECK-NEXT:    %18 = stablehlo.concatenate %17, %14, dim = 0 : (tensor<1xf64>, tensor<185xf64>) -> tensor<186xf64>
+// CHECK-NEXT:    %19 = stablehlo.slice %arg3 [0:1] : (tensor<186xf64>) -> tensor<1xf64>
+// CHECK-NEXT:    %20 = stablehlo.concatenate %19, %8, dim = 0 : (tensor<1xf64>, tensor<185xf64>) -> tensor<186xf64>
+// CHECK-NEXT:    %21 = stablehlo.add %0, %c_2 {enzymexla.non_negative = [#enzymexla.guaranteed<NOTGUARANTEED>]} : tensor<185xi64>
+// CHECK-NEXT:    %22 = stablehlo.convert %21 {enzymexla.finite = [#enzymexla.guaranteed<GUARANTEED>], enzymexla.no_nan = [#enzymexla.guaranteed<GUARANTEED>]} : (tensor<185xi64>) -> tensor<185xf64>
+// CHECK-NEXT:    %23 = stablehlo.multiply %22, %cst_4 {enzymexla.no_nan = [#enzymexla.guaranteed<GUARANTEED>]} : tensor<185xf64>
+// CHECK-NEXT:    %24 = stablehlo.add %22, %23 : tensor<185xf64>
+// CHECK-NEXT:    %25 = stablehlo.multiply %24, %cst_0 : tensor<185xf64>
+// CHECK-NEXT:    %26 = stablehlo.sine %25 : tensor<185xf64>
+// CHECK-NEXT:    %27 = stablehlo.sine %12 : tensor<185xf64>
+// CHECK-NEXT:    %28 = stablehlo.subtract %26, %27 : tensor<185xf64>
+// CHECK-NEXT:    %29 = stablehlo.multiply %28, %cst_1 : tensor<185xf64>
+// CHECK-NEXT:    %30 = stablehlo.slice %arg4 [0:1] : (tensor<186xf64>) -> tensor<1xf64>
+// CHECK-NEXT:    %31 = stablehlo.concatenate %30, %29, dim = 0 : (tensor<1xf64>, tensor<185xf64>) -> tensor<186xf64>
+// CHECK-NEXT:    %32 = stablehlo.sine %6 : tensor<185xf64>
+// CHECK-NEXT:    %33 = stablehlo.add %0, %c : tensor<185xi64>
+// CHECK-NEXT:    %34 = stablehlo.convert %33 {enzymexla.finite = [#enzymexla.guaranteed<GUARANTEED>], enzymexla.no_nan = [#enzymexla.guaranteed<GUARANTEED>], enzymexla.non_negative = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<185xi64>) -> tensor<185xf64>
+// CHECK-NEXT:    %35 = stablehlo.multiply %34, %cst_4 {enzymexla.no_nan = [#enzymexla.guaranteed<GUARANTEED>]} : tensor<185xf64>
+// CHECK-NEXT:    %36 = stablehlo.add %34, %cst_3 {enzymexla.finite = [#enzymexla.guaranteed<GUARANTEED>]} : tensor<185xf64>
+// CHECK-NEXT:    %37 = stablehlo.add %36, %35 : tensor<185xf64>
+// CHECK-NEXT:    %38 = stablehlo.multiply %37, %cst_0 : tensor<185xf64>
+// CHECK-NEXT:    %39 = stablehlo.sine %38 : tensor<185xf64>
+// CHECK-NEXT:    %40 = stablehlo.subtract %32, %39 : tensor<185xf64>
+// CHECK-NEXT:    %41 = stablehlo.multiply %40, %cst_1 : tensor<185xf64>
+// CHECK-NEXT:    %42 = stablehlo.slice %arg5 [0:1] : (tensor<186xf64>) -> tensor<1xf64>
+// CHECK-NEXT:    %43 = stablehlo.concatenate %42, %41, dim = 0 : (tensor<1xf64>, tensor<185xf64>) -> tensor<186xf64>
+// CHECK-NEXT:    %44 = stablehlo.slice %arg6 [0:1] : (tensor<186xf64>) -> tensor<1xf64>
+// CHECK-NEXT:    %45 = stablehlo.concatenate %44, %41, dim = 0 : (tensor<1xf64>, tensor<185xf64>) -> tensor<186xf64>
+// CHECK-NEXT:    %46 = stablehlo.slice %arg7 [0:1] : (tensor<186xf64>) -> tensor<1xf64>
+// CHECK-NEXT:    %47 = stablehlo.concatenate %46, %29, dim = 0 : (tensor<1xf64>, tensor<185xf64>) -> tensor<186xf64>
+// CHECK-NEXT:    return %10, %16, %18, %20, %31, %43, %45, %47 : tensor<186xf64>, tensor<186xf64>, tensor<186xf64>, tensor<186xf64>, tensor<186xf64>, tensor<186xf64>, tensor<186xf64>, tensor<186xf64>
 // CHECK-NEXT:  }

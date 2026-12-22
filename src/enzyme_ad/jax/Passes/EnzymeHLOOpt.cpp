@@ -31423,6 +31423,141 @@ struct ReorderElementwiseAndShapeOp final
   }
 };
 
+static bool isGuaranteedSignBitZero(Value v, unsigned depth = 0);
+static bool isGuaranteedSignBitOne(Value v, unsigned depth = 0);
+
+static bool isGuaranteedSignBitZero(Value v, unsigned depth) {
+  if (depth > 8)
+    return false;
+  if (auto attr = dyn_cast_or_null<DenseFPElementsAttr>([&]() -> Attribute {
+        Attribute a;
+        if (matchPattern(v, m_Constant(&a)))
+          return a;
+        return {};
+      }())) {
+    if (attr.isSplat()) {
+      APFloat f = attr.getSplatValue<APFloat>();
+      return !f.isNegative() && !f.isNaN();
+    }
+    return llvm::all_of(attr.getValues<APFloat>(), [](const APFloat &f) {
+      return !f.isNegative() && !f.isNaN();
+    });
+  }
+  Operation *defOp = v.getDefiningOp();
+  if (!defOp)
+    return false;
+  if (isa<stablehlo::AbsOp, stablehlo::ExpOp, stablehlo::Exp2Op,
+          stablehlo::LogisticOp, stablehlo::IotaOp>(defOp))
+    return true;
+  if (auto negOp = dyn_cast<stablehlo::NegOp>(defOp))
+    return isGuaranteedSignBitOne(negOp.getOperand(), depth + 1);
+  if (auto convOp = dyn_cast<stablehlo::ConvertOp>(defOp)) {
+    Type srcElemTy = getElementTypeOrSelf(convOp.getOperand().getType());
+    if (auto intTy = dyn_cast<IntegerType>(srcElemTy))
+      return intTy.isUnsigned() || intTy.getWidth() == 1;
+    if (isa<FloatType>(srcElemTy))
+      return isGuaranteedSignBitZero(convOp.getOperand(), depth + 1);
+    return false;
+  }
+  if (auto mulOp = dyn_cast<stablehlo::MulOp>(defOp)) {
+    Value lhs = mulOp.getLhs();
+    Value rhs = mulOp.getRhs();
+    if (lhs == rhs)
+      return true;
+    return (isGuaranteedSignBitZero(lhs, depth + 1) &&
+            isGuaranteedSignBitZero(rhs, depth + 1)) ||
+           (isGuaranteedSignBitOne(lhs, depth + 1) &&
+            isGuaranteedSignBitOne(rhs, depth + 1));
+  }
+  if (isa<stablehlo::AddOp, stablehlo::MinOp, stablehlo::MaxOp>(defOp))
+    return isGuaranteedSignBitZero(defOp->getOperand(0), depth + 1) &&
+           isGuaranteedSignBitZero(defOp->getOperand(1), depth + 1);
+  if (auto concatOp = dyn_cast<stablehlo::ConcatenateOp>(defOp))
+    return llvm::all_of(concatOp.getInputs(), [&](Value inp) {
+      return isGuaranteedSignBitZero(inp, depth + 1);
+    });
+  if (auto selectOp = dyn_cast<stablehlo::SelectOp>(defOp))
+    return isGuaranteedSignBitZero(selectOp.getOnTrue(), depth + 1) &&
+           isGuaranteedSignBitZero(selectOp.getOnFalse(), depth + 1);
+  if (isa<stablehlo::ReshapeOp, stablehlo::TransposeOp, stablehlo::SliceOp,
+          stablehlo::BroadcastInDimOp>(defOp))
+    return isGuaranteedSignBitZero(defOp->getOperand(0), depth + 1);
+  return false;
+}
+
+static bool isGuaranteedSignBitOne(Value v, unsigned depth) {
+  if (depth > 8)
+    return false;
+  if (auto attr = dyn_cast_or_null<DenseFPElementsAttr>([&]() -> Attribute {
+        Attribute a;
+        if (matchPattern(v, m_Constant(&a)))
+          return a;
+        return {};
+      }())) {
+    if (attr.isSplat()) {
+      APFloat f = attr.getSplatValue<APFloat>();
+      return f.isNegative() && !f.isNaN();
+    }
+    return llvm::all_of(attr.getValues<APFloat>(), [](const APFloat &f) {
+      return f.isNegative() && !f.isNaN();
+    });
+  }
+  Operation *defOp = v.getDefiningOp();
+  if (!defOp)
+    return false;
+  if (auto negOp = dyn_cast<stablehlo::NegOp>(defOp))
+    return isGuaranteedSignBitZero(negOp.getOperand(), depth + 1);
+  if (auto convOp = dyn_cast<stablehlo::ConvertOp>(defOp)) {
+    Type srcElemTy = getElementTypeOrSelf(convOp.getOperand().getType());
+    if (isa<IntegerType>(srcElemTy))
+      return false;
+    if (isa<FloatType>(srcElemTy))
+      return isGuaranteedSignBitOne(convOp.getOperand(), depth + 1);
+    return false;
+  }
+  if (auto mulOp = dyn_cast<stablehlo::MulOp>(defOp)) {
+    Value lhs = mulOp.getLhs();
+    Value rhs = mulOp.getRhs();
+    return (isGuaranteedSignBitZero(lhs, depth + 1) &&
+            isGuaranteedSignBitOne(rhs, depth + 1)) ||
+           (isGuaranteedSignBitOne(lhs, depth + 1) &&
+            isGuaranteedSignBitZero(rhs, depth + 1));
+  }
+  if (isa<stablehlo::AddOp, stablehlo::MinOp, stablehlo::MaxOp>(defOp))
+    return isGuaranteedSignBitOne(defOp->getOperand(0), depth + 1) &&
+           isGuaranteedSignBitOne(defOp->getOperand(1), depth + 1);
+  if (auto concatOp = dyn_cast<stablehlo::ConcatenateOp>(defOp))
+    return llvm::all_of(concatOp.getInputs(), [&](Value inp) {
+      return isGuaranteedSignBitOne(inp, depth + 1);
+    });
+  if (auto selectOp = dyn_cast<stablehlo::SelectOp>(defOp))
+    return isGuaranteedSignBitOne(selectOp.getOnTrue(), depth + 1) &&
+           isGuaranteedSignBitOne(selectOp.getOnFalse(), depth + 1);
+  if (isa<stablehlo::ReshapeOp, stablehlo::TransposeOp, stablehlo::SliceOp,
+          stablehlo::BroadcastInDimOp>(defOp))
+    return isGuaranteedSignBitOne(defOp->getOperand(0), depth + 1);
+  return false;
+}
+
+static DenseElementsAttr getNegatedZeroAttr(Attribute zeroAttr,
+                                            RankedTensorType ty) {
+  auto fpAttr = dyn_cast<DenseFPElementsAttr>(zeroAttr);
+  if (!fpAttr)
+    return {};
+  if (fpAttr.isSplat()) {
+    APFloat val = fpAttr.getSplatValue<APFloat>();
+    val.changeSign();
+    return DenseElementsAttr::get(ty, val);
+  }
+  SmallVector<APFloat> vals;
+  vals.reserve(fpAttr.getNumElements());
+  for (APFloat val : fpAttr.getValues<APFloat>()) {
+    val.changeSign();
+    vals.push_back(val);
+  }
+  return DenseElementsAttr::get(ty, vals);
+}
+
 struct NoNanMulSimplify final
     : public NoNanCheckedOpRewritePattern<stablehlo::MulOp, NoNanMulSimplify> {
   using NoNanCheckedOpRewritePattern<
@@ -31434,32 +31569,41 @@ struct NoNanMulSimplify final
     bool lhsConst = matchPattern(op.getLhs(), m_Constant(&lhsAttr));
     bool rhsConst = matchPattern(op.getRhs(), m_Constant(&rhsAttr));
 
-    auto isZero = [](Attribute attr) {
-      return matchPattern(attr, m_AnyZeroFloat()) ||
-             matchPattern(attr, m_Zero()) ||
-             matchPattern(attr, m_AnyZeroComplex());
+    auto trySimplify = [&](Value zeroVal, Attribute zeroAttr,
+                           Value otherVal) -> LogicalResult {
+      Type elemTy = getElementTypeOrSelf(op.getType());
+      if (isa<IntegerType>(elemTy) && matchPattern(zeroAttr, m_Zero())) {
+        rewriter.replaceOp(op, zeroVal);
+        return success();
+      }
+      if (isa<FloatType>(elemTy) && matchPattern(zeroAttr, m_AnyZeroFloat())) {
+        if (!canApplyNoNanPattern(allowOnFloatingPointMath,
+                                  op.getResult().getType(),
+                                  op.getOperand(0).getType(), op, rewriter))
+          return failure();
+        if (isGuaranteedSignBitZero(otherVal)) {
+          rewriter.replaceOp(op, zeroVal);
+          return success();
+        }
+        auto outTy = cast<RankedTensorType>(op.getType());
+        if (isGuaranteedSignBitOne(otherVal)) {
+          auto negated = getNegatedZeroAttr(zeroAttr, outTy);
+          if (!negated)
+            return failure();
+          rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(op, negated);
+          return success();
+        }
+        return failure();
+      }
+      return failure();
     };
 
-    // 0 * x -> 0
-    if (lhsConst && isZero(lhsAttr)) {
-      if (canApplyNoNanPattern(allowOnFloatingPointMath,
-                               op.getResult().getType(),
-                               op.getOperand(0).getType(), op, rewriter)) {
-        rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
-            op, cast<ElementsAttr>(makeAttr(op.getType(), 0)));
-        return success();
-      }
-    }
-    // x * 0 -> 0
-    if (rhsConst && isZero(rhsAttr)) {
-      if (canApplyNoNanPattern(allowOnFloatingPointMath,
-                               op.getResult().getType(),
-                               op.getOperand(0).getType(), op, rewriter)) {
-        rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
-            op, cast<ElementsAttr>(makeAttr(op.getType(), 0)));
-        return success();
-      }
-    }
+    // 0 * x -> 0 (preserving signed zero for floats)
+    if (lhsConst && succeeded(trySimplify(op.getLhs(), lhsAttr, op.getRhs())))
+      return success();
+    // x * 0 -> 0 (preserving signed zero for floats)
+    if (rhsConst && succeeded(trySimplify(op.getRhs(), rhsAttr, op.getLhs())))
+      return success();
 
     return failure();
   }
