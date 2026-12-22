@@ -5520,6 +5520,59 @@ static bool isSliceAtDUSWindow(stablehlo::DynamicUpdateSliceOp dus,
   return true;
 }
 
+static SplatElementsAttr getSplatConstant(Value v) {
+  if (auto sdyCst = v.getDefiningOp<sdy::ConstantOp>())
+    return dyn_cast<SplatElementsAttr>(sdyCst.getValue());
+  SplatElementsAttr splat;
+  matchPattern(v, m_Constant(&splat));
+  return splat;
+}
+
+// Matches `iota(dim)` shifted by constant-splat `add` or `subtract` ops
+// (`v[i] = i - offset`), returning `iota` and setting `totalOffset` to
+// `offset + lo` modulo the integer element type's bit width.
+static stablehlo::IotaOp matchShiftedIota(Value v, int64_t dim, int64_t lo,
+                                          APInt &totalOffset) {
+  auto type = dyn_cast<RankedTensorType>(v.getType());
+  if (!type)
+    return nullptr;
+  auto intType = dyn_cast<IntegerType>(type.getElementType());
+  if (!intType)
+    return nullptr;
+  unsigned width = intType.getWidth();
+  APInt offset(width, 0);
+  Value cur = v;
+  for (int depth = 0; depth < 32; ++depth) {
+    if (auto iota = cur.getDefiningOp<stablehlo::IotaOp>()) {
+      if (static_cast<int64_t>(iota.getIotaDimension()) != dim)
+        return nullptr;
+      totalOffset =
+          offset + APInt(width, static_cast<uint64_t>(lo), /*isSigned=*/true);
+      return iota;
+    }
+    if (auto sub = cur.getDefiningOp<stablehlo::SubtractOp>()) {
+      SplatElementsAttr splat = getSplatConstant(sub.getRhs());
+      if (!splat)
+        return nullptr;
+      offset += splat.getSplatValue<APInt>();
+      cur = sub.getLhs();
+    } else if (auto add = cur.getDefiningOp<stablehlo::AddOp>()) {
+      if (SplatElementsAttr splat = getSplatConstant(add.getRhs())) {
+        offset -= splat.getSplatValue<APInt>();
+        cur = add.getLhs();
+      } else if (SplatElementsAttr splat = getSplatConstant(add.getLhs())) {
+        offset -= splat.getSplatValue<APInt>();
+        cur = add.getRhs();
+      } else {
+        return nullptr;
+      }
+    } else {
+      return nullptr;
+    }
+  }
+  return nullptr;
+}
+
 // Moves the slices feeding the update of a DUS down to the DUS itself.
 //
 // After `select_comp_iota_to_dus` and friends, an update written into the
@@ -6233,6 +6286,24 @@ struct DUSSinkSlicesComm
       } else if (op->getNumResults() == 1 && op->getNumRegions() == 0 &&
                  (op->hasTrait<OpTrait::Elementwise>() ||
                   isa<stablehlo::SelectOp, stablehlo::ClampOp>(op))) {
+        APInt totalOffset;
+        if (auto shiftedIota = matchShiftedIota(v, dim, lo, totalOffset)) {
+          res = stablehlo::IotaOp::create(rewriter, loc, newTy,
+                                          shiftedIota.getIotaDimension());
+          copySharding(v, res);
+          res = finish(res);
+          if (!totalOffset.isZero()) {
+            Value offset = stablehlo::ConstantOp::create(
+                rewriter, loc,
+                cast<ElementsAttr>(makeAttr(newTy, totalOffset)));
+            copySharding(v, offset);
+            res = stablehlo::SubtractOp::create(rewriter, loc, res,
+                                                finish(offset));
+            copySharding(v, res);
+            res = finish(res);
+          }
+          return res;
+        }
         SmallVector<Value> operands;
         for (Value operand : op->getOperands()) {
           auto oTy = dyn_cast<RankedTensorType>(operand.getType());
@@ -6424,11 +6495,7 @@ struct PadSinkSlicesComm : public OpRewritePattern<stablehlo::PadOp> {
                      [](int64_t p) { return p < 0; }) ||
         llvm::any_of(pad.getEdgePaddingHigh(), [](int64_t p) { return p < 0; }))
       return failure();
-    SplatElementsAttr splat;
-    if (auto sdyCst = pad.getPaddingValue().getDefiningOp<sdy::ConstantOp>())
-      splat = dyn_cast<SplatElementsAttr>(sdyCst.getValue());
-    else
-      matchPattern(pad.getPaddingValue(), m_Constant(&splat));
+    SplatElementsAttr splat = getSplatConstant(pad.getPaddingValue());
     if (!splat)
       return failure();
     auto ty = pad.getType();
