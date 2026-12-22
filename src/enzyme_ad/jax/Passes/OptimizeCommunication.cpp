@@ -5572,7 +5572,33 @@ struct DUSSinkSlicesComm
     DenseMap<std::tuple<Value, int64_t, int64_t, int64_t>, Value> aliases;
     // Memoized failed widen attempts within this Widener to avoid exponential
     // re-traversal of failing DAG subgraphs.
-    DenseSet<std::tuple<Value, int64_t, int64_t, int64_t>> failed;
+    using Key = std::tuple<Value, int64_t, int64_t, int64_t>;
+    static constexpr int kMaxShiftRecomputeOps = 16;
+    DenseSet<Key> failed;
+    // First non-negative widening of a non-trivial value along `dim` to a given
+    // target extent `(v, dim, targetSize) -> (lo, wide)`. Stored in a MapVector
+    // so speculative shifted widens can pop entries on rollback.
+    llvm::MapVector<std::tuple<Value, int64_t, int64_t>,
+                    std::pair<int64_t, Value>>
+        wideByExtent;
+    // Non-null during a speculative shifted widen (`lo < 0 || hi < 0`),
+    // bounding visited ops and disallowing fallback rotates/pads and heavy ops.
+    int *shiftBudget = nullptr;
+    // Failures observed while `shiftBudget` is active; cleared afterward so a
+    // budget/fallback-only rejection never poisons later unbudgeted widens.
+    DenseSet<Key> shiftFailed;
+
+    struct Checkpoint {
+      size_t createdSize = 0;
+      size_t cacheSize = 0;
+      size_t wideByExtentSize = 0;
+      size_t duplicatesSize = 0;
+    };
+
+    Checkpoint saveCheckpoint() const {
+      return {created.size(), cache.size(), wideByExtent.size(),
+              duplicates.size()};
+    }
     // The DUS window along the dimension being widened: the target's extent,
     // the window's start and size. Rows of the widened values outside the
     // window are never read, so only the window decides whether a fallback
@@ -5606,15 +5632,24 @@ struct DUSSinkSlicesComm
                         : a->isBeforeInBlock(b);
     }
 
-    void rollback() {
-      for (Operation *op : llvm::reverse(created))
+    void rollbackTo(Checkpoint cp) {
+      while (created.size() > cp.createdSize) {
+        Operation *op = created.pop_back_val();
+        createdSet.erase(op);
         rewriter.eraseOp(op);
-      created.clear();
-      createdSet.clear();
-      cache.clear();
+      }
+      while (cache.size() > cp.cacheSize)
+        cache.pop_back();
+      while (wideByExtent.size() > cp.wideByExtentSize)
+        wideByExtent.pop_back();
+      duplicates.truncate(cp.duplicatesSize);
+    }
+
+    void rollback() {
+      rollbackTo({});
       aliases.clear();
       failed.clear();
-      duplicates.clear();
+      shiftFailed.clear();
     }
 
     Value track(Value v) {
@@ -5701,12 +5736,60 @@ struct DUSSinkSlicesComm
       return finish(res);
     }
 
+    static bool isCheapViewOrConstant(Operation *op, int64_t dim) {
+      if (!op)
+        return true;
+      if (isa<stablehlo::ConstantOp, sdy::ConstantOp, stablehlo::IotaOp,
+              stablehlo::SliceOp, enzymexla::RotateOp, enzymexla::MultiSliceOp,
+              stablehlo::BroadcastInDimOp, stablehlo::ReshapeOp>(op))
+        return true;
+      if (auto cc = dyn_cast<stablehlo::CustomCallOp>(op);
+          cc && cc.getNumOperands() == 1) {
+        SpmdInternalOpKind kind = classifySpmdInternalOp(cc);
+        if (kind == SpmdInternalOpKind::MultiSlice ||
+            kind == SpmdInternalOpKind::MultiRotate) {
+          if (auto cfg = cc->getAttrOfType<StringAttr>("backend_config")) {
+            auto ccDim = parseMultiSliceConfigInt(cfg.getValue(), "dimension");
+            if (ccDim && *ccDim == dim)
+              return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    // Rotates `v` along `dim` by `delta` (modulo its extent), composing with
+    // an existing same-dimension rotate on `v`. Returns null if a non-zero
+    // rotation is needed when `allowRotate` is false.
+    Value createComposedRotate(Location loc, Value v, int64_t dim,
+                               int64_t delta, bool allowRotate) {
+      int64_t m = cast<RankedTensorType>(v.getType()).getDimSize(dim);
+      int64_t amount = ((delta % m) + m) % m;
+      Value shardingSrc = v;
+      if (auto prevRot = v.getDefiningOp<enzymexla::RotateOp>();
+          prevRot && prevRot.getDimension() == dim) {
+        v = prevRot.getOperand();
+        amount = (((amount + prevRot.getAmount()) % m) + m) % m;
+      }
+      if (amount == 0)
+        return v;
+      if (!allowRotate)
+        return nullptr;
+      Value res = enzymexla::RotateOp::create(rewriter, loc, v,
+                                              static_cast<int32_t>(amount),
+                                              static_cast<int32_t>(dim));
+      copySharding(shardingSrc, res);
+      return finish(res);
+    }
+
     // Moves the window of a slice of `x`. When the new window leaves `x`,
     // `x` is recomputed on exactly that window.
     Value widenSlice(Operation *op, Value x, int64_t dim,
                      SmallVector<int64_t> starts, SmallVector<int64_t> limits,
                      ArrayRef<int64_t> strides, int64_t lo, int64_t hi) {
       if (strides[dim] != 1)
+        return nullptr;
+      if (shiftBudget && --(*shiftBudget) < 0)
         return nullptr;
       auto xTy = cast<RankedTensorType>(x.getType());
       int64_t a = starts[dim], b = limits[dim], m = xTy.getDimSize(dim);
@@ -5750,11 +5833,25 @@ struct DUSSinkSlicesComm
       };
       Value xw = x;
       if (na < 0 || nb > m) {
-        xw = widen(x, dim, -na, nb - m);
+        int64_t reqLo = -na, reqHi = nb - m;
+        if (!shiftBudget && (reqLo < 0 || reqHi < 0)) {
+          Checkpoint cp = saveCheckpoint();
+          int budget = kMaxShiftRecomputeOps;
+          shiftBudget = &budget;
+          xw = widen(x, dim, reqLo, reqHi);
+          shiftBudget = nullptr;
+          shiftFailed.clear();
+          if (!xw)
+            rollbackTo(cp);
+        } else {
+          xw = widen(x, dim, reqLo, reqHi);
+        }
         if (xw) {
           nb -= na;
           na = 0;
         } else {
+          if (shiftBudget)
+            return nullptr;
           // A pad of a slice that is whole along `dim` would only be rebuilt
           // as itself: nothing to sink. This is checked on the slice rather
           // than on its slab below, which is a new op when the slice is not
@@ -5771,25 +5868,9 @@ struct DUSSinkSlicesComm
             // rotation of `x` serves, and is the cheapest exchange of a halo.
             // Rotations of one value by several amounts are later grouped.
             // Never trade a read that moved no data for one that does.
-            int64_t amount = ((na % m) + m) % m;
-            Value shardingSrc = x;
-            if (auto prevRot = x.getDefiningOp<enzymexla::RotateOp>();
-                prevRot && prevRot.getDimension() == dim) {
-              x = prevRot.getOperand();
-              amount = (((amount + prevRot.getAmount()) % m) + m) % m;
-            }
-            if (amount == 0) {
-              xw = x;
-            } else {
-              if (!originMoves) {
-                return nullptr;
-              }
-              xw = enzymexla::RotateOp::create(rewriter, op->getLoc(), x,
-                                               static_cast<int32_t>(amount),
-                                               static_cast<int32_t>(dim));
-              copySharding(shardingSrc, xw);
-              xw = finish(xw);
-            }
+            xw = createComposedRotate(op->getLoc(), x, dim, na, originMoves);
+            if (!xw)
+              return nullptr;
             na = 0;
             nb = m;
           } else {
@@ -5857,13 +5938,50 @@ struct DUSSinkSlicesComm
         return it->second;
       if (auto it = aliases.find(key); it != aliases.end())
         return it->second;
-      if (failed.contains(key))
+      if (failed.contains(key) || (shiftBudget && shiftFailed.contains(key)))
         return nullptr;
+      auto ty = dyn_cast<RankedTensorType>(v.getType());
+      Operation *op = v.getDefiningOp();
+      if (ty && ty.hasStaticShape() && op && !isCheapViewOrConstant(op, dim)) {
+        int64_t m = ty.getDimSize(dim);
+        int64_t targetSize = m + lo + hi;
+        if (targetSize > 0) {
+          auto extentIt =
+              wideByExtent.find(std::make_tuple(v, dim, targetSize));
+          if (extentIt != wideByExtent.end()) {
+            auto [baseLo, baseWide] = extentIt->second;
+            int64_t devices = 1;
+            if (auto vs = getEffectiveSharding(v))
+              devices = getNumDevicesAlongDimension(vs, dim, anchor);
+            bool allowRotate =
+                devices <= 1 || windowReadMovesData(m, -lo, devices);
+            OpBuilder::InsertionGuard guard(rewriter);
+            Operation *sourceOp = baseWide.getDefiningOp();
+            if (sourceOp && sourceOp->getBlock() == op->getBlock())
+              rewriter.setInsertionPointAfter(sourceOp);
+            else
+              rewriter.setInsertionPointAfter(op);
+            if (Value res = createComposedRotate(op->getLoc(), baseWide, dim,
+                                                 baseLo - lo, allowRotate)) {
+              cache.try_emplace(key, res);
+              return res;
+            }
+          }
+        }
+      }
       Value res = widenImpl(v, dim, lo, hi);
-      if (res)
+      if (res) {
         cache.try_emplace(key, res);
-      else
+        if (lo >= 0 && hi >= 0 && ty && ty.hasStaticShape() && op &&
+            !isCheapViewOrConstant(op, dim)) {
+          wideByExtent.try_emplace(
+              std::make_tuple(v, dim, ty.getDimSize(dim) + lo + hi), lo, res);
+        }
+      } else if (shiftBudget) {
+        shiftFailed.insert(key);
+      } else {
         failed.insert(key);
+      }
       return res;
     }
 
@@ -6020,6 +6138,8 @@ struct DUSSinkSlicesComm
           // Along another dimension: the same call on the widened operand.
           // Every result widens with it; a multislice's window grows along
           // the widened dimension by what was added.
+          if (shiftBudget)
+            return nullptr;
           Value x = widen(cc.getOperand(0), dim, lo, hi);
           if (!x)
             return nullptr;
@@ -6067,7 +6187,8 @@ struct DUSSinkSlicesComm
           res = ncc->getResult(idx);
         }
       } else if (auto pad = dyn_cast<stablehlo::PadOp>(op)) {
-        if (pad.getInteriorPadding()[dim] != 0)
+        if (shiftBudget || lo < 0 || hi < 0 ||
+            pad.getInteriorPadding()[dim] != 0)
           return nullptr;
         SmallVector<int64_t> low(pad.getEdgePaddingLow()),
             high(pad.getEdgePaddingHigh());
@@ -6079,6 +6200,8 @@ struct DUSSinkSlicesComm
         copySharding(v, res);
         res = finish(res);
       } else if (auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(op)) {
+        if (shiftBudget && --(*shiftBudget) < 0)
+          return nullptr;
         Value x = bcast.getOperand();
         auto xTy = cast<RankedTensorType>(x.getType());
         int64_t srcDim = -1;
@@ -6106,6 +6229,8 @@ struct DUSSinkSlicesComm
           res = finish(res);
         }
       } else if (auto reshape = dyn_cast<stablehlo::ReshapeOp>(op)) {
+        if (shiftBudget && --(*shiftBudget) < 0)
+          return nullptr;
         // A reshape that only inserts or removes unit dimensions: the
         // widened dimension maps to the operand's dimension of the same
         // size, in order among the non-unit dimensions.
@@ -6139,7 +6264,7 @@ struct DUSSinkSlicesComm
         res = finish(res);
       } else if (auto concat = dyn_cast<stablehlo::ConcatenateOp>(op)) {
         bool along = (int64_t)concat.getDimension() == dim;
-        if (along && (lo < 0 || hi < 0))
+        if (shiftBudget || (along && (lo < 0 || hi < 0)))
           return nullptr;
         SmallVector<Value> operands;
         if (!along) {
@@ -6207,8 +6332,10 @@ struct DUSSinkSlicesComm
         copySharding(v, res);
         res = finish(res);
       } else if (auto dus = dyn_cast<stablehlo::DynamicUpdateSliceOp>(op)) {
-        // The widened DUS writes the same update at a shifted window; it is
-        // then a candidate for this pattern itself.
+        // Only widen a narrow DUS monotonically; shifting a DUS spawns shifted
+        // DUS clones that cascade across stencil levels.
+        if (shiftBudget || lo < 0 || hi < 0)
+          return nullptr;
         int64_t off;
         if (!getConstantDUSIndex(dus.getStartIndices()[dim], off))
           return nullptr;
@@ -6233,6 +6360,8 @@ struct DUSSinkSlicesComm
       } else if (op->getNumResults() == 1 && op->getNumRegions() == 0 &&
                  (op->hasTrait<OpTrait::Elementwise>() ||
                   isa<stablehlo::SelectOp, stablehlo::ClampOp>(op))) {
+        if (shiftBudget && --(*shiftBudget) < 0)
+          return nullptr;
         SmallVector<Value> operands;
         for (Value operand : op->getOperands()) {
           auto oTy = dyn_cast<RankedTensorType>(operand.getType());
