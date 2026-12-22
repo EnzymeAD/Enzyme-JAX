@@ -31433,15 +31433,20 @@ struct ZeroExtentTensorCanon final : RewritePattern {
   }
 };
 
-struct ReorderElementwiseAndShapeOp final
-    : CheckedOpTraitRewritePattern<OpTrait::Elementwise,
-                                   ReorderElementwiseAndShapeOp> {
+// Moves a single-use transpose or broadcast below the unary elementwise op that
+// uses it. Reshapes are moved as well if `MoveReshapes` is set.
+template <bool MoveReshapes>
+struct ReorderElementwiseAndShapeOpBase final
+    : CheckedOpTraitRewritePattern<
+          OpTrait::Elementwise,
+          ReorderElementwiseAndShapeOpBase<MoveReshapes>> {
   enzyme::BlockOpOrder *blockOrder;
-  ReorderElementwiseAndShapeOp(MLIRContext *context, PatternBenefit benefit = 1,
-                               enzyme::BlockOpOrder *blockOrder = nullptr)
-      : CheckedOpTraitRewritePattern<OpTrait::Elementwise,
-                                     ReorderElementwiseAndShapeOp>(context,
-                                                                   benefit),
+  ReorderElementwiseAndShapeOpBase(MLIRContext *context,
+                                   PatternBenefit benefit = 1,
+                                   enzyme::BlockOpOrder *blockOrder = nullptr)
+      : CheckedOpTraitRewritePattern<
+            OpTrait::Elementwise,
+            ReorderElementwiseAndShapeOpBase<MoveReshapes>>(context, benefit),
         blockOrder(blockOrder) {}
 
   LogicalResult matchAndRewriteImpl(Operation *op,
@@ -31454,7 +31459,7 @@ struct ReorderElementwiseAndShapeOp final
       return rewriter.notifyMatchFailure(
           op, "expected to have an op before elementise op");
 
-    if (!isa<stablehlo::ReshapeOp>(definingOp) &&
+    if (!(MoveReshapes && isa<stablehlo::ReshapeOp>(definingOp)) &&
         !isa<stablehlo::TransposeOp>(definingOp) &&
         !isa<stablehlo::BroadcastOp>(definingOp) &&
         !isTransposeReshapeLikeBroadcast(definingOp))
@@ -31501,6 +31506,11 @@ struct ReorderElementwiseAndShapeOp final
     return success();
   }
 };
+
+using ReorderElementwiseAndShapeOp =
+    ReorderElementwiseAndShapeOpBase</*MoveReshapes=*/true>;
+using ReorderElementwiseAndTranspose =
+    ReorderElementwiseAndShapeOpBase</*MoveReshapes=*/false>;
 
 struct NoNanMulSimplify final
     : public NoNanCheckedOpRewritePattern<stablehlo::MulOp, NoNanMulSimplify> {
