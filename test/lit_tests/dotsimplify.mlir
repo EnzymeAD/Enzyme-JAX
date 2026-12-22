@@ -35,8 +35,8 @@ func.func @complex(%arg0 : tensor<2x3xcomplex<f64>>) -> tensor<4x3xcomplex<f64>>
 // CHECK:  func.func @complex(%arg0: tensor<2x3xcomplex<f64>>) -> tensor<4x3xcomplex<f64>> {
 // NAN-NEXT:     %cst = stablehlo.constant dense<(0.000000e+00,0.000000e+00)> : tensor<3xcomplex<f64>>
 // NAN-NEXT:     %cst_0 = stablehlo.constant dense<(0.000000e+00,0.000000e+00)> : tensor<complex<f64>>
-// NAN-NEXT:     %0 = stablehlo.reduce(%arg0 init: %cst_0) applies stablehlo.add across dimensions = [0] {enzymexla.complex_is_purely_real = [#enzymexla.guaranteed<NOTGUARANTEED>], enzymexla.finite = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<2x3xcomplex<f64>>, tensor<complex<f64>>) -> tensor<3xcomplex<f64>>
-// NAN-NEXT:     %1 = stablehlo.multiply %0, %cst {enzymexla.no_nan = [#enzymexla.guaranteed<NOTGUARANTEED>]} : tensor<3xcomplex<f64>>
+// NAN-NEXT:     %0 = stablehlo.reduce(%arg0 init: %cst_0) applies stablehlo.add across dimensions = [0] {enzymexla.complex_is_purely_real = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<2x3xcomplex<f64>>, tensor<complex<f64>>) -> tensor<3xcomplex<f64>>
+// NAN-NEXT:     %1 = stablehlo.multiply %0, %cst : tensor<3xcomplex<f64>>
 // NAN-NEXT:     %2 = stablehlo.broadcast_in_dim %1, dims = [1] : (tensor<3xcomplex<f64>>) -> tensor<4x3xcomplex<f64>>
 // NAN-NEXT:     return %2 : tensor<4x3xcomplex<f64>>
 // NANTD-NEXT:   %cst = stablehlo.constant dense<(0.000000e+00,0.000000e+00)> : tensor<4x3xcomplex<f64>>
