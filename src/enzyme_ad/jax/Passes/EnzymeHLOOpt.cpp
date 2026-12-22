@@ -11890,19 +11890,19 @@ struct BroadcastInDimSimplify
   /// Keeps of the constant operand `elements` of `op` only the dimensions that
   /// its elements vary along, the broadcast adding the others, and puts them
   /// in the order of the dimensions that they are broadcast to. Fails if
-  /// `elements` is not a small integer or floating-point constant, or if that
-  /// leaves it as it is.
+  /// `elements` is not small, or if that leaves it as it is.
   static LogicalResult simplifyConstantOperand(stablehlo::BroadcastInDimOp op,
                                                DenseElementsAttr elements,
                                                PatternRewriter &rewriter) {
     int64_t numElements = elements.getNumElements();
-    if (!elements.getElementType().isIntOrFloat() || numElements == 0 ||
-        numElements > enzyme::kMaxNonSplatConstantElements)
+    if (numElements == 0 || numElements > enzyme::kMaxNonSplatConstantElements)
       return failure();
     ArrayRef<int64_t> shape = elements.getType().getShape();
     ArrayRef<int64_t> broadcastDims = op.getBroadcastDimensions();
     SmallVector<int64_t> strides = computeStrides(shape);
-    // Attributes are equal when their bits are: -0.0 differs from 0.0.
+    // One attribute per element, whatever the element type (the pair of its
+    // parts for a complex one). Attributes are equal when their bits are: -0.0
+    // differs from 0.0.
     auto values = elements.getValues<Attribute>();
 
     // The elements vary along a dimension if one differs from the previous one
