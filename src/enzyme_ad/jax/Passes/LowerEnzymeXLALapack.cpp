@@ -1334,6 +1334,121 @@ Value anyNonFiniteValue(PatternRewriter &rewriter, Location loc, Type outType,
       stablehlo::NotOp::create(rewriter, loc, allFinite.getResult(0)));
 }
 
+// Computes LAPACK getrf `info` from the factored LU matrix on backends (TPU)
+// whose LU kernel does not return `info`: returns the 1-based index of the
+// first zero entry on the diagonal of U (min(m, n) entries), or 0 if all
+// diagonal entries are nonzero.
+static Value firstZeroDiagonalIndex(PatternRewriter &rewriter, Location loc,
+                                    RankedTensorType infoType, Value lu) {
+  auto luType = cast<RankedTensorType>(lu.getType());
+  auto luShape = luType.getShape();
+  int64_t rank = luType.getRank();
+  int64_t batchRank = rank - 2;
+  int64_t diagLen = std::min(luShape[rank - 2], luShape[rank - 1]);
+
+  if (diagLen == 0 || infoType.getNumElements() == 0) {
+    return stablehlo::ConstantOp::create(
+        rewriter, loc, infoType, cast<ElementsAttr>(makeAttr(infoType, 0)));
+  }
+
+  SmallVector<int64_t> batchDims;
+  SmallVector<int64_t> diagShape;
+  for (int64_t i = 0; i < batchRank; ++i) {
+    batchDims.push_back(i);
+    diagShape.push_back(luShape[i]);
+  }
+  diagShape.push_back(diagLen);
+
+  SmallVector<int64_t> gatherIndicesShape(diagShape);
+  gatherIndicesShape.push_back(2);
+  auto i32Type = rewriter.getI32Type();
+  auto gatherIndices = stablehlo::IotaOp::create(
+      rewriter, loc, RankedTensorType::get(gatherIndicesShape, i32Type),
+      batchRank);
+
+  // Use batching dims rather than offset dims so TPU avoids transposing
+  // batched LU tensors and can offload the gather to SparseCore.
+  auto gatherDims = stablehlo::GatherDimensionNumbersAttr::get(
+      rewriter.getContext(),
+      /*offsetDims=*/{},
+      /*collapsedSliceDims=*/{rank - 2, rank - 1},
+      /*operandBatchingDims=*/batchDims,
+      /*startIndicesBatchingDims=*/batchDims,
+      /*startIndexMap=*/{rank - 2, rank - 1},
+      /*indexVectorDim=*/batchRank + 1);
+  auto sliceSizesAttr =
+      rewriter.getDenseI64ArrayAttr(SmallVector<int64_t>(rank, 1));
+  auto sortedAttr = rewriter.getBoolAttr(batchRank == 0);
+
+  Type scalarElemType = luType.getElementType();
+  if (auto complexType = dyn_cast<ComplexType>(scalarElemType))
+    scalarElemType = complexType.getElementType();
+  auto diagType = RankedTensorType::get(diagShape, scalarElemType);
+  auto zeroDiag = stablehlo::ConstantOp::create(
+      rewriter, loc, diagType, cast<ElementsAttr>(makeAttr(diagType, 0)));
+  auto diagIsZero = [&](Value src) -> Value {
+    Value diag =
+        stablehlo::GatherOp::create(rewriter, loc, diagType, src, gatherIndices,
+                                    gatherDims, sliceSizesAttr, sortedAttr);
+    return stablehlo::CompareOp::create(rewriter, loc, diag, zeroDiag,
+                                        stablehlo::ComparisonDirection::EQ,
+                                        stablehlo::ComparisonType::FLOAT);
+  };
+
+  Value isZero;
+  if (isa<ComplexType>(luType.getElementType())) {
+    // Gather real and imaginary parts separately so EnzymeHLOOpt's
+    // SplitComplexGather does not materialize an [..., M, N, 2] concatenate
+    // buffer before gathering.
+    Value realIsZero = diagIsZero(stablehlo::RealOp::create(rewriter, loc, lu));
+    Value imagIsZero = diagIsZero(stablehlo::ImagOp::create(rewriter, loc, lu));
+    isZero = stablehlo::AndOp::create(rewriter, loc, realIsZero, imagIsZero);
+  } else {
+    isZero = diagIsZero(lu);
+  }
+
+  // Use UINT32_MAX as the "no zero" sentinel so adding 1 wraps UINT32_MAX to 0
+  // while mapping any 0-based index i < min(m, n) <= INT32_MAX to i + 1.
+  auto u32Type = rewriter.getIntegerType(32, /*isSigned=*/false);
+  auto sentinelVal = llvm::APInt::getAllOnes(32);
+  auto diagIdxType = RankedTensorType::get(diagShape, u32Type);
+  auto diagIdx =
+      stablehlo::IotaOp::create(rewriter, loc, diagIdxType, batchRank);
+  auto sentinelDiag = stablehlo::ConstantOp::create(
+      rewriter, loc, diagIdxType,
+      cast<ElementsAttr>(makeAttr(diagIdxType, sentinelVal)));
+  auto candidates =
+      stablehlo::SelectOp::create(rewriter, loc, isZero, diagIdx, sentinelDiag);
+
+  auto initType = RankedTensorType::get({}, u32Type);
+  auto initVal = stablehlo::ConstantOp::create(
+      rewriter, loc, initType,
+      cast<ElementsAttr>(makeAttr(initType, sentinelVal)));
+  auto minIdx = stablehlo::ReduceOp::create(
+      rewriter, loc, ValueRange{candidates}, ValueRange{initVal},
+      rewriter.getDenseI64ArrayAttr({batchRank}));
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    auto &region = minIdx.getBody();
+    auto *block =
+        rewriter.createBlock(&region, {}, {initType, initType}, {loc, loc});
+    rewriter.setInsertionPointToStart(block);
+    auto minOp = stablehlo::MinOp::create(rewriter, loc, block->getArgument(0),
+                                          block->getArgument(1));
+    stablehlo::ReturnOp::create(rewriter, loc, ValueRange{minOp.getResult()});
+  }
+
+  auto infoU32Type = RankedTensorType::get(infoType.getShape(), u32Type);
+  auto oneInfo = stablehlo::ConstantOp::create(
+      rewriter, loc, infoU32Type,
+      cast<ElementsAttr>(makeAttr(infoU32Type, llvm::APInt(32, 1))));
+  Value infoU32 =
+      stablehlo::AddOp::create(rewriter, loc, minIdx.getResult(0), oneInfo);
+  if (infoU32Type == infoType)
+    return infoU32;
+  return stablehlo::ConvertOp::create(rewriter, loc, infoType, infoU32);
+}
+
 // Returns the size of dimension `dim` of `value` as a scalar of type `intType`,
 // which is a constant if the dimension is static.
 static Value getDimensionSize(PatternRewriter &rewriter, Location loc,
@@ -1909,9 +2024,9 @@ private:
     auto pivotTPUType =
         RankedTensorType::get(pivotType.getShape(), rewriter.getI32Type());
 
-    // TPU returns (LU, pivots, permutation). info isn't returned. based on
-    // how JAX operates, I am assuming info != 0 when there is a nan in the
-    // output.
+    // TPU's LuDecomposition returns (LU, pivots, permutation) without `info`
+    // and guards zero pivots against division by zero, so singular matrices
+    // produce a zero on the diagonal of U rather than NaN.
     auto customCall = stablehlo::CustomCallOp::create(
         rewriter, op.getLoc(),
         TypeRange{inputType, pivotTPUType, permutationType}, ValueRange{input},
@@ -1944,13 +2059,14 @@ private:
     auto permutation1Indexed = stablehlo::AddOp::create(
         rewriter, op.getLoc(), permutationOne, permutation);
 
-    auto info = anyNonFiniteValue(rewriter, op.getLoc(), infoType,
-                                  customCall.getResult(0), inputRank);
-
     rewriter.replaceAllUsesWith(op.getResult(0), customCall.getResult(0));
     rewriter.replaceAllUsesWith(op.getResult(1), pivots1Indexed);
     rewriter.replaceAllUsesWith(op.getResult(2), permutation1Indexed);
-    rewriter.replaceAllUsesWith(op.getResult(3), info);
+    if (!op.getResult(3).use_empty()) {
+      auto info = firstZeroDiagonalIndex(rewriter, op.getLoc(), infoType,
+                                         customCall.getResult(0));
+      rewriter.replaceAllUsesWith(op.getResult(3), info);
+    }
     rewriter.eraseOp(op);
 
     return success();
