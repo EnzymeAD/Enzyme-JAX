@@ -310,6 +310,9 @@ static bool checkPairwiseSymmetry(DenseElementsAttr attr, int64_t dimA,
   if (attr.isSplat())
     return true;
 
+  if (type.getNumElements() > kMaxNonSplatConstantElements)
+    return false;
+
   auto values = attr.getValues<Ty>();
   auto it = values.begin();
 
@@ -324,25 +327,22 @@ static bool checkPairwiseSymmetry(DenseElementsAttr attr, int64_t dimA,
   for (int64_t s : shape)
     numElements *= s;
 
+  SmallVector<int64_t> coords(rank, 0);
   for (int64_t i = 0; i < numElements; ++i) {
-    SmallVector<int64_t> coords(rank);
-    int64_t temp = i;
-    for (int64_t d = 0; d < rank; ++d) {
-      coords[d] = temp / strides[d];
-      temp %= strides[d];
+    if (coords[dimA] < coords[dimB]) {
+      int64_t swappedIdx =
+          i + (coords[dimA] - coords[dimB]) * (strides[dimB] - strides[dimA]);
+      auto a = *(it + i);
+      auto b = *(it + swappedIdx);
+      if (checkNotEqual(a, b))
+        return false;
     }
 
-    std::swap(coords[dimA], coords[dimB]);
-
-    int64_t swappedIdx = 0;
-    for (int64_t d = 0; d < rank; ++d) {
-      swappedIdx += coords[d] * strides[d];
+    for (int64_t d = rank - 1; d >= 0; --d) {
+      if (++coords[d] < shape[d])
+        break;
+      coords[d] = 0;
     }
-
-    auto a = *(it + i);
-    auto b = *(it + swappedIdx);
-    if (checkNotEqual(a, b))
-      return false;
   }
   return true;
 }
@@ -352,6 +352,10 @@ PartialSymmetryAnnotation::checkConstant(DenseElementsAttr attr) {
   if (auto type = dyn_cast<RankedTensorType>(attr.getType())) {
     int64_t rank = type.getRank();
     PartialSymmetryAnnotation result = createNotSymmetric(rank);
+
+    if (!attr.isSplat() &&
+        attr.getNumElements() > kMaxNonSplatConstantElements)
+      return result;
 
     for (int64_t i = 0; i < rank; ++i) {
       for (int64_t j = 0; j < i; ++j) {
