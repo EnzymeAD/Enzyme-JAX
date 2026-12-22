@@ -20959,7 +20959,7 @@ struct SelectPadToDUS final
   LogicalResult matchAndRewriteImpl(stablehlo::SelectOp selectOp,
                                     PatternRewriter &rewriter) const {
     auto pad = selectOp.getPred().getDefiningOp<stablehlo::PadOp>();
-    if (!pad)
+    if (!pad || anyPadSizesNegative(pad))
       return failure();
     Value trueTensor = selectOp.getOnTrue();
     Value falseTensor = selectOp.getOnFalse();
