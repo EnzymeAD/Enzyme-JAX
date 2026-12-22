@@ -43273,25 +43273,47 @@ struct AddTermsToReduce final
       return rewriter.notifyMatchFailure(op, "too few terms");
 
     // Group the terms whose top op matches (or that are slices of one
-    // tensor), then keep the largest group.
-    SmallVector<Value> best;
-    SmallVector<bool> used(terms.size(), false);
-    for (size_t i = 0; i < terms.size(); i++) {
-      if (used[i])
+    // tensor), then keep the largest group. Groups are stored in first-seen
+    // term order so tie-breaking is deterministic.
+    SmallVector<SmallVector<Value>> groups;
+    DenseMap<std::pair<Value, Attribute>, size_t> sliceGroups;
+    DenseMap<size_t, SmallVector<size_t, 1>> computedBuckets;
+
+    for (Value term : terms) {
+      if (auto slice = term.getDefiningOp<stablehlo::SliceOp>()) {
+        auto key = std::make_pair(slice.getOperand(),
+                                  Attribute(slice.getStridesAttr()));
+        auto [it, inserted] = sliceGroups.try_emplace(key, groups.size());
+        if (inserted)
+          groups.emplace_back();
+        groups[it->second].push_back(term);
         continue;
-      SmallVector<Value> group = {terms[i]};
-      for (size_t j = i + 1; j < terms.size(); j++) {
-        if (used[j])
-          continue;
-        Value both[2] = {terms[i], terms[j]};
-        if (!areComputedAlike(both) && !areSiblingSlices(both))
-          continue;
-        used[j] = true;
-        group.push_back(terms[j]);
       }
-      if (group.size() > best.size())
-        best = group;
+
+      Operation *def = term.getDefiningOp();
+      if (!def || !computes(def) || !isStackableOp(def) ||
+          !stacksWith(term, def))
+        continue;
+
+      auto &bucket = computedBuckets[hashComputedTerm(def)];
+      bool placed = false;
+      for (size_t gIdx : bucket) {
+        if (stacksWith(term, groups[gIdx][0].getDefiningOp())) {
+          groups[gIdx].push_back(term);
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) {
+        bucket.push_back(groups.size());
+        groups.push_back({term});
+      }
     }
+
+    SmallVector<Value> best;
+    for (SmallVector<Value> &group : groups)
+      if (group.size() > best.size())
+        best = std::move(group);
     if (best.size() < kMinTerms)
       return rewriter.notifyMatchFailure(op, "no family of matching terms");
 
@@ -43376,11 +43398,13 @@ private:
            isa<stablehlo::DotGeneralOp, stablehlo::ReduceOp>(op);
   }
 
-  // Both terms are computed by the same elementwise op or contraction.
-  static bool areComputedAlike(ArrayRef<Value> vals) {
-    Operation *first = vals[0].getDefiningOp();
-    return first && computes(first) && isStackableOp(first) &&
-           stacksWith(vals[0], first) && stacksWith(vals[1], first);
+  static size_t hashComputedTerm(Operation *op) {
+    llvm::hash_code h = llvm::hash_combine(op->getName(), op->getNumOperands());
+    for (Value operand : op->getOperands())
+      h = llvm::hash_combine(h, operand.getType());
+    // Clear the top bit so the key never collides with DenseMap<size_t>
+    // empty/tombstone sentinels (~0 and ~0 - 1).
+    return static_cast<size_t>(h) >> 1;
   }
 
   // The first position where the terms take different slices of one tensor.
@@ -43392,13 +43416,6 @@ private:
           }))
         return &node;
     return nullptr;
-  }
-
-  static bool areSiblingSlices(ArrayRef<Value> vals) {
-    auto a = vals[0].getDefiningOp<stablehlo::SliceOp>();
-    auto b = vals[1].getDefiningOp<stablehlo::SliceOp>();
-    return a && b && a.getOperand() == b.getOperand() &&
-           a.getStrides() == b.getStrides();
   }
 
   static constexpr size_t kMinTerms = 3;
