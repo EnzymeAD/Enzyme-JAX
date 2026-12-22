@@ -5520,6 +5520,8 @@ static bool isSliceAtDUSWindow(stablehlo::DynamicUpdateSliceOp dus,
   return true;
 }
 
+// The value of `v` if it is a splat constant (stablehlo or sdy), null
+// otherwise.
 static SplatElementsAttr getSplatConstant(Value v) {
   if (auto sdyCst = v.getDefiningOp<sdy::ConstantOp>())
     return dyn_cast<SplatElementsAttr>(sdyCst.getValue());
@@ -5528,41 +5530,32 @@ static SplatElementsAttr getSplatConstant(Value v) {
   return splat;
 }
 
-// Matches `iota(dim)` shifted by constant-splat `add` or `subtract` ops
-// (`v[i] = i - offset`), setting `totalOffset` to `offset + lo` modulo the
-// integer element type's bit width.
-static bool matchShiftedIota(Value v, int64_t dim, int64_t lo,
-                             APInt &totalOffset) {
-  auto type = dyn_cast<RankedTensorType>(v.getType());
-  if (!type)
-    return false;
-  auto intType = dyn_cast<IntegerType>(type.getElementType());
+// Matches `v` as an integer iota along `dim` that splat constants are added
+// to or subtracted from, `v[i] = i - offset`, and sets `offset` to that offset
+// plus `lo`. Both wrap around at the bit width of the element type.
+static bool matchShiftedIota(Value v, int64_t dim, int64_t lo, APInt &offset) {
+  auto intType = dyn_cast<IntegerType>(getElementTypeOrSelf(v.getType()));
   if (!intType)
     return false;
-  unsigned width = intType.getWidth();
-  APInt offset(width, 0);
-  Value cur = v;
+  offset = APInt(intType.getWidth(), lo, /*isSigned=*/true,
+                 /*implicitTrunc=*/true);
+  // Bounded so that a long chain that does not end in an iota stays cheap.
   for (int depth = 0; depth < 32; ++depth) {
-    if (auto iota = cur.getDefiningOp<stablehlo::IotaOp>()) {
-      if (static_cast<int64_t>(iota.getIotaDimension()) != dim)
-        return false;
-      totalOffset =
-          offset + APInt(width, static_cast<uint64_t>(lo), /*isSigned=*/true);
-      return true;
-    }
-    if (auto sub = cur.getDefiningOp<stablehlo::SubtractOp>()) {
+    if (auto iota = v.getDefiningOp<stablehlo::IotaOp>())
+      return (int64_t)iota.getIotaDimension() == dim;
+    if (auto sub = v.getDefiningOp<stablehlo::SubtractOp>()) {
       SplatElementsAttr splat = getSplatConstant(sub.getRhs());
       if (!splat)
         return false;
       offset += splat.getSplatValue<APInt>();
-      cur = sub.getLhs();
-    } else if (auto add = cur.getDefiningOp<stablehlo::AddOp>()) {
+      v = sub.getLhs();
+    } else if (auto add = v.getDefiningOp<stablehlo::AddOp>()) {
       if (SplatElementsAttr splat = getSplatConstant(add.getRhs())) {
         offset -= splat.getSplatValue<APInt>();
-        cur = add.getLhs();
+        v = add.getLhs();
       } else if (SplatElementsAttr splat = getSplatConstant(add.getLhs())) {
         offset -= splat.getSplatValue<APInt>();
-        cur = add.getRhs();
+        v = add.getRhs();
       } else {
         return false;
       }
@@ -5921,6 +5914,21 @@ struct DUSSinkSlicesComm
       return res;
     }
 
+    // An iota along `iotaDim`, minus the splat of `offset` unless that is zero.
+    template <typename T>
+    Value shiftedIota(Location loc, RankedTensorType ty, int64_t iotaDim,
+                      const T &offset, Value like) {
+      Value res = stablehlo::IotaOp::create(rewriter, loc, ty, iotaDim);
+      copySharding(like, res);
+      res = finish(res);
+      if (offset == 0)
+        return res;
+      res = stablehlo::SubtractOp::create(rewriter, loc, res,
+                                          splat(loc, ty, offset, like));
+      copySharding(like, res);
+      return finish(res);
+    }
+
     Value widenImpl(Value v, int64_t dim, int64_t lo, int64_t hi) {
       auto ty = dyn_cast<RankedTensorType>(v.getType());
       if (!ty || !ty.hasStaticShape())
@@ -6149,16 +6157,8 @@ struct DUSSinkSlicesComm
         copySharding(v, res);
         res = finish(res);
       } else if (auto iota = dyn_cast<stablehlo::IotaOp>(op)) {
-        res = stablehlo::IotaOp::create(rewriter, loc, newTy,
-                                        iota.getIotaDimension());
-        copySharding(v, res);
-        res = finish(res);
-        if ((int64_t)iota.getIotaDimension() == dim && lo != 0) {
-          res = stablehlo::SubtractOp::create(rewriter, loc, res,
-                                              splat(loc, newTy, lo, v));
-          copySharding(v, res);
-          res = finish(res);
-        }
+        int64_t iotaDim = iota.getIotaDimension();
+        res = shiftedIota(loc, newTy, iotaDim, iotaDim == dim ? lo : 0, v);
       } else if (auto reshape = dyn_cast<stablehlo::ReshapeOp>(op)) {
         // A reshape that only inserts or removes unit dimensions: the
         // widened dimension maps to the operand's dimension of the same
@@ -6284,22 +6284,13 @@ struct DUSSinkSlicesComm
                                                       dus.getUpdate(), starts);
         copySharding(v, res);
         res = finish(res);
+      } else if (APInt offset; matchShiftedIota(v, dim, lo, offset)) {
+        // A constant-shifted iota widens to an iota with a single constant
+        // shift, instead of gaining one more shift each time it is widened.
+        res = shiftedIota(loc, newTy, dim, offset, v);
       } else if (op->getNumResults() == 1 && op->getNumRegions() == 0 &&
                  (op->hasTrait<OpTrait::Elementwise>() ||
                   isa<stablehlo::SelectOp, stablehlo::ClampOp>(op))) {
-        APInt totalOffset;
-        if (matchShiftedIota(v, dim, lo, totalOffset)) {
-          res = stablehlo::IotaOp::create(rewriter, loc, newTy, dim);
-          copySharding(v, res);
-          res = finish(res);
-          if (!totalOffset.isZero()) {
-            res = stablehlo::SubtractOp::create(
-                rewriter, loc, res, splat(loc, newTy, totalOffset, v));
-            copySharding(v, res);
-            res = finish(res);
-          }
-          return res;
-        }
         SmallVector<Value> operands;
         for (Value operand : op->getOperands()) {
           auto oTy = dyn_cast<RankedTensorType>(operand.getType());

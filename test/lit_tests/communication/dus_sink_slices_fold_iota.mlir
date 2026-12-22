@@ -49,3 +49,28 @@ func.func @fold_add_lhs_sdy_constant(
 // CHECK: %[[SL:.+]] = stablehlo.slice %[[SUB]] [1:14]
 // CHECK: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[SL]]
 // CHECK: return %[[D]]
+
+// -----
+
+// The combined offset wraps around at the bit width of the element type: an
+// i8 iota widened by 129 and shifted by -2 is the wide iota minus 127.
+sdy.mesh @mesh = <["x"=2]>
+func.func @fold_narrow_int_wraps(
+    %a: tensor<400xi8> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<400xi8> {
+  %c129 = stablehlo.constant dense<129> : tensor<i32>
+  %c2 = stablehlo.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} dense<2> : tensor<270xi8>
+  %iota = stablehlo.iota dim = 0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<270xi8>
+  %shifted = stablehlo.add %iota, %c2 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<270xi8>
+  %d = stablehlo.dynamic_update_slice %a, %shifted, %c129 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<400xi8>, tensor<270xi8>, tensor<i32>) -> tensor<400xi8>
+  return %d : tensor<400xi8>
+}
+
+// CHECK-LABEL: func.func @fold_narrow_int_wraps
+// CHECK-NOT: stablehlo.add
+// CHECK-DAG: %[[C:.+]] = stablehlo.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} dense<127> : tensor<400xi8>
+// CHECK-DAG: %[[IOTA:.+]] = stablehlo.iota dim = 0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<400xi8>
+// CHECK: %[[SUB:.+]] = stablehlo.subtract %[[IOTA]], %[[C]]
+// CHECK-NOT: stablehlo.subtract
+// CHECK: %[[SL:.+]] = stablehlo.slice %[[SUB]] [129:399]
+// CHECK: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[SL]]
+// CHECK: return %[[D]]
