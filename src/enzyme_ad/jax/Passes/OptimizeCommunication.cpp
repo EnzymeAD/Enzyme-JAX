@@ -71,8 +71,10 @@ int64_t accumulatedManualAxesSize(ArrayRef<AxisRefAttr> dimShardingAxes,
 template <typename T>
 RankedTensorType getLocalType(RankedTensorType globalType,
                               TensorShardingAttr sharding,
-                              const T &manualAxesSet, Operation *op) {
-  SymbolTable symbolTable(op->getParentOfType<ModuleOp>());
+                              const T &manualAxesSet, Operation *op,
+                              SymbolTableCollection &symbolTables) {
+  SymbolTable &symbolTable =
+      symbolTables.getSymbolTable(op->getParentOfType<ModuleOp>());
   SmallVector<int64_t> newDimSizes;
   auto globalRankedType = mlir::cast<RankedTensorType>(globalType);
   for (auto [dimensionSize, dimSharding] : llvm::zip_equal(
@@ -831,9 +833,11 @@ struct PeriodicConcatSimplify
     : public OpRewritePattern<stablehlo::ConcatenateOp> {
 
   int &channel_id;
-  PeriodicConcatSimplify(int &channel_id, MLIRContext *context,
-                         PatternBenefit benefit = 1)
-      : OpRewritePattern(context, benefit), channel_id(channel_id) {}
+  SymbolTableCollection &symbolTables;
+  PeriodicConcatSimplify(int &channel_id, SymbolTableCollection &symbolTables,
+                         MLIRContext *context, PatternBenefit benefit = 1)
+      : OpRewritePattern(context, benefit), channel_id(channel_id),
+        symbolTables(symbolTables) {}
 
   LogicalResult matchAndRewrite(stablehlo::ConcatenateOp concat,
                                 PatternRewriter &rewriter) const override {
@@ -1027,14 +1031,14 @@ struct PeriodicConcatSimplify
 
     mlir::Type in_tys[2]{
         getLocalType(cast<RankedTensorType>(superSliceOp.getType()),
-                     concatSharding, manualAxes, concat),
+                     concatSharding, manualAxes, concat, symbolTables),
         getLocalType(cast<RankedTensorType>(midOp.getType()), concatSharding,
-                     manualAxes, concat)};
+                     manualAxes, concat, symbolTables)};
     mlir::Location in_locs[] = {superSliceOp.getLoc(), midOp.getLoc()};
 
     auto globalResultType = RankedTensorType::get(manualOpRetShape, elemType);
-    auto localResultType =
-        getLocalType(globalResultType, concatSharding, manualAxes, concat);
+    auto localResultType = getLocalType(globalResultType, concatSharding,
+                                        manualAxes, concat, symbolTables);
 
     Value manual_ops[] = {superSliceOp, midOp};
     Type manual_types[] = {globalResultType};
@@ -1124,9 +1128,11 @@ struct PeriodicConcatSimplify
 struct WrapCommOptimize : public OpRewritePattern<enzymexla::WrapOp> {
 
   int &channel_id;
-  WrapCommOptimize(int &channel_id, MLIRContext *context,
-                   PatternBenefit benefit = 1)
-      : OpRewritePattern(context, benefit), channel_id(channel_id) {}
+  SymbolTableCollection &symbolTables;
+  WrapCommOptimize(int &channel_id, SymbolTableCollection &symbolTables,
+                   MLIRContext *context, PatternBenefit benefit = 1)
+      : OpRewritePattern(context, benefit), channel_id(channel_id),
+        symbolTables(symbolTables) {}
 
   LogicalResult matchAndRewrite(enzymexla::WrapOp wrap,
                                 PatternRewriter &rewriter) const override {
@@ -1214,12 +1220,13 @@ struct WrapCommOptimize : public OpRewritePattern<enzymexla::WrapOp> {
     manualOpRetShape[wrapDimension] = paddedResultSize;
 
     mlir::Type inTys[1]{getLocalType(cast<RankedTensorType>(inputArg.getType()),
-                                     wrapSharding, manualAxes, wrap)};
+                                     wrapSharding, manualAxes, wrap,
+                                     symbolTables)};
     mlir::Location inLocs[] = {wrap.getLoc()};
 
     auto globalResultType = RankedTensorType::get(manualOpRetShape, elemType);
-    auto localResultType =
-        getLocalType(globalResultType, wrapSharding, manualAxes, wrap);
+    auto localResultType = getLocalType(globalResultType, wrapSharding,
+                                        manualAxes, wrap, symbolTables);
 
     Value manualOps[] = {inputArg};
     Type manualTypes[] = {globalResultType};
@@ -1523,9 +1530,11 @@ struct WrapToRotateOptimize : public OpRewritePattern<enzymexla::WrapOp> {
 // TODO: check mesh attr and ensure only applied to iota tile
 struct ExtendCommOptimize : public OpRewritePattern<enzymexla::ExtendOp> {
   int &channel_id;
-  ExtendCommOptimize(int &channel_id, MLIRContext *context,
-                     PatternBenefit benefit = 1)
-      : OpRewritePattern(context, benefit), channel_id(channel_id) {}
+  SymbolTableCollection &symbolTables;
+  ExtendCommOptimize(int &channel_id, SymbolTableCollection &symbolTables,
+                     MLIRContext *context, PatternBenefit benefit = 1)
+      : OpRewritePattern(context, benefit), channel_id(channel_id),
+        symbolTables(symbolTables) {}
   LogicalResult matchAndRewrite(enzymexla::ExtendOp extend,
                                 PatternRewriter &rewriter) const override {
     if (extend->getParentOfType<sdy::ManualComputationOp>())
@@ -1613,12 +1622,13 @@ struct ExtendCommOptimize : public OpRewritePattern<enzymexla::ExtendOp> {
     manualOpRetShape[extendDimension] = paddedResultSize;
 
     mlir::Type inTys[1]{getLocalType(cast<RankedTensorType>(inputArg.getType()),
-                                     extendSharding, manualAxes, extend)};
+                                     extendSharding, manualAxes, extend,
+                                     symbolTables)};
     mlir::Location inLocs[] = {extend.getLoc()};
 
     auto globalResultType = RankedTensorType::get(manualOpRetShape, elemType);
-    auto localResultType =
-        getLocalType(globalResultType, extendSharding, manualAxes, extend);
+    auto localResultType = getLocalType(globalResultType, extendSharding,
+                                        manualAxes, extend, symbolTables);
 
     Value manualOps[] = {inputArg};
     Type manualTypes[] = {globalResultType};
@@ -1927,9 +1937,11 @@ struct UpdateWithoutCornersToSelect
 struct RotateCommOptimize : public OpRewritePattern<enzymexla::RotateOp> {
 
   int &channel_id;
-  RotateCommOptimize(int &channel_id, MLIRContext *context,
-                     PatternBenefit benefit = 1)
-      : OpRewritePattern(context, benefit), channel_id(channel_id) {}
+  SymbolTableCollection &symbolTables;
+  RotateCommOptimize(int &channel_id, SymbolTableCollection &symbolTables,
+                     MLIRContext *context, PatternBenefit benefit = 1)
+      : OpRewritePattern(context, benefit), channel_id(channel_id),
+        symbolTables(symbolTables) {}
   LogicalResult matchAndRewrite(enzymexla::RotateOp rotate,
                                 PatternRewriter &rewriter) const override {
     if (rotate->getParentOfType<sdy::ManualComputationOp>())
@@ -2037,7 +2049,7 @@ struct RotateCommOptimize : public OpRewritePattern<enzymexla::RotateOp> {
     SmallVector<int64_t> innerStrides(ndims, 1);
     mlir::Type inTyps[1]{
         getLocalType(cast<RankedTensorType>(inputArg.getType()), rotateSharding,
-                     manualAxes, rotate)};
+                     manualAxes, rotate, symbolTables)};
     mlir::Location inLocs[] = {rotate.getLoc()};
 
     Value manualOps[] = {inputArg};
@@ -2893,7 +2905,10 @@ struct RotateToPadCommOptimize : public OpRewritePattern<enzymexla::RotateOp> {
 
 struct MultiRotateSpmdOptimize
     : public OpRewritePattern<enzymexla::MultiRotateOp> {
-  using OpRewritePattern::OpRewritePattern;
+  SymbolTableCollection &symbolTables;
+  MultiRotateSpmdOptimize(SymbolTableCollection &symbolTables,
+                          MLIRContext *context, PatternBenefit benefit = 1)
+      : OpRewritePattern(context, benefit), symbolTables(symbolTables) {}
 
   LogicalResult matchAndRewrite(enzymexla::MultiRotateOp rotate,
                                 PatternRewriter &rewriter) const override {
@@ -3010,7 +3025,8 @@ struct MultiRotateSpmdOptimize
     // Create Manual Computation
     SmallVector<Value> manualOps = {input};
     auto inputLocalType = getLocalType(cast<RankedTensorType>(input.getType()),
-                                       rotateSharding, manualAxes, rotate);
+                                       rotateSharding, manualAxes, rotate,
+                                       symbolTables);
     SmallVector<Type> manualTypes;
 
     // Result types of ManualComputationOp must be GLOBAL types (padded if we
@@ -3254,9 +3270,13 @@ struct MultiRotateSpmdOptimize
 struct ConcatTwoOperandsCommOptimize
     : public OpRewritePattern<stablehlo::ConcatenateOp> {
   int &channel_id;
-  ConcatTwoOperandsCommOptimize(int &channel_id, MLIRContext *context,
+  SymbolTableCollection &symbolTables;
+  ConcatTwoOperandsCommOptimize(int &channel_id,
+                                SymbolTableCollection &symbolTables,
+                                MLIRContext *context,
                                 PatternBenefit benefit = 1)
-      : OpRewritePattern(context, benefit), channel_id(channel_id) {}
+      : OpRewritePattern(context, benefit), channel_id(channel_id),
+        symbolTables(symbolTables) {}
 
   LogicalResult matchAndRewrite(stablehlo::ConcatenateOp concat,
                                 PatternRewriter &rewriter) const override {
@@ -3362,8 +3382,10 @@ struct ConcatTwoOperandsCommOptimize
         rewriter.getStringAttr(meshAxes[0].getName())};
 
     RankedTensorType paddedLocalArgTypes[2] = {
-        getLocalType(paddedArgTypes[0], concatSharding, axis, concat),
-        getLocalType(paddedArgTypes[1], concatSharding, axis, concat),
+        getLocalType(paddedArgTypes[0], concatSharding, axis, concat,
+                     symbolTables),
+        getLocalType(paddedArgTypes[1], concatSharding, axis, concat,
+                     symbolTables),
     };
 
     SmallVector<int64_t> globalResultShape = llvm::to_vector(concatShape);
@@ -3373,8 +3395,8 @@ struct ConcatTwoOperandsCommOptimize
     RankedTensorType globalResultType =
         RankedTensorType::get(globalResultShape, elemType);
 
-    auto localResultType =
-        getLocalType(globalResultType, concatSharding, axis, concat);
+    auto localResultType = getLocalType(globalResultType, concatSharding, axis,
+                                        concat, symbolTables);
 
     mlir::Type inTys[2]{paddedLocalArgTypes[0], paddedLocalArgTypes[1]};
     mlir::Location inLocs[] = {concat.getLoc(), concat.getLoc()};
@@ -4111,9 +4133,11 @@ void multiDimensionalSelect(Location loc, PatternRewriter &rewriter,
 struct ConcatTwoDUSLike : public OpRewritePattern<stablehlo::ConcatenateOp> {
 
   int &channel_id;
-  ConcatTwoDUSLike(int &channel_id, MLIRContext *context,
-                   PatternBenefit benefit = 1)
-      : OpRewritePattern(context, benefit), channel_id(channel_id) {}
+  SymbolTableCollection &symbolTables;
+  ConcatTwoDUSLike(int &channel_id, SymbolTableCollection &symbolTables,
+                   MLIRContext *context, PatternBenefit benefit = 1)
+      : OpRewritePattern(context, benefit), channel_id(channel_id),
+        symbolTables(symbolTables) {}
 
   LogicalResult matchAndRewrite(stablehlo::ConcatenateOp concat,
                                 PatternRewriter &rewriter) const override {
@@ -4216,8 +4240,8 @@ struct ConcatTwoDUSLike : public OpRewritePattern<stablehlo::ConcatenateOp> {
     RankedTensorType globalUnPaddedUpdateType =
         cast<RankedTensorType>(concat.getOperands()[1].getType());
 
-    auto localResultType =
-        getLocalType(globalResultType, sharding, manualAxes, concat);
+    auto localResultType = getLocalType(globalResultType, sharding, manualAxes,
+                                        concat, symbolTables);
 
     SmallVector<TensorShardingAttr> in_shardings_array = {sharding, sharding};
 
@@ -4268,9 +4292,11 @@ struct ConcatTwoDUSLike : public OpRewritePattern<stablehlo::ConcatenateOp> {
 struct ExtendDUSLike : public OpRewritePattern<enzymexla::ExtendOp> {
 
   int &channel_id;
-  ExtendDUSLike(int &channel_id, MLIRContext *context,
-                PatternBenefit benefit = 1)
-      : OpRewritePattern(context, benefit), channel_id(channel_id) {}
+  SymbolTableCollection &symbolTables;
+  ExtendDUSLike(int &channel_id, SymbolTableCollection &symbolTables,
+                MLIRContext *context, PatternBenefit benefit = 1)
+      : OpRewritePattern(context, benefit), channel_id(channel_id),
+        symbolTables(symbolTables) {}
 
   LogicalResult matchAndRewrite(enzymexla::ExtendOp concat,
                                 PatternRewriter &rewriter) const override {
@@ -4371,8 +4397,8 @@ struct ExtendDUSLike : public OpRewritePattern<enzymexla::ExtendOp> {
     RankedTensorType globalUnPaddedUpdateType =
         cast<RankedTensorType>(concat.getOperand().getType());
 
-    auto localResultType =
-        getLocalType(globalResultType, sharding, manualAxes, concat);
+    auto localResultType = getLocalType(globalResultType, sharding, manualAxes,
+                                        concat, symbolTables);
 
     SmallVector<TensorShardingAttr> in_shardings_array = {sharding, sharding};
 
@@ -4554,9 +4580,11 @@ struct DUSToPadManualCompComm
     : public OpRewritePattern<stablehlo::DynamicUpdateSliceOp> {
 
   int &channel_id;
-  DUSToPadManualCompComm(int &channel_id, MLIRContext *context,
-                         PatternBenefit benefit = 1)
-      : OpRewritePattern(context, benefit), channel_id(channel_id) {}
+  SymbolTableCollection &symbolTables;
+  DUSToPadManualCompComm(int &channel_id, SymbolTableCollection &symbolTables,
+                         MLIRContext *context, PatternBenefit benefit = 1)
+      : OpRewritePattern(context, benefit), channel_id(channel_id),
+        symbolTables(symbolTables) {}
 
   LogicalResult matchAndRewrite(stablehlo::DynamicUpdateSliceOp dus,
                                 PatternRewriter &rewriter) const override {
@@ -4634,7 +4662,8 @@ struct DUSToPadManualCompComm
         return failure();
       SmallVector<StringAttr> axis = {
           rewriter.getStringAttr(meshAxes[0].getName())};
-      auto localType = getLocalType(dus.getType(), sharding, axis, dus);
+      auto localType =
+          getLocalType(dus.getType(), sharding, axis, dus, symbolTables);
 
       auto rightPad = dus.getType().getShape()[i] - v2 - UT.getShape()[i];
 
@@ -4699,8 +4728,8 @@ struct DUSToPadManualCompComm
     RankedTensorType globalResultType =
         cast<RankedTensorType>(globalOperand.getType());
 
-    auto localResultType =
-        getLocalType(globalResultType, sharding, manualAxes, dus);
+    auto localResultType = getLocalType(globalResultType, sharding, manualAxes,
+                                        dus, symbolTables);
 
     if (updatedDims.size() == 0) {
       rewriter.replaceOp(dus, dus.getUpdate());
@@ -4740,8 +4769,8 @@ struct DUSToPadManualCompComm
       globalPaddedUpdateType = RankedTensorType::get(padShape, elementType);
     }
 
-    auto localPaddedUpdateType =
-        getLocalType(globalPaddedUpdateType, sharding, manualAxes, dus);
+    auto localPaddedUpdateType = getLocalType(globalPaddedUpdateType, sharding,
+                                              manualAxes, dus, symbolTables);
 
     SmallVector<TensorShardingAttr> in_shardings_array = {
         mlir::sdy::getSharding(dus.getOperand())};
@@ -6646,6 +6675,7 @@ struct OptimizeCommunicationPass
   void runOnOperation() override {
     auto context = getOperation()->getContext();
     BlockOpOrder blockOrder;
+    SymbolTableCollection symbolTables;
     RewritePatternSet patterns(context);
 
     int channel_id = 1;
@@ -6656,7 +6686,7 @@ struct OptimizeCommunicationPass
     });
 
     if (periodic_concat > 0)
-      patterns.add<PeriodicConcatSimplify>(channel_id, context,
+      patterns.add<PeriodicConcatSimplify>(channel_id, symbolTables, context,
                                            PatternBenefit(periodic_concat));
 
     if (concat_to_pad_comm > 0)
@@ -6677,10 +6707,11 @@ struct OptimizeCommunicationPass
 
     if (concat_two_operands_comm > 0)
       patterns.add<ConcatTwoOperandsCommOptimize>(
-          channel_id, context, PatternBenefit(concat_two_operands_comm));
+          channel_id, symbolTables, context,
+          PatternBenefit(concat_two_operands_comm));
 
     if (rotate_comm > 0)
-      patterns.add<RotateCommOptimize>(channel_id, context,
+      patterns.add<RotateCommOptimize>(channel_id, symbolTables, context,
                                        PatternBenefit(rotate_comm));
 
     if (rotate_spmd > 0)
@@ -6688,7 +6719,7 @@ struct OptimizeCommunicationPass
                                        PatternBenefit(rotate_spmd));
 
     if (multirotate_spmd > 0)
-      patterns.add<MultiRotateSpmdOptimize>(context,
+      patterns.add<MultiRotateSpmdOptimize>(symbolTables, context,
                                             PatternBenefit(multirotate_spmd));
 
     if (multirotate_custom_call > 0)
@@ -6713,7 +6744,7 @@ struct OptimizeCommunicationPass
                                            PatternBenefit(wrap_custom_call));
 
     if (wrap_comm > 0)
-      patterns.add<WrapCommOptimize>(channel_id, context,
+      patterns.add<WrapCommOptimize>(channel_id, symbolTables, context,
                                      PatternBenefit(wrap_comm));
 
     if (wrap_to_pad_comm > 0)
@@ -6725,7 +6756,7 @@ struct OptimizeCommunicationPass
                                          PatternBenefit(wrap_to_rotate));
 
     if (extend_comm > 0)
-      patterns.add<ExtendCommOptimize>(channel_id, context,
+      patterns.add<ExtendCommOptimize>(channel_id, symbolTables, context,
                                        PatternBenefit(extend_comm));
 
     if (extend_to_pad_comm > 0)
@@ -6746,14 +6777,15 @@ struct OptimizeCommunicationPass
 
     if (dus_to_pad_manual_comp_comm > 0)
       patterns.add<DUSToPadManualCompComm>(
-          channel_id, context, PatternBenefit(dus_to_pad_manual_comp_comm));
+          channel_id, symbolTables, context,
+          PatternBenefit(dus_to_pad_manual_comp_comm));
 
     if (concat_two_dus_like > 0)
-      patterns.add<ConcatTwoDUSLike>(channel_id, context,
+      patterns.add<ConcatTwoDUSLike>(channel_id, symbolTables, context,
                                      PatternBenefit(concat_two_dus_like));
 
     if (extend_dus_like > 0)
-      patterns.add<ExtendDUSLike>(channel_id, context,
+      patterns.add<ExtendDUSLike>(channel_id, symbolTables, context,
                                   PatternBenefit(extend_dus_like));
 
     if (dus_to_pad_comm > 0)
