@@ -80,6 +80,27 @@ struct JLHloCostAnalysisProperties {
   float reserved0;
 };
 
+// Value discriminator for JLDeviceAttribute::kind.
+enum JLDeviceAttributeKind : int32_t {
+  kJLDeviceAttributeString = 0,
+  kJLDeviceAttributeBool = 1,
+  kJLDeviceAttributeInt64 = 2,
+  kJLDeviceAttributeInt64List = 3,
+  kJLDeviceAttributeFloat = 4,
+};
+
+// Device attribute snapshot entry returned by pjrt_device_get_attributes and
+// ifrt_DeviceGetAttributes and freed by reactant_free_device_attributes.
+struct JLDeviceAttribute {
+  const char *name;
+  const char *string_value;
+  const int64_t *int64_list_value;
+  int64_t int64_value;
+  int64_t size;
+  float float_value;
+  int32_t kind;
+};
+
 // Device memory allocator statistics populated by PjRtDeviceGetAllocatorStats.
 struct JLAllocatorStats {
   int64_t num_allocs;
@@ -310,6 +331,10 @@ void ClientGetDevices(void *client, void **out_devices);
 void ClientGetAddressableDevices(void *client, void **out_devices);
 void *DeviceToClient(void *device);
 bool pjrt_device_is_addressable(void *device);
+int pjrt_device_process_index(void *device);
+JLDeviceAttribute *pjrt_device_get_attributes(void *device, int64_t *out_count);
+void reactant_free_device_attributes(JLDeviceAttribute *attributes,
+                                     int64_t count);
 int64_t PjRtDeviceGetLocalDeviceId(void *device);
 int64_t PjRtDeviceGetGlobalDeviceId(void *device);
 int64_t PjRtDeviceGetLocalHardwareId(void *device);
@@ -378,6 +403,10 @@ void XLAExecute(void *executable, int num_arguments, void **arguments,
                 uint8_t *futures, void **future_results);
 
 // IFRT client, device, memory, array, and execution C ABI (API.cpp).
+void *ifrt_pjrt_make_client_with_default_kv_store(
+    void *pjrt_client, int node_id, int num_nodes,
+    void *distributed_runtime_client, const char **error,
+    const char *key_prefix);
 void *ifrt_make_pjrt_cpu_client(uint8_t asynchronous, int node_id,
                                 int num_nodes, void *distributed_runtime_client,
                                 const char **error);
@@ -398,6 +427,8 @@ int64_t ifrt_DeviceGetGlobalDeviceId(void *device);
 const char *ifrt_DeviceGetKind(void *device);
 void *ifrt_DeviceToClient(void *device);
 bool ifrt_DeviceIsAddressable(void *device);
+int ifrt_DeviceGetProcessIndex(void *device);
+JLDeviceAttribute *ifrt_DeviceGetAttributes(void *device, int64_t *out_count);
 int64_t ifrt_DeviceGetLocalHardwareId(void *device);
 void *ifrt_DeviceGetDefaultMemory(void *device);
 void **ifrt_DeviceGetMemories(void *device, int32_t *num_memories);

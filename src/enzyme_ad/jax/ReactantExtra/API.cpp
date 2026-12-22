@@ -1,12 +1,16 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 // AddressReservation.cpp; reserves inaccessible address ranges used as opaque
@@ -910,6 +914,114 @@ REACTANT_ABI void ClientGetAddressableDevices(PjRtClient *client,
   for (int i = 0; i < span.size(); i++) {
     out_devices[i] = span[i];
   }
+}
+
+// Value discriminator for JLDeviceAttribute::kind.
+enum JLDeviceAttributeKind : int32_t {
+  kJLDeviceAttributeString = 0,
+  kJLDeviceAttributeBool = 1,
+  kJLDeviceAttributeInt64 = 2,
+  kJLDeviceAttributeInt64List = 3,
+  kJLDeviceAttributeFloat = 4,
+};
+
+// Snapshot entry returned by pjrt_device_get_attributes and
+// ifrt_DeviceGetAttributes. `kind` is a JLDeviceAttributeKind selecting the
+// active value field (`bool` is stored as 0/1 in `int64_value`), and `size`
+// holds the byte or element length for string and int64-list values. Owned
+// buffers are released via reactant_free_device_attributes.
+struct JLDeviceAttribute {
+  const char *name;
+  const char *string_value;
+  const int64_t *int64_list_value;
+  int64_t int64_value;
+  int64_t size;
+  float float_value;
+  int32_t kind;
+};
+static_assert(sizeof(JLDeviceAttribute) == 48,
+              "Unexpected JLDeviceAttribute layout");
+
+template <typename T>
+static void fillDeviceAttributeValue(JLDeviceAttribute &out, const T &value) {
+  if constexpr (std::is_same_v<T, std::string>) {
+    out.kind = kJLDeviceAttributeString;
+    out.string_value = cstr_from_string(value);
+    out.size = static_cast<int64_t>(value.size());
+  } else if constexpr (std::is_same_v<T, bool>) {
+    out.kind = kJLDeviceAttributeBool;
+    out.int64_value = value ? 1 : 0;
+  } else if constexpr (std::is_same_v<T, int64_t>) {
+    out.kind = kJLDeviceAttributeInt64;
+    out.int64_value = value;
+  } else if constexpr (std::is_same_v<T, std::vector<int64_t>>) {
+    out.kind = kJLDeviceAttributeInt64List;
+    out.size = static_cast<int64_t>(value.size());
+    if (!value.empty()) {
+      int64_t *buffer =
+          static_cast<int64_t *>(std::malloc(value.size() * sizeof(int64_t)));
+      std::memcpy(buffer, value.data(), value.size() * sizeof(int64_t));
+      out.int64_list_value = buffer;
+    }
+  } else if constexpr (std::is_same_v<T, float>) {
+    out.kind = kJLDeviceAttributeFloat;
+    out.float_value = value;
+  } else {
+    static_assert(sizeof(T) == 0, "Unsupported device attribute type");
+  }
+}
+
+template <typename ForEachFn>
+static JLDeviceAttribute *allocateDeviceAttributes(size_t count,
+                                                   ForEachFn &&for_each,
+                                                   int64_t *out_count) {
+  assert(out_count != nullptr && "out_count must not be null");
+  if (count == 0) {
+    *out_count = 0;
+    return nullptr;
+  }
+  auto *attributes = static_cast<JLDeviceAttribute *>(
+      std::calloc(count, sizeof(JLDeviceAttribute)));
+  size_t index = 0;
+  for_each([&](const std::string &key, const auto &value) {
+    assert(index < count && "attribute count changed during iteration");
+    attributes[index].name = cstr_from_string(key);
+    fillDeviceAttributeValue(attributes[index], value);
+    ++index;
+  });
+  *out_count = static_cast<int64_t>(index);
+  return attributes;
+}
+
+REACTANT_ABI void reactant_free_device_attributes(JLDeviceAttribute *attributes,
+                                                  int64_t count) {
+  if (attributes == nullptr) {
+    return;
+  }
+  for (int64_t i = 0; i < count; ++i) {
+    std::free(const_cast<char *>(attributes[i].name));
+    std::free(const_cast<char *>(attributes[i].string_value));
+    std::free(const_cast<int64_t *>(attributes[i].int64_list_value));
+  }
+  std::free(attributes);
+}
+
+REACTANT_ABI int pjrt_device_process_index(PjRtDevice *device) {
+  return device->process_index();
+}
+
+REACTANT_ABI JLDeviceAttribute *
+pjrt_device_get_attributes(PjRtDevice *device, int64_t *out_count) {
+  const auto &attribute_map = device->Attributes();
+  return allocateDeviceAttributes(
+      attribute_map.size(),
+      [&](auto &&emit) {
+        for (const auto &[key, value] : attribute_map) {
+          std::visit([&](const auto &alternative) { emit(key, alternative); },
+                     value);
+        }
+      },
+      out_count);
 }
 
 struct JLAllocatorStats {
@@ -2862,6 +2974,26 @@ REACTANT_ABI ifrt::Client *ifrt_DeviceToClient(ifrt::Device *device) {
 
 REACTANT_ABI bool ifrt_DeviceIsAddressable(ifrt::Device *device) {
   return device->IsAddressable();
+}
+
+REACTANT_ABI int ifrt_DeviceGetProcessIndex(ifrt::Device *device) {
+  return device->ProcessIndex();
+}
+
+REACTANT_ABI JLDeviceAttribute *
+ifrt_DeviceGetAttributes(ifrt::Device *device, int64_t *out_count) {
+  const ifrt::AttributeMap attribute_map = device->Attributes();
+  return allocateDeviceAttributes(
+      attribute_map.size(),
+      [&](auto &&emit) {
+        attribute_map.ForEach(
+            [&](const std::string &key, const ifrt::AttributeMap::Value &value) {
+              std::visit(
+                  [&](const auto &alternative) { emit(key, alternative.value); },
+                  value);
+            });
+      },
+      out_count);
 }
 
 REACTANT_ABI int64_t ifrt_DeviceGetLocalHardwareId(ifrt::Device *device) {

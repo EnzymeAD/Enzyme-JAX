@@ -57,7 +57,10 @@ cc_test(
     data = ["//src/enzyme_ad/jax/ReactantExtra:libReactantExtra.so"],
     env = {"LD_LIBRARY_PATH": LIBREACTANTEXTRA_DIRS},
     linkstatic = True,
-    deps = ["@com_google_googletest//:gtest_main"],
+    deps = [
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla/pjrt/c:pjrt_c_api_hdrs",
+    ],
 )
 
 cc_test(
