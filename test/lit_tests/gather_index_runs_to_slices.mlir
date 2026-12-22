@@ -1,9 +1,13 @@
 // RUN: enzymexlamlir-opt %s --enzyme-hlo-generate-td="patterns=gather_index_runs_to_slices" --transform-interpreter --enzyme-hlo-remove-transform | FileCheck %s
+// RUN: enzymexlamlir-opt %s --enzyme-hlo-generate-td="patterns=gather_of_scatter_simplify;gather_index_runs_to_slices" --transform-interpreter --enzyme-hlo-remove-transform | FileCheck %s --check-prefix=ORDER
 // RUN: enzymexlamlir-opt %s --enzyme-hlo-generate-td="patterns=gather_index_runs_to_slices" --transform-interpreter --enzyme-hlo-remove-transform | stablehlo-translate - --interpret --allow-unregistered-dialect
 // RUN: stablehlo-translate --interpret --allow-unregistered-dialect %s
 
 // Gathers whose constant start indices read the operand in a few runs, each a
-// box, become slices of the runs, reversed where read backwards, concatenated.
+// box, become the boxes concatenated. Each box is rewritten as gather_op_canon
+// rewrites the gather of a box: into a slice, reversed where it is read
+// backwards, that a reshape and a broadcast_in_dim lay out as the gather's
+// result.
 
 // A fold: level 1 + k and row 4 of %x, at column 18 - n wrapped into the
 // interior [1, 18], with n = a + 4 * b over the result's dimensions (k, a, b).
@@ -20,14 +24,16 @@ func.func @fold_wrap(%x: tensor<4x6x20xf32>) -> tensor<2x4x5xf32> {
 }
 // CHECK-LABEL: func.func @fold_wrap(
 // CHECK-SAME: %[[X:.+]]: tensor<4x6x20xf32>)
-// CHECK-NEXT: %[[S0:.+]] = stablehlo.slice %[[X]] [1:3, 4:5, 1:19] : (tensor<4x6x20xf32>) -> tensor<2x1x18xf32>
-// CHECK-NEXT: %[[R0:.+]] = stablehlo.reverse %[[S0]], dims = [2] : tensor<2x1x18xf32>
-// CHECK-NEXT: %[[S1:.+]] = stablehlo.slice %[[X]] [1:3, 4:5, 17:19] : (tensor<4x6x20xf32>) -> tensor<2x1x2xf32>
-// CHECK-NEXT: %[[R1:.+]] = stablehlo.reverse %[[S1]], dims = [2] : tensor<2x1x2xf32>
-// CHECK-NEXT: %[[CAT:.+]] = stablehlo.concatenate %[[R0]], %[[R1]], dim = 2 : (tensor<2x1x18xf32>, tensor<2x1x2xf32>) -> tensor<2x1x20xf32>
-// CHECK-NEXT: %[[BA:.+]] = stablehlo.reshape %[[CAT]] : (tensor<2x1x20xf32>) -> tensor<2x5x4xf32>
-// CHECK-NEXT: %[[AB:.+]] = stablehlo.transpose %[[BA]], dims = [0, 2, 1] : (tensor<2x5x4xf32>) -> tensor<2x4x5xf32>
-// CHECK-NEXT: return %[[AB]]
+// CHECK-NEXT: %[[V0:.+]] = stablehlo.slice %[[X]] [1:3, 4:5, 1:19] : (tensor<4x6x20xf32>) -> tensor<2x1x18xf32>
+// CHECK-NEXT: %[[V1:.+]] = stablehlo.reverse %[[V0]], dims = [2] : tensor<2x1x18xf32>
+// CHECK-NEXT: %[[V2:.+]] = stablehlo.reshape %[[V1]] : (tensor<2x1x18xf32>) -> tensor<2x18xf32>
+// CHECK-NEXT: %[[V3:.+]] = stablehlo.slice %[[X]] [1:3, 4:5, 17:19] : (tensor<4x6x20xf32>) -> tensor<2x1x2xf32>
+// CHECK-NEXT: %[[V4:.+]] = stablehlo.reverse %[[V3]], dims = [2] : tensor<2x1x2xf32>
+// CHECK-NEXT: %[[V5:.+]] = stablehlo.reshape %[[V4]] : (tensor<2x1x2xf32>) -> tensor<2x2xf32>
+// CHECK-NEXT: %[[V6:.+]] = stablehlo.concatenate %[[V2]], %[[V5]], dim = 1 : (tensor<2x18xf32>, tensor<2x2xf32>) -> tensor<2x20xf32>
+// CHECK-NEXT: %[[V7:.+]] = stablehlo.reshape %[[V6]] : (tensor<2x20xf32>) -> tensor<2x5x4xf32>
+// CHECK-NEXT: %[[V8:.+]] = stablehlo.transpose %[[V7]], dims = [0, 2, 1] : (tensor<2x5x4xf32>) -> tensor<2x4x5xf32>
+// CHECK-NEXT: return %[[V8]]
 
 // Column 2 reads its periodic image, column 7. The indices are computed.
 func.func @halo_column(%x: tensor<1x6x9xf32>) -> tensor<1x4x8xf32> {
@@ -46,11 +52,17 @@ func.func @halo_column(%x: tensor<1x6x9xf32>) -> tensor<1x4x8xf32> {
 }
 // CHECK-LABEL: func.func @halo_column(
 // CHECK-SAME: %[[X:.+]]: tensor<1x6x9xf32>)
-// CHECK-NEXT: %[[P0:.+]] = stablehlo.slice %[[X]] [0:1, 1:5, 0:2] : (tensor<1x6x9xf32>) -> tensor<1x4x2xf32>
-// CHECK-NEXT: %[[P1:.+]] = stablehlo.slice %[[X]] [0:1, 1:5, 7:8] : (tensor<1x6x9xf32>) -> tensor<1x4x1xf32>
-// CHECK-NEXT: %[[P2:.+]] = stablehlo.slice %[[X]] [0:1, 1:5, 3:8] : (tensor<1x6x9xf32>) -> tensor<1x4x5xf32>
-// CHECK-NEXT: %[[CAT:.+]] = stablehlo.concatenate %[[P0]], %[[P1]], %[[P2]], dim = 2 : (tensor<1x4x2xf32>, tensor<1x4x1xf32>, tensor<1x4x5xf32>) -> tensor<1x4x8xf32>
-// CHECK-NEXT: return %[[CAT]]
+// CHECK-NEXT: %[[V0:.+]] = stablehlo.slice %[[X]] [0:1, 1:5, 0:2] : (tensor<1x6x9xf32>) -> tensor<1x4x2xf32>
+// CHECK-NEXT: %[[V1:.+]] = stablehlo.reshape %[[V0]] : (tensor<1x4x2xf32>) -> tensor<4x2xf32>
+// CHECK-NEXT: %[[V2:.+]] = stablehlo.broadcast_in_dim %[[V1]], dims = [1, 2] : (tensor<4x2xf32>) -> tensor<1x4x2xf32>
+// CHECK-NEXT: %[[V3:.+]] = stablehlo.slice %[[X]] [0:1, 1:5, 7:8] : (tensor<1x6x9xf32>) -> tensor<1x4x1xf32>
+// CHECK-NEXT: %[[V4:.+]] = stablehlo.reshape %[[V3]] : (tensor<1x4x1xf32>) -> tensor<4xf32>
+// CHECK-NEXT: %[[V5:.+]] = stablehlo.broadcast_in_dim %[[V4]], dims = [1] : (tensor<4xf32>) -> tensor<1x4x1xf32>
+// CHECK-NEXT: %[[V6:.+]] = stablehlo.slice %[[X]] [0:1, 1:5, 3:8] : (tensor<1x6x9xf32>) -> tensor<1x4x5xf32>
+// CHECK-NEXT: %[[V7:.+]] = stablehlo.reshape %[[V6]] : (tensor<1x4x5xf32>) -> tensor<4x5xf32>
+// CHECK-NEXT: %[[V8:.+]] = stablehlo.broadcast_in_dim %[[V7]], dims = [1, 2] : (tensor<4x5xf32>) -> tensor<1x4x5xf32>
+// CHECK-NEXT: %[[V9:.+]] = stablehlo.concatenate %[[V2]], %[[V5]], %[[V8]], dim = 2 : (tensor<1x4x2xf32>, tensor<1x4x1xf32>, tensor<1x4x5xf32>) -> tensor<1x4x8xf32>
+// CHECK-NEXT: return %[[V9]]
 
 // Four runs along the columns, the last one a row further down than the rest.
 func.func @row_shift_in_last_column(%x: tensor<6x9xf32>) -> tensor<3x8xf32> {
@@ -62,12 +74,35 @@ func.func @row_shift_in_last_column(%x: tensor<6x9xf32>) -> tensor<3x8xf32> {
 }
 // CHECK-LABEL: func.func @row_shift_in_last_column(
 // CHECK-SAME: %[[X:.+]]: tensor<6x9xf32>)
-// CHECK-NEXT: %[[P0:.+]] = stablehlo.slice %[[X]] [1:4, 2:5] : (tensor<6x9xf32>) -> tensor<3x3xf32>
-// CHECK-NEXT: %[[P1:.+]] = stablehlo.slice %[[X]] [1:4, 1:2] : (tensor<6x9xf32>) -> tensor<3x1xf32>
-// CHECK-NEXT: %[[P2:.+]] = stablehlo.slice %[[X]] [1:4, 6:9] : (tensor<6x9xf32>) -> tensor<3x3xf32>
-// CHECK-NEXT: %[[P3:.+]] = stablehlo.slice %[[X]] [2:5, 0:1] : (tensor<6x9xf32>) -> tensor<3x1xf32>
-// CHECK-NEXT: %[[CAT:.+]] = stablehlo.concatenate %[[P0]], %[[P1]], %[[P2]], %[[P3]], dim = 1 : (tensor<3x3xf32>, tensor<3x1xf32>, tensor<3x3xf32>, tensor<3x1xf32>) -> tensor<3x8xf32>
-// CHECK-NEXT: return %[[CAT]]
+// CHECK-NEXT: %[[V0:.+]] = stablehlo.slice %[[X]] [1:4, 2:5] : (tensor<6x9xf32>) -> tensor<3x3xf32>
+// CHECK-NEXT: %[[V1:.+]] = stablehlo.slice %[[X]] [1:4, 1:2] : (tensor<6x9xf32>) -> tensor<3x1xf32>
+// CHECK-NEXT: %[[V2:.+]] = stablehlo.reshape %[[V1]] : (tensor<3x1xf32>) -> tensor<3xf32>
+// CHECK-NEXT: %[[V3:.+]] = stablehlo.broadcast_in_dim %[[V2]], dims = [0] : (tensor<3xf32>) -> tensor<3x1xf32>
+// CHECK-NEXT: %[[V4:.+]] = stablehlo.slice %[[X]] [1:4, 6:9] : (tensor<6x9xf32>) -> tensor<3x3xf32>
+// CHECK-NEXT: %[[V5:.+]] = stablehlo.slice %[[X]] [2:5, 0:1] : (tensor<6x9xf32>) -> tensor<3x1xf32>
+// CHECK-NEXT: %[[V6:.+]] = stablehlo.reshape %[[V5]] : (tensor<3x1xf32>) -> tensor<3xf32>
+// CHECK-NEXT: %[[V7:.+]] = stablehlo.broadcast_in_dim %[[V6]], dims = [0] : (tensor<3xf32>) -> tensor<3x1xf32>
+// CHECK-NEXT: %[[V8:.+]] = stablehlo.concatenate %[[V0]], %[[V3]], %[[V4]], %[[V7]], dim = 1 : (tensor<3x3xf32>, tensor<3x1xf32>, tensor<3x3xf32>, tensor<3x1xf32>) -> tensor<3x8xf32>
+// CHECK-NEXT: return %[[V8]]
+
+// The first two positions read column 3 a row apart, and the row is not the
+// same along the result's first dimension: a run moves a component that is,
+// so the cut falls between the two.
+func.func @row_step_before_run(%x: tensor<6x8xf32>) -> tensor<3x5xf32> {
+  %idx = stablehlo.constant dense<[[[1, 3], [2, 3], [2, 4], [2, 5], [2, 6]],
+                                   [[2, 3], [3, 3], [3, 4], [3, 5], [3, 6]],
+                                   [[3, 3], [4, 3], [4, 4], [4, 5], [4, 6]]]> : tensor<3x5x2xi64>
+  %g = "stablehlo.gather"(%x, %idx) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0, 1], start_index_map = [0, 1], index_vector_dim = 2>, slice_sizes = array<i64: 1, 1>}> : (tensor<6x8xf32>, tensor<3x5x2xi64>) -> tensor<3x5xf32>
+  return %g : tensor<3x5xf32>
+}
+// CHECK-LABEL: func.func @row_step_before_run(
+// CHECK-SAME: %[[X:.+]]: tensor<6x8xf32>)
+// CHECK-NEXT: %[[V0:.+]] = stablehlo.slice %[[X]] [1:4, 3:4] : (tensor<6x8xf32>) -> tensor<3x1xf32>
+// CHECK-NEXT: %[[V1:.+]] = stablehlo.reshape %[[V0]] : (tensor<3x1xf32>) -> tensor<3xf32>
+// CHECK-NEXT: %[[V2:.+]] = stablehlo.broadcast_in_dim %[[V1]], dims = [0] : (tensor<3xf32>) -> tensor<3x1xf32>
+// CHECK-NEXT: %[[V3:.+]] = stablehlo.slice %[[X]] [2:5, 3:7] : (tensor<6x8xf32>) -> tensor<3x4xf32>
+// CHECK-NEXT: %[[V4:.+]] = stablehlo.concatenate %[[V2]], %[[V3]], dim = 1 : (tensor<3x1xf32>, tensor<3x4xf32>) -> tensor<3x5xf32>
+// CHECK-NEXT: return %[[V4]]
 
 // Row r + n / 8 and column n mod 8, with n = t + 4 * b over the result's
 // dimensions (r, b, t): a row of %x after another. The rows are cut where b and
@@ -82,11 +117,11 @@ func.func @row_of_two_blocks(%x: tensor<4x8xf32>) -> tensor<3x4x4xf32> {
 }
 // CHECK-LABEL: func.func @row_of_two_blocks(
 // CHECK-SAME: %[[X:.+]]: tensor<4x8xf32>)
-// CHECK-NEXT: %[[P0:.+]] = stablehlo.slice %[[X]] [0:3, 0:8] : (tensor<4x8xf32>) -> tensor<3x8xf32>
-// CHECK-NEXT: %[[P1:.+]] = stablehlo.slice %[[X]] [1:4, 0:8] : (tensor<4x8xf32>) -> tensor<3x8xf32>
-// CHECK-NEXT: %[[CAT:.+]] = stablehlo.concatenate %[[P0]], %[[P1]], dim = 1 : (tensor<3x8xf32>, tensor<3x8xf32>) -> tensor<3x16xf32>
-// CHECK-NEXT: %[[R:.+]] = stablehlo.reshape %[[CAT]] : (tensor<3x16xf32>) -> tensor<3x4x4xf32>
-// CHECK-NEXT: return %[[R]]
+// CHECK-NEXT: %[[V0:.+]] = stablehlo.slice %[[X]] [0:3, 0:8] : (tensor<4x8xf32>) -> tensor<3x8xf32>
+// CHECK-NEXT: %[[V1:.+]] = stablehlo.slice %[[X]] [1:4, 0:8] : (tensor<4x8xf32>) -> tensor<3x8xf32>
+// CHECK-NEXT: %[[V2:.+]] = stablehlo.concatenate %[[V0]], %[[V1]], dim = 1 : (tensor<3x8xf32>, tensor<3x8xf32>) -> tensor<3x16xf32>
+// CHECK-NEXT: %[[V3:.+]] = stablehlo.reshape %[[V2]] : (tensor<3x16xf32>) -> tensor<3x4x4xf32>
+// CHECK-NEXT: return %[[V3]]
 
 // Whole rows through an offset dimension; row 4 is read twice.
 func.func @rows_with_offset_dim(%x: tensor<6x3xf32>) -> tensor<6x3xf32> {
@@ -96,15 +131,17 @@ func.func @rows_with_offset_dim(%x: tensor<6x3xf32>) -> tensor<6x3xf32> {
 }
 // CHECK-LABEL: func.func @rows_with_offset_dim(
 // CHECK-SAME: %[[X:.+]]: tensor<6x3xf32>)
-// CHECK-NEXT: %[[P0:.+]] = stablehlo.slice %[[X]] [0:3, 0:3] : (tensor<6x3xf32>) -> tensor<3x3xf32>
-// CHECK-NEXT: %[[P1:.+]] = stablehlo.slice %[[X]] [4:5, 0:3] : (tensor<6x3xf32>) -> tensor<1x3xf32>
-// CHECK-NEXT: %[[P2:.+]] = stablehlo.slice %[[X]] [4:6, 0:3] : (tensor<6x3xf32>) -> tensor<2x3xf32>
-// CHECK-NEXT: %[[CAT:.+]] = stablehlo.concatenate %[[P0]], %[[P1]], %[[P2]], dim = 0 : (tensor<3x3xf32>, tensor<1x3xf32>, tensor<2x3xf32>) -> tensor<6x3xf32>
-// CHECK-NEXT: return %[[CAT]]
+// CHECK-NEXT: %[[V0:.+]] = stablehlo.slice %[[X]] [0:3, 0:3] : (tensor<6x3xf32>) -> tensor<3x3xf32>
+// CHECK-NEXT: %[[V1:.+]] = stablehlo.slice %[[X]] [4:5, 0:3] : (tensor<6x3xf32>) -> tensor<1x3xf32>
+// CHECK-NEXT: %[[V2:.+]] = stablehlo.reshape %[[V1]] : (tensor<1x3xf32>) -> tensor<3xf32>
+// CHECK-NEXT: %[[V3:.+]] = stablehlo.broadcast_in_dim %[[V2]], dims = [1] : (tensor<3xf32>) -> tensor<1x3xf32>
+// CHECK-NEXT: %[[V4:.+]] = stablehlo.slice %[[X]] [4:6, 0:3] : (tensor<6x3xf32>) -> tensor<2x3xf32>
+// CHECK-NEXT: %[[V5:.+]] = stablehlo.concatenate %[[V0]], %[[V3]], %[[V4]], dim = 0 : (tensor<3x3xf32>, tensor<1x3xf32>, tensor<2x3xf32>) -> tensor<6x3xf32>
+// CHECK-NEXT: return %[[V5]]
 
-// (a + 4 * b + 10) mod 12 over the result's dimensions (a, b): both lines
-// through the origin cross the wrap, and b is the outer dimension of the runs.
-// The index vector dimension comes first.
+// (a + 4 * b + 10) mod 12 over the result's dimensions (a, b): the wrap falls
+// inside the first row of b, and b is the outer dimension of the runs. The
+// index vector dimension comes first.
 func.func @wrap_in_first_row(%x: tensor<12xf32>) -> tensor<4x3xf32> {
   %idx = stablehlo.constant dense<[[[10, 2, 6], [11, 3, 7], [0, 4, 8], [1, 5, 9]]]> : tensor<1x4x3xi64>
   %g = "stablehlo.gather"(%x, %idx) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 0>, slice_sizes = array<i64: 1>}> : (tensor<12xf32>, tensor<1x4x3xi64>) -> tensor<4x3xf32>
@@ -112,12 +149,12 @@ func.func @wrap_in_first_row(%x: tensor<12xf32>) -> tensor<4x3xf32> {
 }
 // CHECK-LABEL: func.func @wrap_in_first_row(
 // CHECK-SAME: %[[X:.+]]: tensor<12xf32>)
-// CHECK-NEXT: %[[P0:.+]] = stablehlo.slice %[[X]] [10:12] : (tensor<12xf32>) -> tensor<2xf32>
-// CHECK-NEXT: %[[P1:.+]] = stablehlo.slice %[[X]] [0:10] : (tensor<12xf32>) -> tensor<10xf32>
-// CHECK-NEXT: %[[CAT:.+]] = stablehlo.concatenate %[[P0]], %[[P1]], dim = 0 : (tensor<2xf32>, tensor<10xf32>) -> tensor<12xf32>
-// CHECK-NEXT: %[[BA:.+]] = stablehlo.reshape %[[CAT]] : (tensor<12xf32>) -> tensor<3x4xf32>
-// CHECK-NEXT: %[[AB:.+]] = stablehlo.transpose %[[BA]], dims = [1, 0] : (tensor<3x4xf32>) -> tensor<4x3xf32>
-// CHECK-NEXT: return %[[AB]]
+// CHECK-NEXT: %[[V0:.+]] = stablehlo.slice %[[X]] [10:12] : (tensor<12xf32>) -> tensor<2xf32>
+// CHECK-NEXT: %[[V1:.+]] = stablehlo.slice %[[X]] [0:10] : (tensor<12xf32>) -> tensor<10xf32>
+// CHECK-NEXT: %[[V2:.+]] = stablehlo.concatenate %[[V0]], %[[V1]], dim = 0 : (tensor<2xf32>, tensor<10xf32>) -> tensor<12xf32>
+// CHECK-NEXT: %[[V3:.+]] = stablehlo.reshape %[[V2]] : (tensor<12xf32>) -> tensor<3x4xf32>
+// CHECK-NEXT: %[[V4:.+]] = stablehlo.transpose %[[V3]], dims = [1, 0] : (tensor<3x4xf32>) -> tensor<4x3xf32>
+// CHECK-NEXT: return %[[V4]]
 
 // Rows 4, 3, 2 along the result's second dimension and columns 4, 5, 0, 1
 // along its first.
@@ -131,13 +168,45 @@ func.func @reversed_rows_wrapped_columns(%x: tensor<5x6xf32>) -> tensor<4x3xf32>
 }
 // CHECK-LABEL: func.func @reversed_rows_wrapped_columns(
 // CHECK-SAME: %[[X:.+]]: tensor<5x6xf32>)
-// CHECK-NEXT: %[[S0:.+]] = stablehlo.slice %[[X]] [2:5, 4:6] : (tensor<5x6xf32>) -> tensor<3x2xf32>
-// CHECK-NEXT: %[[R0:.+]] = stablehlo.reverse %[[S0]], dims = [0] : tensor<3x2xf32>
-// CHECK-NEXT: %[[S1:.+]] = stablehlo.slice %[[X]] [2:5, 0:2] : (tensor<5x6xf32>) -> tensor<3x2xf32>
-// CHECK-NEXT: %[[R1:.+]] = stablehlo.reverse %[[S1]], dims = [0] : tensor<3x2xf32>
-// CHECK-NEXT: %[[CAT:.+]] = stablehlo.concatenate %[[R0]], %[[R1]], dim = 1 : (tensor<3x2xf32>, tensor<3x2xf32>) -> tensor<3x4xf32>
-// CHECK-NEXT: %[[T:.+]] = stablehlo.transpose %[[CAT]], dims = [1, 0] : (tensor<3x4xf32>) -> tensor<4x3xf32>
-// CHECK-NEXT: return %[[T]]
+// CHECK-NEXT: %[[V0:.+]] = stablehlo.slice %[[X]] [2:5, 4:6] : (tensor<5x6xf32>) -> tensor<3x2xf32>
+// CHECK-NEXT: %[[V1:.+]] = stablehlo.reverse %[[V0]], dims = [0] : tensor<3x2xf32>
+// CHECK-NEXT: %[[V2:.+]] = stablehlo.broadcast_in_dim %[[V1]], dims = [1, 0] : (tensor<3x2xf32>) -> tensor<2x3xf32>
+// CHECK-NEXT: %[[V3:.+]] = stablehlo.slice %[[X]] [2:5, 0:2] : (tensor<5x6xf32>) -> tensor<3x2xf32>
+// CHECK-NEXT: %[[V4:.+]] = stablehlo.reverse %[[V3]], dims = [0] : tensor<3x2xf32>
+// CHECK-NEXT: %[[V5:.+]] = stablehlo.broadcast_in_dim %[[V4]], dims = [1, 0] : (tensor<3x2xf32>) -> tensor<2x3xf32>
+// CHECK-NEXT: %[[V6:.+]] = stablehlo.concatenate %[[V2]], %[[V5]], dim = 0 : (tensor<2x3xf32>, tensor<2x3xf32>) -> tensor<4x3xf32>
+// CHECK-NEXT: return %[[V6]]
+
+// Rows 1, 3, 5 along the result's first dimension, which each box reads with
+// a stride, and columns 4, 5, 0, 1 along its second.
+func.func @strided_rows_wrapped_columns(%x: tensor<8x6xf32>) -> tensor<3x4xf32> {
+  %idx = stablehlo.constant dense<[[[1, 4], [1, 5], [1, 0], [1, 1]],
+                                   [[3, 4], [3, 5], [3, 0], [3, 1]],
+                                   [[5, 4], [5, 5], [5, 0], [5, 1]]]> : tensor<3x4x2xi64>
+  %g = "stablehlo.gather"(%x, %idx) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0, 1], start_index_map = [0, 1], index_vector_dim = 2>, slice_sizes = array<i64: 1, 1>}> : (tensor<8x6xf32>, tensor<3x4x2xi64>) -> tensor<3x4xf32>
+  return %g : tensor<3x4xf32>
+}
+// CHECK-LABEL: func.func @strided_rows_wrapped_columns(
+// CHECK-SAME: %[[X:.+]]: tensor<8x6xf32>)
+// CHECK-NEXT: %[[V0:.+]] = stablehlo.slice %[[X]] [1:6:2, 4:6] : (tensor<8x6xf32>) -> tensor<3x2xf32>
+// CHECK-NEXT: %[[V1:.+]] = stablehlo.slice %[[X]] [1:6:2, 0:2] : (tensor<8x6xf32>) -> tensor<3x2xf32>
+// CHECK-NEXT: %[[V2:.+]] = stablehlo.concatenate %[[V0]], %[[V1]], dim = 1 : (tensor<3x2xf32>, tensor<3x2xf32>) -> tensor<3x4xf32>
+// CHECK-NEXT: return %[[V2]]
+
+// The same two runs along both rows of the result: each box is broadcast.
+func.func @repeated_indices(%x: tensor<8xf32>) -> tensor<2x4xf32> {
+  %idx = stablehlo.constant dense<[[[5], [6], [0], [1]], [[5], [6], [0], [1]]]> : tensor<2x4x1xi64>
+  %g = "stablehlo.gather"(%x, %idx) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 2>, slice_sizes = array<i64: 1>}> : (tensor<8xf32>, tensor<2x4x1xi64>) -> tensor<2x4xf32>
+  return %g : tensor<2x4xf32>
+}
+// CHECK-LABEL: func.func @repeated_indices(
+// CHECK-SAME: %[[X:.+]]: tensor<8xf32>)
+// CHECK-NEXT: %[[V0:.+]] = stablehlo.slice %[[X]] [5:7] : (tensor<8xf32>) -> tensor<2xf32>
+// CHECK-NEXT: %[[V1:.+]] = stablehlo.broadcast_in_dim %[[V0]], dims = [1] : (tensor<2xf32>) -> tensor<2x2xf32>
+// CHECK-NEXT: %[[V2:.+]] = stablehlo.slice %[[X]] [0:2] : (tensor<8xf32>) -> tensor<2xf32>
+// CHECK-NEXT: %[[V3:.+]] = stablehlo.broadcast_in_dim %[[V2]], dims = [1] : (tensor<2xf32>) -> tensor<2x2xf32>
+// CHECK-NEXT: %[[V4:.+]] = stablehlo.concatenate %[[V1]], %[[V3]], dim = 1 : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x4xf32>
+// CHECK-NEXT: return %[[V4]]
 
 // Two pairs of rows; the indexed dimension is not collapsed.
 func.func @uncollapsed_rows(%x: tensor<8x3xf32>) -> tensor<4x1x3xf32> {
@@ -147,13 +216,14 @@ func.func @uncollapsed_rows(%x: tensor<8x3xf32>) -> tensor<4x1x3xf32> {
 }
 // CHECK-LABEL: func.func @uncollapsed_rows(
 // CHECK-SAME: %[[X:.+]]: tensor<8x3xf32>)
-// CHECK-NEXT: %[[P0:.+]] = stablehlo.slice %[[X]] [6:8, 0:3] : (tensor<8x3xf32>) -> tensor<2x3xf32>
-// CHECK-NEXT: %[[P1:.+]] = stablehlo.slice %[[X]] [2:4, 0:3] : (tensor<8x3xf32>) -> tensor<2x3xf32>
-// CHECK-NEXT: %[[CAT:.+]] = stablehlo.concatenate %[[P0]], %[[P1]], dim = 0 : (tensor<2x3xf32>, tensor<2x3xf32>) -> tensor<4x3xf32>
-// CHECK-NEXT: %[[R:.+]] = stablehlo.reshape %[[CAT]] : (tensor<4x3xf32>) -> tensor<4x1x3xf32>
-// CHECK-NEXT: return %[[R]]
+// CHECK-NEXT: %[[V0:.+]] = stablehlo.slice %[[X]] [6:8, 0:3] : (tensor<8x3xf32>) -> tensor<2x3xf32>
+// CHECK-NEXT: %[[V1:.+]] = stablehlo.broadcast_in_dim %[[V0]], dims = [0, 2] : (tensor<2x3xf32>) -> tensor<2x1x3xf32>
+// CHECK-NEXT: %[[V2:.+]] = stablehlo.slice %[[X]] [2:4, 0:3] : (tensor<8x3xf32>) -> tensor<2x3xf32>
+// CHECK-NEXT: %[[V3:.+]] = stablehlo.broadcast_in_dim %[[V2]], dims = [0, 2] : (tensor<2x3xf32>) -> tensor<2x1x3xf32>
+// CHECK-NEXT: %[[V4:.+]] = stablehlo.concatenate %[[V1]], %[[V3]], dim = 0 : (tensor<2x1x3xf32>, tensor<2x1x3xf32>) -> tensor<4x1x3xf32>
+// CHECK-NEXT: return %[[V4]]
 
-// One run: rows 1 and 2 along the result's second dimension and columns 5, 4,
+// One box: rows 1 and 2 along the result's second dimension and columns 5, 4,
 // 3 along its first.
 func.func @reversed_block(%x: tensor<5x6xf32>) -> tensor<3x2xf32> {
   %idx = stablehlo.constant dense<[[[1, 5], [2, 5]],
@@ -164,22 +234,62 @@ func.func @reversed_block(%x: tensor<5x6xf32>) -> tensor<3x2xf32> {
 }
 // CHECK-LABEL: func.func @reversed_block(
 // CHECK-SAME: %[[X:.+]]: tensor<5x6xf32>)
-// CHECK-NEXT: %[[S:.+]] = stablehlo.slice %[[X]] [1:3, 3:6] : (tensor<5x6xf32>) -> tensor<2x3xf32>
-// CHECK-NEXT: %[[R:.+]] = stablehlo.reverse %[[S]], dims = [1] : tensor<2x3xf32>
-// CHECK-NEXT: %[[T:.+]] = stablehlo.transpose %[[R]], dims = [1, 0] : (tensor<2x3xf32>) -> tensor<3x2xf32>
-// CHECK-NEXT: return %[[T]]
+// CHECK-NEXT: %[[V0:.+]] = stablehlo.slice %[[X]] [1:3, 3:6] : (tensor<5x6xf32>) -> tensor<2x3xf32>
+// CHECK-NEXT: %[[V1:.+]] = stablehlo.reverse %[[V0]], dims = [1] : tensor<2x3xf32>
+// CHECK-NEXT: %[[V2:.+]] = stablehlo.broadcast_in_dim %[[V1]], dims = [1, 0] : (tensor<2x3xf32>) -> tensor<3x2xf32>
+// CHECK-NEXT: return %[[V2]]
 
-// No dimension is indexed: the one point of the index grid reads the whole
-// operand.
-func.func @no_indexed_dimension(%x: tensor<3xf32>) -> tensor<1x3xf32> {
-  %idx = stablehlo.constant dense<> : tensor<1x0xi64>
-  %g = "stablehlo.gather"(%x, %idx) <{dimension_numbers = #stablehlo.gather<offset_dims = [1], index_vector_dim = 1>, slice_sizes = array<i64: 3>}> : (tensor<3xf32>, tensor<1x0xi64>) -> tensor<1x3xf32>
-  return %g : tensor<1x3xf32>
+// One box, whose indices are computed: rows (i + 3) mod 16, which do not wrap
+// for i < 6.
+func.func @computed_box(%x: tensor<16x2xf32>) -> tensor<6x2xf32> {
+  %i = stablehlo.iota dim = 0 : tensor<6x1xi64>
+  %three = stablehlo.constant dense<3> : tensor<6x1xi64>
+  %n = stablehlo.constant dense<16> : tensor<6x1xi64>
+  %shifted = stablehlo.add %i, %three : tensor<6x1xi64>
+  %idx = stablehlo.remainder %shifted, %n : tensor<6x1xi64>
+  %g = "stablehlo.gather"(%x, %idx) <{dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, slice_sizes = array<i64: 1, 2>}> : (tensor<16x2xf32>, tensor<6x1xi64>) -> tensor<6x2xf32>
+  return %g : tensor<6x2xf32>
 }
-// CHECK-LABEL: func.func @no_indexed_dimension(
-// CHECK-SAME: %[[X:.+]]: tensor<3xf32>)
-// CHECK-NEXT: %[[R:.+]] = stablehlo.reshape %[[X]] : (tensor<3xf32>) -> tensor<1x3xf32>
-// CHECK-NEXT: return %[[R]]
+// CHECK-LABEL: func.func @computed_box(
+// CHECK-SAME: %[[X:.+]]: tensor<16x2xf32>)
+// CHECK-NEXT: %[[V0:.+]] = stablehlo.slice %[[X]] [3:9, 0:2] : (tensor<16x2xf32>) -> tensor<6x2xf32>
+// CHECK-NEXT: return %[[V0]]
+
+// One box once two dimensions are flattened: rows 1 + a + 4 * b over the
+// result's dimensions (a, b).
+func.func @linearized_rows(%x: tensor<14x2xf32>) -> tensor<4x3x2xf32> {
+  %idx = stablehlo.constant dense<[[[1], [5], [9]], [[2], [6], [10]], [[3], [7], [11]], [[4], [8], [12]]]> : tensor<4x3x1xi64>
+  %g = "stablehlo.gather"(%x, %idx) <{dimension_numbers = #stablehlo.gather<offset_dims = [2], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 2>, slice_sizes = array<i64: 1, 2>}> : (tensor<14x2xf32>, tensor<4x3x1xi64>) -> tensor<4x3x2xf32>
+  return %g : tensor<4x3x2xf32>
+}
+// CHECK-LABEL: func.func @linearized_rows(
+// CHECK-SAME: %[[X:.+]]: tensor<14x2xf32>)
+// CHECK-NEXT: %[[V0:.+]] = stablehlo.slice %[[X]] [1:13, 0:2] : (tensor<14x2xf32>) -> tensor<12x2xf32>
+// CHECK-NEXT: %[[V1:.+]] = stablehlo.reshape %[[V0]] : (tensor<12x2xf32>) -> tensor<3x4x2xf32>
+// CHECK-NEXT: %[[V2:.+]] = stablehlo.transpose %[[V1]], dims = [1, 0, 2] : (tensor<3x4x2xf32>) -> tensor<4x3x2xf32>
+// CHECK-NEXT: return %[[V2]]
+
+// A gather of the slots a scatter wrote, in two runs. gather_of_scatter_simplify
+// reads it whole as the scatter's updates; split first, it is out of its reach,
+// which is why this pattern is listed after it.
+func.func @gather_of_scatter(%x: tensor<6xf32>, %u: tensor<6xf32>) -> tensor<6xf32> {
+  %idx = stablehlo.constant dense<[[3], [4], [5], [0], [1], [2]]> : tensor<6x1xi64>
+  %s = "stablehlo.scatter"(%x, %idx, %u) <{scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, unique_indices = true}> ({
+  ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+    stablehlo.return %b : tensor<f32>
+  }) : (tensor<6xf32>, tensor<6x1xi64>, tensor<6xf32>) -> tensor<6xf32>
+  %g = "stablehlo.gather"(%s, %idx) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, slice_sizes = array<i64: 1>}> : (tensor<6xf32>, tensor<6x1xi64>) -> tensor<6xf32>
+  return %g : tensor<6xf32>
+}
+// CHECK-LABEL: func.func @gather_of_scatter(
+// CHECK: %[[S:.+]] = "stablehlo.scatter"(
+// CHECK: %[[P0:.+]] = stablehlo.slice %[[S]] [3:6] : (tensor<6xf32>) -> tensor<3xf32>
+// CHECK-NEXT: %[[P1:.+]] = stablehlo.slice %[[S]] [0:3] : (tensor<6xf32>) -> tensor<3xf32>
+// CHECK-NEXT: %[[CAT:.+]] = stablehlo.concatenate %[[P0]], %[[P1]], dim = 0 : (tensor<3xf32>, tensor<3xf32>) -> tensor<6xf32>
+// CHECK-NEXT: return %[[CAT]]
+// ORDER-LABEL: func.func @gather_of_scatter(
+// ORDER-SAME: %[[X:.+]]: tensor<6xf32>, %[[U:.+]]: tensor<6xf32>)
+// ORDER-NEXT: return %[[U]]
 
 // The gathers below are left alone.
 
@@ -210,8 +320,8 @@ func.func @negative_unevaluated_indices(%x: tensor<8xf32>) -> tensor<4xf32> {
 // CHECK-LABEL: func.func @negative_unevaluated_indices(
 // CHECK: stablehlo.gather
 
-// Computed indices of more elements than are evaluated.
-func.func @negative_large_computed_indices(%x: tensor<70000xf32>) -> tensor<70000xf32> {
+// Indices of more elements than are read.
+func.func @negative_large_indices(%x: tensor<70000xf32>) -> tensor<70000xf32> {
   %i = stablehlo.iota dim = 0 : tensor<70000x1xi64>
   %c5 = stablehlo.constant dense<5> : tensor<70000x1xi64>
   %n = stablehlo.constant dense<70000> : tensor<70000x1xi64>
@@ -220,7 +330,7 @@ func.func @negative_large_computed_indices(%x: tensor<70000xf32>) -> tensor<7000
   %g = "stablehlo.gather"(%x, %idx) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, slice_sizes = array<i64: 1>}> : (tensor<70000xf32>, tensor<70000x1xi64>) -> tensor<70000xf32>
   return %g : tensor<70000xf32>
 }
-// CHECK-LABEL: func.func @negative_large_computed_indices(
+// CHECK-LABEL: func.func @negative_large_indices(
 // CHECK: stablehlo.gather
 
 // Runs of stride 2: each index is a run of its own.
@@ -271,15 +381,6 @@ func.func @negative_mismatch_off_the_lines(%x: tensor<4x4xf32>) -> tensor<3x4xf3
 // CHECK-LABEL: func.func @negative_mismatch_off_the_lines(
 // CHECK: stablehlo.gather
 
-// The same indices along both rows of the result: a broadcast, not a slice.
-func.func @negative_repeated_indices(%x: tensor<8xf32>) -> tensor<2x4xf32> {
-  %idx = stablehlo.constant dense<[[[5], [6], [0], [1]], [[5], [6], [0], [1]]]> : tensor<2x4x1xi64>
-  %g = "stablehlo.gather"(%x, %idx) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 2>, slice_sizes = array<i64: 1>}> : (tensor<8xf32>, tensor<2x4x1xi64>) -> tensor<2x4xf32>
-  return %g : tensor<2x4xf32>
-}
-// CHECK-LABEL: func.func @negative_repeated_indices(
-// CHECK: stablehlo.gather
-
 // Three dimensions of the indices would have to be flattened into the runs.
 func.func @negative_three_split_dims(%x: tensor<8xf32>) -> tensor<2x2x2xf32> {
   %idx = stablehlo.constant dense<[[[[0], [3]], [[5], [2]]], [[[7], [1]], [[4], [6]]]]> : tensor<2x2x2x1xi64>
@@ -323,6 +424,16 @@ func.func @negative_batching_dim(%x: tensor<3x8xf32>) -> tensor<3x4xf32> {
   return %g : tensor<3x4xf32>
 }
 // CHECK-LABEL: func.func @negative_batching_dim(
+// CHECK: stablehlo.gather
+
+// No index components: the one point of the index grid reads the whole
+// operand.
+func.func @negative_no_index_components(%x: tensor<3xf32>) -> tensor<1x3xf32> {
+  %idx = stablehlo.constant dense<> : tensor<1x0xi64>
+  %g = "stablehlo.gather"(%x, %idx) <{dimension_numbers = #stablehlo.gather<offset_dims = [1], index_vector_dim = 1>, slice_sizes = array<i64: 3>}> : (tensor<3xf32>, tensor<1x0xi64>) -> tensor<1x3xf32>
+  return %g : tensor<1x3xf32>
+}
+// CHECK-LABEL: func.func @negative_no_index_components(
 // CHECK: stablehlo.gather
 
 // Each operand holds 0, 1, 2, ... in row-major order.
@@ -384,5 +495,38 @@ func.func @main() {
                                   [[8.0, 9.0, 10.0, 11.0], [12.0, 13.0, 14.0, 15.0], [16.0, 17.0, 18.0, 19.0], [20.0, 21.0, 22.0, 23.0]],
                                   [[16.0, 17.0, 18.0, 19.0], [20.0, 21.0, 22.0, 23.0], [24.0, 25.0, 26.0, 27.0], [28.0, 29.0, 30.0, 31.0]]]> : tensor<3x4x4xf32>
   "check.expect_eq"(%r8, %e8) : (tensor<3x4x4xf32>, tensor<3x4x4xf32>) -> ()
+
+  %f48 = stablehlo.iota dim = 0 : tensor<48xf32>
+  %x9 = stablehlo.reshape %f48 : (tensor<48xf32>) -> tensor<8x6xf32>
+  %r9 = func.call @strided_rows_wrapped_columns(%x9) : (tensor<8x6xf32>) -> tensor<3x4xf32>
+  %e9 = stablehlo.constant dense<[[10.0, 11.0, 6.0, 7.0], [22.0, 23.0, 18.0, 19.0], [34.0, 35.0, 30.0, 31.0]]> : tensor<3x4xf32>
+  "check.expect_eq"(%r9, %e9) : (tensor<3x4xf32>, tensor<3x4xf32>) -> ()
+
+  %x10 = stablehlo.iota dim = 0 : tensor<8xf32>
+  %r10 = func.call @repeated_indices(%x10) : (tensor<8xf32>) -> tensor<2x4xf32>
+  %e10 = stablehlo.constant dense<[[5.0, 6.0, 0.0, 1.0], [5.0, 6.0, 0.0, 1.0]]> : tensor<2x4xf32>
+  "check.expect_eq"(%r10, %e10) : (tensor<2x4xf32>, tensor<2x4xf32>) -> ()
+
+  %x11 = stablehlo.reshape %f32 : (tensor<32xf32>) -> tensor<16x2xf32>
+  %r11 = func.call @computed_box(%x11) : (tensor<16x2xf32>) -> tensor<6x2xf32>
+  %e11 = stablehlo.constant dense<[[6.0, 7.0], [8.0, 9.0], [10.0, 11.0], [12.0, 13.0], [14.0, 15.0], [16.0, 17.0]]> : tensor<6x2xf32>
+  "check.expect_eq"(%r11, %e11) : (tensor<6x2xf32>, tensor<6x2xf32>) -> ()
+
+  %f28 = stablehlo.iota dim = 0 : tensor<28xf32>
+  %x12 = stablehlo.reshape %f28 : (tensor<28xf32>) -> tensor<14x2xf32>
+  %r12 = func.call @linearized_rows(%x12) : (tensor<14x2xf32>) -> tensor<4x3x2xf32>
+  %e12 = stablehlo.constant dense<[[[2.0, 3.0], [10.0, 11.0], [18.0, 19.0]], [[4.0, 5.0], [12.0, 13.0], [20.0, 21.0]],
+                                   [[6.0, 7.0], [14.0, 15.0], [22.0, 23.0]], [[8.0, 9.0], [16.0, 17.0], [24.0, 25.0]]]> : tensor<4x3x2xf32>
+  "check.expect_eq"(%r12, %e12) : (tensor<4x3x2xf32>, tensor<4x3x2xf32>) -> ()
+
+  %x14 = stablehlo.reshape %f48 : (tensor<48xf32>) -> tensor<6x8xf32>
+  %r14 = func.call @row_step_before_run(%x14) : (tensor<6x8xf32>) -> tensor<3x5xf32>
+  %e14 = stablehlo.constant dense<[[11.0, 19.0, 20.0, 21.0, 22.0], [19.0, 27.0, 28.0, 29.0, 30.0], [27.0, 35.0, 36.0, 37.0, 38.0]]> : tensor<3x5xf32>
+  "check.expect_eq"(%r14, %e14) : (tensor<3x5xf32>, tensor<3x5xf32>) -> ()
+
+  %x13 = stablehlo.iota dim = 0 : tensor<6xf32>
+  %u13 = stablehlo.constant dense<[10.0, 11.0, 12.0, 13.0, 14.0, 15.0]> : tensor<6xf32>
+  %r13 = func.call @gather_of_scatter(%x13, %u13) : (tensor<6xf32>, tensor<6xf32>) -> tensor<6xf32>
+  "check.expect_eq"(%r13, %u13) : (tensor<6xf32>, tensor<6xf32>) -> ()
   return
 }
