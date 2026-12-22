@@ -1,0 +1,38 @@
+// RUN: enzymexlamlir-opt --pass-pipeline="builtin.module(optimize-communication{dus_sink_slices_comm=1 dus_to_pad_comm=0 rotate_to_pad_comm=0 concat_to_pad_comm=0 extend_to_pad_comm=0 wrap_to_pad_comm=0 updatewithoutcorners_to_select=0 reorder_associative=0 dus_of_concat_slices=0})" --split-input-file %s | FileCheck %s
+
+// A multi-level narrow DUS stencil where each level is sliced at two shifted
+// offsets: each DUS widens once and the second shifted read reuses the widened
+// DUS via rotate instead of cloning shifted DUS copies.
+sdy.mesh @mesh = <["x"=2]>
+func.func @reuse_widened_dus_via_rotate(
+    %a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %b: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %c: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<16xf32> {
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  %u0 = stablehlo.slice %a [1:14] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<13xf32>
+  %u0n = stablehlo.negate %u0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<13xf32>
+  %b0 = stablehlo.slice %b [1:15] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<14xf32>
+  %d0 = stablehlo.dynamic_update_slice %b0, %u0n, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<14xf32>, tensor<13xf32>, tensor<i32>) -> tensor<14xf32>
+  %s0l = stablehlo.slice %d0 [0:13] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<14xf32>) -> tensor<13xf32>
+  %s0r = stablehlo.slice %d0 [1:14] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<14xf32>) -> tensor<13xf32>
+  %u1 = stablehlo.add %s0l, %s0r {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<13xf32>
+  %b1 = stablehlo.slice %c [1:15] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<14xf32>
+  %d1 = stablehlo.dynamic_update_slice %b1, %u1, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<14xf32>, tensor<13xf32>, tensor<i32>) -> tensor<14xf32>
+  %s1l = stablehlo.slice %d1 [0:13] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<14xf32>) -> tensor<13xf32>
+  %s1r = stablehlo.slice %d1 [1:14] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<14xf32>) -> tensor<13xf32>
+  %u2 = stablehlo.multiply %s1l, %s1r {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<13xf32>
+  %d2 = stablehlo.dynamic_update_slice %c, %u2, %c1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>, tensor<13xf32>, tensor<i32>) -> tensor<16xf32>
+  return %d2 : tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @reuse_widened_dus_via_rotate
+// CHECK: %[[D0:.+]] = stablehlo.dynamic_update_slice %arg1, %{{.+}}, %{{.+}} : (tensor<16xf32>, tensor<13xf32>, tensor<i32>) -> tensor<16xf32>
+// CHECK: %[[R0:.+]] = "enzymexla.rotate"(%[[D0]]) <{amount = 1 : i32, dimension = 0 : i32}>
+// CHECK: %[[ADD:.+]] = stablehlo.add %[[D0]], %[[R0]]
+// CHECK: %[[D1:.+]] = stablehlo.dynamic_update_slice %arg2, %{{.+}}, %{{.+}} : (tensor<16xf32>, tensor<13xf32>, tensor<i32>) -> tensor<16xf32>
+// CHECK: %[[R1:.+]] = "enzymexla.rotate"(%[[D1]]) <{amount = 1 : i32, dimension = 0 : i32}>
+// CHECK: %[[MUL:.+]] = stablehlo.multiply %[[D1]], %[[R1]]
+// CHECK: %[[D2:.+]] = stablehlo.dynamic_update_slice %arg2, %{{.+}}, %{{.+}} : (tensor<16xf32>, tensor<13xf32>, tensor<i32>) -> tensor<16xf32>
+// CHECK-NOT: stablehlo.dynamic_update_slice
+// CHECK: return %[[D2]]

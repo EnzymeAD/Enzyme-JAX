@@ -5717,6 +5717,11 @@ struct DUSSinkSlicesComm
     // Memoized failed widen attempts within this Widener to avoid exponential
     // re-traversal of failing DAG subgraphs.
     DenseSet<std::tuple<Value, int64_t, int64_t, int64_t>> failed;
+    // The first widening of a value that is not cheap to recompute, by the
+    // extent it is widened to: `(v, dim, extent) -> (lo, wide)`. Another
+    // window of that extent on the value is a rotation of it.
+    DenseMap<std::tuple<Value, int64_t, int64_t>, std::pair<int64_t, Value>>
+        wideByExtent;
     // The DUS window along the dimension being widened: the target's extent,
     // the window's start and size. Rows of the widened values outside the
     // window are never read, so only the window decides whether a fallback
@@ -5758,6 +5763,7 @@ struct DUSSinkSlicesComm
       createdSet.clear();
       cache.clear();
       aliases.clear();
+      wideByExtent.clear();
       failed.clear();
       duplicates.clear();
     }
@@ -5848,6 +5854,28 @@ struct DUSSinkSlicesComm
           rewriter, loc, cast<ElementsAttr>(makeAttr(ty, val)));
       copySharding(like, res);
       return finish(res);
+    }
+
+    // Whether another window on the result of `op` along `dim` comes for free:
+    // a view moves its own window, a constant is created anew.
+    static bool isCheapViewOrConstant(Operation *op, int64_t dim) {
+      if (isa<stablehlo::ConstantOp, sdy::ConstantOp, stablehlo::IotaOp,
+              stablehlo::SliceOp, enzymexla::RotateOp, enzymexla::MultiSliceOp,
+              stablehlo::BroadcastInDimOp, stablehlo::ReshapeOp>(op))
+        return true;
+      if (auto cc = dyn_cast<stablehlo::CustomCallOp>(op);
+          cc && cc.getNumOperands() == 1) {
+        SpmdInternalOpKind kind = classifySpmdInternalOp(cc);
+        if (kind == SpmdInternalOpKind::MultiSlice ||
+            kind == SpmdInternalOpKind::MultiRotate) {
+          if (auto cfg = cc->getAttrOfType<StringAttr>("backend_config")) {
+            auto ccDim = parseMultiSliceConfigInt(cfg.getValue(), "dimension");
+            if (ccDim && *ccDim == dim)
+              return true;
+          }
+        }
+      }
+      return false;
     }
 
     // Moves the window of a slice of `x`. When the new window leaves `x`,
@@ -6027,6 +6055,32 @@ struct DUSSinkSlicesComm
         return nullptr;
       auto loc = op->getLoc();
       auto newTy = widenedType(ty, dim, lo, hi);
+      // A value that is not cheap to recompute is widened once per extent:
+      // another window of that extent is a rotation of the first one, the
+      // entries that the rotation wraps around being outside the window. As
+      // for the other fallbacks, never trade a read that moved no data for
+      // one that does.
+      const bool byExtent = !isCheapViewOrConstant(op, dim);
+      auto extentKey = std::make_tuple(v, dim, newTy.getDimSize(dim));
+      if (auto it = wideByExtent.find(extentKey);
+          byExtent && it != wideByExtent.end()) {
+        auto [baseLo, baseWide] = it->second;
+        int64_t devices = 1;
+        if (auto vs = getEffectiveSharding(v))
+          devices = getNumDevicesAlongDimension(vs, dim, anchor);
+        if (devices <= 1 ||
+            windowReadMovesData(ty.getDimSize(dim), -lo, devices)) {
+          int64_t extent = newTy.getDimSize(dim);
+          OpBuilder::InsertionGuard guard(rewriter);
+          rewriter.setInsertionPointAfterValue(baseWide);
+          Value res = enzymexla::RotateOp::create(
+              rewriter, loc, baseWide,
+              static_cast<int32_t>(((baseLo - lo) % extent + extent) % extent),
+              static_cast<int32_t>(dim));
+          copySharding(baseWide, res);
+          return finish(res);
+        }
+      }
       // The wide value goes right after the narrow one, so that it is
       // available wherever the narrow one was.
       OpBuilder::InsertionGuard guard(rewriter);
@@ -6406,6 +6460,8 @@ struct DUSSinkSlicesComm
       } else {
         return nullptr;
       }
+      if (res && byExtent && lo >= 0 && hi >= 0)
+        wideByExtent.try_emplace(extentKey, lo, res);
       return res;
     }
 
