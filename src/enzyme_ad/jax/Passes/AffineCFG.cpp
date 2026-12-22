@@ -52,32 +52,42 @@ using namespace mlir::enzyme;
 
 // How many of the low bits of `v` are known to be zero: those a shift left,
 // or a multiply, by a constant clears, seen through the casts between.
-static unsigned knownTrailingZeros(Value v) {
+static unsigned knownTrailingZeros(Value v, DenseMap<Value, unsigned> &memo) {
+  if (auto it = memo.find(v); it != memo.end())
+    return it->second;
   APInt cst;
   if (matchPattern(v, m_ConstantInt(&cst)))
-    return cst.countr_zero();
+    return memo[v] = cst.countr_zero();
   Operation *def = v.getDefiningOp();
   if (!def)
-    return 0;
-  if (isa<ExtUIOp, ExtSIOp, IndexCastOp, IndexCastUIOp>(def))
-    return knownTrailingZeros(def->getOperand(0));
-  unsigned width =
-      v.getType().isIndex() ? 64 : v.getType().getIntOrFloatBitWidth();
-  if (auto trunc = dyn_cast<TruncIOp>(def))
-    return std::min(knownTrailingZeros(trunc.getIn()), width);
-  if (auto shl = dyn_cast<ShLIOp>(def)) {
-    APInt amount;
-    if (!matchPattern(shl.getRhs(), m_ConstantInt(&amount)) ||
-        amount.uge(width))
-      return 0;
-    return std::min<unsigned>(
-        knownTrailingZeros(shl.getLhs()) + amount.getZExtValue(), width);
+    return memo[v] = 0;
+  unsigned result = 0;
+  if (isa<ExtUIOp, ExtSIOp, IndexCastOp, IndexCastUIOp>(def)) {
+    result = knownTrailingZeros(def->getOperand(0), memo);
+  } else {
+    unsigned width =
+        v.getType().isIndex() ? 64 : v.getType().getIntOrFloatBitWidth();
+    if (auto trunc = dyn_cast<TruncIOp>(def)) {
+      result = std::min(knownTrailingZeros(trunc.getIn(), memo), width);
+    } else if (auto shl = dyn_cast<ShLIOp>(def)) {
+      APInt amount;
+      if (matchPattern(shl.getRhs(), m_ConstantInt(&amount)) &&
+          amount.ult(width))
+        result = std::min<unsigned>(
+            knownTrailingZeros(shl.getLhs(), memo) + amount.getZExtValue(),
+            width);
+    } else if (auto mul = dyn_cast<MulIOp>(def)) {
+      result = std::min(knownTrailingZeros(mul.getLhs(), memo) +
+                            knownTrailingZeros(mul.getRhs(), memo),
+                        width);
+    }
   }
-  if (auto mul = dyn_cast<MulIOp>(def))
-    return std::min(knownTrailingZeros(mul.getLhs()) +
-                        knownTrailingZeros(mul.getRhs()),
-                    width);
-  return 0;
+  return memo[v] = result;
+}
+
+static unsigned knownTrailingZeros(Value v) {
+  DenseMap<Value, unsigned> memo;
+  return knownTrailingZeros(v, memo);
 }
 
 // An or that adds: imported as one, or setting with a constant only bits the
@@ -113,33 +123,100 @@ static bool isConstantInt(Value v, int64_t c) {
 
 // Adds `scale * v` to `terms` and `constant`, reading through addi, subi and
 // multiplications by a constant; anything else is a term of its own.
-static void addLinearTerms(Value v, int64_t scale,
+// Returns false if the DAG exceeds the visit cap or integer arithmetic
+// overflows.
+static bool addLinearTerms(Value root, int64_t rootScale,
                            llvm::SmallDenseMap<Value, int64_t> &terms,
                            int64_t &constant) {
-  APInt cst;
-  if (matchPattern(v, m_ConstantInt(&cst))) {
-    constant += scale * cst.getSExtValue();
-    return;
-  }
-  if (auto add = v.getDefiningOp<AddIOp>()) {
-    addLinearTerms(add.getLhs(), scale, terms, constant);
-    addLinearTerms(add.getRhs(), scale, terms, constant);
-    return;
-  }
-  if (auto sub = v.getDefiningOp<SubIOp>()) {
-    addLinearTerms(sub.getLhs(), scale, terms, constant);
-    addLinearTerms(sub.getRhs(), -scale, terms, constant);
-    return;
-  }
-  if (auto mul = v.getDefiningOp<MulIOp>()) {
-    for (unsigned i = 0; i < 2; ++i)
-      if (matchPattern(mul->getOperand(i), m_ConstantInt(&cst))) {
-        addLinearTerms(mul->getOperand(1 - i), scale * cst.getSExtValue(),
-                       terms, constant);
-        return;
+  constexpr size_t kMaxVisited = 4096;
+  llvm::DenseSet<Value> visited;
+  llvm::SmallVector<Value> postOrder;
+  llvm::SmallVector<std::pair<Value, bool>> stack;
+  stack.push_back({root, false});
+
+  while (!stack.empty()) {
+    auto [v, expanded] = stack.pop_back_val();
+    if (expanded) {
+      postOrder.push_back(v);
+      continue;
+    }
+    if (!visited.insert(v).second)
+      continue;
+    if (visited.size() > kMaxVisited)
+      return false;
+    stack.push_back({v, true});
+    APInt cst;
+    if (matchPattern(v, m_ConstantInt(&cst)))
+      continue;
+    if (auto add = v.getDefiningOp<AddIOp>()) {
+      stack.push_back({add.getRhs(), false});
+      stack.push_back({add.getLhs(), false});
+    } else if (auto sub = v.getDefiningOp<SubIOp>()) {
+      stack.push_back({sub.getRhs(), false});
+      stack.push_back({sub.getLhs(), false});
+    } else if (auto mul = v.getDefiningOp<MulIOp>()) {
+      for (unsigned i = 0; i < 2; ++i) {
+        if (matchPattern(mul->getOperand(i), m_ConstantInt(&cst))) {
+          stack.push_back({mul->getOperand(1 - i), false});
+          break;
+        }
       }
+    }
   }
-  terms[v] += scale;
+
+  llvm::DenseMap<Value, int64_t> scales;
+  scales[root] = rootScale;
+
+  auto addScale = [&](Value key, int64_t delta) -> bool {
+    int64_t &cur = scales[key];
+    return !__builtin_add_overflow(cur, delta, &cur);
+  };
+
+  for (Value v : llvm::reverse(postOrder)) {
+    int64_t scale = scales.lookup(v);
+    if (scale == 0)
+      continue;
+    APInt cst;
+    if (matchPattern(v, m_ConstantInt(&cst))) {
+      int64_t prod = 0;
+      if (__builtin_mul_overflow(scale, cst.getSExtValue(), &prod) ||
+          __builtin_add_overflow(constant, prod, &constant))
+        return false;
+      continue;
+    }
+    if (auto add = v.getDefiningOp<AddIOp>()) {
+      if (!addScale(add.getLhs(), scale) || !addScale(add.getRhs(), scale))
+        return false;
+      continue;
+    }
+    if (auto sub = v.getDefiningOp<SubIOp>()) {
+      int64_t negScale = 0;
+      if (!addScale(sub.getLhs(), scale) ||
+          __builtin_sub_overflow(int64_t{0}, scale, &negScale) ||
+          !addScale(sub.getRhs(), negScale))
+        return false;
+      continue;
+    }
+    if (auto mul = v.getDefiningOp<MulIOp>()) {
+      bool matched = false;
+      for (unsigned i = 0; i < 2; ++i) {
+        if (matchPattern(mul->getOperand(i), m_ConstantInt(&cst))) {
+          int64_t childScale = 0;
+          if (__builtin_mul_overflow(scale, cst.getSExtValue(), &childScale) ||
+              !addScale(mul->getOperand(1 - i), childScale))
+            return false;
+          matched = true;
+          break;
+        }
+      }
+      if (matched)
+        continue;
+    }
+    int64_t &term = terms[v];
+    if (__builtin_add_overflow(term, scale, &term))
+      return false;
+  }
+  return true;
 }
 
 // Whether `v` computes `sign * x + c`. The expansion writes the arms of a
@@ -148,8 +225,9 @@ static void addLinearTerms(Value v, int64_t scale,
 static bool isLinearIn(Value v, Value x, int64_t sign, int64_t c) {
   llvm::SmallDenseMap<Value, int64_t> terms;
   int64_t constant = 0;
-  addLinearTerms(v, 1, terms, constant);
-  addLinearTerms(x, -sign, terms, constant);
+  if (!addLinearTerms(v, 1, terms, constant) ||
+      !addLinearTerms(x, -sign, terms, constant))
+    return false;
   return constant == c &&
          llvm::all_of(terms, [](auto &term) { return term.second == 0; });
 }
@@ -276,12 +354,20 @@ static void preserveDiscardableAttributes(Operation *newOp, Operation *oldOp) {
   }
 }
 
-bool isValidSymbolInt(Value value, bool recur, Region *scope);
-bool isValidSymbolInt(Operation *defOp, bool recur, Region *scope) {
+static bool isValidSymbolInt(Value value, bool recur, Region *scope,
+                             DenseMap<Value, bool> &valMemo,
+                             DenseMap<Operation *, bool> &opMemo);
+static bool isValidSymbolInt(Operation *defOp, bool recur, Region *scope,
+                             DenseMap<Value, bool> &valMemo,
+                             DenseMap<Operation *, bool> &opMemo) {
+  if (auto it = opMemo.find(defOp); it != opMemo.end())
+    return it->second;
+
   Attribute operandCst;
   if (matchPattern(defOp, m_Constant(&operandCst)))
-    return true;
+    return opMemo[defOp] = true;
 
+  bool result = false;
   if (recur) {
     // A region-free op without memory effects is a function of its operands
     // alone, so with valid symbols for operands its result is invariant over
@@ -290,60 +376,89 @@ bool isValidSymbolInt(Operation *defOp, bool recur, Region *scope) {
     if (defOp->getNumRegions() == 0 && defOp->getNumOperands() != 0 &&
         isMemoryEffectFree(defOp) &&
         llvm::all_of(defOp->getOperands(), [&](Value v) {
-          return isValidSymbolInt(v, recur, scope);
+          return isValidSymbolInt(v, recur, scope, valMemo, opMemo);
         }))
-      return true;
+      result = true;
     // A conditional whose regions yield valid symbols produces one: the value
     // is select(cond, thenYield, elseYield) regardless of what else the regions
     // do.  Materializing that is AffineApplyNormalizer::fix's job -- see the
     // scf.if case there -- so a side-effecting body is no obstacle here.
-    if (auto ifOp = dyn_cast<scf::IfOp>(defOp)) {
-      if (isValidSymbolInt(ifOp.getCondition(), recur, scope)) {
-        if (llvm::all_of(
-                ifOp.thenBlock()->getTerminator()->getOperands(),
-                [&](Value v) { return isValidSymbolInt(v, recur, scope); }) &&
-            llvm::all_of(
-                ifOp.elseBlock()->getTerminator()->getOperands(),
-                [&](Value v) { return isValidSymbolInt(v, recur, scope); }))
-          return true;
+    else if (auto ifOp = dyn_cast<scf::IfOp>(defOp)) {
+      if (isValidSymbolInt(ifOp.getCondition(), recur, scope, valMemo,
+                           opMemo)) {
+        if (llvm::all_of(ifOp.thenBlock()->getTerminator()->getOperands(),
+                         [&](Value v) {
+                           return isValidSymbolInt(v, recur, scope, valMemo,
+                                                   opMemo);
+                         }) &&
+            llvm::all_of(ifOp.elseBlock()->getTerminator()->getOperands(),
+                         [&](Value v) {
+                           return isValidSymbolInt(v, recur, scope, valMemo,
+                                                   opMemo);
+                         }))
+          result = true;
       }
-    }
-    if (auto ifOp = dyn_cast<affine::AffineIfOp>(defOp)) {
+    } else if (auto ifOp = dyn_cast<affine::AffineIfOp>(defOp)) {
       if (llvm::all_of(ifOp.getOperands(), [&](Value o) {
-            return isValidSymbolInt(o, recur, scope);
+            return isValidSymbolInt(o, recur, scope, valMemo, opMemo);
           }))
-        if (llvm::all_of(
-                ifOp.getThenBlock()->getTerminator()->getOperands(),
-                [&](Value v) { return isValidSymbolInt(v, recur, scope); }) &&
-            llvm::all_of(
-                ifOp.getElseBlock()->getTerminator()->getOperands(),
-                [&](Value v) { return isValidSymbolInt(v, recur, scope); }))
-          return true;
+        if (llvm::all_of(ifOp.getThenBlock()->getTerminator()->getOperands(),
+                         [&](Value v) {
+                           return isValidSymbolInt(v, recur, scope, valMemo,
+                                                   opMemo);
+                         }) &&
+            llvm::all_of(ifOp.getElseBlock()->getTerminator()->getOperands(),
+                         [&](Value v) {
+                           return isValidSymbolInt(v, recur, scope, valMemo,
+                                                   opMemo);
+                         }))
+          result = true;
     }
   }
-  return false;
+  return opMemo[defOp] = result;
 }
 
 // isValidSymbol, even if not index
-bool isValidSymbolInt(Value value, bool recur, Region *scope) {
+static bool isValidSymbolInt(Value value, bool recur, Region *scope,
+                             DenseMap<Value, bool> &valMemo,
+                             DenseMap<Operation *, bool> &opMemo) {
   // Check that the value is a top level value, reimplemented from
   // affine::isTopLevelValue to check ancestry.
   assert(scope);
+  if (auto it = valMemo.find(value); it != valMemo.end())
+    return it->second;
+
+  bool result = false;
   if (auto arg = dyn_cast<BlockArgument>(value)) {
     if (arg.getParentRegion()->isAncestor(scope))
-      return true;
+      result = true;
   } else {
     if (value.getDefiningOp()->getParentRegion()->isAncestor(scope))
-      return true;
+      result = true;
   }
 
-  if (auto *defOp = value.getDefiningOp()) {
-    if (isValidSymbolInt(defOp, recur, scope))
-      return true;
-    return affine::isValidSymbol(value, scope);
+  if (!result) {
+    if (auto *defOp = value.getDefiningOp()) {
+      if (isValidSymbolInt(defOp, recur, scope, valMemo, opMemo))
+        result = true;
+      else
+        result = affine::isValidSymbol(value, scope);
+    }
   }
 
-  return false;
+  return valMemo[value] = result;
+}
+
+bool isValidSymbolInt(Operation *defOp, bool recur, Region *scope) {
+  DenseMap<Value, bool> valMemo;
+  DenseMap<Operation *, bool> opMemo;
+  return isValidSymbolInt(defOp, recur, scope, valMemo, opMemo);
+}
+
+bool isValidSymbolInt(Value value, bool recur, Region *scope) {
+  DenseMap<Value, bool> valMemo;
+  DenseMap<Operation *, bool> opMemo;
+  return isValidSymbolInt(value, recur, scope, valMemo, opMemo);
 }
 
 struct AffineApplyNormalizer {
@@ -623,17 +738,25 @@ AffineApplyNormalizer::AffineApplyNormalizer(AffineMap map,
   // guards it.  Values already defined outside are free; anything still inside
   // has to be speculatable, since hoisting it means evaluating it on paths that
   // previously skipped it.
+  DenseMap<std::pair<Value, Operation *>, bool> speculatableMemo;
   std::function<bool(Value, Operation *)> speculatableOutOf =
       [&](Value v, Operation *guard) -> bool {
-    if (llvm::none_of(guard->getRegions(), [&](Region &r) {
+    auto key = std::make_pair(v, guard);
+    if (auto it = speculatableMemo.find(key); it != speculatableMemo.end())
+      return it->second;
+    bool result = true;
+    if (llvm::any_of(guard->getRegions(), [&](Region &r) {
           return r.isAncestor(v.getParentRegion());
-        }))
-      return true;
-    auto *defOp = v.getDefiningOp();
-    if (!defOp || !isSpeculatable(defOp))
-      return false;
-    return llvm::all_of(defOp->getOperands(),
-                        [&](Value o) { return speculatableOutOf(o, guard); });
+        })) {
+      auto *defOp = v.getDefiningOp();
+      if (!defOp || !isSpeculatable(defOp))
+        result = false;
+      else
+        result = llvm::all_of(defOp->getOperands(), [&](Value o) {
+          return speculatableOutOf(o, guard);
+        });
+    }
+    return speculatableMemo[key] = result;
   };
 
   SmallVector<Operation **> operationContext;
@@ -1726,83 +1849,90 @@ mapOperands); return success();
 };
 */
 
-bool isValidIndex(Value val, Region *scope) {
+static bool isValidIndex(Value val, Region *scope,
+                         DenseMap<Value, bool> &memo) {
+  if (auto it = memo.find(val); it != memo.end())
+    return it->second;
+
+  auto cache = [&](bool result) { return memo[val] = result; };
+
   if (val.getDefiningOp<affine::AffineApplyOp>())
-    return true;
+    return cache(true);
 
   if (isValidSymbolInt(val, /*recur*/ true, scope))
-    return true;
+    return cache(true);
 
   if (auto cast = val.getDefiningOp<IndexCastOp>())
-    return isValidIndex(cast.getOperand(), scope);
+    return cache(isValidIndex(cast.getOperand(), scope, memo));
 
   if (auto cast = val.getDefiningOp<IndexCastUIOp>())
-    return isValidIndex(cast.getOperand(), scope);
+    return cache(isValidIndex(cast.getOperand(), scope, memo));
 
   if (auto cast = val.getDefiningOp<ExtSIOp>())
     if (!cast.getOperand().getType().isInteger(1))
-      return isValidIndex(cast.getOperand(), scope);
+      return cache(isValidIndex(cast.getOperand(), scope, memo));
 
   if (auto cast = val.getDefiningOp<ExtUIOp>())
-    return isValidIndex(cast.getOperand(), scope);
+    return cache(isValidIndex(cast.getOperand(), scope, memo));
 
   if (auto bop = val.getDefiningOp<AddIOp>())
-    return isValidIndex(bop.getOperand(0), scope) &&
-           isValidIndex(bop.getOperand(1), scope);
+    return cache(isValidIndex(bop.getOperand(0), scope, memo) &&
+                 isValidIndex(bop.getOperand(1), scope, memo));
 
   if (auto bop = val.getDefiningOp<OrIOp>())
-    return isDisjoint(bop) && isValidIndex(bop.getOperand(0), scope) &&
-           isValidIndex(bop.getOperand(1), scope);
+    return cache(isDisjoint(bop) &&
+                 isValidIndex(bop.getOperand(0), scope, memo) &&
+                 isValidIndex(bop.getOperand(1), scope, memo));
 
   if (auto bop = val.getDefiningOp<MulIOp>())
-    return (isValidIndex(bop.getOperand(0), scope) &&
-            isValidSymbolInt(bop.getOperand(1), /*recur*/ true, scope)) ||
-           (isValidIndex(bop.getOperand(1), scope) &&
-            isValidSymbolInt(bop.getOperand(0), /*recur*/ true, scope));
+    return cache((isValidIndex(bop.getOperand(0), scope, memo) &&
+                  isValidSymbolInt(bop.getOperand(1), /*recur*/ true, scope)) ||
+                 (isValidIndex(bop.getOperand(1), scope, memo) &&
+                  isValidSymbolInt(bop.getOperand(0), /*recur*/ true, scope)));
 
   if (auto bop = val.getDefiningOp<DivSIOp>())
-    return (isValidIndex(bop.getOperand(0), scope) &&
-            isValidSymbolInt(bop.getOperand(1), /*recur*/ true, scope));
+    return cache(isValidIndex(bop.getOperand(0), scope, memo) &&
+                 isValidSymbolInt(bop.getOperand(1), /*recur*/ true, scope));
 
   {
     Value lhs, rhs;
     if (matchLoweredDiv(val, lhs, rhs) != LoweredDiv::None)
-      return isValidIndex(lhs, scope) &&
-             isValidSymbolInt(rhs, /*recur*/ true, scope);
+      return cache(isValidIndex(lhs, scope, memo) &&
+                   isValidSymbolInt(rhs, /*recur*/ true, scope));
   }
 
   if (auto bop = val.getDefiningOp<DivUIOp>())
-    return (isValidIndex(bop.getOperand(0), scope) &&
-            isValidSymbolInt(bop.getOperand(1), /*recur*/ true, scope));
+    return cache(isValidIndex(bop.getOperand(0), scope, memo) &&
+                 isValidSymbolInt(bop.getOperand(1), /*recur*/ true, scope));
 
   if (auto bop = val.getDefiningOp<RemSIOp>()) {
-    return (isValidIndex(bop.getOperand(0), scope) &&
-            bop.getOperand(1).getDefiningOp<arith::ConstantOp>());
+    return cache(isValidIndex(bop.getOperand(0), scope, memo) &&
+                 bop.getOperand(1).getDefiningOp<arith::ConstantOp>());
   }
 
   if (auto bop = val.getDefiningOp<RemUIOp>())
-    return (isValidIndex(bop.getOperand(0), scope) &&
-            bop.getOperand(1).getDefiningOp<arith::ConstantOp>());
+    return cache(isValidIndex(bop.getOperand(0), scope, memo) &&
+                 bop.getOperand(1).getDefiningOp<arith::ConstantOp>());
 
   if (auto bop = val.getDefiningOp<SubIOp>())
-    return isValidIndex(bop.getOperand(0), scope) &&
-           isValidIndex(bop.getOperand(1), scope);
+    return cache(isValidIndex(bop.getOperand(0), scope, memo) &&
+                 isValidIndex(bop.getOperand(1), scope, memo));
 
   if (auto bop = val.getDefiningOp<ShRUIOp>()) {
-    return (isValidIndex(bop.getOperand(0), scope) &&
-            bop.getOperand(1).getDefiningOp<arith::ConstantOp>());
+    return cache(isValidIndex(bop.getOperand(0), scope, memo) &&
+                 bop.getOperand(1).getDefiningOp<arith::ConstantOp>());
   }
 
   if (auto bop = val.getDefiningOp<ShLIOp>()) {
-    return (isValidIndex(bop.getOperand(0), scope) &&
-            bop.getOperand(1).getDefiningOp<arith::ConstantOp>());
+    return cache(isValidIndex(bop.getOperand(0), scope, memo) &&
+                 bop.getOperand(1).getDefiningOp<arith::ConstantOp>());
   }
 
   if (val.getDefiningOp<ConstantIndexOp>())
-    return true;
+    return cache(true);
 
   if (val.getDefiningOp<ConstantIntOp>())
-    return true;
+    return cache(true);
 
   if (auto ba = dyn_cast<BlockArgument>(val)) {
     auto *owner = ba.getOwner();
@@ -1815,20 +1945,25 @@ bool isValidIndex(Value val, Region *scope) {
     }
     assert(parentOp);
     if (isa<FunctionOpInterface>(parentOp))
-      return true;
+      return cache(true);
     if (auto af = dyn_cast<affine::AffineForOp>(parentOp))
-      return af.getInductionVar() == ba;
+      return cache(af.getInductionVar() == ba);
 
     // TODO ensure not a reduced var
     if (isa<affine::AffineParallelOp>(parentOp))
-      return true;
+      return cache(true);
 
     if (isa<FunctionOpInterface>(parentOp))
-      return true;
+      return cache(true);
   }
 
   LLVM_DEBUG(llvm::dbgs() << "illegal isValidIndex: " << val << "\n");
-  return false;
+  return cache(false);
+}
+
+bool isValidIndex(Value val, Region *scope) {
+  DenseMap<Value, bool> memo;
+  return isValidIndex(val, scope, memo);
 }
 
 // returns legality
@@ -9522,20 +9657,30 @@ static bool isLoopMemoryParallel(AffineForOp forOp,
   std::optional<uint64_t> tripCount = getConstantTripCount(forOp);
   if (tripCount && *tripCount <= 1)
     loadAndStoreOps.clear();
+  DenseMap<Operation *, presburger::IntegerRelation> relCache;
+  auto getAccessRelation =
+      [&](Operation *op) -> const presburger::IntegerRelation * {
+    if (auto it = relCache.find(op); it != relCache.end())
+      return &it->second;
+    presburger::IntegerRelation rel(
+        presburger::PresburgerSpace::getRelationSpace());
+    if (failed(terms.accessRelation(op, rel)))
+      return nullptr;
+    return &relCache.try_emplace(op, std::move(rel)).first->second;
+  };
   for (auto *srcOp : loadAndStoreOps) {
     for (auto *dstOp : loadAndStoreOps) {
       if (!sameBuffer(MemRefAccess(srcOp).memref, MemRefAccess(dstOp).memref) ||
           (!isa<AffineWriteOpInterface>(srcOp) &&
            !isa<AffineWriteOpInterface>(dstOp)))
         continue;
-      presburger::IntegerRelation srcRel(
-          presburger::PresburgerSpace::getRelationSpace()),
-          dstRel(presburger::PresburgerSpace::getRelationSpace());
-      if (failed(terms.accessRelation(srcOp, srcRel)) ||
-          failed(terms.accessRelation(dstOp, dstRel)))
+      const presburger::IntegerRelation *srcRel = getAccessRelation(srcOp);
+      const presburger::IntegerRelation *dstRel = getAccessRelation(dstOp);
+      if (!srcRel || !dstRel)
         return false;
-      DependenceResult result =
-          checkAccessDependence(std::move(srcRel), std::move(dstRel), depth);
+      DependenceResult result = checkAccessDependence(
+          presburger::IntegerRelation(*srcRel),
+          presburger::IntegerRelation(*dstRel), depth);
       if (result.value != DependenceResult::NoDependence)
         return false;
     }
@@ -9881,6 +10026,17 @@ static bool isLoopMemoryLockStepExecutable(AffineForOp forOp) {
   // way to it establish). Accesses to different memrefs, or that only read,
   // have none.
   InvariantTerms terms(forOp);
+  DenseMap<Operation *, presburger::IntegerRelation> relCache;
+  auto getAccessRelation =
+      [&](Operation *op) -> const presburger::IntegerRelation * {
+    if (auto it = relCache.find(op); it != relCache.end())
+      return &it->second;
+    presburger::IntegerRelation rel(
+        presburger::PresburgerSpace::getRelationSpace());
+    if (failed(terms.accessRelation(op, rel)))
+      return nullptr;
+    return &relCache.try_emplace(op, std::move(rel)).first->second;
+  };
   for (auto *srcOp : loadAndStoreOps) {
     MemRefAccess srcAccess(srcOp);
     for (auto *dstOp : loadAndStoreOps) {
@@ -9892,14 +10048,13 @@ static bool isLoopMemoryLockStepExecutable(AffineForOp forOp) {
       if (sameBuffer(srcAccess.memref, dstAccess.memref) &&
           (isa<AffineWriteOpInterface>(srcOp) ||
            isa<AffineWriteOpInterface>(dstOp))) {
-        presburger::IntegerRelation srcRel(
-            presburger::PresburgerSpace::getRelationSpace()),
-            dstRel(presburger::PresburgerSpace::getRelationSpace());
-        if (failed(terms.accessRelation(srcOp, srcRel)) ||
-            failed(terms.accessRelation(dstOp, dstRel)))
+        const presburger::IntegerRelation *srcRel = getAccessRelation(srcOp);
+        const presburger::IntegerRelation *dstRel = getAccessRelation(dstOp);
+        if (!srcRel || !dstRel)
           return false;
-        result =
-            checkAccessDependence(std::move(srcRel), std::move(dstRel), depth);
+        result = checkAccessDependence(
+            presburger::IntegerRelation(*srcRel),
+            presburger::IntegerRelation(*dstRel), depth);
       }
 
       if (result.value == DependenceResult::Failure) {
