@@ -28,10 +28,10 @@ func.func @chain(%x0: tensor<4xf64>, %c: tensor<4xf64>) -> tensor<6x4xf64> {
 // dimensions moves to that shape, which its other reshapes then reshape, when
 // its leaves are reshapes, broadcasts or constants, one of them a reshape.
 // CHECK-LABEL: func.func @sibling_reshape_users(
-// CHECK-SAME: %[[A:.+]]: tensor<1x12xf32>, %[[S:.+]]: tensor<1xf32>)
-// CHECK-NOT: stablehlo.add {{.+}} : tensor<3x4xf32>
-// CHECK: stablehlo.add
 // CHECK-NOT: stablehlo.add
+// CHECK: stablehlo.add %{{.+}}, %{{.+}} : tensor<{{(1x)?}}12xf32>
+// CHECK-NOT: stablehlo.add
+// CHECK: return
 func.func @sibling_reshape_users(%a: tensor<1x12xf32>, %s: tensor<1xf32>) -> (tensor<12xf32>, tensor<1x12xf32>) {
   %a_blk = stablehlo.reshape %a : (tensor<1x12xf32>) -> tensor<3x4xf32>
   %s_bcast = stablehlo.broadcast_in_dim %s, dims = [0] : (tensor<1xf32>) -> tensor<3x4xf32>

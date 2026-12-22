@@ -18531,9 +18531,11 @@ struct ReshapeElementwise final
     if (!elem || !stablehlo::hasTraitElementwise(elem))
       return failure();
 
-    // When `elem` is to have a single user, it may still have other reshapes
-    // to the shape of `op` up to unit dimensions: it moves to that shape for
-    // all of them, which then only insert or remove unit dimensions.
+    // When `elem` is to have a single user, its other users may still be
+    // reshapes to the shape of `op` up to unit dimensions, say `op` reshapes
+    // `3x4` to `12` and another one to `1x12`. `elem` then moves to the shape
+    // of `op` once for all of them, and the others reshape the moved `elem`,
+    // only inserting or removing unit dimensions: nothing is computed twice.
     bool hasSiblings =
         onlySingleUser && !llvm::hasSingleElement(elem->getUsers());
     if (hasSiblings && !onlyHasSiblingUsers(op))
