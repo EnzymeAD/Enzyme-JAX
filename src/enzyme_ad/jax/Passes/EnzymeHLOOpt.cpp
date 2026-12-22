@@ -23029,6 +23029,10 @@ static bool extractGridIotasFromAttr(DenseElementsAttr constAttr,
   if (!isa<IntegerType>(elemType)) {
     return false;
   }
+  // A tensor without elements has no offset to read.
+  if (tensorType.getNumElements() == 0) {
+    return false;
+  }
   if (constAttr.isSplat()) {
     TypedAttr zeroScale = IntegerAttr::get(elemType, 0);
     IotaLikeTensor constIota;
