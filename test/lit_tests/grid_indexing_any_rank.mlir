@@ -69,8 +69,7 @@ func.func @gather_box(%x: tensor<4x8x8x16xf64>) -> tensor<4x3x3x3xf64> {
 // CHECK-LABEL: func.func @gather_box(
 // CHECK-SAME: %[[V0:[^ ,:)]+]]: tensor<4x8x8x16xf64>) -> tensor<4x3x3x3xf64> {
 // CHECK-NEXT: %[[V1:[^ ,:)]+]] = stablehlo.slice %[[V0]] [0:4, 0:3, 0:3, 0:3] : (tensor<4x8x8x16xf64>) -> tensor<4x3x3x3xf64>
-// CHECK-NEXT: %[[V2:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V1]], dims = [0, 1, 2, 3] : (tensor<4x3x3x3xf64>) -> tensor<4x3x3x3xf64>
-// CHECK-NEXT: return %[[V2]] : tensor<4x3x3x3xf64>
+// CHECK-NEXT: return %[[V1]] : tensor<4x3x3x3xf64>
 // CHECK-NEXT: }
 
 // The grid runs the box with its first two dimensions swapped.
