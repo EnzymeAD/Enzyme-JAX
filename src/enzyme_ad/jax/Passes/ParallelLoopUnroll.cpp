@@ -81,25 +81,27 @@ static LogicalResult generateUnrolledInterleavedLoop(
     // the induction variale we are unrolling wrt
     return dyn_cast<enzymexla::BarrierOp>(op);
   };
-  auto collectNestedBarrierOperands = [&](Operation *op) {
-    std::vector<Value> operands;
-    op->walk([&](enzymexla::BarrierOp barrier) {
-      for (auto opr : barrier->getOperands()) {
-        operands.push_back(opr);
-      }
-    });
-    return operands;
-  };
   auto nestedBarrierSyncsOverArg = [&](Operation *op, Value arg) {
-    auto oprs = collectNestedBarrierOperands(op);
-    return std::find(oprs.begin(), oprs.end(), arg) != oprs.end();
-  };
-  auto hasNestedBarrier = [&](Operation *op) {
     return op
         ->walk([&](enzymexla::BarrierOp barrier) {
-          return WalkResult::interrupt();
+          return llvm::is_contained(barrier->getOperands(), arg)
+                     ? WalkResult::interrupt()
+                     : WalkResult::advance();
         })
         .wasInterrupted();
+  };
+  DenseMap<Operation *, bool> hasNestedBarrierCache;
+  auto hasNestedBarrier = [&](Operation *op) {
+    auto it = hasNestedBarrierCache.find(op);
+    if (it != hasNestedBarrierCache.end())
+      return it->second;
+    bool result = op
+                      ->walk([&](enzymexla::BarrierOp barrier) {
+                        return WalkResult::interrupt();
+                      })
+                      .wasInterrupted();
+    hasNestedBarrierCache[op] = result;
+    return result;
   };
   auto threadIndependent = [&](Value v) -> bool {
     if (auto BA = dyn_cast<BlockArgument>(v)) {

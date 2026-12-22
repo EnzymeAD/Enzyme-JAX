@@ -350,8 +350,9 @@ static bool arePreceedingOpsFullyRecomputable(Operation *op,
   return true;
 }
 
-static bool isRecomputableAfterDistribute(Operation *op,
-                                          enzymexla::BarrierOp barrier) {
+static bool isRecomputableAfterDistribute(
+    Operation *op, enzymexla::BarrierOp barrier,
+    std::optional<ArrayRef<Operation *>> writingOps = std::nullopt) {
   // The below logic should not disagree with the logic in interchange and wrap,
   // otherwise we might cache unneeded results or wrap* will ask us to
   // distribute again if it thinks the ops we decide here are recomputable here
@@ -374,6 +375,16 @@ static bool isRecomputableAfterDistribute(Operation *op,
   // It is recomputable if nothing else may write to where it reads from from
   // after the previous barrier (begin) up to the next sync after the barrier we
   // are distributing around (end)
+  if (writingOps.has_value()) {
+    for (auto it : effects) {
+      assert(isa<MemoryEffects::Read>(it.getEffect()));
+      if (Value v = it.getValue())
+        for (Operation *wop : *writingOps)
+          if (mayWriteTo(wop, v, /*ignoreBarrier*/ true))
+            return false;
+    }
+    return true;
+  }
 
   Operation *begin = op;
   Operation *front = &barrier->getBlock()->front();
@@ -410,10 +421,34 @@ static void minCutCache(enzymexla::BarrierOp barrier,
   Graph G;
   llvm::SetVector<Operation *> NonRecomputable;
 
+  // Precompute the barrier segment [segBegin, segEnd) and its writing ops
+  // once per barrier (updating segBegin when crossing an earlier barrier).
+  Operation *segEnd = barrier;
+  while (true) {
+    segEnd = segEnd->getNextNode();
+    if (segEnd == nullptr || isa<enzymexla::BarrierOp>(segEnd))
+      break;
+  }
+  Operation *segBegin = nullptr;
+  SmallVector<Operation *> writingOps;
+  auto collectWritingOps = [&](Operation *begin) {
+    writingOps.clear();
+    for (Operation *cur = begin; cur != segEnd; cur = cur->getNextNode())
+      if (couldWrite(cur))
+        writingOps.push_back(cur);
+  };
+
   for (Operation *op = &barrier->getBlock()->front(); op != barrier;
        op = op->getNextNode()) {
+    if (isa<enzymexla::BarrierOp>(op)) {
+      segBegin = nullptr;
+      writingOps.clear();
+    } else if (!segBegin) {
+      segBegin = op;
+      collectWritingOps(segBegin);
+    }
 
-    if (!isRecomputableAfterDistribute(op, barrier))
+    if (!isRecomputableAfterDistribute(op, barrier, writingOps))
       NonRecomputable.insert(op);
 
     for (Value value : op->getResults()) {
@@ -534,7 +569,7 @@ static void findValuesUsedBelow(enzymexla::BarrierOp op,
   for (auto *A : Allocas)
     todo.emplace_back(A, A);
 
-  std::map<Operation *, SmallPtrSet<Operation *, 2>> descendants;
+  llvm::DenseMap<Operation *, SmallPtrSet<Operation *, 2>> descendants;
   while (todo.size()) {
     auto current = todo.back();
     todo.pop_back();

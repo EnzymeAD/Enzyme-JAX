@@ -183,46 +183,50 @@ static bool canBeParallelHoisted(Operation *op, Operation *scope,
       return false;
     };
 
-    std::function<bool(Operation *)> hasConflictBefore = [&](Operation *b) {
-      if (includeAfter) {
-        for (Operation &it : *b->getBlock()) {
-          if (conflicting(&it)) {
+    std::function<bool(Operation *, Operation *)> hasConflictBefore =
+        [&](Operation *b, Operation *prevChild) {
+          if (includeAfter) {
+            for (Operation &it : *b->getBlock()) {
+              if (conflicting(&it)) {
+                return true;
+              }
+            }
+          } else {
+            for (Operation *it = b->getPrevNode(); it != nullptr;
+                 it = it->getPrevNode()) {
+              if (conflicting(it)) {
+                return true;
+              }
+            }
+          }
+
+          if (b->getParentOp() == scope)
+            return false;
+          if (hasConflictBefore(b->getParentOp(), b))
             return true;
-          }
-        }
-      } else {
-        for (Operation *it = b->getPrevNode(); it != nullptr;
-             it = it->getPrevNode()) {
-          if (conflicting(it)) {
-            return true;
-          }
-        }
-      }
 
-      if (b->getParentOp() == scope)
-        return false;
-      if (hasConflictBefore(b->getParentOp()))
-        return true;
+          bool conflict = false;
+          // If the parent operation is not guaranteed to execute its
+          // (single-block) region once, walk the block, skipping the already
+          // checked child subtree.
+          if (!isa<scf::IfOp, affine::AffineIfOp, memref::AllocaScopeOp>(b))
+            b->walk([&](Operation *in) {
+              if (conflict)
+                return WalkResult::interrupt();
+              if (prevChild && in == prevChild)
+                return WalkResult::skip();
+              if (conflicting(in)) {
+                conflict = true;
+                return WalkResult::interrupt();
+              }
+              return WalkResult::advance();
+            });
 
-      bool conflict = false;
-      // If the parent operation is not guaranteed to execute its (single-block)
-      // region once, walk the block.
-      if (!isa<scf::IfOp, affine::AffineIfOp, memref::AllocaScopeOp>(b))
-        b->walk([&](Operation *in) {
-          if (conflict)
-            return WalkResult::interrupt();
-          if (conflicting(in)) {
-            conflict = true;
-            return WalkResult::interrupt();
-          }
-          return WalkResult::advance();
-        });
-
-      return conflict;
-    };
+          return conflict;
+        };
     if ((readResources.size() || writeResources.size() ||
          freeResources.size()) &&
-        hasConflictBefore(op))
+        hasConflictBefore(op, nullptr))
       return false;
   } else if (!op->hasTrait<OpTrait::HasRecursiveMemoryEffects>()) {
     LLVM_DEBUG(llvm::dbgs()
