@@ -5723,28 +5723,88 @@ static std::optional<int64_t> mapReshapeUnitDim(RankedTensorType outType,
   return sourceDim;
 }
 
-/// Returns the existing result of a same-dimension
-/// `_SPMDInternalOp_MultiRotate` call when shifting result `resultIndex` by
-/// `(lo, hi)` (`lo + hi == 0`) lands within `[right_amount, left_amount]`, or
-/// null otherwise.
-static Value lookupMultiRotateShift(stablehlo::CustomCallOp customCall,
-                                    StringRef config, int64_t resultIndex,
-                                    int64_t extent, int64_t lo, int64_t hi) {
+/// Parsed metadata for an `enzymexla.multi_rotate` op or its lowered
+/// `_SPMDInternalOp_MultiRotate` custom call.
+struct MultiRotateInfo {
+  Operation *op;
+  Value input;
+  int64_t dimension;
+  int64_t leftAmount;
+  int64_t rightAmount;
+  int64_t resultIndex;
+};
+
+/// Matches a result of `enzymexla.multi_rotate` or
+/// `_SPMDInternalOp_MultiRotate` with valid shift bounds.
+static std::optional<MultiRotateInfo> matchMultiRotate(Value v) {
+  auto result = dyn_cast<OpResult>(v);
+  if (!result)
+    return std::nullopt;
+  Operation *op = result.getOwner();
+  int64_t idx = result.getResultNumber();
+  if (auto mr = dyn_cast<enzymexla::MultiRotateOp>(op)) {
+    int64_t left = mr.getLeftAmount();
+    int64_t right = mr.getRightAmount();
+    if (left < 0 || right < 0 ||
+        left + right + 1 != static_cast<int64_t>(mr.getNumResults()))
+      return std::nullopt;
+    return MultiRotateInfo{op,   mr.getOperand(), mr.getDimension(),
+                           left, right,           idx};
+  }
+  auto cc = dyn_cast<stablehlo::CustomCallOp>(op);
+  if (!cc || cc.getNumOperands() != 1 ||
+      classifySpmdInternalOp(cc) != SpmdInternalOpKind::MultiRotate)
+    return std::nullopt;
+  auto cfg = cc->getAttrOfType<StringAttr>("backend_config");
+  if (!cfg)
+    return std::nullopt;
+  auto ccDim = parseMultiSliceConfigInt(cfg.getValue(), "dimension");
+  auto left = parseMultiSliceConfigInt(cfg.getValue(), "left_amount");
+  auto right = parseMultiSliceConfigInt(cfg.getValue(), "right_amount");
+  if (!ccDim || !left || !right || *left < 0 || *right < 0 ||
+      *left + *right + 1 != static_cast<int64_t>(cc.getNumResults()))
+    return std::nullopt;
+  return MultiRotateInfo{op, cc.getOperand(0), *ccDim, *left, *right, idx};
+}
+
+/// Returns the existing result of a same-dimension multi-rotate when shifting
+/// `info.resultIndex` by `(lo, hi)` (`lo + hi == 0`) lands within
+/// `[-rightAmount, leftAmount]`, or null otherwise.
+static Value lookupMultiRotateShift(const MultiRotateInfo &info, int64_t extent,
+                                    int64_t lo, int64_t hi) {
   if (lo + hi != 0)
     return nullptr;
-  auto leftAmount = parseMultiSliceConfigInt(config, "left_amount");
-  auto rightAmount = parseMultiSliceConfigInt(config, "right_amount");
-  if (!leftAmount || !rightAmount || *leftAmount < 0 || *rightAmount < 0 ||
-      *leftAmount + *rightAmount + 1 !=
-          static_cast<int64_t>(customCall.getNumResults()))
-    return nullptr;
-  int64_t originalShift = *leftAmount - resultIndex;
+  int64_t originalShift = info.leftAmount - info.resultIndex;
   int64_t newAmount = (((originalShift - lo) % extent) + extent) % extent;
   int64_t signedShift =
       (newAmount <= extent / 2) ? newAmount : (newAmount - extent);
-  if (signedShift < -*rightAmount || signedShift > *leftAmount)
+  if (signedShift < -info.rightAmount || signedShift > info.leftAmount)
     return nullptr;
-  return customCall.getResult(*leftAmount - signedShift);
+  return info.op->getResult(info.leftAmount - signedShift);
+}
+
+/// Reuses an existing result if rotating `operand` by `amount` along `dim`
+/// lands inside a same-dimension multi-rotate; otherwise unwraps a same-dim
+/// `RotateOp` or multi-rotate onto its base input and combines `amount`.
+static Value unwrapOrReuseRotate(Value &operand, int64_t &amount, int64_t dim,
+                                 int64_t extent) {
+  while (true) {
+    if (auto prevRot = operand.getDefiningOp<enzymexla::RotateOp>();
+        prevRot && prevRot.getDimension() == dim) {
+      operand = prevRot.getOperand();
+      amount = (((amount + prevRot.getAmount()) % extent) + extent) % extent;
+      continue;
+    }
+    if (auto info = matchMultiRotate(operand); info && info->dimension == dim) {
+      if (Value hit = lookupMultiRotateShift(*info, extent, -amount, amount))
+        return hit;
+      int64_t origShift = info->leftAmount - info->resultIndex;
+      operand = info->input;
+      amount = (((amount + origShift) % extent) + extent) % extent;
+      continue;
+    }
+    return nullptr;
+  }
 }
 
 // Moves the slices feeding the update of a DUS down to the DUS itself.
@@ -5930,6 +5990,8 @@ struct DUSSinkSlicesComm
               stablehlo::SliceOp, enzymexla::RotateOp, enzymexla::MultiSliceOp,
               stablehlo::BroadcastInDimOp, stablehlo::ReshapeOp>(op))
         return true;
+      if (auto mr = dyn_cast<enzymexla::MultiRotateOp>(op))
+        return mr.getDimension() == dim;
       if (auto cc = dyn_cast<stablehlo::CustomCallOp>(op);
           cc && cc.getNumOperands() == 1) {
         SpmdInternalOpKind kind = classifySpmdInternalOp(cc);
@@ -6021,19 +6083,41 @@ struct DUSSinkSlicesComm
         return canCheaplyShift(ms.getOperand(), dim, -na, nb - operandExtent,
                                budget, visited);
       }
+      if (auto mr = dyn_cast<enzymexla::MultiRotateOp>(op)) {
+        if (mr.getDimension() == dim) {
+          auto info = matchMultiRotate(v);
+          return info &&
+                 static_cast<bool>(lookupMultiRotateShift(*info, m, lo, hi));
+        }
+        if (--budget < 0)
+          return false;
+        return canCheaplyShift(mr.getOperand(), dim, lo, hi, budget, visited);
+      }
       if (auto cc = dyn_cast<stablehlo::CustomCallOp>(op);
           cc && cc.getNumOperands() == 1) {
         SpmdInternalOpKind kind = classifySpmdInternalOp(cc);
+        if (kind != SpmdInternalOpKind::MultiSlice &&
+            kind != SpmdInternalOpKind::MultiRotate &&
+            kind != SpmdInternalOpKind::Wrap)
+          return false;
         auto cfg = cc->getAttrOfType<StringAttr>("backend_config");
         if (!cfg)
           return false;
         auto ccDim = parseMultiSliceConfigInt(cfg.getValue(), "dimension");
-        if (!ccDim || *ccDim != dim)
+        if (!ccDim)
           return false;
+        if (*ccDim != dim) {
+          if (--budget < 0)
+            return false;
+          return canCheaplyShift(cc.getOperand(0), dim, lo, hi, budget,
+                                 visited);
+        }
+        if (kind == SpmdInternalOpKind::MultiRotate) {
+          auto info = matchMultiRotate(v);
+          return info &&
+                 static_cast<bool>(lookupMultiRotateShift(*info, m, lo, hi));
+        }
         int64_t idx = cast<OpResult>(v).getResultNumber();
-        if (kind == SpmdInternalOpKind::MultiRotate)
-          return static_cast<bool>(
-              lookupMultiRotateShift(cc, cfg.getValue(), idx, m, lo, hi));
         if (kind == SpmdInternalOpKind::MultiSlice) {
           auto starts =
               parseMultiSliceConfigList(cfg.getValue(), "start_indices");
@@ -6227,12 +6311,10 @@ struct DUSSinkSlicesComm
             // Never trade a read that moved no data for one that does.
             int64_t amount = ((na % m) + m) % m;
             Value shardingSrc = x;
-            if (auto prevRot = x.getDefiningOp<enzymexla::RotateOp>();
-                prevRot && prevRot.getDimension() == dim) {
-              x = prevRot.getOperand();
-              amount = (((amount + prevRot.getAmount()) % m) + m) % m;
-            }
-            if (amount == 0) {
+            Value reused = unwrapOrReuseRotate(x, amount, dim, m);
+            if (reused) {
+              xw = reused;
+            } else if (amount == 0) {
               xw = x;
             } else {
               if (!originMoves) {
@@ -6247,11 +6329,26 @@ struct DUSSinkSlicesComm
             na = 0;
             nb = m;
           } else {
-            // Padding an unwidenable sharded tensor along a sharded dimension
-            // turns one anchor collective into per-input sharded pads (and
-            // inflates downstream tensor shapes); only pad when unsharded.
-            if (devices > 1)
-              return nullptr;
+            // Allow fallback padding only when it requires no cross-device
+            // communication; communicating sharded pads would turn one anchor
+            // collective into per-input collectives.
+            {
+              int64_t padLo = std::max<int64_t>(0, -na),
+                      padHi = std::max<int64_t>(0, nb - m);
+              int64_t padded = m + padLo + padHi;
+              bool moves =
+                  shiftedReadMovesData(padded, na + padLo, nb - na, devices);
+              int64_t cp = (padded + devices - 1) / devices,
+                      cm = (m + devices - 1) / devices;
+              for (int64_t k = 0; k < devices && !moves; k++) {
+                int64_t r0 = std::max<int64_t>(0, k * cp - padLo);
+                int64_t r1 = std::min(m, (k + 1) * cp - padLo);
+                if (r0 < r1 && (r0 < k * cm || r1 > std::min(m, (k + 1) * cm)))
+                  moves = true;
+              }
+              if (moves)
+                return nullptr;
+            }
             Value zero = finish(stablehlo::ConstantOp::create(
                 rewriter, op->getLoc(),
                 cast<ElementsAttr>(makeAttr(
@@ -6310,16 +6407,12 @@ struct DUSSinkSlicesComm
             int64_t amount = ((delta % targetSize) + targetSize) % targetSize;
             Value rotateOperand = baseWide;
             Value shardingSource = baseWide;
-            if (auto prevRot =
-                    rotateOperand.getDefiningOp<enzymexla::RotateOp>();
-                prevRot && prevRot.getDimension() == dim) {
-              rotateOperand = prevRot.getOperand();
-              amount =
-                  (((amount + prevRot.getAmount()) % targetSize) + targetSize) %
-                  targetSize;
-            }
+            Value reused =
+                unwrapOrReuseRotate(rotateOperand, amount, dim, targetSize);
             Value res;
-            if (amount == 0) {
+            if (reused) {
+              res = reused;
+            } else if (amount == 0) {
               res = rotateOperand;
             } else {
               int64_t devices = 1;
@@ -6446,6 +6539,37 @@ struct DUSSinkSlicesComm
         limits[ms.getDimension()] += shift;
         res = widenSlice(op, ms.getOperand(), dim, starts, limits,
                          ms.getStrides(), lo, hi);
+      } else if (auto mr = dyn_cast<enzymexla::MultiRotateOp>(op)) {
+        int64_t idx = cast<OpResult>(v).getResultNumber();
+        if (mr.getDimension() == dim) {
+          auto info = matchMultiRotate(v);
+          if (!info)
+            return nullptr;
+          res = lookupMultiRotateShift(*info, ty.getDimSize(dim), lo, hi);
+          if (!res)
+            return nullptr;
+        } else {
+          Value x = widen(mr.getOperand(), dim, lo, hi);
+          if (!x)
+            return nullptr;
+          SmallVector<Type> resTys(mr.getNumResults(), newTy);
+          auto nmr = enzymexla::MultiRotateOp::create(
+              rewriter, loc, resTys, x, mr.getDimension(), mr.getLeftAmount(),
+              mr.getRightAmount());
+          if (auto shard = sdy::getShardingPerValue(mr))
+            sdy::setShardings(nmr, shard);
+          Operation *nmrOp = nmr.getOperation();
+          if (Operation *existing = findExisting(nmrOp)) {
+            rewriter.eraseOp(nmrOp);
+            nmrOp = existing;
+          } else {
+            track(nmrOp->getResult(0));
+          }
+          for (auto [j, r] : llvm::enumerate(mr.getResults()))
+            if (static_cast<int64_t>(j) != idx)
+              aliases[std::make_tuple(r, dim, lo, hi)] = nmrOp->getResult(j);
+          res = nmrOp->getResult(idx);
+        }
       } else if (auto cc = dyn_cast<stablehlo::CustomCallOp>(op);
                  cc && cc.getNumOperands() == 1) {
         SpmdInternalOpKind spmdKind = classifySpmdInternalOp(cc);
@@ -6484,8 +6608,10 @@ struct DUSSinkSlicesComm
             break;
           }
           case SpmdInternalOpKind::MultiRotate: {
-            res = lookupMultiRotateShift(cc, cfg.getValue(), idx,
-                                         ty.getDimSize(dim), lo, hi);
+            auto info = matchMultiRotate(v);
+            if (!info)
+              return nullptr;
+            res = lookupMultiRotateShift(*info, ty.getDimSize(dim), lo, hi);
             if (!res)
               return nullptr;
             break;

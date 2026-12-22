@@ -103,11 +103,35 @@ func.func @fold_shifted_iota_and_dedup_zero_ops(
 
 // -----
 
-// An unwidenable sharded input of narrower extent must not fall back to a
-// sharded pad inside widenSlice, which would multiply collectives across
-// inputs instead of keeping the single anchor DUS.
+// An unwidenable sharded input whose fallback pad would move data across
+// shards (here low=2, high=0 shifts shard 0's row 6 onto shard 1) must not
+// fall back to a communicating sharded pad inside widenSlice.
 sdy.mesh @mesh = <["x"=2]>
 func.func @no_sharded_fallback_pad(
+    %dst: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %narrow: tensor<14xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %wide: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<16xf32> {
+  %c2 = stablehlo.constant dense<2> : tensor<i32>
+  %s0 = stablehlo.slice %narrow [0:14] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<14xf32>) -> tensor<14xf32>
+  %s1 = stablehlo.slice %wide [2:16] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<14xf32>
+  %u = stablehlo.add %s0, %s1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<14xf32>
+  %d = stablehlo.dynamic_update_slice %dst, %u, %c2 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>, tensor<14xf32>, tensor<i32>) -> tensor<16xf32>
+  return %d : tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @no_sharded_fallback_pad
+// CHECK-NOT: stablehlo.pad
+// CHECK: %[[U:.+]] = stablehlo.add %{{.+}}, %{{.+}} : tensor<14xf32>
+// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[U]]
+// CHECK-NEXT: return %[[D]]
+
+// -----
+
+// A sharded fallback pad that is purely local to each shard (low=1, high=1
+// maps [0:7) -> [1:8) on shard 0 and [7:14) -> [8:15) on shard 1 with zero
+// cross-device communication) is allowed so the anchor collective is avoided.
+sdy.mesh @mesh = <["x"=2]>
+func.func @allow_local_sharded_fallback_pad(
     %dst: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
     %narrow: tensor<14xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
     %wide: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<16xf32> {
@@ -119,11 +143,12 @@ func.func @no_sharded_fallback_pad(
   return %d : tensor<16xf32>
 }
 
-// CHECK-LABEL: func.func @no_sharded_fallback_pad
-// CHECK-NOT: stablehlo.pad
-// CHECK: %[[U:.+]] = stablehlo.add %{{.+}}, %{{.+}} : tensor<14xf32>
-// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[U]]
-// CHECK-NEXT: return %[[D]]
+// CHECK-LABEL: func.func @allow_local_sharded_fallback_pad
+// CHECK: %[[PAD:.+]] = stablehlo.pad %arg1, %{{.+}}, low = [1], high = [1], interior = [0]
+// CHECK: %[[ADD:.+]] = stablehlo.add %[[PAD]], %arg2
+// CHECK: %[[SLICE:.+]] = stablehlo.slice %[[ADD]] [1:15]
+// CHECK: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[SLICE]]
+// CHECK: return %[[D]]
 
 // -----
 
