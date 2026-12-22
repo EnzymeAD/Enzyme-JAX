@@ -9347,10 +9347,54 @@ struct ReshapeEmptyBroadcast final
 // singleton dims, we can avoid constructing those dims in the first place.
 //
 // The broadcast also produces the result of a reshape that keeps every dim
-// that a dim of the broadcast operand maps to.
+// that a dim of the broadcast operand maps to. A reshape that regroups dims
+// of the broadcast operand among themselves moves to the operand.
 struct ReshapeBroadcast final
     : CheckedOpRewritePattern<stablehlo::ReshapeOp, ReshapeBroadcast> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
+
+  /// Computes the shape to reshape the operand of `bcast` to, and the
+  /// dimensions to broadcast that along, to get the reshape of `bcast` to
+  /// `outputShape` that `groups` describes. The operand loses its unit
+  /// dimensions, which hold no data. Fails if the reshape regroups a
+  /// dimension that holds a non-unit operand dimension with anything but the
+  /// operand dimensions that follow that one.
+  static LogicalResult regroupOperandDims(
+      stablehlo::BroadcastInDimOp bcast, ArrayRef<ReshapeDimGroup> groups,
+      ArrayRef<int64_t> outputShape, SmallVectorImpl<int64_t> &newOperandShape,
+      SmallVectorImpl<int64_t> &newBroadcastDims) {
+    auto operandType = bcast.getOperand().getType();
+    if (!operandType.hasStaticShape())
+      return failure();
+
+    // The position, among the non-unit operand dimensions, of the one that
+    // each dimension of the broadcast holds.
+    SmallVector<int64_t> positions(bcast.getType().getRank(), -1);
+    int64_t numPositions = 0;
+    for (auto [operandDim, dim] :
+         llvm::enumerate(bcast.getBroadcastDimensions()))
+      if (operandType.getDimSize(operandDim) != 1)
+        positions[dim] = numPositions++;
+
+    // The group that starts at each position.
+    SmallVector<const ReshapeDimGroup *> groupAt(numPositions, nullptr);
+    for (const ReshapeDimGroup &group : groups) {
+      int64_t first = positions[group.inputDims[0]];
+      for (auto [i, dim] : llvm::enumerate(group.inputDims))
+        if (positions[dim] != (first == -1 ? -1 : first + (int64_t)i))
+          return failure();
+      if (first != -1)
+        groupAt[first] = &group;
+    }
+
+    for (int64_t position = 0; position < numPositions;
+         position += groupAt[position]->inputDims.size())
+      for (int64_t dim : groupAt[position]->outputDims) {
+        newOperandShape.push_back(outputShape[dim]);
+        newBroadcastDims.push_back(dim);
+      }
+    return success();
+  }
 
   LogicalResult matchAndRewriteImpl(stablehlo::ReshapeOp op,
                                     PatternRewriter &rewriter) const {
@@ -9384,6 +9428,32 @@ struct ReshapeBroadcast final
         if (auto shard = sdy::getShardingPerValue(op))
           sdy::setShardings(newBcast, shard);
         rewriter.replaceOp(op, newBcast);
+        return success();
+      }
+
+      // It may also regroup dimensions of the broadcast operand among
+      // themselves: the operand is reshaped that way before the broadcast,
+      // where the reshape handles fewer elements and meets the reshapes that
+      // produced the operand.
+      SmallVector<int64_t> newOperandShape;
+      newBroadcastDims.clear();
+      if (succeeded(regroupOperandDims(bcast, *groups, op.getType().getShape(),
+                                       newOperandShape, newBroadcastDims))) {
+        Operation *replacement;
+        if (ArrayRef<int64_t>(newOperandShape) == op.getType().getShape() &&
+            isIotaRange(newBroadcastDims)) {
+          replacement = stablehlo::ReshapeOp::create(
+              rewriter, op.getLoc(), op.getType(), bcast.getOperand());
+        } else {
+          Value newOperand = stablehlo::ReshapeOpCreate(
+              rewriter, op.getLoc(), bcast.getOperand(), newOperandShape);
+          replacement = stablehlo::BroadcastInDimOp::create(
+              rewriter, op.getLoc(), op.getType(), newOperand,
+              newBroadcastDims);
+        }
+        if (auto shard = sdy::getShardingPerValue(op))
+          sdy::setShardings(replacement, shard);
+        rewriter.replaceOp(op, replacement->getResult(0));
         return success();
       }
     }
@@ -9556,8 +9626,11 @@ struct BroadcastReshape final
       }
     }
 
-    rewriter.replaceOpWithNewOp<stablehlo::BroadcastInDimOp>(
-        op, op.getType(), reshape.getOperand(), dims);
+    auto newBcast = stablehlo::BroadcastInDimOp::create(
+        rewriter, op.getLoc(), op.getType(), reshape.getOperand(), dims);
+    if (auto shard = sdy::getShardingPerValue(op))
+      sdy::setShardings(newBcast, shard);
+    rewriter.replaceOp(op, newBcast);
     return success();
   }
 };
@@ -20965,7 +21038,7 @@ struct SelectPadToDUS final
   LogicalResult matchAndRewriteImpl(stablehlo::SelectOp selectOp,
                                     PatternRewriter &rewriter) const {
     auto pad = selectOp.getPred().getDefiningOp<stablehlo::PadOp>();
-    if (!pad)
+    if (!pad || anyPadSizesNegative(pad))
       return failure();
     Value trueTensor = selectOp.getOnTrue();
     Value falseTensor = selectOp.getOnFalse();

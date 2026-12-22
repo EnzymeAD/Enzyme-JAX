@@ -5197,6 +5197,10 @@ SmallVector<Value> computeBatchedStartIndices(Operation *op, OpBuilder &builder,
                                               SmallVector<Value> startIndices,
                                               IRMapping &mapper,
                                               ArrayRef<int64_t> batchSizes) {
+  if (startIndices.empty())
+    return SmallVector<Value>(batchSizes.size(),
+                              makeI64Constant(op->getLoc(), builder, 0));
+
   auto startIndicesType = cast<RankedTensorType>(startIndices[0].getType());
   auto startIndicesElemType = startIndicesType.getElementType();
   auto zeroStart =
@@ -5462,13 +5466,6 @@ struct SHLOPadOpBatchInterface
                                   ArrayRef<int64_t> batchSizes) const {
     auto op = cast<stablehlo::PadOp>(src);
 
-    auto batchedPadValue = mapper.lookup(op.getPaddingValue());
-    auto scalarPadValue =
-        getScalarValue(batchedPadValue.getDefiningOp(), builder);
-    if (!scalarPadValue) {
-      return genericCreateBatch(src, builder, mapper, batchSizes);
-    }
-
     int64_t nBatches = batchSizes.size();
     SmallVector<int64_t> newLow(nBatches, 0);
     newLow.append(op.getEdgePaddingLow().begin(), op.getEdgePaddingLow().end());
@@ -5479,13 +5476,56 @@ struct SHLOPadOpBatchInterface
     newInterior.append(op.getInteriorPadding().begin(),
                        op.getInteriorPadding().end());
 
-    auto newPadOp = stablehlo::PadOp::create(
-        builder, op.getLoc(), mapper.lookup(op.getOperand()), scalarPadValue,
-        builder.getDenseI64ArrayAttr(newLow),
-        builder.getDenseI64ArrayAttr(newHigh),
-        builder.getDenseI64ArrayAttr(newInterior));
+    auto lowAttr = builder.getDenseI64ArrayAttr(newLow);
+    auto highAttr = builder.getDenseI64ArrayAttr(newHigh);
+    auto interiorAttr = builder.getDenseI64ArrayAttr(newInterior);
 
-    mapper.map(src->getResult(0), newPadOp.getResult());
+    Location loc = op.getLoc();
+    Value batchedOperand = mapper.lookup(op.getOperand());
+    Value batchedPadValue = mapper.lookup(op.getPaddingValue());
+    if (Value scalarPadValue =
+            getScalarValue(batchedPadValue.getDefiningOp(), builder)) {
+      auto newPadOp =
+          stablehlo::PadOp::create(builder, loc, batchedOperand, scalarPadValue,
+                                   lowAttr, highAttr, interiorAttr);
+      mapper.map(src->getResult(0), newPadOp.getResult());
+      return success();
+    }
+
+    auto batchedOperandTy = cast<RankedTensorType>(batchedOperand.getType());
+    auto batchedResTy =
+        cast<RankedTensorType>(applyBatchSizes(op.getType(), batchSizes));
+    Type elemTy = batchedResTy.getElementType();
+    if (!batchedOperandTy.hasStaticShape() || !batchedResTy.hasStaticShape() ||
+        (!elemTy.isIntOrFloat() && !isa<ComplexType>(elemTy)))
+      return failure();
+
+    auto scalarTy = RankedTensorType::get({}, elemTy);
+    Value zero = stablehlo::ConstantOp::create(
+        builder, loc,
+        cast<ElementsAttr>(
+            cast<AutoDiffTypeInterface>(scalarTy).createNullAttr()));
+    Value padded = stablehlo::PadOp::create(builder, loc, batchedOperand, zero,
+                                            lowAttr, highAttr, interiorAttr);
+
+    SmallVector<int64_t> padBcastDims(nBatches);
+    std::iota(padBcastDims.begin(), padBcastDims.end(), 0);
+    Value bcastPadVal = stablehlo::BroadcastInDimOp::create(
+        builder, loc, batchedResTy, batchedPadValue,
+        builder.getDenseI64ArrayAttr(padBcastDims));
+
+    Type i1Ty = builder.getI1Type();
+    auto maskInTy = RankedTensorType::get(batchedOperandTy.getShape(), i1Ty);
+    Value trueMask = stablehlo::ConstantOp::create(
+        builder, loc, DenseElementsAttr::get(maskInTy, true));
+    Value falseScalar = stablehlo::ConstantOp::create(
+        builder, loc,
+        DenseElementsAttr::get(RankedTensorType::get({}, i1Ty), false));
+    Value batchedMask = stablehlo::PadOp::create(
+        builder, loc, trueMask, falseScalar, lowAttr, highAttr, interiorAttr);
+    Value selected = stablehlo::SelectOp::create(builder, loc, batchedMask,
+                                                 padded, bcastPadVal);
+    mapper.map(src->getResult(0), selected);
     return success();
   }
 };

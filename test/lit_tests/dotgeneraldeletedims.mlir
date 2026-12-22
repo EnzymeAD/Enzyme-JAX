@@ -24,7 +24,7 @@ module {
 }
 
 // CHECK-LABEL: func.func @covariance
-// CHECK:      %6 = stablehlo.dot_general %5, %5, batching_dims = [2] x [2], contracting_dims = [0] x [0] : (tensor<2048x128x1xf32>, tensor<2048x128x1xf32>) -> tensor<1x128x128xf32>
+// CHECK:      %6 = stablehlo.dot_general %5, %5, contracting_dims = [0] x [0] {enzymexla.symmetric_matrix = [#enzymexla.guaranteed<GUARANTEED>]} : (tensor<2048x128xf32>, tensor<2048x128xf32>) -> tensor<128x128xf32>
 
 module {
   func.func @syrk(%arg0: tensor<f32>, %arg1: tensor<f32>, %arg2: tensor<2048x2048xf32>, %arg3: tensor<2048x2048xf32>) -> tensor<2048x2048xf32> {
@@ -45,4 +45,4 @@ module {
 }
 
 // CHECK-LABEL: func.func @syrk
-// CHECK:    %0 = stablehlo.dot_general %arg2, %arg2, contracting_dims = [0] x [0] : (tensor<2048x2048xf32>, tensor<2048x2048xf32>) -> tensor<2048x2048xf32>
+// CHECK:    %1 = stablehlo.dot_general %arg2, %arg2, contracting_dims = [0] x [0] : (tensor<2048x2048xf32>, tensor<2048x2048xf32>) -> tensor<2048x2048xf32>
