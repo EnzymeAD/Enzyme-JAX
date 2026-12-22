@@ -42,8 +42,10 @@ namespace {
 // Rewrite 'tessera.define' -> 'llvm.func'
 class DefineOpRewrite final : public OpRewritePattern<tessera::DefineOp> {
 public:
-  DefineOpRewrite(LLVMTypeConverter &typeConverter, MLIRContext *ctx)
-      : OpRewritePattern(ctx), typeConverter(typeConverter) {}
+  DefineOpRewrite(LLVMTypeConverter &typeConverter, MLIRContext *ctx,
+                  SymbolTable &symbolTable)
+      : OpRewritePattern(ctx), typeConverter(typeConverter),
+        symbolTable(symbolTable) {}
 
   LogicalResult matchAndRewrite(tessera::DefineOp defineOp,
                                 PatternRewriter &rewriter) const override {
@@ -95,19 +97,23 @@ public:
                                   funcOp.end());
     }
 
+    symbolTable.remove(defineOp);
     rewriter.eraseOp(defineOp);
+    symbolTable.insert(funcOp);
 
     return success();
   }
 
 private:
   LLVMTypeConverter &typeConverter;
+  SymbolTable &symbolTable;
 };
 
 // Rewrite 'tessera.call' -> 'llvm.call'
 class CallOpRewrite final : public OpRewritePattern<tessera::CallOp> {
 public:
-  using OpRewritePattern<tessera::CallOp>::OpRewritePattern;
+  CallOpRewrite(MLIRContext *ctx, SymbolTable &symbolTable)
+      : OpRewritePattern(ctx), symbolTable(symbolTable) {}
 
   LogicalResult matchAndRewrite(tessera::CallOp callOp,
                                 PatternRewriter &rewriter) const override {
@@ -116,8 +122,7 @@ public:
     if (!calleeAttr)
       return failure();
 
-    auto callee = SymbolTable::lookupSymbolIn(
-        callOp->getParentOfType<ModuleOp>(), calleeAttr);
+    auto callee = symbolTable.lookup(calleeAttr.getAttr());
 
     auto defineOp = dyn_cast_or_null<tessera::DefineOp>(callee);
     if (!defineOp)
@@ -330,6 +335,9 @@ public:
 
     return success();
   }
+
+private:
+  SymbolTable &symbolTable;
 };
 
 // Rewrite 'tessera.return' -> 'llvm.return'
@@ -356,11 +364,13 @@ struct TesseraToLLVMPass
 
   void runOnOperation() override {
     MLIRContext *ctx = &getContext();
+    SymbolTable symbolTable(getOperation());
     LLVMTypeConverter typeConverter(ctx);
     RewritePatternSet patterns(ctx);
 
-    patterns.add<DefineOpRewrite>(typeConverter, ctx);
-    patterns.add<CallOpRewrite, ReturnOpRewrite>(ctx);
+    patterns.add<DefineOpRewrite>(typeConverter, ctx, symbolTable);
+    patterns.add<CallOpRewrite>(ctx, symbolTable);
+    patterns.add<ReturnOpRewrite>(ctx);
 
     if (failed(applyPatternsGreedily(
             getOperation(), std::move(patterns),
