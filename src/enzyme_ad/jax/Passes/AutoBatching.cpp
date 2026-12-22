@@ -22,6 +22,7 @@
 #include "llvm/ADT/TypeSwitch.h"
 
 #include <algorithm>
+#include <limits>
 #include <llvm/ADT/STLExtras.h>
 #include <numeric>
 #include <tuple>
@@ -1354,11 +1355,11 @@ static bool matchLoopConstantInt(stablehlo::WhileOp whileOp, Value v,
          matchPattern(outerValue, m_ConstantInt(&constVal));
 }
 
-static DUSDimWriteInfo
-classifyDUSDim(stablehlo::DynamicUpdateSliceOp dusOp, int64_t dim,
-               stablehlo::WhileOp whileOp, WhileLoopInfo &info,
-               int64_t indirectDim = -1,
-               std::pair<int64_t, int64_t> indirectMinMax = {0, 0}) {
+static DUSDimWriteInfo classifyDUSDim(
+    stablehlo::DynamicUpdateSliceOp dusOp, int64_t dim,
+    stablehlo::WhileOp whileOp, WhileLoopInfo &info,
+    const DenseMap<int64_t, std::pair<int64_t, int64_t>> *indirectBounds =
+        nullptr) {
   DUSDimWriteInfo result;
   auto operandTy = dyn_cast<RankedTensorType>(dusOp.getOperand().getType());
   auto updateTy = dyn_cast<RankedTensorType>(dusOp.getUpdate().getType());
@@ -1375,12 +1376,14 @@ classifyDUSDim(stablehlo::DynamicUpdateSliceOp dusOp, int64_t dim,
   result.width = width;
   int64_t maxStart = dimSize - width;
 
-  if (dim == indirectDim) {
-    result.kind = DUSDimWriteInfo::Kind::Indirect;
-    result.minIdx = indirectMinMax.first;
-    result.maxEnd = indirectMinMax.second + width;
-    result.inBounds = true;
-    return result;
+  if (indirectBounds) {
+    if (auto it = indirectBounds->find(dim); it != indirectBounds->end()) {
+      result.kind = DUSDimWriteInfo::Kind::Indirect;
+      result.minIdx = it->second.first;
+      result.maxEnd = it->second.second + width;
+      result.inBounds = true;
+      return result;
+    }
   }
 
   Value startIdx = dusOp.getStartIndices()[dim];
@@ -1399,20 +1402,18 @@ classifyDUSDim(stablehlo::DynamicUpdateSliceOp dusOp, int64_t dim,
     return result;
   }
 
-  const auto &affineIndexInfo = info.getAffineIndexInfo();
-  auto it = affineIndexInfo.find(startIdx);
-  if (it != affineIndexInfo.end() && info.isConstant()) {
+  if (auto idxInfo = info.getAffineIndexInfo(startIdx);
+      idxInfo && info.isConstant()) {
     int64_t numIters = info.getConstantNumIters();
     if (numIters <= 0) {
       return result;
     }
     int64_t lb = info.getConstantStart().value();
     int64_t step = info.getConstantStep().value();
-    const auto &idxInfo = it->second;
     unsigned w = std::max<unsigned>(
-        {256, idxInfo.scale.getBitWidth(), idxInfo.offset.getBitWidth()});
-    llvm::APInt scale = idxInfo.scale.sext(w);
-    llvm::APInt offset = idxInfo.offset.sext(w);
+        {256, idxInfo->scale.getBitWidth(), idxInfo->offset.getBitWidth()});
+    llvm::APInt scale = idxInfo->scale.sext(w);
+    llvm::APInt offset = idxInfo->offset.sext(w);
     llvm::APInt stride = scale * llvm::APInt(w, step, true);
     llvm::APInt base = scale * llvm::APInt(w, lb, true) + offset;
     llvm::APInt last = base + stride * llvm::APInt(w, numIters - 1, true);
@@ -1509,8 +1510,8 @@ static bool dimsHaveNoCrossIterConflict(const DUSDimWriteInfo &a,
 static bool
 canReorderDUSChain(ArrayRef<stablehlo::DynamicUpdateSliceOp> chain,
                    stablehlo::WhileOp whileOp, WhileLoopInfo &info,
-                   ArrayRef<std::pair<int64_t, std::pair<int64_t, int64_t>>>
-                       indirectInfo = {}) {
+                   ArrayRef<DenseMap<int64_t, std::pair<int64_t, int64_t>>>
+                       indirectBounds = {}) {
   if (chain.size() <= 1) {
     return true;
   }
@@ -1526,14 +1527,11 @@ canReorderDUSChain(ArrayRef<stablehlo::DynamicUpdateSliceOp> chain,
   auto rank = cast<RankedTensorType>(firstDus.getOperand().getType()).getRank();
   SmallVector<SmallVector<DUSDimWriteInfo>> writeInfos(chain.size());
   for (auto [m, dusOp] : llvm::enumerate(chain)) {
-    int64_t indirectDim = m < indirectInfo.size() ? indirectInfo[m].first : -1;
-    std::pair<int64_t, int64_t> indirectMinMax =
-        m < indirectInfo.size() ? indirectInfo[m].second
-                                : std::pair<int64_t, int64_t>{0, 0};
+    const DenseMap<int64_t, std::pair<int64_t, int64_t>> *bounds =
+        m < indirectBounds.size() ? &indirectBounds[m] : nullptr;
     writeInfos[m].reserve(rank);
     for (int64_t d = 0; d < rank; ++d) {
-      writeInfos[m].push_back(
-          classifyDUSDim(dusOp, d, whileOp, info, indirectDim, indirectMinMax));
+      writeInfos[m].push_back(classifyDUSDim(dusOp, d, whileOp, info, bounds));
     }
   }
 
@@ -1553,6 +1551,636 @@ canReorderDUSChain(ArrayRef<stablehlo::DynamicUpdateSliceOp> chain,
     }
   }
   return true;
+}
+
+// Per-dimension classification of a DynamicUpdateSliceOp inside a constant-trip
+// while loop for hoisting to a contiguous DUS or a unique-indices scatter.
+struct DUSDimPlan {
+  enum class Kind { Invariant, Affine, Indirect };
+  Kind kind = Kind::Invariant;
+  int64_t dim = -1;
+  int64_t operandSize = 0;
+  int64_t updateSize = 0;
+  int64_t maxStart = 0;
+
+  // True when every iteration's start index along this dimension is statically
+  // proven to lie in [0, maxStart], so scatter does not need an explicit clamp.
+  bool inBounds = false;
+
+  // Kind::Invariant
+  bool isKnownZero = false;
+  Value invariantOuterValue = nullptr;
+  SmallVector<Operation *, 0> invariantCanBeHoisted;
+
+  // Kind::Affine: unclamped s(t) = stride * t + base for t in [0, numIters-1].
+  llvm::APInt stride = llvm::APInt(256, 0, true);
+  llvm::APInt base = llvm::APInt(256, 0, true);
+  // True when inBounds && |stride| >= updateSize: this single dimension alone
+  // guarantees pairwise disjoint writes across all iterations.
+  bool isSeparating = false;
+
+  // Kind::Indirect: start index comes from a hoistable dynamic_slice.
+  stablehlo::DynamicSliceOp indexSlice = nullptr;
+  Value indexTableOuterValue = nullptr;
+  SmallVector<Operation *, 0> indexTableCanBeHoisted;
+  SmallVector<int64_t, 2> indexInductionDims;
+  bool needsConvert = false;
+  bool hasStaticClampedValues = false;
+  SmallVector<int64_t, 0> staticClampedValues;
+  bool hasStaticMinMax = false;
+  std::pair<int64_t, int64_t> indirectMinMax = {0, 0};
+};
+
+struct DUSIndexingPlan {
+  SmallVector<DUSDimPlan, 4> dimPlans;
+  SmallVector<int64_t> dusInductionVarDims;
+  SmallVector<int64_t> insertedWindowDims;
+  DenseMap<int64_t, std::pair<int64_t, int64_t>> indirectBounds;
+  bool hasIndirect = false;
+};
+
+static constexpr int64_t kMaxStaticTupleCheckIters = int64_t(1) << 20;
+
+static bool unwrapIndirectIndexSlice(Value startIndex,
+                                     stablehlo::DynamicSliceOp &indexSlice,
+                                     bool &needsConvert) {
+  needsConvert = false;
+  Value cur = startIndex;
+  while (true) {
+    if (auto reshape = cur.getDefiningOp<stablehlo::ReshapeOp>()) {
+      auto inTy = dyn_cast<RankedTensorType>(reshape.getOperand().getType());
+      if (!inTy || !inTy.hasStaticShape() || inTy.getNumElements() != 1)
+        return false;
+      cur = reshape.getOperand();
+      continue;
+    }
+    if (auto convert = cur.getDefiningOp<stablehlo::ConvertOp>()) {
+      auto inTy = dyn_cast<RankedTensorType>(convert.getOperand().getType());
+      auto outTy = dyn_cast<RankedTensorType>(convert.getType());
+      if (!inTy || !outTy || !isa<IntegerType>(inTy.getElementType()) ||
+          !isa<IntegerType>(outTy.getElementType()))
+        return false;
+      auto inInt = cast<IntegerType>(inTy.getElementType());
+      auto outInt = cast<IntegerType>(outTy.getElementType());
+      if (inInt.isInteger(1) || outInt.isInteger(1) || needsConvert)
+        return false;
+      needsConvert = true;
+      cur = convert.getOperand();
+      continue;
+    }
+    break;
+  }
+  indexSlice = cur.getDefiningOp<stablehlo::DynamicSliceOp>();
+  if (!indexSlice)
+    return false;
+  auto sliceTy = dyn_cast<RankedTensorType>(indexSlice.getType());
+  if (!sliceTy || !sliceTy.hasStaticShape() || sliceTy.getNumElements() != 1)
+    return false;
+  auto sliceInt = dyn_cast<IntegerType>(sliceTy.getElementType());
+  if (!sliceInt || sliceInt.isInteger(1))
+    return false;
+  return true;
+}
+
+// Clamps an APInt element (interpreted according to `intTy` signedness) to
+// [0, maxStart], setting `inBounds` to whether the unclamped value was already
+// in [0, maxStart].
+static int64_t clampIndexAPInt(const llvm::APInt &raw, IntegerType intTy,
+                               int64_t maxStart, bool &inBounds) {
+  unsigned w = std::max<unsigned>(256, raw.getBitWidth() + 1);
+  llvm::APInt v = intTy.isUnsigned() ? raw.zext(w) : raw.sext(w);
+  llvm::APInt zero(w, 0, true);
+  llvm::APInt maxStartAP(w, maxStart, true);
+  inBounds = v.sge(zero) && v.sle(maxStartAP);
+  llvm::APInt clamped =
+      v.slt(zero) ? zero : (v.sgt(maxStartAP) ? maxStartAP : v);
+  return clamped.getSExtValue();
+}
+
+// Evaluates a constant-table indirect index slice for every loop iteration
+// t in [0, numIters - 1], populating clamped values, in-bounds proof, and
+// [min, max] bounds on `dimPlan`.
+static void tryEvaluateConstantIndexSlice(DUSDimPlan &dimPlan,
+                                          IntegerType dstIntTy,
+                                          stablehlo::WhileOp whileOp,
+                                          WhileLoopInfo &info) {
+  Value tableVal = dimPlan.indexTableOuterValue
+                       ? dimPlan.indexTableOuterValue
+                       : dimPlan.indexSlice.getOperand();
+  DenseElementsAttr tableAttr;
+  if (!matchPattern(tableVal, m_Constant(&tableAttr)))
+    return;
+  auto tableTy = dyn_cast<RankedTensorType>(tableVal.getType());
+  if (!tableTy || !tableTy.hasStaticShape())
+    return;
+  auto srcIntTy = dyn_cast<IntegerType>(tableTy.getElementType());
+  if (!srcIntTy || srcIntTy.isInteger(1))
+    return;
+
+  auto convertAndClamp = [&](llvm::APInt raw, bool &iterInBounds) -> int64_t {
+    if (dimPlan.needsConvert) {
+      raw = srcIntTy.isUnsigned() ? raw.zextOrTrunc(dstIntTy.getWidth())
+                                  : raw.sextOrTrunc(dstIntTy.getWidth());
+    }
+    return clampIndexAPInt(raw, dstIntTy, dimPlan.maxStart, iterInBounds);
+  };
+
+  int64_t numIters = info.getConstantNumIters();
+  if (tableAttr.isSplat()) {
+    bool iterInBounds = false;
+    int64_t c =
+        convertAndClamp(tableAttr.getSplatValue<llvm::APInt>(), iterInBounds);
+    dimPlan.inBounds = iterInBounds;
+    dimPlan.hasStaticMinMax = true;
+    dimPlan.indirectMinMax = {c, c};
+    if (numIters == 1) {
+      dimPlan.staticClampedValues = {c};
+      dimPlan.hasStaticClampedValues = true;
+    }
+    return;
+  }
+
+  if (numIters > kMaxStaticTupleCheckIters)
+    return;
+
+  auto tableShape = tableTy.getShape();
+  int64_t tableRank = tableTy.getRank();
+  if (tableRank == 0 ||
+      llvm::any_of(tableShape, [](int64_t s) { return s <= 0; }))
+    return;
+
+  int64_t lb = info.getConstantStart().value();
+  int64_t step = info.getConstantStep().value();
+
+  SmallVector<llvm::APInt> dimBases;
+  SmallVector<llvm::APInt> dimStrides;
+  dimBases.reserve(tableRank);
+  dimStrides.reserve(tableRank);
+  for (int64_t j = 0; j < tableRank; ++j) {
+    Value idxStart = dimPlan.indexSlice.getStartIndices()[j];
+    if (llvm::is_contained(dimPlan.indexInductionDims, j)) {
+      auto idxInfo = info.getAffineIndexInfo(idxStart);
+      if (!idxInfo)
+        return;
+      unsigned w = std::max<unsigned>(
+          {256, idxInfo->scale.getBitWidth(), idxInfo->offset.getBitWidth()});
+      llvm::APInt scale = idxInfo->scale.sext(w);
+      llvm::APInt offset = idxInfo->offset.sext(w);
+      dimStrides.push_back(scale * llvm::APInt(w, step, true));
+      dimBases.push_back(scale * llvm::APInt(w, lb, true) + offset);
+    } else {
+      llvm::APInt constIdx;
+      if (!matchLoopConstantInt(whileOp, idxStart, constIdx))
+        return;
+      auto idxIntTy = cast<IntegerType>(
+          cast<RankedTensorType>(idxStart.getType()).getElementType());
+      unsigned w = std::max<unsigned>(256, constIdx.getBitWidth() + 1);
+      llvm::APInt base =
+          idxIntTy.isUnsigned() ? constIdx.zext(w) : constIdx.sext(w);
+      dimStrides.push_back(llvm::APInt(w, 0, true));
+      dimBases.push_back(base);
+    }
+  }
+
+  SmallVector<int64_t> tableStrides(tableRank, 1);
+  for (int64_t j = tableRank - 2; j >= 0; --j)
+    tableStrides[j] = tableStrides[j + 1] * tableShape[j + 1];
+
+  auto values = tableAttr.getValues<llvm::APInt>();
+  dimPlan.staticClampedValues.reserve(numIters);
+  bool allInBounds = true;
+  int64_t minVal = std::numeric_limits<int64_t>::max();
+  int64_t maxVal = std::numeric_limits<int64_t>::min();
+
+  for (int64_t t = 0; t < numIters; ++t) {
+    int64_t flatIdx = 0;
+    for (int64_t j = 0; j < tableRank; ++j) {
+      unsigned w = dimBases[j].getBitWidth();
+      llvm::APInt pos = dimBases[j] + dimStrides[j] * llvm::APInt(w, t, true);
+      llvm::APInt zero(w, 0, true);
+      llvm::APInt maxPos(w, tableShape[j] - 1, true);
+      llvm::APInt clampedPos =
+          pos.slt(zero) ? zero : (pos.sgt(maxPos) ? maxPos : pos);
+      flatIdx += clampedPos.getSExtValue() * tableStrides[j];
+    }
+    bool iterInBounds = false;
+    int64_t c = convertAndClamp(values[flatIdx], iterInBounds);
+    allInBounds &= iterInBounds;
+    minVal = std::min(minVal, c);
+    maxVal = std::max(maxVal, c);
+    dimPlan.staticClampedValues.push_back(c);
+  }
+
+  dimPlan.inBounds = allInBounds;
+  dimPlan.hasStaticMinMax = true;
+  dimPlan.indirectMinMax = {minVal, maxVal};
+  dimPlan.hasStaticClampedValues = true;
+}
+
+// Returns true iff we can prove at compile time that every iteration
+// t in [0, numIters - 1] writes a pairwise disjoint region of the destination
+// tensor.
+static bool proveDUSIterationsDisjoint(ArrayRef<DUSDimPlan> dimPlans,
+                                       int64_t numIters) {
+  if (numIters <= 1)
+    return true;
+
+  // Fast O(rank) proof: any single affine dimension that stays in-bounds and
+  // advances by at least its window width separates every pair of iterations,
+  // regardless of what the other dimensions hold (constant or traced).
+  for (const auto &dp : dimPlans) {
+    if (dp.kind == DUSDimPlan::Kind::Affine && dp.isSeparating)
+      return true;
+  }
+
+  if (numIters > kMaxStaticTupleCheckIters)
+    return false;
+
+  // Joint tuple proof over all compile-time-known varying dimensions
+  // (constant indirect tables and affine dimensions). Two boxes are disjoint
+  // along dimension d whenever their clamped starts differ and either
+  // updateSize == 1 or all clamped starts are congruent modulo updateSize.
+  SmallVector<SmallVector<int64_t>> staticCols;
+  for (const auto &dp : dimPlans) {
+    SmallVector<int64_t> col;
+    if (dp.kind == DUSDimPlan::Kind::Indirect && dp.hasStaticClampedValues) {
+      col.assign(dp.staticClampedValues.begin(), dp.staticClampedValues.end());
+    } else if (dp.kind == DUSDimPlan::Kind::Affine && !dp.stride.isZero()) {
+      col.reserve(numIters);
+      unsigned w = std::max(dp.base.getBitWidth(), dp.stride.getBitWidth());
+      llvm::APInt base = dp.base.sext(w);
+      llvm::APInt stride = dp.stride.sext(w);
+      llvm::APInt zero(w, 0, true);
+      llvm::APInt maxStartAP(w, dp.maxStart, true);
+      for (int64_t t = 0; t < numIters; ++t) {
+        llvm::APInt v = base + stride * llvm::APInt(w, t, true);
+        llvm::APInt c =
+            v.slt(zero) ? zero : (v.sgt(maxStartAP) ? maxStartAP : v);
+        col.push_back(c.getSExtValue());
+      }
+    } else {
+      continue;
+    }
+
+    if (dp.updateSize > 1) {
+      int64_t rem = col[0] % dp.updateSize;
+      bool aligned = llvm::all_of(
+          col, [&](int64_t v) { return (v % dp.updateSize) == rem; });
+      if (!aligned)
+        continue;
+    }
+    staticCols.push_back(std::move(col));
+  }
+
+  if (staticCols.empty())
+    return false;
+
+  SmallVector<int64_t> order(numIters);
+  std::iota(order.begin(), order.end(), 0);
+  llvm::sort(order, [&](int64_t a, int64_t b) {
+    for (const auto &col : staticCols) {
+      if (col[a] != col[b])
+        return col[a] < col[b];
+    }
+    return false;
+  });
+  for (int64_t i = 1; i < numIters; ++i) {
+    int64_t a = order[i - 1], b = order[i];
+    bool same = llvm::all_of(staticCols,
+                             [&](const auto &col) { return col[a] == col[b]; });
+    if (same)
+      return false;
+  }
+  return true;
+}
+
+// Analyzes all start indices of `dusOp` inside a constant-trip `whileOp`.
+// Succeeds when every start index is invariant, affine, or a hoistable indirect
+// dynamic_slice, at least one dimension varies, and (when any dimension is
+// indirect) all iterations are proven to write pairwise disjoint regions.
+static std::optional<DUSIndexingPlan>
+analyzeDUSIndexing(stablehlo::DynamicUpdateSliceOp dusOp,
+                   stablehlo::WhileOp whileOp, WhileLoopInfo &info) {
+  if (!info.isValid() || !info.isConstant() || info.getConstantNumIters() <= 0)
+    return std::nullopt;
+
+  auto operandTy = dyn_cast<RankedTensorType>(dusOp.getOperand().getType());
+  auto updateTy = dyn_cast<RankedTensorType>(dusOp.getUpdate().getType());
+  if (!operandTy || !updateTy || !operandTy.hasStaticShape() ||
+      !updateTy.hasStaticShape())
+    return std::nullopt;
+
+  int64_t rank = operandTy.getRank();
+  if (rank == 0 || static_cast<int64_t>(dusOp.getStartIndices().size()) != rank)
+    return std::nullopt;
+
+  auto indexIntTy = dyn_cast<IntegerType>(
+      cast<RankedTensorType>(dusOp.getStartIndices()[0].getType())
+          .getElementType());
+  if (!indexIntTy || indexIntTy.isInteger(1))
+    return std::nullopt;
+
+  int64_t numIters = info.getConstantNumIters();
+  int64_t lb = info.getConstantStart().value();
+  int64_t step = info.getConstantStep().value();
+  auto &invariance = info.getInvariance();
+
+  unsigned idxBW = indexIntTy.getWidth();
+  unsigned wideW = std::max<unsigned>(256, idxBW + 1);
+  llvm::APInt idxTypeMin =
+      indexIntTy.isUnsigned()
+          ? llvm::APInt(wideW, 0, true)
+          : llvm::APInt::getSignedMinValue(idxBW).sext(wideW);
+  llvm::APInt idxTypeMax =
+      indexIntTy.isUnsigned()
+          ? llvm::APInt::getMaxValue(idxBW).zext(wideW)
+          : llvm::APInt::getSignedMaxValue(idxBW).sext(wideW);
+
+  DUSIndexingPlan result;
+  result.dimPlans.reserve(rank);
+
+  for (int64_t d = 0; d < rank; ++d) {
+    int64_t opSize = operandTy.getDimSize(d);
+    int64_t updSize = updateTy.getDimSize(d);
+    if (updSize <= 0 || updSize > opSize)
+      return std::nullopt;
+    int64_t maxStart = opSize - updSize;
+
+    DUSDimPlan dp;
+    dp.dim = d;
+    dp.operandSize = opSize;
+    dp.updateSize = updSize;
+    dp.maxStart = maxStart;
+
+    Value startIdx = dusOp.getStartIndices()[d];
+
+    // 1. Loop-invariant start index.
+    Value invOuter;
+    SmallVector<Operation *> invHoist;
+    if (invariance.isConstantAcrossIterations(startIdx, invOuter, invHoist) &&
+        llvm::all_of(invHoist,
+                     [](Operation *op) { return isMemoryEffectFree(op); })) {
+      dp.kind = DUSDimPlan::Kind::Invariant;
+      dp.invariantOuterValue = invOuter;
+      dp.invariantCanBeHoisted.assign(invHoist.begin(), invHoist.end());
+      llvm::APInt constVal;
+      if (matchLoopConstantInt(whileOp, startIdx, constVal)) {
+        dp.isKnownZero = constVal.isZero();
+        bool inB = false;
+        (void)clampIndexAPInt(constVal, indexIntTy, maxStart, inB);
+        dp.inBounds = inB;
+      } else if (maxStart == 0) {
+        dp.isKnownZero = true;
+        dp.inBounds = true;
+      }
+      result.dimPlans.push_back(std::move(dp));
+      continue;
+    }
+
+    // 2. Affine function of the induction variable.
+    if (auto idxInfo = info.getAffineIndexInfo(startIdx)) {
+      dp.kind = DUSDimPlan::Kind::Affine;
+      unsigned w = std::max<unsigned>(
+          {wideW, idxInfo->scale.getBitWidth(), idxInfo->offset.getBitWidth()});
+      llvm::APInt scale = idxInfo->scale.sext(w);
+      llvm::APInt offset = idxInfo->offset.sext(w);
+      llvm::APInt stride = scale * llvm::APInt(w, step, true);
+      llvm::APInt base = scale * llvm::APInt(w, lb, true) + offset;
+      llvm::APInt last = base + stride * llvm::APInt(w, numIters - 1, true);
+      llvm::APInt rawMin = base.slt(last) ? base : last;
+      llvm::APInt rawMax = base.sgt(last) ? base : last;
+      llvm::APInt zero(w, 0, true);
+      llvm::APInt maxStartAP(w, maxStart, true);
+
+      dp.stride = stride;
+      dp.base = base;
+      dp.inBounds = rawMin.sge(zero) && rawMax.sle(maxStartAP);
+      dp.isSeparating =
+          dp.inBounds && stride.abs().sge(llvm::APInt(w, updSize, true));
+
+      result.dusInductionVarDims.push_back(d);
+      if (updSize == 1)
+        result.insertedWindowDims.push_back(d);
+      result.dimPlans.push_back(std::move(dp));
+      continue;
+    }
+
+    // 3. Indirect index loaded via a hoistable dynamic_slice of an invariant
+    //    table (constant or runtime).
+    stablehlo::DynamicSliceOp indexSlice;
+    bool needsConvert = false;
+    if (!unwrapIndirectIndexSlice(startIdx, indexSlice, needsConvert))
+      return std::nullopt;
+
+    Value tableOuter;
+    SmallVector<Operation *> tableHoist;
+    if (!invariance.isConstantAcrossIterations(indexSlice.getOperand(),
+                                               tableOuter, tableHoist) ||
+        !llvm::all_of(tableHoist,
+                      [](Operation *op) { return isMemoryEffectFree(op); }))
+      return std::nullopt;
+
+    SmallVector<int64_t> indexIndDims;
+    for (auto [j, idxStart] : llvm::enumerate(indexSlice.getStartIndices())) {
+      Value idxOuter;
+      SmallVector<Operation *> idxHoist;
+      if (invariance.isConstantAcrossIterations(idxStart, idxOuter, idxHoist)) {
+        if (!llvm::all_of(idxHoist,
+                          [](Operation *op) { return isMemoryEffectFree(op); }))
+          return std::nullopt;
+        continue;
+      }
+      if (!info.getAffineIndexInfo(idxStart))
+        return std::nullopt;
+      indexIndDims.push_back(j);
+    }
+    if (indexIndDims.empty() ||
+        !info.canHoistOperationFromLoop(indexSlice.getOperand(), indexSlice,
+                                        indexIndDims))
+      return std::nullopt;
+
+    dp.kind = DUSDimPlan::Kind::Indirect;
+    dp.indexSlice = indexSlice;
+    dp.indexTableOuterValue = tableOuter;
+    dp.indexTableCanBeHoisted.assign(tableHoist.begin(), tableHoist.end());
+    dp.indexInductionDims.assign(indexIndDims.begin(), indexIndDims.end());
+    dp.needsConvert = needsConvert;
+
+    tryEvaluateConstantIndexSlice(dp, indexIntTy, whileOp, info);
+    if (dp.hasStaticMinMax)
+      result.indirectBounds[d] = dp.indirectMinMax;
+
+    result.hasIndirect = true;
+    result.dusInductionVarDims.push_back(d);
+    if (updSize == 1)
+      result.insertedWindowDims.push_back(d);
+    result.dimPlans.push_back(std::move(dp));
+  }
+
+  if (result.dusInductionVarDims.empty())
+    return std::nullopt;
+
+  if (result.hasIndirect) {
+    // Ensure any affine columns we materialize for scatter_indices won't
+    // overflow `indexIntTy`.
+    for (const auto &dp : result.dimPlans) {
+      if (dp.kind != DUSDimPlan::Kind::Affine)
+        continue;
+      unsigned w = std::max<unsigned>(
+          {wideW, dp.base.getBitWidth(), dp.stride.getBitWidth()});
+      llvm::APInt base = dp.base.sext(w);
+      llvm::APInt stride = dp.stride.sext(w);
+      llvm::APInt absStride = stride.abs();
+      llvm::APInt maxIota(w, numIters - 1, true);
+      llvm::APInt last = base + stride * maxIota;
+      llvm::APInt tMin = idxTypeMin.sext(w);
+      llvm::APInt tMax = idxTypeMax.sext(w);
+      if (maxIota.sgt(tMax) || absStride.sgt(tMax) ||
+          (absStride * maxIota).sgt(tMax) || base.slt(tMin) || base.sgt(tMax) ||
+          last.slt(tMin) || last.sgt(tMax))
+        return std::nullopt;
+    }
+
+    if (!proveDUSIterationsDisjoint(result.dimPlans, numIters))
+      return std::nullopt;
+  }
+
+  return result;
+}
+
+static Value createIntegerScalarConstant(OpBuilder &builder, Location loc,
+                                         IntegerType intTy,
+                                         const llvm::APInt &val) {
+  auto scalarTy = RankedTensorType::get({}, intTy);
+  return stablehlo::ConstantOp::create(builder, loc, scalarTy,
+                                       DenseElementsAttr::get(scalarTy, val));
+}
+
+static Value clampIndexTensor(OpBuilder &builder, Location loc, Value col,
+                              int64_t maxStart) {
+  auto colTy = cast<RankedTensorType>(col.getType());
+  auto intTy = cast<IntegerType>(colTy.getElementType());
+  unsigned bw = intTy.getWidth();
+  unsigned wide = std::max(bw, 64u);
+  llvm::APInt maxLimit(wide, static_cast<uint64_t>(maxStart),
+                       /*isSigned=*/false);
+  llvm::APInt typeMax = intTy.isUnsigned() ? llvm::APInt::getMaxValue(bw)
+                                           : llvm::APInt::getSignedMaxValue(bw);
+  llvm::APInt clampedMax =
+      maxLimit.ult(typeMax.zext(wide)) ? maxLimit.trunc(bw) : typeMax;
+  Value lo =
+      createIntegerScalarConstant(builder, loc, intTy, llvm::APInt(bw, 0));
+  Value hi = createIntegerScalarConstant(builder, loc, intTy, clampedMax);
+  return stablehlo::ClampOp::create(builder, loc, lo, col, hi);
+}
+
+static Value buildAffineIndexColumn(OpBuilder &builder, Location loc,
+                                    const DUSDimPlan &dp,
+                                    RankedTensorType colTy) {
+  auto intTy = cast<IntegerType>(colTy.getElementType());
+  unsigned bw = intTy.getWidth();
+  auto makeSplat = [&](const llvm::APInt &v) -> Value {
+    return stablehlo::ConstantOp::create(
+        builder, loc, colTy, DenseElementsAttr::get(colTy, v.trunc(bw)));
+  };
+
+  Value col;
+  if (dp.stride.isZero()) {
+    col = makeSplat(dp.base);
+  } else if (dp.stride.isStrictlyPositive()) {
+    col = stablehlo::IotaOp::create(builder, loc, colTy, 0);
+    if (!dp.stride.isOne())
+      col = stablehlo::MulOp::create(builder, loc, col, makeSplat(dp.stride));
+    if (!dp.base.isZero())
+      col = stablehlo::AddOp::create(builder, loc, col, makeSplat(dp.base));
+  } else {
+    llvm::APInt absStride = -dp.stride;
+    col = stablehlo::IotaOp::create(builder, loc, colTy, 0);
+    if (!absStride.isOne())
+      col = stablehlo::MulOp::create(builder, loc, col, makeSplat(absStride));
+    col = stablehlo::SubtractOp::create(builder, loc, makeSplat(dp.base), col);
+  }
+
+  if (!dp.inBounds)
+    col = clampIndexTensor(builder, loc, col, dp.maxStart);
+  return col;
+}
+
+// Materializes the [numIters, K] scatter_indices tensor and matching
+// `scatterDimsToOperandDims` for an indirect/mixed DUS plan.
+static Value
+buildScatterIndicesForDUS(PatternRewriter &rewriter, Location loc,
+                          stablehlo::DynamicUpdateSliceOp dusOp,
+                          stablehlo::WhileOp whileOp, WhileLoopInfo &info,
+                          DUSIndexingPlan &idxPlan,
+                          SmallVectorImpl<int64_t> &scatterDimsToOperandDims) {
+  int64_t numIters = info.getConstantNumIters();
+  auto indexElemTy =
+      cast<RankedTensorType>(dusOp.getStartIndices()[0].getType())
+          .getElementType();
+  auto colTy = RankedTensorType::get({numIters, 1}, indexElemTy);
+
+  SmallVector<Value> columns;
+  scatterDimsToOperandDims.clear();
+
+  for (auto &dp : idxPlan.dimPlans) {
+    if (dp.kind == DUSDimPlan::Kind::Invariant) {
+      if (dp.isKnownZero || dp.maxStart == 0)
+        continue;
+      Value scalarVal = dp.invariantOuterValue;
+      if (!scalarVal) {
+        DenseMap<Value, SmallVector<Operation *>> hoistMap;
+        hoistMap[dusOp.getStartIndices()[dp.dim]].assign(
+            dp.invariantCanBeHoisted.begin(), dp.invariantCanBeHoisted.end());
+        DenseMap<Value, Value> hoistedValues;
+        hoistChainOfOps(hoistMap, rewriter, whileOp, info, hoistedValues);
+        scalarVal = hoistedValues[dusOp.getStartIndices()[dp.dim]];
+      }
+      if (!dp.inBounds)
+        scalarVal = clampIndexTensor(rewriter, loc, scalarVal, dp.maxStart);
+      Value col = stablehlo::BroadcastInDimOp::create(
+          rewriter, loc, colTy, scalarVal, rewriter.getDenseI64ArrayAttr({}));
+      columns.push_back(col);
+      scatterDimsToOperandDims.push_back(dp.dim);
+      continue;
+    }
+
+    if (dp.kind == DUSDimPlan::Kind::Affine) {
+      columns.push_back(buildAffineIndexColumn(rewriter, loc, dp, colTy));
+      scatterDimsToOperandDims.push_back(dp.dim);
+      continue;
+    }
+
+    // Kind::Indirect
+    Value outerTable = dp.indexTableOuterValue;
+    if (!outerTable) {
+      DenseMap<Value, SmallVector<Operation *>> hoistMap;
+      hoistMap[dp.indexSlice.getOperand()].assign(
+          dp.indexTableCanBeHoisted.begin(), dp.indexTableCanBeHoisted.end());
+      DenseMap<Value, Value> hoistedValues;
+      hoistChainOfOps(hoistMap, rewriter, whileOp, info, hoistedValues);
+      outerTable = hoistedValues[dp.indexSlice.getOperand()];
+    }
+    Value hoistedIdx;
+    bool ok = info.hoistOperationFromLoop(rewriter, outerTable, dp.indexSlice,
+                                          dp.indexInductionDims, hoistedIdx);
+    assert(ok && "pre-validated indexSlice hoist failed");
+    (void)ok;
+    Value col =
+        stablehlo::ReshapeOpCreate(rewriter, loc, hoistedIdx, {numIters, 1});
+    if (dp.needsConvert)
+      col = stablehlo::ConvertOp::create(rewriter, loc, colTy, col);
+    if (!dp.inBounds)
+      col = clampIndexTensor(rewriter, loc, col, dp.maxStart);
+    columns.push_back(col);
+    scatterDimsToOperandDims.push_back(dp.dim);
+  }
+
+  assert(!columns.empty() && "expected at least one scatter index column");
+  if (columns.size() == 1)
+    return columns.front();
+  return stablehlo::ConcatenateOp::create(rewriter, loc, columns,
+                                          /*dimension=*/1);
 }
 
 // The computation a candidate dynamic_slice feeds, grown as far as it can be
@@ -1595,7 +2223,6 @@ struct HoistableSliceComputation {
       auto *term = body.getTerminator();
       if (!term)
         return;
-      const auto &affineIndexInfo = info.getAffineIndexInfo();
       for (auto blockArg : body.getArguments()) {
         unsigned argNum = blockArg.getArgNumber();
         if (argNum >= term->getNumOperands())
@@ -1605,37 +2232,62 @@ struct HoistableSliceComputation {
                                     chain, /*requireSingleChainUse=*/true))
           continue;
         bool validChain = true;
+        SmallVector<DenseMap<int64_t, std::pair<int64_t, int64_t>>>
+            chainIndirectBounds;
+        chainIndirectBounds.reserve(chain.size());
         for (auto dusOp : chain) {
           SmallVector<int64_t> dusDims;
+          bool allAffine = true;
           for (auto [d, startIndex] :
                llvm::enumerate(dusOp.getStartIndices())) {
             if (isDirectlyInvariant(whileOp, startIndex))
               continue;
-            if (!affineIndexInfo.contains(startIndex)) {
-              validChain = false;
+            if (!info.getAffineIndexInfo(startIndex)) {
+              allAffine = false;
               break;
             }
             dusDims.push_back(d);
           }
-          if (!validChain || dusDims.empty()) {
+          if (allAffine && !dusDims.empty()) {
+            if (chain.size() > 1) {
+              auto updateTy =
+                  dyn_cast<RankedTensorType>(dusOp.getUpdate().getType());
+              if (!updateTy ||
+                  !info.canHoistOperationFromLoop(dusOp, dusDims) ||
+                  llvm::any_of(dusDims, [&](int64_t d) {
+                    return updateTy.getDimSize(d) != 1;
+                  })) {
+                validChain = false;
+                break;
+              }
+            }
+            chainIndirectBounds.emplace_back();
+            continue;
+          }
+          auto idxPlan = analyzeDUSIndexing(dusOp, whileOp, info);
+          if (!idxPlan) {
             validChain = false;
             break;
           }
-          if (chain.size() > 1) {
+          if (!idxPlan->hasIndirect && chain.size() > 1) {
             auto updateTy =
                 dyn_cast<RankedTensorType>(dusOp.getUpdate().getType());
-            if (!updateTy || !info.canHoistOperationFromLoop(dusOp, dusDims) ||
-                llvm::any_of(dusDims, [&](int64_t d) {
+            if (!updateTy ||
+                !info.canHoistOperationFromLoop(dusOp,
+                                                idxPlan->dusInductionVarDims) ||
+                llvm::any_of(idxPlan->dusInductionVarDims, [&](int64_t d) {
                   return updateTy.getDimSize(d) != 1;
                 })) {
               validChain = false;
               break;
             }
           }
+          chainIndirectBounds.push_back(std::move(idxPlan->indirectBounds));
         }
         if (!validChain)
           continue;
-        if (chain.size() > 1 && !canReorderDUSChain(chain, whileOp, info))
+        if (chain.size() > 1 &&
+            !canReorderDUSChain(chain, whileOp, info, chainIndirectBounds))
           continue;
         size_t chainIdx = carriedStoreChains.size();
         for (auto dusOp : chain)
@@ -3193,11 +3845,7 @@ WhileIsCopySimplify::matchAndRewriteImpl(stablehlo::WhileOp whileOp,
 
   struct DUSHoistPlan {
     stablehlo::DynamicUpdateSliceOp dusOp;
-    SmallVector<int64_t> dusInductionVarDims;
-    int64_t indirectDim = -1;
-    stablehlo::DynamicSliceOp indexSlice = nullptr;
-    SmallVector<int64_t> indexInductionDims;
-    std::pair<int64_t, int64_t> indirectMinMax = {0, 0};
+    DUSIndexingPlan indexing;
     bool isInvariantUpdate = false;
     Value invariantOuterValue = nullptr;
     SmallVector<Operation *> invariantCanBeHoisted;
@@ -3224,92 +3872,24 @@ WhileIsCopySimplify::matchAndRewriteImpl(stablehlo::WhileOp whileOp,
     for (auto dusOp : dusChain) {
       DUSHoistPlan plan;
       plan.dusOp = dusOp;
-      plan.dusInductionVarDims =
-          getInductionVariableDimension(dusOp, whileOp, info);
-
-      if (plan.dusInductionVarDims.empty()) {
-        // Handle a common non-contiguous copy idiom:
-        //
-        //   dst[index_table[iv]] = src[iv]
-        //
-        // The destination index is not affine, so it cannot be raised as one
-        // large dynamic_update_slice.  If the index table is a constant set of
-        // unique indices, hoist its per-iteration load and use it to build a
-        // scatter instead.  Requiring uniqueness preserves the sequential
-        // overwrite semantics of the original loop.
-        int64_t indirectDim = -1;
-        stablehlo::DynamicSliceOp indexSlice;
-        for (auto [dim, startIndex] :
-             llvm::enumerate(dusOp.getStartIndices())) {
-          if (isDirectlyInvariant(whileOp, startIndex))
-            continue;
-          if (indirectDim != -1) {
-            indirectDim = -1;
-            break;
-          }
-
-          Value indexValue = startIndex;
-          if (auto reshape = indexValue.getDefiningOp<stablehlo::ReshapeOp>())
-            indexValue = reshape.getOperand();
-          indexSlice = indexValue.getDefiningOp<stablehlo::DynamicSliceOp>();
-          if (!indexSlice)
-            break;
-          indirectDim = dim;
-        }
-
-        DenseElementsAttr indexTable;
-        if (indirectDim >= 0 && indexSlice &&
-            matchPattern(indexSlice.getOperand(), m_Constant(&indexTable)) &&
-            indexTable.getNumElements() ==
-                static_cast<size_t>(info.getConstantNumIters())) {
-          llvm::SmallDenseSet<APInt> seenIndices;
-          bool allUniqueAndInBounds = true;
-          int64_t maxIndex =
-              cast<RankedTensorType>(dusOp.getOperand().getType())
-                  .getDimSize(indirectDim) -
-              cast<RankedTensorType>(dusOp.getUpdate().getType())
-                  .getDimSize(indirectDim);
-          int64_t minVal = std::numeric_limits<int64_t>::max();
-          int64_t maxVal = std::numeric_limits<int64_t>::min();
-          for (APInt index : indexTable.getValues<APInt>()) {
-            int64_t v = index.getSExtValue();
-            if (index.isNegative() || v > maxIndex ||
-                !seenIndices.insert(index).second) {
-              allUniqueAndInBounds = false;
-              break;
-            }
-            minVal = std::min(minVal, v);
-            maxVal = std::max(maxVal, v);
-          }
-
-          auto indexInductionDims =
-              getInductionVariableDimension(indexSlice, whileOp, info);
-          if (allUniqueAndInBounds && indexInductionDims.size() == 1 &&
-              info.canHoistOperationFromLoop(indexSlice.getOperand(),
-                                             indexSlice, indexInductionDims)) {
-            plan.indirectDim = indirectDim;
-            plan.indexSlice = indexSlice;
-            plan.indexInductionDims = std::move(indexInductionDims);
-            plan.indirectMinMax = {minVal, maxVal};
-            plan.dusInductionVarDims.push_back(indirectDim);
-          }
-        }
-      }
-
-      if (plan.dusInductionVarDims.empty() ||
-          (!plan.indexSlice &&
-           !info.canHoistOperationFromLoop(dusOp, plan.dusInductionVarDims))) {
+      auto idxPlan = analyzeDUSIndexing(dusOp, whileOp, info);
+      if (!idxPlan) {
         allValid = false;
         break;
       }
+      plan.indexing = std::move(*idxPlan);
 
       auto origUpdate = dusOp.getUpdate();
       RankedTensorType origUpdateTy = origUpdate.getType();
-      if (llvm::any_of(plan.dusInductionVarDims, [&](auto i) {
-            return origUpdateTy.getDimSize(i) != 1;
-          })) {
-        allValid = false;
-        break;
+      if (!plan.indexing.hasIndirect) {
+        if (!info.canHoistOperationFromLoop(
+                dusOp, plan.indexing.dusInductionVarDims) ||
+            llvm::any_of(plan.indexing.dusInductionVarDims, [&](auto i) {
+              return origUpdateTy.getDimSize(i) != 1;
+            })) {
+          allValid = false;
+          break;
+        }
       }
 
       if (invariance.isConstantAcrossIterations(origUpdate,
@@ -3334,7 +3914,11 @@ WhileIsCopySimplify::matchAndRewriteImpl(stablehlo::WhileOp whileOp,
             getInductionVariableDimension(plan.dsOp, whileOp, info);
         if (plan.dsInductionVarDims.empty() ||
             !info.canHoistOperationFromLoop(plan.dsOp.getOperand(), plan.dsOp,
-                                            plan.dsInductionVarDims)) {
+                                            plan.dsInductionVarDims) ||
+            (plan.indexing.hasIndirect &&
+             llvm::any_of(plan.dsInductionVarDims, [&](int64_t d) {
+               return plan.dsOp.getSliceSizes()[d] != 1;
+             }))) {
           allValid = false;
           break;
         }
@@ -3348,12 +3932,13 @@ WhileIsCopySimplify::matchAndRewriteImpl(stablehlo::WhileOp whileOp,
     }
 
     if (plans.size() > 1) {
-      SmallVector<std::pair<int64_t, std::pair<int64_t, int64_t>>> indirectInfo;
-      indirectInfo.reserve(plans.size());
+      SmallVector<DenseMap<int64_t, std::pair<int64_t, int64_t>>>
+          indirectBounds;
+      indirectBounds.reserve(plans.size());
       for (const auto &plan : plans) {
-        indirectInfo.push_back({plan.indirectDim, plan.indirectMinMax});
+        indirectBounds.push_back(plan.indexing.indirectBounds);
       }
-      if (!canReorderDUSChain(dusChain, whileOp, info, indirectInfo)) {
+      if (!canReorderDUSChain(dusChain, whileOp, info, indirectBounds)) {
         continue;
       }
     }
@@ -3366,16 +3951,16 @@ WhileIsCopySimplify::matchAndRewriteImpl(stablehlo::WhileOp whileOp,
       auto dusOp = plan.dusOp;
 
       Value indirectScatterIndices;
-      if (plan.indexSlice) {
-        bool ok = info.hoistOperationFromLoop(
-            rewriter, plan.indexSlice.getOperand(), plan.indexSlice,
-            plan.indexInductionDims, indirectScatterIndices);
-        assert(ok && "pre-validated indexSlice hoist failed");
-        (void)ok;
-        indirectScatterIndices = stablehlo::ReshapeOpCreate(
-            rewriter, whileOp.getLoc(), indirectScatterIndices,
-            {info.getConstantNumIters(), 1});
+      SmallVector<int64_t> scatterDimsToOperandDims;
+      if (plan.indexing.hasIndirect) {
+        indirectScatterIndices = buildScatterIndicesForDUS(
+            rewriter, whileOp.getLoc(), dusOp, whileOp, info, plan.indexing,
+            scatterDimsToOperandDims);
       }
+
+      const auto &droppedDims = plan.indexing.hasIndirect
+                                    ? plan.indexing.insertedWindowDims
+                                    : plan.indexing.dusInductionVarDims;
 
       Value newDUSUpdate;
       auto origUpdate = dusOp.getUpdate();
@@ -3393,7 +3978,7 @@ WhileIsCopySimplify::matchAndRewriteImpl(stablehlo::WhileOp whileOp,
         SmallVector<int64_t> newUpdateShapeWithoutIndVarDims;
         for (auto [i, sz] : llvm::enumerate(
                  cast<RankedTensorType>(newDUSUpdate.getType()).getShape())) {
-          if (llvm::is_contained(plan.dusInductionVarDims, i)) {
+          if (llvm::is_contained(droppedDims, i)) {
             continue;
           }
           newUpdateShapeWithoutIndVarDims.push_back(sz);
@@ -3426,10 +4011,13 @@ WhileIsCopySimplify::matchAndRewriteImpl(stablehlo::WhileOp whileOp,
         auto dsResTy = cast<RankedTensorType>(dsResult.getType());
 
         // move the induction var to the front
+        int64_t dsBatchDim = plan.dsInductionVarDims.size() == 1
+                                 ? plan.dsInductionVarDims[0]
+                                 : dsResTy.getRank() - 1;
         SmallVector<int64_t> dsPerm;
-        dsPerm.push_back(plan.dsInductionVarDims[0]);
-        for (size_t i = 0; i < dsResTy.getRank(); i++) {
-          if (plan.dsInductionVarDims[0] != i) {
+        dsPerm.push_back(dsBatchDim);
+        for (int64_t i = 0; i < dsResTy.getRank(); i++) {
+          if (dsBatchDim != i) {
             dsPerm.push_back(i);
           }
         }
@@ -3445,8 +4033,8 @@ WhileIsCopySimplify::matchAndRewriteImpl(stablehlo::WhileOp whileOp,
 
         auto fnInTy = removeBatchedDims(plan.dsOp.getResult().getType(),
                                         plan.dsInductionVarDims);
-        auto fnOutTy = removeBatchedDims(dusOp.getUpdate().getType(),
-                                         plan.dusInductionVarDims);
+        auto fnOutTy =
+            removeBatchedDims(dusOp.getUpdate().getType(), droppedDims);
 
         if (opList.empty()) {
           auto resShape = llvm::to_vector(fnOutTy.getShape());
@@ -3469,7 +4057,7 @@ WhileIsCopySimplify::matchAndRewriteImpl(stablehlo::WhileOp whileOp,
           SmallVector<int64_t> dusOpUpdateShapePreTranspose = {
               info.getConstantNumIters()};
           for (auto [i, sz] : llvm::enumerate(dusOpUpdateTy.getShape())) {
-            if (!llvm::is_contained(plan.dusInductionVarDims, i)) {
+            if (!llvm::is_contained(droppedDims, i)) {
               dusOpUpdateShapePreTranspose.push_back(sz);
             }
           }
@@ -3498,9 +4086,10 @@ WhileIsCopySimplify::matchAndRewriteImpl(stablehlo::WhileOp whileOp,
             rewriter, dusOp.getLoc(), ValueRange{curTensor},
             indirectScatterIndices, ValueRange{newDUSUpdate},
             stablehlo::ScatterDimensionNumbersAttr::get(
-                dusOp.getContext(), updateWindowDims, plan.dusInductionVarDims,
+                dusOp.getContext(), updateWindowDims,
+                plan.indexing.insertedWindowDims,
                 /*inputBatchingDims=*/{}, /*scatterIndicesBatchingDims=*/{},
-                plan.dusInductionVarDims, /*indexVectorDim=*/1),
+                scatterDimsToOperandDims, /*indexVectorDim=*/1),
             /*indicesAreSorted=*/false, /*uniqueIndices=*/true);
         {
           OpBuilder::InsertionGuard guard(rewriter);
@@ -3516,8 +4105,8 @@ WhileIsCopySimplify::matchAndRewriteImpl(stablehlo::WhileOp whileOp,
         newDUS = scatter.getResult(0);
       } else {
         bool successfulHoist = info.hoistOperationFromLoop(
-            rewriter, curTensor, newDUSUpdate, dusOp, plan.dusInductionVarDims,
-            newDUS);
+            rewriter, curTensor, newDUSUpdate, dusOp,
+            plan.indexing.dusInductionVarDims, newDUS);
         assert(successfulHoist && "pre-validated dusOp hoist failed");
         (void)successfulHoist;
       }
