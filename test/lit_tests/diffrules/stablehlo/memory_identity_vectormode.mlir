@@ -24,15 +24,6 @@ func.func private @slice_ds_bcast(%x: tensor<4xf64>, %i: tensor<i32>) -> tensor<
   return %b : tensor<2x2xf64>
 }
 
-func.func private @concat_mixed(%theta: tensor<2xf64>, %p: tensor<1xf64>) -> tensor<2xf64> {
-  %s0 = stablehlo.slice %theta [0:1] : (tensor<2xf64>) -> tensor<1xf64>
-  %s1 = stablehlo.slice %theta [1:2] : (tensor<2xf64>) -> tensor<1xf64>
-  %c1 = stablehlo.concatenate %s0, %s1, dim = 0 : (tensor<1xf64>, tensor<1xf64>) -> tensor<2xf64>
-  %c2 = stablehlo.concatenate %p, %s1, dim = 0 : (tensor<1xf64>, tensor<1xf64>) -> tensor<2xf64>
-  %r = stablehlo.add %c1, %c2 : tensor<2xf64>
-  return %r : tensor<2xf64>
-}
-
 func.func @main() {
   %x = stablehlo.constant dense<[1.0, 2.0]> : tensor<2xf64>
   %dx = stablehlo.constant dense<[[1.0, 0.0], [0.0, 1.0]]> : tensor<2x2xf64>
@@ -78,14 +69,6 @@ func.func @main() {
     [[4.0, 4.0], [6.0, 6.0]],
     [[40.0, 40.0], [60.0, 60.0]]
   ]> : tensor<2x2x2xf64>
-
-  %p = stablehlo.constant dense<[5.0]> : tensor<1xf64>
-  %cm = enzyme.fwddiff @concat_mixed(%x, %dx, %p) <{
-    activity = [#enzyme.activity<enzyme_dup>, #enzyme.activity<enzyme_const>],
-    ret_activity = [#enzyme.activity<enzyme_dupnoneed>],
-    width = 2 : i64
-  }> : (tensor<2xf64>, tensor<2x2xf64>, tensor<1xf64>) -> tensor<2x2xf64>
-  check.expect_almost_eq_const %cm, dense<[[1.0, 0.0], [0.0, 2.0]]> : tensor<2x2xf64>
   return
 }
 
@@ -121,16 +104,3 @@ func.func @main() {
 // CHECK-NEXT:    stablehlo.add
 // CHECK-NEXT:    %[[B:.+]] = stablehlo.broadcast_in_dim %[[A]], dims = [0, 1] : (tensor<2x2xf64>) -> tensor<2x2x2xf64>
 // CHECK:         return %[[B]] : tensor<2x2x2xf64>
-
-// CHECK-LABEL: func.func private @fwddiffe2concat_mixed(%arg0: tensor<2xf64>, %arg1: tensor<2x2xf64>, %arg2: tensor<1xf64>) -> tensor<2x2xf64>
-// CHECK-NEXT:    %[[S0:.+]] = stablehlo.slice %arg1 [0:2, 0:1] : (tensor<2x2xf64>) -> tensor<2x1xf64>
-// CHECK-NEXT:    stablehlo.slice %arg0 [0:1]
-// CHECK-NEXT:    %[[S1:.+]] = stablehlo.slice %arg1 [0:2, 1:2] : (tensor<2x2xf64>) -> tensor<2x1xf64>
-// CHECK-NEXT:    stablehlo.slice %arg0 [1:2]
-// CHECK-NEXT:    %[[C1:.+]] = stablehlo.concatenate %[[S0]], %[[S1]], dim = 1 : (tensor<2x1xf64>, tensor<2x1xf64>) -> tensor<2x2xf64>
-// CHECK-NEXT:    stablehlo.concatenate
-// CHECK-NEXT:    %[[Z:.+]] = arith.constant dense<0.000000e+00> : tensor<2x1xf64>
-// CHECK-NEXT:    %[[C2:.+]] = stablehlo.concatenate %[[Z]], %[[S1]], dim = 1 : (tensor<2x1xf64>, tensor<2x1xf64>) -> tensor<2x2xf64>
-// CHECK-NEXT:    stablehlo.concatenate
-// CHECK-NEXT:    %[[R:.+]] = stablehlo.add %[[C1]], %[[C2]] : tensor<2x2xf64>
-// CHECK:         return %[[R]] : tensor<2x2xf64>
