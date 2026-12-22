@@ -44,9 +44,11 @@ class FuncOpRewrite final : public OpRewritePattern<LLVM::LLVMFuncOp> {
 public:
   FuncOpRewrite(
       MLIRContext *ctx,
-      const llvm::DenseMap<unsigned, mlir::Type> &argTypesByGlobalIndices)
+      const llvm::DenseMap<unsigned, mlir::Type> &argTypesByGlobalIndices,
+      SymbolTable &symbolTable)
       : OpRewritePattern<LLVM::LLVMFuncOp>(ctx),
-        argTypesByGlobalIndices(argTypesByGlobalIndices) {}
+        argTypesByGlobalIndices(argTypesByGlobalIndices),
+        symbolTable(symbolTable) {}
 
   LogicalResult matchAndRewrite(LLVM::LLVMFuncOp funcOp,
                                 PatternRewriter &rewriter) const override {
@@ -221,30 +223,32 @@ public:
                                   tesseraDefineOp.end());
     }
 
+    symbolTable.remove(funcOp);
     rewriter.eraseOp(funcOp);
+    symbolTable.insert(tesseraDefineOp);
     return success();
   }
 
 private:
   const llvm::DenseMap<unsigned, mlir::Type> &argTypesByGlobalIndices;
+  SymbolTable &symbolTable;
 };
 
 // Rewrite 'llvm.call' -> 'tessera.call'
 class CallOpRewrite final : public OpRewritePattern<LLVM::CallOp> {
 public:
-  using OpRewritePattern<LLVM::CallOp>::OpRewritePattern;
+  CallOpRewrite(MLIRContext *ctx, SymbolTable &symbolTable)
+      : OpRewritePattern<LLVM::CallOp>(ctx), symbolTable(symbolTable) {}
 
   LogicalResult matchAndRewrite(LLVM::CallOp callOp,
                                 PatternRewriter &rewriter) const override {
-
-    auto module = callOp->getParentOfType<ModuleOp>();
 
     auto calleeAttr = callOp.getCalleeAttr();
     if (!calleeAttr)
       return failure();
 
     // Only rewrite if callee is a tessera.define op
-    auto callee = SymbolTable::lookupSymbolIn(module, calleeAttr);
+    auto callee = symbolTable.lookup(calleeAttr.getAttr());
     auto defineOp = dyn_cast_or_null<tessera::DefineOp>(callee);
     if (!defineOp)
       return failure();
@@ -376,6 +380,9 @@ public:
     }
     return success();
   }
+
+private:
+  SymbolTable &symbolTable;
 };
 
 // Rewrite 'llvm.return' -> 'tessera.return'
@@ -435,8 +442,10 @@ struct LLVMToTesseraPass
       }
     }
 
-    patterns.add<FuncOpRewrite>(ctx, argTypesByGlobalIndices);
-    patterns.add<CallOpRewrite, ReturnOpRewrite>(ctx);
+    SymbolTable symbolTable(module);
+    patterns.add<FuncOpRewrite>(ctx, argTypesByGlobalIndices, symbolTable);
+    patterns.add<CallOpRewrite>(ctx, symbolTable);
+    patterns.add<ReturnOpRewrite>(ctx);
 
     GreedyRewriteConfig config;
     config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
@@ -449,7 +458,7 @@ struct LLVMToTesseraPass
     }
 
     // Clean up llvm.global.annotations after conversion if it still exists
-    if (auto annotations = module.lookupSymbol("llvm.global.annotations")) {
+    if (auto annotations = symbolTable.lookup("llvm.global.annotations")) {
       annotations->erase();
     }
   }

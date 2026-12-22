@@ -80,18 +80,19 @@ static SmallVector<Value> cloneRaisedFunctionBody(PatternRewriter &rewriter,
   return results;
 }
 
-static std::string getUniqueMegakernelName(ModuleOp module,
+static std::string getUniqueMegakernelName(SymbolTable &symbolTable,
                                            unsigned &nextMegakernelId) {
   std::string name;
   do {
     name = "rxla$megakernel_" + std::to_string(nextMegakernelId++);
-  } while (SymbolTable::lookupSymbolIn(module, name));
+  } while (symbolTable.lookup(name));
   return name;
 }
 
 static FunctionOpInterface
 createRaisedFunction(PatternRewriter &rewriter, FunctionOpInterface source,
-                     Location location, StringRef name, Type functionType) {
+                     Location location, StringRef name, Type functionType,
+                     SymbolTable &symbolTable) {
   auto function = cast<FunctionOpInterface>(
       rewriter.cloneWithoutRegions(*source.getOperation()));
   function->setLoc(location);
@@ -99,6 +100,7 @@ createRaisedFunction(PatternRewriter &rewriter, FunctionOpInterface source,
   SymbolTable::setSymbolVisibility(function, SymbolTable::Visibility::Private);
   function.setType(functionType);
   function.addEntryBlock();
+  symbolTable.insert(function);
   return function;
 }
 
@@ -288,7 +290,8 @@ static void cloneCall(PatternRewriter &rewriter, Location location,
 class FuseSequentialXLAWrappers final
     : public OpRewritePattern<enzymexla::XLAWrapperOp> {
 public:
-  using OpRewritePattern::OpRewritePattern;
+  FuseSequentialXLAWrappers(MLIRContext *context, SymbolTable &symbolTable)
+      : OpRewritePattern(context), symbolTable(symbolTable) {}
 
   LogicalResult matchAndRewrite(enzymexla::XLAWrapperOp first,
                                 PatternRewriter &rewriter) const override {
@@ -378,9 +381,9 @@ public:
           SmallVector<Location>(fusedTypes.size(), location));
     } else {
       rewriter.setInsertionPointToEnd(module.getBody());
-      std::string name = getUniqueMegakernelName(module, nextMegakernelId);
+      std::string name = getUniqueMegakernelName(symbolTable, nextMegakernelId);
       fusedFunction = createRaisedFunction(rewriter, firstFunction, location,
-                                           name, fusedType);
+                                           name, fusedType, symbolTable);
       fusedBody = &fusedFunction.getFunctionBody().front();
     }
     rewriter.setInsertionPointToEnd(fusedBody);
@@ -421,6 +424,7 @@ public:
   }
 
 private:
+  SymbolTable &symbolTable;
   mutable unsigned nextMegakernelId = 0;
 };
 
@@ -429,7 +433,8 @@ private:
 template <typename LoopOp>
 class LiftXLAWrapperLoop final : public OpRewritePattern<LoopOp> {
 public:
-  using OpRewritePattern<LoopOp>::OpRewritePattern;
+  LiftXLAWrapperLoop(MLIRContext *context, SymbolTable &symbolTable)
+      : OpRewritePattern<LoopOp>(context), symbolTable(symbolTable) {}
 
   LogicalResult matchAndRewrite(LoopOp loop,
                                 PatternRewriter &rewriter) const override {
@@ -552,9 +557,10 @@ public:
             SmallVector<Location>(megakernelTypes.size(), location));
       } else {
         rewriter.setInsertionPointToEnd(module.getBody());
-        std::string name = getUniqueMegakernelName(module, nextMegakernelId);
+        std::string name =
+            getUniqueMegakernelName(symbolTable, nextMegakernelId);
         megakernel = createRaisedFunction(rewriter, function, location, name,
-                                          megakernelType);
+                                          megakernelType, symbolTable);
         entry = &megakernel.front();
       }
       rewriter.setInsertionPointToEnd(entry);
@@ -647,7 +653,6 @@ public:
     // Allocate each bound once when the module starts. Copy its current
     // value before each call. The module frees the storage at shutdown.
     // Calls to this loop must not overlap: they share the bound storage.
-    SymbolTable symbols(module);
     std::string name = SymbolTable::getSymbolName(megakernel).getValue().str();
     Value copySize;
     if (!dynamicBoundIndices.empty())
@@ -675,7 +680,7 @@ public:
         allocation = enzymexla::TempAllocOp::create(
             rewriter, location, name + "_bound_" + std::to_string(index),
             rewriter.getStringAttr("private"), deviceMemrefType);
-        symbols.insert(allocation);
+        symbolTable.insert(allocation);
       }
       Value deviceStorage = enzymexla::GetGlobalTempOp::create(
           rewriter, location, deviceMemrefType,
@@ -712,6 +717,7 @@ public:
   }
 
 private:
+  SymbolTable &symbolTable;
   mutable unsigned nextMegakernelId = 0;
 };
 
@@ -720,9 +726,11 @@ struct XLAMegakernelizePass
   using XLAMegakernelizePassBase::XLAMegakernelizePassBase;
 
   void runOnOperation() override {
+    SymbolTable symbolTable(getOperation());
     RewritePatternSet patterns(&getContext());
     patterns.add<FuseSequentialXLAWrappers, LiftXLAWrapperLoop<scf::ForOp>,
-                 LiftXLAWrapperLoop<affine::AffineForOp>>(&getContext());
+                 LiftXLAWrapperLoop<affine::AffineForOp>>(&getContext(),
+                                                          symbolTable);
     enzymexla::XLAWrapperOp::getCanonicalizationPatterns(patterns,
                                                          &getContext());
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) {

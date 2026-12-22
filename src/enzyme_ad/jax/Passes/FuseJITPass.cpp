@@ -78,7 +78,7 @@ static std::string buildFusedName(ArrayRef<enzymexla::JITCallOp> fusionCalls) {
 }
 
 static FailureOr<LLVM::LLVMFuncOp>
-lookupFusionFunction(ModuleOp module, enzymexla::JITCallOp call) {
+lookupFusionFunction(SymbolTable &symbolTable, enzymexla::JITCallOp call) {
   // Backend config is opaque, and argument/result attrs need slot remapping.
   if (!call.getBackendConfig().empty() || call.getArgAttrsAttr() ||
       call.getResAttrsAttr())
@@ -86,7 +86,7 @@ lookupFusionFunction(ModuleOp module, enzymexla::JITCallOp call) {
 
   // Fusion currently supports single-block, pointer-only, void wrappers.
   StringRef fnName = call.getFn().getRootReference().getValue();
-  auto func = module.lookupSymbol<LLVM::LLVMFuncOp>(fnName);
+  auto func = symbolTable.lookup<LLVM::LLVMFuncOp>(fnName);
   if (!func || func.empty())
     return failure();
   if (failed(validateSingleBlockWrapper(func)))
@@ -102,12 +102,13 @@ lookupFusionFunction(ModuleOp module, enzymexla::JITCallOp call) {
   return func;
 }
 
-static std::string getAvailableFusedName(ModuleOp module, StringRef baseName) {
+static std::string getAvailableFusedName(SymbolTable &symbolTable,
+                                         StringRef baseName) {
   // TODO: Reuse duplicates only with a key for wrapper order and fused slot
   // mappings; the callee names alone do not determine the fused ABI.
   std::string fusedName = baseName.str();
   unsigned suffix = 0;
-  while (module.lookupSymbol<LLVM::LLVMFuncOp>(fusedName)) {
+  while (symbolTable.lookup<LLVM::LLVMFuncOp>(fusedName)) {
     fusedName = (baseName + "_" + Twine(++suffix)).str();
   }
   return fusedName;
@@ -366,7 +367,8 @@ static void addRelatedCall(enzymexla::JITCallOp related, Block *block,
 }
 
 static JITFusionInfo collectDependencyFusionInfo(enzymexla::JITCallOp seedCall,
-                                                 BlockOpOrder &blockOrder) {
+                                                 BlockOpOrder &blockOrder,
+                                                 SymbolTable &symbolTable) {
   // Collect the same-block component connected by direct JIT result/operand
   // edges. Unrelated calls are excluded even when they are adjacent.
   Block *block = seedCall->getBlock();
@@ -401,13 +403,12 @@ static JITFusionInfo collectDependencyFusionInfo(enzymexla::JITCallOp seedCall,
   // the run's first call. A run ends before an outside op with effects, a
   // member whose inputs are computed after the run's first call, or a member
   // that cannot be fused. Results used by later runs become fused results.
-  ModuleOp module = seedCall->getParentOfType<ModuleOp>();
   std::optional<JITFusionInfo> group;
   auto containsSeed = [&] {
     return llvm::is_contained(group->fusionCalls, seedCall);
   };
   for (auto [idx, call] : llvm::enumerate(components)) {
-    FailureOr<LLVM::LLVMFuncOp> func = lookupFusionFunction(module, call);
+    FailureOr<LLVM::LLVMFuncOp> func = lookupFusionFunction(symbolTable, call);
     if (group) {
       Operation *prev = components[idx - 1];
       bool crossesEffect = llvm::any_of(
@@ -448,19 +449,19 @@ static bool isAdjacentFusionCandidate(LLVM::LLVMFuncOp func) {
 // scan for the next run should continue.
 static JITFusionInfo collectAdjacentFusionInfo(enzymexla::JITCallOp firstCall,
                                                Operation *&resume,
-                                               BlockOpOrder &blockOrder) {
+                                               BlockOpOrder &blockOrder,
+                                               SymbolTable &symbolTable) {
   JITFusionInfo info;
   resume = firstCall->getNextNode();
   if (mayBeGraphRegion(*firstCall->getParentRegion()))
     return info;
 
-  ModuleOp module = firstCall->getParentOfType<ModuleOp>();
   Operation *op = firstCall;
   for (; op && !op->hasTrait<OpTrait::IsTerminator>(); op = op->getNextNode()) {
     auto call = dyn_cast<enzymexla::JITCallOp>(op);
     FailureOr<LLVM::LLVMFuncOp> func = failure();
     if (call)
-      func = lookupFusionFunction(module, call);
+      func = lookupFusionFunction(symbolTable, call);
     if (failed(func) || !isAdjacentFusionCandidate(func.value())) {
       // A run must start at a candidate. Effects may only be crossed when
       // their JIT bodies join the run.
@@ -521,12 +522,12 @@ getFusedSideEffectFreeAttr(ArrayRef<enzymexla::JITCallOp> fusionCalls) {
 }
 
 LogicalResult rewriteFusion(RewriterBase &rewriter, JITFusionInfo &fusionInfo,
-                            BlockOpOrder &blockOrder) {
+                            BlockOpOrder &blockOrder,
+                            SymbolTable &symbolTable) {
   SmallVector<enzymexla::JITCallOp> &fusionCalls = fusionInfo.fusionCalls;
   // The matched call may be any group member. Anchor on the first call, since
   // collection checked dominance and effects against it.
   enzymexla::JITCallOp firstCall = fusionCalls.front();
-  auto module = firstCall->getParentOfType<ModuleOp>();
   SmallVector<LLVM::LLVMFuncOp> &fusionFuncs = fusionInfo.fusionFuncs;
   SmallVector<Value> &fusedArgs = fusionInfo.fusedArgs;
   SmallVector<Value> &fusedReturns = fusionInfo.fusedReturns;
@@ -546,7 +547,7 @@ LogicalResult rewriteFusion(RewriterBase &rewriter, JITFusionInfo &fusionInfo,
       fusedArgs.size(), LLVM::LLVMPointerType::get(rewriter.getContext()));
 
   std::string fusedName =
-      getAvailableFusedName(module, buildFusedName(fusionCalls));
+      getAvailableFusedName(symbolTable, buildFusedName(fusionCalls));
 
   // Clone wrapper bodies in block order into one LLVM function.
   {
@@ -560,6 +561,7 @@ LogicalResult rewriteFusion(RewriterBase &rewriter, JITFusionInfo &fusionInfo,
     // summaries must remain conservative.
     auto fusedFunc = rewriter.create<LLVM::LLVMFuncOp>(firstCall.getLoc(),
                                                        fusedName, funcType);
+    symbolTable.insert(fusedFunc);
     // Retain the CommWrapperAttr so that fused call stays a candidate for
     // later adjacent fusion
     if (llvm::all_of(fusionFuncs, [](LLVM::LLVMFuncOp func) {
@@ -646,22 +648,24 @@ LogicalResult rewriteFusion(RewriterBase &rewriter, JITFusionInfo &fusionInfo,
 // fuses SSA-connected calls
 struct FuseDAG : public OpRewritePattern<enzymexla::JITCallOp> {
   BlockOpOrder &blockOrder;
-  FuseDAG(MLIRContext *context, BlockOpOrder &blockOrder)
-      : OpRewritePattern<enzymexla::JITCallOp>(context),
-        blockOrder(blockOrder) {}
+  SymbolTable &symbolTable;
+  FuseDAG(MLIRContext *context, BlockOpOrder &blockOrder,
+          SymbolTable &symbolTable)
+      : OpRewritePattern<enzymexla::JITCallOp>(context), blockOrder(blockOrder),
+        symbolTable(symbolTable) {}
   void initialize() { setHasBoundedRewriteRecursion(); }
 
   LogicalResult matchAndRewrite(enzymexla::JITCallOp jitCallOp,
                                 PatternRewriter &rewriter) const override {
     JITFusionInfo fusionInfo =
-        collectDependencyFusionInfo(jitCallOp, blockOrder);
+        collectDependencyFusionInfo(jitCallOp, blockOrder, symbolTable);
     if (fusionInfo.fusionCalls.size() < 2)
       return failure();
-    return rewriteFusion(rewriter, fusionInfo, blockOrder);
+    return rewriteFusion(rewriter, fusionInfo, blockOrder, symbolTable);
   }
 };
 
-static void fuseAdjacent(ModuleOp module) {
+static void fuseAdjacent(ModuleOp module, SymbolTable &symbolTable) {
   SmallVector<Block *> blocks;
   module.walk([&](Block *block) { blocks.push_back(block); });
 
@@ -678,10 +682,10 @@ static void fuseAdjacent(ModuleOp module) {
       // `resume` is never a member or a hoisted op, so it survives the rewrite.
       Operation *resume = nullptr;
       JITFusionInfo fusionInfo =
-          collectAdjacentFusionInfo(call, resume, blockOrder);
+          collectAdjacentFusionInfo(call, resume, blockOrder, symbolTable);
       if (fusionInfo.fusionCalls.size() >= 2) {
         rewriter.setInsertionPoint(call);
-        (void)rewriteFusion(rewriter, fusionInfo, blockOrder);
+        (void)rewriteFusion(rewriter, fusionInfo, blockOrder, symbolTable);
       }
       op = resume;
     }
@@ -693,11 +697,12 @@ struct FuseJITPass : public impl::FuseJITPassBase<FuseJITPass> {
 
   void runOnOperation() override {
     MLIRContext *context = &getContext();
+    SymbolTable symbolTable(getOperation());
 
     if (dag) {
       BlockOpOrder blockOrder;
       RewritePatternSet patterns(context);
-      patterns.add<FuseDAG>(context, blockOrder);
+      patterns.add<FuseDAG>(context, blockOrder, symbolTable);
       GreedyRewriteConfig config;
       config.setUseTopDownTraversal(top_down);
       config.setListener(&blockOrder);
@@ -707,7 +712,7 @@ struct FuseJITPass : public impl::FuseJITPassBase<FuseJITPass> {
     }
 
     if (adjacent)
-      fuseAdjacent(getOperation());
+      fuseAdjacent(getOperation(), symbolTable);
   }
 };
 
