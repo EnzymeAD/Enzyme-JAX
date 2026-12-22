@@ -5682,8 +5682,7 @@ static bool matchShiftedIota(Value v, int64_t dim, int64_t lo, APInt &offset) {
     return false;
   offset = APInt(intType.getWidth(), lo, /*isSigned=*/true,
                  /*implicitTrunc=*/true);
-  // Bounded so that a long chain that does not end in an iota stays cheap.
-  for (int depth = 0; depth < 32; ++depth) {
+  while (true) {
     if (auto iota = v.getDefiningOp<stablehlo::IotaOp>())
       return (int64_t)iota.getIotaDimension() == dim;
     if (auto sub = v.getDefiningOp<stablehlo::SubtractOp>()) {
@@ -5706,7 +5705,6 @@ static bool matchShiftedIota(Value v, int64_t dim, int64_t lo, APInt &offset) {
       return false;
     }
   }
-  return false;
 }
 
 // Moves the slices feeding the update of a DUS down to the DUS itself.
