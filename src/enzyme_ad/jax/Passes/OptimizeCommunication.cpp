@@ -5924,39 +5924,25 @@ struct DUSSinkSlicesComm
             na = 0;
             nb = m;
           } else {
-            // Otherwise pad `x` up to the window: the padded entries are never
-            // read either. The window has to contain `x`, so that the padded
-            // tensor is the window itself: one that starts or ends inside `x`
-            // would be read from their hull, a tensor of an extent that no
-            // other one has. Again only if the pad does not move data where
-            // the original did not.
-            if (na > 0 || nb < m)
+            // Padding an unwidenable sharded tensor along a sharded dimension
+            // turns one anchor collective into per-input sharded pads and
+            // inflates downstream tensor shapes; only pad when unsharded.
+            if (devices > 1)
               return nullptr;
-            if (!originMoves) {
-              int64_t cp = (nb - na + devices - 1) / devices,
-                      cm = (m + devices - 1) / devices;
-              for (int64_t k = 0; k < devices; k++) {
-                // The rows of `x` that device k holds once it is padded.
-                int64_t r0 = std::max<int64_t>(0, k * cp + na);
-                int64_t r1 = std::min(m, (k + 1) * cp + na);
-                if (r0 < r1 && (r0 < k * cm || r1 > std::min(m, (k + 1) * cm)))
-                  return nullptr;
-              }
-            }
             Value zero = finish(stablehlo::ConstantOp::create(
                 rewriter, op->getLoc(),
                 cast<ElementsAttr>(makeAttr(
                     RankedTensorType::get({}, xTy.getElementType()), 0))));
             SmallVector<int64_t> low(xTy.getRank(), 0), high(xTy.getRank(), 0),
                 interior(xTy.getRank(), 0);
-            low[dim] = -na;
-            high[dim] = nb - m;
+            low[dim] = std::max<int64_t>(0, -na);
+            high[dim] = std::max<int64_t>(0, nb - m);
             xw = stablehlo::PadOp::create(rewriter, op->getLoc(), x, zero, low,
                                           high, interior);
             copySharding(x, xw);
             xw = finish(xw);
-            nb -= na;
-            na = 0;
+            na += low[dim];
+            nb += low[dim];
           }
         }
       } else if (originMoves) {
