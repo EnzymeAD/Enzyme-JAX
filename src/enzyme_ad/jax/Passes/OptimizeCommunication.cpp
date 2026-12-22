@@ -5592,6 +5592,24 @@ parseMultiSliceConfigList(StringRef cfg, StringRef key) {
   return out;
 }
 
+// Does reading rows [a, a + s) of a tensor of extent `m`, split evenly over
+// `d` devices along that dimension, into a result of extent `s` split the
+// same way, move data between devices? It does not when every device's part
+// of the result lies within its own part of the source.
+static bool shiftedReadMovesData(int64_t m, int64_t a, int64_t s, int64_t d) {
+  if (d <= 1)
+    return false;
+  int64_t cm = (m + d - 1) / d, cs = (s + d - 1) / d;
+  for (int64_t k = 0; k < d; k++) {
+    int64_t r0 = k * cs, r1 = std::min(s, (k + 1) * cs);
+    if (r0 >= r1)
+      continue;
+    if (a + r0 < k * cm || a + r1 > std::min(m, (k + 1) * cm))
+      return true;
+  }
+  return false;
+}
+
 static bool getConstantDUSIndex(Value idx, int64_t &out) {
   DenseIntElementsAttr cst;
   if (auto sdyCst = idx.getDefiningOp<sdy::ConstantOp>()) {
@@ -5901,18 +5919,24 @@ struct DUSSinkSlicesComm
             // entries that would come from outside `x` are never read, so a
             // rotation of `x` serves, and is the cheapest exchange of a halo.
             // Rotations of one value by several amounts are later grouped.
-            // Never trade a read that moved no data for one that does.
+            // Never trade a read that moved no data for one that does: the
+            // rotation stands in for an exchange that this leaf already had,
+            // of its slice or of a rotation that it folds into. That the
+            // update moved data is not enough: it did so once, and each of
+            // its leaves would rotate.
             int64_t amount = ((na % m) + m) % m;
             Value shardingSrc = x;
+            bool exchanged = shiftedReadMovesData(m, a, b - a, devices);
             if (auto prevRot = x.getDefiningOp<enzymexla::RotateOp>();
                 prevRot && prevRot.getDimension() == dim) {
               x = prevRot.getOperand();
               amount = (((amount + prevRot.getAmount()) % m) + m) % m;
+              exchanged = true;
             }
             if (amount == 0) {
               xw = x;
             } else {
-              if (!originMoves) {
+              if (!originMoves || !exchanged) {
                 return nullptr;
               }
               xw = enzymexla::RotateOp::create(rewriter, op->getLoc(), x,
