@@ -6261,13 +6261,21 @@ struct DUSSinkSlicesComm
     }
 
     // Redirects the users of a narrow intermediate outside the widened chain
-    // to a slice of its wide version, so that the narrow chain dies and
-    // nothing is computed twice. Called once widening has succeeded.
+    // to a slice of its final wide version (chaining across multi-dimensional
+    // widenings so intermediate 1D-widened ops die), so that the narrow chain
+    // dies and nothing is computed twice. Called once widening has succeeded.
     void sinkOtherUses() {
       DenseSet<Operation *> narrowOps;
-      for (auto &[key, wide] : cache)
-        if (Operation *op = std::get<0>(key).getDefiningOp())
+      DenseMap<Value, std::tuple<int64_t, int64_t, Value>> nextWide;
+      for (auto &[key, wide] : cache) {
+        auto [v, dim, lo, hi] = key;
+        if (Operation *op = v.getDefiningOp())
           narrowOps.insert(op);
+        // `widen` returns `v` when `lo == hi == 0`, so every non-negative entry
+        // strictly grows the tensor and cannot form a cycle.
+        if (lo >= 0 && hi >= 0)
+          nextWide.try_emplace(v, dim, lo, wide);
+      }
       auto inChain = [&](Operation *user) {
         return user == anchor || createdSet.contains(user) ||
                narrowOps.contains(user);
@@ -6284,21 +6292,41 @@ struct DUSSinkSlicesComm
         auto ty = cast<RankedTensorType>(v.getType());
         SmallVector<int64_t> starts(ty.getRank(), 0), limits(ty.getShape()),
             strides(ty.getRank(), 1);
-        starts[dim] = lo;
-        limits[dim] += lo;
+        Value cur = v;
+        while (true) {
+          auto it = nextWide.find(cur);
+          if (it == nextWide.end())
+            break;
+          auto [stepDim, stepLo, stepWide] = it->second;
+          starts[stepDim] += stepLo;
+          limits[stepDim] += stepLo;
+          cur = stepWide;
+        }
         OpBuilder::InsertionGuard guard(rewriter);
-        if (Operation *wideOp = wide.getDefiningOp())
+        if (Operation *wideOp = cur.getDefiningOp())
           rewriter.setInsertionPointAfter(wideOp);
         else
           rewriter.setInsertionPointToStart(
-              cast<BlockArgument>(wide).getOwner());
-        Value narrow = stablehlo::SliceOp::create(rewriter, op->getLoc(), wide,
+              cast<BlockArgument>(cur).getOwner());
+        Value narrow = stablehlo::SliceOp::create(rewriter, op->getLoc(), cur,
                                                   starts, limits, strides);
         copySharding(v, narrow);
         track(narrow);
         rewriter.replaceUsesWithIf(v, narrow, [&](OpOperand &use) {
           return !inChain(use.getOwner());
         });
+      }
+    }
+
+    // Erases dead intermediates created by earlier dimensions of a multi-dim
+    // widening before `dedupe` runs so they do not linger or get matched as
+    // duplicates.
+    void eraseDeadCreated() {
+      for (Operation *op : llvm::reverse(created)) {
+        if (op->use_empty()) {
+          createdSet.erase(op);
+          rewriter.eraseOp(op);
+        }
       }
     }
   };
@@ -6353,9 +6381,6 @@ struct DUSSinkSlicesComm
         return nullptr;
       }
     }
-    widener.sinkOtherUses();
-    widener.dedupe();
-
     SmallVector<int64_t> sliceStarts(ty.getRank(), 0), limits(updTy.getShape()),
         strides(ty.getRank(), 1);
     for (int64_t d : dims) {
@@ -6365,6 +6390,10 @@ struct DUSSinkSlicesComm
     Value res = stablehlo::SliceOp::create(rewriter, anchor->getLoc(), wide,
                                            sliceStarts, limits, strides);
     Widener::copySharding(update, res);
+
+    widener.sinkOtherUses();
+    widener.eraseDeadCreated();
+    widener.dedupe();
     return res;
   }
 
