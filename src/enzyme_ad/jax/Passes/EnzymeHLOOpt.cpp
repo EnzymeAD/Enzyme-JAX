@@ -45242,37 +45242,38 @@ struct DUSDynamicSliceSimplify final
   }
 };
 
+// Like DUSDynamicSliceSimplify, for a dynamic_slice in the body of a while
+// whose start indices are affine in the induction variable. Rooted at the
+// slice rather than at the while so the greedy driver does not walk the whole
+// while body after every rewrite inside it.
 struct WhileDUSDSSimplify final
-    : public CheckedOpRewritePattern<stablehlo::WhileOp, WhileDUSDSSimplify> {
-  using CheckedOpRewritePattern<stablehlo::WhileOp,
+    : public CheckedOpRewritePattern<stablehlo::DynamicSliceOp,
+                                     WhileDUSDSSimplify> {
+  using CheckedOpRewritePattern<stablehlo::DynamicSliceOp,
                                 WhileDUSDSSimplify>::CheckedOpRewritePattern;
 
-  LogicalResult matchAndRewriteImpl(stablehlo::WhileOp op,
+  LogicalResult matchAndRewriteImpl(stablehlo::DynamicSliceOp dsOp,
                                     PatternRewriter &rewriter) const {
-    WhileLoopInfo info(op);
-    if (info.computeInfo().failed() || !info.isConstantStep() ||
-        info.getConstantStep() == 0) {
+    auto dusOp =
+        dsOp.getOperand().getDefiningOp<stablehlo::DynamicUpdateSliceOp>();
+    if (!dusOp)
       return failure();
+
+    for (Region *region = dsOp->getParentRegion(); region;) {
+      Operation *parent = region->getParentOp();
+      if (!parent)
+        break;
+      auto whileOp = dyn_cast<stablehlo::WhileOp>(parent);
+      if (whileOp && region == &whileOp.getBody()) {
+        WhileLoopInfo info(whileOp);
+        if (info.computeInfo().succeeded() && info.isConstantStep() &&
+            info.getConstantStep() != 0 &&
+            DUSDSSimplifyHelper(dsOp, dusOp, rewriter, &info).succeeded())
+          return success();
+      }
+      region = parent->getParentRegion();
     }
-
-    bool anyRewritten = false;
-
-    op.getBody().walk([&](stablehlo::DynamicSliceOp dsOp) {
-      auto dusOp =
-          dsOp.getOperand().getDefiningOp<stablehlo::DynamicUpdateSliceOp>();
-      if (!dusOp) {
-        return WalkResult::advance();
-      }
-
-      rewriter.setInsertionPoint(dsOp);
-      if (DUSDSSimplifyHelper(dsOp, dusOp, rewriter, &info).succeeded()) {
-        anyRewritten = true;
-      }
-
-      return WalkResult::advance();
-    });
-
-    return anyRewritten ? success() : failure();
+    return failure();
   }
 };
 
@@ -45473,46 +45474,36 @@ struct DUSDUS final
   }
 };
 
-// Pattern to simplify DUS(DUS) patterns inside a while body
-// Both DUS operations must have the WhileOp as their owner (be in the while
-// body)
+// Pattern to simplify DUS(DUS) patterns inside a while body, using the affine
+// form of the start indices in the induction variable. Rooted at the outer DUS
+// rather than at the while so the greedy driver does not walk the whole while
+// body after every rewrite inside it.
 struct WhileDUSDUSSimplify final
-    : public CheckedOpRewritePattern<stablehlo::WhileOp, WhileDUSDUSSimplify> {
-  using CheckedOpRewritePattern<stablehlo::WhileOp,
+    : public CheckedOpRewritePattern<stablehlo::DynamicUpdateSliceOp,
+                                     WhileDUSDUSSimplify> {
+  using CheckedOpRewritePattern<stablehlo::DynamicUpdateSliceOp,
                                 WhileDUSDUSSimplify>::CheckedOpRewritePattern;
 
-  LogicalResult matchAndRewriteImpl(stablehlo::WhileOp op,
+  LogicalResult matchAndRewriteImpl(stablehlo::DynamicUpdateSliceOp outerDUS,
                                     PatternRewriter &rewriter) const {
-    WhileLoopInfo info(op);
-    if (info.computeInfo().failed() || !info.isConstantStep() ||
-        info.getConstantStep() == 0) {
+    auto innerDUS =
+        outerDUS.getOperand().getDefiningOp<stablehlo::DynamicUpdateSliceOp>();
+    if (!innerDUS)
       return failure();
-    }
 
-    bool anyRewritten = false;
+    // Since outerDUS consumes innerDUS, outerDUS is inside whileOp's body when
+    // innerDUS is directly in it.
+    auto whileOp =
+        dyn_cast_or_null<stablehlo::WhileOp>(innerDUS->getParentOp());
+    if (!whileOp || innerDUS->getParentRegion() != &whileOp.getBody())
+      return failure();
 
-    op.getBody().walk([&](stablehlo::DynamicUpdateSliceOp outerDUS) {
-      auto innerDUS = outerDUS.getOperand()
-                          .getDefiningOp<stablehlo::DynamicUpdateSliceOp>();
-      if (!innerDUS) {
-        return WalkResult::advance();
-      }
+    WhileLoopInfo info(whileOp);
+    if (info.computeInfo().failed() || !info.isConstantStep() ||
+        info.getConstantStep() == 0)
+      return failure();
 
-      // Check that both DUS are in the while body
-      if (innerDUS->getParentOp() != op) {
-        return WalkResult::advance();
-      }
-
-      rewriter.setInsertionPoint(outerDUS);
-      if (DUSDUSSimplifyHelper(outerDUS, innerDUS, rewriter, &info)
-              .succeeded()) {
-        anyRewritten = true;
-      }
-
-      return WalkResult::advance();
-    });
-
-    return anyRewritten ? success() : failure();
+    return DUSDUSSimplifyHelper(outerDUS, innerDUS, rewriter, &info);
   }
 };
 
