@@ -299,6 +299,7 @@ struct MarkFunctionMemoryEffectsPass
     DenseMap<SymbolRefAttr, BitVector> funcEffects;
     DenseMap<SymbolRefAttr, SmallVector<BitVector>> funcArgEffects;
     DenseMap<SymbolRefAttr, FunctionOpInterface> symbolToFunc;
+    DenseMap<SymbolRefAttr, SmallVector<SymbolRefAttr>> funcCallees;
 
     CallGraph callGraph(module);
 
@@ -329,7 +330,18 @@ struct MarkFunctionMemoryEffectsPass
         argEffects.push_back(BitVector(4, 0));
       }
 
+      SmallVector<SymbolRefAttr> callees;
+      DenseSet<SymbolRefAttr> seenCallees;
       funcOp.walk([&](Operation *op) {
+        if (auto callOp = dyn_cast<CallOpInterface>(op)) {
+          if (auto calleeAttr = callOp.getCallableForCallee()) {
+            if (auto symRef = dyn_cast<SymbolRefAttr>(calleeAttr)) {
+              if (seenCallees.insert(symRef).second)
+                callees.push_back(symRef);
+            }
+          }
+        }
+
         if (op->hasTrait<OpTrait::HasRecursiveMemoryEffects>()) {
           return WalkResult::advance();
         }
@@ -377,23 +389,20 @@ struct MarkFunctionMemoryEffectsPass
       funcEffects[symRef] = std::move(effects);
       funcArgEffects[symRef] = std::move(argEffects);
       symbolToFunc[symRef] = funcOp;
+      funcCallees[symRef] = std::move(callees);
     }
 
-    auto propagate = [&](FunctionOpInterface funcOp, BitVector &effects) {
-      funcOp.walk([&](Operation *op) {
-        if (auto callOp = dyn_cast<CallOpInterface>(op)) {
-          if (auto calleeAttr = callOp.getCallableForCallee()) {
-            if (auto symRef = dyn_cast<SymbolRefAttr>(calleeAttr)) {
-
-              auto funcEffectsSymRef = funcEffects.lookup(symRef);
-              for (int i = 0; i < funcEffectsSymRef.size(); i++) {
-                if (funcEffectsSymRef[i])
-                  effects.set(i);
-              }
-            }
-          }
+    auto propagate = [&](SymbolRefAttr symRef, BitVector &effects) {
+      auto it = funcCallees.find(symRef);
+      if (it == funcCallees.end())
+        return;
+      for (SymbolRefAttr calleeSymRef : it->second) {
+        auto funcEffectsSymRef = funcEffects.lookup(calleeSymRef);
+        for (int i = 0; i < funcEffectsSymRef.size(); i++) {
+          if (funcEffectsSymRef[i])
+            effects.set(i);
         }
-      });
+      }
     };
 
     if (hasCycle) {
@@ -422,8 +431,8 @@ struct MarkFunctionMemoryEffectsPass
                                                funcArgEffects);
           auto &effects = funcEffects[symRef];
           size_t before = getNumEffects(effects);
-          propagate(funcOp, effects);
-          changed = getNumEffects(effects) != before;
+          propagate(symRef, effects);
+          changed |= getNumEffects(effects) != before;
         }
       }
 
@@ -450,7 +459,7 @@ struct MarkFunctionMemoryEffectsPass
         analyzeFunctionArgumentMemoryEffects(funcOp, funcArgEffects[symRef],
                                              funcArgEffects);
         auto &effects = funcEffects[symRef];
-        propagate(funcOp, effects);
+        propagate(symRef, effects);
       }
     }
 

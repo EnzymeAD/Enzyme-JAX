@@ -176,6 +176,7 @@ func::FuncOp CreateWrapperUnbatchedFunction(
   for (Value v : captures)
     if (!v.getDefiningOp<stablehlo::ConstantOp>())
       return nullptr;
+  DenseSet<Value> captureSet(captures.begin(), captures.end());
   OpBuilder::InsertionGuard guard(rewriter);
   rewriter.setInsertionPointToStart(modOp.getBody());
 
@@ -220,26 +221,29 @@ func::FuncOp CreateWrapperUnbatchedFunction(
     // clones a region with a mapping of its own, and a value the region
     // took from the wrapper's body would be left behind when the wrapper
     // is inlined and erased.
-    for (Region &region : clonedOp->getRegions()) {
-      for (Block &block : region) {
-        OpBuilder::InsertionGuard g(rewriter);
-        rewriter.setInsertionPointToStart(&block);
-        DenseMap<Value, Value> local;
-        block.walk([&](Operation *inner) {
-          for (OpOperand &use : inner->getOpOperands()) {
-            Value v = use.get();
-            if (!llvm::is_contained(captures, v))
-              continue;
-            auto it = local.find(v);
-            if (it == local.end())
-              it =
-                  local
-                      .insert(
-                          {v, rewriter.clone(*v.getDefiningOp())->getResult(0)})
-                      .first;
-            use.set(it->second);
-          }
-        });
+    if (!captures.empty()) {
+      for (Region &region : clonedOp->getRegions()) {
+        for (Block &block : region) {
+          OpBuilder::InsertionGuard g(rewriter);
+          rewriter.setInsertionPointToStart(&block);
+          DenseMap<Value, Value> local;
+          block.walk([&](Operation *inner) {
+            for (OpOperand &use : inner->getOpOperands()) {
+              Value v = use.get();
+              if (!captureSet.contains(v))
+                continue;
+              auto it = local.find(v);
+              if (it == local.end())
+                it =
+                    local
+                        .insert(
+                            {v,
+                             rewriter.clone(*v.getDefiningOp())->getResult(0)})
+                        .first;
+              use.set(it->second);
+            }
+          });
+        }
       }
     }
     for (size_t i = 0; i < op->getNumResults(); i++) {
