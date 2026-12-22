@@ -29,6 +29,7 @@
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/LowerInvoke.h"
 
+#include "src/enzyme_ad/jax/Passes/ThrustRewrite.h"
 #include "src/enzyme_ad/jax/RegistryUtils.h"
 #include "llvm/Support/TargetSelect.h"
 #include <system_error>
@@ -52,6 +53,9 @@ extern "C" std::string runLLVMToMLIRRoundTrip(std::string input,
     Err.print(/*ProgName=*/"LLVMToMLIR", err_stream);
     err_stream.flush();
     exit(1);
+  }
+  if (backend != "cuda" && backend != "rocm") {
+    mlir::enzyme::rewriteThrustForNonGpuBackends(*llvmModule);
   }
   if (options->lowerInvoke) {
     llvm::PassBuilder PB(Context);
