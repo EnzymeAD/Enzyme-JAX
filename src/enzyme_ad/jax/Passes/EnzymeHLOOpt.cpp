@@ -11830,7 +11830,7 @@ struct BroadcastInDimSimplify
     ArrayRef<int64_t> broadcastDims = op.getBroadcastDimensions();
     SmallVector<int64_t> strides = computeStrides(shape);
     // Attributes are equal when their bits are: -0.0 differs from 0.0.
-    SmallVector<Attribute> values(elements.getValues<Attribute>());
+    auto values = elements.getValues<Attribute>();
 
     // The elements vary along a dimension if one differs from the previous one
     // along it. Each such dimension, after the one it is broadcast to.
