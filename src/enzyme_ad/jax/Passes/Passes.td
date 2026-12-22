@@ -1056,6 +1056,25 @@ def EnzymeLiftControlFlowToSCFPass : Pass<"enzyme-lift-cf-to-scf"> {
   ];
 }
 
+def LegalizeStableHLOToSCFPass : Pass<"legalize-stablehlo-to-scf"> {
+  let summary = "Convert StableHLO control flow ops to the SCF dialect";
+  let description = [{
+    Converts `stablehlo.while` to `scf.for` when it is a counted loop, and to
+    `scf.while` otherwise. A counted loop compares a signless integer
+    loop-carried value with `LT` against a loop-invariant bound and increments
+    it by a loop-invariant step.
+    
+    Converts `stablehlo.if` to `scf.if` and `stablehlo.case` to a chain of
+    nested `scf.if`. Scalar predicates and loop bounds are read out of their
+    tensors with `tensor.extract`.
+  }];
+  let dependentDialects = [
+    "scf::SCFDialect",
+    "stablehlo::StablehloDialect",
+    "tensor::TensorDialect",
+  ];
+}
+
 def LLVMToAffineAccessPass : Pass<"llvm-to-affine-access"> {
   let summary = "";
   let dependentDialects = ["LLVM::LLVMDialect", "enzyme::EnzymeDialect",
