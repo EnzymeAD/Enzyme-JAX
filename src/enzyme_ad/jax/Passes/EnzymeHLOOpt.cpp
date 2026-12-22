@@ -49927,11 +49927,29 @@ struct EnzymeHLOOptPass
                                                      &blockOrder);
     }
 
+    struct CheckedBlockOpOrderListener : RewriterBase::ForwardingListener {
+      explicit CheckedBlockOpOrderListener(enzyme::BlockOpOrder &blockOrder)
+          : ForwardingListener(&blockOrder) {}
+      void notifyOperationInserted(Operation *op,
+                                   OpBuilder::InsertPoint previous) override {
+        enzyme::updateCheckedRewriteContextForOp(op);
+        ForwardingListener::notifyOperationInserted(op, previous);
+      }
+      void notifyOperationModified(Operation *op) override {
+        enzyme::updateCheckedRewriteContextForOp(op);
+        ForwardingListener::notifyOperationModified(op);
+      }
+    };
+
+    enzyme::ScopedCheckedRewriteContext scopedRewriteCtx(
+        enzyme::analyzeCheckedRewriteContext(getOperation()));
+    CheckedBlockOpOrderListener listener(blockOrder);
+
     GreedyRewriteConfig config;
     config.setMaxIterations(max_iterations);
     config.setUseTopDownTraversal(top_down);
     config.enableFolding();
-    config.setListener(&blockOrder);
+    config.setListener(&listener);
     // The canonicalizer's default: no identical-block merging. Merging adds
     // successor operands for the values the blocks differed in, and e.g.
     // llvm.invoke cannot carry an index-typed successor operand.

@@ -288,11 +288,14 @@ public:
     auto op = getOperation();
     if (op->hasAttr(transform::TransformDialect::kWithNamedSequenceAttrName))
       op->removeAttr(transform::TransformDialect::kWithNamedSequenceAttrName);
-    op->walk<WalkOrder::PreOrder>([&](Operation *op) {
-      if (isa<transform::TransformOpInterface>(op)) {
-        op->erase();
+    op->walk<WalkOrder::PreOrder>([&](Operation *nested) {
+      if (isa<transform::TransformOpInterface>(nested)) {
+        nested->erase();
         return WalkResult::skip();
       }
+      // Transform ops live at module scope, not inside function bodies.
+      if (isa<FunctionOpInterface>(nested))
+        return WalkResult::skip();
       return WalkResult::advance();
     });
   }
