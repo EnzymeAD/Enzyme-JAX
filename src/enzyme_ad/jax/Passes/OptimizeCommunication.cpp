@@ -5395,13 +5395,15 @@ struct ReorderAssociativeOp : public OpRewritePattern<opTy> {
   }
 };
 
-/// Tracks per-block operation ordering and an index of zero-operand ops
-/// (`ConstantOp`, `sdy::ConstantOp`, `IotaOp`) for O(1) deduplication across
-/// anchors.
+/// A `BlockOpOrder` that also indexes the zero-operand ops (`ConstantOp`,
+/// `sdy::ConstantOp`, `IotaOp`) of each block by hash, so that an equivalent
+/// op is found without scanning the block. Invariant: an op is in
+/// `zeroOpBuckets[block][hash]` if and only if `zeroOpKeys[op]` is
+/// `(block, hash)`. That is the hash the op was indexed with, which is stale
+/// once its attributes change.
 struct OptimizeCommBlockOrder : public BlockOpOrder {
   static bool isIndexedZeroOperandOp(Operation *op) {
-    return op &&
-           isa<stablehlo::ConstantOp, sdy::ConstantOp, stablehlo::IotaOp>(op);
+    return isa<stablehlo::ConstantOp, sdy::ConstantOp, stablehlo::IotaOp>(op);
   }
 
   static size_t hashZeroOperandOp(Operation *op) {
@@ -5415,29 +5417,25 @@ struct OptimizeCommBlockOrder : public BlockOpOrder {
   }
 
   void eraseFromIndex(Operation *op) {
-    auto it = zeroOpKeys.find(op);
-    if (it == zeroOpKeys.end())
+    auto keyIt = zeroOpKeys.find(op);
+    if (keyIt == zeroOpKeys.end())
       return;
-    auto [block, hash] = it->second;
-    zeroOpKeys.erase(it);
-    auto blockIt = zeroOpBuckets.find(block);
-    if (blockIt == zeroOpBuckets.end())
-      return;
-    auto bucketIt = blockIt->second.find(hash);
-    if (bucketIt == blockIt->second.end())
-      return;
+    auto [block, hash] = keyIt->second;
+    zeroOpKeys.erase(keyIt);
+    auto &buckets = zeroOpBuckets.find(block)->second;
+    auto bucketIt = buckets.find(hash);
     auto &ops = bucketIt->second;
-    if (auto opIt = llvm::find(ops, op); opIt != ops.end())
-      ops.erase(opIt);
+    ops.erase(llvm::find(ops, op));
     if (ops.empty())
-      blockIt->second.erase(bucketIt);
+      buckets.erase(bucketIt);
   }
 
+  // Indexes `op` with the attributes it has now, if its block is indexed.
   void recordZeroOperandOp(Operation *op) {
     if (!isIndexedZeroOperandOp(op))
       return;
     Block *block = op->getBlock();
-    auto blockIt = block ? zeroOpBuckets.find(block) : zeroOpBuckets.end();
+    auto blockIt = zeroOpBuckets.find(block);
     if (blockIt == zeroOpBuckets.end()) {
       eraseFromIndex(op);
       return;
@@ -5452,37 +5450,32 @@ struct OptimizeCommBlockOrder : public BlockOpOrder {
     zeroOpKeys[op] = {block, hash};
   }
 
+  // The indexed ops in the block of `candidate` that have its hash: a superset
+  // of those equivalent to it. The first query on a block indexes its ops.
   ArrayRef<Operation *> findZeroOperandCandidates(Operation *candidate) {
     if (!isIndexedZeroOperandOp(candidate))
       return {};
     Block *block = candidate->getBlock();
-    if (!block)
-      return {};
     auto [blockIt, inserted] = zeroOpBuckets.try_emplace(block);
-    if (inserted) {
-      for (Operation &op : *block) {
-        if (!isIndexedZeroOperandOp(&op))
-          continue;
-        size_t hash = hashZeroOperandOp(&op);
-        blockIt->second[hash].push_back(&op);
-        zeroOpKeys[&op] = {block, hash};
-      }
-    }
+    if (inserted)
+      for (Operation &op : *block)
+        recordZeroOperandOp(&op);
     auto bucketIt = blockIt->second.find(hashZeroOperandOp(candidate));
-    return bucketIt == blockIt->second.end()
-               ? ArrayRef<Operation *>{}
-               : ArrayRef<Operation *>{bucketIt->second};
+    if (bucketIt == blockIt->second.end())
+      return {};
+    return bucketIt->second;
   }
 
   // Returns an op equivalent to `cand` preceding it in the same block, or
-  // appends later equivalents in the same block to `below`.
+  // appends later equivalents in the same block to `below`. Looks at the
+  // first 256 of `candidates` only.
   template <typename Range>
   Operation *findEquivalentIn(Operation *cand, Range &&candidates,
                               SmallVectorImpl<Operation *> &below,
-                              Operation *skip = nullptr, int limit = 0) {
+                              Operation *skip = nullptr) {
     int seen = 0;
     for (Operation *other : candidates) {
-      if (limit > 0 && ++seen > limit)
+      if (++seen > 256)
         break;
       if (other == cand || other == skip ||
           other->getBlock() != cand->getBlock())
@@ -5501,8 +5494,6 @@ struct OptimizeCommBlockOrder : public BlockOpOrder {
   // `v`'s defining op), or records `v`'s op and replaces later equivalents.
   Value deduplicateZeroOperandOp(Value v, PatternRewriter &rewriter) {
     Operation *op = v.getDefiningOp();
-    if (!isIndexedZeroOperandOp(op))
-      return v;
     SmallVector<Operation *> below;
     if (Operation *existing =
             findEquivalentIn(op, findZeroOperandCandidates(op), below)) {
@@ -5515,6 +5506,8 @@ struct OptimizeCommBlockOrder : public BlockOpOrder {
     return v;
   }
 
+  // Also called when an op is moved (e.g. a constant that the folder hoists to
+  // another block), so that the index follows it.
   void notifyOperationInserted(Operation *op,
                                OpBuilder::InsertPoint previous) override {
     BlockOpOrder::notifyOperationInserted(op, previous);
@@ -5755,8 +5748,7 @@ struct DUSSinkSlicesComm
     }
 
     bool isBeforeInBlock(Operation *a, Operation *b) const {
-      return blockOrder ? blockOrder->isBeforeInBlock(a, b)
-                        : a->isBeforeInBlock(b);
+      return blockOrder->isBeforeInBlock(a, b);
     }
 
     void rollback() {
@@ -5780,10 +5772,10 @@ struct DUSSinkSlicesComm
     }
 
     template <typename Range>
-    Operation *findExistingIn(Operation *cand, Range &&candidates, int limit) {
+    Operation *findExistingIn(Operation *cand, Range &&candidates) {
       SmallVector<Operation *> below;
       if (Operation *existing = blockOrder->findEquivalentIn(
-              cand, std::forward<Range>(candidates), below, anchor, limit))
+              cand, std::forward<Range>(candidates), below, anchor))
         return existing;
       for (Operation *user : below)
         if (!createdSet.contains(user))
@@ -5792,18 +5784,18 @@ struct DUSSinkSlicesComm
     }
 
     // An op equivalent to `cand` that already exists ahead of it, if any.
-    // Looked for in the zero-operand index for constants/iotas, or among the
-    // users of the first non-constant operand (falling back to operand 0 when
-    // all operands are constants). One placed after `cand` cannot be reused
+    // Looked for in the zero-operand index for an op without operands, or
+    // among the users of the first non-constant operand (of the first operand
+    // when all are constants). One placed after `cand` cannot be reused
     // (the ops being built sit between the two), but `cand` can take its place
     // once the widening has succeeded: it is remembered for `dedupe`. (The
     // anchors are visited from the last up, so an earlier anchor's copy is
     // usually below.)
     Operation *findExisting(Operation *cand) {
-      if (OptimizeCommBlockOrder::isIndexedZeroOperandOp(cand))
-        return findExistingIn(cand, blockOrder->findZeroOperandCandidates(cand),
-                              /*limit=*/0);
-      Value searchOperand;
+      if (cand->getNumOperands() == 0)
+        return findExistingIn(cand,
+                              blockOrder->findZeroOperandCandidates(cand));
+      Value searchOperand = cand->getOperand(0);
       for (Value operand : cand->getOperands()) {
         if (matchPattern(operand, m_Constant()) ||
             operand.getDefiningOp<sdy::ConstantOp>())
@@ -5811,11 +5803,7 @@ struct DUSSinkSlicesComm
         searchOperand = operand;
         break;
       }
-      if (!searchOperand && cand->getNumOperands() > 0)
-        searchOperand = cand->getOperand(0);
-      if (!searchOperand)
-        return nullptr;
-      return findExistingIn(cand, searchOperand.getUsers(), /*limit=*/256);
+      return findExistingIn(cand, searchOperand.getUsers());
     }
 
     // Equivalent ops below a created op, replaced by it once the widening
