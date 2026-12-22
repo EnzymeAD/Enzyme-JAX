@@ -5942,7 +5942,9 @@ struct DUSSinkSlicesComm
         return nullptr;
       auto ty = dyn_cast<RankedTensorType>(v.getType());
       Operation *op = v.getDefiningOp();
-      if (ty && ty.hasStaticShape() && op && !isCheapViewOrConstant(op, dim)) {
+      bool cacheByExtent =
+          ty && ty.hasStaticShape() && op && !isCheapViewOrConstant(op, dim);
+      if (cacheByExtent) {
         int64_t m = ty.getDimSize(dim);
         int64_t targetSize = m + lo + hi;
         if (targetSize > 0) {
@@ -5972,8 +5974,7 @@ struct DUSSinkSlicesComm
       Value res = widenImpl(v, dim, lo, hi);
       if (res) {
         cache.try_emplace(key, res);
-        if (lo >= 0 && hi >= 0 && ty && ty.hasStaticShape() && op &&
-            !isCheapViewOrConstant(op, dim)) {
+        if (lo >= 0 && hi >= 0 && cacheByExtent) {
           wideByExtent.try_emplace(
               std::make_tuple(v, dim, ty.getDimSize(dim) + lo + hi), lo, res);
         }
