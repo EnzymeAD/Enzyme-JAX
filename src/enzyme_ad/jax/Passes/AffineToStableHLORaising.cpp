@@ -6688,7 +6688,8 @@ struct AffineToStableHLORaisingPass
     return elseAborts;
   }
 
-  static std::optional<int64_t> guardBound(Value v, Operation *anchor) {
+  static std::optional<int64_t> guardBound(Value v, Operation *anchor,
+                                           std::optional<DominanceInfo> &domInfo) {
     if (!anchor)
       return std::nullopt;
     std::optional<int64_t> bound;
@@ -6729,7 +6730,9 @@ struct AffineToStableHLORaisingPass
       block = block->getParentOp()->getBlock();
     if (!block)
       return bound;
-    DominanceInfo dominance(block->getParentOp());
+    if (!domInfo)
+      domInfo.emplace(block->getParentOp());
+    DominanceInfo &dominance = *domInfo;
     for (Operation *user : v.getUsers()) {
       auto cmp = dyn_cast<arith::CmpIOp>(user);
       if (!cmp)
@@ -6759,7 +6762,8 @@ struct AffineToStableHLORaisingPass
   // arithmetic the launch plumbing wraps it in, or a guard dominating
   // `anchor`.
   static std::optional<int64_t>
-  derivedExtentBound(Value v, unsigned depth = 0, Operation *anchor = nullptr) {
+  derivedExtentBound(Value v, unsigned depth, Operation *anchor,
+                     std::optional<DominanceInfo> &domInfo) {
     if (depth > 8)
       return std::nullopt;
     while (true) {
@@ -6778,7 +6782,7 @@ struct AffineToStableHLORaisingPass
       return cst.getSExtValue();
     Operation *def = v.getDefiningOp();
     auto operandBound = [&](unsigned i) {
-      return derivedExtentBound(def->getOperand(i), depth + 1, anchor);
+      return derivedExtentBound(def->getOperand(i), depth + 1, anchor, domInfo);
     };
     // A min is bounded by either bounded side; a max or a select needs both.
     if (isa_and_nonnull<arith::MinSIOp, arith::MinUIOp, LLVM::SMinOp,
@@ -6829,7 +6833,7 @@ struct AffineToStableHLORaisingPass
       return isa<arith::AddIOp>(def) ? *b + k.getSExtValue()
                                      : *b - k.getSExtValue();
     }
-    return guardBound(v, anchor);
+    return guardBound(v, anchor, domInfo);
   }
 
   // Bound on a parallel axis implied by the static scratch buffers its iv
@@ -7074,6 +7078,7 @@ struct AffineToStableHLORaisingPass
   readAxisBounds(AffineMap lbMap, ValueRange lbOperands, AffineMap ubMap,
                  ValueRange ubOperands, const AxisBoundOptions &opts) {
     AxisBounds bounds;
+    std::optional<DominanceInfo> domInfo;
     auto operandOf = [&](Value v) -> int64_t {
       auto it = llvm::find_if(bounds.operands,
                               [&](const auto &o) { return o.value == v; });
@@ -7093,7 +7098,7 @@ struct AffineToStableHLORaisingPass
       }
       if (!opts.extents)
         return -1;
-      auto bound = derivedExtentBound(v, 0, opts.anchor);
+      auto bound = derivedExtentBound(v, 0, opts.anchor, domInfo);
       if (!bound || *bound < 0)
         return -1;
       bounds.operands.push_back({v, false, {0, *bound}});
