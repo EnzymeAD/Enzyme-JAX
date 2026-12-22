@@ -18436,40 +18436,34 @@ struct ReshapeElementwise final
       : CheckedOpRewritePattern(context, benefit, generatedNames),
         onlySingleUser(onlySingleUser), onlyFusible(onlyFusible) {}
 
-  /// Collects the users of the operand of `op` other than `op`. Fails unless
-  /// they all are reshapes to the shape of `op` up to unit dimensions, and
-  /// the operand has another one: reshapes that only move unit dimensions
-  /// would otherwise each move the operand to their own shape in turn.
-  static LogicalResult
-  collectSiblings(stablehlo::ReshapeOp op,
-                  SmallVectorImpl<stablehlo::ReshapeOp> &siblings) {
+  /// Whether every user of the operand of `op` is a reshape to the shape of
+  /// `op` up to unit dimensions, a shape that differs from the operand's by
+  /// more than unit dimensions: reshapes that only move unit dimensions would
+  /// otherwise each move the operand to their own shape in turn.
+  static bool onlyHasSiblingUsers(stablehlo::ReshapeOp op) {
     SmallVector<int64_t> sizes = nonUnitSizes(op.getType().getShape());
     if (sizes == nonUnitSizes(op.getOperand().getType().getShape()))
-      return failure();
+      return false;
     for (Operation *user : op.getOperand().getUsers()) {
-      if (user == op)
-        continue;
       auto sibling = dyn_cast<stablehlo::ReshapeOp>(user);
       if (!sibling || nonUnitSizes(sibling.getType().getShape()) != sizes)
-        return failure();
-      siblings.push_back(sibling);
+        return false;
     }
-    return success();
+    return true;
   }
 
   LogicalResult matchAndRewriteImpl(stablehlo::ReshapeOp op,
                                     PatternRewriter &rewriter) const {
     auto elem = op.getOperand().getDefiningOp();
-    if (!elem || !stablehlo::hasTraitElementwise(elem) ||
-        elem->getNumResults() != 1)
+    if (!elem || !stablehlo::hasTraitElementwise(elem))
       return failure();
 
     // When `elem` is to have a single user, it may still have other reshapes
     // to the shape of `op` up to unit dimensions: it moves to that shape for
     // all of them, which then only insert or remove unit dimensions.
-    SmallVector<stablehlo::ReshapeOp> siblings;
-    if (onlySingleUser && !llvm::hasSingleElement(elem->getUsers()) &&
-        failed(collectSiblings(op, siblings)))
+    bool hasSiblings =
+        onlySingleUser && !llvm::hasSingleElement(elem->getUsers());
+    if (hasSiblings && !onlyHasSiblingUsers(op))
       return failure();
 
     // Collect all elementwise operations in the chain using recursive DFS.
@@ -18517,7 +18511,7 @@ struct ReshapeElementwise final
     // With siblings, the reshape only moves onto leaves that are shape ops
     // themselves, one of them a reshape for it to merge with: on other leaves
     // it would add reshapes while those of the siblings stay.
-    if (!siblings.empty()) {
+    if (hasSiblings) {
       bool hasReshapeLeaf = false;
       for (Value leaf : leafOperands) {
         if (leaf.getDefiningOp<stablehlo::ReshapeOp>())
@@ -18605,9 +18599,8 @@ struct ReshapeElementwise final
     // elementwise op, which its siblings now reshape.
     Value newElem = reshapedValues[elem->getResult(0)];
     rewriter.replaceOp(op, newElem);
-    for (stablehlo::ReshapeOp sibling : siblings)
-      rewriter.modifyOpInPlace(
-          sibling, [&] { sibling.getOperandMutable().assign(newElem); });
+    if (hasSiblings)
+      rewriter.replaceAllUsesWith(elem->getResult(0), newElem);
 
     // Left in place, the dead ops would still count as users of the leaves and
     // block the single user check for a reshape of a leaf.

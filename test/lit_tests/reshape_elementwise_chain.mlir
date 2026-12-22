@@ -24,9 +24,9 @@ func.func @chain(%x0: tensor<4xf64>, %c: tensor<4xf64>) -> tensor<6x4xf64> {
   return %res : tensor<6x4xf64>
 }
 
-// An elementwise op whose only users are reshapes (even to distinct shapes)
-// moves into one target shape and redirects sibling reshapes when its leaves
-// are already reshapes, broadcasts, or constants.
+// An elementwise op whose only users are reshapes to one shape up to unit
+// dimensions moves to that shape, which its other reshapes then reshape, when
+// its leaves are reshapes, broadcasts or constants, one of them a reshape.
 // CHECK-LABEL: func.func @sibling_reshape_users(
 // CHECK-SAME: %[[A:.+]]: tensor<1x12xf32>, %[[S:.+]]: tensor<1xf32>)
 // CHECK-NOT: stablehlo.add {{.+}} : tensor<3x4xf32>
