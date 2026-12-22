@@ -1408,6 +1408,10 @@ def : HLODerivative<"TransposeOp", (Op $x),
                     (SelectIfActive $x, (Transpose (Shadow $x), (Permutation)), (HLOConstantFP<"0">))
                   >;
 
+def : HLOInactiveOp<"UniformDequantizeOp">;
+
+def : HLOInactiveOp<"UniformQuantizeOp">;
+
 // FFT rules
 def SelectIfRFFT : StaticSelect<"cast<FftOp>(op).getFftType() == FftType::RFFT">;
 def SelectIfIRFFT : StaticSelect<"cast<FftOp>(op).getFftType() == FftType::IRFFT">;
