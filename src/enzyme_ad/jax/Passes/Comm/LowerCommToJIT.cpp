@@ -1612,6 +1612,7 @@ struct LowerCommMpiAllreduceOpToJIT
   }
 };
 
+// TODO make it in-place? only root should write to recvbuf
 struct LowerCommMpiReduceOpToJIT
     : public OpConversionPattern<comm::MpiReduceOp> {
   using OpConversionPattern::OpConversionPattern;
