@@ -6007,6 +6007,11 @@ struct DUSSinkSlicesComm
               if (!originMoves) {
                 return nullptr;
               }
+              // A rotation of a constant expression is not turned into a halo
+              // exchange (see `isValidSpmdHaloOperand`) and would be left as
+              // it is.
+              if (isConstantExpression(x))
+                return nullptr;
               xw = enzymexla::RotateOp::create(rewriter, op->getLoc(), x,
                                                static_cast<int32_t>(amount),
                                                static_cast<int32_t>(dim));
@@ -6100,6 +6105,8 @@ struct DUSSinkSlicesComm
       // fallbacks, never trade a read that moved no data for one that does:
       // the widening fails then, since computing the value on the other window
       // as well would clone it, and what it is computed from, once per offset.
+      // It fails as well for a value that is not sharded along `dim`: its
+      // rotation would not be turned into a halo exchange either.
       int64_t extent = newTy.getDimSize(dim);
       auto extentKey = std::make_tuple(v, dim, extent);
       if (auto it = wideByExtent.find(extentKey); it != wideByExtent.end()) {
@@ -6107,8 +6114,7 @@ struct DUSSinkSlicesComm
         int64_t devices = 1;
         if (auto vs = getEffectiveSharding(v))
           devices = getNumDevicesAlongDimension(vs, dim, anchor);
-        if (devices > 1 &&
-            !windowReadMovesData(ty.getDimSize(dim), -lo, devices))
+        if (!windowReadMovesData(ty.getDimSize(dim), -lo, devices))
           return nullptr;
         OpBuilder::InsertionGuard guard(rewriter);
         rewriter.setInsertionPointAfterValue(baseWide);
