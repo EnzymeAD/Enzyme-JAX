@@ -162,7 +162,8 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
           site.getSem() != tt::MemSemantic::RELAXED ||
           site.getScope() != tt::MemSyncScope::GPU ||
           !site.getResult().use_empty() ||
-          !isa<RankedTensorType>(site.getVal().getType()))
+          (!isa<RankedTensorType>(site.getVal().getType()) &&
+           (!fresh || grid.empty() || site.getVal().getType() != elem)))
         return failure();
 
     auto fn = cast<tt::FuncOp>(arg.getOwner()->getParentOp());
@@ -184,7 +185,7 @@ private:
   static void replaceUpdate(PatternRewriter &rewriter, tt::AtomicRMWOp op,
                             Type elem, bool fresh) {
     rewriter.setInsertionPoint(op);
-    auto type = cast<RankedTensorType>(op.getVal().getType());
+    auto type = op.getVal().getType();
     Location loc = op.getLoc();
     Value val = op.getVal();
     Value zero =
@@ -214,17 +215,17 @@ private:
 
   static Value addToZero(PatternRewriter &rewriter, Location loc, Value val,
                          Value zero, Type elem) {
-    auto type = cast<RankedTensorType>(val.getType());
     // Adding an already rounded contribution to +0 maps -0 to +0. A
     // select also prevents contraction with a preceding multiply that
     // underflows to -0. On targets with FTZ global FP32 atomics, either
     // sign of a subnormal input produces +0 as well.
     Value isZero;
     if (elem.isF32()) {
-      auto minNormal =
+      TypedAttr minNormal =
           rewriter.getF32FloatAttr(std::numeric_limits<float>::min());
-      Value threshold = arith::ConstantOp::create(
-          rewriter, loc, DenseElementsAttr::get(type, minNormal));
+      if (auto type = dyn_cast<RankedTensorType>(val.getType()))
+        minNormal = DenseElementsAttr::get(type, minNormal);
+      Value threshold = arith::ConstantOp::create(rewriter, loc, minNormal);
       Value abs = math::AbsFOp::create(rewriter, loc, val);
       isZero = arith::CmpFOp::create(rewriter, loc, arith::CmpFPredicate::OLT,
                                      abs, threshold);
