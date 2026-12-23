@@ -5775,8 +5775,9 @@ struct DUSSinkSlicesComm
     // The state to roll back to when a shifted recompute (`lo < 0 || hi < 0`)
     // is given up. Every nested request is shifted itself, so nothing is
     // recorded in `aliases` (shifted custom calls along another dimension are
-    // refused), and `failed` only stores keys from before the checkpoint whose
-    // failure does not depend on the speculative ops.
+    // refused) or `wideByExtent` (only non-shifted widenings are recorded), and
+    // `failed` only stores keys from before the checkpoint whose failure does
+    // not depend on the speculative ops.
     struct Checkpoint {
       size_t createdSize = 0;
       size_t cacheSize = 0;
@@ -5915,28 +5916,6 @@ struct DUSSinkSlicesComm
           rewriter, loc, cast<ElementsAttr>(makeAttr(ty, val)));
       copySharding(like, res);
       return finish(res);
-    }
-
-    // Whether another window on the result of `op` along `dim` comes for free:
-    // a view moves its own window, a constant is created anew.
-    static bool isCheapViewOrConstant(Operation *op, int64_t dim) {
-      if (isa<stablehlo::ConstantOp, sdy::ConstantOp, stablehlo::IotaOp,
-              stablehlo::SliceOp, enzymexla::RotateOp, enzymexla::MultiSliceOp,
-              stablehlo::BroadcastInDimOp, stablehlo::ReshapeOp>(op))
-        return true;
-      if (auto cc = dyn_cast<stablehlo::CustomCallOp>(op);
-          cc && cc.getNumOperands() == 1) {
-        SpmdInternalOpKind kind = classifySpmdInternalOp(cc);
-        if (kind == SpmdInternalOpKind::MultiSlice ||
-            kind == SpmdInternalOpKind::MultiRotate) {
-          if (auto cfg = cc->getAttrOfType<StringAttr>("backend_config")) {
-            auto ccDim = parseMultiSliceConfigInt(cfg.getValue(), "dimension");
-            if (ccDim && *ccDim == dim)
-              return true;
-          }
-        }
-      }
-      return false;
     }
 
     // Moves the window of a slice of `x`. When the new window leaves `x`,
@@ -6149,17 +6128,15 @@ struct DUSSinkSlicesComm
         return nullptr;
       auto loc = op->getLoc();
       auto newTy = widenedType(ty, dim, lo, hi);
-      // A value that is not cheap to recompute is widened once per extent:
-      // another window of that extent is a rotation of the first one, the
-      // entries that the rotation wraps around being outside the window. As
-      // for the other fallbacks, never trade a read that moved no data for
-      // one that does: the widening fails then, since computing the value on
-      // the other window as well would clone it, and what it is computed
-      // from, once per offset.
-      const bool byExtent = !isCheapViewOrConstant(op, dim);
-      auto extentKey = std::make_tuple(v, dim, newTy.getDimSize(dim));
-      if (auto it = wideByExtent.find(extentKey);
-          byExtent && it != wideByExtent.end()) {
+      // A non-view, non-constant value is widened once per extent: another
+      // window of that extent is a rotation of the first one, the entries that
+      // the rotation wraps around being outside the window. As for the other
+      // fallbacks, never trade a read that moved no data for one that does:
+      // the widening fails then, since computing the value on the other window
+      // as well would clone it, and what it is computed from, once per offset.
+      int64_t extent = newTy.getDimSize(dim);
+      auto extentKey = std::make_tuple(v, dim, extent);
+      if (auto it = wideByExtent.find(extentKey); it != wideByExtent.end()) {
         auto [baseLo, baseWide] = it->second;
         int64_t devices = 1;
         if (auto vs = getEffectiveSharding(v))
@@ -6167,7 +6144,6 @@ struct DUSSinkSlicesComm
         if (devices > 1 &&
             !windowReadMovesData(ty.getDimSize(dim), -lo, devices))
           return nullptr;
-        int64_t extent = newTy.getDimSize(dim);
         OpBuilder::InsertionGuard guard(rewriter);
         rewriter.setInsertionPointAfterValue(baseWide);
         Value res = enzymexla::RotateOp::create(
@@ -6185,6 +6161,7 @@ struct DUSSinkSlicesComm
       // A slice whose window leaves its operand on one side only asks for the
       // operand on a shifted window rather than on a wider one.
       const bool shifted = lo < 0 || hi < 0;
+      bool cacheByExtent = false;
       Value res;
       if (isa<stablehlo::ConstantOp, sdy::ConstantOp>(op)) {
         auto attr = cast<ElementsAttr>(op->getAttr("value"));
@@ -6369,6 +6346,7 @@ struct DUSSinkSlicesComm
             if ((int64_t)j != idx)
               aliases[std::make_tuple(r, dim, lo, hi)] = ncc->getResult(j);
           res = ncc->getResult(idx);
+          cacheByExtent = true;
         }
       } else if (auto pad = dyn_cast<stablehlo::PadOp>(op)) {
         // A pad is not recomputed on a shifted window: the shifted copy would
@@ -6386,6 +6364,7 @@ struct DUSSinkSlicesComm
                                        pad.getInteriorPadding());
         copySharding(v, res);
         res = finish(res);
+        cacheByExtent = true;
       } else if (auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(op)) {
         Value x = bcast.getOperand();
         auto xTy = cast<RankedTensorType>(x.getType());
@@ -6506,6 +6485,7 @@ struct DUSSinkSlicesComm
                                                concat.getDimension());
         copySharding(v, res);
         res = finish(res);
+        cacheByExtent = true;
       } else if (auto dus = dyn_cast<stablehlo::DynamicUpdateSliceOp>(op)) {
         // The widened DUS writes the same update at a shifted window; it is
         // then a candidate for this pattern itself. As a pad, it is not
@@ -6533,6 +6513,7 @@ struct DUSSinkSlicesComm
                                                       dus.getUpdate(), starts);
         copySharding(v, res);
         res = finish(res);
+        cacheByExtent = true;
       } else if (APInt offset; matchShiftedIota(v, dim, lo, offset)) {
         // A constant-shifted iota widens to an iota with a single constant
         // shift, instead of gaining one more shift each time it is widened.
@@ -6561,10 +6542,11 @@ struct DUSSinkSlicesComm
         state.addTypes(newTy);
         state.addAttributes(op->getAttrs());
         res = finish(rewriter.create(state)->getResult(0));
+        cacheByExtent = true;
       } else {
         return nullptr;
       }
-      if (res && byExtent && lo >= 0 && hi >= 0)
+      if (res && cacheByExtent && !shifted && !isConstantExpression(v))
         wideByExtent.try_emplace(extentKey, lo, res);
       return res;
     }

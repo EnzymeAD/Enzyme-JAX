@@ -67,3 +67,34 @@ func.func @keep_read_that_moved_no_data(
 // CHECK-NEXT: %[[SUM:.+]] = stablehlo.add %[[SL]], %[[SR]]
 // CHECK-NEXT: %[[D1:.+]] = stablehlo.dynamic_update_slice %arg0, %[[SUM]]
 // CHECK-NEXT: return %[[D1]]
+
+// -----
+
+// A pure constant expression (here a mask built from `iota` and a constant) is
+// excluded via `isConstantExpression` and recomputed on each window instead of
+// rotating across devices.
+sdy.mesh @mesh = <["x"=2]>
+func.func @constant_mask_two_windows(
+    %dst: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %b: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<16xf32> {
+  %c2 = stablehlo.constant dense<2> : tensor<i32>
+  %c5 = stablehlo.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} dense<5> : tensor<14xi32>
+  %iota = stablehlo.iota dim = 0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<14xi32>
+  %mask = stablehlo.compare LT, %iota, %c5 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<14xi32>, tensor<14xi32>) -> tensor<14xi1>
+  %m0 = stablehlo.slice %mask [0:12] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<14xi1>) -> tensor<12xi1>
+  %m1 = stablehlo.slice %mask [2:14] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<14xi1>) -> tensor<12xi1>
+  %sa = stablehlo.slice %a [2:14] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<12xf32>
+  %sb = stablehlo.slice %b [2:14] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<12xf32>
+  %t = stablehlo.select %m0, %sa, %sb {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<12xi1>, tensor<12xf32>, tensor<12xf32>) -> tensor<12xf32>
+  %u = stablehlo.select %m1, %t, %sb {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<12xi1>, tensor<12xf32>, tensor<12xf32>) -> tensor<12xf32>
+  %d = stablehlo.dynamic_update_slice %dst, %u, %c2 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>, tensor<12xf32>, tensor<i32>) -> tensor<16xf32>
+  return %d : tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @constant_mask_two_windows
+// CHECK-NOT: enzymexla.rotate
+// CHECK: stablehlo.compare LT
+// CHECK: stablehlo.compare LT
+// CHECK: stablehlo.slice %{{.+}} [2:14]
+// CHECK: stablehlo.dynamic_update_slice %arg0
