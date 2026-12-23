@@ -264,15 +264,34 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
       return success();
     if (updates.front() != op)
       return failure();
+    DenseSet<Operation *> revisited;
     if (grid.empty()) {
       if (op->getBlock() != arg.getOwner() || !isUniqueRow(op, arg))
         return failure();
-    } else if (!enzyme::hasUniqueTritonWriters(updates, arg, grid, constants)) {
-      return failure();
+    } else {
+      auto sites =
+          enzyme::getTritonRevisitedUpdates(updates, arg, grid, constants);
+      if (!sites)
+        return failure();
+      revisited = std::move(*sites);
     }
 
+    // A zeroed gradient is fresh only on its first write. The later loop
+    // may use a different lane layout to read the same program's stores.
+    llvm::SmallSetVector<Operation *, 4> barriers;
+    for (auto site : updates) {
+      if (!revisited.contains(site))
+        continue;
+      if (!cudaAtomicAdd || !isa<RankedTensorType>(site.getVal().getType()))
+        return failure();
+      barriers.insert(site->getParentOp());
+    }
+    for (Operation *loop : barriers) {
+      rewriter.setInsertionPoint(loop);
+      gpu::BarrierOp::create(rewriter, loop->getLoc());
+    }
     for (auto site : updates)
-      replaceUpdate(rewriter, site, elem, fresh);
+      replaceUpdate(rewriter, site, elem, fresh && !revisited.contains(site));
     return success();
   }
 
