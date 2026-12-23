@@ -391,8 +391,8 @@ private:
   bool fp32AtomicFtz, cudaAtomicAdd = false;
 };
 
-// Rebuild only address and mask arithmetic. Loop-carried values, additional
-// memory reads and control flow invalidate this recipe.
+// Replay one load, its address and mask, and the original tile conversion.
+// Loop-carried values, additional reads and control flow invalidate replay.
 static bool collectRecipe(Value value, scf::ForOp loop, tt::LoadOp source,
                           llvm::SetVector<Operation *> &recipe) {
   if (value == loop.getInductionVar() || loop.isDefinedOutsideOfLoop(value))
@@ -405,8 +405,8 @@ static bool collectRecipe(Value value, scf::ForOp loop, tt::LoadOp source,
   if (op != source &&
       !isa<arith::ConstantOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
            arith::CmpIOp, arith::AndIOp, arith::OrIOp, arith::ExtSIOp,
-           tt::AddPtrOp, tt::MakeRangeOp, tt::SplatOp, tt::ExpandDimsOp,
-           tt::BroadcastOp, tt::TransOp>(op))
+           arith::TruncFOp, tt::AddPtrOp, tt::MakeRangeOp, tt::SplatOp,
+           tt::ExpandDimsOp, tt::BroadcastOp, tt::TransOp>(op))
     return false;
   for (Value operand : op->getOperands())
     if (!collectRecipe(operand, loop, source, recipe))
@@ -538,8 +538,13 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
 
     Value saved = store->getOperand(0);
     Value tile = saved;
-    if (auto trans = tile.getDefiningOp<tt::TransOp>())
-      tile = trans.getSrc();
+    // A mixed-precision dot can tape the rounded tile. Trace through the
+    // cast to prove immutability, then replay the cast with the load.
+    while (Operation *op = tile.getDefiningOp()) {
+      if (!isa<tt::TransOp, arith::TruncFOp>(op))
+        break;
+      tile = op->getOperand(0);
+    }
     auto source = tile.getDefiningOp<tt::LoadOp>();
     if (!source || source->getBlock() != forward.getBody() ||
         source.getIsVolatile() || (source.getMask() && !source.getOther()) ||
