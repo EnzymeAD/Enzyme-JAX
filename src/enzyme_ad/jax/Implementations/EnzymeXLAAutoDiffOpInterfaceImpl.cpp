@@ -579,6 +579,8 @@ struct JITRegionOpInterfaceReverse
         layouts.push_back(getInputLayout(region, arg.getArgNumber()));
       revRegion.setOperandLayoutsAttr(builder.getArrayAttr(layouts));
     }
+    // Like the primal region, it only writes the buffers it is given.
+    revRegion.setXlaSideEffectFreeAttr(region.getXlaSideEffectFreeAttr());
 
     Block *revBB;
     {
