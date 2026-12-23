@@ -28,8 +28,8 @@ struct TritonReductionSchedule {
   bool reverse;
 };
 
-// A separate diagonal loop is optional. Prove both the bijection between
-// iterations and the equality of each active lane's destination address.
+// An optional diagonal update may be a loop or a single tile. Prove the
+// iteration bijection and equality of every active lane's destination.
 std::optional<TritonReductionSchedule>
 getTritonReductionSchedule(triton::AtomicRMWOp update,
                            triton::AtomicRMWOp diagonal, BlockArgument base,

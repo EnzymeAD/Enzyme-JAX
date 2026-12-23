@@ -139,3 +139,54 @@ tt.func @reverse(%dst: !tt.ptr<bf16>, %n: i32, %x: tensor<2xbf16>) {
   }
   tt.return
 }
+
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=folded gradient-args=0 gradient-grid=8,1,1 cuda-atomic-add=true tensor-core-reduce=true" | FileCheck %s --check-prefix=FOLDED
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=shifted gradient-args=0 gradient-grid=8,1,1 cuda-atomic-add=true tensor-core-reduce=true" | FileCheck %s --check-prefix=SHIFTED
+
+// Equal tile sizes leave the diagonal outside the loop. Include it once,
+// even on the last program where the suffix is empty.
+// FOLDED-LABEL: tt.func @folded(
+// FOLDED-NOT: tt.atomic_rmw
+// FOLDED: %[[N:.*]] = tt.get_num_programs x
+// FOLDED: %[[FIRST:.*]] = arith.addi
+// FOLDED: %[[OLD:.*]] = tt.load %[[PTR:.*]] :
+// FOLDED: %[[INIT:.*]] = arith.addf %[[OLD]], %arg1
+// FOLDED: %[[R:.*]] = scf.for {{.*}} = %[[FIRST]] to %[[N]] step {{.*}} iter_args({{.*}} = %[[INIT]])
+// FOLDED-NOT: tt.atomic_rmw
+// FOLDED: tt.store %[[PTR]], %[[R]]
+// FOLDED: tt.return
+tt.func @folded(%dst: !tt.ptr<f16>, %x: tensor<1xf16>, %y: tensor<1xf16>) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %q = tt.get_program_id x : i32
+  %base = tt.addptr %dst, %q : !tt.ptr<f16>, i32
+  %diag = tt.splat %base : !tt.ptr<f16> -> tensor<1x!tt.ptr<f16>>
+  %d = tt.atomic_rmw fadd, relaxed, gpu, %diag, %x : (tensor<1x!tt.ptr<f16>>, tensor<1xf16>) -> tensor<1xf16>
+  scf.for %j = %c0 to %q step %c1 : i32 {
+    %p = tt.addptr %dst, %j : !tt.ptr<f16>, i32
+    %ptr = tt.splat %p : !tt.ptr<f16> -> tensor<1x!tt.ptr<f16>>
+    %v = tt.atomic_rmw fadd, relaxed, gpu, %ptr, %y : (tensor<1x!tt.ptr<f16>>, tensor<1xf16>) -> tensor<1xf16>
+  }
+  tt.return
+}
+
+// SHIFTED-LABEL: tt.func @shifted(
+// SHIFTED: tt.atomic_rmw
+// SHIFTED: scf.for
+// SHIFTED: tt.atomic_rmw
+// SHIFTED: tt.return
+tt.func @shifted(%dst: !tt.ptr<f16>, %x: tensor<1xf16>) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %q = tt.get_program_id x : i32
+  %next = arith.addi %q, %c1 : i32
+  %base = tt.addptr %dst, %next : !tt.ptr<f16>, i32
+  %diag = tt.splat %base : !tt.ptr<f16> -> tensor<1x!tt.ptr<f16>>
+  %d = tt.atomic_rmw fadd, relaxed, gpu, %diag, %x : (tensor<1x!tt.ptr<f16>>, tensor<1xf16>) -> tensor<1xf16>
+  scf.for %j = %c0 to %q step %c1 : i32 {
+    %p = tt.addptr %dst, %j : !tt.ptr<f16>, i32
+    %ptr = tt.splat %p : !tt.ptr<f16> -> tensor<1x!tt.ptr<f16>>
+    %v = tt.atomic_rmw fadd, relaxed, gpu, %ptr, %x : (tensor<1x!tt.ptr<f16>>, tensor<1xf16>) -> tensor<1xf16>
+  }
+  tt.return
+}
