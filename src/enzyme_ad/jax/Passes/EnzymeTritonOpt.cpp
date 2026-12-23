@@ -752,7 +752,24 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     if (!fn || fn.isExternal())
       return module.emitError("expected a defined tt.func named '")
              << options.function << "'";
-    return run(fn);
+    if (failed(run(fn)))
+      return failure();
+    // Inspect the final stores, including the ones created by splitting
+    // a reduction. Exclusive writers alone do not prove full coverage.
+    if (!options.gradientGrid.empty() && !options.zeroedArgs.empty() &&
+        fn.getBody().hasOneBlock() && hasOnlyKnownAccesses(fn, true)) {
+      for (int64_t i : options.zeroedArgs) {
+        SmallVector<tt::StoreOp> stores;
+        auto arg = fn.getArgument(i);
+        if (findInvalidUse<tt::StoreOp>(arg, &stores))
+          continue;
+        if (auto count = enzyme::getTritonWrittenElements(
+                stores, arg, options.gradientGrid, options.gradientConstants))
+          fn.setArgAttr(i, "enzyme.written_elements",
+                        Builder(fn.getContext()).getI64IntegerAttr(*count));
+      }
+    }
+    return success();
   }
 
   if (!options.gradientArgs.empty() || !options.gradientGrid.empty() ||
