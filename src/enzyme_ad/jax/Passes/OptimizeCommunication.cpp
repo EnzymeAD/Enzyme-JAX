@@ -5939,6 +5939,10 @@ struct DUSSinkSlicesComm
           if (isa<stablehlo::PadOp>(anchor) &&
               anchor->getOperand(0) == op->getResult(0) && a == 0 && b == m)
             return nullptr;
+          // If `widen` already refused another window of this exact extent, do
+          // not fall back to padding `x` to that extent either.
+          if (wideByExtent.contains(std::make_tuple(x, dim, nb - na)))
+            return nullptr;
           preSlice();
           xw = x;
           if (nb - na == m) {
@@ -6059,7 +6063,9 @@ struct DUSSinkSlicesComm
       // another window of that extent is a rotation of the first one, the
       // entries that the rotation wraps around being outside the window. As
       // for the other fallbacks, never trade a read that moved no data for
-      // one that does.
+      // one that does: the widening fails then, since computing the value on
+      // the other window as well would clone it, and what it is computed
+      // from, once per offset.
       const bool byExtent = !isCheapViewOrConstant(op, dim);
       auto extentKey = std::make_tuple(v, dim, newTy.getDimSize(dim));
       if (auto it = wideByExtent.find(extentKey);
@@ -6068,18 +6074,18 @@ struct DUSSinkSlicesComm
         int64_t devices = 1;
         if (auto vs = getEffectiveSharding(v))
           devices = getNumDevicesAlongDimension(vs, dim, anchor);
-        if (devices <= 1 ||
-            windowReadMovesData(ty.getDimSize(dim), -lo, devices)) {
-          int64_t extent = newTy.getDimSize(dim);
-          OpBuilder::InsertionGuard guard(rewriter);
-          rewriter.setInsertionPointAfterValue(baseWide);
-          Value res = enzymexla::RotateOp::create(
-              rewriter, loc, baseWide,
-              static_cast<int32_t>(((baseLo - lo) % extent + extent) % extent),
-              static_cast<int32_t>(dim));
-          copySharding(baseWide, res);
-          return finish(res);
-        }
+        if (devices > 1 &&
+            !windowReadMovesData(ty.getDimSize(dim), -lo, devices))
+          return nullptr;
+        int64_t extent = newTy.getDimSize(dim);
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPointAfterValue(baseWide);
+        Value res = enzymexla::RotateOp::create(
+            rewriter, loc, baseWide,
+            static_cast<int32_t>(((baseLo - lo) % extent + extent) % extent),
+            static_cast<int32_t>(dim));
+        copySharding(baseWide, res);
+        return finish(res);
       }
       // The wide value goes right after the narrow one, so that it is
       // available wherever the narrow one was.

@@ -36,3 +36,34 @@ func.func @reuse_widened_dus_via_rotate(
 // CHECK: %[[D2:.+]] = stablehlo.dynamic_update_slice %arg2, %{{.+}}, %{{.+}} : (tensor<16xf32>, tensor<13xf32>, tensor<i32>) -> tensor<16xf32>
 // CHECK-NOT: stablehlo.dynamic_update_slice
 // CHECK: return %[[D2]]
+
+// -----
+
+// The DUS is read at two offsets again, but the second read moved no data:
+// each device already holds its rows of `%sr`. A rotation would add an
+// exchange to it, and a second widening would clone the DUS, so the update is
+// left as it is.
+sdy.mesh @mesh = <["x"=2]>
+func.func @keep_read_that_moved_no_data(
+    %dst: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %b: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<16xf32> {
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  %u0 = stablehlo.slice %a [2:15] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<13xf32>
+  %b0 = stablehlo.slice %b [1:16] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<15xf32>
+  %d0 = stablehlo.dynamic_update_slice %b0, %u0, %c1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<15xf32>, tensor<13xf32>, tensor<i32>) -> tensor<15xf32>
+  %sl = stablehlo.slice %d0 [0:14] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<15xf32>) -> tensor<14xf32>
+  %sr = stablehlo.slice %d0 [1:15] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<15xf32>) -> tensor<14xf32>
+  %sum = stablehlo.add %sl, %sr {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<14xf32>
+  %d1 = stablehlo.dynamic_update_slice %dst, %sum, %c1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>, tensor<14xf32>, tensor<i32>) -> tensor<16xf32>
+  return %d1 : tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @keep_read_that_moved_no_data
+// CHECK-NOT: enzymexla.rotate
+// CHECK: %[[D0:.+]] = stablehlo.dynamic_update_slice %{{.+}}, %{{.+}}, %{{.+}} : (tensor<15xf32>, tensor<13xf32>, tensor<i32>) -> tensor<15xf32>
+// CHECK-NEXT: %[[SL:.+]] = stablehlo.slice %[[D0]] [0:14]
+// CHECK-NEXT: %[[SR:.+]] = stablehlo.slice %[[D0]] [1:15]
+// CHECK-NEXT: %[[SUM:.+]] = stablehlo.add %[[SL]], %[[SR]]
+// CHECK-NEXT: %[[D1:.+]] = stablehlo.dynamic_update_slice %arg0, %[[SUM]]
+// CHECK-NEXT: return %[[D1]]
