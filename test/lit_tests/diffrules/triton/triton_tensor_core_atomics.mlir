@@ -1,0 +1,83 @@
+// REQUIRES: triton
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=updates gradient-args=0,1,2 gradient-grid=2,1,1 tensor-core-reduce=true" --cse | FileCheck %s
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=updates gradient-args=0,1,2 gradient-grid=2,1,1" | FileCheck %s --check-prefix=OFF
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=updates tensor-core-reduce=true" | FileCheck %s --check-prefix=OFF
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=keep gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true" | FileCheck %s --check-prefix=KEEP
+
+// dK and dQ are FP32, dH is BF16. The three updates still contend.
+// CHECK-LABEL: tt.func @updates(
+// CHECK: %[[S:.*]] = arith.truncf %arg5 : tensor<16x16xf32> to tensor<16x16xbf16>
+// CHECK: %[[K:.*]] = tt.dot %arg3, %[[S]],
+// CHECK: tt.atomic_rmw fadd, relaxed, gpu, {{.*}}, %[[K]] :
+// CHECK: %[[Q0:.*]] = tt.dot %[[S]], %arg4,
+// CHECK: %[[Q1:.*]] = tt.dot %arg4, %[[S]],
+// CHECK: %[[Q:.*]] = arith.addf %[[Q0]], %[[Q1]] fastmath<fast> : tensor<16x16xf32>
+// CHECK: tt.atomic_rmw fadd, relaxed, gpu, {{.*}}, %[[Q]] :
+// CHECK: %[[H:.*]] = tt.dot %arg4, %arg3,
+// CHECK: %[[LOW:.*]] = arith.truncf %[[H]] : tensor<16x16xf32> to tensor<16x16xbf16>
+// CHECK: tt.atomic_rmw fadd, relaxed, gpu, {{.*}}, %[[LOW]] :
+// OFF-LABEL: tt.func @updates(
+// OFF: tt.dot {{.*}} : tensor<16x16xf32> * tensor<16x16xf32>
+// OFF: arith.addf {{.*}} : tensor<16x16xbf16>
+// OFF: tt.dot {{.*}} : tensor<16x16xf32> * tensor<16x16xf32>
+tt.func @updates(%dk: !tt.ptr<f32>, %dq: !tt.ptr<f32>, %dh: !tt.ptr<bf16>, %a: tensor<16x16xbf16>, %b: tensor<16x16xbf16>, %s: tensor<16x16xf32>) {
+  %pk = tt.splat %dk : !tt.ptr<f32> -> tensor<16x16x!tt.ptr<f32>>
+  %pq = tt.splat %dq : !tt.ptr<f32> -> tensor<16x16x!tt.ptr<f32>>
+  %ph = tt.splat %dh : !tt.ptr<bf16> -> tensor<16x16x!tt.ptr<bf16>>
+  %zero = arith.constant dense<0.0> : tensor<16x16xf32>
+  %x = arith.extf %a : tensor<16x16xbf16> to tensor<16x16xf32>
+  %y = arith.extf %b : tensor<16x16xbf16> to tensor<16x16xf32>
+  %k = tt.dot %x, %s, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+  %kl = arith.truncf %k : tensor<16x16xf32> to tensor<16x16xbf16>
+  %kw = arith.extf %kl : tensor<16x16xbf16> to tensor<16x16xf32>
+  %u = tt.atomic_rmw fadd, relaxed, gpu, %pk, %kw : (tensor<16x16x!tt.ptr<f32>>, tensor<16x16xf32>) -> tensor<16x16xf32>
+  %q0 = tt.dot %s, %y, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+  %q1 = tt.dot %y, %s, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+  %l = arith.truncf %q0 : tensor<16x16xf32> to tensor<16x16xbf16>
+  %r = arith.truncf %q1 : tensor<16x16xf32> to tensor<16x16xbf16>
+  %q = arith.addf %l, %r fastmath<fast> : tensor<16x16xbf16>
+  %qw = arith.extf %q : tensor<16x16xbf16> to tensor<16x16xf32>
+  %v = tt.atomic_rmw fadd, relaxed, gpu, %pq, %qw : (tensor<16x16x!tt.ptr<f32>>, tensor<16x16xf32>) -> tensor<16x16xf32>
+  %h = tt.dot %y, %x, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+  %hl = arith.truncf %h : tensor<16x16xf32> to tensor<16x16xbf16>
+  %w = tt.atomic_rmw fadd, relaxed, gpu, %ph, %hl : (tensor<16x16x!tt.ptr<bf16>>, tensor<16x16xbf16>) -> tensor<16x16xbf16>
+  tt.return
+}
+
+// A shared rounded value and a live atomic result must stay intact.
+// KEEP-LABEL: tt.func @keep(
+// KEEP-COUNT-2: tt.dot {{.*}} : tensor<16x16xf32> * tensor<16x16xf32>
+// KEEP: tt.return
+tt.func @keep(%p: !tt.ptr<f16>, %a: tensor<16x16xf16>, %b: tensor<16x16xf32>) -> (tensor<16x16xf16>, tensor<16x16xf16>) {
+  %ptr = tt.splat %p : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>>
+  %zero = arith.constant dense<0.0> : tensor<16x16xf32>
+  %x = arith.extf %a : tensor<16x16xf16> to tensor<16x16xf32>
+  %one = tt.dot %x, %b, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+  %shared = arith.truncf %one : tensor<16x16xf32> to tensor<16x16xf16>
+  %unused = tt.atomic_rmw fadd, relaxed, gpu, %ptr, %shared : (tensor<16x16x!tt.ptr<f16>>, tensor<16x16xf16>) -> tensor<16x16xf16>
+  %two = tt.dot %b, %x, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+  %term = arith.truncf %two : tensor<16x16xf32> to tensor<16x16xf16>
+  %live = tt.atomic_rmw fadd, relaxed, gpu, %ptr, %term : (tensor<16x16x!tt.ptr<f16>>, tensor<16x16xf16>) -> tensor<16x16xf16>
+  tt.return %shared, %live : tensor<16x16xf16>, tensor<16x16xf16>
+}
+
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scan gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true" | FileCheck %s --check-prefix=SCAN
+// Preserve a loop-carried FP32 state used in more than one operation.
+// SCAN-LABEL: tt.func @scan(
+// SCAN: scf.for
+// SCAN: tt.dot {{.*}} : tensor<16x16xf32> * tensor<16x16xf32>
+tt.func @scan(%p: !tt.ptr<bf16>, %a: tensor<16x16xbf16>, %init: tensor<16x16xf32>, %n: i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %ptr = tt.splat %p : !tt.ptr<bf16> -> tensor<16x16x!tt.ptr<bf16>>
+  %zero = arith.constant dense<0.0> : tensor<16x16xf32>
+  %x = arith.extf %a : tensor<16x16xbf16> to tensor<16x16xf32>
+  %r = scf.for %i = %c0 to %n step %c1 iter_args(%state = %init) -> tensor<16x16xf32> : i32 {
+    %d = tt.dot %state, %x, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+    %v = arith.truncf %d : tensor<16x16xf32> to tensor<16x16xbf16>
+    %unused = tt.atomic_rmw fadd, relaxed, gpu, %ptr, %v : (tensor<16x16x!tt.ptr<bf16>>, tensor<16x16xbf16>) -> tensor<16x16xbf16>
+    %next = arith.addf %state, %x : tensor<16x16xf32>
+    scf.yield %next : tensor<16x16xf32>
+  }
+  tt.return
+}
