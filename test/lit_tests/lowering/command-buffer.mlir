@@ -75,7 +75,7 @@ module attributes {gpu.container_module} {
 // MARK:         return
 
 // LOWER-LABEL: func.func @main(
-// LOWER-NEXT:    stablehlo.custom_call @enzyme_gpu_compiler_command_buffer(
+// LOWER-NEXT:    stablehlo.custom_call @enzyme_compile_gpu_with_command_buffer(
 // LOWER-NEXT:    stablehlo.custom_call @enzymexla_compile_gpu(
 // LOWER-NEXT:    stablehlo.custom_call @enzymexla_compile_gpu(
 // LOWER-NEXT:    stablehlo.custom_call @enzymexla_compile_gpu(

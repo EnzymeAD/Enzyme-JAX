@@ -91,7 +91,7 @@ extern "C" MLIR_CAPI_EXPORTED void RegisterEnzymeXLAGPUHandler() {
                            "enzymexla_compile_gpu_with_error", "CUDA",
                            kExecuteWithError);
   XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(),
-                           "enzyme_gpu_compiler_command_buffer", "CUDA",
+                           "enzyme_compile_gpu_with_command_buffer", "CUDA",
                            kExecuteCommandBuffer);
   XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(), "enzymexla_compile_gpu", "ROCM",
                            kExecute);
