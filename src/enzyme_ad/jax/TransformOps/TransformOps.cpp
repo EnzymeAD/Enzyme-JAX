@@ -44,8 +44,9 @@ void ApplyTritonDetachSoftmaxShift::populatePatterns(
     RewritePatternSet &patterns) {
   addDetachSoftmaxShift(patterns, getBenefit().value_or(1));
 }
-void ApplyTritonNarrowDotInputs::populatePatterns(RewritePatternSet &patterns) {
-  addNarrowDotInputs(patterns, getFunction(), getBenefit().value_or(1));
+void ApplyTritonTensorCoreReduce::populatePatterns(
+    RewritePatternSet &patterns) {
+  addTensorCoreReduce(patterns, getFunction(), getBenefit().value_or(1));
 }
 void ApplyTritonStoreZeroedGradient::populatePatterns(
     RewritePatternSet &patterns) {
