@@ -223,6 +223,20 @@ struct NarrowIntermediateDot : OpRewritePattern<arith::ExtFOp> {
       return failure();
 
     Reduction::narrowInputs(rewriter, dot, elem);
+    // Keep the result in FP32 until it reaches dZ or the reduction.
+    // This bypasses only the single-use casts matched above. A prefilled
+    // gradient must still contribute once, even for an empty inner loop.
+    if (!add) {
+      rewriter.replaceOp(ext, dot.getResult());
+      return success();
+    }
+    rewriter.setInsertionPoint(ext);
+    bool left = add.getLhs() == term;
+    Value old = left ? add.getRhs() : add.getLhs();
+    old = arith::ExtFOp::create(rewriter, add.getLoc(), ext.getType(), old);
+    Value wide = dot.getResult();
+    rewriter.replaceOpWithNewOp<arith::AddFOp>(
+        ext, left ? wide : old, left ? old : wide, add.getFastmath());
     return success();
   }
 
