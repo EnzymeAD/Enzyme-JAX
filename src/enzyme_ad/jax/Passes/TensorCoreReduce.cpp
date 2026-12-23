@@ -30,9 +30,10 @@ static Value promotedFrom(Value value, Type elem) {
 // Other iter_args (e.g. the running softmax statistics) may be used freely.
 struct Reduction {
   arith::AddFOp add;
-  arith::MulFOp alpha, beta;
-  arith::TruncFOp trunc;
-  tt::DotOp dot;
+  arith::MulFOp alpha, beta, gate;
+  arith::AddFOp sum;
+  tt::DotOp first, second;
+  bool betaLeft = false, gateLeft = false;
 
   bool match(scf::ForOp loop, unsigned index) {
     Value acc = loop.getRegionIterArg(index);
@@ -54,30 +55,53 @@ struct Reduction {
 
     Value term = add.getLhs() == acc ? add.getRhs() : add.getLhs();
     beta = term.getDefiningOp<arith::MulFOp>();
+    Type elem = type.getElementType();
     if (!beta)
-      return matchTerm(term, loop, type.getElementType());
-    return beta->hasOneUse() && !beta.getRoundingmode() &&
-           (matchTerm(beta.getLhs(), loop, type.getElementType()) ||
-            matchTerm(beta.getRhs(), loop, type.getElementType()));
-  }
-
-  bool matchTerm(Value value, scf::ForOp loop, Type elem) {
-    trunc = value.getDefiningOp<arith::TruncFOp>();
-    if (!trunc || trunc.getRoundingmode())
+      return matchTerm(term, loop, elem);
+    if (!beta->hasOneUse() || beta.getRoundingmode())
       return false;
-    // Accept both beta * trunc(dot) and trunc(beta * dot). An existing
-    // FP32 product already has the desired precision.
-    if (auto mul = trunc.getIn().getDefiningOp<arith::MulFOp>()) {
-      if (beta || !mul->hasOneUse())
-        return false;
-      return matchDot(mul.getLhs(), loop, elem) ||
-             matchDot(mul.getRhs(), loop, elem);
-    }
-    return matchDot(trunc.getIn(), loop, elem);
+    betaLeft = matchTerm(beta.getLhs(), loop, elem);
+    return betaLeft || matchTerm(beta.getRhs(), loop, elem);
   }
 
-  bool matchDot(Value value, scf::ForOp loop, Type elem) {
-    dot = value.getDefiningOp<tt::DotOp>();
+  // Match a dot or a pair of dots, optionally multiplied by an FP32
+  // gate before the outer scale. Do not distribute or reassociate sums.
+  bool matchTerm(Value value, scf::ForOp loop, Type elem) {
+    auto trunc = value.getDefiningOp<arith::TruncFOp>();
+    gate =
+        trunc ? trunc.getIn().getDefiningOp<arith::MulFOp>() : arith::MulFOp();
+    if (!gate)
+      return matchSum(value, loop, elem, /*shared=*/false);
+    if (trunc.getRoundingmode() || gate.getRoundingmode() ||
+        !gate->hasOneUse() || !getElementTypeOrSelf(gate.getType()).isF32())
+      return false;
+    auto matchInput = [&](Value input) {
+      if (Value low = promotedFrom(input, elem))
+        return matchSum(low, loop, elem, /*shared=*/true);
+      sum = {};
+      first = input.getDefiningOp<tt::DotOp>();
+      return matchDot(first, loop, elem, !trunc->hasOneUse());
+    };
+    gateLeft = matchInput(gate.getLhs());
+    return gateLeft || matchInput(gate.getRhs());
+  }
+
+  bool matchSum(Value value, scf::ForOp loop, Type elem, bool shared) {
+    sum = value.getDefiningOp<arith::AddFOp>();
+    auto matchInput = [&](Value input, tt::DotOp &dot) {
+      auto trunc = input.getDefiningOp<arith::TruncFOp>();
+      if (!trunc || trunc.getRoundingmode())
+        return false;
+      dot = trunc.getIn().getDefiningOp<tt::DotOp>();
+      return matchDot(dot, loop, elem, shared || sum || !trunc->hasOneUse());
+    };
+    if (!sum)
+      return matchInput(value, first);
+    return !sum.getRoundingmode() && matchInput(sum.getLhs(), first) &&
+           matchInput(sum.getRhs(), second) && first != second;
+  }
+
+  static bool matchDot(tt::DotOp dot, scf::ForOp loop, Type elem, bool shared) {
     if (!dot || dot->getBlock() != loop.getBody() || !dot->hasOneUse() ||
         dot.getInputPrecision() != tt::InputPrecision::IEEE ||
         dot.getMaxNumImpreciseAcc() != 0 ||
@@ -97,12 +121,12 @@ struct Reduction {
       return false;
     // A shared truncation (e.g. dV and dBeta) keeps its other uses. Only
     // change a genuinely FP32 input when the reduction owns the result.
-    return (lhs && rhs) || ((lhs || rhs) && trunc->hasOneUse());
+    return (lhs && rhs) || ((lhs || rhs) && !shared);
   }
 
-  void widen(PatternRewriter &rewriter, Value acc) {
+  static void narrowInputs(PatternRewriter &rewriter, tt::DotOp dot,
+                           Type elem) {
     rewriter.setInsertionPoint(dot);
-    Type elem = getElementTypeOrSelf(trunc.getType());
     auto narrow = [&](TypedValue<RankedTensorType> input) -> Value {
       if (Value src = promotedFrom(input, elem))
         return src;
@@ -114,29 +138,41 @@ struct Reduction {
       dot.getAMutable().set(a);
       dot.getBMutable().set(b);
     });
+  }
 
+  void widen(PatternRewriter &rewriter, Value acc) {
+    Type elem = getElementTypeOrSelf(add.getType());
+    narrowInputs(rewriter, first, elem);
+    if (sum)
+      narrowInputs(rewriter, second, elem);
+
+    // Rebuild only the reduction path. In particular, dV, dK and dg can
+    // still consume the original truncated values on other paths.
     rewriter.setInsertionPoint(add);
-    auto scale = [&](arith::MulFOp mul, Value old, Value wide) -> Value {
+    auto scale = [&](arith::MulFOp mul, bool left, Value wide) -> Value {
       if (!mul)
         return wide;
-      bool left = mul.getLhs() == old;
-      Value factor =
-          arith::ExtFOp::create(rewriter, mul.getLoc(), wide.getType(),
-                                left ? mul.getRhs() : mul.getLhs());
+      Value factor = left ? mul.getRhs() : mul.getLhs();
+      if (factor.getType() != wide.getType())
+        factor = arith::ExtFOp::create(rewriter, mul.getLoc(), wide.getType(),
+                                       factor);
       return arith::MulFOp::create(rewriter, mul.getLoc(), left ? wide : factor,
                                    left ? factor : wide, mul.getFastmath());
     };
     bool left = add.getLhs() == (alpha ? alpha.getResult() : acc);
-    Value x = scale(alpha, acc, acc);
-    Value y = scale(beta, trunc, trunc.getIn());
+    Value x = scale(alpha, alpha && alpha.getLhs() == acc, acc);
+    Value y = first;
+    if (sum)
+      y = arith::AddFOp::create(rewriter, sum.getLoc(), y, second,
+                                sum.getFastmath());
+    y = scale(gate, gateLeft, y);
+    y = scale(beta, betaLeft, y);
     rewriter.replaceOpWithNewOp<arith::AddFOp>(add, left ? x : y, left ? y : x,
                                                add.getFastmath());
     if (alpha)
       rewriter.eraseOp(alpha);
     if (beta)
       rewriter.eraseOp(beta);
-    if (trunc->use_empty())
-      rewriter.eraseOp(trunc);
   }
 };
 
