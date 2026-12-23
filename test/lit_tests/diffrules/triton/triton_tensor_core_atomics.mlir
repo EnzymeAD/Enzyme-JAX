@@ -81,3 +81,39 @@ tt.func @scan(%p: !tt.ptr<bf16>, %a: tensor<16x16xbf16>, %init: tensor<16x16xf32
   }
   tt.return
 }
+
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scaled gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true" | FileCheck %s --check-prefix=SCALE
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scaled gradient-args=1 gradient-grid=2,1,1 tensor-core-reduce=true" | FileCheck %s --check-prefix=OTHER
+// A nested loop captures scale * extend(truncate(dO @ V.T)).
+// SCALE-LABEL: tt.func @scaled(
+// SCALE: %[[S:.*]] = tt.dot %arg2, %arg3,
+// SCALE-NOT: arith.truncf
+// SCALE: %[[DS:.*]] = arith.mulf %[[S]], %arg4
+// SCALE: scf.for
+// SCALE: %[[L:.*]] = arith.truncf %[[DS]]
+// SCALE: %[[K:.*]] = tt.dot %arg3, %[[L]],
+// SCALE: tt.atomic_rmw fadd, relaxed, gpu, {{.*}}, %[[K]] :
+// OTHER-LABEL: tt.func @scaled(
+// OTHER: tt.dot {{.*}} : tensor<16x16xf32> * tensor<16x16xf32>
+// OTHER: arith.truncf
+// OTHER: arith.extf
+// OTHER: arith.mulf
+tt.func @scaled(%dk: !tt.ptr<f32>, %other: !tt.ptr<f32>, %a: tensor<16x16xf16>, %b: tensor<16x16xf16>, %scale: tensor<16x16xf32>, %n: i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %pk = tt.splat %dk : !tt.ptr<f32> -> tensor<16x16x!tt.ptr<f32>>
+  %zero = arith.constant dense<0.0> : tensor<16x16xf32>
+  %x = arith.extf %a : tensor<16x16xf16> to tensor<16x16xf32>
+  %y = arith.extf %b : tensor<16x16xf16> to tensor<16x16xf32>
+  %s = tt.dot %x, %y, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+  %low = arith.truncf %s : tensor<16x16xf32> to tensor<16x16xf16>
+  %wide = arith.extf %low : tensor<16x16xf16> to tensor<16x16xf32>
+  %ds = arith.mulf %wide, %scale : tensor<16x16xf32>
+  scf.for %i = %c0 to %n step %c1 : i32 {
+    %k = tt.dot %y, %ds, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+    %kl = arith.truncf %k : tensor<16x16xf32> to tensor<16x16xf16>
+    %kw = arith.extf %kl : tensor<16x16xf16> to tensor<16x16xf32>
+    %u = tt.atomic_rmw fadd, relaxed, gpu, %pk, %kw : (tensor<16x16x!tt.ptr<f32>>, tensor<16x16xf32>) -> tensor<16x16xf32>
+  }
+  tt.return
+}
