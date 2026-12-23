@@ -21,7 +21,9 @@ inline bool isAddressOp(Operation *op) {
 
 // A contract covers aliases outside the function as well. Reject visible
 // conflicting accesses and escapes before making any changes to the kernel.
-template <typename AccessOp> inline Operation *findInvalidUse(Value arg) {
+template <typename AccessOp>
+inline Operation *
+findInvalidUse(Value arg, SmallVectorImpl<AccessOp> *accesses = nullptr) {
   SmallVector<Value> worklist{arg};
   while (!worklist.empty()) {
     Value ptr = worklist.pop_back_val();
@@ -29,8 +31,11 @@ template <typename AccessOp> inline Operation *findInvalidUse(Value arg) {
       Operation *op = use.getOwner();
       if (use.getOperandNumber() != 0)
         return op;
-      if (isa<AccessOp>(op))
+      if (auto access = dyn_cast<AccessOp>(op)) {
+        if (accesses)
+          accesses->push_back(access);
         continue;
+      }
       if (!isAddressOp(op))
         return op;
       worklist.push_back(op->getResult(0));
