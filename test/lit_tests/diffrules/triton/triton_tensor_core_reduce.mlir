@@ -196,3 +196,56 @@ tt.func @gated_pair(%a: tensor<16x16xf16>, %b: tensor<16x16xf16>, %gate: tensor<
   }
   tt.return %k#0, %v#1, %k#1 : tensor<16x16xf16>, tensor<16x16xf16>, tensor<16x16xf16>
 }
+
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=lanes tensor-core-reduce=true" | FileCheck %s --check-prefix=LANES
+// LANES-LABEL: tt.func @lanes(
+// LANES: %[[L:.*]] = scf.for {{.*}} -> (tensor<16x16xf32>)
+// LANES: %[[CAST:.*]] = arith.truncf %[[L]]
+// LANES: "tt.reduce"(%[[CAST]])
+// LANES: arith.mulf {{.*}} : bf16
+// LANES: tt.return
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=final_sum tensor-core-reduce=true" | FileCheck %s --check-prefix=FINAL
+// FINAL-LABEL: tt.func @final_sum(
+// FINAL: %[[L:.*]] = scf.for {{.*}} -> (tensor<16x16xf32>)
+// FINAL: %[[R:.*]] = "tt.reduce"(%[[L]])
+// FINAL: arith.addf {{.*}} : f32
+// FINAL: tt.reduce.return {{.*}} : f32
+// FINAL: %[[HALF:.*]] = arith.truncf %[[R]] : tensor<16xf32> to tensor<16xbf16>
+// FINAL: tt.return %[[HALF]]
+tt.func @final_sum(%a: tensor<16x16xbf16>, %b: tensor<16x16xf32>, %n: index) -> tensor<16xbf16> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %zero = arith.constant dense<0.0> : tensor<16x16xf32>
+  %x = arith.extf %a : tensor<16x16xbf16> to tensor<16x16xf32>
+  %r = scf.for %i = %c0 to %n step %c1 iter_args(%s = %a) -> (tensor<16x16xbf16>) {
+    %d = tt.dot %x, %b, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+    %t = arith.truncf %d : tensor<16x16xf32> to tensor<16x16xbf16>
+    %next = arith.addf %s, %t : tensor<16x16xbf16>
+    scf.yield %next : tensor<16x16xbf16>
+  }
+  %sum = "tt.reduce"(%r) <{axis = 1 : i32}> ({
+  ^bb0(%a0: bf16, %a1: bf16):
+    %total = arith.addf %a0, %a1 : bf16
+    tt.reduce.return %total : bf16
+  }) : (tensor<16x16xbf16>) -> tensor<16xbf16>
+  tt.return %sum : tensor<16xbf16>
+}
+
+tt.func @lanes(%a: tensor<16x16xbf16>, %b: tensor<16x16xf32>, %n: index) -> tensor<16xbf16> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %zero = arith.constant dense<0.0> : tensor<16x16xf32>
+  %x = arith.extf %a : tensor<16x16xbf16> to tensor<16x16xf32>
+  %r = scf.for %i = %c0 to %n step %c1 iter_args(%s = %a) -> (tensor<16x16xbf16>) {
+    %d = tt.dot %x, %b, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+    %t = arith.truncf %d : tensor<16x16xf32> to tensor<16x16xbf16>
+    %next = arith.addf %s, %t : tensor<16x16xbf16>
+    scf.yield %next : tensor<16x16xbf16>
+  }
+  %sum = "tt.reduce"(%r) <{axis = 1 : i32}> ({
+  ^bb0(%a0: bf16, %a1: bf16):
+    %total = arith.mulf %a0, %a1 : bf16
+    tt.reduce.return %total : bf16
+  }) : (tensor<16x16xbf16>) -> tensor<16xbf16>
+  tt.return %sum : tensor<16xbf16>
+}
