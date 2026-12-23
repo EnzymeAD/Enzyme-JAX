@@ -32,17 +32,20 @@ tt.func @score(%do: tensor<16x16xf32>, %vt: tensor<16x16xf16>, %dz: tensor<16x16
 }
 
 // The diagonal contribution initializes the split dK or dV loop.
+// Even when the loop is empty, the previous gradient must be added once.
 // DIAG-LABEL: tt.func @diagonal(
+// DIAG: %[[OLD:.*]] = tt.load %arg3
 // DIAG: %[[X:.*]] = arith.truncf %arg1 : tensor<16x16xf32> to tensor<16x16xbf16>
 // DIAG: %[[D:.*]] = tt.dot %arg0, %[[X]], {{.*}} : tensor<16x16xbf16> * tensor<16x16xbf16> -> tensor<16x16xf32>
 // DIAG-NOT: arith.truncf
-// DIAG: %[[START:.*]] = arith.addf {{.*}}%[[D]]{{.*}} : tensor<16x16xf32>
+// DIAG: %[[WIDE:.*]] = arith.extf %[[OLD]] : tensor<16x16xbf16> to tensor<16x16xf32>
+// DIAG: %[[START:.*]] = arith.addf %[[WIDE]], %[[D]] : tensor<16x16xf32>
 // DIAG: scf.for {{.*}} iter_args({{.*}} = %[[START]])
-tt.func @diagonal(%a: tensor<16x16xbf16>, %b: tensor<16x16xf32>, %n: i32) -> tensor<16x16xf32> {
+tt.func @diagonal(%a: tensor<16x16xbf16>, %b: tensor<16x16xf32>, %n: i32, %ptr: tensor<16x16x!tt.ptr<bf16>>) -> tensor<16x16xf32> {
   %c0 = arith.constant 0 : i32
   %c1 = arith.constant 1 : i32
   %zero = arith.constant dense<0.0> : tensor<16x16xf32>
-  %init = arith.constant dense<0.0> : tensor<16x16xbf16>
+  %init = tt.load %ptr : tensor<16x16x!tt.ptr<bf16>>
   %x = arith.extf %a : tensor<16x16xbf16> to tensor<16x16xf32>
   %r = scf.for %i = %c0 to %n step %c1 iter_args(%s = %zero) -> (tensor<16x16xf32>) : i32 {
     %d = tt.dot %x, %b, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
