@@ -391,15 +391,24 @@ mlir::enzyme::getTritonReductionSchedule(tt::AtomicRMWOp update,
   int64_t width = *step;
   Value subtile;
   if (diagonal) {
-    auto diag = dyn_cast<scf::ForOp>(diagonal->getParentOp());
-    if (!validLoop(diag) || diag == loop || !diag->isBeforeInBlock(loop) ||
-        diagonal.getVal().getType() != type ||
-        getConstantIntValue(diag.getStep()) != step)
+    if (diagonal.getVal().getType() != type)
       return std::nullopt;
-    width = getConstantIntValue(diag.getUpperBound()).value_or(0);
-    if (width <= 0 || width % *step)
-      return std::nullopt;
-    subtile = diag.getInductionVar();
+    // Canonicalization folds a one-trip diagonal into the entry block.
+    // It owns exactly one subtile. Prove the same mask and address
+    // equality as for a loop, with a singleton subtile dimension.
+    if (diagonal->getBlock() == base.getOwner()) {
+      if (!diagonal->isBeforeInBlock(loop))
+        return std::nullopt;
+    } else {
+      auto diag = dyn_cast<scf::ForOp>(diagonal->getParentOp());
+      if (!validLoop(diag) || diag == loop || !diag->isBeforeInBlock(loop) ||
+          getConstantIntValue(diag.getStep()) != step)
+        return std::nullopt;
+      width = getConstantIntValue(diag.getUpperBound()).value_or(0);
+      if (width <= 0 || width % *step)
+        return std::nullopt;
+      subtile = diag.getInductionVar();
+    }
   }
 
   std::unique_ptr<isl_ctx, decltype(&isl_ctx_free)> ctx(isl_ctx_alloc(),
