@@ -1,16 +1,19 @@
 // Unit tests for PJRT and IFRT CPU client, buffer, compilation, and execution
 // C ABI entry points in API.cpp.
 
-#include "src/enzyme_ad/jax/ReactantExtra/test/reactant_extra_test.h"
-
-#include <gmock/gmock.h>
-#include <gtest/gtest.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <iterator>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+#include "src/enzyme_ad/jax/ReactantExtra/test/reactant_extra_test.h"
+#include "xla/pjrt/c/pjrt_c_api.h"
 
 using ::reactant_test::makeStringRef;
 using ::reactant_test::ScopedErrorHandler;
@@ -61,8 +64,24 @@ TEST(PjRtCpuTest, ClientAndDeviceQueries) {
   EXPECT_EQ(ClientGetDevice(client, static_cast<int>(global_id)), device);
   EXPECT_EQ(DeviceToClient(device), client);
   EXPECT_TRUE(pjrt_device_is_addressable(device));
+  EXPECT_EQ(pjrt_device_process_index(device), 0);
   EXPECT_GE(PjRtDeviceGetLocalDeviceId(device), 0);
   EXPECT_GE(PjRtDeviceGetLocalHardwareId(device), 0);
+
+  int64_t num_attributes = -1;
+  JLDeviceAttribute *attributes =
+      pjrt_device_get_attributes(device, &num_attributes);
+  EXPECT_EQ(num_attributes, 0);
+  EXPECT_EQ(attributes, nullptr);
+  reactant_free_device_attributes(attributes, num_attributes);
+  reactant_free_device_attributes(nullptr, 0);
+
+  void *remote_client = MakeCPUClient(/*asynchronous=*/1, /*node_id=*/3);
+  ASSERT_NE(remote_client, nullptr);
+  void *remote_device = ClientGetAddressableDevice(remote_client, 0);
+  ASSERT_NE(remote_device, nullptr);
+  EXPECT_EQ(pjrt_device_process_index(remote_device), 3);
+  FreeClient(remote_client);
 
   const char *device_kind = DeviceGetKind(device);
   ASSERT_NE(device_kind, nullptr);
@@ -93,8 +112,194 @@ TEST(PjRtCpuTest, CpuPluginCApiClient) {
   }
   ASSERT_NE(client, nullptr);
   EXPECT_GT(ClientNumDevices(client), 0);
+  void *device = ClientGetAddressableDevice(client, 0);
+  ASSERT_NE(device, nullptr);
+  EXPECT_EQ(pjrt_device_process_index(device), 0);
+  int64_t num_attributes = -1;
+  JLDeviceAttribute *attributes =
+      pjrt_device_get_attributes(device, &num_attributes);
+  EXPECT_EQ(num_attributes, 0);
+  EXPECT_EQ(attributes, nullptr);
+  reactant_free_device_attributes(attributes, num_attributes);
 
   FreeClient(client);
+}
+
+static PJRT_NamedValue MakeNamedValue(const char *name,
+                                      PJRT_NamedValue_Type type) {
+  PJRT_NamedValue named{};
+  named.struct_size = PJRT_NamedValue_STRUCT_SIZE;
+  named.name = name;
+  named.name_size = std::strlen(name);
+  named.type = type;
+  named.value_size = 1;
+  return named;
+}
+
+static PJRT_Error *FakeDeviceGetAttributes(
+    PJRT_Device_GetAttributes_Args *args) {
+  // PjRtCApiDevice accepts string, int64, int64_list, and bool device
+  // attributes (DeviceAttributesFromPjRtValues aborts on kFloat).
+  static constexpr int64_t kCoords[] = {2, 0, 1};
+  static const PJRT_NamedValue kAttributes[] = {
+      [] {
+        PJRT_NamedValue value =
+            MakeNamedValue("device_label", PJRT_NamedValue_kString);
+        value.string_value = "test_chip";
+        value.value_size = std::strlen(value.string_value);
+        return value;
+      }(),
+      [] {
+        PJRT_NamedValue value =
+            MakeNamedValue("empty_label", PJRT_NamedValue_kString);
+        value.string_value = "";
+        value.value_size = 0;
+        return value;
+      }(),
+      [] {
+        PJRT_NamedValue value =
+            MakeNamedValue("coords", PJRT_NamedValue_kInt64List);
+        value.int64_array_value = kCoords;
+        value.value_size = std::size(kCoords);
+        return value;
+      }(),
+      [] {
+        PJRT_NamedValue value =
+            MakeNamedValue("empty_list", PJRT_NamedValue_kInt64List);
+        value.int64_array_value = nullptr;
+        value.value_size = 0;
+        return value;
+      }(),
+      [] {
+        PJRT_NamedValue value =
+            MakeNamedValue("core_on_chip", PJRT_NamedValue_kInt64);
+        value.int64_value = 1;
+        return value;
+      }(),
+      [] {
+        PJRT_NamedValue value = MakeNamedValue("is_xos", PJRT_NamedValue_kBool);
+        value.bool_value = true;
+        return value;
+      }(),
+      [] {
+        PJRT_NamedValue value =
+            MakeNamedValue("dma_buf_supported", PJRT_NamedValue_kBool);
+        value.bool_value = false;
+        return value;
+      }(),
+  };
+  args->attributes = kAttributes;
+  args->num_attributes = std::size(kAttributes);
+  args->device_attributes = nullptr;
+  args->attributes_deleter = +[](PJRT_Device_Attributes *) {};
+  return nullptr;
+}
+
+static void ExpectMarshalledAttributes(const JLDeviceAttribute *attributes,
+                                       int64_t num_attributes) {
+  ASSERT_EQ(num_attributes, 7);
+  ASSERT_NE(attributes, nullptr);
+
+  std::unordered_map<std::string, const JLDeviceAttribute *> by_name;
+  for (int64_t i = 0; i < num_attributes; ++i) {
+    ASSERT_NE(attributes[i].name, nullptr);
+    EXPECT_TRUE(by_name.emplace(attributes[i].name, &attributes[i]).second)
+        << "Duplicate attribute key: " << attributes[i].name;
+  }
+
+  ASSERT_TRUE(by_name.count("device_label"));
+  const JLDeviceAttribute *label = by_name["device_label"];
+  EXPECT_EQ(label->kind, kJLDeviceAttributeString);
+  EXPECT_EQ(label->size, 9);
+  ASSERT_NE(label->string_value, nullptr);
+  EXPECT_STREQ(label->string_value, "test_chip");
+
+  ASSERT_TRUE(by_name.count("empty_label"));
+  const JLDeviceAttribute *empty_label = by_name["empty_label"];
+  EXPECT_EQ(empty_label->kind, kJLDeviceAttributeString);
+  EXPECT_EQ(empty_label->size, 0);
+  ASSERT_NE(empty_label->string_value, nullptr);
+  EXPECT_STREQ(empty_label->string_value, "");
+
+  ASSERT_TRUE(by_name.count("coords"));
+  const JLDeviceAttribute *coords = by_name["coords"];
+  EXPECT_EQ(coords->kind, kJLDeviceAttributeInt64List);
+  EXPECT_EQ(coords->size, 3);
+  ASSERT_NE(coords->int64_list_value, nullptr);
+  EXPECT_THAT(
+      std::vector<int64_t>(coords->int64_list_value,
+                           coords->int64_list_value + coords->size),
+      ElementsAre(2, 0, 1));
+
+  ASSERT_TRUE(by_name.count("empty_list"));
+  const JLDeviceAttribute *empty_list = by_name["empty_list"];
+  EXPECT_EQ(empty_list->kind, kJLDeviceAttributeInt64List);
+  EXPECT_EQ(empty_list->size, 0);
+  EXPECT_EQ(empty_list->int64_list_value, nullptr);
+
+  ASSERT_TRUE(by_name.count("core_on_chip"));
+  const JLDeviceAttribute *core_on_chip = by_name["core_on_chip"];
+  EXPECT_EQ(core_on_chip->kind, kJLDeviceAttributeInt64);
+  EXPECT_EQ(core_on_chip->int64_value, 1);
+
+  ASSERT_TRUE(by_name.count("is_xos"));
+  const JLDeviceAttribute *is_xos = by_name["is_xos"];
+  EXPECT_EQ(is_xos->kind, kJLDeviceAttributeBool);
+  EXPECT_EQ(is_xos->int64_value, 1);
+
+  ASSERT_TRUE(by_name.count("dma_buf_supported"));
+  const JLDeviceAttribute *dma_buf = by_name["dma_buf_supported"];
+  EXPECT_EQ(dma_buf->kind, kJLDeviceAttributeBool);
+  EXPECT_EQ(dma_buf->int64_value, 0);
+}
+
+TEST(PjRtIfrtAttributesTest, MarshalsAllAttributeKindsThroughPjRtAndIfrt) {
+  ScopedErrorHandler error_guard;
+  InitializeLogs();
+
+  const PJRT_Api *base_api = GetCpuPjrtApi();
+  ASSERT_NE(base_api, nullptr);
+  static PJRT_Api custom_api = *base_api;
+  custom_api.PJRT_Device_GetAttributes = &FakeDeviceGetAttributes;
+
+  const char *error = nullptr;
+  void *pjrt_client = MakeClientFromApi(&custom_api, "cpu_attrs_test",
+                                        "cpu_attrs_test", &error);
+  if (error != nullptr) {
+    std::string error_message(error);
+    free(const_cast<char *>(error));
+    FAIL() << "MakeClientFromApi failed: " << error_message;
+  }
+  ASSERT_NE(pjrt_client, nullptr);
+
+  void *pjrt_device = ClientGetAddressableDevice(pjrt_client, 0);
+  ASSERT_NE(pjrt_device, nullptr);
+  int64_t pjrt_count = -1;
+  JLDeviceAttribute *pjrt_attributes =
+      pjrt_device_get_attributes(pjrt_device, &pjrt_count);
+  ExpectMarshalledAttributes(pjrt_attributes, pjrt_count);
+  reactant_free_device_attributes(pjrt_attributes, pjrt_count);
+
+  void *ifrt_client = ifrt_pjrt_make_client_with_default_kv_store(
+      pjrt_client, /*node_id=*/0, /*num_nodes=*/1,
+      /*distributed_runtime_client=*/nullptr, &error, /*key_prefix=*/"");
+  if (error != nullptr) {
+    std::string error_message(error);
+    free(const_cast<char *>(error));
+    FAIL() << "ifrt_pjrt_make_client_with_default_kv_store failed: "
+           << error_message;
+  }
+  ASSERT_NE(ifrt_client, nullptr);
+
+  void *ifrt_device = ifrt_ClientGetAddressableDevice(ifrt_client, 0);
+  ASSERT_NE(ifrt_device, nullptr);
+  int64_t ifrt_count = -1;
+  JLDeviceAttribute *ifrt_attributes =
+      ifrt_DeviceGetAttributes(ifrt_device, &ifrt_count);
+  ExpectMarshalledAttributes(ifrt_attributes, ifrt_count);
+  reactant_free_device_attributes(ifrt_attributes, ifrt_count);
+
+  ifrt_FreeClient(ifrt_client);
 }
 
 TEST(PjRtCpuTest, BufferTransfersAndProperties) {
@@ -374,7 +579,15 @@ TEST(IfrtCpuTest, ClientDeviceAndMemoryQueries) {
                 client, static_cast<int>(local_hardware_id)),
             device);
   EXPECT_TRUE(ifrt_DeviceIsAddressable(device));
+  EXPECT_EQ(ifrt_DeviceGetProcessIndex(device), 0);
   EXPECT_EQ(ifrt_DeviceToClient(device), client);
+
+  int64_t num_attributes = -1;
+  JLDeviceAttribute *attributes =
+      ifrt_DeviceGetAttributes(device, &num_attributes);
+  EXPECT_EQ(num_attributes, 0);
+  EXPECT_EQ(attributes, nullptr);
+  reactant_free_device_attributes(attributes, num_attributes);
 
   const char *device_kind = ifrt_DeviceGetKind(device);
   ASSERT_NE(device_kind, nullptr);
