@@ -11887,54 +11887,60 @@ struct BroadcastInDimSimplify
       : CheckedOpRewritePattern(context, benefit, generatedNames),
         max_constant_expansion(max_constant_expansion) {}
 
-  /// Drops from the constant operand `elements` of `op` the dimensions that
-  /// its elements do not vary along, which the broadcast then adds. Fails if
-  /// `elements` is not a small integer constant or varies along all of its
-  /// dimensions.
-  static LogicalResult dropInvariantDims(stablehlo::BroadcastInDimOp op,
-                                         DenseElementsAttr elements,
-                                         PatternRewriter &rewriter) {
-    auto intElements = dyn_cast<DenseIntElementsAttr>(elements);
+  /// Keeps of the constant operand `elements` of `op` only the dimensions that
+  /// its elements vary along, the broadcast adding the others, and puts them
+  /// in the order of the dimensions that they are broadcast to. Fails if
+  /// `elements` is not small, or if that leaves it as it is.
+  static LogicalResult simplifyConstantOperand(stablehlo::BroadcastInDimOp op,
+                                               DenseElementsAttr elements,
+                                               PatternRewriter &rewriter) {
     int64_t numElements = elements.getNumElements();
-    if (!intElements || numElements == 0 ||
-        numElements > enzyme::kMaxNonSplatConstantElements)
+    if (numElements == 0 || numElements > enzyme::kMaxNonSplatConstantElements)
       return failure();
     ArrayRef<int64_t> shape = elements.getType().getShape();
+    ArrayRef<int64_t> broadcastDims = op.getBroadcastDimensions();
     SmallVector<int64_t> strides = computeStrides(shape);
-    auto values = intElements.getValues<APInt>();
+    // One attribute per element, whatever the element type (the pair of its
+    // parts for a complex one). Attributes are equal when their bits are: -0.0
+    // differs from 0.0.
+    auto values = elements.getValues<Attribute>();
 
     // The elements vary along a dimension if one differs from the previous one
-    // along it.
-    SmallVector<int64_t> invariantDims, newShape, newBroadcastDims;
-    int64_t newNumElements = 1;
-    for (auto [dim, broadcastDim] :
-         llvm::enumerate(op.getBroadcastDimensions())) {
+    // along it. Each such dimension, after the one it is broadcast to.
+    SmallVector<std::pair<int64_t, int64_t>> keptDims;
+    for (auto [dim, broadcastDim] : llvm::enumerate(broadcastDims)) {
       bool varies = false;
-      if (shape[dim] > 1) {
-        int64_t stride = strides[dim];
-        int64_t block = stride * shape[dim];
-        for (int64_t base = 0; base < numElements && !varies; base += block)
-          for (int64_t off = stride; off < block && !varies; ++off)
-            varies = values[base + off] != values[base + off - stride];
-      }
-      if (!varies) {
-        invariantDims.push_back(dim);
-        continue;
-      }
+      int64_t stride = strides[dim];
+      int64_t block = stride * shape[dim];
+      for (int64_t base = 0; base < numElements && !varies; base += block)
+        for (int64_t off = stride; off < block && !varies; ++off)
+          varies = values[base + off] != values[base + off - stride];
+      if (varies)
+        keptDims.emplace_back(broadcastDim, dim);
+    }
+    if (keptDims.size() == shape.size() && llvm::is_sorted(keptDims))
+      return failure();
+    llvm::sort(keptDims);
+
+    SmallVector<int64_t> newShape, newBroadcastDims;
+    for (auto [broadcastDim, dim] : keptDims) {
       newShape.push_back(shape[dim]);
       newBroadcastDims.push_back(broadcastDim);
-      newNumElements *= shape[dim];
     }
-    if (invariantDims.empty())
-      return failure();
+    SmallVector<int64_t> newStrides = computeStrides(newShape);
 
-    SmallVector<APInt> newValues;
+    // Each element of the new constant is the one of `elements` at the same
+    // index along the kept dimensions, and at index 0 along the others.
+    int64_t newNumElements = ShapedType::getNumElements(newShape);
+    SmallVector<Attribute> newValues;
     newValues.reserve(newNumElements);
-    for (int64_t index = 0; index < numElements; ++index)
-      if (llvm::all_of(invariantDims, [&](int64_t dim) {
-            return (index / strides[dim]) % shape[dim] == 0;
-          }))
-        newValues.push_back(values[index]);
+    for (int64_t newIndex = 0; newIndex < newNumElements; ++newIndex) {
+      int64_t index = 0;
+      for (auto [newDim, kept] : llvm::enumerate(keptDims))
+        index += (newIndex / newStrides[newDim]) % newShape[newDim] *
+                 strides[kept.second];
+      newValues.push_back(values[index]);
+    }
     Value newConstant = stablehlo::ConstantOp::create(
         rewriter, op.getLoc(),
         DenseElementsAttr::get(
@@ -12049,7 +12055,7 @@ struct BroadcastInDimSimplify
         for (auto sz : op.getType().getShape())
           size *= sz;
         if (size >= max_constant_expansion)
-          return dropInvariantDims(op, inp, rewriter);
+          return simplifyConstantOperand(op, inp, rewriter);
         auto ten = stablehlo::constantOp(inp);
         out = fromTensor(stablehlo::broadcastInDimOp(
             ten, stablehlo::Axes(op.getBroadcastDimensions()), op.getType()));
@@ -18489,6 +18495,15 @@ struct ReshapeReduceWindow final
   }
 };
 
+// The sizes of shape other than one.
+static SmallVector<int64_t> nonUnitSizes(ArrayRef<int64_t> shape) {
+  SmallVector<int64_t> out;
+  for (int64_t d : shape)
+    if (d != 1)
+      out.push_back(d);
+  return out;
+}
+
 struct ReshapeElementwise final
     : CheckedOpRewritePattern<stablehlo::ReshapeOp, ReshapeElementwise> {
   bool onlySingleUser;
@@ -18500,13 +18515,37 @@ struct ReshapeElementwise final
       : CheckedOpRewritePattern(context, benefit, generatedNames),
         onlySingleUser(onlySingleUser), onlyFusible(onlyFusible) {}
 
+  /// Whether every user of the operand of `op` is a reshape to the shape of
+  /// `op` up to unit dimensions, a shape that differs from the operand's by
+  /// more than unit dimensions: reshapes that only move unit dimensions would
+  /// otherwise each move the operand to their own shape in turn.
+  static bool onlyHasSiblingUsers(stablehlo::ReshapeOp op) {
+    SmallVector<int64_t> sizes = nonUnitSizes(op.getType().getShape());
+    if (sizes == nonUnitSizes(op.getOperand().getType().getShape()))
+      return false;
+    for (Operation *user : op.getOperand().getUsers()) {
+      auto sibling = dyn_cast<stablehlo::ReshapeOp>(user);
+      if (!sibling || nonUnitSizes(sibling.getType().getShape()) != sizes)
+        return false;
+    }
+    return true;
+  }
+
   LogicalResult matchAndRewriteImpl(stablehlo::ReshapeOp op,
                                     PatternRewriter &rewriter) const {
     auto elem = op.getOperand().getDefiningOp();
-    if (!elem || !stablehlo::hasTraitElementwise(elem) ||
-        (onlySingleUser && !llvm::hasSingleElement(elem->getUsers()))) {
+    if (!elem || !stablehlo::hasTraitElementwise(elem))
       return failure();
-    }
+
+    // When `elem` is to have a single user, its other users may still be
+    // reshapes to the shape of `op` up to unit dimensions, say `op` reshapes
+    // `3x4` to `12` and another one to `1x12`. `elem` then moves to the shape
+    // of `op` once for all of them, and the others reshape the moved `elem`,
+    // only inserting or removing unit dimensions: nothing is computed twice.
+    bool hasSiblings =
+        onlySingleUser && !llvm::hasSingleElement(elem->getUsers());
+    if (hasSiblings && !onlyHasSiblingUsers(op))
+      return failure();
 
     // Collect all elementwise operations in the chain using recursive DFS.
     // By inserting ops after processing their operands, we get topological
@@ -18548,6 +18587,22 @@ struct ReshapeElementwise final
 
     if (chainOps.empty()) {
       return failure();
+    }
+
+    // With siblings, the reshape only moves onto leaves that are shape ops
+    // themselves, one of them a reshape for it to merge with: on other leaves
+    // it would add reshapes while those of the siblings stay.
+    if (hasSiblings) {
+      bool hasReshapeLeaf = false;
+      for (Value leaf : leafOperands) {
+        if (leaf.getDefiningOp<stablehlo::ReshapeOp>())
+          hasReshapeLeaf = true;
+        else if (!leaf.getDefiningOp<stablehlo::BroadcastInDimOp>() &&
+                 !matchPattern(leaf, m_Constant()))
+          return failure();
+      }
+      if (!hasReshapeLeaf)
+        return failure();
     }
 
     // Check fusibility constraint on all leaf operands after collection
@@ -18622,8 +18677,11 @@ struct ReshapeElementwise final
     }
 
     // Replace the reshape op with the reshaped version of the top-level
-    // elementwise op
-    rewriter.replaceOp(op, reshapedValues[elem->getResult(0)]);
+    // elementwise op, which its siblings now reshape.
+    Value newElem = reshapedValues[elem->getResult(0)];
+    rewriter.replaceOp(op, newElem);
+    if (hasSiblings)
+      rewriter.replaceAllUsesWith(elem->getResult(0), newElem);
 
     // Left in place, the dead ops would still count as users of the leaves and
     // block the single user check for a reshape of a leaf.
@@ -31427,15 +31485,20 @@ struct ZeroExtentTensorCanon final : RewritePattern {
   }
 };
 
-struct ReorderElementwiseAndShapeOp final
-    : CheckedOpTraitRewritePattern<OpTrait::Elementwise,
-                                   ReorderElementwiseAndShapeOp> {
+// Moves a single-use transpose or broadcast below the unary elementwise op that
+// uses it. Reshapes are moved as well if `MoveReshapes` is set.
+template <bool MoveReshapes>
+struct ReorderElementwiseAndShapeOpBase final
+    : CheckedOpTraitRewritePattern<
+          OpTrait::Elementwise,
+          ReorderElementwiseAndShapeOpBase<MoveReshapes>> {
   enzyme::BlockOpOrder *blockOrder;
-  ReorderElementwiseAndShapeOp(MLIRContext *context, PatternBenefit benefit = 1,
-                               enzyme::BlockOpOrder *blockOrder = nullptr)
-      : CheckedOpTraitRewritePattern<OpTrait::Elementwise,
-                                     ReorderElementwiseAndShapeOp>(context,
-                                                                   benefit),
+  ReorderElementwiseAndShapeOpBase(MLIRContext *context,
+                                   PatternBenefit benefit = 1,
+                                   enzyme::BlockOpOrder *blockOrder = nullptr)
+      : CheckedOpTraitRewritePattern<
+            OpTrait::Elementwise,
+            ReorderElementwiseAndShapeOpBase<MoveReshapes>>(context, benefit),
         blockOrder(blockOrder) {}
 
   LogicalResult matchAndRewriteImpl(Operation *op,
@@ -31448,7 +31511,7 @@ struct ReorderElementwiseAndShapeOp final
       return rewriter.notifyMatchFailure(
           op, "expected to have an op before elementise op");
 
-    if (!isa<stablehlo::ReshapeOp>(definingOp) &&
+    if (!(MoveReshapes && isa<stablehlo::ReshapeOp>(definingOp)) &&
         !isa<stablehlo::TransposeOp>(definingOp) &&
         !isa<stablehlo::BroadcastOp>(definingOp) &&
         !isTransposeReshapeLikeBroadcast(definingOp))
@@ -31495,6 +31558,11 @@ struct ReorderElementwiseAndShapeOp final
     return success();
   }
 };
+
+using ReorderElementwiseAndShapeOp =
+    ReorderElementwiseAndShapeOpBase</*MoveReshapes=*/true>;
+using ReorderElementwiseAndTranspose =
+    ReorderElementwiseAndShapeOpBase</*MoveReshapes=*/false>;
 
 struct NoNanMulSimplify final
     : public NoNanCheckedOpRewritePattern<stablehlo::MulOp, NoNanMulSimplify> {
@@ -46054,15 +46122,6 @@ struct FuseReshapeCollapseOrExpandDimsIntoReduce final
     return failure();
   }
 };
-
-// The sizes of shape other than one.
-static SmallVector<int64_t> nonUnitSizes(ArrayRef<int64_t> shape) {
-  SmallVector<int64_t> out;
-  for (int64_t d : shape)
-    if (d != 1)
-      out.push_back(d);
-  return out;
-}
 
 // The positions, among the dimensions of shape of size other than one, of
 // those of dims that are not of size one.

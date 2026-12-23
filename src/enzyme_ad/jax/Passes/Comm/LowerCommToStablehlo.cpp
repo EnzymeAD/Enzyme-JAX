@@ -408,6 +408,45 @@ struct LowerCommMpiAllreduceOpToStablehlo
   }
 };
 
+struct LowerCommMpiReduceOpToStablehlo
+    : public OpConversionPattern<comm::MpiReduceOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(comm::MpiReduceOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    SmallVector<Type> converted_res_types;
+    if (failed(getTypeConverter()->convertTypes(op->getResultTypes(),
+                                                converted_res_types))) {
+      return failure();
+    }
+
+    auto backend_config = rewriter.getDictionaryAttr({
+        rewriter.getNamedAttr(
+            "op", rewriter.getStringAttr(
+                      comm::stringifyMpiOpEnum(op.getReduceOp().getValue()))),
+    });
+
+    rewriter.replaceOpWithNewOp<stablehlo::CustomCallOp>(
+        op, converted_res_types,
+        ValueRange{adaptor.getSendbuf(), adaptor.getRoot(), adaptor.getComm()},
+        rewriter.getStringAttr("MpiReduce"),
+        /*has_side_effect=*/rewriter.getBoolAttr(true),
+        /*backend_config=*/backend_config,
+        /*api_version=*/
+        stablehlo::CustomCallApiVersionAttr::get(
+            rewriter.getContext(),
+            mlir::stablehlo::CustomCallApiVersion::API_VERSION_TYPED_FFI),
+        /*called_computations=*/nullptr,
+        /*operand_layouts=*/nullptr,
+        /*result_layouts=*/nullptr,
+        /*output_operand_aliases=*/nullptr,
+        /*result_tilings*/ nullptr);
+
+    return success();
+  }
+};
+
 struct LowerCommMpiBcastOpToStablehlo
     : public OpConversionPattern<comm::MpiBcastOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -477,7 +516,8 @@ struct LowerCommToStablehloPass
         LowerCommMpiIsendOpToStablehlo, LowerCommMpiRecvOpToStablehlo,
         LowerCommMpiIrecvOpToStablehlo, LowerCommMpiWaitOpToStablehlo,
         LowerCommMpiWaitallOpToStablehlo, LowerCommMpiAllreduceOpToStablehlo,
-        LowerCommMpiBcastOpToStablehlo>(converter, context);
+        LowerCommMpiReduceOpToStablehlo, LowerCommMpiBcastOpToStablehlo>(
+        converter, context);
 
     if (failed(applyPartialConversion(getOperation(), target,
                                       std::move(patterns)))) {
