@@ -16,7 +16,6 @@
 
 #include "src/enzyme_ad/jax/Dialect/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
-#include "src/enzyme_ad/jax/Passes/JITCallOrdering.h"
 #include "src/enzyme_ad/jax/Passes/Passes.h"
 
 #define DEBUG_TYPE "mark-jit-call-command-buffer-compatible"
@@ -96,7 +95,7 @@ struct MarkJITCallCommandBufferCompatible
       if (inserted)
         it->second = isCommandBufferCompatible(fn);
       if (it->second)
-        call->setAttr(kCommandBufferCompatibleAttrName,
+        call->setAttr("enzymexla.command_buffer_compatible",
                       UnitAttr::get(call.getContext()));
     });
   }
