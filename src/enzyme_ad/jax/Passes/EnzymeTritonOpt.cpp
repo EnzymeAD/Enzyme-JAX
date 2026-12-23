@@ -149,7 +149,7 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
 
     Type elem = cast<tt::PointerType>(arg.getType()).getPointeeType();
     bool fresh = llvm::is_contained(zeroedArgs, arg.getArgNumber());
-    if ((!fresh && !(elem.isF32() && cudaAtomicAdd)) ||
+    if ((!fresh && !cudaAtomicAdd) ||
         (!elem.isBF16() && !elem.isF16() && !(elem.isF32() && fp32AtomicFtz)))
       return failure();
 
@@ -192,15 +192,20 @@ private:
     if (fresh) {
       val = addToZero(rewriter, loc, val, zero, elem);
     } else {
-      // CUDA global atom.add.f32 flushes subnormal inputs and results.
-      // A plain addf could also contract with the producer of val. Force
-      // one rounded, non-contracting add on targets with this contract.
+      // Keep the contribution rounded before the addition. CUDA global
+      // FP32 atomics flush subnormals, while FP16 and BF16 preserve them.
+      // Multiplication by one implements BF16 addition on SM80 as well.
       Value old = tt::LoadOp::create(rewriter, loc, op.getPtr(), op.getMask(),
                                      op.getMask() ? zero : Value());
+      StringRef instruction = elem.isF32() ? "add.rn.ftz.f32 $0, $1, $2;"
+                              : elem.isF16()
+                                  ? "add.rn.f16 $0, $1, $2;"
+                                  : "{ .reg .b16 one; mov.b16 one, 0x3f80; "
+                                    "fma.rn.bf16 $0, $1, one, $2; }";
       val = tt::ElementwiseInlineAsmOp::create(
-                rewriter, loc, TypeRange{type}, "add.rn.ftz.f32 $0, $1, $2;",
-                "=f,f,f", /*pure=*/true, /*packed_element=*/1,
-                ValueRange{old, val})
+                rewriter, loc, TypeRange{type}, instruction,
+                elem.isF32() ? "=f,f,f" : "=h,h,h", /*pure=*/true,
+                /*packed_element=*/1, ValueRange{old, val})
                 ->getResult(0);
     }
     tt::StoreOp::create(rewriter, loc, op.getPtr(), val, op.getMask());
