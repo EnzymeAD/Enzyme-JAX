@@ -80,7 +80,7 @@ struct Reduction {
         return matchSum(low, loop, elem, /*shared=*/true);
       sum = {};
       first = input.getDefiningOp<tt::DotOp>();
-      return matchDot(first, loop, elem, !trunc->hasOneUse());
+      return matchDot(first, loop.getBody(), elem, !trunc->hasOneUse());
     };
     gateLeft = matchInput(gate.getLhs());
     return gateLeft || matchInput(gate.getRhs());
@@ -93,7 +93,8 @@ struct Reduction {
       if (!trunc || trunc.getRoundingmode())
         return false;
       dot = trunc.getIn().getDefiningOp<tt::DotOp>();
-      return matchDot(dot, loop, elem, shared || sum || !trunc->hasOneUse());
+      return matchDot(dot, loop.getBody(), elem,
+                      shared || sum || !trunc->hasOneUse());
     };
     if (!sum)
       return matchInput(value, first);
@@ -101,8 +102,8 @@ struct Reduction {
            matchInput(sum.getRhs(), second) && first != second;
   }
 
-  static bool matchDot(tt::DotOp dot, scf::ForOp loop, Type elem, bool shared) {
-    if (!dot || dot->getBlock() != loop.getBody() || !dot->hasOneUse() ||
+  static bool matchDot(tt::DotOp dot, Block *block, Type elem, bool shared) {
+    if (!dot || dot->getBlock() != block || !dot->hasOneUse() ||
         dot.getInputPrecision() != tt::InputPrecision::IEEE ||
         dot.getMaxNumImpreciseAcc() != 0 ||
         !matchPattern(dot.getC(), m_PosZeroFloat()))
@@ -174,6 +175,59 @@ struct Reduction {
     if (beta)
       rewriter.eraseOp(beta);
   }
+};
+
+// In the pullback of a low-precision dot, Enzyme also promotes operands
+// of intermediate products. For example dO @ V.T is rounded to V's type
+// and extended again for the FP32 addition of dZ. A split reduction has
+// the same shape around the initial contribution from the diagonal tile.
+struct NarrowIntermediateDot : OpRewritePattern<arith::ExtFOp> {
+  NarrowIntermediateDot(MLIRContext *ctx, StringRef function,
+                        PatternBenefit benefit)
+      : OpRewritePattern(ctx, benefit), function(function) {}
+
+  LogicalResult matchAndRewrite(arith::ExtFOp ext,
+                                PatternRewriter &rewriter) const override {
+    auto fn = ext->getParentOfType<tt::FuncOp>();
+    Type elem = getElementTypeOrSelf(ext.getIn().getType());
+    if (!fn || fn.getName() != function || !ext->hasOneUse() ||
+        !isa<scf::ForOp>(ext->getParentOp()) ||
+        (!elem.isF16() && !elem.isBF16()))
+      return failure();
+
+    Operation *user = *ext->getUsers().begin();
+    Value term = ext.getIn();
+    auto add = term.getDefiningOp<arith::AddFOp>();
+    if (add) {
+      if (!isa<scf::ForOp>(user) || !add->hasOneUse() || add.getRoundingmode())
+        return failure();
+      auto initial = [](Value v) {
+        return matchPattern(v, m_PosZeroFloat()) ||
+               v.getDefiningOp<tt::LoadOp>();
+      };
+      if (initial(add.getLhs()))
+        term = add.getRhs();
+      else if (initial(add.getRhs()))
+        term = add.getLhs();
+      else
+        return failure();
+    } else if (!isa<arith::AddFOp>(user)) {
+      return failure();
+    }
+    auto trunc = term.getDefiningOp<arith::TruncFOp>();
+    if (!trunc || !trunc->hasOneUse() || trunc.getRoundingmode() ||
+        trunc.getIn().getType() != ext.getType())
+      return failure();
+    auto dot = trunc.getIn().getDefiningOp<tt::DotOp>();
+    if (!Reduction::matchDot(dot, ext->getBlock(), elem, /*shared=*/false))
+      return failure();
+
+    Reduction::narrowInputs(rewriter, dot, elem);
+    return success();
+  }
+
+private:
+  std::string function;
 };
 
 // A broadcast pullback can finish a loop reduction by summing its lanes.
@@ -271,6 +325,7 @@ private:
 void mlir::enzyme::addTensorCoreReduce(RewritePatternSet &patterns,
                                        StringRef function,
                                        PatternBenefit benefit) {
-  patterns.add<TensorCoreReduce>(patterns.getContext(), function, benefit);
+  patterns.add<TensorCoreReduce, NarrowIntermediateDot>(patterns.getContext(),
+                                                        function, benefit);
 }
 #endif
