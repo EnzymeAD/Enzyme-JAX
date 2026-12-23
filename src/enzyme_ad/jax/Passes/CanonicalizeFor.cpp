@@ -3667,6 +3667,11 @@ bool isLegalToSinkYieldedValue(Value thenOperand, Value elseOperand,
       elseOperand.getDefiningOp()->getName())
     return false;
 
+  // The operation that moves after the if has one result for the two values.
+  if (cast<OpResult>(thenOperand).getResultNumber() !=
+      cast<OpResult>(elseOperand).getResultNumber())
+    return false;
+
   if (thenOperand.getDefiningOp()->getAttrDictionary() !=
       elseOperand.getDefiningOp()->getAttrDictionary())
     return false;
