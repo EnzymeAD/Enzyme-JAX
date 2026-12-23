@@ -59,6 +59,9 @@ def FpToFpResultType : GlobalExpr<0, 0, [{ op.getType(); }]>;
 def FpToFpRoundingMode : GlobalExpr < /*needsprimal*/ 0, /*needsshadow*/ 0,
     [{ op.getRoundingAttr(); }]>;
 
+def ReverseFpToFpRoundingMode : GlobalExpr<0, 0,
+    [{ reverseFpToFpRounding(op); }]>;
+
 def DotInputPrecision : GlobalExpr</*needsprimal*/ 0, /*needsshadow*/ 0,
                                    [{ op.getInputPrecisionAttr(); }]>;
 
@@ -72,7 +75,8 @@ def DotTransposeOrder
                  }]>;
 
 def : TritonDerivative<"FpToFpOp", (Op $x),
-                       [(FpToFp(TypeOf $x), (DiffeRet), (FpToFpRoundingMode))],
+                       [(FpToFp(TypeOf $x), (DiffeRet),
+                         (ReverseFpToFpRoundingMode))],
                        (FpToFp (FpToFpResultType), (Shadow $x),
                         (FpToFpRoundingMode))>;
 

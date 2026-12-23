@@ -38,6 +38,20 @@ using namespace mlir::triton;
 
 namespace {
 
+// The pullback casts the result cotangent back to the operand type.
+// Triton requires rounding on narrowing casts and forbids it on widening casts.
+static triton::RoundingModeAttr reverseFpToFpRounding(triton::FpToFpOp op) {
+  unsigned srcWidth =
+      getElementTypeOrSelf(op.getType()).getIntOrFloatBitWidth();
+  unsigned dstWidth = getElementTypeOrSelf(op.getSrc()).getIntOrFloatBitWidth();
+  if (dstWidth > srcWidth)
+    return {};
+  if (dstWidth < srcWidth)
+    return triton::RoundingModeAttr::get(op.getContext(),
+                                         triton::RoundingMode::RTNE);
+  return op.getRoundingAttr();
+}
+
 #include "src/enzyme_ad/jax/Implementations/TritonDerivatives.inc"
 
 class TritonPointerTypeInterface
