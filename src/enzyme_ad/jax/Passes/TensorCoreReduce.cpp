@@ -11,6 +11,8 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/TypeUtilities.h"
+#include "mlir/Transforms/WalkPatternRewriteDriver.h"
+#include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeTritonPatterns.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/SetVector.h"
@@ -176,6 +178,81 @@ struct Reduction {
     if (beta)
       rewriter.eraseOp(beta);
   }
+};
+
+// Run before removing single-writer atomics. A gradient update can be
+// a low-precision dot contribution, or one or two rounded contributions
+// promoted back to FP32 for the atomic add.
+struct NarrowAtomicDot : OpRewritePattern<tt::AtomicRMWOp> {
+  NarrowAtomicDot(MLIRContext *ctx, ArrayRef<int64_t> gradients)
+      : OpRewritePattern(ctx), gradients(gradients) {}
+
+  LogicalResult matchAndRewrite(tt::AtomicRMWOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getAtomicRmwOp() != tt::RMWOp::FADD ||
+        op.getSem() != tt::MemSemantic::RELAXED ||
+        op.getScope() != tt::MemSyncScope::GPU || !op->use_empty())
+      return failure();
+    auto arg = dyn_cast<BlockArgument>(
+        enzyme::triton_detail::pointerRoot(op.getPtr()));
+    if (!arg || !isa<tt::FuncOp>(arg.getOwner()->getParentOp()) ||
+        !llvm::is_contained(gradients, arg.getArgNumber()))
+      return failure();
+
+    Value term = op.getVal();
+    auto ext = term.getDefiningOp<arith::ExtFOp>();
+    if (ext) {
+      if (!ext->hasOneUse() || !getElementTypeOrSelf(ext.getType()).isF32())
+        return failure();
+      term = ext.getIn();
+    }
+    Type elem = getElementTypeOrSelf(term.getType());
+    if ((!elem.isF16() && !elem.isBF16()) || !term.hasOneUse())
+      return failure();
+
+    auto match = [&](Value value, tt::DotOp &dot) {
+      auto trunc = value.getDefiningOp<arith::TruncFOp>();
+      if (!trunc || !trunc->hasOneUse() || trunc.getRoundingmode())
+        return false;
+      dot = trunc.getIn().getDefiningOp<tt::DotOp>();
+      if (!Reduction::matchDot(dot, op->getBlock(), elem, /*shared=*/false))
+        return false;
+      // A recurrent FP32 state can feed several other updates. Narrowing
+      // just the dot on one of those paths regresses the state scan.
+      auto carried = [](Value v) {
+        auto arg = dyn_cast<BlockArgument>(v);
+        return arg && isa<scf::ForOp>(arg.getOwner()->getParentOp());
+      };
+      return !carried(dot.getA()) && !carried(dot.getB());
+    };
+
+    tt::DotOp first, second;
+    auto sum = term.getDefiningOp<arith::AddFOp>();
+    if (sum) {
+      if (!ext || sum.getRoundingmode() || !match(sum.getLhs(), first) ||
+          !match(sum.getRhs(), second))
+        return failure();
+    } else if (!match(term, first)) {
+      return failure();
+    }
+
+    Reduction::narrowInputs(rewriter, first, elem);
+    // A half-precision destination still needs its final rounding.
+    if (!ext)
+      return success();
+    Value wide = first;
+    if (sum) {
+      Reduction::narrowInputs(rewriter, second, elem);
+      rewriter.setInsertionPoint(op);
+      wide = arith::AddFOp::create(rewriter, sum.getLoc(), first, second,
+                                   sum.getFastmath());
+    }
+    rewriter.modifyOpInPlace(op, [&] { op.getValMutable().set(wide); });
+    return success();
+  }
+
+private:
+  ArrayRef<int64_t> gradients;
 };
 
 // Canonicalization can inline the diagonal tile before the reduction.
@@ -367,6 +444,13 @@ private:
   std::string function;
 };
 } // namespace
+
+void mlir::enzyme::narrowTritonAtomicDots(tt::FuncOp fn,
+                                          ArrayRef<int64_t> gradientArgs) {
+  RewritePatternSet patterns(fn.getContext());
+  patterns.add<NarrowAtomicDot>(fn.getContext(), gradientArgs);
+  walkAndApplyPatterns(fn, std::move(patterns));
+}
 
 void mlir::enzyme::addTensorCoreReduce(RewritePatternSet &patterns,
                                        StringRef function,
