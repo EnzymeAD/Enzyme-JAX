@@ -176,6 +176,33 @@ struct Reduction {
   }
 };
 
+// A broadcast pullback can finish a loop reduction by summing its lanes.
+// Round once after that sum. Keep custom combiners and other users intact.
+static void widenFinalSum(PatternRewriter &rewriter, tt::ReduceOp reduce,
+                          Value wide) {
+  auto add = dyn_cast_or_null<arith::AddFOp>(reduce.getSingleCombiner());
+  if (!add || add.getRoundingmode() ||
+      reduce.getRegion().front().getOperations().size() != 2)
+    return;
+
+  OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPoint(reduce);
+  Location loc = reduce.getLoc();
+  Type elem = rewriter.getF32Type();
+  auto sum =
+      tt::ReduceOp::create(rewriter, loc, ValueRange{wide}, reduce.getAxis());
+  sum->setAttrs(reduce->getAttrs());
+  Block *body =
+      rewriter.createBlock(&sum.getRegion(), {}, {elem, elem}, {loc, loc});
+  Value total =
+      arith::AddFOp::create(rewriter, add.getLoc(), body->getArgument(0),
+                            body->getArgument(1), add.getFastmath());
+  tt::ReduceReturnOp::create(rewriter, loc, ValueRange{total});
+  rewriter.setInsertionPoint(reduce);
+  rewriter.replaceOpWithNewOp<arith::TruncFOp>(
+      reduce, reduce->getResult(0).getType(), sum->getResult(0));
+}
+
 // Change only complete low-precision reduction chains. Widening the carry
 // changes rounding, and narrowing an FP32 cotangent can underflow or overflow.
 struct TensorCoreReduce : OpRewritePattern<scf::ForOp> {
@@ -221,8 +248,11 @@ struct TensorCoreReduce : OpRewritePattern<scf::ForOp> {
       rewriter.setInsertionPoint(loop);
       SmallVector<Value> results(replacement.getResults());
       if (result.hasOneUse()) {
-        auto ext = dyn_cast<arith::ExtFOp>(*result.getUsers().begin());
-        if (ext && ext.getType() == wide)
+        Operation *user = *result.getUsers().begin();
+        if (auto reduce = dyn_cast<tt::ReduceOp>(user))
+          widenFinalSum(rewriter, reduce, results[i]);
+        else if (auto ext = dyn_cast<arith::ExtFOp>(user);
+                 ext && ext.getType() == wide)
           rewriter.replaceOp(ext, results[i]);
       }
       results[i] = arith::TruncFOp::create(rewriter, loop.getLoc(),
