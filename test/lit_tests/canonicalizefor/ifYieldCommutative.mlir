@@ -302,3 +302,95 @@ func.func @swapped_addf_before_repeated_operands(%cond: i1, %p1: memref<f32>, %p
 // CHECK-NEXT:    %[[M2:.*]] = arith.mulf %[[IF]]#1, %[[IF]]#2 : f32
 // CHECK-NEXT:    %[[SUB:.*]] = arith.subf %[[M1]], %[[M2]] : f32
 // CHECK-NEXT:    return %[[ADD]], %[[SUB]] : f32, f32
+
+// -----
+
+// The two factors of an fmuladd can be exchanged.
+func.func @swapped_fmuladd(%cond: i1, %k: f32, %p1: memref<f32>, %p2: memref<f32>, %p3: memref<f32>, %p4: memref<f32>) -> f32 {
+  %0 = scf.if %cond -> (f32) {
+    %x = memref.load %p1[] : memref<f32>
+    %c = memref.load %p2[] : memref<f32>
+    %r = enzymexla.math.fmuladd %k, %x, %c : f32
+    scf.yield %r : f32
+  } else {
+    %x = memref.load %p3[] : memref<f32>
+    %c = memref.load %p4[] : memref<f32>
+    %r = enzymexla.math.fmuladd %x, %k, %c : f32
+    scf.yield %r : f32
+  }
+  return %0 : f32
+}
+
+// CHECK-LABEL: func.func @swapped_fmuladd(
+// CHECK-SAME:      %[[COND:.*]]: i1, %[[K:.*]]: f32, %[[P1:.*]]: memref<f32>, %[[P2:.*]]: memref<f32>, %[[P3:.*]]: memref<f32>, %[[P4:.*]]: memref<f32>)
+// CHECK-NEXT:    %[[IF:.*]]:2 = scf.if %[[COND]] -> (f32, f32) {
+// CHECK-NEXT:      %[[X1:.*]] = memref.load %[[P1]][] : memref<f32>
+// CHECK-NEXT:      %[[C1:.*]] = memref.load %[[P2]][] : memref<f32>
+// CHECK-NEXT:      scf.yield %[[X1]], %[[C1]] : f32, f32
+// CHECK-NEXT:    } else {
+// CHECK-NEXT:      %[[X2:.*]] = memref.load %[[P3]][] : memref<f32>
+// CHECK-NEXT:      %[[C2:.*]] = memref.load %[[P4]][] : memref<f32>
+// CHECK-NEXT:      scf.yield %[[X2]], %[[C2]] : f32, f32
+// CHECK-NEXT:    }
+// CHECK-NEXT:    %[[R:.*]] = enzymexla.math.fmuladd %[[K]], %[[IF]]#0, %[[IF]]#1 : f32
+// CHECK-NEXT:    return %[[R]] : f32
+
+// -----
+
+// So can those of an fma.
+func.func @swapped_fma(%cond: i1, %k: f32, %p1: memref<f32>, %p2: memref<f32>, %p3: memref<f32>, %p4: memref<f32>) -> f32 {
+  %0 = scf.if %cond -> (f32) {
+    %x = memref.load %p1[] : memref<f32>
+    %c = memref.load %p2[] : memref<f32>
+    %r = math.fma %k, %x, %c : f32
+    scf.yield %r : f32
+  } else {
+    %x = memref.load %p3[] : memref<f32>
+    %c = memref.load %p4[] : memref<f32>
+    %r = math.fma %x, %k, %c : f32
+    scf.yield %r : f32
+  }
+  return %0 : f32
+}
+
+// CHECK-LABEL: func.func @swapped_fma(
+// CHECK-SAME:      %[[COND:.*]]: i1, %[[K:.*]]: f32, %[[P1:.*]]: memref<f32>, %[[P2:.*]]: memref<f32>, %[[P3:.*]]: memref<f32>, %[[P4:.*]]: memref<f32>)
+// CHECK-NEXT:    %[[IF:.*]]:2 = scf.if %[[COND]] -> (f32, f32) {
+// CHECK-NEXT:      %[[X1:.*]] = memref.load %[[P1]][] : memref<f32>
+// CHECK-NEXT:      %[[C1:.*]] = memref.load %[[P2]][] : memref<f32>
+// CHECK-NEXT:      scf.yield %[[X1]], %[[C1]] : f32, f32
+// CHECK-NEXT:    } else {
+// CHECK-NEXT:      %[[X2:.*]] = memref.load %[[P3]][] : memref<f32>
+// CHECK-NEXT:      %[[C2:.*]] = memref.load %[[P4]][] : memref<f32>
+// CHECK-NEXT:      scf.yield %[[X2]], %[[C2]] : f32, f32
+// CHECK-NEXT:    }
+// CHECK-NEXT:    %[[R:.*]] = math.fma %[[K]], %[[IF]]#0, %[[IF]]#1 : f32
+// CHECK-NEXT:    return %[[R]] : f32
+
+// -----
+
+// The addend of an fmuladd stays in place.
+func.func @swapped_fmuladd_addend(%cond: i1, %k: f32, %p1: memref<f32>, %p2: memref<f32>, %p3: memref<f32>, %p4: memref<f32>) -> f32 {
+  %0 = scf.if %cond -> (f32) {
+    %x = memref.load %p1[] : memref<f32>
+    %y = memref.load %p2[] : memref<f32>
+    %r = enzymexla.math.fmuladd %k, %x, %y : f32
+    scf.yield %r : f32
+  } else {
+    %x = memref.load %p3[] : memref<f32>
+    %y = memref.load %p4[] : memref<f32>
+    %r = enzymexla.math.fmuladd %x, %y, %k : f32
+    scf.yield %r : f32
+  }
+  return %0 : f32
+}
+
+// CHECK-LABEL: func.func @swapped_fmuladd_addend(
+// CHECK-SAME:      %[[COND:.*]]: i1, %[[K:.*]]: f32,
+// CHECK-NEXT:    %[[IF:.*]]:3 = scf.if %[[COND]] -> (f32, f32, f32) {
+// CHECK:           scf.yield %[[K]], %{{.*}}, %{{.*}} : f32, f32, f32
+// CHECK-NEXT:    } else {
+// CHECK:           scf.yield %{{.*}}, %{{.*}}, %[[K]] : f32, f32, f32
+// CHECK-NEXT:    }
+// CHECK-NEXT:    %[[R:.*]] = enzymexla.math.fmuladd %[[IF]]#0, %[[IF]]#1, %[[IF]]#2 : f32
+// CHECK-NEXT:    return %[[R]] : f32

@@ -3697,17 +3697,20 @@ using OpsToMoveMap =
                     std::pair<Value, SmallVector<std::pair<Value, size_t>>>>;
 using YieldIndexMap = DenseMap<std::pair<Value, Value>, size_t>;
 
-bool isCommutativeBinaryOp(Operation *op) {
-  return op->getNumOperands() == 2 &&
-         (op->hasTrait<OpTrait::IsCommutative>() ||
-          op->hasTrait<hlo::OpTrait::IsCommutative>());
+// Whether the first two operands of `op` can be exchanged.
+bool hasCommutativeOperands(Operation *op) {
+  return isa<math::FmaOp, LLVM::FMAOp, LLVM::FMulAddOp, enzymexla::FMulAddOp>(
+             op) ||
+         (op->getNumOperands() == 2 &&
+          (op->hasTrait<OpTrait::IsCommutative>() ||
+           op->hasTrait<hlo::OpTrait::IsCommutative>()));
 }
 
 // Counts the operand pairs of `thenOp` and `elseOp` that checkOperands would
 // not yield through a new result of `ifOp`: the same value, a pair that is
 // yielded already, or two operations that move after `ifOp` as a pair. `swap`
-// pairs the two operands crosswise. With `lookAhead`, a pair that would newly
-// move also counts its own operand pairs.
+// pairs the first two operands crosswise. With `lookAhead`, a pair that would
+// newly move also counts its own operand pairs.
 unsigned
 countMatchingOperands(scf::IfOp ifOp, Operation *thenOp, Operation *elseOp,
                       bool swap, bool lookAhead,
@@ -3716,7 +3719,7 @@ countMatchingOperands(scf::IfOp ifOp, Operation *thenOp, Operation *elseOp,
   unsigned count = 0;
   for (unsigned i = 0, e = thenOp->getNumOperands(); i < e; ++i) {
     Value thenVal = thenOp->getOperand(i);
-    Value elseVal = elseOp->getOperand(swap ? 1 - i : i);
+    Value elseVal = elseOp->getOperand(swap && i < 2 ? 1 - i : i);
     if (thenVal == elseVal ||
         thenOperationsToYieldIndex.contains({thenVal, elseVal})) {
       count++;
@@ -3774,7 +3777,7 @@ void pairOperands(scf::IfOp ifOp, Operation *opToMove,
   Operation *elseOp =
       opsToMoveAfterIf.find(opToMove)->second.first.getDefiningOp();
   SmallVector<Value> elseOperands(elseOp->getOperands());
-  if (isCommutativeBinaryOp(opToMove) &&
+  if (hasCommutativeOperands(opToMove) &&
       crosswiseAdvantage(ifOp, opToMove, elseOp, opsToMoveAfterIf,
                          thenOperationsToYieldIndex) > 0)
     std::swap(elseOperands[0], elseOperands[1]);
@@ -3835,7 +3838,7 @@ std::pair<Value, size_t> checkOperands(
   // crosswise waits until the pairs that the other operations make tell the
   // two apart. With the same operand twice, there is nothing to tell apart.
   Operation *elseOp = operandElse.getDefiningOp();
-  if (isCommutativeBinaryOp(opToMove) &&
+  if (hasCommutativeOperands(opToMove) &&
       opToMove->getOperand(0) != opToMove->getOperand(1) &&
       elseOp->getOperand(0) != elseOp->getOperand(1) &&
       crosswiseAdvantage(ifOp, opToMove, elseOp, opsToMoveAfterIf,
