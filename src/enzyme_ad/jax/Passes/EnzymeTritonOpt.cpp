@@ -23,6 +23,7 @@
 #include "src/enzyme_ad/jax/Analysis/TritonAtomicAccess.h"
 #include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeTritonPatterns.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/SetVector.h"
 #include <limits>
 #endif
@@ -86,10 +87,11 @@ static BlockArgument kernelArgument(Value ptr, StringRef function) {
 // that reads cannot observe the destination through another pointer.
 static bool hasOnlyKnownAccesses(tt::FuncOp fn, bool checkLoads) {
   auto result = fn.walk([&](Operation *op) {
-    // The barrier between sweeps orders accesses but writes no data.
+    // Barriers in the primal and between sweeps order accesses but write no
+    // data.
     if (op == fn || (!checkLoads && isa<tt::LoadOp>(op)) ||
-        isa<gpu::BarrierOp, memref::AllocOp, memref::LoadOp, enzyme::LoadOp>(
-            op))
+        isa<gpu::BarrierOp, tt::gpu::BarrierOp, memref::AllocOp, memref::LoadOp,
+            enzyme::LoadOp>(op))
       return WalkResult::advance();
     if (isa<tt::LoadOp, tt::StoreOp, tt::AtomicRMWOp, tt::AtomicCASOp>(op)) {
       auto arg = dyn_cast<BlockArgument>(pointerRoot(op->getOperand(0)));
@@ -111,7 +113,7 @@ static bool hasOnlyKnownAccesses(tt::FuncOp fn, bool checkLoads) {
   return !result.wasInterrupted();
 }
 
-// Single-site TTIR atomics may still conflict across programs or lanes.
+// Prove all updates to a gradient together, before changing any of them.
 // Keep the specialized row proof for dynamic strides known at launch.
 struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
   RemoveTritonAtomics(MLIRContext *ctx, StringRef function,
@@ -133,35 +135,52 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
 
   LogicalResult matchAndRewrite(tt::AtomicRMWOp op,
                                 PatternRewriter &rewriter) const override {
-    if (op.getAtomicRmwOp() != tt::RMWOp::FADD ||
-        op.getSem() != tt::MemSemantic::RELAXED ||
-        op.getScope() != tt::MemSyncScope::GPU || !op.getResult().use_empty())
-      return failure();
-    auto type = dyn_cast<RankedTensorType>(op.getVal().getType());
-    if (!type)
-      return failure();
-    Type elem = type.getElementType();
-    if (!elem.isBF16() && !elem.isF16() && !(elem.isF32() && fp32AtomicFtz))
-      return failure();
     auto arg = kernelArgument(op.getPtr(), function);
     if (!arg ||
         cast<tt::PointerType>(arg.getType()).getAddressSpace() !=
             tt::PtrAddrSpace::Global ||
         !llvm::is_contained(gradients, arg.getArgNumber()) ||
-        op->getBlock() != arg.getOwner() ||
         !arg.getOwner()->getParent()->hasOneBlock())
       return failure();
 
+    Type elem = cast<tt::PointerType>(arg.getType()).getPointeeType();
     bool fresh = llvm::is_contained(zeroedArgs, arg.getArgNumber());
-    if (!fresh && !(elem.isF32() && cudaAtomicAdd))
+    if ((!fresh && !(elem.isF32() && cudaAtomicAdd)) ||
+        (!elem.isBF16() && !elem.isF16() && !(elem.isF32() && fp32AtomicFtz)))
       return failure();
+
+    SmallVector<tt::AtomicRMWOp> updates;
+    if (findInvalidUse<tt::AtomicRMWOp>(arg, &updates) || updates.empty() ||
+        updates.front() != op)
+      return failure();
+    for (auto site : updates)
+      if (site.getAtomicRmwOp() != tt::RMWOp::FADD ||
+          site.getSem() != tt::MemSemantic::RELAXED ||
+          site.getScope() != tt::MemSyncScope::GPU ||
+          !site.getResult().use_empty() ||
+          !isa<RankedTensorType>(site.getVal().getType()))
+        return failure();
+
     auto fn = cast<tt::FuncOp>(arg.getOwner()->getParentOp());
     if (!hasOnlyKnownAccesses(fn, /*checkLoads=*/true))
       return failure();
-    if (grid.empty() ? !isUniqueRow(op, arg)
-                     : !enzyme::hasUniqueTritonWriters(op, arg, grid))
+    if (grid.empty()) {
+      if (op->getBlock() != arg.getOwner() || !isUniqueRow(op, arg))
+        return failure();
+    } else if (!enzyme::hasUniqueTritonWriters(updates, arg, grid, {})) {
       return failure();
+    }
 
+    for (auto site : updates)
+      replaceUpdate(rewriter, site, elem, fresh);
+    return success();
+  }
+
+private:
+  static void replaceUpdate(PatternRewriter &rewriter, tt::AtomicRMWOp op,
+                            Type elem, bool fresh) {
+    rewriter.setInsertionPoint(op);
+    auto type = cast<RankedTensorType>(op.getVal().getType());
     Location loc = op.getLoc();
     Value val = op.getVal();
     Value zero =
@@ -182,10 +201,8 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
     }
     tt::StoreOp::create(rewriter, loc, op.getPtr(), val, op.getMask());
     rewriter.eraseOp(op);
-    return success();
   }
 
-private:
   static Value addToZero(PatternRewriter &rewriter, Location loc, Value val,
                          Value zero, Type elem) {
     auto type = cast<RankedTensorType>(val.getType());
