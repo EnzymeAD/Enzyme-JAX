@@ -6033,10 +6033,7 @@ struct DUSSinkSlicesComm
       rewriter.setInsertionPointAfter(op);
 
       // A slice whose window leaves its operand on one side only asks for the
-      // operand on a shifted window. A pad or a DUS is not recomputed there:
-      // the shifted copy would be a new anchor of this pattern, whose own
-      // operands are then shifted in turn, and so on up the levels of a
-      // stencil. `widenSlice` rotates the pad or the DUS itself instead.
+      // operand on a shifted window rather than on a wider one.
       const bool shifted = lo < 0 || hi < 0;
       Value res;
       if (isa<stablehlo::ConstantOp, sdy::ConstantOp>(op)) {
@@ -6222,6 +6219,10 @@ struct DUSSinkSlicesComm
           res = ncc->getResult(idx);
         }
       } else if (auto pad = dyn_cast<stablehlo::PadOp>(op)) {
+        // A pad is not recomputed on a shifted window: the shifted copy would
+        // be a new anchor of this pattern, whose own operands are then shifted
+        // in turn, and so on up the levels of a stencil. `widenSlice` rotates
+        // the pad itself instead.
         if (shifted || pad.getInteriorPadding()[dim] != 0)
           return nullptr;
         SmallVector<int64_t> low(pad.getEdgePaddingLow()),
@@ -6363,7 +6364,8 @@ struct DUSSinkSlicesComm
         res = finish(res);
       } else if (auto dus = dyn_cast<stablehlo::DynamicUpdateSliceOp>(op)) {
         // The widened DUS writes the same update at a shifted window; it is
-        // then a candidate for this pattern itself.
+        // then a candidate for this pattern itself. As a pad, it is not
+        // recomputed on a shifted window.
         if (shifted)
           return nullptr;
         int64_t off;
