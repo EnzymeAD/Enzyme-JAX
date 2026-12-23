@@ -23,12 +23,14 @@ module attributes {transform.with_named_sequence} {
   // A second grid dimension would repeat dX. In the overflow test, programs
   // 0 and 2^21 start at the same address after i32 wraparound.
   // GROUP-LABEL: tt.func @group(
+  // GROUP-SAME: %arg0: !tt.ptr<bf16> {enzyme.written_elements = 16777216 : i64}, %arg1: !tt.ptr<bf16>,
   // GROUP: %[[PX:.*]] = tt.addptr {{.*}} : tensor<4x512x!tt.ptr<bf16>>
   // GROUP-NOT: tt.atomic_rmw
   // GROUP: tt.store %[[PX]],
   // GROUP: tt.atomic_rmw fadd, relaxed, gpu, {{.*}} : (tensor<4x!tt.ptr<bf16>>
   // GROUP-NEXT: tt.return
   // GRID-LABEL: tt.func @group(
+  // GRID-NOT: enzyme.written_elements
   // GRID-COUNT-2: tt.atomic_rmw
   // GRID-NEXT: tt.return
   tt.func @group(%dx: !tt.ptr<bf16>, %dw: !tt.ptr<bf16>, %gx: tensor<4x512xbf16>, %gw: tensor<4xbf16>) {

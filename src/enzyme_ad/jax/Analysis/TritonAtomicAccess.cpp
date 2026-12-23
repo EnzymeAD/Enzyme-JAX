@@ -221,7 +221,7 @@ public:
     }
   }
 
-  isl::map writes(tt::AtomicRMWOp op, BlockArgument base) {
+  template <typename Op> isl::map writes(Op op, BlockArgument base) {
     isl::aff offset = isl::aff::zero_on_domain(space);
     Value ptr = op.getPtr();
     auto axes = lanes;
@@ -240,7 +240,12 @@ public:
     // Leave room for byte scaling even for FP32 elements.
     if (!fits(offset, 62))
       return {};
-    return offset.as_map().intersect_domain(active(op.getMask(), lanes));
+    auto domain = active(op.getMask(), lanes);
+    // An unknown mask may overestimate conflicts, but must never be
+    // counted as a guaranteed store when deciding to omit initialization.
+    if (isa<tt::StoreOp>(op) && !exactMask)
+      return {};
+    return offset.as_map().intersect_domain(domain);
   }
 
   // Box coordinates are [program x/y/z, subtile, contributor, lanes...].
@@ -284,10 +289,11 @@ public:
   }
 };
 
-static isl::map getWrites(isl::ctx ctx, tt::AtomicRMWOp op, BlockArgument base,
+template <typename Op>
+static isl::map getWrites(isl::ctx ctx, Op op, BlockArgument base,
                           ArrayRef<int64_t> grid,
                           const DenseMap<Value, int64_t> &constants) {
-  auto type = dyn_cast<RankedTensorType>(op.getVal().getType());
+  auto type = dyn_cast<RankedTensorType>(op.getPtr().getType());
   if (!type || !type.hasStaticShape() || type.getEncoding())
     return {};
   SmallVector<LoopAxis> loops;
@@ -364,6 +370,41 @@ bool mlir::enzyme::hasUniqueTritonWriters(ArrayRef<tt::AtomicRMWOp> updates,
   }
   return true;
 }
+
+std::optional<int64_t> mlir::enzyme::getTritonWrittenElements(
+    ArrayRef<tt::StoreOp> stores, BlockArgument base, ArrayRef<int64_t> grid,
+    ArrayRef<int64_t> gradientConstants) {
+  DenseMap<Value, int64_t> constants;
+  if (stores.empty() ||
+      !getLaunchConstants(base, grid, gradientConstants, constants))
+    return std::nullopt;
+  std::unique_ptr<isl_ctx, decltype(&isl_ctx_free)> ctx(isl_ctx_alloc(),
+                                                        isl_ctx_free);
+  if (!ctx)
+    return std::nullopt;
+  isl_options_set_on_error(ctx.get(), ISL_ON_ERROR_CONTINUE);
+  isl_ctx_set_max_operations(ctx.get(), 100000);
+  isl::set written;
+  for (auto store : stores) {
+    auto access = getWrites(ctx.get(), store, base, grid, constants);
+    if (access.is_null())
+      return std::nullopt;
+    auto range = access.range();
+    written = written.is_null() ? range : written.unite(range);
+    if (written.is_null())
+      return std::nullopt;
+  }
+  auto last = written.dim_max_val(0);
+  if (!last.is_int().is_true() || !last.is_nonneg().is_true())
+    return std::nullopt;
+  auto dense = isl::set::universe(written.get_space())
+                   .lower_bound_si(isl::dim::set, 0, 0)
+                   .upper_bound_val(isl::dim::set, 0, last);
+  if (!written.is_equal(dense).is_true())
+    return std::nullopt;
+  return last.get_num_si() + 1;
+}
+
 std::optional<mlir::enzyme::TritonReductionSchedule>
 mlir::enzyme::getTritonReductionSchedule(tt::AtomicRMWOp update,
                                          tt::AtomicRMWOp diagonal,
