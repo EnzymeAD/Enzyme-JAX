@@ -293,9 +293,16 @@ template <typename Op>
 static isl::map getWrites(isl::ctx ctx, Op op, BlockArgument base,
                           ArrayRef<int64_t> grid,
                           const DenseMap<Value, int64_t> &constants) {
-  auto type = dyn_cast<RankedTensorType>(op.getPtr().getType());
-  if (!type || !type.hasStaticShape() || type.getEncoding())
+  // A scalar row reduction has the same program and loop coordinates
+  // as a tile, but no lane dimensions.
+  ArrayRef<int64_t> shape;
+  if (auto type = dyn_cast<RankedTensorType>(op.getPtr().getType())) {
+    if (!type.hasStaticShape() || type.getEncoding())
+      return {};
+    shape = type.getShape();
+  } else if (!isa<tt::PointerType>(op.getPtr().getType())) {
     return {};
+  }
   SmallVector<LoopAxis> loops;
   for (Block *block = op->getBlock(); block != base.getOwner();) {
     auto loop = dyn_cast<scf::ForOp>(block->getParentOp());
@@ -316,8 +323,7 @@ static isl::map getWrites(isl::ctx ctx, Op op, BlockArgument base,
     loops.push_back({iv, *lb, *step, count});
     block = loop->getBlock();
   }
-  return TileAccess(ctx, grid, loops, type.getShape(), constants)
-      .writes(op, base);
+  return TileAccess(ctx, grid, loops, shape, constants).writes(op, base);
 }
 static bool getLaunchConstants(BlockArgument base, ArrayRef<int64_t> grid,
                                ArrayRef<int64_t> gradientConstants,
