@@ -90,7 +90,8 @@ struct ReduceLoopRows : OpRewritePattern<tt::ReduceOp> {
 
     // Each iteration now pays for a reduction. Bound that cost over the
     // whole chain, including loops whose result initializes another loop.
-    constexpr unsigned maxTiles = 4;
+    // Gated DeltaNet with 256-wide heads and 32-wide tiles uses 8 + 8.
+    constexpr unsigned maxTiles = 16;
     unsigned tiles = 0;
     SmallVector<std::pair<scf::ForOp, unsigned>, 2> chain;
     while (auto loop = value.getDefiningOp<scf::ForOp>()) {
