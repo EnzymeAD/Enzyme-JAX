@@ -52,10 +52,12 @@ def ApplyTritonRemoveAtomics : EnzymeTritonPatternOp<"remove_atomics"> {
     The launch respects the three positive gradient_grid bounds. As in
     enzyme-triton-opt, gradient_args are disjoint allocations, zeroed_args
     are initially positive zero and all accesses stay in their allocation.
+    gradient_constants lists pairs of argument indices and exact i32 values.
     cuda_atomic_add permits PTX for FP32 accumulation on NVIDIA targets.
   }];
   let arguments = (ins StrAttr:$function, DenseI64ArrayAttr:$gradient_args,
                        DenseI64ArrayAttr:$gradient_grid,
+                       OptionalAttr<DenseI64ArrayAttr>:$gradient_constants,
                        OptionalAttr<DenseI64ArrayAttr>:$zeroed_args,
                        OptionalAttr<BoolAttr>:$fp32_atomic_ftz,
                        OptionalAttr<BoolAttr>:$cuda_atomic_add,
