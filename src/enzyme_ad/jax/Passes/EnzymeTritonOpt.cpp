@@ -475,66 +475,6 @@ private:
   SmallVector<int64_t> readonlyArgs, noaliasArgs;
 };
 
-// Dot pullbacks can have one primal tile extended from f16 and an f32
-// cotangent. Rounding the cotangent to f16 can enable tensor cores, but
-// changes the derivative. Require both an explicit policy and an f16 result
-// consumer and leave the f32 accumulator untouched.
-struct NarrowDotInputs : OpRewritePattern<tt::DotOp> {
-  NarrowDotInputs(MLIRContext *ctx, StringRef function, PatternBenefit benefit)
-      : OpRewritePattern(ctx, benefit), function(function) {}
-
-  static Value halfInput(Value operand) {
-    if (auto ext = operand.getDefiningOp<arith::ExtFOp>())
-      if (cast<RankedTensorType>(ext.getIn().getType())
-              .getElementType()
-              .isF16())
-        return ext.getIn();
-    return {};
-  }
-
-  LogicalResult matchAndRewrite(tt::DotOp op,
-                                PatternRewriter &rewriter) const override {
-    auto fn = op->getParentOfType<tt::FuncOp>();
-    if (!fn || fn.getName() != function || !op->hasOneUse() ||
-        op.getInputPrecision() != tt::InputPrecision::IEEE ||
-        op.getMaxNumImpreciseAcc() != 0)
-      return failure();
-    auto trunc = dyn_cast<arith::TruncFOp>(*op->getUsers().begin());
-    if (!trunc ||
-        !cast<RankedTensorType>(trunc.getType()).getElementType().isF16())
-      return failure();
-    for (Value value : op->getOperands()) {
-      auto type = cast<RankedTensorType>(value.getType());
-      if (type.getRank() != 2 || !type.getElementType().isF32() ||
-          type.getEncoding() || !type.hasStaticShape() ||
-          type.getDimSize(0) < 16 || type.getDimSize(1) < 16)
-        return failure();
-    }
-    Value lhs = halfInput(op.getA());
-    Value rhs = halfInput(op.getB());
-    if (!lhs && !rhs)
-      return failure();
-    auto narrow = [&](TypedValue<RankedTensorType> x) {
-      return arith::TruncFOp::create(rewriter, op.getLoc(),
-                                     x.getType().clone(rewriter.getF16Type()),
-                                     x)
-          .getResult();
-    };
-    if (!lhs)
-      lhs = narrow(op.getA());
-    if (!rhs)
-      rhs = narrow(op.getB());
-    rewriter.modifyOpInPlace(op, [&] {
-      op.getAMutable().set(lhs);
-      op.getBMutable().set(rhs);
-    });
-    return success();
-  }
-
-private:
-  std::string function;
-};
-
 template <class Combiner> bool reducesRow(tt::ReduceOp reduce, Value input) {
   if (!reduce || reduce.getNumOperands() != 1 ||
       reduce.getOperand(0) != input || reduce.getAxis() != 0 ||
@@ -595,10 +535,6 @@ void addFoldExpandedSum(RewritePatternSet &patterns, PatternBenefit benefit) {
 void addDetachSoftmaxShift(RewritePatternSet &patterns,
                            PatternBenefit benefit) {
   patterns.add<DetachSoftmaxShift>(patterns.getContext(), benefit);
-}
-void addNarrowDotInputs(RewritePatternSet &patterns, StringRef function,
-                        PatternBenefit benefit) {
-  patterns.add<NarrowDotInputs>(patterns.getContext(), function, benefit);
 }
 void addStoreZeroedGradient(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> zeroedArgs,
@@ -698,8 +634,8 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                    options.columnTiles, options.fp32AtomicFtz);
   }
 
-  if (options.allowFp16Dot)
-    enzyme::addNarrowDotInputs(patterns, fn.getName());
+  if (options.tensorCoreReduce)
+    enzyme::addTensorCoreReduce(patterns, fn.getName());
 
   if (options.detachSoftmaxShift)
     enzyme::addDetachSoftmaxShift(patterns);
@@ -751,8 +687,8 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
   if (!options.noaliasArgs.empty())
     return module.emitError("noalias-args requires a function name");
 
-  if (options.allowFp16Dot)
-    return module.emitError("allow-fp16-dot requires a function name");
+  if (options.tensorCoreReduce)
+    return module.emitError("tensor-core-reduce requires a function name");
 
   WalkResult result = module.walk([&](tt::FuncOp fn) {
     if (!fn.isExternal() && failed(run(fn)))
@@ -785,7 +721,7 @@ struct EnzymeTritonOptPass final
     options.rowWidth = rowWidth;
     options.columnTiles = columnTiles;
     options.fp32AtomicFtz = fp32AtomicFtz;
-    options.allowFp16Dot = allowFp16Dot;
+    options.tensorCoreReduce = tensorCoreReduce;
     options.detachSoftmaxShift = detachSoftmaxShift;
 
     if (failed(optimize(getOperation(), options)))
