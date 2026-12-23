@@ -198,6 +198,60 @@ struct NarrowAtomicDot : OpRewritePattern<tt::AtomicRMWOp> {
   NarrowAtomicDot(MLIRContext *ctx, ArrayRef<int64_t> gradients)
       : OpRewritePattern(ctx), gradients(gradients) {}
 
+  static Value carriedInput(tt::DotOp dot) {
+    for (Value v : {dot.getA(), dot.getB()}) {
+      auto arg = dyn_cast<BlockArgument>(v);
+      if (arg && isa<scf::ForOp>(arg.getOwner()->getParentOp()))
+        return v;
+    }
+    return {};
+  }
+
+  // A scan can use the same FP32 state in two gradient products:
+  //   dK += state @ V.T
+  //   dV += scale * (K.T @ state)
+  // Match both before changing either. Other uses of the state stay FP32.
+  bool narrowScaledPartner(PatternRewriter &rewriter, tt::DotOp first,
+                           Value state, Type elem) const {
+    for (Operation *user : state.getUsers()) {
+      auto dot = dyn_cast<tt::DotOp>(user);
+      if (!dot || (dot.getA() == state) == (first.getA() == state) ||
+          !Reduction::matchDot(dot, first->getBlock(), elem, /*shared=*/false))
+        continue;
+      auto trunc = dyn_cast<arith::TruncFOp>(*dot->getUsers().begin());
+      if (!trunc || !trunc->hasOneUse() || trunc.getRoundingmode() ||
+          getElementTypeOrSelf(trunc.getType()) != elem)
+        continue;
+      auto ext = dyn_cast<arith::ExtFOp>(*trunc->getUsers().begin());
+      if (!ext || ext.getType() != dot.getType())
+        continue;
+
+      // The gate pullback can also use this product. Only bypass its
+      // intermediate rounding when all users are FP32 scales.
+      bool feedsUpdate = false;
+      for (Operation *use : ext->getUsers()) {
+        auto mul = dyn_cast<arith::MulFOp>(use);
+        if (!mul || mul.getRoundingmode())
+          return false;
+        if (!mul->hasOneUse())
+          continue;
+        auto low = dyn_cast<arith::TruncFOp>(*mul->getUsers().begin());
+        if (!low || !low->hasOneUse() || low.getRoundingmode() ||
+            low.getType() != trunc.getType())
+          continue;
+        auto atomic = dyn_cast<tt::AtomicRMWOp>(*low->getUsers().begin());
+        if (atomic && isGradientAdd(atomic, gradients))
+          feedsUpdate = true;
+      }
+      if (!feedsUpdate)
+        continue;
+      Reduction::narrowInputs(rewriter, dot, elem);
+      rewriter.replaceAllUsesWith(ext.getResult(), dot.getResult());
+      return true;
+    }
+    return false;
+  }
+
   LogicalResult matchAndRewrite(tt::AtomicRMWOp op,
                                 PatternRewriter &rewriter) const override {
     if (!isGradientAdd(op, gradients))
@@ -219,15 +273,7 @@ struct NarrowAtomicDot : OpRewritePattern<tt::AtomicRMWOp> {
       if (!trunc || !trunc->hasOneUse() || trunc.getRoundingmode())
         return false;
       dot = trunc.getIn().getDefiningOp<tt::DotOp>();
-      if (!Reduction::matchDot(dot, op->getBlock(), elem, /*shared=*/false))
-        return false;
-      // A recurrent FP32 state can feed several other updates. Narrowing
-      // just the dot on one of those paths regresses the state scan.
-      auto carried = [](Value v) {
-        auto arg = dyn_cast<BlockArgument>(v);
-        return arg && isa<scf::ForOp>(arg.getOwner()->getParentOp());
-      };
-      return !carried(dot.getA()) && !carried(dot.getB());
+      return Reduction::matchDot(dot, op->getBlock(), elem, /*shared=*/false);
     };
 
     tt::DotOp first, second;
@@ -239,6 +285,12 @@ struct NarrowAtomicDot : OpRewritePattern<tt::AtomicRMWOp> {
     } else if (!match(term, first)) {
       return failure();
     }
+
+    if (sum && carriedInput(second))
+      return failure();
+    if (Value state = carriedInput(first))
+      if (ext || !narrowScaledPartner(rewriter, first, state, elem))
+        return failure();
 
     Reduction::narrowInputs(rewriter, first, elem);
     // A half-precision destination still needs its final rounding.
