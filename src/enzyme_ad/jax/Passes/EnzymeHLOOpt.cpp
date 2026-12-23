@@ -24035,6 +24035,10 @@ static bool axesEqualOnDomain(const enzyme::ClampedAffineAxis &lhs,
   return false;
 }
 
+/// Caps the elements of constant gather start indices that are scanned, to
+/// bound canonicalization compile time.
+static constexpr int64_t kMaxScannedElements = 65536;
+
 /// Extracts component `comp` along `indexVectorDim` from a constant integer
 /// `attr` into `out`, returning failure if it is not a 1D clamped-affine ramp
 /// or exceeds the element scan cap.
@@ -24054,8 +24058,6 @@ static LogicalResult extractClampedGridExprFromAttr(DenseElementsAttr attr,
     return success();
   }
 
-  // Cap dense table scans to bound canonicalization compile time.
-  constexpr int64_t kMaxScannedElements = 65536;
   if (tensorTy.getNumElements() > kMaxScannedElements)
     return failure();
 
@@ -25354,37 +25356,6 @@ struct GatherOpCanon final
 /// more compactly than its runs do.
 static constexpr size_t kMaxGatherIndexRuns = 4;
 
-/// Bounds the elements of the start indices `GatherIndexRunsToSlices` reads,
-/// and of each value `evaluateIntegerConstant` computes for start indices
-/// that are not a literal constant. `extractClampedGridExprFromAttr`, which
-/// tells whether start indices are a box, scans no more elements either.
-static constexpr int64_t kMaxGatherIndexElements = 1 << 16;
-
-/// Bounds the operations `isComputedFromConstants` visits for gather start
-/// indices.
-static constexpr unsigned kMaxGatherIndexOps = 128;
-
-/// Returns true if `value` is computed from constants and iotas alone, by at
-/// most `maxOps` operations.
-static bool isComputedFromConstants(Value value, unsigned maxOps) {
-  SmallVector<Value> worklist = {value};
-  SmallPtrSet<Operation *, 16> visited;
-  while (!worklist.empty()) {
-    Operation *op = worklist.pop_back_val().getDefiningOp();
-    if (!op)
-      return false;
-    if (!visited.insert(op).second)
-      continue;
-    if (visited.size() > maxOps)
-      return false;
-    if (op->getNumOperands() == 0 && !op->hasTrait<OpTrait::ConstantLike>() &&
-        !isa<stablehlo::IotaOp>(op))
-      return false;
-    llvm::append_range(worklist, op->getOperands());
-  }
-  return true;
-}
-
 /// Returns the position of dimension `dim` once dimension `removed`, which
 /// may be -1 for none, is gone.
 static int64_t dimWithout(int64_t dim, int64_t removed) {
@@ -25566,7 +25537,7 @@ struct GatherIndexRunsToSlices final
     int64_t indexVectorDim = dnums.getIndexVectorDim();
     if (!dnums.getOperandBatchingDims().empty() ||
         resultTy.getNumElements() == 0 || indicesTy.getNumElements() == 0 ||
-        indicesTy.getNumElements() > kMaxGatherIndexElements)
+        indicesTy.getNumElements() > kMaxScannedElements)
       return failure();
 
     SmallVector<int64_t> indexedDimSizes;
@@ -25579,10 +25550,8 @@ struct GatherIndexRunsToSlices final
     DenseElementsAttr indexAttr;
     bool isLiteral = matchPattern(indices, m_Constant(&indexAttr));
     if (!isLiteral) {
-      if (!isComputedFromConstants(indices, kMaxGatherIndexOps))
-        return failure();
       std::optional<DenseElementsAttr> evaluated =
-          evaluateIntegerConstant(indices, kMaxGatherIndexElements);
+          evaluateIntegerConstant(indices, kMaxScannedElements);
       if (!evaluated)
         return failure();
       indexAttr = *evaluated;
