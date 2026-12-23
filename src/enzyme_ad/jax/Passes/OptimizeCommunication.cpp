@@ -6260,8 +6260,11 @@ struct DUSSinkSlicesComm
           res = ncc->getResult(idx);
         }
       } else if (auto pad = dyn_cast<stablehlo::PadOp>(op)) {
-        if (pad.getInteriorPadding()[dim] != 0 ||
-            (shifted && --shiftBudget < 0))
+        // A pad is not recomputed on a shifted window: the shifted copy would
+        // be a new anchor of this pattern, whose own operands are then shifted
+        // in turn, and so on up the levels of a stencil. `widenSlice` rotates
+        // the pad itself instead.
+        if (shifted || pad.getInteriorPadding()[dim] != 0)
           return nullptr;
         SmallVector<int64_t> low(pad.getEdgePaddingLow()),
             high(pad.getEdgePaddingHigh());
@@ -6406,8 +6409,9 @@ struct DUSSinkSlicesComm
         res = finish(res);
       } else if (auto dus = dyn_cast<stablehlo::DynamicUpdateSliceOp>(op)) {
         // The widened DUS writes the same update at a shifted window; it is
-        // then a candidate for this pattern itself.
-        if (shifted && --shiftBudget < 0)
+        // then a candidate for this pattern itself. As a pad, it is not
+        // recomputed on a shifted window.
+        if (shifted)
           return nullptr;
         int64_t off;
         if (!getConstantDUSIndex(dus.getStartIndices()[dim], off))
