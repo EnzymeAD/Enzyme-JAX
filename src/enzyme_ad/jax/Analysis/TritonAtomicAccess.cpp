@@ -36,6 +36,14 @@ class TileAccess {
   const DenseMap<Value, int64_t> &constants;
   // Do not recursively expand an unbounded DAG of shared expressions.
   unsigned budget = 128;
+  bool exactMask = true;
+  // For split reductions the two loop dimensions follow the three
+  // program dimensions. The remaining coordinates are tensor lanes.
+  static constexpr unsigned subtileDim = 3, producerDim = 4;
+  // Optional substitutions for the producer in a split reduction.
+  Value remappedIV;
+  isl::aff oldIV;
+  std::optional<unsigned> remappedAxis;
 
   isl::aff variable(unsigned axis) const {
     return isl::aff::var_on_domain(isl::local_space(space), isl::dim::set,
@@ -80,6 +88,8 @@ class TileAccess {
     unsigned bits = ty.isInteger(64) ? 64 : 32;
     if (auto it = constants.find(v); it != constants.end())
       return isl::aff::zero_on_domain(space).add_constant(it->second);
+    if (v == remappedIV)
+      return oldIV;
     for (auto [i, loop] : llvm::enumerate(loops))
       if (v == loop.iv)
         return variable(3 + i).scale(loop.step).add_constant(loop.lower);
@@ -89,8 +99,10 @@ class TileAccess {
         return {};
       return isl::aff::zero_on_domain(space).add_constant(c.getSExtValue());
     }
-    if (auto pid = v.getDefiningOp<tt::GetProgramIdOp>())
-      return variable(static_cast<unsigned>(pid.getAxis()));
+    if (auto pid = v.getDefiningOp<tt::GetProgramIdOp>()) {
+      unsigned axis = static_cast<unsigned>(pid.getAxis());
+      return variable(axis == remappedAxis ? producerDim : axis);
+    }
     if (auto range = v.getDefiningOp<tt::MakeRangeOp>()) {
       if (axes.size() != 1 || range.getEnd() <= range.getStart() ||
           range.getEnd() > INT32_MAX)
@@ -112,7 +124,9 @@ class TileAccess {
     }
     Operation *op = v.getDefiningOp();
     if (!isa_and_nonnull<arith::AddIOp, arith::SubIOp, arith::MulIOp,
-                         arith::DivSIOp, arith::RemSIOp>(op))
+                         arith::DivSIOp, arith::RemSIOp, arith::DivUIOp,
+                         arith::CeilDivUIOp, arith::MinSIOp, arith::MaxSIOp>(
+            op))
       return {};
     auto a = index(op->getOperand(0), axes);
     auto b = index(op->getOperand(1), axes);
@@ -126,12 +140,22 @@ class TileAccess {
     else if (isa<arith::MulIOp>(op)) {
       if (a.is_cst().is_true() || b.is_cst().is_true())
         expr = a.mul(b);
+    } else if (isa<arith::MinSIOp, arith::MaxSIOp>(op)) {
+      // A clipped tile bound is affine if clipping is provably inactive.
+      if (box.is_subset(a.le_set(b)).is_true())
+        expr = isa<arith::MinSIOp>(op) ? a : b;
+      else if (box.is_subset(b.le_set(a)).is_true())
+        expr = isa<arith::MinSIOp>(op) ? b : a;
     } else if (b.is_cst().is_true() && b.constant_val().is_pos().is_true() &&
                box.min_val(a).is_nonneg().is_true()) {
       // Triton's signed division rounds toward zero. On this domain it
       // agrees with floor division, as used when unflattening a program id.
-      expr = isa<arith::DivSIOp>(op) ? a.scale_down(b.constant_val()).floor()
-                                     : a.mod(b.constant_val());
+      if (isa<arith::RemSIOp>(op))
+        expr = a.mod(b.constant_val());
+      else if (isa<arith::CeilDivUIOp>(op))
+        expr = a.scale_down(b.constant_val()).ceil();
+      else
+        expr = a.scale_down(b.constant_val()).floor();
     }
     if (expr.is_null() || !fits(expr, bits))
       return {};
@@ -141,8 +165,14 @@ class TileAccess {
   // Ignoring an unknown predicate only enlarges the set of potential
   // writers. For example, a runtime tail bound need not be specialized.
   isl::set active(Value mask, SmallVector<unsigned> axes) {
-    if (!mask || !budget)
+    if (!mask)
       return box;
+    auto unknown = [&] {
+      exactMask = false;
+      return box;
+    };
+    if (!budget)
+      return unknown();
     --budget;
     if (peelShape(mask, axes))
       return active(mask, axes);
@@ -152,11 +182,11 @@ class TileAccess {
     }
     auto cmp = mask.getDefiningOp<arith::CmpIOp>();
     if (!cmp)
-      return box;
+      return unknown();
     auto a = index(cmp.getLhs(), axes);
     auto b = index(cmp.getRhs(), axes);
     if (a.is_null() || b.is_null())
-      return box;
+      return unknown();
     using Pred = arith::CmpIPredicate;
     switch (cmp.getPredicate()) {
     case Pred::slt:
@@ -170,7 +200,7 @@ class TileAccess {
     case Pred::eq:
       return box.intersect(a.eq_set(b));
     default:
-      return box;
+      return unknown();
     }
   }
 
@@ -212,6 +242,46 @@ public:
       return {};
     return offset.as_map().intersect_domain(active(op.getMask(), lanes));
   }
+
+  // Box coordinates are [program x/y/z, subtile, contributor, lanes...].
+  // Originally, contributor q visits [0, q * width) plus its diagonal,
+  // or [0, (q + 1) * width) in a single loop. Partition that interval
+  // into blocks of width and assign each block to program p. For a given
+  // p, all q >= p contribute, with q == p handled by the diagonal if any.
+  bool matches(tt::AtomicRMWOp update, tt::AtomicRMWOp diagonal,
+               BlockArgument base, enzyme::TritonReductionSchedule schedule) {
+    auto [axis, width, reverse] = schedule;
+    auto loop = cast<scf::ForOp>(update->getParentOp());
+    auto p = variable(axis), q = variable(producerDim);
+    auto end = index(loop.getUpperBound(), {});
+    auto bound = p.add_constant(diagonal ? 0 : 1).scale(width);
+    if (end.is_null() || !box.is_subset(end.eq_set(bound)).is_true())
+      return false;
+
+    // The original diagonal gives the address and mask of the final store.
+    // With no separate diagonal, specialize the original loop to q == p.
+    remappedIV = loop.getInductionVar();
+    oldIV = reverse ? isl::aff::zero_on_domain(space) : p.scale(width);
+    auto owner = writes(diagonal ? diagonal : update, base);
+    if (owner.is_null() || !exactMask ||
+        !owner.project_out(isl::dim::in, producerDim, 1)
+             .is_injective()
+             .is_true())
+      return false;
+
+    auto first = p.add_constant(diagonal ? 1 : 0);
+    box = box.intersect(first.le_set(q));
+    remappedAxis = axis;
+    oldIV = (reverse ? q.sub(first) : p)
+                .scale(width)
+                .add(variable(subtileDim).scale(loops.front().step));
+    budget = 128;
+    auto moved = writes(update, base);
+    // Both masks must be exact. An overapproximation here could lose
+    // contributions, or allow an out-of-bounds load of a partial sum.
+    return exactMask && !moved.is_null() &&
+           moved.is_equal(owner.intersect_domain(box)).is_true();
+  }
 };
 
 static isl::map getWrites(isl::ctx ctx, tt::AtomicRMWOp op, BlockArgument base,
@@ -243,16 +313,12 @@ static isl::map getWrites(isl::ctx ctx, tt::AtomicRMWOp op, BlockArgument base,
   return TileAccess(ctx, grid, loops, type.getShape(), constants)
       .writes(op, base);
 }
-} // namespace
-
-bool mlir::enzyme::hasUniqueTritonWriters(ArrayRef<tt::AtomicRMWOp> updates,
-                                          BlockArgument base,
-                                          ArrayRef<int64_t> grid,
-                                          ArrayRef<int64_t> gradientConstants) {
+static bool getLaunchConstants(BlockArgument base, ArrayRef<int64_t> grid,
+                               ArrayRef<int64_t> gradientConstants,
+                               DenseMap<Value, int64_t> &constants) {
   if (grid.size() != 3 || gradientConstants.size() % 2 != 0 ||
       llvm::any_of(grid, [](int64_t n) { return n <= 0 || n > INT32_MAX; }))
     return false;
-  DenseMap<Value, int64_t> constants;
   Block *entry = base.getOwner();
   for (size_t i = 0; i < gradientConstants.size(); i += 2) {
     int64_t pos = gradientConstants[i], value = gradientConstants[i + 1];
@@ -263,6 +329,17 @@ bool mlir::enzyme::hasUniqueTritonWriters(ArrayRef<tt::AtomicRMWOp> updates,
         !constants.try_emplace(arg, value).second)
       return false;
   }
+  return true;
+}
+} // namespace
+
+bool mlir::enzyme::hasUniqueTritonWriters(ArrayRef<tt::AtomicRMWOp> updates,
+                                          BlockArgument base,
+                                          ArrayRef<int64_t> grid,
+                                          ArrayRef<int64_t> gradientConstants) {
+  DenseMap<Value, int64_t> constants;
+  if (!getLaunchConstants(base, grid, gradientConstants, constants))
+    return false;
   std::unique_ptr<isl_ctx, decltype(&isl_ctx_free)> ctx(isl_ctx_alloc(),
                                                         isl_ctx_free);
   if (!ctx)
@@ -286,5 +363,63 @@ bool mlir::enzyme::hasUniqueTritonWriters(ArrayRef<tt::AtomicRMWOp> updates,
     previous.push_back(std::move(writes));
   }
   return true;
+}
+std::optional<mlir::enzyme::TritonReductionSchedule>
+mlir::enzyme::getTritonReductionSchedule(tt::AtomicRMWOp update,
+                                         tt::AtomicRMWOp diagonal,
+                                         BlockArgument base,
+                                         ArrayRef<int64_t> grid,
+                                         ArrayRef<int64_t> gradientConstants) {
+  DenseMap<Value, int64_t> constants;
+  auto type = dyn_cast<RankedTensorType>(update.getVal().getType());
+  if (!type || !type.hasStaticShape() || type.getEncoding() ||
+      !getLaunchConstants(base, grid, gradientConstants, constants))
+    return std::nullopt;
+  auto validLoop = [&](scf::ForOp loop) {
+    return loop && loop->getBlock() == base.getOwner() &&
+           !loop.getUnsignedCmp() &&
+           (loop.getInductionVar().getType().isInteger(32) ||
+            loop.getInductionVar().getType().isInteger(64)) &&
+           getConstantIntValue(loop.getLowerBound()) == 0;
+  };
+  auto loop = dyn_cast<scf::ForOp>(update->getParentOp());
+  if (!validLoop(loop))
+    return std::nullopt;
+  auto step = getConstantIntValue(loop.getStep());
+  if (!step || *step <= 0 || *step > INT32_MAX)
+    return std::nullopt;
+  int64_t width = *step;
+  Value subtile;
+  if (diagonal) {
+    auto diag = dyn_cast<scf::ForOp>(diagonal->getParentOp());
+    if (!validLoop(diag) || diag == loop || !diag->isBeforeInBlock(loop) ||
+        diagonal.getVal().getType() != type ||
+        getConstantIntValue(diag.getStep()) != step)
+      return std::nullopt;
+    width = getConstantIntValue(diag.getUpperBound()).value_or(0);
+    if (width <= 0 || width % *step)
+      return std::nullopt;
+    subtile = diag.getInductionVar();
+  }
+
+  std::unique_ptr<isl_ctx, decltype(&isl_ctx_free)> ctx(isl_ctx_alloc(),
+                                                        isl_ctx_free);
+  if (!ctx)
+    return std::nullopt;
+  isl_options_set_on_error(ctx.get(), ISL_ON_ERROR_CONTINUE);
+  isl_ctx_set_max_operations(ctx.get(), 300000);
+  for (unsigned axis = 0; axis < 3; ++axis) {
+    if (grid[axis] <= 1 || width > INT32_MAX / grid[axis])
+      continue;
+    LoopAxis axes[] = {{subtile, 0, *step, width / *step},
+                       {Value(), 0, 1, grid[axis]}};
+    for (bool reverse : {false, true}) {
+      TritonReductionSchedule schedule{axis, width, reverse};
+      TileAccess access(ctx.get(), grid, axes, type.getShape(), constants);
+      if (access.matches(update, diagonal, base, schedule))
+        return schedule;
+    }
+  }
+  return std::nullopt;
 }
 #endif
