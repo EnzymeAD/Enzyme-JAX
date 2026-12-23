@@ -361,36 +361,51 @@ static bool getLaunchConstants(BlockArgument base, ArrayRef<int64_t> grid,
 }
 } // namespace
 
-bool mlir::enzyme::hasUniqueTritonWriters(ArrayRef<tt::AtomicRMWOp> updates,
-                                          BlockArgument base,
-                                          ArrayRef<int64_t> grid,
-                                          ArrayRef<int64_t> gradientConstants) {
+std::optional<DenseSet<Operation *>> mlir::enzyme::getTritonRevisitedUpdates(
+    ArrayRef<tt::AtomicRMWOp> updates, BlockArgument base,
+    ArrayRef<int64_t> grid, ArrayRef<int64_t> gradientConstants) {
   DenseMap<Value, int64_t> constants;
   if (!getLaunchConstants(base, grid, gradientConstants, constants))
-    return false;
+    return std::nullopt;
   std::unique_ptr<isl_ctx, decltype(&isl_ctx_free)> ctx(isl_ctx_alloc(),
                                                         isl_ctx_free);
   if (!ctx)
-    return false;
+    return std::nullopt;
   isl_options_set_on_error(ctx.get(), ISL_ON_ERROR_CONTINUE);
-  // Share one budget across all sites. A failed proof keeps all atomics.
-  isl_ctx_set_max_operations(ctx.get(), 100000);
+  // Share one budget across all sites, including cross-loop conflicts.
+  // The four dK sites in Gated DeltaNet exceed 100k ISL operations.
+  isl_ctx_set_max_operations(ctx.get(), 200000);
   auto empty = [](const isl::map &conflicts) {
     return !conflicts.is_null() && conflicts.is_empty().is_true();
   };
+  DenseSet<Operation *> revisited;
   SmallVector<isl::map> previous;
   for (auto op : updates) {
     auto writes = getWrites(ctx.get(), op, base, grid, constants);
     if (writes.is_null() || !empty(getAtomicSelfConflicts(writes)))
-      return false;
-    // Different instructions are distinct writers even at identical
-    // program, iteration and lane coordinates.
-    for (const auto &other : previous)
-      if (!empty(getAtomicConflicts(writes, other)))
-        return false;
+      return std::nullopt;
+    for (auto [other, prior] : llvm::zip(updates, previous)) {
+      auto conflicts = getAtomicConflicts(writes, prior);
+      if (empty(conflicts))
+        continue;
+      // A barrier between sibling loops orders their lanes, but cannot
+      // order two programs or two updates in the same loop.
+      auto a = dyn_cast<scf::ForOp>(op->getParentOp());
+      auto b = dyn_cast<scf::ForOp>(other->getParentOp());
+      if (conflicts.is_null() || !a || !b || a == b ||
+          a->getBlock() != base.getOwner() || b->getBlock() != base.getOwner())
+        return std::nullopt;
+      auto local = conflicts;
+      for (unsigned d = 0; d < grid.size(); ++d)
+        local = local.equate(isl::dim::in, d, isl::dim::out, d);
+      if (local.is_null() || !conflicts.is_subset(local).is_true())
+        return std::nullopt;
+      // The use list need not be in execution order.
+      revisited.insert(a->isBeforeInBlock(b) ? other : op);
+    }
     previous.push_back(std::move(writes));
   }
-  return true;
+  return revisited;
 }
 
 std::optional<int64_t> mlir::enzyme::getTritonWrittenElements(

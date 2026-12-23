@@ -11,14 +11,18 @@
 #define ENZYME_JAX_ANALYSIS_TRITONATOMICACCESS_H
 
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/ADT/DenseSet.h"
 #include <optional>
 
 namespace mlir::enzyme {
 // The caller supplies every access to a disjoint gradient allocation.
-// Check for collisions within and between sites, including loop iterations.
-bool hasUniqueTritonWriters(ArrayRef<triton::AtomicRMWOp> updates,
-                            BlockArgument base, ArrayRef<int64_t> grid,
-                            ArrayRef<int64_t> gradientConstants);
+// Prove one writer per element within each loop. Return the sites that
+// can revisit an element written by the same program in an earlier loop.
+// Failure to prove exclusive ownership leaves all updates atomic.
+std::optional<DenseSet<Operation *>>
+getTritonRevisitedUpdates(ArrayRef<triton::AtomicRMWOp> updates,
+                          BlockArgument base, ArrayRef<int64_t> grid,
+                          ArrayRef<int64_t> gradientConstants);
 
 // For the exact grid, prove the stores cover [0, n) without any holes.
 // The caller must also check that the argument is write-only.

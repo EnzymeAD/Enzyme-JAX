@@ -1799,9 +1799,11 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     entries in zeroed-args are known to start at positive zero. Optional
     gradient-constants are pairs of ABI indices and exact i32 launch values.
     Prove exclusive access across programs, loop iterations, update sites
-    and active tile elements before using a masked store. On NVIDIA targets
-    cuda-atomic-add also permits a masked load, non-contracting add and
-    store for prefilled accumulators. BF16 requires SM80 or later.
+    and active tile elements before using a masked store. With cuda-atomic-add,
+    successive top-level loops may revisit a tile owned by the same program.
+    Synchronize before the later loop and use a masked load, non-contracting
+    add and store for revisited elements and prefilled gradients. BF16 requires
+    SM80 or later.
 
     For tiled FP32 gradients, combine relaxed GPU atomic additions along
     a broadcast pointer axis when the mask is uniform along that axis.
@@ -1854,7 +1856,7 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     This may change derivative rounding. Run remove-unnecessary-enzyme-ops
     after AD to clean up the marker.
   }];
-  let dependentDialects = ["mlir::enzyme::EnzymeDialect"];
+  let dependentDialects = ["mlir::enzyme::EnzymeDialect", "gpu::GPUDialect"];
   let options = [
     Option<"max_iterations", "max_iterations", "int64_t", "100",
            "Maximum number of greedy rewrite iterations (-1 for no limit)">,
