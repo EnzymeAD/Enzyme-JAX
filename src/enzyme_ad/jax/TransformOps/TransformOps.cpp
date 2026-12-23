@@ -59,6 +59,7 @@ void ApplyTritonStoreZeroedGradient::populatePatterns(
 void ApplyTritonRemoveAtomics::populatePatterns(RewritePatternSet &patterns) {
   addRemoveTritonAtomics(
       patterns, getFunction(), getGradientArgs(), getGradientGrid(),
+      getGradientConstants().value_or(ArrayRef<int64_t>()),
       getZeroedArgs().value_or(ArrayRef<int64_t>()),
       getFp32AtomicFtz().value_or(false), getCudaAtomicAdd().value_or(false),
       getBenefit().value_or(1));
