@@ -5893,6 +5893,12 @@ struct DUSSinkSlicesComm
           if (isa<stablehlo::PadOp>(anchor) &&
               anchor->getOperand(0) == op->getResult(0) && a == 0 && b == m)
             return nullptr;
+          // Refuse fallback padding along a sharded dimension: even a
+          // shard-local pad (e.g. symmetric 14 -> 16 across 2 shards) lets the
+          // sink widen downstream ops to a new extent and can incur rotations
+          // or collectives on other leaves.
+          if (nb - na != m && devices > 1)
+            return nullptr;
           preSlice();
           xw = x;
           if (nb - na == m) {
@@ -5924,11 +5930,6 @@ struct DUSSinkSlicesComm
             na = 0;
             nb = m;
           } else {
-            // Padding an unwidenable sharded tensor along a sharded dimension
-            // turns one anchor collective into per-input sharded pads and
-            // inflates downstream tensor shapes; only pad when unsharded.
-            if (devices > 1)
-              return nullptr;
             Value zero = finish(stablehlo::ConstantOp::create(
                 rewriter, op->getLoc(),
                 cast<ElementsAttr>(makeAttr(
