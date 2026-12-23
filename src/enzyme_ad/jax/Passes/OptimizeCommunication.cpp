@@ -5592,24 +5592,6 @@ parseMultiSliceConfigList(StringRef cfg, StringRef key) {
   return out;
 }
 
-// Does reading rows [a, a + s) of a tensor of extent `m`, split evenly over
-// `d` devices along that dimension, into a result of extent `s` split the
-// same way, move data between devices? It does not when every device's part
-// of the result lies within its own part of the source.
-static bool shiftedReadMovesData(int64_t m, int64_t a, int64_t s, int64_t d) {
-  if (d <= 1)
-    return false;
-  int64_t cm = (m + d - 1) / d, cs = (s + d - 1) / d;
-  for (int64_t k = 0; k < d; k++) {
-    int64_t r0 = k * cs, r1 = std::min(s, (k + 1) * cs);
-    if (r0 >= r1)
-      continue;
-    if (a + r0 < k * cm || a + r1 > std::min(m, (k + 1) * cm))
-      return true;
-  }
-  return false;
-}
-
 static bool getConstantDUSIndex(Value idx, int64_t &out) {
   DenseIntElementsAttr cst;
   if (auto sdyCst = idx.getDefiningOp<sdy::ConstantOp>()) {
@@ -5997,6 +5979,12 @@ struct DUSSinkSlicesComm
           // not fall back to padding `x` to that extent either.
           if (wideByExtent.contains(std::make_tuple(x, dim, nb - na)))
             return nullptr;
+          // Refuse fallback padding along a sharded dimension: even a
+          // shard-local pad (e.g. symmetric 14 -> 16 across 2 shards) lets the
+          // sink widen downstream ops to a new extent and can incur rotations
+          // or collectives on other leaves.
+          if (nb - na != m && devices > 1)
+            return nullptr;
           preSlice();
           xw = x;
           if (nb - na == m) {
@@ -6028,28 +6016,6 @@ struct DUSSinkSlicesComm
             na = 0;
             nb = m;
           } else {
-            // Otherwise pad: the padded entries are never read either. Again
-            // only if that does not move data where the original did not.
-            {
-              int64_t padLo = std::max<int64_t>(0, -na),
-                      padHi = std::max<int64_t>(0, nb - m);
-              int64_t padded = m + padLo + padHi;
-              // The padded tensor's own layout against the source's, then the
-              // window read out of it.
-              bool moves =
-                  shiftedReadMovesData(padded, na + padLo, nb - na, devices);
-              int64_t cp = (padded + devices - 1) / devices,
-                      cm = (m + devices - 1) / devices;
-              for (int64_t k = 0; k < devices && !moves; k++) {
-                int64_t r0 = std::max<int64_t>(0, k * cp - padLo);
-                int64_t r1 = std::min(m, (k + 1) * cp - padLo);
-                if (r0 < r1 && (r0 < k * cm || r1 > std::min(m, (k + 1) * cm)))
-                  moves = true;
-              }
-              if (moves && !originMoves) {
-                return nullptr;
-              }
-            }
             Value zero = finish(stablehlo::ConstantOp::create(
                 rewriter, op->getLoc(),
                 cast<ElementsAttr>(makeAttr(
