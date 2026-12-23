@@ -5767,6 +5767,16 @@ struct DUSSinkSlicesComm
     // may move data: it may when the original program had to move data to
     // bring the source's rows into the window's layout.
     int64_t winExtent = 0, winOff = 0, winSize = 0;
+    // The state to roll back to when a shifted recompute (`lo < 0 || hi < 0`)
+    // is given up. Every nested request is shifted itself, so nothing is
+    // recorded in `aliases` (shifted custom calls along another dimension are
+    // refused), and `failed` only stores keys from before the checkpoint whose
+    // failure does not depend on the speculative ops.
+    struct Checkpoint {
+      size_t createdSize = 0;
+      size_t cacheSize = 0;
+      size_t duplicatesSize = 0;
+    };
 
     // Does placing source rows shifted by `shift` (target row i reads source
     // row i + shift) into the window move data between the `d` devices?
@@ -5795,15 +5805,21 @@ struct DUSSinkSlicesComm
       return blockOrder->isBeforeInBlock(a, b);
     }
 
-    void rollback() {
-      for (Operation *op : llvm::reverse(created))
+    void rollbackTo(Checkpoint cp) {
+      while (created.size() > cp.createdSize) {
+        Operation *op = created.pop_back_val();
+        createdSet.erase(op);
         rewriter.eraseOp(op);
-      created.clear();
-      createdSet.clear();
-      cache.clear();
+      }
+      while (cache.size() > cp.cacheSize)
+        cache.pop_back();
+      duplicates.truncate(cp.duplicatesSize);
+    }
+
+    void rollback() {
+      rollbackTo({});
       aliases.clear();
       failed.clear();
-      duplicates.clear();
     }
 
     Value track(Value v) {
@@ -5902,6 +5918,7 @@ struct DUSSinkSlicesComm
                      ArrayRef<int64_t> strides, int64_t lo, int64_t hi) {
       if (strides[dim] != 1)
         return nullptr;
+      const bool shifted = lo < 0 || hi < 0;
       auto xTy = cast<RankedTensorType>(x.getType());
       int64_t a = starts[dim], b = limits[dim], m = xTy.getDimSize(dim);
       int64_t na = a - lo, nb = b + hi;
@@ -5944,11 +5961,24 @@ struct DUSSinkSlicesComm
       };
       Value xw = x;
       if (na < 0 || nb > m) {
-        xw = widen(x, dim, -na, nb - m);
+        int64_t reqLo = -na, reqHi = nb - m;
+        if (!shifted && (reqLo < 0 || reqHi < 0)) {
+          // The window leaves `x` on one side only: `x` is read shifted.
+          // Recompute it only without emitting a fallback; otherwise roll back
+          // and rotate or pad `x` itself.
+          Checkpoint cp{created.size(), cache.size(), duplicates.size()};
+          xw = widen(x, dim, reqLo, reqHi);
+          if (!xw)
+            rollbackTo(cp);
+        } else {
+          xw = widen(x, dim, reqLo, reqHi);
+        }
         if (xw) {
           nb -= na;
           na = 0;
         } else {
+          if (shifted)
+            return nullptr;
           // A pad of a slice that is whole along `dim` would only be rebuilt
           // as itself: nothing to sink. This is checked on the slice rather
           // than on its slab below, which is a new op when the slice is not
@@ -6232,6 +6262,8 @@ struct DUSSinkSlicesComm
           // Along another dimension: the same call on the widened operand.
           // Every result widens with it; a multislice's window grows along
           // the widened dimension by what was added.
+          if (shifted)
+            return nullptr;
           Value x = widen(cc.getOperand(0), dim, lo, hi);
           if (!x)
             return nullptr;
