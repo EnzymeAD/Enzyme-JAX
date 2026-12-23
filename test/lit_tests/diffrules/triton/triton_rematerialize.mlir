@@ -141,3 +141,44 @@ tt.func @keep_tapes(%p: !tt.ptr<f32>, %mask: i1, %init: f32) -> f32 {
 // TAPES-COUNT-3: memref.load
 // TAPES: tt.load
 // TAPES: tt.return
+
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=rounded noalias-args=0" | FileCheck %s --check-prefix=ROUND
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=rounded" | FileCheck %s --check-prefix=ALIAS
+
+// Simple GLA reads FP32 inputs and saves the BF16 values used by the dot.
+// Replay the same cast after loading from the reversed address.
+// ROUND-LABEL: tt.func @rounded(
+// ROUND-NOT: memref.alloc
+// ROUND: scf.for %[[J:.*]] = {{.*}} iter_args
+// ROUND: %[[REV:.*]] = arith.subi {{.*}}, %[[J]]
+// ROUND: %[[P:.*]] = tt.addptr %arg0, %[[REV]]
+// ROUND: %[[X:.*]] = tt.load %[[P]], %arg1,
+// ROUND: %[[Y:.*]] = arith.truncf %[[X]] : f32 to bf16
+// ROUND: arith.addf {{.*}}, %[[Y]]
+// ALIAS-LABEL: tt.func @rounded(
+// ALIAS: memref.alloc
+// ALIAS: arith.truncf
+// ALIAS: memref.store
+// ALIAS: memref.load
+tt.func @rounded(%p: !tt.ptr<f32>, %mask: i1, %init: bf16) -> bf16 {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c2 = arith.constant 2 : i32
+  %zero = arith.constant 0.0 : f32
+  %a = memref.alloc() : memref<2xbf16>
+  scf.for %i = %c0 to %c2 step %c1 : i32 {
+    %slot = arith.index_castui %i : i32 to index
+    %ptr = tt.addptr %p, %i : !tt.ptr<f32>, i32
+    %x = tt.load %ptr, %mask, %zero : !tt.ptr<f32>
+    %y = arith.truncf %x : f32 to bf16
+    memref.store %y, %a[%slot] : memref<2xbf16>
+  }
+  %r = scf.for %j = %c0 to %c2 step %c1 iter_args(%s = %init) -> (bf16) : i32 {
+    %rev = arith.subi %c1, %j : i32
+    %slot = arith.index_castui %rev : i32 to index
+    %x = memref.load %a[%slot] : memref<2xbf16>
+    %sum = arith.addf %s, %x : bf16
+    scf.yield %sum : bf16
+  }
+  tt.return %r : bf16
+}
