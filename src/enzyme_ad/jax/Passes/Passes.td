@@ -1800,6 +1800,11 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     cuda-atomic-add also permits a masked load, non-contracting add and
     store for prefilled accumulators. BF16 requires SM80 or later.
 
+    For a write-only zeroed gradient, enzyme.written_elements = N certifies
+    that the final stores cover exactly [0, N) when the launch grid equals
+    gradient-grid. The caller can skip initialization only if the actual
+    grid and the allocation size in elements both match this proof.
+
     With tensor-core-reduce and the tiled gradient contract, also split
     triangular FP16/BF16 atomic reductions. Assign each destination tile
     to one program, visit the contributing programs in ascending order,

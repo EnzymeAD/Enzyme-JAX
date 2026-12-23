@@ -7,6 +7,7 @@
 // q visits j <= q. Program j now accumulates both gradients over q >= j.
 // The two updates share a single seed load. Only dK needs an initial load.
 // CHECK-LABEL: tt.func @triangle(
+// CHECK-SAME: %arg0: !tt.ptr<f16>, %arg1: !tt.ptr<f16> {enzyme.written_elements = 32 : i64}
 // CHECK: %[[P:.*]] = tt.get_program_id x
 // CHECK: %[[N:.*]] = tt.get_num_programs x
 // CHECK: %[[OLD:.*]] = tt.load %[[K:.*]] :
@@ -23,6 +24,7 @@
 // CHECK: tt.store {{.*}}, %[[BOTH]]#1
 // CHECK: tt.return
 // RACE-LABEL: tt.func @triangle(
+// RACE-NOT: enzyme.written_elements
 // RACE-NOT: tt.get_num_programs
 // RACE-COUNT-2: tt.atomic_rmw
 // RACE: tt.return
@@ -84,6 +86,7 @@ tt.func @clear(%dk: !tt.ptr<f16>, %seed: !tt.ptr<f16>) {
 // loop traverses the preceding tiles in reverse. A shorter clipped prefix
 // invalidates this schedule even when the addresses themselves are affine.
 // PAIR-LABEL: tt.func @reverse(
+// PAIR-SAME: enzyme.written_elements = 31 : i64
 // PAIR: scf.for %[[R:.*]] =
 // PAIR-NOT: tt.atomic_rmw
 // PAIR: %[[P:.*]] = tt.get_program_id x
@@ -100,6 +103,7 @@ tt.func @clear(%dk: !tt.ptr<f16>, %seed: !tt.ptr<f16>) {
 // PAIR-NOT: tt.atomic_rmw
 // PAIR: tt.return
 // CLIP-LABEL: tt.func @reverse(
+// CLIP-NOT: enzyme.written_elements
 // CLIP-NOT: tt.get_num_programs
 // CLIP-COUNT-2: tt.atomic_rmw
 // CLIP: tt.return
