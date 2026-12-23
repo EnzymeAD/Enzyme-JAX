@@ -1469,7 +1469,7 @@ def IRFFTMaskedScaling : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
   int64_t n = fftOutShape[rank - 1];
   bool isOdd = to_i64(fftLength[fftLength.size() - 1]) % 2 == 1;
 
-  float scaling = 1;
+  double scaling = 1;
   for (auto l : fftLength)
     scaling *= to_i64(l);
   scaling = 1.0 / scaling;
