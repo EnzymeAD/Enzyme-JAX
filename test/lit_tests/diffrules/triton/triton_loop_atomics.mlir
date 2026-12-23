@@ -1,5 +1,6 @@
 // REQUIRES: triton
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=tiles gradient-args=0 gradient-grid=4,1,1 gradient-constants=1,2,2,14,3,4 zeroed-args=0" | FileCheck %s --check-prefix=STORE
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=tiles gradient-args=0 gradient-grid=4,1,1 gradient-constants=1,2,2,14,3,4 cuda-atomic-add=true" | FileCheck %s --check-prefix=ADD
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=tiles gradient-args=0 gradient-grid=4,1,1 gradient-constants=1,2,2,14,3,3 zeroed-args=0" | FileCheck %s --check-prefix=KEEP
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=tiles gradient-args=0 gradient-grid=4,1,1 gradient-constants=1,2,2,14 zeroed-args=0" | FileCheck %s --check-prefix=KEEP
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=tiles gradient-args=0 gradient-grid=4,2,1 gradient-constants=1,2,2,14,3,4 zeroed-args=0" | FileCheck %s --check-prefix=KEEP
@@ -20,6 +21,14 @@
 // STORE: tt.store {{.*}}, %{{.*}}, %{{.*}}
 // STORE-NOT: tt.atomic_rmw
 // STORE: tt.return
+// ADD-LABEL: tt.func @tiles(
+// ADD: %[[VAL:.*]] = tt.load %[[PTR:.*]], %[[MASK:.*]],
+// ADD: tt.elementwise_inline_asm
+// ADD-SAME: add.rn.f16
+// ADD: tt.store %[[PTR]], %{{.*}}, %[[MASK]]
+// ADD: tt.load
+// ADD: tt.store
+// ADD: tt.return
 // KEEP-LABEL: tt.func @tiles(
 // KEEP-COUNT-2: tt.atomic_rmw
 // KEEP-NOT: tt.store
