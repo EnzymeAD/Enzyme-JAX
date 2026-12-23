@@ -699,9 +699,6 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                    options.columnTiles, options.fp32AtomicFtz);
   }
 
-  if (options.tensorCoreReduce)
-    enzyme::addTensorCoreReduce(patterns, fn.getName());
-
   if (options.detachSoftmaxShift)
     enzyme::addDetachSoftmaxShift(patterns);
 
@@ -729,6 +726,24 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
       return failure();
     if (failed(applyPatternsGreedily(fn, std::move(patterns), config)))
       return fn.emitError("enzyme-triton-opt did not converge");
+    // Replay first. Cross-program reductions can reread immutable tiles,
+    // but cannot reuse the original program's tape. Widen the exposed
+    // loop carries only after ownership has been established.
+    if (!options.tensorCoreReduce)
+      return success();
+    if (!options.gradientGrid.empty() && fn.getBody().hasOneBlock() &&
+        hasOnlyKnownAccesses(fn, /*checkLoads=*/true)) {
+      SmallVector<int64_t> immutable(options.readonlyArgs);
+      llvm::append_range(immutable, options.noaliasArgs);
+      enzyme::splitTritonAtomicReductions(
+          fn, options.gradientArgs, options.gradientGrid,
+          options.gradientConstants, options.zeroedArgs, immutable,
+          options.cudaAtomicAdd);
+    }
+    RewritePatternSet reductions(module.getContext());
+    enzyme::addTensorCoreReduce(reductions, fn.getName());
+    if (failed(applyPatternsGreedily(fn, std::move(reductions), config)))
+      return fn.emitError("enzyme-triton-opt reductions did not converge");
     return success();
   };
 
