@@ -13,6 +13,7 @@
 #include "mlir/IR/TypeUtilities.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeTritonPatterns.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/ADT/SetVector.h"
 
 using namespace mlir;
 namespace {
@@ -177,6 +178,35 @@ struct Reduction {
   }
 };
 
+// Canonicalization can inline the diagonal tile before the reduction.
+// Only follow same-block producers of an additive loop initializer. A
+// standalone rounded dot in the entry block need not be a reduction.
+static bool feedsReduction(Operation *op) {
+  llvm::SmallSetVector<Operation *, 8> worklist;
+  worklist.insert(op);
+  for (unsigned i = 0; i < worklist.size(); ++i) {
+    for (auto &use : worklist[i]->getUses()) {
+      Operation *user = use.getOwner();
+      if (user->getBlock() != op->getBlock())
+        continue;
+      if (auto loop = dyn_cast<scf::ForOp>(user)) {
+        if (use.getOperandNumber() < loop.getNumControlOperands())
+          continue;
+        unsigned idx = use.getOperandNumber() - loop.getNumControlOperands();
+        Value acc = loop.getRegionIterArg(idx);
+        Value next = loop.getBody()->getTerminator()->getOperand(idx);
+        if (auto add = next.getDefiningOp<arith::AddFOp>();
+            add && (acc == add.getLhs() || acc == add.getRhs()))
+          return true;
+      } else if (isa_and_nonnull<arith::ArithDialect>(user->getDialect()) ||
+                 isa<tt::DotOp, tt::TransOp>(user)) {
+        worklist.insert(user);
+      }
+    }
+  }
+  return false;
+}
+
 // In the pullback of a low-precision dot, Enzyme also promotes operands
 // of intermediate products. For example dO @ V.T is rounded to V's type
 // and extended again for the FP32 addition of dZ. A split reduction has
@@ -191,7 +221,7 @@ struct NarrowIntermediateDot : OpRewritePattern<arith::ExtFOp> {
     auto fn = ext->getParentOfType<tt::FuncOp>();
     Type elem = getElementTypeOrSelf(ext.getIn().getType());
     if (!fn || fn.getName() != function || !ext->hasOneUse() ||
-        !isa<scf::ForOp>(ext->getParentOp()) ||
+        !isa<scf::ForOp, tt::FuncOp>(ext->getParentOp()) ||
         (!elem.isF16() && !elem.isBF16()))
       return failure();
 
@@ -211,7 +241,7 @@ struct NarrowIntermediateDot : OpRewritePattern<arith::ExtFOp> {
         term = add.getLhs();
       else
         return failure();
-    } else if (!isa<arith::AddFOp>(user)) {
+    } else if (!isa<arith::AddFOp, scf::ForOp>(user)) {
       return failure();
     }
     auto trunc = term.getDefiningOp<arith::TruncFOp>();
@@ -219,7 +249,9 @@ struct NarrowIntermediateDot : OpRewritePattern<arith::ExtFOp> {
         trunc.getIn().getType() != ext.getType())
       return failure();
     auto dot = trunc.getIn().getDefiningOp<tt::DotOp>();
-    if (!Reduction::matchDot(dot, ext->getBlock(), elem, /*shared=*/false))
+    if (!Reduction::matchDot(dot, ext->getBlock(), elem, /*shared=*/false) ||
+        ((isa<tt::FuncOp>(ext->getParentOp()) || isa<scf::ForOp>(user)) &&
+         !feedsReduction(ext)))
       return failure();
 
     Reduction::narrowInputs(rewriter, dot, elem);
