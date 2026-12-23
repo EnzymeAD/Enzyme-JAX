@@ -5645,6 +5645,50 @@ static bool isSliceAtDUSWindow(stablehlo::DynamicUpdateSliceOp dus,
   return true;
 }
 
+// The value of `v` if it is a splat constant (stablehlo or sdy), null
+// otherwise.
+static SplatElementsAttr getSplatConstant(Value v) {
+  if (auto sdyCst = v.getDefiningOp<sdy::ConstantOp>())
+    return dyn_cast<SplatElementsAttr>(sdyCst.getValue());
+  SplatElementsAttr splat;
+  matchPattern(v, m_Constant(&splat));
+  return splat;
+}
+
+// Matches `v` as an integer iota along `dim` that splat constants are added
+// to or subtracted from, `v[i] = i - offset`, and sets `offset` to that offset
+// plus `lo`. Both wrap around at the bit width of the element type.
+static bool matchShiftedIota(Value v, int64_t dim, int64_t lo, APInt &offset) {
+  auto intType = dyn_cast<IntegerType>(getElementTypeOrSelf(v.getType()));
+  if (!intType)
+    return false;
+  offset = APInt(intType.getWidth(), lo, /*isSigned=*/true,
+                 /*implicitTrunc=*/true);
+  while (true) {
+    if (auto iota = v.getDefiningOp<stablehlo::IotaOp>())
+      return (int64_t)iota.getIotaDimension() == dim;
+    if (auto sub = v.getDefiningOp<stablehlo::SubtractOp>()) {
+      SplatElementsAttr splat = getSplatConstant(sub.getRhs());
+      if (!splat)
+        return false;
+      offset += splat.getSplatValue<APInt>();
+      v = sub.getLhs();
+    } else if (auto add = v.getDefiningOp<stablehlo::AddOp>()) {
+      if (SplatElementsAttr splat = getSplatConstant(add.getRhs())) {
+        offset -= splat.getSplatValue<APInt>();
+        v = add.getLhs();
+      } else if (SplatElementsAttr splat = getSplatConstant(add.getLhs())) {
+        offset -= splat.getSplatValue<APInt>();
+        v = add.getRhs();
+      } else {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+}
+
 // Moves the slices feeding the update of a DUS down to the DUS itself.
 //
 // After `select_comp_iota_to_dus` and friends, an update written into the
@@ -5699,12 +5743,28 @@ struct DUSSinkSlicesComm
     // Memoized failed widen attempts within this Widener to avoid exponential
     // re-traversal of failing DAG subgraphs.
     DenseSet<std::tuple<Value, int64_t, int64_t, int64_t>> failed;
+    // The first widening of a value that is not cheap to recompute, by the
+    // extent it is widened to: `(v, dim, extent) -> (lo, wide)`. Another
+    // window of that extent on the value is a rotation of it.
+    DenseMap<std::tuple<Value, int64_t, int64_t>, std::pair<int64_t, Value>>
+        wideByExtent;
     // The DUS window along the dimension being widened: the target's extent,
     // the window's start and size. Rows of the widened values outside the
     // window are never read, so only the window decides whether a fallback
     // may move data: it may when the original program had to move data to
     // bring the source's rows into the window's layout.
     int64_t winExtent = 0, winOff = 0, winSize = 0;
+    // The state to roll back to when a shifted recompute (`lo < 0 || hi < 0`)
+    // is given up. Every nested request is shifted itself, so nothing is
+    // recorded in `aliases` (shifted custom calls along another dimension are
+    // refused) or `wideByExtent` (only non-shifted widenings are recorded), and
+    // `failed` only stores keys from before the checkpoint whose failure does
+    // not depend on the speculative ops.
+    struct Checkpoint {
+      size_t createdSize = 0;
+      size_t cacheSize = 0;
+      size_t duplicatesSize = 0;
+    };
 
     // Does placing source rows shifted by `shift` (target row i reads source
     // row i + shift) into the window move data between the `d` devices?
@@ -5733,15 +5793,22 @@ struct DUSSinkSlicesComm
       return blockOrder->isBeforeInBlock(a, b);
     }
 
-    void rollback() {
-      for (Operation *op : llvm::reverse(created))
+    void rollbackTo(Checkpoint cp) {
+      while (created.size() > cp.createdSize) {
+        Operation *op = created.pop_back_val();
+        createdSet.erase(op);
         rewriter.eraseOp(op);
-      created.clear();
-      createdSet.clear();
-      cache.clear();
+      }
+      while (cache.size() > cp.cacheSize)
+        cache.pop_back();
+      duplicates.truncate(cp.duplicatesSize);
+    }
+
+    void rollback() {
+      rollbackTo({});
       aliases.clear();
+      wideByExtent.clear();
       failed.clear();
-      duplicates.clear();
     }
 
     Value track(Value v) {
@@ -5825,7 +5892,8 @@ struct DUSSinkSlicesComm
         sdy::setSharding(to, sharding);
     }
 
-    Value splat(Location loc, RankedTensorType ty, int64_t val, Value like) {
+    template <typename T>
+    Value splat(Location loc, RankedTensorType ty, const T &val, Value like) {
       Value res = stablehlo::ConstantOp::create(
           rewriter, loc, cast<ElementsAttr>(makeAttr(ty, val)));
       copySharding(like, res);
@@ -5839,6 +5907,7 @@ struct DUSSinkSlicesComm
                      ArrayRef<int64_t> strides, int64_t lo, int64_t hi) {
       if (strides[dim] != 1)
         return nullptr;
+      const bool shifted = lo < 0 || hi < 0;
       auto xTy = cast<RankedTensorType>(x.getType());
       int64_t a = starts[dim], b = limits[dim], m = xTy.getDimSize(dim);
       int64_t na = a - lo, nb = b + hi;
@@ -5881,17 +5950,34 @@ struct DUSSinkSlicesComm
       };
       Value xw = x;
       if (na < 0 || nb > m) {
-        xw = widen(x, dim, -na, nb - m);
+        int64_t reqLo = -na, reqHi = nb - m;
+        if (!shifted && (reqLo < 0 || reqHi < 0)) {
+          // The window leaves `x` on one side only: `x` is read shifted.
+          // Recompute it only without emitting a fallback; otherwise roll back
+          // and rotate or pad `x` itself.
+          Checkpoint cp{created.size(), cache.size(), duplicates.size()};
+          xw = widen(x, dim, reqLo, reqHi);
+          if (!xw)
+            rollbackTo(cp);
+        } else {
+          xw = widen(x, dim, reqLo, reqHi);
+        }
         if (xw) {
           nb -= na;
           na = 0;
         } else {
+          if (shifted)
+            return nullptr;
           // A pad of a slice that is whole along `dim` would only be rebuilt
           // as itself: nothing to sink. This is checked on the slice rather
           // than on its slab below, which is a new op when the slice is not
           // found among the first users of `x` that `findExisting` scans.
           if (isa<stablehlo::PadOp>(anchor) &&
               anchor->getOperand(0) == op->getResult(0) && a == 0 && b == m)
+            return nullptr;
+          // If `widen` already refused another window of this exact extent, do
+          // not fall back to padding `x` to that extent either.
+          if (wideByExtent.contains(std::make_tuple(x, dim, nb - na)))
             return nullptr;
           // Refuse fallback padding along a sharded dimension: even a
           // shard-local pad (e.g. symmetric 14 -> 16 across 2 shards) lets the
@@ -5982,6 +6068,21 @@ struct DUSSinkSlicesComm
       return res;
     }
 
+    // An iota along `iotaDim`, minus the splat of `offset` unless that is zero.
+    template <typename T>
+    Value shiftedIota(Location loc, RankedTensorType ty, int64_t iotaDim,
+                      const T &offset, Value like) {
+      Value res = stablehlo::IotaOp::create(rewriter, loc, ty, iotaDim);
+      copySharding(like, res);
+      res = finish(res);
+      if (offset == 0)
+        return res;
+      res = stablehlo::SubtractOp::create(rewriter, loc, res,
+                                          splat(loc, ty, offset, like));
+      copySharding(like, res);
+      return finish(res);
+    }
+
     Value widenImpl(Value v, int64_t dim, int64_t lo, int64_t hi) {
       auto ty = dyn_cast<RankedTensorType>(v.getType());
       if (!ty || !ty.hasStaticShape())
@@ -5993,11 +6094,40 @@ struct DUSSinkSlicesComm
         return nullptr;
       auto loc = op->getLoc();
       auto newTy = widenedType(ty, dim, lo, hi);
+      // A non-view, non-constant value is widened once per extent: another
+      // window of that extent is a rotation of the first one, the entries that
+      // the rotation wraps around being outside the window. As for the other
+      // fallbacks, never trade a read that moved no data for one that does:
+      // the widening fails then, since computing the value on the other window
+      // as well would clone it, and what it is computed from, once per offset.
+      int64_t extent = newTy.getDimSize(dim);
+      auto extentKey = std::make_tuple(v, dim, extent);
+      if (auto it = wideByExtent.find(extentKey); it != wideByExtent.end()) {
+        auto [baseLo, baseWide] = it->second;
+        int64_t devices = 1;
+        if (auto vs = getEffectiveSharding(v))
+          devices = getNumDevicesAlongDimension(vs, dim, anchor);
+        if (devices > 1 &&
+            !windowReadMovesData(ty.getDimSize(dim), -lo, devices))
+          return nullptr;
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPointAfterValue(baseWide);
+        Value res = enzymexla::RotateOp::create(
+            rewriter, loc, baseWide,
+            static_cast<int32_t>(((baseLo - lo) % extent + extent) % extent),
+            static_cast<int32_t>(dim));
+        copySharding(baseWide, res);
+        return finish(res);
+      }
       // The wide value goes right after the narrow one, so that it is
       // available wherever the narrow one was.
       OpBuilder::InsertionGuard guard(rewriter);
       rewriter.setInsertionPointAfter(op);
 
+      // A slice whose window leaves its operand on one side only asks for the
+      // operand on a shifted window rather than on a wider one.
+      const bool shifted = lo < 0 || hi < 0;
+      bool cacheByExtent = false;
       Value res;
       if (isa<stablehlo::ConstantOp, sdy::ConstantOp>(op)) {
         auto attr = cast<ElementsAttr>(op->getAttr("value"));
@@ -6135,6 +6265,8 @@ struct DUSSinkSlicesComm
           // Along another dimension: the same call on the widened operand.
           // Every result widens with it; a multislice's window grows along
           // the widened dimension by what was added.
+          if (shifted)
+            return nullptr;
           Value x = widen(cc.getOperand(0), dim, lo, hi);
           if (!x)
             return nullptr;
@@ -6180,9 +6312,14 @@ struct DUSSinkSlicesComm
             if ((int64_t)j != idx)
               aliases[std::make_tuple(r, dim, lo, hi)] = ncc->getResult(j);
           res = ncc->getResult(idx);
+          cacheByExtent = true;
         }
       } else if (auto pad = dyn_cast<stablehlo::PadOp>(op)) {
-        if (pad.getInteriorPadding()[dim] != 0)
+        // A pad is not recomputed on a shifted window: the shifted copy would
+        // be a new anchor of this pattern, whose own operands are then shifted
+        // in turn, and so on up the levels of a stencil. `widenSlice` rotates
+        // the pad itself instead.
+        if (shifted || pad.getInteriorPadding()[dim] != 0)
           return nullptr;
         SmallVector<int64_t> low(pad.getEdgePaddingLow()),
             high(pad.getEdgePaddingHigh());
@@ -6193,6 +6330,7 @@ struct DUSSinkSlicesComm
                                        pad.getInteriorPadding());
         copySharding(v, res);
         res = finish(res);
+        cacheByExtent = true;
       } else if (auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(op)) {
         Value x = bcast.getOperand();
         auto xTy = cast<RankedTensorType>(x.getType());
@@ -6210,16 +6348,8 @@ struct DUSSinkSlicesComm
         copySharding(v, res);
         res = finish(res);
       } else if (auto iota = dyn_cast<stablehlo::IotaOp>(op)) {
-        res = stablehlo::IotaOp::create(rewriter, loc, newTy,
-                                        iota.getIotaDimension());
-        copySharding(v, res);
-        res = finish(res);
-        if ((int64_t)iota.getIotaDimension() == dim && lo != 0) {
-          res = stablehlo::SubtractOp::create(rewriter, loc, res,
-                                              splat(loc, newTy, lo, v));
-          copySharding(v, res);
-          res = finish(res);
-        }
+        int64_t iotaDim = iota.getIotaDimension();
+        res = shiftedIota(loc, newTy, iotaDim, iotaDim == dim ? lo : 0, v);
       } else if (auto reshape = dyn_cast<stablehlo::ReshapeOp>(op)) {
         // A reshape that only inserts or removes unit dimensions: the
         // widened dimension maps to the operand's dimension of the same
@@ -6321,9 +6451,13 @@ struct DUSSinkSlicesComm
                                                concat.getDimension());
         copySharding(v, res);
         res = finish(res);
+        cacheByExtent = true;
       } else if (auto dus = dyn_cast<stablehlo::DynamicUpdateSliceOp>(op)) {
         // The widened DUS writes the same update at a shifted window; it is
-        // then a candidate for this pattern itself.
+        // then a candidate for this pattern itself. As a pad, it is not
+        // recomputed on a shifted window.
+        if (shifted)
+          return nullptr;
         int64_t off;
         if (!getConstantDUSIndex(dus.getStartIndices()[dim], off))
           return nullptr;
@@ -6345,6 +6479,11 @@ struct DUSSinkSlicesComm
                                                       dus.getUpdate(), starts);
         copySharding(v, res);
         res = finish(res);
+        cacheByExtent = true;
+      } else if (APInt offset; matchShiftedIota(v, dim, lo, offset)) {
+        // A constant-shifted iota widens to an iota with a single constant
+        // shift, instead of gaining one more shift each time it is widened.
+        res = shiftedIota(loc, newTy, dim, offset, v);
       } else if (op->getNumResults() == 1 && op->getNumRegions() == 0 &&
                  (op->hasTrait<OpTrait::Elementwise>() ||
                   isa<stablehlo::SelectOp, stablehlo::ClampOp>(op))) {
@@ -6369,9 +6508,12 @@ struct DUSSinkSlicesComm
         state.addTypes(newTy);
         state.addAttributes(op->getAttrs());
         res = finish(rewriter.create(state)->getResult(0));
+        cacheByExtent = true;
       } else {
         return nullptr;
       }
+      if (res && cacheByExtent && !shifted && !isConstantExpression(v))
+        wideByExtent.try_emplace(extentKey, lo, res);
       return res;
     }
 
@@ -6568,11 +6710,7 @@ struct PadSinkSlicesComm : public OpRewritePattern<stablehlo::PadOp> {
                      [](int64_t p) { return p < 0; }) ||
         llvm::any_of(pad.getEdgePaddingHigh(), [](int64_t p) { return p < 0; }))
       return failure();
-    SplatElementsAttr splat;
-    if (auto sdyCst = pad.getPaddingValue().getDefiningOp<sdy::ConstantOp>())
-      splat = dyn_cast<SplatElementsAttr>(sdyCst.getValue());
-    else
-      matchPattern(pad.getPaddingValue(), m_Constant(&splat));
+    SplatElementsAttr splat = getSplatConstant(pad.getPaddingValue());
     if (!splat)
       return failure();
     auto ty = pad.getType();

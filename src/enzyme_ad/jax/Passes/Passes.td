@@ -959,6 +959,16 @@ def RaiseTritonCustomCallPass : Pass<"raise-triton-custom-call"> {
   ];
 }
 
+def MarkJITCallCommandBufferCompatible
+    : Pass<"mark-jit-call-command-buffer-compatible", "mlir::ModuleOp"> {
+  let summary = "Mark jit_calls that can be recorded into a CUDA graph";
+  let description = [{
+    Attaches `enzymexla.command_buffer_compatible` to each jit_call whose
+    kernel launches can be captured once into a command buffer and
+    replayed for the same arguments.
+  }];
+}
+
 def LowerJITPass : Pass<"lower-jit"> {
   let summary = "Lower jit call to custom call";
   let dependentDialects = [
