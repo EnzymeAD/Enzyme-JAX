@@ -1800,6 +1800,13 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     cuda-atomic-add also permits a masked load, non-contracting add and
     store for prefilled accumulators. BF16 requires SM80 or later.
 
+    With tensor-core-reduce and the tiled gradient contract, also split
+    triangular FP16/BF16 atomic reductions. Assign each destination tile
+    to one program, visit the contributing programs in ascending order,
+    and store once. The contribution can reread immutable inputs, including
+    disjoint read-only seeds. A seed cleared by the kernel prevents replay.
+    This changes the order of an otherwise unordered reduction.
+
     For a dense row launch, zeroed-args names private input adjoints
     initially filled with positive zero and disjoint from all other
     accesses. The caller guarantees a grid of (rows, column-tiles, 1),
