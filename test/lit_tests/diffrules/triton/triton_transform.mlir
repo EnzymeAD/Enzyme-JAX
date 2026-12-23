@@ -8,7 +8,7 @@ module attributes {transform.with_named_sequence} {
       transform.apply_patterns.enzyme_triton.fold_expanded_sum <benefit = 2>
       transform.apply_patterns.enzyme_triton.detach_softmax_shift
       transform.apply_patterns.enzyme_triton.replay_immutable_load <function = "rev", noalias_args = [0]>
-      transform.apply_patterns.enzyme_triton.narrow_dot_inputs <function = "promoted">
+      transform.apply_patterns.enzyme_triton.tensor_core_reduce <function = "promoted">
     } : !transform.any_op
     transform.yield
   }
@@ -56,12 +56,22 @@ module attributes {transform.with_named_sequence} {
   }
 
   // CHECK-LABEL: tt.func @promoted(
+  // CHECK: scf.for {{.*}} -> (tensor<16x64xf32>)
   // CHECK: tt.dot {{.*}} : tensor<16x32xf16> * tensor<32x64xf16>
-  tt.func @promoted(%a: tensor<16x32xf16>, %b: tensor<32x64xf32>, %acc: tensor<16x64xf32>) -> tensor<16x64xf16> {
-    %x = arith.extf %a : tensor<16x32xf16> to tensor<16x32xf32>
-    %y = tt.dot %x, %b, %acc : tensor<16x32xf32> * tensor<32x64xf32> -> tensor<16x64xf32>
-    %z = arith.truncf %y : tensor<16x64xf32> to tensor<16x64xf16>
-    tt.return %z : tensor<16x64xf16>
+  // CHECK: scf.yield {{.*}} : tensor<16x64xf32>
+  // CHECK: arith.truncf {{.*}} : tensor<16x64xf32> to tensor<16x64xf16>
+  tt.func @promoted(%a: tensor<16x32xf16>, %b: tensor<32x64xf32>, %acc: tensor<16x64xf16>, %n: index) -> tensor<16x64xf16> {
+    %lo = arith.constant 0 : index
+    %step = arith.constant 1 : index
+    %zero = arith.constant dense<0.0> : tensor<16x64xf32>
+    %r = scf.for %i = %lo to %n step %step iter_args(%s = %acc) -> (tensor<16x64xf16>) {
+      %x = arith.extf %a : tensor<16x32xf16> to tensor<16x32xf32>
+      %y = tt.dot %x, %b, %zero : tensor<16x32xf32> * tensor<32x64xf32> -> tensor<16x64xf32>
+      %z = arith.truncf %y : tensor<16x64xf32> to tensor<16x64xf16>
+      %next = arith.addf %s, %z : tensor<16x64xf16>
+      scf.yield %next : tensor<16x64xf16>
+    }
+    tt.return %r : tensor<16x64xf16>
   }
 
   // CHECK-LABEL: tt.func @softmax(
