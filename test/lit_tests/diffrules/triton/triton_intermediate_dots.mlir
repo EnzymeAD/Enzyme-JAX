@@ -12,9 +12,9 @@
 // SCORE-LABEL: tt.func @score(
 // SCORE: %[[DO:.*]] = arith.truncf %arg0 : tensor<16x16xf32> to tensor<16x16xf16>
 // SCORE: %[[D:.*]] = tt.dot %[[DO]], %arg1, {{.*}} : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
-// SCORE: arith.truncf %[[D]]
-// SCORE: arith.extf
-// SCORE: arith.addf
+// SCORE-NOT: arith.truncf
+// SCORE-NOT: arith.extf
+// SCORE: arith.addf %[[D]], %arg2 : tensor<16x16xf32>
 tt.func @score(%do: tensor<16x16xf32>, %vt: tensor<16x16xf16>, %dz: tensor<16x16xf32>, %n: i32) -> tensor<16x16xf32> {
   %c0 = arith.constant 0 : i32
   %c1 = arith.constant 1 : i32
@@ -35,10 +35,9 @@ tt.func @score(%do: tensor<16x16xf32>, %vt: tensor<16x16xf16>, %dz: tensor<16x16
 // DIAG-LABEL: tt.func @diagonal(
 // DIAG: %[[X:.*]] = arith.truncf %arg1 : tensor<16x16xf32> to tensor<16x16xbf16>
 // DIAG: %[[D:.*]] = tt.dot %arg0, %[[X]], {{.*}} : tensor<16x16xbf16> * tensor<16x16xbf16> -> tensor<16x16xf32>
-// DIAG: arith.truncf %[[D]]
-// DIAG: arith.addf
-// DIAG: arith.extf
-// DIAG: scf.for
+// DIAG-NOT: arith.truncf
+// DIAG: %[[START:.*]] = arith.addf {{.*}}%[[D]]{{.*}} : tensor<16x16xf32>
+// DIAG: scf.for {{.*}} iter_args({{.*}} = %[[START]])
 tt.func @diagonal(%a: tensor<16x16xbf16>, %b: tensor<16x16xf32>, %n: i32) -> tensor<16x16xf32> {
   %c0 = arith.constant 0 : i32
   %c1 = arith.constant 1 : i32
