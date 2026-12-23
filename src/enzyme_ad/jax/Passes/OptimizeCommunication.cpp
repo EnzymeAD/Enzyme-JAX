@@ -5761,6 +5761,11 @@ struct DUSSinkSlicesComm
     // Memoized failed widen attempts within this Widener to avoid exponential
     // re-traversal of failing DAG subgraphs.
     DenseSet<std::tuple<Value, int64_t, int64_t, int64_t>> failed;
+    // The first widening of a value that is not cheap to recompute, by the
+    // extent it is widened to: `(v, dim, extent) -> (lo, wide)`. Another
+    // window of that extent on the value is a rotation of it.
+    DenseMap<std::tuple<Value, int64_t, int64_t>, std::pair<int64_t, Value>>
+        wideByExtent;
     // The DUS window along the dimension being widened: the target's extent,
     // the window's start and size. Rows of the widened values outside the
     // window are never read, so only the window decides whether a fallback
@@ -5770,8 +5775,9 @@ struct DUSSinkSlicesComm
     // The state to roll back to when a shifted recompute (`lo < 0 || hi < 0`)
     // is given up. Every nested request is shifted itself, so nothing is
     // recorded in `aliases` (shifted custom calls along another dimension are
-    // refused), and `failed` only stores keys from before the checkpoint whose
-    // failure does not depend on the speculative ops.
+    // refused) or `wideByExtent` (only non-shifted widenings are recorded), and
+    // `failed` only stores keys from before the checkpoint whose failure does
+    // not depend on the speculative ops.
     struct Checkpoint {
       size_t createdSize = 0;
       size_t cacheSize = 0;
@@ -5819,6 +5825,7 @@ struct DUSSinkSlicesComm
     void rollback() {
       rollbackTo({});
       aliases.clear();
+      wideByExtent.clear();
       failed.clear();
     }
 
@@ -5986,6 +5993,10 @@ struct DUSSinkSlicesComm
           if (isa<stablehlo::PadOp>(anchor) &&
               anchor->getOperand(0) == op->getResult(0) && a == 0 && b == m)
             return nullptr;
+          // If `widen` already refused another window of this exact extent, do
+          // not fall back to padding `x` to that extent either.
+          if (wideByExtent.contains(std::make_tuple(x, dim, nb - na)))
+            return nullptr;
           preSlice();
           xw = x;
           if (nb - na == m) {
@@ -6117,6 +6128,31 @@ struct DUSSinkSlicesComm
         return nullptr;
       auto loc = op->getLoc();
       auto newTy = widenedType(ty, dim, lo, hi);
+      // A non-view, non-constant value is widened once per extent: another
+      // window of that extent is a rotation of the first one, the entries that
+      // the rotation wraps around being outside the window. As for the other
+      // fallbacks, never trade a read that moved no data for one that does:
+      // the widening fails then, since computing the value on the other window
+      // as well would clone it, and what it is computed from, once per offset.
+      int64_t extent = newTy.getDimSize(dim);
+      auto extentKey = std::make_tuple(v, dim, extent);
+      if (auto it = wideByExtent.find(extentKey); it != wideByExtent.end()) {
+        auto [baseLo, baseWide] = it->second;
+        int64_t devices = 1;
+        if (auto vs = getEffectiveSharding(v))
+          devices = getNumDevicesAlongDimension(vs, dim, anchor);
+        if (devices > 1 &&
+            !windowReadMovesData(ty.getDimSize(dim), -lo, devices))
+          return nullptr;
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPointAfterValue(baseWide);
+        Value res = enzymexla::RotateOp::create(
+            rewriter, loc, baseWide,
+            static_cast<int32_t>(((baseLo - lo) % extent + extent) % extent),
+            static_cast<int32_t>(dim));
+        copySharding(baseWide, res);
+        return finish(res);
+      }
       // The wide value goes right after the narrow one, so that it is
       // available wherever the narrow one was.
       OpBuilder::InsertionGuard guard(rewriter);
@@ -6125,6 +6161,7 @@ struct DUSSinkSlicesComm
       // A slice whose window leaves its operand on one side only asks for the
       // operand on a shifted window rather than on a wider one.
       const bool shifted = lo < 0 || hi < 0;
+      bool cacheByExtent = false;
       Value res;
       if (isa<stablehlo::ConstantOp, sdy::ConstantOp>(op)) {
         auto attr = cast<ElementsAttr>(op->getAttr("value"));
@@ -6309,6 +6346,7 @@ struct DUSSinkSlicesComm
             if ((int64_t)j != idx)
               aliases[std::make_tuple(r, dim, lo, hi)] = ncc->getResult(j);
           res = ncc->getResult(idx);
+          cacheByExtent = true;
         }
       } else if (auto pad = dyn_cast<stablehlo::PadOp>(op)) {
         // A pad is not recomputed on a shifted window: the shifted copy would
@@ -6326,6 +6364,7 @@ struct DUSSinkSlicesComm
                                        pad.getInteriorPadding());
         copySharding(v, res);
         res = finish(res);
+        cacheByExtent = true;
       } else if (auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(op)) {
         Value x = bcast.getOperand();
         auto xTy = cast<RankedTensorType>(x.getType());
@@ -6446,6 +6485,7 @@ struct DUSSinkSlicesComm
                                                concat.getDimension());
         copySharding(v, res);
         res = finish(res);
+        cacheByExtent = true;
       } else if (auto dus = dyn_cast<stablehlo::DynamicUpdateSliceOp>(op)) {
         // The widened DUS writes the same update at a shifted window; it is
         // then a candidate for this pattern itself. As a pad, it is not
@@ -6473,6 +6513,7 @@ struct DUSSinkSlicesComm
                                                       dus.getUpdate(), starts);
         copySharding(v, res);
         res = finish(res);
+        cacheByExtent = true;
       } else if (APInt offset; matchShiftedIota(v, dim, lo, offset)) {
         // A constant-shifted iota widens to an iota with a single constant
         // shift, instead of gaining one more shift each time it is widened.
@@ -6501,9 +6542,12 @@ struct DUSSinkSlicesComm
         state.addTypes(newTy);
         state.addAttributes(op->getAttrs());
         res = finish(rewriter.create(state)->getResult(0));
+        cacheByExtent = true;
       } else {
         return nullptr;
       }
+      if (res && cacheByExtent && !shifted && !isConstantExpression(v))
+        wideByExtent.try_emplace(extentKey, lo, res);
       return res;
     }
 
