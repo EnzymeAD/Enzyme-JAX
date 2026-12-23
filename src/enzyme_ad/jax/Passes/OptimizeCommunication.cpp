@@ -5723,17 +5723,11 @@ struct DUSSinkSlicesComm
     // may move data: it may when the original program had to move data to
     // bring the source's rows into the window's layout.
     int64_t winExtent = 0, winOff = 0, winSize = 0;
-    // A slice whose window leaves its operand on one side only reads the
-    // operand shifted (`lo < 0 || hi < 0`). The operand is recomputed on that
-    // window if that takes at most this many ops, none of them a fallback or
-    // an op that is costly to recompute; it is rotated otherwise.
-    static constexpr int kMaxShiftRecomputeOps = 16;
-    // How many of them the shift being attempted may still visit.
-    int shiftBudget = 0;
-
-    // The state to roll back to when a shifted recompute is given up. The
-    // other maps need no entry: every request made on the way is shifted
-    // itself, and a shifted request records nothing in them.
+    // The state to roll back to when a shifted recompute (`lo < 0 || hi < 0`)
+    // is given up. Every nested request is shifted itself, so nothing is
+    // recorded in `aliases` (shifted custom calls along another dimension are
+    // refused), and `failed` only stores keys from before the checkpoint whose
+    // failure does not depend on the speculative ops.
     struct Checkpoint {
       size_t createdSize = 0;
       size_t cacheSize = 0;
@@ -5880,8 +5874,6 @@ struct DUSSinkSlicesComm
       if (strides[dim] != 1)
         return nullptr;
       const bool shifted = lo < 0 || hi < 0;
-      if (shifted && --shiftBudget < 0)
-        return nullptr;
       auto xTy = cast<RankedTensorType>(x.getType());
       int64_t a = starts[dim], b = limits[dim], m = xTy.getDimSize(dim);
       int64_t na = a - lo, nb = b + hi;
@@ -5927,8 +5919,9 @@ struct DUSSinkSlicesComm
         int64_t reqLo = -na, reqHi = nb - m;
         if (!shifted && (reqLo < 0 || reqHi < 0)) {
           // The window leaves `x` on one side only: `x` is read shifted.
+          // Recompute it only without emitting a fallback; otherwise roll back
+          // and rotate or pad `x` itself.
           Checkpoint cp{created.size(), cache.size(), duplicates.size()};
-          shiftBudget = kMaxShiftRecomputeOps;
           xw = widen(x, dim, reqLo, reqHi);
           if (!xw)
             rollbackTo(cp);
@@ -6046,11 +6039,9 @@ struct DUSSinkSlicesComm
       if (failed.contains(key))
         return nullptr;
       Value res = widenImpl(v, dim, lo, hi);
-      // A shifted request may fail on its budget alone and succeed under
-      // another, so only the failure of an unshifted one is recorded.
       if (res)
         cache.try_emplace(key, res);
-      else if (lo >= 0 && hi >= 0)
+      else
         failed.insert(key);
       return res;
     }
@@ -6276,8 +6267,6 @@ struct DUSSinkSlicesComm
         copySharding(v, res);
         res = finish(res);
       } else if (auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(op)) {
-        if (shifted && --shiftBudget < 0)
-          return nullptr;
         Value x = bcast.getOperand();
         auto xTy = cast<RankedTensorType>(x.getType());
         int64_t srcDim = -1;
@@ -6305,8 +6294,6 @@ struct DUSSinkSlicesComm
           res = finish(res);
         }
       } else if (auto reshape = dyn_cast<stablehlo::ReshapeOp>(op)) {
-        if (shifted && --shiftBudget < 0)
-          return nullptr;
         // A reshape that only inserts or removes unit dimensions: the
         // widened dimension maps to the operand's dimension of the same
         // size, in order among the non-unit dimensions.
@@ -6340,7 +6327,7 @@ struct DUSSinkSlicesComm
         res = finish(res);
       } else if (auto concat = dyn_cast<stablehlo::ConcatenateOp>(op)) {
         bool along = (int64_t)concat.getDimension() == dim;
-        if (shifted && (along || --shiftBudget < 0))
+        if (along && (lo < 0 || hi < 0))
           return nullptr;
         SmallVector<Value> operands;
         if (!along) {
@@ -6437,8 +6424,6 @@ struct DUSSinkSlicesComm
       } else if (op->getNumResults() == 1 && op->getNumRegions() == 0 &&
                  (op->hasTrait<OpTrait::Elementwise>() ||
                   isa<stablehlo::SelectOp, stablehlo::ClampOp>(op))) {
-        if (shifted && --shiftBudget < 0)
-          return nullptr;
         SmallVector<Value> operands;
         for (Value operand : op->getOperands()) {
           auto oTy = dyn_cast<RankedTensorType>(operand.getType());
