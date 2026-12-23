@@ -6340,7 +6340,7 @@ struct DUSSinkSlicesComm
         res = finish(res);
       } else if (auto concat = dyn_cast<stablehlo::ConcatenateOp>(op)) {
         bool along = (int64_t)concat.getDimension() == dim;
-        if (shifted)
+        if (shifted && (along || --shiftBudget < 0))
           return nullptr;
         SmallVector<Value> operands;
         if (!along) {
