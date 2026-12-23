@@ -1796,8 +1796,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     gradient-constants are pairs of ABI indices and exact i32 launch values.
     Prove exclusive access across programs, loop iterations, update sites
     and active tile elements before using a masked store. On NVIDIA targets
-    cuda-atomic-add with fp32-atomic-ftz also permits a masked load,
-    non-contracting FP32 add and store for prefilled accumulators.
+    cuda-atomic-add also permits a masked load, non-contracting add and
+    store for prefilled accumulators. BF16 requires SM80 or later.
 
     For a dense row launch, zeroed-args names private input adjoints
     initially filled with positive zero and disjoint from all other
@@ -1842,7 +1842,7 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     ListOption<"gradientConstants", "gradient-constants", "int64_t",
                "Pairs of argument indices and exact i32 values for the writer proof">,
     Option<"cudaAtomicAdd", "cuda-atomic-add", "bool", "false",
-           "Allow PTX for non-contracting updates of private FP32 gradients">,
+           "Allow PTX for non-contracting updates of private gradients">,
     ListOption<"zeroedArgs", "zeroed-args", "int64_t",
                "Disjoint, initially zero gradient buffers">,
     ListOption<"widthArgs", "width-args", "int64_t",
