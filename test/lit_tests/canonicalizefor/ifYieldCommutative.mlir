@@ -223,3 +223,82 @@ func.func @swapped_subf(%cond: i1, %p1: memref<f32>, %p2: memref<f32>, %p3: memr
 // CHECK-NEXT:    }
 // CHECK-NEXT:    %[[SUB:.*]] = arith.subf %[[IF]]#0, %[[IF]]#1 : f32
 // CHECK-NEXT:    return %[[SUB]] : f32
+
+// -----
+
+// The loads match neither way when the addf comes up, so it waits for the subf
+// to yield them in pairs and then reuses those.
+func.func @swapped_addf_before_subf(%cond: i1, %p1: memref<f32>, %p2: memref<f32>, %p3: memref<f32>, %p4: memref<f32>) -> (f32, f32) {
+  %0, %1 = scf.if %cond -> (f32, f32) {
+    %a = memref.load %p1[] : memref<f32>
+    %b = memref.load %p2[] : memref<f32>
+    %add = arith.addf %a, %b : f32
+    %sub = arith.subf %a, %b : f32
+    scf.yield %add, %sub : f32, f32
+  } else {
+    %a = memref.load %p3[] : memref<f32>
+    %b = memref.load %p4[] : memref<f32>
+    %add = arith.addf %b, %a : f32
+    %sub = arith.subf %a, %b : f32
+    scf.yield %add, %sub : f32, f32
+  }
+  return %0, %1 : f32, f32
+}
+
+// CHECK-LABEL: func.func @swapped_addf_before_subf(
+// CHECK-SAME:      %[[COND:.*]]: i1, %[[P1:.*]]: memref<f32>, %[[P2:.*]]: memref<f32>, %[[P3:.*]]: memref<f32>, %[[P4:.*]]: memref<f32>)
+// CHECK-NEXT:    %[[IF:.*]]:2 = scf.if %[[COND]] -> (f32, f32) {
+// CHECK-NEXT:      %[[A:.*]] = memref.load %[[P1]][] : memref<f32>
+// CHECK-NEXT:      %[[B:.*]] = memref.load %[[P2]][] : memref<f32>
+// CHECK-NEXT:      scf.yield %[[A]], %[[B]] : f32, f32
+// CHECK-NEXT:    } else {
+// CHECK-NEXT:      %[[C:.*]] = memref.load %[[P3]][] : memref<f32>
+// CHECK-NEXT:      %[[D:.*]] = memref.load %[[P4]][] : memref<f32>
+// CHECK-NEXT:      scf.yield %[[C]], %[[D]] : f32, f32
+// CHECK-NEXT:    }
+// CHECK-NEXT:    %[[ADD:.*]] = arith.addf %[[IF]]#0, %[[IF]]#1 : f32
+// CHECK-NEXT:    %[[SUB:.*]] = arith.subf %[[IF]]#0, %[[IF]]#1 : f32
+// CHECK-NEXT:    return %[[ADD]], %[[SUB]] : f32, f32
+
+// -----
+
+// A mulf with the same operand twice, in either region, has one way to pair its
+// operands and does not wait: the loads are yielded in pairs before the addf is
+// decided.
+func.func @swapped_addf_before_repeated_operands(%cond: i1, %p1: memref<f32>, %p2: memref<f32>, %p3: memref<f32>, %p4: memref<f32>) -> (f32, f32) {
+  %0, %1 = scf.if %cond -> (f32, f32) {
+    %a = memref.load %p1[] : memref<f32>
+    %b = memref.load %p2[] : memref<f32>
+    %add = arith.addf %a, %b : f32
+    %m1 = arith.mulf %a, %a : f32
+    %m2 = arith.mulf %a, %b : f32
+    %sub = arith.subf %m1, %m2 : f32
+    scf.yield %add, %sub : f32, f32
+  } else {
+    %c = memref.load %p3[] : memref<f32>
+    %d = memref.load %p4[] : memref<f32>
+    %add = arith.addf %d, %c : f32
+    %m1 = arith.mulf %c, %d : f32
+    %m2 = arith.mulf %d, %d : f32
+    %sub = arith.subf %m1, %m2 : f32
+    scf.yield %add, %sub : f32, f32
+  }
+  return %0, %1 : f32, f32
+}
+
+// CHECK-LABEL: func.func @swapped_addf_before_repeated_operands(
+// CHECK-SAME:      %[[COND:.*]]: i1, %[[P1:.*]]: memref<f32>, %[[P2:.*]]: memref<f32>, %[[P3:.*]]: memref<f32>, %[[P4:.*]]: memref<f32>)
+// CHECK-NEXT:    %[[IF:.*]]:3 = scf.if %[[COND]] -> (f32, f32, f32) {
+// CHECK-NEXT:      %[[A:.*]] = memref.load %[[P1]][] : memref<f32>
+// CHECK-NEXT:      %[[B:.*]] = memref.load %[[P2]][] : memref<f32>
+// CHECK-NEXT:      scf.yield %[[A]], %[[A]], %[[B]] : f32, f32, f32
+// CHECK-NEXT:    } else {
+// CHECK-NEXT:      %[[C:.*]] = memref.load %[[P3]][] : memref<f32>
+// CHECK-NEXT:      %[[D:.*]] = memref.load %[[P4]][] : memref<f32>
+// CHECK-NEXT:      scf.yield %[[C]], %[[D]], %[[D]] : f32, f32, f32
+// CHECK-NEXT:    }
+// CHECK-NEXT:    %[[ADD:.*]] = arith.addf %[[IF]]#0, %[[IF]]#2 : f32
+// CHECK-NEXT:    %[[M1:.*]] = arith.mulf %[[IF]]#0, %[[IF]]#1 : f32
+// CHECK-NEXT:    %[[M2:.*]] = arith.mulf %[[IF]]#1, %[[IF]]#2 : f32
+// CHECK-NEXT:    %[[SUB:.*]] = arith.subf %[[M1]], %[[M2]] : f32
+// CHECK-NEXT:    return %[[ADD]], %[[SUB]] : f32, f32
