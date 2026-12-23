@@ -959,6 +959,24 @@ def RaiseTritonCustomCallPass : Pass<"raise-triton-custom-call"> {
   ];
 }
 
+def MarkJITCallCommandBufferCompatible
+    : Pass<"mark-jit-call-command-buffer-compatible", "mlir::ModuleOp"> {
+  let summary = "Mark jit_calls that can be recorded into a CUDA graph";
+  let description = [{
+    Attaches `enzymexla.command_buffer_compatible` to each jit_call whose
+    kernel launches can be captured once into a command buffer (CUDA graph) and
+    replayed for the same arguments. `lower-jit` lowers marked calls to a custom
+    call XLA may record into a command buffer.
+
+    The called function must launch at least one kernel, only launch kernels on
+    the stream of the call, have no other memory effect and return nothing. The
+    call itself must be free of side effects.
+
+    This pass inspects `gpu.launch_func` operations, so it must run before
+    `convert-polygeist-to-llvm`. Only use it when targeting CUDA.
+  }];
+}
+
 def LowerJITPass : Pass<"lower-jit"> {
   let summary = "Lower jit call to custom call";
   let dependentDialects = [
