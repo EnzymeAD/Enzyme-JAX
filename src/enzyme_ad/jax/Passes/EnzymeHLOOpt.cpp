@@ -18495,6 +18495,15 @@ struct ReshapeReduceWindow final
   }
 };
 
+// The sizes of shape other than one.
+static SmallVector<int64_t> nonUnitSizes(ArrayRef<int64_t> shape) {
+  SmallVector<int64_t> out;
+  for (int64_t d : shape)
+    if (d != 1)
+      out.push_back(d);
+  return out;
+}
+
 struct ReshapeElementwise final
     : CheckedOpRewritePattern<stablehlo::ReshapeOp, ReshapeElementwise> {
   bool onlySingleUser;
@@ -18506,13 +18515,37 @@ struct ReshapeElementwise final
       : CheckedOpRewritePattern(context, benefit, generatedNames),
         onlySingleUser(onlySingleUser), onlyFusible(onlyFusible) {}
 
+  /// Whether every user of the operand of `op` is a reshape to the shape of
+  /// `op` up to unit dimensions, a shape that differs from the operand's by
+  /// more than unit dimensions: reshapes that only move unit dimensions would
+  /// otherwise each move the operand to their own shape in turn.
+  static bool onlyHasSiblingUsers(stablehlo::ReshapeOp op) {
+    SmallVector<int64_t> sizes = nonUnitSizes(op.getType().getShape());
+    if (sizes == nonUnitSizes(op.getOperand().getType().getShape()))
+      return false;
+    for (Operation *user : op.getOperand().getUsers()) {
+      auto sibling = dyn_cast<stablehlo::ReshapeOp>(user);
+      if (!sibling || nonUnitSizes(sibling.getType().getShape()) != sizes)
+        return false;
+    }
+    return true;
+  }
+
   LogicalResult matchAndRewriteImpl(stablehlo::ReshapeOp op,
                                     PatternRewriter &rewriter) const {
     auto elem = op.getOperand().getDefiningOp();
-    if (!elem || !stablehlo::hasTraitElementwise(elem) ||
-        (onlySingleUser && !llvm::hasSingleElement(elem->getUsers()))) {
+    if (!elem || !stablehlo::hasTraitElementwise(elem))
       return failure();
-    }
+
+    // When `elem` is to have a single user, its other users may still be
+    // reshapes to the shape of `op` up to unit dimensions, say `op` reshapes
+    // `3x4` to `12` and another one to `1x12`. `elem` then moves to the shape
+    // of `op` once for all of them, and the others reshape the moved `elem`,
+    // only inserting or removing unit dimensions: nothing is computed twice.
+    bool hasSiblings =
+        onlySingleUser && !llvm::hasSingleElement(elem->getUsers());
+    if (hasSiblings && !onlyHasSiblingUsers(op))
+      return failure();
 
     // Collect all elementwise operations in the chain using recursive DFS.
     // By inserting ops after processing their operands, we get topological
@@ -18554,6 +18587,22 @@ struct ReshapeElementwise final
 
     if (chainOps.empty()) {
       return failure();
+    }
+
+    // With siblings, the reshape only moves onto leaves that are shape ops
+    // themselves, one of them a reshape for it to merge with: on other leaves
+    // it would add reshapes while those of the siblings stay.
+    if (hasSiblings) {
+      bool hasReshapeLeaf = false;
+      for (Value leaf : leafOperands) {
+        if (leaf.getDefiningOp<stablehlo::ReshapeOp>())
+          hasReshapeLeaf = true;
+        else if (!leaf.getDefiningOp<stablehlo::BroadcastInDimOp>() &&
+                 !matchPattern(leaf, m_Constant()))
+          return failure();
+      }
+      if (!hasReshapeLeaf)
+        return failure();
     }
 
     // Check fusibility constraint on all leaf operands after collection
@@ -18628,8 +18677,11 @@ struct ReshapeElementwise final
     }
 
     // Replace the reshape op with the reshaped version of the top-level
-    // elementwise op
-    rewriter.replaceOp(op, reshapedValues[elem->getResult(0)]);
+    // elementwise op, which its siblings now reshape.
+    Value newElem = reshapedValues[elem->getResult(0)];
+    rewriter.replaceOp(op, newElem);
+    if (hasSiblings)
+      rewriter.replaceAllUsesWith(elem->getResult(0), newElem);
 
     // Left in place, the dead ops would still count as users of the leaves and
     // block the single user check for a reshape of a leaf.
@@ -46070,15 +46122,6 @@ struct FuseReshapeCollapseOrExpandDimsIntoReduce final
     return failure();
   }
 };
-
-// The sizes of shape other than one.
-static SmallVector<int64_t> nonUnitSizes(ArrayRef<int64_t> shape) {
-  SmallVector<int64_t> out;
-  for (int64_t d : shape)
-    if (d != 1)
-      out.push_back(d);
-  return out;
-}
 
 // The positions, among the dimensions of shape of size other than one, of
 // those of dims that are not of size one.
