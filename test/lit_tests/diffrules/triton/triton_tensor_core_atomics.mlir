@@ -158,3 +158,65 @@ tt.func @paired(%dk: !tt.ptr<bf16>, %dv: !tt.ptr<bf16>, %v: tensor<16x16xbf16>, 
   }
   tt.return %r : tensor<16x16xf32>
 }
+
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=recurrent gradient-args=0,1,2 gradient-grid=2,1,1 tensor-core-reduce=true" --cse | FileCheck %s --check-prefix=REC
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=recurrent gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true" --cse | FileCheck %s --check-prefix=PARTIAL
+// Two pairs share the FP32 carry and the negated local gradient respectively.
+// Only the gradient written to a BF16 buffer needs a final truncation.
+// REC-LABEL: tt.func @recurrent(
+// REC: scf.for {{.*}} iter_args(%[[H:.*]] = %arg5)
+// REC: %[[LOW:.*]] = arith.truncf %[[H]]
+// REC: %[[DK:.*]] = tt.dot %[[LOW]], %arg3,
+// REC: %[[DV:.*]] = tt.dot %arg4, %[[LOW]],
+// REC: tt.atomic_rmw fadd, relaxed, gpu, {{.*}}, %[[DK]] :
+// REC: %[[S:.*]] = arith.mulf %[[DV]], %arg5
+// REC: %[[U:.*]] = arith.addf %[[S]],
+// REC: %[[G:.*]] = arith.subf {{.*}}, %[[U]]
+// REC: %[[DU:.*]] = arith.truncf %[[U]]
+// REC: tt.atomic_rmw fadd, relaxed, gpu, {{.*}}, %[[DU]] :
+// REC: %[[GLOW:.*]] = arith.truncf %[[G]]
+// REC: %[[DW:.*]] = tt.dot %[[GLOW]], %arg4,
+// REC: %[[DH:.*]] = tt.dot %arg3, %[[GLOW]],
+// REC: tt.atomic_rmw fadd, relaxed, gpu, {{.*}}, %[[DW]] :
+// REC: %[[DHADD:.*]] = arith.addf {{.*}}, %[[DH]] : tensor<16x16xf32>
+// REC: %[[DECAY:.*]] = arith.mulf %[[H]], %arg5
+// REC: %[[NEXT:.*]] = arith.addf %[[DECAY]], %[[DHADD]] : tensor<16x16xf32>
+// REC: scf.yield %[[NEXT]]
+// PARTIAL-LABEL: tt.func @recurrent(
+// PARTIAL-COUNT-4: tt.dot {{.*}} : tensor<16x16xf32> * tensor<16x16xf32>
+tt.func @recurrent(%dk: !tt.ptr<f32>, %du: !tt.ptr<bf16>, %dw: !tt.ptr<f32>, %a: tensor<16x16xbf16>, %b: tensor<16x16xbf16>, %init: tensor<16x16xf32>, %n: i32) -> tensor<16x16xf32> {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %pk = tt.splat %dk : !tt.ptr<f32> -> tensor<16x16x!tt.ptr<f32>>
+  %pu = tt.splat %du : !tt.ptr<bf16> -> tensor<16x16x!tt.ptr<bf16>>
+  %pw = tt.splat %dw : !tt.ptr<f32> -> tensor<16x16x!tt.ptr<f32>>
+  %zero = arith.constant dense<0.0> : tensor<16x16xf32>
+  %x = arith.extf %a : tensor<16x16xbf16> to tensor<16x16xf32>
+  %y = arith.extf %b : tensor<16x16xbf16> to tensor<16x16xf32>
+  %r = scf.for %i = %c0 to %n step %c1 iter_args(%state = %init) -> (tensor<16x16xf32>) : i32 {
+    %k = tt.dot %state, %x, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+    %kl = arith.truncf %k : tensor<16x16xf32> to tensor<16x16xbf16>
+    %v = tt.dot %y, %state, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+    %vl = arith.truncf %v : tensor<16x16xf32> to tensor<16x16xbf16>
+    %kw = arith.extf %kl : tensor<16x16xbf16> to tensor<16x16xf32>
+    %ak = tt.atomic_rmw fadd, relaxed, gpu, %pk, %kw : (tensor<16x16x!tt.ptr<f32>>, tensor<16x16xf32>) -> tensor<16x16xf32>
+    %vw = arith.extf %vl : tensor<16x16xbf16> to tensor<16x16xf32>
+    %scaled = arith.mulf %vw, %init : tensor<16x16xf32>
+    %u = arith.addf %scaled, %x : tensor<16x16xf32>
+    %g = arith.subf %zero, %u : tensor<16x16xf32>
+    %ul = arith.truncf %u : tensor<16x16xf32> to tensor<16x16xbf16>
+    %au = tt.atomic_rmw fadd, relaxed, gpu, %pu, %ul : (tensor<16x16x!tt.ptr<bf16>>, tensor<16x16xbf16>) -> tensor<16x16xbf16>
+    %w = tt.dot %g, %y, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+    %wl = arith.truncf %w : tensor<16x16xf32> to tensor<16x16xbf16>
+    %h = tt.dot %x, %g, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+    %hl = arith.truncf %h : tensor<16x16xf32> to tensor<16x16xbf16>
+    %ww = arith.extf %wl : tensor<16x16xbf16> to tensor<16x16xf32>
+    %aw = tt.atomic_rmw fadd, relaxed, gpu, %pw, %ww : (tensor<16x16x!tt.ptr<f32>>, tensor<16x16xf32>) -> tensor<16x16xf32>
+    %low = arith.addf %b, %hl : tensor<16x16xbf16>
+    %wide = arith.extf %low : tensor<16x16xbf16> to tensor<16x16xf32>
+    %decay = arith.mulf %state, %init : tensor<16x16xf32>
+    %next = arith.addf %decay, %wide : tensor<16x16xf32>
+    scf.yield %next : tensor<16x16xf32>
+  }
+  tt.return %r : tensor<16x16xf32>
+}
