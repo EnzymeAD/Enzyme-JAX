@@ -1,0 +1,210 @@
+//===- TensorCoreReduce.cpp - Mixed-precision TTIR reductions -------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#if ENZYME_JAX_ENABLE_TRITON
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/IR/TypeUtilities.h"
+#include "src/enzyme_ad/jax/Passes/EnzymeTritonPatterns.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
+
+using namespace mlir;
+namespace {
+namespace tt = mlir::triton;
+
+static Value promotedFrom(Value value, Type elem) {
+  auto ext = value.getDefiningOp<arith::ExtFOp>();
+  if (ext && getElementTypeOrSelf(ext.getIn().getType()) == elem)
+    return ext.getIn();
+  return {};
+}
+
+// Follow one iter_arg to its own yield. Its only use must be the update,
+// so neither scale nor either dot input can depend on this accumulator.
+// Other iter_args (e.g. the running softmax statistics) may be used freely.
+struct Reduction {
+  arith::AddFOp add;
+  arith::MulFOp alpha, beta;
+  arith::TruncFOp trunc;
+  tt::DotOp dot;
+
+  bool match(scf::ForOp loop, unsigned index) {
+    Value acc = loop.getRegionIterArg(index);
+    auto type = dyn_cast<RankedTensorType>(acc.getType());
+    if (!type ||
+        (!type.getElementType().isF16() && !type.getElementType().isBF16()) ||
+        !acc.hasOneUse())
+      return false;
+    alpha = dyn_cast<arith::MulFOp>(*acc.getUsers().begin());
+    if (alpha) {
+      if (!alpha->hasOneUse() || alpha.getRoundingmode())
+        return false;
+      acc = alpha;
+    }
+    add = dyn_cast<arith::AddFOp>(*acc.getUsers().begin());
+    if (!add || !add->hasOneUse() || add.getRoundingmode() ||
+        loop.getBody()->getTerminator()->getOperand(index) != add)
+      return false;
+
+    Value term = add.getLhs() == acc ? add.getRhs() : add.getLhs();
+    beta = term.getDefiningOp<arith::MulFOp>();
+    if (!beta)
+      return matchTerm(term, loop, type.getElementType());
+    return beta->hasOneUse() && !beta.getRoundingmode() &&
+           (matchTerm(beta.getLhs(), loop, type.getElementType()) ||
+            matchTerm(beta.getRhs(), loop, type.getElementType()));
+  }
+
+  bool matchTerm(Value value, scf::ForOp loop, Type elem) {
+    trunc = value.getDefiningOp<arith::TruncFOp>();
+    if (!trunc || trunc.getRoundingmode())
+      return false;
+    // Accept both beta * trunc(dot) and trunc(beta * dot). An existing
+    // FP32 product already has the desired precision.
+    if (auto mul = trunc.getIn().getDefiningOp<arith::MulFOp>()) {
+      if (beta || !mul->hasOneUse())
+        return false;
+      return matchDot(mul.getLhs(), loop, elem) ||
+             matchDot(mul.getRhs(), loop, elem);
+    }
+    return matchDot(trunc.getIn(), loop, elem);
+  }
+
+  bool matchDot(Value value, scf::ForOp loop, Type elem) {
+    dot = value.getDefiningOp<tt::DotOp>();
+    if (!dot || dot->getBlock() != loop.getBody() || !dot->hasOneUse() ||
+        dot.getInputPrecision() != tt::InputPrecision::IEEE ||
+        dot.getMaxNumImpreciseAcc() != 0 ||
+        !matchPattern(dot.getC(), m_PosZeroFloat()))
+      return false;
+    for (Value operand : dot->getOperands()) {
+      auto type = cast<RankedTensorType>(operand.getType());
+      if (type.getRank() != 2 || !type.getElementType().isF32() ||
+          type.getEncoding() || !type.hasStaticShape() ||
+          type.getDimSize(0) < 16 || type.getDimSize(1) < 16)
+        return false;
+    }
+    Value lhs = promotedFrom(dot.getA(), elem);
+    Value rhs = promotedFrom(dot.getB(), elem);
+    if ((!lhs && dot.getA().getDefiningOp<arith::ExtFOp>()) ||
+        (!rhs && dot.getB().getDefiningOp<arith::ExtFOp>()))
+      return false;
+    // A shared truncation (e.g. dV and dBeta) keeps its other uses. Only
+    // change a genuinely FP32 input when the reduction owns the result.
+    return (lhs && rhs) || ((lhs || rhs) && trunc->hasOneUse());
+  }
+
+  void widen(PatternRewriter &rewriter, Value acc) {
+    rewriter.setInsertionPoint(dot);
+    Type elem = getElementTypeOrSelf(trunc.getType());
+    auto narrow = [&](TypedValue<RankedTensorType> input) -> Value {
+      if (Value src = promotedFrom(input, elem))
+        return src;
+      return arith::TruncFOp::create(rewriter, dot.getLoc(),
+                                     input.getType().clone(elem), input);
+    };
+    Value a = narrow(dot.getA()), b = narrow(dot.getB());
+    rewriter.modifyOpInPlace(dot, [&] {
+      dot.getAMutable().set(a);
+      dot.getBMutable().set(b);
+    });
+
+    rewriter.setInsertionPoint(add);
+    auto scale = [&](arith::MulFOp mul, Value old, Value wide) -> Value {
+      if (!mul)
+        return wide;
+      bool left = mul.getLhs() == old;
+      Value factor =
+          arith::ExtFOp::create(rewriter, mul.getLoc(), wide.getType(),
+                                left ? mul.getRhs() : mul.getLhs());
+      return arith::MulFOp::create(rewriter, mul.getLoc(), left ? wide : factor,
+                                   left ? factor : wide, mul.getFastmath());
+    };
+    bool left = add.getLhs() == (alpha ? alpha.getResult() : acc);
+    Value x = scale(alpha, acc, acc);
+    Value y = scale(beta, trunc, trunc.getIn());
+    rewriter.replaceOpWithNewOp<arith::AddFOp>(add, left ? x : y, left ? y : x,
+                                               add.getFastmath());
+    if (alpha)
+      rewriter.eraseOp(alpha);
+    if (beta)
+      rewriter.eraseOp(beta);
+    if (trunc->use_empty())
+      rewriter.eraseOp(trunc);
+  }
+};
+
+// Change only complete low-precision reduction chains. Widening the carry
+// changes rounding, and narrowing an FP32 cotangent can underflow or overflow.
+struct TensorCoreReduce : OpRewritePattern<scf::ForOp> {
+  TensorCoreReduce(MLIRContext *ctx, StringRef function, PatternBenefit benefit)
+      : OpRewritePattern(ctx, benefit), function(function) {}
+
+  LogicalResult matchAndRewrite(scf::ForOp loop,
+                                PatternRewriter &rewriter) const override {
+    auto fn = loop->getParentOfType<tt::FuncOp>();
+    if (!fn || fn.getName() != function)
+      return failure();
+
+    for (unsigned i = 0; i < loop.getNumResults(); ++i) {
+      Reduction update;
+      if (!update.match(loop, i))
+        continue;
+      // Rewrite a chain from the end. Widening the next loop introduces
+      // an extf on this result, which we can bypass just like a final
+      // FP32 rescale. Never fold an arbitrary extf(truncf(x)).
+      Value result = loop.getResult(i);
+      if (result.hasOneUse()) {
+        OpOperand &use = *result.getUses().begin();
+        if (auto next = dyn_cast<scf::ForOp>(use.getOwner())) {
+          unsigned index =
+              use.getOperandNumber() - next.getNumControlOperands();
+          if (Reduction().match(next, index))
+            continue;
+        }
+      }
+
+      SmallVector<Value> init(loop.getInitArgs());
+      Type wide =
+          cast<RankedTensorType>(result.getType()).clone(rewriter.getF32Type());
+      init[i] = arith::ExtFOp::create(rewriter, loop.getLoc(), wide, init[i]);
+      auto replacement =
+          scf::ForOp::create(rewriter, loop.getLoc(), loop.getLowerBound(),
+                             loop.getUpperBound(), loop.getStep(), init);
+      replacement->setAttrs(loop->getAttrs());
+      rewriter.mergeBlocks(loop.getBody(), replacement.getBody(),
+                           replacement.getBody()->getArguments());
+      update.widen(rewriter, replacement.getRegionIterArg(i));
+
+      rewriter.setInsertionPoint(loop);
+      SmallVector<Value> results(replacement.getResults());
+      if (result.hasOneUse()) {
+        auto ext = dyn_cast<arith::ExtFOp>(*result.getUsers().begin());
+        if (ext && ext.getType() == wide)
+          rewriter.replaceOp(ext, results[i]);
+      }
+      results[i] = arith::TruncFOp::create(rewriter, loop.getLoc(),
+                                           result.getType(), results[i]);
+      rewriter.replaceOp(loop, results);
+      return success();
+    }
+    return failure();
+  }
+
+private:
+  std::string function;
+};
+} // namespace
+
+void mlir::enzyme::addTensorCoreReduce(RewritePatternSet &patterns,
+                                       StringRef function,
+                                       PatternBenefit benefit) {
+  patterns.add<TensorCoreReduce>(patterns.getContext(), function, benefit);
+}
+#endif
