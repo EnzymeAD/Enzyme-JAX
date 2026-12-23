@@ -85,3 +85,53 @@ tt.func @mismatch(%p: !tt.ptr<f32>, %n: i32, %m: i32, %init: f32) -> f32 {
 // KEEP-COUNT-3: memref.alloc
 // KEEP-COUNT-3: memref.load
 // KEEP: tt.return
+
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=strided readonly-args=0" | FileCheck %s --check-prefix=STRIDE
+// Based steps by tiles of 32 tokens. Only the first tape is indexed by
+// the correct iteration ordinal. The second reads a different slot.
+tt.func @strided(%p: !tt.ptr<f16>, %n: i64, %init: f16) -> f16 {
+  %c0 = arith.constant 0 : i64
+  %c1 = arith.constant 1 : i64
+  %c32 = arith.constant 32 : i64
+  %c64 = arith.constant 64 : i64
+  %end = arith.maxsi %n, %c0 : i64
+  %count = arith.ceildivui %end, %c32 : i64
+  %size = arith.index_castui %count : i64 to index
+  %a = memref.alloc(%size) : memref<?xf16>
+  %b = memref.alloc(%size) : memref<?xf16>
+  scf.for %i = %c0 to %n step %c32 : i64 {
+    %idx = arith.divui %i, %c32 : i64
+    %slot = arith.index_castui %idx : i64 to index
+    %ptr = tt.addptr %p, %i : !tt.ptr<f16>, i64
+    %x = tt.load %ptr : !tt.ptr<f16>
+    memref.store %x, %a[%slot] : memref<?xf16>
+    memref.store %x, %b[%slot] : memref<?xf16>
+  }
+  %last = arith.subi %count, %c1 : i64
+  %r = scf.for %j = %c0 to %n step %c32 iter_args(%s = %init) -> (f16) : i64 {
+    %idx = arith.divui %j, %c32 : i64
+    %rev = arith.subi %last, %idx : i64
+    %slot = arith.index_castui %rev : i64 to index
+    %bad = arith.divui %j, %c64 : i64
+    %other = arith.subi %last, %bad : i64
+    %wrong = arith.index_castui %other : i64 to index
+    %x = memref.load %a[%slot] : memref<?xf16>
+    %y = memref.load %b[%wrong] : memref<?xf16>
+    %tmp = arith.addf %x, %y : f16
+    %sum = arith.addf %s, %tmp : f16
+    scf.yield %sum : f16
+  }
+  tt.return %r : f16
+}
+// STRIDE-LABEL: tt.func @strided(
+// STRIDE: %[[STEP:.*]] = arith.constant 32 : i64
+// STRIDE: %[[TAPE:.*]] = memref.alloc
+// STRIDE-NOT: memref.alloc
+// STRIDE: scf.for %[[J:.*]] = {{.*}} iter_args
+// STRIDE: %[[IDX:.*]] = arith.divui %[[J]], %[[STEP]]
+// STRIDE: %[[REV:.*]] = arith.subi {{.*}}, %[[IDX]]
+// STRIDE: %[[IV:.*]] = arith.muli %[[REV]], %[[STEP]]
+// STRIDE: %[[PTR:.*]] = tt.addptr %arg0, %[[IV]]
+// STRIDE: tt.load %[[PTR]]
+// STRIDE: memref.load %[[TAPE]]
+// STRIDE: tt.return

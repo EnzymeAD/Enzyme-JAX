@@ -345,9 +345,9 @@ static bool collectRecipe(Value value, scf::ForOp loop, tt::LoadOp source,
     return true;
   if (op != source &&
       !isa<arith::ConstantOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
-           arith::CmpIOp, arith::AndIOp, arith::OrIOp, tt::AddPtrOp,
-           tt::MakeRangeOp, tt::SplatOp, tt::ExpandDimsOp, tt::BroadcastOp,
-           tt::TransOp>(op))
+           arith::CmpIOp, arith::AndIOp, arith::OrIOp, arith::ExtSIOp,
+           tt::AddPtrOp, tt::MakeRangeOp, tt::SplatOp, tt::ExpandDimsOp,
+           tt::BroadcastOp, tt::TransOp>(op))
     return false;
   for (Value operand : op->getOperands())
     if (!collectRecipe(operand, loop, source, recipe))
@@ -356,16 +356,24 @@ static bool collectRecipe(Value value, scf::ForOp loop, tt::LoadOp source,
   return true;
 }
 
-static bool isUnitLoop(scf::ForOp loop) {
-  return !loop.getUnsignedCmp() &&
-         loop.getInductionVar().getType().isInteger(32) &&
-         matchPattern(loop.getLowerBound(), m_Zero()) &&
-         matchPattern(loop.getStep(), m_One());
+// Enzyme numbers slots by iteration, not by the strided induction variable.
+static bool isSlot(Value value, scf::ForOp loop, int64_t step) {
+  if (step == 1)
+    return value == loop.getInductionVar();
+  auto div = value.getDefiningOp<arith::DivUIOp>();
+  return div && div.getLhs() == loop.getInductionVar() &&
+         getConstantIntValue(div.getRhs()) == step;
 }
 
 // Enzyme may materialize max(upper, 0) independently in each sweep.
 // The unclamped bound is equivalent whenever the loop body executes.
-static bool isTripCount(Value count, Value upper) {
+static bool isTripCount(Value count, Value upper, int64_t step) {
+  if (step != 1) {
+    auto div = count.getDefiningOp<arith::CeilDivUIOp>();
+    if (!div || getConstantIntValue(div.getRhs()) != step)
+      return false;
+    count = div.getLhs();
+  }
   if (count == upper)
     return true;
   auto max = count.getDefiningOp<arith::MaxSIOp>();
@@ -375,14 +383,27 @@ static bool isTripCount(Value count, Value upper) {
 }
 
 static bool visitsAllSlots(memref::AllocOp alloc, scf::ForOp forward,
-                           scf::ForOp reverse, Value last) {
-  if (!isUnitLoop(forward) || !isUnitLoop(reverse))
+                           scf::ForOp reverse, Value write,
+                           arith::SubIOp slot) {
+  auto step = getConstantIntValue(forward.getStep());
+  auto type = forward.getInductionVar().getType();
+  if (!step || *step <= 0 || forward.getUnsignedCmp() ||
+      reverse.getUnsignedCmp() ||
+      (!type.isInteger(32) && !type.isInteger(64)) ||
+      type != reverse.getInductionVar().getType() ||
+      getConstantIntValue(reverse.getStep()) != step ||
+      getConstantIntValue(forward.getLowerBound()) != 0 ||
+      getConstantIntValue(reverse.getLowerBound()) != 0 ||
+      !isSlot(write, forward, *step) || !isSlot(slot.getRhs(), reverse, *step))
     return false;
+  Value last = slot.getLhs();
   Value upper = forward.getUpperBound();
   if (alloc.getType().hasStaticShape()) {
     int64_t length = alloc.getType().getDimSize(0);
-    return length > 0 && getConstantIntValue(upper) == length &&
-           getConstantIntValue(reverse.getUpperBound()) == length &&
+    auto end = getConstantIntValue(upper);
+    return length > 0 && end && *end > 0 &&
+           getConstantIntValue(reverse.getUpperBound()) == end &&
+           llvm::divideCeilSigned(*end, *step) == length &&
            getConstantIntValue(last) == length - 1;
   }
 
@@ -390,9 +411,9 @@ static bool visitsAllSlots(memref::AllocOp alloc, scf::ForOp forward,
       alloc.getDynamicSizes()[0].getDefiningOp<arith::IndexCastUIOp>();
   auto sub = last.getDefiningOp<arith::SubIOp>();
   return reverse.getUpperBound() == upper && extent &&
-         isTripCount(extent.getIn(), upper) && sub &&
+         isTripCount(extent.getIn(), upper, *step) && sub &&
          matchPattern(sub.getRhs(), m_One()) &&
-         isTripCount(sub.getLhs(), upper);
+         isTripCount(sub.getLhs(), upper, *step);
 }
 
 // Enzyme's annotated loads/stores can carry dynamic sizes after the indices.
@@ -406,9 +427,9 @@ static arith::IndexCastUIOp getTapeIndex(Operation *access) {
   return indices.front().getDefiningOp<arith::IndexCastUIOp>();
 }
 
-// Restrict this optimization to Enzyme's two sibling unit-stride loops.
+// Restrict this optimization to Enzyme's two sibling loops.
 // The producer stores slot i exactly once. The consumer reads slot n-1-j,
-// so cloning the load with i := n-1-j reproduces the captured tile.
+// so replay the forward load at IV (n-1-j) * step.
 struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
   ReplayImmutableLoad(MLIRContext *ctx, StringRef function,
                       ArrayRef<int64_t> readonlyArgs,
@@ -450,11 +471,10 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
 
     auto write = getTapeIndex<memref::StoreOp, enzyme::StoreOp>(store);
     auto read = getTapeIndex<memref::LoadOp, enzyme::LoadOp>(load);
-    if (!write || !read || write.getIn() != forward.getInductionVar())
+    if (!write || !read)
       return failure();
     auto slot = read.getIn().getDefiningOp<arith::SubIOp>();
-    if (!slot || slot.getRhs() != reverse.getInductionVar() ||
-        !visitsAllSlots(alloc, forward, reverse, slot.getLhs()))
+    if (!slot || !visitsAllSlots(alloc, forward, reverse, write.getIn(), slot))
       return failure();
 
     Value saved = store->getOperand(0);
@@ -472,7 +492,11 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
 
     rewriter.setInsertionPoint(load);
     IRMapping mapping;
-    mapping.map(forward.getInductionVar(), read.getIn());
+    Value iv = read.getIn();
+    if (getConstantIntValue(forward.getStep()) != 1)
+      iv = arith::MulIOp::create(rewriter, load->getLoc(), iv,
+                                 forward.getStep());
+    mapping.map(forward.getInductionVar(), iv);
     for (Operation *op : recipe)
       rewriter.clone(*op, mapping);
     rewriter.replaceOp(load, mapping.lookup(saved));
