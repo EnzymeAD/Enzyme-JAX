@@ -21,7 +21,6 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
-#include "src/enzyme_ad/jax/Dialect/Ops.h"
 #include "src/enzyme_ad/jax/Passes/Passes.h"
 #include "src/enzyme_ad/jax/Passes/SelectPatterns.h"
 
@@ -3688,100 +3687,60 @@ bool isLegalToSinkYieldedValue(Value thenOperand, Value elseOperand,
   return true;
 }
 
-using OpsToMoveMap =
-    llvm::MapVector<Operation *,
-                    std::pair<Value, SmallVector<std::pair<Value, size_t>>>>;
-using YieldIndexMap = DenseMap<std::pair<Value, Value>, size_t>;
-
-bool areFirstTwoOperandsCommutable(Operation *thenOp, Operation *elseOp) {
-  bool commutable =
-      (thenOp->getNumOperands() == 2 &&
-       (thenOp->hasTrait<OpTrait::IsCommutative>() ||
-        thenOp->hasTrait<hlo::OpTrait::IsCommutative>())) ||
-      isa<math::FmaOp, LLVM::FMAOp, LLVM::FMulAddOp, enzymexla::FMulAddOp>(
-          thenOp);
-  return commutable &&
-         thenOp->getOperand(0).getType() == elseOp->getOperand(1).getType() &&
-         thenOp->getOperand(1).getType() == elseOp->getOperand(0).getType();
+bool isCommutativeBinaryOp(Operation *op) {
+  return op->getNumOperands() == 2 &&
+         (op->hasTrait<OpTrait::IsCommutative>() ||
+          op->hasTrait<hlo::OpTrait::IsCommutative>());
 }
 
-int scoreOperandPairBase(scf::IfOp ifOp, Value thenVal, Value elseVal,
-                         const OpsToMoveMap &opsToMoveAfterIf,
-                         const YieldIndexMap &thenOperationsToYieldIndex) {
-  if (thenVal == elseVal)
-    return 2;
-  if (Operation *thenOp = thenVal.getDefiningOp()) {
-    auto it = opsToMoveAfterIf.find(thenOp);
-    if (it != opsToMoveAfterIf.end())
-      return it->second.first == elseVal ? 2 : 0;
+// Counts the operand pairs of `thenOp` and `elseOp` that checkOperands would
+// not yield through a new result of `ifOp`: the same value, a pair that is
+// yielded already, or two operations that move after `ifOp` as a pair. `swap`
+// pairs the two operands crosswise. With `lookAhead`, a pair that would newly
+// move also counts its own operand pairs.
+unsigned countMatchingOperands(
+    scf::IfOp ifOp, Operation *thenOp, Operation *elseOp, bool swap,
+    bool lookAhead,
+    const llvm::MapVector<
+        Operation *, std::pair<Value, SmallVector<std::pair<Value, size_t>>>>
+        &opsToMoveAfterIf,
+    const DenseMap<std::pair<Value, Value>, size_t>
+        &thenOperationsToYieldIndex) {
+  unsigned count = 0;
+  for (unsigned i = 0, e = thenOp->getNumOperands(); i < e; ++i) {
+    Value thenVal = thenOp->getOperand(i);
+    Value elseVal = elseOp->getOperand(swap ? 1 - i : i);
+    if (thenVal == elseVal ||
+        thenOperationsToYieldIndex.contains({thenVal, elseVal})) {
+      count++;
+      continue;
+    }
+    if (!isLegalToSinkYieldedValue(thenVal, elseVal, ifOp))
+      continue;
+    Operation *thenDef = thenVal.getDefiningOp();
+    auto found = opsToMoveAfterIf.find(thenDef);
+    if (found != opsToMoveAfterIf.end()) {
+      count += found->second.first == elseVal;
+      continue;
+    }
+    count++;
+    if (lookAhead)
+      count += countMatchingOperands(
+          ifOp, thenDef, elseVal.getDefiningOp(), /*swap=*/false,
+          /*lookAhead=*/false, opsToMoveAfterIf, thenOperationsToYieldIndex);
   }
-  if (thenOperationsToYieldIndex.contains({thenVal, elseVal}))
-    return 2;
-  return isLegalToSinkYieldedValue(thenVal, elseVal, ifOp) ? 1 : 0;
-}
-
-int scoreChildOperandMatches(scf::IfOp ifOp, Value thenVal, Value elseVal,
-                             const OpsToMoveMap &opsToMoveAfterIf,
-                             const YieldIndexMap &thenOperationsToYieldIndex) {
-  if (scoreOperandPairBase(ifOp, thenVal, elseVal, opsToMoveAfterIf,
-                           thenOperationsToYieldIndex) != 1)
-    return 0;
-  Operation *thenOp = thenVal.getDefiningOp();
-  Operation *elseOp = elseVal.getDefiningOp();
-  int score = 0;
-  unsigned start = 0;
-  if (areFirstTwoOperandsCommutable(thenOp, elseOp)) {
-    int direct =
-        scoreOperandPairBase(ifOp, thenOp->getOperand(0), elseOp->getOperand(0),
-                             opsToMoveAfterIf, thenOperationsToYieldIndex) +
-        scoreOperandPairBase(ifOp, thenOp->getOperand(1), elseOp->getOperand(1),
-                             opsToMoveAfterIf, thenOperationsToYieldIndex);
-    int swapped =
-        scoreOperandPairBase(ifOp, thenOp->getOperand(0), elseOp->getOperand(1),
-                             opsToMoveAfterIf, thenOperationsToYieldIndex) +
-        scoreOperandPairBase(ifOp, thenOp->getOperand(1), elseOp->getOperand(0),
-                             opsToMoveAfterIf, thenOperationsToYieldIndex);
-    score += std::max(direct, swapped);
-    start = 2;
-  }
-  for (unsigned i = start; i < thenOp->getNumOperands(); ++i)
-    score +=
-        scoreOperandPairBase(ifOp, thenOp->getOperand(i), elseOp->getOperand(i),
-                             opsToMoveAfterIf, thenOperationsToYieldIndex);
-  return score;
-}
-
-bool shouldSwapCommutativeOperands(
-    scf::IfOp ifOp, Value t0, Value t1, Value e0, Value e1,
-    const OpsToMoveMap &opsToMoveAfterIf,
-    const YieldIndexMap &thenOperationsToYieldIndex) {
-  int directBase = scoreOperandPairBase(ifOp, t0, e0, opsToMoveAfterIf,
-                                        thenOperationsToYieldIndex) +
-                   scoreOperandPairBase(ifOp, t1, e1, opsToMoveAfterIf,
-                                        thenOperationsToYieldIndex);
-  int swappedBase = scoreOperandPairBase(ifOp, t0, e1, opsToMoveAfterIf,
-                                         thenOperationsToYieldIndex) +
-                    scoreOperandPairBase(ifOp, t1, e0, opsToMoveAfterIf,
-                                         thenOperationsToYieldIndex);
-  if (swappedBase != directBase)
-    return swappedBase > directBase;
-
-  int directChildren = scoreChildOperandMatches(ifOp, t0, e0, opsToMoveAfterIf,
-                                                thenOperationsToYieldIndex) +
-                       scoreChildOperandMatches(ifOp, t1, e1, opsToMoveAfterIf,
-                                                thenOperationsToYieldIndex);
-  int swappedChildren = scoreChildOperandMatches(ifOp, t0, e1, opsToMoveAfterIf,
-                                                 thenOperationsToYieldIndex) +
-                        scoreChildOperandMatches(ifOp, t1, e0, opsToMoveAfterIf,
-                                                 thenOperationsToYieldIndex);
-  return swappedChildren > directChildren;
+  return count;
 }
 
 std::pair<Value, size_t> checkOperands(
     scf::IfOp ifOp, Value operandIf, Value operandElse,
-    OpsToMoveMap &opsToMoveAfterIf, SmallVector<Value> &ifYieldOperands,
-    SmallVector<Value> &elseYieldOperands,
-    YieldIndexMap &thenOperationsToYieldIndex, PatternRewriter &rewriter) {
+    llvm::MapVector<Operation *,
+                    std::pair<Value, SmallVector<std::pair<Value, size_t>>>>
+        &opsToMoveAfterIf,
+    SmallVector<Value> &ifYieldOperands, SmallVector<Value> &elseYieldOperands,
+    DenseMap<std::pair<Value, Value>, size_t> &thenOperationsToYieldIndex,
+    PatternRewriter &rewriter) {
+
   if (operandIf == operandElse)
     return std::pair<Value, size_t>(operandIf, 0xdeadbeef);
 
@@ -3818,18 +3777,23 @@ std::pair<Value, size_t> checkOperands(
       std::make_pair(operandElse, SmallVector<std::pair<Value, size_t>>()));
   SmallVector<std::pair<Value, size_t>> newresults;
 
+  // Pair the operands of a commutative operation crosswise if more of them
+  // match that way. Two operands that are the same kind of operation match
+  // either way, which is why their own operands count as well.
   Operation *elseOp = operandElse.getDefiningOp();
-  SmallVector<Value> thenOperands(opToMove->getOperands());
   SmallVector<Value> elseOperands(elseOp->getOperands());
-  if (areFirstTwoOperandsCommutable(opToMove, elseOp) &&
-      shouldSwapCommutativeOperands(
-          ifOp, thenOperands[0], thenOperands[1], elseOperands[0],
-          elseOperands[1], opsToMoveAfterIf, thenOperationsToYieldIndex)) {
+  if (isCommutativeBinaryOp(opToMove) &&
+      countMatchingOperands(ifOp, opToMove, elseOp, /*swap=*/true,
+                            /*lookAhead=*/true, opsToMoveAfterIf,
+                            thenOperationsToYieldIndex) >
+          countMatchingOperands(ifOp, opToMove, elseOp, /*swap=*/false,
+                                /*lookAhead=*/true, opsToMoveAfterIf,
+                                thenOperationsToYieldIndex))
     std::swap(elseOperands[0], elseOperands[1]);
-  }
 
-  for (auto [thenOperand, elseOperand] :
-       llvm::zip_equal(thenOperands, elseOperands)) {
+  for (auto [index, operands] : llvm::enumerate(llvm::zip_equal(
+           operandIf.getDefiningOp()->getOperands(), elseOperands))) {
+    auto [thenOperand, elseOperand] = operands;
     newresults.push_back(checkOperands(
         ifOp, thenOperand, elseOperand, opsToMoveAfterIf, ifYieldOperands,
         elseYieldOperands, thenOperationsToYieldIndex, rewriter));
