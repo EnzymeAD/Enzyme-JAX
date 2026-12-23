@@ -142,3 +142,57 @@ tt.func @forward(%a: tensor<16x32xf16>, %b: tensor<32x64xf16>, %n: i32) -> tenso
   }
   tt.return %r : tensor<16x64xf32>
 }
+
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=gated_pair tensor-core-reduce=true" | FileCheck %s --check-prefix=PAIR
+// A value loop and a key loop accumulate dBeta. The narrow sum and
+// gated product are also used for dV and dK, respectively.
+// PAIR-LABEL: tt.func @gated_pair(
+// PAIR: %[[V:.*]]:2 = scf.for {{.*}} -> (tensor<16x16xf32>, tensor<16x16xf16>)
+// PAIR: %[[VD0:.*]] = tt.dot %arg0, %arg1,
+// PAIR: %[[VD1:.*]] = tt.dot %arg1, %arg0,
+// PAIR: %[[NARROW:.*]] = arith.addf {{.*}} : tensor<16x16xf16>
+// PAIR: arith.addf %[[VD0]], %[[VD1]] : tensor<16x16xf32>
+// PAIR: arith.mulf {{.*}} : tensor<16x16xf32>
+// PAIR: scf.yield {{.*}}, %[[NARROW]] : tensor<16x16xf32>, tensor<16x16xf16>
+// PAIR: %[[K:.*]]:2 = scf.for {{.*}} iter_args({{.*}} = %[[V]]#0, {{.*}}) -> (tensor<16x16xf32>, tensor<16x16xf16>)
+// PAIR: %[[KD0:.*]] = tt.dot %arg0, %arg1,
+// PAIR: %[[KD1:.*]] = tt.dot %arg1, %arg0,
+// PAIR: arith.mulf %arg2, {{.*}} : tensor<16x16xf32>
+// PAIR: %[[LOW:.*]] = arith.truncf {{.*}} : tensor<16x16xf32> to tensor<16x16xf16>
+// PAIR: %[[HIGH:.*]] = arith.addf %[[KD0]], %[[KD1]] : tensor<16x16xf32>
+// PAIR: arith.mulf %arg2, %[[HIGH]] : tensor<16x16xf32>
+// PAIR: arith.mulf {{.*}} : tensor<16x16xf32>
+// PAIR: scf.yield {{.*}}, %[[LOW]] : tensor<16x16xf32>, tensor<16x16xf16>
+// PAIR: arith.truncf %[[K]]#0
+// PAIR: tt.return {{.*}}, %[[V]]#1, %[[K]]#1
+tt.func @gated_pair(%a: tensor<16x16xf16>, %b: tensor<16x16xf16>, %gate: tensor<16x16xf32>, %n: index) -> (tensor<16x16xf16>, tensor<16x16xf16>, tensor<16x16xf16>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %zero = arith.constant dense<0.0> : tensor<16x16xf32>
+  %x = arith.extf %a : tensor<16x16xf16> to tensor<16x16xf32>
+  %y = arith.extf %b : tensor<16x16xf16> to tensor<16x16xf32>
+  %v:2 = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %a, %other = %b) -> (tensor<16x16xf16>, tensor<16x16xf16>) {
+    %d0 = tt.dot %x, %y, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+    %d1 = tt.dot %y, %x, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+    %t0 = arith.truncf %d0 : tensor<16x16xf32> to tensor<16x16xf16>
+    %t1 = arith.truncf %d1 : tensor<16x16xf32> to tensor<16x16xf16>
+    %sum = arith.addf %t0, %t1 : tensor<16x16xf16>
+    %dv = arith.mulf %sum, %a : tensor<16x16xf16>
+    %next = arith.addf %acc, %dv : tensor<16x16xf16>
+    scf.yield %next, %sum : tensor<16x16xf16>, tensor<16x16xf16>
+  }
+  %k:2 = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %v#0, %other = %b) -> (tensor<16x16xf16>, tensor<16x16xf16>) {
+    %d0 = tt.dot %x, %y, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+    %d1 = tt.dot %y, %x, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+    %t0 = arith.truncf %d0 : tensor<16x16xf32> to tensor<16x16xf16>
+    %t1 = arith.truncf %d1 : tensor<16x16xf32> to tensor<16x16xf16>
+    %sum = arith.addf %t0, %t1 : tensor<16x16xf16>
+    %wide = arith.extf %sum : tensor<16x16xf16> to tensor<16x16xf32>
+    %decay = arith.mulf %gate, %wide : tensor<16x16xf32>
+    %low = arith.truncf %decay : tensor<16x16xf32> to tensor<16x16xf16>
+    %dk = arith.mulf %low, %b : tensor<16x16xf16>
+    %next = arith.addf %dk, %acc : tensor<16x16xf16>
+    scf.yield %next, %low : tensor<16x16xf16>, tensor<16x16xf16>
+  }
+  tt.return %k#0, %v#1, %k#1 : tensor<16x16xf16>, tensor<16x16xf16>, tensor<16x16xf16>
+}
