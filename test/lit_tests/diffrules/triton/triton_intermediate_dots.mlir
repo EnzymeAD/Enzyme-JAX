@@ -81,3 +81,48 @@ tt.func @shared(%a: tensor<16x16xf32>, %b: tensor<16x16xf16>, %n: i32) -> (tenso
   }
   tt.return %r#0, %r#1 : tensor<16x16xf32>, tensor<16x16xf16>
 }
+
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=peeled tensor-core-reduce=true" | FileCheck %s --check-prefix=PEELED
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=standalone tensor-core-reduce=true" | FileCheck %s --check-prefix=STANDALONE
+
+// The diagonal was folded into the entry block. Its score feeds the first
+// dQ contribution, which initializes the remaining sum directly.
+// PEELED-LABEL: tt.func @peeled(
+// PEELED: %[[S:.*]] = tt.dot {{.*}}, %arg1, {{.*}} : tensor<16x16xf16> * tensor<16x16xf16>
+// PEELED: %[[DS:.*]] = arith.addf %[[S]], %arg2
+// PEELED: %[[LO:.*]] = arith.truncf %[[DS]]
+// PEELED: %[[DQ:.*]] = tt.dot %[[LO]], %arg1, {{.*}} : tensor<16x16xf16> * tensor<16x16xf16>
+// PEELED-NOT: arith.truncf
+// PEELED: scf.for {{.*}} iter_args({{.*}} = %[[DQ]])
+tt.func @peeled(%do: tensor<16x16xf32>, %v: tensor<16x16xf16>, %dz: tensor<16x16xf32>, %n: i32) -> tensor<16x16xf32> {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %zero = arith.constant dense<0.0> : tensor<16x16xf32>
+  %vf = arith.extf %v : tensor<16x16xf16> to tensor<16x16xf32>
+  %s = tt.dot %do, %vf, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+  %s16 = arith.truncf %s : tensor<16x16xf32> to tensor<16x16xf16>
+  %s32 = arith.extf %s16 : tensor<16x16xf16> to tensor<16x16xf32>
+  %ds = arith.addf %s32, %dz : tensor<16x16xf32>
+  %dq = tt.dot %ds, %vf, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+  %lo = arith.truncf %dq : tensor<16x16xf32> to tensor<16x16xf16>
+  %wide = arith.extf %lo : tensor<16x16xf16> to tensor<16x16xf32>
+  %r = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %wide) -> (tensor<16x16xf32>) : i32 {
+    %next = arith.addf %acc, %dz : tensor<16x16xf32>
+    scf.yield %next : tensor<16x16xf32>
+  }
+  tt.return %r : tensor<16x16xf32>
+}
+
+// STANDALONE-LABEL: tt.func @standalone(
+// STANDALONE: %[[D:.*]] = tt.dot {{.*}} : tensor<16x16xf32> * tensor<16x16xf32>
+// STANDALONE: %[[T:.*]] = arith.truncf %[[D]]
+// STANDALONE: arith.extf %[[T]]
+tt.func @standalone(%a: tensor<16x16xf32>, %b: tensor<16x16xf16>, %c: tensor<16x16xf32>) -> tensor<16x16xf32> {
+  %zero = arith.constant dense<0.0> : tensor<16x16xf32>
+  %bf = arith.extf %b : tensor<16x16xf16> to tensor<16x16xf32>
+  %d = tt.dot %a, %bf, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+  %lo = arith.truncf %d : tensor<16x16xf32> to tensor<16x16xf16>
+  %wide = arith.extf %lo : tensor<16x16xf16> to tensor<16x16xf32>
+  %out = arith.addf %wide, %c : tensor<16x16xf32>
+  tt.return %out : tensor<16x16xf32>
+}
