@@ -24,7 +24,9 @@
 #include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeTritonPatterns.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/Support/MathExtras.h"
 #include <limits>
 #endif
 
@@ -127,11 +129,13 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
 
   RemoveTritonAtomics(MLIRContext *ctx, StringRef function,
                       ArrayRef<int64_t> gradientArgs, ArrayRef<int64_t> grid,
-                      ArrayRef<int64_t> zeroedArgs, bool fp32AtomicFtz,
-                      bool cudaAtomicAdd, PatternBenefit benefit)
+                      ArrayRef<int64_t> constants, ArrayRef<int64_t> zeroedArgs,
+                      bool fp32AtomicFtz, bool cudaAtomicAdd,
+                      PatternBenefit benefit)
       : OpRewritePattern(ctx, benefit), function(function),
         gradients(gradientArgs), zeroedArgs(zeroedArgs), grid(grid),
-        fp32AtomicFtz(fp32AtomicFtz), cudaAtomicAdd(cudaAtomicAdd) {}
+        constants(constants), fp32AtomicFtz(fp32AtomicFtz),
+        cudaAtomicAdd(cudaAtomicAdd) {}
 
   LogicalResult matchAndRewrite(tt::AtomicRMWOp op,
                                 PatternRewriter &rewriter) const override {
@@ -167,7 +171,7 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
     if (grid.empty()) {
       if (op->getBlock() != arg.getOwner() || !isUniqueRow(op, arg))
         return failure();
-    } else if (!enzyme::hasUniqueTritonWriters(updates, arg, grid, {})) {
+    } else if (!enzyme::hasUniqueTritonWriters(updates, arg, grid, constants)) {
       return failure();
     }
 
@@ -318,7 +322,7 @@ private:
   }
 
   std::string function;
-  SmallVector<int64_t> gradients, zeroedArgs, widthArgs, grid;
+  SmallVector<int64_t> gradients, zeroedArgs, widthArgs, grid, constants;
   int64_t rowWidth = 0, columnTiles = 0;
   bool fp32AtomicFtz, cudaAtomicAdd = false;
 };
@@ -565,11 +569,12 @@ void addStoreZeroedGradient(RewritePatternSet &patterns, StringRef function,
 void addRemoveTritonAtomics(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> gradientArgs,
                             ArrayRef<int64_t> gradientGrid,
+                            ArrayRef<int64_t> gradientConstants,
                             ArrayRef<int64_t> zeroedArgs, bool fp32AtomicFtz,
                             bool cudaAtomicAdd, PatternBenefit benefit) {
-  patterns.add<RemoveTritonAtomics>(patterns.getContext(), function,
-                                    gradientArgs, gradientGrid, zeroedArgs,
-                                    fp32AtomicFtz, cudaAtomicAdd, benefit);
+  patterns.add<RemoveTritonAtomics>(
+      patterns.getContext(), function, gradientArgs, gradientGrid,
+      gradientConstants, zeroedArgs, fp32AtomicFtz, cudaAtomicAdd, benefit);
 }
 void addReplayImmutableLoad(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> readonlyArgs,
@@ -608,13 +613,26 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
     enzyme::addReplayImmutableLoad(patterns, fn.getName(), options.readonlyArgs,
                                    options.noaliasArgs);
 
-  bool tiled = !options.gradientArgs.empty() || !options.gradientGrid.empty();
+  bool tiled = !options.gradientArgs.empty() || !options.gradientGrid.empty() ||
+               !options.gradientConstants.empty();
   if (tiled) {
     if (options.gradientArgs.empty() || options.gradientGrid.size() != 3 ||
         llvm::any_of(options.gradientGrid,
                      [](int64_t n) { return n <= 0 || n > INT32_MAX; }))
       return fn.emitError(
           "gradient-args requires three positive i32 gradient-grid bounds");
+    if (options.gradientConstants.size() % 2)
+      return fn.emitError("gradient-constants requires index/value pairs");
+    llvm::SmallDenseSet<int64_t> seen;
+    for (size_t i = 0; i < options.gradientConstants.size(); i += 2) {
+      int64_t index = options.gradientConstants[i];
+      if (index < 0 || index >= fn.getNumArguments() ||
+          !fn.getArgument(index).getType().isInteger(32) ||
+          !llvm::isInt<32>(options.gradientConstants[i + 1]) ||
+          !seen.insert(index).second)
+        return fn.emitError("expected a unique i32 gradient constant at index ")
+               << index;
+    }
     for (int64_t index : options.gradientArgs)
       if (index < 0 || index >= fn.getNumArguments() ||
           !isa<tt::PointerType>(fn.getArgument(index).getType()))
@@ -624,7 +642,8 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
         return fn.emitError("zeroed-args must be a subset of gradient-args");
     enzyme::addRemoveTritonAtomics(
         patterns, fn.getName(), options.gradientArgs, options.gradientGrid,
-        options.zeroedArgs, options.fp32AtomicFtz, options.cudaAtomicAdd);
+        options.gradientConstants, options.zeroedArgs, options.fp32AtomicFtz,
+        options.cudaAtomicAdd);
   }
   // One kernel may use runtime strides for a subset of its gradients.
   // Register both proofs when the launcher supplies both sets of facts.
@@ -692,7 +711,8 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     return run(fn);
   }
 
-  if (!options.gradientArgs.empty() || !options.gradientGrid.empty())
+  if (!options.gradientArgs.empty() || !options.gradientGrid.empty() ||
+      !options.gradientConstants.empty())
     return module.emitError("gradient-args requires a function name");
 
   if (!options.zeroedArgs.empty())
@@ -732,6 +752,8 @@ struct EnzymeTritonOptPass final
     options.noaliasArgs.assign(noaliasArgs.begin(), noaliasArgs.end());
     options.gradientArgs.assign(gradientArgs.begin(), gradientArgs.end());
     options.gradientGrid.assign(gradientGrid.begin(), gradientGrid.end());
+    options.gradientConstants.assign(gradientConstants.begin(),
+                                     gradientConstants.end());
     options.cudaAtomicAdd = cudaAtomicAdd;
     options.zeroedArgs.assign(zeroedArgs.begin(), zeroedArgs.end());
     options.widthArgs.assign(widthArgs.begin(), widthArgs.end());

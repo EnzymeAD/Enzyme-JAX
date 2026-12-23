@@ -1792,9 +1792,10 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     upper bounds on the number of programs along x, y and z. Each pointer
     in gradient-args denotes a disjoint allocation. All accesses through
     kernel arguments must stay within their respective storage. Only
-    entries in zeroed-args are known to start at positive zero. Prove
-    exclusive access over programs and active tile elements before
-    replacing a relaxed add with a masked store. On NVIDIA targets,
+    entries in zeroed-args are known to start at positive zero. Optional
+    gradient-constants are pairs of ABI indices and exact i32 launch values.
+    Prove exclusive access across programs, loop iterations, update sites
+    and active tile elements before using a masked store. On NVIDIA targets
     cuda-atomic-add with fp32-atomic-ftz also permits a masked load,
     non-contracting FP32 add and store for prefilled accumulators.
 
@@ -1838,6 +1839,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
                "Disjoint gradient pointer arguments to check for unique writers">,
     ListOption<"gradientGrid", "gradient-grid", "int64_t",
                "Upper bounds on the three launch dimensions (x,y,z)">,
+    ListOption<"gradientConstants", "gradient-constants", "int64_t",
+               "Pairs of argument indices and exact i32 values for the writer proof">,
     Option<"cudaAtomicAdd", "cuda-atomic-add", "bool", "false",
            "Allow PTX for non-contracting updates of private FP32 gradients">,
     ListOption<"zeroedArgs", "zeroed-args", "int64_t",
