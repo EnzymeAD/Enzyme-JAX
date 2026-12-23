@@ -65,7 +65,7 @@ struct Update {
 };
 
 // Try one gradient at a time. A destination must have exactly one update
-// in this loop and at most one other update in an earlier diagonal loop.
+// in this loop and at most one other update for the preceding diagonal.
 static std::optional<Schedule>
 matchUpdate(Update &update, ArrayRef<int64_t> gradients, ArrayRef<int64_t> grid,
             ArrayRef<int64_t> constants, ArrayRef<int64_t> zeroed, bool cuda) {
@@ -140,8 +140,10 @@ static void split(IRRewriter &b, scf::ForOp loop, scf::ForOp diagonal,
   Value first = p;
   Value r, iv = loop.getInductionVar();
   IRMapping owner;
-  if (diagonal) {
-    r = diagonal.getInductionVar();
+  bool hasDiagonal = bool(updates.front().diagonal);
+  if (hasDiagonal) {
+    if (diagonal)
+      r = diagonal.getInductionVar();
     first = arith::AddIOp::create(b, loc, p, one);
   } else {
     owner.map(iv, oldIV(b, loc, schedule, p, p, {}, p, iv.getType()));
@@ -150,7 +152,7 @@ static void split(IRRewriter &b, scf::ForOp loop, scf::ForOp diagonal,
 
   SmallVector<Value> ptrs, masks, init;
   for (auto update : updates) {
-    auto site = diagonal ? update.diagonal : update.atomic;
+    auto site = hasDiagonal ? update.diagonal : update.atomic;
     Value ptr = owner.lookupOrDefault(site.getPtr());
     Value mask = owner.lookupOrDefault(site.getMask());
     ptrs.push_back(ptr);
@@ -160,7 +162,7 @@ static void split(IRRewriter &b, scf::ForOp loop, scf::ForOp diagonal,
     Value acc = zero;
     if (!update.fresh)
       acc = tt::LoadOp::create(b, loc, ptr, mask, mask ? zero : Value());
-    if (diagonal)
+    if (hasDiagonal)
       acc = arith::AddFOp::create(b, loc, acc, site.getVal());
     init.push_back(acc);
   }
@@ -208,15 +210,18 @@ void mlir::enzyme::splitTritonAtomicReductions(
       if (!candidate)
         continue;
       auto diag = update.diagonal
-                      ? cast<scf::ForOp>(update.diagonal->getParentOp())
+                      ? dyn_cast<scf::ForOp>(update.diagonal->getParentOp())
                       : scf::ForOp();
-      if (schedule && (diag != diagonal || schedule->axis != candidate->axis ||
-                       schedule->reverse != candidate->reverse))
+      if (schedule &&
+          (diag != diagonal ||
+           bool(updates.front().diagonal) != bool(update.diagonal) ||
+           schedule->axis != candidate->axis ||
+           schedule->reverse != candidate->reverse))
         continue;
       Slice values, pointers;
       if (!collect(op.getVal(), loop, immutable, values) ||
-          (!diag && (!collect(op.getPtr(), loop, {}, pointers) ||
-                     !collect(op.getMask(), loop, {}, pointers))))
+          (!update.diagonal && (!collect(op.getPtr(), loop, {}, pointers) ||
+                                !collect(op.getMask(), loop, {}, pointers))))
         continue;
       contributions.insert(values.begin(), values.end());
       address.insert(pointers.begin(), pointers.end());
