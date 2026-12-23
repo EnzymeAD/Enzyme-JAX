@@ -180,6 +180,19 @@ struct Reduction {
   }
 };
 
+// Lift trunc(dot) + seed to the dot's result type, preserving operand order.
+static Value widenDotSum(PatternRewriter &rewriter, arith::AddFOp add,
+                         arith::TruncFOp trunc) {
+  rewriter.setInsertionPoint(add);
+  Value dot = trunc.getIn();
+  bool left = add.getLhs() == trunc;
+  Value seed = left ? add.getRhs() : add.getLhs();
+  Value wide =
+      arith::ExtFOp::create(rewriter, add.getLoc(), dot.getType(), seed);
+  return arith::AddFOp::create(rewriter, add.getLoc(), left ? dot : wide,
+                               left ? wide : dot, add.getFastmath());
+}
+
 static bool isGradientAdd(tt::AtomicRMWOp op, ArrayRef<int64_t> gradients) {
   if (op.getAtomicRmwOp() != tt::RMWOp::FADD ||
       op.getSem() != tt::MemSemantic::RELAXED ||
@@ -207,6 +220,45 @@ struct NarrowAtomicDot : OpRewritePattern<tt::AtomicRMWOp> {
     return {};
   }
 
+  // In a recurrent pullback the scaled contribution can first be added
+  // to the incoming seed. The sum can also feed the next pair of dots.
+  bool feedsGradient(arith::MulFOp mul, Type elem) const {
+    if (!mul->hasOneUse())
+      return false;
+    Value value = mul;
+    if (auto add = dyn_cast<arith::AddFOp>(*mul->getUsers().begin())) {
+      Value seed = add.getLhs() == value ? add.getRhs() : add.getLhs();
+      if (add.getRoundingmode() || !promotedFrom(seed, elem))
+        return false;
+      value = add;
+    }
+    for (Operation *user : value.getUsers()) {
+      auto low = dyn_cast<arith::TruncFOp>(user);
+      if (!low || !low->hasOneUse() || low.getRoundingmode() ||
+          getElementTypeOrSelf(low.getType()) != elem)
+        continue;
+      auto atomic = dyn_cast<tt::AtomicRMWOp>(*low->getUsers().begin());
+      if (atomic && isGradientAdd(atomic, gradients))
+        return true;
+    }
+    return false;
+  }
+
+  // Match the other product of the same pullback. The common adjoint
+  // appears on opposite sides of the two dots.
+  static arith::TruncFOp partnerResult(Operation *user, tt::DotOp first,
+                                       Value shared, Type elem) {
+    auto dot = dyn_cast<tt::DotOp>(user);
+    if (!dot || (dot.getA() == shared) == (first.getA() == shared) ||
+        !Reduction::matchDot(dot, first->getBlock(), elem, /*shared=*/false))
+      return {};
+    auto trunc = dyn_cast<arith::TruncFOp>(*dot->getUsers().begin());
+    if (!trunc || !trunc->hasOneUse() || trunc.getRoundingmode() ||
+        getElementTypeOrSelf(trunc.getType()) != elem)
+      return {};
+    return trunc;
+  }
+
   // A scan can use the same FP32 state in two gradient products:
   //   dK += state @ V.T
   //   dV += scale * (K.T @ state)
@@ -214,14 +266,10 @@ struct NarrowAtomicDot : OpRewritePattern<tt::AtomicRMWOp> {
   bool narrowScaledPartner(PatternRewriter &rewriter, tt::DotOp first,
                            Value state, Type elem) const {
     for (Operation *user : state.getUsers()) {
-      auto dot = dyn_cast<tt::DotOp>(user);
-      if (!dot || (dot.getA() == state) == (first.getA() == state) ||
-          !Reduction::matchDot(dot, first->getBlock(), elem, /*shared=*/false))
+      auto trunc = partnerResult(user, first, state, elem);
+      if (!trunc)
         continue;
-      auto trunc = dyn_cast<arith::TruncFOp>(*dot->getUsers().begin());
-      if (!trunc || !trunc->hasOneUse() || trunc.getRoundingmode() ||
-          getElementTypeOrSelf(trunc.getType()) != elem)
-        continue;
+      auto dot = trunc.getIn().getDefiningOp<tt::DotOp>();
       auto ext = dyn_cast<arith::ExtFOp>(*trunc->getUsers().begin());
       if (!ext || ext.getType() != dot.getType())
         continue;
@@ -233,15 +281,7 @@ struct NarrowAtomicDot : OpRewritePattern<tt::AtomicRMWOp> {
         auto mul = dyn_cast<arith::MulFOp>(use);
         if (!mul || mul.getRoundingmode())
           return false;
-        if (!mul->hasOneUse())
-          continue;
-        auto low = dyn_cast<arith::TruncFOp>(*mul->getUsers().begin());
-        if (!low || !low->hasOneUse() || low.getRoundingmode() ||
-            low.getType() != trunc.getType())
-          continue;
-        auto atomic = dyn_cast<tt::AtomicRMWOp>(*low->getUsers().begin());
-        if (atomic && isGradientAdd(atomic, gradients))
-          feedsUpdate = true;
+        feedsUpdate |= feedsGradient(mul, elem);
       }
       if (!feedsUpdate)
         continue;
@@ -250,6 +290,49 @@ struct NarrowAtomicDot : OpRewritePattern<tt::AtomicRMWOp> {
       return true;
     }
     return false;
+  }
+
+  // The other pair in a recurrent pullback has an intermediate adjoint:
+  //   dW += grad @ H.T
+  //   state' = scale * state + (W.T @ grad + seed)
+  // Widen the inner sum only when it feeds the same FP32 loop carry.
+  static void narrowCarryPartner(PatternRewriter &rewriter, tt::DotOp first,
+                                 Type elem) {
+    auto loop = dyn_cast<scf::ForOp>(first->getParentOp());
+    if (!loop)
+      return;
+    Value grad = promotedFrom(first.getA(), elem) ? first.getB() : first.getA();
+    if (promotedFrom(grad, elem))
+      return;
+
+    for (Operation *user : grad.getUsers()) {
+      auto trunc = partnerResult(user, first, grad, elem);
+      if (!trunc)
+        continue;
+      auto sum = dyn_cast<arith::AddFOp>(*trunc->getUsers().begin());
+      if (!sum || !sum->hasOneUse() || sum.getRoundingmode())
+        continue;
+      auto ext = dyn_cast<arith::ExtFOp>(*sum->getUsers().begin());
+      if (!ext || !ext->hasOneUse() || ext.getType() != trunc.getIn().getType())
+        continue;
+      auto next = dyn_cast<arith::AddFOp>(*ext->getUsers().begin());
+      if (!next || !next->hasOneUse() || next.getRoundingmode())
+        continue;
+      OpOperand &use = *next->getUses().begin();
+      if (use.getOwner() != loop.getBody()->getTerminator())
+        continue;
+      Value state = loop.getRegionIterArg(use.getOperandNumber());
+      Value scaled = next.getLhs() == ext ? next.getRhs() : next.getLhs();
+      auto mul = scaled.getDefiningOp<arith::MulFOp>();
+      if (!mul || (mul.getLhs() != state && mul.getRhs() != state))
+        continue;
+
+      auto dot = trunc.getIn().getDefiningOp<tt::DotOp>();
+      Reduction::narrowInputs(rewriter, dot, elem);
+      rewriter.replaceAllUsesWith(ext.getResult(),
+                                  widenDotSum(rewriter, sum, trunc));
+      return;
+    }
   }
 
   LogicalResult matchAndRewrite(tt::AtomicRMWOp op,
@@ -286,11 +369,15 @@ struct NarrowAtomicDot : OpRewritePattern<tt::AtomicRMWOp> {
       return failure();
     }
 
-    if (sum && carriedInput(second))
-      return failure();
-    if (Value state = carriedInput(first))
-      if (ext || !narrowScaledPartner(rewriter, first, state, elem))
+    if (sum) {
+      if (carriedInput(first) || carriedInput(second))
         return failure();
+    } else if (Value state = carriedInput(first)) {
+      if (!narrowScaledPartner(rewriter, first, state, elem))
+        return failure();
+    } else if (ext) {
+      narrowCarryPartner(rewriter, first, elem);
+    }
 
     Reduction::narrowInputs(rewriter, first, elem);
     // A half-precision destination still needs its final rounding.
@@ -411,13 +498,7 @@ struct NarrowIntermediateDot : OpRewritePattern<arith::ExtFOp> {
       rewriter.replaceOp(ext, dot.getResult());
       return success();
     }
-    rewriter.setInsertionPoint(ext);
-    bool left = add.getLhs() == term;
-    Value old = left ? add.getRhs() : add.getLhs();
-    old = arith::ExtFOp::create(rewriter, add.getLoc(), ext.getType(), old);
-    Value wide = dot.getResult();
-    rewriter.replaceOpWithNewOp<arith::AddFOp>(
-        ext, left ? wide : old, left ? old : wide, add.getFastmath());
+    rewriter.replaceOp(ext, widenDotSum(rewriter, add, trunc));
     return success();
   }
 
