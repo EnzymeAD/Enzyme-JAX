@@ -70,6 +70,94 @@ struct FoldExpandedSum : OpRewritePattern<tt::ReduceOp> {
   }
 };
 
+// A broadcast pullback can accumulate a matrix across several tiles only
+// to sum each row at the end. Carry the row sums instead. For example,
+// dBeta can accumulate contributions from two successive V and K loops.
+struct ReduceLoopRows : OpRewritePattern<tt::ReduceOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tt::ReduceOp sum,
+                                PatternRewriter &rewriter) const override {
+    auto combine = dyn_cast_or_null<arith::AddFOp>(sum.getSingleCombiner());
+    if (!combine || combine.getRoundingmode() || sum.getAxis() != 1 ||
+        sum.getRegion().front().getOperations().size() != 2)
+      return failure();
+    Value value = sum.getOperand(0);
+    auto type = cast<RankedTensorType>(value.getType());
+    if (type.getRank() != 2 || !type.hasStaticShape() || type.getEncoding() ||
+        !type.getElementType().isF32() || type.getDimSize(1) <= 1)
+      return failure();
+
+    // Each iteration now pays for a reduction. Bound that cost over the
+    // whole chain, including loops whose result initializes another loop.
+    constexpr unsigned maxTiles = 4;
+    unsigned tiles = 0;
+    SmallVector<std::pair<scf::ForOp, unsigned>, 2> chain;
+    while (auto loop = value.getDefiningOp<scf::ForOp>()) {
+      if (loop->getBlock() != sum->getBlock() || !value.hasOneUse())
+        return failure();
+      auto trips = loop.getStaticTripCount();
+      if (!trips || trips->isZero() || trips->ugt(maxTiles - tiles))
+        return failure();
+      tiles += trips->getZExtValue();
+
+      unsigned i = cast<OpResult>(value).getResultNumber();
+      Value acc = loop.getRegionIterArg(i);
+      auto add = loop.getBody()
+                     ->getTerminator()
+                     ->getOperand(i)
+                     .getDefiningOp<arith::AddFOp>();
+      // The tile cannot depend on this accumulator and no other use
+      // may observe the matrix or its intermediate values.
+      if (!add || !add->hasOneUse() || !acc.hasOneUse() ||
+          (add.getLhs() != acc && add.getRhs() != acc) ||
+          add.getRoundingmode() ||
+          !arith::bitEnumContainsAll(add.getFastmath(),
+                                     arith::FastMathFlags::reassoc))
+        return failure();
+      chain.emplace_back(loop, i);
+      value = loop.getInitArgs()[i];
+    }
+    if (tiles < 2 || !matchPattern(value, m_PosZeroFloat()))
+      return failure();
+
+    // All links have been checked. Change only the selected iter_arg
+    // and leave other reductions and memory operations in their order.
+    rewriter.setInsertionPoint(chain.back().first);
+    Type row = sum->getResult(0).getType();
+    Value partial = arith::ConstantOp::create(rewriter, sum.getLoc(),
+                                              rewriter.getZeroAttr(row));
+    for (auto [loop, i] : llvm::reverse(chain)) {
+      rewriter.setInsertionPoint(loop);
+      SmallVector<Value> init(loop.getInitArgs());
+      init[i] = partial;
+      auto next =
+          scf::ForOp::create(rewriter, loop.getLoc(), loop.getLowerBound(),
+                             loop.getUpperBound(), loop.getStep(), init);
+      next->setAttrs(loop->getAttrs());
+      rewriter.mergeBlocks(loop.getBody(), next.getBody(),
+                           next.getBody()->getArguments());
+
+      auto add = next.getBody()
+                     ->getTerminator()
+                     ->getOperand(i)
+                     .getDefiningOp<arith::AddFOp>();
+      Value acc = next.getRegionIterArg(i);
+      bool left = add.getLhs() == acc;
+      IRMapping mapping;
+      mapping.map(sum.getOperand(0), left ? add.getRhs() : add.getLhs());
+      rewriter.setInsertionPoint(add);
+      Value tile = rewriter.clone(*sum, mapping)->getResult(0);
+      rewriter.replaceOpWithNewOp<arith::AddFOp>(
+          add, left ? acc : tile, left ? tile : acc, add.getFastmath());
+      partial = next.getResult(i);
+      rewriter.replaceOp(loop, next.getResults());
+    }
+    rewriter.replaceOp(sum, partial);
+    return success();
+  }
+};
+
 // A transform descriptor can be populated before any payload is selected.
 // Resolve argument indices in the actual kernel when matching the pattern.
 static BlockArgument kernelArgument(Value ptr, StringRef function) {
@@ -687,6 +775,7 @@ using Options = enzyme::EnzymeTritonOptPassOptions;
 static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                             tt::FuncOp fn,
                                             const Options &options) {
+  patterns.add<ReduceLoopRows>(patterns.getContext());
   if (options.foldExpandedSum)
     enzyme::addFoldExpandedSum(patterns);
 
@@ -810,6 +899,8 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     }
     RewritePatternSet reductions(module.getContext());
     enzyme::addTensorCoreReduce(reductions, fn.getName());
+    // Widening a half-precision carry can expose another FP32 row sum.
+    reductions.add<ReduceLoopRows>(module.getContext());
     if (failed(applyPatternsGreedily(fn, std::move(reductions), config)))
       return fn.emitError("enzyme-triton-opt reductions did not converge");
     return success();
