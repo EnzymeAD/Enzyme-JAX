@@ -120,3 +120,42 @@ tt.func @conflicts(%p: !tt.ptr<bf16>, %q: !tt.ptr<bf16>, %r: !tt.ptr<bf16>, %n: 
   }
   tt.return
 }
+
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scan gradient-args=0 gradient-grid=1,1,1 gradient-constants=1,15 zeroed-args=0" | FileCheck %s --check-prefix=BOUND
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scan gradient-args=0 gradient-grid=1,1,1 zeroed-args=0" | FileCheck %s --check-prefix=UNKNOWN
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scan gradient-args=0 gradient-grid=2,1,1 gradient-constants=1,15 zeroed-args=0" | FileCheck %s --check-prefix=UNKNOWN
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scan gradient-args=0 gradient-grid=1,1,1 gradient-constants=1,2147483647 zeroed-args=0" | FileCheck %s --check-prefix=UNKNOWN
+// A reverse scan covers a partial final tile. The launch supplies T, and
+// the loop visits min(ceil(T / 4), 8) tiles in descending address order.
+// BOUND-LABEL: tt.func @scan(
+// BOUND-SAME: %arg0: !tt.ptr<bf16> {enzyme.written_elements = 15 : i64}
+// BOUND: scf.for
+// BOUND-NOT: tt.atomic_rmw
+// BOUND: tt.store
+// UNKNOWN-LABEL: tt.func @scan(
+// UNKNOWN-NOT: enzyme.written_elements
+// UNKNOWN: tt.atomic_rmw
+tt.func @scan(%p: !tt.ptr<bf16>, %t: i32, %grad: tensor<4xbf16>) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c3 = arith.constant 3 : i32
+  %c4 = arith.constant 4 : i32
+  %c8 = arith.constant 8 : i32
+  %rounded = arith.addi %t, %c3 : i32
+  %nt = arith.divsi %rounded, %c4 : i32
+  %end = arith.minsi %nt, %c8 : i32
+  %last = arith.subi %end, %c1 : i32
+  %lane = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32>
+  %base = tt.splat %p : !tt.ptr<bf16> -> tensor<4x!tt.ptr<bf16>>
+  %len = tt.splat %t : i32 -> tensor<4xi32>
+  scf.for %i = %c0 to %end step %c1 : i32 {
+    %j = arith.subi %last, %i : i32
+    %off = arith.muli %j, %c4 : i32
+    %x = tt.splat %off : i32 -> tensor<4xi32>
+    %position = arith.addi %x, %lane : tensor<4xi32>
+    %mask = arith.cmpi slt, %position, %len : tensor<4xi32>
+    %ptr = tt.addptr %base, %position : tensor<4x!tt.ptr<bf16>>, tensor<4xi32>
+    %a = tt.atomic_rmw fadd, relaxed, gpu, %ptr, %grad, %mask : (tensor<4x!tt.ptr<bf16>>, tensor<4xbf16>, tensor<4xi1>) -> tensor<4xbf16>
+  }
+  tt.return
+}
