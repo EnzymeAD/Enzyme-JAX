@@ -19,7 +19,7 @@ func.func @insert_unit_dims(%input: tensor<8xi64>) -> tensor<1x2x3xi64> {
   return %gather : tensor<1x2x3xi64>
 }
 // CHECK-LABEL: @insert_unit_dims
-// CHECK-NEXT: %[[SLICE:.*]] = stablehlo.slice %arg0 [1:5:2] : (tensor<8xi64>) -> tensor<2xi64>
+// CHECK-NEXT: %[[SLICE:.*]] = stablehlo.slice %arg0 [1:4:2] : (tensor<8xi64>) -> tensor<2xi64>
 // CHECK-NEXT: %[[BROADCAST:.*]] = stablehlo.broadcast_in_dim %[[SLICE]], dims = [1] : (tensor<2xi64>) -> tensor<1x2x3xi64>
 // CHECK-NEXT: return %[[BROADCAST]]
 

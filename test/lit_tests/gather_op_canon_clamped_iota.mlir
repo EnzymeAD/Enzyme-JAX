@@ -660,6 +660,54 @@ func.func @gather_folded_other_sharding(
 // CHECK: stablehlo.gather
 // CHECK-SAME: {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>}
 
+// Indices without a clamp, which the iota matcher reads too, take the clamped
+// path first: one column of a matrix is sliced in the layout of the matrix,
+// not out of its flattening, and the slice carries the gather's sharding.
+func.func @gather_column_keeps_layout(
+    %arg0: tensor<6x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>}) -> tensor<4xf32> {
+  %idx = stablehlo.constant dense<[[1, 3], [2, 3], [3, 3], [4, 3]]> : tensor<4x2xi64>
+  %0 = "stablehlo.gather"(%arg0, %idx) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0, 1],
+      index_vector_dim = 1,
+      start_index_map = [0, 1]
+    >,
+    slice_sizes = array<i64: 1, 1>
+  }> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<6x8xf32>, tensor<4x2xi64>) -> tensor<4xf32>
+  return %0 : tensor<4xf32>
+}
+
+// CHECK-LABEL: func.func @gather_column_keeps_layout
+// CHECK-SAME: (%[[INPUT:.+]]: tensor<6x8xf32>
+// CHECK-NOT: stablehlo.gather
+// CHECK: %[[SLICE:.+]] = stablehlo.slice %[[INPUT]] [1:5, 3:4] : (tensor<6x8xf32>) -> tensor<4x1xf32>
+// CHECK: %[[COLUMN:.+]] = stablehlo.reshape %[[SLICE]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<4x1xf32>) -> tensor<4xf32>
+// CHECK: return %[[COLUMN]] : tensor<4xf32>
+
+// -----
+
+// A strided run up to the end of the operand is one slice. The limit the iota
+// matcher gives it, 1 + 5 * 2, lies past the end, which that matcher reads as
+// indices for the gather to clamp.
+func.func @gather_strided_to_the_end(%x: tensor<10xf32>) -> tensor<5xf32> {
+  %idx = stablehlo.constant dense<[[1], [3], [5], [7], [9]]> : tensor<5x1xi64>
+  %g = "stablehlo.gather"(%x, %idx) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0],
+      start_index_map = [0],
+      index_vector_dim = 1
+    >,
+    indices_are_sorted = false,
+    slice_sizes = array<i64: 1>
+  }> : (tensor<10xf32>, tensor<5x1xi64>) -> tensor<5xf32>
+  return %g : tensor<5xf32>
+}
+
+// CHECK-LABEL: func.func @gather_strided_to_the_end
+// CHECK-SAME: (%[[INPUT:.+]]: tensor<10xf32>)
+// CHECK-NEXT: %[[SLICE:.+]] = stablehlo.slice %[[INPUT]] [1:10:2] : (tensor<10xf32>) -> tensor<5xf32>
+// CHECK-NEXT: return %[[SLICE]] : tensor<5xf32>
+
 // -----
 
 // Signed comparison on unsigned ui8 values with the sign bit set (128..131)

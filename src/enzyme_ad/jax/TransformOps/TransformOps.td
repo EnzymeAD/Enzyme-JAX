@@ -1971,6 +1971,11 @@ def ReorderElementwiseAndShapeOpPatterns : EnzymeHLOPatternOp<
   let patterns = ["ReorderElementwiseAndShapeOp"];
 }
 
+def ReorderElementwiseAndTransposePatterns : EnzymeHLOPatternOp<
+    "reorder_elementwise_and_transpose"> {
+  let patterns = ["ReorderElementwiseAndTranspose"];
+}
+
 def TransposeSimplifyPatterns : EnzymeHLOPatternOp<
     "transpose_simplify"> {
   let patterns = ["TransposeSimplify"];
