@@ -154,8 +154,7 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
       return failure();
 
     SmallVector<tt::AtomicRMWOp> updates;
-    if (findInvalidUse<tt::AtomicRMWOp>(arg, &updates) || updates.empty() ||
-        updates.front() != op)
+    if (findInvalidUse<tt::AtomicRMWOp>(arg, &updates) || updates.empty())
       return failure();
     for (auto site : updates)
       if (site.getAtomicRmwOp() != tt::RMWOp::FADD ||
@@ -168,6 +167,13 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
 
     auto fn = cast<tt::FuncOp>(arg.getOwner()->getParentOp());
     if (!hasOnlyKnownAccesses(fn, /*checkLoads=*/true))
+      return failure();
+    // Let the writer proof revisit the smaller tile. A single program
+    // may now own every address and need no atomic at all.
+    if (!grid.empty() && elem.isF32() &&
+        succeeded(reduceBroadcast(rewriter, op)))
+      return success();
+    if (updates.front() != op)
       return failure();
     if (grid.empty()) {
       if (op->getBlock() != arg.getOwner() || !isUniqueRow(op, arg))
@@ -182,6 +188,58 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
   }
 
 private:
+  // A broadcast repeats one gradient address along an entire tile axis.
+  // Sum the lanes locally only if the mask is uniform along that axis.
+  static LogicalResult reduceBroadcast(PatternRewriter &rewriter,
+                                       tt::AtomicRMWOp op) {
+    auto ptr = op.getPtr().getDefiningOp<tt::BroadcastOp>();
+    if (!ptr)
+      return failure();
+    auto src = ptr.getSrc().getType();
+    auto dst = ptr.getType();
+    if (src.getRank() < 2 || src.getEncoding() || dst.getEncoding())
+      return failure();
+    int axis = -1;
+    for (int i = 0; i < src.getRank(); ++i) {
+      if (src.getDimSize(i) == dst.getDimSize(i))
+        continue;
+      if (axis != -1 || src.getDimSize(i) != 1)
+        return failure();
+      axis = i;
+    }
+    if (axis == -1)
+      return failure();
+
+    Value mask;
+    if (op.getMask()) {
+      auto broadcast = op.getMask().getDefiningOp<tt::BroadcastOp>();
+      if (!broadcast ||
+          broadcast.getSrc().getType().getShape() != src.getShape())
+        return failure();
+      mask = broadcast.getSrc();
+    }
+
+    Location loc = op.getLoc();
+    auto sum =
+        tt::ReduceOp::create(rewriter, loc, ValueRange{op.getVal()}, axis);
+    {
+      OpBuilder::InsertionGuard guard(rewriter);
+      Type f32 = rewriter.getF32Type();
+      Block *body =
+          rewriter.createBlock(&sum.getRegion(), {}, {f32, f32}, {loc, loc});
+      Value total = arith::AddFOp::create(rewriter, loc, body->getArgument(0),
+                                          body->getArgument(1));
+      tt::ReduceReturnOp::create(rewriter, loc, ValueRange{total});
+    }
+    Value value =
+        tt::ExpandDimsOp::create(rewriter, loc, sum->getResult(0), axis);
+    tt::AtomicRMWOp::create(rewriter, loc, value.getType(), op.getAtomicRmwOp(),
+                            ptr.getSrc(), value, mask, op.getSem(),
+                            op.getScope());
+    rewriter.eraseOp(op);
+    return success();
+  }
+
   static void replaceUpdate(PatternRewriter &rewriter, tt::AtomicRMWOp op,
                             Type elem, bool fresh) {
     rewriter.setInsertionPoint(op);
