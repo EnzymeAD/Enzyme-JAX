@@ -16,8 +16,8 @@ void addFoldExpandedSum(RewritePatternSet &patterns,
                         PatternBenefit benefit = 1);
 void addDetachSoftmaxShift(RewritePatternSet &patterns,
                            PatternBenefit benefit = 1);
-void addNarrowDotInputs(RewritePatternSet &patterns, StringRef function,
-                        PatternBenefit benefit = 1);
+void addTensorCoreReduce(RewritePatternSet &patterns, StringRef function,
+                         PatternBenefit benefit = 1);
 void addStoreZeroedGradient(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> zeroedArgs,
                             ArrayRef<int64_t> widthArgs, int64_t rowWidth,
