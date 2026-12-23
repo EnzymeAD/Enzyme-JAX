@@ -152,3 +152,30 @@ func.func @rollback_shifted_cross_dim_aliases(
 // CHECK: %[[W:.+]] = stablehlo.slice %[[U]] [1:15, 0:16]
 // CHECK: %[[D:.+]] = stablehlo.dynamic_update_slice %arg2, %[[W]]
 // CHECK-NEXT: return %[[D]]
+
+// -----
+
+// Shifting rows changes the MultiSlice input but not its column windows.
+sdy.mesh @mesh = <["y"=2, "x"=2]>
+func.func @recompute_shifted_cross_dim_spmd_multislice(
+    %a: tensor<16x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {"x"}]>},
+    %b: tensor<16x14xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {"x"}]>}) -> tensor<16x14xf32> {
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  %mr0:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%a) {backend_config = "dimension=0,left_amount=1,right_amount=1,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {"x"}]>, <@mesh, [{"y"}, {"x"}]>, <@mesh, [{"y"}, {"x"}]>]>} : (tensor<16x16xf32>) -> (tensor<16x16xf32>, tensor<16x16xf32>, tensor<16x16xf32>)
+  %ms:3 = stablehlo.custom_call @_SPMDInternalOp_MultiSlice(%mr0#0) {backend_config = "dimension=1,amount=2,start_indices=[0, 0],limit_indices=[16, 14],strides=[1, 1],bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {"x"}]>, <@mesh, [{"y"}, {"x"}]>, <@mesh, [{"y"}, {"x"}]>]>} : (tensor<16x16xf32>) -> (tensor<16x14xf32>, tensor<16x14xf32>, tensor<16x14xf32>)
+  %s = stablehlo.slice %ms#2 [0:14, 0:14] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {"x"}]>]>} : (tensor<16x14xf32>) -> tensor<14x14xf32>
+  %u = stablehlo.negate %s {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {"x"}]>]>} : tensor<14x14xf32>
+  %d = stablehlo.dynamic_update_slice %b, %u, %c1, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {"x"}]>]>} : (tensor<16x14xf32>, tensor<14x14xf32>, tensor<i32>, tensor<i32>) -> tensor<16x14xf32>
+  return %d : tensor<16x14xf32>
+}
+
+// CHECK-LABEL: func.func @recompute_shifted_cross_dim_spmd_multislice
+// CHECK: %[[MR0:.+]]:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0)
+// CHECK-NOT: enzymexla.rotate
+// CHECK: %[[MS:.+]]:3 = stablehlo.custom_call @_SPMDInternalOp_MultiSlice(%[[MR0]]#1)
+// CHECK-SAME: limit_indices=[16, 14]
+// CHECK: %[[NEG:.+]] = stablehlo.negate %[[MS]]#2
+// CHECK: %[[W:.+]] = stablehlo.slice %[[NEG]] [1:15, 0:14]
+// CHECK: %[[D:.+]] = stablehlo.dynamic_update_slice %arg1, %[[W]]
+// CHECK-NEXT: return %[[D]]

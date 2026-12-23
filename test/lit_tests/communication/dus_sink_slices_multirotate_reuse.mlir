@@ -92,3 +92,24 @@ func.func @widen_cross_dim_enzymexla_multirotate(
 // CHECK: %[[W:.+]] = stablehlo.slice %[[ADD]] [1:15, 0:16]
 // CHECK: %[[D:.+]] = stablehlo.dynamic_update_slice %arg1, %[[W]]
 // CHECK-NEXT: return %[[D]]
+
+// -----
+
+// Shifting -7 by -1 reaches -8, the only available half turn.
+sdy.mesh @mesh = <["x"=2]>
+func.func @reuse_right_half_turn(%a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}, %b: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<16xf32> {
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  %mr:9 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%a) {backend_config = "dimension=0,left_amount=0,right_amount=8,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>, <@mesh, [{"x"}]>, <@mesh, [{"x"}]>, <@mesh, [{"x"}]>, <@mesh, [{"x"}]>, <@mesh, [{"x"}]>, <@mesh, [{"x"}]>, <@mesh, [{"x"}]>, <@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> (tensor<16xf32>, tensor<16xf32>, tensor<16xf32>, tensor<16xf32>, tensor<16xf32>, tensor<16xf32>, tensor<16xf32>, tensor<16xf32>, tensor<16xf32>)
+  %s = stablehlo.slice %mr#7 [0:13] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<13xf32>
+  %u = stablehlo.negate %s {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<13xf32>
+  %d = stablehlo.dynamic_update_slice %b, %u, %c1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>, tensor<13xf32>, tensor<i32>) -> tensor<16xf32>
+  return %d : tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @reuse_right_half_turn
+// CHECK: %[[MR:.+]]:9 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0)
+// CHECK-NOT: enzymexla.rotate
+// CHECK: %[[NEG:.+]] = stablehlo.negate %[[MR]]#8 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<16xf32>
+// CHECK: %[[W:.+]] = stablehlo.slice %[[NEG]] [1:14]
+// CHECK: %[[D:.+]] = stablehlo.dynamic_update_slice %arg1, %[[W]]
+// CHECK-NEXT: return %[[D]]

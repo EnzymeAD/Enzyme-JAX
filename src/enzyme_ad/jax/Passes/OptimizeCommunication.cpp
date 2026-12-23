@@ -5751,18 +5751,15 @@ static std::optional<MultiRotateInfo> matchMultiRotate(Value v) {
   return MultiRotateInfo{op, cc.getOperand(0), *ccDim, *left, *right, idx};
 }
 
-/// Returns the existing result of a same-dimension multi-rotate when shifting
-/// `info.resultIndex` by `(lo, hi)` (`lo + hi == 0`) lands within
-/// `[-rightAmount, leftAmount]`, or null otherwise.
+/// Returns the result equivalent to rotating the selected result by `amount`,
+/// or null if the multi-rotate does not provide it.
 static Value lookupMultiRotateShift(const MultiRotateInfo &info, int64_t extent,
-                                    int64_t lo, int64_t hi) {
-  if (lo + hi != 0)
-    return nullptr;
+                                    int64_t amount) {
   int64_t originalShift = info.leftAmount - info.resultIndex;
-  int64_t newAmount = (((originalShift - lo) % extent) + extent) % extent;
-  int64_t signedShift =
-      (newAmount <= extent / 2) ? newAmount : (newAmount - extent);
-  if (signedShift < -info.rightAmount || signedShift > info.leftAmount)
+  int64_t signedShift = ((originalShift + amount) % extent + extent) % extent;
+  if (signedShift > info.leftAmount)
+    signedShift -= extent;
+  if (signedShift < -info.rightAmount)
     return nullptr;
   return info.op->getResult(info.leftAmount - signedShift);
 }
@@ -5781,7 +5778,7 @@ static Value unwrapOrReuseRotate(Value &operand, int64_t &amount, int64_t dim,
       continue;
     }
     if (auto info = matchMultiRotate(operand); info && info->dimension == dim) {
-      if (Value hit = lookupMultiRotateShift(*info, extent, -amount, amount))
+      if (Value hit = lookupMultiRotateShift(*info, extent, amount))
         return hit;
       int64_t origShift = info->leftAmount - info->resultIndex;
       operand = info->input;
@@ -6247,6 +6244,16 @@ struct DUSSinkSlicesComm
       // operand on a shifted window rather than on a wider one.
       const bool shifted = lo < 0 || hi < 0;
       bool cacheByExtent = false;
+      auto finishMultiResult = [&](Operation *wide) {
+        wide = finish(wide->getResult(0)).getDefiningOp();
+        for (auto [oldResult, newResult] :
+             llvm::zip_equal(op->getResults(), wide->getResults()))
+          if (oldResult != v)
+            aliases.try_emplace(std::make_tuple(oldResult, dim, lo, hi),
+                                newResult);
+        cacheByExtent = true;
+        return wide->getResult(cast<OpResult>(v).getResultNumber());
+      };
       Value res;
       if (isa<stablehlo::ConstantOp, sdy::ConstantOp>(op)) {
         auto attr = cast<ElementsAttr>(op->getAttr("value"));
@@ -6317,12 +6324,11 @@ struct DUSSinkSlicesComm
         res = widenSlice(op, ms.getOperand(), dim, starts, limits,
                          ms.getStrides(), lo, hi);
       } else if (auto mr = dyn_cast<enzymexla::MultiRotateOp>(op)) {
-        int64_t idx = cast<OpResult>(v).getResultNumber();
         if (mr.getDimension() == dim) {
           auto info = matchMultiRotate(v);
-          if (!info)
+          if (!info || lo + hi != 0)
             return nullptr;
-          res = lookupMultiRotateShift(*info, ty.getDimSize(dim), lo, hi);
+          res = lookupMultiRotateShift(*info, extent, -lo);
           if (!res)
             return nullptr;
         } else {
@@ -6335,19 +6341,7 @@ struct DUSSinkSlicesComm
               mr.getRightAmount());
           if (auto shard = sdy::getShardingPerValue(mr))
             sdy::setShardings(nmr, shard);
-          Operation *nmrOp = nmr.getOperation();
-          if (Operation *existing = findExisting(nmrOp)) {
-            rewriter.eraseOp(nmrOp);
-            nmrOp = existing;
-          } else {
-            track(nmrOp->getResult(0));
-          }
-          for (auto [j, r] : llvm::enumerate(mr.getResults()))
-            if (static_cast<int64_t>(j) != idx)
-              aliases.try_emplace(std::make_tuple(r, dim, lo, hi),
-                                  nmrOp->getResult(j));
-          res = nmrOp->getResult(idx);
-          cacheByExtent = true;
+          res = finishMultiResult(nmr);
         }
       } else if (auto cc = dyn_cast<stablehlo::CustomCallOp>(op);
                  cc && cc.getNumOperands() == 1) {
@@ -6388,9 +6382,9 @@ struct DUSSinkSlicesComm
           }
           case SpmdInternalOpKind::MultiRotate: {
             auto info = matchMultiRotate(v);
-            if (!info)
+            if (!info || lo + hi != 0)
               return nullptr;
-            res = lookupMultiRotateShift(*info, ty.getDimSize(dim), lo, hi);
+            res = lookupMultiRotateShift(*info, extent, -lo);
             if (!res)
               return nullptr;
             break;
@@ -6437,20 +6431,7 @@ struct DUSSinkSlicesComm
                                  rewriter.getStringAttr(newCfg));
             else
               state.addAttribute(attr.getName(), attr.getValue());
-          Operation *ncc = rewriter.create(state);
-          if (Operation *existing = findExisting(ncc)) {
-            rewriter.eraseOp(ncc);
-            ncc = existing;
-          } else {
-            track(ncc->getResult(0));
-          }
-          // The other results are widened by the same call.
-          for (auto [j, r] : llvm::enumerate(cc.getResults()))
-            if ((int64_t)j != idx)
-              aliases.try_emplace(std::make_tuple(r, dim, lo, hi),
-                                  ncc->getResult(j));
-          res = ncc->getResult(idx);
-          cacheByExtent = true;
+          res = finishMultiResult(rewriter.create(state));
         }
       } else if (auto pad = dyn_cast<stablehlo::PadOp>(op)) {
         // A pad is not recomputed on a shifted window: the shifted copy would
