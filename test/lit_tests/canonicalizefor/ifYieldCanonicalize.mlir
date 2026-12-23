@@ -48,18 +48,12 @@ func.func @test_if_yield_movementdiff(%cond: i1, %a: i32, %b: i32) -> i32 {
 // CHECK-SAME:                                      %[[VAL_0:.*]]: i1,
 // CHECK-SAME:                                      %[[VAL_1:.*]]: i32,
 // CHECK-SAME:                                      %[[VAL_2:.*]]: i32) -> i32 {
-// CHECK:           %[[VAL_3:.*]]:2 = scf.if %[[VAL_0]] -> (i32, i32) {
-// CHECK:             %[[VAL_4:.*]] = arith.addi %[[VAL_1]], %[[VAL_2]] : i32
-// CHECK:             %[[VAL_5:.*]] = arith.subi %[[VAL_1]], %[[VAL_2]] : i32
-// CHECK:             scf.yield %[[VAL_4]], %[[VAL_5]] : i32, i32
-// CHECK:           } else {
-// CHECK:             %[[VAL_4:.*]] = arith.addi %[[VAL_1]], %[[VAL_2]] : i32
-// CHECK:             %[[VAL_5:.*]] = arith.subi %[[VAL_1]], %[[VAL_2]] : i32
-// CHECK:             scf.yield %[[VAL_5]], %[[VAL_4]] : i32, i32
-// CHECK:           }
-// CHECK:           %[[VAL_6:.*]] = arith.muli %[[VAL_3]]#0, %[[VAL_3]]#1 : i32
-// CHECK:           return %[[VAL_6]] : i32
-// CHECK:         }
+// CHECK-NOT:       scf.if
+// CHECK:           %[[VAL_3:.*]] = arith.addi %[[VAL_1]], %[[VAL_2]] : i32
+// CHECK-NEXT:      %[[VAL_4:.*]] = arith.subi %[[VAL_1]], %[[VAL_2]] : i32
+// CHECK-NEXT:      %[[VAL_5:.*]] = arith.muli %[[VAL_3]], %[[VAL_4]] : i32
+// CHECK-NEXT:      return %[[VAL_5]] : i32
+// CHECK-NEXT:    }
 
 func.func @test_if_yield_movement2(%cond: i1, %a: i32, %b: i32) -> i32 {
   %0 = scf.if %cond -> (i32) {
