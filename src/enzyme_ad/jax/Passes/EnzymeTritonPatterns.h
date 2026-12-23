@@ -11,7 +11,17 @@
 
 #include "mlir/IR/PatternMatch.h"
 
+namespace mlir::triton {
+class FuncOp;
+} // namespace mlir::triton
+
 namespace mlir::enzyme {
+void splitTritonAtomicReductions(triton::FuncOp fn,
+                                 ArrayRef<int64_t> gradientArgs,
+                                 ArrayRef<int64_t> grid,
+                                 ArrayRef<int64_t> constants,
+                                 ArrayRef<int64_t> zeroed,
+                                 ArrayRef<int64_t> immutable, bool cuda);
 void addFoldExpandedSum(RewritePatternSet &patterns,
                         PatternBenefit benefit = 1);
 void addDetachSoftmaxShift(RewritePatternSet &patterns,
