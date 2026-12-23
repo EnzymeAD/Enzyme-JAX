@@ -708,7 +708,7 @@ struct LowerJITPass
                                           : "enzymexla_compile_cpu");
       if (usesStream && !hasReturn &&
           op->hasAttr(kCommandBufferCompatibleAttrName))
-        target = "enzyme_compile_gpu_with_command_buffer";
+        target = "enzymexla_compile_gpu_with_command_buffer";
       Operation *replacement = stablehlo::CustomCallOp::create(
           rewriter, op.getLoc(), op.getResultTypes(), op.getInputs(),
           rewriter.getStringAttr(target),
