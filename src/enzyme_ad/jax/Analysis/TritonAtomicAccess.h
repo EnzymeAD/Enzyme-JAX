@@ -13,10 +13,11 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 namespace mlir::enzyme {
-// Check a single update site, including its active lanes. The caller proves
-// that the base allocation is private and the site executes once per program.
-bool hasUniqueTritonWriters(triton::AtomicRMWOp op, BlockArgument base,
-                            ArrayRef<int64_t> grid);
+// The caller supplies every access to a disjoint gradient allocation.
+// Check for collisions within and between sites, including loop iterations.
+bool hasUniqueTritonWriters(ArrayRef<triton::AtomicRMWOp> updates,
+                            BlockArgument base, ArrayRef<int64_t> grid,
+                            ArrayRef<int64_t> gradientConstants);
 } // namespace mlir::enzyme
 
 #endif
