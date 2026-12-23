@@ -180,6 +180,17 @@ struct Reduction {
   }
 };
 
+static bool isGradientAdd(tt::AtomicRMWOp op, ArrayRef<int64_t> gradients) {
+  if (op.getAtomicRmwOp() != tt::RMWOp::FADD ||
+      op.getSem() != tt::MemSemantic::RELAXED ||
+      op.getScope() != tt::MemSyncScope::GPU || !op->use_empty())
+    return false;
+  auto arg =
+      dyn_cast<BlockArgument>(enzyme::triton_detail::pointerRoot(op.getPtr()));
+  return arg && isa<tt::FuncOp>(arg.getOwner()->getParentOp()) &&
+         llvm::is_contained(gradients, arg.getArgNumber());
+}
+
 // Run before removing single-writer atomics. A gradient update can be
 // a low-precision dot contribution, or one or two rounded contributions
 // promoted back to FP32 for the atomic add.
@@ -189,14 +200,7 @@ struct NarrowAtomicDot : OpRewritePattern<tt::AtomicRMWOp> {
 
   LogicalResult matchAndRewrite(tt::AtomicRMWOp op,
                                 PatternRewriter &rewriter) const override {
-    if (op.getAtomicRmwOp() != tt::RMWOp::FADD ||
-        op.getSem() != tt::MemSemantic::RELAXED ||
-        op.getScope() != tt::MemSyncScope::GPU || !op->use_empty())
-      return failure();
-    auto arg = dyn_cast<BlockArgument>(
-        enzyme::triton_detail::pointerRoot(op.getPtr()));
-    if (!arg || !isa<tt::FuncOp>(arg.getOwner()->getParentOp()) ||
-        !llvm::is_contained(gradients, arg.getArgNumber()))
+    if (!isGradientAdd(op, gradients))
       return failure();
 
     Value term = op.getVal();
@@ -256,17 +260,22 @@ private:
 };
 
 // Canonicalization can inline the diagonal tile before the reduction.
-// Only follow same-block producers of an additive loop initializer. A
-// standalone rounded dot in the entry block need not be a reduction.
-static bool feedsReduction(Operation *op) {
+// Follow same-block producers of an additive initializer. For an atomic
+// reduction a nested loop may also capture the scaled tile directly.
+static bool feedsReduction(Operation *op, ArrayRef<int64_t> gradients) {
   llvm::SmallSetVector<Operation *, 8> worklist;
   worklist.insert(op);
   for (unsigned i = 0; i < worklist.size(); ++i) {
     for (auto &use : worklist[i]->getUses()) {
       Operation *user = use.getOwner();
-      if (user->getBlock() != op->getBlock())
+      if (!gradients.empty()) {
+        if (auto atomic = dyn_cast<tt::AtomicRMWOp>(user);
+            atomic && atomic.getVal() == use.get() &&
+            isGradientAdd(atomic, gradients))
+          return true;
+      } else if (user->getBlock() != op->getBlock()) {
         continue;
-      if (auto loop = dyn_cast<scf::ForOp>(user)) {
+      } else if (auto loop = dyn_cast<scf::ForOp>(user)) {
         if (use.getOperandNumber() < loop.getNumControlOperands())
           continue;
         unsigned idx = use.getOperandNumber() - loop.getNumControlOperands();
@@ -275,8 +284,9 @@ static bool feedsReduction(Operation *op) {
         if (auto add = next.getDefiningOp<arith::AddFOp>();
             add && (acc == add.getLhs() || acc == add.getRhs()))
           return true;
-      } else if (isa_and_nonnull<arith::ArithDialect>(user->getDialect()) ||
-                 isa<tt::DotOp, tt::TransOp>(user)) {
+      }
+      if (isa_and_nonnull<arith::ArithDialect>(user->getDialect()) ||
+          isa<tt::DotOp, tt::TransOp>(user)) {
         worklist.insert(user);
       }
     }
@@ -290,8 +300,10 @@ static bool feedsReduction(Operation *op) {
 // the same shape around the initial contribution from the diagonal tile.
 struct NarrowIntermediateDot : OpRewritePattern<arith::ExtFOp> {
   NarrowIntermediateDot(MLIRContext *ctx, StringRef function,
-                        PatternBenefit benefit)
-      : OpRewritePattern(ctx, benefit), function(function) {}
+                        PatternBenefit benefit,
+                        ArrayRef<int64_t> gradients = {})
+      : OpRewritePattern(ctx, benefit), function(function),
+        gradients(gradients) {}
 
   LogicalResult matchAndRewrite(arith::ExtFOp ext,
                                 PatternRewriter &rewriter) const override {
@@ -305,7 +317,14 @@ struct NarrowIntermediateDot : OpRewritePattern<arith::ExtFOp> {
     Operation *user = *ext->getUsers().begin();
     Value term = ext.getIn();
     auto add = term.getDefiningOp<arith::AddFOp>();
-    if (add) {
+    // For a scaled intermediate such as (dO @ V.T) * scale, require
+    // both inputs to be promoted, and a path to a gradient atomic add.
+    bool scaled = !gradients.empty();
+    if (scaled) {
+      auto mul = dyn_cast<arith::MulFOp>(user);
+      if (!mul || mul.getRoundingmode())
+        return failure();
+    } else if (add) {
       if (!isa<scf::ForOp>(user) || !add->hasOneUse() || add.getRoundingmode())
         return failure();
       auto initial = [](Value v) {
@@ -326,13 +345,14 @@ struct NarrowIntermediateDot : OpRewritePattern<arith::ExtFOp> {
         trunc.getIn().getType() != ext.getType())
       return failure();
     auto dot = trunc.getIn().getDefiningOp<tt::DotOp>();
-    if (!Reduction::matchDot(dot, ext->getBlock(), elem, /*shared=*/false) ||
-        ((isa<tt::FuncOp>(ext->getParentOp()) || isa<scf::ForOp>(user)) &&
-         !feedsReduction(ext)))
+    if (!Reduction::matchDot(dot, ext->getBlock(), elem, /*shared=*/scaled) ||
+        ((scaled || isa<tt::FuncOp>(ext->getParentOp()) ||
+          isa<scf::ForOp>(user)) &&
+         !feedsReduction(ext, gradients)))
       return failure();
 
     Reduction::narrowInputs(rewriter, dot, elem);
-    // Keep the result in FP32 until it reaches dZ or the reduction.
+    // Keep the result in FP32 for the next arithmetic operation.
     // This bypasses only the single-use casts matched above. A prefilled
     // gradient must still contribute once, even for an empty inner loop.
     if (!add) {
@@ -351,6 +371,7 @@ struct NarrowIntermediateDot : OpRewritePattern<arith::ExtFOp> {
 
 private:
   std::string function;
+  ArrayRef<int64_t> gradients;
 };
 
 // A broadcast pullback can finish a loop reduction by summing its lanes.
@@ -449,6 +470,8 @@ void mlir::enzyme::narrowTritonAtomicDots(tt::FuncOp fn,
                                           ArrayRef<int64_t> gradientArgs) {
   RewritePatternSet patterns(fn.getContext());
   patterns.add<NarrowAtomicDot>(fn.getContext(), gradientArgs);
+  patterns.add<NarrowIntermediateDot>(fn.getContext(), fn.getName(),
+                                      PatternBenefit(1), gradientArgs);
   walkAndApplyPatterns(fn, std::move(patterns));
 }
 
