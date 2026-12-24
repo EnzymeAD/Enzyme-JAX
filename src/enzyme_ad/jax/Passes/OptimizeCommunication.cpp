@@ -30,6 +30,7 @@
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/TinyPtrVector.h"
+#include "llvm/Support/SaveAndRestore.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -5765,7 +5766,9 @@ struct DUSSinkSlicesComm
     // bring the source's rows into the window's layout.
     int64_t winExtent = 0, winOff = 0, winSize = 0;
     // The state to roll back to when a speculative recompute in `widenSlice`
-    // is given up.
+    // is given up. `failed` and `failedNoPad` are kept: their keys are values
+    // from before the checkpoint, and an entry that the rolled-back state
+    // explains only gives up a widening that might have succeeded.
     struct Checkpoint {
       size_t createdSize = 0;
       size_t cacheSize = 0;
@@ -5980,36 +5983,33 @@ struct DUSSinkSlicesComm
           // widening Pad/DUS ancestors) and rotating the wide value, rather
           // than falling back to padding narrow `x` (or failing if sharded).
           if (!xw && nb - na > m && originMoves) {
+            // `x` grows on the side where the window leaves it.
             int64_t extra = (nb - na) - m;
-            int64_t wLo = std::clamp<int64_t>(reqLo, 0, extra);
-            int64_t wHi = extra - wLo;
-            Checkpoint cp2 = checkpoint();
-            bool prevAllow = allowPadDus;
-            allowPadDus = false;
-            Value baseWide = widen(x, dim, wLo, wHi);
-            allowPadDus = prevAllow;
-            int64_t bdev = 1;
+            int64_t wLo = reqLo > 0 ? extra : 0;
+            Value baseWide;
+            {
+              llvm::SaveAndRestore<bool> noPadDus(allowPadDus, false);
+              baseWide = widen(x, dim, wLo, extra - wLo);
+            }
+            int64_t wideDevices = 1;
             if (baseWide)
-              if (auto bs = getEffectiveSharding(baseWide))
-                bdev = getNumDevicesAlongDimension(bs, dim, op);
-            if (!baseWide || bdev <= 1 || isConstantExpression(baseWide) ||
-                isa_and_nonnull<stablehlo::PadOp>(baseWide.getDefiningOp())) {
-              rollbackTo(cp2);
+              if (auto sharding = getEffectiveSharding(baseWide))
+                wideDevices = getNumDevicesAlongDimension(sharding, dim, op);
+            if (!baseWide || wideDevices <= 1 ||
+                isConstantExpression(baseWide) ||
+                baseWide.getDefiningOp<stablehlo::PadOp>()) {
+              rollbackTo(cp);
             } else {
               int64_t extent = nb - na;
-              int64_t shift = na + wLo;
-              int64_t amount = ((shift % extent) + extent) % extent;
-              if (amount == 0) {
-                xw = baseWide;
-              } else {
-                OpBuilder::InsertionGuard guard(rewriter);
-                rewriter.setInsertionPointAfterValue(baseWide);
-                xw = enzymexla::RotateOp::create(
-                    rewriter, op->getLoc(), baseWide,
-                    static_cast<int32_t>(amount), static_cast<int32_t>(dim));
-                copySharding(baseWide, xw);
-                xw = finish(xw);
-              }
+              int64_t amount = (((na + wLo) % extent) + extent) % extent;
+              assert(amount != 0 && "window is not shifted against the value");
+              OpBuilder::InsertionGuard guard(rewriter);
+              rewriter.setInsertionPointAfterValue(baseWide);
+              xw = enzymexla::RotateOp::create(rewriter, op->getLoc(), baseWide,
+                                               static_cast<int32_t>(amount),
+                                               static_cast<int32_t>(dim));
+              copySharding(baseWide, xw);
+              xw = finish(xw);
             }
           }
         } else {
@@ -6030,7 +6030,7 @@ struct DUSSinkSlicesComm
             return nullptr;
           // If `widen` already refused another window of this exact extent, do
           // not fall back to padding `x` to that extent either.
-          if (wideByExtent.count(std::make_tuple(x, dim, nb - na)))
+          if (wideByExtent.contains(std::make_tuple(x, dim, nb - na)))
             return nullptr;
           // Refuse fallback padding along a sharded dimension: even a
           // shard-local pad (e.g. symmetric 14 -> 16 across 2 shards) lets the
@@ -6568,7 +6568,7 @@ struct DUSSinkSlicesComm
         return nullptr;
       }
       if (res && cacheByExtent && !shifted && !isConstantExpression(v))
-        wideByExtent.insert({extentKey, {lo, res}});
+        wideByExtent.try_emplace(extentKey, lo, res);
       return res;
     }
 
