@@ -39,12 +39,12 @@ func.func @reuse_widened_dus_via_rotate(
 
 // -----
 
-// The DUS is read at two offsets again, but the second read moved no data:
-// each device already holds its rows of `%sr`. A rotation would add an
-// exchange to it, and a second widening would clone the DUS, so the update is
-// left as it is.
+// The DUS is read at two offsets again, and the second read moved no data:
+// each device already holds its rows of `%sr`. The rotation that serves it
+// still pays: the first read and the slice of `%b`, which each moved a row,
+// no longer move any.
 sdy.mesh @mesh = <["x"=2]>
-func.func @keep_read_that_moved_no_data(
+func.func @rotate_for_read_that_moved_no_data(
     %dst: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
     %a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
     %b: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<16xf32> {
@@ -59,13 +59,13 @@ func.func @keep_read_that_moved_no_data(
   return %d1 : tensor<16xf32>
 }
 
-// CHECK-LABEL: func.func @keep_read_that_moved_no_data
-// CHECK-NOT: enzymexla.rotate
-// CHECK: %[[D0:.+]] = stablehlo.dynamic_update_slice %{{.+}}, %{{.+}}, %{{.+}} : (tensor<15xf32>, tensor<13xf32>, tensor<i32>) -> tensor<15xf32>
-// CHECK-NEXT: %[[SL:.+]] = stablehlo.slice %[[D0]] [0:14]
-// CHECK-NEXT: %[[SR:.+]] = stablehlo.slice %[[D0]] [1:15]
-// CHECK-NEXT: %[[SUM:.+]] = stablehlo.add %[[SL]], %[[SR]]
-// CHECK-NEXT: %[[D1:.+]] = stablehlo.dynamic_update_slice %arg0, %[[SUM]]
+// CHECK-LABEL: func.func @rotate_for_read_that_moved_no_data
+// CHECK: %[[U0:.+]] = stablehlo.slice %arg1 [2:15]
+// CHECK-NEXT: %[[D0:.+]] = stablehlo.dynamic_update_slice %arg2, %[[U0]], %{{.+}} : (tensor<16xf32>, tensor<13xf32>, tensor<i32>) -> tensor<16xf32>
+// CHECK-NEXT: %[[R:.+]] = "enzymexla.rotate"(%[[D0]]) <{amount = 1 : i32, dimension = 0 : i32}>
+// CHECK-NEXT: %[[SUM:.+]] = stablehlo.add %[[D0]], %[[R]]
+// CHECK-NEXT: %[[S:.+]] = stablehlo.slice %[[SUM]] [1:15]
+// CHECK-NEXT: %[[D1:.+]] = stablehlo.dynamic_update_slice %arg0, %[[S]]
 // CHECK-NEXT: return %[[D1]]
 
 // -----

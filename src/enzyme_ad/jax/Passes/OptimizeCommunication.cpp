@@ -5690,6 +5690,115 @@ static bool matchShiftedIota(Value v, int64_t dim, int64_t lo, APInt &offset) {
   }
 }
 
+// The rows a device reads from other devices, at most, when row `i` of a
+// result of extent `resultExtent` is row `i + shift` of a source of extent
+// `sourceExtent`, where that row exists, and both are split evenly over
+// `devices` devices.
+static int64_t rowsMovedByRead(int64_t sourceExtent, int64_t resultExtent,
+                               int64_t shift, int64_t devices) {
+  int64_t sourceChunk = (sourceExtent + devices - 1) / devices;
+  int64_t resultChunk = (resultExtent + devices - 1) / devices;
+  int64_t moved = 0;
+  for (int64_t k = 0; k < devices; k++) {
+    // The source rows that device `k` reads, and how many of them it holds.
+    int64_t from = std::max<int64_t>(0, k * resultChunk + shift);
+    int64_t to = std::min(
+        sourceExtent, std::min(resultExtent, (k + 1) * resultChunk) + shift);
+    int64_t local =
+        std::min(to, (k + 1) * sourceChunk) - std::max(from, k * sourceChunk);
+    if (from < to)
+      moved = std::max(moved, to - from - std::max<int64_t>(0, local));
+  }
+  return moved;
+}
+
+// What a computation communicates: its collectives, and the elements they
+// move.
+struct CommCost {
+  int64_t collectives = 0;
+  int64_t elements = 0;
+};
+
+// Adds to `cost` the collective by which `op` reads `source` along `dim`,
+// where row `i` of the result, of extent `resultExtent`, is row `i + shift`
+// of `source`: none if every device holds the rows it reads. A `source`
+// computed from constants is not charged either: XLA folds such a read where
+// it can.
+static void addReadCost(CommCost &cost, Operation *op, Value source,
+                        int64_t dim, int64_t resultExtent, int64_t shift) {
+  auto ty = cast<RankedTensorType>(source.getType());
+  int64_t rows = rowsMovedByRead(
+      ty.getDimSize(dim), resultExtent, shift,
+      getNumDevicesAlongDimension(getEffectiveSharding(source), dim, op));
+  if (rows == 0 || isConstantExpression(source))
+    return;
+  cost.collectives++;
+  cost.elements += rows * (ty.getNumElements() / ty.getDimSize(dim));
+}
+
+// Adds to `cost` what `op` communicates, for the ops a `Widener` widens or
+// creates. A slice, a pad and the update of a DUS read their source across
+// devices along a sharded dimension unless each device holds the rows it
+// needs; a rotation and its kin with several results read the rows they shift
+// by. Any other op costs nothing: elementwise ops, which make up the rest of
+// an update, move no data.
+static void addCommCost(CommCost &cost, Operation *op) {
+  if (op->getNumOperands() == 0 || op->getNumResults() == 0)
+    return;
+  auto dus = dyn_cast<stablehlo::DynamicUpdateSliceOp>(op);
+  Value source = dus ? dus.getUpdate() : op->getOperand(0);
+  auto ty = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+  auto sourceTy = dyn_cast<RankedTensorType>(source.getType());
+  if (!ty || !sourceTy || !ty.hasStaticShape() || !sourceTy.hasStaticShape() ||
+      sourceTy.getNumElements() == 0 || !getEffectiveSharding(source))
+    return;
+  int64_t rank = sourceTy.getRank();
+  if (auto slice = dyn_cast<stablehlo::SliceOp>(op)) {
+    for (int64_t d = 0; d < rank; d++)
+      if (slice.getStrides()[d] == 1)
+        addReadCost(cost, op, source, d, ty.getDimSize(d),
+                    slice.getStartIndices()[d]);
+  } else if (auto pad = dyn_cast<stablehlo::PadOp>(op)) {
+    for (int64_t d = 0; d < rank; d++)
+      if (pad.getInteriorPadding()[d] == 0)
+        addReadCost(cost, op, source, d, ty.getDimSize(d),
+                    -pad.getEdgePaddingLow()[d]);
+  } else if (dus) {
+    SmallVector<int64_t> starts;
+    if (!getDUSWindow(dus, starts))
+      return;
+    for (int64_t d = 0; d < rank; d++)
+      // A slice written back at its own window stays where it is.
+      if (!isSliceAtDUSWindow(dus, starts, d))
+        addReadCost(cost, op, source, d, ty.getDimSize(d), -starts[d]);
+  } else if (auto rotate = dyn_cast<enzymexla::RotateOp>(op)) {
+    int64_t dim = rotate.getDimension(), extent = sourceTy.getDimSize(dim);
+    addReadCost(cost, op, source, dim, extent,
+                ((rotate.getAmount() % extent) + extent) % extent);
+  } else if (auto multiSlice = dyn_cast<enzymexla::MultiSliceOp>(op)) {
+    int64_t dim = multiSlice.getDimension();
+    addReadCost(cost, op, source, dim, sourceTy.getDimSize(dim),
+                multiSlice.getAmount());
+  } else if (auto call = dyn_cast<stablehlo::CustomCallOp>(op)) {
+    // The lowered forms of a multislice, a multirotate and a wrap: the first
+    // shifts by up to `amount` rows, the others by up to `left_amount` rows
+    // one way and `right_amount` the other, a collective each.
+    SpmdInternalOpKind kind = classifySpmdInternalOp(call);
+    auto config = call->getAttrOfType<StringAttr>("backend_config");
+    if (!config || (kind != SpmdInternalOpKind::MultiSlice &&
+                    kind != SpmdInternalOpKind::MultiRotate &&
+                    kind != SpmdInternalOpKind::Wrap))
+      return;
+    int64_t dim =
+        parseMultiSliceConfigInt(config.getValue(), "dimension").value_or(-1);
+    if (dim < 0 || dim >= rank)
+      return;
+    for (StringRef key : {"amount", "left_amount", "right_amount"})
+      addReadCost(cost, op, source, dim, sourceTy.getDimSize(dim),
+                  parseMultiSliceConfigInt(config.getValue(), key).value_or(0));
+  }
+}
+
 // Moves the slices feeding the update of a DUS down to the DUS itself.
 //
 // After `select_comp_iota_to_dus` and friends, an update written into the
@@ -5702,7 +5811,10 @@ static bool matchShiftedIota(Value v, int64_t dim, int64_t lo, APInt &offset) {
 // at its own window, which XLA's partitioner handles without moving data
 // (it becomes a local select). The rows outside
 // the window are computed and discarded; the pattern only applies when that
-// extra work is a bounded fraction of the window (max_extra_percent).
+// extra work is a bounded fraction of the window (max_extra_percent), and
+// when the wide computation communicates no more than the narrow one
+// (`Widener::communicatesNoMore`): where a slice cannot be widened, its
+// operand is rotated or padded instead, which moves data as well.
 //
 // The ops of `f` are rebuilt at the full extent, reusing an existing
 // equivalent op when there is one. Other users of the narrow intermediates
@@ -5759,12 +5871,6 @@ struct DUSSinkSlicesComm
     // `widenSlice` so shifted reads of pads/DUS still rotate rather than widen
     // them.
     bool allowPadDus = true;
-    // The DUS window along the dimension being widened: the target's extent,
-    // the window's start and size. Rows of the widened values outside the
-    // window are never read, so only the window decides whether a fallback
-    // may move data: it may when the original program had to move data to
-    // bring the source's rows into the window's layout.
-    int64_t winExtent = 0, winOff = 0, winSize = 0;
     // The state to roll back to when a speculative recompute in `widenSlice`
     // is given up. `failed` and `failedNoPad` are kept: their keys are values
     // from before the checkpoint, and an entry that the rolled-back state
@@ -5780,23 +5886,6 @@ struct DUSSinkSlicesComm
     Checkpoint checkpoint() const {
       return {created.size(), cache.size(), duplicates.size(), aliases.size(),
               wideByExtent.size()};
-    }
-
-    // Does placing source rows shifted by `shift` (target row i reads source
-    // row i + shift) into the window move data between the `d` devices?
-    bool windowReadMovesData(int64_t m, int64_t shift, int64_t d) const {
-      if (d <= 1)
-        return false;
-      int64_t cm = (m + d - 1) / d, ct = (winExtent + d - 1) / d;
-      for (int64_t k = 0; k < d; k++) {
-        int64_t t0 = std::max(winOff, k * ct);
-        int64_t t1 = std::min(winOff + winSize, (k + 1) * ct);
-        if (t0 >= t1)
-          continue;
-        if (t0 + shift < k * cm || t1 + shift > std::min(m, (k + 1) * cm))
-          return true;
-      }
-      return false;
     }
 
     Widener(PatternRewriter &rewriter, Operation *anchor,
@@ -6016,8 +6105,6 @@ struct DUSSinkSlicesComm
       int64_t devices = 1;
       if (auto xs = getEffectiveSharding(x))
         devices = getNumDevicesAlongDimension(xs, dim, op);
-      // Target row i of the widened value reads source row i + na.
-      const bool originMoves = windowReadMovesData(m, na, devices);
       // When `x` itself is read shifted (the window moved, or a fallback
       // moves a halo of it), first take what the slice keeps along the
       // unsharded dimensions (the levels of a field), so that the shift is
@@ -6061,11 +6148,11 @@ struct DUSSinkSlicesComm
           xw = widen(x, dim, reqLo, reqHi);
           if (!xw)
             rollbackTo(cp);
-          // When the requested window is wider than `x` and the read already
-          // moves data, try widening `x` non-shifted to that extent (without
-          // widening Pad/DUS ancestors) and rotating the wide value, rather
-          // than falling back to padding narrow `x` (or failing if sharded).
-          if (!xw && nb - na > m && originMoves) {
+          // When the requested window is wider than `x`, try widening `x`
+          // non-shifted to that extent (without widening Pad/DUS ancestors) and
+          // rotating the wide value, rather than falling back to padding narrow
+          // `x`.
+          if (!xw && nb - na > m) {
             // `x` grows on the side where the window leaves it.
             int64_t extra = (nb - na) - m;
             int64_t wLo = reqLo > 0 ? extra : 0;
@@ -6111,16 +6198,6 @@ struct DUSSinkSlicesComm
           if (isa<stablehlo::PadOp>(anchor) &&
               anchor->getOperand(0) == op->getResult(0) && a == 0 && b == m)
             return nullptr;
-          // If `widen` already refused another window of this exact extent, do
-          // not fall back to padding `x` to that extent either.
-          if (wideByExtent.contains(std::make_tuple(x, dim, nb - na)))
-            return nullptr;
-          // Refuse fallback padding along a sharded dimension: even a
-          // shard-local pad (e.g. symmetric 14 -> 16 across 2 shards) lets the
-          // sink widen downstream ops to a new extent and can incur rotations
-          // or collectives on other leaves.
-          if (nb - na != m && devices > 1)
-            return nullptr;
           preSlice();
           xw = x;
           if (nb - na == m && devices > 1 && !isConstantExpression(x)) {
@@ -6129,7 +6206,6 @@ struct DUSSinkSlicesComm
             // entries that would come from outside `x` are never read, so a
             // rotation of `x` serves, and is the cheapest exchange of a halo.
             // Rotations of one value by several amounts are later grouped.
-            // Never trade a read that moved no data for one that does.
             int64_t amount = ((na % m) + m) % m;
             Value shardingSrc = x;
             if (auto prevRot = x.getDefiningOp<enzymexla::RotateOp>();
@@ -6140,9 +6216,6 @@ struct DUSSinkSlicesComm
             if (amount == 0) {
               xw = x;
             } else {
-              if (!originMoves) {
-                return nullptr;
-              }
               xw = enzymexla::RotateOp::create(rewriter, op->getLoc(), x,
                                                static_cast<int32_t>(amount),
                                                static_cast<int32_t>(dim));
@@ -6161,7 +6234,7 @@ struct DUSSinkSlicesComm
             na = 0;
           }
         }
-      } else if (originMoves) {
+      } else if (rowsMovedByRead(m, nb - na, na, devices) > 0) {
         preSlice();
         xw = x;
       }
@@ -6226,11 +6299,9 @@ struct DUSSinkSlicesComm
       auto loc = op->getLoc();
       auto newTy = widenedType(ty, dim, lo, hi);
       // A non-view, non-constant value is widened once per extent: another
-      // window of that extent is a rotation of the first one, the entries that
-      // the rotation wraps around being outside the window. As for the other
-      // fallbacks, never trade a read that moved no data for one that does:
-      // the widening fails then, since computing the value on the other window
-      // as well would clone it, and what it is computed from, once per offset.
+      // window of that extent is a shift of the first one, the entries outside
+      // the window being unread. Computing the value on the other window as
+      // well would clone it, and what it is computed from, once per offset.
       int64_t extent = newTy.getDimSize(dim);
       auto extentKey = std::make_tuple(v, dim, extent);
       if (auto it = wideByExtent.find(extentKey); it != wideByExtent.end()) {
@@ -6244,8 +6315,6 @@ struct DUSSinkSlicesComm
         // `rotate_spmd` would leave its rotation as it is: a pad shifts it.
         if (devices <= 1)
           return padDim(loc, baseWide, dim, lo - baseLo, baseLo - lo);
-        if (!windowReadMovesData(ty.getDimSize(dim), -lo, devices))
-          return nullptr;
         Value res = enzymexla::RotateOp::create(
             rewriter, loc, baseWide,
             static_cast<int32_t>(((baseLo - lo) % extent + extent) % extent),
@@ -6651,6 +6720,94 @@ struct DUSSinkSlicesComm
       return res;
     }
 
+    // Whether the users of `v` outside the widened chain can read a slice of
+    // `wide`, its widening by `lo` and `hi`, instead: a shifted version does
+    // not contain the narrow one.
+    static bool containsNarrow(Value v, Value wide, int64_t lo, int64_t hi) {
+      return wide && wide != v && lo >= 0 && hi >= 0 && v.getDefiningOp() &&
+             !isConstantValue(v);
+    }
+
+    // Whether the update communicates no more wide than narrow: neither in
+    // more collectives nor in more elements. The anchor and the widened ops
+    // that the rewrite removes are compared with the ops that widening them
+    // created (plus any redirect slices handed by `sinkOtherUses` to users
+    // after the anchor); the anchor then writes a slice of the wide update at
+    // its own window, which moves no data. The fallbacks of `widenSlice` are
+    // judged here, with the rest: a rotation or a pad of a leaf moves data
+    // that its slice may not have moved, and pays off or not with what else
+    // the update reads.
+    //
+    // A widened op stays, and what it is computed from with it, if a created
+    // op reads it or if it keeps a user outside the chain after the anchor
+    // that `sinkOtherUses` cannot give a slice of its wide version. Where
+    // `sinkOtherUses` can redirect such a user after the anchor, that slice
+    // stays in the program and is charged on the wide side. Users before the
+    // anchor are excluded from both checks: anchors are visited bottom-up, so
+    // a user before it is, as a rule, the update of an anchor yet to be sunk.
+    // An op that was created counts also where it was widened again along
+    // another dimension and is dead by now, which errs on the side of leaving
+    // the update alone.
+    bool communicatesNoMore() const {
+      SetVector<Operation *> narrowOps;
+      DenseSet<Value> redirected;
+      for (const auto &[key, wide] : cache) {
+        auto [v, dim, lo, hi] = key;
+        if (Operation *op = v.getDefiningOp(); op && !createdSet.contains(op))
+          narrowOps.insert(op);
+        if (containsNarrow(v, wide, lo, hi))
+          redirected.insert(v);
+      }
+      DenseSet<Operation *> kept;
+      SmallVector<Operation *> worklist;
+      auto keep = [&](Value v) {
+        Operation *op = v.getDefiningOp();
+        if (op && narrowOps.contains(op) && kept.insert(op).second)
+          worklist.push_back(op);
+      };
+      auto staysAfterAnchor = [&](Operation *user) {
+        return user != anchor && !createdSet.contains(user) &&
+               !narrowOps.contains(user) &&
+               (user->getBlock() != anchor->getBlock() ||
+                isBeforeInBlock(anchor, user));
+      };
+      for (Operation *op : created)
+        for (Value operand : op->getOperands())
+          keep(operand);
+      for (Operation *op : narrowOps)
+        for (Value result : op->getResults())
+          if (!redirected.contains(result) &&
+              llvm::any_of(result.getUsers(), staysAfterAnchor))
+            keep(result);
+      while (!worklist.empty())
+        for (Value operand : worklist.pop_back_val()->getOperands())
+          keep(operand);
+
+      CommCost narrowCost, wideCost;
+      addCommCost(narrowCost, anchor);
+      for (Operation *op : narrowOps)
+        if (!kept.contains(op))
+          addCommCost(narrowCost, op);
+      for (Operation *op : created)
+        addCommCost(wideCost, op);
+      // A user after the anchor has been visited and keeps reading a narrow
+      // value: `sinkOtherUses` hands it a slice of the wide version, a read
+      // of its own. It is counted per widening of the value, along the
+      // dimension of that widening: the read that the slice of the widest
+      // version makes along a later dimension is not counted, and a value
+      // widened at two windows is counted twice.
+      for (const auto &[key, wide] : cache) {
+        auto [v, dim, lo, hi] = key;
+        if (!containsNarrow(v, wide, lo, hi) || !getEffectiveSharding(wide))
+          continue;
+        if (llvm::any_of(v.getUsers(), staysAfterAnchor))
+          addReadCost(wideCost, anchor, wide, dim,
+                      cast<RankedTensorType>(v.getType()).getDimSize(dim), lo);
+      }
+      return wideCost.collectives <= narrowCost.collectives &&
+             wideCost.elements <= narrowCost.elements;
+    }
+
     // Redirects the users of a narrow intermediate outside the widened chain
     // to a slice of its final wide version (chaining across multi-dimensional
     // widenings so intermediate 1D-widened ops die), so that the narrow chain
@@ -6673,11 +6830,9 @@ struct DUSSinkSlicesComm
       };
       for (auto &[key, wide] : cache) {
         auto [v, dim, lo, hi] = key;
-        Operation *op = v.getDefiningOp();
-        // A shifted version does not contain the narrow one.
-        if (!wide || wide == v || lo < 0 || hi < 0 || !op ||
-            isa<stablehlo::ConstantOp, sdy::ConstantOp>(op))
+        if (!containsNarrow(v, wide, lo, hi))
           continue;
+        Operation *op = v.getDefiningOp();
         if (llvm::none_of(v.getUsers(), std::not_fn(inChain)))
           continue;
         auto ty = cast<RankedTensorType>(v.getType());
@@ -6753,7 +6908,8 @@ struct DUSSinkSlicesComm
 
   // Widens `update`, written at `starts` into a value of type `ty` by
   // `anchor`, along `dims`, and returns the slice of the wide value at the
-  // window; null when the update cannot be widened.
+  // window; null when the update cannot be widened, or would communicate
+  // more wide than narrow.
   static Value sinkUpdate(Operation *anchor, Value update, RankedTensorType ty,
                           ArrayRef<int64_t> starts, ArrayRef<int64_t> dims,
                           PatternRewriter &rewriter,
@@ -6762,15 +6918,14 @@ struct DUSSinkSlicesComm
     Widener widener(rewriter, anchor, blockOrder);
     Value wide = update;
     for (int64_t d : dims) {
-      widener.winExtent = ty.getDimSize(d);
-      widener.winOff = starts[d];
-      widener.winSize = updTy.getDimSize(d);
       wide = widener.widen(wide, d, starts[d],
                            ty.getDimSize(d) - starts[d] - updTy.getDimSize(d));
-      if (!wide) {
-        widener.rollback();
-        return nullptr;
-      }
+      if (!wide)
+        break;
+    }
+    if (!wide || !widener.communicatesNoMore()) {
+      widener.rollback();
+      return nullptr;
     }
     SmallVector<int64_t> sliceStarts(ty.getRank(), 0), limits(updTy.getShape()),
         strides(ty.getRank(), 1);
