@@ -193,3 +193,115 @@ func.func @load_invalid_div_zero_and_shr63(%p: !llvm.ptr) -> f64 {
 // CHECK:         memref.load
 // CHECK:         arith.shrui %{{.+}}, %c63_i64 : i64
 // CHECK:         memref.load
+
+// -----
+
+// `divsi` by a zero divisor hidden behind an integer cast (`extsi(0)`) must
+// also be rejected without crashing or emitting `floordiv 0`.
+func.func @load_div_cast_zero(%p: !llvm.ptr) -> f64 {
+  %c0_i32 = arith.constant 0 : i32
+  %cst = arith.constant 0.0 : f64
+  %m = "enzymexla.pointer2memref"(%p) : (!llvm.ptr) -> memref<?xf64>
+  %res = affine.for %i = 0 to 16 iter_args(%acc = %cst) -> (f64) {
+    %iv = arith.index_cast %i : index to i64
+    %z = arith.extsi %c0_i32 : i32 to i64
+    %d0 = arith.divsi %iv, %z : i64
+    %d0i = arith.index_cast %d0 : i64 to index
+    %v0 = memref.load %m[%d0i] : memref<?xf64>
+    %next = arith.addf %acc, %v0 : f64
+    affine.yield %next : f64
+  }
+  return %res : f64
+}
+
+// CHECK-LABEL: func.func @load_div_cast_zero
+// CHECK-NOT:     floordiv 0
+// CHECK:         arith.divsi
+// CHECK:         memref.load
+
+// -----
+
+// Strided and static-shape `pointer2memref` views must NOT fold GEPs into
+// unit-stride 1-D memref indices.
+func.func @gep_strided_and_static_not_folded(%p: !llvm.ptr, %idx: i64, %v: f64) {
+  %c0 = arith.constant 0 : index
+  %g = llvm.getelementptr inbounds %p[%idx] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.array<8 x i8>
+  %ms = "enzymexla.pointer2memref"(%g) : (!llvm.ptr) -> memref<?xf64, strided<[2]>>
+  memref.store %v, %ms[%c0] : memref<?xf64, strided<[2]>>
+  %mf = "enzymexla.pointer2memref"(%g) : (!llvm.ptr) -> memref<4xf64>
+  memref.store %v, %mf[%c0] : memref<4xf64>
+  return
+}
+
+// CHECK-LABEL: func.func @gep_strided_and_static_not_folded
+// CHECK:         llvm.getelementptr inbounds %arg0[%arg1]
+// CHECK:         "enzymexla.pointer2memref"(%{{.+}}) : (!llvm.ptr) -> memref<?xf64, strided<[2]>>
+// CHECK:         "enzymexla.pointer2memref"(%{{.+}}) : (!llvm.ptr) -> memref<4xf64>
+
+// -----
+
+// A struct containing an opaque sub-struct has no fixed size and must not fold
+// or crash `DataLayout`.
+func.func @gep_nested_opaque_struct_not_folded(%p: !llvm.ptr, %idx: i64, %v: f64) {
+  %c0 = arith.constant 0 : index
+  %g = llvm.getelementptr inbounds %p[%idx] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.struct<(i64, !llvm.struct<"O", opaque>)>
+  %m = "enzymexla.pointer2memref"(%g) : (!llvm.ptr) -> memref<?xf64>
+  memref.store %v, %m[%c0] : memref<?xf64>
+  return
+}
+
+// CHECK-LABEL: func.func @gep_nested_opaque_struct_not_folded
+// CHECK:         llvm.getelementptr inbounds %arg0[%arg1]
+// CHECK:         memref.store
+
+// -----
+
+// Signed `index_cast` of `i1` sign-extends `true` to `-1` (unlike unsigned
+// `0`/`1`), so it must not be absorbed into `affine.apply` via `peelCasts`.
+func.func @gep_i1_index_cast_not_absorbed(%p: !llvm.ptr, %b: i1) -> f64 {
+  %c0 = arith.constant 0 : index
+  %i = arith.index_cast %b : i1 to index
+  %m = "enzymexla.pointer2memref"(%p) : (!llvm.ptr) -> memref<?xf64>
+  %v = memref.load %m[%i] : memref<?xf64>
+  return %v : f64
+}
+
+// CHECK-LABEL: func.func @gep_i1_index_cast_not_absorbed
+// CHECK-NOT:     affine.apply
+// CHECK:         %[[I:.+]] = arith.index_cast %arg1 : i1 to index
+// CHECK:         memref.load %{{.+}}[%[[I]]]
+
+// -----
+
+// Side-effecting or non-affine ops (`divsi %n, 0`, non-disjoint `ori`,
+// `shrui %n, 63`, `extsi i1`) inside a branch must NOT be hoisted out of
+// `scf.if` by `MemrefAccessAffineApply`.
+func.func @store_unsafe_ops_in_if_not_hoisted(%p: !llvm.ptr, %n: i64, %b: i1, %c: i1, %v: f64) {
+  %c0 = arith.constant 0 : i64
+  %c1 = arith.constant 1 : i64
+  %c63 = arith.constant 63 : i64
+  %m = "enzymexla.pointer2memref"(%p) : (!llvm.ptr) -> memref<?xf64>
+  scf.if %c {
+    %d = arith.divsi %n, %c0 : i64
+    %di = arith.index_cast %d : i64 to index
+    memref.store %v, %m[%di] : memref<?xf64>
+    %o = arith.ori %n, %c1 : i64
+    %oi = arith.index_cast %o : i64 to index
+    memref.store %v, %m[%oi] : memref<?xf64>
+    %s = arith.shrui %n, %c63 : i64
+    %si = arith.index_cast %s : i64 to index
+    memref.store %v, %m[%si] : memref<?xf64>
+    %e = arith.extsi %b : i1 to i64
+    %ei = arith.index_cast %e : i64 to index
+    memref.store %v, %m[%ei] : memref<?xf64>
+  }
+  return
+}
+
+// CHECK-LABEL: func.func @store_unsafe_ops_in_if_not_hoisted
+// CHECK:         scf.if %arg3 {
+// CHECK:           arith.divsi %arg1, %c0_i64 : i64
+// CHECK:           arith.ori %arg1, %c1_i64 : i64
+// CHECK:           arith.shrui %arg1, %c63_i64 : i64
+// CHECK:           arith.extsi %arg2 : i1 to i64
+// CHECK:         }

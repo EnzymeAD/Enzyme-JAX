@@ -917,6 +917,28 @@ static Value convertToIndex(Value v) {
       .getResult();
 }
 
+static bool isFixedSizedType(Type ty, SmallPtrSetImpl<Type> &visiting) {
+  if (ty.isIntOrFloat() || isa<IndexType, LLVM::LLVMPointerType>(ty))
+    return true;
+  if (auto cty = dyn_cast<ComplexType>(ty))
+    return isFixedSizedType(cty.getElementType(), visiting);
+  if (auto vty = dyn_cast<VectorType>(ty))
+    return !vty.isScalable() &&
+           isFixedSizedType(vty.getElementType(), visiting);
+  if (auto aty = dyn_cast<LLVM::LLVMArrayType>(ty))
+    return isFixedSizedType(aty.getElementType(), visiting);
+  if (auto sty = dyn_cast<LLVM::LLVMStructType>(ty)) {
+    if (sty.isOpaque() || !visiting.insert(sty).second)
+      return false;
+    bool ok = llvm::all_of(sty.getBody(), [&](Type elem) {
+      return isFixedSizedType(elem, visiting);
+    });
+    visiting.erase(sty);
+    return ok;
+  }
+  return false;
+}
+
 template <typename OpTy>
 struct GEPOfMemRefAccess : public OpRewritePattern<OpTy> {
   using OpRewritePattern<OpTy>::OpRewritePattern;
@@ -927,7 +949,8 @@ struct GEPOfMemRefAccess : public OpRewritePattern<OpTy> {
   LogicalResult matchAndRewrite(OpTy op,
                                 PatternRewriter &rewriter) const override {
     auto memrefTy = cast<MemRefType>(op.getMemRef().getType());
-    if (memrefTy.getShape().size() != 1)
+    if (memrefTy.getShape().size() != 1 || !memrefTy.isDynamicDim(0) ||
+        !memrefTy.getLayout().isIdentity())
       return failure();
     auto ptr =
         op.getMemRef().template getDefiningOp<enzymexla::Pointer2MemrefOp>();
@@ -935,18 +958,15 @@ struct GEPOfMemRefAccess : public OpRewritePattern<OpTy> {
       return failure();
     Value ptrSrc = ptr.getOperand();
     auto gep = ptrSrc.getDefiningOp<LLVM::GEPOp>();
-    if (!gep || gep.getIndices().size() != 1)
+    if (!gep || gep.getIndices().size() != 1 ||
+        !isa<LLVM::LLVMPointerType>(gep.getBase().getType()))
       return failure();
     Type currentType = gep.getElemType();
     Type elemType = memrefTy.getElementType();
     if (currentType != elemType) {
-      auto isSized = [](Type ty) {
-        if (auto st = dyn_cast<LLVM::LLVMStructType>(ty))
-          return !st.isOpaque();
-        return ty.isIntOrFloat() ||
-               isa<ComplexType, VectorType, DataLayoutTypeInterface>(ty);
-      };
-      if (!isSized(currentType) || !isSized(elemType))
+      SmallPtrSet<Type, 4> visiting;
+      if (!isFixedSizedType(currentType, visiting) ||
+          !isFixedSizedType(elemType, visiting))
         return failure();
       auto dataLayout = dl.getAtOrAbove(op);
       llvm::TypeSize gepSize = dataLayout.getTypeAllocSize(currentType);
@@ -960,14 +980,22 @@ struct GEPOfMemRefAccess : public OpRewritePattern<OpTy> {
     Value gepIndex;
     auto gidx = gep.getIndices()[0];
     if (auto intv = dyn_cast<IntegerAttr>(gidx)) {
+      if (!intv.getValue().isSignedIntN(64))
+        return failure();
       gepIndex = arith::ConstantIndexOp::create(rewriter, gep.getLoc(),
                                                 intv.getValue().getSExtValue());
     } else if (auto val = dyn_cast<Value>(gidx)) {
-      gepIndex = val.getType().isIndex()
-                     ? val
-                     : arith::IndexCastOp::create(rewriter, gep.getLoc(),
-                                                  rewriter.getIndexType(), val)
-                           .getResult();
+      if (val.getType().isIndex()) {
+        gepIndex = val;
+      } else if (isa<IntegerType>(val.getType())) {
+        PatternRewriter::InsertionGuard guard(rewriter);
+        if (canMaterializeAfterValue(val))
+          setInsertionPointAfterValue(rewriter, val);
+        gepIndex = arith::IndexCastOp::create(rewriter, val.getLoc(),
+                                              rewriter.getIndexType(), val);
+      } else {
+        return failure();
+      }
     } else {
       return failure();
     }
@@ -1027,6 +1055,8 @@ struct MemrefAccessAffineApply : public OpRewritePattern<OpTy> {
     SmallVector<Value> operands;
     AffineExpr expr = rewriter.getAffineConstantExpr(0);
     auto scope = getLocalAffineScope(op);
+    if (!scope)
+      return failure();
 
     while (todo.size()) {
       auto cur = todo.pop_back_val();
@@ -1053,43 +1083,18 @@ struct MemrefAccessAffineApply : public OpRewritePattern<OpTy> {
     }
     if (operands.size() == 0)
       return failure();
-    if (operands.size() == 1 && expr == rewriter.getAffineSymbolExpr(0)) {
-      if (matchPattern(operands[0], m_Constant()))
-        return failure();
-      // If the sole operand is an opaque symbol (depends only on symbols and
-      // is not defined by composable affine arithmetic), composing it would
-      // only hoist it as an identity `()[s0] -> (s0)` map.
-      if (isValidSymbolInt(operands[0], /*recur=*/true, scope)) {
-        Value inner = operands[0];
-        while (Operation *def = inner.getDefiningOp()) {
-          if (!isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtSIOp,
-                   arith::ExtUIOp>(def))
-            break;
-          inner = def->getOperand(0);
-        }
-        Operation *innerDef = inner.getDefiningOp();
-        if (!innerDef ||
-            (!isa<affine::AffineApplyOp, arith::ConstantIntOp,
-                  arith::ConstantIndexOp, arith::AddIOp, arith::SubIOp,
-                  arith::OrIOp, arith::DivSIOp, arith::DivUIOp, arith::RemSIOp,
-                  arith::RemUIOp, arith::ShRUIOp, arith::ShLIOp>(innerDef) &&
-             !(isa<arith::MulIOp>(innerDef) &&
-               (matchPattern(innerDef->getOperand(0), m_Constant()) ||
-                matchPattern(innerDef->getOperand(1), m_Constant())))))
-          return failure();
-      }
-    }
+    if (operands.size() == 1 && expr == rewriter.getAffineSymbolExpr(0) &&
+        isTrivialAffineSymbol(operands[0], scope))
+      return failure();
     SmallVector<Value> preoperands = operands;
 
     // Legalizing the operands moves the ops that define them, which erases the
     // ones it clones, so anything to be read off an operand has to be read
     // before that and not after: what is left afterwards may be a value whose
     // op is gone.
-    Attribute preConstant;
     AffineMap preApplyMap;
     SmallVector<Value> preApplyOperands;
     if (preoperands.size() == 1) {
-      matchPattern(preoperands[0], m_Constant(&preConstant));
       if (auto app = preoperands[0].getDefiningOp<affine::AffineApplyOp>()) {
         preApplyMap = app.getAffineMap();
         preApplyOperands = llvm::to_vector(app.getMapOperands());
@@ -1109,8 +1114,6 @@ struct MemrefAccessAffineApply : public OpRewritePattern<OpTy> {
     map = mlir::enzyme::recreateExpr(map);
 
     if (preoperands.size() == 1) {
-      if (preConstant)
-        return failure();
       if (preoperands == operands)
         return failure();
       if (preApplyMap && preApplyMap == map &&

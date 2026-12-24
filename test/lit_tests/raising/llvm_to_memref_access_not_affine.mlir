@@ -613,742 +613,742 @@ module {
 // CHECK-NEXT:      %32 = arith.index_cast %31 : i64 to index
 // CHECK-NEXT:      %33 = arith.index_cast %11 : i64 to index
 // CHECK-NEXT:      %34 = arith.addi %32, %33 : index
-// CHECK-NEXT:      %35 = "enzymexla.pointer2memref"(%0) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %36 = arith.addi %34, %c2 : index
-// CHECK-NEXT:      %37 = memref.load %35[%36] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %38 = arith.mulf %29, %37 : f64
-// CHECK-NEXT:      %39 = arith.mulf %29, %cst_0 : f64
-// CHECK-NEXT:      %40 = arith.mulf %39, %37 : f64
-// CHECK-NEXT:      %41 = arith.mulf %27, %26 : f64
-// CHECK-NEXT:      %42 = arith.addi %19, %c3_i64 : i64
-// CHECK-NEXT:      %43 = arith.muli %42, %c366_i64 : i64
-// CHECK-NEXT:      %44 = arith.index_cast %43 : i64 to index
+// CHECK-NEXT:      %35 = arith.addi %34, %c2 : index
+// CHECK-NEXT:      %36 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %37 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %38 = arith.addi %36, %37 : index
+// CHECK-NEXT:      %39 = arith.addi %38, %c2 : index
+// CHECK-NEXT:      %40 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %41 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %42 = arith.addi %40, %41 : index
+// CHECK-NEXT:      %43 = arith.addi %42, %c2 : index
+// CHECK-NEXT:      %44 = arith.index_cast %31 : i64 to index
 // CHECK-NEXT:      %45 = arith.index_cast %11 : i64 to index
 // CHECK-NEXT:      %46 = arith.addi %44, %45 : index
-// CHECK-NEXT:      %47 = "enzymexla.pointer2memref"(%0) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %48 = arith.addi %46, %c2 : index
-// CHECK-NEXT:      %49 = memref.load %47[%48] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %50 = arith.mulf %41, %49 : f64
-// CHECK-NEXT:      %51 = arith.mulf %41, %cst_0 : f64
-// CHECK-NEXT:      %52 = arith.mulf %51, %49 : f64
-// CHECK-NEXT:      %53 = arith.mulf %18, %28 : f64
-// CHECK-NEXT:      %54 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %55 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %56 = arith.addi %54, %55 : index
-// CHECK-NEXT:      %57 = "enzymexla.pointer2memref"(%0) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %58 = arith.addi %56, %c3 : index
-// CHECK-NEXT:      %59 = memref.load %57[%58] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %60 = arith.mulf %53, %59 : f64
-// CHECK-NEXT:      %61 = arith.mulf %53, %cst_0 : f64
-// CHECK-NEXT:      %62 = arith.mulf %61, %59 : f64
-// CHECK-NEXT:      %63 = arith.mulf %18, %26 : f64
-// CHECK-NEXT:      %64 = arith.index_cast %43 : i64 to index
+// CHECK-NEXT:      %47 = arith.addi %46, %c2 : index
+// CHECK-NEXT:      %48 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %49 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %50 = arith.addi %48, %49 : index
+// CHECK-NEXT:      %51 = arith.addi %50, %c2 : index
+// CHECK-NEXT:      %52 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %53 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %54 = arith.addi %52, %53 : index
+// CHECK-NEXT:      %55 = arith.addi %54, %c2 : index
+// CHECK-NEXT:      %56 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %57 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %58 = arith.addi %56, %57 : index
+// CHECK-NEXT:      %59 = arith.addi %58, %c2 : index
+// CHECK-NEXT:      %60 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %61 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %62 = arith.addi %60, %61 : index
+// CHECK-NEXT:      %63 = arith.addi %62, %c2 : index
+// CHECK-NEXT:      %64 = arith.index_cast %31 : i64 to index
 // CHECK-NEXT:      %65 = arith.index_cast %11 : i64 to index
 // CHECK-NEXT:      %66 = arith.addi %64, %65 : index
-// CHECK-NEXT:      %67 = "enzymexla.pointer2memref"(%0) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %68 = arith.addi %66, %c3 : index
-// CHECK-NEXT:      %69 = memref.load %67[%68] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %70 = arith.mulf %63, %69 : f64
-// CHECK-NEXT:      %71 = arith.mulf %63, %cst_0 : f64
+// CHECK-NEXT:      %67 = arith.addi %66, %c2 : index
+// CHECK-NEXT:      %68 = "enzymexla.pointer2memref"(%0) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %69 = memref.load %68[%35] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %70 = arith.mulf %29, %69 : f64
+// CHECK-NEXT:      %71 = arith.mulf %29, %cst_0 : f64
 // CHECK-NEXT:      %72 = arith.mulf %71, %69 : f64
-// CHECK-NEXT:      %73 = arith.addf %38, %40 : f64
-// CHECK-NEXT:      %74 = arith.addf %73, %50 : f64
-// CHECK-NEXT:      %75 = arith.addf %74, %52 : f64
-// CHECK-NEXT:      %76 = arith.addf %75, %60 : f64
-// CHECK-NEXT:      %77 = arith.addf %76, %62 : f64
-// CHECK-NEXT:      %78 = arith.addf %77, %70 : f64
-// CHECK-NEXT:      %79 = arith.addf %78, %72 : f64
-// CHECK-NEXT:      %80 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %73 = arith.mulf %27, %26 : f64
+// CHECK-NEXT:      %74 = arith.addi %19, %c3_i64 : i64
+// CHECK-NEXT:      %75 = arith.muli %74, %c366_i64 : i64
+// CHECK-NEXT:      %76 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %77 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %78 = arith.addi %76, %77 : index
+// CHECK-NEXT:      %79 = arith.addi %78, %c2 : index
+// CHECK-NEXT:      %80 = arith.index_cast %75 : i64 to index
 // CHECK-NEXT:      %81 = arith.index_cast %11 : i64 to index
 // CHECK-NEXT:      %82 = arith.addi %80, %81 : index
-// CHECK-NEXT:      %83 = "enzymexla.pointer2memref"(%0) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %84 = arith.addi %82, %c68078 : index
-// CHECK-NEXT:      %85 = memref.load %83[%84] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %86 = arith.mulf %29, %85 : f64
-// CHECK-NEXT:      %87 = arith.mulf %39, %85 : f64
-// CHECK-NEXT:      %88 = arith.index_cast %43 : i64 to index
+// CHECK-NEXT:      %83 = arith.addi %82, %c2 : index
+// CHECK-NEXT:      %84 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %85 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %86 = arith.addi %84, %85 : index
+// CHECK-NEXT:      %87 = arith.addi %86, %c2 : index
+// CHECK-NEXT:      %88 = arith.index_cast %75 : i64 to index
 // CHECK-NEXT:      %89 = arith.index_cast %11 : i64 to index
 // CHECK-NEXT:      %90 = arith.addi %88, %89 : index
-// CHECK-NEXT:      %91 = "enzymexla.pointer2memref"(%0) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %92 = arith.addi %90, %c68078 : index
-// CHECK-NEXT:      %93 = memref.load %91[%92] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %94 = arith.mulf %41, %93 : f64
-// CHECK-NEXT:      %95 = arith.mulf %51, %93 : f64
-// CHECK-NEXT:      %96 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %91 = arith.addi %90, %c2 : index
+// CHECK-NEXT:      %92 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %93 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %94 = arith.addi %92, %93 : index
+// CHECK-NEXT:      %95 = arith.addi %94, %c2 : index
+// CHECK-NEXT:      %96 = arith.index_cast %75 : i64 to index
 // CHECK-NEXT:      %97 = arith.index_cast %11 : i64 to index
 // CHECK-NEXT:      %98 = arith.addi %96, %97 : index
-// CHECK-NEXT:      %99 = "enzymexla.pointer2memref"(%0) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %100 = arith.addi %98, %c68079 : index
-// CHECK-NEXT:      %101 = memref.load %99[%100] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %102 = arith.mulf %53, %101 : f64
-// CHECK-NEXT:      %103 = arith.mulf %61, %101 : f64
-// CHECK-NEXT:      %104 = arith.index_cast %43 : i64 to index
+// CHECK-NEXT:      %99 = arith.addi %98, %c2 : index
+// CHECK-NEXT:      %100 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %101 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %102 = arith.addi %100, %101 : index
+// CHECK-NEXT:      %103 = arith.addi %102, %c2 : index
+// CHECK-NEXT:      %104 = arith.index_cast %75 : i64 to index
 // CHECK-NEXT:      %105 = arith.index_cast %11 : i64 to index
 // CHECK-NEXT:      %106 = arith.addi %104, %105 : index
-// CHECK-NEXT:      %107 = "enzymexla.pointer2memref"(%0) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %108 = arith.addi %106, %c68079 : index
-// CHECK-NEXT:      %109 = memref.load %107[%108] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %110 = arith.mulf %63, %109 : f64
-// CHECK-NEXT:      %111 = arith.mulf %71, %109 : f64
-// CHECK-NEXT:      %112 = arith.addf %86, %87 : f64
-// CHECK-NEXT:      %113 = arith.addf %112, %94 : f64
-// CHECK-NEXT:      %114 = arith.addf %113, %95 : f64
-// CHECK-NEXT:      %115 = arith.addf %114, %102 : f64
-// CHECK-NEXT:      %116 = arith.addf %115, %103 : f64
-// CHECK-NEXT:      %117 = arith.addf %116, %110 : f64
-// CHECK-NEXT:      %118 = arith.addf %117, %111 : f64
-// CHECK-NEXT:      %119 = arith.mulf %118, %cst_1 : f64
-// CHECK-NEXT:      %120 = arith.mulf %79, %cst_2 : f64
-// CHECK-NEXT:      %121 = arith.addf %119, %120 : f64
+// CHECK-NEXT:      %107 = arith.addi %106, %c2 : index
+// CHECK-NEXT:      %108 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %109 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %110 = arith.addi %108, %109 : index
+// CHECK-NEXT:      %111 = arith.addi %110, %c2 : index
+// CHECK-NEXT:      %112 = "enzymexla.pointer2memref"(%0) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %113 = memref.load %112[%79] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %114 = arith.mulf %73, %113 : f64
+// CHECK-NEXT:      %115 = arith.mulf %73, %cst_0 : f64
+// CHECK-NEXT:      %116 = arith.mulf %115, %113 : f64
+// CHECK-NEXT:      %117 = arith.mulf %18, %28 : f64
+// CHECK-NEXT:      %118 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %119 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %120 = arith.addi %118, %119 : index
+// CHECK-NEXT:      %121 = arith.addi %120, %c3 : index
 // CHECK-NEXT:      %122 = arith.index_cast %31 : i64 to index
 // CHECK-NEXT:      %123 = arith.index_cast %11 : i64 to index
 // CHECK-NEXT:      %124 = arith.addi %122, %123 : index
-// CHECK-NEXT:      %125 = "enzymexla.pointer2memref"(%1) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %126 = arith.addi %124, %c2 : index
-// CHECK-NEXT:      %127 = memref.load %125[%126] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %128 = arith.mulf %29, %127 : f64
-// CHECK-NEXT:      %129 = arith.mulf %39, %127 : f64
-// CHECK-NEXT:      %130 = arith.index_cast %43 : i64 to index
+// CHECK-NEXT:      %125 = arith.addi %124, %c3 : index
+// CHECK-NEXT:      %126 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %127 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %128 = arith.addi %126, %127 : index
+// CHECK-NEXT:      %129 = arith.addi %128, %c3 : index
+// CHECK-NEXT:      %130 = arith.index_cast %31 : i64 to index
 // CHECK-NEXT:      %131 = arith.index_cast %11 : i64 to index
 // CHECK-NEXT:      %132 = arith.addi %130, %131 : index
-// CHECK-NEXT:      %133 = "enzymexla.pointer2memref"(%1) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %134 = arith.addi %132, %c2 : index
-// CHECK-NEXT:      %135 = memref.load %133[%134] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %136 = arith.mulf %41, %135 : f64
-// CHECK-NEXT:      %137 = arith.mulf %51, %135 : f64
+// CHECK-NEXT:      %133 = arith.addi %132, %c3 : index
+// CHECK-NEXT:      %134 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %135 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %136 = arith.addi %134, %135 : index
+// CHECK-NEXT:      %137 = arith.addi %136, %c3 : index
 // CHECK-NEXT:      %138 = arith.index_cast %31 : i64 to index
 // CHECK-NEXT:      %139 = arith.index_cast %11 : i64 to index
 // CHECK-NEXT:      %140 = arith.addi %138, %139 : index
-// CHECK-NEXT:      %141 = "enzymexla.pointer2memref"(%1) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %142 = arith.addi %140, %c3 : index
-// CHECK-NEXT:      %143 = memref.load %141[%142] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %144 = arith.mulf %53, %143 : f64
-// CHECK-NEXT:      %145 = arith.mulf %61, %143 : f64
-// CHECK-NEXT:      %146 = arith.index_cast %43 : i64 to index
+// CHECK-NEXT:      %141 = arith.addi %140, %c3 : index
+// CHECK-NEXT:      %142 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %143 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %144 = arith.addi %142, %143 : index
+// CHECK-NEXT:      %145 = arith.addi %144, %c3 : index
+// CHECK-NEXT:      %146 = arith.index_cast %31 : i64 to index
 // CHECK-NEXT:      %147 = arith.index_cast %11 : i64 to index
 // CHECK-NEXT:      %148 = arith.addi %146, %147 : index
-// CHECK-NEXT:      %149 = "enzymexla.pointer2memref"(%1) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %150 = arith.addi %148, %c3 : index
-// CHECK-NEXT:      %151 = memref.load %149[%150] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %152 = arith.mulf %63, %151 : f64
-// CHECK-NEXT:      %153 = arith.mulf %71, %151 : f64
-// CHECK-NEXT:      %154 = arith.addf %128, %129 : f64
-// CHECK-NEXT:      %155 = arith.addf %154, %136 : f64
-// CHECK-NEXT:      %156 = arith.addf %155, %137 : f64
-// CHECK-NEXT:      %157 = arith.addf %156, %144 : f64
-// CHECK-NEXT:      %158 = arith.addf %157, %145 : f64
-// CHECK-NEXT:      %159 = arith.addf %158, %152 : f64
-// CHECK-NEXT:      %160 = arith.addf %159, %153 : f64
-// CHECK-NEXT:      %161 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %162 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %163 = arith.addi %161, %162 : index
-// CHECK-NEXT:      %164 = "enzymexla.pointer2memref"(%1) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %165 = arith.addi %163, %c68078 : index
-// CHECK-NEXT:      %166 = memref.load %164[%165] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %167 = arith.mulf %29, %166 : f64
-// CHECK-NEXT:      %168 = arith.mulf %39, %166 : f64
-// CHECK-NEXT:      %169 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %170 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %171 = arith.addi %169, %170 : index
-// CHECK-NEXT:      %172 = "enzymexla.pointer2memref"(%1) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %173 = arith.addi %171, %c68078 : index
-// CHECK-NEXT:      %174 = memref.load %172[%173] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %175 = arith.mulf %41, %174 : f64
-// CHECK-NEXT:      %176 = arith.mulf %51, %174 : f64
-// CHECK-NEXT:      %177 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %178 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %179 = arith.addi %177, %178 : index
-// CHECK-NEXT:      %180 = "enzymexla.pointer2memref"(%1) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %181 = arith.addi %179, %c68079 : index
-// CHECK-NEXT:      %182 = memref.load %180[%181] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %183 = arith.mulf %53, %182 : f64
-// CHECK-NEXT:      %184 = arith.mulf %61, %182 : f64
-// CHECK-NEXT:      %185 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %186 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %187 = arith.addi %185, %186 : index
-// CHECK-NEXT:      %188 = "enzymexla.pointer2memref"(%1) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %189 = arith.addi %187, %c68079 : index
-// CHECK-NEXT:      %190 = memref.load %188[%189] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %191 = arith.mulf %63, %190 : f64
-// CHECK-NEXT:      %192 = arith.mulf %71, %190 : f64
-// CHECK-NEXT:      %193 = arith.addf %167, %168 : f64
-// CHECK-NEXT:      %194 = arith.addf %193, %175 : f64
-// CHECK-NEXT:      %195 = arith.addf %194, %176 : f64
-// CHECK-NEXT:      %196 = arith.addf %195, %183 : f64
-// CHECK-NEXT:      %197 = arith.addf %196, %184 : f64
-// CHECK-NEXT:      %198 = arith.addf %197, %191 : f64
-// CHECK-NEXT:      %199 = arith.addf %198, %192 : f64
-// CHECK-NEXT:      %200 = arith.mulf %199, %cst_1 : f64
-// CHECK-NEXT:      %201 = arith.mulf %160, %cst_2 : f64
-// CHECK-NEXT:      %202 = arith.addf %200, %201 : f64
-// CHECK-NEXT:      %203 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %204 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %205 = arith.addi %203, %204 : index
-// CHECK-NEXT:      %206 = "enzymexla.pointer2memref"(%2) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %207 = arith.addi %205, %c2 : index
-// CHECK-NEXT:      %208 = memref.load %206[%207] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %209 = arith.mulf %29, %208 : f64
-// CHECK-NEXT:      %210 = arith.mulf %39, %208 : f64
-// CHECK-NEXT:      %211 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %212 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %213 = arith.addi %211, %212 : index
-// CHECK-NEXT:      %214 = "enzymexla.pointer2memref"(%2) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %215 = arith.addi %213, %c2 : index
-// CHECK-NEXT:      %216 = memref.load %214[%215] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %217 = arith.mulf %41, %216 : f64
-// CHECK-NEXT:      %218 = arith.mulf %51, %216 : f64
-// CHECK-NEXT:      %219 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %220 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %221 = arith.addi %219, %220 : index
-// CHECK-NEXT:      %222 = "enzymexla.pointer2memref"(%2) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %223 = arith.addi %221, %c3 : index
-// CHECK-NEXT:      %224 = memref.load %222[%223] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %225 = arith.mulf %53, %224 : f64
-// CHECK-NEXT:      %226 = arith.mulf %61, %224 : f64
-// CHECK-NEXT:      %227 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %228 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %229 = arith.addi %227, %228 : index
-// CHECK-NEXT:      %230 = "enzymexla.pointer2memref"(%2) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %231 = arith.addi %229, %c3 : index
-// CHECK-NEXT:      %232 = memref.load %230[%231] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %233 = arith.mulf %63, %232 : f64
-// CHECK-NEXT:      %234 = arith.mulf %71, %232 : f64
-// CHECK-NEXT:      %235 = arith.addf %209, %210 : f64
-// CHECK-NEXT:      %236 = arith.addf %235, %217 : f64
-// CHECK-NEXT:      %237 = arith.addf %236, %218 : f64
-// CHECK-NEXT:      %238 = arith.addf %237, %225 : f64
-// CHECK-NEXT:      %239 = arith.addf %238, %226 : f64
-// CHECK-NEXT:      %240 = arith.addf %239, %233 : f64
-// CHECK-NEXT:      %241 = arith.addf %240, %234 : f64
-// CHECK-NEXT:      %242 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %243 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %244 = arith.addi %242, %243 : index
-// CHECK-NEXT:      %245 = "enzymexla.pointer2memref"(%2) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %246 = arith.addi %244, %c68078 : index
-// CHECK-NEXT:      %247 = memref.load %245[%246] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %248 = arith.mulf %29, %247 : f64
-// CHECK-NEXT:      %249 = arith.mulf %39, %247 : f64
-// CHECK-NEXT:      %250 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %251 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %252 = arith.addi %250, %251 : index
-// CHECK-NEXT:      %253 = "enzymexla.pointer2memref"(%2) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %254 = arith.addi %252, %c68078 : index
-// CHECK-NEXT:      %255 = memref.load %253[%254] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %256 = arith.mulf %41, %255 : f64
-// CHECK-NEXT:      %257 = arith.mulf %51, %255 : f64
-// CHECK-NEXT:      %258 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %259 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %260 = arith.addi %258, %259 : index
-// CHECK-NEXT:      %261 = "enzymexla.pointer2memref"(%2) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %262 = arith.addi %260, %c68079 : index
-// CHECK-NEXT:      %263 = memref.load %261[%262] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %264 = arith.mulf %53, %263 : f64
-// CHECK-NEXT:      %265 = arith.mulf %61, %263 : f64
-// CHECK-NEXT:      %266 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %267 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %268 = arith.addi %266, %267 : index
-// CHECK-NEXT:      %269 = "enzymexla.pointer2memref"(%2) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %270 = arith.addi %268, %c68079 : index
-// CHECK-NEXT:      %271 = memref.load %269[%270] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %272 = arith.mulf %63, %271 : f64
-// CHECK-NEXT:      %273 = arith.mulf %71, %271 : f64
-// CHECK-NEXT:      %274 = arith.addf %248, %249 : f64
-// CHECK-NEXT:      %275 = arith.addf %274, %256 : f64
-// CHECK-NEXT:      %276 = arith.addf %275, %257 : f64
-// CHECK-NEXT:      %277 = arith.addf %276, %264 : f64
-// CHECK-NEXT:      %278 = arith.addf %277, %265 : f64
-// CHECK-NEXT:      %279 = arith.addf %278, %272 : f64
-// CHECK-NEXT:      %280 = arith.addf %279, %273 : f64
-// CHECK-NEXT:      %281 = arith.mulf %280, %cst_1 : f64
-// CHECK-NEXT:      %282 = arith.mulf %241, %cst_2 : f64
-// CHECK-NEXT:      %283 = arith.addf %281, %282 : f64
-// CHECK-NEXT:      %284 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %285 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %286 = arith.addi %284, %285 : index
-// CHECK-NEXT:      %287 = "enzymexla.pointer2memref"(%3) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %288 = arith.addi %286, %c2 : index
-// CHECK-NEXT:      %289 = memref.load %287[%288] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %290 = arith.mulf %29, %289 : f64
-// CHECK-NEXT:      %291 = arith.mulf %39, %289 : f64
-// CHECK-NEXT:      %292 = arith.index_cast %43 : i64 to index
+// CHECK-NEXT:      %149 = arith.addi %148, %c3 : index
+// CHECK-NEXT:      %150 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %151 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %152 = arith.addi %150, %151 : index
+// CHECK-NEXT:      %153 = arith.addi %152, %c3 : index
+// CHECK-NEXT:      %154 = "enzymexla.pointer2memref"(%0) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %155 = memref.load %154[%121] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %156 = arith.mulf %117, %155 : f64
+// CHECK-NEXT:      %157 = arith.mulf %117, %cst_0 : f64
+// CHECK-NEXT:      %158 = arith.mulf %157, %155 : f64
+// CHECK-NEXT:      %159 = arith.mulf %18, %26 : f64
+// CHECK-NEXT:      %160 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %161 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %162 = arith.addi %160, %161 : index
+// CHECK-NEXT:      %163 = arith.addi %162, %c3 : index
+// CHECK-NEXT:      %164 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %165 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %166 = arith.addi %164, %165 : index
+// CHECK-NEXT:      %167 = arith.addi %166, %c3 : index
+// CHECK-NEXT:      %168 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %169 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %170 = arith.addi %168, %169 : index
+// CHECK-NEXT:      %171 = arith.addi %170, %c3 : index
+// CHECK-NEXT:      %172 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %173 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %174 = arith.addi %172, %173 : index
+// CHECK-NEXT:      %175 = arith.addi %174, %c3 : index
+// CHECK-NEXT:      %176 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %177 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %178 = arith.addi %176, %177 : index
+// CHECK-NEXT:      %179 = arith.addi %178, %c3 : index
+// CHECK-NEXT:      %180 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %181 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %182 = arith.addi %180, %181 : index
+// CHECK-NEXT:      %183 = arith.addi %182, %c3 : index
+// CHECK-NEXT:      %184 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %185 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %186 = arith.addi %184, %185 : index
+// CHECK-NEXT:      %187 = arith.addi %186, %c3 : index
+// CHECK-NEXT:      %188 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %189 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %190 = arith.addi %188, %189 : index
+// CHECK-NEXT:      %191 = arith.addi %190, %c3 : index
+// CHECK-NEXT:      %192 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %193 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %194 = arith.addi %192, %193 : index
+// CHECK-NEXT:      %195 = arith.addi %194, %c3 : index
+// CHECK-NEXT:      %196 = "enzymexla.pointer2memref"(%0) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %197 = memref.load %196[%163] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %198 = arith.mulf %159, %197 : f64
+// CHECK-NEXT:      %199 = arith.mulf %159, %cst_0 : f64
+// CHECK-NEXT:      %200 = arith.mulf %199, %197 : f64
+// CHECK-NEXT:      %201 = arith.addf %70, %72 : f64
+// CHECK-NEXT:      %202 = arith.addf %201, %114 : f64
+// CHECK-NEXT:      %203 = arith.addf %202, %116 : f64
+// CHECK-NEXT:      %204 = arith.addf %203, %156 : f64
+// CHECK-NEXT:      %205 = arith.addf %204, %158 : f64
+// CHECK-NEXT:      %206 = arith.addf %205, %198 : f64
+// CHECK-NEXT:      %207 = arith.addf %206, %200 : f64
+// CHECK-NEXT:      %208 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %209 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %210 = arith.addi %208, %209 : index
+// CHECK-NEXT:      %211 = arith.addi %210, %c68078 : index
+// CHECK-NEXT:      %212 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %213 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %214 = arith.addi %212, %213 : index
+// CHECK-NEXT:      %215 = arith.addi %214, %c68078 : index
+// CHECK-NEXT:      %216 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %217 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %218 = arith.addi %216, %217 : index
+// CHECK-NEXT:      %219 = arith.addi %218, %c68078 : index
+// CHECK-NEXT:      %220 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %221 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %222 = arith.addi %220, %221 : index
+// CHECK-NEXT:      %223 = arith.addi %222, %c68078 : index
+// CHECK-NEXT:      %224 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %225 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %226 = arith.addi %224, %225 : index
+// CHECK-NEXT:      %227 = arith.addi %226, %c68078 : index
+// CHECK-NEXT:      %228 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %229 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %230 = arith.addi %228, %229 : index
+// CHECK-NEXT:      %231 = arith.addi %230, %c68078 : index
+// CHECK-NEXT:      %232 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %233 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %234 = arith.addi %232, %233 : index
+// CHECK-NEXT:      %235 = arith.addi %234, %c68078 : index
+// CHECK-NEXT:      %236 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %237 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %238 = arith.addi %236, %237 : index
+// CHECK-NEXT:      %239 = arith.addi %238, %c68078 : index
+// CHECK-NEXT:      %240 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %241 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %242 = arith.addi %240, %241 : index
+// CHECK-NEXT:      %243 = arith.addi %242, %c68078 : index
+// CHECK-NEXT:      %244 = "enzymexla.pointer2memref"(%0) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %245 = memref.load %244[%211] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %246 = arith.mulf %29, %245 : f64
+// CHECK-NEXT:      %247 = arith.mulf %71, %245 : f64
+// CHECK-NEXT:      %248 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %249 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %250 = arith.addi %248, %249 : index
+// CHECK-NEXT:      %251 = arith.addi %250, %c68078 : index
+// CHECK-NEXT:      %252 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %253 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %254 = arith.addi %252, %253 : index
+// CHECK-NEXT:      %255 = arith.addi %254, %c68078 : index
+// CHECK-NEXT:      %256 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %257 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %258 = arith.addi %256, %257 : index
+// CHECK-NEXT:      %259 = arith.addi %258, %c68078 : index
+// CHECK-NEXT:      %260 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %261 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %262 = arith.addi %260, %261 : index
+// CHECK-NEXT:      %263 = arith.addi %262, %c68078 : index
+// CHECK-NEXT:      %264 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %265 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %266 = arith.addi %264, %265 : index
+// CHECK-NEXT:      %267 = arith.addi %266, %c68078 : index
+// CHECK-NEXT:      %268 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %269 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %270 = arith.addi %268, %269 : index
+// CHECK-NEXT:      %271 = arith.addi %270, %c68078 : index
+// CHECK-NEXT:      %272 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %273 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %274 = arith.addi %272, %273 : index
+// CHECK-NEXT:      %275 = arith.addi %274, %c68078 : index
+// CHECK-NEXT:      %276 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %277 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %278 = arith.addi %276, %277 : index
+// CHECK-NEXT:      %279 = arith.addi %278, %c68078 : index
+// CHECK-NEXT:      %280 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %281 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %282 = arith.addi %280, %281 : index
+// CHECK-NEXT:      %283 = arith.addi %282, %c68078 : index
+// CHECK-NEXT:      %284 = "enzymexla.pointer2memref"(%0) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %285 = memref.load %284[%251] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %286 = arith.mulf %73, %285 : f64
+// CHECK-NEXT:      %287 = arith.mulf %115, %285 : f64
+// CHECK-NEXT:      %288 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %289 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %290 = arith.addi %288, %289 : index
+// CHECK-NEXT:      %291 = arith.addi %290, %c68079 : index
+// CHECK-NEXT:      %292 = arith.index_cast %31 : i64 to index
 // CHECK-NEXT:      %293 = arith.index_cast %11 : i64 to index
 // CHECK-NEXT:      %294 = arith.addi %292, %293 : index
-// CHECK-NEXT:      %295 = "enzymexla.pointer2memref"(%3) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %296 = arith.addi %294, %c2 : index
-// CHECK-NEXT:      %297 = memref.load %295[%296] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %298 = arith.mulf %41, %297 : f64
-// CHECK-NEXT:      %299 = arith.mulf %51, %297 : f64
+// CHECK-NEXT:      %295 = arith.addi %294, %c68079 : index
+// CHECK-NEXT:      %296 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %297 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %298 = arith.addi %296, %297 : index
+// CHECK-NEXT:      %299 = arith.addi %298, %c68079 : index
 // CHECK-NEXT:      %300 = arith.index_cast %31 : i64 to index
 // CHECK-NEXT:      %301 = arith.index_cast %11 : i64 to index
 // CHECK-NEXT:      %302 = arith.addi %300, %301 : index
-// CHECK-NEXT:      %303 = "enzymexla.pointer2memref"(%3) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %304 = arith.addi %302, %c3 : index
-// CHECK-NEXT:      %305 = memref.load %303[%304] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %306 = arith.mulf %53, %305 : f64
-// CHECK-NEXT:      %307 = arith.mulf %61, %305 : f64
-// CHECK-NEXT:      %308 = arith.index_cast %43 : i64 to index
+// CHECK-NEXT:      %303 = arith.addi %302, %c68079 : index
+// CHECK-NEXT:      %304 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %305 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %306 = arith.addi %304, %305 : index
+// CHECK-NEXT:      %307 = arith.addi %306, %c68079 : index
+// CHECK-NEXT:      %308 = arith.index_cast %31 : i64 to index
 // CHECK-NEXT:      %309 = arith.index_cast %11 : i64 to index
 // CHECK-NEXT:      %310 = arith.addi %308, %309 : index
-// CHECK-NEXT:      %311 = "enzymexla.pointer2memref"(%3) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %312 = arith.addi %310, %c3 : index
-// CHECK-NEXT:      %313 = memref.load %311[%312] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %314 = arith.mulf %63, %313 : f64
-// CHECK-NEXT:      %315 = arith.mulf %71, %313 : f64
-// CHECK-NEXT:      %316 = arith.addf %290, %291 : f64
-// CHECK-NEXT:      %317 = arith.addf %316, %298 : f64
-// CHECK-NEXT:      %318 = arith.addf %317, %299 : f64
-// CHECK-NEXT:      %319 = arith.addf %318, %306 : f64
-// CHECK-NEXT:      %320 = arith.addf %319, %307 : f64
-// CHECK-NEXT:      %321 = arith.addf %320, %314 : f64
-// CHECK-NEXT:      %322 = arith.addf %321, %315 : f64
-// CHECK-NEXT:      %323 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %324 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %325 = arith.addi %323, %324 : index
-// CHECK-NEXT:      %326 = "enzymexla.pointer2memref"(%3) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %327 = arith.addi %325, %c68078 : index
-// CHECK-NEXT:      %328 = memref.load %326[%327] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %329 = arith.mulf %29, %328 : f64
-// CHECK-NEXT:      %330 = arith.mulf %39, %328 : f64
-// CHECK-NEXT:      %331 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %332 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %333 = arith.addi %331, %332 : index
-// CHECK-NEXT:      %334 = "enzymexla.pointer2memref"(%3) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %335 = arith.addi %333, %c68078 : index
-// CHECK-NEXT:      %336 = memref.load %334[%335] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %337 = arith.mulf %41, %336 : f64
-// CHECK-NEXT:      %338 = arith.mulf %51, %336 : f64
-// CHECK-NEXT:      %339 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %340 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %341 = arith.addi %339, %340 : index
-// CHECK-NEXT:      %342 = "enzymexla.pointer2memref"(%3) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %343 = arith.addi %341, %c68079 : index
-// CHECK-NEXT:      %344 = memref.load %342[%343] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %345 = arith.mulf %53, %344 : f64
-// CHECK-NEXT:      %346 = arith.mulf %61, %344 : f64
-// CHECK-NEXT:      %347 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %348 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %349 = arith.addi %347, %348 : index
-// CHECK-NEXT:      %350 = "enzymexla.pointer2memref"(%3) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %351 = arith.addi %349, %c68079 : index
-// CHECK-NEXT:      %352 = memref.load %350[%351] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %353 = arith.mulf %63, %352 : f64
-// CHECK-NEXT:      %354 = arith.mulf %71, %352 : f64
-// CHECK-NEXT:      %355 = arith.addf %329, %330 : f64
-// CHECK-NEXT:      %356 = arith.addf %355, %337 : f64
-// CHECK-NEXT:      %357 = arith.addf %356, %338 : f64
-// CHECK-NEXT:      %358 = arith.addf %357, %345 : f64
-// CHECK-NEXT:      %359 = arith.addf %358, %346 : f64
-// CHECK-NEXT:      %360 = arith.addf %359, %353 : f64
-// CHECK-NEXT:      %361 = arith.addf %360, %354 : f64
-// CHECK-NEXT:      %362 = arith.mulf %361, %cst_1 : f64
-// CHECK-NEXT:      %363 = arith.mulf %322, %cst_2 : f64
-// CHECK-NEXT:      %364 = arith.addf %362, %363 : f64
-// CHECK-NEXT:      %365 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %366 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %367 = arith.addi %365, %366 : index
-// CHECK-NEXT:      %368 = "enzymexla.pointer2memref"(%4) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %369 = arith.addi %367, %c2 : index
-// CHECK-NEXT:      %370 = memref.load %368[%369] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %371 = arith.mulf %29, %370 : f64
-// CHECK-NEXT:      %372 = arith.mulf %39, %370 : f64
-// CHECK-NEXT:      %373 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %374 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %375 = arith.addi %373, %374 : index
-// CHECK-NEXT:      %376 = "enzymexla.pointer2memref"(%4) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %377 = arith.addi %375, %c2 : index
-// CHECK-NEXT:      %378 = memref.load %376[%377] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %379 = arith.mulf %41, %378 : f64
-// CHECK-NEXT:      %380 = arith.mulf %51, %378 : f64
-// CHECK-NEXT:      %381 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %382 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %383 = arith.addi %381, %382 : index
-// CHECK-NEXT:      %384 = "enzymexla.pointer2memref"(%4) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %385 = arith.addi %383, %c3 : index
-// CHECK-NEXT:      %386 = memref.load %384[%385] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %387 = arith.mulf %53, %386 : f64
-// CHECK-NEXT:      %388 = arith.mulf %61, %386 : f64
-// CHECK-NEXT:      %389 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %390 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %391 = arith.addi %389, %390 : index
-// CHECK-NEXT:      %392 = "enzymexla.pointer2memref"(%4) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %393 = arith.addi %391, %c3 : index
-// CHECK-NEXT:      %394 = memref.load %392[%393] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %395 = arith.mulf %63, %394 : f64
-// CHECK-NEXT:      %396 = arith.mulf %71, %394 : f64
-// CHECK-NEXT:      %397 = arith.addf %371, %372 : f64
-// CHECK-NEXT:      %398 = arith.addf %397, %379 : f64
-// CHECK-NEXT:      %399 = arith.addf %398, %380 : f64
-// CHECK-NEXT:      %400 = arith.addf %399, %387 : f64
-// CHECK-NEXT:      %401 = arith.addf %400, %388 : f64
-// CHECK-NEXT:      %402 = arith.addf %401, %395 : f64
-// CHECK-NEXT:      %403 = arith.addf %402, %396 : f64
-// CHECK-NEXT:      %404 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %405 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %406 = arith.addi %404, %405 : index
-// CHECK-NEXT:      %407 = "enzymexla.pointer2memref"(%4) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %408 = arith.addi %406, %c68078 : index
-// CHECK-NEXT:      %409 = memref.load %407[%408] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %410 = arith.mulf %29, %409 : f64
-// CHECK-NEXT:      %411 = arith.mulf %39, %409 : f64
-// CHECK-NEXT:      %412 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %413 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %414 = arith.addi %412, %413 : index
-// CHECK-NEXT:      %415 = "enzymexla.pointer2memref"(%4) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %416 = arith.addi %414, %c68078 : index
-// CHECK-NEXT:      %417 = memref.load %415[%416] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %418 = arith.mulf %41, %417 : f64
-// CHECK-NEXT:      %419 = arith.mulf %51, %417 : f64
-// CHECK-NEXT:      %420 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %421 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %422 = arith.addi %420, %421 : index
-// CHECK-NEXT:      %423 = "enzymexla.pointer2memref"(%4) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %424 = arith.addi %422, %c68079 : index
-// CHECK-NEXT:      %425 = memref.load %423[%424] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %426 = arith.mulf %53, %425 : f64
-// CHECK-NEXT:      %427 = arith.mulf %61, %425 : f64
-// CHECK-NEXT:      %428 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %429 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %430 = arith.addi %428, %429 : index
-// CHECK-NEXT:      %431 = "enzymexla.pointer2memref"(%4) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %432 = arith.addi %430, %c68079 : index
-// CHECK-NEXT:      %433 = memref.load %431[%432] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %434 = arith.mulf %63, %433 : f64
-// CHECK-NEXT:      %435 = arith.mulf %71, %433 : f64
-// CHECK-NEXT:      %436 = arith.addf %410, %411 : f64
-// CHECK-NEXT:      %437 = arith.addf %436, %418 : f64
-// CHECK-NEXT:      %438 = arith.addf %437, %419 : f64
-// CHECK-NEXT:      %439 = arith.addf %438, %426 : f64
-// CHECK-NEXT:      %440 = arith.addf %439, %427 : f64
-// CHECK-NEXT:      %441 = arith.addf %440, %434 : f64
-// CHECK-NEXT:      %442 = arith.addf %441, %435 : f64
-// CHECK-NEXT:      %443 = arith.mulf %442, %cst_1 : f64
-// CHECK-NEXT:      %444 = arith.mulf %403, %cst_2 : f64
-// CHECK-NEXT:      %445 = arith.addf %443, %444 : f64
-// CHECK-NEXT:      %446 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %447 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %448 = arith.addi %446, %447 : index
-// CHECK-NEXT:      %449 = "enzymexla.pointer2memref"(%5) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %450 = arith.addi %448, %c2 : index
-// CHECK-NEXT:      %451 = memref.load %449[%450] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %311 = arith.addi %310, %c68079 : index
+// CHECK-NEXT:      %312 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %313 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %314 = arith.addi %312, %313 : index
+// CHECK-NEXT:      %315 = arith.addi %314, %c68079 : index
+// CHECK-NEXT:      %316 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %317 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %318 = arith.addi %316, %317 : index
+// CHECK-NEXT:      %319 = arith.addi %318, %c68079 : index
+// CHECK-NEXT:      %320 = arith.index_cast %31 : i64 to index
+// CHECK-NEXT:      %321 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %322 = arith.addi %320, %321 : index
+// CHECK-NEXT:      %323 = arith.addi %322, %c68079 : index
+// CHECK-NEXT:      %324 = "enzymexla.pointer2memref"(%0) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %325 = memref.load %324[%291] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %326 = arith.mulf %117, %325 : f64
+// CHECK-NEXT:      %327 = arith.mulf %157, %325 : f64
+// CHECK-NEXT:      %328 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %329 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %330 = arith.addi %328, %329 : index
+// CHECK-NEXT:      %331 = arith.addi %330, %c68079 : index
+// CHECK-NEXT:      %332 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %333 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %334 = arith.addi %332, %333 : index
+// CHECK-NEXT:      %335 = arith.addi %334, %c68079 : index
+// CHECK-NEXT:      %336 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %337 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %338 = arith.addi %336, %337 : index
+// CHECK-NEXT:      %339 = arith.addi %338, %c68079 : index
+// CHECK-NEXT:      %340 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %341 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %342 = arith.addi %340, %341 : index
+// CHECK-NEXT:      %343 = arith.addi %342, %c68079 : index
+// CHECK-NEXT:      %344 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %345 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %346 = arith.addi %344, %345 : index
+// CHECK-NEXT:      %347 = arith.addi %346, %c68079 : index
+// CHECK-NEXT:      %348 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %349 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %350 = arith.addi %348, %349 : index
+// CHECK-NEXT:      %351 = arith.addi %350, %c68079 : index
+// CHECK-NEXT:      %352 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %353 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %354 = arith.addi %352, %353 : index
+// CHECK-NEXT:      %355 = arith.addi %354, %c68079 : index
+// CHECK-NEXT:      %356 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %357 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %358 = arith.addi %356, %357 : index
+// CHECK-NEXT:      %359 = arith.addi %358, %c68079 : index
+// CHECK-NEXT:      %360 = arith.index_cast %75 : i64 to index
+// CHECK-NEXT:      %361 = arith.index_cast %11 : i64 to index
+// CHECK-NEXT:      %362 = arith.addi %360, %361 : index
+// CHECK-NEXT:      %363 = arith.addi %362, %c68079 : index
+// CHECK-NEXT:      %364 = "enzymexla.pointer2memref"(%0) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %365 = memref.load %364[%331] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %366 = arith.mulf %159, %365 : f64
+// CHECK-NEXT:      %367 = arith.mulf %199, %365 : f64
+// CHECK-NEXT:      %368 = arith.addf %246, %247 : f64
+// CHECK-NEXT:      %369 = arith.addf %368, %286 : f64
+// CHECK-NEXT:      %370 = arith.addf %369, %287 : f64
+// CHECK-NEXT:      %371 = arith.addf %370, %326 : f64
+// CHECK-NEXT:      %372 = arith.addf %371, %327 : f64
+// CHECK-NEXT:      %373 = arith.addf %372, %366 : f64
+// CHECK-NEXT:      %374 = arith.addf %373, %367 : f64
+// CHECK-NEXT:      %375 = arith.mulf %374, %cst_1 : f64
+// CHECK-NEXT:      %376 = arith.mulf %207, %cst_2 : f64
+// CHECK-NEXT:      %377 = arith.addf %375, %376 : f64
+// CHECK-NEXT:      %378 = "enzymexla.pointer2memref"(%1) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %379 = memref.load %378[%39] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %380 = arith.mulf %29, %379 : f64
+// CHECK-NEXT:      %381 = arith.mulf %71, %379 : f64
+// CHECK-NEXT:      %382 = "enzymexla.pointer2memref"(%1) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %383 = memref.load %382[%83] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %384 = arith.mulf %73, %383 : f64
+// CHECK-NEXT:      %385 = arith.mulf %115, %383 : f64
+// CHECK-NEXT:      %386 = "enzymexla.pointer2memref"(%1) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %387 = memref.load %386[%125] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %388 = arith.mulf %117, %387 : f64
+// CHECK-NEXT:      %389 = arith.mulf %157, %387 : f64
+// CHECK-NEXT:      %390 = "enzymexla.pointer2memref"(%1) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %391 = memref.load %390[%167] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %392 = arith.mulf %159, %391 : f64
+// CHECK-NEXT:      %393 = arith.mulf %199, %391 : f64
+// CHECK-NEXT:      %394 = arith.addf %380, %381 : f64
+// CHECK-NEXT:      %395 = arith.addf %394, %384 : f64
+// CHECK-NEXT:      %396 = arith.addf %395, %385 : f64
+// CHECK-NEXT:      %397 = arith.addf %396, %388 : f64
+// CHECK-NEXT:      %398 = arith.addf %397, %389 : f64
+// CHECK-NEXT:      %399 = arith.addf %398, %392 : f64
+// CHECK-NEXT:      %400 = arith.addf %399, %393 : f64
+// CHECK-NEXT:      %401 = "enzymexla.pointer2memref"(%1) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %402 = memref.load %401[%215] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %403 = arith.mulf %29, %402 : f64
+// CHECK-NEXT:      %404 = arith.mulf %71, %402 : f64
+// CHECK-NEXT:      %405 = "enzymexla.pointer2memref"(%1) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %406 = memref.load %405[%255] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %407 = arith.mulf %73, %406 : f64
+// CHECK-NEXT:      %408 = arith.mulf %115, %406 : f64
+// CHECK-NEXT:      %409 = "enzymexla.pointer2memref"(%1) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %410 = memref.load %409[%295] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %411 = arith.mulf %117, %410 : f64
+// CHECK-NEXT:      %412 = arith.mulf %157, %410 : f64
+// CHECK-NEXT:      %413 = "enzymexla.pointer2memref"(%1) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %414 = memref.load %413[%335] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %415 = arith.mulf %159, %414 : f64
+// CHECK-NEXT:      %416 = arith.mulf %199, %414 : f64
+// CHECK-NEXT:      %417 = arith.addf %403, %404 : f64
+// CHECK-NEXT:      %418 = arith.addf %417, %407 : f64
+// CHECK-NEXT:      %419 = arith.addf %418, %408 : f64
+// CHECK-NEXT:      %420 = arith.addf %419, %411 : f64
+// CHECK-NEXT:      %421 = arith.addf %420, %412 : f64
+// CHECK-NEXT:      %422 = arith.addf %421, %415 : f64
+// CHECK-NEXT:      %423 = arith.addf %422, %416 : f64
+// CHECK-NEXT:      %424 = arith.mulf %423, %cst_1 : f64
+// CHECK-NEXT:      %425 = arith.mulf %400, %cst_2 : f64
+// CHECK-NEXT:      %426 = arith.addf %424, %425 : f64
+// CHECK-NEXT:      %427 = "enzymexla.pointer2memref"(%2) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %428 = memref.load %427[%43] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %429 = arith.mulf %29, %428 : f64
+// CHECK-NEXT:      %430 = arith.mulf %71, %428 : f64
+// CHECK-NEXT:      %431 = "enzymexla.pointer2memref"(%2) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %432 = memref.load %431[%87] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %433 = arith.mulf %73, %432 : f64
+// CHECK-NEXT:      %434 = arith.mulf %115, %432 : f64
+// CHECK-NEXT:      %435 = "enzymexla.pointer2memref"(%2) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %436 = memref.load %435[%129] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %437 = arith.mulf %117, %436 : f64
+// CHECK-NEXT:      %438 = arith.mulf %157, %436 : f64
+// CHECK-NEXT:      %439 = "enzymexla.pointer2memref"(%2) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %440 = memref.load %439[%171] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %441 = arith.mulf %159, %440 : f64
+// CHECK-NEXT:      %442 = arith.mulf %199, %440 : f64
+// CHECK-NEXT:      %443 = arith.addf %429, %430 : f64
+// CHECK-NEXT:      %444 = arith.addf %443, %433 : f64
+// CHECK-NEXT:      %445 = arith.addf %444, %434 : f64
+// CHECK-NEXT:      %446 = arith.addf %445, %437 : f64
+// CHECK-NEXT:      %447 = arith.addf %446, %438 : f64
+// CHECK-NEXT:      %448 = arith.addf %447, %441 : f64
+// CHECK-NEXT:      %449 = arith.addf %448, %442 : f64
+// CHECK-NEXT:      %450 = "enzymexla.pointer2memref"(%2) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %451 = memref.load %450[%219] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
 // CHECK-NEXT:      %452 = arith.mulf %29, %451 : f64
-// CHECK-NEXT:      %453 = arith.mulf %39, %451 : f64
-// CHECK-NEXT:      %454 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %455 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %456 = arith.addi %454, %455 : index
-// CHECK-NEXT:      %457 = "enzymexla.pointer2memref"(%5) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %458 = arith.addi %456, %c2 : index
-// CHECK-NEXT:      %459 = memref.load %457[%458] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %460 = arith.mulf %41, %459 : f64
-// CHECK-NEXT:      %461 = arith.mulf %51, %459 : f64
-// CHECK-NEXT:      %462 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %463 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %464 = arith.addi %462, %463 : index
-// CHECK-NEXT:      %465 = "enzymexla.pointer2memref"(%5) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %466 = arith.addi %464, %c3 : index
-// CHECK-NEXT:      %467 = memref.load %465[%466] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %468 = arith.mulf %53, %467 : f64
-// CHECK-NEXT:      %469 = arith.mulf %61, %467 : f64
-// CHECK-NEXT:      %470 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %471 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %472 = arith.addi %470, %471 : index
-// CHECK-NEXT:      %473 = "enzymexla.pointer2memref"(%5) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %474 = arith.addi %472, %c3 : index
-// CHECK-NEXT:      %475 = memref.load %473[%474] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %476 = arith.mulf %63, %475 : f64
-// CHECK-NEXT:      %477 = arith.mulf %71, %475 : f64
-// CHECK-NEXT:      %478 = arith.addf %452, %453 : f64
-// CHECK-NEXT:      %479 = arith.addf %478, %460 : f64
-// CHECK-NEXT:      %480 = arith.addf %479, %461 : f64
-// CHECK-NEXT:      %481 = arith.addf %480, %468 : f64
-// CHECK-NEXT:      %482 = arith.addf %481, %469 : f64
-// CHECK-NEXT:      %483 = arith.addf %482, %476 : f64
-// CHECK-NEXT:      %484 = arith.addf %483, %477 : f64
-// CHECK-NEXT:      %485 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %486 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %487 = arith.addi %485, %486 : index
-// CHECK-NEXT:      %488 = "enzymexla.pointer2memref"(%5) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %489 = arith.addi %487, %c68078 : index
-// CHECK-NEXT:      %490 = memref.load %488[%489] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %491 = arith.mulf %29, %490 : f64
-// CHECK-NEXT:      %492 = arith.mulf %39, %490 : f64
-// CHECK-NEXT:      %493 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %494 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %495 = arith.addi %493, %494 : index
-// CHECK-NEXT:      %496 = "enzymexla.pointer2memref"(%5) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %497 = arith.addi %495, %c68078 : index
-// CHECK-NEXT:      %498 = memref.load %496[%497] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %499 = arith.mulf %41, %498 : f64
-// CHECK-NEXT:      %500 = arith.mulf %51, %498 : f64
-// CHECK-NEXT:      %501 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %502 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %503 = arith.addi %501, %502 : index
-// CHECK-NEXT:      %504 = "enzymexla.pointer2memref"(%5) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %505 = arith.addi %503, %c68079 : index
-// CHECK-NEXT:      %506 = memref.load %504[%505] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %507 = arith.mulf %53, %506 : f64
-// CHECK-NEXT:      %508 = arith.mulf %61, %506 : f64
-// CHECK-NEXT:      %509 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %510 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %511 = arith.addi %509, %510 : index
-// CHECK-NEXT:      %512 = "enzymexla.pointer2memref"(%5) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %513 = arith.addi %511, %c68079 : index
-// CHECK-NEXT:      %514 = memref.load %512[%513] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %515 = arith.mulf %63, %514 : f64
-// CHECK-NEXT:      %516 = arith.mulf %71, %514 : f64
-// CHECK-NEXT:      %517 = arith.addf %491, %492 : f64
-// CHECK-NEXT:      %518 = arith.addf %517, %499 : f64
-// CHECK-NEXT:      %519 = arith.addf %518, %500 : f64
-// CHECK-NEXT:      %520 = arith.addf %519, %507 : f64
-// CHECK-NEXT:      %521 = arith.addf %520, %508 : f64
-// CHECK-NEXT:      %522 = arith.addf %521, %515 : f64
-// CHECK-NEXT:      %523 = arith.addf %522, %516 : f64
-// CHECK-NEXT:      %524 = arith.mulf %523, %cst_1 : f64
-// CHECK-NEXT:      %525 = arith.mulf %484, %cst_2 : f64
-// CHECK-NEXT:      %526 = arith.addf %524, %525 : f64
-// CHECK-NEXT:      %527 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %528 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %529 = arith.addi %527, %528 : index
-// CHECK-NEXT:      %530 = "enzymexla.pointer2memref"(%6) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %531 = arith.addi %529, %c2 : index
-// CHECK-NEXT:      %532 = memref.load %530[%531] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %533 = arith.mulf %29, %532 : f64
-// CHECK-NEXT:      %534 = arith.mulf %39, %532 : f64
-// CHECK-NEXT:      %535 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %536 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %537 = arith.addi %535, %536 : index
-// CHECK-NEXT:      %538 = "enzymexla.pointer2memref"(%6) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %539 = arith.addi %537, %c2 : index
-// CHECK-NEXT:      %540 = memref.load %538[%539] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %541 = arith.mulf %41, %540 : f64
-// CHECK-NEXT:      %542 = arith.mulf %51, %540 : f64
-// CHECK-NEXT:      %543 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %544 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %545 = arith.addi %543, %544 : index
-// CHECK-NEXT:      %546 = "enzymexla.pointer2memref"(%6) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %547 = arith.addi %545, %c3 : index
-// CHECK-NEXT:      %548 = memref.load %546[%547] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %549 = arith.mulf %53, %548 : f64
-// CHECK-NEXT:      %550 = arith.mulf %61, %548 : f64
-// CHECK-NEXT:      %551 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %552 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %553 = arith.addi %551, %552 : index
-// CHECK-NEXT:      %554 = "enzymexla.pointer2memref"(%6) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %555 = arith.addi %553, %c3 : index
-// CHECK-NEXT:      %556 = memref.load %554[%555] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %557 = arith.mulf %63, %556 : f64
-// CHECK-NEXT:      %558 = arith.mulf %71, %556 : f64
-// CHECK-NEXT:      %559 = arith.addf %533, %534 : f64
-// CHECK-NEXT:      %560 = arith.addf %559, %541 : f64
-// CHECK-NEXT:      %561 = arith.addf %560, %542 : f64
-// CHECK-NEXT:      %562 = arith.addf %561, %549 : f64
-// CHECK-NEXT:      %563 = arith.addf %562, %550 : f64
-// CHECK-NEXT:      %564 = arith.addf %563, %557 : f64
-// CHECK-NEXT:      %565 = arith.addf %564, %558 : f64
-// CHECK-NEXT:      %566 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %567 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %568 = arith.addi %566, %567 : index
-// CHECK-NEXT:      %569 = "enzymexla.pointer2memref"(%6) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %570 = arith.addi %568, %c68078 : index
-// CHECK-NEXT:      %571 = memref.load %569[%570] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %572 = arith.mulf %29, %571 : f64
-// CHECK-NEXT:      %573 = arith.mulf %39, %571 : f64
-// CHECK-NEXT:      %574 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %575 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %576 = arith.addi %574, %575 : index
-// CHECK-NEXT:      %577 = "enzymexla.pointer2memref"(%6) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %578 = arith.addi %576, %c68078 : index
-// CHECK-NEXT:      %579 = memref.load %577[%578] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %580 = arith.mulf %41, %579 : f64
-// CHECK-NEXT:      %581 = arith.mulf %51, %579 : f64
-// CHECK-NEXT:      %582 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %583 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %584 = arith.addi %582, %583 : index
-// CHECK-NEXT:      %585 = "enzymexla.pointer2memref"(%6) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %586 = arith.addi %584, %c68079 : index
-// CHECK-NEXT:      %587 = memref.load %585[%586] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %588 = arith.mulf %53, %587 : f64
-// CHECK-NEXT:      %589 = arith.mulf %61, %587 : f64
-// CHECK-NEXT:      %590 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %591 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %592 = arith.addi %590, %591 : index
-// CHECK-NEXT:      %593 = "enzymexla.pointer2memref"(%6) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %594 = arith.addi %592, %c68079 : index
-// CHECK-NEXT:      %595 = memref.load %593[%594] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %596 = arith.mulf %63, %595 : f64
-// CHECK-NEXT:      %597 = arith.mulf %71, %595 : f64
-// CHECK-NEXT:      %598 = arith.addf %572, %573 : f64
-// CHECK-NEXT:      %599 = arith.addf %598, %580 : f64
-// CHECK-NEXT:      %600 = arith.addf %599, %581 : f64
-// CHECK-NEXT:      %601 = arith.addf %600, %588 : f64
-// CHECK-NEXT:      %602 = arith.addf %601, %589 : f64
-// CHECK-NEXT:      %603 = arith.addf %602, %596 : f64
-// CHECK-NEXT:      %604 = arith.addf %603, %597 : f64
-// CHECK-NEXT:      %605 = arith.mulf %604, %cst_1 : f64
-// CHECK-NEXT:      %606 = arith.mulf %565, %cst_2 : f64
-// CHECK-NEXT:      %607 = arith.addf %605, %606 : f64
-// CHECK-NEXT:      %608 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %609 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %610 = arith.addi %608, %609 : index
-// CHECK-NEXT:      %611 = "enzymexla.pointer2memref"(%7) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %612 = arith.addi %610, %c2 : index
-// CHECK-NEXT:      %613 = memref.load %611[%612] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %614 = arith.mulf %29, %613 : f64
-// CHECK-NEXT:      %615 = arith.mulf %39, %613 : f64
-// CHECK-NEXT:      %616 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %617 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %618 = arith.addi %616, %617 : index
-// CHECK-NEXT:      %619 = "enzymexla.pointer2memref"(%7) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %620 = arith.addi %618, %c2 : index
-// CHECK-NEXT:      %621 = memref.load %619[%620] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %622 = arith.mulf %41, %621 : f64
-// CHECK-NEXT:      %623 = arith.mulf %51, %621 : f64
-// CHECK-NEXT:      %624 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %625 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %626 = arith.addi %624, %625 : index
-// CHECK-NEXT:      %627 = "enzymexla.pointer2memref"(%7) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %628 = arith.addi %626, %c3 : index
-// CHECK-NEXT:      %629 = memref.load %627[%628] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %630 = arith.mulf %53, %629 : f64
-// CHECK-NEXT:      %631 = arith.mulf %61, %629 : f64
-// CHECK-NEXT:      %632 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %633 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %634 = arith.addi %632, %633 : index
-// CHECK-NEXT:      %635 = "enzymexla.pointer2memref"(%7) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %636 = arith.addi %634, %c3 : index
-// CHECK-NEXT:      %637 = memref.load %635[%636] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %638 = arith.mulf %63, %637 : f64
-// CHECK-NEXT:      %639 = arith.mulf %71, %637 : f64
-// CHECK-NEXT:      %640 = arith.addf %614, %615 : f64
-// CHECK-NEXT:      %641 = arith.addf %640, %622 : f64
-// CHECK-NEXT:      %642 = arith.addf %641, %623 : f64
-// CHECK-NEXT:      %643 = arith.addf %642, %630 : f64
-// CHECK-NEXT:      %644 = arith.addf %643, %631 : f64
+// CHECK-NEXT:      %453 = arith.mulf %71, %451 : f64
+// CHECK-NEXT:      %454 = "enzymexla.pointer2memref"(%2) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %455 = memref.load %454[%259] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %456 = arith.mulf %73, %455 : f64
+// CHECK-NEXT:      %457 = arith.mulf %115, %455 : f64
+// CHECK-NEXT:      %458 = "enzymexla.pointer2memref"(%2) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %459 = memref.load %458[%299] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %460 = arith.mulf %117, %459 : f64
+// CHECK-NEXT:      %461 = arith.mulf %157, %459 : f64
+// CHECK-NEXT:      %462 = "enzymexla.pointer2memref"(%2) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %463 = memref.load %462[%339] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %464 = arith.mulf %159, %463 : f64
+// CHECK-NEXT:      %465 = arith.mulf %199, %463 : f64
+// CHECK-NEXT:      %466 = arith.addf %452, %453 : f64
+// CHECK-NEXT:      %467 = arith.addf %466, %456 : f64
+// CHECK-NEXT:      %468 = arith.addf %467, %457 : f64
+// CHECK-NEXT:      %469 = arith.addf %468, %460 : f64
+// CHECK-NEXT:      %470 = arith.addf %469, %461 : f64
+// CHECK-NEXT:      %471 = arith.addf %470, %464 : f64
+// CHECK-NEXT:      %472 = arith.addf %471, %465 : f64
+// CHECK-NEXT:      %473 = arith.mulf %472, %cst_1 : f64
+// CHECK-NEXT:      %474 = arith.mulf %449, %cst_2 : f64
+// CHECK-NEXT:      %475 = arith.addf %473, %474 : f64
+// CHECK-NEXT:      %476 = "enzymexla.pointer2memref"(%3) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %477 = memref.load %476[%47] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %478 = arith.mulf %29, %477 : f64
+// CHECK-NEXT:      %479 = arith.mulf %71, %477 : f64
+// CHECK-NEXT:      %480 = "enzymexla.pointer2memref"(%3) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %481 = memref.load %480[%91] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %482 = arith.mulf %73, %481 : f64
+// CHECK-NEXT:      %483 = arith.mulf %115, %481 : f64
+// CHECK-NEXT:      %484 = "enzymexla.pointer2memref"(%3) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %485 = memref.load %484[%133] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %486 = arith.mulf %117, %485 : f64
+// CHECK-NEXT:      %487 = arith.mulf %157, %485 : f64
+// CHECK-NEXT:      %488 = "enzymexla.pointer2memref"(%3) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %489 = memref.load %488[%175] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %490 = arith.mulf %159, %489 : f64
+// CHECK-NEXT:      %491 = arith.mulf %199, %489 : f64
+// CHECK-NEXT:      %492 = arith.addf %478, %479 : f64
+// CHECK-NEXT:      %493 = arith.addf %492, %482 : f64
+// CHECK-NEXT:      %494 = arith.addf %493, %483 : f64
+// CHECK-NEXT:      %495 = arith.addf %494, %486 : f64
+// CHECK-NEXT:      %496 = arith.addf %495, %487 : f64
+// CHECK-NEXT:      %497 = arith.addf %496, %490 : f64
+// CHECK-NEXT:      %498 = arith.addf %497, %491 : f64
+// CHECK-NEXT:      %499 = "enzymexla.pointer2memref"(%3) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %500 = memref.load %499[%223] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %501 = arith.mulf %29, %500 : f64
+// CHECK-NEXT:      %502 = arith.mulf %71, %500 : f64
+// CHECK-NEXT:      %503 = "enzymexla.pointer2memref"(%3) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %504 = memref.load %503[%263] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %505 = arith.mulf %73, %504 : f64
+// CHECK-NEXT:      %506 = arith.mulf %115, %504 : f64
+// CHECK-NEXT:      %507 = "enzymexla.pointer2memref"(%3) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %508 = memref.load %507[%303] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %509 = arith.mulf %117, %508 : f64
+// CHECK-NEXT:      %510 = arith.mulf %157, %508 : f64
+// CHECK-NEXT:      %511 = "enzymexla.pointer2memref"(%3) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %512 = memref.load %511[%343] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %513 = arith.mulf %159, %512 : f64
+// CHECK-NEXT:      %514 = arith.mulf %199, %512 : f64
+// CHECK-NEXT:      %515 = arith.addf %501, %502 : f64
+// CHECK-NEXT:      %516 = arith.addf %515, %505 : f64
+// CHECK-NEXT:      %517 = arith.addf %516, %506 : f64
+// CHECK-NEXT:      %518 = arith.addf %517, %509 : f64
+// CHECK-NEXT:      %519 = arith.addf %518, %510 : f64
+// CHECK-NEXT:      %520 = arith.addf %519, %513 : f64
+// CHECK-NEXT:      %521 = arith.addf %520, %514 : f64
+// CHECK-NEXT:      %522 = arith.mulf %521, %cst_1 : f64
+// CHECK-NEXT:      %523 = arith.mulf %498, %cst_2 : f64
+// CHECK-NEXT:      %524 = arith.addf %522, %523 : f64
+// CHECK-NEXT:      %525 = "enzymexla.pointer2memref"(%4) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %526 = memref.load %525[%51] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %527 = arith.mulf %29, %526 : f64
+// CHECK-NEXT:      %528 = arith.mulf %71, %526 : f64
+// CHECK-NEXT:      %529 = "enzymexla.pointer2memref"(%4) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %530 = memref.load %529[%95] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %531 = arith.mulf %73, %530 : f64
+// CHECK-NEXT:      %532 = arith.mulf %115, %530 : f64
+// CHECK-NEXT:      %533 = "enzymexla.pointer2memref"(%4) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %534 = memref.load %533[%137] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %535 = arith.mulf %117, %534 : f64
+// CHECK-NEXT:      %536 = arith.mulf %157, %534 : f64
+// CHECK-NEXT:      %537 = "enzymexla.pointer2memref"(%4) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %538 = memref.load %537[%179] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %539 = arith.mulf %159, %538 : f64
+// CHECK-NEXT:      %540 = arith.mulf %199, %538 : f64
+// CHECK-NEXT:      %541 = arith.addf %527, %528 : f64
+// CHECK-NEXT:      %542 = arith.addf %541, %531 : f64
+// CHECK-NEXT:      %543 = arith.addf %542, %532 : f64
+// CHECK-NEXT:      %544 = arith.addf %543, %535 : f64
+// CHECK-NEXT:      %545 = arith.addf %544, %536 : f64
+// CHECK-NEXT:      %546 = arith.addf %545, %539 : f64
+// CHECK-NEXT:      %547 = arith.addf %546, %540 : f64
+// CHECK-NEXT:      %548 = "enzymexla.pointer2memref"(%4) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %549 = memref.load %548[%227] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %550 = arith.mulf %29, %549 : f64
+// CHECK-NEXT:      %551 = arith.mulf %71, %549 : f64
+// CHECK-NEXT:      %552 = "enzymexla.pointer2memref"(%4) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %553 = memref.load %552[%267] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %554 = arith.mulf %73, %553 : f64
+// CHECK-NEXT:      %555 = arith.mulf %115, %553 : f64
+// CHECK-NEXT:      %556 = "enzymexla.pointer2memref"(%4) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %557 = memref.load %556[%307] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %558 = arith.mulf %117, %557 : f64
+// CHECK-NEXT:      %559 = arith.mulf %157, %557 : f64
+// CHECK-NEXT:      %560 = "enzymexla.pointer2memref"(%4) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %561 = memref.load %560[%347] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %562 = arith.mulf %159, %561 : f64
+// CHECK-NEXT:      %563 = arith.mulf %199, %561 : f64
+// CHECK-NEXT:      %564 = arith.addf %550, %551 : f64
+// CHECK-NEXT:      %565 = arith.addf %564, %554 : f64
+// CHECK-NEXT:      %566 = arith.addf %565, %555 : f64
+// CHECK-NEXT:      %567 = arith.addf %566, %558 : f64
+// CHECK-NEXT:      %568 = arith.addf %567, %559 : f64
+// CHECK-NEXT:      %569 = arith.addf %568, %562 : f64
+// CHECK-NEXT:      %570 = arith.addf %569, %563 : f64
+// CHECK-NEXT:      %571 = arith.mulf %570, %cst_1 : f64
+// CHECK-NEXT:      %572 = arith.mulf %547, %cst_2 : f64
+// CHECK-NEXT:      %573 = arith.addf %571, %572 : f64
+// CHECK-NEXT:      %574 = "enzymexla.pointer2memref"(%5) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %575 = memref.load %574[%55] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %576 = arith.mulf %29, %575 : f64
+// CHECK-NEXT:      %577 = arith.mulf %71, %575 : f64
+// CHECK-NEXT:      %578 = "enzymexla.pointer2memref"(%5) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %579 = memref.load %578[%99] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %580 = arith.mulf %73, %579 : f64
+// CHECK-NEXT:      %581 = arith.mulf %115, %579 : f64
+// CHECK-NEXT:      %582 = "enzymexla.pointer2memref"(%5) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %583 = memref.load %582[%141] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %584 = arith.mulf %117, %583 : f64
+// CHECK-NEXT:      %585 = arith.mulf %157, %583 : f64
+// CHECK-NEXT:      %586 = "enzymexla.pointer2memref"(%5) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %587 = memref.load %586[%183] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %588 = arith.mulf %159, %587 : f64
+// CHECK-NEXT:      %589 = arith.mulf %199, %587 : f64
+// CHECK-NEXT:      %590 = arith.addf %576, %577 : f64
+// CHECK-NEXT:      %591 = arith.addf %590, %580 : f64
+// CHECK-NEXT:      %592 = arith.addf %591, %581 : f64
+// CHECK-NEXT:      %593 = arith.addf %592, %584 : f64
+// CHECK-NEXT:      %594 = arith.addf %593, %585 : f64
+// CHECK-NEXT:      %595 = arith.addf %594, %588 : f64
+// CHECK-NEXT:      %596 = arith.addf %595, %589 : f64
+// CHECK-NEXT:      %597 = "enzymexla.pointer2memref"(%5) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %598 = memref.load %597[%231] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %599 = arith.mulf %29, %598 : f64
+// CHECK-NEXT:      %600 = arith.mulf %71, %598 : f64
+// CHECK-NEXT:      %601 = "enzymexla.pointer2memref"(%5) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %602 = memref.load %601[%271] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %603 = arith.mulf %73, %602 : f64
+// CHECK-NEXT:      %604 = arith.mulf %115, %602 : f64
+// CHECK-NEXT:      %605 = "enzymexla.pointer2memref"(%5) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %606 = memref.load %605[%311] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %607 = arith.mulf %117, %606 : f64
+// CHECK-NEXT:      %608 = arith.mulf %157, %606 : f64
+// CHECK-NEXT:      %609 = "enzymexla.pointer2memref"(%5) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %610 = memref.load %609[%351] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %611 = arith.mulf %159, %610 : f64
+// CHECK-NEXT:      %612 = arith.mulf %199, %610 : f64
+// CHECK-NEXT:      %613 = arith.addf %599, %600 : f64
+// CHECK-NEXT:      %614 = arith.addf %613, %603 : f64
+// CHECK-NEXT:      %615 = arith.addf %614, %604 : f64
+// CHECK-NEXT:      %616 = arith.addf %615, %607 : f64
+// CHECK-NEXT:      %617 = arith.addf %616, %608 : f64
+// CHECK-NEXT:      %618 = arith.addf %617, %611 : f64
+// CHECK-NEXT:      %619 = arith.addf %618, %612 : f64
+// CHECK-NEXT:      %620 = arith.mulf %619, %cst_1 : f64
+// CHECK-NEXT:      %621 = arith.mulf %596, %cst_2 : f64
+// CHECK-NEXT:      %622 = arith.addf %620, %621 : f64
+// CHECK-NEXT:      %623 = "enzymexla.pointer2memref"(%6) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %624 = memref.load %623[%59] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %625 = arith.mulf %29, %624 : f64
+// CHECK-NEXT:      %626 = arith.mulf %71, %624 : f64
+// CHECK-NEXT:      %627 = "enzymexla.pointer2memref"(%6) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %628 = memref.load %627[%103] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %629 = arith.mulf %73, %628 : f64
+// CHECK-NEXT:      %630 = arith.mulf %115, %628 : f64
+// CHECK-NEXT:      %631 = "enzymexla.pointer2memref"(%6) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %632 = memref.load %631[%145] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %633 = arith.mulf %117, %632 : f64
+// CHECK-NEXT:      %634 = arith.mulf %157, %632 : f64
+// CHECK-NEXT:      %635 = "enzymexla.pointer2memref"(%6) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %636 = memref.load %635[%187] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %637 = arith.mulf %159, %636 : f64
+// CHECK-NEXT:      %638 = arith.mulf %199, %636 : f64
+// CHECK-NEXT:      %639 = arith.addf %625, %626 : f64
+// CHECK-NEXT:      %640 = arith.addf %639, %629 : f64
+// CHECK-NEXT:      %641 = arith.addf %640, %630 : f64
+// CHECK-NEXT:      %642 = arith.addf %641, %633 : f64
+// CHECK-NEXT:      %643 = arith.addf %642, %634 : f64
+// CHECK-NEXT:      %644 = arith.addf %643, %637 : f64
 // CHECK-NEXT:      %645 = arith.addf %644, %638 : f64
-// CHECK-NEXT:      %646 = arith.addf %645, %639 : f64
-// CHECK-NEXT:      %647 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %648 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %649 = arith.addi %647, %648 : index
-// CHECK-NEXT:      %650 = "enzymexla.pointer2memref"(%7) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %651 = arith.addi %649, %c68078 : index
-// CHECK-NEXT:      %652 = memref.load %650[%651] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %653 = arith.mulf %29, %652 : f64
-// CHECK-NEXT:      %654 = arith.mulf %39, %652 : f64
-// CHECK-NEXT:      %655 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %656 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %657 = arith.addi %655, %656 : index
-// CHECK-NEXT:      %658 = "enzymexla.pointer2memref"(%7) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %659 = arith.addi %657, %c68078 : index
-// CHECK-NEXT:      %660 = memref.load %658[%659] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %661 = arith.mulf %41, %660 : f64
-// CHECK-NEXT:      %662 = arith.mulf %51, %660 : f64
-// CHECK-NEXT:      %663 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %664 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %665 = arith.addi %663, %664 : index
-// CHECK-NEXT:      %666 = "enzymexla.pointer2memref"(%7) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %667 = arith.addi %665, %c68079 : index
-// CHECK-NEXT:      %668 = memref.load %666[%667] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %669 = arith.mulf %53, %668 : f64
-// CHECK-NEXT:      %670 = arith.mulf %61, %668 : f64
-// CHECK-NEXT:      %671 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %672 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %673 = arith.addi %671, %672 : index
-// CHECK-NEXT:      %674 = "enzymexla.pointer2memref"(%7) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %675 = arith.addi %673, %c68079 : index
-// CHECK-NEXT:      %676 = memref.load %674[%675] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %677 = arith.mulf %63, %676 : f64
-// CHECK-NEXT:      %678 = arith.mulf %71, %676 : f64
-// CHECK-NEXT:      %679 = arith.addf %653, %654 : f64
-// CHECK-NEXT:      %680 = arith.addf %679, %661 : f64
-// CHECK-NEXT:      %681 = arith.addf %680, %662 : f64
-// CHECK-NEXT:      %682 = arith.addf %681, %669 : f64
-// CHECK-NEXT:      %683 = arith.addf %682, %670 : f64
-// CHECK-NEXT:      %684 = arith.addf %683, %677 : f64
-// CHECK-NEXT:      %685 = arith.addf %684, %678 : f64
-// CHECK-NEXT:      %686 = arith.mulf %685, %cst_1 : f64
-// CHECK-NEXT:      %687 = arith.mulf %646, %cst_2 : f64
-// CHECK-NEXT:      %688 = arith.addf %686, %687 : f64
-// CHECK-NEXT:      %689 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %690 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %691 = arith.addi %689, %690 : index
-// CHECK-NEXT:      %692 = "enzymexla.pointer2memref"(%8) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %693 = arith.addi %691, %c2 : index
-// CHECK-NEXT:      %694 = memref.load %692[%693] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %695 = arith.mulf %29, %694 : f64
-// CHECK-NEXT:      %696 = arith.mulf %39, %694 : f64
-// CHECK-NEXT:      %697 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %698 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %699 = arith.addi %697, %698 : index
-// CHECK-NEXT:      %700 = "enzymexla.pointer2memref"(%8) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %701 = arith.addi %699, %c2 : index
-// CHECK-NEXT:      %702 = memref.load %700[%701] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %703 = arith.mulf %41, %702 : f64
-// CHECK-NEXT:      %704 = arith.mulf %51, %702 : f64
-// CHECK-NEXT:      %705 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %706 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %707 = arith.addi %705, %706 : index
-// CHECK-NEXT:      %708 = "enzymexla.pointer2memref"(%8) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %709 = arith.addi %707, %c3 : index
-// CHECK-NEXT:      %710 = memref.load %708[%709] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %711 = arith.mulf %53, %710 : f64
-// CHECK-NEXT:      %712 = arith.mulf %61, %710 : f64
-// CHECK-NEXT:      %713 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %714 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %715 = arith.addi %713, %714 : index
-// CHECK-NEXT:      %716 = "enzymexla.pointer2memref"(%8) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %717 = arith.addi %715, %c3 : index
-// CHECK-NEXT:      %718 = memref.load %716[%717] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %719 = arith.mulf %63, %718 : f64
-// CHECK-NEXT:      %720 = arith.mulf %71, %718 : f64
-// CHECK-NEXT:      %721 = arith.addf %695, %696 : f64
-// CHECK-NEXT:      %722 = arith.addf %721, %703 : f64
-// CHECK-NEXT:      %723 = arith.addf %722, %704 : f64
-// CHECK-NEXT:      %724 = arith.addf %723, %711 : f64
-// CHECK-NEXT:      %725 = arith.addf %724, %712 : f64
-// CHECK-NEXT:      %726 = arith.addf %725, %719 : f64
-// CHECK-NEXT:      %727 = arith.addf %726, %720 : f64
-// CHECK-NEXT:      %728 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %729 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %730 = arith.addi %728, %729 : index
-// CHECK-NEXT:      %731 = "enzymexla.pointer2memref"(%8) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %732 = arith.addi %730, %c68078 : index
-// CHECK-NEXT:      %733 = memref.load %731[%732] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %734 = arith.mulf %29, %733 : f64
-// CHECK-NEXT:      %735 = arith.mulf %39, %733 : f64
-// CHECK-NEXT:      %736 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %737 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %738 = arith.addi %736, %737 : index
-// CHECK-NEXT:      %739 = "enzymexla.pointer2memref"(%8) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %740 = arith.addi %738, %c68078 : index
-// CHECK-NEXT:      %741 = memref.load %739[%740] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %742 = arith.mulf %41, %741 : f64
-// CHECK-NEXT:      %743 = arith.mulf %51, %741 : f64
-// CHECK-NEXT:      %744 = arith.index_cast %31 : i64 to index
-// CHECK-NEXT:      %745 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %746 = arith.addi %744, %745 : index
-// CHECK-NEXT:      %747 = "enzymexla.pointer2memref"(%8) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %748 = arith.addi %746, %c68079 : index
-// CHECK-NEXT:      %749 = memref.load %747[%748] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %750 = arith.mulf %53, %749 : f64
-// CHECK-NEXT:      %751 = arith.mulf %61, %749 : f64
-// CHECK-NEXT:      %752 = arith.index_cast %43 : i64 to index
-// CHECK-NEXT:      %753 = arith.index_cast %11 : i64 to index
-// CHECK-NEXT:      %754 = arith.addi %752, %753 : index
-// CHECK-NEXT:      %755 = "enzymexla.pointer2memref"(%8) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
-// CHECK-NEXT:      %756 = arith.addi %754, %c68079 : index
-// CHECK-NEXT:      %757 = memref.load %755[%756] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
-// CHECK-NEXT:      %758 = arith.mulf %63, %757 : f64
-// CHECK-NEXT:      %759 = arith.mulf %71, %757 : f64
-// CHECK-NEXT:      %760 = arith.addf %734, %735 : f64
-// CHECK-NEXT:      %761 = arith.addf %760, %742 : f64
-// CHECK-NEXT:      %762 = arith.addf %761, %743 : f64
-// CHECK-NEXT:      %763 = arith.addf %762, %750 : f64
-// CHECK-NEXT:      %764 = arith.addf %763, %751 : f64
+// CHECK-NEXT:      %646 = "enzymexla.pointer2memref"(%6) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %647 = memref.load %646[%235] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %648 = arith.mulf %29, %647 : f64
+// CHECK-NEXT:      %649 = arith.mulf %71, %647 : f64
+// CHECK-NEXT:      %650 = "enzymexla.pointer2memref"(%6) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %651 = memref.load %650[%275] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %652 = arith.mulf %73, %651 : f64
+// CHECK-NEXT:      %653 = arith.mulf %115, %651 : f64
+// CHECK-NEXT:      %654 = "enzymexla.pointer2memref"(%6) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %655 = memref.load %654[%315] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %656 = arith.mulf %117, %655 : f64
+// CHECK-NEXT:      %657 = arith.mulf %157, %655 : f64
+// CHECK-NEXT:      %658 = "enzymexla.pointer2memref"(%6) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %659 = memref.load %658[%355] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %660 = arith.mulf %159, %659 : f64
+// CHECK-NEXT:      %661 = arith.mulf %199, %659 : f64
+// CHECK-NEXT:      %662 = arith.addf %648, %649 : f64
+// CHECK-NEXT:      %663 = arith.addf %662, %652 : f64
+// CHECK-NEXT:      %664 = arith.addf %663, %653 : f64
+// CHECK-NEXT:      %665 = arith.addf %664, %656 : f64
+// CHECK-NEXT:      %666 = arith.addf %665, %657 : f64
+// CHECK-NEXT:      %667 = arith.addf %666, %660 : f64
+// CHECK-NEXT:      %668 = arith.addf %667, %661 : f64
+// CHECK-NEXT:      %669 = arith.mulf %668, %cst_1 : f64
+// CHECK-NEXT:      %670 = arith.mulf %645, %cst_2 : f64
+// CHECK-NEXT:      %671 = arith.addf %669, %670 : f64
+// CHECK-NEXT:      %672 = "enzymexla.pointer2memref"(%7) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %673 = memref.load %672[%63] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %674 = arith.mulf %29, %673 : f64
+// CHECK-NEXT:      %675 = arith.mulf %71, %673 : f64
+// CHECK-NEXT:      %676 = "enzymexla.pointer2memref"(%7) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %677 = memref.load %676[%107] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %678 = arith.mulf %73, %677 : f64
+// CHECK-NEXT:      %679 = arith.mulf %115, %677 : f64
+// CHECK-NEXT:      %680 = "enzymexla.pointer2memref"(%7) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %681 = memref.load %680[%149] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %682 = arith.mulf %117, %681 : f64
+// CHECK-NEXT:      %683 = arith.mulf %157, %681 : f64
+// CHECK-NEXT:      %684 = "enzymexla.pointer2memref"(%7) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %685 = memref.load %684[%191] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %686 = arith.mulf %159, %685 : f64
+// CHECK-NEXT:      %687 = arith.mulf %199, %685 : f64
+// CHECK-NEXT:      %688 = arith.addf %674, %675 : f64
+// CHECK-NEXT:      %689 = arith.addf %688, %678 : f64
+// CHECK-NEXT:      %690 = arith.addf %689, %679 : f64
+// CHECK-NEXT:      %691 = arith.addf %690, %682 : f64
+// CHECK-NEXT:      %692 = arith.addf %691, %683 : f64
+// CHECK-NEXT:      %693 = arith.addf %692, %686 : f64
+// CHECK-NEXT:      %694 = arith.addf %693, %687 : f64
+// CHECK-NEXT:      %695 = "enzymexla.pointer2memref"(%7) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %696 = memref.load %695[%239] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %697 = arith.mulf %29, %696 : f64
+// CHECK-NEXT:      %698 = arith.mulf %71, %696 : f64
+// CHECK-NEXT:      %699 = "enzymexla.pointer2memref"(%7) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %700 = memref.load %699[%279] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %701 = arith.mulf %73, %700 : f64
+// CHECK-NEXT:      %702 = arith.mulf %115, %700 : f64
+// CHECK-NEXT:      %703 = "enzymexla.pointer2memref"(%7) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %704 = memref.load %703[%319] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %705 = arith.mulf %117, %704 : f64
+// CHECK-NEXT:      %706 = arith.mulf %157, %704 : f64
+// CHECK-NEXT:      %707 = "enzymexla.pointer2memref"(%7) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %708 = memref.load %707[%359] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %709 = arith.mulf %159, %708 : f64
+// CHECK-NEXT:      %710 = arith.mulf %199, %708 : f64
+// CHECK-NEXT:      %711 = arith.addf %697, %698 : f64
+// CHECK-NEXT:      %712 = arith.addf %711, %701 : f64
+// CHECK-NEXT:      %713 = arith.addf %712, %702 : f64
+// CHECK-NEXT:      %714 = arith.addf %713, %705 : f64
+// CHECK-NEXT:      %715 = arith.addf %714, %706 : f64
+// CHECK-NEXT:      %716 = arith.addf %715, %709 : f64
+// CHECK-NEXT:      %717 = arith.addf %716, %710 : f64
+// CHECK-NEXT:      %718 = arith.mulf %717, %cst_1 : f64
+// CHECK-NEXT:      %719 = arith.mulf %694, %cst_2 : f64
+// CHECK-NEXT:      %720 = arith.addf %718, %719 : f64
+// CHECK-NEXT:      %721 = "enzymexla.pointer2memref"(%8) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %722 = memref.load %721[%67] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %723 = arith.mulf %29, %722 : f64
+// CHECK-NEXT:      %724 = arith.mulf %71, %722 : f64
+// CHECK-NEXT:      %725 = "enzymexla.pointer2memref"(%8) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %726 = memref.load %725[%111] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %727 = arith.mulf %73, %726 : f64
+// CHECK-NEXT:      %728 = arith.mulf %115, %726 : f64
+// CHECK-NEXT:      %729 = "enzymexla.pointer2memref"(%8) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %730 = memref.load %729[%153] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %731 = arith.mulf %117, %730 : f64
+// CHECK-NEXT:      %732 = arith.mulf %157, %730 : f64
+// CHECK-NEXT:      %733 = "enzymexla.pointer2memref"(%8) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %734 = memref.load %733[%195] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %735 = arith.mulf %159, %734 : f64
+// CHECK-NEXT:      %736 = arith.mulf %199, %734 : f64
+// CHECK-NEXT:      %737 = arith.addf %723, %724 : f64
+// CHECK-NEXT:      %738 = arith.addf %737, %727 : f64
+// CHECK-NEXT:      %739 = arith.addf %738, %728 : f64
+// CHECK-NEXT:      %740 = arith.addf %739, %731 : f64
+// CHECK-NEXT:      %741 = arith.addf %740, %732 : f64
+// CHECK-NEXT:      %742 = arith.addf %741, %735 : f64
+// CHECK-NEXT:      %743 = arith.addf %742, %736 : f64
+// CHECK-NEXT:      %744 = "enzymexla.pointer2memref"(%8) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %745 = memref.load %744[%243] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %746 = arith.mulf %29, %745 : f64
+// CHECK-NEXT:      %747 = arith.mulf %71, %745 : f64
+// CHECK-NEXT:      %748 = "enzymexla.pointer2memref"(%8) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %749 = memref.load %748[%283] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %750 = arith.mulf %73, %749 : f64
+// CHECK-NEXT:      %751 = arith.mulf %115, %749 : f64
+// CHECK-NEXT:      %752 = "enzymexla.pointer2memref"(%8) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %753 = memref.load %752[%323] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %754 = arith.mulf %117, %753 : f64
+// CHECK-NEXT:      %755 = arith.mulf %157, %753 : f64
+// CHECK-NEXT:      %756 = "enzymexla.pointer2memref"(%8) : (!llvm.ptr<1>) -> memref<?xf64, 1 : index>
+// CHECK-NEXT:      %757 = memref.load %756[%363] alignment(8) {ordering = 0 : i64, tbaa = [#tbaa_tag]} : memref<?xf64, 1 : index>
+// CHECK-NEXT:      %758 = arith.mulf %159, %757 : f64
+// CHECK-NEXT:      %759 = arith.mulf %199, %757 : f64
+// CHECK-NEXT:      %760 = arith.addf %746, %747 : f64
+// CHECK-NEXT:      %761 = arith.addf %760, %750 : f64
+// CHECK-NEXT:      %762 = arith.addf %761, %751 : f64
+// CHECK-NEXT:      %763 = arith.addf %762, %754 : f64
+// CHECK-NEXT:      %764 = arith.addf %763, %755 : f64
 // CHECK-NEXT:      %765 = arith.addf %764, %758 : f64
 // CHECK-NEXT:      %766 = arith.addf %765, %759 : f64
 // CHECK-NEXT:      %767 = arith.mulf %766, %cst_1 : f64
-// CHECK-NEXT:      %768 = arith.mulf %727, %cst_2 : f64
+// CHECK-NEXT:      %768 = arith.mulf %743, %cst_2 : f64
 // CHECK-NEXT:      %769 = arith.addf %767, %768 : f64
-// CHECK-NEXT:      %770 = arith.addf %688, %769 : f64
+// CHECK-NEXT:      %770 = arith.addf %720, %769 : f64
 // CHECK-NEXT:      %771 = affine.load %arg10[%arg22 + 7, %arg23 + 7] : memref<99x194xf64, 1>
 // CHECK-NEXT:      %772 = affine.load %arg10[%arg22 + 6, %arg23 + 7] : memref<99x194xf64, 1>
 // CHECK-NEXT:      %773 = affine.load %arg10[%arg22 + 7, %arg23 + 6] : memref<99x194xf64, 1>
@@ -1380,20 +1380,20 @@ module {
 // CHECK-NEXT:      %799 = math.sqrt %798 : f64
 // CHECK-NEXT:      %800 = arith.divf %786, %799 : f64
 // CHECK-NEXT:      %801 = arith.divf %795, %799 : f64
-// CHECK-NEXT:      %802 = arith.mulf %121, %800 : f64
-// CHECK-NEXT:      %803 = arith.mulf %202, %801 : f64
+// CHECK-NEXT:      %802 = arith.mulf %377, %800 : f64
+// CHECK-NEXT:      %803 = arith.mulf %426, %801 : f64
 // CHECK-NEXT:      %804 = arith.addf %802, %803 : f64
-// CHECK-NEXT:      %805 = arith.negf %121 : f64
+// CHECK-NEXT:      %805 = arith.negf %377 : f64
 // CHECK-NEXT:      %806 = arith.mulf %805, %801 : f64
-// CHECK-NEXT:      %807 = arith.mulf %202, %800 : f64
+// CHECK-NEXT:      %807 = arith.mulf %426, %800 : f64
 // CHECK-NEXT:      %808 = arith.addf %807, %806 : f64
 // CHECK-NEXT:      affine.store %804, %arg0[0, %arg22 + 6, %arg23 + 6] : memref<1x99x194xf64, 1>
 // CHECK-NEXT:      affine.store %808, %arg1[0, %arg22 + 6, %arg23 + 6] : memref<1x99x194xf64, 1>
-// CHECK-NEXT:      affine.store %283, %arg2[0, %arg22 + 6, %arg23 + 6] : memref<1x99x194xf64, 1>
-// CHECK-NEXT:      affine.store %445, %arg3[0, %arg22 + 6, %arg23 + 6] : memref<1x99x194xf64, 1>
-// CHECK-NEXT:      affine.store %364, %arg4[0, %arg22 + 6, %arg23 + 6] : memref<1x99x194xf64, 1>
-// CHECK-NEXT:      affine.store %526, %arg5[0, %arg22 + 6, %arg23 + 6] : memref<1x99x194xf64, 1>
-// CHECK-NEXT:      affine.store %607, %arg6[0, %arg22 + 6, %arg23 + 6] : memref<1x99x194xf64, 1>
+// CHECK-NEXT:      affine.store %475, %arg2[0, %arg22 + 6, %arg23 + 6] : memref<1x99x194xf64, 1>
+// CHECK-NEXT:      affine.store %573, %arg3[0, %arg22 + 6, %arg23 + 6] : memref<1x99x194xf64, 1>
+// CHECK-NEXT:      affine.store %524, %arg4[0, %arg22 + 6, %arg23 + 6] : memref<1x99x194xf64, 1>
+// CHECK-NEXT:      affine.store %622, %arg5[0, %arg22 + 6, %arg23 + 6] : memref<1x99x194xf64, 1>
+// CHECK-NEXT:      affine.store %671, %arg6[0, %arg22 + 6, %arg23 + 6] : memref<1x99x194xf64, 1>
 // CHECK-NEXT:      affine.store %770, %arg7[0, %arg22 + 6, %arg23 + 6] : memref<1x99x194xf64, 1>
 // CHECK-NEXT:    }
 // CHECK-NEXT:    return

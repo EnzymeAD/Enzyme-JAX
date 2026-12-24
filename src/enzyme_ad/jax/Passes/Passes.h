@@ -77,7 +77,7 @@ bool fully2ComposeAffineMapAndOperands(
     mlir::AffineMap *map, llvm::SmallVectorImpl<mlir::Value> *operands,
     mlir::Region *scope, bool throughSymbols);
 bool isValidIndex(mlir::Value val, mlir::Region *scope);
-bool isValidSymbolInt(mlir::Value val, bool recur, mlir::Region *scope);
+bool isTrivialAffineSymbol(mlir::Value val, mlir::Region *scope);
 mlir::Region *getLocalAffineScope(mlir::Operation *op);
 
 struct ValueOrInt {
