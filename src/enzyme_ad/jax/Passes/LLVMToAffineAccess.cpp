@@ -917,6 +917,38 @@ static Value convertToIndex(Value v) {
       .getResult();
 }
 
+static bool isFixedSizedType(Type ty, SmallPtrSetImpl<Type> &visiting) {
+  if (ty.isIntOrFloat() || isa<IndexType, LLVM::LLVMPointerType>(ty))
+    return true;
+  if (auto cty = dyn_cast<ComplexType>(ty))
+    return isFixedSizedType(cty.getElementType(), visiting);
+  if (auto vty = dyn_cast<VectorType>(ty))
+    return !vty.isScalable() &&
+           isFixedSizedType(vty.getElementType(), visiting);
+  if (auto aty = dyn_cast<LLVM::LLVMArrayType>(ty))
+    return isFixedSizedType(aty.getElementType(), visiting);
+  if (auto sty = dyn_cast<LLVM::LLVMStructType>(ty)) {
+    if (sty.isOpaque() || !visiting.insert(sty).second)
+      return false;
+    bool ok = llvm::all_of(sty.getBody(), [&](Type elem) {
+      return isFixedSizedType(elem, visiting);
+    });
+    visiting.erase(sty);
+    return ok;
+  }
+  return false;
+}
+
+static bool hasEqualFixedAllocSize(Type a, Type b, const DataLayout &dl) {
+  SmallPtrSet<Type, 4> visiting;
+  if (!isFixedSizedType(a, visiting) || !isFixedSizedType(b, visiting))
+    return false;
+  llvm::TypeSize sizeA = dl.getTypeAllocSize(a);
+  llvm::TypeSize sizeB = dl.getTypeAllocSize(b);
+  return sizeA.isFixed() && sizeB.isFixed() && sizeA.getFixedValue() != 0 &&
+         sizeA.getFixedValue() == sizeB.getFixedValue();
+}
+
 template <typename OpTy>
 struct GEPOfMemRefAccess : public OpRewritePattern<OpTy> {
   using OpRewritePattern<OpTy>::OpRewritePattern;
@@ -939,7 +971,10 @@ struct GEPOfMemRefAccess : public OpRewritePattern<OpTy> {
     if (!gep || gep.getIndices().size() != 1 ||
         !isa<LLVM::LLVMPointerType>(gep.getBase().getType()))
       return failure();
-    if (gep.getElemType() != memrefTy.getElementType())
+    Type currentType = gep.getElemType();
+    Type elemType = memrefTy.getElementType();
+    if (currentType != elemType &&
+        !hasEqualFixedAllocSize(currentType, elemType, dl.getAtOrAbove(op)))
       return failure();
 
     Value gepIndex;
