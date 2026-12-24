@@ -8515,7 +8515,7 @@ bool valueCmp(Cmp cmp, Value bval, ValueOrInt val) {
 
     if (scf::ForOp afFor =
             dyn_cast<scf::ForOp>(baval.getOwner()->getParentOp())) {
-      if (baval.getArgNumber() == 0) {
+      if (baval.getArgNumber() == 0 && !afFor.getUnsignedCmp()) {
         auto for_lb = afFor.getLowerBound();
         auto for_ub = afFor.getUpperBound();
         switch (cmp) {
