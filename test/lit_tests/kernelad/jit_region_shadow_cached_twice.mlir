@@ -37,6 +37,7 @@ module {
 
 // CHECK-LABEL: func.func @main
 // CHECK-NOT:     enzyme.init
+// CHECK:         "enzymexla.jit_region"(%arg0, %[[ZERO:.+]], %[[ZERO]]) <{operand_attrs = [{}, {enzymexla.uninitialized}, {enzymexla.uninitialized}]
 // CHECK:         "enzymexla.jit_region"(%arg1, %{{.+}}, %{{.+}})
 // CHECK-NEXT:    ^bb0(%[[DM:.+]]: memref<50xf32>, %{{.+}}: memref<50xf32, 1>, %{{.+}}: memref<50xf32, 1>):
 // CHECK:           enzyme.atomic_rmw addf %{{.+}}, %[[DM]][%{{.+}}]

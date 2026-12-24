@@ -3740,6 +3740,40 @@ public:
   }
 };
 
+// If `pushed` is read, through reshapes only, from the buffer of an
+// uninitialized input of a jit_region of `body`, replaces that input with the
+// slice of `stack` at `startIndices` that `pushed` is going to overwrite.
+// `stack` and `startIndices` must be available at the start of `body`.
+static void bindUninitializedInputToStack(Value pushed, Value stack,
+                                          ValueRange startIndices, Block *body,
+                                          RewriterBase &rewriter) {
+  while (auto reshape = pushed.getDefiningOp<stablehlo::ReshapeOp>())
+    pushed = reshape.getOperand();
+
+  auto region = pushed.getDefiningOp<enzymexla::JITRegionOp>();
+  if (!region || region->getBlock() != body)
+    return;
+  unsigned input =
+      region.getAliasedInputIndex(cast<OpResult>(pushed).getResultNumber());
+  if (!region.isInputUninitialized(input))
+    return;
+
+  OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPoint(region);
+  SmallVector<int64_t> sliceSizes(
+      cast<RankedTensorType>(stack.getType()).getShape());
+  sliceSizes[0] = 1;
+  Value slice = stablehlo::DynamicSliceOp::create(
+      rewriter, region.getLoc(), stack, startIndices, sliceSizes);
+  Value init = stablehlo::ReshapeOp::create(rewriter, region.getLoc(),
+                                            pushed.getType(), slice);
+  rewriter.modifyOpInPlace(region, [&] {
+    region.getInputsMutable()[input].set(init);
+    // The input now has to stay the slice for the update to be in place.
+    region.setInputUninitialized(input, false);
+  });
+}
+
 struct WhileOpEnzymeOpsRemover
     : public EnzymeOpsRemoverOpInterface::ExternalModel<WhileOpEnzymeOpsRemover,
                                                         stablehlo::WhileOp> {
@@ -4053,6 +4087,9 @@ public:
 
           SmallVector<Value> startIndices(shape.size() + 1, zero);
           startIndices[0] = inductionVariable;
+
+          bindUninitializedInputToStack(cinfo.pushOp.getValue(), cacheValue,
+                                        startIndices, body, rewriter);
 
           SmallVector<int64_t> updateShape;
           updateShape.push_back(1);
