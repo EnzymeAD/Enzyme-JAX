@@ -405,16 +405,6 @@ static bool shiftScale(Value amount, int64_t &scale) {
   return true;
 }
 
-// Whether `rhs` is acceptable as an affine divisor: non-constant symbols or
-// strictly positive constants (`AffineExpr::floorDiv`/`%` require rhs > 0).
-static Value peelCasts(Value v);
-
-static bool positiveDivisorOK(Value rhs) {
-  APInt c;
-  return !matchPattern(peelCasts(rhs), m_ConstantInt(&c)) ||
-         (c.isStrictlyPositive() && c.isSignedIntN(64));
-}
-
 // Whether `op` is a shift this can say as a power of two. Anything else is not
 // a shift and has nothing to answer for.
 static bool shiftScaleOK(Operation *op) {
@@ -438,8 +428,6 @@ static bool isAffineForArg(Value val) {
 static Value peelCasts(Value v) {
   while (true) {
     if (auto idx = v.getDefiningOp<IndexCastOp>()) {
-      if (idx.getIn().getType().isInteger(1))
-        break;
       v = idx.getIn();
       continue;
     }
@@ -476,29 +464,12 @@ static bool composableSymbol(Value v, Region *scope) {
     return isDisjoint(v);
   if (isa<DivSIOp, DivUIOp, RemSIOp, RemUIOp>(op))
     return isValidIndex(op->getOperand(0), scope) &&
-           isValidSymbolInt(op->getOperand(1), /*recur*/ true, scope) &&
-           positiveDivisorOK(op->getOperand(1));
-  {
-    Value lhs, rhs;
-    if (matchLoweredDiv(v, lhs, rhs) != LoweredDiv::None)
-      return isValidIndex(lhs, scope) &&
-             isValidSymbolInt(rhs, /*recur*/ true, scope) &&
-             positiveDivisorOK(rhs);
-  }
+           isValidSymbolInt(op->getOperand(1), /*recur*/ true, scope);
   if (isa<MulIOp, ShLIOp, ShRUIOp>(op))
     return (op->getOperand(1).getDefiningOp<ConstantIntOp>() ||
             op->getOperand(1).getDefiningOp<ConstantIndexOp>()) &&
            shiftScaleOK(op);
   return false;
-}
-
-bool isTrivialAffineSymbol(Value v, Region *scope) {
-  Value inner = peelCasts(v);
-  if (matchPattern(inner, m_Constant()))
-    return true;
-  return isValidSymbolInt(v, /*recur*/ true, scope) &&
-         !isa_and_nonnull<affine::AffineApplyOp>(inner.getDefiningOp()) &&
-         !composableSymbol(inner, scope);
 }
 
 // With `throughSymbols`, a valid symbol is still composed through when it is a
@@ -541,11 +512,7 @@ static bool legalCondition(Value en, bool dim, Region *scope,
   if ((en.getDefiningOp<AddIOp>() || en.getDefiningOp<SubIOp>() ||
        en.getDefiningOp<MulIOp>() || en.getDefiningOp<RemUIOp>() ||
        en.getDefiningOp<RemSIOp>() || en.getDefiningOp<ShLIOp>()) &&
-      matchPattern(en.getDefiningOp()->getOperand(1),
-                   m_ConstantInt(&intValue)) &&
-      shiftScaleOK(en.getDefiningOp()) &&
-      (!isa<RemUIOp, RemSIOp>(en.getDefiningOp()) ||
-       positiveDivisorOK(en.getDefiningOp()->getOperand(1))))
+      matchPattern(en.getDefiningOp()->getOperand(1), m_ConstantInt(&intValue)))
     return true;
 
   if (auto orOp = en.getDefiningOp<OrIOp>()) {
@@ -932,19 +899,27 @@ AffineApplyNormalizer::AffineApplyNormalizer(AffineMap map,
            ((t.getDefiningOp<DivUIOp>() || t.getDefiningOp<DivSIOp>()) &&
             (isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
              isValidSymbolInt(t.getDefiningOp()->getOperand(1), /*recur*/ true,
-                              scope) &&
-             positiveDivisorOK(t.getDefiningOp()->getOperand(1))) &&
+                              scope)) &&
             (!(fix(t.getDefiningOp()->getOperand(0), false) &&
                fix(t.getDefiningOp()->getOperand(1), false)))) ||
-           (isa_and_nonnull<DivSIOp, DivUIOp, RemSIOp, RemUIOp>(
-                t.getDefiningOp()) &&
-            isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
-            isValidSymbolInt(t.getDefiningOp()->getOperand(1), /*recur*/ true,
-                             scope) &&
-            positiveDivisorOK(t.getDefiningOp()->getOperand(1))) ||
+           (t.getDefiningOp<DivSIOp>() &&
+            (isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
+             isValidSymbolInt(t.getDefiningOp()->getOperand(1), /*recur*/ true,
+                              scope))) ||
+           (t.getDefiningOp<DivUIOp>() &&
+            (isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
+             isValidSymbolInt(t.getDefiningOp()->getOperand(1), /*recur*/ true,
+                              scope))) ||
+           (t.getDefiningOp<RemUIOp>() &&
+            (isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
+             isValidSymbolInt(t.getDefiningOp()->getOperand(1), /*recur*/ true,
+                              scope))) ||
+           (t.getDefiningOp<RemSIOp>() &&
+            (isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
+             isValidSymbolInt(t.getDefiningOp()->getOperand(1), /*recur*/ true,
+                              scope))) ||
            (lowered != LoweredDiv::None && isValidIndex(loweredLhs, scope) &&
-            isValidSymbolInt(loweredRhs, /*recur*/ true, scope) &&
-            positiveDivisorOK(loweredRhs)) ||
+            isValidSymbolInt(loweredRhs, /*recur*/ true, scope)) ||
            t.getDefiningOp<ConstantIntOp>() ||
            t.getDefiningOp<ConstantIndexOp>())) ||
          ((decast.getDefiningOp<AddIOp>() || decast.getDefiningOp<SubIOp>() ||
@@ -958,9 +933,7 @@ AffineApplyNormalizer::AffineApplyNormalizer(AffineMap map,
            decast.getDefiningOp()
                ->getOperand(1)
                .getDefiningOp<ConstantIndexOp>()) &&
-          shiftScaleOK(decast.getDefiningOp()) &&
-          (!isa<RemUIOp, RemSIOp>(decast.getDefiningOp()) ||
-           positiveDivisorOK(decast.getDefiningOp()->getOperand(1)))))) {
+          shiftScaleOK(decast.getDefiningOp())))) {
       t = decast;
       LLVM_DEBUG(llvm::dbgs() << " Replacing: " << t << "\n");
 
@@ -1761,8 +1734,7 @@ bool isValidIndex(Value val, Region *scope) {
     return true;
 
   if (auto cast = val.getDefiningOp<IndexCastOp>())
-    if (!cast.getOperand().getType().isInteger(1))
-      return isValidIndex(cast.getOperand(), scope);
+    return isValidIndex(cast.getOperand(), scope);
 
   if (auto cast = val.getDefiningOp<IndexCastUIOp>())
     return isValidIndex(cast.getOperand(), scope);
@@ -1790,32 +1762,27 @@ bool isValidIndex(Value val, Region *scope) {
 
   if (auto bop = val.getDefiningOp<DivSIOp>())
     return (isValidIndex(bop.getOperand(0), scope) &&
-            isValidSymbolInt(bop.getOperand(1), /*recur*/ true, scope) &&
-            positiveDivisorOK(bop.getOperand(1)));
+            isValidSymbolInt(bop.getOperand(1), /*recur*/ true, scope));
 
   {
     Value lhs, rhs;
     if (matchLoweredDiv(val, lhs, rhs) != LoweredDiv::None)
       return isValidIndex(lhs, scope) &&
-             isValidSymbolInt(rhs, /*recur*/ true, scope) &&
-             positiveDivisorOK(rhs);
+             isValidSymbolInt(rhs, /*recur*/ true, scope);
   }
 
   if (auto bop = val.getDefiningOp<DivUIOp>())
     return (isValidIndex(bop.getOperand(0), scope) &&
-            isValidSymbolInt(bop.getOperand(1), /*recur*/ true, scope) &&
-            positiveDivisorOK(bop.getOperand(1)));
+            isValidSymbolInt(bop.getOperand(1), /*recur*/ true, scope));
 
   if (auto bop = val.getDefiningOp<RemSIOp>()) {
     return (isValidIndex(bop.getOperand(0), scope) &&
-            bop.getOperand(1).getDefiningOp<arith::ConstantOp>() &&
-            positiveDivisorOK(bop.getOperand(1)));
+            bop.getOperand(1).getDefiningOp<arith::ConstantOp>());
   }
 
   if (auto bop = val.getDefiningOp<RemUIOp>())
     return (isValidIndex(bop.getOperand(0), scope) &&
-            bop.getOperand(1).getDefiningOp<arith::ConstantOp>() &&
-            positiveDivisorOK(bop.getOperand(1)));
+            bop.getOperand(1).getDefiningOp<arith::ConstantOp>());
 
   if (auto bop = val.getDefiningOp<SubIOp>())
     return isValidIndex(bop.getOperand(0), scope) &&
@@ -1823,14 +1790,12 @@ bool isValidIndex(Value val, Region *scope) {
 
   if (auto bop = val.getDefiningOp<ShRUIOp>()) {
     return (isValidIndex(bop.getOperand(0), scope) &&
-            bop.getOperand(1).getDefiningOp<arith::ConstantOp>() &&
-            shiftScaleOK(bop));
+            bop.getOperand(1).getDefiningOp<arith::ConstantOp>());
   }
 
   if (auto bop = val.getDefiningOp<ShLIOp>()) {
     return (isValidIndex(bop.getOperand(0), scope) &&
-            bop.getOperand(1).getDefiningOp<arith::ConstantOp>() &&
-            shiftScaleOK(bop));
+            bop.getOperand(1).getDefiningOp<arith::ConstantOp>());
   }
 
   if (val.getDefiningOp<ConstantIndexOp>())

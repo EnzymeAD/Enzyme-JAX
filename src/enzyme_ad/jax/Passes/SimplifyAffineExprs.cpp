@@ -510,8 +510,7 @@ AffineExpr mlir::enzyme::recreateExpr(AffineExpr expr) {
     case AffineExprKind::Mod: {
       rhs = sortSum(rhs);
       SmallVector<AffineExpr> toMod;
-      if (auto cst = dyn_cast<AffineConstantExpr>(rhs);
-          cst && cst.getValue() > 0) {
+      if (auto cst = dyn_cast<AffineConstantExpr>(rhs)) {
         for (auto expr : getSumOperands(lhs)) {
           if (!expr.isMultipleOf(cst.getValue()))
             toMod.push_back(expr);
@@ -530,8 +529,7 @@ AffineExpr mlir::enzyme::recreateExpr(AffineExpr expr) {
       rhs = sortSum(rhs);
       SmallVector<AffineExpr> toDivide;
       SmallVector<AffineExpr> alreadyDivided;
-      if (auto cst = dyn_cast<AffineConstantExpr>(rhs);
-          cst && cst.getValue() > 0) {
+      if (auto cst = dyn_cast<AffineConstantExpr>(rhs)) {
         for (auto expr : getSumOperands(lhs)) {
           if (expr.isMultipleOf(cst.getValue())) {
             alreadyDivided.push_back(expr.floorDiv(cst));
