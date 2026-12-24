@@ -36,11 +36,11 @@ module {
 // CHECK: %[[A1:.+]] = affine.if
 // CHECK-NOT: load
 // CHECK: scf.if
-// CHECK: memref.load
-// CHECK: affine.if
-// CHECK: affine.store
-// CHECK: } else {
-// CHECK: affine.store
+// CHECK: %[[V:.+]] = memref.load
+// CHECK-NEXT: affine.if
+// CHECK-NEXT: affine.store %[[V]]
+// CHECK-NEXT: } else {
+// CHECK-NEXT: affine.store %[[V]]
 
 // -----
 
@@ -69,11 +69,11 @@ module {
 
 // CHECK-LABEL: func.func @unguarded(
 // CHECK: affine.if
-// CHECK: affine.load
-// CHECK: affine.store
-// CHECK: } else {
-// CHECK: affine.load
-// CHECK: affine.store
+// CHECK-NEXT: %[[T:.+]] = affine.load
+// CHECK-NEXT: affine.store %[[T]]
+// CHECK-NEXT: } else {
+// CHECK-NEXT: %[[E:.+]] = affine.load
+// CHECK-NEXT: affine.store %[[E]]
 
 // -----
 
@@ -109,11 +109,11 @@ module {
 // CHECK: affine.if
 // CHECK-NOT: load
 // CHECK: affine.for
-// CHECK: memref.load
-// CHECK: affine.if
-// CHECK: affine.store
-// CHECK: } else {
-// CHECK: affine.store
+// CHECK: %[[V:.+]] = memref.load
+// CHECK-NEXT: affine.if
+// CHECK-NEXT: affine.store %[[V]]
+// CHECK-NEXT: } else {
+// CHECK-NEXT: affine.store %[[V]]
 
 // -----
 
