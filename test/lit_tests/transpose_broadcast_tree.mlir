@@ -169,19 +169,18 @@ func.func @nested_region(%p: tensor<i1>, %a: tensor<4xf64>, %c: tensor<5xf64>) -
 // CHECK-SAME: %[[V0:[^ ,:)]+]]: tensor<i1>, %[[V1:[^ ,:)]+]]: tensor<4xf64>, %[[V2:[^ ,:)]+]]: tensor<5xf64>) -> (tensor<4x5xf64>, tensor<5x4xf64>) {
 // CHECK-NEXT: %[[V3:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V1]], dims = [1] : (tensor<4xf64>) -> tensor<5x4xf64>
 // CHECK-NEXT: %[[V4:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V1]], dims = [0] : (tensor<4xf64>) -> tensor<4x5xf64>
-// CHECK-NEXT: %[[V5:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V1]], dims = [1] : (tensor<4xf64>) -> tensor<5x4xf64>
-// CHECK-NEXT: %[[V6:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V2]], dims = [0] : (tensor<5xf64>) -> tensor<5x4xf64>
-// CHECK-NEXT: %[[V7:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V2]], dims = [1] : (tensor<5xf64>) -> tensor<4x5xf64>
-// CHECK-NEXT: %[[V8:[^ ,:)]+]] = stablehlo.multiply %[[V3]], %[[V6]] : tensor<5x4xf64>
-// CHECK-NEXT: %[[V9:[^ ,:)]+]] = stablehlo.multiply %[[V4]], %[[V7]] : tensor<4x5xf64>
-// CHECK-NEXT: %[[V10:[^ ,:)]+]] = "stablehlo.if"(%[[V0]]) ({
-// CHECK-NEXT: stablehlo.return %[[V8]] : tensor<5x4xf64>
+// CHECK-NEXT: %[[V5:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V2]], dims = [0] : (tensor<5xf64>) -> tensor<5x4xf64>
+// CHECK-NEXT: %[[V6:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V2]], dims = [1] : (tensor<5xf64>) -> tensor<4x5xf64>
+// CHECK-NEXT: %[[V7:[^ ,:)]+]] = stablehlo.multiply %[[V3]], %[[V5]] : tensor<5x4xf64>
+// CHECK-NEXT: %[[V8:[^ ,:)]+]] = stablehlo.multiply %[[V4]], %[[V6]] : tensor<4x5xf64>
+// CHECK-NEXT: %[[V9:[^ ,:)]+]] = "stablehlo.if"(%[[V0]]) ({
+// CHECK-NEXT: stablehlo.return %[[V7]] : tensor<5x4xf64>
 // CHECK-NEXT: }, {
-// CHECK-NEXT: %[[V11:[^ ,:)]+]] = stablehlo.add %[[V8]], %[[V5]] : tensor<5x4xf64>
-// CHECK-NEXT: %[[V12:[^ ,:)]+]] = stablehlo.subtract %[[V11]], %[[V8]] : tensor<5x4xf64>
-// CHECK-NEXT: stablehlo.return %[[V12]] : tensor<5x4xf64>
+// CHECK-NEXT: %[[V10:[^ ,:)]+]] = stablehlo.add %[[V7]], %[[V3]] : tensor<5x4xf64>
+// CHECK-NEXT: %[[V11:[^ ,:)]+]] = stablehlo.subtract %[[V10]], %[[V7]] : tensor<5x4xf64>
+// CHECK-NEXT: stablehlo.return %[[V11]] : tensor<5x4xf64>
 // CHECK-NEXT: }) : (tensor<i1>) -> tensor<5x4xf64>
-// CHECK-NEXT: return %[[V9]], %[[V10]] : tensor<4x5xf64>, tensor<5x4xf64>
+// CHECK-NEXT: return %[[V8]], %[[V9]] : tensor<4x5xf64>, tensor<5x4xf64>
 // CHECK-NEXT: }
 
 // Comparisons of the same operands in different directions are not merged.
@@ -294,4 +293,191 @@ func.func @defined_after_use(%a: tensor<4xf64>, %c: tensor<5xf64>) -> (tensor<4x
 // CHECK-NEXT: %[[V10:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V1]], dims = [0] : (tensor<5xf64>) -> tensor<5x4xf64>
 // CHECK-NEXT: %[[V11:[^ ,:)]+]] = stablehlo.multiply %[[V9]], %[[V10]] : tensor<5x4xf64>
 // CHECK-NEXT: return %[[V7]], %[[V8]], %[[V11]] : tensor<4x5xf64>, tensor<5x4xf64>, tensor<5x4xf64>
+// CHECK-NEXT: }
+
+// After the first transpose of %m is rewritten, %m has a single user left:
+// the second transpose still uses FreeTranspose and reuses the rebuilt op
+// instead of mutating %m in place into a duplicate.
+func.func @last_transpose_reuses(%a: tensor<4xf64>, %c: tensor<5xf64>) -> (tensor<5x4xf64>, tensor<5x4xf64>) {
+  %x = stablehlo.broadcast_in_dim %a, dims = [0] : (tensor<4xf64>) -> tensor<4x5xf64>
+  %y = stablehlo.broadcast_in_dim %c, dims = [1] : (tensor<5xf64>) -> tensor<4x5xf64>
+  %m = stablehlo.multiply %x, %y : tensor<4x5xf64>
+  %t1 = stablehlo.transpose %m, dims = [1, 0] : (tensor<4x5xf64>) -> tensor<5x4xf64>
+  %t2 = stablehlo.transpose %m, dims = [1, 0] : (tensor<4x5xf64>) -> tensor<5x4xf64>
+  return %t1, %t2 : tensor<5x4xf64>, tensor<5x4xf64>
+}
+
+// CHECK-LABEL: func.func @last_transpose_reuses(
+// CHECK-SAME: %[[V0:[^ ,:)]+]]: tensor<4xf64>, %[[V1:[^ ,:)]+]]: tensor<5xf64>) -> (tensor<5x4xf64>, tensor<5x4xf64>) {
+// CHECK-NEXT: %[[V2:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V0]], dims = [1] : (tensor<4xf64>) -> tensor<5x4xf64>
+// CHECK-NEXT: %[[V3:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V1]], dims = [0] : (tensor<5xf64>) -> tensor<5x4xf64>
+// CHECK-NEXT: %[[V4:[^ ,:)]+]] = stablehlo.multiply %[[V2]], %[[V3]] : tensor<5x4xf64>
+// CHECK-NEXT: return %[[V4]], %[[V4]] : tensor<5x4xf64>, tensor<5x4xf64>
+// CHECK-NEXT: }
+
+// A transposed broadcast that becomes an identity returns its operand directly
+// so later transposes match an earlier op built on that operand.
+func.func @identity_broadcast(%a: tensor<5x4xf64>, %c: tensor<5xf64>) -> (tensor<5x4xf64>, tensor<5x4xf64>, tensor<4x5xf64>) {
+  %yt = stablehlo.broadcast_in_dim %c, dims = [0] : (tensor<5xf64>) -> tensor<5x4xf64>
+  %prev = stablehlo.multiply %a, %yt : tensor<5x4xf64>
+  %x = stablehlo.broadcast_in_dim %a, dims = [1, 0] : (tensor<5x4xf64>) -> tensor<4x5xf64>
+  %y = stablehlo.broadcast_in_dim %c, dims = [1] : (tensor<5xf64>) -> tensor<4x5xf64>
+  %m = stablehlo.multiply %x, %y : tensor<4x5xf64>
+  %t = stablehlo.transpose %m, dims = [1, 0] : (tensor<4x5xf64>) -> tensor<5x4xf64>
+  return %prev, %t, %m : tensor<5x4xf64>, tensor<5x4xf64>, tensor<4x5xf64>
+}
+
+// CHECK-LABEL: func.func @identity_broadcast(
+// CHECK-SAME: %[[V0:[^ ,:)]+]]: tensor<5x4xf64>, %[[V1:[^ ,:)]+]]: tensor<5xf64>) -> (tensor<5x4xf64>, tensor<5x4xf64>, tensor<4x5xf64>) {
+// CHECK-NEXT: %[[V2:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V1]], dims = [0] : (tensor<5xf64>) -> tensor<5x4xf64>
+// CHECK-NEXT: %[[V3:[^ ,:)]+]] = stablehlo.multiply %[[V0]], %[[V2]] : tensor<5x4xf64>
+// CHECK-NEXT: %[[V4:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V0]], dims = [1, 0] : (tensor<5x4xf64>) -> tensor<4x5xf64>
+// CHECK-NEXT: %[[V5:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V1]], dims = [1] : (tensor<5xf64>) -> tensor<4x5xf64>
+// CHECK-NEXT: %[[V6:[^ ,:)]+]] = stablehlo.multiply %[[V4]], %[[V5]] : tensor<4x5xf64>
+// CHECK-NEXT: return %[[V3]], %[[V3]], %[[V6]] : tensor<5x4xf64>, tensor<5x4xf64>, tensor<4x5xf64>
+// CHECK-NEXT: }
+
+// A broadcast of a scalar splat constant matches a folded tensor splat
+// constant on an earlier transposed op.
+func.func @splat_broadcast(%a: tensor<4xf64>) -> (tensor<5x4xf64>, tensor<5x4xf64>, tensor<4x5xf64>) {
+  %two_t = stablehlo.constant dense<2.0> : tensor<5x4xf64>
+  %xt = stablehlo.broadcast_in_dim %a, dims = [1] : (tensor<4xf64>) -> tensor<5x4xf64>
+  %prev = stablehlo.multiply %xt, %two_t : tensor<5x4xf64>
+  %two_s = stablehlo.constant dense<2.0> : tensor<f64>
+  %two_b = stablehlo.broadcast_in_dim %two_s, dims = [] : (tensor<f64>) -> tensor<4x5xf64>
+  %x = stablehlo.broadcast_in_dim %a, dims = [0] : (tensor<4xf64>) -> tensor<4x5xf64>
+  %m = stablehlo.multiply %x, %two_b : tensor<4x5xf64>
+  %t = stablehlo.transpose %m, dims = [1, 0] : (tensor<4x5xf64>) -> tensor<5x4xf64>
+  return %prev, %t, %m : tensor<5x4xf64>, tensor<5x4xf64>, tensor<4x5xf64>
+}
+
+// CHECK-LABEL: func.func @splat_broadcast(
+// CHECK-SAME: %[[V0:[^ ,:)]+]]: tensor<4xf64>) -> (tensor<5x4xf64>, tensor<5x4xf64>, tensor<4x5xf64>) {
+// CHECK-NEXT: %[[C1:[^ ,:)]+]] = stablehlo.constant dense<2.000000e+00> : tensor<f64>
+// CHECK-NEXT: %[[C0:[^ ,:)]+]] = stablehlo.constant dense<2.000000e+00> : tensor<5x4xf64>
+// CHECK-NEXT: %[[V1:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V0]], dims = [1] : (tensor<4xf64>) -> tensor<5x4xf64>
+// CHECK-NEXT: %[[V2:[^ ,:)]+]] = stablehlo.multiply %[[V1]], %[[C0]] : tensor<5x4xf64>
+// CHECK-NEXT: %[[V3:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[C1]], dims = [] : (tensor<f64>) -> tensor<4x5xf64>
+// CHECK-NEXT: %[[V4:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V0]], dims = [0] : (tensor<4xf64>) -> tensor<4x5xf64>
+// CHECK-NEXT: %[[V5:[^ ,:)]+]] = stablehlo.multiply %[[V4]], %[[V3]] : tensor<4x5xf64>
+// CHECK-NEXT: return %[[V2]], %[[V2]], %[[V5]] : tensor<5x4xf64>, tensor<5x4xf64>, tensor<4x5xf64>
+// CHECK-NEXT: }
+
+// Complex splat broadcasts are handled the same way.
+func.func @splat_broadcast_complex(%a: tensor<4xcomplex<f64>>) -> (tensor<5x4xcomplex<f64>>, tensor<5x4xcomplex<f64>>, tensor<4x5xcomplex<f64>>) {
+  %ct = stablehlo.constant dense<(1.0, -2.0)> : tensor<5x4xcomplex<f64>>
+  %xt = stablehlo.broadcast_in_dim %a, dims = [1] : (tensor<4xcomplex<f64>>) -> tensor<5x4xcomplex<f64>>
+  %prev = stablehlo.multiply %xt, %ct : tensor<5x4xcomplex<f64>>
+  %cs = stablehlo.constant dense<(1.0, -2.0)> : tensor<complex<f64>>
+  %cb = stablehlo.broadcast_in_dim %cs, dims = [] : (tensor<complex<f64>>) -> tensor<4x5xcomplex<f64>>
+  %x = stablehlo.broadcast_in_dim %a, dims = [0] : (tensor<4xcomplex<f64>>) -> tensor<4x5xcomplex<f64>>
+  %m = stablehlo.multiply %x, %cb : tensor<4x5xcomplex<f64>>
+  %t = stablehlo.transpose %m, dims = [1, 0] : (tensor<4x5xcomplex<f64>>) -> tensor<5x4xcomplex<f64>>
+  return %prev, %t, %m : tensor<5x4xcomplex<f64>>, tensor<5x4xcomplex<f64>>, tensor<4x5xcomplex<f64>>
+}
+
+// CHECK-LABEL: func.func @splat_broadcast_complex(
+// CHECK-SAME: %[[V0:[^ ,:)]+]]: tensor<4xcomplex<f64>>) -> (tensor<5x4xcomplex<f64>>, tensor<5x4xcomplex<f64>>, tensor<4x5xcomplex<f64>>) {
+// CHECK-NEXT: %[[C1:[^ ,:)]+]] = stablehlo.constant dense<(1.000000e+00,-2.000000e+00)> : tensor<complex<f64>>
+// CHECK-NEXT: %[[C0:[^ ,:)]+]] = stablehlo.constant dense<(1.000000e+00,-2.000000e+00)> : tensor<5x4xcomplex<f64>>
+// CHECK-NEXT: %[[V1:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V0]], dims = [1] : (tensor<4xcomplex<f64>>) -> tensor<5x4xcomplex<f64>>
+// CHECK-NEXT: %[[V2:[^ ,:)]+]] = stablehlo.multiply %[[V1]], %[[C0]] : tensor<5x4xcomplex<f64>>
+// CHECK-NEXT: %[[V3:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[C1]], dims = [] : (tensor<complex<f64>>) -> tensor<4x5xcomplex<f64>>
+// CHECK-NEXT: %[[V4:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V0]], dims = [0] : (tensor<4xcomplex<f64>>) -> tensor<4x5xcomplex<f64>>
+// CHECK-NEXT: %[[V5:[^ ,:)]+]] = stablehlo.multiply %[[V4]], %[[V3]] : tensor<4x5xcomplex<f64>>
+// CHECK-NEXT: return %[[V2]], %[[V2]], %[[V5]] : tensor<5x4xcomplex<f64>>, tensor<5x4xcomplex<f64>>, tensor<4x5xcomplex<f64>>
+// CHECK-NEXT: }
+
+// +0.0 and -0.0 splat constants are distinct and must not be merged.
+func.func @splat_broadcast_signed_zero(%a: tensor<4xf64>) -> (tensor<5x4xf64>, tensor<5x4xf64>, tensor<4x5xf64>) {
+  %pos = stablehlo.constant dense<0.0> : tensor<5x4xf64>
+  %xt = stablehlo.broadcast_in_dim %a, dims = [1] : (tensor<4xf64>) -> tensor<5x4xf64>
+  %prev = stablehlo.add %xt, %pos : tensor<5x4xf64>
+  %neg_s = stablehlo.constant dense<-0.0> : tensor<f64>
+  %neg_b = stablehlo.broadcast_in_dim %neg_s, dims = [] : (tensor<f64>) -> tensor<4x5xf64>
+  %x = stablehlo.broadcast_in_dim %a, dims = [0] : (tensor<4xf64>) -> tensor<4x5xf64>
+  %m = stablehlo.add %x, %neg_b : tensor<4x5xf64>
+  %t = stablehlo.transpose %m, dims = [1, 0] : (tensor<4x5xf64>) -> tensor<5x4xf64>
+  return %prev, %t, %m : tensor<5x4xf64>, tensor<5x4xf64>, tensor<4x5xf64>
+}
+
+// CHECK-LABEL: func.func @splat_broadcast_signed_zero(
+// CHECK-SAME: %[[V0:[^ ,:)]+]]: tensor<4xf64>) -> (tensor<5x4xf64>, tensor<5x4xf64>, tensor<4x5xf64>) {
+// CHECK-NEXT: %[[C0:[^ ,:)]+]] = stablehlo.constant dense<-0.000000e+00> : tensor<5x4xf64>
+// CHECK-NEXT: %[[C2:[^ ,:)]+]] = stablehlo.constant dense<-0.000000e+00> : tensor<f64>
+// CHECK-NEXT: %[[C1:[^ ,:)]+]] = stablehlo.constant dense<0.000000e+00> : tensor<5x4xf64>
+// CHECK-NEXT: %[[V1:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V0]], dims = [1] : (tensor<4xf64>) -> tensor<5x4xf64>
+// CHECK-NEXT: %[[V2:[^ ,:)]+]] = stablehlo.add %[[V1]], %[[C1]] : tensor<5x4xf64>
+// CHECK-NEXT: %[[V3:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[C2]], dims = [] : (tensor<f64>) -> tensor<4x5xf64>
+// CHECK-NEXT: %[[V4:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V0]], dims = [0] : (tensor<4xf64>) -> tensor<4x5xf64>
+// CHECK-NEXT: %[[V5:[^ ,:)]+]] = stablehlo.add %[[V1]], %[[C0]] : tensor<5x4xf64>
+// CHECK-NEXT: %[[V6:[^ ,:)]+]] = stablehlo.add %[[V4]], %[[V3]] : tensor<4x5xf64>
+// CHECK-NEXT: return %[[V2]], %[[V5]], %[[V6]] : tensor<5x4xf64>, tensor<5x4xf64>, tensor<4x5xf64>
+// CHECK-NEXT: }
+
+// enzymexla.* analysis attributes do not block reuse of an existing broadcast
+// or elementwise op, and are stripped when rebuilding an op (while other
+// discardable attributes are preserved).
+func.func @enzymexla_analysis_attrs(%a: tensor<4xf64>, %c: tensor<5xf64>) -> (tensor<5x4xi1>, tensor<5x4xi1>, tensor<4x5xi1>, tensor<5x4xf64>, tensor<4x5xf64>, tensor<5x4xf64>, tensor<4x5xf64>) {
+  %zero_t = stablehlo.constant dense<0.0> : tensor<5x4xf64>
+  %xt = stablehlo.broadcast_in_dim %a, dims = [1] {enzymexla.finite = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<4xf64>) -> tensor<5x4xf64>
+  %yt = stablehlo.broadcast_in_dim %c, dims = [0] : (tensor<5xf64>) -> tensor<5x4xf64>
+  %prev_add = stablehlo.add %xt, %yt {enzymexla.non_negative = [#enzymexla.guaranteed<NOTGUARANTEED>]} : tensor<5x4xf64>
+  %prev_cmp = stablehlo.compare LT, %zero_t, %prev_add, FLOAT {enzymexla.no_nan = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<5x4xf64>, tensor<5x4xf64>) -> tensor<5x4xi1>
+  %zero = stablehlo.constant dense<0.0> : tensor<4x5xf64>
+  %x = stablehlo.broadcast_in_dim %a, dims = [0] : (tensor<4xf64>) -> tensor<4x5xf64>
+  %y = stablehlo.broadcast_in_dim %c, dims = [1] : (tensor<5xf64>) -> tensor<4x5xf64>
+  %s = stablehlo.add %x, %y : tensor<4x5xf64>
+  %cmp = stablehlo.compare LT, %zero, %s, FLOAT : (tensor<4x5xf64>, tensor<4x5xf64>) -> tensor<4x5xi1>
+  %t_cmp = stablehlo.transpose %cmp, dims = [1, 0] : (tensor<4x5xi1>) -> tensor<5x4xi1>
+  %tagged = stablehlo.multiply %x, %y {enzymexla.finite = [#enzymexla.guaranteed<NOTGUARANTEED>], test.tag = "keep"} : tensor<4x5xf64>
+  %t_tagged = stablehlo.transpose %tagged, dims = [1, 0] : (tensor<4x5xf64>) -> tensor<5x4xf64>
+  %only_exla = stablehlo.subtract %x, %y {enzymexla.finite = [#enzymexla.guaranteed<NOTGUARANTEED>]} : tensor<4x5xf64>
+  %t_only_exla = stablehlo.transpose %only_exla, dims = [1, 0] : (tensor<4x5xf64>) -> tensor<5x4xf64>
+  return %prev_cmp, %t_cmp, %cmp, %t_tagged, %tagged, %t_only_exla, %only_exla : tensor<5x4xi1>, tensor<5x4xi1>, tensor<4x5xi1>, tensor<5x4xf64>, tensor<4x5xf64>, tensor<5x4xf64>, tensor<4x5xf64>
+}
+
+// CHECK-LABEL: func.func @enzymexla_analysis_attrs(
+// CHECK-SAME: %[[V0:[^ ,:)]+]]: tensor<4xf64>, %[[V1:[^ ,:)]+]]: tensor<5xf64>) -> (tensor<5x4xi1>, tensor<5x4xi1>, tensor<4x5xi1>, tensor<5x4xf64>, tensor<4x5xf64>, tensor<5x4xf64>, tensor<4x5xf64>) {
+// CHECK-NEXT: %[[C1:[^ ,:)]+]] = stablehlo.constant dense<0.000000e+00> : tensor<4x5xf64>
+// CHECK-NEXT: %[[C0:[^ ,:)]+]] = stablehlo.constant dense<0.000000e+00> : tensor<5x4xf64>
+// CHECK-NEXT: %[[V2:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V0]], dims = [1] {enzymexla.finite = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<4xf64>) -> tensor<5x4xf64>
+// CHECK-NEXT: %[[V3:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V1]], dims = [0] : (tensor<5xf64>) -> tensor<5x4xf64>
+// CHECK-NEXT: %[[V4:[^ ,:)]+]] = stablehlo.add %[[V2]], %[[V3]] {enzymexla.non_negative = [#enzymexla.guaranteed<NOTGUARANTEED>]} : tensor<5x4xf64>
+// CHECK-NEXT: %[[V5:[^ ,:)]+]] = stablehlo.compare LT, %[[C0]], %[[V4]], FLOAT {enzymexla.no_nan = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<5x4xf64>, tensor<5x4xf64>) -> tensor<5x4xi1>
+// CHECK-NEXT: %[[V6:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V0]], dims = [0] : (tensor<4xf64>) -> tensor<4x5xf64>
+// CHECK-NEXT: %[[V7:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V1]], dims = [1] : (tensor<5xf64>) -> tensor<4x5xf64>
+// CHECK-NEXT: %[[V8:[^ ,:)]+]] = stablehlo.add %[[V6]], %[[V7]] : tensor<4x5xf64>
+// CHECK-NEXT: %[[V9:[^ ,:)]+]] = stablehlo.compare LT, %[[C1]], %[[V8]], FLOAT : (tensor<4x5xf64>, tensor<4x5xf64>) -> tensor<4x5xi1>
+// CHECK-NEXT: %[[V10:[^ ,:)]+]] = stablehlo.multiply %[[V2]], %[[V3]] {test.tag = "keep"} : tensor<5x4xf64>
+// CHECK-NEXT: %[[V11:[^ ,:)]+]] = stablehlo.multiply %[[V6]], %[[V7]] {enzymexla.finite = [#enzymexla.guaranteed<NOTGUARANTEED>], test.tag = "keep"} : tensor<4x5xf64>
+// CHECK-NEXT: %[[V12:[^ ,:)]+]] = stablehlo.subtract %[[V2]], %[[V3]] : tensor<5x4xf64>
+// CHECK-NEXT: %[[V13:[^ ,:)]+]] = stablehlo.subtract %[[V6]], %[[V7]] {enzymexla.finite = [#enzymexla.guaranteed<NOTGUARANTEED>]} : tensor<4x5xf64>
+// CHECK-NEXT: return %[[V5]], %[[V5]], %[[V9]], %[[V10]], %[[V11]], %[[V12]], %[[V13]] : tensor<5x4xi1>, tensor<5x4xi1>, tensor<4x5xi1>, tensor<5x4xf64>, tensor<4x5xf64>, tensor<5x4xf64>, tensor<4x5xf64>
+// CHECK-NEXT: }
+
+// A non-enzymexla discardable attribute on a broadcast_in_dim still prevents
+// reuse.
+func.func @tagged_broadcast_not_reused(%a: tensor<4xf64>, %c: tensor<5xf64>) -> (tensor<5x4xf64>, tensor<5x4xf64>, tensor<4x5xf64>) {
+  %xt = stablehlo.broadcast_in_dim %a, dims = [1] {test.tag = "a"} : (tensor<4xf64>) -> tensor<5x4xf64>
+  %yt = stablehlo.broadcast_in_dim %c, dims = [0] : (tensor<5xf64>) -> tensor<5x4xf64>
+  %prev = stablehlo.multiply %xt, %yt : tensor<5x4xf64>
+  %x = stablehlo.broadcast_in_dim %a, dims = [0] : (tensor<4xf64>) -> tensor<4x5xf64>
+  %y = stablehlo.broadcast_in_dim %c, dims = [1] : (tensor<5xf64>) -> tensor<4x5xf64>
+  %m = stablehlo.multiply %x, %y : tensor<4x5xf64>
+  %t = stablehlo.transpose %m, dims = [1, 0] : (tensor<4x5xf64>) -> tensor<5x4xf64>
+  return %prev, %t, %m : tensor<5x4xf64>, tensor<5x4xf64>, tensor<4x5xf64>
+}
+
+// CHECK-LABEL: func.func @tagged_broadcast_not_reused(
+// CHECK-SAME: %[[V0:[^ ,:)]+]]: tensor<4xf64>, %[[V1:[^ ,:)]+]]: tensor<5xf64>) -> (tensor<5x4xf64>, tensor<5x4xf64>, tensor<4x5xf64>) {
+// CHECK-NEXT: %[[V2:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V0]], dims = [1] {test.tag = "a"} : (tensor<4xf64>) -> tensor<5x4xf64>
+// CHECK-NEXT: %[[V3:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V1]], dims = [0] : (tensor<5xf64>) -> tensor<5x4xf64>
+// CHECK-NEXT: %[[V4:[^ ,:)]+]] = stablehlo.multiply %[[V2]], %[[V3]] : tensor<5x4xf64>
+// CHECK-NEXT: %[[V5:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V0]], dims = [1] : (tensor<4xf64>) -> tensor<5x4xf64>
+// CHECK-NEXT: %[[V6:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V0]], dims = [0] : (tensor<4xf64>) -> tensor<4x5xf64>
+// CHECK-NEXT: %[[V7:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V1]], dims = [1] : (tensor<5xf64>) -> tensor<4x5xf64>
+// CHECK-NEXT: %[[V8:[^ ,:)]+]] = stablehlo.multiply %[[V5]], %[[V3]] : tensor<5x4xf64>
+// CHECK-NEXT: %[[V9:[^ ,:)]+]] = stablehlo.multiply %[[V6]], %[[V7]] : tensor<4x5xf64>
+// CHECK-NEXT: return %[[V4]], %[[V8]], %[[V9]] : tensor<5x4xf64>, tensor<5x4xf64>, tensor<4x5xf64>
 // CHECK-NEXT: }
