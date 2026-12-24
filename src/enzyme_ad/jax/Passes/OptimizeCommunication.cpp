@@ -6350,6 +6350,14 @@ struct DUSSinkSlicesComm
       } else if (auto iota = dyn_cast<stablehlo::IotaOp>(op)) {
         int64_t iotaDim = iota.getIotaDimension();
         res = shiftedIota(loc, newTy, iotaDim, iotaDim == dim ? lo : 0, v);
+      } else if (auto reshard = dyn_cast<sdy::ReshardOp>(op)) {
+        Value x = widen(reshard.getInput(), dim, lo, hi);
+        if (!x)
+          return nullptr;
+        res = getEffectiveSharding(x) == reshard.getSharding()
+                  ? x
+                  : finish(sdy::ReshardOp::create(rewriter, loc, x,
+                                                  reshard.getSharding()));
       } else if (auto reshape = dyn_cast<stablehlo::ReshapeOp>(op)) {
         // A reshape that only inserts or removes unit dimensions: the
         // widened dimension maps to the operand's dimension of the same
@@ -6471,6 +6479,13 @@ struct DUSSinkSlicesComm
         Value base = widen(dus.getOperand(), dim, lo, hi);
         if (!base)
           return nullptr;
+        // The operand of a DUS must match the DUS's sharding. Widening a slice
+        // that changed sharding returns its operand with the original sharding,
+        // so reshard it to match the DUS.
+        if (auto dusSharding = getEffectiveSharding(v);
+            dusSharding && getEffectiveSharding(base) != dusSharding)
+          base =
+              finish(sdy::ReshardOp::create(rewriter, loc, base, dusSharding));
         SmallVector<Value> starts(dus.getStartIndices());
         auto idxTy = cast<RankedTensorType>(starts[dim].getType());
         starts[dim] = finish(stablehlo::ConstantOp::create(
