@@ -2,10 +2,11 @@
 
 // `%p` is computed from constants and is read one row to the right of the
 // window. A pad is not recomputed on a shifted window, and `rotate_spmd` does
-// not turn a rotation of a constant expression into a halo exchange: the
-// rotation would be left in the module. The update is left alone.
+// not turn a rotation of a constant expression into a halo exchange. Shifting
+// `%p` with signed edge padding avoids leaving an unlowered `enzymexla.rotate`
+// and lets the DUS sink.
 sdy.mesh @mesh = <["x"=2]>
-func.func @no_rotation_of_constant_expression(
+func.func @pad_shifted_constant_expression(
     %dst: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
     %a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<16xf32> {
   %c1 = stablehlo.constant dense<1> : tensor<i32>
@@ -19,19 +20,22 @@ func.func @no_rotation_of_constant_expression(
   return %d : tensor<16xf32>
 }
 
-// CHECK-LABEL: func.func @no_rotation_of_constant_expression
+// CHECK-LABEL: func.func @pad_shifted_constant_expression
 // CHECK-NOT: enzymexla.rotate
-// CHECK: %[[U:.+]] = stablehlo.multiply %{{.+}}, %{{.+}} : tensor<14xf32>
-// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[U]]
+// CHECK: %[[P:.+]] = stablehlo.pad %{{.+}}, %{{.+}}, low = [1], high = [1], interior = [0]
+// CHECK-NEXT: %[[PS:.+]] = stablehlo.pad %[[P]], %{{.+}}, low = [-1], high = [1], interior = [0]
+// CHECK-NEXT: %[[M:.+]] = stablehlo.multiply %arg1, %[[PS]] {{.*}}: tensor<16xf32>
+// CHECK-NEXT: %[[S:.+]] = stablehlo.slice %[[M]] [1:15]
+// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[S]]
 // CHECK-NEXT: return %[[D]]
 
 // -----
 
-// `%n` is not sharded and is read at two windows. Its second window is not
-// served by a rotation of the first widening: without a halo to exchange,
-// `rotate_spmd` would leave that rotation in the module as well.
+// `%n` is not sharded along dim 0 and is read at two windows of the same
+// widened extent. Shifting its first widening locally with signed edge padding
+// avoids an unlowered `enzymexla.rotate` and sinks the sharded DUS.
 sdy.mesh @mesh = <["x"=2]>
-func.func @no_rotation_of_unsharded_value(
+func.func @pad_unsharded_same_extent_reuse(
     %dst: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
     %r: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> tensor<16xf32> {
   %c1 = stablehlo.constant dense<1> : tensor<i32>
@@ -44,7 +48,34 @@ func.func @no_rotation_of_unsharded_value(
   return %d : tensor<16xf32>
 }
 
-// CHECK-LABEL: func.func @no_rotation_of_unsharded_value
+// CHECK-LABEL: func.func @pad_unsharded_same_extent_reuse
 // CHECK-NOT: enzymexla.rotate
-// CHECK: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0
+// CHECK: %[[N:.+]] = stablehlo.negate %arg1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}]>]>} : tensor<16xf32>
+// CHECK-NEXT: %[[NS:.+]] = stablehlo.pad %[[N]], %{{.+}}, low = [-1], high = [1], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}]>]>} : (tensor<16xf32>, tensor<f32>) -> tensor<16xf32>
+// CHECK-NEXT: %[[ADD:.+]] = stablehlo.add %[[N]], %[[NS]] {{.*}}: tensor<16xf32>
+// CHECK-NEXT: %[[S:.+]] = stablehlo.slice %[[ADD]] [1:14]
+// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[S]]
+// CHECK-NEXT: return %[[D]]
+
+// -----
+
+// An unsharded leaf read shifted by one row shifts locally with signed edge
+// padding instead of failing the DUS sink.
+sdy.mesh @mesh = <["x"=2]>
+func.func @pad_unsharded_shifted_leaf(
+    %dst: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %r: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> tensor<16xf32> {
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  %sr = stablehlo.slice %r [2:16] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<14xf32>
+  %n = stablehlo.negate %sr {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<14xf32>
+  %d = stablehlo.dynamic_update_slice %dst, %n, %c1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>, tensor<14xf32>, tensor<i32>) -> tensor<16xf32>
+  return %d : tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @pad_unsharded_shifted_leaf
+// CHECK-NOT: enzymexla.rotate
+// CHECK: %[[RS:.+]] = stablehlo.pad %arg1, %{{.+}}, low = [-1], high = [1], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}]>]>} : (tensor<16xf32>, tensor<f32>) -> tensor<16xf32>
+// CHECK-NEXT: %[[N:.+]] = stablehlo.negate %[[RS]] {{.*}}: tensor<16xf32>
+// CHECK-NEXT: %[[S:.+]] = stablehlo.slice %[[N]] [1:15]
+// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[S]]
 // CHECK-NEXT: return %[[D]]

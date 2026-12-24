@@ -5900,6 +5900,24 @@ struct DUSSinkSlicesComm
       return finish(res);
     }
 
+    // Shifts and/or resizes `x` along `dim` with signed edge padding.
+    Value padDim(Location loc, Value x, int64_t dim, int64_t lowPad,
+                 int64_t highPad) {
+      auto ty = cast<RankedTensorType>(x.getType());
+      Value zero = finish(stablehlo::ConstantOp::create(
+          rewriter, loc,
+          cast<ElementsAttr>(
+              makeAttr(RankedTensorType::get({}, ty.getElementType()), 0))));
+      SmallVector<int64_t> low(ty.getRank(), 0), high(ty.getRank(), 0),
+          interior(ty.getRank(), 0);
+      low[dim] = lowPad;
+      high[dim] = highPad;
+      Value res =
+          stablehlo::PadOp::create(rewriter, loc, x, zero, low, high, interior);
+      copySharding(x, res);
+      return finish(res);
+    }
+
     // Moves the window of a slice of `x`. When the new window leaves `x`,
     // `x` is recomputed on exactly that window.
     Value widenSlice(Operation *op, Value x, int64_t dim,
@@ -5987,7 +6005,7 @@ struct DUSSinkSlicesComm
             return nullptr;
           preSlice();
           xw = x;
-          if (nb - na == m) {
+          if (nb - na == m && devices > 1 && !isConstantExpression(x)) {
             // `x` cannot be recomputed on the wider window (an argument, or an
             // op the widener does not know), but the window has its size: the
             // entries that would come from outside `x` are never read, so a
@@ -6007,11 +6025,6 @@ struct DUSSinkSlicesComm
               if (!originMoves) {
                 return nullptr;
               }
-              // A rotation of a constant expression is not turned into a halo
-              // exchange (see `isValidSpmdHaloOperand`) and would be left as
-              // it is.
-              if (isConstantExpression(x))
-                return nullptr;
               xw = enzymexla::RotateOp::create(rewriter, op->getLoc(), x,
                                                static_cast<int32_t>(amount),
                                                static_cast<int32_t>(dim));
@@ -6021,20 +6034,13 @@ struct DUSSinkSlicesComm
             na = 0;
             nb = m;
           } else {
-            Value zero = finish(stablehlo::ConstantOp::create(
-                rewriter, op->getLoc(),
-                cast<ElementsAttr>(makeAttr(
-                    RankedTensorType::get({}, xTy.getElementType()), 0))));
-            SmallVector<int64_t> low(xTy.getRank(), 0), high(xTy.getRank(), 0),
-                interior(xTy.getRank(), 0);
-            low[dim] = std::max<int64_t>(0, -na);
-            high[dim] = std::max<int64_t>(0, nb - m);
-            xw = stablehlo::PadOp::create(rewriter, op->getLoc(), x, zero, low,
-                                          high, interior);
-            copySharding(x, xw);
-            xw = finish(xw);
-            na += low[dim];
-            nb += low[dim];
+            // Either the window has a different size, or `rotate_spmd` would
+            // not lower a rotation of `x` (unsharded along `dim`, or computed
+            // from constants; see `isValidSpmdHaloOperand`). Signed edge
+            // padding produces the `[na, nb)` window directly.
+            xw = padDim(op->getLoc(), x, dim, -na, nb - m);
+            nb -= na;
+            na = 0;
           }
         }
       } else if (originMoves) {
@@ -6100,13 +6106,11 @@ struct DUSSinkSlicesComm
       auto loc = op->getLoc();
       auto newTy = widenedType(ty, dim, lo, hi);
       // A non-view, non-constant value is widened once per extent: another
-      // window of that extent is a rotation of the first one, the entries that
-      // the rotation wraps around being outside the window. As for the other
-      // fallbacks, never trade a read that moved no data for one that does:
-      // the widening fails then, since computing the value on the other window
-      // as well would clone it, and what it is computed from, once per offset.
-      // It fails as well for a value that is not sharded along `dim`: its
-      // rotation would not be turned into a halo exchange either.
+      // window of that extent is a shift of the first one, the entries outside
+      // the window being unread. Sharded values rotate so `rotate_spmd` lowers
+      // the shift to a halo exchange (never trading a read that moved no data
+      // for one that does: failing keeps the value from being cloned per
+      // offset); unsharded values shift locally with signed edge padding.
       int64_t extent = newTy.getDimSize(dim);
       auto extentKey = std::make_tuple(v, dim, extent);
       if (auto it = wideByExtent.find(extentKey); it != wideByExtent.end()) {
@@ -6114,16 +6118,19 @@ struct DUSSinkSlicesComm
         int64_t devices = 1;
         if (auto vs = getEffectiveSharding(v))
           devices = getNumDevicesAlongDimension(vs, dim, anchor);
-        if (!windowReadMovesData(ty.getDimSize(dim), -lo, devices))
-          return nullptr;
         OpBuilder::InsertionGuard guard(rewriter);
         rewriter.setInsertionPointAfterValue(baseWide);
-        Value res = enzymexla::RotateOp::create(
-            rewriter, loc, baseWide,
-            static_cast<int32_t>(((baseLo - lo) % extent + extent) % extent),
-            static_cast<int32_t>(dim));
-        copySharding(baseWide, res);
-        return finish(res);
+        if (devices > 1) {
+          if (!windowReadMovesData(ty.getDimSize(dim), -lo, devices))
+            return nullptr;
+          Value res = enzymexla::RotateOp::create(
+              rewriter, loc, baseWide,
+              static_cast<int32_t>(((baseLo - lo) % extent + extent) % extent),
+              static_cast<int32_t>(dim));
+          copySharding(baseWide, res);
+          return finish(res);
+        }
+        return padDim(loc, baseWide, dim, lo - baseLo, baseLo - lo);
       }
       // The wide value goes right after the narrow one, so that it is
       // available wherever the narrow one was.
