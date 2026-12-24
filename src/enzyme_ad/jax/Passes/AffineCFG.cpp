@@ -6909,13 +6909,31 @@ struct SplitMemrefStore : public OpRewritePattern<memref::StoreOp> {
     return op->getNumRegions() == 0 && isMemoryEffectFree(op);
   }
 
+  // Copies the ops between the results and `value`, operands first, with what
+  // `mapping` holds in place of each result, and returns whether `value` was
+  // copied. `mapping` comes to hold the copies, and each value that needs
+  // none mapped to itself.
+  static bool copyWithYields(Value value, IRMapping &mapping,
+                             PatternRewriter &rewriter) {
+    if (Value mapped = mapping.lookupOrNull(value))
+      return mapped != value;
+    Operation *def = value.getDefiningOp();
+    bool copied = false;
+    if (def && isFunctionOfOperands(def))
+      for (Value operand : def->getOperands())
+        copied |= copyWithYields(operand, mapping, rewriter);
+    if (copied)
+      rewriter.clone(*def, mapping);
+    else
+      mapping.map(value, value);
+    return copied;
+  }
+
   LogicalResult matchAndRewrite(memref::StoreOp store,
                                 PatternRewriter &rewriter) const override {
     Region *scope = getLocalAffineScope(store);
 
-    // The conditional some index is not affine for. None of its results may
-    // be affine as it is: what is computed from one that is counts as affine
-    // too, which it would not be with a yield in place of the result.
+    // The conditional some index is not affine for.
     affine::AffineIfOp conditional;
     SmallVector<Value> todo = llvm::to_vector(store.getIndices());
     DenseSet<Value> seen;
@@ -6928,10 +6946,14 @@ struct SplitMemrefStore : public OpRewritePattern<memref::StoreOp> {
       if (isFunctionOfOperands(def))
         llvm::append_range(todo, def->getOperands());
     }
-    if (!conditional ||
-        llvm::any_of(conditional.getResults(),
-                     [&](Value result) { return isValidIndex(result, scope); }))
+    if (!conditional)
       return failure();
+    // None of its results may be affine as it is: what is computed from one
+    // that is counts as affine too, which it would not be with a yield in
+    // place of the result.
+    for (Value result : conditional.getResults())
+      if (isValidIndex(result, scope))
+        return failure();
 
     // What stands for each result under either branch: the value the branch
     // yields, when it is defined outside the conditional for the store to use.
@@ -6945,10 +6967,9 @@ struct SplitMemrefStore : public OpRewritePattern<memref::StoreOp> {
            llvm::zip(conditional.getResults(), yield->getOperands()))
         if (definedOutside(yielded, conditional))
           yields[i].map(result, yielded);
-      if (!llvm::all_of(store.getIndices(), [&](Value idx) {
-            return isValidIndex(idx, scope, &yields[i]);
-          }))
-        return failure();
+      for (Value idx : store.getIndices())
+        if (!isValidIndex(idx, scope, &yields[i]))
+          return failure();
     }
 
     auto split = affine::AffineIfOp::create(
@@ -6959,26 +6980,9 @@ struct SplitMemrefStore : public OpRewritePattern<memref::StoreOp> {
       rewriter.setInsertionPoint(
           (i == 0 ? split.getThenBlock() : split.getElseBlock())
               ->getTerminator());
-      IRMapping &mapping = yields[i];
-      // Copies what is computed from a result, with the yield in place of
-      // the result, and tells whether the value was.
-      std::function<bool(Value)> remap = [&](Value value) {
-        if (Value mapped = mapping.lookupOrNull(value))
-          return mapped != value;
-        Operation *def = value.getDefiningOp();
-        bool copied = false;
-        if (def && isFunctionOfOperands(def))
-          for (Value operand : def->getOperands())
-            copied |= remap(operand);
-        if (copied)
-          rewriter.clone(*def, mapping);
-        else
-          mapping.map(value, value);
-        return copied;
-      };
       for (Value idx : store.getIndices())
-        remap(idx);
-      rewriter.clone(*store, mapping);
+        copyWithYields(idx, yields[i], rewriter);
+      rewriter.clone(*store, yields[i]);
     }
     rewriter.eraseOp(store);
     return success();
