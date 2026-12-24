@@ -67,3 +67,49 @@ index 13972c0..0504a00 100644
          sha256 = "ed509c84b9d73bacabff00e6aaedbde570568e26dedb129030fee9c8c196f168",
          strip_prefix = "oneDNN-3.14.2",
          urls = tf_mirror_urls("https://github.com/oneapi-src/oneDNN/archive/refs/tags/v3.14.2.tar.gz"),
+diff --git a/third_party/triton/oss_only/gsan_mingw_bitfield.patch b/third_party/triton/oss_only/gsan_mingw_bitfield.patch
+new file mode 100644
+index 0000000..1a95abd
+--- /dev/null
++++ b/third_party/triton/oss_only/gsan_mingw_bitfield.patch
+@@ -0,0 +1,33 @@
++diff --git a/python/triton/experimental/gsan/src/GSan.h b/python/triton/experimental/gsan/src/GSan.h
++index 5d85521..59461c9 100644
++--- a/python/triton/experimental/gsan/src/GSan.h
+++++ b/python/triton/experimental/gsan/src/GSan.h
++@@ -26,7 +26,14 @@ static constexpr int kShadowMemGranularityBytes = 4;
++ 
++ using thread_id_t = uint16_t;
++ 
+++#ifdef _WIN32
+++// Under MSVC/MinGW bitfield packing (-mms-bitfields), bitfields with different
+++// underlying types do not share a storage unit, inflating sizeof(ScalarClock)
+++// from 4 to 8.
+++enum class AtomicScope : uint16_t {
+++#else
++ enum class AtomicScope : uint8_t {
+++#endif
++   NonAtomic,
++   CTA,
++   GPU,
++@@ -42,8 +49,13 @@ struct alignas(4) ScalarClock {
++   AtomicScope scope : 2;
++   // For a release write, the epoch is actually an index into the thread's
++   // circular clock buffer where the full vector clock is stored.
+++#ifdef _WIN32
+++  uint16_t isRelease : 1;
+++  uint16_t isTma : 1;
+++#else
++   bool isRelease : 1;
++   bool isTma : 1;
+++#endif
++ };
++ static constexpr int kMaxThreads = 1 << 12;
++ static_assert(sizeof(ScalarClock) == 4);
+diff --git a/third_party/triton/oss_only/series b/third_party/triton/oss_only/series
+index 276ebbd..96f4a1e 100644
+--- a/third_party/triton/oss_only/series
++++ b/third_party/triton/oss_only/series
+@@ -1,1 +1,2 @@
+ build_files.patch
++gsan_mingw_bitfield.patch
