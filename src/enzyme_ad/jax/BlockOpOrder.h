@@ -49,14 +49,41 @@ public:
   bool dominates(Operation *a, Operation *b,
                  std::optional<DominanceInfo> &domInfo);
 
+  /// Cached per-op summary for `ReduceSliceFusionBase` so repeated probes
+  /// along large binary-op chains skip subtrees with no slice-like leaves.
+  /// - `skipTarget == nullptr`: subtree contains no slice/reduce-slice/
+  ///   reshape-slice leaves of this binary op.
+  /// - `skipTarget != nullptr`: deepest same-op descendant with the exact same
+  ///   slice-like leaves (or the op itself when both operands may contribute).
+  /// - `failed`: `ReduceSliceFusionBase` already failed on this op.
+  struct ReduceSliceSummary {
+    Operation *skipTarget = nullptr;
+    bool failed = false;
+  };
+
   /// Drops cached order labels for `block`. The next query rebuilds it lazily.
   void invalidate(Block *block) { orders.erase(block); }
 
-  /// Drops cached order labels for all blocks.
-  void clear() { orders.clear(); }
+  /// Drops cached order labels and auxiliary per-op summaries.
+  void clear() {
+    orders.clear();
+    reduceSliceCache.clear();
+  }
+
+  /// Looks up a cached `ReduceSliceFusionBase` summary for `op`, or nullptr.
+  ReduceSliceSummary *lookupReduceSliceSummary(Operation *op) {
+    auto it = reduceSliceCache.find(op);
+    return it == reduceSliceCache.end() ? nullptr : &it->second;
+  }
+
+  /// Stores a `ReduceSliceFusionBase` summary for `op`.
+  void setReduceSliceSummary(Operation *op, ReduceSliceSummary summary) {
+    reduceSliceCache[op] = summary;
+  }
 
   void notifyOperationInserted(Operation *op,
                                OpBuilder::InsertPoint previous) override;
+  void notifyOperationModified(Operation *op) override;
   void notifyOperationErased(Operation *op) override;
   void notifyBlockInserted(Block *block, Region *previous,
                            Region::iterator previousIt) override;
@@ -66,8 +93,10 @@ private:
   void rebuildBlock(Block *block);
   bool rebalance(DenseMap<Operation *, uint64_t> &map, Operation *op,
                  uint64_t anchorLabel);
+  void invalidateReduceSliceCacheForOp(Operation *op);
 
   DenseMap<Block *, DenseMap<Operation *, uint64_t>> orders;
+  DenseMap<Operation *, ReduceSliceSummary> reduceSliceCache;
 };
 
 } // namespace enzyme
