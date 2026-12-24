@@ -781,6 +781,10 @@ def ApplyConcatElementwiseSlicePatterns : EnzymeHLOPatternOp<
     "concat_elementwise_slice"> {
   let patterns = ["ConcatElementwiseSlice"];
 }
+def ApplyElementwiseConcatPatterns : EnzymeHLOPatternOp<
+    "elementwise_concat"> {
+  let patterns = ["ElementwiseConcat"];
+}
 
 def ApplyConcatReshapeElementwisePatterns : EnzymeHLOPatternOp<
     "concat_reshape_elementwise"> {

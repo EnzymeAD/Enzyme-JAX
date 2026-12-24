@@ -8130,6 +8130,116 @@ struct TransposePad final
   }
 };
 
+// The attributes that define what `op` computes. Analysis results attached by
+// enzymexla (enzymexla.*, such as symmetric_matrix or non_negative) only
+// describe its values, so ops that differ in them still batch together, and
+// the batched op, whose values they no longer describe, does not carry them.
+static SmallVector<NamedAttribute> computeAttrs(Operation *op) {
+  SmallVector<NamedAttribute> attrs;
+  for (NamedAttribute attr : op->getAttrs())
+    if (!attr.getName().strref().starts_with("enzymexla."))
+      attrs.push_back(attr);
+  return attrs;
+}
+
+static Attribute getSplatElementAttr(Value v) {
+  SplatElementsAttr splat;
+  if (matchPattern(v, m_Constant(&splat)))
+    return splat.getSplatValue<Attribute>();
+  if (auto sdyCst = v.getDefiningOp<sdy::ConstantOp>())
+    if (auto sdySplat = dyn_cast<SplatElementsAttr>(sdyCst.getValue()))
+      return sdySplat.getSplatValue<Attribute>();
+  return Attribute();
+}
+
+// Returns true if `col` contains at least one splat constant piece without all
+// pieces being the same splat (either non-uniform splat constants, or a mix of
+// splat constants and non-constant tensors), or (up to `maxDepth` elementwise
+// levels) every piece is the same elementwise op with such a column.
+static bool isNonUniformConstColumn(ArrayRef<Value> col, int maxDepth,
+                                    int depth = 0) {
+  if (col.size() < 2)
+    return false;
+  Attribute firstSplat;
+  bool anySplat = false;
+  bool allSameSplat = true;
+  for (Value v : col) {
+    Attribute s = getSplatElementAttr(v);
+    if (s) {
+      if (!anySplat)
+        firstSplat = s;
+      else if (s != firstSplat)
+        allSameSplat = false;
+      anySplat = true;
+    } else {
+      allSameSplat = false;
+    }
+  }
+  if (anySplat && !allSameSplat)
+    return true;
+  if (anySplat)
+    return false;
+
+  if (depth >= maxDepth)
+    return false;
+
+  Operation *first = col[0].getDefiningOp();
+  if (!first || !hasTraitElementwise(first) || first->getNumResults() != 1 ||
+      first->getNumRegions() != 0 || first->getNumOperands() < 2)
+    return false;
+  auto firstAttrs = computeAttrs(first);
+  SmallVector<Operation *> ops;
+  ops.reserve(col.size());
+  ops.push_back(first);
+  for (Value v : col.drop_front()) {
+    Operation *op = v.getDefiningOp();
+    if (!op || op->getName() != first->getName() ||
+        op->getNumOperands() != first->getNumOperands() ||
+        computeAttrs(op) != firstAttrs)
+      return false;
+    ops.push_back(op);
+  }
+  for (unsigned i = 0, e = first->getNumOperands(); i < e; ++i) {
+    SmallVector<Value> subCol;
+    subCol.reserve(ops.size());
+    for (Operation *op : ops)
+      subCol.push_back(op->getOperand(i));
+    if (isNonUniformConstColumn(subCol, maxDepth, depth + 1))
+      return true;
+  }
+  return false;
+}
+
+// Returns true when hoisting an elementwise op out of a concatenate would
+// either materialize a non-uniform constant tensor alongside another
+// concatenate or re-split a piecewise-constant chain fused by
+// ElementwiseConcat.
+static bool
+shouldAvoidHoistingNonUniformConst(ArrayRef<SmallVector<Value>> cols,
+                                   int64_t dim) {
+  if (cols.empty() || cols[0].size() < 2)
+    return false;
+  bool hasNonUniformConst = false;
+  SmallVector<ArrayRef<Value>, 4> distinctConcatCols;
+  SmallVector<stablehlo::SliceOp> noWindows(cols[0].size(), nullptr);
+  for (const SmallVector<Value> &col : cols) {
+    for (Value v : col) {
+      auto ty = dyn_cast<RankedTensorType>(v.getType());
+      if (!ty || !ty.hasStaticShape())
+        return false;
+    }
+    if (isNonUniformConstColumn(col, /*maxDepth=*/4))
+      hasNonUniformConst = true;
+    if (classifyConcatPieces(col, noWindows, dim) ==
+        ConcatPieces::Concatenate) {
+      ArrayRef<Value> ref(col);
+      if (!llvm::is_contained(distinctConcatCols, ref))
+        distinctConcatCols.push_back(ref);
+    }
+  }
+  return hasNonUniformConst && distinctConcatCols.size() > 1;
+}
+
 template <typename T>
 struct ConcatPushBinop final
     : CheckedOpRewritePattern<stablehlo::ConcatenateOp, ConcatPushBinop<T>> {
@@ -8170,6 +8280,12 @@ struct ConcatPushBinop final
     // slices: pushing the binop back out would undo it, over and over).
     if (readBySlicesLeavingSomeUnread(op, op.getDimension()))
       return failure();
+
+    if (op.getType().hasStaticShape()) {
+      SmallVector<SmallVector<Value>, 2> cols = {lhs, rhs};
+      if (shouldAvoidHoistingNonUniformConst(cols, op.getDimension()))
+        return failure();
+    }
 
     auto lhs2 = stablehlo::ConcatenateOp::create(rewriter, op.getLoc(), lhs,
                                                  op.getDimension());
@@ -37220,18 +37336,6 @@ bool reshapeOfEquivalentReduces(stablehlo::ReshapeOp reshapeOp,
   return true;
 }
 
-// The attributes that define what `op` computes. Analysis results attached by
-// enzymexla (enzymexla.*, such as symmetric_matrix or non_negative) only
-// describe its values, so ops that differ in them still batch together, and
-// the batched op, whose values they no longer describe, does not carry them.
-static SmallVector<NamedAttribute> computeAttrs(Operation *op) {
-  SmallVector<NamedAttribute> attrs;
-  for (NamedAttribute attr : op->getAttrs())
-    if (!attr.getName().strref().starts_with("enzymexla."))
-      attrs.push_back(attr);
-  return attrs;
-}
-
 struct ConcatElementwise final
     : CheckedOpRewritePattern<stablehlo::ConcatenateOp, ConcatElementwise> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
@@ -37269,6 +37373,18 @@ struct ConcatElementwise final
       }
     }
 
+    if (concatOp.getType().hasStaticShape()) {
+      unsigned numOperands = concatOpOperands[0]->getNumOperands();
+      SmallVector<SmallVector<Value>, 4> cols(numOperands);
+      for (unsigned i = 0; i < numOperands; ++i) {
+        cols[i].reserve(concatOpOperands.size());
+        for (Operation *elem : concatOpOperands)
+          cols[i].push_back(elem->getOperand(i));
+      }
+      if (shouldAvoidHoistingNonUniformConst(cols, concatOp.getDimension()))
+        return failure();
+    }
+
     SmallVector<Value> elementwiseOperands;
 
     for (int i = 0; i < concatOpOperands[0]->getNumOperands(); i++) {
@@ -37289,6 +37405,500 @@ struct ConcatElementwise final
 
     rewriter.replaceOp(concatOp, newElementwiseOp);
     return success();
+  }
+};
+
+// Pull an elementwise op into aligned concatenations (or single-axis pads
+// around concatenations) along a shared dimension `dim`:
+//   op(broadcast(piecewise_cst), concat(a0, a1, ...))
+//     -> concat(op(c0, a0), op(c1, a1), ...)
+//   op(concat(a0, a1, ...), concat(b0, b1, ...))
+//     -> concat(op(a0, b0), op(a1, b1), ...)
+// Fires when it eliminates a non-uniform piecewise-constant operand over a
+// single-use concat/pad, folds at least one identity piece across >=2 distinct
+// aligned concat/pad operands (e.g. zero-padded pieces in add/sub), or merges
+// >=2 distinct aligned concat/pad operands where at least one carries a
+// non-uniform piecewise-constant piece chain.
+struct ElementwiseConcat final
+    : public CheckedOpTraitRewritePattern<OpTrait::Elementwise,
+                                          ElementwiseConcat> {
+  using CheckedOpTraitRewritePattern::CheckedOpTraitRewritePattern;
+
+  struct Piece {
+    Value value;     // Non-null for a real piece tensor
+    Value padScalar; // Non-null for a constant/scalar pad region
+    int64_t extent;
+  };
+
+  struct ExtractedConcat {
+    SmallVector<Piece> pieces;
+    bool hasConcat = false;
+    bool isZeroHighPad = false;
+    bool isZeroLowPad = false;
+  };
+
+  static bool isZeroElementAttr(Attribute a) {
+    if (!a)
+      return false;
+    if (auto f = dyn_cast<FloatAttr>(a))
+      return f.getValue().isZero();
+    if (auto i = dyn_cast<IntegerAttr>(a))
+      return i.getValue().isZero();
+    if (auto arr = dyn_cast<ArrayAttr>(a); arr && arr.size() == 2) {
+      auto r = dyn_cast<FloatAttr>(arr[0]);
+      auto im = dyn_cast<FloatAttr>(arr[1]);
+      return r && im && r.getValue().isZero() && im.getValue().isZero();
+    }
+    return false;
+  }
+
+  static bool isOneElementAttr(Attribute a) {
+    if (!a)
+      return false;
+    if (auto f = dyn_cast<FloatAttr>(a))
+      return f.getValue().isExactlyValue(1.0);
+    if (auto i = dyn_cast<IntegerAttr>(a))
+      return i.getValue().isOne();
+    return false;
+  }
+
+  static std::optional<int64_t> getSinglePadAxis(stablehlo::PadOp pad) {
+    if (anyPadSizesNegative(pad))
+      return std::nullopt;
+    auto lows = pad.getEdgePaddingLow();
+    auto highs = pad.getEdgePaddingHigh();
+    auto ints = pad.getInteriorPadding();
+    int64_t axis = -1;
+    for (int64_t d = 0, e = lows.size(); d < e; ++d) {
+      if (ints[d] != 0)
+        return std::nullopt;
+      if (lows[d] != 0 || highs[d] != 0) {
+        if (axis != -1)
+          return std::nullopt;
+        axis = d;
+      }
+    }
+    if (axis == -1)
+      return std::nullopt;
+    return axis;
+  }
+
+  static bool extractPieces(Value v, Operation *user, int64_t dim,
+                            ExtractedConcat &out) {
+    Operation *def = v.getDefiningOp();
+    if (!def || !isOnlyUsedInOperation(def, user))
+      return false;
+
+    if (auto concat = dyn_cast<stablehlo::ConcatenateOp>(def)) {
+      if ((int64_t)concat.getDimension() != dim || concat.getNumOperands() < 2)
+        return false;
+      SmallVector<Value> ops(concat.getOperands().begin(),
+                             concat.getOperands().end());
+      SmallVector<stablehlo::SliceOp> noWindows(ops.size(), nullptr);
+      if (classifyConcatPieces(ops, noWindows, dim) !=
+          ConcatPieces::Concatenate)
+        return false;
+      out.hasConcat = true;
+      out.pieces.reserve(ops.size());
+      for (Value opnd : ops) {
+        int64_t ext = cast<RankedTensorType>(opnd.getType()).getDimSize(dim);
+        if (ext <= 0)
+          return false;
+        out.pieces.push_back({opnd, nullptr, ext});
+      }
+      return true;
+    }
+
+    if (auto pad = dyn_cast<stablehlo::PadOp>(def)) {
+      auto axis = getSinglePadAxis(pad);
+      if (!axis || *axis != dim)
+        return false;
+      int64_t low = pad.getEdgePaddingLow()[dim];
+      int64_t high = pad.getEdgePaddingHigh()[dim];
+
+      Value padVal = pad.getPaddingValue();
+      Attribute padAttr = getSplatElementAttr(padVal);
+
+      if (low > 0)
+        out.pieces.push_back({nullptr, padVal, low});
+
+      Value inner = pad.getOperand();
+      auto innerConcat = inner.getDefiningOp<stablehlo::ConcatenateOp>();
+      if (innerConcat && isOnlyUsedInOperation(innerConcat, pad) &&
+          (int64_t)innerConcat.getDimension() == dim &&
+          innerConcat.getNumOperands() >= 2) {
+        out.hasConcat = true;
+        for (Value opnd : innerConcat.getOperands()) {
+          int64_t ext = cast<RankedTensorType>(opnd.getType()).getDimSize(dim);
+          if (ext <= 0)
+            return false;
+          out.pieces.push_back({opnd, nullptr, ext});
+        }
+      } else {
+        int64_t ext = cast<RankedTensorType>(inner.getType()).getDimSize(dim);
+        if (ext <= 0)
+          return false;
+        out.pieces.push_back({inner, nullptr, ext});
+      }
+
+      if (high > 0)
+        out.pieces.push_back({nullptr, padVal, high});
+
+      // Avoid rewriting a pad whose non-pad pieces are all the same splat as
+      // the padding value (PadSimplify collapses it to a single splat).
+      if (padAttr && llvm::all_of(out.pieces, [&](const Piece &p) {
+            return !p.value || getSplatElementAttr(p.value) == padAttr;
+          }))
+        return false;
+
+      bool zeroPad = isZeroElementAttr(padAttr);
+      out.isZeroHighPad = zeroPad && low == 0 && high > 0;
+      out.isZeroLowPad = zeroPad && low > 0 && high == 0;
+      return out.pieces.size() >= 2;
+    }
+
+    return false;
+  }
+
+  static bool extractPiecewiseConstant(Value v, int64_t dim,
+                                       ArrayRef<int64_t> extents,
+                                       SmallVectorImpl<Attribute> &pieceAttrs,
+                                       Value &uniformScalar,
+                                       bool &isNonUniform) {
+    isNonUniform = false;
+    uniformScalar = nullptr;
+    pieceAttrs.clear();
+
+    // Uniform splat constant.
+    auto getConstAttr = [](Value val) -> DenseElementsAttr {
+      DenseElementsAttr attr;
+      if (matchPattern(val, m_Constant(&attr)))
+        return attr;
+      if (auto sdyCst = val.getDefiningOp<sdy::ConstantOp>())
+        return dyn_cast<DenseElementsAttr>(sdyCst.getValue());
+      return nullptr;
+    };
+
+    if (auto attr = getConstAttr(v)) {
+      if (attr.isSplat()) {
+        pieceAttrs.assign(extents.size(), attr.getSplatValue<Attribute>());
+        return true;
+      }
+      // Check if non-unit dims are at most {dim}.
+      auto ty = cast<RankedTensorType>(v.getType());
+      for (int64_t d = 0, e = ty.getRank(); d < e; ++d)
+        if (d != dim && ty.getDimSize(d) != 1)
+          return false;
+      return match1DConstant(attr, extents, pieceAttrs, isNonUniform);
+    }
+
+    if (auto bcast = v.getDefiningOp<stablehlo::BroadcastInDimOp>()) {
+      Value src = bcast.getOperand();
+      auto srcTy = cast<RankedTensorType>(src.getType());
+      if (srcTy.getRank() == 0) {
+        uniformScalar = src;
+        return true;
+      }
+      auto attr = getConstAttr(src);
+      if (!attr)
+        return false;
+      if (attr.isSplat()) {
+        pieceAttrs.assign(extents.size(), attr.getSplatValue<Attribute>());
+        return true;
+      }
+      // Require that every non-unit source dimension maps to `dim` without
+      // expansion (so the broadcast is 1D along `dim`).
+      auto bdims = bcast.getBroadcastDimensions();
+      bool foundDim = false;
+      int64_t targetExtent =
+          cast<RankedTensorType>(v.getType()).getDimSize(dim);
+      for (int64_t i = 0, e = srcTy.getRank(); i < e; ++i) {
+        int64_t sz = srcTy.getDimSize(i);
+        if (sz == 1)
+          continue;
+        if (bdims[i] != dim || sz != targetExtent || foundDim)
+          return false;
+        foundDim = true;
+      }
+      if (!foundDim)
+        return false;
+      return match1DConstant(attr, extents, pieceAttrs, isNonUniform);
+    }
+
+    return false;
+  }
+
+  static bool match1DConstant(DenseElementsAttr attr, ArrayRef<int64_t> extents,
+                              SmallVectorImpl<Attribute> &pieceAttrs,
+                              bool &isNonUniform) {
+    int64_t total = 0;
+    for (int64_t ext : extents) {
+      if (ext <= 0)
+        return false;
+      total += ext;
+    }
+    if (attr.getNumElements() != total)
+      return false;
+    auto values = attr.getValues<Attribute>();
+    auto it = values.begin();
+    pieceAttrs.reserve(extents.size());
+    for (int64_t ext : extents) {
+      Attribute first = *it++;
+      for (int64_t k = 1; k < ext; ++k, ++it)
+        if (*it != first)
+          return false;
+      pieceAttrs.push_back(first);
+    }
+    isNonUniform = llvm::any_of(
+        pieceAttrs, [&](Attribute a) { return a != pieceAttrs[0]; });
+    return true;
+  }
+
+  LogicalResult matchAndRewriteImpl(Operation *op,
+                                    PatternRewriter &rewriter) const {
+    if (op->getNumResults() != 1 || op->getNumRegions() != 0 ||
+        op->getNumOperands() < 2)
+      return failure();
+
+    auto resTy = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+    if (!resTy || !resTy.hasStaticShape())
+      return failure();
+
+    for (Value operand : op->getOperands()) {
+      auto oTy = dyn_cast<RankedTensorType>(operand.getType());
+      if (!oTy || !oTy.hasStaticShape() || oTy.getShape() != resTy.getShape())
+        return failure();
+    }
+
+    // Collect candidate concat/pad dimensions from single-use operands.
+    SmallVector<int64_t, 2> candidateDims;
+    for (Value operand : op->getOperands()) {
+      Operation *def = operand.getDefiningOp();
+      if (!def || !isOnlyUsedInOperation(def, op))
+        continue;
+      std::optional<int64_t> d;
+      if (auto concat = dyn_cast<stablehlo::ConcatenateOp>(def))
+        d = concat.getDimension();
+      else if (auto pad = dyn_cast<stablehlo::PadOp>(def))
+        d = getSinglePadAxis(pad);
+      if (d && !llvm::is_contained(candidateDims, *d))
+        candidateDims.push_back(*d);
+    }
+    if (candidateDims.empty())
+      return failure();
+
+    for (int64_t dim : candidateDims) {
+      // Do not undo SliceToBatch, which produces an elementwise op read by
+      // multiple slices along the batched dimension.
+      int64_t sliceUsersOnDim = 0;
+      for (Operation *user : op->getUsers()) {
+        if (auto sl = dyn_cast<stablehlo::SliceOp>(user))
+          if (sl.getType().getDimSize(dim) < resTy.getDimSize(dim))
+            sliceUsersOnDim++;
+      }
+      if (sliceUsersOnDim >= 2)
+        continue;
+
+      struct OperandInfo {
+        bool isConcat = false;
+        ExtractedConcat concat;
+        SmallVector<Attribute> pieceAttrs;
+        Value uniformScalar;
+        bool isNonUniformConst = false;
+      };
+
+      SmallVector<OperandInfo> infos(op->getNumOperands());
+      SmallVector<int64_t> extents;
+      SmallPtrSet<Value, 4> distinctConcats;
+      bool anyHasConcat = false;
+      bool hasNonUniformConstChain = false;
+      bool valid = true;
+
+      // Pass 1: extract all single-use aligned concat/pad operands on `dim`.
+      for (auto [i, operand] : llvm::enumerate(op->getOperands())) {
+        ExtractedConcat ext;
+        if (!extractPieces(operand, op, dim, ext))
+          continue;
+        SmallVector<int64_t> curExtents;
+        curExtents.reserve(ext.pieces.size());
+        SmallVector<Value> pieceVals;
+        bool allValues = true;
+        for (const Piece &p : ext.pieces) {
+          curExtents.push_back(p.extent);
+          if (p.value)
+            pieceVals.push_back(p.value);
+          else
+            allValues = false;
+        }
+        if (extents.empty()) {
+          extents = std::move(curExtents);
+        } else if (curExtents != extents) {
+          valid = false;
+          break;
+        }
+        infos[i].isConcat = true;
+        infos[i].concat = std::move(ext);
+        distinctConcats.insert(operand);
+        anyHasConcat |= infos[i].concat.hasConcat;
+        if (allValues && isNonUniformConstColumn(pieceVals, /*maxDepth=*/3))
+          hasNonUniformConstChain = true;
+      }
+      if (!valid || extents.size() < 2)
+        continue;
+
+      // Do not unbatch stacked unit-size dimensions (ConcatInsertDimToBatch).
+      if (llvm::all_of(extents, [](int64_t e) { return e == 1; }))
+        continue;
+
+      // Pass 2: verify all remaining operands are constant per piece (or
+      // uniform splat / scalar broadcast).
+      int64_t numNonUniformPiecewise = 0;
+      for (auto [i, operand] : llvm::enumerate(op->getOperands())) {
+        if (infos[i].isConcat)
+          continue;
+        if (!extractPiecewiseConstant(
+                operand, dim, extents, infos[i].pieceAttrs,
+                infos[i].uniformScalar, infos[i].isNonUniformConst)) {
+          valid = false;
+          break;
+        }
+        if (infos[i].isNonUniformConst)
+          numNonUniformPiecewise++;
+      }
+      if (!valid)
+        continue;
+
+      auto pieceConstAttr = [&](size_t operandIdx,
+                                size_t pieceIdx) -> Attribute {
+        if (infos[operandIdx].isConcat) {
+          const Piece &p = infos[operandIdx].concat.pieces[pieceIdx];
+          return getSplatElementAttr(p.value ? p.value : p.padScalar);
+        }
+        if (!infos[operandIdx].pieceAttrs.empty())
+          return infos[operandIdx].pieceAttrs[pieceIdx];
+        return Attribute();
+      };
+
+      // Returns the surviving operand index if `op` simplifies via an identity
+      // constant on piece `j` (matching AddSimplify/SubSimplify/MulSimplify),
+      // or -1 otherwise.
+      auto identityFoldOperand = [&](size_t j) -> int {
+        if (isa<stablehlo::AddOp>(op)) {
+          if (isZeroElementAttr(pieceConstAttr(0, j)))
+            return 1;
+          if (isZeroElementAttr(pieceConstAttr(1, j)))
+            return 0;
+        } else if (isa<stablehlo::SubtractOp>(op)) {
+          if (isZeroElementAttr(pieceConstAttr(1, j)))
+            return 0;
+        } else if (isa<stablehlo::MulOp>(op)) {
+          if (isOneElementAttr(pieceConstAttr(0, j)))
+            return 1;
+          if (isOneElementAttr(pieceConstAttr(1, j)))
+            return 0;
+        } else if (isa<stablehlo::DivOp>(op)) {
+          if (isOneElementAttr(pieceConstAttr(1, j)))
+            return 0;
+        }
+        return -1;
+      };
+
+      bool wouldFoldAnyPiece = false;
+      for (size_t j = 0, ke = extents.size(); j < ke; ++j) {
+        if (identityFoldOperand(j) != -1) {
+          wouldFoldAnyPiece = true;
+          break;
+        }
+      }
+
+      bool eliminatesPiecewiseConst =
+          !distinctConcats.empty() && (numNonUniformPiecewise >= 1);
+      bool foldsAlignedConcat =
+          (distinctConcats.size() >= 2) && anyHasConcat && wouldFoldAnyPiece;
+      bool mergesNonUniformChain = (distinctConcats.size() >= 2) &&
+                                   anyHasConcat && hasNonUniformConstChain;
+      if (!eliminatesPiecewiseConst && !foldsAlignedConcat &&
+          !mergesNonUniformChain)
+        continue;
+
+      // Avoid cycling with ConcatenateSubtractToSubtractPad, which turns
+      // concat(left, sub(a, b), neg(c)) into sub(pad_high(concat(left, a)),
+      // pad_low(concat(b, c))).
+      if (isa<stablehlo::SubtractOp>(op) && extents.size() == 3 &&
+          infos[0].isConcat && infos[1].isConcat &&
+          infos[0].concat.isZeroHighPad && infos[1].concat.isZeroLowPad)
+        continue;
+
+      // Strip enzymexla analysis attrs and sharding attrs from piece ops
+      // (whose shapes differ from `op`); preserve sharding on the outer concat.
+      SmallVector<NamedAttribute> pieceOpAttrs;
+      for (NamedAttribute attr : computeAttrs(op)) {
+        StringRef name = attr.getName().strref();
+        if (name == "sdy.sharding" || name == "mhlo.sharding")
+          continue;
+        pieceOpAttrs.push_back(attr);
+      }
+
+      Location loc = op->getLoc();
+      auto materializeOperand = [&](size_t i, size_t j,
+                                    ArrayRef<int64_t> pieceShape) -> Value {
+        Type elemTy = cast<RankedTensorType>(op->getOperand(i).getType())
+                          .getElementType();
+        auto pTy = RankedTensorType::get(pieceShape, elemTy);
+        if (infos[i].isConcat) {
+          const Piece &p = infos[i].concat.pieces[j];
+          if (p.value)
+            return p.value;
+          if (Attribute padAttr = getSplatElementAttr(p.padScalar))
+            return stablehlo::ConstantOp::create(
+                rewriter, loc, pTy,
+                cast<ElementsAttr>(SplatElementsAttr::get(pTy, padAttr)));
+          return stablehlo::BroadcastInDimOp::create(
+              rewriter, loc, pTy, p.padScalar, ArrayRef<int64_t>());
+        }
+        if (infos[i].uniformScalar)
+          return stablehlo::BroadcastInDimOp::create(
+              rewriter, loc, pTy, infos[i].uniformScalar, ArrayRef<int64_t>());
+        return stablehlo::ConstantOp::create(
+            rewriter, loc, pTy,
+            cast<ElementsAttr>(
+                SplatElementsAttr::get(pTy, infos[i].pieceAttrs[j])));
+      };
+
+      SmallVector<Value> pieceResults;
+      pieceResults.reserve(extents.size());
+      for (size_t j = 0, ke = extents.size(); j < ke; ++j) {
+        SmallVector<int64_t> pieceShape(resTy.getShape().begin(),
+                                        resTy.getShape().end());
+        pieceShape[dim] = extents[j];
+        int foldIdx = identityFoldOperand(j);
+        if (foldIdx != -1) {
+          pieceResults.push_back(materializeOperand(foldIdx, j, pieceShape));
+          continue;
+        }
+        SmallVector<Value> pieceOperands;
+        pieceOperands.reserve(op->getNumOperands());
+        for (size_t i = 0, oe = op->getNumOperands(); i < oe; ++i)
+          pieceOperands.push_back(materializeOperand(i, j, pieceShape));
+        auto pieceResTy =
+            RankedTensorType::get(pieceShape, resTy.getElementType());
+        Operation *pieceOp = rewriter.create(
+            loc, op->getName().getIdentifier(), ValueRange(pieceOperands),
+            TypeRange(pieceResTy), pieceOpAttrs, {}, {});
+        pieceResults.push_back(pieceOp->getResult(0));
+      }
+
+      auto newConcat = stablehlo::ConcatenateOp::create(rewriter, loc, resTy,
+                                                        pieceResults, dim);
+      if (auto shard = sdy::getShardingPerValue(op))
+        sdy::setShardings(newConcat, shard);
+      if (auto mhloShard = op->getAttr("mhlo.sharding"))
+        newConcat->setAttr("mhlo.sharding", mhloShard);
+      rewriter.replaceOp(op, newConcat);
+      return success();
+    }
+
+    return failure();
   }
 };
 
@@ -50274,6 +50884,7 @@ struct EnzymeHLOOptPass
         ConcatReshapeReduce,
         ConcatElementwise,
         ConcatElementwiseSlice,
+        ElementwiseConcat,
         ConcatReshapeElementwise,
         TransposeAllUsersSlice,
         ReduceReduce,
