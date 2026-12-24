@@ -492,6 +492,22 @@ gentbl_cc_library(
     ],
 )
 
+gentbl_cc_library(
+    name = "comm-derivatives",
+    tbl_outs = [(
+        ["-gen-mlir-derivatives"],
+        "Implementations/CommDerivatives.inc",
+    )],
+    tblgen = "@enzyme//:enzyme-tblgen",
+    td_file = "Implementations/CommDerivatives.td",
+    td_srcs = [
+        "Implementations/CommDerivatives.td",
+    ],
+    deps = [
+        ":EnzymeImplementationsCommonTdFiles",
+    ],
+)
+
 td_library(
     name = "EnzymeXLAPassesTdFiles",
     srcs = [
@@ -1714,6 +1730,7 @@ cc_library(
         ":TesseraPassesIncGen",
         ":TritonExtDialect",
         ":chlo-derivatives",
+        ":comm-derivatives",
         ":enzymexla-derivatives",
         ":mhlo-derivatives",
         ":stablehlo-derivatives",
