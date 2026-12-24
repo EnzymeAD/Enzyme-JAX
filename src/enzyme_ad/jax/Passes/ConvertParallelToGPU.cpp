@@ -36,7 +36,6 @@
 #include "src/enzyme_ad/jax/Utils.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/TypeSwitch.h"
 
@@ -614,13 +613,14 @@ getAllReduceOperation(arith::AtomicRMWKind kind) {
   }
 }
 
-/// Returns true if each used result of `pop`, the parallel loop of a wrapper,
-/// is only accumulated, by an atomic of the kind that reduces it from its
-/// identity, into memory that no other op touches between `pop` and that
-/// accumulation, and that the threads of a block can combine with
-/// gpu.all_reduce. Each block can then reduce its own iterations and
-/// accumulate that.
-static bool isBlockReducible(const char *PATTERN, scf::ParallelOp pop) {
+/// Returns true if each used result of `pop`, the parallel loop of a wrapper
+/// or, if `nested`, one directly in the body of that loop, is only accumulated,
+/// by an atomic of the kind that reduces it from its identity, into memory that
+/// no other op touches between `pop` and that accumulation, and that the
+/// threads of a block can combine with gpu.all_reduce. Each block can then
+/// reduce its own iterations and accumulate that.
+static bool isBlockReducible(const char *PATTERN, scf::ParallelOp pop,
+                             bool nested = false) {
   auto reduce = cast<scf::ReduceOp>(pop.getBody()->getTerminator());
   SmallVector<Operation *> rmws;
   for (auto [index, result] : llvm::enumerate(pop.getResults())) {
@@ -660,7 +660,7 @@ static bool isBlockReducible(const char *PATTERN, scf::ParallelOp pop) {
     // The accumulation moves into the grid loop: the memory it accesses must
     // be known there.
     for (Value v : rmw->getOperands()) {
-      if (v == result)
+      if (v == result || (nested && v != rmw.getMemref()))
         continue;
       Operation *def = v.getDefiningOp();
       if (def && def->getBlock() == pop->getBlock() &&
@@ -683,113 +683,98 @@ static bool isBlockReducible(const char *PATTERN, scf::ParallelOp pop) {
   return true;
 }
 
-/// Computes into `slice` the ops in the body of `pop` that compute the indices
-/// of `rmw`, in topological order. Fails if one of them cannot be recomputed
-/// after the loop.
-static LogicalResult getIndexComputation(scf::ParallelOp pop,
-                                         enzyme::AtomicRMWOp rmw,
-                                         SetVector<Operation *> &slice) {
-  BackwardSliceOptions options;
-  options.inclusive = true;
-  options.omitBlockArguments = true;
-  options.filter = [&](Operation *op) { return pop->isProperAncestor(op); };
-  for (Value index : rmw.getIndices())
-    if (failed(getBackwardSlice(index, &slice, options)))
-      return failure();
-  return success(llvm::all_of(slice, [](Operation *op) {
-    return isa<arith::ArithDialect>(op->getDialect()) && isPure(op);
-  }));
-}
-
-/// An atomic in the body of a parallel loop that only accumulates, and the
-/// dimensions of the loop its indices depend on.
-struct LoopAccumulation {
-  enzyme::AtomicRMWOp rmw;
-  llvm::SmallBitVector indexDims;
-};
-
-/// Returns the atomics that each iteration of `pop` executes once, that only
-/// accumulate, and that can be deferred to the end of the block running the
-/// iteration.
-static SmallVector<LoopAccumulation> getLoopAccumulations(scf::ParallelOp pop) {
-  // A thread may read after a barrier what the others accumulated before it.
-  if (pop->walk([](enzymexla::BarrierOp) { return WalkResult::interrupt(); })
-          .wasInterrupted())
-    return {};
-
-  auto isAccumulation = [](Operation *op) {
-    auto rmw = dyn_cast<enzyme::AtomicRMWOp>(op);
-    return rmw && rmw.getResult().use_empty() &&
-           isRelaxedOrdering(rmw.getOrdering()) &&
-           getAllReduceOperation(rmw.getKind());
-  };
-
-  SmallVector<LoopAccumulation> accumulations;
-  for (auto rmw : pop.getBody()->getOps<enzyme::AtomicRMWOp>()) {
-    if (!isAccumulation(rmw) || !pop.isDefinedOutsideOfLoop(rmw.getMemref()))
-      continue;
-
-    // Accumulations of one kind commute; any other access in the loop could
-    // tell that this one is deferred.
-    if (!llvm::all_of(rmw.getMemref().getUsers(), [&](Operation *user) {
-          return !pop->isProperAncestor(user) ||
-                 (isAccumulation(user) &&
-                  cast<enzyme::AtomicRMWOp>(user).getKind() == rmw.getKind());
-        }))
-      continue;
-
-    SetVector<Operation *> slice;
-    if (failed(getIndexComputation(pop, rmw, slice)))
-      continue;
-    SmallVector<Value> operands(rmw.getIndices());
-    for (Operation *op : slice)
-      llvm::append_range(operands, op->getOperands());
-
-    llvm::SmallBitVector indexDims(pop.getNumLoops());
-    bool known = true;
-    for (Value operand : operands) {
-      auto arg = dyn_cast<BlockArgument>(operand);
-      if (!arg || pop.isDefinedOutsideOfLoop(arg))
-        continue;
-      if (arg.getOwner() == pop.getBody())
-        indexDims.set(arg.getArgNumber());
-      else
-        known = false;
+/// Returns the parallel loop in the body of `pop`, the parallel loop of a
+/// wrapper, if all that the body does besides is accumulate the reductions of
+/// that loop, so that the threads of a block can run the iterations of the
+/// inner loop and combine them. Returns null otherwise.
+static scf::ParallelOp getBlockReducedLoop(const char *PATTERN,
+                                           scf::ParallelOp pop) {
+  if (pop.getNumResults() != 0)
+    return nullptr;
+  scf::ParallelOp inner;
+  for (Operation &op : pop.getBody()->without_terminator()) {
+    if (auto loop = dyn_cast<scf::ParallelOp>(&op)) {
+      if (inner)
+        return nullptr;
+      inner = loop;
+    } else if (auto rmw = dyn_cast<enzyme::AtomicRMWOp>(&op)) {
+      if (!inner || rmw.getValue().getDefiningOp() != inner ||
+          !pop.isDefinedOutsideOfLoop(rmw.getMemref()))
+        return nullptr;
+    } else if (!isa<arith::ArithDialect>(op.getDialect()) || !isPure(&op)) {
+      return nullptr;
     }
-    if (known)
-      accumulations.push_back({rmw, indexDims});
   }
-  return accumulations;
+  if (!inner || inner.getNumResults() == 0 ||
+      !isBlockReducible(PATTERN, inner, /*nested=*/true))
+    return nullptr;
+  // The bounds of the merged loop are computed before it.
+  if (!llvm::all_of(inner->getOperands(),
+                    [&](Value v) { return pop.isDefinedOutsideOfLoop(v); }))
+    return nullptr;
+  return inner;
 }
 
-/// Returns those of `accumulations`, atomics in the body of `pop`, whose
-/// threads in a block that iterates over `blockDims` all accumulate into the
-/// same address.
-static SmallVector<LoopAccumulation>
-getBlockAccumulations(scf::ParallelOp pop,
-                      ArrayRef<LoopAccumulation> accumulations,
-                      ArrayRef<int> blockDims) {
-  // A block of a single thread has nothing to combine.
-  if (llvm::all_of(blockDims, [&](int dim) {
-        return matchPattern(pop.getUpperBound()[dim], m_One());
-      }))
-    return {};
-  return llvm::filter_to_vector(accumulations,
-                                [&](const LoopAccumulation &accumulation) {
-                                  return llvm::none_of(blockDims, [&](int dim) {
-                                    return accumulation.indexDims[dim];
-                                  });
-                                });
+/// Merges `inner`, found by getBlockReducedLoop in the body of `pop`, into
+/// `pop`. Each iteration of the merged loop accumulates what `inner` reduced;
+/// these atomics are added to `accumulations`. The dimensions of `pop` come
+/// first in the merged loop.
+///
+/// parallel (%i) {
+///   %r = parallel (%j) init(%identity) {
+///     A()
+///     reduce(%v)
+///   }
+///   enzyme.atomic_rmw addf %r, %m[%i]
+/// }
+/// ->
+/// parallel (%i, %j) {
+///   A()
+///   enzyme.atomic_rmw addf %v, %m[%i]
+/// }
+static scf::ParallelOp
+mergeReducedLoop(PatternRewriter &rewriter, scf::ParallelOp pop,
+                 scf::ParallelOp inner,
+                 SmallVectorImpl<enzyme::AtomicRMWOp> &accumulations) {
+  auto concat = [](ValueRange outer, ValueRange inner) {
+    SmallVector<Value> all(outer);
+    llvm::append_range(all, inner);
+    return all;
+  };
+  OpBuilder::InsertionGuard insertionGuard(rewriter);
+  rewriter.setInsertionPoint(pop);
+  auto merged = scf::ParallelOp::create(
+      rewriter, pop.getLoc(),
+      concat(pop.getLowerBound(), inner.getLowerBound()),
+      concat(pop.getUpperBound(), inner.getUpperBound()),
+      concat(pop.getStep(), inner.getStep()));
+  SmallVector<Value> ivs = llvm::to_vector_of<Value>(merged.getInductionVars());
+  unsigned numOuterLoops = pop.getNumLoops();
+
+  auto reduce = cast<scf::ReduceOp>(inner.getBody()->getTerminator());
+  SmallVector<Value> reduced(reduce.getOperands());
+  rewriter.eraseOp(reduce);
+  for (Operation *user : inner->getUsers())
+    accumulations.push_back(cast<enzyme::AtomicRMWOp>(user));
+  rewriter.inlineBlockBefore(inner.getBody(), inner,
+                             ValueRange(ivs).drop_front(numOuterLoops));
+  rewriter.replaceOp(inner, reduced);
+
+  rewriter.eraseOp(pop.getBody()->getTerminator());
+  rewriter.inlineBlockBefore(pop.getBody(), merged.getBody()->getTerminator(),
+                             ValueRange(ivs).take_front(numOuterLoops));
+  rewriter.eraseOp(pop);
+  return merged;
 }
 
 /// Once the body of `pop`, the parallel loop of a wrapper, is cloned through
 /// `mapping` into `blockPop`, the block loop of a grid loop -- into `guard`
 /// if one keeps the threads past the end of the iterations from running it
 /// -- makes the block loop reduce what `pop` reduces and what
-/// `accumulations`, atomics in the body of `pop` found by
-/// getBlockAccumulations, accumulate. The grid loop accumulates each block's
-/// reductions. A reduction whose result is unused is dropped. Returns the new
-/// block loop.
+/// `accumulations`, atomics in the body of `pop` whose indices do not depend
+/// on the dimensions of the block, accumulate. The grid loop accumulates each
+/// block's reductions. A reduction whose result is unused is dropped. Returns
+/// the new block loop.
 ///
 /// grid {
 ///   block {
@@ -809,7 +794,7 @@ getBlockAccumulations(scf::ParallelOp pop,
 static scf::ParallelOp
 moveReductionsIntoBlock(PatternRewriter &rewriter, scf::ParallelOp pop,
                         scf::ParallelOp blockPop, scf::IfOp guard,
-                        ArrayRef<LoopAccumulation> accumulations,
+                        ArrayRef<enzyme::AtomicRMWOp> accumulations,
                         IRMapping &mapping) {
   SmallVector<unsigned> used;
   for (OpResult result : pop.getResults())
@@ -825,7 +810,7 @@ moveReductionsIntoBlock(PatternRewriter &rewriter, scf::ParallelOp pop,
     inits.push_back(pop.getInitVals()[i]);
   }
   rewriter.setInsertionPoint(blockPop);
-  for (auto [rmw, indexDims] : accumulations) {
+  for (enzyme::AtomicRMWOp rmw : accumulations) {
     values.push_back(mapping.lookupOrDefault(rmw.getValue()));
     inits.push_back(arith::getIdentityValue(
         rmw.getKind(), rmw.getValue().getType(), rewriter, rmw.getLoc()));
@@ -864,7 +849,7 @@ moveReductionsIntoBlock(PatternRewriter &rewriter, scf::ParallelOp pop,
   }
   for (auto [region, accumulation] :
        llvm::zip_equal(newReductions.drop_front(used.size()), accumulations)) {
-    enzyme::AtomicRMWOp rmw = accumulation.rmw;
+    enzyme::AtomicRMWOp rmw = accumulation;
     Block &block = region.front();
     rewriter.setInsertionPointToEnd(&block);
     Value combined =
@@ -887,13 +872,21 @@ moveReductionsIntoBlock(PatternRewriter &rewriter, scf::ParallelOp pop,
   }
   for (auto [accumulation, blockResult] : llvm::zip_equal(
            accumulations, newBlockPop.getResults().drop_front(used.size()))) {
-    enzyme::AtomicRMWOp rmw = accumulation.rmw;
+    enzyme::AtomicRMWOp rmw = accumulation;
     auto blockRmw =
         mapping.lookup(rmw.getResult()).getDefiningOp<enzyme::AtomicRMWOp>();
+    BackwardSliceOptions options;
+    options.inclusive = true;
+    options.omitBlockArguments = true;
+    options.filter = [&](Operation *op) {
+      return newBlockPop->isProperAncestor(op);
+    };
     SetVector<Operation *> slice;
-    LogicalResult computed = getIndexComputation(newBlockPop, blockRmw, slice);
-    assert(succeeded(computed) && "indices were computable in the loop");
-    (void)computed;
+    for (Value index : blockRmw.getIndices()) {
+      LogicalResult computed = getBackwardSlice(index, &slice, options);
+      assert(succeeded(computed) && "indices are computed by arith ops");
+      (void)computed;
+    }
     IRMapping accumulationMapping;
     for (Operation *op : slice)
       rewriter.clone(*op, accumulationMapping);
@@ -974,12 +967,32 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
     for (Operation &op : *pop.getBody())
       if (isa<scf::ParallelOp>(&op))
         child = true;
+    // Dimensions that index what the block accumulates stay in the grid.
+    unsigned numGridOnlyDims = 0;
+    SmallVector<enzyme::AtomicRMWOp> accumulations;
     if (child) {
-      LLVM_DEBUG(DBGS() << "only single parallel ops\n");
-      return failure();
+      // The nested loops of an alternative are already a grid and a block.
+      scf::ParallelOp inner;
+      if (!wrapper->getParentOfType<enzymexla::AlternativesOp>())
+        inner = getBlockReducedLoop(PATTERN, pop);
+      if (!inner) {
+        LLVM_DEBUG(DBGS() << "only single parallel ops\n");
+        return failure();
+      }
+      numGridOnlyDims = pop.getNumLoops();
+      pop = mergeReducedLoop(rewriter, pop, inner, accumulations);
     }
 
     auto loc = pop->getLoc();
+    auto cloneWrapper = [&](SmallVectorImpl<enzyme::AtomicRMWOp> &cloned) {
+      IRMapping mapping;
+      auto newWrapper = cast<enzymexla::GPUWrapperOp>(
+          rewriter.clone(*wrapper.getOperation(), mapping));
+      for (enzyme::AtomicRMWOp rmw : accumulations)
+        cloned.push_back(mapping.lookup(rmw.getResult())
+                             .getDefiningOp<enzyme::AtomicRMWOp>());
+      return newWrapper;
+    };
 
     int curRegion = 0;
     llvm::SmallSet<int, 6> emittedBlockSizes;
@@ -989,9 +1002,10 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
       auto block = &*alternativesOp->getRegion(curRegion).begin();
       rewriter.setInsertionPointToStart(block);
       // TODO not very efficient...
-      auto newWrapper = rewriter.clone(*wrapper.getOperation());
-      auto blockSize = createSplitOp(cast<enzymexla::GPUWrapperOp>(newWrapper),
-                                     defaultThreads, rewriter);
+      SmallVector<enzyme::AtomicRMWOp> newAccumulations;
+      auto newWrapper = cloneWrapper(newAccumulations);
+      auto blockSize = createSplitOp(newWrapper, defaultThreads, rewriter,
+                                     newAccumulations, numGridOnlyDims);
       if (emittedBlockSizes.contains(blockSize) ||
           /* failed */ blockSize == -1) {
       } else {
@@ -1006,8 +1020,8 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
       auto block = &*alternativesOp->getRegion(curRegion).begin();
       rewriter.setInsertionPointToStart(block);
       // TODO not very efficient...
-      auto newWrapper = cast<enzymexla::GPUWrapperOp>(
-          rewriter.clone(*wrapper.getOperation()));
+      SmallVector<enzyme::AtomicRMWOp> newAccumulations;
+      auto newWrapper = cloneWrapper(newAccumulations);
       scf::ParallelOp pop = getDirectlyNestedSingleParallel(
           newWrapper.getBody(), /*allowAllocas=*/false,
           /*allowIndexComputation=*/false, /*allowAccumulations=*/true);
@@ -1050,12 +1064,14 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
 
       for (auto &op : pop.getBody()->without_terminator())
         rewriter.clone(op, mapping);
-      SmallVector<int> blockArgId(llvm::make_filter_range(
-          dimOf.drop_front(3), [](int dim) { return dim >= 0; }));
-      moveReductionsIntoBlock(
-          rewriter, pop, blockPop, /*guard=*/nullptr,
-          getBlockAccumulations(pop, getLoopAccumulations(pop), blockArgId),
-          mapping);
+      // The threads accumulate on their own if the block has a dimension that
+      // indexes what they accumulate.
+      if (llvm::any_of(dimOf.drop_front(3), [&](int dim) {
+            return dim >= 0 && static_cast<unsigned>(dim) < numGridOnlyDims;
+          }))
+        newAccumulations.clear();
+      moveReductionsIntoBlock(rewriter, pop, blockPop, /*guard=*/nullptr,
+                              newAccumulations, mapping);
       rewriter.eraseOp(pop);
       emittedBlockSizes.insert(-1);
       descs.push_back(rewriter.getStringAttr(
@@ -1199,8 +1215,14 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
   //
   // Returns the resulting block size if it is static; if it is dynamic, returns
   // 0, if we failed to split the parallel op, then returns -1
+  //
+  // The threads of a block combine the accumulations, whose indices depend on
+  // the first numGridOnlyDims dimensions only, unless that leaves less than a
+  // warp to a block
   int createSplitOp(enzymexla::GPUWrapperOp wrapper, int maxThreads,
-                    PatternRewriter &rewriter) const {
+                    PatternRewriter &rewriter,
+                    ArrayRef<enzyme::AtomicRMWOp> accumulations,
+                    unsigned numGridOnlyDims) const {
     mlir::OpBuilder::InsertionGuard guard(rewriter);
 
     scf::ParallelOp pop = getDirectlyNestedSingleParallel(
@@ -1250,6 +1272,21 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
              mustBeBlockIVs.end();
     };
 
+    if (maxThreads != -1 && numGridOnlyDims != 0) {
+      int64_t threads = 1;
+      for (unsigned i = numGridOnlyDims; i < upperBounds.size(); ++i) {
+        std::optional<int64_t> bound = getConstantInteger(upperBounds[i]);
+        // A dimension too large for the block is split to fill it.
+        threads = bound ? std::min<int64_t>(threads * *bound, maxThreads)
+                        : maxThreads;
+      }
+      if (threads < WARP_SIZE)
+        numGridOnlyDims = 0;
+    }
+    auto isGridOnlyDim = [&](int index) {
+      return static_cast<unsigned>(index) < numGridOnlyDims;
+    };
+
     int threadNum = 1;
 
     for (int i = totalDims - 1; i >= 0; i--) {
@@ -1285,7 +1322,8 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
         }
         bool isBlockDim = [&]() {
           if (maxThreads != -1) {
-            return cst && blockDims.size() < 3 && threadNum * val <= maxThreads;
+            return cst && !isGridOnlyDim(i) && blockDims.size() < 3 &&
+                   threadNum * val <= maxThreads;
           } else {
             return isOriginalBlockDim(i);
           }
@@ -1340,19 +1378,6 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
     for (unsigned i = 0; i < blockDims.size(); i++)
       blockDims[i] = tripCounts[blockArgId[i]];
 
-    // The threads of a block combine what they accumulate into one address.
-    // Splitting the innermost grid dim must not take that away from a block
-    // that already fills a warp.
-    SmallVector<LoopAccumulation> accumulations = getLoopAccumulations(pop);
-    auto splitSeparatesAccumulations = [&]() {
-      if (threadNum < WARP_SIZE)
-        return false;
-      return llvm::any_of(getBlockAccumulations(pop, accumulations, blockArgId),
-                          [&](const LoopAccumulation &accumulation) {
-                            return accumulation.indexDims[gridArgId.back()];
-                          });
-    };
-
     unsigned splitDims = 0;
     SmallVector<int, 3> gi;
     SmallVector<int, 3> bi;
@@ -1362,9 +1387,10 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
       gridArgId.push_back(0);
     } else if (maxThreads != -1 && threadNum <= maxThreads / 2 &&
                mustBeBlockIVs.empty() && blockDims.size() < 3 &&
-               !splitSeparatesAccumulations()) {
+               !isGridOnlyDim(gridArgId.back()) &&
+               (numGridOnlyDims == 0 || threadNum < WARP_SIZE)) {
       // If we are not getting enough parallelism in the block, use part of the
-      // grid dims
+      // grid dims. A warp is enough for a block that combines accumulations.
 
       // TODO we have to be careful to not exceed max z dimension in block, it
       // is lower than the 1024 max for the x and y
@@ -1502,9 +1528,11 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
 
     for (auto &op : pop.getBody()->without_terminator())
       rewriter.clone(op, mapping);
-    moveReductionsIntoBlock(
-        rewriter, pop, blockPop, boundsGuard,
-        getBlockAccumulations(pop, accumulations, blockArgId), mapping);
+    // Without a dimension kept in the grid, the indices vary within the block.
+    if (numGridOnlyDims == 0 || llvm::any_of(blockArgId, isGridOnlyDim))
+      accumulations = {};
+    moveReductionsIntoBlock(rewriter, pop, blockPop, boundsGuard, accumulations,
+                            mapping);
 
     rewriter.eraseOp(pop);
 
@@ -2692,6 +2720,7 @@ uint64_t getSharedMemUsage(scf::ParallelOp pop) {
 
 struct InnerParallelSerialization : public OpRewritePattern<scf::ParallelOp> {
   using OpRewritePattern<scf::ParallelOp>::OpRewritePattern;
+  const char *PATTERN = "inner-parallel-serialization";
 
   LogicalResult matchAndRewrite(scf::ParallelOp parallelOp,
                                 PatternRewriter &rewriter) const {
@@ -2710,12 +2739,17 @@ struct InnerParallelSerialization : public OpRewritePattern<scf::ParallelOp> {
       parallelCount++;
     }
     // is presently one of the three outer parallel loops; a parallel
-    // carrying reductions cannot be one of those -- a launch has no
-    // reduction semantics -- so it is an inner loop wherever it sits,
+    // carrying reductions can be one of those only if the threads of a block
+    // can combine them; otherwise it is an inner loop wherever it sits,
     // including directly under the single parallel left when grid and
     // block were fused
     if (parallelCount < 2 &&
         !(parallelCount == 1 && parallelOp.getNumResults()))
+      return failure();
+    auto outer = dyn_cast<scf::ParallelOp>(parallelOp->getParentOp());
+    if (parallelCount == 1 && outer &&
+        isa<enzymexla::GPUWrapperOp>(outer->getParentOp()) &&
+        getBlockReducedLoop(PATTERN, outer))
       return failure();
 
     // For a parallel loop, we essentially need to create an n-dimensional loop

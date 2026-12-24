@@ -151,4 +151,61 @@ module {
     }
     return
   }
+
+// The address depends on %j only: an inner loop over the other dimensions
+// reduces the values, and the scatter into %out moves into it.
+
+// CHECK-LABEL:   func.func @partial_accumulation(
+// CHECK-SAME:      %[[ARR:.*]]: memref<32x64x128xf32>, %[[ROWS:.*]]: memref<70xf32>, %[[ACC:.*]]: memref<f32>, %[[OUT:.*]]: memref<32x64x128xf32>)
+// CHECK:           affine.parallel (%[[J:.*]]) = (0) to (64) {
+// CHECK:             %[[RED:.*]]:2 = affine.parallel (%[[I:.*]], %[[K:.*]]) = (0, 0) to (32, 128) reduce ("addf", "addf") -> (f32, f32) {
+// CHECK:               %[[V:.*]] = affine.load %[[ARR]][%[[I]], %[[J]], %[[K]]]
+// CHECK:               enzyme.affine_atomic_rmw addf %[[V]], %[[OUT]], ({{.*}}) [%[[I]], %[[J]], %[[K]]]
+// CHECK-NOT:           enzyme.affine_atomic_rmw
+// CHECK:               affine.yield %[[V]], %[[V]] : f32, f32
+// CHECK:             }
+// CHECK-DAG:         enzyme.affine_atomic_rmw addf %[[RED]]#0, %[[ROWS]], ({{.*}}) [%[[J]]] monotonic
+// CHECK-DAG:         enzyme.affine_atomic_rmw addf %[[RED]]#1, %[[ACC]], ({{.*}}) [] monotonic
+// CHECK:           }
+  func.func @partial_accumulation(%arr: memref<32x64x128xf32>, %rows: memref<70xf32>, %acc: memref<f32>, %out: memref<32x64x128xf32>) {
+    affine.parallel (%i, %j, %k) = (0, 0, 0) to (32, 64, 128) {
+      %v = affine.load %arr[%i, %j, %k] : memref<32x64x128xf32>
+      %r0 = enzyme.affine_atomic_rmw addf %v, %rows, (affine_map<(d0) -> (d0 + 5)>) [%j] monotonic : (f32, memref<70xf32>) -> f32
+      %r1 = enzyme.affine_atomic_rmw addf %v, %acc, (#map) [] monotonic : (f32, memref<f32>) -> f32
+      %r2 = enzyme.affine_atomic_rmw addf %v, %out, (affine_map<(d0, d1, d2) -> (d0, d1, d2)>) [%i, %j, %k] monotonic : (f32, memref<32x64x128xf32>) -> f32
+    }
+    return
+  }
+
+// Together the addresses depend on all dimensions, which leaves none to an
+// inner loop.
+
+// CHECK-LABEL:   func.func @partial_accumulations_all_dims(
+// CHECK:           affine.parallel (%[[I:.*]], %[[J:.*]]) = (0, 0) to (32, 64) {
+// CHECK-NOT:         affine.parallel
+// CHECK:             enzyme.affine_atomic_rmw addf %{{.*}}, %{{.*}}, ({{.*}}) [%[[I]]]
+// CHECK:             enzyme.affine_atomic_rmw addf %{{.*}}, %{{.*}}, ({{.*}}) [%[[J]]]
+  func.func @partial_accumulations_all_dims(%arr: memref<32x64xf32>, %a: memref<32xf32>, %b: memref<64xf32>) {
+    affine.parallel (%i, %j) = (0, 0) to (32, 64) {
+      %v = affine.load %arr[%i, %j] : memref<32x64xf32>
+      %r0 = enzyme.affine_atomic_rmw addf %v, %a, (#map1) [%i] monotonic : (f32, memref<32xf32>) -> f32
+      %r1 = enzyme.affine_atomic_rmw addf %v, %b, (#map1) [%j] monotonic : (f32, memref<64xf32>) -> f32
+    }
+    return
+  }
+
+// The barrier synchronizes the iterations of the whole loop.
+
+// CHECK-LABEL:   func.func @partial_accumulation_barrier(
+// CHECK:           affine.parallel (%{{.*}}, %{{.*}}) = (0, 0) to (32, 64) {
+// CHECK-NOT:         affine.parallel
+// CHECK:             enzyme.affine_atomic_rmw addf
+  func.func @partial_accumulation_barrier(%arr: memref<32x64xf32>, %a: memref<32xf32>) {
+    affine.parallel (%i, %j) = (0, 0) to (32, 64) {
+      %v = affine.load %arr[%i, %j] : memref<32x64xf32>
+      "enzymexla.barrier"(%i, %j) : (index, index) -> ()
+      %r = enzyme.affine_atomic_rmw addf %v, %a, (#map1) [%i] monotonic : (f32, memref<32xf32>) -> f32
+    }
+    return
+  }
 }
