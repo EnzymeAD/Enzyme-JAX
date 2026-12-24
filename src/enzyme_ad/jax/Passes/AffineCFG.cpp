@@ -8957,11 +8957,14 @@ static void addOuterOperandsAsSymbols(FlatAffineValueConstraints &domain,
       domain.appendSymbolVar(v);
 }
 
-// affine::getIndexSet of the affine ops `ops` enclosing an access, outermost
+// affine::getIndexSet of the affine ops `ops` enclosing `access`, outermost
 // first, where a bound or condition operand defined outside the nest counts
 // as a symbol (see addOuterOperandsAsSymbols); getIndexSet fails on one that
-// is not a valid symbol where it is defined.
-static LogicalResult nestDomain(ArrayRef<Operation *> ops,
+// is not a valid symbol where it is defined. The condition of an affine.if
+// holds under its then branch only: an access under the else branch is left
+// unconstrained by it, as affine::getOpIndexSet leaves it, which only adds
+// dependences.
+static LogicalResult nestDomain(Operation *access, ArrayRef<Operation *> ops,
                                 FlatAffineValueConstraints &domain) {
   SmallVector<Operation *> loops;
   for (Operation *op : ops) {
@@ -8983,7 +8986,9 @@ static LogicalResult nestDomain(ArrayRef<Operation *> ops,
       if (failed(domain.addAffineForOpDomain(forOp)))
         return failure();
     } else if (auto ifOp = dyn_cast<AffineIfOp>(op)) {
-      domain.addAffineIfOpDomain(ifOp);
+      if (!ifOp.hasElse() ||
+          !ifOp.getElseRegion().isAncestor(access->getParentRegion()))
+        domain.addAffineIfOpDomain(ifOp);
     } else if (failed(domain.addAffineParallelOpDomain(
                    cast<AffineParallelOp>(op)))) {
       return failure();
@@ -9516,7 +9521,7 @@ struct InvariantTerms {
     SmallVector<Operation *> enclosing;
     getEnclosingAffineOps(*op, &enclosing);
     FlatAffineValueConstraints domain;
-    if (failed(nestDomain(enclosing, domain)))
+    if (failed(nestDomain(op, enclosing, domain)))
       return failure();
     addInBoundsFacts(op->getBlock(), enclosing, domain);
     addGuardFacts(op, domain);
