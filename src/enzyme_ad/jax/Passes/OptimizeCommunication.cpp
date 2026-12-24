@@ -5900,20 +5900,85 @@ struct DUSSinkSlicesComm
       return finish(res);
     }
 
-    // Shifts and/or resizes `x` along `dim` with signed edge padding.
+    // Shifts and/or resizes `x` along `dim`. Reuses the defining op directly
+    // when `x` is a splat constant, a broadcast along `dim`, a (shifted) iota,
+    // or a pad (merging edge padding when `interior[dim] == 0` and reusing its
+    // padding value otherwise), and falls back to signed edge padding with
+    // zero.
     Value padDim(Location loc, Value x, int64_t dim, int64_t lowPad,
-                 int64_t highPad) {
+                 int64_t highPad, Value padVal = {}) {
+      if (lowPad == 0 && highPad == 0)
+        return x;
       auto ty = cast<RankedTensorType>(x.getType());
-      Value zero = finish(stablehlo::ConstantOp::create(
-          rewriter, loc,
-          cast<ElementsAttr>(
-              makeAttr(RankedTensorType::get({}, ty.getElementType()), 0))));
+      auto newTy = widenedType(ty, dim, lowPad, highPad);
+      if (SplatElementsAttr splat = getSplatConstant(x)) {
+        auto newAttr =
+            SplatElementsAttr::get(newTy, splat.getSplatValue<Attribute>());
+        Value res =
+            isa_and_nonnull<sdy::ConstantOp>(x.getDefiningOp())
+                ? Value(sdy::ConstantOp::create(rewriter, loc, newAttr))
+                : Value(stablehlo::ConstantOp::create(rewriter, loc, newAttr));
+        copySharding(x, res);
+        return finish(res);
+      }
+      if (auto bcast = x.getDefiningOp<stablehlo::BroadcastInDimOp>()) {
+        auto bcastDims = bcast.getBroadcastDimensions();
+        auto it = llvm::find(bcastDims, dim);
+        auto srcTy = cast<RankedTensorType>(bcast.getOperand().getType());
+        if (it == bcastDims.end() ||
+            srcTy.getDimSize(it - bcastDims.begin()) == 1) {
+          Value res = stablehlo::BroadcastInDimOp::create(
+              rewriter, loc, newTy, bcast.getOperand(), bcastDims);
+          copySharding(x, res);
+          return finish(res);
+        }
+      }
+      if (APInt offset; matchShiftedIota(x, dim, lowPad, offset))
+        return shiftedIota(loc, newTy, dim, offset, x);
+      if (auto iota = x.getDefiningOp<stablehlo::IotaOp>()) {
+        int64_t iotaDim = iota.getIotaDimension();
+        return shiftedIota(loc, newTy, iotaDim, iotaDim == dim ? lowPad : 0, x);
+      }
+      if (auto pad = x.getDefiningOp<stablehlo::PadOp>()) {
+        padVal = pad.getPaddingValue();
+        if (pad.getInteriorPadding()[dim] == 0) {
+          SmallVector<int64_t> low(pad.getEdgePaddingLow()),
+              high(pad.getEdgePaddingHigh());
+          int64_t origLow = low[dim], origHigh = high[dim];
+          low[dim] += lowPad;
+          high[dim] += highPad;
+          bool onlyThisDim = true;
+          for (int64_t d = 0; d < ty.getRank() && onlyThisDim; d++)
+            if (d != dim && (low[d] != 0 || high[d] != 0 ||
+                             pad.getInteriorPadding()[d] != 0))
+              onlyThisDim = false;
+          // When no other dimension is padded and every padding entry `pad`
+          // added along `dim` is absent or trimmed away, all in-bounds rows
+          // come directly from `pad.getOperand()`; recurse so constants and
+          // iotas simplify without emitting a pad.
+          if (onlyThisDim && (origLow <= 0 || low[dim] <= 0) &&
+              (origHigh <= 0 || high[dim] <= 0) &&
+              getEffectiveSharding(pad.getOperand()) == getEffectiveSharding(x))
+            return padDim(loc, pad.getOperand(), dim, low[dim], high[dim],
+                          padVal);
+          Value res =
+              stablehlo::PadOp::create(rewriter, loc, pad.getOperand(), padVal,
+                                       low, high, pad.getInteriorPadding());
+          copySharding(x, res);
+          return finish(res);
+        }
+      }
+      if (!padVal)
+        padVal = finish(stablehlo::ConstantOp::create(
+            rewriter, loc,
+            cast<ElementsAttr>(
+                makeAttr(RankedTensorType::get({}, ty.getElementType()), 0))));
       SmallVector<int64_t> low(ty.getRank(), 0), high(ty.getRank(), 0),
           interior(ty.getRank(), 0);
       low[dim] = lowPad;
       high[dim] = highPad;
-      Value res =
-          stablehlo::PadOp::create(rewriter, loc, x, zero, low, high, interior);
+      Value res = stablehlo::PadOp::create(rewriter, loc, x, padVal, low, high,
+                                           interior);
       copySharding(x, res);
       return finish(res);
     }
