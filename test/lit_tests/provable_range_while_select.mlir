@@ -195,3 +195,148 @@ func.func @while_iv_select_oob_scatter_not_rewritten(%init: tensor<9xf64>, %v: t
 // CHECK-LABEL: func.func @while_iv_select_oob_scatter_not_rewritten
 // CHECK:         "stablehlo.scatter"
 // CHECK-NOT:     stablehlo.dynamic_update_slice
+
+// -----
+
+// Negative: the `cond` region block argument reaches `11` on the exit test
+// (`rem(11, 11) == 0 != 11`) and must NOT be refined to `[0, 10]`.
+func.func @while_cond_arg_not_refined() -> tensor<i64> {
+  %c0 = stablehlo.constant dense<0> : tensor<i64>
+  %c1 = stablehlo.constant dense<1> : tensor<i64>
+  %c11 = stablehlo.constant dense<11> : tensor<i64>
+  %res = stablehlo.while(%i = %c0) : tensor<i64>
+  cond {
+    %r = stablehlo.remainder %i, %c11 : tensor<i64>
+    %cond = stablehlo.compare LT, %r, %c11 : (tensor<i64>, tensor<i64>) -> tensor<i1>
+    stablehlo.return %cond : tensor<i1>
+  } do {
+    %next = stablehlo.add %i, %c1 : tensor<i64>
+    stablehlo.return %next : tensor<i64>
+  }
+  return %res : tensor<i64>
+}
+
+// CHECK-LABEL: func.func @while_cond_arg_not_refined
+// CHECK:         stablehlo.remainder
+
+// -----
+
+// Nested vector `select` inside `reverse` (under an outer vector `select`):
+// bumping `laneEpoch` blocks the outer constraint across `reverse` while
+// keeping the inner vector select constraint active, so `rem(_, 4)` folds.
+func.func @nested_vector_select_inside_reverse(%y: tensor<6xi64>) -> tensor<6xi64> {
+  %x = stablehlo.iota dim = 0 : tensor<6xi64>
+  %c0 = stablehlo.constant dense<0> : tensor<6xi64>
+  %c1 = stablehlo.constant dense<1> : tensor<6xi64>
+  %c4 = stablehlo.constant dense<4> : tensor<6xi64>
+  %ge0 = stablehlo.compare GE, %y, %c0 : (tensor<6xi64>, tensor<6xi64>) -> tensor<6xi1>
+  %nn = stablehlo.select %ge0, %y, %c0 : tensor<6xi1>, tensor<6xi64>
+  %lt4 = stablehlo.compare LT, %nn, %c4 : (tensor<6xi64>, tensor<6xi64>) -> tensor<6xi1>
+  %inner = stablehlo.select %lt4, %nn, %c0 : tensor<6xi1>, tensor<6xi64>
+  %rev = stablehlo.reverse %inner, dims = [0] : tensor<6xi64>
+  %le1 = stablehlo.compare LE, %x, %c1 : (tensor<6xi64>, tensor<6xi64>) -> tensor<6xi1>
+  %outer = stablehlo.select %le1, %rev, %c0 : tensor<6xi1>, tensor<6xi64>
+  %r = stablehlo.remainder %outer, %c4 : tensor<6xi64>
+  return %r : tensor<6xi64>
+}
+
+// CHECK-LABEL: func.func @nested_vector_select_inside_reverse
+// CHECK-NOT:     stablehlo.remainder
+
+// -----
+
+// Unsigned `ui8` counting loops (both ascending and descending): `rem` folds
+// when step cannot wrap around.
+func.func @while_iv_unsigned_ui8() -> (tensor<ui8>, tensor<ui8>) {
+  %c0 = stablehlo.constant dense<0> : tensor<ui8>
+  %c1 = stablehlo.constant dense<1> : tensor<ui8>
+  %c10 = stablehlo.constant dense<10> : tensor<ui8>
+  %c11 = stablehlo.constant dense<11> : tensor<ui8>
+  %asc:2 = stablehlo.while(%i = %c0, %acc = %c0) : tensor<ui8>, tensor<ui8>
+  cond {
+    %cond = stablehlo.compare LT, %i, %c10 : (tensor<ui8>, tensor<ui8>) -> tensor<i1>
+    stablehlo.return %cond : tensor<i1>
+  } do {
+    %r = stablehlo.remainder %i, %c10 : tensor<ui8>
+    %nacc = stablehlo.add %acc, %r : tensor<ui8>
+    %ni = stablehlo.add %i, %c1 : tensor<ui8>
+    stablehlo.return %ni, %nacc : tensor<ui8>, tensor<ui8>
+  }
+  %dec:2 = stablehlo.while(%i = %c10, %acc = %c0) : tensor<ui8>, tensor<ui8>
+  cond {
+    %cond = stablehlo.compare GT, %i, %c1 : (tensor<ui8>, tensor<ui8>) -> tensor<i1>
+    stablehlo.return %cond : tensor<i1>
+  } do {
+    %r = stablehlo.remainder %i, %c11 : tensor<ui8>
+    %nacc = stablehlo.add %acc, %r : tensor<ui8>
+    %ni = stablehlo.subtract %i, %c1 : tensor<ui8>
+    stablehlo.return %ni, %nacc : tensor<ui8>, tensor<ui8>
+  }
+  return %asc#1, %dec#1 : tensor<ui8>, tensor<ui8>
+}
+
+// CHECK-LABEL: func.func @while_iv_unsigned_ui8
+// CHECK-NOT:     stablehlo.remainder
+
+// -----
+
+// Negative: unsigned `ui8` descending loop `i >= 0` with `sub 1` underflows
+// `0 - 1 = 255` and must NOT refine `i` to `[0, 10]`.
+func.func @while_iv_unsigned_underflow_not_refined() -> tensor<ui8> {
+  %c0 = stablehlo.constant dense<0> : tensor<ui8>
+  %c1 = stablehlo.constant dense<1> : tensor<ui8>
+  %c10 = stablehlo.constant dense<10> : tensor<ui8>
+  %c11 = stablehlo.constant dense<11> : tensor<ui8>
+  %res:2 = stablehlo.while(%i = %c10, %acc = %c0) : tensor<ui8>, tensor<ui8>
+  cond {
+    %cond = stablehlo.compare GE, %i, %c0 : (tensor<ui8>, tensor<ui8>) -> tensor<i1>
+    stablehlo.return %cond : tensor<i1>
+  } do {
+    %r = stablehlo.remainder %i, %c11 : tensor<ui8>
+    %nacc = stablehlo.add %acc, %r : tensor<ui8>
+    %ni = stablehlo.subtract %i, %c1 : tensor<ui8>
+    stablehlo.return %ni, %nacc : tensor<ui8>, tensor<ui8>
+  }
+  return %res#1 : tensor<ui8>
+}
+
+// CHECK-LABEL: func.func @while_iv_unsigned_underflow_not_refined
+// CHECK:         stablehlo.remainder
+
+// -----
+
+// Negative: signed `i8` value compared with `UNSIGNED` comparison type must
+// NOT refine signed range (`-1` has unsigned value `255`, not `< 4`).
+func.func @select_signedness_mismatch_not_refined(%x: tensor<4xi8>) -> tensor<4xi8> {
+  %c0 = stablehlo.constant dense<0> : tensor<4xi8>
+  %c4 = stablehlo.constant dense<4> : tensor<4xi8>
+  %lt = stablehlo.compare LT, %x, %c4, UNSIGNED : (tensor<4xi8>, tensor<4xi8>) -> tensor<4xi1>
+  %sel = stablehlo.select %lt, %x, %c0 : tensor<4xi1>, tensor<4xi8>
+  %r = stablehlo.remainder %sel, %c4 : tensor<4xi8>
+  return %r : tensor<4xi8>
+}
+
+// CHECK-LABEL: func.func @select_signedness_mismatch_not_refined
+// CHECK:         stablehlo.remainder
+
+// -----
+
+// Broadcasted scalar predicate refines a vector `select` using the scalar
+// variable even across `broadcast_in_dim` of that scalar.
+func.func @select_broadcasted_scalar_pred(%k: tensor<i64>) -> tensor<4xi64> {
+  %c0 = stablehlo.constant dense<0> : tensor<i64>
+  %c4 = stablehlo.constant dense<4> : tensor<i64>
+  %c0v = stablehlo.constant dense<0> : tensor<4xi64>
+  %c4v = stablehlo.constant dense<4> : tensor<4xi64>
+  %ge0 = stablehlo.compare GE, %k, %c0 : (tensor<i64>, tensor<i64>) -> tensor<i1>
+  %nn = stablehlo.select %ge0, %k, %c0 : tensor<i1>, tensor<i64>
+  %lt4 = stablehlo.compare LT, %nn, %c4 : (tensor<i64>, tensor<i64>) -> tensor<i1>
+  %pred = stablehlo.broadcast_in_dim %lt4, dims = [] : (tensor<i1>) -> tensor<4xi1>
+  %kb = stablehlo.broadcast_in_dim %nn, dims = [] : (tensor<i64>) -> tensor<4xi64>
+  %sel = stablehlo.select %pred, %kb, %c0v : tensor<4xi1>, tensor<4xi64>
+  %r = stablehlo.remainder %sel, %c4v : tensor<4xi64>
+  return %r : tensor<4xi64>
+}
+
+// CHECK-LABEL: func.func @select_broadcasted_scalar_pred
+// CHECK-NOT:     stablehlo.remainder
