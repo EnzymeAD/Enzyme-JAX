@@ -6106,11 +6106,11 @@ struct DUSSinkSlicesComm
       auto loc = op->getLoc();
       auto newTy = widenedType(ty, dim, lo, hi);
       // A non-view, non-constant value is widened once per extent: another
-      // window of that extent is a shift of the first one, the entries outside
-      // the window being unread. Sharded values rotate so `rotate_spmd` lowers
-      // the shift to a halo exchange (never trading a read that moved no data
-      // for one that does: failing keeps the value from being cloned per
-      // offset); unsharded values shift locally with signed edge padding.
+      // window of that extent is a rotation of the first one, the entries that
+      // the rotation wraps around being outside the window. As for the other
+      // fallbacks, never trade a read that moved no data for one that does:
+      // the widening fails then, since computing the value on the other window
+      // as well would clone it, and what it is computed from, once per offset.
       int64_t extent = newTy.getDimSize(dim);
       auto extentKey = std::make_tuple(v, dim, extent);
       if (auto it = wideByExtent.find(extentKey); it != wideByExtent.end()) {
@@ -6120,17 +6120,18 @@ struct DUSSinkSlicesComm
           devices = getNumDevicesAlongDimension(vs, dim, anchor);
         OpBuilder::InsertionGuard guard(rewriter);
         rewriter.setInsertionPointAfterValue(baseWide);
-        if (devices > 1) {
-          if (!windowReadMovesData(ty.getDimSize(dim), -lo, devices))
-            return nullptr;
-          Value res = enzymexla::RotateOp::create(
-              rewriter, loc, baseWide,
-              static_cast<int32_t>(((baseLo - lo) % extent + extent) % extent),
-              static_cast<int32_t>(dim));
-          copySharding(baseWide, res);
-          return finish(res);
-        }
-        return padDim(loc, baseWide, dim, lo - baseLo, baseLo - lo);
+        // A value that is not sharded along `dim` has no halo to exchange, and
+        // `rotate_spmd` would leave its rotation as it is: a pad shifts it.
+        if (devices <= 1)
+          return padDim(loc, baseWide, dim, lo - baseLo, baseLo - lo);
+        if (!windowReadMovesData(ty.getDimSize(dim), -lo, devices))
+          return nullptr;
+        Value res = enzymexla::RotateOp::create(
+            rewriter, loc, baseWide,
+            static_cast<int32_t>(((baseLo - lo) % extent + extent) % extent),
+            static_cast<int32_t>(dim));
+        copySharding(baseWide, res);
+        return finish(res);
       }
       // The wide value goes right after the narrow one, so that it is
       // available wherever the narrow one was.
