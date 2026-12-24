@@ -4553,7 +4553,8 @@ struct GPUShuffleOpLowering : public ConvertOpToLLVMPattern<gpu::ShuffleOp> {
   ///
   /// Convert the `width` argument into an activeMask (a bitmask which specifies
   /// which threads participate in the shuffle) and a maskAndClamp (specifying
-  /// the highest lane which participates in the shuffle).
+  /// the highest lane which participates in the shuffle). NVVM shuffles 32
+  /// bits, so a value of another width is shuffled one 32-bit word at a time.
   ///
   ///     %one = llvm.constant(1 : i32) : i32
   ///     %minus_one = llvm.constant(-1 : i32) : i32
@@ -4562,18 +4563,21 @@ struct GPUShuffleOpLowering : public ConvertOpToLLVMPattern<gpu::ShuffleOp> {
   ///     %active_mask = llvm.lshr %minus_one, %num_lanes : i32
   ///     %mask_and_clamp = llvm.sub %width, %one : i32
   ///     %shfl = nvvm.shfl.sync.bfly %active_mask, %value, %offset,
-  ///         %mask_and_clamp : !llvm<"{ float, i1 }">
+  ///         %mask_and_clamp : !llvm<"{ i32, i1 }">
   ///     %shfl_value = llvm.extractvalue %shfl[0] :
-  ///         !llvm<"{ float, i1 }">
+  ///         !llvm<"{ i32, i1 }">
   ///     %shfl_pred = llvm.extractvalue %shfl[1] :
-  ///         !llvm<"{ float, i1 }">
+  ///         !llvm<"{ i32, i1 }">
   LogicalResult
   matchAndRewrite(gpu::ShuffleOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Location loc = op->getLoc();
 
-    auto valueTy = adaptor.getValue().getType();
     auto int32Type = IntegerType::get(rewriter.getContext(), 32);
+    SmallVector<Value> words;
+    if (failed(LLVM::decomposeValue(rewriter, loc, adaptor.getValue(),
+                                    int32Type, words)))
+      return rewriter.notifyMatchFailure(op, "cannot split value into i32s");
     auto predTy = IntegerType::get(rewriter.getContext(), 1);
 
     Value one = LLVM::ConstantOp::create(rewriter, loc, int32Type, 1);
@@ -4596,24 +4600,26 @@ struct GPUShuffleOpLowering : public ConvertOpToLLVMPattern<gpu::ShuffleOp> {
 
     bool predIsUsed = !op->getResult(1).use_empty();
     UnitAttr returnValueAndIsValidAttr = nullptr;
-    Type resultTy = valueTy;
+    Type resultTy = int32Type;
     if (predIsUsed) {
       returnValueAndIsValidAttr = rewriter.getUnitAttr();
       resultTy = LLVM::LLVMStructType::getLiteral(rewriter.getContext(),
-                                                  {valueTy, predTy});
+                                                  {int32Type, predTy});
     }
-    Value shfl = NVVM::ShflOp::create(
-        rewriter, loc, resultTy, activeMask, adaptor.getValue(),
-        adaptor.getOffset(), maskAndClamp, convertShflKind(op.getMode()),
-        returnValueAndIsValidAttr);
-    if (predIsUsed) {
-      Value shflValue = LLVM::ExtractValueOp::create(rewriter, loc, shfl, 0);
-      Value isActiveSrcLane =
-          LLVM::ExtractValueOp::create(rewriter, loc, shfl, 1);
-      rewriter.replaceOp(op, {shflValue, isActiveSrcLane});
-    } else {
-      rewriter.replaceOp(op, {shfl, nullptr});
+    Value isActiveSrcLane;
+    for (Value &word : words) {
+      word = NVVM::ShflOp::create(rewriter, loc, resultTy, activeMask, word,
+                                  adaptor.getOffset(), maskAndClamp,
+                                  convertShflKind(op.getMode()),
+                                  returnValueAndIsValidAttr);
+      if (predIsUsed) {
+        isActiveSrcLane = LLVM::ExtractValueOp::create(rewriter, loc, word, 1);
+        word = LLVM::ExtractValueOp::create(rewriter, loc, word, 0);
+      }
     }
+    Value shflValue =
+        LLVM::composeValue(rewriter, loc, words, adaptor.getValue().getType());
+    rewriter.replaceOp(op, {shflValue, isActiveSrcLane});
     return success();
   }
 };
