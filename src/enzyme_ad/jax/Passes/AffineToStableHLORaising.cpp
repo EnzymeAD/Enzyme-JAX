@@ -5319,12 +5319,6 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
     if (!update)
       return failure();
 
-    if (reverseDims.size())
-      update = stablehlo::ReverseOp::create(
-          builder,
-          rewriteLocation(storeOp.getLoc(), pc.options.strip_llvm_debuginfo),
-          update, reverseDims);
-
     // Pad before the masked path reads the previous value: a store whose
     // lane range runs past the buffer (a guarded write of a scratch narrower
     // than the lane count) slices that value with the range's extent, which
@@ -5424,6 +5418,11 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
                              rewriteLocation(op->getLoc(),
                                              pc.options.strip_llvm_debuginfo),
                              operand, startIndicesValues, updateShape);
+      if (!reverseDims.empty())
+        prev = stablehlo::ReverseOp::create(
+            builder,
+            rewriteLocation(storeOp.getLoc(), pc.options.strip_llvm_debuginfo),
+            prev, reverseDims);
 
       Value updateWithoutConstantDims = stablehlo::ReshapeOpCreate(
           builder,
@@ -5505,6 +5504,12 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
             rewriteLocation(op->getLoc(), pc.options.strip_llvm_debuginfo),
             update, updateType.getShape());
     }
+
+    if (!reverseDims.empty())
+      update = stablehlo::ReverseOp::create(
+          builder,
+          rewriteLocation(storeOp.getLoc(), pc.options.strip_llvm_debuginfo),
+          update, reverseDims);
 
     auto newOperand = stablehlo::DynamicUpdateSliceOp::create(
         builder, rewriteLocation(op->getLoc(), pc.options.strip_llvm_debuginfo),
