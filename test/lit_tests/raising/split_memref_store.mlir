@@ -91,30 +91,31 @@ module {
 
 // -----
 
-// scf.if index with an intervening memory op: the store splits IN PLACE after
-// the intervening load (never reordered above it).
+// scf.if index with an intervening aliasing store to %out: the split stays IN
+// PLACE after the intervening store (never reordered above it).
 module {
-  func.func @scf_if_preserves_memory_order(%out: memref<8xf64>, %in: memref<8xf64>, %cond: i1) {
+  func.func @scf_if_preserves_memory_order(%out: memref<8xf64>, %val: f64, %cond: i1) {
     %c0 = arith.constant 0 : index
+    %cst = arith.constant 0.000000e+00 : f64
     affine.for %i = 0 to 8 {
       %idx = scf.if %cond -> index {
         scf.yield %i : index
       } else {
         scf.yield %c0 : index
       }
-      %v = affine.load %in[%i] : memref<8xf64>
-      memref.store %v, %out[%idx] : memref<8xf64>
+      affine.store %cst, %out[%i] : memref<8xf64>
+      memref.store %val, %out[%idx] : memref<8xf64>
     }
     return
   }
 }
 
 // CHECK-LABEL: func.func @scf_if_preserves_memory_order(
-// CHECK:         %[[V:.+]] = affine.load %arg1[%[[I:.+]]] : memref<8xf64>
+// CHECK:         affine.store %cst, %arg0[%[[I:.+]]] : memref<8xf64>
 // CHECK-NEXT:    scf.if %arg2 {
-// CHECK-NEXT:      affine.store %[[V]], %arg0[%[[I]]] : memref<8xf64>
+// CHECK-NEXT:      affine.store %arg1, %arg0[%[[I]]] : memref<8xf64>
 // CHECK-NEXT:    } else {
-// CHECK-NEXT:      affine.store %[[V]], %arg0[0] : memref<8xf64>
+// CHECK-NEXT:      affine.store %arg1, %arg0[0] : memref<8xf64>
 // CHECK-NEXT:    }
 
 // -----
@@ -200,23 +201,25 @@ module {
 // -----
 
 // Negative: conditional in an outer AffineScope must not be cloned into a
-// nested AffineScope (gpu.launch).
+// nested AffineScope (gpu.launch). `arith.shli %j, %idx` is pure and would
+// become a valid affine index under both constant-shift branches if not for
+// the AffineScope guard.
 #set = affine_set<(d0) : (d0 - 2 >= 0)>
 module {
-  func.func @cross_affine_scope_not_split(%out: memref<8xf64>, %v: f64) {
-    %c0 = arith.constant 0 : index
+  func.func @cross_affine_scope_not_split(%out: memref<32xf64>, %v: f64) {
     %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
     affine.for %i = 0 to 8 {
       %idx = affine.if #set(%i) -> index {
-        affine.yield %i : index
+        affine.yield %c1 : index
       } else {
-        affine.yield %c0 : index
+        affine.yield %c2 : index
       }
       gpu.launch blocks(%bx, %by, %bz) in (%sbx = %c1, %sby = %c1, %sbz = %c1)
                  threads(%tx, %ty, %tz) in (%stx = %c1, %sty = %c1, %stz = %c1) {
-        affine.for %j = 1 to 5 {
-          %r = arith.remui %idx, %j : index
-          memref.store %v, %out[%r] : memref<8xf64>
+        affine.for %j = 0 to 4 {
+          %r = arith.shli %j, %idx : index
+          memref.store %v, %out[%r] : memref<32xf64>
         }
         gpu.terminator
       }
@@ -228,4 +231,112 @@ module {
 // CHECK-LABEL: func.func @cross_affine_scope_not_split(
 // CHECK:         gpu.launch
 // CHECK-NOT:     affine.if
-// CHECK:         memref.store %arg1, %arg0[%{{.+}}] : memref<8xf64>
+// CHECK:         memref.store %arg1, %arg0[%{{.+}}] : memref<32xf64>
+
+// -----
+
+// Negative: affine.apply with a conditional-dependent symbol operand must not
+// be cloned with a dimensional replacement (would violate AffineApplyOp
+// verification and produce a non-affine map). Using `%idx` as a second index
+// bypasses MoveStoreToAffine while both indices would satisfy isValidIndex
+// under substitution, so only the symbol-operand guard blocks the split.
+#map = affine_map<(d0)[s0] -> (d0 * s0)>
+module {
+  func.func @affine_apply_symbol_operand_not_split(%out: memref<64x8xf64>, %v: f64, %cond: i1) {
+    %c0 = arith.constant 0 : index
+    affine.for %i = 0 to 8 {
+      %idx = scf.if %cond -> index {
+        scf.yield %i : index
+      } else {
+        scf.yield %c0 : index
+      }
+      %s = affine.apply #map(%i)[%idx]
+      memref.store %v, %out[%s, %idx] : memref<64x8xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @affine_apply_symbol_operand_not_split(
+// CHECK:         %[[S:.+]] = affine.apply #map(%{{.+}})[%[[IDX:.+]]]
+// CHECK:         memref.store %arg1, %arg0[%[[S]], %[[IDX]]] : memref<64x8xf64>
+
+// -----
+
+// Negative: chained conditionals where both branches of the outer conditional
+// depend on the inner conditional must not split (prevents 2^N blowup).
+module {
+  func.func @chained_conditionals_not_split(%out: memref<64xf64>, %v: f64, %c1_b: i1, %c2_b: i1) {
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    affine.for %i = 0 to 8 {
+      %o1 = scf.if %c1_b -> index {
+        %t = arith.addi %i, %c1 : index
+        scf.yield %t : index
+      } else {
+        scf.yield %i : index
+      }
+      %o2 = scf.if %c2_b -> index {
+        %t = arith.addi %o1, %c2 : index
+        scf.yield %t : index
+      } else {
+        scf.yield %o1 : index
+      }
+      memref.store %v, %out[%o2] : memref<64xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @chained_conditionals_not_split(
+// CHECK:         %[[O2:.+]] = scf.if %arg3 -> (index) {
+// CHECK:         memref.store %arg1, %arg0[%[[O2]]] : memref<64xf64>
+
+// -----
+
+// Negative: non-affine yields (loaded before the conditional) cannot promote
+// to affine.store in either branch, so splitting would only duplicate scatters.
+module {
+  func.func @non_affine_yields_not_split(%out: memref<8xf64>, %idxs: memref<8xindex>, %cond: i1, %v: f64) {
+    affine.for %i = 0 to 8 {
+      %a = affine.load %idxs[%i] : memref<8xindex>
+      %b = affine.load %idxs[-%i + 7] : memref<8xindex>
+      %idx = scf.if %cond -> index {
+        scf.yield %a : index
+      } else {
+        scf.yield %b : index
+      }
+      memref.store %v, %out[%idx] : memref<8xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @non_affine_yields_not_split(
+// CHECK:         %[[IDX:.+]] = scf.if %arg2 -> (index) {
+// CHECK:         memref.store %arg3, %arg0[%[[IDX]]] : memref<8xf64>
+
+// -----
+
+// Negative: non-affine sibling index prevents promotion to affine.store in
+// both branches, so splitting on the conditional index is unprofitable.
+#set = affine_set<(d0) : (d0 - 2 >= 0)>
+module {
+  func.func @non_affine_sibling_index_not_split(%out: memref<8x8xf64>, %cols: memref<8xindex>, %v: f64) {
+    %c0 = arith.constant 0 : index
+    affine.for %i = 0 to 8 {
+      %row = affine.if #set(%i) -> index {
+        affine.yield %i : index
+      } else {
+        affine.yield %c0 : index
+      }
+      %col = affine.load %cols[%i] : memref<8xindex>
+      memref.store %v, %out[%row, %col] : memref<8x8xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @non_affine_sibling_index_not_split(
+// CHECK:         %[[ROW:.+]] = affine.if #set(%{{.+}}) -> index {
+// CHECK:         memref.store %arg2, %arg0[%[[ROW]], %{{.+}}] : memref<8x8xf64>
