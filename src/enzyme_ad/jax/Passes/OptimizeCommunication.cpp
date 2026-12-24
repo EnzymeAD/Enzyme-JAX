@@ -5900,6 +5900,89 @@ struct DUSSinkSlicesComm
       return finish(res);
     }
 
+    // Shifts and/or resizes `x` along `dim`. Reuses the defining op directly
+    // when `x` is a splat constant, a broadcast along `dim`, a (shifted) iota,
+    // or a pad (merging edge padding when `interior[dim] == 0` and reusing its
+    // padding value otherwise), and falls back to signed edge padding with
+    // zero.
+    Value padDim(Location loc, Value x, int64_t dim, int64_t lowPad,
+                 int64_t highPad, Value padVal = {}) {
+      if (lowPad == 0 && highPad == 0)
+        return x;
+      auto ty = cast<RankedTensorType>(x.getType());
+      auto newTy = widenedType(ty, dim, lowPad, highPad);
+      if (SplatElementsAttr splat = getSplatConstant(x)) {
+        auto newAttr =
+            SplatElementsAttr::get(newTy, splat.getSplatValue<Attribute>());
+        Value res =
+            isa_and_nonnull<sdy::ConstantOp>(x.getDefiningOp())
+                ? Value(sdy::ConstantOp::create(rewriter, loc, newAttr))
+                : Value(stablehlo::ConstantOp::create(rewriter, loc, newAttr));
+        copySharding(x, res);
+        return finish(res);
+      }
+      if (auto bcast = x.getDefiningOp<stablehlo::BroadcastInDimOp>()) {
+        auto bcastDims = bcast.getBroadcastDimensions();
+        auto it = llvm::find(bcastDims, dim);
+        auto srcTy = cast<RankedTensorType>(bcast.getOperand().getType());
+        if (it == bcastDims.end() ||
+            srcTy.getDimSize(it - bcastDims.begin()) == 1) {
+          Value res = stablehlo::BroadcastInDimOp::create(
+              rewriter, loc, newTy, bcast.getOperand(), bcastDims);
+          copySharding(x, res);
+          return finish(res);
+        }
+      }
+      if (APInt offset; matchShiftedIota(x, dim, lowPad, offset))
+        return shiftedIota(loc, newTy, dim, offset, x);
+      if (auto iota = x.getDefiningOp<stablehlo::IotaOp>()) {
+        int64_t iotaDim = iota.getIotaDimension();
+        return shiftedIota(loc, newTy, iotaDim, iotaDim == dim ? lowPad : 0, x);
+      }
+      if (auto pad = x.getDefiningOp<stablehlo::PadOp>()) {
+        padVal = pad.getPaddingValue();
+        if (pad.getInteriorPadding()[dim] == 0) {
+          SmallVector<int64_t> low(pad.getEdgePaddingLow()),
+              high(pad.getEdgePaddingHigh());
+          int64_t origLow = low[dim], origHigh = high[dim];
+          low[dim] += lowPad;
+          high[dim] += highPad;
+          bool onlyThisDim = true;
+          for (int64_t d = 0; d < ty.getRank() && onlyThisDim; d++)
+            if (d != dim && (low[d] != 0 || high[d] != 0 ||
+                             pad.getInteriorPadding()[d] != 0))
+              onlyThisDim = false;
+          // When no other dimension is padded and every padding entry `pad`
+          // added along `dim` is absent or trimmed away, all in-bounds rows
+          // come directly from `pad.getOperand()`; recurse so constants and
+          // iotas simplify without emitting a pad.
+          if (onlyThisDim && (origLow <= 0 || low[dim] <= 0) &&
+              (origHigh <= 0 || high[dim] <= 0) &&
+              getEffectiveSharding(pad.getOperand()) == getEffectiveSharding(x))
+            return padDim(loc, pad.getOperand(), dim, low[dim], high[dim],
+                          padVal);
+          Value res =
+              stablehlo::PadOp::create(rewriter, loc, pad.getOperand(), padVal,
+                                       low, high, pad.getInteriorPadding());
+          copySharding(x, res);
+          return finish(res);
+        }
+      }
+      if (!padVal)
+        padVal = finish(stablehlo::ConstantOp::create(
+            rewriter, loc,
+            cast<ElementsAttr>(
+                makeAttr(RankedTensorType::get({}, ty.getElementType()), 0))));
+      SmallVector<int64_t> low(ty.getRank(), 0), high(ty.getRank(), 0),
+          interior(ty.getRank(), 0);
+      low[dim] = lowPad;
+      high[dim] = highPad;
+      Value res = stablehlo::PadOp::create(rewriter, loc, x, padVal, low, high,
+                                           interior);
+      copySharding(x, res);
+      return finish(res);
+    }
+
     // Moves the window of a slice of `x`. When the new window leaves `x`,
     // `x` is recomputed on exactly that window.
     Value widenSlice(Operation *op, Value x, int64_t dim,
@@ -5987,7 +6070,7 @@ struct DUSSinkSlicesComm
             return nullptr;
           preSlice();
           xw = x;
-          if (nb - na == m) {
+          if (nb - na == m && devices > 1 && !isConstantExpression(x)) {
             // `x` cannot be recomputed on the wider window (an argument, or an
             // op the widener does not know), but the window has its size: the
             // entries that would come from outside `x` are never read, so a
@@ -6016,20 +6099,13 @@ struct DUSSinkSlicesComm
             na = 0;
             nb = m;
           } else {
-            Value zero = finish(stablehlo::ConstantOp::create(
-                rewriter, op->getLoc(),
-                cast<ElementsAttr>(makeAttr(
-                    RankedTensorType::get({}, xTy.getElementType()), 0))));
-            SmallVector<int64_t> low(xTy.getRank(), 0), high(xTy.getRank(), 0),
-                interior(xTy.getRank(), 0);
-            low[dim] = std::max<int64_t>(0, -na);
-            high[dim] = std::max<int64_t>(0, nb - m);
-            xw = stablehlo::PadOp::create(rewriter, op->getLoc(), x, zero, low,
-                                          high, interior);
-            copySharding(x, xw);
-            xw = finish(xw);
-            na += low[dim];
-            nb += low[dim];
+            // Either the window has a different size, or `rotate_spmd` would
+            // not lower a rotation of `x` (unsharded along `dim`, or computed
+            // from constants; see `isValidSpmdHaloOperand`). Signed edge
+            // padding produces the `[na, nb)` window directly.
+            xw = padDim(op->getLoc(), x, dim, -na, nb - m);
+            nb -= na;
+            na = 0;
           }
         }
       } else if (originMoves) {
@@ -6107,11 +6183,14 @@ struct DUSSinkSlicesComm
         int64_t devices = 1;
         if (auto vs = getEffectiveSharding(v))
           devices = getNumDevicesAlongDimension(vs, dim, anchor);
-        if (devices > 1 &&
-            !windowReadMovesData(ty.getDimSize(dim), -lo, devices))
-          return nullptr;
         OpBuilder::InsertionGuard guard(rewriter);
         rewriter.setInsertionPointAfterValue(baseWide);
+        // A value that is not sharded along `dim` has no halo to exchange, and
+        // `rotate_spmd` would leave its rotation as it is: a pad shifts it.
+        if (devices <= 1)
+          return padDim(loc, baseWide, dim, lo - baseLo, baseLo - lo);
+        if (!windowReadMovesData(ty.getDimSize(dim), -lo, devices))
+          return nullptr;
         Value res = enzymexla::RotateOp::create(
             rewriter, loc, baseWide,
             static_cast<int32_t>(((baseLo - lo) % extent + extent) % extent),
