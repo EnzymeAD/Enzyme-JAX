@@ -993,20 +993,23 @@ struct IndexCastAddSub : public OpRewritePattern<arith::IndexCastOp> {
   }
 };
 
-struct MemrefLoadAffineApply : public OpRewritePattern<memref::LoadOp> {
-  using OpRewritePattern<memref::LoadOp>::OpRewritePattern;
+template <typename OpTy>
+struct MemrefAccessAffineApply : public OpRewritePattern<OpTy> {
+  using OpRewritePattern<OpTy>::OpRewritePattern;
 
-  LogicalResult matchAndRewrite(memref::LoadOp ld,
+  LogicalResult matchAndRewrite(OpTy op,
                                 PatternRewriter &rewriter) const override {
-    if (cast<MemRefType>(ld.getMemRef().getType()).getShape().size() != 1)
+    if (cast<MemRefType>(op.getMemRef().getType()).getShape().size() != 1)
       return failure();
     SmallVector<std::pair<bool, Value>> todo;
-    todo.emplace_back(false, ld.getIndices()[0]);
+    todo.emplace_back(false, op.getIndices()[0]);
     SmallVector<std::pair<bool, Value>> irreducible;
 
     SmallVector<Value> operands;
     AffineExpr expr = rewriter.getAffineConstantExpr(0);
-    auto scope = getLocalAffineScope(ld);
+    auto scope = getLocalAffineScope(op);
+    if (!scope)
+      return failure();
 
     while (todo.size()) {
       auto cur = todo.pop_back_val();
@@ -1033,17 +1036,18 @@ struct MemrefLoadAffineApply : public OpRewritePattern<memref::LoadOp> {
     }
     if (operands.size() == 0)
       return failure();
+    if (operands.size() == 1 && expr == rewriter.getAffineSymbolExpr(0) &&
+        isTrivialAffineSymbol(operands[0], scope))
+      return failure();
     SmallVector<Value> preoperands = operands;
 
     // Legalizing the operands moves the ops that define them, which erases the
     // ones it clones, so anything to be read off an operand has to be read
     // before that and not after: what is left afterwards may be a value whose
     // op is gone.
-    Attribute preConstant;
     AffineMap preApplyMap;
     SmallVector<Value> preApplyOperands;
     if (preoperands.size() == 1) {
-      matchPattern(preoperands[0], m_Constant(&preConstant));
       if (auto app = preoperands[0].getDefiningOp<affine::AffineApplyOp>()) {
         preApplyMap = app.getAffineMap();
         preApplyOperands = llvm::to_vector(app.getMapOperands());
@@ -1063,8 +1067,6 @@ struct MemrefLoadAffineApply : public OpRewritePattern<memref::LoadOp> {
     map = mlir::enzyme::recreateExpr(map);
 
     if (preoperands.size() == 1) {
-      if (preConstant)
-        return failure();
       if (preoperands == operands)
         return failure();
       if (preApplyMap && preApplyMap == map &&
@@ -1075,19 +1077,19 @@ struct MemrefLoadAffineApply : public OpRewritePattern<memref::LoadOp> {
     Value app;
     if (auto cst = dyn_cast<AffineConstantExpr>(map.getResult(0)))
       app =
-          arith::ConstantIndexOp::create(rewriter, ld.getLoc(), cst.getValue());
+          arith::ConstantIndexOp::create(rewriter, op.getLoc(), cst.getValue());
     else
-      app = affine::AffineApplyOp::create(rewriter, ld.getLoc(), map, operands);
+      app = affine::AffineApplyOp::create(rewriter, op.getLoc(), map, operands);
 
     for (auto &&[negated, val] : irreducible) {
       if (negated)
-        app = arith::SubIOp::create(rewriter, ld.getLoc(), app, val);
+        app = arith::SubIOp::create(rewriter, op.getLoc(), app, val);
       else
-        app = arith::AddIOp::create(rewriter, ld.getLoc(), app, val);
+        app = arith::AddIOp::create(rewriter, op.getLoc(), app, val);
     }
     Value idx2[] = {app};
-    rewriter.modifyOpInPlace(ld,
-                             [&]() { ld.getIndicesMutable().assign(idx2); });
+    rewriter.modifyOpInPlace(op,
+                             [&]() { op.getIndicesMutable().assign(idx2); });
     return success();
   }
 };
@@ -2814,7 +2816,8 @@ convertLLVMToAffineAccess(Operation *op,
     // so the extracts fold through the insertvalue chain and the constants.
     mlir::enzyme::populateSelectExtractPatterns(patterns);
     patterns.insert<ScalarLLVMSelectToArith>(context);
-    patterns.insert<IndexCastAddSub, MemrefLoadAffineApply, SelectCSE,
+    patterns.insert<IndexCastAddSub, MemrefAccessAffineApply<memref::LoadOp>,
+                    MemrefAccessAffineApply<memref::StoreOp>, SelectCSE,
                     SelectAddrCast>(context);
     patterns.insert<SimplifyAllocConst<memref::AllocOp>,
                     SimplifyAllocConst<memref::AllocaOp>,

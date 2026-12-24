@@ -492,6 +492,15 @@ static bool composableSymbol(Value v, Region *scope) {
   return false;
 }
 
+bool isTrivialAffineSymbol(Value v, Region *scope) {
+  Value inner = peelCasts(v);
+  if (matchPattern(inner, m_Constant()))
+    return true;
+  return isValidSymbolInt(v, /*recur*/ true, scope) &&
+         !isa_and_nonnull<affine::AffineApplyOp>(inner.getDefiningOp()) &&
+         !composableSymbol(inner, scope);
+}
+
 // With `throughSymbols`, a valid symbol is still composed through when it is a
 // cast of another value or arithmetic with an affine form; only a value whose
 // definition has neither stays the symbol it is.
