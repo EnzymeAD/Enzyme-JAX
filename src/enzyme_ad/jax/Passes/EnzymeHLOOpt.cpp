@@ -48326,10 +48326,361 @@ struct ScatterOpCanon final
       return success();
     }
 
+    if (tryRewriteScatterToDynamicUpdateSlice(op, rewriter).succeeded()) {
+      return success();
+    }
+
     return failure();
   }
 
 private:
+  // If component `comp` along `indexVectorDim` of `indices` is provably
+  // identical across every position of the scatter grid, returns a 1-element
+  // tensor holding that scalar value; otherwise returns null.
+  static Value extractUniformScalarComponent(Value indices,
+                                             int64_t indexVectorDim,
+                                             int64_t comp, int depth = 0) {
+    if (depth > 8)
+      return nullptr;
+    auto ty = dyn_cast<RankedTensorType>(indices.getType());
+    if (!ty || !ty.hasStaticShape() || !isa<IntegerType>(ty.getElementType()))
+      return nullptr;
+    int64_t rank = ty.getRank();
+    bool whole = indexVectorDim >= rank || ty.getDimSize(indexVectorDim) == 1;
+    if (whole && comp != 0)
+      return nullptr;
+    if (whole && ty.getNumElements() == 1)
+      return indices;
+
+    if (auto cat = indices.getDefiningOp<stablehlo::ConcatenateOp>()) {
+      if (indexVectorDim >= rank || cat.getDimension() != indexVectorDim)
+        return nullptr;
+      for (Value in : cat.getInputs()) {
+        int64_t size =
+            cast<RankedTensorType>(in.getType()).getDimSize(indexVectorDim);
+        if (comp < size)
+          return extractUniformScalarComponent(in, indexVectorDim, comp,
+                                               depth + 1);
+        comp -= size;
+      }
+      return nullptr;
+    }
+
+    if (auto bcast = indices.getDefiningOp<stablehlo::BroadcastInDimOp>()) {
+      auto oty = cast<RankedTensorType>(bcast.getOperand().getType());
+      auto dims = bcast.getBroadcastDimensions();
+      int64_t innerDim = oty.getRank(), innerComp = 0;
+      for (auto [d, r] : llvm::enumerate(dims)) {
+        if (r == indexVectorDim) {
+          innerDim = d;
+          innerComp = oty.getDimSize(d) == 1 ? 0 : comp;
+        }
+      }
+      return extractUniformScalarComponent(bcast.getOperand(), innerDim,
+                                           innerComp, depth + 1);
+    }
+
+    if (auto reshape = indices.getDefiningOp<stablehlo::ReshapeOp>()) {
+      auto oty = cast<RankedTensorType>(reshape.getOperand().getType());
+      if (!oty.hasStaticShape())
+        return nullptr;
+      if (whole)
+        return extractUniformScalarComponent(reshape.getOperand(),
+                                             oty.getRank(), 0, depth + 1);
+      if (oty.getRank() == 1 &&
+          oty.getDimSize(0) == ty.getDimSize(indexVectorDim))
+        return extractUniformScalarComponent(reshape.getOperand(), 0, comp,
+                                             depth + 1);
+      return nullptr;
+    }
+
+    if (auto tr = indices.getDefiningOp<stablehlo::TransposeOp>()) {
+      int64_t innerDim =
+          indexVectorDim >= rank ? rank : tr.getPermutation()[indexVectorDim];
+      return extractUniformScalarComponent(tr.getOperand(), innerDim, comp,
+                                           depth + 1);
+    }
+
+    if (auto slice = indices.getDefiningOp<stablehlo::SliceOp>()) {
+      int64_t innerComp = indexVectorDim >= rank
+                              ? 0
+                              : slice.getStartIndices()[indexVectorDim] +
+                                    comp * slice.getStrides()[indexVectorDim];
+      return extractUniformScalarComponent(slice.getOperand(), indexVectorDim,
+                                           innerComp, depth + 1);
+    }
+
+    if (auto pad = indices.getDefiningOp<stablehlo::PadOp>();
+        pad && indexVectorDim < rank) {
+      for (int64_t d = 0; d < rank; ++d) {
+        int64_t low = pad.getEdgePaddingLow()[d];
+        int64_t high = pad.getEdgePaddingHigh()[d];
+        if (pad.getInteriorPadding()[d] != 0 || low < 0 || high < 0 ||
+            (d != indexVectorDim && (low != 0 || high != 0)))
+          return nullptr;
+      }
+      int64_t low = pad.getEdgePaddingLow()[indexVectorDim];
+      auto oty = cast<RankedTensorType>(pad.getOperand().getType());
+      if (comp < low || comp >= low + oty.getDimSize(indexVectorDim))
+        return pad.getPaddingValue();
+      return extractUniformScalarComponent(pad.getOperand(), indexVectorDim,
+                                           comp - low, depth + 1);
+    }
+
+    return nullptr;
+  }
+
+  // Rewrites a setindex scatter whose components are each either a unit-stride
+  // static ramp along a unique grid dimension, a static constant, or a uniform
+  // dynamic scalar provably within `[0, dimSize - winSize]` (or marked
+  // `enzymexla.inbounds`) into a single `stablehlo.dynamic_update_slice`.
+  LogicalResult
+  tryRewriteScatterToDynamicUpdateSlice(stablehlo::ScatterOp op,
+                                        PatternRewriter &rewriter) const {
+    if (op.getInputs().size() != 1 || op.getUpdates().size() != 1)
+      return failure();
+
+    CheckCommonScatterOp scatterCheck(op);
+    if (scatterCheck.kind != ScatterOpKind::Setindex &&
+        scatterCheck.kind != ScatterOpKind::ConstantSetindex)
+      return failure();
+
+    Value operand = op.getInputs()[0];
+    Value indices = op.getScatterIndices();
+    Value update = op.getUpdates()[0];
+    auto operandTy = cast<RankedTensorType>(operand.getType());
+    auto indicesTy = cast<RankedTensorType>(indices.getType());
+    auto updatesTy = cast<RankedTensorType>(update.getType());
+    if (!operandTy.hasStaticShape() || !indicesTy.hasStaticShape() ||
+        !updatesTy.hasStaticShape())
+      return failure();
+    int64_t operandRank = operandTy.getRank();
+    if (operandRank == 0 || operandTy.getNumElements() == 0 ||
+        indicesTy.getNumElements() == 0 || updatesTy.getNumElements() == 0)
+      return failure();
+
+    auto idxEty = dyn_cast<IntegerType>(indicesTy.getElementType());
+    // StableHLO dynamic_update_slice requires integer start indices of width >=
+    // 2 (i1 is not a valid start index type).
+    if (!idxEty || idxEty.getWidth() < 2)
+      return failure();
+
+    auto dims = op.getScatterDimensionNumbers();
+    if (!dims.getInputBatchingDims().empty() ||
+        !dims.getScatterIndicesBatchingDims().empty())
+      return failure();
+
+    int64_t idxRank = indicesTy.getRank();
+    int64_t indexVectorDim = dims.getIndexVectorDim();
+    SmallVector<int64_t> gridOf(idxRank, -1);
+    SmallVector<int64_t> gridShape;
+    for (int64_t d = 0; d < idxRank; ++d) {
+      if (d != indexVectorDim) {
+        gridOf[d] = gridShape.size();
+        gridShape.push_back(indicesTy.getDimSize(d));
+      }
+    }
+    int64_t gridRank = gridShape.size();
+
+    auto insertedWindowDims = dims.getInsertedWindowDims();
+    auto updateWindowDims = dims.getUpdateWindowDims();
+    SmallVector<bool> isInserted(operandRank, false);
+    for (int64_t d : insertedWindowDims)
+      isInserted[d] = true;
+
+    SmallVector<int64_t> windowSize(operandRank, 1);
+    size_t winIdx = 0;
+    for (int64_t d = 0; d < operandRank; ++d) {
+      if (!isInserted[d]) {
+        if (winIdx >= updateWindowDims.size())
+          return failure();
+        windowSize[d] = updatesTy.getDimSize(updateWindowDims[winIdx++]);
+      }
+    }
+    if (winIdx != updateWindowDims.size())
+      return failure();
+
+    SmallVector<bool> isUpdateWindowDim(updatesTy.getRank(), false);
+    for (int64_t u : updateWindowDims)
+      isUpdateWindowDim[u] = true;
+    SmallVector<int64_t> updateGridDims;
+    for (int64_t u = 0; u < updatesTy.getRank(); ++u)
+      if (!isUpdateWindowDim[u])
+        updateGridDims.push_back(u);
+    if (static_cast<int64_t>(updateGridDims.size()) != gridRank)
+      return failure();
+
+    enum class DimKind { ImplicitZero, StaticConst, StaticRamp, DynamicScalar };
+    SmallVector<DimKind> dimKind(operandRank, DimKind::ImplicitZero);
+    SmallVector<int64_t> staticStart(operandRank, 0);
+    SmallVector<Value> dynamicStart(operandRank, nullptr);
+    SmallVector<int64_t> operandDimToGridDim(operandRank, -1);
+    SmallVector<int64_t> gridDimToOperandDim(gridRank, -1);
+    SmallVector<int64_t> reverseDims;
+
+    bool inbounds = op->hasAttr("enzymexla.inbounds");
+    for (auto [comp, opDim] :
+         llvm::enumerate(dims.getScatterDimsToOperandDims())) {
+      int64_t dimSize = operandTy.getDimSize(opDim);
+      int64_t winSize = windowSize[opDim];
+      if (winSize > dimSize)
+        return failure();
+
+      SmallVector<IotaLikeTensor> parts;
+      if (extractComponentIotas(indices, indexVectorDim, comp, parts)) {
+        int64_t start = 0;
+        SmallVector<int64_t> scales(gridRank, 0);
+        for (const auto &part : parts) {
+          APInt startAP = cast<IntegerAttr>(part.start).getValue();
+          if (idxEty.isUnsigned() && startAP.isNegative())
+            return failure();
+          int64_t s = startAP.getSExtValue();
+          int64_t sc = cast<IntegerAttr>(part.scale).getValue().getSExtValue();
+          start += s;
+          if (sc == 0)
+            continue;
+          if (part.dimension == indexVectorDim || part.dimension >= idxRank)
+            return failure();
+          int64_t g = gridOf[part.dimension];
+          if (gridShape[g] > 1)
+            scales[g] += sc;
+        }
+        int64_t activeGridDim = -1;
+        int64_t activeScale = 0;
+        for (int64_t g = 0; g < gridRank; ++g) {
+          if (scales[g] != 0) {
+            if (activeGridDim != -1)
+              return failure();
+            activeGridDim = g;
+            activeScale = scales[g];
+          }
+        }
+        if (activeGridDim == -1) {
+          if (start < 0 || start + winSize > dimSize)
+            return failure();
+          dimKind[opDim] = DimKind::StaticConst;
+          staticStart[opDim] = start;
+        } else {
+          if (!isInserted[opDim] || std::abs(activeScale) != 1 ||
+              gridDimToOperandDim[activeGridDim] != -1)
+            return failure();
+          int64_t extent = gridShape[activeGridDim];
+          int64_t lo = activeScale > 0 ? start : start - (extent - 1);
+          int64_t hi = activeScale > 0 ? start + (extent - 1) : start;
+          unsigned idxBits =
+              idxEty.isUnsigned() ? idxEty.getWidth() : idxEty.getWidth() - 1;
+          if (lo < 0 || hi >= dimSize ||
+              (idxBits < 63 && hi >= (int64_t(1) << idxBits)))
+            return failure();
+          dimKind[opDim] = DimKind::StaticRamp;
+          staticStart[opDim] = lo;
+          operandDimToGridDim[opDim] = activeGridDim;
+          gridDimToOperandDim[activeGridDim] = opDim;
+          if (activeScale < 0)
+            reverseDims.push_back(opDim);
+        }
+        continue;
+      }
+
+      Value scalarVal =
+          extractUniformScalarComponent(indices, indexVectorDim, comp);
+      if (!scalarVal)
+        return failure();
+      if (!inbounds) {
+        auto [lo, hi] = enzyme::getProvableIntegerRange(scalarVal);
+        if (lo.isNegative() ||
+            llvm::APSInt::compareValues(
+                hi, llvm::APSInt::get(dimSize - winSize)) > 0)
+          return failure();
+      }
+      dimKind[opDim] = DimKind::DynamicScalar;
+      dynamicStart[opDim] = scalarVal;
+    }
+
+    // Every non-trivial grid dimension must map injectively to a distinct
+    // operand dimension so that no two grid points collide on the same slice.
+    for (int64_t g = 0; g < gridRank; ++g) {
+      if (gridShape[g] > 1 && gridDimToOperandDim[g] == -1)
+        return failure();
+    }
+    for (int64_t d = 0; d < operandRank; ++d) {
+      if (dimKind[d] == DimKind::ImplicitZero &&
+          windowSize[d] > operandTy.getDimSize(d))
+        return failure();
+    }
+
+    if (scatterCheck.kind == ScatterOpKind::ConstantSetindex) {
+      auto splatAttr = DenseElementsAttr::get(
+          updatesTy, scatterCheck.constant.getSplatValue<Attribute>());
+      update = stablehlo::ConstantOp::create(rewriter, op.getLoc(), updatesTy,
+                                             splatAttr);
+    }
+
+    SmallVector<int64_t> perm;
+    SmallVector<int64_t> dusUpdateShape;
+    size_t nextWin = 0;
+    for (int64_t d = 0; d < operandRank; ++d) {
+      if (!isInserted[d]) {
+        int64_t uDim = updateWindowDims[nextWin++];
+        perm.push_back(uDim);
+        dusUpdateShape.push_back(updatesTy.getDimSize(uDim));
+      } else if (operandDimToGridDim[d] != -1) {
+        int64_t g = operandDimToGridDim[d];
+        perm.push_back(updateGridDims[g]);
+        dusUpdateShape.push_back(gridShape[g]);
+      } else {
+        dusUpdateShape.push_back(1);
+      }
+    }
+    for (int64_t g = 0; g < gridRank; ++g) {
+      if (gridDimToOperandDim[g] == -1)
+        perm.push_back(updateGridDims[g]);
+    }
+
+    Value dusUpdate = update;
+    bool isIdentityPerm = true;
+    for (auto [i, p] : llvm::enumerate(perm))
+      if (p != static_cast<int64_t>(i))
+        isIdentityPerm = false;
+    if (!isIdentityPerm) {
+      dusUpdate =
+          stablehlo::TransposeOp::create(rewriter, op.getLoc(), dusUpdate,
+                                         rewriter.getDenseI64ArrayAttr(perm));
+    }
+    if (cast<RankedTensorType>(dusUpdate.getType()).getShape() !=
+        ArrayRef<int64_t>(dusUpdateShape)) {
+      dusUpdate = stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), dusUpdate,
+                                             dusUpdateShape);
+    }
+    if (!reverseDims.empty()) {
+      dusUpdate = stablehlo::ReverseOp::create(
+          rewriter, op.getLoc(), dusUpdate,
+          rewriter.getDenseI64ArrayAttr(reverseDims));
+    }
+
+    auto scalarIdxTy = RankedTensorType::get({}, idxEty);
+    SmallVector<Value> startIndices(operandRank);
+    for (int64_t d = 0; d < operandRank; ++d) {
+      if (dimKind[d] == DimKind::DynamicScalar) {
+        Value s = dynamicStart[d];
+        if (s.getType() != scalarIdxTy)
+          s = stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), s, {});
+        startIndices[d] = s;
+      } else {
+        startIndices[d] = stablehlo::ConstantOp::create(
+            rewriter, op.getLoc(), scalarIdxTy,
+            cast<ElementsAttr>(makeAttr(scalarIdxTy, staticStart[d])));
+      }
+    }
+
+    auto dusOp = stablehlo::DynamicUpdateSliceOp::create(
+        rewriter, op.getLoc(), operand, dusUpdate, startIndices);
+    if (auto sharding = sdy::getShardingPerValue(op))
+      sdy::setShardings(dusOp, sharding);
+    rewriter.replaceOp(op, dusOp.getResult());
+    return success();
+  }
+
   LogicalResult
   tryRewriteScatterWithIotaIndexing(stablehlo::ScatterOp op,
                                     PatternRewriter &rewriter) const {
