@@ -242,3 +242,161 @@ func.func @divui_edge_cases(%a: index, %b: index, %va: vector<4xi64>, %vb: vecto
 // CHECK:         arith.divui %{{.+}}, %c0 : index
 // CHECK:         arith.divui %{{.+}}, %c4 : index
 // CHECK:         arith.divui %arg2, %arg3 : vector<4xi64>
+
+// -----
+
+// Wide `i128` divisors `>= 2^64` must not crash `ValueOrInt` or constant
+// emission, and `(a * 2^65 + b) divui 2^64` folds cleanly.
+func.func @divui_remui_i128(%a: i128, %b: i128) -> (i128, i128) {
+  %d = arith.constant 18446744073709551616 : i128
+  %d2 = arith.constant 36893488147419103232 : i128
+  %mul = arith.muli %a, %d2 overflow<nuw> : i128
+  %sum = arith.addi %mul, %b overflow<nuw> : i128
+  %q = arith.divui %sum, %d : i128
+  %r = arith.remui %sum, %d : i128
+  return %q, %r : i128, i128
+}
+
+// CHECK-LABEL: func.func @divui_remui_i128(%arg0: i128, %arg1: i128) -> (i128, i128)
+// CHECK-DAG:     %[[C2:.+]] = arith.constant 2 : i128
+// CHECK-DAG:     %[[D:.+]] = arith.constant 18446744073709551616 : i128
+// CHECK:         %[[Q1:.+]] = arith.muli %arg0, %[[C2]] overflow<nuw> : i128
+// CHECK:         %[[Q2:.+]] = arith.divui %arg1, %[[D]] : i128
+// CHECK:         %[[Q:.+]] = arith.addi %[[Q1]], %[[Q2]] overflow<nuw> : i128
+// CHECK:         %[[R:.+]] = arith.remui %arg1, %[[D]] : i128
+// CHECK:         return %[[Q]], %[[R]] : i128, i128
+
+// -----
+
+// `index` constant `2^32 + 1` truncates to `1` on 32-bit `index` targets, so
+// `divui %iv, 4294967297` for `iv in [0, 4)` must NOT fold to 0.
+func.func @divui_large_index_const_not_folded(%out: memref<4xindex>) {
+  %big = arith.constant 4294967297 : index
+  affine.parallel (%i) = (0) to (4) {
+    %q = arith.divui %i, %big : index
+    affine.store %q, %out[%i] : memref<4xindex>
+  }
+  return
+}
+
+// CHECK-LABEL: func.func @divui_large_index_const_not_folded
+// CHECK:         arith.divui %{{.+}}, %c4294967297 : index
+
+// -----
+
+// `scf.for unsigned` with `ub = 255` (`-1` signed in `i8`) reaches values
+// `>= 128`, so `divui %i, 128` must NOT assume `%i < -1` or fold to 0.
+func.func @divui_scf_for_unsigned_i8(%out: memref<256xi8>) {
+  %c0 = arith.constant 0 : i8
+  %c1 = arith.constant 1 : i8
+  %c128 = arith.constant 128 : i8
+  %c255 = arith.constant 255 : i8
+  scf.for unsigned %i = %c0 to %c255 step %c1 : i8 {
+    %q = arith.divui %i, %c128 : i8
+    %idx = arith.index_castui %i : i8 to index
+    memref.store %q, %out[%idx] : memref<256xi8>
+  }
+  return
+}
+
+// CHECK-LABEL: func.func @divui_scf_for_unsigned_i8
+// CHECK:         arith.divui %{{.+}}, %c-128_i8 : i8
+
+// -----
+
+// Dynamic divisor `%d` still folds in both `divui` (with `nuw`) and `remui`.
+func.func @divui_remui_dynamic_divisor(%a: i64, %b: i64, %d: i64) -> (i64, i64) {
+  %mul = arith.muli %a, %d overflow<nuw> : i64
+  %sum = arith.addi %mul, %b overflow<nuw> : i64
+  %q = arith.divui %sum, %d : i64
+  %r = arith.remui %sum, %d : i64
+  return %q, %r : i64, i64
+}
+
+// CHECK-LABEL: func.func @divui_remui_dynamic_divisor(%arg0: i64, %arg1: i64, %arg2: i64) -> (i64, i64)
+// CHECK-NOT:     arith.muli
+// CHECK:         %[[BDIV:.+]] = arith.divui %arg1, %arg2 : i64
+// CHECK:         %[[Q:.+]] = arith.addi %arg0, %[[BDIV]] overflow<nuw> : i64
+// CHECK:         %[[R:.+]] = arith.remui %arg1, %arg2 : i64
+// CHECK:         return %[[Q]], %[[R]] : i64, i64
+
+// -----
+
+// High-bit unsigned divisor (`128 : i8`, i.e., `-128` signed) folds cleanly
+// without treating it as negative.
+func.func @divui_remui_high_bit_i8(%a: i8, %b: i8) -> (i8, i8) {
+  %c128 = arith.constant 128 : i8
+  %mul = arith.muli %a, %c128 overflow<nuw> : i8
+  %sum = arith.addi %mul, %b overflow<nuw> : i8
+  %q = arith.divui %sum, %c128 : i8
+  %r = arith.remui %sum, %c128 : i8
+  return %q, %r : i8, i8
+}
+
+// CHECK-LABEL: func.func @divui_remui_high_bit_i8(%arg0: i8, %arg1: i8) -> (i8, i8)
+// CHECK-NOT:     arith.muli
+// CHECK:         %[[BDIV:.+]] = arith.divui %arg1, %c-128_i8 : i8
+// CHECK:         %[[Q:.+]] = arith.addi %arg0, %[[BDIV]] overflow<nuw> : i8
+// CHECK:         %[[R:.+]] = arith.remui %arg1, %c-128_i8 : i8
+// CHECK:         return %[[Q]], %[[R]] : i8, i8
+
+// -----
+
+// Non-power-of-two divisor `3` through lossless `index_castui : index -> i64`.
+func.func @divui_remui_non_pow2_through_index_castui(%out_q: memref<4x3xi64>, %out_r: memref<4x3xi64>) {
+  %c3 = arith.constant 3 : index
+  %c3_i64 = arith.constant 3 : i64
+  affine.parallel (%a, %b) = (0, 0) to (4, 3) {
+    %mul = arith.muli %a, %c3 overflow<nuw> : index
+    %sum = arith.addi %mul, %b overflow<nuw> : index
+    %cast = arith.index_castui %sum : index to i64
+    %q = arith.divui %cast, %c3_i64 : i64
+    %r = arith.remui %cast, %c3_i64 : i64
+    affine.store %q, %out_q[%a, %b] : memref<4x3xi64>
+    affine.store %r, %out_r[%a, %b] : memref<4x3xi64>
+  }
+  return
+}
+
+// CHECK-LABEL: func.func @divui_remui_non_pow2_through_index_castui
+// CHECK-NOT:     arith.divui
+// CHECK-NOT:     arith.remui
+// CHECK:         affine.parallel (%[[A:.+]], %[[B:.+]]) = (0, 0) to (4, 3)
+// CHECK-DAG:       %[[AQ:.+]] = arith.index_castui %[[A]] : index to i64
+// CHECK-DAG:       %[[BR:.+]] = arith.index_castui %[[B]] : index to i64
+// CHECK:           affine.store %[[AQ]], %arg0[%[[A]], %[[B]]]
+// CHECK:           affine.store %[[BR]], %arg1[%[[A]], %[[B]]]
+
+// -----
+
+// End-to-end: `SplitParallelInductions` splits `%i in [0, 12)` into `(4, 3)`
+// with `nuw` on the recombined `q * 3 + r` (when `%ci` also has a non-div/rem
+// use), enabling `OptimizeDiv` and `OptimizeRem` to eliminate `divui`/`remui`
+// through `index_castui`.
+func.func @split_parallel_inductions_eliminates_div_rem(%x: memref<4x3x16xf64>, %out_raw: memref<4x3x16xi64>, %out_q: memref<4x3x16xi64>, %out_r: memref<4x3x16xi64>) {
+  %c3_i64 = arith.constant 3 : i64
+  affine.parallel (%i, %j) = (0, 0) to (12, 16) {
+    %v = affine.load %x[%i floordiv 3, %i mod 3, %j] : memref<4x3x16xf64>
+    %ci = arith.index_castui %i : index to i64
+    %q = arith.divui %ci, %c3_i64 : i64
+    %r = arith.remui %ci, %c3_i64 : i64
+    affine.store %v, %x[%i floordiv 3, %i mod 3, %j] : memref<4x3x16xf64>
+    affine.store %ci, %out_raw[%i floordiv 3, %i mod 3, %j] : memref<4x3x16xi64>
+    affine.store %q, %out_q[%i floordiv 3, %i mod 3, %j] : memref<4x3x16xi64>
+    affine.store %r, %out_r[%i floordiv 3, %i mod 3, %j] : memref<4x3x16xi64>
+  }
+  return
+}
+
+// CHECK-LABEL: func.func @split_parallel_inductions_eliminates_div_rem
+// CHECK-NOT:     arith.divui
+// CHECK-NOT:     arith.remui
+// CHECK:         affine.parallel (%[[Q:.+]], %[[J:.+]], %[[R:.+]]) = (0, 0, 0) to (4, 16, 3)
+// CHECK:           %[[M:.+]] = arith.muli %[[Q]], %c3 overflow<nuw> : index
+// CHECK:           %[[S:.+]] = arith.addi %[[M]], %[[R]] overflow<nuw> : index
+// CHECK-DAG:       %[[SI:.+]] = arith.index_castui %[[S]] : index to i64
+// CHECK-DAG:       %[[QI:.+]] = arith.index_castui %[[Q]] : index to i64
+// CHECK-DAG:       %[[RI:.+]] = arith.index_castui %[[R]] : index to i64
+// CHECK:           affine.store %[[SI]], %arg1[%[[Q]], %[[R]], %[[J]]]
+// CHECK:           affine.store %[[QI]], %arg2[%[[Q]], %[[R]], %[[J]]]
+// CHECK:           affine.store %[[RI]], %arg3[%[[Q]], %[[R]], %[[J]]]

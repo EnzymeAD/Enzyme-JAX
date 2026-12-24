@@ -4692,20 +4692,24 @@ static AffineMap optimizeMap(AffineMap map,
                         map.getContext());
 }
 
-// Peels a lossless `index_castui : index -> i64+` off `lhs` when `divisor` is
+// Whether an `index` constant is guaranteed to have the same positive value on
+// both 32-bit and 64-bit targets (fits in signed 32-bit and is non-zero).
+static bool isPortablePositiveIndexConst(const APInt &val) {
+  return !val.isZero() && !val.ugt(std::numeric_limits<int32_t>::max());
+}
+
+// Peels a lossless `index_castui : index -> i64+` off `lhs` when `constDiv` is
 // a positive constant that fits in 32-bit `index`, returning the inner `index`
 // value and `true` if a cast was peeled.
-static std::pair<Value, bool> peelLosslessIndexCastUI(Value lhs,
-                                                      Value divisor) {
+static std::pair<Value, bool>
+peelLosslessIndexCastUI(Value lhs, const std::optional<APInt> &constDiv) {
+  if (!constDiv || !isPortablePositiveIndexConst(*constDiv))
+    return {lhs, false};
   auto castOp = lhs.getDefiningOp<arith::IndexCastUIOp>();
   if (!castOp || !castOp.getIn().getType().isIndex())
     return {lhs, false};
   auto dstInt = dyn_cast<IntegerType>(castOp.getType());
   if (!dstInt || dstInt.getWidth() < 64)
-    return {lhs, false};
-  APInt divVal;
-  if (!matchPattern(divisor, m_ConstantInt(&divVal)) || divVal.isZero() ||
-      divVal.ugt(std::numeric_limits<int32_t>::max()))
     return {lhs, false};
   return {castOp.getIn(), true};
 }
@@ -4715,34 +4719,27 @@ static std::pair<Value, bool> peelLosslessIndexCastUI(Value lhs,
 // when `mulOp` has the same type as `divisor`, or as positive constants).
 // Returns `(a, q)` on match.
 static std::optional<std::pair<Value, APInt>>
-matchDivisorMultiple(arith::MulIOp mulOp, Value divisor, bool peeledCast) {
-  APInt divVal;
-  bool hasConstDiv = matchPattern(divisor, m_ConstantInt(&divVal));
-  if (hasConstDiv) {
-    if (divVal.isZero())
+matchDivisorMultiple(arith::MulIOp mulOp, Value divisor,
+                     const std::optional<APInt> &constDiv, bool peeledCast) {
+  if (constDiv) {
+    if (constDiv->isZero())
       return std::nullopt;
-    if (divisor.getType().isIndex() &&
-        (!divVal.isStrictlyPositive() ||
-         divVal.ugt(std::numeric_limits<int32_t>::max())))
+    if (divisor.getType().isIndex() && !isPortablePositiveIndexConst(*constDiv))
       return std::nullopt;
   }
   for (int i = 0; i < 2; ++i) {
     Value factor = mulOp->getOperand(i);
     Value base = mulOp->getOperand(1 - i);
-    if (!peeledCast && factor == divisor) {
-      if (hasConstDiv || valueCmp(Cmp::GT, divisor, 0))
-        return std::make_pair(base, APInt(64, 1));
-    }
+    if (!peeledCast && factor == divisor)
+      return std::make_pair(base, APInt(64, 1));
     APInt factorVal;
-    if (hasConstDiv && matchPattern(factor, m_ConstantInt(&factorVal)) &&
+    if (constDiv && matchPattern(factor, m_ConstantInt(&factorVal)) &&
         !factorVal.isZero()) {
-      if (mulOp.getType().isIndex() &&
-          (!factorVal.isStrictlyPositive() ||
-           factorVal.ugt(std::numeric_limits<int32_t>::max())))
+      if (mulOp.getType().isIndex() && !isPortablePositiveIndexConst(factorVal))
         continue;
-      unsigned w = std::max(factorVal.getBitWidth(), divVal.getBitWidth());
+      unsigned w = std::max(factorVal.getBitWidth(), constDiv->getBitWidth());
       APInt fExt = factorVal.zext(w);
-      APInt dExt = divVal.zext(w);
+      APInt dExt = constDiv->zext(w);
       if (fExt.urem(dExt).isZero())
         return std::make_pair(base, fExt.udiv(dExt));
     }
@@ -4752,10 +4749,20 @@ matchDivisorMultiple(arith::MulIOp mulOp, Value divisor, bool peeledCast) {
 
 static Value createConstIntOrIndex(PatternRewriter &rewriter, Location loc,
                                    Type ty, const APInt &val) {
-  if (ty.isIndex())
-    return arith::ConstantIndexOp::create(rewriter, loc, val.getZExtValue());
-  unsigned w = cast<IntegerType>(ty).getWidth();
-  return arith::ConstantIntOp::create(rewriter, loc, ty, val.zextOrTrunc(w));
+  unsigned w = ty.isIndex() ? IndexType::kInternalStorageBitWidth
+                            : cast<IntegerType>(ty).getWidth();
+  return arith::ConstantOp::create(
+      rewriter, loc, rewriter.getIntegerAttr(ty, val.zextOrTrunc(w)));
+}
+
+static bool lhsLessThanDivisor(Value lhs, Value rhs,
+                               const std::optional<APInt> &constDiv) {
+  // On 32-bit `index`, a constant divisor > INT32_MAX truncates; guard against
+  // assuming 64-bit `index` bounds.
+  if (rhs.getType().isIndex() && constDiv &&
+      !isPortablePositiveIndexConst(*constDiv))
+    return false;
+  return valueCmp(Cmp::LT, lhs, rhs) && valueCmp(Cmp::GE, lhs, 0);
 }
 
 struct OptimizeRem : public OpRewritePattern<arith::RemUIOp> {
@@ -4765,13 +4772,16 @@ struct OptimizeRem : public OpRewritePattern<arith::RemUIOp> {
                                 PatternRewriter &rewriter) const override {
     if (!op.getType().isIntOrIndex())
       return failure();
-    if (valueCmp(Cmp::LT, op.getLhs(), op.getRhs()) &&
-        valueCmp(Cmp::GE, op.getLhs(), 0)) {
+    APInt divisorVal;
+    std::optional<APInt> constDiv;
+    if (matchPattern(op.getRhs(), m_ConstantInt(&divisorVal)))
+      constDiv = divisorVal;
+    if (lhsLessThanDivisor(op.getLhs(), op.getRhs(), constDiv)) {
       rewriter.replaceOp(op, op.getLhs());
       return success();
     }
     auto [innerLhs, peeledCast] =
-        peelLosslessIndexCastUI(op.getLhs(), op.getRhs());
+        peelLosslessIndexCastUI(op.getLhs(), constDiv);
     AddIOp sum = innerLhs.getDefiningOp<arith::AddIOp>();
     if (!sum)
       return failure();
@@ -4782,10 +4792,7 @@ struct OptimizeRem : public OpRewritePattern<arith::RemUIOp> {
     // multiply must be nuw and the add must not wrap unsigned either --
     // carrying the flag, or adding two provably nonnegative values, whose sum
     // stays below 2^bitwidth.
-    APInt divisor;
-    bool powerOfTwoDivisor =
-        matchPattern(op.getRhs(), m_ConstantInt(&divisor)) &&
-        divisor.isPowerOf2();
+    bool powerOfTwoDivisor = constDiv && constDiv->isPowerOf2();
     bool sumNoUnsignedWrap =
         bitEnumContainsAll(sum.getOverflowFlags(), IntegerOverflowFlags::nuw) ||
         (!peeledCast && valueCmp(Cmp::GE, sum.getLhs(), 0) &&
@@ -4796,7 +4803,7 @@ struct OptimizeRem : public OpRewritePattern<arith::RemUIOp> {
       auto val = sum->getOperand(i).getDefiningOp<arith::MulIOp>();
       if (!val)
         continue;
-      if (!matchDivisorMultiple(val, op.getRhs(), peeledCast))
+      if (!matchDivisorMultiple(val, op.getRhs(), constDiv, peeledCast))
         continue;
       if (!powerOfTwoDivisor && !bitEnumContainsAll(val.getOverflowFlags(),
                                                     IntegerOverflowFlags::nuw))
@@ -4819,20 +4826,21 @@ struct OptimizeDiv : public OpRewritePattern<arith::DivUIOp> {
                                 PatternRewriter &rewriter) const override {
     if (!op.getType().isIntOrIndex())
       return failure();
-    if (valueCmp(Cmp::LT, op.getLhs(), op.getRhs()) &&
-        valueCmp(Cmp::GE, op.getLhs(), 0)) {
-      rewriter.replaceOp(op, createConstIntOrIndex(rewriter, op.getLoc(),
-                                                   op.getType(), APInt(64, 0)));
+    APInt divisorVal;
+    std::optional<APInt> constDiv;
+    if (matchPattern(op.getRhs(), m_ConstantInt(&divisorVal)))
+      constDiv = divisorVal;
+    if (lhsLessThanDivisor(op.getLhs(), op.getRhs(), constDiv)) {
+      rewriter.replaceOpWithNewOp<arith::ConstantOp>(
+          op, rewriter.getZeroAttr(op.getType()));
       return success();
     }
     auto [innerLhs, peeledCast] =
-        peelLosslessIndexCastUI(op.getLhs(), op.getRhs());
+        peelLosslessIndexCastUI(op.getLhs(), constDiv);
     AddIOp sum = innerLhs.getDefiningOp<arith::AddIOp>();
     if (!sum)
       return failure();
-    APInt divisor;
-    bool hasConstDiv = matchPattern(op.getRhs(), m_ConstantInt(&divisor));
-    bool powerOfTwoDivisor = hasConstDiv && divisor.isPowerOf2();
+    bool powerOfTwoDivisor = constDiv && constDiv->isPowerOf2();
     bool sumNuw =
         bitEnumContainsAll(sum.getOverflowFlags(), IntegerOverflowFlags::nuw);
     for (int i = 0; i < 2; i++) {
@@ -4840,7 +4848,8 @@ struct OptimizeDiv : public OpRewritePattern<arith::DivUIOp> {
       if (!val || !bitEnumContainsAll(val.getOverflowFlags(),
                                       IntegerOverflowFlags::nuw))
         continue;
-      auto matched = matchDivisorMultiple(val, op.getRhs(), peeledCast);
+      auto matched =
+          matchDivisorMultiple(val, op.getRhs(), constDiv, peeledCast);
       if (!matched)
         continue;
       auto [base, scale] = *matched;
@@ -4851,9 +4860,9 @@ struct OptimizeDiv : public OpRewritePattern<arith::DivUIOp> {
       // on `sum`.
       bool otherLessThanDivisor =
           valueCmp(Cmp::GE, other, 0) &&
-          (hasConstDiv ? (divisor.isStrictlyPositive() &&
-                          valueCmp(Cmp::LT, other, ValueOrInt(divisor)))
-                       : valueCmp(Cmp::LT, other, op.getRhs()));
+          (constDiv ? (constDiv->isStrictlyPositive() &&
+                       valueCmp(Cmp::LT, other, ValueOrInt(*constDiv)))
+                    : valueCmp(Cmp::LT, other, op.getRhs()));
       if (!sumNuw && !(powerOfTwoDivisor && otherLessThanDivisor))
         continue;
       Value quot = base;
@@ -8628,7 +8637,7 @@ bool valueCmp(Cmp cmp, Value bval, ValueOrInt val) {
 
     if (scf::ForOp afFor =
             dyn_cast<scf::ForOp>(baval.getOwner()->getParentOp())) {
-      if (baval.getArgNumber() == 0) {
+      if (baval.getArgNumber() == 0 && !afFor.getUnsignedCmp()) {
         auto for_lb = afFor.getLowerBound();
         auto for_ub = afFor.getUpperBound();
         switch (cmp) {
