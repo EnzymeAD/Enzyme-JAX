@@ -1,6 +1,7 @@
 #include <cstring>
 #include <string_view>
 
+#include "src/enzyme_ad/jax/NoCfiCall.h"
 #include "xla/ffi/api/ffi.h"
 
 #if (defined(_WIN32) || defined(__CYGWIN__)) &&                                \
@@ -52,10 +53,10 @@ static ffi::Error execute(void *stream, std::string_view attr,
   }
 
   if constexpr (withError) {
-    if (char *err = cinfo.run(ptrs, stream))
+    if (char *err = enzymexla::noCfiCall(cinfo.run, ptrs, stream))
       return ffi::Error::Internal(err);
   } else {
-    cinfo.run(ptrs, stream);
+    enzymexla::noCfiCall(cinfo.run, ptrs, stream);
   }
 
   return ffi::Error::Success();
@@ -67,6 +68,14 @@ XLA_FFI_DEFINE_HANDLER(kExecute, execute<false>,
                            .Attr<std::string_view>("attr")
                            .RemainingArgs()
                            .RemainingRets());
+
+XLA_FFI_DEFINE_HANDLER(kExecuteCommandBuffer, execute<false>,
+                       ffi::Ffi::Bind()
+                           .Ctx<ffi::PlatformStream<void *>>()
+                           .Attr<std::string_view>("attr")
+                           .RemainingArgs()
+                           .RemainingRets(),
+                       {ffi::Traits::kCmdBufferCompatible});
 
 XLA_FFI_DEFINE_HANDLER(kExecuteWithError, execute<true>,
                        ffi::Ffi::Bind()
@@ -81,6 +90,9 @@ extern "C" MLIR_CAPI_EXPORTED void RegisterEnzymeXLAGPUHandler() {
   XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(),
                            "enzymexla_compile_gpu_with_error", "CUDA",
                            kExecuteWithError);
+  XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(),
+                           "enzymexla_compile_gpu_with_command_buffer", "CUDA",
+                           kExecuteCommandBuffer);
   XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(), "enzymexla_compile_gpu", "ROCM",
                            kExecute);
   XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(),

@@ -3667,6 +3667,11 @@ bool isLegalToSinkYieldedValue(Value thenOperand, Value elseOperand,
       elseOperand.getDefiningOp()->getName())
     return false;
 
+  // The operation that moves after the if has one result for the two values.
+  if (cast<OpResult>(thenOperand).getResultNumber() !=
+      cast<OpResult>(elseOperand).getResultNumber())
+    return false;
+
   if (thenOperand.getDefiningOp()->getAttrDictionary() !=
       elseOperand.getDefiningOp()->getAttrDictionary())
     return false;
@@ -3687,14 +3692,112 @@ bool isLegalToSinkYieldedValue(Value thenOperand, Value elseOperand,
   return true;
 }
 
+using OpsToMoveMap =
+    llvm::MapVector<Operation *,
+                    std::pair<Value, SmallVector<std::pair<Value, size_t>>>>;
+using YieldIndexMap = DenseMap<std::pair<Value, Value>, size_t>;
+
+// Whether the first two operands of `op` can be exchanged.
+bool hasCommutativeOperands(Operation *op) {
+  return isa<math::FmaOp, LLVM::FMAOp, LLVM::FMulAddOp, enzymexla::FMulAddOp>(
+             op) ||
+         (op->getNumOperands() == 2 &&
+          (op->hasTrait<OpTrait::IsCommutative>() ||
+           op->hasTrait<hlo::OpTrait::IsCommutative>()));
+}
+
+// Counts the operand pairs of `thenOp` and `elseOp` that checkOperands would
+// not yield through a new result of `ifOp`: the same value, a pair that is
+// yielded already, or two operations that move after `ifOp` as a pair. `swap`
+// pairs the first two operands crosswise. With `lookAhead`, a pair that would
+// newly move also counts its own operand pairs.
+unsigned
+countMatchingOperands(scf::IfOp ifOp, Operation *thenOp, Operation *elseOp,
+                      bool swap, bool lookAhead,
+                      const OpsToMoveMap &opsToMoveAfterIf,
+                      const YieldIndexMap &thenOperationsToYieldIndex) {
+  unsigned count = 0;
+  for (unsigned i = 0, e = thenOp->getNumOperands(); i < e; ++i) {
+    Value thenVal = thenOp->getOperand(i);
+    Value elseVal = elseOp->getOperand(swap && i < 2 ? 1 - i : i);
+    if (thenVal == elseVal ||
+        thenOperationsToYieldIndex.contains({thenVal, elseVal})) {
+      count++;
+      continue;
+    }
+    if (!isLegalToSinkYieldedValue(thenVal, elseVal, ifOp))
+      continue;
+    Operation *thenDef = thenVal.getDefiningOp();
+    auto found = opsToMoveAfterIf.find(thenDef);
+    if (found != opsToMoveAfterIf.end()) {
+      count += found->second.first == elseVal;
+      continue;
+    }
+    count++;
+    if (lookAhead)
+      count += countMatchingOperands(
+          ifOp, thenDef, elseVal.getDefiningOp(), /*swap=*/false,
+          /*lookAhead=*/false, opsToMoveAfterIf, thenOperationsToYieldIndex);
+  }
+  return count;
+}
+
+// The number of operand pairs of the commutative `thenOp` and `elseOp` that
+// match crosswise, less the number of those that match in order. Two operands
+// that are the same kind of operation match either way, which is why their own
+// operands count as well.
+int crosswiseAdvantage(scf::IfOp ifOp, Operation *thenOp, Operation *elseOp,
+                       const OpsToMoveMap &opsToMoveAfterIf,
+                       const YieldIndexMap &thenOperationsToYieldIndex) {
+  return int(countMatchingOperands(ifOp, thenOp, elseOp, /*swap=*/true,
+                                   /*lookAhead=*/true, opsToMoveAfterIf,
+                                   thenOperationsToYieldIndex)) -
+         int(countMatchingOperands(ifOp, thenOp, elseOp, /*swap=*/false,
+                                   /*lookAhead=*/true, opsToMoveAfterIf,
+                                   thenOperationsToYieldIndex));
+}
+
 std::pair<Value, size_t> checkOperands(
     scf::IfOp ifOp, Value operandIf, Value operandElse,
-    llvm::MapVector<Operation *,
-                    std::pair<Value, SmallVector<std::pair<Value, size_t>>>>
-        &opsToMoveAfterIf,
-    SmallVector<Value> &ifYieldOperands, SmallVector<Value> &elseYieldOperands,
-    DenseMap<std::pair<Value, Value>, size_t> &thenOperationsToYieldIndex,
-    PatternRewriter &rewriter) {
+    OpsToMoveMap &opsToMoveAfterIf, SmallVector<Value> &ifYieldOperands,
+    SmallVector<Value> &elseYieldOperands,
+    YieldIndexMap &thenOperationsToYieldIndex,
+    SmallVectorImpl<Operation *> &undecided, PatternRewriter &rewriter);
+
+// Pairs the operands of `opToMove` with those of the operation that it moves
+// after `ifOp` with, crosswise if it is commutative and more of them match
+// that way.
+void pairOperands(scf::IfOp ifOp, Operation *opToMove,
+                  OpsToMoveMap &opsToMoveAfterIf,
+                  SmallVector<Value> &ifYieldOperands,
+                  SmallVector<Value> &elseYieldOperands,
+                  YieldIndexMap &thenOperationsToYieldIndex,
+                  SmallVectorImpl<Operation *> &undecided,
+                  PatternRewriter &rewriter) {
+  Operation *elseOp =
+      opsToMoveAfterIf.find(opToMove)->second.first.getDefiningOp();
+  SmallVector<Value> elseOperands(elseOp->getOperands());
+  if (hasCommutativeOperands(opToMove) &&
+      crosswiseAdvantage(ifOp, opToMove, elseOp, opsToMoveAfterIf,
+                         thenOperationsToYieldIndex) > 0)
+    std::swap(elseOperands[0], elseOperands[1]);
+
+  SmallVector<std::pair<Value, size_t>> newresults;
+  for (auto [thenOperand, elseOperand] :
+       llvm::zip_equal(opToMove->getOperands(), elseOperands))
+    newresults.push_back(checkOperands(
+        ifOp, thenOperand, elseOperand, opsToMoveAfterIf, ifYieldOperands,
+        elseYieldOperands, thenOperationsToYieldIndex, undecided, rewriter));
+
+  opsToMoveAfterIf[opToMove].second = std::move(newresults);
+}
+
+std::pair<Value, size_t> checkOperands(
+    scf::IfOp ifOp, Value operandIf, Value operandElse,
+    OpsToMoveMap &opsToMoveAfterIf, SmallVector<Value> &ifYieldOperands,
+    SmallVector<Value> &elseYieldOperands,
+    YieldIndexMap &thenOperationsToYieldIndex,
+    SmallVectorImpl<Operation *> &undecided, PatternRewriter &rewriter) {
 
   if (operandIf == operandElse)
     return std::pair<Value, size_t>(operandIf, 0xdeadbeef);
@@ -3730,18 +3833,21 @@ std::pair<Value, size_t> checkOperands(
   opsToMoveAfterIf.try_emplace(
       opToMove,
       std::make_pair(operandElse, SmallVector<std::pair<Value, size_t>>()));
-  SmallVector<std::pair<Value, size_t>> newresults;
 
-  for (auto [index, operands] : llvm::enumerate(
-           llvm::zip_equal(operandIf.getDefiningOp()->getOperands(),
-                           operandElse.getDefiningOp()->getOperands()))) {
-    auto [thenOperand, elseOperand] = operands;
-    newresults.push_back(checkOperands(
-        ifOp, thenOperand, elseOperand, opsToMoveAfterIf, ifYieldOperands,
-        elseYieldOperands, thenOperationsToYieldIndex, rewriter));
-  }
-
-  opsToMoveAfterIf[opToMove].second = std::move(newresults);
+  // A commutative operation whose operands match equally well in order and
+  // crosswise waits until the pairs that the other operations make tell the
+  // two apart. With the same operand twice, there is nothing to tell apart.
+  Operation *elseOp = operandElse.getDefiningOp();
+  if (hasCommutativeOperands(opToMove) &&
+      opToMove->getOperand(0) != opToMove->getOperand(1) &&
+      elseOp->getOperand(0) != elseOp->getOperand(1) &&
+      crosswiseAdvantage(ifOp, opToMove, elseOp, opsToMoveAfterIf,
+                         thenOperationsToYieldIndex) == 0)
+    undecided.push_back(opToMove);
+  else
+    pairOperands(ifOp, opToMove, opsToMoveAfterIf, ifYieldOperands,
+                 elseYieldOperands, thenOperationsToYieldIndex, undecided,
+                 rewriter);
 
   return std::pair<Value, size_t>(operandIf, 0xdeadbeef);
 }
@@ -3791,6 +3897,10 @@ struct IfYieldMovementPattern : public OpRewritePattern<scf::IfOp> {
     // denotes the index of the new if result which contains the value
     DenseMap<std::pair<Value, Value>, size_t> thenOperationsToYieldIndex;
 
+    // Commutative operations to move after the if, whose operands are paired
+    // once those of the other operations are.
+    SmallVector<Operation *> undecided;
+
     bool changed = false;
 
     for (auto [thenYieldOperand, elseYieldOperand] :
@@ -3799,13 +3909,19 @@ struct IfYieldMovementPattern : public OpRewritePattern<scf::IfOp> {
       auto yld =
           checkOperands(ifOp, thenYieldOperand, elseYieldOperand,
                         opsToMoveAfterIf, ifYieldOperands, elseYieldOperands,
-                        thenOperationsToYieldIndex, rewriter);
+                        thenOperationsToYieldIndex, undecided, rewriter);
 
       originalYields.emplace_back(yld);
       if (yld.first) {
         changed = true;
       }
     }
+
+    // Pairing the operands of one operation can leave more undecided.
+    for (size_t i = 0; i < undecided.size(); ++i)
+      pairOperands(ifOp, undecided[i], opsToMoveAfterIf, ifYieldOperands,
+                   elseYieldOperands, thenOperationsToYieldIndex, undecided,
+                   rewriter);
 
     // If no changes to yield operands, return failure
     if (!changed) {

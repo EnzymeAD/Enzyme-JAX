@@ -98,13 +98,25 @@ struct ConcatOpLowering : public OpRewritePattern<enzyme::ConcatOp> {
   }
 };
 
+struct TransposeOpLowering : public OpRewritePattern<enzyme::TransposeOp> {
+  using OpRewritePattern<enzyme::TransposeOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(enzyme::TransposeOp op,
+                                PatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<stablehlo::TransposeOp>(
+        op, op.getType(), op.getInput(), op.getPermutation());
+    return success();
+  }
+};
+
 struct EnzymeBatchToStableHLOPass
     : public enzyme::impl::EnzymeBatchToStableHLOPassBase<
           EnzymeBatchToStableHLOPass> {
   void runOnOperation() override {
     MLIRContext *context = &getContext();
     RewritePatternSet patterns(context);
-    patterns.add<ConcatOpLowering, ExtractOpLowering>(context);
+    patterns.add<ConcatOpLowering, ExtractOpLowering, TransposeOpLowering>(
+        context);
 
     GreedyRewriteConfig config;
     config.enableFolding();
@@ -115,7 +127,7 @@ struct EnzymeBatchToStableHLOPass
 
     // Verify that all illegal ops have been lowered
     auto walkResult = getOperation()->walk([&](Operation *op) {
-      if (isa<enzyme::ConcatOp, enzyme::ExtractOp>(op)) {
+      if (isa<enzyme::ConcatOp, enzyme::ExtractOp, enzyme::TransposeOp>(op)) {
         op->emitError("Failed to lower enzyme batch operation");
         return WalkResult::interrupt();
       }

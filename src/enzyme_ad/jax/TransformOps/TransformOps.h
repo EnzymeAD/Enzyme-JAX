@@ -6,9 +6,21 @@
 //
 //===----------------------------------------------------------------------===//
 
+#ifndef ENZYME_AD_JAX_TRANSFORMOPS_TRANSFORMOPS_H
+#define ENZYME_AD_JAX_TRANSFORMOPS_TRANSFORMOPS_H
+
 #include "mlir/Dialect/Transform/Interfaces/TransformInterfaces.h"
 #include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/OpImplementation.h"
+#include "mlir/IR/RegionKindInterface.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+
+namespace mlir {
+namespace enzyme {
+class BlockOpOrder;
+} // namespace enzyme
+} // namespace mlir
+
 #include "src/enzyme_ad/jax/TransformOps/OpInterfaces.h.inc"
 
 #define GET_OP_CLASSES
@@ -24,3 +36,5 @@ void registerGenerateApplyPatternsPass();
 void registerRemoveTransformPass();
 } // namespace enzyme
 } // namespace mlir
+
+#endif // ENZYME_AD_JAX_TRANSFORMOPS_TRANSFORMOPS_H

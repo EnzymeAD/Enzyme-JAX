@@ -31,11 +31,8 @@ module @reactant_mapped_sub attributes {mhlo.num_partitions = 1 : i64, mhlo.num_
 
 // CHECK: module @reactant_mapped_sub attributes {mhlo.num_partitions = 1 : i64, mhlo.num_replicas = 1 : i64} {
 // CHECK-NEXT:   func.func @main(%arg0: tensor<3x5x10xf32>, %arg1: tensor<3x5x10xf32>) -> tensor<5x3x10xf32> attributes {enzymexla.memory_effects = []} {
-// CHECK-NEXT:     %0 = stablehlo.broadcast_in_dim %arg0, dims = [3, 0, 1] : (tensor<3x5x10xf32>) -> tensor<5x10x1x3xf32>
-// CHECK-NEXT:     %1 = stablehlo.broadcast_in_dim %arg1, dims = [3, 0, 1] : (tensor<3x5x10xf32>) -> tensor<5x10x1x3xf32>
-// CHECK-NEXT:     %2 = stablehlo.subtract %0, %1 : tensor<5x10x1x3xf32>
-// CHECK-NEXT:     %3 = stablehlo.transpose %2, dims = [0, 2, 3, 1] : (tensor<5x10x1x3xf32>) -> tensor<5x1x3x10xf32>
-// CHECK-NEXT:     %4 = stablehlo.reshape %3 : (tensor<5x1x3x10xf32>) -> tensor<5x3x10xf32>
-// CHECK-NEXT:     return %4 : tensor<5x3x10xf32>
+// CHECK-NEXT:     %0 = stablehlo.subtract %arg0, %arg1 : tensor<3x5x10xf32>
+// CHECK-NEXT:     %1 = stablehlo.transpose %0, dims = [1, 0, 2] : (tensor<3x5x10xf32>) -> tensor<5x3x10xf32>
+// CHECK-NEXT:     return %1 : tensor<5x3x10xf32>
 // CHECK-NEXT:   }
 // CHECK-NEXT: }

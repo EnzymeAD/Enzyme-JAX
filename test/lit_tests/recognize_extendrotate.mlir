@@ -144,3 +144,88 @@ func.func @rotatesliceslice(%arg20 : tensor<20x6144x12288xf32>) -> tensor<4x6128
 // CHECK-NEXT:    stablehlo.return %2 : tensor<4x6128x12273xf32>
 // CHECK-NEXT:  }
 
+func.func @sliceslice_rhs_multi(%x : tensor<68x16x32xf32>) -> tensor<64x16x34xf32> {
+  %a = stablehlo.slice %x [2:66, 0:16, 0:32] : (tensor<68x16x32xf32>) -> tensor<64x16x32xf32>
+  %b = stablehlo.slice %x [2:66, 0:16, 0:2] : (tensor<68x16x32xf32>) -> tensor<64x16x2xf32>
+  %c = stablehlo.concatenate %a, %b, dim = 2 : (tensor<64x16x32xf32>, tensor<64x16x2xf32>) -> tensor<64x16x34xf32>
+  stablehlo.return %c : tensor<64x16x34xf32>
+}
+
+// CHECK-LABEL: func.func @sliceslice_rhs_multi
+// CHECK-SAME: (%[[ARG:.+]]: tensor<68x16x32xf32>)
+// CHECK-NEXT: %[[SL:.+]] = stablehlo.slice %[[ARG]] [2:66, 0:16, 0:32] : (tensor<68x16x32xf32>) -> tensor<64x16x32xf32>
+// CHECK-NEXT: %[[W:.+]] = "enzymexla.wrap"(%[[SL]]) <{dimension = 2 : i64, lhs = 0 : i64, rhs = 2 : i64}> : (tensor<64x16x32xf32>) -> tensor<64x16x34xf32>
+// CHECK-NEXT: stablehlo.return %[[W]]
+
+func.func @sliceslice_lhs_multi(%x : tensor<68x16x32xf32>) -> tensor<64x16x34xf32> {
+  %a = stablehlo.slice %x [2:66, 0:16, 30:32] : (tensor<68x16x32xf32>) -> tensor<64x16x2xf32>
+  %b = stablehlo.slice %x [2:66, 0:16, 0:32] : (tensor<68x16x32xf32>) -> tensor<64x16x32xf32>
+  %c = stablehlo.concatenate %a, %b, dim = 2 : (tensor<64x16x2xf32>, tensor<64x16x32xf32>) -> tensor<64x16x34xf32>
+  stablehlo.return %c : tensor<64x16x34xf32>
+}
+
+// CHECK-LABEL: func.func @sliceslice_lhs_multi
+// CHECK-SAME: (%[[ARG:.+]]: tensor<68x16x32xf32>)
+// CHECK-NEXT: %[[SL:.+]] = stablehlo.slice %[[ARG]] [2:66, 0:16, 0:32] : (tensor<68x16x32xf32>) -> tensor<64x16x32xf32>
+// CHECK-NEXT: %[[W:.+]] = "enzymexla.wrap"(%[[SL]]) <{dimension = 2 : i64, lhs = 2 : i64, rhs = 0 : i64}> : (tensor<64x16x32xf32>) -> tensor<64x16x34xf32>
+// CHECK-NEXT: stablehlo.return %[[W]]
+
+func.func @sliceslice_rotate_multi(%x : tensor<4x16x32xf32>) -> tensor<4x16x34xf32> {
+  %a = stablehlo.slice %x [0:4, 0:16, 1:32] : (tensor<4x16x32xf32>) -> tensor<4x16x31xf32>
+  %b = stablehlo.slice %x [0:4, 0:16, 0:3] : (tensor<4x16x32xf32>) -> tensor<4x16x3xf32>
+  %c = stablehlo.concatenate %a, %b, dim = 2 : (tensor<4x16x31xf32>, tensor<4x16x3xf32>) -> tensor<4x16x34xf32>
+  stablehlo.return %c : tensor<4x16x34xf32>
+}
+
+// CHECK-LABEL: func.func @sliceslice_rotate_multi
+// CHECK-SAME: (%[[ARG:.+]]: tensor<4x16x32xf32>)
+// CHECK-NEXT: %[[R:.+]] = "enzymexla.rotate"(%[[ARG]]) <{amount = 1 : i32, dimension = 2 : i32}> : (tensor<4x16x32xf32>) -> tensor<4x16x32xf32>
+// CHECK-NEXT: %[[W:.+]] = "enzymexla.wrap"(%[[R]]) <{dimension = 2 : i64, lhs = 0 : i64, rhs = 2 : i64}> : (tensor<4x16x32xf32>) -> tensor<4x16x34xf32>
+// CHECK-NEXT: stablehlo.return %[[W]]
+
+func.func @rot_multi(%x : tensor<4x16x32xf32>) -> tensor<4x16x34xf32> {
+  %s = stablehlo.slice %x [0:4, 0:16, 29:31] : (tensor<4x16x32xf32>) -> tensor<4x16x2xf32>
+  %r = "enzymexla.rotate"(%x) <{amount = 31 : i32, dimension = 2 : i32}> : (tensor<4x16x32xf32>) -> tensor<4x16x32xf32>
+  %c = stablehlo.concatenate %s, %r, dim = 2 : (tensor<4x16x2xf32>, tensor<4x16x32xf32>) -> tensor<4x16x34xf32>
+  stablehlo.return %c : tensor<4x16x34xf32>
+}
+
+// CHECK-LABEL: func.func @rot_multi
+// CHECK-SAME: (%[[ARG:.+]]: tensor<4x16x32xf32>)
+// CHECK-NEXT: %[[R:.+]] = "enzymexla.rotate"(%[[ARG]]) <{amount = 31 : i32, dimension = 2 : i32}> : (tensor<4x16x32xf32>) -> tensor<4x16x32xf32>
+// CHECK-NEXT: %[[W:.+]] = "enzymexla.wrap"(%[[R]]) <{dimension = 2 : i64, lhs = 2 : i64, rhs = 0 : i64}> : (tensor<4x16x32xf32>) -> tensor<4x16x34xf32>
+// CHECK-NEXT: stablehlo.return %[[W]]
+
+func.func @sliceslice_out_of_bounds_limit(%x : tensor<8xf32>) -> tensor<8xf32> {
+  %a = stablehlo.slice %x [1:4] : (tensor<8xf32>) -> tensor<3xf32>
+  %b = stablehlo.slice %x [0:5] : (tensor<8xf32>) -> tensor<5xf32>
+  %c = stablehlo.concatenate %a, %b, dim = 0 : (tensor<3xf32>, tensor<5xf32>) -> tensor<8xf32>
+  stablehlo.return %c : tensor<8xf32>
+}
+
+// CHECK-LABEL: func.func @sliceslice_out_of_bounds_limit
+// CHECK-NOT: enzymexla.wrap
+// CHECK: stablehlo.concatenate
+
+func.func @sliceslice_out_of_bounds_start(%x : tensor<8xf32>) -> tensor<5xf32> {
+  %a = stablehlo.slice %x [0:4] : (tensor<8xf32>) -> tensor<4xf32>
+  %b = stablehlo.slice %x [2:3] : (tensor<8xf32>) -> tensor<1xf32>
+  %c = stablehlo.concatenate %a, %b, dim = 0 : (tensor<4xf32>, tensor<1xf32>) -> tensor<5xf32>
+  stablehlo.return %c : tensor<5xf32>
+}
+
+// CHECK-LABEL: func.func @sliceslice_out_of_bounds_start
+// CHECK-NOT: enzymexla.wrap
+// CHECK: stablehlo.concatenate
+
+func.func @sliceslice_duplicate(%x : tensor<8xf32>) -> tensor<6xf32> {
+  %a = stablehlo.slice %x [1:4] : (tensor<8xf32>) -> tensor<3xf32>
+  %b = stablehlo.slice %x [1:4] : (tensor<8xf32>) -> tensor<3xf32>
+  %c = stablehlo.concatenate %a, %b, dim = 0 : (tensor<3xf32>, tensor<3xf32>) -> tensor<6xf32>
+  stablehlo.return %c : tensor<6xf32>
+}
+
+// CHECK-LABEL: func.func @sliceslice_duplicate
+// CHECK-NOT: enzymexla.wrap
+// CHECK: stablehlo.concatenate
+
