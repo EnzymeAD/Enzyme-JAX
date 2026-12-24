@@ -711,6 +711,9 @@ def JITRegionToJITCallPass : Pass<"jit-region-to-jit-call", "mlir::ModuleOp"> {
     function. Its gpu_wrappers are placed in async.executes waiting on the
     stream XLA runs the jit_call on, which convert-parallel-to-gpu1 gives to
     the kernels it launches.
+
+    A value that is an input of the region several times is passed once for all
+    the buffers that are only read before any of them is written.
   }];
   let dependentDialects = [
     "async::AsyncDialect",
