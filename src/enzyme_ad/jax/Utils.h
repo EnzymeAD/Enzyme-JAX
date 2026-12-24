@@ -1910,6 +1910,9 @@ LogicalResult concatBroadcastSliceSimplify(PatternRewriter &rewriter,
                                            int64_t dim,
                                            SmallVectorImpl<Value> &newOperands);
 
+// The element of `v` when it is a splat constant, also through slices of it.
+std::optional<Attribute> splatOf(Value v);
+
 // What concat_dim(values[0] at the window of windows[0], values[1] at the
 // window of windows[1], ...) amounts to, windows[i] being a slice whose
 // window is taken of values[i] (null: all of it, or the window of values[i]

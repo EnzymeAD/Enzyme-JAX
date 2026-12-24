@@ -4062,8 +4062,7 @@ LogicalResult concatSliceSimplify(PatternRewriter &rewriter,
   return success(changed);
 }
 
-// A splat constant, also through slices of it.
-static std::optional<Attribute> splatOf(Value v) {
+std::optional<Attribute> splatOf(Value v) {
   while (auto slice = v.getDefiningOp<stablehlo::SliceOp>())
     v = slice.getOperand();
   SplatElementsAttr splat;

@@ -1,5 +1,5 @@
 // RUN: enzymexlamlir-opt %s --enzyme-hlo-generate-td="patterns=elementwise_concat" --transform-interpreter --enzyme-hlo-remove-transform --split-input-file | FileCheck %s
-// RUN: enzymexlamlir-opt %s --enzyme-hlo-generate-td="patterns=elementwise_concat;concat_elementwise;concat_push_binop_add<1>;concat_push_binop_mul<1>;concat_to_pad<1>;concatenate_subtract_to_subtract_pad;add_simplify<16>;mul_simplify<16>;mul_const_prop;concat_const_prop<1>(1024)" --transform-interpreter --enzyme-hlo-remove-transform --split-input-file | FileCheck %s --check-prefix=CYCLE
+// RUN: enzymexlamlir-opt %s --enzyme-hlo-generate-td="patterns=elementwise_concat;concat_elementwise;concat_push_binop_add<1>;concat_push_binop_mul<1>;concat_to_pad<1>;concatenate_subtract_to_subtract_pad;add_simplify<16>;sub_simplify<16>;mul_simplify<16>;mul_const_prop;concat_const_prop<1>(1024);concatenate_op_canon<16>(1024);pad_simplify<16>(1024)" --transform-interpreter --enzyme-hlo-remove-transform --split-input-file | FileCheck %s --check-prefix=CYCLE
 
 // Piecewise-constant 1D broadcast multiplied by a single-use concatenate along
 // the same dimension pushes into the pieces with per-piece splats, eliminating
@@ -62,6 +62,35 @@ func.func @piecewise_fma_chain(
   %m = stablehlo.multiply %wb, %c1 : tensor<2x6x4xf32>
   %r = stablehlo.add %m, %c2 : tensor<2x6x4xf32>
   return %r : tensor<2x6x4xf32>
+}
+
+// -----
+
+// A ternary op is split the same way: fma(broadcast(pw_cst), concat1, concat2)
+// becomes one concatenate of an fma per piece.
+
+// CHECK-LABEL: func.func @piecewise_fma_op
+// CHECK-NOT: stablehlo.broadcast_in_dim
+// CHECK-DAG: %[[F0:.+]] = stablehlo.fma %{{.+}}, %arg0, %arg2 : tensor<2x2xf32>
+// CHECK-DAG: %[[F1:.+]] = stablehlo.fma %{{.+}}, %arg1, %arg3 : tensor<2x3xf32>
+// CHECK: %[[R:.+]] = stablehlo.concatenate %[[F0]], %[[F1]], dim = 1 : (tensor<2x2xf32>, tensor<2x3xf32>) -> tensor<2x5xf32>
+// CHECK-NOT: stablehlo.concatenate
+// CHECK: return %[[R]]
+
+// CYCLE-LABEL: func.func @piecewise_fma_op
+// CYCLE-NOT: stablehlo.broadcast_in_dim
+// CYCLE: stablehlo.concatenate
+// CYCLE-NOT: stablehlo.concatenate
+// CYCLE: return
+func.func @piecewise_fma_op(
+    %a0: tensor<2x2xf32>, %a1: tensor<2x3xf32>,
+    %b0: tensor<2x2xf32>, %b1: tensor<2x3xf32>) -> tensor<2x5xf32> {
+  %w = stablehlo.constant dense<[0.5, 0.5, -0.125, -0.125, -0.125]> : tensor<5xf32>
+  %wb = stablehlo.broadcast_in_dim %w, dims = [1] : (tensor<5xf32>) -> tensor<2x5xf32>
+  %c1 = stablehlo.concatenate %a0, %a1, dim = 1 : (tensor<2x2xf32>, tensor<2x3xf32>) -> tensor<2x5xf32>
+  %c2 = stablehlo.concatenate %b0, %b1, dim = 1 : (tensor<2x2xf32>, tensor<2x3xf32>) -> tensor<2x5xf32>
+  %r = stablehlo.fma %wb, %c1, %c2 : tensor<2x5xf32>
+  return %r : tensor<2x5xf32>
 }
 
 // -----
@@ -311,6 +340,74 @@ func.func @neg_same_concat_twice(%a0: tensor<2x2xf32>, %a1: tensor<2x3xf32>) -> 
 
 // -----
 
+// Negative: two concatenates of the same pieces are one column. That is what
+// concat_elementwise hoists concat(mul(m0, m0), mul(m1, m1)) into (the next
+// test); splitting it again would be undone by that hoist, without end.
+
+// CHECK-LABEL: func.func @neg_duplicate_concats
+// CHECK: %[[C1:.+]] = stablehlo.concatenate
+// CHECK: %[[C2:.+]] = stablehlo.concatenate
+// CHECK: stablehlo.multiply %[[C1]], %[[C2]]
+
+// CYCLE-LABEL: func.func @neg_duplicate_concats
+// CYCLE: %[[C1:.+]] = stablehlo.concatenate
+// CYCLE: %[[C2:.+]] = stablehlo.concatenate
+// CYCLE: stablehlo.multiply %[[C1]], %[[C2]]
+func.func @neg_duplicate_concats(%a0: tensor<2x2xf32>, %a1: tensor<2x3xf32>) -> tensor<2x5xf32> {
+  %c0 = stablehlo.constant dense<0.5> : tensor<2x2xf32>
+  %c1 = stablehlo.constant dense<-0.125> : tensor<2x3xf32>
+  %m0 = stablehlo.multiply %c0, %a0 : tensor<2x2xf32>
+  %m1 = stablehlo.multiply %c1, %a1 : tensor<2x3xf32>
+  %k1 = stablehlo.concatenate %m0, %m1, dim = 1 : (tensor<2x2xf32>, tensor<2x3xf32>) -> tensor<2x5xf32>
+  %k2 = stablehlo.concatenate %m0, %m1, dim = 1 : (tensor<2x2xf32>, tensor<2x3xf32>) -> tensor<2x5xf32>
+  %sq = stablehlo.multiply %k1, %k2 : tensor<2x5xf32>
+  return %sq : tensor<2x5xf32>
+}
+
+// -----
+
+// CHECK-LABEL: func.func @squared_scaled_pieces
+// CHECK: stablehlo.concatenate
+
+// CYCLE-LABEL: func.func @squared_scaled_pieces
+// CYCLE: %[[C1:.+]] = stablehlo.concatenate
+// CYCLE: %[[C2:.+]] = stablehlo.concatenate
+// CYCLE: stablehlo.multiply %[[C1]], %[[C2]]
+func.func @squared_scaled_pieces(%a0: tensor<2x2xf32>, %a1: tensor<2x3xf32>) -> tensor<2x5xf32> {
+  %c0 = stablehlo.constant dense<0.5> : tensor<2x2xf32>
+  %c1 = stablehlo.constant dense<-0.125> : tensor<2x3xf32>
+  %m0 = stablehlo.multiply %c0, %a0 : tensor<2x2xf32>
+  %m1 = stablehlo.multiply %c1, %a1 : tensor<2x3xf32>
+  %s0 = stablehlo.multiply %m0, %m0 : tensor<2x2xf32>
+  %s1 = stablehlo.multiply %m1, %m1 : tensor<2x3xf32>
+  %r = stablehlo.concatenate %s0, %s1, dim = 1 : (tensor<2x2xf32>, tensor<2x3xf32>) -> tensor<2x5xf32>
+  return %r : tensor<2x5xf32>
+}
+
+// -----
+
+// The same with a splat for a piece: concat_to_pad makes pads of the two
+// hoisted concatenates, which still are one column.
+
+// CHECK-LABEL: func.func @doubled_pieces_splat_end
+// CHECK: stablehlo.concatenate
+
+// CYCLE-LABEL: func.func @doubled_pieces_splat_end
+// CYCLE: %[[P1:.+]] = stablehlo.pad
+// CYCLE: %[[P2:.+]] = stablehlo.pad
+// CYCLE: stablehlo.add %[[P1]], %[[P2]]
+func.func @doubled_pieces_splat_end(%a1: tensor<2x3xf32>) -> tensor<2x5xf32> {
+  %two = stablehlo.constant dense<2.0> : tensor<2x2xf32>
+  %c1 = stablehlo.constant dense<-0.125> : tensor<2x3xf32>
+  %m1 = stablehlo.multiply %c1, %a1 : tensor<2x3xf32>
+  %s0 = stablehlo.add %two, %two : tensor<2x2xf32>
+  %s1 = stablehlo.add %m1, %m1 : tensor<2x3xf32>
+  %r = stablehlo.concatenate %s0, %s1, dim = 1 : (tensor<2x2xf32>, tensor<2x3xf32>) -> tensor<2x5xf32>
+  return %r : tensor<2x5xf32>
+}
+
+// -----
+
 // Negative: plain aligned add(concat, concat) without piecewise constants or
 // identity-fold pieces is left alone (no conflict with concat_elementwise).
 
@@ -402,6 +499,28 @@ func.func @neg_subtract_opposite_zero_pads(
 
 // -----
 
+// Negative: the same with the second pad folded to a constant that is zero
+// over the first piece, which is what concatenate_subtract_to_subtract_pad
+// makes of concat(left, a - 1, -3).
+
+// CHECK-LABEL: func.func @neg_subtract_zero_lead_constant
+// CHECK: stablehlo.pad
+// CHECK: stablehlo.subtract
+
+// CYCLE-LABEL: func.func @neg_subtract_zero_lead_constant
+// CYCLE: stablehlo.pad
+// CYCLE: stablehlo.subtract
+func.func @neg_subtract_zero_lead_constant(%left: tensor<3xf32>, %a: tensor<2xf32>) -> tensor<7xf32> {
+  %zero = stablehlo.constant dense<0.0> : tensor<f32>
+  %w = stablehlo.constant dense<[0.0, 0.0, 0.0, 1.0, 1.0, 3.0, 3.0]> : tensor<7xf32>
+  %c = stablehlo.concatenate %left, %a, dim = 0 : (tensor<3xf32>, tensor<2xf32>) -> tensor<5xf32>
+  %p = stablehlo.pad %c, %zero, low = [0], high = [2], interior = [0] : (tensor<5xf32>, tensor<f32>) -> tensor<7xf32>
+  %r = stablehlo.subtract %p, %w : tensor<7xf32>
+  return %r : tensor<7xf32>
+}
+
+// -----
+
 // Negative: plain pad + pad without any concatenate is left to
 // AddPadPadToConcat / BinopPadPad.
 
@@ -479,4 +598,52 @@ func.func @pos_hoist_collapsing_slices(%x: tensor<5xf32>) -> tensor<5xf32> {
   %m1 = stablehlo.multiply %c1, %s1 : tensor<3xf32>
   %r = stablehlo.concatenate %m0, %m1, dim = 0 : (tensor<2xf32>, tensor<3xf32>) -> tensor<5xf32>
   return %r : tensor<5xf32>
+}
+
+// -----
+
+// A column that is one splat (the subtrahends) hoists as one constant next to
+// the one concatenate, and the hoisted subtract is not split again, whether or
+// not concat_to_pad makes a pad of the two constants first.
+
+// CHECK-LABEL: func.func @uniform_splat_column
+// CHECK: stablehlo.concatenate
+
+// CYCLE-LABEL: func.func @uniform_splat_column
+// CYCLE: %[[C:.+]] = stablehlo.concatenate
+// CYCLE: stablehlo.subtract %[[C]], %{{.+}} : tensor<2x4xf32>
+func.func @uniform_splat_column(%a0: tensor<2x3xf32>, %a1: tensor<2x1xf32>) -> tensor<2x4xf32> {
+  %c0 = stablehlo.constant dense<1.0> : tensor<2x3xf32>
+  %c1 = stablehlo.constant dense<0.5> : tensor<2x1xf32>
+  %one0 = stablehlo.constant dense<1.0> : tensor<2x3xf32>
+  %one1 = stablehlo.constant dense<1.0> : tensor<2x1xf32>
+  %s0 = stablehlo.add %a0, %c0 : tensor<2x3xf32>
+  %s1 = stablehlo.add %a1, %c1 : tensor<2x1xf32>
+  %d0 = stablehlo.subtract %s0, %one0 : tensor<2x3xf32>
+  %d1 = stablehlo.subtract %s1, %one1 : tensor<2x1xf32>
+  %r = stablehlo.concatenate %d0, %d1, dim = 1 : (tensor<2x3xf32>, tensor<2x1xf32>) -> tensor<2x4xf32>
+  return %r : tensor<2x4xf32>
+}
+
+// -----
+
+// The same with one of the splats a slice of a larger one.
+
+// CHECK-LABEL: func.func @uniform_splat_column_through_slice
+// CHECK: stablehlo.concatenate
+
+// CYCLE-LABEL: func.func @uniform_splat_column_through_slice
+// CYCLE: %[[C:.+]] = stablehlo.concatenate
+// CYCLE: stablehlo.subtract %[[C]], %{{.+}} : tensor<2x4xf32>
+func.func @uniform_splat_column_through_slice(%a0: tensor<2x3xf32>, %a1: tensor<2x1xf32>) -> tensor<2x4xf32> {
+  %c0 = stablehlo.constant dense<1.0> : tensor<2x3xf32>
+  %c1 = stablehlo.constant dense<0.5> : tensor<2x1xf32>
+  %ones = stablehlo.constant dense<1.0> : tensor<2x4xf32>
+  %one1 = stablehlo.slice %ones [0:2, 3:4] : (tensor<2x4xf32>) -> tensor<2x1xf32>
+  %s0 = stablehlo.add %a0, %c0 : tensor<2x3xf32>
+  %s1 = stablehlo.add %a1, %c1 : tensor<2x1xf32>
+  %d0 = stablehlo.subtract %s0, %c0 : tensor<2x3xf32>
+  %d1 = stablehlo.subtract %s1, %one1 : tensor<2x1xf32>
+  %r = stablehlo.concatenate %d0, %d1, dim = 1 : (tensor<2x3xf32>, tensor<2x1xf32>) -> tensor<2x4xf32>
+  return %r : tensor<2x4xf32>
 }
