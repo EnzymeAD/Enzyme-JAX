@@ -94,6 +94,22 @@ void sortParallel(affine::AffineParallelOp par) {
   // of IVs for this parallel loop + 1.
   unsigned depth = ::getNestingDepth(par) + par.getNumDims() + 1;
 
+  // Two stores that may write one element in an iteration have to stay in
+  // the order they are in: the later one is what the element keeps. Only the
+  // stores directly in the body move, each past stores that come after it.
+  for (auto *it = stores.begin(); it != stores.end(); ++it) {
+    if ((*it)->getParentOp() != par)
+      continue;
+    MemRefAccess srcAccess(*it);
+    for (auto later : llvm::make_range(std::next(it), stores.end())) {
+      MemRefAccess dstAccess(later);
+      DependenceResult result =
+          checkMemrefAccessDependence(srcAccess, dstAccess, depth);
+      if (result.value != DependenceResult::NoDependence)
+        return;
+    }
+  }
+
   for (auto ld : loads) {
     MemRefAccess dstAccess(ld);
     for (auto st : stores) {
