@@ -6723,6 +6723,160 @@ public:
   }
 };
 
+// Split a memref.store whose index computation derives through pure
+// region-free ops from a single dominating affine.if / scf.if by wrapping the
+// store in place in a void copy of that conditional. Unlike LiftMemrefRead,
+// keeping the split at the store's position never reorders the write past
+// intervening memory operations, while exposing branch-specialized indices so
+// MoveStoreToAffine can promote each branch to affine.store.
+class SinkMemrefWrite : public OpRewritePattern<memref::StoreOp> {
+public:
+  using OpRewritePattern<memref::StoreOp>::OpRewritePattern;
+
+  // Collect any pure region-free ops inside `branchRegion` needed to compute
+  // `root` in topological order. Returns false if `root` depends on a
+  // branch-local block argument or a non-pure / region-bearing op.
+  static bool collectBranchSlice(Region &branchRegion, Value root,
+                                 SetVector<Operation *> &slice,
+                                 DenseSet<Operation *> &visited) {
+    if (auto ba = dyn_cast<BlockArgument>(root))
+      return !branchRegion.isAncestor(ba.getParentRegion());
+    Operation *def = root.getDefiningOp();
+    if (!def || !branchRegion.isAncestor(def->getParentRegion()))
+      return true;
+    if (def->getNumRegions() != 0 || !isPure(def))
+      return false;
+    if (!visited.insert(def).second)
+      return true;
+    for (Value operand : def->getOperands())
+      if (!collectBranchSlice(branchRegion, operand, slice, visited))
+        return false;
+    slice.insert(def);
+    return true;
+  }
+
+  LogicalResult matchAndRewrite(memref::StoreOp storeOp,
+                                PatternRewriter &rewriter) const override {
+    // Find conditionals reachable from storeOp's indices through pure
+    // region-free ops without traversing past conditionals or regions.
+    llvm::SmallSetVector<Operation *, 2> conditionals;
+    SmallVector<Value> todo(storeOp.getIndices().begin(),
+                            storeOp.getIndices().end());
+    DenseSet<Value> seen;
+    while (!todo.empty()) {
+      Value cur = todo.pop_back_val();
+      if (!seen.insert(cur).second)
+        continue;
+      Operation *def = cur.getDefiningOp();
+      if (!def)
+        continue;
+      if (isa<affine::AffineIfOp, scf::IfOp>(def)) {
+        conditionals.insert(def);
+        continue;
+      }
+      if (def->getNumRegions() != 0 || !isPure(def))
+        continue;
+      todo.append(def->getOperands().begin(), def->getOperands().end());
+    }
+    if (conditionals.size() != 1)
+      return failure();
+
+    Operation *conditional = conditionals[0];
+    if (conditional->getRegion(1).empty() ||
+        !conditional->getRegion(0).hasOneBlock() ||
+        !conditional->getRegion(1).hasOneBlock() ||
+        conditional->isAncestor(storeOp))
+      return failure();
+
+    Region *scope = getLocalAffineScope(storeOp);
+    if (getLocalAffineScope(conditional) != scope)
+      return failure();
+
+    DominanceInfo dominance;
+    if (!dominance.properlyDominates(conditional, storeOp))
+      return failure();
+
+    // Collect the exact pure region-free ops in topological order that
+    // transitively depend on `conditional`, plus which results they use.
+    llvm::SmallSetVector<Operation *, 8> dependentOps;
+    llvm::SmallSetVector<unsigned, 4> usedResults;
+    DenseMap<Operation *, bool> depMemo;
+    std::function<bool(Value)> dependsOnCond = [&](Value v) -> bool {
+      if (auto res = dyn_cast<OpResult>(v);
+          res && res.getOwner() == conditional) {
+        usedResults.insert(res.getResultNumber());
+        return true;
+      }
+      Operation *def = v.getDefiningOp();
+      if (!def || def->getNumRegions() != 0 || !isPure(def))
+        return false;
+      if (auto it = depMemo.find(def); it != depMemo.end())
+        return it->second;
+      bool dep = false;
+      for (Value operand : def->getOperands())
+        dep |= dependsOnCond(operand);
+      depMemo[def] = dep;
+      if (dep)
+        dependentOps.insert(def);
+      return dep;
+    };
+    for (Value idx : storeOp.getIndices())
+      dependsOnCond(idx);
+    if (usedResults.empty())
+      return failure();
+
+    Operation *yields[2] = {
+        conditional->getRegion(0).front().getTerminator(),
+        conditional->getRegion(1).front().getTerminator(),
+    };
+    if (llvm::all_of(usedResults, [&](unsigned rnum) {
+          return yields[0]->getOperand(rnum) == yields[1]->getOperand(rnum);
+        }))
+      return failure();
+
+    SetVector<Operation *> branchSlices[2];
+    for (unsigned b = 0; b < 2; ++b) {
+      DenseSet<Operation *> visited;
+      for (unsigned rnum : usedResults)
+        if (!collectBranchSlice(conditional->getRegion(b),
+                                yields[b]->getOperand(rnum), branchSlices[b],
+                                visited))
+          return failure();
+    }
+
+    Location loc = storeOp.getLoc();
+    rewriter.setInsertionPoint(storeOp);
+    Operation *splitIf = nullptr;
+    if (auto affIf = dyn_cast<affine::AffineIfOp>(conditional)) {
+      splitIf = affine::AffineIfOp::create(
+          rewriter, loc, TypeRange{}, affIf.getIntegerSet(),
+          affIf.getOperands(), /*withElseRegion=*/true);
+    } else {
+      auto scfIf = cast<scf::IfOp>(conditional);
+      splitIf =
+          scf::IfOp::create(rewriter, loc, TypeRange{}, scfIf.getCondition(),
+                            /*withElseRegion=*/true);
+    }
+
+    for (unsigned b = 0; b < 2; ++b) {
+      Block &targetBlock = splitIf->getRegion(b).front();
+      rewriter.setInsertionPoint(targetBlock.getTerminator());
+      IRMapping mapping;
+      for (Operation *op : branchSlices[b])
+        rewriter.clone(*op, mapping);
+      for (unsigned rnum : usedResults)
+        mapping.map(conditional->getResult(rnum),
+                    mapping.lookupOrDefault(yields[b]->getOperand(rnum)));
+      for (Operation *op : dependentOps)
+        rewriter.clone(*op, mapping);
+      rewriter.clone(*storeOp, mapping);
+    }
+
+    rewriter.eraseOp(storeOp);
+    return success();
+  }
+};
+
 template <typename Derived, typename BinOp>
 struct FoldAffineApplyBase : public OpRewritePattern<BinOp> {
   using Super = FoldAffineApplyBase<Derived, BinOp>;
@@ -8302,8 +8456,9 @@ void mlir::enzyme::populateAffineCFGPatterns(
           ExtremumUnderAffineIf, CarriedInduction,
           ExtremumInAffineLoop<AffineForOp>,
           ExtremumInAffineLoop<AffineParallelOp>, HoistBranchOutOfRunsCheck,
-          AddAddCstEnd, LiftMemrefRead, CompareVs1, AffineForReductionIter,
-          AffineForReductionSink, FoldExtremumUnderGuard<arith::MaxSIOp, true>,
+          AddAddCstEnd, LiftMemrefRead, SinkMemrefWrite, CompareVs1,
+          AffineForReductionIter, AffineForReductionSink,
+          FoldExtremumUnderGuard<arith::MaxSIOp, true>,
           FoldExtremumUnderGuard<arith::MinSIOp, false>>(context, 2);
   if (enable_split_on_affine_if_constants) {
     rpl.add<SplitOnAffineIfConstants<scf::ForOp>,

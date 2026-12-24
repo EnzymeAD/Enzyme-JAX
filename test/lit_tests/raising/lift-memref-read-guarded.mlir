@@ -37,7 +37,10 @@ module {
 // CHECK-NOT: load
 // CHECK: scf.if
 // CHECK: memref.load
-// CHECK: memref.store
+// CHECK: affine.if
+// CHECK: affine.store
+// CHECK: } else {
+// CHECK: affine.store
 
 // -----
 
@@ -67,10 +70,10 @@ module {
 // CHECK-LABEL: func.func @unguarded(
 // CHECK: affine.if
 // CHECK: affine.load
-// CHECK: affine.yield
+// CHECK: affine.store
 // CHECK: } else {
 // CHECK: affine.load
-// CHECK: affine.yield
+// CHECK: affine.store
 
 // -----
 
@@ -107,7 +110,10 @@ module {
 // CHECK-NOT: load
 // CHECK: affine.for
 // CHECK: memref.load
-// CHECK: memref.store
+// CHECK: affine.if
+// CHECK: affine.store
+// CHECK: } else {
+// CHECK: affine.store
 
 // -----
 
