@@ -917,28 +917,6 @@ static Value convertToIndex(Value v) {
       .getResult();
 }
 
-static bool isFixedSizedType(Type ty, SmallPtrSetImpl<Type> &visiting) {
-  if (ty.isIntOrFloat() || isa<IndexType, LLVM::LLVMPointerType>(ty))
-    return true;
-  if (auto cty = dyn_cast<ComplexType>(ty))
-    return isFixedSizedType(cty.getElementType(), visiting);
-  if (auto vty = dyn_cast<VectorType>(ty))
-    return !vty.isScalable() &&
-           isFixedSizedType(vty.getElementType(), visiting);
-  if (auto aty = dyn_cast<LLVM::LLVMArrayType>(ty))
-    return isFixedSizedType(aty.getElementType(), visiting);
-  if (auto sty = dyn_cast<LLVM::LLVMStructType>(ty)) {
-    if (sty.isOpaque() || !visiting.insert(sty).second)
-      return false;
-    bool ok = llvm::all_of(sty.getBody(), [&](Type elem) {
-      return isFixedSizedType(elem, visiting);
-    });
-    visiting.erase(sty);
-    return ok;
-  }
-  return false;
-}
-
 template <typename OpTy>
 struct GEPOfMemRefAccess : public OpRewritePattern<OpTy> {
   using OpRewritePattern<OpTy>::OpRewritePattern;
@@ -961,21 +939,8 @@ struct GEPOfMemRefAccess : public OpRewritePattern<OpTy> {
     if (!gep || gep.getIndices().size() != 1 ||
         !isa<LLVM::LLVMPointerType>(gep.getBase().getType()))
       return failure();
-    Type currentType = gep.getElemType();
-    Type elemType = memrefTy.getElementType();
-    if (currentType != elemType) {
-      SmallPtrSet<Type, 4> visiting;
-      if (!isFixedSizedType(currentType, visiting) ||
-          !isFixedSizedType(elemType, visiting))
-        return failure();
-      auto dataLayout = dl.getAtOrAbove(op);
-      llvm::TypeSize gepSize = dataLayout.getTypeAllocSize(currentType);
-      llvm::TypeSize elemSize = dataLayout.getTypeAllocSize(elemType);
-      if (!gepSize.isFixed() || !elemSize.isFixed() ||
-          gepSize.getFixedValue() == 0 ||
-          gepSize.getFixedValue() != elemSize.getFixedValue())
-        return failure();
-    }
+    if (gep.getElemType() != memrefTy.getElementType())
+      return failure();
 
     Value gepIndex;
     auto gidx = gep.getIndices()[0];
