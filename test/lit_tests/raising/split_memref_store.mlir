@@ -46,6 +46,7 @@ module {
 // CHECK-NEXT:    } else {
 // CHECK-NEXT:      affine.store %arg1, %arg0[8, %{{.+}}, %{{.+}}] : memref<9x22x54xf64>
 // CHECK-NEXT:    }
+// CHECK-NOT:     memref.store
 
 // -----
 
@@ -119,8 +120,9 @@ module {
 
 // -----
 
-// A division by a symbol may not be speculated, but a copy of it under a
-// branch is not speculated: the division ran before the store.
+// A division by a symbol may not be speculated, but it is a function of its
+// operands, which is all the search and the copy ask of what lies between the
+// conditional and the store.
 
 #set = affine_set<(d0) : (d0 - 2 >= 0)>
 module {
@@ -146,11 +148,12 @@ module {
 // CHECK-NEXT:    } else {
 // CHECK-NEXT:      affine.store %arg1, %arg0[0, 0] : memref<8x8xf64>
 // CHECK-NEXT:    }
+// CHECK-NOT:     memref.store
 
 // -----
 
 // A value a branch computes for itself cannot stand for the result at the
-// store, outside the conditional.
+// store, outside the conditional. Here the else branch does.
 
 #set = affine_set<(d0) : (d0 - 2 >= 0)>
 module {
@@ -159,10 +162,10 @@ module {
     %c7 = arith.constant 7 : index
     affine.for %i = 0 to 8 {
       %idx = affine.if #set(%i) -> index {
+        affine.yield %c1 : index
+      } else {
         %up = arith.subi %c7, %i : index
         affine.yield %up : index
-      } else {
-        affine.yield %c1 : index
       }
       memref.store %v, %m[%idx] : memref<8xf64>
     }
@@ -212,14 +215,14 @@ module {
 
 // -----
 
-// With another index that is not affine neither copy would be an affine
-// store, and there would be two stores to raise in place of one. An
-// affine.apply is not an index unless what it is applied to is one.
+// The other index is an affine.apply of a sum. The sum is an affine index but
+// not a dimension, and MoveStoreToAffine takes what an affine.apply is applied
+// to for dimensions of the store: the copies would not verify.
 
-#map = affine_map<(d0) -> (d0 + 1)>
+#map = affine_map<(d0) -> (d0 * 2)>
 #set = affine_set<(d0) : (d0 - 2 >= 0)>
 module {
-  func.func @other_index_not_affine(%m: memref<8x8xf64>, %v: f64, %cols: memref<8xindex>) {
+  func.func @affine_apply_of_sum(%m: memref<8x?xf64>, %v: f64, %n: index) {
     %c0 = arith.constant 0 : index
     affine.for %i = 0 to 8 {
       %row = affine.if #set(%i) -> index {
@@ -227,50 +230,49 @@ module {
       } else {
         affine.yield %c0 : index
       }
-      %loaded = affine.load %cols[%i] : memref<8xindex>
-      %col = affine.apply #map(%loaded)
-      memref.store %v, %m[%row, %col] : memref<8x8xf64>
+      %sum = arith.addi %i, %n : index
+      %col = affine.apply #map(%sum)
+      memref.store %v, %m[%row, %col] : memref<8x?xf64>
     }
     return
   }
 }
 
-// CHECK-LABEL: func.func @other_index_not_affine(
+// CHECK-LABEL: func.func @affine_apply_of_sum(
 // CHECK:         %[[ROW:.+]] = affine.if
 // CHECK:         %[[COL:.+]] = affine.apply
-// CHECK-NEXT:    memref.store %arg1, %arg0[%[[ROW]], %[[COL]]] : memref<8x8xf64>
+// CHECK-NEXT:    memref.store %arg1, %arg0[%[[ROW]], %[[COL]]] : memref<8x?xf64>
 
 // -----
 
-// An affine.apply is affine in its operands as they are, not in what would
-// stand for one. These two compose to the induction variable times the result
-// plus one, which the variable in place of the result would make a product of
-// the variable with itself.
+// The symbol of this affine.apply is a sum over the induction variable, and
+// the two compose to a map that is not affine, the variable times the
+// variable plus one. The copies would be affine stores with that subscript.
 
-#map = affine_map<(d0) -> (d0 + 1)>
-#map1 = affine_map<(d0)[s0] -> (d0 * s0)>
+#map = affine_map<(d0)[s0] -> (d0 * s0)>
 #set = affine_set<(d0) : (d0 - 2 >= 0)>
 module {
-  func.func @affine_apply_of_result(%m: memref<64x8xf64>, %v: f64) {
+  func.func @affine_apply_not_affine(%m: memref<8x64xf64>, %v: f64) {
     %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
     affine.for %i = 0 to 8 {
-      %idx = affine.if #set(%i) -> index {
+      %row = affine.if #set(%i) -> index {
         affine.yield %i : index
       } else {
         affine.yield %c0 : index
       }
-      %next = affine.apply #map(%idx)
-      %scaled = affine.apply #map1(%i)[%next]
-      memref.store %v, %m[%scaled, %idx] : memref<64x8xf64>
+      %next = arith.addi %i, %c1 : index
+      %col = affine.apply #map(%i)[%next]
+      memref.store %v, %m[%row, %col] : memref<8x64xf64>
     }
     return
   }
 }
 
-// CHECK-LABEL: func.func @affine_apply_of_result(
-// CHECK:         %[[IDX:.+]] = affine.if
-// CHECK:         %[[SCALED:.+]] = affine.apply #map{{[0-9]*}}(%{{.+}}, %[[IDX]])
-// CHECK-NEXT:    memref.store %arg1, %arg0[%[[SCALED]], %[[IDX]]] : memref<64x8xf64>
+// CHECK-LABEL: func.func @affine_apply_not_affine(
+// CHECK:         %[[ROW:.+]] = affine.if
+// CHECK:         %[[COL:.+]] = affine.apply
+// CHECK-NEXT:    memref.store %arg1, %arg0[%[[ROW]], %[[COL]]] : memref<8x64xf64>
 
 // -----
 

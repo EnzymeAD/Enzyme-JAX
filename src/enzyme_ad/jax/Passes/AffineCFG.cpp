@@ -1753,22 +1753,18 @@ mapOperands); return success();
 };
 */
 
-// Whether `val` is an affine index, a value `subst` maps standing for the one
-// it is mapped to.
+// Whether `val` is an affine index once each value `subst` maps is replaced by
+// what it is mapped to.
 static bool isValidIndex(Value val, Region *scope, const IRMapping *subst) {
   if (subst)
     val = subst->lookupOrDefault(val);
 
-  if (auto apply = val.getDefiningOp<affine::AffineApplyOp>()) {
-    if (!subst)
-      return true;
-    // The map need not be affine in a value standing for one of its operands,
-    // so the operands have to be affine as they are.
-    IRMapping none;
-    return llvm::all_of(apply.getMapOperands(), [&](Value operand) {
-      return isValidIndex(operand, scope, &none);
-    });
-  }
+  // Any affine.apply counts on its own. Under a substitution it has to be one
+  // MoveStoreToAffine can take as it is: a valid dimension, whose operands
+  // are dimensions and symbols themselves, with a map that is affine in them.
+  if (auto apply = val.getDefiningOp<affine::AffineApplyOp>())
+    return !subst || (affine::isValidDim(val, scope) &&
+                      apply.getAffineMap().getResult(0).isPureAffine());
 
   if (isValidSymbolInt(val, /*recur*/ true, scope))
     return true;
@@ -6906,9 +6902,9 @@ public:
 struct SplitMemrefStore : public OpRewritePattern<memref::StoreOp> {
   using OpRewritePattern<memref::StoreOp>::OpRewritePattern;
 
-  // Whether the op computes its results from its operands alone. A copy of
-  // one at the store computes what the op did, which ran before the store
-  // with the same operands: whether the op may be speculated does not matter.
+  // Whether the op computes its results from its operands alone, so that a
+  // copy of it with a yield in place of a result computes, under that branch,
+  // what the op did.
   static bool isFunctionOfOperands(Operation *op) {
     return op->getNumRegions() == 0 && isMemoryEffectFree(op);
   }
@@ -6947,9 +6943,8 @@ struct SplitMemrefStore : public OpRewritePattern<memref::StoreOp> {
               ->getTerminator();
       for (auto [result, yielded] :
            llvm::zip(conditional.getResults(), yield->getOperands()))
-        yields[i].map(result, definedOutside(yielded, conditional)
-                                  ? yielded
-                                  : Value(result));
+        if (definedOutside(yielded, conditional))
+          yields[i].map(result, yielded);
       if (!llvm::all_of(store.getIndices(), [&](Value idx) {
             return isValidIndex(idx, scope, &yields[i]);
           }))
