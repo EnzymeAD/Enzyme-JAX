@@ -114,8 +114,7 @@ struct ValueOrInt {
   bool operator==(int64_t v) {
     if (isValue)
       return false;
-    unsigned w = std::max<unsigned>(i_val.getBitWidth(), 64);
-    return i_val.sext(w) == llvm::APInt(w, v, /*isSigned=*/true);
+    return i_val == v;
   }
   bool operator<(int64_t v) {
     if (isValue)
@@ -130,32 +129,42 @@ struct ValueOrInt {
   bool operator>=(llvm::APInt v) {
     if (isValue)
       return false;
-    unsigned w = std::max(i_val.getBitWidth(), v.getBitWidth());
-    return i_val.sext(w).sge(v.sext(w));
+    if (v.getBitWidth() != i_val.getBitWidth()) {
+      return operator>=(v.getSExtValue());
+    }
+    return i_val.sge(v);
   }
   bool operator>(llvm::APInt v) {
     if (isValue)
       return false;
-    unsigned w = std::max(i_val.getBitWidth(), v.getBitWidth());
-    return i_val.sext(w).sgt(v.sext(w));
+    if (v.getBitWidth() != i_val.getBitWidth()) {
+      return operator>(v.getSExtValue());
+    }
+    return i_val.sgt(v);
   }
   bool operator==(llvm::APInt v) {
     if (isValue)
       return false;
-    unsigned w = std::max(i_val.getBitWidth(), v.getBitWidth());
-    return i_val.sext(w) == v.sext(w);
+    if (v.getBitWidth() != i_val.getBitWidth()) {
+      return operator==(v.getSExtValue());
+    }
+    return i_val == v;
   }
   bool operator<(llvm::APInt v) {
     if (isValue)
       return false;
-    unsigned w = std::max(i_val.getBitWidth(), v.getBitWidth());
-    return i_val.sext(w).slt(v.sext(w));
+    if (v.getBitWidth() != i_val.getBitWidth()) {
+      return operator<(v.getSExtValue());
+    }
+    return i_val.slt(v);
   }
   bool operator<=(llvm::APInt v) {
     if (isValue)
       return false;
-    unsigned w = std::max(i_val.getBitWidth(), v.getBitWidth());
-    return i_val.sext(w).sle(v.sext(w));
+    if (v.getBitWidth() != i_val.getBitWidth()) {
+      return operator<=(v.getSExtValue());
+    }
+    return i_val.sle(v);
   }
 };
 

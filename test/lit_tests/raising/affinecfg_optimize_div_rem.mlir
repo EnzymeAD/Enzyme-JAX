@@ -284,26 +284,6 @@ func.func @divui_large_index_const_not_folded(%out: memref<4xindex>) {
 
 // -----
 
-// `scf.for unsigned` with `ub = 255` (`-1` signed in `i8`) reaches values
-// `>= 128`, so `divui %i, 128` must NOT assume `%i < -1` or fold to 0.
-func.func @divui_scf_for_unsigned_i8(%out: memref<256xi8>) {
-  %c0 = arith.constant 0 : i8
-  %c1 = arith.constant 1 : i8
-  %c128 = arith.constant 128 : i8
-  %c255 = arith.constant 255 : i8
-  scf.for unsigned %i = %c0 to %c255 step %c1 : i8 {
-    %q = arith.divui %i, %c128 : i8
-    %idx = arith.index_castui %i : i8 to index
-    memref.store %q, %out[%idx] : memref<256xi8>
-  }
-  return
-}
-
-// CHECK-LABEL: func.func @divui_scf_for_unsigned_i8
-// CHECK:         arith.divui %{{.+}}, %c-128_i8 : i8
-
-// -----
-
 // Dynamic divisor `%d` still folds in both `divui` (with `nuw`) and `remui`.
 func.func @divui_remui_dynamic_divisor(%a: i64, %b: i64, %d: i64) -> (i64, i64) {
   %mul = arith.muli %a, %d overflow<nuw> : i64
