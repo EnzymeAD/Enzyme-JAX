@@ -6728,6 +6728,20 @@ struct DUSSinkSlicesComm
              !isConstantValue(v);
     }
 
+    // Whether `v` has a user after the anchor, or in another block, that is
+    // outside the widened chain: not the anchor, not created, and not one of
+    // `narrowOps`.
+    bool hasUserAfterAnchor(Value v,
+                            const SetVector<Operation *> &narrowOps) const {
+      for (Operation *user : v.getUsers())
+        if (user != anchor && !createdSet.contains(user) &&
+            !narrowOps.contains(user) &&
+            (user->getBlock() != anchor->getBlock() ||
+             isBeforeInBlock(anchor, user)))
+          return true;
+      return false;
+    }
+
     // Whether the update communicates no more wide than narrow: neither in
     // more collectives nor in more elements. The anchor and the widened ops
     // that the rewrite removes are compared with the ops that widening them
@@ -6758,30 +6772,23 @@ struct DUSSinkSlicesComm
         if (containsNarrow(v, wide, lo, hi))
           redirected.insert(v);
       }
-      DenseSet<Operation *> kept;
-      SmallVector<Operation *> worklist;
-      auto keep = [&](Value v) {
-        Operation *op = v.getDefiningOp();
-        if (op && narrowOps.contains(op) && kept.insert(op).second)
-          worklist.push_back(op);
-      };
-      auto staysAfterAnchor = [&](Operation *user) {
-        return user != anchor && !createdSet.contains(user) &&
-               !narrowOps.contains(user) &&
-               (user->getBlock() != anchor->getBlock() ||
-                isBeforeInBlock(anchor, user));
-      };
+      // The narrow ops that stay: one that a created op reads, one with a
+      // result that keeps a user after the anchor and cannot be redirected,
+      // and what such an op is computed from.
+      SmallVector<Value> worklist;
       for (Operation *op : created)
-        for (Value operand : op->getOperands())
-          keep(operand);
+        llvm::append_range(worklist, op->getOperands());
       for (Operation *op : narrowOps)
         for (Value result : op->getResults())
           if (!redirected.contains(result) &&
-              llvm::any_of(result.getUsers(), staysAfterAnchor))
-            keep(result);
-      while (!worklist.empty())
-        for (Value operand : worklist.pop_back_val()->getOperands())
-          keep(operand);
+              hasUserAfterAnchor(result, narrowOps))
+            worklist.push_back(result);
+      DenseSet<Operation *> kept;
+      while (!worklist.empty()) {
+        Operation *op = worklist.pop_back_val().getDefiningOp();
+        if (op && narrowOps.contains(op) && kept.insert(op).second)
+          llvm::append_range(worklist, op->getOperands());
+      }
 
       CommCost narrowCost, wideCost;
       addCommCost(narrowCost, anchor);
@@ -6800,7 +6807,7 @@ struct DUSSinkSlicesComm
         auto [v, dim, lo, hi] = key;
         if (!containsNarrow(v, wide, lo, hi) || !getEffectiveSharding(wide))
           continue;
-        if (llvm::any_of(v.getUsers(), staysAfterAnchor))
+        if (hasUserAfterAnchor(v, narrowOps))
           addReadCost(wideCost, anchor, wide, dim,
                       cast<RankedTensorType>(v.getType()).getDimSize(dim), lo);
       }
