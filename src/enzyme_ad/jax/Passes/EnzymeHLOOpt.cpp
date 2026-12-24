@@ -17793,7 +17793,7 @@ public:
       }
       Value operand = op->getOperand(nextOperand++);
       SplatElementsAttr splat;
-      if (matchPattern(operand, m_Constant(&splat)))
+      if (matchSplat(operand, splat))
         continue;
       Operation *def = operand.getDefiningOp();
       if (!def)
@@ -17819,14 +17819,54 @@ public:
   Value build() {
     for (Operation *op : postOrder) {
       auto broadcast = dyn_cast<stablehlo::BroadcastInDimOp>(op);
-      Operation *newOp =
-          broadcast ? rebuildBroadcast(broadcast) : rebuildElementwise(op);
-      transposed[op->getResult(0)] = newOp->getResult(0);
+      Value newVal = broadcast ? rebuildBroadcast(broadcast)
+                               : rebuildElementwise(op)->getResult(0);
+      transposed[op->getResult(0)] = newVal;
     }
     return transposed.lookup(transpose.getOperand());
   }
 
 private:
+  // Analysis results attached by enzymexla (enzymexla.*) only cache value
+  // properties and can be added between transposes of the same DAG, so ignore
+  // them when matching existing ops and strip them on newly created ones.
+  static bool isEnzymexlaAttr(NamedAttribute attr) {
+    return attr.getName().strref().starts_with("enzymexla.");
+  }
+
+  static bool hasOnlyEnzymexlaAttrs(Operation *op) {
+    return llvm::all_of(op->getDiscardableAttrs(), isEnzymexlaAttr);
+  }
+
+  static bool sameNonEnzymexlaDiscardableAttrs(Operation *a, Operation *b) {
+    auto aAttrs = a->getDiscardableAttrs();
+    auto bAttrs = b->getDiscardableAttrs();
+    auto itA = aAttrs.begin(), endA = aAttrs.end();
+    auto itB = bAttrs.begin(), endB = bAttrs.end();
+    while (true) {
+      while (itA != endA && isEnzymexlaAttr(*itA))
+        ++itA;
+      while (itB != endB && isEnzymexlaAttr(*itB))
+        ++itB;
+      if (itA == endA || itB == endB)
+        return itA == endA && itB == endB;
+      if (*itA != *itB)
+        return false;
+      ++itA;
+      ++itB;
+    }
+  }
+
+  static bool matchSplat(Value v, SplatElementsAttr &splat) {
+    if (matchPattern(v, m_Constant(&splat)))
+      return true;
+    if (auto bcast = v.getDefiningOp<stablehlo::BroadcastInDimOp>())
+      if (hasOnlyEnzymexlaAttrs(bcast) &&
+          matchPattern(bcast.getOperand(), m_Constant(&splat)))
+        return true;
+    return false;
+  }
+
   // The type of every value read by `op` is checked here, including the results
   // of the broadcasts.
   bool canRebuildElementwise(Operation *op) {
@@ -17861,20 +17901,27 @@ private:
     return nullptr;
   }
 
-  Operation *rebuildBroadcast(stablehlo::BroadcastInDimOp op) {
+  Value rebuildBroadcast(stablehlo::BroadcastInDimOp op) {
     RankedTensorType type = getTransposedType(op);
     SmallVector<int64_t> dims;
     for (int64_t dim : op.getBroadcastDimensions())
       dims.push_back(inversePermutation[dim]);
 
+    // A transposed broadcast that is an identity would be folded away by
+    // BroadcastInDimOpCanon, preventing later transposes from matching
+    // downstream ops if we materialized a redundant broadcast_in_dim.
+    if (op.getOperand().getType() == type && isIotaRange(dims) &&
+        hasOnlyEnzymexlaAttrs(op))
+      return op.getOperand();
+
     auto isEquivalent = [&](Operation *other) {
       return other->getResult(0).getType() == type &&
-             other->getRawDictionaryAttrs().empty() &&
+             hasOnlyEnzymexlaAttrs(other) &&
              cast<stablehlo::BroadcastInDimOp>(other)
                      .getBroadcastDimensions() == ArrayRef<int64_t>(dims);
     };
     if (Operation *other = findAvailable(op.getOperand(), op, isEquivalent))
-      return other;
+      return other->getResult(0);
 
     rewriter.setInsertionPoint(op);
     return stablehlo::BroadcastInDimOp::create(rewriter, op.getLoc(), type,
@@ -17890,7 +17937,7 @@ private:
     SmallVector<Value> nonSplats;
     for (Value operand : op->getOperands()) {
       SplatElementsAttr splat;
-      if (matchPattern(operand, m_Constant(&splat))) {
+      if (matchSplat(operand, splat)) {
         splat = cast<SplatElementsAttr>(
             splat.resizeSplat(getTransposedType(operand)));
         operands.push_back(nullptr);
@@ -17904,7 +17951,7 @@ private:
     auto isEquivalent = [&](Operation *other) {
       if (other->getResult(0).getType() != type ||
           other->getNumOperands() != operands.size() ||
-          other->getRawDictionaryAttrs() != op->getRawDictionaryAttrs() ||
+          !sameNonEnzymexlaDiscardableAttrs(op, other) ||
           !op->getName().compareOpProperties(op->getPropertiesStorage(),
                                              other->getPropertiesStorage()))
         return false;
@@ -17916,8 +17963,9 @@ private:
           continue;
         }
         SplatElementsAttr otherSplat;
-        if (!matchPattern(otherOperand, m_Constant(&otherSplat)) ||
-            otherSplat != splat)
+        if (!matchSplat(otherOperand, otherSplat) ||
+            otherOperand.getType() != splat.getType() ||
+            otherSplat.resizeSplat(splat.getType()) != splat)
           return false;
       }
       return true;
@@ -17933,11 +17981,18 @@ private:
     for (auto [operand, splat] : llvm::zip_equal(operands, splats))
       if (!operand)
         operand = stablehlo::ConstantOp::create(rewriter, op->getLoc(), splat);
+    DictionaryAttr attrs = op->getRawDictionaryAttrs();
+    if (llvm::any_of(op->getDiscardableAttrs(), isEnzymexlaAttr)) {
+      SmallVector<NamedAttribute> kept;
+      for (NamedAttribute attr : op->getDiscardableAttrs())
+        if (!isEnzymexlaAttr(attr))
+          kept.push_back(attr);
+      attrs = DictionaryAttr::getWithSorted(op->getContext(), kept);
+    }
     rewriter.setInsertionPoint(op);
     return rewriter.insert(Operation::create(
-        op->getLoc(), op->getName(), TypeRange(type), operands,
-        op->getRawDictionaryAttrs(), op->getPropertiesStorage(), BlockRange(),
-        /*numRegions=*/0));
+        op->getLoc(), op->getName(), TypeRange(type), operands, attrs,
+        op->getPropertiesStorage(), BlockRange(), /*numRegions=*/0));
   }
 
   stablehlo::TransposeOp transpose;
@@ -17971,16 +18026,15 @@ struct TransposeElementwise final
     if (!stablehlo::hasTraitElementwise(elem))
       return failure();
 
-    bool singleUser = llvm::hasSingleElement(elem->getUsers());
-    if (!singleUser) {
-      FreeTranspose freeTranspose(op, rewriter, blockOrder);
-      if (succeeded(freeTranspose.analyze())) {
-        rewriter.replaceOp(op, freeTranspose.build());
-        return success();
-      }
-      if (onlySingleUser)
-        return failure();
+    FreeTranspose freeTranspose(op, rewriter, blockOrder);
+    if (succeeded(freeTranspose.analyze())) {
+      rewriter.replaceOp(op, freeTranspose.build());
+      return success();
     }
+
+    bool singleUser = llvm::hasSingleElement(elem->getUsers());
+    if (onlySingleUser && !singleUser)
+      return failure();
 
     SmallVector<Value> ops;
     for (auto v : elem->getOperands()) {
