@@ -30,6 +30,7 @@
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/TinyPtrVector.h"
+#include "llvm/Support/SaveAndRestore.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -5739,32 +5740,47 @@ struct DUSSinkSlicesComm
     // The other results of a widened multi-result call: reused by later
     // widenings, but their narrow versions keep their other users (the
     // narrow call stays for them, so a redirect would only add a shift).
-    DenseMap<std::tuple<Value, int64_t, int64_t, int64_t>, Value> aliases;
+    llvm::MapVector<std::tuple<Value, int64_t, int64_t, int64_t>, Value>
+        aliases;
     // Memoized failed widen attempts within this Widener to avoid exponential
-    // re-traversal of failing DAG subgraphs.
+    // re-traversal of failing DAG subgraphs. `failedNoPad` tracks failures
+    // under `allowPadDus = false` so they do not poison later unrestricted
+    // widenings.
     DenseSet<std::tuple<Value, int64_t, int64_t, int64_t>> failed;
+    DenseSet<std::tuple<Value, int64_t, int64_t, int64_t>> failedNoPad;
     // The first widening of a value that is not cheap to recompute, by the
     // extent it is widened to: `(v, dim, extent) -> (lo, wide)`. Another
     // window of that extent on the value is a rotation of it.
-    DenseMap<std::tuple<Value, int64_t, int64_t>, std::pair<int64_t, Value>>
+    llvm::MapVector<std::tuple<Value, int64_t, int64_t>,
+                    std::pair<int64_t, Value>>
         wideByExtent;
+    // Whether non-shifted widening may widen `PadOp` and `DynamicUpdateSliceOp`
+    // ancestors. Disabled during the speculative non-shifted probe in
+    // `widenSlice` so shifted reads of pads/DUS still rotate rather than widen
+    // them.
+    bool allowPadDus = true;
     // The DUS window along the dimension being widened: the target's extent,
     // the window's start and size. Rows of the widened values outside the
     // window are never read, so only the window decides whether a fallback
     // may move data: it may when the original program had to move data to
     // bring the source's rows into the window's layout.
     int64_t winExtent = 0, winOff = 0, winSize = 0;
-    // The state to roll back to when a shifted recompute (`lo < 0 || hi < 0`)
-    // is given up. Every nested request is shifted itself, so nothing is
-    // recorded in `aliases` (shifted custom calls along another dimension are
-    // refused) or `wideByExtent` (only non-shifted widenings are recorded), and
-    // `failed` only stores keys from before the checkpoint whose failure does
-    // not depend on the speculative ops.
+    // The state to roll back to when a speculative recompute in `widenSlice`
+    // is given up. `failed` and `failedNoPad` are kept: their keys are values
+    // from before the checkpoint, and an entry that the rolled-back state
+    // explains only gives up a widening that might have succeeded.
     struct Checkpoint {
       size_t createdSize = 0;
       size_t cacheSize = 0;
       size_t duplicatesSize = 0;
+      size_t aliasesSize = 0;
+      size_t wideByExtentSize = 0;
     };
+
+    Checkpoint checkpoint() const {
+      return {created.size(), cache.size(), duplicates.size(), aliases.size(),
+              wideByExtent.size()};
+    }
 
     // Does placing source rows shifted by `shift` (target row i reads source
     // row i + shift) into the window move data between the `d` devices?
@@ -5801,14 +5817,17 @@ struct DUSSinkSlicesComm
       }
       while (cache.size() > cp.cacheSize)
         cache.pop_back();
+      while (aliases.size() > cp.aliasesSize)
+        aliases.pop_back();
+      while (wideByExtent.size() > cp.wideByExtentSize)
+        wideByExtent.pop_back();
       duplicates.truncate(cp.duplicatesSize);
     }
 
     void rollback() {
       rollbackTo({});
-      aliases.clear();
-      wideByExtent.clear();
       failed.clear();
+      failedNoPad.clear();
     }
 
     Value track(Value v) {
@@ -6038,10 +6057,44 @@ struct DUSSinkSlicesComm
           // The window leaves `x` on one side only: `x` is read shifted.
           // Recompute it only without emitting a fallback; otherwise roll back
           // and rotate or pad `x` itself.
-          Checkpoint cp{created.size(), cache.size(), duplicates.size()};
+          Checkpoint cp = checkpoint();
           xw = widen(x, dim, reqLo, reqHi);
           if (!xw)
             rollbackTo(cp);
+          // When the requested window is wider than `x` and the read already
+          // moves data, try widening `x` non-shifted to that extent (without
+          // widening Pad/DUS ancestors) and rotating the wide value, rather
+          // than falling back to padding narrow `x` (or failing if sharded).
+          if (!xw && nb - na > m && originMoves) {
+            // `x` grows on the side where the window leaves it.
+            int64_t extra = (nb - na) - m;
+            int64_t wLo = reqLo > 0 ? extra : 0;
+            Value baseWide;
+            {
+              llvm::SaveAndRestore<bool> noPadDus(allowPadDus, false);
+              baseWide = widen(x, dim, wLo, extra - wLo);
+            }
+            int64_t wideDevices = 1;
+            if (baseWide)
+              if (auto sharding = getEffectiveSharding(baseWide))
+                wideDevices = getNumDevicesAlongDimension(sharding, dim, op);
+            if (!baseWide || wideDevices <= 1 ||
+                isConstantExpression(baseWide) ||
+                baseWide.getDefiningOp<stablehlo::PadOp>()) {
+              rollbackTo(cp);
+            } else {
+              int64_t extent = nb - na;
+              int64_t amount = (((na + wLo) % extent) + extent) % extent;
+              assert(amount != 0 && "window is not shifted against the value");
+              OpBuilder::InsertionGuard guard(rewriter);
+              rewriter.setInsertionPointAfterValue(baseWide);
+              xw = enzymexla::RotateOp::create(rewriter, op->getLoc(), baseWide,
+                                               static_cast<int32_t>(amount),
+                                               static_cast<int32_t>(dim));
+              copySharding(baseWide, xw);
+              xw = finish(xw);
+            }
+          }
         } else {
           xw = widen(x, dim, reqLo, reqHi);
         }
@@ -6134,13 +6187,15 @@ struct DUSSinkSlicesComm
         return it->second;
       if (auto it = aliases.find(key); it != aliases.end())
         return it->second;
-      if (failed.contains(key))
+      if (failed.contains(key) || (!allowPadDus && failedNoPad.contains(key)))
         return nullptr;
       Value res = widenImpl(v, dim, lo, hi);
       if (res)
         cache.try_emplace(key, res);
-      else
+      else if (allowPadDus)
         failed.insert(key);
+      else
+        failedNoPad.insert(key);
       return res;
     }
 
@@ -6398,7 +6453,7 @@ struct DUSSinkSlicesComm
         // be a new anchor of this pattern, whose own operands are then shifted
         // in turn, and so on up the levels of a stencil. `widenSlice` rotates
         // the pad itself instead.
-        if (shifted || pad.getInteriorPadding()[dim] != 0)
+        if (shifted || !allowPadDus || pad.getInteriorPadding()[dim] != 0)
           return nullptr;
         SmallVector<int64_t> low(pad.getEdgePaddingLow()),
             high(pad.getEdgePaddingHigh());
@@ -6535,7 +6590,7 @@ struct DUSSinkSlicesComm
         // The widened DUS writes the same update at a shifted window; it is
         // then a candidate for this pattern itself. As a pad, it is not
         // recomputed on a shifted window.
-        if (shifted)
+        if (shifted || !allowPadDus)
           return nullptr;
         int64_t off;
         if (!getConstantDUSIndex(dus.getStartIndices()[dim], off))
