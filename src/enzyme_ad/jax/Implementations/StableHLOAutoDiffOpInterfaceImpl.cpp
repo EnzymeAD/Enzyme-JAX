@@ -3112,6 +3112,123 @@ public:
     return;
   }
 
+  // Returns an `i1` mask shaped like `updates[0]` (or scalar `tensor<i1>`)
+  // indicating which update windows lie in bounds of `inputs[0]`, or null when
+  // every update is provably in bounds.
+  static Value buildScatterInBoundsMask(stablehlo::ScatterOp scatterOp,
+                                        Value scatterIndices,
+                                        ArrayRef<int64_t> sliceSizes,
+                                        OpBuilder &builder) {
+    auto dimNums = scatterOp.getScatterDimensionNumbers();
+    ArrayRef<int64_t> scatterDimsToOperandDims =
+        dimNums.getScatterDimsToOperandDims();
+    if (scatterDimsToOperandDims.empty() ||
+        scatterOp->hasAttr("enzymexla.inbounds"))
+      return Value();
+
+    auto inputTy = cast<RankedTensorType>(scatterOp.getInputs()[0].getType());
+    auto indicesTy = cast<RankedTensorType>(scatterIndices.getType());
+    auto updateTy = cast<RankedTensorType>(scatterOp.getUpdates()[0].getType());
+    auto idxElemTy = cast<IntegerType>(indicesTy.getElementType());
+    unsigned idxWidth = idxElemTy.getWidth();
+    bool isUnsigned = idxElemTy.isUnsignedInteger() || idxWidth == 1;
+    llvm::APSInt typeMax(isUnsigned ? APInt::getMaxValue(idxWidth)
+                                    : APInt::getSignedMaxValue(idxWidth),
+                         isUnsigned);
+
+    auto [provLo, provHi] =
+        enzyme::getProvableIntegerRange(scatterOp.getScatterIndices());
+    bool needsLower = provLo.isNegative();
+    bool needsUpper = false;
+    SmallVector<APInt> upperVals;
+    upperVals.reserve(scatterDimsToOperandDims.size());
+    for (int64_t operandDim : scatterDimsToOperandDims) {
+      int64_t maxValid =
+          inputTy.getDimSize(operandDim) - sliceSizes[operandDim];
+      llvm::APSInt maxAPS = llvm::APSInt::get(maxValid);
+      if (llvm::APSInt::compareValues(provHi, maxAPS) > 0)
+        needsUpper = true;
+      upperVals.push_back(
+          llvm::APSInt::compareValues(maxAPS, typeMax) >= 0
+              ? static_cast<APInt>(typeMax)
+              : APInt(idxWidth, static_cast<uint64_t>(maxValid)));
+    }
+    if (!needsLower && !needsUpper)
+      return Value();
+
+    Location loc = scatterOp.getLoc();
+    int64_t indexVectorDim = dimNums.getIndexVectorDim();
+    auto cmpType = isUnsigned ? stablehlo::ComparisonType::UNSIGNED
+                              : stablehlo::ComparisonType::SIGNED;
+    Value elemInBounds;
+    if (needsLower) {
+      Value zeroIdx = stablehlo::ConstantOp::create(
+          builder, loc, indicesTy,
+          cast<ElementsAttr>(makeAttr(indicesTy, APInt::getZero(idxWidth))));
+      elemInBounds = stablehlo::CompareOp::create(
+          builder, loc, scatterIndices, zeroIdx,
+          stablehlo::ComparisonDirection::GE, cmpType);
+    }
+    if (needsUpper) {
+      Value upperIdx;
+      if (llvm::all_equal(upperVals)) {
+        upperIdx = stablehlo::ConstantOp::create(
+            builder, loc, indicesTy,
+            cast<ElementsAttr>(makeAttr(indicesTy, upperVals[0])));
+      } else {
+        auto vecTy = RankedTensorType::get(
+            {static_cast<int64_t>(upperVals.size())}, idxElemTy);
+        Value vecConst = stablehlo::ConstantOp::create(
+            builder, loc, vecTy,
+            DenseElementsAttr::get(vecTy, ArrayRef<APInt>(upperVals)));
+        upperIdx = stablehlo::BroadcastInDimOpCreate(
+            builder, loc, vecConst, indicesTy.getShape(), {indexVectorDim});
+      }
+      Value le = stablehlo::CompareOp::create(
+          builder, loc, scatterIndices, upperIdx,
+          stablehlo::ComparisonDirection::LE, cmpType);
+      elemInBounds = elemInBounds ? stablehlo::AndOp::create(builder, loc,
+                                                             elemInBounds, le)
+                                        .getResult()
+                                  : le;
+    }
+
+    Value mask = elemInBounds;
+    if (upperVals.size() > 1) {
+      auto scalarI1Ty = RankedTensorType::get({}, builder.getI1Type());
+      Value initTrue = stablehlo::ConstantOp::create(
+          builder, loc, scalarI1Ty,
+          SplatElementsAttr::get(scalarI1Ty, builder.getBoolAttr(true)));
+      auto reduceOp = stablehlo::ReduceOp::create(
+          builder, loc, ValueRange{mask}, ValueRange{initTrue},
+          builder.getDenseI64ArrayAttr({indexVectorDim}));
+      {
+        OpBuilder::InsertionGuard guard(builder);
+        Block *reduceBlock = builder.createBlock(
+            &reduceOp.getBody(), {}, {scalarI1Ty, scalarI1Ty}, {loc, loc});
+        Value anded =
+            stablehlo::AndOp::create(builder, loc, reduceBlock->getArgument(0),
+                                     reduceBlock->getArgument(1));
+        stablehlo::ReturnOp::create(builder, loc, anded);
+      }
+      mask = reduceOp.getResult(0);
+    } else if (indexVectorDim < indicesTy.getRank()) {
+      SmallVector<int64_t> maskShape(indicesTy.getShape());
+      maskShape.erase(maskShape.begin() + indexVectorDim);
+      mask = stablehlo::ReshapeOpCreate(builder, loc, mask, maskShape);
+    }
+
+    if (cast<RankedTensorType>(mask.getType()).getRank() > 0) {
+      SmallVector<int64_t> updateScatterDims;
+      for (int64_t d = 0; d < updateTy.getRank(); ++d)
+        if (!llvm::is_contained(dimNums.getUpdateWindowDims(), d))
+          updateScatterDims.push_back(d);
+      mask = stablehlo::BroadcastInDimOpCreate(
+          builder, loc, mask, updateTy.getShape(), updateScatterDims);
+    }
+    return mask;
+  }
+
   void
   createGradientUpdates(stablehlo::ScatterOp scatterOp,
                         MGradientUtilsReverse *gutils, Value scatterIndices,
@@ -3127,6 +3244,17 @@ public:
         checkCommonScatterOp.kind == ScatterOpKind::ConstantSetindex) {
       return; // no dependence on the updates
     }
+
+    auto inputTy = cast<RankedTensorType>(scatterOp.getInputs()[0].getType());
+    auto updateTy = cast<RankedTensorType>(scatterOp.getUpdates()[0].getType());
+    if (llvm::any_of(inputTy.getShape(), [](int64_t d) { return d == 0; }) ||
+        llvm::any_of(updateTy.getShape(), [](int64_t d) { return d == 0; }) ||
+        llvm::none_of(scatterOp.getUpdates(),
+                      [&](Value u) { return !gutils->isConstantValue(u); }))
+      return;
+
+    Value inBoundsMask = buildScatterInBoundsMask(
+        scatterOp, scatterIndices, gatherSliceSizes.asArrayRef(), builder);
 
     Value constMulUpdate;
 
@@ -3176,6 +3304,15 @@ public:
           break;
         default:
           llvm_unreachable("Unknown scatter type in generating update diffe");
+        }
+
+        if (inBoundsMask) {
+          Value zeroUpdate = stablehlo::ConstantOp::create(
+              builder, scatterOp.getLoc(), updateDiffe.getType(),
+              cast<ElementsAttr>(makeAttr(updateDiffe.getType(), 0)));
+          updateDiffe = stablehlo::SelectOp::create(builder, scatterOp.getLoc(),
+                                                    inBoundsMask, updateDiffe,
+                                                    zeroUpdate);
         }
 
         gutils->addToDiffe(update, updateDiffe, builder);
