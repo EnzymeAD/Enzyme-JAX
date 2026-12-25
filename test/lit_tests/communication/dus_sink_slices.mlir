@@ -128,6 +128,30 @@ func.func @shared_intermediate(%a: tensor<20xf32> {sdy.sharding = #sdy.sharding<
 
 // -----
 
+// A narrow intermediate with another user that is computed from constants:
+// an iota costs the same where it is as a wider one does, so the other user
+// keeps it. A slice of the wide iota would be read across the two devices.
+sdy.mesh @mesh = <["x"=2]>
+func.func @shared_constant_intermediate(%base: tensor<16xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}, %a: tensor<16xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<16xi32>, tensor<13xi32>) {
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  %i = stablehlo.iota dim = 0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<13xi32>
+  %l = stablehlo.slice %a [1:14] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xi32>) -> tensor<13xi32>
+  %u = stablehlo.add %l, %i {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<13xi32>
+  %d = stablehlo.dynamic_update_slice %base, %u, %c1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xi32>, tensor<13xi32>, tensor<i32>) -> tensor<16xi32>
+  return %d, %i : tensor<16xi32>, tensor<13xi32>
+}
+
+// CHECK-LABEL: func.func @shared_constant_intermediate
+// CHECK-DAG: %[[I:.+]] = stablehlo.iota dim = 0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<13xi32>
+// CHECK-DAG: %[[IW:.+]] = stablehlo.iota dim = 0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<16xi32>
+// CHECK-DAG: %[[SHIFTED:.+]] = stablehlo.subtract %[[IW]], %{{.+}} {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<16xi32>
+// CHECK: %[[U:.+]] = stablehlo.add %arg1, %[[SHIFTED]]
+// CHECK-NEXT: %[[W:.+]] = stablehlo.slice %[[U]] [1:14]
+// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[W]]
+// CHECK-NEXT: return %[[D]], %[[I]]
+
+// -----
+
 // The wide computation already exists: it is reused rather than rebuilt.
 sdy.mesh @mesh = <["x"=2]>
 func.func @reuse_existing(%a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}, %b: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<16xf32>, tensor<16xf32>) {
