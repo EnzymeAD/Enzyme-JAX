@@ -7342,26 +7342,51 @@ struct CompareVs1 : public OpRewritePattern<arith::CmpIOp> {
 static IntegerSet runsOnceSet(AffineForOp forOp,
                               SmallVectorImpl<Value> &operands);
 
-// Whether two stores to one buffer, over the same operands, write different
-// elements in every iteration: their indices differ by a nonzero constant,
-// as two accumulators a loop keeps in one scratch (w[i] and w[i + 25]).
-static bool storesApart(affine::AffineStoreOp a, affine::AffineStoreOp b) {
+// Whether two stores to one buffer write different elements across every pair
+// of iterations of `forOp`: the buffer has an identity layout and some index
+// dimension is invariant in `forOp` and differs by a nonzero constant (as two
+// accumulators `w[i]` and `w[i + 25]` indexed by an outer loop variable `i`).
+static bool storesApart(affine::AffineForOp forOp, affine::AffineStoreOp a,
+                        affine::AffineStoreOp b) {
   if (a.getMemRef() != b.getMemRef() ||
       !llvm::equal(a.getMapOperands(), b.getMapOperands()))
     return false;
-  AffineMap am = a.getAffineMap(), bm = b.getAffineMap();
-  if (am.getNumResults() != bm.getNumResults())
+  if (!a.getMemRefType().getLayout().isIdentity())
     return false;
-  bool apart = false;
+  AffineMap am = a.getAffineMap(), bm = b.getAffineMap();
+  if (am.getNumDims() != bm.getNumDims() ||
+      am.getNumResults() != bm.getNumResults())
+    return false;
+  unsigned numDims = am.getNumDims(), numSyms = am.getNumSymbols();
+  ValueRange operands = a.getMapOperands();
   for (auto [x, y] : llvm::zip_equal(am.getResults(), bm.getResults())) {
     auto c = dyn_cast<AffineConstantExpr>(
-        simplifyAffineExpr(x - y, am.getNumDims(), am.getNumSymbols()));
-    if (!c)
-      return false;
-    if (c.getValue() != 0)
-      apart = true;
+        simplifyAffineExpr(x - y, numDims, numSyms));
+    if (!c || c.getValue() == 0)
+      continue;
+    AffineExpr sx = simplifyAffineExpr(x, numDims, numSyms);
+    AffineExpr sy = simplifyAffineExpr(y, numDims, numSyms);
+    bool invariant = true;
+    for (unsigned pos = 0; pos < numDims; ++pos) {
+      if ((sx.isFunctionOfDim(pos) || sy.isFunctionOfDim(pos)) &&
+          !definedOutside(operands[pos], forOp)) {
+        invariant = false;
+        break;
+      }
+    }
+    if (!invariant)
+      continue;
+    for (unsigned pos = 0; pos < numSyms; ++pos) {
+      if ((sx.isFunctionOfSymbol(pos) || sy.isFunctionOfSymbol(pos)) &&
+          !definedOutside(operands[numDims + pos], forOp)) {
+        invariant = false;
+        break;
+      }
+    }
+    if (invariant)
+      return true;
   }
-  return apart;
+  return false;
 }
 
 // The loops around `op` within its affine scope, as the dependence analysis
@@ -7449,7 +7474,8 @@ struct AffineForReductionIter : public OpRewritePattern<affine::AffineForOp> {
         if (!forOp->isAncestor(user))
           continue;
         auto other = dyn_cast<affine::AffineStoreOp>(user);
-        legal &= isReadOnly(user) || (other && storesApart(store, other));
+        legal &=
+            isReadOnly(user) || (other && storesApart(forOp, store, other));
       }
       if (legal)
         stores.push_back(store);
@@ -7644,7 +7670,7 @@ struct AffineForReductionSink : public OpRewritePattern<affine::AffineForOp> {
         // Another store writes a different element in every iteration; a
         // load never reads what the store wrote within the loop.
         if (auto other = dyn_cast<affine::AffineStoreOp>(user)) {
-          if (!storesApart(store, other))
+          if (!storesApart(forOp, store, other))
             legal = false;
         } else if (auto load = dyn_cast<affine::AffineReadOpInterface>(user)) {
           if (loadMayReadStoreInLoop(forOp, store, load))
