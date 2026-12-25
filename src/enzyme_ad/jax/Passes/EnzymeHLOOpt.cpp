@@ -698,8 +698,7 @@ struct DynamicSliceToStatic final
   LogicalResult matchAndRewriteImpl(stablehlo::DynamicSliceOp op,
                                     PatternRewriter &rewriter) const {
     auto type = dyn_cast<RankedTensorType>(op.getType());
-    auto operandType = dyn_cast<RankedTensorType>(op.getOperand().getType());
-    if (!type || !operandType)
+    if (!type)
       return failure();
 
     SmallVector<int64_t> starts;
@@ -707,14 +706,19 @@ struct DynamicSliceToStatic final
     SmallVector<int64_t> steps;
     for (auto &&[start, size, shape] :
          llvm::zip(op.getStartIndices(), op.getSliceSizes(),
-                   operandType.getShape())) {
-      bool oob = false;
-      std::optional<int64_t> startv =
-          stablehlo::getStaticDynamicSliceStart(start, size, shape, oob);
-      if (!startv)
+                   op.getOperand().getType().getShape())) {
+
+      DenseIntElementsAttr startattr;
+      if (!matchPattern(start, m_Constant(&startattr))) {
         return failure();
-      starts.push_back(*startv);
-      ends.push_back(*startv + size);
+      }
+      int64_t startv = (*startattr.begin()).getSExtValue();
+      if (startv < 0)
+        return failure();
+      if (startv + size > shape)
+        return failure();
+      starts.push_back(startv);
+      ends.push_back(startv + size);
       steps.push_back(1);
     }
     rewriter.replaceOpWithNewOp<stablehlo::SliceOp>(

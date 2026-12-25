@@ -4306,33 +4306,6 @@ Value SliceOpCreate(OpBuilder &builder, Location loc, Value input,
   return input;
 }
 
-std::optional<int64_t> getStaticDynamicSliceStart(Value start, int64_t size,
-                                                  int64_t shape,
-                                                  bool &outOfBounds) {
-  outOfBounds = false;
-  APInt constStart;
-  if (!matchPattern(start, m_ConstantInt(&constStart)) ||
-      ShapedType::isDynamic(shape))
-    return std::nullopt;
-
-  Type elemTy = getElementTypeOrSelf(start.getType());
-  bool isUnsigned = elemTy.isUnsignedInteger() || elemTy.isInteger(1);
-  if (size < 0 ||
-      (isUnsigned ? constStart.ugt(static_cast<uint64_t>(shape))
-                  : (constStart.isNegative() || constStart.sgt(shape)))) {
-    outOfBounds = true;
-    return std::nullopt;
-  }
-  int64_t startInt = isUnsigned
-                         ? static_cast<int64_t>(constStart.getZExtValue())
-                         : constStart.getSExtValue();
-  if (size > shape - startInt) {
-    outOfBounds = true;
-    return std::nullopt;
-  }
-  return startInt;
-}
-
 Value DynamicSliceOpCreate(
     OpBuilder &builder, Location loc, Value input, ArrayRef<Value> sliceStarts,
     ArrayRef<int64_t> sliceSizes,
@@ -4342,22 +4315,27 @@ Value DynamicSliceOpCreate(
   bool emitSliceOp = true, warnOutOfBoundsAccess = false;
   for (auto [start, size, shape] :
        llvm::zip_equal(sliceStarts, sliceSizes, inputShape)) {
-    bool oob = false;
-    std::optional<int64_t> startInt =
-        getStaticDynamicSliceStart(start, size, shape, oob);
-    if (!startInt) {
+    APInt constStart;
+    if (matchPattern(start, m_ConstantInt(&constStart))) {
+      auto constStartInt = constStart.getSExtValue();
+      auto limit = constStartInt + size;
+      if (limit > shape) {
+        emitSliceOp = false;
+        warnOutOfBoundsAccess = true;
+        break;
+      }
+      constStarts.push_back(constStartInt);
+      constLimits.push_back(limit);
+      constStrides.push_back(1);
+    } else {
       emitSliceOp = false;
-      warnOutOfBoundsAccess = oob;
       break;
     }
-    constStarts.push_back(*startInt);
-    constLimits.push_back(*startInt + size);
-    constStrides.push_back(1);
   }
 
   if (emitSliceOp) {
     return SliceOpCreate(builder, loc, input, constStarts, constLimits,
-                         constStrides, sharding);
+                         constStrides);
   }
 
   auto dsOp = stablehlo::DynamicSliceOp::create(builder, loc, input,

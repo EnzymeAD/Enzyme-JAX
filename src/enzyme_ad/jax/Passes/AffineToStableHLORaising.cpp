@@ -4252,164 +4252,87 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
     Value newVal;
 
     if (dynIndices) {
-      Location loc =
-          rewriteLocation(op->getLoc(), pc.options.strip_llvm_debuginfo);
-      auto inTy = cast<RankedTensorType>(inputTen.getType());
-      if (inTy.getRank() != static_cast<int64_t>(outputShape.size()))
-        return failure();
       SmallVector<Value> startIndices;
-      SmallVector<int64_t> padLow(inTy.getRank(), 0);
-      SmallVector<int64_t> padHigh(inTy.getRank(), 0);
-      SmallVector<std::optional<int64_t>> unshiftedLimits(inTy.getRank());
-      bool needPad = false;
-      bool needDynamicPad = false;
+      // A lane range that reaches outside the buffer (a guarded read `if (q <
+      // 2) Bo[q][d]` over three lanes of a 2-row scratch, or of a neighbour
+      // `if (j < 5) f[i][j + 2]` over lanes that end past the row) cannot be
+      // sliced out of it: dynamic_slice moves the range back inside, so that
+      // every lane reads a neighbour of its element, and a slice whose starts
+      // are all constant, one of them negative, is one no verifier accepts.
+      // Slice the part of the range that is inside the buffer and pad the
+      // result out to the range; the guard's select discards the padded lanes.
+      auto inTy = cast<RankedTensorType>(inputTen.getType());
+      SmallVector<int64_t> sliceShape(outputShape);
+      SmallVector<int64_t> padLow(outputShape.size(), 0);
+      SmallVector<int64_t> padHigh(outputShape.size(), 0);
 
-      // Pad any statically positioned dimension (parallel-IV window or
-      // constant index) whose range extends below 0 or past the operand extent,
-      // shifting its start index by padLow so `dynamic_slice` never clamps the
-      // window and shifts active lanes.
-      for (auto [d, pair] : llvm::enumerate(llvm::zip_equal(
-               accessValueMap.getAffineMap().getResults(), outputShape))) {
-        AffineExpr E = std::get<0>(pair);
-        int64_t sz = std::get<1>(pair);
+      for (auto [d, E] :
+           llvm::enumerate(accessValueMap.getAffineMap().getResults())) {
         AffineExpr exprToEmit = E;
-        std::optional<int64_t> startOpt;
-        std::optional<int64_t> limitOpt;
-
-        if (auto constExpr = dyn_cast<AffineConstantExpr>(E)) {
-          int64_t val = constExpr.getValue();
-          if (val == std::numeric_limits<int64_t>::max())
-            return failure();
-          startOpt = val;
-          limitOpt = val + 1;
+        // Where the range starts, when no sequential loop moves it: a constant
+        // index, or the low end of what a parallel loop covers.
+        std::optional<int64_t> lb;
+        if (auto cst = dyn_cast<AffineConstantExpr>(E)) {
+          lb = cst.getValue();
         } else if (!E.isSymbolicOrConstant()) {
-          Value iv = getIVForExpr(accessValueMap, E);
+          auto iv = getIVForExpr(accessValueMap, E);
           if (pc.isParallelIV(iv)) {
-            if (sz == 0) {
-              startOpt = 0;
-              limitOpt = 0;
-            } else {
-              auto r = computeExprRange(accessValueMap, E);
-              if (!r.has_value())
-                return failure();
-              startOpt = r->step < 0 ? r->ub - r->step : r->lb;
-              limitOpt = r->step < 0 ? r->lb - r->step : r->ub;
-            }
+            auto r = computeExprRange(accessValueMap, E);
+            lb = r->step < 0 ? r->ub - r->step : r->lb;
           }
         }
-
-        if (startOpt && limitOpt) {
-          int64_t start = *startOpt;
-          int64_t origLimit = *limitOpt;
-          int64_t pLow = 0;
-          if (start < 0) {
-            if (start == std::numeric_limits<int64_t>::min())
-              return failure();
-            pLow = -start;
-            start = 0;
-          }
-          padLow[d] = pLow;
-          unshiftedLimits[d] = origLimit;
-          exprToEmit = mlir::getAffineConstantExpr(start, E.getContext());
-
-          // After padding low by pLow, the shifted limit is origLimit + pLow
-          // and the low-padded extent is dimSize + pLow, so pLow cancels in
-          // the high-padding requirement: max(0, origLimit - dimSize).
-          if (inTy.isDynamicDim(d)) {
-            needPad = true;
-            needDynamicPad = true;
-          } else {
-            int64_t dimSize = inTy.getDimSize(d);
-            if (origLimit > dimSize)
-              padHigh[d] = origLimit - dimSize;
-            if (pLow != 0 || padHigh[d] != 0)
-              needPad = true;
-          }
-        } else if (!inTy.isDynamicDim(d) && inTy.getDimSize(d) < sz) {
-          padHigh[d] = sz - inTy.getDimSize(d);
-          needPad = true;
+        if (!inTy.isDynamicDim(d)) {
+          int64_t first = lb.value_or(0), dimSize = inTy.getDimSize(d);
+          int64_t lo = std::clamp<int64_t>(first, 0, dimSize);
+          int64_t hi = std::clamp<int64_t>(first + outputShape[d], 0, dimSize);
+          sliceShape[d] = hi - lo;
+          padLow[d] = std::clamp<int64_t>(-first, 0, outputShape[d]);
+          padHigh[d] = outputShape[d] - sliceShape[d] - padLow[d];
+          if (lb)
+            lb = lo;
         }
+        if (lb)
+          exprToEmit = mlir::getAffineConstantExpr(*lb, E.getContext());
 
         auto expanded = expandAffineExpr(
-            builder, loc, exprToEmit, accessValueMap.getOperands(), mapping,
-            maps, accessValueMap.getAffineMap().getNumDims(), pc);
+            builder,
+            rewriteLocation(op->getLoc(), pc.options.strip_llvm_debuginfo),
+            exprToEmit, accessValueMap.getOperands(), mapping, maps,
+            accessValueMap.getAffineMap().getNumDims(), pc);
         if (failed(expanded))
           return failure();
-        startIndices.push_back(std::get<0>(*expanded));
+        Value startIndex = std::get<0>(*expanded);
+
+        startIndices.push_back(startIndex);
       }
 
-      if (needPad) {
-        auto zeroTy = RankedTensorType::get({}, inTy.getElementType());
-        Value zero = stablehlo::ConstantOp::create(
-            builder, loc, zeroTy, cast<ElementsAttr>(makeAttr(zeroTy, 0)));
-        if (needDynamicPad) {
-          int64_t rank = inTy.getRank();
-          auto i64Ty = builder.getI64Type();
-          auto ti64Ty = RankedTensorType::get({1}, i64Ty);
-          auto vecI64Ty = RankedTensorType::get({rank}, i64Ty);
-          Value zeroI64 = stablehlo::ConstantOp::create(
-              builder, loc, ti64Ty,
-              cast<ElementsAttr>(builder.getI64TensorAttr({0})));
-          Value edgePadLow = stablehlo::ConstantOp::create(
-              builder, loc, vecI64Ty,
-              cast<ElementsAttr>(builder.getI64TensorAttr(padLow)));
-          Value interiorPad = stablehlo::ConstantOp::create(
-              builder, loc, vecI64Ty,
-              cast<ElementsAttr>(
-                  builder.getI64TensorAttr(SmallVector<int64_t>(rank, 0))));
-          SmallVector<Value> dynPadHigh;
-          SmallVector<int64_t> paddedShape;
-          for (int64_t d = 0; d < rank; ++d) {
-            if (inTy.isDynamicDim(d) && unshiftedLimits[d]) {
-              Value dimSz = stablehlo::GetDimensionSizeOp::create(builder, loc,
-                                                                  inputTen, d);
-              Value dimSz64 = stablehlo::ConvertOp::create(
-                  builder, loc, RankedTensorType::get({}, i64Ty), dimSz);
-              Value dimSz1D = stablehlo::ReshapeOpCreate(builder, loc, dimSz64,
-                                                         ti64Ty.getShape());
-              Value limitVal = stablehlo::ConstantOp::create(
-                  builder, loc, ti64Ty,
-                  cast<ElementsAttr>(
-                      builder.getI64TensorAttr({*unshiftedLimits[d]})));
-              Value diffVal = stablehlo::SubtractOp::create(builder, loc,
-                                                            limitVal, dimSz1D);
-              Value highVal =
-                  stablehlo::MaxOp::create(builder, loc, diffVal, zeroI64);
-              dynPadHigh.push_back(highVal);
-              paddedShape.push_back(ShapedType::kDynamic);
-            } else {
-              Value highVal = stablehlo::ConstantOp::create(
-                  builder, loc, ti64Ty,
-                  cast<ElementsAttr>(builder.getI64TensorAttr({padHigh[d]})));
-              dynPadHigh.push_back(highVal);
-              paddedShape.push_back(inTy.isDynamicDim(d)
-                                        ? ShapedType::kDynamic
-                                        : inTy.getDimSize(d) + padLow[d] +
-                                              padHigh[d]);
-            }
-          }
-          Value edgePadHigh =
-              stablehlo::ConcatenateOpCreate(builder, loc, dynPadHigh, 0);
-          inputTen = stablehlo::DynamicPadOp::create(
-              builder, loc,
-              RankedTensorType::get(paddedShape, inTy.getElementType()),
-              inputTen, zero, edgePadLow, edgePadHigh, interiorPad);
-        } else {
-          SmallVector<int64_t> interior(inTy.getRank(), 0);
-          inputTen = stablehlo::PadOp::create(builder, loc, inputTen, zero,
-                                              padLow, padHigh, interior);
-        }
-      }
       // A rank-0 buffer has nothing to slice (and a rank-0 dynamic_slice
       // prints in a form no parser reads back); the tensor is the value.
       if (startIndices.empty())
         newVal = inputTen.getType() == T
                      ? inputTen
-                     : stablehlo::ReshapeOpCreate(builder, loc, inputTen,
-                                                  T.getShape());
+                     : stablehlo::ReshapeOpCreate(
+                           builder,
+                           rewriteLocation(op->getLoc(),
+                                           pc.options.strip_llvm_debuginfo),
+                           inputTen, T.getShape());
       else
-        newVal = stablehlo::DynamicSliceOpCreate(builder, loc, inputTen,
-                                                 startIndices, outputShape);
+        newVal = stablehlo::DynamicSliceOpCreate(
+            builder,
+            rewriteLocation(op->getLoc(), pc.options.strip_llvm_debuginfo),
+            inputTen, startIndices, sliceShape);
+      if (sliceShape != outputShape) {
+        SmallVector<int64_t> zeros(outputShape.size(), 0);
+        auto zeroTy = RankedTensorType::get({}, inTy.getElementType());
+        Value zero = stablehlo::ConstantOp::create(
+            builder,
+            rewriteLocation(op->getLoc(), pc.options.strip_llvm_debuginfo),
+            zeroTy, cast<ElementsAttr>(makeAttr(zeroTy, 0)));
+        newVal = stablehlo::PadOp::create(
+            builder,
+            rewriteLocation(op->getLoc(), pc.options.strip_llvm_debuginfo),
+            newVal, zero, padLow, padHigh, zeros);
+      }
     } else {
       bool needSlice = false;
       bool needPad = false;
