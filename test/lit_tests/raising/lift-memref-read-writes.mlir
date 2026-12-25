@@ -296,8 +296,8 @@ module {
 
 // -----
 
-// What the branches yield is computed inside them, so that a copy of the
-// conditional behind the store has nothing to yield: the load stays as it is.
+// What the branches yield is computed inside them, so that the copy behind the
+// store holds the branches' operations as well as their yields.
 
 module {
   func.func @yields_inside_branches(%m: memref<8xf64>, %out: memref<8xf64> {llvm.noalias}, %p: i1) {
@@ -320,15 +320,84 @@ module {
 
 // CHECK-LABEL: func.func @yields_inside_branches(
 // CHECK: affine.for %[[I:.+]] = 1 to 5 {
-// CHECK-NEXT: %[[IDX:.+]] = scf.if %arg2 -> (index) {
-// CHECK-NEXT: scf.yield %[[I]]
+// CHECK-NEXT: affine.store %{{.+}}, %arg0[%[[I]]]
+// CHECK-NEXT: %[[R:.+]]:2 = scf.if %arg2 -> (index, f64) {
+// CHECK-NEXT: %[[T:.+]] = affine.load %arg0[%[[I]]]
+// CHECK-NEXT: scf.yield %[[I]], %[[T]]
 // CHECK-NEXT: } else {
 // CHECK-NEXT: arith.subi
-// CHECK-NEXT: scf.yield
+// CHECK-NEXT: %[[E:.+]] = affine.load %arg0[%[[I]] - 1]
+// CHECK-NEXT: scf.yield %{{.+}}, %[[E]]
 // CHECK-NEXT: }
+// CHECK-NEXT: affine.store %[[R]]#1, %arg1[%[[I]]]
+
+// -----
+
+// The same, with the conditional's result first used by an addition.
+
+module {
+  func.func @yields_inside_branches_then_added(%m: memref<8xf64>, %out: memref<8xf64> {llvm.noalias}, %p: i1, %k: index) {
+    %c1 = arith.constant 1 : index
+    %c7 = arith.constant 7.0 : f64
+    affine.for %i = 1 to 5 {
+      %r = scf.if %p -> (index) {
+        scf.yield %i : index
+      } else {
+        %im1 = arith.subi %i, %c1 : index
+        scf.yield %im1 : index
+      }
+      %idx = arith.addi %r, %k : index
+      affine.store %c7, %m[%i] : memref<8xf64>
+      %v = memref.load %m[%idx] : memref<8xf64>
+      affine.store %v, %out[%i] : memref<8xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @yields_inside_branches_then_added(
+// CHECK: affine.for %[[I:.+]] = 1 to 5 {
 // CHECK-NEXT: affine.store %{{.+}}, %arg0[%[[I]]]
+// CHECK-NEXT: %[[R:.+]]:2 = scf.if %arg2 -> (index, f64) {
+// CHECK-NEXT: %[[T:.+]] = affine.load %arg0[%[[I]] + symbol(%arg3)]
+// CHECK-NEXT: scf.yield %[[I]], %[[T]]
+// CHECK-NEXT: } else {
+// CHECK-NEXT: arith.subi
+// CHECK-NEXT: %[[E:.+]] = affine.load %arg0[%[[I]] + symbol(%arg3) - 1]
+// CHECK-NEXT: scf.yield %{{.+}}, %[[E]]
+// CHECK-NEXT: }
+// CHECK-NEXT: affine.store %[[R]]#1, %arg1[%[[I]]]
+
+// -----
+
+// The branches load what they yield, which a copy cannot do a second time:
+// the load stays as it is.
+
+module {
+  func.func @branches_load_what_they_yield(%m: memref<8xf64>, %k: memref<8xindex> {llvm.noalias}, %out: memref<8xf64> {llvm.noalias}, %p: i1) {
+    %c7 = arith.constant 7.0 : f64
+    affine.for %i = 1 to 5 {
+      %idx = scf.if %p -> (index) {
+        %a = affine.load %k[%i] : memref<8xindex>
+        scf.yield %a : index
+      } else {
+        %b = affine.load %k[%i - 1] : memref<8xindex>
+        scf.yield %b : index
+      }
+      affine.store %c7, %m[%i] : memref<8xf64>
+      %v = memref.load %m[%idx] : memref<8xf64>
+      affine.store %v, %out[%i] : memref<8xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @branches_load_what_they_yield(
+// CHECK: affine.for %[[I:.+]] = 1 to 5 {
+// CHECK-NEXT: %[[IDX:.+]] = scf.if %arg3 -> (index) {
+// CHECK: affine.store %{{.+}}, %arg0[%[[I]]]
 // CHECK-NEXT: %[[V:.+]] = memref.load %arg0[%[[IDX]]]
-// CHECK-NEXT: affine.store %[[V]], %arg1[%[[I]]]
+// CHECK-NEXT: affine.store %[[V]], %arg2[%[[I]]]
 
 // -----
 
