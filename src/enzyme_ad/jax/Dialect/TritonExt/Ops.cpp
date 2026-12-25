@@ -11,6 +11,15 @@
 namespace mlir {
 namespace enzymexla {
 
+LogicalResult triton_ext::LogSoftmaxOp::verify() {
+  auto type = getInput().getType();
+  if (type.getEncoding() || !type.hasStaticShape())
+    return emitOpError("requires a static tensor without a layout");
+  if (getAxis() >= static_cast<unsigned>(type.getRank()))
+    return emitOpError("axis must be within the input rank");
+  return success();
+}
+
 LogicalResult triton_ext::TritonCallOp::verify() {
   return verifyResultsAliasOperands(getOperation(), getOutputOperandAliases(),
                                     getInputs().size());

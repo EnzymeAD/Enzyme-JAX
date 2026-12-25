@@ -1,6 +1,8 @@
 // REQUIRES: triton
-// RUN: enzymexlamlir-opt %s --enzyme-triton-opt | FileCheck %s --check-prefix=STRICT --implicit-check-not=ignore_derivatives
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt | FileCheck %s --check-prefix=STRICT --implicit-check-not=ignore_derivatives --implicit-check-not=log_softmax
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="detach-softmax-shift=true" | FileCheck %s --check-prefix=PRE
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="detach-softmax-shift=true" --enzyme-wrap="infn=normalize outfn=diff argTys=enzyme_dup,enzyme_dupnoneed mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt | FileCheck %s --check-prefix=REV --implicit-check-not=ignore_derivatives --implicit-check-not=log_softmax --implicit-check-not=arith.divf --implicit-check-not=arith.cmpf
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="detach-softmax-shift=true" --enzyme-wrap="infn=normalize outfn=diff argTys=enzyme_dup,enzyme_dup mode=ForwardMode" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt | FileCheck %s --check-prefix=FWD --implicit-check-not=ignore_derivatives --implicit-check-not=log_softmax --implicit-check-not=arith.divf --implicit-check-not=arith.cmpf
 
 // The two axes in one iteration of FLA Sinkhorn.
 // STRICT-LABEL: tt.func public @normalize(
@@ -8,10 +10,50 @@
 // STRICT: math.log2
 // PRE-LABEL: tt.func public @normalize(
 // PRE: enzyme.ignore_derivatives
-// PRE: math.log2
+// PRE: enzymexla_tt_ext.log_softmax {{.*}} <axis = 0, base2 = true>
 // PRE: enzyme.ignore_derivatives
-// PRE: math.log2
+// PRE: enzymexla_tt_ext.log_softmax {{.*}} <axis = 1, base2 = true>
 
+// J dx = dx - sum(exp2(y) * dx).
+// FWD-LABEL: tt.func private @diff(
+// FWD: scf.for
+// FWD: math.log2
+// FWD: %[[Y:.*]] = arith.subf
+// FWD: %[[P:.*]] = math.exp2 %[[Y]]
+// FWD: %[[DX:.*]] = arith.mulf %[[P]], %[[SEED:.*]] :
+// FWD: "tt.reduce"(%[[DX]]) <{axis = 0
+// FWD: %[[NEXT:.*]] = arith.subf %[[SEED]],
+// FWD: math.log2
+// FWD: %[[Y2:.*]] = arith.subf
+// FWD: %[[P2:.*]] = math.exp2 %[[Y2]]
+// FWD: %[[DX2:.*]] = arith.mulf %[[P2]], %[[NEXT]]
+// FWD: "tt.reduce"(%[[DX2]]) <{axis = 1
+// FWD: arith.subf %[[NEXT]],
+
+// J^T dy = dy - exp2(y) * sum(dy). Traverse the two axes in reverse.
+// REV-LABEL: tt.func private @diff(
+// REV-COUNT-2: memref.alloc() : memref<20xtensor<4x4xf32>>
+// REV: scf.for
+// REV: math.log2
+// REV: %[[COL:.*]] = arith.subf
+// REV: memref.store %[[COL]], %[[T0:[a-zA-Z_0-9]+]][
+// REV: math.log2
+// REV: %[[ROW:.*]] = arith.subf
+// REV: memref.store %[[ROW]], %[[T1:[a-zA-Z_0-9]+]][
+// REV: scf.for
+// REV-DAG: %[[C:.*]] = memref.load %[[T0]][
+// REV-DAG: %[[R:.*]] = memref.load %[[T1]][
+// REV-NOT: math.log2
+// REV: %[[PR:.*]] = math.exp2 %[[R]]
+// REV: "tt.reduce"(%[[DY:.*]]) <{axis = 1
+// REV: %[[PROD:.*]] = arith.mulf %[[PR]],
+// REV: %[[STEP:.*]] = arith.subf %[[DY]], %[[PROD]]
+// REV-NOT: math.log2
+// REV: %[[PC:.*]] = math.exp2 %[[C]]
+// REV: "tt.reduce"(%[[STEP]]) <{axis = 0
+// REV: %[[PROD2:.*]] = arith.mulf %[[PC]],
+// REV: %[[RESULT:.*]] = arith.subf %[[STEP]], %[[PROD2]]
+// REV: scf.yield %[[RESULT]]
 tt.func public @normalize(%x: !tt.ptr<f32>, %out: !tt.ptr<f32>) {
   %zero = arith.constant 0 : i32
   %one = arith.constant 1 : i32
@@ -70,6 +112,7 @@ tt.func public @normalize(%x: !tt.ptr<f32>, %out: !tt.ptr<f32>) {
 // weights still needs the shift derivative.
 // PRE-LABEL: tt.func @mismatched_axis(
 // PRE-NOT: enzyme.ignore_derivatives
+// PRE-NOT: enzymexla_tt_ext.log_softmax
 // PRE: tt.return
 tt.func @mismatched_axis(%x: tensor<4x4xf32>) -> tensor<4x4xf32> {
   %max = "tt.reduce"(%x) <{axis = 0 : i32}> ({
@@ -95,6 +138,7 @@ tt.func @mismatched_axis(%x: tensor<4x4xf32>) -> tensor<4x4xf32> {
 
 // PRE-LABEL: tt.func @exposed_weights(
 // PRE-NOT: enzyme.ignore_derivatives
+// PRE-NOT: enzymexla_tt_ext.log_softmax
 // PRE: tt.return
 tt.func @exposed_weights(%x: tensor<8xf32>) -> (tensor<8xf32>, tensor<8xf32>) {
   %max = "tt.reduce"(%x) <{axis = 0 : i32}> ({
