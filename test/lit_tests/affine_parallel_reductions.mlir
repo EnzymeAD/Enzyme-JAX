@@ -177,14 +177,15 @@ module {
     return
   }
 
-// Together the addresses depend on all dimensions, which leaves none to an
-// inner loop.
+// Together the addresses depend on all dimensions: the loop reduces for the
+// fewer addresses, those of %a.
 
 // CHECK-LABEL:   func.func @partial_accumulations_all_dims(
-// CHECK:           affine.parallel (%[[I:.*]], %[[J:.*]]) = (0, 0) to (32, 64) {
-// CHECK-NOT:         affine.parallel
-// CHECK:             enzyme.affine_atomic_rmw addf %{{.*}}, %{{.*}}, ({{.*}}) [%[[I]]]
-// CHECK:             enzyme.affine_atomic_rmw addf %{{.*}}, %{{.*}}, ({{.*}}) [%[[J]]]
+// CHECK-SAME:      %{{.*}}: memref<32x64xf32>, %[[A:.*]]: memref<32xf32>, %[[B:.*]]: memref<64xf32>)
+// CHECK:           affine.parallel (%[[I:.*]]) = (0) to (32) {
+// CHECK:             %[[RED:.*]] = affine.parallel (%[[J:.*]]) = (0) to (64) reduce ("addf") -> (f32) {
+// CHECK:               enzyme.affine_atomic_rmw addf %{{.*}}, %[[B]], ({{.*}}) [%[[J]]]
+// CHECK:             enzyme.affine_atomic_rmw addf %[[RED]], %[[A]], ({{.*}}) [%[[I]]]
   func.func @partial_accumulations_all_dims(%arr: memref<32x64xf32>, %a: memref<32xf32>, %b: memref<64xf32>) {
     affine.parallel (%i, %j) = (0, 0) to (32, 64) {
       %v = affine.load %arr[%i, %j] : memref<32x64xf32>
@@ -252,6 +253,37 @@ module {
     affine.parallel (%i) = (0) to (128) {
       %v = affine.load %arr[%i] : memref<128xindex>
       %r = enzyme.affine_atomic_rmw addi %v, %acc, (#map) [] monotonic : (index, memref<index>) -> index
+    }
+    return
+  }
+
+// An inner loop that reduces for %a too would have 8 iterations. The one for
+// %b only has 512.
+
+// CHECK-LABEL:   func.func @partial_accumulations_small_inner(
+// CHECK-SAME:      %{{.*}}: memref<32x64x8xf32>, %[[A:.*]]: memref<32x64xf32>, %[[B:.*]]: memref<32xf32>)
+// CHECK:           affine.parallel (%[[I:.*]]) = (0) to (32) {
+// CHECK:             %[[RED:.*]] = affine.parallel (%[[J:.*]], %{{.*}}) = (0, 0) to (64, 8) reduce ("addf") -> (f32) {
+// CHECK:               enzyme.affine_atomic_rmw addf %{{.*}}, %[[A]], ({{.*}}) [%[[I]], %[[J]]]
+// CHECK:             enzyme.affine_atomic_rmw addf %[[RED]], %[[B]], ({{.*}}) [%[[I]]]
+  func.func @partial_accumulations_small_inner(%arr: memref<32x64x8xf32>, %a: memref<32x64xf32>, %b: memref<32xf32>) {
+    affine.parallel (%i, %j, %k) = (0, 0, 0) to (32, 64, 8) {
+      %v = affine.load %arr[%i, %j, %k] : memref<32x64x8xf32>
+      %r0 = enzyme.affine_atomic_rmw addf %v, %a, (affine_map<(d0, d1) -> (d0, d1)>) [%i, %j] monotonic : (f32, memref<32x64xf32>) -> f32
+      %r1 = enzyme.affine_atomic_rmw addf %v, %b, (#map1) [%i] monotonic : (f32, memref<32xf32>) -> f32
+    }
+    return
+  }
+
+// A small inner loop is still better than none.
+
+// CHECK-LABEL:   func.func @partial_accumulation_only_small_inner(
+// CHECK:           affine.parallel (%{{.*}}, %{{.*}}) = (0, 0) to (32, 64) {
+// CHECK:             affine.parallel (%{{.*}}) = (0) to (8) reduce ("addf") -> (f32) {
+  func.func @partial_accumulation_only_small_inner(%arr: memref<32x64x8xf32>, %a: memref<32x64xf32>) {
+    affine.parallel (%i, %j, %k) = (0, 0, 0) to (32, 64, 8) {
+      %v = affine.load %arr[%i, %j, %k] : memref<32x64x8xf32>
+      %r = enzyme.affine_atomic_rmw addf %v, %a, (affine_map<(d0, d1) -> (d0, d1)>) [%i, %j] monotonic : (f32, memref<32x64xf32>) -> f32
     }
     return
   }

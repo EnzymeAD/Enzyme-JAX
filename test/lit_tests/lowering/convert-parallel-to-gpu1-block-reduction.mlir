@@ -166,13 +166,13 @@ func.func @nested_reduction(%a: memref<4x128x128xf32>, %rows: memref<138xf32>) {
   return
 }
 
-// The inner loop does not fill a warp: the blocks also take %j, and each
-// thread accumulates on its own.
+// The inner loop does not fill a warp: each thread runs all of it.
 
 // BLOCK256-LABEL: func.func @nested_reduction_small(
 // BLOCK256:         gpu.launch
 // BLOCK256-NOT:       gpu.all_reduce
-// BLOCK256:           enzyme.atomic_rmw addf
+// BLOCK256:           %[[R:.+]] = scf.for
+// BLOCK256:           enzyme.atomic_rmw addf %[[R]]
 // BLOCK256:           gpu.terminator
 func.func @nested_reduction_small(%a: memref<4x128x4xf32>, %rows: memref<138xf32>) {
   %c0 = arith.constant 0 : index
@@ -186,6 +186,41 @@ func.func @nested_reduction_small(%a: memref<4x128x4xf32>, %rows: memref<138xf32
     scf.parallel (%i, %j) = (%c0, %c0) to (%c4, %c128) step (%c1, %c1) {
       %r = scf.parallel (%k) = (%c0) to (%n) step (%c1) init (%init) -> f32 {
         %v = memref.load %a[%i, %j, %k] : memref<4x128x4xf32>
+        scf.reduce(%v : f32) {
+        ^bb0(%x: f32, %y: f32):
+          %s = arith.addf %x, %y : f32
+          scf.reduce.return %s : f32
+        }
+      }
+      %row = arith.addi %j, %c5 : index
+      %old = enzyme.atomic_rmw addf %r, %rows[%row] monotonic : (f32, memref<138xf32>) -> f32
+      scf.reduce
+    }
+    "enzymexla.polygeist_yield"() : () -> ()
+  }) : (index, index, index, index, index, index) -> index
+  return
+}
+
+// There is less than a warp of outer iterations: the threads share the inner
+// loop too, and accumulate on their own.
+
+// BLOCK256-LABEL: func.func @nested_reduction_few(
+// BLOCK256:         gpu.launch
+// BLOCK256-NOT:       scf.for
+// BLOCK256-NOT:       gpu.all_reduce
+// BLOCK256:           enzyme.atomic_rmw addf
+// BLOCK256:           gpu.terminator
+func.func @nested_reduction_few(%a: memref<4x4x4xf32>, %rows: memref<138xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c4 = arith.constant 4 : index
+  %c5 = arith.constant 5 : index
+  %n = arith.constant 4 : index
+  %init = arith.constant 0.000000e+00 : f32
+  %0 = "enzymexla.gpu_wrapper"(%c1, %c1, %c1, %c1, %c1, %c1) ({
+    scf.parallel (%i, %j) = (%c0, %c0) to (%c4, %c4) step (%c1, %c1) {
+      %r = scf.parallel (%k) = (%c0) to (%n) step (%c1) init (%init) -> f32 {
+        %v = memref.load %a[%i, %j, %k] : memref<4x4x4xf32>
         scf.reduce(%v : f32) {
         ^bb0(%x: f32, %y: f32):
           %s = arith.addf %x, %y : f32

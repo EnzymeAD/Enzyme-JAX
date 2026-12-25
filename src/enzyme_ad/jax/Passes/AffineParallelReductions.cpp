@@ -23,6 +23,7 @@
 
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/Support/DebugLog.h"
+#include "llvm/Support/MathExtras.h"
 
 #define DEBUG_TYPE "affine-parallel-reductions"
 
@@ -253,6 +254,10 @@ struct SplitPartialReductions
     : public OpRewritePattern<affine::AffineParallelOp> {
   using OpRewritePattern<affine::AffineParallelOp>::OpRewritePattern;
 
+  /// The size of an inner loop that is worth leaving accumulations out of it.
+  /// It fills a warp of a GPU.
+  static constexpr uint64_t MIN_INNER_ITERATIONS = 32;
+
   /// An accumulation, and the dimensions of the loop its address depends on.
   struct Accumulation {
     enzyme::AffineAtomicRMWOp op;
@@ -276,6 +281,48 @@ struct SplitPartialReductions
         return std::nullopt;
     }
     return result;
+  }
+
+  /// If the inner loop over the dimensions that no accumulation depends on
+  /// would be small, keeps the accumulations into the fewest addresses, for
+  /// which iterations contend the most, that leave a larger one.
+  static void
+  selectAccumulations(affine::AffineParallelOp parallelOp,
+                      SmallVectorImpl<Accumulation> &accumulations) {
+    std::optional<SmallVector<int64_t, 8>> ranges =
+        parallelOp.getConstantRanges();
+    if (!ranges)
+      return;
+    // Counts the iterations over the dimensions `dims` has set to `value`.
+    auto countIterations = [&](const llvm::SmallBitVector &dims, bool value) {
+      uint64_t count = 1;
+      for (auto [dim, range, step] :
+           llvm::enumerate(*ranges, parallelOp.getSteps()))
+        if (dims[dim] == value)
+          count = llvm::SaturatingMultiply<uint64_t>(
+              count, llvm::divideCeil(std::max<int64_t>(range, 0), step));
+      return count;
+    };
+
+    SmallVector<Accumulation> sorted = llvm::to_vector(accumulations);
+    llvm::stable_sort(
+        sorted, [&](const Accumulation &a, const Accumulation &b) {
+          return countIterations(a.dims, true) < countIterations(b.dims, true);
+        });
+    llvm::SmallBitVector outerDims(parallelOp.getNumDims());
+    SmallPtrSet<Operation *, 8> selected;
+    for (Accumulation &accumulation : sorted) {
+      llvm::SmallBitVector dims = outerDims;
+      dims |= accumulation.dims;
+      if (countIterations(dims, false) < MIN_INNER_ITERATIONS)
+        continue;
+      outerDims = dims;
+      selected.insert(accumulation.op);
+    }
+    if (!selected.empty())
+      llvm::erase_if(accumulations, [&](Accumulation &accumulation) {
+        return !selected.contains(accumulation.op);
+      });
   }
 
   LogicalResult matchAndRewrite(affine::AffineParallelOp parallelOp,
@@ -315,12 +362,11 @@ struct SplitPartialReductions
     dropAccessedInLoop(parallelOp, candidates);
 
     SmallVector<Accumulation> accumulations;
-    for (enzyme::AffineAtomicRMWOp op : candidates) {
+    for (enzyme::AffineAtomicRMWOp op : candidates)
       accumulations.push_back(*getAccumulation(op, parallelOp));
-      outerDims |= accumulations.back().dims;
-    }
-    // TODO: Reduce some of the accumulations if together they are indexed by
-    // all dimensions.
+    selectAccumulations(parallelOp, accumulations);
+    for (const Accumulation &accumulation : accumulations)
+      outerDims |= accumulation.dims;
     if (outerDims.none() || outerDims.all())
       return failure();
 

@@ -683,6 +683,22 @@ static bool isBlockReducible(const char *PATTERN, scf::ParallelOp pop,
   return true;
 }
 
+// TODO this should differ from arch to arch
+static constexpr int WARP_SIZE = 32;
+
+/// Returns the number of iterations of `pop`, or `limit` if it is larger or
+/// not known.
+static int64_t getNumIterations(scf::ParallelOp pop, int64_t limit) {
+  int64_t iterations = 1;
+  for (Value bound : pop.getUpperBound()) {
+    std::optional<int64_t> cst = getConstantInteger(bound);
+    if (!cst)
+      return limit;
+    iterations = std::min(iterations * std::min(*cst, limit), limit);
+  }
+  return iterations;
+}
+
 /// Returns the value `memory`, a memref or pointer, is a view of.
 static Value getViewedMemory(Value memory) {
   while (Operation *def = memory.getDefiningOp()) {
@@ -742,6 +758,11 @@ static scf::ParallelOp getBlockReducedLoop(const char *PATTERN,
   }
   if (!inner || inner.getNumResults() == 0 ||
       !isBlockReducible(PATTERN, inner, /*nested=*/true))
+    return nullptr;
+  // Threads that each run a small inner loop do fewer atomics than a block
+  // whose threads accumulate on their own, if there is work for enough of them.
+  if (getNumIterations(inner, WARP_SIZE) < WARP_SIZE &&
+      getNumIterations(pop, WARP_SIZE) == WARP_SIZE)
     return nullptr;
   // A block accumulates before others run iterations of the same inner loop.
   if (usesAccumulatedMemoryOrBarrier(inner))
@@ -1066,7 +1087,6 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
 
   // TODO this should differ from arch to arch
   const unsigned MAX_GPU_THREADS = 1024;
-  const int WARP_SIZE = 32;
 
   const std::vector<unsigned> ALTERNATIVE_KERNEL_BLOCK_SIZES = {
       32 * 1, 32 * 2, 32 * 4, 32 * 8, 32 * 16, 32 * 32};
