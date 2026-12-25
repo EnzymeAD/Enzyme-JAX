@@ -423,6 +423,7 @@ cc_library(
         ":BlockOpOrder",
         ":TransformOpsImplIncGen",
         ":TransformOpsIncGen",
+        ":TritonExtDialect",
         ":TritonTransformOpsIncGen",
         ":XLADerivatives",
         "@enzyme//:EnzymeMLIR",
