@@ -11,8 +11,9 @@
 // Opaque C++ runtime handle managed by reactantXLAInit and reactantXLADeInit.
 struct LinkableRuntime;
 
-// Opaque PJRT C-API plugin function table.
+// Opaque PJRT C-API plugin function table and attribute entry.
 struct PJRT_Api;
+struct PJRT_NamedValue;
 
 // Minimal MLIR C-API opaque handle structs matching upstream C-API layout.
 struct MlirContext {
@@ -310,6 +311,12 @@ void ClientGetDevices(void *client, void **out_devices);
 void ClientGetAddressableDevices(void *client, void **out_devices);
 void *DeviceToClient(void *device);
 bool pjrt_device_is_addressable(void *device);
+int pjrt_device_process_index(void *device);
+size_t pjrt_device_get_attributes_size(void *device);
+size_t pjrt_device_get_attributes(void *device, PJRT_NamedValue *attributes,
+                                  size_t max_attributes);
+bool pjrt_device_get_attribute(void *device, const char *name, size_t name_size,
+                               PJRT_NamedValue *out_attribute);
 int64_t PjRtDeviceGetLocalDeviceId(void *device);
 int64_t PjRtDeviceGetGlobalDeviceId(void *device);
 int64_t PjRtDeviceGetLocalHardwareId(void *device);
@@ -378,6 +385,10 @@ void XLAExecute(void *executable, int num_arguments, void **arguments,
                 uint8_t *futures, void **future_results);
 
 // IFRT client, device, memory, array, and execution C ABI (API.cpp).
+void *ifrt_pjrt_make_client_with_default_kv_store(
+    void *pjrt_client, int node_id, int num_nodes,
+    void *distributed_runtime_client, const char **error,
+    const char *key_prefix);
 void *ifrt_make_pjrt_cpu_client(uint8_t asynchronous, int node_id,
                                 int num_nodes, void *distributed_runtime_client,
                                 const char **error);
@@ -398,6 +409,12 @@ int64_t ifrt_DeviceGetGlobalDeviceId(void *device);
 const char *ifrt_DeviceGetKind(void *device);
 void *ifrt_DeviceToClient(void *device);
 bool ifrt_DeviceIsAddressable(void *device);
+int ifrt_DeviceGetProcessIndex(void *device);
+size_t ifrt_DeviceGetAttributesSize(void *device);
+size_t ifrt_DeviceGetAttributes(void *device, PJRT_NamedValue *attributes,
+                                size_t max_attributes);
+bool ifrt_DeviceGetAttribute(void *device, const char *name, size_t name_size,
+                             PJRT_NamedValue *out_attribute);
 int64_t ifrt_DeviceGetLocalHardwareId(void *device);
 void *ifrt_DeviceGetDefaultMemory(void *device);
 void **ifrt_DeviceGetMemories(void *device, int32_t *num_memories);

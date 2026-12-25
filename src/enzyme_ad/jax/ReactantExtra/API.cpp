@@ -5,8 +5,10 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 // AddressReservation.cpp; reserves inaccessible address ranges used as opaque
@@ -114,6 +116,7 @@ void reactantReleaseAddressRange(void *base, size_t nbytes);
 #include "xla/pjrt/plugin/xla_gpu/xla_gpu_client_options.h"
 #include "xla/pjrt/plugin/xla_gpu/xla_gpu_pjrt_client.h"
 #endif
+#include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_cpu_internal.h"
 #include "xla/pjrt/c_api_client/pjrt_c_api_client.h"
 #include "xla/pjrt/pjrt_api.h"
@@ -910,6 +913,100 @@ REACTANT_ABI void ClientGetAddressableDevices(PjRtClient *client,
   for (int i = 0; i < span.size(); i++) {
     out_devices[i] = span[i];
   }
+}
+
+struct NamedValueSetter {
+  PJRT_NamedValue &out;
+
+  void operator()(const std::string &value) const {
+    out.type = PJRT_NamedValue_kString;
+    out.string_value = value.c_str();
+    out.value_size = value.size();
+  }
+  void operator()(bool value) const {
+    out.type = PJRT_NamedValue_kBool;
+    out.bool_value = value;
+    out.value_size = 1;
+  }
+  void operator()(int64_t value) const {
+    out.type = PJRT_NamedValue_kInt64;
+    out.int64_value = value;
+    out.value_size = 1;
+  }
+  void operator()(const std::vector<int64_t> &value) const {
+    out.type = PJRT_NamedValue_kInt64List;
+    out.int64_array_value = value.empty() ? nullptr : value.data();
+    out.value_size = value.size();
+  }
+  void operator()(float value) const {
+    out.type = PJRT_NamedValue_kFloat;
+    out.float_value = value;
+    out.value_size = 1;
+  }
+  template <typename Wrapper> void operator()(const Wrapper &wrapper) const {
+    (*this)(wrapper.value);
+  }
+};
+
+// Populates `out` with pointers borrowed from `key` and `value` (valid for the
+// lifetime of the owning device).
+template <typename ValueVariant>
+static void fillDeviceAttribute(PJRT_NamedValue &out, const std::string &key,
+                                const ValueVariant &value) {
+  out = {};
+  out.struct_size = PJRT_NamedValue_STRUCT_SIZE;
+  out.name = key.c_str();
+  out.name_size = key.size();
+  std::visit(NamedValueSetter{out}, value);
+}
+
+REACTANT_ABI int pjrt_device_process_index(PjRtDevice *device) {
+  return device->process_index();
+}
+
+REACTANT_ABI size_t pjrt_device_get_attributes_size(PjRtDevice *device) {
+  return device->Attributes().size();
+}
+
+// Fills up to `max_attributes` entries of the caller-allocated `attributes`
+// array with borrowed views into `device->Attributes()` and returns the total
+// number of attributes on `device`.
+REACTANT_ABI size_t pjrt_device_get_attributes(PjRtDevice *device,
+                                               PJRT_NamedValue *attributes,
+                                               size_t max_attributes) {
+  const auto &attribute_map = device->Attributes();
+  if (attributes != nullptr && max_attributes > 0) {
+    size_t index = 0;
+    for (const auto &[key, value] : attribute_map) {
+      if (index >= max_attributes) {
+        break;
+      }
+      fillDeviceAttribute(attributes[index], key, value);
+      ++index;
+    }
+  }
+  return attribute_map.size();
+}
+
+// Looks up a single attribute by name. Returns true if present, and if
+// `out_attribute` is non-null populates it with borrowed views into
+// `device->Attributes()`.
+REACTANT_ABI bool pjrt_device_get_attribute(PjRtDevice *device,
+                                            const char *name, size_t name_size,
+                                            PJRT_NamedValue *out_attribute) {
+  if (name == nullptr && name_size > 0) {
+    return false;
+  }
+  const auto &attribute_map = device->Attributes();
+  std::string_view target(name != nullptr ? name : "", name_size);
+  auto it = attribute_map.find(target);
+  if (it == attribute_map.end()) {
+    return false;
+  }
+  if (out_attribute != nullptr) {
+    fillDeviceAttribute(*out_attribute, it->first, it->second);
+  }
+  return true;
 }
 
 struct JLAllocatorStats {
@@ -2862,6 +2959,66 @@ REACTANT_ABI ifrt::Client *ifrt_DeviceToClient(ifrt::Device *device) {
 
 REACTANT_ABI bool ifrt_DeviceIsAddressable(ifrt::Device *device) {
   return device->IsAddressable();
+}
+
+REACTANT_ABI int ifrt_DeviceGetProcessIndex(ifrt::Device *device) {
+  return device->ProcessIndex();
+}
+
+REACTANT_ABI size_t ifrt_DeviceGetAttributesSize(ifrt::Device *device) {
+  return device->Attributes().size();
+}
+
+struct FillIfrtDeviceAttributes {
+  PJRT_NamedValue *attributes;
+  size_t max_attributes;
+  size_t count;
+
+  void operator()(const std::string &key,
+                  const ifrt::AttributeMap::Value &value) {
+    if (attributes != nullptr && count < max_attributes) {
+      fillDeviceAttribute(attributes[count], key, value);
+    }
+    ++count;
+  }
+};
+
+REACTANT_ABI size_t ifrt_DeviceGetAttributes(ifrt::Device *device,
+                                             PJRT_NamedValue *attributes,
+                                             size_t max_attributes) {
+  FillIfrtDeviceAttributes filler{attributes, max_attributes, 0};
+  device->Attributes().ForEach(filler);
+  return filler.count;
+}
+
+struct FindIfrtDeviceAttribute {
+  std::string_view target;
+  PJRT_NamedValue *out_attribute;
+  bool found;
+
+  void operator()(const std::string &key,
+                  const ifrt::AttributeMap::Value &value) {
+    if (found || key != target) {
+      return;
+    }
+    if (out_attribute != nullptr) {
+      fillDeviceAttribute(*out_attribute, key, value);
+    }
+    found = true;
+  }
+};
+
+REACTANT_ABI bool ifrt_DeviceGetAttribute(ifrt::Device *device,
+                                          const char *name, size_t name_size,
+                                          PJRT_NamedValue *out_attribute) {
+  if (name == nullptr && name_size > 0) {
+    return false;
+  }
+  FindIfrtDeviceAttribute finder{
+      std::string_view(name != nullptr ? name : "", name_size), out_attribute,
+      false};
+  device->Attributes().ForEach(finder);
+  return finder.found;
 }
 
 REACTANT_ABI int64_t ifrt_DeviceGetLocalHardwareId(ifrt::Device *device) {
