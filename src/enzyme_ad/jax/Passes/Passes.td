@@ -1856,8 +1856,11 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     and can overflow or underflow a narrowed FP32 operand.
 
     Before AD, optionally detach the common maximum of a finite softmax
-    or log-softmax along the normalization axis. This may change derivative
-    rounding. Run remove-unnecessary-enzyme-ops after AD to clean up the marker.
+    or log-softmax along the normalization axis. For FP32 log-softmax
+    (natural or base two), differentiate the normalized result directly.
+    This may change derivative rounding. After AD run
+    remove-unnecessary-enzyme-ops and enzyme-triton-opt without
+    detach-softmax-shift to restore ordinary Triton operations.
   }];
   let dependentDialects = ["mlir::enzyme::EnzymeDialect", "gpu::GPUDialect"];
   let options = [

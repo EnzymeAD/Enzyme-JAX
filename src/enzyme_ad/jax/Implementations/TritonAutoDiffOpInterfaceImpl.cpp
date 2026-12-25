@@ -23,12 +23,15 @@
 #include "Enzyme/MLIR/Interfaces/GradientUtilsReverse.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
+#include "src/enzyme_ad/jax/Dialect/TritonExt/Dialect.h"
 #include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
+#include "src/enzyme_ad/jax/Implementations/TritonReductionUtils.h"
 #include "src/enzyme_ad/jax/Implementations/XLADerivatives.h"
 
 using namespace mlir;
@@ -176,26 +179,90 @@ static bool isHandle(Type type) {
   return isa<triton::PointerType, triton::TensorDescType>(type);
 }
 
-static Value sum(OpBuilder &b, Location loc, Value value, unsigned axis) {
-  auto reduce = triton::ReduceOp::create(b, loc, ValueRange{value}, axis);
-  auto *block = new Block();
-  reduce.getRegion().push_back(block);
-  auto elem = cast<RankedTensorType>(value.getType()).getElementType();
-  block->addArguments({elem, elem}, {loc, loc});
-  OpBuilder body = OpBuilder::atBlockBegin(block);
-  Value result = arith::AddFOp::create(body, loc, block->getArgument(0),
-                                       block->getArgument(1));
-  triton::ReduceReturnOp::create(body, loc, ValueRange{result});
-  return reduce->getResult(0);
+using triton_detail::expandReduction;
+using triton_detail::sum;
+using LogSoftmaxOp = enzymexla::triton_ext::LogSoftmaxOp;
+
+// The log and exponential base factors cancel. Both modes need only the
+// normalized result, including when Enzyme must tape it across a loop.
+static Value logSoftmaxGradient(OpBuilder &b, LogSoftmaxOp op,
+                                MGradientUtils *g, Value y, Value seed,
+                                bool reverse) {
+  Location loc = op.getLoc();
+  Value p;
+  if (op.getBase2())
+    p = math::Exp2Op::create(b, loc, y);
+  else
+    p = math::ExpOp::create(b, loc, y);
+  p = g->broadcastToWidth(b, loc, p);
+  auto type = cast<RankedTensorType>(seed.getType());
+  unsigned axis = op.getAxis() + (g->width != 1);
+  auto weight = [&](Value v) -> Value {
+    Value product = arith::MulFOp::create(b, loc, p, v);
+    if (!g->strongZero)
+      return product;
+    Value z = zero(b, loc, type);
+    Value inactive =
+        arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OEQ, v, z);
+    return arith::SelectOp::create(b, loc, inactive, z, product);
+  };
+  // J dx = dx - sum(p * dx), J^T dy = dy - p * sum(dy).
+  Value total = sum(b, loc, reverse ? seed : weight(seed), axis);
+  Value correction = expandReduction(b, loc, total, type, axis);
+  return arith::SubFOp::create(b, loc, seed,
+                               reverse ? weight(correction) : correction);
 }
 
-static Value expandReduction(OpBuilder &b, Location loc, Value value,
-                             RankedTensorType target, unsigned axis) {
-  if (!isa<RankedTensorType>(value.getType()))
-    return triton::SplatOp::create(b, loc, target, value);
-  value = triton::ExpandDimsOp::create(b, loc, value, axis);
-  return triton::BroadcastOp::create(b, loc, target, value);
-}
+struct LogSoftmaxFwd
+    : AutoDiffOpInterface::ExternalModel<LogSoftmaxFwd, LogSoftmaxOp> {
+  LogicalResult createForwardModeTangent(Operation *orig, OpBuilder &b,
+                                         MGradientUtils *g) const {
+    auto op = cast<LogSoftmaxOp>(orig);
+    if (g->isConstantValue(op.getResult()))
+      return success();
+    Value y = g->getNewFromOriginal(op.getResult());
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPointAfter(y.getDefiningOp());
+    Value dx = tangent(op.getInput(), b, g);
+    g->setDiffe(op.getResult(),
+                logSoftmaxGradient(b, op, g, y, dx, /*reverse=*/false), b);
+    return success();
+  }
+};
+
+struct LogSoftmaxRev
+    : ReverseAutoDiffOpInterface::ExternalModel<LogSoftmaxRev, LogSoftmaxOp> {
+  LogicalResult createShadowValues(Operation *, OpBuilder &,
+                                   MGradientUtilsReverse *) const {
+    return success();
+  }
+
+  SmallVector<Value> cacheValues(Operation *orig,
+                                 MGradientUtilsReverse *g) const {
+    auto op = cast<LogSoftmaxOp>(orig);
+    if (g->isConstantValue(op.getResult()))
+      return {};
+    Value y = g->getNewFromOriginal(op.getResult());
+    OpBuilder b(y.getDefiningOp());
+    b.setInsertionPointAfter(y.getDefiningOp());
+    return {g->initAndPushCache(y, b)};
+  }
+
+  LogicalResult createReverseModeAdjoint(Operation *orig, OpBuilder &b,
+                                         MGradientUtilsReverse *g,
+                                         SmallVector<Value> caches) const {
+    auto op = cast<LogSoftmaxOp>(orig);
+    if (g->isConstantValue(op.getResult()))
+      return success();
+    Value dy = g->diffe(op.getResult(), b);
+    g->zeroDiffe(op.getResult(), b);
+    Value y = g->popCache(caches.front(), b);
+    if (!g->isConstantValue(op.getInput()))
+      g->addToDiffe(op.getInput(),
+                    logSoftmaxGradient(b, op, g, y, dy, /*reverse=*/true), b);
+    return success();
+  }
+};
 
 // Pointer transformations construct their shadows in the primal sweep. Value
 // transformations instead pull the result adjoint back through the shape map.
@@ -943,6 +1010,10 @@ public:
 
 void mlir::enzyme::registerTritonDialectAutoDiffInterface(
     DialectRegistry &registry) {
+  registry.addExtension(
+      +[](MLIRContext *context, enzymexla::triton_ext::TritonExtDialect *) {
+        LogSoftmaxOp::attachInterface<LogSoftmaxFwd, LogSoftmaxRev>(*context);
+      });
   registry.addExtension(+[](MLIRContext *context, triton::TritonDialect *) {
     context->getOrLoadDialect<scf::SCFDialect>();
     // Prefer the mixed-precision pullback to the generated same-type dot rule.

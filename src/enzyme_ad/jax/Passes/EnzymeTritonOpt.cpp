@@ -21,7 +21,9 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "src/enzyme_ad/jax/Analysis/TritonAtomicAccess.h"
+#include "src/enzyme_ad/jax/Dialect/TritonExt/Dialect.h"
 #include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
+#include "src/enzyme_ad/jax/Implementations/TritonReductionUtils.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeTritonPatterns.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/BitVector.h"
@@ -796,31 +798,34 @@ static bool reduces(tt::ReduceOp reduce, Value input, unsigned axis) {
          block.getTerminator()->getOperand(0) == combine.getResult();
 }
 
+using LogSoftmaxOp = enzymexla::triton_ext::LogSoftmaxOp;
+
 // z - broadcast(log(sum(exp(z)))). Only the normalized result may escape.
 // In particular a separate use of exp(z) still needs the shift derivative.
-static bool matchesLogSoftmax(arith::SubFOp centered, unsigned axis) {
+static arith::SubFOp matchLogSoftmax(arith::SubFOp centered, unsigned axis,
+                                     bool &base2) {
   auto type = dyn_cast<RankedTensorType>(centered.getType());
   if (!type || !type.getElementType().isF32() || type.getEncoding() ||
       !type.hasStaticShape() || !llvm::hasNItems(centered->getUses(), 2))
-    return false;
+    return {};
   arith::SubFOp normalized;
   for (Operation *user : centered->getUsers())
     if (auto sub = dyn_cast<arith::SubFOp>(user))
       normalized = sub;
   if (!normalized || normalized.getRoundingmode() ||
       normalized.getLhs() != centered.getResult())
-    return false;
+    return {};
   unsigned dim;
   Value log = unbroadcast(normalized.getRhs(), dim, /*exclusive=*/true);
   if (!log || !log.hasOneUse() || dim != axis)
-    return false;
+    return {};
   auto *logOp = log.getDefiningOp();
   if (!isa_and_nonnull<math::LogOp, math::Log2Op>(logOp))
-    return false;
-  bool base2 = isa<math::Log2Op>(logOp);
+    return {};
+  base2 = isa<math::Log2Op>(logOp);
   auto sum = logOp->getOperand(0).getDefiningOp<tt::ReduceOp>();
   if (!sum || !sum->hasOneUse() || sum.getNumOperands() != 1)
-    return false;
+    return {};
   Value exp = sum.getOperand(0);
   Operation *expOp = exp.getDefiningOp();
   if (!expOp || !exp.hasOneUse() ||
@@ -828,8 +833,8 @@ static bool matchesLogSoftmax(arith::SubFOp centered, unsigned axis) {
       expOp->getOperand(0) != centered.getResult() ||
       !reduces<arith::AddFOp>(sum, exp, axis) ||
       cast<arith::AddFOp>(sum.getRegion().front().front()).getRoundingmode())
-    return false;
-  return true;
+    return {};
+  return normalized;
 }
 
 static bool matchesSoftmax(arith::SubFOp centered, unsigned axis) {
@@ -861,7 +866,9 @@ struct DetachSoftmaxShift : OpRewritePattern<arith::SubFOp> {
     if (!max || !reduces<arith::MaxNumFOp>(max.getDefiningOp<tt::ReduceOp>(),
                                            centered.getLhs(), axis))
       return failure();
-    if (!matchesLogSoftmax(centered, axis) && !matchesSoftmax(centered, axis))
+    bool base2;
+    auto logSoftmax = matchLogSoftmax(centered, axis, base2);
+    if (!logSoftmax && !matchesSoftmax(centered, axis))
       return failure();
 
     // Detach only this use. A separately returned maximum still needs its AD.
@@ -869,6 +876,38 @@ struct DetachSoftmaxShift : OpRewritePattern<arith::SubFOp> {
         rewriter, centered.getLoc(), shift.getType(), shift);
     rewriter.modifyOpInPlace(
         centered, [&] { centered.getRhsMutable().assign(detached); });
+    if (logSoftmax) {
+      rewriter.setInsertionPoint(logSoftmax);
+      rewriter.replaceOpWithNewOp<LogSoftmaxOp>(
+          logSoftmax, centered.getResult(), axis, base2);
+    }
+    return success();
+  }
+};
+
+// The derivative has been formed. Restore the primal TTIR inside the same
+// loop so the forward sweep retains its original normalization order.
+struct ExpandLogSoftmax : OpRewritePattern<LogSoftmaxOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(LogSoftmaxOp op,
+                                PatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Value x = op.getInput();
+    Value exp;
+    if (op.getBase2())
+      exp = math::Exp2Op::create(rewriter, loc, x);
+    else
+      exp = math::ExpOp::create(rewriter, loc, x);
+    Value total = enzyme::triton_detail::sum(rewriter, loc, exp, op.getAxis());
+    Value log;
+    if (op.getBase2())
+      log = math::Log2Op::create(rewriter, loc, total);
+    else
+      log = math::LogOp::create(rewriter, loc, total);
+    Value expanded = enzyme::triton_detail::expandReduction(
+        rewriter, loc, log, op.getInput().getType(), op.getAxis());
+    rewriter.replaceOpWithNewOp<arith::SubFOp>(op, x, expanded);
     return success();
   }
 };
@@ -1000,6 +1039,8 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
 
   if (options.detachSoftmaxShift)
     enzyme::addDetachSoftmaxShift(patterns);
+  else
+    patterns.add<ExpandLogSoftmax>(patterns.getContext());
 
   return success();
 }
@@ -1107,6 +1148,14 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
 struct EnzymeTritonOptPass final
     : enzyme::impl::EnzymeTritonOptPassBase<EnzymeTritonOptPass> {
   using Base::Base;
+
+#if ENZYME_JAX_ENABLE_TRITON
+  void getDependentDialects(DialectRegistry &registry) const override {
+    Base::getDependentDialects(registry);
+    registry
+        .insert<enzymexla::triton_ext::TritonExtDialect, math::MathDialect>();
+  }
+#endif
 
   void runOnOperation() override {
     enzyme::EnzymeTritonOptPassOptions options;

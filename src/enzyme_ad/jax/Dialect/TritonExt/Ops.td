@@ -3,6 +3,7 @@
 
 include "mlir/IR/SymbolInterfaces.td"
 include "mlir/Interfaces/CallInterfaces.td"
+include "mlir/Interfaces/InferTypeOpInterface.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 
 include "Dialect.td"
@@ -32,6 +33,24 @@ def TritonModuleOp : TritonExtOp<"module", [
     prop-dict attr-dict-with-keyword $bodyRegion
   }];
   // clang-format on
+}
+
+// Like the underlying tt.reduce, this is side-effect free but should not
+// be speculated into the reverse loop by Enzyme's cache minimization.
+def LogSoftmaxOp : TritonExtOp<"log_softmax",
+    [NoMemoryEffect, SameOperandsAndResultType]> {
+  let summary = "Log probabilities along one axis of a centered FP32 tensor";
+  let description = [{
+    Compute x - log(sum(exp(x), axis)) with the reduced axis broadcast
+    back to the input shape. With base2, use exp2 and log2 instead.
+    EnzymeTritonOpt keeps this operation through AD so the pullback can
+    use its result, then expands the primal back to the original TTIR.
+  }];
+  let arguments = (ins RankedTensorOf<[F32]>:$input, I32Attr:$axis,
+                       BoolAttr:$base2);
+  let results = (outs RankedTensorOf<[F32]>:$result);
+  let assemblyFormat = "$input prop-dict attr-dict `:` type($input)";
+  let hasVerifier = 1;
 }
 
 def TritonCallOp : TritonExtOp<"call", [
