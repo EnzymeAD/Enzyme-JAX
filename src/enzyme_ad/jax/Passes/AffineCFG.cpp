@@ -1753,91 +1753,426 @@ mapOperands); return success();
 };
 */
 
-// Whether `val` is an affine index once each value `subst` maps is replaced by
-// what it is mapped to.
-static bool isValidIndex(Value val, Region *scope, const IRMapping *subst) {
-  if (subst)
-    val = subst->lookupOrDefault(val);
+static bool definedOutside(Value v, Operation *op) {
+  return !op->isAncestor(v.getParentBlock()->getParentOp());
+}
+
+struct SplitBranch {
+  affine::AffineIfOp affineIf;
+  Value cond;
+};
+
+// Branch decisions active while checking or materializing a split of a
+// `memref.load` / `memref.store` whose indices depend on conditionals.
+struct IndexBranchEnv {
+  // Chosen `i1` conditions: applies to `arith.select`, `scf.if`, and `i1`
+  // ext/cast ops using that condition.
+  SmallVector<std::pair<Value, bool>, 8> condChoices;
+  // Chosen `affine.if` ops (true = then branch, false = else branch).
+  SmallVector<std::pair<affine::AffineIfOp, bool>, 8> affineIfChoices;
+
+  void push(const SplitBranch &branch, bool taken) {
+    if (branch.affineIf)
+      affineIfChoices.push_back({branch.affineIf, taken});
+    else
+      condChoices.push_back({branch.cond, taken});
+  }
+
+  void pop(const SplitBranch &branch) {
+    if (branch.affineIf)
+      affineIfChoices.pop_back();
+    else
+      condChoices.pop_back();
+  }
+
+  std::optional<bool> lookupCond(Value cond) const {
+    for (const auto &entry : condChoices)
+      if (entry.first == cond)
+        return entry.second;
+    return std::nullopt;
+  }
+
+  std::optional<bool> lookupAffineIf(affine::AffineIfOp ifOp) const {
+    for (const auto &entry : affineIfChoices)
+      if (entry.first == ifOp)
+        return entry.second;
+    return std::nullopt;
+  }
+};
+
+// If `val` is an `i1` extension/cast op, returns its `i1` operand and the
+// constant value produced when the operand is `true` (1 for unsigned, -1 for
+// signed); `false` always produces 0.
+static std::optional<std::pair<Value, int64_t>> matchBoolIntCast(Value val) {
+  Operation *def = val.getDefiningOp();
+  if (!def)
+    return std::nullopt;
+  if (isa<arith::ExtUIOp, arith::IndexCastUIOp>(def) &&
+      def->getOperand(0).getType().isInteger(1))
+    return std::make_pair(def->getOperand(0), int64_t{1});
+  if (isa<arith::ExtSIOp, arith::IndexCastOp>(def) &&
+      def->getOperand(0).getType().isInteger(1))
+    return std::make_pair(def->getOperand(0), int64_t{-1});
+  return std::nullopt;
+}
+
+bool isValidIndex(Value val, Region *scope);
+
+// Whether an `affine.if` or `scf.if` can be substituted by its yields: it must
+// have an else branch and none of its results may already count as affine (a
+// conditional over symbols counts as one whatever its branches yield).
+static bool canSplitIfOp(Operation *ifOp, Region *scope) {
+  if (ifOp->getNumResults() == 0 || ifOp->getNumRegions() < 2 ||
+      ifOp->getRegion(1).empty())
+    return false;
+  for (Value result : ifOp->getResults())
+    if (isValidIndex(result, scope))
+      return false;
+  return true;
+}
+
+struct IndexValidityMemo {
+  llvm::SmallDenseMap<Value, bool, 16> indexValid;
+  llvm::SmallDenseMap<Value, bool, 16> symbolValid;
+};
+
+static std::optional<int64_t> resolveBranchValue(
+    Value &val, Region *scope, const IndexBranchEnv &env,
+    llvm::SmallDenseMap<Value, std::optional<bool>, 8> &condCache);
+
+// Resolves an `i1` condition under `env`, stepping through decided
+// conditionals returning `i1` and checking both `env` and constant booleans.
+static std::optional<bool>
+resolveCond(Value cond, Region *scope, const IndexBranchEnv &env,
+            llvm::SmallDenseMap<Value, std::optional<bool>, 8> &condCache) {
+  Value orig = cond;
+  auto [it, inserted] = condCache.try_emplace(orig, std::nullopt);
+  if (!inserted)
+    return it->second;
+  resolveBranchValue(cond, scope, env, condCache);
+  std::optional<bool> res = env.lookupCond(cond);
+  if (!res) {
+    APInt cst;
+    if (matchPattern(cond, m_ConstantInt(&cst)))
+      res = !cst.isZero();
+  }
+  condCache[orig] = res;
+  return res;
+}
+
+static std::optional<bool> resolveCond(Value cond, Region *scope,
+                                       const IndexBranchEnv &env) {
+  llvm::SmallDenseMap<Value, std::optional<bool>, 8> condCache;
+  return resolveCond(cond, scope, env, condCache);
+}
+
+// Steps `val` through any conditionals already decided in `env`. Returns the
+// constant integer `val` resolves to if it ended at a decided `i1` cast/ext;
+// otherwise updates `val` in place and returns `std::nullopt`.
+static std::optional<int64_t> resolveBranchValue(
+    Value &val, Region *scope, const IndexBranchEnv &env,
+    llvm::SmallDenseMap<Value, std::optional<bool>, 8> &condCache) {
+  SmallPtrSet<Value, 8> visited;
+  while (visited.insert(val).second) {
+    if (auto boolCast = matchBoolIntCast(val)) {
+      if (std::optional<bool> taken =
+              resolveCond(boolCast->first, scope, env, condCache))
+        return *taken ? boolCast->second : 0;
+      break;
+    }
+    if (auto sel = val.getDefiningOp<arith::SelectOp>()) {
+      if (sel.getCondition().getType().isInteger(1) &&
+          !isLoweredDivSelect(sel)) {
+        if (std::optional<bool> taken =
+                resolveCond(sel.getCondition(), scope, env, condCache)) {
+          val = *taken ? sel.getTrueValue() : sel.getFalseValue();
+          continue;
+        }
+      }
+      break;
+    }
+    if (auto sif = val.getDefiningOp<scf::IfOp>()) {
+      if (canSplitIfOp(sif, scope)) {
+        if (std::optional<bool> taken =
+                resolveCond(sif.getCondition(), scope, env, condCache)) {
+          Operation *yield =
+              (*taken ? sif.thenBlock() : sif.elseBlock())->getTerminator();
+          Value yielded =
+              yield->getOperand(cast<OpResult>(val).getResultNumber());
+          if (definedOutside(yielded, sif)) {
+            val = yielded;
+            continue;
+          }
+        }
+      }
+      break;
+    }
+    if (auto aif = val.getDefiningOp<affine::AffineIfOp>()) {
+      if (canSplitIfOp(aif, scope)) {
+        if (std::optional<bool> taken = env.lookupAffineIf(aif)) {
+          Operation *yield = (*taken ? aif.getThenBlock() : aif.getElseBlock())
+                                 ->getTerminator();
+          Value yielded =
+              yield->getOperand(cast<OpResult>(val).getResultNumber());
+          if (definedOutside(yielded, aif)) {
+            val = yielded;
+            continue;
+          }
+        }
+      }
+      break;
+    }
+    break;
+  }
+  return std::nullopt;
+}
+
+static std::optional<int64_t> resolveBranchValue(Value &val, Region *scope,
+                                                 const IndexBranchEnv &env) {
+  llvm::SmallDenseMap<Value, std::optional<bool>, 8> condCache;
+  return resolveBranchValue(val, scope, env, condCache);
+}
+
+// Whether the op computes its results from its operands alone, so that a copy
+// of it with branch values in place of decided conditionals computes, under
+// that branch, what the op did.
+static bool isFunctionOfOperands(Operation *op) {
+  return op->getNumRegions() == 0 && isMemoryEffectFree(op);
+}
+
+static bool wouldChangeUnderEnv(Value root, Region *scope,
+                                const IndexBranchEnv &env) {
+  SmallVector<Value, 8> todo = {root};
+  SmallPtrSet<Value, 16> seen;
+  while (!todo.empty()) {
+    Value cur = todo.pop_back_val();
+    if (!seen.insert(cur).second)
+      continue;
+    Value stepped = cur;
+    if (resolveBranchValue(stepped, scope, env).has_value() || stepped != cur)
+      return true;
+    Operation *def = cur.getDefiningOp();
+    if (def && isFunctionOfOperands(def) && !isa<affine::AffineApplyOp>(def))
+      llvm::append_range(todo, def->getOperands());
+  }
+  return false;
+}
+
+static bool isValidSymbolUnderEnv(Value val, Region *scope,
+                                  const IndexBranchEnv *env,
+                                  IndexValidityMemo *memo);
+
+static bool positiveDivisorUnderEnv(Value rhs, Region *scope,
+                                    const IndexBranchEnv *env,
+                                    IndexValidityMemo *memo) {
+  if (!env)
+    return isValidSymbolInt(rhs, /*recur*/ true, scope) &&
+           positiveDivisorOK(rhs);
+  if (std::optional<int64_t> cst = resolveBranchValue(rhs, scope, *env))
+    return *cst > 0;
+  return isValidSymbolUnderEnv(rhs, scope, env, memo) &&
+         positiveDivisorOK(rhs) && !wouldChangeUnderEnv(rhs, scope, *env);
+}
+
+static bool isValidSymbolUnderEnvImpl(Value val, Region *scope,
+                                      const IndexBranchEnv *env,
+                                      IndexValidityMemo *memo) {
+  if (resolveBranchValue(val, scope, *env).has_value())
+    return true;
+
+  // Under a split, an `affine.apply` used as a symbol must have no dimension
+  // operands (and valid symbol operands), because `AffineApplyNormalizer`
+  // turns every `affine.apply` dim operand into a dimension in the composed
+  // map.
+  if (auto apply = val.getDefiningOp<affine::AffineApplyOp>()) {
+    if (apply.getAffineMap().getNumDims() != 0 ||
+        !affine::isValidSymbol(val, scope))
+      return false;
+    for (Value operand : apply.getOperands())
+      if (!isValidSymbolUnderEnv(operand, scope, env, memo))
+        return false;
+    return true;
+  }
+
+  if (auto arg = dyn_cast<BlockArgument>(val))
+    return arg.getParentRegion()->isAncestor(scope);
+
+  Operation *defOp = val.getDefiningOp();
+  if (!defOp)
+    return false;
+
+  if (matchPattern(defOp, m_Constant()))
+    return true;
+
+  // Reject divisions/remainders whose divisor resolves to <= 0 (or changes
+  // indirectly) under `env`, so materialization cannot introduce a zero or
+  // negative divisor inside a split branch.
+  if (isa<DivSIOp, DivUIOp, RemSIOp, RemUIOp, CeilDivSIOp, CeilDivUIOp,
+          FloorDivSIOp>(defOp)) {
+    return positiveDivisorUnderEnv(defOp->getOperand(1), scope, env, memo) &&
+           isValidSymbolUnderEnv(defOp->getOperand(0), scope, env, memo);
+  }
+
+  if (defOp->getParentRegion()->isAncestor(scope)) {
+    // Even top-level casts/arithmetic may be expanded by AffineApplyNormalizer
+    // (peelCasts or constant-rhs ops), which would expose a nested invalid
+    // `affine.apply` or division.
+    if (isa<AddIOp, SubIOp, OrIOp, MulIOp, ShRUIOp, ShLIOp, IndexCastOp,
+            IndexCastUIOp, ExtSIOp, ExtUIOp>(defOp)) {
+      for (Value operand : defOp->getOperands())
+        if (!isValidSymbolUnderEnv(operand, scope, env, memo))
+          return false;
+    }
+    return true;
+  }
+
+  if (defOp->getNumRegions() == 0 && defOp->getNumOperands() != 0 &&
+      isMemoryEffectFree(defOp)) {
+    for (Value operand : defOp->getOperands())
+      if (!isValidSymbolUnderEnv(operand, scope, env, memo))
+        return false;
+    return true;
+  }
+
+  if (auto ifOp = dyn_cast<scf::IfOp>(defOp)) {
+    if (ifOp.getElseRegion().empty() ||
+        !isValidSymbolUnderEnv(ifOp.getCondition(), scope, env, memo))
+      return false;
+    for (Value v : ifOp.thenBlock()->getTerminator()->getOperands())
+      if (!isValidSymbolUnderEnv(v, scope, env, memo))
+        return false;
+    for (Value v : ifOp.elseBlock()->getTerminator()->getOperands())
+      if (!isValidSymbolUnderEnv(v, scope, env, memo))
+        return false;
+    return true;
+  }
+
+  if (auto ifOp = dyn_cast<affine::AffineIfOp>(defOp)) {
+    if (!ifOp.hasElse())
+      return false;
+    for (Value o : ifOp.getOperands())
+      if (!isValidSymbolUnderEnv(o, scope, env, memo))
+        return false;
+    for (Value v : ifOp.getThenBlock()->getTerminator()->getOperands())
+      if (!isValidSymbolUnderEnv(v, scope, env, memo))
+        return false;
+    for (Value v : ifOp.getElseBlock()->getTerminator()->getOperands())
+      if (!isValidSymbolUnderEnv(v, scope, env, memo))
+        return false;
+    return true;
+  }
+
+  return affine::isValidSymbol(val, scope);
+}
+
+static bool isValidSymbolUnderEnv(Value val, Region *scope,
+                                  const IndexBranchEnv *env,
+                                  IndexValidityMemo *memo) {
+  if (!env)
+    return isValidSymbolInt(val, /*recur*/ true, scope);
+  Value key = val;
+  if (memo) {
+    auto [it, inserted] = memo->symbolValid.try_emplace(key, false);
+    if (!inserted)
+      return it->second;
+  }
+  bool res = isValidSymbolUnderEnvImpl(val, scope, env, memo);
+  if (memo)
+    memo->symbolValid[key] = res;
+  return res;
+}
+
+static bool isValidIndex(Value val, Region *scope, const IndexBranchEnv *env,
+                         IndexValidityMemo *memo);
+
+// Whether `val` is an affine index once each conditional decided in `env` is
+// replaced by its branch value.
+static bool isValidIndexImpl(Value val, Region *scope,
+                             const IndexBranchEnv *env,
+                             IndexValidityMemo *memo) {
+  if (env && resolveBranchValue(val, scope, *env).has_value())
+    return true;
 
   // Any affine.apply counts on its own. Under a substitution it has to be one
-  // MoveStoreToAffine can take as it is: a valid dimension, whose operands
-  // are dimensions and symbols themselves, with a map that is affine in them.
+  // MoveLoadToAffine / MoveStoreToAffine can take as it is: a valid dimension,
+  // whose operands are dimensions and symbols themselves, with a map that is
+  // affine in them.
   if (auto apply = val.getDefiningOp<affine::AffineApplyOp>())
-    return !subst || (affine::isValidDim(val, scope) &&
-                      apply.getAffineMap().getResult(0).isPureAffine());
+    return !env || (affine::isValidDim(val, scope) &&
+                    apply.getAffineMap().getResult(0).isPureAffine());
 
-  if (isValidSymbolInt(val, /*recur*/ true, scope))
+  if (isValidSymbolUnderEnv(val, scope, env, memo))
     return true;
 
   if (auto cast = val.getDefiningOp<IndexCastOp>())
     if (!cast.getOperand().getType().isInteger(1))
-      return isValidIndex(cast.getOperand(), scope, subst);
+      return isValidIndex(cast.getOperand(), scope, env, memo);
 
   if (auto cast = val.getDefiningOp<IndexCastUIOp>())
-    return isValidIndex(cast.getOperand(), scope, subst);
+    if (!cast.getOperand().getType().isInteger(1))
+      return isValidIndex(cast.getOperand(), scope, env, memo);
 
   if (auto cast = val.getDefiningOp<ExtSIOp>())
     if (!cast.getOperand().getType().isInteger(1))
-      return isValidIndex(cast.getOperand(), scope, subst);
+      return isValidIndex(cast.getOperand(), scope, env, memo);
 
   if (auto cast = val.getDefiningOp<ExtUIOp>())
-    return isValidIndex(cast.getOperand(), scope, subst);
+    if (!cast.getOperand().getType().isInteger(1))
+      return isValidIndex(cast.getOperand(), scope, env, memo);
 
   if (auto bop = val.getDefiningOp<AddIOp>())
-    return isValidIndex(bop.getOperand(0), scope, subst) &&
-           isValidIndex(bop.getOperand(1), scope, subst);
+    return isValidIndex(bop.getOperand(0), scope, env, memo) &&
+           isValidIndex(bop.getOperand(1), scope, env, memo);
 
   if (auto bop = val.getDefiningOp<OrIOp>())
-    return isDisjoint(bop) && isValidIndex(bop.getOperand(0), scope, subst) &&
-           isValidIndex(bop.getOperand(1), scope, subst);
+    return isDisjoint(bop) &&
+           isValidIndex(bop.getOperand(0), scope, env, memo) &&
+           isValidIndex(bop.getOperand(1), scope, env, memo);
 
   if (auto bop = val.getDefiningOp<MulIOp>())
-    return (isValidIndex(bop.getOperand(0), scope, subst) &&
-            isValidSymbolInt(bop.getOperand(1), /*recur*/ true, scope)) ||
-           (isValidIndex(bop.getOperand(1), scope, subst) &&
-            isValidSymbolInt(bop.getOperand(0), /*recur*/ true, scope));
+    return (isValidIndex(bop.getOperand(0), scope, env, memo) &&
+            isValidSymbolUnderEnv(bop.getOperand(1), scope, env, memo)) ||
+           (isValidIndex(bop.getOperand(1), scope, env, memo) &&
+            isValidSymbolUnderEnv(bop.getOperand(0), scope, env, memo));
 
   if (auto bop = val.getDefiningOp<DivSIOp>())
-    return (isValidIndex(bop.getOperand(0), scope, subst) &&
-            isValidSymbolInt(bop.getOperand(1), /*recur*/ true, scope) &&
-            positiveDivisorOK(bop.getOperand(1)));
+    return isValidIndex(bop.getOperand(0), scope, env, memo) &&
+           positiveDivisorUnderEnv(bop.getOperand(1), scope, env, memo);
 
   {
     Value lhs, rhs;
     if (matchLoweredDiv(val, lhs, rhs) != LoweredDiv::None)
-      return isValidIndex(lhs, scope, subst) &&
-             isValidSymbolInt(rhs, /*recur*/ true, scope) &&
-             positiveDivisorOK(rhs);
+      return isValidIndex(lhs, scope, env, memo) &&
+             positiveDivisorUnderEnv(rhs, scope, env, memo);
   }
 
   if (auto bop = val.getDefiningOp<DivUIOp>())
-    return (isValidIndex(bop.getOperand(0), scope, subst) &&
-            isValidSymbolInt(bop.getOperand(1), /*recur*/ true, scope) &&
-            positiveDivisorOK(bop.getOperand(1)));
+    return isValidIndex(bop.getOperand(0), scope, env, memo) &&
+           positiveDivisorUnderEnv(bop.getOperand(1), scope, env, memo);
 
   if (auto bop = val.getDefiningOp<RemSIOp>()) {
-    return (isValidIndex(bop.getOperand(0), scope, subst) &&
+    return (isValidIndex(bop.getOperand(0), scope, env, memo) &&
             bop.getOperand(1).getDefiningOp<arith::ConstantOp>() &&
             positiveDivisorOK(bop.getOperand(1)));
   }
 
   if (auto bop = val.getDefiningOp<RemUIOp>())
-    return (isValidIndex(bop.getOperand(0), scope, subst) &&
+    return (isValidIndex(bop.getOperand(0), scope, env, memo) &&
             bop.getOperand(1).getDefiningOp<arith::ConstantOp>() &&
             positiveDivisorOK(bop.getOperand(1)));
 
   if (auto bop = val.getDefiningOp<SubIOp>())
-    return isValidIndex(bop.getOperand(0), scope, subst) &&
-           isValidIndex(bop.getOperand(1), scope, subst);
+    return isValidIndex(bop.getOperand(0), scope, env, memo) &&
+           isValidIndex(bop.getOperand(1), scope, env, memo);
 
   if (auto bop = val.getDefiningOp<ShRUIOp>()) {
-    return (isValidIndex(bop.getOperand(0), scope, subst) &&
+    return (isValidIndex(bop.getOperand(0), scope, env, memo) &&
             bop.getOperand(1).getDefiningOp<arith::ConstantOp>() &&
             shiftScaleOK(bop));
   }
 
   if (auto bop = val.getDefiningOp<ShLIOp>()) {
-    return (isValidIndex(bop.getOperand(0), scope, subst) &&
+    return (isValidIndex(bop.getOperand(0), scope, env, memo) &&
             bop.getOperand(1).getDefiningOp<arith::ConstantOp>() &&
             shiftScaleOK(bop));
   }
@@ -1875,8 +2210,23 @@ static bool isValidIndex(Value val, Region *scope, const IRMapping *subst) {
   return false;
 }
 
+static bool isValidIndex(Value val, Region *scope, const IndexBranchEnv *env,
+                         IndexValidityMemo *memo) {
+  Value key = val;
+  if (memo) {
+    auto [it, inserted] = memo->indexValid.try_emplace(key, false);
+    if (!inserted)
+      return it->second;
+  }
+  bool res = isValidIndexImpl(val, scope, env, memo);
+  if (memo)
+    memo->indexValid[key] = res;
+  return res;
+}
+
 bool isValidIndex(Value val, Region *scope) {
-  return isValidIndex(val, scope, /*subst=*/nullptr);
+  IndexValidityMemo memo;
+  return isValidIndex(val, scope, /*env=*/nullptr, &memo);
 }
 
 // returns legality
@@ -6651,10 +7001,6 @@ struct SinkStoreInAffineIf : public OpRewritePattern<affine::AffineIfOp> {
   }
 };
 
-static bool definedOutside(Value v, Operation *op) {
-  return !op->isAncestor(v.getParentBlock()->getParentOp());
-}
-
 /// Lift memref read depending on an scf.if into the body of that scf.if. This
 /// proceeds by moving the operations in the backward slide of a `load` that
 /// are dominated by the `if` into both the "then" and the "else" branch, as
@@ -6893,6 +7239,58 @@ public:
   }
 };
 
+// Materializes `value` under the branch decisions in `env`, copying any
+// intermediate region-free effect-free ops (except `affine.apply`, which must
+// already be valid as it stands) whose operands changed into the current
+// insertion point, and folding newly-constant ops so unsigned casts do not
+// reach `MoveLoadToAffine` / `MoveStoreToAffine` unfolded.
+static Value materializeIndex(Value value, Region *scope,
+                              const IndexBranchEnv &env, IRMapping &cloned,
+                              PatternRewriter &rewriter, Location loc) {
+  if (Value existing = cloned.lookupOrNull(value))
+    return existing;
+  Value orig = value;
+  if (std::optional<int64_t> cst = resolveBranchValue(value, scope, env)) {
+    Type ty = value.getType();
+    Value cstVal =
+        isa<IndexType>(ty)
+            ? arith::ConstantIndexOp::create(rewriter, loc, *cst).getResult()
+            : arith::ConstantIntOp::create(rewriter, loc, ty, *cst).getResult();
+    cloned.map(orig, cstVal);
+    if (value != orig)
+      cloned.map(value, cstVal);
+    return cstVal;
+  }
+  if (value != orig) {
+    Value resolved = materializeIndex(value, scope, env, cloned, rewriter, loc);
+    cloned.map(orig, resolved);
+    return resolved;
+  }
+  Operation *def = value.getDefiningOp();
+  if (!def || !isFunctionOfOperands(def) || isa<affine::AffineApplyOp>(def)) {
+    cloned.map(orig, orig);
+    return orig;
+  }
+  bool anyChanged = false;
+  for (Value operand : def->getOperands()) {
+    Value mat = materializeIndex(operand, scope, env, cloned, rewriter, loc);
+    anyChanged |= (mat != operand);
+  }
+  if (!anyChanged) {
+    cloned.map(orig, orig);
+    return orig;
+  }
+  Operation *clonedOp = rewriter.clone(*def, cloned);
+  SmallVector<Value, 1> foldedResults;
+  if (succeeded(rewriter.tryFold(clonedOp, foldedResults)) &&
+      !foldedResults.empty()) {
+    for (auto [res, folded] : llvm::zip_equal(def->getResults(), foldedResults))
+      cloned.map(res, folded);
+    rewriter.eraseOp(clonedOp);
+  }
+  return cloned.lookup(orig);
+}
+
 // An index clamped to a range reaches its store as the result of an affine.if,
 // which no affine expression expresses though either branch yields one.
 // Splitting the store on the conditional puts a copy under each branch with
@@ -6902,36 +7300,11 @@ public:
 struct SplitMemrefStore : public OpRewritePattern<memref::StoreOp> {
   using OpRewritePattern<memref::StoreOp>::OpRewritePattern;
 
-  // Whether the op computes its results from its operands alone, so that a
-  // copy of it with a yield in place of a result computes, under that branch,
-  // what the op did.
-  static bool isFunctionOfOperands(Operation *op) {
-    return op->getNumRegions() == 0 && isMemoryEffectFree(op);
-  }
-
-  // Copies the ops between the results and `value`, operands first, with what
-  // `mapping` holds in place of each result, and returns whether `value` was
-  // copied. `mapping` comes to hold the copies, and each value that needs
-  // none mapped to itself.
-  static bool copyWithYields(Value value, IRMapping &mapping,
-                             PatternRewriter &rewriter) {
-    if (Value mapped = mapping.lookupOrNull(value))
-      return mapped != value;
-    Operation *def = value.getDefiningOp();
-    bool copied = false;
-    if (def && isFunctionOfOperands(def))
-      for (Value operand : def->getOperands())
-        copied |= copyWithYields(operand, mapping, rewriter);
-    if (copied)
-      rewriter.clone(*def, mapping);
-    else
-      mapping.map(value, value);
-    return copied;
-  }
-
   LogicalResult matchAndRewrite(memref::StoreOp store,
                                 PatternRewriter &rewriter) const override {
     Region *scope = getLocalAffineScope(store);
+    if (!scope)
+      return failure();
 
     // The conditional some index is not affine for.
     affine::AffineIfOp conditional;
@@ -6946,29 +7319,15 @@ struct SplitMemrefStore : public OpRewritePattern<memref::StoreOp> {
       if (isFunctionOfOperands(def))
         llvm::append_range(todo, def->getOperands());
     }
-    if (!conditional)
+    if (!conditional || !canSplitIfOp(conditional, scope))
       return failure();
-    // None of its results may be affine as it is: what is computed from one
-    // that is counts as affine too, which it would not be with a yield in
-    // place of the result.
-    for (Value result : conditional.getResults())
-      if (isValidIndex(result, scope))
-        return failure();
 
-    // What stands for each result under either branch: the value the branch
-    // yields, when it is defined outside the conditional for the store to use.
-    // With those every index has to be affine, or a copy is no better off.
-    IRMapping yields[2];
     for (int i = 0; i < 2; i++) {
-      Operation *yield =
-          (i == 0 ? conditional.getThenBlock() : conditional.getElseBlock())
-              ->getTerminator();
-      for (auto [result, yielded] :
-           llvm::zip(conditional.getResults(), yield->getOperands()))
-        if (definedOutside(yielded, conditional))
-          yields[i].map(result, yielded);
+      IndexBranchEnv env;
+      env.affineIfChoices.push_back({conditional, i == 0});
+      IndexValidityMemo memo;
       for (Value idx : store.getIndices())
-        if (!isValidIndex(idx, scope, &yields[i]))
+        if (!isValidIndex(idx, scope, &env, &memo))
           return failure();
     }
 
@@ -6980,11 +7339,286 @@ struct SplitMemrefStore : public OpRewritePattern<memref::StoreOp> {
       rewriter.setInsertionPoint(
           (i == 0 ? split.getThenBlock() : split.getElseBlock())
               ->getTerminator());
+      IndexBranchEnv env;
+      env.affineIfChoices.push_back({conditional, i == 0});
+      IRMapping cloned, storeMap;
       for (Value idx : store.getIndices())
-        copyWithYields(idx, yields[i], rewriter);
-      rewriter.clone(*store, yields[i]);
+        storeMap.map(idx, materializeIndex(idx, scope, env, cloned, rewriter,
+                                           store.getLoc()));
+      rewriter.clone(*store, storeMap);
     }
     rewriter.eraseOp(store);
+    return success();
+  }
+};
+
+// Maximum number of leaf loads `SplitMemrefLoad` emits for one `memref.load`.
+static constexpr int64_t kMaxSplitLoadLeaves = 8;
+
+struct SplitLoadNode {
+  // Leaf node when both `branch.affineIf` and `branch.cond` are null.
+  SplitBranch branch;
+  int trueChild = -1;
+  int falseChild = -1;
+};
+
+// Whether `MoveIfToAffine` / `MoveSelectToAffine` / `MoveExtToAffine` can raise
+// `cond` to an `affine.if` integer set. Deferring to those patterns lets them
+// convert affine conditionals first so `LiftMemrefRead` gets first chance to
+// hoist the load out of enclosing loops.
+static bool canRaiseCondToAffine(Value cond, Region *scope,
+                                 PatternRewriter &rewriter) {
+  for (bool tryNegate : {false, true}) {
+    SmallVector<AffineExpr, 2> exprs;
+    SmallVector<bool, 2> eqflags;
+    SmallVector<ValueOrInt, 4> applies;
+    std::deque<std::pair<Value, bool>> todo = {{cond, tryNegate}};
+    SmallPtrSet<Value, 8> seenPos, seenNeg;
+    bool legal = true;
+    while (!todo.empty()) {
+      auto [cur, negated] = todo.front();
+      todo.pop_front();
+      if (!(negated ? seenNeg : seenPos).insert(cur).second)
+        continue;
+      if (auto cmpi = cur.getDefiningOp<CmpIOp>()) {
+        if (!handle(rewriter, cmpi, exprs, eqflags, applies, negated, scope)) {
+          legal = false;
+          break;
+        }
+        continue;
+      }
+      if (!negated) {
+        if (auto andi = cur.getDefiningOp<AndIOp>()) {
+          todo.emplace_back(andi.getOperand(0), negated);
+          todo.emplace_back(andi.getOperand(1), negated);
+          continue;
+        }
+      } else {
+        if (auto ori = cur.getDefiningOp<OrIOp>()) {
+          todo.emplace_back(ori.getOperand(0), negated);
+          todo.emplace_back(ori.getOperand(1), negated);
+          continue;
+        }
+      }
+      if (auto noti = cur.getDefiningOp<XOrIOp>()) {
+        if (matchPattern(noti.getOperand(1), m_One())) {
+          todo.emplace_back(noti.getOperand(0), !negated);
+          continue;
+        }
+      }
+      if (auto ifOp = cur.getDefiningOp<affine::AffineIfOp>()) {
+        auto idx = cast<OpResult>(cur).getResultNumber();
+        if (!handle(rewriter, ifOp, idx, exprs, eqflags, applies, negated,
+                    scope)) {
+          legal = false;
+          break;
+        }
+        continue;
+      }
+      legal = false;
+      break;
+    }
+    if (legal)
+      return true;
+  }
+  return false;
+}
+
+static bool canDeferToAffineCond(Operation *op, Value cond, Region *scope,
+                                 PatternRewriter &rewriter) {
+  if (!op->getParentOfType<affine::AffineForOp>() &&
+      !op->getParentOfType<affine::AffineParallelOp>())
+    return false;
+  return canRaiseCondToAffine(cond, scope, rewriter);
+}
+
+static std::optional<SplitBranch>
+findUnresolvedIndexBranch(Value rootIdx, Region *scope,
+                          const IndexBranchEnv &env, IndexValidityMemo &memo,
+                          PatternRewriter &rewriter) {
+  SmallVector<Value> todo = {rootIdx};
+  DenseSet<Value> seen;
+  while (!todo.empty()) {
+    Value cur = todo.pop_back_val();
+    if (resolveBranchValue(cur, scope, env).has_value())
+      continue;
+    if (!seen.insert(cur).second)
+      continue;
+    if (isValidIndex(cur, scope, &env, &memo))
+      continue;
+    if (auto boolCast = matchBoolIntCast(cur)) {
+      Operation *def = cur.getDefiningOp();
+      if (isa<arith::ExtUIOp, arith::ExtSIOp>(def) &&
+          canDeferToAffineCond(def, boolCast->first, scope, rewriter))
+        return std::nullopt;
+      Value cond = boolCast->first;
+      resolveBranchValue(cond, scope, env);
+      if (!resolveCond(cond, scope, env).has_value())
+        return SplitBranch{nullptr, cond};
+    }
+    if (auto sel = cur.getDefiningOp<arith::SelectOp>()) {
+      if (sel.getCondition().getType().isInteger(1) &&
+          !isLoweredDivSelect(sel)) {
+        if (canDeferToAffineCond(sel, sel.getCondition(), scope, rewriter))
+          return std::nullopt;
+        Value cond = sel.getCondition();
+        resolveBranchValue(cond, scope, env);
+        if (!resolveCond(cond, scope, env).has_value())
+          return SplitBranch{nullptr, cond};
+      }
+    }
+    if (auto sif = cur.getDefiningOp<scf::IfOp>()) {
+      if (canSplitIfOp(sif, scope)) {
+        unsigned rnum = cast<OpResult>(cur).getResultNumber();
+        if (definedOutside(sif.thenYield().getOperand(rnum), sif) &&
+            definedOutside(sif.elseYield().getOperand(rnum), sif)) {
+          if (canDeferToAffineCond(sif, sif.getCondition(), scope, rewriter))
+            return std::nullopt;
+          Value cond = sif.getCondition();
+          resolveBranchValue(cond, scope, env);
+          if (!resolveCond(cond, scope, env).has_value())
+            return SplitBranch{nullptr, cond};
+        }
+      }
+    }
+    if (auto aif = cur.getDefiningOp<affine::AffineIfOp>()) {
+      if (canSplitIfOp(aif, scope) && !env.lookupAffineIf(aif)) {
+        unsigned rnum = cast<OpResult>(cur).getResultNumber();
+        if (definedOutside(
+                aif.getThenBlock()->getTerminator()->getOperand(rnum), aif) &&
+            definedOutside(
+                aif.getElseBlock()->getTerminator()->getOperand(rnum), aif))
+          return SplitBranch{aif, nullptr};
+      }
+    }
+    Operation *def = cur.getDefiningOp();
+    if (def && isFunctionOfOperands(def) && !isa<affine::AffineApplyOp>(def))
+      llvm::append_range(todo, def->getOperands());
+  }
+  return std::nullopt;
+}
+
+static FailureOr<int> planSplitLoadTree(ValueRange indices, Region *scope,
+                                        IndexBranchEnv &env,
+                                        SmallVectorImpl<SplitLoadNode> &nodes,
+                                        int64_t &leavesRemaining,
+                                        PatternRewriter &rewriter) {
+  IndexValidityMemo memo;
+  std::optional<SplitBranch> branch;
+  for (Value idx : indices) {
+    if (isValidIndex(idx, scope, &env, &memo))
+      continue;
+    branch = findUnresolvedIndexBranch(idx, scope, env, memo, rewriter);
+    if (!branch)
+      return failure();
+    break;
+  }
+  if (!branch) {
+    --leavesRemaining;
+    int idx = static_cast<int>(nodes.size());
+    nodes.push_back(SplitLoadNode{});
+    return idx;
+  }
+  if (leavesRemaining < 2)
+    return failure();
+
+  // Reserve one leaf for the false subtree so recursion depth stays bounded by
+  // `kMaxSplitLoadLeaves - 1`.
+  --leavesRemaining;
+  env.push(*branch, true);
+  FailureOr<int> trueChild =
+      planSplitLoadTree(indices, scope, env, nodes, leavesRemaining, rewriter);
+  env.pop(*branch);
+  if (failed(trueChild))
+    return failure();
+
+  ++leavesRemaining;
+  env.push(*branch, false);
+  FailureOr<int> falseChild =
+      planSplitLoadTree(indices, scope, env, nodes, leavesRemaining, rewriter);
+  env.pop(*branch);
+  if (failed(falseChild))
+    return failure();
+
+  int idx = static_cast<int>(nodes.size());
+  nodes.push_back(SplitLoadNode{*branch, *trueChild, *falseChild});
+  return idx;
+}
+
+static Value emitSplitLoadTree(memref::LoadOp load, Region *scope,
+                               ArrayRef<SplitLoadNode> nodes, int nodeIdx,
+                               IndexBranchEnv &env, PatternRewriter &rewriter) {
+  const SplitLoadNode &node = nodes[nodeIdx];
+  Location loc = load.getLoc();
+  if (!node.branch.cond && !node.branch.affineIf) {
+    IRMapping cloned, loadMap;
+    for (Value idx : load.getIndices())
+      loadMap.map(idx,
+                  materializeIndex(idx, scope, env, cloned, rewriter, loc));
+    Operation *clonedLoad = rewriter.clone(*load, loadMap);
+    return clonedLoad->getResult(0);
+  }
+
+  Block *blks[2];
+  Value result;
+  bool isAffine = static_cast<bool>(node.branch.affineIf);
+  if (affine::AffineIfOp aif = node.branch.affineIf) {
+    auto split = affine::AffineIfOp::create(
+        rewriter, loc, TypeRange{load.getType()}, aif.getIntegerSet(),
+        aif.getOperands(), /*withElseRegion=*/true);
+    blks[0] = split.getThenBlock();
+    blks[1] = split.getElseBlock();
+    result = split.getResult(0);
+  } else {
+    auto split = scf::IfOp::create(rewriter, loc, TypeRange{load.getType()},
+                                   node.branch.cond, /*withElseRegion=*/true);
+    blks[0] = split.thenBlock();
+    blks[1] = split.elseBlock();
+    result = split.getResult(0);
+  }
+
+  int children[2] = {node.trueChild, node.falseChild};
+  for (int i = 0; i < 2; ++i) {
+    rewriter.setInsertionPointToEnd(blks[i]);
+    env.push(node.branch, i == 0);
+    Value val =
+        emitSplitLoadTree(load, scope, nodes, children[i], env, rewriter);
+    env.pop(node.branch);
+    rewriter.setInsertionPointToEnd(blks[i]);
+    if (isAffine)
+      affine::AffineYieldOp::create(rewriter, loc, val);
+    else
+      scf::YieldOp::create(rewriter, loc, val);
+  }
+  return result;
+}
+
+// Splits a `memref.load` in place into nested `scf.if`/`affine.if` branches
+// when its indices depend on data-dependent `arith.select`, `i1` extension/cast
+// (`extui`/`extsi`/`index_castui`/`index_cast`), or `scf.if`/`affine.if` ops
+// and every leaf becomes a valid affine index (capped at `kMaxSplitLoadLeaves`
+// leaves). `MoveLoadToAffine` then promotes each leaf to `affine.load` so
+// raising emits slices and selects rather than a `stablehlo.gather`.
+struct SplitMemrefLoad : public OpRewritePattern<memref::LoadOp> {
+  using OpRewritePattern<memref::LoadOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(memref::LoadOp load,
+                                PatternRewriter &rewriter) const override {
+    Region *scope = getLocalAffineScope(load);
+    if (!scope)
+      return failure();
+
+    IndexBranchEnv env;
+    SmallVector<SplitLoadNode, 16> nodes;
+    int64_t leavesRemaining = kMaxSplitLoadLeaves;
+    FailureOr<int> root = planSplitLoadTree(load.getIndices(), scope, env,
+                                            nodes, leavesRemaining, rewriter);
+    if (failed(root) ||
+        (!nodes[*root].branch.cond && !nodes[*root].branch.affineIf))
+      return failure();
+
+    Value result = emitSplitLoadTree(load, scope, nodes, *root, env, rewriter);
+    rewriter.replaceOp(load, result);
     return success();
   }
 };
@@ -8572,6 +9206,7 @@ void mlir::enzyme::populateAffineCFGPatterns(
           AffineForReductionIter, AffineForReductionSink,
           FoldExtremumUnderGuard<arith::MaxSIOp, true>,
           FoldExtremumUnderGuard<arith::MinSIOp, false>>(context, 2);
+  rpl.add<SplitMemrefLoad>(context, 1);
   if (enable_split_on_affine_if_constants) {
     rpl.add<SplitOnAffineIfConstants<scf::ForOp>,
             SplitOnAffineIfConstants<scf::IfOp>>(context, 2);
