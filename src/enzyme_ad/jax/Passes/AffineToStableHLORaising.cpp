@@ -6029,23 +6029,34 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
 
   // unary ops
   if (mlir::isPure(op) && op->hasTrait<OpTrait::Elementwise>() &&
-      op->getNumOperands() == 1 && op->getNumResults() == 1) {
+      op->getNumOperands() == 1 && op->getNumResults() >= 1) {
 
     auto operand = op->getOperand(0);
     auto newOperand = mapping.lookupOrNull(operand);
     if (!newOperand)
       return failure();
 
+    auto it = maps.find(newOperand);
+    if (it == maps.end())
+      return failure();
+    affine::AffineValueMap operandMap = it->second;
+
     auto IT = cast<RankedTensorType>(newOperand.getType());
-    auto T = RankedTensorType::get(IT.getShape(),
-                                   makeIndexToI64(op->getResult(0).getType()));
+    SmallVector<Type> resultTypes;
+    resultTypes.reserve(op->getNumResults());
+    for (Type resType : op->getResultTypes())
+      resultTypes.push_back(
+          RankedTensorType::get(IT.getShape(), makeIndexToI64(resType)));
 
     auto newOp = Operation::create(
         rewriteLocation(op->getLoc(), pc.options.strip_llvm_debuginfo),
-        op->getName(), {T}, {newOperand}, op->getAttrs(), mlir::PropertyRef(),
-        {}, 0);
-    mapping.map(op->getResult(0), newOp->getResult(0));
-    maps[newOp->getResult(0)] = maps.lookup(newOperand);
+        op->getName(), resultTypes, {newOperand}, op->getAttrs(),
+        mlir::PropertyRef(), {}, 0);
+    for (auto [oldRes, newRes] :
+         llvm::zip_equal(op->getResults(), newOp->getResults())) {
+      mapping.map(oldRes, newRes);
+      maps[newRes] = operandMap;
+    }
 
     builder.insert(newOp);
     return success();
