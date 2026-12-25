@@ -208,7 +208,7 @@ func.func @empty_slice_with_unit_off_axis(%x: tensor<10x4xf32>) -> tensor<1x4x3x
 
 // CHECK-LABEL: func.func @empty_slice_with_unit_off_axis
 // CHECK-NEXT:    %[[S:.+]] = stablehlo.slice %arg0 [2:3, 0:4] : (tensor<10x4xf32>) -> tensor<1x4xf32>
-// CHECK-NEXT:    %[[B:.+]] = stablehlo.broadcast_in_dim %[[S]], dims = [2, 1] : (tensor<1x4xf32>) -> tensor<1x4x3xf32>
+// CHECK-NEXT:    %[[B:.+]] = stablehlo.broadcast_in_dim %[[S]], dims = [0, 1] : (tensor<1x4xf32>) -> tensor<1x4x3xf32>
 // CHECK-NEXT:    %[[CAT:.+]] = stablehlo.concatenate %[[B]], dim = 0 : (tensor<1x4x3xf32>) -> tensor<1x4x3xf32>
 // CHECK-NEXT:    return %[[CAT]]
 
@@ -243,4 +243,63 @@ func.func @dynamic_broadcast_input(%x: tensor<10x?xf32>) -> tensor<7x4xf32> {
 // CHECK-NEXT:    %[[B:.+]] = stablehlo.broadcast_in_dim %arg0, dims = [0, 1] : (tensor<10x?xf32>) -> tensor<10x4xf32>
 // CHECK-NEXT:    %[[S:.+]] = stablehlo.slice %[[B]] [0:7, 0:4] : (tensor<10x4xf32>) -> tensor<7x4xf32>
 // CHECK-NEXT:    %[[C:.+]] = stablehlo.concatenate %[[S]], dim = 0 : (tensor<7x4xf32>) -> tensor<7x4xf32>
+// CHECK-NEXT:    return %[[C]]
+
+// -----
+
+// Strided slice [0:2:2] has size 1, repeated to size 2 == limit - start; must
+// not be treated as stride-1 [0:2].
+func.func @strided_slice_repeated_concat_dim(%x: tensor<10xf32>) -> tensor<10xf32> {
+  %a = stablehlo.slice %x [0:2:2] : (tensor<10xf32>) -> tensor<1xf32>
+  %b = stablehlo.broadcast_in_dim %a, dims = [0] : (tensor<1xf32>) -> tensor<2xf32>
+  %c = stablehlo.slice %x [2:10] : (tensor<10xf32>) -> tensor<8xf32>
+  %d = stablehlo.concatenate %b, %c, dim = 0 : (tensor<2xf32>, tensor<8xf32>) -> tensor<10xf32>
+  return %d : tensor<10xf32>
+}
+
+// CHECK-LABEL: func.func @strided_slice_repeated_concat_dim
+// CHECK-NEXT:    %[[A:.+]] = stablehlo.slice %arg0 [0:2:2] : (tensor<10xf32>) -> tensor<1xf32>
+// CHECK-NEXT:    %[[B:.+]] = stablehlo.broadcast_in_dim %[[A]], dims = [0] : (tensor<1xf32>) -> tensor<2xf32>
+// CHECK-NEXT:    %[[C:.+]] = stablehlo.slice %arg0 [2:10] : (tensor<10xf32>) -> tensor<8xf32>
+// CHECK-NEXT:    %[[D:.+]] = stablehlo.concatenate %[[B]], %[[C]], dim = 0 : (tensor<2xf32>, tensor<8xf32>) -> tensor<10xf32>
+// CHECK-NEXT:    return %[[D]]
+
+// -----
+
+// Bounded-dynamic concat operands are left alone so bounds encodings are not dropped.
+func.func @bounded_dynamic_broadcast(%x: tensor<16xf32>) -> tensor<12x?xf32, #stablehlo.bounds<?, 8>> {
+  %a = stablehlo.slice %x [0:2] : (tensor<16xf32>) -> tensor<2xf32>
+  %b = stablehlo.broadcast_in_dim %a, dims = [0] : (tensor<2xf32>) -> tensor<2x?xf32, #stablehlo.bounds<?, 8>>
+  %c = stablehlo.slice %x [2:12] : (tensor<16xf32>) -> tensor<10xf32>
+  %d = stablehlo.broadcast_in_dim %c, dims = [0] : (tensor<10xf32>) -> tensor<10x?xf32, #stablehlo.bounds<?, 8>>
+  %e = stablehlo.concatenate %b, %d, dim = 0 : (tensor<2x?xf32, #stablehlo.bounds<?, 8>>, tensor<10x?xf32, #stablehlo.bounds<?, 8>>) -> tensor<12x?xf32, #stablehlo.bounds<?, 8>>
+  return %e : tensor<12x?xf32, #stablehlo.bounds<?, 8>>
+}
+
+// CHECK-LABEL: func.func @bounded_dynamic_broadcast
+// CHECK-NEXT:    %[[A:.+]] = stablehlo.slice %arg0 [0:2]
+// CHECK-NEXT:    %[[B:.+]] = stablehlo.broadcast_in_dim %[[A]], dims = [0]
+// CHECK-NEXT:    %[[C:.+]] = stablehlo.slice %arg0 [2:12]
+// CHECK-NEXT:    %[[D:.+]] = stablehlo.broadcast_in_dim %[[C]], dims = [0]
+// CHECK-NEXT:    %[[E:.+]] = stablehlo.concatenate %[[B]], %[[D]], dim = 0
+// CHECK-NEXT:    return %[[E]]
+
+// -----
+
+// Merging a run that covers the full source emits one broadcast with no
+// intermediate slice or no-op full slice.
+func.func @merge_three_full(%x: tensor<10xf32>) -> tensor<10x4xf32> {
+  %s0 = stablehlo.slice %x [0:3] : (tensor<10xf32>) -> tensor<3xf32>
+  %b0 = stablehlo.broadcast_in_dim %s0, dims = [0] : (tensor<3xf32>) -> tensor<3x4xf32>
+  %s1 = stablehlo.slice %x [3:7] : (tensor<10xf32>) -> tensor<4xf32>
+  %b1 = stablehlo.broadcast_in_dim %s1, dims = [0] : (tensor<4xf32>) -> tensor<4x4xf32>
+  %s2 = stablehlo.slice %x [7:10] : (tensor<10xf32>) -> tensor<3xf32>
+  %b2 = stablehlo.broadcast_in_dim %s2, dims = [0] : (tensor<3xf32>) -> tensor<3x4xf32>
+  %c = stablehlo.concatenate %b0, %b1, %b2, dim = 0 : (tensor<3x4xf32>, tensor<4x4xf32>, tensor<3x4xf32>) -> tensor<10x4xf32>
+  return %c : tensor<10x4xf32>
+}
+
+// CHECK-LABEL: func.func @merge_three_full
+// CHECK-NEXT:    %[[B:.+]] = stablehlo.broadcast_in_dim %arg0, dims = [0] : (tensor<10xf32>) -> tensor<10x4xf32>
+// CHECK-NEXT:    %[[C:.+]] = stablehlo.concatenate %[[B]], dim = 0 : (tensor<10x4xf32>) -> tensor<10x4xf32>
 // CHECK-NEXT:    return %[[C]]
