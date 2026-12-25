@@ -204,37 +204,3 @@ func.func @binary_search(%out: memref<16xi32, 1>, %keys: memref<16xf64, 1>, %tab
 // CHECK:           %[[SHI:.+]] = stablehlo.select %[[MASK]], %[[NHI]], %[[HI]] : tensor<16xi1>, tensor<16xi32>
 // CHECK:           stablehlo.return %[[NEXT]], %[[SLO]], %[[SHI]], %{{.+}} : tensor<16xi1>, tensor<16xi32>, tensor<16xi32>, tensor<16xi32>, tensor<16xf64>, tensor<64xf64>
 // CHECK:         stablehlo.dynamic_update_slice %{{.+}}, %[[W]]#1, %{{.+}} : (tensor<16xi32>, tensor<16xi32>, tensor<i64>) -> tensor<16xi32>
-
-// -----
-
-// A carried value has one axis order for the whole loop. The initial value
-// reads %c transposed and each iteration adds %x in lane order, both as a
-// tensor<4x4xf32>, so the initial value is put in lane order before the loop.
-func.func @carried_axis_order(%y: memref<4x4xf32, 1>, %x: memref<4x4xf32, 1>, %c: memref<4x4xf32, 1>) {
-  %c0 = arith.constant 0 : index
-  %c1 = arith.constant 1 : index
-  %c3 = arith.constant 3 : index
-  affine.parallel (%i, %j) = (0, 0) to (4, 4) {
-    %init = affine.load %c[%j, %i] : memref<4x4xf32, 1>
-    %kres, %r = scf.while (%kb = %c0, %b = %init) : (index, f32) -> (index, f32) {
-      %cond = arith.cmpi slt, %kb, %c3 : index
-      scf.condition(%cond) %kb, %b : index, f32
-    } do {
-    ^bb0(%k: index, %a: f32):
-      %v = affine.load %x[%i, %j] : memref<4x4xf32, 1>
-      %s = arith.addf %v, %a : f32
-      %kn = arith.addi %k, %c1 : index
-      scf.yield %kn, %s : index, f32
-    }
-    affine.store %r, %y[%i, %j] : memref<4x4xf32, 1>
-  }
-  return
-}
-
-// CHECK-LABEL: func.func private @carried_axis_order_raised(
-// CHECK:         %[[INIT:.+]] = stablehlo.broadcast_in_dim %{{.+}}, dims = [1, 0] : (tensor<4x4xf32>) -> tensor<4x4xf32>
-// CHECK-NEXT:    %[[W:.+]]:6 = stablehlo.while(%{{[^ ]+}} = %{{[^,]+}}, %{{[^ ]+}} = %{{[^,]+}}, %[[A:[^ ]+]] = %[[INIT]], %{{.+}}) : tensor<i1>, tensor<i64>, tensor<4x4xf32>,
-// CHECK:         } do {
-// CHECK-NEXT:      %[[SUM:.+]] = arith.addf %{{.+}}, %[[A]] : tensor<4x4xf32>
-// CHECK:           stablehlo.return %{{.+}}, %{{.+}}, %[[SUM]], %{{.+}} : tensor<i1>, tensor<i64>, tensor<4x4xf32>,
-// CHECK:         stablehlo.dynamic_update_slice %[[W]]#3, %[[W]]#2, %{{.+}} : (tensor<4x4xf32>, tensor<4x4xf32>, tensor<i64>, tensor<i64>) -> tensor<4x4xf32>

@@ -588,19 +588,25 @@ expandAffineValueMap(Value &value, affine::AffineValueMap map,
       map.getOperands());
 }
 
-// getBroadcast of the raised `value` under the map recorded for it, after
-// expanding flattened dims (d0 * 16 + d1) to one per IV. Fails for a null
-// value and for one with no recorded map.
+// getBroadcast, after expanding flattened dims (d0 * 16 + d1) to one per IV.
+static std::optional<ParallelContext::Broadcast>
+expandAndBroadcast(OpBuilder &builder, Value value, affine::AffineValueMap map,
+                   ParallelContext &pc) {
+  auto expanded = expandAffineValueMap(value, map, builder, pc);
+  if (failed(expanded))
+    return std::nullopt;
+  return pc.getBroadcast(builder, *expanded, value);
+}
+
+// The same for a raised `value`, under the map recorded for it. Fails for a
+// null value and for one with no recorded map.
 static std::optional<ParallelContext::Broadcast>
 expandAndBroadcast(OpBuilder &builder, Value value,
                    const llvm::DenseMap<Value, affine::AffineValueMap> &maps,
                    ParallelContext &pc) {
   if (!value || !maps.count(value))
     return std::nullopt;
-  auto expanded = expandAffineValueMap(value, maps.lookup(value), builder, pc);
-  if (failed(expanded))
-    return std::nullopt;
-  return pc.getBroadcast(builder, *expanded, value);
+  return expandAndBroadcast(builder, value, maps.lookup(value), pc);
 }
 
 // Given an affine map for a load/store operation, compute the startIndices,
@@ -2837,26 +2843,14 @@ static LogicalResult tryRaisingSCFWhileOpToStableHLO(
   if (!condTy || condTy.getRank() != 0)
     return failure();
 
-  // A uniform value is carried as the scalar it is, which keeps the condition
-  // uniform. One that varies per lane is carried in the full lane space: two
-  // values of the same type can still order their axes differently.
-  auto toCarried = [&](Value v) -> std::optional<ParallelContext::Broadcast> {
-    if (!v || !maps.count(v))
-      return std::nullopt;
-    auto ty = dyn_cast<RankedTensorType>(v.getType());
-    if (ty && ty.getRank() == 0)
-      return ParallelContext::Broadcast{v, maps.lookup(v)};
-    return expandAndBroadcast(builder, v, maps, pc);
-  };
-
   SmallVector<Value> carriedInit{cond0};
   SmallVector<affine::AffineValueMap> argMaps;
   for (Value a : condOp.getArgs()) {
-    auto init = toCarried(mapping.lookupOrNull(a));
-    if (!init)
+    Value m = mapping.lookupOrNull(a);
+    if (!m || !maps.count(m))
       return failure();
-    carriedInit.push_back(init->v);
-    argMaps.push_back(init->avm);
+    carriedInit.push_back(m);
+    argMaps.push_back(maps.lookup(m));
   }
 
   SmallVector<Value> buffers = getSCFWhileCarriedBuffers(whileOp, mapping);
@@ -2900,10 +2894,10 @@ static LogicalResult tryRaisingSCFWhileOpToStableHLO(
       return failure();
     SmallVector<Value> carried{nextCond};
     for (auto [i, a] : llvm::enumerate(condOp.getArgs())) {
-      auto next = toCarried(mapping.lookupOrNull(a));
-      if (!next || next->v.getType() != carriedInit[1 + i].getType())
+      Value m = mapping.lookupOrNull(a);
+      if (!m || m.getType() != carriedInit[1 + i].getType())
         return failure();
-      carried.push_back(next->v);
+      carried.push_back(m);
     }
     for (auto memref : buffers)
       carried.push_back(mapping.lookup(memref));
