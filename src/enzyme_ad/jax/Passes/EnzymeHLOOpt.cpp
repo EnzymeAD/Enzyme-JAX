@@ -15519,6 +15519,8 @@ struct ConcatReduce
       if (!reduce || reduce.getInputs().size() != 1)
         return failure();
       auto type = cast<RankedTensorType>(reduce.getInputs()[0].getType());
+      if (!type.hasStaticShape())
+        return failure();
       SmallVector<int64_t> shape, dims;
       bool unitReduced = false;
       for (int64_t d = 0; d < type.getRank(); d++) {
@@ -15536,7 +15538,8 @@ struct ConcatReduce
       if (unitReduced && dims.empty())
         return failure();
       if (!reduces.empty() &&
-          (reduce.getInitValues() != reduces[0].getInitValues() ||
+          (shape.size() != shapes[0].size() ||
+           reduce.getInitValues() != reduces[0].getInitValues() ||
            !OperationEquivalence::isRegionEquivalentTo(
                &reduce.getBody(), &reduces[0].getBody(),
                OperationEquivalence::IgnoreLocations)))
@@ -15544,7 +15547,7 @@ struct ConcatReduce
       SmallVector<int64_t> perm;
       if (!reduces.empty() && dims != dimss[0]) {
         ArrayRef<int64_t> shape0 = shapes[0], dims0 = dimss[0];
-        if (shape.size() != shape0.size() || dims.size() != dims0.size())
+        if (dims.size() != dims0.size())
           return failure();
         SmallVector<int64_t> kept, kept0;
         for (int64_t d = 0, e = shape.size(); d < e; d++) {
@@ -15593,9 +15596,9 @@ struct ConcatReduce
         for (int64_t d = 0; d < e; d++)
           if (d != i && type.getShape()[d] != resultType.getShape()[d])
             same = false;
-        if (cast<RankedTensorType>(v.getType()).getShape()[c] %
-                type.getShape()[i] !=
-            0)
+        int64_t rdim = type.getShape()[i];
+        int64_t vdim = cast<RankedTensorType>(v.getType()).getShape()[c];
+        if (rdim == 0 ? vdim != 0 : vdim % rdim != 0)
           same = false;
       }
       if (same) {
@@ -15621,8 +15624,6 @@ struct ConcatReduce
     // The inputs (unit reduced dimensions dropped) must agree on every
     // dimension but the concatenated one.
     for (ArrayRef<int64_t> shape : shapes) {
-      if (shape.size() != inputShape.size())
-        return failure();
       for (int64_t d = 0, e = shape.size(); d < e; d++)
         if (d != dim && shape[d] != inputShape[d])
           return failure();
