@@ -281,3 +281,130 @@ func.func @permuted_input(%a: tensor<5x8x5x5xf64>, %b: tensor<8x5x5x5xf64>, %c: 
 // CHECK-NEXT: %[[R:[^ ,:)]+]] = stablehlo.reduce(%[[CC]] init: %[[Z]]) applies stablehlo.add across dimensions = [0] : (tensor<5x8x5x15xf64>, tensor<f64>) -> tensor<8x5x15xf64>
 // CHECK-NEXT: return %[[R]] : tensor<8x5x15xf64>
 // CHECK-NEXT: }
+
+// A scalar reduction following a vector reduction along the same reduced
+// dimension (Reactant.jl#4084): inputs differ in rank, left alone without
+// reading past the scalar's empty shape.
+func.func @scalar_after_vector(%x: tensor<3x2xf64>) -> tensor<3xf64> {
+  %z = stablehlo.constant dense<0.0> : tensor<f64>
+  %r0 = stablehlo.reduce(%x init: %z) applies stablehlo.add across dimensions = [0] : (tensor<3x2xf64>, tensor<f64>) -> tensor<2xf64>
+  %flat = stablehlo.reshape %x : (tensor<3x2xf64>) -> tensor<6xf64>
+  %r1 = stablehlo.reduce(%flat init: %z) applies stablehlo.add across dimensions = [0] : (tensor<6xf64>, tensor<f64>) -> tensor<f64>
+  %s1 = stablehlo.reshape %r1 : (tensor<f64>) -> tensor<1xf64>
+  %c = stablehlo.concatenate %r0, %s1, dim = 0 : (tensor<2xf64>, tensor<1xf64>) -> tensor<3xf64>
+  return %c : tensor<3xf64>
+}
+
+// CHECK-LABEL: func.func @scalar_after_vector(
+// CHECK-SAME: %[[X:[^ ,:)]+]]: tensor<3x2xf64>) -> tensor<3xf64> {
+// CHECK-NEXT: %[[Z:[^ ,:)]+]] = stablehlo.constant dense<0.000000e+00> : tensor<f64>
+// CHECK-NEXT: %[[R0:[^ ,:)]+]] = stablehlo.reduce(%[[X]] init: %[[Z]]) applies stablehlo.add across dimensions = [0] : (tensor<3x2xf64>, tensor<f64>) -> tensor<2xf64>
+// CHECK-NEXT: %[[FLAT:[^ ,:)]+]] = stablehlo.reshape %[[X]] : (tensor<3x2xf64>) -> tensor<6xf64>
+// CHECK-NEXT: %[[R1:[^ ,:)]+]] = stablehlo.reduce(%[[FLAT]] init: %[[Z]]) applies stablehlo.add across dimensions = [0] : (tensor<6xf64>, tensor<f64>) -> tensor<f64>
+// CHECK-NEXT: %[[S1:[^ ,:)]+]] = stablehlo.reshape %[[R1]] : (tensor<f64>) -> tensor<1xf64>
+// CHECK-NEXT: %[[C:[^ ,:)]+]] = stablehlo.concatenate %[[R0]], %[[S1]], dim = 0 : (tensor<2xf64>, tensor<1xf64>) -> tensor<3xf64>
+// CHECK-NEXT: return %[[C]] : tensor<3xf64>
+// CHECK-NEXT: }
+
+// Same with a higher-rank non-scalar reduction first (kept_unit reversed):
+// left alone without reading past the lower-rank result's shape.
+func.func @kept_unit_reversed(%x: tensor<8x4x4x3xf64>, %y: tensor<8x4x4x3x1xf64>) -> tensor<8x4x6xf64> {
+  %z = stablehlo.constant dense<0.0> : tensor<f64>
+  %0 = stablehlo.reduce(%x init: %z) applies stablehlo.add across dimensions = [1] : (tensor<8x4x4x3xf64>, tensor<f64>) -> tensor<8x4x3xf64>
+  %1 = stablehlo.reduce(%y init: %z) applies stablehlo.add across dimensions = [1] : (tensor<8x4x4x3x1xf64>, tensor<f64>) -> tensor<8x4x3x1xf64>
+  %r = stablehlo.reshape %1 : (tensor<8x4x3x1xf64>) -> tensor<8x4x3xf64>
+  %c = stablehlo.concatenate %r, %0, dim = 2 : (tensor<8x4x3xf64>, tensor<8x4x3xf64>) -> tensor<8x4x6xf64>
+  return %c : tensor<8x4x6xf64>
+}
+
+// CHECK-LABEL: func.func @kept_unit_reversed(
+// CHECK-SAME: %[[X:[^ ,:)]+]]: tensor<8x4x4x3xf64>, %[[Y:[^ ,:)]+]]: tensor<8x4x4x3x1xf64>) -> tensor<8x4x6xf64> {
+// CHECK-NEXT: %[[Z:[^ ,:)]+]] = stablehlo.constant dense<0.000000e+00> : tensor<f64>
+// CHECK-NEXT: %[[RX:[^ ,:)]+]] = stablehlo.reduce(%[[X]] init: %[[Z]]) applies stablehlo.add across dimensions = [1] : (tensor<8x4x4x3xf64>, tensor<f64>) -> tensor<8x4x3xf64>
+// CHECK-NEXT: %[[RY:[^ ,:)]+]] = stablehlo.reduce(%[[Y]] init: %[[Z]]) applies stablehlo.add across dimensions = [1] : (tensor<8x4x4x3x1xf64>, tensor<f64>) -> tensor<8x4x3x1xf64>
+// CHECK-NEXT: %[[R:[^ ,:)]+]] = stablehlo.reshape %[[RY]] : (tensor<8x4x3x1xf64>) -> tensor<8x4x3xf64>
+// CHECK-NEXT: %[[C:[^ ,:)]+]] = stablehlo.concatenate %[[R]], %[[RX]], dim = 2 : (tensor<8x4x3xf64>, tensor<8x4x3xf64>) -> tensor<8x4x6xf64>
+// CHECK-NEXT: return %[[C]] : tensor<8x4x6xf64>
+// CHECK-NEXT: }
+
+// A zero-extent reduction concatenated with a non-empty one: merges without
+// dividing by zero.
+func.func @zero_extent(%a: tensor<0x4xf64>, %b: tensor<3x4xf64>) -> tensor<3xf64> {
+  %z = stablehlo.constant dense<0.0> : tensor<f64>
+  %ra = stablehlo.reduce(%a init: %z) applies stablehlo.add across dimensions = [1] : (tensor<0x4xf64>, tensor<f64>) -> tensor<0xf64>
+  %rb = stablehlo.reduce(%b init: %z) applies stablehlo.add across dimensions = [1] : (tensor<3x4xf64>, tensor<f64>) -> tensor<3xf64>
+  %r = stablehlo.concatenate %ra, %rb, dim = 0 : (tensor<0xf64>, tensor<3xf64>) -> tensor<3xf64>
+  return %r : tensor<3xf64>
+}
+
+// CHECK-LABEL: func.func @zero_extent(
+// CHECK-SAME: %[[A:[^ ,:)]+]]: tensor<0x4xf64>, %[[B:[^ ,:)]+]]: tensor<3x4xf64>) -> tensor<3xf64> {
+// CHECK-NEXT: %[[Z:[^ ,:)]+]] = stablehlo.constant dense<0.000000e+00> : tensor<f64>
+// CHECK-NEXT: %[[C:[^ ,:)]+]] = stablehlo.concatenate %[[A]], %[[B]], dim = 0 : (tensor<0x4xf64>, tensor<3x4xf64>) -> tensor<3x4xf64>
+// CHECK-NEXT: %[[R:[^ ,:)]+]] = stablehlo.reduce(%[[C]] init: %[[Z]]) applies stablehlo.add across dimensions = [1] : (tensor<3x4xf64>, tensor<f64>) -> tensor<3xf64>
+// CHECK-NEXT: return %[[R]] : tensor<3xf64>
+// CHECK-NEXT: }
+
+// Zero-extent reduction reshaped to non-zero extent along the concatenated
+// dimension: left alone without dividing by zero.
+func.func @zero_extent_reshaped(%a: tensor<0x4x3xf64>, %b: tensor<0x4x3xf64>) -> tensor<4x0xf64> {
+  %z = stablehlo.constant dense<0.0> : tensor<f64>
+  %ra = stablehlo.reduce(%a init: %z) applies stablehlo.add across dimensions = [2] : (tensor<0x4x3xf64>, tensor<f64>) -> tensor<0x4xf64>
+  %rb = stablehlo.reduce(%b init: %z) applies stablehlo.add across dimensions = [2] : (tensor<0x4x3xf64>, tensor<f64>) -> tensor<0x4xf64>
+  %sa = stablehlo.reshape %ra : (tensor<0x4xf64>) -> tensor<2x0xf64>
+  %sb = stablehlo.reshape %rb : (tensor<0x4xf64>) -> tensor<2x0xf64>
+  %r = stablehlo.concatenate %sa, %sb, dim = 0 : (tensor<2x0xf64>, tensor<2x0xf64>) -> tensor<4x0xf64>
+  return %r : tensor<4x0xf64>
+}
+
+// CHECK-LABEL: func.func @zero_extent_reshaped(
+// CHECK-SAME: %[[A:[^ ,:)]+]]: tensor<0x4x3xf64>, %[[B:[^ ,:)]+]]: tensor<0x4x3xf64>) -> tensor<4x0xf64> {
+// CHECK-NEXT: %[[Z:[^ ,:)]+]] = stablehlo.constant dense<0.000000e+00> : tensor<f64>
+// CHECK-NEXT: %[[RA:[^ ,:)]+]] = stablehlo.reduce(%[[A]] init: %[[Z]]) applies stablehlo.add across dimensions = [2] : (tensor<0x4x3xf64>, tensor<f64>) -> tensor<0x4xf64>
+// CHECK-NEXT: %[[RB:[^ ,:)]+]] = stablehlo.reduce(%[[B]] init: %[[Z]]) applies stablehlo.add across dimensions = [2] : (tensor<0x4x3xf64>, tensor<f64>) -> tensor<0x4xf64>
+// CHECK-NEXT: %[[SA:[^ ,:)]+]] = stablehlo.reshape %[[RA]] : (tensor<0x4xf64>) -> tensor<2x0xf64>
+// CHECK-NEXT: %[[SB:[^ ,:)]+]] = stablehlo.reshape %[[RB]] : (tensor<0x4xf64>) -> tensor<2x0xf64>
+// CHECK-NEXT: %[[C:[^ ,:)]+]] = stablehlo.concatenate %[[SA]], %[[SB]], dim = 0 : (tensor<2x0xf64>, tensor<2x0xf64>) -> tensor<4x0xf64>
+// CHECK-NEXT: return %[[C]] : tensor<4x0xf64>
+// CHECK-NEXT: }
+
+// Reductions whose inputs have a dynamic reduced dimension (even though the
+// concatenate itself has static shapes): runtime extents may differ, left alone.
+func.func @dynamic_reduced(%a: tensor<2x?xf64>, %b: tensor<2x?xf64>) -> tensor<4xf64> {
+  %z = stablehlo.constant dense<0.0> : tensor<f64>
+  %ra = stablehlo.reduce(%a init: %z) applies stablehlo.add across dimensions = [1] : (tensor<2x?xf64>, tensor<f64>) -> tensor<2xf64>
+  %rb = stablehlo.reduce(%b init: %z) applies stablehlo.add across dimensions = [1] : (tensor<2x?xf64>, tensor<f64>) -> tensor<2xf64>
+  %r = stablehlo.concatenate %ra, %rb, dim = 0 : (tensor<2xf64>, tensor<2xf64>) -> tensor<4xf64>
+  return %r : tensor<4xf64>
+}
+
+// CHECK-LABEL: func.func @dynamic_reduced(
+// CHECK-SAME: %[[A:[^ ,:)]+]]: tensor<2x?xf64>, %[[B:[^ ,:)]+]]: tensor<2x?xf64>) -> tensor<4xf64> {
+// CHECK-NEXT: %[[Z:[^ ,:)]+]] = stablehlo.constant dense<0.000000e+00> : tensor<f64>
+// CHECK-NEXT: %[[RA:[^ ,:)]+]] = stablehlo.reduce(%[[A]] init: %[[Z]]) applies stablehlo.add across dimensions = [1] : (tensor<2x?xf64>, tensor<f64>) -> tensor<2xf64>
+// CHECK-NEXT: %[[RB:[^ ,:)]+]] = stablehlo.reduce(%[[B]] init: %[[Z]]) applies stablehlo.add across dimensions = [1] : (tensor<2x?xf64>, tensor<f64>) -> tensor<2xf64>
+// CHECK-NEXT: %[[C:[^ ,:)]+]] = stablehlo.concatenate %[[RA]], %[[RB]], dim = 0 : (tensor<2xf64>, tensor<2xf64>) -> tensor<4xf64>
+// CHECK-NEXT: return %[[C]] : tensor<4xf64>
+// CHECK-NEXT: }
+
+// The same through stacked broadcasts: left alone.
+func.func @dynamic_reduced_stacked(%a: tensor<?x3xf32>, %b: tensor<?x3xf32>) -> tensor<2x3xf32> {
+  %z = stablehlo.constant dense<0.0> : tensor<f32>
+  %ra = stablehlo.reduce(%a init: %z) applies stablehlo.add across dimensions = [0] : (tensor<?x3xf32>, tensor<f32>) -> tensor<3xf32>
+  %rb = stablehlo.reduce(%b init: %z) applies stablehlo.add across dimensions = [0] : (tensor<?x3xf32>, tensor<f32>) -> tensor<3xf32>
+  %ba = stablehlo.broadcast_in_dim %ra, dims = [1] : (tensor<3xf32>) -> tensor<1x3xf32>
+  %bb = stablehlo.broadcast_in_dim %rb, dims = [1] : (tensor<3xf32>) -> tensor<1x3xf32>
+  %r = stablehlo.concatenate %ba, %bb, dim = 0 : (tensor<1x3xf32>, tensor<1x3xf32>) -> tensor<2x3xf32>
+  return %r : tensor<2x3xf32>
+}
+
+// CHECK-LABEL: func.func @dynamic_reduced_stacked(
+// CHECK-SAME: %[[A:[^ ,:)]+]]: tensor<?x3xf32>, %[[B:[^ ,:)]+]]: tensor<?x3xf32>) -> tensor<2x3xf32> {
+// CHECK-NEXT: %[[Z:[^ ,:)]+]] = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+// CHECK-NEXT: %[[RA:[^ ,:)]+]] = stablehlo.reduce(%[[A]] init: %[[Z]]) applies stablehlo.add across dimensions = [0] : (tensor<?x3xf32>, tensor<f32>) -> tensor<3xf32>
+// CHECK-NEXT: %[[RB:[^ ,:)]+]] = stablehlo.reduce(%[[B]] init: %[[Z]]) applies stablehlo.add across dimensions = [0] : (tensor<?x3xf32>, tensor<f32>) -> tensor<3xf32>
+// CHECK-NEXT: %[[BA:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[RA]], dims = [1] : (tensor<3xf32>) -> tensor<1x3xf32>
+// CHECK-NEXT: %[[BB:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[RB]], dims = [1] : (tensor<3xf32>) -> tensor<1x3xf32>
+// CHECK-NEXT: %[[C:[^ ,:)]+]] = stablehlo.concatenate %[[BA]], %[[BB]], dim = 0 : (tensor<1x3xf32>, tensor<1x3xf32>) -> tensor<2x3xf32>
+// CHECK-NEXT: return %[[C]] : tensor<2x3xf32>
+// CHECK-NEXT: }
