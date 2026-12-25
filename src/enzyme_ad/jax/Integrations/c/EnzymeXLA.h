@@ -241,6 +241,9 @@ typedef struct {
   bool sum_to_reducewindow;
   bool sum_to_conv;
   bool aggressive_sum_to_conv;
+  // Precision config attached to formed convolution ops.
+  // ENZYMEXLA_PRECISION_DEFAULT leaves precision_config omitted.
+  EnzymeXLAPrecision convolution_precision;
   bool while_concat;
   bool aggressive_propagation;
 

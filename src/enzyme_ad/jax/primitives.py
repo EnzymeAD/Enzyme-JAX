@@ -137,6 +137,7 @@ def optimization_passes(
     enable_loop_raising_passes: bool = True,
     enable_dot_formation_passes: bool = True,
     dot_general_precision: str = "default",
+    convolution_precision: str = "default",
     max_reused_const_prop_size: int = 1024,
     aggressive_propagation: bool = True,
 ):
@@ -149,6 +150,11 @@ def optimization_passes(
         precision_map.get(dot_general_precision.lower(), 0)
         if isinstance(dot_general_precision, str)
         else int(dot_general_precision)
+    )
+    conv_prec = (
+        precision_map.get(convolution_precision.lower(), 0)
+        if isinstance(convolution_precision, str)
+        else int(convolution_precision)
     )
 
     # Call the C API to get the transform passes list
@@ -164,6 +170,7 @@ def optimization_passes(
         False,  # sum_to_reducewindow
         False,  # sum_to_conv
         False,  # aggressive_sum_to_conv
+        conv_prec,  # convolution_precision
         False,  # while_concat
         aggressive_propagation,  # aggressive_propagation
         False,  # is_sharded

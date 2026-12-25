@@ -249,7 +249,13 @@ def EnzymeHLOOptPass : Pass<"enzyme-hlo-opt"> {
         /*CLI argument=*/"dot_general_precision",
         /*type=*/"int64_t",
         /*default=*/"0",
-        /*description=*/"Precision config for formed dot_general ops (0=default/omitted, 1=HIGH, 2=HIGHEST)">
+        /*description=*/"Precision config for formed dot_general ops (0=default/omitted, 1=HIGH, 2=HIGHEST)">,
+    Option<
+        /*C++ variable name=*/"convolution_precision",
+        /*CLI argument=*/"convolution_precision",
+        /*type=*/"int64_t",
+        /*default=*/"0",
+        /*description=*/"Precision config for formed convolution ops (0=default/omitted, 1=HIGH, 2=HIGHEST)">
   ];
 }
 

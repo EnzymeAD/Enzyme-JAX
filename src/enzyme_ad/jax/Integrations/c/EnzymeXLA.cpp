@@ -394,6 +394,14 @@ static std::string passWithArg(const char *name, int64_t arg) {
   return absl::StrCat(name, "(", arg, ")");
 }
 
+static std::string passWithPrecision(const char *name, int64_t arg,
+                                     EnzymeXLAPrecision precision) {
+  if (precision != ENZYMEXLA_PRECISION_DEFAULT)
+    return absl::StrCat(name, "(", arg, ",", static_cast<int64_t>(precision),
+                        ")");
+  return absl::StrCat(name, "(", arg, ")");
+}
+
 // Helper: format a pass with benefit and a parenthesized int64 argument.
 static std::string passWithBenefitAndArg(const char *name, int benefit,
                                          int64_t arg) {
@@ -740,10 +748,14 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("scatter_of_scatter_simplify");
 }
 
-static void addSelfToConvolutionLikePasses(std::vector<std::string> &list) {
-  list.push_back("self_subtract_to_convolution_like(0)");
-  list.push_back("self_add_to_convolution_like(0)");
-  list.push_back("self_mul_to_convolution_like(0)");
+static void addSelfToConvolutionLikePasses(std::vector<std::string> &list,
+                                           EnzymeXLAPrecision convPrecision) {
+  list.push_back(
+      passWithPrecision("self_subtract_to_convolution_like", 0, convPrecision));
+  list.push_back(
+      passWithPrecision("self_add_to_convolution_like", 0, convPrecision));
+  list.push_back(
+      passWithPrecision("self_mul_to_convolution_like", 0, convPrecision));
 }
 
 static void addStructuredTensorsSyrkPasses(std::vector<std::string> &list) {
@@ -1170,7 +1182,7 @@ void enzymexlaGetTransformPassesList(
                          options->dot_general_precision);
 
   if (options->enable_self_to_convolution_like_passes) {
-    addSelfToConvolutionLikePasses(list);
+    addSelfToConvolutionLikePasses(list, options->convolution_precision);
   }
 
   // Structured tensors detection (syrk) — only when not sharded
@@ -1237,10 +1249,12 @@ void enzymexlaGetTransformPassesList(
     list.push_back("sum_to_reducewindow");
   }
   if (options->sum_to_conv) {
-    list.push_back("sum_to_conv(0)");
+    list.push_back(
+        passWithPrecision("sum_to_conv", 0, options->convolution_precision));
   }
   if (options->aggressive_sum_to_conv) {
-    list.push_back("sum_to_conv(1)");
+    list.push_back(
+        passWithPrecision("sum_to_conv", 1, options->convolution_precision));
   }
   if (options->while_concat) {
     list.push_back("while_concat");

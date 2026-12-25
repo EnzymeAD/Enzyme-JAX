@@ -519,8 +519,8 @@ NB_MODULE(enzyme_call, m) {
            int reshape_propagate, int transpose_propagate, bool no_nan,
            bool all_finite, bool dus_to_concat, bool dus_slice_simplify,
            bool sum_to_reducewindow, bool sum_to_conv,
-           bool aggressive_sum_to_conv, bool while_concat,
-           bool aggressive_propagation, bool is_sharded,
+           bool aggressive_sum_to_conv, int convolution_precision,
+           bool while_concat, bool aggressive_propagation, bool is_sharded,
            bool raise_shlo_to_blas_lapack, bool recognize_comms,
            bool lower_comms, bool enable_structured_tensors_detection_passes,
            bool enable_structured_tensors_passes,
@@ -549,6 +549,8 @@ NB_MODULE(enzyme_call, m) {
           options.sum_to_reducewindow = sum_to_reducewindow;
           options.sum_to_conv = sum_to_conv;
           options.aggressive_sum_to_conv = aggressive_sum_to_conv;
+          options.convolution_precision =
+              (EnzymeXLAPrecision)convolution_precision;
           options.while_concat = while_concat;
           options.aggressive_propagation = aggressive_propagation;
           options.is_sharded = is_sharded;
