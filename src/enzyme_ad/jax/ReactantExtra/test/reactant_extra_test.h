@@ -11,8 +11,9 @@
 // Opaque C++ runtime handle managed by reactantXLAInit and reactantXLADeInit.
 struct LinkableRuntime;
 
-// Opaque PJRT C-API plugin function table.
+// Opaque PJRT C-API plugin function table and attribute entry.
 struct PJRT_Api;
+struct PJRT_NamedValue;
 
 // Minimal MLIR C-API opaque handle structs matching upstream C-API layout.
 struct MlirContext {
@@ -78,27 +79,6 @@ struct JLHloCostAnalysisProperties {
   float operand1_bytes_accessed;
   float output_root_bytes_accessed;
   float reserved0;
-};
-
-// Value discriminator for JLDeviceAttribute::kind.
-enum JLDeviceAttributeKind : int32_t {
-  kJLDeviceAttributeString = 0,
-  kJLDeviceAttributeBool = 1,
-  kJLDeviceAttributeInt64 = 2,
-  kJLDeviceAttributeInt64List = 3,
-  kJLDeviceAttributeFloat = 4,
-};
-
-// Device attribute snapshot entry returned by pjrt_device_get_attributes and
-// ifrt_DeviceGetAttributes and freed by reactant_free_device_attributes.
-struct JLDeviceAttribute {
-  const char *name;
-  const char *string_value;
-  const int64_t *int64_list_value;
-  int64_t int64_value;
-  int64_t size;
-  float float_value;
-  int32_t kind;
 };
 
 // Device memory allocator statistics populated by PjRtDeviceGetAllocatorStats.
@@ -332,9 +312,11 @@ void ClientGetAddressableDevices(void *client, void **out_devices);
 void *DeviceToClient(void *device);
 bool pjrt_device_is_addressable(void *device);
 int pjrt_device_process_index(void *device);
-JLDeviceAttribute *pjrt_device_get_attributes(void *device, int64_t *out_count);
-void reactant_free_device_attributes(JLDeviceAttribute *attributes,
-                                     int64_t count);
+size_t pjrt_device_get_attributes_size(void *device);
+size_t pjrt_device_get_attributes(void *device, PJRT_NamedValue *attributes,
+                                  size_t max_attributes);
+bool pjrt_device_get_attribute(void *device, const char *name, size_t name_size,
+                               PJRT_NamedValue *out_attribute);
 int64_t PjRtDeviceGetLocalDeviceId(void *device);
 int64_t PjRtDeviceGetGlobalDeviceId(void *device);
 int64_t PjRtDeviceGetLocalHardwareId(void *device);
@@ -428,7 +410,11 @@ const char *ifrt_DeviceGetKind(void *device);
 void *ifrt_DeviceToClient(void *device);
 bool ifrt_DeviceIsAddressable(void *device);
 int ifrt_DeviceGetProcessIndex(void *device);
-JLDeviceAttribute *ifrt_DeviceGetAttributes(void *device, int64_t *out_count);
+size_t ifrt_DeviceGetAttributesSize(void *device);
+size_t ifrt_DeviceGetAttributes(void *device, PJRT_NamedValue *attributes,
+                                size_t max_attributes);
+bool ifrt_DeviceGetAttribute(void *device, const char *name, size_t name_size,
+                             PJRT_NamedValue *out_attribute);
 int64_t ifrt_DeviceGetLocalHardwareId(void *device);
 void *ifrt_DeviceGetDefaultMemory(void *device);
 void **ifrt_DeviceGetMemories(void *device, int32_t *num_memories);
