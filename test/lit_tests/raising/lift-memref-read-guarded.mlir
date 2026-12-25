@@ -107,14 +107,14 @@ module {
 }
 
 // CHECK-LABEL: func.func @looped(
+// CHECK: affine.if
 // CHECK-NOT: load
 // CHECK: affine.for
-// CHECK: affine.if
-// CHECK-NEXT: %[[T:.+]] = affine.load
-// CHECK-NEXT: affine.store %[[T]]
+// CHECK: %[[V:.+]] = memref.load
+// CHECK-NEXT: affine.if
+// CHECK-NEXT: affine.store %[[V]]
 // CHECK-NEXT: } else {
-// CHECK-NEXT: %[[E:.+]] = affine.load
-// CHECK-NEXT: affine.store %[[E]]
+// CHECK-NEXT: affine.store %[[V]]
 
 // -----
 
