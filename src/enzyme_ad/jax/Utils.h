@@ -2025,6 +2025,10 @@ Value SliceOpCreate(
     ArrayRef<int64_t> sliceStrides,
     std::optional<sdy::TensorShardingPerValueAttr> sharding = std::nullopt);
 
+std::optional<int64_t> getStaticDynamicSliceStart(Value start, int64_t size,
+                                                  int64_t shape,
+                                                  bool &outOfBounds);
+
 Value DynamicSliceOpCreate(
     OpBuilder &builder, Location loc, Value input, ArrayRef<Value> sliceStarts,
     ArrayRef<int64_t> sliceSizes,
