@@ -44073,8 +44073,10 @@ struct DotGeneralNoContractionToMul final
       return rewriter.notifyMatchFailure(op, "has a dot algorithm");
     if (auto precision = op.getPrecisionConfigAttr())
       for (auto p : precision.getAsRange<stablehlo::PrecisionAttr>())
-        if (p.getValue() != stablehlo::Precision::DEFAULT)
-          return rewriter.notifyMatchFailure(op, "non-default precision");
+        if (p.getValue() != stablehlo::Precision::DEFAULT &&
+            p.getValue() != stablehlo::Precision::HIGHEST)
+          return rewriter.notifyMatchFailure(op,
+                                             "unsupported precision config");
 
     auto lhsTy = cast<RankedTensorType>(op.getLhs().getType());
     auto rhsTy = cast<RankedTensorType>(op.getRhs().getType());
