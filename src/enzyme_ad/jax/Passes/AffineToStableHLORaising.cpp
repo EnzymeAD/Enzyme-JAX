@@ -37,6 +37,7 @@
 #include "Interfaces/AutoDiffTypeInterface.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 
+#include "src/enzyme_ad/jax/Dialect/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/APInt.h"
@@ -287,6 +288,7 @@ struct ParallelContext {
     bool preferWhileRaising = true;
     bool strip_llvm_debuginfo = false;
     int64_t unrollBudget = 1 << 16;
+    bool raiseTridiagonalSolve = true;
   } options;
 
   explicit ParallelContext(Options &options) : options(options) {}
@@ -4165,6 +4167,736 @@ static int64_t unrollCost(Operation *op) {
   return std::min(std::max(trip, (int64_t)1) * body, (int64_t)1 << 40);
 }
 
+// A batched tridiagonal solve written as a Thomas sweep: per column, a
+// forward loop eliminating the lower diagonal and carrying the pivot and the
+// solution, then a back substitution loop. Both loops count from 0; with L
+// their trip count, the system has L + 1 levels:
+//
+//   before the loops: pivot = firstDiagonal; x[0] = firstRhs / pivot
+//   forward n:        ratio[n + 1] = upper / pivot       (stored)
+//                     pivot = diagonal - lower * ratio[n + 1]
+//                     x[n + 1] = (rhs - lower * x[n]) / pivot  (stored)
+//   backward m:       k = L - 1 - m; x[k] -= ratio[k + 1] * x[k + 1]
+//
+// The elimination may keep the right-hand side where the new pivot is nearly
+// zero, and the products may be masked to zero where the off-diagonal is
+// zero (Julia's `x * y * (x != 0)`). The tridiagonal solve does neither.
+struct ThomasSweep {
+  affine::AffineForOp forward, backward;
+  int64_t numIterations;
+  unsigned pivotPosition, solutionPosition;
+  Value firstDiagonal, firstRhs, lower, diagonal, upper, rhs;
+  Value ratio, nextPivot, nextSolution, solution;
+  affine::AffineStoreOp ratioStore, eliminatedStore, solutionStore;
+  // The forward body's ops that depend on a carried value, stores included,
+  // and, in order, those that depend on the pivot only.
+  llvm::SmallPtrSet<Operation *, 16> recurrenceOps;
+  SmallVector<Operation *> pivotOps;
+  // Whether every product is masked on its off-diagonal factor (the lower
+  // coefficient forward, the ratio backward), which confines a non-finite
+  // value to a row whose off-diagonals are zero, such as an inactive cell.
+  bool masked = false;
+};
+
+static bool isZeroFloat(Value v) { return matchPattern(v, m_AnyZeroFloat()); }
+
+// The factors of `v` if it is `x * y`, possibly masked as Julia lowers
+// `x * y * (x != 0)`: `select(x != 0, x * y, copysign(0, x * y))` or
+// `x * y * uitofp(x != 0)`. Sets `maskedFactor` to x if it is masked, to null
+// otherwise.
+static std::optional<std::pair<Value, Value>>
+matchProduct(Value v, Value &maskedFactor) {
+  maskedFactor = nullptr;
+  // The factor x if `cond` is `x != 0` (or, `negated`, `x == 0`).
+  auto testedFactor = [](Value cond, arith::MulFOp product,
+                         bool negated) -> Value {
+    auto cmp = cond.getDefiningOp<arith::CmpFOp>();
+    if (!cmp || !isZeroFloat(cmp.getRhs()) ||
+        (cmp.getLhs() != product.getLhs() && cmp.getLhs() != product.getRhs()))
+      return nullptr;
+    auto pred = cmp.getPredicate();
+    bool tests = negated ? pred == arith::CmpFPredicate::OEQ ||
+                               pred == arith::CmpFPredicate::UEQ
+                         : pred == arith::CmpFPredicate::ONE ||
+                               pred == arith::CmpFPredicate::UNE;
+    return tests ? cmp.getLhs() : nullptr;
+  };
+  if (auto mul = v.getDefiningOp<arith::MulFOp>()) {
+    for (auto [product, mask] : {std::pair(mul.getLhs(), mul.getRhs()),
+                                 std::pair(mul.getRhs(), mul.getLhs())}) {
+      auto inner = product.getDefiningOp<arith::MulFOp>();
+      auto toFloat = mask.getDefiningOp<arith::UIToFPOp>();
+      if (!inner || !toFloat)
+        continue;
+      maskedFactor = testedFactor(toFloat.getIn(), inner, false);
+      if (maskedFactor)
+        return std::pair(inner.getLhs(), inner.getRhs());
+    }
+    return std::pair(mul.getLhs(), mul.getRhs());
+  }
+  auto select = v.getDefiningOp<arith::SelectOp>();
+  if (!select)
+    return std::nullopt;
+  for (bool kept : {true, false}) {
+    Value product = kept ? select.getTrueValue() : select.getFalseValue();
+    Value zeroed = kept ? select.getFalseValue() : select.getTrueValue();
+    auto inner = product.getDefiningOp<arith::MulFOp>();
+    auto copysign = zeroed.getDefiningOp<math::CopySignOp>();
+    bool isZeroed =
+        isZeroFloat(zeroed) || (copysign && isZeroFloat(copysign.getLhs()) &&
+                                copysign.getRhs() == product);
+    if (!inner || !isZeroed)
+      continue;
+    maskedFactor = testedFactor(select.getCondition(), inner, !kept);
+    if (maskedFactor)
+      return std::pair(inner.getLhs(), inner.getRhs());
+  }
+  return std::nullopt;
+}
+
+// Whether `op`, or an op nested in it, may write `memref` (any memref if
+// null).
+static bool mayWriteMemRef(Operation *op, Value memref) {
+  bool writes = false;
+  op->walk([&](Operation *inner) {
+    auto iface = dyn_cast<MemoryEffectOpInterface>(inner);
+    if (!iface) {
+      writes |= !inner->hasTrait<OpTrait::HasRecursiveMemoryEffects>();
+      return;
+    }
+    SmallVector<MemoryEffects::EffectInstance> effects;
+    iface.getEffects(effects);
+    for (auto &effect : effects)
+      writes |= isa<MemoryEffects::Write>(effect.getEffect()) &&
+                (!memref || !effect.getValue() || effect.getValue() == memref);
+  });
+  return writes;
+}
+
+static bool mayWriteMemRefBetween(Operation *from, Operation *to,
+                                  Value memref) {
+  for (Operation *op = from->getNextNode(); op != to; op = op->getNextNode())
+    if (mayWriteMemRef(op, memref))
+      return true;
+  return false;
+}
+
+// The constant offsets from the element `b` accesses to the element `a`
+// accesses with its induction variable `ivA` (if any) replaced by
+// `offset + sign * ivB` (by `offset` if `ivB` is null).
+static std::optional<SmallVector<int64_t>>
+accessOffsets(Operation *a, Value ivA, Operation *b, Value ivB, int64_t offset,
+              int64_t sign) {
+  affine::MemRefAccess accessA(a), accessB(b);
+  if (accessA.memref != accessB.memref)
+    return std::nullopt;
+  MLIRContext *ctx = a->getContext();
+  SmallVector<Value> operands;
+  auto dim = [&](Value v) {
+    auto it = llvm::find(operands, v);
+    if (it == operands.end())
+      it = operands.insert(operands.end(), v);
+    return getAffineDimExpr(it - operands.begin(), ctx);
+  };
+  // Rewrites every operand as a dimension shared by both accesses.
+  auto rewrite = [&](affine::MemRefAccess &access, Value iv) {
+    affine::AffineValueMap valueMap;
+    access.getAccessMap(&valueMap);
+    AffineMap map = valueMap.getAffineMap();
+    SmallVector<AffineExpr> dims, syms;
+    for (unsigned i = 0, e = map.getNumInputs(); i < e; ++i) {
+      Value operand = valueMap.getOperand(i);
+      AffineExpr expr = dim(operand);
+      if (iv && operand == iv)
+        expr =
+            ivB ? offset + sign * dim(ivB) : getAffineConstantExpr(offset, ctx);
+      (i < map.getNumDims() ? dims : syms).push_back(expr);
+    }
+    return llvm::map_to_vector(map.getResults(), [&](AffineExpr e) {
+      return e.replaceDimsAndSymbols(dims, syms);
+    });
+  };
+  auto exprsA = rewrite(accessA, ivA);
+  auto exprsB = rewrite(accessB, Value());
+  SmallVector<int64_t> offsets;
+  for (auto [exprA, exprB] : llvm::zip_equal(exprsA, exprsB)) {
+    auto difference = dyn_cast<AffineConstantExpr>(
+        simplifyAffineExpr(exprA - exprB, operands.size(), 0));
+    if (!difference)
+      return std::nullopt;
+    offsets.push_back(difference.getValue());
+  }
+  return offsets;
+}
+
+static bool sameElement(Operation *a, Value ivA, Operation *b, Value ivB,
+                        int64_t offset, int64_t sign) {
+  auto offsets = accessOffsets(a, ivA, b, ivB, offset, sign);
+  return offsets && llvm::all_equal(*offsets) &&
+         (offsets->empty() || offsets->front() == 0);
+}
+
+// Whether successive iterations of the loop of `iv` access different
+// elements through `op`.
+static bool distinctPerIteration(Operation *op, Value iv) {
+  auto offsets = accessOffsets(op, iv, op, iv, 1, 1);
+  return offsets && llvm::any_of(*offsets, [](int64_t o) { return o != 0; });
+}
+
+// Whether `a` and `b` are one value, or loads of one element in one block
+// with no write to it between them.
+static bool sameValue(Value a, Value b, Value iv) {
+  if (a == b)
+    return true;
+  auto loadA = a.getDefiningOp<affine::AffineLoadOp>();
+  auto loadB = b.getDefiningOp<affine::AffineLoadOp>();
+  if (!loadA || !loadB || loadA->getBlock() != loadB->getBlock() ||
+      !sameElement(loadA, iv, loadB, iv, 0, 1))
+    return false;
+  if (loadB->isBeforeInBlock(loadA))
+    std::swap(loadA, loadB);
+  return !mayWriteMemRefBetween(loadA, loadB, loadA.getMemref());
+}
+
+// The forward body, with the pivot carried at `pivotPosition`.
+static bool matchThomasForward(ThomasSweep &sweep, unsigned pivotPosition) {
+  affine::AffineForOp forward = sweep.forward;
+  Block *body = forward.getBody();
+  Value iv = forward.getInductionVar();
+  auto yield = cast<affine::AffineYieldOp>(body->getTerminator());
+  unsigned solutionPosition = 1 - pivotPosition;
+  BlockArgument pivot = forward.getRegionIterArgs()[pivotPosition];
+  BlockArgument solution = forward.getRegionIterArgs()[solutionPosition];
+  Value nextPivot = yield.getOperand(pivotPosition);
+  Value nextSolution = yield.getOperand(solutionPosition);
+
+  // nextPivot = diagonal - lower * (upper / pivot)
+  auto pivotUpdate = nextPivot.getDefiningOp<arith::SubFOp>();
+  Value pivotMask, solutionMask;
+  auto pivotProduct = pivotUpdate
+                          ? matchProduct(pivotUpdate.getRhs(), pivotMask)
+                          : std::nullopt;
+  if (!pivotProduct)
+    return false;
+  Value ratio, lower, upper;
+  for (auto [r, l] :
+       {*pivotProduct, std::pair(pivotProduct->second, pivotProduct->first)})
+    if (auto division = r.getDefiningOp<arith::DivFOp>();
+        division && division.getRhs() == pivot) {
+      ratio = r;
+      lower = l;
+      upper = division.getLhs();
+    }
+  if (!ratio)
+    return false;
+
+  // nextSolution = (rhs - lower * solution) / nextPivot, possibly as
+  // select(|nextPivot| > eps, that, rhs).
+  Value eliminated = nextSolution, guardRhs;
+  if (auto select = nextSolution.getDefiningOp<arith::SelectOp>()) {
+    auto cmp = select.getCondition().getDefiningOp<arith::CmpFOp>();
+    auto abs = cmp ? cmp.getLhs().getDefiningOp<math::AbsFOp>() : nullptr;
+    if (!abs || abs.getOperand() != nextPivot ||
+        !matchPattern(cmp.getRhs(), m_Constant()))
+      return false;
+    using P = arith::CmpFPredicate;
+    P pred = cmp.getPredicate();
+    bool keepsAbove =
+        llvm::is_contained({P::OGT, P::UGT, P::OGE, P::UGE}, pred);
+    if (!keepsAbove &&
+        !llvm::is_contained({P::OLT, P::ULT, P::OLE, P::ULE}, pred))
+      return false;
+    eliminated = keepsAbove ? select.getTrueValue() : select.getFalseValue();
+    guardRhs = keepsAbove ? select.getFalseValue() : select.getTrueValue();
+  }
+  auto division = eliminated.getDefiningOp<arith::DivFOp>();
+  auto numerator = division && division.getRhs() == nextPivot
+                       ? division.getLhs().getDefiningOp<arith::SubFOp>()
+                       : nullptr;
+  auto product =
+      numerator ? matchProduct(numerator.getRhs(), solutionMask) : std::nullopt;
+  if (!product || (product->first != solution && product->second != solution))
+    return false;
+  Value rhs = numerator.getLhs();
+  Value solutionLower =
+      product->first == solution ? product->second : product->first;
+  if (!sameValue(solutionLower, lower, iv) ||
+      (guardRhs && !sameValue(guardRhs, rhs, iv)))
+    return false;
+
+  // The ops depending on a carried value, and among them those depending on
+  // the carried solution.
+  llvm::DenseSet<Value> recurrent = {pivot, solution};
+  llvm::DenseSet<Value> solutionDependent = {solution};
+  auto uses = [](Operation *op, const llvm::DenseSet<Value> &values) {
+    return op
+        ->walk([&](Operation *inner) {
+          return llvm::any_of(inner->getOperands(),
+                              [&](Value v) { return values.contains(v); })
+                     ? WalkResult::interrupt()
+                     : WalkResult::advance();
+        })
+        .wasInterrupted();
+  };
+  for (Operation &op : body->without_terminator()) {
+    if (!uses(&op, recurrent))
+      continue;
+    sweep.recurrenceOps.insert(&op);
+    recurrent.insert(op.result_begin(), op.result_end());
+    if (uses(&op, solutionDependent))
+      solutionDependent.insert(op.result_begin(), op.result_end());
+    else if (!isa<affine::AffineStoreOp>(op))
+      sweep.pivotOps.push_back(&op);
+  }
+  if (llvm::any_of(SmallVector<Value>{lower, upper, rhs, pivotUpdate.getLhs()},
+                   [&](Value v) { return recurrent.contains(v); }) ||
+      solutionDependent.contains(nextPivot))
+    return false;
+
+  // The body writes only the ratio and the solution, stores whose element
+  // changes every iteration; the rest of the recurrence is pure.
+  for (Operation &op : body->without_terminator()) {
+    auto store = dyn_cast<affine::AffineStoreOp>(op);
+    if (store && store.getValue() == ratio && !sweep.ratioStore)
+      sweep.ratioStore = store;
+    else if (store && store.getValue() == nextSolution &&
+             !sweep.eliminatedStore)
+      sweep.eliminatedStore = store;
+    else if (mayWriteMemRef(&op, Value()) ||
+             (sweep.recurrenceOps.contains(&op) &&
+              (!isMemoryEffectFree(&op) || op.getNumRegions())))
+      return false;
+  }
+  auto ratioStore = sweep.ratioStore, eliminatedStore = sweep.eliminatedStore;
+  if (!ratioStore || !eliminatedStore ||
+      ratioStore.getMemref() == eliminatedStore.getMemref() ||
+      !distinctPerIteration(ratioStore, iv) ||
+      !distinctPerIteration(eliminatedStore, iv))
+    return false;
+
+  // Nothing reads what the loop writes, but for the right-hand side of the
+  // level about to be stored.
+  bool readsWritten = false;
+  body->walk([&](affine::AffineLoadOp load) {
+    if (load.getMemref() == ratioStore.getMemref())
+      readsWritten = true;
+    else if (load.getMemref() == eliminatedStore.getMemref())
+      readsWritten |= load->getBlock() != body ||
+                      !load->isBeforeInBlock(eliminatedStore) ||
+                      !sameElement(load, iv, eliminatedStore, iv, 0, 1);
+  });
+  if (readsWritten)
+    return false;
+
+  sweep.pivotPosition = pivotPosition;
+  sweep.solutionPosition = solutionPosition;
+  sweep.lower = lower;
+  sweep.diagonal = pivotUpdate.getLhs();
+  sweep.upper = upper;
+  sweep.rhs = rhs;
+  sweep.ratio = ratio;
+  sweep.nextPivot = nextPivot;
+  sweep.nextSolution = nextSolution;
+  sweep.masked = pivotMask && pivotMask == lower && solutionMask &&
+                 solutionMask == solutionLower;
+  return true;
+}
+
+// Level 0, before the forward loop: x[0] = firstRhs / pivot, stored where
+// the forward loop's iteration -1 would store it.
+static bool matchThomasFirstLevel(ThomasSweep &sweep) {
+  affine::AffineForOp forward = sweep.forward;
+  Value memref = sweep.eliminatedStore.getMemref();
+  Value firstPivot = forward.getInits()[sweep.pivotPosition];
+  Value firstSolution = forward.getInits()[sweep.solutionPosition];
+
+  affine::AffineStoreOp store;
+  for (Operation *op = forward->getPrevNode(); op && !store;
+       op = op->getPrevNode())
+    if (auto s = dyn_cast<affine::AffineStoreOp>(op);
+        s && s.getMemref() == memref)
+      store = s;
+  if (!store || mayWriteMemRefBetween(store, forward, memref) ||
+      !sameElement(sweep.eliminatedStore, forward.getInductionVar(), store,
+                   Value(), -1, 0))
+    return false;
+  auto division = store.getValue().getDefiningOp<arith::DivFOp>();
+  if (!division || division.getRhs() != firstPivot)
+    return false;
+
+  // The carried solution starts as the stored value, or as a reload of it.
+  if (firstSolution != store.getValue()) {
+    auto reload = firstSolution.getDefiningOp<affine::AffineLoadOp>();
+    if (!reload || reload->getBlock() != forward->getBlock() ||
+        !store->isBeforeInBlock(reload) ||
+        !sameElement(reload, Value(), store, Value(), 0, 0))
+      return false;
+  }
+  sweep.firstDiagonal = firstPivot;
+  sweep.firstRhs = division.getLhs();
+  return true;
+}
+
+// The back substitution, the next op after the forward loop that has memory
+// effects. It carries the solution of the level above, or reloads it.
+static bool matchThomasBackward(ThomasSweep &sweep) {
+  affine::AffineForOp forward = sweep.forward;
+  Operation *next = forward->getNextNode();
+  while (next && isMemoryEffectFree(next))
+    next = next->getNextNode();
+  auto backward = dyn_cast_or_null<affine::AffineForOp>(next);
+  int64_t numIterations = sweep.numIterations;
+  if (!backward || !backward.hasConstantBounds() ||
+      backward.getConstantLowerBound() != 0 ||
+      backward.getConstantUpperBound() != numIterations ||
+      backward.getStepAsInt() != 1 || backward.getNumRegionIterArgs() > 1)
+    return false;
+  Value carried;
+  if (backward.getNumRegionIterArgs() == 1) {
+    if (backward.getInits()[0] != forward.getResult(sweep.solutionPosition))
+      return false;
+    carried = backward.getRegionIterArgs()[0];
+  }
+
+  Block *body = backward.getBody();
+  Value m = backward.getInductionVar(), n = forward.getInductionVar();
+  Value memref = sweep.eliminatedStore.getMemref();
+  affine::AffineStoreOp store;
+  for (Operation &op : body->without_terminator()) {
+    auto s = dyn_cast<affine::AffineStoreOp>(op);
+    if (s && !store)
+      store = s;
+    else if (mayWriteMemRef(&op, Value()))
+      return false;
+  }
+  // Iteration m stores level L - 1 - m, eliminated by forward iteration
+  // L - 2 - m, as x[k] - ratio[k + 1] * x[k + 1].
+  if (!store || store.getMemref() != memref ||
+      !sameElement(sweep.eliminatedStore, n, store, m, numIterations - 2, -1))
+    return false;
+  Value solution = store.getValue();
+  if (carried &&
+      cast<affine::AffineYieldOp>(body->getTerminator()).getOperand(0) !=
+          solution)
+    return false;
+  auto update = solution.getDefiningOp<arith::SubFOp>();
+  auto current =
+      update ? update.getLhs().getDefiningOp<affine::AffineLoadOp>() : nullptr;
+  Value mask;
+  auto product = update ? matchProduct(update.getRhs(), mask) : std::nullopt;
+  if (!current || !product || current->getBlock() != body ||
+      !current->isBeforeInBlock(store) ||
+      !sameElement(current, m, store, m, 0, 1))
+    return false;
+  // ratio[k + 1] and x[k + 1], stored by forward iteration L - 1 - m.
+  auto storedAbove = [&](Value v, affine::AffineStoreOp forwardStore) {
+    auto load = v.getDefiningOp<affine::AffineLoadOp>();
+    return load && sameElement(forwardStore, n, load, m, numIterations - 1, -1);
+  };
+  auto isRatio = [&](Value v) { return storedAbove(v, sweep.ratioStore); };
+  auto isAbove = [&](Value v) {
+    return carried ? v == carried : storedAbove(v, sweep.eliminatedStore);
+  };
+  if (!(isRatio(product->first) && isAbove(product->second)) &&
+      !(isRatio(product->second) && isAbove(product->first)))
+    return false;
+  bool otherReads = false;
+  body->walk([&](affine::AffineLoadOp load) {
+    Value v = load.getResult();
+    otherReads |= (load.getMemref() == memref ||
+                   load.getMemref() == sweep.ratioStore.getMemref()) &&
+                  load != current && !isRatio(v) && (carried || !isAbove(v));
+  });
+  if (otherReads)
+    return false;
+
+  sweep.backward = backward;
+  sweep.solution = solution;
+  sweep.masked &= mask && isRatio(mask);
+  sweep.solutionStore = store;
+  return true;
+}
+
+static std::optional<ThomasSweep>
+matchThomasSweep(affine::AffineForOp forward) {
+  if (!forward.hasConstantBounds() || forward.getConstantLowerBound() != 0 ||
+      forward.getConstantUpperBound() < 1 || forward.getStepAsInt() != 1 ||
+      forward.getNumRegionIterArgs() != 2)
+    return std::nullopt;
+  Type type = forward.getRegionIterArgs()[0].getType();
+  if (!isa<Float32Type, Float64Type>(type) ||
+      forward.getRegionIterArgs()[1].getType() != type)
+    return std::nullopt;
+  for (unsigned pivotPosition : {0u, 1u}) {
+    ThomasSweep sweep;
+    sweep.forward = forward;
+    sweep.numIterations = forward.getConstantUpperBound();
+    if (matchThomasForward(sweep, pivotPosition) &&
+        matchThomasFirstLevel(sweep) && matchThomasBackward(sweep))
+      return sweep;
+  }
+  return std::nullopt;
+}
+
+// Raises a Thomas sweep (see ThomasSweep) to one tridiagonal solve of every
+// column. The coefficients are raised in lockstep across the levels and
+// solved together; a loop over the pivots alone recomputes the ratios the
+// sweep stores; the sweep's stores then write the ratios and the solution.
+//
+// Raising the forward loop also raises the back substitution after it, which
+// it marks raised by mapping the back substitution op.
+static LogicalResult tryRaisingThomasSweepToStableHLO(
+    ThomasSweep &sweep, IRMapping &parentMapping, OpBuilder &builder,
+    llvm::DenseMap<Value, affine::AffineValueMap> &maps, ParallelContext pc) {
+  IRMapping mapping = parentMapping;
+  affine::AffineForOp forward = sweep.forward;
+  affine::AffineForOp backward = sweep.backward;
+  bool strip = pc.options.strip_llvm_debuginfo;
+  Location loc = rewriteLocation(forward.getLoc(), strip);
+  MLIRContext *ctx = forward.getContext();
+  int64_t numIterations = sweep.numIterations;
+  int64_t numLevels = numIterations + 1;
+  Type elemTy = forward.getRegionIterArgs()[0].getType();
+
+  Value forwardIV = forward.getInductionVar();
+  auto forwardRange = getIVRange(forwardIV);
+  auto forwardPc = pc.add(forward);
+  if (!forwardRange || !forwardPc)
+    return failure();
+  Value backwardIV = backward.getInductionVar();
+  auto backwardRange = getIVRange(backwardIV);
+  auto backwardPc = pc.add(backward);
+  if (!backwardRange || !backwardPc)
+    return failure();
+
+  // A raised value as a tensor over every lane of `lanePc`, in its IV order.
+  auto lanes = [&](IRMapping &m, Value v, ParallelContext &lanePc) -> Value {
+    Value raised = m.lookupOrNull(v);
+    if (!raised || !maps.count(raised))
+      return nullptr;
+    auto broadcast =
+        expandAndBroadcast(builder, raised, maps.lookup(raised), lanePc);
+    return broadcast ? broadcast->v : nullptr;
+  };
+  auto identityMap = [&](ParallelContext &lanePc) {
+    return affine::AffineValueMap(
+        AffineMap::getMultiDimIdentityMap(lanePc.ivs.size(), ctx), lanePc.ivs);
+  };
+
+  // The coefficients of every level, in lockstep across the forward loop.
+  emitIVToStableHLO(builder, forwardIV, *forwardRange, mapping, maps, strip);
+  for (Operation &op : forward.getBody()->without_terminator()) {
+    if (sweep.recurrenceOps.contains(&op))
+      continue;
+    if (tryRaisingOpToStableHLO(&op, mapping, builder, maps, *forwardPc)
+            .failed())
+      return failure();
+  }
+  Value lower = lanes(mapping, sweep.lower, *forwardPc);
+  Value diagonal = lanes(mapping, sweep.diagonal, *forwardPc);
+  Value upper = lanes(mapping, sweep.upper, *forwardPc);
+  Value rhs = lanes(mapping, sweep.rhs, *forwardPc);
+  Value firstDiagonal = lanes(mapping, sweep.firstDiagonal, pc);
+  Value firstRhs = lanes(mapping, sweep.firstRhs, pc);
+  if (!lower || !diagonal || !upper || !rhs || !firstDiagonal || !firstRhs)
+    return failure();
+  Value firstPivot = firstDiagonal;
+
+  // The diagonals and right-hand side of every column, [lanes..., level],
+  // and their solution.
+  auto batchShape = pc.getTensorType(elemTy).getShape();
+  int64_t levelAxis = batchShape.size();
+  auto withTrailing = [&](ArrayRef<int64_t> trailing) {
+    SmallVector<int64_t> shape(batchShape);
+    shape.append(trailing.begin(), trailing.end());
+    return shape;
+  };
+  auto levelTy = RankedTensorType::get(withTrailing({1}), elemTy);
+  Value zeroLevel = stablehlo::ConstantOp::create(
+      builder, loc, levelTy, cast<ElementsAttr>(makeAttr(levelTy, 0)));
+  firstDiagonal = stablehlo::ReshapeOpCreate(builder, loc, firstDiagonal,
+                                             levelTy.getShape());
+  firstRhs =
+      stablehlo::ReshapeOpCreate(builder, loc, firstRhs, levelTy.getShape());
+  Value dl = stablehlo::ConcatenateOp::create(
+      builder, loc, ValueRange{zeroLevel, lower}, levelAxis);
+  Value d = stablehlo::ConcatenateOp::create(
+      builder, loc, ValueRange{firstDiagonal, diagonal}, levelAxis);
+  Value du = stablehlo::ConcatenateOp::create(
+      builder, loc, ValueRange{upper, zeroLevel}, levelAxis);
+  Value b = stablehlo::ConcatenateOp::create(
+      builder, loc, ValueRange{firstRhs, rhs}, levelAxis);
+  auto slice = [&](Value v, int64_t start, int64_t limit) -> Value {
+    SmallVector<int64_t> starts(levelAxis + 1, 0),
+        limits(withTrailing({limit})), strides(levelAxis + 1, 1);
+    starts[levelAxis] = start;
+    return stablehlo::SliceOpCreate(builder, loc, v, starts, limits, strides);
+  };
+  if (sweep.masked) {
+    // The masked sweep keeps a non-finite diagonal or right-hand side in a
+    // row that no off-diagonal couples to its neighbours, such as an inactive
+    // cell, while the solve would spread it. Such rows are solved as
+    // 1 * x = 0 instead.
+    auto levelsTy = cast<RankedTensorType>(d.getType());
+    auto boolTy = levelsTy.clone(builder.getI1Type());
+    Value zeros = stablehlo::ConstantOp::create(
+        builder, loc, levelsTy, cast<ElementsAttr>(makeAttr(levelsTy, 0)));
+    Value ones = stablehlo::ConstantOp::create(
+        builder, loc, levelsTy, cast<ElementsAttr>(makeAttr(levelsTy, 1)));
+    // dl[k + 1] couples row k + 1 to row k, du[k - 1] row k - 1 to row k.
+    Value dlBelow = stablehlo::ConcatenateOp::create(
+        builder, loc, ValueRange{slice(dl, 1, numLevels), zeroLevel},
+        levelAxis);
+    Value duAbove = stablehlo::ConcatenateOp::create(
+        builder, loc, ValueRange{zeroLevel, slice(du, 0, numIterations)},
+        levelAxis);
+    Value finiteDiagonal =
+        stablehlo::IsFiniteOp::create(builder, loc, boolTy, d);
+    Value finiteRhs = stablehlo::IsFiniteOp::create(builder, loc, boolTy, b);
+    Value inactive = stablehlo::NotOp::create(
+        builder, loc,
+        stablehlo::AndOp::create(builder, loc, finiteDiagonal, finiteRhs));
+    for (Value coupling : {dl, du, dlBelow, duAbove})
+      inactive = stablehlo::AndOp::create(
+          builder, loc, inactive,
+          stablehlo::CompareOp::create(builder, loc, coupling, zeros,
+                                       stablehlo::ComparisonDirection::EQ));
+    d = stablehlo::SelectOp::create(builder, loc, inactive, ones, d);
+    b = stablehlo::SelectOp::create(builder, loc, inactive, zeros, b);
+  }
+  b = stablehlo::ReshapeOpCreate(builder, loc, b, withTrailing({numLevels, 1}));
+  auto infoTy = RankedTensorType::get(batchShape, builder.getI32Type());
+  auto solve = enzymexla::TridiagonalSolveOp::create(builder, loc, b.getType(),
+                                                     infoTy, dl, d, du, b);
+  Value solution = stablehlo::ReshapeOpCreate(builder, loc, solve.getX(),
+                                              withTrailing({numLevels}));
+  auto levels = [&](int64_t start, int64_t limit) {
+    return slice(solution, start, limit);
+  };
+
+  // The ratios, from a loop over the pivots: the pivot ops of the forward
+  // body, raised again with each level's coefficients.
+  auto indexTy = RankedTensorType::get({}, builder.getI64Type());
+  auto indexConst = [&](int64_t v) -> Value {
+    return stablehlo::ConstantOp::create(
+        builder, loc, indexTy, cast<ElementsAttr>(makeAttr(indexTy, v)));
+  };
+  auto ratiosTy = forwardPc->getTensorType(elemTy);
+  Value inits[] = {
+      indexConst(0), firstPivot,
+      stablehlo::ConstantOp::create(builder, loc, ratiosTy,
+                                    cast<ElementsAttr>(makeAttr(ratiosTy, 0)))};
+  auto pivotLoop = stablehlo::WhileOp::create(builder, loc, inits);
+  Block *cond = new Block(), *body = new Block();
+  pivotLoop->getRegion(0).push_back(cond);
+  pivotLoop->getRegion(1).push_back(body);
+  for (Block *block : {cond, body})
+    for (Value init : inits)
+      block->addArgument(init.getType(), loc);
+  {
+    OpBuilder::InsertionGuard guard(builder);
+    builder.setInsertionPointToStart(cond);
+    Value inBounds = stablehlo::CompareOp::create(
+        builder, loc, cond->getArgument(0), indexConst(numIterations),
+        stablehlo::ComparisonDirection::LT);
+    stablehlo::ReturnOp::create(builder, loc, inBounds);
+  }
+  {
+    OpBuilder::InsertionGuard guard(builder);
+    builder.setInsertionPointToStart(body);
+    Value level = body->getArgument(0);
+    Value pivot = body->getArgument(1);
+    Value ratios = body->getArgument(2);
+    IRMapping levelMapping = mapping;
+    levelMapping.map(sweep.forward.getRegionIterArgs()[sweep.pivotPosition],
+                     pivot);
+    maps[pivot] = identityMap(pc);
+
+    // Each value of the forward body the pivot ops read, at this level.
+    SmallVector<Value> levelStarts(levelAxis, indexConst(0));
+    levelStarts.push_back(level);
+    // The induction variable is the level itself; values defined outside
+    // the forward body keep their raised value.
+    levelMapping.map(forwardIV, level);
+    maps[level] = affine::AffineValueMap(AffineMap::get(ctx), {});
+    Block *forwardBody = forward.getBody();
+    llvm::SmallPtrSet<Value, 8> atLevels;
+    for (Operation *op : sweep.pivotOps) {
+      for (Value operand : op->getOperands()) {
+        Operation *def = operand.getDefiningOp();
+        if (!def || def->getBlock() != forwardBody ||
+            sweep.recurrenceOps.contains(def) ||
+            !atLevels.insert(operand).second)
+          continue;
+        Value all = lanes(mapping, operand, *forwardPc);
+        if (!all)
+          return abandonWhileBody(body, builder, loc);
+        Value atLevel = stablehlo::DynamicSliceOp::create(
+            builder, loc, all, levelStarts, levelTy.getShape());
+        atLevel = stablehlo::ReshapeOpCreate(builder, loc, atLevel, batchShape);
+        levelMapping.map(operand, atLevel);
+        maps[atLevel] = identityMap(pc);
+      }
+      if (tryRaisingOpToStableHLO(op, levelMapping, builder, maps, pc).failed())
+        return abandonWhileBody(body, builder, loc);
+    }
+    Value ratio = lanes(levelMapping, sweep.ratio, pc);
+    Value nextPivot = lanes(levelMapping, sweep.nextPivot, pc);
+    if (!ratio || !nextPivot)
+      return abandonWhileBody(body, builder, loc);
+    ratio = stablehlo::ReshapeOpCreate(builder, loc, ratio, levelTy.getShape());
+    ratios = stablehlo::DynamicUpdateSliceOp::create(builder, loc, ratios,
+                                                     ratio, levelStarts);
+    Value nextLevel =
+        stablehlo::AddOp::create(builder, loc, level, indexConst(1));
+    stablehlo::ReturnOp::create(builder, loc,
+                                ValueRange{nextLevel, nextPivot, ratios});
+  }
+  Value lastPivot = pivotLoop.getResult(1);
+  Value ratios = pivotLoop.getResult(2);
+  assert(lastPivot.getType() == pc.getTensorType(elemTy));
+  maps[lastPivot] = identityMap(pc);
+  maps[ratios] = identityMap(*forwardPc);
+
+  // The forward loop stores the ratios, and for the solution of levels 1 to
+  // L what the back substitution leaves there.
+  Value solvedLevels = levels(1, numLevels);
+  maps[solvedLevels] = identityMap(*forwardPc);
+  mapping.map(sweep.ratio, ratios);
+  mapping.map(sweep.nextSolution, solvedLevels);
+  for (Operation *store :
+       {sweep.ratioStore.getOperation(), sweep.eliminatedStore.getOperation()})
+    if (tryRaisingOpToStableHLO(store, mapping, builder, maps, *forwardPc)
+            .failed())
+      return failure();
+
+  // Iteration m of the back substitution solves level L - 1 - m.
+  emitIVToStableHLO(builder, backwardIV, *backwardRange, mapping, maps, strip);
+  Value backwardLevels = stablehlo::ReverseOp::create(
+      builder, loc, levels(0, numIterations), SmallVector<int64_t>{levelAxis});
+  maps[backwardLevels] = identityMap(*backwardPc);
+  mapping.map(sweep.solution, backwardLevels);
+  if (tryRaisingOpToStableHLO(sweep.solutionStore, mapping, builder, maps,
+                              *backwardPc)
+          .failed())
+    return failure();
+
+  auto level = [&](int64_t k) -> Value {
+    Value v =
+        stablehlo::ReshapeOpCreate(builder, loc, levels(k, k + 1), batchShape);
+    maps[v] = identityMap(pc);
+    return v;
+  };
+  mapping.map(forward.getResult(sweep.pivotPosition), lastPivot);
+  mapping.map(forward.getResult(sweep.solutionPosition), level(numIterations));
+  if (backward.getNumResults())
+    mapping.map(backward.getResult(0), level(0));
+  mapping.map(backward.getOperation(), backward.getOperation());
+
+  parentMapping = mapping;
+  return success();
+}
+
 // A constant global with a dense initializer (a kernel-local lookup table
 // the optimizer promoted to rodata) is a tensor the module already holds.
 static DenseElementsAttr constantGlobalInitializer(LLVM::AddressOfOp addr) {
@@ -6191,6 +6923,18 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
 
   // Inner for op
   if (auto forOp = dyn_cast<affine::AffineForOp>(op)) {
+    if (pc.options.raiseTridiagonalSolve) {
+      // A back substitution already raised with its forward loop.
+      if (mapping.contains(op))
+        return success();
+      if (auto sweep = matchThomasSweep(forOp)) {
+        // An earlier, abandoned attempt may have left the mark.
+        mapping.erase(sweep->backward.getOperation());
+        if (tryRaisingThomasSweepToStableHLO(*sweep, mapping, builder, maps, pc)
+                .succeeded())
+          return success();
+      }
+    }
     if (pc.options.enableLockstepFor && forOp.hasConstantBounds() &&
         tryRaisingLockStepForOpToStableHLO(forOp, mapping, builder, maps, pc)
             .succeeded()) {
@@ -7931,9 +8675,9 @@ struct AffineToStableHLORaisingPass
   }
 
   void runOnOperation() override {
-    ParallelContext::Options options{enable_lockstep_for, dump_failed_lockstep,
-                                     prefer_while_raising, strip_llvm_debuginfo,
-                                     unroll_budget};
+    ParallelContext::Options options{
+        enable_lockstep_for,  dump_failed_lockstep, prefer_while_raising,
+        strip_llvm_debuginfo, unroll_budget,        raise_tridiagonal_solve};
     std::vector<func::FuncOp> funcs;
 
     auto context = getOperation()->getContext();
