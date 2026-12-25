@@ -34261,13 +34261,30 @@ struct SumToReductionBase
   }
 };
 
+static ArrayAttr getPrecisionConfigAttr(MLIRContext *ctx, int64_t precision) {
+  stablehlo::Precision prec;
+  switch (precision) {
+  case static_cast<int64_t>(stablehlo::Precision::HIGH):
+    prec = stablehlo::Precision::HIGH;
+    break;
+  case static_cast<int64_t>(stablehlo::Precision::HIGHEST):
+    prec = stablehlo::Precision::HIGHEST;
+    break;
+  default:
+    return nullptr;
+  }
+  auto attr = stablehlo::PrecisionAttr::get(ctx, prec);
+  return ArrayAttr::get(ctx, {attr, attr});
+}
+
 template <typename ST>
 struct SumToConv : public SumToReductionBase<ST, SumToConv<ST>> {
   bool collapseDims;
+  int64_t precision;
   SumToConv(bool collapseDims, MLIRContext *context, PatternBenefit benefit = 1,
-            ArrayRef<StringRef> generatedNames = {})
+            int64_t precision = 0, ArrayRef<StringRef> generatedNames = {})
       : SumToReductionBase<ST, SumToConv<ST>>(context, benefit, generatedNames),
-        collapseDims(collapseDims) {}
+        collapseDims(collapseDims), precision(precision) {}
 
   using SumToReductionBase<ST, SumToConv<ST>>::matchAndRewrite;
 
@@ -34384,7 +34401,8 @@ struct SumToConv : public SumToReductionBase<ST, SumToConv<ST>> {
         /*conv_dimension_numbers=*/convDims,
         /*feature_group_count=*/rewriter.getI64IntegerAttr(1),
         /*batch_group_count=*/rewriter.getI64IntegerAttr(1),
-        /*precision_config=*/nullptr);
+        /*precision_config=*/
+        getPrecisionConfigAttr(rewriter.getContext(), precision));
 
     if (conv.getType() != pre_reshape) {
       SmallVector<int64_t> post_shape = llvm::to_vector(pre_reshape.getShape());
@@ -41329,8 +41347,10 @@ struct SelfElementwiseToConvolutionLike
   using Base::Base;
 
   SelfElementwiseToConvolutionLike(bool allowEmitConvolution, MLIRContext *ctx,
-                                   PatternBenefit benefit = 1)
-      : Base(ctx, benefit), allowEmitConvolution(allowEmitConvolution) {}
+                                   PatternBenefit benefit = 1,
+                                   int64_t precision = 0)
+      : Base(ctx, benefit), allowEmitConvolution(allowEmitConvolution),
+        precision(precision) {}
 
   LogicalResult matchAndRewriteImpl(OpTy op, PatternRewriter &rewriter) const {
     if (op->getNumOperands() != 2)
@@ -41862,7 +41882,8 @@ struct SelfElementwiseToConvolutionLike
         /*conv_dimension_numbers=*/convDims,
         /*feature_group_count=*/rewriter.getI64IntegerAttr(1),
         /*batch_group_count=*/rewriter.getI64IntegerAttr(1),
-        /*precision_config=*/nullptr);
+        /*precision_config=*/
+        getPrecisionConfigAttr(rewriter.getContext(), precision));
 
     rewriter.replaceOpWithNewOp<stablehlo::ReshapeOp>(op, op.getType(), conv);
     return success();
@@ -41921,6 +41942,7 @@ private:
   }
 
   bool allowEmitConvolution;
+  int64_t precision = 0;
 };
 
 // Applies distributive property to op(dot_general(a, b), dot_general(a, c))
@@ -44021,22 +44043,6 @@ private:
 
   static constexpr size_t kMinTerms = 3;
 };
-
-static ArrayAttr getPrecisionConfigAttr(MLIRContext *ctx, int64_t precision) {
-  stablehlo::Precision prec;
-  switch (precision) {
-  case static_cast<int64_t>(stablehlo::Precision::HIGH):
-    prec = stablehlo::Precision::HIGH;
-    break;
-  case static_cast<int64_t>(stablehlo::Precision::HIGHEST):
-    prec = stablehlo::Precision::HIGHEST;
-    break;
-  default:
-    return nullptr;
-  }
-  auto attr = stablehlo::PrecisionAttr::get(ctx, prec);
-  return ArrayAttr::get(ctx, {attr, attr});
-}
 
 static void ReduceToDotGeneral(Location loc, OpBuilder &builder,
                                RankedTensorType resTy, RankedTensorType inTy,
@@ -49694,10 +49700,10 @@ void mlir::transform::addDUSLICM(RewritePatternSet &patterns, bool single_user,
 
 void mlir::transform::addSumToConv(RewritePatternSet &patterns,
                                    bool collapseDims, MLIRContext &context,
-                                   PatternBenefit benefit) {
+                                   PatternBenefit benefit, int64_t precision) {
   patterns
       .insert<SumToConv<stablehlo::AddOp>, SumToConv<stablehlo::SubtractOp>>(
-          collapseDims, &context, benefit);
+          collapseDims, &context, benefit, precision);
 }
 
 void mlir::transform::addPadLICM(RewritePatternSet &patterns, bool single_user,
@@ -49921,25 +49927,27 @@ void mlir::transform::addNoNanZeroBasePowSimplify(RewritePatternSet &patterns,
 
 void mlir::transform::addSelfSubtractToConvolutionLike(
     RewritePatternSet &patterns, bool allowEmitConvolution,
-    MLIRContext &context, PatternBenefit benefit) {
+    MLIRContext &context, PatternBenefit benefit, int64_t precision) {
   patterns.insert<SelfElementwiseToConvolutionLike<stablehlo::SubtractOp>>(
-      allowEmitConvolution, &context, benefit);
+      allowEmitConvolution, &context, benefit, precision);
 }
 
 void mlir::transform::addSelfAddToConvolutionLike(RewritePatternSet &patterns,
                                                   bool allowEmitConvolution,
                                                   MLIRContext &context,
-                                                  PatternBenefit benefit) {
+                                                  PatternBenefit benefit,
+                                                  int64_t precision) {
   patterns.insert<SelfElementwiseToConvolutionLike<stablehlo::AddOp>>(
-      allowEmitConvolution, &context, benefit);
+      allowEmitConvolution, &context, benefit, precision);
 }
 
 void mlir::transform::addSelfMulToConvolutionLike(RewritePatternSet &patterns,
                                                   bool allowEmitConvolution,
                                                   MLIRContext &context,
-                                                  PatternBenefit benefit) {
+                                                  PatternBenefit benefit,
+                                                  int64_t precision) {
   patterns.insert<SelfElementwiseToConvolutionLike<stablehlo::MulOp>>(
-      allowEmitConvolution, &context, benefit);
+      allowEmitConvolution, &context, benefit, precision);
 }
 
 void mlir::transform::addBroadcastInDimSimplify(RewritePatternSet &patterns,
@@ -50567,7 +50575,8 @@ struct EnzymeHLOOptPass
         SelfElementwiseToConvolutionLike<stablehlo::SubtractOp>,
         SelfElementwiseToConvolutionLike<stablehlo::AddOp>,
         SelfElementwiseToConvolutionLike<stablehlo::MulOp>
-      >(enable_convert_to_convolution, context);
+      >(enable_convert_to_convolution, context, PatternBenefit(1),
+        convolution_precision);
 
     patterns.add<SumToReduceWindow<stablehlo::AddOp>,
     SumToReduceWindow<stablehlo::SubtractOp>>(context);
