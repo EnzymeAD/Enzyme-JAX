@@ -1,15 +1,21 @@
 #include "Passes.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/RegionKindInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "src/enzyme_ad/jax/BlockOpOrder.h"
 #include "src/enzyme_ad/jax/Dialect/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
+#include "src/enzyme_ad/jax/Implementations/WhileLoopInfo.h"
 #include "src/enzyme_ad/jax/Passes/JITCallOrdering.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/DenseMap.h"
@@ -21,6 +27,7 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
 #include <iterator>
+#include <limits>
 #include <optional>
 
 #define DEBUG_TYPE "fuse-jit"
@@ -661,6 +668,646 @@ struct FuseDAG : public OpRewritePattern<enzymexla::JITCallOp> {
   }
 };
 
+constexpr llvm::StringLiteral LoopNamePrefix = "loop__";
+
+// An integer that is `scale * iv + offset` in the induction variable of a loop.
+struct AffineIndex {
+  int64_t scale = 0;
+  int64_t offset = 0;
+
+  bool operator==(const AffineIndex &other) const {
+    return scale == other.scale && offset == other.offset;
+  }
+};
+
+// What a pointer argument of the callee of a jit_call in a while loop points to
+// at each iteration.
+struct LoopOperand {
+  enum class Kind {
+    // `value`, which does not change over the iterations.
+    Invariant,
+    // The buffer of the carried value `carried`.
+    Carried,
+    // The integer `index`.
+    Index,
+  };
+  Kind kind = Kind::Invariant;
+  Value value;
+  unsigned carried = 0;
+  // For a buffer, the position of its first element, in elements.
+  AffineIndex index;
+  // The layout of the whole buffer, row-major if the call has no layouts.
+  Attribute layout;
+};
+
+// A while loop around a jit_call, to replace with one call to a function
+// running the loop.
+struct JITLoopInfo {
+  int64_t start;
+  int64_t limit;
+  int64_t step;
+  enzymexla::JITCallOp call;
+  LLVM::LLVMFuncOp func;
+  SmallVector<LoopOperand> operands;
+  // Whether an operand points into a buffer of another shape than its own.
+  bool reshapesBuffers = false;
+  // For each result of the call, the carried value it updates in place.
+  SmallVector<unsigned> updatedCarried;
+  // For each result of the loop, its value if the call does not update it.
+  SmallVector<Value> unchanged;
+  // Ops of the body computing invariant operands of the call.
+  llvm::SetVector<Operation *> opsToHoist;
+};
+
+// When a pointer is accessed, as positions in the block of a function.
+struct PointerAccesses {
+  static constexpr unsigned kNever = std::numeric_limits<unsigned>::max();
+
+  // The position after the last op reading the pointer, 0 if there is none.
+  unsigned readsEnd = 0;
+  // The position of the first op that may write through the pointer.
+  unsigned firstWrite = kNever;
+};
+
+// Adds the accesses through `pointer`, an argument of a function whose ops have
+// the positions `positions`, to `accesses`. A use whose effect is unknown
+// counts as a write.
+static void collectAccesses(BlockArgument pointer,
+                            const DenseMap<Operation *, unsigned> &positions,
+                            PointerAccesses &accesses) {
+  Block *body = pointer.getOwner();
+  SmallVector<Value> worklist{pointer};
+  while (!worklist.empty()) {
+    Value value = worklist.pop_back_val();
+    for (Operation *user : value.getUsers()) {
+      if (auto view = dyn_cast<ViewLikeOpInterface>(user);
+          view && view.getViewSource() == value && isMemoryEffectFree(user)) {
+        llvm::append_range(worklist, user->getResults());
+        continue;
+      }
+
+      SmallVector<MemoryEffects::EffectInstance> effects;
+      if (auto iface = dyn_cast<MemoryEffectOpInterface>(user))
+        iface.getEffects(effects);
+      bool accessesValue = false;
+      bool onlyReads = true;
+      for (const MemoryEffects::EffectInstance &effect : effects) {
+        accessesValue |= effect.getValue() == value;
+        // An effect on no value in particular may be on this pointer.
+        if (!effect.getValue() || effect.getValue() == value)
+          onlyReads &= isa<MemoryEffects::Read>(effect.getEffect());
+      }
+
+      unsigned position = positions.lookup(body->findAncestorOpInBlock(*user));
+      accesses.readsEnd = std::max(accesses.readsEnd, position + 1);
+      // Without an effect on it, the pointer may escape through the op.
+      if (!accessesValue || !onlyReads)
+        accesses.firstWrite = std::min(accesses.firstWrite, position);
+    }
+  }
+}
+
+// Returns `value` as an affine function of the induction variable, if it is
+// one with constant coefficients.
+static std::optional<AffineIndex> getAffineIndex(Value value,
+                                                 WhileLoopInfo &info) {
+  Value outer = value;
+  isDirectlyInvariant(info.getOp(), value, outer);
+  APInt constant;
+  if (matchPattern(outer, m_ConstantInt(&constant)))
+    return AffineIndex{0, constant.getSExtValue()};
+
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  if (!type || !type.getElementType().isInteger() || !type.hasStaticShape() ||
+      type.getNumElements() != 1)
+    return std::nullopt;
+  auto index = info.getAffineIndexInfo(value);
+  if (!index)
+    return std::nullopt;
+  return AffineIndex{index->scale.getSExtValue(), index->offset.getSExtValue()};
+}
+
+// Returns the position in a row-major buffer of type `type` of the first
+// element of the slice of shape `sizes` at `starts`, if the slice is contiguous
+// and in bounds at every iteration.
+static std::optional<AffineIndex>
+getContiguousSliceIndex(RankedTensorType type, ArrayRef<int64_t> sizes,
+                        ValueRange starts, WhileLoopInfo &info) {
+  if (!type.hasStaticShape())
+    return std::nullopt;
+  int64_t firstIV = *info.getConstantStart();
+  int64_t lastIV =
+      firstIV + (info.getConstantNumIters() - 1) * *info.getConstantStep();
+
+  AffineIndex result;
+  int64_t stride = 1;
+  bool isInnerFull = true;
+  for (int64_t dim = type.getRank() - 1; dim >= 0; --dim) {
+    int64_t dimSize = type.getDimSize(dim);
+    if (sizes[dim] != 1 && !isInnerFull)
+      return std::nullopt;
+    if (sizes[dim] != dimSize) {
+      isInnerFull = false;
+      std::optional<AffineIndex> start = getAffineIndex(starts[dim], info);
+      if (!start)
+        return std::nullopt;
+      // stablehlo clamps the start of a slice that is out of bounds.
+      for (int64_t iv : {firstIV, lastIV}) {
+        int64_t position = start->scale * iv + start->offset;
+        if (position < 0 || position > dimSize - sizes[dim])
+          return std::nullopt;
+      }
+      result.scale += start->scale * stride;
+      result.offset += start->offset * stride;
+    }
+    stride *= dimSize;
+  }
+  return result;
+}
+
+static Value stripReshapes(Value value) {
+  while (auto reshape = value.getDefiningOp<stablehlo::ReshapeOp>())
+    value = reshape.getOperand();
+  return value;
+}
+
+static Attribute getRowMajorLayout(MLIRContext *context, int64_t rank) {
+  auto minorToMajor = llvm::to_vector(llvm::reverse(llvm::seq(rank)));
+  return DenseIntElementsAttr::get(
+      RankedTensorType::get({rank}, IndexType::get(context)), minorToMajor);
+}
+
+// Returns what the operand `operandIdx` of `loop.call` is at each iteration, or
+// nullopt if the loop cannot provide it.
+static std::optional<LoopOperand>
+getLoopOperand(unsigned operandIdx, WhileLoopInfo &info, JITLoopInfo &loop) {
+  Value operand = loop.call.getInputs()[operandIdx];
+  LoopOperand result;
+  MLIRContext *context = loop.call.getContext();
+  auto getRank = [](Value value) {
+    auto type = dyn_cast<RankedTensorType>(value.getType());
+    return type ? type.getRank() : 0;
+  };
+  Attribute rowMajorLayout = getRowMajorLayout(context, getRank(operand));
+  auto layouts = cast_or_null<ArrayAttr>(loop.call.getOperandLayoutsAttr());
+  result.layout = layouts ? layouts[operandIdx] : rowMajorLayout;
+
+  SmallVector<Operation *> chain;
+  if (info.getInvariance().isConstantAcrossIterations(operand, result.value,
+                                                      chain)) {
+    if (!result.value)
+      result.value = operand;
+    loop.opsToHoist.insert_range(chain);
+    return result;
+  }
+
+  if (std::optional<AffineIndex> index = getAffineIndex(operand, info)) {
+    // Every use must be a load that the integer can replace.
+    Type type = getElementTypeOrSelf(operand.getType());
+    if (llvm::all_of(
+            loop.func.getArgument(operandIdx).getUsers(), [&](Operation *user) {
+              auto load = dyn_cast<LLVM::LoadOp>(user);
+              return load && !load.getVolatile_() && load.getType() == type;
+            })) {
+      result.kind = LoopOperand::Kind::Index;
+      result.index = *index;
+      return result;
+    }
+  }
+
+  Value buffer = stripReshapes(operand);
+  if (auto slice = buffer.getDefiningOp<stablehlo::DynamicSliceOp>()) {
+    buffer = slice.getOperand();
+    Type elementType = getElementTypeOrSelf(buffer.getType());
+    // The elements of narrower integers are packed.
+    if (!elementType.isIntOrFloat() ||
+        elementType.getIntOrFloatBitWidth() % 8 != 0)
+      return std::nullopt;
+    std::optional<AffineIndex> index = getContiguousSliceIndex(
+        cast<RankedTensorType>(buffer.getType()), slice.getSliceSizes(),
+        slice.getStartIndices(), info);
+    if (!index)
+      return std::nullopt;
+    result.index = *index;
+  }
+  if (buffer != operand) {
+    // Only in a row-major buffer is a slice or a reshape the same memory.
+    if (result.layout != rowMajorLayout)
+      return std::nullopt;
+    result.layout = getRowMajorLayout(context, getRank(buffer));
+    loop.reshapesBuffers = true;
+  }
+
+  if (isDirectlyInvariant(info.getOp(), buffer, result.value))
+    return result;
+  auto carried = dyn_cast<BlockArgument>(buffer);
+  if (!carried || carried.getOwner() != &info.getOp().getBody().front())
+    return std::nullopt;
+  result.kind = LoopOperand::Kind::Carried;
+  result.carried = carried.getArgNumber();
+  return result;
+}
+
+// Returns the result of `loop.call` that updates the carried value `carried` in
+// place, `yielded` being its next value. The operand of `loop.call` it starts
+// from becomes a carried one if it is a slice of the initial value that no
+// earlier iteration updates.
+static std::optional<unsigned> getInPlaceUpdate(unsigned carried, Value yielded,
+                                                WhileLoopInfo &info,
+                                                JITLoopInfo &loop) {
+  AffineIndex index;
+  int64_t numElements =
+      cast<RankedTensorType>(yielded.getType()).getNumElements();
+  Value updated = stripReshapes(yielded);
+  if (auto update = updated.getDefiningOp<stablehlo::DynamicUpdateSliceOp>()) {
+    if (update.getOperand() != info.getOp().getBody().getArgument(carried))
+      return std::nullopt;
+    RankedTensorType updateType = update.getUpdate().getType();
+    std::optional<AffineIndex> sliceIndex =
+        getContiguousSliceIndex(update.getType(), updateType.getShape(),
+                                update.getStartIndices(), info);
+    if (!sliceIndex)
+      return std::nullopt;
+    index = *sliceIndex;
+    numElements = updateType.getNumElements();
+    updated = stripReshapes(update.getUpdate());
+  }
+
+  auto result = dyn_cast<OpResult>(updated);
+  if (!result || result.getOwner() != loop.call)
+    return std::nullopt;
+  // The call must update the elements it is given.
+  FailureOr<int64_t> operandIdx =
+      findAliasedOperandIndex(loop.call, result.getResultNumber());
+  if (failed(operandIdx))
+    return std::nullopt;
+  LoopOperand &operand = loop.operands[*operandIdx];
+  if (!(operand.index == index) ||
+      cast<RankedTensorType>(result.getType()).getNumElements() != numElements)
+    return std::nullopt;
+  if (operand.kind == LoopOperand::Kind::Invariant &&
+      operand.value == info.getOp().getOperands()[carried] &&
+      std::abs(index.scale * loop.step) >= numElements) {
+    operand.kind = LoopOperand::Kind::Carried;
+    operand.carried = carried;
+  }
+  if (operand.kind != LoopOperand::Kind::Carried || operand.carried != carried)
+    return std::nullopt;
+  return result.getResultNumber();
+}
+
+// Checks that every operand of `loop.call` holding a carried value can point to
+// the buffer updated in place: the original call has a buffer per operand, so
+// the operands that are only read see no write of the same iteration.
+static LogicalResult checkCarriedAccesses(const JITLoopInfo &loop) {
+  enzymexla::JITCallOp call = loop.call;
+  LLVM::LLVMFuncOp func = loop.func;
+  DenseMap<Operation *, unsigned> positions;
+  for (auto [i, op] : llvm::enumerate(func.front()))
+    positions[&op] = i;
+
+  // What the operands pointing to the same buffer have to agree with.
+  struct Update {
+    unsigned firstWrite;
+    Attribute layout;
+    Type pointerType;
+  };
+  llvm::SmallDenseMap<unsigned, Update> updates;
+  llvm::SmallDenseSet<unsigned> writtenOperands;
+  for (auto [resultIdx, carried] : llvm::enumerate(loop.updatedCarried)) {
+    unsigned operandIdx = *findAliasedOperandIndex(call, resultIdx);
+    PointerAccesses accesses;
+    collectAccesses(func.getArgument(operandIdx), positions, accesses);
+    unsigned resultArg = call.getNumOperands() + resultIdx;
+    if (resultArg < func.getNumArguments()) {
+      if (func.getArgument(resultArg).getType() !=
+          func.getArgument(operandIdx).getType())
+        return failure();
+      collectAccesses(func.getArgument(resultArg), positions, accesses);
+    }
+    updates[carried] = {accesses.firstWrite, loop.operands[operandIdx].layout,
+                        func.getArgument(operandIdx).getType()};
+    writtenOperands.insert(operandIdx);
+  }
+
+  for (auto [operandIdx, operand] : llvm::enumerate(loop.operands)) {
+    if (operand.kind != LoopOperand::Kind::Carried ||
+        writtenOperands.contains(operandIdx))
+      continue;
+    auto update = updates.find(operand.carried);
+    if (update == updates.end())
+      return failure();
+    const auto &[firstWrite, layout, pointerType] = update->second;
+    PointerAccesses accesses;
+    collectAccesses(func.getArgument(operandIdx), positions, accesses);
+    if (accesses.firstWrite != PointerAccesses::kNever ||
+        accesses.readsEnd > firstWrite || operand.layout != layout ||
+        func.getArgument(operandIdx).getType() != pointerType)
+      return failure();
+  }
+  return success();
+}
+
+// Whether the stack allocations of `func` can be made once for all iterations.
+static bool hasOnlyStaticAllocas(LLVM::LLVMFuncOp func) {
+  return llvm::all_of(func.front(), [](Operation &op) {
+    if (auto alloca = dyn_cast<LLVM::AllocaOp>(op))
+      return matchPattern(alloca.getArraySize(), m_Constant());
+    if (auto alloca = dyn_cast<memref::AllocaOp>(op))
+      return alloca->getNumOperands() == 0;
+    return true;
+  });
+}
+
+static FailureOr<JITLoopInfo> matchJITLoop(enzymexla::JITCallOp call) {
+  auto whileOp = dyn_cast<stablehlo::WhileOp>(call->getParentOp());
+  if (!whileOp || call->getBlock() != &whileOp.getBody().front())
+    return failure();
+
+  // TODO: Enzyme cannot checkpoint an scf.for updating the buffers of a
+  // jit_region.
+  if (auto checkpointing =
+          whileOp->getAttrOfType<BoolAttr>("enzyme.enable_checkpointing");
+      checkpointing && checkpointing.getValue())
+    return failure();
+
+  WhileLoopInfo info(whileOp);
+  if (failed(info.computeInfo()) || !info.isValid() || !info.isConstant() ||
+      *info.getConstantStep() <= 0 || info.getConstantNumIters() <= 0)
+    return failure();
+
+  // Nothing but the call may have effects.
+  auto hasEffects = [&](Operation &op) {
+    return &op != call.getOperation() && !isMemoryEffectFree(&op);
+  };
+  if (llvm::any_of(whileOp.getCond().front(), hasEffects) ||
+      llvm::any_of(whileOp.getBody().front(), hasEffects))
+    return failure();
+
+  FailureOr<LLVM::LLVMFuncOp> func =
+      lookupFusionFunction(whileOp->getParentOfType<ModuleOp>(), call);
+  if (failed(func) || !hasOnlyStaticAllocas(*func))
+    return failure();
+  auto layouts = dyn_cast_or_null<ArrayAttr>(call.getOperandLayoutsAttr());
+  if (call.getOperandLayoutsAttr() &&
+      (!layouts || layouts.size() != call.getNumOperands()))
+    return failure();
+  if (llvm::any_of(whileOp.getResultTypes(), [](Type type) {
+        auto tensor = dyn_cast<RankedTensorType>(type);
+        return !tensor || !tensor.hasStaticShape();
+      }))
+    return failure();
+  // The arguments after the operands and the results are not mapped.
+  unsigned mappedArgs = call.getNumOperands() + call.getNumResults();
+  if (llvm::any_of(func->getArguments(), [&](BlockArgument arg) {
+        return arg.getArgNumber() >= mappedArgs && !arg.use_empty();
+      }))
+    return failure();
+
+  JITLoopInfo loop;
+  loop.start = *info.getConstantStart();
+  loop.limit = *info.getConstantLimit();
+  loop.step = *info.getConstantStep();
+  loop.call = call;
+  loop.func = *func;
+  for (unsigned i = 0, e = call.getNumOperands(); i < e; ++i) {
+    std::optional<LoopOperand> operand = getLoopOperand(i, info, loop);
+    if (!operand)
+      return failure();
+    loop.operands.push_back(*operand);
+  }
+
+  // Each result of the call has to be the next value of the carried value it
+  // starts from: the call would otherwise need a new buffer per iteration.
+  constexpr unsigned kNotCarried = std::numeric_limits<unsigned>::max();
+  loop.updatedCarried.assign(call.getNumResults(), kNotCarried);
+  loop.unchanged.assign(whileOp.getNumResults(), Value());
+  Operation *terminator = whileOp.getBody().front().getTerminator();
+  for (auto [i, yielded] : llvm::enumerate(terminator->getOperands())) {
+    if (i == info.getArgNumber() ||
+        isDirectlyInvariant(whileOp, yielded, loop.unchanged[i]))
+      continue;
+    std::optional<unsigned> result = getInPlaceUpdate(i, yielded, info, loop);
+    if (!result || loop.updatedCarried[*result] != kNotCarried)
+      return failure();
+    loop.updatedCarried[*result] = i;
+  }
+  if (llvm::is_contained(loop.updatedCarried, kNotCarried) ||
+      failed(checkCarriedAccesses(loop)))
+    return failure();
+  return loop;
+}
+
+// Creates `index` for the induction variable `iv`, as an integer of type
+// `type`.
+static Value createAffineIndex(OpBuilder &builder, Location loc,
+                               AffineIndex index, Value iv, Type type) {
+  Value scale = arith::ConstantIndexOp::create(builder, loc, index.scale);
+  Value offset = arith::ConstantIndexOp::create(builder, loc, index.offset);
+  Value scaled = arith::MulIOp::create(builder, loc, iv, scale);
+  Value sum = arith::AddIOp::create(builder, loc, scaled, offset);
+  return arith::IndexCastOp::create(builder, loc, type, sum);
+}
+
+// Creates the function running `loop`. `operandArgs` gives the argument of the
+// function for each operand of the call that is a buffer.
+static LLVM::LLVMFuncOp createLoopFunction(RewriterBase &rewriter,
+                                           const JITLoopInfo &loop,
+                                           ArrayRef<unsigned> operandArgs,
+                                           ArrayRef<Type> argTypes,
+                                           ArrayRef<NamedAttribute> loopAttrs) {
+  OpBuilder::InsertionGuard guard(rewriter);
+  enzymexla::JITCallOp call = loop.call;
+  LLVM::LLVMFuncOp func = loop.func;
+  Location loc = call->getParentOp()->getLoc();
+  MLIRContext *context = rewriter.getContext();
+
+  rewriter.setInsertionPoint(func);
+  std::string name =
+      getAvailableFusedName(func->getParentOfType<ModuleOp>(),
+                            (LoopNamePrefix + func.getSymName()).str());
+  auto loopFunc = LLVM::LLVMFuncOp::create(
+      rewriter, loc, name,
+      LLVM::LLVMFunctionType::get(LLVM::LLVMVoidType::get(context), argTypes));
+  if (func->hasAttr(CommWrapperAttrName))
+    loopFunc->setAttr(CommWrapperAttrName, rewriter.getUnitAttr());
+
+  Block *entry = loopFunc.addEntryBlock(rewriter);
+  rewriter.setInsertionPointToEnd(entry);
+  auto createIndex = [&](int64_t value) {
+    return arith::ConstantIndexOp::create(rewriter, loc, value);
+  };
+  auto forOp =
+      scf::ForOp::create(rewriter, loc, createIndex(loop.start),
+                         createIndex(loop.limit), createIndex(loop.step));
+  for (NamedAttribute attr : loopAttrs)
+    forOp->setAttr(attr.getName(), attr.getValue());
+  LLVM::ReturnOp::create(rewriter, loc, ValueRange{});
+
+  rewriter.setInsertionPoint(forOp.getBody()->getTerminator());
+  Value iv = forOp.getInductionVar();
+  IRMapping mapping;
+  // Stand-ins for the pointers to integers, until their loads are replaced.
+  SmallVector<std::pair<LLVM::PoisonOp, Value>> indexPointers;
+  for (auto [i, operand] : llvm::enumerate(loop.operands)) {
+    Value pointer;
+    Type pointerType = func.getArgument(i).getType();
+    Type elementType = getElementTypeOrSelf(call.getInputs()[i].getType());
+    if (operand.kind == LoopOperand::Kind::Index) {
+      auto poison = LLVM::PoisonOp::create(rewriter, loc, pointerType);
+      indexPointers.emplace_back(
+          poison,
+          createAffineIndex(rewriter, loc, operand.index, iv, elementType));
+      pointer = poison;
+    } else {
+      pointer = loopFunc.getArgument(operandArgs[i]);
+      if (!(operand.index == AffineIndex())) {
+        Value index = createAffineIndex(rewriter, loc, operand.index, iv,
+                                        rewriter.getI64Type());
+        pointer = LLVM::GEPOp::create(rewriter, loc, pointerType, elementType,
+                                      pointer, ValueRange{index});
+      }
+    }
+    mapping.map(func.getArgument(i), pointer);
+  }
+  for (unsigned i = 0, e = call.getNumResults(); i < e; ++i) {
+    unsigned resultArg = call.getNumOperands() + i;
+    if (resultArg < func.getNumArguments())
+      mapping.map(
+          func.getArgument(resultArg),
+          mapping.lookup(func.getArgument(*findAliasedOperandIndex(call, i))));
+  }
+
+  for (Operation &op : func.front().without_terminator()) {
+    Operation *clone = rewriter.clone(op, mapping);
+    // A stack allocation in the loop would last until the function returns.
+    if (auto alloca = dyn_cast<LLVM::AllocaOp>(clone)) {
+      rewriter.moveOpBefore(alloca.getArraySize().getDefiningOp(), forOp);
+      rewriter.moveOpBefore(alloca, forOp);
+    } else if (isa<memref::AllocaOp>(clone)) {
+      rewriter.moveOpBefore(clone, forOp);
+    }
+  }
+
+  for (auto [pointer, index] : indexPointers) {
+    for (Operation *load : llvm::make_early_inc_range(pointer->getUsers()))
+      rewriter.replaceOp(load, index);
+    rewriter.eraseOp(pointer);
+  }
+  return loopFunc;
+}
+
+// Replaces the while loop around `loop.call` with one call.
+static void rewriteJITLoop(RewriterBase &rewriter, JITLoopInfo &loop) {
+  enzymexla::JITCallOp call = loop.call;
+  auto whileOp = cast<stablehlo::WhileOp>(call->getParentOp());
+  Location loc = whileOp.getLoc();
+  rewriter.setInsertionPoint(whileOp);
+
+  // Recompute the invariant operands before the loop.
+  IRMapping hoisted;
+  for (auto [arg, init] :
+       llvm::zip_equal(whileOp.getBody().getArguments(), whileOp.getOperands()))
+    hoisted.map(arg, init);
+  for (Operation &op : whileOp.getBody().front())
+    if (loop.opsToHoist.contains(&op))
+      rewriter.clone(op, hoisted);
+
+  // The new call has an operand per updated carried value, then one per
+  // operand that does not change.
+  SmallVector<Value> inputs;
+  SmallVector<Attribute> layouts;
+  SmallVector<Attribute> aliases;
+  SmallVector<Type> resultTypes;
+  SmallVector<Type> argTypes;
+  llvm::SmallDenseMap<unsigned, unsigned> carriedArgs;
+  for (auto [i, carried] : llvm::enumerate(loop.updatedCarried)) {
+    carriedArgs[carried] = i;
+    inputs.push_back(whileOp.getOperands()[carried]);
+    unsigned operandIdx = *findAliasedOperandIndex(call, i);
+    layouts.push_back(loop.operands[operandIdx].layout);
+    argTypes.push_back(loop.func.getArgument(operandIdx).getType());
+    resultTypes.push_back(inputs.back().getType());
+    SmallVector<int64_t> outputIndices;
+    if (loop.updatedCarried.size() != 1)
+      outputIndices.push_back(i);
+    aliases.push_back(stablehlo::OutputOperandAliasAttr::get(
+        rewriter.getContext(), outputIndices, i, /*operandTupleIndices=*/{}));
+  }
+  SmallVector<unsigned> operandArgs;
+  for (auto [i, operand] : llvm::enumerate(loop.operands)) {
+    switch (operand.kind) {
+    case LoopOperand::Kind::Invariant:
+      operandArgs.push_back(inputs.size());
+      inputs.push_back(hoisted.lookupOrDefault(operand.value));
+      layouts.push_back(operand.layout);
+      argTypes.push_back(loop.func.getArgument(i).getType());
+      break;
+    case LoopOperand::Kind::Carried:
+      operandArgs.push_back(carriedArgs.lookup(operand.carried));
+      break;
+    case LoopOperand::Kind::Index:
+      operandArgs.push_back(0);
+      break;
+    }
+  }
+
+  // The attributes for Enzyme still apply to the loop.
+  SmallVector<NamedAttribute> loopAttrs;
+  for (NamedAttribute attr : whileOp->getDiscardableAttrs())
+    if (attr.getName().getValue().starts_with("enzyme."))
+      loopAttrs.push_back(attr);
+  LLVM::LLVMFuncOp loopFunc =
+      createLoopFunction(rewriter, loop, operandArgs, argTypes, loopAttrs);
+
+  auto newCall = enzymexla::JITCallOp::create(
+      rewriter, loc, resultTypes, FlatSymbolRefAttr::get(loopFunc), inputs,
+      rewriter.getStringAttr(""),
+      /*operand_layouts=*/call.getOperandLayoutsAttr() || loop.reshapesBuffers
+          ? rewriter.getArrayAttr(layouts)
+          : nullptr,
+      /*arg_attrs=*/nullptr,
+      /*res_attrs=*/nullptr,
+      /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
+      call.getXlaSideEffectFreeAttr());
+  if (call->hasAttr(kRequireJITOrderingAttrName))
+    newCall->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
+
+  SmallVector<Value> results = loop.unchanged;
+  for (auto [i, carried] : llvm::enumerate(loop.updatedCarried))
+    results[carried] = newCall.getResult(i);
+  for (auto [i, result] : llvm::enumerate(results)) {
+    if (result)
+      continue;
+    // Only the induction variable has no value yet.
+    auto type = cast<RankedTensorType>(whileOp.getResult(i).getType());
+    int64_t numIters = llvm::divideCeil(loop.limit - loop.start, loop.step);
+    result = stablehlo::ConstantOp::create(
+        rewriter, loc, type,
+        DenseElementsAttr::get(
+            type, rewriter.getIntegerAttr(type.getElementType(),
+                                          loop.start + numIters * loop.step)));
+  }
+  rewriter.replaceOp(whileOp, results);
+}
+
+// Moves a while loop with a constant number of iterations into the function its
+// only jit_call calls. The carried values must be updated in place by the call,
+// whole or by a slice at an index affine in the induction variable.
+struct FuseStableHLOWhile : public OpRewritePattern<enzymexla::JITCallOp> {
+  using OpRewritePattern<enzymexla::JITCallOp>::OpRewritePattern;
+  void initialize() { setHasBoundedRewriteRecursion(); }
+
+  LogicalResult matchAndRewrite(enzymexla::JITCallOp call,
+                                PatternRewriter &rewriter) const override {
+    FailureOr<JITLoopInfo> loop = matchJITLoop(call);
+    if (failed(loop))
+      return failure();
+    rewriteJITLoop(rewriter, *loop);
+    return success();
+  }
+};
+
 static void fuseAdjacent(ModuleOp module) {
   SmallVector<Block *> blocks;
   module.walk([&](Block *block) { blocks.push_back(block); });
@@ -694,10 +1341,13 @@ struct FuseJITPass : public impl::FuseJITPassBase<FuseJITPass> {
   void runOnOperation() override {
     MLIRContext *context = &getContext();
 
-    if (dag) {
+    if (dag || fuse_stablehlo) {
       BlockOpOrder blockOrder;
       RewritePatternSet patterns(context);
-      patterns.add<FuseDAG>(context, blockOrder);
+      if (dag)
+        patterns.add<FuseDAG>(context, blockOrder);
+      if (fuse_stablehlo)
+        patterns.add<FuseStableHLOWhile>(context);
       GreedyRewriteConfig config;
       config.setUseTopDownTraversal(top_down);
       config.setListener(&blockOrder);
