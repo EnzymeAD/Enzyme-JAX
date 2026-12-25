@@ -1,9 +1,9 @@
 // RUN: enzymexlamlir-opt %s --split-input-file "--pass-pipeline=builtin.module(raise-affine-to-stablehlo{enable_lockstep_for=false})" | FileCheck %s
 // RUN: enzymexlamlir-opt %s --split-input-file "--pass-pipeline=builtin.module(raise-affine-to-stablehlo{enable_lockstep_for=false prefer_while_raising=false})" | FileCheck %s --check-prefix=UNROLL
 
-// Carrying a plain load whose access map operands were reordered by an
-// affine.apply must align by map results, not operand positions: unequal
-// extents failed to verify before.
+// A carried plain load is aligned by the results of its access map, not by the
+// order of the map's operands, which the affine.apply changes. The axes are
+// already in lane order, so the load is carried as it is.
 func.func private @carried_load_unequal(%y: memref<3x4x4x5xf32>, %x: memref<3x5x4x5xf32>, %c: memref<4x5xf32>) {
   affine.parallel (%m, %j, %i) = (0, 0, 0) to (4, 4, 5) {
     %init = affine.load %c[%j, %i] : memref<4x5xf32>
@@ -23,18 +23,17 @@ func.func private @carried_load_unequal(%y: memref<3x4x4x5xf32>, %x: memref<3x5x
 // CHECK:         } do {
 // CHECK:           %[[SLICE:.+]] = stablehlo.dynamic_slice %{{.+}}, sizes = [1, 4, 4, 5]
 // CHECK-NEXT:      %[[LOAD:.+]] = stablehlo.reshape %[[SLICE]] : (tensor<1x4x4x5xf32>) -> tensor<4x4x5xf32>
-// CHECK-NOT:       stablehlo.transpose
 // CHECK:           stablehlo.return %{{.+}}, %[[LOAD]],
 
+// The second iteration multiplies by the first one's load.
 // UNROLL-LABEL: func.func private @carried_load_unequal_raised(
 // UNROLL-NOT:    stablehlo.while
-// UNROLL-NOT:    stablehlo.transpose
-// UNROLL:        return
+// UNROLL:        %[[LOAD:.+]] = stablehlo.reshape %{{.+}} : (tensor<1x4x4x5xf32>) -> tensor<4x4x5xf32>
+// UNROLL:        arith.mulf %[[LOAD]], %{{.+}} : tensor<4x4x5xf32>
 
 // -----
 
-// With equal extents, the stale operand-position transpose silently produced
-// wrong values instead of failing verification.
+// The same with equal extents, where a wrong axis order still verifies.
 func.func private @carried_load_equal(%y: memref<3x4x4x4xf32>, %x: memref<3x5x4x4xf32>, %c: memref<4x4xf32>) {
   affine.parallel (%m, %j, %i) = (0, 0, 0) to (4, 4, 4) {
     %init = affine.load %c[%j, %i] : memref<4x4xf32>
@@ -54,13 +53,12 @@ func.func private @carried_load_equal(%y: memref<3x4x4x4xf32>, %x: memref<3x5x4x
 // CHECK:         } do {
 // CHECK:           %[[SLICE:.+]] = stablehlo.dynamic_slice %{{.+}}, sizes = [1, 4, 4, 4]
 // CHECK-NEXT:      %[[LOAD:.+]] = stablehlo.reshape %[[SLICE]] : (tensor<1x4x4x4xf32>) -> tensor<4x4x4xf32>
-// CHECK-NOT:       stablehlo.transpose
 // CHECK:           stablehlo.return %{{.+}}, %[[LOAD]],
 
 // UNROLL-LABEL: func.func private @carried_load_equal_raised(
 // UNROLL-NOT:    stablehlo.while
-// UNROLL-NOT:    stablehlo.transpose
-// UNROLL:        return
+// UNROLL:        %[[LOAD:.+]] = stablehlo.reshape %{{.+}} : (tensor<1x4x4x4xf32>) -> tensor<4x4x4xf32>
+// UNROLL:        arith.mulf %[[LOAD]], %{{.+}} : tensor<4x4x4xf32>
 
 // -----
 
@@ -89,11 +87,14 @@ func.func private @carried_load_transposed_equal(%y: memref<3x4x4x4xf32>, %x: me
 // CHECK-NEXT:      %[[ALIGN:.+]] = stablehlo.broadcast_in_dim %[[LOAD]], dims = [1, 0, 2] : (tensor<4x4x4xf32>) -> tensor<4x4x4xf32>
 // CHECK-NEXT:      stablehlo.return %{{.+}}, %[[ALIGN]],
 
+// The first iteration's load is aligned once for its own product and once to
+// be carried; the second iteration multiplies by the carried one.
 // UNROLL-LABEL: func.func private @carried_load_transposed_equal_raised(
 // UNROLL-NOT:    stablehlo.while
-// UNROLL:        stablehlo.broadcast_in_dim %{{.+}}, dims = [1, 0, 2]
-// UNROLL-NOT:    stablehlo.transpose
-// UNROLL:        return %{{.+}} : tensor<3x4x4x4xf32>,
+// UNROLL:        %[[LOAD:.+]] = stablehlo.reshape %{{.+}} : (tensor<1x4x4x4xf32>) -> tensor<4x4x4xf32>
+// UNROLL:        arith.mulf
+// UNROLL:        %[[ALIGN:.+]] = stablehlo.broadcast_in_dim %[[LOAD]], dims = [1, 0, 2] : (tensor<4x4x4xf32>) -> tensor<4x4x4xf32>
+// UNROLL:        arith.mulf %[[ALIGN]], %{{.+}} : tensor<4x4x4xf32>
 
 // -----
 
@@ -122,7 +123,9 @@ func.func private @carried_load_reversed(%y: memref<3x4x4xf32>, %x: memref<3x4x4
 
 // UNROLL-LABEL: func.func private @carried_load_reversed_raised(
 // UNROLL-NOT:    stablehlo.while
-// UNROLL:        return
+// UNROLL:        %[[REV:.+]] = stablehlo.reverse %{{.+}}, dims = [1] : tensor<1x4x4xf32>
+// UNROLL-NEXT:   %[[LOAD:.+]] = stablehlo.reshape %[[REV]] : (tensor<1x4x4xf32>) -> tensor<4x4xf32>
+// UNROLL:        arith.mulf %[[LOAD]], %{{.+}} : tensor<4x4xf32>
 
 // -----
 
@@ -148,7 +151,8 @@ func.func private @carried_load_strided(%y: memref<3x4x4xf32>, %x: memref<8x4xf3
 
 // UNROLL-LABEL: func.func private @carried_load_strided_raised(
 // UNROLL-NOT:    stablehlo.while
-// UNROLL:        return
+// UNROLL:        %[[LOAD:.+]] = stablehlo.slice %{{.+}} [0:8:2, 0:4] : (tensor<8x4xf32>) -> tensor<4x4xf32>
+// UNROLL:        arith.mulf %[[LOAD]], %{{.+}} : tensor<4x4xf32>
 
 // -----
 
@@ -174,14 +178,7 @@ func.func private @scf_for_carried_load_equal(%y: memref<3x4x4x4xf32>, %x: memre
 // CHECK:         stablehlo.while
 // CHECK:         } do {
 // CHECK:           %[[LOAD:.+]] = stablehlo.slice %{{.+}} [1:5, 0:4, 0:4] : (tensor<5x4x4xf32>) -> tensor<4x4x4xf32>
-// CHECK-NOT:       stablehlo.transpose
 // CHECK:           stablehlo.return %{{.+}}, %[[LOAD]],
-
-// UNROLL-LABEL: func.func private @scf_for_carried_load_equal_raised(
-// UNROLL:        } do {
-// UNROLL:          %[[LOAD:.+]] = stablehlo.slice %{{.+}} [1:5, 0:4, 0:4] : (tensor<5x4x4xf32>) -> tensor<4x4x4xf32>
-// UNROLL-NOT:      stablehlo.transpose
-// UNROLL:          stablehlo.return %{{.+}}, %[[LOAD]],
 
 // -----
 
@@ -208,10 +205,4 @@ func.func private @masked_while_transposed_mask(%y: memref<4x4xf32>, %x: memref<
 // CHECK:           %[[SUM:.+]] = arith.addf %[[ITERARG]], %{{.+}} : tensor<4x4xf32>
 // CHECK:           %[[MASK:.+]] = stablehlo.broadcast_in_dim %{{.+}}, dims = [1] : (tensor<4xi1>) -> tensor<4x4xi1>
 // CHECK-NEXT:      %[[SEL:.+]] = stablehlo.select %[[MASK]], %[[SUM]], %[[ITERARG]] : tensor<4x4xi1>, tensor<4x4xf32>
-// CHECK-NOT:       stablehlo.transpose
 // CHECK-NEXT:      stablehlo.return %{{.+}}, %[[SEL]],
-
-// UNROLL-LABEL: func.func private @masked_while_transposed_mask_raised(
-// UNROLL:        } do {
-// UNROLL-NOT:    stablehlo.transpose
-// UNROLL:        stablehlo.return

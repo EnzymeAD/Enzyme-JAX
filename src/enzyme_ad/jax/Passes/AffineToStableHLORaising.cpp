@@ -588,11 +588,16 @@ expandAffineValueMap(Value &value, affine::AffineValueMap map,
       map.getOperands());
 }
 
-// getBroadcast, after expanding flattened dims (d0 * 16 + d1) to one per IV.
+// getBroadcast of the raised `value` under the map recorded for it, after
+// expanding flattened dims (d0 * 16 + d1) to one per IV. Fails for a null
+// value and for one with no recorded map.
 static std::optional<ParallelContext::Broadcast>
-expandAndBroadcast(OpBuilder &builder, Value value, affine::AffineValueMap map,
+expandAndBroadcast(OpBuilder &builder, Value value,
+                   const llvm::DenseMap<Value, affine::AffineValueMap> &maps,
                    ParallelContext &pc) {
-  auto expanded = expandAffineValueMap(value, map, builder, pc);
+  if (!value || !maps.count(value))
+    return std::nullopt;
+  auto expanded = expandAffineValueMap(value, maps.lookup(value), builder, pc);
   if (failed(expanded))
     return std::nullopt;
   return pc.getBroadcast(builder, *expanded, value);
@@ -2623,11 +2628,8 @@ static LogicalResult tryRaisingForOpToStableHLOWhile(
         TT, rewriteLocation(iterArg.getLoc(), pc.options.strip_llvm_debuginfo));
     Value iterArgInBody = body->addArgument(
         TT, rewriteLocation(iterArg.getLoc(), pc.options.strip_llvm_debuginfo));
-    auto tensorInit = mapping.lookupOrNull(init);
-    if (!tensorInit || !maps.count(tensorInit))
-      return failure();
     auto broadcastInit =
-        expandAndBroadcast(builder, tensorInit, maps.lookup(tensorInit), pc);
+        expandAndBroadcast(builder, mapping.lookupOrNull(init), maps, pc);
     if (!broadcastInit)
       return failure();
     inits.push_back(broadcastInit->v);
@@ -2715,18 +2717,13 @@ static LogicalResult tryRaisingForOpToStableHLOWhile(
         ivInBody, step);
 
     SmallVector<Value> loopCarried = {newIvInBody};
-    for (auto [iterArg, yieldedIterArgs] :
+    for (auto [iterArg, yielded] :
          llvm::zip(forOp.getRegionIterArgs(),
                    forOp.getBody()->getTerminator()->getOperands())) {
-      Value raisedYieldedIterArg = mapping.lookupOrNull(yieldedIterArgs);
-      Value raisedIterArg = mapping.lookupOrNull(iterArg);
-      if (!raisedYieldedIterArg || !raisedIterArg ||
-          !maps.count(raisedYieldedIterArg))
-        return failure();
-
-      auto aligned = expandAndBroadcast(builder, raisedYieldedIterArg,
-                                        maps.lookup(raisedYieldedIterArg), pc);
-      if (!aligned || aligned->v.getType() != raisedIterArg.getType()) {
+      auto aligned =
+          expandAndBroadcast(builder, mapping.lookupOrNull(yielded), maps, pc);
+      if (!aligned ||
+          aligned->v.getType() != mapping.lookup(iterArg).getType()) {
         // Leave the abandoned while in place: raised values in `maps` may
         // reference its body, and the failed function is discarded whole.
         return failure();
@@ -2849,7 +2846,7 @@ static LogicalResult tryRaisingSCFWhileOpToStableHLO(
     auto ty = dyn_cast<RankedTensorType>(v.getType());
     if (ty && ty.getRank() == 0)
       return ParallelContext::Broadcast{v, maps.lookup(v)};
-    return expandAndBroadcast(builder, v, maps.lookup(v), pc);
+    return expandAndBroadcast(builder, v, maps, pc);
   };
 
   SmallVector<Value> carriedInit{cond0};
@@ -2948,10 +2945,8 @@ static LogicalResult tryRaisingSCFWhileOpToMaskedWhile(
 
   // Every carried value lives in the full lane space, so that selecting
   // between the new and the frozen value is a plain elementwise select.
-  auto toLaneSpace = [&](Value v) -> std::optional<ParallelContext::Broadcast> {
-    if (!v || !maps.count(v))
-      return std::nullopt;
-    return expandAndBroadcast(builder, v, maps.lookup(v), pc);
+  auto toLaneSpace = [&](Value v) {
+    return expandAndBroadcast(builder, v, maps, pc);
   };
 
   for (auto [arg, init] :
@@ -3133,11 +3128,8 @@ static LogicalResult tryRaisingSCFForOpToStableHLOWhile(
         TT, rewriteLocation(iterArg.getLoc(), pc.options.strip_llvm_debuginfo));
     Value iterArgInBody = body->addArgument(
         TT, rewriteLocation(iterArg.getLoc(), pc.options.strip_llvm_debuginfo));
-    auto tensorInit = mapping.lookupOrNull(init);
-    if (!tensorInit || !maps.count(tensorInit))
-      return failure();
     auto broadcastInit =
-        expandAndBroadcast(builder, tensorInit, maps.lookup(tensorInit), pc);
+        expandAndBroadcast(builder, mapping.lookupOrNull(init), maps, pc);
     if (!broadcastInit)
       return failure();
     inits.push_back(broadcastInit->v);
@@ -3202,13 +3194,10 @@ static LogicalResult tryRaisingSCFForOpToStableHLOWhile(
     for (auto [iterArg, yielded] :
          llvm::zip(forOp.getRegionIterArgs(),
                    forOp.getBody()->getTerminator()->getOperands())) {
-      Value raisedYielded = mapping.lookupOrNull(yielded);
-      Value raisedIterArg = mapping.lookup(iterArg);
-      if (!raisedYielded || !maps.count(raisedYielded))
-        return failure();
-      auto aligned = expandAndBroadcast(builder, raisedYielded,
-                                        maps.lookup(raisedYielded), pc);
-      if (!aligned || aligned->v.getType() != raisedIterArg.getType()) {
+      auto aligned =
+          expandAndBroadcast(builder, mapping.lookupOrNull(yielded), maps, pc);
+      if (!aligned ||
+          aligned->v.getType() != mapping.lookup(iterArg).getType()) {
         // Leave the abandoned while in place: raised values in `maps` may
         // reference its body, and the failed function is discarded whole.
         return failure();
@@ -3362,11 +3351,8 @@ static LogicalResult raiseLoopToMaskedWhile(
         TT, rewriteLocation(iterArg.getLoc(), pc.options.strip_llvm_debuginfo));
     Value iterArgInBody = body->addArgument(
         TT, rewriteLocation(iterArg.getLoc(), pc.options.strip_llvm_debuginfo));
-    auto tensorInit = mapping.lookupOrNull(init);
-    if (!tensorInit || !maps.count(tensorInit))
-      return failure();
     auto broadcastInit =
-        expandAndBroadcast(builder, tensorInit, maps.lookup(tensorInit), pc);
+        expandAndBroadcast(builder, mapping.lookupOrNull(init), maps, pc);
     if (!broadcastInit)
       return failure();
     inits.push_back(broadcastInit->v);
@@ -3460,10 +3446,7 @@ static LogicalResult raiseLoopToMaskedWhile(
 
     Value maskLane;
     if (!regionIterArgs.empty()) {
-      if (!maps.count(mask))
-        return failure();
-      auto alignedMask =
-          expandAndBroadcast(builder, mask, maps.lookup(mask), pc);
+      auto alignedMask = expandAndBroadcast(builder, mask, maps, pc);
       if (!alignedMask)
         return failure();
       maskLane = alignedMask->v;
@@ -3472,18 +3455,14 @@ static LogicalResult raiseLoopToMaskedWhile(
     SmallVector<Value> loopCarried = {kNext};
     for (auto [iterArg, yielded] :
          llvm::zip(regionIterArgs, loopBody->getTerminator()->getOperands())) {
-      Value raisedYielded = mapping.lookupOrNull(yielded);
       Value raisedIterArg = mapping.lookup(iterArg);
-      if (!raisedYielded || !maps.count(raisedYielded))
-        return failure();
-      // Finished lanes keep their value.
-      auto aligned = expandAndBroadcast(builder, raisedYielded,
-                                        maps.lookup(raisedYielded), pc);
+      auto aligned =
+          expandAndBroadcast(builder, mapping.lookupOrNull(yielded), maps, pc);
       if (!aligned || aligned->v.getType() != raisedIterArg.getType())
         return failure();
-      Value sel = stablehlo::SelectOp::create(builder, wloc, maskLane,
-                                              aligned->v, raisedIterArg);
-      loopCarried.push_back(sel);
+      // Finished lanes keep their value.
+      loopCarried.push_back(stablehlo::SelectOp::create(
+          builder, wloc, maskLane, aligned->v, raisedIterArg));
     }
 
     for (auto memref : buffers)
