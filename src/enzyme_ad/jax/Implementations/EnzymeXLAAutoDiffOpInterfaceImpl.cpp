@@ -1651,7 +1651,8 @@ static Value reduceAttentionBias(OpBuilder &builder, Location loc, Value val,
 
 // ([W,] B, T, N, D) x ([W,] B, S, N, D) -> ([W,] B, N, T, S)
 static Value attnDotQK(OpBuilder &builder, Location loc, Value lhsBtnd,
-                       Value rhsBsnd, int64_t W) {
+                       Value rhsBsnd, int64_t W,
+                       ArrayAttr precisionConfig = nullptr) {
   auto lhsTy = cast<RankedTensorType>(lhsBtnd.getType());
   auto rhsTy = cast<RankedTensorType>(rhsBsnd.getType());
   Type elTy = lhsTy.getElementType();
@@ -1665,7 +1666,7 @@ static Value attnDotQK(OpBuilder &builder, Location loc, Value lhsBtnd,
         /*lhsContract=*/{3}, /*rhsContract=*/{3});
     return stablehlo::DotGeneralOp::create(
         builder, loc, RankedTensorType::get({B, N, T, S}, elTy), lhsBtnd,
-        rhsBsnd, dims, nullptr, nullptr);
+        rhsBsnd, dims, precisionConfig, nullptr);
   }
   int64_t B = lhsTy.getDimSize(1);
   int64_t T = lhsTy.getDimSize(2);
@@ -1676,12 +1677,13 @@ static Value attnDotQK(OpBuilder &builder, Location loc, Value lhsBtnd,
       /*lhsContract=*/{4}, /*rhsContract=*/{4});
   return stablehlo::DotGeneralOp::create(
       builder, loc, RankedTensorType::get({W, B, N, T, S}, elTy), lhsBtnd,
-      rhsBsnd, dims, nullptr, nullptr);
+      rhsBsnd, dims, precisionConfig, nullptr);
 }
 
 // ([W,] B, N, T, S) x ([W,] B, S, N, D) -> ([W,] B, T, N, D)
 static Value attnDotPV(OpBuilder &builder, Location loc, Value pBnts,
-                       Value vBsnd, int64_t W) {
+                       Value vBsnd, int64_t W,
+                       ArrayAttr precisionConfig = nullptr) {
   auto pTy = cast<RankedTensorType>(pBnts.getType());
   auto vTy = cast<RankedTensorType>(vBsnd.getType());
   Type elTy = pTy.getElementType();
@@ -1695,7 +1697,7 @@ static Value attnDotPV(OpBuilder &builder, Location loc, Value pBnts,
         /*lhsContract=*/{3}, /*rhsContract=*/{1});
     Value bntd = stablehlo::DotGeneralOp::create(
         builder, loc, RankedTensorType::get({B, N, T, D}, elTy), pBnts, vBsnd,
-        dims, nullptr, nullptr);
+        dims, precisionConfig, nullptr);
     return stablehlo::TransposeOp::create(
         builder, loc, bntd, builder.getDenseI64ArrayAttr({0, 2, 1, 3}));
   }
@@ -1708,14 +1710,15 @@ static Value attnDotPV(OpBuilder &builder, Location loc, Value pBnts,
       /*lhsContract=*/{4}, /*rhsContract=*/{2});
   Value wbntd = stablehlo::DotGeneralOp::create(
       builder, loc, RankedTensorType::get({W, B, N, T, D}, elTy), pBnts, vBsnd,
-      dims, nullptr, nullptr);
+      dims, precisionConfig, nullptr);
   return stablehlo::TransposeOp::create(
       builder, loc, wbntd, builder.getDenseI64ArrayAttr({0, 1, 3, 2, 4}));
 }
 
 // ([W,] B, N, T, S) x ([W,] B, T, N, D) -> ([W,] B, S, N, D)
 static Value attnDotPTDOut(OpBuilder &builder, Location loc, Value pBnts,
-                           Value dOutBtnd, int64_t W) {
+                           Value dOutBtnd, int64_t W,
+                           ArrayAttr precisionConfig = nullptr) {
   auto pTy = cast<RankedTensorType>(pBnts.getType());
   auto dTy = cast<RankedTensorType>(dOutBtnd.getType());
   Type elTy = pTy.getElementType();
@@ -1729,7 +1732,7 @@ static Value attnDotPTDOut(OpBuilder &builder, Location loc, Value pBnts,
         /*lhsContract=*/{2}, /*rhsContract=*/{1});
     Value bnsd = stablehlo::DotGeneralOp::create(
         builder, loc, RankedTensorType::get({B, N, S, D}, elTy), pBnts,
-        dOutBtnd, dims, nullptr, nullptr);
+        dOutBtnd, dims, precisionConfig, nullptr);
     return stablehlo::TransposeOp::create(
         builder, loc, bnsd, builder.getDenseI64ArrayAttr({0, 2, 1, 3}));
   }
@@ -1742,7 +1745,7 @@ static Value attnDotPTDOut(OpBuilder &builder, Location loc, Value pBnts,
       /*lhsContract=*/{3}, /*rhsContract=*/{2});
   Value wbnsd = stablehlo::DotGeneralOp::create(
       builder, loc, RankedTensorType::get({W, B, N, S, D}, elTy), pBnts,
-      dOutBtnd, dims, nullptr, nullptr);
+      dOutBtnd, dims, precisionConfig, nullptr);
   return stablehlo::TransposeOp::create(
       builder, loc, wbnsd, builder.getDenseI64ArrayAttr({0, 1, 3, 2, 4}));
 }
@@ -1756,7 +1759,8 @@ struct AttentionRecomputedState {
 static AttentionRecomputedState
 recomputeAttentionState(OpBuilder &builder, Location loc, Value qC, Value kC,
                         Value lseC, Value bias, Value mask, Value qLengths,
-                        Value kvLengths, double scaleVal, bool isCausal) {
+                        Value kvLengths, double scaleVal, bool isCausal,
+                        ArrayAttr precisionConfig = nullptr) {
   auto qTy = cast<RankedTensorType>(qC.getType());
   auto kTy = cast<RankedTensorType>(kC.getType());
   Type computeTy = qTy.getElementType();
@@ -1768,7 +1772,7 @@ recomputeAttentionState(OpBuilder &builder, Location loc, Value qC, Value kC,
   auto bntsTy = RankedTensorType::get({B, N_q, T, S}, computeTy);
   auto bntTy = RankedTensorType::get({B, N_q, T}, computeTy);
 
-  Value scores = attnDotQK(builder, loc, qC, kC, /*W=*/1);
+  Value scores = attnDotQK(builder, loc, qC, kC, /*W=*/1, precisionConfig);
   if (scaleVal != 1.0) {
     Value scaleConst = createSplatConst(builder, loc, bntsTy, scaleVal);
     scores = stablehlo::MulOp::create(builder, loc, scores, scaleConst);
@@ -1892,7 +1896,8 @@ struct AttentionOpInterfaceRev
         auto gradOp = AttentionGradOp::create(
             builder, loc, q.getType(), k.getType(), v.getType(), dBiasTy, q, k,
             v, output, lse, dOutput, bias, mask, qLengths, kvLengths,
-            op.getScaleAttr(), op.getIsCausalAttr());
+            op.getScaleAttr(), op.getIsCausalAttr(),
+            op.getPrecisionConfigAttr());
 
         if (qActive)
           gutils->addToDiffe(op.getQuery(), gradOp.getDQuery(), builder);
@@ -1928,7 +1933,7 @@ struct AttentionOpInterfaceRev
             builder, loc, qFlat.getType(), kFlat.getType(), vFlat.getType(),
             dBiasFlatTy, qFlat, kFlat, vFlat, outFlat, lseFlat, dOutFlat,
             biasFlat, maskFlat, qLenFlat, kvLenFlat, op.getScaleAttr(),
-            op.getIsCausalAttr());
+            op.getIsCausalAttr(), op.getPrecisionConfigAttr());
 
         if (qActive) {
           Value dq = unflattenBatchResult(builder, loc, gradOp.getDQuery(), {W},
@@ -1977,9 +1982,9 @@ struct AttentionOpInterfaceRev
             /*W=*/1);
         Value lseC = convertElementType(builder, loc, lse, computeTy);
 
-        auto state = recomputeAttentionState(builder, loc, qC, kC, lseC, bias,
-                                             mask, qLengths, kvLengths,
-                                             scaleVal, op.getIsCausal());
+        auto state = recomputeAttentionState(
+            builder, loc, qC, kC, lseC, bias, mask, qLengths, kvLengths,
+            scaleVal, op.getIsCausal(), op.getPrecisionConfigAttr());
         Value PW = prependAttentionWidth(builder, loc, state.probs, W);
         Value qValidBntW =
             prependAttentionWidth(builder, loc, state.qValidBnt, W);
@@ -2016,14 +2021,16 @@ struct AttentionOpInterfaceRev
 
         if (qActive) {
           Value kCW = prependAttentionWidth(builder, loc, kC, W);
-          Value dqC = attnDotPV(builder, loc, dSScaled, kCW, W);
+          Value dqC = attnDotPV(builder, loc, dSScaled, kCW, W,
+                                op.getPrecisionConfigAttr());
           gutils->addToDiffe(op.getQuery(),
                              convertElementType(builder, loc, dqC, elTy),
                              builder);
         }
         if (kActive) {
           Value qCW = prependAttentionWidth(builder, loc, qC, W);
-          Value dkExp = attnDotPTDOut(builder, loc, dSScaled, qCW, W);
+          Value dkExp = attnDotPTDOut(builder, loc, dSScaled, qCW, W,
+                                      op.getPrecisionConfigAttr());
           Value dkC = reduceAttentionKVHeads(builder, loc, dkExp, N_kv, W);
           gutils->addToDiffe(op.getKey(),
                              convertElementType(builder, loc, dkC, elTy),
@@ -2130,7 +2137,8 @@ struct AttentionOpInterfaceFwd
 
     auto state = recomputeAttentionState(
         builder, loc, qC, kC, lseC, newOp.getBias(), newOp.getMask(),
-        newOp.getQLengths(), newOp.getKvLengths(), scaleVal, op.getIsCausal());
+        newOp.getQLengths(), newOp.getKvLengths(), scaleVal, op.getIsCausal(),
+        op.getPrecisionConfigAttr());
 
     Value qCW = prependAttentionWidth(builder, loc, qC, W);
     Value kCW = prependAttentionWidth(builder, loc, kC, W);
@@ -2146,7 +2154,8 @@ struct AttentionOpInterfaceFwd
       Value dq = convertElementType(
           builder, loc, gutils->invertPointerM(op.getQuery(), builder),
           computeTy);
-      Value dqK = attnDotQK(builder, loc, dq, kCW, W);
+      Value dqK =
+          attnDotQK(builder, loc, dq, kCW, W, op.getPrecisionConfigAttr());
       if (scaleVal != 1.0) {
         Value sConst = createSplatConst(builder, loc, dSTy, scaleVal);
         dqK = stablehlo::MulOp::create(builder, loc, dqK, sConst);
@@ -2159,7 +2168,8 @@ struct AttentionOpInterfaceFwd
           builder, loc, gutils->invertPointerM(op.getKey(), builder),
           computeTy);
       Value dk = expandAttentionKVHeads(builder, loc, dkRaw, N_q, W);
-      Value qDk = attnDotQK(builder, loc, qCW, dk, W);
+      Value qDk =
+          attnDotQK(builder, loc, qCW, dk, W, op.getPrecisionConfigAttr());
       if (scaleVal != 1.0) {
         Value sConst = createSplatConst(builder, loc, dSTy, scaleVal);
         qDk = stablehlo::MulOp::create(builder, loc, qDk, sConst);
@@ -2191,13 +2201,15 @@ struct AttentionOpInterfaceFwd
         stablehlo::SubtractOp::create(builder, loc, dS, dLseBcast));
 
     if (!gutils->isConstantValue(op.getOutput())) {
-      Value dOut = attnDotPV(builder, loc, dP, vCW, W);
+      Value dOut =
+          attnDotPV(builder, loc, dP, vCW, W, op.getPrecisionConfigAttr());
       if (!gutils->isConstantValue(op.getValue())) {
         Value dvRaw = convertElementType(
             builder, loc, gutils->invertPointerM(op.getValue(), builder),
             computeTy);
         Value dv = expandAttentionKVHeads(builder, loc, dvRaw, N_q, W);
-        Value pDv = attnDotPV(builder, loc, PW, dv, W);
+        Value pDv =
+            attnDotPV(builder, loc, PW, dv, W, op.getPrecisionConfigAttr());
         dOut = stablehlo::AddOp::create(builder, loc, dOut, pDv);
       }
       Value dOutFinal = convertElementType(builder, loc, dOut, elTy);
@@ -2270,7 +2282,8 @@ struct AttentionGradOpInterfaceFwd
 
     auto state = recomputeAttentionState(
         builder, loc, qC, kC, lseC, newOp.getBias(), newOp.getMask(),
-        newOp.getQLengths(), newOp.getKvLengths(), scaleVal, op.getIsCausal());
+        newOp.getQLengths(), newOp.getKvLengths(), scaleVal, op.getIsCausal(),
+        op.getPrecisionConfigAttr());
 
     Value qValidBtn = stablehlo::TransposeOp::create(
         builder, loc, state.qValidBnt, builder.getDenseI64ArrayAttr({0, 2, 1}));
@@ -2287,7 +2300,8 @@ struct AttentionGradOpInterfaceFwd
         stablehlo::SelectOp::create(builder, loc, qValidBtnd, dOutC, zeroBtnd);
 
     auto bntsTy = cast<RankedTensorType>(state.probs.getType());
-    Value dP = attnDotQK(builder, loc, safeDOut, vC, /*W=*/1);
+    Value dP = attnDotQK(builder, loc, safeDOut, vC, /*W=*/1,
+                         op.getPrecisionConfigAttr());
     Value deltaBtn = reduceSumAlongDims(
         builder, loc, stablehlo::MulOp::create(builder, loc, safeDOut, safeOut),
         {3});
@@ -2352,7 +2366,8 @@ struct AttentionGradOpInterfaceFwd
 
     Value dotS = zeroScoreW;
     if (qActive) {
-      Value term = attnDotQK(builder, loc, dotQ, kCW, W);
+      Value term =
+          attnDotQK(builder, loc, dotQ, kCW, W, op.getPrecisionConfigAttr());
       if (scaleVal != 1.0) {
         Value sConst = createSplatConst(builder, loc, scoreWTy, scaleVal);
         term = stablehlo::MulOp::create(builder, loc, term, sConst);
@@ -2360,7 +2375,8 @@ struct AttentionGradOpInterfaceFwd
       dotS = stablehlo::AddOp::create(builder, loc, dotS, term);
     }
     if (kActive) {
-      Value term = attnDotQK(builder, loc, qCW, dotK, W);
+      Value term =
+          attnDotQK(builder, loc, qCW, dotK, W, op.getPrecisionConfigAttr());
       if (scaleVal != 1.0) {
         Value sConst = createSplatConst(builder, loc, scoreWTy, scaleVal);
         term = stablehlo::MulOp::create(builder, loc, term, sConst);
@@ -2414,9 +2430,11 @@ struct AttentionGradOpInterfaceFwd
     }
 
     if (dvResActive) {
-      Value dotDVExp = attnDotPTDOut(builder, loc, dotP, safeDOutW, W);
+      Value dotDVExp = attnDotPTDOut(builder, loc, dotP, safeDOutW, W,
+                                     op.getPrecisionConfigAttr());
       if (dOutActive) {
-        Value term = attnDotPTDOut(builder, loc, PW, dotSafeDOut, W);
+        Value term = attnDotPTDOut(builder, loc, PW, dotSafeDOut, W,
+                                   op.getPrecisionConfigAttr());
         dotDVExp = stablehlo::AddOp::create(builder, loc, dotDVExp, term);
       }
       Value dotDV = reduceAttentionKVHeads(builder, loc, dotDVExp, N_kv, W);
@@ -2426,12 +2444,16 @@ struct AttentionGradOpInterfaceFwd
 
     Value dotDP = zeroScoreW;
     if (dOutActive) {
-      dotDP = stablehlo::AddOp::create(
-          builder, loc, dotDP, attnDotQK(builder, loc, dotSafeDOut, vCW, W));
+      dotDP =
+          stablehlo::AddOp::create(builder, loc, dotDP,
+                                   attnDotQK(builder, loc, dotSafeDOut, vCW, W,
+                                             op.getPrecisionConfigAttr()));
     }
     if (vActive) {
-      dotDP = stablehlo::AddOp::create(
-          builder, loc, dotDP, attnDotQK(builder, loc, safeDOutW, dotV, W));
+      dotDP =
+          stablehlo::AddOp::create(builder, loc, dotDP,
+                                   attnDotQK(builder, loc, safeDOutW, dotV, W,
+                                             op.getPrecisionConfigAttr()));
     }
 
     Value dotDeltaProd = zeroBtndW;
@@ -2480,9 +2502,11 @@ struct AttentionGradOpInterfaceFwd
     }
 
     if (dqResActive) {
-      Value dotDQ = attnDotPV(builder, loc, dotDSScaled, kCW, W);
+      Value dotDQ = attnDotPV(builder, loc, dotDSScaled, kCW, W,
+                              op.getPrecisionConfigAttr());
       if (kActive) {
-        Value term = attnDotPV(builder, loc, dSScaledW, dotK, W);
+        Value term = attnDotPV(builder, loc, dSScaledW, dotK, W,
+                               op.getPrecisionConfigAttr());
         dotDQ = stablehlo::AddOp::create(builder, loc, dotDQ, term);
       }
       gutils->setDiffe(op.getDQuery(),
@@ -2490,9 +2514,11 @@ struct AttentionGradOpInterfaceFwd
     }
 
     if (dkResActive) {
-      Value dotDKExp = attnDotPTDOut(builder, loc, dotDSScaled, qCW, W);
+      Value dotDKExp = attnDotPTDOut(builder, loc, dotDSScaled, qCW, W,
+                                     op.getPrecisionConfigAttr());
       if (qActive) {
-        Value term = attnDotPTDOut(builder, loc, dSScaledW, dotQ, W);
+        Value term = attnDotPTDOut(builder, loc, dSScaledW, dotQ, W,
+                                   op.getPrecisionConfigAttr());
         dotDKExp = stablehlo::AddOp::create(builder, loc, dotDKExp, term);
       }
       Value dotDK = reduceAttentionKVHeads(builder, loc, dotDKExp, N_kv, W);
@@ -2594,9 +2620,9 @@ struct AttentionGradOpInterfaceRev
     Value dOutC = convertElementType(builder, loc, dOutput, computeTy);
     Value lseC = convertElementType(builder, loc, lse, computeTy);
 
-    auto state = recomputeAttentionState(builder, loc, qC, kC, lseC, bias, mask,
-                                         qLengths, kvLengths, scaleVal,
-                                         op.getIsCausal());
+    auto state = recomputeAttentionState(
+        builder, loc, qC, kC, lseC, bias, mask, qLengths, kvLengths, scaleVal,
+        op.getIsCausal(), op.getPrecisionConfigAttr());
 
     Value qValidBtn = stablehlo::TransposeOp::create(
         builder, loc, state.qValidBnt, builder.getDenseI64ArrayAttr({0, 2, 1}));
@@ -2613,7 +2639,8 @@ struct AttentionGradOpInterfaceRev
         stablehlo::SelectOp::create(builder, loc, qValidBtnd, dOutC, zeroBtnd);
 
     auto bntsTy = cast<RankedTensorType>(state.probs.getType());
-    Value dP = attnDotQK(builder, loc, safeDOut, vC, /*W=*/1);
+    Value dP = attnDotQK(builder, loc, safeDOut, vC, /*W=*/1,
+                         op.getPrecisionConfigAttr());
     Value deltaBtn = reduceSumAlongDims(
         builder, loc, stablehlo::MulOp::create(builder, loc, safeDOut, safeOut),
         {3});
@@ -2661,16 +2688,22 @@ struct AttentionGradOpInterfaceRev
     Value dSScaledBar = zeroScoreW;
     if (dqResActive) {
       dSScaledBar = stablehlo::AddOp::create(
-          builder, loc, dSScaledBar, attnDotQK(builder, loc, dQBar, kCW, W));
+          builder, loc, dSScaledBar,
+          attnDotQK(builder, loc, dQBar, kCW, W, op.getPrecisionConfigAttr()));
       kBarExp = stablehlo::AddOp::create(
           builder, loc, kBarExp,
-          attnDotPTDOut(builder, loc, dSScaledW, dQBar, W));
+          attnDotPTDOut(builder, loc, dSScaledW, dQBar, W,
+                        op.getPrecisionConfigAttr()));
     }
     if (dkResActive) {
-      dSScaledBar = stablehlo::AddOp::create(
-          builder, loc, dSScaledBar, attnDotQK(builder, loc, qCW, dKBarExp, W));
-      qBar = stablehlo::AddOp::create(
-          builder, loc, qBar, attnDotPV(builder, loc, dSScaledW, dKBarExp, W));
+      dSScaledBar =
+          stablehlo::AddOp::create(builder, loc, dSScaledBar,
+                                   attnDotQK(builder, loc, qCW, dKBarExp, W,
+                                             op.getPrecisionConfigAttr()));
+      qBar =
+          stablehlo::AddOp::create(builder, loc, qBar,
+                                   attnDotPV(builder, loc, dSScaledW, dKBarExp,
+                                             W, op.getPrecisionConfigAttr()));
     }
 
     Value dSBar = dSScaledBar;
@@ -2685,8 +2718,10 @@ struct AttentionGradOpInterfaceRev
 
     Value PBar = stablehlo::MulOp::create(builder, loc, dSBar, dPMulW);
     if (dvResActive) {
-      PBar = stablehlo::AddOp::create(
-          builder, loc, PBar, attnDotQK(builder, loc, safeDOutW, dVBarExp, W));
+      PBar =
+          stablehlo::AddOp::create(builder, loc, PBar,
+                                   attnDotQK(builder, loc, safeDOutW, dVBarExp,
+                                             W, op.getPrecisionConfigAttr()));
     }
 
     Value dPBar = stablehlo::MulOp::create(builder, loc, dSBar, PW);
@@ -2718,13 +2753,15 @@ struct AttentionGradOpInterfaceRev
     if (!gutils->isConstantValue(op.getDOutput())) {
       Value deltaTerm =
           stablehlo::MulOp::create(builder, loc, deltaBtndBar, safeOutW);
-      Value dPTerm = attnDotPV(builder, loc, dPBar, vCW, W);
+      Value dPTerm =
+          attnDotPV(builder, loc, dPBar, vCW, W, op.getPrecisionConfigAttr());
       Value safeDOutBar =
           stablehlo::AddOp::create(builder, loc, deltaTerm, dPTerm);
       if (dvResActive) {
         safeDOutBar =
             stablehlo::AddOp::create(builder, loc, safeDOutBar,
-                                     attnDotPV(builder, loc, PW, dVBarExp, W));
+                                     attnDotPV(builder, loc, PW, dVBarExp, W,
+                                               op.getPrecisionConfigAttr()));
       }
       Value dOutBar = stablehlo::SelectOp::create(builder, loc, qValidBtndW,
                                                   safeDOutBar, zeroBtndW);
@@ -2734,7 +2771,8 @@ struct AttentionGradOpInterfaceRev
     }
 
     if (!gutils->isConstantValue(op.getValue())) {
-      Value vBarExp = attnDotPTDOut(builder, loc, dPBar, safeDOutW, W);
+      Value vBarExp = attnDotPTDOut(builder, loc, dPBar, safeDOutW, W,
+                                    op.getPrecisionConfigAttr());
       Value vBar = reduceAttentionKVHeads(builder, loc, vBarExp, N_kv, W);
       gutils->addToDiffe(op.getValue(),
                          convertElementType(builder, loc, vBar, elTy), builder);
@@ -2773,8 +2811,10 @@ struct AttentionGradOpInterfaceRev
     }
 
     if (!gutils->isConstantValue(op.getQuery())) {
-      qBar = stablehlo::AddOp::create(
-          builder, loc, qBar, attnDotPV(builder, loc, SBarScaled, kCW, W));
+      qBar =
+          stablehlo::AddOp::create(builder, loc, qBar,
+                                   attnDotPV(builder, loc, SBarScaled, kCW, W,
+                                             op.getPrecisionConfigAttr()));
       gutils->addToDiffe(op.getQuery(),
                          convertElementType(builder, loc, qBar, elTy), builder);
     }
@@ -2782,7 +2822,8 @@ struct AttentionGradOpInterfaceRev
     if (!gutils->isConstantValue(op.getKey())) {
       kBarExp = stablehlo::AddOp::create(
           builder, loc, kBarExp,
-          attnDotPTDOut(builder, loc, SBarScaled, qCW, W));
+          attnDotPTDOut(builder, loc, SBarScaled, qCW, W,
+                        op.getPrecisionConfigAttr()));
       Value kBar = reduceAttentionKVHeads(builder, loc, kBarExp, N_kv, W);
       gutils->addToDiffe(op.getKey(),
                          convertElementType(builder, loc, kBar, elTy), builder);
@@ -2900,7 +2941,8 @@ struct AttentionBatchOpInterface
 
     auto batchedOp = AttentionOp::create(
         builder, loc, outFlatTy, lseFlatTy, qFlat, kFlat, vFlat, biasFlat,
-        maskFlat, qLenFlat, kvLenFlat, op.getScaleAttr(), op.getIsCausalAttr());
+        maskFlat, qLenFlat, kvLenFlat, op.getScaleAttr(), op.getIsCausalAttr(),
+        op.getPrecisionConfigAttr());
 
     mapper.map(op.getOutput(),
                unflattenBatchResult(builder, loc, batchedOp.getOutput(),
@@ -2962,7 +3004,8 @@ struct AttentionGradBatchOpInterface
     auto batchedOp = AttentionGradOp::create(
         builder, loc, qFlat.getType(), kFlat.getType(), vFlat.getType(),
         dBiasFlatTy, qFlat, kFlat, vFlat, outFlat, lseFlat, dOutFlat, biasFlat,
-        maskFlat, qLenFlat, kvLenFlat, op.getScaleAttr(), op.getIsCausalAttr());
+        maskFlat, qLenFlat, kvLenFlat, op.getScaleAttr(), op.getIsCausalAttr(),
+        op.getPrecisionConfigAttr());
 
     mapper.map(op.getDQuery(),
                unflattenBatchResult(builder, loc, batchedOp.getDQuery(),
