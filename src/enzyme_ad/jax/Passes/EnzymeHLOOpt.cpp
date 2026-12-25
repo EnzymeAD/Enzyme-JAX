@@ -13902,6 +13902,23 @@ struct TransposeConvert
   }
 };
 
+static ArrayAttr swapDotPrecisionConfig(MLIRContext *ctx, ArrayAttr precision) {
+  if (precision && precision.size() == 2)
+    return ArrayAttr::get(ctx, {precision[1], precision[0]});
+  return precision;
+}
+
+static stablehlo::DotAlgorithmAttr
+swapDotAlgorithm(stablehlo::DotAlgorithmAttr alg) {
+  if (!alg)
+    return nullptr;
+  return stablehlo::DotAlgorithmAttr::get(
+      alg.getContext(), alg.getRhsPrecisionType(), alg.getLhsPrecisionType(),
+      alg.getAccumulationType(), alg.getRhsComponentCount(),
+      alg.getLhsComponentCount(), alg.getNumPrimitiveOperations(),
+      alg.getAllowImpreciseAccumulation());
+}
+
 struct TransposeDotReorder
     : public CheckedOpRewritePattern<stablehlo::TransposeOp,
                                      TransposeDotReorder> {
@@ -13984,17 +14001,18 @@ struct TransposeDotReorder
         dimensionNumbers.getLhsBatchingDimensions(),
         dimensionNumbers.getRhsContractingDimensions(),
         dimensionNumbers.getLhsContractingDimensions());
+    ArrayAttr precision =
+        swapDotPrecisionConfig(op.getContext(), dot.getPrecisionConfigAttr());
+    auto alg = swapDotAlgorithm(dot.getAlgorithmAttr());
     if (!convert) {
       rewriter.replaceOpWithNewOp<stablehlo::DotGeneralOp>(
-          op, op.getType(), dot.getRhs(), dot.getLhs(), ndim,
-          dot.getPrecisionConfigAttr(), dot.getAlgorithmAttr());
+          op, op.getType(), dot.getRhs(), dot.getLhs(), ndim, precision, alg);
     } else {
       auto middot = stablehlo::DotGeneralOp::create(
           rewriter, op.getLoc(),
           RankedTensorType::get(op.getType().getShape(),
                                 dot.getType().getElementType()),
-          dot.getRhs(), dot.getLhs(), ndim, dot.getPrecisionConfigAttr(),
-          dot.getAlgorithmAttr());
+          dot.getRhs(), dot.getLhs(), ndim, precision, alg);
       rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, op.getType(),
                                                         middot);
     }
@@ -19522,25 +19540,34 @@ private:
   static bool matches(stablehlo::DotGeneralOp op, const Form &form,
                       stablehlo::DotGeneralOp other,
                       SmallVectorImpl<int64_t> &perm) {
-    if (op.getType().getElementType() != other.getType().getElementType() ||
-        op.getPrecisionConfigAttr() != other.getPrecisionConfigAttr() ||
-        op.getAlgorithmAttr() != other.getAlgorithmAttr())
+    if (op.getType().getElementType() != other.getType().getElementType())
       return false;
     Form otherForm;
     if (!analyze(other, otherForm))
       return false;
-    if (otherForm.base[0] == form.base[1] &&
-        otherForm.base[1] == form.base[0]) {
-      std::swap(otherForm.base[0], otherForm.base[1]);
+    bool swapped =
+        otherForm.base[0] == form.base[1] && otherForm.base[1] == form.base[0];
+    if (!swapped && (otherForm.base[0] != form.base[0] ||
+                     otherForm.base[1] != form.base[1]))
+      return false;
+    ArrayAttr otherPrec =
+        swapped ? swapDotPrecisionConfig(op.getContext(),
+                                         other.getPrecisionConfigAttr())
+                : other.getPrecisionConfigAttr();
+    stablehlo::DotAlgorithmAttr otherAlg =
+        swapped ? swapDotAlgorithm(other.getAlgorithmAttr())
+                : other.getAlgorithmAttr();
+    if (op.getPrecisionConfigAttr() != otherPrec ||
+        op.getAlgorithmAttr() != otherAlg)
+      return false;
+    if (swapped) {
       for (auto &p : otherForm.result)
         std::swap(p.first, p.second);
       for (auto &p : otherForm.contracted)
         std::swap(p.first, p.second);
       llvm::sort(otherForm.contracted);
     }
-    if (otherForm.base[0] != form.base[0] ||
-        otherForm.base[1] != form.base[1] ||
-        otherForm.contracted != form.contracted ||
+    if (otherForm.contracted != form.contracted ||
         otherForm.result.size() != form.result.size())
       return false;
     for (auto p : form.result) {
