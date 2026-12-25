@@ -117,11 +117,12 @@ module {
 
 // -----
 
-// Same shape, but the loop provably runs at least one iteration: reaching its
-// parent block still means reaching the load, so the lift is sound and fires.
+// Same shape, but the loop provably runs at least one iteration and the
+// loaded buffer cannot alias the store target: reaching the loop's parent
+// block still means reaching the load, so the lift is sound and fires.
 
 module {
-  func.func @looped_const(%m: memref<?xi32>, %out: memref<?xi32, 3>, %s: i32) {
+  func.func @looped_const(%m: memref<?xi32> {llvm.noalias}, %out: memref<?xi32, 3>, %s: i32) {
     %c0 = arith.constant 0 : index
     %c1 = arith.constant 1 : index
     %c4 = arith.constant 4 : index
@@ -152,3 +153,45 @@ module {
 // CHECK: } else {
 // CHECK: affine.load
 // CHECK: affine.yield
+// CHECK: affine.for
+
+// -----
+
+// Without llvm.noalias, the store to %out inside the loop may alias %m across
+// iterations, so the load must not be hoisted out of the loop; instead it
+// splits in place inside the loop body.
+
+module {
+  func.func @looped_const_aliasing(%m: memref<?xi32>, %out: memref<?xi32, 3>, %s: i32) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c4 = arith.constant 4 : index
+    %c2_i32 = arith.constant 2 : i32
+    %cm2_i32 = arith.constant -2 : i32
+    affine.parallel (%y) = (0) to (4) {
+      %yi = arith.index_castui %y : index to i32
+      %lt2 = arith.cmpi ult, %yi, %c2_i32 : i32
+      %ym2 = arith.addi %yi, %cm2_i32 overflow<nsw> : i32
+      %a1 = arith.select %lt2, %yi, %ym2 : i32
+      scf.for %j = %c0 to %c4 step %c1 {
+        %idx = arith.muli %s, %a1 overflow<nsw, nuw> : i32
+        %ext = arith.extui %idx nneg : i32 to i64
+        %ix = arith.index_cast %ext : i64 to index
+        %v = memref.load %m[%ix] : memref<?xi32>
+        %ox = arith.index_cast %a1 : i32 to index
+        memref.store %v, %out[%ox] : memref<?xi32, 3>
+      }
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @looped_const_aliasing(
+// CHECK-NOT: affine.load
+// CHECK: affine.for
+// CHECK: affine.if
+// CHECK: %[[VT:.+]] = affine.load %arg0[
+// CHECK: affine.store %[[VT]], %arg1[
+// CHECK: } else {
+// CHECK: %[[VE:.+]] = affine.load %arg0[
+// CHECK: affine.store %[[VE]], %arg1[

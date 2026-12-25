@@ -23,14 +23,14 @@ func.func @lift_no_postop(%c: i1, %m: memref<?xindex>, %n: memref<?x?xf64>,
 // CHECK-NEXT:   %c1 = arith.constant 1 : index
 // CHECK-NEXT:   affine.for %arg4 = 0 to 4 {
 // CHECK-NEXT:   %0 = affine.load %arg1[0] : memref<?xindex>
-// CHECK-NEXT:     %1:2 = scf.if %arg0 -> (index, f64) {
+// CHECK-NEXT:     %1 = scf.if %arg0 -> (f64) {
 // CHECK-NEXT:       %2 = memref.load %arg2[%c0, %0] : memref<?x?xf64>
-// CHECK-NEXT:       scf.yield %c0, %2 : index, f64
+// CHECK-NEXT:       scf.yield %2 : f64
 // CHECK-NEXT:     } else {
 // CHECK-NEXT:       %2 = memref.load %arg2[%c1, %0] : memref<?x?xf64>
-// CHECK-NEXT:       scf.yield %c1, %2 : index, f64
+// CHECK-NEXT:       scf.yield %2 : f64
 // CHECK-NEXT:     }
-// CHECK-NEXT:     affine.store %1#1, %arg3[%arg4] : memref<?xf64>
+// CHECK-NEXT:     affine.store %1, %arg3[%arg4] : memref<?xf64>
 // CHECK-NEXT:   }
 // CHECK-NEXT:   return
 // CHECK-NEXT: }
