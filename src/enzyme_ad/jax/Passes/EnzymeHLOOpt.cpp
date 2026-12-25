@@ -24096,6 +24096,12 @@ struct ClampedGridExpr {
     expr.axis.numIters = dimSize;
     return expr;
   }
+
+  /// Returns this expression as a `ClampedAffineAxis` over `numIters`.
+  enzyme::ClampedAffineAxis toAxis(int64_t numIters) const {
+    return dim < 0 ? enzyme::ClampedAffineAxis::constant(axis.offset, numIters)
+                   : axis;
+  }
 };
 
 } // namespace
@@ -24260,6 +24266,68 @@ static LogicalResult extractClampedGridExprFromAttr(DenseElementsAttr attr,
   return success();
 }
 
+/// A shape- or layout-changing op stepped through while tracing a gather start
+/// index component down to a data-dependent branch (`select` or `i1 -> int`
+/// `convert`). Replayed in reverse order on the branch predicate to align it
+/// with the gather's output shape.
+struct IndexViewStep {
+  Operation *op;
+  int64_t indexVectorDim;
+
+  bool operator==(const IndexViewStep &other) const {
+    return op == other.op && indexVectorDim == other.indexVectorDim;
+  }
+};
+
+/// Identifies a boolean predicate at a specific index-vector slice and view
+/// path within a gather's start indices. Two branches with the same key take
+/// the same boolean value at every gather output element and are split once.
+struct IndexBranchKey {
+  Value pred;
+  int64_t sliceDim = -1;
+  int64_t sliceComp = 0;
+  SmallVector<IndexViewStep, 4> steps;
+
+  bool operator==(const IndexBranchKey &other) const {
+    return pred == other.pred && sliceDim == other.sliceDim &&
+           sliceComp == other.sliceComp && steps == other.steps;
+  }
+};
+
+/// Branch-resolution state threaded optionally through `extractClampedGridExpr`
+/// by `GatherSelectStartIndices`.
+struct GatherBranchContext {
+  ArrayRef<std::pair<IndexBranchKey, bool>> choices;
+  SmallVector<IndexViewStep, 4> currentSteps;
+  std::optional<IndexBranchKey> unresolvedBranch;
+};
+
+static IndexBranchKey makeIndexBranchKey(Value pred, int64_t indexVectorDim,
+                                         int64_t comp,
+                                         ArrayRef<IndexViewStep> steps) {
+  IndexBranchKey key;
+  key.pred = pred;
+  auto predTy = cast<RankedTensorType>(pred.getType());
+  if (predTy.getRank() == 0)
+    return key;
+  if (indexVectorDim < predTy.getRank() &&
+      predTy.getDimSize(indexVectorDim) > 1) {
+    key.sliceDim = indexVectorDim;
+    key.sliceComp = comp;
+  }
+  key.steps.assign(steps.begin(), steps.end());
+  return key;
+}
+
+static std::optional<bool> lookupIndexBranch(const GatherBranchContext &ctx,
+                                             const IndexBranchKey &key) {
+  for (const auto &entry : ctx.choices) {
+    if (entry.first == key)
+      return entry.second;
+  }
+  return std::nullopt;
+}
+
 /// Cache of `extractClampedGridExpr` results keyed by `(value, indexVectorDim,
 /// comp)`, where `indexVectorDim` is the dimension of `value` holding gather
 /// index vectors (or `>= rank` for an implicit trailing unit dimension) and
@@ -24274,7 +24342,15 @@ using ClampedGridMemo =
 static LogicalResult
 extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
                            ClampedGridExpr &out, ClampedGridMemo &memo,
-                           unsigned depth);
+                           unsigned depth, GatherBranchContext *branchCtx);
+
+/// Tries to fold a `stablehlo.select` whose predicate is a static integer
+/// comparison into one `ClampedGridExpr`; defined below.
+static LogicalResult
+extractClampedAffineSelect(stablehlo::SelectOp selectOp, int64_t indexVectorDim,
+                           int64_t comp, ClampedGridExpr &out,
+                           ClampedGridMemo &memo, unsigned depth,
+                           GatherBranchContext *branchCtx);
 
 /// Traces entry `comp` along `indexVectorDim` of StableHLO integer tensor
 /// `value` into a single-dimension `ClampedGridExpr` `out`. Here
@@ -24286,20 +24362,42 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
 /// depth. Returns failure if `value` is dynamic, exceeds the recursion depth,
 /// wraps its integer type, or cannot be expressed as a clamped-affine
 /// progression along at most one dimension.
-static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
-                                            int64_t comp, ClampedGridExpr &out,
-                                            ClampedGridMemo &memo,
-                                            unsigned depth = 0) {
+static LogicalResult
+extractClampedGridExpr(Value value, int64_t indexVectorDim, int64_t comp,
+                       ClampedGridExpr &out, ClampedGridMemo &memo,
+                       unsigned depth = 0,
+                       GatherBranchContext *branchCtx = nullptr) {
+  if (branchCtx && branchCtx->unresolvedBranch.has_value())
+    return failure();
   auto key = std::make_tuple(value, indexVectorDim, comp);
   if (auto it = memo.find(key); it != memo.end()) {
     out = it->second;
     return success();
   }
   if (failed(extractClampedGridExprImpl(value, indexVectorDim, comp, out, memo,
-                                        depth)))
+                                        depth, branchCtx)))
     return failure();
   memo[key] = out;
   return success();
+}
+
+/// Traces `innerVal` through view op `stepOp`, pushing `{stepOp,
+/// stepVectorDim}` onto `branchCtx` with an isolated memo when branch tracking
+/// is active so branch-dependent values evaluated inside the step cannot
+/// collide with outer-context memo entries.
+static LogicalResult extractClampedGridExprThroughStep(
+    Operation *stepOp, int64_t stepVectorDim, Value innerVal,
+    int64_t innerVectorDim, int64_t innerComp, ClampedGridExpr &out,
+    ClampedGridMemo &memo, unsigned depth, GatherBranchContext *branchCtx) {
+  if (!branchCtx)
+    return extractClampedGridExpr(innerVal, innerVectorDim, innerComp, out,
+                                  memo, depth + 1, nullptr);
+  branchCtx->currentSteps.push_back({stepOp, stepVectorDim});
+  ClampedGridMemo stepMemo;
+  LogicalResult res = extractClampedGridExpr(
+      innerVal, innerVectorDim, innerComp, out, stepMemo, depth + 1, branchCtx);
+  branchCtx->currentSteps.pop_back();
+  return res;
 }
 
 /// Unmemoized implementation of `extractClampedGridExpr`. Traces entry `comp`
@@ -24310,7 +24408,7 @@ static LogicalResult extractClampedGridExpr(Value value, int64_t indexVectorDim,
 static LogicalResult
 extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
                            ClampedGridExpr &out, ClampedGridMemo &memo,
-                           unsigned depth) {
+                           unsigned depth, GatherBranchContext *branchCtx) {
   if (depth > 64)
     return failure();
   auto tensorTy = dyn_cast<RankedTensorType>(value.getType());
@@ -24359,7 +24457,7 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
             cast<RankedTensorType>(input.getType()).getDimSize(indexVectorDim);
         if (remComp < inputSize)
           return extractClampedGridExpr(input, indexVectorDim, remComp, out,
-                                        memo, depth + 1);
+                                        memo, depth + 1, branchCtx);
         remComp -= inputSize;
       }
       return failure();
@@ -24370,6 +24468,8 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
     SmallVector<int64_t> pieceStarts;
     int64_t curPos = 0;
     int64_t firstRampIdx = -1;
+    ClampedGridMemo pureMemo;
+    ClampedGridMemo &catMemo = branchCtx ? pureMemo : memo;
     for (Value input : cat.getInputs()) {
       auto inputTy = cast<RankedTensorType>(input.getType());
       int64_t len = inputTy.getDimSize(catDim);
@@ -24377,7 +24477,7 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
         continue;
       ClampedGridExpr piece;
       if (failed(extractClampedGridExpr(input, indexVectorDim, comp, piece,
-                                        memo, depth + 1)))
+                                        catMemo, depth + 1)))
         return failure();
       if (piece.dim != -1 && piece.dim != catDim)
         return failure();
@@ -24497,8 +24597,9 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
       }
     }
     ClampedGridExpr inner;
-    if (failed(extractClampedGridExpr(bcast.getOperand(), innerDim, innerComp,
-                                      inner, memo, depth + 1)))
+    if (failed(extractClampedGridExprThroughStep(
+            bcast.getOperation(), indexVectorDim, bcast.getOperand(), innerDim,
+            innerComp, inner, memo, depth, branchCtx)))
       return failure();
     if (inner.dim < 0) {
       out = inner;
@@ -24541,8 +24642,9 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
       innerVectorDim = it - toNew.begin();
     }
     ClampedGridExpr inner;
-    if (failed(extractClampedGridExpr(reshape.getOperand(), innerVectorDim,
-                                      comp, inner, memo, depth + 1)))
+    if (failed(extractClampedGridExprThroughStep(
+            reshape.getOperation(), indexVectorDim, reshape.getOperand(),
+            innerVectorDim, comp, inner, memo, depth, branchCtx)))
       return failure();
     if (inner.dim < 0 || toNew[inner.dim] < 0) {
       out = ClampedGridExpr::makeConst(inner.axis.evalAt(0));
@@ -24559,8 +24661,9 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
     int64_t innerVectorDim =
         !whole ? perm[indexVectorDim] : operandTy.getRank();
     ClampedGridExpr inner;
-    if (failed(extractClampedGridExpr(transpose.getOperand(), innerVectorDim,
-                                      comp, inner, memo, depth + 1)))
+    if (failed(extractClampedGridExprThroughStep(
+            transpose.getOperation(), indexVectorDim, transpose.getOperand(),
+            innerVectorDim, comp, inner, memo, depth, branchCtx)))
       return failure();
     if (inner.dim < 0) {
       out = inner;
@@ -24580,8 +24683,9 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
             ? starts[indexVectorDim] + comp * strides[indexVectorDim]
             : 0;
     ClampedGridExpr inner;
-    if (failed(extractClampedGridExpr(slice.getOperand(), indexVectorDim,
-                                      innerComp, inner, memo, depth + 1)))
+    if (failed(extractClampedGridExprThroughStep(
+            slice.getOperation(), indexVectorDim, slice.getOperand(),
+            indexVectorDim, innerComp, inner, memo, depth, branchCtx)))
       return failure();
     if (inner.dim < 0) {
       out = inner;
@@ -24625,13 +24729,27 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
       return success();
     }
     return extractClampedGridExpr(pad.getOperand(), indexVectorDim, comp - low,
-                                  out, memo, depth + 1);
+                                  out, memo, depth + 1, branchCtx);
   }
 
   if (auto conv = value.getDefiningOp<stablehlo::ConvertOp>()) {
+    if (cast<RankedTensorType>(conv.getOperand().getType())
+            .getElementType()
+            .isInteger(1)) {
+      if (!branchCtx)
+        return failure();
+      IndexBranchKey key = makeIndexBranchKey(conv.getOperand(), indexVectorDim,
+                                              comp, branchCtx->currentSteps);
+      if (std::optional<bool> taken = lookupIndexBranch(*branchCtx, key)) {
+        out = ClampedGridExpr::makeConst(*taken ? 1 : 0);
+        return success();
+      }
+      branchCtx->unresolvedBranch = std::move(key);
+      return failure();
+    }
     ClampedGridExpr inner;
     if (failed(extractClampedGridExpr(conv.getOperand(), indexVectorDim, comp,
-                                      inner, memo, depth + 1)))
+                                      inner, memo, depth + 1, branchCtx)))
       return failure();
     if (!axisFitsInIntType(inner.axis, intTy))
       return failure();
@@ -24642,7 +24760,7 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
   if (auto neg = value.getDefiningOp<stablehlo::NegOp>()) {
     ClampedGridExpr inner;
     if (failed(extractClampedGridExpr(neg.getOperand(), indexVectorDim, comp,
-                                      inner, memo, depth + 1)))
+                                      inner, memo, depth + 1, branchCtx)))
       return failure();
     if (failed(inner.axis.mulConst(-1)) ||
         !axisFitsInIntType(inner.axis, intTy))
@@ -24656,9 +24774,9 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
   if (auto add = value.getDefiningOp<stablehlo::AddOp>()) {
     ClampedGridExpr lhs, rhs;
     if (failed(extractClampedGridExpr(add.getLhs(), indexVectorDim, comp, lhs,
-                                      memo, depth + 1)) ||
+                                      memo, depth + 1, branchCtx)) ||
         failed(extractClampedGridExpr(add.getRhs(), indexVectorDim, comp, rhs,
-                                      memo, depth + 1)))
+                                      memo, depth + 1, branchCtx)))
       return failure();
     if (lhs.dim < 0) {
       if (failed(rhs.axis.addConst(lhs.axis.offset)) ||
@@ -24698,9 +24816,9 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
   if (auto sub = value.getDefiningOp<stablehlo::SubtractOp>()) {
     ClampedGridExpr lhs, rhs;
     if (failed(extractClampedGridExpr(sub.getLhs(), indexVectorDim, comp, lhs,
-                                      memo, depth + 1)) ||
+                                      memo, depth + 1, branchCtx)) ||
         failed(extractClampedGridExpr(sub.getRhs(), indexVectorDim, comp, rhs,
-                                      memo, depth + 1)))
+                                      memo, depth + 1, branchCtx)))
       return failure();
     if (rhs.dim < 0) {
       std::optional<int64_t> negOffset =
@@ -24745,9 +24863,9 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
   if (auto mul = value.getDefiningOp<stablehlo::MulOp>()) {
     ClampedGridExpr lhs, rhs;
     if (failed(extractClampedGridExpr(mul.getLhs(), indexVectorDim, comp, lhs,
-                                      memo, depth + 1)) ||
+                                      memo, depth + 1, branchCtx)) ||
         failed(extractClampedGridExpr(mul.getRhs(), indexVectorDim, comp, rhs,
-                                      memo, depth + 1)))
+                                      memo, depth + 1, branchCtx)))
       return failure();
     if (lhs.dim < 0) {
       if (failed(rhs.axis.mulConst(lhs.axis.offset)) ||
@@ -24771,9 +24889,9 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
   if (auto shl = value.getDefiningOp<stablehlo::ShiftLeftOp>()) {
     ClampedGridExpr lhs, rhs;
     if (failed(extractClampedGridExpr(shl.getLhs(), indexVectorDim, comp, lhs,
-                                      memo, depth + 1)) ||
+                                      memo, depth + 1, branchCtx)) ||
         failed(extractClampedGridExpr(shl.getRhs(), indexVectorDim, comp, rhs,
-                                      memo, depth + 1)))
+                                      memo, depth + 1, branchCtx)))
       return failure();
     if (rhs.dim >= 0)
       return failure();
@@ -24793,9 +24911,9 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
   if (auto maxOp = value.getDefiningOp<stablehlo::MaxOp>()) {
     ClampedGridExpr lhs, rhs;
     if (failed(extractClampedGridExpr(maxOp.getLhs(), indexVectorDim, comp, lhs,
-                                      memo, depth + 1)) ||
+                                      memo, depth + 1, branchCtx)) ||
         failed(extractClampedGridExpr(maxOp.getRhs(), indexVectorDim, comp, rhs,
-                                      memo, depth + 1)))
+                                      memo, depth + 1, branchCtx)))
       return failure();
     if (lhs.dim < 0 && rhs.dim < 0) {
       out = ClampedGridExpr::makeConst(
@@ -24830,9 +24948,9 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
   if (auto minOp = value.getDefiningOp<stablehlo::MinOp>()) {
     ClampedGridExpr lhs, rhs;
     if (failed(extractClampedGridExpr(minOp.getLhs(), indexVectorDim, comp, lhs,
-                                      memo, depth + 1)) ||
+                                      memo, depth + 1, branchCtx)) ||
         failed(extractClampedGridExpr(minOp.getRhs(), indexVectorDim, comp, rhs,
-                                      memo, depth + 1)))
+                                      memo, depth + 1, branchCtx)))
       return failure();
     if (lhs.dim < 0 && rhs.dim < 0) {
       out = ClampedGridExpr::makeConst(
@@ -24865,25 +24983,32 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
   }
 
   if (auto clampOp = value.getDefiningOp<stablehlo::ClampOp>()) {
-    // A scalar bound applies to every entry along the index vector dim.
-    auto boundComp = [&](Value bound) {
-      return cast<RankedTensorType>(bound.getType()).getRank() == 0 ? 0 : comp;
-    };
-    ClampedGridExpr minExpr, midExpr, maxExpr;
-    if (failed(extractClampedGridExpr(clampOp.getMin(), indexVectorDim,
-                                      boundComp(clampOp.getMin()), minExpr,
-                                      memo, depth + 1)) ||
-        failed(extractClampedGridExpr(clampOp.getOperand(), indexVectorDim,
-                                      comp, midExpr, memo, depth + 1)) ||
-        failed(extractClampedGridExpr(clampOp.getMax(), indexVectorDim,
-                                      boundComp(clampOp.getMax()), maxExpr,
-                                      memo, depth + 1)))
+    // A scalar bound broadcasts over every element of a ranked clamp.
+    Value bounds[2] = {clampOp.getMin(), clampOp.getMax()};
+    ClampedGridExpr boundExprs[2];
+    for (int i = 0; i < 2; ++i) {
+      LogicalResult res =
+          (cast<RankedTensorType>(bounds[i].getType()).getRank() == 0 &&
+           rank > 0)
+              ? extractClampedGridExprThroughStep(
+                    clampOp.getOperation(), indexVectorDim, bounds[i], 0, 0,
+                    boundExprs[i], memo, depth, branchCtx)
+              : extractClampedGridExpr(bounds[i], indexVectorDim, comp,
+                                       boundExprs[i], memo, depth + 1,
+                                       branchCtx);
+      if (failed(res))
+        return failure();
+    }
+    ClampedGridExpr midExpr;
+    if (failed(extractClampedGridExpr(clampOp.getOperand(), indexVectorDim,
+                                      comp, midExpr, memo, depth + 1,
+                                      branchCtx)))
       return failure();
-    if (minExpr.dim >= 0 || maxExpr.dim >= 0)
+    if (boundExprs[0].dim >= 0 || boundExprs[1].dim >= 0)
       return failure();
     // StableHLO clamp(min, x, max) == minimum(maximum(x, min), max).
-    if (failed(midExpr.axis.applyLowerClamp(minExpr.axis.offset)) ||
-        failed(midExpr.axis.applyUpperClamp(maxExpr.axis.offset)))
+    if (failed(midExpr.axis.applyLowerClamp(boundExprs[0].axis.offset)) ||
+        failed(midExpr.axis.applyUpperClamp(boundExprs[1].axis.offset)))
       return failure();
     out = midExpr.dim < 0 ? ClampedGridExpr::makeConst(midExpr.axis.offset)
                           : ClampedGridExpr::makeAxis(
@@ -24897,123 +25022,150 @@ extractClampedGridExprImpl(Value value, int64_t indexVectorDim, int64_t comp,
     if (!predTy || !predTy.hasStaticShape())
       return failure();
 
-    stablehlo::CompareOp cmpOp;
-    int64_t cmpIdxVecDim = indexVectorDim;
-    int64_t cmpComp = comp;
-    SmallVector<int64_t> predToSelectDims;
-    if (auto bcast = pred.getDefiningOp<stablehlo::BroadcastInDimOp>()) {
-      cmpOp = bcast.getOperand().getDefiningOp<stablehlo::CompareOp>();
-      if (!cmpOp)
-        return failure();
-      ArrayRef<int64_t> bcastDims = bcast.getBroadcastDimensions();
-      auto operandTy = cast<RankedTensorType>(bcast.getOperand().getType());
-      predToSelectDims.assign(bcastDims.begin(), bcastDims.end());
-      cmpIdxVecDim = operandTy.getRank();
-      cmpComp = 0;
-      if (!whole) {
-        for (auto [inDim, outDim] : llvm::enumerate(bcastDims)) {
-          if (outDim == indexVectorDim) {
-            cmpIdxVecDim = inDim;
-            cmpComp = operandTy.getDimSize(inDim) == 1 ? 0 : comp;
-          }
-        }
-      }
-    } else {
-      cmpOp = pred.getDefiningOp<stablehlo::CompareOp>();
-      if (!cmpOp)
-        return failure();
-      if (predTy.getRank() == 0) {
-        cmpIdxVecDim = 0;
-        cmpComp = 0;
-      } else {
-        if (predTy.getShape() != shape)
-          return failure();
-        for (int64_t dim = 0; dim < rank; ++dim)
-          predToSelectDims.push_back(dim);
+    if (branchCtx) {
+      IndexBranchKey key = makeIndexBranchKey(pred, indexVectorDim, comp,
+                                              branchCtx->currentSteps);
+      if (std::optional<bool> taken = lookupIndexBranch(*branchCtx, key)) {
+        Value arm = *taken ? selectOp.getOnTrue() : selectOp.getOnFalse();
+        return extractClampedGridExpr(arm, indexVectorDim, comp, out, memo,
+                                      depth + 1, branchCtx);
       }
     }
 
-    auto cmpElemTy = dyn_cast<IntegerType>(
-        cast<RankedTensorType>(cmpOp.getLhs().getType()).getElementType());
-    if (!cmpElemTy || cmpElemTy.getWidth() < 2 || cmpElemTy.getWidth() > 64)
-      return failure();
-
-    ClampedGridExpr cmpLhs, cmpRhs, onTrue, onFalse;
-    if (failed(extractClampedGridExpr(cmpOp.getLhs(), cmpIdxVecDim, cmpComp,
-                                      cmpLhs, memo, depth + 1)) ||
-        failed(extractClampedGridExpr(cmpOp.getRhs(), cmpIdxVecDim, cmpComp,
-                                      cmpRhs, memo, depth + 1)) ||
-        failed(extractClampedGridExpr(selectOp.getOnTrue(), indexVectorDim,
-                                      comp, onTrue, memo, depth + 1)) ||
-        failed(extractClampedGridExpr(selectOp.getOnFalse(), indexVectorDim,
-                                      comp, onFalse, memo, depth + 1)))
-      return failure();
-
-    if (auto cmpType = cmpOp.getCompareType()) {
-      // Unsigned comparison on signed types matches signed ordering only when
-      // both operands are proven non-negative.
-      if (*cmpType == stablehlo::ComparisonType::UNSIGNED &&
-          !cmpElemTy.isUnsigned()) {
-        auto lhsRange = cmpLhs.axis.getRange();
-        auto rhsRange = cmpRhs.axis.getRange();
-        if (!lhsRange || !rhsRange || lhsRange->first < 0 ||
-            rhsRange->first < 0)
-          return failure();
-      }
-      // Signed comparison on unsigned types matches unsigned ordering only when
-      // both operands have a zero sign bit.
-      if (*cmpType == stablehlo::ComparisonType::SIGNED &&
-          cmpElemTy.isUnsigned()) {
-        auto lhsRange = cmpLhs.axis.getRange();
-        auto rhsRange = cmpRhs.axis.getRange();
-        unsigned width = cmpElemTy.getWidth();
-        if (!lhsRange || !rhsRange || !llvm::isIntN(width, lhsRange->second) ||
-            !llvm::isIntN(width, rhsRange->second))
-          return failure();
-      }
-    }
-
-    auto remapDim = [&](ClampedGridExpr &expr) -> LogicalResult {
-      if (expr.dim < 0)
-        return success();
-      if (expr.dim >= static_cast<int64_t>(predToSelectDims.size()))
-        return failure();
-      int64_t mapped = predToSelectDims[expr.dim];
-      if (shape[mapped] != expr.axis.numIters)
-        return failure();
-      expr.dim = mapped;
+    if (succeeded(extractClampedAffineSelect(selectOp, indexVectorDim, comp,
+                                             out, memo, depth, branchCtx)))
       return success();
-    };
-    if (failed(remapDim(cmpLhs)) || failed(remapDim(cmpRhs)))
-      return failure();
 
-    int64_t commonDim = -1;
-    for (const ClampedGridExpr *expr : {&cmpLhs, &cmpRhs, &onTrue, &onFalse}) {
-      if (expr->dim >= 0) {
-        if (commonDim >= 0 && commonDim != expr->dim)
-          return failure();
-        commonDim = expr->dim;
-      }
+    if (branchCtx && !branchCtx->unresolvedBranch.has_value()) {
+      branchCtx->unresolvedBranch = makeIndexBranchKey(
+          pred, indexVectorDim, comp, branchCtx->currentSteps);
     }
-
-    int64_t numIters = commonDim >= 0 ? shape[commonDim] : 1;
-    auto toAxis = [&](const ClampedGridExpr &expr) {
-      return expr.dim < 0 ? enzyme::ClampedAffineAxis::constant(
-                                expr.axis.offset, numIters)
-                          : expr.axis;
-    };
-    auto matched = enzyme::matchClampedAffineSelect(
-        numIters, toAxis(cmpLhs), toAxis(cmpRhs),
-        cmpOp.getComparisonDirection(), toAxis(onTrue), toAxis(onFalse));
-    if (!matched)
-      return failure();
-    out = commonDim < 0
-              ? ClampedGridExpr::makeConst(matched->offset)
-              : ClampedGridExpr::makeAxis(commonDim, numIters, *matched);
-    return success();
+    return failure();
   }
 
   return failure();
+}
+
+static LogicalResult
+extractClampedAffineSelect(stablehlo::SelectOp selectOp, int64_t indexVectorDim,
+                           int64_t comp, ClampedGridExpr &out,
+                           ClampedGridMemo &memo, unsigned depth,
+                           GatherBranchContext *branchCtx) {
+  Value pred = selectOp.getPred();
+  auto predTy = cast<RankedTensorType>(pred.getType());
+  auto tensorTy = cast<RankedTensorType>(selectOp.getType());
+  int64_t rank = tensorTy.getRank();
+  ArrayRef<int64_t> shape = tensorTy.getShape();
+  bool whole = indexVectorDim >= rank || shape[indexVectorDim] == 1;
+
+  stablehlo::CompareOp cmpOp;
+  int64_t cmpIdxVecDim = indexVectorDim;
+  int64_t cmpComp = comp;
+  SmallVector<int64_t> predToSelectDims;
+  if (auto bcast = pred.getDefiningOp<stablehlo::BroadcastInDimOp>()) {
+    cmpOp = bcast.getOperand().getDefiningOp<stablehlo::CompareOp>();
+    if (!cmpOp)
+      return failure();
+    ArrayRef<int64_t> bcastDims = bcast.getBroadcastDimensions();
+    auto operandTy = cast<RankedTensorType>(bcast.getOperand().getType());
+    predToSelectDims.assign(bcastDims.begin(), bcastDims.end());
+    cmpIdxVecDim = operandTy.getRank();
+    cmpComp = 0;
+    if (!whole) {
+      for (auto [inDim, outDim] : llvm::enumerate(bcastDims)) {
+        if (outDim == indexVectorDim) {
+          cmpIdxVecDim = inDim;
+          cmpComp = operandTy.getDimSize(inDim) == 1 ? 0 : comp;
+        }
+      }
+    }
+  } else {
+    cmpOp = pred.getDefiningOp<stablehlo::CompareOp>();
+    if (!cmpOp)
+      return failure();
+    if (predTy.getRank() == 0) {
+      cmpIdxVecDim = 0;
+      cmpComp = 0;
+    } else {
+      if (predTy.getShape() != shape)
+        return failure();
+      for (int64_t dim = 0; dim < rank; ++dim)
+        predToSelectDims.push_back(dim);
+    }
+  }
+
+  auto cmpElemTy = dyn_cast<IntegerType>(
+      cast<RankedTensorType>(cmpOp.getLhs().getType()).getElementType());
+  if (!cmpElemTy || cmpElemTy.getWidth() < 2 || cmpElemTy.getWidth() > 64)
+    return failure();
+
+  ClampedGridMemo pureMemo;
+  ClampedGridMemo &cmpMemo = branchCtx ? pureMemo : memo;
+  ClampedGridExpr cmpLhs, cmpRhs, onTrue, onFalse;
+  if (failed(extractClampedGridExpr(cmpOp.getLhs(), cmpIdxVecDim, cmpComp,
+                                    cmpLhs, cmpMemo, depth + 1)) ||
+      failed(extractClampedGridExpr(cmpOp.getRhs(), cmpIdxVecDim, cmpComp,
+                                    cmpRhs, cmpMemo, depth + 1)) ||
+      failed(extractClampedGridExpr(selectOp.getOnTrue(), indexVectorDim, comp,
+                                    onTrue, memo, depth + 1, branchCtx)) ||
+      failed(extractClampedGridExpr(selectOp.getOnFalse(), indexVectorDim, comp,
+                                    onFalse, memo, depth + 1, branchCtx)))
+    return failure();
+
+  if (auto cmpType = cmpOp.getCompareType()) {
+    // Unsigned comparison on signed types matches signed ordering only when
+    // both operands are proven non-negative.
+    if (*cmpType == stablehlo::ComparisonType::UNSIGNED &&
+        !cmpElemTy.isUnsigned()) {
+      auto lhsRange = cmpLhs.axis.getRange();
+      auto rhsRange = cmpRhs.axis.getRange();
+      if (!lhsRange || !rhsRange || lhsRange->first < 0 || rhsRange->first < 0)
+        return failure();
+    }
+    // Signed comparison on unsigned types matches unsigned ordering only when
+    // both operands have a zero sign bit.
+    if (*cmpType == stablehlo::ComparisonType::SIGNED &&
+        cmpElemTy.isUnsigned()) {
+      auto lhsRange = cmpLhs.axis.getRange();
+      auto rhsRange = cmpRhs.axis.getRange();
+      unsigned width = cmpElemTy.getWidth();
+      if (!lhsRange || !rhsRange || !llvm::isIntN(width, lhsRange->second) ||
+          !llvm::isIntN(width, rhsRange->second))
+        return failure();
+    }
+  }
+
+  for (ClampedGridExpr *expr : {&cmpLhs, &cmpRhs}) {
+    if (expr->dim < 0)
+      continue;
+    if (expr->dim >= static_cast<int64_t>(predToSelectDims.size()))
+      return failure();
+    int64_t mapped = predToSelectDims[expr->dim];
+    if (shape[mapped] != expr->axis.numIters)
+      return failure();
+    expr->dim = mapped;
+  }
+
+  int64_t commonDim = -1;
+  for (const ClampedGridExpr *expr : {&cmpLhs, &cmpRhs, &onTrue, &onFalse}) {
+    if (expr->dim >= 0) {
+      if (commonDim >= 0 && commonDim != expr->dim)
+        return failure();
+      commonDim = expr->dim;
+    }
+  }
+
+  int64_t numIters = commonDim >= 0 ? shape[commonDim] : 1;
+  auto matched = enzyme::matchClampedAffineSelect(
+      numIters, cmpLhs.toAxis(numIters), cmpRhs.toAxis(numIters),
+      cmpOp.getComparisonDirection(), onTrue.toAxis(numIters),
+      onFalse.toAxis(numIters));
+  if (!matched)
+    return failure();
+  out = commonDim < 0
+            ? ClampedGridExpr::makeConst(matched->offset)
+            : ClampedGridExpr::makeAxis(commonDim, numIters, *matched);
+  return success();
 }
 
 /// Converts gather ops to slice ops in case we have a single set of constant
@@ -25043,14 +25195,22 @@ struct GatherOpCanon final
     return failure();
   }
 
-  /// Rewrites a `stablehlo.gather` whose start indices are per-axis
-  /// clamped-affine functions of distinct grid dimensions into `slice`,
-  /// optional edge `broadcast_in_dim` and `concatenate`, and optional `reverse`
-  /// or `broadcast_in_dim`, carrying the gather's `sdy.sharding` over to the
-  /// result.
+  /// Planned per-axis clamped-affine view of a `stablehlo.gather`'s operand,
+  /// ready to be emitted by `emitGatherClampedView`.
+  struct GatherClampedPlan {
+    SmallVector<enzyme::ClampedAffineAxis> axes;
+    SmallVector<int64_t> keptShape;
+    SmallVector<int64_t> broadcastDims;
+  };
+
+  /// Validates `op` and extracts a per-axis clamped-affine view into `plan`
+  /// without creating IR. When `clampToOperandBounds` is set, each indexed axis
+  /// is clamped into `[0, operandDimSize - 1]` to match `stablehlo.gather`
+  /// clamping on speculated branches.
   static LogicalResult
-  tryRewriteGatherWithClampedIotaIndexing(stablehlo::GatherOp op,
-                                          PatternRewriter &rewriter) {
+  planGatherClampedView(stablehlo::GatherOp op, GatherClampedPlan &plan,
+                        GatherBranchContext *branchCtx = nullptr,
+                        bool clampToOperandBounds = false) {
     Value operand = op.getOperand();
     Value indices = op.getStartIndices();
     auto operandTy = dyn_cast<RankedTensorType>(operand.getType());
@@ -25112,7 +25272,7 @@ struct GatherOpCanon final
     if (offsetPos != offsetDims.size())
       return failure();
 
-    SmallVector<enzyme::ClampedAffineAxis> axes(operandRank);
+    plan.axes.assign(operandRank, enzyme::ClampedAffineAxis{});
     SmallVector<int64_t> targetOutDim(operandRank, -1);
     llvm::BitVector assigned(operandRank, false);
 
@@ -25126,9 +25286,9 @@ struct GatherOpCanon final
       int64_t dimSize = operandTy.getDimSize(opDim);
       if (indicesTy.getDimSize(idxDim) != dimSize)
         return failure();
-      axes[opDim] =
+      plan.axes[opDim] =
           enzyme::ClampedAffineAxis{dimSize, 1, 0, std::nullopt, std::nullopt};
-      if (failed(axes[opDim].normalize()))
+      if (failed(plan.axes[opDim].normalize()))
         return failure();
       targetOutDim[opDim] = batchOutDims[gridOf[idxDim]];
       assigned.set(opDim);
@@ -25142,20 +25302,32 @@ struct GatherOpCanon final
         return failure();
       ClampedGridExpr expr;
       if (failed(extractClampedGridExpr(indices, indexVectorDim, comp, expr,
-                                        memo)))
+                                        memo, /*depth=*/0, branchCtx)))
         return failure();
+      if (clampToOperandBounds) {
+        if (failed(expr.axis.applyLowerClamp(0)) ||
+            failed(expr.axis.applyUpperClamp(operandTy.getDimSize(opDim) - 1)))
+          return failure();
+      }
       auto range = expr.axis.getRange();
       if (!range || range->first < 0 ||
           range->second >= operandTy.getDimSize(opDim))
         return failure();
       if (expr.dim < 0 || expr.axis.isConstant()) {
-        axes[opDim] =
+        plan.axes[opDim] =
             enzyme::ClampedAffineAxis::constant(expr.axis.evalAt(0), 1);
         targetOutDim[opDim] = -1;
       } else {
         if (expr.dim >= idxRank || gridOf[expr.dim] < 0)
           return failure();
-        axes[opDim] = expr.axis;
+        if (expr.axis.stride < 0 &&
+            (expr.axis.stride == std::numeric_limits<int64_t>::min() ||
+             !(toWideAPInt(expr.axis.offset) +
+               toWideAPInt(expr.axis.stride) *
+                   toWideAPInt(expr.axis.numIters - 1))
+                  .trySExtValue()))
+          return failure();
+        plan.axes[opDim] = expr.axis;
         targetOutDim[opDim] = batchOutDims[gridOf[expr.dim]];
       }
       assigned.set(opDim);
@@ -25170,12 +25342,12 @@ struct GatherOpCanon final
       if (operandToOffsetOutDim[dim] < 0) {
         if (sliceSize != 1)
           return failure();
-        axes[dim] = enzyme::ClampedAffineAxis::constant(0, 1);
+        plan.axes[dim] = enzyme::ClampedAffineAxis::constant(0, 1);
         targetOutDim[dim] = -1;
       } else {
-        axes[dim] = enzyme::ClampedAffineAxis{sliceSize, 1, 0, std::nullopt,
-                                              std::nullopt};
-        if (failed(axes[dim].normalize()))
+        plan.axes[dim] = enzyme::ClampedAffineAxis{sliceSize, 1, 0,
+                                                   std::nullopt, std::nullopt};
+        if (failed(plan.axes[dim].normalize()))
           return failure();
         targetOutDim[dim] = operandToOffsetOutDim[dim];
       }
@@ -25183,30 +25355,53 @@ struct GatherOpCanon final
     }
 
     llvm::BitVector outDimUsed(outRank, false);
-    SmallVector<int64_t> keptShape;
-    SmallVector<int64_t> broadcastDims;
+    plan.keptShape.clear();
+    plan.broadcastDims.clear();
     for (int64_t dim = 0; dim < operandRank; ++dim) {
       if (targetOutDim[dim] < 0)
         continue;
       int64_t outDim = targetOutDim[dim];
       if (outDim < 0 || outDim >= outRank || outDimUsed[outDim])
         return failure();
-      if (outTy.getDimSize(outDim) != axes[dim].numIters)
+      if (outTy.getDimSize(outDim) != plan.axes[dim].numIters)
         return failure();
       outDimUsed.set(outDim);
-      keptShape.push_back(axes[dim].numIters);
-      broadcastDims.push_back(outDim);
+      plan.keptShape.push_back(plan.axes[dim].numIters);
+      plan.broadcastDims.push_back(outDim);
     }
+    return success();
+  }
 
+  /// Emits a `GatherClampedPlan` for `op`, returning a tensor of `op`'s shape.
+  static Value emitGatherClampedView(PatternRewriter &rewriter,
+                                     stablehlo::GatherOp op,
+                                     const GatherClampedPlan &plan) {
+    Value operand = op.getOperand();
+    auto operandTy = cast<RankedTensorType>(operand.getType());
+    auto outTy = cast<RankedTensorType>(op.getType());
     Value view =
-        enzyme::emitClampedAxesView(rewriter, op.getLoc(), operand, axes);
-    if (!view)
+        enzyme::emitClampedAxesView(rewriter, op.getLoc(), operand, plan.axes);
+    assert(view && "planned clamped view must emit");
+    if (static_cast<int64_t>(plan.keptShape.size()) != operandTy.getRank())
+      view = stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), view,
+                                        plan.keptShape);
+    return stablehlo::BroadcastInDimOpCreate(
+        rewriter, op.getLoc(), view, outTy.getShape(), plan.broadcastDims);
+  }
+
+  /// Rewrites a `stablehlo.gather` whose start indices are per-axis
+  /// clamped-affine functions of distinct grid dimensions into `slice`,
+  /// optional edge `broadcast_in_dim` and `concatenate`, and optional `reverse`
+  /// or `broadcast_in_dim`, carrying the gather's `sdy.sharding` over to the
+  /// result.
+  static LogicalResult
+  tryRewriteGatherWithClampedIotaIndexing(stablehlo::GatherOp op,
+                                          PatternRewriter &rewriter) {
+    GatherClampedPlan plan;
+    if (failed(planGatherClampedView(op, plan)))
       return failure();
 
-    if (static_cast<int64_t>(keptShape.size()) != operandRank)
-      view = stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), view, keptShape);
-    view = stablehlo::BroadcastInDimOpCreate(rewriter, op.getLoc(), view,
-                                             outTy.getShape(), broadcastDims);
+    Value view = emitGatherClampedView(rewriter, op, plan);
 
     if (auto sharding = sdy::getShardingPerValue(op)) {
       // A view without uses was created above and takes the gather's sharding.
@@ -25808,6 +26003,208 @@ struct GatherIndexRunsToSlices final
       (void)GatherOpCanon::tryRewriteGatherWithClampedIotaIndexing(gather,
                                                                    rewriter);
     }
+    return success();
+  }
+};
+
+/// Maximum number of leaf views `GatherSelectStartIndices` emits per gather.
+static constexpr int64_t kMaxGatherSelectLeaves = 8;
+
+struct GatherSelectNode {
+  // Leaf node when `branch.pred` is null.
+  IndexBranchKey branch;
+  int trueChild = -1;
+  int falseChild = -1;
+  GatherOpCanon::GatherClampedPlan leafPlan;
+};
+
+/// Plans a decision tree of clamped-affine views for `op` by splitting on
+/// data-dependent `select` and `i1 -> int` `convert` ops in its start indices,
+/// bounding total leaves by `leavesRemaining` (>= 1 on entry). Creates no IR.
+static FailureOr<int>
+planGatherSelectTree(stablehlo::GatherOp op,
+                     SmallVectorImpl<GatherSelectNode> &nodes,
+                     SmallVectorImpl<std::pair<IndexBranchKey, bool>> &choices,
+                     int64_t &leavesRemaining) {
+  GatherBranchContext branchCtx{choices, {}, std::nullopt};
+  GatherOpCanon::GatherClampedPlan plan;
+  if (succeeded(GatherOpCanon::planGatherClampedView(
+          op, plan, &branchCtx, /*clampToOperandBounds=*/true))) {
+    --leavesRemaining;
+    int idx = static_cast<int>(nodes.size());
+    nodes.push_back(GatherSelectNode{});
+    nodes[idx].leafPlan = std::move(plan);
+    return idx;
+  }
+
+  if (!branchCtx.unresolvedBranch.has_value() || leavesRemaining < 2)
+    return failure();
+
+  IndexBranchKey branch = std::move(*branchCtx.unresolvedBranch);
+  // Reserve one leaf for the false subtree so recursion depth stays bounded by
+  // `kMaxGatherSelectLeaves - 1` along any branch chain.
+  --leavesRemaining;
+  choices.push_back({branch, true});
+  FailureOr<int> trueChild =
+      planGatherSelectTree(op, nodes, choices, leavesRemaining);
+  choices.pop_back();
+  if (failed(trueChild))
+    return failure();
+
+  ++leavesRemaining;
+  choices.push_back({branch, false});
+  FailureOr<int> falseChild =
+      planGatherSelectTree(op, nodes, choices, leavesRemaining);
+  choices.pop_back();
+  if (failed(falseChild))
+    return failure();
+
+  int idx = static_cast<int>(nodes.size());
+  nodes.push_back(GatherSelectNode{});
+  nodes[idx].branch = std::move(branch);
+  nodes[idx].trueChild = *trueChild;
+  nodes[idx].falseChild = *falseChild;
+  return idx;
+}
+
+/// Aligns a branch predicate to the gather's output shape by slicing out the
+/// component along its index-vector dimension and replaying the view steps
+/// between the branch op and the gather's start indices.
+static Value emitAlignedPred(PatternRewriter &rewriter, Location loc,
+                             const IndexBranchKey &key,
+                             ArrayRef<int64_t> gridShape,
+                             ArrayRef<int64_t> outShape,
+                             ArrayRef<int64_t> batchOutDims) {
+  Value cur = key.pred;
+  auto predTy = cast<RankedTensorType>(cur.getType());
+  if (predTy.getRank() == 0)
+    return cur;
+
+  if (key.sliceDim >= 0) {
+    int64_t rank = predTy.getRank();
+    SmallVector<int64_t> starts(rank, 0);
+    SmallVector<int64_t> limits(predTy.getShape().begin(),
+                                predTy.getShape().end());
+    SmallVector<int64_t> strides(rank, 1);
+    starts[key.sliceDim] = key.sliceComp;
+    limits[key.sliceDim] = key.sliceComp + 1;
+    cur = stablehlo::SliceOpCreate(rewriter, loc, cur, starts, limits, strides);
+  }
+
+  for (int64_t i = static_cast<int64_t>(key.steps.size()) - 1; i >= 0; --i) {
+    const IndexViewStep &step = key.steps[i];
+    if (auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(step.op)) {
+      SmallVector<int64_t> targetShape(bcast.getType().getShape());
+      if (step.indexVectorDim < static_cast<int64_t>(targetShape.size()))
+        targetShape[step.indexVectorDim] = 1;
+      cur = stablehlo::BroadcastInDimOpCreate(rewriter, loc, cur, targetShape,
+                                              bcast.getBroadcastDimensions());
+    } else if (auto reshape = dyn_cast<stablehlo::ReshapeOp>(step.op)) {
+      SmallVector<int64_t> targetShape(reshape.getType().getShape());
+      if (step.indexVectorDim < static_cast<int64_t>(targetShape.size()))
+        targetShape[step.indexVectorDim] = 1;
+      cur = stablehlo::ReshapeOpCreate(rewriter, loc, cur, targetShape);
+    } else if (auto transpose = dyn_cast<stablehlo::TransposeOp>(step.op)) {
+      cur = stablehlo::TransposeOpCreate(rewriter, loc, cur,
+                                         transpose.getPermutation());
+    } else if (auto slice = dyn_cast<stablehlo::SliceOp>(step.op)) {
+      SmallVector<int64_t> starts(slice.getStartIndices());
+      SmallVector<int64_t> limits(slice.getLimitIndices());
+      SmallVector<int64_t> strides(slice.getStrides());
+      if (step.indexVectorDim < static_cast<int64_t>(starts.size())) {
+        starts[step.indexVectorDim] = 0;
+        limits[step.indexVectorDim] = 1;
+        strides[step.indexVectorDim] = 1;
+      }
+      cur =
+          stablehlo::SliceOpCreate(rewriter, loc, cur, starts, limits, strides);
+    } else if (auto clamp = dyn_cast<stablehlo::ClampOp>(step.op)) {
+      SmallVector<int64_t> targetShape(clamp.getType().getShape());
+      if (step.indexVectorDim < static_cast<int64_t>(targetShape.size()))
+        targetShape[step.indexVectorDim] = 1;
+      cur = stablehlo::BroadcastInDimOpCreate(rewriter, loc, cur, targetShape,
+                                              {});
+    } else {
+      llvm_unreachable("unexpected IndexViewStep op");
+    }
+  }
+
+  cur = stablehlo::ReshapeOpCreate(rewriter, loc, cur, gridShape);
+  return stablehlo::BroadcastInDimOpCreate(rewriter, loc, cur, outShape,
+                                           batchOutDims);
+}
+
+static Value emitGatherSelectTree(PatternRewriter &rewriter,
+                                  stablehlo::GatherOp op,
+                                  ArrayRef<GatherSelectNode> nodes, int nodeIdx,
+                                  ArrayRef<int64_t> gridShape,
+                                  ArrayRef<int64_t> batchOutDims,
+                                  sdy::TensorShardingPerValueAttr sharding) {
+  const GatherSelectNode &node = nodes[nodeIdx];
+  auto outTy = cast<RankedTensorType>(op.getType());
+  if (!node.branch.pred) {
+    Value view =
+        GatherOpCanon::emitGatherClampedView(rewriter, op, node.leafPlan);
+    if (sharding && view.use_empty())
+      sdy::setShardings(view.getDefiningOp(), sharding);
+    return view;
+  }
+  Value trueVal = emitGatherSelectTree(rewriter, op, nodes, node.trueChild,
+                                       gridShape, batchOutDims, sharding);
+  Value falseVal = emitGatherSelectTree(rewriter, op, nodes, node.falseChild,
+                                        gridShape, batchOutDims, sharding);
+  Value pred = emitAlignedPred(rewriter, op.getLoc(), node.branch, gridShape,
+                               outTy.getShape(), batchOutDims);
+  if (sharding && pred.use_empty())
+    sdy::setShardings(pred.getDefiningOp(), sharding);
+  auto sel = stablehlo::SelectOp::create(rewriter, op.getLoc(), pred, trueVal,
+                                         falseVal);
+  if (sharding)
+    sdy::setShardings(sel, sharding);
+  return sel.getResult();
+}
+
+/// Rewrites a `stablehlo.gather` whose start indices depend on a small tree of
+/// data-dependent `select` or `i1 -> int` `convert` ops (such as upwind
+/// neighbor offsets `f[i + 1 + ifelse(u > 0, -1, ifelse(u < 0, 1, 0)), j]`),
+/// where every branch resolves to a clamped-affine slice of the operand, into
+/// `select`s over the per-branch slices. Each branch is clamped to the
+/// operand's bounds, matching `stablehlo.gather` clamping on speculated lanes.
+///
+/// Separate from `GatherOpCanon` so whole-gather simplifications (such as
+/// `GatherOfScatterSimplify`) and constant-index patterns run first.
+struct GatherSelectStartIndices final
+    : CheckedOpRewritePattern<stablehlo::GatherOp, GatherSelectStartIndices> {
+  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(stablehlo::GatherOp op,
+                                    PatternRewriter &rewriter) const {
+    SmallVector<GatherSelectNode, 0> nodes;
+    SmallVector<std::pair<IndexBranchKey, bool>, 8> choices;
+    int64_t leavesRemaining = kMaxGatherSelectLeaves;
+    FailureOr<int> root =
+        planGatherSelectTree(op, nodes, choices, leavesRemaining);
+    if (failed(root) || !nodes[*root].branch.pred)
+      return failure();
+
+    auto indicesTy = cast<RankedTensorType>(op.getStartIndices().getType());
+    auto outTy = cast<RankedTensorType>(op.getType());
+    auto dnums = op.getDimensionNumbers();
+    SmallVector<int64_t> gridShape;
+    for (int64_t dim = 0; dim < indicesTy.getRank(); ++dim) {
+      if (dim != dnums.getIndexVectorDim())
+        gridShape.push_back(indicesTy.getDimSize(dim));
+    }
+    SmallVector<int64_t> batchOutDims;
+    for (int64_t outDim = 0; outDim < outTy.getRank(); ++outDim) {
+      if (!llvm::is_contained(dnums.getOffsetDims(), outDim))
+        batchOutDims.push_back(outDim);
+    }
+
+    Value result =
+        emitGatherSelectTree(rewriter, op, nodes, *root, gridShape,
+                             batchOutDims, sdy::getShardingPerValue(op));
+    rewriter.replaceOp(op, result);
     return success();
   }
 };

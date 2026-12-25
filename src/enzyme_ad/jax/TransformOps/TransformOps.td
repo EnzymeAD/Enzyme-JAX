@@ -1524,6 +1524,11 @@ def ApplyGatherIndexRunsToSlicesPatterns : EnzymeHLOPatternOp<
   let patterns = ["GatherIndexRunsToSlices"];
 }
 
+def ApplyGatherSelectStartIndicesPatterns : EnzymeHLOPatternOp<
+    "gather_select_start_indices"> {
+  let patterns = ["GatherSelectStartIndices"];
+}
+
 def ScatterOpCanonPatterns : EnzymeHLOPatternOp<
     "scatter_op_canon"> {
   let patterns = ["ScatterOpCanon"];
