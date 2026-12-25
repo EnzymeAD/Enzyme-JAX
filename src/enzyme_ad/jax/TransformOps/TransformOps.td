@@ -640,6 +640,14 @@ def ApplyDynamicSliceTransposePatterns : EnzymeHLOPatternOp<
     "dynamic_slice_transpose"> {
   let patterns = ["SliceTransposeBase<stablehlo::DynamicSliceOp>"];
 }
+def ApplySliceTransposeToReshapePatterns : EnzymeHLOPatternOp<
+    "slice_transpose_to_reshape"> {
+  let patterns = ["SliceTransposeToReshapeBase<stablehlo::SliceOp>"];
+}
+def ApplyDynamicSliceTransposeToReshapePatterns : EnzymeHLOPatternOp<
+    "dynamic_slice_transpose_to_reshape"> {
+  let patterns = ["SliceTransposeToReshapeBase<stablehlo::DynamicSliceOp>"];
+}
 def ApplySliceBroadcastPatterns : EnzymeHLOPatternOp<
     "slice_broadcast"> {
   let patterns = ["SliceBroadcast"];
@@ -2326,6 +2334,12 @@ def ReshapeTransposeToBroadcastPatterns : EnzymeHLOPatternOp<
   "reshape_transpose_to_broadcast"
 > {
   let patterns = ["ReshapeTransposeToBroadcast"];
+}
+
+def ReshapeTransposeToTransposePatterns : EnzymeHLOPatternOp<
+  "reshape_transpose_to_transpose"
+> {
+  let patterns = ["ReshapeTransposeToTranspose"];
 }
 
 def TransposeConcatPatterns : EnzymeHLOPatternOp<

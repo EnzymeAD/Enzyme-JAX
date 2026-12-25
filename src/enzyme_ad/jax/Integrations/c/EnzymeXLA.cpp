@@ -573,6 +573,7 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("case_remove_unused");
   list.push_back("transpose_reshape_to_broadcast");
   list.push_back("reshape_transpose_to_broadcast");
+  list.push_back("reshape_transpose_to_transpose");
   list.push_back("dus_dus");
   list.push_back("dead_dus_write_elim");
   list.push_back("dus_dus_concat");
@@ -599,6 +600,8 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("while_induction_reduction");
   list.push_back("while_slice_elementwise_carry");
   list.push_back("slice_broadcast");
+  list.push_back("slice_transpose_to_reshape");
+  list.push_back("dynamic_slice_transpose_to_reshape");
   list.push_back("slice_iota");
   list.push_back("slice_gather");
   list.push_back("associative_common_mul_op_reordering");
