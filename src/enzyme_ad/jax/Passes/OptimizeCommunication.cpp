@@ -6839,6 +6839,10 @@ struct DUSSinkSlicesComm
         auto [v, dim, lo, hi] = key;
         if (!containsNarrow(v, wide, lo, hi))
           continue;
+        // A value computed from constants costs its other users nothing where
+        // it is; a slice of the wide one would be read across devices.
+        if (isConstantExpression(v))
+          continue;
         Operation *op = v.getDefiningOp();
         if (llvm::none_of(v.getUsers(), std::not_fn(inChain)))
           continue;
@@ -6983,6 +6987,11 @@ struct DUSSinkSlicesComm
 // slices feeding `u` move down the same way, and the pad becomes a DUS of a
 // slice of the wide value at its own window, which the partitioner handles
 // without moving data, written into the broadcast constant.
+//
+// A splat `u` has nothing feeding it, and is rewritten all the same: the pad
+// of a splat is a constant that takes one value inside the window and another
+// outside, which every device can build from an iota, but the partitioner
+// pads the splat like any other operand and exchanges its halo.
 struct PadSinkSlicesComm : public OpRewritePattern<stablehlo::PadOp> {
   using Widener = DUSSinkSlicesComm::Widener;
   int maxExtraPercent;
@@ -7013,34 +7022,54 @@ struct PadSinkSlicesComm : public OpRewritePattern<stablehlo::PadOp> {
     auto updTy = pad.getOperand().getType();
     if (!ty.hasStaticShape() || !updTy.hasStaticShape())
       return failure();
-    // A pad of a constant has nothing to sink, and neither has a pad of a
-    // slice of one. The widener widens a non-splat constant by padding it,
-    // and shifts one by slicing and padding it: sinking either would build
-    // this pad again, forever.
-    Value operand = pad.getOperand();
-    while (auto slice = operand.getDefiningOp<stablehlo::SliceOp>())
-      operand = slice.getOperand();
-    if (DUSSinkSlicesComm::isConstantValue(operand))
-      return failure();
+    // A wider splat is no more work than a narrow one: the bound on the extra
+    // work is for an operand that has to be computed.
+    SplatElementsAttr operandSplat = getSplatConstant(pad.getOperand());
     SmallVector<int64_t> starts(pad.getEdgePaddingLow());
     SmallVector<int64_t> dims;
-    if (!DUSSinkSlicesComm::narrowShardedDims(pad, ty, updTy, sharding,
-                                              maxExtraPercent, dims))
+    bool withinBound = DUSSinkSlicesComm::narrowShardedDims(
+        pad, ty, updTy, sharding, maxExtraPercent, dims);
+    if (dims.empty() || (!withinBound && !operandSplat))
       return failure();
-    Value update = DUSSinkSlicesComm::sinkUpdate(
-        pad, pad.getOperand(), ty, starts, dims, rewriter, blockOrder);
-    if (!update)
-      return failure();
-    // The wide value, at the pad's extent along the sharded dimensions and
-    // the operand's along the others. The pad becomes a select of it
-    // against the padding value inside the window (no data moves for an
-    // elementwise op), then a pad along the unsharded dimensions only. The
-    // ops built here stand for the pad and take its sharding, whatever the
-    // wide value carries.
-    auto slice = update.getDefiningOp<stablehlo::SliceOp>();
-    Value wide = slice ? slice.getOperand() : update;
-    auto wideTy = cast<RankedTensorType>(wide.getType());
     auto loc = pad.getLoc();
+    // The wide value, at the pad's extent along the sharded dimensions and
+    // the operand's along the others, and the slice of it that stands for the
+    // operand, if one was made.
+    Value wide;
+    stablehlo::SliceOp slice;
+    if (operandSplat) {
+      SmallVector<int64_t> wideShape(updTy.getShape());
+      for (int64_t d : dims)
+        wideShape[d] = ty.getDimSize(d);
+      wide = stablehlo::ConstantOp::create(
+          rewriter, loc,
+          cast<ElementsAttr>(SplatElementsAttr::get(
+              RankedTensorType::get(wideShape, updTy.getElementType()),
+              operandSplat.getSplatValue<Attribute>())));
+      sdy::setSharding(wide, sharding);
+      wide = blockOrder->deduplicateZeroOperandOp(wide, rewriter);
+    } else {
+      // A pad of any other constant has nothing to sink, and neither has a
+      // pad of a slice of one. The widener widens a non-splat constant by
+      // padding it, and shifts one by slicing and padding it: sinking either
+      // would build this pad again, forever.
+      Value operand = pad.getOperand();
+      while (auto operandSlice = operand.getDefiningOp<stablehlo::SliceOp>())
+        operand = operandSlice.getOperand();
+      if (DUSSinkSlicesComm::isConstantValue(operand))
+        return failure();
+      Value update = DUSSinkSlicesComm::sinkUpdate(
+          pad, pad.getOperand(), ty, starts, dims, rewriter, blockOrder);
+      if (!update)
+        return failure();
+      slice = update.getDefiningOp<stablehlo::SliceOp>();
+      wide = slice ? slice.getOperand() : update;
+    }
+    // The pad becomes a select of the wide value against the padding value
+    // inside the window (no data moves for an elementwise op), then a pad
+    // along the unsharded dimensions only. The ops built here stand for the
+    // pad and take its sharding, whatever the wide value carries.
+    auto wideTy = cast<RankedTensorType>(wide.getType());
     Value mask;
     auto i32Ty =
         RankedTensorType::get(wideTy.getShape(), rewriter.getI32Type());
