@@ -10902,20 +10902,6 @@ static bool srcAppearsBeforeDstInAncestralBlock(const MemRefAccess &srcAccess,
 
 // ------------------------- Vendored end -------------------------
 
-enum class DepType { RAW, WAR, RAR, WAW };
-
-static DepType getDepType(MemRefAccess src, MemRefAccess dst) {
-  bool srcW = isa<AffineWriteOpInterface>(src.opInst);
-  bool dstW = isa<AffineWriteOpInterface>(dst.opInst);
-  if (srcW && dstW)
-    return DepType::WAW;
-  if (srcW && !dstW)
-    return DepType::RAW;
-  if (!srcW && dstW)
-    return DepType::WAR;
-  return DepType::RAR;
-}
-
 static bool isLoopMemoryLockStepExecutable(AffineForOp forOp) {
   // Any memref-typed iteration arguments are treated as serializing.
   if (llvm::any_of(forOp.getResultTypes(), llvm::IsaPred<BaseMemRefType>))
@@ -10988,37 +10974,15 @@ static bool isLoopMemoryLockStepExecutable(AffineForOp forOp) {
       if (eitherNestedInNestedFor)
         return false;
 
-      if (srcOp == dstOp) {
-        // Since we will be executing different iterations of the same
-        // instruction at the same time in lock step fashion, any dependence
-        // here is illegal.
-        if (result.value == DependenceResult::HasDependence) {
-          LLVM_DEBUG(llvm::dbgs()
-                     << "Would break dependence on same instruction\n");
-          return false;
-        }
-      }
-
-      // We will execute dst -> src in lock step
-      if (!srcAppearsBeforeDstInAncestralBlock(srcAccess, dstAccess)) {
-        // If there is any dependence src -> dst it means we will break it
-        // under lock step execution.
-        if (result.value == DependenceResult::HasDependence) {
-          auto ty = getDepType(srcAccess, dstAccess);
-          // Breaking a WAR dependency is fine because our lock step reads
-          // will result in the correct value being read.
-          if (ty == DepType::WAR) {
-            LLVM_DEBUG(llvm::dbgs() << "WAR allowed\n");
-          } else if (ty == DepType::RAR) {
-            LLVM_DEBUG(llvm::dbgs() << "RAR allowed\n");
-          } else if (ty == DepType::WAW) {
-            LLVM_DEBUG(llvm::dbgs() << "WAW not allowed\n");
-            return false;
-          } else if (ty == DepType::RAW) {
-            LLVM_DEBUG(llvm::dbgs() << "RAW not allowed\n");
-            return false;
-          }
-        }
+      // Lock step runs each instruction for all the iterations at once, in
+      // the order the instructions are written in. Unless src is written
+      // ahead of dst, that does not keep a dependence src -> dst: not of an
+      // instruction on itself, and not of a read on a later write of the
+      // element either, as the read would see what the later iteration wrote.
+      if (!srcAppearsBeforeDstInAncestralBlock(srcAccess, dstAccess) &&
+          result.value == DependenceResult::HasDependence) {
+        LLVM_DEBUG(llvm::dbgs() << "Would break dependence\n");
+        return false;
       }
     }
   }
