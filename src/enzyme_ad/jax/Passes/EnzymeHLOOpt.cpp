@@ -44356,6 +44356,17 @@ extractSyrkInput(stablehlo::DotGeneralOp op, PatternRewriter &rewriter) {
                                                       lapackTranspose);
 }
 
+static ArrayAttr nonDefaultPrecisionConfig(ArrayAttr prec) {
+  if (!prec)
+    return nullptr;
+  for (Attribute attr : prec) {
+    if (auto p = dyn_cast<stablehlo::PrecisionAttr>(attr);
+        !p || p.getValue() != stablehlo::Precision::DEFAULT)
+      return prec;
+  }
+  return nullptr;
+}
+
 // currently limited to non-batched dot_general
 struct DotGeneralToSyrk
     : public CheckedOpRewritePattern<stablehlo::DotGeneralOp,
@@ -44365,6 +44376,8 @@ struct DotGeneralToSyrk
 
   LogicalResult matchAndRewriteImpl(stablehlo::DotGeneralOp op,
                                     PatternRewriter &rewriter) const {
+    if (op.getAlgorithmAttr())
+      return failure();
 
     auto [syrkInput, lapackTranspose] = extractSyrkInput(op, rewriter);
     if (!syrkInput)
@@ -44390,7 +44403,8 @@ struct DotGeneralToSyrk
                                        enzymexla::LapackUplo::F),
         enzymexla::LapackUploAttr::get(op.getContext(),
                                        enzymexla::LapackUplo::F),
-        enzymexla::LapackTransposeAttr::get(op.getContext(), lapackTranspose));
+        enzymexla::LapackTransposeAttr::get(op.getContext(), lapackTranspose),
+        nonDefaultPrecisionConfig(op.getPrecisionConfigAttr()));
     rewriter.replaceOp(op, syrkOp.getResult());
     return success();
   }
@@ -44405,6 +44419,9 @@ struct DotGeneralToSymm
 
   LogicalResult matchAndRewriteImpl(stablehlo::DotGeneralOp op,
                                     PatternRewriter &rewriter) const {
+    if (op.getAlgorithmAttr())
+      return failure();
+
     // if can rewrite as an syrk operation instead, don't rewrite as symm
     auto [syrkInput, _] = extractSyrkInput(op, rewriter);
     if (syrkInput) {
@@ -44478,7 +44495,8 @@ struct DotGeneralToSymm
         cMatrix, alpha, beta,
         enzymexla::LapackSideAttr::get(op.getContext(), side),
         enzymexla::LapackUploAttr::get(op.getContext(),
-                                       enzymexla::LapackUplo::F));
+                                       enzymexla::LapackUplo::F),
+        nonDefaultPrecisionConfig(op.getPrecisionConfigAttr()));
     rewriter.replaceOp(op, symmOp.getResult());
     return success();
   }
@@ -44535,7 +44553,8 @@ struct FuseMulIntoSymm
 
     rewriter.replaceOpWithNewOp<enzymexla::SymmOp>(
         op, symmOp.getType(), symmOp.getA(), symmOp.getB(), symmOp.getC(),
-        newAlpha, newBeta, symmOp.getSideAttr(), symmOp.getUploAttr());
+        newAlpha, newBeta, symmOp.getSideAttr(), symmOp.getUploAttr(),
+        symmOp.getPrecisionConfigAttr());
     return success();
   }
 };
@@ -44554,7 +44573,7 @@ struct FuseMulIntoSyrk
     rewriter.replaceOpWithNewOp<enzymexla::SyrkOp>(
         op, syrkOp.getType(), syrkOp.getA(), syrkOp.getC(), newAlpha, newBeta,
         syrkOp.getUploAttr(), syrkOp.getOutputUploAttr(),
-        syrkOp.getTransposeAttr());
+        syrkOp.getTransposeAttr(), syrkOp.getPrecisionConfigAttr());
     return success();
   }
 };
@@ -44616,7 +44635,8 @@ struct FuseAddIntoSymm
 
     rewriter.replaceOpWithNewOp<enzymexla::SymmOp>(
         op, symmOp.getType(), symmOp.getA(), symmOp.getB(), newC,
-        symmOp.getAlpha(), newBeta, symmOp.getSideAttr(), symmOp.getUploAttr());
+        symmOp.getAlpha(), newBeta, symmOp.getSideAttr(), symmOp.getUploAttr(),
+        symmOp.getPrecisionConfigAttr());
     return success();
   }
 };
@@ -44639,7 +44659,7 @@ struct FuseAddIntoSyrk
     rewriter.replaceOpWithNewOp<enzymexla::SyrkOp>(
         op, syrkOp.getType(), syrkOp.getA(), newC, syrkOp.getAlpha(), newBeta,
         syrkOp.getUploAttr(), syrkOp.getOutputUploAttr(),
-        syrkOp.getTransposeAttr());
+        syrkOp.getTransposeAttr(), syrkOp.getPrecisionConfigAttr());
     return success();
   }
 };
@@ -44671,7 +44691,8 @@ struct TransposeSyrkToSyrk
         op.getAlpha(), op.getBeta(), op.getUploAttr(), op.getOutputUploAttr(),
         enzymexla::LapackTransposeAttr::get(
             op.getContext(),
-            enzyme::transposeLapackTranspose(op.getTranspose(), false)));
+            enzyme::transposeLapackTranspose(op.getTranspose(), false)),
+        op.getPrecisionConfigAttr());
     return success();
   }
 };
