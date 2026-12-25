@@ -451,6 +451,8 @@ cc_library(
         ],
         "//conditions:default": [],
     }) + if_cuda([
+        "@local_config_cuda//cuda:cuda_headers",
+        "@xla//xla/tsl/cuda:cudart",
         "@xla//xla/stream_executor/cuda:cuda_compute_capability_proto_cc_impl",
         "@xla//xla/service:gpu_plugin",
         "@xla//xla/pjrt/c:pjrt_c_api_gpu",
@@ -488,6 +490,7 @@ cc_library(
         "@xla//xla/backends/gpu/hlo/analysis/cost_model:gpu_hlo_cost_analysis",
         "@xla//xla/backends/gpu/hlo/analysis/cost_model:gpu_performance_model",
         "@xla//xla/backends/gpu/hlo/analysis/cost_model:gpu_performance_model_base",
+        "@local_config_rocm//rocm:hip",
         "@local_config_rocm//rocm:rocm_headers",
         "@xla//xla/backends/profiler/gpu:device_tracer",
     ]),
