@@ -3879,6 +3879,50 @@ struct SliceTransposeBase final
   }
 };
 
+/// Folds (dynamic_)slice(transpose(x)) into reshape((dynamic_)slice(x)) when
+/// the transpose does not reorder any non-unit dimensions of the sliced shape.
+template <typename OpTy>
+struct SliceTransposeToReshapeBase final
+    : CheckedOpRewritePattern<OpTy, SliceTransposeToReshapeBase<OpTy>> {
+  using CheckedOpRewritePattern<
+      OpTy, SliceTransposeToReshapeBase<OpTy>>::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(OpTy op, PatternRewriter &rewriter) const {
+    auto outputType = dyn_cast<RankedTensorType>(op.getType());
+    if (!outputType || !outputType.hasStaticShape())
+      return failure();
+
+    auto transpose =
+        op.getOperand().template getDefiningOp<stablehlo::TransposeOp>();
+    if (!transpose || transpose->getBlock() != op->getBlock())
+      return failure();
+
+    ArrayRef<int64_t> permutation = transpose.getPermutation();
+    ArrayRef<int64_t> outputShape = outputType.getShape();
+    int64_t lastSourceDimension = -1;
+    for (auto [dimension, sourceDimension] : llvm::enumerate(permutation)) {
+      if (outputShape[dimension] == 1)
+        continue;
+      if (sourceDimension < lastSourceDimension)
+        return failure();
+      lastSourceDimension = sourceDimension;
+    }
+
+    Value newSlice = sliceTransposeHelper(transpose, rewriter, op);
+    Value replacement = newSlice;
+    if (newSlice.getType() != outputType) {
+      replacement = stablehlo::ReshapeOp::create(rewriter, op.getLoc(),
+                                                 outputType, newSlice);
+    }
+    if (replacement != transpose.getOperand()) {
+      if (auto sharding = sdy::getShardingPerValue(op))
+        sdy::setShardings(replacement.getDefiningOp(), sharding);
+    }
+    rewriter.replaceOp(op, replacement);
+    return success();
+  }
+};
+
 // 1. slice(reduce_window x, last_idx) -> reduce x
 // 2. slice(reduce_window x) -> reduce_window(slice x)
 struct SliceReduceWindow
@@ -33387,6 +33431,90 @@ struct ReshapeTransposeToBroadcast final
   }
 };
 
+/// Folds reshape(transpose(x)) into a single transpose(x) (or x when identity)
+/// when the reshape has the same rank and only moves unit dimensions around the
+/// non-unit dimensions.
+struct ReshapeTransposeToTranspose final
+    : CheckedOpRewritePattern<stablehlo::ReshapeOp,
+                              ReshapeTransposeToTranspose> {
+  using CheckedOpRewritePattern<
+      stablehlo::ReshapeOp,
+      ReshapeTransposeToTranspose>::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(stablehlo::ReshapeOp op,
+                                    PatternRewriter &rewriter) const {
+    auto transposeOp = op.getOperand().getDefiningOp<stablehlo::TransposeOp>();
+    if (!transposeOp)
+      return failure();
+
+    RankedTensorType inputType = transposeOp.getOperand().getType();
+    RankedTensorType transposeType = op.getOperand().getType();
+    RankedTensorType outputType = op.getType();
+    if (!inputType.hasStaticShape() || !transposeType.hasStaticShape() ||
+        !outputType.hasStaticShape() || transposeType == outputType ||
+        transposeType.getRank() != outputType.getRank())
+      return failure();
+
+    SmallVector<std::pair<int64_t, int64_t>> nonUnitTransposeDimensions;
+    for (auto [dimension, size] : llvm::enumerate(transposeType.getShape())) {
+      if (size != 1)
+        nonUnitTransposeDimensions.emplace_back(dimension, size);
+    }
+
+    SmallVector<std::pair<int64_t, int64_t>> nonUnitOutputDimensions;
+    for (auto [dimension, size] : llvm::enumerate(outputType.getShape())) {
+      if (size != 1)
+        nonUnitOutputDimensions.emplace_back(dimension, size);
+    }
+
+    if (nonUnitTransposeDimensions.size() != nonUnitOutputDimensions.size())
+      return failure();
+    for (auto [transposeEntry, outputEntry] :
+         llvm::zip_equal(nonUnitTransposeDimensions, nonUnitOutputDimensions)) {
+      if (transposeEntry.second != outputEntry.second)
+        return failure();
+    }
+
+    int64_t rank = outputType.getRank();
+    ArrayRef<int64_t> permutation = transposeOp.getPermutation();
+    SmallVector<int64_t> newPermutation(rank, -1);
+    llvm::BitVector usedInputDimensions(rank);
+    for (auto [transposeEntry, outputEntry] :
+         llvm::zip_equal(nonUnitTransposeDimensions, nonUnitOutputDimensions)) {
+      int64_t sourceDimension = permutation[transposeEntry.first];
+      newPermutation[outputEntry.first] = sourceDimension;
+      usedInputDimensions.set(sourceDimension);
+    }
+
+    int64_t nextInputDimension = 0;
+    for (int64_t dimension = 0; dimension < rank; ++dimension) {
+      if (newPermutation[dimension] != -1)
+        continue;
+      while (usedInputDimensions.test(nextInputDimension))
+        ++nextInputDimension;
+      assert(nextInputDimension < rank &&
+             inputType.getDimSize(nextInputDimension) == 1 &&
+             "expected a remaining unit input dimension");
+      newPermutation[dimension] = nextInputDimension++;
+    }
+
+    if (isIotaRange(newPermutation)) {
+      rewriter.replaceOp(op, transposeOp.getOperand());
+      return success();
+    }
+
+    if (!transposeOp->hasOneUse() || transposeOp->getBlock() != op->getBlock())
+      return failure();
+
+    auto replacement = rewriter.replaceOpWithNewOp<stablehlo::TransposeOp>(
+        op, transposeOp.getOperand(),
+        rewriter.getDenseI64ArrayAttr(newPermutation));
+    if (auto sharding = sdy::getShardingPerValue(op))
+      sdy::setShardings(replacement, sharding);
+    return success();
+  }
+};
+
 struct BroadcastInDimIsReshape final
     : CheckedOpRewritePattern<stablehlo::BroadcastInDimOp,
                               BroadcastInDimIsReshape> {
@@ -49859,9 +49987,11 @@ struct EnzymeHLOOptPass
              SimplifyBoundary<enzymexla::ExtendOp>,
              SimplifyBoundary<enzymexla::WrapOp>,
              SimplifyBoundary<enzymexla::RotateOp>, TransposeReshapeToBroadcast,
-             ReshapeTransposeToBroadcast, SelectBroadcastInDim,
-             PowerMultiplyToPower, NegMulConstSimplify, NegDivConstSimplify,
-             NegatedConstantMulFactoring<stablehlo::AddOp>,
+             ReshapeTransposeToBroadcast, ReshapeTransposeToTranspose,
+             SliceTransposeToReshapeBase<stablehlo::SliceOp>,
+             SliceTransposeToReshapeBase<stablehlo::DynamicSliceOp>,
+             SelectBroadcastInDim, PowerMultiplyToPower, NegMulConstSimplify,
+             NegDivConstSimplify, NegatedConstantMulFactoring<stablehlo::AddOp>,
              NegatedConstantMulFactoring<stablehlo::SubtractOp>,
              ReshapeDeletionsBroadcastInDimSimplify,
              ReshapeInsertionsBroadcastInDimSimplify, CompareIotaConstSimplify,
