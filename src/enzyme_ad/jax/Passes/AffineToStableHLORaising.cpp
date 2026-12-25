@@ -2913,6 +2913,8 @@ static LogicalResult raiseRotatedSCFWhileIteration(
 // stablehlo.while then carries (cond, args, buffers) and its body runs the
 // do region followed by the before region again. Only a uniform (rank-0)
 // condition is supported.
+// A carried value that varies per lane is carried in the full lane space;
+// one that starts uniform has to stay uniform.
 static LogicalResult tryRaisingSCFWhileOpToStableHLO(
     scf::WhileOp whileOp, IRMapping &parentMapping, OpBuilder &builder,
     llvm::DenseMap<Value, affine::AffineValueMap> &maps, ParallelContext pc) {
@@ -2947,8 +2949,23 @@ static LogicalResult tryRaisingSCFWhileOpToStableHLO(
     Value m = mapping.lookupOrNull(a);
     if (!m || !maps.count(m))
       return failure();
+    auto mTy = dyn_cast<RankedTensorType>(m.getType());
+    if (!mTy)
+      return failure();
+    affine::AffineValueMap argMap = maps.lookup(m);
+    // The yield of a value that varies per lane can come back in any layout,
+    // so such a value is carried in the full lane space and its yield is
+    // aligned to that. A uniform value stays rank-0, as the condition
+    // computed from it has to.
+    if (mTy.getRank() > 0) {
+      auto aligned = expandAndBroadcast(builder, m, argMap, pc);
+      if (!aligned)
+        return failure();
+      m = aligned->v;
+      argMap = aligned->avm;
+    }
     carriedInit.push_back(m);
-    argMaps.push_back(maps.lookup(m));
+    argMaps.push_back(argMap);
   }
 
   SmallVector<Value> buffers = getSCFWhileCarriedBuffers(whileOp, mapping);
@@ -2993,7 +3010,16 @@ static LogicalResult tryRaisingSCFWhileOpToStableHLO(
     SmallVector<Value> carried{nextCond};
     for (auto [i, a] : llvm::enumerate(condOp.getArgs())) {
       Value m = mapping.lookupOrNull(a);
-      if (!m || m.getType() != carriedInit[1 + i].getType())
+      if (!m || !maps.count(m))
+        return failure();
+      auto targetTy = cast<RankedTensorType>(carriedInit[1 + i].getType());
+      if (targetTy.getRank() > 0) {
+        auto aligned = expandAndBroadcast(builder, m, maps.lookup(m), pc);
+        if (!aligned)
+          return failure();
+        m = aligned->v;
+      }
+      if (m.getType() != targetTy)
         return failure();
       carried.push_back(m);
     }
