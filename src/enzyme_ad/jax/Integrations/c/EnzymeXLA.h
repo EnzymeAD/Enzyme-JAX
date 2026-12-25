@@ -215,6 +215,15 @@ typedef enum {
   ENZYMEXLA_PROPAGATE_DOWN = 2,
 } EnzymeXLAPropagateDirection;
 
+/// Precision level for formed stablehlo.dot_general / convolution ops.
+/// Matches stablehlo::Precision enum values (0 leaves precision_config
+/// omitted).
+typedef enum {
+  ENZYMEXLA_PRECISION_DEFAULT = 0,
+  ENZYMEXLA_PRECISION_HIGH = 1,
+  ENZYMEXLA_PRECISION_HIGHEST = 2,
+} EnzymeXLAPrecision;
+
 /// Options that control which transform passes are generated.
 typedef struct {
   int64_t max_constant_threshold;
@@ -258,6 +267,9 @@ typedef struct {
   // Contractions written as reduce(mul) become dot_general. On GPU, XLA can
   // run small contractions faster as fused reductions.
   bool enable_dot_formation_passes;
+  // Precision config attached to dot_general ops formed from reduce(mul).
+  // ENZYMEXLA_PRECISION_DEFAULT leaves precision_config omitted.
+  EnzymeXLAPrecision dot_general_precision;
   // Constant propagation folds an op whose non-splat constant operand has
   // other users (so the folded constant is added beside it) only when the
   // result has at most this many elements. 0 folds such an op only when a

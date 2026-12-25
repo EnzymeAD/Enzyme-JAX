@@ -80,8 +80,9 @@ func.func @perm_mismatch(%arg0: tensor<4x5x5xf64>) -> tensor<4x5x5xf64> {
 // -----
 
 // Broadcast repeats the size-1 sliced dimension along the concat dimension
-// (issue #4381): merging would drop the repeated element and produce the
-// wrong shape (tensor<6x8x11xf32> instead of tensor<6x8x12xf32>).
+// (https://github.com/EnzymeAD/Enzyme-JAX/issues/4381): merging would drop the
+// repeated element and produce the wrong shape (tensor<6x8x11xf32> instead of
+// tensor<6x8x12xf32>).
 func.func @broadcast_repeats_concat_dim(%x: tensor<6x8x16xf32>) -> tensor<6x8x12xf32> {
   %a = stablehlo.slice %x [0:6, 0:8, 2:3] : (tensor<6x8x16xf32>) -> tensor<6x8x1xf32>
   %b = stablehlo.broadcast_in_dim %a, dims = [0, 1, 2] : (tensor<6x8x1xf32>) -> tensor<6x8x2xf32>
@@ -266,23 +267,37 @@ func.func @strided_slice_repeated_concat_dim(%x: tensor<10xf32>) -> tensor<10xf3
 
 // -----
 
-// Bounded-dynamic concat operands are left alone so bounds encodings are not dropped.
-func.func @bounded_dynamic_broadcast(%x: tensor<16xf32>) -> tensor<12x?xf32, #stablehlo.bounds<?, 8>> {
-  %a = stablehlo.slice %x [0:2] : (tensor<16xf32>) -> tensor<2xf32>
-  %b = stablehlo.broadcast_in_dim %a, dims = [0] : (tensor<2xf32>) -> tensor<2x?xf32, #stablehlo.bounds<?, 8>>
-  %c = stablehlo.slice %x [2:12] : (tensor<16xf32>) -> tensor<10xf32>
-  %d = stablehlo.broadcast_in_dim %c, dims = [0] : (tensor<10xf32>) -> tensor<10x?xf32, #stablehlo.bounds<?, 8>>
-  %e = stablehlo.concatenate %b, %d, dim = 0 : (tensor<2x?xf32, #stablehlo.bounds<?, 8>>, tensor<10x?xf32, #stablehlo.bounds<?, 8>>) -> tensor<12x?xf32, #stablehlo.bounds<?, 8>>
-  return %e : tensor<12x?xf32, #stablehlo.bounds<?, 8>>
+// Stride-1 slices of a strided slice stop peeling at the strided slice and merge.
+func.func @slice_of_strided_slice(%x: tensor<10xf32>) -> tensor<5xf32> {
+  %s0 = stablehlo.slice %x [0:10:2] : (tensor<10xf32>) -> tensor<5xf32>
+  %a = stablehlo.slice %s0 [0:2] : (tensor<5xf32>) -> tensor<2xf32>
+  %b = stablehlo.slice %s0 [2:5] : (tensor<5xf32>) -> tensor<3xf32>
+  %c = stablehlo.concatenate %a, %b, dim = 0 : (tensor<2xf32>, tensor<3xf32>) -> tensor<5xf32>
+  return %c : tensor<5xf32>
 }
 
-// CHECK-LABEL: func.func @bounded_dynamic_broadcast
-// CHECK-NEXT:    %[[A:.+]] = stablehlo.slice %arg0 [0:2]
-// CHECK-NEXT:    %[[B:.+]] = stablehlo.broadcast_in_dim %[[A]], dims = [0]
-// CHECK-NEXT:    %[[C:.+]] = stablehlo.slice %arg0 [2:12]
-// CHECK-NEXT:    %[[D:.+]] = stablehlo.broadcast_in_dim %[[C]], dims = [0]
-// CHECK-NEXT:    %[[E:.+]] = stablehlo.concatenate %[[B]], %[[D]], dim = 0
-// CHECK-NEXT:    return %[[E]]
+// CHECK-LABEL: func.func @slice_of_strided_slice
+// CHECK-NEXT:    %[[S0:.+]] = stablehlo.slice %arg0 [0:10:2] : (tensor<10xf32>) -> tensor<5xf32>
+// CHECK-NEXT:    %[[C:.+]] = stablehlo.concatenate %[[S0]], dim = 0 : (tensor<5xf32>) -> tensor<5xf32>
+// CHECK-NEXT:    return %[[C]]
+
+// -----
+
+// Unsqueeze reshapes over inputs that already have a unit dimension merge cleanly.
+func.func @merge_through_reshape_with_unit_dim(%x: tensor<1x16xf32>) -> tensor<1x1x10xf32> {
+  %a = stablehlo.slice %x [0:1, 0:4] : (tensor<1x16xf32>) -> tensor<1x4xf32>
+  %ra = stablehlo.reshape %a : (tensor<1x4xf32>) -> tensor<1x1x4xf32>
+  %b = stablehlo.slice %x [0:1, 4:10] : (tensor<1x16xf32>) -> tensor<1x6xf32>
+  %rb = stablehlo.reshape %b : (tensor<1x6xf32>) -> tensor<1x1x6xf32>
+  %c = stablehlo.concatenate %ra, %rb, dim = 2 : (tensor<1x1x4xf32>, tensor<1x1x6xf32>) -> tensor<1x1x10xf32>
+  return %c : tensor<1x1x10xf32>
+}
+
+// CHECK-LABEL: func.func @merge_through_reshape_with_unit_dim
+// CHECK-NEXT:    %[[S:.+]] = stablehlo.slice %arg0 [0:1, 0:10] : (tensor<1x16xf32>) -> tensor<1x10xf32>
+// CHECK-NEXT:    %[[B:.+]] = stablehlo.broadcast_in_dim %[[S]], dims = [0, 2] : (tensor<1x10xf32>) -> tensor<1x1x10xf32>
+// CHECK-NEXT:    %[[C:.+]] = stablehlo.concatenate %[[B]], dim = 2 : (tensor<1x1x10xf32>) -> tensor<1x1x10xf32>
+// CHECK-NEXT:    return %[[C]]
 
 // -----
 

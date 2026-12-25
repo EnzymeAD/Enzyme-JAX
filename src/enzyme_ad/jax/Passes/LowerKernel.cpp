@@ -44,6 +44,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 #define DEBUG_TYPE "lower-kernel"
@@ -289,6 +290,17 @@ CompileGPUKernel(RewriterBase &rewriter, SymbolTableCollection &symbolTable,
     }
   }
 
+  DenseI32ArrayAttr blockDimsAttr;
+  if (launchDims[3] > 0 && launchDims[4] > 0 && launchDims[5] > 0 &&
+      launchDims[3] <= std::numeric_limits<int32_t>::max() &&
+      launchDims[4] <= std::numeric_limits<int32_t>::max() &&
+      launchDims[5] <= std::numeric_limits<int32_t>::max()) {
+    blockDimsAttr =
+        builder.getDenseI32ArrayAttr({static_cast<int32_t>(launchDims[3]),
+                                      static_cast<int32_t>(launchDims[4]),
+                                      static_cast<int32_t>(launchDims[5])});
+  }
+
   if (gpumod) {
     for (auto &gop : *(gpumod.getBody())) {
       auto gfunc = dyn_cast<gpu::GPUFuncOp>(gop);
@@ -300,11 +312,16 @@ CompileGPUKernel(RewriterBase &rewriter, SymbolTableCollection &symbolTable,
       }
     }
     assert(gpufunc);
+    if (auto existing = gpufunc.getKnownBlockSizeAttr();
+        existing && existing != blockDimsAttr)
+      gpufunc.removeKnownBlockSizeAttr();
   } else {
     gpumod = gpu::GPUModuleOp::create(builder, loc, gpumodname);
     builder.setInsertionPointToStart(&gpumod.getBodyRegion().front());
 
     gpufunc = gpu::GPUFuncOp::create(builder, loc, legalName, gpuTy);
+    if (blockDimsAttr)
+      gpufunc.setKnownBlockSizeAttr(blockDimsAttr);
     {
       auto entry = &gpufunc.getBody().front();
       builder.setInsertionPointToEnd(entry);
