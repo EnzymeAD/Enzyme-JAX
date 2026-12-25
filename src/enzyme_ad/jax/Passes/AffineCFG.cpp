@@ -10902,6 +10902,15 @@ static bool srcAppearsBeforeDstInAncestralBlock(const MemRefAccess &srcAccess,
 
 // ------------------------- Vendored end -------------------------
 
+// Whether `opA` and `opB`, under `forOp`, are both in one loop inside it.
+static bool inOneLoopInside(Operation *opA, Operation *opB, AffineForOp forOp) {
+  for (Operation *op = getCommonBlockInAffineScope(opA, opB)->getParentOp();
+       op != forOp; op = op->getParentOp())
+    if (isa<AffineForOp>(op))
+      return true;
+  return false;
+}
+
 // Whether `srcOp` and `dstOp`, of which one writes, may touch the same
 // element: `srcOp` in an earlier iteration of the loop at `depth` than `dstOp`
 // and both in one iteration of the loops around it or, with `depth` one past
@@ -11033,27 +11042,24 @@ isLoopMemoryLockStepExecutable(AffineForOp forOp,
         return false;
       }
 
-      // I haven't thought through the logic in this case, conservatively fail
-      // for now.
-      bool eitherNestedInNestedFor =
-          dstOp->getParentOfType<affine::AffineForOp>() != forOp ||
-          srcOp->getParentOfType<affine::AffineForOp>() != forOp;
-      if (eitherNestedInNestedFor)
-        return false;
-
       if (result.value == DependenceResult::NoDependence)
         continue;
 
       // Lock step keeps a dependence src -> dst if it runs the operation src
       // is in ahead of the one dst is in. Within one operation of the body
       // (an instruction and itself, two instructions under a conditional)
-      // they run as they are written, and that has to have src first.
+      // they run as they are written, and that has to have src first. Two
+      // instructions in a loop of their own are another matter: raised in
+      // lock step in turn, that loop runs its operations in an order of its
+      // own, and raised as a loop, one iteration after the other, so that
+      // which of the two runs first is not known here.
       Operation *first = body->findAncestorOpInBlock(*srcOp);
       Operation *second = body->findAncestorOpInBlock(*dstOp);
       if (first != second) {
         ahead.push_back({first, second});
         inOrder &= first->isBeforeInBlock(second);
-      } else if (!srcAppearsBeforeDstInAncestralBlock(MemRefAccess(srcOp),
+      } else if (inOneLoopInside(srcOp, dstOp, forOp) ||
+                 !srcAppearsBeforeDstInAncestralBlock(MemRefAccess(srcOp),
                                                       MemRefAccess(dstOp))) {
         LLVM_DEBUG(llvm::dbgs() << "Would break dependence\n");
         return false;
