@@ -36,11 +36,12 @@ module {
 // CHECK: %[[A1:.+]] = affine.if
 // CHECK-NOT: load
 // CHECK: scf.if
-// CHECK: %[[V:.+]] = memref.load
-// CHECK-NEXT: affine.if
-// CHECK-NEXT: affine.store %[[V]]
+// CHECK: affine.if
+// CHECK-NEXT: %[[T:.+]] = affine.load
+// CHECK-NEXT: affine.store %[[T]]
 // CHECK-NEXT: } else {
-// CHECK-NEXT: affine.store %[[V]]
+// CHECK-NEXT: %[[E:.+]] = affine.load
+// CHECK-NEXT: affine.store %[[E]]
 
 // -----
 

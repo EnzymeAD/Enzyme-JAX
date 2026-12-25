@@ -4093,6 +4093,18 @@ struct ReplaceErrOpWithSuccess : public OpRewritePattern<GPUErrorOp> {
   }
 };
 
+static int64_t flatBlockSize(DenseI32ArrayAttr dims) {
+  if (dims.empty())
+    return 0;
+  int64_t flat = 1;
+  for (int32_t dim : dims.asArrayRef()) {
+    if (dim <= 0 || flat > std::numeric_limits<int32_t>::max() / dim)
+      return 0;
+    flat *= dim;
+  }
+  return flat;
+}
+
 /// Pattern for gpu function declarations and definitions.
 struct GPUFuncOpLowering : public ConvertOpToLLVMPattern<gpu::GPUFuncOp> {
 private:
@@ -4162,12 +4174,39 @@ public:
     // latter is expected by gpu.launch_func.
     if (gpuFuncOp.isKernel()) {
       attributes.emplace_back(kernelAttributeName, rewriter.getUnitAttr());
-      if (kernelAttributeName == NVVM::NVVMDialect::getKernelFuncAttrName())
-        if (auto blockSize = gpuFuncOp.getKnownBlockSizeAttr())
+      if (kernelAttributeName == NVVM::NVVMDialect::getKernelFuncAttrName()) {
+        if (auto blockSize = gpuFuncOp.getKnownBlockSizeAttr();
+            blockSize &&
+            !gpuFuncOp->hasAttr(NVVM::NVVMDialect::getMaxntidAttrName()))
           attributes.emplace_back(
               StringAttr::get(rewriter.getContext(),
                               NVVM::NVVMDialect::getMaxntidAttrName()),
               blockSize);
+      } else if (kernelAttributeName ==
+                 ROCDL::ROCDLDialect::getKernelFuncAttrName()) {
+        // MLIR's ROCDL translation defaults kernels without a workgroup size
+        // bound to amdgpu-flat-work-group-size="1,256" (OpenCL's default),
+        // causing HIP to reject launches with >256 threads. Emit the exact
+        // bound when known, or HIP's 1024-thread default otherwise.
+        auto flatAttrName = ROCDL::ROCDLDialect::getFlatWorkGroupSizeAttrName();
+        if (!gpuFuncOp->hasAttr(flatAttrName) &&
+            !gpuFuncOp->hasAttr("rocdl.max_flat_work_group_size") &&
+            !gpuFuncOp->hasAttr(
+                ROCDL::ROCDLDialect::getReqdWorkGroupSizeAttrName())) {
+          std::string flatRange = "1,1024";
+          if (auto blockSize = gpuFuncOp.getKnownBlockSizeAttr()) {
+            if (int64_t flat = flatBlockSize(blockSize); flat > 0)
+              flatRange = std::to_string(flat) + "," + std::to_string(flat);
+          } else if (auto maxntid = gpuFuncOp->getAttrOfType<DenseI32ArrayAttr>(
+                         NVVM::NVVMDialect::getMaxntidAttrName())) {
+            if (int64_t flat = flatBlockSize(maxntid); flat > 0)
+              flatRange = "1," + std::to_string(flat);
+          }
+          attributes.emplace_back(
+              StringAttr::get(rewriter.getContext(), flatAttrName),
+              rewriter.getStringAttr(flatRange));
+        }
+      }
     }
     auto llvmFuncOp = LLVM::LLVMFuncOp::create(
         rewriter, gpuFuncOp.getLoc(), gpuFuncOp.getName(), funcType,
@@ -4553,7 +4592,8 @@ struct GPUShuffleOpLowering : public ConvertOpToLLVMPattern<gpu::ShuffleOp> {
   ///
   /// Convert the `width` argument into an activeMask (a bitmask which specifies
   /// which threads participate in the shuffle) and a maskAndClamp (specifying
-  /// the highest lane which participates in the shuffle).
+  /// the highest lane which participates in the shuffle). NVVM shuffles 32
+  /// bits, so a value of another width is shuffled one 32-bit word at a time.
   ///
   ///     %one = llvm.constant(1 : i32) : i32
   ///     %minus_one = llvm.constant(-1 : i32) : i32
@@ -4562,18 +4602,21 @@ struct GPUShuffleOpLowering : public ConvertOpToLLVMPattern<gpu::ShuffleOp> {
   ///     %active_mask = llvm.lshr %minus_one, %num_lanes : i32
   ///     %mask_and_clamp = llvm.sub %width, %one : i32
   ///     %shfl = nvvm.shfl.sync.bfly %active_mask, %value, %offset,
-  ///         %mask_and_clamp : !llvm<"{ float, i1 }">
+  ///         %mask_and_clamp : !llvm<"{ i32, i1 }">
   ///     %shfl_value = llvm.extractvalue %shfl[0] :
-  ///         !llvm<"{ float, i1 }">
+  ///         !llvm<"{ i32, i1 }">
   ///     %shfl_pred = llvm.extractvalue %shfl[1] :
-  ///         !llvm<"{ float, i1 }">
+  ///         !llvm<"{ i32, i1 }">
   LogicalResult
   matchAndRewrite(gpu::ShuffleOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Location loc = op->getLoc();
 
-    auto valueTy = adaptor.getValue().getType();
     auto int32Type = IntegerType::get(rewriter.getContext(), 32);
+    SmallVector<Value> words;
+    if (failed(LLVM::decomposeValue(rewriter, loc, adaptor.getValue(),
+                                    int32Type, words)))
+      return rewriter.notifyMatchFailure(op, "cannot split value into i32s");
     auto predTy = IntegerType::get(rewriter.getContext(), 1);
 
     Value one = LLVM::ConstantOp::create(rewriter, loc, int32Type, 1);
@@ -4596,24 +4639,26 @@ struct GPUShuffleOpLowering : public ConvertOpToLLVMPattern<gpu::ShuffleOp> {
 
     bool predIsUsed = !op->getResult(1).use_empty();
     UnitAttr returnValueAndIsValidAttr = nullptr;
-    Type resultTy = valueTy;
+    Type resultTy = int32Type;
     if (predIsUsed) {
       returnValueAndIsValidAttr = rewriter.getUnitAttr();
       resultTy = LLVM::LLVMStructType::getLiteral(rewriter.getContext(),
-                                                  {valueTy, predTy});
+                                                  {int32Type, predTy});
     }
-    Value shfl = NVVM::ShflOp::create(
-        rewriter, loc, resultTy, activeMask, adaptor.getValue(),
-        adaptor.getOffset(), maskAndClamp, convertShflKind(op.getMode()),
-        returnValueAndIsValidAttr);
-    if (predIsUsed) {
-      Value shflValue = LLVM::ExtractValueOp::create(rewriter, loc, shfl, 0);
-      Value isActiveSrcLane =
-          LLVM::ExtractValueOp::create(rewriter, loc, shfl, 1);
-      rewriter.replaceOp(op, {shflValue, isActiveSrcLane});
-    } else {
-      rewriter.replaceOp(op, {shfl, nullptr});
+    Value isActiveSrcLane;
+    for (Value &word : words) {
+      word = NVVM::ShflOp::create(rewriter, loc, resultTy, activeMask, word,
+                                  adaptor.getOffset(), maskAndClamp,
+                                  convertShflKind(op.getMode()),
+                                  returnValueAndIsValidAttr);
+      if (predIsUsed) {
+        isActiveSrcLane = LLVM::ExtractValueOp::create(rewriter, loc, word, 1);
+        word = LLVM::ExtractValueOp::create(rewriter, loc, word, 0);
+      }
     }
+    Value shflValue =
+        LLVM::composeValue(rewriter, loc, words, adaptor.getValue().getType());
+    rewriter.replaceOp(op, {shflValue, isActiveSrcLane});
     return success();
   }
 };

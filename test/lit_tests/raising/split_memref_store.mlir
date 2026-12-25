@@ -306,3 +306,39 @@ module {
 // CHECK:         %[[NARROW:.+]] = arith.index_cast %[[IF]]#1 : i64 to index
 // CHECK-NEXT:    %[[IDX:.+]] = arith.muli %[[NARROW]], %[[IF]]#0 : index
 // CHECK-NEXT:    memref.store %arg1, %arg0[%[[IDX]]] : memref<64xf64>
+
+// -----
+
+// Storing a value yielded alongside the index by the same affine.if, with an
+// intervening store so CombineAffineIfs cannot mask a missing value
+// substitution. Both the index and stored value resolve to the branch yields
+// and the original affine.if dies.
+
+#set = affine_set<(d0) : (d0 - 2 >= 0)>
+module {
+  func.func @store_value_from_conditional(%m: memref<8xf64>, %a: f64, %b: f64) {
+    %c0 = arith.constant 0 : index
+    %zero = arith.constant 0.0 : f64
+    affine.for %i = 0 to 8 {
+      %idx, %val = affine.if #set(%i) -> (index, f64) {
+        affine.yield %i, %a : index, f64
+      } else {
+        affine.yield %c0, %b : index, f64
+      }
+      affine.store %zero, %m[%i] : memref<8xf64>
+      memref.store %val, %m[%idx] : memref<8xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @store_value_from_conditional(
+// CHECK-NOT:     affine.if #set(%{{.+}}) ->
+// CHECK-NOT:     memref.store
+// CHECK:         affine.store %{{.+}}, %arg0[%[[I:.+]]] : memref<8xf64>
+// CHECK-NEXT:    affine.if #set(%[[I]]) {
+// CHECK-NEXT:      affine.store %arg1, %arg0[%[[I]]] : memref<8xf64>
+// CHECK-NEXT:    } else {
+// CHECK-NEXT:      affine.store %arg2, %arg0[0] : memref<8xf64>
+// CHECK-NEXT:    }
+// CHECK-NOT:     memref.store

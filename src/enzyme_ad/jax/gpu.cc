@@ -1,8 +1,18 @@
 #include <cstring>
+#include <string>
 #include <string_view>
 
 #include "src/enzyme_ad/jax/NoCfiCall.h"
 #include "xla/ffi/api/ffi.h"
+
+#if defined(ENZYMEJAX_CUDA) || defined(REACTANT_CUDA)
+#include "third_party/gpus/cuda/include/cuda_runtime_api.h"
+#endif
+
+#if defined(ENZYMEJAX_ROCM) || defined(REACTANT_ROCM)
+#define __HIP_DISABLE_CPP_FUNCTIONS__
+#include "rocm/include/hip/hip_runtime_api.h"
+#endif
 
 #if (defined(_WIN32) || defined(__CYGWIN__)) &&                                \
     !defined(MLIR_CAPI_ENABLE_WINDOWS_DLL_DECLSPEC)
@@ -33,8 +43,8 @@ template <> struct CallInfo<true> {
 };
 
 template <bool withError>
-static ffi::Error execute(void *stream, std::string_view attr,
-                          ffi::RemainingArgs args, ffi::RemainingRets) {
+static ffi::Error executeCommon(void *stream, std::string_view attr,
+                                ffi::RemainingArgs args) {
   // `attr` holds the raw bytes of the CallInfo built by lower-jit.
   if (attr.size() != sizeof(CallInfo<withError>))
     return ffi::Error::InvalidArgument(
@@ -62,14 +72,44 @@ static ffi::Error execute(void *stream, std::string_view attr,
   return ffi::Error::Success();
 }
 
-XLA_FFI_DEFINE_HANDLER(kExecute, execute<false>,
+template <bool withError>
+static ffi::Error executeCuda(void *stream, std::string_view attr,
+                              ffi::RemainingArgs args, ffi::RemainingRets) {
+  ffi::Error status = executeCommon<withError>(stream, attr, args);
+  if (status.failure())
+    return status;
+#if defined(ENZYMEJAX_CUDA) || defined(REACTANT_CUDA)
+  cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess)
+    return ffi::Error::Internal(std::string("enzymexla_compile_gpu: ") +
+                                cudaGetErrorString(err));
+#endif
+  return ffi::Error::Success();
+}
+
+template <bool withError>
+static ffi::Error executeRocm(void *stream, std::string_view attr,
+                              ffi::RemainingArgs args, ffi::RemainingRets) {
+  ffi::Error status = executeCommon<withError>(stream, attr, args);
+  if (status.failure())
+    return status;
+#if defined(ENZYMEJAX_ROCM) || defined(REACTANT_ROCM)
+  hipError_t err = hipGetLastError();
+  if (err != hipSuccess)
+    return ffi::Error::Internal(std::string("enzymexla_compile_gpu: ") +
+                                hipGetErrorString(err));
+#endif
+  return ffi::Error::Success();
+}
+
+XLA_FFI_DEFINE_HANDLER(kExecuteCuda, executeCuda<false>,
                        ffi::Ffi::Bind()
                            .Ctx<ffi::PlatformStream<void *>>()
                            .Attr<std::string_view>("attr")
                            .RemainingArgs()
                            .RemainingRets());
 
-XLA_FFI_DEFINE_HANDLER(kExecuteCommandBuffer, execute<false>,
+XLA_FFI_DEFINE_HANDLER(kExecuteCudaCommandBuffer, executeCuda<false>,
                        ffi::Ffi::Bind()
                            .Ctx<ffi::PlatformStream<void *>>()
                            .Attr<std::string_view>("attr")
@@ -77,7 +117,21 @@ XLA_FFI_DEFINE_HANDLER(kExecuteCommandBuffer, execute<false>,
                            .RemainingRets(),
                        {ffi::Traits::kCmdBufferCompatible});
 
-XLA_FFI_DEFINE_HANDLER(kExecuteWithError, execute<true>,
+XLA_FFI_DEFINE_HANDLER(kExecuteCudaWithError, executeCuda<true>,
+                       ffi::Ffi::Bind()
+                           .Ctx<ffi::PlatformStream<void *>>()
+                           .Attr<std::string_view>("attr")
+                           .RemainingArgs()
+                           .RemainingRets());
+
+XLA_FFI_DEFINE_HANDLER(kExecuteRocm, executeRocm<false>,
+                       ffi::Ffi::Bind()
+                           .Ctx<ffi::PlatformStream<void *>>()
+                           .Attr<std::string_view>("attr")
+                           .RemainingArgs()
+                           .RemainingRets());
+
+XLA_FFI_DEFINE_HANDLER(kExecuteRocmWithError, executeRocm<true>,
                        ffi::Ffi::Bind()
                            .Ctx<ffi::PlatformStream<void *>>()
                            .Attr<std::string_view>("attr")
@@ -86,16 +140,16 @@ XLA_FFI_DEFINE_HANDLER(kExecuteWithError, execute<true>,
 
 extern "C" MLIR_CAPI_EXPORTED void RegisterEnzymeXLAGPUHandler() {
   XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(), "enzymexla_compile_gpu", "CUDA",
-                           kExecute);
+                           kExecuteCuda);
   XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(),
                            "enzymexla_compile_gpu_with_error", "CUDA",
-                           kExecuteWithError);
+                           kExecuteCudaWithError);
   XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(),
                            "enzymexla_compile_gpu_with_command_buffer", "CUDA",
-                           kExecuteCommandBuffer);
+                           kExecuteCudaCommandBuffer);
   XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(), "enzymexla_compile_gpu", "ROCM",
-                           kExecute);
+                           kExecuteRocm);
   XLA_FFI_REGISTER_HANDLER(ffi::GetXlaFfiApi(),
                            "enzymexla_compile_gpu_with_error", "ROCM",
-                           kExecuteWithError);
+                           kExecuteRocmWithError);
 }

@@ -3559,9 +3559,7 @@ struct ConcatSlicedElem {
 
 static std::optional<ConcatSlicedElem> findConcatSlicedElem(Value concatOperand,
                                                             int64_t concatDim) {
-  auto operandTy = dyn_cast<RankedTensorType>(concatOperand.getType());
-  if (!operandTy || !operandTy.hasStaticShape())
-    return std::nullopt;
+  auto operandTy = cast<ShapedType>(concatOperand.getType());
 
   Value operand = concatOperand;
   SmallVector<int64_t> iperm;

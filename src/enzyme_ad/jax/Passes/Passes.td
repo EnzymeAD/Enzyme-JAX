@@ -243,7 +243,13 @@ def EnzymeHLOOptPass : Pass<"enzyme-hlo-opt"> {
         /*CLI argument=*/"structured_tensors_detection",
         /*type=*/"bool",
         /*default=*/"false",
-        /*description=*/"Enable detection of structured tensor operations (syrk, symm, etc.)">
+        /*description=*/"Enable detection of structured tensor operations (syrk, symm, etc.)">,
+    Option<
+        /*C++ variable name=*/"dot_general_precision",
+        /*CLI argument=*/"dot_general_precision",
+        /*type=*/"int64_t",
+        /*default=*/"0",
+        /*description=*/"Precision config for formed dot_general ops (0=default/omitted, 1=HIGH, 2=HIGHEST)">
   ];
 }
 
@@ -845,6 +851,12 @@ def LowerEnzymeXLABLASPass : Pass<"lower-enzymexla-blas"> {
         /*type=*/"int",
         /*default=*/"64",
         /*description=*/"Blas int width (32 or 64). Only used for CPU backend.">,
+    Option<
+        /*C++ variable name=*/"dot_general_precision",
+        /*CLI argument=*/"dot_general_precision",
+        /*type=*/"int64_t",
+        /*default=*/"0",
+        /*description=*/"Fallback precision config for dot_general ops emitted during BLAS lowering (0=default/omitted, 1=HIGH, 2=HIGHEST)">,
   ];
 }
 

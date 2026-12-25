@@ -254,22 +254,22 @@ emitIVToStableHLO(OpBuilder &builder, Value iv, InductionVariableRange range,
                   bool strip_llvm_debuginfo) {
   auto ET = builder.getI64Type();
   auto Ty = RankedTensorType::get({range.getNumIters()}, ET);
-  Value iota =
-      stablehlo::IotaOp::create(
-          builder, rewriteLocation(iv.getLoc(), strip_llvm_debuginfo), Ty, 0)
-          .getResult();
-  iota = stablehlo::AddOp::create(
-      builder, rewriteLocation(iv.getLoc(), strip_llvm_debuginfo), Ty, iota,
-      stablehlo::ConstantOp::create(
-          builder, rewriteLocation(iv.getLoc(), strip_llvm_debuginfo), Ty,
-          SplatElementsAttr::get(
-              Ty, ArrayRef<Attribute>(IntegerAttr::get(ET, range.lb)))));
-  iota = stablehlo::MulOp::create(
-      builder, rewriteLocation(iv.getLoc(), strip_llvm_debuginfo), Ty, iota,
-      stablehlo::ConstantOp::create(
-          builder, rewriteLocation(iv.getLoc(), strip_llvm_debuginfo), Ty,
-          SplatElementsAttr::get(
-              Ty, ArrayRef<Attribute>(IntegerAttr::get(ET, range.step)))));
+  auto loc = rewriteLocation(iv.getLoc(), strip_llvm_debuginfo);
+  auto splat = [&](int64_t value) -> Value {
+    return stablehlo::ConstantOp::create(
+        builder, loc, Ty,
+        SplatElementsAttr::get(
+            Ty, ArrayRef<Attribute>(IntegerAttr::get(ET, value))));
+  };
+  Value iota = stablehlo::IotaOp::create(builder, loc, Ty, 0).getResult();
+  // The IV takes the values lb + i * step. The bound is added before scaling
+  // where that gives the same values: for a zero bound or a unit step.
+  bool boundFirst = range.lb == 0 || range.step == 1;
+  if (boundFirst)
+    iota = stablehlo::AddOp::create(builder, loc, Ty, iota, splat(range.lb));
+  iota = stablehlo::MulOp::create(builder, loc, Ty, iota, splat(range.step));
+  if (!boundFirst)
+    iota = stablehlo::AddOp::create(builder, loc, Ty, iota, splat(range.lb));
   mapping.map(iv, iota);
 
   // contiguous with respect to itself: (d0) -> (d0)
@@ -596,6 +596,17 @@ expandAndBroadcast(OpBuilder &builder, Value value, affine::AffineValueMap map,
   if (failed(expanded))
     return std::nullopt;
   return pc.getBroadcast(builder, *expanded, value);
+}
+
+// The same for a raised `value`, under the map recorded for it. Fails for a
+// null value and for one with no recorded map.
+static std::optional<ParallelContext::Broadcast>
+expandAndBroadcast(OpBuilder &builder, Value value,
+                   const llvm::DenseMap<Value, affine::AffineValueMap> &maps,
+                   ParallelContext &pc) {
+  if (!value || !maps.count(value))
+    return std::nullopt;
+  return expandAndBroadcast(builder, value, maps.lookup(value), pc);
 }
 
 // Given an affine map for a load/store operation, compute the startIndices,
@@ -1142,27 +1153,6 @@ static Block *getRaisedEntryBlock(Operation *op) {
          !isa<func::FuncOp, enzymexla::GPUWrapperOp>(op->getParentOp()))
     op = op->getParentOp();
   return &op->getParentRegion()->front();
-}
-
-// A loop-carried value can be yielded with fewer attributed axes than the
-// carried argument (a uniform chain through an index-table gather loses its
-// lane attribution): broadcast the yield up to the carried layout before
-// matching the permutation.
-static bool
-broadcastYieldToCarried(Value &yielded, Value carried, OpBuilder &builder,
-                        llvm::DenseMap<Value, affine::AffineValueMap> &maps,
-                        ParallelContext &pc) {
-  if (yielded.getType() == carried.getType())
-    return true;
-  Value a = carried;
-  Value b = yielded;
-  auto outMap = alignMemoryAccess(a, maps.lookup(carried), b,
-                                  maps.lookup(yielded), builder, pc);
-  if (failed(outMap) || a.getType() != carried.getType())
-    return false;
-  maps[b] = *outMap;
-  yielded = b;
-  return true;
 }
 
 static LogicalResult tryRaisingForOpToStableHLOWhile(
@@ -2567,74 +2557,6 @@ static LogicalResult tryRaisingForOpToStableHLOUnroll(
   return success();
 }
 
-// compares the two AffineValueMap and return whether they are aligned
-// under their respective dynamic dimensions. that is:
-//
-//  - they depend on the same induction variables
-//  - they have the same number of results
-//  - each result depending on the same induction variable as the corresponding
-//    result in the other map (up to a constant offset).
-//  - up to a permutation can be applied.
-//
-//  it returns the permutation to apply to a in order to align to b.
-//
-static std::optional<SmallVector<int64_t>>
-memoryEquivalentPermutation(const affine::AffineValueMap &aIn,
-                            const affine::AffineValueMap &bIn) {
-  // Dims that appear in no result do not affect the laid-out memory (an
-  // eliminated unit axis leaves its dim behind); canonicalize them away so
-  // equivalent maps compare equal.
-  auto canonicalize = [](const affine::AffineValueMap &m) {
-    AffineMap map = m.getAffineMap();
-    SmallVector<Value> ops(m.getOperands().begin(), m.getOperands().end());
-    affine::canonicalizeMapAndOperands(&map, &ops);
-    return affine::AffineValueMap(map, ops);
-  };
-  affine::AffineValueMap a = canonicalize(aIn), b = canonicalize(bIn);
-  SmallVector<int64_t> perm(a.getNumResults(), -1);
-
-  auto amap = a.getAffineMap(), bmap = b.getAffineMap();
-
-  if (amap.getNumDims() != bmap.getNumDims() ||
-      amap.getNumSymbols() != bmap.getNumSymbols() ||
-      amap.getNumResults() != bmap.getNumResults())
-    return std::nullopt;
-
-  for (auto EA : amap.getResults()) {
-    if (EA.isSymbolicOrConstant())
-      return std::nullopt;
-
-    auto apos = getIVPos(a, EA);
-    auto aiv = a.getOperand(apos);
-
-    AffineExpr EB = nullptr;
-    unsigned bpos;
-    for (auto EBB : bmap.getResults()) {
-      bpos = getIVPos(b, EBB);
-
-      if (b.getOperand(bpos) == aiv) {
-        EB = EBB;
-        break;
-      }
-    }
-
-    if (!EB)
-      return std::nullopt;
-
-    perm[bpos] = apos;
-    EB = EB.replace(mlir::getAffineDimExpr(bpos, aiv.getContext()),
-                    mlir::getAffineDimExpr(apos, aiv.getContext()));
-    AffineExpr E = EA - EB;
-    if (!E.isSymbolicOrConstant())
-      return std::nullopt;
-  }
-
-  if (!perm.empty() && llvm::any_of(perm, [](int64_t d) { return d == -1; }))
-    return std::nullopt;
-
-  return {perm};
-}
-
 static LogicalResult tryRaisingForOpToStableHLOWhile(
     affine::AffineForOp forOp, IRMapping &parentMapping, OpBuilder &builder,
     llvm::DenseMap<Value, affine::AffineValueMap> &maps, ParallelContext pc,
@@ -2712,11 +2634,8 @@ static LogicalResult tryRaisingForOpToStableHLOWhile(
         TT, rewriteLocation(iterArg.getLoc(), pc.options.strip_llvm_debuginfo));
     Value iterArgInBody = body->addArgument(
         TT, rewriteLocation(iterArg.getLoc(), pc.options.strip_llvm_debuginfo));
-    auto tensorInit = mapping.lookupOrNull(init);
-    if (!tensorInit || !maps.count(tensorInit))
-      return failure();
     auto broadcastInit =
-        expandAndBroadcast(builder, tensorInit, maps.lookup(tensorInit), pc);
+        expandAndBroadcast(builder, mapping.lookupOrNull(init), maps, pc);
     if (!broadcastInit)
       return failure();
     inits.push_back(broadcastInit->v);
@@ -2804,35 +2723,18 @@ static LogicalResult tryRaisingForOpToStableHLOWhile(
         ivInBody, step);
 
     SmallVector<Value> loopCarried = {newIvInBody};
-    for (auto [iterArg, yieldedIterArgs] :
+    for (auto [iterArg, yielded] :
          llvm::zip(forOp.getRegionIterArgs(),
                    forOp.getBody()->getTerminator()->getOperands())) {
-
-      Value raisedYieldedIterArg = mapping.lookupOrNull(yieldedIterArgs);
-      Value raisedIterArg = mapping.lookupOrNull(iterArg);
-      if (!raisedYieldedIterArg || !raisedIterArg)
-        return failure();
-
-      if (!maps.count(raisedYieldedIterArg) || !maps.count(raisedIterArg))
-        return failure();
-      if (!broadcastYieldToCarried(raisedYieldedIterArg, raisedIterArg, builder,
-                                   maps, pc))
-        return failure();
-      auto perm = memoryEquivalentPermutation(maps.lookup(raisedYieldedIterArg),
-                                              maps.lookup(raisedIterArg));
-
-      if (!perm.has_value()) {
+      auto aligned =
+          expandAndBroadcast(builder, mapping.lookupOrNull(yielded), maps, pc);
+      if (!aligned ||
+          aligned->v.getType() != mapping.lookup(iterArg).getType()) {
         // Leave the abandoned while in place: raised values in `maps` may
         // reference its body, and the failed function is discarded whole.
         return failure();
       }
-
-      if (!std::is_sorted(perm->begin(), perm->end()))
-        raisedYieldedIterArg =
-            stablehlo::TransposeOpCreate(builder, raisedYieldedIterArg.getLoc(),
-                                         raisedYieldedIterArg, *perm);
-
-      loopCarried.push_back(raisedYieldedIterArg);
+      loopCarried.push_back(aligned->v);
     }
 
     for (auto memref : buffers)
@@ -2913,6 +2815,8 @@ static LogicalResult raiseRotatedSCFWhileIteration(
 // stablehlo.while then carries (cond, args, buffers) and its body runs the
 // do region followed by the before region again. Only a uniform (rank-0)
 // condition is supported.
+// A carried value that varies per lane is carried in the full lane space;
+// one that starts uniform has to stay uniform.
 static LogicalResult tryRaisingSCFWhileOpToStableHLO(
     scf::WhileOp whileOp, IRMapping &parentMapping, OpBuilder &builder,
     llvm::DenseMap<Value, affine::AffineValueMap> &maps, ParallelContext pc) {
@@ -2947,8 +2851,23 @@ static LogicalResult tryRaisingSCFWhileOpToStableHLO(
     Value m = mapping.lookupOrNull(a);
     if (!m || !maps.count(m))
       return failure();
+    auto mTy = dyn_cast<RankedTensorType>(m.getType());
+    if (!mTy)
+      return failure();
+    affine::AffineValueMap argMap = maps.lookup(m);
+    // The yield of a value that varies per lane can come back in any layout,
+    // so such a value is carried in the full lane space and its yield is
+    // aligned to that. A uniform value stays rank-0, as the condition
+    // computed from it has to.
+    if (mTy.getRank() > 0) {
+      auto aligned = expandAndBroadcast(builder, m, argMap, pc);
+      if (!aligned)
+        return failure();
+      m = aligned->v;
+      argMap = aligned->avm;
+    }
     carriedInit.push_back(m);
-    argMaps.push_back(maps.lookup(m));
+    argMaps.push_back(argMap);
   }
 
   SmallVector<Value> buffers = getSCFWhileCarriedBuffers(whileOp, mapping);
@@ -2993,7 +2912,16 @@ static LogicalResult tryRaisingSCFWhileOpToStableHLO(
     SmallVector<Value> carried{nextCond};
     for (auto [i, a] : llvm::enumerate(condOp.getArgs())) {
       Value m = mapping.lookupOrNull(a);
-      if (!m || m.getType() != carriedInit[1 + i].getType())
+      if (!m || !maps.count(m))
+        return failure();
+      auto targetTy = cast<RankedTensorType>(carriedInit[1 + i].getType());
+      if (targetTy.getRank() > 0) {
+        auto aligned = expandAndBroadcast(builder, m, maps.lookup(m), pc);
+        if (!aligned)
+          return failure();
+        m = aligned->v;
+      }
+      if (m.getType() != targetTy)
         return failure();
       carried.push_back(m);
     }
@@ -3037,10 +2965,8 @@ static LogicalResult tryRaisingSCFWhileOpToMaskedWhile(
 
   // Every carried value lives in the full lane space, so that selecting
   // between the new and the frozen value is a plain elementwise select.
-  auto toLaneSpace = [&](Value v) -> std::optional<ParallelContext::Broadcast> {
-    if (!v || !maps.count(v))
-      return std::nullopt;
-    return expandAndBroadcast(builder, v, maps.lookup(v), pc);
+  auto toLaneSpace = [&](Value v) {
+    return expandAndBroadcast(builder, v, maps, pc);
   };
 
   for (auto [arg, init] :
@@ -3222,11 +3148,8 @@ static LogicalResult tryRaisingSCFForOpToStableHLOWhile(
         TT, rewriteLocation(iterArg.getLoc(), pc.options.strip_llvm_debuginfo));
     Value iterArgInBody = body->addArgument(
         TT, rewriteLocation(iterArg.getLoc(), pc.options.strip_llvm_debuginfo));
-    auto tensorInit = mapping.lookupOrNull(init);
-    if (!tensorInit || !maps.count(tensorInit))
-      return failure();
     auto broadcastInit =
-        expandAndBroadcast(builder, tensorInit, maps.lookup(tensorInit), pc);
+        expandAndBroadcast(builder, mapping.lookupOrNull(init), maps, pc);
     if (!broadcastInit)
       return failure();
     inits.push_back(broadcastInit->v);
@@ -3291,26 +3214,15 @@ static LogicalResult tryRaisingSCFForOpToStableHLOWhile(
     for (auto [iterArg, yielded] :
          llvm::zip(forOp.getRegionIterArgs(),
                    forOp.getBody()->getTerminator()->getOperands())) {
-      Value raisedYielded = mapping.lookupOrNull(yielded);
-      Value raisedIterArg = mapping.lookup(iterArg);
-      if (!raisedYielded)
-        return failure();
-      if (!maps.count(raisedYielded) || !maps.count(raisedIterArg))
-        return failure();
-      if (!broadcastYieldToCarried(raisedYielded, raisedIterArg, builder, maps,
-                                   pc))
-        return failure();
-      auto perm = memoryEquivalentPermutation(maps.lookup(raisedYielded),
-                                              maps.lookup(raisedIterArg));
-      if (!perm.has_value()) {
+      auto aligned =
+          expandAndBroadcast(builder, mapping.lookupOrNull(yielded), maps, pc);
+      if (!aligned ||
+          aligned->v.getType() != mapping.lookup(iterArg).getType()) {
         // Leave the abandoned while in place: raised values in `maps` may
         // reference its body, and the failed function is discarded whole.
         return failure();
       }
-      if (!std::is_sorted(perm->begin(), perm->end()))
-        raisedYielded = stablehlo::TransposeOpCreate(
-            builder, raisedYielded.getLoc(), raisedYielded, *perm);
-      loopCarried.push_back(raisedYielded);
+      loopCarried.push_back(aligned->v);
     }
 
     for (auto memref : buffers)
@@ -3459,11 +3371,8 @@ static LogicalResult raiseLoopToMaskedWhile(
         TT, rewriteLocation(iterArg.getLoc(), pc.options.strip_llvm_debuginfo));
     Value iterArgInBody = body->addArgument(
         TT, rewriteLocation(iterArg.getLoc(), pc.options.strip_llvm_debuginfo));
-    auto tensorInit = mapping.lookupOrNull(init);
-    if (!tensorInit || !maps.count(tensorInit))
-      return failure();
     auto broadcastInit =
-        expandAndBroadcast(builder, tensorInit, maps.lookup(tensorInit), pc);
+        expandAndBroadcast(builder, mapping.lookupOrNull(init), maps, pc);
     if (!broadcastInit)
       return failure();
     inits.push_back(broadcastInit->v);
@@ -3555,36 +3464,25 @@ static LogicalResult raiseLoopToMaskedWhile(
             builder, wloc, scalarTy,
             SplatElementsAttr::get(scalarTy, IntegerAttr::get(ET, 1))));
 
+    Value maskLane;
+    if (!regionIterArgs.empty()) {
+      auto alignedMask = expandAndBroadcast(builder, mask, maps, pc);
+      if (!alignedMask)
+        return failure();
+      maskLane = alignedMask->v;
+    }
+
     SmallVector<Value> loopCarried = {kNext};
-    for (auto [i, pair] : llvm::enumerate(llvm::zip(
-             regionIterArgs, loopBody->getTerminator()->getOperands()))) {
-      auto [iterArg, yielded] = pair;
-      Value raisedYielded = mapping.lookupOrNull(yielded);
+    for (auto [iterArg, yielded] :
+         llvm::zip(regionIterArgs, loopBody->getTerminator()->getOperands())) {
       Value raisedIterArg = mapping.lookup(iterArg);
-      if (!raisedYielded)
+      auto aligned =
+          expandAndBroadcast(builder, mapping.lookupOrNull(yielded), maps, pc);
+      if (!aligned || aligned->v.getType() != raisedIterArg.getType())
         return failure();
       // Finished lanes keep their value.
-      Value m = mask;
-      if (!maps.count(raisedYielded) || !maps.count(raisedIterArg))
-        return failure();
-      affine::AffineValueMap mMap = maps.lookup(m);
-      Value selVals[] = {raisedYielded, raisedIterArg};
-      affine::AffineValueMap selMaps[] = {maps.lookup(raisedYielded),
-                                          maps.lookup(raisedIterArg)};
-      auto outMap = alignMemoryAccess(m, mMap, selVals, selMaps, builder, pc);
-      if (failed(outMap))
-        return failure();
-      Value sel =
-          stablehlo::SelectOp::create(builder, wloc, m, selVals[0], selVals[1]);
-      // The aligned select may order the axes differently than the carried
-      // value; permute it back into the iter arg's layout.
-      auto perm =
-          memoryEquivalentPermutation(*outMap, maps.lookup(raisedIterArg));
-      if (perm.has_value() && !std::is_sorted(perm->begin(), perm->end()))
-        sel = stablehlo::TransposeOpCreate(builder, wloc, sel, *perm);
-      if (sel.getType() != raisedIterArg.getType())
-        return failure();
-      loopCarried.push_back(sel);
+      loopCarried.push_back(stablehlo::SelectOp::create(
+          builder, wloc, maskLane, aligned->v, raisedIterArg));
     }
 
     for (auto memref : buffers)
