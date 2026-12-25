@@ -763,10 +763,30 @@ private:
   SmallVector<int64_t> readonlyArgs, noaliasArgs;
 };
 
-template <class Combiner> bool reducesRow(tt::ReduceOp reduce, Value input) {
+// A reduced scalar uses splat. A tensor reduction restores the reduced
+// dimension with expand_dims and broadcasts it back onto that same axis.
+static Value unbroadcast(Value value, unsigned &axis, bool exclusive) {
+  if (exclusive && !value.hasOneUse())
+    return {};
+  if (auto splat = value.getDefiningOp<tt::SplatOp>()) {
+    axis = 0;
+    return splat.getSrc();
+  }
+  auto broadcast = value.getDefiningOp<tt::BroadcastOp>();
+  if (!broadcast)
+    return {};
+  auto expand = broadcast.getSrc().getDefiningOp<tt::ExpandDimsOp>();
+  if (!expand || (exclusive && !expand->hasOneUse()))
+    return {};
+  axis = expand.getAxis();
+  return expand.getSrc();
+}
+
+template <class Combiner>
+static bool reduces(tt::ReduceOp reduce, Value input, unsigned axis) {
   if (!reduce || reduce.getNumOperands() != 1 ||
-      reduce.getOperand(0) != input || reduce.getAxis() != 0 ||
-      cast<RankedTensorType>(input.getType()).getRank() != 1)
+      reduce.getOperand(0) != input || reduce.getAxis() != axis ||
+      reduce.getNumResults() != 1)
     return false;
   Block &block = reduce.getRegion().front();
   auto combine = dyn_cast<Combiner>(block.front());
@@ -776,38 +796,77 @@ template <class Combiner> bool reducesRow(tt::ReduceOp reduce, Value input) {
          block.getTerminator()->getOperand(0) == combine.getResult();
 }
 
+// z - broadcast(log(sum(exp(z)))). Only the normalized result may escape.
+// In particular a separate use of exp(z) still needs the shift derivative.
+static bool matchesLogSoftmax(arith::SubFOp centered, unsigned axis) {
+  auto type = dyn_cast<RankedTensorType>(centered.getType());
+  if (!type || !type.getElementType().isF32() || type.getEncoding() ||
+      !type.hasStaticShape() || !llvm::hasNItems(centered->getUses(), 2))
+    return false;
+  arith::SubFOp normalized;
+  for (Operation *user : centered->getUsers())
+    if (auto sub = dyn_cast<arith::SubFOp>(user))
+      normalized = sub;
+  if (!normalized || normalized.getRoundingmode() ||
+      normalized.getLhs() != centered.getResult())
+    return false;
+  unsigned dim;
+  Value log = unbroadcast(normalized.getRhs(), dim, /*exclusive=*/true);
+  if (!log || !log.hasOneUse() || dim != axis)
+    return false;
+  auto *logOp = log.getDefiningOp();
+  if (!isa_and_nonnull<math::LogOp, math::Log2Op>(logOp))
+    return false;
+  bool base2 = isa<math::Log2Op>(logOp);
+  auto sum = logOp->getOperand(0).getDefiningOp<tt::ReduceOp>();
+  if (!sum || !sum->hasOneUse() || sum.getNumOperands() != 1)
+    return false;
+  Value exp = sum.getOperand(0);
+  Operation *expOp = exp.getDefiningOp();
+  if (!expOp || !exp.hasOneUse() ||
+      !(base2 ? isa<math::Exp2Op>(expOp) : isa<math::ExpOp>(expOp)) ||
+      expOp->getOperand(0) != centered.getResult() ||
+      !reduces<arith::AddFOp>(sum, exp, axis) ||
+      cast<arith::AddFOp>(sum.getRegion().front().front()).getRoundingmode())
+    return false;
+  return true;
+}
+
+static bool matchesSoftmax(arith::SubFOp centered, unsigned axis) {
+  if (!centered->hasOneUse())
+    return false;
+  auto exp = dyn_cast<math::ExpOp>(*centered->getUsers().begin());
+  if (!exp || !llvm::hasNItems(exp->getUses(), 2))
+    return false;
+  arith::DivFOp divide;
+  for (Operation *user : exp->getUsers())
+    if (auto div = dyn_cast<arith::DivFOp>(user))
+      divide = div;
+  if (!divide || divide.getLhs() != exp.getResult())
+    return false;
+  unsigned dim;
+  Value total = unbroadcast(divide.getRhs(), dim, /*exclusive=*/true);
+  return total && total.hasOneUse() && dim == axis &&
+         reduces<arith::AddFOp>(total.getDefiningOp<tt::ReduceOp>(), exp, axis);
+}
+
 struct DetachSoftmaxShift : OpRewritePattern<arith::SubFOp> {
   using OpRewritePattern::OpRewritePattern;
 
   LogicalResult matchAndRewrite(arith::SubFOp centered,
                                 PatternRewriter &rewriter) const override {
-    if (!centered->hasOneUse())
+    unsigned axis;
+    Value shift = centered.getRhs();
+    Value max = unbroadcast(shift, axis, /*exclusive=*/false);
+    if (!max || !reduces<arith::MaxNumFOp>(max.getDefiningOp<tt::ReduceOp>(),
+                                           centered.getLhs(), axis))
       return failure();
-    auto shift = centered.getRhs().getDefiningOp<tt::SplatOp>();
-    if (!shift ||
-        !reducesRow<arith::MaxNumFOp>(
-            shift.getSrc().getDefiningOp<tt::ReduceOp>(), centered.getLhs()))
-      return failure();
-
-    auto exp = dyn_cast<math::ExpOp>(*centered->getUsers().begin());
-    if (!exp || !llvm::hasNItems(exp->getUses(), 2))
-      return failure();
-    arith::DivFOp divide;
-    for (Operation *user : exp->getUsers())
-      if (auto div = dyn_cast<arith::DivFOp>(user))
-        divide = div;
-    if (!divide || divide.getLhs() != exp.getResult())
-      return failure();
-    auto denominator = divide.getRhs().getDefiningOp<tt::SplatOp>();
-    if (!denominator || !denominator->hasOneUse())
-      return failure();
-    auto sum = denominator.getSrc().getDefiningOp<tt::ReduceOp>();
-    if (!reducesRow<arith::AddFOp>(sum, exp.getResult()) || !sum->hasOneUse())
+    if (!matchesLogSoftmax(centered, axis) && !matchesSoftmax(centered, axis))
       return failure();
 
     // Detach only this use. A separately returned maximum still needs its AD.
     Value detached = enzyme::IgnoreDerivativesOp::create(
-        rewriter, centered.getLoc(), shift.getType(), shift.getResult());
+        rewriter, centered.getLoc(), shift.getType(), shift);
     rewriter.modifyOpInPlace(
         centered, [&] { centered.getRhsMutable().assign(detached); });
     return success();
