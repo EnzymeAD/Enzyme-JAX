@@ -2947,8 +2947,19 @@ static LogicalResult tryRaisingSCFWhileOpToStableHLO(
     Value m = mapping.lookupOrNull(a);
     if (!m || !maps.count(m))
       return failure();
+    auto mTy = dyn_cast<RankedTensorType>(m.getType());
+    if (!mTy)
+      return failure();
+    affine::AffineValueMap argMap = maps.lookup(m);
+    if (mTy.getRank() > 0) {
+      auto aligned = expandAndBroadcast(builder, m, argMap, pc);
+      if (!aligned)
+        return failure();
+      m = aligned->v;
+      argMap = aligned->avm;
+    }
     carriedInit.push_back(m);
-    argMaps.push_back(maps.lookup(m));
+    argMaps.push_back(argMap);
   }
 
   SmallVector<Value> buffers = getSCFWhileCarriedBuffers(whileOp, mapping);
@@ -2993,7 +3004,16 @@ static LogicalResult tryRaisingSCFWhileOpToStableHLO(
     SmallVector<Value> carried{nextCond};
     for (auto [i, a] : llvm::enumerate(condOp.getArgs())) {
       Value m = mapping.lookupOrNull(a);
-      if (!m || m.getType() != carriedInit[1 + i].getType())
+      if (!m || !maps.count(m))
+        return failure();
+      auto targetTy = cast<RankedTensorType>(carriedInit[1 + i].getType());
+      if (targetTy.getRank() > 0) {
+        auto aligned = expandAndBroadcast(builder, m, maps.lookup(m), pc);
+        if (!aligned)
+          return failure();
+        m = aligned->v;
+      }
+      if (m.getType() != targetTy)
         return failure();
       carried.push_back(m);
     }
