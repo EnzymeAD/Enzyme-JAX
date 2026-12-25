@@ -254,22 +254,22 @@ emitIVToStableHLO(OpBuilder &builder, Value iv, InductionVariableRange range,
                   bool strip_llvm_debuginfo) {
   auto ET = builder.getI64Type();
   auto Ty = RankedTensorType::get({range.getNumIters()}, ET);
-  Value iota =
-      stablehlo::IotaOp::create(
-          builder, rewriteLocation(iv.getLoc(), strip_llvm_debuginfo), Ty, 0)
-          .getResult();
-  iota = stablehlo::AddOp::create(
-      builder, rewriteLocation(iv.getLoc(), strip_llvm_debuginfo), Ty, iota,
-      stablehlo::ConstantOp::create(
-          builder, rewriteLocation(iv.getLoc(), strip_llvm_debuginfo), Ty,
-          SplatElementsAttr::get(
-              Ty, ArrayRef<Attribute>(IntegerAttr::get(ET, range.lb)))));
-  iota = stablehlo::MulOp::create(
-      builder, rewriteLocation(iv.getLoc(), strip_llvm_debuginfo), Ty, iota,
-      stablehlo::ConstantOp::create(
-          builder, rewriteLocation(iv.getLoc(), strip_llvm_debuginfo), Ty,
-          SplatElementsAttr::get(
-              Ty, ArrayRef<Attribute>(IntegerAttr::get(ET, range.step)))));
+  auto loc = rewriteLocation(iv.getLoc(), strip_llvm_debuginfo);
+  auto splat = [&](int64_t value) -> Value {
+    return stablehlo::ConstantOp::create(
+        builder, loc, Ty,
+        SplatElementsAttr::get(
+            Ty, ArrayRef<Attribute>(IntegerAttr::get(ET, value))));
+  };
+  Value iota = stablehlo::IotaOp::create(builder, loc, Ty, 0).getResult();
+  // The IV takes the values lb + i * step. The bound is added before scaling
+  // where that gives the same values: for a zero bound or a unit step.
+  bool boundFirst = range.lb == 0 || range.step == 1;
+  if (boundFirst)
+    iota = stablehlo::AddOp::create(builder, loc, Ty, iota, splat(range.lb));
+  iota = stablehlo::MulOp::create(builder, loc, Ty, iota, splat(range.step));
+  if (!boundFirst)
+    iota = stablehlo::AddOp::create(builder, loc, Ty, iota, splat(range.lb));
   mapping.map(iv, iota);
 
   // contiguous with respect to itself: (d0) -> (d0)
