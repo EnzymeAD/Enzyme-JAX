@@ -243,7 +243,13 @@ def EnzymeHLOOptPass : Pass<"enzyme-hlo-opt"> {
         /*CLI argument=*/"structured_tensors_detection",
         /*type=*/"bool",
         /*default=*/"false",
-        /*description=*/"Enable detection of structured tensor operations (syrk, symm, etc.)">
+        /*description=*/"Enable detection of structured tensor operations (syrk, symm, etc.)">,
+    Option<
+        /*C++ variable name=*/"dot_general_precision",
+        /*CLI argument=*/"dot_general_precision",
+        /*type=*/"int64_t",
+        /*default=*/"0",
+        /*description=*/"Precision config for formed dot_general ops (0=default/omitted, 1=HIGH, 2=HIGHEST)">
   ];
 }
 
