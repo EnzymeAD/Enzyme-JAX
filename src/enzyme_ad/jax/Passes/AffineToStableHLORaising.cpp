@@ -3569,10 +3569,13 @@ template <> SmallVector<BlockArgument, 6> getIVs(affine::AffineForOp op) {
   return {op.getInductionVar()};
 }
 
+// `order`: the operations of the body in the order to raise them in, where
+// that is not the one they are written in.
 template <class T>
 static LogicalResult tryRaisingParallelOpToStableHLO(
     T parallelOp, IRMapping &parentMapping, OpBuilder &builder,
-    llvm::DenseMap<Value, affine::AffineValueMap> &maps, ParallelContext pc) {
+    llvm::DenseMap<Value, affine::AffineValueMap> &maps, ParallelContext pc,
+    ArrayRef<Operation *> order = {}) {
   IRMapping mapping = parentMapping;
 
   for (auto iv : getIVs(parallelOp)) {
@@ -3600,7 +3603,12 @@ static LogicalResult tryRaisingParallelOpToStableHLO(
     }
   }
 
-  for (auto &innerOp : parallelOp.getBody()->without_terminator()) {
+  SmallVector<Operation *> ops(order.begin(), order.end());
+  if (ops.empty())
+    for (Operation &op : parallelOp.getBody()->without_terminator())
+      ops.push_back(&op);
+  for (Operation *op : ops) {
+    Operation &innerOp = *op;
     ssize_t reduced_idx = -1;
     ssize_t op_idx = -1;
     for (auto &&[j, operand] : llvm::enumerate(innerOp.getOperands())) {
@@ -4142,21 +4150,8 @@ static LogicalResult tryRaisingLockStepForOpToStableHLO(
   SmallVector<Operation *> order;
   if (isLockStepExecutable(forOp, pc, order)) {
     LLVM_DEBUG(llvm::dbgs() << "Legal\n");
-    // The operations of the body are raised in the order they are in. Where
-    // lock step needs another, they are put in it for the raising and back
-    // afterwards: the loop itself stays as it is written.
-    Block *body = forOp.getBody();
-    SmallVector<Operation *> written;
-    if (!order.empty())
-      for (Operation &inner : body->without_terminator())
-        written.push_back(&inner);
-    for (Operation *inner : order)
-      inner->moveBefore(body->getTerminator());
-    LogicalResult result =
-        tryRaisingParallelOpToStableHLO(forOp, mapping, builder, maps, pc);
-    for (Operation *inner : written)
-      inner->moveBefore(body->getTerminator());
-    return result;
+    return tryRaisingParallelOpToStableHLO(forOp, mapping, builder, maps, pc,
+                                           order);
   }
   LLVM_DEBUG(llvm::dbgs() << "Illegal\n");
   if (pc.options.dump_failed_lockstep) {

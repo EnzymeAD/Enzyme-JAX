@@ -10902,11 +10902,11 @@ static bool srcAppearsBeforeDstInAncestralBlock(const MemRefAccess &srcAccess,
 
 // ------------------------- Vendored end -------------------------
 
-// Whether `srcOp` and `dstOp` may touch one element of a buffer one of them
-// writes to, `srcOp` in an earlier iteration than `dstOp` of the loop at
-// `depth`; one past the loops the two share, both in one iteration of those
-// (where the caller has `srcOp` written ahead of `dstOp`). Two memrefs that
-// are not one buffer to sameBuffer are taken not to overlap.
+// Whether `srcOp` and `dstOp`, of which one writes, may touch the same
+// element: `srcOp` in an earlier iteration of the loop at `depth` than `dstOp`
+// and both in one iteration of the loops around it or, with `depth` one past
+// the loops the two share, both in one iteration of all of those. Accesses to
+// two memrefs that sameBuffer does not take for one buffer never do.
 static DependenceResult accessDependence(InvariantTerms &terms,
                                          Operation *srcOp, Operation *dstOp,
                                          unsigned depth) {
@@ -11026,17 +11026,21 @@ isLoopMemoryLockStepExecutable(AffineForOp forOp,
       LLVM_DEBUG(llvm::dbgs() << "Checking dep\n"
                               << "src: " << *srcOp << "\n"
                               << "dst: " << *dstOp << "\n");
-      // I haven't thought through the logic in this case, conservatively fail
-      // for now.
-      if (dstOp->getParentOfType<affine::AffineForOp>() != forOp ||
-          srcOp->getParentOfType<affine::AffineForOp>() != forOp)
-        return false;
-
       DependenceResult result = accessDependence(terms, srcOp, dstOp, depth);
+
       if (result.value == DependenceResult::Failure) {
         LLVM_DEBUG(llvm::dbgs() << "Failed\n");
         return false;
       }
+
+      // I haven't thought through the logic in this case, conservatively fail
+      // for now.
+      bool eitherNestedInNestedFor =
+          dstOp->getParentOfType<affine::AffineForOp>() != forOp ||
+          srcOp->getParentOfType<affine::AffineForOp>() != forOp;
+      if (eitherNestedInNestedFor)
+        return false;
+
       if (result.value == DependenceResult::NoDependence)
         continue;
 
@@ -11064,8 +11068,8 @@ isLoopMemoryLockStepExecutable(AffineForOp forOp,
   // Another order may keep them all: within an iteration, only operations
   // that may touch one element have to stay in the order they are in.
   for (auto *srcOp : loadAndStoreOps) {
+    Operation *first = body->findAncestorOpInBlock(*srcOp);
     for (auto *dstOp : loadAndStoreOps) {
-      Operation *first = body->findAncestorOpInBlock(*srcOp);
       Operation *second = body->findAncestorOpInBlock(*dstOp);
       if (first == second || !first->isBeforeInBlock(second))
         continue;

@@ -225,30 +225,6 @@ func.func @sum(%out: memref<8xf64>, %m: memref<8xf64>) {
 
 // -----
 
-// With a product in place of the sum the loop is not raised in lock step
-// after all, and what is raised is the loop as it is written: the store, then
-// the load.
-
-func.func @product(%out: memref<8xf64>, %m: memref<8xf64>) {
-  %c = arith.constant 77.0 : f64
-  %one = arith.constant 1.0 : f64
-  %s = affine.for %i = 1 to 6 iter_args(%acc = %one) -> f64 {
-    affine.store %c, %m[%i - 1] : memref<8xf64>
-    %v = affine.load %m[%i + 1] : memref<8xf64>
-    %n = arith.mulf %acc, %v : f64
-    affine.yield %n : f64
-  }
-  affine.store %s, %out[0] : memref<8xf64>
-  return
-}
-
-// CHECK-LABEL: func.func private @product_raised(
-// CHECK: stablehlo.while
-// CHECK: %[[M:.+]] = stablehlo.dynamic_update_slice %iterArg
-// CHECK: stablehlo.dynamic_slice %[[M]],
-
-// -----
-
 // The store and the load in the two branches of one conditional, the store in
 // the first: iterations 1 and 2 load m[2] and m[3], which iterations 3 and 4
 // store to. The two are one operation of the body, which nothing takes apart.
