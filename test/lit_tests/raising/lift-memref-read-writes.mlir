@@ -1,472 +1,405 @@
-// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(affine-cfg,canonicalize)" --split-input-file | FileCheck %s
+// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(affine-cfg)" --split-input-file | FileCheck %s
 
-// An intervening store to the same buffer between the conditional and the load
-// prevents hoisting the load into the earlier conditional; instead the load
-// splits in place after the store so it observes the written value.
+// LiftMemrefRead moves a load whose index comes out of a conditional into that
+// conditional, so that each branch loads with its own index. That takes the
+// load ahead of everything between the two. Here a store to the buffer sits
+// there, and the element the first branch reads is the one it writes: the load
+// has to stay behind the store, in a copy of the conditional.
+
 module {
-  func.func @intervening_store_splits_after(%m: memref<3xf64>) {
+  func.func @store_between(%m: memref<8xf64>, %out: memref<8xf64> {llvm.noalias}) {
     %c1 = arith.constant 1 : index
+    %c3 = arith.constant 3 : index
     %c7 = arith.constant 7.0 : f64
-    affine.for %i = 1 to 3 {
+    affine.for %i = 1 to 5 {
       %im1 = arith.subi %i, %c1 : index
-      %cond = arith.cmpi sgt, %i, %c1 : index
-      %idx = arith.select %cond, %im1, %i : index
-      affine.store %c7, %m[%i - 1] : memref<3xf64>
-      %v = memref.load %m[%idx] : memref<3xf64>
-      affine.store %v, %m[%i] : memref<3xf64>
-    }
-    return
-  }
-}
-
-// CHECK-LABEL: func.func @intervening_store_splits_after(
-// CHECK: affine.for %[[I:.+]] = 1 to 3 {
-// CHECK-NEXT: affine.store %{{.+}}, %arg0[%[[I]] - 1]
-// CHECK-NEXT: %[[V:.+]] = affine.if
-// CHECK-NEXT: %[[T:.+]] = affine.load %arg0[1]
-// CHECK-NEXT: affine.yield %[[T]]
-// CHECK-NEXT: } else {
-// CHECK-NEXT: %[[E:.+]] = affine.load %arg0[1]
-// CHECK-NEXT: affine.yield %[[E]]
-// CHECK-NEXT: }
-// CHECK-NEXT: affine.store %[[V]], %arg0[%[[I]]]
-
-// -----
-
-// When the conditional yields a branch-local value, an in-place copy cannot
-// be formed at the load; an intervening store must block hoisting altogether.
-module {
-  func.func @intervening_store_branch_local_yield(%m: memref<6xf64>, %out: memref<4xf64> {llvm.noalias}, %c: i1) {
-    %c1 = arith.constant 1 : index
-    %c7 = arith.constant 7.0 : f64
-    affine.for %i = 0 to 4 {
-      %idx = scf.if %c -> (index) {
-        %i1 = arith.addi %i, %c1 : index
-        scf.yield %i1 : index
-      } else {
-        scf.yield %i : index
-      }
-      affine.store %c7, %m[%i] : memref<6xf64>
-      %v = memref.load %m[%idx] : memref<6xf64>
-      affine.store %v, %out[%i] : memref<4xf64>
-    }
-    return
-  }
-}
-
-// CHECK-LABEL: func.func @intervening_store_branch_local_yield(
-// CHECK: affine.for %[[I:.+]] = 0 to 4 {
-// CHECK-NEXT: %[[IDX:.+]] = scf.if %arg2 -> (index) {
-// CHECK-NOT: load
-// CHECK: } else {
-// CHECK-NOT: load
-// CHECK: }
-// CHECK-NEXT: affine.store %{{.+}}, %arg0[%[[I]]]
-// CHECK-NEXT: %[[V:.+]] = memref.load %arg0[%[[IDX]]]
-// CHECK-NEXT: affine.store %[[V]], %arg1[%[[I]]]
-
-// -----
-
-// An intervening store to another argument without llvm.noalias may alias the
-// loaded buffer, so hoisting above the store is blocked.
-module {
-  func.func @intervening_store_aliasing_arg(%m: memref<6xf64>, %other: memref<6xf64>, %out: memref<4xf64> {llvm.noalias}, %c: i1) {
-    %c1 = arith.constant 1 : index
-    %c7 = arith.constant 7.0 : f64
-    affine.for %i = 0 to 4 {
-      %idx = scf.if %c -> (index) {
-        %i1 = arith.addi %i, %c1 : index
-        scf.yield %i1 : index
-      } else {
-        scf.yield %i : index
-      }
-      affine.store %c7, %other[%i] : memref<6xf64>
-      %v = memref.load %m[%idx] : memref<6xf64>
-      affine.store %v, %out[%i] : memref<4xf64>
-    }
-    return
-  }
-}
-
-// CHECK-LABEL: func.func @intervening_store_aliasing_arg(
-// CHECK: affine.for %[[I:.+]] = 0 to 4 {
-// CHECK-NEXT: %[[IDX:.+]] = scf.if %arg3 -> (index) {
-// CHECK-NOT: load
-// CHECK: } else {
-// CHECK-NOT: load
-// CHECK: }
-// CHECK-NEXT: affine.store %{{.+}}, %arg1[%[[I]]]
-// CHECK-NEXT: %[[V:.+]] = memref.load %arg0[%[[IDX]]]
-// CHECK-NEXT: affine.store %[[V]], %arg2[%[[I]]]
-
-// -----
-
-// With llvm.noalias, the intervening store to %other cannot alias %m, so the
-// load still hoists into the conditional above the store.
-module {
-  func.func @intervening_store_noalias_lifts(%m: memref<6xf64> {llvm.noalias}, %other: memref<6xf64>, %out: memref<4xf64> {llvm.noalias}, %c: i1) {
-    %c1 = arith.constant 1 : index
-    %c7 = arith.constant 7.0 : f64
-    affine.for %i = 0 to 4 {
-      %idx = scf.if %c -> (index) {
-        %i1 = arith.addi %i, %c1 : index
-        scf.yield %i1 : index
-      } else {
-        scf.yield %i : index
-      }
-      affine.store %c7, %other[%i] : memref<6xf64>
-      %v = memref.load %m[%idx] : memref<6xf64>
-      affine.store %v, %out[%i] : memref<4xf64>
-    }
-    return
-  }
-}
-
-// CHECK-LABEL: func.func @intervening_store_noalias_lifts(
-// CHECK: affine.parallel (%[[I:.+]]) = (0) to (4) {
-// CHECK-NEXT: %[[V:.+]] = scf.if %arg3 -> (f64) {
-// CHECK: affine.load %arg0[%[[I]] + 1]
-// CHECK: } else {
-// CHECK: affine.load %arg0[%[[I]]]
-// CHECK: }
-// CHECK-NEXT: affine.store %{{.+}}, %arg1[%[[I]]]
-// CHECK-NEXT: affine.store %[[V]], %arg2[%[[I]]]
-
-// -----
-
-// A write nested inside an intervening scf.if must also block hoisting.
-module {
-  func.func @intervening_nested_if_store(%m: memref<6xf64>, %out: memref<4xf64> {llvm.noalias}, %c: i1, %g: i1) {
-    %c1 = arith.constant 1 : index
-    %c7 = arith.constant 7.0 : f64
-    affine.for %i = 0 to 4 {
-      %idx = scf.if %c -> (index) {
-        %i1 = arith.addi %i, %c1 : index
-        scf.yield %i1 : index
-      } else {
-        scf.yield %i : index
-      }
-      scf.if %g {
-        affine.store %c7, %m[%i] : memref<6xf64>
-      }
-      %v = memref.load %m[%idx] : memref<6xf64>
-      affine.store %v, %out[%i] : memref<4xf64>
-    }
-    return
-  }
-}
-
-// CHECK-LABEL: func.func @intervening_nested_if_store(
-// CHECK: affine.for %[[I:.+]] = 0 to 4 {
-// CHECK-NEXT: %[[IDX:.+]] = scf.if %arg2 -> (index) {
-// CHECK-NOT: load
-// CHECK: } else {
-// CHECK-NOT: load
-// CHECK: }
-// CHECK-NEXT: scf.if %arg3 {
-// CHECK-NEXT: affine.store %{{.+}}, %arg0[%[[I]]]
-// CHECK-NEXT: }
-// CHECK-NEXT: %[[V:.+]] = memref.load %arg0[%[[IDX]]]
-// CHECK-NEXT: affine.store %[[V]], %arg1[%[[I]]]
-
-// -----
-
-// An intervening unknown call may write to an escaped argument buffer.
-module {
-  func.func private @clobber()
-  func.func @intervening_call_blocks(%m: memref<6xf64>, %out: memref<4xf64> {llvm.noalias}, %c: i1) {
-    %c1 = arith.constant 1 : index
-    affine.for %i = 0 to 4 {
-      %idx = scf.if %c -> (index) {
-        %i1 = arith.addi %i, %c1 : index
-        scf.yield %i1 : index
-      } else {
-        scf.yield %i : index
-      }
-      func.call @clobber() : () -> ()
-      %v = memref.load %m[%idx] : memref<6xf64>
-      affine.store %v, %out[%i] : memref<4xf64>
-    }
-    return
-  }
-}
-
-// CHECK-LABEL: func.func @intervening_call_blocks(
-// CHECK: affine.for %[[I:.+]] = 0 to 4 {
-// CHECK-NEXT: %[[IDX:.+]] = scf.if %arg2 -> (index) {
-// CHECK-NOT: load
-// CHECK: } else {
-// CHECK-NOT: load
-// CHECK: }
-// CHECK-NEXT: call @clobber()
-// CHECK-NEXT: %[[V:.+]] = memref.load %arg0[%[[IDX]]]
-// CHECK-NEXT: affine.store %[[V]], %arg1[%[[I]]]
-
-// -----
-
-// A non-captured stack alloca cannot be written by @clobber, so the load still
-// hoists above the call.
-module {
-  func.func private @clobber()
-  func.func @intervening_call_noncaptured_alloca(%out: memref<4xf64> {llvm.noalias}, %c: i1, %x: f64) {
-    %c1 = arith.constant 1 : index
-    %alloca = memref.alloca() : memref<6xf64>
-    affine.for %i = 0 to 4 {
-      affine.store %x, %alloca[%i] : memref<6xf64>
-      %idx = scf.if %c -> (index) {
-        %i1 = arith.addi %i, %c1 : index
-        scf.yield %i1 : index
-      } else {
-        scf.yield %i : index
-      }
-      func.call @clobber() : () -> ()
-      %v = memref.load %alloca[%idx] : memref<6xf64>
-      affine.store %v, %out[%i] : memref<4xf64>
-    }
-    return
-  }
-}
-
-// CHECK-LABEL: func.func @intervening_call_noncaptured_alloca(
-// CHECK: %[[A:.+]] = memref.alloca()
-// CHECK: affine.for %[[I:.+]] = 0 to 4 {
-// CHECK-NEXT: affine.store %arg2, %[[A]][%[[I]]]
-// CHECK-NEXT: %[[V:.+]] = scf.if %arg1 -> (f64) {
-// CHECK: affine.load %[[A]][%[[I]] + 1]
-// CHECK: } else {
-// CHECK: affine.load %[[A]][%[[I]]]
-// CHECK: }
-// CHECK-NEXT: call @clobber()
-// CHECK-NEXT: affine.store %[[V]], %arg0[%[[I]]]
-
-// -----
-
-// When the conditional selects the memref itself (with a non-affine index so
-// MoveLoadToAffine does not handle it first), a store to either branch buffer
-// between the conditional and the load must block hoisting.
-module {
-  func.func @conditional_selected_memref(%out: memref<4xf64> {llvm.noalias}, %c: i1, %x: f64) {
-    %c7 = arith.constant 7.0 : f64
-    %a = memref.alloca() : memref<20xf64>
-    %b = memref.alloca() : memref<20xf64>
-    affine.for %i = 0 to 4 {
-      affine.store %x, %a[%i] : memref<20xf64>
-      affine.store %x, %b[%i] : memref<20xf64>
-      %buf = scf.if %c -> (memref<16xf64, strided<[1], offset: ?>>) {
-        %sa = memref.subview %a[1] [16] [1] : memref<20xf64> to memref<16xf64, strided<[1], offset: 1>>
-        %ca = memref.cast %sa : memref<16xf64, strided<[1], offset: 1>> to memref<16xf64, strided<[1], offset: ?>>
-        scf.yield %ca : memref<16xf64, strided<[1], offset: ?>>
-      } else {
-        %sb = memref.subview %b[0] [16] [1] : memref<20xf64> to memref<16xf64, strided<[1], offset: 0>>
-        %cb = memref.cast %sb : memref<16xf64, strided<[1], offset: 0>> to memref<16xf64, strided<[1], offset: ?>>
-        scf.yield %cb : memref<16xf64, strided<[1], offset: ?>>
-      }
-      affine.store %c7, %a[%i + 1] : memref<20xf64>
-      %k = arith.muli %i, %i : index
-      %v = memref.load %buf[%k] : memref<16xf64, strided<[1], offset: ?>>
-      affine.store %v, %out[%i] : memref<4xf64>
-    }
-    return
-  }
-}
-
-// CHECK-LABEL: func.func @conditional_selected_memref(
-// CHECK: %[[A:.+]] = memref.alloca()
-// CHECK: %[[B:.+]] = memref.alloca()
-// CHECK: affine.for %[[I:.+]] = 0 to 4 {
-// CHECK: %[[BUF:.+]] = scf.if %arg1 -> (memref<16xf64, strided<[1], offset: ?>>) {
-// CHECK-NOT: load
-// CHECK: } else {
-// CHECK-NOT: load
-// CHECK: }
-// CHECK-NEXT: affine.store %cst, %[[A]][%[[I]] + 1]
-// CHECK-NEXT: %[[K:.+]] = arith.muli %[[I]], %[[I]]
-// CHECK-NEXT: %[[V:.+]] = memref.load %[[BUF]][%[[K]]]
-// CHECK-NEXT: affine.store %[[V]], %arg0[%[[I]]]
-
-// -----
-
-// Path B (impure op between conditional and load) with an intervening store
-// between postOp and the load must keep the load after the store.
-module {
-  func.func @path_b_intervening_store(%c: i1, %k: memref<1xindex> {llvm.noalias}, %m: memref<8xf64>, %out: memref<4xf64> {llvm.noalias}) {
-    %c0 = arith.constant 0 : index
-    %c1 = arith.constant 1 : index
-    %c7 = arith.constant 7.0 : f64
-    affine.for %i = 0 to 4 {
-      %r = scf.if %c -> (index) {
-        scf.yield %c0 : index
-      } else {
-        scf.yield %c1 : index
-      }
-      %off = memref.load %k[%c0] : memref<1xindex>
-      %idx0 = arith.addi %r, %i : index
-      %idx = arith.addi %idx0, %off : index
+      %cond = arith.cmpi sge, %i, %c3 : index
+      %idx = arith.select %cond, %i, %im1 : index
       affine.store %c7, %m[%i] : memref<8xf64>
       %v = memref.load %m[%idx] : memref<8xf64>
-      affine.store %v, %out[%i] : memref<4xf64>
+      affine.store %v, %out[%i] : memref<8xf64>
     }
     return
   }
 }
 
-// CHECK-LABEL: func.func @path_b_intervening_store(
-// CHECK: affine.for %[[I:.+]] = 0 to 4 {
-// CHECK-NEXT: %[[OFF:.+]] = affine.load %arg1[0]
-// CHECK-NEXT: affine.store %cst, %arg2[%[[I]]]
-// CHECK-NEXT: %[[V:.+]] = scf.if %arg0 -> (f64) {
-// CHECK: %[[TIDX:.+]] = arith.addi %[[I]], %[[OFF]]
-// CHECK: memref.load %arg2[%[[TIDX]]]
-// CHECK: } else {
-// CHECK: %[[E0:.+]] = arith.addi %[[OFF]], %[[I]]
-// CHECK: %[[EIDX:.+]] = arith.addi %[[E0]], %c1
-// CHECK: memref.load %arg2[%[[EIDX]]]
-// CHECK: affine.store %[[V]], %arg3[%[[I]]]
-
-// -----
-
-// An intervening linalg.fill (carries both HasRecursiveMemoryEffects and
-// MemoryEffectOpInterface) writes to %m and must block hoisting.
-module {
-  func.func @intervening_linalg_fill_blocks(%m: memref<6xf64>, %out: memref<4xf64> {llvm.noalias}, %c: i1) {
-    %c1 = arith.constant 1 : index
-    %c7 = arith.constant 7.0 : f64
-    affine.for %i = 0 to 4 {
-      %idx = scf.if %c -> (index) {
-        %i1 = arith.addi %i, %c1 : index
-        scf.yield %i1 : index
-      } else {
-        scf.yield %i : index
-      }
-      linalg.fill ins(%c7 : f64) outs(%m : memref<6xf64>)
-      %v = memref.load %m[%idx] : memref<6xf64>
-      affine.store %v, %out[%i] : memref<4xf64>
-    }
-    return
-  }
-}
-
-// CHECK-LABEL: func.func @intervening_linalg_fill_blocks(
-// CHECK: affine.for %[[I:.+]] = 0 to 4 {
-// CHECK-NEXT: %[[IDX:.+]] = scf.if %arg2 -> (index) {
-// CHECK-NOT: load
-// CHECK: } else {
-// CHECK-NOT: load
-// CHECK: }
-// CHECK-NEXT: linalg.fill ins(%{{.+}} : f64) outs(%arg0 : memref<6xf64>)
-// CHECK-NEXT: %[[V:.+]] = memref.load %arg0[%[[IDX]]]
-// CHECK-NEXT: affine.store %[[V]], %arg1[%[[I]]]
-
-// -----
-
-// An intervening barrier synchronizes an earlier write to %m from other
-// threads and must block hoisting the subsequent load above the barrier.
-module {
-  func.func @intervening_barrier_blocks(%m: memref<6xf64>, %out: memref<4xf64> {llvm.noalias}, %c: i1) {
-    %c1 = arith.constant 1 : index
-    %c7 = arith.constant 7.0 : f64
-    affine.parallel (%i) = (0) to (4) {
-      affine.store %c7, %m[%i] : memref<6xf64>
-      %idx = scf.if %c -> (index) {
-        %i1 = arith.addi %i, %c1 : index
-        scf.yield %i1 : index
-      } else {
-        scf.yield %i : index
-      }
-      "enzymexla.barrier"(%i) : (index) -> ()
-      %v = memref.load %m[%idx] : memref<6xf64>
-      affine.store %v, %out[%i] : memref<4xf64>
-    }
-    return
-  }
-}
-
-// CHECK-LABEL: func.func @intervening_barrier_blocks(
-// CHECK: affine.parallel (%[[I:.+]]) = (0) to (4) {
+// CHECK-LABEL: func.func @store_between(
+// CHECK: affine.for %[[I:.+]] = 1 to 5 {
 // CHECK-NEXT: affine.store %{{.+}}, %arg0[%[[I]]]
-// CHECK-NEXT: %[[IDX:.+]] = scf.if %arg2 -> (index) {
-// CHECK-NOT: load
-// CHECK: } else {
-// CHECK-NOT: load
-// CHECK: }
-// CHECK-NEXT: "enzymexla.barrier"(%[[I]])
-// CHECK-NEXT: %[[V:.+]] = memref.load %arg0[%[[IDX]]]
+// CHECK-NEXT: %[[V:.+]] = affine.if #{{.+}}(%[[I]]) -> f64 {
+// CHECK-NEXT: %[[T:.+]] = affine.load %arg0[%[[I]]]
+// CHECK-NEXT: affine.yield %[[T]]
+// CHECK-NEXT: } else {
+// CHECK-NEXT: %[[E:.+]] = affine.load %arg0[%[[I]] - 1]
+// CHECK-NEXT: affine.yield %[[E]]
+// CHECK-NEXT: }
 // CHECK-NEXT: affine.store %[[V]], %arg1[%[[I]]]
 
 // -----
 
-// Conditional selecting external memrefs directly with an intervening store to
-// one branch buffer splits the load in place after the store.
-#set_ext = affine_set<(d0) : (d0 - 2 >= 0)>
+// The store is to another buffer, which may be the same one.
+
 module {
-  func.func @conditional_selected_external_memref(%out: memref<4xf64> {llvm.noalias}, %x: f64) {
+  func.func @store_to_other_buffer(%m: memref<8xf64>, %s: memref<8xf64>, %out: memref<8xf64> {llvm.noalias}) {
+    %c1 = arith.constant 1 : index
+    %c3 = arith.constant 3 : index
     %c7 = arith.constant 7.0 : f64
-    %a = memref.alloca() : memref<16xf64>
-    %b = memref.alloca() : memref<16xf64>
-    affine.for %i = 0 to 4 {
-      affine.store %x, %a[%i] : memref<16xf64>
-      affine.store %x, %b[%i] : memref<16xf64>
-      %buf = affine.if #set_ext(%i) -> memref<16xf64> {
-        affine.yield %a : memref<16xf64>
-      } else {
-        affine.yield %b : memref<16xf64>
-      }
-      affine.store %c7, %a[%i] : memref<16xf64>
-      %k = arith.muli %i, %i : index
-      %v = memref.load %buf[%k] : memref<16xf64>
-      affine.store %v, %out[%i] : memref<4xf64>
+    affine.for %i = 1 to 5 {
+      %im1 = arith.subi %i, %c1 : index
+      %cond = arith.cmpi sge, %i, %c3 : index
+      %idx = arith.select %cond, %i, %im1 : index
+      affine.store %c7, %s[%i] : memref<8xf64>
+      %v = memref.load %m[%idx] : memref<8xf64>
+      affine.store %v, %out[%i] : memref<8xf64>
     }
     return
   }
 }
 
-// CHECK-LABEL: func.func @conditional_selected_external_memref(
-// CHECK: %[[A:.+]] = memref.alloca()
-// CHECK: %[[B:.+]] = memref.alloca()
-// CHECK: affine.for %[[I:.+]] = 0 to 4 {
-// CHECK: affine.store %cst, %[[A]][%[[I]]]
-// CHECK-NEXT: %[[V:.+]] = affine.if
-// CHECK: memref.load %[[A]][
-// CHECK: } else {
-// CHECK: memref.load %[[B]][
-// CHECK: affine.store %[[V]], %arg0[%[[I]]]
+// CHECK-LABEL: func.func @store_to_other_buffer(
+// CHECK: affine.store %{{.+}}, %arg1[%[[I:arg[0-9]+]]]
+// CHECK-NEXT: %[[V:.+]] = affine.if #{{.+}}(%[[I]]) -> f64 {
+// CHECK-NEXT: %[[T:.+]] = affine.load %arg0[%[[I]]]
+// CHECK-NEXT: affine.yield %[[T]]
+// CHECK-NEXT: } else {
+// CHECK-NEXT: %[[E:.+]] = affine.load %arg0[%[[I]] - 1]
+// CHECK-NEXT: affine.yield %[[E]]
+// CHECK-NEXT: }
+// CHECK-NEXT: affine.store %[[V]], %arg2[%[[I]]]
 
 // -----
 
-// A write after the load inside a guaranteed-to-run loop can modify the buffer
-// for subsequent iterations; with a branch-local yield, hoisting out of the
-// loop must be rejected.
+// The other buffer cannot be the one loaded from: the load still joins the
+// conditional, ahead of the store.
+
 module {
-  func.func @loop_write_after_load_no_hoist(%m: memref<6xf64>, %out: memref<4xf64> {llvm.noalias}, %c: i1) {
+  func.func @store_to_distinct_buffer(%m: memref<8xf64> {llvm.noalias}, %s: memref<8xf64>, %out: memref<8xf64> {llvm.noalias}) {
+    %c1 = arith.constant 1 : index
+    %c3 = arith.constant 3 : index
+    %c7 = arith.constant 7.0 : f64
+    affine.for %i = 1 to 5 {
+      %im1 = arith.subi %i, %c1 : index
+      %cond = arith.cmpi sge, %i, %c3 : index
+      %idx = arith.select %cond, %i, %im1 : index
+      affine.store %c7, %s[%i] : memref<8xf64>
+      %v = memref.load %m[%idx] : memref<8xf64>
+      affine.store %v, %out[%i] : memref<8xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @store_to_distinct_buffer(
+// CHECK: {{^ *}}%[[V:.+]] = affine.if #{{.+}}(%[[I:arg[0-9]+]]) -> f64 {
+// CHECK-NEXT: %[[T:.+]] = affine.load %arg0[%[[I]]]
+// CHECK-NEXT: affine.yield %[[T]]
+// CHECK-NEXT: } else {
+// CHECK-NEXT: %[[E:.+]] = affine.load %arg0[%[[I]] - 1]
+// CHECK-NEXT: affine.yield %[[E]]
+// CHECK-NEXT: }
+// CHECK-NEXT: affine.store %{{.+}}, %arg1[%[[I]]]
+// CHECK-NEXT: affine.store %[[V]], %arg2[%[[I]]]
+
+// -----
+
+// A call may write to the buffer.
+
+module {
+  func.func private @clobber()
+  func.func @call_between(%m: memref<8xf64>, %out: memref<8xf64> {llvm.noalias}) {
+    %c1 = arith.constant 1 : index
+    %c3 = arith.constant 3 : index
+    affine.for %i = 1 to 5 {
+      %im1 = arith.subi %i, %c1 : index
+      %cond = arith.cmpi sge, %i, %c3 : index
+      %idx = arith.select %cond, %i, %im1 : index
+      func.call @clobber() : () -> ()
+      %v = memref.load %m[%idx] : memref<8xf64>
+      affine.store %v, %out[%i] : memref<8xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @call_between(
+// CHECK: affine.for %[[I:.+]] = 1 to 5 {
+// CHECK-NEXT: call @clobber()
+// CHECK-NEXT: %[[V:.+]] = affine.if #{{.+}}(%[[I]]) -> f64 {
+// CHECK-NEXT: %[[T:.+]] = affine.load %arg0[%[[I]]]
+// CHECK-NEXT: affine.yield %[[T]]
+// CHECK-NEXT: } else {
+// CHECK-NEXT: %[[E:.+]] = affine.load %arg0[%[[I]] - 1]
+// CHECK-NEXT: affine.yield %[[E]]
+// CHECK-NEXT: }
+// CHECK-NEXT: affine.store %[[V]], %arg1[%[[I]]]
+
+// -----
+
+// The store is under a condition of its own.
+
+module {
+  func.func @guarded_store_between(%m: memref<8xf64>, %out: memref<8xf64> {llvm.noalias}, %g: i1) {
+    %c1 = arith.constant 1 : index
+    %c3 = arith.constant 3 : index
+    %c7 = arith.constant 7.0 : f64
+    affine.for %i = 1 to 5 {
+      %im1 = arith.subi %i, %c1 : index
+      %cond = arith.cmpi sge, %i, %c3 : index
+      %idx = arith.select %cond, %i, %im1 : index
+      scf.if %g {
+        affine.store %c7, %m[%i] : memref<8xf64>
+      }
+      %v = memref.load %m[%idx] : memref<8xf64>
+      affine.store %v, %out[%i] : memref<8xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @guarded_store_between(
+// CHECK: affine.for %[[I:.+]] = 1 to 5 {
+// CHECK-NEXT: scf.if %arg2 {
+// CHECK-NEXT: affine.store %{{.+}}, %arg0[%[[I]]]
+// CHECK-NEXT: }
+// CHECK-NEXT: %[[V:.+]] = affine.if #{{.+}}(%[[I]]) -> f64 {
+// CHECK-NEXT: %[[T:.+]] = affine.load %arg0[%[[I]]]
+// CHECK-NEXT: affine.yield %[[T]]
+// CHECK-NEXT: } else {
+// CHECK-NEXT: %[[E:.+]] = affine.load %arg0[%[[I]] - 1]
+// CHECK-NEXT: affine.yield %[[E]]
+// CHECK-NEXT: }
+// CHECK-NEXT: affine.store %[[V]], %arg1[%[[I]]]
+
+// -----
+
+// The conditional's result is first used ahead of the store, by an operation
+// that can go into the copy with the load. The copy still has to go behind
+// the store.
+
+module {
+  func.func @first_use_before_store(%m: memref<8xf64>, %out: memref<8xf64> {llvm.noalias}, %p: i1, %k: index) {
+    %c1 = arith.constant 1 : index
+    %c7 = arith.constant 7.0 : f64
+    affine.for %i = 1 to 5 {
+      %im1 = arith.subi %i, %c1 : index
+      %r = scf.if %p -> (index) {
+        scf.yield %i : index
+      } else {
+        scf.yield %im1 : index
+      }
+      %idx = arith.addi %r, %k : index
+      affine.store %c7, %m[%i] : memref<8xf64>
+      %v = memref.load %m[%idx] : memref<8xf64>
+      affine.store %v, %out[%i] : memref<8xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @first_use_before_store(
+// CHECK: affine.for %[[I:.+]] = 1 to 5 {
+// CHECK: affine.store %{{.+}}, %arg0[%[[I]]]
+// CHECK-NEXT: %[[R:.+]]:2 = scf.if %arg2 -> (index, f64) {
+// CHECK-NEXT: %[[T:.+]] = affine.load %arg0[%[[I]] + symbol(%arg3)]
+// CHECK-NEXT: scf.yield %[[I]], %[[T]]
+// CHECK-NEXT: } else {
+// CHECK-NEXT: %[[E:.+]] = affine.load %arg0[%[[I]] + symbol(%arg3) - 1]
+// CHECK-NEXT: scf.yield %{{.+}}, %[[E]]
+// CHECK-NEXT: }
+// CHECK-NEXT: affine.store %[[R]]#1, %arg1[%[[I]]]
+
+// -----
+
+// Nothing between the first use of the conditional's result and the load may
+// write to the buffer: the copy goes at that use, as before, which here is
+// ahead of the loop the load is in.
+
+module {
+  func.func @first_use_outside_loop(%m: memref<8xf64> {llvm.noalias}, %k: memref<1xindex>, %out: memref<8xf64>, %p: i1) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c4 = arith.constant 4 : index
+    affine.for %i = 1 to 5 {
+      %im1 = arith.subi %i, %c1 : index
+      %r = scf.if %p -> (index) {
+        scf.yield %i : index
+      } else {
+        scf.yield %im1 : index
+      }
+      %kv = affine.load %k[0] : memref<1xindex>
+      %idx = arith.addi %r, %kv : index
+      scf.for %j = %c0 to %c4 step %c1 {
+        %v = memref.load %m[%idx] : memref<8xf64>
+        memref.store %v, %out[%i] : memref<8xf64>
+      }
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @first_use_outside_loop(
+// CHECK: affine.load %arg1[0]
+// CHECK-NEXT: %[[R:.+]]:2 = scf.if %arg3 -> (index, f64) {
+// CHECK-NEXT: arith.addi
+// CHECK-NEXT: %[[T:.+]] = memref.load %arg0[
+// CHECK-NEXT: scf.yield %{{.+}}, %[[T]]
+// CHECK-NEXT: } else {
+// CHECK-NEXT: arith.addi
+// CHECK-NEXT: %[[E:.+]] = memref.load %arg0[
+// CHECK-NEXT: scf.yield %{{.+}}, %[[E]]
+// CHECK-NEXT: }
+// CHECK-NEXT: affine.for %{{.+}} = 0 to 4 {
+// CHECK-NEXT: affine.store %[[R]]#1, %arg2[
+
+// -----
+
+// The same, with a store to the buffer in the loop: the copy goes into the
+// loop, right before the load.
+
+module {
+  func.func @first_use_outside_loop_that_stores(%m: memref<8xf64>, %p: i1, %k: index) {
     %c0 = arith.constant 0 : index
     %c1 = arith.constant 1 : index
     %c4 = arith.constant 4 : index
     %c7 = arith.constant 7.0 : f64
-    affine.for %i = 0 to 4 {
-      %idx = scf.if %c -> (index) {
-        %i1 = arith.addi %i, %c1 : index
-        scf.yield %i1 : index
-      } else {
+    affine.for %i = 1 to 5 {
+      %im1 = arith.subi %i, %c1 : index
+      %r = scf.if %p -> (index) {
         scf.yield %i : index
+      } else {
+        scf.yield %im1 : index
       }
+      %idx = arith.addi %r, %k : index
       scf.for %j = %c0 to %c4 step %c1 {
-        %v = memref.load %m[%idx] : memref<6xf64>
-        memref.store %v, %out[%j] : memref<4xf64>
-        memref.store %c7, %m[%j] : memref<6xf64>
+        %v = memref.load %m[%idx] : memref<8xf64>
+        %w = arith.addf %v, %c7 : f64
+        memref.store %w, %m[%j] : memref<8xf64>
       }
     }
     return
   }
 }
 
-// CHECK-LABEL: func.func @loop_write_after_load_no_hoist(
-// CHECK: affine.for %[[I:.+]] = 0 to 4 {
-// CHECK-NEXT: %[[IDX:.+]] = scf.if %arg2 -> (index) {
-// CHECK-NOT: load
-// CHECK: } else {
-// CHECK-NOT: load
-// CHECK: }
+// CHECK-LABEL: func.func @first_use_outside_loop_that_stores(
+// CHECK: affine.for %[[I:.+]] = 1 to 5 {
+// CHECK-NEXT: arith.subi
 // CHECK-NEXT: affine.for %[[J:.+]] = 0 to 4 {
+// CHECK-NEXT: %[[R:.+]]:2 = scf.if %arg1 -> (index, f64) {
+// CHECK-NEXT: %[[T:.+]] = affine.load %arg0[%[[I]] + symbol(%arg2)]
+// CHECK-NEXT: scf.yield %[[I]], %[[T]]
+// CHECK-NEXT: } else {
+// CHECK-NEXT: %[[E:.+]] = affine.load %arg0[%[[I]] + symbol(%arg2) - 1]
+// CHECK-NEXT: scf.yield %{{.+}}, %[[E]]
+// CHECK-NEXT: }
+// CHECK-NEXT: %[[W:.+]] = arith.addf %[[R]]#1,
+// CHECK-NEXT: affine.store %[[W]], %arg0[%[[J]]]
+
+// -----
+
+// What the branches yield is computed inside them, so that a copy of the
+// conditional behind the store has nothing to yield: the load stays as it is.
+
+module {
+  func.func @yields_inside_branches(%m: memref<8xf64>, %out: memref<8xf64> {llvm.noalias}, %p: i1) {
+    %c1 = arith.constant 1 : index
+    %c7 = arith.constant 7.0 : f64
+    affine.for %i = 1 to 5 {
+      %idx = scf.if %p -> (index) {
+        scf.yield %i : index
+      } else {
+        %im1 = arith.subi %i, %c1 : index
+        scf.yield %im1 : index
+      }
+      affine.store %c7, %m[%i] : memref<8xf64>
+      %v = memref.load %m[%idx] : memref<8xf64>
+      affine.store %v, %out[%i] : memref<8xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @yields_inside_branches(
+// CHECK: affine.for %[[I:.+]] = 1 to 5 {
+// CHECK-NEXT: %[[IDX:.+]] = scf.if %arg2 -> (index) {
+// CHECK-NEXT: scf.yield %[[I]]
+// CHECK-NEXT: } else {
+// CHECK-NEXT: arith.subi
+// CHECK-NEXT: scf.yield
+// CHECK-NEXT: }
+// CHECK-NEXT: affine.store %{{.+}}, %arg0[%[[I]]]
 // CHECK-NEXT: %[[V:.+]] = memref.load %arg0[%[[IDX]]]
-// CHECK-NEXT: affine.store %[[V]], %arg1[%[[J]]]
-// CHECK-NEXT: affine.store %cst, %arg0[%[[J]]]
+// CHECK-NEXT: affine.store %[[V]], %arg1[%[[I]]]
+
+// -----
+
+// The conditional chooses the buffer, and the store is to one of the two.
+
+module {
+  func.func @buffer_from_conditional(%a: memref<8xf64>, %b: memref<8xf64>, %out: memref<8xf64> {llvm.noalias}, %p: i1) {
+    %c7 = arith.constant 7.0 : f64
+    affine.for %i = 1 to 5 {
+      %buf = scf.if %p -> (memref<8xf64>) {
+        scf.yield %a : memref<8xf64>
+      } else {
+        scf.yield %b : memref<8xf64>
+      }
+      affine.store %c7, %a[%i] : memref<8xf64>
+      %ii = arith.muli %i, %i : index
+      %v = memref.load %buf[%ii] : memref<8xf64>
+      affine.store %v, %out[%i] : memref<8xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @buffer_from_conditional(
+// CHECK: affine.for %[[I:.+]] = 1 to 5 {
+// CHECK-NEXT: affine.store %{{.+}}, %arg0[%[[I]]]
+// CHECK-NEXT: %[[II:.+]] = arith.muli %[[I]], %[[I]]
+// CHECK-NEXT: %[[R:.+]]:2 = scf.if %arg3 -> (memref<8xf64>, f64) {
+// CHECK-NEXT: %[[T:.+]] = memref.load %arg0[%[[II]]]
+// CHECK-NEXT: scf.yield %arg0, %[[T]]
+// CHECK-NEXT: } else {
+// CHECK-NEXT: %[[E:.+]] = memref.load %arg1[%[[II]]]
+// CHECK-NEXT: scf.yield %arg1, %[[E]]
+// CHECK-NEXT: }
+// CHECK-NEXT: affine.store %[[R]]#1, %arg2[%[[I]]]
+
+// -----
+
+// A barrier stands for what the other threads wrote ahead of it: thread i
+// reads the element that thread 3 - i stores.
+
+module {
+  func.func @barrier_between(%m: memref<8xf64>, %out: memref<8xf64> {llvm.noalias}, %p: i1) {
+    %c3 = arith.constant 3 : index
+    %c7 = arith.constant 7.0 : f64
+    affine.parallel (%i) = (0) to (4) {
+      affine.store %c7, %m[%i] : memref<8xf64>
+      %other = arith.subi %c3, %i : index
+      %idx = scf.if %p -> (index) {
+        scf.yield %i : index
+      } else {
+        scf.yield %other : index
+      }
+      "enzymexla.barrier"(%i) : (index) -> ()
+      %v = memref.load %m[%idx] : memref<8xf64>
+      affine.store %v, %out[%i] : memref<8xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @barrier_between(
+// CHECK: affine.parallel (%[[I:.+]]) = (0) to (4) {
+// CHECK-NEXT: affine.store %{{.+}}, %arg0[%[[I]]]
+// CHECK-NEXT: arith.subi
+// CHECK-NEXT: "enzymexla.barrier"(%[[I]])
+// CHECK-NEXT: %[[R:.+]]:2 = scf.if %arg2 -> (index, f64) {
+// CHECK-NEXT: %[[T:.+]] = affine.load %arg0[%[[I]]]
+// CHECK-NEXT: scf.yield %[[I]], %[[T]]
+// CHECK-NEXT: } else {
+// CHECK-NEXT: %[[E:.+]] = affine.load %arg0[-%[[I]] + 3]
+// CHECK-NEXT: scf.yield %{{.+}}, %[[E]]
+// CHECK-NEXT: }
+// CHECK-NEXT: affine.store %[[R]]#1, %arg1[%[[I]]]

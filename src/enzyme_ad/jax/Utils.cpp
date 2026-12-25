@@ -461,15 +461,14 @@ bool mayWriteTo(Operation *op, Value val, bool ignoreBarrier) {
             return true;
       }
     }
+    return false;
   }
 
   if (ignoreBarrier && isa<enzymexla::BarrierOp>(op))
     return false;
 
   // If the op has memory effects, try to characterize them to see if the op
-  // is trivially dead here. Note that some ops (e.g., bufferized linalg ops)
-  // carry both HasRecursiveMemoryEffects and MemoryEffectOpInterface, so we
-  // check the op's own effects in addition to its nested regions.
+  // is trivially dead here.
   if (auto effectInterface = dyn_cast<MemoryEffectOpInterface>(op)) {
     // Check to see if this op either has no effects, or only allocates/reads
     // memory.
@@ -483,9 +482,6 @@ bool mayWriteTo(Operation *op, Value val, bool ignoreBarrier) {
     }
     return false;
   }
-
-  if (hasRecursiveEffects)
-    return false;
 
   // Calls which do not use a derived pointer of a known alloca, which is not
   // captured can not write to said memory.

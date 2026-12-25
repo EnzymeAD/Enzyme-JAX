@@ -80,10 +80,13 @@ module {
 
 // The load's parent is a single-block loop, but the conditional sits outside
 // it: the loop still decides whether and how often the load runs, so lifting
-// the load beside the conditional is not unconditional execution either.
+// the load beside the conditional is not unconditional execution either. (The
+// store in the loop cannot be to the buffer the load reads; one that could
+// sends the load to a copy of the conditional inside the loop, as in
+// @looped_const_aliasing.)
 
 module {
-  func.func @looped(%m: memref<?xi32>, %out: memref<?xi32, 3>, %n: index, %s: i32) {
+  func.func @looped(%m: memref<?xi32> {llvm.noalias}, %out: memref<?xi32, 3>, %n: index, %s: i32) {
     %c0 = arith.constant 0 : index
     %c1 = arith.constant 1 : index
     %c2_i32 = arith.constant 2 : i32
@@ -118,9 +121,10 @@ module {
 
 // -----
 
-// Same shape, but the loop provably runs at least one iteration and the
-// loaded buffer cannot alias the store target: reaching the loop's parent
-// block still means reaching the load, so the lift is sound and fires.
+// Same shape, but the loop provably runs at least one iteration, and the store
+// in it cannot be to the buffer the load reads: reaching the loop's parent
+// block still means reaching the load, and the load reads the same value there,
+// so the lift is sound and fires.
 
 module {
   func.func @looped_const(%m: memref<?xi32> {llvm.noalias}, %out: memref<?xi32, 3>, %s: i32) {
@@ -158,9 +162,9 @@ module {
 
 // -----
 
-// Without llvm.noalias, the store to %out inside the loop may alias %m across
-// iterations, so the load must not be hoisted out of the loop; instead it
-// splits in place inside the loop body.
+// Here the store in the loop may be to the buffer the load reads, so that the
+// load reads something else on each iteration: it stays in the loop, in a copy
+// of the conditional.
 
 module {
   func.func @looped_const_aliasing(%m: memref<?xi32>, %out: memref<?xi32, 3>, %s: i32) {
@@ -188,11 +192,11 @@ module {
 }
 
 // CHECK-LABEL: func.func @looped_const_aliasing(
-// CHECK-NOT: affine.load
-// CHECK: affine.for
-// CHECK: affine.if
-// CHECK: %[[VT:.+]] = affine.load %arg0[
-// CHECK: affine.store %[[VT]], %arg1[
-// CHECK: } else {
-// CHECK: %[[VE:.+]] = affine.load %arg0[
-// CHECK: affine.store %[[VE]], %arg1[
+// CHECK: affine.parallel (%[[Y:.+]]) = (0) to (4) {
+// CHECK-NEXT: affine.for %{{.+}} = 0 to 4 {
+// CHECK-NEXT: affine.if #{{.+}}(%[[Y]]) {
+// CHECK-NEXT: %[[T:.+]] = affine.load %arg0[
+// CHECK-NEXT: affine.store %[[T]], %arg1[%[[Y]]]
+// CHECK-NEXT: } else {
+// CHECK-NEXT: %[[E:.+]] = affine.load %arg0[
+// CHECK-NEXT: affine.store %[[E]], %arg1[%[[Y]] - 2]

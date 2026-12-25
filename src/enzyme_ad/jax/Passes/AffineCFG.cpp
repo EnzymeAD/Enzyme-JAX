@@ -6725,95 +6725,18 @@ static bool guaranteedAtLeastOneIteration(Operation *op) {
   return true;
 }
 
-// Returns true if any operation that may execute after `destOp` and before
-// `loadOp` (including any operation inside a loop that `loadOp` is hoisted out
-// of) may write to any buffer in `memrefs`.
-static bool mayWriteBetween(Operation *destOp, Operation *loadOp,
-                            ValueRange memrefs) {
-  Block *destBlock = destOp->getBlock();
-  Operation *cur = loadOp;
-  while (cur && cur->getBlock() != destBlock) {
-    Operation *parentOp = cur->getParentOp();
-    if (!parentOp || parentOp->getNumRegions() != 1 ||
-        !parentOp->getRegion(0).hasOneBlock())
+// Whether an operation that runs after `dest` and before `load` may write to
+// the buffer `load` reads. `dest` dominates `load`. A loop that holds `load`
+// and not `dest` counts with its whole body: moving `load` to `dest` takes it
+// ahead of every iteration.
+static bool mayWriteBetween(Operation *dest, memref::LoadOp load) {
+  Operation *cur = load;
+  while (cur && cur->getBlock() != dest->getBlock())
+    cur = cur->getParentOp();
+  for (; cur != dest; cur = cur->getPrevNode())
+    if (!cur || mlir::enzyme::mayWriteTo(cur, load.getMemRef()))
       return true;
-    // Hoisting `loadOp` out of `parentOp` moves it before every iteration of
-    // `parentOp`, so a write anywhere in `parentOp` (even after `cur`) can
-    // affect subsequent iterations.
-    for (Operation &op : *cur->getBlock()) {
-      if (&op == cur)
-        continue;
-      for (Value memref : memrefs)
-        if (mlir::enzyme::mayWriteTo(&op, memref))
-          return true;
-    }
-    cur = parentOp;
-  }
-  if (!cur)
-    return true;
-  if (destOp == cur)
-    return false;
-  if (!destOp->isBeforeInBlock(cur))
-    return true;
-  for (Operation *op = destOp->getNextNode(); op && op != cur;
-       op = op->getNextNode()) {
-    for (Value memref : memrefs)
-      if (mlir::enzyme::mayWriteTo(op, memref))
-        return true;
-  }
   return false;
-}
-
-// Returns true if every BlockArgument operand referenced by `ops` (including
-// ops inside any nested regions) dominates `point`.
-static bool allBlockArgsDominate(ArrayRef<Operation *> ops, Operation *point,
-                                 DominanceInfo &dominance) {
-  SmallVector<Operation *> worklist(ops.begin(), ops.end());
-  while (!worklist.empty()) {
-    Operation *cur = worklist.pop_back_val();
-    for (Value operand : cur->getOperands()) {
-      if (auto ba = dyn_cast<BlockArgument>(operand)) {
-        if (!dominance.dominates(ba, point))
-          return false;
-      }
-    }
-    for (Region &region : cur->getRegions())
-      for (Block &block : region)
-        for (Operation &nested : block)
-          worklist.push_back(&nested);
-  }
-  return true;
-}
-
-// Collects every result index of `conditional` referenced by `ops` (including
-// ops inside any nested regions) or `loadOp`, and verifies that both branch
-// yields for each referenced result are defined outside `conditional`.
-static bool collectNeededConditionalResults(ArrayRef<Operation *> ops,
-                                            Operation *loadOp,
-                                            Operation *conditional,
-                                            SetVector<int> &resultsNeeded) {
-  Operation *trueYld = conditional->getRegion(0).front().getTerminator();
-  Operation *falseYld = conditional->getRegion(1).front().getTerminator();
-  SmallVector<Operation *> worklist(ops.begin(), ops.end());
-  worklist.push_back(loadOp);
-  while (!worklist.empty()) {
-    Operation *cur = worklist.pop_back_val();
-    for (Value operand : cur->getOperands()) {
-      auto ores = dyn_cast<OpResult>(operand);
-      if (!ores || ores.getOwner() != conditional)
-        continue;
-      unsigned rnum = ores.getResultNumber();
-      if (!definedOutside(trueYld->getOperand(rnum), conditional) ||
-          !definedOutside(falseYld->getOperand(rnum), conditional))
-        return false;
-      resultsNeeded.insert(rnum);
-    }
-    for (Region &region : cur->getRegions())
-      for (Block &block : region)
-        for (Operation &nested : block)
-          worklist.push_back(&nested);
-  }
-  return !resultsNeeded.empty();
 }
 
 class LiftMemrefRead : public OpRewritePattern<memref::LoadOp> {
@@ -6852,24 +6775,13 @@ public:
 
     SetVector<int> resultsNeeded;
     Operation *original_conditional = conditional;
-    Value baseMemref = enzyme::oputils::getBaseObject(loadOp.getMemRef());
-    SmallVector<Value> memrefs = {baseMemref};
-    if (auto ores = dyn_cast<OpResult>(baseMemref);
-        ores && ores.getOwner() == original_conditional) {
-      unsigned rnum = ores.getResultNumber();
-      memrefs.push_back(original_conditional->getRegion(0)
-                            .front()
-                            .getTerminator()
-                            ->getOperand(rnum));
-      memrefs.push_back(original_conditional->getRegion(1)
-                            .front()
-                            .getTerminator()
-                            ->getOperand(rnum));
-    }
-
-    bool reuseOriginal = false;
-    Operation *insertPoint = nullptr;
-    if (!llvm::all_of(toLift, isPure)) {
+    // The load joins the conditional itself only if the operations it takes
+    // along are all pure and nothing between the conditional and the load may
+    // write to its buffer. Otherwise it joins a copy of the conditional placed
+    // further down.
+    if (!llvm::all_of(toLift, isPure) || mayWriteBetween(conditional, loadOp)) {
+      auto trueYld = conditional->getRegion(0).front().getTerminator();
+      auto falseYld = conditional->getRegion(1).front().getTerminator();
       Operation *postOp = nullptr;
       for (auto op : toLift) {
         if (op == conditional)
@@ -6877,8 +6789,17 @@ public:
         for (auto operand : op->getOperands()) {
           if (auto ores = dyn_cast<OpResult>(operand)) {
             if (ores.getOwner() == conditional) {
-              if (postOp == nullptr || dominance.dominates(op, postOp))
+              if (postOp == nullptr)
                 postOp = op;
+              else if (dominance.dominates(op, postOp))
+                postOp = op;
+              auto rnum = ores.getResultNumber();
+              resultsNeeded.insert(rnum);
+              if (!definedOutside(trueYld->getOperand(rnum), conditional) ||
+                  !definedOutside(falseYld->getOperand(rnum), conditional)) {
+                return rewriter.notifyMatchFailure(
+                    loadOp, "non-pure operation on the path");
+              }
             }
           }
         }
@@ -6886,10 +6807,16 @@ public:
       if (!postOp) {
         for (auto operand : loadOp->getOperands()) {
           auto ores = dyn_cast<OpResult>(operand);
-          if (ores && ores.getOwner() == conditional) {
-            postOp = loadOp;
-            break;
-          }
+          if (!ores || ores.getOwner() != conditional)
+            continue;
+          postOp = loadOp;
+          auto rnum = ores.getResultNumber();
+          resultsNeeded.insert(rnum);
+          if (!definedOutside(trueYld->getOperand(rnum), conditional) ||
+              !definedOutside(falseYld->getOperand(rnum), conditional))
+            return rewriter.notifyMatchFailure(
+                loadOp, "conditional yields a value defined inside its "
+                        "branches, which the copy at the load cannot yield");
         }
       }
       if (!postOp)
@@ -6908,88 +6835,74 @@ public:
         return rewriter.notifyMatchFailure(
             loadOp, "non-pure operation on the path (V2)");
       }
-      insertPoint = mayWriteBetween(postOp, loadOp, memrefs)
-                        ? loadOp.getOperation()
-                        : postOp;
-      if (!allBlockArgsDominate(toLift, insertPoint, dominance)) {
-        return rewriter.notifyMatchFailure(
-            loadOp,
-            "block argument requirement not part dominating conditional");
+      for (auto op : toLift) {
+        for (auto operand : op->getOperands()) {
+          if (auto ba = dyn_cast<BlockArgument>(operand)) {
+            if (!dominance.dominates(ba, postOp)) {
+              return rewriter.notifyMatchFailure(
+                  loadOp, "block argument requirement not part dominating "
+                          "conditional");
+            }
+          }
+        }
       }
-      if (!collectNeededConditionalResults(toLift, loadOp, conditional,
-                                           resultsNeeded))
-        return rewriter.notifyMatchFailure(
-            loadOp, "conditional yields a value defined inside its branches, "
-                    "which the copy cannot yield");
+
+      SmallVector<std::unique_ptr<Region>> regions;
+      regions.emplace_back(new Region);
+      regions.emplace_back(new Region);
+      Block *tBlk = rewriter.createBlock(regions[0].get(), regions[0]->begin());
+      Block *fBlk = rewriter.createBlock(regions[1].get(), regions[1]->begin());
+      SmallVector<Value> trueResults, falseResults;
+      SmallVector<Type> types;
+      for (auto idx : resultsNeeded) {
+        trueResults.push_back(trueYld->getOperand(idx));
+        falseResults.push_back(falseYld->getOperand(idx));
+        types.push_back(trueYld->getOperand(idx).getType());
+      }
+
+      if (isa<scf::IfOp>(conditional)) {
+        rewriter.setInsertionPointToEnd(tBlk);
+        scf::YieldOp::create(rewriter, conditional->getLoc(), trueResults);
+        rewriter.setInsertionPointToEnd(fBlk);
+        scf::YieldOp::create(rewriter, conditional->getLoc(), falseResults);
+      } else {
+        rewriter.setInsertionPointToEnd(tBlk);
+        affine::AffineYieldOp::create(rewriter, conditional->getLoc(),
+                                      trueResults);
+        rewriter.setInsertionPointToEnd(fBlk);
+        affine::AffineYieldOp::create(rewriter, conditional->getLoc(),
+                                      falseResults);
+      }
+      // The copy goes where the conditional's results are first used, unless
+      // the load would move past a write to its buffer on the way there: then
+      // the load stays where it is and the copy goes right before it.
+      rewriter.setInsertionPoint(
+          mayWriteBetween(postOp, loadOp) ? loadOp.getOperation() : postOp);
+      auto conditional2 = rewriter.create(
+          conditional->getLoc(), conditional->getName().getIdentifier(),
+          conditional->getOperands(), types, conditional->getAttrs(),
+          BlockRange(), regions);
+      conditional = conditional2;
     } else {
       if (!outer->isAncestor(conditional))
         return rewriter.notifyMatchFailure(
             loadOp,
             "load's parent does not enclose the conditional, so the load may "
             "be guarded by control flow the conditional is not");
-      if (mayWriteBetween(conditional, loadOp, memrefs)) {
-        insertPoint = loadOp.getOperation();
-        if (!allBlockArgsDominate(toLift, insertPoint, dominance))
-          return rewriter.notifyMatchFailure(
-              loadOp,
-              "block argument requirement not part dominating conditional");
-        if (!collectNeededConditionalResults(toLift, loadOp, conditional,
-                                             resultsNeeded))
-          return rewriter.notifyMatchFailure(
-              loadOp, "intervening operation may write to the loaded buffer");
-      } else {
-        if (!allBlockArgsDominate(toLift, conditional, dominance))
-          return rewriter.notifyMatchFailure(
-              loadOp,
-              "block argument requirement not part dominating conditional");
-        reuseOriginal = true;
-        for (unsigned i = 0; i < conditional->getNumResults(); i++)
-          resultsNeeded.insert(i);
+      for (auto i = 0; i < conditional->getNumResults(); i++)
+        resultsNeeded.insert(i);
+
+      for (auto op : toLift) {
+        for (auto operand : op->getOperands()) {
+          if (auto ba = dyn_cast<BlockArgument>(operand)) {
+            if (!dominance.dominates(ba, conditional)) {
+              return rewriter.notifyMatchFailure(
+                  loadOp, "block argument requirement not part dominating "
+                          "conditional");
+            }
+          }
+        }
       }
-    }
-
-    if (!reuseOriginal) {
-      if (isa<affine::AffineIfOp>(original_conditional) &&
-          affine::getAffineScope(original_conditional) !=
-              affine::getAffineScope(insertPoint))
-        return rewriter.notifyMatchFailure(
-            loadOp, "cannot copy affine.if across AffineScope boundary");
-
-      SmallVector<std::unique_ptr<Region>> regions;
-      regions.emplace_back(new Region);
-      regions.emplace_back(new Region);
-      rewriter.createBlock(regions[0].get(), regions[0]->begin());
-      rewriter.createBlock(regions[1].get(), regions[1]->begin());
-      rewriter.setInsertionPoint(insertPoint);
-      Operation *newConditional = rewriter.create(
-          original_conditional->getLoc(),
-          original_conditional->getName().getIdentifier(),
-          original_conditional->getOperands(), loadOp->getResultTypes(),
-          original_conditional->getAttrs(), BlockRange(), regions);
-
-      for (unsigned blockNum = 0; blockNum < 2; ++blockNum) {
-        IRMapping mapping;
-        Operation *origTerm =
-            original_conditional->getRegion(blockNum).front().getTerminator();
-        for (int idx : resultsNeeded)
-          mapping.map(original_conditional->getResult(idx),
-                      origTerm->getOperand(idx));
-        rewriter.setInsertionPointToEnd(
-            &newConditional->getRegion(blockNum).front());
-        for (Operation *op : toLift)
-          rewriter.clone(*op, mapping);
-        Operation *clonedLoad = rewriter.clone(*loadOp.getOperation(), mapping);
-        if (isa<scf::IfOp>(original_conditional))
-          scf::YieldOp::create(rewriter, original_conditional->getLoc(),
-                               clonedLoad->getResults());
-        else
-          affine::AffineYieldOp::create(rewriter,
-                                        original_conditional->getLoc(),
-                                        clonedLoad->getResults());
-      }
-
-      rewriter.replaceOp(loadOp, newConditional->getResults());
-      return success();
     }
 
     auto cloneIntoBlock = [&](unsigned blockNum) {
