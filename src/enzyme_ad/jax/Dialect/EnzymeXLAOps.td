@@ -729,7 +729,8 @@ def GemmOp : EnzymeXLA_Op<"blas.gemm", [Pure, SameOperandsAndResultElementType]>
     TensorFloat:$beta,
     HLO_Tensor:$C,
     DefaultValuedAttr<EnzymeXLA_LapackTransposeAttr, "::mlir::enzymexla::LapackTranspose::none">:$transa,
-    DefaultValuedAttr<EnzymeXLA_LapackTransposeAttr, "::mlir::enzymexla::LapackTranspose::none">:$transb
+    DefaultValuedAttr<EnzymeXLA_LapackTransposeAttr, "::mlir::enzymexla::LapackTranspose::none">:$transb,
+    OptionalAttr<ArrayAttr>:$precision_config
   );
 
   let results = (outs
@@ -763,7 +764,8 @@ def SymmOp : EnzymeXLA_Op<"blas.symm", [Pure, SameOperandsAndResultElementType]>
     TensorFloat:$alpha,
     TensorFloat:$beta,
     EnzymeXLA_LapackSideAttr:$side,
-    EnzymeXLA_LapackUploAttr:$uplo
+    EnzymeXLA_LapackUploAttr:$uplo,
+    OptionalAttr<ArrayAttr>:$precision_config
   );
 
   let results = (outs
@@ -773,6 +775,8 @@ def SymmOp : EnzymeXLA_Op<"blas.symm", [Pure, SameOperandsAndResultElementType]>
   let assemblyFormat = [{
     $A `,` $B `,` $C `,` $alpha `,` $beta prop-dict attr-dict `:` functional-type(operands, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def SyrkOp: EnzymeXLA_Op<"blas.syrk", [Pure, SameOperandsAndResultElementType]> {
@@ -801,7 +805,8 @@ def SyrkOp: EnzymeXLA_Op<"blas.syrk", [Pure, SameOperandsAndResultElementType]> 
     TensorFloat:$beta,
     EnzymeXLA_LapackUploAttr:$uplo,
     EnzymeXLA_LapackUploAttr:$output_uplo,
-    DefaultValuedAttr<EnzymeXLA_LapackTransposeAttr, "::mlir::enzymexla::LapackTranspose::none">:$transpose
+    DefaultValuedAttr<EnzymeXLA_LapackTransposeAttr, "::mlir::enzymexla::LapackTranspose::none">:$transpose,
+    OptionalAttr<ArrayAttr>:$precision_config
   );
 
   let results = (outs
