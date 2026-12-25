@@ -1,5 +1,6 @@
 // RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(convert-parallel-to-gpu1)" | FileCheck %s
 // RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(convert-parallel-to-gpu1{block-size=256})" | FileCheck %s --check-prefix=BLOCK256
+// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(convert-parallel-to-gpu1{emit-alternatives=true})" | FileCheck %s --check-prefix=ALT
 
 // A reduction of the launch loop that is only accumulated into memory is
 // split with the loop: the threads of each block combine their values with
@@ -229,6 +230,141 @@ func.func @nested_reduction_large(%a: memref<4x128x4096xf32>, %rows: memref<138x
       }
       %row = arith.addi %j, %c5 : index
       %old = enzyme.atomic_rmw addf %r, %rows[%row] monotonic : (f32, memref<138xf32>) -> f32
+      scf.reduce
+    }
+    "enzymexla.polygeist_yield"() : () -> ()
+  }) : (index, index, index, index, index, index) -> index
+  return
+}
+
+// The grid has no dimension left for the part of the inner loop that a block
+// does not run, so the inner loop is serialized.
+
+// BLOCK256-LABEL: func.func @nested_reduction_too_many_dims(
+// BLOCK256:         gpu.launch
+// BLOCK256-NOT:       gpu.all_reduce
+// BLOCK256:           scf.for
+// BLOCK256:           enzyme.atomic_rmw addf
+// BLOCK256:           gpu.terminator
+func.func @nested_reduction_too_many_dims(%a: memref<100x128x8x4096xf32>, %rows: memref<100xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c8 = arith.constant 8 : index
+  %c100 = arith.constant 100 : index
+  %c128 = arith.constant 128 : index
+  %c4096 = arith.constant 4096 : index
+  %init = arith.constant 0.000000e+00 : f32
+  %0 = "enzymexla.gpu_wrapper"(%c1, %c1, %c1, %c1, %c1, %c1) ({
+    scf.parallel (%i, %j, %l) = (%c0, %c0, %c0) to (%c100, %c128, %c8) step (%c1, %c1, %c1) {
+      %r = scf.parallel (%k) = (%c0) to (%c4096) step (%c1) init (%init) -> f32 {
+        %v = memref.load %a[%i, %j, %l, %k] : memref<100x128x8x4096xf32>
+        scf.reduce(%v : f32) {
+        ^bb0(%x: f32, %y: f32):
+          %s = arith.addf %x, %y : f32
+          scf.reduce.return %s : f32
+        }
+      }
+      %old = enzyme.atomic_rmw addf %r, %rows[%i] monotonic : (f32, memref<100xf32>) -> f32
+      scf.reduce
+    }
+    "enzymexla.polygeist_yield"() : () -> ()
+  }) : (index, index, index, index, index, index) -> index
+  return
+}
+
+// The inner loop reads the row, which must not change until it is done.
+
+// BLOCK256-LABEL: func.func @nested_reduction_reads_row(
+// BLOCK256:         gpu.launch
+// BLOCK256-NOT:       gpu.all_reduce
+// BLOCK256:           scf.for
+// BLOCK256:           enzyme.atomic_rmw addf
+// BLOCK256:           gpu.terminator
+func.func @nested_reduction_reads_row(%a: memref<100x4096xf32>, %rows: memref<100xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c100 = arith.constant 100 : index
+  %c4096 = arith.constant 4096 : index
+  %init = arith.constant 0.000000e+00 : f32
+  %0 = "enzymexla.gpu_wrapper"(%c1, %c1, %c1, %c1, %c1, %c1) ({
+    scf.parallel (%i) = (%c0) to (%c100) step (%c1) {
+      %r = scf.parallel (%k) = (%c0) to (%c4096) step (%c1) init (%init) -> f32 {
+        %v = memref.load %a[%i, %k] : memref<100x4096xf32>
+        %w = memref.load %rows[%i] : memref<100xf32>
+        %p = arith.mulf %v, %w : f32
+        scf.reduce(%p : f32) {
+        ^bb0(%x: f32, %y: f32):
+          %s = arith.addf %x, %y : f32
+          scf.reduce.return %s : f32
+        }
+      }
+      %old = enzyme.atomic_rmw addf %r, %rows[%i] monotonic : (f32, memref<100xf32>) -> f32
+      scf.reduce
+    }
+    "enzymexla.polygeist_yield"() : () -> ()
+  }) : (index, index, index, index, index, index) -> index
+  return
+}
+
+// The reduced value is an induction variable of the inner loop, and an index,
+// which gpu.all_reduce does not take.
+
+// BLOCK256-LABEL: func.func @nested_reduction_induction_variable(
+// BLOCK256:         gpu.launch
+// BLOCK256:           %[[K:.+]] = gpu.thread_id x
+// BLOCK256:           %[[V:.+]] = arith.index_cast %[[K]] : index to i64
+// BLOCK256:           %[[R:.+]] = gpu.all_reduce add %[[V]] uniform
+// BLOCK256:           %[[SUM:.+]] = arith.index_cast %[[R]] : i64 to index
+// BLOCK256:           enzyme.atomic_rmw addi %[[SUM]]
+// BLOCK256:           gpu.terminator
+func.func @nested_reduction_induction_variable(%rows: memref<138xindex>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c128 = arith.constant 128 : index
+  %c138 = arith.constant 138 : index
+  %0 = "enzymexla.gpu_wrapper"(%c1, %c1, %c1, %c1, %c1, %c1) ({
+    scf.parallel (%i) = (%c0) to (%c138) step (%c1) {
+      %r = scf.parallel (%k) = (%c0) to (%c128) step (%c1) init (%c0) -> index {
+        scf.reduce(%k : index) {
+        ^bb0(%x: index, %y: index):
+          %s = arith.addi %x, %y : index
+          scf.reduce.return %s : index
+        }
+      }
+      %old = enzyme.atomic_rmw addi %r, %rows[%i] monotonic : (index, memref<138xindex>) -> index
+      scf.reduce
+    }
+    "enzymexla.polygeist_yield"() : () -> ()
+  }) : (index, index, index, index, index, index) -> index
+  return
+}
+
+// Several block sizes give the same blocks: each alternative has one launch.
+
+// ALT-LABEL: func.func @nested_reduction_alternatives(
+// ALT:         enzymexla.alternatives
+// ALT:           gpu.launch
+// ALT-NOT:       gpu.launch
+// ALT:           gpu.terminator
+// ALT-NOT:       gpu.launch
+// ALT:         }, {
+func.func @nested_reduction_alternatives(%a: memref<100x40xf32>, %rows: memref<100xf32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c40 = arith.constant 40 : index
+  %c100 = arith.constant 100 : index
+  %init = arith.constant 0.000000e+00 : f32
+  %0 = "enzymexla.gpu_wrapper"(%c1, %c1, %c1, %c1, %c1, %c1) ({
+    scf.parallel (%i) = (%c0) to (%c100) step (%c1) {
+      %r = scf.parallel (%k) = (%c0) to (%c40) step (%c1) init (%init) -> f32 {
+        %v = memref.load %a[%i, %k] : memref<100x40xf32>
+        scf.reduce(%v : f32) {
+        ^bb0(%x: f32, %y: f32):
+          %s = arith.addf %x, %y : f32
+          scf.reduce.return %s : f32
+        }
+      }
+      %old = enzyme.atomic_rmw addf %r, %rows[%i] monotonic : (f32, memref<100xf32>) -> f32
       scf.reduce
     }
     "enzymexla.polygeist_yield"() : () -> ()

@@ -14,6 +14,7 @@
 #include "Enzyme/MLIR/Dialect/Ops.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -92,15 +93,15 @@ static bool isLoopAccumulation(enzyme::AffineAtomicRMWOp op,
     return false;
   }
 
-  if (!isSupportedReductionKind(op.getKind()) ||
-      !isRelaxedOrdering(op.getOrdering())) {
-    LDBG() << "unsupported kind or ordering: " << *op;
+  // affine.parallel only reduces integers and floats.
+  if (!op.getValue().getType().isIntOrFloat()) {
+    LDBG() << "unsupported type: " << *op;
     return false;
   }
 
-  // An inner loop has reduced the value already.
-  if (op.getValue().getDefiningOp<affine::AffineParallelOp>()) {
-    LDBG() << "value is reduced: " << *op;
+  if (!isSupportedReductionKind(op.getKind()) ||
+      !isRelaxedOrdering(op.getOrdering())) {
+    LDBG() << "unsupported kind or ordering: " << *op;
     return false;
   }
   return true;
@@ -159,6 +160,17 @@ struct RaiseAtomicsToParallelReductions
       // The accumulation after the loop must not use an index of the loop.
       if (!op.getIndices().empty()) {
         LDBG() << "has indices: " << *op;
+        continue;
+      }
+
+      // Keep the accumulations of an inner loop together: with the results of
+      // both loops, neither could run on the threads of a GPU block.
+      if (auto inner = op.getValue().getDefiningOp<affine::AffineParallelOp>();
+          inner && llvm::any_of(inner->getUsers(), [](Operation *user) {
+            auto rmw = dyn_cast<enzyme::AffineAtomicRMWOp>(user);
+            return rmw && !rmw.getIndices().empty();
+          })) {
+        LDBG() << "inner loop reduces for indexed accumulations: " << *op;
         continue;
       }
 
@@ -274,9 +286,15 @@ struct SplitPartialReductions
       LDBG() << "loop has reductions";
       return failure();
     }
-    // The threads a barrier synchronizes are those of one loop.
-    if (parallelOp
-            ->walk([](enzymexla::BarrierOp) { return WalkResult::interrupt(); })
+    // The threads a barrier synchronizes are those of one loop, and an inner
+    // parallel loop may already be the block of a GPU kernel.
+    if (parallelOp.getBody()
+            ->walk([](Operation *op) {
+              return isa<enzymexla::BarrierOp, affine::AffineParallelOp,
+                         scf::ParallelOp>(op)
+                         ? WalkResult::interrupt()
+                         : WalkResult::advance();
+            })
             .wasInterrupted())
       return failure();
 

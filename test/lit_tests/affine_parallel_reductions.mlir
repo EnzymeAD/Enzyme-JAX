@@ -208,4 +208,51 @@ module {
     }
     return
   }
+
+// Both loops reduce, which leaves one accumulation.
+
+// CHECK-LABEL:   func.func @nested_parallel(
+// CHECK:           %[[OUT:.*]] = affine.parallel (%{{.*}}) = (0) to (32) reduce ("addf") -> (f32) {
+// CHECK:             %[[IN:.*]] = affine.parallel (%{{.*}}) = (0) to (64) reduce ("addf") -> (f32) {
+// CHECK:             affine.yield %[[IN]] : f32
+// CHECK:           enzyme.affine_atomic_rmw addf %[[OUT]]
+  func.func @nested_parallel(%arr: memref<32x64xf32>, %acc: memref<f32>) {
+    affine.parallel (%i) = (0) to (32) {
+      affine.parallel (%j) = (0) to (64) {
+        %v = affine.load %arr[%i, %j] : memref<32x64xf32>
+        %r = enzyme.affine_atomic_rmw addf %v, %acc, (#map) [] monotonic : (f32, memref<f32>) -> f32
+      }
+    }
+    return
+  }
+
+// The inner loop stays directly in the one it is nested in.
+
+// CHECK-LABEL:   func.func @partial_accumulation_nested_parallel(
+// CHECK:           affine.parallel (%[[I:.*]], %{{.*}}) = (0, 0) to (32, 64) {
+// CHECK:             affine.parallel (%{{.*}}) = (0) to (16) {
+// CHECK:             enzyme.affine_atomic_rmw addf %{{.*}}, %{{.*}}, ({{.*}}) [%[[I]]]
+  func.func @partial_accumulation_nested_parallel(%arr: memref<32x64xf32>, %out: memref<16xf32>, %a: memref<32xf32>) {
+    affine.parallel (%i, %j) = (0, 0) to (32, 64) {
+      %v = affine.load %arr[%i, %j] : memref<32x64xf32>
+      affine.parallel (%k) = (0) to (16) {
+        affine.store %v, %out[%k] : memref<16xf32>
+      }
+      %r = enzyme.affine_atomic_rmw addf %v, %a, (#map1) [%i] monotonic : (f32, memref<32xf32>) -> f32
+    }
+    return
+  }
+
+// affine.parallel does not reduce index values.
+
+// CHECK-LABEL:   func.func @index_accumulation(
+// CHECK:           affine.parallel (%{{.*}}) = (0) to (128) {
+// CHECK:             enzyme.affine_atomic_rmw addi
+  func.func @index_accumulation(%arr: memref<128xindex>, %acc: memref<index>) {
+    affine.parallel (%i) = (0) to (128) {
+      %v = affine.load %arr[%i] : memref<128xindex>
+      %r = enzyme.affine_atomic_rmw addi %v, %acc, (#map) [] monotonic : (index, memref<index>) -> index
+    }
+    return
+  }
 }

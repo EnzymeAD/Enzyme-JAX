@@ -738,8 +738,8 @@ struct LowerJITPass
     // Static constructors and destructors belong to the jitted host code.
     getOperation()->walk([&](LLVM::GlobalCtorsOp op) { op.erase(); });
     getOperation()->walk([&](LLVM::GlobalDtorsOp op) { op.erase(); });
-    // Functions that callees shared may still use a reduction: leave it to
-    // symbol-dce, which only removes private symbols.
+    // Functions that callees shared may still use a reduction, so make it
+    // private instead of erasing it.
     getOperation()->walk([](omp::DeclareReductionOp op) {
       SymbolTable::setSymbolVisibility(op, SymbolTable::Visibility::Private);
     });

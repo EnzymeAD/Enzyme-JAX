@@ -683,6 +683,41 @@ static bool isBlockReducible(const char *PATTERN, scf::ParallelOp pop,
   return true;
 }
 
+/// Returns the value `memory`, a memref or pointer, is a view of.
+static Value getViewedMemory(Value memory) {
+  while (Operation *def = memory.getDefiningOp()) {
+    if (auto view = dyn_cast<ViewLikeOpInterface>(def))
+      memory = view.getViewSource();
+    else if (isa<enzymexla::Pointer2MemrefOp, enzymexla::Memref2PointerOp,
+                 LLVM::GEPOp, LLVM::AddrSpaceCastOp>(def))
+      memory = def->getOperand(0);
+    else
+      break;
+  }
+  return memory;
+}
+
+/// Returns true if an op in `loop` uses the memory that the reductions of
+/// `loop` are accumulated into, or synchronizes the iterations.
+/// TODO: Two arguments of the function could alias.
+static bool usesAccumulatedMemoryOrBarrier(scf::ParallelOp loop) {
+  SmallPtrSet<Value, 4> accumulated;
+  for (Operation *user : loop->getUsers())
+    accumulated.insert(
+        getViewedMemory(cast<enzyme::AtomicRMWOp>(user).getMemref()));
+  return loop
+      ->walk([&](Operation *op) {
+        if (isa<enzymexla::BarrierOp>(op) ||
+            llvm::any_of(op->getOperands(), [&](Value v) {
+              return isa<MemRefType, LLVM::LLVMPointerType>(v.getType()) &&
+                     accumulated.contains(getViewedMemory(v));
+            }))
+          return WalkResult::interrupt();
+        return WalkResult::advance();
+      })
+      .wasInterrupted();
+}
+
 /// Returns the parallel loop in the body of `pop`, the parallel loop of a
 /// wrapper, if all that the body does besides is accumulate the reductions of
 /// that loop, so that the threads of a block can run the iterations of the
@@ -708,11 +743,89 @@ static scf::ParallelOp getBlockReducedLoop(const char *PATTERN,
   if (!inner || inner.getNumResults() == 0 ||
       !isBlockReducible(PATTERN, inner, /*nested=*/true))
     return nullptr;
+  // A block accumulates before others run iterations of the same inner loop.
+  if (usesAccumulatedMemoryOrBarrier(inner))
+    return nullptr;
   // The bounds of the merged loop are computed before it.
   if (!llvm::all_of(inner->getOperands(),
                     [&](Value v) { return pop.isDefinedOutsideOfLoop(v); }))
     return nullptr;
   return inner;
+}
+
+/// Replaces `parallelOp` with a nest of scf.for loops.
+static void serializeParallel(PatternRewriter &rewriter,
+                              scf::ParallelOp parallelOp) {
+  OpBuilder::InsertionGuard insertionGuard(rewriter);
+  rewriter.setInsertionPoint(parallelOp);
+  Location loc = parallelOp.getLoc();
+  auto reductionOp = cast<scf::ReduceOp>(parallelOp.getBody()->getTerminator());
+
+  // For a parallel loop, we essentially need to create an n-dimensional loop
+  // nest. We do this by translating to scf.for ops and have those lowered in
+  // a further rewrite. If a parallel loop contains reductions (and thus
+  // returns values), forward the initial values for the reductions down the
+  // loop hierarchy and bubble up the results by modifying the "yield"
+  // terminator.
+  SmallVector<Value, 4> iterArgs = llvm::to_vector<4>(parallelOp.getInitVals());
+  SmallVector<Value, 4> ivs;
+  ivs.reserve(parallelOp.getNumLoops());
+  bool first = true;
+  SmallVector<Value, 4> loopResults(iterArgs);
+  for (auto [iv, lower, upper, step] :
+       llvm::zip(parallelOp.getInductionVars(), parallelOp.getLowerBound(),
+                 parallelOp.getUpperBound(), parallelOp.getStep())) {
+    scf::ForOp forOp =
+        scf::ForOp::create(rewriter, loc, lower, upper, step, iterArgs);
+    ivs.push_back(forOp.getInductionVar());
+    auto iterRange = forOp.getRegionIterArgs();
+    iterArgs.assign(iterRange.begin(), iterRange.end());
+
+    if (first) {
+      // Store the results of the outermost loop that will be used to replace
+      // the results of the parallel loop when it is fully rewritten.
+      loopResults.assign(forOp.result_begin(), forOp.result_end());
+      first = false;
+    } else if (!forOp.getResults().empty()) {
+      // A loop is constructed with an empty "yield" terminator if there are
+      // no results.
+      rewriter.setInsertionPointToEnd(rewriter.getInsertionBlock());
+      scf::YieldOp::create(rewriter, loc, forOp.getResults());
+    }
+
+    rewriter.setInsertionPointToStart(forOp.getBody());
+  }
+
+  // First, merge reduction blocks into the main region.
+  SmallVector<Value> yieldOperands;
+  yieldOperands.reserve(parallelOp.getNumResults());
+  for (int64_t i = 0, e = parallelOp.getNumResults(); i < e; ++i) {
+    Block &reductionBody = reductionOp.getReductions()[i].front();
+    Value arg = iterArgs[yieldOperands.size()];
+    yieldOperands.push_back(
+        cast<scf::ReduceReturnOp>(reductionBody.getTerminator()).getResult());
+    rewriter.eraseOp(reductionBody.getTerminator());
+    rewriter.inlineBlockBefore(&reductionBody, reductionOp,
+                               {arg, reductionOp.getOperands()[i]});
+  }
+  rewriter.eraseOp(reductionOp);
+
+  // Then merge the loop body without the terminator.
+  Block *newBody = rewriter.getInsertionBlock();
+  if (newBody->empty())
+    rewriter.mergeBlocks(parallelOp.getBody(), newBody, ivs);
+  else
+    rewriter.inlineBlockBefore(parallelOp.getBody(), newBody->getTerminator(),
+                               ivs);
+
+  // Finally, create the terminator if required (for loops with no results, it
+  // has been already created in loop construction).
+  if (!yieldOperands.empty()) {
+    rewriter.setInsertionPointToEnd(rewriter.getInsertionBlock());
+    scf::YieldOp::create(rewriter, loc, yieldOperands);
+  }
+
+  rewriter.replaceOp(parallelOp, loopResults);
 }
 
 /// Merges `inner`, found by getBlockReducedLoop in the body of `pop`, into
@@ -748,17 +861,17 @@ mergeReducedLoop(PatternRewriter &rewriter, scf::ParallelOp pop,
       concat(pop.getLowerBound(), inner.getLowerBound()),
       concat(pop.getUpperBound(), inner.getUpperBound()),
       concat(pop.getStep(), inner.getStep()));
+  merged->setDiscardableAttrs(pop->getDiscardableAttrDictionary());
   SmallVector<Value> ivs = llvm::to_vector_of<Value>(merged.getInductionVars());
   unsigned numOuterLoops = pop.getNumLoops();
 
   auto reduce = cast<scf::ReduceOp>(inner.getBody()->getTerminator());
-  SmallVector<Value> reduced(reduce.getOperands());
-  rewriter.eraseOp(reduce);
   for (Operation *user : inner->getUsers())
     accumulations.push_back(cast<enzyme::AtomicRMWOp>(user));
   rewriter.inlineBlockBefore(inner.getBody(), inner,
                              ValueRange(ivs).drop_front(numOuterLoops));
-  rewriter.replaceOp(inner, reduced);
+  rewriter.replaceOp(inner, SmallVector<Value>(reduce.getOperands()));
+  rewriter.eraseOp(reduce);
 
   rewriter.eraseOp(pop.getBody()->getTerminator());
   rewriter.inlineBlockBefore(pop.getBody(), merged.getBody()->getTerminator(),
@@ -836,6 +949,10 @@ moveReductionsIntoBlock(PatternRewriter &rewriter, scf::ParallelOp pop,
   auto newBlockPop = scf::ParallelOp::create(
       rewriter, loc, blockPop.getLowerBound(), blockPop.getUpperBound(),
       blockPop.getStep(), inits);
+  for (Value &value : values)
+    if (auto arg = dyn_cast<BlockArgument>(value);
+        arg && arg.getOwner() == blockPop.getBody())
+      value = newBlockPop.getInductionVars()[arg.getArgNumber()];
   rewriter.eraseOp(blockPop.getBody()->getTerminator());
   rewriter.mergeBlocks(blockPop.getBody(), newBlockPop.getBody(),
                        newBlockPop.getInductionVars());
@@ -970,6 +1087,7 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
     // Dimensions that index what the block accumulates stay in the grid.
     unsigned numGridOnlyDims = 0;
     SmallVector<enzyme::AtomicRMWOp> accumulations;
+    enzymexla::GPUWrapperOp unmerged;
     if (child) {
       // The nested loops of an alternative are already a grid and a block.
       scf::ParallelOp inner;
@@ -979,7 +1097,12 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
         LLVM_DEBUG(DBGS() << "only single parallel ops\n");
         return failure();
       }
-      numGridOnlyDims = pop.getNumLoops();
+      rewriter.setInsertionPoint(wrapper);
+      unmerged = cast<enzymexla::GPUWrapperOp>(rewriter.clone(*wrapper));
+      // A launch has three grid dimensions.
+      if (pop.getNumLoops() <= 3)
+        numGridOnlyDims = pop.getNumLoops();
+      rewriter.setInsertionPoint(wrapper);
       pop = mergeReducedLoop(rewriter, pop, inner, accumulations);
     }
 
@@ -1006,8 +1129,10 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
       auto newWrapper = cloneWrapper(newAccumulations);
       auto blockSize = createSplitOp(newWrapper, defaultThreads, rewriter,
                                      newAccumulations, numGridOnlyDims);
-      if (emittedBlockSizes.contains(blockSize) ||
-          /* failed */ blockSize == -1) {
+      if (blockSize == -1) {
+        // Failed: the wrapper is gone.
+      } else if (emittedBlockSizes.contains(blockSize)) {
+        rewriter.eraseOp(newWrapper);
       } else {
         emittedBlockSizes.insert(blockSize);
         descs.push_back(rewriter.getStringAttr(
@@ -1144,6 +1269,20 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
       alternativesOp->setAttr("alternatives.descs",
                               rewriter.getArrayAttr(descs));
     }
+
+    if (curRegion == 0 && unmerged) {
+      // Too many dimensions remain with those of the inner loop.
+      rewriter.eraseOp(alternativesOp);
+      scf::ParallelOp outer = getDirectlyNestedSingleParallel(
+          unmerged.getBody(), /*allowAllocas=*/false,
+          /*allowIndexComputation=*/false, /*allowAccumulations=*/true);
+      serializeParallel(rewriter,
+                        *outer.getBody()->getOps<scf::ParallelOp>().begin());
+      rewriter.replaceOp(wrapper, unmerged->getResults());
+      return success();
+    }
+    if (unmerged)
+      rewriter.eraseOp(unmerged);
 
     if (curRegion == 0) {
       // Nothing split: every candidate block size failed, and the shape could
@@ -2564,10 +2703,27 @@ struct ParallelToGPULaunch : public OpRewritePattern<enzymexla::GPUWrapperOp> {
       rewriter.setInsertionPoint(reduce);
       for (auto [result, value, op] : llvm::zip_equal(
                blockPop.getResults(), reduce.getOperands(), reductions)) {
+        // gpu.all_reduce does not take index values.
+        bool isIndex = value.getType().isIndex();
+        Value operand = value;
+        if (isIndex) {
+          bool isUnsigned = op == gpu::AllReduceOperation::MAXUI ||
+                            op == gpu::AllReduceOperation::MINUI;
+          Type i64 = rewriter.getI64Type();
+          operand =
+              isUnsigned
+                  ? arith::IndexCastUIOp::create(rewriter, loc, i64, value)
+                        .getResult()
+                  : arith::IndexCastOp::create(rewriter, loc, i64, value)
+                        .getResult();
+        }
         Value reduced = gpu::AllReduceOp::create(
-            rewriter, loc, value.getType(), value,
+            rewriter, loc, operand.getType(), operand,
             gpu::AllReduceOperationAttr::get(getContext(), op),
             rewriter.getUnitAttr());
+        if (isIndex)
+          reduced = arith::IndexCastOp::create(
+              rewriter, loc, rewriter.getIndexType(), reduced);
         rewriter.replaceAllUsesWith(result, reduced);
       }
 
@@ -2724,12 +2880,6 @@ struct InnerParallelSerialization : public OpRewritePattern<scf::ParallelOp> {
 
   LogicalResult matchAndRewrite(scf::ParallelOp parallelOp,
                                 PatternRewriter &rewriter) const {
-    Location loc = parallelOp.getLoc();
-    auto reductionOp =
-        dyn_cast<scf::ReduceOp>(parallelOp.getBody()->getTerminator());
-    if (!reductionOp) {
-      return failure();
-    }
     if (!parallelOp->getParentOfType<enzymexla::GPUWrapperOp>()) {
       return failure();
     }
@@ -2752,72 +2902,7 @@ struct InnerParallelSerialization : public OpRewritePattern<scf::ParallelOp> {
         getBlockReducedLoop(PATTERN, outer))
       return failure();
 
-    // For a parallel loop, we essentially need to create an n-dimensional loop
-    // nest. We do this by translating to scf.for ops and have those lowered in
-    // a further rewrite. If a parallel loop contains reductions (and thus
-    // returns values), forward the initial values for the reductions down the
-    // loop hierarchy and bubble up the results by modifying the "yield"
-    // terminator.
-    SmallVector<Value, 4> iterArgs =
-        llvm::to_vector<4>(parallelOp.getInitVals());
-    SmallVector<Value, 4> ivs;
-    ivs.reserve(parallelOp.getNumLoops());
-    bool first = true;
-    SmallVector<Value, 4> loopResults(iterArgs);
-    for (auto [iv, lower, upper, step] :
-         llvm::zip(parallelOp.getInductionVars(), parallelOp.getLowerBound(),
-                   parallelOp.getUpperBound(), parallelOp.getStep())) {
-      scf::ForOp forOp =
-          scf::ForOp::create(rewriter, loc, lower, upper, step, iterArgs);
-      ivs.push_back(forOp.getInductionVar());
-      auto iterRange = forOp.getRegionIterArgs();
-      iterArgs.assign(iterRange.begin(), iterRange.end());
-
-      if (first) {
-        // Store the results of the outermost loop that will be used to replace
-        // the results of the parallel loop when it is fully rewritten.
-        loopResults.assign(forOp.result_begin(), forOp.result_end());
-        first = false;
-      } else if (!forOp.getResults().empty()) {
-        // A loop is constructed with an empty "yield" terminator if there are
-        // no results.
-        rewriter.setInsertionPointToEnd(rewriter.getInsertionBlock());
-        scf::YieldOp::create(rewriter, loc, forOp.getResults());
-      }
-
-      rewriter.setInsertionPointToStart(forOp.getBody());
-    }
-
-    // First, merge reduction blocks into the main region.
-    SmallVector<Value> yieldOperands;
-    yieldOperands.reserve(parallelOp.getNumResults());
-    for (int64_t i = 0, e = parallelOp.getNumResults(); i < e; ++i) {
-      Block &reductionBody = reductionOp.getReductions()[i].front();
-      Value arg = iterArgs[yieldOperands.size()];
-      yieldOperands.push_back(
-          cast<scf::ReduceReturnOp>(reductionBody.getTerminator()).getResult());
-      rewriter.eraseOp(reductionBody.getTerminator());
-      rewriter.inlineBlockBefore(&reductionBody, reductionOp,
-                                 {arg, reductionOp.getOperands()[i]});
-    }
-    rewriter.eraseOp(reductionOp);
-
-    // Then merge the loop body without the terminator.
-    Block *newBody = rewriter.getInsertionBlock();
-    if (newBody->empty())
-      rewriter.mergeBlocks(parallelOp.getBody(), newBody, ivs);
-    else
-      rewriter.inlineBlockBefore(parallelOp.getBody(), newBody->getTerminator(),
-                                 ivs);
-
-    // Finally, create the terminator if required (for loops with no results, it
-    // has been already created in loop construction).
-    if (!yieldOperands.empty()) {
-      rewriter.setInsertionPointToEnd(rewriter.getInsertionBlock());
-      scf::YieldOp::create(rewriter, loc, yieldOperands);
-    }
-
-    rewriter.replaceOp(parallelOp, loopResults);
+    serializeParallel(rewriter, parallelOp);
 
     return success();
   }
