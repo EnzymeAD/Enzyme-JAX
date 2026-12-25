@@ -106,99 +106,113 @@ module {
 
 // -----
 
-// AffineForReductionSink: an `iter_args`-carrying loop must not sink a store
-// `m[%i]` past the loop when another store writes `m[%i - 1]` inside the same
-// loop (overwriting what `m[%i]` wrote on the previous iteration).
+// Non-identity (broadcast) layout with a second store: logical indices 0 and 1
+// alias physically under `strided<[0]>`, so AffineForReductionIter must not
+// carry `m[1]` past the store to `m[0]`.
 
 module {
-  func.func @reduction_sink_adjacent_stores_not_apart(%m: memref<4xf64>, %init: f64) -> f64 {
+  func.func @strided_layout_iter_not_apart(%m: memref<2xf64, strided<[0]>>, %x: memref<4xf64>) {
     %c7 = arith.constant 7.0 : f64
-    %c1 = arith.constant 1.0 : f64
-    %res = affine.for %i = 1 to 3 iter_args(%acc = %init) -> (f64) {
-      %next = arith.addf %acc, %c1 : f64
-      affine.store %c7, %m[%i - 1] : memref<4xf64>
-      affine.store %next, %m[%i] : memref<4xf64>
+    affine.for %i = 0 to 4 {
+      %xi = affine.load %x[%i] : memref<4xf64>
+      %a = affine.load %m[1] : memref<2xf64, strided<[0]>>
+      %s = arith.addf %a, %xi : f64
+      affine.store %s, %m[1] : memref<2xf64, strided<[0]>>
+      affine.store %c7, %m[0] : memref<2xf64, strided<[0]>>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @strided_layout_iter_not_apart(
+// CHECK-NOT:     iter_args
+// CHECK:         affine.for %[[I:.+]] = 0 to 4 {
+// CHECK:           affine.load %arg0[1] : memref<2xf64, strided<[0]>>
+// CHECK:           affine.store %{{.+}}, %arg0[1] : memref<2xf64, strided<[0]>>
+// CHECK-NEXT:      affine.store %{{.+}}, %arg0[0] : memref<2xf64, strided<[0]>>
+// CHECK-NEXT:    }
+
+// -----
+
+// Non-identity (broadcast) layout with a load at another index: logical
+// indices 0 and 1 alias physically under `strided<[0]>`, so
+// AffineForReductionSink must not sink `m[1]` past the load of `m[0]`.
+
+module {
+  func.func @strided_layout_sink_load_not_apart(%m: memref<2xf64, strided<[0]>>, %x: memref<4xf64>, %out: memref<4xf64>) -> f64 {
+    %init = affine.load %m[1] : memref<2xf64, strided<[0]>>
+    %res = affine.for %i = 0 to 4 iter_args(%acc = %init) -> (f64) {
+      %xi = affine.load %x[%i] : memref<4xf64>
+      %next = arith.addf %acc, %xi : f64
+      affine.store %next, %m[1] : memref<2xf64, strided<[0]>>
+      %t = affine.load %m[0] : memref<2xf64, strided<[0]>>
+      affine.store %t, %out[%i] : memref<4xf64>
       affine.yield %next : f64
     }
     return %res : f64
   }
 }
 
-// CHECK-LABEL: func.func @reduction_sink_adjacent_stores_not_apart(
-// CHECK:         affine.for %[[I:.+]] = 1 to 3 iter_args(%[[ACC:.+]] = %arg1) -> (f64) {
-// CHECK:           affine.store %{{.+}}, %arg0[%[[I]] - 1]
-// CHECK-NEXT:      affine.store %[[NEXT:.+]], %arg0[%[[I]]]
+// CHECK-LABEL: func.func @strided_layout_sink_load_not_apart(
+// CHECK:         affine.for %[[I:.+]] = 0 to 4 iter_args(%[[ACC:.+]] = %{{.+}}) -> (f64) {
+// CHECK:           affine.store %[[NEXT:.+]], %arg0[1] : memref<2xf64, strided<[0]>>
+// CHECK-NEXT:      %[[T:.+]] = affine.load %arg0[0] : memref<2xf64, strided<[0]>>
+// CHECK-NEXT:      affine.store %[[T]], %arg2[%[[I]]] : memref<4xf64>
 // CHECK-NEXT:      affine.yield %[[NEXT]] : f64
 // CHECK-NEXT:    }
 // CHECK-NEXT:    return
 
 // -----
 
-// Different dim/symbol partitions over the same operand list must not be
-// compared as matching AffineMap indices (guards am.getNumDims() != bm.getNumDims()).
+// Store address operand defined inside the loop (`%s = memref.dim`):
+// AffineForReductionIter cannot rebuild the carried-in load ahead of the loop.
 
 module {
-  func.func @mismatched_num_dims_not_apart(%m: memref<4x8xf64>, %n: index) {
-    %c7 = arith.constant 7.0 : f64
-    affine.for %i = 1 to 3 {
-      affine.store %c7, %m[%i - 1, symbol(%n)] : memref<4x8xf64>
-      %v = affine.load %m[%i - 1, %n] : memref<4x8xf64>
-      affine.store %v, %m[%i, %n] : memref<4x8xf64>
-    }
-    return
-  }
-}
-
-// CHECK-LABEL: func.func @mismatched_num_dims_not_apart(
-// CHECK-NOT:     iter_args
-// CHECK:         affine.for %{{.+}} = 1 to 3 {
-
-// -----
-
-// A symbol operand defined inside the loop (`%s`) is not treated as invariant
-// by `storesApart` (exercises the symbol-operand invariance check).
-
-module {
-  func.func @loop_local_symbol_not_apart(%m: memref<8xf64>, %buf: memref<?xf64>) {
+  func.func @loop_local_symbol_iter_not_apart(%m: memref<8xf64>, %buf: memref<?xf64>, %x: memref<4xf64>) {
     %c0 = arith.constant 0 : index
-    %c7 = arith.constant 7.0 : f64
-    affine.for %i = 1 to 4 {
+    affine.for %i = 0 to 4 {
       %s = memref.dim %buf, %c0 : memref<?xf64>
-      affine.store %c7, %m[symbol(%s) - 1] : memref<8xf64>
-      %v = affine.load %m[symbol(%s) - 1] : memref<8xf64>
-      affine.store %v, %m[symbol(%s)] : memref<8xf64>
+      %xi = affine.load %x[%i] : memref<4xf64>
+      %a = affine.load %m[symbol(%s)] : memref<8xf64>
+      %b = arith.addf %a, %xi : f64
+      affine.store %b, %m[symbol(%s)] : memref<8xf64>
     }
     return
   }
 }
 
-// CHECK-LABEL: func.func @loop_local_symbol_not_apart(
+// CHECK-LABEL: func.func @loop_local_symbol_iter_not_apart(
 // CHECK-NOT:     iter_args
-// CHECK:         affine.for %{{.+}} = 1 to 4 {
+// CHECK:         affine.for %[[I:.+]] = 0 to 4 {
+// CHECK:           %[[S:.+]] = memref.dim %arg1, %c0 : memref<?xf64>
+// CHECK:           affine.load %arg0[symbol(%[[S]])] : memref<8xf64>
+// CHECK:           affine.store %{{.+}}, %arg0[symbol(%[[S]])] : memref<8xf64>
+// CHECK-NEXT:    }
 
 // -----
 
-// Non-identity (broadcast/strided) layout: logical indices `0` and `1` alias
-// physically under `strided<[0]>`, so storesApart must return false.
+// Store address operand defined inside the loop (`%s = memref.dim`):
+// AffineForReductionSink cannot rebuild the sunk store after the loop.
 
 module {
-  func.func @non_identity_strided_layout_not_apart(%m: memref<2xf64, strided<[0]>>, %init: f64) -> f64 {
-    %c7 = arith.constant 7.0 : f64
-    %c1 = arith.constant 1.0 : f64
+  func.func @loop_local_symbol_sink_not_apart(%m: memref<8xf64>, %buf: memref<?xf64>, %x: memref<4xf64>) -> f64 {
+    %c0 = arith.constant 0 : index
+    %init = affine.load %m[0] : memref<8xf64>
     %res = affine.for %i = 0 to 4 iter_args(%acc = %init) -> (f64) {
-      %next = arith.addf %acc, %c1 : f64
-      affine.store %c7, %m[0] : memref<2xf64, strided<[0]>>
-      affine.store %next, %m[1] : memref<2xf64, strided<[0]>>
+      %s = memref.dim %buf, %c0 : memref<?xf64>
+      %xi = affine.load %x[%i] : memref<4xf64>
+      %next = arith.addf %acc, %xi : f64
+      affine.store %next, %m[symbol(%s)] : memref<8xf64>
       affine.yield %next : f64
     }
     return %res : f64
   }
 }
 
-// CHECK-LABEL: func.func @non_identity_strided_layout_not_apart(
-// CHECK:         affine.for %{{.+}} = 0 to 4 iter_args(%{{.+}} = %arg1) -> (f64) {
-// CHECK:           affine.store %{{.+}}, %arg0[0] : memref<2xf64, strided<[0]>>
-// CHECK-NEXT:      affine.store %[[NEXT:.+]], %arg0[1] : memref<2xf64, strided<[0]>>
+// CHECK-LABEL: func.func @loop_local_symbol_sink_not_apart(
+// CHECK:         affine.for %[[I:.+]] = 0 to 4 iter_args(%[[ACC:.+]] = %{{.+}}) -> (f64) {
+// CHECK:           %[[S:.+]] = memref.dim %arg1, %c0 : memref<?xf64>
+// CHECK:           affine.store %[[NEXT:.+]], %arg0[symbol(%[[S]])] : memref<8xf64>
 // CHECK-NEXT:      affine.yield %[[NEXT]] : f64
 // CHECK-NEXT:    }
 // CHECK-NEXT:    return

@@ -7342,16 +7342,26 @@ struct CompareVs1 : public OpRewritePattern<arith::CmpIOp> {
 static IntegerSet runsOnceSet(AffineForOp forOp,
                               SmallVectorImpl<Value> &operands);
 
-// Whether two stores to one buffer write different elements across every pair
-// of iterations of `forOp`: the buffer has an identity layout and some index
-// dimension is invariant in `forOp` and differs by a nonzero constant (as two
-// accumulators `w[i]` and `w[i + 25]` indexed by an outer loop variable `i`).
-static bool storesApart(affine::AffineForOp forOp, affine::AffineStoreOp a,
+// Whether the address of `store` can be rebuilt outside `forOp`: it reads only
+// the induction variable and values defined outside the loop, and distinct
+// indices address distinct elements.
+static bool addressOutlivesLoop(affine::AffineForOp forOp,
+                                affine::AffineStoreOp store) {
+  if (!store.getMemRefType().getLayout().isIdentity())
+    return false;
+  for (Value operand : store.getMapOperands())
+    if (operand != forOp.getInductionVar() && !definedOutside(operand, forOp))
+      return false;
+  return true;
+}
+
+// Whether `a` and `b`, over the same operands, write different elements in
+// every pair of iterations of the loop whose induction variable is `iv`: some
+// index differs by a nonzero constant and does not read `iv`.
+static bool storesApart(Value iv, affine::AffineStoreOp a,
                         affine::AffineStoreOp b) {
   if (a.getMemRef() != b.getMemRef() ||
       !llvm::equal(a.getMapOperands(), b.getMapOperands()))
-    return false;
-  if (!a.getMemRefType().getLayout().isIdentity())
     return false;
   AffineMap am = a.getAffineMap(), bm = b.getAffineMap();
   if (am.getNumDims() != bm.getNumDims() ||
@@ -7360,30 +7370,21 @@ static bool storesApart(affine::AffineForOp forOp, affine::AffineStoreOp a,
   unsigned numDims = am.getNumDims(), numSyms = am.getNumSymbols();
   ValueRange operands = a.getMapOperands();
   for (auto [x, y] : llvm::zip_equal(am.getResults(), bm.getResults())) {
-    auto c = dyn_cast<AffineConstantExpr>(
+    auto diff = dyn_cast<AffineConstantExpr>(
         simplifyAffineExpr(x - y, numDims, numSyms));
-    if (!c || c.getValue() == 0)
+    if (!diff || diff.getValue() == 0)
       continue;
     AffineExpr sx = simplifyAffineExpr(x, numDims, numSyms);
-    AffineExpr sy = simplifyAffineExpr(y, numDims, numSyms);
-    bool invariant = true;
-    for (unsigned pos = 0; pos < numDims; ++pos) {
-      if ((sx.isFunctionOfDim(pos) || sy.isFunctionOfDim(pos)) &&
-          !definedOutside(operands[pos], forOp)) {
-        invariant = false;
+    bool readsIV = false;
+    for (unsigned pos = 0, n = operands.size(); pos < n; ++pos) {
+      if (operands[pos] == iv &&
+          (pos < numDims ? sx.isFunctionOfDim(pos)
+                         : sx.isFunctionOfSymbol(pos - numDims))) {
+        readsIV = true;
         break;
       }
     }
-    if (!invariant)
-      continue;
-    for (unsigned pos = 0; pos < numSyms; ++pos) {
-      if ((sx.isFunctionOfSymbol(pos) || sy.isFunctionOfSymbol(pos)) &&
-          !definedOutside(operands[numDims + pos], forOp)) {
-        invariant = false;
-        break;
-      }
-    }
-    if (invariant)
+    if (!readsIV)
       return true;
   }
   return false;
@@ -7464,7 +7465,8 @@ struct AffineForReductionIter : public OpRewritePattern<affine::AffineForOp> {
     Block *block = forOp.getBody();
     SmallVector<affine::AffineStoreOp> stores;
     block->walk([&](affine::AffineStoreOp store) {
-      bool legal = store->getParentOp() == forOp;
+      bool legal =
+          store->getParentOp() == forOp && addressOutlivesLoop(forOp, store);
       Value memref = store.getMemRef();
       if (!definedOutside(memref, forOp))
         legal = false;
@@ -7474,8 +7476,8 @@ struct AffineForReductionIter : public OpRewritePattern<affine::AffineForOp> {
         if (!forOp->isAncestor(user))
           continue;
         auto other = dyn_cast<affine::AffineStoreOp>(user);
-        legal &=
-            isReadOnly(user) || (other && storesApart(forOp, store, other));
+        legal &= isReadOnly(user) ||
+                 (other && storesApart(forOp.getInductionVar(), store, other));
       }
       if (legal)
         stores.push_back(store);
@@ -7658,7 +7660,8 @@ struct AffineForReductionSink : public OpRewritePattern<affine::AffineForOp> {
     Block *block = forOp.getBody();
     SmallVector<affine::AffineStoreOp> stores;
     block->walk([&](affine::AffineStoreOp store) {
-      bool legal = store->getParentOp() == forOp;
+      bool legal =
+          store->getParentOp() == forOp && addressOutlivesLoop(forOp, store);
       Value memref = store.getMemRef();
       if (!definedOutside(memref, forOp))
         legal = false;
@@ -7670,7 +7673,7 @@ struct AffineForReductionSink : public OpRewritePattern<affine::AffineForOp> {
         // Another store writes a different element in every iteration; a
         // load never reads what the store wrote within the loop.
         if (auto other = dyn_cast<affine::AffineStoreOp>(user)) {
-          if (!storesApart(forOp, store, other))
+          if (!storesApart(forOp.getInductionVar(), store, other))
             legal = false;
         } else if (auto load = dyn_cast<affine::AffineReadOpInterface>(user)) {
           if (loadMayReadStoreInLoop(forOp, store, load))
