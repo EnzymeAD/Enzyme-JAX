@@ -23,6 +23,7 @@
 
 #if ENZYME_JAX_ENABLE_TRITON
 #include "Enzyme/MLIR/Dialect/Dialect.h"
+#include "src/enzyme_ad/jax/Dialect/TritonExt/Dialect.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeTritonPatterns.h"
 #define GET_OP_CLASSES
 #include "src/enzyme_ad/jax/TransformOps/TritonTransformOps.h.inc"
@@ -515,6 +516,7 @@ public:
         >();
 #if ENZYME_JAX_ENABLE_TRITON
     declareGeneratedDialect<mlir::enzyme::EnzymeDialect>();
+    declareGeneratedDialect<mlir::enzymexla::triton_ext::TritonExtDialect>();
     registerTransformOps<
 #define GET_OP_LIST
 #include "src/enzyme_ad/jax/TransformOps/TritonTransformOps.cpp.inc"
