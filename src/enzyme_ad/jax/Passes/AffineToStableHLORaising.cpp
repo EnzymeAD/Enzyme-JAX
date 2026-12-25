@@ -2840,14 +2840,26 @@ static LogicalResult tryRaisingSCFWhileOpToStableHLO(
   if (!condTy || condTy.getRank() != 0)
     return failure();
 
+  // A uniform value is carried as the scalar it is, which keeps the condition
+  // uniform. One that varies per lane is carried in the full lane space: two
+  // values of the same type can still order their axes differently.
+  auto toCarried = [&](Value v) -> std::optional<ParallelContext::Broadcast> {
+    if (!v || !maps.count(v))
+      return std::nullopt;
+    auto ty = dyn_cast<RankedTensorType>(v.getType());
+    if (ty && ty.getRank() == 0)
+      return ParallelContext::Broadcast{v, maps.lookup(v)};
+    return expandAndBroadcast(builder, v, maps.lookup(v), pc);
+  };
+
   SmallVector<Value> carriedInit{cond0};
   SmallVector<affine::AffineValueMap> argMaps;
   for (Value a : condOp.getArgs()) {
-    Value m = mapping.lookupOrNull(a);
-    if (!m || !maps.count(m))
+    auto init = toCarried(mapping.lookupOrNull(a));
+    if (!init)
       return failure();
-    carriedInit.push_back(m);
-    argMaps.push_back(maps.lookup(m));
+    carriedInit.push_back(init->v);
+    argMaps.push_back(init->avm);
   }
 
   SmallVector<Value> buffers = getSCFWhileCarriedBuffers(whileOp, mapping);
@@ -2891,10 +2903,10 @@ static LogicalResult tryRaisingSCFWhileOpToStableHLO(
       return failure();
     SmallVector<Value> carried{nextCond};
     for (auto [i, a] : llvm::enumerate(condOp.getArgs())) {
-      Value m = mapping.lookupOrNull(a);
-      if (!m || m.getType() != carriedInit[1 + i].getType())
+      auto next = toCarried(mapping.lookupOrNull(a));
+      if (!next || next->v.getType() != carriedInit[1 + i].getType())
         return failure();
-      carried.push_back(m);
+      carried.push_back(next->v);
     }
     for (auto memref : buffers)
       carried.push_back(mapping.lookup(memref));
