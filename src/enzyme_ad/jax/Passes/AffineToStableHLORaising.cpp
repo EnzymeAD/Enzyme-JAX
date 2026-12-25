@@ -2913,6 +2913,8 @@ static LogicalResult raiseRotatedSCFWhileIteration(
 // stablehlo.while then carries (cond, args, buffers) and its body runs the
 // do region followed by the before region again. Only a uniform (rank-0)
 // condition is supported.
+// A carried value that varies per lane is carried in the full lane space;
+// one that starts uniform has to stay uniform.
 static LogicalResult tryRaisingSCFWhileOpToStableHLO(
     scf::WhileOp whileOp, IRMapping &parentMapping, OpBuilder &builder,
     llvm::DenseMap<Value, affine::AffineValueMap> &maps, ParallelContext pc) {
@@ -2951,6 +2953,10 @@ static LogicalResult tryRaisingSCFWhileOpToStableHLO(
     if (!mTy)
       return failure();
     affine::AffineValueMap argMap = maps.lookup(m);
+    // The yield of a value that varies per lane can come back in any layout,
+    // so such a value is carried in the full lane space and its yield is
+    // aligned to that. A uniform value stays rank-0, as the condition
+    // computed from it has to.
     if (mTy.getRank() > 0) {
       auto aligned = expandAndBroadcast(builder, m, argMap, pc);
       if (!aligned)
