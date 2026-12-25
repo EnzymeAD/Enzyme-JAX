@@ -1220,6 +1220,17 @@ struct JITCallOpBatchInterface
       layouts = dyn_cast<ArrayAttr>(layoutsAttr);
       if (!layouts || layouts.size() != op.getInputs().size())
         return failure();
+    } else {
+      // The slices are only contiguous in the batched buffers in this layout.
+      SmallVector<Attribute> rowMajor;
+      for (Value input : op.getInputs()) {
+        auto inputTy = dyn_cast<RankedTensorType>(input.getType());
+        if (!inputTy)
+          return failure();
+        rowMajor.push_back(builder.getIndexTensorAttr(llvm::to_vector(
+            llvm::reverse(llvm::seq<int64_t>(0, inputTy.getRank())))));
+      }
+      layouts = builder.getArrayAttr(rowMajor);
     }
 
     int64_t numBatchDims = batchSizes.size();
@@ -1261,8 +1272,6 @@ struct JITCallOpBatchInterface
       sliceSizes.push_back(sliceSize);
       addressSpaces.push_back(*addressSpace);
 
-      if (!layouts)
-        continue;
       auto layout = dyn_cast<DenseIntElementsAttr>(layouts[i]);
       if (!layout || layout.getNumElements() != inputTy.getRank())
         return failure();
@@ -1297,8 +1306,7 @@ struct JITCallOpBatchInterface
     auto newOp = JITCallOp::create(
         builder, op.getLoc(), resultTypes,
         FlatSymbolRefAttr::get(wrapper.getNameAttr()), inputs,
-        op.getBackendConfigAttr(),
-        layouts ? builder.getArrayAttr(batchedLayouts) : Attribute(),
+        op.getBackendConfigAttr(), builder.getArrayAttr(batchedLayouts),
         op.getArgAttrsAttr(), op.getResAttrsAttr(),
         op.getOutputOperandAliasesAttr(), op.getXlaSideEffectFreeAttr());
     newOp->setDiscardableAttrs(op->getDiscardableAttrDictionary());
