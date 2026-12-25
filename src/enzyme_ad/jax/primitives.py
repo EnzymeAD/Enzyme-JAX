@@ -136,6 +136,7 @@ def optimization_passes(
     enable_concat_to_batch_passes: bool = True,
     enable_loop_raising_passes: bool = True,
     enable_dot_formation_passes: bool = True,
+    dot_general_precision: str = "default",
     max_reused_const_prop_size: int = 1024,
     aggressive_propagation: bool = True,
 ):
@@ -143,6 +144,12 @@ def optimization_passes(
     propagate_map = {"none": 0, "up": 1, "down": 2}
     reshape_prop = propagate_map.get(reshape_propagate, 0)
     transpose_prop = propagate_map.get(transpose_propagate, 0)
+    precision_map = {"default": 0, "high": 1, "highest": 2}
+    dot_prec = (
+        precision_map.get(dot_general_precision.lower(), 0)
+        if isinstance(dot_general_precision, str)
+        else int(dot_general_precision)
+    )
 
     # Call the C API to get the transform passes list
     main_passes_str, _lower_passes_str = enzyme_call.get_transform_passes_list(
@@ -175,6 +182,7 @@ def optimization_passes(
         enable_pad_optimization_passes,  # enable_pad_optimization_passes
         enable_self_to_convolution_like_passes,  # enable_self_to_convolution_like_passes
         enable_dot_formation_passes,  # enable_dot_formation_passes
+        dot_prec,  # dot_general_precision
         max_reused_const_prop_size,  # max_reused_const_prop_size
         excluded_passes,  # excluded_passes
     )

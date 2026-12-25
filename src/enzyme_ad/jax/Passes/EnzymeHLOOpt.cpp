@@ -43994,10 +43994,26 @@ private:
   static constexpr size_t kMinTerms = 3;
 };
 
+static ArrayAttr getPrecisionConfigAttr(MLIRContext *ctx, int64_t precision) {
+  stablehlo::Precision prec;
+  switch (precision) {
+  case static_cast<int64_t>(stablehlo::Precision::HIGH):
+    prec = stablehlo::Precision::HIGH;
+    break;
+  case static_cast<int64_t>(stablehlo::Precision::HIGHEST):
+    prec = stablehlo::Precision::HIGHEST;
+    break;
+  default:
+    return nullptr;
+  }
+  auto attr = stablehlo::PrecisionAttr::get(ctx, prec);
+  return ArrayAttr::get(ctx, {attr, attr});
+}
+
 static void ReduceToDotGeneral(Location loc, OpBuilder &builder,
                                RankedTensorType resTy, RankedTensorType inTy,
                                ArrayRef<int64_t> dims, Value lhs, Value rhs,
-                               Value &result) {
+                               Value &result, int64_t precision = 0) {
   SmallVector<int64_t> batchDims;
   for (int i = 0; i < inTy.getRank(); i++) {
     if (!llvm::is_contained(dims, i)) {
@@ -44007,15 +44023,22 @@ static void ReduceToDotGeneral(Location loc, OpBuilder &builder,
 
   auto dotDims = stablehlo::DotDimensionNumbersAttr::get(
       builder.getContext(), batchDims, batchDims, dims, dims);
-  result = stablehlo::DotGeneralOp::create(builder, loc, resTy, lhs, rhs,
-                                           dotDims, nullptr, nullptr);
+  result = stablehlo::DotGeneralOp::create(
+      builder, loc, resTy, lhs, rhs, dotDims,
+      getPrecisionConfigAttr(builder.getContext(), precision), nullptr);
 }
 
 struct ReduceMulToDotGeneral
     : public CheckedOpRewritePattern<stablehlo::ReduceOp,
                                      ReduceMulToDotGeneral> {
-  using CheckedOpRewritePattern<stablehlo::ReduceOp,
-                                ReduceMulToDotGeneral>::CheckedOpRewritePattern;
+  int64_t precision;
+  ReduceMulToDotGeneral(int64_t precision, MLIRContext *context,
+                        PatternBenefit benefit = 1)
+      : CheckedOpRewritePattern<stablehlo::ReduceOp, ReduceMulToDotGeneral>(
+            context, benefit),
+        precision(precision) {}
+  ReduceMulToDotGeneral(MLIRContext *context, PatternBenefit benefit = 1)
+      : ReduceMulToDotGeneral(0, context, benefit) {}
 
   LogicalResult matchAndRewriteImpl(stablehlo::ReduceOp op,
                                     PatternRewriter &rewriter) const {
@@ -44043,7 +44066,8 @@ struct ReduceMulToDotGeneral
     ReduceToDotGeneral(op->getLoc(), rewriter,
                        cast<RankedTensorType>(op.getResult(0).getType()),
                        cast<RankedTensorType>(input.getType()),
-                       op.getDimensions(), mul.getLhs(), mul.getRhs(), result);
+                       op.getDimensions(), mul.getLhs(), mul.getRhs(), result,
+                       precision);
     rewriter.replaceOp(op, result);
     return success();
   }
@@ -44113,14 +44137,19 @@ struct DotGeneralNoContractionToMul final
 struct SplitReduceAddMulToAddDotGeneral final
     : public CheckedOpRewritePattern<stablehlo::ReduceOp,
                                      SplitReduceAddMulToAddDotGeneral> {
+  int64_t precision;
   enzyme::BlockOpOrder *blockOrder;
-  SplitReduceAddMulToAddDotGeneral(MLIRContext *context,
+  SplitReduceAddMulToAddDotGeneral(int64_t precision, MLIRContext *context,
                                    PatternBenefit benefit = 1,
                                    enzyme::BlockOpOrder *blockOrder = nullptr)
       : CheckedOpRewritePattern<stablehlo::ReduceOp,
                                 SplitReduceAddMulToAddDotGeneral>(context,
                                                                   benefit),
-        blockOrder(blockOrder) {}
+        precision(precision), blockOrder(blockOrder) {}
+  SplitReduceAddMulToAddDotGeneral(MLIRContext *context,
+                                   PatternBenefit benefit = 1,
+                                   enzyme::BlockOpOrder *blockOrder = nullptr)
+      : SplitReduceAddMulToAddDotGeneral(0, context, benefit, blockOrder) {}
 
   LogicalResult matchAndRewriteImpl(stablehlo::ReduceOp op,
                                     PatternRewriter &rewriter) const {
@@ -44156,7 +44185,7 @@ struct SplitReduceAddMulToAddDotGeneral final
     Value lhsLhs, lhsRhs, rhsLhs, rhsRhs;
     if (operandSatisfiesSplitCriteria(rewriter, lhs, lhsLhs, lhsRhs, addOp)) {
       ReduceToDotGeneral(op->getLoc(), rewriter, reduceOutTy, reduceInTy,
-                         op.getDimensions(), lhsLhs, lhsRhs, lhs);
+                         op.getDimensions(), lhsLhs, lhsRhs, lhs, precision);
       lhsRewritten = true;
     }
 
@@ -44166,7 +44195,7 @@ struct SplitReduceAddMulToAddDotGeneral final
     } else {
       if (operandSatisfiesSplitCriteria(rewriter, rhs, rhsLhs, rhsRhs, addOp)) {
         ReduceToDotGeneral(op->getLoc(), rewriter, reduceOutTy, reduceInTy,
-                           op.getDimensions(), rhsLhs, rhsRhs, rhs);
+                           op.getDimensions(), rhsLhs, rhsRhs, rhs, precision);
         rhsRewritten = true;
       }
 
@@ -50434,7 +50463,6 @@ struct EnzymeHLOOptPass
         ElementwiseWrap,
         ElementwiseExtend,
         SubtractMultiplyConstToAddMulConst,
-        ReduceMulToDotGeneral,
         DotGeneralNoContractionToMul,
         DotGeneralDistributiveSimplify<stablehlo::AddOp>,
         DotGeneralDistributiveSimplify<stablehlo::SubtractOp>,
@@ -50477,9 +50505,11 @@ struct EnzymeHLOOptPass
         BinaryOpComplexSimplifyBase<stablehlo::SubtractOp>
       >(context);
 
-    patterns.add<ReorderElementwiseAndShapeOp,
-                 SplitReduceAddMulToAddDotGeneral>(context, PatternBenefit(1),
-                                                   &blockOrder);
+    patterns.add<ReduceMulToDotGeneral>(dot_general_precision, context);
+    patterns.add<ReorderElementwiseAndShapeOp>(context, PatternBenefit(1),
+                                               &blockOrder);
+    patterns.add<SplitReduceAddMulToAddDotGeneral>(
+        dot_general_precision, context, PatternBenefit(1), &blockOrder);
     patterns.add<ReshapeElementwise>(true, true, context);
 
     patterns.add<
