@@ -415,9 +415,10 @@ std::optional<PartialSymmetryAnnotation>
 PartialSymmetryAnnotation::createFromIR(Value val) {
   auto blockArg = dyn_cast<BlockArgument>(val);
   if (blockArg) {
-    auto op = blockArg.getOwner()->getParentOp();
-    auto funcOpInterface = dyn_cast<FunctionOpInterface>(op);
-    if (!funcOpInterface) {
+    Block *owner = blockArg.getOwner();
+    auto funcOpInterface =
+        dyn_cast_if_present<FunctionOpInterface>(owner->getParentOp());
+    if (!funcOpInterface || !owner->isEntryBlock()) {
       return std::nullopt;
     }
 
