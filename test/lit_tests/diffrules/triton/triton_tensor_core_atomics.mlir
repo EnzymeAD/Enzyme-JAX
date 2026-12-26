@@ -117,3 +117,44 @@ tt.func @scaled(%dk: !tt.ptr<f32>, %other: !tt.ptr<f32>, %a: tensor<16x16xf16>, 
   }
   tt.return
 }
+
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=paired gradient-args=0,1 gradient-grid=2,1,1 tensor-core-reduce=true" --cse | FileCheck %s --check-prefix=BOTH
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=paired gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true" | FileCheck %s --check-prefix=ONE
+// Both products use the narrowed state. The carried state and all three
+// multiplications stay wide, including the scale feeding a third result.
+// BOTH-LABEL: tt.func @paired(
+// BOTH: scf.for {{.*}} iter_args(%[[STATE:.*]] = %arg4) -> (tensor<16x16xf32>)
+// BOTH: %[[LOW:.*]] = arith.truncf %[[STATE]]
+// BOTH: tt.dot %[[LOW]], %arg2,
+// BOTH: %[[DV:.*]] = tt.dot %arg3, %[[LOW]],
+// BOTH: arith.mulf %[[DV]], %arg4
+// BOTH: arith.mulf %[[DV]], %[[STATE]]
+// BOTH: arith.mulf %[[STATE]], %arg4
+// BOTH-COUNT-2: tt.atomic_rmw
+// ONE-LABEL: tt.func @paired(
+// ONE-COUNT-2: tt.dot {{.*}} : tensor<16x16xf32> * tensor<16x16xf32>
+tt.func @paired(%dk: !tt.ptr<bf16>, %dv: !tt.ptr<bf16>, %v: tensor<16x16xbf16>, %k: tensor<16x16xbf16>, %init: tensor<16x16xf32>, %n: i32) -> tensor<16x16xf32> {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %pk = tt.splat %dk : !tt.ptr<bf16> -> tensor<16x16x!tt.ptr<bf16>>
+  %pv = tt.splat %dv : !tt.ptr<bf16> -> tensor<16x16x!tt.ptr<bf16>>
+  %zero = arith.constant dense<0.0> : tensor<16x16xf32>
+  %x = arith.extf %v : tensor<16x16xbf16> to tensor<16x16xf32>
+  %y = arith.extf %k : tensor<16x16xbf16> to tensor<16x16xf32>
+  %r = scf.for %i = %c0 to %n step %c1 iter_args(%state = %init) -> (tensor<16x16xf32>) : i32 {
+    %d0 = tt.dot %state, %x, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+    %l = arith.truncf %d0 : tensor<16x16xf32> to tensor<16x16xbf16>
+    %d1 = tt.dot %y, %state, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+    %low = arith.truncf %d1 : tensor<16x16xf32> to tensor<16x16xbf16>
+    %wide = arith.extf %low : tensor<16x16xbf16> to tensor<16x16xf32>
+    %dv0 = arith.mulf %wide, %init : tensor<16x16xf32>
+    %dv1 = arith.truncf %dv0 : tensor<16x16xf32> to tensor<16x16xbf16>
+    %gate = arith.mulf %wide, %state : tensor<16x16xf32>
+    %scaled = arith.mulf %state, %init : tensor<16x16xf32>
+    %a = tt.atomic_rmw fadd, relaxed, gpu, %pv, %dv1 : (tensor<16x16x!tt.ptr<bf16>>, tensor<16x16xbf16>) -> tensor<16x16xbf16>
+    %b = tt.atomic_rmw fadd, relaxed, gpu, %pk, %l : (tensor<16x16x!tt.ptr<bf16>>, tensor<16x16xbf16>) -> tensor<16x16xbf16>
+    %next = arith.addf %scaled, %gate : tensor<16x16xf32>
+    scf.yield %next : tensor<16x16xf32>
+  }
+  tt.return %r : tensor<16x16xf32>
+}
