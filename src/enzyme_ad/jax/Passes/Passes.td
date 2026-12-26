@@ -1838,8 +1838,11 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     After AD, tensor-core-reduce matches FP16/BF16 loop reductions of
     one or two truncated FP32 dots with promoted operands. Use FP16 or
     BF16 inputs for the dots and FP32 for the optional scaling, carry
-    across consecutive loops and a directly consuming lane sum. The
-    structural match applies throughout the named function, including
+    across consecutive loops and a directly consuming lane sum. For
+    an intermediate dot rounded once and immediately extended for an
+    FP32 addition, keep the result in FP32. Also widen the addition of
+    an initial gradient to a dot that seeds the next reduction loop.
+    The structural match applies throughout the named function, including
     the primal sweep in combined reverse mode. This changes rounding
     and can overflow or underflow a narrowed FP32 operand.
 
