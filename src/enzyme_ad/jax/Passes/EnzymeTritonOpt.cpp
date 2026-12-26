@@ -31,6 +31,7 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Support/MathExtras.h"
 #include <limits>
+#include <optional>
 #endif
 
 namespace mlir::enzyme {
@@ -662,9 +663,56 @@ static arith::IndexCastUIOp getTapeIndex(Operation *access) {
   return indices.front().getDefiningOp<arith::IndexCastUIOp>();
 }
 
-// Restrict this optimization to Enzyme's two sibling loops.
-// The producer stores slot i exactly once. The consumer reads slot n-1-j,
-// so replay the forward load at IV (n-1-j) * step.
+// A single producer writes slot i and a single consumer reads n-1-j.
+// Both replay and forward motion need the same bijection between sweeps.
+struct LoopTape {
+  Operation *store, *load;
+  memref::DeallocOp dealloc;
+  scf::ForOp forward, reverse;
+  arith::SubIOp slot;
+};
+
+static std::optional<LoopTape> matchLoopTape(memref::AllocOp alloc) {
+  auto type = alloc.getType();
+  if (type.getRank() != 1 || !type.getLayout().isIdentity() ||
+      type.getMemorySpace())
+    return std::nullopt;
+  Operation *store = nullptr, *load = nullptr;
+  memref::DeallocOp dealloc;
+  for (Operation *user : alloc->getUsers()) {
+    if (!store && isa<memref::StoreOp, enzyme::StoreOp>(user))
+      store = user;
+    else if (!load && isa<memref::LoadOp, enzyme::LoadOp>(user))
+      load = user;
+    else if (!dealloc && isa<memref::DeallocOp>(user))
+      dealloc = cast<memref::DeallocOp>(user);
+    else
+      return std::nullopt;
+  }
+  // A memref can itself be the value stored into a different memref.
+  // Such an escape is not a write of a slot in this allocation.
+  if (!store || !load || store->getOperand(1) != alloc.getResult())
+    return std::nullopt;
+  auto forward = dyn_cast<scf::ForOp>(store->getParentOp());
+  auto reverse = dyn_cast<scf::ForOp>(load->getParentOp());
+  if (!forward || !reverse || forward == reverse ||
+      forward->getBlock() != alloc->getBlock() ||
+      reverse->getBlock() != alloc->getBlock() ||
+      !forward->isBeforeInBlock(reverse) ||
+      (dealloc && (dealloc->getBlock() != alloc->getBlock() ||
+                   !reverse->isBeforeInBlock(dealloc))))
+    return std::nullopt;
+
+  auto write = getTapeIndex<memref::StoreOp, enzyme::StoreOp>(store);
+  auto read = getTapeIndex<memref::LoadOp, enzyme::LoadOp>(load);
+  if (!write || !read)
+    return std::nullopt;
+  auto slot = read.getIn().getDefiningOp<arith::SubIOp>();
+  if (!slot || !visitsAllSlots(alloc, forward, reverse, write.getIn(), slot))
+    return std::nullopt;
+  return LoopTape{store, load, dealloc, forward, reverse, slot};
+}
+
 struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
   ReplayImmutableLoad(MLIRContext *ctx, StringRef function,
                       ArrayRef<int64_t> readonlyArgs,
@@ -674,44 +722,10 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
 
   LogicalResult matchAndRewrite(memref::AllocOp alloc,
                                 PatternRewriter &rewriter) const override {
-    auto type = alloc.getType();
-    if (type.getRank() != 1 || !type.getLayout().isIdentity() ||
-        type.getMemorySpace())
+    auto tape = matchLoopTape(alloc);
+    if (!tape)
       return failure();
-    Operation *store = nullptr, *load = nullptr;
-    memref::DeallocOp dealloc;
-    for (Operation *user : alloc->getUsers()) {
-      if (!store && isa<memref::StoreOp, enzyme::StoreOp>(user))
-        store = user;
-      else if (!load && isa<memref::LoadOp, enzyme::LoadOp>(user))
-        load = user;
-      else if (!dealloc && isa<memref::DeallocOp>(user))
-        dealloc = cast<memref::DeallocOp>(user);
-      else
-        return failure();
-    }
-    // A memref can itself be the value stored into a different memref.
-    // Such an escape is not a write of a slot in this allocation.
-    if (!store || !load || store->getOperand(1) != alloc.getResult())
-      return failure();
-    auto forward = dyn_cast<scf::ForOp>(store->getParentOp());
-    auto reverse = dyn_cast<scf::ForOp>(load->getParentOp());
-    if (!forward || !reverse || forward == reverse ||
-        forward->getBlock() != alloc->getBlock() ||
-        reverse->getBlock() != alloc->getBlock() ||
-        !forward->isBeforeInBlock(reverse) ||
-        (dealloc && (dealloc->getBlock() != alloc->getBlock() ||
-                     !reverse->isBeforeInBlock(dealloc))))
-      return failure();
-
-    auto write = getTapeIndex<memref::StoreOp, enzyme::StoreOp>(store);
-    auto read = getTapeIndex<memref::LoadOp, enzyme::LoadOp>(load);
-    if (!write || !read)
-      return failure();
-    auto slot = read.getIn().getDefiningOp<arith::SubIOp>();
-    if (!slot || !visitsAllSlots(alloc, forward, reverse, write.getIn(), slot))
-      return failure();
-
+    auto [store, load, dealloc, forward, reverse, slot] = *tape;
     Value saved = store->getOperand(0);
     Value tile = saved;
     // A mixed-precision dot can tape the rounded tile. Trace through the
@@ -732,7 +746,7 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
 
     rewriter.setInsertionPoint(load);
     IRMapping mapping;
-    Value iv = read.getIn();
+    Value iv = slot;
     if (getConstantIntValue(forward.getStep()) != 1)
       iv = arith::MulIOp::create(rewriter, load->getLoc(), iv,
                                  forward.getStep());
@@ -797,6 +811,162 @@ static bool reduces(tt::ReduceOp reduce, Value input, unsigned axis) {
          combine.getRhs() == block.getArgument(1) &&
          block.getTerminator()->getOperand(0) == combine.getResult();
 }
+
+// The only remapped values are the reverse slot and the matching tape
+// load. No other reverse-loop block argument (including dH) can move.
+struct GradientSlice {
+  LoopTape &tape;
+  llvm::SetVector<Operation *> ops;
+  DenseSet<Operation *> dead;
+  tt::LoadOp seed;
+  tt::ReduceOp sum;
+
+  bool collect(Value v) {
+    if (v == tape.slot)
+      return true;
+    Operation *op = v.getDefiningOp();
+    if (!op)
+      return cast<BlockArgument>(v).getOwner() == tape.forward->getBlock();
+    if (op->getBlock() == tape.forward->getBlock())
+      return op->isBeforeInBlock(tape.forward);
+    if (op->getBlock() != tape.reverse.getBody())
+      return false;
+    if (ops.contains(op))
+      return true;
+    if (op == tape.load) {
+      ops.insert(op);
+      return true;
+    }
+    if (auto read = dyn_cast<tt::LoadOp>(op)) {
+      if (seed || read.getIsVolatile() || (read.getMask() && !read.getOther()))
+        return false;
+      seed = read;
+    } else if (auto reduce = dyn_cast<tt::ReduceOp>(op)) {
+      if (sum || reduce.getNumOperands() != 1 ||
+          !reduces<arith::AddFOp>(reduce, reduce.getOperand(0),
+                                  reduce.getAxis()))
+        return false;
+      sum = reduce;
+    } else if (op->getNumRegions() || !isPure(op)) {
+      return false;
+    }
+    for (Value operand : op->getOperands())
+      if (!collect(operand))
+        return false;
+    ops.insert(op);
+    return true;
+  }
+
+  bool match(tt::StoreOp store) {
+    for (Value operand : store->getOperands())
+      if (!collect(operand))
+        return false;
+    if (!seed || !sum || !ops.contains(tape.load))
+      return false;
+    // Shared computations stay in the reverse loop. Require that the
+    // reduction and the last use of the state both disappear.
+    dead.insert(store);
+    for (Operation *op : llvm::reverse(ops))
+      if (llvm::all_of(op->getUsers(),
+                       [&](Operation *u) { return dead.contains(u); }))
+        dead.insert(op);
+    return dead.contains(tape.load) && dead.contains(sum);
+  }
+};
+
+// In a combined pullback the primal sweep can already compute some
+// gradients. For example, dQ[i] = sum(H[i] * dO[i]) needs the current
+// state and an output seed, but neither dH nor any later iteration.
+// Move the complete store only when this eliminates the state tape.
+struct MoveGradientToForward : OpRewritePattern<memref::AllocOp> {
+  MoveGradientToForward(MLIRContext *ctx,
+                        const enzyme::EnzymeTritonOptPassOptions &options)
+      : OpRewritePattern(ctx), options(options) {}
+
+  LogicalResult matchAndRewrite(memref::AllocOp alloc,
+                                PatternRewriter &rewriter) const override {
+    auto state = dyn_cast<RankedTensorType>(alloc.getType().getElementType());
+    if (!state || !state.hasStaticShape() || state.getRank() < 2)
+      return failure();
+    auto tape = matchLoopTape(alloc);
+    if (!tape || getConstantIntValue(tape->forward.getStep()) != 1 ||
+        !isa<tt::FuncOp>(alloc->getParentOp()))
+      return failure();
+
+    for (auto store : tape->reverse.getBody()->getOps<tt::StoreOp>()) {
+      auto target = gradient(store.getPtr());
+      if (!target ||
+          findInvalidUse(target, [&](Operation *op) { return op == store; }))
+        continue;
+
+      GradientSlice slice{*tape};
+      if (!slice.match(store) || !unique(store, target))
+        continue;
+
+      // The reverse sweep may consume the seed. A single matching clear
+      // is safe only when no other iteration can already have cleared it.
+      auto seed = slice.seed;
+      auto input = gradient(seed.getPtr());
+      tt::StoreOp clear;
+      if (!input ||
+          findInvalidUse(
+              input,
+              [&](Operation *op) {
+                if (op == seed)
+                  return true;
+                auto write = dyn_cast<tt::StoreOp>(op);
+                if (clear || !write || write->getBlock() != seed->getBlock() ||
+                    !seed->isBeforeInBlock(write) ||
+                    write.getPtr() != seed.getPtr() ||
+                    write.getMask() != seed.getMask() ||
+                    !matchPattern(write.getValue(), m_PosZeroFloat()))
+                  return false;
+                clear = write;
+                return true;
+              }) ||
+          (clear && !unique(clear, input)))
+        continue;
+
+      IRMapping map;
+      map.map(tape->slot, tape->forward.getInductionVar());
+      map.map(tape->load->getResult(0), tape->store->getOperand(0));
+      rewriter.setInsertionPoint(tape->store);
+      for (Operation *op : slice.ops)
+        if (op != tape->load)
+          rewriter.clone(*op, map);
+      rewriter.clone(*store, map);
+      if (clear) {
+        // The cloned load and the consuming store can use different lanes.
+        rewriter.setInsertionPoint(tape->reverse);
+        gpu::BarrierOp::create(rewriter, seed.getLoc());
+      }
+      rewriter.eraseOp(store);
+      for (Operation *op : llvm::reverse(slice.ops))
+        if (slice.dead.contains(op))
+          rewriter.eraseOp(op);
+      rewriter.eraseOp(tape->store);
+      if (tape->dealloc)
+        rewriter.eraseOp(tape->dealloc);
+      rewriter.eraseOp(alloc);
+      return success();
+    }
+    return failure();
+  }
+
+private:
+  BlockArgument gradient(Value ptr) const {
+    auto arg = kernelArgument(ptr, options.function);
+    if (!arg || !llvm::is_contained(options.gradientArgs, arg.getArgNumber()))
+      return {};
+    return arg;
+  }
+
+  bool unique(tt::StoreOp store, BlockArgument arg) const {
+    return enzyme::isInjectiveTritonStore(store, arg, options.gradientGrid,
+                                          options.gradientConstants);
+  }
+  const enzyme::EnzymeTritonOptPassOptions &options;
+};
 
 using LogSoftmaxOp = enzymexla::triton_ext::LogSoftmaxOp;
 
@@ -1073,10 +1243,12 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     // Replay first. Cross-program reductions can reread immutable tiles,
     // but cannot reuse the original program's tape. Widen the exposed
     // loop carries only after ownership has been established.
-    if (!options.tensorCoreReduce)
+    bool knownAccesses = !options.gradientGrid.empty() &&
+                         fn.getBody().hasOneBlock() &&
+                         hasOnlyKnownAccesses(fn, /*checkLoads=*/true);
+    if (!options.tensorCoreReduce && !knownAccesses)
       return success();
-    if (!options.gradientGrid.empty() && fn.getBody().hasOneBlock() &&
-        hasOnlyKnownAccesses(fn, /*checkLoads=*/true)) {
+    if (options.tensorCoreReduce && knownAccesses) {
       SmallVector<int64_t> immutable(options.readonlyArgs);
       llvm::append_range(immutable, options.noaliasArgs);
       enzyme::splitTritonAtomicReductions(
@@ -1085,9 +1257,14 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
           options.cudaAtomicAdd);
     }
     RewritePatternSet reductions(module.getContext());
-    enzyme::addTensorCoreReduce(reductions, fn.getName());
-    // Widening a half-precision carry can expose another FP32 row sum.
-    reductions.add<ReduceLoopRows>(module.getContext());
+    // A single-writer atomic has now become a plain gradient store.
+    if (knownAccesses)
+      reductions.add<MoveGradientToForward>(module.getContext(), options);
+    if (options.tensorCoreReduce) {
+      enzyme::addTensorCoreReduce(reductions, fn.getName());
+      // Widening a half-precision carry can expose another FP32 row sum.
+      reductions.add<ReduceLoopRows>(module.getContext());
+    }
     if (failed(applyPatternsGreedily(fn, std::move(reductions), config)))
       return fn.emitError("enzyme-triton-opt reductions did not converge");
     return success();

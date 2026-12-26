@@ -10,6 +10,7 @@
 #define ENZYME_JAX_IMPLEMENTATIONS_TRITONPOINTERUTILS_H
 
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 
 namespace mlir::enzyme::triton_detail {
 
@@ -21,9 +22,8 @@ inline bool isAddressOp(Operation *op) {
 
 // A contract covers aliases outside the function as well. Reject visible
 // conflicting accesses and escapes before making any changes to the kernel.
-template <typename AccessOp>
-inline Operation *
-findInvalidUse(Value arg, SmallVectorImpl<AccessOp> *accesses = nullptr) {
+inline Operation *findInvalidUse(Value arg,
+                                 llvm::function_ref<bool(Operation *)> accept) {
   SmallVector<Value> worklist{arg};
   while (!worklist.empty()) {
     Value ptr = worklist.pop_back_val();
@@ -31,17 +31,25 @@ findInvalidUse(Value arg, SmallVectorImpl<AccessOp> *accesses = nullptr) {
       Operation *op = use.getOwner();
       if (use.getOperandNumber() != 0)
         return op;
-      if (auto access = dyn_cast<AccessOp>(op)) {
-        if (accesses)
-          accesses->push_back(access);
+      if (accept(op))
         continue;
-      }
       if (!isAddressOp(op))
         return op;
       worklist.push_back(op->getResult(0));
     }
   }
   return nullptr;
+}
+
+template <typename AccessOp>
+inline Operation *
+findInvalidUse(Value arg, SmallVectorImpl<AccessOp> *accesses = nullptr) {
+  return findInvalidUse(arg, [&](Operation *op) {
+    auto access = dyn_cast<AccessOp>(op);
+    if (access && accesses)
+      accesses->push_back(access);
+    return static_cast<bool>(access);
+  });
 }
 
 inline Value pointerRoot(Value ptr) {

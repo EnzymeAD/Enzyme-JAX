@@ -1876,6 +1876,13 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     disjoint read-only seeds. A seed cleared by the kernel prevents replay.
     This changes the order of an otherwise unordered reduction.
 
+    In combined reverse mode, move a gradient store to the matching
+    forward iteration when it eliminates a state tape. Its backward slice
+    must use only the saved state, the matching slot, one gradient seed
+    and values available before the loop. Prove that the destination and
+    any corresponding seed clear are injective across programs, iterations
+    and lanes. Keep the original seed consumption in the reverse sweep.
+
     For a dense row launch, zeroed-args names private input adjoints
     initially filled with positive zero and disjoint from all other
     accesses. The caller guarantees a grid of (rows, column-tiles, 1),
