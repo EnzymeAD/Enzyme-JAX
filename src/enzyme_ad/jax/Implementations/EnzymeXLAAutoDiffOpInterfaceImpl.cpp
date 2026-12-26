@@ -351,7 +351,10 @@ struct GPUWrapperOpInterfaceReverse
       operands.push_back(gutils->popCache(v, builder));
     }
 
-    auto repFor = GPUWrapperOp::create(builder, wrapOp.getLoc(), operands);
+    // The adjoint kernel is named after the primal one, with "/adjoint"
+    // appended.
+    auto repFor =
+        GPUWrapperOp::create(builder, getAdjointLoc(wrapOp.getLoc()), operands);
     for (auto atname : {"passthrough", "target_features", "target_cpu"})
       if (auto attr = wrapOp->getAttr(atname))
         repFor->setAttr(atname, attr);
@@ -535,6 +538,12 @@ struct JITRegionOpInterfaceReverse
     auto region = cast<JITRegionOp>(op);
     Block *oBB = region.getBodyBlock();
 
+    // The ops created here around the reverse region, which seed it and
+    // accumulate its gradients, are inserted before `next`.
+    Block *block = builder.getInsertionBlock();
+    Block::iterator next = builder.getInsertionPoint();
+    Operation *previous = next == block->begin() ? nullptr : &*std::prev(next);
+
     for (BlockArgument arg : oBB->getArguments()) {
       OpResult result = region.getAliasingResult(arg.getArgNumber());
       if (result && !gutils->isConstantValue(result) &&
@@ -570,7 +579,7 @@ struct JITRegionOpInterfaceReverse
         region.getOutputOperandAliasesAttrName(),
         getOneResultPerInputAliases(builder.getContext(), seeds.size()));
     auto revRegion =
-        JITRegionOp::create(builder, region.getLoc(),
+        JITRegionOp::create(builder, getAdjointLoc(region.getLoc()),
                             ValueRange(seeds).getTypes(), seeds, revAttrs);
     // The kernels index a shadow like its primal buffer.
     if (region.getOperandLayoutsAttr()) {
@@ -629,6 +638,17 @@ struct JITRegionOpInterfaceReverse
       Value input = region.getInputs()[arg.getArgNumber()];
       if (!gutils->isConstantValue(input))
         gutils->addToDiffe(input, gradient, builder);
+    }
+
+    // Those ops are part of the adjoint too, so that profiles count them with
+    // its kernels.
+    if (builder.getInsertionBlock() == block) {
+      Location adjointLoc = revRegion.getLoc();
+      Block::iterator first =
+          previous ? std::next(previous->getIterator()) : block->begin();
+      for (Operation &created : llvm::make_range(first, next))
+        if (&created != revRegion.getOperation())
+          created.setLoc(adjointLoc);
     }
 
     return success(valid);

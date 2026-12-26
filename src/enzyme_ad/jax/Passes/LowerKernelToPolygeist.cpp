@@ -218,6 +218,26 @@ struct LowerKernelToPolygeistPass
     return success();
   }
 
+  // The name of the kernel `kernel` runs in the debug info: that of `kernel`,
+  // or else of the first function it calls that has one, e.g. the Julia kernel
+  // that Reactant's `##call__` wrapper calls.
+  static StringAttr getKernelDebugName(FunctionOpInterface kernel,
+                                       SymbolTableCollection &symbolTables) {
+    auto getName = [](Operation *op) -> StringAttr {
+      auto fused = dyn_cast<FusedLocWith<LLVM::DISubprogramAttr>>(op->getLoc());
+      return fused ? fused.getMetadata().getName() : StringAttr();
+    };
+    if (StringAttr name = getName(kernel))
+      return name;
+    StringAttr name;
+    kernel.walk([&](CallOpInterface call) {
+      if (CallableOpInterface callee = getDefinedCallee(call, symbolTables))
+        name = getName(callee);
+      return name ? WalkResult::interrupt() : WalkResult::advance();
+    });
+    return name;
+  }
+
   LogicalResult rewriteCall(enzymexla::KernelCallOp call,
                             SymbolTableCollection &symbolTables) {
     Operation *symbol =
@@ -229,6 +249,14 @@ struct LowerKernelToPolygeistPass
       return call.emitError("cannot expose an external kernel body");
     if (kernel.getNumArguments() != call.getInputs().size())
       return call.emitError("kernel argument count does not match call inputs");
+
+    // The jit_call and the loop of the kernel are at the call, marked with the
+    // name of the kernel if the debug info has it, so that XLA names the call
+    // and gpu-kernel-outlining the device kernel after it.
+    Location loc = call.getLoc();
+    if (StringAttr name = getKernelDebugName(kernel, symbolTables);
+        name && !name.empty())
+      loc = enzyme::getKernelLoc(name, loc);
 
     SmallVector<Value> launchValues{call.getGridx(),  call.getGridy(),
                                     call.getGridz(),  call.getBlockx(),
@@ -332,8 +360,7 @@ struct LowerKernelToPolygeistPass
 
     // On the device, the loop runs in a gpu_wrapper; on the host, as is.
     if (gpuWrapper) {
-      auto wrapper =
-          enzymexla::GPUWrapperOp::create(builder, call.getLoc(), bounds);
+      auto wrapper = enzymexla::GPUWrapperOp::create(builder, loc, bounds);
       builder.setInsertionPoint(wrapper.getBody()->getTerminator());
     }
     for (auto [karg, buffer] : llvm::zip_equal(kernel.getArguments(), buffers))
@@ -438,7 +465,7 @@ struct LowerKernelToPolygeistPass
     // The jit_call has the results, aliases and attributes of the kernel call.
     builder.setInsertionPoint(call);
     auto jitCall = enzymexla::JITCallOp::create(
-        builder, call.getLoc(), call.getResultTypes(),
+        builder, loc, call.getResultTypes(),
         SymbolRefAttr::get(wrapperFn.getSymNameAttr()), call.getInputs(),
         /*backend_config=*/builder.getStringAttr(""),
         call.getOperandLayoutsAttr(), call.getArgAttrsAttr(),

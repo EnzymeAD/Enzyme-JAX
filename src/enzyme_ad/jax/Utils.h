@@ -78,6 +78,24 @@ Block *getAllocaBlock(Operation *op);
 /// [A-Za-z0-9_$] is replaced by '_', and a leading digit is prefixed by '_'.
 std::string getLegalPTXIdentifier(StringRef name);
 
+/// Returns the name `loc` gives the op at it: that of its first named
+/// location, looking through a call site to its callee and joining the names in
+/// a fused location with ';'. XLA names an HLO instruction's op_name the same
+/// way.
+std::string getLocName(Location loc);
+
+/// Returns the location of the adjoint of an op at `loc`: `loc`, named after
+/// the op with "/adjoint" appended, so that profiles tell the two apart.
+Location getAdjointLoc(Location loc);
+
+/// Returns `loc` marked as the location of the kernel `name`, e.g. the Julia
+/// function a kernel call runs, so that the device kernel it becomes is named
+/// after it.
+Location getKernelLoc(StringRef name, Location loc);
+
+/// Returns whether `loc` has a location marked by getKernelLoc.
+bool hasKernelLoc(Location loc);
+
 llvm::Expected<void *> lookupSymbol(const char *name);
 extern "C" MLIR_CAPI_EXPORTED void EnzymeJaXMapSymbol(const char *name,
                                                       void *symbol);

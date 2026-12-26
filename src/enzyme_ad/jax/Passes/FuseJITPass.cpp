@@ -611,9 +611,15 @@ LogicalResult rewriteFusion(RewriterBase &rewriter, JITFusionInfo &fusionInfo,
 
   // Replace the group with one JIT call preserving its results and aliases.
   // Outside users between the group members must see the fused results.
+  // Its location fuses those of the calls, so it still names every one of
+  // them (XLA joins their names into the op_name it reports in profiles).
+  SmallVector<Location> callLocs;
+  callLocs.reserve(fusionCalls.size());
+  for (enzymexla::JITCallOp call : fusionCalls)
+    callLocs.push_back(call.getLoc());
   rewriter.setInsertionPoint(firstCall);
   auto newCall = rewriter.create<enzymexla::JITCallOp>(
-      firstCall.getLoc(), fusedResultTypes,
+      rewriter.getFusedLoc(callLocs), fusedResultTypes,
       mlir::FlatSymbolRefAttr::get(rewriter.getContext(), fusedName), fusedArgs,
       StringAttr::get(rewriter.getContext(), ""),
       /*operand_layouts=*/firstCall.getOperandLayoutsAttr()

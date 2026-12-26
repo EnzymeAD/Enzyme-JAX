@@ -148,6 +148,54 @@ std::string getLegalPTXIdentifier(StringRef name) {
   return legalName;
 }
 
+std::string getLocName(Location loc) {
+  if (auto named = dyn_cast<NameLoc>(loc))
+    return named.getName().str();
+  if (auto callSite = dyn_cast<CallSiteLoc>(loc))
+    return getLocName(callSite.getCallee());
+  std::string names;
+  if (auto fused = dyn_cast<FusedLoc>(loc)) {
+    for (Location inner : fused.getLocations()) {
+      std::string name = getLocName(inner);
+      if (name.empty())
+        continue;
+      if (!names.empty())
+        names += ";";
+      names += name;
+    }
+  }
+  return names;
+}
+
+Location getAdjointLoc(Location loc) {
+  std::string name = getLocName(loc);
+  name = name.empty() ? "adjoint" : name + "/adjoint";
+  return NameLoc::get(StringAttr::get(loc.getContext(), name), loc);
+}
+
+// The metadata of the fused location getKernelLoc marks a kernel's with.
+static constexpr StringLiteral kernelLocMarker = "enzymexla.kernel";
+
+Location getKernelLoc(StringRef name, Location loc) {
+  MLIRContext *context = loc.getContext();
+  Location named = NameLoc::get(StringAttr::get(context, name), loc);
+  return FusedLoc::get({named}, StringAttr::get(context, kernelLocMarker),
+                       context);
+}
+
+bool hasKernelLoc(Location loc) {
+  return loc
+      ->walk([](Location inner) {
+        auto fused = dyn_cast<FusedLoc>(inner);
+        auto marker =
+            fused ? dyn_cast_or_null<StringAttr>(fused.getMetadata()) : nullptr;
+        return marker && marker.getValue() == kernelLocMarker
+                   ? WalkResult::interrupt()
+                   : WalkResult::advance();
+      })
+      .wasInterrupted();
+}
+
 void commonLowerUpdateWithoutCorners(enzymexla::UpdateWithoutCornersOp extend,
                                      PatternRewriter &rewriter) {
 
