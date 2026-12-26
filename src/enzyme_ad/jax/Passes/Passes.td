@@ -1851,6 +1851,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     dot inputs before removing relaxed gradient atomic adds. Preserve
     FP16/BF16 storage rounding. For an FP32 atomic add, accumulate one
     or two private dot contributions in FP32 without intermediate rounding.
+    A dot of two promoted inputs can also stay in FP32 through a multiply
+    when the scaled result feeds a gradient atomic add.
 
     After AD, tensor-core-reduce matches FP16/BF16 loop reductions of
     one or two truncated FP32 dots with promoted operands. Use FP16 or
