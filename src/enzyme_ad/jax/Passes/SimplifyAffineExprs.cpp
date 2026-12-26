@@ -1953,6 +1953,117 @@ struct SimplifyAccessAffineExprs : public OpRewritePattern<T> {
   }
 };
 
+// Checks whether replacing an `affine.apply` with `vals` preserves how
+// downstream affine ops can use it as a symbol or dim. Note that in MLIR
+// `isValidSymbol(v, scope)` implies `isValidDim(v, scope)`, so
+// `!wasValidSym && !wasDimOnly` means the original op was not a valid dim.
+static bool preservesAffineSymbolRole(ArrayRef<Value> vals, Region *scope,
+                                      bool wasValidSym, bool wasDimOnly) {
+  if (wasValidSym) {
+    for (Value v : vals)
+      if (!affine::isValidSymbol(v, scope))
+        return false;
+    return true;
+  }
+  if (wasDimOnly)
+    return true;
+  bool allDims = true;
+  bool anyNonSym = false;
+  for (Value v : vals) {
+    if (!affine::isValidDim(v, scope)) {
+      allDims = false;
+      break;
+    }
+    if (!affine::isValidSymbol(v, scope))
+      anyNonSym = true;
+  }
+  return !(allDims && anyNonSym);
+}
+
+struct SimplifyApplyAffineExprs
+    : public OpRewritePattern<affine::AffineApplyOp> {
+  using OpRewritePattern<affine::AffineApplyOp>::OpRewritePattern;
+  IslAnalysis &islAnalysis;
+  SimplifyApplyAffineExprs(MLIRContext &context, IslAnalysis &islAnalysis)
+      : OpRewritePattern<affine::AffineApplyOp>(&context),
+        islAnalysis(islAnalysis) {}
+  LogicalResult matchAndRewrite(affine::AffineApplyOp op,
+                                PatternRewriter &rewriter) const override {
+    SmallVector<Operation *> enclosing;
+    affine::getEnclosingAffineOps(*op, &enclosing);
+    if (enclosing.empty())
+      return failure();
+    isl_ctx *ctx = islAnalysis.getCtx();
+    auto [domain, cst] =
+        ::getDomain(ctx, op, /*overApproximationAllowed=*/true);
+    if (!domain)
+      return failure();
+    AffineMap inMap = op.getAffineMap();
+    SmallVector<Value> inOperands(op.getMapOperands().begin(),
+                                  op.getMapOperands().end());
+    affine::canonicalizeMapAndOperands(&inMap, &inOperands);
+    AffineValueMap avm(inMap, inOperands, {});
+    auto simplified = handleAffineValueMap(islAnalysis, avm, domain, cst);
+    if (!simplified)
+      return failure();
+    AffineMap newMap = simplified->getAffineMap();
+    SmallVector<Value> newOperands(simplified->getOperands().begin(),
+                                   simplified->getOperands().end());
+    affine::canonicalizeMapAndOperands(&newMap, &newOperands);
+    newMap = mlir::enzyme::recreateExpr(newMap);
+    if (newMap.isSingleConstant()) {
+      rewriter.replaceOpWithNewOp<arith::ConstantIndexOp>(
+          op, newMap.getSingleConstantResult());
+      return success();
+    }
+
+    // Do not rewrite when `isl_aff_gist` simplified nothing and only `sortSum`
+    // reordered the original expression (which would swap operand order).
+    AffineExpr origNormExpr =
+        sortSum(mlir::enzyme::recreateExpr(simplifyAffineExpr(
+            inMap.getResult(0), inMap.getNumDims(), inMap.getNumSymbols())));
+    AffineMap origNormMap =
+        AffineMap::get(inMap.getNumDims(), inMap.getNumSymbols(), origNormExpr,
+                       op.getContext());
+    SmallVector<Value> origNormOperands(inOperands.begin(), inOperands.end());
+    affine::canonicalizeMapAndOperands(&origNormMap, &origNormOperands);
+    origNormMap = mlir::enzyme::recreateExpr(origNormMap);
+    if (newMap == origNormMap && llvm::equal(newOperands, origNormOperands))
+      return failure();
+
+    // Replacing `op` with a dim-only value breaks downstream affine users that
+    // legally used `op` in a symbol position (either as a valid symbol or as a
+    // non-dim value). Reject rewrites that turn a non-dim-only `affine.apply`
+    // into a dim-only result, or demote a valid symbol to a non-symbol.
+    Region *scope = affine::getAffineScope(op);
+    bool wasValidSym = affine::isValidSymbol(op, scope);
+    bool wasDimOnly = affine::isValidDim(op, scope) && !wasValidSym;
+
+    AffineExpr res = newMap.getResult(0);
+    if (auto dim = dyn_cast<AffineDimExpr>(res)) {
+      Value repl = newOperands[dim.getPosition()];
+      if (!preservesAffineSymbolRole(repl, scope, wasValidSym, wasDimOnly))
+        return failure();
+      rewriter.replaceOp(op, repl);
+      return success();
+    }
+    if (auto sym = dyn_cast<AffineSymbolExpr>(res)) {
+      Value repl = newOperands[newMap.getNumDims() + sym.getPosition()];
+      if (!preservesAffineSymbolRole(repl, scope, wasValidSym, wasDimOnly))
+        return failure();
+      rewriter.replaceOp(op, repl);
+      return success();
+    }
+    if (!preservesAffineSymbolRole(newOperands, scope, wasValidSym, wasDimOnly))
+      return failure();
+    if (newMap == op.getAffineMap() &&
+        llvm::equal(newOperands, op.getMapOperands()))
+      return failure();
+    rewriter.replaceOpWithNewOp<affine::AffineApplyOp>(op, newMap, newOperands);
+    return success();
+  }
+};
+
 struct SimplifyIfAffineExprs : public OpRewritePattern<AffineIfOp> {
   using OpRewritePattern<AffineIfOp>::OpRewritePattern;
   IslAnalysis &islAnalysis;
@@ -1984,6 +2095,7 @@ void mlir::populateAffineExprSimplificationPatterns(
     SimplifyAccessAffineExprs<affine::AffineStoreOp>,
     SimplifyAccessAffineExprs<affine::AffineVectorLoadOp>,
     SimplifyAccessAffineExprs<affine::AffineVectorStoreOp>,
+    SimplifyApplyAffineExprs,
     SimplifyIfAffineExprs,
     PruneParallelBounds,
     FoldCmpUsingLoopBounds,
