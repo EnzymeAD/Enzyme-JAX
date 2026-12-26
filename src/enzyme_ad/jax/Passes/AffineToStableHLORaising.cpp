@@ -1098,7 +1098,7 @@ bool isSafeToSpeculativelyExecuteAtScope(Operation *scope, Operation *op) {
 }
 
 // A buffer raised with leading lane dimensions (see the memref.alloca case)
-// is indexed by the lane induction variables before its own indices.
+// is indexed by its lane expressions before its own indices.
 static void prependLaneDims(Value memref, affine::AffineValueMap &avm,
                             DenseMap<Value, affine::AffineValueMap> &maps) {
   auto it = maps.find(memref);
@@ -1109,8 +1109,8 @@ static void prependLaneDims(Value memref, affine::AffineValueMap &avm,
   AffineMap map = avm.getAffineMap();
   unsigned nd = map.getNumDims();
   SmallVector<AffineExpr> exprs;
-  for (unsigned k = 0; k < K; ++k)
-    exprs.push_back(getAffineDimExpr(k, map.getContext()));
+  for (AffineExpr e : lane.getAffineMap().getResults())
+    exprs.push_back(e);
   for (AffineExpr e : map.getResults())
     exprs.push_back(e.shiftDims(nd, K));
   SmallVector<Value> operands(lane.getOperands().begin(),
@@ -1122,20 +1122,25 @@ static void prependLaneDims(Value memref, affine::AffineValueMap &avm,
       operands);
 }
 
-// The lane induction variables' raised values, to prepend to a memref.load
-// or memref.store's indices; nullopt when one is not raised.
+// The lane expressions' raised values, to prepend to a memref.load or
+// memref.store's indices; nullopt when one is not raised.
 static std::optional<SmallVector<Value>>
-laneIndices(Value memref, IRMapping &mapping,
-            DenseMap<Value, affine::AffineValueMap> &maps) {
+laneIndices(Value memref, Operation *op, OpBuilder &builder, IRMapping &mapping,
+            DenseMap<Value, affine::AffineValueMap> &maps, ParallelContext pc) {
   SmallVector<Value> indices;
   auto it = maps.find(memref);
   if (it == maps.end())
     return indices;
-  for (Value iv : it->second.getOperands()) {
-    Value mapped = mapping.lookupOrNull(iv);
-    if (!mapped || !maps.count(mapped))
+  affine::AffineValueMap lane = it->second;
+  Location loc = rewriteLocation(op->getLoc(), pc.options.strip_llvm_debuginfo);
+  for (AffineExpr expr : lane.getAffineMap().getResults()) {
+    auto expanded = expandAffineExpr(builder, loc, expr, lane.getOperands(),
+                                     mapping, maps, lane.getNumDims(), pc);
+    if (failed(expanded))
       return std::nullopt;
-    indices.push_back(mapped);
+    auto [index, indexMap] = *expanded;
+    maps[index] = indexMap;
+    indices.push_back(index);
   }
   return indices;
 }
@@ -2108,8 +2113,8 @@ tryEmitClampedAffineLoad(Location loc, Value mappedMemref,
       if (numIters < 1 || !usedIVs.insert(laneIV).second)
         return nullptr;
       axisIVs.push_back(laneIV);
-      axes.push_back(enzyme::ClampedAffineAxis{numIters, 1, 0, std::nullopt,
-                                               std::nullopt});
+      axes.push_back(enzyme::ClampedAffineAxis{numIters, pc.ranges[ivPos].step,
+                                               0, std::nullopt, std::nullopt});
     }
   }
 
@@ -5491,7 +5496,7 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
       return success();
     }
 
-    auto lIndicesOr = laneIndices(memref, mapping, maps);
+    auto lIndicesOr = laneIndices(memref, op, builder, mapping, maps, pc);
     if (!lIndicesOr)
       return failure();
     SmallVector<Value> lIndices = std::move(*lIndicesOr);
@@ -5521,7 +5526,7 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
       return failure();
     Value value = rmw.getValue();
     Value memref = rmw.getMemref();
-    auto sIndicesOr = laneIndices(memref, mapping, maps);
+    auto sIndicesOr = laneIndices(memref, op, builder, mapping, maps, pc);
     if (!sIndicesOr)
       return failure();
     SmallVector<Value> sIndices = std::move(*sIndicesOr);
@@ -5556,7 +5561,7 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
       return failure();
     Value value = rmw.getValue();
     Value memref = rmw.getMemref();
-    auto sIndicesOr = laneIndices(memref, mapping, maps);
+    auto sIndicesOr = laneIndices(memref, op, builder, mapping, maps, pc);
     if (!sIndicesOr)
       return failure();
     SmallVector<Value> sIndices = std::move(*sIndicesOr);
@@ -5646,7 +5651,7 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
     Value value = storeOp.getValueToStore();
     Value memref = storeOp.getMemref();
 
-    auto sIndicesOr = laneIndices(memref, mapping, maps);
+    auto sIndicesOr = laneIndices(memref, op, builder, mapping, maps, pc);
     if (!sIndicesOr)
       return failure();
     SmallVector<Value> sIndices = std::move(*sIndicesOr);
@@ -6269,19 +6274,24 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
       return op->emitError("cannot raise dynamic or non-primitive alloca")
              << *op;
     // Under batched axes every lane owns a copy: the buffer gets one leading
-    // dimension per batched axis whose loop encloses the alloca, and its map
-    // records the axes so that each access indexes its lane's copy first.
+    // dimension per batched axis whose loop encloses the alloca, as long as
+    // the range of its induction variable, and its map records where along
+    // it each lane's copy is, so that each access indexes that first: at the
+    // distance of the induction variable from its lower bound.
     // Shared memory sits between the grid and the thread parallel, so it
     // batches over the grid alone.
     SmallVector<int64_t> shape;
     SmallVector<Value> laneIVs;
+    SmallVector<AffineExpr> laneExprs;
     for (auto [range, iv] : llvm::zip(pc.ranges, pc.ivs)) {
       Operation *owner = affine::getAffineParallelInductionVarOwner(iv);
       if (!owner)
         owner = affine::getForInductionVarOwner(iv);
       if (!owner || !owner->isAncestor(alloca))
         continue;
-      shape.push_back(range.getNumIters());
+      shape.push_back(std::max<int64_t>(range.ub - range.lb, 0));
+      laneExprs.push_back(getAffineDimExpr(laneIVs.size(), op->getContext()) -
+                          range.lb);
       laneIVs.push_back(iv);
     }
     shape.append(MT.getShape().begin(), MT.getShape().end());
@@ -6291,13 +6301,10 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
         TT, cast<ElementsAttr>(makeAttr(TT, 0)));
     mapping.map(alloca.getResult(), zero);
     maps[zero] = affine::AffineValueMap(AffineMap::get(op->getContext()), {});
-    if (!laneIVs.empty()) {
-      SmallVector<AffineExpr> exprs;
-      for (unsigned k = 0; k < laneIVs.size(); ++k)
-        exprs.push_back(getAffineDimExpr(k, op->getContext()));
+    if (!laneIVs.empty())
       maps[alloca.getResult()] = affine::AffineValueMap(
-          AffineMap::get(laneIVs.size(), 0, exprs, op->getContext()), laneIVs);
-    }
+          AffineMap::get(laneIVs.size(), 0, laneExprs, op->getContext()),
+          laneIVs);
     return success();
   }
 
