@@ -1800,6 +1800,12 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     Only direct read-only pointer uses and matching forward and reverse
     unit-stride loops are supported. Unmatched tapes are left intact.
 
+    A launcher can instead supply noalias-args. Each such argument must
+    designate storage disjoint from every other pointer argument across the
+    launch. All accesses must stay within the allocation of their base
+    argument. Infer immutability only for non-escaping load-only arguments
+    when all writes are accounted for. Other candidates retain their tapes.
+
     Optionally round dot inputs to FP16 when one was extended from FP16
     and the only result consumer truncates to FP16. Accumulation remains
     FP32. This approximation can overflow, underflow or lose accuracy.
@@ -1821,6 +1827,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
            "Limit optimization to this tt.func (required for argument indices)">,
     ListOption<"readonlyArgs", "readonly-args", "int64_t",
                "Zero-based pointer arguments with immutable pointees">,
+    ListOption<"noaliasArgs", "noalias-args", "int64_t",
+               "Disjoint pointer arguments to analyze for immutable replay">,
     Option<"allowFp16Dot", "allow-fp16-dot", "bool", "false",
            "Allow rounding promoted dot operands to FP16">,
     Option<"detachSoftmaxShift", "detach-softmax-shift", "bool", "false",
