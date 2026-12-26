@@ -2648,6 +2648,113 @@ struct ConvertActivity
   bool isArgInactive(Operation *op, size_t idx) const { return isInactive(op); }
 };
 
+// A bitcast_convert between a float and an integer of the same width is
+// inactive when it is part of a nextfloat/prevfloat: every path between the two
+// bitcasts moves the bit pattern by one. Like Enzyme.jl, this gives nextfloat
+// and prevfloat a zero derivative.
+//
+// Other bitcasts are left active, and differentiating them is an error, because
+// integer arithmetic on the bits can have a nonzero derivative: adding to the
+// exponent scales the value and flipping the sign bit negates it.
+struct BitcastConvertActivity
+    : public ActivityOpInterface::ExternalModel<BitcastConvertActivity,
+                                                BitcastConvertOp> {
+  static bool isConstant(Value v) {
+    while (auto bcast = v.getDefiningOp<BroadcastInDimOp>())
+      v = bcast.getOperand();
+    return matchPattern(v, m_Constant());
+  }
+
+  // Returns true if every element of `v` is 1 or -1.
+  static bool isUnitStep(Value v) {
+    while (auto bcast = v.getDefiningOp<BroadcastInDimOp>())
+      v = bcast.getOperand();
+    if (auto select = v.getDefiningOp<SelectOp>())
+      return isUnitStep(select.getOnTrue()) && isUnitStep(select.getOnFalse());
+    DenseIntElementsAttr attr;
+    if (!matchPattern(v, m_Constant(&attr)))
+      return false;
+    return llvm::all_of(attr.getValues<APInt>(), [](const APInt &val) {
+      return val.isOne() || val.isAllOnes();
+    });
+  }
+
+  static bool stepsByOne(Operation *op) {
+    if (auto add = dyn_cast<AddOp>(op))
+      return isUnitStep(add.getLhs()) || isUnitStep(add.getRhs());
+    if (auto sub = dyn_cast<SubtractOp>(op))
+      return isUnitStep(sub.getRhs());
+    return false;
+  }
+
+  // Returns true if the result of `op` may hold bits of its operands unchanged.
+  static bool forwardsBits(Operation *op) {
+    return isa<AndOp, OrOp, XorOp, SelectOp, BroadcastInDimOp, ReshapeOp,
+               TransposeOp, SliceOp>(op);
+  }
+
+  // Returns true if `bits` is only computed from constants and stepped values.
+  static bool onlyFromSteps(Value bits) {
+    SetVector<Value> worklist;
+    worklist.insert(bits);
+    for (size_t i = 0; i < worklist.size(); ++i) {
+      Value v = worklist[i];
+      if (isConstant(v))
+        continue;
+      Operation *def = v.getDefiningOp();
+      if (!def)
+        return false;
+      if (stepsByOne(def))
+        continue;
+      if (auto cast = dyn_cast<BitcastConvertOp>(def)) {
+        if (!isConstant(cast.getOperand()))
+          return false;
+        continue;
+      }
+      if (!forwardsBits(def))
+        return false;
+      if (auto select = dyn_cast<SelectOp>(def)) {
+        worklist.insert(select.getOnTrue());
+        worklist.insert(select.getOnFalse());
+        continue;
+      }
+      worklist.insert(def->operand_begin(), def->operand_end());
+    }
+    return true;
+  }
+
+  // Returns true if `bits` is only ever compared or stepped.
+  static bool onlyToSteps(Value bits) {
+    SetVector<Value> worklist;
+    worklist.insert(bits);
+    for (size_t i = 0; i < worklist.size(); ++i) {
+      for (Operation *user : worklist[i].getUsers()) {
+        if (isa<CompareOp>(user) || stepsByOne(user))
+          continue;
+        if (!forwardsBits(user))
+          return false;
+        worklist.insert(user->getResult(0));
+      }
+    }
+    return true;
+  }
+
+  bool isInactive(Operation *op) const {
+    auto cast = llvm::cast<BitcastConvertOp>(op);
+    Type inTy = getElementTypeOrSelf(cast.getOperand().getType());
+    Type outTy = getElementTypeOrSelf(cast.getType());
+    if (!inTy.isIntOrFloat() || !outTy.isIntOrFloat() ||
+        inTy.getIntOrFloatBitWidth() != outTy.getIntOrFloatBitWidth())
+      return false;
+    if (isa<IntegerType>(inTy) && isa<FloatType>(outTy))
+      return onlyFromSteps(cast.getOperand());
+    if (isa<FloatType>(inTy) && isa<IntegerType>(outTy))
+      return onlyToSteps(cast.getResult());
+    return false;
+  }
+  bool isArgInactive(Operation *op, size_t idx) const { return isInactive(op); }
+};
+
 struct ADDataFlowWhileOp
     : public ADDataFlowOpInterface::ExternalModel<ADDataFlowWhileOp, WhileOp> {
 
@@ -5748,6 +5855,7 @@ void mlir::enzyme::registerStableHLODialectAutoDiffInterface(
 
     ScatterOp::attachInterface<ScatterActivity>(*context);
     ConvertOp::attachInterface<ConvertActivity>(*context);
+    BitcastConvertOp::attachInterface<BitcastConvertActivity>(*context);
     ScatterOp::attachInterface<AutoDiffScatterFwd>(*context);
     ScatterOp::attachInterface<AutoDiffScatterRev>(*context);
     OptimizationBarrierOp::attachInterface<AutoDiffOptimizationBarrierFwd>(
