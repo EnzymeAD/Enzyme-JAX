@@ -242,6 +242,10 @@ static bool isLoweredDivSelect(SelectOp sel) {
   return false;
 }
 
+bool mlir::matchLoweredDivSelect(Value v, Value &lhs, Value &rhs) {
+  return matchLoweredDiv(v, lhs, rhs) != LoweredDiv::None;
+}
+
 static AffineExpr applyLoweredDiv(LoweredDiv kind, AffineExpr lhs,
                                   AffineExpr rhs) {
   switch (kind) {
@@ -377,7 +381,8 @@ struct AffineApplyNormalizer {
   /// definition has no affine form stays the symbol it is.
   static std::optional<AffineApplyNormalizer>
   Create(AffineMap map, ArrayRef<Value> operands, PatternRewriter *rewriter,
-         DominanceInfo *DI, Region *scope, bool throughSymbols = false);
+         DominanceInfo *DI, Region *scope, bool throughSymbols = false,
+         const DenseSet<Value> *opaqueValues = nullptr);
 
   /// Returns the AffineMap resulting from normalization.
   AffineMap getAffineMap() { return affineMap; }
@@ -391,7 +396,8 @@ struct AffineApplyNormalizer {
 private:
   AffineApplyNormalizer(AffineMap map, ArrayRef<Value> operands,
                         PatternRewriter *rewriter, DominanceInfo *DI,
-                        Region *scope, bool throughSymbols);
+                        Region *scope, bool throughSymbols,
+                        const DenseSet<Value> *opaqueValues);
 
   /// Helper function to insert `v` into the coordinate system of the current
   /// AffineApplyNormalizer. Returns the AffineDimExpr with the corresponding
@@ -427,7 +433,7 @@ static bool shiftScale(Value amount, int64_t &scale) {
 
 // Whether `rhs` is acceptable as an affine divisor: non-constant symbols or
 // strictly positive constants (`AffineExpr::floorDiv`/`%` require rhs > 0).
-static Value peelCasts(Value v);
+static Value peelCasts(Value v, const DenseSet<Value> *opaqueValues = nullptr);
 
 static bool positiveDivisorOK(Value rhs) {
   APInt c;
@@ -455,8 +461,10 @@ static bool isAffineForArg(Value val) {
 // The value under the casts and extensions the normalizer reads through. A
 // sign-extended i1 is not read through: true becomes -1, so the extension is
 // the value.
-static Value peelCasts(Value v) {
+static Value peelCasts(Value v, const DenseSet<Value> *opaqueValues) {
   while (true) {
+    if (opaqueValues && opaqueValues->contains(v))
+      break;
     if (auto idx = v.getDefiningOp<IndexCastOp>()) {
       if (idx.getIn().getType().isInteger(1))
         break;
@@ -524,22 +532,31 @@ bool isTrivialAffineSymbol(Value v, Region *scope) {
 // With `throughSymbols`, a valid symbol is still composed through when it is a
 // cast of another value or arithmetic with an affine form; only a value whose
 // definition has neither stays the symbol it is.
-static bool keptAsSymbol(Value v, Region *scope, bool throughSymbols) {
+static bool keptAsSymbol(Value v, Region *scope, bool throughSymbols,
+                         const DenseSet<Value> *opaqueValues = nullptr) {
+  if (opaqueValues && opaqueValues->contains(v))
+    return true;
   if (!isValidSymbolInt(v, /*recur*/ false, scope))
     return false;
   if (!throughSymbols)
     return true;
-  Value inner = peelCasts(v);
+  Value inner = peelCasts(v, opaqueValues);
+  if (opaqueValues && opaqueValues->contains(inner))
+    return false;
   return inner == v && !composableSymbol(inner, scope);
 }
 
 static bool legalCondition(Value en, bool dim, Region *scope,
-                           bool throughSymbols) {
+                           bool throughSymbols,
+                           const DenseSet<Value> *opaqueValues = nullptr) {
+  if (opaqueValues && opaqueValues->contains(en))
+    return false;
+
   if (en.getDefiningOp<affine::AffineApplyOp>())
     return true;
 
   if (throughSymbols && isValidSymbolInt(en, /*recur*/ false, scope) &&
-      !keptAsSymbol(en, scope, throughSymbols))
+      !keptAsSymbol(en, scope, throughSymbols, opaqueValues))
     return true;
 
   if (!dim && !isValidSymbolInt(en, /*recur*/ false, scope)) {
@@ -549,13 +566,19 @@ static bool legalCondition(Value en, bool dim, Region *scope,
     }
   }
 
-  bool kept = keptAsSymbol(en, scope, throughSymbols);
+  bool kept = keptAsSymbol(en, scope, throughSymbols, opaqueValues);
 
-  while (auto ic = en.getDefiningOp<IndexCastOp>())
+  while (auto ic = en.getDefiningOp<IndexCastOp>()) {
     en = ic.getIn();
+    if (opaqueValues && opaqueValues->contains(en))
+      return false;
+  }
 
-  while (auto ic = en.getDefiningOp<IndexCastUIOp>())
+  while (auto ic = en.getDefiningOp<IndexCastUIOp>()) {
     en = ic.getIn();
+    if (opaqueValues && opaqueValues->contains(en))
+      return false;
+  }
 
   APInt intValue;
   if ((en.getDefiningOp<AddIOp>() || en.getDefiningOp<SubIOp>() ||
@@ -636,11 +659,10 @@ bool isNonTopLevelPureSymbol(Value value) {
 /// extra API calls for such uses, which haven't popped up until now) and the
 /// benefit potentially big: simpler and more maintainable code for a
 /// non-trivial, recursive, procedure.
-AffineApplyNormalizer::AffineApplyNormalizer(AffineMap map,
-                                             ArrayRef<Value> operands,
-                                             PatternRewriter *rewriter,
-                                             DominanceInfo *DI, Region *scope,
-                                             bool throughSymbols) {
+AffineApplyNormalizer::AffineApplyNormalizer(
+    AffineMap map, ArrayRef<Value> operands, PatternRewriter *rewriter,
+    DominanceInfo *DI, Region *scope, bool throughSymbols,
+    const DenseSet<Value> *opaqueValues) {
   assert(map.getNumInputs() == operands.size() &&
          "number of operands does not match the number of map inputs");
 
@@ -923,64 +945,69 @@ AffineApplyNormalizer::AffineApplyNormalizer(AffineMap map,
   // 2. Compose affine::AffineApplyOps and dispatch dims or symbols.
   for (unsigned i = 0, e = todoOperands.size(); i < e; ++i) {
     auto t = todoOperands[i];
-    auto decast = peelCasts(t);
+    auto decast = peelCasts(t, opaqueValues);
 
-    if (!keptAsSymbol(t, scope, throughSymbols)) {
+    if (!keptAsSymbol(t, scope, throughSymbols, opaqueValues)) {
       t = decast;
     }
 
+    bool isOpaque = opaqueValues && (opaqueValues->contains(t) ||
+                                     opaqueValues->contains(decast));
     Value loweredLhs, loweredRhs;
-    LoweredDiv lowered = matchLoweredDiv(t, loweredLhs, loweredRhs);
+    LoweredDiv lowered = isOpaque ? LoweredDiv::None
+                                  : matchLoweredDiv(t, loweredLhs, loweredRhs);
 
     // Only promote one at a time, lest we end up with two dimensions
     // multiplying each other.
 
-    if (((!keptAsSymbol(t, scope, throughSymbols) &&
-          (t.getDefiningOp<AddIOp>() || t.getDefiningOp<SubIOp>() ||
-           (t.getDefiningOp<OrIOp>() && isDisjoint(t)) ||
-           (t.getDefiningOp<MulIOp>() &&
-            ((isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
-              isValidSymbolInt(t.getDefiningOp()->getOperand(1), /*recur*/ true,
-                               scope)) ||
-             (isValidIndex(t.getDefiningOp()->getOperand(1), scope) &&
-              isValidSymbolInt(t.getDefiningOp()->getOperand(0), /*recur*/ true,
-                               scope))) &&
-            !(fix(t.getDefiningOp()->getOperand(0), false) &&
-              fix(t.getDefiningOp()->getOperand(1), false))
+    if (!isOpaque &&
+        (((!keptAsSymbol(t, scope, throughSymbols, opaqueValues) &&
+           (t.getDefiningOp<AddIOp>() || t.getDefiningOp<SubIOp>() ||
+            (t.getDefiningOp<OrIOp>() && isDisjoint(t)) ||
+            (t.getDefiningOp<MulIOp>() &&
+             ((isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
+               isValidSymbolInt(t.getDefiningOp()->getOperand(1),
+                                /*recur*/ true, scope)) ||
+              (isValidIndex(t.getDefiningOp()->getOperand(1), scope) &&
+               isValidSymbolInt(t.getDefiningOp()->getOperand(0),
+                                /*recur*/ true, scope))) &&
+             !(fix(t.getDefiningOp()->getOperand(0), false) &&
+               fix(t.getDefiningOp()->getOperand(1), false))
 
-                ) ||
-           ((t.getDefiningOp<DivUIOp>() || t.getDefiningOp<DivSIOp>()) &&
-            (isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
+                 ) ||
+            ((t.getDefiningOp<DivUIOp>() || t.getDefiningOp<DivSIOp>()) &&
+             (isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
+              isValidSymbolInt(t.getDefiningOp()->getOperand(1), /*recur*/ true,
+                               scope) &&
+              positiveDivisorOK(t.getDefiningOp()->getOperand(1))) &&
+             (!(fix(t.getDefiningOp()->getOperand(0), false) &&
+                fix(t.getDefiningOp()->getOperand(1), false)))) ||
+            (isa_and_nonnull<DivSIOp, DivUIOp, RemSIOp, RemUIOp>(
+                 t.getDefiningOp()) &&
+             isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
              isValidSymbolInt(t.getDefiningOp()->getOperand(1), /*recur*/ true,
                               scope) &&
-             positiveDivisorOK(t.getDefiningOp()->getOperand(1))) &&
-            (!(fix(t.getDefiningOp()->getOperand(0), false) &&
-               fix(t.getDefiningOp()->getOperand(1), false)))) ||
-           (isa_and_nonnull<DivSIOp, DivUIOp, RemSIOp, RemUIOp>(
-                t.getDefiningOp()) &&
-            isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
-            isValidSymbolInt(t.getDefiningOp()->getOperand(1), /*recur*/ true,
-                             scope) &&
-            positiveDivisorOK(t.getDefiningOp()->getOperand(1))) ||
-           (lowered != LoweredDiv::None && isValidIndex(loweredLhs, scope) &&
-            isValidSymbolInt(loweredRhs, /*recur*/ true, scope) &&
-            positiveDivisorOK(loweredRhs)) ||
-           t.getDefiningOp<ConstantIntOp>() ||
-           t.getDefiningOp<ConstantIndexOp>())) ||
-         ((decast.getDefiningOp<AddIOp>() || decast.getDefiningOp<SubIOp>() ||
-           (decast.getDefiningOp<OrIOp>() && isDisjoint(decast)) ||
-           decast.getDefiningOp<MulIOp>() || decast.getDefiningOp<RemUIOp>() ||
-           decast.getDefiningOp<RemSIOp>() || decast.getDefiningOp<ShRUIOp>() ||
-           decast.getDefiningOp<ShLIOp>()) &&
-          (decast.getDefiningOp()
-               ->getOperand(1)
-               .getDefiningOp<ConstantIntOp>() ||
-           decast.getDefiningOp()
-               ->getOperand(1)
-               .getDefiningOp<ConstantIndexOp>()) &&
-          shiftScaleOK(decast.getDefiningOp()) &&
-          (!isa<RemUIOp, RemSIOp>(decast.getDefiningOp()) ||
-           positiveDivisorOK(decast.getDefiningOp()->getOperand(1)))))) {
+             positiveDivisorOK(t.getDefiningOp()->getOperand(1))) ||
+            (lowered != LoweredDiv::None && isValidIndex(loweredLhs, scope) &&
+             isValidSymbolInt(loweredRhs, /*recur*/ true, scope) &&
+             positiveDivisorOK(loweredRhs)) ||
+            t.getDefiningOp<ConstantIntOp>() ||
+            t.getDefiningOp<ConstantIndexOp>())) ||
+          ((decast.getDefiningOp<AddIOp>() || decast.getDefiningOp<SubIOp>() ||
+            (decast.getDefiningOp<OrIOp>() && isDisjoint(decast)) ||
+            decast.getDefiningOp<MulIOp>() || decast.getDefiningOp<RemUIOp>() ||
+            decast.getDefiningOp<RemSIOp>() ||
+            decast.getDefiningOp<ShRUIOp>() ||
+            decast.getDefiningOp<ShLIOp>()) &&
+           (decast.getDefiningOp()
+                ->getOperand(1)
+                .getDefiningOp<ConstantIntOp>() ||
+            decast.getDefiningOp()
+                ->getOperand(1)
+                .getDefiningOp<ConstantIndexOp>()) &&
+           shiftScaleOK(decast.getDefiningOp()) &&
+           (!isa<RemUIOp, RemSIOp>(decast.getDefiningOp()) ||
+            positiveDivisorOK(decast.getDefiningOp()->getOperand(1))))))) {
       t = decast;
       LLVM_DEBUG(llvm::dbgs() << " Replacing: " << t << "\n");
 
@@ -1203,7 +1230,8 @@ AffineApplyNormalizer::AffineApplyNormalizer(AffineMap map,
       else
         dimReplacements.push_back(affineApplyMap.getResult(0));
     } else {
-      if (!isValidSymbolInt(t, /*recur*/ false, scope)) {
+      if (!isValidSymbolInt(t, /*recur*/ false, scope) &&
+          !(!rewriter && isOpaque)) {
         Value orig = t;
         if (t.getDefiningOp()) {
           if ((t = fix(t, false))) {
@@ -1278,9 +1306,10 @@ AffineApplyNormalizer::AffineApplyNormalizer(AffineMap map,
 std::optional<AffineApplyNormalizer>
 AffineApplyNormalizer::Create(AffineMap map, ArrayRef<Value> operands,
                               PatternRewriter *rewriter, DominanceInfo *DI,
-                              Region *scope, bool throughSymbols) {
+                              Region *scope, bool throughSymbols,
+                              const DenseSet<Value> *opaqueValues) {
   AffineApplyNormalizer normalizer(map, operands, rewriter, DI, scope,
-                                   throughSymbols);
+                                   throughSymbols, opaqueValues);
   if (!normalizer.legalized)
     return std::nullopt;
   return normalizer;
@@ -1303,9 +1332,10 @@ AffineDimExpr AffineApplyNormalizer::renumberOneDim(Value v) {
 [[nodiscard]] static bool
 composeAffineMapAndOperands(AffineMap *map, SmallVectorImpl<Value> *operands,
                             PatternRewriter *rewriter, DominanceInfo *DI,
-                            Region *scope, bool throughSymbols = false) {
-  auto normalizer = AffineApplyNormalizer::Create(*map, *operands, rewriter, DI,
-                                                  scope, throughSymbols);
+                            Region *scope, bool throughSymbols = false,
+                            const DenseSet<Value> *opaqueValues = nullptr) {
+  auto normalizer = AffineApplyNormalizer::Create(
+      *map, *operands, rewriter, DI, scope, throughSymbols, opaqueValues);
   if (!normalizer)
     return false;
   auto normalizedMap = normalizer->getAffineMap();
@@ -1319,11 +1349,13 @@ composeAffineMapAndOperands(AffineMap *map, SmallVectorImpl<Value> *operands,
 }
 
 bool need(AffineMap *map, SmallVectorImpl<Value> *operands, Region *scope,
-          bool throughSymbols = false) {
+          bool throughSymbols = false,
+          const DenseSet<Value> *opaqueValues = nullptr) {
   assert(map->getNumInputs() == operands->size());
   for (size_t i = 0; i < map->getNumInputs(); ++i) {
     auto v = (*operands)[i];
-    if (legalCondition(v, i < map->getNumDims(), scope, throughSymbols))
+    if (legalCondition(v, i < map->getNumDims(), scope, throughSymbols,
+                       opaqueValues))
       return true;
   }
   return false;
@@ -1354,7 +1386,8 @@ static Value castToIndex(OpBuilder &b, Location loc, Value v) {
     PatternRewriter *builder, AffineMap *map, SmallVectorImpl<Value> *operands,
     DominanceInfo *DI, Region *scope,
     SmallVectorImpl<Operation *> *insertedOps = nullptr,
-    bool throughSymbols = false) {
+    bool throughSymbols = false,
+    const DenseSet<Value> *opaqueValues = nullptr) {
   IRMapping indexMap;
   if (builder)
     for (auto op : *operands) {
@@ -1378,9 +1411,9 @@ static Value castToIndex(OpBuilder &b, Location loc, Value v) {
       }
     }
   assert(map->getNumInputs() == operands->size());
-  while (need(map, operands, scope, throughSymbols)) {
+  while (need(map, operands, scope, throughSymbols, opaqueValues)) {
     if (!composeAffineMapAndOperands(map, operands, builder, DI, scope,
-                                     throughSymbols))
+                                     throughSymbols, opaqueValues))
       return false;
     assert(map->getNumInputs() == operands->size());
   }
@@ -1444,11 +1477,12 @@ void fully2ComposeAffineMapAndOperands(
 
 bool fully2ComposeAffineMapAndOperands(AffineMap *map,
                                        SmallVectorImpl<Value> *operands,
-                                       Region *scope, bool throughSymbols) {
+                                       Region *scope, bool throughSymbols,
+                                       const DenseSet<Value> *opaqueValues) {
   return fully2ComposeAffineMapAndOperands(/*builder=*/nullptr, map, operands,
                                            /*DI=*/nullptr, scope,
                                            /*insertedOps=*/nullptr,
-                                           throughSymbols);
+                                           throughSymbols, opaqueValues);
 }
 
 void fully2ComposeIntegerSetAndOperands(
