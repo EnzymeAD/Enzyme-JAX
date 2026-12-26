@@ -1873,9 +1873,12 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     the primal sweep in combined reverse mode. This changes rounding
     and can overflow or underflow a narrowed FP32 operand.
 
-    Before AD, optionally detach the common shift of finite row softmax.
-    This may change derivative rounding. Run remove-unnecessary-enzyme-ops
-    after AD to clean up the marker.
+    Before AD, optionally detach the common maximum of a finite softmax
+    or log-softmax along the normalization axis. For FP32 log-softmax
+    (natural or base two), differentiate the normalized result directly.
+    This may change derivative rounding. After AD run
+    remove-unnecessary-enzyme-ops and enzyme-triton-opt without
+    detach-softmax-shift to restore ordinary Triton operations.
   }];
   let dependentDialects = ["mlir::enzyme::EnzymeDialect", "gpu::GPUDialect"];
   let options = [
@@ -1912,7 +1915,7 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     Option<"tensorCoreReduce", "tensor-core-reduce", "bool", "false",
            "Use FP16/BF16 dot operands and FP32 loop accumulators">,
     Option<"detachSoftmaxShift", "detach-softmax-shift", "bool", "false",
-           "Detach the common maximum in a finite row softmax before AD">
+           "Detach the common maximum in finite softmax and log-softmax before AD">
   ];
 }
 

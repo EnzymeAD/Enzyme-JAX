@@ -22,7 +22,7 @@ def ApplyTritonFoldExpandedSum : EnzymeTritonPatternOp<"fold_expanded_sum"> {
 
 def ApplyTritonDetachSoftmaxShift
     : EnzymeTritonPatternOp<"detach_softmax_shift"> {
-  let summary = "Detach the common maximum of a finite row softmax before AD";
+  let summary = "Detach the common maximum of finite softmax and log-softmax before AD";
 }
 
 def ApplyTritonTensorCoreReduce : EnzymeTritonPatternOp<"tensor_core_reduce"> {
