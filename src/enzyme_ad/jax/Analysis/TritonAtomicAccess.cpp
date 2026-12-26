@@ -221,6 +221,19 @@ public:
     }
   }
 
+  // Resolve a launch-dependent loop bound, such as min(ceil(T / BT), cap),
+  // with the same checked integer arithmetic used for pointer offsets.
+  std::optional<int64_t> constantBound(Value bound) {
+    auto expr = index(bound, {});
+    if (expr.is_null() || !expr.is_cst().is_true())
+      return std::nullopt;
+    auto c = expr.constant_val();
+    if (!c.is_int().is_true() || !c.is_pos().is_true() ||
+        !c.le(INT32_MAX).is_true())
+      return std::nullopt;
+    return c.get_num_si();
+  }
+
   template <typename Op> isl::map writes(Op op, BlockArgument base) {
     isl::aff offset = isl::aff::zero_on_domain(space);
     Value ptr = op.getPtr();
@@ -310,6 +323,9 @@ static isl::map getWrites(isl::ctx ctx, Op op, BlockArgument base,
       return {};
     auto lb = getConstantIntValue(loop.getLowerBound());
     auto ub = getConstantIntValue(loop.getUpperBound());
+    if (!ub && !constants.empty())
+      ub = TileAccess(ctx, grid, {}, {}, constants)
+               .constantBound(loop.getUpperBound());
     auto step = getConstantIntValue(loop.getStep());
     if (!lb || !ub || !step || *lb < 0 || *ub <= *lb || *ub > INT32_MAX ||
         *step <= 0 || *step > INT32_MAX)
