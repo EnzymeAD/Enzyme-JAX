@@ -30,6 +30,7 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/RegionUtils.h"
+#include "shardy/dialect/sdy/ir/constants.h"
 #include "shardy/dialect/sdy/ir/utils.h"
 #include "src/enzyme_ad/jax/Analysis/PartialSymmetryAnalysis.h"
 #include "src/enzyme_ad/jax/BlockOpOrder.h"
@@ -37713,6 +37714,15 @@ struct TransposeReverse final
   }
 };
 
+static bool hasOnlySdyOrEnzymexlaDiscardableAttrs(Operation *op) {
+  for (NamedAttribute attr : op->getDiscardableAttrs()) {
+    StringRef name = attr.getName().strref();
+    if (name != sdy::kShardingAttr && !name.starts_with("enzymexla."))
+      return false;
+  }
+  return true;
+}
+
 struct ElementwiseReshapeLike
     : public CheckedOpTraitRewritePattern<OpTrait::Elementwise,
                                           ElementwiseReshapeLike> {
@@ -37722,6 +37732,17 @@ struct ElementwiseReshapeLike
 
   LogicalResult matchAndRewriteImpl(Operation *op,
                                     PatternRewriter &rewriter) const {
+    if (op->getNumResults() != 1 || op->getNumRegions() != 0 ||
+        op->getNumSuccessors() != 0 || !isPure(op))
+      return failure();
+    if (!hasOnlySdyOrEnzymexlaDiscardableAttrs(op))
+      return failure();
+
+    auto resTy = cast<RankedTensorType>(op->getResult(0).getType());
+    if (resTy.getEncoding() ||
+        isa<quant::UniformQuantizedPerAxisType>(resTy.getElementType()))
+      return failure();
+
     SmallVector<Value> parentOperands;
     Operation *operandOp = nullptr;
     for (auto operand : op->getOperands()) {
@@ -37732,11 +37753,19 @@ struct ElementwiseReshapeLike
       if (!isa<stablehlo::ReshapeOp, stablehlo::BroadcastInDimOp>(defOp))
         return failure();
 
+      if (cast<RankedTensorType>(operand.getType()).getEncoding())
+        return failure();
+
       // Transpose-like broadcasts are governed by transpose propagation (not
       // reshape propagation); moving them down here cycles with
       // transpose_like_broadcast_elementwise when reshape_propagate = :down
       // and transpose_propagate = :up.
       if (isTransposeReshapeLikeBroadcast(defOp))
+        return failure();
+
+      auto parentTy =
+          dyn_cast<RankedTensorType>(defOp->getOperand(0).getType());
+      if (!parentTy || !parentTy.hasStaticShape() || parentTy.getEncoding())
         return failure();
 
       auto defOpOperation = defOp->getOperand(0).getDefiningOp();
@@ -37769,20 +37798,74 @@ struct ElementwiseReshapeLike
       parentOperands.push_back(defOp->getOperand(0));
     }
 
-    if (parentOperands.size() == 0)
+    if (parentOperands.empty())
       return failure();
 
-    auto elemOp = rewriter.create(
-        op->getLoc(), op->getName().getIdentifier(), ValueRange(parentOperands),
-        TypeRange{RankedTensorType::get(
-            cast<RankedTensorType>(parentOperands[0].getType()).getShape(),
-            cast<RankedTensorType>(op->getResult(0).getType())
-                .getElementType())},
-        op->getAttrs(), {}, {});
-    auto reshapeLikeOp = rewriter.create(
-        op->getLoc(), operandOp->getName().getIdentifier(),
-        ValueRange{elemOp->getResult(0)}, TypeRange{op->getResult(0).getType()},
-        operandOp->getAttrs(), {}, {});
+    if (!hasOnlySdyOrEnzymexlaDiscardableAttrs(operandOp))
+      return failure();
+
+    auto parentTy = cast<RankedTensorType>(parentOperands[0].getType());
+    // Do not hoist elementwise ops from 0 elements to >0 elements (which does
+    // more work and can introduce traps on ops such as arith.divsi).
+    if (resTy.getNumElements() == 0 && parentTy.getNumElements() > 0)
+      return failure();
+
+    sdy::TensorShardingPerValueAttr opSharding = sdy::getShardingPerValue(op);
+    sdy::TensorShardingPerValueAttr operandSharding =
+        sdy::getShardingPerValue(operandOp);
+    if ((opSharding && opSharding.size() != 1) ||
+        (operandSharding && operandSharding.size() != 1))
+      return failure();
+    // Bail when operandOp is sharded while op is unannotated: ambiguous
+    // between open pre-propagation and replicated post-propagation.
+    if (operandSharding && !opSharding)
+      return failure();
+
+    sdy::TensorShardingAttr elemSharding;
+    if (opSharding) {
+      if (op->getParentOfType<sdy::ManualComputationOp>())
+        return failure();
+      sdy::TensorShardingAttr opValSharding = opSharding.getSharding(0);
+      if (!opValSharding.getUnreducedAxes().empty())
+        return failure();
+      if (operandSharding) {
+        sdy::TensorShardingAttr operandValSharding =
+            operandSharding.getSharding(0);
+        if (!operandValSharding.getUnreducedAxes().empty() ||
+            operandValSharding.getMeshOrRef() != opValSharding.getMeshOrRef())
+          return failure();
+      }
+      elemSharding = getSdySharding(parentOperands[0]);
+      for (size_t i = 1; i < parentOperands.size(); ++i) {
+        if (getSdySharding(parentOperands[i]) != elemSharding)
+          return failure();
+      }
+      if (elemSharding &&
+          (!elemSharding.getUnreducedAxes().empty() ||
+           elemSharding.getRank() != parentTy.getRank() ||
+           elemSharding.getMeshOrRef() != opValSharding.getMeshOrRef()))
+        return failure();
+    }
+
+    // Preserve native properties while dropping shape-specific discardable
+    // attributes (sdy.sharding and enzymexla.* analysis caches).
+    DictionaryAttr emptyAttrs = rewriter.getDictionaryAttr({});
+    Operation *elemOp = rewriter.insert(Operation::create(
+        op->getLoc(), op->getName(),
+        TypeRange{
+            RankedTensorType::get(parentTy.getShape(), resTy.getElementType())},
+        ValueRange(parentOperands), emptyAttrs, op->getPropertiesStorage(),
+        BlockRange(), /*numRegions=*/0));
+    if (elemSharding)
+      sdy::setShardings(elemOp, elemSharding);
+
+    Operation *reshapeLikeOp = rewriter.insert(Operation::create(
+        op->getLoc(), operandOp->getName(), TypeRange{resTy},
+        ValueRange{elemOp->getResult(0)}, emptyAttrs,
+        operandOp->getPropertiesStorage(), BlockRange(), /*numRegions=*/0));
+    if (opSharding)
+      sdy::setShardings(reshapeLikeOp, opSharding);
+
     rewriter.replaceOp(op, reshapeLikeOp);
     return success();
   }

@@ -65,6 +65,11 @@
 namespace mlir {
 namespace enzyme {
 
+/// Returns the `sdy.sharding` attached to `value`, or null when absent or when
+/// `sdy::getShardableValue` resolves to a non-entry `FunctionOpInterface` block
+/// argument.
+sdy::TensorShardingAttr getSdySharding(Value value);
+
 /// Returns true if replacing uses of `fromValue` with `toValue` preserves any
 /// explicit `sdy.sharding` or `mhlo.sharding` annotation attached to
 /// `fromValue`.

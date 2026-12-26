@@ -73,10 +73,15 @@ static bool isNonEntryFunctionBlockArg(Value value) {
 }
 
 /// Returns the `sdy.sharding` attached to `value`, or null when absent or when
-/// `sdy::getShardableValue` resolves to a non-entry `FunctionOpInterface` block
+/// `value` or `sdy::getShardableValue(value)` is a detached or non-entry block
 /// argument. Shardy's `sdy::getSharding` forwards any `FunctionOpInterface`
 /// block argument directly to `getArgAttrOfType` without an entry-block check.
-static sdy::TensorShardingAttr getSdySharding(Value value) {
+sdy::TensorShardingAttr getSdySharding(Value value) {
+  if (auto blockArg = dyn_cast<BlockArgument>(value)) {
+    Block *owner = blockArg.getOwner();
+    if (!owner || !owner->getParentOp() || !owner->isEntryBlock())
+      return sdy::TensorShardingAttr();
+  }
   Value shardable = sdy::getShardableValue(value);
   if (!shardable || isNonEntryFunctionBlockArg(shardable))
     return sdy::TensorShardingAttr();
