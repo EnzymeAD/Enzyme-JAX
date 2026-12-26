@@ -7343,8 +7343,11 @@ static std::optional<llvm::BitVector> lanesReadBySlices(Operation *root,
   auto type = cast<RankedTensorType>(root->getResult(0).getType());
   llvm::BitVector read(type.getShape()[dim]);
   SmallVector<Operation *> ops(root->getUsers());
+  SmallPtrSet<Operation *, 16> visited;
   while (!ops.empty()) {
     auto cur = ops.pop_back_val();
+    if (!visited.insert(cur).second)
+      continue;
     if (auto reader = dyn_cast<stablehlo::SliceOp>(cur)) {
       read.set(reader.getStartIndices()[dim], reader.getLimitIndices()[dim]);
       continue;
@@ -8140,6 +8143,8 @@ struct UnaryPadPush final : CheckedOpRewritePattern<T, UnaryPadPush<T>> {
       return failure();
     if (anyPadSizesNegative(pad))
       return failure();
+    if (!llvm::hasSingleElement(pad->getUsers()))
+      return failure();
 
     auto padval = pad.getPaddingValue();
     auto padval2 = T::create(
@@ -8215,12 +8220,16 @@ struct ConcatPushBinop final
 
     for (auto v : op.getOperands()) {
       if (auto t = v.getDefiningOp<stablehlo::ConvertOp>()) {
+        if (!t->hasOneUse())
+          return failure();
         converts.push_back(
             cast<RankedTensorType>(t.getType()).getElementType());
         v = t.getOperand();
       } else
         converts.push_back(nullptr);
       if (auto t = v.getDefiningOp<T>()) {
+        if (!t->hasOneUse())
+          return failure();
         lhs.push_back(t->getOperand(0));
         rhs.push_back(t->getOperand(1));
       } else
@@ -8261,12 +8270,15 @@ struct ConcatPushBinop final
 // same dim included all the way down (one rewrite then flattens a deep
 // nest, rather than one level per rewrite with every user woken at each),
 // and those empty along dim dropped.
-static void flattenConcatOperands(ValueRange operands, uint64_t dim,
+static constexpr size_t kMaxFlattenedConcatOperands = 1024;
+
+static bool flattenConcatOperands(ValueRange operands, uint64_t dim,
                                   SmallVectorImpl<Value> &vals, bool &changed) {
   for (Value v : operands) {
     if (auto c2 = v.getDefiningOp<stablehlo::ConcatenateOp>()) {
       if (c2.getDimension() == dim) {
-        flattenConcatOperands(c2.getInputs(), dim, vals, changed);
+        if (!flattenConcatOperands(c2.getInputs(), dim, vals, changed))
+          return false;
         changed = true;
         continue;
       }
@@ -8275,8 +8287,11 @@ static void flattenConcatOperands(ValueRange operands, uint64_t dim,
       changed = true;
       continue;
     }
+    if (vals.size() >= kMaxFlattenedConcatOperands)
+      return false;
     vals.push_back(v);
   }
+  return true;
 }
 
 struct ConcatFuse final
@@ -8292,7 +8307,9 @@ struct ConcatFuse final
     }
     SmallVector<Value> vals;
     bool changed = false;
-    flattenConcatOperands(op.getOperands(), op.getDimension(), vals, changed);
+    if (!flattenConcatOperands(op.getOperands(), op.getDimension(), vals,
+                               changed))
+      return failure();
     if (!changed)
       return failure();
     rewriter.replaceOpWithNewOp<stablehlo::ConcatenateOp>(
@@ -8577,6 +8594,9 @@ struct TGammaConstProp final
       return success();
     }
 
+    if (inputAttr.getNumElements() > enzyme::kMaxNonSplatConstantElements)
+      return failure();
+
     SmallVector<APFloat> results;
     for (auto val : inputAttr.getValues<APFloat>())
       results.push_back(computeTGamma(val));
@@ -8619,6 +8639,9 @@ struct LGammaConstProp final
           op, DenseElementsAttr::get(resultType, result));
       return success();
     }
+
+    if (inputAttr.getNumElements() > enzyme::kMaxNonSplatConstantElements)
+      return failure();
 
     SmallVector<APFloat> results;
     for (auto val : inputAttr.getValues<APFloat>())
@@ -8735,6 +8758,9 @@ struct CHLOLGammaConstProp final
           op, DenseElementsAttr::get(resultType, result));
       return success();
     }
+
+    if (inputAttr.getNumElements() > enzyme::kMaxNonSplatConstantElements)
+      return failure();
 
     SmallVector<APFloat> results;
     for (auto val : inputAttr.getValues<APFloat>())
@@ -9166,6 +9192,8 @@ struct ChloInfConstProp final
 
       outAttr = DenseElementsAttr::get(resultTy, resVals);
     } else {
+      if (inputAttr.getNumElements() > enzyme::kMaxNonSplatConstantElements)
+        return failure();
       SmallVector<APInt> resVals;
       resVals.reserve(inputAttr.getNumElements());
 
@@ -9897,7 +9925,7 @@ struct ScatterToDynamicUpdateSlice final
   }
 };
 
-bool is_broadcastable_compare(Value operand);
+bool is_broadcastable_compare(Value operand, DenseMap<Value, bool> &memo);
 
 // Returns true if `bcastOp` can fuse with its producer (directly or after
 // TransposeAllUsersSlice pushes a transpose through an intervening slice).
@@ -10061,6 +10089,7 @@ struct ElementwiseAllTransposeOperandsSimplifyBase
       // through compare(iota|splat, iota|splat) and and(broadcastable_compare).
       if (isa<stablehlo::CompareOp, stablehlo::AndOp>(op) &&
           op->getNumOperands() == 2) {
+        DenseMap<Value, bool> memo;
         auto isBroadcastCompareOperand = [&](size_t i) -> bool {
           if (isa<stablehlo::CompareOp>(op)) {
             if (operands[i].getDefiningOp<stablehlo::IotaOp>())
@@ -10069,7 +10098,7 @@ struct ElementwiseAllTransposeOperandsSimplifyBase
             return matchPattern(operands[i], m_Constant(&attr)) &&
                    attr.isSplat();
           }
-          return is_broadcastable_compare(operands[i]);
+          return is_broadcastable_compare(operands[i], memo);
         };
         if (isBroadcastCompareOperand(0) && isBroadcastCompareOperand(1))
           return rewriter.notifyMatchFailure(
@@ -10592,6 +10621,8 @@ struct ReduceOrAnd
                    : initV;
       result = DenseElementsAttr::get(outTy, v);
     } else {
+      if (input.getNumElements() > enzyme::kMaxNonSplatConstantElements)
+        return failure();
       // Which input dims survive, in order, and the output strides.
       llvm::SmallDenseSet<int64_t> reduced(op.getDimensions().begin(),
                                            op.getDimensions().end());
@@ -11490,9 +11521,13 @@ struct NoNanZeroBasePowSimplify final
   }
 };
 
-bool is_broadcastable_compare(Value operand) {
+bool is_broadcastable_compare(Value operand, DenseMap<Value, bool> &memo) {
+  auto it = memo.find(operand);
+  if (it != memo.end())
+    return it->second;
+  bool result = false;
   if (auto cmp = operand.getDefiningOp<stablehlo::CompareOp>()) {
-
+    result = true;
     for (int i = 0; i < 2; i++) {
       auto v = cmp->getOperand(i);
       if (v.getDefiningOp<stablehlo::IotaOp>()) {
@@ -11504,15 +11539,15 @@ bool is_broadcastable_compare(Value operand) {
           continue;
         }
       }
-      return false;
+      result = false;
+      break;
     }
-    return true;
+  } else if (auto andv = operand.getDefiningOp<stablehlo::AndOp>()) {
+    result = is_broadcastable_compare(andv.getLhs(), memo) &&
+             is_broadcastable_compare(andv.getRhs(), memo);
   }
-  if (auto andv = operand.getDefiningOp<stablehlo::AndOp>()) {
-    return is_broadcastable_compare(andv.getLhs()) &&
-           is_broadcastable_compare(andv.getRhs());
-  }
-  return false;
+  memo[operand] = result;
+  return result;
 }
 
 struct BroadcastCompare
@@ -11522,7 +11557,10 @@ struct BroadcastCompare
 
   LogicalResult matchAndRewriteImpl(stablehlo::BroadcastInDimOp op,
                                     PatternRewriter &rewriter) const {
-    if (!is_broadcastable_compare(op.getOperand()))
+    if (!op.getOperand().hasOneUse())
+      return failure();
+    DenseMap<Value, bool> memo;
+    if (!is_broadcastable_compare(op.getOperand(), memo))
       return failure();
 
     auto operand = op.getOperand().getDefiningOp();
@@ -12978,6 +13016,8 @@ struct CompareConvert
             };
             if (attr.isSplat())
               return fitsValue(attr.getSplatValue<APInt>());
+            if (attr.getNumElements() > enzyme::kMaxNonSplatConstantElements)
+              return false;
             return llvm::all_of(attr.getValues<APInt>(), fitsValue);
           };
           if (!fits(mask) || !fits(expected))
@@ -20846,6 +20886,8 @@ static bool matchConstantPrefixMask(Value pred, int64_t &dim, int64_t &K,
   ElementsAttr cond;
   if (!matchPattern(pred, m_Constant(&cond)) || cond.isSplat())
     return false;
+  if (cond.getNumElements() > enzyme::kMaxNonSplatConstantElements)
+    return false;
   SmallVector<bool> values(cond.getValues<bool>().begin(),
                            cond.getValues<bool>().end());
   ArrayRef<int64_t> shape = type.getShape();
@@ -22757,6 +22799,8 @@ struct ReduceConstProp final
         result = DenseElementsAttr::get(
             outTy, splat(fold, ity, seed, input.getSplatValue<APInt>(), count));
       } else if (constantInput) {
+        if (input.getNumElements() > enzyme::kMaxNonSplatConstantElements)
+          return failure();
         SmallVector<APInt> acc(outTy.getNumElements(), seed);
         int64_t i = 0;
         for (const APInt &v : input.getValues<APInt>()) {
@@ -22800,6 +22844,8 @@ struct ReduceConstProp final
         result = DenseElementsAttr::get(
             outTy, splat(fold, seed, input.getSplatValue<APFloat>(), count));
       } else {
+        if (input.getNumElements() > enzyme::kMaxNonSplatConstantElements)
+          return failure();
         SmallVector<APFloat> acc(outTy.getNumElements(), seed);
         int64_t i = 0;
         for (const APFloat &v : input.getValues<APFloat>()) {
@@ -23328,6 +23374,9 @@ static bool extractGridIotasFromAttr(DenseElementsAttr constAttr,
   auto shape = tensorType.getShape();
   auto strides = computeStrides(shape);
   int64_t numElements = tensorType.getNumElements();
+  if (numElements > enzyme::kMaxNonSplatConstantElements) {
+    return false;
+  }
 
   auto values = constAttr.getValues<APInt>();
 
@@ -23393,6 +23442,8 @@ extractComponentIotasFromAttr(DenseElementsAttr attr, int64_t indexVectorDim,
   if (indexVectorDim >= rank || ty.getDimSize(indexVectorDim) == 1 ||
       attr.isSplat())
     return extractGridIotasFromAttr(attr, result);
+  if (ty.getNumElements() > enzyme::kMaxNonSplatConstantElements)
+    return false;
   // The component on its own, the index vector dimension kept as one.
   SmallVector<int64_t> shape(ty.getShape());
   shape[indexVectorDim] = 1;
@@ -31683,6 +31734,8 @@ struct WhileIdempotentDUS
       return true;
 
     if (auto dus = value.getDefiningOp<stablehlo::DynamicUpdateSliceOp>()) {
+      if (updates.contains(dus))
+        return true;
       for (auto ind : dus.getStartIndices()) {
         if (!isIdempotent(ind, whileOp, position, updates))
           return false;
@@ -31698,6 +31751,8 @@ struct WhileIdempotentDUS
     }
 
     if (auto dus = value.getDefiningOp<enzymexla::UpdateWithoutCornersOp>()) {
+      if (updates.contains(dus))
+        return true;
       if (!isIdempotent(dus.getUpdate(), whileOp, position, updates))
         return false;
 
@@ -32884,6 +32939,8 @@ struct ScatterIndicesAreUnique
       if (denseAttr.isSplat()) {
         uniqueIndices = numPoints == 1;
       } else {
+        if (denseAttr.getNumElements() > enzyme::kMaxNonSplatConstantElements)
+          return failure();
         // The index tuples, each the tupleSize values along the index
         // vector dimension of one scatter point, laid out point by point.
         SmallVector<int64_t> strides(shape.size());
@@ -48032,6 +48089,9 @@ struct ScatterMaskedIndexSlice final
     return std::make_pair(*lo, *hi);
   }
 
+  // Bounds the elements of a constant index read for where it is live.
+  static constexpr int64_t kMaxConstantIndices = 1 << 16;
+
   // The smallest box holding every position where `mask` holds, by
   // dimension, and whether the mask holds on all of it; none when it holds
   // nowhere.
@@ -48039,6 +48099,13 @@ struct ScatterMaskedIndexSlice final
       std::pair<SmallVector<std::pair<int64_t, int64_t>>, bool>>
   trueBox(DenseElementsAttr mask) {
     auto shape = cast<RankedTensorType>(mask.getType()).getShape();
+    if (!mask.isSplat() && mask.getNumElements() > kMaxConstantIndices) {
+      SmallVector<std::pair<int64_t, int64_t>> fullBox;
+      fullBox.reserve(shape.size());
+      for (int64_t size : shape)
+        fullBox.emplace_back(0, size);
+      return std::make_pair(std::move(fullBox), false);
+    }
     SmallVector<std::pair<int64_t, int64_t>> box;
     for (int64_t size : shape)
       box.push_back({size, 0});
@@ -48117,9 +48184,6 @@ struct ScatterMaskedIndexSlice final
     });
     return success();
   }
-
-  // Bounds the elements of a constant index read for where it is live.
-  static constexpr int64_t kMaxConstantIndices = 1 << 16;
 
   // Indices that are a constant, on the grid through a broadcast: the
   // positions whose index vector is out of bounds write nothing, and are the
@@ -49570,6 +49634,9 @@ static bool divMulReassociable(mlir::Value res, mlir::Attribute aAttr,
   if (aSplat && bSplat)
     return exact(a.getSplatValue<llvm::APInt>(),
                  b.getSplatValue<llvm::APInt>());
+  if ((!aSplat && a.getNumElements() > enzyme::kMaxNonSplatConstantElements) ||
+      (!bSplat && b.getNumElements() > enzyme::kMaxNonSplatConstantElements))
+    return false;
   if (aSplat) {
     auto av = a.getSplatValue<llvm::APInt>();
     return llvm::all_of(b.getValues<llvm::APInt>(),
