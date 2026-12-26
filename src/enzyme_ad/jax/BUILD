@@ -1708,6 +1708,7 @@ cc_library(
         ":EnzymeXLAPassesIncGen",
         ":LowerEnzymeXLAMathPatternsIncGen",
         ":MosaicExtDialect",
+        ":NoCfiCall",
         ":Polymer",
         ":RaisingTransformOps",
         ":RaisingTransformOpsImplIncGen",
