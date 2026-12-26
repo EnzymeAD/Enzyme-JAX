@@ -40,8 +40,7 @@ Value WhileLoopInfo::getStep(OpBuilder &builder, const IRMapping &mapping) {
   if (step)
     return mapping.lookupOrDefault(step);
 
-  auto Ty =
-      RankedTensorType::get({}, builder.getIntegerType(stepInt.getBitWidth()));
+  auto Ty = start.getType();
   return stablehlo::ConstantOp::create(
       builder, op->getLoc(), Ty,
       cast<ElementsAttr>(makeAttr(Ty, stepInt.getSExtValue())));
