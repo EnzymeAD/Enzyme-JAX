@@ -820,6 +820,22 @@ getProvableIntegerRange(Value v, int depth = 0) {
     }
     return typeRange();
   }
+  if (isa<stablehlo::DivOp, stablehlo::RemOp>(def)) {
+    // A non-negative dividend and a positive divisor bound the quotient and
+    // the remainder by the dividend; a zero divisor has no such guarantee.
+    auto a = getProvableIntegerRange(def->getOperand(0), depth + 1);
+    auto b = getProvableIntegerRange(def->getOperand(1), depth + 1);
+    if (!a.first.isNonNegative() || !b.first.isStrictlyPositive())
+      return typeRange();
+    if (isa<stablehlo::DivOp>(def))
+      return {a.first / b.second, a.second / b.first};
+    if (a.second < b.first)
+      return a;
+    llvm::APSInt maxRemainder = b.second;
+    --maxRemainder;
+    return {llvm::APSInt(APInt::getZero(width), isUns),
+            std::min(a.second, maxRemainder)};
+  }
   if (auto shlOp = dyn_cast<stablehlo::ShiftLeftOp>(def)) {
     SplatElementsAttr splat;
     if (!matchPattern(shlOp.getRhs(), m_Constant(&splat)))
