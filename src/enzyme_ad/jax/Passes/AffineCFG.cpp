@@ -21,6 +21,7 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "src/enzyme_ad/jax/Passes/AffineUtils.h"
+#include "src/enzyme_ad/jax/Passes/AssumedBounds.h"
 #include "src/enzyme_ad/jax/Passes/Passes.h"
 #include "llvm/ADT/PointerUnion.h"
 #include "llvm/ADT/SmallSet.h"
@@ -4791,12 +4792,6 @@ static AffineMap optimizeMap(AffineMap map,
                         map.getContext());
 }
 
-// Whether an `index` constant is guaranteed to have the same positive value on
-// both 32-bit and 64-bit targets (fits in signed 32-bit and is non-zero).
-static bool isPortablePositiveIndexConst(const APInt &val) {
-  return !val.isZero() && !val.ugt(std::numeric_limits<int32_t>::max());
-}
-
 // Peels a lossless `index_castui : index -> i64+` off `lhs` when `constDiv` is
 // a positive constant that fits in 32-bit `index`, returning the inner `index`
 // value and `true` if a cast was peeled.
@@ -4846,14 +4841,6 @@ matchDivisorMultiple(arith::MulIOp mulOp, Value divisor,
   return std::nullopt;
 }
 
-static Value createConstIntOrIndex(PatternRewriter &rewriter, Location loc,
-                                   Type ty, const APInt &val) {
-  unsigned w = ty.isIndex() ? IndexType::kInternalStorageBitWidth
-                            : cast<IntegerType>(ty).getWidth();
-  return arith::ConstantOp::create(
-      rewriter, loc, rewriter.getIntegerAttr(ty, val.zextOrTrunc(w)));
-}
-
 static bool lhsLessThanDivisor(Value lhs, Value rhs,
                                const std::optional<APInt> &constDiv) {
   // On 32-bit `index`, a constant divisor > INT32_MAX truncates; guard against
@@ -4881,39 +4868,43 @@ struct OptimizeRem : public OpRewritePattern<arith::RemUIOp> {
     }
     auto [innerLhs, peeledCast] =
         peelLosslessIndexCastUI(op.getLhs(), constDiv);
-    AddIOp sum = innerLhs.getDefiningOp<arith::AddIOp>();
-    if (!sum)
-      return failure();
-    // (a * (q * d) + b) urem d == b urem d needs the sum's low bits to be
-    // exactly b's. For d a power of two that holds however anything wraps:
-    // a * (q * d) leaves the low log2(d) bits untouched. For any other d a
-    // wrap shifts the residue by 2^bitwidth mod d, which is nonzero, so the
-    // multiply must be nuw and the add must not wrap unsigned either --
-    // carrying the flag, or adding two provably nonnegative values, whose sum
-    // stays below 2^bitwidth.
-    bool powerOfTwoDivisor = constDiv && constDiv->isPowerOf2();
-    bool sumNoUnsignedWrap =
-        bitEnumContainsAll(sum.getOverflowFlags(), IntegerOverflowFlags::nuw) ||
-        (!peeledCast && valueCmp(Cmp::GE, sum.getLhs(), 0) &&
-         valueCmp(Cmp::GE, sum.getRhs(), 0));
-    if (!powerOfTwoDivisor && !sumNoUnsignedWrap)
-      return failure();
-    for (int i = 0; i < 2; i++) {
-      auto val = sum->getOperand(i).getDefiningOp<arith::MulIOp>();
-      if (!val)
-        continue;
-      if (!matchDivisorMultiple(val, op.getRhs(), constDiv, peeledCast))
-        continue;
-      if (!powerOfTwoDivisor && !bitEnumContainsAll(val.getOverflowFlags(),
-                                                    IntegerOverflowFlags::nuw))
-        continue;
-      Value rem = sum->getOperand(1 - i);
-      if (peeledCast)
-        rem = arith::IndexCastUIOp::create(rewriter, op.getLoc(), op.getType(),
-                                           rem);
-      rewriter.replaceOpWithNewOp<arith::RemUIOp>(op, rem, op.getRhs());
-      return success();
+    if (auto sum = innerLhs.getDefiningOp<arith::AddIOp>()) {
+      // (a * (q * d) + b) urem d == b urem d needs the sum's low bits to be
+      // exactly b's. For d a power of two that holds however anything wraps:
+      // a * (q * d) leaves the low log2(d) bits untouched. For any other d a
+      // wrap shifts the residue by 2^bitwidth mod d, which is nonzero, so the
+      // multiply must be nuw and the add must not wrap unsigned either --
+      // carrying the flag, or adding two provably nonnegative values, whose sum
+      // stays below 2^bitwidth.
+      bool powerOfTwoDivisor = constDiv && constDiv->isPowerOf2();
+      bool sumNoUnsignedWrap =
+          bitEnumContainsAll(sum.getOverflowFlags(),
+                             IntegerOverflowFlags::nuw) ||
+          (!peeledCast && valueCmp(Cmp::GE, sum.getLhs(), 0) &&
+           valueCmp(Cmp::GE, sum.getRhs(), 0));
+      if (powerOfTwoDivisor || sumNoUnsignedWrap) {
+        for (int i = 0; i < 2; i++) {
+          auto val = sum->getOperand(i).getDefiningOp<arith::MulIOp>();
+          if (!val)
+            continue;
+          if (!matchDivisorMultiple(val, op.getRhs(), constDiv, peeledCast))
+            continue;
+          if (!powerOfTwoDivisor &&
+              !bitEnumContainsAll(val.getOverflowFlags(),
+                                  IntegerOverflowFlags::nuw))
+            continue;
+          Value rem = sum->getOperand(1 - i);
+          if (peeledCast)
+            rem = arith::IndexCastUIOp::create(rewriter, op.getLoc(),
+                                               op.getType(), rem);
+          rewriter.replaceOpWithNewOp<arith::RemUIOp>(op, rem, op.getRhs());
+          return success();
+        }
+      }
     }
+    if (constDiv)
+      return tryOptimizeBoundedRemOrDiv(op, op.getLhs(), op.getRhs(), *constDiv,
+                                        /*isRem=*/true, rewriter);
     return failure();
   }
 };
@@ -4936,60 +4927,64 @@ struct OptimizeDiv : public OpRewritePattern<arith::DivUIOp> {
     }
     auto [innerLhs, peeledCast] =
         peelLosslessIndexCastUI(op.getLhs(), constDiv);
-    AddIOp sum = innerLhs.getDefiningOp<arith::AddIOp>();
-    if (!sum)
-      return failure();
-    bool powerOfTwoDivisor = constDiv && constDiv->isPowerOf2();
-    bool sumNuw =
-        bitEnumContainsAll(sum.getOverflowFlags(), IntegerOverflowFlags::nuw);
-    for (int i = 0; i < 2; i++) {
-      auto val = sum->getOperand(i).getDefiningOp<arith::MulIOp>();
-      if (!val || !bitEnumContainsAll(val.getOverflowFlags(),
-                                      IntegerOverflowFlags::nuw))
-        continue;
-      auto matched =
-          matchDivisorMultiple(val, op.getRhs(), constDiv, peeledCast);
-      if (!matched)
-        continue;
-      auto [base, scale] = *matched;
-      Value other = sum->getOperand(1 - i);
-      // Check if `0 <= other < rhs`: then `other udiv rhs == 0`, and when `rhs`
-      // is a power of two and `a * (q * rhs)` is nuw, `a * (q * rhs) <= 2^w -
-      // rhs`, so adding `other < rhs` cannot wrap unsigned even without `nuw`
-      // on `sum`.
-      bool otherLessThanDivisor =
-          valueCmp(Cmp::GE, other, 0) &&
-          (constDiv ? (constDiv->isStrictlyPositive() &&
-                       valueCmp(Cmp::LT, other, ValueOrInt(*constDiv)))
-                    : valueCmp(Cmp::LT, other, op.getRhs()));
-      if (!sumNuw && !(powerOfTwoDivisor && otherLessThanDivisor))
-        continue;
-      Value quot = base;
-      if (!scale.isOne()) {
-        Value scaleVal =
-            createConstIntOrIndex(rewriter, op.getLoc(), base.getType(), scale);
-        auto mul = arith::MulIOp::create(rewriter, op.getLoc(), base, scaleVal);
-        mul.setOverflowFlags(IntegerOverflowFlags::nuw);
-        quot = mul;
-      }
-      if (peeledCast)
-        quot = arith::IndexCastUIOp::create(rewriter, op.getLoc(), op.getType(),
-                                            quot);
-      if (otherLessThanDivisor) {
-        rewriter.replaceOp(op, quot);
+    if (auto sum = innerLhs.getDefiningOp<arith::AddIOp>()) {
+      bool powerOfTwoDivisor = constDiv && constDiv->isPowerOf2();
+      bool sumNuw =
+          bitEnumContainsAll(sum.getOverflowFlags(), IntegerOverflowFlags::nuw);
+      for (int i = 0; i < 2; i++) {
+        auto val = sum->getOperand(i).getDefiningOp<arith::MulIOp>();
+        if (!val || !bitEnumContainsAll(val.getOverflowFlags(),
+                                        IntegerOverflowFlags::nuw))
+          continue;
+        auto matched =
+            matchDivisorMultiple(val, op.getRhs(), constDiv, peeledCast);
+        if (!matched)
+          continue;
+        auto [base, scale] = *matched;
+        Value other = sum->getOperand(1 - i);
+        // Check if `0 <= other < rhs`: then `other udiv rhs == 0`, and when
+        // `rhs` is a power of two and `a * (q * rhs)` is nuw, `a * (q * rhs)
+        // <= 2^w - rhs`, so adding `other < rhs` cannot wrap unsigned even
+        // without `nuw` on `sum`.
+        bool otherLessThanDivisor =
+            valueCmp(Cmp::GE, other, 0) &&
+            (constDiv ? (constDiv->isStrictlyPositive() &&
+                         valueCmp(Cmp::LT, other, ValueOrInt(*constDiv)))
+                      : valueCmp(Cmp::LT, other, op.getRhs()));
+        if (!sumNuw && !(powerOfTwoDivisor && otherLessThanDivisor))
+          continue;
+        Value quot = base;
+        if (!scale.isOne()) {
+          Value scaleVal = createConstIntOrIndex(rewriter, op.getLoc(),
+                                                 base.getType(), scale);
+          auto mul =
+              arith::MulIOp::create(rewriter, op.getLoc(), base, scaleVal);
+          mul.setOverflowFlags(IntegerOverflowFlags::nuw);
+          quot = mul;
+        }
+        if (peeledCast)
+          quot = arith::IndexCastUIOp::create(rewriter, op.getLoc(),
+                                              op.getType(), quot);
+        if (otherLessThanDivisor) {
+          rewriter.replaceOp(op, quot);
+          return success();
+        }
+        Value otherVal =
+            peeledCast ? arith::IndexCastUIOp::create(rewriter, op.getLoc(),
+                                                      op.getType(), other)
+                             .getResult()
+                       : other;
+        Value otherDiv = arith::DivUIOp::create(rewriter, op.getLoc(), otherVal,
+                                                op.getRhs());
+        auto add =
+            rewriter.replaceOpWithNewOp<arith::AddIOp>(op, quot, otherDiv);
+        add.setOverflowFlags(IntegerOverflowFlags::nuw);
         return success();
       }
-      Value otherVal = peeledCast
-                           ? arith::IndexCastUIOp::create(rewriter, op.getLoc(),
-                                                          op.getType(), other)
-                                 .getResult()
-                           : other;
-      Value otherDiv =
-          arith::DivUIOp::create(rewriter, op.getLoc(), otherVal, op.getRhs());
-      auto add = rewriter.replaceOpWithNewOp<arith::AddIOp>(op, quot, otherDiv);
-      add.setOverflowFlags(IntegerOverflowFlags::nuw);
-      return success();
     }
+    if (constDiv)
+      return tryOptimizeBoundedRemOrDiv(op, op.getLhs(), op.getRhs(), *constDiv,
+                                        /*isRem=*/false, rewriter);
     return failure();
   }
 };
@@ -9363,6 +9358,7 @@ void mlir::enzyme::populateAffineCFGPatterns(
           AffineForReductionIter, AffineForReductionSink,
           FoldExtremumUnderGuard<arith::MaxSIOp, true>,
           FoldExtremumUnderGuard<arith::MinSIOp, false>>(context, 2);
+  populateAssumedBoundsDivRemPatterns(rpl, 2);
   rpl.add<SplitMemrefLoad>(context, 1);
   if (enable_split_on_affine_if_constants) {
     rpl.add<SplitOnAffineIfConstants<scf::ForOp>,
