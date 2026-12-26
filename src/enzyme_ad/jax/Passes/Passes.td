@@ -1799,6 +1799,11 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     and other programs. Indices refer to the selected TTIR function's ABI.
     Only direct read-only pointer uses and matching forward and reverse
     unit-stride loops are supported. Unmatched tapes are left intact.
+
+    Optionally round dot inputs to FP16 when one was extended from FP16
+    and the only result consumer truncates to FP16. Accumulation remains
+    FP32. This approximation can overflow, underflow or lose accuracy.
+    Apply only to a named function with an appropriate error budget.
   }];
   let options = [
     Option<"max_iterations", "max_iterations", "int64_t", "100",
@@ -1810,7 +1815,9 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     Option<"function", "function", "std::string", "\"\"",
            "Limit optimization to this tt.func (required for argument indices)">,
     ListOption<"readonlyArgs", "readonly-args", "int64_t",
-               "Zero-based pointer arguments with immutable pointees">
+               "Zero-based pointer arguments with immutable pointees">,
+    Option<"allowFp16Dot", "allow-fp16-dot", "bool", "false",
+           "Allow rounding promoted dot operands to FP16">
   ];
 }
 
