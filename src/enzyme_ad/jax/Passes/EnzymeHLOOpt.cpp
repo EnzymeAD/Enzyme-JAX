@@ -25836,6 +25836,128 @@ struct GatherIndexRunsToSlices final
   }
 };
 
+/// The largest table `GatherTableToSelect` rewrites by default: every entry
+/// but the last costs a `compare` and a `select` of the shape of the result.
+static constexpr int64_t kDefaultMaxSelectedTableEntries = 32;
+
+/// Builds a balanced tree of `select`s over `table[lo..hi)` driven by `index`,
+/// clamping indices below `lo` to `table[lo]` and at or above `hi` to
+/// `table[hi - 1]`.
+static Value selectTableEntry(OpBuilder &builder, Location loc, Value table,
+                              Value index,
+                              sdy::TensorShardingPerValueAttr sharding,
+                              int64_t lo, int64_t hi) {
+  auto indexTy = cast<RankedTensorType>(index.getType());
+  if (lo + 1 == hi) {
+    Value value =
+        stablehlo::SliceOpCreate(builder, loc, table, {lo}, {lo + 1}, {1});
+    value = stablehlo::ReshapeOpCreate(builder, loc, value, {});
+    value = stablehlo::BroadcastInDimOpCreate(builder, loc, value,
+                                              indexTy.getShape(), {});
+    if (sharding)
+      sdy::setShardings(value.getDefiningOp(), sharding);
+    return value;
+  }
+  int64_t mid = lo + (hi - lo) / 2;
+  auto pivotAttr = cast<ElementsAttr>(makeAttr(indexTy, mid - 1));
+  // Use `sdy.constant` when sharded so MLIR's constant folder does not merge
+  // pivots across ops with different `sdy.sharding` attributes.
+  Value pivot = sharding
+                    ? Value(sdy::ConstantOp::create(builder, loc, pivotAttr))
+                    : Value(stablehlo::ConstantOp::create(builder, loc, indexTy,
+                                                          pivotAttr));
+  Value atMost = stablehlo::CompareOp::create(
+      builder, loc, index, pivot, stablehlo::ComparisonDirection::LE);
+  Value low = selectTableEntry(builder, loc, table, index, sharding, lo, mid);
+  Value high = selectTableEntry(builder, loc, table, index, sharding, mid, hi);
+  Value sel = stablehlo::SelectOp::create(builder, loc, atMost, low, high);
+  if (sharding) {
+    sdy::setShardings(pivot.getDefiningOp(), sharding);
+    sdy::setShardings(atMost.getDefiningOp(), sharding);
+    sdy::setShardings(sel.getDefiningOp(), sharding);
+  }
+  return sel;
+}
+
+/// Lowers a `stablehlo.gather` that looks up single entries of a replicated
+/// one-dimensional table into a balanced tree of `select`s over the entries:
+///
+///   select(index <= mid - 1, selectTableEntry(lo, mid),
+///                            selectTableEntry(mid, hi))
+///
+/// which matches the gather bit-for-bit, clamping included: an index below 0
+/// reads the first entry and one at or past the end the last. It is meant for
+/// small table lookups at data-dependent indices, after patterns that fold
+/// static indices into slices. The optional pattern parameter sets the maximum
+/// number of entries (defaulting to `kDefaultMaxSelectedTableEntries` when
+/// omitted or non-positive). Sharded or unreduced tables and unreduced results
+/// are left alone; when the gather carries an `sdy.sharding`, it is propagated
+/// to the result-shaped ops emitted (using `sdy.constant` for pivots so
+/// constant folding does not merge them across different shardings).
+struct GatherTableToSelect final
+    : CheckedOpRewritePattern<stablehlo::GatherOp, GatherTableToSelect> {
+  int64_t maxEntries;
+
+  GatherTableToSelect(int64_t maxEntries, MLIRContext *context,
+                      PatternBenefit benefit = 1)
+      : CheckedOpRewritePattern(context, benefit),
+        maxEntries(maxEntries > 0 ? maxEntries
+                                  : kDefaultMaxSelectedTableEntries) {}
+
+  LogicalResult matchAndRewriteImpl(stablehlo::GatherOp op,
+                                    PatternRewriter &rewriter) const {
+    Value table = op.getOperand();
+    Value indices = op.getStartIndices();
+    auto tableTy = cast<RankedTensorType>(table.getType());
+    auto resultTy = cast<RankedTensorType>(op.getType());
+    auto indexElemTy = cast<IntegerType>(
+        cast<RankedTensorType>(indices.getType()).getElementType());
+    // One index per result element: the gather has no window, and with one
+    // entry per index the result lists the indices in their order.
+    if (tableTy.getRank() != 1 ||
+        op.getDimensionNumbers().getStartIndexMap().size() != 1 ||
+        op.getSliceSizes()[0] != 1 || resultTy.getNumElements() == 0)
+      return failure();
+
+    if (!sdy::isFullyReplicatedWithoutUnreducedAxes(sdy::getSharding(table)))
+      return failure();
+
+    sdy::TensorShardingPerValueAttr sharding = sdy::getShardingPerValue(op);
+    if (sharding && sharding.anyShardingHasUnreducedAxes())
+      return failure();
+
+    // Pivot values lie in [0, numEntries - 2] and are compared in the index
+    // element type.
+    int64_t numEntries = tableTy.getDimSize(0);
+    unsigned indexBits = indexElemTy.isUnsigned() ? indexElemTy.getWidth()
+                                                  : indexElemTy.getWidth() - 1;
+    if (numEntries < 2 || numEntries > maxEntries ||
+        !llvm::isUIntN(indexBits, numEntries - 2))
+      return failure();
+
+    Location loc = op.getLoc();
+    Value index = stablehlo::ReshapeOpCreate(
+        rewriter, loc, indices, resultTy.getShape(),
+        sharding ? std::optional(sharding) : std::nullopt);
+    if (sharding) {
+      // If ReshapeOpCreate reused an existing value whose closed sharding
+      // differs from the gather's, reshard it once rather than letting each
+      // compare trigger its own collective. Open shardings are left alone so
+      // propagation can align them; an open sharding with a conflicting fixed
+      // axis relies on pipeline CSE before reshard-to-collectives.
+      sdy::TensorShardingAttr targetSharding = sharding.getSharding(0);
+      if (sdy::TensorShardingAttr indexSharding = sdy::getSharding(index);
+          indexSharding && indexSharding != targetSharding &&
+          indexSharding.isFullyClosed() && targetSharding.isFullyClosed())
+        index = sdy::ReshardOp::create(rewriter, loc, index, targetSharding);
+    }
+    Value result =
+        selectTableEntry(rewriter, loc, table, index, sharding, 0, numEntries);
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
 struct ReshapeOpCanon final
     : CheckedOpRewritePattern<stablehlo::ReshapeOp, ReshapeOpCanon> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;

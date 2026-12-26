@@ -1524,6 +1524,11 @@ def ApplyGatherIndexRunsToSlicesPatterns : EnzymeHLOPatternOp<
   let patterns = ["GatherIndexRunsToSlices"];
 }
 
+def ApplyGatherTableToSelectPatterns : EnzymeHLOOptionalParameterPatternOp<
+    "gather_table_to_select"> {
+  let patterns = ["GatherTableToSelect"];
+}
+
 def ScatterOpCanonPatterns : EnzymeHLOPatternOp<
     "scatter_op_canon"> {
   let patterns = ["ScatterOpCanon"];
