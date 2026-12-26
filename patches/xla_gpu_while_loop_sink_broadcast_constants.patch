@@ -1,0 +1,610 @@
+diff --git a/xla/backends/gpu/gpu_compiler.cc b/xla/backends/gpu/gpu_compiler.cc
+index d5a136a..6413ca7 100644
+--- a/xla/backends/gpu/gpu_compiler.cc
++++ b/xla/backends/gpu/gpu_compiler.cc
+@@ -815,48 +815,65 @@ Decision IsScaledDotSupportedByBackend(const HloInstruction* instr,
+ // Whether no use of `instr`, other than operand `skip_index` of `skip_user`,
+ // could fuse a broadcast in its place: every use is an operand that its user
+ // updates in place (e.g. operand 0 of a dynamic-update-slice or a scatter), an
+-// operand of a custom call, or an operand of a dot or convolution. Whether a
+-// dot becomes a library call (cuBLAS/hipBLASLt), which reads a materialized
+-// buffer, or a GEMM fusion is only decided later, so a dot operand does not
+-// count as a fusing use. Bitcasts, reshapes, transposes, copies and converts
+-// are looked through, since the simplifier folds them into a sunk broadcast.
++// operand of a custom call or un-inlined call, or an operand of a dot or
++// convolution. Whether a dot becomes a library call (cuBLAS/hipBLASLt), which
++// reads a materialized buffer, or a GEMM fusion is only decided later, so a dot
++// operand does not count as a fusing use. Bitcasts, reshapes, transposes,
++// copies, converts, and transparent sharding annotations are looked through,
++// since later passes fold or strip them around a sunk broadcast.
++// Manual-sharding boundary custom calls (`SPMDFullToShardShape`,
++// `xla.sdy.GlobalToLocalShape`) and `kCall` ops are left opaque so their
++// buffers stay carried until inlined post-SPMD.
+ bool NoUseCanFuseBroadcast(const HloInstruction* instr,
+                            const HloInstruction* skip_user,
+                            int64_t skip_index) {
+-  for (const HloInstruction* user : instr->users()) {
+-    switch (user->opcode()) {
+-      case HloOpcode::kBitcast:
+-      case HloOpcode::kReshape:
+-      case HloOpcode::kTranspose:
+-      case HloOpcode::kCopy:
+-      case HloOpcode::kConvert:
+-        if (!NoUseCanFuseBroadcast(user, /*skip_user=*/nullptr,
+-                                   /*skip_index=*/-1)) {
++  std::vector<const HloInstruction*> worklist = {instr};
++  absl::flat_hash_set<const HloInstruction*> visited = {instr};
++  while (!worklist.empty()) {
++    const HloInstruction* current = worklist.back();
++    worklist.pop_back();
++    for (const HloInstruction* user : current->users()) {
++      switch (user->opcode()) {
++        case HloOpcode::kBitcast:
++        case HloOpcode::kReshape:
++        case HloOpcode::kTranspose:
++        case HloOpcode::kCopy:
++        case HloOpcode::kConvert:
++          if (visited.insert(user).second) {
++            worklist.push_back(user);
++          }
++          continue;
++        case HloOpcode::kCustomCall:
++          if ((user->IsCustomCall("Sharding") ||
++               user->IsCustomCall("xla.sdy.FuncResultSharding")) &&
++              visited.insert(user).second) {
++            worklist.push_back(user);
++          }
++          continue;
++        case HloOpcode::kCall:
++        case HloOpcode::kDot:
++        case HloOpcode::kScaledDot:
++        case HloOpcode::kRaggedDot:
++        case HloOpcode::kConvolution:
++          continue;
++        default:
++          break;
++      }
++      const auto in_place_pairs =
++          HloDataflowAnalysis::GetInPlaceInputOutputPairs(user);
++      for (int64_t i = 0, e = user->operand_count(); i < e; ++i) {
++        if (user->operand(i) != current ||
++            (current == instr && user == skip_user && i == skip_index)) {
++          continue;
++        }
++        const bool in_place =
++            absl::c_any_of(in_place_pairs, [&](const auto& pair) {
++              return pair.first.operand_number == i &&
++                     pair.first.operand_index.empty();
++            });
++        if (!in_place) {
+           return false;
+         }
+-        continue;
+-      case HloOpcode::kCustomCall:
+-      case HloOpcode::kDot:
+-      case HloOpcode::kScaledDot:
+-      case HloOpcode::kRaggedDot:
+-      case HloOpcode::kConvolution:
+-        continue;
+-      default:
+-        break;
+-    }
+-    const auto in_place_pairs =
+-        HloDataflowAnalysis::GetInPlaceInputOutputPairs(user);
+-    for (int64_t i = 0, e = user->operand_count(); i < e; ++i) {
+-      if (user->operand(i) != instr || (user == skip_user && i == skip_index)) {
+-        continue;
+-      }
+-      const bool in_place =
+-          absl::c_any_of(in_place_pairs, [&](const auto& pair) {
+-            return pair.first.operand_number == i &&
+-                   pair.first.operand_index.empty();
+-          });
+-      if (!in_place) {
+-        return false;
+       }
+     }
+   }
+@@ -1101,7 +1118,8 @@ absl::Status RunOptimizationPasses(
+     pipeline.AddPass<SortSimplifier>();
+     pipeline.AddPass<TupleSimplifier>();
+     if (debug_options
+-            .xla_gpu_experimental_while_loop_sink_broadcast_constants()) {
++            .xla_gpu_experimental_while_loop_sink_broadcast_constants() ||
++        debug_options.xla_enable_enzyme_comms_opt()) {
+       pipeline.AddPass<WhileLoopConstantSinking>(
+           /*sink_broadcast_of_constants=*/true,
+           /*sink_only_scalar_constants=*/false, ShouldSinkIntoWhileLoop);
+@@ -1925,10 +1943,14 @@ absl::Status GpuCompiler::OptimizeHloModule(
+       /*set_backend_config_fn=*/SetHostDeviceType,
+       /*clear_backend_config_device_type=*/ClearBackendConfigDeviceType,
+   };
++  const WhileLoopConstantSinking::Hooks while_loop_sinking_hooks{
++      /*should_sink=*/ShouldSinkIntoWhileLoop,
++  };
+   HloPassContext pass_context;
+   ABSL_RETURN_IF_ERROR(pass_context.Set(device_description));
+   ABSL_RETURN_IF_ERROR(pass_context.Set(gpu_topology));
+   ABSL_RETURN_IF_ERROR(pass_context.Set(host_device_type_options));
++  ABSL_RETURN_IF_ERROR(pass_context.Set(while_loop_sinking_hooks));
+   ABSL_ASSIGN_OR_RETURN(
+       HloPipelineProto pipeline_proto,
+       GetDefaultCompilationPipeline(hlo_module->config(), pass_context));
+diff --git a/xla/backends/gpu/gpu_compiler_test.cc b/xla/backends/gpu/gpu_compiler_test.cc
+index 7e427a3..cf1c9f4 100644
+--- a/xla/backends/gpu/gpu_compiler_test.cc
++++ b/xla/backends/gpu/gpu_compiler_test.cc
+@@ -1055,12 +1055,15 @@ class GpuCompilerWhileLoopSinkingTest : public GpuCompilerTest {
+  protected:
+   // Compiles the template with `zeros_use` and returns how many f32[128,128]
+   // buffers the while loop carries in its state.
+-  absl::StatusOr<int64_t> CountCarriedBuffers(absl::string_view zeros_use,
+-                                              bool sink_broadcasts) {
++  absl::StatusOr<int64_t> CountCarriedBuffers(
++      absl::string_view zeros_use, bool sink_broadcasts,
++      bool enable_enzyme_comms_opt = false) {
+     HloModuleConfig config = GetModuleConfigForTest();
+     config.mutable_debug_options()
+         .set_xla_gpu_experimental_while_loop_sink_broadcast_constants(
+             sink_broadcasts);
++    config.mutable_debug_options().set_xla_enable_enzyme_comms_opt(
++        enable_enzyme_comms_opt);
+     ABSL_ASSIGN_OR_RETURN(
+         std::unique_ptr<HloModule> module,
+         GetOptimizedModule(absl::StrReplaceAll(kSinkBroadcastTemplate,
+@@ -1149,6 +1152,16 @@ TEST_F(GpuCompilerWhileLoopSinkingTest, SinksBroadcastWithOneFusibleUse) {
+               absl_testing::IsOkAndHolds(1));
+ }
+ 
++TEST_F(GpuCompilerWhileLoopSinkingTest,
++       SinksFusibleAndKeepsNonFusibleWithEnzymeCommsOpt) {
++  EXPECT_THAT(CountCarriedBuffers(kFusibleUse, /*sink_broadcasts=*/false,
++                                  /*enable_enzyme_comms_opt=*/true),
++              absl_testing::IsOkAndHolds(1));
++  EXPECT_THAT(CountCarriedBuffers(kDotUse, /*sink_broadcasts=*/false,
++                                  /*enable_enzyme_comms_opt=*/true),
++              absl_testing::IsOkAndHolds(2));
++}
++
+ TEST_F(GpuCompilerWhileLoopSinkingTest, MatchesReferenceWithFlag) {
+   HloModuleConfig config = GetModuleConfigForTest();
+   config.mutable_debug_options()
+diff --git a/xla/backends/gpu/hlo/BUILD b/xla/backends/gpu/hlo/BUILD
+index 1362ba4..f13adc5 100644
+--- a/xla/backends/gpu/hlo/BUILD
++++ b/xla/backends/gpu/hlo/BUILD
+@@ -40,9 +40,11 @@ cc_library(
+         "//xla/hlo/pass:hlo_pipeline_editor",
+         "//xla/hlo/pass:hlo_pipeline_proto_cc",
+         "//xla/hlo/transforms/simplifiers:algebraic_simplifier",
++        "//xla/hlo/transforms/simplifiers:while_loop_constant_sinking",
+         "//xla/service:gpu_topology",
+         "//xla/service:hlo_module_config",
+         "//xla/stream_executor:device_description",
++        "@com_google_absl//absl/status",
+         "@com_google_absl//absl/status:status_macros",
+         "@com_google_absl//absl/status:statusor",
+     ],
+@@ -109,6 +111,7 @@ xla_cc_test(
+         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+         "//xla/hlo/testlib:pattern_matcher_gmock",
+         "//xla/hlo/transforms/simplifiers:algebraic_simplifier",
++        "//xla/hlo/transforms/simplifiers:while_loop_constant_sinking",
+         "//xla/service:gpu_topology",
+         "//xla/service:hlo_module_config",
+         "//xla/service:pattern_matcher",
+diff --git a/xla/backends/gpu/hlo/gpu_pipeline.cc b/xla/backends/gpu/hlo/gpu_pipeline.cc
+index f55beaa..eb268ba 100644
+--- a/xla/backends/gpu/hlo/gpu_pipeline.cc
++++ b/xla/backends/gpu/hlo/gpu_pipeline.cc
+@@ -17,6 +17,7 @@ limitations under the License.
+ 
+ #include <cstdint>
+ 
++#include "absl/status/status.h"
+ #include "absl/status/status_macros.h"
+ #include "absl/status/statusor.h"
+ #include "xla/hlo/pass/hlo_pass_context.h"
+@@ -24,6 +25,7 @@ limitations under the License.
+ #include "xla/hlo/pass/hlo_pipeline.pb.h"
+ #include "xla/hlo/pass/hlo_pipeline_editor.h"
+ #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
++#include "xla/hlo/transforms/simplifiers/while_loop_constant_sinking.h"
+ #include "xla/service/gpu_topology.h"
+ #include "xla/service/hlo_module_config.h"
+ #include "xla/stream_executor/device_description.h"
+@@ -72,7 +74,15 @@ void AppendSPMDSimplifyPasses(
+                            {{"mode", "eliminate_simple_scatters"}});
+   spmd_simplify.AppendPass("gather_expander",
+                            {{"mode", "eliminate_simple_gathers"}});
+-  spmd_simplify.AppendPass("while-loop-constant-sinking");
++  // Sink fusible constant broadcasts before SPMD so boundary localization and
++  // pad/concatenate partitioning see them directly instead of opaque
++  // loop-carried tuple elements.
++  if (config.debug_options().xla_enable_enzyme_comms_opt()) {
++    spmd_simplify.AppendPass("while-loop-constant-sinking",
++                             {{"sink_broadcast_of_constants", true}});
++  } else {
++    spmd_simplify.AppendPass("while-loop-constant-sinking");
++  }
+   spmd_simplify.AppendPass("simplify-while-loops");
+   spmd_simplify.AppendPass("reshape-mover",
+                            {{"reshape_of_1d_broadcast_is_cheap", true}});
+@@ -243,6 +253,15 @@ absl::StatusOr<HloPipelineProto> GetDefaultCompilationPipeline(
+   AppendPreSPMDPartitionerPasses(root.AppendSequence("pre-spmd-partitioner"),
+                                  layout_insensitive_algsimp_opts);
+   if (config.num_partitions() > 1 && config.use_spmd_partitioning()) {
++    if (config.debug_options().xla_enable_enzyme_comms_opt()) {
++      ABSL_ASSIGN_OR_RETURN(
++          const WhileLoopConstantSinking::Hooks& while_loop_sinking_hooks,
++          context.Get<const WhileLoopConstantSinking::Hooks>());
++      if (while_loop_sinking_hooks.should_sink == nullptr) {
++        return absl::InvalidArgumentError(
++            "WhileLoopConstantSinking::Hooks::should_sink must not be null");
++      }
++    }
+     AppendSPMDPartitionerPasses(root.AppendSequence("spmd-partitioner"), config,
+                                 layout_insensitive_algsimp_opts, gpu_topology);
+   } else {
+diff --git a/xla/backends/gpu/hlo/gpu_pipeline_test.cc b/xla/backends/gpu/hlo/gpu_pipeline_test.cc
+index d4c2f53..e002066 100644
+--- a/xla/backends/gpu/hlo/gpu_pipeline_test.cc
++++ b/xla/backends/gpu/hlo/gpu_pipeline_test.cc
+@@ -32,6 +32,7 @@ limitations under the License.
+ #include "xla/core/host_offloading/hlo_host_device_type_call_wrapper.h"
+ #include "xla/hlo/ir/hlo_instruction.h"
+ #include "xla/hlo/ir/hlo_module.h"
++#include "xla/hlo/ir/hlo_opcode.h"
+ #include "xla/hlo/pass/hlo_pass_context.h"
+ #include "xla/hlo/pass/hlo_pass_options.h"
+ #include "xla/hlo/pass/hlo_pass_pipeline.h"
+@@ -41,6 +42,7 @@ limitations under the License.
+ #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+ #include "xla/hlo/testlib/pattern_matcher_gmock.h"
+ #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
++#include "xla/hlo/transforms/simplifiers/while_loop_constant_sinking.h"
+ #include "xla/service/gpu_topology.h"
+ #include "xla/service/hlo_module_config.h"
+ #include "xla/service/pattern_matcher.h"
+@@ -111,10 +113,16 @@ TEST_P(DefaultPipelineCreatabilityTest, PassesAreCreatable) {
+       /*set_backend_config_fn=*/noop,
+       /*clear_backend_config_device_type=*/noop,
+   };
++  const WhileLoopConstantSinking::Hooks while_loop_sinking_hooks{
++      /*should_sink=*/[](const HloInstruction&, const HloInstruction&) {
++        return true;
++      },
++  };
+   HloPassContext context;
+   ASSERT_OK(context.Set(device_description));
+   ASSERT_OK(context.Set(gpu_topology));
+   ASSERT_OK(context.Set(host_device_type_options));
++  ASSERT_OK(context.Set(while_loop_sinking_hooks));
+ 
+   ASSERT_OK_AND_ASSIGN(const HloPipelineProto proto,
+                        GetDefaultCompilationPipeline(config, context));
+@@ -145,11 +153,14 @@ class GpuSpmdPartitioningTest : public HloHardwareIndependentTestBase,
+                                 public WithParamInterface<bool> {
+  protected:
+   absl::StatusOr<std::unique_ptr<HloModule>> PartitionComputation(
+-      absl::string_view hlo_text, int64_t num_devices) {
++      absl::string_view hlo_text, int64_t num_devices,
++      bool enable_enzyme_comms_opt = false) {
+     HloModuleConfig config = GetModuleConfigForTest(
+         /*replica_count=*/1, /*num_partitions=*/num_devices);
+     config.set_use_spmd_partitioning(true);
+     config.set_use_shardy_partitioner(GetParam());
++    config.mutable_debug_options().set_xla_enable_enzyme_comms_opt(
++        enable_enzyme_comms_opt);
+     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                           ParseAndReturnVerifiedModule(hlo_text, config));
+     if (GetParam()) {
+@@ -162,9 +173,15 @@ class GpuSpmdPartitioningTest : public HloHardwareIndependentTestBase,
+     const GpuTopology gpu_topology("test", /*num_partitions=*/1,
+                                    /*num_hosts_per_partition=*/1,
+                                    /*num_devices_per_host=*/8);
++    const WhileLoopConstantSinking::Hooks while_loop_sinking_hooks{
++        /*should_sink=*/[](const HloInstruction&, const HloInstruction&) {
++          return true;
++        },
++    };
+     HloPassContext context;
+     ABSL_RETURN_IF_ERROR(context.Set(device_description));
+     ABSL_RETURN_IF_ERROR(context.Set(gpu_topology));
++    ABSL_RETURN_IF_ERROR(context.Set(while_loop_sinking_hooks));
+ 
+     ABSL_ASSIGN_OR_RETURN(
+         const HloPipelineProto full_proto,
+@@ -209,6 +226,72 @@ TEST_P(GpuSpmdPartitioningTest, DotWithEntryComputationLayout) {
+             ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 24}, {1, 0}));
+ }
+ 
++TEST_P(GpuSpmdPartitioningTest,
++       SinksFusibleBroadcastThroughShardingBeforeSpmd) {
++  constexpr absl::string_view kHloModule = R"hlo(
++    HloModule while_boundary_bcast
++
++    cond {
++      p = (s32[], f32[8,16], f32[2,16]) parameter(0)
++      i = s32[] get-tuple-element(p), index=0
++      limit = s32[] constant(4)
++      ROOT cmp = pred[] compare(i, limit), direction=LT
++    }
++
++    body {
++      p = (s32[], f32[8,16], f32[2,16]) parameter(0)
++      i = s32[] get-tuple-element(p), index=0
++      x = f32[8,16] get-tuple-element(p), index=1
++      half = f32[2,16] get-tuple-element(p), index=2
++      half_sharded = f32[2,16] custom-call(half), custom_call_target="Sharding",
++        sharding={devices=[2,2]<=[4]}
++      s = f32[2,16] slice(x), slice={[6:8], [0:16]}
++      scaled = f32[2,16] multiply(s, half_sharded)
++      zero = s32[] constant(0)
++      next_x = f32[8,16] dynamic-update-slice(x, scaled, zero, zero)
++      one = s32[] constant(1)
++      next_i = s32[] add(i, one)
++      ROOT out = (s32[], f32[8,16], f32[2,16]) tuple(next_i, next_x, half)
++    }
++
++    ENTRY main {
++      x = f32[8,16] parameter(0), sharding={devices=[2,2]<=[4]}
++      zero = s32[] constant(0)
++      c = f32[] constant(0.5)
++      half = f32[2,16] broadcast(c), dimensions={}
++      init = (s32[], f32[8,16], f32[2,16]) tuple(zero, x, half)
++      loop = (s32[], f32[8,16], f32[2,16]) while(init), condition=cond, body=body
++      ROOT res = f32[8,16] get-tuple-element(loop), index=1
++    })hlo";
++
++  auto count_collectives = [](const HloInstruction* while_op) {
++    return absl::c_count_if(while_op->while_body()->instructions(),
++                            [](const HloInstruction* instr) {
++                              return instr->opcode() ==
++                                         HloOpcode::kCollectivePermute ||
++                                     instr->opcode() == HloOpcode::kAllGather;
++                            });
++  };
++
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> without_opt,
++                       PartitionComputation(kHloModule, /*num_devices=*/4,
++                                            /*enable_enzyme_comms_opt=*/false));
++  const HloInstruction* while_off =
++      FindInstruction(without_opt.get(), HloOpcode::kWhile);
++  ASSERT_NE(while_off, nullptr);
++  EXPECT_EQ(while_off->shape().tuple_shapes().size(), 3);
++  EXPECT_GT(count_collectives(while_off), 1);
++
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> with_opt,
++                       PartitionComputation(kHloModule, /*num_devices=*/4,
++                                            /*enable_enzyme_comms_opt=*/true));
++  const HloInstruction* while_on =
++      FindInstruction(with_opt.get(), HloOpcode::kWhile);
++  ASSERT_NE(while_on, nullptr);
++  EXPECT_EQ(while_on->shape().tuple_shapes().size(), 2);
++  EXPECT_EQ(count_collectives(while_on), 1);
++}
++
+ INSTANTIATE_TEST_SUITE_P(All, GpuSpmdPartitioningTest, Values(true, false),
+                          [](const TestParamInfo<bool>& info) {
+                            return info.param ? "Shardy" : "GSPMD";
+@@ -234,6 +317,30 @@ TEST(GpuPipelineTest, MissingGpuTopologyInContextFails) {
+               StatusIs(absl::StatusCode::kNotFound, HasSubstr("GpuTopology")));
+ }
+ 
++TEST(GpuPipelineTest, MissingWhileLoopSinkingHooksInContextFails) {
++  const se::DeviceDescription device_description =
++      TestGpuDeviceInfo::RTXA6000DeviceInfo();
++  const GpuTopology gpu_topology("test", /*num_partitions=*/1,
++                                 /*num_hosts_per_partition=*/1,
++                                 /*num_devices_per_host=*/8);
++  HloModuleConfig config;
++  config.set_num_partitions(2);
++  config.set_use_spmd_partitioning(true);
++  config.mutable_debug_options().set_xla_enable_enzyme_comms_opt(true);
++
++  HloPassContext context;
++  ASSERT_OK(context.Set(device_description));
++  ASSERT_OK(context.Set(gpu_topology));
++  EXPECT_THAT(GetDefaultCompilationPipeline(config, context),
++              StatusIs(absl::StatusCode::kNotFound, HasSubstr("Hooks")));
++
++  const WhileLoopConstantSinking::Hooks null_hooks{/*should_sink=*/nullptr};
++  ASSERT_OK(context.Set(null_hooks));
++  EXPECT_THAT(
++      GetDefaultCompilationPipeline(config, context),
++      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("should_sink")));
++}
++
+ using GpuPipelineAlgebraicSimplifierTest = HloHardwareIndependentTestBase;
+ 
+ TEST_F(GpuPipelineAlgebraicSimplifierTest,
+diff --git a/xla/hlo/transforms/simplifiers/BUILD b/xla/hlo/transforms/simplifiers/BUILD
+index 324ed80..9b4cff1 100644
+--- a/xla/hlo/transforms/simplifiers/BUILD
++++ b/xla/hlo/transforms/simplifiers/BUILD
+@@ -2597,6 +2597,8 @@ cc_library(
+         "//xla:util",
+         "//xla/hlo/ir:hlo",
+         "//xla/hlo/pass:hlo_pass",
++        "//xla/hlo/pass:hlo_pass_context",
++        "//xla/hlo/pass:hlo_pass_options",
+         "//xla/hlo/pass:hlo_pass_registry",
+         "//xla/service:while_util",
+         "@com_google_absl//absl/algorithm:container",
+@@ -2623,10 +2625,16 @@ xla_cc_test(
+         ":while_loop_constant_sinking",
+         "//xla:literal_util",
+         "//xla/hlo/ir:hlo",
++        "//xla/hlo/pass:hlo_pass",
++        "//xla/hlo/pass:hlo_pass_context",
++        "//xla/hlo/pass:hlo_pass_options",
++        "//xla/hlo/pass:hlo_pass_registry",
+         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+         "//xla/hlo/testlib:test",
+         "//xla/hlo/utils:hlo_matchers",
+         "//xla/tests:xla_internal_test_main",
++        "@com_google_absl//absl/status:status_macros",
++        "@com_google_absl//absl/status:statusor",
+         "@com_google_googletest//:gtest",
+     ],
+ )
+diff --git a/xla/hlo/transforms/simplifiers/while_loop_constant_sinking.cc b/xla/hlo/transforms/simplifiers/while_loop_constant_sinking.cc
+index c3cdf19..33218de 100644
+--- a/xla/hlo/transforms/simplifiers/while_loop_constant_sinking.cc
++++ b/xla/hlo/transforms/simplifiers/while_loop_constant_sinking.cc
+@@ -17,6 +17,7 @@ limitations under the License.
+ 
+ #include <cstdint>
+ #include <iterator>
++#include <memory>
+ #include <stack>
+ #include <vector>
+ 
+@@ -35,6 +36,9 @@ limitations under the License.
+ #include "tsl/platform/statusor.h"
+ #include "xla/hlo/ir/hlo_clone_context.h"
+ #include "xla/hlo/ir/hlo_opcode.h"
++#include "xla/hlo/pass/hlo_pass_context.h"
++#include "xla/hlo/pass/hlo_pass_interface.h"
++#include "xla/hlo/pass/hlo_pass_options.h"
+ #include "xla/hlo/pass/hlo_pass_registry.h"
+ #include "xla/service/while_util.h"
+ #include "xla/shape_util.h"
+@@ -81,9 +85,29 @@ HloInstruction* CloneHelper(const HloInstruction* instruction,
+   LOG(FATAL) << "Unexpected instruction.";
+ }
+ 
++class WhileLoopConstantSinkingFactory : public HloPassFactory {
++ public:
++  absl::string_view name() const override {
++    return WhileLoopConstantSinking::kName;
++  }
++
++  absl::StatusOr<std::unique_ptr<HloPassInterface>> Create(
++      const HloPassContext& context,
++      const HloPassOptions& options) const override {
++    const bool sink_broadcast_of_constants =
++        options.Get<bool>("sink_broadcast_of_constants").value_or(false);
++    const bool sink_only_scalar_constants =
++        options.Get<bool>("sink_only_scalar_constants").value_or(false);
++    const WhileLoopConstantSinking::Hooks* hooks =
++        context.GetOrNull<const WhileLoopConstantSinking::Hooks>();
++    return std::make_unique<WhileLoopConstantSinking>(
++        sink_broadcast_of_constants, sink_only_scalar_constants,
++        hooks != nullptr ? hooks->should_sink : nullptr);
++  }
++};
++
+ const HloPassFactory* const kWhileLoopConstantSinkingRegistration =
+-    RegisterHloPassFactory<DefaultHloPassFactory<WhileLoopConstantSinking>>(
+-        "while-loop-constant-sinking");
++    RegisterHloPassFactory<WhileLoopConstantSinkingFactory>();
+ 
+ }  // namespace
+ 
+diff --git a/xla/hlo/transforms/simplifiers/while_loop_constant_sinking.h b/xla/hlo/transforms/simplifiers/while_loop_constant_sinking.h
+index fa0886a..b66000b 100644
+--- a/xla/hlo/transforms/simplifiers/while_loop_constant_sinking.h
++++ b/xla/hlo/transforms/simplifiers/while_loop_constant_sinking.h
+@@ -62,6 +62,12 @@ class WhileLoopConstantSinking : public HloModulePass {
+   using ShouldSinkFn = std::function<bool(const HloInstruction& init_value,
+                                           const HloInstruction& body_gte)>;
+ 
++  // Optional HloPassContext entry carrying backend callbacks for the
++  // "while-loop-constant-sinking" pass factory.
++  struct Hooks {
++    ShouldSinkFn should_sink;
++  };
++
+   // If `should_sink` is null, every candidate is sunk.
+   explicit WhileLoopConstantSinking(bool sink_broadcast_of_constants = false,
+                                     bool sink_only_scalar_constants = false,
+diff --git a/xla/hlo/transforms/simplifiers/while_loop_constant_sinking_test.cc b/xla/hlo/transforms/simplifiers/while_loop_constant_sinking_test.cc
+index 3f3732e..02faf34 100644
+--- a/xla/hlo/transforms/simplifiers/while_loop_constant_sinking_test.cc
++++ b/xla/hlo/transforms/simplifiers/while_loop_constant_sinking_test.cc
+@@ -18,10 +18,18 @@ limitations under the License.
+ #include <gmock/gmock.h>
+ 
+ #include <cstdint>
++#include <memory>
+ #include <vector>
+ 
++#include "absl/status/status_macros.h"
++#include "absl/status/statusor.h"
+ #include "xla/hlo/ir/hlo_instruction.h"
++#include "xla/hlo/ir/hlo_module.h"
+ #include "xla/hlo/ir/hlo_opcode.h"
++#include "xla/hlo/pass/hlo_pass_context.h"
++#include "xla/hlo/pass/hlo_pass_interface.h"
++#include "xla/hlo/pass/hlo_pass_options.h"
++#include "xla/hlo/pass/hlo_pass_registry.h"
+ #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+ #include "xla/hlo/testlib/test.h"
+ #include "xla/hlo/utils/hlo_matchers.h"
+@@ -972,5 +980,64 @@ ENTRY entry {
+                                 /*sink_only_scalar_constants=*/false));
+ }
+ 
++TEST_F(WhileLoopConstantSinkingTest, FactoryRespectsOptionsAndShouldSinkHook) {
++  auto run_factory = [&](const HloPassOptions& options,
++                         const HloPassContext& context)
++      -> absl::StatusOr<std::unique_ptr<HloModule>> {
++    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
++                          ParseAndReturnVerifiedModule(kShouldSinkHlo));
++    ABSL_ASSIGN_OR_RETURN(
++        std::unique_ptr<HloPassInterface> pass,
++        HloPassRegistry::Global().Create(WhileLoopConstantSinking::kName,
++                                         context, options));
++    ABSL_ASSIGN_OR_RETURN(bool changed, pass->Run(module.get()));
++    EXPECT_TRUE(changed);
++    return module;
++  };
++
++  // Default options sink only the scalar constant in condition.
++  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> def_mod,
++                       run_factory(HloPassOptions(), HloPassContext()));
++  EXPECT_EQ(
++      def_mod->entry_computation()->root_instruction()->while_body()->name(),
++      "body");
++
++  // sink_broadcast_of_constants=true sinks the broadcast into body.
++  ASSERT_OK_AND_ASSIGN(
++      std::unique_ptr<HloModule> bcast_mod,
++      run_factory(HloPassOptions({{"sink_broadcast_of_constants", true}}),
++                  HloPassContext()));
++  EXPECT_THAT(
++      bcast_mod->GetComputationWithName("body.sunk")->root_instruction(),
++      op::Tuple(op::Add(_, op::Broadcast(op::Constant())), _, _));
++
++  // sink_only_scalar_constants=true keeps non-scalar broadcasts carried.
++  ASSERT_OK_AND_ASSIGN(
++      std::unique_ptr<HloModule> scalar_mod,
++      run_factory(HloPassOptions({{"sink_broadcast_of_constants", true},
++                                  {"sink_only_scalar_constants", true}}),
++                  HloPassContext()));
++  EXPECT_EQ(
++      scalar_mod->entry_computation()->root_instruction()->while_body()->name(),
++      "body");
++
++  // Hooks in HloPassContext filter broadcasts.
++  const WhileLoopConstantSinking::Hooks hooks{
++      /*should_sink=*/[](const HloInstruction& init_value,
++                         const HloInstruction&) {
++        return init_value.opcode() != HloOpcode::kBroadcast;
++      },
++  };
++  HloPassContext context;
++  ASSERT_OK(context.Set(hooks));
++  ASSERT_OK_AND_ASSIGN(
++      std::unique_ptr<HloModule> hook_mod,
++      run_factory(HloPassOptions({{"sink_broadcast_of_constants", true}}),
++                  context));
++  EXPECT_EQ(
++      hook_mod->entry_computation()->root_instruction()->while_body()->name(),
++      "body");
++}
++
+ }  // namespace
+ }  // namespace xla
