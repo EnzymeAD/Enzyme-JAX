@@ -259,6 +259,139 @@ struct AutoDiffPropagationBarrierRev
   }
 };
 
+// Whether every manual axis splits a dimension of a value with this sharding.
+// The shards along any other axis are copies or terms of a sum, whose transpose
+// is not a permutation.
+bool isSplitByManualAxes(sdy::TensorShardingAttr sharding,
+                         ArrayRef<sdy::AxisRefAttr> manualAxes) {
+  return sharding.getUnreducedAxes().empty() &&
+         llvm::all_of(manualAxes, [&](sdy::AxisRefAttr axis) {
+           return llvm::any_of(sharding.getDimShardings(),
+                               [&](sdy::DimensionShardingAttr dim) {
+                                 return llvm::is_contained(dim.getAxes(), axis);
+                               });
+         });
+}
+
+// Returns, for each result of `op`, the collective permute of a block argument
+// that computes it, or failure if the results are anything else.
+FailureOr<SmallVector<stablehlo::CollectivePermuteOp>>
+getShardPermutes(sdy::ManualComputationOp op) {
+  for (auto shardings : {op.getInShardings(), op.getOutShardings()})
+    for (sdy::TensorShardingAttr sharding : shardings.getShardings())
+      if (!isSplitByManualAxes(sharding, op.getManualAxes()))
+        return failure();
+
+  SmallVector<stablehlo::CollectivePermuteOp> permutes;
+  for (Value returned : op.getBody().front().getTerminator()->getOperands()) {
+    auto permute = returned.getDefiningOp<stablehlo::CollectivePermuteOp>();
+    if (!permute || !isa<BlockArgument>(permute.getOperand()))
+      return failure();
+    permutes.push_back(permute);
+  }
+  return permutes;
+}
+
+DenseIntElementsAttr reversedPairs(DenseIntElementsAttr pairs) {
+  SmallVector<APInt> values(pairs.getValues<APInt>());
+  for (size_t i = 0; i + 1 < values.size(); i += 2)
+    std::swap(values[i], values[i + 1]);
+  return DenseIntElementsAttr::get(pairs.getType(), values);
+}
+
+// The transpose of a permutation of shards is the permutation with every pair
+// (source, target) reversed. Shards that are not sent get a zero cotangent.
+struct AutoDiffManualComputationRev
+    : public ReverseAutoDiffOpInterface::ExternalModel<
+          AutoDiffManualComputationRev, sdy::ManualComputationOp> {
+  LogicalResult createReverseModeAdjoint(Operation *orig, OpBuilder &builder,
+                                         MGradientUtilsReverse *gutils,
+                                         SmallVector<Value> caches) const {
+    auto op = cast<sdy::ManualComputationOp>(orig);
+    if (llvm::all_of(op.getResults(), [&](Value result) {
+          return gutils->isConstantValue(result);
+        }))
+      return success();
+
+    if (gutils->width > 1)
+      return op.emitError()
+             << "reverse mode of manual computations supports only width 1";
+    auto resultPermutes = getShardPermutes(op);
+    if (failed(resultPermutes))
+      return op.emitError()
+             << "reverse mode supports only manual computations that are "
+                "collective permutes of shards";
+
+    SmallVector<Value> cotangents, operands;
+    SmallVector<stablehlo::CollectivePermuteOp> permutes;
+    SmallVector<sdy::TensorShardingAttr> inShardings, outShardings;
+    for (auto [i, permute] : llvm::enumerate(*resultPermutes)) {
+      unsigned argNumber =
+          cast<BlockArgument>(permute.getOperand()).getArgNumber();
+      Value result = op.getResult(i), operand = op.getTensors()[argNumber];
+      if (gutils->isConstantValue(result))
+        continue;
+      Value cotangent = gutils->diffe(result, builder);
+      gutils->zeroDiffe(result, builder);
+      if (gutils->isConstantValue(operand))
+        continue;
+      cotangents.push_back(cotangent);
+      operands.push_back(operand);
+      permutes.push_back(permute);
+      inShardings.push_back(op.getOutShardings().getShardings()[i]);
+      outShardings.push_back(op.getInShardings().getShardings()[argNumber]);
+    }
+
+    if (cotangents.empty())
+      return success();
+
+    MLIRContext *context = op.getContext();
+    auto transposed = sdy::ManualComputationOp::create(
+        builder, op.getLoc(), ValueRange(operands).getTypes(), cotangents,
+        sdy::TensorShardingPerValueAttr::get(context, inShardings),
+        sdy::TensorShardingPerValueAttr::get(context, outShardings),
+        op.getManualAxes());
+
+    {
+      OpBuilder::InsertionGuard guard(builder);
+      SmallVector<Type> shards;
+      for (stablehlo::CollectivePermuteOp permute : permutes)
+        shards.push_back(permute.getType());
+      Block *body = builder.createBlock(
+          &transposed.getBody(), transposed.getBody().begin(), shards,
+          SmallVector<Location>(shards.size(), op.getLoc()));
+
+      SmallVector<Value> returned;
+      for (auto [shard, permute] :
+           llvm::zip_equal(body->getArguments(), permutes)) {
+        IRMapping mapping;
+        mapping.map(permute.getOperand(), shard);
+        auto reversed = cast<stablehlo::CollectivePermuteOp>(
+            builder.clone(*permute, mapping));
+        reversed.setSourceTargetPairsAttr(
+            reversedPairs(permute.getSourceTargetPairs()));
+        returned.push_back(reversed);
+      }
+      sdy::ReturnOp::create(builder, op.getLoc(), returned);
+    }
+
+    for (auto [operand, cotangent] :
+         llvm::zip_equal(operands, transposed.getResults()))
+      gutils->addToDiffe(operand, cotangent, builder);
+    return success();
+  }
+
+  SmallVector<Value> cacheValues(Operation *orig,
+                                 MGradientUtilsReverse *gutils) const {
+    return {};
+  }
+
+  LogicalResult createShadowValues(Operation *op, OpBuilder &builder,
+                                   MGradientUtilsReverse *gutils) const {
+    return success();
+  }
+};
+
 struct ShardingGroupActivity
     : public ActivityOpInterface::ExternalModel<ShardingGroupActivity,
                                                 sdy::ShardingGroupOp> {
@@ -344,6 +477,9 @@ void mlir::enzyme::registerSdyDialectAutoDiffInterface(
         *context);
     sdy::PropagationBarrierOp::attachInterface<
         SdyPropagationBarrierBatchInterface>(*context);
+
+    sdy::ManualComputationOp::attachInterface<AutoDiffManualComputationRev>(
+        *context);
 
     sdy::ShardingGroupOp::attachInterface<ShardingGroupActivity>(*context);
     sdy::ShardingGroupOp::attachInterface<AutoDiffShardingGroupFwd>(*context);
