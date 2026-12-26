@@ -603,12 +603,17 @@ getBoundsFromIR(Value val) {
   };
 
   if (auto blockArg = dyn_cast<BlockArgument>(val)) {
-    auto parentOp = blockArg.getOwner()->getParentOp();
+    Block *owner = blockArg.getOwner();
+    if (!owner || !owner->isEntryBlock())
+      return std::nullopt;
+    auto parentOp = owner->getParentOp();
     if (!parentOp)
       return std::nullopt;
 
     auto funcOpInterface = dyn_cast<mlir::FunctionOpInterface>(parentOp);
-    if (!funcOpInterface)
+    if (!funcOpInterface ||
+        owner->getParent() != &funcOpInterface.getFunctionBody() ||
+        blockArg.getArgNumber() >= funcOpInterface.getNumArguments())
       return std::nullopt;
 
     auto argAttrs = funcOpInterface.getArgAttrs(blockArg.getArgNumber());
