@@ -223,7 +223,7 @@ void hoistStartIndicesOutsideLoop(OpTy op, OpBuilder &builder,
                                   SmallVectorImpl<int64_t> &dimensions,
                                   WhileLoopInfo &whileLoopInfo);
 
-void hoistChainOfOps(DenseMap<Value, SmallVector<Operation *>> &hoistMap,
+void hoistChainOfOps(llvm::MapVector<Value, SmallVector<Operation *>> &hoistMap,
                      OpBuilder &builder, stablehlo::WhileOp whileOp,
                      WhileLoopInfo &info,
                      DenseMap<Value, Value> &hoistedValues);
