@@ -4994,6 +4994,109 @@ struct OptimizeDiv : public OpRewritePattern<arith::DivUIOp> {
   }
 };
 
+// Matches two divisor operands as equal, conservatively rejecting constant 0.
+// Dynamic divisors are sound in `arith` because division/remainder by 0 is UB.
+static bool matchSameNonZeroDivisor(Value a, Value b) {
+  APInt ca, cb;
+  bool hasA = matchPattern(a, m_ConstantInt(&ca));
+  bool hasB = matchPattern(b, m_ConstantInt(&cb));
+  if ((hasA && ca.isZero()) || (hasB && cb.isZero()))
+    return false;
+  if (a == b)
+    return true;
+  return hasA && hasB && ca == cb;
+}
+
+template <typename RemOpT, typename DivOpT>
+static Value matchDivMulRemArith(Value remCandidate, Value mulCandidate) {
+  auto remOp = remCandidate.getDefiningOp<RemOpT>();
+  auto mulOp = mulCandidate.getDefiningOp<arith::MulIOp>();
+  if (!remOp || !mulOp)
+    return nullptr;
+
+  Value x = remOp.getLhs();
+  Value d = remOp.getRhs();
+  for (int i = 0; i < 2; ++i) {
+    auto divOp = mulOp->getOperand(i).template getDefiningOp<DivOpT>();
+    Value factorCand = mulOp->getOperand(1 - i);
+    if (divOp && divOp.getLhs() == x &&
+        matchSameNonZeroDivisor(d, factorCand) &&
+        matchSameNonZeroDivisor(d, divOp.getRhs()))
+      return x;
+  }
+  return nullptr;
+}
+
+template <typename CastOpT, typename RemOpT, typename DivOpT>
+static LogicalResult tryFoldIndexCastRemPlusDivMul(arith::AddIOp op, Value remV,
+                                                   Value mulV,
+                                                   PatternRewriter &rewriter) {
+  auto remCast = remV.getDefiningOp<CastOpT>();
+  auto mulCast = mulV.getDefiningOp<CastOpT>();
+  if (!remCast || !mulCast ||
+      remCast.getIn().getType() != mulCast.getIn().getType())
+    return failure();
+  // Skip i1 index casts (unlike direct arith ops): signed/unsigned i1 casts
+  // differ on `true` (-1 vs 1) and i1 div/rem is trivial.
+  auto inIntTy = dyn_cast<IntegerType>(remCast.getIn().getType());
+  if (!inIntTy || inIntTy.getWidth() <= 1)
+    return failure();
+  Value x =
+      matchDivMulRemArith<RemOpT, DivOpT>(remCast.getIn(), mulCast.getIn());
+  if (!x)
+    return failure();
+  rewriter.replaceOpWithNewOp<CastOpT>(op, op.getType(), x);
+  return success();
+}
+
+// Recombines `(x rem d) + (x div d) * d -> x` for signed and unsigned integer
+// or index arithmetic, including when both terms pass through a matching
+// `arith.index_cast` (signed) or `arith.index_castui` (unsigned). Because
+// `(x div d) * d` and `x rem d` have matching sign and sum to `x` without
+// overflow in their signedness, the identity also holds across widening and
+// narrowing casts of matching signedness.
+struct FoldRemPlusDivMul : public OpRewritePattern<arith::AddIOp> {
+  using OpRewritePattern<arith::AddIOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::AddIOp op,
+                                PatternRewriter &rewriter) const override {
+    Type resTy = op.getType();
+    if (!resTy.isIntOrIndex())
+      return failure();
+
+    Value operands[2] = {op.getLhs(), op.getRhs()};
+    for (int i = 0; i < 2; ++i) {
+      Value remV = operands[i];
+      Value mulV = operands[1 - i];
+      if (Value x =
+              matchDivMulRemArith<arith::RemSIOp, arith::DivSIOp>(remV, mulV)) {
+        rewriter.replaceOp(op, x);
+        return success();
+      }
+      if (Value x =
+              matchDivMulRemArith<arith::RemUIOp, arith::DivUIOp>(remV, mulV)) {
+        rewriter.replaceOp(op, x);
+        return success();
+      }
+
+      if (!resTy.isIndex())
+        continue;
+
+      if (succeeded(
+              tryFoldIndexCastRemPlusDivMul<arith::IndexCastOp, arith::RemSIOp,
+                                            arith::DivSIOp>(op, remV, mulV,
+                                                            rewriter)))
+        return success();
+      if (succeeded(
+              tryFoldIndexCastRemPlusDivMul<arith::IndexCastUIOp,
+                                            arith::RemUIOp, arith::DivUIOp>(
+                  op, remV, mulV, rewriter)))
+        return success();
+    }
+    return failure();
+  }
+};
+
 struct MaskedAffineParallel
     : public OpRewritePattern<affine::AffineParallelOp> {
   using OpRewritePattern<affine::AffineParallelOp>::OpRewritePattern;
@@ -9354,7 +9457,7 @@ void mlir::enzyme::populateAffineCFGPatterns(
           MoveSelectToAffine, AffineIfSimplification, AffineIfSimplificationIsl,
           CombineAffineIfs, MergeNestedAffineParallelLoops,
           PrepMergeNestedAffineParallelLoops, MergeNestedAffineParallelIf,
-          MergeParallelInductions, OptimizeRem, OptimizeDiv,
+          MergeParallelInductions, OptimizeRem, OptimizeDiv, FoldRemPlusDivMul,
           CanonicalieForBounds, SinkStoreInIf, SinkStoreInAffineIf,
           ParallelSumPlusZero, ExtremumUnderAffineIf, CarriedInduction,
           ExtremumInAffineLoop<AffineForOp>,
