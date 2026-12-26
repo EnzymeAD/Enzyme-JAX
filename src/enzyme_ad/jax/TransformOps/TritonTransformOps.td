@@ -25,8 +25,8 @@ def ApplyTritonDetachSoftmaxShift
   let summary = "Detach the common maximum of a finite row softmax before AD";
 }
 
-def ApplyTritonNarrowDotInputs : EnzymeTritonPatternOp<"narrow_dot_inputs"> {
-  let summary = "Permit FP16 rounding of promoted dot inputs in a named kernel";
+def ApplyTritonTensorCoreReduce : EnzymeTritonPatternOp<"tensor_core_reduce"> {
+  let summary = "Recover low-precision dot operands and carry reductions in FP32";
   let arguments = (ins StrAttr:$function, OptionalAttr<I64Attr>:$benefit);
 }
 

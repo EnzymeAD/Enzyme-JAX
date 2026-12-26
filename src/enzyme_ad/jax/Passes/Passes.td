@@ -1826,10 +1826,13 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     These types must preserve subnormals. Only enable FP32 on targets
     with flush-to-zero global atomics, via fp32-atomic-ftz.
 
-    Optionally round dot inputs to FP16 when one was extended from FP16
-    and the only result consumer truncates to FP16. Accumulation remains
-    FP32. This approximation can overflow, underflow or lose accuracy.
-    Apply only to a named function with an appropriate error budget.
+    After AD, tensor-core-reduce matches FP16/BF16 loop reductions of
+    one or two truncated FP32 dots with promoted operands. Use FP16 or
+    BF16 inputs for the dots and FP32 for the optional scaling, carry
+    across consecutive loops and a directly consuming lane sum. The
+    structural match applies throughout the named function, including
+    the primal sweep in combined reverse mode. This changes rounding
+    and can overflow or underflow a narrowed FP32 operand.
 
     Before AD, optionally detach the common shift of finite row softmax.
     This may change derivative rounding. Run remove-unnecessary-enzyme-ops
@@ -1865,8 +1868,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
            "Number of programs along y (requires a unit z dimension)">,
     Option<"fp32AtomicFtz", "fp32-atomic-ftz", "bool", "false",
            "Target flushes subnormals in global FP32 atomic additions">,
-    Option<"allowFp16Dot", "allow-fp16-dot", "bool", "false",
-           "Allow rounding promoted dot operands to FP16">,
+    Option<"tensorCoreReduce", "tensor-core-reduce", "bool", "false",
+           "Use FP16/BF16 dot operands and FP32 loop accumulators">,
     Option<"detachSoftmaxShift", "detach-softmax-shift", "bool", "false",
            "Detach the common maximum in a finite row softmax before AD">
   ];
