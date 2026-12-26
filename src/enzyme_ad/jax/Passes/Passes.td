@@ -1847,6 +1847,11 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     These types must preserve subnormals. Only enable FP32 on targets
     with flush-to-zero global atomics, via fp32-atomic-ftz.
 
+    With the tiled gradient contract, tensor-core-reduce also narrows
+    dot inputs before removing relaxed gradient atomic adds. Preserve
+    FP16/BF16 storage rounding. For an FP32 atomic add, accumulate one
+    or two private dot contributions in FP32 without intermediate rounding.
+
     After AD, tensor-core-reduce matches FP16/BF16 loop reductions of
     one or two truncated FP32 dots with promoted operands. Use FP16 or
     BF16 inputs for the dots and FP32 for the optional scaling, carry
