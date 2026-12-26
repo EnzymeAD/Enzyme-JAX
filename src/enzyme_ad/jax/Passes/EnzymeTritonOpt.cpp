@@ -24,6 +24,7 @@
 #include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeTritonPatterns.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Support/MathExtras.h"
@@ -42,6 +43,71 @@ namespace {
 namespace tt = mlir::triton;
 using enzyme::triton_detail::findInvalidUse;
 using enzyme::triton_detail::pointerRoot;
+
+// Turn a loop-carried p += stride into base + iv * stride. Before AD this
+// lets the reverse loop reconstruct addresses instead of taping pointers.
+// The indexed accesses are also visible to replay and writer analysis.
+struct CanonicalizePointerInduction : OpRewritePattern<scf::ForOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(scf::ForOp loop,
+                                PatternRewriter &rewriter) const override {
+    Value iv = loop.getInductionVar();
+    if (loop.getUnsignedCmp() || !iv.getType().isInteger(32) ||
+        getConstantIntValue(loop.getLowerBound()) != 0 ||
+        getConstantIntValue(loop.getStep()) != 1)
+      return failure();
+
+    auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
+    llvm::BitVector remove(loop.getNumResults());
+    rewriter.setInsertionPointToStart(loop.getBody());
+    Value iteration;
+    for (auto [i, arg] : llvm::enumerate(loop.getRegionIterArgs())) {
+      auto type = dyn_cast<RankedTensorType>(arg.getType());
+      if (!type || type.getEncoding() ||
+          !isa<tt::PointerType>(type.getElementType()) ||
+          !loop.getResult(i).use_empty())
+        continue;
+      auto next = yield.getOperand(i).getDefiningOp<tt::AddPtrOp>();
+      if (!next || next.getPtr() != arg)
+        continue;
+      DenseIntElementsAttr stride;
+      if (!matchPattern(next.getOffset(), m_Constant(&stride)) ||
+          !stride.isSplat() || !stride.getElementType().isInteger(32))
+        continue;
+
+      // Multiply in i64 so the distance from the base cannot overflow i32,
+      // including when the pointer walks backwards.
+      Location loc = next.getLoc();
+      if (!iteration)
+        iteration =
+            arith::ExtSIOp::create(rewriter, loc, rewriter.getI64Type(), iv);
+      Value step = arith::ConstantIntOp::create(
+          rewriter, loc, stride.getSplatValue<APInt>().getSExtValue(), 64);
+      Value offset = arith::MulIOp::create(rewriter, loc, iteration, step);
+      auto offsets =
+          RankedTensorType::get(type.getShape(), rewriter.getI64Type());
+      Value delta = tt::SplatOp::create(rewriter, loc, offsets, offset);
+      Value ptr = tt::AddPtrOp::create(rewriter, loc, type,
+                                       loop.getInitArgs()[i], delta);
+      rewriter.replaceAllUsesWith(arg, ptr);
+      remove.set(i);
+    }
+    if (remove.none())
+      return failure();
+
+    // Drop just the matched carries, leaving numerical recurrences intact.
+    rewriter.eraseOperands(yield, remove);
+    rewriter.modifyOpInPlace(loop, [&] {
+      for (int i = remove.find_last(); i >= 0; i = remove.find_prev(i)) {
+        loop.getInitArgsMutable().erase(i);
+        loop.getBody()->eraseArgument(loop.getRegionIterArg(i).getArgNumber());
+      }
+    });
+    rewriter.eraseOpResults(loop, remove);
+    return success();
+  }
+};
 
 // The pullback of a broadcast followed by the pullback of expand_dims
 // often sums a row, expands it again and sums the new singleton axis.
@@ -795,7 +861,8 @@ using Options = enzyme::EnzymeTritonOptPassOptions;
 static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                             tt::FuncOp fn,
                                             const Options &options) {
-  patterns.add<ReduceLoopRows>(patterns.getContext());
+  patterns.add<CanonicalizePointerInduction, ReduceLoopRows>(
+      patterns.getContext());
   if (options.foldExpandedSum)
     enzyme::addFoldExpandedSum(patterns);
 
