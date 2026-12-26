@@ -92,8 +92,8 @@ module {
 // CHECK-NEXT: %c = stablehlo.constant dense<15> : tensor<16x4x16x1xi64>
 // CHECK-NEXT: %c_0 = stablehlo.constant dense<-50> : tensor<4x16xi64>
 // CHECK-NEXT: %c_1 = stablehlo.constant dense<1> : tensor<4x16xi64>
-// CHECK-NEXT: %c_2 = stablehlo.constant dense<-14> : tensor<4x16xi64>
-// CHECK-NEXT: %c_3 = stablehlo.constant dense<0> : tensor<4x16xi64>
+// CHECK-NEXT: %c_2 = stablehlo.constant dense<0> : tensor<4x16xi64>
+// CHECK-NEXT: %c_3 = stablehlo.constant dense<-14> : tensor<4x16xi64>
 // CHECK-NEXT: %c_4 = stablehlo.constant dense<50> : tensor<4x16xi64>
 // CHECK-NEXT: %c_5 = stablehlo.constant dense<9> : tensor<i64>
 // CHECK-NEXT: %c_6 = stablehlo.constant dense<16> : tensor<8xi64>
@@ -109,35 +109,32 @@ module {
 // CHECK-NEXT: %9 = stablehlo.broadcast_in_dim %8, dims = [1, 2] : (tensor<4x16xi64>) -> tensor<16x4x16x1xi64>
 // CHECK-NEXT: %10 = stablehlo.add %6, %9 : tensor<16x4x16x1xi64>
 // CHECK-NEXT: %11 = stablehlo.remainder %7, %c_4 {enzymexla.non_negative = [#enzymexla.guaranteed<NOTGUARANTEED>]} : tensor<4x16xi64>
-// CHECK-NEXT: %12 = stablehlo.compare LT, %11, %c_3 : (tensor<4x16xi64>, tensor<4x16xi64>) -> tensor<4x16xi1>
-// CHECK-NEXT: %13 = stablehlo.add %11, %c_4 : tensor<4x16xi64>
-// CHECK-NEXT: %14 = stablehlo.select %12, %13, %11 : tensor<4x16xi1>, tensor<4x16xi64>
-// CHECK-NEXT: %15 = stablehlo.broadcast_in_dim %14, dims = [1, 2] : (tensor<4x16xi64>) -> tensor<16x4x16x1xi64>
-// CHECK-NEXT: %16 = stablehlo.concatenate %10, %15, dim = 3 : (tensor<16x4x16x1xi64>, tensor<16x4x16x1xi64>) -> tensor<16x4x16x2xi64>
-// CHECK-NEXT: %17 = stablehlo.pad %16, %c_5, low = [0, 0, 0, 0], high = [0, 0, 0, 1], interior = [0, 0, 0, 0] : (tensor<16x4x16x2xi64>, tensor<i64>) -> tensor<16x4x16x3xi64>
-// CHECK-NEXT: %18 = "stablehlo.gather"(%arg0, %17) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0, 1, 2], start_index_map = [0, 1, 2], index_vector_dim = 3>, indices_are_sorted = false, slice_sizes = array<i64: 1, 1, 1>}> : (tensor<20x50x50xf64>, tensor<16x4x16x3xi64>) -> tensor<16x4x16xf64>
-// CHECK-NEXT: %19 = stablehlo.slice %5 [0:16, 4:8, 0:16, 0:1] : (tensor<16x8x16x1xi64>) -> tensor<16x4x16x1xi64>
-// CHECK-NEXT: %20 = stablehlo.slice %4 [4:8, 0:16] : (tensor<8x16xi64>) -> tensor<4x16xi64>
-// CHECK-NEXT: %21 = stablehlo.add %20, %c_2 {enzymexla.non_negative = [#enzymexla.guaranteed<NOTGUARANTEED>]} : tensor<4x16xi64>
-// CHECK-NEXT: %22 = stablehlo.compare LT, %21, %c_3 : (tensor<4x16xi64>, tensor<4x16xi64>) -> tensor<4x16xi1>
-// CHECK-NEXT: %23 = stablehlo.negate %21 : tensor<4x16xi64>
-// CHECK-NEXT: %24 = stablehlo.subtract %23, %c_1 : tensor<4x16xi64>
-// CHECK-NEXT: %25 = stablehlo.divide %24, %c_0 : tensor<4x16xi64>
-// CHECK-NEXT: %26 = stablehlo.subtract %25, %c_1 : tensor<4x16xi64>
-// CHECK-NEXT: %27 = stablehlo.divide %21, %c_4 : tensor<4x16xi64>
-// CHECK-NEXT: %28 = stablehlo.select %22, %26, %27 : tensor<4x16xi1>, tensor<4x16xi64>
-// CHECK-NEXT: %29 = stablehlo.broadcast_in_dim %28, dims = [1, 2] : (tensor<4x16xi64>) -> tensor<16x4x16x1xi64>
-// CHECK-NEXT: %30 = stablehlo.add %19, %29 : tensor<16x4x16x1xi64>
-// CHECK-NEXT: %31 = stablehlo.add %30, %c : tensor<16x4x16x1xi64>
-// CHECK-NEXT: %32 = stablehlo.multiply %28, %c_0 : tensor<4x16xi64>
-// CHECK-NEXT: %33 = stablehlo.add %20, %32 : tensor<4x16xi64>
-// CHECK-NEXT: %34 = stablehlo.add %33, %c_2 : tensor<4x16xi64>
-// CHECK-NEXT: %35 = stablehlo.broadcast_in_dim %34, dims = [1, 2] : (tensor<4x16xi64>) -> tensor<16x4x16x1xi64>
-// CHECK-NEXT: %36 = stablehlo.concatenate %31, %35, dim = 3 : (tensor<16x4x16x1xi64>, tensor<16x4x16x1xi64>) -> tensor<16x4x16x2xi64>
-// CHECK-NEXT: %37 = stablehlo.pad %36, %c_5, low = [0, 0, 0, 0], high = [0, 0, 0, 1], interior = [0, 0, 0, 0] : (tensor<16x4x16x2xi64>, tensor<i64>) -> tensor<16x4x16x3xi64>
-// CHECK-NEXT: %38 = "stablehlo.gather"(%arg0, %37) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0, 1, 2], start_index_map = [0, 1, 2], index_vector_dim = 3>, indices_are_sorted = false, slice_sizes = array<i64: 1, 1, 1>}> : (tensor<20x50x50xf64>, tensor<16x4x16x3xi64>) -> tensor<16x4x16xf64>
-// CHECK-NEXT: %39 = stablehlo.transpose %38, dims = [1, 0, 2] : (tensor<16x4x16xf64>) -> tensor<4x16x16xf64>
-// CHECK-NEXT: %40 = stablehlo.transpose %18, dims = [1, 0, 2] : (tensor<16x4x16xf64>) -> tensor<4x16x16xf64>
-// CHECK-NEXT: %41 = stablehlo.concatenate %40, %39, dim = 0 : (tensor<4x16x16xf64>, tensor<4x16x16xf64>) -> tensor<8x16x16xf64>
-// CHECK-NEXT: %42 = stablehlo.reshape %41 : (tensor<8x16x16xf64>) -> tensor<8x256xf64>
-// CHECK-NEXT: return %arg0, %42 : tensor<20x50x50xf64>, tensor<8x256xf64>
+// CHECK-NEXT: %12 = stablehlo.broadcast_in_dim %11, dims = [1, 2] : (tensor<4x16xi64>) -> tensor<16x4x16x1xi64>
+// CHECK-NEXT: %13 = stablehlo.concatenate %10, %12, dim = 3 : (tensor<16x4x16x1xi64>, tensor<16x4x16x1xi64>) -> tensor<16x4x16x2xi64>
+// CHECK-NEXT: %14 = stablehlo.pad %13, %c_5, low = [0, 0, 0, 0], high = [0, 0, 0, 1], interior = [0, 0, 0, 0] : (tensor<16x4x16x2xi64>, tensor<i64>) -> tensor<16x4x16x3xi64>
+// CHECK-NEXT: %15 = "stablehlo.gather"(%arg0, %14) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0, 1, 2], start_index_map = [0, 1, 2], index_vector_dim = 3>, indices_are_sorted = false, slice_sizes = array<i64: 1, 1, 1>}> : (tensor<20x50x50xf64>, tensor<16x4x16x3xi64>) -> tensor<16x4x16xf64>
+// CHECK-NEXT: %16 = stablehlo.slice %5 [0:16, 4:8, 0:16, 0:1] : (tensor<16x8x16x1xi64>) -> tensor<16x4x16x1xi64>
+// CHECK-NEXT: %17 = stablehlo.slice %4 [4:8, 0:16] : (tensor<8x16xi64>) -> tensor<4x16xi64>
+// CHECK-NEXT: %18 = stablehlo.add %17, %c_3 {enzymexla.non_negative = [#enzymexla.guaranteed<NOTGUARANTEED>]} : tensor<4x16xi64>
+// CHECK-NEXT: %19 = stablehlo.compare LT, %18, %c_2 : (tensor<4x16xi64>, tensor<4x16xi64>) -> tensor<4x16xi1>
+// CHECK-NEXT: %20 = stablehlo.negate %18 : tensor<4x16xi64>
+// CHECK-NEXT: %21 = stablehlo.subtract %20, %c_1 : tensor<4x16xi64>
+// CHECK-NEXT: %22 = stablehlo.divide %21, %c_0 : tensor<4x16xi64>
+// CHECK-NEXT: %23 = stablehlo.subtract %22, %c_1 : tensor<4x16xi64>
+// CHECK-NEXT: %24 = stablehlo.divide %18, %c_4 : tensor<4x16xi64>
+// CHECK-NEXT: %25 = stablehlo.select %19, %23, %24 : tensor<4x16xi1>, tensor<4x16xi64>
+// CHECK-NEXT: %26 = stablehlo.broadcast_in_dim %25, dims = [1, 2] : (tensor<4x16xi64>) -> tensor<16x4x16x1xi64>
+// CHECK-NEXT: %27 = stablehlo.add %16, %26 : tensor<16x4x16x1xi64>
+// CHECK-NEXT: %28 = stablehlo.add %27, %c : tensor<16x4x16x1xi64>
+// CHECK-NEXT: %29 = stablehlo.multiply %25, %c_0 : tensor<4x16xi64>
+// CHECK-NEXT: %30 = stablehlo.add %17, %29 : tensor<4x16xi64>
+// CHECK-NEXT: %31 = stablehlo.add %30, %c_3 : tensor<4x16xi64>
+// CHECK-NEXT: %32 = stablehlo.broadcast_in_dim %31, dims = [1, 2] : (tensor<4x16xi64>) -> tensor<16x4x16x1xi64>
+// CHECK-NEXT: %33 = stablehlo.concatenate %28, %32, dim = 3 : (tensor<16x4x16x1xi64>, tensor<16x4x16x1xi64>) -> tensor<16x4x16x2xi64>
+// CHECK-NEXT: %34 = stablehlo.pad %33, %c_5, low = [0, 0, 0, 0], high = [0, 0, 0, 1], interior = [0, 0, 0, 0] : (tensor<16x4x16x2xi64>, tensor<i64>) -> tensor<16x4x16x3xi64>
+// CHECK-NEXT: %35 = "stablehlo.gather"(%arg0, %34) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0, 1, 2], start_index_map = [0, 1, 2], index_vector_dim = 3>, indices_are_sorted = false, slice_sizes = array<i64: 1, 1, 1>}> : (tensor<20x50x50xf64>, tensor<16x4x16x3xi64>) -> tensor<16x4x16xf64>
+// CHECK-NEXT: %36 = stablehlo.transpose %35, dims = [1, 0, 2] : (tensor<16x4x16xf64>) -> tensor<4x16x16xf64>
+// CHECK-NEXT: %37 = stablehlo.transpose %15, dims = [1, 0, 2] : (tensor<16x4x16xf64>) -> tensor<4x16x16xf64>
+// CHECK-NEXT: %38 = stablehlo.concatenate %37, %36, dim = 0 : (tensor<4x16x16xf64>, tensor<4x16x16xf64>) -> tensor<8x16x16xf64>
+// CHECK-NEXT: %39 = stablehlo.reshape %38 : (tensor<8x16x16xf64>) -> tensor<8x256xf64>
+// CHECK-NEXT: return %arg0, %39 : tensor<20x50x50xf64>, tensor<8x256xf64>
