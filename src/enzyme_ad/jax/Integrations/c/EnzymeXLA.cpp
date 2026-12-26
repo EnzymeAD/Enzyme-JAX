@@ -804,6 +804,7 @@ static void addScatterGatherPasses(std::vector<std::string> &list,
   list.push_back("scatter_of_gather_identity");
   // const prop patterns
   list.push_back("gather_const_prop");
+  list.push_back("concat_gather");
   // After the gather patterns above, which are tried first: a gather that is
   // split into its runs is out of their reach.
   list.push_back("gather_index_runs_to_slices");
