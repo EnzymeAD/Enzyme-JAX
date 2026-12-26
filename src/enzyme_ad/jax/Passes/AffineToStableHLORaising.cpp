@@ -2246,6 +2246,16 @@ emitStoreAsScatter(Location loc, Value update, Value input, ValueRange sIndices,
   if (!indices)
     return nullptr;
 
+  Value mask = pc.mask;
+  affine::AffineValueMap maskMap;
+  if (mask) {
+    maskMap = maps.lookup(mask);
+    auto expandedMaskMap = expandAffineValueMap(mask, maskMap, builder, pc);
+    if (failed(expandedMaskMap))
+      return nullptr;
+    maskMap = *expandedMaskMap;
+  }
+
   SmallVector<int64_t> scatterDimsToOperandDims;
   for (int64_t i = 0, e = sIndices.size(); i < e; ++i)
     scatterDimsToOperandDims.push_back(i);
@@ -2265,10 +2275,117 @@ emitStoreAsScatter(Location loc, Value update, Value input, ValueRange sIndices,
     }
   }
 
-  // A value varying along an axis the store indices do not cover is a racy
-  // write. With no mask along the axis, lane 0 is a sound refinement; with a
-  // mask covering the update's space, pick any admitted lane's value.
-  {
+  if (accumulate) {
+    // An empty enclosing parallel dimension executes zero iterations.
+    for (const InductionVariableRange &range : pc.ranges)
+      if (range.getNumIters() == 0)
+        return input;
+
+    // Every parallel axis absent from the destination indices targets the same
+    // address across all of its iterations. Unlike a plain store (a racy write
+    // where one lane wins), an atomic add must sum all live lanes along those
+    // axes, replicating values that are invariant along them.
+    SmallVector<Value> missingIVs;
+    SmallVector<int64_t> missingExtents;
+    for (auto [iv, range] : llvm::zip_equal(pc.ivs, pc.ranges)) {
+      if (!llvm::is_contained(ivs, iv)) {
+        missingIVs.push_back(iv);
+        missingExtents.push_back(range.getNumIters());
+      }
+    }
+    if (!missingIVs.empty()) {
+      bool maskVariesOnMissing = false;
+      if (mask) {
+        for (AffineExpr E : maskMap.getAffineMap().getResults()) {
+          if (llvm::is_contained(missingIVs, getIVForExpr(maskMap, E))) {
+            maskVariesOnMissing = true;
+            break;
+          }
+        }
+      }
+      if (maskVariesOnMissing) {
+        Value mAligned = mask;
+        Value updAligned = update;
+        auto aligned = alignMemoryAccess(mAligned, maskMap, updAligned,
+                                         updateValueMap, builder, pc);
+        if (failed(aligned))
+          return nullptr;
+        auto AT = cast<RankedTensorType>(updAligned.getType());
+        if (mAligned.getType() !=
+            RankedTensorType::get(AT.getShape(), builder.getI1Type()))
+          return nullptr;
+        Value zero = stablehlo::ConstantOp::create(
+            builder, loc, AT, cast<ElementsAttr>(makeAttr(AT, 0)));
+        update = stablehlo::SelectOp::create(builder, loc, mAligned, updAligned,
+                                             zero);
+        updateValueMap = *aligned;
+        UTy = AT;
+      }
+
+      SmallVector<int64_t> reduceDims;
+      SmallVector<int64_t> keptBroadcastDims;
+      SmallVector<Value> presentMissingIVs;
+      for (auto [i, E] :
+           llvm::enumerate(updateValueMap.getAffineMap().getResults())) {
+        Value uiv = getIVForExpr(updateValueMap, E);
+        int64_t gridAxis = -1;
+        for (auto [k, giv] : llvm::enumerate(ivs)) {
+          if (giv == uiv) {
+            gridAxis = (int64_t)k;
+            break;
+          }
+        }
+        if (gridAxis != -1) {
+          keptBroadcastDims.push_back(gridAxis);
+        } else if (llvm::is_contained(missingIVs, uiv)) {
+          reduceDims.push_back((int64_t)i);
+          presentMissingIVs.push_back(uiv);
+        } else {
+          return nullptr;
+        }
+      }
+
+      // Missing axes along which neither update nor mask varies contribute the
+      // same value once per iteration: broadcast across them before reducing.
+      SmallVector<int64_t> bcastShape(UTy.getShape().begin(),
+                                      UTy.getShape().end());
+      for (auto [iv, extent] : llvm::zip_equal(missingIVs, missingExtents)) {
+        if (!llvm::is_contained(presentMissingIVs, iv) && extent != 1) {
+          reduceDims.push_back((int64_t)bcastShape.size());
+          bcastShape.push_back(extent);
+        }
+      }
+
+      if (!reduceDims.empty()) {
+        if (static_cast<int64_t>(bcastShape.size()) != UTy.getRank()) {
+          SmallVector<int64_t> bcastDims(UTy.getRank());
+          std::iota(bcastDims.begin(), bcastDims.end(), 0);
+          update = stablehlo::BroadcastInDimOpCreate(builder, loc, update,
+                                                     bcastShape, bcastDims);
+        }
+        auto elemTy = RankedTensorType::get({}, UTy.getElementType());
+        Value zeroInit = stablehlo::ConstantOp::create(
+            builder, loc, elemTy, cast<ElementsAttr>(makeAttr(elemTy, 0)));
+        auto reduce = stablehlo::ReduceOp::create(
+            builder, loc, ValueRange{update}, ValueRange{zeroInit},
+            builder.getDenseI64ArrayAttr(reduceDims));
+        {
+          OpBuilder::InsertionGuard guard(builder);
+          Block *rb = builder.createBlock(&reduce.getBody(), {},
+                                          {elemTy, elemTy}, {loc, loc});
+          Value sum = stablehlo::AddOp::create(builder, loc, rb->getArgument(0),
+                                               rb->getArgument(1));
+          stablehlo::ReturnOp::create(builder, loc, sum);
+        }
+        update = reduce.getResult(0);
+        broadcastDims.assign(keptBroadcastDims.begin(),
+                             keptBroadcastDims.end());
+      }
+    }
+  } else {
+    // A value varying along an axis the store indices do not cover is a racy
+    // write. With no mask along the axis, lane 0 is a sound refinement; with a
+    // mask covering the update's space, pick any admitted lane's value.
     SmallVector<int64_t> raceDims;
     for (auto [updateIdx, dim] : llvm::enumerate(broadcastDims))
       if (dim == -1)
@@ -2278,13 +2395,12 @@ emitStoreAsScatter(Location loc, Value update, Value input, ValueRange sIndices,
                           "parallel axis the destination does not index; "
                           "raising one lane's write";
       bool maskVaries = false;
-      if (pc.mask) {
-        affine::AffineValueMap mm = maps.lookup(pc.mask);
+      if (mask) {
         for (int64_t ri : raceDims) {
           Value riv = getIVForExpr(updateValueMap,
                                    updateValueMap.getAffineMap().getResult(ri));
-          for (auto E : mm.getAffineMap().getResults())
-            if (getIVForExpr(mm, E) == riv)
+          for (auto E : maskMap.getAffineMap().getResults())
+            if (getIVForExpr(maskMap, E) == riv)
               maskVaries = true;
         }
       }
@@ -2320,10 +2436,9 @@ emitStoreAsScatter(Location loc, Value update, Value input, ValueRange sIndices,
                              keptBroadcastDims.end());
       } else {
         // The mask can span axes the update lacks: work in their union.
-        Value mAligned = pc.mask;
+        Value mAligned = mask;
         Value updAligned = update;
-        affine::AffineValueMap mm = maps.lookup(pc.mask);
-        auto aligned = alignMemoryAccess(mAligned, mm, updAligned,
+        auto aligned = alignMemoryAccess(mAligned, maskMap, updAligned,
                                          updateValueMap, builder, pc);
         if (failed(aligned))
           return nullptr;
@@ -2394,8 +2509,9 @@ emitStoreAsScatter(Location loc, Value update, Value input, ValueRange sIndices,
       UTy = cast<RankedTensorType>(update.getType());
     }
   }
-  if (llvm::any_of(broadcastDims, [](int64_t dim) { return dim == -1; })) {
-    return nullptr;
+  for (int64_t dim : broadcastDims) {
+    if (dim == -1)
+      return nullptr;
   }
 
   // Align update to the store indices grid; the grid axes act as implicit
@@ -2403,13 +2519,11 @@ emitStoreAsScatter(Location loc, Value update, Value input, ValueRange sIndices,
   update = stablehlo::BroadcastInDimOpCreate(builder, loc, update, gridShape,
                                              broadcastDims);
 
-  if (pc.mask) {
+  if (mask) {
     // Broadcast the mask from its IV-space to the update's grid shape. A
     // mask axis over an IV the store does not index or-reduces away first:
-    // the update is already known invariant along it (a variant update
-    // bailed above), so the store happens when any lane's mask is set.
-    Value mask = pc.mask;
-    affine::AffineValueMap maskMap = maps.lookup(mask);
+    // the update is already reduced/refined along it, so the store happens
+    // when any lane's mask is set.
     SmallVector<int64_t> maskBroadcastDims;
     SmallVector<int64_t> maskReduceDims;
     for (auto [mi, E] : llvm::enumerate(maskMap.getAffineMap().getResults())) {
