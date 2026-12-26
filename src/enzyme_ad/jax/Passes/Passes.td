@@ -1798,7 +1798,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     remains unchanged for the whole launch, including via other arguments
     and other programs. Indices refer to the selected TTIR function's ABI.
     Only direct read-only pointer uses and matching forward and reverse
-    unit-stride loops are supported. Unmatched tapes are left intact.
+    zero-based loops with equal positive constant steps are supported.
+    Unmatched tapes are left intact.
 
     A launcher can instead supply noalias-args. Each such argument must
     designate storage disjoint from every other pointer argument across the
