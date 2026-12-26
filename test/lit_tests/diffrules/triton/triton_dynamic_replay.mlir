@@ -135,3 +135,55 @@ tt.func @strided(%p: !tt.ptr<f16>, %n: i64, %init: f16) -> f16 {
 // STRIDE: tt.load %[[PTR]]
 // STRIDE: memref.load %[[TAPE]]
 // STRIDE: tt.return
+
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scaled noalias-args=0" | FileCheck %s --check-prefix=SCALED
+
+// The query scale is loop-invariant. The product of two varying tiles
+// must stay on the tape even when it uses the same underlying pointer.
+tt.func @scaled(%p: !tt.ptr<f32>, %scale: tensor<4xf32>,
+                %init: tensor<4x1xf32>) -> tensor<4x1xf32> {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c2 = arith.constant 2 : i32
+  %lane = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32>
+  %a = memref.alloc() : memref<2xtensor<4x1xf32>>
+  %b = memref.alloc() : memref<2xtensor<4x1xf32>>
+  scf.for %i = %c0 to %c2 step %c1 : i32 {
+    %idx = arith.index_castui %i : i32 to index
+    %base = tt.addptr %p, %i : !tt.ptr<f32>, i32
+    %addr = tt.splat %base : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
+    %ptr = tt.addptr %addr, %lane : tensor<4x!tt.ptr<f32>>, tensor<4xi32>
+    %x = tt.load %ptr : tensor<4x!tt.ptr<f32>>
+    %q = arith.mulf %x, %scale : tensor<4xf32>
+    %v = tt.expand_dims %q {axis = 1 : i32} : tensor<4xf32> -> tensor<4x1xf32>
+    memref.store %v, %a[%idx] : memref<2xtensor<4x1xf32>>
+    %xx = arith.mulf %x, %x : tensor<4xf32>
+    %w = tt.expand_dims %xx {axis = 1 : i32} : tensor<4xf32> -> tensor<4x1xf32>
+    memref.store %w, %b[%idx] : memref<2xtensor<4x1xf32>>
+  }
+  %r = scf.for %j = %c0 to %c2 step %c1 iter_args(%s = %init) -> (tensor<4x1xf32>) : i32 {
+    %rev = arith.subi %c1, %j : i32
+    %idx = arith.index_castui %rev : i32 to index
+    %q = memref.load %a[%idx] : memref<2xtensor<4x1xf32>>
+    %w = memref.load %b[%idx] : memref<2xtensor<4x1xf32>>
+    %part = arith.addf %s, %q : tensor<4x1xf32>
+    %sum = arith.addf %part, %w : tensor<4x1xf32>
+    scf.yield %sum : tensor<4x1xf32>
+  }
+  memref.dealloc %a : memref<2xtensor<4x1xf32>>
+  memref.dealloc %b : memref<2xtensor<4x1xf32>>
+  tt.return %r : tensor<4x1xf32>
+}
+// SCALED-LABEL: tt.func @scaled(
+// SCALED: %[[TAPE:.*]] = memref.alloc
+// SCALED-NOT: memref.alloc
+// SCALED: scf.for
+// SCALED: memref.store {{.*}}, %[[TAPE]]
+// SCALED: scf.for
+// SCALED: %[[REV:.*]] = arith.subi
+// SCALED: tt.addptr %arg0, %[[REV]]
+// SCALED: %[[X:.*]] = tt.load
+// SCALED: %[[Q:.*]] = arith.mulf %[[X]], %arg1
+// SCALED: tt.expand_dims %[[Q]]
+// SCALED: memref.load %[[TAPE]]
+// SCALED: tt.return

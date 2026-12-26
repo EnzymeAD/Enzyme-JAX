@@ -582,8 +582,8 @@ static bool collectRecipe(Value value, scf::ForOp loop, tt::LoadOp source,
   if (op != source &&
       !isa<arith::ConstantOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
            arith::CmpIOp, arith::AndIOp, arith::OrIOp, arith::ExtSIOp,
-           arith::TruncFOp, tt::AddPtrOp, tt::MakeRangeOp, tt::SplatOp,
-           tt::ExpandDimsOp, tt::BroadcastOp, tt::TransOp>(op))
+           arith::MulFOp, arith::TruncFOp, tt::AddPtrOp, tt::MakeRangeOp,
+           tt::SplatOp, tt::ExpandDimsOp, tt::BroadcastOp, tt::TransOp>(op))
     return false;
   for (Value operand : op->getOperands())
     if (!collectRecipe(operand, loop, source, recipe))
@@ -728,12 +728,21 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
     auto [store, load, dealloc, forward, reverse, slot] = *tape;
     Value saved = store->getOperand(0);
     Value tile = saved;
-    // A mixed-precision dot can tape the rounded tile. Trace through the
-    // cast to prove immutability, then replay the cast with the load.
+    // A recurrent kernel can save expand_dims(load(q[i]) * scale).
+    // Follow the one loop-varying operand. Replay the original operations
+    // (including any rounding) in the same order as the primal.
     while (Operation *op = tile.getDefiningOp()) {
-      if (!isa<tt::TransOp, arith::TruncFOp>(op))
+      if (auto mul = dyn_cast<arith::MulFOp>(op)) {
+        bool lhs = forward.isDefinedOutsideOfLoop(mul.getLhs());
+        bool rhs = forward.isDefinedOutsideOfLoop(mul.getRhs());
+        if (lhs == rhs)
+          return failure();
+        tile = lhs ? mul.getRhs() : mul.getLhs();
+      } else if (isa<tt::TransOp, tt::ExpandDimsOp, arith::TruncFOp>(op)) {
+        tile = op->getOperand(0);
+      } else {
         break;
-      tile = op->getOperand(0);
+      }
     }
     auto source = tile.getDefiningOp<tt::LoadOp>();
     if (!source || source->getBlock() != forward.getBody() ||
