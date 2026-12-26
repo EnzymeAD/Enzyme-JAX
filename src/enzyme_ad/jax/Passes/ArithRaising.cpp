@@ -73,6 +73,79 @@ struct RaiseBinary : public OpRewritePattern<SrcOp> {
   bool useStablehlo;
 };
 
+/// Raises an unsigned arith op on signless integer tensors. HLO reads signless
+/// integers as signed, so unless the sign bit of both operands is provably
+/// clear, the op is computed on the operands reinterpreted as unsigned integers
+/// of the same width. Widths HLO has no unsigned type for are left unraised.
+template <typename SrcOp, typename StableHLOOp, typename MHLOOp>
+struct RaiseUnsignedBinary : public OpRewritePattern<SrcOp> {
+  RaiseUnsignedBinary(bool useStablehlo, MLIRContext *context,
+                      PatternBenefit benefit = 1)
+      : OpRewritePattern<SrcOp>(context, benefit), useStablehlo(useStablehlo) {}
+
+  LogicalResult matchAndRewrite(SrcOp op,
+                                PatternRewriter &rewriter) const override {
+    if (useStablehlo)
+      return raise<StableHLOOp, stablehlo::BitcastConvertOp, stablehlo::XorOp>(
+          op, rewriter);
+    return raise<MHLOOp, mhlo::BitcastConvertOp, mhlo::XorOp>(op, rewriter);
+  }
+
+  template <typename HLOOp, typename BitcastOp, typename XorOp>
+  static LogicalResult raise(SrcOp op, PatternRewriter &rewriter) {
+    auto type = dyn_cast<RankedTensorType>(op.getType());
+    if (!type)
+      return failure();
+    auto elementType = dyn_cast<IntegerType>(type.getElementType());
+    if (!elementType)
+      return failure();
+
+    Value lhs = op.getLhs();
+    Value rhs = op.getRhs();
+    unsigned width = elementType.getWidth();
+    if (width == 1) {
+      // HLO orders i1 as a boolean (false < true), which is the unsigned
+      // order, but cannot divide it. A zero divisor is undefined behavior, so
+      // the divisor is 1: the quotient is lhs and the remainder is 0, built as
+      // lhs ^ lhs because a dynamically shaped tensor has no constant.
+      if constexpr (std::is_same_v<SrcOp, arith::DivUIOp>)
+        rewriter.replaceOp(op, lhs);
+      else if constexpr (std::is_same_v<SrcOp, arith::RemUIOp>)
+        rewriter.replaceOpWithNewOp<XorOp>(op, lhs, lhs);
+      else
+        rewriter.replaceOpWithNewOp<HLOOp>(op, lhs, rhs);
+      return success();
+    }
+    if (!llvm::is_contained({2u, 4u, 8u, 16u, 32u, 64u}, width))
+      return failure();
+
+    // The signed and unsigned ops agree when both sign bits are clear.
+    if (getProvableIntegerRange(lhs).first.isNonNegative() &&
+        getProvableIntegerRange(rhs).first.isNonNegative()) {
+      rewriter.replaceOpWithNewOp<HLOOp>(op, lhs, rhs);
+      return success();
+    }
+
+    Location loc = op.getLoc();
+    auto unsignedType = RankedTensorType::get(
+        type.getShape(),
+        IntegerType::get(rewriter.getContext(), width, IntegerType::Unsigned),
+        type.getEncoding());
+    Value unsignedLhs = BitcastOp::create(rewriter, loc, unsignedType, lhs);
+    // A repeated operand shares one cast so that folds on equal operands,
+    // such as max(x, x), still apply to the unsigned op.
+    Value unsignedRhs = unsignedLhs;
+    if (rhs != lhs)
+      unsignedRhs = BitcastOp::create(rewriter, loc, unsignedType, rhs);
+    Value unsignedResult =
+        HLOOp::create(rewriter, loc, unsignedLhs, unsignedRhs);
+    rewriter.replaceOpWithNewOp<BitcastOp>(op, type, unsignedResult);
+    return success();
+  }
+
+  bool useStablehlo;
+};
+
 template <typename SrcOp, typename StableHLOOp, typename MHLOOp>
 struct RaiseUnary : public OpRewritePattern<SrcOp> {
   RaiseUnary(bool useStablehlo, MLIRContext *context,
@@ -820,13 +893,10 @@ struct ArithRaisingPass
         RaiseBinary<arith::MulIOp,     stablehlo::MulOp,       mhlo::MulOp>,
         RaiseBinary<arith::DivFOp,     stablehlo::DivOp,       mhlo::DivOp>,
         RaiseBinary<arith::DivSIOp,    stablehlo::DivOp,       mhlo::DivOp>,
-        RaiseBinary<arith::DivUIOp,    stablehlo::DivOp,       mhlo::DivOp>,
         RaiseBinary<arith::MaximumFOp, stablehlo::MaxOp,       mhlo::MaxOp>,
         RaiseBinary<arith::MaxSIOp,    stablehlo::MaxOp,       mhlo::MaxOp>,
-        RaiseBinary<arith::MaxUIOp,    stablehlo::MaxOp,       mhlo::MaxOp>,
         RaiseBinary<arith::MinimumFOp, stablehlo::MinOp,       mhlo::MinOp>,
         RaiseBinary<arith::MinSIOp,    stablehlo::MinOp,       mhlo::MinOp>,
-        RaiseBinary<arith::MinUIOp,    stablehlo::MinOp,       mhlo::MinOp>,
         RaiseBinary<complex::AddOp,    stablehlo::AddOp,       mhlo::AddOp>,
         RaiseBinary<arith::AndIOp,     stablehlo::AndOp,       mhlo::AndOp>,
         RaiseBinary<arith::OrIOp,      stablehlo::OrOp,        mhlo::OrOp>,
@@ -834,11 +904,15 @@ struct ArithRaisingPass
         RaiseBinary<math::PowFOp,      stablehlo::PowOp,       mhlo::PowOp>,
         RaiseBinary<arith::RemFOp,     stablehlo::RemOp,       mhlo::RemOp>,
         RaiseBinary<arith::RemSIOp,    stablehlo::RemOp,       mhlo::RemOp>,
-        RaiseBinary<arith::RemUIOp,    stablehlo::RemOp,       mhlo::RemOp>,
         RaiseBinary<arith::ShLIOp,     stablehlo::ShiftLeftOp, mhlo::ShiftLeftOp>,
         RaiseBinary<arith::ShRSIOp,    stablehlo::ShiftRightArithmeticOp, mhlo::ShiftRightArithmeticOp>,
         RaiseBinary<arith::ShRUIOp,    stablehlo::ShiftRightLogicalOp, mhlo::ShiftRightLogicalOp>,
         RaiseBinary<math::Atan2Op,     stablehlo::Atan2Op,     mhlo::Atan2Op>,
+
+        RaiseUnsignedBinary<arith::DivUIOp, stablehlo::DivOp,  mhlo::DivOp>,
+        RaiseUnsignedBinary<arith::MaxUIOp, stablehlo::MaxOp,  mhlo::MaxOp>,
+        RaiseUnsignedBinary<arith::MinUIOp, stablehlo::MinOp,  mhlo::MinOp>,
+        RaiseUnsignedBinary<arith::RemUIOp, stablehlo::RemOp,  mhlo::RemOp>,
 
         RaiseUnary<math::AcosOp,        chlo::AcosOp,          chlo::AcosOp>,
         RaiseUnary<math::AcoshOp,       chlo::AcoshOp,         chlo::AcoshOp>,

@@ -49590,6 +49590,60 @@ static bool divMulReassociable(mlir::Value res, mlir::Attribute aAttr,
   return true;
 }
 
+/// bitcast_convert(op(bitcast_convert(a), bitcast_convert(b))) -> op(a, b)
+/// for a divide, remainder, maximum or minimum computed on uiN, when a, b and
+/// the result are iN and the sign bit of a and b is provably clear: the signed
+/// op then computes the same bits.
+struct BitcastConvertUnsignedOpSimplify final
+    : CheckedOpRewritePattern<stablehlo::BitcastConvertOp,
+                              BitcastConvertUnsignedOpSimplify> {
+  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(stablehlo::BitcastConvertOp op,
+                                    PatternRewriter &rewriter) const {
+    Operation *inner = op.getOperand().getDefiningOp();
+    if (!inner || !inner->hasOneUse() ||
+        !isa<stablehlo::DivOp, stablehlo::RemOp, stablehlo::MaxOp,
+             stablehlo::MinOp>(inner) ||
+        !hasCompatibleSharding(inner->getResult(0), op.getResult()))
+      return failure();
+
+    auto signlessType = cast<RankedTensorType>(op.getType());
+    auto unsignedType = cast<RankedTensorType>(op.getOperand().getType());
+    auto signlessElementType =
+        dyn_cast<IntegerType>(signlessType.getElementType());
+    auto unsignedElementType =
+        dyn_cast<IntegerType>(unsignedType.getElementType());
+    if (!signlessElementType || !unsignedElementType ||
+        !signlessElementType.isSignless() ||
+        !unsignedElementType.isUnsigned() ||
+        signlessElementType.getWidth() != unsignedElementType.getWidth() ||
+        signlessType.getShape() != unsignedType.getShape())
+      return failure();
+
+    SmallVector<Value> signlessOperands;
+    for (Value operand : inner->getOperands()) {
+      auto bitcast = operand.getDefiningOp<stablehlo::BitcastConvertOp>();
+      if (!bitcast || bitcast.getOperand().getType() != signlessType ||
+          !hasCompatibleSharding(bitcast.getResult(), bitcast.getOperand()) ||
+          !enzyme::getProvableIntegerRange(bitcast.getOperand())
+               .first.isNonNegative())
+        return failure();
+      signlessOperands.push_back(bitcast.getOperand());
+    }
+
+    Operation *replacement =
+        rewriter.create(op.getLoc(), inner->getName().getIdentifier(),
+                        signlessOperands, {signlessType});
+    if (auto sharding = sdy::getShardingPerValue(op))
+      sdy::setShardings(replacement, sharding);
+    if (Attribute mhloSharding = op->getAttr(xla::kMhloSharding))
+      replacement->setAttr(xla::kMhloSharding, mhloSharding);
+    rewriter.replaceOp(op, replacement);
+    return success();
+  }
+};
+
 // clang-format off
 #include "src/enzyme_ad/jax/Passes/StablehloOptPatterns.cpp.inc"
 
@@ -50074,7 +50128,8 @@ struct EnzymeHLOOptPass
     patterns.add<TransposeExtend>(context);
     patterns.add<TransposeRotate>(context);
     patterns.add<SelectPad>(context);
-    patterns.add<BitcastConvertCancellation>(context);
+    patterns.add<BitcastConvertCancellation, BitcastConvertUnsignedOpSimplify>(
+        context);
 
     patterns
         .add<AddSimplify, SubSimplify, AndSimplify, ReduceOrAndPad, ReduceOrAnd,
