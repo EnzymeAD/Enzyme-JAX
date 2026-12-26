@@ -55,13 +55,11 @@ module {
   }
 }
 // CHECK:    func.func private @load_indirect_raised(%arg0: tensor<3x3xi64>, %arg1: tensor<3x3xi64>, %arg2: tensor<3xi64>) -> (tensor<3x3xi64>, tensor<3x3xi64>, tensor<3xi64>) {
-// CHECK-NEXT:      %0 = stablehlo.iota dim = 1 : tensor<3x3x1xi64>
-// CHECK-NEXT:      %1 = stablehlo.broadcast_in_dim %arg2, dims = [0] : (tensor<3xi64>) -> tensor<3x3x1xi64>
-// CHECK-NEXT:      %2 = stablehlo.concatenate %1, %0, dim = 2 : (tensor<3x3x1xi64>, tensor<3x3x1xi64>) -> tensor<3x3x2xi64>
-// CHECK-NEXT:      %3 = stablehlo.transpose %arg1, dims = [1, 0] : (tensor<3x3xi64>) -> tensor<3x3xi64>
-// CHECK-NEXT:      %4 = "stablehlo.scatter"(%arg0, %2, %3) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0, 1], scatter_dims_to_operand_dims = [0, 1], index_vector_dim = 2>, unique_indices = true}> ({
+// CHECK-NEXT:      %0 = stablehlo.reshape %arg2 : (tensor<3xi64>) -> tensor<3x1xi64>
+// CHECK-NEXT:      %1 = stablehlo.transpose %arg1, dims = [1, 0] : (tensor<3x3xi64>) -> tensor<3x3xi64>
+// CHECK-NEXT:      %2 = "stablehlo.scatter"(%arg0, %0, %1) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [1], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>, unique_indices = true}> ({
 // CHECK-NEXT:      ^bb0(%arg3: tensor<i64>, %arg4: tensor<i64>):
 // CHECK-NEXT:        stablehlo.return %arg4 : tensor<i64>
-// CHECK-NEXT:      }) : (tensor<3x3xi64>, tensor<3x3x2xi64>, tensor<3x3xi64>) -> tensor<3x3xi64>
-// CHECK-NEXT:      return %4, %arg1, %arg2 : tensor<3x3xi64>, tensor<3x3xi64>, tensor<3xi64>
+// CHECK-NEXT:      }) : (tensor<3x3xi64>, tensor<3x1xi64>, tensor<3x3xi64>) -> tensor<3x3xi64>
+// CHECK-NEXT:      return %2, %arg1, %arg2 : tensor<3x3xi64>, tensor<3x3xi64>, tensor<3xi64>
 // CHECK-NEXT:    }

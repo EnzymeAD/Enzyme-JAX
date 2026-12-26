@@ -27,7 +27,8 @@ func.func private @scf_while_transposed_equal(%y: memref<3x4x4xf32>, %x: memref<
 // CHECK-LABEL: func.func private @scf_while_transposed_equal_raised(
 // CHECK:         stablehlo.while({{.+}}) : tensor<i1>, tensor<i64>, tensor<4x4xf32>,
 // CHECK:         } do {
-// CHECK:           %[[LOAD:.+]] = "stablehlo.gather"({{.+}}) <{{.+}}> : (tensor<3x4x4xf32>, tensor<4x4x3xi64>) -> tensor<4x4xf32>
+// CHECK:           %[[SLICE:.+]] = stablehlo.dynamic_slice %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}}, sizes = [1, 4, 4] : (tensor<3x4x4xf32>, tensor<i64>, tensor<i64>, tensor<i64>) -> tensor<1x4x4xf32>
+// CHECK-NEXT:      %[[LOAD:.+]] = stablehlo.reshape %[[SLICE]] : (tensor<1x4x4xf32>) -> tensor<4x4xf32>
 // CHECK:           %[[COND:.+]] = arith.cmpi slt, %[[KN:.+]], %{{.+}} : tensor<i64>
 // CHECK-NEXT:      %[[ALIGN:.+]] = stablehlo.broadcast_in_dim %[[LOAD]], dims = [1, 0] : (tensor<4x4xf32>) -> tensor<4x4xf32>
 // CHECK-NEXT:      stablehlo.return %[[COND]], %[[KN]], %[[ALIGN]],
@@ -96,7 +97,8 @@ func.func private @scf_while_transposed_unequal(%y: memref<3x4x5xf32>, %x: memre
 // CHECK-LABEL: func.func private @scf_while_transposed_unequal_raised(
 // CHECK:         stablehlo.while({{.+}}) : tensor<i1>, tensor<i64>, tensor<4x5xf32>,
 // CHECK:         } do {
-// CHECK:           %[[LOAD:.+]] = "stablehlo.gather"({{.+}}) <{{.+}}> : (tensor<3x5x4xf32>, tensor<5x4x3xi64>) -> tensor<5x4xf32>
+// CHECK:           %[[SLICE:.+]] = stablehlo.dynamic_slice %{{.+}}, %{{.+}}, %{{.+}}, %{{.+}}, sizes = [1, 5, 4] : (tensor<3x5x4xf32>, tensor<i64>, tensor<i64>, tensor<i64>) -> tensor<1x5x4xf32>
+// CHECK-NEXT:      %[[LOAD:.+]] = stablehlo.reshape %[[SLICE]] : (tensor<1x5x4xf32>) -> tensor<5x4xf32>
 // CHECK:           %[[COND:.+]] = arith.cmpi slt, %[[KN:.+]], %{{.+}} : tensor<i64>
 // CHECK-NEXT:      %[[ALIGN:.+]] = stablehlo.broadcast_in_dim %[[LOAD]], dims = [1, 0] : (tensor<5x4xf32>) -> tensor<4x5xf32>
 // CHECK-NEXT:      stablehlo.return %[[COND]], %[[KN]], %[[ALIGN]],
