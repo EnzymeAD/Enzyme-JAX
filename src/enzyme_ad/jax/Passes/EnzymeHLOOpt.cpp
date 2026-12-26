@@ -40542,7 +40542,7 @@ private:
     for (int64_t dim : dims) {
       int64_t adjustedDim = dim;
       for (int64_t insertionDim : insertionDims) {
-        if (insertionDim <= adjustedDim) {
+        if (insertionDim < dim) {
           adjustedDim--;
         }
       }
