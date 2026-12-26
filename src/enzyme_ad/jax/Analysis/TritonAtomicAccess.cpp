@@ -408,6 +408,22 @@ std::optional<DenseSet<Operation *>> mlir::enzyme::getTritonRevisitedUpdates(
   return revisited;
 }
 
+bool mlir::enzyme::isInjectiveTritonStore(tt::StoreOp store, BlockArgument base,
+                                          ArrayRef<int64_t> grid,
+                                          ArrayRef<int64_t> gradientConstants) {
+  DenseMap<Value, int64_t> constants;
+  if (!getLaunchConstants(base, grid, gradientConstants, constants))
+    return false;
+  std::unique_ptr<isl_ctx, decltype(&isl_ctx_free)> ctx(isl_ctx_alloc(),
+                                                        isl_ctx_free);
+  if (!ctx)
+    return false;
+  isl_options_set_on_error(ctx.get(), ISL_ON_ERROR_CONTINUE);
+  isl_ctx_set_max_operations(ctx.get(), 100000);
+  auto access = getWrites(ctx.get(), store, base, grid, constants);
+  return !access.is_null() && access.is_injective().is_true();
+}
+
 std::optional<int64_t> mlir::enzyme::getTritonWrittenElements(
     ArrayRef<tt::StoreOp> stores, BlockArgument base, ArrayRef<int64_t> grid,
     ArrayRef<int64_t> gradientConstants) {

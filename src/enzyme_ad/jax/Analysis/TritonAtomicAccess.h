@@ -24,6 +24,12 @@ getTritonRevisitedUpdates(ArrayRef<triton::AtomicRMWOp> updates,
                           BlockArgument base, ArrayRef<int64_t> grid,
                           ArrayRef<int64_t> gradientConstants);
 
+// Prove that no two active program, iteration or lane coordinates
+// write the same address. Unlike coverage, this permits gaps.
+bool isInjectiveTritonStore(triton::StoreOp store, BlockArgument base,
+                            ArrayRef<int64_t> grid,
+                            ArrayRef<int64_t> gradientConstants);
+
 // For the exact grid, prove the stores cover [0, n) without any holes.
 // The caller must also check that the argument is write-only.
 std::optional<int64_t>
