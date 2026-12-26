@@ -787,6 +787,94 @@ struct AbsIOpRaising : public OpRewritePattern<LLVM::AbsOp> {
     return success();
   }
 };
+
+template <typename LLVMOp, bool IsAdd, bool IsSigned>
+struct SaturatingIntOpRaising : public OpRewritePattern<LLVMOp> {
+  using OpRewritePattern<LLVMOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(LLVMOp op,
+                                PatternRewriter &rewriter) const override {
+    auto intTy = dyn_cast<IntegerType>(op.getType());
+    if (!intTy || intTy.getWidth() == 0)
+      return failure();
+
+    Location loc = op.getLoc();
+    Value a = op.getA();
+    Value b = op.getB();
+    unsigned width = intTy.getWidth();
+
+    // On i1, unsigned {0, 1} and signed {-1, 0} have identical truth tables:
+    // saturating add is `a | b` and saturating sub is `a & ~b`.
+    if (width == 1) {
+      if constexpr (IsAdd) {
+        rewriter.replaceOpWithNewOp<arith::OrIOp>(op, a, b);
+      } else {
+        Value one = arith::ConstantOp::create(
+            rewriter, loc,
+            rewriter.getIntegerAttr(intTy, APInt::getAllOnes(1)));
+        Value notB = arith::XOrIOp::create(rewriter, loc, b, one);
+        rewriter.replaceOpWithNewOp<arith::AndIOp>(op, a, notB);
+      }
+      return success();
+    }
+
+    if constexpr (!IsSigned) {
+      if constexpr (IsAdd) {
+        Value allOnes = arith::ConstantOp::create(
+            rewriter, loc,
+            rewriter.getIntegerAttr(intTy, APInt::getAllOnes(width)));
+        Value sum = arith::AddIOp::create(rewriter, loc, a, b);
+        Value overflow = arith::CmpIOp::create(
+            rewriter, loc, arith::CmpIPredicate::ult, sum, a);
+        rewriter.replaceOpWithNewOp<arith::SelectOp>(op, overflow, allOnes,
+                                                     sum);
+      } else {
+        Value zero = arith::ConstantOp::create(
+            rewriter, loc,
+            rewriter.getIntegerAttr(intTy, APInt::getZero(width)));
+        Value gt = arith::CmpIOp::create(rewriter, loc,
+                                         arith::CmpIPredicate::ugt, a, b);
+        Value diff = arith::SubIOp::create(rewriter, loc, a, b);
+        rewriter.replaceOpWithNewOp<arith::SelectOp>(op, gt, diff, zero);
+      }
+      return success();
+    } else {
+      Value zero = arith::ConstantOp::create(
+          rewriter, loc, rewriter.getIntegerAttr(intTy, APInt::getZero(width)));
+      Value intMin = arith::ConstantOp::create(
+          rewriter, loc,
+          rewriter.getIntegerAttr(intTy, APInt::getSignedMinValue(width)));
+      Value intMax = arith::ConstantOp::create(
+          rewriter, loc,
+          rewriter.getIntegerAttr(intTy, APInt::getSignedMaxValue(width)));
+      Value res;
+      Value signChange;
+      if constexpr (IsAdd) {
+        res = arith::AddIOp::create(rewriter, loc, a, b);
+        Value diffA = arith::XOrIOp::create(rewriter, loc, res, a);
+        Value diffB = arith::XOrIOp::create(rewriter, loc, res, b);
+        signChange = arith::AndIOp::create(rewriter, loc, diffA, diffB);
+      } else {
+        res = arith::SubIOp::create(rewriter, loc, a, b);
+        Value abDiff = arith::XOrIOp::create(rewriter, loc, a, b);
+        Value resDiff = arith::XOrIOp::create(rewriter, loc, res, a);
+        signChange = arith::AndIOp::create(rewriter, loc, abDiff, resDiff);
+      }
+      Value overflow = arith::CmpIOp::create(
+          rewriter, loc, arith::CmpIPredicate::slt, signChange, zero);
+      Value aNeg = arith::CmpIOp::create(rewriter, loc,
+                                         arith::CmpIPredicate::slt, a, zero);
+      Value sat = arith::SelectOp::create(rewriter, loc, aNeg, intMin, intMax);
+      rewriter.replaceOpWithNewOp<arith::SelectOp>(op, overflow, sat, res);
+      return success();
+    }
+  }
+};
+
+using UAddSatOpRaising = SaturatingIntOpRaising<LLVM::UAddSat, true, false>;
+using USubSatOpRaising = SaturatingIntOpRaising<LLVM::USubSat, false, false>;
+using SAddSatOpRaising = SaturatingIntOpRaising<LLVM::SAddSat, true, true>;
+using SSubSatOpRaising = SaturatingIntOpRaising<LLVM::SSubSat, false, true>;
 using CeilOpLowering =
     ConvertFMFMathFromLLVMPattern<math::CeilOp, LLVM::FCeilOp>;
 using CopySignOpLowering =
@@ -1621,7 +1709,8 @@ void populateLLVMToMathPatterns(MLIRContext *context,
   // From
   // https://github.com/llvm/llvm-project/blob/7d8b4eb0ead277f41ff69525ed807f9f6e227f37/mlir/lib/Conversion/MathToLLVM/MathToLLVM.cpp#L306
   // patterns.add<FTruncOpLowering>(converter);
-  patterns.add<AbsIOpRaising>(patterns.getContext());
+  patterns.add<AbsIOpRaising, UAddSatOpRaising, USubSatOpRaising,
+               SAddSatOpRaising, SSubSatOpRaising>(patterns.getContext());
   patterns.add<AbsFOpLowering,
                // AbsIOpLowering,
                CeilOpLowering, CopySignOpLowering, CosOpLowering,
