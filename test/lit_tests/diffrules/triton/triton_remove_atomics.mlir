@@ -8,6 +8,8 @@
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=adamw gradient-args=0 gradient-grid=4097,1,1 fp32-atomic-ftz=true" | FileCheck %s --check-prefix=KEEP
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=adamw gradient-args=0 gradient-grid=4097,1,1 cuda-atomic-add=true" | FileCheck %s --check-prefix=KEEP
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=uses gradient-args=0,1,2,3,4 gradient-grid=1,1,1 zeroed-args=0,1,2,3" | FileCheck %s --check-prefix=USES
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=normalize gradient-args=0 gradient-grid=16384,1,1 zeroed-args=0 fp32-atomic-ftz=true" | FileCheck %s --check-prefix=ROW
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=normalize gradient-args=0 gradient-grid=16384,2,1 zeroed-args=0 fp32-atomic-ftz=true" | FileCheck %s --check-prefix=SHARED
 
 module attributes {transform.with_named_sequence} {
   transform.named_sequence @__transform_main(%root: !transform.any_op) {
@@ -23,12 +25,14 @@ module attributes {transform.with_named_sequence} {
   // A second grid dimension would repeat dX. In the overflow test, programs
   // 0 and 2^21 start at the same address after i32 wraparound.
   // GROUP-LABEL: tt.func @group(
+  // GROUP-SAME: %arg0: !tt.ptr<bf16> {enzyme.written_elements = 16777216 : i64}, %arg1: !tt.ptr<bf16>,
   // GROUP: %[[PX:.*]] = tt.addptr {{.*}} : tensor<4x512x!tt.ptr<bf16>>
   // GROUP-NOT: tt.atomic_rmw
   // GROUP: tt.store %[[PX]],
   // GROUP: tt.atomic_rmw fadd, relaxed, gpu, {{.*}} : (tensor<4x!tt.ptr<bf16>>
   // GROUP-NEXT: tt.return
   // GRID-LABEL: tt.func @group(
+  // GRID-NOT: enzyme.written_elements
   // GRID-COUNT-2: tt.atomic_rmw
   // GRID-NEXT: tt.return
   tt.func @group(%dx: !tt.ptr<bf16>, %dw: !tt.ptr<bf16>, %gx: tensor<4x512xbf16>, %gw: tensor<4xbf16>) {
@@ -135,6 +139,32 @@ module attributes {transform.with_named_sequence} {
     %d = tt.splat %dp : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>>
     %p = tt.addptr %d, %i : tensor<1024x!tt.ptr<f32>>, tensor<1024xi32>
     %v = tt.atomic_rmw fadd, relaxed, gpu, %p, %g, %mask : (tensor<1024x!tt.ptr<f32>>, tensor<1024xf32>, tensor<1024xi1>) -> tensor<1024xf32>
+    tt.return
+  }
+
+  // The normalization pullback adds one scalar dZ per row. Multiple
+  // value tiles would contribute to the same dZ.
+  // ROW-LABEL: tt.func @normalize(
+  // ROW-SAME: enzyme.written_elements = 16384 : i64
+  // ROW: %[[P:.*]] = tt.addptr
+  // ROW: math.absf {{.*}} : f32
+  // ROW: arith.cmpf olt
+  // ROW: tt.store %[[P]],
+  // ROW-NEXT: tt.return
+  // SHARED-LABEL: tt.func @normalize(
+  // SHARED-NOT: enzyme.written_elements
+  // SHARED: tt.atomic_rmw fadd, relaxed, gpu
+  // SHARED-NEXT: tt.return
+  tt.func @normalize(%dz: !tt.ptr<f32>, %g: tensor<32xf32>) {
+    %pid = tt.get_program_id x : i32
+    %row = arith.extsi %pid : i32 to i64
+    %p = tt.addptr %dz, %row : !tt.ptr<f32>, i64
+    %sum = "tt.reduce"(%g) <{axis = 0 : i32}> ({
+    ^bb0(%a: f32, %b: f32):
+      %v = arith.addf %a, %b : f32
+      tt.reduce.return %v : f32
+    }) : (tensor<32xf32>) -> f32
+    %old = tt.atomic_rmw fadd, relaxed, gpu, %p, %sum : (!tt.ptr<f32>, f32) -> f32
     tt.return
   }
 

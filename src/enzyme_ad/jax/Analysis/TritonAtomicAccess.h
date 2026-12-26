@@ -20,6 +20,13 @@ bool hasUniqueTritonWriters(ArrayRef<triton::AtomicRMWOp> updates,
                             BlockArgument base, ArrayRef<int64_t> grid,
                             ArrayRef<int64_t> gradientConstants);
 
+// For the exact grid, prove the stores cover [0, n) without any holes.
+// The caller must also check that the argument is write-only.
+std::optional<int64_t>
+getTritonWrittenElements(ArrayRef<triton::StoreOp> stores, BlockArgument base,
+                         ArrayRef<int64_t> grid,
+                         ArrayRef<int64_t> gradientConstants);
+
 // At a fixed owner tile, visit all contributing programs on this axis.
 // In a reverse sweep the old loop visited tiles in descending order.
 struct TritonReductionSchedule {
