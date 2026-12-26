@@ -138,6 +138,10 @@ def : HLOInactiveOp<"IsNegInfOp">;
 
 def : HLOInactiveOp<"IsPosInfOp">;
 
+// The derivative is 1 with respect to x almost everywhere, but follow Enzyme.jl,
+// which treats nextfloat and prevfloat as inactive.
+def : HLOInactiveOp<"NextAfterOp">;
+
 def : HLODerivative<"PolygammaOp", (Op $n, $x),
                     [
                       (AssertingInactiveArg),
