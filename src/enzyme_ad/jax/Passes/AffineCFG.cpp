@@ -6725,6 +6725,20 @@ static bool guaranteedAtLeastOneIteration(Operation *op) {
   return true;
 }
 
+// Whether an operation that runs after `dest` and before `load` may write to
+// the buffer `load` reads. `dest` dominates `load`. A loop that holds `load`
+// and not `dest` counts with its whole body: moving `load` to `dest` takes it
+// ahead of every iteration.
+static bool mayWriteBetween(Operation *dest, memref::LoadOp load) {
+  Operation *cur = load;
+  while (cur && cur->getBlock() != dest->getBlock())
+    cur = cur->getParentOp();
+  for (; cur != dest; cur = cur->getPrevNode())
+    if (!cur || mlir::enzyme::mayWriteTo(cur, load.getMemRef()))
+      return true;
+  return false;
+}
+
 class LiftMemrefRead : public OpRewritePattern<memref::LoadOp> {
 public:
   using OpRewritePattern<memref::LoadOp>::OpRewritePattern;
@@ -6761,7 +6775,11 @@ public:
 
     SetVector<int> resultsNeeded;
     Operation *original_conditional = conditional;
-    if (!llvm::all_of(toLift, isPure)) {
+    // The load joins the conditional itself only if the operations it takes
+    // along are all pure and nothing between the conditional and the load may
+    // write to its buffer. Otherwise it joins a copy of the conditional placed
+    // further down.
+    if (!llvm::all_of(toLift, isPure) || mayWriteBetween(conditional, loadOp)) {
       auto trueYld = conditional->getRegion(0).front().getTerminator();
       auto falseYld = conditional->getRegion(1).front().getTerminator();
       Operation *postOp = nullptr;
@@ -6855,7 +6873,11 @@ public:
         affine::AffineYieldOp::create(rewriter, conditional->getLoc(),
                                       falseResults);
       }
-      rewriter.setInsertionPoint(postOp);
+      // The copy goes where the conditional's results are first used, unless
+      // the load would move past a write to its buffer on the way there: then
+      // the load stays where it is and the copy goes right before it.
+      rewriter.setInsertionPoint(
+          mayWriteBetween(postOp, loadOp) ? loadOp.getOperation() : postOp);
       auto conditional2 = rewriter.create(
           conditional->getLoc(), conditional->getName().getIdentifier(),
           conditional->getOperands(), types, conditional->getAttrs(),
