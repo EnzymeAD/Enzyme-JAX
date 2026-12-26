@@ -4093,6 +4093,18 @@ struct ReplaceErrOpWithSuccess : public OpRewritePattern<GPUErrorOp> {
   }
 };
 
+static int64_t flatBlockSize(DenseI32ArrayAttr dims) {
+  if (dims.empty())
+    return 0;
+  int64_t flat = 1;
+  for (int32_t dim : dims.asArrayRef()) {
+    if (dim <= 0 || flat > std::numeric_limits<int32_t>::max() / dim)
+      return 0;
+    flat *= dim;
+  }
+  return flat;
+}
+
 /// Pattern for gpu function declarations and definitions.
 struct GPUFuncOpLowering : public ConvertOpToLLVMPattern<gpu::GPUFuncOp> {
 private:
@@ -4162,12 +4174,39 @@ public:
     // latter is expected by gpu.launch_func.
     if (gpuFuncOp.isKernel()) {
       attributes.emplace_back(kernelAttributeName, rewriter.getUnitAttr());
-      if (kernelAttributeName == NVVM::NVVMDialect::getKernelFuncAttrName())
-        if (auto blockSize = gpuFuncOp.getKnownBlockSizeAttr())
+      if (kernelAttributeName == NVVM::NVVMDialect::getKernelFuncAttrName()) {
+        if (auto blockSize = gpuFuncOp.getKnownBlockSizeAttr();
+            blockSize &&
+            !gpuFuncOp->hasAttr(NVVM::NVVMDialect::getMaxntidAttrName()))
           attributes.emplace_back(
               StringAttr::get(rewriter.getContext(),
                               NVVM::NVVMDialect::getMaxntidAttrName()),
               blockSize);
+      } else if (kernelAttributeName ==
+                 ROCDL::ROCDLDialect::getKernelFuncAttrName()) {
+        // MLIR's ROCDL translation defaults kernels without a workgroup size
+        // bound to amdgpu-flat-work-group-size="1,256" (OpenCL's default),
+        // causing HIP to reject launches with >256 threads. Emit the exact
+        // bound when known, or HIP's 1024-thread default otherwise.
+        auto flatAttrName = ROCDL::ROCDLDialect::getFlatWorkGroupSizeAttrName();
+        if (!gpuFuncOp->hasAttr(flatAttrName) &&
+            !gpuFuncOp->hasAttr("rocdl.max_flat_work_group_size") &&
+            !gpuFuncOp->hasAttr(
+                ROCDL::ROCDLDialect::getReqdWorkGroupSizeAttrName())) {
+          std::string flatRange = "1,1024";
+          if (auto blockSize = gpuFuncOp.getKnownBlockSizeAttr()) {
+            if (int64_t flat = flatBlockSize(blockSize); flat > 0)
+              flatRange = std::to_string(flat) + "," + std::to_string(flat);
+          } else if (auto maxntid = gpuFuncOp->getAttrOfType<DenseI32ArrayAttr>(
+                         NVVM::NVVMDialect::getMaxntidAttrName())) {
+            if (int64_t flat = flatBlockSize(maxntid); flat > 0)
+              flatRange = "1," + std::to_string(flat);
+          }
+          attributes.emplace_back(
+              StringAttr::get(rewriter.getContext(), flatAttrName),
+              rewriter.getStringAttr(flatRange));
+        }
+      }
     }
     auto llvmFuncOp = LLVM::LLVMFuncOp::create(
         rewriter, gpuFuncOp.getLoc(), gpuFuncOp.getName(), funcType,

@@ -73,9 +73,32 @@ static std::pair<Value, int64_t> createScalarOperand(PatternRewriter &rewriter,
   return {originalVal, 0};
 }
 
+static ArrayAttr resolveBlasPrecisionConfig(MLIRContext *ctx,
+                                            ArrayAttr opPrecision,
+                                            int64_t fallbackPrecision) {
+  if (opPrecision)
+    return opPrecision;
+  stablehlo::Precision prec;
+  switch (fallbackPrecision) {
+  case static_cast<int64_t>(stablehlo::Precision::HIGH):
+    prec = stablehlo::Precision::HIGH;
+    break;
+  case static_cast<int64_t>(stablehlo::Precision::HIGHEST):
+    prec = stablehlo::Precision::HIGHEST;
+    break;
+  default:
+    return nullptr;
+  }
+  auto attr = stablehlo::PrecisionAttr::get(ctx, prec);
+  return ArrayAttr::get(ctx, {attr, attr});
+}
+
 struct GemmOpLowering : public OpRewritePattern<enzymexla::GemmOp> {
-  GemmOpLowering(MLIRContext *context, PatternBenefit benefit = 1)
-      : OpRewritePattern(context, benefit) {}
+  int64_t dotGeneralPrecision;
+  GemmOpLowering(int64_t dotGeneralPrecision, MLIRContext *context,
+                 PatternBenefit benefit = 1)
+      : OpRewritePattern(context, benefit),
+        dotGeneralPrecision(dotGeneralPrecision) {}
 
   LogicalResult matchAndRewrite(enzymexla::GemmOp op,
                                 PatternRewriter &rewriter) const override {
@@ -119,9 +142,11 @@ struct GemmOpLowering : public OpRewritePattern<enzymexla::GemmOp> {
     auto dotDimsAttr = stablehlo::DotDimensionNumbersAttr::get(
         ctx, leftBatchDims, rightBatchDims, leftContractDims,
         rightContractDims);
-    auto dotOp = stablehlo::DotGeneralOp::create(rewriter, op.getLoc(), type_C,
-                                                 maybeConjA, maybeConjB,
-                                                 dotDimsAttr, nullptr, nullptr);
+    auto dotOp = stablehlo::DotGeneralOp::create(
+        rewriter, op.getLoc(), type_C, maybeConjA, maybeConjB, dotDimsAttr,
+        resolveBlasPrecisionConfig(ctx, op.getPrecisionConfigAttr(),
+                                   dotGeneralPrecision),
+        nullptr);
     auto scaledDot =
         stablehlo::MulOpCreate(rewriter, op->getLoc(), alpha, dotOp);
 
@@ -142,10 +167,12 @@ struct SymmOpLowering : public OpRewritePattern<enzymexla::SymmOp> {
 
   std::string backend;
   int64_t blasIntWidth;
+  int64_t dotGeneralPrecision;
   SymmOpLowering(std::string backend, int64_t blasIntWidth,
-                 MLIRContext *context, PatternBenefit benefit = 1)
+                 int64_t dotGeneralPrecision, MLIRContext *context,
+                 PatternBenefit benefit = 1)
       : OpRewritePattern(context, benefit), backend(backend),
-        blasIntWidth(blasIntWidth) {}
+        blasIntWidth(blasIntWidth), dotGeneralPrecision(dotGeneralPrecision) {}
 
   LogicalResult matchAndRewrite(enzymexla::SymmOp op,
                                 PatternRewriter &rewriter) const override {
@@ -503,15 +530,17 @@ struct SymmOpLowering : public OpRewritePattern<enzymexla::SymmOp> {
     dotDims = stablehlo::DotDimensionNumbersAttr::get(
         op.getContext(), batchDims, batchDims, {nBatchDims + 1}, {nBatchDims});
 
+    ArrayAttr precision = resolveBlasPrecisionConfig(
+        op.getContext(), op.getPrecisionConfigAttr(), dotGeneralPrecision);
     stablehlo::DotGeneralOp dotGeneralOp;
     if (op.getSide() == enzymexla::LapackSide::left) {
       dotGeneralOp = stablehlo::DotGeneralOp::create(
           rewriter, op.getLoc(), cast<RankedTensorType>(op.getC().getType()), A,
-          op.getB(), dotDims, nullptr, nullptr);
+          op.getB(), dotDims, precision, nullptr);
     } else {
       dotGeneralOp = stablehlo::DotGeneralOp::create(
           rewriter, op.getLoc(), cast<RankedTensorType>(op.getC().getType()),
-          op.getB(), A, dotDims, nullptr, nullptr);
+          op.getB(), A, dotDims, precision, nullptr);
     }
 
     auto mul0 = stablehlo::MulOpCreate(rewriter, op->getLoc(), op.getAlpha(),
@@ -528,9 +557,10 @@ struct SyrkOpLowering : public OpRewritePattern<enzymexla::SyrkOp> {
   using OpRewritePattern<enzymexla::SyrkOp>::OpRewritePattern;
 
   SyrkOpLowering(std::string backend, int64_t blasIntWidth,
-                 MLIRContext *context, PatternBenefit benefit = 1)
+                 int64_t dotGeneralPrecision, MLIRContext *context,
+                 PatternBenefit benefit = 1)
       : OpRewritePattern(context, benefit), backend(backend),
-        blasIntWidth(blasIntWidth){};
+        blasIntWidth(blasIntWidth), dotGeneralPrecision(dotGeneralPrecision) {}
 
   LogicalResult matchAndRewrite(enzymexla::SyrkOp op,
                                 PatternRewriter &rewriter) const override {
@@ -933,7 +963,10 @@ struct SyrkOpLowering : public OpRewritePattern<enzymexla::SyrkOp> {
 
     auto AAT = stablehlo::DotGeneralOp::create(
         rewriter, op.getLoc(), cast<RankedTensorType>(op.getC().getType()),
-        op.getA(), op.getA(), dotDims, nullptr, nullptr);
+        op.getA(), op.getA(), dotDims,
+        resolveBlasPrecisionConfig(op.getContext(), op.getPrecisionConfigAttr(),
+                                   dotGeneralPrecision),
+        nullptr);
 
     auto aop =
         stablehlo::MulOpCreate(rewriter, op->getLoc(), op.getAlpha(), AAT);
@@ -947,6 +980,7 @@ struct SyrkOpLowering : public OpRewritePattern<enzymexla::SyrkOp> {
 private:
   std::string backend;
   int64_t blasIntWidth;
+  int64_t dotGeneralPrecision;
 };
 
 struct TrsmOpLowering : public OpRewritePattern<enzymexla::TrsmOp> {
@@ -1047,15 +1081,18 @@ struct LowerEnzymeXLABLASPass
     // We need to run SymmOp lowering first, since it conditionally lowers
     // to a custom call that needs us to detect potential Syrk Ops
     RewritePatternSet patternsSet1(context);
-    patternsSet1.add<SymmOpLowering>(backend, blasIntWidth, context);
+    patternsSet1.add<SymmOpLowering>(backend, blasIntWidth,
+                                     dot_general_precision, context);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patternsSet1),
                                      config))) {
       signalPassFailure();
     }
 
     RewritePatternSet patternsSet2(context);
-    patternsSet2.add<SyrkOpLowering>(backend, blasIntWidth, context);
-    patternsSet2.add<GemmOpLowering, TrsmOpLowering>(context);
+    patternsSet2.add<SyrkOpLowering>(backend, blasIntWidth,
+                                     dot_general_precision, context);
+    patternsSet2.add<GemmOpLowering>(dot_general_precision, context);
+    patternsSet2.add<TrsmOpLowering>(context);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patternsSet2),
                                      config))) {
       signalPassFailure();

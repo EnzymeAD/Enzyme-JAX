@@ -30,16 +30,18 @@ func.func @rotate_computed_expr_instead_of_cloning_inputs(
 
 // A concatenate along another dimension is recomputed on the shifted windows
 // like an elementwise op. Its operands here are slices that move their own
-// windows, so nothing is rotated.
+// windows, so nothing is rotated: two of the four slices then move data,
+// where the two slices of the operands and the two reads of the concatenate
+// did.
 sdy.mesh @mesh = <["x"=2]>
 func.func @recompute_shifted_concat_along_other_dim(
     %dst: tensor<16x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>},
-    %a: tensor<18x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>},
-    %b: tensor<18x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}) -> tensor<16x4xf32> {
+    %a: tensor<20x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>},
+    %b: tensor<20x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}) -> tensor<16x4xf32> {
   %c0 = stablehlo.constant dense<0> : tensor<i32>
   %c1 = stablehlo.constant dense<1> : tensor<i32>
-  %p = stablehlo.slice %a [1:17, 0:2] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} : (tensor<18x2xf32>) -> tensor<16x2xf32>
-  %q = stablehlo.slice %b [1:17, 0:2] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} : (tensor<18x2xf32>) -> tensor<16x2xf32>
+  %p = stablehlo.slice %a [3:19, 0:2] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} : (tensor<20x2xf32>) -> tensor<16x2xf32>
+  %q = stablehlo.slice %b [3:19, 0:2] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} : (tensor<20x2xf32>) -> tensor<16x2xf32>
   %v = stablehlo.concatenate %p, %q, dim = 1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} : (tensor<16x2xf32>, tensor<16x2xf32>) -> tensor<16x4xf32>
   %sl = stablehlo.slice %v [0:14, 0:4] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} : (tensor<16x4xf32>) -> tensor<14x4xf32>
   %sr = stablehlo.slice %v [2:16, 0:4] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} : (tensor<16x4xf32>) -> tensor<14x4xf32>
@@ -50,10 +52,10 @@ func.func @recompute_shifted_concat_along_other_dim(
 
 // CHECK-LABEL: func.func @recompute_shifted_concat_along_other_dim
 // CHECK-NOT: enzymexla.rotate
-// CHECK-DAG: %[[AL:.+]] = stablehlo.slice %arg1 [0:16, 0:2]
-// CHECK-DAG: %[[AR:.+]] = stablehlo.slice %arg1 [2:18, 0:2]
-// CHECK-DAG: %[[BL:.+]] = stablehlo.slice %arg2 [0:16, 0:2]
-// CHECK-DAG: %[[BR:.+]] = stablehlo.slice %arg2 [2:18, 0:2]
+// CHECK-DAG: %[[AL:.+]] = stablehlo.slice %arg1 [2:18, 0:2]
+// CHECK-DAG: %[[AR:.+]] = stablehlo.slice %arg1 [4:20, 0:2]
+// CHECK-DAG: %[[BL:.+]] = stablehlo.slice %arg2 [2:18, 0:2]
+// CHECK-DAG: %[[BR:.+]] = stablehlo.slice %arg2 [4:20, 0:2]
 // CHECK-DAG: %[[CL:.+]] = stablehlo.concatenate %[[AL]], %[[BL]], dim = 1
 // CHECK-DAG: %[[CR:.+]] = stablehlo.concatenate %[[AR]], %[[BR]], dim = 1
 // CHECK-NOT: enzymexla.rotate

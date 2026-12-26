@@ -18,6 +18,7 @@
 #include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/Dialect/CommonFolders.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Quant/IR/QuantTypes.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Dominance.h"
@@ -52,6 +53,7 @@
 #include "stablehlo/transforms/Passes.h"
 #include "stablehlo/transforms/StablehloRefineShapes.h"
 #include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
+#include "xla/mlir_hlo/utils/unregistered_attributes.h"
 
 #include "Interfaces/AutoDiffTypeInterface.h"
 
@@ -3875,6 +3877,71 @@ struct SliceTransposeBase final
     rewriter.replaceOpWithNewOp<stablehlo::TransposeOp>(
         op, sliceOp, transpose.getPermutation());
     rewriter.eraseOp(transpose);
+    return success();
+  }
+};
+
+/// Folds (dynamic_)slice(transpose(x)) into reshape((dynamic_)slice(x)) when
+/// the transpose does not reorder any non-unit dimensions of the sliced shape.
+template <typename OpTy>
+struct SliceTransposeToReshapeBase final
+    : CheckedOpRewritePattern<OpTy, SliceTransposeToReshapeBase<OpTy>> {
+  using CheckedOpRewritePattern<
+      OpTy, SliceTransposeToReshapeBase<OpTy>>::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(OpTy op, PatternRewriter &rewriter) const {
+    auto outputType = cast<RankedTensorType>(op.getType());
+
+    auto transpose =
+        op.getOperand().template getDefiningOp<stablehlo::TransposeOp>();
+    if (!transpose || transpose->getBlock() != op->getBlock())
+      return failure();
+
+    ArrayRef<int64_t> outputShape = outputType.getShape();
+    int64_t previousSourceDimension = -1;
+    for (auto [dimension, sourceDimension] :
+         llvm::enumerate(transpose.getPermutation())) {
+      if (outputShape[dimension] == 1)
+        continue;
+      if (sourceDimension < previousSourceDimension)
+        return failure();
+      previousSourceDimension = sourceDimension;
+    }
+
+    Value newSlice;
+    if constexpr (std::is_same_v<OpTy, stablehlo::DynamicSliceOp>) {
+      SmallVector<int64_t> inversePermutation =
+          getInversePermutation(transpose.getPermutation());
+      SmallVector<Value> starts;
+      SmallVector<int64_t> sizes;
+      starts.reserve(inversePermutation.size());
+      sizes.reserve(inversePermutation.size());
+      for (int64_t index : inversePermutation) {
+        starts.push_back(op.getStartIndices()[index]);
+        sizes.push_back(op.getSliceSizes()[index]);
+      }
+      newSlice = stablehlo::DynamicSliceOp::create(
+          rewriter, op.getLoc(), transpose.getOperand(), starts, sizes);
+    } else {
+      newSlice = sliceTransposeHelper(transpose, rewriter, op);
+    }
+
+    Value replacement = newSlice;
+    if (newSlice.getType() != outputType) {
+      replacement = stablehlo::ReshapeOp::create(rewriter, op.getLoc(),
+                                                 outputType, newSlice);
+    }
+    if (replacement == transpose.getOperand()) {
+      if (!hasCompatibleSharding(op.getResult(), replacement))
+        return failure();
+    } else {
+      Operation *replacementOp = replacement.getDefiningOp();
+      if (auto sharding = sdy::getShardingPerValue(op))
+        sdy::setShardings(replacementOp, sharding);
+      if (Attribute mhloSharding = op->getAttr(xla::kMhloSharding))
+        replacementOp->setAttr(xla::kMhloSharding, mhloSharding);
+    }
+    rewriter.replaceOp(op, replacement);
     return success();
   }
 };
@@ -13858,6 +13925,23 @@ struct TransposeConvert
   }
 };
 
+static ArrayAttr swapDotPrecisionConfig(MLIRContext *ctx, ArrayAttr precision) {
+  if (precision && precision.size() == 2)
+    return ArrayAttr::get(ctx, {precision[1], precision[0]});
+  return precision;
+}
+
+static stablehlo::DotAlgorithmAttr
+swapDotAlgorithm(stablehlo::DotAlgorithmAttr alg) {
+  if (!alg)
+    return nullptr;
+  return stablehlo::DotAlgorithmAttr::get(
+      alg.getContext(), alg.getRhsPrecisionType(), alg.getLhsPrecisionType(),
+      alg.getAccumulationType(), alg.getRhsComponentCount(),
+      alg.getLhsComponentCount(), alg.getNumPrimitiveOperations(),
+      alg.getAllowImpreciseAccumulation());
+}
+
 struct TransposeDotReorder
     : public CheckedOpRewritePattern<stablehlo::TransposeOp,
                                      TransposeDotReorder> {
@@ -13940,17 +14024,18 @@ struct TransposeDotReorder
         dimensionNumbers.getLhsBatchingDimensions(),
         dimensionNumbers.getRhsContractingDimensions(),
         dimensionNumbers.getLhsContractingDimensions());
+    ArrayAttr precision =
+        swapDotPrecisionConfig(op.getContext(), dot.getPrecisionConfigAttr());
+    auto alg = swapDotAlgorithm(dot.getAlgorithmAttr());
     if (!convert) {
       rewriter.replaceOpWithNewOp<stablehlo::DotGeneralOp>(
-          op, op.getType(), dot.getRhs(), dot.getLhs(), ndim,
-          dot.getPrecisionConfigAttr(), dot.getAlgorithmAttr());
+          op, op.getType(), dot.getRhs(), dot.getLhs(), ndim, precision, alg);
     } else {
       auto middot = stablehlo::DotGeneralOp::create(
           rewriter, op.getLoc(),
           RankedTensorType::get(op.getType().getShape(),
                                 dot.getType().getElementType()),
-          dot.getRhs(), dot.getLhs(), ndim, dot.getPrecisionConfigAttr(),
-          dot.getAlgorithmAttr());
+          dot.getRhs(), dot.getLhs(), ndim, precision, alg);
       rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, op.getType(),
                                                         middot);
     }
@@ -15457,6 +15542,8 @@ struct ConcatReduce
       if (!reduce || reduce.getInputs().size() != 1)
         return failure();
       auto type = cast<RankedTensorType>(reduce.getInputs()[0].getType());
+      if (!type.hasStaticShape())
+        return failure();
       SmallVector<int64_t> shape, dims;
       bool unitReduced = false;
       for (int64_t d = 0; d < type.getRank(); d++) {
@@ -15474,7 +15561,8 @@ struct ConcatReduce
       if (unitReduced && dims.empty())
         return failure();
       if (!reduces.empty() &&
-          (reduce.getInitValues() != reduces[0].getInitValues() ||
+          (shape.size() != shapes[0].size() ||
+           reduce.getInitValues() != reduces[0].getInitValues() ||
            !OperationEquivalence::isRegionEquivalentTo(
                &reduce.getBody(), &reduces[0].getBody(),
                OperationEquivalence::IgnoreLocations)))
@@ -15482,7 +15570,7 @@ struct ConcatReduce
       SmallVector<int64_t> perm;
       if (!reduces.empty() && dims != dimss[0]) {
         ArrayRef<int64_t> shape0 = shapes[0], dims0 = dimss[0];
-        if (shape.size() != shape0.size() || dims.size() != dims0.size())
+        if (dims.size() != dims0.size())
           return failure();
         SmallVector<int64_t> kept, kept0;
         for (int64_t d = 0, e = shape.size(); d < e; d++) {
@@ -15531,9 +15619,9 @@ struct ConcatReduce
         for (int64_t d = 0; d < e; d++)
           if (d != i && type.getShape()[d] != resultType.getShape()[d])
             same = false;
-        if (cast<RankedTensorType>(v.getType()).getShape()[c] %
-                type.getShape()[i] !=
-            0)
+        int64_t rdim = type.getShape()[i];
+        int64_t vdim = cast<RankedTensorType>(v.getType()).getShape()[c];
+        if (rdim == 0 ? vdim != 0 : vdim % rdim != 0)
           same = false;
       }
       if (same) {
@@ -15559,8 +15647,6 @@ struct ConcatReduce
     // The inputs (unit reduced dimensions dropped) must agree on every
     // dimension but the concatenated one.
     for (ArrayRef<int64_t> shape : shapes) {
-      if (shape.size() != inputShape.size())
-        return failure();
       for (int64_t d = 0, e = shape.size(); d < e; d++)
         if (d != dim && shape[d] != inputShape[d])
           return failure();
@@ -19478,25 +19564,34 @@ private:
   static bool matches(stablehlo::DotGeneralOp op, const Form &form,
                       stablehlo::DotGeneralOp other,
                       SmallVectorImpl<int64_t> &perm) {
-    if (op.getType().getElementType() != other.getType().getElementType() ||
-        op.getPrecisionConfigAttr() != other.getPrecisionConfigAttr() ||
-        op.getAlgorithmAttr() != other.getAlgorithmAttr())
+    if (op.getType().getElementType() != other.getType().getElementType())
       return false;
     Form otherForm;
     if (!analyze(other, otherForm))
       return false;
-    if (otherForm.base[0] == form.base[1] &&
-        otherForm.base[1] == form.base[0]) {
-      std::swap(otherForm.base[0], otherForm.base[1]);
+    bool swapped =
+        otherForm.base[0] == form.base[1] && otherForm.base[1] == form.base[0];
+    if (!swapped && (otherForm.base[0] != form.base[0] ||
+                     otherForm.base[1] != form.base[1]))
+      return false;
+    ArrayAttr otherPrec =
+        swapped ? swapDotPrecisionConfig(op.getContext(),
+                                         other.getPrecisionConfigAttr())
+                : other.getPrecisionConfigAttr();
+    stablehlo::DotAlgorithmAttr otherAlg =
+        swapped ? swapDotAlgorithm(other.getAlgorithmAttr())
+                : other.getAlgorithmAttr();
+    if (op.getPrecisionConfigAttr() != otherPrec ||
+        op.getAlgorithmAttr() != otherAlg)
+      return false;
+    if (swapped) {
       for (auto &p : otherForm.result)
         std::swap(p.first, p.second);
       for (auto &p : otherForm.contracted)
         std::swap(p.first, p.second);
       llvm::sort(otherForm.contracted);
     }
-    if (otherForm.base[0] != form.base[0] ||
-        otherForm.base[1] != form.base[1] ||
-        otherForm.contracted != form.contracted ||
+    if (otherForm.contracted != form.contracted ||
         otherForm.result.size() != form.result.size())
       return false;
     for (auto p : form.result) {
@@ -33387,6 +33482,84 @@ struct ReshapeTransposeToBroadcast final
   }
 };
 
+/// Folds reshape(transpose(x)) into a single transpose(x) (or x when identity)
+/// when the reshape has the same rank and only moves unit dimensions around the
+/// non-unit dimensions.
+struct ReshapeTransposeToTranspose final
+    : CheckedOpRewritePattern<stablehlo::ReshapeOp,
+                              ReshapeTransposeToTranspose> {
+  using CheckedOpRewritePattern<
+      stablehlo::ReshapeOp,
+      ReshapeTransposeToTranspose>::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(stablehlo::ReshapeOp op,
+                                    PatternRewriter &rewriter) const {
+    auto transposeOp = op.getOperand().getDefiningOp<stablehlo::TransposeOp>();
+    if (!transposeOp)
+      return failure();
+
+    RankedTensorType inputType = transposeOp.getOperand().getType();
+    RankedTensorType transposeType = op.getOperand().getType();
+    RankedTensorType outputType = op.getType();
+    if (!inputType.hasStaticShape() || transposeType == outputType ||
+        transposeType.getRank() != outputType.getRank() ||
+        inputType.getEncoding() || transposeType.getEncoding() ||
+        outputType.getEncoding() ||
+        isa<quant::UniformQuantizedPerAxisType>(inputType.getElementType()))
+      return failure();
+
+    ArrayRef<int64_t> inputShape = inputType.getShape();
+    ArrayRef<int64_t> transposeShape = transposeType.getShape();
+    ArrayRef<int64_t> outputShape = outputType.getShape();
+    ArrayRef<int64_t> permutation = transposeOp.getPermutation();
+    int64_t rank = outputType.getRank();
+
+    SmallVector<int64_t> newPermutation(rank);
+    int64_t transposeDimension = 0;
+    int64_t unitInputDimension = 0;
+    for (int64_t outputDimension = 0; outputDimension < rank;
+         ++outputDimension) {
+      if (outputShape[outputDimension] == 1) {
+        while (unitInputDimension < rank && inputShape[unitInputDimension] != 1)
+          ++unitInputDimension;
+        if (unitInputDimension == rank)
+          return failure();
+        newPermutation[outputDimension] = unitInputDimension++;
+        continue;
+      }
+      while (transposeDimension < rank &&
+             transposeShape[transposeDimension] == 1)
+        ++transposeDimension;
+      if (transposeDimension == rank ||
+          transposeShape[transposeDimension] != outputShape[outputDimension])
+        return failure();
+      newPermutation[outputDimension] = permutation[transposeDimension++];
+    }
+
+    if (isIotaRange(newPermutation)) {
+      if (!hasCompatibleSharding(op.getResult(), transposeOp.getOperand()))
+        return failure();
+      assert(inputType == outputType &&
+             "identity permutation must preserve tensor type");
+      rewriter.replaceOp(op, transposeOp.getOperand());
+      return success();
+    }
+
+    if (!transposeOp->hasOneUse() || transposeOp->getBlock() != op->getBlock())
+      return failure();
+
+    auto replacement = stablehlo::TransposeOp::create(
+        rewriter, op.getLoc(), outputType, transposeOp.getOperand(),
+        rewriter.getDenseI64ArrayAttr(newPermutation));
+    if (auto sharding = sdy::getShardingPerValue(op))
+      sdy::setShardings(replacement, sharding);
+    if (Attribute mhloSharding = op->getAttr(xla::kMhloSharding))
+      replacement->setAttr(xla::kMhloSharding, mhloSharding);
+    rewriter.replaceOp(op, replacement);
+    return success();
+  }
+};
+
 struct BroadcastInDimIsReshape final
     : CheckedOpRewritePattern<stablehlo::BroadcastInDimOp,
                               BroadcastInDimIsReshape> {
@@ -34105,13 +34278,30 @@ struct SumToReductionBase
   }
 };
 
+static ArrayAttr getPrecisionConfigAttr(MLIRContext *ctx, int64_t precision) {
+  stablehlo::Precision prec;
+  switch (precision) {
+  case static_cast<int64_t>(stablehlo::Precision::HIGH):
+    prec = stablehlo::Precision::HIGH;
+    break;
+  case static_cast<int64_t>(stablehlo::Precision::HIGHEST):
+    prec = stablehlo::Precision::HIGHEST;
+    break;
+  default:
+    return nullptr;
+  }
+  auto attr = stablehlo::PrecisionAttr::get(ctx, prec);
+  return ArrayAttr::get(ctx, {attr, attr});
+}
+
 template <typename ST>
 struct SumToConv : public SumToReductionBase<ST, SumToConv<ST>> {
   bool collapseDims;
+  int64_t precision;
   SumToConv(bool collapseDims, MLIRContext *context, PatternBenefit benefit = 1,
-            ArrayRef<StringRef> generatedNames = {})
+            int64_t precision = 0, ArrayRef<StringRef> generatedNames = {})
       : SumToReductionBase<ST, SumToConv<ST>>(context, benefit, generatedNames),
-        collapseDims(collapseDims) {}
+        collapseDims(collapseDims), precision(precision) {}
 
   using SumToReductionBase<ST, SumToConv<ST>>::matchAndRewrite;
 
@@ -34228,7 +34418,8 @@ struct SumToConv : public SumToReductionBase<ST, SumToConv<ST>> {
         /*conv_dimension_numbers=*/convDims,
         /*feature_group_count=*/rewriter.getI64IntegerAttr(1),
         /*batch_group_count=*/rewriter.getI64IntegerAttr(1),
-        /*precision_config=*/nullptr);
+        /*precision_config=*/
+        getPrecisionConfigAttr(rewriter.getContext(), precision));
 
     if (conv.getType() != pre_reshape) {
       SmallVector<int64_t> post_shape = llvm::to_vector(pre_reshape.getShape());
@@ -40368,7 +40559,7 @@ private:
     for (int64_t dim : dims) {
       int64_t adjustedDim = dim;
       for (int64_t insertionDim : insertionDims) {
-        if (insertionDim <= adjustedDim) {
+        if (insertionDim < dim) {
           adjustedDim--;
         }
       }
@@ -41173,8 +41364,10 @@ struct SelfElementwiseToConvolutionLike
   using Base::Base;
 
   SelfElementwiseToConvolutionLike(bool allowEmitConvolution, MLIRContext *ctx,
-                                   PatternBenefit benefit = 1)
-      : Base(ctx, benefit), allowEmitConvolution(allowEmitConvolution) {}
+                                   PatternBenefit benefit = 1,
+                                   int64_t precision = 0)
+      : Base(ctx, benefit), allowEmitConvolution(allowEmitConvolution),
+        precision(precision) {}
 
   LogicalResult matchAndRewriteImpl(OpTy op, PatternRewriter &rewriter) const {
     if (op->getNumOperands() != 2)
@@ -41706,7 +41899,8 @@ struct SelfElementwiseToConvolutionLike
         /*conv_dimension_numbers=*/convDims,
         /*feature_group_count=*/rewriter.getI64IntegerAttr(1),
         /*batch_group_count=*/rewriter.getI64IntegerAttr(1),
-        /*precision_config=*/nullptr);
+        /*precision_config=*/
+        getPrecisionConfigAttr(rewriter.getContext(), precision));
 
     rewriter.replaceOpWithNewOp<stablehlo::ReshapeOp>(op, op.getType(), conv);
     return success();
@@ -41765,6 +41959,7 @@ private:
   }
 
   bool allowEmitConvolution;
+  int64_t precision = 0;
 };
 
 // Applies distributive property to op(dot_general(a, b), dot_general(a, c))
@@ -43869,7 +44064,7 @@ private:
 static void ReduceToDotGeneral(Location loc, OpBuilder &builder,
                                RankedTensorType resTy, RankedTensorType inTy,
                                ArrayRef<int64_t> dims, Value lhs, Value rhs,
-                               Value &result) {
+                               Value &result, int64_t precision = 0) {
   SmallVector<int64_t> batchDims;
   for (int i = 0; i < inTy.getRank(); i++) {
     if (!llvm::is_contained(dims, i)) {
@@ -43879,15 +44074,22 @@ static void ReduceToDotGeneral(Location loc, OpBuilder &builder,
 
   auto dotDims = stablehlo::DotDimensionNumbersAttr::get(
       builder.getContext(), batchDims, batchDims, dims, dims);
-  result = stablehlo::DotGeneralOp::create(builder, loc, resTy, lhs, rhs,
-                                           dotDims, nullptr, nullptr);
+  result = stablehlo::DotGeneralOp::create(
+      builder, loc, resTy, lhs, rhs, dotDims,
+      getPrecisionConfigAttr(builder.getContext(), precision), nullptr);
 }
 
 struct ReduceMulToDotGeneral
     : public CheckedOpRewritePattern<stablehlo::ReduceOp,
                                      ReduceMulToDotGeneral> {
-  using CheckedOpRewritePattern<stablehlo::ReduceOp,
-                                ReduceMulToDotGeneral>::CheckedOpRewritePattern;
+  int64_t precision;
+  ReduceMulToDotGeneral(int64_t precision, MLIRContext *context,
+                        PatternBenefit benefit = 1)
+      : CheckedOpRewritePattern<stablehlo::ReduceOp, ReduceMulToDotGeneral>(
+            context, benefit),
+        precision(precision) {}
+  ReduceMulToDotGeneral(MLIRContext *context, PatternBenefit benefit = 1)
+      : ReduceMulToDotGeneral(0, context, benefit) {}
 
   LogicalResult matchAndRewriteImpl(stablehlo::ReduceOp op,
                                     PatternRewriter &rewriter) const {
@@ -43915,7 +44117,8 @@ struct ReduceMulToDotGeneral
     ReduceToDotGeneral(op->getLoc(), rewriter,
                        cast<RankedTensorType>(op.getResult(0).getType()),
                        cast<RankedTensorType>(input.getType()),
-                       op.getDimensions(), mul.getLhs(), mul.getRhs(), result);
+                       op.getDimensions(), mul.getLhs(), mul.getRhs(), result,
+                       precision);
     rewriter.replaceOp(op, result);
     return success();
   }
@@ -43945,8 +44148,10 @@ struct DotGeneralNoContractionToMul final
       return rewriter.notifyMatchFailure(op, "has a dot algorithm");
     if (auto precision = op.getPrecisionConfigAttr())
       for (auto p : precision.getAsRange<stablehlo::PrecisionAttr>())
-        if (p.getValue() != stablehlo::Precision::DEFAULT)
-          return rewriter.notifyMatchFailure(op, "non-default precision");
+        if (p.getValue() != stablehlo::Precision::DEFAULT &&
+            p.getValue() != stablehlo::Precision::HIGHEST)
+          return rewriter.notifyMatchFailure(op,
+                                             "unsupported precision config");
 
     auto lhsTy = cast<RankedTensorType>(op.getLhs().getType());
     auto rhsTy = cast<RankedTensorType>(op.getRhs().getType());
@@ -43985,14 +44190,19 @@ struct DotGeneralNoContractionToMul final
 struct SplitReduceAddMulToAddDotGeneral final
     : public CheckedOpRewritePattern<stablehlo::ReduceOp,
                                      SplitReduceAddMulToAddDotGeneral> {
+  int64_t precision;
   enzyme::BlockOpOrder *blockOrder;
-  SplitReduceAddMulToAddDotGeneral(MLIRContext *context,
+  SplitReduceAddMulToAddDotGeneral(int64_t precision, MLIRContext *context,
                                    PatternBenefit benefit = 1,
                                    enzyme::BlockOpOrder *blockOrder = nullptr)
       : CheckedOpRewritePattern<stablehlo::ReduceOp,
                                 SplitReduceAddMulToAddDotGeneral>(context,
                                                                   benefit),
-        blockOrder(blockOrder) {}
+        precision(precision), blockOrder(blockOrder) {}
+  SplitReduceAddMulToAddDotGeneral(MLIRContext *context,
+                                   PatternBenefit benefit = 1,
+                                   enzyme::BlockOpOrder *blockOrder = nullptr)
+      : SplitReduceAddMulToAddDotGeneral(0, context, benefit, blockOrder) {}
 
   LogicalResult matchAndRewriteImpl(stablehlo::ReduceOp op,
                                     PatternRewriter &rewriter) const {
@@ -44028,7 +44238,7 @@ struct SplitReduceAddMulToAddDotGeneral final
     Value lhsLhs, lhsRhs, rhsLhs, rhsRhs;
     if (operandSatisfiesSplitCriteria(rewriter, lhs, lhsLhs, lhsRhs, addOp)) {
       ReduceToDotGeneral(op->getLoc(), rewriter, reduceOutTy, reduceInTy,
-                         op.getDimensions(), lhsLhs, lhsRhs, lhs);
+                         op.getDimensions(), lhsLhs, lhsRhs, lhs, precision);
       lhsRewritten = true;
     }
 
@@ -44038,7 +44248,7 @@ struct SplitReduceAddMulToAddDotGeneral final
     } else {
       if (operandSatisfiesSplitCriteria(rewriter, rhs, rhsLhs, rhsRhs, addOp)) {
         ReduceToDotGeneral(op->getLoc(), rewriter, reduceOutTy, reduceInTy,
-                           op.getDimensions(), rhsLhs, rhsRhs, rhs);
+                           op.getDimensions(), rhsLhs, rhsRhs, rhs, precision);
         rhsRewritten = true;
       }
 
@@ -44199,6 +44409,17 @@ extractSyrkInput(stablehlo::DotGeneralOp op, PatternRewriter &rewriter) {
                                                       lapackTranspose);
 }
 
+static ArrayAttr nonDefaultPrecisionConfig(ArrayAttr prec) {
+  if (!prec)
+    return nullptr;
+  for (Attribute attr : prec) {
+    if (auto p = dyn_cast<stablehlo::PrecisionAttr>(attr);
+        !p || p.getValue() != stablehlo::Precision::DEFAULT)
+      return prec;
+  }
+  return nullptr;
+}
+
 // currently limited to non-batched dot_general
 struct DotGeneralToSyrk
     : public CheckedOpRewritePattern<stablehlo::DotGeneralOp,
@@ -44208,6 +44429,8 @@ struct DotGeneralToSyrk
 
   LogicalResult matchAndRewriteImpl(stablehlo::DotGeneralOp op,
                                     PatternRewriter &rewriter) const {
+    if (op.getAlgorithmAttr())
+      return failure();
 
     auto [syrkInput, lapackTranspose] = extractSyrkInput(op, rewriter);
     if (!syrkInput)
@@ -44233,7 +44456,8 @@ struct DotGeneralToSyrk
                                        enzymexla::LapackUplo::F),
         enzymexla::LapackUploAttr::get(op.getContext(),
                                        enzymexla::LapackUplo::F),
-        enzymexla::LapackTransposeAttr::get(op.getContext(), lapackTranspose));
+        enzymexla::LapackTransposeAttr::get(op.getContext(), lapackTranspose),
+        nonDefaultPrecisionConfig(op.getPrecisionConfigAttr()));
     rewriter.replaceOp(op, syrkOp.getResult());
     return success();
   }
@@ -44248,6 +44472,9 @@ struct DotGeneralToSymm
 
   LogicalResult matchAndRewriteImpl(stablehlo::DotGeneralOp op,
                                     PatternRewriter &rewriter) const {
+    if (op.getAlgorithmAttr())
+      return failure();
+
     // if can rewrite as an syrk operation instead, don't rewrite as symm
     auto [syrkInput, _] = extractSyrkInput(op, rewriter);
     if (syrkInput) {
@@ -44321,7 +44548,8 @@ struct DotGeneralToSymm
         cMatrix, alpha, beta,
         enzymexla::LapackSideAttr::get(op.getContext(), side),
         enzymexla::LapackUploAttr::get(op.getContext(),
-                                       enzymexla::LapackUplo::F));
+                                       enzymexla::LapackUplo::F),
+        nonDefaultPrecisionConfig(op.getPrecisionConfigAttr()));
     rewriter.replaceOp(op, symmOp.getResult());
     return success();
   }
@@ -44378,7 +44606,8 @@ struct FuseMulIntoSymm
 
     rewriter.replaceOpWithNewOp<enzymexla::SymmOp>(
         op, symmOp.getType(), symmOp.getA(), symmOp.getB(), symmOp.getC(),
-        newAlpha, newBeta, symmOp.getSideAttr(), symmOp.getUploAttr());
+        newAlpha, newBeta, symmOp.getSideAttr(), symmOp.getUploAttr(),
+        symmOp.getPrecisionConfigAttr());
     return success();
   }
 };
@@ -44397,7 +44626,7 @@ struct FuseMulIntoSyrk
     rewriter.replaceOpWithNewOp<enzymexla::SyrkOp>(
         op, syrkOp.getType(), syrkOp.getA(), syrkOp.getC(), newAlpha, newBeta,
         syrkOp.getUploAttr(), syrkOp.getOutputUploAttr(),
-        syrkOp.getTransposeAttr());
+        syrkOp.getTransposeAttr(), syrkOp.getPrecisionConfigAttr());
     return success();
   }
 };
@@ -44459,7 +44688,8 @@ struct FuseAddIntoSymm
 
     rewriter.replaceOpWithNewOp<enzymexla::SymmOp>(
         op, symmOp.getType(), symmOp.getA(), symmOp.getB(), newC,
-        symmOp.getAlpha(), newBeta, symmOp.getSideAttr(), symmOp.getUploAttr());
+        symmOp.getAlpha(), newBeta, symmOp.getSideAttr(), symmOp.getUploAttr(),
+        symmOp.getPrecisionConfigAttr());
     return success();
   }
 };
@@ -44482,7 +44712,7 @@ struct FuseAddIntoSyrk
     rewriter.replaceOpWithNewOp<enzymexla::SyrkOp>(
         op, syrkOp.getType(), syrkOp.getA(), newC, syrkOp.getAlpha(), newBeta,
         syrkOp.getUploAttr(), syrkOp.getOutputUploAttr(),
-        syrkOp.getTransposeAttr());
+        syrkOp.getTransposeAttr(), syrkOp.getPrecisionConfigAttr());
     return success();
   }
 };
@@ -44514,7 +44744,8 @@ struct TransposeSyrkToSyrk
         op.getAlpha(), op.getBeta(), op.getUploAttr(), op.getOutputUploAttr(),
         enzymexla::LapackTransposeAttr::get(
             op.getContext(),
-            enzyme::transposeLapackTranspose(op.getTranspose(), false)));
+            enzyme::transposeLapackTranspose(op.getTranspose(), false)),
+        op.getPrecisionConfigAttr());
     return success();
   }
 };
@@ -49359,6 +49590,60 @@ static bool divMulReassociable(mlir::Value res, mlir::Attribute aAttr,
   return true;
 }
 
+/// bitcast_convert(op(bitcast_convert(a), bitcast_convert(b))) -> op(a, b)
+/// for a divide, remainder, maximum or minimum computed on uiN, when a, b and
+/// the result are iN and the sign bit of a and b is provably clear: the signed
+/// op then computes the same bits.
+struct BitcastConvertUnsignedOpSimplify final
+    : CheckedOpRewritePattern<stablehlo::BitcastConvertOp,
+                              BitcastConvertUnsignedOpSimplify> {
+  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(stablehlo::BitcastConvertOp op,
+                                    PatternRewriter &rewriter) const {
+    Operation *inner = op.getOperand().getDefiningOp();
+    if (!inner || !inner->hasOneUse() ||
+        !isa<stablehlo::DivOp, stablehlo::RemOp, stablehlo::MaxOp,
+             stablehlo::MinOp>(inner) ||
+        !hasCompatibleSharding(inner->getResult(0), op.getResult()))
+      return failure();
+
+    auto signlessType = cast<RankedTensorType>(op.getType());
+    auto unsignedType = cast<RankedTensorType>(op.getOperand().getType());
+    auto signlessElementType =
+        dyn_cast<IntegerType>(signlessType.getElementType());
+    auto unsignedElementType =
+        dyn_cast<IntegerType>(unsignedType.getElementType());
+    if (!signlessElementType || !unsignedElementType ||
+        !signlessElementType.isSignless() ||
+        !unsignedElementType.isUnsigned() ||
+        signlessElementType.getWidth() != unsignedElementType.getWidth() ||
+        signlessType.getShape() != unsignedType.getShape())
+      return failure();
+
+    SmallVector<Value> signlessOperands;
+    for (Value operand : inner->getOperands()) {
+      auto bitcast = operand.getDefiningOp<stablehlo::BitcastConvertOp>();
+      if (!bitcast || bitcast.getOperand().getType() != signlessType ||
+          !hasCompatibleSharding(bitcast.getResult(), bitcast.getOperand()) ||
+          !enzyme::getProvableIntegerRange(bitcast.getOperand())
+               .first.isNonNegative())
+        return failure();
+      signlessOperands.push_back(bitcast.getOperand());
+    }
+
+    Operation *replacement =
+        rewriter.create(op.getLoc(), inner->getName().getIdentifier(),
+                        signlessOperands, {signlessType});
+    if (auto sharding = sdy::getShardingPerValue(op))
+      sdy::setShardings(replacement, sharding);
+    if (Attribute mhloSharding = op->getAttr(xla::kMhloSharding))
+      replacement->setAttr(xla::kMhloSharding, mhloSharding);
+    rewriter.replaceOp(op, replacement);
+    return success();
+  }
+};
+
 // clang-format off
 #include "src/enzyme_ad/jax/Passes/StablehloOptPatterns.cpp.inc"
 
@@ -49486,10 +49771,10 @@ void mlir::transform::addDUSLICM(RewritePatternSet &patterns, bool single_user,
 
 void mlir::transform::addSumToConv(RewritePatternSet &patterns,
                                    bool collapseDims, MLIRContext &context,
-                                   PatternBenefit benefit) {
+                                   PatternBenefit benefit, int64_t precision) {
   patterns
       .insert<SumToConv<stablehlo::AddOp>, SumToConv<stablehlo::SubtractOp>>(
-          collapseDims, &context, benefit);
+          collapseDims, &context, benefit, precision);
 }
 
 void mlir::transform::addPadLICM(RewritePatternSet &patterns, bool single_user,
@@ -49713,25 +49998,27 @@ void mlir::transform::addNoNanZeroBasePowSimplify(RewritePatternSet &patterns,
 
 void mlir::transform::addSelfSubtractToConvolutionLike(
     RewritePatternSet &patterns, bool allowEmitConvolution,
-    MLIRContext &context, PatternBenefit benefit) {
+    MLIRContext &context, PatternBenefit benefit, int64_t precision) {
   patterns.insert<SelfElementwiseToConvolutionLike<stablehlo::SubtractOp>>(
-      allowEmitConvolution, &context, benefit);
+      allowEmitConvolution, &context, benefit, precision);
 }
 
 void mlir::transform::addSelfAddToConvolutionLike(RewritePatternSet &patterns,
                                                   bool allowEmitConvolution,
                                                   MLIRContext &context,
-                                                  PatternBenefit benefit) {
+                                                  PatternBenefit benefit,
+                                                  int64_t precision) {
   patterns.insert<SelfElementwiseToConvolutionLike<stablehlo::AddOp>>(
-      allowEmitConvolution, &context, benefit);
+      allowEmitConvolution, &context, benefit, precision);
 }
 
 void mlir::transform::addSelfMulToConvolutionLike(RewritePatternSet &patterns,
                                                   bool allowEmitConvolution,
                                                   MLIRContext &context,
-                                                  PatternBenefit benefit) {
+                                                  PatternBenefit benefit,
+                                                  int64_t precision) {
   patterns.insert<SelfElementwiseToConvolutionLike<stablehlo::MulOp>>(
-      allowEmitConvolution, &context, benefit);
+      allowEmitConvolution, &context, benefit, precision);
 }
 
 void mlir::transform::addBroadcastInDimSimplify(RewritePatternSet &patterns,
@@ -49841,7 +50128,8 @@ struct EnzymeHLOOptPass
     patterns.add<TransposeExtend>(context);
     patterns.add<TransposeRotate>(context);
     patterns.add<SelectPad>(context);
-    patterns.add<BitcastConvertCancellation>(context);
+    patterns.add<BitcastConvertCancellation, BitcastConvertUnsignedOpSimplify>(
+        context);
 
     patterns
         .add<AddSimplify, SubSimplify, AndSimplify, ReduceOrAndPad, ReduceOrAnd,
@@ -49859,9 +50147,11 @@ struct EnzymeHLOOptPass
              SimplifyBoundary<enzymexla::ExtendOp>,
              SimplifyBoundary<enzymexla::WrapOp>,
              SimplifyBoundary<enzymexla::RotateOp>, TransposeReshapeToBroadcast,
-             ReshapeTransposeToBroadcast, SelectBroadcastInDim,
-             PowerMultiplyToPower, NegMulConstSimplify, NegDivConstSimplify,
-             NegatedConstantMulFactoring<stablehlo::AddOp>,
+             ReshapeTransposeToBroadcast, ReshapeTransposeToTranspose,
+             SliceTransposeToReshapeBase<stablehlo::SliceOp>,
+             SliceTransposeToReshapeBase<stablehlo::DynamicSliceOp>,
+             SelectBroadcastInDim, PowerMultiplyToPower, NegMulConstSimplify,
+             NegDivConstSimplify, NegatedConstantMulFactoring<stablehlo::AddOp>,
              NegatedConstantMulFactoring<stablehlo::SubtractOp>,
              ReshapeDeletionsBroadcastInDimSimplify,
              ReshapeInsertionsBroadcastInDimSimplify, CompareIotaConstSimplify,
@@ -50304,7 +50594,6 @@ struct EnzymeHLOOptPass
         ElementwiseWrap,
         ElementwiseExtend,
         SubtractMultiplyConstToAddMulConst,
-        ReduceMulToDotGeneral,
         DotGeneralNoContractionToMul,
         DotGeneralDistributiveSimplify<stablehlo::AddOp>,
         DotGeneralDistributiveSimplify<stablehlo::SubtractOp>,
@@ -50347,16 +50636,19 @@ struct EnzymeHLOOptPass
         BinaryOpComplexSimplifyBase<stablehlo::SubtractOp>
       >(context);
 
-    patterns.add<ReorderElementwiseAndShapeOp,
-                 SplitReduceAddMulToAddDotGeneral>(context, PatternBenefit(1),
-                                                   &blockOrder);
+    patterns.add<ReduceMulToDotGeneral>(dot_general_precision, context);
+    patterns.add<ReorderElementwiseAndShapeOp>(context, PatternBenefit(1),
+                                               &blockOrder);
+    patterns.add<SplitReduceAddMulToAddDotGeneral>(
+        dot_general_precision, context, PatternBenefit(1), &blockOrder);
     patterns.add<ReshapeElementwise>(true, true, context);
 
     patterns.add<
         SelfElementwiseToConvolutionLike<stablehlo::SubtractOp>,
         SelfElementwiseToConvolutionLike<stablehlo::AddOp>,
         SelfElementwiseToConvolutionLike<stablehlo::MulOp>
-      >(enable_convert_to_convolution, context);
+      >(enable_convert_to_convolution, context, PatternBenefit(1),
+        convolution_precision);
 
     patterns.add<SumToReduceWindow<stablehlo::AddOp>,
     SumToReduceWindow<stablehlo::SubtractOp>>(context);

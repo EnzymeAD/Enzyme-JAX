@@ -97,11 +97,17 @@ cc_library(
 cc_library(
     name = "gpu",
     srcs = ["gpu.cc"],
-    copts = ["-Wno-vla-cxx-extension"],
+    copts = ["-Wno-vla-cxx-extension"] + if_cuda(["-DENZYMEJAX_CUDA=1"]) + if_rocm(["-DENZYMEJAX_ROCM=1"]),
     deps = [
         ":NoCfiCall",
         "@xla//xla/ffi/api:ffi",
-    ],
+    ] + if_cuda([
+        "@local_config_cuda//cuda:cuda_headers",
+        "@xla//xla/tsl/cuda:cudart",
+    ]) + if_rocm([
+        "@local_config_rocm//rocm:hip",
+        "@local_config_rocm//rocm:rocm_headers",
+    ]),
 )
 
 cc_library(

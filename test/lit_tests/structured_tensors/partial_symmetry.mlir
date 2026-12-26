@@ -84,3 +84,18 @@ func.func @test_scalar_multiply(%arg0: tensor<2x2xf32>) -> tensor<2x2xf32> {
 // CHECK-NEXT: return %3 : tensor<2x2xf32>
 // CHECK-NEXT: }
 
+// CHECK-LABEL: func.func @test_non_entry_block_arg_no_crash
+func.func @test_non_entry_block_arg_no_crash(
+    %arg0: tensor<2x2xf32> {enzymexla.partial_symmetry = [#enzymexla.partial_symmetry<<[0, 1]>>]},
+    %arg1: tensor<2x2xf32>,
+    %cond: i1) -> (tensor<2x2xf32>, tensor<2x2xf32>, tensor<2x2xf32>, tensor<2x2xf32>) {
+  cf.cond_br %cond, ^bb1(%arg0, %arg1, %arg0, %arg1 : tensor<2x2xf32>, tensor<2x2xf32>, tensor<2x2xf32>, tensor<2x2xf32>), ^bb1(%arg1, %arg0, %arg1, %arg0 : tensor<2x2xf32>, tensor<2x2xf32>, tensor<2x2xf32>, tensor<2x2xf32>)
+// CHECK: ^{{.+}}(%[[B0:.+]]: tensor<2x2xf32>, %[[B1:.+]]: tensor<2x2xf32>, %[[B2:.+]]: tensor<2x2xf32>, %[[B3:.+]]: tensor<2x2xf32>):
+^bb1(%b0: tensor<2x2xf32>, %b1: tensor<2x2xf32>, %b2: tensor<2x2xf32>, %b3: tensor<2x2xf32>):
+  // CHECK-NEXT: %[[T0:.+]] = stablehlo.transpose %[[B0]], dims = [1, 0]
+  // CHECK-NEXT: %[[T3:.+]] = stablehlo.transpose %[[B3]], dims = [1, 0]
+  // CHECK-NEXT: return %[[B1]], %[[B2]], %[[T0]], %[[T3]]
+  %0 = stablehlo.transpose %b0, dims = [1, 0] : (tensor<2x2xf32>) -> tensor<2x2xf32>
+  %1 = stablehlo.transpose %b3, dims = [1, 0] : (tensor<2x2xf32>) -> tensor<2x2xf32>
+  return %b1, %b2, %0, %1 : tensor<2x2xf32>, tensor<2x2xf32>, tensor<2x2xf32>, tensor<2x2xf32>
+}

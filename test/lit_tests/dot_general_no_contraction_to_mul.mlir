@@ -27,10 +27,21 @@ func.func @outer(%x: tensor<5xf64>, %y: tensor<3xf64>) -> tensor<5x3xf64> {
 // CHECK-LABEL: func.func @outer
 // CHECK:      stablehlo.dot_general
 
-// A non-default precision request is kept on the dot.
-func.func @precision(%x: tensor<5x4xf32>, %y: tensor<3x5xf32>) -> tensor<5x4x3xf32> {
+// HIGHEST precision matches exact elementwise multiply, so it rewrites too.
+func.func @precision_highest(%x: tensor<5x4xf32>, %y: tensor<3x5xf32>) -> tensor<5x4x3xf32> {
   %0 = stablehlo.dot_general %x, %y, batching_dims = [0] x [1], contracting_dims = [] x [], precision = [HIGHEST, HIGHEST] : (tensor<5x4xf32>, tensor<3x5xf32>) -> tensor<5x4x3xf32>
   return %0 : tensor<5x4x3xf32>
 }
-// CHECK-LABEL: func.func @precision
+// CHECK-LABEL: func.func @precision_highest
+// CHECK-DAG:  %[[X:.+]] = stablehlo.broadcast_in_dim %arg0, dims = [0, 1] : (tensor<5x4xf32>) -> tensor<5x4x3xf32>
+// CHECK-DAG:  %[[Y:.+]] = stablehlo.broadcast_in_dim %arg1, dims = [2, 0] : (tensor<3x5xf32>) -> tensor<5x4x3xf32>
+// CHECK:      %[[R:.+]] = stablehlo.multiply %[[X]], %[[Y]] : tensor<5x4x3xf32>
+// CHECK-NEXT: return %[[R]]
+
+// A HIGH precision request is kept on the dot.
+func.func @precision_high(%x: tensor<5x4xf32>, %y: tensor<3x5xf32>) -> tensor<5x4x3xf32> {
+  %0 = stablehlo.dot_general %x, %y, batching_dims = [0] x [1], contracting_dims = [] x [], precision = [HIGH, HIGH] : (tensor<5x4xf32>, tensor<3x5xf32>) -> tensor<5x4x3xf32>
+  return %0 : tensor<5x4x3xf32>
+}
+// CHECK-LABEL: func.func @precision_high
 // CHECK:      stablehlo.dot_general

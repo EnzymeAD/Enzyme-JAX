@@ -3527,32 +3527,6 @@ stablehlo::ConcatenateOp lowerWrap(enzymexla::WrapOp wrap,
   return newConcat;
 }
 
-bool reshapeIsUnsqueeze(stablehlo::ReshapeOp reshape) {
-  auto inputTy = cast<ShapedType>(reshape.getOperand().getType());
-  auto outputTy = cast<ShapedType>(reshape.getResult().getType());
-
-  if (outputTy.getRank() < inputTy.getRank())
-    return false;
-
-  for (size_t i = 0, j = 0, ei = inputTy.getRank(), eo = outputTy.getRank();
-       i < ei; ++i) {
-    auto Ni = inputTy.getDimSize(i);
-    auto Nj = outputTy.getDimSize(j);
-    while (j + 1 < eo && (Ni != Nj || Nj == 1)) {
-      j++;
-      Nj = outputTy.getDimSize(j);
-    }
-    if (Ni != Nj)
-      return false;
-    ++j;
-
-    if (i != ei - 1 && j == eo)
-      return false; // dropping dims
-  }
-
-  return true;
-}
-
 static int64_t getSliceDim(SliceOp slice) {
   auto sliceInTy = cast<ShapedType>(slice.getOperand().getType());
   int64_t sliceDim = -1;
@@ -3576,93 +3550,85 @@ struct ConcatSlicedElem {
   SmallVector<int64_t> perm;
   Value orig;
   int64_t dim;
-  int64_t start, limit, stride;
+  int64_t start, limit;
 };
 
-std::optional<ConcatSlicedElem> findConcatSlicedElem(Value concatOperand,
-                                                     int64_t concatDim) {
-  Value operand = concatOperand;
-
+static std::optional<ConcatSlicedElem> findConcatSlicedElem(Value concatOperand,
+                                                            int64_t concatDim) {
   auto operandTy = cast<ShapedType>(concatOperand.getType());
+
+  Value operand = concatOperand;
   SmallVector<int64_t> iperm;
   for (int64_t i = 0, e = operandTy.getRank(); i < e; ++i)
     iperm.push_back(i);
 
   bool foundFirst = false;
   int64_t sliceDim = -1;
-  int64_t start = 0, limit = 0, stride = 1;
+  int64_t start = 0, limit = 0;
 
   while (true) {
     // Peel broadcasts and unsqueeze reshapes, updating iperm and sliceDim.
     // When a slice has already been found, sliceDim is also propagated
     // through each op via the inverse dimension mapping; if it cannot be
-    // mapped (broadcast-only or added size-1 dim), peeling stops.
+    // mapped (broadcast-only, broadcast-expanded, or added size-1 dim),
+    // peeling stops.
     stablehlo::SliceOp slice;
     while (!(slice = operand.getDefiningOp<SliceOp>())) {
+      SmallVector<int64_t> mappedDims;
+      Value nextOperand;
       if (auto broadcast =
               operand.getDefiningOp<stablehlo::BroadcastInDimOp>()) {
-        if (foundFirst) {
-          // Inverse of broadcast: find input dim i where
-          // broadcast_dims[i]==sliceDim.
-          int64_t newSliceDim = -1;
-          for (auto [i, bdim] :
-               llvm::enumerate(broadcast.getBroadcastDimensions()))
-            if ((int64_t)bdim == sliceDim) {
-              newSliceDim = (int64_t)i;
-              break;
-            }
-          if (newSliceDim == -1)
-            break; // sliceDim is broadcast-only; cannot go deeper
-          sliceDim = newSliceDim;
-        }
-        SmallVector<int64_t> newPerm;
-        for (auto bdim : broadcast.getBroadcastDimensions())
-          newPerm.push_back(iperm[bdim]);
-        iperm = std::move(newPerm);
-        operand = broadcast.getOperand();
-        continue;
-      }
-
-      if (auto reshape = operand.getDefiningOp<stablehlo::ReshapeOp>()) {
-        if (!reshapeIsUnsqueeze(reshape))
+        llvm::append_range(mappedDims, broadcast.getBroadcastDimensions());
+        nextOperand = broadcast.getOperand();
+      } else if (auto reshape = operand.getDefiningOp<stablehlo::ReshapeOp>()) {
+        auto inputTy = reshape.getOperand().getType();
+        auto outputTy = reshape.getType();
+        if (!outputTy.hasStaticShape())
           break;
-
-        auto inputTy = cast<ShapedType>(reshape.getOperand().getType());
-        auto outputTy = cast<ShapedType>(reshape.getResult().getType());
-        SmallVector<int64_t> newPerm;
-        int64_t newSliceDim = -1;
-        for (size_t i = 0, j = 0, ei = inputTy.getRank(),
-                    eo = outputTy.getRank();
-             i < ei && j < eo; ++i) {
-          auto Ni = inputTy.getDimSize(i);
-          auto Nj = outputTy.getDimSize(j);
-          while (j + 1 < eo && (Ni != Nj || Nj == 1)) {
-            j++;
-            Nj = outputTy.getDimSize(j);
+        auto insertionDims = findReshapeInsertionDims(inputTy, outputTy);
+        if (insertionDims.empty())
+          break;
+        size_t insIdx = 0;
+        for (int64_t j = 0, eo = outputTy.getRank(); j < eo; ++j) {
+          if (insIdx < insertionDims.size() && insertionDims[insIdx] == j) {
+            ++insIdx;
+            continue;
           }
-          newPerm.push_back(iperm[j]);
-          if (foundFirst && (int64_t)j == sliceDim)
-            newSliceDim = (int64_t)i;
-          ++j;
+          mappedDims.push_back(j);
         }
-        if (foundFirst) {
-          if (newSliceDim == -1)
-            break; // sliceDim is an added size-1 dim; cannot go deeper
-          sliceDim = newSliceDim;
-        }
-        iperm = std::move(newPerm);
-        operand = reshape.getOperand();
-        continue;
+        nextOperand = reshape.getOperand();
+      } else {
+        break;
       }
 
-      break;
+      auto nextTy = cast<ShapedType>(nextOperand.getType());
+      if (!nextTy.hasStaticShape())
+        break;
+      if (foundFirst) {
+        int64_t newSliceDim = -1;
+        for (auto [i, d] : llvm::enumerate(mappedDims))
+          if (d == sliceDim) {
+            newSliceDim = i;
+            break;
+          }
+        if (newSliceDim == -1 ||
+            nextTy.getDimSize(newSliceDim) !=
+                cast<ShapedType>(operand.getType()).getDimSize(sliceDim))
+          break;
+        sliceDim = newSliceDim;
+      }
+      SmallVector<int64_t> newPerm;
+      for (int64_t d : mappedDims)
+        newPerm.push_back(iperm[d]);
+      iperm = std::move(newPerm);
+      operand = nextOperand;
     }
 
     if (!slice)
       break;
 
     int64_t newSliceDim = getSliceDim(slice);
-    if (newSliceDim == -1)
+    if (newSliceDim == -1 || slice.getStrides()[newSliceDim] != 1)
       break;
 
     if (!foundFirst) {
@@ -3670,20 +3636,16 @@ std::optional<ConcatSlicedElem> findConcatSlicedElem(Value concatOperand,
       sliceDim = newSliceDim;
       start = slice.getStartIndices()[sliceDim];
       limit = slice.getLimitIndices()[sliceDim];
-      stride = slice.getStrides()[sliceDim];
       foundFirst = true;
     } else {
       // Deeper slice: must be on the same dimension as tracked sliceDim.
       if (newSliceDim != sliceDim)
         break;
 
-      // Compose: accumulated [start:limit:stride] on top of [s2:l2:str2].
-      // Index j → raw s2 + (start + j*stride)*str2.
+      // Compose: accumulated [start:limit:1] on top of [s2:l2:1].
       int64_t s2 = slice.getStartIndices()[sliceDim];
-      int64_t str2 = slice.getStrides()[sliceDim];
-      start = s2 + start * str2;
-      limit = s2 + limit * str2;
-      stride = stride * str2;
+      start += s2;
+      limit += s2;
     }
 
     // Slice preserves rank/dim indices so iperm and sliceDim remain valid.
@@ -3693,91 +3655,54 @@ std::optional<ConcatSlicedElem> findConcatSlicedElem(Value concatOperand,
   if (!foundFirst)
     return std::nullopt;
 
-  if (iperm[sliceDim] != concatDim) {
-    if ((limit - start) / stride != 1 || operandTy.getDimSize(concatDim) != 1)
-      return std::nullopt;
-  }
+  int64_t sliceSize = limit - start;
+  if (operandTy.getDimSize(concatDim) != sliceSize)
+    return std::nullopt;
+  if (iperm[sliceDim] != concatDim && sliceSize != 1)
+    return std::nullopt;
 
-  return {ConcatSlicedElem{operand, iperm, concatOperand, sliceDim, start,
-                           limit, stride}};
+  return {
+      ConcatSlicedElem{operand, iperm, concatOperand, sliceDim, start, limit}};
 }
 
-static Value mergeConcatSlicedElems(PatternRewriter &rewriter,
-                                    ConcatSlicedElem a, ConcatSlicedElem b) {
-  Value newConcatOperand = nullptr;
+static bool canMergeConcatSlicedElems(const ConcatSlicedElem &a,
+                                      const ConcatSlicedElem &b) {
+  if (a.src != b.src || a.limit != b.start || a.dim != b.dim)
+    return false;
 
-  if (a.src != b.src) {
-    // a.slice->getParentOp()->dump();
-
-    // llvm::errs() << "cannot merge " << a.slice.getOperand() << "\n and \n"
-    //              << b.slice.getOperand();
-    //
-    return nullptr;
-  }
-
-  if (a.limit != b.start || a.stride != b.stride || a.stride != 1)
-    return nullptr;
-
-  int64_t sliceSizeA = (a.limit - a.start) / a.stride;
-  int64_t sliceSizeB = (b.limit - b.start) / b.stride;
-
+  int64_t sliceSizeA = a.limit - a.start;
+  int64_t sliceSizeB = b.limit - b.start;
   // TODO: if both indices are one since reshape becomes broadcast
   if (sliceSizeA == 1 && sliceSizeB == 1)
-    return nullptr;
+    return false;
 
   // Both elements must slice the same dimension of the source, and agree on
   // where every other source dimension lands in the operand: the merged value
   // only keeps one of the two permutations.
-  if (a.dim != b.dim || a.perm.size() != b.perm.size())
-    return nullptr;
   for (auto [d, p] : llvm::enumerate(a.perm))
     if ((int64_t)d != a.dim && p != b.perm[d])
-      return nullptr;
+      return false;
 
-  auto operandTy = cast<ShapedType>(a.src.getType());
-  int64_t sliceDim = a.dim;
-  SmallVector<int64_t> startIndices(operandTy.getRank(), 0),
-      limitIndices(operandTy.getShape()),
-      strides(operandTy.getRank(), a.stride);
+  return true;
+}
 
-  startIndices[sliceDim] = a.start;
-  limitIndices[sliceDim] = b.limit;
+static Value emitMergedConcatSlicedElem(PatternRewriter &rewriter,
+                                        int64_t concatDim,
+                                        const ConcatSlicedElem &elem) {
+  auto srcTy = cast<ShapedType>(elem.src.getType());
+  SmallVector<int64_t> startIndices(srcTy.getRank(), 0),
+      limitIndices(srcTy.getShape()), strides(srcTy.getRank(), 1);
+  startIndices[elem.dim] = elem.start;
+  limitIndices[elem.dim] = elem.limit;
 
-  auto newSlice =
-      stablehlo::SliceOp::create(rewriter, a.src.getLoc(), a.src,
-                                 rewriter.getDenseI64ArrayAttr(startIndices),
-                                 rewriter.getDenseI64ArrayAttr(limitIndices),
-                                 rewriter.getDenseI64ArrayAttr(strides));
-  newConcatOperand = newSlice.getResult();
+  Value newSlice = SliceOpCreate(rewriter, elem.src.getLoc(), elem.src,
+                                 startIndices, limitIndices, strides);
 
-  // a.orig.dump();
-  // llvm::errs() << "\n";
-  // newSlice.dump();
-  // llvm::errs() << "perm A = ";
-  // for (auto p : a.perm) {
-  //   llvm::errs() << p << ", ";
-  // }
-  // llvm::errs() << "\n";
-  // b.orig.dump();
-  // llvm::errs() << "\nperm B = ";
-  // for (auto p : b.perm) {
-  //   llvm::errs() << p << ", ";
-  // }
-
-  SmallVector<int64_t> &perm = sliceSizeA < sliceSizeB ? b.perm : a.perm;
-  Value origOperand = sliceSizeA < sliceSizeB ? b.orig : a.orig;
-  auto origTy = cast<ShapedType>(origOperand.getType());
-
-  SmallVector<int64_t> outputShape(origTy.getShape());
-  for (auto [p, d] : llvm::enumerate(perm))
-    outputShape[d] = cast<ShapedType>(newConcatOperand.getType()).getDimSize(p);
-
-  if (outputShape.size() != 1)
-    newConcatOperand = BroadcastInDimOp::create(
-        rewriter, b.src.getLoc(), origTy.clone(outputShape), newConcatOperand,
-        rewriter.getDenseI64ArrayAttr(perm));
-
-  return newConcatOperand;
+  SmallVector<int64_t> outputShape(
+      cast<ShapedType>(elem.orig.getType()).getShape());
+  outputShape[concatDim] = elem.limit - elem.start;
+  return BroadcastInDimOpCreate(rewriter, elem.src.getLoc(), newSlice,
+                                outputShape, elem.perm);
 }
 
 LogicalResult
@@ -3787,40 +3712,30 @@ concatBroadcastSliceSimplify(PatternRewriter &rewriter,
   bool changed = false;
 
   for (size_t i = 0, e = operands.size(); i < e; ++i) {
-    auto operand = operands[i];
-
-    std::optional<ConcatSlicedElem> curElemOpt =
-        findConcatSlicedElem(operand, dim);
+    auto curElemOpt = findConcatSlicedElem(operands[i], dim);
     if (!curElemOpt) {
-      newOperands.push_back(operand);
+      newOperands.push_back(operands[i]);
       continue;
     }
     ConcatSlicedElem curElem = *curElemOpt;
+    bool merged = false;
 
     while (i + 1 < e) {
       auto otherElemOpt = findConcatSlicedElem(operands[i + 1], dim);
-      if (!otherElemOpt) {
+      if (!otherElemOpt || !canMergeConcatSlicedElems(curElem, *otherElemOpt))
         break;
-      }
 
-      Value newSlice = mergeConcatSlicedElems(rewriter, curElem, *otherElemOpt);
-      if (!newSlice) {
-        break;
-      }
-
+      if (curElem.perm[curElem.dim] != dim)
+        curElem.perm = otherElemOpt->perm;
+      curElem.limit = otherElemOpt->limit;
+      merged = true;
       changed = true;
-      curElemOpt = findConcatSlicedElem(newSlice, dim);
-      if (!curElemOpt) {
-        // the slice is full
-        curElem.orig = newSlice;
-        i++;
-        break;
-      }
-      curElem = *curElemOpt;
       i++;
     }
 
-    newOperands.push_back(curElem.orig);
+    newOperands.push_back(
+        merged ? emitMergedConcatSlicedElem(rewriter, dim, curElem)
+               : curElem.orig);
   }
 
   return success(changed);

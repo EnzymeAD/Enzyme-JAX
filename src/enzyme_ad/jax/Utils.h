@@ -465,18 +465,22 @@ SmallVector<Attribute> getUpdatedAttrList(Value val, StringRef attrName,
   return newAttrs;
 }
 
+/// Returns the function `blockArg` is an argument of, or null if `blockArg`
+/// does not belong to the entry block of a function.
+inline FunctionOpInterface getFunctionOfArgument(BlockArgument blockArg) {
+  Block *owner = blockArg.getOwner();
+  auto func = dyn_cast_if_present<FunctionOpInterface>(owner->getParentOp());
+  if (!func || !owner->isEntryBlock())
+    return nullptr;
+  return func;
+}
+
 template <typename AttrTy, typename T>
 T getAttributeFromIR(Value val, StringRef attrName, T unknownValue) {
   if (auto blockArg = dyn_cast<BlockArgument>(val)) {
-    auto parentOp = blockArg.getOwner()->getParentOp();
-    if (!parentOp) {
+    FunctionOpInterface funcOpInterface = getFunctionOfArgument(blockArg);
+    if (!funcOpInterface)
       return unknownValue;
-    }
-
-    auto funcOpInterface = dyn_cast<mlir::FunctionOpInterface>(parentOp);
-    if (!funcOpInterface) {
-      return unknownValue;
-    }
 
     auto argAttrs = funcOpInterface.getArgAttrs(blockArg.getArgNumber());
     for (auto attr : argAttrs) {
@@ -603,11 +607,7 @@ getBoundsFromIR(Value val) {
   };
 
   if (auto blockArg = dyn_cast<BlockArgument>(val)) {
-    auto parentOp = blockArg.getOwner()->getParentOp();
-    if (!parentOp)
-      return std::nullopt;
-
-    auto funcOpInterface = dyn_cast<mlir::FunctionOpInterface>(parentOp);
+    FunctionOpInterface funcOpInterface = getFunctionOfArgument(blockArg);
     if (!funcOpInterface)
       return std::nullopt;
 
@@ -819,6 +819,22 @@ getProvableIntegerRange(Value v, int depth = 0) {
       }
     }
     return typeRange();
+  }
+  if (isa<stablehlo::DivOp, stablehlo::RemOp>(def)) {
+    // A non-negative dividend and a positive divisor bound the quotient and
+    // the remainder by the dividend; a zero divisor has no such guarantee.
+    auto a = getProvableIntegerRange(def->getOperand(0), depth + 1);
+    auto b = getProvableIntegerRange(def->getOperand(1), depth + 1);
+    if (!a.first.isNonNegative() || !b.first.isStrictlyPositive())
+      return typeRange();
+    if (isa<stablehlo::DivOp>(def))
+      return {a.first / b.second, a.second / b.first};
+    if (a.second < b.first)
+      return a;
+    llvm::APSInt maxRemainder = b.second;
+    --maxRemainder;
+    return {llvm::APSInt(APInt::getZero(width), isUns),
+            std::min(a.second, maxRemainder)};
   }
   if (auto shlOp = dyn_cast<stablehlo::ShiftLeftOp>(def)) {
     SplatElementsAttr splat;

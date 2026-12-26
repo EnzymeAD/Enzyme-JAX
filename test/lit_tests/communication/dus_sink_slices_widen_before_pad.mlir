@@ -109,3 +109,26 @@ func.func @do_not_rotate_unsharded_wide_value(
 // CHECK: stablehlo.pad
 // CHECK: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %{{.+}}
 // CHECK-NEXT: return %[[D]]
+
+// -----
+
+// Widened unshifted, `%v1` is a rotation of `%a`, and the window then asks for
+// a rotation of that: two collectives where the DUS moved two rows in one. The
+// update is left alone.
+sdy.mesh @mesh = <["x"=4]>
+func.func @keep_update_when_rotations_cost_more(
+    %dst: tensor<16xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %a: tensor<16xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<16xi32> {
+  %c2 = stablehlo.constant dense<2> : tensor<i32>
+  %v1 = stablehlo.slice %a [0:15] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xi32>) -> tensor<15xi32>
+  %v2 = stablehlo.slice %v1 [0:14] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<15xi32>) -> tensor<14xi32>
+  %d = stablehlo.dynamic_update_slice %dst, %v2, %c2 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xi32>, tensor<14xi32>, tensor<i32>) -> tensor<16xi32>
+  return %d : tensor<16xi32>
+}
+
+// CHECK-LABEL: func.func @keep_update_when_rotations_cost_more
+// CHECK-NOT: enzymexla.rotate
+// CHECK: %[[V1:.+]] = stablehlo.slice %arg1 [0:15]
+// CHECK-NEXT: %[[V2:.+]] = stablehlo.slice %[[V1]] [0:14]
+// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[V2]]
+// CHECK-NEXT: return %[[D]]

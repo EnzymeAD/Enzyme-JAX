@@ -70,7 +70,7 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<!llvm.ptr<270> = dense<32> : vec
 // CHECK-NEXT:    %c_3 = stablehlo.constant dense<512> : tensor<18000xi64>
 // CHECK-NEXT:    %c_4 = stablehlo.constant dense<42577920> : tensor<120x18000x1xi64>
 // CHECK-NEXT:    %c_5 = stablehlo.constant dense<128> : tensor<18000xi64>
-// CHECK-NEXT:    %cst_6 = arith.constant dense<4> : tensor<i32>
+// CHECK-NEXT:    %c_6 = stablehlo.constant dense<4> : tensor<i32>
 // CHECK-NEXT:    %0 = stablehlo.iota dim = 0 : tensor<18000xi64>
 // CHECK-NEXT:    %1 = stablehlo.multiply %0, %c_5 : tensor<18000xi64>
 // CHECK-NEXT:    %2 = stablehlo.iota dim = 0 : tensor<120x18000x1xi64>
@@ -79,8 +79,8 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<!llvm.ptr<270> = dense<32> : vec
 // CHECK-NEXT:    %5 = stablehlo.add %4, %c_4 : tensor<120x18000x1xi64>
 // CHECK-NEXT:    %6 = "stablehlo.gather"(%arg0, %5) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 2>, indices_are_sorted = false, slice_sizes = array<i64: 1>}> : (tensor<?xf32>, tensor<120x18000x1xi64>) -> tensor<120x18000xf32>
 // CHECK-NEXT:    %7 = stablehlo.bitcast_convert %arg0 : (tensor<?xf32>) -> tensor<?x4xi8>
-// CHECK-NEXT:    %8 = stablehlo.get_dimension_size %arg0, dim = 0 : (tensor<?xf32>) -> tensor<i32>
-// CHECK-NEXT:    %9 = stablehlo.multiply %8, %cst_6 : tensor<i32>
+// CHECK-NEXT:    %8 = stablehlo.get_dimension_size %7, dim = 0 : (tensor<?x4xi8>) -> tensor<i32>
+// CHECK-NEXT:    %9 = stablehlo.multiply %8, %c_6 : tensor<i32>
 // CHECK-NEXT:    %10 = stablehlo.reshape %9 : (tensor<i32>) -> tensor<1xi32>
 // CHECK-NEXT:    %11 = stablehlo.dynamic_reshape %7, %10 : (tensor<?x4xi8>, tensor<1xi32>) -> tensor<?xi8>
 // CHECK-NEXT:    %12 = stablehlo.multiply %0, %c_3 : tensor<18000xi64>

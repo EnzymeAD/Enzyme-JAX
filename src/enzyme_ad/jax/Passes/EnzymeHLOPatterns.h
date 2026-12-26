@@ -23,7 +23,8 @@ class BlockOpOrder;
 
 namespace mlir::transform {
 void addSumToConv(RewritePatternSet &patterns, bool collapseDims,
-                  MLIRContext &context, PatternBenefit benefit);
+                  MLIRContext &context, PatternBenefit benefit,
+                  int64_t precision = 0);
 void addPadDotGeneral(RewritePatternSet &patterns, bool postPad,
                       MLIRContext &context, PatternBenefit benefit);
 void addNoNanCompareSimplify(RewritePatternSet &patterns,
@@ -164,14 +165,17 @@ void addWrapUnaryElementwise(RewritePatternSet &patterns, bool onlySingleUser,
                              MLIRContext &context, PatternBenefit benefit);
 void addSelfAddToConvolutionLike(RewritePatternSet &patterns,
                                  bool allowEmitConvolution,
-                                 MLIRContext &context, PatternBenefit benefit);
+                                 MLIRContext &context, PatternBenefit benefit,
+                                 int64_t precision = 0);
 void addSelfSubtractToConvolutionLike(RewritePatternSet &patterns,
                                       bool allowEmitConvolution,
                                       MLIRContext &context,
-                                      PatternBenefit benefit);
+                                      PatternBenefit benefit,
+                                      int64_t precision = 0);
 void addSelfMulToConvolutionLike(RewritePatternSet &patterns,
                                  bool allowEmitConvolution,
-                                 MLIRContext &context, PatternBenefit benefit);
+                                 MLIRContext &context, PatternBenefit benefit,
+                                 int64_t precision = 0);
 void addEnzymeHLOUnroll(RewritePatternSet &patterns, int64_t maxNumIterations,
                         MLIRContext &context, PatternBenefit benefit);
 void addMultiSliceLICM(RewritePatternSet &patterns, bool single_user,

@@ -102,17 +102,20 @@ void ApplyNoNanZeroBasePowSimplify::populatePatterns(
 void ApplySelfSubtractToConvolutionLikePatterns::populatePatterns(
     RewritePatternSet &patterns) {
   addSelfSubtractToConvolutionLike(patterns, getParameter(), *getContext(),
-                                   PatternBenefit(getBenefit().value_or(1)));
+                                   PatternBenefit(getBenefit().value_or(1)),
+                                   getPrecision().value_or(0));
 }
 void ApplySelfAddToConvolutionLikePatterns::populatePatterns(
     RewritePatternSet &patterns) {
   addSelfAddToConvolutionLike(patterns, getParameter(), *getContext(),
-                              PatternBenefit(getBenefit().value_or(1)));
+                              PatternBenefit(getBenefit().value_or(1)),
+                              getPrecision().value_or(0));
 }
 void ApplySelfMulToConvolutionLikePatterns::populatePatterns(
     RewritePatternSet &patterns) {
   addSelfMulToConvolutionLike(patterns, getParameter(), *getContext(),
-                              PatternBenefit(getBenefit().value_or(1)));
+                              PatternBenefit(getBenefit().value_or(1)),
+                              getPrecision().value_or(0));
 }
 void ApplyWhileSimplifyPatterns::populatePatterns(RewritePatternSet &patterns) {
   addWhileSimplify(patterns, getParameter(), *getContext(),
@@ -295,7 +298,8 @@ void ApplyReshapeDynamicSlicePatterns::populatePatterns(
 }
 void ApplySumToConvPatterns::populatePatterns(RewritePatternSet &patterns) {
   addSumToConv(patterns, getParameter(), *getContext(),
-               PatternBenefit(getBenefit().value_or(0)));
+               PatternBenefit(getBenefit().value_or(0)),
+               getPrecision().value_or(0));
 }
 void ExtendUnaryElementwise::populatePatterns(RewritePatternSet &patterns) {
   addExtendUnaryElementwise(patterns, getParameter(), *getContext(),

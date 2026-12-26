@@ -1668,6 +1668,19 @@ LogicalResult enzymexla::MemcpyOp::verify() {
   return success();
 }
 
+static LogicalResult verifyBlasPrecisionConfig(Operation *op, ArrayAttr prec) {
+  if (!prec)
+    return success();
+  if (prec.size() != 2)
+    return op->emitOpError("precision_config must have 2 elements");
+  for (Attribute attr : prec) {
+    if (!isa<mlir::stablehlo::PrecisionAttr>(attr))
+      return op->emitOpError(
+          "precision_config elements must be stablehlo::PrecisionAttr");
+  }
+  return success();
+}
+
 LogicalResult enzymexla::GemmOp::verify() {
   auto alpha = getAlpha();
   auto A = getA();
@@ -1729,7 +1742,7 @@ LogicalResult enzymexla::GemmOp::verify() {
     return emitOpError("Result type must match C's type");
   }
 
-  return success();
+  return verifyBlasPrecisionConfig(getOperation(), getPrecisionConfigAttr());
 }
 
 void GemmOp::build(OpBuilder &builder, OperationState &result, Value A, Value B,
@@ -1776,6 +1789,10 @@ void GemmOp::build(OpBuilder &builder, OperationState &result, Value A, Value B,
                                     builder.getContext(), transb));
 }
 
+LogicalResult enzymexla::SymmOp::verify() {
+  return verifyBlasPrecisionConfig(getOperation(), getPrecisionConfigAttr());
+}
+
 LogicalResult enzymexla::SyrkOp::verify() {
   auto CType = cast<RankedTensorType>(getC().getType());
   bool isComplex = false;
@@ -1787,7 +1804,7 @@ LogicalResult enzymexla::SyrkOp::verify() {
     return emitOpError("Complex matrix not supported for complex transpose");
   }
 
-  return success();
+  return verifyBlasPrecisionConfig(getOperation(), getPrecisionConfigAttr());
 }
 
 LogicalResult OrgqrOp::verify() {
