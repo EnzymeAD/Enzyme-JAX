@@ -119,6 +119,14 @@ echo " llvm::Error evalPrintOp(PrintOp& op, InterpreterValue operand) {" >> thir
     sed -i.bak0 "s/llvm:generated.patch\\\",/llvm:generated.patch\\\", \\\"\\/\\/:patches\\/llvm_lower_matrix_intrinsics_cxx20.patch\\\",/g" third_party/llvm/workspace.bzl
     """,
     """
+    # Backport of llvm/llvm-project#256459: Attributor::checkForAllUses only
+    # deduplicated uses in PHI nodes and non-instructions, visiting a DAG of
+    # other instructions exponentially many times and recording duplicate
+    # liveness dependences (hang/OOM in EnzymeAD/Reactant.jl#4109). Drop once
+    # XLA's LLVM includes it.
+    sed -i.bak0 "s/llvm:generated.patch\\\",/llvm:generated.patch\\\", \\\"\\/\\/:patches\\/llvm_attributor_visit_uses_once.patch\\\",/g" third_party/llvm/workspace.bzl
+    """,
+    """
     sed -i.bak0 "s/tf_http_archive/http_archive/g" third_party/llvm/workspace.bzl
     """,
     """

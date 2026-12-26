@@ -1,0 +1,76 @@
+diff --git a/llvm/include/llvm/Transforms/IPO/Attributor.h b/llvm/include/llvm/Transforms/IPO/Attributor.h
+index 977cc15463c8..eaa8e70d8a51 100644
+--- a/llvm/include/llvm/Transforms/IPO/Attributor.h
++++ b/llvm/include/llvm/Transforms/IPO/Attributor.h
+@@ -2214,6 +2214,10 @@ public:
+   /// what original used was replaced by a new one (or new ones). The visit is
+   /// cut short if \p EquivalentUseCB returns false and the function will return
+   /// false as well.
++  /// Every use is visited once, unless \p RevisitUses is set. In that case a
++  /// use in an instruction other than a PHI node is visited once for every
++  /// path that leads to it, which \p Pred only needs if what it derives for a
++  /// use depends on the uses visited before it.
+   LLVM_ABI bool checkForAllUses(
+       function_ref<bool(const Use &, bool &)> Pred,
+       const AbstractAttribute &QueryingAA, const Value &V,
+@@ -2221,7 +2225,8 @@ public:
+       DepClassTy LivenessDepClass = DepClassTy::OPTIONAL,
+       bool IgnoreDroppableUses = true,
+       function_ref<bool(const Use &OldU, const Use &NewU)> EquivalentUseCB =
+-          nullptr);
++          nullptr,
++      bool RevisitUses = false);
+ 
+   /// Emit a remark generically.
+   ///
+diff --git a/llvm/lib/Transforms/IPO/Attributor.cpp b/llvm/lib/Transforms/IPO/Attributor.cpp
+index 9c22cbb145d1..66dd2ee9826f 100644
+--- a/llvm/lib/Transforms/IPO/Attributor.cpp
++++ b/llvm/lib/Transforms/IPO/Attributor.cpp
+@@ -1753,7 +1753,8 @@ bool Attributor::checkForAllUses(
+     const AbstractAttribute &QueryingAA, const Value &V,
+     bool CheckBBLivenessOnly, DepClassTy LivenessDepClass,
+     bool IgnoreDroppableUses,
+-    function_ref<bool(const Use &OldU, const Use &NewU)> EquivalentUseCB) {
++    function_ref<bool(const Use &OldU, const Use &NewU)> EquivalentUseCB,
++    bool RevisitUses) {
+ 
+   // Check virtual uses first.
+   for (VirtualUseCallbackTy &CB : VirtualUseCallbacks.lookup(&V))
+@@ -1798,7 +1799,8 @@ bool Attributor::checkForAllUses(
+ 
+   while (!Worklist.empty()) {
+     const Use *U = Worklist.pop_back_val();
+-    if (canMarkAsVisited(U->getUser()) && !Visited.insert(U).second)
++    bool IsRevisit = !Visited.insert(U).second;
++    if (IsRevisit && (!RevisitUses || canMarkAsVisited(U->getUser())))
+       continue;
+     DEBUG_WITH_TYPE(VERBOSE_DEBUG_TYPE, {
+       if (auto *Fn = dyn_cast<Function>(U->getUser()))
+@@ -1823,7 +1825,7 @@ bool Attributor::checkForAllUses(
+ 
+     if (auto *SI = dyn_cast<StoreInst>(U->getUser())) {
+       if (&SI->getOperandUse(0) == U) {
+-        if (!Visited.insert(U).second)
++        if (IsRevisit)
+           continue;
+         SmallSetVector<Value *, 4> PotentialCopies;
+         if (AA::getPotentialCopiesOfStoredValue(
+diff --git a/llvm/lib/Transforms/IPO/AttributorAttributes.cpp b/llvm/lib/Transforms/IPO/AttributorAttributes.cpp
+index 7fd2aecbeaaf..528d3ff7f4a0 100644
+--- a/llvm/lib/Transforms/IPO/AttributorAttributes.cpp
++++ b/llvm/lib/Transforms/IPO/AttributorAttributes.cpp
+@@ -1896,9 +1896,12 @@ ChangeStatus AAPointerInfoFloating::updateImpl(Attributor &A) {
+     bool Unused;
+     return HandlePassthroughUser(NewU.get(), OldU.get(), Unused);
+   };
++  // The offsets of a value can grow when it is reached again, so its uses have
++  // to be visited again as well.
+   if (!A.checkForAllUses(UsePred, *this, AssociatedValue,
+                          /* CheckBBLivenessOnly */ true, DepClassTy::OPTIONAL,
+-                         /* IgnoreDroppableUses */ true, EquivalentUseCB)) {
++                         /* IgnoreDroppableUses */ true, EquivalentUseCB,
++                         /* RevisitUses */ true)) {
+     LLVM_DEBUG(dbgs() << "[AAPointerInfo] Check for all uses failed, abort!\n");
+     return indicatePessimisticFixpoint();
+   }
