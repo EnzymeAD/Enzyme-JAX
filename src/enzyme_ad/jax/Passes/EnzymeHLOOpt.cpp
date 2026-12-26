@@ -5498,6 +5498,385 @@ struct ConcatSlice final
   }
 };
 
+// The value of a splat integer constant, also through broadcast_in_dim and
+// reshape, if an int64_t holds it.
+static std::optional<int64_t> extractSplatInt(Value v) {
+  while (true) {
+    DenseIntElementsAttr attr;
+    if (matchPattern(v, m_Constant(&attr))) {
+      if (!attr.isSplat())
+        return std::nullopt;
+      return llvm::APSInt(attr.getSplatValue<APInt>(),
+                          attr.getElementType().isUnsignedInteger())
+          .tryExtValue();
+    }
+    Operation *def = v.getDefiningOp();
+    if (!isa_and_nonnull<stablehlo::BroadcastInDimOp, stablehlo::ReshapeOp>(
+            def))
+      return std::nullopt;
+    v = def->getOperand(0);
+  }
+}
+
+struct GatherIndexComponent {
+  Value src;
+  int64_t subCol = 0;
+  std::optional<int64_t> constVal;
+};
+
+static bool sameGatherIndexComponent(const GatherIndexComponent &a,
+                                     const GatherIndexComponent &b) {
+  if (a.constVal && b.constVal)
+    return *a.constVal == *b.constVal;
+  return a.src == b.src && a.subCol == b.subCol;
+}
+
+// The `numComps` components of the index vectors of `indices`, a tensor of a
+// static shape whose index vectors are along `ivd`: each one is a column of the
+// value it comes from, and a constant if that value is a splat one.
+static bool
+extractGatherIndexComponents(Value indices, int64_t ivd, int64_t numComps,
+                             SmallVectorImpl<GatherIndexComponent> &out) {
+  out.clear();
+  if (numComps == 1) {
+    out.push_back({indices, 0, extractSplatInt(indices)});
+    return true;
+  }
+  if (auto cat = indices.getDefiningOp<stablehlo::ConcatenateOp>()) {
+    if (static_cast<int64_t>(cat.getDimension()) != ivd)
+      return false;
+    for (Value v : cat.getOperands()) {
+      int64_t w = cast<RankedTensorType>(v.getType()).getDimSize(ivd);
+      std::optional<int64_t> splat = extractSplatInt(v);
+      for (int64_t c = 0; c < w; ++c)
+        out.push_back({v, c, splat});
+    }
+    return static_cast<int64_t>(out.size()) == numComps;
+  }
+  if (auto pad = indices.getDefiningOp<stablehlo::PadOp>()) {
+    ArrayRef<int64_t> low = pad.getEdgePaddingLow();
+    ArrayRef<int64_t> high = pad.getEdgePaddingHigh();
+    ArrayRef<int64_t> interior = pad.getInteriorPadding();
+    for (int64_t d = 0, rank = low.size(); d < rank; ++d) {
+      if (interior[d] != 0)
+        return false;
+      if (d != ivd && (low[d] != 0 || high[d] != 0))
+        return false;
+    }
+    if (low[ivd] < 0 || high[ivd] < 0)
+      return false;
+    std::optional<int64_t> padVal = extractSplatInt(pad.getPaddingValue());
+    for (int64_t c = 0; c < low[ivd]; ++c)
+      out.push_back({pad.getPaddingValue(), 0, padVal});
+    int64_t baseW =
+        cast<RankedTensorType>(pad.getOperand().getType()).getDimSize(ivd);
+    std::optional<int64_t> baseSplat = extractSplatInt(pad.getOperand());
+    for (int64_t c = 0; c < baseW; ++c)
+      out.push_back({pad.getOperand(), c, baseSplat});
+    for (int64_t c = 0; c < high[ivd]; ++c)
+      out.push_back({pad.getPaddingValue(), 0, padVal});
+    return static_cast<int64_t>(out.size()) == numComps;
+  }
+  return false;
+}
+
+// An operand of a concatenate along `concatDim` that is a gather of unit size
+// there, as seen by matchConcatGatherItem.
+struct ConcatGatherItem {
+  stablehlo::GatherOp gather = nullptr;
+  // Whether a reshape or a broadcast_in_dim makes the unit dimension. If not,
+  // it is a batch dimension of the gather, the one of dimension `gridIdxDim`
+  // of the indices.
+  bool insertedUnitDim = false;
+  int64_t gridIdxDim = -1;
+  SmallVector<GatherIndexComponent> comps;
+};
+
+static bool hasAnyShardingAttr(Operation *op) {
+  return sdy::getShardingPerValue(op) || op->hasAttr("mhlo.sharding");
+}
+
+// `operand` of a concatenate along `concatDim` as a gather that only it uses:
+// one without a gather if it is not.
+static ConcatGatherItem matchConcatGatherItem(Value operand,
+                                              int64_t concatDim) {
+  auto opndTy = cast<RankedTensorType>(operand.getType());
+  if (!operand.hasOneUse() || opndTy.getNumElements() == 0 ||
+      opndTy.getDimSize(concatDim) != 1)
+    return {};
+
+  // The gather itself, or one that a reshape or a broadcast_in_dim inserts the
+  // unit dimension into the result of.
+  ConcatGatherItem item;
+  Operation *def = operand.getDefiningOp();
+  auto gather = dyn_cast_or_null<stablehlo::GatherOp>(def);
+  item.insertedUnitDim = !gather;
+  if (item.insertedUnitDim) {
+    if (!isa_and_nonnull<stablehlo::ReshapeOp, stablehlo::BroadcastInDimOp>(
+            def) ||
+        hasAnyShardingAttr(def))
+      return {};
+    gather = def->getOperand(0).getDefiningOp<stablehlo::GatherOp>();
+    if (!gather || !gather->hasOneUse() ||
+        !areValidInsertionDims(cast<RankedTensorType>(gather.getType()), opndTy,
+                               {concatDim}))
+      return {};
+    if (auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(def)) {
+      SmallVector<int64_t> insDims;
+      getSingletonInsertionDims(bcast, insDims);
+      if (insDims.size() != 1 || insDims[0] != concatDim ||
+          !llvm::is_sorted(bcast.getBroadcastDimensions()))
+        return {};
+    }
+  }
+
+  // The result of the gather is of the static shape of the operand, but for
+  // an inserted dimension.
+  auto srcTy = cast<RankedTensorType>(gather.getOperand().getType());
+  auto idxTy = cast<RankedTensorType>(gather.getStartIndices().getType());
+  auto dnums = gather.getDimensionNumbers();
+  if (hasAnyShardingAttr(gather) || !srcTy.hasStaticShape() ||
+      !idxTy.hasStaticShape() || !dnums.getOperandBatchingDims().empty() ||
+      !dnums.getStartIndicesBatchingDims().empty())
+    return {};
+
+  // A batch dimension of the result is the dimension of the indices of the
+  // same position among those other than the index vector one.
+  if (!item.insertedUnitDim) {
+    if (llvm::is_contained(dnums.getOffsetDims(), concatDim))
+      return {};
+    item.gridIdxDim = concatDim;
+    for (int64_t offsetDim : dnums.getOffsetDims())
+      if (offsetDim < concatDim)
+        --item.gridIdxDim;
+    if (item.gridIdxDim >= dnums.getIndexVectorDim())
+      ++item.gridIdxDim;
+  }
+
+  if (!extractGatherIndexComponents(
+          gather.getStartIndices(), dnums.getIndexVectorDim(),
+          static_cast<int64_t>(dnums.getStartIndexMap().size()), item.comps))
+    return {};
+  item.gather = gather;
+  return item;
+}
+
+static bool compatibleConcatGatherPair(const ConcatGatherItem &a,
+                                       const ConcatGatherItem &b) {
+  stablehlo::GatherOp ga = a.gather;
+  stablehlo::GatherOp gb = b.gather;
+  if (!ga || !gb)
+    return false;
+  if (a.insertedUnitDim != b.insertedUnitDim || a.gridIdxDim != b.gridIdxDim)
+    return false;
+  if (ga.getOperand() != gb.getOperand() || ga.getType() != gb.getType() ||
+      ga.getStartIndices().getType() != gb.getStartIndices().getType() ||
+      ga.getDimensionNumbers() != gb.getDimensionNumbers() ||
+      ga.getSliceSizes() != gb.getSliceSizes())
+    return false;
+  return a.comps.size() == b.comps.size();
+}
+
+// Whether `b` is the gather `a` with the constant `value` for component `comp`
+// of its index vectors.
+static bool isConcatGatherAt(const ConcatGatherItem &a,
+                             const ConcatGatherItem &b, size_t comp,
+                             int64_t value) {
+  if (!compatibleConcatGatherPair(a, b) || b.comps[comp].constVal != value)
+    return false;
+  for (size_t c = 0; c < a.comps.size(); ++c)
+    if (c != comp && !sameGatherIndexComponent(a.comps[c], b.comps[c]))
+      return false;
+  return true;
+}
+
+static Value sliceIndexDimRange(PatternRewriter &rewriter, Location loc,
+                                Value tensor, int64_t dim, int64_t start,
+                                int64_t limit) {
+  auto ty = cast<RankedTensorType>(tensor.getType());
+  SmallVector<int64_t> starts(ty.getRank(), 0);
+  SmallVector<int64_t> limits(ty.getShape().begin(), ty.getShape().end());
+  SmallVector<int64_t> strides(ty.getRank(), 1);
+  starts[dim] = start;
+  limits[dim] = limit;
+  return stablehlo::SliceOpCreate(rewriter, loc, tensor, starts, limits,
+                                  strides);
+}
+
+// Fuses a contiguous in-bounds constant run of gathers concatenated along
+// `concatDim` (directly over a unit batch dim or through unit-dim-inserting
+// reshapes/broadcasts) into a single wider-slice gather. When the run starts
+// at 0 and other indexed dimensions remain, drops the fused dimension from
+// `start_index_map`.
+struct ConcatGather final
+    : CheckedOpRewritePattern<stablehlo::ConcatenateOp, ConcatGather> {
+  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+
+  // The gather that operands `lo` to `hi`, which it sets, make together: each
+  // is the first one with one constant component of its index vectors one more
+  // than in the operand before. Null, with `hi` as it was, if two operands or
+  // more do not make such a run.
+  Value fuseRun(stablehlo::ConcatenateOp op, ArrayRef<ConcatGatherItem> items,
+                size_t lo, size_t &hi, PatternRewriter &rewriter) const {
+    const ConcatGatherItem &first = items[lo];
+    stablehlo::GatherOp gather = first.gather;
+    if (!gather || lo + 1 == items.size() ||
+        !compatibleConcatGatherPair(first, items[lo + 1]))
+      return nullptr;
+
+    // The component that the first two operands differ in. It indexes a
+    // collapsed dimension, which the run is to stay within: a gather clamps
+    // each index by itself.
+    size_t numComps = first.comps.size();
+    size_t diffComp = 0;
+    while (diffComp < numComps &&
+           sameGatherIndexComponent(first.comps[diffComp],
+                                    items[lo + 1].comps[diffComp]))
+      ++diffComp;
+    if (diffComp == numComps || !first.comps[diffComp].constVal)
+      return nullptr;
+    auto dnums = gather.getDimensionNumbers();
+    int64_t concatDim = op.getDimension();
+    int64_t targetOpDim = dnums.getStartIndexMap()[diffComp];
+    int64_t opDimSize = cast<RankedTensorType>(gather.getOperand().getType())
+                            .getDimSize(targetOpDim);
+    int64_t start0 = *first.comps[diffComp].constVal;
+    if (!llvm::is_contained(dnums.getCollapsedSliceDims(), targetOpDim) ||
+        start0 < 0 || start0 > opDimSize - 2)
+      return nullptr;
+
+    // `concatDim` becomes the offset dimension of `targetOpDim`, which has to
+    // be where the order of the dimensions that are not collapsed puts it.
+    int64_t uncollapsedBefore = 0;
+    for (int64_t d = 0; d < targetOpDim; ++d) {
+      if (!llvm::is_contained(dnums.getCollapsedSliceDims(), d))
+        ++uncollapsedBefore;
+    }
+    SmallVector<int64_t> newOffsetDims;
+    for (int64_t od : dnums.getOffsetDims())
+      newOffsetDims.push_back(first.insertedUnitDim && od >= concatDim ? od + 1
+                                                                       : od);
+    if ((uncollapsedBefore > 0 &&
+         newOffsetDims[uncollapsedBefore - 1] >= concatDim) ||
+        (uncollapsedBefore < static_cast<int64_t>(newOffsetDims.size()) &&
+         concatDim >= newOffsetDims[uncollapsedBefore]))
+      return nullptr;
+    newOffsetDims.insert(newOffsetDims.begin() + uncollapsedBefore, concatDim);
+
+    size_t end = lo + 1;
+    while (end < items.size() &&
+           static_cast<int64_t>(end - lo) < opDimSize - start0 &&
+           isConcatGatherAt(first, items[end], diffComp,
+                            start0 + static_cast<int64_t>(end - lo)))
+      ++end;
+    int64_t runLen = static_cast<int64_t>(end - lo);
+    if (runLen < 2)
+      return nullptr;
+
+    // A run from 0 needs no index, unless it is the only one.
+    Value newIndices = gather.getStartIndices();
+    int64_t newIvd = dnums.getIndexVectorDim();
+    SmallVector<int64_t> newStartIndexMap(dnums.getStartIndexMap());
+    if (start0 == 0 && numComps > 1) {
+      SmallVector<Value> pieces;
+      if (diffComp > 0)
+        pieces.push_back(sliceIndexDimRange(rewriter, op.getLoc(), newIndices,
+                                            newIvd, 0, diffComp));
+      if (diffComp + 1 < numComps)
+        pieces.push_back(sliceIndexDimRange(rewriter, op.getLoc(), newIndices,
+                                            newIvd, diffComp + 1, numComps));
+      newIndices = pieces.size() == 1
+                       ? pieces[0]
+                       : stablehlo::ConcatenateOp::create(rewriter, op.getLoc(),
+                                                          pieces, newIvd)
+                             .getResult();
+      newStartIndexMap.erase(newStartIndexMap.begin() + diffComp);
+    }
+
+    if (!first.insertedUnitDim) {
+      SmallVector<int64_t> squeezedShape(
+          cast<RankedTensorType>(newIndices.getType()).getShape());
+      squeezedShape.erase(squeezedShape.begin() + first.gridIdxDim);
+      newIndices = stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), newIndices,
+                                              squeezedShape);
+      if (newIvd > first.gridIdxDim)
+        --newIvd;
+    }
+
+    SmallVector<int64_t> newCollapsedSliceDims;
+    for (int64_t d : dnums.getCollapsedSliceDims()) {
+      if (d != targetOpDim)
+        newCollapsedSliceDims.push_back(d);
+    }
+
+    SmallVector<int64_t> newSliceSizes(gather.getSliceSizes());
+    newSliceSizes[targetOpDim] = runLen;
+
+    bool allSorted = true;
+    for (size_t k = lo; k < end; ++k) {
+      stablehlo::GatherOp fusedGather = items[k].gather;
+      allSorted &= fusedGather.getIndicesAreSorted();
+    }
+
+    auto outTy = cast<RankedTensorType>(op.getType());
+    SmallVector<int64_t> fusedShape(outTy.getShape());
+    fusedShape[concatDim] = runLen;
+    auto fusedTy = RankedTensorType::get(fusedShape, outTy.getElementType());
+
+    auto newDnums = stablehlo::GatherDimensionNumbersAttr::get(
+        op.getContext(), newOffsetDims, newCollapsedSliceDims,
+        /*operandBatchingDims=*/{}, /*startIndicesBatchingDims=*/{},
+        newStartIndexMap, newIvd);
+    hi = end;
+    return stablehlo::GatherOp::create(
+               rewriter, op.getLoc(), fusedTy, gather.getOperand(), newIndices,
+               newDnums, rewriter.getDenseI64ArrayAttr(newSliceSizes),
+               rewriter.getBoolAttr(allSorted))
+        .getResult();
+  }
+
+  LogicalResult matchAndRewriteImpl(stablehlo::ConcatenateOp op,
+                                    PatternRewriter &rewriter) const {
+    int64_t concatDim = op.getDimension();
+    SmallVector<ConcatGatherItem> items;
+    for (Value operand : op.getOperands())
+      items.push_back(matchConcatGatherItem(operand, concatDim));
+
+    bool changed = false;
+    SmallVector<Value> newOperands;
+    for (size_t lo = 0, hi; lo < items.size(); lo = hi) {
+      hi = lo + 1;
+      Value fused = fuseRun(op, items, lo, hi, rewriter);
+      changed |= static_cast<bool>(fused);
+      newOperands.push_back(fused ? fused : op.getOperand(lo));
+    }
+
+    if (!changed)
+      return failure();
+
+    auto sharding = sdy::getShardingPerValue(op);
+    Attribute mhloSharding = op->getAttr("mhlo.sharding");
+    if (newOperands.size() == 1) {
+      Operation *defOp = newOperands[0].getDefiningOp();
+      if (sharding)
+        sdy::setShardings(defOp, sharding);
+      if (mhloSharding)
+        defOp->setAttr("mhlo.sharding", mhloSharding);
+      rewriter.replaceOp(op, newOperands[0]);
+      return success();
+    }
+
+    auto newCat = stablehlo::ConcatenateOp::create(rewriter, op.getLoc(),
+                                                   newOperands, concatDim);
+    if (sharding)
+      sdy::setShardings(newCat, sharding);
+    if (mhloSharding)
+      newCat->setAttr("mhlo.sharding", mhloSharding);
+    rewriter.replaceOp(op, newCat);
+    return success();
+  }
+};
+
 // concat_d(slice_0(x), ..., slice_{n-1}(x)) where the slices are the same
 // window of x moved by a constant step along a dimension e other than d, and
 // the step divides x's extent along e: with e reshaped into (blocks, step),
@@ -20895,19 +21274,6 @@ struct CompareExt final
 
 // Extract a scalar integer constant from a splat tensor or a scalar
 // broadcast_in_dim of a constant (dims=[]).
-static bool extractSplatInt(Value v, int64_t &out) {
-  DenseIntElementsAttr attr;
-  if (matchPattern(v, m_Constant(&attr)) && attr.isSplat()) {
-    out = attr.getSplatValue<IntegerAttr>().getValue().getSExtValue();
-    return true;
-  }
-  if (auto bcast = v.getDefiningOp<stablehlo::BroadcastInDimOp>()) {
-    if (bcast.getBroadcastDimensions().empty())
-      return extractSplatInt(bcast.getOperand(), out);
-  }
-  return false;
-}
-
 // A constant predicate that, along one dimension, is a run of one value
 // followed by a run of the other and does not vary along the remaining
 // dimensions is `iota_dim < K` (prefix true) or `iota_dim >= K` (prefix
@@ -21012,10 +21378,9 @@ struct SelectCompIotaConstSimplify final
     auto tryMatchIotaVsConst = [&](Value lhs, Value rhs) -> bool {
       // Form A: direct iota vs splat constant
       if (auto iotaOp = lhs.getDefiningOp<stablehlo::IotaOp>()) {
-        int64_t rhsConst = 0;
-        if (extractSplatInt(rhs, rhsConst)) {
+        if (auto rhsConst = extractSplatInt(rhs)) {
           iota = iotaOp;
-          K = rhsConst;
+          K = *rhsConst;
           return true;
         }
       }
@@ -21026,11 +21391,11 @@ struct SelectCompIotaConstSimplify final
           Value maybeIota = side == 0 ? add.getLhs() : add.getRhs();
           Value maybeConst = side == 0 ? add.getRhs() : add.getLhs();
           if (auto iotaOp = maybeIota.getDefiningOp<stablehlo::IotaOp>()) {
-            int64_t addOffset = 0, rhsConst = 0;
-            if (extractSplatInt(maybeConst, addOffset) &&
-                extractSplatInt(rhs, rhsConst)) {
+            auto addOffset = extractSplatInt(maybeConst);
+            auto rhsConst = extractSplatInt(rhs);
+            if (addOffset && rhsConst) {
               iota = iotaOp;
-              K = rhsConst - addOffset;
+              K = *rhsConst - *addOffset;
               return true;
             }
           }
@@ -50266,9 +50631,9 @@ struct EnzymeHLOOptPass
         ConcatToBroadcast, ConcatPeriodic, ConcatSlicesToReverse, PadPad,
         PadReshapePad, ConcatPushBinop<stablehlo::AddOp>,
         ConcatPushBinop<stablehlo::MulOp>, ScatterToDynamicUpdateSlice,
-        ReduceConcat, ConcatSlice, ConcatMultiPad, ConcatWrap, ConcatRotate,
-        WidenWrap, WidenExtend, ConcatConcatAxisSwap, SliceConcat, SliceIf,
-        SliceReshapeConcat, BinBroadcastSplat<stablehlo::AddOp>,
+        ReduceConcat, ConcatSlice, ConcatGather, ConcatMultiPad, ConcatWrap,
+        ConcatRotate, WidenWrap, WidenExtend, ConcatConcatAxisSwap, SliceConcat,
+        SliceIf, SliceReshapeConcat, BinBroadcastSplat<stablehlo::AddOp>,
         BinBroadcastSplat<stablehlo::SubtractOp>,
         BinBroadcastSplat<stablehlo::DivOp>,
         BinBroadcastSplat<stablehlo::MulOp>, RotatePad, RotateRotate, ConjReal,

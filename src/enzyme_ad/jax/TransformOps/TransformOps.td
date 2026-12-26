@@ -560,6 +560,9 @@ def ApplyConcatSlicePatterns : EnzymeHLOPatternOp<
     "concat_slice"> {
   let patterns = ["ConcatSlice"];
 }
+def ApplyConcatGatherPatterns : EnzymeHLOPatternOp<"concat_gather"> {
+  let patterns = ["ConcatGather"];
+}
 def ApplyConcatSliceStackPatterns : EnzymeHLOPatternOp<
     "concat_slice_stack"> {
   let patterns = ["ConcatSliceStack"];
