@@ -23,7 +23,10 @@
 #include "src/enzyme_ad/jax/Analysis/TritonAtomicAccess.h"
 #include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeTritonPatterns.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/Support/MathExtras.h"
 #include <limits>
 #endif
 
@@ -86,10 +89,11 @@ static BlockArgument kernelArgument(Value ptr, StringRef function) {
 // that reads cannot observe the destination through another pointer.
 static bool hasOnlyKnownAccesses(tt::FuncOp fn, bool checkLoads) {
   auto result = fn.walk([&](Operation *op) {
-    // The barrier between sweeps orders accesses but writes no data.
+    // Barriers in the primal and between sweeps order accesses but write no
+    // data.
     if (op == fn || (!checkLoads && isa<tt::LoadOp>(op)) ||
-        isa<gpu::BarrierOp, memref::AllocOp, memref::LoadOp, enzyme::LoadOp>(
-            op))
+        isa<gpu::BarrierOp, tt::gpu::BarrierOp, memref::AllocOp, memref::LoadOp,
+            enzyme::LoadOp>(op))
       return WalkResult::advance();
     if (isa<tt::LoadOp, tt::StoreOp, tt::AtomicRMWOp, tt::AtomicCASOp>(op)) {
       auto arg = dyn_cast<BlockArgument>(pointerRoot(op->getOperand(0)));
@@ -111,7 +115,7 @@ static bool hasOnlyKnownAccesses(tt::FuncOp fn, bool checkLoads) {
   return !result.wasInterrupted();
 }
 
-// Single-site TTIR atomics may still conflict across programs or lanes.
+// Prove all updates to a gradient together, before changing any of them.
 // Keep the specialized row proof for dynamic strides known at launch.
 struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
   RemoveTritonAtomics(MLIRContext *ctx, StringRef function,
@@ -125,43 +129,62 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
 
   RemoveTritonAtomics(MLIRContext *ctx, StringRef function,
                       ArrayRef<int64_t> gradientArgs, ArrayRef<int64_t> grid,
-                      ArrayRef<int64_t> zeroedArgs, bool fp32AtomicFtz,
-                      bool cudaAtomicAdd, PatternBenefit benefit)
+                      ArrayRef<int64_t> constants, ArrayRef<int64_t> zeroedArgs,
+                      bool fp32AtomicFtz, bool cudaAtomicAdd,
+                      PatternBenefit benefit)
       : OpRewritePattern(ctx, benefit), function(function),
         gradients(gradientArgs), zeroedArgs(zeroedArgs), grid(grid),
-        fp32AtomicFtz(fp32AtomicFtz), cudaAtomicAdd(cudaAtomicAdd) {}
+        constants(constants), fp32AtomicFtz(fp32AtomicFtz),
+        cudaAtomicAdd(cudaAtomicAdd) {}
 
   LogicalResult matchAndRewrite(tt::AtomicRMWOp op,
                                 PatternRewriter &rewriter) const override {
-    if (op.getAtomicRmwOp() != tt::RMWOp::FADD ||
-        op.getSem() != tt::MemSemantic::RELAXED ||
-        op.getScope() != tt::MemSyncScope::GPU || !op.getResult().use_empty())
-      return failure();
-    auto type = dyn_cast<RankedTensorType>(op.getVal().getType());
-    if (!type)
-      return failure();
-    Type elem = type.getElementType();
-    if (!elem.isBF16() && !elem.isF16() && !(elem.isF32() && fp32AtomicFtz))
-      return failure();
     auto arg = kernelArgument(op.getPtr(), function);
     if (!arg ||
         cast<tt::PointerType>(arg.getType()).getAddressSpace() !=
             tt::PtrAddrSpace::Global ||
         !llvm::is_contained(gradients, arg.getArgNumber()) ||
-        op->getBlock() != arg.getOwner() ||
         !arg.getOwner()->getParent()->hasOneBlock())
       return failure();
 
+    Type elem = cast<tt::PointerType>(arg.getType()).getPointeeType();
     bool fresh = llvm::is_contained(zeroedArgs, arg.getArgNumber());
-    if (!fresh && !(elem.isF32() && cudaAtomicAdd))
+    if ((!fresh && !cudaAtomicAdd) ||
+        (!elem.isBF16() && !elem.isF16() && !(elem.isF32() && fp32AtomicFtz)))
       return failure();
+
+    SmallVector<tt::AtomicRMWOp> updates;
+    if (findInvalidUse<tt::AtomicRMWOp>(arg, &updates) || updates.empty() ||
+        updates.front() != op)
+      return failure();
+    for (auto site : updates)
+      if (site.getAtomicRmwOp() != tt::RMWOp::FADD ||
+          site.getSem() != tt::MemSemantic::RELAXED ||
+          site.getScope() != tt::MemSyncScope::GPU ||
+          !site.getResult().use_empty() ||
+          !isa<RankedTensorType>(site.getVal().getType()))
+        return failure();
+
     auto fn = cast<tt::FuncOp>(arg.getOwner()->getParentOp());
     if (!hasOnlyKnownAccesses(fn, /*checkLoads=*/true))
       return failure();
-    if (grid.empty() ? !isUniqueRow(op, arg)
-                     : !enzyme::hasUniqueTritonWriters(op, arg, grid))
+    if (grid.empty()) {
+      if (op->getBlock() != arg.getOwner() || !isUniqueRow(op, arg))
+        return failure();
+    } else if (!enzyme::hasUniqueTritonWriters(updates, arg, grid, constants)) {
       return failure();
+    }
 
+    for (auto site : updates)
+      replaceUpdate(rewriter, site, elem, fresh);
+    return success();
+  }
+
+private:
+  static void replaceUpdate(PatternRewriter &rewriter, tt::AtomicRMWOp op,
+                            Type elem, bool fresh) {
+    rewriter.setInsertionPoint(op);
+    auto type = cast<RankedTensorType>(op.getVal().getType());
     Location loc = op.getLoc();
     Value val = op.getVal();
     Value zero =
@@ -169,23 +192,26 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
     if (fresh) {
       val = addToZero(rewriter, loc, val, zero, elem);
     } else {
-      // CUDA global atom.add.f32 flushes subnormal inputs and results.
-      // A plain addf could also contract with the producer of val. Force
-      // one rounded, non-contracting add on targets with this contract.
+      // Keep the contribution rounded before the addition. CUDA global
+      // FP32 atomics flush subnormals, while FP16 and BF16 preserve them.
+      // Multiplication by one implements BF16 addition on SM80 as well.
       Value old = tt::LoadOp::create(rewriter, loc, op.getPtr(), op.getMask(),
                                      op.getMask() ? zero : Value());
+      StringRef instruction = elem.isF32() ? "add.rn.ftz.f32 $0, $1, $2;"
+                              : elem.isF16()
+                                  ? "add.rn.f16 $0, $1, $2;"
+                                  : "{ .reg .b16 one; mov.b16 one, 0x3f80; "
+                                    "fma.rn.bf16 $0, $1, one, $2; }";
       val = tt::ElementwiseInlineAsmOp::create(
-                rewriter, loc, TypeRange{type}, "add.rn.ftz.f32 $0, $1, $2;",
-                "=f,f,f", /*pure=*/true, /*packed_element=*/1,
-                ValueRange{old, val})
+                rewriter, loc, TypeRange{type}, instruction,
+                elem.isF32() ? "=f,f,f" : "=h,h,h", /*pure=*/true,
+                /*packed_element=*/1, ValueRange{old, val})
                 ->getResult(0);
     }
     tt::StoreOp::create(rewriter, loc, op.getPtr(), val, op.getMask());
     rewriter.eraseOp(op);
-    return success();
   }
 
-private:
   static Value addToZero(PatternRewriter &rewriter, Location loc, Value val,
                          Value zero, Type elem) {
     auto type = cast<RankedTensorType>(val.getType());
@@ -301,7 +327,7 @@ private:
   }
 
   std::string function;
-  SmallVector<int64_t> gradients, zeroedArgs, widthArgs, grid;
+  SmallVector<int64_t> gradients, zeroedArgs, widthArgs, grid, constants;
   int64_t rowWidth = 0, columnTiles = 0;
   bool fp32AtomicFtz, cudaAtomicAdd = false;
 };
@@ -548,11 +574,12 @@ void addStoreZeroedGradient(RewritePatternSet &patterns, StringRef function,
 void addRemoveTritonAtomics(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> gradientArgs,
                             ArrayRef<int64_t> gradientGrid,
+                            ArrayRef<int64_t> gradientConstants,
                             ArrayRef<int64_t> zeroedArgs, bool fp32AtomicFtz,
                             bool cudaAtomicAdd, PatternBenefit benefit) {
-  patterns.add<RemoveTritonAtomics>(patterns.getContext(), function,
-                                    gradientArgs, gradientGrid, zeroedArgs,
-                                    fp32AtomicFtz, cudaAtomicAdd, benefit);
+  patterns.add<RemoveTritonAtomics>(
+      patterns.getContext(), function, gradientArgs, gradientGrid,
+      gradientConstants, zeroedArgs, fp32AtomicFtz, cudaAtomicAdd, benefit);
 }
 void addReplayImmutableLoad(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> readonlyArgs,
@@ -591,13 +618,26 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
     enzyme::addReplayImmutableLoad(patterns, fn.getName(), options.readonlyArgs,
                                    options.noaliasArgs);
 
-  bool tiled = !options.gradientArgs.empty() || !options.gradientGrid.empty();
+  bool tiled = !options.gradientArgs.empty() || !options.gradientGrid.empty() ||
+               !options.gradientConstants.empty();
   if (tiled) {
     if (options.gradientArgs.empty() || options.gradientGrid.size() != 3 ||
         llvm::any_of(options.gradientGrid,
                      [](int64_t n) { return n <= 0 || n > INT32_MAX; }))
       return fn.emitError(
           "gradient-args requires three positive i32 gradient-grid bounds");
+    if (options.gradientConstants.size() % 2)
+      return fn.emitError("gradient-constants requires index/value pairs");
+    llvm::SmallDenseSet<int64_t> seen;
+    for (size_t i = 0; i < options.gradientConstants.size(); i += 2) {
+      int64_t index = options.gradientConstants[i];
+      if (index < 0 || index >= fn.getNumArguments() ||
+          !fn.getArgument(index).getType().isInteger(32) ||
+          !llvm::isInt<32>(options.gradientConstants[i + 1]) ||
+          !seen.insert(index).second)
+        return fn.emitError("expected a unique i32 gradient constant at index ")
+               << index;
+    }
     for (int64_t index : options.gradientArgs)
       if (index < 0 || index >= fn.getNumArguments() ||
           !isa<tt::PointerType>(fn.getArgument(index).getType()))
@@ -607,7 +647,8 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
         return fn.emitError("zeroed-args must be a subset of gradient-args");
     enzyme::addRemoveTritonAtomics(
         patterns, fn.getName(), options.gradientArgs, options.gradientGrid,
-        options.zeroedArgs, options.fp32AtomicFtz, options.cudaAtomicAdd);
+        options.gradientConstants, options.zeroedArgs, options.fp32AtomicFtz,
+        options.cudaAtomicAdd);
   }
   // One kernel may use runtime strides for a subset of its gradients.
   // Register both proofs when the launcher supplies both sets of facts.
@@ -675,7 +716,8 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     return run(fn);
   }
 
-  if (!options.gradientArgs.empty() || !options.gradientGrid.empty())
+  if (!options.gradientArgs.empty() || !options.gradientGrid.empty() ||
+      !options.gradientConstants.empty())
     return module.emitError("gradient-args requires a function name");
 
   if (!options.zeroedArgs.empty())
@@ -715,6 +757,8 @@ struct EnzymeTritonOptPass final
     options.noaliasArgs.assign(noaliasArgs.begin(), noaliasArgs.end());
     options.gradientArgs.assign(gradientArgs.begin(), gradientArgs.end());
     options.gradientGrid.assign(gradientGrid.begin(), gradientGrid.end());
+    options.gradientConstants.assign(gradientConstants.begin(),
+                                     gradientConstants.end());
     options.cudaAtomicAdd = cudaAtomicAdd;
     options.zeroedArgs.assign(zeroedArgs.begin(), zeroedArgs.end());
     options.widthArgs.assign(widthArgs.begin(), widthArgs.end());
