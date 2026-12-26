@@ -104,6 +104,19 @@ module attributes {transform.with_named_sequence} {
   }
 }
 
+// The operands hoisted for each concatenate are emitted in operand order.
+// CHECK: stablehlo.multiply {{.+}} : tensor<5x1xi64>
+// CHECK-NEXT: %[[START0:.+]] = stablehlo.add
+// CHECK: stablehlo.multiply {{.+}} : tensor<5x1xi64>
+// CHECK-NEXT: %[[START1:.+]] = stablehlo.add
+// CHECK-NEXT: stablehlo.broadcast_in_dim %[[START0]], dims = [1, 2]
+// CHECK-NEXT: stablehlo.broadcast_in_dim %[[START1]], dims = [1, 2]
+// CHECK: stablehlo.multiply {{.+}} : tensor<5x1xi64>
+// CHECK-NEXT: %[[START2:.+]] = stablehlo.add
+// CHECK: stablehlo.multiply {{.+}} : tensor<5x1xi64>
+// CHECK-NEXT: %[[START3:.+]] = stablehlo.add
+// CHECK-NEXT: stablehlo.broadcast_in_dim %[[START2]], dims = [1, 2]
+// CHECK-NEXT: stablehlo.broadcast_in_dim %[[START3]], dims = [1, 2]
 // CHECK: %79 = "stablehlo.gather"(%19, %78) <{dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [1, 2], operand_batching_dims = [0], start_indices_batching_dims = [0], start_index_map = [1, 2, 3], index_vector_dim = 2>, indices_are_sorted = false, slice_sizes = array<i64: 1, 1, 1, 1>}> : (tensor<3x5x5x3xf32>, tensor<3x5x3xi64>) -> tensor<3x1x5xf32>
 // CHECK-NEXT: %80 = "stablehlo.gather"(%42, %66) <{dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [1, 2], operand_batching_dims = [0], start_indices_batching_dims = [0], start_index_map = [1, 2, 3], index_vector_dim = 2>, indices_are_sorted = false, slice_sizes = array<i64: 1, 1, 1, 1>}> : (tensor<3x5x5x3xf32>, tensor<3x5x3xi64>) -> tensor<3x1x5xf32>
 
