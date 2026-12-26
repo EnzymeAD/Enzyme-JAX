@@ -1791,6 +1791,9 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     reductions and tapes are still explicit. Fold a reduction along a
     dimension just introduced by tt.expand_dims. This also removes the
     redundant second reduction in the pullback of a row broadcast.
+    Carry FP32 row sums through short loops when only the final row sum
+    is used. This requires a zero initial tile and reassociable additions.
+    Limit the whole chain to 16 iterations to bound the extra reductions.
 
     After AD and before lowering tapes, optionally replay loads from
     caller-designated immutable inputs instead of saving their tiles.
