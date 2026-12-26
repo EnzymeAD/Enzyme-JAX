@@ -10279,6 +10279,74 @@ struct TransposeElementwiseTransposeSimplify
   }
 };
 
+// Returns true if every element of `v` is provably non-zero, and for signed
+// integer types also provably != -1 (avoiding StableHLO's
+// implementation-defined `INT_MIN / -1` and `INT_MIN % -1` cases).
+// Callers must pass a statically shaped integer tensor (enforced by
+// CheckedOpRewritePattern in AddSimplify).
+static bool isProvablySafeDivisorIntTensor(Value v) {
+  auto ty = dyn_cast<RankedTensorType>(v.getType());
+  if (!ty)
+    return false;
+  auto intTy = dyn_cast<IntegerType>(ty.getElementType());
+  if (!intTy || intTy.getWidth() <= 1)
+    return false;
+  bool isSigned = !enzyme::isUnsignedOrBool(intTy);
+
+  DenseIntElementsAttr elements;
+  if (matchPattern(v, m_Constant(&elements))) {
+    if (elements.isSplat()) {
+      APInt val = elements.getSplatValue<APInt>();
+      return !val.isZero() && (!isSigned || !val.isAllOnes());
+    }
+    int64_t numElems = elements.getNumElements();
+    if (numElems <= 0 || numElems > enzyme::kMaxNonSplatConstantElements)
+      return false;
+    for (const APInt &elem : elements.getValues<APInt>()) {
+      if (elem.isZero() || (isSigned && elem.isAllOnes()))
+        return false;
+    }
+    return true;
+  }
+  auto [lo, hi] = enzyme::getProvableIntegerRange(v);
+  if (lo.isStrictlyPositive())
+    return true;
+  // APSInt::isNegative() is always false for unsigned values.
+  return hi.isNegative() && !hi.isAllOnes();
+}
+
+static bool sameStableHLODivisor(Value a, Value b) {
+  if (a == b)
+    return true;
+  DenseIntElementsAttr da, db;
+  if (matchPattern(a, m_Constant(&da)) && matchPattern(b, m_Constant(&db)))
+    return da == db;
+  return false;
+}
+
+static Value matchStableHLORemPlusDivMul(Value remCandidate,
+                                         Value mulCandidate) {
+  auto remOp = remCandidate.getDefiningOp<stablehlo::RemOp>();
+  auto mulOp = mulCandidate.getDefiningOp<stablehlo::MulOp>();
+  if (!remOp || !mulOp)
+    return nullptr;
+
+  Value x = remOp.getLhs();
+  Value d = remOp.getRhs();
+  if (!isProvablySafeDivisorIntTensor(d))
+    return nullptr;
+
+  for (int i = 0; i < 2; ++i) {
+    auto divOp = mulOp->getOperand(i).getDefiningOp<stablehlo::DivOp>();
+    Value factor = mulOp->getOperand(1 - i);
+    if (divOp && divOp.getLhs() == x &&
+        sameStableHLODivisor(d, divOp.getRhs()) &&
+        sameStableHLODivisor(d, factor))
+      return x;
+  }
+  return nullptr;
+}
+
 struct AddSimplify
     : public CheckedOpRewritePattern<stablehlo::AddOp, AddSimplify> {
   using CheckedOpRewritePattern<stablehlo::AddOp,
@@ -10302,6 +10370,20 @@ struct AddSimplify
                      matchPattern(rhsAttr, m_AnyZeroComplex()))) {
       rewriter.replaceOp(op, op.getLhs());
       return success();
+    }
+
+    if (auto resTy = dyn_cast<RankedTensorType>(op.getType())) {
+      if (auto intTy = dyn_cast<IntegerType>(resTy.getElementType());
+          intTy && intTy.getWidth() > 1) {
+        Value operands[2] = {op.getLhs(), op.getRhs()};
+        for (int i = 0; i < 2; ++i) {
+          Value x = matchStableHLORemPlusDivMul(operands[i], operands[1 - i]);
+          if (x && hasCompatibleSharding(op.getResult(), x)) {
+            rewriter.replaceOp(op, x);
+            return success();
+          }
+        }
+      }
     }
 
     return failure();
