@@ -465,18 +465,22 @@ SmallVector<Attribute> getUpdatedAttrList(Value val, StringRef attrName,
   return newAttrs;
 }
 
+/// Returns the function `blockArg` is an argument of, or null if `blockArg`
+/// does not belong to the entry block of a function.
+inline FunctionOpInterface getFunctionOfArgument(BlockArgument blockArg) {
+  Block *owner = blockArg.getOwner();
+  auto func = dyn_cast_if_present<FunctionOpInterface>(owner->getParentOp());
+  if (!func || !owner->isEntryBlock())
+    return nullptr;
+  return func;
+}
+
 template <typename AttrTy, typename T>
 T getAttributeFromIR(Value val, StringRef attrName, T unknownValue) {
   if (auto blockArg = dyn_cast<BlockArgument>(val)) {
-    auto parentOp = blockArg.getOwner()->getParentOp();
-    if (!parentOp) {
+    FunctionOpInterface funcOpInterface = getFunctionOfArgument(blockArg);
+    if (!funcOpInterface)
       return unknownValue;
-    }
-
-    auto funcOpInterface = dyn_cast<mlir::FunctionOpInterface>(parentOp);
-    if (!funcOpInterface) {
-      return unknownValue;
-    }
 
     auto argAttrs = funcOpInterface.getArgAttrs(blockArg.getArgNumber());
     for (auto attr : argAttrs) {
@@ -603,17 +607,8 @@ getBoundsFromIR(Value val) {
   };
 
   if (auto blockArg = dyn_cast<BlockArgument>(val)) {
-    Block *owner = blockArg.getOwner();
-    if (!owner || !owner->isEntryBlock())
-      return std::nullopt;
-    auto parentOp = owner->getParentOp();
-    if (!parentOp)
-      return std::nullopt;
-
-    auto funcOpInterface = dyn_cast<mlir::FunctionOpInterface>(parentOp);
-    if (!funcOpInterface ||
-        owner->getParent() != &funcOpInterface.getFunctionBody() ||
-        blockArg.getArgNumber() >= funcOpInterface.getNumArguments())
+    FunctionOpInterface funcOpInterface = getFunctionOfArgument(blockArg);
+    if (!funcOpInterface)
       return std::nullopt;
 
     auto argAttrs = funcOpInterface.getArgAttrs(blockArg.getArgNumber());
