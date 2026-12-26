@@ -808,16 +808,14 @@ NoNanResultAnalysis::State NoNanResultAnalysis::localGuaranteed(
     recursiveCheck = true;
     operandsToCheck.append(op->getOperands().begin(), op->getOperands().end());
   } else if (isa<stablehlo::AddOp, stablehlo::SubtractOp>(op)) {
-    // If any one of the operands is a Inf, the result is Inf. If both are Inf,
-    // the result is NaN.
-    auto lhsFinite =
-        finiteResultAnalysis->guaranteed(op->getOperand(0), rewriter);
-    auto rhsFinite =
-        finiteResultAnalysis->guaranteed(op->getOperand(1), rewriter);
-
-    if (lhsFinite && rhsFinite) {
+    if (getElementTypeOrSelf(val.getType()).isIntOrIndex())
       return State::GUARANTEED;
-    }
+
+    // Rule out inf - inf and inf + (-inf). Non-infinite operands can still
+    // be NaN, so we must also check both operands for NaNs below.
+    if (!finiteResultAnalysis->guaranteed(op->getOperand(0), rewriter) &&
+        !finiteResultAnalysis->guaranteed(op->getOperand(1), rewriter))
+      return State::NOTGUARANTEED;
 
     recursiveCheck = true;
     operandsToCheck.append(op->getOperands().begin(), op->getOperands().end());
@@ -887,31 +885,52 @@ FiniteResultAnalysis::State FiniteResultAnalysis::localGuaranteed(
   if (!op)
     return State::NOTGUARANTEED;
 
-  // integer ops
-  if (isa<stablehlo::AndOp, stablehlo::OrOp, stablehlo::XorOp, stablehlo::NotOp,
-          stablehlo::IotaOp>(op)) {
+  Type elementType = getElementTypeOrSelf(val.getType());
+  if (elementType.isIntOrIndex())
     return State::GUARANTEED;
-  }
+
+  // These functions are bounded (or NaN) on real inputs, not on complex
+  // inputs. For example, sin(i*y) = i*sinh(y) can overflow.
+  if (isa<stablehlo::TanhOp, stablehlo::LogisticOp, stablehlo::SineOp,
+          stablehlo::CosineOp>(op))
+    return isa<FloatType>(elementType) ? State::GUARANTEED
+                                       : State::NOTGUARANTEED;
 
   bool recursiveCheck = false;
   SmallVector<Value> operandsToCheck;
 
+  // Unlike real abs and data movement, arithmetic and exponentials can
+  // overflow even when all their operands are finite.
   if (isa<stablehlo::SliceOp, stablehlo::ConcatenateOp,
           stablehlo::BroadcastInDimOp, stablehlo::ReshapeOp,
           stablehlo::TransposeOp>(op)) {
-    // data movement ops
     recursiveCheck = true;
     operandsToCheck.append(op->getOperands().begin(), op->getOperands().end());
-  } else if (isa<stablehlo::AddOp, stablehlo::SubtractOp, stablehlo::MulOp,
-                 stablehlo::AbsOp, stablehlo::ExpOp, stablehlo::Exp2Op,
-                 stablehlo::ConvertOp, stablehlo::CompareOp>(op)) {
-    // if both finite [but possibly nan], the result is finite, or nan
+  } else if (auto abs = dyn_cast<stablehlo::AbsOp>(op)) {
+    // A complex magnitude can overflow even if both components are finite.
+    if (!isa<FloatType>(abs.getOperand().getType().getElementType()))
+      return State::NOTGUARANTEED;
     recursiveCheck = true;
-    operandsToCheck.append(op->getOperands().begin(), op->getOperands().end());
-  } else if (isa<stablehlo::TanhOp, stablehlo::LogisticOp, stablehlo::SineOp,
-                 stablehlo::CosineOp>(op)) {
-    // guaranteed finite or nan result, always
-    return State::GUARANTEED;
+    operandsToCheck.push_back(abs.getOperand());
+  } else if (auto convert = dyn_cast<stablehlo::ConvertOp>(op)) {
+    auto dst = dyn_cast<FloatType>(elementType);
+    if (!dst)
+      return State::NOTGUARANTEED;
+    Type src = convert.getOperand().getType().getElementType();
+    if (auto integer = dyn_cast<IntegerType>(src)) {
+      // Rounding is fine provided even the largest magnitude fits.
+      int magnitudeBits = integer.getWidth() - (integer.isUnsigned() ? 0 : 1);
+      int maxExponent = APFloat::semanticsMaxExponent(dst.getFloatSemantics());
+      return maxExponent >= magnitudeBits ? State::GUARANTEED
+                                          : State::NOTGUARANTEED;
+    }
+    auto fp = dyn_cast<FloatType>(src);
+    if (!fp || !APFloat::isLosslesslyConvertibleTo(fp.getFloatSemantics(),
+                                                   dst.getFloatSemantics(),
+                                                   /*IgnoreNaNs=*/true))
+      return State::NOTGUARANTEED;
+    recursiveCheck = true;
+    operandsToCheck.push_back(convert.getOperand());
   } else if (isa<stablehlo::SelectOp>(op)) {
     recursiveCheck = true;
     operandsToCheck.push_back(op->getOperand(1));

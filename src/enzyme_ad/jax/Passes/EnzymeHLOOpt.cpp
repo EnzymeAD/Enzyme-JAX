@@ -41322,6 +41322,11 @@ struct SubtractMultiplyConstToAddMulConst
     if (!rhsMulOp)
       return failure();
 
+    // Leave p - p to NoNanSelfSubSimplify. Otherwise x*c + x*(-c) can
+    // factor to (x - x)*c, hiding an overflow in the original product.
+    if (op.getLhs() == op.getRhs())
+      return failure();
+
     DenseElementsAttr rhsMulLhsConstant, rhsMulRhsConstant;
     bool isRhsMulLhsConstant =
         matchPattern(rhsMulOp.getLhs(), m_Constant(&rhsMulLhsConstant));
