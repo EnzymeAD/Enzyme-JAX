@@ -18,6 +18,7 @@
 #include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/Dialect/CommonFolders.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Quant/IR/QuantTypes.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/Dominance.h"
@@ -52,6 +53,7 @@
 #include "stablehlo/transforms/Passes.h"
 #include "stablehlo/transforms/StablehloRefineShapes.h"
 #include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
+#include "xla/mlir_hlo/utils/unregistered_attributes.h"
 
 #include "Interfaces/AutoDiffTypeInterface.h"
 
@@ -3888,35 +3890,56 @@ struct SliceTransposeToReshapeBase final
       OpTy, SliceTransposeToReshapeBase<OpTy>>::CheckedOpRewritePattern;
 
   LogicalResult matchAndRewriteImpl(OpTy op, PatternRewriter &rewriter) const {
-    auto outputType = dyn_cast<RankedTensorType>(op.getType());
-    if (!outputType || !outputType.hasStaticShape())
-      return failure();
+    auto outputType = cast<RankedTensorType>(op.getType());
 
     auto transpose =
         op.getOperand().template getDefiningOp<stablehlo::TransposeOp>();
     if (!transpose || transpose->getBlock() != op->getBlock())
       return failure();
 
-    ArrayRef<int64_t> permutation = transpose.getPermutation();
     ArrayRef<int64_t> outputShape = outputType.getShape();
-    int64_t lastSourceDimension = -1;
-    for (auto [dimension, sourceDimension] : llvm::enumerate(permutation)) {
+    int64_t previousSourceDimension = -1;
+    for (auto [dimension, sourceDimension] :
+         llvm::enumerate(transpose.getPermutation())) {
       if (outputShape[dimension] == 1)
         continue;
-      if (sourceDimension < lastSourceDimension)
+      if (sourceDimension < previousSourceDimension)
         return failure();
-      lastSourceDimension = sourceDimension;
+      previousSourceDimension = sourceDimension;
     }
 
-    Value newSlice = sliceTransposeHelper(transpose, rewriter, op);
+    Value newSlice;
+    if constexpr (std::is_same_v<OpTy, stablehlo::DynamicSliceOp>) {
+      SmallVector<int64_t> inversePermutation =
+          getInversePermutation(transpose.getPermutation());
+      SmallVector<Value> starts;
+      SmallVector<int64_t> sizes;
+      starts.reserve(inversePermutation.size());
+      sizes.reserve(inversePermutation.size());
+      for (int64_t index : inversePermutation) {
+        starts.push_back(op.getStartIndices()[index]);
+        sizes.push_back(op.getSliceSizes()[index]);
+      }
+      newSlice = stablehlo::DynamicSliceOp::create(
+          rewriter, op.getLoc(), transpose.getOperand(), starts, sizes);
+    } else {
+      newSlice = sliceTransposeHelper(transpose, rewriter, op);
+    }
+
     Value replacement = newSlice;
     if (newSlice.getType() != outputType) {
       replacement = stablehlo::ReshapeOp::create(rewriter, op.getLoc(),
                                                  outputType, newSlice);
     }
-    if (replacement != transpose.getOperand()) {
+    if (replacement == transpose.getOperand()) {
+      if (!hasCompatibleSharding(op.getResult(), replacement))
+        return failure();
+    } else {
+      Operation *replacementOp = replacement.getDefiningOp();
       if (auto sharding = sdy::getShardingPerValue(op))
-        sdy::setShardings(replacement.getDefiningOp(), sharding);
+        sdy::setShardings(replacementOp, sharding);
+      if (Attribute mhloSharding = op->getAttr(xla::kMhloSharding))
+        replacementOp->setAttr(xla::kMhloSharding, mhloSharding);
     }
     rewriter.replaceOp(op, replacement);
     return success();
@@ -33478,55 +33501,46 @@ struct ReshapeTransposeToTranspose final
     RankedTensorType inputType = transposeOp.getOperand().getType();
     RankedTensorType transposeType = op.getOperand().getType();
     RankedTensorType outputType = op.getType();
-    if (!inputType.hasStaticShape() || !transposeType.hasStaticShape() ||
-        !outputType.hasStaticShape() || transposeType == outputType ||
-        transposeType.getRank() != outputType.getRank())
+    if (!inputType.hasStaticShape() || transposeType == outputType ||
+        transposeType.getRank() != outputType.getRank() ||
+        inputType.getEncoding() || transposeType.getEncoding() ||
+        outputType.getEncoding() ||
+        isa<quant::UniformQuantizedPerAxisType>(inputType.getElementType()))
       return failure();
 
-    SmallVector<std::pair<int64_t, int64_t>> nonUnitTransposeDimensions;
-    for (auto [dimension, size] : llvm::enumerate(transposeType.getShape())) {
-      if (size != 1)
-        nonUnitTransposeDimensions.emplace_back(dimension, size);
-    }
-
-    SmallVector<std::pair<int64_t, int64_t>> nonUnitOutputDimensions;
-    for (auto [dimension, size] : llvm::enumerate(outputType.getShape())) {
-      if (size != 1)
-        nonUnitOutputDimensions.emplace_back(dimension, size);
-    }
-
-    if (nonUnitTransposeDimensions.size() != nonUnitOutputDimensions.size())
-      return failure();
-    for (auto [transposeEntry, outputEntry] :
-         llvm::zip_equal(nonUnitTransposeDimensions, nonUnitOutputDimensions)) {
-      if (transposeEntry.second != outputEntry.second)
-        return failure();
-    }
-
-    int64_t rank = outputType.getRank();
+    ArrayRef<int64_t> inputShape = inputType.getShape();
+    ArrayRef<int64_t> transposeShape = transposeType.getShape();
+    ArrayRef<int64_t> outputShape = outputType.getShape();
     ArrayRef<int64_t> permutation = transposeOp.getPermutation();
-    SmallVector<int64_t> newPermutation(rank, -1);
-    llvm::BitVector usedInputDimensions(rank);
-    for (auto [transposeEntry, outputEntry] :
-         llvm::zip_equal(nonUnitTransposeDimensions, nonUnitOutputDimensions)) {
-      int64_t sourceDimension = permutation[transposeEntry.first];
-      newPermutation[outputEntry.first] = sourceDimension;
-      usedInputDimensions.set(sourceDimension);
-    }
+    int64_t rank = outputType.getRank();
 
-    int64_t nextInputDimension = 0;
-    for (int64_t dimension = 0; dimension < rank; ++dimension) {
-      if (newPermutation[dimension] != -1)
+    SmallVector<int64_t> newPermutation(rank);
+    int64_t transposeDimension = 0;
+    int64_t unitInputDimension = 0;
+    for (int64_t outputDimension = 0; outputDimension < rank;
+         ++outputDimension) {
+      if (outputShape[outputDimension] == 1) {
+        while (unitInputDimension < rank && inputShape[unitInputDimension] != 1)
+          ++unitInputDimension;
+        if (unitInputDimension == rank)
+          return failure();
+        newPermutation[outputDimension] = unitInputDimension++;
         continue;
-      while (usedInputDimensions.test(nextInputDimension))
-        ++nextInputDimension;
-      assert(nextInputDimension < rank &&
-             inputType.getDimSize(nextInputDimension) == 1 &&
-             "expected a remaining unit input dimension");
-      newPermutation[dimension] = nextInputDimension++;
+      }
+      while (transposeDimension < rank &&
+             transposeShape[transposeDimension] == 1)
+        ++transposeDimension;
+      if (transposeDimension == rank ||
+          transposeShape[transposeDimension] != outputShape[outputDimension])
+        return failure();
+      newPermutation[outputDimension] = permutation[transposeDimension++];
     }
 
     if (isIotaRange(newPermutation)) {
+      if (!hasCompatibleSharding(op.getResult(), transposeOp.getOperand()))
+        return failure();
+      assert(inputType == outputType &&
+             "identity permutation must preserve tensor type");
       rewriter.replaceOp(op, transposeOp.getOperand());
       return success();
     }
@@ -33534,11 +33548,14 @@ struct ReshapeTransposeToTranspose final
     if (!transposeOp->hasOneUse() || transposeOp->getBlock() != op->getBlock())
       return failure();
 
-    auto replacement = rewriter.replaceOpWithNewOp<stablehlo::TransposeOp>(
-        op, transposeOp.getOperand(),
+    auto replacement = stablehlo::TransposeOp::create(
+        rewriter, op.getLoc(), outputType, transposeOp.getOperand(),
         rewriter.getDenseI64ArrayAttr(newPermutation));
     if (auto sharding = sdy::getShardingPerValue(op))
       sdy::setShardings(replacement, sharding);
+    if (Attribute mhloSharding = op->getAttr(xla::kMhloSharding))
+      replacement->setAttr(xla::kMhloSharding, mhloSharding);
+    rewriter.replaceOp(op, replacement);
     return success();
   }
 };
