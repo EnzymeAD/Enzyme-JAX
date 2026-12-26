@@ -3569,10 +3569,13 @@ template <> SmallVector<BlockArgument, 6> getIVs(affine::AffineForOp op) {
   return {op.getInductionVar()};
 }
 
+// `order`: the operations of the body in the order to raise them in, where
+// that is not the one they are written in.
 template <class T>
 static LogicalResult tryRaisingParallelOpToStableHLO(
     T parallelOp, IRMapping &parentMapping, OpBuilder &builder,
-    llvm::DenseMap<Value, affine::AffineValueMap> &maps, ParallelContext pc) {
+    llvm::DenseMap<Value, affine::AffineValueMap> &maps, ParallelContext pc,
+    ArrayRef<Operation *> order = {}) {
   IRMapping mapping = parentMapping;
 
   for (auto iv : getIVs(parallelOp)) {
@@ -3600,7 +3603,12 @@ static LogicalResult tryRaisingParallelOpToStableHLO(
     }
   }
 
-  for (auto &innerOp : parallelOp.getBody()->without_terminator()) {
+  SmallVector<Operation *> ops(order.begin(), order.end());
+  if (ops.empty())
+    for (Operation &op : parallelOp.getBody()->without_terminator())
+      ops.push_back(&op);
+  for (Operation *op : ops) {
+    Operation &innerOp = *op;
     ssize_t reduced_idx = -1;
     ssize_t op_idx = -1;
     for (auto &&[j, operand] : llvm::enumerate(innerOp.getOperands())) {
@@ -4054,11 +4062,14 @@ static LogicalResult tryRaisingParallelOpToStableHLO(
 
 bool isLoopLockStepExecutable(
     affine::AffineForOp forOp,
-    SmallVectorImpl<affine::LoopReduction> *parallelReductions);
-static bool isLockStepExecutable(affine::AffineForOp forOp,
-                                 ParallelContext &pc) {
+    SmallVectorImpl<affine::LoopReduction> *parallelReductions,
+    SmallVectorImpl<Operation *> &order);
+// When it is, `order` holds the operations of the body in the order lock step
+// has to run them in, or nothing if that is the order they are in.
+static bool isLockStepExecutable(affine::AffineForOp forOp, ParallelContext &pc,
+                                 SmallVectorImpl<Operation *> &order) {
   SmallVector<mlir::affine::LoopReduction> red;
-  if (isLoopLockStepExecutable(forOp, &red)) {
+  if (isLoopLockStepExecutable(forOp, &red, order)) {
 
     llvm::SmallSet<Operation *, 1> reductions;
     for (auto &&[i, arg] : llvm::enumerate(forOp.getRegionIterArgs())) {
@@ -4136,9 +4147,11 @@ static LogicalResult tryRaisingLockStepForOpToStableHLO(
     llvm::DenseMap<Value, affine::AffineValueMap> &maps, ParallelContext pc) {
   LLVM_DEBUG(llvm::dbgs() << "Trying to lock step execute for " << *forOp
                           << "\n");
-  if (isLockStepExecutable(forOp, pc)) {
+  SmallVector<Operation *> order;
+  if (isLockStepExecutable(forOp, pc, order)) {
     LLVM_DEBUG(llvm::dbgs() << "Legal\n");
-    return tryRaisingParallelOpToStableHLO(forOp, mapping, builder, maps, pc);
+    return tryRaisingParallelOpToStableHLO(forOp, mapping, builder, maps, pc,
+                                           order);
   }
   LLVM_DEBUG(llvm::dbgs() << "Illegal\n");
   if (pc.options.dump_failed_lockstep) {
