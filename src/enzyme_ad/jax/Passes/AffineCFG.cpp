@@ -6783,6 +6783,9 @@ public:
       auto trueYld = conditional->getRegion(0).front().getTerminator();
       auto falseYld = conditional->getRegion(1).front().getTerminator();
       Operation *postOp = nullptr;
+      // Whether a branch computes one of the results the path uses, so that a
+      // copy has to hold the branches' operations and not just their yields.
+      bool yieldsInside = false;
       for (auto op : toLift) {
         if (op == conditional)
           continue;
@@ -6795,11 +6798,9 @@ public:
                 postOp = op;
               auto rnum = ores.getResultNumber();
               resultsNeeded.insert(rnum);
-              if (!definedOutside(trueYld->getOperand(rnum), conditional) ||
-                  !definedOutside(falseYld->getOperand(rnum), conditional)) {
-                return rewriter.notifyMatchFailure(
-                    loadOp, "non-pure operation on the path");
-              }
+              yieldsInside |=
+                  !definedOutside(trueYld->getOperand(rnum), conditional) ||
+                  !definedOutside(falseYld->getOperand(rnum), conditional);
             }
           }
         }
@@ -6812,11 +6813,9 @@ public:
           postOp = loadOp;
           auto rnum = ores.getResultNumber();
           resultsNeeded.insert(rnum);
-          if (!definedOutside(trueYld->getOperand(rnum), conditional) ||
-              !definedOutside(falseYld->getOperand(rnum), conditional))
-            return rewriter.notifyMatchFailure(
-                loadOp, "conditional yields a value defined inside its "
-                        "branches, which the copy at the load cannot yield");
+          yieldsInside |=
+              !definedOutside(trueYld->getOperand(rnum), conditional) ||
+              !definedOutside(falseYld->getOperand(rnum), conditional);
         }
       }
       if (!postOp)
@@ -6847,42 +6846,61 @@ public:
         }
       }
 
-      SmallVector<std::unique_ptr<Region>> regions;
-      regions.emplace_back(new Region);
-      regions.emplace_back(new Region);
-      Block *tBlk = rewriter.createBlock(regions[0].get(), regions[0]->begin());
-      Block *fBlk = rewriter.createBlock(regions[1].get(), regions[1]->begin());
-      SmallVector<Value> trueResults, falseResults;
-      SmallVector<Type> types;
-      for (auto idx : resultsNeeded) {
-        trueResults.push_back(trueYld->getOperand(idx));
-        falseResults.push_back(falseYld->getOperand(idx));
-        types.push_back(trueYld->getOperand(idx).getType());
-      }
+      // The branches' operations run a second time in such a copy.
+      if (yieldsInside)
+        for (Region &region : conditional->getRegions())
+          for (Operation &op : region.front())
+            if (!isPure(&op))
+              return rewriter.notifyMatchFailure(
+                  loadOp, "conditional yields a value defined inside its "
+                          "branches, which a copy cannot run again");
 
-      if (isa<scf::IfOp>(conditional)) {
-        rewriter.setInsertionPointToEnd(tBlk);
-        scf::YieldOp::create(rewriter, conditional->getLoc(), trueResults);
-        rewriter.setInsertionPointToEnd(fBlk);
-        scf::YieldOp::create(rewriter, conditional->getLoc(), falseResults);
-      } else {
-        rewriter.setInsertionPointToEnd(tBlk);
-        affine::AffineYieldOp::create(rewriter, conditional->getLoc(),
-                                      trueResults);
-        rewriter.setInsertionPointToEnd(fBlk);
-        affine::AffineYieldOp::create(rewriter, conditional->getLoc(),
-                                      falseResults);
-      }
       // The copy goes where the conditional's results are first used, unless
       // the load would move past a write to its buffer on the way there: then
       // the load stays where it is and the copy goes right before it.
-      rewriter.setInsertionPoint(
-          mayWriteBetween(postOp, loadOp) ? loadOp.getOperation() : postOp);
-      auto conditional2 = rewriter.create(
-          conditional->getLoc(), conditional->getName().getIdentifier(),
-          conditional->getOperands(), types, conditional->getAttrs(),
-          BlockRange(), regions);
-      conditional = conditional2;
+      Operation *copyAt =
+          mayWriteBetween(postOp, loadOp) ? loadOp.getOperation() : postOp;
+      if (yieldsInside) {
+        resultsNeeded.clear();
+        for (unsigned i = 0; i < conditional->getNumResults(); i++)
+          resultsNeeded.insert(i);
+        rewriter.setInsertionPoint(copyAt);
+        conditional = rewriter.clone(*conditional);
+      } else {
+        SmallVector<std::unique_ptr<Region>> regions;
+        regions.emplace_back(new Region);
+        regions.emplace_back(new Region);
+        Block *tBlk =
+            rewriter.createBlock(regions[0].get(), regions[0]->begin());
+        Block *fBlk =
+            rewriter.createBlock(regions[1].get(), regions[1]->begin());
+        SmallVector<Value> trueResults, falseResults;
+        SmallVector<Type> types;
+        for (auto idx : resultsNeeded) {
+          trueResults.push_back(trueYld->getOperand(idx));
+          falseResults.push_back(falseYld->getOperand(idx));
+          types.push_back(trueYld->getOperand(idx).getType());
+        }
+
+        if (isa<scf::IfOp>(conditional)) {
+          rewriter.setInsertionPointToEnd(tBlk);
+          scf::YieldOp::create(rewriter, conditional->getLoc(), trueResults);
+          rewriter.setInsertionPointToEnd(fBlk);
+          scf::YieldOp::create(rewriter, conditional->getLoc(), falseResults);
+        } else {
+          rewriter.setInsertionPointToEnd(tBlk);
+          affine::AffineYieldOp::create(rewriter, conditional->getLoc(),
+                                        trueResults);
+          rewriter.setInsertionPointToEnd(fBlk);
+          affine::AffineYieldOp::create(rewriter, conditional->getLoc(),
+                                        falseResults);
+        }
+        rewriter.setInsertionPoint(copyAt);
+        conditional = rewriter.create(
+            conditional->getLoc(), conditional->getName().getIdentifier(),
+            conditional->getOperands(), types, conditional->getAttrs(),
+            BlockRange(), regions);
+      }
     } else {
       if (!outer->isAncestor(conditional))
         return rewriter.notifyMatchFailure(
