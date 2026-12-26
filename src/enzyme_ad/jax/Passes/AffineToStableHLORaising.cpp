@@ -4271,17 +4271,46 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
 
     if (dynIndices) {
       SmallVector<Value> startIndices;
+      // A lane range that reaches outside the buffer (a guarded read `if (q <
+      // 2) Bo[q][d]` over three lanes of a 2-row scratch, or of a neighbour
+      // `if (j < 5) f[i][j + 2]` over lanes that end past the row) cannot be
+      // sliced out of it: dynamic_slice moves the range back inside, so that
+      // every lane reads a neighbour of its element, and a slice whose starts
+      // are all constant, one of them negative, is one no verifier accepts.
+      // Slice the part of the range that is inside the buffer and pad the
+      // result out to the range; the guard's select discards the padded lanes.
+      auto inTy = cast<RankedTensorType>(inputTen.getType());
+      SmallVector<int64_t> sliceShape(outputShape);
+      SmallVector<int64_t> padLow(outputShape.size(), 0);
+      SmallVector<int64_t> padHigh(outputShape.size(), 0);
 
-      for (auto E : accessValueMap.getAffineMap().getResults()) {
+      for (auto [d, E] :
+           llvm::enumerate(accessValueMap.getAffineMap().getResults())) {
         AffineExpr exprToEmit = E;
-        if (!E.isSymbolicOrConstant()) {
+        // Where the range starts, when no sequential loop moves it: a constant
+        // index, or the low end of what a parallel loop covers.
+        std::optional<int64_t> lb;
+        if (auto cst = dyn_cast<AffineConstantExpr>(E)) {
+          lb = cst.getValue();
+        } else if (!E.isSymbolicOrConstant()) {
           auto iv = getIVForExpr(accessValueMap, E);
           if (pc.isParallelIV(iv)) {
             auto r = computeExprRange(accessValueMap, E);
-            auto lb = r->step < 0 ? r->ub - r->step : r->lb;
-            exprToEmit = mlir::getAffineConstantExpr(lb, iv.getContext());
+            lb = r->step < 0 ? r->ub - r->step : r->lb;
           }
         }
+        if (!inTy.isDynamicDim(d)) {
+          int64_t first = lb.value_or(0), dimSize = inTy.getDimSize(d);
+          int64_t lo = std::clamp<int64_t>(first, 0, dimSize);
+          int64_t hi = std::clamp<int64_t>(first + outputShape[d], 0, dimSize);
+          sliceShape[d] = hi - lo;
+          padLow[d] = std::clamp<int64_t>(-first, 0, outputShape[d]);
+          padHigh[d] = outputShape[d] - sliceShape[d] - padLow[d];
+          if (lb)
+            lb = lo;
+        }
+        if (lb)
+          exprToEmit = mlir::getAffineConstantExpr(*lb, E.getContext());
 
         auto expanded = expandAffineExpr(
             builder,
@@ -4295,31 +4324,6 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
         startIndices.push_back(startIndex);
       }
 
-      // A lane range wider than the buffer (a guarded read `if (q < 2)
-      // Bo[q][d]` over three lanes of a 2-row scratch) would slice past
-      // the buffer, an op no verifier accepts. Pad the buffer out to the
-      // range; the guard's select discards the padded lanes.
-      auto inTy = cast<RankedTensorType>(inputTen.getType());
-      SmallVector<int64_t> padHigh(outputShape.size(), 0);
-      bool pad = false;
-      for (auto [d, sz] : llvm::enumerate(outputShape))
-        if (d < (size_t)inTy.getRank() && !inTy.isDynamicDim(d) &&
-            inTy.getDimSize(d) < sz) {
-          padHigh[d] = sz - inTy.getDimSize(d);
-          pad = true;
-        }
-      if (pad) {
-        SmallVector<int64_t> zeros(outputShape.size(), 0);
-        auto zeroTy = RankedTensorType::get({}, inTy.getElementType());
-        Value zero = stablehlo::ConstantOp::create(
-            builder,
-            rewriteLocation(op->getLoc(), pc.options.strip_llvm_debuginfo),
-            zeroTy, cast<ElementsAttr>(makeAttr(zeroTy, 0)));
-        inputTen = stablehlo::PadOp::create(
-            builder,
-            rewriteLocation(op->getLoc(), pc.options.strip_llvm_debuginfo),
-            inputTen, zero, zeros, padHigh, zeros);
-      }
       // A rank-0 buffer has nothing to slice (and a rank-0 dynamic_slice
       // prints in a form no parser reads back); the tensor is the value.
       if (startIndices.empty())
@@ -4334,7 +4338,19 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
         newVal = stablehlo::DynamicSliceOpCreate(
             builder,
             rewriteLocation(op->getLoc(), pc.options.strip_llvm_debuginfo),
-            inputTen, startIndices, outputShape);
+            inputTen, startIndices, sliceShape);
+      if (sliceShape != outputShape) {
+        SmallVector<int64_t> zeros(outputShape.size(), 0);
+        auto zeroTy = RankedTensorType::get({}, inTy.getElementType());
+        Value zero = stablehlo::ConstantOp::create(
+            builder,
+            rewriteLocation(op->getLoc(), pc.options.strip_llvm_debuginfo),
+            zeroTy, cast<ElementsAttr>(makeAttr(zeroTy, 0)));
+        newVal = stablehlo::PadOp::create(
+            builder,
+            rewriteLocation(op->getLoc(), pc.options.strip_llvm_debuginfo),
+            newVal, zero, padLow, padHigh, zeros);
+      }
     } else {
       bool needSlice = false;
       bool needPad = false;
