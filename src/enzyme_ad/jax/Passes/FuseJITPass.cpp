@@ -1134,12 +1134,10 @@ static LLVM::LLVMFuncOp createLoopFunction(RewriterBase &rewriter,
 
   Block *entry = loopFunc.addEntryBlock(rewriter);
   rewriter.setInsertionPointToEnd(entry);
-  auto createIndex = [&](int64_t value) {
-    return arith::ConstantIndexOp::create(rewriter, loc, value);
-  };
-  auto forOp =
-      scf::ForOp::create(rewriter, loc, createIndex(loop.start),
-                         createIndex(loop.limit), createIndex(loop.step));
+  Value start = arith::ConstantIndexOp::create(rewriter, loc, loop.start);
+  Value limit = arith::ConstantIndexOp::create(rewriter, loc, loop.limit);
+  Value step = arith::ConstantIndexOp::create(rewriter, loc, loop.step);
+  auto forOp = scf::ForOp::create(rewriter, loc, start, limit, step);
   for (NamedAttribute attr : loopAttrs)
     forOp->setAttr(attr.getName(), attr.getValue());
   LLVM::ReturnOp::create(rewriter, loc, ValueRange{});
