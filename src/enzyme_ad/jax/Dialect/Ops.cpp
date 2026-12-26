@@ -1473,6 +1473,36 @@ JITRegionOp::buildOutputOperandAliases(MLIRContext *context,
   return ArrayAttr::get(context, aliases);
 }
 
+bool JITRegionOp::isInputUninitialized(unsigned inputIndex) {
+  ArrayAttr attrs = getOperandAttrsAttr();
+  return attrs && cast<DictionaryAttr>(attrs[inputIndex])
+                      .contains(getUninitializedAttrName());
+}
+
+void JITRegionOp::setInputUninitialized(unsigned inputIndex,
+                                        bool uninitialized) {
+  if (isInputUninitialized(inputIndex) == uninitialized)
+    return;
+
+  MLIRContext *context = getContext();
+  SmallVector<Attribute> attrs;
+  if (ArrayAttr operandAttrs = getOperandAttrsAttr())
+    llvm::append_range(attrs, operandAttrs);
+  else
+    attrs.resize(getInputs().size(), DictionaryAttr::get(context));
+
+  NamedAttrList inputAttrs(cast<DictionaryAttr>(attrs[inputIndex]));
+  if (uninitialized)
+    inputAttrs.set(getUninitializedAttrName(), UnitAttr::get(context));
+  else
+    inputAttrs.erase(getUninitializedAttrName());
+  attrs[inputIndex] = inputAttrs.getDictionary(context);
+
+  bool allEmpty = llvm::all_of(
+      attrs, [](Attribute attr) { return cast<DictionaryAttr>(attr).empty(); });
+  setOperandAttrsAttr(allEmpty ? nullptr : ArrayAttr::get(context, attrs));
+}
+
 LogicalResult
 JITRegionOp::inferReturnTypes(MLIRContext * /*context*/,
                               std::optional<Location> location,
