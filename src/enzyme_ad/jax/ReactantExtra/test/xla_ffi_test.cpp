@@ -17,19 +17,11 @@ using ::reactant_test::XlaMemcpyDirection;
 using ::reactant_test::XlaPrimitiveType;
 using ::testing::ElementsAre;
 
-static constexpr int32_t kHostBackendId = 1;
-
-static int32_t g_last_backend = 0;
-static void *g_last_stream = reinterpret_cast<void *>(0x1);
 static int g_callback_invocations = 0;
 
 // Host callback computing `output0 = 2 * input0 + input1` and
-// `output1 = input0 - input1` across four f32 elements while recording the
-// received backend ID and stream pointer.
-extern "C" bool multiInputOutputCallback(void **inputs, void **outputs,
-                                         int32_t backend, void *stream) {
-  g_last_backend = backend;
-  g_last_stream = stream;
+// `output1 = input0 - input1` across four f32 elements.
+extern "C" bool multiInputOutputCallback(void **inputs, void **outputs) {
   ++g_callback_invocations;
 
   const float *input0 = static_cast<const float *>(inputs[0]);
@@ -44,10 +36,7 @@ extern "C" bool multiInputOutputCallback(void **inputs, void **outputs,
 }
 
 // Host callback taking zero inputs and populating a 3-element i32 output.
-extern "C" bool zeroInputFillCallback(void ** /*inputs*/, void **outputs,
-                                      int32_t backend, void *stream) {
-  if (backend != kHostBackendId || stream != nullptr)
-    return false;
+extern "C" bool zeroInputFillCallback(void ** /*inputs*/, void **outputs) {
   int32_t *output0 = static_cast<int32_t *>(outputs[0]);
   output0[0] = 42;
   output0[1] = 43;
@@ -56,8 +45,7 @@ extern "C" bool zeroInputFillCallback(void ** /*inputs*/, void **outputs,
 }
 
 // Host callback that unconditionally reports failure.
-extern "C" bool failingCallback(void ** /*inputs*/, void ** /*outputs*/,
-                                int32_t /*backend*/, void * /*stream*/) {
+extern "C" bool failingCallback(void ** /*inputs*/, void ** /*outputs*/) {
   return false;
 }
 
@@ -71,14 +59,14 @@ extern "C" void legacyCpuCustomCall(void *destination_buffer,
   }
 }
 
-// Builds a StableHLO module invoking `@reactant_julia_callback` with two
+// Builds a StableHLO module invoking `@reactant_julia_host_callback` with two
 // `tensor<4xf32>` inputs and two `tensor<4xf32>` outputs.
 static std::string makeTwoInputCallbackModule(int64_t callback_address) {
   return R"mlir(
 module @ffi_two_in_two_out {
   func.func @main(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>)
       -> (tensor<4xf32>, tensor<4xf32>) {
-    %0:2 = stablehlo.custom_call @reactant_julia_callback(%arg0, %arg1) {
+    %0:2 = stablehlo.custom_call @reactant_julia_host_callback(%arg0, %arg1) {
       api_version = 4 : i32,
       backend_config = {callback_ptr = )mlir" +
          std::to_string(callback_address) + R"mlir( : i64}
@@ -89,13 +77,13 @@ module @ffi_two_in_two_out {
 )mlir";
 }
 
-// Builds a StableHLO module invoking `@reactant_julia_callback` with a single
-// `tensor<4xf32>` input and a single `tensor<4xf32>` output.
+// Builds a StableHLO module invoking `@reactant_julia_host_callback` with a
+// single `tensor<4xf32>` input and a single `tensor<4xf32>` output.
 static std::string makeSingleInputCallbackModule(int64_t callback_address) {
   return R"mlir(
 module @ffi_one_in_one_out {
   func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-    %0 = stablehlo.custom_call @reactant_julia_callback(%arg0) {
+    %0 = stablehlo.custom_call @reactant_julia_host_callback(%arg0) {
       api_version = 4 : i32,
       backend_config = {callback_ptr = )mlir" +
          std::to_string(callback_address) + R"mlir( : i64}
@@ -147,8 +135,6 @@ TEST(XlaFfiTest, HostJuliaCallbackMultiInputMultiOutput) {
       ArrayFromHostBuffer(client, host_input1, XlaPrimitiveType::kF32,
                           /*num_dimensions=*/1, shape, device);
 
-  g_last_backend = 0;
-  g_last_stream = reinterpret_cast<void *>(0x1);
   g_callback_invocations = 0;
 
   void *arguments[2] = {buffer0, buffer1};
@@ -170,8 +156,6 @@ TEST(XlaFfiTest, HostJuliaCallbackMultiInputMultiOutput) {
   EXPECT_TRUE(ScopedErrorHandler::error().empty())
       << ScopedErrorHandler::error();
   EXPECT_EQ(g_callback_invocations, 1);
-  EXPECT_EQ(g_last_backend, kHostBackendId);
-  EXPECT_EQ(g_last_stream, nullptr);
 
   float host_output0[4] = {0.0f};
   float host_output1[4] = {0.0f};
@@ -207,7 +191,7 @@ TEST(XlaFfiTest, HostJuliaCallbackZeroInputsSingleOutput) {
   std::string mlir_source = R"mlir(
 module @ffi_zero_in_one_out {
   func.func @main() -> tensor<3xi32> {
-    %0 = stablehlo.custom_call @reactant_julia_callback() {
+    %0 = stablehlo.custom_call @reactant_julia_host_callback() {
       api_version = 4 : i32,
       backend_config = {callback_ptr = )mlir" +
                             std::to_string(callback_address) + R"mlir( : i64}
@@ -261,7 +245,7 @@ extern "C" void abortOnReactantError(const char *message) {
   std::abort();
 }
 
-// Compiles and executes a single-input `@reactant_julia_callback` with
+// Compiles and executes a single-input `@reactant_julia_host_callback` with
 // `callback_address` while `ReactantThrowError` is configured to abort.
 static void runSingleInputCallbackExpectingError(int64_t callback_address) {
   InitializeLogs();
@@ -359,7 +343,7 @@ func.func @main(%arg0: tensor<?xf32>, %arg1: tensor<?xf32>,
       : (tensor<?xf32>, tensor<i64>) -> tensor<4xf32>
   %in1 = stablehlo.dynamic_slice %arg1, %c0, sizes = [4]
       : (tensor<?xf32>, tensor<i64>) -> tensor<4xf32>
-  %res:2 = stablehlo.custom_call @reactant_julia_callback(%in0, %in1) {
+  %res:2 = stablehlo.custom_call @reactant_julia_host_callback(%in0, %in1) {
     api_version = 4 : i32,
     backend_config = {callback_ptr = )mlir" +
                             std::to_string(callback_address) + R"mlir( : i64}
