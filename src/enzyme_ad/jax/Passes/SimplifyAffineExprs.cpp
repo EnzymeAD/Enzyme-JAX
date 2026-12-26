@@ -1207,124 +1207,6 @@ LogicalResult handleAffineIfOp(IslAnalysis &islAnalysis, AffineIfOp ifOp) {
   return success();
 }
 
-// Drop bound expressions another expression makes redundant: an upper bound
-// min(a, b) where b >= a for every value of the dims and symbols is min(a),
-// and a lower bound max is its dual. Two bound operands often say the same
-// thing through different arithmetic -- a grid counted in blocks against the
-// size it was computed from -- so the map is first composed through the
-// arithmetic defining its symbol operands, down to shared base values, before
-// asking isl whether the comparison can ever fail. The composition is
-// affine-cfg's, and reads the arithmetic the way affine-cfg read it when it
-// wrote the bounds: casts preserve the value, sums and products do not wrap,
-// and signed division is floordiv.
-
-// Returns `map` with every expression another expression of its group
-// subsumes dropped, with the groups' new sizes; std::nullopt when all stay.
-static std::optional<std::pair<AffineMap, SmallVector<int32_t>>>
-pruneBoundMap(__isl_keep isl_ctx *ctx, AffineMap map, ValueRange operands,
-              DenseIntElementsAttr groups, bool isUpper, Region *scope) {
-  AffineMap expanded = map;
-  SmallVector<Value> expandedOperands(operands);
-  if (!fully2ComposeAffineMapAndOperands(&expanded, &expandedOperands, scope,
-                                         /*throughSymbols=*/true))
-    return std::nullopt;
-
-  unsigned numDims = expanded.getNumDims();
-  unsigned numSyms = expanded.getNumSymbols();
-  isl_space *space = isl_space_set_alloc(ctx, numSyms, numDims);
-  for (unsigned i : llvm::seq(numDims))
-    space =
-        isl_space_set_dim_id(space, isl_dim_set, i,
-                             isl_id_alloc(ctx, "dim", (void *)(size_t)(i + 1)));
-  for (unsigned i : llvm::seq(numSyms))
-    space =
-        isl_space_set_dim_id(space, isl_dim_param, i,
-                             isl_id_alloc(ctx, "sym", (void *)(size_t)(i + 1)));
-  AffineExprToIslAffConverter conv{
-      {}, {}, isl_local_space_from_space(space), ctx};
-  for (unsigned i : llvm::seq(numDims))
-    conv.dimPosMap[i] = i;
-  for (unsigned i : llvm::seq(numSyms))
-    conv.symPosMap[i] = i;
-
-  SmallVector<AffineExpr> keptExprs;
-  SmallVector<int32_t> keptGroups;
-  bool changed = false;
-  unsigned start = 0;
-  for (unsigned size : groups.getValues<uint32_t>()) {
-    ArrayRef<AffineExpr> group = map.getResults().slice(start, size);
-    SmallVector<isl_aff *> affs;
-    for (AffineExpr expr : expanded.getResults().slice(start, size))
-      affs.push_back(conv.getIslAff(expr));
-    start += size;
-    SmallVector<bool> kept(size, true);
-    for (auto [j, affJ] : llvm::enumerate(affs)) {
-      if (!affJ)
-        continue;
-      for (auto [i, affI] : llvm::enumerate(affs)) {
-        if (i == j || !kept[i] || !affI)
-          continue;
-        // Upper: j is redundant where e_j >= e_i everywhere, i.e. the set
-        // e_j < e_i is empty. Lower: the dual.
-        isl_set *fails =
-            isUpper ? isl_aff_lt_set(isl_aff_copy(affJ), isl_aff_copy(affI))
-                    : isl_aff_gt_set(isl_aff_copy(affJ), isl_aff_copy(affI));
-        bool redundant = isl_set_is_empty(fails) == isl_bool_true;
-        isl_set_free(fails);
-        if (redundant) {
-          kept[j] = false;
-          break;
-        }
-      }
-    }
-    for (isl_aff *aff : affs)
-      isl_aff_free(aff);
-    unsigned keptCount = 0;
-    for (auto [j, expr] : llvm::enumerate(group)) {
-      if (!kept[j])
-        continue;
-      keptExprs.push_back(expr);
-      keptCount++;
-    }
-    keptGroups.push_back(keptCount);
-    changed |= keptCount != size;
-  }
-  isl_local_space_free(conv.ls);
-  if (!changed)
-    return std::nullopt;
-  return std::make_pair(AffineMap::get(map.getNumDims(), map.getNumSymbols(),
-                                       keptExprs, map.getContext()),
-                        std::move(keptGroups));
-}
-
-LogicalResult pruneParallelBounds(IslAnalysis &islAnalysis,
-                                  affine::AffineParallelOp op,
-                                  RewriterBase &rewriter) {
-  Region *scope = getLocalAffineScope(op);
-  if (!scope)
-    return failure();
-  isl_ctx *ctx = islAnalysis.getCtx();
-  auto lower =
-      pruneBoundMap(ctx, op.getLowerBoundsMap(), op.getLowerBoundsOperands(),
-                    op.getLowerBoundsGroups(), /*isUpper=*/false, scope);
-  auto upper =
-      pruneBoundMap(ctx, op.getUpperBoundsMap(), op.getUpperBoundsOperands(),
-                    op.getUpperBoundsGroups(), /*isUpper=*/true, scope);
-  if (!lower && !upper)
-    return failure();
-  rewriter.modifyOpInPlace(op, [&] {
-    if (lower) {
-      op.setLowerBoundsMapAttr(AffineMapAttr::get(lower->first));
-      op.setLowerBoundsGroupsAttr(rewriter.getI32TensorAttr(lower->second));
-    }
-    if (upper) {
-      op.setUpperBoundsMapAttr(AffineMapAttr::get(upper->first));
-      op.setUpperBoundsGroupsAttr(rewriter.getI32TensorAttr(upper->second));
-    }
-  });
-  return success();
-}
-
 // The domain of the affine loop and conditional structure around an
 // operation, for the folds below.
 //
@@ -1344,8 +1226,9 @@ namespace {
 class LoopDomain {
 public:
   // The domain of the operations in `op`'s block; false when no affine op
-  // encloses the block or its structure does not convert.
-  LoopDomain(isl_ctx *ctx, Operation *op);
+  // encloses the block (unless `allowEmptyEnclosing` is set, in which case an
+  // unconstrained 0-dim universe is used) or its structure does not convert.
+  LoopDomain(isl_ctx *ctx, Operation *op, bool allowEmptyEnclosing = false);
   ~LoopDomain() { isl_set_free(set); }
   LoopDomain(const LoopDomain &) = delete;
   LoopDomain &operator=(const LoopDomain &) = delete;
@@ -1395,6 +1278,13 @@ public:
     return emptyOnDomain(isl_aff_lt_set(isl_aff_copy(aff), zero));
   }
 
+  // Whether `aff` is strictly positive on every point of the domain.
+  bool posOnDomain(__isl_keep isl_aff *aff) const {
+    isl_aff *zero = isl_aff_val_on_domain(isl_aff_get_domain_local_space(aff),
+                                          isl_val_zero(ctx));
+    return emptyOnDomain(isl_aff_le_set(isl_aff_copy(aff), zero));
+  }
+
   // Set dimensions are the induction variables, parameters the symbols and
   // the values compositions stopped at.
   isl_set *set = nullptr;
@@ -1412,6 +1302,25 @@ private:
     return (*exprs)[0];
   }
 
+  // Collects into `opaqueValues` any `divsi`/`remsi`/`divui`/`remui`/`shrui`/
+  // `extui`/`index_castui` or lowered-div `select` reachable from `value`
+  // whose operands are not proven to agree with Euclidean `floordiv`/`mod` or
+  // value-preserving cast semantics on this domain. Opaque values stay as
+  // unconstrained leaf parameters instead of failing composition outright.
+  void collectOpaqueValues(Value value,
+                           const DenseMap<Value, Value> *substitution,
+                           DenseSet<Value> &visited,
+                           DenseSet<Value> &opaqueValues);
+
+  bool valueHasValidSign(Value value,
+                         const DenseMap<Value, Value> *substitution,
+                         const DenseSet<Value> &opaqueValues, bool strict);
+
+  FailureOr<SmallVector<AffineExpr>>
+  composeWithOpaque(AffineMap map, ValueRange operands,
+                    const DenseMap<Value, Value> *substitution,
+                    const DenseSet<Value> &opaqueValues);
+
   isl_ctx *ctx;
   // Induction variable to set dimension.
   DenseMap<Value, unsigned> dimPos;
@@ -1421,12 +1330,19 @@ private:
   Region *scope = nullptr;
 };
 
-LoopDomain::LoopDomain(isl_ctx *ctx, Operation *op) : ctx(ctx) {
+LoopDomain::LoopDomain(isl_ctx *ctx, Operation *op, bool allowEmptyEnclosing)
+    : ctx(ctx) {
   SmallVector<Operation *> enclosing;
   affine::getEnclosingAffineOps(*op, &enclosing);
   scope = getLocalAffineScope(op);
-  if (enclosing.empty() || !scope)
+  if (!scope)
     return;
+  if (enclosing.empty()) {
+    if (!allowEmptyEnclosing)
+      return;
+    set = isl_set_universe(isl_space_set_alloc(ctx, 0, 0));
+    return;
+  }
   auto [domain, cst] = ::getDomain(ctx, op, /*overApproximationAllowed=*/true);
   if (!domain)
     return;
@@ -1471,15 +1387,113 @@ LoopDomain::LoopDomain(isl_ctx *ctx, Operation *op) : ctx(ctx) {
   }
 }
 
+bool LoopDomain::valueHasValidSign(Value value,
+                                   const DenseMap<Value, Value> *substitution,
+                                   const DenseSet<Value> &opaqueValues,
+                                   bool strict) {
+  AffineMap map =
+      AffineMap::get(0, 1, getAffineSymbolExpr(0, value.getContext()));
+  FailureOr<SmallVector<AffineExpr>> exprs =
+      composeWithOpaque(map, value, substitution, opaqueValues);
+  if (failed(exprs))
+    return false;
+  FailureOr<SmallVector<isl_aff *>> affs = getAffs(*exprs);
+  if (failed(affs))
+    return false;
+  bool ok = strict ? posOnDomain((*affs)[0]) : nonNegOnDomain((*affs)[0]);
+  isl_aff_free((*affs)[0]);
+  return ok;
+}
+
+void LoopDomain::collectOpaqueValues(Value value,
+                                     const DenseMap<Value, Value> *substitution,
+                                     DenseSet<Value> &visited,
+                                     DenseSet<Value> &opaqueValues) {
+  if (!visited.insert(value).second)
+    return;
+  if (substitution && substitution->contains(value)) {
+    collectOpaqueValues(substitution->lookup(value), substitution, visited,
+                        opaqueValues);
+    return;
+  }
+  Operation *defOp = value.getDefiningOp();
+  if (!defOp)
+    return;
+  if (isa<arith::DivSIOp, arith::RemSIOp, arith::DivUIOp, arith::RemUIOp>(
+          defOp)) {
+    collectOpaqueValues(defOp->getOperand(0), substitution, visited,
+                        opaqueValues);
+    collectOpaqueValues(defOp->getOperand(1), substitution, visited,
+                        opaqueValues);
+    if (!valueHasValidSign(defOp->getOperand(0), substitution, opaqueValues,
+                           /*strict=*/false) ||
+        !valueHasValidSign(defOp->getOperand(1), substitution, opaqueValues,
+                           /*strict=*/true))
+      opaqueValues.insert(value);
+    return;
+  }
+  if (isa<arith::ShRUIOp>(defOp)) {
+    APInt amt;
+    if (matchPattern(defOp->getOperand(1), m_ConstantInt(&amt)) &&
+        amt.ult(63)) {
+      collectOpaqueValues(defOp->getOperand(0), substitution, visited,
+                          opaqueValues);
+      if (!valueHasValidSign(defOp->getOperand(0), substitution, opaqueValues,
+                             /*strict=*/false))
+        opaqueValues.insert(value);
+    }
+    return;
+  }
+  if (isa<arith::ExtUIOp, arith::IndexCastUIOp>(defOp)) {
+    Value in = defOp->getOperand(0);
+    if (in.getType().isInteger(1)) {
+      opaqueValues.insert(value);
+      return;
+    }
+    collectOpaqueValues(in, substitution, visited, opaqueValues);
+    if (!valueHasValidSign(in, substitution, opaqueValues, /*strict=*/false))
+      opaqueValues.insert(value);
+    return;
+  }
+  if (isa<arith::SelectOp>(defOp)) {
+    Value lhs, rhs;
+    if (matchLoweredDivSelect(value, lhs, rhs)) {
+      collectOpaqueValues(lhs, substitution, visited, opaqueValues);
+      collectOpaqueValues(rhs, substitution, visited, opaqueValues);
+      if (!valueHasValidSign(rhs, substitution, opaqueValues, /*strict=*/true))
+        opaqueValues.insert(value);
+    }
+    return;
+  }
+  if (isa<arith::IndexCastOp, arith::ExtSIOp, arith::AddIOp, arith::SubIOp,
+          arith::MulIOp, arith::OrIOp, arith::ShLIOp, affine::AffineApplyOp>(
+          defOp)) {
+    for (Value operand : defOp->getOperands())
+      collectOpaqueValues(operand, substitution, visited, opaqueValues);
+  }
+}
+
 FailureOr<SmallVector<AffineExpr>>
 LoopDomain::compose(AffineMap map, ValueRange operands,
                     const DenseMap<Value, Value> *substitution) {
+  DenseSet<Value> visited;
+  DenseSet<Value> opaqueValues;
+  for (Value operand : operands)
+    collectOpaqueValues(operand, substitution, visited, opaqueValues);
+  return composeWithOpaque(map, operands, substitution, opaqueValues);
+}
+
+FailureOr<SmallVector<AffineExpr>>
+LoopDomain::composeWithOpaque(AffineMap map, ValueRange operands,
+                              const DenseMap<Value, Value> *substitution,
+                              const DenseSet<Value> &opaqueValues) {
   MLIRContext *mlirCtx = map.getContext();
   SmallVector<Value> composedOperands(operands);
   // Without a rewriter the composition stops at an operand it would have to
   // hoist (see composeAffineMapAndOperands).
-  if (!fully2ComposeAffineMapAndOperands(&map, &composedOperands, scope,
-                                         /*throughSymbols=*/true))
+  if (!fully2ComposeAffineMapAndOperands(
+          &map, &composedOperands, scope, /*throughSymbols=*/true,
+          opaqueValues.empty() ? nullptr : &opaqueValues))
     return failure();
   SmallVector<AffineExpr> dimReplacements, symbolReplacements;
   for (auto [index, operand] : llvm::enumerate(composedOperands)) {
@@ -1488,11 +1502,13 @@ LoopDomain::compose(AffineMap map, ValueRange operands,
     if (dim != dimPos.end()) {
       replacement = getAffineDimExpr(dim->second, mlirCtx);
     } else if (substitution && substitution->contains(operand)) {
-      FailureOr<AffineExpr> composed =
-          compose(substitution->lookup(operand), substitution);
+      AffineMap idMap =
+          AffineMap::get(0, 1, getAffineSymbolExpr(0, operand.getContext()));
+      FailureOr<SmallVector<AffineExpr>> composed = composeWithOpaque(
+          idMap, substitution->lookup(operand), substitution, opaqueValues);
       if (failed(composed))
         return failure();
-      replacement = *composed;
+      replacement = (*composed)[0];
     } else {
       auto param = paramPos.find(operand);
       if (param == paramPos.end()) {
@@ -1531,6 +1547,174 @@ LoopDomain::getAffs(ArrayRef<AffineExpr> exprs) {
     return failure();
   }
   return affs;
+}
+
+// Drop bound expressions another expression makes redundant: an upper bound
+// min(a, b) where b >= a whenever the loop has at least one iteration under
+// a is min(a), and a lower bound max is its dual. Bound operands are composed
+// through `LoopDomain` so div/rem/shift/unsigned-cast ops are only expanded
+// when their operand signs are proven on the active bound domain.
+static std::optional<std::pair<AffineMap, SmallVector<int32_t>>>
+pruneBoundMap(LoopDomain &domain, AffineMap map, ValueRange operands,
+              ArrayRef<int32_t> groups, AffineMap otherMap,
+              ValueRange otherOperands, ArrayRef<int32_t> otherGroups,
+              bool isUpper) {
+  auto composedMap = domain.compose(map, operands);
+  if (failed(composedMap))
+    return std::nullopt;
+  auto composedOther = domain.compose(otherMap, otherOperands);
+
+  SmallVector<AffineExpr> keptExprs;
+  SmallVector<int32_t> keptGroups;
+  bool changed = false;
+  unsigned start = 0;
+  unsigned otherStart = 0;
+  for (unsigned g = 0; g < groups.size(); ++g) {
+    unsigned size = groups[g];
+    unsigned otherSize = otherGroups[g];
+    ArrayRef<AffineExpr> origGroup = map.getResults().slice(start, size);
+    ArrayRef<AffineExpr> compGroup =
+        ArrayRef<AffineExpr>(*composedMap).slice(start, size);
+    start += size;
+    unsigned curOtherStart = otherStart;
+    otherStart += otherSize;
+
+    if (size <= 1) {
+      for (AffineExpr expr : origGroup)
+        keptExprs.push_back(expr);
+      keptGroups.push_back(size);
+      continue;
+    }
+
+    SmallVector<bool> kept(size, true);
+    for (unsigned j = 0; j < size; ++j) {
+      for (unsigned i = 0; i < size; ++i) {
+        if (i == j || !kept[i])
+          continue;
+        bool redundant = false;
+        auto baseAffs = domain.getAffs({compGroup[i], compGroup[j]});
+        if (succeeded(baseAffs)) {
+          isl_set *fails = isUpper
+                               ? isl_aff_lt_set(isl_aff_copy((*baseAffs)[1]),
+                                                isl_aff_copy((*baseAffs)[0]))
+                               : isl_aff_gt_set(isl_aff_copy((*baseAffs)[1]),
+                                                isl_aff_copy((*baseAffs)[0]));
+          redundant = domain.emptyOnDomain(fails);
+          isl_aff_free((*baseAffs)[0]);
+          isl_aff_free((*baseAffs)[1]);
+        }
+        // Dropping `origGroup[j]` in favor of `origGroup[i]` only affects
+        // points where the loop executes under `origGroup[i]`, i.e. where
+        // every opposite-side bound is strictly ordered against `compGroup[i]`.
+        // Re-composing `origGroup[j]` under that active subdomain allows
+        // proving non-negativity of div/rem operands (e.g. `(n + 255) / 256`
+        // under `0 < n`).
+        if (!redundant && succeeded(composedOther) && otherSize > 0) {
+          ArrayRef<AffineExpr> otherGroup =
+              ArrayRef<AffineExpr>(*composedOther)
+                  .slice(curOtherStart, otherSize);
+          auto affI = domain.getAffs({compGroup[i]});
+          if (succeeded(affI)) {
+            isl_set *savedSet = isl_set_copy(domain.set);
+            unsigned savedParams = isl_set_dim(savedSet, isl_dim_param);
+            bool narrowed = false;
+            for (AffineExpr otherExpr : otherGroup) {
+              auto otherAff = domain.getAffs({otherExpr});
+              if (failed(otherAff))
+                continue;
+              isl_set *active =
+                  isUpper ? isl_aff_lt_set(isl_aff_copy((*otherAff)[0]),
+                                           isl_aff_copy((*affI)[0]))
+                          : isl_aff_lt_set(isl_aff_copy((*affI)[0]),
+                                           isl_aff_copy((*otherAff)[0]));
+              domain.set = isl_set_intersect(domain.set, active);
+              isl_aff_free((*otherAff)[0]);
+              narrowed = true;
+            }
+            isl_aff_free((*affI)[0]);
+            if (narrowed) {
+              AffineMap singleJ = AffineMap::get(
+                  map.getNumDims(), map.getNumSymbols(), origGroup[j]);
+              auto recompJ = domain.compose(singleJ, operands);
+              if (succeeded(recompJ)) {
+                auto pairAffs = domain.getAffs({compGroup[i], (*recompJ)[0]});
+                if (succeeded(pairAffs)) {
+                  isl_set *fails =
+                      isUpper ? isl_aff_lt_set(isl_aff_copy((*pairAffs)[1]),
+                                               isl_aff_copy((*pairAffs)[0]))
+                              : isl_aff_gt_set(isl_aff_copy((*pairAffs)[1]),
+                                               isl_aff_copy((*pairAffs)[0]));
+                  redundant = domain.emptyOnDomain(fails);
+                  isl_aff_free((*pairAffs)[0]);
+                  isl_aff_free((*pairAffs)[1]);
+                }
+              }
+            }
+            unsigned curParams = isl_set_dim(domain.set, isl_dim_param);
+            if (curParams > savedParams)
+              savedSet = isl_set_add_dims(savedSet, isl_dim_param,
+                                          curParams - savedParams);
+            isl_set_free(domain.set);
+            domain.set = savedSet;
+          }
+        }
+        if (redundant) {
+          kept[j] = false;
+          break;
+        }
+      }
+    }
+    unsigned keptCount = 0;
+    for (unsigned j = 0; j < size; ++j) {
+      if (!kept[j])
+        continue;
+      keptExprs.push_back(origGroup[j]);
+      keptCount++;
+    }
+    keptGroups.push_back(keptCount);
+    changed |= keptCount != size;
+  }
+  if (!changed)
+    return std::nullopt;
+  return std::make_pair(AffineMap::get(map.getNumDims(), map.getNumSymbols(),
+                                       keptExprs, map.getContext()),
+                        std::move(keptGroups));
+}
+
+LogicalResult pruneParallelBounds(IslAnalysis &islAnalysis,
+                                  affine::AffineParallelOp op,
+                                  RewriterBase &rewriter) {
+  LoopDomain domain(islAnalysis.getCtx(), op, /*allowEmptyEnclosing=*/true);
+  if (!domain)
+    return failure();
+  SmallVector<int32_t> lowerGroups(
+      op.getLowerBoundsGroups().getValues<int32_t>());
+  SmallVector<int32_t> upperGroups(
+      op.getUpperBoundsGroups().getValues<int32_t>());
+  auto lower = pruneBoundMap(
+      domain, op.getLowerBoundsMap(), op.getLowerBoundsOperands(), lowerGroups,
+      op.getUpperBoundsMap(), op.getUpperBoundsOperands(), upperGroups,
+      /*isUpper=*/false);
+  AffineMap activeLowerMap = lower ? lower->first : op.getLowerBoundsMap();
+  ArrayRef<int32_t> activeLowerGroups =
+      lower ? ArrayRef<int32_t>(lower->second) : ArrayRef<int32_t>(lowerGroups);
+  auto upper =
+      pruneBoundMap(domain, op.getUpperBoundsMap(), op.getUpperBoundsOperands(),
+                    upperGroups, activeLowerMap, op.getLowerBoundsOperands(),
+                    activeLowerGroups, /*isUpper=*/true);
+  if (!lower && !upper)
+    return failure();
+  rewriter.modifyOpInPlace(op, [&] {
+    if (lower) {
+      op.setLowerBoundsMapAttr(AffineMapAttr::get(lower->first));
+      op.setLowerBoundsGroupsAttr(rewriter.getI32TensorAttr(lower->second));
+    }
+    if (upper) {
+      op.setUpperBoundsMapAttr(AffineMapAttr::get(upper->first));
+      op.setUpperBoundsGroupsAttr(rewriter.getI32TensorAttr(upper->second));
+    }
+  });
+  return success();
 }
 
 // The points where `lhs pred rhs` holds; isl compares integers, so an
