@@ -467,6 +467,9 @@ bool mayWriteTo(Operation *op, Value val, bool ignoreBarrier) {
   if (ignoreBarrier && isa<enzymexla::BarrierOp>(op))
     return false;
 
+  if (isa<LLVM::AssumeOp>(op))
+    return false;
+
   // If the op has memory effects, try to characterize them to see if the op
   // is trivially dead here.
   if (auto effectInterface = dyn_cast<MemoryEffectOpInterface>(op)) {
@@ -1383,6 +1386,9 @@ bool mayReadFrom(Operation *op, Value val) {
     }
     return false;
   }
+
+  if (isa<LLVM::AssumeOp>(op))
+    return false;
 
   // If the op has memory effects, try to characterize them to see if the op
   // is trivially dead here.

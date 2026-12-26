@@ -4296,7 +4296,7 @@ struct PrepMergeNestedAffineParallelLoops
         innerOp = innerOp2;
         continue;
       }
-      if (isMemoryEffectFree(&op)) {
+      if (isMemoryEffectFree(&op) || isa<LLVM::AssumeOp>(&op)) {
         if (!isa<affine::AffineYieldOp>(&op))
           toMove.push_back(&op);
         continue;
@@ -10586,7 +10586,7 @@ static bool isLoopMemoryParallel(AffineForOp forOp,
     } else if (auto load = dyn_cast<memref::LoadOp>(op)) {
       if (!isLocallyDefined(load.getMemRef(), forOp))
         opaqueReads.push_back(load);
-    } else if (!isStructural(op) &&
+    } else if (!isStructural(op) && !isa<LLVM::AssumeOp>(op) &&
                !hasSingleEffect<MemoryEffects::Allocate>(op) &&
                !isMemoryEffectFree(op)) {
       // Alloc-like ops inside `forOp` are fine (they don't impact
@@ -11043,7 +11043,7 @@ isLoopMemoryLockStepExecutable(AffineForOp forOp,
       if (!isLocallyDefined(writeOp.getMemRef(), forOp))
         loadAndStoreOps.push_back(op);
     } else if (!isa<AffineForOp, AffineYieldOp, AffineIfOp, scf::IfOp,
-                    scf::YieldOp>(op)) {
+                    scf::YieldOp, LLVM::AssumeOp>(op)) {
       if (!isReadNone(op))
         return WalkResult::interrupt();
       onlyThoseEffects &= isMemoryEffectFree(op);
