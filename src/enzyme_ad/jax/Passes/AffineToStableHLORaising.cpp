@@ -4195,59 +4195,27 @@ static DenseElementsAttr constantGlobalInitializer(LLVM::AddressOfOp addr) {
   return dense;
 }
 
-static bool canBuildDynamicBitcastShape(RankedTensorType curTy,
-                                        RankedTensorType targetTy,
-                                        int64_t ratio, bool widening) {
-  int64_t rank = targetTy.getRank();
-  if (curTy.getRank() != rank || rank == 0)
-    return false;
-  for (int64_t i = 0; i + 1 < rank; ++i) {
-    if (!targetTy.isDynamicDim(i) &&
-        curTy.getDimSize(i) != targetTy.getDimSize(i))
-      return false;
-  }
-  int64_t last = rank - 1;
-  if (!targetTy.isDynamicDim(last)) {
-    if (curTy.isDynamicDim(last))
-      return false;
-    int64_t curLast = curTy.getDimSize(last);
-    int64_t targetLast = targetTy.getDimSize(last);
-    if (widening ? (curLast % ratio != 0 || curLast / ratio != targetLast)
-                 : (targetLast % ratio != 0 || targetLast / ratio != curLast))
-      return false;
-  } else if (widening && !curTy.isDynamicDim(last) &&
-             curTy.getDimSize(last) % ratio != 0) {
-    return false;
-  }
-  return true;
+// The bit width at which stablehlo.bitcast_convert reinterprets an element.
+static int64_t bitcastWidth(Type elemTy) {
+  if (auto complexTy = dyn_cast<ComplexType>(elemTy))
+    return 2 * complexTy.getElementType().getIntOrFloatBitWidth();
+  return elemTy.getIntOrFloatBitWidth();
 }
 
-static Value buildDynamicBitcastShape(OpBuilder &builder, Location loc,
-                                      Value cur, int64_t rank, int64_t ratio,
-                                      bool widening) {
-  int64_t last = rank - 1;
-  SmallVector<Value> vals;
-  vals.reserve(rank + (widening ? 1 : 0));
-  for (int64_t i = 0; i < rank; ++i) {
-    Value val = stablehlo::GetDimensionSizeOp::create(builder, loc, cur, i);
-    if (i == last) {
-      auto cst = arith::ConstantOp::create(
-          builder, loc, val.getType(),
-          cast<ElementsAttr>(makeAttr(val.getType(), ratio)));
-      if (widening)
-        val = stablehlo::DivOp::create(builder, loc, val, cst);
-      else
-        val = stablehlo::MulOp::create(builder, loc, val, cst);
-    }
-    val = stablehlo::ReshapeOpCreate(builder, loc, val, ArrayRef<int64_t>{1});
-    vals.push_back(val);
-  }
-  if (widening) {
-    Type i32Ty = vals.back().getType();
-    vals.push_back(arith::ConstantOp::create(
-        builder, loc, i32Ty, cast<ElementsAttr>(makeAttr(i32Ty, ratio))));
-  }
-  return stablehlo::ConcatenateOpCreate(builder, loc, vals, 0);
+// The bytes spanned by the static dimensions of `ty` when each element takes
+// `elemBytes`; nullopt when that overflows.
+static std::optional<int64_t> staticSizeInBytes(RankedTensorType ty,
+                                                int64_t elemBytes) {
+  int64_t bytes = elemBytes;
+  for (int64_t dim : ty.getShape())
+    if (!ShapedType::isDynamic(dim) && llvm::MulOverflow(bytes, dim, bytes))
+      return std::nullopt;
+  return bytes;
+}
+
+// Whether one of two sizes is a nonzero multiple of the other.
+static bool isWholeRatio(int64_t a, int64_t b) {
+  return a != 0 && b != 0 && (a % b == 0 || b % a == 0);
 }
 
 static LogicalResult
@@ -5887,178 +5855,85 @@ tryRaisingOpToStableHLO(Operation *op, IRMapping &mapping, OpBuilder &builder,
              << MT.getElementType();
     }
 
-    auto loc = rewriteLocation(p2m.getLoc(), pc.options.strip_llvm_debuginfo);
+    Location loc =
+        rewriteLocation(p2m.getLoc(), pc.options.strip_llvm_debuginfo);
     auto ty = RankedTensorType::get(MT.getShape(), MT.getElementType());
     auto inTy = cast<RankedTensorType>(input.getType());
+    Type inElemTy = inTy.getElementType();
+    Type outElemTy = ty.getElementType();
 
+    // Consecutive elements of a buffer are an alloc size apart.
     DataLayout dl = DataLayout::closest(op);
-
-    // Use alloc size (element stride in memory, not ABI alignment or packed
-    // store size): without an explicit dlti.dl_spec, MLIR's default ABI
-    // alignment for i64 is 4 bytes (which would misclassify f32 <-> i64 as
-    // equal-sized), while padded types like i24/f80 have alloc size > store
-    // size.
-    uint64_t outBytes = dl.getTypeAllocSize(ty.getElementType());
-    uint64_t inBytes = dl.getTypeAllocSize(inTy.getElementType());
-    uint64_t outBits = dl.getTypeSizeInBits(ty.getElementType());
-    uint64_t inBits = dl.getTypeSizeInBits(inTy.getElementType());
-    constexpr uint64_t kMaxElemBytes =
-        static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) / 8;
-    if (outBytes == 0 || inBytes == 0 || outBits == 0 || inBits == 0 ||
-        outBytes > kMaxElemBytes || inBytes > kMaxElemBytes)
+    int64_t inElemBytes = dl.getTypeAllocSize(inElemTy);
+    int64_t outElemBytes = dl.getTypeAllocSize(outElemTy);
+    std::optional<int64_t> inBytes = staticSizeInBytes(inTy, inElemBytes);
+    std::optional<int64_t> outBytes = staticSizeInBytes(ty, outElemBytes);
+    if (!inBytes || !outBytes)
       return failure();
 
     // A view of a static tensor holds a known number of elements: size its
     // one dynamic dimension from that instead of reading it back at runtime.
-    if (inTy.hasStaticShape() && !ty.hasStaticShape() &&
-        llvm::count(ty.getShape(), ShapedType::kDynamic) == 1) {
-      int64_t totalBytes = 0;
-      int64_t known = 1;
-      int64_t denom = 0;
-      bool overflow = llvm::MulOverflow(
-          inTy.getNumElements(), static_cast<int64_t>(inBytes), totalBytes);
-      for (int64_t d : ty.getShape()) {
-        if (d != ShapedType::kDynamic)
-          overflow |= llvm::MulOverflow(known, d, known);
-      }
-      overflow |=
-          llvm::MulOverflow(static_cast<int64_t>(outBytes), known, denom);
-      if (!overflow && denom > 0 && totalBytes % denom == 0) {
-        SmallVector<int64_t> shape(ty.getShape());
-        *llvm::find(shape, ShapedType::kDynamic) = totalBytes / denom;
-        ty = RankedTensorType::get(shape, ty.getElementType());
-      }
+    if (inTy.hasStaticShape() && ty.getNumDynamicDims() == 1 &&
+        *outBytes != 0 && *inBytes % *outBytes == 0) {
+      SmallVector<int64_t> shape(ty.getShape());
+      *llvm::find(shape, ShapedType::kDynamic) = *inBytes / *outBytes;
+      ty = RankedTensorType::get(shape, outElemTy);
+      outBytes = inBytes;
     }
 
-    // stablehlo.bitcast_convert cannot convert between real and complex types,
-    // and assumes packed complex elements (2 * component bitwidth).
-    if (isa<ComplexType>(inTy.getElementType()) !=
-        isa<ComplexType>(ty.getElementType()))
-      return failure();
-    if (auto c = dyn_cast<ComplexType>(inTy.getElementType());
-        c && inBits != 2 * dl.getTypeSizeInBits(c.getElementType()))
-      return failure();
-    if (auto c = dyn_cast<ComplexType>(ty.getElementType());
-        c && outBits != 2 * dl.getTypeSizeInBits(c.getElementType()))
+    // The view must span the buffer. Static sizes are compared here; with one
+    // dynamic dimension on each side they may differ by a whole ratio, which
+    // the reshape applies at runtime.
+    int64_t numInDynamic = inTy.getNumDynamicDims();
+    int64_t numOutDynamic = ty.getNumDynamicDims();
+    if (numInDynamic != numOutDynamic || numOutDynamic > 1 ||
+        (numOutDynamic == 0 ? *inBytes != *outBytes
+                            : !isWholeRatio(*inBytes, *outBytes)))
       return failure();
 
-    if (inTy.hasStaticShape() && ty.hasStaticShape()) {
-      int64_t inTotalBytes = 0;
-      int64_t outTotalBytes = 0;
-      if (llvm::MulOverflow(inTy.getNumElements(),
-                            static_cast<int64_t>(inBytes), inTotalBytes) ||
-          llvm::MulOverflow(ty.getNumElements(), static_cast<int64_t>(outBytes),
-                            outTotalBytes) ||
-          inTotalBytes != outTotalBytes)
-        return failure();
-    }
-
-    // In memory, i1 occupies one byte (alloc size 1, bitwidth 1). Normalize
-    // i1 endpoints to/from i8 via stablehlo.convert so cross-width bitcasts
-    // operate on byte-packed types matching memory layout.
-    uint64_t inSizeInMem = 8 * inBytes;
-    uint64_t outSizeInMem = 8 * outBytes;
-    bool inIsByteBool = inTy.getElementType().isInteger(1) && inBytes == 1;
-    bool outIsByteBool = ty.getElementType().isInteger(1) && outBytes == 1;
-    bool convertInBool = inIsByteBool && !outIsByteBool;
-    bool convertOutBool = outIsByteBool && !inIsByteBool;
-
-    RankedTensorType curTy =
-        convertInBool ? inTy.clone(builder.getIntegerType(8)) : inTy;
-    RankedTensorType targetTy =
-        convertOutBool ? ty.clone(builder.getIntegerType(8)) : ty;
-    uint64_t inSize = convertInBool ? 8 : inBits;
-    uint64_t outSize = convertOutBool ? 8 : outBits;
-
-    // Other sub-byte or padded types (e.g. i4, i24, f80) cannot be
-    // reinterpreted across widths by bitcast_convert without changing their
-    // memory packing.
-    if ((inSize != inSizeInMem || outSize != outSizeInMem) &&
-        !(inSize == outSize && inSizeInMem == outSizeInMem))
+    // stablehlo.bitcast_convert reinterprets elements at their bit width, which
+    // is how the buffer holds them unless they are padded. A byte-sized i1 is
+    // 0 or 1 and converts to and from i8; any other padded element can only be
+    // viewed as a type of the same layout.
+    Type i8Ty = builder.getI8Type();
+    bool convertIn =
+        inElemTy != outElemTy && inElemTy.isInteger(1) && inElemBytes == 1;
+    bool convertOut =
+        inElemTy != outElemTy && outElemTy.isInteger(1) && outElemBytes == 1;
+    Type fromElemTy = convertIn ? i8Ty : inElemTy;
+    Type toElemTy = convertOut ? i8Ty : outElemTy;
+    int64_t fromBits = bitcastWidth(fromElemTy);
+    int64_t toBits = bitcastWidth(toElemTy);
+    bool sameLayout = fromBits == toBits && inElemBytes == outElemBytes;
+    bool unpadded = fromBits == 8 * inElemBytes && toBits == 8 * outElemBytes;
+    if (isa<ComplexType>(fromElemTy) != isa<ComplexType>(toElemTy) ||
+        !(sameLayout || unpadded) || !isWholeRatio(inElemBytes, outElemBytes))
       return failure();
+    int64_t ratio = std::max(inElemBytes, outElemBytes) /
+                    std::min(inElemBytes, outElemBytes);
 
-    // Validate all shape/ratio preconditions before emitting any ops so a
-    // failed raising leaves no orphaned IR behind.
-    int64_t ratio = 1;
-    if (outSizeInMem == inSizeInMem) {
-      if (curTy.getShape() != targetTy.getShape() &&
-          (!curTy.hasStaticShape() || !targetTy.hasStaticShape()))
-        return failure();
+    // A wider element takes `ratio` narrower ones along a trailing dimension,
+    // which bitcast_convert folds away; a narrower one adds that dimension.
+    Value res = input;
+    if (convertIn)
+      res = stablehlo::ConvertOp::create(builder, loc, inTy.clone(i8Ty), res);
+    if (outElemBytes > inElemBytes) {
+      SmallVector<int64_t> shape(ty.getShape());
+      shape.push_back(ratio);
+      res = stablehlo::ReshapeOpCreate(builder, loc, res, shape);
+      res = stablehlo::BitcastConvertOp::create(builder, loc,
+                                                ty.clone(toElemTy), res);
     } else {
-      bool widening = outSize > inSize;
-      uint64_t big = widening ? outSize : inSize;
-      uint64_t small = widening ? inSize : outSize;
-      if (big % small != 0)
-        return failure();
-      ratio = static_cast<int64_t>(big / small);
-      if (targetTy.hasStaticShape()) {
-        if (!curTy.hasStaticShape())
-          return failure();
-      } else if (!canBuildDynamicBitcastShape(curTy, targetTy, ratio,
-                                              widening)) {
-        return failure();
-      }
-    }
-
-    Value cur = input;
-    if (convertInBool)
-      cur = stablehlo::ConvertOp::create(builder, loc, curTy, cur);
-
-    Value res;
-    if (outSizeInMem == inSizeInMem) {
-      // Keep bitcast_convert on equal element types when no i1<->i8 convert
-      // ran, matching existing constant-global view lowering.
-      if (curTy.getElementType() != targetTy.getElementType() ||
-          (!convertInBool && !convertOutBool)) {
+      SmallVector<int64_t> shape(inTy.getShape());
+      if (outElemBytes < inElemBytes)
+        shape.push_back(ratio);
+      // Between i1 and i8 the conversion is all there is to do.
+      if (fromElemTy != toElemTy || inElemTy == outElemTy)
         res = stablehlo::BitcastConvertOp::create(
-            builder, loc, curTy.clone(targetTy.getElementType()), cur);
-      } else {
-        res = cur;
-      }
-      if (curTy.getShape() != targetTy.getShape())
-        res =
-            stablehlo::ReshapeOpCreate(builder, loc, res, targetTy.getShape());
-    } else if (outSize < inSize) {
-      SmallVector<int64_t> bitcastShape(curTy.getShape().begin(),
-                                        curTy.getShape().end());
-      bitcastShape.push_back(ratio);
-      res = stablehlo::BitcastConvertOp::create(
-          builder, loc,
-          RankedTensorType::get(bitcastShape, targetTy.getElementType()), cur);
-      if (targetTy.hasStaticShape()) {
-        res =
-            stablehlo::ReshapeOpCreate(builder, loc, res, targetTy.getShape());
-      } else {
-        Value idxs = buildDynamicBitcastShape(builder, loc, cur,
-                                              targetTy.getRank(), ratio,
-                                              /*widening=*/false);
-        res = stablehlo::DynamicReshapeOp::create(builder, loc, targetTy, res,
-                                                  idxs);
-      }
-    } else {
-      SmallVector<int64_t> reshapeDims(targetTy.getShape().begin(),
-                                       targetTy.getShape().end());
-      reshapeDims.push_back(ratio);
-      Value reshaped;
-      if (targetTy.hasStaticShape()) {
-        reshaped = stablehlo::ReshapeOpCreate(builder, loc, cur, reshapeDims);
-      } else {
-        Value idxs = buildDynamicBitcastShape(builder, loc, cur,
-                                              targetTy.getRank(), ratio,
-                                              /*widening=*/true);
-        reshaped = stablehlo::DynamicReshapeOp::create(
-            builder, loc,
-            RankedTensorType::get(reshapeDims, curTy.getElementType()), cur,
-            idxs);
-      }
-      res =
-          stablehlo::BitcastConvertOp::create(builder, loc, targetTy, reshaped);
+            builder, loc, RankedTensorType::get(shape, toElemTy), res);
+      res = stablehlo::ReshapeOpCreate(builder, loc, res, ty.getShape());
     }
-
-    // LLVM stores i1 zero-extended to {0, 1} and loads i1 as trunc nuw
-    // (non-zero padding bits are poison), so stablehlo.convert (x != 0)
-    // agrees on {0, 1} and validly refines poison otherwise.
-    if (convertOutBool)
+    if (convertOut)
       res = stablehlo::ConvertOp::create(builder, loc, ty, res);
 
     mapping.map(result, res);
