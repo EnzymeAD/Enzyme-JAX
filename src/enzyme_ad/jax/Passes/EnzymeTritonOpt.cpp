@@ -12,6 +12,7 @@
 #if ENZYME_JAX_ENABLE_TRITON
 #include "Enzyme/MLIR/Dialect/Ops.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
@@ -1268,6 +1269,12 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
       return failure();
     // Expose full tiles and unreachable tail branches to the regular folds.
     if (!options.gradientGrid.empty()) {
+      // Collapse early exits exposed by launch bounds before the single-block
+      // writer analysis examines stores and atomics.
+      if (!fn.getBody().hasOneBlock()) {
+        cf::CondBranchOp::getCanonicalizationPatterns(patterns, fn.getContext());
+        cf::BranchOp::getCanonicalizationPatterns(patterns, fn.getContext());
+      }
       IRRewriter rewriter(fn.getContext());
       for (auto [mask, value] : enzyme::getTritonConstantMasks(
                fn, options.gradientGrid, options.gradientConstants)) {
