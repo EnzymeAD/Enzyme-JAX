@@ -1519,7 +1519,9 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     // Inspect gradient contributions before the writer proof turns an
     // atomic add into a store. The greedy pass cleans up the bypassed casts.
     if (options.tensorCoreReduce && !options.gradientArgs.empty())
-      enzyme::narrowTritonAtomicDots(fn, options.gradientArgs);
+      enzyme::narrowTritonAtomicDots(fn, options.gradientArgs,
+                                     options.narrowCarriedDotInputs,
+                                     options.narrowNegatedDotInputs);
     if (failed(applyPatternsGreedily(fn, std::move(patterns), config)))
       return fn.emitError("enzyme-triton-opt did not converge");
     // Replay first. Cross-program reductions can reread immutable tiles,
@@ -1647,6 +1649,8 @@ struct EnzymeTritonOptPass final
     options.columnTiles = columnTiles;
     options.fp32AtomicFtz = fp32AtomicFtz;
     options.tensorCoreReduce = tensorCoreReduce;
+    options.narrowCarriedDotInputs = narrowCarriedDotInputs;
+    options.narrowNegatedDotInputs = narrowNegatedDotInputs;
     options.scheduleLoopLoads = scheduleLoopLoads;
     options.detachSoftmaxShift = detachSoftmaxShift;
 

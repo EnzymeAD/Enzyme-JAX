@@ -29,7 +29,9 @@ void addFoldExpandedSum(RewritePatternSet &patterns,
                         PatternBenefit benefit = 1);
 void addDetachSoftmaxShift(RewritePatternSet &patterns,
                            PatternBenefit benefit = 1);
-void narrowTritonAtomicDots(triton::FuncOp fn, ArrayRef<int64_t> gradientArgs);
+void narrowTritonAtomicDots(triton::FuncOp fn, ArrayRef<int64_t> gradientArgs,
+                            bool narrowCarriedDotInputs,
+                            bool narrowNegatedDotInputs);
 void addTensorCoreReduce(RewritePatternSet &patterns, StringRef function,
                          PatternBenefit benefit = 1);
 void addStoreZeroedGradient(RewritePatternSet &patterns, StringRef function,
