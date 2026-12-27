@@ -2261,6 +2261,45 @@ namespace {
 
 using Options = enzyme::EnzymeTritonOptPassOptions;
 
+// Elide the clear of a disposable vector seed in a rolled recurrence.
+// Run after load grouping. A grouped loop has several seed uses and a
+// different load schedule. Cross-program accumulations also benefit from
+// letting the backend schedule normal loads around the atomics.
+static void removeLoopSeedClears(tt::FuncOp fn, const Options &opts) {
+  for (auto loop : fn.getBody().front().getOps<scf::ForOp>()) {
+    auto *body = loop.getBody();
+    if (!body->getOps<tt::AtomicRMWOp>().empty() ||
+        !body->getOps<tt::AtomicCASOp>().empty())
+      continue;
+    for (auto barrier : body->getOps<gpu::BarrierOp>()) {
+      auto read = dyn_cast_or_null<tt::LoadOp>(barrier->getPrevNode());
+      auto clear = dyn_cast_or_null<tt::StoreOp>(barrier->getNextNode());
+      if (!read || !clear || read.getIsVolatile() ||
+          read.getCachePolicyAttr() ||
+          !clear->hasAttr(enzyme::triton_detail::deadSeedClear) ||
+          !matchPattern(clear.getValue(), m_PosZeroFloat()) ||
+          read.getPtr() != clear.getPtr() || read.getMask() != clear.getMask())
+        continue;
+      auto row = dyn_cast<RankedTensorType>(read.getType());
+      auto arg = dyn_cast<BlockArgument>(pointerRoot(read.getPtr()));
+      if (!row || row.getRank() != 1 || !arg ||
+          arg.getOwner() != &fn.getBody().front() ||
+          !llvm::is_contained(opts.gradientArgs, arg.getArgNumber()) ||
+          findInvalidUse(
+              arg, [&](Operation *op) { return op == read || op == clear; }) ||
+          !enzyme::areDisjointTritonLoads({read}, arg, opts.gradientGrid,
+                                          opts.gradientConstants))
+        continue;
+
+      // Once the store is gone the read can move much closer to its
+      // first use. Pin it to its original side of the barrier to hide
+      // load latency. The barrier can still order unrelated accesses.
+      read.setIsVolatile(true);
+      clear.erase();
+    }
+  }
+}
+
 // Wide division and remainder are expensive when an exact launch dimension
 // survives as a runtime value. Resolve each divisor once, after the ownership
 // and tape proofs have finished matching the original address expressions.
@@ -2500,6 +2539,8 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     // independent loads. Unrolling earlier obscures the paired sweeps.
     if (options.scheduleLoopLoads && knownAccesses)
       enzyme::scheduleTritonLoopLoads(fn, options);
+    if (options.cudaAtomicAdd && knownAccesses)
+      removeLoopSeedClears(fn, options);
     return success();
   };
 
