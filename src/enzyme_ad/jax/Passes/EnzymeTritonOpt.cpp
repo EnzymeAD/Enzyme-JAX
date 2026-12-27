@@ -1283,10 +1283,28 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
           options.gradientConstants, options.zeroedArgs, immutable,
           options.cudaAtomicAdd);
     }
+    // Splitting has finished changing which elements are written. Prove
+    // coverage before gradient motion, which preserves that set and can
+    // introduce a read of a value written earlier in the same program.
+    if (knownAccesses && !options.zeroedArgs.empty() &&
+        hasOnlyKnownAccesses(fn, /*checkLoads=*/true)) {
+      for (int64_t i : options.zeroedArgs) {
+        SmallVector<tt::StoreOp> stores;
+        auto arg = fn.getArgument(i);
+        if (findInvalidUse<tt::StoreOp>(arg, &stores))
+          continue;
+        if (auto count = enzyme::getTritonWrittenElements(
+                stores, arg, options.gradientGrid, options.gradientConstants))
+          fn.setArgAttr(i, "enzyme.written_elements",
+                        Builder(fn.getContext()).getI64IntegerAttr(*count));
+      }
+    }
     RewritePatternSet reductions(module.getContext());
     // A single-writer atomic has now become a plain gradient store.
-    if (knownAccesses)
+    if (knownAccesses) {
+      enzyme::triton_detail::addReduceStateAdjoint(reductions, options);
       reductions.add<MoveGradientToForward>(module.getContext(), options);
+    }
     if (options.tensorCoreReduce) {
       enzyme::addTensorCoreReduce(reductions, fn.getName());
       // Widening a half-precision carry can expose another FP32 row sum.
@@ -1302,24 +1320,7 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     if (!fn || fn.isExternal())
       return module.emitError("expected a defined tt.func named '")
              << options.function << "'";
-    if (failed(run(fn)))
-      return failure();
-    // Inspect the final stores, including the ones created by splitting
-    // a reduction. Exclusive writers alone do not prove full coverage.
-    if (!options.gradientGrid.empty() && !options.zeroedArgs.empty() &&
-        fn.getBody().hasOneBlock() && hasOnlyKnownAccesses(fn, true)) {
-      for (int64_t i : options.zeroedArgs) {
-        SmallVector<tt::StoreOp> stores;
-        auto arg = fn.getArgument(i);
-        if (findInvalidUse<tt::StoreOp>(arg, &stores))
-          continue;
-        if (auto count = enzyme::getTritonWrittenElements(
-                stores, arg, options.gradientGrid, options.gradientConstants))
-          fn.setArgAttr(i, "enzyme.written_elements",
-                        Builder(fn.getContext()).getI64IntegerAttr(*count));
-      }
-    }
-    return success();
+    return run(fn);
   }
 
   if (!options.gradientArgs.empty() || !options.gradientGrid.empty() ||
