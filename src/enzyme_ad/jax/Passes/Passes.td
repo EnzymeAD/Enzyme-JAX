@@ -1918,6 +1918,11 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     a seed load, barrier, zeroing store and optional widening cast across
     independent pure computation containing a dot. This shortens the seed's
     lifetime while preserving the order of all memory effects and barriers.
+    In a rolled CUDA loop, a disjoint, disposable matrix seed can also
+    be borrowed. For a pipelined loop with rounded products, schedule
+    seed-only products and the recurrence before output-only products,
+    narrowing each product at its definition. Preserve the order of the
+    stores and all barriers.
 
     With multiple stages, group independent loads from consecutive iterations
     of a recurrent loop. Require disjoint arguments, state-independent

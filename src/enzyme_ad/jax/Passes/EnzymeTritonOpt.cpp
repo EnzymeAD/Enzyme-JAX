@@ -2487,10 +2487,117 @@ namespace {
 
 using Options = enzyme::EnzymeTritonOptPassOptions;
 
-// Elide the clear of a disposable vector seed in a rolled recurrence.
+// In a matrix recurrence, a seed-only product and the next iteration's
+// state can be independent of several output-only products. Issue the
+// seed path first, then the recurrence, leaving output-only products
+// close to their stores. Narrow each product immediately. Do not cross
+// a read, a barrier, another effect or an unrecognized region.
+static bool scheduleMatrixProducts(scf::ForOp loop, tt::LoadOp read,
+                                   tt::StoreOp clear) {
+  if (loop.getNumRegionIterArgs() != 1)
+    return false;
+  auto state = loop.getRegionIterArgs().front();
+  auto type = dyn_cast<RankedTensorType>(state.getType());
+  if (!type || type.getRank() != 2 || !type.getElementType().isF32())
+    return false;
+  Operation *yield = loop.getBody()->getTerminator();
+  SmallVector<tt::StoreOp> stores;
+  DenseSet<Operation *> local;
+  DenseSet<Value> fromSeed{read.getResult()}, fromState{state};
+  for (Operation *op = clear->getNextNode(); op != yield;
+       op = op->getNextNode()) {
+    if (auto store = dyn_cast<tt::StoreOp>(op)) {
+      stores.push_back(store);
+      continue;
+    }
+    if (op->getNumRegions() || !isPure(op))
+      return false;
+    if (isa<tt::DotOp>(op)) {
+      if (!op->hasOneUse() || !isa<arith::TruncFOp>(*op->user_begin()))
+        return false;
+    }
+    local.insert(op);
+    for (auto *path : {&fromSeed, &fromState})
+      if (llvm::any_of(op->getOperands(),
+                       [&](Value v) { return path->contains(v); }))
+        path->insert(op->result_begin(), op->result_end());
+  }
+
+  // Discover dependences in priority order but change only the order
+  // of pure arithmetic. In particular, the stores stay in source order.
+  SmallVector<Operation *> products;
+  DenseSet<Operation *> visited;
+  auto collect = [&](auto &&self, Value val) -> void {
+    auto *op = val.getDefiningOp();
+    if (!local.contains(op) || !visited.insert(op).second)
+      return;
+    for (Value v : op->getOperands())
+      self(self, v);
+    if (isa<tt::DotOp>(op))
+      products.push_back(*op->user_begin());
+  };
+  for (auto store : stores)
+    if (fromSeed.contains(store.getValue()) &&
+        !fromState.contains(store.getValue()))
+      collect(collect, store.getValue());
+  if (products.empty())
+    return false;
+  auto independent = products.size();
+  collect(collect, yield->getOperand(0));
+  auto recurrent = products.size();
+  for (auto store : llvm::reverse(stores))
+    collect(collect, store.getValue());
+  if (recurrent == independent || recurrent == products.size())
+    return false;
+
+  llvm::SetVector<Operation *> order;
+  auto emit = [&](auto &&self, Operation *op) -> void {
+    if (!local.contains(op) || order.contains(op))
+      return;
+    for (Value operand : op->getOperands())
+      self(self, operand.getDefiningOp());
+    order.insert(op);
+  };
+  for (Operation *op : products)
+    emit(emit, op);
+  for (auto store : stores) {
+    for (Value operand : store->getOperands())
+      emit(emit, operand.getDefiningOp());
+    order.insert(store);
+  }
+  emit(emit, yield->getOperand(0).getDefiningOp());
+  if (order.size() != local.size() + stores.size())
+    return false;
+  for (Operation *op : order)
+    op->moveBefore(yield);
+
+  // Reuse the original rounded value for low-precision dot operands.
+  // Keeping an extend-truncate pair here can make the backend assign
+  // two separate live ranges to the same tile. Preserve the extension
+  // for consumers that actually use the wider type.
+  for (Operation *op : order) {
+    auto back = dyn_cast<arith::TruncFOp>(op);
+    if (!back || back.getRoundingmode())
+      continue;
+    auto up = back.getIn().getDefiningOp<arith::ExtFOp>();
+    auto tile = dyn_cast<RankedTensorType>(back.getType());
+    if (!up || up.getFastmathAttr() != back.getFastmathAttr() || !tile ||
+        tile.getRank() != 2 || tile.getEncoding() ||
+        up.getIn().getType() != tile ||
+        (!tile.getElementType().isF16() && !tile.getElementType().isBF16()) ||
+        !getElementTypeOrSelf(up.getType()).isF32())
+      continue;
+    back.getResult().replaceAllUsesWith(up.getIn());
+    back.erase();
+  }
+  return true;
+}
+
+// Elide the clear of a disposable seed in a rolled recurrence.
 // Run after load grouping. A grouped loop has several seed uses and a
-// different load schedule. Cross-program accumulations also benefit from
-// letting the backend schedule normal loads around the atomics.
+// different load schedule. For a matrix seed leave multi-stage loops
+// alone unless the products can be scheduled without keeping the seed
+// live across unrelated output work.
 static void removeLoopSeedClears(tt::FuncOp fn, const Options &opts) {
   for (auto loop : fn.getBody().front().getOps<scf::ForOp>()) {
     auto *body = loop.getBody();
@@ -2508,7 +2615,9 @@ static void removeLoopSeedClears(tt::FuncOp fn, const Options &opts) {
         continue;
       auto row = dyn_cast<RankedTensorType>(read.getType());
       auto arg = dyn_cast<BlockArgument>(pointerRoot(read.getPtr()));
-      if (!row || row.getRank() != 1 || !arg ||
+      bool matrix = row && row.getRank() == 2 && opts.tensorCoreReduce &&
+                    opts.scheduleLoopLoads;
+      if (!row || (!matrix && row.getRank() != 1) || !arg ||
           arg.getOwner() != &fn.getBody().front() ||
           !llvm::is_contained(opts.gradientArgs, arg.getArgNumber()) ||
           findInvalidUse(
@@ -2516,6 +2625,15 @@ static void removeLoopSeedClears(tt::FuncOp fn, const Options &opts) {
           !enzyme::areDisjointTritonLoads({read}, arg, opts.gradientGrid,
                                           opts.gradientConstants))
         continue;
+
+      if (matrix) {
+        auto depth = loop->getAttrOfType<IntegerAttr>("tt.num_stages");
+        auto stages = depth ? depth.getInt() : opts.scheduleLoopLoads;
+        if (stages > 1 && !scheduleMatrixProducts(loop, read, clear))
+          continue;
+        clear.erase();
+        continue;
+      }
 
       // Once the store is gone the read can move much closer to its
       // first use. Pin it to its original side of the barrier to hide
