@@ -815,6 +815,23 @@ private:
     auto type = op.getVal().getType();
     Location loc = op.getLoc();
     Value val = op.getVal();
+    // Start a vector accumulator load as soon as its address and mask
+    // are ready. The writer proof excludes conflicts within the loop.
+    // A barrier for a revisited tile still precedes the whole loop.
+    auto tile = dyn_cast<RankedTensorType>(type);
+    if (!fresh && tile && tile.getRank() == 1 &&
+        isa<scf::ForOp>(op->getParentOp())) {
+      Operation *last = op.getPtr().getDefiningOp();
+      if (last && last->getBlock() == op->getBlock()) {
+        if (Value mask = op.getMask()) {
+          Operation *def = mask.getDefiningOp();
+          if (def && def->getBlock() == op->getBlock() &&
+              last->isBeforeInBlock(def))
+            last = def;
+        }
+        rewriter.setInsertionPointAfter(last);
+      }
+    }
     Value zero =
         arith::ConstantOp::create(rewriter, loc, rewriter.getZeroAttr(type));
     if (fresh) {
@@ -822,6 +839,7 @@ private:
     } else {
       Value old = tt::LoadOp::create(rewriter, loc, op.getPtr(), op.getMask(),
                                      op.getMask() ? zero : Value());
+      rewriter.setInsertionPoint(op);
       val = roundedAdd(rewriter, loc, old, val, elem);
     }
     tt::StoreOp::create(rewriter, loc, op.getPtr(), val, op.getMask());

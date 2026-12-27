@@ -1857,8 +1857,10 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     and active tile elements before using a masked store. With cuda-atomic-add,
     successive top-level loops may revisit a tile owned by the same program.
     Synchronize before the later loop and use a masked load, non-contracting
-    add and store for revisited elements and prefilled gradients. BF16 requires
-    SM80 or later.
+    add and store for revisited elements and prefilled gradients. For
+    rank-one tiles in a loop, issue the old value load as soon as its
+    iteration-local pointer and mask are available. BF16 requires SM80
+    or later.
 
     For a write-only output whose outgoing shadow is explicitly dead, omit
     seed clears only if each clear follows a matching load and the seed reads
