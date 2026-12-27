@@ -24,6 +24,12 @@ getTritonRevisitedUpdates(ArrayRef<triton::AtomicRMWOp> updates,
                           BlockArgument base, ArrayRef<int64_t> grid,
                           ArrayRef<int64_t> gradientConstants);
 
+// Comparisons that are constant over the entire launch, including inactive
+// lanes. A grid upper bound suffices because the proof covers the whole box.
+SmallVector<std::pair<Value, bool>>
+getTritonConstantMasks(triton::FuncOp fn, ArrayRef<int64_t> grid,
+                       ArrayRef<int64_t> gradientConstants);
+
 // Resolve a positive upper bound using the same launch constants and
 // checked arithmetic as the write-conflict analysis.
 std::optional<int64_t>

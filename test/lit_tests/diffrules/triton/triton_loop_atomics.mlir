@@ -12,22 +12,23 @@
 // DUP: expected a unique i32 gradient constant at index 1
 
 // Two halves of an 8x8 tile, each visited in two reverse iterations.
-// The last chunk is masked. A gap of three would overlap a row.
+// Only the second half of the last chunk needs a mask (14 rows).
+// A gap of three would overlap a row.
 // STORE-LABEL: tt.func @tiles(
 // STORE: scf.for
 // STORE-NOT: tt.load
 // STORE-NOT: tt.atomic_rmw
-// STORE: tt.store {{.*}}, %{{.*}}, %{{.*}}
-// STORE: tt.store {{.*}}, %{{.*}}, %{{.*}}
+// STORE: tt.store %{{[0-9]+}}, %{{[0-9]+}} :
+// STORE: tt.store %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}} :
 // STORE-NOT: tt.atomic_rmw
 // STORE: tt.return
 // ADD-LABEL: tt.func @tiles(
-// ADD: %[[VAL:.*]] = tt.load %[[PTR:.*]], %[[MASK:.*]],
+// ADD: tt.load %[[FIRST:[0-9]+]] :
 // ADD: tt.elementwise_inline_asm
 // ADD-SAME: add.rn.f16
-// ADD: tt.store %[[PTR]], %{{.*}}, %[[MASK]]
-// ADD: tt.load
-// ADD: tt.store
+// ADD: tt.store %[[FIRST]], %{{[0-9]+}} :
+// ADD: tt.load %[[PTR:[0-9]+]], %[[MASK:[0-9]+]],
+// ADD: tt.store %[[PTR]], %{{[0-9]+}}, %[[MASK]]
 // ADD: tt.return
 // KEEP-LABEL: tt.func @tiles(
 // KEEP-COUNT-2: tt.atomic_rmw

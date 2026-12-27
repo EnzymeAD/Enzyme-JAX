@@ -2,9 +2,9 @@
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=group gradient-args=0,1 gradient-grid=8192,1,1 zeroed-args=0,1" | FileCheck %s --check-prefix=GROUP
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=group gradient-args=0,1 gradient-grid=8192,2,1 zeroed-args=0,1" | FileCheck %s --check-prefix=GRID
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=group gradient-args=0,1 gradient-grid=2097153,1,1 zeroed-args=0,1" | FileCheck %s --check-prefix=GRID
-// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=rgb gradient-args=0,1 gradient-grid=8,2,1 zeroed-args=0,1 fp32-atomic-ftz=true" | FileCheck %s --check-prefix=RGB
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=rgb gradient-args=0,1 gradient-grid=8,2,1 zeroed-args=0,1 fp32-atomic-ftz=true" | FileCheck %s --check-prefixes=RGB,FULLPIXELS
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=adamw gradient-args=0 gradient-grid=4097,1,1 fp32-atomic-ftz=true cuda-atomic-add=true" | FileCheck %s --check-prefix=ADAM
-// RUN: enzymexlamlir-opt %s --transform-interpreter --enzyme-hlo-remove-transform | FileCheck %s --check-prefixes=RGB,ADAM
+// RUN: enzymexlamlir-opt %s --transform-interpreter --enzyme-hlo-remove-transform | FileCheck %s --check-prefixes=RGB,PATTERNS,ADAM
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=adamw gradient-args=0 gradient-grid=4097,1,1 fp32-atomic-ftz=true" | FileCheck %s --check-prefix=KEEP
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=adamw gradient-args=0 gradient-grid=4097,1,1 cuda-atomic-add=true" | FileCheck %s --check-prefix=KEEP
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=uses gradient-args=0,1,2,3,4 gradient-grid=1,1,1 zeroed-args=0,1,2,3" | FileCheck %s --check-prefix=USES
@@ -65,10 +65,12 @@ module attributes {transform.with_named_sequence} {
     tt.return
   }
 
-  // The fourth lane aliases the next pixel's first channel. Only the
-  // destination guarded by both the pixel and channel tests is private.
+  // Eight four-pixel programs cover exactly 32 pixels. The fourth channel
+  // still aliases the next pixel, so the channel test must survive.
   // RGB-LABEL: tt.func @rgb(
-  // RGB: %[[MASK:.*]] = arith.andi
+  // FULLPIXELS: %[[CH:.*]] = arith.cmpi slt, {{.*}} : tensor<1x4xi32>
+  // FULLPIXELS: %[[MASK:.*]] = tt.broadcast %[[CH]]
+  // PATTERNS: %[[MASK:.*]] = arith.andi
   // RGB: %[[PTR:.*]] = tt.addptr
   // RGB: math.absf
   // RGB: arith.cmpf olt
