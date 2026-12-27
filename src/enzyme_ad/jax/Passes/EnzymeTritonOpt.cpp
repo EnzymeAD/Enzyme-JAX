@@ -1317,6 +1317,10 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     }
     if (failed(applyPatternsGreedily(fn, std::move(reductions), config)))
       return fn.emitError("enzyme-triton-opt reductions did not converge");
+    // Schedule once, after replay and gradient motion have exposed the
+    // independent loads. Unrolling earlier obscures the paired sweeps.
+    if (options.scheduleLoopLoads && knownAccesses)
+      enzyme::scheduleTritonLoopLoads(fn, options);
     return success();
   };
 
@@ -1340,6 +1344,9 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
 
   if (!options.noaliasArgs.empty())
     return module.emitError("noalias-args requires a function name");
+
+  if (options.scheduleLoopLoads)
+    return module.emitError("schedule-loop-loads requires a function name");
 
   if (options.tensorCoreReduce)
     return module.emitError("tensor-core-reduce requires a function name");
@@ -1386,6 +1393,7 @@ struct EnzymeTritonOptPass final
     options.columnTiles = columnTiles;
     options.fp32AtomicFtz = fp32AtomicFtz;
     options.tensorCoreReduce = tensorCoreReduce;
+    options.scheduleLoopLoads = scheduleLoopLoads;
     options.detachSoftmaxShift = detachSoftmaxShift;
 
     if (failed(optimize(getOperation(), options)))

@@ -1,0 +1,162 @@
+//===- ScheduleTritonLoads.cpp - Issue independent TTIR loads early -------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#if ENZYME_JAX_ENABLE_TRITON
+#include "Enzyme/MLIR/Dialect/Ops.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/Utils/Utils.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "src/enzyme_ad/jax/Analysis/TritonAtomicAccess.h"
+#include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
+#include "src/enzyme_ad/jax/Passes/EnzymeTritonPatterns.h"
+#include "src/enzyme_ad/jax/Passes/Passes.h"
+#include "llvm/ADT/SetVector.h"
+
+using namespace mlir;
+namespace {
+namespace tt = mlir::triton;
+using Options = enzyme::EnzymeTritonOptPassOptions;
+
+// In h[t] = f(h[t-1], load(x[t])), only the update must wait for h[t-1].
+// Check the original loop before cloning anything. In particular, moving a
+// load from t+1 must not cross a write to the same element at t.
+static bool canSchedule(scf::ForOp loop, tt::FuncOp fn, const Options &opts,
+                        int64_t group) {
+  if (group <= 1 || !loop.getNumRegionIterArgs() || loop.getUnsignedCmp() ||
+      !loop.getInductionVar().getType().isInteger(32) ||
+      getConstantIntValue(loop.getLowerBound()) != 0 ||
+      getConstantIntValue(loop.getStep()) != 1 ||
+      loop->hasAttr("tt.loop_unroll_factor"))
+    return false;
+  auto count = enzyme::getTritonLoopBound(
+      fn, loop.getUpperBound(), opts.gradientGrid, opts.gradientConstants);
+  if (!count || *count < group)
+    return false;
+
+  DenseMap<BlockArgument, tt::LoadOp> loads;
+  DenseMap<BlockArgument, tt::StoreOp> stores;
+  DenseSet<Value> dependent;
+  dependent.insert_range(loop.getRegionIterArgs());
+  bool tape = false, barrier = false;
+  for (Operation &op : loop.getBody()->without_terminator()) {
+    // Track every operand of each load, including the mask and fallback.
+    // Do not pull a nested computation (e.g. a reduction) into this slice.
+    if (op.getNumRegions() || llvm::any_of(op.getOperands(), [&](Value v) {
+          return dependent.contains(v);
+        })) {
+      if (isa<tt::LoadOp, enzyme::LoadOp>(op))
+        return false;
+      dependent.insert_range(op.getResults());
+    }
+    if (isa<enzyme::LoadOp, enzyme::StoreOp>(op)) {
+      // One access per iteration to fresh, private tape. Never reorder
+      // interleaved reads and writes to a tape.
+      Value mem = op.getOperand(isa<enzyme::LoadOp>(op) ? 0 : 1);
+      if (tape || !mem.getDefiningOp<memref::AllocOp>())
+        return false;
+      tape = true;
+      continue;
+    }
+    if (isa<gpu::BarrierOp>(op)) {
+      // Only cross the barrier of the load/clear pair checked below.
+      // Keep every barrier and clear, including in the cleanup loop.
+      auto load = dyn_cast_or_null<tt::LoadOp>(op.getPrevNode());
+      auto clear = dyn_cast_or_null<tt::StoreOp>(op.getNextNode());
+      if (barrier || !load || !clear || load.getPtr() != clear.getPtr() ||
+          load.getMask() != clear.getMask() ||
+          !matchPattern(clear.getValue(), m_PosZeroFloat()))
+        return false;
+      barrier = true;
+      continue;
+    }
+    if (!isa<tt::LoadOp, tt::StoreOp>(op)) {
+      if ((op.getNumRegions() && !isa<tt::ReduceOp>(op)) ||
+          !isMemoryEffectFree(&op))
+        return false;
+      continue;
+    }
+
+    auto base = dyn_cast<BlockArgument>(
+        enzyme::triton_detail::pointerRoot(op.getOperand(0)));
+    if (!base || base.getOwner() != &fn.getBody().front())
+      return false;
+    unsigned i = base.getArgNumber();
+    if (!llvm::is_contained(opts.noaliasArgs, i) &&
+        !llvm::is_contained(opts.gradientArgs, i) &&
+        !llvm::is_contained(opts.readonlyArgs, i))
+      return false;
+    if (auto load = dyn_cast<tt::LoadOp>(op)) {
+      if (load.getIsVolatile() || !loads.try_emplace(base, load).second)
+        return false;
+    } else {
+      auto store = cast<tt::StoreOp>(op);
+      if (!stores.try_emplace(base, store).second ||
+          !enzyme::isInjectiveTritonStore(store, base, opts.gradientGrid,
+                                          opts.gradientConstants))
+        return false;
+    }
+  }
+  if (loads.size() < 2 || stores.empty())
+    return false;
+  // A shared base is legal only for a read of exactly the lanes written
+  // later in the same iteration. Injectivity rules out inter-iteration RAW.
+  for (auto [base, store] : stores)
+    if (auto load = loads.lookup(base))
+      if (!load->isBeforeInBlock(store) || load.getPtr() != store.getPtr() ||
+          load.getMask() != store.getMask())
+        return false;
+  return true;
+}
+
+// Gather the backward slices in dependency order. The update of each
+// timestep still consumes the previous timestep's state in program order.
+static void issueLoads(scf::ForOp loop) {
+  Block *body = loop.getBody();
+  llvm::SetVector<Operation *> early;
+  auto collect = [&](auto &&self, Operation *op) -> void {
+    if (!op || op->getBlock() != body || early.contains(op))
+      return;
+    for (Value operand : op->getOperands())
+      self(self, operand.getDefiningOp());
+    early.insert(op);
+  };
+  for (Operation &op : body->without_terminator())
+    if (isa<tt::LoadOp, enzyme::LoadOp>(op))
+      collect(collect, &op);
+  for (Operation *op : llvm::reverse(early))
+    if (op != &body->front())
+      op->moveBefore(&body->front());
+}
+} // namespace
+
+void mlir::enzyme::scheduleTritonLoopLoads(tt::FuncOp fn, const Options &opts) {
+  for (auto loop :
+       llvm::make_early_inc_range(fn.getBody().front().getOps<scf::ForOp>())) {
+    // Respect tl.range(num_stages=...) over the launch configuration.
+    // The autotuner chooses the load depth, independent of the state shape.
+    auto stages = loop->getAttrOfType<IntegerAttr>("tt.num_stages");
+    int64_t group = stages ? stages.getInt() : opts.scheduleLoopLoads;
+    if (!canSchedule(loop, fn, opts, group))
+      continue;
+    auto result = loopUnrollByFactor(loop, group, nullptr,
+                                     /*shouldPromoteIfSingleIteration=*/false);
+    if (failed(result) || !result->mainLoopOp)
+      continue;
+    issueLoads(*result->mainLoopOp);
+    // The group already overlaps the requested iterations. Do not
+    // pipeline multiple such groups again during TTGIR lowering.
+    auto one = IntegerAttr::get(IntegerType::get(fn.getContext(), 32), 1);
+    (*result->mainLoopOp)->setAttr("tt.num_stages", one);
+    if (result->epilogueLoopOp)
+      (*result->epilogueLoopOp)->setAttr("tt.num_stages", one);
+  }
+}
+#endif

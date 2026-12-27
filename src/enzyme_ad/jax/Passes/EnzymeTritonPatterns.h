@@ -16,6 +16,9 @@ class FuncOp;
 } // namespace mlir::triton
 
 namespace mlir::enzyme {
+struct EnzymeTritonOptPassOptions;
+void scheduleTritonLoopLoads(triton::FuncOp fn,
+                             const EnzymeTritonOptPassOptions &options);
 void splitTritonAtomicReductions(triton::FuncOp fn,
                                  ArrayRef<int64_t> gradientArgs,
                                  ArrayRef<int64_t> grid,

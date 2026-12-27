@@ -1,5 +1,6 @@
 // REQUIRES: triton
 // RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(enzyme-triton-opt,enzyme-wrap{infn=vector outfn=backward argTys=enzyme_dup,enzyme_dup,enzyme_dup,enzyme_dup,enzyme_dup,enzyme_const,enzyme_const mode=ReverseModeCombined},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt{function=backward noalias-args=0,2,4,6,8 gradient-args=1,3,5,7,9 gradient-grid=1,1,1 gradient-constants=10,8 zeroed-args=1,3,5,7 fp32-atomic-ftz=true cuda-atomic-add=true tensor-core-reduce=true})" | FileCheck %s --check-prefix=VECTOR
+// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(enzyme-triton-opt,enzyme-wrap{infn=vector outfn=backward argTys=enzyme_dup,enzyme_dup,enzyme_dup,enzyme_dup,enzyme_dup,enzyme_const,enzyme_const mode=ReverseModeCombined},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt{function=backward noalias-args=0,2,4,6,8 gradient-args=1,3,5,7,9 gradient-grid=1,1,1 gradient-constants=10,8 zeroed-args=1,3,5,7 fp32-atomic-ftz=true cuda-atomic-add=true tensor-core-reduce=true schedule-loop-loads=4})" | FileCheck %s --check-prefix=GROUP
 // RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(enzyme-triton-opt,enzyme-wrap{infn=scalar outfn=backward argTys=enzyme_dup,enzyme_dup,enzyme_dup,enzyme_dup,enzyme_dup,enzyme_const,enzyme_const,enzyme_dup mode=ReverseModeCombined},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt{function=backward noalias-args=0,2,4,6,8,12 gradient-args=1,3,5,7,9,13 gradient-grid=1,1,1 gradient-constants=10,8 zeroed-args=1,3,5,7 fp32-atomic-ftz=true cuda-atomic-add=true tensor-core-reduce=true})" | FileCheck %s --check-prefix=SCALAR
 // RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(enzyme-triton-opt,enzyme-wrap{infn=vector outfn=backward argTys=enzyme_dup,enzyme_dup,enzyme_dup,enzyme_dup,enzyme_dup,enzyme_const,enzyme_const mode=ReverseModeCombined},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt{function=backward noalias-args=0,2,4,6,8 gradient-args=1,3,5,7,9 gradient-grid=1,1,1 gradient-constants=10,8 zeroed-args=3,5,7 fp32-atomic-ftz=true cuda-atomic-add=true tensor-core-reduce=true})" | FileCheck %s --check-prefix=KEEP
 // RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(enzyme-triton-opt,enzyme-wrap{infn=vector outfn=backward argTys=enzyme_dup,enzyme_dup,enzyme_dup,enzyme_dup,enzyme_dup,enzyme_const,enzyme_const mode=ReverseModeCombined},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt{function=backward noalias-args=0,2,4,6,8 gradient-args=1,3,5,7,9 gradient-grid=2,1,1 gradient-constants=10,8 zeroed-args=1,3,5,7 fp32-atomic-ftz=true cuda-atomic-add=true tensor-core-reduce=true})" | FileCheck %s --check-prefix=SHARED
@@ -9,6 +10,21 @@
 // Differentiate the forward scans. The first two scale the query by a
 // runtime factor already included in the moved gradient. Do not apply
 // it a second time.
+// Schedule only after projecting the matrix state and moving dQ. The
+// grouped reverse loop reloads dQ before the first seed clear.
+// GROUP-LABEL: tt.func private @backward(
+// GROUP-NOT: memref.alloc
+// GROUP: scf.for
+// GROUP-COUNT-20: tt.load
+// GROUP: arith.mulf
+// GROUP: scf.yield
+// GROUP: gpu.barrier
+// GROUP: scf.for
+// GROUP-COUNT-24: tt.load
+// GROUP: gpu.barrier
+// GROUP-NEXT: tt.store
+// GROUP: scf.yield
+//
 // VECTOR-LABEL: tt.func private @backward(
 // VECTOR-SAME: %arg1: !tt.ptr<f32> {enzyme.written_elements = 32 : i64}
 // VECTOR-NOT: memref.alloc
