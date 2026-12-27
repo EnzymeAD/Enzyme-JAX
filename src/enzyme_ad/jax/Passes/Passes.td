@@ -1954,6 +1954,11 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     operands behind a negation or subtraction from zero. The product can
     feed a gradient directly or through the next iteration's state.
 
+    With tensor-core-reduce, if the only uses of a reloaded FP32 state
+    are one FP16 and one BF16 truncation, save those two tiles instead.
+    Each conversion takes the original FP32 state as input. The tape
+    still holds four bytes per element and the loop state stays in FP32.
+
     Before AD, optionally detach the common maximum of a finite softmax
     or log-softmax along the normalization axis. For FP32 log-softmax
     (natural or base two), differentiate the normalized result directly.
