@@ -1819,9 +1819,10 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
   let summary = "Simplify Triton IR before or after automatic differentiation";
   let description = [{
     Apply patterns greedily within defined tt.func bodies.
-    In zero-based unit-step loops, express constant-stride scalar and tensor
-    pointer increments using the induction variable. This lets the reverse
-    loop reconstruct addresses without saving a pointer at every step.
+    In zero-based unit-step loops, express pointer increments by a uniform
+    invariant i32 stride using the induction variable. The stride can be a
+    runtime scalar or its splat. Widen it before multiplying by the iteration
+    number so reverse mode can reconstruct the address without a pointer tape.
     Run on TTIR before enzyme-wrap or after derivative cleanup, while
     reductions and tapes are still explicit. Fold a reduction along a
     dimension just introduced by tt.expand_dims. This also removes the

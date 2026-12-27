@@ -1,6 +1,8 @@
 // REQUIRES: triton
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt | FileCheck %s
 // RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(enzyme-triton-opt,enzyme-wrap{infn=hgrn outfn=hgrn_bwd argTys=enzyme_dup,enzyme_dup,enzyme_dup,enzyme_const mode=ReverseModeCombined},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt{function=hgrn_bwd noalias-args=0,2,4 gradient-args=1,3,5 gradient-grid=128,1,1 gradient-constants=6,1024 fp32-atomic-ftz=true cuda-atomic-add=true},lower-enzyme-triton,canonicalize)" | FileCheck %s --check-prefix=AD --implicit-check-not=tt.atomic_rmw
+// The same VJP should use only the state tape when the pointer stride is a launch argument.
+// RUN: sed 's/%arg3: i32)/%arg3: i32, %%pitch: i32)/;s/%cst_0 = arith.constant dense<512> : tensor<32xi32>/%cst_0 = tt.splat %%pitch : i32 -> tensor<32xi32>/' %s | enzymexlamlir-opt --pass-pipeline="builtin.module(enzyme-triton-opt,enzyme-wrap{infn=hgrn outfn=hgrn_bwd argTys=enzyme_dup,enzyme_dup,enzyme_dup,enzyme_const,enzyme_const mode=ReverseModeCombined},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt{function=hgrn_bwd noalias-args=0,2,4 gradient-args=1,3,5 gradient-grid=128,1,1 gradient-constants=6,1024,7,512 fp32-atomic-ftz=true cuda-atomic-add=true},lower-enzyme-triton,canonicalize)" | FileCheck %s --check-prefix=AD --implicit-check-not=tt.atomic_rmw
 // RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(enzyme-triton-opt,enzyme-wrap{infn=hgrn outfn=hgrn_bwd argTys=enzyme_dup,enzyme_dup,enzyme_dup,enzyme_const mode=ReverseModeCombined},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt{function=hgrn_bwd noalias-args=0,2,4 gradient-args=1,3,5 gradient-grid=128,1,1 gradient-constants=6,1024 zeroed-args=1,3 fp32-atomic-ftz=true schedule-loop-loads=3 cuda-atomic-add=true},lower-enzyme-triton,canonicalize)" | FileCheck %s --check-prefix=GROUP --implicit-check-not=tt.atomic_rmw
 
 // FLA fused recurrent HGRN, B=8, T=1024, D=512, BD=32. The three
@@ -124,7 +126,7 @@ module {
     tt.return
   }
 
-  // A live final pointer and a runtime stride both retain their carries.
+  // A live final pointer and a per-lane stride both retain their carries.
   // CHECK-LABEL: tt.func @keep(
   // CHECK: %[[LOOP:.*]]:2 = scf.for {{.*}} -> (tensor<32x!tt.ptr<f32>>, tensor<32x!tt.ptr<f32>>)
   // CHECK: scf.yield

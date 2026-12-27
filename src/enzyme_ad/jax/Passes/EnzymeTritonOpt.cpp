@@ -51,7 +51,7 @@ using enzyme::triton_detail::GradientSlice;
 using enzyme::triton_detail::LoopTape;
 using enzyme::triton_detail::pointerRoot;
 
-// Turn a loop-carried p += stride into base + iv * stride. Before AD this
+// Turn a uniform p += stride into base + iv * stride. Before AD this
 // lets the reverse loop reconstruct addresses instead of taping pointers.
 // The indexed accesses are also visible to replay and writer analysis.
 struct CanonicalizePointerInduction : OpRewritePattern<scf::ForOp> {
@@ -78,19 +78,33 @@ struct CanonicalizePointerInduction : OpRewritePattern<scf::ForOp> {
       auto next = yield.getOperand(i).getDefiningOp<tt::AddPtrOp>();
       if (!next || next.getPtr() != arg)
         continue;
-      APInt stride;
-      if (!matchPattern(next.getOffset(), m_ConstantInt(&stride)) ||
-          stride.getBitWidth() != 32)
+      // A runtime stride can be shared by every lane, e.g. H * K when
+      // only K is known at compile time. The splat itself can be in the
+      // loop, but the scalar must be available at the loop entry.
+      Value stride = next.getOffset();
+      if (auto splat = stride.getDefiningOp<tt::SplatOp>())
+        stride = splat.getSrc();
+      if (!getElementTypeOrSelf(stride).isInteger(32))
+        continue;
+      APInt c;
+      bool constant = matchPattern(stride, m_ConstantInt(&c));
+      if (!constant && (!stride.getType().isInteger(32) ||
+                        !loop.isDefinedOutsideOfLoop(stride)))
         continue;
 
-      // Multiply in i64 so the distance from the base cannot overflow i32,
-      // including when the pointer walks backwards.
+      // Keep the original i32 stride arithmetic, including wrapping, then
+      // sign-extend before multiplying by the nonnegative i32 trip index.
       Location loc = next.getLoc();
       if (!iteration)
         iteration =
             arith::ExtSIOp::create(rewriter, loc, rewriter.getI64Type(), iv);
-      Value step = arith::ConstantIntOp::create(rewriter, loc,
-                                                stride.getSExtValue(), 64);
+      Value step;
+      if (constant)
+        step =
+            arith::ConstantIntOp::create(rewriter, loc, c.getSExtValue(), 64);
+      else
+        step = arith::ExtSIOp::create(rewriter, loc, rewriter.getI64Type(),
+                                      stride);
       Value offset = arith::MulIOp::create(rewriter, loc, iteration, step);
       if (tile) {
         auto offsets =
