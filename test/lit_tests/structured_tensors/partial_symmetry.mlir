@@ -99,3 +99,81 @@ func.func @test_non_entry_block_arg_no_crash(
   %1 = stablehlo.transpose %b3, dims = [1, 0] : (tensor<2x2xf32>) -> tensor<2x2xf32>
   return %b1, %b2, %0, %1 : tensor<2x2xf32>, tensor<2x2xf32>, tensor<2x2xf32>, tensor<2x2xf32>
 }
+
+// CHECK-LABEL: func.func @test_nonsquare_broadcast
+func.func @test_nonsquare_broadcast(%arg0: tensor<f32>) -> tensor<3x2xf32> {
+  // CHECK-NEXT: %[[B:.+]] = stablehlo.broadcast_in_dim %arg0, dims = [] : (tensor<f32>) -> tensor<2x3xf32>
+  // CHECK-NEXT: %[[T:.+]] = stablehlo.transpose %[[B]], dims = [1, 0] : (tensor<2x3xf32>) -> tensor<3x2xf32>
+  // CHECK-NEXT: return %[[T]] : tensor<3x2xf32>
+  %0 = stablehlo.broadcast_in_dim %arg0, dims = [] : (tensor<f32>) -> tensor<2x3xf32>
+  %1 = stablehlo.transpose %0, dims = [1, 0] : (tensor<2x3xf32>) -> tensor<3x2xf32>
+  return %1 : tensor<3x2xf32>
+}
+
+// CHECK-LABEL: func.func @test_broadcast_matching_static_dims
+func.func @test_broadcast_matching_static_dims(%arg0: tensor<f32>) -> tensor<2x3x2xf32> {
+  // CHECK-NEXT: %[[B:.+]] = stablehlo.broadcast_in_dim %arg0, dims = [] {enzymexla.partial_symmetry = [#enzymexla.partial_symmetry<<[0, 2]>>]} : (tensor<f32>) -> tensor<2x3x2xf32>
+  // CHECK-NEXT: return %[[B]] : tensor<2x3x2xf32>
+  %0 = stablehlo.broadcast_in_dim %arg0, dims = [] : (tensor<f32>) -> tensor<2x3x2xf32>
+  %1 = stablehlo.transpose %0, dims = [2, 1, 0] : (tensor<2x3x2xf32>) -> tensor<2x3x2xf32>
+  return %1 : tensor<2x3x2xf32>
+}
+
+// CHECK-LABEL: func.func @test_broadcast_stretched_unit_dims
+func.func @test_broadcast_stretched_unit_dims() -> tensor<3x2xf32> {
+  // CHECK-NEXT: %[[C:.+]] = stablehlo.constant {enzymexla.partial_symmetry = [#enzymexla.partial_symmetry<<[0, 1]>>]} dense<1.000000e+00> : tensor<1x1xf32>
+  // CHECK-NEXT: %[[B:.+]] = stablehlo.broadcast_in_dim %[[C]], dims = [0, 1] : (tensor<1x1xf32>) -> tensor<2x3xf32>
+  // CHECK-NEXT: %[[T:.+]] = stablehlo.transpose %[[B]], dims = [1, 0] : (tensor<2x3xf32>) -> tensor<3x2xf32>
+  // CHECK-NEXT: return %[[T]] : tensor<3x2xf32>
+  %cst = stablehlo.constant dense<[[1.0]]> : tensor<1x1xf32>
+  %0 = stablehlo.broadcast_in_dim %cst, dims = [0, 1] : (tensor<1x1xf32>) -> tensor<2x3xf32>
+  %1 = stablehlo.transpose %0, dims = [1, 0] : (tensor<2x3xf32>) -> tensor<3x2xf32>
+  return %1 : tensor<3x2xf32>
+}
+
+// CHECK-LABEL: func.func @test_transpose_incompatible_sharding
+func.func @test_transpose_incompatible_sharding(
+    %arg0: tensor<2x2xf32> {enzymexla.partial_symmetry = [#enzymexla.partial_symmetry<<[0, 1]>>], mhlo.sharding = "{replicated}"}) -> tensor<2x2xf32> {
+  // CHECK-NEXT: %[[T:.+]] = stablehlo.transpose %arg0, dims = [1, 0] {enzymexla.partial_symmetry = [#enzymexla.partial_symmetry<<[0, 1]>>], mhlo.sharding = "{devices=[2,1]<=[2]}"} : (tensor<2x2xf32>) -> tensor<2x2xf32>
+  // CHECK-NEXT: return %[[T]] : tensor<2x2xf32>
+  %0 = stablehlo.transpose %arg0, dims = [1, 0] {mhlo.sharding = "{devices=[2,1]<=[2]}"} : (tensor<2x2xf32>) -> tensor<2x2xf32>
+  return %0 : tensor<2x2xf32>
+}
+
+// CHECK-LABEL: func.func @test_dot_general_non_involution_symmetric
+func.func @test_dot_general_non_involution_symmetric(%arg0: tensor<2x3x4xf32>) -> tensor<2x4x4xf32> {
+  // CHECK-NEXT: %[[R:.+]] = stablehlo.transpose %arg0, dims = [1, 2, 0] : (tensor<2x3x4xf32>) -> tensor<3x4x2xf32>
+  // CHECK-NEXT: %[[D:.+]] = stablehlo.dot_general %arg0, %[[R]], batching_dims = [0] x [2], contracting_dims = [1] x [0] {enzymexla.partial_symmetry = [#enzymexla.partial_symmetry<<[1, 2]>>]} : (tensor<2x3x4xf32>, tensor<3x4x2xf32>) -> tensor<2x4x4xf32>
+  // CHECK-NEXT: return %[[D]] : tensor<2x4x4xf32>
+  %rhs = stablehlo.transpose %arg0, dims = [1, 2, 0] : (tensor<2x3x4xf32>) -> tensor<3x4x2xf32>
+  %dot = stablehlo.dot_general %arg0, %rhs, batching_dims = [0] x [2], contracting_dims = [1] x [0] : (tensor<2x3x4xf32>, tensor<3x4x2xf32>) -> tensor<2x4x4xf32>
+  return %dot : tensor<2x4x4xf32>
+}
+
+// CHECK-LABEL: func.func @test_dot_general_non_involution_not_symmetric
+func.func @test_dot_general_non_involution_not_symmetric(%arg0: tensor<3x3x3xf32>) -> tensor<3x3x3xf32> {
+  // CHECK-NEXT: %[[R:.+]] = stablehlo.transpose %arg0, dims = [1, 2, 0] : (tensor<3x3x3xf32>) -> tensor<3x3x3xf32>
+  // CHECK-NEXT: %[[D:.+]] = stablehlo.dot_general %arg0, %[[R]], batching_dims = [0] x [1], contracting_dims = [2] x [0] : (tensor<3x3x3xf32>, tensor<3x3x3xf32>) -> tensor<3x3x3xf32>
+  // CHECK-NEXT: return %[[D]] : tensor<3x3x3xf32>
+  %rhs = stablehlo.transpose %arg0, dims = [1, 2, 0] : (tensor<3x3x3xf32>) -> tensor<3x3x3xf32>
+  %dot = stablehlo.dot_general %arg0, %rhs, batching_dims = [0] x [1], contracting_dims = [2] x [0] : (tensor<3x3x3xf32>, tensor<3x3x3xf32>) -> tensor<3x3x3xf32>
+  return %dot : tensor<3x3x3xf32>
+}
+
+// CHECK-LABEL: func.func @test_dot_general_lhs_non_involution_symmetric
+func.func @test_dot_general_lhs_non_involution_symmetric(%arg0: tensor<2x3x4xf32>) -> tensor<2x4x4xf32> {
+  // CHECK-NEXT: %[[L:.+]] = stablehlo.transpose %arg0, dims = [1, 2, 0] : (tensor<2x3x4xf32>) -> tensor<3x4x2xf32>
+  // CHECK-NEXT: %[[D:.+]] = stablehlo.dot_general %[[L]], %arg0, batching_dims = [2] x [0], contracting_dims = [0] x [1] {enzymexla.partial_symmetry = [#enzymexla.partial_symmetry<<[1, 2]>>]} : (tensor<3x4x2xf32>, tensor<2x3x4xf32>) -> tensor<2x4x4xf32>
+  // CHECK-NEXT: return %[[D]] : tensor<2x4x4xf32>
+  %lhs = stablehlo.transpose %arg0, dims = [1, 2, 0] : (tensor<2x3x4xf32>) -> tensor<3x4x2xf32>
+  %dot = stablehlo.dot_general %lhs, %arg0, batching_dims = [2] x [0], contracting_dims = [0] x [1] : (tensor<3x4x2xf32>, tensor<2x3x4xf32>) -> tensor<2x4x4xf32>
+  return %dot : tensor<2x4x4xf32>
+}
+
+// CHECK-LABEL: func.func @test_dot_general_3cycle_contraction_not_symmetric
+func.func @test_dot_general_3cycle_contraction_not_symmetric(%arg0: tensor<2x2x2x3xf32>) -> tensor<3x3xf32> {
+  // CHECK-NEXT: %[[D:.+]] = stablehlo.dot_general %arg0, %arg0, contracting_dims = [0, 1, 2] x [1, 2, 0] : (tensor<2x2x2x3xf32>, tensor<2x2x2x3xf32>) -> tensor<3x3xf32>
+  // CHECK-NEXT: return %[[D]] : tensor<3x3xf32>
+  %dot = stablehlo.dot_general %arg0, %arg0, contracting_dims = [0, 1, 2] x [1, 2, 0] : (tensor<2x2x2x3xf32>, tensor<2x2x2x3xf32>) -> tensor<3x3xf32>
+  return %dot : tensor<3x3xf32>
+}

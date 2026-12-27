@@ -10589,6 +10589,8 @@ struct TransposePartialSymmetrySimplify
   LogicalResult matchAndRewriteImpl(stablehlo::TransposeOp op,
                                     PatternRewriter &rewriter) const {
     auto operand = op.getOperand();
+    if (op.getType() != operand.getType())
+      return failure();
     auto perm = op.getPermutation();
 
     auto annotationOpt =
@@ -10606,7 +10608,7 @@ struct TransposePartialSymmetrySimplify
       }
     }
 
-    if (isIdentity) {
+    if (isIdentity && hasCompatibleSharding(op.getResult(), operand)) {
       rewriter.replaceOp(op, operand);
       return success();
     }
