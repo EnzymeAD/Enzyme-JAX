@@ -26,6 +26,20 @@ func.func @boolean(%a: tensor<2xi1>, %b: tensor<2xi1>) -> (tensor<2xi1>, tensor<
   return %0, %1, %2, %3 : tensor<2xi1>, tensor<2xi1>, tensor<2xi1>, tensor<2xi1>
 }
 
+func.func @chained_unsigned_const(%a: tensor<4xi8> {enzymexla.bounds = [0 : i8, 127 : i8]}) -> (tensor<4xi8>, tensor<4xi8>, tensor<4xi8>) {
+  %c5 = stablehlo.constant dense<5> : tensor<4xui8>
+  %c200 = stablehlo.constant dense<200> : tensor<4xui8>
+  %ua = stablehlo.bitcast_convert %a : (tensor<4xi8>) -> tensor<4xui8>
+  %d1 = stablehlo.divide %ua, %c5 : tensor<4xui8>
+  %r2 = stablehlo.remainder %d1, %c5 : tensor<4xui8>
+  %d2 = stablehlo.divide %d1, %c5 : tensor<4xui8>
+  %mx = stablehlo.maximum %d2, %c200 : tensor<4xui8>
+  %out_r2 = stablehlo.bitcast_convert %r2 : (tensor<4xui8>) -> tensor<4xi8>
+  %out_d2 = stablehlo.bitcast_convert %d2 : (tensor<4xui8>) -> tensor<4xi8>
+  %out_mx = stablehlo.bitcast_convert %mx : (tensor<4xui8>) -> tensor<4xi8>
+  return %out_r2, %out_d2, %out_mx : tensor<4xi8>, tensor<4xi8>, tensor<4xi8>
+}
+
 func.func @main() {
   // As unsigned integers, a is [200, 100, 255, 7] and b is [2, 150, 16, 128].
   %a = stablehlo.constant dense<[-56, 100, -1, 7]> : tensor<4xi8>
@@ -51,5 +65,10 @@ func.func @main() {
   check.expect_eq_const %brem, dense<[false, false]> : tensor<2xi1>
   check.expect_eq_const %bmax, dense<[true, true]> : tensor<2xi1>
   check.expect_eq_const %bmin, dense<[false, true]> : tensor<2xi1>
+
+  %r2, %d2, %mx = func.call @chained_unsigned_const(%c) : (tensor<4xi8>) -> (tensor<4xi8>, tensor<4xi8>, tensor<4xi8>)
+  check.expect_eq_const %r2, dense<[0, 0, 1, 0]> : tensor<4xi8>
+  check.expect_eq_const %d2, dense<[5, 4, 0, 0]> : tensor<4xi8>
+  check.expect_eq_const %mx, dense<[-56, -56, -56, -56]> : tensor<4xi8>
   return
 }

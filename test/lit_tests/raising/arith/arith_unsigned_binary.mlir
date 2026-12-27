@@ -177,3 +177,143 @@ func.func @fold_back_sharding(%a: tensor<8xi64> {enzymexla.bounds = [0 : i64, 10
 // OPT:         %[[UDIV2:.+]] = stablehlo.divide %{{.+}}, %{{.+}} : tensor<8xui64>
 // OPT:         %[[DIV2:.+]] = stablehlo.bitcast_convert %[[UDIV2]] : (tensor<8xui64>) -> tensor<8xi64>
 // OPT:         return %[[DIV]], %[[DIV2]]
+
+// Multi-use intermediate unsigned ops (such as 3D delinearization) unwind
+// step by step once the sign bit of the inputs is provably clear, and direct
+// uiN constants whose sign bit is clear are lowered to iN constants.
+func.func @fold_back_chained_and_const(%a: tensor<8xi64> {enzymexla.bounds = [0 : i64, 10000 : i64]}, %b: tensor<8xi64> {enzymexla.bounds = [1 : i64, 64 : i64]}) -> (tensor<8xi64>, tensor<8xi64>, tensor<8xi64>, tensor<8xi64>, tensor<8xi64>) {
+  %c24 = stablehlo.constant dense<24> : tensor<8xui64>
+  %c10 = stablehlo.constant dense<10> : tensor<8xui64>
+  %c1000 = stablehlo.constant dense<1000> : tensor<8xui64>
+  %ua = stablehlo.bitcast_convert %a : (tensor<8xi64>) -> tensor<8xui64>
+  %ub = stablehlo.bitcast_convert %b : (tensor<8xi64>) -> tensor<8xui64>
+  %d1 = stablehlo.divide %ua, %c24 : tensor<8xui64>
+  %r2 = stablehlo.remainder %d1, %c24 : tensor<8xui64>
+  %d2 = stablehlo.divide %d1, %c24 : tensor<8xui64>
+  %mx = stablehlo.maximum %d2, %c10 : tensor<8xui64>
+  %mn = stablehlo.minimum %r2, %c10 : tensor<8xui64>
+  %lhs_c = stablehlo.divide %c1000, %ub : tensor<8xui64>
+  %out_r2 = stablehlo.bitcast_convert %r2 : (tensor<8xui64>) -> tensor<8xi64>
+  %out_d2 = stablehlo.bitcast_convert %d2 : (tensor<8xui64>) -> tensor<8xi64>
+  %out_mx = stablehlo.bitcast_convert %mx : (tensor<8xui64>) -> tensor<8xi64>
+  %out_mn = stablehlo.bitcast_convert %mn : (tensor<8xui64>) -> tensor<8xi64>
+  %out_lhs_c = stablehlo.bitcast_convert %lhs_c : (tensor<8xui64>) -> tensor<8xi64>
+  return %out_r2, %out_d2, %out_mx, %out_mn, %out_lhs_c : tensor<8xi64>, tensor<8xi64>, tensor<8xi64>, tensor<8xi64>, tensor<8xi64>
+}
+// OPT-LABEL: func.func @fold_back_chained_and_const
+// OPT-SAME:    (%[[A:.+]]: tensor<8xi64> {enzymexla.bounds = [0, 10000]}, %[[B:.+]]: tensor<8xi64> {enzymexla.bounds = [1, 64]})
+// OPT-DAG:     %[[C24:.+]] = stablehlo.constant dense<24> : tensor<8xi64>
+// OPT-DAG:     %[[C576:.+]] = stablehlo.constant dense<576> : tensor<8xi64>
+// OPT-DAG:     %[[C10:.+]] = stablehlo.constant dense<10> : tensor<8xi64>
+// OPT-DAG:     %[[C1000:.+]] = stablehlo.constant dense<1000> : tensor<8xi64>
+// OPT-NEXT:    %[[D1:.+]] = stablehlo.divide %[[A]], %[[C24]] : tensor<8xi64>
+// OPT-NEXT:    %[[R2:.+]] = stablehlo.remainder %[[D1]], %[[C24]] : tensor<8xi64>
+// OPT-NEXT:    %[[D2:.+]] = stablehlo.divide %[[A]], %[[C576]] : tensor<8xi64>
+// OPT-NEXT:    %[[MX:.+]] = stablehlo.maximum %[[D2]], %[[C10]] : tensor<8xi64>
+// OPT-NEXT:    %[[MN:.+]] = stablehlo.minimum %[[R2]], %[[C10]] : tensor<8xi64>
+// OPT-NEXT:    %[[LHSC:.+]] = stablehlo.divide %[[C1000]], %[[B]] : tensor<8xi64>
+// OPT-NEXT:    return %[[R2]], %[[D2]], %[[MX]], %[[MN]], %[[LHSC]]
+
+// A uiN constant whose sign bit is set must not fold to a signed op.
+func.func @no_fold_back_high_bit_const(%a: tensor<4xi8> {enzymexla.bounds = [0 : i8, 100 : i8]}) -> (tensor<4xi8>, tensor<4xi8>) {
+  %c200 = stablehlo.constant dense<200> : tensor<4xui8>
+  %cnonsplat = stablehlo.constant dense<[1, 2, 128, 3]> : tensor<4xui8>
+  %ua = stablehlo.bitcast_convert %a : (tensor<4xi8>) -> tensor<4xui8>
+  %umax = stablehlo.maximum %ua, %c200 : tensor<4xui8>
+  %max = stablehlo.bitcast_convert %umax : (tensor<4xui8>) -> tensor<4xi8>
+  %umin = stablehlo.minimum %ua, %cnonsplat : tensor<4xui8>
+  %min = stablehlo.bitcast_convert %umin : (tensor<4xui8>) -> tensor<4xi8>
+  return %max, %min : tensor<4xi8>, tensor<4xi8>
+}
+// OPT-LABEL: func.func @no_fold_back_high_bit_const
+// OPT:         %[[UMAX:.+]] = stablehlo.maximum %{{.+}}, %{{.+}} : tensor<4xui8>
+// OPT:         %[[MAX:.+]] = stablehlo.bitcast_convert %[[UMAX]] : (tensor<4xui8>) -> tensor<4xi8>
+// OPT:         %[[UMIN:.+]] = stablehlo.minimum %{{.+}}, %{{.+}} : tensor<4xui8>
+// OPT:         %[[MIN:.+]] = stablehlo.bitcast_convert %[[UMIN]] : (tensor<4xui8>) -> tensor<4xi8>
+// OPT:         return %[[MAX]], %[[MIN]]
+
+// Preserves sharding on a multi-use unsigned op and keeps an incompatible
+// sharding on an outer bitcast instead of dropping it.
+func.func @fold_back_chained_sharding(%a: tensor<8xi64> {enzymexla.bounds = [0 : i64, 10000 : i64]}, %b: tensor<8xi64> {enzymexla.bounds = [1 : i64, 64 : i64]}) -> (tensor<8xi64>, tensor<8xi64>, tensor<8xi64>) {
+  %ua = stablehlo.bitcast_convert %a : (tensor<8xi64>) -> tensor<8xui64>
+  %ub = stablehlo.bitcast_convert %b : (tensor<8xi64>) -> tensor<8xui64>
+  %d1 = stablehlo.divide %ua, %ub {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<8xui64>
+  %r2 = stablehlo.remainder %d1, %ub : tensor<8xui64>
+  %out_d1 = stablehlo.bitcast_convert %d1 : (tensor<8xui64>) -> tensor<8xi64>
+  %out_d1_replicated = stablehlo.bitcast_convert %d1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}]>]>} : (tensor<8xui64>) -> tensor<8xi64>
+  %out_r2 = stablehlo.bitcast_convert %r2 : (tensor<8xui64>) -> tensor<8xi64>
+  return %out_d1, %out_d1_replicated, %out_r2 : tensor<8xi64>, tensor<8xi64>, tensor<8xi64>
+}
+// OPT-LABEL: func.func @fold_back_chained_sharding
+// OPT-SAME:    (%[[A:.+]]: tensor<8xi64> {enzymexla.bounds = [0, 10000]}, %[[B:.+]]: tensor<8xi64> {enzymexla.bounds = [1, 64]})
+// OPT-NEXT:    %[[D1:.+]] = stablehlo.divide %[[A]], %[[B]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<8xi64>
+// OPT-NEXT:    %[[D1U:.+]] = stablehlo.bitcast_convert %[[D1]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<8xi64>) -> tensor<8xui64>
+// OPT-NEXT:    %[[R2:.+]] = stablehlo.remainder %[[D1]], %[[B]] : tensor<8xi64>
+// OPT-NEXT:    %[[D1REP:.+]] = stablehlo.bitcast_convert %[[D1U]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}]>]>} : (tensor<8xui64>) -> tensor<8xi64>
+// OPT-NEXT:    return %[[D1]], %[[D1REP]], %[[R2]]
+
+// Preserves sdy.sharding and mhlo.sharding on lowered uiN constants and
+// single-use unsigned ops.
+func.func @fold_back_sharded_const_and_single_use(%a: tensor<8xi64> {enzymexla.bounds = [0 : i64, 10000 : i64]}, %b: tensor<8xi64> {enzymexla.bounds = [1 : i64, 64 : i64]}) -> (tensor<8xi64>, tensor<8xi64>, tensor<8xi64>) {
+  %c24 = stablehlo.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} dense<24> : tensor<8xui64>
+  %ua = stablehlo.bitcast_convert %a : (tensor<8xi64>) -> tensor<8xui64>
+  %ub = stablehlo.bitcast_convert %b : (tensor<8xi64>) -> tensor<8xui64>
+  %q1 = stablehlo.divide %ua, %c24 : tensor<8xui64>
+  %out1 = stablehlo.bitcast_convert %q1 : (tensor<8xui64>) -> tensor<8xi64>
+  %q2 = stablehlo.divide %ua, %ub {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<8xui64>
+  %out2 = stablehlo.bitcast_convert %q2 : (tensor<8xui64>) -> tensor<8xi64>
+  %q3 = stablehlo.remainder %ua, %ub : tensor<8xui64>
+  %out3 = stablehlo.bitcast_convert %q3 {mhlo.sharding = "{devices=[2]<=[2]}"} : (tensor<8xui64>) -> tensor<8xi64>
+  return %out1, %out2, %out3 : tensor<8xi64>, tensor<8xi64>, tensor<8xi64>
+}
+// OPT-LABEL: func.func @fold_back_sharded_const_and_single_use
+// OPT-SAME:    (%[[A:.+]]: tensor<8xi64> {enzymexla.bounds = [0, 10000]}, %[[B:.+]]: tensor<8xi64> {enzymexla.bounds = [1, 64]})
+// OPT-NEXT:    %[[C24:.+]] = stablehlo.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} dense<24> : tensor<8xi64>
+// OPT-NEXT:    %[[Q1:.+]] = stablehlo.divide %[[A]], %[[C24]] : tensor<8xi64>
+// OPT-NEXT:    %[[Q2:.+]] = stablehlo.divide %[[A]], %[[B]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<8xi64>
+// OPT-NEXT:    %[[Q3:.+]] = stablehlo.remainder %[[A]], %[[B]] {mhlo.sharding = "{devices=[2]<=[2]}"} : tensor<8xi64>
+// OPT-NEXT:    return %[[Q1]], %[[Q2]], %[[Q3]]
+
+// Does not hoist a sharded outer bitcast from a nested block onto the outer
+// signed op.
+func.func @fold_back_cross_block_sharded_outer(%pred: tensor<i1>, %a: tensor<8xi64> {enzymexla.bounds = [0 : i64, 10000 : i64]}, %b: tensor<8xi64> {enzymexla.bounds = [1 : i64, 64 : i64]}) -> tensor<8xi64> {
+  %ua = stablehlo.bitcast_convert %a : (tensor<8xi64>) -> tensor<8xui64>
+  %ub = stablehlo.bitcast_convert %b : (tensor<8xi64>) -> tensor<8xui64>
+  %udiv = stablehlo.divide %ua, %ub : tensor<8xui64>
+  %res = "stablehlo.if"(%pred) ({
+    %div = stablehlo.bitcast_convert %udiv {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<8xui64>) -> tensor<8xi64>
+    stablehlo.return %div : tensor<8xi64>
+  }, {
+    stablehlo.return %a : tensor<8xi64>
+  }) : (tensor<i1>) -> tensor<8xi64>
+  return %res : tensor<8xi64>
+}
+// OPT-LABEL: func.func @fold_back_cross_block_sharded_outer
+// OPT-SAME:    (%[[PRED:.+]]: tensor<i1>, %[[A:.+]]: tensor<8xi64> {enzymexla.bounds = [0, 10000]}, %[[B:.+]]: tensor<8xi64> {enzymexla.bounds = [1, 64]})
+// OPT-NEXT:    %[[SDIV:.+]] = stablehlo.divide %[[A]], %[[B]] : tensor<8xi64>
+// OPT-NEXT:    %[[UDIV:.+]] = stablehlo.bitcast_convert %[[SDIV]] : (tensor<8xi64>) -> tensor<8xui64>
+// OPT:         "stablehlo.if"(%[[PRED]])
+// OPT:           %[[DIV:.+]] = stablehlo.bitcast_convert %[[UDIV]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<8xui64>) -> tensor<8xi64>
+// OPT:           stablehlo.return %[[DIV]] : tensor<8xi64>
+
+// Does not fold across a non-iN input bitcast, and does not fold a non-iN
+// outer bitcast directly into the signed op.
+func.func @non_signless_bitcasts(%f: tensor<8xf64>, %a: tensor<8xi64> {enzymexla.bounds = [0 : i64, 10000 : i64]}, %b: tensor<8xi64> {enzymexla.bounds = [1 : i64, 64 : i64]}) -> (tensor<8xui64>, tensor<8xf64>) {
+  %c24 = stablehlo.constant dense<24> : tensor<8xui64>
+  %uf = stablehlo.bitcast_convert %f : (tensor<8xf64>) -> tensor<8xui64>
+  %q_from_f = stablehlo.divide %uf, %c24 : tensor<8xui64>
+
+  %ua = stablehlo.bitcast_convert %a : (tensor<8xi64>) -> tensor<8xui64>
+  %ub = stablehlo.bitcast_convert %b : (tensor<8xi64>) -> tensor<8xui64>
+  %udiv = stablehlo.divide %ua, %ub : tensor<8xui64>
+  %as_f = stablehlo.bitcast_convert %udiv : (tensor<8xui64>) -> tensor<8xf64>
+  return %q_from_f, %as_f : tensor<8xui64>, tensor<8xf64>
+}
+// OPT-LABEL: func.func @non_signless_bitcasts
+// OPT-SAME:    (%[[F:.+]]: tensor<8xf64>, %[[A:.+]]: tensor<8xi64> {enzymexla.bounds = [0, 10000]}, %[[B:.+]]: tensor<8xi64> {enzymexla.bounds = [1, 64]})
+// OPT:         %[[UF:.+]] = stablehlo.bitcast_convert %[[F]] : (tensor<8xf64>) -> tensor<8xui64>
+// OPT:         %[[QF:.+]] = stablehlo.divide %[[UF]], %{{.+}} : tensor<8xui64>
+// OPT:         %[[SDIV:.+]] = stablehlo.divide %[[A]], %[[B]] : tensor<8xi64>
+// OPT:         %[[UDIV:.+]] = stablehlo.bitcast_convert %[[SDIV]] : (tensor<8xi64>) -> tensor<8xui64>
+// OPT:         %[[ASF:.+]] = stablehlo.bitcast_convert %[[UDIV]] : (tensor<8xui64>) -> tensor<8xf64>
+// OPT:         return %[[QF]], %[[ASF]]
