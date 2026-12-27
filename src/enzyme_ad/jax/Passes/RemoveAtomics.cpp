@@ -406,9 +406,8 @@ bool areDistinctNoAliasFunctionArgs(Value lhs, Value rhs) {
   if (!lhsArg || !rhsArg || lhsArg.getOwner() != rhsArg.getOwner())
     return false;
 
-  auto function =
-      dyn_cast<FunctionOpInterface>(lhsArg.getOwner()->getParentOp());
-  if (!function)
+  auto function = getFunctionOfArgument(lhsArg);
+  if (!function || rhsArg.getArgNumber() >= function.getNumArguments())
     return false;
 
   StringRef noAliasAttr = LLVM::LLVMDialect::getNoAliasAttrName();

@@ -61,24 +61,27 @@ using namespace mlir::arith;
 namespace mlir {
 namespace enzyme {
 
-/// Returns true if `value` is a block argument owned by a non-entry block of a
-/// `FunctionOpInterface` operation.
-static bool isNonEntryFunctionBlockArg(Value value) {
+/// Returns true if `value` is a block argument owned by a `FunctionOpInterface`
+/// that is not a leading argument of its entry block (e.g., a non-entry CFG
+/// block argument or a trailing attribution such as `gpu.func` workgroup
+/// memory).
+static bool isNonFunctionArgBlockArg(Value value) {
   auto blockArg = dyn_cast<BlockArgument>(value);
   if (!blockArg)
     return false;
-  Block *owner = blockArg.getOwner();
-  return isa_and_present<FunctionOpInterface>(owner->getParentOp()) &&
-         !owner->isEntryBlock();
+  return isa_and_present<FunctionOpInterface>(
+             blockArg.getOwner()->getParentOp()) &&
+         !getFunctionOfArgument(blockArg);
 }
 
 /// Returns the `sdy.sharding` attached to `value`, or null when absent or when
-/// `sdy::getShardableValue` resolves to a non-entry `FunctionOpInterface` block
-/// argument. Shardy's `sdy::getSharding` forwards any `FunctionOpInterface`
-/// block argument directly to `getArgAttrOfType` without an entry-block check.
+/// `sdy::getShardableValue` resolves to a `FunctionOpInterface` block argument
+/// that is not a function argument. Shardy's `sdy::getSharding` forwards any
+/// `FunctionOpInterface` block argument directly to `getArgAttrOfType` without
+/// checking that it is a leading entry-block argument.
 static sdy::TensorShardingAttr getSdySharding(Value value) {
   Value shardable = sdy::getShardableValue(value);
-  if (!shardable || isNonEntryFunctionBlockArg(shardable))
+  if (!shardable || isNonFunctionArgBlockArg(shardable))
     return sdy::TensorShardingAttr();
   return sdy::getSharding(value);
 }
@@ -97,10 +100,7 @@ static std::optional<Attribute> getMhloSharding(Value value) {
     return shardingAttr;
   }
   auto blockArg = cast<BlockArgument>(value);
-  Block *owner = blockArg.getOwner();
-  if (auto func =
-          dyn_cast_if_present<FunctionOpInterface>(owner->getParentOp());
-      func && owner->isEntryBlock()) {
+  if (auto func = getFunctionOfArgument(blockArg)) {
     if (Attribute shardingAttr =
             func.getArgAttr(blockArg.getArgNumber(), xla::kMhloSharding))
       return shardingAttr;

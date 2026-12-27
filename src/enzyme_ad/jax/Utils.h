@@ -9,6 +9,7 @@
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Types.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/DenseMap.h"
@@ -466,11 +467,14 @@ SmallVector<Attribute> getUpdatedAttrList(Value val, StringRef attrName,
 }
 
 /// Returns the function `blockArg` is an argument of, or null if `blockArg`
-/// does not belong to the entry block of a function.
+/// is not a leading entry-block argument of a `FunctionOpInterface` (e.g., a
+/// non-entry CFG block argument or a trailing entry-block attribution such as
+/// `gpu.func` workgroup/private memory).
 inline FunctionOpInterface getFunctionOfArgument(BlockArgument blockArg) {
   Block *owner = blockArg.getOwner();
   auto func = dyn_cast_if_present<FunctionOpInterface>(owner->getParentOp());
-  if (!func || !owner->isEntryBlock())
+  if (!func || !owner->isEntryBlock() ||
+      blockArg.getArgNumber() >= func.getNumArguments())
     return nullptr;
   return func;
 }
