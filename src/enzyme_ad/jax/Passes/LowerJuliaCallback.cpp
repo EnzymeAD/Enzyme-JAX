@@ -29,13 +29,16 @@ using CompileCallbackFn = int64_t (*)(void * /*callback*/,
 
 // The name that ReactantExtra/xla_ffi.cpp registers the julia callback of
 // `backend` under, or an empty string if it registers none.
-static StringRef callbackTarget(StringRef backend) {
+static StringRef callbackTarget(StringRef backend, bool hasData) {
   if (backend == "cpu")
-    return "reactant_julia_host_callback";
+    return hasData ? "reactant_julia_host_data_callback"
+                   : "reactant_julia_host_callback";
   if (backend == "cuda")
-    return "reactant_julia_cuda_callback";
+    return hasData ? "reactant_julia_cuda_data_callback"
+                   : "reactant_julia_cuda_callback";
   if (backend == "rocm")
-    return "reactant_julia_rocm_callback";
+    return hasData ? "reactant_julia_rocm_data_callback"
+                   : "reactant_julia_rocm_callback";
   return "";
 }
 
@@ -46,7 +49,20 @@ struct LowerJuliaCallbackPass
   using Base::Base;
 
   bool lowerCallback(stablehlo::CustomCallOp call) {
-    StringRef target = callbackTarget(backend.getValue());
+    auto config = dyn_cast_or_null<DictionaryAttr>(call.getBackendConfigAttr());
+    Attribute rawData = config ? config.get("callback_data") : nullptr;
+    IntegerAttr data;
+    if (rawData) {
+      data = dyn_cast<IntegerAttr>(rawData);
+      if (!data) {
+        call.emitError() << "expected an integer callback_data in the backend "
+                            "config of a julia callback";
+        return false;
+      }
+    }
+    bool hasData = data != nullptr;
+
+    StringRef target = callbackTarget(backend.getValue(), hasData);
     if (target.empty()) {
       call.emitError() << "julia callbacks are not supported on backend '"
                        << backend.getValue() << "'";
@@ -54,8 +70,6 @@ struct LowerJuliaCallbackPass
     }
 
     if (compile_fn) {
-      auto config =
-          dyn_cast_or_null<DictionaryAttr>(call.getBackendConfigAttr());
       auto ptr = config ? config.getAs<IntegerAttr>("callback_ptr") : nullptr;
       if (!ptr) {
         call.emitError() << "expected an integer callback_ptr in the backend "
@@ -73,8 +87,17 @@ struct LowerJuliaCallbackPass
       }
 
       Builder builder(call.getContext());
-      call.setBackendConfigAttr(builder.getDictionaryAttr(builder.getNamedAttr(
-          "callback_ptr", builder.getI64IntegerAttr(compiled))));
+      if (hasData) {
+        call.setBackendConfigAttr(builder.getDictionaryAttr({
+            builder.getNamedAttr("callback_data", data),
+            builder.getNamedAttr("callback_ptr",
+                                 builder.getI64IntegerAttr(compiled)),
+        }));
+      } else {
+        call.setBackendConfigAttr(
+            builder.getDictionaryAttr(builder.getNamedAttr(
+                "callback_ptr", builder.getI64IntegerAttr(compiled))));
+      }
     }
 
     call.setCallTargetName(target);
