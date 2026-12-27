@@ -1976,6 +1976,12 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     Each conversion takes the original FP32 state as input. The tape
     still holds four bytes per element and the loop state stays in FP32.
 
+    In paired loops, tensor-core-reduce can reuse the rounded residual
+    X - H @ X when the reverse sweep needs its transpose for another dot.
+    X must be replayable and the arithmetic and state slots must match.
+    Reuse one input-sized tape for the transposed result. Compared with
+    replaying X alone this trades scratch for one fewer dot per iteration.
+
     Before AD, optionally detach the common maximum of a finite softmax
     or log-softmax along the normalization axis. In guarded FP32 log-sum-exp,
     detach the two cancelling uses of the maximum together. Keep the empty

@@ -1287,12 +1287,141 @@ bool isImmutableInput(Value ptr, StringRef function,
 } // namespace mlir::enzyme::triton_detail
 
 namespace {
+// Store a new tile at the insertion point, keeping the extent, indices and
+// optional dynamic size annotations of the matched tape.
+static void replaceTapeTile(PatternRewriter &rewriter, LoopTape &tape,
+                            memref::AllocOp alloc, Value tile, Operation *old,
+                            Operation *first) {
+  auto storePoint = rewriter.saveInsertionPoint();
+  rewriter.setInsertionPoint(alloc);
+  auto type = MemRefType::get(alloc.getType().getShape(), tile.getType());
+  auto buffer = memref::AllocOp::create(rewriter, alloc.getLoc(), type,
+                                        alloc.getDynamicSizes(),
+                                        alloc.getAlignmentAttr());
+  rewriter.restoreInsertionPoint(storePoint);
+  IRMapping map;
+  map.map(alloc.getResult(), buffer.getResult());
+  map.map(tape.store->getOperand(0), tile);
+  rewriter.clone(*tape.store, map);
+  rewriter.setInsertionPoint(first);
+  if (auto load = dyn_cast<enzyme::LoadOp>(tape.load))
+    rewriter.replaceOpWithNewOp<enzyme::LoadOp>(old, buffer, load.getIndices(),
+                                                load.getSizes(),
+                                                load.getStaticSizesAttr());
+  else
+    rewriter.replaceOpWithNewOp<memref::LoadOp>(
+        old, buffer, cast<memref::LoadOp>(tape.load).getIndices());
+  if (tape.dealloc) {
+    rewriter.setInsertionPoint(tape.dealloc);
+    memref::DeallocOp::create(rewriter, tape.dealloc.getLoc(), buffer);
+  }
+}
+
+// Match the rounded residual X - H * X. The pullback of a second dot
+// often needs its transpose. Replaying immutable X should not make the
+// reverse sweep repeat the first matrix multiply.
+struct DotResidual {
+  tt::DotOp dot;
+  arith::ExtFOp extend;
+  arith::SubFOp sub;
+  arith::TruncFOp trunc;
+
+  static std::optional<DotResidual> match(Operation *user, Value x,
+                                          Block *body) {
+    auto dot = dyn_cast<tt::DotOp>(user);
+    if (!dot || dot.getB() != x || !dot->hasOneUse() ||
+        user->getBlock() != body)
+      return std::nullopt;
+    auto sub = dyn_cast<arith::SubFOp>(*dot->user_begin());
+    if (!sub || sub.getRhs() != dot || !sub->hasOneUse() ||
+        sub->getBlock() != body)
+      return std::nullopt;
+    auto ext = sub.getLhs().getDefiningOp<arith::ExtFOp>();
+    auto trunc = dyn_cast<arith::TruncFOp>(*sub->user_begin());
+    if (!ext || ext.getIn() != x || !trunc || trunc.getType() != x.getType() ||
+        trunc->getBlock() != body || !trunc->hasOneUse())
+      return std::nullopt;
+    return DotResidual{dot, ext, sub, trunc};
+  }
+
+  bool equivalent(DotResidual &other, LoopTape &tape) {
+    if (dot.getC() != other.dot.getC() ||
+        dot->getAttrDictionary() != other.dot->getAttrDictionary() ||
+        extend->getAttrDictionary() != other.extend->getAttrDictionary() ||
+        sub->getAttrDictionary() != other.sub->getAttrDictionary() ||
+        trunc->getAttrDictionary() != other.trunc->getAttrDictionary())
+      return false;
+    // H must come from the same iteration. A mixed-precision recurrence
+    // may tape H in FP32 and apply the same rounding in both sweeps.
+    Value lhs = dot.getA(), rhs = other.dot.getA();
+    if (auto r = rhs.getDefiningOp<arith::TruncFOp>()) {
+      auto l = lhs.getDefiningOp<arith::TruncFOp>();
+      if (!l || l.getType() != r.getType() ||
+          l->getAttrDictionary() != r->getAttrDictionary())
+        return false;
+      lhs = l.getIn();
+      rhs = r.getIn();
+    }
+    Operation *load = rhs.getDefiningOp();
+    if (!isa_and_nonnull<enzyme::LoadOp, memref::LoadOp>(load))
+      return false;
+    auto alloc = load->getOperand(0).getDefiningOp<memref::AllocOp>();
+    auto state = alloc ? LoopTape::match(alloc) : std::nullopt;
+    return state && state->store->getOperand(0) == lhs &&
+           state->forward == tape.forward && state->reverse == tape.reverse;
+  }
+};
+
+static void saveDotResidual(PatternRewriter &rewriter, LoopTape &tape,
+                            memref::AllocOp alloc) {
+  auto type = dyn_cast<RankedTensorType>(alloc.getType().getElementType());
+  if (!type || type.getRank() != 2 || type.getEncoding() ||
+      !type.hasStaticShape() || type.getDimSize(0) < 32 ||
+      type.getDimSize(1) < 16 ||
+      !(type.getElementType().isF16() || type.getElementType().isBF16()))
+    return;
+  Value saved = tape.store->getOperand(0), loaded = tape.load->getResult(0);
+  for (Operation *op : loaded.getUsers()) {
+    auto rev = DotResidual::match(op, loaded, tape.reverse.getBody());
+    if (!rev)
+      continue;
+    auto trans = dyn_cast<tt::TransOp>(*rev->trunc->user_begin());
+    if (!trans || trans->getBlock() != tape.reverse.getBody() ||
+        trans.getOrder() != ArrayRef<int32_t>({1, 0}))
+      continue;
+    // Keep replay for FP32 consumers. The extra live tile competes
+    // with the registers needed by the widened product.
+    if (!trans->hasOneUse() || !isa<tt::DotOp>(*trans->user_begin()))
+      continue;
+    for (Operation *user : saved.getUsers()) {
+      auto fwd = DotResidual::match(user, saved, tape.forward.getBody());
+      if (!fwd || !fwd->equivalent(*rev, tape))
+        continue;
+      auto use = dyn_cast<tt::DotOp>(*fwd->trunc->user_begin());
+      if (!use || use.getA() != fwd->trunc ||
+          use->getBlock() != tape.forward.getBody() ||
+          !tape.store->isBeforeInBlock(use))
+        continue;
+      // Repurpose at most one input-sized tape. Write it in the layout
+      // consumed by the reverse dot, with the original sizes and indices.
+      rewriter.setInsertionPointAfter(use);
+      IRMapping mapping;
+      mapping.map(rev->trunc.getResult(), fwd->trunc.getResult());
+      Value tile = rewriter.clone(*trans, mapping)->getResult(0);
+      replaceTapeTile(rewriter, tape, alloc, tile, trans, tape.load);
+      return;
+    }
+  }
+}
+
 struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
   ReplayImmutableLoad(MLIRContext *ctx, StringRef function,
                       ArrayRef<int64_t> readonlyArgs,
-                      ArrayRef<int64_t> noaliasArgs, PatternBenefit benefit)
+                      ArrayRef<int64_t> noaliasArgs, PatternBenefit benefit,
+                      bool saveResiduals)
       : OpRewritePattern(ctx, benefit), function(function),
-        readonlyArgs(readonlyArgs), noaliasArgs(noaliasArgs) {}
+        readonlyArgs(readonlyArgs), noaliasArgs(noaliasArgs),
+        saveResiduals(saveResiduals) {}
 
   LogicalResult matchAndRewrite(memref::AllocOp alloc,
                                 PatternRewriter &rewriter) const override {
@@ -1328,6 +1457,8 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
     if (!collectRecipe(saved, forward, source, recipe))
       return failure();
 
+    if (saveResiduals)
+      saveDotResidual(rewriter, *tape, alloc);
     rewriter.setInsertionPoint(load);
     IRMapping mapping;
     Value iv = slot;
@@ -1349,6 +1480,7 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
 private:
   std::string function;
   SmallVector<int64_t> readonlyArgs, noaliasArgs;
+  bool saveResiduals;
 };
 
 // A mixed-precision pullback can reload a large FP32 state just to compute
@@ -1384,24 +1516,10 @@ struct SaveTruncatedState : OpRewritePattern<memref::AllocOp> {
       return failure();
 
     for (arith::TruncFOp trunc : {bf16, fp16}) {
-      rewriter.setInsertionPoint(alloc);
-      auto type = MemRefType::get(alloc.getType().getShape(), trunc.getType());
-      auto buffer = memref::AllocOp::create(rewriter, alloc.getLoc(), type,
-                                            alloc.getDynamicSizes(),
-                                            alloc.getAlignmentAttr());
       rewriter.setInsertionPoint(tape->store);
       IRMapping map;
       map.map(tape->load->getResult(0), tape->store->getOperand(0));
       Value rounded = rewriter.clone(*trunc, map)->getResult(0);
-      if (auto store = dyn_cast<enzyme::StoreOp>(tape->store))
-        enzyme::StoreOp::create(rewriter, store.getLoc(), rounded, buffer,
-                                store.getIndices(), store.getSizes(),
-                                store.getStaticSizesAttr());
-      else
-        memref::StoreOp::create(
-            rewriter, tape->store->getLoc(), rounded, buffer,
-            cast<memref::StoreOp>(tape->store).getIndices());
-
       // The private tape has no writes in reverse. Load each tile at its
       // first consumer, before the enclosing op for a nested use.
       Block *body = tape->reverse.getBody();
@@ -1411,18 +1529,11 @@ struct SaveTruncatedState : OpRewritePattern<memref::AllocOp> {
         if (anchor->isBeforeInBlock(first))
           first = anchor;
       }
-      rewriter.setInsertionPoint(first);
-      if (auto load = dyn_cast<enzyme::LoadOp>(tape->load))
-        rewriter.replaceOpWithNewOp<enzyme::LoadOp>(
-            trunc, buffer, load.getIndices(), load.getSizes(),
-            load.getStaticSizesAttr());
-      else
-        rewriter.replaceOpWithNewOp<memref::LoadOp>(
-            trunc, buffer, cast<memref::LoadOp>(tape->load).getIndices());
-      if (tape->dealloc) {
-        rewriter.setInsertionPoint(tape->dealloc);
-        memref::DeallocOp::create(rewriter, tape->dealloc.getLoc(), buffer);
-      }
+      // If saving the residual leaves only a transpose, issue the state
+      // read with the other tape loads to overlap it with independent dots.
+      if (trunc->hasOneUse() && isa<tt::TransOp>(*trunc->user_begin()))
+        first = tape->load;
+      replaceTapeTile(rewriter, *tape, alloc, rounded, trunc, first);
     }
     tape->erase(rewriter);
     return success();
@@ -1830,9 +1941,10 @@ void addRemoveTritonAtomics(RewritePatternSet &patterns, StringRef function,
 void addReplayImmutableLoad(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> readonlyArgs,
                             ArrayRef<int64_t> noaliasArgs,
-                            PatternBenefit benefit) {
+                            PatternBenefit benefit, bool saveResiduals) {
   patterns.add<ReplayImmutableLoad>(patterns.getContext(), function,
-                                    readonlyArgs, noaliasArgs, benefit);
+                                    readonlyArgs, noaliasArgs, benefit,
+                                    saveResiduals);
 }
 } // namespace mlir::enzyme
 
@@ -1864,7 +1976,8 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
   }
   if (!options.readonlyArgs.empty() || !options.noaliasArgs.empty())
     enzyme::addReplayImmutableLoad(patterns, fn.getName(), options.readonlyArgs,
-                                   options.noaliasArgs);
+                                   options.noaliasArgs, /*benefit=*/1,
+                                   options.tensorCoreReduce);
 
   bool tiled = !options.gradientArgs.empty() || !options.gradientGrid.empty() ||
                !options.gradientConstants.empty();

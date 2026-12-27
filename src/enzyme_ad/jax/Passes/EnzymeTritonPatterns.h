@@ -48,7 +48,8 @@ void addRemoveTritonAtomics(RewritePatternSet &patterns, StringRef function,
 void addReplayImmutableLoad(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> readonlyArgs,
                             ArrayRef<int64_t> noaliasArgs,
-                            PatternBenefit benefit = 1);
+                            PatternBenefit benefit = 1,
+                            bool saveResiduals = false);
 } // namespace mlir::enzyme
 
 #endif
