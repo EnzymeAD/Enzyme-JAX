@@ -346,17 +346,36 @@ static bool reduces(tt::ReduceOp reduce, Value input, unsigned axis) {
          block.getTerminator()->getOperand(0) == combine.getResult();
 }
 
+// The dense row contract fixes pid_y for a single column tile. Expose
+// the common zero origin of the indexed target and the dense lanes.
+struct FoldSingleColumnId : OpRewritePattern<tt::GetProgramIdOp> {
+  FoldSingleColumnId(MLIRContext *ctx, StringRef function,
+                     PatternBenefit benefit)
+      : OpRewritePattern(ctx, benefit), function(function) {}
+
+  LogicalResult matchAndRewrite(tt::GetProgramIdOp id,
+                                PatternRewriter &rewriter) const override {
+    auto fn = id->getParentOfType<tt::FuncOp>();
+    if (!fn || fn.getName() != function || id.getAxis() != tt::ProgramIDDim::Y)
+      return failure();
+    rewriter.replaceOpWithNewOp<arith::ConstantIntOp>(id, 0, 32);
+    return success();
+  }
+
+  std::string function;
+};
+
 // Prove all updates to a gradient together, before changing any of them.
 // Keep the specialized row proof for dynamic strides known at launch.
 struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
   RemoveTritonAtomics(MLIRContext *ctx, StringRef function,
                       ArrayRef<int64_t> zeroedArgs, ArrayRef<int64_t> widthArgs,
                       int64_t rowWidth, int64_t columnTiles, bool fp32AtomicFtz,
-                      PatternBenefit benefit)
+                      bool cudaAtomicAdd, PatternBenefit benefit)
       : OpRewritePattern(ctx, benefit), function(function),
         gradients(zeroedArgs), zeroedArgs(zeroedArgs), widthArgs(widthArgs),
         rowWidth(rowWidth), columnTiles(columnTiles),
-        fp32AtomicFtz(fp32AtomicFtz) {}
+        fp32AtomicFtz(fp32AtomicFtz), cudaAtomicAdd(cudaAtomicAdd) {}
 
   RemoveTritonAtomics(MLIRContext *ctx, StringRef function,
                       ArrayRef<int64_t> gradientArgs, ArrayRef<int64_t> grid,
@@ -393,7 +412,7 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
           site.getScope() != tt::MemSyncScope::GPU ||
           !site.getResult().use_empty() ||
           (!isa<RankedTensorType>(site.getVal().getType()) &&
-           (!fresh || grid.empty() || site.getVal().getType() != elem)))
+           (!fresh || site.getVal().getType() != elem)))
         return failure();
 
     auto fn = cast<tt::FuncOp>(arg.getOwner()->getParentOp());
@@ -408,7 +427,11 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
       return failure();
     DenseSet<Operation *> revisited;
     if (grid.empty()) {
-      if (op->getBlock() != arg.getOwner() || !isUniqueRow(op, arg))
+      if (updates.size() == 2 && cudaAtomicAdd)
+        return foldIndexedRow(rewriter, arg, updates.front(), updates.back());
+      if (updates.size() != 1 ||
+          !isa<RankedTensorType>(op.getVal().getType()) ||
+          op->getBlock() != arg.getOwner() || !isUniqueRow(op, arg))
         return failure();
     } else {
       auto sites =
@@ -845,6 +868,140 @@ private:
     return arith::SelectOp::create(rewriter, loc, isZero, zero, val);
   }
 
+  // Prove the masked point is in [0, rowWidth) before narrowing its i64
+  // index. With one column tile, any pid_y * block starts at zero. A
+  // clipped tile end may be smaller than the width, never larger.
+  bool inRow(Value mask, Value index, Block *entry) const {
+    auto bounds = mask.getDefiningOp<arith::AndIOp>();
+    if (!bounds)
+      return false;
+    auto lower = bounds.getLhs().getDefiningOp<arith::CmpIOp>();
+    auto upper = bounds.getRhs().getDefiningOp<arith::CmpIOp>();
+    if (!lower || !upper || lower.getLhs() != index || upper.getLhs() != index)
+      return false;
+    using Pred = arith::CmpIPredicate;
+    if (lower.getPredicate() == Pred::slt)
+      std::swap(lower, upper);
+    if (lower.getPredicate() != Pred::sge || upper.getPredicate() != Pred::slt)
+      return false;
+    auto narrow = [](Value v) {
+      if (auto ext = v.getDefiningOp<arith::ExtSIOp>())
+        return ext.getIn();
+      return v;
+    };
+    Value lo = narrow(lower.getRhs()), hi = narrow(upper.getRhs());
+    auto start = lo.getDefiningOp<arith::MulIOp>();
+    if (!matchPattern(lo, m_Zero()) &&
+        !(start && (isPid(start.getLhs(), tt::ProgramIDDim::Y) ||
+                    isPid(start.getRhs(), tt::ProgramIDDim::Y))))
+      return false;
+    if (auto end = hi.getDefiningOp<arith::MinSIOp>())
+      return isWidth(end.getLhs(), entry) || isWidth(end.getRhs(), entry);
+    return isWidth(hi, entry);
+  }
+
+  // For a single tile per row, fold a predicated scalar update into
+  // the unique dense writer. The argument use walk has checked both sites.
+  // Never infer the target range from the tensor shape alone.
+  LogicalResult foldIndexedRow(PatternRewriter &b, BlockArgument arg,
+                               tt::AtomicRMWOp dense,
+                               tt::AtomicRMWOp point) const {
+    if (columnTiles != 1 || rowWidth <= 0 || rowWidth > INT32_MAX)
+      return failure();
+    Type elem = cast<tt::PointerType>(arg.getType()).getPointeeType();
+    if (dense.getVal().getType() == elem)
+      std::swap(dense, point);
+    auto type = dyn_cast<RankedTensorType>(dense.getVal().getType());
+    auto entry = arg.getOwner();
+    if (!type || type.getRank() != 1 || type.getEncoding() ||
+        type.getElementType() != elem || point.getVal().getType() != elem ||
+        dense->getBlock() != entry || !point.getMask())
+      return failure();
+    auto branch = dyn_cast<scf::IfOp>(point->getParentOp());
+    if (!branch || branch->getBlock() != entry ||
+        !branch->isBeforeInBlock(dense))
+      return failure();
+    auto vectorPtr = dense.getPtr().getDefiningOp<tt::AddPtrOp>();
+    auto scalarPtr = point.getPtr().getDefiningOp<tt::AddPtrOp>();
+    if (!vectorPtr || !scalarPtr || scalarPtr.getPtr() != arg ||
+        !isColumn(vectorPtr.getOffset(), dense.getMask(), entry))
+      return failure();
+    auto splat = vectorPtr.getPtr().getDefiningOp<tt::SplatOp>();
+    if (!splat)
+      return failure();
+    auto row = splat.getSrc().getDefiningOp<tt::AddPtrOp>();
+    auto offset = scalarPtr.getOffset().getDefiningOp<arith::AddIOp>();
+    if (!row || row.getPtr() != arg || !isRowOffset(row.getOffset(), entry) ||
+        !offset)
+      return failure();
+    Value index = offset.getRhs(), base = offset.getLhs();
+    if (index == row.getOffset())
+      std::swap(index, base);
+    if (base != row.getOffset() || index.getParentBlock() != entry ||
+        !index.getType().isInteger(64))
+      return failure();
+
+    if (!inRow(point.getMask(), index, entry))
+      return failure();
+
+    Location loc = point.getLoc();
+    b.setInsertionPoint(branch);
+    Value zero = arith::ConstantOp::create(b, loc, b.getZeroAttr(elem));
+    SmallVector<Type> types(branch.getResultTypes());
+    types.push_back(elem);
+    auto updated =
+        scf::IfOp::create(b, branch.getLoc(), types, branch.getCondition(),
+                          /*addThenBlock=*/false, /*addElseBlock=*/false);
+    updated->setAttrs(branch->getAttrs());
+    b.inlineRegionBefore(branch.getThenRegion(), updated.getThenRegion(),
+                         updated.getThenRegion().end());
+    b.inlineRegionBefore(branch.getElseRegion(), updated.getElseRegion(),
+                         updated.getElseRegion().end());
+    b.setInsertionPoint(point);
+    Value selected =
+        arith::SelectOp::create(b, loc, point.getMask(), point.getVal(), zero);
+    auto yieldExtra = [&](Block *block, Value extra) {
+      auto yield = block->getTerminator();
+      b.modifyOpInPlace(yield, [&] {
+        yield->insertOperands(yield->getNumOperands(), extra);
+      });
+    };
+    bool inThen = updated.thenBlock() == point->getBlock();
+    yieldExtra(updated.thenBlock(), inThen ? selected : zero);
+    if (updated.getElseRegion().empty()) {
+      b.createBlock(&updated.getElseRegion());
+      scf::YieldOp::create(b, loc, zero);
+    } else {
+      yieldExtra(updated.elseBlock(), inThen ? zero : selected);
+    }
+    b.eraseOp(point);
+    b.replaceOp(branch, updated.getResults().drop_back());
+
+    b.setInsertionPoint(dense);
+    loc = dense.getLoc();
+    Value col = vectorPtr.getOffset();
+    // Even when an out-of-range index truncates to a valid column, the
+    // corresponding scalar is +0 because the original i64 mask was false.
+    Value i = arith::TruncIOp::create(b, loc, b.getI32Type(), index);
+    Value broadcast = tt::SplatOp::create(b, loc, col.getType(), i);
+    Value hit =
+        arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, col, broadcast);
+    // Normalize signed zero and flush FP32 subnormals in the scalar.
+    Value normalized =
+        addToZero(b, loc, updated.getResults().back(), zero, elem);
+    Value amount = tt::SplatOp::create(b, loc, type, normalized);
+    Value zeros = arith::ConstantOp::create(b, loc, b.getZeroAttr(type));
+    // Select the final result so the dense calculation does not wait for
+    // the target predicate. Other lanes still add to positive zero, which
+    // matters for signed zeros and subnormals.
+    Value hitSum = roundedAdd(b, loc, amount, dense.getVal(), elem);
+    Value missSum = addToZero(b, loc, dense.getVal(), zeros, elem);
+    Value sum = arith::SelectOp::create(b, loc, hit, hitSum, missSum);
+    tt::StoreOp::create(b, loc, dense.getPtr(), sum, dense.getMask());
+    b.eraseOp(dense);
+    return success();
+  }
+
   bool isUniqueRow(tt::AtomicRMWOp op, BlockArgument arg) const {
     if (cast<RankedTensorType>(op.getVal().getType()).getRank() != 1 ||
         rowWidth <= 0 || rowWidth > INT32_MAX)
@@ -939,7 +1096,7 @@ private:
   std::string function;
   SmallVector<int64_t> gradients, zeroedArgs, widthArgs, grid, constants;
   int64_t rowWidth = 0, columnTiles = 0;
-  bool fp32AtomicFtz, cudaAtomicAdd = false;
+  bool fp32AtomicFtz, cudaAtomicAdd;
 };
 
 // Replay one load, its address and mask, and the original tile conversion.
@@ -1635,10 +1792,12 @@ void addStoreZeroedGradient(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> zeroedArgs,
                             ArrayRef<int64_t> widthArgs, int64_t rowWidth,
                             int64_t columnTiles, bool fp32AtomicFtz,
-                            PatternBenefit benefit) {
+                            bool cudaAtomicAdd, PatternBenefit benefit) {
+  if (!zeroedArgs.empty() && columnTiles == 1)
+    patterns.add<FoldSingleColumnId>(patterns.getContext(), function, benefit);
   patterns.add<RemoveTritonAtomics>(patterns.getContext(), function, zeroedArgs,
                                     widthArgs, rowWidth, columnTiles,
-                                    fp32AtomicFtz, benefit);
+                                    fp32AtomicFtz, cudaAtomicAdd, benefit);
 }
 void addRemoveTritonAtomics(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> gradientArgs,
@@ -1743,7 +1902,8 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
         return fn.emitError("expected an i32 width at index ") << index;
     enzyme::addStoreZeroedGradient(patterns, fn.getName(), options.zeroedArgs,
                                    options.widthArgs, options.rowWidth,
-                                   options.columnTiles, options.fp32AtomicFtz);
+                                   options.columnTiles, options.fp32AtomicFtz,
+                                   options.cudaAtomicAdd);
   }
 
   if (options.detachSoftmaxShift)

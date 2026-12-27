@@ -38,11 +38,14 @@ def ApplyTritonStoreZeroedGradient
     buffers, a (rows, column_tiles, 1) launch, and the value row_width for
     each listed width argument. Indices refer to the named TTIR function.
     fp32_atomic_ftz promises that global FP32 atomics flush subnormals.
+    cuda_atomic_add permits PTX to combine an indexed contribution
+    with the dense update for a single column tile.
   }];
   let arguments = (ins StrAttr:$function, DenseI64ArrayAttr:$zeroed_args,
                        OptionalAttr<DenseI64ArrayAttr>:$width_args,
                        I64Attr:$row_width, I64Attr:$column_tiles,
                        OptionalAttr<BoolAttr>:$fp32_atomic_ftz,
+                       OptionalAttr<BoolAttr>:$cuda_atomic_add,
                        OptionalAttr<I64Attr>:$benefit);
 }
 

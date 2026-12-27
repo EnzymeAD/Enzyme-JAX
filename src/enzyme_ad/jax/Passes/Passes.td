@@ -1937,7 +1937,11 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     Replace a single relaxed FP16 or BF16 atomic addition with a masked
     store only after proving exclusive ownership across programs and lanes.
     These types must preserve subnormals. Only enable FP32 on targets
-    with flush-to-zero global atomics, via fp32-atomic-ftz.
+    with flush-to-zero global atomics, via fp32-atomic-ftz. For one column
+    tile, simplify the column program id to zero. With cuda-atomic-add,
+    fold a conditional scalar update into the dense store when
+    the original bounds prove the index lies in the same row. Keep the
+    branch and scalar mask. Round both terms as for CUDA atomics.
 
     With the tiled gradient contract, tensor-core-reduce also narrows
     dot inputs before removing relaxed gradient atomic adds. Preserve
