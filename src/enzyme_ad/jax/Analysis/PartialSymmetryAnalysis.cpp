@@ -86,6 +86,8 @@ PartialSymmetryAnnotation
 PartialSymmetryAnnotation::meet(const PartialSymmetryAnnotation &lhs,
                                 const PartialSymmetryAnnotation &rhs) {
   PartialSymmetryAnnotation result = createNotSymmetric(lhs.getRank());
+  if (lhs.getRank() != rhs.getRank())
+    return result;
 
   for (int64_t i = 0; i < lhs.getRank(); ++i) {
     for (int64_t j = 0; j < i; ++j) {
@@ -413,12 +415,15 @@ PartialSymmetryAnnotation PartialSymmetryAnnotation::createFromDimensionSets(
 
 std::optional<PartialSymmetryAnnotation>
 PartialSymmetryAnnotation::createFromIR(Value val) {
+  auto rankedType = dyn_cast<RankedTensorType>(val.getType());
+  if (!rankedType)
+    return std::nullopt;
+  int64_t rank = rankedType.getRank();
+
   auto blockArg = dyn_cast<BlockArgument>(val);
   if (blockArg) {
-    Block *owner = blockArg.getOwner();
-    auto funcOpInterface =
-        dyn_cast_if_present<FunctionOpInterface>(owner->getParentOp());
-    if (!funcOpInterface || !owner->isEntryBlock()) {
+    auto funcOpInterface = getFunctionOfArgument(blockArg);
+    if (!funcOpInterface) {
       return std::nullopt;
     }
 
@@ -439,7 +444,6 @@ PartialSymmetryAnnotation::createFromIR(Value val) {
         }
 
         auto dimensionSetAttrs = partialSymmetryAttr.getValues();
-        auto rank = cast<RankedTensorType>(val.getType()).getRank();
 
         SmallVector<ArrayRef<int64_t>> dimensionSets;
         for (auto dimensionSetAttr : dimensionSetAttrs) {
@@ -459,7 +463,7 @@ PartialSymmetryAnnotation::createFromIR(Value val) {
     return std::nullopt;
 
   auto arrayAttr = op->getAttrOfType<ArrayAttr>("enzymexla.partial_symmetry");
-  if (!arrayAttr || arrayAttr.empty())
+  if (!arrayAttr || arrayAttr.size() != op->getNumResults())
     return std::nullopt;
 
   auto opResult = dyn_cast<OpResult>(val);
@@ -475,7 +479,6 @@ PartialSymmetryAnnotation::createFromIR(Value val) {
     return std::nullopt;
 
   auto dimensionSetAttrs = partialSymmetryAttr.getValues();
-  auto rank = cast<RankedTensorType>(val.getType()).getRank();
 
   SmallVector<ArrayRef<int64_t>> dimensionSets;
   for (auto dimensionSetAttr : dimensionSetAttrs) {
@@ -526,6 +529,10 @@ PartialSymmetryLattice::PartialSymmetryLattice(Value v)
   }
 }
 
+ChangeResult PartialSymmetryLattice::join(const AbstractSparseLattice &rhs) {
+  return meet(rhs);
+}
+
 ChangeResult PartialSymmetryLattice::meet(const AbstractSparseLattice &rhs) {
   const auto *rhsStruct =
       reinterpret_cast<const PartialSymmetryLattice *>(&rhs);
@@ -550,13 +557,14 @@ void PartialSymmetryLattice::print(raw_ostream &os) const { value.print(os); }
 void PartialSymmetryAnalysis::setToEntryState(PartialSymmetryLattice *lattice) {
   auto annotation =
       PartialSymmetryAnnotation::createFromIR(lattice->getAnchor());
-  if (annotation.has_value()) {
-    lattice->setValue(annotation.value());
+  PartialSymmetryAnnotation newValue =
+      annotation.has_value() ? annotation.value()
+                             : PartialSymmetryAnnotation::createNotSymmetric(
+                                   lattice->getValue().getRank());
+  if (lattice->getValue() == newValue)
     return;
-  }
-
-  lattice->setValue(PartialSymmetryAnnotation::createNotSymmetric(
-      lattice->getValue().getRank()));
+  lattice->setValue(newValue);
+  propagateIfChanged(lattice, ChangeResult::Change);
 }
 
 LogicalResult PartialSymmetryAnalysis::visitOperation(
@@ -689,6 +697,8 @@ LogicalResult PartialSymmetryAnalysis::visitOperation(
       propagateIfChanged(results[i], resultNew == resultOrig
                                          ? ChangeResult::NoChange
                                          : ChangeResult::Change);
+    } else {
+      setToEntryState(results[i]);
     }
   }
 
