@@ -75,6 +75,31 @@ module {
     return %res#2 : tensor<2x2xf64>
   }
 
+  func.func private @while_jac_var_trip(%n: tensor<i64>, %x: tensor<2xf64>) -> tensor<2x2xf64> {
+    %c0 = stablehlo.constant dense<0> : tensor<i64>
+    %c1 = stablehlo.constant dense<1> : tensor<i64>
+    %init_j = stablehlo.constant dense<0.0> : tensor<2x2xf64>
+    %seed = stablehlo.constant dense<[[1.0, 0.0], [0.0, 1.0]]> : tensor<2x2xf64>
+    %res:3 = stablehlo.while(%iter = %c0, %cur = %x, %acc = %init_j) : tensor<i64>, tensor<2xf64>, tensor<2x2xf64>
+     cond {
+      %cond = stablehlo.compare LT, %iter, %n : (tensor<i64>, tensor<i64>) -> tensor<i1>
+      stablehlo.return %cond : tensor<i1>
+    } do {
+      %next_iter = stablehlo.add %iter, %c1 : tensor<i64>
+      %jac = enzyme.fwddiff @f_diag(%cur, %seed) <{
+        width = 2 : i64,
+        activity = [#enzyme.activity<enzyme_dup>],
+        ret_activity = [#enzyme.activity<enzyme_dupnoneed>]
+      }> : (tensor<2xf64>, tensor<2x2xf64>) -> tensor<2x2xf64>
+      %jac_t = stablehlo.transpose %jac, dims = [1, 0] : (tensor<2x2xf64>) -> tensor<2x2xf64>
+      %new_acc = stablehlo.add %acc, %jac_t : tensor<2x2xf64>
+      %one = stablehlo.constant dense<1.0> : tensor<2xf64>
+      %next_cur = stablehlo.add %cur, %one : tensor<2xf64>
+      stablehlo.return %next_iter, %next_cur, %new_acc : tensor<i64>, tensor<2xf64>, tensor<2x2xf64>
+    }
+    return %res#2 : tensor<2x2xf64>
+  }
+
   func.func private @mid_fwd_jac(%x: tensor<2x2xf64>) -> tensor<2x2x2xf64> {
     %0 = enzyme.batch @inner_fwd_jac(%x) <{batch_shape = array<i64: 2>}> : (tensor<2x2xf64>) -> tensor<2x2x2xf64>
     return %0 : tensor<2x2x2xf64>
@@ -113,6 +138,16 @@ module {
       [[[3.0, 3.0], [2.0, 8.0]], [[4.0, 3.0], [2.0, 9.0]]],
       [[[5.0, 3.0], [2.0, 10.0]], [[6.0, 3.0], [2.0, 11.0]]]
     ]> : tensor<2x2x2x2xf64>
+    // 5. Data-dependent trip count while loop containing vector-mode enzyme.fwddiff.
+    %nw = stablehlo.constant dense<[0, 2, 1]> : tensor<3xi64>
+    %xwv = stablehlo.constant dense<[[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]> : tensor<3x2xf64>
+    %outwv = enzyme.batch @while_jac_var_trip(%nw, %xwv) <{batch_shape = array<i64: 3>}> : (tensor<3xi64>, tensor<3x2xf64>) -> tensor<3x2x2xf64>
+    // n=0 -> 0; n=2 -> diag(4*[3,4]+2) = diag([14, 18]); n=1 -> diag(2*[5,6]) = diag([10, 12])
+    check.expect_eq_const %outwv, dense<[
+      [[0.0, 0.0], [0.0, 0.0]],
+      [[14.0, 0.0], [0.0, 18.0]],
+      [[10.0, 0.0], [0.0, 12.0]]
+    ]> : tensor<3x2x2xf64>
     return
   }
 }
@@ -129,6 +164,13 @@ module {
 // BATCH-NEXT:    %[[REV:.*]] = enzyme.autodiff @batched_f_rev(%arg0, %[[RSEED_T]]) <activity = [#enzyme.activity<enzyme_active>], ret_activity = [#enzyme.activity<enzyme_activenoneed>], width = 2> : (tensor<2x2x2xf64>, tensor<2x2x2x2xf64>) -> tensor<2x2x2x2xf64>
 // BATCH-NEXT:    %[[RRES:.*]] = stablehlo.transpose %[[REV]], dims = [1, 2, 0, 3] : (tensor<2x2x2x2xf64>) -> tensor<2x2x2x2xf64>
 // BATCH-NEXT:    return %[[RRES]] : tensor<2x2x2x2xf64>
+
+// BATCH-LABEL: func.func private @batched_while_jac_var_trip(
+// BATCH:         stablehlo.while
+// BATCH:         enzyme.fwddiff
+// BATCH:         stablehlo.select
+// BATCH-NOT:     stablehlo.dynamic_slice
+// BATCH-NOT:     stablehlo.dynamic_update_slice
 
 // DIFF-LABEL: func.func @main()
 // DIFF-NOT:     enzyme.fwddiff
