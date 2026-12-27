@@ -1083,8 +1083,13 @@ def ApplyBinopConstSimplify : EnzymeHLOPatternOp<
 
 def ApplyBitcastConvertCancellation : EnzymeHLOPatternOp<
     "bitcast_convert_cancellation"> {
-  let patterns = ["BitcastConvertCancellation",
-                  "BitcastConvertUnsignedOpSimplify"];
+  let patterns = [
+    "BitcastConvertCancellation",
+    "BitcastConvertUnsignedOpSimplify<stablehlo::DivOp>",
+    "BitcastConvertUnsignedOpSimplify<stablehlo::RemOp>",
+    "BitcastConvertUnsignedOpSimplify<stablehlo::MaxOp>",
+    "BitcastConvertUnsignedOpSimplify<stablehlo::MinOp>"
+  ];
 }
 def ApplyUnaryPadPushConvertPatterns : EnzymeHLOPatternOp<
     "unary_pad_push_convert"> {

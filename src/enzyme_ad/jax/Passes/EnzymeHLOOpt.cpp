@@ -49819,56 +49819,96 @@ static bool divMulReassociable(mlir::Value res, mlir::Attribute aAttr,
   return true;
 }
 
-/// bitcast_convert(op(bitcast_convert(a), bitcast_convert(b))) -> op(a, b)
-/// for a divide, remainder, maximum or minimum computed on uiN, when a, b and
-/// the result are iN and the sign bit of a and b is provably clear: the signed
-/// op then computes the same bits.
+static void copySharding(Operation *source, Operation *target) {
+  if (sdy::TensorShardingPerValueAttr sharding =
+          sdy::getShardingPerValue(source))
+    sdy::setShardings(target, sharding);
+  if (Attribute mhloSharding = source->getAttr(xla::kMhloSharding))
+    target->setAttr(xla::kMhloSharding, mhloSharding);
+}
+
+/// Moves unsigned `divide`, `remainder`, `maximum`, or `minimum` across
+/// `bitcast_convert` into signless `iN` when the sign bit of both operands is
+/// provably clear:
+///   op(bitcast_convert(a), bitcast_convert(b)) -> bitcast_convert(op(a, b))
+/// When `op`'s sole use is a same-block `bitcast_convert` back to `iN` with a
+/// compatible sharding, folds that outer cast directly so its sharding is
+/// preserved on the signed op.
+template <typename OpTy>
 struct BitcastConvertUnsignedOpSimplify final
-    : CheckedOpRewritePattern<stablehlo::BitcastConvertOp,
-                              BitcastConvertUnsignedOpSimplify> {
-  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+    : CheckedOpRewritePattern<OpTy, BitcastConvertUnsignedOpSimplify<OpTy>> {
+  using CheckedOpRewritePattern<
+      OpTy, BitcastConvertUnsignedOpSimplify<OpTy>>::CheckedOpRewritePattern;
 
-  LogicalResult matchAndRewriteImpl(stablehlo::BitcastConvertOp op,
-                                    PatternRewriter &rewriter) const {
-    Operation *inner = op.getOperand().getDefiningOp();
-    if (!inner || !inner->hasOneUse() ||
-        !isa<stablehlo::DivOp, stablehlo::RemOp, stablehlo::MaxOp,
-             stablehlo::MinOp>(inner) ||
-        !hasCompatibleSharding(inner->getResult(0), op.getResult()))
-      return failure();
-
-    auto signlessType = cast<RankedTensorType>(op.getType());
-    auto unsignedType = cast<RankedTensorType>(op.getOperand().getType());
-    auto signlessElementType =
-        dyn_cast<IntegerType>(signlessType.getElementType());
+  LogicalResult matchAndRewriteImpl(OpTy op, PatternRewriter &rewriter) const {
+    auto unsignedType = cast<RankedTensorType>(op.getType());
     auto unsignedElementType =
         dyn_cast<IntegerType>(unsignedType.getElementType());
-    if (!signlessElementType || !unsignedElementType ||
-        !signlessElementType.isSignless() ||
-        !unsignedElementType.isUnsigned() ||
-        signlessElementType.getWidth() != unsignedElementType.getWidth() ||
-        signlessType.getShape() != unsignedType.getShape())
+    if (!unsignedElementType || !unsignedElementType.isUnsigned())
       return failure();
 
-    SmallVector<Value> signlessOperands;
-    for (Value operand : inner->getOperands()) {
-      auto bitcast = operand.getDefiningOp<stablehlo::BitcastConvertOp>();
-      if (!bitcast || bitcast.getOperand().getType() != signlessType ||
-          !hasCompatibleSharding(bitcast.getResult(), bitcast.getOperand()) ||
-          !enzyme::getProvableIntegerRange(bitcast.getOperand())
-               .first.isNonNegative())
-        return failure();
-      signlessOperands.push_back(bitcast.getOperand());
+    IntegerType signlessElementType = IntegerType::get(
+        op.getContext(), unsignedElementType.getWidth(), IntegerType::Signless);
+    RankedTensorType signlessType = unsignedType.clone(signlessElementType);
+
+    Value operands[2] = {op.getLhs(), op.getRhs()};
+    Value signlessOperands[2] = {};
+    DenseIntElementsAttr constantAttr;
+    int constantIndex = -1;
+    for (int i = 0; i < 2; ++i) {
+      Value operand = operands[i];
+      if (auto bitcast = operand.getDefiningOp<stablehlo::BitcastConvertOp>()) {
+        if (bitcast.getOperand().getType() != signlessType ||
+            !hasCompatibleSharding(bitcast.getResult(), bitcast.getOperand()) ||
+            !enzyme::getProvableIntegerRange(bitcast.getOperand())
+                 .first.isNonNegative())
+          return failure();
+        signlessOperands[i] = bitcast.getOperand();
+        continue;
+      }
+      DenseIntElementsAttr elements;
+      if (constantIndex < 0 && matchPattern(operand, m_Constant(&elements)) &&
+          elements.getType() == unsignedType &&
+          !enzyme::getProvableIntegerRange(operand).second.isSignBitSet()) {
+        constantAttr = elements;
+        constantIndex = i;
+        continue;
+      }
+      return failure();
     }
 
-    Operation *replacement =
-        rewriter.create(op.getLoc(), inner->getName().getIdentifier(),
-                        signlessOperands, {signlessType});
-    if (auto sharding = sdy::getShardingPerValue(op))
-      sdy::setShardings(replacement, sharding);
-    if (Attribute mhloSharding = op->getAttr(xla::kMhloSharding))
-      replacement->setAttr(xla::kMhloSharding, mhloSharding);
-    rewriter.replaceOp(op, replacement);
+    if (constantIndex >= 0) {
+      auto constantOp = stablehlo::ConstantOp::create(
+          rewriter, operands[constantIndex].getLoc(), signlessType,
+          constantAttr.bitcast(signlessElementType));
+      copySharding(operands[constantIndex].getDefiningOp(), constantOp);
+      signlessOperands[constantIndex] = constantOp;
+    }
+
+    stablehlo::BitcastConvertOp singleOuter;
+    if (op->hasOneUse()) {
+      auto outer = dyn_cast<stablehlo::BitcastConvertOp>(*op->user_begin());
+      if (outer && outer->getBlock() == op->getBlock() &&
+          outer.getType() == signlessType &&
+          hasCompatibleSharding(op.getResult(), outer.getResult()))
+        singleOuter = outer;
+    }
+
+    auto signedOp =
+        OpTy::create(rewriter, singleOuter ? singleOuter.getLoc() : op.getLoc(),
+                     signlessType, signlessOperands[0], signlessOperands[1]);
+    if (singleOuter) {
+      copySharding(singleOuter, signedOp);
+      rewriter.replaceOp(singleOuter, signedOp);
+      rewriter.eraseOp(op);
+      return success();
+    }
+
+    copySharding(op, signedOp);
+    auto resultBitcast = stablehlo::BitcastConvertOp::create(
+        rewriter, op.getLoc(), unsignedType, signedOp);
+    copySharding(op, resultBitcast);
+    rewriter.replaceOp(op, resultBitcast);
     return success();
   }
 };
@@ -50357,8 +50397,10 @@ struct EnzymeHLOOptPass
     patterns.add<TransposeExtend>(context);
     patterns.add<TransposeRotate>(context);
     patterns.add<SelectPad>(context);
-    patterns.add<BitcastConvertCancellation, BitcastConvertUnsignedOpSimplify>(
-        context);
+    patterns.add<BitcastConvertUnsignedOpSimplify<stablehlo::DivOp>,
+                 BitcastConvertUnsignedOpSimplify<stablehlo::RemOp>,
+                 BitcastConvertUnsignedOpSimplify<stablehlo::MaxOp>,
+                 BitcastConvertUnsignedOpSimplify<stablehlo::MinOp>>(context);
 
     patterns
         .add<AddSimplify, SubSimplify, AndSimplify, ReduceOrAndPad, ReduceOrAnd,
