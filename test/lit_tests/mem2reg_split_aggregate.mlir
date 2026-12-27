@@ -247,3 +247,328 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<!llvm.ptr = dense<64> : vector<4
 // CHECK-NEXT:   affine.store %arg1, %4[0] {alignment = 8 : i64} : memref<?xi128>
 // CHECK-NEXT:   return
 // CHECK-NEXT: }
+
+// -----
+
+// An scf.for with a step: its last index is the last one that the steps reach,
+// which is within the allocation though the upper bound less one is not.
+module attributes {dlti.dl_spec = #dlti.dl_spec<!llvm.ptr = dense<64> : vector<4xi64>, i64 = dense<64> : vector<2xi64>, f64 = dense<64> : vector<2xi64>>} {
+  func.func @strided(%agg: !llvm.struct<(ptr, array<3 x f64>)>, %out: memref<5xf64>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c5 = arith.constant 5 : index
+    %one = arith.constant 1 : i64
+    %copy = llvm.alloca %one x !llvm.struct<(ptr, array<3 x f64>)> : (i64) -> !llvm.ptr
+    %w = "enzymexla.pointer2memref"(%copy) : (!llvm.ptr) -> memref<?x!llvm.struct<(ptr, array<3 x f64>)>>
+    memref.store %agg, %w[%c0] : memref<?x!llvm.struct<(ptr, array<3 x f64>)>>
+    %d = "enzymexla.pointer2memref"(%copy) : (!llvm.ptr) -> memref<?xf64>
+    scf.for %k = %c1 to %c5 step %c2 {
+      %x = memref.load %d[%k] : memref<?xf64>
+      memref.store %x, %out[%k] : memref<5xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @strided(
+// CHECK-NOT:     llvm.alloca
+// CHECK:         %[[ALLOCA:.+]] = memref.alloca() : memref<3xf64>
+// CHECK:         scf.for %[[K:[^ ]+]] = %{{.+}} to %{{.+}} step %{{.+}} {
+// CHECK-NEXT:      %[[C1:.+]] = arith.constant 1 : index
+// CHECK-NEXT:      %[[I:.+]] = arith.subi %[[K]], %[[C1]] : index
+// CHECK-NEXT:      %{{.+}} = memref.load %[[ALLOCA]][%[[I]]] : memref<3xf64>
+
+// -----
+
+// A 32-bit induction variable extended with zeros: not negative, it is the
+// value that is extended.
+module attributes {dlti.dl_spec = #dlti.dl_spec<!llvm.ptr = dense<64> : vector<4xi64>, i64 = dense<64> : vector<2xi64>, i32 = dense<32> : vector<2xi64>, f64 = dense<64> : vector<2xi64>>} {
+  func.func @zero_extended(%agg: !llvm.struct<(i32, ptr, array<2 x f64>)>, %out: memref<4xf64>) {
+    %c0 = arith.constant 0 : index
+    %c2 = arith.constant 2 : index
+    %k0 = arith.constant 0 : i32
+    %k1 = arith.constant 1 : i32
+    %k2 = arith.constant 2 : i32
+    %one = arith.constant 1 : i64
+    %copy = llvm.alloca %one x !llvm.struct<(i32, ptr, array<2 x f64>)> : (i64) -> !llvm.ptr
+    %w = "enzymexla.pointer2memref"(%copy) : (!llvm.ptr) -> memref<?x!llvm.struct<(i32, ptr, array<2 x f64>)>>
+    memref.store %agg, %w[%c0] : memref<?x!llvm.struct<(i32, ptr, array<2 x f64>)>>
+    %d = "enzymexla.pointer2memref"(%copy) : (!llvm.ptr) -> memref<?xf64>
+    scf.for %k = %k0 to %k2 step %k1 : i32 {
+      %e = arith.extui %k : i32 to i64
+      %i = arith.index_cast %e : i64 to index
+      %j = arith.addi %i, %c2 : index
+      %x = memref.load %d[%j] : memref<?xf64>
+      memref.store %x, %out[%j] : memref<4xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @zero_extended(
+// CHECK-NOT:     llvm.alloca
+// CHECK:         %[[ALLOCA:.+]] = memref.alloca() : memref<2xf64>
+// CHECK:           %[[E:.+]] = arith.extui %{{.+}} : i32 to i64
+// CHECK-NEXT:      %[[I:.+]] = arith.index_cast %[[E]] : i64 to index
+// CHECK-NEXT:      %[[J:.+]] = arith.addi %[[I]], %{{.+}} : index
+// CHECK-NEXT:      %[[C2:.+]] = arith.constant 2 : index
+// CHECK-NEXT:      %[[R:.+]] = arith.subi %[[J]], %[[C2]] : index
+// CHECK-NEXT:      %{{.+}} = memref.load %[[ALLOCA]][%[[R]]] : memref<2xf64>
+
+// -----
+
+// An index that a zero extension makes of a value that may be negative is not
+// that value: k - 1 is -1 and 0 in 8 bits, 255 and 0 as an index, and the
+// accesses are at 258 and 3, not at 2 and 3. The allocation stays whole.
+module attributes {dlti.dl_spec = #dlti.dl_spec<!llvm.ptr = dense<64> : vector<4xi64>, i64 = dense<64> : vector<2xi64>, i8 = dense<8> : vector<2xi64>, f64 = dense<64> : vector<2xi64>>} {
+  func.func @zero_extended_negative(%agg: !llvm.array<300 x f64>, %out: memref<2xf64>) {
+    %c0 = arith.constant 0 : index
+    %c3 = arith.constant 3 : index
+    %k0 = arith.constant 0 : i8
+    %k1 = arith.constant 1 : i8
+    %k2 = arith.constant 2 : i8
+    %km1 = arith.constant -1 : i8
+    %one = arith.constant 1 : i64
+    %copy = llvm.alloca %one x !llvm.array<300 x f64> : (i64) -> !llvm.ptr
+    %w = "enzymexla.pointer2memref"(%copy) : (!llvm.ptr) -> memref<?x!llvm.array<300 x f64>>
+    memref.store %agg, %w[%c0] : memref<?x!llvm.array<300 x f64>>
+    %d = "enzymexla.pointer2memref"(%copy) : (!llvm.ptr) -> memref<?xf64>
+    scf.for %k = %k0 to %k2 step %k1 : i8 {
+      %a = arith.addi %k, %km1 : i8
+      %b = arith.index_castui %a : i8 to index
+      %i = arith.addi %b, %c3 : index
+      %x = memref.load %d[%i] : memref<?xf64>
+      %ki = arith.index_cast %k : i8 to index
+      memref.store %x, %out[%ki] : memref<2xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @zero_extended_negative(
+// CHECK-NOT:     memref.alloca
+// CHECK:         %[[COPY:.+]] = llvm.alloca %{{.+}} x !llvm.array<300 x f64>
+// CHECK:         %[[D:.+]] = "enzymexla.pointer2memref"(%[[COPY]]) : (!llvm.ptr) -> memref<?xf64>
+// CHECK:           %[[B:.+]] = arith.index_castui %{{.+}} : i8 to index
+// CHECK-NEXT:      %[[I:.+]] = arith.addi %[[B]], %{{.+}} : index
+// CHECK-NEXT:      %{{.+}} = memref.load %[[D]][%[[I]]] : memref<?xf64>
+
+// -----
+
+// A remainder by a constant is below it: the index is 2 or 3.
+module attributes {dlti.dl_spec = #dlti.dl_spec<!llvm.ptr = dense<64> : vector<4xi64>, i64 = dense<64> : vector<2xi64>, i32 = dense<32> : vector<2xi64>, f64 = dense<64> : vector<2xi64>>} {
+  func.func @remainder(%agg: !llvm.struct<(i32, ptr, array<2 x f64>)>, %out: memref<8xf64>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c8 = arith.constant 8 : index
+    %one = arith.constant 1 : i64
+    %copy = llvm.alloca %one x !llvm.struct<(i32, ptr, array<2 x f64>)> : (i64) -> !llvm.ptr
+    %w = "enzymexla.pointer2memref"(%copy) : (!llvm.ptr) -> memref<?x!llvm.struct<(i32, ptr, array<2 x f64>)>>
+    memref.store %agg, %w[%c0] : memref<?x!llvm.struct<(i32, ptr, array<2 x f64>)>>
+    %d = "enzymexla.pointer2memref"(%copy) : (!llvm.ptr) -> memref<?xf64>
+    scf.for %k = %c0 to %c8 step %c1 {
+      %m = arith.remui %k, %c2 : index
+      %j = arith.addi %m, %c2 : index
+      %x = memref.load %d[%j] : memref<?xf64>
+      memref.store %x, %out[%k] : memref<8xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @remainder(
+// CHECK-NOT:     llvm.alloca
+// CHECK:         %[[ALLOCA:.+]] = memref.alloca() : memref<2xf64>
+// CHECK:           %[[M:.+]] = arith.remui %{{.+}}, %{{.+}} : index
+// CHECK-NEXT:      %[[J:.+]] = arith.addi %[[M]], %{{.+}} : index
+// CHECK-NEXT:      %[[C2:.+]] = arith.constant 2 : index
+// CHECK-NEXT:      %[[R:.+]] = arith.subi %[[J]], %[[C2]] : index
+// CHECK-NEXT:      %{{.+}} = memref.load %[[ALLOCA]][%[[R]]] : memref<2xf64>
+
+// -----
+
+// The induction variable of an scf.parallel is within its bounds.
+module attributes {dlti.dl_spec = #dlti.dl_spec<!llvm.ptr = dense<64> : vector<4xi64>, i64 = dense<64> : vector<2xi64>, f64 = dense<64> : vector<2xi64>>} {
+  func.func @parallel(%agg: !llvm.struct<(ptr, array<2 x f64>)>, %out: memref<3xf64>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c3 = arith.constant 3 : index
+    %one = arith.constant 1 : i64
+    %copy = llvm.alloca %one x !llvm.struct<(ptr, array<2 x f64>)> : (i64) -> !llvm.ptr
+    %w = "enzymexla.pointer2memref"(%copy) : (!llvm.ptr) -> memref<?x!llvm.struct<(ptr, array<2 x f64>)>>
+    memref.store %agg, %w[%c0] : memref<?x!llvm.struct<(ptr, array<2 x f64>)>>
+    %d = "enzymexla.pointer2memref"(%copy) : (!llvm.ptr) -> memref<?xf64>
+    scf.parallel (%k) = (%c1) to (%c3) step (%c1) {
+      %x = memref.load %d[%k] : memref<?xf64>
+      memref.store %x, %out[%k] : memref<3xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @parallel(
+// CHECK-NOT:     llvm.alloca
+// CHECK:         %[[ALLOCA:.+]] = memref.alloca() : memref<2xf64>
+// CHECK:         scf.parallel (%[[K:[^ ]+]]) = (%{{.+}}) to (%{{.+}}) step (%{{.+}}) {
+// CHECK-NEXT:      %[[C1:.+]] = arith.constant 1 : index
+// CHECK-NEXT:      %[[I:.+]] = arith.subi %[[K]], %[[C1]] : index
+// CHECK-NEXT:      %{{.+}} = memref.load %[[ALLOCA]][%[[I]]] : memref<2xf64>
+
+// -----
+
+// A value that an scf.for carries is not its induction variable: the bounds of
+// the loop say nothing of it, and the allocation stays whole.
+module attributes {dlti.dl_spec = #dlti.dl_spec<!llvm.ptr = dense<64> : vector<4xi64>, i64 = dense<64> : vector<2xi64>, f64 = dense<64> : vector<2xi64>>} {
+  func.func @carried_index(%agg: !llvm.struct<(array<2 x f64>, ptr)>, %out: memref<2xf64>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %one = arith.constant 1 : i64
+    %copy = llvm.alloca %one x !llvm.struct<(array<2 x f64>, ptr)> : (i64) -> !llvm.ptr
+    %w = "enzymexla.pointer2memref"(%copy) : (!llvm.ptr) -> memref<?x!llvm.struct<(array<2 x f64>, ptr)>>
+    memref.store %agg, %w[%c0] : memref<?x!llvm.struct<(array<2 x f64>, ptr)>>
+    %d = "enzymexla.pointer2memref"(%copy) : (!llvm.ptr) -> memref<?xf64>
+    %last = scf.for %k = %c0 to %c2 step %c1 iter_args(%j = %c1) -> (index) {
+      %x = memref.load %d[%j] : memref<?xf64>
+      memref.store %x, %out[%k] : memref<2xf64>
+      %next = arith.subi %j, %k : index
+      scf.yield %next : index
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @carried_index(
+// CHECK-NOT:     memref.alloca
+// CHECK:         %[[COPY:.+]] = llvm.alloca
+// CHECK:         %[[D:.+]] = "enzymexla.pointer2memref"(%[[COPY]]) : (!llvm.ptr) -> memref<?xf64>
+// CHECK:         scf.for %{{.+}} iter_args(%[[J:[^ ]+]] = %{{.+}}) -> (index) {
+// CHECK-NEXT:      %{{.+}} = memref.load %[[D]][%[[J]]] : memref<?xf64>
+
+// -----
+
+// A loop that compares unsigned runs past an upper bound that is negative: with
+// n = -1 the inner loop takes k from 1 to the largest index, not to 3, and
+// k / 2^60 goes from 0 to 15, not only 0. The allocation stays whole.
+module attributes {dlti.dl_spec = #dlti.dl_spec<!llvm.ptr = dense<64> : vector<4xi64>, i64 = dense<64> : vector<2xi64>, f64 = dense<64> : vector<2xi64>>} {
+  func.func @unsigned_bound(%agg: !llvm.array<16 x f64>, %out: memref<16xf64>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %cm1 = arith.constant -1 : index
+    %c5 = arith.constant 5 : index
+    %c2p60 = arith.constant 1152921504606846976 : i64
+    %one = arith.constant 1 : i64
+    %copy = llvm.alloca %one x !llvm.array<16 x f64> : (i64) -> !llvm.ptr
+    %w = "enzymexla.pointer2memref"(%copy) : (!llvm.ptr) -> memref<?x!llvm.array<16 x f64>>
+    memref.store %agg, %w[%c0] : memref<?x!llvm.array<16 x f64>>
+    %d = "enzymexla.pointer2memref"(%copy) : (!llvm.ptr) -> memref<?xf64>
+    scf.for %n = %cm1 to %c5 step %c1 {
+      scf.for unsigned %k = %c1 to %n step %c1 {
+        %k64 = arith.index_cast %k : index to i64
+        %q = arith.divui %k64, %c2p60 : i64
+        %i = arith.index_cast %q : i64 to index
+        %x = memref.load %d[%i] : memref<?xf64>
+        memref.store %x, %out[%i] : memref<16xf64>
+      }
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @unsigned_bound(
+// CHECK-NOT:     memref.alloca
+// CHECK:         %[[COPY:.+]] = llvm.alloca
+// CHECK:         %[[D:.+]] = "enzymexla.pointer2memref"(%[[COPY]]) : (!llvm.ptr) -> memref<?xf64>
+// CHECK:             %[[Q:.+]] = arith.divui %{{.+}}, %{{.+}} : i64
+// CHECK-NEXT:        %[[I:.+]] = arith.index_cast %[[Q]] : i64 to index
+// CHECK-NEXT:        %{{.+}} = memref.load %[[D]][%[[I]]] : memref<?xf64>
+
+// -----
+
+// The same of an scf.parallel that compares unsigned.
+module attributes {dlti.dl_spec = #dlti.dl_spec<!llvm.ptr = dense<64> : vector<4xi64>, i64 = dense<64> : vector<2xi64>, f64 = dense<64> : vector<2xi64>>} {
+  func.func @unsigned_parallel_bound(%agg: !llvm.array<16 x f64>, %out: memref<16xf64>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %cm1 = arith.constant -1 : index
+    %c5 = arith.constant 5 : index
+    %c2p60 = arith.constant 1152921504606846976 : i64
+    %one = arith.constant 1 : i64
+    %copy = llvm.alloca %one x !llvm.array<16 x f64> : (i64) -> !llvm.ptr
+    %w = "enzymexla.pointer2memref"(%copy) : (!llvm.ptr) -> memref<?x!llvm.array<16 x f64>>
+    memref.store %agg, %w[%c0] : memref<?x!llvm.array<16 x f64>>
+    %d = "enzymexla.pointer2memref"(%copy) : (!llvm.ptr) -> memref<?xf64>
+    scf.for %n = %cm1 to %c5 step %c1 {
+      scf.parallel unsigned (%k) = (%c1) to (%n) step (%c1) {
+        %k64 = arith.index_cast %k : index to i64
+        %q = arith.divui %k64, %c2p60 : i64
+        %i = arith.index_cast %q : i64 to index
+        %x = memref.load %d[%i] : memref<?xf64>
+        memref.store %x, %out[%i] : memref<16xf64>
+      }
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @unsigned_parallel_bound(
+// CHECK-NOT:     memref.alloca
+// CHECK:         %[[COPY:.+]] = llvm.alloca
+// CHECK:         %[[D:.+]] = "enzymexla.pointer2memref"(%[[COPY]]) : (!llvm.ptr) -> memref<?xf64>
+// CHECK:             %[[Q:.+]] = arith.divui %{{.+}}, %{{.+}} : i64
+// CHECK-NEXT:        %[[I:.+]] = arith.index_cast %[[Q]] : i64 to index
+// CHECK-NEXT:        %{{.+}} = memref.load %[[D]][%[[I]]] : memref<?xf64>
+
+// -----
+
+// A step that is zero without being a constant: nothing is said of the loop.
+module attributes {dlti.dl_spec = #dlti.dl_spec<!llvm.ptr = dense<64> : vector<4xi64>, i64 = dense<64> : vector<2xi64>, f64 = dense<64> : vector<2xi64>>} {
+  func.func @zero_step(%agg: !llvm.struct<(ptr, array<2 x f64>)>, %out: memref<3xf64>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c3 = arith.constant 3 : index
+    %one = arith.constant 1 : i64
+    %zero = arith.subi %c1, %c1 : index
+    %copy = llvm.alloca %one x !llvm.struct<(ptr, array<2 x f64>)> : (i64) -> !llvm.ptr
+    %w = "enzymexla.pointer2memref"(%copy) : (!llvm.ptr) -> memref<?x!llvm.struct<(ptr, array<2 x f64>)>>
+    memref.store %agg, %w[%c0] : memref<?x!llvm.struct<(ptr, array<2 x f64>)>>
+    %d = "enzymexla.pointer2memref"(%copy) : (!llvm.ptr) -> memref<?xf64>
+    scf.for %k = %c1 to %c3 step %zero {
+      %x = memref.load %d[%k] : memref<?xf64>
+      memref.store %x, %out[%k] : memref<3xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @zero_step(
+// CHECK-NOT:     memref.alloca
+// CHECK:         %[[COPY:.+]] = llvm.alloca
+// CHECK:         %[[D:.+]] = "enzymexla.pointer2memref"(%[[COPY]]) : (!llvm.ptr) -> memref<?xf64>
+// CHECK:         scf.for %[[K:[^ ]+]] = %{{.+}} to %{{.+}} step %{{.+}} {
+// CHECK-NEXT:      %{{.+}} = memref.load %[[D]][%[[K]]] : memref<?xf64>
+
+// -----
+
+// An index whose terms cancel: (k + 1) * 2 - k * 2 is 2 whatever k is.
+module attributes {dlti.dl_spec = #dlti.dl_spec<!llvm.ptr = dense<64> : vector<4xi64>, i64 = dense<64> : vector<2xi64>, f64 = dense<64> : vector<2xi64>>} {
+  func.func @cancelling(%agg: !llvm.struct<(ptr, ptr, f64, ptr)>, %out: memref<2xf64>) {
+    %one = arith.constant 1 : i64
+    %copy = llvm.alloca %one x !llvm.struct<(ptr, ptr, f64, ptr)> : (i64) -> !llvm.ptr
+    %w = "enzymexla.pointer2memref"(%copy) : (!llvm.ptr) -> memref<?x!llvm.struct<(ptr, ptr, f64, ptr)>>
+    affine.store %agg, %w[0] : memref<?x!llvm.struct<(ptr, ptr, f64, ptr)>>
+    %d = "enzymexla.pointer2memref"(%copy) : (!llvm.ptr) -> memref<?xf64>
+    affine.for %k = 0 to 2 {
+      %x = affine.load %d[(%k + 1) * 2 - %k * 2] : memref<?xf64>
+      affine.store %x, %out[%k] : memref<2xf64>
+    }
+    return
+  }
+}
+
+// CHECK-LABEL: func.func @cancelling(
+// CHECK-NOT:     llvm.alloca
+// CHECK:         %[[ALLOCA:.+]] = memref.alloca() : memref<1xf64>
+// CHECK:           %{{.+}} = affine.load %[[ALLOCA]][(%[[K:.+]] + 1) * 2 - %[[K]] * 2 - 2] : memref<1xf64>

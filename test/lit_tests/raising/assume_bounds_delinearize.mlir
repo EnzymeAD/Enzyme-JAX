@@ -541,6 +541,33 @@ func.func @carried_value_is_not_the_iv(%unrelated: i64, %init: index) -> index {
 
 // -----
 
+// A zero extension keeps a value that is not negative, and only such a value:
+// `k`, assumed below 4 unsigned, is the same in 64 bits; `m`, assumed below 4
+// signed, may be negative and extend to a large value.
+func.func @zero_extension(%k: i32, %m: i32) -> (i64, i64) {
+  %c4 = arith.constant 4 : i32
+  %c5 = arith.constant 5 : i64
+  %ck = arith.cmpi ult, %k, %c4 : i32
+  llvm.intr.assume %ck : i1
+  %cm = arith.cmpi slt, %m, %c4 : i32
+  llvm.intr.assume %cm : i1
+  %ke = arith.extui %k : i32 to i64
+  %me = arith.extui %m : i32 to i64
+  %rk = arith.remui %ke, %c5 : i64
+  %rm = arith.remui %me, %c5 : i64
+  return %rk, %rm : i64, i64
+}
+
+// CHECK-LABEL: func.func @zero_extension
+// CHECK-SAME: (%[[K:.*]]: i32, %[[M:.*]]: i32)
+// CHECK-DAG: %[[C5:.*]] = arith.constant 5 : i64
+// CHECK-DAG: %[[KE:.*]] = arith.extui %[[K]] : i32 to i64
+// CHECK-DAG: %[[ME:.*]] = arith.extui %[[M]] : i32 to i64
+// CHECK: %[[RM:.*]] = arith.remui %[[ME]], %[[C5]] : i64
+// CHECK: return %[[KE]], %[[RM]] : i64, i64
+
+// -----
+
 // Byte-scaled signed division (`divsi(index_cast(muli(expr, 8)), 8)`) with
 // canceling affine terms folds cleanly under dominating assumes, and constant
 // stride shifts (`(idx + 1199) mod/div 40`) normalize to `(idx - 1) mod/div 40`.

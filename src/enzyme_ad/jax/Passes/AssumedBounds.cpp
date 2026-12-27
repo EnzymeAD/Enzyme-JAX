@@ -3,6 +3,7 @@
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/RegionKindInterface.h"
 #include "llvm/ADT/DenseMap.h"
@@ -140,9 +141,11 @@ Value createConst(PatternRewriter &rewriter, Location loc, Type ty,
 
 // The ranges of the values at an operation: those that the `llvm.intr.assume`s
 // executed before it give, met with those that follow from how the values are
-// computed.
+// computed. With no operation, they are the latter alone, which hold wherever
+// the values are.
 class BoundsAt {
 public:
+  BoundsAt() = default;
   explicit BoundsAt(Operation *op);
 
   // Whether no assumption says anything.
@@ -169,6 +172,8 @@ private:
   std::optional<SignedIntRange> ivRange(AffineMap lbMap, ValueRange lbOperands,
                                         AffineMap ubMap, ValueRange ubOperands,
                                         unsigned depth);
+  std::optional<SignedIntRange> scfIVRange(Value lb, Value ub, Value step,
+                                           bool unsignedCmp, unsigned depth);
 
   // In the order the assumptions give them, which the ranges of the dividends
   // are then derived in.
@@ -352,6 +357,26 @@ BoundsAt::ivRange(AffineMap lbMap, ValueRange lbOperands, AffineMap ubMap,
   return SignedIntRange{*lo, *hi - 1};
 }
 
+// The range of the induction variable of an scf loop: from its lower bound to
+// below its upper bound and, where the two and the step are constants, to the
+// last value that the steps reach. A loop that compares unsigned is one that
+// compares signed if its bounds are not negative.
+std::optional<SignedIntRange> BoundsAt::scfIVRange(Value lb, Value ub,
+                                                   Value step, bool unsignedCmp,
+                                                   unsigned depth) {
+  auto lo = range(lb, depth);
+  auto hi = range(ub, depth);
+  auto by = range(step, depth);
+  if (!lo || !hi || !by || !by->lo.isStrictlyPositive() ||
+      (unsignedCmp && (lo->lo.isNegative() || hi->lo.isNegative())))
+    return std::nullopt;
+  SignedIntRange iv{lo->lo, hi->hi - 1};
+  if (lo->lo == lo->hi && hi->lo == hi->hi && by->lo == by->hi &&
+      iv.lo.sle(iv.hi))
+    iv.hi = iv.lo + (iv.hi - iv.lo).sdiv(by->lo) * by->lo;
+  return iv;
+}
+
 std::optional<SignedIntRange> BoundsAt::range(AffineExpr expr, unsigned numDims,
                                               ValueRange operands,
                                               unsigned depth) {
@@ -415,22 +440,32 @@ std::optional<SignedIntRange> BoundsAt::range(Value v, unsigned depth) {
   } else if (auto arg = dyn_cast<BlockArgument>(v)) {
     // Of the arguments of the body of a loop, its bounds say something of the
     // induction variables only: a value that the loop carries is any value.
+    Operation *loop = arg.getOwner()->getParentOp();
+    unsigned pos = arg.getArgNumber();
     if (auto forOp = affine::getForInductionVarOwner(v)) {
       known = ivRange(forOp.getLowerBoundMap(), forOp.getLowerBoundOperands(),
                       forOp.getUpperBoundMap(), forOp.getUpperBoundOperands(),
                       depth + 1);
     } else if (auto parallel = affine::getAffineParallelInductionVarOwner(v)) {
-      unsigned pos = arg.getArgNumber();
       known = ivRange(parallel.getLowerBoundMap(pos),
                       parallel.getLowerBoundsOperands(),
                       parallel.getUpperBoundMap(pos),
                       parallel.getUpperBoundsOperands(), depth + 1);
+    } else if (auto scfFor = dyn_cast_or_null<scf::ForOp>(loop)) {
+      if (scfFor.getInductionVar() == v)
+        known =
+            scfIVRange(scfFor.getLowerBound(), scfFor.getUpperBound(),
+                       scfFor.getStep(), scfFor.getUnsignedCmp(), depth + 1);
+    } else if (auto scfParallel = dyn_cast_or_null<scf::ParallelOp>(loop)) {
+      known = scfIVRange(
+          scfParallel.getLowerBound()[pos], scfParallel.getUpperBound()[pos],
+          scfParallel.getStep()[pos], scfParallel.getUnsignedCmp(), depth + 1);
     }
   } else if (isa<arith::IndexCastOp, arith::ExtSIOp>(def)) {
     // A cast that extends the sign keeps the value of an operand that the
     // result holds,
     known = range(def->getOperand(0), depth + 1);
-  } else if (isa<arith::IndexCastUIOp>(def)) {
+  } else if (isa<arith::IndexCastUIOp, arith::ExtUIOp>(def)) {
     // and so does one that extends with zeros, if the operand is not negative.
     known = range(def->getOperand(0), depth + 1);
     if (known && known->lo.isNegative())
@@ -791,7 +826,31 @@ struct SimplifyBoundedDivRem : public OpRewritePattern<OpTy> {
   }
 };
 
+// The ends of `range`, which 64 bits hold as it is within a type of at most 64.
+std::optional<std::pair<int64_t, int64_t>>
+toInt64Range(const std::optional<SignedIntRange> &range) {
+  if (!range)
+    return std::nullopt;
+  return std::make_pair(range->lo.getSExtValue(), range->hi.getSExtValue());
+}
+
 } // namespace
+
+std::optional<std::pair<int64_t, int64_t>>
+mlir::enzyme::getConstantRange(Value v) {
+  return toInt64Range(BoundsAt().range(v));
+}
+
+std::optional<std::pair<int64_t, int64_t>>
+mlir::enzyme::getConstantRange(AffineMap map, ValueRange operands) {
+  if (map.getNumResults() != 1)
+    return std::nullopt;
+  // Simplified, the expression has each operand in one term, so that what
+  // cancels in it does not widen the range.
+  AffineExpr expr = simplifyAffineExpr(map.getResult(0), map.getNumDims(),
+                                       map.getNumSymbols());
+  return toInt64Range(BoundsAt().range(expr, map.getNumDims(), operands));
+}
 
 void mlir::enzyme::populateAssumedBoundsDivRemPatterns(
     RewritePatternSet &patterns) {
