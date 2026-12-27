@@ -87,6 +87,7 @@ public:
 
   PartialSymmetryLattice(Value v);
 
+  ChangeResult join(const AbstractSparseLattice &rhs) override;
   ChangeResult meet(const AbstractSparseLattice &rhs) override;
   ChangeResult meet(const PartialSymmetryLattice &rhs);
 

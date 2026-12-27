@@ -54,29 +54,28 @@ public:
     // Annotate all operations with partial symmetry information
     mod->walk([&](Operation *op) {
       SmallVector<Attribute> partialSymmetryAttrs;
+      partialSymmetryAttrs.reserve(op->getNumResults());
       bool anyKnown = false;
 
       for (auto result : op->getResults()) {
         auto *state =
             solver.lookupState<enzyme::PartialSymmetryLattice>(result);
-        if (!state) {
-          continue;
-        }
-
-        auto dimensionSets = state->getValue().getDimensionSets();
-
         SmallVector<enzymexla::SymmetricDimensionSetAttr> dimensionSetAttrs;
-        for (const auto &set : dimensionSets) {
-          if (set.size() > 1) {
-            anyKnown = true;
-            auto denseAttr = DenseI64ArrayAttr::get(mod.getContext(), set);
-            auto dimensionSetAttr = enzymexla::SymmetricDimensionSetAttr::get(
-                mod.getContext(), denseAttr);
-            dimensionSetAttrs.push_back(dimensionSetAttr);
+        if (state) {
+          auto dimensionSets = state->getValue().getDimensionSets();
+          for (const auto &set : dimensionSets) {
+            if (set.size() > 1) {
+              anyKnown = true;
+              auto denseAttr = DenseI64ArrayAttr::get(mod.getContext(), set);
+              auto dimensionSetAttr = enzymexla::SymmetricDimensionSetAttr::get(
+                  mod.getContext(), denseAttr);
+              dimensionSetAttrs.push_back(dimensionSetAttr);
+            }
           }
         }
 
         if (dimensionSetAttrs.empty()) {
+          partialSymmetryAttrs.push_back(ArrayAttr::get(mod.getContext(), {}));
           continue;
         }
 
