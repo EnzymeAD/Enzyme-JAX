@@ -471,6 +471,114 @@ private:
     });
   }
 
+  // Non-gradient arguments may alias each other. Only reuse a coefficient
+  // across programs when no writer can modify its allocation.
+  bool readOnlyPrimals(Block *entry) const {
+    for (auto arg : entry->getArguments())
+      if (isa<tt::PointerType>(arg.getType()) &&
+          !llvm::is_contained(gradients, arg.getArgNumber()) &&
+          findInvalidUse<tt::LoadOp>(arg))
+        return false;
+    return true;
+  }
+
+  // Reindex one weighted contribution across flattened segment boundaries.
+  // Keep the FP32 product and its original FP16/BF16 rounding separate from
+  // the addition at the destination.
+  LogicalResult gatherSegment(PatternRewriter &b, BlockArgument dst,
+                              tt::AtomicRMWOp home, tt::AtomicRMWOp site,
+                              Type elem) const {
+    if ((!elem.isBF16() && !elem.isF16()) || !site.getMask())
+      return failure();
+    auto trunc = site.getVal().getDefiningOp<arith::TruncFOp>();
+    if (!trunc || trunc.getRoundingmode())
+      return failure();
+    auto select = trunc.getIn().getDefiningOp<arith::SelectOp>();
+    if (select && !matchPattern(select.getTrueValue(), m_PosZeroFloat()))
+      return failure();
+    auto mul = (select ? select.getFalseValue() : trunc.getIn())
+                   .getDefiningOp<arith::MulFOp>();
+    if (!mul || !getElementTypeOrSelf(mul.getType()).isF32())
+      return failure();
+    auto lhs = mul.getLhs().getDefiningOp<arith::ExtFOp>();
+    auto rhs = mul.getRhs().getDefiningOp<arith::ExtFOp>();
+    if (!lhs || !rhs)
+      return failure();
+    auto seed = lhs.getIn().getDefiningOp<tt::LoadOp>();
+    auto factor = rhs.getIn().getDefiningOp<tt::LoadOp>();
+    if (!seed || !factor || seed.getIsVolatile() || factor.getIsVolatile() ||
+        seed->getBlock() != dst.getOwner() ||
+        factor->getBlock() != dst.getOwner())
+      return failure();
+    auto src = kernelArgument(seed.getPtr(), function);
+    auto weight = kernelArgument(factor.getPtr(), function);
+    if (!src || !weight)
+      return failure();
+    if (!llvm::is_contained(gradients, src.getArgNumber())) {
+      std::swap(lhs, rhs);
+      std::swap(seed, factor);
+      std::swap(src, weight);
+    }
+    if (src == dst || !llvm::is_contained(gradients, src.getArgNumber()) ||
+        llvm::is_contained(gradients, weight.getArgNumber()) ||
+        findInvalidUse<tt::LoadOp>(src) || !readOnlyPrimals(dst.getOwner()))
+      return failure();
+    auto plan = enzyme::getTritonSegmentShift(
+        home, site, seed, factor, dst, src, weight,
+        select ? select.getCondition() : Value(), grid, constants);
+    if (!plan)
+      return failure();
+
+    auto last = home->isBeforeInBlock(site) ? site : home;
+    b.setInsertionPoint(last);
+    Location loc = last.getLoc();
+    auto type = cast<RankedTensorType>(seed.getType());
+    int32_t width = type.getDimSize(0);
+    auto idx = type.clone(b.getI32Type());
+    auto number = [&](int32_t v) {
+      return arith::ConstantIntOp::create(b, loc, v, 32);
+    };
+    auto splat = [&](Value v) { return tt::SplatOp::create(b, loc, idx, v); };
+    Value pid = tt::GetProgramIdOp::create(b, loc, 0);
+    Value n = tt::GetNumProgramsOp::create(b, loc, 0);
+    Value span = number(width), distance = number(plan->distance);
+    Value base = arith::MulIOp::create(b, loc, pid, span);
+    Value lane = tt::MakeRangeOp::create(b, loc, idx, 0, width);
+    Value i = arith::AddIOp::create(b, loc, splat(base), lane);
+    // The specialization has upper bounds. Also respect the actual last
+    // program.
+    Value count = arith::MulIOp::create(b, loc, n, span);
+    if (home.getMask())
+      count = arith::MinSIOp::create(b, loc, count, number(plan->active));
+    Value end = arith::SubIOp::create(b, loc, count, distance);
+    Value present =
+        arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt, i, splat(end));
+    Value local =
+        arith::RemSIOp::create(b, loc, i, splat(number(plan->period)));
+    Value inside =
+        arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt, local,
+                              splat(number(plan->period - plan->distance)));
+    Value mask = arith::AndIOp::create(b, loc, present, inside);
+    Value ptr = tt::AddPtrOp::create(b, loc, seed.getPtr().getType(),
+                                     seed.getPtr(), splat(distance));
+    Value zero = arith::ConstantOp::create(b, loc, b.getZeroAttr(type));
+    Value shifted = tt::LoadOp::create(b, loc, ptr, mask, zero);
+    IRMapping map;
+    map.map(seed.getResult(), shifted);
+    b.clone(*lhs, map);
+    Value product = b.clone(*mul, map)->getResult(0);
+    if (select)
+      map.map(select.getResult(), product);
+    Value rounded = b.clone(*trunc, map)->getResult(0);
+    Value next = arith::SelectOp::create(b, loc, mask, rounded, zero);
+    Value here = addToZero(b, loc, home.getVal(), zero, elem);
+    Value sum = roundedAdd(b, loc, here, next, elem);
+    tt::StoreOp::create(b, loc, home.getPtr(), sum, home.getMask());
+    b.eraseOp(site);
+    b.eraseOp(home);
+    return success();
+  }
+
   struct Gather {
     tt::LoadOp load;
     arith::ExtFOp extend;
@@ -527,6 +635,12 @@ private:
   LogicalResult gatherShift(PatternRewriter &b, BlockArgument dst,
                             MutableArrayRef<tt::AtomicRMWOp> updates,
                             Type elem) const {
+    // Two masked sites may share the exact same tail predicate.
+    if (updates.size() == 2 && updates[0]->getBlock() == dst.getOwner() &&
+        updates[1]->getBlock() == dst.getOwner() &&
+        (succeeded(gatherSegment(b, dst, updates[0], updates[1], elem)) ||
+         succeeded(gatherSegment(b, dst, updates[1], updates[0], elem))))
+      return success();
     tt::AtomicRMWOp home;
     for (auto site : updates) {
       if (site->getBlock() != dst.getOwner())
@@ -552,13 +666,10 @@ private:
       gathers.push_back(*g);
     }
 
-    // Every potential writer must be disjoint from immutable coefficients.
-    if (llvm::any_of(gathers, [](const Gather &g) { return bool(g.product); }))
-      for (auto arg : dst.getOwner()->getArguments())
-        if (isa<tt::PointerType>(arg.getType()) &&
-            !llvm::is_contained(gradients, arg.getArgNumber()) &&
-            findInvalidUse<tt::LoadOp>(arg))
-          return failure();
+    if (llvm::any_of(gathers,
+                     [](const Gather &g) { return bool(g.product); }) &&
+        !readOnlyPrimals(dst.getOwner()))
+      return failure();
 
     auto last = updates.back();
     b.setInsertionPoint(last);

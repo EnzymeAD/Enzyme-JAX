@@ -1871,6 +1871,11 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     and the same or next program along one axis. Mask the final tile using
     the actual grid size. A seed clear or an unproved mask keeps the atomics.
 
+    For a single FP16 or BF16 shift in a flattened segmented tensor, prove
+    a dense prefix of owners, the exact shifted domain and equal coefficient
+    addresses at both ends. Gather only within the same segment and active
+    prefix. Preserve the rounding of the shifted product before addition.
+
     Multiple shifted FP32 products require reassociation and a coefficient
     that is broadcast along the shift and invariant across those programs.
     Grouping the terms can change rounding. If an unknown batch stride

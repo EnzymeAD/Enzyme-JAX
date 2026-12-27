@@ -180,6 +180,24 @@ class TileAccess {
       auto lhs = active(both.getLhs(), axes);
       return lhs.intersect(active(both.getRhs(), axes));
     }
+    if (auto inv = mask.getDefiningOp<arith::XOrIOp>()) {
+      // Complement only an exact predicate. Inverting an overestimate
+      // would discard potential writers.
+      auto isTrue = [](Value v) {
+        APInt c;
+        return matchPattern(v, m_ConstantInt(&c)) && c.getBitWidth() == 1 &&
+               c.isAllOnes();
+      };
+      Value input;
+      if (isTrue(inv.getRhs()))
+        input = inv.getLhs();
+      else if (isTrue(inv.getLhs()))
+        input = inv.getRhs();
+      else
+        return unknown();
+      auto domain = active(input, axes);
+      return exactMask ? box.subtract(domain) : unknown();
+    }
     auto cmp = mask.getDefiningOp<arith::CmpIOp>();
     if (!cmp)
       return unknown();
@@ -274,6 +292,26 @@ public:
     if ((requireExact || isa<tt::StoreOp>(op)) && !exactMask)
       return {};
     return offset.as_map().intersect_domain(domain);
+  }
+
+  // A conservative overestimate of the zero arm is sufficient.
+  bool excludes(Value mask, const isl::set &domain) {
+    auto zero = active(mask, lanes);
+    return !zero.is_null() && zero.is_disjoint(domain).is_true();
+  }
+
+  // The caller checked a one-dimensional grid and a rank-one tile.
+  isl::map linear(int32_t width, int32_t active, int32_t period = 0,
+                  int32_t distance = 0) {
+    isl::aff idx = variable(0).scale(width).add(variable(lanes.front()));
+    auto high = isl::aff::zero_on_domain(space).add_constant(active);
+    auto valid = box.intersect(idx.lt_set(high));
+    if (!period)
+      return idx.as_map().intersect_domain(valid);
+    auto d = isl::aff::zero_on_domain(space).add_constant(distance);
+    auto m = isl::aff::zero_on_domain(space).add_constant(period);
+    auto inside = d.le_set(idx.mod(m.constant_val()));
+    return idx.sub(d).as_map().intersect_domain(valid.intersect(inside));
   }
 
   // Box coordinates are [program x/y/z, subtile, contributor, lanes...].
@@ -446,6 +484,79 @@ bool mlir::enzyme::areDisjointTritonLoads(ArrayRef<tt::LoadOp> loads,
                                           ArrayRef<int64_t> gradientConstants) {
   auto sites = getRevisitedAccesses(loads, base, grid, gradientConstants);
   return sites && sites->empty();
+}
+
+std::optional<mlir::enzyme::TritonSegmentShift>
+mlir::enzyme::getTritonSegmentShift(tt::AtomicRMWOp owner,
+                                    tt::AtomicRMWOp shifted, tt::LoadOp seed,
+                                    tt::LoadOp factor,
+                                    BlockArgument destination,
+                                    BlockArgument source, BlockArgument weight,
+                                    Value zeroMask, ArrayRef<int64_t> grid,
+                                    ArrayRef<int64_t> gradientConstants) {
+  auto type = dyn_cast<RankedTensorType>(owner.getVal().getType());
+  DenseMap<Value, int64_t> constants;
+  if (!type || type.getRank() != 1 || type.getEncoding() ||
+      !type.hasStaticShape() || seed.getType() != type ||
+      factor.getType() != type || shifted.getVal().getType() != type ||
+      !shifted.getMask() || grid.size() != 3 || grid[1] != 1 || grid[2] != 1 ||
+      type.getDimSize(0) <= 0 || !llvm::isPowerOf2_64(type.getDimSize(0)) ||
+      grid[0] > INT32_MAX / type.getDimSize(0) ||
+      !getLaunchConstants(destination, grid, gradientConstants, constants))
+    return std::nullopt;
+  int32_t width = type.getDimSize(0);
+
+  std::unique_ptr<isl_ctx, decltype(&isl_ctx_free)> ctx(isl_ctx_alloc(),
+                                                        isl_ctx_free);
+  if (!ctx)
+    return std::nullopt;
+  isl_options_set_on_error(ctx.get(), ISL_ON_ERROR_CONTINUE);
+  isl_ctx_set_max_operations(ctx.get(), 200000);
+  auto access = [&]() {
+    return TileAccess(ctx.get(), grid, {}, type.getShape(), constants);
+  };
+  auto home = access().writes(owner, destination, true);
+  auto other = access().writes(shifted, destination, true);
+  auto reads = access().writes(seed, source, true);
+  auto coeff = access().writes(factor, weight, true);
+  if (home.is_null() || other.is_null() || reads.is_null() || coeff.is_null() ||
+      !home.is_equal(reads).is_true() || !home.is_empty().is_false() ||
+      !other.is_empty().is_false() ||
+      (zeroMask && !access().excludes(zeroMask, other.domain())))
+    return std::nullopt;
+  // A padded or rounded-up grid is fine if the active domain is exactly
+  // a dense prefix. Infer its length from the map and prove every lane.
+  auto last = home.range().dim_max_val(0);
+  if (!last.is_int().is_true() || !last.ge(0).is_true() ||
+      !last.lt(INT32_MAX).is_true())
+    return std::nullopt;
+  int32_t active = 1 + last.get_num_si();
+  auto flat = access().linear(width, active);
+  if (flat.is_null() || !flat.is_equal(home).is_true())
+    return std::nullopt;
+  // Guess the segment layout from the first contributor and first hole.
+  // Prove the complete map, including all boundaries, before using it.
+  auto from = home.intersect_domain(other.domain()).range();
+  auto missing = home.range().subtract(other.range());
+  if (from.is_null() || missing.is_null() || !missing.is_empty().is_false())
+    return std::nullopt;
+  auto skip = from.dim_min_val(0), first = missing.dim_min_val(0);
+  if (!skip.is_int().is_true() || !first.is_int().is_true() ||
+      !skip.gt(0).is_true() || !first.gt(0).is_true())
+    return std::nullopt;
+  int64_t distance = skip.get_num_si(), period = distance + first.get_num_si();
+  if (period > INT32_MAX)
+    return std::nullopt;
+  auto expected = access().linear(width, active, period, distance);
+  if (expected.is_null() || !expected.is_equal(other).is_true())
+    return std::nullopt;
+  // Reusing the current lane's factor is valid only at the same address.
+  auto pairs = getAtomicConflicts(home, other);
+  auto equal = getAtomicConflicts(coeff, coeff);
+  if (pairs.is_null() || equal.is_null() || !pairs.is_subset(equal).is_true())
+    return std::nullopt;
+  return TritonSegmentShift{static_cast<int32_t>(period),
+                            static_cast<int32_t>(distance), active};
 }
 
 std::optional<mlir::enzyme::TritonShiftedLoad>

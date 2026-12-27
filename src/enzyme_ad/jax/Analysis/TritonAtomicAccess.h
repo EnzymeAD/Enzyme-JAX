@@ -29,6 +29,19 @@ bool areDisjointTritonLoads(ArrayRef<triton::LoadOp> loads, BlockArgument base,
                             ArrayRef<int64_t> grid,
                             ArrayRef<int64_t> gradientConstants);
 
+// At i, gather the contribution from i+distance only inside a segment of
+// length period and the active prefix. Prove the seed and owner use i,
+// the coefficient has the same address at both ends, and no contributing
+// lane takes the optional zero arm of a select.
+struct TritonSegmentShift {
+  int32_t period, distance, active;
+};
+std::optional<TritonSegmentShift> getTritonSegmentShift(
+    triton::AtomicRMWOp owner, triton::AtomicRMWOp shifted, triton::LoadOp seed,
+    triton::LoadOp factor, BlockArgument destination, BlockArgument source,
+    BlockArgument weight, Value zeroMask, ArrayRef<int64_t> grid,
+    ArrayRef<int64_t> gradientConstants);
+
 // A shifted update to a tile can be gathered from a read-only buffer.
 // Lanes before the cutoff read values contributed by the same program.
 // The remaining lanes need the next program along programAxis, if any.

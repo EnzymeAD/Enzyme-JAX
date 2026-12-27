@@ -1,7 +1,7 @@
 // REQUIRES: triton
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=taps gradient-args=0,1 gradient-grid=4,2,1 zeroed-args=0 cuda-atomic-add=true fp32-atomic-ftz=true" | FileCheck %s --check-prefix=BATCH
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=taps gradient-args=0,1 gradient-grid=4,2,1 gradient-constants=3,128 zeroed-args=0 cuda-atomic-add=true fp32-atomic-ftz=true" | FileCheck %s --check-prefix=PRIVATE
-// RUN: sed 's/tt.addptr %w, %batch/tt.addptr %w, %pid/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=taps gradient-args=0,1 gradient-grid=4,2,1 zeroed-args=0 cuda-atomic-add=true fp32-atomic-ftz=true" | FileCheck %s --check-prefix=KEEP
+// RUN: sed 's/tt.addptr %w, %batch/tt.addptr %w, %id/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=taps gradient-args=0,1 gradient-grid=4,2,1 zeroed-args=0 cuda-atomic-add=true fp32-atomic-ftz=true" | FileCheck %s --check-prefix=KEEP
 // RUN: sed 's/ fastmath<reassoc>//g' %s | enzymexlamlir-opt --enzyme-triton-opt="function=taps gradient-args=0,1 gradient-grid=4,2,1 zeroed-args=0 cuda-atomic-add=true fp32-atomic-ftz=true" | FileCheck %s --check-prefix=KEEP
 
 // dx[t-k,c] += dy[t,c] * weight[c] for two nonzero shifts. Neither
@@ -39,14 +39,14 @@ tt.func @taps(%dx: !tt.ptr<f32>, %dy: !tt.ptr<bf16>, %w: !tt.ptr<f32>, %stride: 
   %four = arith.constant dense<4> : tensor<8x1xi32>
   %one = arith.constant dense<4> : tensor<8x4xi32>
   %two = arith.constant dense<8> : tensor<8x4xi32>
-  %pid = tt.get_program_id x : i32
+  %id = tt.get_program_id x : i32
   %batch = tt.get_program_id y : i32
   %xb = arith.muli %batch, %stride : i32
   %yb = arith.muli %batch, %size : i32
   %xptr = tt.addptr %dx, %xb : !tt.ptr<f32>, i32
   %yptr = tt.addptr %dy, %yb : !tt.ptr<bf16>, i32
   %wptr = tt.addptr %w, %batch : !tt.ptr<f32>, i32
-  %start = arith.muli %pid, %width : i32
+  %start = arith.muli %id, %width : i32
   %base = tt.splat %start : i32 -> tensor<8xi32>
   %lane = tt.make_range {start = 0 : i32, end = 8 : i32} : tensor<8xi32>
   %col = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32>
