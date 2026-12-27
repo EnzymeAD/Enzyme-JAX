@@ -1884,6 +1884,13 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     any corresponding seed clear are injective across programs, iterations
     and lanes. Keep the original seed consumption in the reverse sweep.
 
+    For a gated FP32 matrix recurrence Y = A * X + B, a sum
+    of X times its adjoint can also be carried as a vector or scalar.
+    Match the replay of Y, the broadcast axes and the existing contractions
+    of rank-one updates. Move the exclusive gradient store into the forward
+    sweep, then reuse its value after a barrier. Require reassociable
+    adjoint arithmetic. See docs/triton-state-adjoint.md for the identity.
+
     For a dense row launch, zeroed-args names private input adjoints
     initially filled with positive zero and disjoint from all other
     accesses. The caller guarantees a grid of (rows, column-tiles, 1),

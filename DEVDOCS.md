@@ -52,6 +52,8 @@ MLIR passes implement transformations and optimizations.
   canonicalizations.
 - **ConsumingInterpreterPass.cpp** - Apply transform ops patterns to the module.
 - **ControlFlowToSCF.cpp** - Upstream ControlFlowToSCF checked in.
+- [**ReduceStateAdjoint.cpp**](docs/triton-state-adjoint.md) - Eliminate a saved
+  recurrent state in a combined Triton pullback using a smaller gate reduction.
 - **DelinearizeIndexing.cpp** - Transforms linear memory accesses to affine expressions.
 - **DropUnsupportedAttributesPass.cpp** - Removes internal enzymexla attributes that are not
   supported by XLA.
