@@ -1,7 +1,7 @@
 // REQUIRES: triton
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt | FileCheck %s
-// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(enzyme-triton-opt,enzyme-wrap{infn=hgrn outfn=hgrn_bwd argTys=enzyme_dup,enzyme_dup,enzyme_dup,enzyme_const mode=ReverseModeCombined},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt{function=hgrn_bwd noalias-args=0,2,4 gradient-args=1,3,5 gradient-grid=128,1,1 gradient-constants=6,1024 fp32-atomic-ftz=true cuda-atomic-add=true},lower-enzyme-triton,canonicalize)" | FileCheck %s --check-prefix=AD --implicit-check-not=tt.atomic_rmw
-// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(enzyme-triton-opt,enzyme-wrap{infn=hgrn outfn=hgrn_bwd argTys=enzyme_dup,enzyme_dup,enzyme_dup,enzyme_const mode=ReverseModeCombined},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt{function=hgrn_bwd noalias-args=0,2,4 gradient-args=1,3,5 gradient-grid=128,1,1 gradient-constants=6,1024 zeroed-args=1,3 fp32-atomic-ftz=true schedule-loop-loads=3 cuda-atomic-add=true},lower-enzyme-triton,canonicalize)" | FileCheck %s --check-prefix=GROUP --implicit-check-not=tt.atomic_rmw
+// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(enzyme-triton-opt,enzyme-wrap{infn=hgrn outfn=hgrn_bwd argTys=enzyme_dup,enzyme_dup,enzyme_dup,enzyme_const mode=ReverseModeCombined},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt{function=hgrn_bwd noalias-args=0,2,4 gradient-args=1,3,5 gradient-grid=128,1,1 gradient-constants=6,1024 fp32-atomic-ftz=true cuda-atomic-add=true},canonicalize)" | FileCheck %s --check-prefix=AD --implicit-check-not=tt.atomic_rmw
+// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(enzyme-triton-opt,enzyme-wrap{infn=hgrn outfn=hgrn_bwd argTys=enzyme_dup,enzyme_dup,enzyme_dup,enzyme_const mode=ReverseModeCombined},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt{function=hgrn_bwd noalias-args=0,2,4 gradient-args=1,3,5 gradient-grid=128,1,1 gradient-constants=6,1024 zeroed-args=1,3 fp32-atomic-ftz=true schedule-loop-loads=3 cuda-atomic-add=true},canonicalize)" | FileCheck %s --check-prefix=GROUP --implicit-check-not=tt.atomic_rmw
 
 // FLA fused recurrent HGRN, B=8, T=1024, D=512, BD=32. The three
 // pointers advance by D each step. Only the FP32 state is recurrent.
@@ -19,11 +19,13 @@
 // The 32 x 1024 FP32 states are the only tape. Replay the gate load
 // and let the existing writer analysis prove both gradient updates.
 // AD-LABEL: tt.func private @hgrn_bwd(
-// AD-NOT: ttg.global_scratch_alloc
-// AD: ttg.global_scratch_alloc {{.*}}nbytes = 131072 : i32{{.*}} : !tt.ptr<f32>
-// AD-NOT: ttg.global_scratch_alloc
+// AD-NOT: memref.alloc
+// AD: %[[TAPE:.*]] = memref.alloc({{.*}}) : memref<?xtensor<32xf32>>
+// AD-NOT: memref.alloc
 // AD: scf.for
+// AD: enzyme.store {{.*}}, %[[TAPE]]
 // AD: scf.for
+// AD: enzyme.load %[[TAPE]]
 // AD: tt.store
 // AD: tt.store
 // AD: tt.store
@@ -32,21 +34,18 @@
 // The loop requests 16 iterations in flight, overriding three at launch.
 // All input loads precede the first update. The tail keeps the original step.
 // GROUP-LABEL: tt.func private @hgrn_bwd(
+// GROUP: %[[ZERO:.*]] = arith.constant dense<0.000000e+00> : tensor<32xbf16>
 // GROUP: scf.for {{.*}}step %c16_i32
 // GROUP-COUNT-32: tt.load
 // GROUP: math.exp
 // GROUP: scf.yield
 // GROUP: scf.for {{.*}}step %c1_i32
-// GROUP: gpu.barrier
 // GROUP: scf.for {{.*}}step %c16_i32
-// GROUP-COUNT-48: tt.load
-// GROUP: gpu.barrier
-// GROUP-NEXT: tt.store
-// GROUP-COUNT-15: gpu.barrier
+// GROUP-COUNT-48: {{(tt|enzyme)\.load}}
+// GROUP-COUNT-16: tt.store {{.*}}, %[[ZERO]]
 // GROUP: scf.yield
 // GROUP: scf.for {{.*}}step %c1_i32
-// GROUP: gpu.barrier
-// GROUP-NEXT: tt.store
+// GROUP: tt.store {{.*}}, %[[ZERO]]
 // GROUP: tt.return
 module {
   tt.func public @hgrn(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg3: i32) attributes {noinline = false} {

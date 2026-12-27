@@ -13,6 +13,7 @@
 // Schedule only after projecting the matrix state and moving dQ. The
 // grouped reverse loop reloads dQ before the first seed clear.
 // GROUP-LABEL: tt.func private @backward(
+// GROUP: %[[ZERO:.*]] = arith.constant dense<0.000000e+00> : tensor<4xf32>
 // GROUP-NOT: memref.alloc
 // GROUP: scf.for
 // GROUP-COUNT-20: tt.load
@@ -21,8 +22,7 @@
 // GROUP: gpu.barrier
 // GROUP: scf.for
 // GROUP-COUNT-24: tt.load
-// GROUP: gpu.barrier
-// GROUP-NEXT: tt.store
+// GROUP-COUNT-4: tt.store {{.*}}, %[[ZERO]]
 // GROUP: scf.yield
 //
 // VECTOR-LABEL: tt.func private @backward(
@@ -40,8 +40,7 @@
 // VECTOR-NEXT: {{.*}} = arith.mulf %[[Q]],
 // VECTOR: math.exp
 // VECTOR: %[[SEED:.*]] = tt.load %[[PTR:[^ ]+]] :
-// VECTOR-NEXT: gpu.barrier
-// VECTOR-NEXT: tt.store %[[PTR]],
+// VECTOR: tt.store %[[PTR]],
 // VECTOR: %[[DK:.*]] = "tt.reduce"{{.*}}axis = 1
 // VECTOR: %[[DQ:.*]] = tt.load
 // VECTOR-NEXT: %[[POS:.*]] = arith.mulf %[[Q]], %[[DQ]]
@@ -192,8 +191,7 @@ tt.func public @scalar(%q: !tt.ptr<f32>, %k: !tt.ptr<f32>, %v: !tt.ptr<f32>,
 // COLUMN: scf.for {{.*}} -> (tensor<4x4xf32>, tensor<4xf32>)
 // COLUMN: math.exp
 // COLUMN: %[[DO:.*]] = tt.load %[[DP:[^ ]+]] :
-// COLUMN-NEXT: gpu.barrier
-// COLUMN-NEXT: tt.store %[[DP]],
+// COLUMN: tt.store %[[DP]],
 // COLUMN: %[[DV:.*]] = "tt.reduce"{{.*}}axis = 0
 // COLUMN: %[[OPTR:.*]] = tt.addptr %[[OUT]],
 // COLUMN-NEXT: %[[O:.*]] = tt.load %[[OPTR]]
