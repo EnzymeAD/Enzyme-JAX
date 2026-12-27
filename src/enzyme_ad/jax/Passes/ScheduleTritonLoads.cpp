@@ -19,7 +19,9 @@
 #include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeTritonPatterns.h"
 #include "src/enzyme_ad/jax/Passes/Passes.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
+#include <algorithm>
 
 using namespace mlir;
 namespace {
@@ -83,7 +85,9 @@ static bool canSchedule(scf::ForOp loop, tt::FuncOp fn, const Options &opts,
   DenseMap<BlockArgument, tt::StoreOp> stores;
   DenseSet<Value> dependent;
   dependent.insert_range(loop.getRegionIterArgs());
-  bool tape = false, barrier = false;
+  DenseSet<Value> tapes;
+  int64_t largestTile = 0;
+  bool wroteTape = false, barrier = false;
   for (Operation &op : loop.getBody()->without_terminator()) {
     // Track every operand of each load, including the mask and fallback.
     // Do not pull a nested computation (e.g. a reduction) into this slice.
@@ -95,12 +99,20 @@ static bool canSchedule(scf::ForOp loop, tt::FuncOp fn, const Options &opts,
       dependent.insert_range(op.getResults());
     }
     if (isa<enzyme::LoadOp, enzyme::StoreOp>(op)) {
-      // One access per iteration to fresh, private tape. Never reorder
-      // interleaved reads and writes to a tape.
+      // Each allocation is private. A recurrence may save both a matrix
+      // and a vector per step. Never reorder two uses of the same tape.
       Value mem = op.getOperand(isa<enzyme::LoadOp>(op) ? 0 : 1);
-      if (tape || !mem.getDefiningOp<memref::AllocOp>())
+      if (!mem.getDefiningOp<memref::AllocOp>() || !tapes.insert(mem).second)
         return false;
-      tape = true;
+      wroteTape |= isa<enzyme::StoreOp>(op);
+      if (auto read = dyn_cast<enzyme::LoadOp>(op)) {
+        if (auto tile =
+                dyn_cast<RankedTensorType>(read.getResult().getType())) {
+          if (!tile.hasStaticShape())
+            return false;
+          largestTile = std::max(largestTile, tile.getNumElements());
+        }
+      }
       continue;
     }
     if (isa<gpu::BarrierOp>(op)) {
@@ -140,7 +152,15 @@ static bool canSchedule(scf::ForOp loop, tt::FuncOp fn, const Options &opts,
         return false;
     }
   }
-  if (loads.size() < 2 || stores.empty())
+  // A no-need output can leave just the stores of multiple saved states.
+  // Keep the existing single-tape heuristic for loops without global
+  // stores, where grouping competes with the backend's dot pipeline.
+  if (loads.size() < 2 || (stores.empty() && (!wroteTape || tapes.size() < 2)))
+    return false;
+  // Loading several tapes up front also extends their live ranges. Avoid
+  // grouping more than 8192 elements of a state tile in this case. Four
+  // 64x64 FP32 states can spill heavily even with sixteen warps.
+  if (tapes.size() > 1 && largestTile > 8192 / group)
     return false;
   // A shared base is legal only for a read of exactly the lanes written
   // later in the same iteration. Injectivity rules out inter-iteration RAW.

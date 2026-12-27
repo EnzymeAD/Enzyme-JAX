@@ -1912,6 +1912,9 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     With multiple stages, group independent loads from consecutive iterations
     of a recurrent loop. Require disjoint arguments, state-independent
     addresses and masks, and a single writer for each stored element.
+    A recurrent step may also read or write several private tape allocations,
+    once each. Saving multiple states suffices even if the primal output
+    is discarded and the forward sweep writes no global output.
     Keep the recurrence, seed clears and barriers in order. The larger loop
     body can increase register pressure and change floating-point reduction
     rounding. This option is off by default.
