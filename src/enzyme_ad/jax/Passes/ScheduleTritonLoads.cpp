@@ -25,47 +25,20 @@ namespace {
 namespace tt = mlir::triton;
 using Options = enzyme::EnzymeTritonOptPassOptions;
 
-// A vector recurrence can overlap more timesteps than a matrix recurrence
-// before register pressure dominates. HGRN spilled at 32. The matrix sweeps
-// also carry a scalar or vector when accumulating a gate derivative.
-static unsigned groupSize(scf::ForOp loop) {
-  if (loop.getUnsignedCmp() ||
-      !loop.getInductionVar().getType().isInteger(32) ||
-      getConstantIntValue(loop.getLowerBound()) != 0 ||
-      getConstantIntValue(loop.getStep()) != 1 ||
-      loop->hasAttr("tt.loop_unroll_factor") || !loop.getNumRegionIterArgs() ||
-      loop.getNumRegionIterArgs() > 2)
-    return 0;
-  bool matrix = false;
-  for (BlockArgument arg : loop.getRegionIterArgs()) {
-    if (arg.getType().isF32())
-      continue;
-    auto ty = dyn_cast<RankedTensorType>(arg.getType());
-    if (!ty || ty.getEncoding() || !ty.hasStaticShape() ||
-        !ty.getElementType().isF32())
-      return 0;
-    if (ty.getRank() == 1 && ty.getNumElements() <= 128)
-      continue;
-    if (matrix || ty.getRank() != 2 || ty.getNumElements() > 4096)
-      return 0;
-    matrix = true;
-  }
-  if (matrix)
-    return 4;
-  return loop.getNumRegionIterArgs() == 1 &&
-                 isa<RankedTensorType>(loop.getRegionIterArg(0).getType())
-             ? 16
-             : 0;
-}
-
 // In h[t] = f(h[t-1], load(x[t])), only the update must wait for h[t-1].
 // Check the original loop before cloning anything. In particular, moving a
 // load from t+1 must not cross a write to the same element at t.
 static bool canSchedule(scf::ForOp loop, tt::FuncOp fn, const Options &opts,
-                        unsigned group) {
+                        int64_t group) {
+  if (group <= 1 || !loop.getNumRegionIterArgs() || loop.getUnsignedCmp() ||
+      !loop.getInductionVar().getType().isInteger(32) ||
+      getConstantIntValue(loop.getLowerBound()) != 0 ||
+      getConstantIntValue(loop.getStep()) != 1 ||
+      loop->hasAttr("tt.loop_unroll_factor"))
+    return false;
   auto count = enzyme::getTritonLoopBound(
       fn, loop.getUpperBound(), opts.gradientGrid, opts.gradientConstants);
-  if (!count || *count < 2 * group)
+  if (!count || *count < group)
     return false;
 
   DenseMap<BlockArgument, tt::LoadOp> loads;
@@ -167,13 +140,23 @@ static void issueLoads(scf::ForOp loop) {
 void mlir::enzyme::scheduleTritonLoopLoads(tt::FuncOp fn, const Options &opts) {
   for (auto loop :
        llvm::make_early_inc_range(fn.getBody().front().getOps<scf::ForOp>())) {
-    unsigned group = groupSize(loop);
-    if (!group || !canSchedule(loop, fn, opts, group))
+    // Respect tl.range(num_stages=...) over the launch configuration.
+    // The autotuner chooses the load depth, independent of the state shape.
+    auto stages = loop->getAttrOfType<IntegerAttr>("tt.num_stages");
+    int64_t group = stages ? stages.getInt() : opts.scheduleLoopLoads;
+    if (!canSchedule(loop, fn, opts, group))
       continue;
     auto result = loopUnrollByFactor(loop, group, nullptr,
                                      /*shouldPromoteIfSingleIteration=*/false);
-    if (succeeded(result) && result->mainLoopOp)
-      issueLoads(*result->mainLoopOp);
+    if (failed(result) || !result->mainLoopOp)
+      continue;
+    issueLoads(*result->mainLoopOp);
+    // The group already overlaps the requested iterations. Do not
+    // pipeline multiple such groups again during TTGIR lowering.
+    auto one = IntegerAttr::get(IntegerType::get(fn.getContext(), 32), 1);
+    (*result->mainLoopOp)->setAttr("tt.num_stages", one);
+    if (result->epilogueLoopOp)
+      (*result->epilogueLoopOp)->setAttr("tt.num_stages", one);
   }
 }
 #endif

@@ -1870,8 +1870,10 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     gradient-grid. The caller can skip initialization only if the actual
     grid and the allocation size in elements both match this proof.
 
-    With schedule-loop-loads, group independent loads from consecutive
-    iterations of a recurrent loop after gradient motion. Require disjoint
+    With schedule-loop-loads set to the launch's num_stages, group independent
+    loads from consecutive iterations of a recurrent loop after gradient
+    motion. A loop's tt.num_stages overrides the launch depth. One stage
+    leaves the loop rolled. Zero disables the pass. Require disjoint
     arguments, state-independent addresses and masks, and a single writer
     for each stored element. Keep the recurrence, seed clears and barriers
     in order. The larger loop body can increase register pressure and change
@@ -1967,8 +1969,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
            "Target flushes subnormals in global FP32 atomic additions">,
     Option<"tensorCoreReduce", "tensor-core-reduce", "bool", "false",
            "Use FP16/BF16 dot operands and FP32 loop accumulators">,
-    Option<"scheduleLoopLoads", "schedule-loop-loads", "bool", "false",
-           "Unroll recurrent loops and issue independent loads early after AD">,
+    Option<"scheduleLoopLoads", "schedule-loop-loads", "unsigned", "0",
+           "Launch stage count for early recurrent loads after AD (0 disables)">,
     Option<"detachSoftmaxShift", "detach-softmax-shift", "bool", "false",
            "Detach the common maximum in finite softmax and log-softmax before AD">
   ];

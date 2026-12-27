@@ -1,7 +1,7 @@
 // REQUIRES: triton
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt | FileCheck %s
 // RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(enzyme-triton-opt,enzyme-wrap{infn=hgrn outfn=hgrn_bwd argTys=enzyme_dup,enzyme_dup,enzyme_dup,enzyme_const mode=ReverseModeCombined},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt{function=hgrn_bwd noalias-args=0,2,4 gradient-args=1,3,5 gradient-grid=128,1,1 gradient-constants=6,1024 fp32-atomic-ftz=true cuda-atomic-add=true},lower-enzyme-triton,canonicalize)" | FileCheck %s --check-prefix=AD --implicit-check-not=tt.atomic_rmw
-// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(enzyme-triton-opt,enzyme-wrap{infn=hgrn outfn=hgrn_bwd argTys=enzyme_dup,enzyme_dup,enzyme_dup,enzyme_const mode=ReverseModeCombined},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt{function=hgrn_bwd noalias-args=0,2,4 gradient-args=1,3,5 gradient-grid=128,1,1 gradient-constants=6,1024 zeroed-args=1,3 fp32-atomic-ftz=true schedule-loop-loads=true cuda-atomic-add=true},lower-enzyme-triton,canonicalize)" | FileCheck %s --check-prefix=GROUP --implicit-check-not=tt.atomic_rmw
+// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(enzyme-triton-opt,enzyme-wrap{infn=hgrn outfn=hgrn_bwd argTys=enzyme_dup,enzyme_dup,enzyme_dup,enzyme_const mode=ReverseModeCombined},canonicalize,remove-unnecessary-enzyme-ops,canonicalize,enzyme-triton-opt{function=hgrn_bwd noalias-args=0,2,4 gradient-args=1,3,5 gradient-grid=128,1,1 gradient-constants=6,1024 zeroed-args=1,3 fp32-atomic-ftz=true schedule-loop-loads=3 cuda-atomic-add=true},lower-enzyme-triton,canonicalize)" | FileCheck %s --check-prefix=GROUP --implicit-check-not=tt.atomic_rmw
 
 // FLA fused recurrent HGRN, B=8, T=1024, D=512, BD=32. The three
 // pointers advance by D each step. Only the FP32 state is recurrent.
@@ -29,8 +29,8 @@
 // AD: tt.store
 // AD: tt.return
 //
-// Group 16 vector timesteps. In the main body all input loads precede
-// the first update. The scalar cleanup still executes the original step.
+// The loop requests 16 iterations in flight, overriding three at launch.
+// All input loads precede the first update. The tail keeps the original step.
 // GROUP-LABEL: tt.func private @hgrn_bwd(
 // GROUP: scf.for {{.*}}step %c16_i32
 // GROUP-COUNT-32: tt.load
@@ -97,7 +97,7 @@ module {
       %33 = tt.addptr %arg6, %cst_0 : tensor<32x!tt.ptr<bf16>>, tensor<32xi32>
       %34 = tt.addptr %arg7, %cst_0 : tensor<32x!tt.ptr<bf16>>, tensor<32xi32>
       scf.yield %32, %33, %34, %30 : tensor<32x!tt.ptr<bf16>>, tensor<32x!tt.ptr<bf16>>, tensor<32x!tt.ptr<bf16>>, tensor<32xf32>
-    }
+    } {tt.num_stages = 16 : i32}
     tt.return
   }
 
