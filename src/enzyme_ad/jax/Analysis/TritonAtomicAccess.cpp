@@ -248,7 +248,8 @@ public:
     return c.get_num_si();
   }
 
-  template <typename Op> isl::map writes(Op op, BlockArgument base) {
+  template <typename Op>
+  isl::map writes(Op op, BlockArgument base, bool requireExact = false) {
     isl::aff offset = isl::aff::zero_on_domain(space);
     Value ptr = op.getPtr();
     auto axes = lanes;
@@ -269,8 +270,8 @@ public:
       return {};
     auto domain = active(op.getMask(), lanes);
     // An unknown mask may overestimate conflicts, but must never be
-    // counted as a guaranteed store when deciding to omit initialization.
-    if (isa<tt::StoreOp>(op) && !exactMask)
+    // counted as a guaranteed store or used to synthesize a new load mask.
+    if ((requireExact || isa<tt::StoreOp>(op)) && !exactMask)
       return {};
     return offset.as_map().intersect_domain(domain);
   }
@@ -429,6 +430,92 @@ std::optional<DenseSet<Operation *>> mlir::enzyme::getTritonRevisitedUpdates(
     previous.push_back(std::move(writes));
   }
   return revisited;
+}
+
+std::optional<mlir::enzyme::TritonShiftedLoad>
+mlir::enzyme::getTritonShiftedLoad(tt::AtomicRMWOp owner,
+                                   tt::AtomicRMWOp shifted, tt::LoadOp load,
+                                   BlockArgument destination,
+                                   BlockArgument source, ArrayRef<int64_t> grid,
+                                   ArrayRef<int64_t> gradientConstants) {
+  auto type = dyn_cast<RankedTensorType>(owner.getVal().getType());
+  DenseMap<Value, int64_t> constants;
+  if (!type || !type.hasStaticShape() || type.getEncoding() ||
+      shifted.getVal() != load.getResult() || load.getType() != type ||
+      owner.getMask() || load.getMask() ||
+      !getLaunchConstants(destination, grid, gradientConstants, constants))
+    return std::nullopt;
+  std::unique_ptr<isl_ctx, decltype(&isl_ctx_free)> ctx(isl_ctx_alloc(),
+                                                        isl_ctx_free);
+  if (!ctx)
+    return std::nullopt;
+  isl_options_set_on_error(ctx.get(), ISL_ON_ERROR_CONTINUE);
+  isl_ctx_set_max_operations(ctx.get(), 100000);
+  auto access = [&](auto op, BlockArgument base) {
+    return TileAccess(ctx.get(), grid, {}, type.getShape(), constants)
+        .writes(op, base, /*requireExact=*/true);
+  };
+  auto home = access(owner, destination);
+  auto other = access(shifted, destination);
+  auto reads = access(load, source);
+  if (home.is_null() || other.is_null() || reads.is_null() ||
+      !home.is_injective().is_true() || !other.is_injective().is_true() ||
+      !other.range().is_subset(home.range()).is_true())
+    return std::nullopt;
+
+  // Join on the gradient address to get owner -> contributor. The source
+  // need not have the layout of the destination, but the displacement
+  // between the two source addresses must be constant.
+  auto pairs = getAtomicConflicts(home, other);
+  auto offsets = reads.reverse().apply_range(pairs).apply_range(reads).deltas();
+  if (offsets.is_null())
+    return std::nullopt;
+  auto offset = offsets.dim_min_val(0);
+  if (!offset.is_int().is_true() ||
+      !offset.eq(offsets.dim_max_val(0)).is_true() ||
+      !offset.ge(INT32_MIN).is_true() || !offset.le(INT32_MAX).is_true())
+    return std::nullopt;
+
+  // Grid bounds can exceed the runtime launch. Only accept contributors
+  // in this program or the next one on a single axis. Then truncating the
+  // grid only discards incoming contributions at the new last program.
+  auto deltas = pairs.deltas();
+  if (deltas.is_null())
+    return std::nullopt;
+  std::optional<unsigned> axis;
+  for (unsigned i = 0; i < grid.size(); ++i) {
+    if (!deltas.dim_min_val(i).eq(0).is_true())
+      return std::nullopt;
+    auto max = deltas.dim_max_val(i);
+    if (max.eq(0).is_true())
+      continue;
+    if (axis || !max.eq(1).is_true())
+      return std::nullopt;
+    axis = i;
+  }
+  if (!axis)
+    return std::nullopt;
+  // Each destination has at most one contributor. Every lane of an
+  // earlier program needs one, and the last program needs exactly the
+  // same local prefix. Check sets for equality, including any holes.
+  auto local = pairs.equate(isl::dim::in, *axis, isl::dim::out, *axis).domain();
+  auto all = home.domain();
+  auto earlier = all.upper_bound_val(isl::dim::set, *axis, grid[*axis] - 2);
+  if (!pairs.domain().is_equal(local.unite(earlier)).is_true())
+    return std::nullopt;
+  for (unsigned lane = 0; lane < type.getRank(); ++lane) {
+    unsigned dim = grid.size() + lane;
+    auto last = local.dim_max_val(dim);
+    if (!llvm::isPowerOf2_64(type.getDimSize(lane)) ||
+        type.getDimSize(lane) > INT32_MAX || !last.is_int().is_true() ||
+        !last.lt(type.getDimSize(lane) - 1).is_true())
+      continue;
+    if (all.upper_bound_val(isl::dim::set, dim, last).is_equal(local).is_true())
+      return TritonShiftedLoad{*axis, lane,
+                               static_cast<int32_t>(last.get_num_si() + 1),
+                               static_cast<int32_t>(offset.get_num_si())};
+  }
+  return std::nullopt;
 }
 
 SmallVector<std::pair<Value, bool>>

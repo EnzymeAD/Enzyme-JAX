@@ -1858,6 +1858,12 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     add and store for revisited elements and prefilled gradients. BF16 requires
     SM80 or later.
 
+    For a zeroed gradient with a local update and a shifted update from a
+    read-only gradient, gather both contributions at the unique local writer.
+    Prove the second load has a constant displacement and comes from the
+    same or the next program along one axis. Use the actual grid size to
+    mask the final tile. A seed clear or an unproved mask retains the atomics.
+
     For tiled FP32 gradients, combine relaxed GPU atomic additions along
     a broadcast pointer axis when the mask is uniform along that axis.
     Each program sums its contributions in FP32 before updating shared
