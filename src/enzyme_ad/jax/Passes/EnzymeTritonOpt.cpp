@@ -25,6 +25,7 @@
 #include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
 #include "src/enzyme_ad/jax/Implementations/TritonReductionUtils.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeTritonPatterns.h"
+#include "src/enzyme_ad/jax/Passes/TritonLoopTape.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseSet.h"
@@ -45,6 +46,8 @@ namespace {
 #if ENZYME_JAX_ENABLE_TRITON
 namespace tt = mlir::triton;
 using enzyme::triton_detail::findInvalidUse;
+using enzyme::triton_detail::GradientSlice;
+using enzyme::triton_detail::LoopTape;
 using enzyme::triton_detail::pointerRoot;
 
 // Turn a loop-carried p += stride into base + iv * stride. Before AD this
@@ -665,16 +668,10 @@ static arith::IndexCastUIOp getTapeIndex(Operation *access) {
   return indices.front().getDefiningOp<arith::IndexCastUIOp>();
 }
 
-// A single producer writes slot i and a single consumer reads n-1-j.
-// Both replay and forward motion need the same bijection between sweeps.
-struct LoopTape {
-  Operation *store, *load;
-  memref::DeallocOp dealloc;
-  scf::ForOp forward, reverse;
-  arith::SubIOp slot;
-};
+} // namespace
 
-static std::optional<LoopTape> matchLoopTape(memref::AllocOp alloc) {
+namespace mlir::enzyme::triton_detail {
+std::optional<LoopTape> LoopTape::match(memref::AllocOp alloc) {
   auto type = alloc.getType();
   if (type.getRank() != 1 || !type.getLayout().isIdentity() ||
       type.getMemorySpace())
@@ -715,6 +712,32 @@ static std::optional<LoopTape> matchLoopTape(memref::AllocOp alloc) {
   return LoopTape{store, load, dealloc, forward, reverse, slot};
 }
 
+void LoopTape::erase(PatternRewriter &rewriter) const {
+  Operation *alloc = store->getOperand(1).getDefiningOp();
+  rewriter.eraseOp(load);
+  rewriter.eraseOp(store);
+  if (dealloc)
+    rewriter.eraseOp(dealloc);
+  rewriter.eraseOp(alloc);
+}
+
+bool isImmutableInput(Value ptr, StringRef function,
+                      ArrayRef<int64_t> readonlyArgs,
+                      ArrayRef<int64_t> noaliasArgs) {
+  BlockArgument arg = kernelArgument(ptr, function);
+  if (!arg || findInvalidUse<tt::LoadOp>(arg))
+    return false;
+  int64_t index = arg.getArgNumber();
+  if (llvm::is_contained(readonlyArgs, index))
+    return true;
+  return llvm::is_contained(noaliasArgs, index) &&
+         hasOnlyKnownAccesses(cast<tt::FuncOp>(arg.getOwner()->getParentOp()),
+                              /*checkLoads=*/false);
+}
+
+} // namespace mlir::enzyme::triton_detail
+
+namespace {
 struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
   ReplayImmutableLoad(MLIRContext *ctx, StringRef function,
                       ArrayRef<int64_t> readonlyArgs,
@@ -724,7 +747,7 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
 
   LogicalResult matchAndRewrite(memref::AllocOp alloc,
                                 PatternRewriter &rewriter) const override {
-    auto tape = matchLoopTape(alloc);
+    auto tape = LoopTape::match(alloc);
     if (!tape)
       return failure();
     auto [store, load, dealloc, forward, reverse, slot] = *tape;
@@ -749,7 +772,8 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
     auto source = tile.getDefiningOp<tt::LoadOp>();
     if (!source || source->getBlock() != forward.getBody() ||
         source.getIsVolatile() || (source.getMask() && !source.getOther()) ||
-        !isImmutable(source.getPtr()))
+        !enzyme::triton_detail::isImmutableInput(source.getPtr(), function,
+                                                 readonlyArgs, noaliasArgs))
       return failure();
     llvm::SetVector<Operation *> recipe;
     if (!collectRecipe(saved, forward, source, recipe))
@@ -774,18 +798,6 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
   }
 
 private:
-  bool isImmutable(Value ptr) const {
-    BlockArgument arg = kernelArgument(ptr, function);
-    if (!arg || findInvalidUse<tt::LoadOp>(arg))
-      return false;
-    int64_t index = arg.getArgNumber();
-    if (llvm::is_contained(readonlyArgs, index))
-      return true;
-    return llvm::is_contained(noaliasArgs, index) &&
-           hasOnlyKnownAccesses(cast<tt::FuncOp>(arg.getOwner()->getParentOp()),
-                                /*checkLoads=*/false);
-  }
-
   std::string function;
   SmallVector<int64_t> readonlyArgs, noaliasArgs;
 };
@@ -823,68 +835,132 @@ static bool reduces(tt::ReduceOp reduce, Value input, unsigned axis) {
          block.getTerminator()->getOperand(0) == combine.getResult();
 }
 
-// The only remapped values are the reverse slot and the matching tape
-// load. No other reverse-loop block argument (including dH) can move.
-struct GradientSlice {
-  LoopTape &tape;
-  llvm::SetVector<Operation *> ops;
-  DenseSet<Operation *> dead;
-  tt::LoadOp seed;
-  tt::ReduceOp sum;
+} // namespace
 
-  bool collect(Value v) {
-    if (v == tape.slot)
-      return true;
-    Operation *op = v.getDefiningOp();
-    if (!op)
-      return cast<BlockArgument>(v).getOwner() == tape.forward->getBlock();
-    if (op->getBlock() == tape.forward->getBlock())
-      return op->isBeforeInBlock(tape.forward);
-    if (op->getBlock() != tape.reverse.getBody())
-      return false;
-    if (ops.contains(op))
-      return true;
-    if (op == tape.load) {
-      ops.insert(op);
-      return true;
-    }
-    if (auto read = dyn_cast<tt::LoadOp>(op)) {
-      if (seed || read.getIsVolatile() || (read.getMask() && !read.getOther()))
-        return false;
-      seed = read;
-    } else if (auto reduce = dyn_cast<tt::ReduceOp>(op)) {
-      if (sum || reduce.getNumOperands() != 1 ||
-          !reduces<arith::AddFOp>(reduce, reduce.getOperand(0),
-                                  reduce.getAxis()))
-        return false;
-      sum = reduce;
-    } else if (op->getNumRegions() || !isPure(op)) {
-      return false;
-    }
-    for (Value operand : op->getOperands())
-      if (!collect(operand))
-        return false;
+namespace mlir::enzyme::triton_detail {
+namespace tt = mlir::triton;
+// The reverse slot and the specified state are the only remapped roots.
+// No reverse-loop block argument (including dH) can move.
+bool GradientSlice::collect(Value v) {
+  if (v == tape.slot)
+    return true;
+  Operation *op = v.getDefiningOp();
+  if (!op)
+    return cast<BlockArgument>(v).getOwner() == tape.forward->getBlock();
+  if (op->getBlock() == tape.forward->getBlock())
+    return op->isBeforeInBlock(tape.forward);
+  if (op->getBlock() != tape.reverse.getBody())
+    return false;
+  if (ops.contains(op))
+    return true;
+  if (op == state) {
     ops.insert(op);
     return true;
   }
-
-  bool match(tt::StoreOp store) {
-    for (Value operand : store->getOperands())
-      if (!collect(operand))
-        return false;
-    if (!seed || !sum || !ops.contains(tape.load))
+  if (auto read = dyn_cast<tt::LoadOp>(op)) {
+    if (seed || read.getIsVolatile() || (read.getMask() && !read.getOther()))
       return false;
-    // Shared computations stay in the reverse loop. Require that the
-    // reduction and the last use of the state both disappear.
-    dead.insert(store);
-    for (Operation *op : llvm::reverse(ops))
-      if (llvm::all_of(op->getUsers(),
-                       [&](Operation *u) { return dead.contains(u); }))
-        dead.insert(op);
-    return dead.contains(tape.load) && dead.contains(sum);
+    seed = read;
+  } else if (auto reduce = dyn_cast<tt::ReduceOp>(op)) {
+    if (sum || reduce.getNumOperands() != 1 ||
+        !reduces<arith::AddFOp>(reduce, reduce.getOperand(0), reduce.getAxis()))
+      return false;
+    sum = reduce;
+  } else if (op->getNumRegions() || !isPure(op)) {
+    return false;
   }
-};
+  for (Value operand : op->getOperands())
+    if (!collect(operand))
+      return false;
+  ops.insert(op);
+  return true;
+}
 
+bool GradientSlice::match(tt::StoreOp store,
+                          const EnzymeTritonOptPassOptions &options) {
+  for (Value operand : store->getOperands())
+    if (!collect(operand))
+      return false;
+  if (!seed || !sum || !ops.contains(state))
+    return false;
+  // Shared computations stay in the reverse loop. Require that the
+  // reduction and the last use of the state both disappear.
+  dead.insert(store);
+  for (Operation *op : llvm::reverse(ops))
+    if (llvm::all_of(op->getUsers(),
+                     [&](Operation *u) { return dead.contains(u); }))
+      dead.insert(op);
+  if (!dead.contains(state) || !dead.contains(sum))
+    return false;
+  auto gradient = [&](Value ptr) -> BlockArgument {
+    auto arg = kernelArgument(ptr, options.function);
+    if (!arg || !llvm::is_contained(options.gradientArgs, arg.getArgNumber()))
+      return {};
+    return arg;
+  };
+
+  auto unique = [&](tt::StoreOp store, BlockArgument arg) {
+    return enzyme::isInjectiveTritonStore(store, arg, options.gradientGrid,
+                                          options.gradientConstants);
+  };
+  auto target = gradient(store.getPtr());
+  if (!target ||
+      findInvalidUse(target, [&](Operation *op) { return op == store; }))
+    return false;
+
+  if (!unique(store, target))
+    return false;
+
+  // The reverse sweep may consume the seed. A single matching clear
+  // is safe only when no other iteration can already have cleared it.
+  auto input = gradient(seed.getPtr());
+  if (!input ||
+      findInvalidUse(input,
+                     [&](Operation *op) {
+                       if (op == seed)
+                         return true;
+                       auto write = dyn_cast<tt::StoreOp>(op);
+                       if (clear || !write ||
+                           write->getBlock() != seed->getBlock() ||
+                           !seed->isBeforeInBlock(write) ||
+                           write.getPtr() != seed.getPtr() ||
+                           write.getMask() != seed.getMask() ||
+                           !matchPattern(write.getValue(), m_PosZeroFloat()))
+                         return false;
+                       clear = write;
+                       return true;
+                     }) ||
+      (clear && !unique(clear, input)))
+    return false;
+
+  return true;
+}
+
+void GradientSlice::move(PatternRewriter &rewriter, tt::StoreOp store,
+                         Value forwardValue, bool reread) {
+  IRMapping map;
+  map.map(tape.slot, tape.forward.getInductionVar());
+  map.map(state->getResult(0), forwardValue);
+  rewriter.setInsertionPoint(state == tape.load
+                                 ? tape.store
+                                 : tape.forward.getBody()->getTerminator());
+  for (Operation *op : ops)
+    if (op != state)
+      rewriter.clone(*op, map);
+  rewriter.clone(*store, map);
+  if (clear || reread) {
+    // The cloned load and the consuming store can use different lanes.
+    rewriter.setInsertionPoint(tape.reverse);
+    gpu::BarrierOp::create(rewriter, seed.getLoc());
+  }
+  rewriter.eraseOp(store);
+  for (Operation *op : llvm::reverse(ops))
+    if (op != state && dead.contains(op) && op->use_empty())
+      rewriter.eraseOp(op);
+}
+} // namespace mlir::enzyme::triton_detail
+
+namespace {
 // In a combined pullback the primal sweep can already compute some
 // gradients. For example, dQ[i] = sum(H[i] * dO[i]) needs the current
 // state and an output seed, but neither dH nor any later iteration.
@@ -899,83 +975,23 @@ struct MoveGradientToForward : OpRewritePattern<memref::AllocOp> {
     auto state = dyn_cast<RankedTensorType>(alloc.getType().getElementType());
     if (!state || !state.hasStaticShape() || state.getRank() < 2)
       return failure();
-    auto tape = matchLoopTape(alloc);
+    auto tape = LoopTape::match(alloc);
     if (!tape || getConstantIntValue(tape->forward.getStep()) != 1 ||
         !isa<tt::FuncOp>(alloc->getParentOp()))
       return failure();
 
     for (auto store : tape->reverse.getBody()->getOps<tt::StoreOp>()) {
-      auto target = gradient(store.getPtr());
-      if (!target ||
-          findInvalidUse(target, [&](Operation *op) { return op == store; }))
+      GradientSlice slice{*tape, tape->load};
+      if (!slice.match(store, options))
         continue;
-
-      GradientSlice slice{*tape};
-      if (!slice.match(store) || !unique(store, target))
-        continue;
-
-      // The reverse sweep may consume the seed. A single matching clear
-      // is safe only when no other iteration can already have cleared it.
-      auto seed = slice.seed;
-      auto input = gradient(seed.getPtr());
-      tt::StoreOp clear;
-      if (!input ||
-          findInvalidUse(
-              input,
-              [&](Operation *op) {
-                if (op == seed)
-                  return true;
-                auto write = dyn_cast<tt::StoreOp>(op);
-                if (clear || !write || write->getBlock() != seed->getBlock() ||
-                    !seed->isBeforeInBlock(write) ||
-                    write.getPtr() != seed.getPtr() ||
-                    write.getMask() != seed.getMask() ||
-                    !matchPattern(write.getValue(), m_PosZeroFloat()))
-                  return false;
-                clear = write;
-                return true;
-              }) ||
-          (clear && !unique(clear, input)))
-        continue;
-
-      IRMapping map;
-      map.map(tape->slot, tape->forward.getInductionVar());
-      map.map(tape->load->getResult(0), tape->store->getOperand(0));
-      rewriter.setInsertionPoint(tape->store);
-      for (Operation *op : slice.ops)
-        if (op != tape->load)
-          rewriter.clone(*op, map);
-      rewriter.clone(*store, map);
-      if (clear) {
-        // The cloned load and the consuming store can use different lanes.
-        rewriter.setInsertionPoint(tape->reverse);
-        gpu::BarrierOp::create(rewriter, seed.getLoc());
-      }
-      rewriter.eraseOp(store);
-      for (Operation *op : llvm::reverse(slice.ops))
-        if (slice.dead.contains(op))
-          rewriter.eraseOp(op);
-      rewriter.eraseOp(tape->store);
-      if (tape->dealloc)
-        rewriter.eraseOp(tape->dealloc);
-      rewriter.eraseOp(alloc);
+      slice.move(rewriter, store, tape->store->getOperand(0));
+      tape->erase(rewriter);
       return success();
     }
     return failure();
   }
 
 private:
-  BlockArgument gradient(Value ptr) const {
-    auto arg = kernelArgument(ptr, options.function);
-    if (!arg || !llvm::is_contained(options.gradientArgs, arg.getArgNumber()))
-      return {};
-    return arg;
-  }
-
-  bool unique(tt::StoreOp store, BlockArgument arg) const {
-    return enzyme::isInjectiveTritonStore(store, arg, options.gradientGrid,
-                                          options.gradientConstants);
-  }
   const enzyme::EnzymeTritonOptPassOptions &options;
 };
 
