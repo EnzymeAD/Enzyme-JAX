@@ -1204,10 +1204,13 @@ private:
 };
 
 // Replay one load, its address and mask, and the original tile conversion.
-// Loop-carried values, additional reads and control flow invalidate replay.
+// A loop-carried scalar is usable only with a matching reverse reload.
+// Other loop-carried values, reads and control flow invalidate replay.
 static bool collectRecipe(Value value, scf::ForOp loop, tt::LoadOp source,
-                          llvm::SetVector<Operation *> &recipe) {
-  if (value == loop.getInductionVar() || loop.isDefinedOutsideOfLoop(value))
+                          llvm::SetVector<Operation *> &recipe,
+                          const IRMapping *available = nullptr) {
+  if ((available && available->contains(value)) ||
+      value == loop.getInductionVar() || loop.isDefinedOutsideOfLoop(value))
     return true;
   Operation *op = value.getDefiningOp();
   if (!op || op->getBlock() != loop.getBody())
@@ -1215,13 +1218,16 @@ static bool collectRecipe(Value value, scf::ForOp loop, tt::LoadOp source,
   if (recipe.contains(op))
     return true;
   if (op != source &&
+      !(available &&
+        isa<arith::SubFOp, arith::CmpFOp, arith::SelectOp, arith::ExtFOp>(
+            op)) &&
       !isa<arith::ConstantOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
            arith::CmpIOp, arith::AndIOp, arith::OrIOp, arith::ExtSIOp,
            arith::MulFOp, arith::TruncFOp, tt::AddPtrOp, tt::MakeRangeOp,
            tt::SplatOp, tt::ExpandDimsOp, tt::BroadcastOp, tt::TransOp>(op))
     return false;
   for (Value operand : op->getOperands())
-    if (!collectRecipe(operand, loop, source, recipe))
+    if (!collectRecipe(operand, loop, source, recipe, available))
       return false;
   recipe.insert(op);
   return true;
@@ -1500,6 +1506,26 @@ static void saveDotResidual(PatternRewriter &rewriter, LoopTape &tape,
   }
 }
 
+// A centered tile can be much larger than the scalar shift used to
+// construct it. Reuse scalar values that already have a private tape.
+// The other tape must pair the same two sweeps at the same logical slot,
+// and its reload must dominate the recipe we are about to insert.
+static void mapSavedScalars(LoopTape &tape, IRMapping &available) {
+  for (Operation &op : tape.forward.getBody()->without_terminator()) {
+    if (!isa<memref::StoreOp, enzyme::StoreOp>(op))
+      continue;
+    Value value = op.getOperand(0);
+    if (!value.getType().isF32() || tape.forward.isDefinedOutsideOfLoop(value))
+      continue;
+    auto alloc = op.getOperand(1).getDefiningOp<memref::AllocOp>();
+    auto scalar = alloc ? LoopTape::match(alloc) : std::nullopt;
+    if (scalar && scalar->forward == tape.forward &&
+        scalar->reverse == tape.reverse && scalar->slot == tape.slot &&
+        scalar->load->isBeforeInBlock(tape.load))
+      available.map(value, scalar->load->getResult(0));
+  }
+}
+
 struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
   ReplayImmutableLoad(MLIRContext *ctx, StringRef function,
                       ArrayRef<int64_t> readonlyArgs,
@@ -1517,8 +1543,9 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
     auto [store, load, dealloc, forward, reverse, slot] = *tape;
     Value saved = store->getOperand(0);
     Value tile = saved;
+    bool centered = false;
     // A recurrent kernel can save expand_dims(load(q[i]) * scale).
-    // Follow the one loop-varying operand. Replay the original operations
+    // Trace the input tile, keeping a scalar shift separate. Replay operations
     // (including any rounding) in the same order as the primal.
     while (Operation *op = tile.getDefiningOp()) {
       if (auto mul = dyn_cast<arith::MulFOp>(op)) {
@@ -1527,7 +1554,13 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
         if (lhs == rhs)
           return failure();
         tile = lhs ? mul.getRhs() : mul.getLhs();
-      } else if (isa<tt::TransOp, tt::ExpandDimsOp, arith::TruncFOp>(op)) {
+      } else if (auto sub = dyn_cast<arith::SubFOp>(op)) {
+        if (centered || !sub.getRhs().getDefiningOp<tt::SplatOp>())
+          return failure();
+        centered = true;
+        tile = sub.getLhs();
+      } else if (isa<tt::TransOp, tt::ExpandDimsOp, arith::TruncFOp>(op) ||
+                 (centered && isa<arith::ExtFOp>(op))) {
         tile = op->getOperand(0);
       } else {
         break;
@@ -1539,14 +1572,17 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
         !enzyme::triton_detail::isImmutableInput(source.getPtr(), function,
                                                  readonlyArgs, noaliasArgs))
       return failure();
+    IRMapping mapping;
+    if (centered)
+      mapSavedScalars(*tape, mapping);
     llvm::SetVector<Operation *> recipe;
-    if (!collectRecipe(saved, forward, source, recipe))
+    if (!collectRecipe(saved, forward, source, recipe,
+                       centered ? &mapping : nullptr))
       return failure();
 
     if (saveResiduals)
       saveDotResidual(rewriter, *tape, alloc);
     rewriter.setInsertionPoint(load);
-    IRMapping mapping;
     Value iv = slot;
     if (getConstantIntValue(forward.getStep()) != 1)
       iv = arith::MulIOp::create(rewriter, load->getLoc(), iv,

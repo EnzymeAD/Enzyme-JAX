@@ -1839,7 +1839,9 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     Only direct read-only pointer uses and matching forward and reverse
     zero-based loops with equal positive constant steps are supported.
     Replay can include dimension expansion and multiplication by a
-    loop-invariant scale. Unmatched tapes are left intact.
+    loop-invariant scale. Replay a shifted tile when the scalar shift
+    can be reconstructed from invariants and existing scalar tape loads
+    for the same reverse iteration. Unmatched tapes are left intact.
 
     A launcher can instead supply noalias-args. Each such argument must
     designate storage disjoint from every other pointer argument across the
