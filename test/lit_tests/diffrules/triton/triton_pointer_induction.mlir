@@ -80,6 +80,29 @@ module {
     tt.return
   }
 
+  // SimpleGLA advances a scalar log-gate pointer by the head count.
+  // CHECK-LABEL: tt.func @scalar(
+  // CHECK: scf.for %[[STEP:.*]] = {{.*}} iter_args({{.*}}) -> (f32)
+  // CHECK: %[[TIME:.*]] = arith.extsi %[[STEP]] : i32 to i64
+  // CHECK: %[[DIST:.*]] = arith.muli %[[TIME]], {{.*}} : i64
+  // CHECK: %[[GATE:.*]] = tt.addptr {{.*}}, %[[DIST]] : !tt.ptr<f32>, i64
+  // CHECK: tt.load %[[GATE]]
+  // CHECK: scf.yield {{.*}} : f32
+  tt.func @scalar(%p: !tt.ptr<f32>, %out: !tt.ptr<f32>, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %stride = arith.constant 8 : i32
+    %zero = arith.constant 0.0 : f32
+    %r:2 = scf.for %t = %c0 to %n step %c1 iter_args(%ptr = %p, %acc = %zero) -> (!tt.ptr<f32>, f32) : i32 {
+      %g = tt.load %ptr : !tt.ptr<f32>
+      %val = arith.addf %acc, %g : f32
+      %next = tt.addptr %ptr, %stride : !tt.ptr<f32>, i32
+      scf.yield %next, %val : !tt.ptr<f32>, f32
+    }
+    tt.store %out, %r#1 : !tt.ptr<f32>
+    tt.return
+  }
+
   // A live final pointer and a runtime stride both retain their carries.
   // CHECK-LABEL: tt.func @keep(
   // CHECK: %[[LOOP:.*]]:2 = scf.for {{.*}} -> (tensor<32x!tt.ptr<f32>>, tensor<32x!tt.ptr<f32>>)
