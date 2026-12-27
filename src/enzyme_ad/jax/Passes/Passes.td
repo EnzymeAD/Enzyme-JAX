@@ -1999,8 +1999,10 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
 
     Before AD, optionally detach the common maximum of a finite softmax
     or log-softmax along the normalization axis. In guarded FP32 log-sum-exp,
-    detach the two cancelling uses of the maximum together. Keep the empty
-    row guards and any unrelated uses of the maximum. For FP32 log-softmax
+    detach the cancelling uses of the maximum together. For an online
+    normalization starting at (-inf, 0), include the rescaling of the
+    previous sum. The partial sums must not escape. Keep the empty-row
+    guards and unrelated uses of the maximum. For FP32 log-softmax
     (natural or base two), differentiate the normalized result directly.
     This may change derivative rounding. After AD run
     remove-unnecessary-enzyme-ops and enzyme-triton-opt without

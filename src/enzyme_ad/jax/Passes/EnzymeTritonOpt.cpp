@@ -1905,6 +1905,83 @@ static bool matchesSoftmax(arith::SubFOp centered, unsigned axis) {
 struct DetachGuardedLogSumExp : OpRewritePattern<arith::AddFOp> {
   using OpRewritePattern::OpRewritePattern;
 
+  struct Normalization {
+    Value maximum, empty, peak, terms;
+    Value previous;
+    arith::MulFOp carry;
+    unsigned factor;
+  };
+
+  static std::optional<Normalization>
+  matchNormalization(Value maximum, Value total, Value empty, Value sentinel) {
+    // In the online form, l' = l * exp(m - m') + sum(exp(x - m')).
+    // Consequently exp(m') * l' is invariant to every normalization
+    // shift. This argument requires (-inf, 0) initialization and the
+    // running sum must not escape the recurrence.
+    Value prevMax, prevSum;
+    if (auto loop = maximum.getDefiningOp<scf::ForOp>()) {
+      if (loop.getNumResults() != 2)
+        return std::nullopt;
+      unsigned mi = cast<OpResult>(maximum).getResultNumber(), si = 1 - mi;
+      if (total != loop.getResult(si) || !total.hasOneUse() ||
+          !matchPattern(loop.getInitArgs()[mi], m_NegInfFloat()) ||
+          !matchPattern(loop.getInitArgs()[si], m_PosZeroFloat()))
+        return std::nullopt;
+      prevMax = loop.getRegionIterArgs()[mi];
+      prevSum = loop.getRegionIterArgs()[si];
+      if (!prevSum.hasOneUse())
+        return std::nullopt;
+      auto *yield = loop.getBody()->getTerminator();
+      maximum = yield->getOperand(mi);
+      total = yield->getOperand(si);
+    }
+    auto den = total.getDefiningOp<arith::SelectOp>();
+    if (!den || !den->hasOneUse())
+      return std::nullopt;
+    if (prevMax) {
+      auto guard = den.getCondition().getDefiningOp<arith::CmpFOp>();
+      if (!guard || guard.getPredicate() != arith::CmpFPredicate::OEQ ||
+          !((guard.getLhs() == maximum && guard.getRhs() == sentinel) ||
+            (guard.getRhs() == maximum && guard.getLhs() == sentinel)))
+        return std::nullopt;
+      empty = guard.getResult();
+    } else if (den.getCondition() != empty) {
+      return std::nullopt;
+    }
+
+    Value sumValue = den.getFalseValue(), peak = maximum;
+    arith::MulFOp carry;
+    unsigned factor = 0;
+    if (matchPattern(den.getTrueValue(), m_PosZeroFloat())) {
+      // Also recognize a single, already inlined first tile.
+      if (!prevMax) {
+        prevMax = sentinel;
+        prevSum = den.getTrueValue();
+      }
+      auto merge = maximum.getDefiningOp<arith::MaxNumFOp>();
+      auto combine = sumValue.getDefiningOp<arith::AddFOp>();
+      if (!merge || !combine || !combine->hasOneUse() ||
+          combine.getRoundingmode())
+        return std::nullopt;
+      unsigned k = merge.getLhs() == prevMax ? 0 : 1;
+      if (merge.getOperand(k) != prevMax)
+        return std::nullopt;
+      peak = merge.getOperand(1 - k);
+      unsigned c = combine.getLhs().getDefiningOp<arith::MulFOp>() ? 0 : 1;
+      carry = combine.getOperand(c).getDefiningOp<arith::MulFOp>();
+      if (!carry || !carry->hasOneUse() || carry.getRoundingmode())
+        return std::nullopt;
+      factor = carry.getLhs() == prevSum ? 1 : 0;
+      if (carry.getOperand(1 - factor) != prevSum)
+        return std::nullopt;
+      sumValue = combine.getOperand(1 - c);
+    } else if (prevMax || !matchPattern(den.getTrueValue(), m_OneFloat())) {
+      return std::nullopt;
+    }
+    return Normalization{maximum, empty, peak,  sumValue,
+                         prevMax, carry, factor};
+  }
+
   LogicalResult matchAndRewrite(arith::AddFOp add,
                                 PatternRewriter &rewriter) const override {
     if (!add.getType().isF32() || add.getRoundingmode() || !add->hasOneUse())
@@ -1929,11 +2006,11 @@ struct DetachGuardedLogSumExp : OpRewritePattern<arith::AddFOp> {
     auto *log = add.getOperand(1 - m).getDefiningOp();
     if (!isa_and_nonnull<math::LogOp, math::Log2Op>(log) || !log->hasOneUse())
       return failure();
-    auto den = log->getOperand(0).getDefiningOp<arith::SelectOp>();
-    if (!den || !den->hasOneUse() || den.getCondition() != empty ||
-        !matchPattern(den.getTrueValue(), m_OneFloat()))
+    auto norm =
+        matchNormalization(maximum, log->getOperand(0), empty, sentinel);
+    if (!norm)
       return failure();
-    auto sum = den.getFalseValue().getDefiningOp<tt::ReduceOp>();
+    auto sum = norm->terms.getDefiningOp<tt::ReduceOp>();
     if (!sum || !sum->hasOneUse() || sum.getNumOperands() != 1)
       return failure();
     auto *exp = sum.getOperand(0).getDefiningOp();
@@ -1945,17 +2022,27 @@ struct DetachGuardedLogSumExp : OpRewritePattern<arith::AddFOp> {
       return failure();
     auto centered = exp->getOperand(0).getDefiningOp<arith::SubFOp>();
     if (!centered || !centered->hasOneUse() || centered.getRoundingmode() ||
-        !reduces<arith::MaxNumFOp>(maximum.getDefiningOp<tt::ReduceOp>(),
+        !reduces<arith::MaxNumFOp>(norm->peak.getDefiningOp<tt::ReduceOp>(),
                                    centered.getLhs(), 0))
       return failure();
     auto shift = centered.getRhs().getDefiningOp<tt::SplatOp>();
     if (!shift)
       return failure();
     auto safe = shift.getSrc().getDefiningOp<arith::SelectOp>();
-    if (!safe || safe.getCondition() != empty ||
-        safe.getFalseValue() != maximum ||
+    if (!safe || safe.getCondition() != norm->empty ||
+        safe.getFalseValue() != norm->maximum ||
         !matchPattern(safe.getTrueValue(), m_PosZeroFloat()))
       return failure();
+
+    if (norm->carry) {
+      auto *rescale = norm->carry.getOperand(norm->factor).getDefiningOp();
+      if (!rescale || rescale->getName() != exp->getName())
+        return failure();
+      auto diff = rescale->getOperand(0).getDefiningOp<arith::SubFOp>();
+      if (!diff || diff.getRoundingmode() || diff.getLhs() != norm->previous ||
+          diff.getRhs() != safe.getResult())
+        return failure();
+    }
 
     // A separate use of the maximum or its safe value still needs its AD.
     auto detach = [&](Operation *op, unsigned operand) {
@@ -1965,6 +2052,8 @@ struct DetachGuardedLogSumExp : OpRewritePattern<arith::AddFOp> {
           rewriter, op->getLoc(), v.getType(), v);
       rewriter.modifyOpInPlace(op, [&] { op->setOperand(operand, detached); });
     };
+    if (norm->carry)
+      detach(norm->carry, norm->factor);
     detach(centered, 1);
     detach(add, m);
     return success();
