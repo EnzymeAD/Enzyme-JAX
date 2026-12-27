@@ -104,6 +104,23 @@ or one for a scalar gate. It has no time dimension. The forward state and
 reverse state adjoint still each occupy a matrix while live. Reading the
 seed twice and reloading `dq` trade vector traffic for the state tape.
 
+## When the gate scales columns
+
+The value gate in Gated Slot Attention uses `A[1, V]`. Now `R` reduces
+the key dimension. Factoring the same two terms gives
+
+```text
+R(Y * U) = do * sum(Y * q[:, None], axis=0) = do * o
+R(B * D) = v  * sum(D * k[:, None], axis=0) = v  * dv_local
+p_next   = p + (do * o - v * dv_local)
+```
+
+The pass moves `dq` as before to remove the other use of the state.
+Here it reloads the forward output `o` using the matching iteration.
+It requires an unrounded FP32 result, a single injective store into a
+disjoint allocation and the same active lanes as the zero-padded seed.
+An output overwritten by another program cannot supply this term.
+
 ## Matching and safety
 
 - Start at a rank-two FP32 state in a one-dimensional tape. Require one
@@ -136,5 +153,6 @@ matrix, or a reduction that uses the wrong axis also prevents the rewrite.
 
 The [MLIR test](../test/lit_tests/diffrules/triton/triton_reduce_state_adjoint.mlir)
 starts from forward Triton IR and differentiates it. It checks both terminal
-conditions, the shape of the carry, seed consumption, coverage and rejection
-of overlapping or accumulating query gradients.
+conditions, the shape of the carry, seed consumption, coverage and both
+gate orientations. It also checks that a shared or accumulating query
+gradient or a possible alias of the output prevents the rewrite.

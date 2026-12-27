@@ -29,6 +29,8 @@ struct LoopTape {
   arith::SubIOp slot;
 
   static std::optional<LoopTape> match(memref::AllocOp alloc);
+  // A pure address calculation that can use the matching reverse slot.
+  bool collectAddress(Value address, llvm::SetVector<Operation *> &ops) const;
   void erase(PatternRewriter &rewriter) const;
 };
 
