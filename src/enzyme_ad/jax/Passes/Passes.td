@@ -1966,7 +1966,9 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     still holds four bytes per element and the loop state stays in FP32.
 
     Before AD, optionally detach the common maximum of a finite softmax
-    or log-softmax along the normalization axis. For FP32 log-softmax
+    or log-softmax along the normalization axis. In guarded FP32 log-sum-exp,
+    detach the two cancelling uses of the maximum together. Keep the empty
+    row guards and any unrelated uses of the maximum. For FP32 log-softmax
     (natural or base two), differentiate the normalized result directly.
     This may change derivative rounding. After AD run
     remove-unnecessary-enzyme-ops and enzyme-triton-opt without
@@ -2013,7 +2015,7 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     Option<"scheduleLoopLoads", "schedule-loop-loads", "unsigned", "0",
            "Launch stage count for scheduling recurrent loads after AD (0 disables)">,
     Option<"detachSoftmaxShift", "detach-softmax-shift", "bool", "false",
-           "Detach the common maximum in finite softmax and log-softmax before AD">
+           "Detach cancelling maximum shifts in softmax, log-softmax and guarded log-sum-exp before AD">
   ];
 }
 

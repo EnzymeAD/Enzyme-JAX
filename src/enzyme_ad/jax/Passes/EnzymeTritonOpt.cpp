@@ -1380,6 +1380,78 @@ static bool matchesSoftmax(arith::SubFOp centered, unsigned axis) {
          reduces<arith::AddFOp>(total.getDefiningOp<tt::ReduceOp>(), exp, axis);
 }
 
+// On finite rows the two paths through m in log(sum(exp(x - m))) + m
+// cancel. An empty partition takes the constant -inf arm instead. Detach
+// both paths or neither, without changing the guard or the forward values.
+struct DetachGuardedLogSumExp : OpRewritePattern<arith::AddFOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::AddFOp add,
+                                PatternRewriter &rewriter) const override {
+    if (!add.getType().isF32() || add.getRoundingmode() || !add->hasOneUse())
+      return failure();
+    auto result = dyn_cast<arith::SelectOp>(*add->getUsers().begin());
+    if (!result || result.getFalseValue() != add.getResult() ||
+        !matchPattern(result.getTrueValue(), m_NegInfFloat()))
+      return failure();
+    Value empty = result.getCondition();
+    auto cond = empty.getDefiningOp<arith::CmpFOp>();
+    if (!cond || cond.getPredicate() != arith::CmpFPredicate::OEQ)
+      return failure();
+    Value maximum = cond.getLhs(), sentinel = cond.getRhs();
+    if (maximum == result.getTrueValue())
+      std::swap(maximum, sentinel);
+    if (sentinel != result.getTrueValue())
+      return failure();
+
+    unsigned m = add.getLhs() == maximum ? 0 : 1;
+    if (add.getOperand(m) != maximum)
+      return failure();
+    auto *log = add.getOperand(1 - m).getDefiningOp();
+    if (!isa_and_nonnull<math::LogOp, math::Log2Op>(log) || !log->hasOneUse())
+      return failure();
+    auto den = log->getOperand(0).getDefiningOp<arith::SelectOp>();
+    if (!den || !den->hasOneUse() || den.getCondition() != empty ||
+        !matchPattern(den.getTrueValue(), m_OneFloat()))
+      return failure();
+    auto sum = den.getFalseValue().getDefiningOp<tt::ReduceOp>();
+    if (!sum || !sum->hasOneUse() || sum.getNumOperands() != 1)
+      return failure();
+    auto *exp = sum.getOperand(0).getDefiningOp();
+    if (!exp || !exp->hasOneUse() ||
+        !(isa<math::LogOp>(log) ? isa<math::ExpOp>(exp)
+                                : isa<math::Exp2Op>(exp)) ||
+        !reduces<arith::AddFOp>(sum, exp->getResult(0), 0) ||
+        cast<arith::AddFOp>(sum.getRegion().front().front()).getRoundingmode())
+      return failure();
+    auto centered = exp->getOperand(0).getDefiningOp<arith::SubFOp>();
+    if (!centered || !centered->hasOneUse() || centered.getRoundingmode() ||
+        !reduces<arith::MaxNumFOp>(maximum.getDefiningOp<tt::ReduceOp>(),
+                                   centered.getLhs(), 0))
+      return failure();
+    auto shift = centered.getRhs().getDefiningOp<tt::SplatOp>();
+    if (!shift)
+      return failure();
+    auto safe = shift.getSrc().getDefiningOp<arith::SelectOp>();
+    if (!safe || safe.getCondition() != empty ||
+        safe.getFalseValue() != maximum ||
+        !matchPattern(safe.getTrueValue(), m_PosZeroFloat()))
+      return failure();
+
+    // A separate use of the maximum or its safe value still needs its AD.
+    auto detach = [&](Operation *op, unsigned operand) {
+      rewriter.setInsertionPoint(op);
+      Value v = op->getOperand(operand);
+      Value detached = enzyme::IgnoreDerivativesOp::create(
+          rewriter, op->getLoc(), v.getType(), v);
+      rewriter.modifyOpInPlace(op, [&] { op->setOperand(operand, detached); });
+    };
+    detach(centered, 1);
+    detach(add, m);
+    return success();
+  }
+};
+
 struct DetachSoftmaxShift : OpRewritePattern<arith::SubFOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -1445,7 +1517,8 @@ void addFoldExpandedSum(RewritePatternSet &patterns, PatternBenefit benefit) {
 }
 void addDetachSoftmaxShift(RewritePatternSet &patterns,
                            PatternBenefit benefit) {
-  patterns.add<DetachSoftmaxShift>(patterns.getContext(), benefit);
+  patterns.add<DetachSoftmaxShift, DetachGuardedLogSumExp>(
+      patterns.getContext(), benefit);
 }
 void addStoreZeroedGradient(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> zeroedArgs,
