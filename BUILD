@@ -206,7 +206,7 @@ py_wheel(
     ],
     strip_path_prefixes = ["src/"],
     summary = "Enzyme automatic differentiation tool.",
-    version = "0.0.10+vtc.77e38e0dc.16be4e193",
+    version = "0.0.10+vtc.20fa8720a.16be4e193",
     deps = [
         ":enzyme_jax_data",
         "//src/enzyme_ad/jax:enzyme_jax_internal",
