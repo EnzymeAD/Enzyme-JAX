@@ -24,6 +24,19 @@ getTritonRevisitedUpdates(ArrayRef<triton::AtomicRMWOp> updates,
                           BlockArgument base, ArrayRef<int64_t> grid,
                           ArrayRef<int64_t> gradientConstants);
 
+// A second update to a tile can be gathered from a read-only buffer.
+// Lanes before the cutoff read values contributed by the same program.
+// The remaining lanes need the next program along programAxis, if any.
+struct TritonShiftedLoad {
+  unsigned programAxis, laneAxis;
+  int32_t cutoff, offset;
+};
+std::optional<TritonShiftedLoad>
+getTritonShiftedLoad(triton::AtomicRMWOp owner, triton::AtomicRMWOp shifted,
+                     triton::LoadOp load, BlockArgument destination,
+                     BlockArgument source, ArrayRef<int64_t> grid,
+                     ArrayRef<int64_t> gradientConstants);
+
 // Comparisons that are constant over the entire launch, including inactive
 // lanes. A grid upper bound suffices because the proof covers the whole box.
 SmallVector<std::pair<Value, bool>>
