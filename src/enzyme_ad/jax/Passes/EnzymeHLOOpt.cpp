@@ -25144,11 +25144,100 @@ struct GatherOpCanon final
       return success();
     }
 
+    if (tryRewriteSingleWindowGatherToDynamicSlice(gather, rewriter)
+            .succeeded()) {
+      return success();
+    }
+
     if (tryRewriteGatherWithIotaIndexing(gather, rewriter).succeeded()) {
       return success();
     }
 
     return failure();
+  }
+
+  /// Rewrites a single-window `stablehlo.gather` (no batching dimensions, and
+  /// every batch dimension of `start_indices` has size 1) into a
+  /// `stablehlo.dynamic_slice` plus an optional `stablehlo.reshape`.
+  static LogicalResult
+  tryRewriteSingleWindowGatherToDynamicSlice(stablehlo::GatherOp op,
+                                             PatternRewriter &rewriter) {
+    Value operand = op.getOperand();
+    Value indices = op.getStartIndices();
+    auto operandTy = dyn_cast<RankedTensorType>(operand.getType());
+    auto indicesTy = dyn_cast<RankedTensorType>(indices.getType());
+    auto outTy = dyn_cast<RankedTensorType>(op.getType());
+    if (!operandTy || !indicesTy || !outTy || !operandTy.hasStaticShape() ||
+        !indicesTy.hasStaticShape() || !outTy.hasStaticShape() ||
+        operandTy.getRank() == 0)
+      return failure();
+
+    auto dnums = op.getDimensionNumbers();
+    if (!dnums.getOperandBatchingDims().empty())
+      return failure();
+
+    int64_t indexVectorDim = dnums.getIndexVectorDim();
+    for (int64_t d = 0, r = indicesTy.getRank(); d < r; ++d) {
+      if (d != indexVectorDim && indicesTy.getDimSize(d) != 1)
+        return failure();
+    }
+
+    ArrayRef<int64_t> startIndexMap = dnums.getStartIndexMap();
+    if (indicesTy.getNumElements() !=
+        static_cast<int64_t>(startIndexMap.size()))
+      return failure();
+
+    ArrayRef<int64_t> sliceSizes = op.getSliceSizes();
+    for (int64_t d : dnums.getCollapsedSliceDims()) {
+      if (sliceSizes[d] != 1)
+        return failure();
+    }
+
+    Location loc = op.getLoc();
+    int64_t operandRank = operandTy.getRank();
+    SmallVector<Value> startIndices(operandRank, nullptr);
+    if (startIndexMap.size() == 1) {
+      startIndices[startIndexMap[0]] =
+          stablehlo::ReshapeOpCreate(rewriter, loc, indices, {});
+    } else if (!startIndexMap.empty()) {
+      Value flat = stablehlo::ReshapeOpCreate(
+          rewriter, loc, indices, {static_cast<int64_t>(startIndexMap.size())});
+      for (size_t k = 0; k < startIndexMap.size(); ++k) {
+        int64_t pos = static_cast<int64_t>(k);
+        Value elem = stablehlo::SliceOpCreate(rewriter, loc, flat, {pos},
+                                              {pos + 1}, {1});
+        startIndices[startIndexMap[k]] =
+            stablehlo::ReshapeOpCreate(rewriter, loc, elem, {});
+      }
+    }
+
+    Value zero = nullptr;
+    auto scalarIdxTy = RankedTensorType::get({}, indicesTy.getElementType());
+    for (int64_t d = 0; d < operandRank; ++d) {
+      if (startIndices[d])
+        continue;
+      if (!zero) {
+        zero = stablehlo::ConstantOp::create(
+            rewriter, loc, scalarIdxTy,
+            cast<ElementsAttr>(makeAttr(scalarIdxTy, 0)));
+      }
+      startIndices[d] = zero;
+    }
+
+    Value result = stablehlo::DynamicSliceOp::create(rewriter, loc, operand,
+                                                     startIndices, sliceSizes)
+                       .getResult();
+    if (cast<RankedTensorType>(result.getType()).getShape() !=
+        outTy.getShape()) {
+      result = stablehlo::ReshapeOp::create(rewriter, loc, outTy, result)
+                   .getResult();
+    }
+    if (auto sharding = sdy::getShardingPerValue(op))
+      sdy::setShardings(result.getDefiningOp(), sharding);
+    if (Attribute mhloSharding = op->getAttr("mhlo.sharding"))
+      result.getDefiningOp()->setAttr("mhlo.sharding", mhloSharding);
+    rewriter.replaceOp(op, result);
+    return success();
   }
 
   /// Rewrites a `stablehlo.gather` whose start indices are per-axis
@@ -25348,19 +25437,6 @@ struct GatherOpCanon final
     }
 
     auto indices = op.getStartIndices();
-
-    if (operandTy.getRank() == 1 &&
-        cast<ShapedType>(indices.getType()).getNumElements() == 1) {
-      auto scalarIndex =
-          stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), indices, {});
-      auto dsOp = stablehlo::DynamicSliceOpCreate(rewriter, op.getLoc(),
-                                                  operand, {scalarIndex}, {1});
-      auto res =
-          stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), dsOp,
-                                     cast<ShapedType>(op.getType()).getShape());
-      rewriter.replaceOp(op, res);
-      return success();
-    }
 
     auto dimNumbers = op.getDimensionNumbers();
     GridIndexingAnalysis analysis;
