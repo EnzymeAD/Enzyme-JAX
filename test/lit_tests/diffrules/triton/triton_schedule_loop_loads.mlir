@@ -1,18 +1,20 @@
 // REQUIRES: triton
-// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scan noalias-args=0,1 gradient-args=2 gradient-grid=1,1,1 gradient-constants=3,35 schedule-loop-loads=true" | FileCheck %s
-// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scan noalias-args=0,1 gradient-args=2 gradient-grid=1,1,1 gradient-constants=3,35" | FileCheck %s --check-prefix=SKIP
-// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scan noalias-args=0 gradient-args=2 gradient-grid=1,1,1 gradient-constants=3,35 schedule-loop-loads=true" | FileCheck %s --check-prefix=SKIP
-// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scan noalias-args=0,1 gradient-args=2 gradient-grid=2,1,1 gradient-constants=3,35 schedule-loop-loads=true" | FileCheck %s --check-prefix=SKIP
-// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scan noalias-args=0,1 gradient-args=2 gradient-grid=1,1,1 gradient-constants=3,15 schedule-loop-loads=true" | FileCheck %s --check-prefix=SKIP
-// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=unsafe noalias-args=0,1 gradient-args=2 gradient-grid=1,1,1 gradient-constants=3,35 schedule-loop-loads=true" | FileCheck %s --check-prefix=UNSAFE
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scan noalias-args=0,1 gradient-args=2 gradient-grid=1,1,1 gradient-constants=3,13 schedule-loop-loads=5" | FileCheck %s
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scan noalias-args=0,1 gradient-args=2 gradient-grid=1,1,1 gradient-constants=3,13 schedule-loop-loads=1" | FileCheck %s --check-prefix=SKIP
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scan noalias-args=0,1 gradient-args=2 gradient-grid=1,1,1 gradient-constants=3,13" | FileCheck %s --check-prefix=SKIP
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scan noalias-args=0 gradient-args=2 gradient-grid=1,1,1 gradient-constants=3,13 schedule-loop-loads=5" | FileCheck %s --check-prefix=SKIP
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scan noalias-args=0,1 gradient-args=2 gradient-grid=2,1,1 gradient-constants=3,13 schedule-loop-loads=5" | FileCheck %s --check-prefix=SKIP
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scan noalias-args=0,1 gradient-args=2 gradient-grid=1,1,1 gradient-constants=3,4 schedule-loop-loads=5" | FileCheck %s --check-prefix=SKIP
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=unsafe noalias-args=0,1 gradient-args=2 gradient-grid=1,1,1 gradient-constants=3,13 schedule-loop-loads=5" | FileCheck %s --check-prefix=UNSAFE
 
-// Two groups and three remaining steps. Both vector loads for each step
+// Two groups of five and three remaining steps. Both vector loads for each step
 // must precede the first update, which consumes the original state.
 // CHECK-LABEL: tt.func @scan(
 // CHECK: %[[MAIN:.*]] = scf.for {{.*}}iter_args(%[[STATE:[^ ]+]] =
-// CHECK-COUNT-32: tt.load
+// CHECK-COUNT-10: tt.load
 // CHECK: arith.mulf %[[STATE]],
 // CHECK: scf.yield
+// CHECK-NEXT: } {tt.num_stages = 1 : i32}
 // CHECK: scf.for {{.*}}iter_args(%{{[^ ]+}} = %[[MAIN]])
 // CHECK: tt.load
 // CHECK: arith.mulf
@@ -20,7 +22,7 @@
 // CHECK: tt.store
 // CHECK: scf.yield
 
-// Default-off, missing disjointness, overlapping programs and short loops.
+// Default-off, one stage, missing disjointness, overlapping programs and short loops.
 // SKIP-LABEL: tt.func @scan(
 // SKIP: scf.for
 // SKIP: tt.load
