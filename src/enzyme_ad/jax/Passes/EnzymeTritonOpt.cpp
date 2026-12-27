@@ -1266,6 +1266,19 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     RewritePatternSet patterns(module.getContext());
     if (failed(populateTritonPatterns(patterns, fn, options)))
       return failure();
+    // Expose full tiles and unreachable tail branches to the regular folds.
+    if (!options.gradientGrid.empty()) {
+      IRRewriter rewriter(fn.getContext());
+      for (auto [mask, value] : enzyme::getTritonConstantMasks(
+               fn, options.gradientGrid, options.gradientConstants)) {
+        rewriter.setInsertionPoint(mask.getDefiningOp());
+        TypedAttr attr = rewriter.getBoolAttr(value);
+        if (auto type = dyn_cast<RankedTensorType>(mask.getType()))
+          attr = SplatElementsAttr::get(type, attr);
+        rewriter.replaceOpWithNewOp<arith::ConstantOp>(mask.getDefiningOp(),
+                                                       attr);
+      }
+    }
     // Inspect gradient contributions before the writer proof turns an
     // atomic add into a store. The greedy pass cleans up the bypassed casts.
     if (options.tensorCoreReduce && !options.gradientArgs.empty())

@@ -221,6 +221,20 @@ public:
     }
   }
 
+  // Only replace a predicate if it has the same value for every program,
+  // iteration and lane. An unknown conjunct can be ignored for checking
+  // conflicts, but never for removing a bounds check.
+  std::optional<bool> constantMask(Value mask) {
+    auto domain = active(mask, lanes);
+    if (domain.is_null() || !exactMask)
+      return std::nullopt;
+    if (domain.is_equal(box).is_true())
+      return true;
+    if (domain.is_empty().is_true())
+      return false;
+    return std::nullopt;
+  }
+
   // Resolve a launch-dependent loop bound, such as min(ceil(T / BT), cap),
   // with the same checked integer arithmetic used for pointer offsets.
   std::optional<int64_t> constantBound(Value bound) {
@@ -302,6 +316,35 @@ public:
   }
 };
 
+static std::optional<SmallVector<LoopAxis>>
+getLoopAxes(isl::ctx ctx, Operation *op, Block *entry, ArrayRef<int64_t> grid,
+            const DenseMap<Value, int64_t> &constants) {
+  SmallVector<LoopAxis> loops;
+  for (Block *block = op->getBlock(); block != entry;) {
+    auto loop = dyn_cast<scf::ForOp>(block->getParentOp());
+    if (!loop || loop.getUnsignedCmp())
+      return std::nullopt;
+    auto lb = getConstantIntValue(loop.getLowerBound());
+    auto ub = getConstantIntValue(loop.getUpperBound());
+    if (!ub && !constants.empty())
+      ub = TileAccess(ctx, grid, {}, {}, constants)
+               .constantBound(loop.getUpperBound());
+    auto step = getConstantIntValue(loop.getStep());
+    if (!lb || !ub || !step || *lb < 0 || *ub <= *lb || *ub > INT32_MAX ||
+        *step <= 0 || *step > INT32_MAX)
+      return std::nullopt;
+    int64_t count = llvm::divideCeilSigned(*ub - *lb, *step);
+    Value iv = loop.getInductionVar();
+    if (!iv.getType().isInteger(64) &&
+        ((!iv.getType().isInteger(32) && !iv.getType().isIndex()) ||
+         *lb + count * *step > INT32_MAX))
+      return std::nullopt;
+    loops.push_back({iv, *lb, *step, count});
+    block = loop->getBlock();
+  }
+  return loops;
+}
+
 template <typename Op>
 static isl::map getWrites(isl::ctx ctx, Op op, BlockArgument base,
                           ArrayRef<int64_t> grid,
@@ -316,30 +359,10 @@ static isl::map getWrites(isl::ctx ctx, Op op, BlockArgument base,
   } else if (!isa<tt::PointerType>(op.getPtr().getType())) {
     return {};
   }
-  SmallVector<LoopAxis> loops;
-  for (Block *block = op->getBlock(); block != base.getOwner();) {
-    auto loop = dyn_cast<scf::ForOp>(block->getParentOp());
-    if (!loop || loop.getUnsignedCmp())
-      return {};
-    auto lb = getConstantIntValue(loop.getLowerBound());
-    auto ub = getConstantIntValue(loop.getUpperBound());
-    if (!ub && !constants.empty())
-      ub = TileAccess(ctx, grid, {}, {}, constants)
-               .constantBound(loop.getUpperBound());
-    auto step = getConstantIntValue(loop.getStep());
-    if (!lb || !ub || !step || *lb < 0 || *ub <= *lb || *ub > INT32_MAX ||
-        *step <= 0 || *step > INT32_MAX)
-      return {};
-    int64_t count = llvm::divideCeilSigned(*ub - *lb, *step);
-    Value iv = loop.getInductionVar();
-    if (!iv.getType().isInteger(64) &&
-        ((!iv.getType().isInteger(32) && !iv.getType().isIndex()) ||
-         *lb + count * *step > INT32_MAX))
-      return {};
-    loops.push_back({iv, *lb, *step, count});
-    block = loop->getBlock();
-  }
-  return TileAccess(ctx, grid, loops, shape, constants).writes(op, base);
+  auto loops = getLoopAxes(ctx, op, base.getOwner(), grid, constants);
+  if (!loops)
+    return {};
+  return TileAccess(ctx, grid, *loops, shape, constants).writes(op, base);
 }
 static bool getLaunchConstants(BlockArgument base, ArrayRef<int64_t> grid,
                                ArrayRef<int64_t> gradientConstants,
@@ -406,6 +429,42 @@ std::optional<DenseSet<Operation *>> mlir::enzyme::getTritonRevisitedUpdates(
     previous.push_back(std::move(writes));
   }
   return revisited;
+}
+
+SmallVector<std::pair<Value, bool>>
+mlir::enzyme::getTritonConstantMasks(tt::FuncOp fn, ArrayRef<int64_t> grid,
+                                     ArrayRef<int64_t> gradientConstants) {
+  DenseMap<Value, int64_t> constants;
+  if (!fn.getNumArguments() ||
+      !getLaunchConstants(fn.getArgument(0), grid, gradientConstants,
+                          constants))
+    return {};
+  std::unique_ptr<isl_ctx, decltype(&isl_ctx_free)> ctx(isl_ctx_alloc(),
+                                                        isl_ctx_free);
+  if (!ctx)
+    return {};
+  isl_options_set_on_error(ctx.get(), ISL_ON_ERROR_CONTINUE);
+  isl_ctx_set_max_operations(ctx.get(), 100000);
+  SmallVector<std::pair<Value, bool>> masks;
+  fn.walk([&](arith::CmpIOp cmp) {
+    ArrayRef<int64_t> shape;
+    if (auto type = dyn_cast<RankedTensorType>(cmp.getType())) {
+      if (!type.hasStaticShape() || type.getEncoding() ||
+          llvm::is_contained(type.getShape(), 0))
+        return;
+      shape = type.getShape();
+    } else if (!cmp.getType().isInteger(1)) {
+      return;
+    }
+    auto loops =
+        getLoopAxes(ctx.get(), cmp, &fn.getBody().front(), grid, constants);
+    if (!loops)
+      return;
+    TileAccess access(ctx.get(), grid, *loops, shape, constants);
+    if (auto value = access.constantMask(cmp))
+      masks.emplace_back(cmp.getResult(), *value);
+  });
+  return masks;
 }
 
 std::optional<int64_t> mlir::enzyme::getTritonLoopBound(
