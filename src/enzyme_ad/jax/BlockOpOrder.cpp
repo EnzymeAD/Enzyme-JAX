@@ -11,6 +11,7 @@
 #include "mlir/IR/Block.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/RegionKindInterface.h"
+#include "llvm/ADT/Hashing.h"
 
 #include <cassert>
 #include <iterator>
@@ -120,8 +121,114 @@ bool BlockOpOrder::rebalance(DenseMap<Operation *, uint64_t> &map,
   return false;
 }
 
+static uint64_t computeCSEHash(Operation *op) {
+  // Sum operand hashes so commutative ops with swapped operands hash
+  // identically while avoiding self-cancellation (unlike XOR on repeated
+  // operands).
+  uint64_t operandHashSum = 0;
+  for (Value operand : op->getOperands())
+    operandHashSum += static_cast<uint64_t>(mlir::hash_value(operand));
+  llvm::hash_code h =
+      llvm::hash_combine(op->getNumOperands(), op->getNumResults(),
+                         operandHashSum, op->hashProperties());
+  for (Type ty : op->getResultTypes())
+    h = llvm::hash_combine(h, ty);
+  return static_cast<uint64_t>(h);
+}
+
+void BlockOpOrder::insertIntoCSETable(CSETable &table, Operation *op) {
+  uint64_t h = computeCSEHash(op);
+  auto [it, inserted] = table.opHashes.try_emplace(op, h);
+  if (!inserted) {
+    if (it->second == h)
+      return;
+    auto oldBucketIt = table.buckets.find(it->second);
+    if (oldBucketIt != table.buckets.end()) {
+      auto &oldBucket = oldBucketIt->second;
+      if (auto *elem = llvm::find(oldBucket, op); elem != oldBucket.end())
+        oldBucket.erase(elem);
+      if (oldBucket.empty())
+        table.buckets.erase(oldBucketIt);
+    }
+    it->second = h;
+  }
+  table.buckets[h].push_back(op);
+}
+
+void BlockOpOrder::removeFromCSETable(CSETable &table, Operation *op) {
+  auto it = table.opHashes.find(op);
+  if (it == table.opHashes.end())
+    return;
+  auto bucketIt = table.buckets.find(it->second);
+  if (bucketIt != table.buckets.end()) {
+    auto &bucket = bucketIt->second;
+    if (auto *elem = llvm::find(bucket, op); elem != bucket.end())
+      bucket.erase(elem);
+    if (bucket.empty())
+      table.buckets.erase(bucketIt);
+  }
+  table.opHashes.erase(it);
+}
+
+void BlockOpOrder::eraseCSETablesForBlock(Block *block) {
+  if (cseTables.empty())
+    return;
+  SmallVector<std::pair<Block *, OperationName>, 4> toErase;
+  for (auto &entry : cseTables) {
+    if (entry.first.first == block)
+      toErase.push_back(entry.first);
+  }
+  for (const auto &key : toErase)
+    cseTables.erase(key);
+}
+
+void BlockOpOrder::invalidate(Block *block) {
+  orders.erase(block);
+  eraseCSETablesForBlock(block);
+}
+
+void BlockOpOrder::clear() {
+  orders.clear();
+  cseTables.clear();
+}
+
+ArrayRef<Operation *> BlockOpOrder::lookupCSECandidates(Operation *op) {
+  Block *block = op->getBlock();
+  if (!block)
+    return {};
+  OperationName name = op->getName();
+  auto [it, inserted] = cseTables.try_emplace({block, name});
+  CSETable &table = it->second;
+  if (inserted) {
+    for (Operation &blockOp : *block) {
+      if (blockOp.getName() == name)
+        insertIntoCSETable(table, &blockOp);
+    }
+  } else {
+    // Re-sync `op` itself in case a caller mutated it without notifying.
+    insertIntoCSETable(table, op);
+  }
+  auto bucketIt = table.buckets.find(table.opHashes.lookup(op));
+  if (bucketIt == table.buckets.end())
+    return {};
+  return bucketIt->second;
+}
+
 void BlockOpOrder::notifyOperationInserted(Operation *op,
                                            OpBuilder::InsertPoint previous) {
+  if (!cseTables.empty()) {
+    Block *block = op->getBlock();
+    OperationName name = op->getName();
+    if (previous.isSet() && previous.getBlock() != block) {
+      if (auto oldIt = cseTables.find({previous.getBlock(), name});
+          oldIt != cseTables.end())
+        removeFromCSETable(oldIt->second, op);
+    }
+    if (block) {
+      if (auto it = cseTables.find({block, name}); it != cseTables.end())
+        insertIntoCSETable(it->second, op);
+    }
+  }
   if (orders.empty())
     return;
   Block *block = op->getBlock();
@@ -199,7 +306,23 @@ void BlockOpOrder::notifyOperationInserted(Operation *op,
     orders.erase(blockIt);
 }
 
+void BlockOpOrder::notifyOperationModified(Operation *op) {
+  if (cseTables.empty())
+    return;
+  if (Block *block = op->getBlock()) {
+    if (auto it = cseTables.find({block, op->getName()}); it != cseTables.end())
+      insertIntoCSETable(it->second, op);
+  }
+}
+
 void BlockOpOrder::notifyOperationErased(Operation *op) {
+  if (!cseTables.empty()) {
+    if (Block *block = op->getBlock()) {
+      if (auto it = cseTables.find({block, op->getName()});
+          it != cseTables.end())
+        removeFromCSETable(it->second, op);
+    }
+  }
   if (orders.empty())
     return;
   if (Block *block = op->getBlock()) {
@@ -212,13 +335,17 @@ void BlockOpOrder::notifyBlockInserted(Block *block, Region *previous,
                                        Region::iterator previousIt) {
   // Freshly allocated blocks cannot reuse stale entries; blocks moved between
   // regions keep their internal operation order intact.
-  if (!previous && !orders.empty())
-    orders.erase(block);
+  if (!previous) {
+    if (!orders.empty())
+      orders.erase(block);
+    eraseCSETablesForBlock(block);
+  }
 }
 
 void BlockOpOrder::notifyBlockErased(Block *block) {
   if (!orders.empty())
     orders.erase(block);
+  eraseCSETablesForBlock(block);
 }
 
 bool BlockOpOrder::isBeforeInBlock(Operation *a, Operation *b) {

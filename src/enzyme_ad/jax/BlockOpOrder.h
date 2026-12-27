@@ -49,25 +49,41 @@ public:
   bool dominates(Operation *a, Operation *b,
                  std::optional<DominanceInfo> &domInfo);
 
-  /// Drops cached order labels for `block`. The next query rebuilds it lazily.
-  void invalidate(Block *block) { orders.erase(block); }
+  /// Drops cached order labels and CSE indices for `block`. The next query
+  /// rebuilds them lazily.
+  void invalidate(Block *block);
 
-  /// Drops cached order labels for all blocks.
-  void clear() { orders.clear(); }
+  /// Drops cached order labels and CSE indices for all blocks.
+  void clear();
+
+  /// Returns operations in `op->getBlock()` with the same OperationName and
+  /// commutative operand/property hash as `op`, lazily indexing `(block,
+  /// name)`.
+  ArrayRef<Operation *> lookupCSECandidates(Operation *op);
 
   void notifyOperationInserted(Operation *op,
                                OpBuilder::InsertPoint previous) override;
+  void notifyOperationModified(Operation *op) override;
   void notifyOperationErased(Operation *op) override;
   void notifyBlockInserted(Block *block, Region *previous,
                            Region::iterator previousIt) override;
   void notifyBlockErased(Block *block) override;
 
 private:
+  struct CSETable {
+    DenseMap<uint64_t, SmallVector<Operation *, 2>> buckets;
+    DenseMap<Operation *, uint64_t> opHashes;
+  };
+
   void rebuildBlock(Block *block);
   bool rebalance(DenseMap<Operation *, uint64_t> &map, Operation *op,
                  uint64_t anchorLabel);
+  void insertIntoCSETable(CSETable &table, Operation *op);
+  void removeFromCSETable(CSETable &table, Operation *op);
+  void eraseCSETablesForBlock(Block *block);
 
   DenseMap<Block *, DenseMap<Operation *, uint64_t>> orders;
+  DenseMap<std::pair<Block *, OperationName>, CSETable> cseTables;
 };
 
 } // namespace enzyme
