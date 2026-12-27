@@ -279,6 +279,45 @@ static bool hasOnlyKnownAccesses(tt::FuncOp fn, bool checkLoads) {
   return !result.wasInterrupted();
 }
 
+// The reverse rule marks a seed clear only when the caller disclaims the
+// final shadow. A later read of an earlier assignment can still need the
+// zero. Pair each clear with its preceding read and prove no two reads
+// touch the same address across the launch. Leave synchronization intact.
+static void removeDeadSeedClears(BlockArgument seed, ArrayRef<int64_t> grid,
+                                 ArrayRef<int64_t> constants) {
+  SmallVector<tt::LoadOp> reads;
+  SmallVector<tt::StoreOp> clears;
+  if (findInvalidUse(seed,
+                     [&](Operation *op) {
+                       if (op->getBlock() != seed.getOwner())
+                         return false;
+                       if (auto read = dyn_cast<tt::LoadOp>(op)) {
+                         reads.push_back(read);
+                         return !read.getIsVolatile();
+                       }
+                       auto clear = dyn_cast<tt::StoreOp>(op);
+                       if (!clear ||
+                           !clear->hasAttr(
+                               enzyme::triton_detail::deadSeedClear) ||
+                           !matchPattern(clear.getValue(), m_PosZeroFloat()))
+                         return false;
+                       clears.push_back(clear);
+                       return true;
+                     }) ||
+      clears.empty())
+    return;
+  for (auto clear : clears)
+    if (llvm::none_of(reads, [&](tt::LoadOp read) {
+          return read.getPtr() == clear.getPtr() &&
+                 read.getMask() == clear.getMask() &&
+                 read->isBeforeInBlock(clear);
+        }))
+      return;
+  if (enzyme::areDisjointTritonLoads(reads, seed, grid, constants))
+    for (auto clear : clears)
+      clear.erase();
+}
+
 // Prove all updates to a gradient together, before changing any of them.
 // Keep the specialized row proof for dynamic strides known at launch.
 struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
@@ -1371,6 +1410,10 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
                          hasOnlyKnownAccesses(fn, /*checkLoads=*/true);
     if (!options.tensorCoreReduce && !knownAccesses)
       return success();
+    if (knownAccesses)
+      for (int64_t index : options.gradientArgs)
+        removeDeadSeedClears(fn.getArgument(index), options.gradientGrid,
+                             options.gradientConstants);
     if (options.tensorCoreReduce && knownAccesses) {
       SmallVector<int64_t> immutable(options.readonlyArgs);
       llvm::append_range(immutable, options.noaliasArgs);
