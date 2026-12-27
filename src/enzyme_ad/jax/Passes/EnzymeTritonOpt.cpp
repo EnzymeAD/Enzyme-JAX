@@ -2367,6 +2367,55 @@ static void specializeWideDivisors(tt::FuncOp fn, const Options &opts) {
   }
 }
 
+// Recompose (offset / width) * stride + offset % width when the launch
+// fixes stride to width. The quotient and remainder must use the same
+// convention and the same operands. A positive divisor also excludes the
+// signed division overflow case, including for negative offsets.
+struct RecomposeIndex : OpRewritePattern<arith::AddIOp> {
+  RecomposeIndex(MLIRContext *ctx, tt::FuncOp fn, const Options &opts)
+      : OpRewritePattern(ctx), fn(fn), opts(opts) {}
+
+  LogicalResult matchAndRewrite(arith::AddIOp add,
+                                PatternRewriter &b) const override {
+    auto type = dyn_cast<RankedTensorType>(add.getType());
+    if (!type || type.getEncoding() || !type.hasStaticShape() ||
+        (!type.getElementType().isInteger(64) &&
+         !type.getElementType().isInteger(32)))
+      return failure();
+
+    Value product = add.getLhs(), remainder = add.getRhs();
+    if (!product.getDefiningOp<arith::MulIOp>())
+      std::swap(product, remainder);
+    auto mul = product.getDefiningOp<arith::MulIOp>();
+    auto *rem = remainder.getDefiningOp();
+    if (!mul || !isa_and_nonnull<arith::RemSIOp, arith::RemUIOp>(rem))
+      return failure();
+    for (unsigned i = 0; i < 2; ++i) {
+      auto *div = mul.getOperand(i).getDefiningOp();
+      if (!((isa<arith::RemSIOp>(rem) &&
+             isa_and_nonnull<arith::DivSIOp>(div)) ||
+            (isa<arith::RemUIOp>(rem) &&
+             isa_and_nonnull<arith::DivUIOp>(div))) ||
+          !llvm::equal(div->getOperands(), rem->getOperands()))
+        continue;
+      auto bound = [&](Value v) {
+        return enzyme::getTritonLoopBound(fn, v, opts.gradientGrid,
+                                          opts.gradientConstants);
+      };
+      auto width = bound(rem->getOperand(1));
+      if (!width || bound(mul.getOperand(1 - i)) != width)
+        continue;
+      b.replaceOp(add, rem->getOperand(0));
+      return success();
+    }
+    return failure();
+  }
+
+private:
+  tt::FuncOp fn;
+  const Options &opts;
+};
+
 // Register the selected patterns together so a rewrite can expose matches
 // for any other pattern, irrespective of their registration order.
 static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
@@ -2374,6 +2423,8 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                             const Options &options) {
   if (options.cudaAtomicAdd)
     patterns.add<CountPredicates, ScalarizeTieWeights>(patterns.getContext());
+  if (!options.gradientGrid.empty())
+    patterns.add<RecomposeIndex>(patterns.getContext(), fn, options);
   if (options.function.empty())
     patterns.add<PromoteTrivialLoop>(patterns.getContext());
   patterns.add<CanonicalizePointerInduction, ReduceLoopRows>(
