@@ -169,11 +169,8 @@ module {
 // CHECK-SAME: start_index_map = [0]
 // CHECK-SAME: slice_sizes = array<i64: 1, 22, 54>
 // CHECK-SAME: (tensor<4x22x54xf64>, tensor<1xi64>) -> tensor<22x54xf64>
-// CHECK: "stablehlo.scatter"
-// CHECK-SAME: update_window_dims = [0, 1]
-// CHECK-SAME: inserted_window_dims = [0]
-// CHECK-SAME: scatter_dims_to_operand_dims = [0]
-// CHECK: }) : (tensor<4x22x54xf64>, tensor<1xi64>, tensor<22x54xf64>) -> tensor<4x22x54xf64>
+// CHECK-NOT: stablehlo.scatter
+// CHECK: stablehlo.dynamic_update_slice %arg0, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} : (tensor<4x22x54xf64>, tensor<1x22x54xf64>, tensor<i64>, tensor<i64>, tensor<i64>) -> tensor<4x22x54xf64>
 
 // -----
 
