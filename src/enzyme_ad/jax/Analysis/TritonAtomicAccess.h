@@ -24,6 +24,12 @@ getTritonRevisitedUpdates(ArrayRef<triton::AtomicRMWOp> updates,
                           BlockArgument base, ArrayRef<int64_t> grid,
                           ArrayRef<int64_t> gradientConstants);
 
+// Resolve a positive upper bound using the same launch constants and
+// checked arithmetic as the write-conflict analysis.
+std::optional<int64_t>
+getTritonLoopBound(triton::FuncOp fn, Value bound, ArrayRef<int64_t> grid,
+                   ArrayRef<int64_t> gradientConstants);
+
 // Prove that no two active program, iteration or lane coordinates
 // write the same address. Unlike coverage, this permits gaps.
 bool isInjectiveTritonStore(triton::StoreOp store, BlockArgument base,
