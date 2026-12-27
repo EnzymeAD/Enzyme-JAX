@@ -408,6 +408,22 @@ std::optional<DenseSet<Operation *>> mlir::enzyme::getTritonRevisitedUpdates(
   return revisited;
 }
 
+std::optional<int64_t> mlir::enzyme::getTritonLoopBound(
+    tt::FuncOp fn, Value bound, ArrayRef<int64_t> grid,
+    ArrayRef<int64_t> gradientConstants) {
+  DenseMap<Value, int64_t> constants;
+  if (!fn.getNumArguments() ||
+      !getLaunchConstants(fn.getArgument(0), grid, gradientConstants, constants))
+    return std::nullopt;
+  std::unique_ptr<isl_ctx, decltype(&isl_ctx_free)> ctx(isl_ctx_alloc(),
+                                                       isl_ctx_free);
+  if (!ctx)
+    return std::nullopt;
+  isl_options_set_on_error(ctx.get(), ISL_ON_ERROR_CONTINUE);
+  isl_ctx_set_max_operations(ctx.get(), 100000);
+  return TileAccess(ctx.get(), grid, {}, {}, constants).constantBound(bound);
+}
+
 bool mlir::enzyme::isInjectiveTritonStore(tt::StoreOp store, BlockArgument base,
                                           ArrayRef<int64_t> grid,
                                           ArrayRef<int64_t> gradientConstants) {
