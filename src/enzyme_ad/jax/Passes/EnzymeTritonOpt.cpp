@@ -407,6 +407,15 @@ struct CountPredicates : OpRewritePattern<tt::ReduceOp> {
   }
 };
 
+// Two live FP32 rows in this range use between half and all of a CUDA
+// 64K register file. Shorter rows favor the original schedule. Above
+// this range the additional live predicates can themselves cause spills.
+static bool registerHeavyRow(RankedTensorType t) {
+  return t && t.getRank() == 1 && !t.getEncoding() && t.hasStaticShape() &&
+         t.getElementType().isF32() && t.getNumElements() > 16384 &&
+         t.getNumElements() <= 32768;
+}
+
 // If an indicator is divided by the number of matching lanes, there
 // are only two possible quotients. Evaluate both in scalar precision,
 // including 0 / 0 if no lane matches. Computing the count alongside
@@ -416,12 +425,7 @@ struct ScalarizeTieWeights : OpRewritePattern<arith::DivFOp> {
   LogicalResult matchAndRewrite(arith::DivFOp div,
                                 PatternRewriter &b) const override {
     auto t = dyn_cast<RankedTensorType>(div.getType());
-    // On CUDA two live FP32 rows this large use between half and all
-    // of a 64K register file. Shorter rows favor the vector division.
-    // Above this range the extra live predicate can itself cause spills.
-    if (!t || t.getRank() != 1 || !t.getElementType().isF32() ||
-        t.getEncoding() || !t.hasStaticShape() || t.getNumElements() <= 16384 ||
-        t.getNumElements() > 32768 ||
+    if (!registerHeavyRow(t) ||
         div.getFastmath() != arith::FastMathFlags::none ||
         div.getRoundingmode())
       return failure();
@@ -1172,12 +1176,34 @@ private:
     b.setInsertionPoint(dense);
     loc = dense.getLoc();
     Value col = vectorPtr.getOffset();
+    // When a second reduction overlaps the dense update, form the index
+    // predicate before starting the vector work. Issuing it in the
+    // epilogue instead can spill a large part of the computed gradient.
+    if (registerHeavyRow(type)) {
+      Operation *start = nullptr;
+      for (Operation *op = updated->getNextNode(); op != dense;
+           op = op->getNextNode()) {
+        if (!start && op->getNumResults() == 1 &&
+            op->getResult(0).getType() == type &&
+            op->hasTrait<OpTrait::Elementwise>() && !isa<tt::SplatOp>(op))
+          start = op;
+        if (start && isa<tt::ReduceOp>(op) && op->getNumOperands() == 1 &&
+            op->getOperand(0).getType() == type) {
+          if (auto *range = col.getDefiningOp(); range &&
+                                                 range->getBlock() == entry &&
+                                                 range->isBeforeInBlock(start))
+            b.setInsertionPoint(start);
+          break;
+        }
+      }
+    }
     // Even when an out-of-range index truncates to a valid column, the
     // corresponding scalar is +0 because the original i64 mask was false.
     Value i = arith::TruncIOp::create(b, loc, b.getI32Type(), index);
     Value broadcast = tt::SplatOp::create(b, loc, col.getType(), i);
     Value hit =
         arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, col, broadcast);
+    b.setInsertionPoint(dense);
     // Normalize signed zero and flush FP32 subnormals in the scalar.
     Value normalized =
         addToZero(b, loc, updated.getResults().back(), zero, elem);
