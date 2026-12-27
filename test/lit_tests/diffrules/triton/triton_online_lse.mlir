@@ -10,6 +10,8 @@
 // RUN: sed 's/tt.store %%extra, %%res#0/tt.store %%extra, %%res#1/' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" | FileCheck %s --check-prefix=KEEP --implicit-check-not=ignore_derivatives
 // RUN: sed '/^      scf.yield/i\      tt.store %%extra, %%mass : !tt.ptr<f32>' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" | FileCheck %s --check-prefix=KEEP --implicit-check-not=ignore_derivatives
 // RUN: sed '/^    tt.store %%extra/d' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" --enzyme-wrap="infn=online outfn=diff argTys=enzyme_dup,enzyme_dup,enzyme_const mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt="function=diff noalias-args=0" | FileCheck %s --check-prefix=REPLAY
+// RUN: sed 's/constant 96 :/constant 32 :/;/^    tt.store %%extra/d' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" --enzyme-wrap="infn=online outfn=diff argTys=enzyme_dup,enzyme_dup,enzyme_const mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt="function=diff noalias-args=0" --lower-enzyme-triton --canonicalize | FileCheck %s --check-prefix=SINGLE --implicit-check-not=scf.for --implicit-check-not=ttg.global_scratch_alloc --implicit-check-not='enzyme.{{(init|push|pop)}}'
+// RUN: sed 's/constant 96 :/constant 0 :/' %s | enzymexlamlir-opt --enzyme-triton-opt | FileCheck %s --check-prefix=EMPTY --implicit-check-not=scf.for --implicit-check-not=tt.load
 
 // The normalization has three cancelling uses of the shift. Its running
 // sum must not escape, but an independent user of the maximum is fine.
@@ -35,6 +37,19 @@
 // REPLAY: tt.load
 // REPLAY-NOT: "tt.reduce"
 // REPLAY: tt.return
+// A single tile needs no tape. Promoting it only after AD used to leave
+// cache operations in the derivative, which Triton cannot lower.
+// SINGLE-LABEL: tt.func private @diff(
+// SINGLE: tt.load
+// SINGLE: tt.store
+// SINGLE: tt.load
+// SINGLE: tt.atomic_rmw fadd
+// SINGLE: tt.return
+// EMPTY-LABEL: tt.func public @online(
+// EMPTY: %[[NEG:.*]] = arith.constant 0xFF800000 : f32
+// EMPTY: tt.store {{.*}}, %[[NEG]]
+// EMPTY: tt.store {{.*}}, %[[NEG]]
+// EMPTY: tt.return
 module {
   tt.func public @online(%x: !tt.ptr<f32>, %out: !tt.ptr<f32>, %extra: !tt.ptr<f32>) {
     %c0 = arith.constant 0 : i32

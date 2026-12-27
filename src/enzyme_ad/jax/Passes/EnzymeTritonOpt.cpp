@@ -159,6 +159,21 @@ struct FoldExpandedSum : OpRewritePattern<tt::ReduceOp> {
   }
 };
 
+// Expose single-step recurrences to AD directly. If canonicalization
+// first promotes a one-trip loop after AD, its cache push and pop can
+// outlive the loop that was meant to lower them to a tape.
+struct PromoteTrivialLoop : OpRewritePattern<scf::ForOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(scf::ForOp loop,
+                                PatternRewriter &b) const override {
+    auto type = loop.getInductionVar().getType();
+    if (!type.isIndex() && !type.isInteger(32) && !type.isInteger(64))
+      return failure();
+    return loop.promoteIfSingleIteration(b);
+  }
+};
+
 // A broadcast pullback can accumulate a matrix across several tiles only
 // to sum each row at the end. Carry the row sums instead. For example,
 // dBeta can accumulate contributions from two successive V and K loops.
@@ -2211,6 +2226,8 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                             const Options &options) {
   if (options.cudaAtomicAdd)
     patterns.add<CountPredicates>(patterns.getContext());
+  if (options.function.empty())
+    patterns.add<PromoteTrivialLoop>(patterns.getContext());
   patterns.add<CanonicalizePointerInduction, ReduceLoopRows>(
       patterns.getContext());
   if (options.foldExpandedSum)
