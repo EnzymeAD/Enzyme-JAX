@@ -1863,11 +1863,17 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     are provably disjoint across sites, lanes and programs. Leave barriers
     in place. The incoming seed values are still needed by reverse mode.
 
-    For a zeroed gradient with a local update and a shifted update from a
-    read-only gradient, gather both contributions at the unique local writer.
-    Prove the second load has a constant displacement and comes from the
-    same or the next program along one axis. Use the actual grid size to
-    mask the final tile. A seed clear or an unproved mask retains the atomics.
+    Gather a shifted read-only gradient at the local writer of a zeroed
+    gradient. For example, dx[t-k] += dy[t] * w[k] becomes a contribution
+    dy[t+k] * w[k] to dx[t]. Prove each displacement, the exact active lanes
+    and the same or next program along one axis. Mask the final tile using
+    the actual grid size. A seed clear or an unproved mask keeps the atomics.
+
+    Multiple shifted FP32 products require reassociation and a coefficient
+    that is broadcast along the shift and invariant across those programs.
+    Grouping the terms can change rounding. If an unknown batch stride
+    prevents proving exclusive ownership across batches, retain one atomic
+    addition per element after combining contributions within each batch.
 
     For tiled FP32 gradients, combine relaxed GPU atomic additions along
     a broadcast pointer axis when the mask is uniform along that axis.

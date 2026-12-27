@@ -29,12 +29,14 @@ bool areDisjointTritonLoads(ArrayRef<triton::LoadOp> loads, BlockArgument base,
                             ArrayRef<int64_t> grid,
                             ArrayRef<int64_t> gradientConstants);
 
-// A second update to a tile can be gathered from a read-only buffer.
+// A shifted update to a tile can be gathered from a read-only buffer.
 // Lanes before the cutoff read values contributed by the same program.
 // The remaining lanes need the next program along programAxis, if any.
 struct TritonShiftedLoad {
   unsigned programAxis, laneAxis;
   int32_t cutoff, offset;
+  // The proof covers one batch at a time if its stride is unknown.
+  bool keepAtomic;
 };
 std::optional<TritonShiftedLoad>
 getTritonShiftedLoad(triton::AtomicRMWOp owner, triton::AtomicRMWOp shifted,
