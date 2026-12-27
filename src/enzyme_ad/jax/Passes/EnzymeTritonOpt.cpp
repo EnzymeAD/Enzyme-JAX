@@ -1045,11 +1045,13 @@ private:
     Value zero =
         arith::ConstantOp::create(rewriter, loc, rewriter.getZeroAttr(type));
     if (fresh) {
-      // For larger tiles, keep the select. On large FP32 dot kernels
-      // the packed epilogue can increase spilling.
-      if (cudaAtomicAdd && tile && tile.getRank() == 2 &&
-          tile.getNumElements() <= 2048 && !elem.isF32() &&
-          isa<scf::ForOp>(op->getParentOp()) && isRoundedTile(val))
+      // Limit loop tiles separately. On large FP32 dot kernels the
+      // packed epilogue can increase spilling.
+      if (cudaAtomicAdd && tile && !elem.isF32() &&
+          ((tile.getRank() == 2 && tile.getNumElements() <= 2048 &&
+            isa<scf::ForOp>(op->getParentOp())) ||
+           (tile.getRank() == 1 && isa<tt::FuncOp>(op->getParentOp()))) &&
+          isRoundedTile(val))
         val = arith::AddFOp::create(rewriter, loc, val, zero);
       else
         val = addToZero(rewriter, loc, val, zero, elem);
