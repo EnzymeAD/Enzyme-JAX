@@ -1290,7 +1290,8 @@ static bool avoidBatching(Operation *op) {
             // avoid ops that use SHLOGenericBatchOpInterface since that
             // lowers to loop
             stablehlo::IfOp, stablehlo::CaseOp, stablehlo::WhileOp,
-            stablehlo::CustomCallOp>([](auto op) { return true; })
+            stablehlo::CustomCallOp, stablehlo::RngBitGeneratorOp>(
+          [](auto op) { return true; })
       .Case<stablehlo::BroadcastInDimOp, stablehlo::TransposeOp>(
           [](auto op) { return stablehlo::OpIsReshapeLike(op); })
       .Default([](auto op) { return false; });
