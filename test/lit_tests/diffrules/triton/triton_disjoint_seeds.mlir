@@ -1,0 +1,51 @@
+// REQUIRES: triton
+// RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=halves outfn=rev argTys=enzyme_dupnoneed,enzyme_active,enzyme_const mode=ReverseModeCombined dead-shadow-args=0" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt="function=rev gradient-args=1 gradient-grid=2,1,1 gradient-constants=3,4" | FileCheck %s --check-prefix=DISJOINT
+// RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=halves outfn=rev argTys=enzyme_dupnoneed,enzyme_active,enzyme_const mode=ReverseModeCombined dead-shadow-args=0" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt="function=rev gradient-args=1 gradient-grid=2,1,1 gradient-constants=3,2" | FileCheck %s --check-prefix=KEEP
+// RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=halves outfn=rev argTys=enzyme_dupnoneed,enzyme_active,enzyme_const mode=ReverseModeCombined dead-shadow-args=0" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt="function=rev gradient-args=1 gradient-grid=2,1,1 gradient-constants=3,8" | FileCheck %s --check-prefix=KEEP
+// RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=halves outfn=rev argTys=enzyme_dupnoneed,enzyme_active,enzyme_const mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt="function=rev gradient-args=1 gradient-grid=2,1,1 gradient-constants=3,4" | FileCheck %s --check-prefix=KEEP
+
+// Rotary embedding writes two halves of one output. Offset four makes
+// both seed reads disjoint. Offsets two and eight overlap in the same
+// program and across programs, respectively. DuplicatedNoNeed alone
+// does not say the outgoing shadow is dead.
+// DISJOINT-LABEL: tt.func private @rev(
+// DISJOINT: tt.load
+// DISJOINT-NOT: tt.store
+// DISJOINT: tt.load
+// DISJOINT-NOT: tt.store
+// DISJOINT: tt.return
+// KEEP-LABEL: tt.func private @rev(
+// KEEP: tt.load
+// KEEP: tt.store
+// KEEP: tt.load
+// KEEP: tt.store
+tt.func @halves(%out: !tt.ptr<f32>, %x: tensor<4xf32>, %offset: i32) {
+  %tile = arith.constant 8 : i32
+  %pid = tt.get_program_id x : i32
+  %start = arith.muli %pid, %tile : i32
+  %base = tt.addptr %out, %start : !tt.ptr<f32>, i32
+  %ptr = tt.splat %base : !tt.ptr<f32> -> tensor<4x!tt.ptr<f32>>
+  %lanes = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32>
+  %lo = tt.addptr %ptr, %lanes : tensor<4x!tt.ptr<f32>>, tensor<4xi32>
+  %step = tt.splat %offset : i32 -> tensor<4xi32>
+  %hi = tt.addptr %lo, %step : tensor<4x!tt.ptr<f32>>, tensor<4xi32>
+  tt.store %lo, %x : tensor<4x!tt.ptr<f32>>
+  tt.store %hi, %x : tensor<4x!tt.ptr<f32>>
+  tt.return
+}
+
+// Synchronization is independent of whether the caller observes the clear.
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=synchronized gradient-args=0 gradient-grid=2,1,1" | FileCheck %s --check-prefix=SYNC
+// SYNC-LABEL: tt.func @synchronized(
+// SYNC: tt.load
+// SYNC-NEXT: gpu.barrier
+// SYNC-NEXT: tt.return
+tt.func @synchronized(%seed: !tt.ptr<f32>) -> f32 {
+  %zero = arith.constant 0.0 : f32
+  %pid = tt.get_program_id x : i32
+  %p = tt.addptr %seed, %pid : !tt.ptr<f32>, i32
+  %g = tt.load %p : !tt.ptr<f32>
+  gpu.barrier
+  tt.store %p, %zero {enzyme.dead_seed_clear} : !tt.ptr<f32>
+  tt.return %g : f32
+}
