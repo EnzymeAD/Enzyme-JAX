@@ -345,8 +345,16 @@ def : EnzymeXLADerivative<"RcpApproxFtzOp", (Op $x),
   ]
 >;
 
-// Inactive like chlo.next_after.
-def : EnzymeXLAInactiveOp<"NextAfterOp">;
+def ZeroTangent : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
+  auto shadowType = cast<AutoDiffTypeInterface>(
+      cast<AutoDiffTypeInterface>(op.getType()).getShadowType(gutils->width));
+  shadowType.createNullValue(builder, op.getLoc());
+}]>;
+
+// The result is within one ulp of x, and y only gives the direction.
+def : EnzymeXLADerivative<"NextAfterOp", (Op $x, $y), [(DiffeRet), (InactiveArg)],
+  (SelectIfActive $x, (Shadow $x), (ZeroTangent))
+>;
 
 def CoscDerivTerm : SubRoutine<(Op $diffret, $x),
   (
