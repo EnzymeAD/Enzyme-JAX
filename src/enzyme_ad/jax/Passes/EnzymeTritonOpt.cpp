@@ -1992,6 +1992,47 @@ namespace {
 
 using Options = enzyme::EnzymeTritonOptPassOptions;
 
+// Wide division and remainder are expensive when an exact launch dimension
+// survives as a runtime value. Resolve each divisor once, after the ownership
+// and tape proofs have finished matching the original address expressions.
+static void specializeWideDivisors(tt::FuncOp fn, const Options &opts) {
+  if (opts.gradientConstants.empty())
+    return;
+  llvm::SmallSetVector<Value, 8> divisors;
+  bool hasLoops = !fn.getBody().front().getOps<scf::ForOp>().empty();
+  fn.walk([&](Operation *op) {
+    if (!isa<arith::DivSIOp, arith::DivUIOp, arith::RemSIOp, arith::RemUIOp>(
+            op))
+      return;
+    Value divisor = op->getOperand(1);
+    // Focus on lane-wise divisions and straight-line scalar arithmetic.
+    // Changing scalar strides in recurrent loops can hurt scheduling.
+    if (auto tile = dyn_cast<RankedTensorType>(divisor.getType())) {
+      if (!tile.hasStaticShape() || tile.getEncoding() ||
+          !tile.getElementType().isInteger(64))
+        return;
+    } else if (hasLoops || !divisor.getType().isInteger(64)) {
+      return;
+    }
+    if (!matchPattern(divisor, m_Constant()))
+      divisors.insert(divisor);
+  });
+
+  OpBuilder b(fn.getContext());
+  b.setInsertionPointToStart(&fn.getBody().front());
+  for (Value divisor : divisors) {
+    auto value = enzyme::getTritonLoopBound(fn, divisor, opts.gradientGrid,
+                                            opts.gradientConstants);
+    if (!value)
+      continue;
+    TypedAttr attr = b.getI64IntegerAttr(*value);
+    if (auto tile = dyn_cast<RankedTensorType>(divisor.getType()))
+      attr = SplatElementsAttr::get(tile, attr);
+    divisor.replaceAllUsesWith(
+        arith::ConstantOp::create(b, divisor.getLoc(), attr));
+  }
+}
+
 // Register the selected patterns together so a rewrite can expose matches
 // for any other pattern, irrespective of their registration order.
 static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
@@ -2181,6 +2222,7 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     }
     if (failed(applyPatternsGreedily(fn, std::move(reductions), config)))
       return fn.emitError("enzyme-triton-opt reductions did not converge");
+    specializeWideDivisors(fn, options);
     // Schedule once, after replay and gradient motion have exposed the
     // independent loads. Unrolling earlier obscures the paired sweeps.
     if (options.scheduleLoopLoads && knownAccesses)

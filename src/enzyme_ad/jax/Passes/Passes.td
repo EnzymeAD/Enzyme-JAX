@@ -1853,6 +1853,9 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     kernel arguments must stay within their respective storage. Only
     entries in zeroed-args are known to start at positive zero. Optional
     gradient-constants are pairs of ABI indices and exact i32 launch values.
+    Use these facts to specialize positive i64 divisors in tensor division
+    and remainder, and in straight-line scalar indexing. Each intermediate
+    must fit in its original integer type.
     Prove exclusive access across programs, loop iterations, update sites
     and active tile elements before using a masked store. With cuda-atomic-add,
     successive top-level loops may revisit a tile owned by the same program.
