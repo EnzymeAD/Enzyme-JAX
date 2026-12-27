@@ -484,24 +484,34 @@ struct ScalarizeTieWeights : OpRewritePattern<arith::DivFOp> {
   }
 };
 
-// The dense row contract fixes pid_y for a single column tile. Expose
-// the common zero origin of the indexed target and the dense lanes.
-struct FoldSingleColumnId : OpRewritePattern<tt::GetProgramIdOp> {
-  FoldSingleColumnId(MLIRContext *ctx, StringRef function,
-                     PatternBenefit benefit)
-      : OpRewritePattern(ctx, benefit), function(function) {}
+// The launch specialization may record upper bounds. An executing
+// program proves that every extent is positive, so a bound of one is
+// exact. This exposes a common origin for point and dense row accesses.
+template <typename Op> struct FoldUnitGridAxis : OpRewritePattern<Op> {
+  FoldUnitGridAxis(MLIRContext *ctx, StringRef function, tt::ProgramIDDim axis,
+                   PatternBenefit benefit)
+      : OpRewritePattern<Op>(ctx, benefit), function(function), axis(axis) {}
 
-  LogicalResult matchAndRewrite(tt::GetProgramIdOp id,
+  LogicalResult matchAndRewrite(Op query,
                                 PatternRewriter &rewriter) const override {
-    auto fn = id->getParentOfType<tt::FuncOp>();
-    if (!fn || fn.getName() != function || id.getAxis() != tt::ProgramIDDim::Y)
+    auto fn = query->template getParentOfType<tt::FuncOp>();
+    if (!fn || fn.getName() != function || query.getAxis() != axis)
       return failure();
-    rewriter.replaceOpWithNewOp<arith::ConstantIntOp>(id, 0, 32);
+    rewriter.replaceOpWithNewOp<arith::ConstantIntOp>(
+        query, isa<tt::GetProgramIdOp>(query.getOperation()) ? 0 : 1, 32);
     return success();
   }
 
   std::string function;
+  tt::ProgramIDDim axis;
 };
+
+static void addUnitGridAxis(RewritePatternSet &patterns, StringRef function,
+                            tt::ProgramIDDim axis, PatternBenefit benefit) {
+  patterns.add<FoldUnitGridAxis<tt::GetProgramIdOp>,
+               FoldUnitGridAxis<tt::GetNumProgramsOp>>(patterns.getContext(),
+                                                       function, axis, benefit);
+}
 
 // Prove all updates to a gradient together, before changing any of them.
 // Keep the specialized row proof for dynamic strides known at launch.
@@ -2258,7 +2268,7 @@ void addStoreZeroedGradient(RewritePatternSet &patterns, StringRef function,
                             int64_t columnTiles, bool fp32AtomicFtz,
                             bool cudaAtomicAdd, PatternBenefit benefit) {
   if (!zeroedArgs.empty() && columnTiles == 1)
-    patterns.add<FoldSingleColumnId>(patterns.getContext(), function, benefit);
+    addUnitGridAxis(patterns, function, tt::ProgramIDDim::Y, benefit);
   patterns.add<RemoveTritonAtomics>(patterns.getContext(), function, zeroedArgs,
                                     widthArgs, rowWidth, columnTiles,
                                     fp32AtomicFtz, cudaAtomicAdd, benefit);
@@ -2269,6 +2279,11 @@ void addRemoveTritonAtomics(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> gradientConstants,
                             ArrayRef<int64_t> zeroedArgs, bool fp32AtomicFtz,
                             bool cudaAtomicAdd, PatternBenefit benefit) {
+  if (gradientGrid.size() == 3)
+    for (auto [axis, bound] : llvm::enumerate(gradientGrid))
+      if (bound == 1)
+        addUnitGridAxis(patterns, function, static_cast<tt::ProgramIDDim>(axis),
+                        benefit);
   patterns.add<RemoveTritonAtomics>(
       patterns.getContext(), function, gradientArgs, gradientGrid,
       gradientConstants, zeroedArgs, fp32AtomicFtz, cudaAtomicAdd, benefit);
