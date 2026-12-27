@@ -1051,6 +1051,84 @@ private:
   SmallVector<int64_t> readonlyArgs, noaliasArgs;
 };
 
+// A mixed-precision pullback can reload a large FP32 state just to compute
+// H.to(fp16) and H.to(bf16). Save the two independently rounded tiles in
+// place of H. They occupy the same four bytes per element, and each load
+// can now use its consumer's layout without keeping H live in reverse.
+struct SaveTruncatedState : OpRewritePattern<memref::AllocOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(memref::AllocOp alloc,
+                                PatternRewriter &rewriter) const override {
+    auto tile = dyn_cast<RankedTensorType>(alloc.getType().getElementType());
+    if (!tile || !tile.getElementType().isF32() || tile.getEncoding())
+      return failure();
+    auto tape = LoopTape::match(alloc);
+    if (!tape)
+      return failure();
+
+    arith::TruncFOp fp16, bf16;
+    for (Operation *user : tape->load->getUsers()) {
+      auto trunc = dyn_cast<arith::TruncFOp>(user);
+      if (!trunc || user->getBlock() != tape->reverse.getBody())
+        return failure();
+      Type elem = getElementTypeOrSelf(trunc.getType());
+      if (elem.isF16() && !fp16)
+        fp16 = trunc;
+      else if (elem.isBF16() && !bf16)
+        bf16 = trunc;
+      else
+        return failure();
+    }
+    if (!fp16 || !bf16)
+      return failure();
+
+    for (arith::TruncFOp trunc : {bf16, fp16}) {
+      rewriter.setInsertionPoint(alloc);
+      auto type = MemRefType::get(alloc.getType().getShape(), trunc.getType());
+      auto buffer = memref::AllocOp::create(rewriter, alloc.getLoc(), type,
+                                            alloc.getDynamicSizes(),
+                                            alloc.getAlignmentAttr());
+      rewriter.setInsertionPoint(tape->store);
+      IRMapping map;
+      map.map(tape->load->getResult(0), tape->store->getOperand(0));
+      Value rounded = rewriter.clone(*trunc, map)->getResult(0);
+      if (auto store = dyn_cast<enzyme::StoreOp>(tape->store))
+        enzyme::StoreOp::create(rewriter, store.getLoc(), rounded, buffer,
+                                store.getIndices(), store.getSizes(),
+                                store.getStaticSizesAttr());
+      else
+        memref::StoreOp::create(
+            rewriter, tape->store->getLoc(), rounded, buffer,
+            cast<memref::StoreOp>(tape->store).getIndices());
+
+      // The private tape has no writes in reverse. Load each tile at its
+      // first consumer, before the enclosing op for a nested use.
+      Block *body = tape->reverse.getBody();
+      Operation *first = body->getTerminator();
+      for (Operation *user : trunc->getUsers()) {
+        Operation *anchor = body->findAncestorOpInBlock(*user);
+        if (anchor->isBeforeInBlock(first))
+          first = anchor;
+      }
+      rewriter.setInsertionPoint(first);
+      if (auto load = dyn_cast<enzyme::LoadOp>(tape->load))
+        rewriter.replaceOpWithNewOp<enzyme::LoadOp>(
+            trunc, buffer, load.getIndices(), load.getSizes(),
+            load.getStaticSizesAttr());
+      else
+        rewriter.replaceOpWithNewOp<memref::LoadOp>(
+            trunc, buffer, cast<memref::LoadOp>(tape->load).getIndices());
+      if (tape->dealloc) {
+        rewriter.setInsertionPoint(tape->dealloc);
+        memref::DeallocOp::create(rewriter, tape->dealloc.getLoc(), buffer);
+      }
+    }
+    tape->erase(rewriter);
+    return success();
+  }
+};
+
 // A reduced scalar uses splat. A tensor reduction restores the reduced
 // dimension with expand_dims and broadcasts it back onto that same axis.
 static Value unbroadcast(Value value, unsigned &axis, bool exclusive) {
@@ -1568,6 +1646,7 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     }
     if (options.tensorCoreReduce) {
       enzyme::addTensorCoreReduce(reductions, fn.getName());
+      reductions.add<SaveTruncatedState>(module.getContext());
       // Widening a half-precision carry can expose another FP32 row sum.
       reductions.add<ReduceLoopRows>(module.getContext());
     }
