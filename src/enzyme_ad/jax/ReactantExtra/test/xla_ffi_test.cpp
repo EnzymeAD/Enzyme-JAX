@@ -49,6 +49,23 @@ extern "C" bool failingCallback(void ** /*inputs*/, void ** /*outputs*/) {
   return false;
 }
 
+struct ScaleBiasData {
+  float scale;
+  float bias;
+};
+
+// Host data callback computing `output0 = data->scale * input0 + data->bias`.
+extern "C" bool scaleBiasDataCallback(void **inputs, void **outputs,
+                                      void *data) {
+  const auto *params = static_cast<const ScaleBiasData *>(data);
+  const float *input0 = static_cast<const float *>(inputs[0]);
+  float *output0 = static_cast<float *>(outputs[0]);
+  for (int i = 0; i < 4; ++i) {
+    output0[i] = params->scale * input0[i] + params->bias;
+  }
+  return true;
+}
+
 // Legacy XLA CPU custom call computing `destination = 3 * source + 1`.
 extern "C" void legacyCpuCustomCall(void *destination_buffer,
                                     const void **source_buffers) {
@@ -232,6 +249,82 @@ module @ffi_zero_in_one_out {
   EXPECT_THAT(host_output, ElementsAre(42, 43, 44));
 
   PjRtBufferFree(results[0]);
+  ExecutableFree(executable);
+  mlirModuleDestroy(module);
+  mlirContextDestroy(context);
+  FreeClient(client);
+}
+
+TEST(XlaFfiTest, HostJuliaDataCallbackPassesCallbackData) {
+  ScopedErrorHandler error_guard;
+  InitializeLogs();
+  registerReactantXLAFFI();
+
+  void *client = MakeCPUClient(/*asynchronous=*/1, /*node_id=*/0);
+  ASSERT_NE(client, nullptr);
+  void *device = ClientGetAddressableDevice(client, 0);
+  ASSERT_NE(device, nullptr);
+
+  MlirContext context = mlirContextCreate();
+  RegisterDialects(context);
+
+  ScaleBiasData params{/*scale=*/2.5f, /*bias=*/10.0f};
+  int64_t callback_address = reinterpret_cast<int64_t>(&scaleBiasDataCallback);
+  int64_t data_address = reinterpret_cast<int64_t>(&params);
+  std::string mlir_source = R"mlir(
+module @ffi_data_callback {
+  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    %0 = stablehlo.custom_call @reactant_julia_host_data_callback(%arg0) {
+      api_version = 4 : i32,
+      backend_config = {callback_data = )mlir" +
+                            std::to_string(data_address) +
+                            R"mlir( : i64, callback_ptr = )mlir" +
+                            std::to_string(callback_address) + R"mlir( : i64}
+    } : (tensor<4xf32>) -> tensor<4xf32>
+    return %0 : tensor<4xf32>
+  }
+}
+)mlir";
+  MlirModule module =
+      mlirModuleCreateParse(context, makeStringRef(mlir_source.c_str()));
+  ASSERT_NE(module.ptr, nullptr);
+
+  void *executable = ClientCompile(
+      client, module, /*device_id=*/0, /*mesh_ids=*/nullptr,
+      /*num_mesh_ids=*/0, /*xla_gpu_cuda_data_dir=*/"",
+      /*use_shardy_partitioner=*/false, /*num_replicas=*/1,
+      /*num_partitions=*/1, /*use_spmd_partitioning=*/false,
+      /*kernel_cache_enabled=*/false, /*kernel_cache_path=*/"",
+      /*autotune_cache_enabled=*/false, /*autotune_cache_path=*/"",
+      /*process_id=*/0, /*enable_enzyme_comms=*/false);
+  ASSERT_NE(executable, nullptr);
+
+  float host_input[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+  int64_t shape[1] = {4};
+  void *buffer = ArrayFromHostBuffer(client, host_input, XlaPrimitiveType::kF32,
+                                     /*num_dimensions=*/1, shape, device);
+
+  void *arguments[1] = {buffer};
+  uint8_t is_donatable[1] = {0};
+  void *results[1] = {nullptr};
+  uint8_t has_futures = 0;
+  void *future_handles[1] = {nullptr};
+  XLAExecuteSharded(executable, /*num_arguments=*/1, arguments, device,
+                    is_donatable, /*num_results=*/1, results, &has_futures,
+                    future_handles);
+  if (has_futures && future_handles[0] != nullptr) {
+    FutureAwait(future_handles[0]);
+    FreeFuture(future_handles[0]);
+  }
+  EXPECT_TRUE(ScopedErrorHandler::error().empty())
+      << ScopedErrorHandler::error();
+
+  float host_output[4] = {0.0f};
+  BufferToHost(results[0], host_output);
+  EXPECT_THAT(host_output, ElementsAre(12.5f, 15.0f, 17.5f, 20.0f));
+
+  PjRtBufferFree(results[0]);
+  PjRtBufferFree(buffer);
   ExecutableFree(executable);
   mlirModuleDestroy(module);
   mlirContextDestroy(context);

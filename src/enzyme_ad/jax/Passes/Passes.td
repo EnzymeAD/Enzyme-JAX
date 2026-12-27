@@ -1776,13 +1776,14 @@ def LowerJuliaCallbackPass : Pass<"lower-julia-callback", "ModuleOp"> {
     Rewrites each `stablehlo.custom_call @reactant_julia_callback` into the
     custom call that XLA dispatches for `backend`:
     `@reactant_julia_host_callback` on cpu, `@reactant_julia_cuda_callback` on
-    cuda and `@reactant_julia_rocm_callback` on rocm.
+    cuda and `@reactant_julia_rocm_callback` on rocm (or the corresponding
+    `*_data_callback` target when `backend_config` carries `callback_data`).
 
     If `compile_fn` is set, it is the address of a function
     `int64_t compile_fn(void *callback, const char *backend)`. It is called
     with the `callback_ptr` of the backend config, and its result, the address
-    of the callback compiled for that backend, replaces the `callback_ptr`. The
-    pass fails if it returns 0.
+    of the callback compiled for that backend, replaces the `callback_ptr`
+    (preserving `callback_data` when present). The pass fails if it returns 0.
   }];
   let dependentDialects = [];
   let options = [
