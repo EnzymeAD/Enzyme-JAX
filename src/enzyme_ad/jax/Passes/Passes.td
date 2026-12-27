@@ -1946,6 +1946,14 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     the primal sweep in combined reverse mode. This changes rounding
     and can overflow or underflow a narrowed FP32 operand.
 
+    With narrow-carried-dot-inputs, tensor-core-reduce can also round
+    an FP32 loop argument at each eligible gradient dot. The other
+    multiplicand must be promoted from the type to which the result is
+    rounded. The dot accumulator and the loop argument stay in FP32.
+    With narrow-negated-dot-inputs, also recover promoted FP16 or BF16
+    operands behind a negation or subtraction from zero. The product can
+    feed a gradient directly or through the next iteration's state.
+
     Before AD, optionally detach the common maximum of a finite softmax
     or log-softmax along the normalization axis. For FP32 log-softmax
     (natural or base two), differentiate the normalized result directly.
@@ -1987,6 +1995,10 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
            "Target flushes subnormals in global FP32 atomic additions">,
     Option<"tensorCoreReduce", "tensor-core-reduce", "bool", "false",
            "Use FP16/BF16 dot operands and FP32 loop accumulators">,
+    Option<"narrowCarriedDotInputs", "narrow-carried-dot-inputs", "bool", "false",
+           "Round FP32 loop-carried multiplicands in mixed-precision gradient dots">,
+    Option<"narrowNegatedDotInputs", "narrow-negated-dot-inputs", "bool", "false",
+           "Recover negated FP16/BF16 inputs of rounded gradient dots">,
     Option<"scheduleLoopLoads", "schedule-loop-loads", "unsigned", "0",
            "Launch stage count for early recurrent loads after AD (0 disables)">,
     Option<"detachSoftmaxShift", "detach-softmax-shift", "bool", "false",

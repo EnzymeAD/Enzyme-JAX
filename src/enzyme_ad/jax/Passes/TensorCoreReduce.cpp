@@ -470,18 +470,24 @@ private:
 // Canonicalization can inline the diagonal tile before the reduction.
 // Follow same-block producers of an additive initializer. For an atomic
 // reduction a nested loop may also capture the scaled tile directly.
-static bool feedsReduction(Operation *op, ArrayRef<int64_t> gradients) {
-  llvm::SmallSetVector<Operation *, 8> worklist;
-  worklist.insert(op);
+static bool feedsReduction(Value start, ArrayRef<int64_t> gradients,
+                           bool followCarry = false) {
+  llvm::SmallSetVector<Value, 8> worklist;
+  worklist.insert(start);
   for (unsigned i = 0; i < worklist.size(); ++i) {
-    for (auto &use : worklist[i]->getUses()) {
+    for (auto &use : worklist[i].getUses()) {
       Operation *user = use.getOwner();
       if (!gradients.empty()) {
         if (auto atomic = dyn_cast<tt::AtomicRMWOp>(user);
             atomic && atomic.getVal() == use.get() &&
             isGradientAdd(atomic, gradients))
           return true;
-      } else if (user->getBlock() != op->getBlock()) {
+        // A signed product can update the state that feeds a gradient
+        // on the next iteration. Follow only the corresponding iter_arg.
+        if (followCarry && isa<scf::YieldOp>(user))
+          if (auto loop = dyn_cast<scf::ForOp>(user->getParentOp()))
+            worklist.insert(loop.getRegionIterArg(use.getOperandNumber()));
+      } else if (user->getBlock() != start.getParentBlock()) {
         continue;
       } else if (auto loop = dyn_cast<scf::ForOp>(user)) {
         if (use.getOperandNumber() < loop.getNumControlOperands())
@@ -495,12 +501,66 @@ static bool feedsReduction(Operation *op, ArrayRef<int64_t> gradients) {
       }
       if (isa_and_nonnull<arith::ArithDialect>(user->getDialect()) ||
           isa<tt::DotOp, tt::TransOp>(user)) {
-        worklist.insert(user);
+        worklist.insert(user->result_begin(), user->result_end());
       }
     }
   }
   return false;
 }
+
+// A recurrent pullback can use the same FP32 state as a multiplicand
+// (dH @ W.T and V.T @ dH) and as the accumulator of another dot. Match
+// each rounded product independently. Only change its A and B operands,
+// leaving the carry, its update and any other readers in FP32.
+struct NarrowGradientDotInputs : OpRewritePattern<tt::DotOp> {
+  NarrowGradientDotInputs(MLIRContext *ctx, ArrayRef<int64_t> gradients,
+                          bool carried, bool negated)
+      : OpRewritePattern(ctx), gradients(gradients), carried(carried),
+        negated(negated) {}
+
+  // Enzyme emits both -ext(x) and 0 - ext(x). Narrow the result of the
+  // original sign operation so that the two forms retain their zero signs.
+  static bool negatedPromotion(Value input, Type elem) {
+    if (auto neg = input.getDefiningOp<arith::NegFOp>())
+      return static_cast<bool>(promotedFrom(neg.getOperand(), elem));
+    auto sub = input.getDefiningOp<arith::SubFOp>();
+    return sub && !sub.getRoundingmode() &&
+           matchPattern(sub.getLhs(), m_AnyZeroFloat()) &&
+           promotedFrom(sub.getRhs(), elem);
+  }
+
+  LogicalResult matchAndRewrite(tt::DotOp dot,
+                                PatternRewriter &rewriter) const override {
+    if (!dot->hasOneUse())
+      return failure();
+    auto trunc = dyn_cast<arith::TruncFOp>(*dot->getUsers().begin());
+    if (!trunc || !trunc->hasOneUse() || trunc.getRoundingmode())
+      return failure();
+    Type elem = getElementTypeOrSelf(trunc.getType());
+    if ((!elem.isF16() && !elem.isBF16()) ||
+        !Reduction::matchDot(dot, dot->getBlock(), elem, /*shared=*/false))
+      return failure();
+    bool hasNegation = negated && (negatedPromotion(dot.getA(), elem) ||
+                                   negatedPromotion(dot.getB(), elem));
+    // Leave ext(trunc(dot)) + state to NarrowIntermediateDot. Changing
+    // its inputs here would hide the match and round the FP32 update.
+    if (hasNegation && isa<scf::ForOp>(dot->getParentOp()))
+      if (auto ext = dyn_cast<arith::ExtFOp>(*trunc->getUsers().begin());
+          ext && ext->hasOneUse() && ext.getType() == dot.getType() &&
+          isa<arith::AddFOp>(*ext->getUsers().begin()))
+        return failure();
+    if ((!hasNegation && !(carried && NarrowAtomicDot::carriedInput(dot))) ||
+        !feedsReduction(trunc, gradients, /*followCarry=*/hasNegation))
+      return failure();
+
+    Reduction::narrowInputs(rewriter, dot, elem);
+    return success();
+  }
+
+private:
+  ArrayRef<int64_t> gradients;
+  bool carried, negated;
+};
 
 // In the pullback of a low-precision dot, Enzyme also promotes operands
 // of intermediate products. For example dO @ V.T is rounded to V's type
@@ -669,7 +729,9 @@ private:
 } // namespace
 
 void mlir::enzyme::narrowTritonAtomicDots(tt::FuncOp fn,
-                                          ArrayRef<int64_t> gradientArgs) {
+                                          ArrayRef<int64_t> gradientArgs,
+                                          bool narrowCarriedDotInputs,
+                                          bool narrowNegatedDotInputs) {
   // Match the complete reduction before simplifying a scaled intermediate
   // can remove the casts that identify one of the two contributions.
   RewritePatternSet atomics(fn.getContext());
@@ -678,6 +740,10 @@ void mlir::enzyme::narrowTritonAtomicDots(tt::FuncOp fn,
   RewritePatternSet intermediates(fn.getContext());
   intermediates.add<NarrowIntermediateDot>(fn.getContext(), fn.getName(),
                                            PatternBenefit(1), gradientArgs);
+  if (narrowCarriedDotInputs || narrowNegatedDotInputs)
+    intermediates.add<NarrowGradientDotInputs>(fn.getContext(), gradientArgs,
+                                               narrowCarriedDotInputs,
+                                               narrowNegatedDotInputs);
   walkAndApplyPatterns(fn, std::move(intermediates));
 }
 
