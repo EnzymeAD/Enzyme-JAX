@@ -23,11 +23,11 @@
 // BOTH: }
 // BOTH: gpu.barrier
 // BOTH-NEXT: scf.for
-// BOTH: %[[OLD:.*]] = tt.load %[[PTR:.*]], %[[MASK:.*]],
+// BOTH: %[[OLD:.*]] = tt.load %[[PTR:[0-9]+]] :
 // BOTH: %[[SUM:.*]] = tt.elementwise_inline_asm
 // BOTH-SAME: fma.rn.bf16
 // BOTH-SAME: %[[OLD]],
-// BOTH: tt.store %[[PTR]], %[[SUM]], %[[MASK]]
+// BOTH: tt.store %[[PTR]], %[[SUM]] :
 // BOTH: tt.load
 // BOTH: tt.elementwise_inline_asm
 // BOTH: tt.store
