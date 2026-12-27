@@ -1,4 +1,4 @@
-//===- ScheduleTritonLoads.cpp - Issue independent TTIR loads early -------===//
+//===- ScheduleTritonLoads.cpp - Schedule recurrent TTIR loads ------------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -8,6 +8,7 @@
 
 #if ENZYME_JAX_ENABLE_TRITON
 #include "Enzyme/MLIR/Dialect/Ops.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/Utils/Utils.h"
@@ -24,6 +25,43 @@ using namespace mlir;
 namespace {
 namespace tt = mlir::triton;
 using Options = enzyme::EnzymeTritonOptPassOptions;
+
+static bool isSeedClear(tt::LoadOp load, tt::StoreOp clear) {
+  return load && clear && load.getPtr() == clear.getPtr() &&
+         load.getMask() == clear.getMask() &&
+         matchPattern(clear.getValue(), m_PosZeroFloat());
+}
+
+// A reverse loop may read and clear dY before computing independent weight
+// gradients. Keeping that tile live across the dots can cause spills. Move
+// the whole sequence, including an immediate widening cast, past only pure,
+// independent computation. All memory operations stay in their original
+// order with respect to one another and to the barrier.
+static void delaySeedLoad(gpu::BarrierOp barrier) {
+  auto load = dyn_cast_or_null<tt::LoadOp>(barrier->getPrevNode());
+  auto clear = dyn_cast_or_null<tt::StoreOp>(barrier->getNextNode());
+  if (!isSeedClear(load, clear) || load.getIsVolatile())
+    return;
+
+  SmallVector<Operation *, 4> seed{load, barrier, clear};
+  auto ext = dyn_cast<arith::ExtFOp>(clear->getNextNode());
+  if (ext && ext.getIn() == load.getResult())
+    seed.push_back(ext);
+
+  Operation *stop = seed.back()->getNextNode();
+  bool crossesDot = false;
+  for (; !stop->hasTrait<OpTrait::IsTerminator>(); stop = stop->getNextNode()) {
+    if (stop->getNumRegions() || !isPure(stop) ||
+        llvm::any_of(stop->getOperands(), [&](Value v) {
+          return llvm::is_contained(seed, v.getDefiningOp());
+        }))
+      break;
+    crossesDot |= isa<tt::DotOp>(stop);
+  }
+  if (crossesDot)
+    for (Operation *op : seed)
+      op->moveBefore(stop);
+}
 
 // In h[t] = f(h[t-1], load(x[t])), only the update must wait for h[t-1].
 // Check the original loop before cloning anything. In particular, moving a
@@ -70,9 +108,7 @@ static bool canSchedule(scf::ForOp loop, tt::FuncOp fn, const Options &opts,
       // Keep every barrier and clear, including in the cleanup loop.
       auto load = dyn_cast_or_null<tt::LoadOp>(op.getPrevNode());
       auto clear = dyn_cast_or_null<tt::StoreOp>(op.getNextNode());
-      if (barrier || !load || !clear || load.getPtr() != clear.getPtr() ||
-          load.getMask() != clear.getMask() ||
-          !matchPattern(clear.getValue(), m_PosZeroFloat()))
+      if (barrier || !isSeedClear(load, clear))
         return false;
       barrier = true;
       continue;
@@ -144,6 +180,12 @@ void mlir::enzyme::scheduleTritonLoopLoads(tt::FuncOp fn, const Options &opts) {
     // The autotuner chooses the load depth, independent of the state shape.
     auto stages = loop->getAttrOfType<IntegerAttr>("tt.num_stages");
     int64_t group = stages ? stages.getInt() : opts.scheduleLoopLoads;
+    if (group == 1) {
+      for (auto barrier :
+           llvm::make_early_inc_range(loop.getBody()->getOps<gpu::BarrierOp>()))
+        delaySeedLoad(barrier);
+      continue;
+    }
     if (!canSchedule(loop, fn, opts, group))
       continue;
     auto result = loopUnrollByFactor(loop, group, nullptr,

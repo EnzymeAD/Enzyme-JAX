@@ -1888,14 +1888,19 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     gradient-grid. The caller can skip initialization only if the actual
     grid and the allocation size in elements both match this proof.
 
-    With schedule-loop-loads set to the launch's num_stages, group independent
-    loads from consecutive iterations of a recurrent loop after gradient
-    motion. A loop's tt.num_stages overrides the launch depth. One stage
-    leaves the loop rolled. Zero disables the pass. Require disjoint
-    arguments, state-independent addresses and masks, and a single writer
-    for each stored element. Keep the recurrence, seed clears and barriers
-    in order. The larger loop body can increase register pressure and change
-    floating-point reduction rounding. This option is off by default.
+    With schedule-loop-loads set to the launch's num_stages, schedule loads
+    after gradient motion. A loop's tt.num_stages overrides the launch depth.
+    Zero disables scheduling. With one stage, leave the loop rolled and delay
+    a seed load, barrier, zeroing store and optional widening cast across
+    independent pure computation containing a dot. This shortens the seed's
+    lifetime while preserving the order of all memory effects and barriers.
+
+    With multiple stages, group independent loads from consecutive iterations
+    of a recurrent loop. Require disjoint arguments, state-independent
+    addresses and masks, and a single writer for each stored element.
+    Keep the recurrence, seed clears and barriers in order. The larger loop
+    body can increase register pressure and change floating-point reduction
+    rounding. This option is off by default.
 
     With tensor-core-reduce and the tiled gradient contract, also split
     triangular FP16/BF16 atomic reductions. Assign each destination tile
@@ -2005,7 +2010,7 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     Option<"narrowNegatedDotInputs", "narrow-negated-dot-inputs", "bool", "false",
            "Recover negated FP16/BF16 inputs of rounded gradient dots">,
     Option<"scheduleLoopLoads", "schedule-loop-loads", "unsigned", "0",
-           "Launch stage count for early recurrent loads after AD (0 disables)">,
+           "Launch stage count for scheduling recurrent loads after AD (0 disables)">,
     Option<"detachSoftmaxShift", "detach-softmax-shift", "bool", "false",
            "Detach the common maximum in finite softmax and log-softmax before AD">
   ];
