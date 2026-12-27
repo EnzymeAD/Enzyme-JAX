@@ -21,6 +21,10 @@
 // RUN: enzymexlamlir-opt %s --transform-interpreter --enzyme-hlo-remove-transform | FileCheck %s --implicit-check-not=tt.atomic_rmw
 // RUN: sed 's/%%loss = scf.if %%keep -> (f32)/scf.if %%keep/; /^      scf.yield %%value /,/^      scf.yield %%zero /d; s/tt.splat %%loss /tt.splat %%value /' %s | enzymexlamlir-opt --enzyme-triton-opt="function=row zeroed-args=0 width-args=2 row-width=13 column-tiles=1 fp32-atomic-ftz=true cuda-atomic-add=true" | FileCheck %s --check-prefix=SIMPLE --implicit-check-not=tt.atomic_rmw
 // RUN: sed -e '/^    %%loss = scf.if/a\      scf.yield %%zero : f32\n    } else {' -e '/^    } else {$/,+1d' %s | enzymexlamlir-opt --enzyme-triton-opt="function=row zeroed-args=0 width-args=2 row-width=13 column-tiles=1 fp32-atomic-ftz=true cuda-atomic-add=true" | FileCheck %s --implicit-check-not=tt.atomic_rmw
+// RUN: sed 's/f32/f16/g;s/%%vec = tt.splat %%loss : f16 -> tensor<16xf16>/%%raw = tt.splat %%loss : f16 -> tensor<16xf16>\n    %%wide = arith.extf %%raw : tensor<16xf16> to tensor<16xf32>\n    %%product = arith.mulf %%wide, %%wide : tensor<16xf32>\n    %%vec = arith.truncf %%product : tensor<16xf32> to tensor<16xf16>/' %s > %t
+// RUN: enzymexlamlir-opt %t --enzyme-triton-opt="function=row zeroed-args=0 width-args=2 row-width=13 column-tiles=1 cuda-atomic-add=true" | FileCheck %s --check-prefix=PRODUCT --implicit-check-not=tt.atomic_rmw --implicit-check-not=tt.elementwise_inline_asm
+// RUN: sed 's/f16/bf16/g' %t | enzymexlamlir-opt --enzyme-triton-opt="function=row zeroed-args=0 width-args=2 row-width=13 column-tiles=1 cuda-atomic-add=true" | FileCheck %s --check-prefix=PRODUCT --implicit-check-not=tt.atomic_rmw --implicit-check-not=tt.elementwise_inline_asm
+// RUN: sed 's/arith.mulf/arith.addf/' %t | enzymexlamlir-opt --enzyme-triton-opt="function=row zeroed-args=0 width-args=2 row-width=13 column-tiles=1 cuda-atomic-add=true" | FileCheck %s --check-prefix=F16 --implicit-check-not=tt.atomic_rmw
 
 // A single column tile covers the row. The conditional contributes a
 // scalar to a runtime index in that row, or nothing on ignored rows.
@@ -45,6 +49,12 @@
 // F16: scf.if {{.*}} -> (f16, f16)
 // F16: tt.elementwise_inline_asm "add.rn.f16
 // F16: tt.store {{.*}} : tensor<16x!tt.ptr<f16>>
+// PRODUCT-LABEL: tt.func public @row(
+// PRODUCT: %[[DENSE:.*]] = arith.truncf
+// PRODUCT: %[[HIT:.*]] = arith.cmpi eq
+// PRODUCT: %[[DELTA:.*]] = arith.select %[[HIT]],
+// PRODUCT: %[[SUM:.*]] = arith.addf %[[DENSE]], %[[DELTA]]
+// PRODUCT: tt.store {{.*}}, %[[SUM]]
 // KEEP-LABEL: tt.func public @row(
 // KEEP-COUNT-2: tt.atomic_rmw
 module attributes {transform.with_named_sequence} {

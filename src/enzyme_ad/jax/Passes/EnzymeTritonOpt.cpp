@@ -1183,12 +1183,22 @@ private:
         addToZero(b, loc, updated.getResults().back(), zero, elem);
     Value amount = tt::SplatOp::create(b, loc, type, normalized);
     Value zeros = arith::ConstantOp::create(b, loc, b.getZeroAttr(type));
-    // Select the final result so the dense calculation does not wait for
-    // the target predicate. Other lanes still add to positive zero, which
-    // matters for signed zeros and subnormals.
-    Value hitSum = roundedAdd(b, loc, amount, dense.getVal(), elem);
-    Value missSum = addToZero(b, loc, dense.getVal(), zeros, elem);
-    Value sum = arith::SelectOp::create(b, loc, hit, hitSum, missSum);
+    Value sum;
+    // A promoted product has already rounded when it reaches this
+    // conversion. Select the scalar contribution first and let the
+    // backend use a packed add to normalize signed zero on other lanes.
+    auto rounded = dense.getVal().getDefiningOp<arith::TruncFOp>();
+    if (!elem.isF32() && rounded &&
+        rounded.getIn().getDefiningOp<arith::MulFOp>()) {
+      Value delta = arith::SelectOp::create(b, loc, hit, amount, zeros);
+      sum = arith::AddFOp::create(b, loc, dense.getVal(), delta);
+    } else {
+      // Otherwise keep the dense calculation independent of the predicate
+      // to reduce register pressure, and preserve the FP32 FTZ behavior.
+      Value hitSum = roundedAdd(b, loc, amount, dense.getVal(), elem);
+      Value missSum = addToZero(b, loc, dense.getVal(), zeros, elem);
+      sum = arith::SelectOp::create(b, loc, hit, hitSum, missSum);
+    }
     tt::StoreOp::create(b, loc, dense.getPtr(), sum, dense.getMask());
     b.eraseOp(dense);
     return success();
