@@ -1865,6 +1865,10 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     iteration-local pointer and mask are available. BF16 requires SM80
     or later.
 
+    With cuda-atomic-add, lower FP32 sums of unsigned i1 flags to integer
+    counts when all partial sums are exactly representable. This also
+    applies to the tie counts in maximum derivatives.
+
     For a write-only output whose outgoing shadow is explicitly dead, omit
     seed clears only if each clear follows a matching load and the seed reads
     are provably disjoint across sites, lanes and programs. Leave barriers

@@ -346,6 +346,52 @@ static bool reduces(tt::ReduceOp reduce, Value input, unsigned axis) {
          block.getTerminator()->getOperand(0) == combine.getResult();
 }
 
+// The derivative of a maximum counts tied lanes. Integer reductions can
+// use warp-wide instructions and keep the per-lane FP32 conversion out
+// of the reduction. Every partial sum is an integer between zero and
+// the row length, so the original FP32 sum is exact through 2^24 lanes.
+struct CountPredicates : OpRewritePattern<tt::ReduceOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(tt::ReduceOp op,
+                                PatternRewriter &b) const override {
+    if (op.getNumOperands() != 1 ||
+        !reduces<arith::AddFOp>(op, op.getOperand(0), op.getAxis()))
+      return failure();
+    auto flags = op.getOperand(0).getDefiningOp<arith::UIToFPOp>();
+    if (!flags)
+      return failure();
+    auto type = dyn_cast<RankedTensorType>(flags.getIn().getType());
+    if (!type || type.getEncoding() || !type.hasStaticShape() ||
+        !type.getElementType().isInteger(1) ||
+        !getElementTypeOrSelf(flags.getType()).isF32() ||
+        type.getDimSize(op.getAxis()) > (1 << 24))
+      return failure();
+
+    Location loc = op.getLoc();
+    Type i32 = b.getI32Type();
+    Value bits = arith::ExtUIOp::create(b, loc, type.clone(i32), flags.getIn());
+    auto sum = tt::ReduceOp::create(b, loc, ValueRange{bits}, op.getAxis());
+    sum->setAttrs(op->getAttrs());
+    {
+      OpBuilder::InsertionGuard guard(b);
+      auto *body = b.createBlock(&sum.getRegion(), {}, {i32, i32}, {loc, loc});
+      Value total = arith::AddIOp::create(b, loc, body->getArgument(0),
+                                          body->getArgument(1));
+      tt::ReduceReturnOp::create(b, loc, ValueRange{total});
+    }
+    // Delay any remaining FP32 conversion until after the reduction.
+    if (flags->getBlock() == op->getBlock() &&
+        llvm::all_of(flags->getUsers(), [&](Operation *user) {
+          return user == op || (user->getBlock() == op->getBlock() &&
+                                op->isBeforeInBlock(user));
+        }))
+      b.moveOpAfter(flags, op);
+    b.replaceOpWithNewOp<arith::UIToFPOp>(op, op->getResult(0).getType(),
+                                          sum->getResult(0));
+    return success();
+  }
+};
+
 // The dense row contract fixes pid_y for a single column tile. Expose
 // the common zero origin of the indexed target and the dense lanes.
 struct FoldSingleColumnId : OpRewritePattern<tt::GetProgramIdOp> {
@@ -2038,6 +2084,8 @@ static void specializeWideDivisors(tt::FuncOp fn, const Options &opts) {
 static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                             tt::FuncOp fn,
                                             const Options &options) {
+  if (options.cudaAtomicAdd)
+    patterns.add<CountPredicates>(patterns.getContext());
   patterns.add<CanonicalizePointerInduction, ReduceLoopRows>(
       patterns.getContext());
   if (options.foldExpandedSum)
