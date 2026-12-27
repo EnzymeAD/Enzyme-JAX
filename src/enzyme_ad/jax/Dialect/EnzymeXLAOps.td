@@ -1660,6 +1660,27 @@ def HypotOp: EnzymeXLA_Op<"math.hypot", [Pure, SameOperandsAndResultType, Elemen
   }];
 }
 
+def NextAfterOp: EnzymeXLA_Op<"math.next_after", [Pure, SameOperandsAndResultType, Elementwise]> {
+  let summary = "Next representable value after lhs in the direction of rhs";
+
+  let description = [{
+    Carries the semantics of C's `nextafter`: returns `rhs` if the operands are
+    equal, and NaN if either is NaN. An infinite `rhs` gives the next larger or
+    next smaller representable value.
+  }];
+
+  let arguments = (ins
+    FloatLike:$lhs,
+    FloatLike:$rhs
+  );
+
+  let results = (outs FloatLike:$result);
+
+  let assemblyFormat = [{
+    $lhs `,` $rhs attr-dict `:` type($result)
+  }];
+}
+
 def SincOp: EnzymeXLA_Op<"math.sinc", [Pure, SameOperandsAndResultType, Elementwise]> {
   let summary = "Computes the normalized sinc function (sin(pi * x) / (pi * x))";
 

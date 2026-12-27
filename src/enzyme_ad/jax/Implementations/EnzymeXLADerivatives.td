@@ -345,6 +345,9 @@ def : EnzymeXLADerivative<"RcpApproxFtzOp", (Op $x),
   ]
 >;
 
+// Inactive like chlo.next_after.
+def : EnzymeXLAInactiveOp<"NextAfterOp">;
+
 def CoscDerivTerm : SubRoutine<(Op $diffret, $x),
   (
     Select 

@@ -518,6 +518,65 @@ private:
   StringRef backend;
 };
 
+// Steps the bit pattern by one: away from zero it holds the magnitude in its
+// low bits, so adding one moves away from zero and subtracting one towards it.
+struct NextAfterOpLowering
+    : public ConvertOpToLLVMPattern<enzymexla::NextAfterOp> {
+  using ConvertOpToLLVMPattern<enzymexla::NextAfterOp>::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(enzymexla::NextAfterOp op, OpAdaptor transformed,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value x = transformed.getLhs(), y = transformed.getRhs();
+    auto type = dyn_cast<FloatType>(x.getType());
+    if (!type)
+      return rewriter.notifyMatchFailure(op, "expected a scalar float");
+
+    Location loc = op.getLoc();
+    unsigned width = type.getWidth();
+    Type bitsType = rewriter.getIntegerType(width);
+    auto intConstant = [&](const APInt &value) -> Value {
+      return LLVM::ConstantOp::create(rewriter, loc, bitsType,
+                                      rewriter.getIntegerAttr(bitsType, value));
+    };
+    auto fcmp = [&](LLVM::FCmpPredicate pred, Value lhs, Value rhs) -> Value {
+      return LLVM::FCmpOp::create(rewriter, loc, pred, lhs, rhs);
+    };
+    auto select = [&](Value cond, Value lhs, Value rhs) -> Value {
+      return LLVM::SelectOp::create(rewriter, loc, cond, lhs, rhs);
+    };
+
+    Value zero = LLVM::ConstantOp::create(rewriter, loc, type,
+                                          rewriter.getFloatAttr(type, 0.0));
+    Value one = intConstant(APInt(width, 1));
+    Value xBits = LLVM::BitcastOp::create(rewriter, loc, bitsType, x);
+    Value yBits = LLVM::BitcastOp::create(rewriter, loc, bitsType, y);
+
+    Value awayFromZero =
+        LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::eq,
+                             fcmp(LLVM::FCmpPredicate::olt, x, y),
+                             fcmp(LLVM::FCmpPredicate::ogt, x, zero));
+    Value step =
+        select(awayFromZero, one, intConstant(APInt::getAllOnes(width)));
+    Value stepped = LLVM::AddOp::create(rewriter, loc, xBits, step);
+
+    // From a zero of either sign, the next value is the smallest subnormal with
+    // the sign of y.
+    Value ySign = LLVM::AndOp::create(rewriter, loc, yBits,
+                                      intConstant(APInt::getSignMask(width)));
+    Value fromZero = LLVM::OrOp::create(rewriter, loc, ySign, one);
+    stepped =
+        select(fcmp(LLVM::FCmpPredicate::oeq, x, zero), fromZero, stepped);
+
+    Value result = LLVM::BitcastOp::create(rewriter, loc, type, stepped);
+    result = select(fcmp(LLVM::FCmpPredicate::oeq, x, y), y, result);
+    Value nan = LLVM::FAddOp::create(rewriter, loc, x, y);
+    rewriter.replaceOp(
+        op, select(fcmp(LLVM::FCmpPredicate::uno, x, y), nan, result));
+    return success();
+  }
+};
+
 struct Pointer2MemrefOpLowering
     : public ConvertOpToLLVMPattern<Pointer2MemrefOp> {
   using ConvertOpToLLVMPattern<Pointer2MemrefOp>::ConvertOpToLLVMPattern;
@@ -594,6 +653,7 @@ void populatePolygeistToLLVMConversionPatterns(LLVMTypeConverter &converter,
   patterns.add<Pointer2MemrefOpLowering>(converter);
   patterns.add<FMulAddOpLowering>(converter);
   patterns.add<RcpApproxFtzOpLowering>(converter, backend);
+  patterns.add<NextAfterOpLowering>(converter);
   // clang-format on
 }
 
@@ -5309,7 +5369,7 @@ struct ConvertPolygeistToLLVMPass
     configureOpenMPToLLVMConversionLegality(target, converter);
     target.addIllegalOp<scf::ForOp, scf::IfOp, scf::ParallelOp, scf::WhileOp,
                         scf::ExecuteRegionOp, func::FuncOp,
-                        enzymexla::RcpApproxFtzOp>();
+                        enzymexla::RcpApproxFtzOp, enzymexla::NextAfterOp>();
     target.addDynamicallyLegalDialect<LLVM::LLVMDialect>(areAllTypesConverted);
     target.addDynamicallyLegalOp<LLVM::GlobalOp>(
         [conv](LLVM::GlobalOp op) -> std::optional<bool> {

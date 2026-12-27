@@ -122,6 +122,8 @@ def : Pat<(SoftplusOp:$op $x),
 
 def : Pat<(LGammaOp $x), (CHLO_LgammaOp $x)>;
 
+def : Pat<(NextAfterOp $x, $y), (CHLO_NextAfterOp $x, $y)>;
+
 // ELU / SELU / CELU
 //
 // The exponential branch is evaluated on min(x, 0): the select discards it for
