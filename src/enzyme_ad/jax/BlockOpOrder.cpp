@@ -11,6 +11,8 @@
 #include "mlir/IR/Block.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/RegionKindInterface.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 
 #include <cassert>
 #include <iterator>
@@ -120,8 +122,61 @@ bool BlockOpOrder::rebalance(DenseMap<Operation *, uint64_t> &map,
   return false;
 }
 
+static bool isStablehloReduce(Operation *op) {
+  return op && op->getName().getStringRef() == "stablehlo.reduce";
+}
+
+static bool isReduceSliceLeafOp(Operation *op) {
+  StringRef name = op->getName().getStringRef();
+  return name == "stablehlo.slice" || name == "stablehlo.reduce" ||
+         name == "stablehlo.reshape";
+}
+
+void BlockOpOrder::invalidateReduceSliceCacheForOp(Operation *op) {
+  if (reduceSliceCache.empty())
+    return;
+
+  bool wasCached = reduceSliceCache.erase(op);
+  Operation *enclosingReduce =
+      isStablehloReduce(op->getParentOp()) ? op->getParentOp() : nullptr;
+  if (!wasCached && !enclosingReduce && !isReduceSliceLeafOp(op))
+    return;
+
+  SmallVector<std::pair<Operation *, unsigned>, 8> worklist;
+  SmallPtrSet<Operation *, 16> seen;
+  seen.insert(op);
+  if (wasCached)
+    worklist.push_back({op, 0});
+  else if (isReduceSliceLeafOp(op))
+    worklist.push_back({op, 1});
+  if (enclosingReduce && seen.insert(enclosingReduce).second)
+    worklist.push_back({enclosingReduce, 1});
+
+  while (!worklist.empty()) {
+    auto [cur, depth] = worklist.pop_back_val();
+    for (Operation *user : cur->getUsers()) {
+      if (reduceSliceCache.erase(user)) {
+        if (seen.insert(user).second)
+          worklist.push_back({user, 0});
+      } else if (depth > 0 && depth < 3 && isReduceSliceLeafOp(user)) {
+        if (seen.insert(user).second)
+          worklist.push_back({user, depth + 1});
+      }
+    }
+  }
+}
+
 void BlockOpOrder::notifyOperationInserted(Operation *op,
                                            OpBuilder::InsertPoint previous) {
+  if (!reduceSliceCache.empty()) {
+    if (Operation *parent = op->getParentOp(); isStablehloReduce(parent))
+      invalidateReduceSliceCacheForOp(parent);
+    if (previous.isSet()) {
+      if (Operation *prevParent = previous.getBlock()->getParentOp();
+          isStablehloReduce(prevParent))
+        invalidateReduceSliceCacheForOp(prevParent);
+    }
+  }
   if (orders.empty())
     return;
   Block *block = op->getBlock();
@@ -199,7 +254,12 @@ void BlockOpOrder::notifyOperationInserted(Operation *op,
     orders.erase(blockIt);
 }
 
+void BlockOpOrder::notifyOperationModified(Operation *op) {
+  invalidateReduceSliceCacheForOp(op);
+}
+
 void BlockOpOrder::notifyOperationErased(Operation *op) {
+  invalidateReduceSliceCacheForOp(op);
   if (orders.empty())
     return;
   if (Block *block = op->getBlock()) {
@@ -210,6 +270,15 @@ void BlockOpOrder::notifyOperationErased(Operation *op) {
 
 void BlockOpOrder::notifyBlockInserted(Block *block, Region *previous,
                                        Region::iterator previousIt) {
+  if (!reduceSliceCache.empty()) {
+    if (Operation *parent = block->getParentOp(); isStablehloReduce(parent))
+      invalidateReduceSliceCacheForOp(parent);
+    if (previous) {
+      if (Operation *prevParent = previous->getParentOp();
+          isStablehloReduce(prevParent))
+        invalidateReduceSliceCacheForOp(prevParent);
+    }
+  }
   // Freshly allocated blocks cannot reuse stale entries; blocks moved between
   // regions keep their internal operation order intact.
   if (!previous && !orders.empty())
@@ -217,6 +286,12 @@ void BlockOpOrder::notifyBlockInserted(Block *block, Region *previous,
 }
 
 void BlockOpOrder::notifyBlockErased(Block *block) {
+  if (!reduceSliceCache.empty()) {
+    if (Operation *parent = block->getParentOp(); isStablehloReduce(parent))
+      invalidateReduceSliceCacheForOp(parent);
+    for (Operation &op : *block)
+      invalidateReduceSliceCacheForOp(&op);
+  }
   if (!orders.empty())
     orders.erase(block);
 }

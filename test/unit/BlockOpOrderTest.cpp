@@ -690,4 +690,88 @@ TEST_F(BlockOpOrderTest, LargeBlockManyInsertions) {
   verifyChainOrder(order, block);
 }
 
+TEST_F(BlockOpOrderTest, ReduceSliceCacheInvalidation) {
+  context.allowUnregisteredDialects();
+  func::FuncOp func;
+  OwningOpRef<ModuleOp> module = createModuleWithFunc(func);
+  Block *block = &func.getBody().front();
+
+  IRRewriter rewriter(&context);
+  BlockOpOrder order;
+  rewriter.setListener(&order);
+  rewriter.setInsertionPoint(block->getTerminator());
+
+  Type i32 = rewriter.getI32Type();
+  auto createUnregistered = [&](StringRef name, ValueRange operands,
+                                unsigned numRegions = 0) {
+    OperationState state(loc, name);
+    state.addOperands(operands);
+    state.addTypes(i32);
+    for (unsigned i = 0; i < numRegions; ++i)
+      state.addRegion();
+    return rewriter.create(state);
+  };
+
+  Operation *src = createConst(rewriter, 0);
+  Operation *unrelated = createConst(rewriter, 1);
+  Operation *slice = createUnregistered("stablehlo.slice", {src->getResult(0)});
+  Operation *reduce =
+      createUnregistered("stablehlo.reduce", {slice->getResult(0)}, 1);
+  Block *reduceBody = rewriter.createBlock(&reduce->getRegion(0));
+  rewriter.setInsertionPoint(block->getTerminator());
+  Operation *reshape =
+      createUnregistered("stablehlo.reshape", {reduce->getResult(0)});
+  Operation *add1 = createUnregistered(
+      "stablehlo.add", {reshape->getResult(0), unrelated->getResult(0)});
+  Operation *add2 = createUnregistered(
+      "stablehlo.add", {add1->getResult(0), unrelated->getResult(0)});
+  Operation *otherAdd = createUnregistered(
+      "stablehlo.add", {unrelated->getResult(0), unrelated->getResult(0)});
+
+  auto populateCache = [&]() {
+    order.setReduceSliceSummary(add1, {add1, true});
+    order.setReduceSliceSummary(add2, {add1, true});
+    order.setReduceSliceSummary(otherAdd, {nullptr, true});
+  };
+
+  // Modifying an unrelated op preserves cached summaries.
+  populateCache();
+  rewriter.modifyOpInPlace(unrelated, [] {});
+  EXPECT_NE(order.lookupReduceSliceSummary(add1), nullptr);
+  EXPECT_NE(order.lookupReduceSliceSummary(add2), nullptr);
+  EXPECT_NE(order.lookupReduceSliceSummary(otherAdd), nullptr);
+
+  // Modifying `slice` propagates through slice -> reduce -> reshape -> add1 ->
+  // add2 without disturbing unrelated entries.
+  rewriter.modifyOpInPlace(slice, [] {});
+  EXPECT_EQ(order.lookupReduceSliceSummary(add1), nullptr);
+  EXPECT_EQ(order.lookupReduceSliceSummary(add2), nullptr);
+  EXPECT_NE(order.lookupReduceSliceSummary(otherAdd), nullptr);
+
+  // Inserting and erasing an op inside `stablehlo.reduce` invalidates its
+  // cached ancestors.
+  populateCache();
+  rewriter.setInsertionPointToStart(reduceBody);
+  Operation *bodyOp = createConst(rewriter, 42);
+  EXPECT_EQ(order.lookupReduceSliceSummary(add1), nullptr);
+  EXPECT_EQ(order.lookupReduceSliceSummary(add2), nullptr);
+  EXPECT_NE(order.lookupReduceSliceSummary(otherAdd), nullptr);
+
+  populateCache();
+  rewriter.eraseOp(bodyOp);
+  EXPECT_EQ(order.lookupReduceSliceSummary(add1), nullptr);
+  EXPECT_EQ(order.lookupReduceSliceSummary(add2), nullptr);
+  EXPECT_NE(order.lookupReduceSliceSummary(otherAdd), nullptr);
+
+  // Modifying a cached op invalidates it and its cached ancestors.
+  populateCache();
+  rewriter.modifyOpInPlace(add1, [] {});
+  EXPECT_EQ(order.lookupReduceSliceSummary(add1), nullptr);
+  EXPECT_EQ(order.lookupReduceSliceSummary(add2), nullptr);
+  EXPECT_NE(order.lookupReduceSliceSummary(otherAdd), nullptr);
+
+  order.clear();
+  EXPECT_EQ(order.lookupReduceSliceSummary(otherAdd), nullptr);
+}
+
 } // namespace
