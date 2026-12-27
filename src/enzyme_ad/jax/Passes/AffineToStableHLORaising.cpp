@@ -2283,6 +2283,20 @@ static FullSlicePartition partitionFullSliceGatherScatterDims(
   return part;
 }
 
+static bool areScalarI64Indices(RankedTensorType memTy,
+                                ArrayRef<int64_t> indexedDims,
+                                ValueRange indexedCols) {
+  for (size_t i = 0; i < indexedDims.size(); ++i) {
+    if (memTy.getDimSize(indexedDims[i]) <= 0)
+      return false;
+    auto idxTy = dyn_cast<RankedTensorType>(indexedCols[i].getType());
+    if (!idxTy || idxTy.getRank() != 0 ||
+        !idxTy.getElementType().isSignlessInteger(64))
+      return false;
+  }
+  return true;
+}
+
 static Value emitLoadAsGather(
     Location loc, Value mappedMemref, ValueRange lIndices, OpBuilder &builder,
     llvm::DenseMap<Value, affine::AffineValueMap> &maps, ParallelContext pc) {
@@ -2354,15 +2368,36 @@ emitStoreAsScatter(Location loc, Value update, Value input, ValueRange sIndices,
   FullSlicePartition part =
       partitionFullSliceGatherScatterDims(inputTy, sIndices, maps, pc.mask);
 
-  // Build the scatter indices the same way the gather path does: one grid axis
-  // per distinct induction variable, so an IV that indexes several memref
-  // dimensions reuses a single axis instead of forming a cartesian product.
+  // When unmasked, non-accumulating, inside non-empty parallel loops, and
+  // every remaining indexed dimension is a rank-0 scalar (all parallel axes
+  // are full-slice window dims), emit a dynamic_update_slice directly. Note:
+  // dynamic_update_slice clamps out-of-bounds indices whereas scatter drops
+  // them; requiring `!pc.mask` and non-empty parallel ranges restricts this to
+  // unconditionally executed stores where out-of-bounds access is UB.
+  bool hasEmptyParallelRange = false;
+  for (const InductionVariableRange &r : pc.ranges) {
+    if (r.getNumIters() == 0) {
+      hasEmptyParallelRange = true;
+      break;
+    }
+  }
   SmallVector<Value> ivs;
   SmallVector<int64_t> gridShape;
-  Value indices = buildGatherScatterIndices(loc, part.indexedCols, builder,
-                                            maps, ivs, gridShape, pc);
-  if (!indices)
-    return nullptr;
+  bool useScalarDynamicUpdateSlice =
+      !pc.mask && !accumulate && !hasEmptyParallelRange &&
+      !part.fullSliceDims.empty() &&
+      areScalarI64Indices(inputTy, part.indexedDims, part.indexedCols);
+  Value indices = nullptr;
+  if (!useScalarDynamicUpdateSlice) {
+    // Build the scatter indices the same way the gather path does: one grid
+    // axis per distinct induction variable, so an IV that indexes several
+    // memref dimensions reuses a single axis instead of forming a cartesian
+    // product.
+    indices = buildGatherScatterIndices(loc, part.indexedCols, builder, maps,
+                                        ivs, gridShape, pc);
+    if (!indices)
+      return nullptr;
+  }
 
   SmallVector<Value> totalIVs(ivs.begin(), ivs.end());
   totalIVs.append(part.fullSliceIVs.begin(), part.fullSliceIVs.end());
@@ -2520,6 +2555,24 @@ emitStoreAsScatter(Location loc, Value update, Value input, ValueRange sIndices,
   // dimensions and trailing axes are the full-slice update window dimensions.
   update = stablehlo::BroadcastInDimOpCreate(builder, loc, update, totalShape,
                                              broadcastDims);
+
+  if (useScalarDynamicUpdateSlice) {
+    auto i64ScalarTy = RankedTensorType::get({}, builder.getI64Type());
+    Value zero = stablehlo::ConstantOp::create(
+        builder, loc, i64ScalarTy,
+        SplatElementsAttr::get(i64ScalarTy, builder.getI64IntegerAttr(0)));
+    SmallVector<Value> startIndices(inputTy.getRank(), zero);
+    for (size_t i = 0; i < part.indexedDims.size(); ++i)
+      startIndices[part.indexedDims[i]] = part.indexedCols[i];
+    SmallVector<int64_t> sliceSizes(inputTy.getRank(), 1);
+    for (size_t i = 0; i < part.fullSliceDims.size(); ++i)
+      sliceSizes[part.fullSliceDims[i]] = part.fullSliceShape[i];
+    Value reshapedUpdate =
+        stablehlo::ReshapeOpCreate(builder, loc, update, sliceSizes);
+    return stablehlo::DynamicUpdateSliceOp::create(builder, loc, inputTy, input,
+                                                   reshapedUpdate, startIndices)
+        .getResult();
+  }
 
   if (pc.mask) {
     // Broadcast the mask from its IV-space to the update's grid shape. A
