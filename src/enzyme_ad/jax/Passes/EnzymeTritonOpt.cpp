@@ -436,8 +436,8 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
     } else {
       auto sites =
           enzyme::getTritonRevisitedUpdates(updates, arg, grid, constants);
-      if (!sites && fresh && cudaAtomicAdd && updates.size() >= 2)
-        return gatherShift(rewriter, arg, updates, elem);
+      if (!sites && cudaAtomicAdd && updates.size() >= 2)
+        return gatherShift(rewriter, arg, updates, elem, fresh);
       if (!sites)
         return failure();
       revisited = std::move(*sites);
@@ -510,7 +510,7 @@ private:
   // the addition at the destination.
   LogicalResult gatherSegment(PatternRewriter &b, BlockArgument dst,
                               tt::AtomicRMWOp home, tt::AtomicRMWOp site,
-                              Type elem) const {
+                              Type elem, bool fresh) const {
     if ((!elem.isBF16() && !elem.isF16()) || !site.getMask())
       return failure();
     auto trunc = site.getVal().getDefiningOp<arith::TruncFOp>();
@@ -593,9 +593,26 @@ private:
     if (select)
       map.map(select.getResult(), product);
     Value rounded = b.clone(*trunc, map)->getResult(0);
-    Value next = arith::SelectOp::create(b, loc, mask, rounded, zero);
-    Value here = addToZero(b, loc, home.getVal(), zero, elem);
-    Value sum = roundedAdd(b, loc, here, next, elem);
+    Value sum;
+    if (fresh) {
+      Value next = arith::SelectOp::create(b, loc, mask, rounded, zero);
+      Value here = addToZero(b, loc, home.getVal(), zero, elem);
+      sum = roundedAdd(b, loc, here, next, elem);
+    } else {
+      Value old = tt::LoadOp::create(b, loc, home.getPtr(), home.getMask(),
+                                     home.getMask() ? zero : Value());
+      // Accumulating into an existing gradient requires two rounded
+      // additions in a valid order. Keep the order of the source sites.
+      // An absent update must leave negative zero untouched.
+      auto addNext = [&](Value acc) {
+        Value added = roundedAdd(b, loc, acc, rounded, elem);
+        return arith::SelectOp::create(b, loc, mask, added, acc);
+      };
+      if (last == home)
+        sum = roundedAdd(b, loc, addNext(old), home.getVal(), elem);
+      else
+        sum = addNext(roundedAdd(b, loc, old, home.getVal(), elem));
+    }
     tt::StoreOp::create(b, loc, home.getPtr(), sum, home.getMask());
     b.eraseOp(site);
     b.eraseOp(home);
@@ -656,14 +673,18 @@ private:
   // Prove every shifted site before changing any of them. Keep the IR
   // order of the shifted terms independent of pointer use-list order.
   LogicalResult gatherShift(PatternRewriter &b, BlockArgument dst,
-                            MutableArrayRef<tt::AtomicRMWOp> updates,
-                            Type elem) const {
+                            MutableArrayRef<tt::AtomicRMWOp> updates, Type elem,
+                            bool fresh) const {
     // Two masked sites may share the exact same tail predicate.
     if (updates.size() == 2 && updates[0]->getBlock() == dst.getOwner() &&
         updates[1]->getBlock() == dst.getOwner() &&
-        (succeeded(gatherSegment(b, dst, updates[0], updates[1], elem)) ||
-         succeeded(gatherSegment(b, dst, updates[1], updates[0], elem))))
+        (succeeded(
+             gatherSegment(b, dst, updates[0], updates[1], elem, fresh)) ||
+         succeeded(gatherSegment(b, dst, updates[1], updates[0], elem, fresh))))
       return success();
+    // Other shifted gathers combine contributions starting at zero.
+    if (!fresh)
+      return failure();
     tt::AtomicRMWOp home;
     for (auto site : updates) {
       if (site->getBlock() != dst.getOwner())

@@ -1,7 +1,9 @@
 // REQUIRES: triton
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=mix gradient-args=0,1 gradient-grid=3,1,1 zeroed-args=0 cuda-atomic-add=true" | FileCheck %s --check-prefix=GATHER --implicit-check-not=tt.atomic_rmw
 // RUN: sed 's/bf16/f16/g' %s | enzymexlamlir-opt --enzyme-triton-opt="function=mix gradient-args=0,1 gradient-grid=3,1,1 zeroed-args=0 cuda-atomic-add=true" | FileCheck %s --check-prefix=GATHER --implicit-check-not=tt.atomic_rmw
-// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=mix gradient-args=0,1 gradient-grid=3,1,1 cuda-atomic-add=true" | FileCheck %s --check-prefix=KEEP
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=mix gradient-args=0,1 gradient-grid=3,1,1 cuda-atomic-add=true" | FileCheck %s --check-prefix=ACC --implicit-check-not=tt.atomic_rmw
+// RUN: sed -e '/^    %%a = tt.atomic_rmw/{h;d;}' -e '/^    %%b = tt.atomic_rmw/G' %s | enzymexlamlir-opt --enzyme-triton-opt="function=mix gradient-args=0,1 gradient-grid=3,1,1 cuda-atomic-add=true" | FileCheck %s --check-prefix=REVERSE --implicit-check-not=tt.atomic_rmw
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=mix gradient-args=0,1 gradient-grid=3,1,1" | FileCheck %s --check-prefix=KEEP
 // RUN: sed 's/tt.addptr %w, %feature/tt.addptr %w, %local/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=mix gradient-args=0,1 gradient-grid=3,1,1 zeroed-args=0 cuda-atomic-add=true" | FileCheck %s --check-prefix=KEEP
 // RUN: sed 's/slt, %local, %width/slt, %local, %eight/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=mix gradient-args=0,1 gradient-grid=3,1,1 zeroed-args=0 cuda-atomic-add=true" | FileCheck %s --check-prefix=KEEP
 // RUN: sed 's/arith.select %first, %zero, %mul/arith.select %valid, %zero, %mul/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=mix gradient-args=0,1 gradient-grid=3,1,1 zeroed-args=0 cuda-atomic-add=true" | FileCheck %s --check-prefix=KEEP
@@ -24,6 +26,25 @@
 // GATHER: arith.truncf
 // GATHER: tt.elementwise_inline_asm
 // GATHER: tt.store
+// Load the old gradient and round each addition in source order. Skip
+// the absent contribution instead of adding zero to a negative zero.
+// ACC-LABEL: tt.func public @mix(
+// ACC-NOT: enzyme.written_elements
+// ACC: %[[SEED:.*]] = tt.load
+// ACC: %[[SHIFT:.*]] = arith.truncf
+// ACC: %[[OLD:.*]] = tt.load %[[PTR:[a-zA-Z0-9_]+]] :
+// ACC: %[[ADD:.*]] = tt.elementwise_inline_asm {{.*}} %[[OLD]], %[[SHIFT]] :
+// ACC: %[[NEXT:.*]] = arith.select {{.*}}, %[[ADD]], %[[OLD]] :
+// ACC: %[[OUT:.*]] = tt.elementwise_inline_asm {{.*}} %[[NEXT]], %[[SEED]] :
+// ACC: tt.store %[[PTR]], %[[OUT]]
+// REVERSE-LABEL: tt.func public @mix(
+// REVERSE: %[[SEED:.*]] = tt.load
+// REVERSE: %[[SHIFT:.*]] = arith.truncf
+// REVERSE: %[[OLD:.*]] = tt.load %[[PTR:[a-zA-Z0-9_]+]] :
+// REVERSE: %[[HERE:.*]] = tt.elementwise_inline_asm {{.*}} %[[OLD]], %[[SEED]] :
+// REVERSE: %[[ADD:.*]] = tt.elementwise_inline_asm {{.*}} %[[HERE]], %[[SHIFT]] :
+// REVERSE: %[[OUT:.*]] = arith.select {{.*}}, %[[ADD]], %[[HERE]] :
+// REVERSE: tt.store %[[PTR]], %[[OUT]]
 // KEEP-LABEL: tt.func public @mix(
 // KEEP-COUNT-2: tt.atomic_rmw
 module {

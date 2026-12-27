@@ -1877,6 +1877,9 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     a dense prefix of owners, the exact shifted domain and equal coefficient
     addresses at both ends. Gather only within the same segment and active
     prefix. Preserve the rounding of the shifted product before addition.
+    This case also supports accumulating into an existing CUDA gradient.
+    Load the previous value at its owner and round each active addition
+    in source order, skipping the shifted addition at a segment boundary.
 
     Multiple shifted FP32 products require reassociation and a coefficient
     that is broadcast along the shift and invariant across those programs.

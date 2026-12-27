@@ -1,4 +1,5 @@
 // REQUIRES: triton
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=mix gradient-args=0,1 gradient-grid=4,1,1 cuda-atomic-add=true" | FileCheck %s --check-prefix=ACC --implicit-check-not=tt.atomic_rmw
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=mix gradient-args=0,1 gradient-grid=4,1,1 zeroed-args=0 cuda-atomic-add=true" | FileCheck %s --implicit-check-not=tt.atomic_rmw
 // RUN: sed 's/slt, %%i, %%limit/sgt, %%i, %%limit/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=mix gradient-args=0,1 gradient-grid=4,1,1 zeroed-args=0 cuda-atomic-add=true" | FileCheck %s --check-prefix=KEEP
 // RUN: sed 's/tt.load %%dy, %%mask/tt.load %%dy, %%other/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=mix gradient-args=0,1 gradient-grid=4,1,1 zeroed-args=0 cuda-atomic-add=true" | FileCheck %s --check-prefix=KEEP
@@ -15,6 +16,12 @@
 // CHECK: arith.remsi
 // CHECK: tt.load
 // CHECK: tt.store
+// ACC-LABEL: tt.func public @mix(
+// ACC-NOT: enzyme.written_elements
+// ACC: arith.truncf
+// ACC: %[[OLD:.*]] = tt.load %[[PTR:[a-zA-Z0-9_]+]], %[[MASK:[a-zA-Z0-9_]+]], %{{.*}} :
+// ACC-COUNT-2: tt.elementwise_inline_asm
+// ACC: tt.store %[[PTR]], %{{.*}}, %[[MASK]] :
 // KEEP-LABEL: tt.func public @mix(
 // KEEP-COUNT-2: tt.atomic_rmw
 module {
