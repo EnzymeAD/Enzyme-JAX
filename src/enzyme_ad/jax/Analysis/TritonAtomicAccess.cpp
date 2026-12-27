@@ -27,11 +27,15 @@ namespace {
 struct LoopAxis {
   Value iv;
   int64_t lower, step, count;
+  arith::MinSIOp clipped = {};
+  Value upper = {};
+  int64_t limit = 0;
 };
 class TileAccess {
   isl::space space;
   isl::set box;
   SmallVector<unsigned> lanes;
+  SmallVector<std::pair<Value, isl::aff>> limits;
   ArrayRef<LoopAxis> loops;
   const DenseMap<Value, int64_t> &constants;
   // Do not recursively expand an unbounded DAG of shared expressions.
@@ -88,11 +92,19 @@ class TileAccess {
     unsigned bits = ty.isInteger(64) ? 64 : 32;
     if (auto it = constants.find(v); it != constants.end())
       return isl::aff::zero_on_domain(space).add_constant(it->second);
+    for (auto &[upper, limit] : limits)
+      if (v == upper)
+        return limit;
     if (v == remappedIV)
       return oldIV;
-    for (auto [i, loop] : llvm::enumerate(loops))
+    for (auto [i, loop] : llvm::enumerate(loops)) {
       if (v == loop.iv)
         return variable(3 + i).scale(loop.step).add_constant(loop.lower);
+      // Reverse addresses can reuse an expensive bound many times.
+      // Reuse its exact value without spending the expression budget again.
+      if (v == loop.upper && !loop.clipped)
+        return isl::aff::zero_on_domain(space).add_constant(loop.limit);
+    }
     APInt c;
     if (matchPattern(v, m_ConstantInt(&c))) {
       if (!c.isSignedIntN(bits))
@@ -225,7 +237,12 @@ class TileAccess {
 public:
   TileAccess(isl::ctx ctx, ArrayRef<int64_t> grid, ArrayRef<LoopAxis> loops,
              ArrayRef<int64_t> shape, const DenseMap<Value, int64_t> &constants)
-      : space(ctx, 0, grid.size() + loops.size() + shape.size()),
+      : space(ctx, 0,
+              grid.size() + loops.size() + shape.size() +
+                  llvm::count_if(loops,
+                                 [](const LoopAxis &axis) {
+                                   return static_cast<bool>(axis.clipped);
+                                 })),
         box(isl::set::universe(space)), loops(loops), constants(constants) {
     SmallVector<int64_t> bounds(grid);
     for (auto &loop : loops)
@@ -237,12 +254,39 @@ public:
       if (i >= grid.size() + loops.size())
         lanes.push_back(i);
     }
+
+    // A final chunk can have fewer iterations than its neighbors. Give
+    // each clipped upper bound a coordinate determined by the program and
+    // outer loops. Both the iteration domain and reverse addresses such as
+    // upper - 1 - iv must use the same value. Counting the entire cap would
+    // also be unsound for the full-write proof.
+    for (auto &axis : llvm::reverse(loops)) {
+      auto min = axis.clipped;
+      if (!min)
+        continue;
+      auto a = index(min.getLhs(), {});
+      auto b = index(min.getRhs(), {});
+      auto limit = variable(bounds.size() + limits.size());
+      auto iv = index(axis.iv, {});
+      if (a.is_null() || b.is_null() || iv.is_null()) {
+        box = {};
+        return;
+      }
+      auto left = limit.eq_set(a).intersect(a.le_set(b));
+      auto right = limit.eq_set(b).intersect(b.lt_set(a));
+      box = box.intersect(left.unite(right)).intersect(iv.lt_set(limit));
+      if (box.is_null())
+        return;
+      limits.emplace_back(min.getResult(), limit);
+    }
   }
 
   // Only replace a predicate if it has the same value for every program,
   // iteration and lane. An unknown conjunct can be ignored for checking
   // conflicts, but never for removing a bounds check.
   std::optional<bool> constantMask(Value mask) {
+    if (box.is_null())
+      return std::nullopt;
     auto domain = active(mask, lanes);
     if (domain.is_null() || !exactMask)
       return std::nullopt;
@@ -268,6 +312,8 @@ public:
 
   template <typename Op>
   isl::map writes(Op op, Value base, bool requireExact = false) {
+    if (box.is_null())
+      return {};
     isl::aff offset = isl::aff::zero_on_domain(space);
     Value ptr = op.getPtr();
     auto axes = lanes;
@@ -357,7 +403,7 @@ public:
 
 static std::optional<SmallVector<LoopAxis>>
 getLoopAxes(isl::ctx ctx, Operation *op, Block *entry, ArrayRef<int64_t> grid,
-            const DenseMap<Value, int64_t> &constants) {
+            const DenseMap<Value, int64_t> &constants, bool allowClipped) {
   SmallVector<LoopAxis> loops;
   for (Block *block = op->getBlock(); block != entry;) {
     auto loop = dyn_cast<scf::ForOp>(block->getParentOp());
@@ -368,6 +414,15 @@ getLoopAxes(isl::ctx ctx, Operation *op, Block *entry, ArrayRef<int64_t> grid,
     if (!ub && !constants.empty())
       ub = TileAccess(ctx, grid, {}, {}, constants)
                .constantBound(loop.getUpperBound());
+    arith::MinSIOp clipped;
+    if (!ub && allowClipped) {
+      clipped = loop.getUpperBound().getDefiningOp<arith::MinSIOp>();
+      if (!clipped)
+        return std::nullopt;
+      ub = getConstantIntValue(clipped.getRhs());
+      if (!ub)
+        ub = getConstantIntValue(clipped.getLhs());
+    }
     auto step = getConstantIntValue(loop.getStep());
     if (!lb || !ub || !step || *lb < 0 || *ub <= *lb || *ub > INT32_MAX ||
         *step <= 0 || *step > INT32_MAX)
@@ -378,7 +433,8 @@ getLoopAxes(isl::ctx ctx, Operation *op, Block *entry, ArrayRef<int64_t> grid,
         ((!iv.getType().isInteger(32) && !iv.getType().isIndex()) ||
          *lb + count * *step > INT32_MAX))
       return std::nullopt;
-    loops.push_back({iv, *lb, *step, count});
+    loops.push_back(
+        {iv, *lb, *step, count, clipped, loop.getUpperBound(), *ub});
     block = loop->getBlock();
   }
   return loops;
@@ -398,7 +454,8 @@ static isl::map getWrites(isl::ctx ctx, Op op, BlockArgument base,
   } else if (!isa<tt::PointerType>(op.getPtr().getType())) {
     return {};
   }
-  auto loops = getLoopAxes(ctx, op, base.getOwner(), grid, constants);
+  auto loops = getLoopAxes(ctx, op, base.getOwner(), grid, constants,
+                           /*allowClipped=*/true);
   if (!loops)
     return {};
   return TileAccess(ctx, grid, *loops, shape, constants).writes(op, base);
@@ -716,8 +773,10 @@ mlir::enzyme::getTritonConstantMasks(tt::FuncOp fn, ArrayRef<int64_t> grid,
     } else if (!cmp.getType().isInteger(1)) {
       return;
     }
-    auto loops =
-        getLoopAxes(ctx.get(), cmp, &fn.getBody().front(), grid, constants);
+    // Avoid constructing a piecewise domain for every comparison.
+    // Reserve that proof for ownership and full-write queries.
+    auto loops = getLoopAxes(ctx.get(), cmp, &fn.getBody().front(), grid,
+                             constants, /*allowClipped=*/false);
     if (!loops)
       return;
     TileAccess access(ctx.get(), grid, *loops, shape, constants);
