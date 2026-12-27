@@ -318,6 +318,20 @@ static void removeDeadSeedClears(BlockArgument seed, ArrayRef<int64_t> grid,
       clear.erase();
 }
 
+template <class Combiner>
+static bool reduces(tt::ReduceOp reduce, Value input, unsigned axis) {
+  if (!reduce || reduce.getNumOperands() != 1 ||
+      reduce.getOperand(0) != input || reduce.getAxis() != axis ||
+      reduce.getNumResults() != 1)
+    return false;
+  Block &block = reduce.getRegion().front();
+  auto combine = dyn_cast<Combiner>(block.front());
+  return block.getOperations().size() == 2 && combine &&
+         combine.getLhs() == block.getArgument(0) &&
+         combine.getRhs() == block.getArgument(1) &&
+         block.getTerminator()->getOperand(0) == combine.getResult();
+}
+
 // Prove all updates to a gradient together, before changing any of them.
 // Keep the specialized row proof for dynamic strides known at launch.
 struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
@@ -385,8 +399,8 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
     } else {
       auto sites =
           enzyme::getTritonRevisitedUpdates(updates, arg, grid, constants);
-      if (!sites && fresh && cudaAtomicAdd && updates.size() == 2)
-        return gatherShift(rewriter, arg, updates[0], updates[1], elem);
+      if (!sites && fresh && cudaAtomicAdd && updates.size() >= 2)
+        return gatherShift(rewriter, arg, updates, elem);
       if (!sites)
         return failure();
       revisited = std::move(*sites);
@@ -412,34 +426,151 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
   }
 
 private:
-  // dx[t] += local(t), dx[t-k] += seed[t]  ->  dx[t] = local(t) + seed[t+k].
-  // A tile can read across program boundaries only from a disjoint input
-  // with no writes, including no consumption of the incoming adjoint.
-  LogicalResult gatherShift(PatternRewriter &b, BlockArgument dst,
-                            tt::AtomicRMWOp home, tt::AtomicRMWOp shifted,
-                            Type elem) const {
-    if (home.getMask())
-      std::swap(home, shifted);
-    auto load = shifted.getVal().getDefiningOp<tt::LoadOp>();
-    if (!load || load.getIsVolatile() || !shifted.getMask() ||
-        home->getBlock() != dst.getOwner() ||
-        shifted->getBlock() != dst.getOwner() ||
-        load->getBlock() != dst.getOwner())
-      return failure();
+  // A coefficient carried over from another program must agree at both
+  // sites. The address proof preserves all lanes outside the shift axis.
+  static bool invariantFactor(Value value, Block *entry, unsigned axis,
+                              DenseSet<Operation *> &seen) {
+    if (auto arg = dyn_cast<BlockArgument>(value))
+      return arg.getOwner() == entry;
+    Operation *op = value.getDefiningOp();
+    if (op->getBlock() != entry)
+      return false;
+    if (!seen.insert(op).second)
+      return true;
+    if (auto pid = dyn_cast<tt::GetProgramIdOp>(op))
+      return static_cast<unsigned>(pid.getAxis()) != axis;
+    if (auto load = dyn_cast<tt::LoadOp>(op)) {
+      if (load.getIsVolatile() || (load.getMask() && !load.getOther()) ||
+          findInvalidUse<tt::LoadOp>(pointerRoot(load.getPtr())))
+        return false;
+    } else if (auto sum = dyn_cast<tt::ReduceOp>(op)) {
+      if (sum.getNumOperands() != 1 ||
+          !reduces<arith::AddFOp>(sum, sum.getOperand(0), sum.getAxis()))
+        return false;
+    } else if (!isa<tt::AddPtrOp, tt::SplatOp, tt::BroadcastOp,
+                    tt::ExpandDimsOp, tt::MakeRangeOp, tt::GetNumProgramsOp>(
+                   op) &&
+               !isa<arith::ArithDialect>(op->getDialect()))
+      return false;
+    return llvm::all_of(op->getOperands(), [&](Value v) {
+      return invariantFactor(v, entry, axis, seen);
+    });
+  }
+
+  struct Gather {
+    tt::LoadOp load;
+    arith::ExtFOp extend;
+    arith::MulFOp product;
+    enzyme::TritonShiftedLoad plan;
+  };
+
+  std::optional<Gather> matchShift(BlockArgument dst, tt::AtomicRMWOp home,
+                                   tt::AtomicRMWOp site,
+                                   bool allowUnweighted) const {
+    Value value = site.getVal();
+    auto mul = value.getDefiningOp<arith::MulFOp>();
+    tt::BroadcastOp weight;
+    if (mul) {
+      if (!getElementTypeOrSelf(value).isF32() ||
+          !arith::bitEnumContainsAll(mul.getFastmath(),
+                                     arith::FastMathFlags::reassoc))
+        return std::nullopt;
+      weight = mul.getRhs().getDefiningOp<tt::BroadcastOp>();
+      value = mul.getLhs();
+      if (!weight) {
+        weight = mul.getLhs().getDefiningOp<tt::BroadcastOp>();
+        value = mul.getRhs();
+      }
+      if (!weight)
+        return std::nullopt;
+    } else if (!allowUnweighted)
+      return std::nullopt;
+    auto ext = value.getDefiningOp<arith::ExtFOp>();
+    auto load = (ext ? ext.getIn() : value).getDefiningOp<tt::LoadOp>();
+    if (!load || load.getIsVolatile() || load->getBlock() != dst.getOwner())
+      return std::nullopt;
     auto src = kernelArgument(load.getPtr(), function);
     if (!src || src == dst ||
         !llvm::is_contained(gradients, src.getArgNumber()) ||
         findInvalidUse<tt::LoadOp>(src))
-      return failure();
-    auto plan = enzyme::getTritonShiftedLoad(home, shifted, load, dst, src,
-                                             grid, constants);
-    if (!plan)
+      return std::nullopt;
+    auto plan = enzyme::getTritonShiftedLoad(home, site, load, dst, src, grid,
+                                             constants);
+    if (!plan || (!mul && plan->keepAtomic))
+      return std::nullopt;
+    if (weight) {
+      DenseSet<Operation *> seen;
+      if (weight.getSrc().getType().getDimSize(plan->laneAxis) != 1 ||
+          !invariantFactor(weight, dst.getOwner(), plan->programAxis, seen))
+        return std::nullopt;
+    }
+    return Gather{load, ext, mul, *plan};
+  }
+
+  // Reindex each dx[t-k] += dy[t] * weight[k] at the writer of dx[t].
+  // Prove every shifted site before changing any of them. Keep the IR
+  // order of the shifted terms independent of pointer use-list order.
+  LogicalResult gatherShift(PatternRewriter &b, BlockArgument dst,
+                            MutableArrayRef<tt::AtomicRMWOp> updates,
+                            Type elem) const {
+    tt::AtomicRMWOp home;
+    for (auto site : updates) {
+      if (site->getBlock() != dst.getOwner())
+        return failure();
+      if (!site.getMask()) {
+        if (home)
+          return failure();
+        home = site;
+      }
+    }
+    if (!home)
       return failure();
 
-    b.setInsertionPoint(home->isBeforeInBlock(shifted) ? shifted : home);
-    Location loc = shifted.getLoc();
+    llvm::sort(updates, [](auto x, auto y) { return x->isBeforeInBlock(y); });
+    SmallVector<Gather> gathers;
+    for (auto site : updates) {
+      if (site == home)
+        continue;
+      auto g =
+          matchShift(dst, home, site, /*allowUnweighted=*/updates.size() == 2);
+      if (!g)
+        return failure();
+      gathers.push_back(*g);
+    }
+
+    // Every potential writer must be disjoint from immutable coefficients.
+    if (llvm::any_of(gathers, [](const Gather &g) { return bool(g.product); }))
+      for (auto arg : dst.getOwner()->getArguments())
+        if (isa<tt::PointerType>(arg.getType()) &&
+            !llvm::is_contained(gradients, arg.getArgNumber()) &&
+            findInvalidUse<tt::LoadOp>(arg))
+          return failure();
+
+    auto last = updates.back();
+    b.setInsertionPoint(last);
+    Location loc = last.getLoc();
+    Value zero = arith::ConstantOp::create(
+        b, loc, b.getZeroAttr(home.getVal().getType()));
+    Value sum = addToZero(b, loc, home.getVal(), zero, elem);
+    for (auto &g : gathers)
+      sum = roundedAdd(b, loc, sum, gatherValue(b, loc, g, zero), elem);
+    if (llvm::any_of(gathers,
+                     [](const Gather &g) { return g.plan.keepAtomic; }))
+      tt::AtomicRMWOp::create(b, loc, sum.getType(), home.getAtomicRmwOp(),
+                              home.getPtr(), sum, Value(), home.getSem(),
+                              home.getScope());
+    else
+      tt::StoreOp::create(b, loc, home.getPtr(), sum, Value());
+    for (auto update : updates)
+      b.eraseOp(update);
+    return success();
+  }
+
+  static Value gatherValue(PatternRewriter &b, Location loc, Gather &g,
+                           Value zero) {
+    auto &[load, extend, product, plan] = g;
     auto type = cast<RankedTensorType>(load.getType());
-    int64_t width = type.getDimSize(plan->laneAxis);
+    int64_t width = type.getDimSize(plan.laneAxis);
     auto lanes = RankedTensorType::get({width}, b.getI32Type());
     auto splat = [&](RankedTensorType t, int32_t value) {
       return arith::ConstantOp::create(
@@ -447,33 +578,35 @@ private:
     };
     // The last program has only the local prefix of the tile. Use the
     // actual grid size, since the specialization records an upper bound.
-    Value p = tt::GetProgramIdOp::create(b, loc, plan->programAxis);
-    Value n = tt::GetNumProgramsOp::create(b, loc, plan->programAxis);
+    Value p = tt::GetProgramIdOp::create(b, loc, plan.programAxis);
+    Value n = tt::GetNumProgramsOp::create(b, loc, plan.programAxis);
     Value one = arith::ConstantIntOp::create(b, loc, 1, 32);
     Value last = arith::SubIOp::create(b, loc, n, one);
     Value earlier =
         arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt, p, last);
     Value lane = tt::MakeRangeOp::create(b, loc, lanes, 0, width);
     Value local = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt, lane,
-                                        splat(lanes, plan->cutoff));
+                                        splat(lanes, plan.cutoff));
     Value full = tt::SplatOp::create(b, loc, local.getType(), earlier);
     Value mask = arith::OrIOp::create(b, loc, full, local);
     for (unsigned i = 0; i < type.getRank(); ++i)
-      if (i != plan->laneAxis)
+      if (i != plan.laneAxis)
         mask = tt::ExpandDimsOp::create(b, loc, mask, i);
     if (type.getRank() > 1)
       mask = tt::BroadcastOp::create(b, loc, type.clone(b.getI1Type()), mask);
     Value ptr =
         tt::AddPtrOp::create(b, loc, load.getPtr().getType(), load.getPtr(),
-                             splat(type.clone(b.getI32Type()), plan->offset));
-    Value zero = arith::ConstantOp::create(b, loc, b.getZeroAttr(type));
-    Value other = tt::LoadOp::create(b, loc, ptr, mask, zero);
-    Value own = addToZero(b, loc, home.getVal(), zero, elem);
-    Value sum = roundedAdd(b, loc, own, other, elem);
-    tt::StoreOp::create(b, loc, home.getPtr(), sum, Value());
-    b.eraseOp(shifted);
-    b.eraseOp(home);
-    return success();
+                             splat(type.clone(b.getI32Type()), plan.offset));
+    Value pad = arith::ConstantOp::create(b, loc, b.getZeroAttr(type));
+    Value other = tt::LoadOp::create(b, loc, ptr, mask, pad);
+    IRMapping map;
+    map.map(load.getResult(), other);
+    if (extend)
+      other = b.clone(*extend, map)->getResult(0);
+    if (!product)
+      return other;
+    Value scaled = b.clone(*product, map)->getResult(0);
+    return arith::SelectOp::create(b, loc, mask, scaled, zero);
   }
 
   // A broadcast repeats one gradient address along an entire tile axis.
@@ -937,19 +1070,6 @@ static Value unbroadcast(Value value, unsigned &axis, bool exclusive) {
   return expand.getSrc();
 }
 
-template <class Combiner>
-static bool reduces(tt::ReduceOp reduce, Value input, unsigned axis) {
-  if (!reduce || reduce.getNumOperands() != 1 ||
-      reduce.getOperand(0) != input || reduce.getAxis() != axis ||
-      reduce.getNumResults() != 1)
-    return false;
-  Block &block = reduce.getRegion().front();
-  auto combine = dyn_cast<Combiner>(block.front());
-  return block.getOperations().size() == 2 && combine &&
-         combine.getLhs() == block.getArgument(0) &&
-         combine.getRhs() == block.getArgument(1) &&
-         block.getTerminator()->getOperand(0) == combine.getResult();
-}
 
 } // namespace
 

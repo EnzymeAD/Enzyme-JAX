@@ -249,7 +249,7 @@ public:
   }
 
   template <typename Op>
-  isl::map writes(Op op, BlockArgument base, bool requireExact = false) {
+  isl::map writes(Op op, Value base, bool requireExact = false) {
     isl::aff offset = isl::aff::zero_on_domain(space);
     Value ptr = op.getPtr();
     auto axes = lanes;
@@ -456,9 +456,10 @@ mlir::enzyme::getTritonShiftedLoad(tt::AtomicRMWOp owner,
                                    ArrayRef<int64_t> gradientConstants) {
   auto type = dyn_cast<RankedTensorType>(owner.getVal().getType());
   DenseMap<Value, int64_t> constants;
-  if (!type || !type.hasStaticShape() || type.getEncoding() ||
-      shifted.getVal() != load.getResult() || load.getType() != type ||
-      owner.getMask() || load.getMask() ||
+  auto loadType = dyn_cast<RankedTensorType>(load.getType());
+  if (!type || !type.hasStaticShape() || type.getEncoding() || !loadType ||
+      loadType.getEncoding() || loadType.getShape() != type.getShape() ||
+      shifted.getVal().getType() != type || owner.getMask() || load.getMask() ||
       !getLaunchConstants(destination, grid, gradientConstants, constants))
     return std::nullopt;
   std::unique_ptr<isl_ctx, decltype(&isl_ctx_free)> ctx(isl_ctx_alloc(),
@@ -467,12 +468,48 @@ mlir::enzyme::getTritonShiftedLoad(tt::AtomicRMWOp owner,
     return std::nullopt;
   isl_options_set_on_error(ctx.get(), ISL_ON_ERROR_CONTINUE);
   isl_ctx_set_max_operations(ctx.get(), 100000);
-  auto access = [&](auto op, BlockArgument base) {
-    return TileAccess(ctx.get(), grid, {}, type.getShape(), constants)
-        .writes(op, base, /*requireExact=*/true);
+  // A common batch base can include an unknown runtime stride. Compare
+  // offsets relative to it, preserving the batch id as an extra coordinate.
+  // This proves ownership within each batch only, so keep a final atomic.
+  Value base = destination;
+  std::optional<unsigned> batch;
+  Value ptr = owner.getPtr();
+  while (isa<RankedTensorType>(ptr.getType())) {
+    auto *op = ptr.getDefiningOp();
+    if (!op ||
+        !isa<tt::SplatOp, tt::AddPtrOp, tt::BroadcastOp, tt::ExpandDimsOp>(op))
+      return std::nullopt;
+    ptr = op->getOperand(0);
+  }
+  if (auto add = ptr.getDefiningOp<tt::AddPtrOp>();
+      add && add.getPtr() == destination) {
+    auto scalar = [](Value v) {
+      if (auto ext = v.getDefiningOp<arith::ExtSIOp>())
+        return ext.getIn();
+      return v;
+    };
+    if (auto mul = add.getOffset().getDefiningOp<arith::MulIOp>())
+      for (unsigned i : {0u, 1u}) {
+        auto pid =
+            scalar(mul->getOperand(i)).getDefiningOp<tt::GetProgramIdOp>();
+        auto stride = dyn_cast<BlockArgument>(scalar(mul->getOperand(1 - i)));
+        if (pid && stride && stride.getOwner() == destination.getOwner() &&
+            !constants.count(stride)) {
+          batch = static_cast<unsigned>(pid.getAxis());
+          base = add;
+        }
+      }
+  }
+  auto access = [&](auto op, Value root) {
+    auto map = TileAccess(ctx.get(), grid, {}, type.getShape(), constants)
+                   .writes(op, root, /*requireExact=*/true);
+    if (!map.is_null() && batch && root == base)
+      map = map.add_dims(isl::dim::out, 1)
+                .equate(isl::dim::in, *batch, isl::dim::out, 1);
+    return map;
   };
-  auto home = access(owner, destination);
-  auto other = access(shifted, destination);
+  auto home = access(owner, base);
+  auto other = access(shifted, base);
   auto reads = access(load, source);
   if (home.is_null() || other.is_null() || reads.is_null() ||
       !home.is_injective().is_true() || !other.is_injective().is_true() ||
@@ -526,10 +563,19 @@ mlir::enzyme::getTritonShiftedLoad(tt::AtomicRMWOp owner,
         type.getDimSize(lane) > INT32_MAX || !last.is_int().is_true() ||
         !last.lt(type.getDimSize(lane) - 1).is_true())
       continue;
-    if (all.upper_bound_val(isl::dim::set, dim, last).is_equal(local).is_true())
-      return TritonShiftedLoad{*axis, lane,
-                               static_cast<int32_t>(last.get_num_si() + 1),
-                               static_cast<int32_t>(offset.get_num_si())};
+    if (!all.upper_bound_val(isl::dim::set, dim, last)
+             .is_equal(local)
+             .is_true())
+      continue;
+    // A factor broadcast on this axis may vary on every other axis.
+    if (shifted.getVal() != load.getResult())
+      for (unsigned i = grid.size(); i < grid.size() + type.getRank(); ++i)
+        if (i != dim && (!deltas.dim_min_val(i).eq(0).is_true() ||
+                         !deltas.dim_max_val(i).eq(0).is_true()))
+          return std::nullopt;
+    return TritonShiftedLoad{
+        *axis, lane, static_cast<int32_t>(last.get_num_si() + 1),
+        static_cast<int32_t>(offset.get_num_si()), batch.has_value()};
   }
   return std::nullopt;
 }
