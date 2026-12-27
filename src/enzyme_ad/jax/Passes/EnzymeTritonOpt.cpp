@@ -809,8 +809,20 @@ private:
     return success();
   }
 
-  static void replaceUpdate(PatternRewriter &rewriter, tt::AtomicRMWOp op,
-                            Type elem, bool fresh) {
+  // A truncation, or a sum of two truncations, already rounds each
+  // half-precision term. An ordinary add to positive zero fixes -0 and
+  // permits packed adds. Keep the explicit select for a product that
+  // could otherwise contract with the add.
+  static bool isRoundedTile(Value value) {
+    auto truncated = [](Value v) { return v.getDefiningOp<arith::TruncFOp>(); };
+    if (truncated(value))
+      return true;
+    auto add = value.getDefiningOp<arith::AddFOp>();
+    return add && truncated(add.getLhs()) && truncated(add.getRhs());
+  }
+
+  void replaceUpdate(PatternRewriter &rewriter, tt::AtomicRMWOp op, Type elem,
+                     bool fresh) const {
     rewriter.setInsertionPoint(op);
     auto type = op.getVal().getType();
     Location loc = op.getLoc();
@@ -835,7 +847,14 @@ private:
     Value zero =
         arith::ConstantOp::create(rewriter, loc, rewriter.getZeroAttr(type));
     if (fresh) {
-      val = addToZero(rewriter, loc, val, zero, elem);
+      // For larger tiles, keep the select. On large FP32 dot kernels
+      // the packed epilogue can increase spilling.
+      if (cudaAtomicAdd && tile && tile.getRank() == 2 &&
+          tile.getNumElements() <= 2048 && !elem.isF32() &&
+          isa<scf::ForOp>(op->getParentOp()) && isRoundedTile(val))
+        val = arith::AddFOp::create(rewriter, loc, val, zero);
+      else
+        val = addToZero(rewriter, loc, val, zero, elem);
     } else {
       Value old = tt::LoadOp::create(rewriter, loc, op.getPtr(), op.getMask(),
                                      op.getMask() ? zero : Value());
