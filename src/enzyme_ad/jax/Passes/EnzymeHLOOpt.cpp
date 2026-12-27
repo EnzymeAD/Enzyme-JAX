@@ -9821,17 +9821,12 @@ struct BroadcastPad final
   }
 };
 
-// Given a value and index idx, determine whether all values are the same along
-// idx. If so, return said value
-std::optional<Value> is_same_in_axis(OpBuilder &rewriter, ShapedType outTy,
-                                     Value v, size_t idx) {
-  mlir::SplatElementsAttr splat;
-  if (matchPattern(v, m_Constant(&splat))) {
-    return stablehlo::ConstantOp::create(rewriter, v.getLoc(), outTy,
-                                         splat.resizeSplat(outTy));
-  }
-
-  return {};
+static bool isValidHLOStartIndexType(IntegerType ty) {
+  if (!ty.isSignless() && !ty.isUnsigned())
+    return false;
+  unsigned width = ty.getWidth();
+  return width == 2 || width == 4 || width == 8 || width == 16 || width == 32 ||
+         width == 64;
 }
 
 struct ScatterToDynamicUpdateSlice final
@@ -9854,45 +9849,119 @@ struct ScatterToDynamicUpdateSlice final
     auto dims = op.getScatterDimensionNumbers();
 
     auto input = op.getInputs()[0];
+    auto inputTy = cast<RankedTensorType>(input.getType());
     auto scatter = op.getScatterIndices();
     auto updatesTy = cast<RankedTensorType>(op.getUpdates()[0].getType());
     auto updateRank = updatesTy.getRank();
 
-    if (dims.getInsertedWindowDims().size() != 0 ||
+    if (!inputTy.hasStaticShape() || !updatesTy.hasStaticShape() ||
+        inputTy.getElementType() !=
+            cast<RankedTensorType>(op.getResult(0).getType())
+                .getElementType() ||
+        !dims.getInputBatchingDims().empty() ||
         dims.getUpdateWindowDims().size() != updateRank) {
       return failure();
     }
 
+    // The single update window in the input's dimensions: each inserted
+    // window dimension has size 1. Verify every dimension fits inside the
+    // input (including inserted dims not in scatter_dims_to_operand_dims,
+    // which may target a size-0 input dimension in a valid no-op scatter).
+    SmallVector<int64_t> windowShape(updatesTy.getShape());
+    for (int64_t dim : dims.getInsertedWindowDims())
+      windowShape.insert(windowShape.begin() + dim, 1);
+    if (static_cast<int64_t>(windowShape.size()) != inputTy.getRank())
+      return failure();
+    for (int64_t d = 0, rank = inputTy.getRank(); d < rank; ++d) {
+      if (windowShape[d] > inputTy.getDimSize(d))
+        return failure();
+    }
+
+    // Every index coordinate must be a constant whose window lies within the
+    // input: dynamic_update_slice clamps out-of-bounds indices whereas scatter
+    // drops out-of-bounds updates.
+    DenseIntElementsAttr indices;
+    if (!matchPattern(scatter, m_Constant(&indices)))
+      return failure();
+    auto idxElemTy = dyn_cast<IntegerType>(indices.getElementType());
+    ArrayRef<int64_t> scatterDimsToOperandDims =
+        dims.getScatterDimsToOperandDims();
+    if (!idxElemTy || indices.getNumElements() !=
+                          static_cast<int64_t>(scatterDimsToOperandDims.size()))
+      return failure();
+
+    SmallVector<int64_t> startVals(inputTy.getRank(), 0);
+    for (auto [dim, index] : llvm::zip_equal(scatterDimsToOperandDims,
+                                             indices.getValues<APInt>())) {
+      int64_t maxStart = inputTy.getDimSize(dim) - windowShape[dim];
+      int64_t val = 0;
+      if (idxElemTy.isUnsigned()) {
+        if (index.getActiveBits() > 64 ||
+            index.getZExtValue() > static_cast<uint64_t>(maxStart))
+          return failure();
+        val = static_cast<int64_t>(index.getZExtValue());
+      } else {
+        if (index.isNegative() || index.getSignificantBits() > 64 ||
+            index.getSExtValue() > maxStart)
+          return failure();
+        val = index.getSExtValue();
+      }
+      startVals[dim] = val;
+    }
+
     Value update;
     if (scatterCheck.kind == ScatterOpKind::Setindex) {
+      if (updatesTy.getElementType() != inputTy.getElementType())
+        return failure();
       update = op.getUpdates()[0];
+      if (updateRank != inputTy.getRank()) {
+        update = stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), update,
+                                            windowShape);
+      }
     } else if (scatterCheck.kind == ScatterOpKind::ConstantSetindex) {
+      if (scatterCheck.constant.getElementType() != inputTy.getElementType())
+        return failure();
+      auto windowTy =
+          RankedTensorType::get(windowShape, inputTy.getElementType());
       auto splatAttr = DenseElementsAttr::get(
-          cast<ShapedType>(op.getUpdates()[0].getType()),
-          scatterCheck.constant.getSplatValue<Attribute>());
-      update = stablehlo::ConstantOp::create(rewriter, op.getLoc(), updatesTy,
+          windowTy, scatterCheck.constant.getSplatValue<Attribute>());
+      update = stablehlo::ConstantOp::create(rewriter, op.getLoc(), windowTy,
                                              splatAttr);
     } else {
       return failure();
     }
 
-    auto ity = RankedTensorType::get(
-        {}, cast<ShapedType>(scatter.getType()).getElementType());
-    SmallVector<Value> start(updateRank, 0);
-    for (auto en : llvm::enumerate(dims.getScatterDimsToOperandDims())) {
-      auto startval = is_same_in_axis(rewriter, ity, scatter, en.index());
-      if (!startval)
-        return failure();
-      start[en.value()] = *startval;
-    }
-    for (auto &v : start) {
-      if (v != nullptr)
+    IntegerType startElemTy =
+        isValidHLOStartIndexType(idxElemTy) ? idxElemTy : rewriter.getI64Type();
+    unsigned startWidth = startElemTy.getWidth();
+    auto ity = RankedTensorType::get({}, startElemTy);
+    Value zero = nullptr;
+    SmallVector<Value> start;
+    start.reserve(inputTy.getRank());
+    for (int64_t val : startVals) {
+      if (val == 0) {
+        if (!zero) {
+          auto zeroAttr = SplatElementsAttr::get(
+              ity, IntegerAttr::get(startElemTy, APInt(startWidth, 0)));
+          zero = stablehlo::ConstantOp::create(rewriter, op.getLoc(), ity,
+                                               zeroAttr);
+        }
+        start.push_back(zero);
         continue;
-      v = stablehlo::ConstantOp::create(rewriter, op.getLoc(), ity,
-                                        cast<ElementsAttr>(makeAttr(ity, 0)));
+      }
+      auto attr = SplatElementsAttr::get(
+          ity, IntegerAttr::get(startElemTy,
+                                APInt(startWidth, static_cast<uint64_t>(val))));
+      start.push_back(
+          stablehlo::ConstantOp::create(rewriter, op.getLoc(), ity, attr));
     }
-    rewriter.replaceOpWithNewOp<stablehlo::DynamicUpdateSliceOp>(
-        op, op.getResult(0).getType(), input, update, start);
+    auto dus = stablehlo::DynamicUpdateSliceOp::create(
+        rewriter, op.getLoc(), op.getResult(0).getType(), input, update, start);
+    if (auto sharding = sdy::getShardingPerValue(op))
+      sdy::setShardings(dus, sharding);
+    if (Attribute mhloSharding = op->getAttr("mhlo.sharding"))
+      dus->setAttr("mhlo.sharding", mhloSharding);
+    rewriter.replaceOp(op, dus);
     return success();
   }
 };
