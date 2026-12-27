@@ -407,6 +407,79 @@ struct CountPredicates : OpRewritePattern<tt::ReduceOp> {
   }
 };
 
+// If an indicator is divided by the number of matching lanes, there
+// are only two possible quotients. Evaluate both in scalar precision,
+// including 0 / 0 if no lane matches. Computing the count alongside
+// the maximum avoids keeping the input row live through the backward sum.
+struct ScalarizeTieWeights : OpRewritePattern<arith::DivFOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(arith::DivFOp div,
+                                PatternRewriter &b) const override {
+    auto t = dyn_cast<RankedTensorType>(div.getType());
+    // On CUDA two live FP32 rows this large use between half and all
+    // of a 64K register file. Shorter rows favor the vector division.
+    // Above this range the extra live predicate can itself cause spills.
+    if (!t || t.getRank() != 1 || !t.getElementType().isF32() ||
+        t.getEncoding() || !t.hasStaticShape() || t.getNumElements() <= 16384 ||
+        t.getNumElements() > 32768 ||
+        div.getFastmath() != arith::FastMathFlags::none ||
+        div.getRoundingmode())
+      return failure();
+    auto x = div.getLhs().getDefiningOp<arith::UIToFPOp>();
+    auto bc = div.getRhs().getDefiningOp<tt::SplatOp>();
+    if (!x || !bc || !x->hasOneUse() || !bc->hasOneUse())
+      return failure();
+    auto count = bc.getSrc().getDefiningOp<arith::UIToFPOp>();
+    if (!count || !count->hasOneUse())
+      return failure();
+    auto sum = count.getIn().getDefiningOp<tt::ReduceOp>();
+    if (!sum || sum.getNumOperands() != 1 ||
+        !reduces<arith::AddIOp>(sum, sum.getOperand(0), 0))
+      return failure();
+    auto bits = sum.getOperand(0).getDefiningOp<arith::ExtUIOp>();
+    auto pred = x.getIn().getDefiningOp<arith::CmpFOp>();
+    if (!bits || !pred || !getElementTypeOrSelf(bits.getType()).isInteger(32) ||
+        bits.getIn() != pred.getResult() ||
+        pred.getPredicate() != arith::CmpFPredicate::OEQ)
+      return failure();
+    auto peak = pred.getRhs().getDefiningOp<tt::SplatOp>();
+    if (!peak)
+      return failure();
+    auto maximum = peak.getSrc().getDefiningOp<tt::ReduceOp>();
+    if (!reduces<arith::MaxNumFOp>(maximum, pred.getLhs(), 0))
+      return failure();
+
+    // Move only this closed chain of pure operations. The reduction
+    // bodies are single additions / maxima over their block arguments.
+    Operation *anchor = maximum;
+    SmallVector<Operation *> early{peak, pred, bits, sum, count};
+    if (anchor->getBlock() != div->getBlock() ||
+        llvm::any_of(early, [&](Operation *o) {
+          return o->getBlock() != div->getBlock();
+        }))
+      return failure();
+    // A full unmasked load has no mask or computation to keep live.
+    // For that case keep the count late and only scalarize the division.
+    auto load = pred.getLhs().getDefiningOp<tt::LoadOp>();
+    if (!load || load.getMask())
+      for (auto *op : early) {
+        if (anchor->getNextNode() != op)
+          b.moveOpAfter(op, anchor);
+        anchor = op;
+      }
+
+    Location loc = div.getLoc();
+    auto quotient = [&](float f) {
+      Value c = arith::ConstantOp::create(b, loc, b.getF32FloatAttr(f));
+      Value q = arith::DivFOp::create(b, loc, c, count);
+      return tt::SplatOp::create(b, loc, t, q);
+    };
+    Value one = quotient(1.0f), zero = quotient(0.0f);
+    b.replaceOpWithNewOp<arith::SelectOp>(div, pred, one, zero);
+    return success();
+  }
+};
+
 // The dense row contract fixes pid_y for a single column tile. Expose
 // the common zero origin of the indexed target and the dense lanes.
 struct FoldSingleColumnId : OpRewritePattern<tt::GetProgramIdOp> {
@@ -2225,7 +2298,7 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                             tt::FuncOp fn,
                                             const Options &options) {
   if (options.cudaAtomicAdd)
-    patterns.add<CountPredicates>(patterns.getContext());
+    patterns.add<CountPredicates, ScalarizeTieWeights>(patterns.getContext());
   if (options.function.empty())
     patterns.add<PromoteTrivialLoop>(patterns.getContext());
   patterns.add<CanonicalizePointerInduction, ReduceLoopRows>(
