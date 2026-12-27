@@ -66,17 +66,17 @@ struct CanonicalizePointerInduction : OpRewritePattern<scf::ForOp> {
     rewriter.setInsertionPointToStart(loop.getBody());
     Value iteration;
     for (auto [i, arg] : llvm::enumerate(loop.getRegionIterArgs())) {
-      auto type = dyn_cast<RankedTensorType>(arg.getType());
-      if (!type || type.getEncoding() ||
-          !isa<tt::PointerType>(type.getElementType()) ||
+      auto tile = dyn_cast<RankedTensorType>(arg.getType());
+      if ((tile && tile.getEncoding()) ||
+          !isa<tt::PointerType>(tile ? tile.getElementType() : arg.getType()) ||
           !loop.getResult(i).use_empty())
         continue;
       auto next = yield.getOperand(i).getDefiningOp<tt::AddPtrOp>();
       if (!next || next.getPtr() != arg)
         continue;
-      DenseIntElementsAttr stride;
-      if (!matchPattern(next.getOffset(), m_Constant(&stride)) ||
-          !stride.isSplat() || !stride.getElementType().isInteger(32))
+      APInt stride;
+      if (!matchPattern(next.getOffset(), m_ConstantInt(&stride)) ||
+          stride.getBitWidth() != 32)
         continue;
 
       // Multiply in i64 so the distance from the base cannot overflow i32,
@@ -85,14 +85,16 @@ struct CanonicalizePointerInduction : OpRewritePattern<scf::ForOp> {
       if (!iteration)
         iteration =
             arith::ExtSIOp::create(rewriter, loc, rewriter.getI64Type(), iv);
-      Value step = arith::ConstantIntOp::create(
-          rewriter, loc, stride.getSplatValue<APInt>().getSExtValue(), 64);
+      Value step = arith::ConstantIntOp::create(rewriter, loc,
+                                                stride.getSExtValue(), 64);
       Value offset = arith::MulIOp::create(rewriter, loc, iteration, step);
-      auto offsets =
-          RankedTensorType::get(type.getShape(), rewriter.getI64Type());
-      Value delta = tt::SplatOp::create(rewriter, loc, offsets, offset);
-      Value ptr = tt::AddPtrOp::create(rewriter, loc, type,
-                                       loop.getInitArgs()[i], delta);
+      if (tile) {
+        auto offsets =
+            RankedTensorType::get(tile.getShape(), rewriter.getI64Type());
+        offset = tt::SplatOp::create(rewriter, loc, offsets, offset);
+      }
+      Value ptr = tt::AddPtrOp::create(rewriter, loc, arg.getType(),
+                                       loop.getInitArgs()[i], offset);
       rewriter.replaceAllUsesWith(arg, ptr);
       remove.set(i);
     }
