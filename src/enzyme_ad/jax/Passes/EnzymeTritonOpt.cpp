@@ -421,11 +421,20 @@ static bool registerHeavyRow(RankedTensorType t) {
 // including 0 / 0 if no lane matches. Computing the count alongside
 // the maximum avoids keeping the input row live through the backward sum.
 struct ScalarizeTieWeights : OpRewritePattern<arith::DivFOp> {
-  using OpRewritePattern::OpRewritePattern;
+  ScalarizeTieWeights(MLIRContext *ctx, bool gradients, bool zeroed)
+      : OpRewritePattern(ctx), gradients(gradients), zeroed(zeroed) {}
+
   LogicalResult matchAndRewrite(arith::DivFOp div,
                                 PatternRewriter &b) const override {
     auto t = dyn_cast<RankedTensorType>(div.getType());
-    if (!registerHeavyRow(t) ||
+    // A masked FP32 row as large as the register file is also worth
+    // shortening in accumulation mode. A fused indexed store to a fresh
+    // gradient has a different live set. In that case limit the extension
+    // to a row shared with a separate scalar load for the primal.
+    bool full = gradients && t && t.getRank() == 1 && !t.getEncoding() &&
+                t.hasStaticShape() && t.getElementType().isF32() &&
+                t.getNumElements() == 65536;
+    if ((!registerHeavyRow(t) && !full) ||
         div.getFastmath() != arith::FastMathFlags::none ||
         div.getRoundingmode())
       return failure();
@@ -465,6 +474,9 @@ struct ScalarizeTieWeights : OpRewritePattern<arith::DivFOp> {
     // A full unmasked load has no mask or computation to keep live.
     // For that case keep the count late and only scalarize the division.
     auto load = pred.getLhs().getDefiningOp<tt::LoadOp>();
+    if (full &&
+        (!load || !load.getMask() || (zeroed && !alsoReadAsScalar(load))))
+      return failure();
     if (!load || load.getMask())
       for (auto *op : early) {
         if (anchor->getNextNode() != op)
@@ -482,6 +494,23 @@ struct ScalarizeTieWeights : OpRewritePattern<arith::DivFOp> {
     b.replaceOpWithNewOp<arith::SelectOp>(div, pred, one, zero);
     return success();
   }
+
+private:
+  static bool alsoReadAsScalar(tt::LoadOp load) {
+    auto source = pointerRoot(load.getPtr());
+    for (auto user : source.getUsers()) {
+      auto ptr = dyn_cast<tt::AddPtrOp>(user);
+      if (!ptr || !isa<tt::PointerType>(ptr.getType()))
+        continue;
+      for (Operation *use : ptr->getUsers())
+        if (auto scalar = dyn_cast<tt::LoadOp>(use);
+            scalar && scalar.getMask() && scalar.getType().isF32())
+          return true;
+    }
+    return false;
+  }
+  bool gradients;
+  bool zeroed;
 };
 
 // The launch specialization may record upper bounds. An executing
@@ -2436,8 +2465,12 @@ private:
 static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                             tt::FuncOp fn,
                                             const Options &options) {
-  if (options.cudaAtomicAdd)
-    patterns.add<CountPredicates, ScalarizeTieWeights>(patterns.getContext());
+  if (options.cudaAtomicAdd) {
+    patterns.add<CountPredicates>(patterns.getContext());
+    patterns.add<ScalarizeTieWeights>(patterns.getContext(),
+                                      !options.gradientArgs.empty(),
+                                      !options.zeroedArgs.empty());
+  }
   if (!options.gradientGrid.empty())
     patterns.add<RecomposeIndex>(patterns.getContext(), fn, options);
   if (options.function.empty())
