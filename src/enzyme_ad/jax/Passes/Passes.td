@@ -1842,6 +1842,10 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     loop-invariant scale. Replay a shifted tile when the scalar shift
     can be reconstructed from invariants and existing scalar tape loads
     for the same reverse iteration. Unmatched tapes are left intact.
+    With cuda-atomic-add, if two private tapes record both sides of one
+    FP32 recurrence for up to 32 iterations, carry the most recent scalar
+    backwards from the final result. Save the incoming values in a small
+    tensor and gather each original value in reverse order.
 
     A launcher can instead supply noalias-args. Each such argument must
     designate storage disjoint from every other pointer argument across the

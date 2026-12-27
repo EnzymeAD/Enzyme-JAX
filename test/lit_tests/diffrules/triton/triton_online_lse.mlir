@@ -10,6 +10,9 @@
 // RUN: sed 's/tt.store %%extra, %%res#0/tt.store %%extra, %%res#1/' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" | FileCheck %s --check-prefix=KEEP --implicit-check-not=ignore_derivatives
 // RUN: sed '/^      scf.yield/i\      tt.store %%extra, %%mass : !tt.ptr<f32>' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" | FileCheck %s --check-prefix=KEEP --implicit-check-not=ignore_derivatives
 // RUN: sed '/^    tt.store %%extra/d' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" --enzyme-wrap="infn=online outfn=diff argTys=enzyme_dup,enzyme_dup,enzyme_const mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt="function=diff noalias-args=0" | FileCheck %s --check-prefix=REPLAY
+// RUN: sed '/^    tt.store %%extra/d' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" --enzyme-wrap="infn=online outfn=diff argTys=enzyme_dup,enzyme_dup,enzyme_const mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt="function=diff noalias-args=0 gradient-args=1 gradient-grid=1,1,1 cuda-atomic-add=true" --lower-enzyme-triton --canonicalize | FileCheck %s --check-prefix=HISTORY --implicit-check-not=ttg.global_scratch_alloc
+// RUN: sed 's/constant 96 :/constant 1056 :/;/^    tt.store %%extra/d' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" --enzyme-wrap="infn=online outfn=diff argTys=enzyme_dup,enzyme_dup,enzyme_const mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt="function=diff noalias-args=0 gradient-args=1 gradient-grid=1,1,1 cuda-atomic-add=true" --lower-enzyme-triton --canonicalize | FileCheck %s --check-prefix=SCRATCH --implicit-check-not=tt.gather
+// RUN: sed '/^    tt.store %%extra/d' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" --enzyme-wrap="infn=online outfn=diff argTys=enzyme_dup,enzyme_dup,enzyme_const mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt="function=diff noalias-args=0 gradient-args=1 gradient-grid=1,1,1" --lower-enzyme-triton --canonicalize | FileCheck %s --check-prefix=SCRATCH --implicit-check-not=tt.gather
 // RUN: sed 's/constant 96 :/constant 32 :/;/^    tt.store %%extra/d' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" --enzyme-wrap="infn=online outfn=diff argTys=enzyme_dup,enzyme_dup,enzyme_const mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt="function=diff noalias-args=0" --lower-enzyme-triton --canonicalize | FileCheck %s --check-prefix=SINGLE --implicit-check-not=scf.for --implicit-check-not=ttg.global_scratch_alloc --implicit-check-not='enzyme.{{(init|push|pop)}}'
 // RUN: sed 's/constant 96 :/constant 0 :/' %s | enzymexlamlir-opt --enzyme-triton-opt | FileCheck %s --check-prefix=EMPTY --implicit-check-not=scf.for --implicit-check-not=tt.load
 
@@ -37,6 +40,24 @@
 // REPLAY: tt.load
 // REPLAY-NOT: "tt.reduce"
 // REPLAY: tt.return
+
+// Three slots fit in four lanes. Carry the final maximum back and
+// fetch exactly the incoming value of each iteration, in reverse order.
+// HISTORY-LABEL: tt.func private @diff(
+// HISTORY: %[[F:.*]]:3 = scf.for {{.*}} -> (f32, f32, tensor<4xf32>)
+// HISTORY: arith.select {{.*}} : tensor<4xi1>, tensor<4xf32>
+// HISTORY: scf.yield {{.*}} : f32, f32, tensor<4xf32>
+// HISTORY: scf.for {{.*}} = %[[F]]#0) -> (f32, f32)
+// HISTORY: %[[G:.*]] = tt.gather %[[F]]#2[
+// HISTORY: %[[IN:.*]] = tt.unsplat %[[G]]
+// HISTORY: scf.yield {{.*}}, %[[IN]] : f32, f32
+// HISTORY: tt.return
+// SCRATCH-LABEL: tt.func private @diff(
+// SCRATCH: ttg.global_scratch_alloc
+// SCRATCH: scf.for
+// SCRATCH: scf.for
+// SCRATCH: tt.return
+
 // A single tile needs no tape. Promoting it only after AD used to leave
 // cache operations in the derivative, which Triton cannot lower.
 // SINGLE-LABEL: tt.func private @diff(

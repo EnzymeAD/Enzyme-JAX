@@ -1689,6 +1689,94 @@ static void mapSavedScalars(LoopTape &tape, IRMapping &available) {
   }
 }
 
+// A loop can save both sides of one scalar recurrence. If forward slot i
+// holds (m_i, m_{i+1}), the next reverse iteration already has m_i.
+// Start at the final result and carry that value backwards. Keep a short
+// history of the incoming scalars in a single warp and gather the original
+// bits, including signed zeros, without changing any rescaling arithmetic.
+struct PromoteScalarHistory : OpRewritePattern<memref::AllocOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(memref::AllocOp alloc,
+                                PatternRewriter &b) const override {
+    auto type = alloc.getType();
+    if (type.getRank() != 1 || !type.hasStaticShape() ||
+        !type.getElementType().isF32())
+      return failure();
+    int64_t n = type.getDimSize(0);
+    if (n < 2 || n > 32)
+      return failure();
+    auto before = LoopTape::match(alloc);
+    if (!before || !before->slot.getType().isInteger(32))
+      return failure();
+    auto forward = before->forward;
+    auto previous = dyn_cast<BlockArgument>(before->store->getOperand(0));
+    if (!previous || !previous.getArgNumber() ||
+        previous.getOwner() != forward.getBody())
+      return failure();
+    unsigned index = previous.getArgNumber() - 1;
+    Value updated = forward.getBody()->getTerminator()->getOperand(index);
+    if (updated == previous)
+      return failure();
+    std::optional<LoopTape> after;
+    for (Operation *op : updated.getUsers()) {
+      if (!isa<memref::StoreOp, enzyme::StoreOp>(op) ||
+          op->getBlock() != forward.getBody() || op->getOperand(0) != updated)
+        continue;
+      auto other = op->getOperand(1).getDefiningOp<memref::AllocOp>();
+      if (!other || other.getType() != type)
+        continue;
+      auto tape = LoopTape::match(other);
+      if (tape && tape->forward == forward &&
+          tape->reverse == before->reverse && tape->slot == before->slot) {
+        after = tape;
+        break;
+      }
+    }
+    if (!after)
+      return failure();
+
+    Location loc = alloc.getLoc();
+    // Triton requires power-of-two tensor sizes. visitsAllSlots proves
+    // that neither loop uses the padded lanes.
+    int64_t width = llvm::PowerOf2Ceil(n);
+    auto floats = RankedTensorType::get({width}, b.getF32Type());
+    auto indices = RankedTensorType::get({width}, b.getI32Type());
+    Value empty = arith::ConstantOp::create(b, loc, b.getZeroAttr(floats));
+    Value lanes = tt::MakeRangeOp::create(b, loc, indices, 0, width);
+    Value slot =
+        getTapeIndex<memref::StoreOp, enzyme::StoreOp>(before->store).getIn();
+    auto saved = forward.replaceWithAdditionalYields(
+        b, ValueRange{empty}, false,
+        [&](OpBuilder &builder, Location loc,
+            ArrayRef<BlockArgument> extra) -> SmallVector<Value> {
+          Value pos = tt::SplatOp::create(builder, loc, indices, slot);
+          Value hit = arith::CmpIOp::create(
+              builder, loc, arith::CmpIPredicate::eq, lanes, pos);
+          Value old = tt::SplatOp::create(builder, loc, floats, previous);
+          return {
+              arith::SelectOp::create(builder, loc, hit, old, extra.front())};
+        });
+    Value last = (*saved)->getResult(index);
+    Value history = (*saved)->getResults().back();
+    auto carried = before->reverse.replaceWithAdditionalYields(
+        b, ValueRange{last}, false,
+        [&](OpBuilder &, Location, ArrayRef<BlockArgument>)
+            -> SmallVector<Value> { return {before->load->getResult(0)}; });
+    auto reverse = cast<scf::ForOp>((*carried).getOperation());
+    b.setInsertionPoint(before->load);
+    auto one = RankedTensorType::get({1}, b.getI32Type());
+    Value i = tt::SplatOp::create(b, loc, one, before->slot);
+    Value lane = tt::GatherOp::create(b, loc, history, i, 0u);
+    Value old = tt::UnsplatOp::create(b, loc, lane);
+    b.replaceAllUsesWith(after->load->getResult(0),
+                         reverse.getRegionIterArgs().back());
+    b.replaceAllUsesWith(before->load->getResult(0), old);
+    after->erase(b);
+    before->erase(b);
+    return success();
+  }
+};
+
 struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
   ReplayImmutableLoad(MLIRContext *ctx, StringRef function,
                       ArrayRef<int64_t> readonlyArgs,
@@ -2651,6 +2739,8 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
       enzyme::triton_detail::addReduceStateAdjoint(reductions, options);
       reductions.add<MoveGradientToForward>(module.getContext(), options);
     }
+    if (knownAccesses && options.cudaAtomicAdd)
+      reductions.add<PromoteScalarHistory>(module.getContext());
     if (options.tensorCoreReduce) {
       enzyme::addTensorCoreReduce(reductions, fn.getName());
       reductions.add<SaveTruncatedState>(module.getContext());
