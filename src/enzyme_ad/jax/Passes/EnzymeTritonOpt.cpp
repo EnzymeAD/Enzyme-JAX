@@ -346,6 +346,8 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
     } else {
       auto sites =
           enzyme::getTritonRevisitedUpdates(updates, arg, grid, constants);
+      if (!sites && fresh && cudaAtomicAdd && updates.size() == 2)
+        return gatherShift(rewriter, arg, updates[0], updates[1], elem);
       if (!sites)
         return failure();
       revisited = std::move(*sites);
@@ -371,6 +373,70 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
   }
 
 private:
+  // dx[t] += local(t), dx[t-k] += seed[t]  ->  dx[t] = local(t) + seed[t+k].
+  // A tile can read across program boundaries only from a disjoint input
+  // with no writes, including no consumption of the incoming adjoint.
+  LogicalResult gatherShift(PatternRewriter &b, BlockArgument dst,
+                            tt::AtomicRMWOp home, tt::AtomicRMWOp shifted,
+                            Type elem) const {
+    if (home.getMask())
+      std::swap(home, shifted);
+    auto load = shifted.getVal().getDefiningOp<tt::LoadOp>();
+    if (!load || load.getIsVolatile() || !shifted.getMask() ||
+        home->getBlock() != dst.getOwner() ||
+        shifted->getBlock() != dst.getOwner() ||
+        load->getBlock() != dst.getOwner())
+      return failure();
+    auto src = kernelArgument(load.getPtr(), function);
+    if (!src || src == dst ||
+        !llvm::is_contained(gradients, src.getArgNumber()) ||
+        findInvalidUse<tt::LoadOp>(src))
+      return failure();
+    auto plan = enzyme::getTritonShiftedLoad(home, shifted, load, dst, src,
+                                             grid, constants);
+    if (!plan)
+      return failure();
+
+    b.setInsertionPoint(home->isBeforeInBlock(shifted) ? shifted : home);
+    Location loc = shifted.getLoc();
+    auto type = cast<RankedTensorType>(load.getType());
+    int64_t width = type.getDimSize(plan->laneAxis);
+    auto lanes = RankedTensorType::get({width}, b.getI32Type());
+    auto splat = [&](RankedTensorType t, int32_t value) {
+      return arith::ConstantOp::create(
+          b, loc, SplatElementsAttr::get(t, b.getI32IntegerAttr(value)));
+    };
+    // The last program has only the local prefix of the tile. Use the
+    // actual grid size, since the specialization records an upper bound.
+    Value p = tt::GetProgramIdOp::create(b, loc, plan->programAxis);
+    Value n = tt::GetNumProgramsOp::create(b, loc, plan->programAxis);
+    Value one = arith::ConstantIntOp::create(b, loc, 1, 32);
+    Value last = arith::SubIOp::create(b, loc, n, one);
+    Value earlier =
+        arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt, p, last);
+    Value lane = tt::MakeRangeOp::create(b, loc, lanes, 0, width);
+    Value local = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::slt, lane,
+                                        splat(lanes, plan->cutoff));
+    Value full = tt::SplatOp::create(b, loc, local.getType(), earlier);
+    Value mask = arith::OrIOp::create(b, loc, full, local);
+    for (unsigned i = 0; i < type.getRank(); ++i)
+      if (i != plan->laneAxis)
+        mask = tt::ExpandDimsOp::create(b, loc, mask, i);
+    if (type.getRank() > 1)
+      mask = tt::BroadcastOp::create(b, loc, type.clone(b.getI1Type()), mask);
+    Value ptr =
+        tt::AddPtrOp::create(b, loc, load.getPtr().getType(), load.getPtr(),
+                             splat(type.clone(b.getI32Type()), plan->offset));
+    Value zero = arith::ConstantOp::create(b, loc, b.getZeroAttr(type));
+    Value other = tt::LoadOp::create(b, loc, ptr, mask, zero);
+    Value own = addToZero(b, loc, home.getVal(), zero, elem);
+    Value sum = roundedAdd(b, loc, own, other, elem);
+    tt::StoreOp::create(b, loc, home.getPtr(), sum, Value());
+    b.eraseOp(shifted);
+    b.eraseOp(home);
+    return success();
+  }
+
   // A broadcast repeats one gradient address along an entire tile axis.
   // Sum the lanes locally only if the mask is uniform along that axis.
   static LogicalResult reduceBroadcast(PatternRewriter &rewriter,
@@ -434,24 +500,29 @@ private:
     if (fresh) {
       val = addToZero(rewriter, loc, val, zero, elem);
     } else {
-      // Keep the contribution rounded before the addition. CUDA global
-      // FP32 atomics flush subnormals, while FP16 and BF16 preserve them.
-      // Multiplication by one implements BF16 addition on SM80 as well.
       Value old = tt::LoadOp::create(rewriter, loc, op.getPtr(), op.getMask(),
                                      op.getMask() ? zero : Value());
-      StringRef instruction = elem.isF32() ? "add.rn.ftz.f32 $0, $1, $2;"
-                              : elem.isF16()
-                                  ? "add.rn.f16 $0, $1, $2;"
-                                  : "{ .reg .b16 one; mov.b16 one, 0x3f80; "
-                                    "fma.rn.bf16 $0, $1, one, $2; }";
-      val = tt::ElementwiseInlineAsmOp::create(
-                rewriter, loc, TypeRange{type}, instruction,
-                elem.isF32() ? "=f,f,f" : "=h,h,h", /*pure=*/true,
-                /*packed_element=*/1, ValueRange{old, val})
-                ->getResult(0);
+      val = roundedAdd(rewriter, loc, old, val, elem);
     }
     tt::StoreOp::create(rewriter, loc, op.getPtr(), val, op.getMask());
     rewriter.eraseOp(op);
+  }
+
+  // Keep each contribution rounded before addition. CUDA global FP32
+  // atomics flush subnormals, while FP16 and BF16 preserve them.
+  // Multiplication by one implements BF16 addition on SM80 as well.
+  static Value roundedAdd(PatternRewriter &rewriter, Location loc, Value old,
+                          Value val, Type elem) {
+    StringRef instruction = elem.isF32() ? "add.rn.ftz.f32 $0, $1, $2;"
+                            : elem.isF16()
+                                ? "add.rn.f16 $0, $1, $2;"
+                                : "{ .reg .b16 one; mov.b16 one, 0x3f80; "
+                                  "fma.rn.bf16 $0, $1, one, $2; }";
+    return tt::ElementwiseInlineAsmOp::create(
+               rewriter, loc, TypeRange{val.getType()}, instruction,
+               elem.isF32() ? "=f,f,f" : "=h,h,h", /*pure=*/true,
+               /*packed_element=*/1, ValueRange{old, val})
+        ->getResult(0);
   }
 
   static Value addToZero(PatternRewriter &rewriter, Location loc, Value val,
