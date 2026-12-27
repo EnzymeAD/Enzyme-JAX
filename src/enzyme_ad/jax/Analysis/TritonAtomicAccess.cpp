@@ -385,9 +385,11 @@ static bool getLaunchConstants(BlockArgument base, ArrayRef<int64_t> grid,
 }
 } // namespace
 
-std::optional<DenseSet<Operation *>> mlir::enzyme::getTritonRevisitedUpdates(
-    ArrayRef<tt::AtomicRMWOp> updates, BlockArgument base,
-    ArrayRef<int64_t> grid, ArrayRef<int64_t> gradientConstants) {
+template <typename Op>
+static std::optional<DenseSet<Operation *>>
+getRevisitedAccesses(ArrayRef<Op> updates, BlockArgument base,
+                     ArrayRef<int64_t> grid,
+                     ArrayRef<int64_t> gradientConstants) {
   DenseMap<Value, int64_t> constants;
   if (!getLaunchConstants(base, grid, gradientConstants, constants))
     return std::nullopt;
@@ -406,10 +408,10 @@ std::optional<DenseSet<Operation *>> mlir::enzyme::getTritonRevisitedUpdates(
   SmallVector<isl::map> previous;
   for (auto op : updates) {
     auto writes = getWrites(ctx.get(), op, base, grid, constants);
-    if (writes.is_null() || !empty(getAtomicSelfConflicts(writes)))
+    if (writes.is_null() || !empty(enzyme::getAtomicSelfConflicts(writes)))
       return std::nullopt;
     for (auto [other, prior] : llvm::zip(updates, previous)) {
-      auto conflicts = getAtomicConflicts(writes, prior);
+      auto conflicts = enzyme::getAtomicConflicts(writes, prior);
       if (empty(conflicts))
         continue;
       // A barrier between sibling loops orders their lanes, but cannot
@@ -430,6 +432,20 @@ std::optional<DenseSet<Operation *>> mlir::enzyme::getTritonRevisitedUpdates(
     previous.push_back(std::move(writes));
   }
   return revisited;
+}
+
+std::optional<DenseSet<Operation *>> mlir::enzyme::getTritonRevisitedUpdates(
+    ArrayRef<tt::AtomicRMWOp> updates, BlockArgument base,
+    ArrayRef<int64_t> grid, ArrayRef<int64_t> gradientConstants) {
+  return getRevisitedAccesses(updates, base, grid, gradientConstants);
+}
+
+bool mlir::enzyme::areDisjointTritonLoads(ArrayRef<tt::LoadOp> loads,
+                                          BlockArgument base,
+                                          ArrayRef<int64_t> grid,
+                                          ArrayRef<int64_t> gradientConstants) {
+  auto sites = getRevisitedAccesses(loads, base, grid, gradientConstants);
+  return sites && sites->empty();
 }
 
 std::optional<mlir::enzyme::TritonShiftedLoad>

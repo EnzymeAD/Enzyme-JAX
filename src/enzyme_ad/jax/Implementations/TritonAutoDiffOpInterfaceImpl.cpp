@@ -556,8 +556,19 @@ struct MemoryRev : ReverseAutoDiffOpInterface::ExternalModel<
       } else {
         grad = triton::LoadOp::create(b, loc, ptr, mask, mask ? z : Value());
         if (!g->shadowClearElidable(orig, orig->getOperand(0),
-                                    triton_detail::isAddressOp))
-          triton::StoreOp::create(b, loc, ptr, z, mask);
+                                    triton_detail::isAddressOp)) {
+          auto store = triton::StoreOp::create(b, loc, ptr, z, mask);
+          // Several pointer paths can be disjoint once the launch is known.
+          auto base = dyn_cast<BlockArgument>(
+              triton_detail::pointerRoot(orig->getOperand(0)));
+          if (base &&
+              base.getOwner() == &g->oldFunc.getFunctionBody().front() &&
+              g->mode == DerivativeMode::ReverseModeCombined &&
+              g->primalStoreElidable(base) &&
+              base.getArgNumber() < g->deadShadowArgs.size() &&
+              g->deadShadowArgs[base.getArgNumber()])
+            store->setAttr(triton_detail::deadSeedClear, b.getUnitAttr());
+        }
       }
       if (!g->isConstantValue(input))
         g->addToDiffe(input, grad, b);

@@ -24,6 +24,11 @@ getTritonRevisitedUpdates(ArrayRef<triton::AtomicRMWOp> updates,
                           BlockArgument base, ArrayRef<int64_t> grid,
                           ArrayRef<int64_t> gradientConstants);
 
+// Prove injectivity within and across the read sites of a single seed.
+bool areDisjointTritonLoads(ArrayRef<triton::LoadOp> loads, BlockArgument base,
+                            ArrayRef<int64_t> grid,
+                            ArrayRef<int64_t> gradientConstants);
+
 // A second update to a tile can be gathered from a read-only buffer.
 // Lanes before the cutoff read values contributed by the same program.
 // The remaining lanes need the next program along programAxis, if any.

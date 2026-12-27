@@ -1858,6 +1858,11 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     add and store for revisited elements and prefilled gradients. BF16 requires
     SM80 or later.
 
+    For a write-only output whose outgoing shadow is explicitly dead, omit
+    seed clears only if each clear follows a matching load and the seed reads
+    are provably disjoint across sites, lanes and programs. Leave barriers
+    in place. The incoming seed values are still needed by reverse mode.
+
     For a zeroed gradient with a local update and a shifted update from a
     read-only gradient, gather both contributions at the unique local writer.
     Prove the second load has a constant displacement and comes from the
