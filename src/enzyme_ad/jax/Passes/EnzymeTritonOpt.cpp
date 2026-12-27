@@ -2760,6 +2760,126 @@ private:
   const Options &opts;
 };
 
+// When a contiguous vector has a runtime tail mask, even a full program
+// may issue one global memory instruction per half element. Prove the
+// common case with one uniform comparison and keep the original mask on
+// the boundary. Specialize one short straight-line body so the loads and
+// stores share a branch without joins across live vectors.
+static void specializeFullVectorTiles(tt::FuncOp fn) {
+  if (!fn.getBody().hasOneBlock())
+    return;
+  Block &entry = fn.getBody().front();
+  Operation *ret = entry.getTerminator();
+  if (ret->getNumOperands() || ret->getNumSuccessors())
+    return;
+  auto alignment = [&](Value v) -> std::optional<int64_t> {
+    auto arg = dyn_cast<BlockArgument>(v);
+    if (!arg || arg.getOwner() != &entry)
+      return std::nullopt;
+    auto attr =
+        fn.getArgAttrOfType<IntegerAttr>(arg.getArgNumber(), "tt.divisibility");
+    return attr ? attr.getInt() : 1;
+  };
+  unsigned accesses = 0;
+  Value mask;
+  for (Operation &op : entry) {
+    Value pred, ptr;
+    if (auto load = dyn_cast<tt::LoadOp>(op)) {
+      if (load.getIsVolatile())
+        return;
+      pred = load.getMask();
+      ptr = load.getPtr();
+    } else if (auto store = dyn_cast<tt::StoreOp>(op)) {
+      pred = store.getMask();
+      ptr = store.getPtr();
+    } else {
+      if (op.getNumRegions() || isa<tt::DotOp, tt::AtomicRMWOp>(op))
+        return;
+      continue;
+    }
+    auto cmp = pred ? pred.getDefiningOp<arith::CmpIOp>() : nullptr;
+    auto addr = ptr.getDefiningOp<tt::AddPtrOp>();
+    if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt ||
+        (mask && pred != mask) || !addr || addr.getOffset() != cmp.getLhs())
+      return;
+    auto ptrBase = addr.getPtr().getDefiningOp<tt::SplatOp>();
+    if (!ptrBase || alignment(ptrBase.getSrc()).value_or(1) < 16)
+      return;
+    auto ty =
+        cast<tt::PointerType>(ptrBase.getSrc().getType()).getPointeeType();
+    if (!ty.isBF16() && !ty.isF16())
+      return;
+    mask = pred;
+    ++accesses;
+  }
+  // Amortize the comparison over a few accesses and bound code growth.
+  if (accesses < 2 || accesses > 6)
+    return;
+
+  auto cmp = mask.getDefiningOp<arith::CmpIOp>();
+  auto index = cmp.getLhs().getDefiningOp<arith::AddIOp>();
+  auto limit = cmp.getRhs().getDefiningOp<tt::SplatOp>();
+  if (!index || !limit || !limit.getSrc().getType().isInteger(64))
+    return;
+  // A divisible length already lets the backend group masked lanes.
+  auto length = limit.getSrc().getDefiningOp<arith::ExtSIOp>();
+  if (!length || !length.getIn().getType().isInteger(32) ||
+      alignment(length.getIn()) != 1)
+    return;
+  Value base = index.getLhs(), lane = index.getRhs();
+  if (!base.getDefiningOp<tt::SplatOp>())
+    std::swap(base, lane);
+  auto splat = base.getDefiningOp<tt::SplatOp>();
+  auto ext = lane.getDefiningOp<arith::ExtSIOp>();
+  if (!splat || !ext)
+    return;
+  auto range = ext.getIn().getDefiningOp<tt::MakeRangeOp>();
+  auto mul = splat.getSrc().getDefiningOp<arith::MulIOp>();
+  if (!range || range.getStart() != 0 || range.getEnd() < 512 ||
+      range.getEnd() > 4096 || !mul)
+    return;
+  Value pid = mul.getLhs(), factor = mul.getRhs();
+  if (!pid.getDefiningOp<arith::ExtSIOp>())
+    std::swap(pid, factor);
+  auto id = pid.getDefiningOp<arith::ExtSIOp>();
+  APInt width;
+  if (!id || !id.getIn().getDefiningOp<tt::GetProgramIdOp>() ||
+      !matchPattern(factor, m_ConstantInt(&width)) ||
+      width.getSExtValue() != range.getEnd())
+    return;
+
+  // Restrict versioning to short, region-free kernels. With a single
+  // block and a void return, all values defined in the suffix stay there.
+  SmallVector<Operation *> body;
+  for (Operation *op = cmp->getNextNode(); op != ret; op = op->getNextNode()) {
+    if (body.size() >= 96 ||
+        (!isa<tt::LoadOp, tt::StoreOp>(op) && !isMemoryEffectFree(op)))
+      return;
+    body.push_back(op);
+  }
+
+  // The signed i32 program id times at most 4096 plus one tile fits i64.
+  // Thus every lane satisfies the strict bound iff the exclusive end does.
+  OpBuilder b(body.front());
+  Value end = arith::AddIOp::create(b, cmp.getLoc(), mul, factor);
+  Value full = arith::CmpIOp::create(b, cmp.getLoc(), arith::CmpIPredicate::sle,
+                                     end, limit.getSrc());
+  auto branch = scf::IfOp::create(b, cmp.getLoc(), full,
+                                  /*withElseRegion=*/true);
+  auto fast = branch.getThenBodyBuilder();
+  IRMapping mapping;
+  for (Operation *op : body) {
+    Operation *clone = fast.clone(*op, mapping);
+    if (auto load = dyn_cast<tt::LoadOp>(clone)) {
+      load.getOtherMutable().clear();
+      load.getMaskMutable().clear();
+    } else if (auto store = dyn_cast<tt::StoreOp>(clone)) {
+      store.getMaskMutable().clear();
+    }
+    op->moveBefore(branch.elseBlock()->getTerminator());
+  }
+}
+
 // Register the selected patterns together so a rewrite can expose matches
 // for any other pattern, irrespective of their registration order.
 static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
@@ -2970,6 +3090,7 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
       removeLoopSeedClears(fn, options);
       if (options.scheduleLoopLoads)
         specializeMatrixBounds(fn, options);
+      specializeFullVectorTiles(fn);
     }
     return success();
   };
