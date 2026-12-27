@@ -5293,55 +5293,56 @@ struct SHLORngBitGeneratorOpBatchInterface
                                   IRMapping &mapper,
                                   ArrayRef<int64_t> batchSizes) const {
     auto op = cast<RngBitGeneratorOp>(src);
+    Location loc = op.getLoc();
 
-    auto batchedSeed = mapper.lookup(op.getInitialState());
+    Value batchedSeed = mapper.lookup(op.getInitialState());
     auto batchedSeedType = cast<RankedTensorType>(batchedSeed.getType());
-
-    // Slice the first element along the batch dimensions.
-    // E.g., if batchSizes is [10], shape is [10, 2].
-    // We slice from [0, 0] to [1, 2].
-    SmallVector<int64_t> startIndices(batchSizes.size() + 1, 0);
-    SmallVector<int64_t> limitIndices(batchSizes.begin(), batchSizes.end());
-    for (size_t i = 0; i < batchSizes.size(); ++i) {
-      limitIndices[i] = 1;
-    }
-    limitIndices.push_back(batchedSeedType.getShape().back());
-    SmallVector<int64_t> strides(batchSizes.size() + 1, 1);
-
-    auto slicedSeedType =
-        RankedTensorType::get(limitIndices, batchedSeedType.getElementType());
-    auto slicedSeed =
-        builder.create<SliceOp>(op.getLoc(), slicedSeedType, batchedSeed,
-                                builder.getDenseI64ArrayAttr(startIndices),
-                                builder.getDenseI64ArrayAttr(limitIndices),
-                                builder.getDenseI64ArrayAttr(strides));
-
     auto unbatchedSeedType =
         cast<RankedTensorType>(op.getInitialState().getType());
-    auto seed =
-        builder.create<ReshapeOp>(op.getLoc(), unbatchedSeedType, slicedSeed);
-
+    auto origOutputStateType =
+        cast<RankedTensorType>(op.getOutputState().getType());
     auto origOutputType = cast<RankedTensorType>(op.getOutput().getType());
-    SmallVector<int64_t> batchedOutputShape(batchSizes.begin(),
-                                            batchSizes.end());
-    batchedOutputShape.append(origOutputType.getShape().begin(),
-                              origOutputType.getShape().end());
-    auto batchedOutputType = RankedTensorType::get(
-        batchedOutputShape, origOutputType.getElementType());
 
-    auto newRngOp = builder.create<RngBitGeneratorOp>(
-        op.getLoc(), unbatchedSeedType, batchedOutputType, op.getRngAlgorithm(),
-        seed);
+    if (!batchedSeedType.hasStaticShape() ||
+        !origOutputStateType.hasStaticShape() ||
+        !origOutputType.hasStaticShape())
+      return failure();
 
-    SmallVector<int64_t> broadcastDims = {
-        static_cast<int64_t>(batchSizes.size())};
-    auto broadcastedState = builder.create<BroadcastInDimOp>(
-        op.getLoc(), batchedSeedType, newRngOp.getOutputState(),
-        builder.getDenseI64ArrayAttr(broadcastDims));
+    for (int64_t b : batchSizes) {
+      if (b == 0) {
+        for (Value res : op->getResults()) {
+          auto batchedTy = cast<AutoDiffTypeInterface>(
+              applyBatchSizes(res.getType(), batchSizes));
+          auto attr = cast<ElementsAttr>(batchedTy.createNullAttr());
+          mapper.map(res, ConstantOp::create(builder, loc, attr));
+        }
+        return success();
+      }
+    }
 
-    mapper.map(op.getOutputState(), broadcastedState);
-    mapper.map(op.getOutput(), newRngOp.getOutput());
-    return success();
+    if (isBatchInvariant(batchedSeed, batchSizes)) {
+      Value seed = getFirstBatchElement(builder, loc, batchedSeed,
+                                        unbatchedSeedType, batchSizes);
+      auto newRngOp =
+          RngBitGeneratorOp::create(builder, loc, origOutputStateType,
+                                    origOutputType, op.getRngAlgorithm(), seed);
+      for (auto [origRes, newRes] :
+           llvm::zip(op->getResults(), newRngOp->getResults())) {
+        auto origTy = cast<RankedTensorType>(origRes.getType());
+        auto batchedTy =
+            cast<RankedTensorType>(applyBatchSizes(origTy, batchSizes));
+        SmallVector<int64_t> broadcastDims(origTy.getRank());
+        std::iota(broadcastDims.begin(), broadcastDims.end(),
+                  batchSizes.size());
+        auto broadcasted = BroadcastInDimOp::create(
+            builder, loc, batchedTy, newRes,
+            builder.getDenseI64ArrayAttr(broadcastDims));
+        mapper.map(origRes, broadcasted);
+      }
+      return success();
+    }
+
+    return genericCreateBatch(src, builder, mapper, batchSizes);
   }
 };
 
