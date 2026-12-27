@@ -2593,6 +2593,33 @@ static bool scheduleMatrixProducts(scf::ForOp loop, tt::LoadOp read,
   return true;
 }
 
+static int64_t pipelineDepth(scf::ForOp loop, const Options &opts) {
+  auto depth = loop->getAttrOfType<IntegerAttr>("tt.num_stages");
+  return depth ? depth.getInt() : opts.scheduleLoopLoads;
+}
+
+// A double-buffered dot loop can use a fixed bound for the initial load
+// and the last iteration if every program executes the same number of
+// tiles. A deeper pipeline can spill more with a known trip count.
+static void specializeMatrixBounds(tt::FuncOp fn, const Options &opts) {
+  for (auto loop : fn.getBody().front().getOps<scf::ForOp>()) {
+    if (pipelineDepth(loop, opts) != 2 ||
+        loop.getBody()->getOps<tt::DotOp>().empty())
+      continue;
+    auto upper = loop.getUpperBound().getDefiningOp<arith::MinSIOp>();
+    if (!upper ||
+        (!upper.getType().isInteger(32) && !upper.getType().isInteger(64)))
+      continue;
+    auto count = enzyme::getTritonLoopBound(fn, upper, opts.gradientGrid,
+                                            opts.gradientConstants);
+    if (!count)
+      continue;
+    OpBuilder b(upper);
+    upper.getResult().replaceAllUsesWith(arith::ConstantOp::create(
+        b, upper.getLoc(), b.getIntegerAttr(upper.getType(), *count)));
+  }
+}
+
 // Elide the clear of a disposable seed in a rolled recurrence.
 // Run after load grouping. A grouped loop has several seed uses and a
 // different load schedule. For a matrix seed leave multi-stage loops
@@ -2627,9 +2654,8 @@ static void removeLoopSeedClears(tt::FuncOp fn, const Options &opts) {
         continue;
 
       if (matrix) {
-        auto depth = loop->getAttrOfType<IntegerAttr>("tt.num_stages");
-        auto stages = depth ? depth.getInt() : opts.scheduleLoopLoads;
-        if (stages > 1 && !scheduleMatrixProducts(loop, read, clear))
+        if (pipelineDepth(loop, opts) > 1 &&
+            !scheduleMatrixProducts(loop, read, clear))
           continue;
         clear.erase();
         continue;
@@ -2940,8 +2966,11 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     // independent loads. Unrolling earlier obscures the paired sweeps.
     if (options.scheduleLoopLoads && knownAccesses)
       enzyme::scheduleTritonLoopLoads(fn, options);
-    if (options.cudaAtomicAdd && knownAccesses)
+    if (options.cudaAtomicAdd && knownAccesses) {
       removeLoopSeedClears(fn, options);
+      if (options.scheduleLoopLoads)
+        specializeMatrixBounds(fn, options);
+    }
     return success();
   };
 
