@@ -335,6 +335,79 @@ struct NarrowAtomicDot : OpRewritePattern<tt::AtomicRMWOp> {
     }
   }
 
+  static tt::DotOp roundedDot(Value term, Block *block, Type elem) {
+    auto trunc = term.getDefiningOp<arith::TruncFOp>();
+    if (!trunc || !trunc->hasOneUse() || trunc.getRoundingmode())
+      return {};
+    auto dot = trunc.getIn().getDefiningOp<tt::DotOp>();
+    if (!Reduction::matchDot(dot, block, elem, /*shared=*/false))
+      return {};
+    return dot;
+  }
+
+  // A scale can surround one contribution or the whole gradient:
+  //   trunc(scale * ext(trunc(dot))) + trunc(dot)
+  //   trunc(scale * ext(trunc(dot) + trunc(dot)))
+  // Keep the multiply in place. Only its single-use input loses a round trip.
+  template <typename Producer> static arith::ExtFOp scaledInput(Value value) {
+    auto trunc = value.getDefiningOp<arith::TruncFOp>();
+    if (!trunc || trunc.getRoundingmode() || !trunc->hasOneUse())
+      return {};
+    auto mul = trunc.getIn().getDefiningOp<arith::MulFOp>();
+    if (!mul || mul.getRoundingmode() || !mul->hasOneUse() ||
+        !getElementTypeOrSelf(mul.getType()).isF32())
+      return {};
+    for (Value operand : mul.getOperands()) {
+      auto ext = operand.getDefiningOp<arith::ExtFOp>();
+      if (ext && ext->hasOneUse() && ext.getIn().getType() == value.getType() &&
+          ext.getIn().getDefiningOp<Producer>())
+        return ext;
+    }
+    return {};
+  }
+
+  // Paired contributions to a low-precision gradient are a local reduction.
+  // Keep the FP32 state for its other uses. Round the sum once at the atomic.
+  static LogicalResult narrowPair(PatternRewriter &rewriter, tt::AtomicRMWOp op,
+                                  arith::AddFOp sum, arith::ExtFOp scale,
+                                  Type elem) {
+    if (!sum->hasOneUse() || sum.getRoundingmode() ||
+        !arith::bitEnumContainsAll(sum.getFastmath(),
+                                   arith::FastMathFlags::reassoc))
+      return failure();
+    tt::DotOp dots[2];
+    arith::ExtFOp inner[2];
+    for (unsigned i = 0; i != 2; ++i) {
+      Value value = sum->getOperand(i);
+      inner[i] = scaledInput<arith::TruncFOp>(value);
+      if (inner[i])
+        value = inner[i].getIn();
+      dots[i] = roundedDot(value, op->getBlock(), elem);
+      if (!dots[i])
+        return failure();
+    }
+    Value inputs[2];
+    for (unsigned i = 0; i != 2; ++i) {
+      Reduction::narrowInputs(rewriter, dots[i], elem);
+      inputs[i] = dots[i];
+      if (inner[i]) {
+        inputs[i] = sum->getOperand(i).getDefiningOp<arith::TruncFOp>().getIn();
+        rewriter.replaceAllUsesWith(inner[i].getResult(), dots[i].getResult());
+      }
+    }
+    rewriter.setInsertionPoint(sum);
+    Value wide = arith::AddFOp::create(rewriter, sum.getLoc(), inputs[0],
+                                       inputs[1], sum.getFastmath());
+    if (scale)
+      rewriter.replaceAllUsesWith(scale.getResult(), wide);
+    else
+      rewriter.replaceAllUsesWith(
+          sum.getResult(),
+          arith::TruncFOp::create(rewriter, sum.getLoc(), sum.getType(), wide)
+              .getResult());
+    return success();
+  }
+
   LogicalResult matchAndRewrite(tt::AtomicRMWOp op,
                                 PatternRewriter &rewriter) const override {
     if (!isGradientAdd(op, gradients))
@@ -351,26 +424,22 @@ struct NarrowAtomicDot : OpRewritePattern<tt::AtomicRMWOp> {
     if ((!elem.isF16() && !elem.isBF16()) || !term.hasOneUse())
       return failure();
 
-    auto match = [&](Value value, tt::DotOp &dot) {
-      auto trunc = value.getDefiningOp<arith::TruncFOp>();
-      if (!trunc || !trunc->hasOneUse() || trunc.getRoundingmode())
-        return false;
-      dot = trunc.getIn().getDefiningOp<tt::DotOp>();
-      return Reduction::matchDot(dot, op->getBlock(), elem, /*shared=*/false);
-    };
-
-    tt::DotOp first, second;
     auto sum = term.getDefiningOp<arith::AddFOp>();
-    if (sum) {
-      if (!ext || sum.getRoundingmode() || !match(sum.getLhs(), first) ||
-          !match(sum.getRhs(), second))
-        return failure();
-    } else if (!match(term, first)) {
-      return failure();
+    if (!ext) {
+      auto scale = scaledInput<arith::AddFOp>(term);
+      if (scale)
+        sum = scale.getIn().getDefiningOp<arith::AddFOp>();
+      if (sum)
+        return narrowPair(rewriter, op, sum, scale, elem);
     }
-
+    auto first = roundedDot(sum ? sum.getLhs() : term, op->getBlock(), elem);
+    if (!first)
+      return failure();
+    tt::DotOp second;
     if (sum) {
-      if (carriedInput(first) || carriedInput(second))
+      second = roundedDot(sum.getRhs(), op->getBlock(), elem);
+      if (!second || sum.getRoundingmode() || carriedInput(first) ||
+          carriedInput(second))
         return failure();
     } else if (Value state = carriedInput(first)) {
       if (!narrowScaledPartner(rewriter, first, state, elem))
@@ -601,11 +670,15 @@ private:
 
 void mlir::enzyme::narrowTritonAtomicDots(tt::FuncOp fn,
                                           ArrayRef<int64_t> gradientArgs) {
-  RewritePatternSet patterns(fn.getContext());
-  patterns.add<NarrowAtomicDot>(fn.getContext(), gradientArgs);
-  patterns.add<NarrowIntermediateDot>(fn.getContext(), fn.getName(),
-                                      PatternBenefit(1), gradientArgs);
-  walkAndApplyPatterns(fn, std::move(patterns));
+  // Match the complete reduction before simplifying a scaled intermediate
+  // can remove the casts that identify one of the two contributions.
+  RewritePatternSet atomics(fn.getContext());
+  atomics.add<NarrowAtomicDot>(fn.getContext(), gradientArgs);
+  walkAndApplyPatterns(fn, std::move(atomics));
+  RewritePatternSet intermediates(fn.getContext());
+  intermediates.add<NarrowIntermediateDot>(fn.getContext(), fn.getName(),
+                                           PatternBenefit(1), gradientArgs);
+  walkAndApplyPatterns(fn, std::move(intermediates));
 }
 
 void mlir::enzyme::addTensorCoreReduce(RewritePatternSet &patterns,

@@ -220,3 +220,44 @@ tt.func @recurrent(%dk: !tt.ptr<f32>, %du: !tt.ptr<bf16>, %dw: !tt.ptr<f32>, %a:
   }
   tt.return %r : tensor<16x16xf32>
 }
+
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=tiles gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true" --cse | FileCheck %s --check-prefix=TILES
+// A fused chunk contributes two products to each gradient. The decay can
+// scale one dot before the sum (dV), or scale the whole sum (dQ).
+// TILES-LABEL: tt.func @tiles(
+// TILES: %[[A:.*]] = tt.dot %arg1, %arg2,
+// TILES: %[[G:.*]] = arith.mulf %[[A]], %arg3
+// TILES: %[[B:.*]] = tt.dot %arg2, %arg1,
+// TILES: %[[S:.*]] = arith.addf %[[G]], %[[B]] fastmath<fast> : tensor<16x16xf32>
+// TILES: %[[OUT:.*]] = arith.mulf %arg3, %[[S]]
+// TILES: %[[LOW:.*]] = arith.truncf %[[OUT]] : tensor<16x16xf32> to tensor<16x16xbf16>
+// TILES: tt.atomic_rmw fadd, relaxed, gpu, {{.*}}, %[[LOW]] :
+// TILES: arith.addf {{.*}} : tensor<16x16xbf16>
+// TILES: tt.atomic_rmw
+tt.func @tiles(%p: !tt.ptr<bf16>, %a: tensor<16x16xbf16>, %b: tensor<16x16xbf16>, %scale: tensor<16x16xf32>) {
+  %ptr = tt.splat %p : !tt.ptr<bf16> -> tensor<16x16x!tt.ptr<bf16>>
+  %zero = arith.constant dense<0.0> : tensor<16x16xf32>
+  %x = arith.extf %a : tensor<16x16xbf16> to tensor<16x16xf32>
+  %y = arith.extf %b : tensor<16x16xbf16> to tensor<16x16xf32>
+  %u = tt.dot %x, %y, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+  %ul = arith.truncf %u : tensor<16x16xf32> to tensor<16x16xbf16>
+  %uw = arith.extf %ul : tensor<16x16xbf16> to tensor<16x16xf32>
+  %g = arith.mulf %uw, %scale fastmath<fast> : tensor<16x16xf32>
+  %gl = arith.truncf %g : tensor<16x16xf32> to tensor<16x16xbf16>
+  %v = tt.dot %y, %x, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+  %vl = arith.truncf %v : tensor<16x16xf32> to tensor<16x16xbf16>
+  %s = arith.addf %gl, %vl fastmath<fast> : tensor<16x16xbf16>
+  %sw = arith.extf %s : tensor<16x16xbf16> to tensor<16x16xf32>
+  %out = arith.mulf %scale, %sw fastmath<fast> : tensor<16x16xf32>
+  %low = arith.truncf %out : tensor<16x16xf32> to tensor<16x16xbf16>
+  %r = tt.atomic_rmw fadd, relaxed, gpu, %ptr, %low : (tensor<16x16x!tt.ptr<bf16>>, tensor<16x16xbf16>) -> tensor<16x16xbf16>
+
+  // An addition without reassociation must retain both rounding points.
+  %k = tt.dot %x, %y, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+  %kl = arith.truncf %k : tensor<16x16xf32> to tensor<16x16xbf16>
+  %l = tt.dot %y, %x, %zero : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+  %ll = arith.truncf %l : tensor<16x16xf32> to tensor<16x16xbf16>
+  %strict = arith.addf %kl, %ll : tensor<16x16xbf16>
+  %t = tt.atomic_rmw fadd, relaxed, gpu, %ptr, %strict : (tensor<16x16x!tt.ptr<bf16>>, tensor<16x16xbf16>) -> tensor<16x16xbf16>
+  tt.return
+}
