@@ -20,6 +20,13 @@ LogicalResult triton_ext::LogSoftmaxOp::verify() {
   return success();
 }
 
+LogicalResult triton_ext::StableSigmoidOp::verify() {
+  auto type = getInput().getType();
+  if (type.getEncoding() || !type.hasStaticShape())
+    return emitOpError("requires a static tensor without a layout");
+  return success();
+}
+
 LogicalResult triton_ext::TritonCallOp::verify() {
   return verifyResultsAliasOperands(getOperation(), getOutputOperandAliases(),
                                     getInputs().size());

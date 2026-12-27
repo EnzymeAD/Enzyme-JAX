@@ -2095,6 +2095,7 @@ private:
   const enzyme::EnzymeTritonOptPassOptions &options;
 };
 
+using StableSigmoidOp = enzymexla::triton_ext::StableSigmoidOp;
 using LogSoftmaxOp = enzymexla::triton_ext::LogSoftmaxOp;
 
 // z - broadcast(log(sum(exp(z)))). Only the normalized result may escape.
@@ -2313,6 +2314,70 @@ struct DetachGuardedLogSumExp : OpRewritePattern<arith::AddFOp> {
   }
 };
 
+// Binary softmax written as a sign-select and a single exponential.
+// Require the same predicate, numerator and exponent in both branches.
+// Other uses of these intermediate values keep their own derivatives.
+struct RecognizeStableSigmoid : OpRewritePattern<arith::DivFOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::DivFOp div,
+                                PatternRewriter &b) const override {
+    auto type = dyn_cast<RankedTensorType>(div.getType());
+    auto num = div.getLhs().getDefiningOp<arith::SelectOp>();
+    auto den = div.getRhs().getDefiningOp<arith::AddFOp>();
+    if (!type || type.getEncoding() || !type.hasStaticShape() ||
+        !type.getElementType().isF32() || !num || !den ||
+        div.getFastmath() != arith::FastMathFlags::none ||
+        div.getRoundingmode() ||
+        den.getFastmath() != arith::FastMathFlags::none ||
+        den.getRoundingmode() ||
+        !matchPattern(num.getTrueValue(), m_OneFloat()))
+      return failure();
+
+    auto exp = num.getFalseValue().getDefiningOp<math::ExpOp>();
+    auto sign = num.getCondition().getDefiningOp<arith::CmpFOp>();
+    if (!exp || exp.getFastmath() != arith::FastMathFlags::none || !sign ||
+        sign.getFastmath() != arith::FastMathFlags::none ||
+        sign.getPredicate() != arith::CmpFPredicate::OGE ||
+        !matchPattern(sign.getRhs(), m_PosZeroFloat()) ||
+        den.getLhs() != exp.getResult() || den.getRhs() != num.getTrueValue())
+      return failure();
+    auto which = exp.getOperand().getDefiningOp<arith::SelectOp>();
+    if (!which || which.getCondition() != sign.getResult() ||
+        which.getFalseValue() != sign.getLhs())
+      return failure();
+    auto neg = which.getTrueValue().getDefiningOp<arith::NegFOp>();
+    if (!neg || neg.getOperand() != sign.getLhs() ||
+        neg.getFastmath() != arith::FastMathFlags::none)
+      return failure();
+    b.replaceOpWithNewOp<StableSigmoidOp>(div, sign.getLhs());
+    return success();
+  }
+};
+
+struct ExpandStableSigmoid : OpRewritePattern<StableSigmoidOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(StableSigmoidOp op,
+                                PatternRewriter &b) const override {
+    Location loc = op.getLoc();
+    Value x = op.getInput();
+    Value zero = arith::ConstantOp::create(b, loc, b.getZeroAttr(x.getType()));
+    Value one = arith::ConstantOp::create(b, loc, b.getOneAttr(x.getType()));
+    Value sign =
+        arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OGE, x, zero);
+    // exp(+0) == exp(-0). Keep the primal and derivative expressions
+    // identical so a gate which needs both evaluates the exponential once.
+    Value magnitude = math::AbsFOp::create(b, loc, x);
+    Value exponent = arith::NegFOp::create(b, loc, magnitude);
+    Value z = math::ExpOp::create(b, loc, exponent);
+    Value num = arith::SelectOp::create(b, loc, sign, one, z);
+    Value den = arith::AddFOp::create(b, loc, z, one);
+    b.replaceOpWithNewOp<arith::DivFOp>(op, num, den);
+    return success();
+  }
+};
+
 struct DetachSoftmaxShift : OpRewritePattern<arith::SubFOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -2378,8 +2443,9 @@ void addFoldExpandedSum(RewritePatternSet &patterns, PatternBenefit benefit) {
 }
 void addDetachSoftmaxShift(RewritePatternSet &patterns,
                            PatternBenefit benefit) {
-  patterns.add<DetachSoftmaxShift, DetachGuardedLogSumExp>(
-      patterns.getContext(), benefit);
+  patterns
+      .add<DetachSoftmaxShift, DetachGuardedLogSumExp, RecognizeStableSigmoid>(
+          patterns.getContext(), benefit);
 }
 void addStoreZeroedGradient(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> zeroedArgs,
@@ -2648,7 +2714,7 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
   if (options.detachSoftmaxShift)
     enzyme::addDetachSoftmaxShift(patterns);
   else
-    patterns.add<ExpandLogSoftmax>(patterns.getContext());
+    patterns.add<ExpandLogSoftmax, ExpandStableSigmoid>(patterns.getContext());
 
   return success();
 }

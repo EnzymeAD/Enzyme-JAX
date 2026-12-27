@@ -53,6 +53,20 @@ def LogSoftmaxOp : TritonExtOp<"log_softmax",
   let hasVerifier = 1;
 }
 
+def StableSigmoidOp : TritonExtOp<"stable_sigmoid",
+    [NoMemoryEffect, SameOperandsAndResultType]> {
+  let summary = "Binary normalization with an exponent bounded above by zero";
+  let description = [{
+    With z = exp(x >= 0 ? -x : x), compute (x >= 0 ? 1 : z) / (1 + z).
+    Keep this form through AD to use the bounded derivative on both sides
+    of zero. Expand the primal back into the original operations after AD.
+  }];
+  let arguments = (ins RankedTensorOf<[F32]>:$input);
+  let results = (outs RankedTensorOf<[F32]>:$result);
+  let assemblyFormat = "$input prop-dict attr-dict `:` type($input)";
+  let hasVerifier = 1;
+}
+
 def TritonCallOp : TritonExtOp<"call", [
   DeclareOpInterfaceMethods<SymbolUserOpInterface>,
   DeclareOpInterfaceMethods<CallOpInterface>,

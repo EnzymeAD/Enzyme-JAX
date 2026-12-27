@@ -2008,7 +2008,10 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     previous sum. The partial sums must not escape. Keep the empty-row
     guards and unrelated uses of the maximum. For FP32 log-softmax
     (natural or base two), differentiate the normalized result directly.
-    This may change derivative rounding. After AD run
+    For an FP32 sigmoid using a sign test and a bounded exponential
+    z = exp(-abs(x)), reuse z and use z / (1 + z)^2 for its derivative.
+    This avoids cancellation after the primal rounds to one.
+    These rules may change derivative rounding. After AD run
     remove-unnecessary-enzyme-ops and enzyme-triton-opt without
     detach-softmax-shift to restore ordinary Triton operations.
   }];
@@ -2053,7 +2056,7 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     Option<"scheduleLoopLoads", "schedule-loop-loads", "unsigned", "0",
            "Launch stage count for scheduling recurrent loads after AD (0 disables)">,
     Option<"detachSoftmaxShift", "detach-softmax-shift", "bool", "false",
-           "Detach cancelling maximum shifts in softmax, log-softmax and guarded log-sum-exp before AD">
+           "Recognize stable normalizations and detach cancelling maximum shifts before AD">
   ];
 }
 

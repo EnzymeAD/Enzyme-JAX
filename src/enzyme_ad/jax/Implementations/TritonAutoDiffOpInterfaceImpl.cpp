@@ -182,13 +182,14 @@ static bool isHandle(Type type) {
 
 using triton_detail::expandReduction;
 using triton_detail::sum;
+using StableSigmoidOp = enzymexla::triton_ext::StableSigmoidOp;
 using LogSoftmaxOp = enzymexla::triton_ext::LogSoftmaxOp;
 
 // The log and exponential base factors cancel. Both modes need only the
 // normalized result, including when Enzyme must tape it across a loop.
-static Value logSoftmaxGradient(OpBuilder &b, LogSoftmaxOp op,
-                                MGradientUtils *g, Value y, Value seed,
-                                bool reverse) {
+static Value normalizationGradient(OpBuilder &b, LogSoftmaxOp op,
+                                   MGradientUtils *g, Value y, Value seed,
+                                   bool reverse) {
   Location loc = op.getLoc();
   Value p;
   if (op.getBase2())
@@ -214,25 +215,56 @@ static Value logSoftmaxGradient(OpBuilder &b, LogSoftmaxOp op,
                                reverse ? weight(correction) : correction);
 }
 
-struct LogSoftmaxFwd
-    : AutoDiffOpInterface::ExternalModel<LogSoftmaxFwd, LogSoftmaxOp> {
+// For either sign of x the derivative is z / (1 + z)^2 with
+// z = exp(-abs(x)). Using the input preserves the small positive
+// gradient even when the primal rounds to one.
+static Value normalizationGradient(OpBuilder &b, StableSigmoidOp op,
+                                   MGradientUtils *g, Value x, Value seed,
+                                   bool) {
+  Location loc = op.getLoc();
+  Value one = arith::ConstantOp::create(b, loc, b.getOneAttr(x.getType()));
+  Value magnitude = math::AbsFOp::create(b, loc, x);
+  Value exponent = arith::NegFOp::create(b, loc, magnitude);
+  Value z = math::ExpOp::create(b, loc, exponent);
+  Value den = arith::AddFOp::create(b, loc, z, one);
+  Value reciprocal = arith::DivFOp::create(b, loc, one, den);
+  Value square = arith::MulFOp::create(b, loc, reciprocal, reciprocal);
+  Value slope = arith::MulFOp::create(b, loc, z, square);
+  Value grad =
+      arith::MulFOp::create(b, loc, seed, g->broadcastToWidth(b, loc, slope));
+  if (!g->strongZero)
+    return grad;
+  Value zeros = zero(b, loc, seed.getType());
+  Value inactive =
+      arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OEQ, seed, zeros);
+  return arith::SelectOp::create(b, loc, inactive, zeros, grad);
+}
+
+static Value normalizationResidual(LogSoftmaxOp op) { return op.getResult(); }
+static Value normalizationResidual(StableSigmoidOp op) { return op.getInput(); }
+
+template <typename Op>
+struct NormalizationFwd
+    : AutoDiffOpInterface::ExternalModel<NormalizationFwd<Op>, Op> {
   LogicalResult createForwardModeTangent(Operation *orig, OpBuilder &b,
                                          MGradientUtils *g) const {
-    auto op = cast<LogSoftmaxOp>(orig);
+    auto op = cast<Op>(orig);
     if (g->isConstantValue(op.getResult()))
       return success();
-    Value y = g->getNewFromOriginal(op.getResult());
+    Value saved = g->getNewFromOriginal(normalizationResidual(op));
     OpBuilder::InsertionGuard guard(b);
-    b.setInsertionPointAfter(y.getDefiningOp());
+    b.setInsertionPointAfter(g->getNewFromOriginal(orig));
     Value dx = tangent(op.getInput(), b, g);
     g->setDiffe(op.getResult(),
-                logSoftmaxGradient(b, op, g, y, dx, /*reverse=*/false), b);
+                normalizationGradient(b, op, g, saved, dx, /*reverse=*/false),
+                b);
     return success();
   }
 };
 
-struct LogSoftmaxRev
-    : ReverseAutoDiffOpInterface::ExternalModel<LogSoftmaxRev, LogSoftmaxOp> {
+template <typename Op>
+struct NormalizationRev
+    : ReverseAutoDiffOpInterface::ExternalModel<NormalizationRev<Op>, Op> {
   LogicalResult createShadowValues(Operation *, OpBuilder &,
                                    MGradientUtilsReverse *) const {
     return success();
@@ -240,27 +272,28 @@ struct LogSoftmaxRev
 
   SmallVector<Value> cacheValues(Operation *orig,
                                  MGradientUtilsReverse *g) const {
-    auto op = cast<LogSoftmaxOp>(orig);
+    auto op = cast<Op>(orig);
     if (g->isConstantValue(op.getResult()))
       return {};
-    Value y = g->getNewFromOriginal(op.getResult());
-    OpBuilder b(y.getDefiningOp());
-    b.setInsertionPointAfter(y.getDefiningOp());
-    return {g->initAndPushCache(y, b)};
+    Value saved = g->getNewFromOriginal(normalizationResidual(op));
+    OpBuilder b(g->getNewFromOriginal(orig));
+    b.setInsertionPointAfter(g->getNewFromOriginal(orig));
+    return {g->initAndPushCache(saved, b)};
   }
 
   LogicalResult createReverseModeAdjoint(Operation *orig, OpBuilder &b,
                                          MGradientUtilsReverse *g,
                                          SmallVector<Value> caches) const {
-    auto op = cast<LogSoftmaxOp>(orig);
+    auto op = cast<Op>(orig);
     if (g->isConstantValue(op.getResult()))
       return success();
     Value dy = g->diffe(op.getResult(), b);
     g->zeroDiffe(op.getResult(), b);
-    Value y = g->popCache(caches.front(), b);
+    Value saved = g->popCache(caches.front(), b);
     if (!g->isConstantValue(op.getInput()))
-      g->addToDiffe(op.getInput(),
-                    logSoftmaxGradient(b, op, g, y, dy, /*reverse=*/true), b);
+      g->addToDiffe(
+          op.getInput(),
+          normalizationGradient(b, op, g, saved, dy, /*reverse=*/true), b);
     return success();
   }
 };
@@ -1054,7 +1087,11 @@ void mlir::enzyme::registerTritonDialectAutoDiffInterface(
     DialectRegistry &registry) {
   registry.addExtension(
       +[](MLIRContext *context, enzymexla::triton_ext::TritonExtDialect *) {
-        LogSoftmaxOp::attachInterface<LogSoftmaxFwd, LogSoftmaxRev>(*context);
+        LogSoftmaxOp::attachInterface<NormalizationFwd<LogSoftmaxOp>,
+                                      NormalizationRev<LogSoftmaxOp>>(*context);
+        StableSigmoidOp::attachInterface<NormalizationFwd<StableSigmoidOp>,
+                                         NormalizationRev<StableSigmoidOp>>(
+            *context);
       });
   registry.addExtension(+[](MLIRContext *context, triton::TritonDialect *) {
     context->getOrLoadDialect<mlir::gpu::GPUDialect>();
