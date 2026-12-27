@@ -11,6 +11,8 @@
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "src/enzyme_ad/jax/Analysis/TritonAtomicAccess.h"
+#include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
 #include "src/enzyme_ad/jax/Implementations/TritonReductionUtils.h"
 #include "src/enzyme_ad/jax/Passes/Passes.h"
 #include "src/enzyme_ad/jax/Passes/TritonLoopTape.h"
@@ -60,6 +62,8 @@ struct Replay {
   bool same(Value f, Value r) {
     if (f == r)
       return true;
+    if (!f || !r)
+      return false;
     if (f == tape.forward.getInductionVar())
       return r == tape.slot;
     if (f == tape.store->getOperand(0))
@@ -245,6 +249,58 @@ static Value matchReadout(tt::StoreOp store, Value sum, Value q) {
   return q;
 }
 
+// R(Y * U) can use either side of the readout. For a row gate this
+// is q * dq. For a column gate it is the seed times the forward output.
+// In both cases reload an exact local value, never a global reduction.
+struct ReadoutProduct {
+  Value factor, ptr, mask;
+  llvm::SetVector<Operation *> address;
+
+  bool matchOutput(Replay &replay, Value y, Value tile, unsigned axis,
+                   tt::LoadOp seed) {
+    auto &tape = replay.tape;
+    auto &options = replay.options;
+    if (seed.getMask() &&
+        (!seed.getOther() || !matchPattern(seed.getOther(), m_PosZeroFloat())))
+      return false;
+    for (auto store : tape.forward.getBody()->getOps<tt::StoreOp>()) {
+      auto sum = store.getValue().getDefiningOp<tt::ReduceOp>();
+      if (!isSum(sum, axis) || !replay.same(store.getMask(), seed.getMask()))
+        continue;
+      auto product = sum.getOperand(0).getDefiningOp<arith::MulFOp>();
+      if (!product || product.getRoundingmode() ||
+          !replay.same(other(product, y), tile))
+        continue;
+      auto arg = dyn_cast<BlockArgument>(pointerRoot(store.getPtr()));
+      if (!arg || arg.getOwner() != tape.forward->getBlock() ||
+          !llvm::is_contained(options.noaliasArgs, arg.getArgNumber()) ||
+          findInvalidUse(arg, [&](Operation *op) { return op == store; }) ||
+          !enzyme::isInjectiveTritonStore(store, arg, options.gradientGrid,
+                                          options.gradientConstants))
+        continue;
+      factor = seed;
+      ptr = store.getPtr();
+      mask = seed.getMask();
+      return tape.collectAddress(ptr, address);
+    }
+    return false;
+  }
+
+  Value emit(PatternRewriter &rewriter, Location loc, LoopTape &tape) {
+    IRMapping map;
+    map.map(tape.forward.getInductionVar(), tape.slot);
+    for (Operation *op : address)
+      rewriter.clone(*op, map);
+    Value zero;
+    if (mask)
+      zero = arith::ConstantOp::create(rewriter, loc,
+                                       rewriter.getZeroAttr(factor.getType()));
+    Value cached =
+        tt::LoadOp::create(rewriter, loc, map.lookupOrDefault(ptr), mask, zero);
+    return arith::MulFOp::create(rewriter, loc, factor, cached);
+  }
+};
+
 // With X the incoming state, Y the updated state, d the adjoint from later
 // steps and U the local output contribution, the two sweeps have the form
 //
@@ -316,38 +372,46 @@ struct ReduceStateAdjoint : OpRewritePattern<memref::AllocOp> {
         auto replay = onlyUser<arith::AddFOp>(scaled);
         OuterProduct b;
         Projection gate;
-        if (!replay || !replay->hasOneUse() ||
-            !Replay{*tape, options}.same(y, replay) ||
+        Replay equivalent{*tape, options};
+        if (!replay || !replay->hasOneUse() || !equivalent.same(y, replay) ||
             !b.match(other(replay, scaled)) || !gate.match(product, scale))
           continue;
 
         unsigned axis = gate.axis;
         auto dq = contraction(replay, u.tile[1 - axis], axis, rev.getBody());
-        auto dk = contraction(total, b.tile[1 - axis], axis, rev.getBody());
+        bool useOutput = !dq;
+        if (useOutput)
+          dq = contraction(replay, u.tile[axis], 1 - axis, rev.getBody());
+        auto update = contraction(total, b.tile[1 - axis], axis, rev.getBody());
         Operation *insert = gate.path.back();
-        if (!dq || !dk || !dk->isBeforeInBlock(insert))
+        if (!dq || !update || !update->isBeforeInBlock(insert))
           continue;
 
         for (auto store : rev.getBody()->getOps<tt::StoreOp>()) {
-          Value q = matchReadout(store, dq->getResult(0), u.vector[axis]);
-          if (!q || !available(store.getPtr(), insert) ||
-              !available(store.getMask(), insert))
-            continue;
           GradientSlice slice{*tape, replay};
           if (!slice.match(store, options) || slice.sum != dq)
             continue;
+          ReadoutProduct readout;
+          if (useOutput) {
+            if (u.vector[axis] != slice.seed ||
+                !readout.matchOutput(equivalent, y, u.tile[1 - axis], axis,
+                                     slice.seed))
+              continue;
+          } else {
+            readout.factor =
+                matchReadout(store, dq->getResult(0), u.vector[axis]);
+            readout.ptr = store.getPtr();
+            readout.mask = store.getMask();
+            if (!readout.factor || !available(readout.ptr, insert) ||
+                !available(readout.mask, insert))
+              continue;
+          }
 
           Location loc = insert->getLoc();
           rewriter.setInsertionPoint(insert);
-          Value zero;
-          if (store.getMask())
-            zero = arith::ConstantOp::create(rewriter, loc,
-                                             rewriter.getZeroAttr(q.getType()));
-          Value cached = tt::LoadOp::create(rewriter, loc, store.getPtr(),
-                                            store.getMask(), zero);
-          Value plus = arith::MulFOp::create(rewriter, loc, q, cached);
+          Value plus = readout.emit(rewriter, loc, *tape);
           Value minus = arith::MulFOp::create(rewriter, loc, b.vector[axis],
-                                              dk->getResult(0));
+                                              update->getResult(0));
           Value delta = arith::SubFOp::create(rewriter, loc, plus, minus);
           if (gate.scalar)
             delta = sum(rewriter, loc, delta, 0);

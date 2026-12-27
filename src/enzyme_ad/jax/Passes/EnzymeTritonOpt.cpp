@@ -712,6 +712,11 @@ std::optional<LoopTape> LoopTape::match(memref::AllocOp alloc) {
   return LoopTape{store, load, dealloc, forward, reverse, slot};
 }
 
+bool LoopTape::collectAddress(Value address,
+                              llvm::SetVector<Operation *> &ops) const {
+  return collectRecipe(address, forward, /*source=*/{}, ops);
+}
+
 void LoopTape::erase(PatternRewriter &rewriter) const {
   Operation *alloc = store->getOperand(1).getDefiningOp();
   rewriter.eraseOp(load);
