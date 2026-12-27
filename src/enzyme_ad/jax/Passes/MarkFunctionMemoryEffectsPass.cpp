@@ -191,44 +191,62 @@ struct MarkFunctionMemoryEffectsPass
     return isa<LLVM::LLVMPointerType, MemRefType>(t);
   }
 
+  void
+  recordEffectsForOperand(ArrayRef<MemoryEffects::EffectInstance> memEffects,
+                          OpOperand *operand, BitVector &effects) {
+    for (const auto &effect : memEffects) {
+      if (!effect.getValue() || effect.getValue() == operand->get()) {
+        insertMemoryEffects(effects, effect);
+      }
+    }
+  }
+
   void analyzeMemoryEffects(
       Operation *op, OpOperand *operand, BitVector &effects,
-      DenseMap<SymbolRefAttr, SmallVector<BitVector>> &funcArgEffects) {
-    auto memEffectsOrNothing = getEffectsRecursively(op);
-    if (!memEffectsOrNothing.has_value()) {
+      DenseMap<Operation *,
+               std::optional<SmallVector<MemoryEffects::EffectInstance>>>
+          &regionOpEffectsCache) {
+    if (effects.all())
+      return;
+
+    // Leaf ops have no nested regions; query MemoryEffectOpInterface directly
+    // without allocating a cache entry for every op in large functions.
+    if (op->getNumRegions() == 0) {
+      if (auto memOp = dyn_cast<MemoryEffectOpInterface>(op)) {
+        SmallVector<MemoryEffects::EffectInstance, 4> memEffects;
+        memOp.getEffects(memEffects);
+        recordEffectsForOperand(memEffects, operand, effects);
+        return;
+      }
+      if (op->hasTrait<OpTrait::HasRecursiveMemoryEffects>())
+        return;
       insertMemoryEffects(effects);
       return;
     }
-    auto &memEffects = memEffectsOrNothing.value();
 
-    for (const auto &effect : memEffects) {
-      if (!effect.getValue() ||
-          (effect.getValue() && effect.getValue() == operand->get())) {
-        if (isa<MemoryEffects::Read>(effect.getEffect())) {
-          effects.set(0);
-        } else if (isa<MemoryEffects::Write>(effect.getEffect())) {
-          effects.set(1);
-        } else if (isa<MemoryEffects::Allocate>(effect.getEffect())) {
-          effects.set(2);
-        } else if (isa<MemoryEffects::Free>(effect.getEffect())) {
-          effects.set(3);
-        } else {
-          assert(false && "unknown memory effect");
-        }
-      }
+    // Region ops (such as stablehlo.while with hundreds of iter_args) can be
+    // reached from many function arguments; cache their recursive effects once.
+    auto [it, inserted] = regionOpEffectsCache.try_emplace(op);
+    if (inserted)
+      it->second = getEffectsRecursively(op);
+    if (!it->second.has_value()) {
+      insertMemoryEffects(effects);
+      return;
     }
+    recordEffectsForOperand(*it->second, operand, effects);
   }
 
   void analyzeFunctionArgumentMemoryEffects(
       FunctionOpInterface funcOp, SmallVector<BitVector> &argEffects,
       DenseMap<SymbolRefAttr, SmallVector<BitVector>> &funcArgEffects) {
-    auto *ctx = funcOp->getContext();
-    OpBuilder builder(ctx);
-
     DenseMap<Value, unsigned> valueToArgIndex;
     for (unsigned i = 0; i < funcOp.getNumArguments(); i++) {
       valueToArgIndex[funcOp.getArgument(i)] = i;
     }
+
+    DenseMap<Operation *,
+             std::optional<SmallVector<MemoryEffects::EffectInstance>>>
+        regionOpEffectsCache;
 
     // BFS traversal starting from arguments
     std::queue<Value> worklist;
@@ -257,7 +275,7 @@ struct MarkFunctionMemoryEffectsPass
                                 funcArgEffects);
         } else {
           analyzeMemoryEffects(user, &use, argEffects[argIndex],
-                               funcArgEffects);
+                               regionOpEffectsCache);
         }
 
         for (auto result : user->getResults()) {
