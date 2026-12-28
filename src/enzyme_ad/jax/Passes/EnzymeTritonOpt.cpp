@@ -2225,9 +2225,10 @@ static bool matchesSoftmax(arith::SubFOp centered, unsigned axis) {
 }
 
 // On finite rows the two paths through m in log(sum(exp(x - m))) + m
-// cancel. An empty partition takes the constant -inf arm instead. Detach
-// both paths or neither, without changing the guard or the forward values.
-struct DetachGuardedLogSumExp : OpRewritePattern<arith::AddFOp> {
+// cancel. The same holds for (target - m) - log(sum(exp(x - m))).
+// An empty partition takes the constant -inf arm. Detach both paths or
+// neither, without changing the guard or reassociating the forward values.
+struct DetachGuardedLogSumExp : OpRewritePattern<arith::SelectOp> {
   using OpRewritePattern::OpRewritePattern;
 
   struct Normalization {
@@ -2307,12 +2308,9 @@ struct DetachGuardedLogSumExp : OpRewritePattern<arith::AddFOp> {
                          prevMax, carry, factor};
   }
 
-  LogicalResult matchAndRewrite(arith::AddFOp add,
+  LogicalResult matchAndRewrite(arith::SelectOp result,
                                 PatternRewriter &rewriter) const override {
-    if (!add.getType().isF32() || add.getRoundingmode() || !add->hasOneUse())
-      return failure();
-    auto result = dyn_cast<arith::SelectOp>(*add->getUsers().begin());
-    if (!result || result.getFalseValue() != add.getResult() ||
+    if (!result.getType().isF32() || !result.getFalseValue().hasOneUse() ||
         !matchPattern(result.getTrueValue(), m_NegInfFloat()))
       return failure();
     Value empty = result.getCondition();
@@ -2325,10 +2323,27 @@ struct DetachGuardedLogSumExp : OpRewritePattern<arith::AddFOp> {
     if (sentinel != result.getTrueValue())
       return failure();
 
-    unsigned m = add.getLhs() == maximum ? 0 : 1;
-    if (add.getOperand(m) != maximum)
+    Operation *outerShift;
+    unsigned m;
+    Operation *log;
+    Value active = result.getFalseValue();
+    if (auto add = active.getDefiningOp<arith::AddFOp>()) {
+      m = add.getLhs() == maximum ? 0 : 1;
+      if (add.getRoundingmode() || add.getOperand(m) != maximum)
+        return failure();
+      outerShift = add;
+      log = add.getOperand(1 - m).getDefiningOp();
+    } else if (auto sub = active.getDefiningOp<arith::SubFOp>()) {
+      auto target = sub.getLhs().getDefiningOp<arith::SubFOp>();
+      if (!target || !target->hasOneUse() || target.getRhs() != maximum ||
+          target.getRoundingmode() || sub.getRoundingmode())
+        return failure();
+      outerShift = target;
+      m = 1;
+      log = sub.getRhs().getDefiningOp();
+    } else {
       return failure();
-    auto *log = add.getOperand(1 - m).getDefiningOp();
+    }
     if (!isa_and_nonnull<math::LogOp, math::Log2Op>(log) || !log->hasOneUse())
       return failure();
     auto norm =
@@ -2380,7 +2395,7 @@ struct DetachGuardedLogSumExp : OpRewritePattern<arith::AddFOp> {
     if (norm->carry)
       detach(norm->carry, norm->factor);
     detach(centered, 1);
-    detach(add, m);
+    detach(outerShift, m);
     return success();
   }
 };

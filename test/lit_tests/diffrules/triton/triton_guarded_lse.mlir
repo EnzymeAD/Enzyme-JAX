@@ -1,6 +1,8 @@
 // REQUIRES: triton
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt | FileCheck %s --check-prefix=KEEP --implicit-check-not=ignore_derivatives
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="detach-softmax-shift=true" | FileCheck %s
+// RUN: sed 's/%%raw = arith.addf %%log, %%m/%%target = arith.subf %%one, %%m : f32\n    %%raw = arith.subf %%target, %%log/' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" | FileCheck %s --check-prefix=LOGP
+// RUN: sed 's/%%raw = arith.addf %%log, %%m/%%target = arith.subf %%one, %%m : f32\n    %%raw = arith.subf %%target, %%log/;s/tt.store %extra, %%m /tt.store %extra, %%target /' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" | FileCheck %s --check-prefix=KEEP --implicit-check-not=ignore_derivatives
 // RUN: sed 's/math.log /math.log2 /;s/math.exp /math.exp2 /' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" | FileCheck %s
 // RUN: sed 's/%%m, %%empty/%%empty, %%m/;s/%%log, %%m/%%m, %%log/' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" | FileCheck %s --check-prefix=SWAP
 // RUN: sed 's/math.log /math.log2 /' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" | FileCheck %s --check-prefix=KEEP --implicit-check-not=ignore_derivatives
@@ -13,6 +15,16 @@
 
 // SWAP-LABEL: tt.func public @guarded(
 // SWAP-COUNT-2: enzyme.ignore_derivatives
+// The selected log probability subtracts its shift before the logarithm.
+// Preserve that ordering and keep the gradient of an independent max use.
+// LOGP-LABEL: tt.func public @guarded(
+// LOGP: %[[MAX:.*]] = "tt.reduce"
+// LOGP: enzyme.ignore_derivatives
+// LOGP: %[[LOG:.*]] = math.log
+// LOGP: %[[DET:.*]] = enzyme.ignore_derivatives %[[MAX]] : f32
+// LOGP: %[[TARGET:.*]] = arith.subf %{{.*}}, %[[DET]] : f32
+// LOGP: arith.subf %[[TARGET]], %[[LOG]] : f32
+// LOGP: tt.store %{{.*}}, %[[MAX]] : !tt.ptr<f32>
 // KEEP-LABEL: tt.func public @guarded(
 // CHECK-LABEL: tt.func public @guarded(
 // CHECK: %[[MAX:.*]] = "tt.reduce"
