@@ -20884,52 +20884,56 @@ struct CompareOpCanon final
       }
     }
 
-    // The ranges of signed integer operands may decide the compare for every
-    // element: the guard of a grid's last block when the block count divides
-    // the extent, (n - 1 - lane) - b * block >= 0 over every block and lane.
+    // The ranges of integer operands may decide the compare for every element:
+    // e.g. the guard of a grid's last block when the block count divides the
+    // extent, or an unsigned compare through a signedness bitcast.
     auto elementType = dyn_cast<IntegerType>(
         cast<RankedTensorType>(lhs.getType()).getElementType());
-    if (elementType && elementType.getWidth() > 1 &&
-        !elementType.isUnsignedInteger() &&
-        (!compType || *compType == ComparisonType::SIGNED)) {
-      auto [alo, ahi] = enzyme::getProvableIntegerRange(lhs);
-      auto [blo, bhi] = enzyme::getProvableIntegerRange(rhs);
-      std::optional<bool> value;
-      switch (direction) {
-      case ComparisonDirection::LT:
-        if (ahi < blo)
-          value = true;
-        else if (alo >= bhi)
-          value = false;
-        break;
-      case ComparisonDirection::LE:
-        if (ahi <= blo)
-          value = true;
-        else if (alo > bhi)
-          value = false;
-        break;
-      case ComparisonDirection::GT:
-        if (alo > bhi)
-          value = true;
-        else if (ahi <= blo)
-          value = false;
-        break;
-      case ComparisonDirection::GE:
-        if (alo >= bhi)
-          value = true;
-        else if (ahi < blo)
-          value = false;
-        break;
-      case ComparisonDirection::EQ:
-      case ComparisonDirection::NE:
-        if (ahi < blo || alo > bhi)
-          value = direction == ComparisonDirection::NE;
-        break;
-      }
-      if (value) {
-        rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
-            op, SplatElementsAttr::get(type, rewriter.getBoolAttr(*value)));
-        return success();
+    if (elementType && elementType.getWidth() > 1) {
+      auto expectedCompType = elementType.isUnsignedInteger()
+                                  ? ComparisonType::UNSIGNED
+                                  : ComparisonType::SIGNED;
+      if (!compType || *compType == ComparisonType::NOTYPE ||
+          *compType == expectedCompType) {
+        auto [alo, ahi] = enzyme::getProvableIntegerRange(lhs);
+        auto [blo, bhi] = enzyme::getProvableIntegerRange(rhs);
+        std::optional<bool> value;
+        switch (direction) {
+        case ComparisonDirection::LT:
+          if (ahi < blo)
+            value = true;
+          else if (alo >= bhi)
+            value = false;
+          break;
+        case ComparisonDirection::LE:
+          if (ahi <= blo)
+            value = true;
+          else if (alo > bhi)
+            value = false;
+          break;
+        case ComparisonDirection::GT:
+          if (alo > bhi)
+            value = true;
+          else if (ahi <= blo)
+            value = false;
+          break;
+        case ComparisonDirection::GE:
+          if (alo >= bhi)
+            value = true;
+          else if (ahi < blo)
+            value = false;
+          break;
+        case ComparisonDirection::EQ:
+        case ComparisonDirection::NE:
+          if (ahi < blo || alo > bhi)
+            value = direction == ComparisonDirection::NE;
+          break;
+        }
+        if (value) {
+          rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
+              op, SplatElementsAttr::get(type, rewriter.getBoolAttr(*value)));
+          return success();
+        }
       }
     }
 

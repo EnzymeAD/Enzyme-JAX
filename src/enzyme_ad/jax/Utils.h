@@ -743,6 +743,21 @@ getProvableIntegerRange(Value v, int depth = 0) {
     }
     return typeRange();
   }
+  if (auto bitcast = dyn_cast<stablehlo::BitcastConvertOp>(def)) {
+    auto inTy = cast<RankedTensorType>(bitcast.getOperand().getType());
+    auto inEty = dyn_cast<IntegerType>(inTy.getElementType());
+    // A same-shape, same-width integer bitcast preserves ordering whenever the
+    // signedness does not change, or when the interval stays on one side of
+    // the sign-bit boundary (both sign bits 0 or both sign bits 1).
+    if (inEty && inTy.getShape() == ty.getShape() &&
+        inEty.getWidth() == width) {
+      auto [lo, hi] = getProvableIntegerRange(bitcast.getOperand(), depth + 1);
+      bool inUns = isUnsignedOrBool(inEty);
+      if (inUns == isUns || lo.isSignBitSet() == hi.isSignBitSet())
+        return {llvm::APSInt(lo, isUns), llvm::APSInt(hi, isUns)};
+    }
+    return typeRange();
+  }
   if (auto clamp = dyn_cast<stablehlo::ClampOp>(def)) {
     // clamp(min, x, max) is minimum(maximum(x, min), max), even when min > max.
     auto x = getProvableIntegerRange(clamp.getOperand(), depth + 1);
