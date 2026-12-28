@@ -7,26 +7,21 @@ func.func @main(%dl: tensor<64xf32>, %d: tensor<64xf32>, %du: tensor<64xf32>, %b
   return %0#0, %0#1 : tensor<64x32xf32>, tensor<i32>
 }
 
-// CPU: func.func private @enzymexla_lapack_sgtsv_0(%[[ARG0:[^:]+]]: tensor<64xf32>, %[[ARG1:[^:]+]]: tensor<64xf32>, %[[ARG2:[^:]+]]: tensor<64xf32>, %[[ARG3:[^:]+]]: tensor<64x32xf32>) -> (tensor<64x32xf32>, tensor<i64>) {
-// CPU-NEXT: %[[CONSTANT_0:.*]] = stablehlo.constant dense<64> : tensor<i64>
-// CPU-NEXT: %[[CONSTANT_1:.*]] = stablehlo.constant dense<32> : tensor<i64>
-// CPU-NEXT: %[[CONSTANT_2:.*]] = stablehlo.constant dense<-1> : tensor<i64>
-// CPU-NEXT: %[[JIT_CALL_0:.*]]:5 = enzymexla.jit_call @enzymexla_lapack_sgtsv_wrapper (%[[CONSTANT_0]], %[[CONSTANT_1]], %[[ARG0]], %[[ARG1]], %[[ARG2]], %[[ARG3]], %[[CONSTANT_0]], %[[CONSTANT_2]]) <operand_layouts = [dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<0> : tensor<1xindex>, dense<0> : tensor<1xindex>, dense<0> : tensor<1xindex>, dense<[0, 1]> : tensor<2xindex>, dense<> : tensor<0xindex>, dense<> : tensor<0xindex>], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 2, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 3, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [2], operand_index = 4, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [3], operand_index = 5, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [4], operand_index = 7, operand_tuple_indices = []>], xla_side_effect_free> : (tensor<i64>, tensor<i64>, tensor<64xf32>, tensor<64xf32>, tensor<64xf32>, tensor<64x32xf32>, tensor<i64>, tensor<i64>) -> (tensor<64xf32>, tensor<64xf32>, tensor<64xf32>, tensor<64x32xf32>, tensor<i64>)
-// CPU-NEXT: return %[[JIT_CALL_0]]#3, %[[JIT_CALL_0]]#4 : tensor<64x32xf32>, tensor<i64>
-// CPU-NEXT: }
-
-// CPU: llvm.func private @enzymexla_lapack_sgtsv_wrapper(%[[ARG0:[^:]+]]: !llvm.ptr {llvm.nofree, llvm.readonly}, %[[ARG1:[^:]+]]: !llvm.ptr {llvm.nofree, llvm.readonly}, %[[ARG2:[^:]+]]: !llvm.ptr {llvm.nofree}, %[[ARG3:[^:]+]]: !llvm.ptr {llvm.nofree}, %[[ARG4:[^:]+]]: !llvm.ptr {llvm.nofree}, %[[ARG5:[^:]+]]: !llvm.ptr {llvm.nofree}, %[[ARG6:[^:]+]]: !llvm.ptr {llvm.nofree, llvm.readonly}, %[[ARG7:[^:]+]]: !llvm.ptr {llvm.nofree, llvm.writeonly}) {
-// CPU-NEXT: %[[GETELEMENTPTR_0:.*]] = llvm.getelementptr %[[ARG2]][1] : (!llvm.ptr) -> !llvm.ptr, f32
-// CPU-NEXT: llvm.call @enzymexla_lapack_sgtsv_(%[[ARG0]], %[[ARG1]], %[[GETELEMENTPTR_0]], %[[ARG3]], %[[ARG4]], %[[ARG5]], %[[ARG6]], %[[ARG7]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr) -> ()
+// CPU: llvm.func @enzymexla_lapack_sgtsv_(!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr)
+// CPU-NEXT: llvm.func private @enzymexla_lapack_sgtsv_wrapper(%arg0: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg1: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg2: !llvm.ptr {llvm.nofree}, %arg3: !llvm.ptr {llvm.nofree}, %arg4: !llvm.ptr {llvm.nofree}, %arg5: !llvm.ptr {llvm.nofree}, %arg6: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg7: !llvm.ptr {llvm.nofree, llvm.writeonly}) {
+// CPU-NEXT: %[[SUBDIAGONAL:.+]] = llvm.getelementptr %arg2[1] : (!llvm.ptr) -> !llvm.ptr, f32
+// CPU-NEXT: llvm.call @enzymexla_lapack_sgtsv_(%arg0, %arg1, %[[SUBDIAGONAL]], %arg3, %arg4, %arg5, %arg6, %arg7) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr) -> ()
 // CPU-NEXT: llvm.return
 // CPU-NEXT: }
-// CPU-NEXT: llvm.func @enzymexla_lapack_sgtsv_(!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr)
+// CPU: func.func @main(%arg0: tensor<64xf32>, %arg1: tensor<64xf32>, %arg2: tensor<64xf32>, %arg3: tensor<64x32xf32>) -> (tensor<64x32xf32>, tensor<i32>) {
+// CPU-DAG: %[[N:.+]] = stablehlo.constant dense<64> : tensor<i64>
+// CPU-DAG: %[[NRHS:.+]] = stablehlo.constant dense<32> : tensor<i64>
+// CPU-DAG: %[[INFO:.+]] = stablehlo.constant dense<-1> : tensor<i64>
+// CPU: %[[CALL:[^ :]+]]:5 = enzymexla.jit_call @enzymexla_lapack_sgtsv_wrapper (%[[N]], %[[NRHS]], %arg0, %arg1, %arg2, %arg3, %[[N]], %[[INFO]]) <operand_layouts = [dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<0> : tensor<1xindex>, dense<0> : tensor<1xindex>, dense<0> : tensor<1xindex>, dense<[0, 1]> : tensor<2xindex>, dense<> : tensor<0xindex>, dense<> : tensor<0xindex>], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 2, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 3, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [2], operand_index = 4, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [3], operand_index = 5, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [4], operand_index = 7, operand_tuple_indices = []>], xla_side_effect_free>
+// CPU-NEXT: %[[INFO32:.+]] = stablehlo.convert %[[CALL]]#4 : (tensor<i64>) -> tensor<i32>
+// CPU-NEXT: return %[[CALL]]#3, %[[INFO32]] : tensor<64x32xf32>, tensor<i32>
 
-// CPU: func.func @main(%[[ARG0:[^:]+]]: tensor<64xf32>, %[[ARG1:[^:]+]]: tensor<64xf32>, %[[ARG2:[^:]+]]: tensor<64xf32>, %[[ARG3:[^:]+]]: tensor<64x32xf32>) -> (tensor<64x32xf32>, tensor<i32>) {
-// CPU-NEXT: %[[VAL_0:.*]]:2 = call @enzymexla_lapack_sgtsv_0(%[[ARG0]], %[[ARG1]], %[[ARG2]], %[[ARG3]]) : (tensor<64xf32>, tensor<64xf32>, tensor<64xf32>, tensor<64x32xf32>) -> (tensor<64x32xf32>, tensor<i64>)
-// CPU-NEXT: %[[CONVERT_0:.*]] = stablehlo.convert %[[VAL_0]]#1 : (tensor<i64>) -> tensor<i32>
-// CPU-NEXT: return %[[VAL_0]]#0, %[[CONVERT_0]] : tensor<64x32xf32>, tensor<i32>
-// CPU-NEXT: }
+
 
 // CUDA: func.func @main(%[[ARG0:[^:]+]]: tensor<64xf32>, %[[ARG1:[^:]+]]: tensor<64xf32>, %[[ARG2:[^:]+]]: tensor<64xf32>, %[[ARG3:[^:]+]]: tensor<64x32xf32>) -> (tensor<64x32xf32>, tensor<i32>) {
 // CUDA-NEXT: %[[CONSTANT_0:.*]] = stablehlo.constant dense<true> : tensor<i1>

@@ -9,21 +9,23 @@ module {
   }
 }
 
-// CPU:  llvm.func @enzymexla_wrapper_lapacke_sgeqrf_[[WRAPPER_ID:[0-9]+]](%arg0: !llvm.ptr, %arg1: !llvm.ptr, %arg2: !llvm.ptr) {
-// CPU-NEXT:    %0 = llvm.mlir.constant(102 : i64) : i64
-// CPU-NEXT:    %1 = llvm.mlir.constant(32 : i64) : i64
-// CPU-NEXT:    %2 = llvm.mlir.constant(64 : i64) : i64
-// CPU-NEXT:    %3 = llvm.call @enzymexla_lapacke_sgeqrf_(%0, %1, %2, %arg0, %1, %arg1) : (i64, i64, i64, !llvm.ptr, i64, !llvm.ptr) -> i64
-// CPU-NEXT:    llvm.store %3, %arg2 : i64, !llvm.ptr
-// CPU-NEXT:    llvm.return
-// CPU-NEXT:  }
-// CPU-NEXT:  llvm.func @enzymexla_lapacke_sgeqrf_(i64, i64, i64, !llvm.ptr, i64, !llvm.ptr) -> i64
-// CPU-NEXT:  func.func @main(%arg0: tensor<32x64xf32>) -> (tensor<32x64xf32>, tensor<32xf32>, tensor<i64>) {
-// CPU-NEXT:    %c = stablehlo.constant dense<-1> : tensor<i64>
-// CPU-NEXT:    %cst = stablehlo.constant dense<0.000000e+00> : tensor<32xf32>
-// CPU-NEXT:    %0:3 = enzymexla.jit_call @enzymexla_wrapper_lapacke_sgeqrf_[[WRAPPER_ID]] (%arg0, %cst, %c) <operand_layouts = [dense<[0, 1]> : tensor<2xindex>, dense<0> : tensor<1xindex>, dense<> : tensor<0xindex>], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 0, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 1, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [2], operand_index = 2, operand_tuple_indices = []>], xla_side_effect_free> : (tensor<32x64xf32>, tensor<32xf32>, tensor<i64>) -> (tensor<32x64xf32>, tensor<32xf32>, tensor<i64>)
-// CPU-NEXT:    return %0#0, %0#1, %0#2 : tensor<32x64xf32>, tensor<32xf32>, tensor<i64>
-// CPU-NEXT:  }
+// CPU: llvm.func @enzymexla_lapacke_sgeqrf_(i64, i64, i64, !llvm.ptr, i64, !llvm.ptr) -> i64
+// CPU-NEXT: llvm.func private @enzymexla_wrapper_lapacke_sgeqrf_(%arg0: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg1: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg2: !llvm.ptr {llvm.nofree}, %arg3: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg4: !llvm.ptr {llvm.nofree, llvm.writeonly}, %arg5: !llvm.ptr {llvm.nofree, llvm.writeonly}) {
+// CPU-DAG: %[[LAYOUT:.+]] = llvm.mlir.constant(102 : i64) : i64
+// CPU-DAG: %[[ARG0:.+]] = llvm.load %arg0 : !llvm.ptr -> i64
+// CPU-DAG: %[[ARG1:.+]] = llvm.load %arg1 : !llvm.ptr -> i64
+// CPU-DAG: %[[ARG3:.+]] = llvm.load %arg3 : !llvm.ptr -> i64
+// CPU: %[[STATUS:.+]] = llvm.call @enzymexla_lapacke_sgeqrf_(%[[LAYOUT]], %[[ARG0]], %[[ARG1]], %arg2, %[[ARG3]], %arg4) : (i64, i64, i64, !llvm.ptr, i64, !llvm.ptr) -> i64
+// CPU-NEXT: llvm.store %[[STATUS]], %arg5 : i64, !llvm.ptr
+// CPU-NEXT: llvm.return
+// CPU-NEXT: }
+// CPU: func.func @main(%arg0: tensor<32x64xf32>) -> (tensor<32x64xf32>, tensor<32xf32>, tensor<i64>) {
+// CPU-DAG: %[[M:.+]] = stablehlo.constant dense<32> : tensor<i64>
+// CPU-DAG: %[[N:.+]] = stablehlo.constant dense<64> : tensor<i64>
+// CPU-DAG: %[[TAU:.+]] = stablehlo.constant dense<0.000000e+00> : tensor<32xf32>
+// CPU-DAG: %[[INFO:.+]] = stablehlo.constant dense<-1> : tensor<i64>
+// CPU: %[[CALL:[^ :]+]]:3 = enzymexla.jit_call @enzymexla_wrapper_lapacke_sgeqrf_ (%[[M]], %[[N]], %arg0, %[[M]], %[[TAU]], %[[INFO]]) <operand_layouts = [dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<[0, 1]> : tensor<2xindex>, dense<> : tensor<0xindex>, dense<0> : tensor<1xindex>, dense<> : tensor<0xindex>], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 2, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 4, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [2], operand_index = 5, operand_tuple_indices = []>], xla_side_effect_free>
+// CPU: return %[[CALL]]#0, %[[CALL]]#1, %[[CALL]]#2 : tensor<32x64xf32>, tensor<32xf32>, tensor<i64>
 
 // CUDA: func.func @main(%arg0: tensor<32x64xf32>) -> (tensor<32x64xf32>, tensor<32xf32>, tensor<i64>) {
 // CUDA-NEXT:   %c = stablehlo.constant dense<0> : tensor<i64>
@@ -40,7 +42,7 @@ module {
 module {
   // CPU: func.func @main(%arg0: tensor<32x64xf64>) -> (tensor<32x64xf64>, tensor<32xf64>, tensor<i64>) {
   func.func @main(%arg0: tensor<32x64xf64>) -> (tensor<32x64xf64>, tensor<32xf64>, tensor<i64>) {
-    // CPU: enzymexla.jit_call @enzymexla_wrapper_lapacke_dgeqrf_[[WRAPPER_ID:[0-9]+]]
+    // CPU: enzymexla.jit_call @enzymexla_wrapper_lapacke_dgeqrf_ (
     %0:3 = enzymexla.lapack.geqrf %arg0 : (tensor<32x64xf64>) -> (tensor<32x64xf64>, tensor<32xf64>, tensor<i64>)
     return %0#0, %0#1, %0#2 : tensor<32x64xf64>, tensor<32xf64>, tensor<i64>
   }
@@ -49,7 +51,7 @@ module {
 module {
   // CPU: func.func @main(%arg0: tensor<32x64xcomplex<f32>>) -> (tensor<32x64xcomplex<f32>>, tensor<32xcomplex<f32>>, tensor<i64>) {
   func.func @main(%arg0: tensor<32x64xcomplex<f32>>) -> (tensor<32x64xcomplex<f32>>, tensor<32xcomplex<f32>>, tensor<i64>) {
-    // CPU: enzymexla.jit_call @enzymexla_wrapper_lapacke_cgeqrf_[[WRAPPER_ID:[0-9]+]]
+    // CPU: enzymexla.jit_call @enzymexla_wrapper_lapacke_cgeqrf_ (
     %0:3 = enzymexla.lapack.geqrf %arg0 : (tensor<32x64xcomplex<f32>>) -> (tensor<32x64xcomplex<f32>>, tensor<32xcomplex<f32>>, tensor<i64>)
     return %0#0, %0#1, %0#2 : tensor<32x64xcomplex<f32>>, tensor<32xcomplex<f32>>, tensor<i64>
   }
@@ -58,7 +60,7 @@ module {
 module {
   // CPU: func.func @main(%arg0: tensor<32x64xcomplex<f64>>) -> (tensor<32x64xcomplex<f64>>, tensor<32xcomplex<f64>>, tensor<i64>) {
   func.func @main(%arg0: tensor<32x64xcomplex<f64>>) -> (tensor<32x64xcomplex<f64>>, tensor<32xcomplex<f64>>, tensor<i64>) {
-    // CPU: enzymexla.jit_call @enzymexla_wrapper_lapacke_zgeqrf_[[WRAPPER_ID:[0-9]+]]
+    // CPU: enzymexla.jit_call @enzymexla_wrapper_lapacke_zgeqrf_ (
     %0:3 = enzymexla.lapack.geqrf %arg0 : (tensor<32x64xcomplex<f64>>) -> (tensor<32x64xcomplex<f64>>, tensor<32xcomplex<f64>>, tensor<i64>)
     return %0#0, %0#1, %0#2 : tensor<32x64xcomplex<f64>>, tensor<32xcomplex<f64>>, tensor<i64>
   }
