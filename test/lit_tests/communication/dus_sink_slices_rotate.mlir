@@ -76,3 +76,30 @@ func.func @cancel_rotate_without_moving_data(%a: tensor<16xf32> {sdy.sharding = 
 // CHECK: %[[W:.+]] = stablehlo.slice %[[NEG]] [3:8]
 // CHECK: %[[D:.+]] = stablehlo.dynamic_update_slice %arg1, %[[W]]
 // CHECK-NEXT: return %[[D]]
+
+// -----
+
+// A rotation along another dimension commutes with the widening: it becomes
+// the same rotation of the widened operand. It is widened once; the other
+// window read here is a shift of it, not a second rotation of another operand.
+sdy.mesh @mesh = <["x"=2, "y"=2]>
+func.func @widen_rotate_along_other_dimension(%a: tensor<16x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>}, %b: tensor<16x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>}) -> tensor<16x8xf32> {
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %n = stablehlo.slice %a [1:16, 0:8] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<16x8xf32>) -> tensor<15x8xf32>
+  %r = "enzymexla.rotate"(%n) <{amount = 1 : i32, dimension = 1 : i32}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<15x8xf32>) -> tensor<15x8xf32>
+  %s0 = stablehlo.slice %r [0:14, 0:8] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<15x8xf32>) -> tensor<14x8xf32>
+  %s1 = stablehlo.slice %r [1:15, 0:8] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<15x8xf32>) -> tensor<14x8xf32>
+  %u = stablehlo.add %s0, %s1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : tensor<14x8xf32>
+  %d = stablehlo.dynamic_update_slice %b, %u, %c1, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<16x8xf32>, tensor<14x8xf32>, tensor<i32>, tensor<i32>) -> tensor<16x8xf32>
+  return %d : tensor<16x8xf32>
+}
+
+// CHECK-LABEL: func.func @widen_rotate_along_other_dimension
+// CHECK-NOT: stablehlo.pad
+// CHECK: %[[R:.+]] = "enzymexla.rotate"(%arg0) <{amount = 1 : i32, dimension = 1 : i32}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<16x8xf32>) -> tensor<16x8xf32>
+// CHECK-NEXT: %[[S:.+]] = "enzymexla.rotate"(%[[R]]) <{amount = 1 : i32, dimension = 0 : i32}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<16x8xf32>) -> tensor<16x8xf32>
+// CHECK-NEXT: %[[ADD:.+]] = stablehlo.add %[[R]], %[[S]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : tensor<16x8xf32>
+// CHECK-NEXT: %[[W:.+]] = stablehlo.slice %[[ADD]] [1:15, 0:8]
+// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg1, %[[W]]
+// CHECK-NEXT: return %[[D]]

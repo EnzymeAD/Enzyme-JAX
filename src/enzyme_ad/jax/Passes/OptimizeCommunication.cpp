@@ -6382,15 +6382,30 @@ struct DUSSinkSlicesComm
                          llvm::to_vector(slice.getLimitIndices()),
                          slice.getStrides(), lo, hi);
       } else if (auto rot = dyn_cast<enzymexla::RotateOp>(op)) {
-        // Pure cancellation: a shift that exactly undoes an existing rotation
-        // returns its operand directly with zero new communication.
-        if (rot.getDimension() != dim || lo + hi != 0)
-          return nullptr;
-        int64_t m = ty.getDimSize(dim);
-        int64_t newAmt = ((rot.getAmount() - lo) % m + m) % m;
-        if (newAmt != 0)
-          return nullptr;
-        res = rot.getOperand();
+        if (rot.getDimension() != dim) {
+          // Along another dimension: the same rotation of the widened operand,
+          // as for its lowered form (`_SPMDInternalOp_MultiRotate`) below.
+          if (shifted)
+            return nullptr;
+          Value x = widen(rot.getOperand(), dim, lo, hi);
+          if (!x)
+            return nullptr;
+          res = enzymexla::RotateOp::create(rewriter, loc, x, rot.getAmount(),
+                                            rot.getDimension());
+          copySharding(v, res);
+          res = finish(res);
+          cacheByExtent = true;
+        } else {
+          // Pure cancellation: a shift that exactly undoes an existing rotation
+          // returns its operand directly with zero new communication.
+          if (lo + hi != 0)
+            return nullptr;
+          int64_t m = ty.getDimSize(dim);
+          int64_t newAmt = ((rot.getAmount() - lo) % m + m) % m;
+          if (newAmt != 0)
+            return nullptr;
+          res = rot.getOperand();
+        }
       } else if (auto ms = dyn_cast<enzymexla::MultiSliceOp>(op)) {
         // Result i is the slice shifted by i along the multislice dimension.
         int64_t shift = cast<OpResult>(v).getResultNumber();
