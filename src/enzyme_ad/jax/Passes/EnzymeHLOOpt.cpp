@@ -25854,12 +25854,12 @@ struct GatherOpCanon final
   }
 };
 
-/// The most runs `GatherIndexRunsToSlices` cuts the start indices of a gather
+/// The most boxes `GatherIndexRunsToSlices` cuts the start indices of a gather
 /// into, each of which becomes a slice. Indices that wrap around at the two
-/// ends of a dimension make up to three runs, and one more seam makes four;
-/// indices of more runs are closer to a permutation, which a gather states
-/// more compactly than its runs do.
-static constexpr size_t kMaxGatherIndexRuns = 4;
+/// ends of a dimension make up to three boxes, and one more seam makes four;
+/// indices of more boxes are closer to a permutation, which a gather states
+/// more compactly than its boxes do.
+static constexpr size_t kMaxGatherIndexBoxes = 4;
 
 /// Returns the position of dimension `dim` once dimension `removed`, which
 /// may be -1 for none, is gone.
@@ -26009,15 +26009,118 @@ static bool isGatherIndexBox(DenseElementsAttr indices, int64_t indexVectorDim,
   return true;
 }
 
+namespace {
+
+/// Constant gather start indices cut into boxes of the operand (see
+/// `cutGatherIndices`): one box, or runs along an axis that are each cut in
+/// turn.
+struct GatherIndexCut {
+  /// The start indices of a box (`outer < 0`).
+  DenseElementsAttr indices;
+  /// The length of this cut along its parent's cut axis (0 at the root).
+  int64_t length = 0;
+  /// The axis the runs lie along: dimension `outer` of the start indices with
+  /// dimension `inner`, if not -1, flattened into it. Without an axis (`outer`
+  /// is -1) the start indices are one box.
+  int64_t outer = -1;
+  int64_t inner = -1;
+  /// The cut of each run, in order along the axis. A std::vector, which,
+  /// unlike a SmallVector, a type can hold of itself.
+  std::vector<GatherIndexCut> runs;
+  /// The number of boxes.
+  size_t numBoxes = 1;
+};
+
+} // namespace
+
+/// Returns the cut of the non-box constant gather start indices `indices` into
+/// the fewest boxes of the operand, or std::nullopt if there is none of at most
+/// `maxBoxes`. The index vectors lie along `indexVectorDim`, and component
+/// `comp` indexes an operand dimension of size `dimSizes[comp]` (see
+/// `isGatherIndexBox`). Without `nested`, the axis is a dimension or two
+/// flattened ones, one dimension first, and every run is a box. With `nested`,
+/// the axis is a dimension not in `cutDims` and a run that is not a box is cut
+/// in turn. Of the axes of fewest boxes the first is kept.
+static std::optional<GatherIndexCut>
+cutGatherIndices(DenseElementsAttr indices, int64_t indexVectorDim,
+                 ArrayRef<int64_t> dimSizes, size_t maxBoxes, bool nested,
+                 ArrayRef<int64_t> cutDims = {}) {
+  std::optional<GatherIndexCut> best;
+  auto indicesTy = cast<RankedTensorType>(indices.getType());
+  int64_t rank = indicesTy.getRank();
+  for (int64_t inner = -1; inner < (nested ? 0 : rank); ++inner) {
+    // A single run along one dimension is the start indices as a whole,
+    // which are not a box; along two flattened dimensions it may be one.
+    size_t minRuns = inner < 0 ? 2 : 1;
+    // At the root of the nested search, all-box cuts were already tried, so at
+    // least one run must split further (`numRuns < maxBoxes`).
+    size_t maxRuns = nested && cutDims.empty() ? maxBoxes - 1 : maxBoxes;
+    for (int64_t outer = 0; outer < rank && maxRuns >= minRuns; ++outer) {
+      if (outer == indexVectorDim || inner == indexVectorDim ||
+          outer == inner || indicesTy.getDimSize(outer) == 1 ||
+          (inner >= 0 && indicesTy.getDimSize(inner) == 1) ||
+          llvm::is_contained(cutDims, outer))
+        continue;
+      SmallVector<int64_t> bounds =
+          findGatherIndexRunBounds(indices, outer, inner, indexVectorDim);
+      // Runs that average fewer than two positions are scattered indices,
+      // which a gather states more compactly than a slice of each.
+      size_t numRuns = bounds.size() - 1;
+      if (numRuns > maxRuns || numRuns < minRuns ||
+          static_cast<size_t>(bounds.back()) < 2 * numRuns)
+        continue;
+      SmallVector<int64_t, 4> nextCutDims(cutDims.begin(), cutDims.end());
+      if (nested)
+        nextCutDims.push_back(outer);
+      int64_t runVectorDim = dimWithout(indexVectorDim, inner);
+      GatherIndexCut candidate;
+      candidate.outer = outer;
+      candidate.inner = inner;
+      candidate.numBoxes = 0;
+      for (size_t run = 0; run < numRuns; ++run) {
+        DenseElementsAttr runIndices = sliceGatherIndexAxis(
+            indices, outer, inner, bounds[run], bounds[run + 1]);
+        std::optional<GatherIndexCut> runCut;
+        if (isGatherIndexBox(runIndices, runVectorDim, dimSizes)) {
+          runCut.emplace();
+          runCut->indices = runIndices;
+        } else if (nested) {
+          // A run that is cut in turn leaves one box at least to each of the
+          // runs that follow.
+          size_t maxRunBoxes =
+              maxBoxes - candidate.numBoxes - (numRuns - run - 1);
+          if (maxRunBoxes >= 2)
+            runCut =
+                cutGatherIndices(runIndices, runVectorDim, dimSizes,
+                                 maxRunBoxes, /*nested=*/true, nextCutDims);
+        }
+        if (!runCut)
+          break;
+        runCut->length = bounds[run + 1] - bounds[run];
+        candidate.numBoxes += runCut->numBoxes;
+        candidate.runs.push_back(std::move(*runCut));
+      }
+      if (candidate.runs.size() != numRuns)
+        continue;
+      maxBoxes = candidate.numBoxes - 1;
+      maxRuns = nested && cutDims.empty() ? maxBoxes - 1 : maxBoxes;
+      best = std::move(candidate);
+    }
+  }
+  return best;
+}
+
 /// Rewrites a `stablehlo.gather` whose constant start indices read the
-/// operand in at most `kMaxGatherIndexRuns` boxes, laid end to end along one
-/// axis of the index grid, into a `concatenate` of the boxes. Along the axis
-/// each box is a run of consecutive indices (see `findGatherIndexRunBounds`),
-/// and the gather of a box is what `GatherOpCanon` rewrites into a `slice`
-/// (see `isGatherIndexBox`), which is how each box is rewritten here. The axis
-/// is a dimension of the start indices, or two of them flattened, which
-/// covers indices linearized over them; the result is then reshaped and
-/// transposed back. Gathers with a window along an indexed dimension or with
+/// operand in at most `kMaxGatherIndexBoxes` boxes into `concatenate`s of the
+/// boxes. The start indices are cut into runs of consecutive indices along an
+/// axis of the index grid (see `cutGatherIndices`): a dimension of the start
+/// indices, or two of them flattened, which covers indices linearized over
+/// them; the result is then reshaped and transposed back. Where no axis has
+/// runs that are all boxes, a run along a dimension is cut in turn along
+/// another one; indices that are shifted after being linearized over several
+/// dimensions have such runs. The gather of a box is what `GatherOpCanon`
+/// rewrites into a `slice` (see `isGatherIndexBox`), which is how each box is
+/// rewritten here. Gathers with a window along an indexed dimension or with
 /// batching dimensions are left alone. The gather's `sdy.sharding` is carried
 /// over to the result.
 ///
@@ -26031,9 +26134,8 @@ struct GatherIndexRunsToSlices final
 
   LogicalResult matchAndRewriteImpl(stablehlo::GatherOp op,
                                     PatternRewriter &rewriter) const {
-    Value operand = op.getOperand();
     Value indices = op.getStartIndices();
-    auto operandTy = cast<RankedTensorType>(operand.getType());
+    auto operandTy = cast<RankedTensorType>(op.getOperand().getType());
     auto indicesTy = cast<RankedTensorType>(indices.getType());
     auto resultTy = cast<RankedTensorType>(op.getType());
     auto dnums = op.getDimensionNumbers();
@@ -26062,56 +26164,32 @@ struct GatherIndexRunsToSlices final
       indexAttr = *evaluated;
     }
 
-    // The axis the boxes lie along is dimension `outer` of the start indices
-    // with dimension `inner`, if not -1, flattened into it. Of all choices
-    // the one of fewest boxes is kept, one dimension before two. Without an
-    // axis (`outer` is -1), the start indices as a whole are one box.
-    int64_t outer = -1, inner = -1;
-    SmallVector<DenseElementsAttr> boxes;
+    GatherIndexCut cut;
     if (isGatherIndexBox(indexAttr, indexVectorDim, indexedDimSizes)) {
       // `GatherOpCanon` reads one box from a literal constant as it is.
       if (isLiteral)
         return GatherOpCanon::tryRewriteGatherWithClampedIotaIndexing(op,
                                                                       rewriter);
-      boxes.push_back(indexAttr);
-    }
-    size_t maxRuns = boxes.empty() ? kMaxGatherIndexRuns : 0;
-    for (int64_t candInner = -1; candInner < indicesRank; ++candInner) {
-      for (int64_t candOuter = 0; candOuter < indicesRank && maxRuns > 0;
-           ++candOuter) {
-        if (candOuter == indexVectorDim || candInner == indexVectorDim ||
-            candOuter == candInner || indicesTy.getDimSize(candOuter) == 1 ||
-            (candInner >= 0 && indicesTy.getDimSize(candInner) == 1))
-          continue;
-        SmallVector<int64_t> bounds = findGatherIndexRunBounds(
-            indexAttr, candOuter, candInner, indexVectorDim);
-        // A single run along one dimension is the start indices as a whole,
-        // which are not a box. Runs that average fewer than two positions
-        // are scattered indices, which a gather states more compactly than a
-        // slice of each.
-        size_t numRuns = bounds.size() - 1;
-        if (numRuns > maxRuns || (numRuns == 1 && candInner < 0) ||
-            static_cast<size_t>(bounds.back()) < 2 * numRuns)
-          continue;
-        int64_t vectorDim = dimWithout(indexVectorDim, candInner);
-        SmallVector<DenseElementsAttr> candBoxes;
-        for (size_t run = 0; run < numRuns; ++run) {
-          DenseElementsAttr box = sliceGatherIndexAxis(
-              indexAttr, candOuter, candInner, bounds[run], bounds[run + 1]);
-          if (!isGatherIndexBox(box, vectorDim, indexedDimSizes))
-            break;
-          candBoxes.push_back(box);
+      cut.indices = indexAttr;
+    } else {
+      // Runs that are all boxes are preferred to runs that are cut in turn.
+      std::optional<GatherIndexCut> found = cutGatherIndices(
+          indexAttr, indexVectorDim, indexedDimSizes, kMaxGatherIndexBoxes,
+          /*nested=*/false);
+      if (!found) {
+        int64_t nonUnitGridDims = 0;
+        for (int64_t dim = 0; dim < indicesRank; ++dim) {
+          if (dim != indexVectorDim && indicesTy.getDimSize(dim) > 1)
+            ++nonUnitGridDims;
         }
-        if (candBoxes.size() != numRuns)
-          continue;
-        outer = candOuter;
-        inner = candInner;
-        boxes = std::move(candBoxes);
-        maxRuns = numRuns - 1;
+        if (nonUnitGridDims >= 2)
+          found = cutGatherIndices(indexAttr, indexVectorDim, indexedDimSizes,
+                                   kMaxGatherIndexBoxes, /*nested=*/true);
       }
+      if (!found)
+        return failure();
+      cut = std::move(*found);
     }
-    if (boxes.empty())
-      return failure();
 
     // The batch dimensions of the result are, in order, the dimensions of
     // the start indices but the index vector one.
@@ -26120,6 +26198,7 @@ struct GatherIndexRunsToSlices final
       if (!llvm::is_contained(dnums.getOffsetDims(), dim))
         batchDims.push_back(dim);
     }
+    int64_t outer = cut.outer, inner = cut.inner;
     int64_t outerDim =
         outer < 0 ? -1 : batchDims[dimWithout(outer, indexVectorDim)];
     int64_t innerDim =
@@ -26138,24 +26217,10 @@ struct GatherIndexRunsToSlices final
         op.getContext(), offsetDims, dnums.getCollapsedSliceDims(),
         /*operandBatchingDims=*/{}, /*startIndicesBatchingDims=*/{},
         dnums.getStartIndexMap(), dimWithout(indexVectorDim, inner));
-    int64_t concatDim = dimWithout(outerDim, innerDim);
+
     SmallVector<stablehlo::GatherOp> gathers;
-    SmallVector<Value> boxResults;
-    for (DenseElementsAttr box : boxes) {
-      if (outer >= 0)
-        boxShape[concatDim] =
-            box.getType().getDimSize(dimWithout(outer, inner));
-      Value boxIndices =
-          stablehlo::ConstantOp::create(rewriter, op.getLoc(), box);
-      gathers.push_back(stablehlo::GatherOp::create(
-          rewriter, op.getLoc(),
-          RankedTensorType::get(boxShape, resultTy.getElementType()), operand,
-          boxIndices, boxDnums, op.getSliceSizesAttr(),
-          rewriter.getBoolAttr(false)));
-      boxResults.push_back(gathers.back().getResult());
-    }
-    Value result = stablehlo::ConcatenateOpCreate(rewriter, op.getLoc(),
-                                                  boxResults, concatDim);
+    Value result = emitCut(op, cut, batchDims, innerDim, boxDnums, boxShape,
+                           gathers, rewriter);
     if (inner >= 0) {
       // Unflatten the two dimensions and move that of `inner` back.
       SmallVector<int64_t> unflattenedShape, permutation(resultRank);
@@ -26189,6 +26254,43 @@ struct GatherIndexRunsToSlices final
                                                                    rewriter);
     }
     return success();
+  }
+
+private:
+  /// Builds leaf `stablehlo.gather` ops for the boxes of `cut`, recording them
+  /// in `gathers`, and joins them with `stablehlo.concatenate`s along each
+  /// cut's axis.
+  static Value emitCut(stablehlo::GatherOp op, const GatherIndexCut &cut,
+                       ArrayRef<int64_t> batchDims, int64_t innerDim,
+                       stablehlo::GatherDimensionNumbersAttr boxDnums,
+                       SmallVector<int64_t> &shape,
+                       SmallVectorImpl<stablehlo::GatherOp> &gathers,
+                       PatternRewriter &rewriter) {
+    if (cut.outer < 0) {
+      auto resultTy = cast<RankedTensorType>(op.getType());
+      Value boxIndices =
+          stablehlo::ConstantOp::create(rewriter, op.getLoc(), cut.indices);
+      gathers.push_back(stablehlo::GatherOp::create(
+          rewriter, op.getLoc(),
+          RankedTensorType::get(shape, resultTy.getElementType()),
+          op.getOperand(), boxIndices, boxDnums, op.getSliceSizesAttr(),
+          rewriter.getBoolAttr(false)));
+      return gathers.back().getResult();
+    }
+    int64_t concatDim = dimWithout(
+        batchDims[dimWithout(cut.outer,
+                             op.getDimensionNumbers().getIndexVectorDim())],
+        innerDim);
+    int64_t savedDim = shape[concatDim];
+    SmallVector<Value> runResults;
+    for (const GatherIndexCut &run : cut.runs) {
+      shape[concatDim] = run.length;
+      runResults.push_back(emitCut(op, run, batchDims, innerDim, boxDnums,
+                                   shape, gathers, rewriter));
+    }
+    shape[concatDim] = savedDim;
+    return stablehlo::ConcatenateOpCreate(rewriter, op.getLoc(), runResults,
+                                          concatDim);
   }
 };
 

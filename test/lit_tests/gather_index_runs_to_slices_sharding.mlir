@@ -60,3 +60,25 @@ func.func @whole_operand_other_sharding(
 // CHECK-LABEL: func.func @whole_operand_other_sharding
 // CHECK: stablehlo.gather
 // CHECK-SAME: {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>}
+
+func.func @nested_runs_keep_sharding(
+    %arg0: tensor<3x4x5xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}, {"y"}]>}) -> tensor<4x5xf32> {
+  %idx = stablehlo.constant dense<[[[1, 0, 1], [1, 0, 2], [1, 0, 3], [1, 0, 4], [1, 1, 0]],
+                                   [[1, 1, 1], [1, 1, 2], [1, 1, 3], [1, 1, 4], [1, 2, 0]],
+                                   [[1, 2, 1], [1, 2, 2], [1, 2, 3], [1, 2, 4], [1, 3, 0]],
+                                   [[1, 3, 1], [1, 3, 2], [1, 3, 3], [1, 3, 4], [2, 0, 0]]]> : tensor<4x5x3xi64>
+  %0 = "stablehlo.gather"(%arg0, %idx) <{
+    dimension_numbers = #stablehlo.gather<
+      collapsed_slice_dims = [0, 1, 2],
+      index_vector_dim = 2,
+      start_index_map = [0, 1, 2]
+    >,
+    slice_sizes = array<i64: 1, 1, 1>
+  }> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<3x4x5xf32>, tensor<4x5x3xi64>) -> tensor<4x5xf32>
+  return %0 : tensor<4x5xf32>
+}
+
+// CHECK-LABEL: func.func @nested_runs_keep_sharding
+// CHECK-NOT: stablehlo.gather
+// CHECK: stablehlo.concatenate {{.*}}, dim = 0 : (tensor<3x1xf32>, tensor<1x1xf32>) -> tensor<4x1xf32>
+// CHECK-NEXT: stablehlo.concatenate {{.*}}, dim = 1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<4x4xf32>, tensor<4x1xf32>) -> tensor<4x5xf32>
