@@ -2797,6 +2797,57 @@ static void specializeWideDivisors(tt::FuncOp fn, const Options &opts) {
   }
 }
 
+// A whole-row predicate selecting a constant after widening a load can
+// instead mask the read. Preserve the unconditional gradient store even
+// on inactive rows, where the caller need not prefill its output buffer.
+struct PredicateRowLoad : OpRewritePattern<arith::SelectOp> {
+  PredicateRowLoad(MLIRContext *ctx, const Options &opts)
+      : OpRewritePattern(ctx), opts(opts) {}
+
+  LogicalResult matchAndRewrite(arith::SelectOp op,
+                                PatternRewriter &b) const override {
+    auto cond = op.getCondition().getDefiningOp<tt::SplatOp>();
+    auto ext = op.getTrueValue().getDefiningOp<arith::ExtFOp>();
+    if (!cond || !ext || !ext->hasOneUse())
+      return failure();
+    auto read = ext.getIn().getDefiningOp<tt::LoadOp>();
+    if (!read || !read->hasOneUse() || read.getIsVolatile() || read.getMask() ||
+        read.getCachePolicyAttr() || read->getBlock() != op->getBlock() ||
+        !isa<tt::FuncOp>(op->getParentOp()))
+      return failure();
+    auto t = dyn_cast<RankedTensorType>(read.getType());
+    DenseFPElementsAttr other;
+    if (!t || t.getRank() != 1 || t.getEncoding() ||
+        !(t.getElementType().isF16() || t.getElementType().isBF16()) ||
+        !matchPattern(op.getFalseValue(), m_Constant(&other)) ||
+        !other.isSplat())
+      return failure();
+    // Sink only an immutable load. The row predicate may be computed
+    // after the original load, possibly across intervening stores.
+    auto fill = other.getSplatValue<APFloat>();
+    auto elem = cast<FloatType>(t.getElementType());
+    bool lost;
+    if (fill.isNaN() ||
+        fill.convert(elem.getFloatSemantics(), APFloat::rmNearestTiesToEven,
+                     &lost) != APFloat::opOK ||
+        lost ||
+        !enzyme::triton_detail::isImmutableInput(
+            read.getPtr(), opts.function, opts.readonlyArgs, opts.noaliasArgs))
+      return failure();
+    Value pad = arith::ConstantOp::create(
+        b, op.getLoc(), SplatElementsAttr::get(t, FloatAttr::get(elem, fill)));
+    Value masked =
+        tt::LoadOp::create(b, read.getLoc(), read.getPtr(), cond, pad);
+    // Do not propagate any finite-only promises onto the padding.
+    b.replaceOpWithNewOp<arith::ExtFOp>(op, op.getType(), masked);
+    b.eraseOp(ext);
+    b.eraseOp(read);
+    return success();
+  }
+
+  const Options &opts;
+};
+
 // Differentiating sum(where(lane == index, row, 0)) lets the indexed and
 // dense adjoints meet in registers. If reverse still needs the primal
 // scalar, reread one element instead of reducing a whole row of zeros.
@@ -3043,7 +3094,8 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
   if (options.cudaAtomicAdd) {
     patterns.add<CountPredicates>(patterns.getContext());
     if (!options.gradientArgs.empty())
-      patterns.add<ReloadIndexedElement>(patterns.getContext(), options);
+      patterns.add<ReloadIndexedElement, PredicateRowLoad>(
+          patterns.getContext(), options);
     patterns.add<ScalarizeTieWeights>(patterns.getContext(),
                                       !options.gradientArgs.empty(),
                                       !options.zeroedArgs.empty());
