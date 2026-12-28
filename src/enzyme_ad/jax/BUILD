@@ -156,6 +156,7 @@ cc_library(
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:AffineDialect",
         "@llvm-project//mlir:DataLayoutInterfaces",
+        "@llvm-project//mlir:FunctionInterfaces",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:SCFDialect",
         "@shardy//shardy/dialect/sdy/ir:dialect",
