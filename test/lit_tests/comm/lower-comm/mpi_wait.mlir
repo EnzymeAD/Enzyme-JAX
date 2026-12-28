@@ -14,8 +14,8 @@ func.func @main(%req : !comm.mpi.request, %buf : tensor<4xf32>) -> tensor<4xf32>
 
 // JIT-LABEL: llvm.func @MPI_Wait
 // JIT-SAME:                     (!llvm.ptr, !llvm.ptr) -> i32
-// JIT-LABEL: llvm.func @enzymexla_jitwrap_MPI_Wait
-// JIT-SAME:                                       (%arg0: !llvm.ptr, %arg1: !llvm.ptr) attributes {enzymexla.comm} {
+// JIT-LABEL: llvm.func private @enzymexla_jitwrap_MPI_Wait
+// JIT-SAME:                                       (%arg0: !llvm.ptr {llvm.nofree}, %arg1: !llvm.ptr {llvm.nofree}) attributes {enzymexla.comm} {
 // JIT:   %2 = llvm.call @MPI_Wait(%arg0, %1) : (!llvm.ptr, !llvm.ptr) -> i32
 // JIT:   llvm.inline_asm has_side_effects "", "r,~{memory}" %arg1 : (!llvm.ptr) -> ()
 // JIT-LABEL: func.func @main

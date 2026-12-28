@@ -18,8 +18,8 @@ func.func @main(%comm : !comm.mpi.comm) -> tensor<i32> {
 
 // JIT-LABEL: llvm.func @MPI_Comm_rank
 // JIT-SAME:                          (!llvm.ptr, !llvm.ptr) -> i32
-// JIT-LABEL: llvm.func @enzymexla_jitwrap_MPI_Comm_rank
-// JIT-SAME:                                            (%arg0: !llvm.ptr, %arg1: !llvm.ptr) attributes {enzymexla.comm} {
+// JIT-LABEL: llvm.func private @enzymexla_jitwrap_MPI_Comm_rank
+// JIT-SAME:                                            (%arg0: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg1: !llvm.ptr {llvm.nofree, llvm.writeonly}) attributes {enzymexla.comm} {
 // JIT-NEXT:   %0 = llvm.load %arg0 : !llvm.ptr -> !llvm.ptr
 // JIT-NEXT:   %1 = llvm.call @MPI_Comm_rank(%0, %arg1) : (!llvm.ptr, !llvm.ptr) -> i32
 // JIT-NEXT:   llvm.return
