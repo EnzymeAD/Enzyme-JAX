@@ -49492,6 +49492,9 @@ private:
   LogicalResult trySimplifyWithIotaIndexing(stablehlo::ScatterOp op,
                                             PatternRewriter &rewriter) const {
     auto inputs = op.getInputs();
+    if (inputs.size() != 1) {
+      return failure();
+    }
     auto inputTy = cast<RankedTensorType>(inputs[0].getType());
     // TODO: check if this optimization is possible for higher dimenional
     //       tensors?
@@ -49503,6 +49506,10 @@ private:
 
     // size 1 index can be trivially simplified to a DUS
     if (indices.getType().getNumElements() == 1) {
+      // Each single-index update must write a single element.
+      if (cast<RankedTensorType>(op.getUpdates()[0].getType())
+              .getNumElements() != 1)
+        return failure();
       // A scatter DROPS an out-of-bounds update while dynamic-slice and
       // dynamic-update-slice CLAMP the start, resurrecting the write at a
       // clamped slot: the conversion is only sound when the index lands in
