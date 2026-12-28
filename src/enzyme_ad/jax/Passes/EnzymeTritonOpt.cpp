@@ -310,15 +310,16 @@ static bool hasOnlyKnownAccesses(tt::FuncOp fn, bool checkLoads) {
 
 // The reverse rule marks a seed clear only when the caller disclaims the
 // final shadow. A later read of an earlier assignment can still need the
-// zero. Pair each clear with its preceding read and prove no two reads
-// touch the same address across the launch. Leave synchronization intact.
+// zero. Pair clears with reads and prove no two reads touch the same
+// address across the launch. Leave synchronization intact.
 static void removeDeadSeedClears(BlockArgument seed, ArrayRef<int64_t> grid,
                                  ArrayRef<int64_t> constants) {
   SmallVector<tt::LoadOp> reads;
   SmallVector<tt::StoreOp> clears;
   if (findInvalidUse(seed,
                      [&](Operation *op) {
-                       if (op->getBlock() != seed.getOwner())
+                       if (op->getBlock() != seed.getOwner() &&
+                           !isa<scf::IfOp>(op->getParentOp()))
                          return false;
                        if (auto read = dyn_cast<tt::LoadOp>(op)) {
                          reads.push_back(read);
@@ -337,9 +338,16 @@ static void removeDeadSeedClears(BlockArgument seed, ArrayRef<int64_t> grid,
     return;
   for (auto clear : clears)
     if (llvm::none_of(reads, [&](tt::LoadOp read) {
-          return read.getPtr() == clear.getPtr() &&
-                 read.getMask() == clear.getMask() &&
-                 read->isBeforeInBlock(clear);
+          if (read.getPtr() != clear.getPtr() ||
+              read.getMask() != clear.getMask())
+            return false;
+          if (read->getBlock() == clear->getBlock())
+            return read->isBeforeInBlock(clear);
+          // A constant output in the opposite arm can leave a clear
+          // without a read. The disjointness proof ignores the condition,
+          // so the read's domain covers the matching clear in either arm.
+          return isa<scf::IfOp>(read->getParentOp()) &&
+                 read->getParentOp() == clear->getParentOp();
         }))
       return;
   if (enzyme::areDisjointTritonLoads(reads, seed, grid, constants))

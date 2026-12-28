@@ -49,3 +49,48 @@ tt.func @synchronized(%seed: !tt.ptr<f32>) -> f32 {
   tt.store %p, %zero {enzyme.dead_seed_clear} : !tt.ptr<f32>
   tt.return %g : f32
 }
+
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=masked gradient-args=0 gradient-grid=8,1,1" | FileCheck %s --check-prefix=MASKED
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=masked gradient-args=0 gradient-grid=8,2,1" | FileCheck %s --check-prefix=ALIAS
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=ordered gradient-args=0 gradient-grid=8,1,1" | FileCheck %s --check-prefix=ORDER
+
+// A skipped token stores zero loss in the forward pass. Only the taken
+// branch needs its incoming seed. The two clears address the same element.
+// MASKED-LABEL: tt.func @masked(
+// MASKED: tt.load
+// MASKED-NOT: tt.store
+// MASKED: tt.return
+// ALIAS-LABEL: tt.func @masked(
+// ALIAS: tt.load
+// ALIAS-COUNT-2: tt.store
+// ALIAS: tt.return
+tt.func @masked(%seed: !tt.ptr<f32>, %take: i1) -> f32 {
+  %pid = tt.get_program_id x : i32
+  %ptr = tt.addptr %seed, %pid : !tt.ptr<f32>, i32
+  %zero = arith.constant 0.0 : f32
+  %v = scf.if %take -> f32 {
+    %val = tt.load %ptr : !tt.ptr<f32>
+    tt.store %ptr, %zero {enzyme.dead_seed_clear} : !tt.ptr<f32>
+    scf.yield %val : f32
+  } else {
+    tt.store %ptr, %zero {enzyme.dead_seed_clear} : !tt.ptr<f32>
+    scf.yield %zero : f32
+  }
+  tt.return %v : f32
+}
+
+// A clear in a preceding conditional can be observed by the next read.
+// ORDER-LABEL: tt.func @ordered(
+// ORDER: tt.store
+// ORDER: tt.load
+// ORDER: tt.return
+tt.func @ordered(%seed: !tt.ptr<f32>, %take: i1) -> f32 {
+  %pid = tt.get_program_id x : i32
+  %ptr = tt.addptr %seed, %pid : !tt.ptr<f32>, i32
+  %zero = arith.constant 0.0 : f32
+  scf.if %take {
+    tt.store %ptr, %zero {enzyme.dead_seed_clear} : !tt.ptr<f32>
+  }
+  %val = tt.load %ptr : !tt.ptr<f32>
+  tt.return %val : f32
+}
