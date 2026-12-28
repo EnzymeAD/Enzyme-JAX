@@ -52,8 +52,10 @@ public:
   /// Returns the wrapper argument for `operand`.
   Value arg(JITOperand operand);
 
-  /// Create a load of the scalar `operand`.
-  Value load(JITOperand operand);
+  /// Create a load of the scalar `operand`. `type` is the LLVM type to load,
+  /// such as a pointer that the operand holds as an integer. If null, it is the
+  /// type of the operand.
+  Value load(JITOperand operand, Type type = {});
 
   /// Create an integer constant. Wrappers are reused by name, so a `value`
   /// that differs between calls must be part of the wrapper name.
