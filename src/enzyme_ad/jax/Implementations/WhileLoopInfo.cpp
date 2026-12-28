@@ -202,16 +202,24 @@ Value WhileLoopInfo::getNumIters(mlir::OpBuilder &builder,
     return {};
   }
 
-  // numIters = (limit - start) / step;
+  // numIters = ceil((limit - start) / step);
   Value stepVal = getStep(builder, mapping);
-  Value numIters = stablehlo::DivOp::create(
-      builder, op->getLoc(),
-      stablehlo::SubtractOp::create(builder, op->getLoc(),
-                                    mapping.lookupOrDefault(limit),
-                                    mapping.lookupOrDefault(start)),
-      stepVal);
+  Value range = stablehlo::SubtractOp::create(builder, op->getLoc(),
+                                              mapping.lookupOrDefault(limit),
+                                              mapping.lookupOrDefault(start));
+  if (!isStepOne()) {
+    // stablehlo.divide truncates, and the last iteration may cover less than a
+    // full step.
+    Value one = stablehlo::ConstantOp::create(
+        builder, op->getLoc(), stepVal.getType(),
+        cast<ElementsAttr>(makeAttr(stepVal.getType(), 1)));
+    Value stepMinusOne =
+        stablehlo::SubtractOp::create(builder, op->getLoc(), stepVal, one);
+    range =
+        stablehlo::AddOp::create(builder, op->getLoc(), range, stepMinusOne);
+  }
 
-  return numIters;
+  return stablehlo::DivOp::create(builder, op->getLoc(), range, stepVal);
 }
 
 WhileLoopInfo::AffineIndexInfo
