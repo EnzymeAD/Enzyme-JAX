@@ -49348,12 +49348,9 @@ private:
     Value reshapedOperand =
         buildGridView(rewriter, op.getLoc(), operand, analysis, &cutFrom);
 
-    auto updatesTy = cast<RankedTensorType>(update.getType());
-    if (updatesTy.getRank() != gridRank) {
-      // Reshape updates to match gridTy shape.
-      update = stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), update,
-                                          gridTy.getShape());
-    }
+    // Reshape updates to match the index grid shape (no-op when already equal).
+    update = stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), update,
+                                        gridTy.getShape());
 
     Value transposedUpdate = stablehlo::TransposeOp::create(
         rewriter, op.getLoc(), update, rewriter.getDenseI64ArrayAttr(perm));
