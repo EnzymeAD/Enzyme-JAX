@@ -24008,32 +24008,24 @@ extractComponentIotasTerms(Value indices, int64_t indexVectorDim, int64_t comp,
 
   // A widening integer conversion keeps every value.
   if (auto conv = indices.getDefiningOp<stablehlo::ConvertOp>()) {
-    auto from = dyn_cast<IntegerType>(
-        cast<RankedTensorType>(conv.getOperand().getType()).getElementType());
-    if (!from || from.getWidth() > ty.getElementTypeBitWidth() ||
-        from.isUnsigned())
+    auto fromTy = cast<RankedTensorType>(conv.getOperand().getType());
+    auto from = dyn_cast<IntegerType>(fromTy.getElementType());
+    auto to = cast<IntegerType>(ty.getElementType());
+    if (!from || from.getWidth() == 1 || from.getWidth() > to.getWidth())
       return false;
     SmallVector<IotaLikeTensor> inner;
     if (!extractComponentIotas(conv.getOperand(), indexVectorDim, comp, inner))
       return false;
     // The narrower arithmetic wraps, which the terms do not: they hold only
     // when every value they give fits the narrower type.
-    if (from.getWidth() < 64) {
-      auto fromTy = cast<RankedTensorType>(conv.getOperand().getType());
-      int64_t lo = 0, hi = 0;
-      for (auto &iota : inner) {
-        int64_t start = cast<IntegerAttr>(iota.start).getValue().getSExtValue();
-        int64_t scale = cast<IntegerAttr>(iota.scale).getValue().getSExtValue();
-        int64_t span =
-            scale == 0 ? 0 : scale * (fromTy.getDimSize(iota.dimension) - 1);
-        lo += start + std::min<int64_t>(span, 0);
-        hi += start + std::max<int64_t>(span, 0);
-      }
-      if (lo < APInt::getSignedMinValue(from.getWidth()).getSExtValue() ||
-          hi > APInt::getSignedMaxValue(from.getWidth()).getSExtValue())
-        return false;
-    }
+    if (!iotaLikeTermsFitElementType(inner, fromTy))
+      return false;
+    unsigned toWidth = to.getWidth();
     for (IotaLikeTensor iota : inner) {
+      iota.start = IntegerAttr::get(
+          to, cast<IntegerAttr>(iota.start).getValue().sextOrTrunc(toWidth));
+      iota.scale = IntegerAttr::get(
+          to, cast<IntegerAttr>(iota.scale).getValue().sextOrTrunc(toWidth));
       iota.tensorType = ty;
       result.push_back(iota);
     }
@@ -24123,7 +24115,8 @@ analyzeGridIndexing(Value indices, Value operand, int64_t indexVectorDim,
     return failure();
   }
 
-  SmallVector<IotaLikeTensor> iotas;
+  SmallVector<int64_t> dimScales;
+  int64_t totalStart = 0;
   int64_t gridRank;
   if (operandTy.getRank() == 1 && operandBatchingDims.empty()) {
     result.grid = indices;
@@ -24131,6 +24124,7 @@ analyzeGridIndexing(Value indices, Value operand, int64_t indexVectorDim,
       result.grid = reshapeOp.getOperand();
     }
 
+    SmallVector<IotaLikeTensor> iotas;
     if (!extractGridIotas(result.grid, iotas)) {
       return failure();
     }
@@ -24141,6 +24135,9 @@ analyzeGridIndexing(Value indices, Value operand, int64_t indexVectorDim,
     if (gridRank == 0) {
       return failure();
     }
+    // The terms give the indices only where these do not wrap.
+    if (!iotaLikeTermsFitElementType(iotas, gridTy))
+      return failure();
 
     if (indexVectorDim < indicesTy.getRank() &&
         indicesTy.getDimSize(indexVectorDim) != 1) {
@@ -24148,6 +24145,15 @@ analyzeGridIndexing(Value indices, Value operand, int64_t indexVectorDim,
     }
     if (dimsToOperandDims.size() != 1 || dimsToOperandDims[0] != 0) {
       return failure();
+    }
+
+    dimScales.assign(gridRank, 0);
+    for (auto &iota : iotas) {
+      int64_t start = cast<IntegerAttr>(iota.start).getValue().getSExtValue();
+      int64_t scale = cast<IntegerAttr>(iota.scale).getValue().getSExtValue();
+      totalStart += start;
+      if (scale != 0)
+        dimScales[iota.dimension] += scale;
     }
   } else {
     // The grid is the index tensor without its index vector dimension.
@@ -24162,61 +24168,48 @@ analyzeGridIndexing(Value indices, Value operand, int64_t indexVectorDim,
     if (gridRank == 0)
       return failure();
     auto operandStrides = computeStrides(operandTy.getShape());
-    auto elemType = indicesTy.getElementType();
-    auto term = [&](int64_t dim, int64_t start, int64_t scale) {
-      IotaLikeTensor iota;
-      iota.dimension = dim;
-      iota.start = IntegerAttr::get(elemType, start);
-      iota.scale = IntegerAttr::get(elemType, scale);
-      iota.tensorType = indicesTy;
-      iotas.push_back(iota);
-    };
+    auto idxElemTy = dyn_cast<IntegerType>(indicesTy.getElementType());
+    if (!idxElemTy)
+      return failure();
+    dimScales.assign(gridRank, 0);
     for (auto [comp, dim] : llvm::enumerate(dimsToOperandDims)) {
       SmallVector<IotaLikeTensor> parts;
       if (!extractComponentIotas(indices, indexVectorDim, comp, parts))
         return failure();
-      // Each component stays within its own dimension: gather clamps, and
-      // scatter drops, each one on its own, not the linear index.
-      int64_t lo = 0, hi = 0;
+      // The terms give the component only where it does not wrap, and each
+      // component stays within its own dimension (gather clamps and scatter
+      // drops each one on its own, not the linear index).
+      auto range = iotaLikeTermsRange(parts, indicesTy);
+      if (!range ||
+          !rangeFitsInIntType(range->first, range->second, idxElemTy) ||
+          range->first < 0 || range->second >= operandTy.getDimSize(dim))
+        return failure();
+      int64_t stride = operandStrides[dim];
       for (auto &part : parts) {
         int64_t start = cast<IntegerAttr>(part.start).getValue().getSExtValue();
         int64_t scale = cast<IntegerAttr>(part.scale).getValue().getSExtValue();
-        lo += start;
-        hi += start;
-        if (scale == 0) {
-          term(0, start * operandStrides[dim], 0);
-          continue;
-        }
-        if (part.dimension == indexVectorDim || part.dimension >= idxRank)
+        int64_t scaledStart = 0;
+        if (llvm::MulOverflow(start, stride, scaledStart) ||
+            llvm::AddOverflow(totalStart, scaledStart, totalStart))
           return failure();
-        int64_t span = scale * (indicesTy.getDimSize(part.dimension) - 1);
-        (span < 0 ? lo : hi) += span;
-        term(gridOf[part.dimension], start * operandStrides[dim],
-             scale * operandStrides[dim]);
+        if (scale == 0)
+          continue;
+        if (part.dimension == indexVectorDim)
+          return failure();
+        int64_t scaled = 0;
+        if (llvm::MulOverflow(scale, stride, scaled) ||
+            llvm::AddOverflow(dimScales[gridOf[part.dimension]], scaled,
+                              dimScales[gridOf[part.dimension]]))
+          return failure();
       }
-      if (lo < 0 || hi >= operandTy.getDimSize(dim))
-        return failure();
     }
     for (auto [dim, idxDim] :
          llvm::zip_equal(operandBatchingDims, indicesBatchingDims)) {
       if (indicesTy.getDimSize(idxDim) != operandTy.getDimSize(dim))
         return failure();
-      term(gridOf[idxDim], 0, operandStrides[dim]);
-    }
-  }
-
-  // Sum the scales and constant offsets for each grid dimension.
-  SmallVector<int64_t> dimScales(gridRank, 0);
-  int64_t totalStart = 0;
-
-  for (auto &iota : iotas) {
-    int64_t start = cast<IntegerAttr>(iota.start).getValue().getSExtValue();
-    int64_t scale = cast<IntegerAttr>(iota.scale).getValue().getSExtValue();
-    totalStart += start;
-    if (scale != 0) {
-      if (iota.dimension >= gridRank)
+      if (llvm::AddOverflow(dimScales[gridOf[idxDim]], operandStrides[dim],
+                            dimScales[gridOf[idxDim]]))
         return failure();
-      dimScales[iota.dimension] += scale;
     }
   }
 
@@ -24422,20 +24415,6 @@ static std::optional<int64_t> apIntToCheckedI64(const APInt &value,
     return static_cast<int64_t>(value.getZExtValue());
   }
   return value.trySExtValue();
-}
-
-/// Returns true if `[lowerBound, upperBound]` fits without wrapping in
-/// `intType` (width in `[1, 64]`).
-static bool rangeFitsInIntType(int64_t lowerBound, int64_t upperBound,
-                               IntegerType intType) {
-  unsigned width = intType.getWidth();
-  if (width == 0 || width > 64)
-    return false;
-  if (isUnsignedOrBool(intType)) {
-    return lowerBound >= 0 &&
-           llvm::isUIntN(width, static_cast<uint64_t>(upperBound));
-  }
-  return llvm::isIntN(width, lowerBound) && llvm::isIntN(width, upperBound);
 }
 
 /// Returns true if `axis`'s value range is valid and fits in `intType`.
