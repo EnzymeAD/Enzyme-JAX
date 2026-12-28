@@ -20631,6 +20631,9 @@ struct DivideDivideSimplify
 
   LogicalResult matchAndRewriteImpl(stablehlo::DivOp op,
                                     PatternRewriter &rewriter) const {
+    if (!isa<FloatType, ComplexType>(op.getType().getElementType()))
+      return failure();
+
     auto lhs = op.getLhs();
     auto rhs = op.getRhs();
 
@@ -26836,16 +26839,17 @@ struct WhileOpInductionReplacement
         Value totalIters = stablehlo::SubtractOp::create(
             rewriter, whileOp.getLoc(), limitValue, startValue);
 
-        // First multiply by the step value (using the same step value
-        // identified earlier)
-        Value scaledOffset = stablehlo::MulOp::create(
-            rewriter, whileOp.getLoc(),
-            getCorrectlySizedValue(totalIters, stepValue, rewriter), stepValue);
-
-        // Then divide by the counter step value to get the correct scaling
-        Value normalizedOffset = stablehlo::DivOp::create(
-            rewriter, whileOp.getLoc(), scaledOffset,
-            getCorrectlySizedValue(counterStepValue, scaledOffset, rewriter));
+        Value normalizedOffset =
+            getCorrectlySizedValue(totalIters, stepValue, rewriter);
+        if (stepValue != counterStepValue) {
+          // First multiply by the step value, then divide by the counter step
+          // value to get the correct scaling.
+          Value scaledOffset = stablehlo::MulOp::create(
+              rewriter, whileOp.getLoc(), normalizedOffset, stepValue);
+          normalizedOffset = stablehlo::DivOp::create(
+              rewriter, whileOp.getLoc(), scaledOffset,
+              getCorrectlySizedValue(counterStepValue, scaledOffset, rewriter));
+        }
 
         Value finalValue = stablehlo::AddOp::create(
             rewriter, whileOp.getLoc(), initValue, normalizedOffset);
@@ -26869,15 +26873,15 @@ struct WhileOpInductionReplacement
         Value iterOffset = stablehlo::SubtractOp::create(
             rewriter, whileOp.getLoc(), counterArg, startValue);
 
-        // First multiply by the step value
-        Value scaledOffset = stablehlo::MulOp::create(
-            rewriter, whileOp.getLoc(),
-            getCorrectlySizedValue(iterOffset, stepValue, rewriter), stepValue);
-
-        // Then divide by the counter step value to get the correct scaling
-        Value normalizedOffset = stablehlo::DivOp::create(
-            rewriter, whileOp.getLoc(), scaledOffset,
-            getCorrectlySizedValue(counterStepValue, scaledOffset, rewriter));
+        Value normalizedOffset =
+            getCorrectlySizedValue(iterOffset, stepValue, rewriter);
+        if (stepValue != counterStepValue) {
+          Value scaledOffset = stablehlo::MulOp::create(
+              rewriter, whileOp.getLoc(), normalizedOffset, stepValue);
+          normalizedOffset = stablehlo::DivOp::create(
+              rewriter, whileOp.getLoc(), scaledOffset,
+              getCorrectlySizedValue(counterStepValue, scaledOffset, rewriter));
+        }
 
         Value replacement = stablehlo::AddOp::create(
             rewriter, whileOp.getLoc(), initValue, normalizedOffset);
@@ -50314,41 +50318,104 @@ struct NegateReduceWindowSub final
 namespace mlir {
 namespace enzyme {
 
-// runs for all floats and integers only when a % b == 0 (i.e. the division is
-// exact).
-static bool divMulReassociable(mlir::Value res, mlir::Attribute aAttr,
+static bool divDivElementReassociable(const llvm::APInt &av,
+                                      const llvm::APInt &bv, bool isUnsigned) {
+  if (av.isZero() || bv.isZero())
+    return false;
+  bool overflow = false;
+  if (isUnsigned)
+    (void)av.umul_ov(bv, overflow);
+  else
+    (void)av.smul_ov(bv, overflow);
+  return !overflow;
+}
+
+// Runs for floats/complex, and for integers when neither divisor is zero and
+// `a * b` does not overflow the element type.
+static bool divDivReassociable(mlir::Value res, mlir::Attribute aAttr,
                                mlir::Attribute bAttr) {
+  auto st = mlir::dyn_cast<mlir::ShapedType>(res.getType());
+  if (!st)
+    return false;
+  if (mlir::isa<mlir::FloatType, mlir::ComplexType>(st.getElementType()))
+    return true;
+  auto intTy = mlir::dyn_cast<mlir::IntegerType>(st.getElementType());
+  if (!intTy)
+    return false;
+  auto a = mlir::dyn_cast<mlir::DenseIntElementsAttr>(aAttr);
+  auto b = mlir::dyn_cast<mlir::DenseIntElementsAttr>(bAttr);
+  if (!a || !b)
+    return false;
+  bool isUnsigned = isUnsignedOrBool(intTy);
+  if (a.isSplat() && b.isSplat())
+    return divDivElementReassociable(a.getSplatValue<llvm::APInt>(),
+                                     b.getSplatValue<llvm::APInt>(),
+                                     isUnsigned);
+  if (a.getNumElements() != b.getNumElements())
+    return false;
+  for (const auto &[av, bv] : llvm::zip_equal(a.getValues<llvm::APInt>(),
+                                              b.getValues<llvm::APInt>())) {
+    if (!divDivElementReassociable(av, bv, isUnsigned))
+      return false;
+  }
+  return true;
+}
+
+static bool divMulElementReassociable(const llvm::APSInt &xLo,
+                                      const llvm::APSInt &xHi,
+                                      const llvm::APInt &av,
+                                      const llvm::APInt &bv, bool isUnsigned) {
+  if (bv.isZero())
+    return false;
+  if (isUnsigned) {
+    if (!av.urem(bv).isZero())
+      return false;
+    if (av.isZero() || bv.isOne())
+      return true;
+    bool overflow = false;
+    (void)xHi.umul_ov(av, overflow);
+    return !overflow;
+  }
+  if (av.isMinSignedValue() && bv.isAllOnes())
+    return false;
+  if (!av.srem(bv).isZero())
+    return false;
+  if (av.isZero() || bv.isOne())
+    return true;
+  bool loOverflow = false, hiOverflow = false;
+  (void)xLo.smul_ov(av, loOverflow);
+  (void)xHi.smul_ov(av, hiOverflow);
+  return !loOverflow && !hiOverflow;
+}
+
+// Runs for floats, and for integers when `b` divides `a` exactly (with matching
+// signedness) and `x * a` cannot overflow (or `a == 0` or `b == 1`).
+static bool divMulReassociable(mlir::Value res, mlir::Value x,
+                               mlir::Attribute aAttr, mlir::Attribute bAttr) {
   auto st = mlir::dyn_cast<mlir::ShapedType>(res.getType());
   if (!st)
     return false;
   if (mlir::isa<mlir::FloatType>(st.getElementType()))
     return true;
+  auto rankedTy = mlir::dyn_cast<mlir::RankedTensorType>(st);
+  auto intTy = mlir::dyn_cast<mlir::IntegerType>(st.getElementType());
+  if (!rankedTy || !intTy)
+    return false;
   auto a = mlir::dyn_cast<mlir::DenseIntElementsAttr>(aAttr);
   auto b = mlir::dyn_cast<mlir::DenseIntElementsAttr>(bAttr);
   if (!a || !b)
     return false;
-  auto exact = [](const llvm::APInt &av, const llvm::APInt &bv) {
-    return !bv.isZero() && av.srem(bv).isZero();
-  };
-  bool aSplat = a.isSplat(), bSplat = b.isSplat();
-  if (aSplat && bSplat)
-    return exact(a.getSplatValue<llvm::APInt>(),
-                 b.getSplatValue<llvm::APInt>());
-  if (aSplat) {
-    auto av = a.getSplatValue<llvm::APInt>();
-    return llvm::all_of(b.getValues<llvm::APInt>(),
-                        [&](const llvm::APInt &bv) { return exact(av, bv); });
-  }
-  if (bSplat) {
-    auto bv = b.getSplatValue<llvm::APInt>();
-    return llvm::all_of(a.getValues<llvm::APInt>(),
-                        [&](const llvm::APInt &av) { return exact(av, bv); });
-  }
+  bool isUnsigned = isUnsignedOrBool(intTy);
+  auto [xLo, xHi] = getProvableIntegerRange(x);
+  if (a.isSplat() && b.isSplat())
+    return divMulElementReassociable(xLo, xHi, a.getSplatValue<llvm::APInt>(),
+                                     b.getSplatValue<llvm::APInt>(),
+                                     isUnsigned);
   if (a.getNumElements() != b.getNumElements())
     return false;
-  for (const auto [av, bv] : llvm::zip_equal(a.getValues<llvm::APInt>(),
-                                             b.getValues<llvm::APInt>())) {
-    if (!exact(av, bv))
+  for (const auto &[av, bv] : llvm::zip_equal(a.getValues<llvm::APInt>(),
+                                              b.getValues<llvm::APInt>())) {
+    if (!divMulElementReassociable(xLo, xHi, av, bv, isUnsigned))
       return false;
   }
   return true;

@@ -45,11 +45,18 @@ def IsFloatTensor : Constraint<CPred<
   "tensor has a floating point element type">;
 
 // Pattern: (x * a) / b -> x * (a / b)
-// valid for floats and integers when `b` divides `a` exactly (e.g. `(x * 7) / 7 == x`, but
-// `(x * 5) / 2 != x * 2`).
+// Valid for floats, and for integers when `b` divides `a` exactly and `x * a`
+// cannot overflow (or `a == 0` or `b == 1`).
 def DivMulReassociable : Constraint<CPred<
-  "::mlir::enzyme::divMulReassociable($0, $1, $2)">,
-  "reassociating (x * a) / b is value-preserving (float, or b divides a exactly)">;
+  "::mlir::enzyme::divMulReassociable($0, $1, $2, $3)">,
+  "reassociating (x * a) / b is value-preserving">;
+
+// Pattern: (x / a) / b -> x / (a * b)
+// Valid for floats/complex, and for integers when neither divisor is zero and
+// `a * b` does not overflow.
+def DivDivReassociable : Constraint<CPred<
+  "::mlir::enzyme::divDivReassociable($0, $1, $2)">,
+  "reassociating (x / a) / b is value-preserving">;
 
 // Pattern: (x / cst_1) * cst_2 -> x * (cst_2 / cst_1)   (float only)
 def MulDivConst : BinOpLiftConstantComputationFlip<StableHLO_MulOp, StableHLO_DivOp,
@@ -59,12 +66,12 @@ def MulDivConst : BinOpLiftConstantComputationFlip<StableHLO_MulOp, StableHLO_Di
 def MulMulConst : BinOpLiftConstantComputation<StableHLO_MulOp, StableHLO_MulOp>;
 
 // Pattern: (x * cst_1) / cst_2 -> x * (cst_1 / cst_2)
-// (float, or integer with cst_2 dividing cst_1)
 def DivMulConst : BinOpLiftConstantComputation<StableHLO_DivOp, StableHLO_MulOp,
-    StableHLO_MulOp, StableHLO_DivOp, [(DivMulReassociable $opA, $valueB, $valueA)]>;
+    StableHLO_MulOp, StableHLO_DivOp, [(DivMulReassociable $opA, $lhsB, $valueB, $valueA)]>;
 
 // Pattern: (x / cst_1) / cst_2 -> x / (cst_1 * cst_2)
-def DivDivConst : BinOpLiftConstantComputation<StableHLO_DivOp, StableHLO_DivOp, StableHLO_DivOp, StableHLO_MulOp>;
+def DivDivConst : BinOpLiftConstantComputation<StableHLO_DivOp, StableHLO_DivOp,
+    StableHLO_DivOp, StableHLO_MulOp, [(DivDivReassociable $opA, $valueB, $valueA)]>;
 
 // Pattern: (x + cst_1) + cst_2 -> x + (cst_1 + cst_2)
 def AddAddConst : BinOpLiftConstantComputation<StableHLO_AddOp, StableHLO_AddOp>;
