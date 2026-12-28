@@ -808,6 +808,9 @@ static void addScatterGatherPasses(std::vector<std::string> &list,
   // split into its runs is out of their reach.
   list.push_back("gather_index_runs_to_slices");
   list.push_back(passWithArg("scatter_const_fold", maxConstThreshold));
+  // After the scatter patterns above, which are tried first: a scatter that
+  // is split into its runs is out of their reach.
+  list.push_back("scatter_index_runs_to_dynamic_update_slices");
   list.push_back("cse_gather");
   list.push_back("cse_scatter");
   list.push_back("cse_reduce");
