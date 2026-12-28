@@ -14,6 +14,7 @@
 #include "mlir/Transforms/CSE.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "src/enzyme_ad/jax/BlockOpOrder.h"
+#include "src/enzyme_ad/jax/CheckedRewrite.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeHLOPatterns.h"
 #include "src/enzyme_ad/jax/TransformOps/OpInterfaces.cpp.inc"
 
@@ -323,8 +324,13 @@ public:
 
   void notifyOperationInserted(Operation *op,
                                OpBuilder::InsertPoint previous) override {
+    enzyme::notifyStaticShapesOp(op);
     blockOrder.notifyOperationInserted(op, previous);
     ForwardingListener::notifyOperationInserted(op, previous);
+  }
+  void notifyOperationModified(Operation *op) override {
+    enzyme::notifyStaticShapesOp(op);
+    ForwardingListener::notifyOperationModified(op);
   }
   void notifyBlockInserted(Block *block, Region *previous,
                            Region::iterator previousIt) override {
@@ -382,6 +388,14 @@ DiagnosedSilenceableFailure ApplyEnzymeHLOPatternsOp::applyToOne(
   config.setMaxNumRewrites(getMaxNumRewrites() == -1
                                ? GreedyRewriteConfig::kNoLimit
                                : getMaxNumRewrites());
+
+  // The ops the patterns reach are below the isolated op around `target`.
+  Operation *isolated =
+      target->hasTrait<OpTrait::IsIsolatedFromAbove>()
+          ? target
+          : target->getParentWithTrait<OpTrait::IsIsolatedFromAbove>();
+  enzyme::CheckedRewriteScope rewriteScope(isolated,
+                                           /*trackStaticShapes=*/true);
 
   if (target->hasTrait<OpTrait::IsIsolatedFromAbove>()) {
     config.enableCSEBetweenIterations(getApplyCse());

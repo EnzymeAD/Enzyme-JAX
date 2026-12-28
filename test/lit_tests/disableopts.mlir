@@ -1,4 +1,5 @@
 // RUN: enzymexlamlir-opt --enzyme-hlo-opt %s | FileCheck %s
+// RUN: enzymexlamlir-opt --enzyme-hlo-generate-td="patterns=add_simplify;transpose_elementwise_transpose(1)" --transform-interpreter --enzyme-hlo-remove-transform %s | FileCheck %s
 
 func.func @simpleopt(%arg0: tensor<2x2xf32>) -> tensor<2x2xf32> {
     %c = stablehlo.constant dense<0.000000e+00> : tensor<2x2xf32>

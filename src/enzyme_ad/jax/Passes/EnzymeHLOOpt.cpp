@@ -32408,8 +32408,7 @@ struct ZeroExtentTensorCanon final : RewritePattern {
     if (isa<stablehlo::ConstantOp>(op))
       return rewriter.notifyMatchFailure(op, "already a constant");
 
-    auto disabledByAttr =
-        failIfFuncOpInterfaceHasAttr(op, kDisablePatternAttrName, rewriter);
+    auto disabledByAttr = failIfPatternsDisabled(op, rewriter);
     if (disabledByAttr.failed())
       return disabledByAttr;
 
@@ -51727,11 +51726,14 @@ struct EnzymeHLOOptPass
     config.setMaxIterations(max_iterations);
     config.setUseTopDownTraversal(top_down);
     config.enableFolding();
-    config.setListener(&blockOrder);
+    StaticShapesForwardingListener listener(&blockOrder);
+    config.setListener(&listener);
     // The canonicalizer's default: no identical-block merging. Merging adds
     // successor operands for the values the blocks differed in, and e.g.
     // llvm.invoke cannot carry an index-typed successor operand.
     config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
+    CheckedRewriteScope rewriteScope(getOperation(),
+                                     /*trackStaticShapes=*/true);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns),
                                      config))) {
       signalPassFailure();
