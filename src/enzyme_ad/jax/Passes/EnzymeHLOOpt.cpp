@@ -422,6 +422,8 @@ static bool properlyDominates(enzyme::BlockOpOrder *blockOrder, Operation *a,
 // thousands of gathers is never scanned when each gather has its own index.
 static Value getOperandWithFewestUsers(ValueRange operands) {
   assert(!operands.empty() && "expected at least one operand");
+  if (operands.size() == 1)
+    return operands[0];
   SmallVector<Value::user_iterator> its, ends;
   for (Value operand : operands) {
     its.push_back(operand.user_begin());
@@ -19946,6 +19948,13 @@ struct CSEReduceTransposed final
     SmallVector<int64_t> inShape = llvm::to_vector(inType.getShape());
     llvm::sort(inShape);
     Operation *inputOp = input.getDefiningOp();
+    // Most candidates differ at the first value the walk of `matches` reads.
+    // If every value along that path is used only once, no other reduce can
+    // reach the same leaf.
+    bool uniqueToOp = false;
+    Value leaf = firstLeaf(input, uniqueToOp);
+    if (uniqueToOp)
+      return failure();
     SmallVector<stablehlo::ReduceOp> candidates;
     for (Operation *user : init.getUsers()) {
       auto other = dyn_cast<stablehlo::ReduceOp>(user);
@@ -19957,10 +19966,12 @@ struct CSEReduceTransposed final
       Value otherInput = other.getInputs()[0];
       Operation *otherInputOp = otherInput.getDefiningOp();
       auto otherInType = cast<RankedTensorType>(otherInput.getType());
+      bool otherUnique = false;
       if (otherInType.getRank() != inType.getRank() ||
           !otherInType.hasStaticShape() ||
           (otherInputOp == nullptr) != (inputOp == nullptr) ||
-          (inputOp && otherInputOp->getName() != inputOp->getName()))
+          (inputOp && otherInputOp->getName() != inputOp->getName()) ||
+          firstLeaf(otherInput, otherUnique) != leaf)
         continue;
       SmallVector<int64_t> otherShape = llvm::to_vector(otherInType.getShape());
       llvm::sort(otherShape);
@@ -20039,6 +20050,34 @@ private:
       w.p[x] = y;
     }
     return true;
+  }
+
+  // The value `walk` compares first from `v`: the one reached through
+  // transposes and the first operands of elementwise ops, at a broadcast or
+  // at any other op. Two inputs that `walk` accepts reach the same one.
+  // Sets `uniqueToOp` when every value on the path, leaf included, has one use.
+  static Value firstLeaf(Value v, bool &uniqueToOp) {
+    uniqueToOp = v.hasOneUse();
+    unsigned depth = 0;
+    while (Operation *def = v.getDefiningOp()) {
+      if (++depth > 64) {
+        uniqueToOp = false;
+        return Value();
+      }
+      if (auto transpose = dyn_cast<stablehlo::TransposeOp>(def)) {
+        v = transpose.getOperand();
+      } else if (auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(def)) {
+        v = bcast.getOperand();
+        uniqueToOp &= v.hasOneUse();
+        return v;
+      } else if (isElementwise(def)) {
+        v = def->getOperand(0);
+      } else {
+        break;
+      }
+      uniqueToOp &= v.hasOneUse();
+    }
+    return v;
   }
 
   static bool walk(Value a, ArrayRef<int64_t> permA, Value b,
@@ -20200,6 +20239,18 @@ template <typename T> struct CSE final : CheckedOpRewritePattern<T, CSE<T>> {
 
       if (op->getName() != nop->getName())
         continue;
+      if (op->getNumOperands() != nop->getNumOperands() ||
+          op->getNumResults() != nop->getNumResults())
+        continue;
+      if (op->getNumResults() == 1 &&
+          op->getResult(0).getType() != nop->getResult(0).getType())
+        continue;
+      if constexpr (!std::is_base_of_v<::mlir::hlo::OpTrait::IsCommutative<T>,
+                                       T>) {
+        if (!op->getName().compareOpProperties(op->getPropertiesStorage(),
+                                               nop->getPropertiesStorage()))
+          continue;
+      }
 
       OperationEquivalence::Flags flags =
           OperationEquivalence::IgnoreLocations |
