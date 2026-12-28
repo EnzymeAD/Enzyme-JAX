@@ -18,6 +18,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/MathExtras.h"
 #include <llvm/Support/LogicalResult.h>
 #include <mlir/IR/Value.h>
 
@@ -654,6 +655,20 @@ getBoundsFromIR(Value val, unsigned bitWidth) {
 /// -1 or 0, but `IntegerType::isUnsigned()` is false for it.
 inline bool isUnsignedOrBool(IntegerType ty) {
   return ty.isUnsigned() || ty.getWidth() == 1;
+}
+
+/// Returns true if `[lowerBound, upperBound]` fits without wrapping in
+/// `intType` (width in `[1, 64]`).
+inline bool rangeFitsInIntType(int64_t lowerBound, int64_t upperBound,
+                               IntegerType intType) {
+  unsigned width = intType.getWidth();
+  if (width == 0 || width > 64 || lowerBound > upperBound)
+    return false;
+  if (isUnsignedOrBool(intType)) {
+    return lowerBound >= 0 &&
+           llvm::isUIntN(width, static_cast<uint64_t>(upperBound));
+  }
+  return llvm::isIntN(width, lowerBound) && llvm::isIntN(width, upperBound);
 }
 
 /// Largest number of elements of a non-splat constant that analyses scan.
@@ -1548,8 +1563,25 @@ struct IotaLikeTensor {
   mlir::RankedTensorType tensorType;
 };
 
+// The start and scale of a constant `attr` give its elements modulo the width
+// of an integer element type. Those of an integer `tensor`, read as signed
+// integers, are the value of every element.
 std::optional<IotaLikeTensor> detectIotaLikeTensor(DenseElementsAttr attr);
 std::optional<IotaLikeTensor> detectIotaLikeTensor(mlir::Value tensor);
+
+// The inclusive `[lo, hi]` value range of the sum of `terms` over a tensor of
+// type `ty`, with each integer start and scale read as a signed integer, or
+// `std::nullopt` if any varying dimension is dynamic/empty/out-of-range or
+// arithmetic overflows `int64_t`.
+std::optional<std::pair<int64_t, int64_t>>
+iotaLikeTermsRange(llvm::ArrayRef<IotaLikeTensor> terms,
+                   mlir::RankedTensorType ty);
+
+// Whether the sum of `terms` over a tensor of type `ty`, with each start and
+// scale read as a signed integer, stays within the integer element type of
+// `ty`. Where it does not, the element has wrapped and is not that sum.
+bool iotaLikeTermsFitElementType(llvm::ArrayRef<IotaLikeTensor> terms,
+                                 mlir::RankedTensorType ty);
 
 // The values of the integer computation `v` when it is built of constants
 // (and iotas, when `iotas`) alone, through elementwise integer arithmetic,

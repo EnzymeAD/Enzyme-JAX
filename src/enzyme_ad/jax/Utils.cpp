@@ -2181,13 +2181,63 @@ evaluateIntegerConstant(Value v, int64_t maxElements, bool iotas) {
                                 ArrayRef<APInt>(*value->values));
 }
 
+// Maximum N such that every integer in [-N, N] is exact in `floatTy` and in
+// IEEE `double`. Because +-2^p is exact in both, any rounded result whose
+// magnitude stays <= 2^p - 1 cannot have come from an exact value >= 2^p.
+static std::optional<int64_t> maxExactFloatInt(FloatType floatTy) {
+  const llvm::fltSemantics &sem = floatTy.getFloatSemantics();
+  if (!llvm::APFloat::semanticsHasZero(sem) ||
+      !llvm::APFloat::semanticsHasSignedRepr(sem))
+    return std::nullopt;
+  unsigned prec = llvm::APFloat::semanticsPrecision(sem);
+  if (prec < 2 || llvm::APFloat::semanticsMaxExponent(sem) <
+                      static_cast<llvm::APFloatBase::ExponentType>(prec))
+    return std::nullopt;
+  return (int64_t(1) << std::min<unsigned>(prec, 53)) - 1;
+}
+
+static bool isExactBoundedInt(double v, int64_t limit) {
+  return std::isfinite(v) && std::trunc(v) == v &&
+         std::abs(v) <= static_cast<double>(limit);
+}
+
+// If `iota` over float tensor `ty` (and optional `constOperand`) stays within
+// the exact integer range of `ty`'s float type, returns its exact `[lo, hi]`
+// integer bounds; otherwise `std::nullopt`.
+static std::optional<std::pair<int64_t, int64_t>>
+exactFloatIntRange(const IotaLikeTensor &iota, RankedTensorType ty,
+                   std::optional<double> constOperand = std::nullopt) {
+  auto limit = maxExactFloatInt(cast<FloatType>(ty.getElementType()));
+  if (!limit || (constOperand && !isExactBoundedInt(*constOperand, *limit)))
+    return std::nullopt;
+  double startVal = cast<FloatAttr>(iota.start).getValueAsDouble();
+  double scaleVal = cast<FloatAttr>(iota.scale).getValueAsDouble();
+  if (!isExactBoundedInt(startVal, *limit) ||
+      !isExactBoundedInt(scaleVal, *limit))
+    return std::nullopt;
+  int64_t start = static_cast<int64_t>(startVal);
+  int64_t scale = static_cast<int64_t>(scaleVal);
+  int64_t span = 0;
+  if (scale != 0 &&
+      (iota.dimension < 0 || iota.dimension >= ty.getRank() ||
+       ty.isDynamicDim(iota.dimension) || ty.getDimSize(iota.dimension) <= 0 ||
+       llvm::MulOverflow(scale, ty.getDimSize(iota.dimension) - 1, span)))
+    return std::nullopt;
+  int64_t lo = start, hi = start;
+  int64_t &bound = span < 0 ? lo : hi;
+  if (llvm::AddOverflow(bound, span, bound) || lo < -*limit || hi > *limit)
+    return std::nullopt;
+  return std::make_pair(lo, hi);
+}
+
 std::optional<IotaLikeTensor> detectIotaLikeTensor(mlir::Value tensor) {
   if (!tensor) {
     return std::nullopt;
   }
   auto tensorType = dyn_cast<RankedTensorType>(tensor.getType());
   if (!tensorType ||
-      !isa<mlir::IntegerType, mlir::FloatType>(tensorType.getElementType())) {
+      !isa<mlir::IntegerType, mlir::FloatType>(tensorType.getElementType()) ||
+      tensorType.getElementType().isInteger(1)) {
     return std::nullopt;
   }
 
@@ -2231,7 +2281,8 @@ std::optional<IotaLikeTensor> detectIotaLikeTensor(mlir::Value tensor) {
             .Case<stablehlo::ConvertOp>([&](auto convertOp) -> Operation * {
               auto elemType = cast<TensorType>(convertOp.getOperand().getType())
                                   .getElementType();
-              if (!isa<mlir::IntegerType, mlir::FloatType>(elemType)) {
+              if (!isa<mlir::IntegerType, mlir::FloatType>(elemType) ||
+                  elemType.isInteger(1)) {
                 return nullptr;
               }
               chain.push_back({currentOp, nullptr, nullptr});
@@ -2295,8 +2346,6 @@ std::optional<IotaLikeTensor> detectIotaLikeTensor(mlir::Value tensor) {
 
   // process the base case
   IotaLikeTensor result;
-  MLIRContext *ctx = tensor.getContext();
-
   auto baseCaseResult =
       llvm::TypeSwitch<Operation *, std::optional<IotaLikeTensor>>(
           chain.back().op)
@@ -2306,9 +2355,18 @@ std::optional<IotaLikeTensor> detectIotaLikeTensor(mlir::Value tensor) {
                     cast<RankedTensorType>(iotaOp.getResult().getType());
                 auto iotaDim = static_cast<int64_t>(iotaOp.getIotaDimension());
                 auto elemType = iotaType.getElementType();
-                TypedAttr zeroAttr = createAttrFromDouble(ctx, elemType, 0.0);
-                TypedAttr oneAttr = createAttrFromDouble(ctx, elemType, 1.0);
-                return IotaLikeTensor{zeroAttr, iotaDim, oneAttr, iotaType};
+                if (auto intType = dyn_cast<IntegerType>(elemType)) {
+                  unsigned width = intType.getWidth();
+                  return IotaLikeTensor{
+                      IntegerAttr::get(intType, APInt::getZero(width)), iotaDim,
+                      IntegerAttr::get(intType, APInt(width, 1)), iotaType};
+                }
+                if (auto floatType = dyn_cast<FloatType>(elemType)) {
+                  return IotaLikeTensor{FloatAttr::get(floatType, 0.0), iotaDim,
+                                        FloatAttr::get(floatType, 1.0),
+                                        iotaType};
+                }
+                return std::nullopt;
               })
           .Case<stablehlo::ConstantOp>(
               [&](auto constantOp) -> std::optional<IotaLikeTensor> {
@@ -2323,6 +2381,9 @@ std::optional<IotaLikeTensor> detectIotaLikeTensor(mlir::Value tensor) {
   if (!baseCaseResult)
     return std::nullopt;
   result = *baseCaseResult;
+  bool exactFloatInts =
+      isa<FloatType>(result.tensorType.getElementType()) &&
+      exactFloatIntRange(result, result.tensorType).has_value();
 
   // traverse the chain in reverse order
   for (int64_t i = chain.size() - 2; i >= 0; i--) {
@@ -2330,17 +2391,87 @@ std::optional<IotaLikeTensor> detectIotaLikeTensor(mlir::Value tensor) {
 
     auto success =
         llvm::TypeSwitch<Operation *, bool>(item.op)
-            .Case<stablehlo::ConvertOp>([&](auto) {
-              auto newElemType =
-                  cast<TensorType>(item.op->getResult(0).getType())
-                      .getElementType();
-              auto startVal = getDoubleFromAttr(result.start);
-              auto scaleVal = getDoubleFromAttr(result.scale);
-              if (!startVal || !scaleVal)
+            .Case<stablehlo::ConvertOp>([&](auto convertOp) {
+              auto fromTensorType =
+                  dyn_cast<RankedTensorType>(convertOp.getOperand().getType());
+              auto toTensorType =
+                  dyn_cast<RankedTensorType>(convertOp.getType());
+              if (!fromTensorType || !toTensorType)
                 return false;
-              result.start = createAttrFromDouble(ctx, newElemType, *startVal);
-              result.scale = createAttrFromDouble(ctx, newElemType, *scaleVal);
-              return true;
+              Type fromElemType = fromTensorType.getElementType();
+              Type toElemType = toTensorType.getElementType();
+
+              if (auto fromInt = dyn_cast<IntegerType>(fromElemType)) {
+                if (auto toInt = dyn_cast<IntegerType>(toElemType)) {
+                  // A wider type holds the values of the operand, which the
+                  // start and scale give only where the operand does not wrap.
+                  if (fromInt.getWidth() < toInt.getWidth() &&
+                      !iotaLikeTermsFitElementType(result, fromTensorType))
+                    return false;
+                  unsigned toWidth = toInt.getWidth();
+                  result.start =
+                      IntegerAttr::get(toInt, cast<IntegerAttr>(result.start)
+                                                  .getValue()
+                                                  .sextOrTrunc(toWidth));
+                  result.scale =
+                      IntegerAttr::get(toInt, cast<IntegerAttr>(result.scale)
+                                                  .getValue()
+                                                  .sextOrTrunc(toWidth));
+                  return true;
+                }
+                if (auto toFloat = dyn_cast<FloatType>(toElemType)) {
+                  // Converting an integer to float preserves the operand's
+                  // values only where the operand does not wrap.
+                  if (!iotaLikeTermsFitElementType(result, fromTensorType))
+                    return false;
+                  int64_t start =
+                      cast<IntegerAttr>(result.start).getValue().getSExtValue();
+                  int64_t scale =
+                      cast<IntegerAttr>(result.scale).getValue().getSExtValue();
+                  result.start =
+                      FloatAttr::get(toFloat, static_cast<double>(start));
+                  result.scale =
+                      FloatAttr::get(toFloat, static_cast<double>(scale));
+                  exactFloatInts = true;
+                  return true;
+                }
+                return false;
+              }
+
+              if (isa<FloatType>(fromElemType)) {
+                if (auto toInt = dyn_cast<IntegerType>(toElemType)) {
+                  // Converting to an integer drops fractions, may saturate out
+                  // of range, and reflects any earlier float rounding.
+                  if (!exactFloatInts)
+                    return false;
+                  auto range = exactFloatIntRange(result, fromTensorType);
+                  if (!range ||
+                      !rangeFitsInIntType(range->first, range->second, toInt))
+                    return false;
+                  int64_t start = static_cast<int64_t>(
+                      cast<FloatAttr>(result.start).getValueAsDouble());
+                  int64_t scale = static_cast<int64_t>(
+                      cast<FloatAttr>(result.scale).getValueAsDouble());
+                  unsigned toWidth = toInt.getWidth();
+                  result.start = IntegerAttr::get(
+                      toInt,
+                      APInt(64, start, /*isSigned=*/true).sextOrTrunc(toWidth));
+                  result.scale = IntegerAttr::get(
+                      toInt,
+                      APInt(64, scale, /*isSigned=*/true).sextOrTrunc(toWidth));
+                  return true;
+                }
+                if (auto toFloat = dyn_cast<FloatType>(toElemType)) {
+                  result.start = FloatAttr::get(
+                      toFloat,
+                      cast<FloatAttr>(result.start).getValueAsDouble());
+                  result.scale = FloatAttr::get(
+                      toFloat,
+                      cast<FloatAttr>(result.scale).getValueAsDouble());
+                  return true;
+                }
+              }
+              return false;
             })
             .Case<stablehlo::TransposeOp>([&](auto transposeOp) {
               auto permutation = transposeOp.getPermutation();
@@ -2393,63 +2524,104 @@ std::optional<IotaLikeTensor> detectIotaLikeTensor(mlir::Value tensor) {
             })
             .Case<stablehlo::BroadcastInDimOp>([&](auto broadcastOp) {
               auto broadcastDims = broadcastOp.getBroadcastDimensions();
-              if (result.dimension >= 0 &&
-                  result.dimension <
-                      static_cast<int64_t>(broadcastDims.size())) {
-                result.dimension = broadcastDims[result.dimension];
-                return true;
-              }
-              return false;
+              if (result.dimension < 0 ||
+                  result.dimension >=
+                      static_cast<int64_t>(broadcastDims.size()))
+                return false;
+              auto inputType =
+                  cast<RankedTensorType>(broadcastOp.getOperand().getType());
+              auto outputType = cast<RankedTensorType>(broadcastOp.getType());
+              int64_t newDim = broadcastDims[result.dimension];
+              // Expanding a size-1 varying dimension repeats its single
+              // element instead of continuing the progression.
+              if (!isZeroAttr(result.scale) &&
+                  (inputType.isDynamicDim(result.dimension) ||
+                   (inputType.getDimSize(result.dimension) == 1 &&
+                    outputType.getDimSize(newDim) != 1)))
+                return false;
+              result.dimension = newDim;
+              return true;
             })
             .Case<stablehlo::AddOp>([&](auto) {
-              auto startVal = getDoubleFromAttr(result.start);
-              auto offsetVal = getDoubleFromAttr(item.offset);
-              if (!startVal || !offsetVal)
-                return false;
-              auto elemType = result.start.getType();
-              result.start =
-                  createAttrFromDouble(ctx, elemType, *startVal + *offsetVal);
+              if (auto intType =
+                      dyn_cast<IntegerType>(result.start.getType())) {
+                result.start = IntegerAttr::get(
+                    intType, cast<IntegerAttr>(result.start).getValue() +
+                                 cast<IntegerAttr>(item.offset).getValue());
+                return true;
+              }
+              auto floatType = cast<FloatType>(result.start.getType());
+              result.start = FloatAttr::get(
+                  floatType,
+                  cast<FloatAttr>(result.start).getValueAsDouble() +
+                      cast<FloatAttr>(item.offset).getValueAsDouble());
               return true;
             })
             .Case<stablehlo::SubtractOp>([&](auto) {
-              auto startVal = getDoubleFromAttr(result.start);
-              auto scaleVal = getDoubleFromAttr(result.scale);
-              auto offsetVal = getDoubleFromAttr(item.offset);
-              if (!startVal || !scaleVal || !offsetVal)
-                return false;
-              auto elemType = result.start.getType();
+              if (auto intType =
+                      dyn_cast<IntegerType>(result.start.getType())) {
+                APInt start = cast<IntegerAttr>(result.start).getValue();
+                APInt offset = cast<IntegerAttr>(item.offset).getValue();
+                if (item.constantLhs) {
+                  // c - (start + scale * i) = (c - start) + (-scale) * i
+                  result.start = IntegerAttr::get(intType, offset - start);
+                  result.scale = IntegerAttr::get(
+                      intType, -cast<IntegerAttr>(result.scale).getValue());
+                } else {
+                  result.start = IntegerAttr::get(intType, start - offset);
+                }
+                return true;
+              }
+              auto floatType = cast<FloatType>(result.start.getType());
+              double startVal =
+                  cast<FloatAttr>(result.start).getValueAsDouble();
+              double offsetVal =
+                  cast<FloatAttr>(item.offset).getValueAsDouble();
               if (item.constantLhs) {
                 // c - (start + scale * i) = (c - start) + (-scale) * i
-                result.start =
-                    createAttrFromDouble(ctx, elemType, *offsetVal - *startVal);
-                result.scale = createAttrFromDouble(ctx, elemType, -*scaleVal);
+                result.start = FloatAttr::get(floatType, offsetVal - startVal);
+                result.scale = FloatAttr::get(
+                    floatType,
+                    -cast<FloatAttr>(result.scale).getValueAsDouble());
               } else {
-                result.start =
-                    createAttrFromDouble(ctx, elemType, *startVal - *offsetVal);
+                result.start = FloatAttr::get(floatType, startVal - offsetVal);
               }
               return true;
             })
             .Case<stablehlo::NegOp>([&](auto) {
-              auto startVal = getDoubleFromAttr(result.start);
-              auto scaleVal = getDoubleFromAttr(result.scale);
-              if (!startVal || !scaleVal)
-                return false;
-              auto elemType = result.start.getType();
-              result.start = createAttrFromDouble(ctx, elemType, -*startVal);
-              result.scale = createAttrFromDouble(ctx, elemType, -*scaleVal);
+              if (auto intType =
+                      dyn_cast<IntegerType>(result.start.getType())) {
+                result.start = IntegerAttr::get(
+                    intType, -cast<IntegerAttr>(result.start).getValue());
+                result.scale = IntegerAttr::get(
+                    intType, -cast<IntegerAttr>(result.scale).getValue());
+                return true;
+              }
+              auto floatType = cast<FloatType>(result.start.getType());
+              result.start = FloatAttr::get(
+                  floatType, -cast<FloatAttr>(result.start).getValueAsDouble());
+              result.scale = FloatAttr::get(
+                  floatType, -cast<FloatAttr>(result.scale).getValueAsDouble());
               return true;
             })
             .Case<stablehlo::MulOp>([&](auto) {
-              auto startVal = getDoubleFromAttr(result.start);
-              auto scaleVal = getDoubleFromAttr(result.scale);
-              auto mulVal = getDoubleFromAttr(item.scale);
-              if (!startVal || !scaleVal || !mulVal)
-                return false;
-              auto elemType = result.start.getType();
-              result.start =
-                  createAttrFromDouble(ctx, elemType, *startVal * *mulVal);
-              result.scale =
-                  createAttrFromDouble(ctx, elemType, *scaleVal * *mulVal);
+              if (auto intType =
+                      dyn_cast<IntegerType>(result.start.getType())) {
+                APInt mul = cast<IntegerAttr>(item.scale).getValue();
+                result.start = IntegerAttr::get(
+                    intType, cast<IntegerAttr>(result.start).getValue() * mul);
+                result.scale = IntegerAttr::get(
+                    intType, cast<IntegerAttr>(result.scale).getValue() * mul);
+                return true;
+              }
+              auto floatType = cast<FloatType>(result.start.getType());
+              double mulVal = cast<FloatAttr>(item.scale).getValueAsDouble();
+              result.start = FloatAttr::get(
+                  floatType,
+                  cast<FloatAttr>(result.start).getValueAsDouble() * mulVal);
+              result.scale = FloatAttr::get(
+                  floatType,
+                  cast<FloatAttr>(result.scale).getValueAsDouble() * mulVal);
               return true;
             })
             .Default([](Operation *) {
@@ -2459,10 +2631,73 @@ std::optional<IotaLikeTensor> detectIotaLikeTensor(mlir::Value tensor) {
 
     if (!success)
       return std::nullopt;
+
+    auto stepTy = cast<RankedTensorType>(item.op->getResult(0).getType());
+    if (isa<FloatType>(stepTy.getElementType())) {
+      TypedAttr constAttr = item.offset ? item.offset : item.scale;
+      std::optional<double> constVal =
+          constAttr ? getDoubleFromAttr(constAttr) : std::nullopt;
+      exactFloatInts = exactFloatInts &&
+                       exactFloatIntRange(result, stepTy, constVal).has_value();
+    }
   }
 
   result.tensorType = cast<RankedTensorType>(tensor.getType());
+  // The start and scale are the values of the elements only where these do
+  // not wrap.
+  if (isa<IntegerType>(result.tensorType.getElementType()) &&
+      !iotaLikeTermsFitElementType(result, result.tensorType))
+    return std::nullopt;
   return result;
+}
+
+std::optional<std::pair<int64_t, int64_t>>
+iotaLikeTermsRange(ArrayRef<IotaLikeTensor> terms, RankedTensorType ty) {
+  int64_t totalStart = 0;
+  SmallVector<int64_t, 8> dimScales(ty.getRank(), 0);
+  for (const IotaLikeTensor &term : terms) {
+    auto startAttr = dyn_cast_or_null<IntegerAttr>(term.start);
+    auto scaleAttr = dyn_cast_or_null<IntegerAttr>(term.scale);
+    if (!startAttr || !scaleAttr)
+      return std::nullopt;
+    auto start = startAttr.getValue().trySExtValue();
+    auto scale = scaleAttr.getValue().trySExtValue();
+    if (!start || !scale)
+      return std::nullopt;
+    if (llvm::AddOverflow(totalStart, *start, totalStart))
+      return std::nullopt;
+    if (*scale != 0) {
+      if (term.dimension < 0 || term.dimension >= ty.getRank())
+        return std::nullopt;
+      if (llvm::AddOverflow(dimScales[term.dimension], *scale,
+                            dimScales[term.dimension]))
+        return std::nullopt;
+    }
+  }
+  int64_t lo = totalStart, hi = totalStart;
+  for (int64_t d = 0; d < ty.getRank(); ++d) {
+    if (dimScales[d] == 0)
+      continue;
+    int64_t size = ty.getDimSize(d);
+    if (ty.isDynamicDim(d) || size <= 0)
+      return std::nullopt;
+    int64_t span = 0;
+    if (llvm::MulOverflow(dimScales[d], size - 1, span))
+      return std::nullopt;
+    int64_t &bound = span < 0 ? lo : hi;
+    if (llvm::AddOverflow(bound, span, bound))
+      return std::nullopt;
+  }
+  return std::make_pair(lo, hi);
+}
+
+bool iotaLikeTermsFitElementType(ArrayRef<IotaLikeTensor> terms,
+                                 RankedTensorType ty) {
+  auto intTy = dyn_cast<IntegerType>(ty.getElementType());
+  if (!intTy)
+    return false;
+  auto range = iotaLikeTermsRange(terms, ty);
+  return range && rangeFitsInIntType(range->first, range->second, intTy);
 }
 
 namespace {
