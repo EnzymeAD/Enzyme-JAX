@@ -58,6 +58,68 @@ func.func @scatter_past(%x: tensor<8x8xf64>, %u: tensor<2x4xf64>) -> tensor<8x8x
 // CHECK-NEXT: return %[[V3]] : tensor<8x8xf64>
 // CHECK-NEXT: }
 
+// Stays: both rows of the indices name the same five elements, so each
+// element is written twice.
+func.func @scatter_repeated(%x: tensor<6x3xf64>, %u: tensor<2x5xf64>) -> tensor<6x3xf64> {
+  %i = stablehlo.constant dense<[[[5,2],[4,2],[3,2],[2,2],[1,2]],[[5,2],[4,2],[3,2],[2,2],[1,2]]]> : tensor<2x5x2xi64>
+  %s = "stablehlo.scatter"(%x, %i, %u) <{scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0, 1], scatter_dims_to_operand_dims = [0, 1], index_vector_dim = 2>}> ({
+  ^bb0(%a: tensor<f64>, %b: tensor<f64>):
+    stablehlo.return %b : tensor<f64>
+  }) : (tensor<6x3xf64>, tensor<2x5x2xi64>, tensor<2x5xf64>) -> tensor<6x3xf64>
+  return %s : tensor<6x3xf64>
+}
+
+// CHECK-LABEL: func.func @scatter_repeated(
+// CHECK-SAME: %[[V0:[^ ,:)]+]]: tensor<6x3xf64>, %[[V1:[^ ,:)]+]]: tensor<2x5xf64>) -> tensor<6x3xf64> {
+// CHECK-NEXT: %[[V2:[^ ,:)]+]] = stablehlo.constant dense<{{\[\[}}[5, 2], [4, 2], [3, 2], [2, 2], [1, 2]], {{\[\[}}5, 2], [4, 2], [3, 2], [2, 2], [1, 2]]]> : tensor<2x5x2xi64>
+// CHECK-NEXT: %[[V3:[^ ,:)]+]] = "stablehlo.scatter"(%[[V0]], %[[V2]], %[[V1]]) <{scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0, 1], scatter_dims_to_operand_dims = [0, 1], index_vector_dim = 2>}> ({
+// CHECK-NEXT: ^bb0(%[[V4:[^ ,:)]+]]: tensor<f64>, %[[V5:[^ ,:)]+]]: tensor<f64>):
+// CHECK-NEXT: stablehlo.return %[[V5]] : tensor<f64>
+// CHECK-NEXT: }) : (tensor<6x3xf64>, tensor<2x5x2xi64>, tensor<2x5xf64>) -> tensor<6x3xf64>
+// CHECK-NEXT: return %[[V3]] : tensor<6x3xf64>
+// CHECK-NEXT: }
+
+// Stays: the unmapped grid dimension has extent zero, so the updates have 0
+// elements while the mapped box has 4.
+func.func @scatter_empty_unmapped_dim(%x: tensor<10xf64>, %u: tensor<0x4xf64>) -> tensor<10xf64> {
+  %i = stablehlo.iota dim = 1 : tensor<0x4x1xi64>
+  %s = "stablehlo.scatter"(%x, %i, %u) <{scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 2>}> ({
+  ^bb0(%a: tensor<f64>, %b: tensor<f64>):
+    stablehlo.return %b : tensor<f64>
+  }) : (tensor<10xf64>, tensor<0x4x1xi64>, tensor<0x4xf64>) -> tensor<10xf64>
+  return %s : tensor<10xf64>
+}
+
+// CHECK-LABEL: func.func @scatter_empty_unmapped_dim(
+// CHECK-SAME: %[[V0:[^ ,:)]+]]: tensor<10xf64>, %[[V1:[^ ,:)]+]]: tensor<0x4xf64>) -> tensor<10xf64> {
+// CHECK-NEXT: %[[V2:[^ ,:)]+]] = stablehlo.iota dim = 1 : tensor<0x4x1xi64>
+// CHECK-NEXT: %[[V3:[^ ,:)]+]] = "stablehlo.scatter"(%[[V0]], %[[V2]], %[[V1]]) <{scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 2>}> ({
+// CHECK-NEXT: ^bb0(%[[V4:[^ ,:)]+]]: tensor<f64>, %[[V5:[^ ,:)]+]]: tensor<f64>):
+// CHECK-NEXT: stablehlo.return %[[V5]] : tensor<f64>
+// CHECK-NEXT: }) : (tensor<10xf64>, tensor<0x4x1xi64>, tensor<0x4xf64>) -> tensor<10xf64>
+// CHECK-NEXT: return %[[V3]] : tensor<10xf64>
+// CHECK-NEXT: }
+
+// Rewrites: an unmapped grid dimension of extent one writes each element once.
+func.func @scatter_unit_unmapped_dim(%x: tensor<6x3xf64>, %u: tensor<1x5xf64>) -> tensor<6x3xf64> {
+  %i = stablehlo.constant dense<[[[5,2],[4,2],[3,2],[2,2],[1,2]]]> : tensor<1x5x2xi64>
+  %s = "stablehlo.scatter"(%x, %i, %u) <{scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0, 1], scatter_dims_to_operand_dims = [0, 1], index_vector_dim = 2>}> ({
+  ^bb0(%a: tensor<f64>, %b: tensor<f64>):
+    stablehlo.return %b : tensor<f64>
+  }) : (tensor<6x3xf64>, tensor<1x5x2xi64>, tensor<1x5xf64>) -> tensor<6x3xf64>
+  return %s : tensor<6x3xf64>
+}
+
+// CHECK-LABEL: func.func @scatter_unit_unmapped_dim(
+// CHECK-SAME: %[[V0:[^ ,:)]+]]: tensor<6x3xf64>, %[[V1:[^ ,:)]+]]: tensor<1x5xf64>) -> tensor<6x3xf64> {
+// CHECK-NEXT: %[[V2:[^ ,:)]+]] = stablehlo.constant dense<2> : tensor<i32>
+// CHECK-NEXT: %[[V3:[^ ,:)]+]] = stablehlo.constant dense<1> : tensor<i32>
+// CHECK-NEXT: %[[V4:[^ ,:)]+]] = stablehlo.transpose %[[V1]], dims = [1, 0] : (tensor<1x5xf64>) -> tensor<5x1xf64>
+// CHECK-NEXT: %[[V5:[^ ,:)]+]] = stablehlo.reverse %[[V4]], dims = [0] : tensor<5x1xf64>
+// CHECK-NEXT: %[[V6:[^ ,:)]+]] = stablehlo.dynamic_update_slice %[[V0]], %[[V5]], %[[V3]], %[[V2]] : (tensor<6x3xf64>, tensor<5x1xf64>, tensor<i32>, tensor<i32>) -> tensor<6x3xf64>
+// CHECK-NEXT: return %[[V6]] : tensor<6x3xf64>
+// CHECK-NEXT: }
+
 // A gather of a box is a slice of it.
 func.func @gather_box(%x: tensor<4x8x8x16xf64>) -> tensor<4x3x3x3xf64> {
   %c = stablehlo.constant dense<[[[[0,0,0],[0,0,1],[0,0,2]],[[0,1,0],[0,1,1],[0,1,2]],[[0,2,0],[0,2,1],[0,2,2]]],[[[1,0,0],[1,0,1],[1,0,2]],[[1,1,0],[1,1,1],[1,1,2]],[[1,2,0],[1,2,1],[1,2,2]]],[[[2,0,0],[2,0,1],[2,0,2]],[[2,1,0],[2,1,1],[2,1,2]],[[2,2,0],[2,2,1],[2,2,2]]]]> : tensor<3x3x3x3xi64>

@@ -48832,6 +48832,24 @@ private:
       return failure();
     int64_t gridRank = gridTy.getRank();
 
+    SmallVector<int64_t> perm;
+    perm.reserve(gridRank);
+    SmallVector<bool> mapped(gridRank, false);
+    for (const auto &map : analysis.mappings) {
+      perm.push_back(map.gridDim);
+      mapped[map.gridDim] = true;
+    }
+    for (int64_t d = 0; d < gridRank; ++d) {
+      if (!mapped[d]) {
+        // Every unmapped grid dimension must have extent 1; otherwise multiple
+        // positions write the same element (or the grid is empty) and the
+        // updates do not match the slice box.
+        if (analysis.gridShape[d] != 1)
+          return failure();
+        perm.push_back(d);
+      }
+    }
+
     SmallVector<Value> cutFrom;
     Value reshapedOperand =
         buildGridView(rewriter, op.getLoc(), operand, analysis, &cutFrom);
@@ -48841,17 +48859,6 @@ private:
       // Reshape updates to match gridTy shape.
       update = stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), update,
                                           gridTy.getShape());
-    }
-
-    SmallVector<int64_t> perm;
-    for (const auto &map : analysis.mappings) {
-      perm.push_back(map.gridDim);
-    }
-    for (int64_t d = 0; d < gridRank; d++) {
-      if (llvm::none_of(analysis.mappings,
-                        [d](const auto &m) { return m.gridDim == d; })) {
-        perm.push_back(d);
-      }
     }
 
     Value transposedUpdate = stablehlo::TransposeOp::create(
