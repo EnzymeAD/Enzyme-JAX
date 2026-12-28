@@ -120,6 +120,62 @@ func.func @scatter_unit_unmapped_dim(%x: tensor<6x3xf64>, %u: tensor<1x5xf64>) -
 // CHECK-NEXT: return %[[V6]] : tensor<6x3xf64>
 // CHECK-NEXT: }
 
+// Same-rank updates with a size-1 update window dimension have a different
+// shape from the index grid ([1, 2, 3] vs [2, 3, 1]) and must be reshaped
+// to the grid shape before transposing.
+func.func @scatter_same_rank_update_window_dim(%x: tensor<6xf64>, %u: tensor<1x2x3xf64>) -> tensor<6xf64> {
+  %i0 = stablehlo.iota dim = 0 : tensor<2x3x1xi64>
+  %i1 = stablehlo.iota dim = 1 : tensor<2x3x1xi64>
+  %c2 = stablehlo.constant dense<2> : tensor<2x3x1xi64>
+  %m = stablehlo.multiply %i1, %c2 : tensor<2x3x1xi64>
+  %idx = stablehlo.add %i0, %m : tensor<2x3x1xi64>
+  %s = "stablehlo.scatter"(%x, %idx, %u) <{scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 2>}> ({
+  ^bb0(%a: tensor<f64>, %b: tensor<f64>):
+    stablehlo.return %b : tensor<f64>
+  }) : (tensor<6xf64>, tensor<2x3x1xi64>, tensor<1x2x3xf64>) -> tensor<6xf64>
+  return %s : tensor<6xf64>
+}
+
+// CHECK-LABEL: func.func @scatter_same_rank_update_window_dim(
+// CHECK-SAME: %[[V0:[^ ,:)]+]]: tensor<6xf64>, %[[V1:[^ ,:)]+]]: tensor<1x2x3xf64>) -> tensor<6xf64> {
+// CHECK-NEXT: %[[V2:[^ ,:)]+]] = stablehlo.constant dense<0> : tensor<i32>
+// CHECK-NEXT: %[[V3:[^ ,:)]+]] = stablehlo.reshape %[[V0]] : (tensor<6xf64>) -> tensor<3x2xf64>
+// CHECK-NEXT: %[[V4:[^ ,:)]+]] = stablehlo.reshape %[[V1]] : (tensor<1x2x3xf64>) -> tensor<2x3x1xf64>
+// CHECK-NEXT: %[[V5:[^ ,:)]+]] = stablehlo.transpose %[[V4]], dims = [1, 0, 2] : (tensor<2x3x1xf64>) -> tensor<3x2x1xf64>
+// CHECK-NEXT: %[[V6:[^ ,:)]+]] = stablehlo.reshape %[[V5]] : (tensor<3x2x1xf64>) -> tensor<3x2xf64>
+// CHECK-NEXT: %[[V7:[^ ,:)]+]] = stablehlo.dynamic_update_slice %[[V3]], %[[V6]], %[[V2]], %[[V2]] : (tensor<3x2xf64>, tensor<3x2xf64>, tensor<i32>, tensor<i32>) -> tensor<3x2xf64>
+// CHECK-NEXT: %[[V8:[^ ,:)]+]] = stablehlo.reshape %[[V7]] : (tensor<3x2xf64>) -> tensor<6xf64>
+// CHECK-NEXT: return %[[V8]] : tensor<6xf64>
+// CHECK-NEXT: }
+
+// Same-rank reshaped indices ([2, 3] -> [3, 2]) have updates shaped [3, 2]
+// while the grid is [2, 3]; updates must be reshaped to [2, 3] before
+// transposing.
+func.func @scatter_same_rank_reshaped_indices(%x: tensor<6xf64>, %u: tensor<3x2xf64>) -> tensor<6xf64> {
+  %i0 = stablehlo.iota dim = 0 : tensor<2x3xi64>
+  %i1 = stablehlo.iota dim = 1 : tensor<2x3xi64>
+  %c2 = stablehlo.constant dense<2> : tensor<2x3xi64>
+  %m = stablehlo.multiply %i1, %c2 : tensor<2x3xi64>
+  %raw = stablehlo.add %i0, %m : tensor<2x3xi64>
+  %idx = stablehlo.reshape %raw : (tensor<2x3xi64>) -> tensor<3x2xi64>
+  %s = "stablehlo.scatter"(%x, %idx, %u) <{scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 2>}> ({
+  ^bb0(%a: tensor<f64>, %b: tensor<f64>):
+    stablehlo.return %b : tensor<f64>
+  }) : (tensor<6xf64>, tensor<3x2xi64>, tensor<3x2xf64>) -> tensor<6xf64>
+  return %s : tensor<6xf64>
+}
+
+// CHECK-LABEL: func.func @scatter_same_rank_reshaped_indices(
+// CHECK-SAME: %[[V0:[^ ,:)]+]]: tensor<6xf64>, %[[V1:[^ ,:)]+]]: tensor<3x2xf64>) -> tensor<6xf64> {
+// CHECK-NEXT: %[[V2:[^ ,:)]+]] = stablehlo.constant dense<0> : tensor<i32>
+// CHECK-NEXT: %[[V3:[^ ,:)]+]] = stablehlo.reshape %[[V0]] : (tensor<6xf64>) -> tensor<3x2xf64>
+// CHECK-NEXT: %[[V4:[^ ,:)]+]] = stablehlo.reshape %[[V1]] : (tensor<3x2xf64>) -> tensor<2x3xf64>
+// CHECK-NEXT: %[[V5:[^ ,:)]+]] = stablehlo.transpose %[[V4]], dims = [1, 0] : (tensor<2x3xf64>) -> tensor<3x2xf64>
+// CHECK-NEXT: %[[V6:[^ ,:)]+]] = stablehlo.dynamic_update_slice %[[V3]], %[[V5]], %[[V2]], %[[V2]] : (tensor<3x2xf64>, tensor<3x2xf64>, tensor<i32>, tensor<i32>) -> tensor<3x2xf64>
+// CHECK-NEXT: %[[V7:[^ ,:)]+]] = stablehlo.reshape %[[V6]] : (tensor<3x2xf64>) -> tensor<6xf64>
+// CHECK-NEXT: return %[[V7]] : tensor<6xf64>
+// CHECK-NEXT: }
+
 // A gather of a box is a slice of it.
 func.func @gather_box(%x: tensor<4x8x8x16xf64>) -> tensor<4x3x3x3xf64> {
   %c = stablehlo.constant dense<[[[[0,0,0],[0,0,1],[0,0,2]],[[0,1,0],[0,1,1],[0,1,2]],[[0,2,0],[0,2,1],[0,2,2]]],[[[1,0,0],[1,0,1],[1,0,2]],[[1,1,0],[1,1,1],[1,1,2]],[[1,2,0],[1,2,1],[1,2,2]]],[[[2,0,0],[2,0,1],[2,0,2]],[[2,1,0],[2,1,1],[2,1,2]],[[2,2,0],[2,2,1],[2,2,2]]]]> : tensor<3x3x3x3xi64>
