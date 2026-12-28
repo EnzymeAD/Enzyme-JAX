@@ -1095,6 +1095,14 @@ def ApplyBitcastConvertCancellation : EnzymeHLOPatternOp<
     "BitcastConvertUnsignedOpSimplify<stablehlo::MinOp>"
   ];
 }
+def ApplyBitcastConvertSimplify : EnzymeHLOPatternOp<
+    "bitcast_convert_simplify"> {
+  let patterns = ["BitcastConvertSimplify"];
+}
+def ApplyBitcastConvertConstProp : EnzymeHLOOptionalParameterPatternOp<
+    "bitcast_convert_const_prop"> {
+  let patterns = ["BitcastConvertConstProp"];
+}
 def ApplyUnaryPadPushConvertPatterns : EnzymeHLOPatternOp<
     "unary_pad_push_convert"> {
   let patterns = ["UnaryPadPush<stablehlo::ConvertOp>"];
