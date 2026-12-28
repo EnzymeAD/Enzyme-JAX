@@ -33,13 +33,14 @@ Value JITCallOpBodyBuilder::arg(JITOperand operand) {
   return wrapper.getArgument(*operand.index);
 }
 
-Value JITCallOpBodyBuilder::load(JITOperand operand) {
+Value JITCallOpBodyBuilder::load(JITOperand operand, Type type) {
   Value address = arg(operand);
-  RankedTensorType type = operandTypes[*operand.index];
-  assert(type.getRank() == 0 && "only scalar operands can be loaded");
-  Type elementType =
-      LLVMTypeConverter(getContext()).convertType(type.getElementType());
-  return LLVM::LoadOp::create(*this, wrapper.getLoc(), elementType, address);
+  RankedTensorType operandType = operandTypes[*operand.index];
+  assert(operandType.getRank() == 0 && "only scalar operands can be loaded");
+  if (!type)
+    type = LLVMTypeConverter(getContext())
+               .convertType(operandType.getElementType());
+  return LLVM::LoadOp::create(*this, wrapper.getLoc(), type, address);
 }
 
 Value JITCallOpBodyBuilder::imm(Type type, int64_t value) {
