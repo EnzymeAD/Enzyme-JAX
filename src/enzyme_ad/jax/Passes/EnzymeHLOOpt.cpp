@@ -17718,14 +17718,24 @@ LogicalResult sliceReshapeHelper(stablehlo::SliceOp op,
     int64_t size = reshapeOperandType.getShape()[indim];
     size_t end = outdim + 1;
     int64_t count = reshapeType.getShape()[outdim];
-    while (count < size && end < reshapeType.getShape().size())
-      count *= reshapeType.getShape()[end++];
+    if (size <= 0 || count <= 0)
+      return failure();
+    while (count < size && end < reshapeType.getShape().size()) {
+      int64_t dim = reshapeType.getShape()[end++];
+      if (dim <= 0 || dim > size / count)
+        return failure();
+      count *= dim;
+    }
     if (count != size)
       return failure();
+    for (size_t k = outdim; k < end; k++) {
+      if (op.getStartIndices()[k] >= op.getLimitIndices()[k])
+        return failure();
+    }
     size_t ranged = outdim;
     while (ranged + 1 < end &&
-           op.getStartIndices()[ranged] + op.getStrides()[ranged] >=
-               op.getLimitIndices()[ranged])
+           op.getLimitIndices()[ranged] - op.getStartIndices()[ranged] <=
+               op.getStrides()[ranged])
       ranged++;
     int64_t inner = 1;
     for (size_t k = ranged + 1; k < end; k++) {
@@ -17740,15 +17750,15 @@ LogicalResult sliceReshapeHelper(stablehlo::SliceOp op,
       start = start * reshapeType.getShape()[k] + op.getStartIndices()[k];
     start *= inner;
     int64_t stride = op.getStrides()[ranged];
-    int64_t taken = (op.getLimitIndices()[ranged] -
-                     op.getStartIndices()[ranged] + stride - 1) /
-                    stride;
+    int64_t taken =
+        1 + (op.getLimitIndices()[ranged] - op.getStartIndices()[ranged] - 1) /
+                stride;
     if (inner != 1 && taken != 1 && stride != 1)
       return failure();
     starts.push_back(start);
     if (inner == 1) {
       limits.push_back(start + (taken - 1) * stride + 1);
-      strides.push_back(stride);
+      strides.push_back(taken == 1 ? 1 : stride);
     } else {
       limits.push_back(start + taken * inner);
       strides.push_back(1);
@@ -18083,7 +18093,7 @@ struct SliceReshapeElementwise final
     }
     SmallVector<int64_t> sizes;
     for (auto &&[start, stop, stride] : llvm::zip(starts, limits, strides))
-      sizes.push_back((stop - start + stride - 1) / stride);
+      sizes.push_back(stop <= start ? 0 : 1 + (stop - start - 1) / stride);
     auto nex = rewriter.create(
         elem->getLoc(), elem->getName().getIdentifier(), ValueRange(ops),
         TypeRange(RankedTensorType::get(
