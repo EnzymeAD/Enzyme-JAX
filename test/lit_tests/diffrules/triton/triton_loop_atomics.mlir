@@ -5,11 +5,45 @@
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=tiles gradient-args=0 gradient-grid=4,1,1 gradient-constants=1,2,2,14 zeroed-args=0" | FileCheck %s --check-prefix=KEEP
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=tiles gradient-args=0 gradient-grid=4,2,1 gradient-constants=1,2,2,14,3,4 zeroed-args=0" | FileCheck %s --check-prefix=KEEP
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=conflicts gradient-args=0,1,2 gradient-grid=1,1,1 zeroed-args=0,1,2" | FileCheck %s --check-prefix=RACE
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=guarded gradient-args=0 gradient-grid=4,1,1 zeroed-args=0" | FileCheck %s --check-prefix=GUARD
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=guarded gradient-args=0 gradient-grid=4,2,1 zeroed-args=0" | FileCheck %s --check-prefix=SHARED
 
 // RUN: not enzymexlamlir-opt %s --enzyme-triton-opt="function=tiles gradient-args=0 gradient-grid=4,1,1 gradient-constants=1" 2>&1 | FileCheck %s --check-prefix=ODD
 // RUN: not enzymexlamlir-opt %s --enzyme-triton-opt="function=tiles gradient-args=0 gradient-grid=4,1,1 gradient-constants=1,2,1,4" 2>&1 | FileCheck %s --check-prefix=DUP
 // ODD: gradient-constants requires index/value pairs
 // DUP: expected a unique i32 gradient constant at index 1
+
+// A skipped row is disjoint from every other row, but its gradient
+// still needs initialization. Two Y programs can share the same row.
+// GUARD-LABEL: tt.func @guarded(
+// GUARD-NOT: enzyme.written_elements
+// GUARD: scf.if
+// GUARD: scf.for
+// GUARD-NOT: tt.atomic_rmw
+// GUARD: tt.store
+// GUARD: tt.return
+// SHARED-LABEL: tt.func @guarded(
+// SHARED: tt.atomic_rmw
+// SHARED-NOT: tt.store
+// SHARED: tt.return
+tt.func @guarded(%p: !tt.ptr<bf16>, %take: i1, %v: tensor<4xbf16>) {
+  %c0 = arith.constant 0 : i32
+  %c4 = arith.constant 4 : i32
+  %c8 = arith.constant 8 : i32
+  %pid = tt.get_program_id x : i32
+  scf.if %take {
+    %row = arith.muli %pid, %c8 : i32
+    scf.for %i = %c0 to %c8 step %c4 : i32 {
+      %start = arith.addi %row, %i : i32
+      %base = tt.addptr %p, %start : !tt.ptr<bf16>, i32
+      %ptr = tt.splat %base : !tt.ptr<bf16> -> tensor<4x!tt.ptr<bf16>>
+      %lane = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32>
+      %tile = tt.addptr %ptr, %lane : tensor<4x!tt.ptr<bf16>>, tensor<4xi32>
+      %a = tt.atomic_rmw fadd, relaxed, gpu, %tile, %v : (tensor<4x!tt.ptr<bf16>>, tensor<4xbf16>) -> tensor<4xbf16>
+    }
+  }
+  tt.return
+}
 
 // Two halves of an 8x8 tile, each visited in two reverse iterations.
 // Only the second half of the last chunk needs a mask (14 rows).

@@ -403,9 +403,14 @@ public:
 
 static std::optional<SmallVector<LoopAxis>>
 getLoopAxes(isl::ctx ctx, Operation *op, Block *entry, ArrayRef<int64_t> grid,
-            const DenseMap<Value, int64_t> &constants, bool allowClipped) {
+            const DenseMap<Value, int64_t> &constants, bool allowClipped,
+            bool allowConditional = false) {
   SmallVector<LoopAxis> loops;
   for (Block *block = op->getBlock(); block != entry;) {
+    if (allowConditional && isa<scf::IfOp>(block->getParentOp())) {
+      block = block->getParentOp()->getBlock();
+      continue;
+    }
     auto loop = dyn_cast<scf::ForOp>(block->getParentOp());
     if (!loop || loop.getUnsignedCmp())
       return std::nullopt;
@@ -443,7 +448,8 @@ getLoopAxes(isl::ctx ctx, Operation *op, Block *entry, ArrayRef<int64_t> grid,
 template <typename Op>
 static isl::map getWrites(isl::ctx ctx, Op op, BlockArgument base,
                           ArrayRef<int64_t> grid,
-                          const DenseMap<Value, int64_t> &constants) {
+                          const DenseMap<Value, int64_t> &constants,
+                          bool allowConditional = false) {
   // A scalar row reduction has the same program and loop coordinates
   // as a tile, but no lane dimensions.
   ArrayRef<int64_t> shape;
@@ -455,7 +461,7 @@ static isl::map getWrites(isl::ctx ctx, Op op, BlockArgument base,
     return {};
   }
   auto loops = getLoopAxes(ctx, op, base.getOwner(), grid, constants,
-                           /*allowClipped=*/true);
+                           /*allowClipped=*/true, allowConditional);
   if (!loops)
     return {};
   return TileAccess(ctx, grid, *loops, shape, constants).writes(op, base);
@@ -502,7 +508,11 @@ getRevisitedAccesses(ArrayRef<Op> updates, BlockArgument base,
   DenseSet<Operation *> revisited;
   SmallVector<isl::map> previous;
   for (auto op : updates) {
-    auto writes = getWrites(ctx.get(), op, base, grid, constants);
+    // Each arm of scf.if executes at most once per enclosing iteration.
+    // Ignoring the predicate overestimates conflicts, which is safe for
+    // ownership. Full-write queries must still reject conditional stores.
+    auto writes = getWrites(ctx.get(), op, base, grid, constants,
+                            /*allowConditional=*/true);
     if (writes.is_null() || !empty(enzyme::getAtomicSelfConflicts(writes)))
       return std::nullopt;
     for (auto [other, prior] : llvm::zip(updates, previous)) {
