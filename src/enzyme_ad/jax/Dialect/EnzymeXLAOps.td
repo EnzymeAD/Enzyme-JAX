@@ -992,6 +992,9 @@ def GeqrfOp : EnzymeXLA_Op<"lapack.geqrf", [Pure]> {
 
     This operation is modeled after LAPACK's *GEQRF routines, which returns the
     result in the QR packed format.
+
+    `input` has shape [..., m, n] and `info` has shape [...], with the status of
+    each matrix. It is zero on backends that do not report it.
   }];
 
   let arguments = (ins HLO_Tensor : $input);
@@ -1017,6 +1020,9 @@ def GeqrtOp : EnzymeXLA_Op<"lapack.geqrt", [Pure]> {
 
     This operation is modeled after LAPACK's *GEQRT routines, which returns the
     result in the QR CompactWY format.
+
+    `input` has shape [..., m, n] and `info` has shape [...], with the status of
+    each matrix.
   }];
 
   let arguments = (ins
@@ -1118,6 +1124,11 @@ def GemqrtOp : EnzymeXLA_Op<"lapack.gemqrt", [Pure]> {
 def GetrfOp : EnzymeXLA_Op<"lapack.getrf", [Pure]> {
   let summary = "LU factorization operation with row-major pivoting.";
 
+  let description = [{
+    `input` has shape [..., m, n] and `info` has shape [...], with the status of
+    each matrix.
+  }];
+
   let arguments = (ins HLO_Tensor:$input);
 
   let results = (outs
@@ -1152,6 +1163,11 @@ def GetriOp : EnzymeXLA_Op<"lapack.getri", [Pure]> {
 def GesddOp : EnzymeXLA_Op<"lapack.gesdd", [Pure]> {
   let summary = "Singular Value Decomposition (SVD) factorization operation.";
 
+  let description = [{
+    `input` has shape [..., m, n] and `info` has shape [...], with the status of
+    each matrix.
+  }];
+
   let arguments = (ins
     HLO_Tensor:$input,
     DefaultValuedAttr<BoolAttr, "false">:$full,
@@ -1173,6 +1189,11 @@ def GesddOp : EnzymeXLA_Op<"lapack.gesdd", [Pure]> {
 def GesvdOp : EnzymeXLA_Op<"lapack.gesvd", [Pure]> {
   let summary = "Singular Value Decomposition (SVD) factorization operation.";
 
+  let description = [{
+    `input` has shape [..., m, n] and `info` has shape [...], with the status of
+    each matrix.
+  }];
+
   let arguments = (ins
     HLO_Tensor:$input,
     DefaultValuedAttr<BoolAttr, "false">:$full,
@@ -1193,6 +1214,11 @@ def GesvdOp : EnzymeXLA_Op<"lapack.gesvd", [Pure]> {
 
 def GesvjOp : EnzymeXLA_Op<"lapack.gesvj", [Pure]> {
   let summary = "Singular Value Decomposition (SVD) factorization operation.";
+
+  let description = [{
+    `input` has shape [..., m, n] and `info` has shape [...], with the status of
+    each matrix.
+  }];
 
   let arguments = (ins
     HLO_Tensor:$input,
@@ -1244,6 +1270,11 @@ def GtsvOp : EnzymeXLA_Op<"lapack.gtsv", [Pure]> {
 
 def PotrfOp : EnzymeXLA_Op<"lapack.potrf", [Pure]> {
   let summary = "Cholesky factorization of symmetric/Hermitian positive-definite matrix";
+
+  let description = [{
+    `input` has shape [..., n, n] and `info` has shape [...], with the status of
+    each matrix.
+  }];
 
   let arguments = (ins
     HLO_Tensor:$input,
