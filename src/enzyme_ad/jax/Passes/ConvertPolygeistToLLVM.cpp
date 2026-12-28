@@ -552,10 +552,10 @@ struct NextAfterOpLowering
     Value xBits = LLVM::BitcastOp::create(rewriter, loc, bitsType, x);
     Value yBits = LLVM::BitcastOp::create(rewriter, loc, bitsType, y);
 
-    Value awayFromZero =
-        LLVM::ICmpOp::create(rewriter, loc, LLVM::ICmpPredicate::eq,
-                             fcmp(LLVM::FCmpPredicate::olt, x, y),
-                             fcmp(LLVM::FCmpPredicate::ogt, x, zero));
+    Value isUp = fcmp(LLVM::FCmpPredicate::olt, x, y);
+    Value isPositive = fcmp(LLVM::FCmpPredicate::ogt, x, zero);
+    Value awayFromZero = LLVM::ICmpOp::create(
+        rewriter, loc, LLVM::ICmpPredicate::eq, isUp, isPositive);
     Value step =
         select(awayFromZero, one, intConstant(APInt::getAllOnes(width)));
     Value stepped = LLVM::AddOp::create(rewriter, loc, xBits, step);

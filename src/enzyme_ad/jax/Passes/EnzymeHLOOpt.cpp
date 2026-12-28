@@ -8543,6 +8543,47 @@ struct GammaConstProp final
   }
 };
 
+template <typename OpTy>
+struct NextAfterConstProp final
+    : CheckedOpRewritePattern<OpTy, NextAfterConstProp<OpTy>> {
+  using CheckedOpRewritePattern<
+      OpTy, NextAfterConstProp<OpTy>>::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(OpTy op, PatternRewriter &rewriter) const {
+    DenseElementsAttr lhsAttr, rhsAttr;
+    if (!matchPattern(op->getOperand(0), m_Constant(&lhsAttr)) ||
+        !matchPattern(op->getOperand(1), m_Constant(&rhsAttr)))
+      return failure();
+
+    auto resultType = cast<ShapedType>(op.getType());
+    auto nextAfter = [](APFloat x, const APFloat &y) -> APFloat {
+      if (x.isNaN())
+        return x;
+      if (y.isNaN() || x == y)
+        return y;
+      x.next(/*nextDown=*/x > y);
+      return x;
+    };
+
+    if (lhsAttr.isSplat() && rhsAttr.isSplat()) {
+      APFloat result = nextAfter(lhsAttr.getSplatValue<APFloat>(),
+                                 rhsAttr.getSplatValue<APFloat>());
+      rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
+          op, DenseElementsAttr::get(resultType, result));
+      return success();
+    }
+
+    SmallVector<APFloat> results;
+    results.reserve(resultType.getNumElements());
+    for (auto [x, y] : llvm::zip_equal(lhsAttr.getValues<APFloat>(),
+                                       rhsAttr.getValues<APFloat>()))
+      results.push_back(nextAfter(x, y));
+    rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
+        op, DenseElementsAttr::get(resultType, results));
+    return success();
+  }
+};
+
 struct TGammaConstProp final
     : CheckedOpRewritePattern<enzymexla::TGammaOp, TGammaConstProp> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
@@ -50180,13 +50221,15 @@ struct EnzymeHLOOptPass
     patterns.add<
         SlicePad, SliceReshapePad, ReshapeSliceReshape, DotReshapeDot,
         ChloInfConstProp, CHLOLGammaConstProp, GammaConstProp, TGammaConstProp,
-        LGammaConstProp, BinomialProgressConstProp, ConcatFuse,
-        ConcatToBroadcast, ConcatPeriodic, ConcatSlicesToReverse, PadPad,
-        PadReshapePad, ConcatPushBinop<stablehlo::AddOp>,
-        ConcatPushBinop<stablehlo::MulOp>, ScatterToDynamicUpdateSlice,
-        ReduceConcat, ConcatSlice, ConcatMultiPad, ConcatWrap, ConcatRotate,
-        WidenWrap, WidenExtend, ConcatConcatAxisSwap, SliceConcat, SliceIf,
-        SliceReshapeConcat, BinBroadcastSplat<stablehlo::AddOp>,
+        NextAfterConstProp<chlo::NextAfterOp>,
+        NextAfterConstProp<enzymexla::NextAfterOp>, LGammaConstProp,
+        BinomialProgressConstProp, ConcatFuse, ConcatToBroadcast,
+        ConcatPeriodic, ConcatSlicesToReverse, PadPad, PadReshapePad,
+        ConcatPushBinop<stablehlo::AddOp>, ConcatPushBinop<stablehlo::MulOp>,
+        ScatterToDynamicUpdateSlice, ReduceConcat, ConcatSlice, ConcatMultiPad,
+        ConcatWrap, ConcatRotate, WidenWrap, WidenExtend, ConcatConcatAxisSwap,
+        SliceConcat, SliceIf, SliceReshapeConcat,
+        BinBroadcastSplat<stablehlo::AddOp>,
         BinBroadcastSplat<stablehlo::SubtractOp>,
         BinBroadcastSplat<stablehlo::DivOp>,
         BinBroadcastSplat<stablehlo::MulOp>, RotatePad, RotateRotate, ConjReal,
