@@ -575,6 +575,7 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("replace_subtract_neg_with_add");
   list.push_back("binop_const_simplify");
   list.push_back("bitcast_convert_cancellation");
+  list.push_back("bitcast_convert_simplify");
   list.push_back("not_select_simplify");
   list.push_back("compare_select_simplify");
   list.push_back("while_simplify<1>(1)");
@@ -960,6 +961,8 @@ static void addConstPropPasses(std::vector<std::string> &list,
                                        maxReusedConstPropSize));
   list.push_back(
       passWithBenefitAndArg("log2_const_prop", 1, maxReusedConstPropSize));
+  list.push_back(
+      passWithArg("bitcast_convert_const_prop", maxReusedConstPropSize));
   list.push_back(passWithArg("is_finite_const_prop", maxReusedConstPropSize));
   list.push_back(passWithArg("not_const_prop", maxReusedConstPropSize));
   list.push_back("reduce_or_and");

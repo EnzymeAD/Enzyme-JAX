@@ -50345,6 +50345,119 @@ static void copySharding(Operation *source, Operation *target) {
     target->setAttr(xla::kMhloSharding, mhloSharding);
 }
 
+// Returns true when `a` and `b` are same-shape tensors of int/float elements
+// with the same element bitwidth (a 1-to-1 element bitcast).
+static bool isSameShapeAndBitWidth(RankedTensorType a, RankedTensorType b) {
+  if (a.getShape() != b.getShape())
+    return false;
+  Type ea = a.getElementType();
+  Type eb = b.getElementType();
+  if (!ea.isIntOrFloat() || !eb.isIntOrFloat())
+    return false;
+  return ea.getIntOrFloatBitWidth() == eb.getIntOrFloatBitWidth();
+}
+
+/// Simplifies `stablehlo.bitcast_convert` ops:
+/// - identity: `bitcast_convert(x : T) -> T` => `x`
+/// - chained same-width: `bitcast_convert(bitcast_convert(x : A) : B) : C`
+///   => `bitcast_convert(x : A) : C` when `A != C` and either `(A, B)` or
+///   `(B, C)` has the same shape and element bitwidth
+/// - same-width integer iota: `bitcast_convert(iota : iN) -> uiN` => `iota`
+struct BitcastConvertSimplify final
+    : CheckedOpRewritePattern<stablehlo::BitcastConvertOp,
+                              BitcastConvertSimplify> {
+  using CheckedOpRewritePattern<
+      stablehlo::BitcastConvertOp,
+      BitcastConvertSimplify>::CheckedOpRewritePattern;
+
+  bool supportsDynamicShapes() const { return true; }
+
+  LogicalResult matchAndRewriteImpl(stablehlo::BitcastConvertOp op,
+                                    PatternRewriter &rewriter) const {
+    Value operand = op.getOperand();
+    auto operandTy = dyn_cast<RankedTensorType>(operand.getType());
+    auto resultTy = dyn_cast<RankedTensorType>(op.getType());
+    if (!operandTy || !resultTy)
+      return failure();
+
+    if (operandTy == resultTy) {
+      if (!hasCompatibleSharding(op.getResult(), operand))
+        return failure();
+      rewriter.replaceOp(op, operand);
+      return success();
+    }
+
+    if (auto inner = operand.getDefiningOp<stablehlo::BitcastConvertOp>()) {
+      Value src = inner.getOperand();
+      auto srcTy = dyn_cast<RankedTensorType>(src.getType());
+      if (srcTy && srcTy != resultTy &&
+          hasCompatibleSharding(inner.getResult(), src) &&
+          (isSameShapeAndBitWidth(srcTy, operandTy) ||
+           isSameShapeAndBitWidth(operandTy, resultTy))) {
+        auto newOp = stablehlo::BitcastConvertOp::create(rewriter, op.getLoc(),
+                                                         resultTy, src);
+        copySharding(op, newOp);
+        rewriter.replaceOp(op, newOp);
+        return success();
+      }
+    }
+
+    if (auto iota = operand.getDefiningOp<stablehlo::IotaOp>()) {
+      if (isSameShapeAndBitWidth(operandTy, resultTy) &&
+          isa<IntegerType>(operandTy.getElementType()) &&
+          isa<IntegerType>(resultTy.getElementType()) &&
+          hasCompatibleSharding(iota.getResult(), op.getResult())) {
+        auto newIota = stablehlo::IotaOp::create(
+            rewriter, op.getLoc(), resultTy, iota.getIotaDimension());
+        copySharding(op, newIota);
+        rewriter.replaceOp(op, newIota);
+        return success();
+      }
+    }
+
+    return failure();
+  }
+};
+
+/// Constant-propagates same-shape, same-width `stablehlo.bitcast_convert` on
+/// int/float constants via `DenseElementsAttr::bitcast`.
+struct BitcastConvertConstProp final
+    : CheckedOpRewritePattern<stablehlo::BitcastConvertOp,
+                              BitcastConvertConstProp> {
+  int64_t maxReusedResultElements;
+
+  BitcastConvertConstProp(MLIRContext *context, PatternBenefit benefit = 1)
+      : BitcastConvertConstProp(0, context, benefit) {}
+  BitcastConvertConstProp(int64_t maxReusedResultElements, MLIRContext *context,
+                          PatternBenefit benefit = 1)
+      : CheckedOpRewritePattern<stablehlo::BitcastConvertOp,
+                                BitcastConvertConstProp>(context, benefit),
+        maxReusedResultElements(maxReusedResultElements) {}
+
+  LogicalResult matchAndRewriteImpl(stablehlo::BitcastConvertOp op,
+                                    PatternRewriter &rewriter) const {
+    DenseElementsAttr inputAttr;
+    if (!matchPattern(op.getOperand(), m_Constant(&inputAttr)))
+      return failure();
+    auto operandTy = cast<RankedTensorType>(op.getOperand().getType());
+    auto resultTy = cast<RankedTensorType>(op.getType());
+    if (inputAttr.getType() != operandTy ||
+        !isSameShapeAndBitWidth(operandTy, resultTy) ||
+        !hasCompatibleSharding(op.getOperand(), op.getResult()))
+      return failure();
+    if (!inputAttr.isSplat() &&
+        !llvm::hasSingleElement(op.getOperand().getUsers()) &&
+        resultTy.getNumElements() > maxReusedResultElements)
+      return failure();
+    auto newConst = stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(), resultTy,
+        inputAttr.bitcast(resultTy.getElementType()));
+    copySharding(op, newConst);
+    rewriter.replaceOp(op, newConst);
+    return success();
+  }
+};
+
 /// Moves unsigned `divide`, `remainder`, `maximum`, or `minimum` across
 /// `bitcast_convert` into signless `iN` when the sign bit of both operands is
 /// provably clear:
@@ -50915,6 +51028,7 @@ struct EnzymeHLOOptPass
     patterns.add<TransposeExtend>(context);
     patterns.add<TransposeRotate>(context);
     patterns.add<SelectPad>(context);
+    patterns.add<BitcastConvertSimplify>(context, PatternBenefit(65000));
     patterns.add<BitcastConvertUnsignedOpSimplify<stablehlo::DivOp>,
                  BitcastConvertUnsignedOpSimplify<stablehlo::RemOp>,
                  BitcastConvertUnsignedOpSimplify<stablehlo::MaxOp>,
@@ -50983,7 +51097,8 @@ struct EnzymeHLOOptPass
         ConvertBinopConvert<stablehlo::MaxOp>, NegateReduceWindowSub>(context);
 
     // Unary constant propagation patterns
-    patterns.add<UnaryConstProp<stablehlo::NotOp, stablehlo::notOp>,
+    patterns.add<BitcastConvertConstProp,
+                 UnaryConstProp<stablehlo::NotOp, stablehlo::notOp>,
                  UnaryConstProp<stablehlo::IsFiniteOp, stablehlo::isFiniteOp>,
                  UnaryConstProp<stablehlo::LogOp, stablehlo::logOp>,
                  UnaryConstProp<stablehlo::Log1pOp, stablehlo::log1pOp>,
