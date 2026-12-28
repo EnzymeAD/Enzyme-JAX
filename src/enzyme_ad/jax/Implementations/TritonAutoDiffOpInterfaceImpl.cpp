@@ -706,6 +706,22 @@ struct GatherRev
     if (coord.getType() != coordType)
       coord = triton::BroadcastOp::create(b, loc, coordType, coord);
 
+    // A single index along the gather axis picks one source element
+    // per slice. Broadcast its cotangent and select the matching lane.
+    // No two contributions can collide, even on a batched gather.
+    if (idxTy.getDimSize(axis) == 1) {
+      if (indexType != coordType) {
+        indices = triton::BroadcastOp::create(b, loc, coordType, indices);
+        grad = triton::BroadcastOp::create(b, loc, srcTy, grad);
+      }
+      Value hit = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, coord,
+                                        indices);
+      Value update =
+          arith::SelectOp::create(b, loc, hit, grad, zero(b, loc, srcTy));
+      g->addToDiffe(op.getSrc(), update, b);
+      return success();
+    }
+
     // Gather's transpose is scatter-add. For each source coordinate, sum
     // every matching cotangent, including repeated indices. Looping keeps
     // the temporary tensors bounded by the input and output tile sizes.

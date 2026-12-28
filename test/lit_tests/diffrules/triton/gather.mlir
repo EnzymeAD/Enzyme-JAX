@@ -2,6 +2,8 @@
 // RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=repeated outfn=rev argTys=enzyme_active retTys=enzyme_active mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize | FileCheck %s --check-prefix=REPEAT
 // RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=rows outfn=rev argTys=enzyme_active,enzyme_const retTys=enzyme_active mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize | FileCheck %s --check-prefix=ROWS
 // RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=cols outfn=rev argTys=enzyme_active,enzyme_const retTys=enzyme_active mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize | FileCheck %s --check-prefix=COLS
+// RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=one outfn=rev argTys=enzyme_active,enzyme_const retTys=enzyme_active mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize | FileCheck %s --check-prefix=ONE
+// RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=batched outfn=rev argTys=enzyme_active,enzyme_const retTys=enzyme_active mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize | FileCheck %s --check-prefix=BATCHED
 // RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=inactive outfn=rev argTys=enzyme_const,enzyme_const,enzyme_active retTys=enzyme_active mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize | FileCheck %s --check-prefix=CONST
 // RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=pointers outfn=rev argTys=enzyme_dup,enzyme_const retTys=enzyme_active mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize | FileCheck %s --check-prefix=PTR
 
@@ -56,6 +58,37 @@ tt.func @cols(%x: tensor<2x8xf32>, %idx: tensor<2x4xi64>) -> tensor<2x4xf32> {
 // COLS: tt.expand_dims {{.*}} {axis = 1 : i32}
 // COLS: tt.broadcast {{.*}} -> tensor<2x8xf32>
 // COLS: tt.return {{.*}} : tensor<2x8xf32>
+
+// One target per row needs neither a loop over vocabulary nor a reduction.
+tt.func @one(%x: tensor<16384xf32>, %idx: tensor<1xi32>) -> tensor<1xf32> {
+  %y = tt.gather %x[%idx] {axis = 0 : i32} : (tensor<16384xf32>, tensor<1xi32>) -> tensor<1xf32>
+  tt.return %y : tensor<1xf32>
+}
+// ONE-LABEL: tt.func private @rev(
+// ONE-NOT: scf.for
+// ONE: %[[COL:.*]] = tt.make_range {end = 16384 : i32,
+// ONE: %[[IDX:.*]] = tt.broadcast %arg1 : tensor<1xi32> -> tensor<16384xi32>
+// ONE: %[[DY:.*]] = tt.broadcast %arg2 : tensor<1xf32> -> tensor<16384xf32>
+// ONE: %[[EQ:.*]] = arith.cmpi eq, %[[COL]], %[[IDX]]
+// ONE: arith.select %[[EQ]], %[[DY]],
+// ONE-NOT: tt.reduce
+// ONE-NOT: scf.for
+// ONE: tt.return {{.*}} : tensor<16384xf32>
+
+tt.func @batched(%x: tensor<4x8xf32>, %idx: tensor<4x1xi64>) -> tensor<4x1xf32> {
+  %y = tt.gather %x[%idx] {axis = 1 : i32} : (tensor<4x8xf32>, tensor<4x1xi64>) -> tensor<4x1xf32>
+  tt.return %y : tensor<4x1xf32>
+}
+// BATCHED-LABEL: tt.func private @rev(
+// BATCHED: %[[I:.*]] = arith.trunci %arg1 : tensor<4x1xi64> to tensor<4x1xi32>
+// BATCHED: tt.make_range {end = 8 : i32,
+// BATCHED: tt.expand_dims {{.*}} {axis = 0 : i32}
+// BATCHED: tt.broadcast %[[I]] : tensor<4x1xi32> -> tensor<4x8xi32>
+// BATCHED: tt.broadcast %arg2 : tensor<4x1xf32> -> tensor<4x8xf32>
+// BATCHED: arith.cmpi eq
+// BATCHED: arith.select
+// BATCHED-NOT: scf.for
+// BATCHED: tt.return {{.*}} : tensor<4x8xf32>
 
 // A constant gather feeding an active product needs no scatter-add.
 tt.func @inactive(%x: tensor<4xf32>, %idx: tensor<8xi32>, %scale: tensor<8xf32>) -> tensor<8xf32> {
