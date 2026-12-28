@@ -887,15 +887,6 @@ struct LowerCommNcclGetCommWorldOpToJIT
   }
 };
 
-// Copies `size` bytes from `src` to `dst` with `cuMemcpyAsync` on `stream`.
-static void emitCuMemcpyAsync(JITCallOpBodyBuilder &body, Value dst, Value src,
-                              size_t size, Value stream) {
-  auto type_size_t = body.getIntegerType(sizeof(size_t) * 8);
-  // TODO error checking: currently, we ignore the int return code
-  body.call("cuMemcpyAsync", {dst, src, body.imm(type_size_t, size), stream},
-            body.getI32Type());
-}
-
 // Copies the scalars `operands` from device to host memory, and returns their
 // values, loaded with the given types. NCCL takes them by value.
 static SmallVector<Value>
@@ -903,6 +894,7 @@ loadDeviceScalars(JITCallOpBodyBuilder &body, Location loc,
                   ArrayRef<std::pair<JITOperand, Type>> operands,
                   Value stream) {
   auto type_ptr = LLVM::LLVMPointerType::get(body.getContext());
+  auto type_size_t = body.getIntegerType(sizeof(size_t) * 8);
   Value one = body.imm(body.getI32Type(), 1);
 
   SmallVector<Value> host_ptrs;
@@ -914,7 +906,10 @@ loadDeviceScalars(JITCallOpBodyBuilder &body, Location loc,
     size_t size = isa<LLVM::LLVMPointerType>(type)
                       ? sizeof(void *)
                       : type.getIntOrFloatBitWidth() / 8;
-    emitCuMemcpyAsync(body, host_ptr, body.arg(entry.first), size, stream);
+    // TODO error checking: currently, we ignore the int return code
+    body.call("cuMemcpyAsync",
+              {host_ptr, entry.first, body.imm(type_size_t, size), stream},
+              body.getI32Type());
   }
 
   // the host scalars must be ready before they are loaded
@@ -926,46 +921,6 @@ loadDeviceScalars(JITCallOpBodyBuilder &body, Location loc,
   return values;
 }
 
-// Lowers an op that queries an `int` property of an NCCL communicator, such as
-// `ncclCommUserRank` or `ncclCommCount`, given by `functionName`.
-static LogicalResult lowerNcclCommQuery(Operation *op, Value comm,
-                                        StringRef functionName,
-                                        ConversionPatternRewriter &rewriter) {
-  auto loc = op->getLoc();
-  auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
-  auto type_i32 = rewriter.getI32Type();
-  auto type_nccl_result = rewriter.getIntegerType(sizeof(ncclResult_t) * 8);
-
-  JITCallOpBuilder jit(rewriter, loc, "enzymexla_jitwrap_" + functionName.str(),
-                       /*sideEffectFree=*/true);
-  JITOperand comm_operand = jit.in(comm);
-  JITOperand result = jit.out(RankedTensorType::get({}, type_i32), -1);
-
-  jit.body([&](JITCallOpBodyBuilder &body) {
-    body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
-    Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
-    Value host_result_ptr = LLVM::AllocaOp::create(
-        body, loc, type_ptr, type_i32, body.imm(type_i32, 1));
-    Value host_comm =
-        loadDeviceScalars(body, loc, {{comm_operand, type_ptr}}, stream)
-            .front();
-
-    // TODO error checking: currently, we ignore the int return code
-    body.call(functionName, {host_comm, host_result_ptr}, type_nccl_result);
-
-    // TODO this is pretty silly - need to copy from host back to device,
-    // even though the rank is something you would only ever want on the host.
-    // NOTE: No synchronization needed: an async copy from pageable host memory
-    // stages the source before returning, so `host_result_ptr` may go out of
-    // scope.
-    emitCuMemcpyAsync(body, body.arg(result), host_result_ptr, sizeof(int32_t),
-                      stream);
-  });
-
-  rewriter.replaceOp(op, jit.create());
-  return success();
-}
-
 struct LowerCommNcclCommUserRankOpToJIT
     : public OpConversionPattern<comm::NcclCommUserRankOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -973,8 +928,42 @@ struct LowerCommNcclCommUserRankOpToJIT
   LogicalResult
   matchAndRewrite(comm::NcclCommUserRankOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    return lowerNcclCommQuery(op, adaptor.getComm(), "ncclCommUserRank",
-                              rewriter);
+    std::string function_name = "ncclCommUserRank";
+    auto loc = op.getLoc();
+    auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
+    auto type_i32 = rewriter.getI32Type();
+    auto type_size_t = rewriter.getIntegerType(sizeof(size_t) * 8);
+    auto type_nccl_result = rewriter.getIntegerType(sizeof(ncclResult_t) * 8);
+
+    JITCallOpBuilder jit(rewriter, loc, "enzymexla_jitwrap_" + function_name,
+                         /*sideEffectFree=*/true);
+    JITOperand comm = jit.in(adaptor.getComm());
+    JITOperand rank = jit.out(RankedTensorType::get({}, type_i32), -1);
+
+    jit.body([&](JITCallOpBodyBuilder &body) {
+      body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
+      Value host_rank_ptr = LLVM::AllocaOp::create(
+          body, loc, type_ptr, type_i32, body.imm(type_i32, 1));
+      Value host_comm =
+          loadDeviceScalars(body, loc, {{comm, type_ptr}}, stream).front();
+
+      // TODO error checking: currently, we ignore the int return code
+      body.call(function_name, {host_comm, host_rank_ptr}, type_nccl_result);
+
+      // TODO this is pretty silly - need to copy from host back to device,
+      // even though the rank is something you would only ever want on the host.
+      // NOTE: No synchronization needed: an async copy from pageable host
+      // memory stages the source before returning, so `host_rank_ptr` may go
+      // out of scope.
+      body.call(
+          "cuMemcpyAsync",
+          {rank, host_rank_ptr, body.imm(type_size_t, sizeof(int32_t)), stream},
+          type_i32);
+    });
+
+    rewriter.replaceOp(op, jit.create());
+    return success();
   }
 };
 
@@ -985,17 +974,44 @@ struct LowerCommNcclCommCountOpToJIT
   LogicalResult
   matchAndRewrite(comm::NcclCommCountOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    return lowerNcclCommQuery(op, adaptor.getComm(), "ncclCommCount", rewriter);
+    std::string function_name = "ncclCommCount";
+    auto loc = op.getLoc();
+    auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
+    auto type_i32 = rewriter.getI32Type();
+    auto type_size_t = rewriter.getIntegerType(sizeof(size_t) * 8);
+    auto type_nccl_result = rewriter.getIntegerType(sizeof(ncclResult_t) * 8);
+
+    JITCallOpBuilder jit(rewriter, loc, "enzymexla_jitwrap_" + function_name,
+                         /*sideEffectFree=*/true);
+    JITOperand comm = jit.in(adaptor.getComm());
+    JITOperand count = jit.out(RankedTensorType::get({}, type_i32), -1);
+
+    jit.body([&](JITCallOpBodyBuilder &body) {
+      body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
+      Value host_count_ptr = LLVM::AllocaOp::create(
+          body, loc, type_ptr, type_i32, body.imm(type_i32, 1));
+      Value host_comm =
+          loadDeviceScalars(body, loc, {{comm, type_ptr}}, stream).front();
+
+      // TODO error checking: currently, we ignore the int return code
+      body.call(function_name, {host_comm, host_count_ptr}, type_nccl_result);
+
+      // TODO this is pretty silly - need to copy from host back to device,
+      // even though the count is only ever wanted on the host.
+      // NOTE: No synchronization needed: an async copy from pageable host
+      // memory stages the source before returning, so `host_count_ptr` may go
+      // out of scope.
+      body.call("cuMemcpyAsync",
+                {count, host_count_ptr, body.imm(type_size_t, sizeof(int32_t)),
+                 stream},
+                type_i32);
+    });
+
+    rewriter.replaceOp(op, jit.create());
+    return success();
   }
 };
-
-namespace {
-// Operands of an `ncclSend` or `ncclRecv`, given by `functionName`.
-struct NcclSendRecvOperands {
-  StringRef functionName;
-  JITOperand buffer, count, datatype, peer, comm;
-};
-} // namespace
 
 // Returns the NCCL datatype of the elements of `buffer`, or emits an error on
 // `op` if NCCL cannot communicate it.
@@ -1015,64 +1031,6 @@ static FailureOr<ncclDataType_t> getNcclBufferDatatype(Operation *op,
   return *datatype;
 }
 
-// Declares the operands of an `ncclSend` of `sendbuff`, or of an `ncclRecv` of
-// type `type_buffer` if `sendbuff` is null.
-static NcclSendRecvOperands
-addNcclSendRecvOperands(JITCallOpBuilder &jit, Value sendbuff,
-                        RankedTensorType type_buffer, ncclDataType_t datatype,
-                        Value peer, Value comm) {
-  auto *context = type_buffer.getContext();
-  auto type_size_t = IntegerType::get(context, sizeof(size_t) * 8);
-  auto type_nccl_datatype =
-      IntegerType::get(context, sizeof(ncclDataType_t) * 8);
-
-  NcclSendRecvOperands operands;
-  operands.functionName = sendbuff ? "ncclSend" : "ncclRecv";
-  operands.buffer = sendbuff ? jit.in(sendbuff) : jit.out(type_buffer, 0);
-  operands.count = jit.constant(type_size_t, type_buffer.getNumElements());
-  operands.datatype = jit.constant(type_nccl_datatype, datatype);
-  operands.peer = jit.in(peer);
-  operands.comm = jit.in(comm);
-  return operands;
-}
-
-// Fills a wrapper with the given `ncclSend` and `ncclRecv` calls, wrapped in
-// `ncclGroupStart`/`ncclGroupEnd` if `group` is set.
-static void emitNcclSendRecvCalls(JITCallOpBodyBuilder &body, Location loc,
-                                  ArrayRef<NcclSendRecvOperands> calls,
-                                  bool group) {
-  auto type_ptr = LLVM::LLVMPointerType::get(body.getContext());
-  auto type_i32 = body.getI32Type();
-  auto type_size_t = body.getIntegerType(sizeof(size_t) * 8);
-  auto type_nccl_result = body.getIntegerType(sizeof(ncclResult_t) * 8);
-  auto type_nccl_datatype = body.getIntegerType(sizeof(ncclDataType_t) * 8);
-
-  body.setWrapperAttr(kCommWrapperAttrName, body.getUnitAttr());
-  Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
-
-  // This happens before `ncclGroupStart` so the group only contains NCCL calls.
-  SmallVector<std::pair<JITOperand, Type>> scalars;
-  for (const NcclSendRecvOperands &call : calls)
-    scalars.append({{call.count, type_size_t},
-                    {call.datatype, type_nccl_datatype},
-                    {call.peer, type_i32},
-                    {call.comm, type_ptr}});
-  SmallVector<Value> values = loadDeviceScalars(body, loc, scalars, stream);
-
-  if (group)
-    body.call("ncclGroupStart", {}, type_nccl_result);
-
-  // TODO error checking: currently, we ignore the int return code
-  for (auto [i, call] : llvm::enumerate(calls))
-    body.call(call.functionName,
-              {call.buffer, values[4 * i], values[4 * i + 1], values[4 * i + 2],
-               values[4 * i + 3], stream},
-              type_nccl_result);
-
-  if (group)
-    body.call("ncclGroupEnd", {}, type_nccl_result);
-}
-
 struct LowerCommNcclSendOpToJIT : public OpConversionPattern<comm::NcclSendOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -1087,14 +1045,38 @@ struct LowerCommNcclSendOpToJIT : public OpConversionPattern<comm::NcclSendOp> {
     if (failed(datatype))
       return failure();
 
-    JITCallOpBuilder jit(rewriter, op.getLoc(), "enzymexla_jitwrap_ncclSend");
+    std::string function_name = "ncclSend";
+    auto loc = op.getLoc();
+    auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
+    auto type_i32 = rewriter.getI32Type();
+    auto type_size_t = rewriter.getIntegerType(sizeof(size_t) * 8);
+    auto type_nccl_result = rewriter.getIntegerType(sizeof(ncclResult_t) * 8);
+    auto type_nccl_datatype =
+        rewriter.getIntegerType(sizeof(ncclDataType_t) * 8);
+    auto type_buffer = cast<RankedTensorType>(op.getSendbuff().getType());
+
+    JITCallOpBuilder jit(rewriter, loc, "enzymexla_jitwrap_" + function_name);
     jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
-    auto operands = addNcclSendRecvOperands(
-        jit, adaptor.getSendbuff(),
-        cast<RankedTensorType>(op.getSendbuff().getType()), *datatype,
-        adaptor.getPeer(), adaptor.getComm());
+    JITOperand buffer = jit.in(adaptor.getSendbuff());
+    JITOperand count = jit.constant(type_size_t, type_buffer.getNumElements());
+    JITOperand datatype_operand = jit.constant(type_nccl_datatype, *datatype);
+    JITOperand peer = jit.in(adaptor.getPeer());
+    JITOperand comm = jit.in(adaptor.getComm());
+
     jit.body([&](JITCallOpBodyBuilder &body) {
-      emitNcclSendRecvCalls(body, op.getLoc(), operands, /*group=*/false);
+      body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
+      SmallVector<Value> values =
+          loadDeviceScalars(body, loc,
+                            {{count, type_size_t},
+                             {datatype_operand, type_nccl_datatype},
+                             {peer, type_i32},
+                             {comm, type_ptr}},
+                            stream);
+      // TODO error checking: currently, we ignore the int return code
+      body.call(function_name,
+                {buffer, values[0], values[1], values[2], values[3], stream},
+                type_nccl_result);
     });
 
     jit.create();
@@ -1117,14 +1099,38 @@ struct LowerCommNcclRecvOpToJIT : public OpConversionPattern<comm::NcclRecvOp> {
     if (failed(datatype))
       return failure();
 
-    JITCallOpBuilder jit(rewriter, op.getLoc(), "enzymexla_jitwrap_ncclRecv");
+    std::string function_name = "ncclRecv";
+    auto loc = op.getLoc();
+    auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
+    auto type_i32 = rewriter.getI32Type();
+    auto type_size_t = rewriter.getIntegerType(sizeof(size_t) * 8);
+    auto type_nccl_result = rewriter.getIntegerType(sizeof(ncclResult_t) * 8);
+    auto type_nccl_datatype =
+        rewriter.getIntegerType(sizeof(ncclDataType_t) * 8);
+    auto type_buffer = cast<RankedTensorType>(op.getRecvbuff().getType());
+
+    JITCallOpBuilder jit(rewriter, loc, "enzymexla_jitwrap_" + function_name);
     jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
-    auto operands = addNcclSendRecvOperands(
-        jit, /*sendbuff=*/nullptr,
-        cast<RankedTensorType>(op.getRecvbuff().getType()), *datatype,
-        adaptor.getPeer(), adaptor.getComm());
+    JITOperand buffer = jit.out(type_buffer, 0);
+    JITOperand count = jit.constant(type_size_t, type_buffer.getNumElements());
+    JITOperand datatype_operand = jit.constant(type_nccl_datatype, *datatype);
+    JITOperand peer = jit.in(adaptor.getPeer());
+    JITOperand comm = jit.in(adaptor.getComm());
+
     jit.body([&](JITCallOpBodyBuilder &body) {
-      emitNcclSendRecvCalls(body, op.getLoc(), operands, /*group=*/false);
+      body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
+      SmallVector<Value> values =
+          loadDeviceScalars(body, loc,
+                            {{count, type_size_t},
+                             {datatype_operand, type_nccl_datatype},
+                             {peer, type_i32},
+                             {comm, type_ptr}},
+                            stream);
+      // TODO error checking: currently, we ignore the int return code
+      body.call(function_name,
+                {buffer, values[0], values[1], values[2], values[3], stream},
+                type_nccl_result);
     });
 
     rewriter.replaceOp(op, jit.create());
@@ -1150,10 +1156,20 @@ struct LowerCommNcclGroupOpToJIT
       wrapper_name += isa<comm::NcclSendOp>(member) ? "_Send" : "_Recv";
     }
 
-    JITCallOpBuilder jit(rewriter, op.getLoc(), wrapper_name);
+    auto loc = op.getLoc();
+    auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
+    auto type_i32 = rewriter.getI32Type();
+    auto type_size_t = rewriter.getIntegerType(sizeof(size_t) * 8);
+    auto type_nccl_result = rewriter.getIntegerType(sizeof(ncclResult_t) * 8);
+    auto type_nccl_datatype =
+        rewriter.getIntegerType(sizeof(ncclDataType_t) * 8);
+
+    JITCallOpBuilder jit(rewriter, loc, wrapper_name);
     jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
 
-    SmallVector<NcclSendRecvOperands> calls;
+    SmallVector<JITOperand> buffers;
+    // count, datatype, peer and communicator of each member
+    SmallVector<std::pair<JITOperand, Type>> scalars;
     DenseMap<Value, JITOperand> recvOperands;
     for (Operation &member : op.getBody()->without_terminator()) {
       SmallVector<Value> remapped;
@@ -1170,12 +1186,17 @@ struct LowerCommNcclGroupOpToJIT
 
       // the last operands of both ops are the peer and the communicator
       ValueRange peerAndComm = ArrayRef(remapped).take_back(2);
-      calls.push_back(addNcclSendRecvOperands(
-          jit, /*sendbuff=*/recv ? Value() : remapped[0],
-          cast<RankedTensorType>(buffer.getType()), *datatype, peerAndComm[0],
-          peerAndComm[1]));
+      auto type_buffer = cast<RankedTensorType>(buffer.getType());
+      buffers.push_back(recv ? jit.out(type_buffer, 0) : jit.in(remapped[0]));
+      scalars.push_back(
+          {jit.constant(type_size_t, type_buffer.getNumElements()),
+           type_size_t});
+      scalars.push_back(
+          {jit.constant(type_nccl_datatype, *datatype), type_nccl_datatype});
+      scalars.push_back({jit.in(peerAndComm[0]), type_i32});
+      scalars.push_back({jit.in(peerAndComm[1]), type_ptr});
       if (recv)
-        recvOperands[buffer] = calls.back().buffer;
+        recvOperands[buffer] = buffers.back();
     }
 
     SmallVector<JITOperand> yielded;
@@ -1190,7 +1211,21 @@ struct LowerCommNcclGroupOpToJIT
     }
 
     jit.body([&](JITCallOpBodyBuilder &body) {
-      emitNcclSendRecvCalls(body, op.getLoc(), calls, /*group=*/true);
+      body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
+      // this happens before `ncclGroupStart` so the group only contains NCCL
+      // calls
+      SmallVector<Value> values = loadDeviceScalars(body, loc, scalars, stream);
+
+      // TODO error checking: currently, we ignore the int return codes
+      body.call("ncclGroupStart", {}, type_nccl_result);
+      for (auto [i, member] :
+           llvm::enumerate(op.getBody()->without_terminator()))
+        body.call(isa<comm::NcclSendOp>(member) ? "ncclSend" : "ncclRecv",
+                  {buffers[i], values[4 * i], values[4 * i + 1],
+                   values[4 * i + 2], values[4 * i + 3], stream},
+                  type_nccl_result);
+      body.call("ncclGroupEnd", {}, type_nccl_result);
     });
 
     rewriter.replaceOp(op, jit.create(yielded));
