@@ -1039,6 +1039,14 @@ NonNegativeResultAnalysis::State NonNegativeResultAnalysis::localGuaranteed(
       return State::GUARANTEED;
   }
 
+  if (auto bitcast = dyn_cast<stablehlo::BitcastConvertOp>(op)) {
+    auto intTy = dyn_cast<IntegerType>(
+        cast<RankedTensorType>(val.getType()).getElementType());
+    if (intTy && !isUnsignedOrBool(intTy) &&
+        getProvableIntegerRange(val).first.isNonNegative())
+      return State::GUARANTEED;
+  }
+
   bool recursiveCheck = false;
   SmallVector<Value> operandsToCheck;
 
