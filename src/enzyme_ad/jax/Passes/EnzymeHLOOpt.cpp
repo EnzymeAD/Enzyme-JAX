@@ -48768,6 +48768,288 @@ struct ScatterMaskedIndexSimplify final
   }
 };
 
+/// The most runs `ScatterIndexRunsToDynamicUpdateSlices` cuts the indices of a
+/// scatter into, each of which becomes a `dynamic_update_slice`. Indices
+/// clamped at the two ends of a dimension make three runs, and one more seam
+/// makes four; indices of more runs are closer to a permutation, which a
+/// scatter states more compactly than its runs do.
+static constexpr size_t kMaxScatterIndexRuns = 4;
+
+namespace {
+
+/// The box of a scatter's input that constant scatter indices write (see
+/// `findScatterIndexBox`).
+struct ScatterIndexBox {
+  /// Per input dimension, the position the box starts at.
+  SmallVector<int64_t> starts;
+  /// Per input dimension, the size of the box.
+  SmallVector<int64_t> sizes;
+  /// Permutation of the update dimensions into input-dimension order, or empty
+  /// when the non-unit update dimensions are already in that order.
+  SmallVector<int64_t> permutation;
+  /// Sorted input dimensions whose index decreases along the updates.
+  SmallVector<int64_t> reversed;
+};
+
+} // namespace
+
+/// Returns the box of the input that the constant scatter indices `indices`
+/// write, each of its elements once, or std::nullopt if they write no such
+/// box. They do if each component of the index vectors, which lie along
+/// `indexVectorDim`, is a constant or a ramp of step one, up or down, along a
+/// dimension of its own, within the input dimension `dimsToInputDims[comp]`
+/// it indexes, and every other scatter dimension of the updates has size one.
+/// Unindexed input dimensions start at position 0, with extent taken from
+/// `updatesShape[windowUpdateDims[d]]` for window dimensions (`>= 0`) and 1
+/// for inserted dimensions (`-1`).
+static std::optional<ScatterIndexBox> findScatterIndexBox(
+    DenseElementsAttr indices, int64_t indexVectorDim,
+    ArrayRef<int64_t> dimsToInputDims, ArrayRef<int64_t> inputShape,
+    ArrayRef<int64_t> windowUpdateDims, ArrayRef<int64_t> updateScatterDims,
+    ArrayRef<int64_t> updatesShape) {
+  auto indicesTy = cast<RankedTensorType>(indices.getType());
+  int64_t inputRank = inputShape.size();
+  ScatterIndexBox box;
+  box.starts.assign(inputRank, 0);
+  box.sizes.assign(inputRank, 1);
+  // Per input dimension, the dimension of the updates that runs along it.
+  SmallVector<int64_t> updateDims(windowUpdateDims);
+  for (int64_t inputDim = 0; inputDim < inputRank; ++inputDim) {
+    if (windowUpdateDims[inputDim] >= 0)
+      box.sizes[inputDim] = updatesShape[windowUpdateDims[inputDim]];
+  }
+  for (auto [comp, inputDim] : llvm::enumerate(dimsToInputDims)) {
+    ClampedGridExpr expr;
+    if (failed(extractClampedGridExprFromAttr(indices, indexVectorDim, comp,
+                                              expr)) ||
+        expr.axis.isClamped())
+      return std::nullopt;
+    auto range = expr.axis.getRange();
+    if (!range || range->first < 0 || range->second >= inputShape[inputDim])
+      return std::nullopt;
+    box.starts[inputDim] = range->first;
+    if (expr.axis.isConstant())
+      continue;
+    int64_t updateDim = updateScatterDims[dimWithout(expr.dim, indexVectorDim)];
+    if ((expr.axis.stride != 1 && expr.axis.stride != -1) ||
+        llvm::is_contained(updateDims, updateDim))
+      return std::nullopt;
+    updateDims[inputDim] = updateDim;
+    box.sizes[inputDim] = indicesTy.getDimSize(expr.dim);
+    if (expr.axis.stride < 0)
+      box.reversed.push_back(inputDim);
+  }
+  llvm::sort(box.reversed);
+
+  SmallVector<int64_t> unusedUnitDims;
+  for (int64_t dim = 0, rank = indicesTy.getRank(); dim < rank; ++dim) {
+    if (dim == indexVectorDim)
+      continue;
+    int64_t updateDim = updateScatterDims[dimWithout(dim, indexVectorDim)];
+    if (llvm::is_contained(updateDims, updateDim))
+      continue;
+    if (indicesTy.getDimSize(dim) != 1)
+      return std::nullopt;
+    unusedUnitDims.push_back(updateDim);
+  }
+
+  // Only transpose when the non-unit update dimensions are out of input-dim
+  // order; place unused size-1 dims in unassigned input slots so a same-rank
+  // transpose lands directly on `box.sizes` without a trailing reshape.
+  SmallVector<int64_t> nonUnitUpdateDims;
+  for (int64_t inputDim = 0; inputDim < inputRank; ++inputDim) {
+    if (updateDims[inputDim] >= 0 && box.sizes[inputDim] > 1)
+      nonUnitUpdateDims.push_back(updateDims[inputDim]);
+  }
+  if (!llvm::is_sorted(nonUnitUpdateDims)) {
+    size_t nextUnused = 0;
+    for (int64_t updateDim : updateDims) {
+      if (updateDim >= 0)
+        box.permutation.push_back(updateDim);
+      else if (nextUnused < unusedUnitDims.size())
+        box.permutation.push_back(unusedUnitDims[nextUnused++]);
+    }
+    while (nextUnused < unusedUnitDims.size())
+      box.permutation.push_back(unusedUnitDims[nextUnused++]);
+  }
+  return box;
+}
+
+/// Rewrites a `stablehlo.scatter` that sets elements of its input at constant
+/// indices into `dynamic_update_slice`s when the indices write the input in
+/// at most `kMaxScatterIndexRuns` boxes, laid end to end along one dimension
+/// of the index grid. Along that dimension each box is a run of consecutive
+/// indices (see `findGatherIndexRunBounds`) that writes each of its elements
+/// once (see `findScatterIndexBox`); indices clamped to the input, which
+/// write its edge more than once, are such runs. The boxes are written in
+/// their order, so an element that several of them write keeps the update of
+/// the last; a scatter may apply its updates in any order. Unindexed update
+/// window dimensions are copied verbatim; scatters with indexed update windows
+/// or batching dimensions are left alone. The scatter's shardings are carried
+/// over to each `dynamic_update_slice`.
+///
+/// This is a pattern of its own, not one more rewrite of `ScatterOpCanon`, so
+/// that it can be listed after the patterns that simplify a scatter as a
+/// whole, such as `ScatterOfGatherIdentity` and `ScatterOfScatterSimplify`: a
+/// scatter that is split first is out of their reach.
+struct ScatterIndexRunsToDynamicUpdateSlices final
+    : CheckedOpRewritePattern<stablehlo::ScatterOp,
+                              ScatterIndexRunsToDynamicUpdateSlices> {
+  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(stablehlo::ScatterOp op,
+                                    PatternRewriter &rewriter) const {
+    auto dnums = op.getScatterDimensionNumbers();
+    if (op.getInputs().size() != 1 ||
+        !isSetindexBlock(&op.getUpdateComputation().front()) ||
+        !dnums.getInputBatchingDims().empty())
+      return failure();
+    Value input = op.getInputs()[0];
+    Value updates = op.getUpdates()[0];
+    Value indices = op.getScatterIndices();
+    auto inputTy = cast<RankedTensorType>(input.getType());
+    auto updatesTy = cast<RankedTensorType>(updates.getType());
+    auto indicesTy = cast<RankedTensorType>(indices.getType());
+    int64_t indexVectorDim = dnums.getIndexVectorDim();
+    if (op.getResult(0).getType() != inputTy ||
+        updatesTy.getElementType() != inputTy.getElementType() ||
+        inputTy.getNumElements() == 0 || updatesTy.getNumElements() == 0 ||
+        indicesTy.getNumElements() == 0 ||
+        indicesTy.getNumElements() > kMaxScannedElements)
+      return failure();
+
+    ArrayRef<int64_t> updateWindowDims = dnums.getUpdateWindowDims();
+    ArrayRef<int64_t> insertedWindowDims = dnums.getInsertedWindowDims();
+    ArrayRef<int64_t> dimsToInputDims = dnums.getScatterDimsToOperandDims();
+    int64_t inputRank = inputTy.getRank();
+    int64_t updateRank = updatesTy.getRank();
+    SmallVector<int64_t> windowUpdateDims(inputRank, -1);
+    size_t winPos = 0;
+    for (int64_t inputDim = 0; inputDim < inputRank; ++inputDim) {
+      if (!llvm::is_contained(insertedWindowDims, inputDim))
+        windowUpdateDims[inputDim] = updateWindowDims[winPos++];
+    }
+    for (int64_t inputDim : dimsToInputDims) {
+      if (windowUpdateDims[inputDim] >= 0)
+        return failure();
+    }
+    SmallVector<int64_t> updateScatterDims;
+    for (int64_t dim = 0; dim < updateRank; ++dim) {
+      if (!llvm::is_contained(updateWindowDims, dim))
+        updateScatterDims.push_back(dim);
+    }
+
+    DenseElementsAttr indexAttr;
+    if (!matchPattern(indices, m_Constant(&indexAttr))) {
+      std::optional<DenseElementsAttr> evaluated =
+          evaluateIntegerConstant(indices, kMaxScannedElements);
+      if (!evaluated)
+        return failure();
+      indexAttr = *evaluated;
+    }
+
+    // The boxes lie along dimension `axis` of the scatter indices, cut at
+    // `bounds`; of all choices the one of fewest boxes is kept. Without an
+    // axis (`axis` is -1), the scatter indices as a whole are one box.
+    int64_t axis = -1;
+    SmallVector<int64_t> bounds;
+    SmallVector<ScatterIndexBox> boxes;
+    if (std::optional<ScatterIndexBox> box = findScatterIndexBox(
+            indexAttr, indexVectorDim, dimsToInputDims, inputTy.getShape(),
+            windowUpdateDims, updateScatterDims, updatesTy.getShape())) {
+      boxes.push_back(std::move(*box));
+    } else {
+      size_t maxRuns = kMaxScatterIndexRuns;
+      for (int64_t dim = 0, rank = indicesTy.getRank();
+           dim < rank && maxRuns >= 2; ++dim) {
+        if (dim == indexVectorDim || indicesTy.getDimSize(dim) == 1)
+          continue;
+        SmallVector<int64_t> dimBounds = findGatherIndexRunBounds(
+            indexAttr, dim, /*inner=*/-1, indexVectorDim);
+        // A single run is the scatter indices as a whole, which are not a box.
+        // Runs that average fewer than two elements are scattered indices,
+        // which a scatter states more compactly than an update of each.
+        size_t numRuns = dimBounds.size() - 1;
+        if (numRuns > maxRuns || numRuns == 1 ||
+            static_cast<size_t>(updatesTy.getNumElements()) < 2 * numRuns)
+          continue;
+        SmallVector<ScatterIndexBox> dimBoxes;
+        for (size_t run = 0; run < numRuns; ++run) {
+          std::optional<ScatterIndexBox> box = findScatterIndexBox(
+              sliceGatherIndexAxis(indexAttr, dim, /*inner=*/-1, dimBounds[run],
+                                   dimBounds[run + 1]),
+              indexVectorDim, dimsToInputDims, inputTy.getShape(),
+              windowUpdateDims, updateScatterDims, updatesTy.getShape());
+          if (!box)
+            break;
+          dimBoxes.push_back(std::move(*box));
+        }
+        if (dimBoxes.size() != numRuns)
+          continue;
+        axis = dim;
+        bounds = std::move(dimBounds);
+        boxes = std::move(dimBoxes);
+        maxRuns = numRuns - 1;
+      }
+    }
+    if (boxes.empty())
+      return failure();
+
+    int64_t axisDim =
+        axis >= 0 ? updateScatterDims[dimWithout(axis, indexVectorDim)] : -1;
+    SmallVector<int64_t> sliceStarts(updateRank, 0);
+    SmallVector<int64_t> sliceLimits(updatesTy.getShape());
+    SmallVector<int64_t> sliceStrides(updateRank, 1);
+    sdy::TensorShardingPerValueAttr sharding = sdy::getShardingPerValue(op);
+    Attribute mhloSharding = op->getAttr(xla::kMhloSharding);
+    Value result = input;
+    for (auto [run, box] : llvm::enumerate(boxes)) {
+      Value update = updates;
+      if (axis >= 0) {
+        sliceStarts[axisDim] = bounds[run];
+        sliceLimits[axisDim] = bounds[run + 1];
+        update =
+            stablehlo::SliceOpCreate(rewriter, op.getLoc(), updates,
+                                     sliceStarts, sliceLimits, sliceStrides);
+      }
+      // Into the layout of the input.
+      if (!box.permutation.empty())
+        update = stablehlo::TransposeOpCreate(rewriter, op.getLoc(), update,
+                                              box.permutation);
+      update =
+          stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), update, box.sizes);
+      if (!box.reversed.empty())
+        update = stablehlo::ReverseOp::create(
+            rewriter, op.getLoc(), update,
+            rewriter.getDenseI64ArrayAttr(box.reversed));
+      // Constant starts are canonically i32 (see `DUSToI32`).
+      bool startsFitI32 = true;
+      for (int64_t start : box.starts) {
+        if (!llvm::isInt<32>(start)) {
+          startsFitI32 = false;
+          break;
+        }
+      }
+      auto startTy = RankedTensorType::get(
+          {}, startsFitI32 ? rewriter.getI32Type() : rewriter.getI64Type());
+      SmallVector<Value> starts;
+      for (int64_t start : box.starts)
+        starts.push_back(stablehlo::ConstantOp::create(
+            rewriter, op.getLoc(),
+            cast<ElementsAttr>(makeAttr(startTy, start))));
+      auto dus = stablehlo::DynamicUpdateSliceOp::create(
+          rewriter, op.getLoc(), result, update, starts);
+      if (sharding)
+        sdy::setShardings(dus, sharding);
+      if (mhloSharding)
+        dus->setAttr(xla::kMhloSharding, mhloSharding);
+      result = dus.getResult();
+    }
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
 struct ScatterOpCanon final
     : CheckedOpRewritePattern<stablehlo::ScatterOp, ScatterOpCanon> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;

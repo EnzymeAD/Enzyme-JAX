@@ -1530,6 +1530,11 @@ def ApplyGatherIndexRunsToSlicesPatterns : EnzymeHLOPatternOp<
   let patterns = ["GatherIndexRunsToSlices"];
 }
 
+def ApplyScatterIndexRunsToDynamicUpdateSlicesPatterns : EnzymeHLOPatternOp<
+    "scatter_index_runs_to_dynamic_update_slices"> {
+  let patterns = ["ScatterIndexRunsToDynamicUpdateSlices"];
+}
+
 def ScatterOpCanonPatterns : EnzymeHLOPatternOp<
     "scatter_op_canon"> {
   let patterns = ["ScatterOpCanon"];
