@@ -1407,12 +1407,10 @@ LogicalResult lowerSVDAlgorithmCPU(OpTy op, PatternRewriter &rewriter,
   char job = computeUv ? (op.getFull() ? 'A' : 'S') : 'N';
 
   // `U` and `VT` are not referenced if they are not computed
-  auto getBufferType = [&](RankedTensorType type) {
-    SmallVector<int64_t> shape(type.getShape());
-    if (!computeUv)
-      shape.back() = 0;
-    return RankedTensorType::get(shape, type.getElementType());
-  };
+  SmallVector<int64_t> uShape(UType.getShape());
+  SmallVector<int64_t> vtShape(VTType.getShape());
+  if (!computeUv)
+    uShape.back() = vtShape.back() = 0;
 
   JITCallOpBuilder jit(rewriter, op.getLoc(), "enzymexla_wrapper_lapack_" + fn,
                        /*sideEffectFree=*/true, batchShape);
@@ -1427,10 +1425,12 @@ LogicalResult lowerSVDAlgorithmCPU(OpTy op, PatternRewriter &rewriter,
   JITOperand a = jit.inout(input, ColMajor);
   JITOperand lda = jit.constant(blasIntType, mSize);
   JITOperand s = jit.out(SType, 0);
-  JITOperand u = jit.out(getBufferType(UType), 0, ColMajor);
+  JITOperand u =
+      jit.out(RankedTensorType::get(uShape, inputElementType), 0, ColMajor);
   JITOperand ldu =
       jit.constant(blasIntType, UType.getDimSize(UType.getRank() - 2));
-  JITOperand vt = jit.out(getBufferType(VTType), 0, ColMajor);
+  JITOperand vt =
+      jit.out(RankedTensorType::get(vtShape, inputElementType), 0, ColMajor);
   JITOperand ldvt =
       jit.constant(blasIntType, VTType.getDimSize(VTType.getRank() - 2));
   JITOperand info = jit.out(RankedTensorType::get(batchShape, blasIntType), 0);
@@ -1451,38 +1451,35 @@ LogicalResult lowerSVDAlgorithmCPU(OpTy op, PatternRewriter &rewriter,
     iworkSize = jit.constant(blasIntType, 8 * minMN);
 
   jit.body([&](JITCallOpBodyBuilder &body) {
-    auto allocate = [&](Type type, Value size) -> Value {
-      return LLVM::AllocaOp::create(body, op.getLoc(), ptrType, type, size);
-    };
-
     Value lwork = body.stackSlot(blasIntType, -1);
     // `work` holds elements of the input type, and a complex element takes two
     // reals
     Value realsPerElement = body.imm(blasIntType, isComplex ? 2 : 1);
     Value rwork, iwork;
     if (isComplex)
-      rwork = allocate(realType, body.load(rworkSize));
+      rwork = LLVM::AllocaOp::create(body, op.getLoc(), ptrType, realType,
+                                     body.load(rworkSize));
     if (!isQRIteration)
-      iwork = allocate(blasIntType, body.load(iworkSize));
+      iwork = LLVM::AllocaOp::create(body, op.getLoc(), ptrType, blasIntType,
+                                     body.load(iworkSize));
     // Fortran passes the length of each character argument by value
     Value charLen = body.imm(body.getI64Type(), 1);
 
-    auto callLapack = [&](Value work) {
-      SmallVector<JITCallArg> args(jobs.begin(), jobs.end());
-      args.append({m, n, a, lda, s, u, ldu, vt, ldvt, work, lwork});
-      // ?gesdd takes rwork between lwork and iwork
-      if (rwork)
-        args.push_back(rwork);
-      if (iwork)
-        args.push_back(iwork);
-      args.push_back(info);
-      args.append(jobs.size(), charLen);
-      body.call("enzymexla_lapack_" + fn, args);
-    };
-
     // first call extracts the optimal size for the workspace
-    Value query = allocate(realType, realsPerElement);
-    callLapack(query);
+    Value query = LLVM::AllocaOp::create(body, op.getLoc(), ptrType, realType,
+                                         realsPerElement);
+    SmallVector<JITCallArg> args(jobs.begin(), jobs.end());
+    args.append({m, n, a, lda, s, u, ldu, vt, ldvt});
+    size_t workIndex = args.size();
+    args.append({query, lwork});
+    // ?gesdd takes rwork between lwork and iwork
+    if (rwork)
+      args.push_back(rwork);
+    if (iwork)
+      args.push_back(iwork);
+    args.push_back(info);
+    args.append(jobs.size(), charLen);
+    body.call("enzymexla_lapack_" + fn, args);
 
     // load and allocate the optimal size for the workspace
     Value optimalSize =
@@ -1492,7 +1489,10 @@ LogicalResult lowerSVDAlgorithmCPU(OpTy op, PatternRewriter &rewriter,
     LLVM::StoreOp::create(body, op.getLoc(), workSize, lwork);
     Value workReals =
         LLVM::MulOp::create(body, op.getLoc(), workSize, realsPerElement);
-    callLapack(allocate(realType, workReals));
+    Value work =
+        LLVM::AllocaOp::create(body, op.getLoc(), ptrType, realType, workReals);
+    args[workIndex] = work;
+    body.call("enzymexla_lapack_" + fn, args);
   });
 
   SmallVector<Value> results = jit.create({u, s, vt, info});
