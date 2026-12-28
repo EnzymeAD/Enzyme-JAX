@@ -664,6 +664,10 @@ def ApplyTransposeGatherPatterns : EnzymeHLOPatternOp<
     "transpose_gather"> {
   let patterns = ["TransposeGather"];
 }
+def ApplyTransposeLikeBroadcastGatherPatterns : EnzymeHLOPatternOp<
+    "transpose_like_broadcast_gather"> {
+  let patterns = ["TransposeLikeBroadcastGather"];
+}
 def ApplyReshapeGatherPatterns : EnzymeHLOPatternOp<
     "reshape_gather"> {
   let patterns = ["ReshapeGather"];
