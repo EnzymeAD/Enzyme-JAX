@@ -2938,26 +2938,23 @@ public:
 
     auto scatterIndices = gutils->popCache(caches[0], builder);
 
-    SmallVector<Value> cachedOperands;
-    SmallVector<Value> cachedUpdates;
+    size_t numInputs = scatterOp.getInputs().size();
+    SmallVector<Value> cachedOperands(numInputs, nullptr);
+    SmallVector<Value> cachedUpdates(numInputs, nullptr);
+    size_t cacheIdx = 1;
 
     if (needsOperandsCached(checkCommonScatterOp)) {
-      for (auto [i, opup] : llvm::enumerate(llvm::zip_equal(
-               scatterOp.getInputs(), scatterOp.getUpdates()))) {
-        auto [operand, update] = opup;
-        if (!gutils->isConstantValue(operand)) {
-          cachedOperands.push_back(gutils->popCache(caches[1 + i], builder));
+      for (auto [i, update] : llvm::enumerate(scatterOp.getUpdates())) {
+        if (!gutils->isConstantValue(update)) {
+          cachedOperands[i] = gutils->popCache(caches[cacheIdx++], builder);
         }
       }
     }
 
     if (needsUpdatesCached(checkCommonScatterOp)) {
-      for (auto [i, opup] : llvm::enumerate(llvm::zip_equal(
-               scatterOp.getInputs(), scatterOp.getUpdates()))) {
-        auto [operand, update] = opup;
+      for (auto [i, operand] : llvm::enumerate(scatterOp.getInputs())) {
         if (!gutils->isConstantValue(operand)) {
-          cachedUpdates.push_back(
-              gutils->popCache(caches[1 + cachedOperands.size() + i], builder));
+          cachedUpdates[i] = gutils->popCache(caches[cacheIdx++], builder);
         }
       }
     }
