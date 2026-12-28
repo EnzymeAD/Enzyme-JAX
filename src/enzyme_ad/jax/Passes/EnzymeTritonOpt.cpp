@@ -589,12 +589,22 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
           site.getScope() != tt::MemSyncScope::GPU ||
           !site.getResult().use_empty() ||
           (!isa<RankedTensorType>(site.getVal().getType()) &&
-           (!fresh || site.getVal().getType() != elem)))
+           site.getVal().getType() != elem))
         return failure();
 
     auto fn = cast<tt::FuncOp>(arg.getOwner()->getParentOp());
     if (!hasOnlyKnownAccesses(fn, /*checkLoads=*/true))
       return failure();
+    // With an existing accumulator the scalar and dense updates
+    // must be handled together in program order.
+    if (!fresh && llvm::any_of(updates, [&](tt::AtomicRMWOp site) {
+          return site.getVal().getType() == elem;
+        })) {
+      if (updates.front() != op || updates.size() != 2 || !elem.isF32())
+        return failure();
+      return foldIndexedRow(rewriter, arg, op, updates.back(), fresh);
+    }
+
     // Let the writer proof revisit the smaller tile. A single program
     // may now own every address and need no atomic at all.
     if (!grid.empty() && elem.isF32() &&
@@ -605,7 +615,7 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
     DenseSet<Operation *> revisited;
     if (grid.empty()) {
       if (updates.size() == 2 && cudaAtomicAdd)
-        return foldIndexedRow(rewriter, arg, updates.front(), updates.back());
+        return foldIndexedRow(rewriter, arg, op, updates.back(), fresh);
       if (updates.size() != 1 ||
           !isa<RankedTensorType>(op.getVal().getType()) ||
           op->getBlock() != arg.getOwner() || !isUniqueRow(op, arg))
@@ -1105,10 +1115,10 @@ private:
     return arith::SelectOp::create(rewriter, loc, isZero, zero, val);
   }
 
-  // Prove the masked point is in [0, rowWidth) before narrowing its i64
+  // Prove the masked point is in [0, width) before narrowing its i64
   // index. With one column tile, any pid_y * block starts at zero. A
   // clipped tile end may be smaller than the width, never larger.
-  bool inRow(Value mask, Value index, Block *entry) const {
+  bool inRow(Value mask, Value index, Block *entry, int64_t width) const {
     auto bounds = mask.getDefiningOp<arith::AndIOp>();
     if (!bounds)
       return false;
@@ -1133,18 +1143,17 @@ private:
                     isPid(start.getRhs(), tt::ProgramIDDim::Y))))
       return false;
     if (auto end = hi.getDefiningOp<arith::MinSIOp>())
-      return isWidth(end.getLhs(), entry) || isWidth(end.getRhs(), entry);
-    return isWidth(hi, entry);
+      return isWidth(end.getLhs(), entry, width) ||
+             isWidth(end.getRhs(), entry, width);
+    return isWidth(hi, entry, width);
   }
 
   // For a single tile per row, fold a predicated scalar update into
   // the unique dense writer. The argument use walk has checked both sites.
   // Never infer the target range from the tensor shape alone.
   LogicalResult foldIndexedRow(PatternRewriter &b, BlockArgument arg,
-                               tt::AtomicRMWOp dense,
-                               tt::AtomicRMWOp point) const {
-    if (columnTiles != 1 || rowWidth <= 0 || rowWidth > INT32_MAX)
-      return failure();
+                               tt::AtomicRMWOp dense, tt::AtomicRMWOp point,
+                               bool fresh) const {
     Type elem = cast<tt::PointerType>(arg.getType()).getPointeeType();
     if (dense.getVal().getType() == elem)
       std::swap(dense, point);
@@ -1158,18 +1167,33 @@ private:
     if (!branch || branch->getBlock() != entry ||
         !branch->isBeforeInBlock(dense))
       return failure();
+    int64_t width = rowWidth;
+    if (fresh) {
+      if (columnTiles != 1)
+        return failure();
+    } else {
+      // Keep this read-modify-write to a single full tile. A masked
+      // reload can cost more than the atomics, and keeping an extra
+      // FP32 vector live can spill on larger rows.
+      if (grid.size() != 3 || grid[1] != 1 || grid[2] != 1 || dense.getMask() ||
+          !type.hasStaticShape() || type.getNumElements() > 16384)
+        return failure();
+      width = type.getDimSize(0);
+    }
+    if (width <= 0 || width > INT32_MAX)
+      return failure();
     auto vectorPtr = dense.getPtr().getDefiningOp<tt::AddPtrOp>();
     auto scalarPtr = point.getPtr().getDefiningOp<tt::AddPtrOp>();
     if (!vectorPtr || !scalarPtr || scalarPtr.getPtr() != arg ||
-        !isColumn(vectorPtr.getOffset(), dense.getMask(), entry))
+        !isColumn(vectorPtr.getOffset(), dense.getMask(), entry, width, 1))
       return failure();
     auto splat = vectorPtr.getPtr().getDefiningOp<tt::SplatOp>();
     if (!splat)
       return failure();
     auto row = splat.getSrc().getDefiningOp<tt::AddPtrOp>();
     auto offset = scalarPtr.getOffset().getDefiningOp<arith::AddIOp>();
-    if (!row || row.getPtr() != arg || !isRowOffset(row.getOffset(), entry) ||
-        !offset)
+    if (!row || row.getPtr() != arg ||
+        !isRowOffset(row.getOffset(), entry, width) || !offset)
       return failure();
     Value index = offset.getRhs(), base = offset.getLhs();
     if (index == row.getOffset())
@@ -1178,7 +1202,7 @@ private:
         !index.getType().isInteger(64))
       return failure();
 
-    if (!inRow(point.getMask(), index, entry))
+    if (!inRow(point.getMask(), index, entry, width))
       return failure();
 
     Location loc = point.getLoc();
@@ -1186,6 +1210,11 @@ private:
     Value zero = arith::ConstantOp::create(b, loc, b.getZeroAttr(elem));
     SmallVector<Type> types(branch.getResultTypes());
     types.push_back(elem);
+    Value skip;
+    if (!fresh) {
+      types.push_back(b.getI1Type());
+      skip = arith::ConstantIntOp::create(b, loc, 0, 1);
+    }
     auto updated =
         scf::IfOp::create(b, branch.getLoc(), types, branch.getCondition(),
                           /*addThenBlock=*/false, /*addElseBlock=*/false);
@@ -1195,24 +1224,34 @@ private:
     b.inlineRegionBefore(branch.getElseRegion(), updated.getElseRegion(),
                          updated.getElseRegion().end());
     b.setInsertionPoint(point);
-    Value selected =
-        arith::SelectOp::create(b, loc, point.getMask(), point.getVal(), zero);
-    auto yieldExtra = [&](Block *block, Value extra) {
+    Value selected = point.getVal();
+    if (fresh)
+      selected =
+          arith::SelectOp::create(b, loc, point.getMask(), selected, zero);
+    bool inThen = point->getBlock() == updated.thenBlock();
+    SmallVector<Value> active{selected}, inactive{zero};
+    if (!fresh) {
+      active.push_back(point.getMask());
+      inactive.push_back(skip);
+    }
+    auto yieldExtra = [&](Block *block, bool taken) {
       auto yield = block->getTerminator();
       b.modifyOpInPlace(yield, [&] {
-        yield->insertOperands(yield->getNumOperands(), extra);
+        yield->insertOperands(yield->getNumOperands(),
+                              taken ? active : inactive);
       });
     };
-    bool inThen = updated.thenBlock() == point->getBlock();
-    yieldExtra(updated.thenBlock(), inThen ? selected : zero);
+    yieldExtra(updated.thenBlock(), inThen);
     if (updated.getElseRegion().empty()) {
       b.createBlock(&updated.getElseRegion());
-      scf::YieldOp::create(b, loc, zero);
+      scf::YieldOp::create(b, loc, inactive);
     } else {
-      yieldExtra(updated.elseBlock(), inThen ? zero : selected);
+      yieldExtra(updated.elseBlock(), !inThen);
     }
     b.eraseOp(point);
-    b.replaceOp(branch, updated.getResults().drop_back());
+    unsigned n = branch.getNumResults();
+    b.replaceOp(branch, updated.getResults().take_front(n));
+    Value contribution = updated.getResult(n);
 
     b.setInsertionPoint(dense);
     loc = dense.getLoc();
@@ -1238,16 +1277,32 @@ private:
         }
       }
     }
-    // Even when an out-of-range index truncates to a valid column, the
-    // corresponding scalar is +0 because the original i64 mask was false.
     Value i = arith::TruncIOp::create(b, loc, b.getI32Type(), index);
+    // A truncated out-of-bounds index may alias a valid lane. For an
+    // existing accumulator even adding +0 can change -0. Send inactive
+    // points to an impossible column and skip the first addition there.
+    if (!fresh) {
+      Value invalid = arith::ConstantIntOp::create(b, loc, -1, 32);
+      i = arith::SelectOp::create(b, loc, updated.getResult(n + 1), i, invalid);
+    }
     Value broadcast = tt::SplatOp::create(b, loc, col.getType(), i);
     Value hit =
         arith::CmpIOp::create(b, loc, arith::CmpIPredicate::eq, col, broadcast);
     b.setInsertionPoint(dense);
+    if (!fresh) {
+      // Round and flush each add separately, including the one
+      // selected only at the target column. Misses keep the old bits.
+      Value old = tt::LoadOp::create(b, loc, dense.getPtr(), Value(), Value());
+      Value amount = tt::SplatOp::create(b, loc, type, contribution);
+      Value changed = roundedAdd(b, loc, old, amount, elem);
+      Value acc = arith::SelectOp::create(b, loc, hit, changed, old);
+      Value sum = roundedAdd(b, loc, acc, dense.getVal(), elem);
+      tt::StoreOp::create(b, loc, dense.getPtr(), sum);
+      b.eraseOp(dense);
+      return success();
+    }
     // Normalize signed zero and flush FP32 subnormals in the scalar.
-    Value normalized =
-        addToZero(b, loc, updated.getResults().back(), zero, elem);
+    Value normalized = addToZero(b, loc, contribution, zero, elem);
     Value amount = tt::SplatOp::create(b, loc, type, normalized);
     Value zeros = arith::ConstantOp::create(b, loc, b.getZeroAttr(type));
     Value sum;
@@ -1283,8 +1338,9 @@ private:
       return false;
     auto row = base.getSrc().getDefiningOp<tt::AddPtrOp>();
     return row && row->hasOneUse() && row.getPtr() == arg && arg.hasOneUse() &&
-           isRowOffset(row.getOffset(), arg.getOwner()) &&
-           isColumn(ptr.getOffset(), op.getMask(), arg.getOwner());
+           isRowOffset(row.getOffset(), arg.getOwner(), rowWidth) &&
+           isColumn(ptr.getOffset(), op.getMask(), arg.getOwner(), rowWidth,
+                    columnTiles);
   }
 
   static bool isPid(Value v, tt::ProgramIDDim axis) {
@@ -1292,28 +1348,34 @@ private:
     return pid && pid.getAxis() == axis;
   }
 
-  bool isWidth(Value v, Block *entry) const {
+  bool isWidth(Value v, Block *entry, int64_t width) const {
     if (auto splat = v.getDefiningOp<tt::SplatOp>())
       v = splat.getSrc();
     if (auto ext = v.getDefiningOp<arith::ExtSIOp>())
       v = ext.getIn();
     APInt c;
     if (matchPattern(v, m_ConstantInt(&c)))
-      return c.getSExtValue() == rowWidth;
+      return c.getSExtValue() == width;
     auto arg = dyn_cast<BlockArgument>(v);
-    return arg && arg.getOwner() == entry && arg.getType().isInteger(32) &&
-           llvm::is_contained(widthArgs, arg.getArgNumber());
+    if (!arg || arg.getOwner() != entry || !arg.getType().isInteger(32))
+      return false;
+    if (grid.empty())
+      return llvm::is_contained(widthArgs, arg.getArgNumber());
+    for (size_t i = 0; i + 1 < constants.size(); i += 2)
+      if (constants[i] == arg.getArgNumber())
+        return constants[i + 1] == width;
+    return false;
   }
 
   // Signed i32 program ids and widths fit in a widened i64 product.
-  bool isRowOffset(Value offset, Block *entry) const {
+  bool isRowOffset(Value offset, Block *entry, int64_t width) const {
     auto mul = offset.getDefiningOp<arith::MulIOp>();
     if (!mul || !offset.getType().isInteger(64))
       return false;
     auto match = [&](Value row, Value stride) {
       auto ext = row.getDefiningOp<arith::ExtSIOp>();
       return ext && isPid(ext.getIn(), tt::ProgramIDDim::X) &&
-             isWidth(stride, entry);
+             isWidth(stride, entry, width);
     };
     return match(mul.getLhs(), mul.getRhs()) ||
            match(mul.getRhs(), mul.getLhs());
@@ -1322,20 +1384,21 @@ private:
   // col = pid_y * B + arange(0, B), or just arange for a single tile.
   // Division and remainder by B recover the unique tile and lane. Check
   // the padded extent too, since the comparison is signed i32.
-  bool isColumn(Value col, Value mask, Block *entry) const {
+  bool isColumn(Value col, Value mask, Block *entry, int64_t width,
+                int64_t tiles) const {
     auto type = dyn_cast<RankedTensorType>(col.getType());
     if (!type || type.getRank() != 1 || !type.getElementType().isInteger(32))
       return false;
     int64_t block = type.getDimSize(0);
-    if (block <= 0 || columnTiles != 1 + (rowWidth - 1) / block ||
-        columnTiles * block > (int64_t{1} << 31))
+    if (block <= 0 || tiles != 1 + (width - 1) / block ||
+        tiles * block > (int64_t{1} << 31))
       return false;
     if (mask) {
       auto cmp = mask.getDefiningOp<arith::CmpIOp>();
       if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::slt ||
-          cmp.getLhs() != col || !isWidth(cmp.getRhs(), entry))
+          cmp.getLhs() != col || !isWidth(cmp.getRhs(), entry, width))
         return false;
-    } else if (rowWidth != columnTiles * block) {
+    } else if (width != tiles * block) {
       return false;
     }
 
@@ -1343,7 +1406,7 @@ private:
       auto range = v.getDefiningOp<tt::MakeRangeOp>();
       return range && range.getStart() == 0 && range.getEnd() == block;
     };
-    if (columnTiles == 1 && isRange(col))
+    if (tiles == 1 && isRange(col))
       return true;
     auto add = col.getDefiningOp<arith::AddIOp>();
     if (!add)
