@@ -75,8 +75,8 @@ module {
 // TPU-NEXT:   }
 
 module {
-  // CPU: enzymexla.jit_call @enzymexla_lapack_dgetrf_
   // CPU: func.func @main(%arg0: tensor<64x64xf64>) -> (tensor<64x64xf64>, tensor<64xi32>, tensor<i32>) {
+  // CPU: enzymexla.jit_call @enzymexla_lapack_dgetrf_wrapper
   func.func @main(%arg0: tensor<64x64xf64>) -> (tensor<64x64xf64>, tensor<64xi32>, tensor<i32>) {
     %0:4 = enzymexla.lapack.getrf %arg0 : (tensor<64x64xf64>) -> (tensor<64x64xf64>, tensor<64xi32>, tensor<64xi32>, tensor<i32>)
     return %0#0, %0#1, %0#3 : tensor<64x64xf64>, tensor<64xi32>, tensor<i32>
@@ -84,8 +84,8 @@ module {
 }
 
 module {
-  // CPU: enzymexla.jit_call @enzymexla_lapack_zgetrf_
   // CPU: func.func @main(%arg0: tensor<64x64xcomplex<f64>>) -> (tensor<64x64xcomplex<f64>>, tensor<64xi32>, tensor<i32>) {
+  // CPU: enzymexla.jit_call @enzymexla_lapack_zgetrf_wrapper
   func.func @main(%arg0: tensor<64x64xcomplex<f64>>) -> (tensor<64x64xcomplex<f64>>, tensor<64xi32>, tensor<i32>) {
     %0:4 = enzymexla.lapack.getrf %arg0 : (tensor<64x64xcomplex<f64>>) -> (tensor<64x64xcomplex<f64>>, tensor<64xi32>, tensor<64xi32>, tensor<i32>)
     return %0#0, %0#1, %0#3 : tensor<64x64xcomplex<f64>>, tensor<64xi32>, tensor<i32>
@@ -93,8 +93,8 @@ module {
 }
 
 module {
-  // CPU: enzymexla.jit_call @enzymexla_lapack_cgetrf_
   // CPU: func.func @main(%arg0: tensor<64x64xcomplex<f32>>) -> (tensor<64x64xcomplex<f32>>, tensor<64xi32>, tensor<i32>) {
+  // CPU: enzymexla.jit_call @enzymexla_lapack_cgetrf_wrapper
   func.func @main(%arg0: tensor<64x64xcomplex<f32>>) -> (tensor<64x64xcomplex<f32>>, tensor<64xi32>, tensor<i32>) {
     %0:4 = enzymexla.lapack.getrf %arg0 : (tensor<64x64xcomplex<f32>>) -> (tensor<64x64xcomplex<f32>>, tensor<64xi32>, tensor<64xi32>, tensor<i32>)
     return %0#0, %0#1, %0#3 : tensor<64x64xcomplex<f32>>, tensor<64xi32>, tensor<i32>

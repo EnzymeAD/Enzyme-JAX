@@ -7,7 +7,7 @@ func.func @main(%arg0: tensor<4x3x64x64xf32>) -> (tensor<4x3x64x64xf32>, tensor<
 }
 
 // CPU: llvm.func @enzymexla_lapack_sgesvd_(!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64)
-// CPU-NEXT: llvm.func private @enzymexla_wrapper_lapack_sgesvd_(%arg0: !llvm.ptr, %arg1: !llvm.ptr, %arg2: !llvm.ptr, %arg3: !llvm.ptr, %arg4: !llvm.ptr, %arg5: !llvm.ptr, %arg6: !llvm.ptr, %arg7: !llvm.ptr, %arg8: !llvm.ptr, %arg9: !llvm.ptr, %arg10: !llvm.ptr, %arg11: !llvm.ptr) {
+// CPU-NEXT: llvm.func private @enzymexla_wrapper_lapack_sgesvd_(%arg0: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg1: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg2: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg3: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg4: !llvm.ptr {llvm.nofree}, %arg5: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg6: !llvm.ptr {llvm.nofree, llvm.writeonly}, %arg7: !llvm.ptr {llvm.nofree, llvm.writeonly}, %arg8: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg9: !llvm.ptr {llvm.nofree, llvm.writeonly}, %arg10: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg11: !llvm.ptr {llvm.nofree, llvm.writeonly}) {
 // CPU: %[[LWORK:.+]] = llvm.alloca %{{.+}} x i64 : (i64) -> !llvm.ptr
 // CPU-NEXT: llvm.store %{{.+}}, %[[LWORK]] : i64, !llvm.ptr
 // CPU-NEXT: %[[QUERY:.+]] = llvm.alloca %{{.+}} x f32 : (i64) -> !llvm.ptr
@@ -19,7 +19,7 @@ func.func @main(%arg0: tensor<4x3x64x64xf32>) -> (tensor<4x3x64x64xf32>, tensor<
 // CPU-NEXT: llvm.call @enzymexla_lapack_sgesvd_(%arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7, %arg8, %arg9, %arg10, %[[WORK]], %[[LWORK]], %arg11, %{{.+}}, %{{.+}}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i64) -> ()
 // CPU-NEXT: llvm.return
 // CPU-NEXT: }
-// CPU: llvm.func private @enzymexla_wrapper_lapack_sgesvd__batched(%arg0: !llvm.ptr, %arg1: !llvm.ptr, %arg2: !llvm.ptr, %arg3: !llvm.ptr, %arg4: !llvm.ptr, %arg5: !llvm.ptr, %arg6: !llvm.ptr, %arg7: !llvm.ptr, %arg8: !llvm.ptr, %arg9: !llvm.ptr, %arg10: !llvm.ptr, %arg11: !llvm.ptr) {
+// CPU: llvm.func private @enzymexla_wrapper_lapack_sgesvd__batched(%arg0: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg1: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg2: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg3: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg4: !llvm.ptr {llvm.nofree}, %arg5: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg6: !llvm.ptr {llvm.nofree, llvm.writeonly}, %arg7: !llvm.ptr {llvm.nofree, llvm.writeonly}, %arg8: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg9: !llvm.ptr {llvm.nofree, llvm.writeonly}, %arg10: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg11: !llvm.ptr {llvm.nofree, llvm.writeonly}) {
 // CPU-NEXT: affine.for %[[IV:.+]] = 0 to 12 {
 // CPU-NEXT: %[[INDEX:.+]] = arith.index_cast %[[IV]] : index to i64
 // CPU-NEXT: %[[PTR4:.+]] = llvm.getelementptr inbounds %arg4[%[[INDEX]]] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.array<16384 x i8>

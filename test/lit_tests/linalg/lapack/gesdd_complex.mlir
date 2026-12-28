@@ -17,7 +17,7 @@ module {
 }
 
 // CPU: llvm.func @enzymexla_lapack_zgesdd_(!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64)
-// CPU-NEXT: llvm.func private @enzymexla_wrapper_lapack_zgesdd_(%arg0: !llvm.ptr, %arg1: !llvm.ptr, %arg2: !llvm.ptr, %arg3: !llvm.ptr, %arg4: !llvm.ptr, %arg5: !llvm.ptr, %arg6: !llvm.ptr, %arg7: !llvm.ptr, %arg8: !llvm.ptr, %arg9: !llvm.ptr, %arg10: !llvm.ptr, %arg11: !llvm.ptr, %arg12: !llvm.ptr) {
+// CPU-NEXT: llvm.func private @enzymexla_wrapper_lapack_zgesdd_(%arg0: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg1: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg2: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg3: !llvm.ptr {llvm.nofree}, %arg4: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg5: !llvm.ptr {llvm.nofree, llvm.writeonly}, %arg6: !llvm.ptr {llvm.nofree, llvm.writeonly}, %arg7: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg8: !llvm.ptr {llvm.nofree, llvm.writeonly}, %arg9: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg10: !llvm.ptr {llvm.nofree, llvm.writeonly}, %arg11: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg12: !llvm.ptr {llvm.nofree, llvm.readonly}) {
 // CPU-DAG: %[[TWO:.+]] = llvm.mlir.constant(2 : i64) : i64
 // CPU: %[[LWORK:.+]] = llvm.alloca %{{.+}} x i64 : (i64) -> !llvm.ptr
 // CPU-NEXT: llvm.store %{{.+}}, %[[LWORK]] : i64, !llvm.ptr
@@ -49,7 +49,7 @@ module {
 // CPU: return %[[CALL]]#2, %[[CALL]]#1, %[[CALL]]#3, %[[CALL]]#4 : tensor<8x6xcomplex<f64>>, tensor<6xf64>, tensor<6x6xcomplex<f64>>, tensor<i64>
 
 // CPU: llvm.func @enzymexla_lapack_zgesdd_(!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr, i64)
-// CPU-NEXT: llvm.func private @enzymexla_wrapper_lapack_zgesdd_(%arg0: !llvm.ptr, %arg1: !llvm.ptr, %arg2: !llvm.ptr, %arg3: !llvm.ptr, %arg4: !llvm.ptr, %arg5: !llvm.ptr, %arg6: !llvm.ptr, %arg7: !llvm.ptr, %arg8: !llvm.ptr, %arg9: !llvm.ptr, %arg10: !llvm.ptr, %arg11: !llvm.ptr, %arg12: !llvm.ptr) {
+// CPU-NEXT: llvm.func private @enzymexla_wrapper_lapack_zgesdd_(%arg0: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg1: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg2: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg3: !llvm.ptr {llvm.nofree}, %arg4: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg5: !llvm.ptr {llvm.nofree, llvm.writeonly}, %arg6: !llvm.ptr {llvm.nofree, llvm.writeonly}, %arg7: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg8: !llvm.ptr {llvm.nofree, llvm.writeonly}, %arg9: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg10: !llvm.ptr {llvm.nofree, llvm.writeonly}, %arg11: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg12: !llvm.ptr {llvm.nofree, llvm.readonly}) {
 // CPU-DAG: %[[TWO:.+]] = llvm.mlir.constant(2 : i64) : i64
 // CPU: %[[LWORK:.+]] = llvm.alloca %{{.+}} x i64 : (i64) -> !llvm.ptr
 // CPU-NEXT: llvm.store %{{.+}}, %[[LWORK]] : i64, !llvm.ptr
@@ -72,8 +72,8 @@ module {
 // CPU-DAG: %[[M:.+]] = stablehlo.constant dense<8> : tensor<i64>
 // CPU-DAG: %[[N:.+]] = stablehlo.constant dense<6> : tensor<i64>
 // CPU-DAG: %[[S:.+]] = stablehlo.constant dense<0.000000e+00> : tensor<6xf64>
-// CPU-DAG: %[[U:.+]] = stablehlo.constant dense<> : tensor<8x0xcomplex<f64>>
-// CPU-DAG: %[[VT:.+]] = stablehlo.constant dense<> : tensor<6x0xcomplex<f64>>
+// CPU-DAG: %[[U:.+]] = stablehlo.constant dense<(0.000000e+00,0.000000e+00)> : tensor<8x0xcomplex<f64>>
+// CPU-DAG: %[[VT:.+]] = stablehlo.constant dense<(0.000000e+00,0.000000e+00)> : tensor<6x0xcomplex<f64>>
 // CPU-DAG: %[[INFO:.+]] = stablehlo.constant dense<0> : tensor<i64>
 // CPU-DAG: %[[RWORKSIZE:.+]] = stablehlo.constant dense<42> : tensor<i64>
 // CPU-DAG: %[[IWORKSIZE:.+]] = stablehlo.constant dense<48> : tensor<i64>
