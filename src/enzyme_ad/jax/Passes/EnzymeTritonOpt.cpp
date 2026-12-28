@@ -3088,6 +3088,105 @@ static void specializeFullVectorTiles(tt::FuncOp fn) {
 
 // Register the selected patterns together so a rewrite can expose matches
 // for any other pattern, irrespective of their registration order.
+// In the derivative of a guarded log-sum-exp, the shift cancels between
+// exp(x - shift) and its sum. A saved FP32 LSE is a suitable shift, but
+// exp(x - LSE) alone need not sum to one (e.g. large, tied logits).
+// Keep the sum and division. Require that none of the shifted quantities
+// are observed outside this normalized product.
+static void recenterSavedLSE(tt::StoreOp store, BlockArgument output) {
+  auto lse = store.getValue().getDefiningOp<arith::SelectOp>();
+  if (!lse || !lse.getType().isF32() ||
+      !matchPattern(lse.getTrueValue(), m_NegInfFloat()))
+    return;
+  auto empty = lse.getCondition().getDefiningOp<arith::CmpFOp>();
+  auto add = lse.getFalseValue().getDefiningOp<arith::AddFOp>();
+  if (!empty || empty.getPredicate() != arith::CmpFPredicate::OEQ || !add ||
+      !add->hasOneUse() || add.getRoundingmode())
+    return;
+  Value peak = empty.getLhs(), sentinel = empty.getRhs();
+  if (peak == lse.getTrueValue())
+    std::swap(peak, sentinel);
+  auto max = peak.getDefiningOp<tt::ReduceOp>();
+  if (sentinel != lse.getTrueValue() || !max ||
+      max->getBlock() != output.getOwner() || max.getNumOperands() != 1 ||
+      !reduces<arith::MaxNumFOp>(max, max.getOperand(0), 0))
+    return;
+  unsigned m = add.getLhs() == peak ? 0 : 1;
+  auto log = add.getOperand(1 - m).getDefiningOp<math::LogOp>();
+  if (add.getOperand(m) != peak || !log || !log->hasOneUse())
+    return;
+  auto den = log.getOperand().getDefiningOp<arith::SelectOp>();
+  if (!den || den.getCondition() != empty ||
+      !matchPattern(den.getTrueValue(), m_OneFloat()))
+    return;
+  auto sum = den.getFalseValue().getDefiningOp<tt::ReduceOp>();
+  if (!sum || !sum->hasOneUse() || sum.getNumOperands() != 1 ||
+      !reduces<arith::AddFOp>(sum, sum.getOperand(0), 0) ||
+      cast<arith::AddFOp>(sum.getRegion().front().front()).getRoundingmode())
+    return;
+  auto exp = sum.getOperand(0).getDefiningOp<math::ExpOp>();
+  if (!exp)
+    return;
+  auto sub = exp.getOperand().getDefiningOp<arith::SubFOp>();
+  if (!sub || sub.getRoundingmode() || sub.getLhs() != max.getOperand(0))
+    return;
+  auto shift = sub.getRhs().getDefiningOp<tt::SplatOp>();
+  if (!shift || !shift->hasOneUse())
+    return;
+  auto safe = shift.getSrc().getDefiningOp<arith::SelectOp>();
+  if (!safe || !safe->hasOneUse() || safe.getCondition() != empty ||
+      !matchPattern(safe.getTrueValue(), m_PosZeroFloat()) ||
+      safe.getFalseValue() != peak ||
+      llvm::any_of(peak.getUsers(), [&](Operation *op) {
+        return op != empty && op != add && op != safe;
+      }))
+    return;
+
+  arith::DivFOp div;
+  for (Operation *op : den->getUsers()) {
+    if (op == log)
+      continue;
+    if (div || !(div = dyn_cast<arith::DivFOp>(op)) || div.getRhs() != den ||
+        div.getRoundingmode())
+      return;
+  }
+  auto singleUser = [](Operation *op) -> Operation * {
+    return op && op->hasOneUse() ? *op->user_begin() : nullptr;
+  };
+  auto guard = dyn_cast_or_null<arith::SelectOp>(singleUser(div));
+  if (!guard || guard.getCondition() != empty || guard.getFalseValue() != div ||
+      !matchPattern(guard.getTrueValue(), m_PosZeroFloat()))
+    return;
+  auto scale = dyn_cast_or_null<tt::SplatOp>(singleUser(guard));
+  auto product = dyn_cast_or_null<arith::MulFOp>(singleUser(scale));
+  if (!product || product.getRoundingmode())
+    return;
+  Value term = product.getLhs() == scale ? product.getRhs() : product.getLhs();
+  auto dexp = term.getDefiningOp<math::ExpOp>();
+  if (!dexp || dexp.getOperand() != sub ||
+      llvm::any_of(sub->getUsers(),
+                   [&](Operation *op) { return op != exp && op != dexp; }) ||
+      llvm::any_of(exp->getUsers(),
+                   [&](Operation *op) { return op != sum && op != product; }) ||
+      (dexp != exp && !dexp->hasOneUse()))
+    return;
+
+  // Rematerialize only a direct address whose offset is already available
+  // before the maximum. The store is unique, unconditional and disjoint.
+  auto addr = store.getPtr().getDefiningOp<tt::AddPtrOp>();
+  if (!addr || addr.getPtr() != output)
+    return;
+  Operation *offset = addr.getOffset().getDefiningOp();
+  if (offset &&
+      (offset->getBlock() != max->getBlock() || !offset->isBeforeInBlock(max)))
+    return;
+  OpBuilder b(max);
+  Value ptr = b.clone(*addr)->getResult(0);
+  Value saved = tt::LoadOp::create(b, store.getLoc(), ptr);
+  lse.getResult().replaceAllUsesWith(saved);
+  peak.replaceAllUsesWith(saved);
+}
+
 // The primal output of combined reverse is deliberately kept live until
 // after AD. Its store identifies the exact value (including any rounding)
 // that the caller already has. Never look through a truncation here.
@@ -3099,6 +3198,8 @@ static void reuseSavedValue(tt::StoreOp store, BlockArgument output,
                                       options.gradientConstants))
     return;
 
+  if (options.reuseSavedLSE)
+    recenterSavedLSE(store, output);
   Value value = store.getValue();
   Operation *producer = value.getDefiningOp();
   if (!producer || !isa<math::ExpOp, math::Exp2Op, math::TanhOp, math::SqrtOp,
@@ -3437,6 +3538,7 @@ struct EnzymeTritonOptPass final
     options.function = function;
     options.readonlyArgs.assign(readonlyArgs.begin(), readonlyArgs.end());
     options.noaliasArgs.assign(noaliasArgs.begin(), noaliasArgs.end());
+    options.reuseSavedLSE = reuseSavedLSE;
     options.savedOutputArgs.assign(savedOutputArgs.begin(),
                                    savedOutputArgs.end());
     options.gradientArgs.assign(gradientArgs.begin(), gradientArgs.end());

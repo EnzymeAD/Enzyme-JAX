@@ -1859,6 +1859,12 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     these buffers. An exact unmasked single writer can also supply a
     primal value to the adjoint. The normal derivative ABI is unchanged.
 
+    With reuse-saved-lse, use an available FP32 log-sum-exp as the
+    normalization shift in a matched softmax gradient. Keep the sum to
+    compensate for rounding in the saved output. Like detach-softmax-shift,
+    this assumes finite logits except for masked negative infinities and
+    permits different rounding of the derivative.
+
     For tiled gradients, gradient-grid gives three positive signed i32
     upper bounds on the number of programs along x, y and z. Each pointer
     in gradient-args denotes a disjoint allocation. All accesses through
@@ -2042,6 +2048,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
                "Disjoint pointer arguments to analyze for immutable replay">,
     ListOption<"savedOutputArgs", "saved-output-args", "int64_t",
                "Disjoint write-only primal outputs already held by the caller">,
+    Option<"reuseSavedLSE", "reuse-saved-lse", "bool", "false",
+           "Recenter normalized FP32 exponential gradients on a saved log-sum-exp">,
     ListOption<"gradientArgs", "gradient-args", "int64_t",
                "Disjoint gradient pointer arguments to check for unique writers">,
     ListOption<"gradientGrid", "gradient-grid", "int64_t",
