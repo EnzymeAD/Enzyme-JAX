@@ -4221,22 +4221,39 @@ Value DynamicSliceOpCreate(
   bool emitSliceOp = true, warnOutOfBoundsAccess = false;
   for (auto [start, size, shape] :
        llvm::zip_equal(sliceStarts, sliceSizes, inputShape)) {
+    if (ShapedType::isDynamic(shape) || size < 0 || size > shape) {
+      emitSliceOp = false;
+      break;
+    }
     APInt constStart;
-    if (matchPattern(start, m_ConstantInt(&constStart))) {
-      auto constStartInt = constStart.getSExtValue();
-      auto limit = constStartInt + size;
-      if (limit > shape) {
+    if (!matchPattern(start, m_ConstantInt(&constStart))) {
+      emitSliceOp = false;
+      break;
+    }
+    auto startIntTy =
+        cast<IntegerType>(cast<ShapedType>(start.getType()).getElementType());
+    int64_t maxStart = shape - size;
+    int64_t constStartInt = 0;
+    if (startIntTy.isUnsigned()) {
+      if (constStart.getActiveBits() > 63 ||
+          constStart.getZExtValue() > static_cast<uint64_t>(maxStart)) {
         emitSliceOp = false;
         warnOutOfBoundsAccess = true;
         break;
       }
-      constStarts.push_back(constStartInt);
-      constLimits.push_back(limit);
-      constStrides.push_back(1);
+      constStartInt = static_cast<int64_t>(constStart.getZExtValue());
     } else {
-      emitSliceOp = false;
-      break;
+      if (constStart.isNegative() || constStart.getSignificantBits() > 64 ||
+          constStart.getSExtValue() > maxStart) {
+        emitSliceOp = false;
+        warnOutOfBoundsAccess = true;
+        break;
+      }
+      constStartInt = constStart.getSExtValue();
     }
+    constStarts.push_back(constStartInt);
+    constLimits.push_back(constStartInt + size);
+    constStrides.push_back(1);
   }
 
   if (emitSliceOp) {

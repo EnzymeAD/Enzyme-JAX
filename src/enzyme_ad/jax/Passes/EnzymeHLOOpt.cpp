@@ -693,6 +693,44 @@ struct DynamicSliceSlice final
   }
 };
 
+/// If `start` is a constant integer, returns its value clamped to the valid
+/// `stablehlo.dynamic_slice` range `[0, dimSize - sliceSize]`, setting
+/// `*wasClamped` when the constant fell outside that range.
+static std::optional<int64_t>
+getClampedDynamicSliceStart(Value start, int64_t dimSize, int64_t sliceSize,
+                            bool *wasClamped = nullptr) {
+  APInt idx;
+  if (!matchPattern(start, m_ConstantInt(&idx)))
+    return std::nullopt;
+  int64_t maxStart = dimSize - sliceSize;
+  if (maxStart < 0)
+    return std::nullopt;
+  auto intTy =
+      cast<IntegerType>(cast<ShapedType>(start.getType()).getElementType());
+  if (wasClamped)
+    *wasClamped = false;
+  if (intTy.isUnsigned()) {
+    if (idx.getActiveBits() > 63 ||
+        idx.getZExtValue() > static_cast<uint64_t>(maxStart)) {
+      if (wasClamped)
+        *wasClamped = true;
+      return maxStart;
+    }
+    return static_cast<int64_t>(idx.getZExtValue());
+  }
+  if (idx.isNegative()) {
+    if (wasClamped)
+      *wasClamped = true;
+    return 0;
+  }
+  if (idx.getSignificantBits() > 64 || idx.getSExtValue() > maxStart) {
+    if (wasClamped)
+      *wasClamped = true;
+    return maxStart;
+  }
+  return idx.getSExtValue();
+}
+
 struct DynamicSliceToStatic final
     : CheckedOpRewritePattern<stablehlo::DynamicSliceOp, DynamicSliceToStatic> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
@@ -709,18 +747,13 @@ struct DynamicSliceToStatic final
     for (auto &&[start, size, shape] :
          llvm::zip(op.getStartIndices(), op.getSliceSizes(),
                    op.getOperand().getType().getShape())) {
-
-      DenseIntElementsAttr startattr;
-      if (!matchPattern(start, m_Constant(&startattr))) {
+      bool wasClamped = false;
+      auto startv =
+          getClampedDynamicSliceStart(start, shape, size, &wasClamped);
+      if (!startv || wasClamped)
         return failure();
-      }
-      int64_t startv = (*startattr.begin()).getSExtValue();
-      if (startv < 0)
-        return failure();
-      if (startv + size > shape)
-        return failure();
-      starts.push_back(startv);
-      ends.push_back(startv + size);
+      starts.push_back(*startv);
+      ends.push_back(*startv + size);
       steps.push_back(1);
     }
     rewriter.replaceOpWithNewOp<stablehlo::SliceOp>(
@@ -4361,19 +4394,17 @@ struct DynamicSliceElementwise final
     // equal.
     // we can do this more aggressively inside loops where we have better
     // bound / offset information
+    auto elemShape =
+        cast<RankedTensorType>(op.getOperand().getType()).getShape();
     SmallVector<Value> newStartIndices(op.getStartIndices().begin(),
                                        op.getStartIndices().end());
     SmallVector<int64_t> newSliceSizes(op.getSliceSizes().begin(),
                                        op.getSliceSizes().end());
 
-    SmallVector<int64_t> constantStarts(op.getStartIndices().size());
-    for (auto [i, startIndex] : llvm::enumerate(newStartIndices)) {
-      APInt idx;
-      if (matchPattern(startIndex, m_ConstantInt(&idx))) {
-        constantStarts[i] = idx.getSExtValue();
-      } else {
-        constantStarts[i] = -1;
-      }
+    SmallVector<std::optional<int64_t>> constantStarts(newStartIndices.size());
+    for (size_t i = 0; i < newStartIndices.size(); ++i) {
+      constantStarts[i] = getClampedDynamicSliceStart(
+          newStartIndices[i], elemShape[i], newSliceSizes[i]);
     }
 
     llvm::SetVector<stablehlo::DynamicSliceOp> allDSUsers;
@@ -4405,21 +4436,20 @@ struct DynamicSliceElementwise final
       auto sliceSizes = dsOp.getSliceSizes();
 
       for (size_t i = 0; i < startIndices.size(); ++i) {
-        APInt constIdx;
-        if (matchPattern(startIndices[i], m_ConstantInt(&constIdx))) {
-          if (constantStarts[i] == -1) {
+        if (auto clamped = getClampedDynamicSliceStart(
+                startIndices[i], elemShape[i], sliceSizes[i])) {
+          if (!constantStarts[i]) {
             return failure();
           }
-          int64_t startIdx =
-              std::min(constIdx.getSExtValue(), constantStarts[i]);
-          int64_t curLimit = constIdx.getSExtValue() + sliceSizes[i];
-          int64_t prevLimit = constantStarts[i] + newSliceSizes[i];
+          int64_t startIdx = std::min(*clamped, *constantStarts[i]);
+          int64_t curLimit = *clamped + sliceSizes[i];
+          int64_t prevLimit = *constantStarts[i] + newSliceSizes[i];
           int64_t newLimit = std::max(curLimit, prevLimit);
 
           constantStarts[i] = startIdx;
           newSliceSizes[i] = newLimit - startIdx;
         } else {
-          if (startIndices[i] != newStartIndices[i]) {
+          if (constantStarts[i] || startIndices[i] != newStartIndices[i]) {
             return failure(); // require all non-constant starts to be the same
                               // value
           }
@@ -4429,12 +4459,14 @@ struct DynamicSliceElementwise final
       }
     }
 
-    auto indexElemType = newStartIndices[0].getType();
     for (size_t i = 0; i < newStartIndices.size(); ++i) {
-      if (constantStarts[i] != -1) { // construct new constant indices
+      if (constantStarts[i]) { // construct new constant indices
+        auto startTy = cast<RankedTensorType>(newStartIndices[i].getType());
+        auto intTy = cast<IntegerType>(startTy.getElementType());
+        APInt val(intTy.getWidth(), static_cast<uint64_t>(*constantStarts[i]));
         newStartIndices[i] = stablehlo::ConstantOp::create(
-            rewriter, op->getLoc(), indexElemType,
-            cast<ElementsAttr>(makeAttr(indexElemType, constantStarts[i])));
+            rewriter, op->getLoc(), startTy,
+            cast<ElementsAttr>(makeAttr(startTy, val)));
       }
     }
 
@@ -4460,16 +4492,14 @@ struct DynamicSliceElementwise final
       SmallVector<int64_t> sliceStrides(dsOp.getStartIndices().size(), 1);
 
       for (size_t i = 0; i < sliceStarts.size(); i++) {
-        if (constantStarts[i] == -1) {
+        if (!constantStarts[i]) {
           sliceStarts[i] = 0;
           sliceLimits[i] = dsOp.getSliceSizes()[i];
         } else {
-          APInt origStart;
-          auto matched = matchPattern(dsOp.getStartIndices()[i],
-                                      m_ConstantInt(&origStart));
-          assert(matched);
-          (void)matched;
-          sliceStarts[i] = origStart.getSExtValue() - constantStarts[i];
+          auto clamped = getClampedDynamicSliceStart(
+              dsOp.getStartIndices()[i], elemShape[i], dsOp.getSliceSizes()[i]);
+          assert(clamped && "expected constant start index");
+          sliceStarts[i] = *clamped - *constantStarts[i];
           sliceLimits[i] = sliceStarts[i] + dsOp.getSliceSizes()[i];
         }
       }
