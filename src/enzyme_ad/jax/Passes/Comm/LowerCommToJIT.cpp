@@ -9,6 +9,7 @@
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
 #include "src/enzyme_ad/jax/Passes/Comm/Passes.h"
 #include "src/enzyme_ad/jax/Passes/Comm/TypeConversion.h"
+#include "src/enzyme_ad/jax/Passes/JITCallOpBuilder.h"
 #include "src/enzyme_ad/jax/Passes/JITCallOrdering.h"
 #include "src/enzyme_ad/jax/Utils.h"
 #include "stablehlo/dialect/StablehloOps.h"
@@ -88,11 +89,8 @@ const char *convertMlirTypeToMpiDatatypeName(Type type,
     return nullptr;
 }
 
-// Mark comm-related JIT wrappers -- for fuse-jit
-static void markCommWrapper(LLVM::LLVMFuncOp wrapperFunc) {
-  wrapperFunc->setAttr("enzymexla.comm",
-                       UnitAttr::get(wrapperFunc.getContext()));
-}
+// Marks comm-related JIT wrappers -- for fuse-jit
+static constexpr llvm::StringLiteral kCommWrapperAttrName = "enzymexla.comm";
 
 // MPI constants like `MPI_STATUS_IGNORE` are macros, not linkable symbols, and
 // their value may be null (e.g. in Open MPI), which the JIT linker rejects as
@@ -106,16 +104,6 @@ static Value createMpiPtrConstant(OpBuilder &builder, Location loc,
   return LLVM::IntToPtrOp::create(
       builder, loc, LLVM::LLVMPointerType::get(builder.getContext()),
       addr.getResult());
-}
-
-// Marks the JIT call for `lower-jit`, which orders the marked calls.
-
-template <typename... Args>
-static void replaceWithOrderedJITCall(ConversionPatternRewriter &rewriter,
-                                      Operation *op, Args &&...args) {
-  auto call = rewriter.replaceOpWithNewOp<mlir::enzymexla::JITCallOp>(
-      op, std::forward<Args>(args)...);
-  call->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
 }
 
 // void *convertMlirTypeToMpiDatatype(Type type, bool allow_cast = false) {
@@ -239,93 +227,24 @@ struct LowerCommMpiCommRankOpToJIT
   LogicalResult
   matchAndRewrite(comm::MpiCommRankOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto context = op->getContext();
-
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto type_ptr = LLVM::LLVMPointerType::get(context);
-    auto type_void = LLVM::LLVMVoidType::get(context);
-    auto type_i32 = IntegerType::get(context, 32);
-    auto type_tensor_i32 = RankedTensorType::get({}, type_i32);
-
     std::string function_name = "MPI_Comm_rank";
-    std::string wrapper_name = "enzymexla_jitwrap_" + function_name;
-
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType =
-          LLVM::LLVMFunctionType::get(type_void, {type_ptr, type_ptr}, false);
-
-      auto wrapperFunc = LLVM::LLVMFuncOp::create(rewriter, op.getLoc(),
-                                                  wrapper_name, funcType);
-      markCommWrapper(wrapperFunc);
-
-      Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
-      rewriter.setInsertionPointToStart(entryBlock);
-
-      // Add function-level memory effects attribute
-      // auto memoryEffectsAttr = rewriter.getArrayAttr(
-      //     {rewriter.getStringAttr("read"),
-      // rewriter.getStringAttr("write"),
-      //      rewriter.getStringAttr("allocate"),
-      //      rewriter.getStringAttr("free")});
-      // wrapperFunc->setAttr("enzymexla.memory_effects",
-      // memoryEffectsAttr);
-
-      // wrapperFunc.setArgAttr(0, "enzymexla.memory_effects",
-      // memoryEffectsAttr);
-
-      Value arg_comm_ptr = entryBlock->getArgument(0);
-      Value arg_rank_ptr = entryBlock->getArgument(1);
-
-      Value comm =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr, arg_comm_ptr)
-              .getResult();
-
-      // TODO error checking: currently, we ignore the int return code
-      LLVM::CallOp::create(rewriter, op.getLoc(), TypeRange{type_i32},
-                           SymbolRefAttr::get(context, function_name),
-                           ValueRange{comm, arg_rank_ptr});
-
-      LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
-    }
-
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(function_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType =
-          LLVM::LLVMFunctionType::get(type_i32, {type_ptr, type_ptr}, false);
-
-      LLVM::LLVMFuncOp::create(rewriter, op.getLoc(), function_name, funcType,
-                               LLVM::Linkage::External);
-    }
-
-    auto comm = adaptor.getComm();
-    auto rank_placeholder = stablehlo::ConstantOp::create(
-        rewriter, op.getLoc(), type_tensor_i32,
-        cast<ElementsAttr>(
-            makeAttr(type_tensor_i32, static_cast<int32_t>(-1))));
-
-    auto aliases =
-        rewriter.getArrayAttr({stablehlo::OutputOperandAliasAttr::get(
-            context,
-            /*outputTupleIndices=*/ArrayRef<int64_t>{},
-            /*operandIndex=*/1,
-            /*operandTupleIndices=*/ArrayRef<int64_t>{})});
+    auto type_i32 = rewriter.getI32Type();
+    auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
 
     // TODO revise if it is side effect free
-    rewriter.replaceOpWithNewOp<mlir::enzymexla::JITCallOp>(
-        op, type_tensor_i32,
-        mlir::FlatSymbolRefAttr::get(context, wrapper_name),
-        ValueRange{comm, rank_placeholder},
-        /*backend_config=*/rewriter.getStringAttr(""),
-        /*operand_layouts=*/nullptr,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/aliases,
-        /*xla_side_effect_free=*/rewriter.getUnitAttr());
+    JITCallOpBuilder jit(rewriter, op.getLoc(),
+                         "enzymexla_jitwrap_" + function_name,
+                         /*sideEffectFree=*/true);
+    JITOperand comm = jit.in(adaptor.getComm());
+    JITOperand rank = jit.out(RankedTensorType::get({}, type_i32), -1);
+
+    jit.body([&](JITCallOpBodyBuilder &body) {
+      body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      // TODO error checking: currently, we ignore the int return code
+      body.call(function_name, {body.load(comm, type_ptr), rank}, type_i32);
+    });
+
+    rewriter.replaceOp(op, jit.create());
 
     return success();
   }
@@ -338,92 +257,24 @@ struct LowerCommMpiCommSizeOpToJIT
   LogicalResult
   matchAndRewrite(comm::MpiCommSizeOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto context = op->getContext();
-
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto type_ptr = LLVM::LLVMPointerType::get(context);
-    auto type_void = LLVM::LLVMVoidType::get(context);
-    auto type_i32 = IntegerType::get(context, 32);
-    auto type_tensor_i32 = RankedTensorType::get({}, type_i32);
-
     std::string function_name = "MPI_Comm_size";
-    std::string wrapper_name = "enzymexla_jitwrap_" + function_name;
-
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType =
-          LLVM::LLVMFunctionType::get(type_void, {type_ptr, type_ptr}, false);
-
-      auto wrapperFunc = LLVM::LLVMFuncOp::create(rewriter, op.getLoc(),
-                                                  wrapper_name, funcType);
-      markCommWrapper(wrapperFunc);
-
-      Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
-      rewriter.setInsertionPointToStart(entryBlock);
-
-      // Add function-level memory effects attribute
-      // auto memoryEffectsAttr = rewriter.getArrayAttr(
-      //     {rewriter.getStringAttr("read"), rewriter.getStringAttr("write"),
-      //      rewriter.getStringAttr("allocate"),
-      //      rewriter.getStringAttr("free")});
-      // wrapperFunc->setAttr("enzymexla.memory_effects", memoryEffectsAttr);
-
-      // Add argument-level memory effects attribute
-      // wrapperFunc.setArgAttr(0, "enzymexla.memory_effects",
-      // memoryEffectsAttr);
-
-      Value arg_comm_ptr = entryBlock->getArgument(0);
-      Value arg_size_ptr = entryBlock->getArgument(1);
-
-      Value comm =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr, arg_comm_ptr)
-              .getResult();
-
-      // TODO error checking: currently, we ignore the int return code
-      LLVM::CallOp::create(rewriter, op.getLoc(), TypeRange{type_i32},
-                           SymbolRefAttr::get(context, function_name),
-                           ValueRange{comm, arg_size_ptr});
-
-      LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
-    }
-
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(function_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType =
-          LLVM::LLVMFunctionType::get(type_i32, {type_ptr, type_ptr}, false);
-
-      LLVM::LLVMFuncOp::create(rewriter, op.getLoc(), function_name, funcType,
-                               LLVM::Linkage::External);
-    }
-
-    auto comm = adaptor.getComm();
-    auto size_placeholder = stablehlo::ConstantOp::create(
-        rewriter, op.getLoc(), type_tensor_i32,
-        cast<ElementsAttr>(
-            makeAttr(type_tensor_i32, static_cast<int32_t>(-1))));
-
-    auto aliases =
-        rewriter.getArrayAttr({stablehlo::OutputOperandAliasAttr::get(
-            context,
-            /*outputTupleIndices=*/ArrayRef<int64_t>{},
-            /*operandIndex=*/1,
-            /*operandTupleIndices=*/ArrayRef<int64_t>{})});
+    auto type_i32 = rewriter.getI32Type();
+    auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
 
     // TODO revise if it is side effect free
-    rewriter.replaceOpWithNewOp<mlir::enzymexla::JITCallOp>(
-        op, type_tensor_i32,
-        mlir::FlatSymbolRefAttr::get(context, wrapper_name),
-        ValueRange{comm, size_placeholder},
-        /*backend_config=*/rewriter.getStringAttr(""),
-        /*operand_layouts=*/nullptr,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/aliases,
-        /*xla_side_effect_free=*/rewriter.getUnitAttr());
+    JITCallOpBuilder jit(rewriter, op.getLoc(),
+                         "enzymexla_jitwrap_" + function_name,
+                         /*sideEffectFree=*/true);
+    JITOperand comm = jit.in(adaptor.getComm());
+    JITOperand size = jit.out(RankedTensorType::get({}, type_i32), -1);
+
+    jit.body([&](JITCallOpBodyBuilder &body) {
+      body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      // TODO error checking: currently, we ignore the int return code
+      body.call(function_name, {body.load(comm, type_ptr), size}, type_i32);
+    });
+
+    rewriter.replaceOp(op, jit.create());
 
     return success();
   }
@@ -436,102 +287,29 @@ struct LowerCommMpiCommSplitOpToJIT
   LogicalResult
   matchAndRewrite(comm::MpiCommSplitOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto context = op->getContext();
-
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto type_ptr = LLVM::LLVMPointerType::get(context);
-    auto type_void = LLVM::LLVMVoidType::get(context);
-    auto type_i32 = IntegerType::get(context, 32);
-    auto type_i64 = IntegerType::get(context, 64);
-    auto type_tensor_i64 = RankedTensorType::get({}, type_i64);
-
     std::string function_name = "MPI_Comm_split";
-    std::string wrapper_name = "enzymexla_jitwrap_" + function_name;
+    auto type_i32 = rewriter.getI32Type();
+    auto type_i64 = rewriter.getI64Type();
+    auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
 
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
+    JITCallOpBuilder jit(rewriter, op.getLoc(),
+                         "enzymexla_jitwrap_" + function_name);
+    jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
+    JITOperand comm = jit.in(adaptor.getComm());
+    JITOperand color = jit.in(adaptor.getColor());
+    JITOperand key = jit.in(adaptor.getKey());
+    JITOperand newcomm = jit.out(RankedTensorType::get({}, type_i64), -1);
 
-      auto funcType = LLVM::LLVMFunctionType::get(
-          type_void, {type_ptr, type_ptr, type_ptr, type_ptr}, false);
-
-      auto wrapperFunc = LLVM::LLVMFuncOp::create(rewriter, op.getLoc(),
-                                                  wrapper_name, funcType);
-      markCommWrapper(wrapperFunc);
-
-      Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
-      rewriter.setInsertionPointToStart(entryBlock);
-
-      // Add function-level memory effects attribute
-      // auto memoryEffectsAttr = rewriter.getArrayAttr(
-      //     {rewriter.getStringAttr("read"), rewriter.getStringAttr("write"),
-      //      rewriter.getStringAttr("allocate"),
-      //      rewriter.getStringAttr("free")});
-      // wrapperFunc->setAttr("enzymexla.memory_effects", memoryEffectsAttr);
-
-      // Add argument-level memory effects attribute
-      // wrapperFunc.setArgAttr(0, "enzymexla.memory_effects",
-      // memoryEffectsAttr);
-
-      Value arg_comm_ptr = entryBlock->getArgument(0);
-      Value arg_color_ptr = entryBlock->getArgument(1);
-      Value arg_key_ptr = entryBlock->getArgument(2);
-      Value arg_newcomm_ptr = entryBlock->getArgument(3);
-
-      Value comm =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr, arg_comm_ptr)
-              .getResult();
-      Value color =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_color_ptr)
-              .getResult();
-      Value key =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_key_ptr)
-              .getResult();
-
+    jit.body([&](JITCallOpBodyBuilder &body) {
+      body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
       // TODO error checking: currently, we ignore the int return code
-      LLVM::CallOp::create(rewriter, op.getLoc(), TypeRange{type_i32},
-                           SymbolRefAttr::get(context, function_name),
-                           ValueRange{comm, color, key, arg_newcomm_ptr});
+      body.call(function_name,
+                {body.load(comm, type_ptr), body.load(color), body.load(key),
+                 newcomm},
+                type_i32);
+    });
 
-      LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
-    }
-
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(function_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType = LLVM::LLVMFunctionType::get(
-          type_i32, {type_ptr, type_i32, type_i32, type_ptr}, false);
-
-      LLVM::LLVMFuncOp::create(rewriter, op.getLoc(), function_name, funcType,
-                               LLVM::Linkage::External);
-    }
-
-    auto comm = adaptor.getComm();
-    auto color = adaptor.getColor();
-    auto key = adaptor.getKey();
-    auto newcomm_placeholder = stablehlo::ConstantOp::create(
-        rewriter, op.getLoc(), type_tensor_i64,
-        cast<ElementsAttr>(
-            makeAttr(type_tensor_i64, static_cast<int64_t>(-1))));
-
-    auto aliases =
-        rewriter.getArrayAttr({stablehlo::OutputOperandAliasAttr::get(
-            context,
-            /*outputTupleIndices=*/ArrayRef<int64_t>{},
-            /*operandIndex=*/3,
-            /*operandTupleIndices=*/ArrayRef<int64_t>{})});
-
-    replaceWithOrderedJITCall(
-        rewriter, op, type_tensor_i64,
-        mlir::FlatSymbolRefAttr::get(context, wrapper_name),
-        ValueRange{comm, color, key, newcomm_placeholder},
-        /*backend_config=*/rewriter.getStringAttr(""),
-        /*operand_layouts=*/nullptr,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/aliases,
-        /*xla_side_effect_free=*/nullptr);
+    rewriter.replaceOp(op, jit.create());
 
     return success();
   }
@@ -544,76 +322,24 @@ struct LowerCommMpiBarrierOpToJIT
   LogicalResult
   matchAndRewrite(comm::MpiBarrierOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto context = op->getContext();
-
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto type_ptr = LLVM::LLVMPointerType::get(context);
-    auto type_void = LLVM::LLVMVoidType::get(context);
-    auto type_i32 = IntegerType::get(context, 32);
-
     std::string function_name = "MPI_Barrier";
-    std::string wrapper_name = "enzymexla_jitwrap_" + function_name;
-
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType = LLVM::LLVMFunctionType::get(type_void, {type_ptr}, false);
-
-      auto wrapperFunc = LLVM::LLVMFuncOp::create(rewriter, op.getLoc(),
-                                                  wrapper_name, funcType);
-      markCommWrapper(wrapperFunc);
-
-      Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
-      rewriter.setInsertionPointToStart(entryBlock);
-
-      // Add function-level memory effects attribute
-      // auto memoryEffectsAttr = rewriter.getArrayAttr(
-      //     {rewriter.getStringAttr("read"), rewriter.getStringAttr("write"),
-      //      rewriter.getStringAttr("allocate"),
-      //      rewriter.getStringAttr("free")});
-      // wrapperFunc->setAttr("enzymexla.memory_effects", memoryEffectsAttr);
-
-      // Add argument-level memory effects attribute
-      // wrapperFunc.setArgAttr(0, "enzymexla.memory_effects",
-      // memoryEffectsAttr);
-
-      Value arg_comm_ptr = entryBlock->getArgument(0);
-
-      Value comm =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr, arg_comm_ptr)
-              .getResult();
-
-      // TODO error checking: currently, we ignore the int return code
-      LLVM::CallOp::create(rewriter, op.getLoc(), TypeRange{type_i32},
-                           SymbolRefAttr::get(context, function_name),
-                           ValueRange{comm});
-
-      LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
-    }
-
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(function_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType = LLVM::LLVMFunctionType::get(type_i32, {type_ptr}, false);
-
-      LLVM::LLVMFuncOp::create(rewriter, op.getLoc(), function_name, funcType,
-                               LLVM::Linkage::External);
-    }
-
-    auto comm = adaptor.getComm();
+    auto type_i32 = rewriter.getI32Type();
+    auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
 
     // TODO revise if it is side effect free
-    replaceWithOrderedJITCall(
-        rewriter, op, TypeRange{},
-        mlir::FlatSymbolRefAttr::get(context, wrapper_name), ValueRange{comm},
-        /*backend_config=*/rewriter.getStringAttr(""),
-        /*operand_layouts=*/nullptr,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/nullptr,
-        /*xla_side_effect_free=*/nullptr);
+    JITCallOpBuilder jit(rewriter, op.getLoc(),
+                         "enzymexla_jitwrap_" + function_name);
+    jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
+    JITOperand comm = jit.in(adaptor.getComm());
+
+    jit.body([&](JITCallOpBodyBuilder &body) {
+      body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      // TODO error checking: currently, we ignore the int return code
+      body.call(function_name, {body.load(comm, type_ptr)}, type_i32);
+    });
+
+    jit.create();
+    rewriter.eraseOp(op);
 
     return success();
   }
@@ -625,131 +351,47 @@ struct LowerCommMpiSendOpToJIT : public OpConversionPattern<comm::MpiSendOp> {
   LogicalResult
   matchAndRewrite(comm::MpiSendOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto context = op->getContext();
-
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto type_ptr = LLVM::LLVMPointerType::get(context);
-    auto type_void = LLVM::LLVMVoidType::get(context);
-    auto type_i32 = IntegerType::get(context, 32);
-    auto type_i64 = IntegerType::get(context, 64);
-    auto type_tensor_i32 = RankedTensorType::get({}, type_i32);
-    auto type_tensor_i64 = RankedTensorType::get({}, type_i64);
-
     std::string function_name = "MPI_Send";
-    std::string wrapper_name = "enzymexla_jitwrap_" + function_name;
+    auto type_i32 = rewriter.getI32Type();
+    auto type_i64 = rewriter.getI64Type();
+    auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
 
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType = LLVM::LLVMFunctionType::get(
-          type_void,
-          {type_ptr, type_ptr, type_ptr, type_ptr, type_ptr, type_ptr}, false);
-
-      auto wrapperFunc = LLVM::LLVMFuncOp::create(rewriter, op.getLoc(),
-                                                  wrapper_name, funcType);
-      markCommWrapper(wrapperFunc);
-
-      Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
-      rewriter.setInsertionPointToStart(entryBlock);
-
-      // Add function-level memory effects attribute
-      // auto memoryEffectsAttr = rewriter.getArrayAttr(
-      //     {rewriter.getStringAttr("read"), rewriter.getStringAttr("write"),
-      //      rewriter.getStringAttr("allocate"),
-      //      rewriter.getStringAttr("free")});
-      // wrapperFunc->setAttr("enzymexla.memory_effects", memoryEffectsAttr);
-
-      // Add argument-level memory effects attribute
-      // wrapperFunc.setArgAttr(0, "enzymexla.memory_effects",
-      // memoryEffectsAttr);
-
-      Value arg_buffer_ptr = entryBlock->getArgument(0);
-      Value arg_count_ptr = entryBlock->getArgument(1);
-      Value arg_datatype_ptr = entryBlock->getArgument(2);
-      Value arg_dest_ptr = entryBlock->getArgument(3);
-      Value arg_tag_ptr = entryBlock->getArgument(4);
-      Value arg_comm_ptr = entryBlock->getArgument(5);
-
-      Value count =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_count_ptr)
-              .getResult();
-      Value datatype = LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr,
-                                            arg_datatype_ptr)
-                           .getResult();
-      Value dest =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_dest_ptr)
-              .getResult();
-      Value tag =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_tag_ptr)
-              .getResult();
-      Value comm =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr, arg_comm_ptr)
-              .getResult();
-
-      // TODO error checking: currently, we ignore the int return code
-      LLVM::CallOp::create(
-          rewriter, op.getLoc(), TypeRange{type_i32},
-          SymbolRefAttr::get(context, function_name),
-          ValueRange{arg_buffer_ptr, count, datatype, dest, tag, comm});
-
-      LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
-    }
-
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(function_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType = LLVM::LLVMFunctionType::get(
-          type_i32,
-          {type_ptr, type_i32, type_ptr, type_i32, type_i32, type_ptr}, false);
-
-      LLVM::LLVMFuncOp::create(rewriter, op.getLoc(), function_name, funcType,
-                               LLVM::Linkage::External);
-    }
-
-    if (!op.getBuffer().getType().hasStaticShape()) {
+    auto type_buffer = cast<RankedTensorType>(op.getBuffer().getType());
+    if (!type_buffer.hasStaticShape())
       return op.emitOpError(
           "support for dynamic buffer shape is not implemented yet");
-    }
-
-    auto len = std::reduce(op.getBuffer().getType().getShape().begin(),
-                           op.getBuffer().getType().getShape().end(), 1,
-                           std::multiplies<int64_t>());
-    auto count = rewriter.create<stablehlo::ConstantOp>(
-        op.getLoc(), type_tensor_i32,
-        cast<ElementsAttr>(
-            makeAttr(type_tensor_i32, static_cast<int32_t>(len))));
-
-    auto buffer = adaptor.getBuffer();
-    auto dest = adaptor.getDest();
-    auto tag = adaptor.getTag();
-    auto comm = adaptor.getComm();
 
     // TODO can we pass `datatype` as attribute?
-    auto datatype_name = convertMlirTypeToMpiDatatypeName(
-        op.getBuffer().getType().getElementType(),
-        /*allow_cast=*/true);
+    auto datatype_name =
+        convertMlirTypeToMpiDatatypeName(type_buffer.getElementType(),
+                                         /*allow_cast=*/true);
     auto datatype_val = lookupSymbol(datatype_name);
     if (auto err = datatype_val.takeError())
       return op.emitOpError(toString(std::move(err)));
 
-    Value datatype = rewriter.create<stablehlo::ConstantOp>(
-        op.getLoc(), type_tensor_i64,
-        cast<ElementsAttr>(makeAttr(
-            type_tensor_i64, reinterpret_cast<int64_t>(datatype_val.get()))));
-
     // TODO revise if it is side effect free
-    replaceWithOrderedJITCall(
-        rewriter, op, TypeRange{},
-        mlir::FlatSymbolRefAttr::get(context, wrapper_name),
-        ValueRange{buffer, count, datatype, dest, tag, comm},
-        /*backend_config=*/rewriter.getStringAttr(""),
-        /*operand_layouts=*/nullptr,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/nullptr,
-        /*xla_side_effect_free=*/nullptr);
+    JITCallOpBuilder jit(rewriter, op.getLoc(),
+                         "enzymexla_jitwrap_" + function_name);
+    jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
+    JITOperand buffer = jit.in(adaptor.getBuffer());
+    JITOperand count = jit.constant(type_i32, type_buffer.getNumElements());
+    JITOperand datatype =
+        jit.constant(type_i64, reinterpret_cast<int64_t>(datatype_val.get()));
+    JITOperand dest = jit.in(adaptor.getDest());
+    JITOperand tag = jit.in(adaptor.getTag());
+    JITOperand comm = jit.in(adaptor.getComm());
+
+    jit.body([&](JITCallOpBodyBuilder &body) {
+      body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      // TODO error checking: currently, we ignore the int return code
+      body.call(function_name,
+                {buffer, body.load(count), body.load(datatype, type_ptr),
+                 body.load(dest), body.load(tag), body.load(comm, type_ptr)},
+                type_i32);
+    });
+
+    jit.create();
+    rewriter.eraseOp(op);
 
     return success();
   }
@@ -761,152 +403,54 @@ struct LowerCommMpiIsendOpToJIT : public OpConversionPattern<comm::MpiIsendOp> {
   LogicalResult
   matchAndRewrite(comm::MpiIsendOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto context = op->getContext();
-
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto type_ptr = LLVM::LLVMPointerType::get(context);
-    auto type_void = LLVM::LLVMVoidType::get(context);
-    auto type_i32 = IntegerType::get(context, 32);
-    auto type_i64 = IntegerType::get(context, 64);
-    auto type_tensor_i32 = RankedTensorType::get({}, type_i32);
-    auto type_tensor_i64 = RankedTensorType::get({}, type_i64);
-
     std::string function_name = "MPI_Isend";
-    std::string wrapper_name = "enzymexla_jitwrap_" + function_name;
+    auto type_i32 = rewriter.getI32Type();
+    auto type_i64 = rewriter.getI64Type();
+    auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
 
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType =
-          LLVM::LLVMFunctionType::get(type_void,
-                                      {type_ptr, type_ptr, type_ptr, type_ptr,
-                                       type_ptr, type_ptr, type_ptr},
-                                      false);
-
-      auto wrapperFunc = LLVM::LLVMFuncOp::create(rewriter, op.getLoc(),
-                                                  wrapper_name, funcType);
-      markCommWrapper(wrapperFunc);
-
-      Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
-      rewriter.setInsertionPointToStart(entryBlock);
-
-      // Add function-level memory effects attribute
-      // auto memoryEffectsAttr = rewriter.getArrayAttr(
-      //     {rewriter.getStringAttr("read"), rewriter.getStringAttr("write"),
-      //      rewriter.getStringAttr("allocate"),
-      //      rewriter.getStringAttr("free")});
-      // wrapperFunc->setAttr("enzymexla.memory_effects", memoryEffectsAttr);
-
-      // Add argument-level memory effects attribute
-      // wrapperFunc.setArgAttr(0, "enzymexla.memory_effects",
-      // memoryEffectsAttr);
-
-      Value arg_buffer_ptr = entryBlock->getArgument(0);
-      Value arg_count_ptr = entryBlock->getArgument(1);
-      Value arg_datatype_ptr = entryBlock->getArgument(2);
-      Value arg_dest_ptr = entryBlock->getArgument(3);
-      Value arg_tag_ptr = entryBlock->getArgument(4);
-      Value arg_comm_ptr = entryBlock->getArgument(5);
-      Value arg_request_ptr = entryBlock->getArgument(6);
-
-      Value count =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_count_ptr)
-              .getResult();
-      Value datatype = LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr,
-                                            arg_datatype_ptr)
-                           .getResult();
-      Value dest =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_dest_ptr)
-              .getResult();
-      Value tag =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_tag_ptr)
-              .getResult();
-      Value comm =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr, arg_comm_ptr)
-              .getResult();
-
-      // TODO error checking: currently, we ignore the int return code
-      LLVM::CallOp::create(rewriter, op.getLoc(), TypeRange{type_i32},
-                           SymbolRefAttr::get(context, function_name),
-                           ValueRange{arg_buffer_ptr, count, datatype, dest,
-                                      tag, comm, arg_request_ptr});
-
-      LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
-    }
-
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(function_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType =
-          LLVM::LLVMFunctionType::get(type_i32,
-                                      {type_ptr, type_i32, type_ptr, type_i32,
-                                       type_i32, type_ptr, type_ptr},
-                                      false);
-
-      LLVM::LLVMFuncOp::create(rewriter, op.getLoc(), function_name, funcType,
-                               LLVM::Linkage::External);
-    }
-
-    if (!op.getBuffer().getType().hasStaticShape()) {
+    auto type_buffer = cast<RankedTensorType>(op.getBuffer().getType());
+    if (!type_buffer.hasStaticShape())
       return op.emitOpError(
           "support for dynamic buffer shape is not implemented yet");
-    }
-
-    auto len = std::reduce(op.getBuffer().getType().getShape().begin(),
-                           op.getBuffer().getType().getShape().end(), 1,
-                           std::multiplies<int64_t>());
-    auto count = rewriter.create<stablehlo::ConstantOp>(
-        op.getLoc(), type_tensor_i32,
-        cast<ElementsAttr>(
-            makeAttr(type_tensor_i32, static_cast<int32_t>(len))));
-
-    auto buffer = adaptor.getBuffer();
-    auto dest = adaptor.getDest();
-    auto tag = adaptor.getTag();
-    auto comm = adaptor.getComm();
 
     // `MPI_Request` width is implementation-defined, so let the type converter
     // pick it
     auto type_tensor_request = cast<RankedTensorType>(
         getTypeConverter()->convertType(op.getRequest().getType()));
-    auto request_placeholder = rewriter.create<stablehlo::ConstantOp>(
-        op.getLoc(), type_tensor_request,
-        cast<ElementsAttr>(makeAttr(type_tensor_request, -1)));
 
     // TODO can we pass `datatype` as attribute?
-    auto datatype_name = convertMlirTypeToMpiDatatypeName(
-        op.getBuffer().getType().getElementType(),
-        /*allow_cast=*/true);
+    auto datatype_name =
+        convertMlirTypeToMpiDatatypeName(type_buffer.getElementType(),
+                                         /*allow_cast=*/true);
     auto datatype_val = lookupSymbol(datatype_name);
     if (auto err = datatype_val.takeError())
       return op.emitError(toString(std::move(err)));
 
-    Value datatype = rewriter.create<stablehlo::ConstantOp>(
-        op.getLoc(), type_tensor_i64,
-        cast<ElementsAttr>(makeAttr(
-            type_tensor_i64, reinterpret_cast<int64_t>(datatype_val.get()))));
+    // TODO revise if it is side effect free
+    JITCallOpBuilder jit(rewriter, op.getLoc(),
+                         "enzymexla_jitwrap_" + function_name);
+    jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
+    // MPI only reads the buffer, but the result keeps it alive until the wait
+    JITOperand buffer = jit.inout(adaptor.getBuffer());
+    JITOperand count = jit.constant(type_i32, type_buffer.getNumElements());
+    JITOperand datatype =
+        jit.constant(type_i64, reinterpret_cast<int64_t>(datatype_val.get()));
+    JITOperand dest = jit.in(adaptor.getDest());
+    JITOperand tag = jit.in(adaptor.getTag());
+    JITOperand comm = jit.in(adaptor.getComm());
+    JITOperand request = jit.out(type_tensor_request, -1);
 
-    auto aliases = rewriter.getArrayAttr({
-        /* buffer */
-        stablehlo::OutputOperandAliasAttr::get(context, {0}, 0, {}),
-        /* request */
-        stablehlo::OutputOperandAliasAttr::get(context, {1}, 6, {}),
+    jit.body([&](JITCallOpBodyBuilder &body) {
+      body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      // TODO error checking: currently, we ignore the int return code
+      body.call(function_name,
+                {buffer, body.load(count), body.load(datatype, type_ptr),
+                 body.load(dest), body.load(tag), body.load(comm, type_ptr),
+                 request},
+                type_i32);
     });
 
-    // TODO revise if it is side effect free
-    replaceWithOrderedJITCall(
-        rewriter, op, TypeRange{buffer.getType(), type_tensor_request},
-        mlir::FlatSymbolRefAttr::get(context, wrapper_name),
-        ValueRange{buffer, count, datatype, dest, tag, comm,
-                   request_placeholder},
-        /*backend_config=*/rewriter.getStringAttr(""),
-        /*operand_layouts=*/nullptr,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/aliases,
-        /*xla_side_effect_free=*/nullptr);
+    rewriter.replaceOp(op, jit.create());
 
     return success();
   }
@@ -918,118 +462,18 @@ struct LowerCommMpiRecvOpToJIT : public OpConversionPattern<comm::MpiRecvOp> {
   LogicalResult
   matchAndRewrite(comm::MpiRecvOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto context = op->getContext();
-
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto type_ptr = LLVM::LLVMPointerType::get(context);
-    auto type_void = LLVM::LLVMVoidType::get(context);
-    auto type_i32 = IntegerType::get(context, 32);
-    auto type_i64 = IntegerType::get(context, 64);
-    auto type_tensor_i32 = RankedTensorType::get({}, type_i32);
-    auto type_tensor_i64 = RankedTensorType::get({}, type_i64);
-
     std::string function_name = "MPI_Recv";
-    std::string wrapper_name = "enzymexla_jitwrap_" + function_name;
+    auto type_i32 = rewriter.getI32Type();
+    auto type_i64 = rewriter.getI64Type();
+    auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
 
     auto status_ignore_val = lookupSymbol("MPI_STATUS_IGNORE");
     if (auto err = status_ignore_val.takeError())
       return op.emitOpError(toString(std::move(err)));
 
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      // we are ignoring `MPI_Status` argument for now
-      auto funcType = LLVM::LLVMFunctionType::get(
-          type_void,
-          {type_ptr, type_ptr, type_ptr, type_ptr, type_ptr, type_ptr}, false);
-
-      auto wrapperFunc = LLVM::LLVMFuncOp::create(rewriter, op.getLoc(),
-                                                  wrapper_name, funcType);
-      markCommWrapper(wrapperFunc);
-
-      Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
-      rewriter.setInsertionPointToStart(entryBlock);
-
-      // Add function-level memory effects attribute
-      // auto memoryEffectsAttr = rewriter.getArrayAttr(
-      //     {rewriter.getStringAttr("read"), rewriter.getStringAttr("write"),
-      //      rewriter.getStringAttr("allocate"),
-      //      rewriter.getStringAttr("free")});
-      // wrapperFunc->setAttr("enzymexla.memory_effects", memoryEffectsAttr);
-
-      // Add argument-level memory effects attribute
-      // wrapperFunc.setArgAttr(0, "enzymexla.memory_effects",
-      // memoryEffectsAttr);
-
-      Value arg_buffer_ptr = entryBlock->getArgument(0);
-      Value arg_count_ptr = entryBlock->getArgument(1);
-      Value arg_datatype_ptr = entryBlock->getArgument(2);
-      Value arg_src_ptr = entryBlock->getArgument(3);
-      Value arg_tag_ptr = entryBlock->getArgument(4);
-      Value arg_comm_ptr = entryBlock->getArgument(5);
-
-      Value count =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_count_ptr)
-              .getResult();
-      Value datatype = LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr,
-                                            arg_datatype_ptr)
-                           .getResult();
-      Value src =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_src_ptr)
-              .getResult();
-      Value tag =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_tag_ptr)
-              .getResult();
-      Value comm =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr, arg_comm_ptr)
-              .getResult();
-      Value status_ptr =
-          createMpiPtrConstant(rewriter, op.getLoc(), status_ignore_val.get());
-
-      // TODO error checking
-      // currently, we ignore the int return code
-      LLVM::CallOp::create(rewriter, op.getLoc(), TypeRange{type_i32},
-                           SymbolRefAttr::get(context, function_name),
-                           ValueRange{arg_buffer_ptr, count, datatype, src, tag,
-                                      comm, status_ptr});
-
-      LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
-    }
-
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(function_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType =
-          LLVM::LLVMFunctionType::get(type_i32,
-                                      {type_ptr, type_i32, type_ptr, type_i32,
-                                       type_i32, type_ptr, type_ptr},
-                                      false);
-
-      LLVM::LLVMFuncOp::create(rewriter, op.getLoc(), function_name, funcType,
-                               LLVM::Linkage::External);
-    }
-
-    if (!op.getResult().getType().hasStaticShape()) {
+    auto type_buffer = cast<RankedTensorType>(op.getResult().getType());
+    if (!type_buffer.hasStaticShape())
       return op.emitOpError("dynamic buffer shape is not supported");
-    }
-
-    auto type_buffer = op.getResult().getType();
-    auto buffer_placeholder = rewriter.create<stablehlo::ConstantOp>(
-        op.getLoc(), type_buffer, cast<ElementsAttr>(makeAttr(type_buffer, 0)));
-
-    auto len = std::reduce(type_buffer.getShape().begin(),
-                           type_buffer.getShape().end(), 1,
-                           std::multiplies<int64_t>());
-    auto count = rewriter.create<stablehlo::ConstantOp>(
-        op.getLoc(), type_tensor_i32,
-        cast<ElementsAttr>(
-            makeAttr(type_tensor_i32, static_cast<int32_t>(len))));
-
-    auto src = adaptor.getSource();
-    auto tag = adaptor.getTag();
-    auto comm = adaptor.getComm();
 
     // TODO can we pass `datatype` as attribute?
     auto datatype_name =
@@ -1039,29 +483,36 @@ struct LowerCommMpiRecvOpToJIT : public OpConversionPattern<comm::MpiRecvOp> {
     if (auto err = datatype_val.takeError())
       return op.emitOpError(toString(std::move(err)));
 
-    Value datatype = rewriter.create<stablehlo::ConstantOp>(
-        op.getLoc(), type_tensor_i64,
-        cast<ElementsAttr>(makeAttr(
-            type_tensor_i64, reinterpret_cast<int64_t>(datatype_val.get()))));
-
-    auto aliases =
-        rewriter.getArrayAttr({stablehlo::OutputOperandAliasAttr::get(
-            context,
-            /*outputTupleIndices=*/ArrayRef<int64_t>{},
-            /*operandIndex=*/0,
-            /*operandTupleIndices=*/ArrayRef<int64_t>{})});
-
     // TODO revise if it is side effect free
-    replaceWithOrderedJITCall(
-        rewriter, op, type_buffer,
-        mlir::FlatSymbolRefAttr::get(context, wrapper_name),
-        ValueRange{buffer_placeholder, count, datatype, src, tag, comm},
-        /*backend_config=*/rewriter.getStringAttr(""),
-        /*operand_layouts=*/nullptr,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/aliases,
-        /*xla_side_effect_free=*/nullptr);
+    JITCallOpBuilder jit(rewriter, op.getLoc(),
+                         "enzymexla_jitwrap_" + function_name);
+    jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
+    JITOperand buffer = jit.out(type_buffer, 0);
+    JITOperand count = jit.constant(type_i32, type_buffer.getNumElements());
+    JITOperand datatype =
+        jit.constant(type_i64, reinterpret_cast<int64_t>(datatype_val.get()));
+    JITOperand src = jit.in(adaptor.getSource());
+    JITOperand tag = jit.in(adaptor.getTag());
+    JITOperand comm = jit.in(adaptor.getComm());
+
+    jit.body([&](JITCallOpBodyBuilder &body) {
+      body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value count_val = body.load(count);
+      Value datatype_ptr = body.load(datatype, type_ptr);
+      Value src_val = body.load(src);
+      Value tag_val = body.load(tag);
+      Value comm_ptr = body.load(comm, type_ptr);
+      // we are ignoring `MPI_Status` argument for now
+      Value status_ptr =
+          createMpiPtrConstant(body, op.getLoc(), status_ignore_val.get());
+      // TODO error checking: currently, we ignore the int return code
+      body.call(function_name,
+                {buffer, count_val, datatype_ptr, src_val, tag_val, comm_ptr,
+                 status_ptr},
+                type_i32);
+    });
+
+    rewriter.replaceOp(op, jit.create());
 
     return success();
   }
@@ -1073,121 +524,19 @@ struct LowerCommMpiIrecvOpToJIT : public OpConversionPattern<comm::MpiIrecvOp> {
   LogicalResult
   matchAndRewrite(comm::MpiIrecvOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto context = op->getContext();
-
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto type_ptr = LLVM::LLVMPointerType::get(context);
-    auto type_void = LLVM::LLVMVoidType::get(context);
-    auto type_i32 = IntegerType::get(context, 32);
-    auto type_i64 = IntegerType::get(context, 64);
-    auto type_tensor_i32 = RankedTensorType::get({}, type_i32);
-    auto type_tensor_i64 = RankedTensorType::get({}, type_i64);
-
     std::string function_name = "MPI_Irecv";
-    std::string wrapper_name = "enzymexla_jitwrap_" + function_name;
+    auto type_i32 = rewriter.getI32Type();
+    auto type_i64 = rewriter.getI64Type();
+    auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
 
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType =
-          LLVM::LLVMFunctionType::get(type_void,
-                                      {type_ptr, type_ptr, type_ptr, type_ptr,
-                                       type_ptr, type_ptr, type_ptr},
-                                      false);
-
-      auto wrapperFunc = LLVM::LLVMFuncOp::create(rewriter, op.getLoc(),
-                                                  wrapper_name, funcType);
-      markCommWrapper(wrapperFunc);
-
-      Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
-      rewriter.setInsertionPointToStart(entryBlock);
-
-      // Add function-level memory effects attribute
-      // auto memoryEffectsAttr = rewriter.getArrayAttr(
-      //     {rewriter.getStringAttr("read"), rewriter.getStringAttr("write"),
-      //      rewriter.getStringAttr("allocate"),
-      //      rewriter.getStringAttr("free")});
-      // wrapperFunc->setAttr("enzymexla.memory_effects", memoryEffectsAttr);
-
-      // Add argument-level memory effects attribute
-      // wrapperFunc.setArgAttr(0, "enzymexla.memory_effects",
-      // memoryEffectsAttr);
-
-      Value arg_buffer_ptr = entryBlock->getArgument(0);
-      Value arg_count_ptr = entryBlock->getArgument(1);
-      Value arg_datatype_ptr = entryBlock->getArgument(2);
-      Value arg_src_ptr = entryBlock->getArgument(3);
-      Value arg_tag_ptr = entryBlock->getArgument(4);
-      Value arg_comm_ptr = entryBlock->getArgument(5);
-      Value arg_request_ptr = entryBlock->getArgument(6);
-
-      Value count =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_count_ptr)
-              .getResult();
-      Value datatype = LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr,
-                                            arg_datatype_ptr)
-                           .getResult();
-      Value src =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_src_ptr)
-              .getResult();
-      Value tag =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_tag_ptr)
-              .getResult();
-      Value comm =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr, arg_comm_ptr)
-              .getResult();
-
-      // TODO error checking: currently, we ignore the int return code
-      LLVM::CallOp::create(rewriter, op.getLoc(), TypeRange{type_i32},
-                           SymbolRefAttr::get(context, function_name),
-                           ValueRange{arg_buffer_ptr, count, datatype, src, tag,
-                                      comm, arg_request_ptr});
-
-      LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
-    }
-
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(function_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType =
-          LLVM::LLVMFunctionType::get(type_i32,
-                                      {type_ptr, type_i32, type_ptr, type_i32,
-                                       type_i32, type_ptr, type_ptr},
-                                      false);
-
-      LLVM::LLVMFuncOp::create(rewriter, op.getLoc(), function_name, funcType,
-                               LLVM::Linkage::External);
-    }
-
-    if (!op.getBuffer().getType().hasStaticShape()) {
+    auto type_buffer = cast<RankedTensorType>(op.getBuffer().getType());
+    if (!type_buffer.hasStaticShape())
       return op.emitOpError("dynamic buffer shape is not supported");
-    }
-
-    auto type_buffer = op.getBuffer().getType();
-    auto buffer_placeholder = rewriter.create<stablehlo::ConstantOp>(
-        op.getLoc(), type_buffer, cast<ElementsAttr>(makeAttr(type_buffer, 0)));
-
-    auto len = std::reduce(type_buffer.getShape().begin(),
-                           type_buffer.getShape().end(), 1,
-                           std::multiplies<int64_t>());
-    auto count = rewriter.create<stablehlo::ConstantOp>(
-        op.getLoc(), type_tensor_i32,
-        cast<ElementsAttr>(
-            makeAttr(type_tensor_i32, static_cast<int32_t>(len))));
-
-    auto src = adaptor.getSource();
-    auto tag = adaptor.getTag();
-    auto comm = adaptor.getComm();
 
     // `MPI_Request` width is implementation-defined, so let the type converter
     // pick it
     auto type_tensor_request = cast<RankedTensorType>(
         getTypeConverter()->convertType(op.getRequest().getType()));
-    auto request_placeholder = rewriter.create<stablehlo::ConstantOp>(
-        op.getLoc(), type_tensor_request,
-        cast<ElementsAttr>(makeAttr(type_tensor_request, -1)));
 
     // TODO can we pass `datatype` as attribute?
     auto datatype_name =
@@ -1197,38 +546,33 @@ struct LowerCommMpiIrecvOpToJIT : public OpConversionPattern<comm::MpiIrecvOp> {
     if (auto err = datatype_val.takeError())
       return op.emitOpError(toString(std::move(err)));
 
-    Value datatype = rewriter.create<stablehlo::ConstantOp>(
-        op.getLoc(), type_tensor_i64,
-        cast<ElementsAttr>(makeAttr(
-            type_tensor_i64, reinterpret_cast<int64_t>(datatype_val.get()))));
+    // TODO revise if it is side effect free
+    JITCallOpBuilder jit(rewriter, op.getLoc(),
+                         "enzymexla_jitwrap_" + function_name);
+    jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
+    JITOperand buffer = jit.out(type_buffer, 0);
+    JITOperand count = jit.constant(type_i32, type_buffer.getNumElements());
+    JITOperand datatype =
+        jit.constant(type_i64, reinterpret_cast<int64_t>(datatype_val.get()));
+    JITOperand src = jit.in(adaptor.getSource());
+    JITOperand tag = jit.in(adaptor.getTag());
+    JITOperand comm = jit.in(adaptor.getComm());
+    JITOperand request = jit.out(type_tensor_request, -1);
 
-    auto aliases = rewriter.getArrayAttr({
-        /* buffer */
-        stablehlo::OutputOperandAliasAttr::get(
-            context,
-            /*outputTupleIndices=*/ArrayRef<int64_t>{0},
-            /*operandIndex=*/0,
-            /*operandTupleIndices=*/ArrayRef<int64_t>{}),
-        /* request */
-        stablehlo::OutputOperandAliasAttr::get(
-            context,
-            /*outputTupleIndices=*/ArrayRef<int64_t>{1},
-            /*operandIndex=*/6,
-            /*operandTupleIndices=*/ArrayRef<int64_t>{}),
+    jit.body([&](JITCallOpBodyBuilder &body) {
+      body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      // MPI still uses the buffer after the call returns
+      body.setArgAttr(buffer, LLVM::LLVMDialect::getWriteOnlyAttrName(),
+                      nullptr);
+      // TODO error checking: currently, we ignore the int return code
+      body.call(function_name,
+                {buffer, body.load(count), body.load(datatype, type_ptr),
+                 body.load(src), body.load(tag), body.load(comm, type_ptr),
+                 request},
+                type_i32);
     });
 
-    // TODO revise if it is side effect free
-    replaceWithOrderedJITCall(
-        rewriter, op, TypeRange{type_buffer, type_tensor_request},
-        mlir::FlatSymbolRefAttr::get(context, wrapper_name),
-        ValueRange{buffer_placeholder, count, datatype, src, tag, comm,
-                   request_placeholder},
-        /*backend_config=*/rewriter.getStringAttr(""),
-        /*operand_layouts=*/nullptr,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/aliases,
-        /*xla_side_effect_free=*/nullptr);
+    rewriter.replaceOp(op, jit.create());
 
     return success();
   }
@@ -1240,91 +584,39 @@ struct LowerCommMpiWaitOpToJIT : public OpConversionPattern<comm::MpiWaitOp> {
   LogicalResult
   matchAndRewrite(comm::MpiWaitOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto context = op->getContext();
-
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto type_ptr = LLVM::LLVMPointerType::get(context);
-    auto type_void = LLVM::LLVMVoidType::get(context);
-    auto type_i32 = IntegerType::get(context, 32);
-
     std::string function_name = "MPI_Wait";
-    std::string wrapper_name = "enzymexla_jitwrap_" + function_name;
+    auto type_i32 = rewriter.getI32Type();
 
     auto status_ignore_val = lookupSymbol("MPI_STATUS_IGNORE");
     if (auto err = status_ignore_val.takeError())
       return op.emitOpError(toString(std::move(err)));
 
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
+    JITCallOpBuilder jit(rewriter, op.getLoc(),
+                         "enzymexla_jitwrap_" + function_name);
+    jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
+    JITOperand request = jit.inout(adaptor.getRequest());
+    JITOperand buffer = jit.inout(adaptor.getBuffer());
 
+    jit.body([&](JITCallOpBodyBuilder &body) {
+      body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
       // we are ignoring `MPI_Status` argument for now
-      auto funcType =
-          LLVM::LLVMFunctionType::get(type_void, {type_ptr, type_ptr}, false);
-
-      auto wrapperFunc = LLVM::LLVMFuncOp::create(rewriter, op.getLoc(),
-                                                  wrapper_name, funcType);
-      markCommWrapper(wrapperFunc);
-
-      Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
-      rewriter.setInsertionPointToStart(entryBlock);
-
-      Value arg_request_ptr = entryBlock->getArgument(0);
-      Value arg_buffer_ptr = entryBlock->getArgument(1);
       Value status_ptr =
-          createMpiPtrConstant(rewriter, op.getLoc(), status_ignore_val.get());
-
+          createMpiPtrConstant(body, op.getLoc(), status_ignore_val.get());
       // TODO error checking: currently, we ignore the int return code
-      LLVM::CallOp::create(rewriter, op.getLoc(), TypeRange{type_i32},
-                           SymbolRefAttr::get(context, function_name),
-                           ValueRange{arg_request_ptr, status_ptr});
+      body.call(function_name, {request, status_ptr}, type_i32);
 
       // prevent JITCallOp canonicalizers and MarkFuncMemoryEffectsPass from
       // optimizing away the buffer argument
       LLVM::InlineAsmOp::create(
-          rewriter, op.getLoc(), /*resultTypes=*/TypeRange(),
-          /*operands=*/ValueRange{arg_buffer_ptr}, /*asm_string=*/"",
+          body, op.getLoc(), /*resultTypes=*/TypeRange(),
+          /*operands=*/ValueRange{body.arg(buffer)}, /*asm_string=*/"",
           /*constraints=*/"r,~{memory}", /*has_side_effects=*/true,
           /*is_align_stack=*/false, LLVM::TailCallKind::None,
           /*convergent=*/false, /*asm_dialect=*/LLVM::AsmDialectAttr(),
           /*operand_attrs=*/ArrayAttr());
-
-      LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
-    }
-
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(function_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType =
-          LLVM::LLVMFunctionType::get(type_i32, {type_ptr, type_ptr}, false);
-
-      LLVM::LLVMFuncOp::create(rewriter, op.getLoc(), function_name, funcType,
-                               LLVM::Linkage::External);
-    }
-
-    auto request = adaptor.getRequest();
-    auto buffer = adaptor.getBuffer();
-
-    auto aliases = rewriter.getArrayAttr({
-        /* request */
-        stablehlo::OutputOperandAliasAttr::get(context, {0}, 0, {}),
-        /* buffer */
-        stablehlo::OutputOperandAliasAttr::get(context, {1}, 1, {}),
     });
 
-    auto jitOp = mlir::enzymexla::JITCallOp::create(
-        rewriter, op.getLoc(), TypeRange{request.getType(), buffer.getType()},
-        mlir::FlatSymbolRefAttr::get(context, wrapper_name),
-        ValueRange{request, buffer},
-        /*backend_config=*/rewriter.getStringAttr(""),
-        /*operand_layouts=*/nullptr,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/aliases,
-        /*xla_side_effect_free=*/nullptr);
-    jitOp->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
-    rewriter.replaceOp(op, jitOp.getResult(1));
+    rewriter.replaceOp(op, jit.create({buffer}));
 
     return success();
   }
@@ -1337,12 +629,9 @@ struct LowerCommMpiWaitallOpToJIT
   LogicalResult
   matchAndRewrite(comm::MpiWaitallOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto context = op->getContext();
-
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto type_ptr = LLVM::LLVMPointerType::get(context);
-    auto type_void = LLVM::LLVMVoidType::get(context);
-    auto type_i32 = IntegerType::get(context, 32);
+    std::string function_name = "MPI_Waitall";
+    auto type_i32 = rewriter.getI32Type();
+    auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
 
     // the C ABI expects a contiguous `MPI_Request[]`, so array elements must
     // have the width of `MPI_Request` in the target MPI implementation
@@ -1352,108 +641,53 @@ struct LowerCommMpiWaitallOpToJIT
             .getElementType();
 
     int32_t num_requests = op.getRequests().size();
-    std::string function_name = "MPI_Waitall";
-    std::string wrapper_name = "enzymexla_jitwrap_" + function_name + "_" +
-                               std::to_string(num_requests);
 
     auto statuses_ignore_val = lookupSymbol("MPI_STATUSES_IGNORE");
     if (auto err = statuses_ignore_val.takeError())
       return op.emitOpError(toString(std::move(err)));
 
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
+    JITCallOpBuilder jit(rewriter, op.getLoc(),
+                         "enzymexla_jitwrap_" + function_name + "_" +
+                             std::to_string(num_requests));
+    jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
+    SmallVector<JITOperand> requests, buffers;
+    for (Value request : adaptor.getRequests())
+      requests.push_back(jit.in(request));
+    for (Value buffer : adaptor.getBuffers())
+      buffers.push_back(jit.inout(buffer));
 
-      // we are ignoring `MPI_Status` argument for now
-      // takes the requests, then one buffer per request
-      SmallVector<Type> argTypes(2 * num_requests, type_ptr);
-      auto funcType = LLVM::LLVMFunctionType::get(type_void, argTypes, false);
-
-      auto wrapperFunc = LLVM::LLVMFuncOp::create(rewriter, op.getLoc(),
-                                                  wrapper_name, funcType);
-      markCommWrapper(wrapperFunc);
-
-      Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
-      rewriter.setInsertionPointToStart(entryBlock);
-
-      Value count =
-          LLVM::ConstantOp::create(rewriter, op.getLoc(), type_i32,
-                                   rewriter.getI32IntegerAttr(num_requests))
-              .getResult();
-
-      Value array_of_requests =
-          LLVM::AllocaOp::create(rewriter, op.getLoc(), type_ptr, type_request,
-                                 count)
-              .getResult();
-
-      for (int32_t i = 0; i < num_requests; ++i) {
-        auto request = LLVM::LoadOp::create(rewriter, op.getLoc(), type_request,
-                                            entryBlock->getArgument(i));
-        auto gep_op =
-            LLVM::GEPOp::create(rewriter, op.getLoc(), type_ptr, type_request,
-                                array_of_requests, ValueRange{});
-        gep_op.setRawConstantIndices({i});
-        LLVM::StoreOp::create(rewriter, op.getLoc(), request,
-                              gep_op.getResult());
+    jit.body([&](JITCallOpBodyBuilder &body) {
+      body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value count = body.imm(type_i32, num_requests);
+      Value array_of_requests = LLVM::AllocaOp::create(
+          body, op.getLoc(), type_ptr, type_request, count);
+      for (auto [i, request] : llvm::enumerate(requests)) {
+        Value request_val = body.load(request);
+        Value slot = LLVM::GEPOp::create(
+            body, op.getLoc(), type_ptr, type_request, array_of_requests,
+            ArrayRef<LLVM::GEPArg>{static_cast<int32_t>(i)});
+        LLVM::StoreOp::create(body, op.getLoc(), request_val, slot);
       }
 
-      Value status_ptr = createMpiPtrConstant(rewriter, op.getLoc(),
-                                              statuses_ignore_val.get());
-
+      // we are ignoring `MPI_Status` argument for now
+      Value status_ptr =
+          createMpiPtrConstant(body, op.getLoc(), statuses_ignore_val.get());
       // TODO error checking: currently, we ignore the int return code
-      LLVM::CallOp::create(rewriter, op.getLoc(), TypeRange{type_i32},
-                           SymbolRefAttr::get(context, function_name),
-                           ValueRange{count, array_of_requests, status_ptr});
+      body.call(function_name, {count, array_of_requests, status_ptr},
+                type_i32);
 
       // report each buffer as read and written, as in `MPI_Wait`
-      for (int32_t i = 0; i < num_requests; ++i)
+      for (JITOperand buffer : buffers)
         LLVM::InlineAsmOp::create(
-            rewriter, op.getLoc(), /*resultTypes=*/TypeRange(),
-            /*operands=*/ValueRange{entryBlock->getArgument(num_requests + i)},
-            /*asm_string=*/"", /*constraints=*/"r,~{memory}",
-            /*has_side_effects=*/true, /*is_align_stack=*/false,
-            LLVM::TailCallKind::None, /*convergent=*/false,
-            /*asm_dialect=*/LLVM::AsmDialectAttr(),
+            body, op.getLoc(), /*resultTypes=*/TypeRange(),
+            /*operands=*/ValueRange{body.arg(buffer)}, /*asm_string=*/"",
+            /*constraints=*/"r,~{memory}", /*has_side_effects=*/true,
+            /*is_align_stack=*/false, LLVM::TailCallKind::None,
+            /*convergent=*/false, /*asm_dialect=*/LLVM::AsmDialectAttr(),
             /*operand_attrs=*/ArrayAttr());
+    });
 
-      LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
-    }
-
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(function_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType = LLVM::LLVMFunctionType::get(
-          type_i32, {type_i32, type_ptr, type_ptr}, false);
-
-      LLVM::LLVMFuncOp::create(rewriter, op.getLoc(), function_name, funcType,
-                               LLVM::Linkage::External);
-    }
-
-    SmallVector<Value> operands;
-    llvm::append_range(operands, adaptor.getRequests());
-    llvm::append_range(operands, adaptor.getBuffers());
-
-    SmallVector<Attribute> aliases;
-    for (int64_t i = 0; i < num_requests; ++i) {
-      SmallVector<int64_t> outputTupleIndices;
-      if (num_requests > 1)
-        outputTupleIndices.push_back(i);
-      aliases.push_back(stablehlo::OutputOperandAliasAttr::get(
-          context, outputTupleIndices, num_requests + i, {}));
-    }
-
-    auto jitOp = mlir::enzymexla::JITCallOp::create(
-        rewriter, op.getLoc(), TypeRange(adaptor.getBuffers().getTypes()),
-        mlir::FlatSymbolRefAttr::get(context, wrapper_name), operands,
-        /*backend_config=*/rewriter.getStringAttr(""),
-        /*operand_layouts=*/nullptr,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
-        /*xla_side_effect_free=*/nullptr);
-    jitOp->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
-    rewriter.replaceOp(op, jitOp.getResults());
+    rewriter.replaceOp(op, jit.create());
 
     return success();
   }
@@ -1466,104 +700,14 @@ struct LowerCommMpiAllreduceOpToJIT
   LogicalResult
   matchAndRewrite(comm::MpiAllreduceOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto context = op->getContext();
-
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto type_ptr = LLVM::LLVMPointerType::get(context);
-    auto type_void = LLVM::LLVMVoidType::get(context);
-    auto type_i32 = IntegerType::get(context, 32);
-    auto type_i64 = IntegerType::get(context, 64);
-    auto type_tensor_i32 = RankedTensorType::get({}, type_i32);
-    auto type_tensor_i64 = RankedTensorType::get({}, type_i64);
-
     std::string function_name = "MPI_Allreduce";
-    std::string wrapper_name = "enzymexla_jitwrap_" + function_name;
+    auto type_i32 = rewriter.getI32Type();
+    auto type_i64 = rewriter.getI64Type();
+    auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
 
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType = LLVM::LLVMFunctionType::get(
-          type_void,
-          {type_ptr, type_ptr, type_ptr, type_ptr, type_ptr, type_ptr}, false);
-
-      auto wrapperFunc = LLVM::LLVMFuncOp::create(rewriter, op.getLoc(),
-                                                  wrapper_name, funcType);
-      markCommWrapper(wrapperFunc);
-
-      Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
-      rewriter.setInsertionPointToStart(entryBlock);
-
-      // Add function-level memory effects attribute
-      // auto memoryEffectsAttr = rewriter.getArrayAttr(
-      //     {rewriter.getStringAttr("read"), rewriter.getStringAttr("write"),
-      //      rewriter.getStringAttr("allocate"),
-      //      rewriter.getStringAttr("free")});
-      // wrapperFunc->setAttr("enzymexla.memory_effects", memoryEffectsAttr);
-
-      // Add argument-level memory effects attribute
-      // wrapperFunc.setArgAttr(0, "enzymexla.memory_effects",
-      // memoryEffectsAttr);
-
-      Value arg_sendbuf_ptr = entryBlock->getArgument(0);
-      Value arg_recvbuf_ptr = entryBlock->getArgument(1);
-      Value arg_count_ptr = entryBlock->getArgument(2);
-      Value arg_datatype_ptr = entryBlock->getArgument(3);
-      Value arg_op_ptr = entryBlock->getArgument(4);
-      Value arg_comm_ptr = entryBlock->getArgument(5);
-
-      Value count =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_count_ptr)
-              .getResult();
-      Value datatype = LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr,
-                                            arg_datatype_ptr)
-                           .getResult();
-      Value op_val =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr, arg_op_ptr)
-              .getResult();
-      Value comm =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr, arg_comm_ptr)
-              .getResult();
-
-      // TODO error checking: currently, we ignore the int return code
-      LLVM::CallOp::create(rewriter, op.getLoc(), TypeRange{type_i32},
-                           SymbolRefAttr::get(context, function_name),
-                           ValueRange{arg_sendbuf_ptr, arg_recvbuf_ptr, count,
-                                      datatype, op_val, comm});
-
-      LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
-    }
-
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(function_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType = LLVM::LLVMFunctionType::get(
-          type_i32,
-          {type_ptr, type_ptr, type_i32, type_ptr, type_ptr, type_ptr}, false);
-
-      LLVM::LLVMFuncOp::create(rewriter, op.getLoc(), function_name, funcType,
-                               LLVM::Linkage::External);
-    }
-
-    if (!op.getResult().getType().hasStaticShape()) {
+    auto type_buffer = cast<RankedTensorType>(op.getResult().getType());
+    if (!type_buffer.hasStaticShape())
       return op.emitOpError("dynamic buffer shape is not supported");
-    }
-
-    auto sendbuf = adaptor.getSendbuf();
-    auto type_buffer = op.getResult().getType();
-    auto len = std::reduce(type_buffer.getShape().begin(),
-                           type_buffer.getShape().end(), 1,
-                           std::multiplies<int64_t>());
-    auto recvbuf_placeholder = rewriter.create<stablehlo::ConstantOp>(
-        op.getLoc(), type_buffer, cast<ElementsAttr>(makeAttr(type_buffer, 0)));
-
-    auto count = rewriter.create<stablehlo::ConstantOp>(
-        op.getLoc(), type_tensor_i32,
-        cast<ElementsAttr>(
-            makeAttr(type_tensor_i32, static_cast<int32_t>(len))));
-
-    auto comm = adaptor.getComm();
 
     // TODO can we pass `datatype` and `op` as attribute?
     auto datatype_name =
@@ -1573,40 +717,36 @@ struct LowerCommMpiAllreduceOpToJIT
     if (auto err = datatype_val.takeError())
       return op.emitOpError(toString(std::move(err)));
 
-    Value datatype = rewriter.create<stablehlo::ConstantOp>(
-        op.getLoc(), type_tensor_i64,
-        cast<ElementsAttr>(makeAttr(
-            type_tensor_i64, reinterpret_cast<int64_t>(datatype_val.get()))));
-
     auto mpi_op_name =
         comm::stringifyMpiOpEnum(adaptor.getReduceOp().getValue());
     auto mpi_op_val = lookupSymbol(mpi_op_name.data());
     if (auto err = mpi_op_val.takeError())
       return op.emitOpError(toString(std::move(err)));
 
-    Value mpi_op = rewriter.create<stablehlo::ConstantOp>(
-        op.getLoc(), type_tensor_i64,
-        cast<ElementsAttr>(makeAttr(
-            type_tensor_i64, reinterpret_cast<int64_t>(mpi_op_val.get()))));
-
-    auto aliases =
-        rewriter.getArrayAttr({stablehlo::OutputOperandAliasAttr::get(
-            context,
-            /*outputTupleIndices=*/ArrayRef<int64_t>{},
-            /*operandIndex=*/1,
-            /*operandTupleIndices=*/ArrayRef<int64_t>{})});
-
     // TODO revise if it is side effect free
-    replaceWithOrderedJITCall(
-        rewriter, op, type_buffer,
-        mlir::FlatSymbolRefAttr::get(context, wrapper_name),
-        ValueRange{sendbuf, recvbuf_placeholder, count, datatype, mpi_op, comm},
-        /*backend_config=*/rewriter.getStringAttr(""),
-        /*operand_layouts=*/nullptr,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/aliases,
-        /*xla_side_effect_free=*/nullptr);
+    JITCallOpBuilder jit(rewriter, op.getLoc(),
+                         "enzymexla_jitwrap_" + function_name);
+    jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
+    JITOperand sendbuf = jit.in(adaptor.getSendbuf());
+    JITOperand recvbuf = jit.out(type_buffer, 0);
+    JITOperand count = jit.constant(type_i32, type_buffer.getNumElements());
+    JITOperand datatype =
+        jit.constant(type_i64, reinterpret_cast<int64_t>(datatype_val.get()));
+    JITOperand mpi_op =
+        jit.constant(type_i64, reinterpret_cast<int64_t>(mpi_op_val.get()));
+    JITOperand comm = jit.in(adaptor.getComm());
+
+    jit.body([&](JITCallOpBodyBuilder &body) {
+      body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      // TODO error checking: currently, we ignore the int return code
+      body.call(function_name,
+                {sendbuf, recvbuf, body.load(count),
+                 body.load(datatype, type_ptr), body.load(mpi_op, type_ptr),
+                 body.load(comm, type_ptr)},
+                type_i32);
+    });
+
+    rewriter.replaceOp(op, jit.create());
 
     return success();
   }
@@ -1620,107 +760,16 @@ struct LowerCommMpiReduceOpToJIT
   LogicalResult
   matchAndRewrite(comm::MpiReduceOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto context = op->getContext();
-
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto type_ptr = LLVM::LLVMPointerType::get(context);
-    auto type_void = LLVM::LLVMVoidType::get(context);
-    auto type_i32 = IntegerType::get(context, 32);
-    auto type_i64 = IntegerType::get(context, 64);
-    auto type_tensor_i32 = RankedTensorType::get({}, type_i32);
-    auto type_tensor_i64 = RankedTensorType::get({}, type_i64);
-
     std::string function_name = "MPI_Reduce";
-    std::string wrapper_name = "enzymexla_jitwrap_" + function_name;
+    auto type_i32 = rewriter.getI32Type();
+    auto type_i64 = rewriter.getI64Type();
+    auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
 
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType =
-          LLVM::LLVMFunctionType::get(type_void,
-                                      {type_ptr, type_ptr, type_ptr, type_ptr,
-                                       type_ptr, type_ptr, type_ptr},
-                                      false);
-
-      auto wrapperFunc = LLVM::LLVMFuncOp::create(rewriter, op.getLoc(),
-                                                  wrapper_name, funcType);
-      markCommWrapper(wrapperFunc);
-
-      Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
-      rewriter.setInsertionPointToStart(entryBlock);
-
-      Value arg_sendbuf_ptr = entryBlock->getArgument(0);
-      Value arg_recvbuf_ptr = entryBlock->getArgument(1);
-      Value arg_count_ptr = entryBlock->getArgument(2);
-      Value arg_datatype_ptr = entryBlock->getArgument(3);
-      Value arg_op_ptr = entryBlock->getArgument(4);
-      Value arg_root_ptr = entryBlock->getArgument(5);
-      Value arg_comm_ptr = entryBlock->getArgument(6);
-
-      Value count =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_count_ptr)
-              .getResult();
-      Value datatype = LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr,
-                                            arg_datatype_ptr)
-                           .getResult();
-      Value op_val =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr, arg_op_ptr)
-              .getResult();
-      Value root =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_root_ptr)
-              .getResult();
-      Value comm =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr, arg_comm_ptr)
-              .getResult();
-
-      // TODO error checking: currently, we ignore the int return code
-      LLVM::CallOp::create(rewriter, op.getLoc(), TypeRange{type_i32},
-                           SymbolRefAttr::get(context, function_name),
-                           ValueRange{arg_sendbuf_ptr, arg_recvbuf_ptr, count,
-                                      datatype, op_val, root, comm});
-
-      LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
-    }
-
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(function_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType =
-          LLVM::LLVMFunctionType::get(type_i32,
-                                      {type_ptr, type_ptr, type_i32, type_ptr,
-                                       type_ptr, type_i32, type_ptr},
-                                      false);
-
-      LLVM::LLVMFuncOp::create(rewriter, op.getLoc(), function_name, funcType,
-                               LLVM::Linkage::External);
-    }
-
-    if (!op.getResult().getType().hasStaticShape()) {
+    auto type_buffer = cast<RankedTensorType>(op.getResult().getType());
+    if (!type_buffer.hasStaticShape())
       return op.emitOpError("dynamic buffer shape is not supported");
-    }
 
-    auto sendbuf = adaptor.getSendbuf();
-    auto type_buffer = op.getResult().getType();
-    auto len = std::reduce(type_buffer.getShape().begin(),
-                           type_buffer.getShape().end(), 1,
-                           std::multiplies<int64_t>());
-
-    // `MPI_Reduce` only writes `recvbuf` on `root`, so the other ranks keep
-    // these zeros
-    auto recvbuf_placeholder = stablehlo::ConstantOp::create(
-        rewriter, op.getLoc(), type_buffer,
-        cast<ElementsAttr>(makeAttr(type_buffer, 0)));
-
-    auto count = stablehlo::ConstantOp::create(
-        rewriter, op.getLoc(), type_tensor_i32,
-        cast<ElementsAttr>(
-            makeAttr(type_tensor_i32, static_cast<int32_t>(len))));
-
-    auto root = adaptor.getRoot();
-    auto comm = adaptor.getComm();
-
+    // TODO can we pass `datatype` and `op` as attribute?
     auto datatype_name =
         convertMlirTypeToMpiDatatypeName(type_buffer.getElementType(),
                                          /*allow_cast=*/false);
@@ -1728,40 +777,38 @@ struct LowerCommMpiReduceOpToJIT
     if (auto err = datatype_val.takeError())
       return op.emitOpError(toString(std::move(err)));
 
-    Value datatype = stablehlo::ConstantOp::create(
-        rewriter, op.getLoc(), type_tensor_i64,
-        cast<ElementsAttr>(makeAttr(
-            type_tensor_i64, reinterpret_cast<int64_t>(datatype_val.get()))));
-
     auto mpi_op_name =
         comm::stringifyMpiOpEnum(adaptor.getReduceOp().getValue());
     auto mpi_op_val = lookupSymbol(mpi_op_name.data());
     if (auto err = mpi_op_val.takeError())
       return op.emitOpError(toString(std::move(err)));
 
-    Value mpi_op = stablehlo::ConstantOp::create(
-        rewriter, op.getLoc(), type_tensor_i64,
-        cast<ElementsAttr>(makeAttr(
-            type_tensor_i64, reinterpret_cast<int64_t>(mpi_op_val.get()))));
+    JITCallOpBuilder jit(rewriter, op.getLoc(),
+                         "enzymexla_jitwrap_" + function_name);
+    jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
+    JITOperand sendbuf = jit.in(adaptor.getSendbuf());
+    // `MPI_Reduce` only writes `recvbuf` on `root`, so the other ranks keep
+    // these zeros
+    JITOperand recvbuf = jit.out(type_buffer, 0);
+    JITOperand count = jit.constant(type_i32, type_buffer.getNumElements());
+    JITOperand datatype =
+        jit.constant(type_i64, reinterpret_cast<int64_t>(datatype_val.get()));
+    JITOperand mpi_op =
+        jit.constant(type_i64, reinterpret_cast<int64_t>(mpi_op_val.get()));
+    JITOperand root = jit.in(adaptor.getRoot());
+    JITOperand comm = jit.in(adaptor.getComm());
 
-    auto aliases =
-        rewriter.getArrayAttr({stablehlo::OutputOperandAliasAttr::get(
-            context,
-            /*outputTupleIndices=*/ArrayRef<int64_t>{},
-            /*operandIndex=*/1,
-            /*operandTupleIndices=*/ArrayRef<int64_t>{})});
+    jit.body([&](JITCallOpBodyBuilder &body) {
+      body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      // TODO error checking: currently, we ignore the int return code
+      body.call(function_name,
+                {sendbuf, recvbuf, body.load(count),
+                 body.load(datatype, type_ptr), body.load(mpi_op, type_ptr),
+                 body.load(root), body.load(comm, type_ptr)},
+                type_i32);
+    });
 
-    replaceWithOrderedJITCall(
-        rewriter, op, type_buffer,
-        mlir::FlatSymbolRefAttr::get(context, wrapper_name),
-        ValueRange{sendbuf, recvbuf_placeholder, count, datatype, mpi_op, root,
-                   comm},
-        /*backend_config=*/rewriter.getStringAttr(""),
-        /*operand_layouts=*/nullptr,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/aliases,
-        /*xla_side_effect_free=*/nullptr);
+    rewriter.replaceOp(op, jit.create());
 
     return success();
   }
@@ -1773,100 +820,14 @@ struct LowerCommMpiBcastOpToJIT : public OpConversionPattern<comm::MpiBcastOp> {
   LogicalResult
   matchAndRewrite(comm::MpiBcastOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto context = op->getContext();
-
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto type_ptr = LLVM::LLVMPointerType::get(context);
-    auto type_void = LLVM::LLVMVoidType::get(context);
-    auto type_i32 = IntegerType::get(context, 32);
-    auto type_i64 = IntegerType::get(context, 64);
-    auto type_tensor_i32 = RankedTensorType::get({}, type_i32);
-    auto type_tensor_i64 = RankedTensorType::get({}, type_i64);
-
     std::string function_name = "MPI_Bcast";
-    std::string wrapper_name = "enzymexla_jitwrap_" + function_name;
+    auto type_i32 = rewriter.getI32Type();
+    auto type_i64 = rewriter.getI64Type();
+    auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
 
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType = LLVM::LLVMFunctionType::get(
-          type_void, {type_ptr, type_ptr, type_ptr, type_ptr, type_ptr}, false);
-
-      auto wrapperFunc = LLVM::LLVMFuncOp::create(rewriter, op.getLoc(),
-                                                  wrapper_name, funcType);
-      markCommWrapper(wrapperFunc);
-
-      Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
-      rewriter.setInsertionPointToStart(entryBlock);
-
-      // Add function-level memory effects attribute
-      // auto memoryEffectsAttr = rewriter.getArrayAttr(
-      //     {rewriter.getStringAttr("read"), rewriter.getStringAttr("write"),
-      //      rewriter.getStringAttr("allocate"),
-      //      rewriter.getStringAttr("free")});
-      // wrapperFunc->setAttr("enzymexla.memory_effects", memoryEffectsAttr);
-
-      // Add argument-level memory effects attribute
-      // wrapperFunc.setArgAttr(0, "enzymexla.memory_effects",
-      // memoryEffectsAttr);
-
-      Value arg_buffer_ptr = entryBlock->getArgument(0);
-      Value arg_count_ptr = entryBlock->getArgument(1);
-      Value arg_datatype_ptr = entryBlock->getArgument(2);
-      Value arg_root_ptr = entryBlock->getArgument(3);
-      Value arg_comm_ptr = entryBlock->getArgument(4);
-
-      Value count =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_count_ptr)
-              .getResult();
-      Value datatype = LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr,
-                                            arg_datatype_ptr)
-                           .getResult();
-      Value root =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_root_ptr)
-              .getResult();
-      Value comm =
-          LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr, arg_comm_ptr)
-              .getResult();
-
-      // TODO error checking: currently, we ignore the int return code
-      LLVM::CallOp::create(
-          rewriter, op.getLoc(), TypeRange{type_i32},
-          SymbolRefAttr::get(context, function_name),
-          ValueRange{arg_buffer_ptr, count, datatype, root, comm});
-
-      LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
-    }
-
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(function_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto funcType = LLVM::LLVMFunctionType::get(
-          type_i32, {type_ptr, type_i32, type_ptr, type_i32, type_ptr}, false);
-
-      LLVM::LLVMFuncOp::create(rewriter, op.getLoc(), function_name, funcType,
-                               LLVM::Linkage::External);
-    }
-
-    if (!op.getResult().getType().hasStaticShape()) {
+    auto type_buffer = cast<RankedTensorType>(op.getResult().getType());
+    if (!type_buffer.hasStaticShape())
       return op.emitOpError("dynamic buffer shape is not supported");
-    }
-
-    auto buffer = adaptor.getInBuffer();
-    auto type_buffer = op.getResult().getType();
-
-    auto len = std::reduce(type_buffer.getShape().begin(),
-                           type_buffer.getShape().end(), 1,
-                           std::multiplies<int64_t>());
-    auto count = rewriter.create<stablehlo::ConstantOp>(
-        op.getLoc(), type_tensor_i32,
-        cast<ElementsAttr>(
-            makeAttr(type_tensor_i32, static_cast<int32_t>(len))));
-
-    auto root = adaptor.getRoot();
-    auto comm = adaptor.getComm();
 
     // TODO can we pass `datatype` as attribute?
     auto datatype_name =
@@ -1876,29 +837,27 @@ struct LowerCommMpiBcastOpToJIT : public OpConversionPattern<comm::MpiBcastOp> {
     if (auto err = datatype_val.takeError())
       return op.emitOpError(toString(std::move(err)));
 
-    Value datatype = rewriter.create<stablehlo::ConstantOp>(
-        op.getLoc(), type_tensor_i64,
-        cast<ElementsAttr>(makeAttr(
-            type_tensor_i64, reinterpret_cast<int64_t>(datatype_val.get()))));
-
-    auto aliases =
-        rewriter.getArrayAttr({stablehlo::OutputOperandAliasAttr::get(
-            context,
-            /*outputTupleIndices=*/ArrayRef<int64_t>{},
-            /*operandIndex=*/0,
-            /*operandTupleIndices=*/ArrayRef<int64_t>{})});
-
     // TODO revise if it is side effect free
-    replaceWithOrderedJITCall(
-        rewriter, op, type_buffer,
-        mlir::FlatSymbolRefAttr::get(context, wrapper_name),
-        ValueRange{buffer, count, datatype, root, comm},
-        /*backend_config=*/rewriter.getStringAttr(""),
-        /*operand_layouts=*/nullptr,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/aliases,
-        /*xla_side_effect_free=*/nullptr);
+    JITCallOpBuilder jit(rewriter, op.getLoc(),
+                         "enzymexla_jitwrap_" + function_name);
+    jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
+    JITOperand buffer = jit.inout(adaptor.getInBuffer());
+    JITOperand count = jit.constant(type_i32, type_buffer.getNumElements());
+    JITOperand datatype =
+        jit.constant(type_i64, reinterpret_cast<int64_t>(datatype_val.get()));
+    JITOperand root = jit.in(adaptor.getRoot());
+    JITOperand comm = jit.in(adaptor.getComm());
+
+    jit.body([&](JITCallOpBodyBuilder &body) {
+      body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      // TODO error checking: currently, we ignore the int return code
+      body.call(function_name,
+                {buffer, body.load(count), body.load(datatype, type_ptr),
+                 body.load(root), body.load(comm, type_ptr)},
+                type_i32);
+    });
+
+    rewriter.replaceOp(op, jit.create());
 
     return success();
   }
@@ -1928,55 +887,43 @@ struct LowerCommNcclGetCommWorldOpToJIT
   }
 };
 
-// Declares the CUDA driver functions `cuMemcpyAsync` and `cuStreamSynchronize`
-// in the module, if not already declared.
-static void declareCudaDriverFunctions(ConversionPatternRewriter &rewriter,
-                                       ModuleOp moduleOp, Location loc) {
-  auto context = moduleOp.getContext();
-  auto type_ptr = LLVM::LLVMPointerType::get(context);
-  auto type_i32 = IntegerType::get(context, 32);
-  auto type_size_t = IntegerType::get(context, sizeof(size_t) * 8);
-
-  OpBuilder::InsertionGuard guard(rewriter);
-  rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-  if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>("cuMemcpyAsync")) {
-    auto funcType = LLVM::LLVMFunctionType::get(
-        type_i32, {type_ptr, type_ptr, type_size_t, type_ptr}, false);
-    LLVM::LLVMFuncOp::create(rewriter, loc, "cuMemcpyAsync", funcType,
-                             LLVM::Linkage::External);
-  }
-
-  if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>("cuStreamSynchronize")) {
-    auto funcType = LLVM::LLVMFunctionType::get(type_i32, {type_ptr}, false);
-    LLVM::LLVMFuncOp::create(rewriter, loc, "cuStreamSynchronize", funcType,
-                             LLVM::Linkage::External);
-  }
-}
-
-// Emits a `cuMemcpyAsync` of `size` bytes from `src` to `dst` on `stream`.
-static void emitCuMemcpyAsync(ConversionPatternRewriter &rewriter, Location loc,
-                              Value dst, Value src, size_t size, Value stream) {
-  auto context = rewriter.getContext();
-  auto type_i32 = IntegerType::get(context, 32);
-  auto type_size_t = IntegerType::get(context, sizeof(size_t) * 8);
-  Value bytes =
-      LLVM::ConstantOp::create(rewriter, loc, type_size_t,
-                               rewriter.getIntegerAttr(type_size_t, size))
-          .getResult();
+// Copies `size` bytes from `src` to `dst` with `cuMemcpyAsync` on `stream`.
+static void emitCuMemcpyAsync(JITCallOpBodyBuilder &body, Value dst, Value src,
+                              size_t size, Value stream) {
+  auto type_size_t = body.getIntegerType(sizeof(size_t) * 8);
   // TODO error checking: currently, we ignore the int return code
-  LLVM::CallOp::create(rewriter, loc, TypeRange{type_i32},
-                       SymbolRefAttr::get(context, "cuMemcpyAsync"),
-                       ValueRange{dst, src, bytes, stream});
+  body.call("cuMemcpyAsync", {dst, src, body.imm(type_size_t, size), stream},
+            body.getI32Type());
 }
 
-// Emits a `cuStreamSynchronize` of `stream`.
-static void emitCuStreamSynchronize(ConversionPatternRewriter &rewriter,
-                                    Location loc, Value stream) {
-  auto context = rewriter.getContext();
-  LLVM::CallOp::create(rewriter, loc, TypeRange{IntegerType::get(context, 32)},
-                       SymbolRefAttr::get(context, "cuStreamSynchronize"),
-                       ValueRange{stream});
+// Copies the scalars `operands` from device to host memory, and returns their
+// values, loaded with the given types. NCCL takes them by value.
+static SmallVector<Value>
+loadDeviceScalars(JITCallOpBodyBuilder &body, Location loc,
+                  ArrayRef<std::pair<JITOperand, Type>> operands,
+                  Value stream) {
+  auto type_ptr = LLVM::LLVMPointerType::get(body.getContext());
+  Value one = body.imm(body.getI32Type(), 1);
+
+  SmallVector<Value> host_ptrs;
+  for (auto [operand, type] : operands)
+    host_ptrs.push_back(LLVM::AllocaOp::create(body, loc, type_ptr, type, one));
+
+  for (auto [entry, host_ptr] : llvm::zip_equal(operands, host_ptrs)) {
+    Type type = entry.second;
+    size_t size = isa<LLVM::LLVMPointerType>(type)
+                      ? sizeof(void *)
+                      : type.getIntOrFloatBitWidth() / 8;
+    emitCuMemcpyAsync(body, host_ptr, body.arg(entry.first), size, stream);
+  }
+
+  // the host scalars must be ready before they are loaded
+  body.call("cuStreamSynchronize", {stream}, body.getI32Type());
+
+  SmallVector<Value> values;
+  for (auto [entry, host_ptr] : llvm::zip_equal(operands, host_ptrs))
+    values.push_back(LLVM::LoadOp::create(body, loc, entry.second, host_ptr));
+  return values;
 }
 
 // Lowers an op that queries an `int` property of an NCCL communicator, such as
@@ -1984,97 +931,38 @@ static void emitCuStreamSynchronize(ConversionPatternRewriter &rewriter,
 static LogicalResult lowerNcclCommQuery(Operation *op, Value comm,
                                         StringRef functionName,
                                         ConversionPatternRewriter &rewriter) {
-  auto context = op->getContext();
   auto loc = op->getLoc();
-  auto moduleOp = op->getParentOfType<ModuleOp>();
-  auto type_ptr = LLVM::LLVMPointerType::get(context);
-  auto type_i32 = IntegerType::get(context, 32);
-  auto type_tensor_i32 = RankedTensorType::get({}, type_i32);
-  auto type_nccl_result = IntegerType::get(context, sizeof(ncclResult_t) * 8);
+  auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
+  auto type_i32 = rewriter.getI32Type();
+  auto type_nccl_result = rewriter.getIntegerType(sizeof(ncclResult_t) * 8);
 
-  std::string wrapper_name = "enzymexla_jitwrap_" + functionName.str();
+  JITCallOpBuilder jit(rewriter, loc, "enzymexla_jitwrap_" + functionName.str(),
+                       /*sideEffectFree=*/true);
+  JITOperand comm_operand = jit.in(comm);
+  JITOperand result = jit.out(RankedTensorType::get({}, type_i32), -1);
 
-  declareCudaDriverFunctions(rewriter, moduleOp, loc);
-  if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(functionName)) {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPointToStart(moduleOp.getBody());
-    auto funcType = LLVM::LLVMFunctionType::get(type_nccl_result,
-                                                {type_ptr, type_ptr}, false);
-    LLVM::LLVMFuncOp::create(rewriter, loc, functionName, funcType,
-                             LLVM::Linkage::External);
-  }
-
-  if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name)) {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-    auto funcType = LLVM::LLVMFunctionType::get(
-        LLVM::LLVMVoidType::get(context), {type_ptr, type_ptr}, false);
-    auto wrapperFunc =
-        LLVM::LLVMFuncOp::create(rewriter, loc, wrapper_name, funcType);
-    markCommWrapper(wrapperFunc);
-
-    Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
-    rewriter.setInsertionPointToStart(entryBlock);
-
-    Value arg_comm_ptr = entryBlock->getArgument(0);
-    Value arg_result_ptr = entryBlock->getArgument(1);
-    Value stream =
-        enzymexla::GetStreamOp::create(rewriter, loc, type_ptr).getResult();
-
-    Value one = LLVM::ConstantOp::create(rewriter, loc, type_i32,
-                                         rewriter.getI32IntegerAttr(1))
-                    .getResult();
-    Value host_comm_ptr =
-        LLVM::AllocaOp::create(rewriter, loc, type_ptr, type_ptr, one)
-            .getResult();
-    Value host_result_ptr =
-        LLVM::AllocaOp::create(rewriter, loc, type_ptr, type_i32, one)
-            .getResult();
-
-    // The comm must be on the host before it is passed by value to NCCL.
-    emitCuMemcpyAsync(rewriter, loc, host_comm_ptr, arg_comm_ptr,
-                      sizeof(void *), stream);
-    emitCuStreamSynchronize(rewriter, loc, stream);
+  jit.body([&](JITCallOpBodyBuilder &body) {
+    body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+    Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
+    Value host_result_ptr = LLVM::AllocaOp::create(
+        body, loc, type_ptr, type_i32, body.imm(type_i32, 1));
     Value host_comm =
-        LLVM::LoadOp::create(rewriter, loc, type_ptr, host_comm_ptr)
-            .getResult();
+        loadDeviceScalars(body, loc, {{comm_operand, type_ptr}}, stream)
+            .front();
 
     // TODO error checking: currently, we ignore the int return code
-    LLVM::CallOp::create(rewriter, loc, TypeRange{type_nccl_result},
-                         SymbolRefAttr::get(context, functionName),
-                         ValueRange{host_comm, host_result_ptr});
+    body.call(functionName, {host_comm, host_result_ptr}, type_nccl_result);
 
     // TODO this is pretty silly - need to copy from host back to device,
     // even though the rank is something you would only ever want on the host.
     // NOTE: No synchronization needed: an async copy from pageable host memory
     // stages the source before returning, so `host_result_ptr` may go out of
     // scope.
-    emitCuMemcpyAsync(rewriter, loc, arg_result_ptr, host_result_ptr,
-                      sizeof(int32_t), stream);
+    emitCuMemcpyAsync(body, body.arg(result), host_result_ptr, sizeof(int32_t),
+                      stream);
+  });
 
-    LLVM::ReturnOp::create(rewriter, loc, ValueRange{});
-  }
-
-  auto result_placeholder = stablehlo::ConstantOp::create(
-      rewriter, loc, type_tensor_i32,
-      DenseIntElementsAttr::get(type_tensor_i32, ArrayRef<int32_t>{-1}));
-
-  auto aliases = rewriter.getArrayAttr({stablehlo::OutputOperandAliasAttr::get(
-      context,
-      /*outputTupleIndices=*/ArrayRef<int64_t>{},
-      /*operandIndex=*/1,
-      /*operandTupleIndices=*/ArrayRef<int64_t>{})});
-
-  rewriter.replaceOpWithNewOp<enzymexla::JITCallOp>(
-      op, type_tensor_i32, FlatSymbolRefAttr::get(context, wrapper_name),
-      ValueRange{comm, result_placeholder},
-      /*backend_config=*/rewriter.getStringAttr(""),
-      /*operand_layouts=*/nullptr,
-      /*arg_attrs=*/nullptr,
-      /*res_attrs=*/nullptr,
-      /*output_operand_aliases=*/aliases,
-      /*xla_side_effect_free=*/rewriter.getUnitAttr());
+  rewriter.replaceOp(op, jit.create());
   return success();
 }
 
@@ -2101,208 +989,88 @@ struct LowerCommNcclCommCountOpToJIT
   }
 };
 
-// Declares `functionName` (`ncclSend`, `ncclRecv`, `ncclGroupStart`, or
-// `ncclGroupEnd`), plus the CUDA driver functions, in the module, if not
-// already declared.
-static void declareNcclFunctions(ConversionPatternRewriter &rewriter,
-                                 ModuleOp moduleOp, Location loc,
-                                 StringRef functionName) {
-  auto context = moduleOp.getContext();
-  auto type_ptr = LLVM::LLVMPointerType::get(context);
-  auto type_i32 = IntegerType::get(context, 32);
-  auto type_size_t = IntegerType::get(context, sizeof(size_t) * 8);
-  auto type_nccl_result = IntegerType::get(context, sizeof(ncclResult_t) * 8);
-  auto type_nccl_datatype =
-      IntegerType::get(context, sizeof(ncclDataType_t) * 8);
+namespace {
+// Operands of an `ncclSend` or `ncclRecv`, given by `functionName`.
+struct NcclSendRecvOperands {
+  StringRef functionName;
+  JITOperand buffer, count, datatype, peer, comm;
+};
+} // namespace
 
-  declareCudaDriverFunctions(rewriter, moduleOp, loc);
-
-  OpBuilder::InsertionGuard guard(rewriter);
-  rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-  if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(functionName)) {
-    bool isGroupCall =
-        functionName == "ncclGroupStart" || functionName == "ncclGroupEnd";
-    auto funcType =
-        isGroupCall ? LLVM::LLVMFunctionType::get(type_nccl_result, {}, false)
-                    : LLVM::LLVMFunctionType::get(type_nccl_result,
-                                                  {type_ptr, type_size_t,
-                                                   type_nccl_datatype, type_i32,
-                                                   type_ptr, type_ptr},
-                                                  false);
-    LLVM::LLVMFuncOp::create(rewriter, loc, functionName, funcType,
-                             LLVM::Linkage::External);
-  }
-}
-
-// Emits, at the current insertion point inside a JIT wrapper, calls to
-// `ncclSend`/`ncclRecv` (given by `functionNames`), wrapped in
-// `ncclGroupStart`/`ncclGroupEnd` if `group` is set. `argPtrs` holds five
-// wrapper arguments per call: buffer, count, datatype, peer, and comm.
-static void emitNcclSendRecvCalls(ConversionPatternRewriter &rewriter,
-                                  Location loc,
-                                  ArrayRef<StringRef> functionNames,
-                                  ValueRange argPtrs, Value stream,
-                                  bool group) {
-  assert(argPtrs.size() == 5 * functionNames.size() &&
-         "expected buffer, count, datatype, peer, and comm wrapper arguments "
-         "per call");
-  auto context = rewriter.getContext();
-  auto type_ptr = LLVM::LLVMPointerType::get(context);
-  auto type_i32 = IntegerType::get(context, 32);
-  auto type_size_t = IntegerType::get(context, sizeof(size_t) * 8);
-  auto type_nccl_result = IntegerType::get(context, sizeof(ncclResult_t) * 8);
-  auto type_nccl_datatype =
-      IntegerType::get(context, sizeof(ncclDataType_t) * 8);
-
-  struct HostArgs {
-    Value buffer_ptr, count_ptr, datatype_ptr, peer_ptr, comm_ptr;
-  };
-  SmallVector<HostArgs> hostArgs;
-
-  for (size_t i = 0; i < functionNames.size(); ++i) {
-    ValueRange args = argPtrs.slice(5 * i, 5);
-    Value arg_buffer_ptr = args[0];
-    Value arg_count_ptr = args[1];
-    Value arg_datatype_ptr = args[2];
-    Value arg_peer_ptr = args[3];
-    Value arg_comm_ptr = args[4];
-
-    // copy scalars from device to host memory
-    Value one = LLVM::ConstantOp::create(rewriter, loc, type_i32,
-                                         rewriter.getI32IntegerAttr(1))
-                    .getResult();
-    Value host_count_ptr =
-        LLVM::AllocaOp::create(rewriter, loc, type_ptr, type_size_t, one)
-            .getResult();
-    Value host_datatype_ptr =
-        LLVM::AllocaOp::create(rewriter, loc, type_ptr, type_nccl_datatype, one)
-            .getResult();
-    Value host_peer_ptr =
-        LLVM::AllocaOp::create(rewriter, loc, type_ptr, type_i32, one)
-            .getResult();
-    Value host_comm_ptr =
-        LLVM::AllocaOp::create(rewriter, loc, type_ptr, type_ptr, one)
-            .getResult();
-
-    emitCuMemcpyAsync(rewriter, loc, host_count_ptr, arg_count_ptr,
-                      sizeof(size_t), stream);
-    emitCuMemcpyAsync(rewriter, loc, host_datatype_ptr, arg_datatype_ptr,
-                      sizeof(ncclDataType_t), stream);
-    emitCuMemcpyAsync(rewriter, loc, host_peer_ptr, arg_peer_ptr,
-                      sizeof(int32_t), stream);
-    emitCuMemcpyAsync(rewriter, loc, host_comm_ptr, arg_comm_ptr,
-                      sizeof(void *), stream);
-
-    hostArgs.push_back({arg_buffer_ptr, host_count_ptr, host_datatype_ptr,
-                        host_peer_ptr, host_comm_ptr});
-  }
-
-  // Host scalars must be ready before they are passed by value to NCCL. This
-  // happens before `ncclGroupStart` so the group only contains NCCL calls.
-  emitCuStreamSynchronize(rewriter, loc, stream);
-
-  if (group)
-    LLVM::CallOp::create(rewriter, loc, TypeRange{type_nccl_result},
-                         SymbolRefAttr::get(context, "ncclGroupStart"),
-                         ValueRange{});
-
-  for (auto [functionName, args] : llvm::zip_equal(functionNames, hostArgs)) {
-    Value count =
-        LLVM::LoadOp::create(rewriter, loc, type_size_t, args.count_ptr)
-            .getResult();
-    Value datatype = LLVM::LoadOp::create(rewriter, loc, type_nccl_datatype,
-                                          args.datatype_ptr)
-                         .getResult();
-    Value peer = LLVM::LoadOp::create(rewriter, loc, type_i32, args.peer_ptr)
-                     .getResult();
-    Value comm = LLVM::LoadOp::create(rewriter, loc, type_ptr, args.comm_ptr)
-                     .getResult();
-
-    // TODO error checking: currently, we ignore the int return code
-    LLVM::CallOp::create(rewriter, loc, TypeRange{type_nccl_result},
-                         SymbolRefAttr::get(context, functionName),
-                         ValueRange{
-                             args.buffer_ptr,
-                             count,
-                             datatype,
-                             peer,
-                             comm,
-                             stream,
-                         });
-  }
-
-  if (group)
-    LLVM::CallOp::create(rewriter, loc, TypeRange{type_nccl_result},
-                         SymbolRefAttr::get(context, "ncclGroupEnd"),
-                         ValueRange{});
-}
-
-// Creates the `jit_call` operands of an `ncclSend` or `ncclRecv`: buffer,
-// count, datatype, peer, and comm.
-static FailureOr<SmallVector<Value>>
-buildNcclSendRecvOperands(Operation *op, Value buffer, Value peer, Value comm,
-                          ConversionPatternRewriter &rewriter) {
-  auto context = op->getContext();
-  auto type_size_t = IntegerType::get(context, sizeof(size_t) * 8);
-  auto type_tensor_size_t = RankedTensorType::get({}, type_size_t);
-  auto type_nccl_datatype =
-      IntegerType::get(context, sizeof(ncclDataType_t) * 8);
-  auto type_buffer = cast<RankedTensorType>(buffer.getType());
-
-  auto len =
-      std::reduce(type_buffer.getShape().begin(), type_buffer.getShape().end(),
-                  int64_t{1}, std::multiplies<int64_t>());
-  auto count = rewriter.create<stablehlo::ConstantOp>(
-      op->getLoc(), type_tensor_size_t,
-      DenseIntElementsAttr::get(type_tensor_size_t, len));
-
-  auto datatype_val =
-      convertMlirTypeToNcclDatatype(type_buffer.getElementType());
-  if (!datatype_val) {
-    auto err = datatype_val.takeError();
-    op->emitOpError(llvm::toString(std::move(err)));
+// Returns the NCCL datatype of the elements of `buffer`, or emits an error on
+// `op` if NCCL cannot communicate it.
+static FailureOr<ncclDataType_t> getNcclBufferDatatype(Operation *op,
+                                                       Value buffer) {
+  auto type_buffer = cast<ShapedType>(buffer.getType());
+  if (!type_buffer.hasStaticShape()) {
+    op->emitOpError("dynamic buffer shape is not supported");
     return failure();
   }
-  auto datatype = rewriter.create<stablehlo::ConstantOp>(
-      op->getLoc(), RankedTensorType::get({}, type_nccl_datatype),
-      DenseIntElementsAttr::get(
-          RankedTensorType::get({}, type_nccl_datatype),
-          ArrayRef<int32_t>{static_cast<int32_t>(datatype_val.get())}));
 
-  return SmallVector<Value>{buffer, count, datatype, peer, comm};
+  auto datatype = convertMlirTypeToNcclDatatype(type_buffer.getElementType());
+  if (!datatype) {
+    op->emitOpError(llvm::toString(datatype.takeError()));
+    return failure();
+  }
+  return *datatype;
 }
 
-// Creates the JIT wrapper for a single `ncclSend` or `ncclRecv`, if not
-// already created, and returns its name.
-static std::string
-getOrCreateNcclSendRecvWrapper(ConversionPatternRewriter &rewriter,
-                               ModuleOp moduleOp, Location loc,
-                               StringRef functionName) {
-  std::string wrapper_name = "enzymexla_jitwrap_" + functionName.str();
-  declareNcclFunctions(rewriter, moduleOp, loc, functionName);
-  if (moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name))
-    return wrapper_name;
+// Declares the operands of an `ncclSend` of `sendbuff`, or of an `ncclRecv` of
+// type `type_buffer` if `sendbuff` is null.
+static NcclSendRecvOperands
+addNcclSendRecvOperands(JITCallOpBuilder &jit, Value sendbuff,
+                        RankedTensorType type_buffer, ncclDataType_t datatype,
+                        Value peer, Value comm) {
+  auto *context = type_buffer.getContext();
+  auto type_size_t = IntegerType::get(context, sizeof(size_t) * 8);
+  auto type_nccl_datatype =
+      IntegerType::get(context, sizeof(ncclDataType_t) * 8);
 
-  OpBuilder::InsertionGuard guard(rewriter);
-  rewriter.setInsertionPointToStart(moduleOp.getBody());
+  NcclSendRecvOperands operands;
+  operands.functionName = sendbuff ? "ncclSend" : "ncclRecv";
+  operands.buffer = sendbuff ? jit.in(sendbuff) : jit.out(type_buffer, 0);
+  operands.count = jit.constant(type_size_t, type_buffer.getNumElements());
+  operands.datatype = jit.constant(type_nccl_datatype, datatype);
+  operands.peer = jit.in(peer);
+  operands.comm = jit.in(comm);
+  return operands;
+}
 
-  auto type_ptr = LLVM::LLVMPointerType::get(rewriter.getContext());
-  auto funcType = LLVM::LLVMFunctionType::get(
-      LLVM::LLVMVoidType::get(rewriter.getContext()),
-      SmallVector<Type>(5, type_ptr), false);
-  auto wrapperFunc =
-      LLVM::LLVMFuncOp::create(rewriter, loc, wrapper_name, funcType);
-  markCommWrapper(wrapperFunc);
+// Fills a wrapper with the given `ncclSend` and `ncclRecv` calls, wrapped in
+// `ncclGroupStart`/`ncclGroupEnd` if `group` is set.
+static void emitNcclSendRecvCalls(JITCallOpBodyBuilder &body, Location loc,
+                                  ArrayRef<NcclSendRecvOperands> calls,
+                                  bool group) {
+  auto type_ptr = LLVM::LLVMPointerType::get(body.getContext());
+  auto type_i32 = body.getI32Type();
+  auto type_size_t = body.getIntegerType(sizeof(size_t) * 8);
+  auto type_nccl_result = body.getIntegerType(sizeof(ncclResult_t) * 8);
+  auto type_nccl_datatype = body.getIntegerType(sizeof(ncclDataType_t) * 8);
 
-  Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
-  rewriter.setInsertionPointToStart(entryBlock);
-  Value stream =
-      enzymexla::GetStreamOp::create(rewriter, loc, type_ptr).getResult();
-  emitNcclSendRecvCalls(rewriter, loc, {functionName},
-                        entryBlock->getArguments(), stream, /*group=*/false);
-  LLVM::ReturnOp::create(rewriter, loc, ValueRange{});
-  return wrapper_name;
+  body.setWrapperAttr(kCommWrapperAttrName, body.getUnitAttr());
+  Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
+
+  // This happens before `ncclGroupStart` so the group only contains NCCL calls.
+  SmallVector<std::pair<JITOperand, Type>> scalars;
+  for (const NcclSendRecvOperands &call : calls)
+    scalars.append({{call.count, type_size_t},
+                    {call.datatype, type_nccl_datatype},
+                    {call.peer, type_i32},
+                    {call.comm, type_ptr}});
+  SmallVector<Value> values = loadDeviceScalars(body, loc, scalars, stream);
+
+  if (group)
+    body.call("ncclGroupStart", {}, type_nccl_result);
+
+  // TODO error checking: currently, we ignore the int return code
+  for (auto [i, call] : llvm::enumerate(calls))
+    body.call(call.functionName,
+              {call.buffer, values[4 * i], values[4 * i + 1], values[4 * i + 2],
+               values[4 * i + 3], stream},
+              type_nccl_result);
+
+  if (group)
+    body.call("ncclGroupEnd", {}, type_nccl_result);
 }
 
 struct LowerCommNcclSendOpToJIT : public OpConversionPattern<comm::NcclSendOp> {
@@ -2315,25 +1083,22 @@ struct LowerCommNcclSendOpToJIT : public OpConversionPattern<comm::NcclSendOp> {
       return rewriter.notifyMatchFailure(
           op, "lowered together with its enclosing comm.nccl.group");
 
-    auto operands =
-        buildNcclSendRecvOperands(op, adaptor.getSendbuff(), adaptor.getPeer(),
-                                  adaptor.getComm(), rewriter);
-    if (failed(operands))
+    auto datatype = getNcclBufferDatatype(op, op.getSendbuff());
+    if (failed(datatype))
       return failure();
 
-    std::string wrapper_name = getOrCreateNcclSendRecvWrapper(
-        rewriter, op->getParentOfType<ModuleOp>(), op.getLoc(), "ncclSend");
+    JITCallOpBuilder jit(rewriter, op.getLoc(), "enzymexla_jitwrap_ncclSend");
+    jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
+    auto operands = addNcclSendRecvOperands(
+        jit, adaptor.getSendbuff(),
+        cast<RankedTensorType>(op.getSendbuff().getType()), *datatype,
+        adaptor.getPeer(), adaptor.getComm());
+    jit.body([&](JITCallOpBodyBuilder &body) {
+      emitNcclSendRecvCalls(body, op.getLoc(), operands, /*group=*/false);
+    });
 
-    replaceWithOrderedJITCall(
-        rewriter, op, TypeRange{},
-        mlir::FlatSymbolRefAttr::get(op->getContext(), wrapper_name), *operands,
-        /*backend_config=*/rewriter.getStringAttr(""),
-        /*operand_layouts=*/nullptr,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/nullptr,
-        /*xla_side_effect_free=*/nullptr);
-
+    jit.create();
+    rewriter.eraseOp(op);
     return success();
   }
 };
@@ -2348,36 +1113,21 @@ struct LowerCommNcclRecvOpToJIT : public OpConversionPattern<comm::NcclRecvOp> {
       return rewriter.notifyMatchFailure(
           op, "lowered together with its enclosing comm.nccl.group");
 
-    auto type_buffer = op.getRecvbuff().getType();
-    auto recvbuff = rewriter.create<stablehlo::ConstantOp>(
-        op.getLoc(), type_buffer,
-        cast<DenseElementsAttr>(rewriter.getZeroAttr(type_buffer)));
-
-    auto operands = buildNcclSendRecvOperands(op, recvbuff, adaptor.getPeer(),
-                                              adaptor.getComm(), rewriter);
-    if (failed(operands))
+    auto datatype = getNcclBufferDatatype(op, op.getRecvbuff());
+    if (failed(datatype))
       return failure();
 
-    std::string wrapper_name = getOrCreateNcclSendRecvWrapper(
-        rewriter, op->getParentOfType<ModuleOp>(), op.getLoc(), "ncclRecv");
+    JITCallOpBuilder jit(rewriter, op.getLoc(), "enzymexla_jitwrap_ncclRecv");
+    jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
+    auto operands = addNcclSendRecvOperands(
+        jit, /*sendbuff=*/nullptr,
+        cast<RankedTensorType>(op.getRecvbuff().getType()), *datatype,
+        adaptor.getPeer(), adaptor.getComm());
+    jit.body([&](JITCallOpBodyBuilder &body) {
+      emitNcclSendRecvCalls(body, op.getLoc(), operands, /*group=*/false);
+    });
 
-    auto aliases =
-        rewriter.getArrayAttr({stablehlo::OutputOperandAliasAttr::get(
-            op->getContext(),
-            /*outputTupleIndices=*/ArrayRef<int64_t>{},
-            /*operandIndex=*/0,
-            /*operandTupleIndices=*/ArrayRef<int64_t>{})});
-
-    replaceWithOrderedJITCall(
-        rewriter, op, type_buffer,
-        mlir::FlatSymbolRefAttr::get(op->getContext(), wrapper_name), *operands,
-        /*backend_config=*/rewriter.getStringAttr(""),
-        /*operand_layouts=*/nullptr,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/aliases,
-        /*xla_side_effect_free=*/nullptr);
-
+    rewriter.replaceOp(op, jit.create());
     return success();
   }
 };
@@ -2389,101 +1139,61 @@ struct LowerCommNcclGroupOpToJIT
   LogicalResult
   matchAndRewrite(comm::NcclGroupOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto context = op->getContext();
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-    auto yield = cast<comm::NcclYieldOp>(op.getBody()->getTerminator());
+    // The wrapper hard-codes the sequence of member ops, so we encode it
+    // in its name.
+    std::string wrapper_name = "enzymexla_jitwrap_ncclGroup";
+    for (Operation &member : op.getBody()->without_terminator()) {
+      if (!isa<comm::NcclSendOp, comm::NcclRecvOp>(member))
+        return rewriter.notifyMatchFailure(
+            &member, "only comm.nccl.send and comm.nccl.recv can be lowered "
+                     "inside comm.nccl.group");
+      wrapper_name += isa<comm::NcclSendOp>(member) ? "_Send" : "_Recv";
+    }
 
-    SmallVector<StringRef> functionNames;
-    SmallVector<Value> operands;
-    DenseMap<Value, int64_t> recvOperandIndex;
+    JITCallOpBuilder jit(rewriter, op.getLoc(), wrapper_name);
+    jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
+
+    SmallVector<NcclSendRecvOperands> calls;
+    DenseMap<Value, JITOperand> recvOperands;
     for (Operation &member : op.getBody()->without_terminator()) {
       SmallVector<Value> remapped;
       if (failed(rewriter.getRemappedValues(member.getOperands(), remapped)))
         return rewriter.notifyMatchFailure(
             &member, "failed to remap operands of group member");
 
-      int64_t operandIndex = operands.size();
-      FailureOr<SmallVector<Value>> memberOperands;
-      if (auto send = dyn_cast<comm::NcclSendOp>(member)) {
-        functionNames.push_back("ncclSend");
-        memberOperands = buildNcclSendRecvOperands(op, remapped[0], remapped[1],
-                                                   remapped[2], rewriter);
-      } else if (auto recv = dyn_cast<comm::NcclRecvOp>(member)) {
-        functionNames.push_back("ncclRecv");
-        auto type_buffer = recv.getRecvbuff().getType();
-        auto recvbuff = rewriter.create<stablehlo::ConstantOp>(
-            recv.getLoc(), type_buffer,
-            cast<DenseElementsAttr>(rewriter.getZeroAttr(type_buffer)));
-        memberOperands = buildNcclSendRecvOperands(op, recvbuff, remapped[0],
-                                                   remapped[1], rewriter);
-        recvOperandIndex[recv.getRecvbuff()] = operandIndex;
-      } else {
-        return rewriter.notifyMatchFailure(
-            &member, "only comm.nccl.send and comm.nccl.recv can be lowered "
-                     "inside comm.nccl.group");
-      }
-      if (failed(memberOperands))
+      auto recv = dyn_cast<comm::NcclRecvOp>(member);
+      Value buffer = recv ? recv.getRecvbuff()
+                          : cast<comm::NcclSendOp>(member).getSendbuff();
+      auto datatype = getNcclBufferDatatype(op, buffer);
+      if (failed(datatype))
         return failure();
-      llvm::append_range(operands, *memberOperands);
+
+      // the last operands of both ops are the peer and the communicator
+      ValueRange peerAndComm = ArrayRef(remapped).take_back(2);
+      calls.push_back(addNcclSendRecvOperands(
+          jit, /*sendbuff=*/recv ? Value() : remapped[0],
+          cast<RankedTensorType>(buffer.getType()), *datatype, peerAndComm[0],
+          peerAndComm[1]));
+      if (recv)
+        recvOperands[buffer] = calls.back().buffer;
     }
 
-    SmallVector<Attribute> aliases;
-    for (auto [resultIdx, value] : llvm::enumerate(yield.getValues())) {
-      auto it = recvOperandIndex.find(value);
-      if (it == recvOperandIndex.end())
+    SmallVector<JITOperand> yielded;
+    auto yield = cast<comm::NcclYieldOp>(op.getBody()->getTerminator());
+    for (Value value : yield.getValues()) {
+      auto it = recvOperands.find(value);
+      if (it == recvOperands.end())
         return rewriter.notifyMatchFailure(
             op, "expected comm.nccl.group to yield only results of "
                 "comm.nccl.recv ops in its body");
-      SmallVector<int64_t> outputTupleIndices;
-      if (op.getNumResults() > 1)
-        outputTupleIndices.push_back(resultIdx);
-      aliases.push_back(stablehlo::OutputOperandAliasAttr::get(
-          context, outputTupleIndices, /*operandIndex=*/it->second,
-          /*operandTupleIndices=*/ArrayRef<int64_t>{}));
+      yielded.push_back(it->second);
     }
 
-    // The wrapper hard-codes the sequence of member ops, so we encode it
-    // in its name.
-    std::string wrapper_name = "enzymexla_jitwrap_ncclGroup";
-    for (StringRef functionName : functionNames)
-      wrapper_name +=
-          "_" + functionName.drop_front(StringRef("nccl").size()).str();
+    jit.body([&](JITCallOpBodyBuilder &body) {
+      emitNcclSendRecvCalls(body, op.getLoc(), calls, /*group=*/true);
+    });
 
-    for (StringRef functionName :
-         {"ncclGroupStart", "ncclGroupEnd", "ncclSend", "ncclRecv"})
-      declareNcclFunctions(rewriter, moduleOp, op.getLoc(), functionName);
-
-    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name)) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-      auto type_ptr = LLVM::LLVMPointerType::get(context);
-      auto funcType = LLVM::LLVMFunctionType::get(
-          LLVM::LLVMVoidType::get(context),
-          SmallVector<Type>(operands.size(), type_ptr), false);
-      auto wrapperFunc = LLVM::LLVMFuncOp::create(rewriter, op.getLoc(),
-                                                  wrapper_name, funcType);
-      markCommWrapper(wrapperFunc);
-
-      Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
-      rewriter.setInsertionPointToStart(entryBlock);
-      Value stream =
-          enzymexla::GetStreamOp::create(rewriter, op.getLoc(), type_ptr)
-              .getResult();
-      emitNcclSendRecvCalls(rewriter, op.getLoc(), functionNames,
-                            entryBlock->getArguments(), stream, /*group=*/true);
-      LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
-    }
-
-    replaceWithOrderedJITCall(
-        rewriter, op, op.getResultTypes(),
-        FlatSymbolRefAttr::get(context, wrapper_name), operands,
-        /*backend_config=*/rewriter.getStringAttr(""),
-        /*operand_layouts=*/nullptr,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
-        /*xla_side_effect_free=*/nullptr);
+    rewriter.replaceOp(op, jit.create(yielded));
     return success();
   }
 };
@@ -2492,202 +1202,63 @@ struct LowerCommNcclGroupOpToJIT
 // order of the NCCL signatures:
 //   (sendbuff, recvbuff, count, datatype, [reduceOp], [root], comm, stream)
 // `reduceOp` and `root` must be set only if the NCCL function takes them.
-// The collective is in-place on `sendbuff` if `recvbuff` is null.
+// If `inPlace` is set, `sendbuff` is also the receive buffer.
 static LogicalResult
-lowerNcclCollective(Operation *op, Value sendbuff, Value recvbuff,
+lowerNcclCollective(Operation *op, Value sendbuff, bool inPlace,
                     std::optional<comm::NcclRedOpEnum> reduceOp, Value root,
                     Value comm, StringRef functionName,
                     ConversionPatternRewriter &rewriter) {
-  auto context = op->getContext();
   auto loc = op->getLoc();
-  auto moduleOp = op->getParentOfType<ModuleOp>();
-  auto type_ptr = LLVM::LLVMPointerType::get(context);
-  auto type_i32 = IntegerType::get(context, 32);
-  auto type_size_t = IntegerType::get(context, sizeof(size_t) * 8);
-  auto type_tensor_size_t = RankedTensorType::get({}, type_size_t);
-  auto type_nccl_result = IntegerType::get(context, sizeof(ncclResult_t) * 8);
-  auto type_nccl_datatype =
-      IntegerType::get(context, sizeof(ncclDataType_t) * 8);
-  auto type_tensor_nccl_datatype =
-      RankedTensorType::get({}, type_nccl_datatype);
-  auto type_nccl_redop = IntegerType::get(context, sizeof(ncclRedOp_t) * 8);
-  auto type_tensor_nccl_redop = RankedTensorType::get({}, type_nccl_redop);
+  auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
+  auto type_i32 = rewriter.getI32Type();
+  auto type_size_t = rewriter.getIntegerType(sizeof(size_t) * 8);
+  auto type_nccl_result = rewriter.getIntegerType(sizeof(ncclResult_t) * 8);
+  auto type_nccl_datatype = rewriter.getIntegerType(sizeof(ncclDataType_t) * 8);
+  auto type_nccl_redop = rewriter.getIntegerType(sizeof(ncclRedOp_t) * 8);
+
+  auto datatype = getNcclBufferDatatype(op, sendbuff);
+  if (failed(datatype))
+    return failure();
   auto type_buffer = cast<RankedTensorType>(sendbuff.getType());
 
-  auto datatype_val =
-      convertMlirTypeToNcclDatatype(type_buffer.getElementType());
-  if (!datatype_val) {
-    auto err = datatype_val.takeError();
-    return op->emitOpError(llvm::toString(std::move(err)));
-  }
+  JITCallOpBuilder jit(rewriter, loc,
+                       "enzymexla_jitwrap_" + functionName.str());
+  jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
 
-  Value redop;
+  JITOperand send = inPlace ? jit.inout(sendbuff) : jit.in(sendbuff);
+  JITOperand recv = inPlace ? send : jit.out(type_buffer, 0);
+  // passed by value, in the order of the NCCL signature
+  SmallVector<std::pair<JITOperand, Type>> scalars;
+  scalars.push_back(
+      {jit.constant(type_size_t, type_buffer.getNumElements()), type_size_t});
+  scalars.push_back(
+      {jit.constant(type_nccl_datatype, *datatype), type_nccl_datatype});
   if (reduceOp)
-    redop = stablehlo::ConstantOp::create(
-        rewriter, loc, type_tensor_nccl_redop,
-        DenseIntElementsAttr::get(
-            type_tensor_nccl_redop,
-            convertCommNcclRedOpEnumToNcclRedOp(*reduceOp)));
-
-  auto len =
-      std::reduce(type_buffer.getShape().begin(), type_buffer.getShape().end(),
-                  int64_t{1}, std::multiplies<int64_t>());
-  auto count = stablehlo::ConstantOp::create(
-      rewriter, loc, type_tensor_size_t,
-      DenseIntElementsAttr::get(type_tensor_size_t, len));
-  auto datatype = stablehlo::ConstantOp::create(
-      rewriter, loc, type_tensor_nccl_datatype,
-      DenseIntElementsAttr::get(
-          type_tensor_nccl_datatype,
-          ArrayRef<int32_t>{static_cast<int32_t>(datatype_val.get())}));
-
-  SmallVector<Value> operands{sendbuff};
-  if (recvbuff)
-    operands.push_back(recvbuff);
-  operands.append({count, datatype});
-  if (redop)
-    operands.push_back(redop);
+    scalars.push_back(
+        {jit.constant(type_nccl_redop,
+                      convertCommNcclRedOpEnumToNcclRedOp(*reduceOp)),
+         type_nccl_redop});
   if (root)
-    operands.push_back(root);
-  operands.push_back(comm);
+    scalars.push_back({jit.in(root), type_i32});
+  scalars.push_back({jit.in(comm), type_ptr});
 
-  std::string wrapper_name = "enzymexla_jitwrap_" + functionName.str();
-
-  declareCudaDriverFunctions(rewriter, moduleOp, loc);
-  if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(functionName)) {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPointToStart(moduleOp.getBody());
-    SmallVector<Type> argTypes{type_ptr, type_ptr, type_size_t,
-                               type_nccl_datatype};
-    if (redop)
-      argTypes.push_back(type_nccl_redop);
-    if (root)
-      argTypes.push_back(type_i32);
-    argTypes.append({type_ptr, type_ptr});
-    auto funcType =
-        LLVM::LLVMFunctionType::get(type_nccl_result, argTypes, false);
-    LLVM::LLVMFuncOp::create(rewriter, loc, functionName, funcType,
-                             LLVM::Linkage::External);
-  }
-
-  if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name)) {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-    auto funcType = LLVM::LLVMFunctionType::get(
-        LLVM::LLVMVoidType::get(context),
-        SmallVector<Type>(operands.size(), type_ptr), false);
-    auto wrapperFunc =
-        LLVM::LLVMFuncOp::create(rewriter, loc, wrapper_name, funcType);
-    markCommWrapper(wrapperFunc);
-
-    Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
-    rewriter.setInsertionPointToStart(entryBlock);
-
-    // the wrapper arguments are pointers to `operands`, in the same order
-    unsigned argIdx = 0;
-    auto nextArg = [&]() -> Value { return entryBlock->getArgument(argIdx++); };
-    Value arg_sendbuff_ptr = nextArg();
-    Value arg_recvbuff_ptr = recvbuff ? nextArg() : arg_sendbuff_ptr;
-    Value arg_count_ptr = nextArg();
-    Value arg_datatype_ptr = nextArg();
-    Value arg_redop_ptr = redop ? nextArg() : nullptr;
-    Value arg_root_ptr = root ? nextArg() : nullptr;
-    Value arg_comm_ptr = nextArg();
-    Value stream =
-        enzymexla::GetStreamOp::create(rewriter, loc, type_ptr).getResult();
-
-    // copy scalars from device to host memory
-    Value one = LLVM::ConstantOp::create(rewriter, loc, type_i32,
-                                         rewriter.getI32IntegerAttr(1))
-                    .getResult();
-    Value host_count_ptr =
-        LLVM::AllocaOp::create(rewriter, loc, type_ptr, type_size_t, one)
-            .getResult();
-    Value host_datatype_ptr =
-        LLVM::AllocaOp::create(rewriter, loc, type_ptr, type_nccl_datatype, one)
-            .getResult();
-    Value host_redop_ptr, host_root_ptr;
-    if (redop)
-      host_redop_ptr =
-          LLVM::AllocaOp::create(rewriter, loc, type_ptr, type_nccl_redop, one)
-              .getResult();
-    if (root)
-      host_root_ptr =
-          LLVM::AllocaOp::create(rewriter, loc, type_ptr, type_i32, one)
-              .getResult();
-    Value host_comm_ptr =
-        LLVM::AllocaOp::create(rewriter, loc, type_ptr, type_ptr, one)
-            .getResult();
-
-    emitCuMemcpyAsync(rewriter, loc, host_count_ptr, arg_count_ptr,
-                      sizeof(size_t), stream);
-    emitCuMemcpyAsync(rewriter, loc, host_datatype_ptr, arg_datatype_ptr,
-                      sizeof(ncclDataType_t), stream);
-    if (redop)
-      emitCuMemcpyAsync(rewriter, loc, host_redop_ptr, arg_redop_ptr,
-                        sizeof(ncclRedOp_t), stream);
-    if (root)
-      emitCuMemcpyAsync(rewriter, loc, host_root_ptr, arg_root_ptr,
-                        sizeof(int32_t), stream);
-    emitCuMemcpyAsync(rewriter, loc, host_comm_ptr, arg_comm_ptr,
-                      sizeof(void *), stream);
-
-    // The host scalars must be ready before they are passed by value to NCCL.
-    emitCuStreamSynchronize(rewriter, loc, stream);
-
-    Value count =
-        LLVM::LoadOp::create(rewriter, loc, type_size_t, host_count_ptr)
-            .getResult();
-    Value datatype = LLVM::LoadOp::create(rewriter, loc, type_nccl_datatype,
-                                          host_datatype_ptr)
-                         .getResult();
-    SmallVector<Value> callOperands{arg_sendbuff_ptr, arg_recvbuff_ptr, count,
-                                    datatype};
-    if (redop)
-      callOperands.push_back(
-          LLVM::LoadOp::create(rewriter, loc, type_nccl_redop, host_redop_ptr)
-              .getResult());
-    if (root)
-      callOperands.push_back(
-          LLVM::LoadOp::create(rewriter, loc, type_i32, host_root_ptr)
-              .getResult());
-    Value host_comm =
-        LLVM::LoadOp::create(rewriter, loc, type_ptr, host_comm_ptr)
-            .getResult();
-    callOperands.append({host_comm, stream});
-
+  jit.body([&](JITCallOpBodyBuilder &body) {
+    body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+    Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
+    SmallVector<JITCallArg> args{send, recv};
+    llvm::append_range(args, loadDeviceScalars(body, loc, scalars, stream));
+    args.push_back(stream);
     // TODO error checking: currently, we ignore the int return code
-    LLVM::CallOp::create(rewriter, loc, TypeRange{type_nccl_result},
-                         SymbolRefAttr::get(context, functionName),
-                         ValueRange(callOperands));
-    LLVM::ReturnOp::create(rewriter, loc, ValueRange{});
-  }
+    body.call(functionName, args, type_nccl_result);
+  });
 
-  // the result aliases the receive buffer
-  auto aliases = rewriter.getArrayAttr({stablehlo::OutputOperandAliasAttr::get(
-      context,
-      /*outputTupleIndices=*/ArrayRef<int64_t>{},
-      /*operandIndex=*/recvbuff ? 1 : 0,
-      /*operandTupleIndices=*/ArrayRef<int64_t>{})});
-
-  auto jitCall = enzymexla::JITCallOp::create(
-      rewriter, loc, type_buffer, FlatSymbolRefAttr::get(context, wrapper_name),
-      ValueRange(operands),
-      /*backend_config=*/rewriter.getStringAttr(""),
-      /*operand_layouts=*/nullptr,
-      /*arg_attrs=*/nullptr,
-      /*res_attrs=*/nullptr,
-      /*output_operand_aliases=*/aliases,
-      /*xla_side_effect_free=*/nullptr);
-  jitCall->setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
-
+  SmallVector<Value> results = jit.create();
   // NcclBarrierOp has no results
   if (op->getNumResults() == 0)
     rewriter.eraseOp(op);
   // NcclAllReduce/Reduce/BroadcastOp do have results
   else
-    rewriter.replaceOp(op, jitCall->getResults());
+    rewriter.replaceOp(op, results);
   return success();
 }
 
@@ -2698,7 +1269,7 @@ struct LowerCommNcclAllReduceOpToJIT
   LogicalResult
   matchAndRewrite(comm::NcclAllReduceOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    return lowerNcclCollective(op, adaptor.getSendbuf(), /*recvbuff=*/nullptr,
+    return lowerNcclCollective(op, adaptor.getSendbuf(), /*inPlace=*/true,
                                op.getReduceOp().getValue(), /*root=*/nullptr,
                                adaptor.getComm(), "ncclAllReduce", rewriter);
   }
@@ -2711,17 +1282,9 @@ struct LowerCommNcclReduceOpToJIT
   LogicalResult
   matchAndRewrite(comm::NcclReduceOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto type_buffer = op.getRecvbuff().getType();
-    if (!type_buffer.hasStaticShape())
-      return op.emitOpError("dynamic buffer shape is not supported");
-
-    // `ncclReduce` only writes `recvbuff` on `root`, so the other ranks keep
-    // these zeros
-    auto recvbuff = stablehlo::ConstantOp::create(
-        rewriter, op.getLoc(), type_buffer,
-        cast<ElementsAttr>(makeAttr(type_buffer, 0)));
-
-    return lowerNcclCollective(op, adaptor.getSendbuff(), recvbuff,
+    // `ncclReduce` only writes the receive buffer on `root`, so the other ranks
+    // keep the zeros it is initialized with
+    return lowerNcclCollective(op, adaptor.getSendbuff(), /*inPlace=*/false,
                                op.getReduceOp().getValue(), adaptor.getRoot(),
                                adaptor.getComm(), "ncclReduce", rewriter);
   }
@@ -2734,9 +1297,9 @@ struct LowerCommNcclBroadcastOpToJIT
   LogicalResult
   matchAndRewrite(comm::NcclBroadcastOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    return lowerNcclCollective(op, adaptor.getSendbuff(), nullptr, std::nullopt,
-                               adaptor.getRoot(), adaptor.getComm(),
-                               "ncclBroadcast", rewriter);
+    return lowerNcclCollective(op, adaptor.getSendbuff(), /*inPlace=*/true,
+                               std::nullopt, adaptor.getRoot(),
+                               adaptor.getComm(), "ncclBroadcast", rewriter);
   }
 };
 
@@ -2756,7 +1319,7 @@ struct LowerCommNcclBarrierOpToJIT
         rewriter, op.getLoc(), type_tensor_i32,
         DenseIntElementsAttr::get(type_tensor_i32, ArrayRef<int32_t>{0}));
 
-    return lowerNcclCollective(op, scratch, /*recvbuff=*/nullptr,
+    return lowerNcclCollective(op, scratch, /*inPlace=*/true,
                                comm::NcclRedOpEnum::ncclSum, /*root=*/nullptr,
                                adaptor.getComm(), "ncclAllReduce", rewriter);
   }
