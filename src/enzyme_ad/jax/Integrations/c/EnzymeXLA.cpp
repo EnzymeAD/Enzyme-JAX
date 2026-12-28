@@ -1152,6 +1152,7 @@ static void addRecognizeCommsPasses(std::vector<std::string> &list) {
   list.push_back("recognize_extend");
   list.push_back("recognize_wrap");
   list.push_back("recognize_rotate");
+  list.push_back("wrap_slices_to_rotate");
   list.push_back("recognize_updatewithoutcorners");
   list.push_back("dusdus_to_dusextend");
 }
