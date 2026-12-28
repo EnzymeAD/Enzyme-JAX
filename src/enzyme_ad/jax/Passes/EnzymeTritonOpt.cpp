@@ -2782,6 +2782,75 @@ static void specializeWideDivisors(tt::FuncOp fn, const Options &opts) {
   }
 }
 
+// Differentiating sum(where(lane == index, row, 0)) lets the indexed and
+// dense adjoints meet in registers. If reverse still needs the primal
+// scalar, reread one element instead of reducing a whole row of zeros.
+struct ReloadIndexedElement : OpRewritePattern<tt::ReduceOp> {
+  ReloadIndexedElement(MLIRContext *ctx, const Options &opts)
+      : OpRewritePattern(ctx), opts(opts) {}
+
+  LogicalResult matchAndRewrite(tt::ReduceOp op,
+                                PatternRewriter &b) const override {
+    if (op.getNumOperands() != 1 ||
+        !reduces<arith::AddFOp>(op, op.getOperand(0), 0) ||
+        !op->getResult(0).getType().isF32())
+      return failure();
+    auto select = op.getOperand(0).getDefiningOp<arith::SelectOp>();
+    if (!select || !matchPattern(select.getFalseValue(), m_PosZeroFloat()))
+      return failure();
+    auto cmp = select.getCondition().getDefiningOp<arith::CmpIOp>();
+    if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::eq)
+      return failure();
+    Value lanes = cmp.getLhs(), target = cmp.getRhs();
+    if (!lanes.getDefiningOp<tt::MakeRangeOp>())
+      std::swap(lanes, target);
+    auto range = lanes.getDefiningOp<tt::MakeRangeOp>();
+    auto index = target.getDefiningOp<tt::SplatOp>();
+    if (!range || range.getStart() != 0 || range.getEnd() <= 1 || !index ||
+        !index.getSrc().getType().isInteger(32))
+      return failure();
+
+    Value tile = select.getTrueValue();
+    if (auto ext = tile.getDefiningOp<arith::ExtFOp>())
+      tile = ext.getIn();
+    auto load = tile.getDefiningOp<tt::LoadOp>();
+    if (!load || load.getMask() || load.getIsVolatile() ||
+        load.getCachePolicyAttr() ||
+        cast<RankedTensorType>(tile.getType()).getEncoding())
+      return failure();
+    auto ptr = load.getPtr().getDefiningOp<tt::AddPtrOp>();
+    if (!ptr || ptr.getOffset() != lanes)
+      return failure();
+    auto base = ptr.getPtr().getDefiningOp<tt::SplatOp>();
+    if (!base ||
+        !enzyme::triton_detail::isImmutableInput(
+            base.getSrc(), opts.function, opts.readonlyArgs, opts.noaliasArgs))
+      return failure();
+
+    Location loc = op.getLoc();
+    // An invalid index selects no lane. Keep even the speculative
+    // pointer within the original unmasked tile.
+    Value limit = arith::ConstantIntOp::create(b, loc, range.getEnd(), 32);
+    Value hit = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ult,
+                                      index.getSrc(), limit);
+    Value first = arith::ConstantIntOp::create(b, loc, 0, 32);
+    Value offset = arith::SelectOp::create(b, loc, hit, index.getSrc(), first);
+    Value addr = tt::AddPtrOp::create(b, loc, base.getSrc().getType(),
+                                      base.getSrc(), offset);
+    Value value = tt::LoadOp::create(b, loc, addr);
+    if (!value.getType().isF32())
+      value = arith::ExtFOp::create(b, loc, b.getF32Type(), value);
+    // At least one other lane contributes positive zero, including
+    // when the selected value is negative zero.
+    Value zero = arith::ConstantOp::create(b, loc, b.getF32FloatAttr(0.0));
+    value = arith::AddFOp::create(b, loc, value, zero);
+    b.replaceOpWithNewOp<arith::SelectOp>(op, hit, value, zero);
+    return success();
+  }
+
+  const Options &opts;
+};
+
 // Recompose (offset / width) * stride + offset % width when the launch
 // fixes stride to width. The quotient and remainder must use the same
 // convention and the same operands. A positive divisor also excludes the
@@ -2958,6 +3027,8 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                             const Options &options) {
   if (options.cudaAtomicAdd) {
     patterns.add<CountPredicates>(patterns.getContext());
+    if (!options.gradientArgs.empty())
+      patterns.add<ReloadIndexedElement>(patterns.getContext(), options);
     patterns.add<ScalarizeTieWeights>(patterns.getContext(),
                                       !options.gradientArgs.empty(),
                                       !options.zeroedArgs.empty());
