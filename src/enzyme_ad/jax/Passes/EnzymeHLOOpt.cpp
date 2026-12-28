@@ -23992,7 +23992,7 @@ analyzeGridIndexing(Value indices, Value operand, int64_t indexVectorDim,
   if (!operandTy.hasStaticShape() || !indicesTy.hasStaticShape())
     return failure();
 
-  if (indicesTy.getNumElements() == 1) {
+  if (operandTy.getNumElements() == 0 || indicesTy.getNumElements() <= 1) {
     return failure();
   }
 
