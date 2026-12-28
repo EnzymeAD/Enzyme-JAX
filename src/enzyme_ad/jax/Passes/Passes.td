@@ -1853,6 +1853,12 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     argument. Infer immutability only for non-escaping load-only arguments
     when all writes are accounted for. Other candidates retain their tapes.
 
+    saved-output-args identifies disjoint write-only primal outputs that
+    the caller has already computed with the same inputs and launch. Use
+    it on the named reverse function, after differentiation. Do not write
+    these buffers. An exact unmasked single writer can also supply a
+    primal value to the adjoint. The normal derivative ABI is unchanged.
+
     For tiled gradients, gradient-grid gives three positive signed i32
     upper bounds on the number of programs along x, y and z. Each pointer
     in gradient-args denotes a disjoint allocation. All accesses through
@@ -2034,6 +2040,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
                "Zero-based pointer arguments with immutable pointees">,
     ListOption<"noaliasArgs", "noalias-args", "int64_t",
                "Disjoint pointer arguments to analyze for immutable replay">,
+    ListOption<"savedOutputArgs", "saved-output-args", "int64_t",
+               "Disjoint write-only primal outputs already held by the caller">,
     ListOption<"gradientArgs", "gradient-args", "int64_t",
                "Disjoint gradient pointer arguments to check for unique writers">,
     ListOption<"gradientGrid", "gradient-grid", "int64_t",

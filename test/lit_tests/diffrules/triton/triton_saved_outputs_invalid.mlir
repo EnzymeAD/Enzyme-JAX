@@ -1,0 +1,28 @@
+// REQUIRES: triton
+// RUN: enzymexlamlir-opt %s --split-input-file --verify-diagnostics --enzyme-triton-opt="function=reverse noalias-args=0 saved-output-args=0"
+
+// The caller cannot supply the overwritten input from the end of forward.
+// expected-error@+1 {{expected a write-only saved output at index 0}}
+tt.func @reverse(%y: !tt.ptr<f32>, %x: f32) {
+  %old = tt.load %y : !tt.ptr<f32>
+  %updated = arith.addf %old, %x : f32
+  tt.store %y, %updated : !tt.ptr<f32>
+  tt.return
+}
+
+// -----
+
+// A read-only input is not an output either.
+// expected-error@+1 {{expected a write-only saved output at index 0}}
+tt.func @reverse(%y: !tt.ptr<f32>) -> f32 {
+  %v = tt.load %y : !tt.ptr<f32>
+  tt.return %v : f32
+}
+
+// -----
+
+// expected-error@+1 {{expected a write-only saved output at index 0}}
+tt.func @reverse(%y: !tt.ptr<f32>, %x: f32) -> !tt.ptr<f32> {
+  tt.store %y, %x : !tt.ptr<f32>
+  tt.return %y : !tt.ptr<f32>
+}

@@ -3088,6 +3088,75 @@ static void specializeFullVectorTiles(tt::FuncOp fn) {
 
 // Register the selected patterns together so a rewrite can expose matches
 // for any other pattern, irrespective of their registration order.
+// The primal output of combined reverse is deliberately kept live until
+// after AD. Its store identifies the exact value (including any rounding)
+// that the caller already has. Never look through a truncation here.
+static void reuseSavedValue(tt::StoreOp store, BlockArgument output,
+                            const Options &options) {
+  if (store.getMask() || store->getBlock() != output.getOwner() ||
+      options.gradientGrid.empty() ||
+      !enzyme::isInjectiveTritonStore(store, output, options.gradientGrid,
+                                      options.gradientConstants))
+    return;
+
+  Value value = store.getValue();
+  Operation *producer = value.getDefiningOp();
+  if (!producer || !isa<math::ExpOp, math::Exp2Op, math::TanhOp, math::SqrtOp,
+                        math::RsqrtOp, tt::ReduceOp, tt::DotOp>(producer))
+    return;
+
+  // Enzyme can materialize another exponential with relaxed math flags
+  // in the adjoint. The original, stricter exponential is also valid there.
+  SmallVector<Value> available{value};
+  if (auto flags =
+          producer->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
+      isa<math::ExpOp, math::Exp2Op>(producer) &&
+      (!flags || flags.getValue() == arith::FastMathFlags::none)) {
+    for (Operation *user : producer->getOperand(0).getUsers())
+      if (user != producer && user->getName() == producer->getName() &&
+          user->getBlock() == store->getBlock() && store->isBeforeInBlock(user))
+        available.push_back(user->getResult(0));
+  }
+  OpBuilder b(store);
+  Value saved = tt::LoadOp::create(b, store.getLoc(), store.getPtr());
+  for (Value v : available)
+    v.replaceUsesWithIf(saved, [&](OpOperand &use) {
+      Operation *op = use.getOwner();
+      return op->getBlock() == store->getBlock() && store->isBeforeInBlock(op);
+    });
+}
+
+static LogicalResult removeSavedOutputStores(tt::FuncOp fn,
+                                             const Options &options) {
+  if (options.savedOutputArgs.empty())
+    return success();
+  if (!hasOnlyKnownAccesses(fn, /*checkLoads=*/true))
+    return fn.emitError("saved-output-args requires known pointer accesses");
+
+  llvm::SmallDenseSet<int64_t> seen;
+  for (int64_t i : options.savedOutputArgs) {
+    // populateTritonPatterns already checked every no-alias argument.
+    if (!seen.insert(i).second || !llvm::is_contained(options.noaliasArgs, i) ||
+        llvm::is_contained(options.readonlyArgs, i) ||
+        llvm::is_contained(options.gradientArgs, i) ||
+        llvm::is_contained(options.zeroedArgs, i))
+      return fn.emitError("expected a unique disjoint saved output at index ")
+             << i;
+    BlockArgument output = fn.getArgument(i);
+    SmallVector<tt::StoreOp> stores;
+    if (findInvalidUse<tt::StoreOp>(output, &stores) || stores.empty())
+      return fn.emitError("expected a write-only saved output at index ") << i;
+
+    // It is safe to drop all writes to an unobserved output even when
+    // masks or multiple writers preclude identifying the final value.
+    if (stores.size() == 1)
+      reuseSavedValue(stores.front(), output, options);
+    for (tt::StoreOp store : stores)
+      store.erase();
+  }
+  return success();
+}
+
 static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                             tt::FuncOp fn,
                                             const Options &options) {
@@ -3238,13 +3307,16 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
                                      options.narrowNegatedDotInputs);
     if (failed(applyPatternsGreedily(fn, std::move(patterns), config)))
       return fn.emitError("enzyme-triton-opt did not converge");
+    if (failed(removeSavedOutputStores(fn, options)))
+      return failure();
     // Replay first. Cross-program reductions can reread immutable tiles,
     // but cannot reuse the original program's tape. Widen the exposed
     // loop carries only after ownership has been established.
     bool knownAccesses = !options.gradientGrid.empty() &&
                          fn.getBody().hasOneBlock() &&
                          hasOnlyKnownAccesses(fn, /*checkLoads=*/true);
-    if (!options.tensorCoreReduce && !knownAccesses)
+    if (!options.tensorCoreReduce && !knownAccesses &&
+        options.savedOutputArgs.empty())
       return success();
     if (knownAccesses)
       for (int64_t index : options.gradientArgs)
@@ -3322,6 +3394,9 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
   if (!options.readonlyArgs.empty())
     return module.emitError("readonly-args requires a function name");
 
+  if (!options.savedOutputArgs.empty())
+    return module.emitError("saved-output-args requires a function name");
+
   if (!options.noaliasArgs.empty())
     return module.emitError("noalias-args requires a function name");
 
@@ -3362,6 +3437,8 @@ struct EnzymeTritonOptPass final
     options.function = function;
     options.readonlyArgs.assign(readonlyArgs.begin(), readonlyArgs.end());
     options.noaliasArgs.assign(noaliasArgs.begin(), noaliasArgs.end());
+    options.savedOutputArgs.assign(savedOutputArgs.begin(),
+                                   savedOutputArgs.end());
     options.gradientArgs.assign(gradientArgs.begin(), gradientArgs.end());
     options.gradientGrid.assign(gradientGrid.begin(), gradientGrid.end());
     options.gradientConstants.assign(gradientConstants.begin(),
