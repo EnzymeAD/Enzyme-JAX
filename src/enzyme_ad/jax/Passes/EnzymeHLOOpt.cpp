@@ -3521,6 +3521,133 @@ struct TransposeGather final
   }
 };
 
+// broadcast_in_dim(gather(x, idx), dims) when the broadcast only permutes and
+// inserts unit dimensions (see isTransposeReshapeLikeBroadcast) and keeps any
+// offset dimensions in ascending order: move the broadcast onto the start
+// indices, with the index vector last, and remap any offset and batching
+// dimensions. The transpose analog is TransposeGather. The gather must be in
+// the block of the broadcast and have no other user, or it would be read more
+// than once.
+struct TransposeLikeBroadcastGather final
+    : CheckedOpRewritePattern<stablehlo::BroadcastInDimOp,
+                              TransposeLikeBroadcastGather> {
+  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(stablehlo::BroadcastInDimOp op,
+                                    PatternRewriter &rewriter) const {
+    if (!isTransposeReshapeLikeBroadcast(op))
+      return failure();
+    auto gather = op.getOperand().getDefiningOp<stablehlo::GatherOp>();
+    if (!gather || !gather->hasOneUse() || gather->getBlock() != op->getBlock())
+      return failure();
+    sdy::TensorShardingAttr opSharding = sdy::getSharding(op.getResult());
+    Attribute opMhloSharding = op->getAttr(xla::kMhloSharding);
+    if ((sdy::getSharding(gather.getResult()) && !opSharding) ||
+        (gather->hasAttr(xla::kMhloSharding) && !opMhloSharding))
+      return failure();
+
+    auto indicesType =
+        cast<RankedTensorType>(gather.getStartIndices().getType());
+    if (!indicesType.hasStaticShape())
+      return failure();
+    auto gatherType = cast<RankedTensorType>(gather.getType());
+    auto resultType = op.getType();
+    int64_t indicesRank = indicesType.getRank();
+    int64_t gatherRank = gatherType.getRank();
+    int64_t resultRank = resultType.getRank();
+    ArrayRef<int64_t> broadcastDims = op.getBroadcastDimensions();
+
+    // Zero-extent broadcasts satisfy isTransposeReshapeLikeBroadcast even when
+    // they expand a unit dimension; bail if any mapped dimension changes size.
+    for (int64_t i = 0; i < gatherRank; ++i) {
+      if (resultType.getDimSize(broadcastDims[i]) != gatherType.getDimSize(i))
+        return failure();
+    }
+
+    auto dims = gather.getDimensionNumbers();
+    int64_t vectorDim = dims.getIndexVectorDim();
+    SmallVector<int64_t> newOffsetDims;
+    SmallVector<int64_t> batchPos(resultRank, 0);
+    for (int64_t offsetDim : dims.getOffsetDims()) {
+      int64_t newDim = broadcastDims[offsetDim];
+      if (!newOffsetDims.empty() && newDim <= newOffsetDims.back())
+        return failure();
+      newOffsetDims.push_back(newDim);
+      batchPos[newDim] = -1;
+    }
+
+    // Output dimensions outside newOffsetDims are the new gather's batch
+    // dimensions, forming the broadcast start_indices shape (with an explicit
+    // index_vector_dim appended at the end).
+    SmallVector<int64_t> shape;
+    shape.reserve(resultRank - newOffsetDims.size() + 1);
+    for (int64_t o = 0; o < resultRank; ++o) {
+      if (batchPos[o] >= 0) {
+        batchPos[o] = shape.size();
+        shape.push_back(resultType.getDimSize(o));
+      }
+    }
+    int64_t newVectorDim = shape.size();
+
+    SmallVector<int64_t> indexDims;
+    indexDims.reserve(indicesRank);
+    int64_t gatherDim = 0;
+    for (int64_t dim = 0; dim < indicesRank; ++dim) {
+      if (dim == vectorDim) {
+        indexDims.push_back(newVectorDim);
+        shape.push_back(indicesType.getDimSize(dim));
+        continue;
+      }
+      while (llvm::is_contained(dims.getOffsetDims(), gatherDim))
+        ++gatherDim;
+      indexDims.push_back(batchPos[broadcastDims[gatherDim++]]);
+    }
+
+    SmallVector<int64_t> newBatchingDims;
+    newBatchingDims.reserve(dims.getStartIndicesBatchingDims().size());
+    for (int64_t batchDim : dims.getStartIndicesBatchingDims())
+      newBatchingDims.push_back(indexDims[batchDim]);
+
+    auto indices = stablehlo::BroadcastInDimOp::create(
+        rewriter, op.getLoc(),
+        RankedTensorType::get(shape, indicesType.getElementType()),
+        gather.getStartIndices(), indexDims);
+    auto newDims = stablehlo::GatherDimensionNumbersAttr::get(
+        op.getContext(), newOffsetDims, dims.getCollapsedSliceDims(),
+        dims.getOperandBatchingDims(), newBatchingDims, dims.getStartIndexMap(),
+        newVectorDim);
+    auto newGather = stablehlo::GatherOp::create(
+        rewriter, op.getLoc(), resultType, gather.getOperand(), indices,
+        newDims, gather.getSliceSizesAttr(), rewriter.getBoolAttr(false));
+    if (opSharding) {
+      sdy::setSharding(newGather.getResult(), opSharding);
+      MLIRContext *ctx = op.getContext();
+      SmallVector<sdy::DimensionShardingAttr> idxDimShardings;
+      if (opSharding.getRank() == resultRank) {
+        idxDimShardings.reserve(shape.size());
+        for (int64_t o = 0; o < resultRank; ++o) {
+          if (batchPos[o] >= 0)
+            idxDimShardings.push_back(opSharding.getDimSharding(o));
+        }
+        if (vectorDim < indicesRank) {
+          idxDimShardings.push_back(sdy::DimensionShardingAttr::get(
+              ctx, ArrayRef<sdy::AxisRefAttr>{},
+              /*isClosed=*/opSharding.isFullyClosed()));
+        }
+      }
+      sdy::setSharding(indices.getResult(),
+                       sdy::TensorShardingAttr::get(
+                           ctx, opSharding.getMeshOrRef(), idxDimShardings,
+                           /*replicated_axes=*/{}, /*unreduced_axes=*/{}));
+    }
+    if (opMhloSharding)
+      newGather->setAttr(xla::kMhloSharding, opMhloSharding);
+    rewriter.replaceOp(op, newGather);
+    rewriter.eraseOp(gather);
+    return success();
+  }
+};
+
 // A transpose of a scatter is the scatter into its input transposed the same
 // way, each operand dimension the scatter names renamed by the transpose; the
 // updates stay as they are when the transpose keeps the window dimensions in
