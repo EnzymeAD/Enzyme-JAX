@@ -139,6 +139,60 @@ module attributes {transform.with_named_sequence} {
 
 // -----
 
+// Exercise repeated `apply_patterns` calls with both matching and differing
+// pattern attributes across multiple functions so the frozen pattern cache
+// distinguishes attributes and shares block-order tracking safely.
+module attributes {transform.with_named_sequence} {
+  func.func @cached_one(%x: tensor<2x3xf32>, %y: tensor<2x3xf32>) -> (tensor<2x3xf32>, tensor<2x3xf32>) {
+    %a0 = stablehlo.add %x, %y : tensor<2x3xf32>
+    %a1 = stablehlo.add %x, %y : tensor<2x3xf32>
+    return %a0, %a1 : tensor<2x3xf32>, tensor<2x3xf32>
+  }
+
+  func.func @cached_two(%x: tensor<2x3xf32>, %y: tensor<2x3xf32>) -> (tensor<2x3xf32>, tensor<3x2xf32>) {
+    %t0 = stablehlo.transpose %x, dims = [1, 0] : (tensor<2x3xf32>) -> tensor<3x2xf32>
+    %t1 = stablehlo.transpose %y, dims = [1, 0] : (tensor<2x3xf32>) -> tensor<3x2xf32>
+    %s = stablehlo.add %t0, %t1 : tensor<3x2xf32>
+    %r = stablehlo.transpose %s, dims = [1, 0] : (tensor<3x2xf32>) -> tensor<2x3xf32>
+    return %r, %s : tensor<2x3xf32>, tensor<3x2xf32>
+  }
+
+  transform.named_sequence @__transform_main(%arg0: !transform.any_op) {
+    %funcs = transform.structured.match ops{["func.func"]} in %arg0 : (!transform.any_op) -> !transform.any_op
+    transform.enzyme_hlo.apply_patterns to %funcs {
+      transform.apply_patterns.enzyme_hlo.cse_add <benefit = 16>
+      transform.apply_patterns.enzyme_hlo.transpose_elementwise <parameter = true>
+    } : !transform.any_op
+    transform.enzyme_hlo.apply_patterns to %funcs {
+      transform.apply_patterns.enzyme_hlo.cse_add <benefit = 16>
+      transform.apply_patterns.enzyme_hlo.transpose_elementwise <parameter = true>
+    } : !transform.any_op
+    transform.enzyme_hlo.apply_patterns to %funcs {
+      transform.apply_patterns.enzyme_hlo.cse_add <benefit = 16>
+      transform.apply_patterns.enzyme_hlo.transpose_elementwise <parameter = false>
+    } : !transform.any_op
+    transform.yield
+  }
+}
+
+// CHECK-LABEL: func.func @cached_one
+// CHECK-SAME:    (%[[X:.+]]: tensor<2x3xf32>, %[[Y:.+]]: tensor<2x3xf32>)
+// CHECK:         %[[ADD:.+]] = stablehlo.add %[[X]], %[[Y]] : tensor<2x3xf32>
+// CHECK-NOT:     stablehlo.add
+// CHECK:         return %[[ADD]], %[[ADD]]
+
+// CHECK-LABEL: func.func @cached_two
+// CHECK-SAME:    (%[[X:.+]]: tensor<2x3xf32>, %[[Y:.+]]: tensor<2x3xf32>)
+// CHECK-DAG:     %[[T0:.+]] = stablehlo.transpose %[[X]], dims = [1, 0] : (tensor<2x3xf32>) -> tensor<3x2xf32>
+// CHECK-DAG:     %[[T1:.+]] = stablehlo.transpose %[[Y]], dims = [1, 0] : (tensor<2x3xf32>) -> tensor<3x2xf32>
+// CHECK-DAG:     %[[S:.+]] = stablehlo.add %[[T0]], %[[T1]] : tensor<3x2xf32>
+// CHECK-DAG:     %[[RT0:.+]] = stablehlo.transpose %[[T0]], dims = [1, 0] : (tensor<3x2xf32>) -> tensor<2x3xf32>
+// CHECK-DAG:     %[[RT1:.+]] = stablehlo.transpose %[[T1]], dims = [1, 0] : (tensor<3x2xf32>) -> tensor<2x3xf32>
+// CHECK:         %[[R:.+]] = stablehlo.add %[[RT0]], %[[RT1]] : tensor<2x3xf32>
+// CHECK:         return %[[R]], %[[S]]
+
+// -----
+
 // Reject non-PatternDescriptorOpInterface children during verification.
 module attributes {transform.with_named_sequence} {
   transform.named_sequence @__transform_main(%arg0: !transform.any_op) {

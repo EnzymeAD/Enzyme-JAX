@@ -11,6 +11,8 @@
 #define ENZYMEXLA_DIALECT_H
 
 #include "mlir/IR/Dialect.h"
+#include <memory>
+#include <mutex>
 
 // #define GET_ATTRDEF_CLASSES
 // #include "src/enzyme_ad/jax/Dialect/EnzymeXLAAttrEnums.h.inc"

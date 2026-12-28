@@ -15,8 +15,12 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "src/enzyme_ad/jax/BlockOpOrder.h"
 #include "src/enzyme_ad/jax/CheckedRewrite.h"
+#include "src/enzyme_ad/jax/Dialect/Dialect.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeHLOPatterns.h"
 #include "src/enzyme_ad/jax/TransformOps/OpInterfaces.cpp.inc"
+
+#include <memory>
+#include <mutex>
 
 #define GET_OP_CLASSES
 #include "src/enzyme_ad/jax/TransformOps/TransformOps.cpp.inc"
@@ -349,27 +353,82 @@ public:
 private:
   enzyme::BlockOpOrder &blockOrder;
 };
-} // namespace
 
-DiagnosedSilenceableFailure ApplyEnzymeHLOPatternsOp::applyToOne(
-    TransformRewriter &rewriter, Operation *target,
-    ApplyToEachResultList &results, TransformState &state) {
-  if (target->isAncestor(getOperation())) {
-    DiagnosedDefiniteFailure diag =
-        emitDefiniteFailure()
-        << "cannot apply transform to itself (or one of its ancestors)";
-    diag.attachNote(target->getLoc()) << "target payload op";
-    return diag;
+struct PatternOpKey {
+  const void *name;
+  const void *properties;
+  const void *attrs;
+  bool operator==(const PatternOpKey &other) const {
+    return name == other.name && properties == other.properties &&
+           attrs == other.attrs;
+  }
+};
+
+struct FrozenPatternCacheKey {
+  size_t numRegisteredOps;
+  size_t numLoadedDialects;
+  SmallVector<PatternOpKey> ops;
+  bool operator==(const FrozenPatternCacheKey &other) const {
+    return numRegisteredOps == other.numRegisteredOps &&
+           numLoadedDialects == other.numLoadedDialects && ops == other.ops;
+  }
+};
+
+struct FrozenPatternCache {
+  static constexpr size_t kMaxEntries = 32;
+  SmallVector<std::pair<FrozenPatternCacheKey, FrozenRewritePatternSet>>
+      entries;
+};
+static FrozenRewritePatternSet
+getOrCreateFrozenPatterns(ApplyEnzymeHLOPatternsOp applyOp,
+                          TransformState &state,
+                          enzyme::BlockOpOrder &blockOrder) {
+  MLIRContext *ctx = applyOp.getContext();
+  auto *dialect = ctx->getLoadedDialect<enzymexla::EnzymeXLADialect>();
+  bool canCache = dialect != nullptr;
+  FrozenPatternCacheKey cacheKey;
+  if (canCache) {
+    cacheKey.numRegisteredOps = ctx->getRegisteredOperations().size();
+    cacheKey.numLoadedDialects = ctx->getLoadedDialects().size();
+    if (!applyOp.getRegion().empty()) {
+      for (Operation &op : applyOp.getRegion().front()) {
+        if (!isa<SearchablePatternDescriptorOpInterface>(&op) ||
+            op.getNumOperands() != 0 || op.getNumRegions() != 0) {
+          canCache = false;
+          break;
+        }
+        cacheKey.ops.push_back(PatternOpKey{
+            op.getName().getAsOpaquePointer(),
+            op.getPropertiesAsAttribute().getAsOpaquePointer(),
+            op.getDiscardableAttrDictionary().getAsOpaquePointer()});
+      }
+    }
   }
 
-  enzyme::BlockOpOrder blockOrder;
-  MLIRContext *ctx = target->getContext();
+  if (canCache) {
+    std::lock_guard<std::mutex> lock(dialect->getPatternSetCacheMutex());
+    auto &slot = dialect->getPatternSetCache();
+    if (slot) {
+      auto *cache = static_cast<FrozenPatternCache *>(slot.get());
+      for (const auto &[key, value] : cache->entries) {
+        if (key == cacheKey)
+          return value;
+      }
+    }
+  }
+
   RewritePatternSet patterns(ctx);
-  if (!getRegion().empty()) {
-    for (Operation &op : getRegion().front()) {
+  if (!applyOp.getRegion().empty()) {
+    for (Operation &op : applyOp.getRegion().front()) {
       if (auto blockOrderDesc =
               dyn_cast<BlockOrderPatternDescriptorOpInterface>(&op)) {
-        blockOrderDesc.populatePatternsWithBlockOrder(patterns, &blockOrder);
+        // Cached pattern sets must not capture a stack-allocated
+        // `BlockOpOrder *`; patterns resolve the thread-local active order via
+        // `enzyme::effectiveBlockOrder`.
+        blockOrderDesc.populatePatternsWithBlockOrder(
+            patterns, canCache ? nullptr : &blockOrder);
+      } else if (canCache) {
+        cast<PatternDescriptorOpInterface>(&op).populatePatterns(patterns);
       } else {
         cast<PatternDescriptorOpInterface>(&op).populatePatternsWithState(
             patterns, state);
@@ -377,64 +436,126 @@ DiagnosedSilenceableFailure ApplyEnzymeHLOPatternsOp::applyToOne(
     }
   }
 
-  BlockOpOrderForwardingListener listener(rewriter.getListener(), blockOrder);
-  GreedyRewriteConfig config;
-  config.setListener(&listener);
   FrozenRewritePatternSet frozenPatterns(std::move(patterns));
-
-  config.setMaxIterations(getMaxIterations() == -1
-                              ? GreedyRewriteConfig::kNoLimit
-                              : getMaxIterations());
-  config.setMaxNumRewrites(getMaxNumRewrites() == -1
-                               ? GreedyRewriteConfig::kNoLimit
-                               : getMaxNumRewrites());
-
-  // The ops the patterns reach are below the isolated op around `target`.
-  Operation *isolated =
-      target->hasTrait<OpTrait::IsIsolatedFromAbove>()
-          ? target
-          : target->getParentWithTrait<OpTrait::IsIsolatedFromAbove>();
-  enzyme::CheckedRewriteScope rewriteScope(isolated,
-                                           /*trackStaticShapes=*/true);
-
-  if (target->hasTrait<OpTrait::IsIsolatedFromAbove>()) {
-    config.enableCSEBetweenIterations(getApplyCse());
-    if (failed(applyPatternsGreedily(target, frozenPatterns, config))) {
-      return emitSilenceableFailure(target)
-             << "greedy pattern application failed";
+  if (canCache) {
+    std::lock_guard<std::mutex> lock(dialect->getPatternSetCacheMutex());
+    auto &slot = dialect->getPatternSetCache();
+    if (!slot)
+      slot = std::make_shared<FrozenPatternCache>();
+    auto *cache = static_cast<FrozenPatternCache *>(slot.get());
+    bool alreadyInserted = false;
+    for (const auto &entry : cache->entries) {
+      if (entry.first == cacheKey) {
+        alreadyInserted = true;
+        break;
+      }
     }
+    if (!alreadyInserted) {
+      if (cache->entries.size() >= FrozenPatternCache::kMaxEntries)
+        cache->entries.erase(cache->entries.begin());
+      cache->entries.emplace_back(std::move(cacheKey), frozenPatterns);
+    }
+  }
+  return frozenPatterns;
+}
+} // namespace
+
+DiagnosedSilenceableFailure
+ApplyEnzymeHLOPatternsOp::apply(TransformRewriter &rewriter,
+                                TransformResults &results,
+                                TransformState &state) {
+  SmallVector<Operation *> targets =
+      llvm::to_vector(state.getPayloadOps(getTarget()));
+  if (targets.empty())
     return DiagnosedSilenceableFailure::success();
+
+  enzyme::BlockOpOrder blockOrder;
+  FrozenRewritePatternSet frozenPatterns =
+      getOrCreateFrozenPatterns(*this, state, blockOrder);
+
+  BlockOpOrderForwardingListener listener(rewriter.getListener(), blockOrder);
+  GreedyRewriteConfig baseConfig;
+  baseConfig.setListener(&listener);
+  baseConfig.setMaxIterations(getMaxIterations() == -1
+                                  ? GreedyRewriteConfig::kNoLimit
+                                  : getMaxIterations());
+  baseConfig.setMaxNumRewrites(getMaxNumRewrites() == -1
+                                   ? GreedyRewriteConfig::kNoLimit
+                                   : getMaxNumRewrites());
+
+  enzyme::ActiveBlockOpOrderScope activeOrder(&blockOrder);
+  OpBuilder::InsertionGuard guard(rewriter);
+  SmallVector<Diagnostic> silenceableStack;
+  for (Operation *target : targets) {
+    if (target->isAncestor(getOperation())) {
+      DiagnosedDefiniteFailure diag =
+          emitDefiniteFailure()
+          << "cannot apply transform to itself (or one of its ancestors)";
+      diag.attachNote(target->getLoc()) << "target payload op";
+      return diag;
+    }
+
+    blockOrder.clear();
+    rewriter.setInsertionPoint(target);
+
+    // The ops the patterns reach are below the isolated op around `target`.
+    Operation *isolated =
+        target->hasTrait<OpTrait::IsIsolatedFromAbove>()
+            ? target
+            : target->getParentWithTrait<OpTrait::IsIsolatedFromAbove>();
+    enzyme::CheckedRewriteScope rewriteScope(isolated,
+                                             /*trackStaticShapes=*/true);
+
+    GreedyRewriteConfig config = baseConfig;
+    if (target->hasTrait<OpTrait::IsIsolatedFromAbove>()) {
+      config.enableCSEBetweenIterations(getApplyCse());
+      if (failed(applyPatternsGreedily(target, frozenPatterns, config))) {
+        DiagnosedSilenceableFailure diag =
+            emitSilenceableFailure(target)
+            << "greedy pattern application failed";
+        diag.takeDiagnostics(silenceableStack);
+      }
+      continue;
+    }
+
+    static constexpr int64_t kNumMaxIterations = 50;
+    int64_t iteration = 0;
+    bool cseChanged = false;
+    bool targetFailed = false;
+    do {
+      SmallVector<Operation *> ops;
+      target->walk([&](Operation *nestedOp) {
+        if (target != nestedOp)
+          ops.push_back(nestedOp);
+      });
+
+      if (failed(applyOpPatternsGreedily(ops, frozenPatterns, config))) {
+        DiagnosedSilenceableFailure diag =
+            emitSilenceableFailure(target)
+            << "greedy pattern application failed";
+        diag.takeDiagnostics(silenceableStack);
+        targetFailed = true;
+        break;
+      }
+
+      if (getApplyCse()) {
+        DominanceInfo domInfo;
+        mlir::eliminateCommonSubExpressions(rewriter, domInfo, target,
+                                            &cseChanged);
+        // CSE uses the outer rewriter rather than `listener`, so drop cached
+        // block labels before the next iteration.
+        if (cseChanged)
+          blockOrder.clear();
+      }
+    } while (cseChanged && ++iteration < kNumMaxIterations);
+
+    if (!targetFailed && iteration == kNumMaxIterations)
+      return emitDefiniteFailure() << "fixpoint iteration did not converge";
   }
 
-  static constexpr int64_t kNumMaxIterations = 50;
-  int64_t iteration = 0;
-  bool cseChanged = false;
-  do {
-    SmallVector<Operation *> ops;
-    target->walk([&](Operation *nestedOp) {
-      if (target != nestedOp)
-        ops.push_back(nestedOp);
-    });
-
-    if (failed(applyOpPatternsGreedily(ops, frozenPatterns, config))) {
-      return emitSilenceableFailure(target)
-             << "greedy pattern application failed";
-    }
-
-    if (getApplyCse()) {
-      DominanceInfo domInfo;
-      mlir::eliminateCommonSubExpressions(rewriter, domInfo, target,
-                                          &cseChanged);
-      // CSE uses the outer rewriter rather than `listener`, so drop cached
-      // block labels before the next iteration.
-      if (cseChanged)
-        blockOrder.clear();
-    }
-  } while (cseChanged && ++iteration < kNumMaxIterations);
-
-  if (iteration == kNumMaxIterations)
-    return emitDefiniteFailure() << "fixpoint iteration did not converge";
-
+  if (!silenceableStack.empty())
+    return DiagnosedSilenceableFailure::silenceableFailure(
+        std::move(silenceableStack));
   return DiagnosedSilenceableFailure::success();
 }
 

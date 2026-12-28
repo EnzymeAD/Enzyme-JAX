@@ -382,6 +382,7 @@ cc_library(
     deps = [
         ":BlockOpOrder",
         ":CheckedRewrite",
+        ":EnzymeXLADialect",
         ":TransformOpsImplIncGen",
         ":TransformOpsIncGen",
         ":XLADerivatives",

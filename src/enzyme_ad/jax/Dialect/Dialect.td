@@ -33,6 +33,13 @@ def EnzymeXLA_Dialect : Dialect {
     static constexpr ::llvm::StringLiteral getParallelAttrName() {
       return "enzymexla.parallel";
     }
+
+    ::std::mutex &getPatternSetCacheMutex() { return patternSetCacheMutex; }
+    ::std::shared_ptr<void> &getPatternSetCache() { return patternSetCache; }
+
+  private:
+    ::std::mutex patternSetCacheMutex;
+    ::std::shared_ptr<void> patternSetCache;
   }];
 }
 

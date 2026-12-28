@@ -395,13 +395,15 @@ public:
 
 static bool isBeforeInBlock(enzyme::BlockOpOrder *blockOrder, Operation *a,
                             Operation *b) {
-  return blockOrder ? blockOrder->isBeforeInBlock(a, b) : a->isBeforeInBlock(b);
+  if (auto *order = enzyme::effectiveBlockOrder(blockOrder))
+    return order->isBeforeInBlock(a, b);
+  return a->isBeforeInBlock(b);
 }
 
 static bool dominates(enzyme::BlockOpOrder *blockOrder, Operation *a,
                       Operation *b, std::optional<DominanceInfo> &domInfo) {
-  if (blockOrder)
-    return blockOrder->dominates(a, b, domInfo);
+  if (auto *order = enzyme::effectiveBlockOrder(blockOrder))
+    return order->dominates(a, b, domInfo);
   if (!domInfo)
     domInfo.emplace();
   return domInfo->dominates(a, b);
@@ -410,8 +412,8 @@ static bool dominates(enzyme::BlockOpOrder *blockOrder, Operation *a,
 static bool properlyDominates(enzyme::BlockOpOrder *blockOrder, Operation *a,
                               Operation *b,
                               std::optional<DominanceInfo> &domInfo) {
-  if (blockOrder)
-    return blockOrder->properlyDominates(a, b, domInfo);
+  if (auto *order = enzyme::effectiveBlockOrder(blockOrder))
+    return order->properlyDominates(a, b, domInfo);
   if (!domInfo)
     domInfo.emplace();
   return domInfo->properlyDominates(a, b);
@@ -32506,8 +32508,8 @@ struct ReorderElementwiseAndShapeOpBase final
     // re-queued ahead of sibling ops on the greedy worklist.
     Block *previousBlock = op->getBlock();
     op->moveBefore(definingOp);
-    if (blockOrder)
-      blockOrder->notifyOperationInserted(
+    if (auto *order = enzyme::effectiveBlockOrder(blockOrder))
+      order->notifyOperationInserted(
           op, OpBuilder::InsertPoint(previousBlock, previousBlock->end()));
     definingOp->getResult(0).setType(result.getType());
     rewriter.replaceAllUsesWith(result, definingOp->getResult(0));
