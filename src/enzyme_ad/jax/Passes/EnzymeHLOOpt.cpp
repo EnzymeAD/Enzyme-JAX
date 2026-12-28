@@ -3508,7 +3508,12 @@ struct TransposeGather final
   LogicalResult matchAndRewriteImpl(stablehlo::TransposeOp op,
                                     PatternRewriter &rewriter) const {
     auto gather = op.getOperand().getDefiningOp<stablehlo::GatherOp>();
-    if (!gather || !gather->hasOneUse())
+    if (!gather || !gather->hasOneUse() || gather->getBlock() != op->getBlock())
+      return failure();
+    sdy::TensorShardingAttr opSharding = sdy::getSharding(op.getResult());
+    Attribute opMhloSharding = op->getAttr(xla::kMhloSharding);
+    if ((sdy::getSharding(gather.getResult()) && !opSharding) ||
+        (gather->hasAttr(xla::kMhloSharding) && !opMhloSharding))
       return failure();
     auto dims = gather.getDimensionNumbers();
     auto indicesTy =
@@ -3547,9 +3552,34 @@ struct TransposeGather final
         op.getContext(), dims.getOffsetDims(), dims.getCollapsedSliceDims(),
         dims.getOperandBatchingDims(), batching, dims.getStartIndexMap(),
         vectorDim);
-    rewriter.replaceOpWithNewOp<stablehlo::GatherOp>(
-        op, op.getType(), gather.getOperand(), indices, newDims,
-        gather.getSliceSizes(), gather.getIndicesAreSorted());
+    auto newGather = stablehlo::GatherOp::create(
+        rewriter, op.getLoc(), op.getType(), gather.getOperand(), indices,
+        newDims, gather.getSliceSizesAttr(), rewriter.getBoolAttr(false));
+    if (opSharding) {
+      sdy::setSharding(newGather.getResult(), opSharding);
+      MLIRContext *ctx = op.getContext();
+      SmallVector<sdy::DimensionShardingAttr> idxDimShardings;
+      if (opSharding.getRank() == rank) {
+        idxDimShardings.resize(idxRank);
+        for (int64_t r = 0; r < rank; ++r) {
+          if (indexDimOf[r] >= 0)
+            idxDimShardings[indexDimOf[r]] = opSharding.getDimSharding(r);
+        }
+        if (vectorDim < idxRank) {
+          idxDimShardings[vectorDim] = sdy::DimensionShardingAttr::get(
+              ctx, ArrayRef<sdy::AxisRefAttr>{},
+              /*isClosed=*/opSharding.isFullyClosed());
+        }
+      }
+      sdy::setSharding(indices.getResult(),
+                       sdy::TensorShardingAttr::get(
+                           ctx, opSharding.getMeshOrRef(), idxDimShardings,
+                           /*replicated_axes=*/{}, /*unreduced_axes=*/{}));
+    }
+    if (opMhloSharding)
+      newGather->setAttr(xla::kMhloSharding, opMhloSharding);
+    rewriter.replaceOp(op, newGather);
+    rewriter.eraseOp(gather);
     return success();
   }
 };
