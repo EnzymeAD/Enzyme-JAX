@@ -37146,6 +37146,135 @@ struct ReuseWrap final : CheckedOpRewritePattern<enzymexla::WrapOp, ReuseWrap> {
   }
 };
 
+/// Shrinks an `enzymexla.wrap` whose users are all `stablehlo.slice` ops to
+/// the bounding box of its users: pre-slices narrowed non-wrap dimensions
+/// before wrapping, trims unused `lhs`/`rhs` halo width along `wrapDim` (or
+/// eliminates the wrap altogether when all users stay within the interior),
+/// and rebases the slice users.
+struct ShrinkWrap final
+    : CheckedOpRewritePattern<enzymexla::WrapOp, ShrinkWrap> {
+  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(enzymexla::WrapOp wrap,
+                                    PatternRewriter &rewriter) const {
+    if (wrap.use_empty())
+      return failure();
+
+    auto operandTy = dyn_cast<RankedTensorType>(wrap.getOperand().getType());
+    if (!operandTy || !operandTy.hasStaticShape())
+      return failure();
+    int64_t rank = operandTy.getRank();
+    int64_t wrapDim = wrap.getDimension();
+    int64_t lhs = wrap.getLhs();
+    int64_t rhs = wrap.getRhs();
+    int64_t inputDimSize = operandTy.getDimSize(wrapDim);
+
+    SmallVector<stablehlo::SliceOp> sliceUsers;
+    SmallVector<int64_t> minStart, maxLimit;
+    for (Operation *user : wrap->getUsers()) {
+      auto sliceOp = dyn_cast<stablehlo::SliceOp>(user);
+      if (!sliceOp)
+        return failure();
+      ArrayRef<int64_t> starts = sliceOp.getStartIndices();
+      ArrayRef<int64_t> limits = sliceOp.getLimitIndices();
+      for (int64_t d = 0; d < rank; ++d)
+        if (starts[d] >= limits[d])
+          return failure();
+      if (sliceUsers.empty()) {
+        minStart.assign(starts.begin(), starts.end());
+        maxLimit.assign(limits.begin(), limits.end());
+      } else {
+        for (int64_t d = 0; d < rank; ++d) {
+          minStart[d] = std::min(minStart[d], starts[d]);
+          maxLimit[d] = std::max(maxLimit[d], limits[d]);
+        }
+      }
+      sliceUsers.push_back(sliceOp);
+    }
+
+    int64_t newLhs = std::max<int64_t>(0, lhs - minStart[wrapDim]);
+    int64_t newRhs =
+        std::max<int64_t>(0, maxLimit[wrapDim] - (lhs + inputDimSize));
+    int64_t shiftWrap = lhs - newLhs;
+
+    SmallVector<int64_t> preStart(rank, 0);
+    SmallVector<int64_t> preLimit(operandTy.getShape().begin(),
+                                  operandTy.getShape().end());
+    bool needsPreSlice = false;
+    if (newLhs > 0 || newRhs > 0) {
+      for (int64_t d = 0; d < rank; ++d) {
+        if (d == wrapDim)
+          continue;
+        if (minStart[d] == 0 && maxLimit[d] == operandTy.getDimSize(d))
+          continue;
+        preStart[d] = minStart[d];
+        preLimit[d] = maxLimit[d];
+        needsPreSlice = true;
+      }
+    }
+
+    if (!needsPreSlice && newLhs == lhs && newRhs == rhs)
+      return failure();
+
+    auto wrapSharding = sdy::getSharding(wrap.getResult());
+    auto operandSharding = sdy::getSharding(wrap.getOperand());
+
+    Value base = wrap.getOperand();
+    if (needsPreSlice) {
+      SmallVector<int64_t> preStride(rank, 1);
+      auto preSliceOp = stablehlo::SliceOp::create(
+          rewriter, wrap.getLoc(), base, preStart, preLimit, preStride);
+      if (operandSharding)
+        sdy::setSharding(preSliceOp.getResult(), operandSharding);
+      else if (wrapSharding)
+        sdy::setSharding(preSliceOp.getResult(), wrapSharding);
+      base = preSliceOp.getResult();
+    }
+
+    Value replacement = base;
+    if (newLhs > 0 || newRhs > 0) {
+      auto newWrap = enzymexla::WrapOp::create(rewriter, wrap.getLoc(), base,
+                                               newLhs, newRhs, wrapDim);
+      if (wrapSharding)
+        sdy::setSharding(newWrap.getResult(), wrapSharding);
+      replacement = newWrap.getResult();
+    }
+
+    auto repShape = cast<RankedTensorType>(replacement.getType()).getShape();
+    auto repSharding = sdy::getSharding(replacement);
+    for (stablehlo::SliceOp sliceOp : sliceUsers) {
+      SmallVector<int64_t> newStarts(sliceOp.getStartIndices().begin(),
+                                     sliceOp.getStartIndices().end());
+      SmallVector<int64_t> newLimits(sliceOp.getLimitIndices().begin(),
+                                     sliceOp.getLimitIndices().end());
+      ArrayRef<int64_t> strides = sliceOp.getStrides();
+      bool isIdentity = true;
+      for (int64_t d = 0; d < rank; ++d) {
+        int64_t shift = (d == wrapDim) ? shiftWrap : preStart[d];
+        newStarts[d] -= shift;
+        newLimits[d] -= shift;
+        if (newStarts[d] != 0 || newLimits[d] != repShape[d] || strides[d] != 1)
+          isIdentity = false;
+      }
+      auto sliceSharding = sdy::getSharding(sliceOp.getResult());
+      if (isIdentity && sliceSharding == repSharding &&
+          (!wrapSharding || wrapSharding == repSharding)) {
+        rewriter.replaceOp(sliceOp, replacement);
+      } else {
+        rewriter.startOpModification(sliceOp);
+        sliceOp.getOperandMutable().assign(replacement);
+        sliceOp.setStartIndices(newStarts);
+        sliceOp.setLimitIndices(newLimits);
+        if (!sliceSharding && wrapSharding && newLhs == 0 && newRhs == 0)
+          sdy::setSharding(sliceOp.getResult(), wrapSharding);
+        rewriter.finalizeOpModification(sliceOp);
+      }
+    }
+    rewriter.eraseOp(wrap);
+    return success();
+  }
+};
+
 // transpose(wrap) -> wrap(transpose)
 struct TransposeWrap final
     : CheckedOpRewritePattern<stablehlo::TransposeOp, TransposeWrap> {
@@ -51038,6 +51167,7 @@ struct EnzymeHLOOptPass
     patterns.add<SliceRotate>(context);
     patterns.add<SliceWrap>(context);
     patterns.add<ReuseWrap>(context, PatternBenefit(1), &blockOrder);
+    patterns.add<ShrinkWrap>(context);
     patterns.add<ReshapeWrap>(context);
     patterns.add<ReshapeExtend>(context);
     patterns.add<ReshapeRotate>(context);
