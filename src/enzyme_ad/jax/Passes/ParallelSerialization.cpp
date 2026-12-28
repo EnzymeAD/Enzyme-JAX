@@ -28,7 +28,9 @@ using namespace mlir::enzyme;
 namespace {
 
 struct ParallelSerialization : public OpRewritePattern<scf::ParallelOp> {
-  using OpRewritePattern<scf::ParallelOp>::OpRewritePattern;
+  bool nestedOnly;
+  ParallelSerialization(MLIRContext *context, bool nestedOnly)
+      : OpRewritePattern<scf::ParallelOp>(context), nestedOnly(nestedOnly) {}
 
   LogicalResult matchAndRewrite(scf::ParallelOp parallelOp,
                                 PatternRewriter &rewriter) const {
@@ -38,6 +40,8 @@ struct ParallelSerialization : public OpRewritePattern<scf::ParallelOp> {
     if (!reductionOp) {
       return failure();
     }
+    if (nestedOnly && !parallelOp->getParentOfType<scf::ParallelOp>())
+      return failure();
 
     // For a parallel loop, we essentially need to create an n-dimensional loop
     // nest. We do this by translating to scf.for ops and have those lowered in
@@ -117,7 +121,7 @@ struct SCFParallelSerializationPass
   void runOnOperation() override {
     auto m = getOperation();
     RewritePatternSet patterns(&getContext());
-    patterns.insert<ParallelSerialization>(&getContext());
+    patterns.insert<ParallelSerialization>(&getContext(), nestedOnly);
     GreedyRewriteConfig config;
     config.enableFolding();
     // Merging identical blocks threads the differing values through new

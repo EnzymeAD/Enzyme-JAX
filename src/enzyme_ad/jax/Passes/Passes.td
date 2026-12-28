@@ -1662,6 +1662,10 @@ def ParallelLICM : Pass<"parallel-licm"> {
 
 def SCFParallelSerialization : Pass<"parallel-serialization"> {
   let summary = "Serialize SCF parallel loops";
+  let options = [
+    Option<"nestedOnly", "nested-only", "bool", /*default=*/"false",
+           "Only serialize the loops nested in another parallel loop">
+  ];
 }
 
 def FixGPUFunc : Pass<"fix-gpu-func", "mlir::gpu::GPUModuleOp"> {
