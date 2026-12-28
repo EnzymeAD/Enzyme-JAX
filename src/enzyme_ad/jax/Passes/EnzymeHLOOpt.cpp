@@ -3419,6 +3419,26 @@ static TypedAttr foldBinaryOpIntOrFloat(TypedAttr lhs, TypedAttr rhs,
   return nullptr;
 }
 
+static bool isNonExpandingBroadcast(stablehlo::BroadcastInDimOp op) {
+  RankedTensorType operandTy = op.getOperand().getType();
+  RankedTensorType type = op.getType();
+  if (!operandTy.hasStaticShape() || !type.hasStaticShape())
+    return false;
+  ArrayRef<int64_t> dims = op.getBroadcastDimensions();
+  SmallVector<bool> mapped(type.getRank(), false);
+  for (int64_t i = 0, e = operandTy.getRank(); i < e; ++i) {
+    int64_t outDim = dims[i];
+    if (type.getDimSize(outDim) != operandTy.getDimSize(i))
+      return false;
+    mapped[outDim] = true;
+  }
+  for (int64_t j = 0, e = type.getRank(); j < e; ++j) {
+    if (!mapped[j] && type.getDimSize(j) != 1)
+      return false;
+  }
+  return true;
+}
+
 static bool isTransposeReshapeLikeBroadcast(stablehlo::BroadcastInDimOp op) {
   TypedValue<RankedTensorType> operand = op.getOperand();
   RankedTensorType operandTy = operand.getType();
@@ -3436,8 +3456,7 @@ static bool isTransposeReshapeLikeBroadcast(stablehlo::BroadcastInDimOp op) {
     return false;
   }
 
-  if (operandTy.hasStaticShape() && type.hasStaticShape() &&
-      type.getNumElements() == operandTy.getNumElements()) {
+  if (isNonExpandingBroadcast(op)) {
     // BroadcastInDim equivalent to reshape.
     if (isDimsIota) {
       return false;
@@ -3585,19 +3604,10 @@ struct TransposeLikeBroadcastGather final
         cast<RankedTensorType>(gather.getStartIndices().getType());
     if (!indicesType.hasStaticShape())
       return failure();
-    auto gatherType = cast<RankedTensorType>(gather.getType());
     auto resultType = op.getType();
     int64_t indicesRank = indicesType.getRank();
-    int64_t gatherRank = gatherType.getRank();
     int64_t resultRank = resultType.getRank();
     ArrayRef<int64_t> broadcastDims = op.getBroadcastDimensions();
-
-    // Zero-extent broadcasts satisfy isTransposeReshapeLikeBroadcast even when
-    // they expand a unit dimension; bail if any mapped dimension changes size.
-    for (int64_t i = 0; i < gatherRank; ++i) {
-      if (resultType.getDimSize(broadcastDims[i]) != gatherType.getDimSize(i))
-        return failure();
-    }
 
     auto dims = gather.getDimensionNumbers();
     int64_t vectorDim = dims.getIndexVectorDim();
@@ -5884,8 +5894,7 @@ private:
     if (isa<stablehlo::ReshapeOp, stablehlo::TransposeOp>(op))
       return true;
     auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(op);
-    return bcast && bcast.getType().getNumElements() ==
-                        bcast.getOperand().getType().getNumElements();
+    return bcast && isNonExpandingBroadcast(bcast);
   }
   struct Piece {
     SmallVector<Operation *> views; // outermost first, down to the slice
@@ -6041,8 +6050,7 @@ private:
     if (isa<stablehlo::TransposeOp>(op))
       return true;
     if (auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(op))
-      return bcast.getType().getNumElements() ==
-             bcast.getOperand().getType().getNumElements();
+      return isNonExpandingBroadcast(bcast);
     // A reshape whose dimensions map one to one onto the output's, each
     // input dimension kept whole (possibly split into several, or a unit one
     // inserted or deleted); a reshape that merges dimensions is not a view.
@@ -10239,19 +10247,6 @@ struct ElementwiseAllTransposeOperandsSimplifyBase
           bcastDims = bcastOp.getBroadcastDimensionsAttr();
           bcastInputShape.assign(inType.getShape().begin(),
                                  inType.getShape().end());
-          // Verify that the broadcast truly only permutes and inserts unit
-          // dimensions (matters when a zero-extent dimension makes
-          // getNumElements() == 0).
-          SmallVector<bool> mapped(resultType.getRank(), false);
-          for (auto [inIdx, outDim] : llvm::enumerate(bcastDims.asArrayRef())) {
-            if (inType.getDimSize(inIdx) != resultType.getDimSize(outDim))
-              return failure();
-            mapped[outDim] = true;
-          }
-          for (int64_t outDim = 0; outDim < resultType.getRank(); ++outDim) {
-            if (!mapped[outDim] && resultType.getDimSize(outDim) != 1)
-              return failure();
-          }
         } else if (bcastDims != bcastOp.getBroadcastDimensionsAttr() ||
                    ArrayRef<int64_t>(bcastInputShape) != inType.getShape()) {
           return rewriter.notifyMatchFailure(
@@ -15065,8 +15060,7 @@ private:
     if (isa<stablehlo::TransposeOp>(op))
       return true;
     auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(op);
-    return bcast && bcast.getType().getNumElements() ==
-                        bcast.getOperand().getType().getNumElements();
+    return bcast && isNonExpandingBroadcast(bcast);
   }
 
   // Where each dimension j of a dot's result in the first's form (the
@@ -15308,9 +15302,9 @@ private:
         continue;
       }
       if (auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(op)) {
-        auto inType = bcast.getOperand().getType();
-        if (inType.getNumElements() != bcast.getType().getNumElements())
+        if (!isNonExpandingBroadcast(bcast))
           break;
+        auto inType = bcast.getOperand().getType();
         ArrayRef<int64_t> dims = bcast.getBroadcastDimensions();
         SmallVector<int64_t> low(inType.getRank()), high(inType.getRank());
         for (int64_t &m : src.map) {
@@ -19681,13 +19675,8 @@ private:
       }
     }
     if (auto bcast = v.getDefiningOp<stablehlo::BroadcastInDimOp>()) {
-      auto inType = bcast.getOperand().getType();
-      ArrayRef<int64_t> dims = bcast.getBroadcastDimensions();
-      bool preserving = inType.getNumElements() == type.getNumElements();
-      for (auto [d, o] : llvm::enumerate(dims))
-        if (inType.getDimSize(d) != type.getDimSize(o))
-          preserving = false;
-      if (preserving) {
+      if (isNonExpandingBroadcast(bcast)) {
+        ArrayRef<int64_t> dims = bcast.getBroadcastDimensions();
         view.base = bcast.getOperand();
         view.map.assign(dims.begin(), dims.end());
         return true;
@@ -22335,8 +22324,7 @@ struct BroadcastInDimOpCanon final
       return success();
     }
 
-    if (operandTy.hasStaticShape() && type.hasStaticShape() &&
-        type.getNumElements() == operandTy.getNumElements()) {
+    if (isNonExpandingBroadcast(op)) {
       // BroadcastInDim equivalent to reshape.
       if (isDimsIota) {
         rewriter.replaceOpWithNewOp<stablehlo::ReshapeOp>(op, type, operand);
