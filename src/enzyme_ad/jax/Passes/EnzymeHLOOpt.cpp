@@ -24481,6 +24481,127 @@ static bool axesEqualOnDomain(const enzyme::ClampedAffineAxis &lhs,
 /// bound canonicalization compile time.
 static constexpr int64_t kMaxScannedElements = 65536;
 
+template <typename ReadElemFn>
+static LogicalResult
+extractClampedGridExprFromValues(RankedTensorType tensorTy,
+                                 int64_t indexVectorDim, int64_t comp,
+                                 ClampedGridExpr &out, ReadElemFn &&readElem) {
+  int64_t rank = tensorTy.getRank();
+  ArrayRef<int64_t> shape = tensorTy.getShape();
+  bool whole = indexVectorDim >= rank || shape[indexVectorDim] == 1;
+  SmallVector<int64_t> strides = computeStrides(shape);
+
+  int64_t baseLinear = whole ? 0 : comp * strides[indexVectorDim];
+  auto baseVal = readElem(baseLinear);
+  if (!baseVal)
+    return failure();
+
+  int64_t varyDim = -1;
+  for (int64_t dim = 0; dim < rank; ++dim) {
+    if (!whole && dim == indexVectorDim)
+      continue;
+    if (shape[dim] <= 1)
+      continue;
+    bool varies = false;
+    for (int64_t stepIdx = 1; stepIdx < shape[dim]; ++stepIdx) {
+      auto elemVal = readElem(baseLinear + stepIdx * strides[dim]);
+      if (!elemVal)
+        return failure();
+      if (*elemVal != *baseVal) {
+        varies = true;
+        break;
+      }
+    }
+    if (varies) {
+      if (varyDim != -1)
+        return failure();
+      varyDim = dim;
+    }
+  }
+
+  SmallVector<int64_t> profile;
+  if (varyDim >= 0) {
+    profile.reserve(shape[varyDim]);
+    for (int64_t stepIdx = 0; stepIdx < shape[varyDim]; ++stepIdx) {
+      auto elemVal = readElem(baseLinear + stepIdx * strides[varyDim]);
+      if (!elemVal)
+        return failure();
+      profile.push_back(*elemVal);
+    }
+  } else {
+    profile.push_back(*baseVal);
+  }
+
+  // Visit only the slice with `coord[indexVectorDim] == comp` without dividing
+  // linear indices on every element.
+  SmallVector<int64_t> iterDims;
+  int64_t varyIterPos = -1;
+  for (int64_t dim = 0; dim < rank; ++dim) {
+    if ((!whole && dim == indexVectorDim) || shape[dim] <= 1)
+      continue;
+    if (dim == varyDim)
+      varyIterPos = static_cast<int64_t>(iterDims.size());
+    iterDims.push_back(dim);
+  }
+
+  SmallVector<int64_t> iterCoord(iterDims.size(), 0);
+  int64_t linearIdx = baseLinear;
+  while (true) {
+    auto elemVal = readElem(linearIdx);
+    if (!elemVal)
+      return failure();
+    int64_t expected =
+        varyIterPos >= 0 ? profile[iterCoord[varyIterPos]] : profile[0];
+    if (*elemVal != expected)
+      return failure();
+
+    int64_t pos = static_cast<int64_t>(iterDims.size()) - 1;
+    for (; pos >= 0; --pos) {
+      int64_t dim = iterDims[pos];
+      ++iterCoord[pos];
+      linearIdx += strides[dim];
+      if (iterCoord[pos] < shape[dim])
+        break;
+      linearIdx -= shape[dim] * strides[dim];
+      iterCoord[pos] = 0;
+    }
+    if (pos < 0)
+      break;
+  }
+
+  if (varyDim < 0) {
+    out = ClampedGridExpr::makeConst(profile[0]);
+    return success();
+  }
+  auto axis = enzyme::detectClampedAffineRamp(profile);
+  if (!axis)
+    return failure();
+  out = ClampedGridExpr::makeAxis(varyDim, shape[varyDim], *axis);
+  return success();
+}
+
+template <typename ElemT> struct RawIntAttrReader {
+  const char *data;
+  std::optional<int64_t> operator()(int64_t idx) const {
+    ElemT v;
+    std::memcpy(&v, data + static_cast<size_t>(idx) * sizeof(ElemT),
+                sizeof(ElemT));
+    if constexpr (std::is_same_v<ElemT, uint64_t>) {
+      if (v > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+        return std::nullopt;
+    }
+    return static_cast<int64_t>(v);
+  }
+};
+
+struct APIntAttrReader {
+  decltype(std::declval<DenseElementsAttr>().getValues<APInt>()) values;
+  IntegerType intTy;
+  std::optional<int64_t> operator()(int64_t idx) const {
+    return apIntToCheckedI64(values[idx], intTy);
+  }
+};
+
 /// Extracts component `comp` along `indexVectorDim` from a constant integer
 /// `attr` into `out`, returning failure if it is not a 1D clamped-affine ramp
 /// or exceeds the element scan cap.
@@ -24500,81 +24621,36 @@ static LogicalResult extractClampedGridExprFromAttr(DenseElementsAttr attr,
     return success();
   }
 
-  if (tensorTy.getNumElements() > kMaxScannedElements)
+  int64_t numElems = tensorTy.getNumElements();
+  if (numElems == 0 || numElems > kMaxScannedElements)
     return failure();
 
-  int64_t rank = tensorTy.getRank();
-  ArrayRef<int64_t> shape = tensorTy.getShape();
-  bool whole = indexVectorDim >= rank || shape[indexVectorDim] == 1;
-  SmallVector<int64_t> strides = computeStrides(shape);
-  auto values = attr.getValues<APInt>();
-
-  int64_t baseLinear = whole ? 0 : comp * strides[indexVectorDim];
-  auto baseVal = apIntToCheckedI64(values[baseLinear], intTy);
-  if (!baseVal)
-    return failure();
-
-  int64_t varyDim = -1;
-  for (int64_t dim = 0; dim < rank; ++dim) {
-    if (!whole && dim == indexVectorDim)
-      continue;
-    if (shape[dim] <= 1)
-      continue;
-    bool varies = false;
-    for (int64_t stepIdx = 1; stepIdx < shape[dim]; ++stepIdx) {
-      auto elemVal =
-          apIntToCheckedI64(values[baseLinear + stepIdx * strides[dim]], intTy);
-      if (!elemVal)
-        return failure();
-      if (*elemVal != *baseVal) {
-        varies = true;
-        break;
-      }
-    }
-    if (varies) {
-      if (varyDim != -1)
-        return failure();
-      varyDim = dim;
-    }
+  ArrayRef<char> rawData = attr.getRawData();
+  unsigned width = intTy.getWidth();
+  if (width == 64 &&
+      rawData.size() == static_cast<size_t>(numElems) * sizeof(int64_t)) {
+    if (intTy.isUnsigned())
+      return extractClampedGridExprFromValues(
+          tensorTy, indexVectorDim, comp, out,
+          RawIntAttrReader<uint64_t>{rawData.data()});
+    return extractClampedGridExprFromValues(
+        tensorTy, indexVectorDim, comp, out,
+        RawIntAttrReader<int64_t>{rawData.data()});
+  }
+  if (width == 32 &&
+      rawData.size() == static_cast<size_t>(numElems) * sizeof(int32_t)) {
+    if (intTy.isUnsigned())
+      return extractClampedGridExprFromValues(
+          tensorTy, indexVectorDim, comp, out,
+          RawIntAttrReader<uint32_t>{rawData.data()});
+    return extractClampedGridExprFromValues(
+        tensorTy, indexVectorDim, comp, out,
+        RawIntAttrReader<int32_t>{rawData.data()});
   }
 
-  SmallVector<int64_t> profile;
-  if (varyDim >= 0) {
-    profile.reserve(shape[varyDim]);
-    for (int64_t stepIdx = 0; stepIdx < shape[varyDim]; ++stepIdx) {
-      auto elemVal = apIntToCheckedI64(
-          values[baseLinear + stepIdx * strides[varyDim]], intTy);
-      if (!elemVal)
-        return failure();
-      profile.push_back(*elemVal);
-    }
-  } else {
-    profile.push_back(*baseVal);
-  }
-
-  SmallVector<int64_t> coord(rank, 0);
-  for (int64_t linearIdx = 0, numElems = tensorTy.getNumElements();
-       linearIdx < numElems; ++linearIdx) {
-    linearToMultiIndex(linearIdx, strides, coord);
-    if (!whole && coord[indexVectorDim] != comp)
-      continue;
-    auto elemVal = apIntToCheckedI64(values[linearIdx], intTy);
-    if (!elemVal)
-      return failure();
-    int64_t expected = varyDim >= 0 ? profile[coord[varyDim]] : profile[0];
-    if (*elemVal != expected)
-      return failure();
-  }
-
-  if (varyDim < 0) {
-    out = ClampedGridExpr::makeConst(profile[0]);
-    return success();
-  }
-  auto axis = enzyme::detectClampedAffineRamp(profile);
-  if (!axis)
-    return failure();
-  out = ClampedGridExpr::makeAxis(varyDim, shape[varyDim], *axis);
-  return success();
+  return extractClampedGridExprFromValues(
+      tensorTy, indexVectorDim, comp, out,
+      APIntAttrReader{attr.getValues<APInt>(), intTy});
 }
 
 /// Cache of `extractClampedGridExpr` results keyed by `(value, indexVectorDim,
@@ -25454,9 +25530,10 @@ struct GatherOpCanon final
   /// optional edge `broadcast_in_dim` and `concatenate`, and optional `reverse`
   /// or `broadcast_in_dim`, carrying the gather's `sdy.sharding` over to the
   /// result.
-  static LogicalResult
-  tryRewriteGatherWithClampedIotaIndexing(stablehlo::GatherOp op,
-                                          PatternRewriter &rewriter) {
+  static LogicalResult tryRewriteGatherWithClampedIotaIndexing(
+      stablehlo::GatherOp op, PatternRewriter &rewriter,
+      std::optional<ArrayRef<ClampedGridExpr>> precomputedExprs =
+          std::nullopt) {
     Value operand = op.getOperand();
     Value indices = op.getStartIndices();
     auto operandTy = dyn_cast<RankedTensorType>(operand.getType());
@@ -25486,6 +25563,8 @@ struct GatherOpCanon final
             static_cast<int64_t>(startIndexMap.size()))
       return failure();
     if (indexVectorDim == idxRank && startIndexMap.size() != 1)
+      return failure();
+    if (precomputedExprs && precomputedExprs->size() != startIndexMap.size())
       return failure();
 
     SmallVector<int64_t> gridShape;
@@ -25547,9 +25626,12 @@ struct GatherOpCanon final
       if (sliceSizes[opDim] != 1)
         return failure();
       ClampedGridExpr expr;
-      if (failed(extractClampedGridExpr(indices, indexVectorDim, comp, expr,
-                                        memo)))
+      if (precomputedExprs) {
+        expr = (*precomputedExprs)[comp];
+      } else if (failed(extractClampedGridExpr(indices, indexVectorDim, comp,
+                                               expr, memo))) {
         return failure();
+      }
       auto range = expr.axis.getRange();
       if (!range || range->first < 0 ||
           range->second >= operandTy.getDimSize(opDim))
@@ -26002,9 +26084,14 @@ static DenseElementsAttr sliceGatherIndexAxis(DenseElementsAttr indices,
 /// `GatherOpCanon::tryRewriteGatherWithClampedIotaIndexing` rewrites a gather
 /// of such indices that has neither a window along an indexed dimension nor
 /// batching dimensions into a slice.
-static bool isGatherIndexBox(DenseElementsAttr indices, int64_t indexVectorDim,
-                             ArrayRef<int64_t> dimSizes) {
+static bool
+isGatherIndexBox(DenseElementsAttr indices, int64_t indexVectorDim,
+                 ArrayRef<int64_t> dimSizes,
+                 SmallVectorImpl<ClampedGridExpr> *outExprs = nullptr) {
   SmallVector<int64_t> rampDims;
+  SmallVector<ClampedGridExpr> exprs;
+  if (outExprs)
+    exprs.reserve(dimSizes.size());
   for (auto [comp, dimSize] : llvm::enumerate(dimSizes)) {
     ClampedGridExpr expr;
     if (failed(extractClampedGridExprFromAttr(indices, indexVectorDim, comp,
@@ -26013,12 +26100,16 @@ static bool isGatherIndexBox(DenseElementsAttr indices, int64_t indexVectorDim,
     auto range = expr.axis.getRange();
     if (!range || range->first < 0 || range->second >= dimSize)
       return false;
+    if (outExprs)
+      exprs.push_back(expr);
     if (expr.dim < 0 || expr.axis.isConstant())
       continue;
     if (llvm::is_contained(rampDims, expr.dim))
       return false;
     rampDims.push_back(expr.dim);
   }
+  if (outExprs)
+    outExprs->assign(exprs.begin(), exprs.end());
   return true;
 }
 
@@ -26030,6 +26121,8 @@ namespace {
 struct GatherIndexCut {
   /// The start indices of a box (`outer < 0`).
   DenseElementsAttr indices;
+  /// Extracted per-component box expressions when `outer < 0`.
+  SmallVector<ClampedGridExpr> boxExprs;
   /// The length of this cut along its parent's cut axis (0 at the root).
   int64_t length = 0;
   /// The axis the runs lie along: dimension `outer` of the start indices with
@@ -26094,9 +26187,11 @@ cutGatherIndices(DenseElementsAttr indices, int64_t indexVectorDim,
         DenseElementsAttr runIndices = sliceGatherIndexAxis(
             indices, outer, inner, bounds[run], bounds[run + 1]);
         std::optional<GatherIndexCut> runCut;
-        if (isGatherIndexBox(runIndices, runVectorDim, dimSizes)) {
+        SmallVector<ClampedGridExpr> runExprs;
+        if (isGatherIndexBox(runIndices, runVectorDim, dimSizes, &runExprs)) {
           runCut.emplace();
           runCut->indices = runIndices;
+          runCut->boxExprs = std::move(runExprs);
         } else if (nested) {
           // A run that is cut in turn leaves one box at least to each of the
           // runs that follow.
@@ -26153,7 +26248,6 @@ struct GatherIndexRunsToSlices final
     auto resultTy = cast<RankedTensorType>(op.getType());
     auto dnums = op.getDimensionNumbers();
     int64_t indicesRank = indicesTy.getRank();
-    int64_t resultRank = resultTy.getRank();
     int64_t indexVectorDim = dnums.getIndexVectorDim();
     if (!dnums.getOperandBatchingDims().empty() ||
         resultTy.getNumElements() == 0 || indicesTy.getNumElements() == 0 ||
@@ -26178,12 +26272,12 @@ struct GatherIndexRunsToSlices final
     }
 
     GatherIndexCut cut;
-    if (isGatherIndexBox(indexAttr, indexVectorDim, indexedDimSizes)) {
-      // `GatherOpCanon` reads one box from a literal constant as it is.
-      if (isLiteral)
-        return GatherOpCanon::tryRewriteGatherWithClampedIotaIndexing(op,
-                                                                      rewriter);
+    SmallVector<ClampedGridExpr> rootExprs;
+    bool isBox = isGatherIndexBox(indexAttr, indexVectorDim, indexedDimSizes,
+                                  &rootExprs);
+    if (isBox) {
       cut.indices = indexAttr;
+      cut.boxExprs = std::move(rootExprs);
     } else {
       // Runs that are all boxes are preferred to runs that are cut in turn.
       std::optional<GatherIndexCut> found = cutGatherIndices(
@@ -26203,6 +26297,79 @@ struct GatherIndexRunsToSlices final
         return failure();
       cut = std::move(*found);
     }
+
+    // Collect compatible sibling gathers in the same block sharing `indices`
+    // before mutating so the constant evaluation and cut are reused across all
+    // of them. Deduplicate because a gather can reference `indices` as both
+    // operand and start indices.
+    Block *block = op->getBlock();
+    SmallPtrSet<Operation *, 8> seenSiblings;
+    SmallVector<stablehlo::GatherOp> siblings;
+    for (Operation *user : indices.getUsers()) {
+      auto sibling = dyn_cast<stablehlo::GatherOp>(user);
+      if (!sibling || sibling == op || sibling->getBlock() != block ||
+          sibling.getStartIndices() != indices ||
+          sibling.getResult() == indices ||
+          !seenSiblings.insert(sibling).second)
+        continue;
+      auto siblingOperandTy =
+          dyn_cast<RankedTensorType>(sibling.getOperand().getType());
+      auto siblingResultTy = dyn_cast<RankedTensorType>(sibling.getType());
+      if (!siblingOperandTy || !siblingOperandTy.hasStaticShape() ||
+          !siblingResultTy || !siblingResultTy.hasStaticShape())
+        continue;
+      auto siblingDnums = sibling.getDimensionNumbers();
+      if (siblingDnums.getIndexVectorDim() != indexVectorDim ||
+          !siblingDnums.getOperandBatchingDims().empty() ||
+          siblingOperandTy.getRank() == 0 ||
+          siblingOperandTy.getNumElements() == 0 ||
+          siblingResultTy.getNumElements() == 0 ||
+          siblingDnums.getStartIndexMap().size() != indexedDimSizes.size())
+        continue;
+      bool compatible = true;
+      for (auto [comp, dim] :
+           llvm::enumerate(siblingDnums.getStartIndexMap())) {
+        if (sibling.getSliceSizes()[dim] != 1 ||
+            siblingOperandTy.getDimSize(dim) != indexedDimSizes[comp]) {
+          compatible = false;
+          break;
+        }
+      }
+      if (compatible)
+        siblings.push_back(sibling);
+    }
+
+    if (isBox && isLiteral) {
+      // `GatherOpCanon` reads one box from a literal constant as it is.
+      if (failed(GatherOpCanon::tryRewriteGatherWithClampedIotaIndexing(
+              op, rewriter, ArrayRef<ClampedGridExpr>(cut.boxExprs))))
+        return failure();
+      for (stablehlo::GatherOp sibling : siblings) {
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPoint(sibling);
+        (void)GatherOpCanon::tryRewriteGatherWithClampedIotaIndexing(
+            sibling, rewriter, ArrayRef<ClampedGridExpr>(cut.boxExprs));
+      }
+      return success();
+    }
+
+    rewriteGatherWithCut(op, cut, rewriter);
+    for (stablehlo::GatherOp sibling : siblings) {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPoint(sibling);
+      rewriteGatherWithCut(sibling, cut, rewriter);
+    }
+    return success();
+  }
+
+private:
+  static void rewriteGatherWithCut(stablehlo::GatherOp op,
+                                   const GatherIndexCut &cut,
+                                   PatternRewriter &rewriter) {
+    auto resultTy = cast<RankedTensorType>(op.getType());
+    auto dnums = op.getDimensionNumbers();
+    int64_t resultRank = resultTy.getRank();
+    int64_t indexVectorDim = dnums.getIndexVectorDim();
 
     // The batch dimensions of the result are, in order, the dimensions of
     // the start indices but the index vector one.
@@ -26231,7 +26398,8 @@ struct GatherIndexRunsToSlices final
         /*operandBatchingDims=*/{}, /*startIndicesBatchingDims=*/{},
         dnums.getStartIndexMap(), dimWithout(indexVectorDim, inner));
 
-    SmallVector<stablehlo::GatherOp> gathers;
+    SmallVector<std::pair<stablehlo::GatherOp, ArrayRef<ClampedGridExpr>>>
+        gathers;
     Value result = emitCut(op, cut, batchDims, innerDim, boxDnums, boxShape,
                            gathers, rewriter);
     if (inner >= 0) {
@@ -26261,34 +26429,35 @@ struct GatherIndexRunsToSlices final
     // a gather that is the result. A gather is only left where the slice
     // would be a value that exists with another sharding: one box that is
     // the whole operand.
-    for (stablehlo::GatherOp gather : gathers) {
+    for (auto [gather, boxExprs] : gathers) {
       rewriter.setInsertionPoint(gather);
-      (void)GatherOpCanon::tryRewriteGatherWithClampedIotaIndexing(gather,
-                                                                   rewriter);
+      (void)GatherOpCanon::tryRewriteGatherWithClampedIotaIndexing(
+          gather, rewriter, boxExprs);
     }
-    return success();
   }
 
-private:
   /// Builds leaf `stablehlo.gather` ops for the boxes of `cut`, recording them
   /// in `gathers`, and joins them with `stablehlo.concatenate`s along each
   /// cut's axis.
-  static Value emitCut(stablehlo::GatherOp op, const GatherIndexCut &cut,
-                       ArrayRef<int64_t> batchDims, int64_t innerDim,
-                       stablehlo::GatherDimensionNumbersAttr boxDnums,
-                       SmallVector<int64_t> &shape,
-                       SmallVectorImpl<stablehlo::GatherOp> &gathers,
-                       PatternRewriter &rewriter) {
+  static Value emitCut(
+      stablehlo::GatherOp op, const GatherIndexCut &cut,
+      ArrayRef<int64_t> batchDims, int64_t innerDim,
+      stablehlo::GatherDimensionNumbersAttr boxDnums,
+      SmallVector<int64_t> &shape,
+      SmallVectorImpl<std::pair<stablehlo::GatherOp, ArrayRef<ClampedGridExpr>>>
+          &gathers,
+      PatternRewriter &rewriter) {
     if (cut.outer < 0) {
       auto resultTy = cast<RankedTensorType>(op.getType());
       Value boxIndices =
           stablehlo::ConstantOp::create(rewriter, op.getLoc(), cut.indices);
-      gathers.push_back(stablehlo::GatherOp::create(
+      auto gather = stablehlo::GatherOp::create(
           rewriter, op.getLoc(),
           RankedTensorType::get(shape, resultTy.getElementType()),
           op.getOperand(), boxIndices, boxDnums, op.getSliceSizesAttr(),
-          rewriter.getBoolAttr(false)));
-      return gathers.back().getResult();
+          rewriter.getBoolAttr(false));
+      gathers.emplace_back(gather, ArrayRef<ClampedGridExpr>(cut.boxExprs));
+      return gather.getResult();
     }
     int64_t concatDim = dimWithout(
         batchDims[dimWithout(cut.outer,
