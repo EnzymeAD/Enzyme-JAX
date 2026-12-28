@@ -2086,6 +2086,20 @@ evaluateIntegerConstantImpl(Value v, int64_t maxElements, bool iotas,
         values->push_back(APInt(width, (i / stride) % ty.getDimSize(dim),
                                 /*isSigned=*/false, /*implicitTrunc=*/true));
     }
+  } else if (auto bitcast = dyn_cast<stablehlo::BitcastConvertOp>(op)) {
+    // A bitcast between integer tensors of the same shape and element width
+    // keeps every element's bits; signedness is carried by the type alone.
+    auto fromTy = dyn_cast<RankedTensorType>(bitcast.getOperand().getType());
+    if (!fromTy || fromTy.getShape() != ty.getShape())
+      return std::nullopt;
+    auto fromElem = dyn_cast<IntegerType>(fromTy.getElementType());
+    if (!fromElem || fromElem.getWidth() != ty.getElementTypeBitWidth())
+      return std::nullopt;
+    auto arg = evaluateIntegerConstantImpl(bitcast.getOperand(), maxElements,
+                                           iotas, memo, depth + 1);
+    if (!arg)
+      return std::nullopt;
+    return memo.try_emplace(v, *arg).first->second;
   } else if (isEvaluatedElementwise(op) || isEvaluatedMovement(op) ||
              isa<stablehlo::ConcatenateOp, stablehlo::PadOp>(op)) {
     SmallVector<EvaluatedConstant> args;
