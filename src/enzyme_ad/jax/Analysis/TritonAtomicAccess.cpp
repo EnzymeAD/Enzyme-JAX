@@ -335,7 +335,7 @@ public:
     auto domain = active(op.getMask(), lanes);
     // An unknown mask may overestimate conflicts, but must never be
     // counted as a guaranteed store or used to synthesize a new load mask.
-    if ((requireExact || isa<tt::StoreOp>(op)) && !exactMask)
+    if (requireExact && !exactMask)
       return {};
     return offset.as_map().intersect_domain(domain);
   }
@@ -446,10 +446,10 @@ getLoopAxes(isl::ctx ctx, Operation *op, Block *entry, ArrayRef<int64_t> grid,
 }
 
 template <typename Op>
-static isl::map getWrites(isl::ctx ctx, Op op, BlockArgument base,
-                          ArrayRef<int64_t> grid,
-                          const DenseMap<Value, int64_t> &constants,
-                          bool allowConditional = false) {
+static isl::map
+getWrites(isl::ctx ctx, Op op, BlockArgument base, ArrayRef<int64_t> grid,
+          const DenseMap<Value, int64_t> &constants,
+          bool allowConditional = false, bool requireExact = false) {
   // A scalar row reduction has the same program and loop coordinates
   // as a tile, but no lane dimensions.
   ArrayRef<int64_t> shape;
@@ -464,7 +464,8 @@ static isl::map getWrites(isl::ctx ctx, Op op, BlockArgument base,
                            /*allowClipped=*/true, allowConditional);
   if (!loops)
     return {};
-  return TileAccess(ctx, grid, *loops, shape, constants).writes(op, base);
+  return TileAccess(ctx, grid, *loops, shape, constants)
+      .writes(op, base, requireExact);
 }
 static bool getLaunchConstants(BlockArgument base, ArrayRef<int64_t> grid,
                                ArrayRef<int64_t> gradientConstants,
@@ -843,7 +844,9 @@ std::optional<int64_t> mlir::enzyme::getTritonWrittenElements(
   isl_ctx_set_max_operations(ctx.get(), 100000);
   isl::set written;
   for (auto store : stores) {
-    auto access = getWrites(ctx.get(), store, base, grid, constants);
+    // Unlike injectivity, coverage needs the exact set of active lanes.
+    auto access = getWrites(ctx.get(), store, base, grid, constants,
+                            /*allowConditional=*/false, /*requireExact=*/true);
     if (access.is_null())
       return std::nullopt;
     auto range = access.range();

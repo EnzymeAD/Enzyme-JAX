@@ -3088,6 +3088,26 @@ static void specializeFullVectorTiles(tt::FuncOp fn) {
 
 // Register the selected patterns together so a rewrite can expose matches
 // for any other pattern, irrespective of their registration order.
+// A masked output is available only on the rows it writes. For the
+// complementary rows the log-sum-exp of an all -inf tile is exactly -inf.
+// Recognize either a row selection or its predicated-load lowering.
+static bool fillsInactiveRowsWithNegInf(Value row, Value mask) {
+  if (auto ext = row.getDefiningOp<arith::ExtFOp>())
+    row = ext.getIn();
+  Value cond, other;
+  if (auto select = row.getDefiningOp<arith::SelectOp>()) {
+    cond = select.getCondition();
+    other = select.getFalseValue();
+  } else if (auto load = row.getDefiningOp<tt::LoadOp>()) {
+    cond = load.getMask();
+    other = load.getOther();
+  }
+  if (!cond || !other || !matchPattern(other, m_NegInfFloat()))
+    return false;
+  auto splat = cond.getDefiningOp<tt::SplatOp>();
+  return splat && splat.getSrc() == mask;
+}
+
 // In the derivative of a guarded log-sum-exp, the shift cancels between
 // exp(x - shift) and its sum. A saved FP32 LSE is a suitable shift, but
 // exp(x - LSE) alone need not sum to one (e.g. large, tied logits).
@@ -3172,7 +3192,11 @@ static void recenterSavedLSE(tt::StoreOp store, BlockArgument output) {
     return;
 
   // Rematerialize only a direct address whose offset is already available
-  // before the maximum. The store is unique, unconditional and disjoint.
+  // before the maximum. A masked reload must give the exact empty-row
+  // sentinel without ever touching an unavailable memory location.
+  Value mask = store.getMask();
+  if (mask && !fillsInactiveRowsWithNegInf(max.getOperand(0), mask))
+    return;
   auto addr = store.getPtr().getDefiningOp<tt::AddPtrOp>();
   if (!addr || addr.getPtr() != output)
     return;
@@ -3182,7 +3206,12 @@ static void recenterSavedLSE(tt::StoreOp store, BlockArgument output) {
     return;
   OpBuilder b(max);
   Value ptr = b.clone(*addr)->getResult(0);
-  Value saved = tt::LoadOp::create(b, store.getLoc(), ptr);
+  Value pad;
+  if (mask)
+    pad = arith::ConstantOp::create(
+        b, store.getLoc(),
+        b.getF32FloatAttr(-std::numeric_limits<float>::infinity()));
+  Value saved = tt::LoadOp::create(b, store.getLoc(), ptr, mask, pad);
   lse.getResult().replaceAllUsesWith(saved);
   peak.replaceAllUsesWith(saved);
 }
@@ -3192,14 +3221,15 @@ static void recenterSavedLSE(tt::StoreOp store, BlockArgument output) {
 // that the caller already has. Never look through a truncation here.
 static void reuseSavedValue(tt::StoreOp store, BlockArgument output,
                             const Options &options) {
-  if (store.getMask() || store->getBlock() != output.getOwner() ||
-      options.gradientGrid.empty() ||
+  if (store->getBlock() != output.getOwner() || options.gradientGrid.empty() ||
       !enzyme::isInjectiveTritonStore(store, output, options.gradientGrid,
                                       options.gradientConstants))
     return;
 
   if (options.reuseSavedLSE)
     recenterSavedLSE(store, output);
+  if (store.getMask())
+    return;
   Value value = store.getValue();
   Operation *producer = value.getDefiningOp();
   if (!producer || !isa<math::ExpOp, math::Exp2Op, math::TanhOp, math::SqrtOp,
