@@ -56,3 +56,75 @@ func.func @main4_fail(%arg0: tensor<16x32xf64>, %arg1: tensor<i32>, %arg2: tenso
   return %1, %2 : tensor<5x18xf64>, tensor<10x20xf64>
 }
 
+// Clamped upper-OOB constant starts: both start 6 and start 7 with size 3 on
+// dim 8 clamp to start 5, so the merged slice is [5:8] (size 3), not [4:8].
+func.func @clamped_oob_starts(%arg0: tensor<8xf64>) -> (tensor<3xf64>, tensor<3xf64>) {
+  %c6 = stablehlo.constant dense<6> : tensor<i32>
+  %c7 = stablehlo.constant dense<7> : tensor<i32>
+  %0 = stablehlo.negate %arg0 : tensor<8xf64>
+  %1 = stablehlo.dynamic_slice %0, %c6, sizes = [3] : (tensor<8xf64>, tensor<i32>) -> tensor<3xf64>
+  %2 = stablehlo.dynamic_slice %0, %c7, sizes = [3] : (tensor<8xf64>, tensor<i32>) -> tensor<3xf64>
+  return %1, %2 : tensor<3xf64>, tensor<3xf64>
+}
+
+// CHECK-LABEL: func.func @clamped_oob_starts(
+// CHECK-SAME: %[[A0:[^ ,:)]+]]: tensor<8xf64>) -> (tensor<3xf64>, tensor<3xf64>) {
+// CHECK-NEXT: %[[S:[^ ,:)]+]] = stablehlo.slice %[[A0]] [5:8] : (tensor<8xf64>) -> tensor<3xf64>
+// CHECK-NEXT: %[[N:[^ ,:)]+]] = stablehlo.negate %[[S]] : tensor<3xf64>
+// CHECK-NEXT: return %[[N]], %[[N]] : tensor<3xf64>, tensor<3xf64>
+// CHECK-NEXT: }
+
+// Negative constant start (-1 clamps to 0, must not collide with any sentinel
+// or abort in DynamicSliceOpCreate).
+func.func @negative_and_positive_starts(%arg0: tensor<8xf64>) -> (tensor<3xf64>, tensor<3xf64>) {
+  %cm1 = stablehlo.constant dense<-1> : tensor<i32>
+  %c2 = stablehlo.constant dense<2> : tensor<i32>
+  %0 = stablehlo.negate %arg0 : tensor<8xf64>
+  %1 = stablehlo.dynamic_slice %0, %c2, sizes = [3] : (tensor<8xf64>, tensor<i32>) -> tensor<3xf64>
+  %2 = stablehlo.dynamic_slice %0, %cm1, sizes = [3] : (tensor<8xf64>, tensor<i32>) -> tensor<3xf64>
+  return %1, %2 : tensor<3xf64>, tensor<3xf64>
+}
+
+// CHECK-LABEL: func.func @negative_and_positive_starts(
+// CHECK-SAME: %[[A0:[^ ,:)]+]]: tensor<8xf64>) -> (tensor<3xf64>, tensor<3xf64>) {
+// CHECK-NEXT: %[[S:[^ ,:)]+]] = stablehlo.slice %[[A0]] [0:5] : (tensor<8xf64>) -> tensor<5xf64>
+// CHECK-NEXT: %[[N:[^ ,:)]+]] = stablehlo.negate %[[S]] : tensor<5xf64>
+// CHECK-NEXT: %[[R2:[^ ,:)]+]] = stablehlo.slice %[[N]] [0:3] : (tensor<5xf64>) -> tensor<3xf64>
+// CHECK-NEXT: %[[R1:[^ ,:)]+]] = stablehlo.slice %[[N]] [2:5] : (tensor<5xf64>) -> tensor<3xf64>
+// CHECK-NEXT: return %[[R1]], %[[R2]] : tensor<3xf64>, tensor<3xf64>
+// CHECK-NEXT: }
+
+// Unsigned starts with MSB set (150 and 255 in ui8: 150 stays 150, 255 clamps
+// to 197; neither is sign-extended negative).
+func.func @unsigned_msb_starts(%arg0: tensor<200xf64>) -> (tensor<3xf64>, tensor<3xf64>) {
+  %c150 = stablehlo.constant dense<150> : tensor<ui8>
+  %c255 = stablehlo.constant dense<255> : tensor<ui8>
+  %0 = stablehlo.negate %arg0 : tensor<200xf64>
+  %1 = stablehlo.dynamic_slice %0, %c150, sizes = [3] : (tensor<200xf64>, tensor<ui8>) -> tensor<3xf64>
+  %2 = stablehlo.dynamic_slice %0, %c255, sizes = [3] : (tensor<200xf64>, tensor<ui8>) -> tensor<3xf64>
+  return %1, %2 : tensor<3xf64>, tensor<3xf64>
+}
+
+// CHECK-LABEL: func.func @unsigned_msb_starts(
+// CHECK-SAME: %[[A0:[^ ,:)]+]]: tensor<200xf64>) -> (tensor<3xf64>, tensor<3xf64>) {
+// CHECK-NEXT: %[[S:[^ ,:)]+]] = stablehlo.slice %[[A0]] [150:200] : (tensor<200xf64>) -> tensor<50xf64>
+// CHECK-NEXT: %[[N:[^ ,:)]+]] = stablehlo.negate %[[S]] : tensor<50xf64>
+// CHECK-NEXT: %[[R2:[^ ,:)]+]] = stablehlo.slice %[[N]] [47:50] : (tensor<50xf64>) -> tensor<3xf64>
+// CHECK-NEXT: %[[R1:[^ ,:)]+]] = stablehlo.slice %[[N]] [0:3] : (tensor<50xf64>) -> tensor<3xf64>
+// CHECK-NEXT: return %[[R1]], %[[R2]] : tensor<3xf64>, tensor<3xf64>
+// CHECK-NEXT: }
+
+// 0-D tensors have empty start_indices (previously crashed indexing [0]).
+func.func @zero_dim_starts(%arg0: tensor<f64>) -> (tensor<f64>, tensor<f64>) {
+  %0 = stablehlo.negate %arg0 : tensor<f64>
+  %1 = stablehlo.dynamic_slice %0, sizes = [] : (tensor<f64>) -> tensor<f64>
+  %2 = stablehlo.dynamic_slice %0, sizes = [] : (tensor<f64>) -> tensor<f64>
+  return %1, %2 : tensor<f64>, tensor<f64>
+}
+
+// CHECK-LABEL: func.func @zero_dim_starts(
+// CHECK-SAME: %[[A0:[^ ,:)]+]]: tensor<f64>) -> (tensor<f64>, tensor<f64>) {
+// CHECK-NEXT: %[[N:[^ ,:)]+]] = stablehlo.negate %[[A0]] : tensor<f64>
+// CHECK-NEXT: return %[[N]], %[[N]] : tensor<f64>, tensor<f64>
+// CHECK-NEXT: }
+
