@@ -105,3 +105,56 @@ func.func @signed_wrap(%x: tensor<8xf64>) -> tensor<4xf64> {
 // CHECK-NEXT: %3 = "stablehlo.gather"(%arg0, %2) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1>}> : (tensor<8xf64>, tensor<4x1xi8>) -> tensor<4xf64>
 // CHECK-NEXT: return %3 : tensor<4xf64>
 // CHECK-NEXT: }
+
+// Index (i - 4) mod 8 of unsigned integers, in which i - 4 wraps, so it is
+// 4 + i: the bitcasts to the unsigned type and back keep every bit.
+func.func @unsigned_bitcast(%x: tensor<8xf64>) -> tensor<4xf64> {
+  %i = stablehlo.iota dim = 0 : tensor<4x1xi64>
+  %four = stablehlo.constant dense<4> : tensor<4x1xi64>
+  %d = stablehlo.subtract %i, %four : tensor<4x1xi64>
+  %u = stablehlo.bitcast_convert %d : (tensor<4x1xi64>) -> tensor<4x1xui64>
+  %e = stablehlo.constant dense<8> : tensor<4x1xui64>
+  %r = stablehlo.remainder %u, %e : tensor<4x1xui64>
+  %s = stablehlo.bitcast_convert %r : (tensor<4x1xui64>) -> tensor<4x1xi64>
+  %g = "stablehlo.gather"(%x, %s) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1>}> : (tensor<8xf64>, tensor<4x1xi64>) -> tensor<4xf64>
+  return %g : tensor<4xf64>
+}
+
+// CHECK-LABEL: func.func @unsigned_bitcast(
+// CHECK-SAME: %[[X:.+]]: tensor<8xf64>)
+// CHECK-NEXT: %[[S:.+]] = stablehlo.slice %[[X]] [4:8] : (tensor<8xf64>) -> tensor<4xf64>
+// CHECK-NEXT: return %[[S]]
+
+// A bitcast of floats is not read.
+func.func @float_bitcast(%x: tensor<8xf64>) -> tensor<4xf64> {
+  %f = stablehlo.constant dense<[[0.0], [5.0e-324], [1.0e-323], [1.5e-323]]> : tensor<4x1xf64>
+  %s = stablehlo.bitcast_convert %f : (tensor<4x1xf64>) -> tensor<4x1xi64>
+  %g = "stablehlo.gather"(%x, %s) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1>}> : (tensor<8xf64>, tensor<4x1xi64>) -> tensor<4xf64>
+  return %g : tensor<4xf64>
+}
+
+// CHECK-LABEL: func.func @float_bitcast(
+// CHECK: stablehlo.gather
+
+// Nor is one that splits each integer into narrower ones.
+func.func @narrowing_bitcast(%x: tensor<8xf64>) -> tensor<4xf64> {
+  %c = stablehlo.constant dense<[4294967296, 12884901890]> : tensor<2xi64>
+  %h = stablehlo.bitcast_convert %c : (tensor<2xi64>) -> tensor<2x2xi32>
+  %s = stablehlo.reshape %h : (tensor<2x2xi32>) -> tensor<4x1xi32>
+  %g = "stablehlo.gather"(%x, %s) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1>}> : (tensor<8xf64>, tensor<4x1xi32>) -> tensor<4xf64>
+  return %g : tensor<4xf64>
+}
+
+// CHECK-LABEL: func.func @narrowing_bitcast(
+// CHECK: stablehlo.gather
+
+// Nor is one that packs narrower integers into wider ones.
+func.func @widening_bitcast(%x: tensor<8xf64>) -> tensor<4xf64> {
+  %c = stablehlo.constant dense<[[[0, 0]], [[1, 0]], [[2, 0]], [[3, 0]]]> : tensor<4x1x2xi32>
+  %s = stablehlo.bitcast_convert %c : (tensor<4x1x2xi32>) -> tensor<4x1xi64>
+  %g = "stablehlo.gather"(%x, %s) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, indices_are_sorted = false, slice_sizes = array<i64: 1>}> : (tensor<8xf64>, tensor<4x1xi64>) -> tensor<4xf64>
+  return %g : tensor<4xf64>
+}
+
+// CHECK-LABEL: func.func @widening_bitcast(
+// CHECK: stablehlo.gather

@@ -50,59 +50,63 @@ module @"reactant_step!" attributes {llvm.data_layout = "e-p6:32:32-i64:64-i128:
 }
 
 // CHECK:  func.func @main(%arg0: tensor<1x2x1xf64> {enzymexla.memory_effects = ["read", "write", "allocate", "free"], tf.aliasing_output = 0 : i32}, %arg1: tensor<1x1xf64> {enzymexla.memory_effects = ["read", "write", "allocate", "free"], tf.aliasing_output = 1 : i32}, %arg2: tensor<2xf64> {enzymexla.memory_effects = ["read", "write", "allocate", "free"], tf.aliasing_output = 2 : i32}, %arg3: tensor<1xi32> {enzymexla.memory_effects = ["read", "write", "allocate", "free"], tf.aliasing_output = 3 : i32}) -> (tensor<1x2x1xf64>, tensor<1x1xf64>, tensor<2xf64>, tensor<1xi32>) attributes {enzymexla.memory_effects = []} {
-// CHECK-NEXT:    %c = stablehlo.constant dense<0> : tensor<i64>
+// CHECK-NEXT:    %c = stablehlo.constant {enzymexla.non_negative = [#enzymexla.guaranteed<NOTGUARANTEED>]} dense<-1> : tensor<i64>
 // CHECK-NEXT:    %c_0 = stablehlo.constant dense<-1> : tensor<1xi64>
+// CHECK-NEXT:    %c_1 = stablehlo.constant {enzymexla.non_negative = [#enzymexla.guaranteed<GUARANTEED>]} dense<0> : tensor<i64>
 // CHECK-NEXT:    %cst = stablehlo.constant dense<1.000000e-04> : tensor<f64>
-// CHECK-NEXT:    %cst_1 = stablehlo.constant dense<1.000000e+00> : tensor<f64>
-// CHECK-NEXT:    %cst_2 = stablehlo.constant dense<2.800000e+02> : tensor<f64>
-// CHECK-NEXT:    %cst_3 = stablehlo.constant dense<2.000000e+00> : tensor<f64>
-// CHECK-NEXT:    %0 = stablehlo.slice %arg2 [0:1] : (tensor<2xf64>) -> tensor<1xf64>
-// CHECK-NEXT:    %1 = stablehlo.reshape %0 : (tensor<1xf64>) -> tensor<f64>
-// CHECK-NEXT:    %2 = stablehlo.divide %cst_1, %1 : tensor<f64>
-// CHECK-NEXT:    %3 = stablehlo.slice %arg0 [0:1, 1:2, 0:1] : (tensor<1x2x1xf64>) -> tensor<1x1x1xf64>
-// CHECK-NEXT:    %4 = stablehlo.reshape %3 : (tensor<1x1x1xf64>) -> tensor<f64>
-// CHECK-NEXT:    %5 = stablehlo.multiply %2, %4 : tensor<f64>
-// CHECK-NEXT:    %6 = stablehlo.subtract %cst_1, %5 : tensor<f64>
-// CHECK-NEXT:    %7 = stablehlo.multiply %cst, %6 : tensor<f64>
-// CHECK-NEXT:    %8 = stablehlo.subtract %cst_1, %6 : tensor<f64>
-// CHECK-NEXT:    %9 = stablehlo.multiply %8, %cst_2 : tensor<f64>
-// CHECK-NEXT:    %10 = stablehlo.add %7, %9 : tensor<f64>
-// CHECK-NEXT:    %11 = stablehlo.slice %arg0 [0:1, 0:1, 0:1] : (tensor<1x2x1xf64>) -> tensor<1x1x1xf64>
-// CHECK-NEXT:    %12 = stablehlo.reshape %11 : (tensor<1x1x1xf64>) -> tensor<f64>
-// CHECK-NEXT:    %13 = stablehlo.multiply %2, %12 : tensor<f64>
-// CHECK-NEXT:    %14 = stablehlo.subtract %cst_1, %13 : tensor<f64>
-// CHECK-NEXT:    %15 = stablehlo.multiply %10, %14 : tensor<f64>
-// CHECK-NEXT:    %16 = stablehlo.subtract %cst_1, %14 : tensor<f64>
-// CHECK-NEXT:    %17 = stablehlo.multiply %16, %cst_2 : tensor<f64>
-// CHECK-NEXT:    %18 = stablehlo.add %15, %17 : tensor<f64>
-// CHECK-NEXT:    %19 = stablehlo.multiply %1, %18 : tensor<f64>
-// CHECK-NEXT:    %20 = stablehlo.slice %arg2 [1:2] : (tensor<2xf64>) -> tensor<1xf64>
-// CHECK-NEXT:    %21 = stablehlo.reshape %20 : (tensor<1xf64>) -> tensor<f64>
-// CHECK-NEXT:    %22 = stablehlo.divide %cst_1, %21 : tensor<f64>
-// CHECK-NEXT:    %23 = stablehlo.multiply %22, %4 : tensor<f64>
-// CHECK-NEXT:    %24 = stablehlo.subtract %cst_1, %23 : tensor<f64>
-// CHECK-NEXT:    %25 = stablehlo.multiply %cst, %24 : tensor<f64>
-// CHECK-NEXT:    %26 = stablehlo.subtract %cst_1, %24 : tensor<f64>
-// CHECK-NEXT:    %27 = stablehlo.multiply %26, %cst_2 : tensor<f64>
-// CHECK-NEXT:    %28 = stablehlo.add %25, %27 : tensor<f64>
-// CHECK-NEXT:    %29 = stablehlo.multiply %22, %12 : tensor<f64>
-// CHECK-NEXT:    %30 = stablehlo.subtract %cst_1, %29 : tensor<f64>
-// CHECK-NEXT:    %31 = stablehlo.multiply %28, %30 : tensor<f64>
-// CHECK-NEXT:    %32 = stablehlo.subtract %cst_1, %30 : tensor<f64>
-// CHECK-NEXT:    %33 = stablehlo.multiply %32, %cst_2 : tensor<f64>
-// CHECK-NEXT:    %34 = stablehlo.add %31, %33 : tensor<f64>
-// CHECK-NEXT:    %35 = stablehlo.multiply %21, %34 : tensor<f64>
-// CHECK-NEXT:    %36 = stablehlo.add %19, %35 : tensor<f64>
-// CHECK-NEXT:    %37 = stablehlo.convert %arg3 : (tensor<1xi32>) -> tensor<1xi64>
-// CHECK-NEXT:    %38 = stablehlo.add %37, %c_0 : tensor<1xi64>
-// CHECK-NEXT:    %39 = stablehlo.pad %38, %c, low = [0], high = [1], interior = [0] : (tensor<1xi64>, tensor<i64>) -> tensor<2xi64>
-// CHECK-NEXT:    %40 = "stablehlo.gather"(%arg1, %39) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0, 1], start_index_map = [0, 1]>, indices_are_sorted = false, slice_sizes = array<i64: 1, 1>}> : (tensor<1x1xf64>, tensor<2xi64>) -> tensor<f64>
-// CHECK-NEXT:    %41 = stablehlo.multiply %34, %cst_3 : tensor<f64>
-// CHECK-NEXT:    %42 = stablehlo.add %36, %41 : tensor<f64>
-// CHECK-NEXT:    %43 = stablehlo.add %40, %42 : tensor<f64>
-// CHECK-NEXT:    %44 = "stablehlo.scatter"(%arg1, %39, %43) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0, 1], scatter_dims_to_operand_dims = [0, 1]>, unique_indices = true}> ({
+// CHECK-NEXT:    %cst_2 = stablehlo.constant dense<1.000000e+00> : tensor<f64>
+// CHECK-NEXT:    %cst_3 = stablehlo.constant dense<2.800000e+02> : tensor<f64>
+// CHECK-NEXT:    %cst_4 = stablehlo.constant dense<2.000000e+00> : tensor<f64>
+// CHECK-NEXT:    %0 = stablehlo.convert %arg3 : (tensor<1xi32>) -> tensor<1xi64>
+// CHECK-NEXT:    %1 = stablehlo.reshape %0 : (tensor<1xi64>) -> tensor<i64>
+// CHECK-NEXT:    %2 = stablehlo.slice %arg2 [0:1] : (tensor<2xf64>) -> tensor<1xf64>
+// CHECK-NEXT:    %3 = stablehlo.reshape %2 : (tensor<1xf64>) -> tensor<f64>
+// CHECK-NEXT:    %4 = stablehlo.divide %cst_2, %3 : tensor<f64>
+// CHECK-NEXT:    %5 = stablehlo.slice %arg0 [0:1, 1:2, 0:1] : (tensor<1x2x1xf64>) -> tensor<1x1x1xf64>
+// CHECK-NEXT:    %6 = stablehlo.reshape %5 : (tensor<1x1x1xf64>) -> tensor<f64>
+// CHECK-NEXT:    %7 = stablehlo.multiply %4, %6 : tensor<f64>
+// CHECK-NEXT:    %8 = stablehlo.subtract %cst_2, %7 : tensor<f64>
+// CHECK-NEXT:    %9 = stablehlo.multiply %cst, %8 : tensor<f64>
+// CHECK-NEXT:    %10 = stablehlo.subtract %cst_2, %8 : tensor<f64>
+// CHECK-NEXT:    %11 = stablehlo.multiply %10, %cst_3 : tensor<f64>
+// CHECK-NEXT:    %12 = stablehlo.add %9, %11 : tensor<f64>
+// CHECK-NEXT:    %13 = stablehlo.slice %arg0 [0:1, 0:1, 0:1] : (tensor<1x2x1xf64>) -> tensor<1x1x1xf64>
+// CHECK-NEXT:    %14 = stablehlo.reshape %13 : (tensor<1x1x1xf64>) -> tensor<f64>
+// CHECK-NEXT:    %15 = stablehlo.multiply %4, %14 : tensor<f64>
+// CHECK-NEXT:    %16 = stablehlo.subtract %cst_2, %15 : tensor<f64>
+// CHECK-NEXT:    %17 = stablehlo.multiply %12, %16 : tensor<f64>
+// CHECK-NEXT:    %18 = stablehlo.subtract %cst_2, %16 : tensor<f64>
+// CHECK-NEXT:    %19 = stablehlo.multiply %18, %cst_3 : tensor<f64>
+// CHECK-NEXT:    %20 = stablehlo.add %17, %19 : tensor<f64>
+// CHECK-NEXT:    %21 = stablehlo.multiply %3, %20 : tensor<f64>
+// CHECK-NEXT:    %22 = stablehlo.slice %arg2 [1:2] : (tensor<2xf64>) -> tensor<1xf64>
+// CHECK-NEXT:    %23 = stablehlo.reshape %22 : (tensor<1xf64>) -> tensor<f64>
+// CHECK-NEXT:    %24 = stablehlo.divide %cst_2, %23 : tensor<f64>
+// CHECK-NEXT:    %25 = stablehlo.multiply %24, %6 : tensor<f64>
+// CHECK-NEXT:    %26 = stablehlo.subtract %cst_2, %25 : tensor<f64>
+// CHECK-NEXT:    %27 = stablehlo.multiply %cst, %26 : tensor<f64>
+// CHECK-NEXT:    %28 = stablehlo.subtract %cst_2, %26 : tensor<f64>
+// CHECK-NEXT:    %29 = stablehlo.multiply %28, %cst_3 : tensor<f64>
+// CHECK-NEXT:    %30 = stablehlo.add %27, %29 : tensor<f64>
+// CHECK-NEXT:    %31 = stablehlo.multiply %24, %14 : tensor<f64>
+// CHECK-NEXT:    %32 = stablehlo.subtract %cst_2, %31 : tensor<f64>
+// CHECK-NEXT:    %33 = stablehlo.multiply %30, %32 : tensor<f64>
+// CHECK-NEXT:    %34 = stablehlo.subtract %cst_2, %32 : tensor<f64>
+// CHECK-NEXT:    %35 = stablehlo.multiply %34, %cst_3 : tensor<f64>
+// CHECK-NEXT:    %36 = stablehlo.add %33, %35 : tensor<f64>
+// CHECK-NEXT:    %37 = stablehlo.multiply %23, %36 : tensor<f64>
+// CHECK-NEXT:    %38 = stablehlo.add %21, %37 : tensor<f64>
+// CHECK-NEXT:    %39 = stablehlo.add %1, %c : tensor<i64>
+// CHECK-NEXT:    %40 = stablehlo.dynamic_slice %arg1, %39, %c_1, sizes = [1, 1] : (tensor<1x1xf64>, tensor<i64>, tensor<i64>) -> tensor<1x1xf64>
+// CHECK-NEXT:    %41 = stablehlo.reshape %40 : (tensor<1x1xf64>) -> tensor<f64>
+// CHECK-NEXT:    %42 = stablehlo.multiply %36, %cst_4 : tensor<f64>
+// CHECK-NEXT:    %43 = stablehlo.add %38, %42 : tensor<f64>
+// CHECK-NEXT:    %44 = stablehlo.add %41, %43 : tensor<f64>
+// CHECK-NEXT:    %45 = stablehlo.add %0, %c_0 : tensor<1xi64>
+// CHECK-NEXT:    %46 = stablehlo.pad %45, %c_1, low = [0], high = [1], interior = [0] : (tensor<1xi64>, tensor<i64>) -> tensor<2xi64>
+// CHECK-NEXT:    %47 = "stablehlo.scatter"(%arg1, %46, %44) <{indices_are_sorted = false, scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0, 1], scatter_dims_to_operand_dims = [0, 1]>, unique_indices = true}> ({
 // CHECK-NEXT:    ^bb0(%arg4: tensor<f64>, %arg5: tensor<f64>):
 // CHECK-NEXT:      stablehlo.return %arg5 : tensor<f64>
 // CHECK-NEXT:    }) : (tensor<1x1xf64>, tensor<2xi64>, tensor<f64>) -> tensor<1x1xf64>
-// CHECK-NEXT:    return %arg0, %44, %arg2, %arg3 : tensor<1x2x1xf64>, tensor<1x1xf64>, tensor<2xf64>, tensor<1xi32>
+// CHECK-NEXT:    return %arg0, %47, %arg2, %arg3 : tensor<1x2x1xf64>, tensor<1x1xf64>, tensor<2xf64>, tensor<1xi32>
 // CHECK-NEXT:  }

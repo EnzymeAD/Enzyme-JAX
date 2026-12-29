@@ -9,6 +9,7 @@
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Types.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/DenseMap.h"
@@ -17,6 +18,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/MathExtras.h"
 #include <llvm/Support/LogicalResult.h>
 #include <mlir/IR/Value.h>
 
@@ -466,11 +468,14 @@ SmallVector<Attribute> getUpdatedAttrList(Value val, StringRef attrName,
 }
 
 /// Returns the function `blockArg` is an argument of, or null if `blockArg`
-/// does not belong to the entry block of a function.
+/// is not a leading entry-block argument of a `FunctionOpInterface` (e.g., a
+/// non-entry CFG block argument or a trailing entry-block attribution such as
+/// `gpu.func` workgroup/private memory).
 inline FunctionOpInterface getFunctionOfArgument(BlockArgument blockArg) {
   Block *owner = blockArg.getOwner();
   auto func = dyn_cast_if_present<FunctionOpInterface>(owner->getParentOp());
-  if (!func || !owner->isEntryBlock())
+  if (!func || !owner->isEntryBlock() ||
+      blockArg.getArgNumber() >= func.getNumArguments())
     return nullptr;
   return func;
 }
@@ -652,6 +657,20 @@ inline bool isUnsignedOrBool(IntegerType ty) {
   return ty.isUnsigned() || ty.getWidth() == 1;
 }
 
+/// Returns true if `[lowerBound, upperBound]` fits without wrapping in
+/// `intType` (width in `[1, 64]`).
+inline bool rangeFitsInIntType(int64_t lowerBound, int64_t upperBound,
+                               IntegerType intType) {
+  unsigned width = intType.getWidth();
+  if (width == 0 || width > 64 || lowerBound > upperBound)
+    return false;
+  if (isUnsignedOrBool(intType)) {
+    return lowerBound >= 0 &&
+           llvm::isUIntN(width, static_cast<uint64_t>(upperBound));
+  }
+  return llvm::isIntN(width, lowerBound) && llvm::isIntN(width, upperBound);
+}
+
 /// Largest number of elements of a non-splat constant that analyses scan.
 inline constexpr int64_t kMaxNonSplatConstantElements = 4096;
 
@@ -736,6 +755,21 @@ getProvableIntegerRange(Value v, int depth = 0) {
     if (inEty) {
       auto [lo, hi] = getProvableIntegerRange(cvt.getOperand(), depth + 1);
       return fit(lo, hi);
+    }
+    return typeRange();
+  }
+  if (auto bitcast = dyn_cast<stablehlo::BitcastConvertOp>(def)) {
+    auto inTy = cast<RankedTensorType>(bitcast.getOperand().getType());
+    auto inEty = dyn_cast<IntegerType>(inTy.getElementType());
+    // A same-shape, same-width integer bitcast preserves ordering whenever the
+    // signedness does not change, or when the interval stays on one side of
+    // the sign-bit boundary (both sign bits 0 or both sign bits 1).
+    if (inEty && inTy.getShape() == ty.getShape() &&
+        inEty.getWidth() == width) {
+      auto [lo, hi] = getProvableIntegerRange(bitcast.getOperand(), depth + 1);
+      bool inUns = isUnsignedOrBool(inEty);
+      if (inUns == isUns || lo.isSignBitSet() == hi.isSignBitSet())
+        return {llvm::APSInt(lo, isUns), llvm::APSInt(hi, isUns)};
     }
     return typeRange();
   }
@@ -1529,15 +1563,33 @@ struct IotaLikeTensor {
   mlir::RankedTensorType tensorType;
 };
 
+// The start and scale of a constant `attr` give its elements modulo the width
+// of an integer element type. Those of an integer `tensor`, read as signed
+// integers, are the value of every element.
 std::optional<IotaLikeTensor> detectIotaLikeTensor(DenseElementsAttr attr);
 std::optional<IotaLikeTensor> detectIotaLikeTensor(mlir::Value tensor);
 
+// The inclusive `[lo, hi]` value range of the sum of `terms` over a tensor of
+// type `ty`, with each integer start and scale read as a signed integer, or
+// `std::nullopt` if any varying dimension is dynamic/empty/out-of-range or
+// arithmetic overflows `int64_t`.
+std::optional<std::pair<int64_t, int64_t>>
+iotaLikeTermsRange(llvm::ArrayRef<IotaLikeTensor> terms,
+                   mlir::RankedTensorType ty);
+
+// Whether the sum of `terms` over a tensor of type `ty`, with each start and
+// scale read as a signed integer, stays within the integer element type of
+// `ty`. Where it does not, the element has wrapped and is not that sum.
+bool iotaLikeTermsFitElementType(llvm::ArrayRef<IotaLikeTensor> terms,
+                                 mlir::RankedTensorType ty);
+
 // The values of the integer computation `v` when it is built of constants
 // (and iotas, when `iotas`) alone, through elementwise integer arithmetic,
-// comparisons, selects and conversions, and reshapes, broadcasts, transposes,
-// slices, pads and concatenations, as the reference interpreter would compute
-// them; none when it is not, or when its semantics are not plain (a divide by
-// zero, a shift past the width, arithmetic on booleans).
+// comparisons, selects, conversions, same-width integer bitcasts, and
+// reshapes, broadcasts, transposes, slices, pads and concatenations, as the
+// reference interpreter would compute them; none when it is not, or when its
+// semantics are not plain (a divide by zero, a shift past the width,
+// arithmetic on booleans).
 // Each value on the way is computed on at most `maxElements` elements, except
 // that a value the operands of which are all splats is computed on one
 // element, whatever its size.
@@ -1599,18 +1651,6 @@ inline mlir::TypedAttr createAttrFromDouble(mlir::MLIRContext *ctx,
     return mlir::FloatAttr::get(floatType, value);
   return nullptr;
 }
-
-// The least and greatest values `v` takes, when they are constants: a
-// constant, the induction variable of an affine or scf loop or parallel with
-// constant bounds, or sums, differences and constant multiples of those,
-// through index casts and extensions. The values in between need not all be
-// taken (a loop with a step skips some).
-std::optional<std::pair<int64_t, int64_t>> getConstantRange(mlir::Value v);
-
-// The least and greatest values the single result of `map` takes over
-// `operands`, when it is linear in operands getConstantRange bounds.
-std::optional<std::pair<int64_t, int64_t>>
-getConstantRange(mlir::AffineMap map, mlir::ValueRange operands);
 
 // TODO: we can do a full analysis and return if the access is on a specific set
 // of diagonals. Checks that all accesses for this Op and its users thereoff are

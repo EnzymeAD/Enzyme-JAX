@@ -99,7 +99,7 @@ def : HLODerivative<"AcosOp", (Op $x), [
 ]>;
 
 def : HLODerivative<"AcoshOp", (Op $x), [
-  (Div (DiffeRet), (Mul (Sqrt (Sub (Mul $x, $x), (HLOConstantFP<"1"> $x))), (Sqrt (Add (Mul $x, $x), (HLOConstantFP<"1"> $x)))))
+  (Div (DiffeRet), (Mul (Sqrt (Sub $x, (HLOConstantFP<"1"> $x))), (Sqrt (Add $x, (HLOConstantFP<"1"> $x)))))
 ]>;
 
 def : HLODerivative<"AsinOp", (Op $x), [
@@ -115,7 +115,7 @@ def : HLODerivative<"AtanOp", (Op $x), [
 ]>;
 
 def : HLODerivative<"AtanhOp", (Op $x), [
-  (Div (DiffeRet), (Sub (Mul $x, $x), (HLOConstantFP<"1"> $x)))
+  (Div (DiffeRet), (Sub (HLOConstantFP<"1"> $x), (Mul $x, $x)))
 ]>;
 
 def : HLODerivative<"ConjOp", (Op $z), [(Conj (DiffeRet))], (Conj (Shadow $z))>;

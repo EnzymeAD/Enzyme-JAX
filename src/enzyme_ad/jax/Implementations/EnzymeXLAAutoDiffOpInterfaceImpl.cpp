@@ -1071,6 +1071,32 @@ struct RotateOpBatchInterface
   }
 };
 
+// Creates the `enzymexla.multi_rotate` of `op` on `operand`, which has
+// `numLeadingDims` more leading dimensions than the operand of `op`.
+static MultiRotateOp createMultiRotateWithLeadingDims(OpBuilder &builder,
+                                                      MultiRotateOp op,
+                                                      Value operand,
+                                                      int64_t numLeadingDims) {
+  SmallVector<Type> resultTypes(op.getNumResults(), operand.getType());
+  return MultiRotateOp::create(builder, op.getLoc(), resultTypes, operand,
+                               op.getDimension() + numLeadingDims,
+                               op.getLeftAmount(), op.getRightAmount());
+}
+
+struct MultiRotateOpBatchInterface
+    : public BatchOpInterface::ExternalModel<MultiRotateOpBatchInterface,
+                                             MultiRotateOp> {
+  mlir::LogicalResult createBatch(Operation *src, OpBuilder &builder,
+                                  IRMapping &mapper,
+                                  ArrayRef<int64_t> batchSizes) const {
+    auto op = cast<MultiRotateOp>(src);
+    auto n = createMultiRotateWithLeadingDims(
+        builder, op, mapper.lookup(op.getOperand()), batchSizes.size());
+    mapper.map(op.getResults(), n.getResults());
+    return success();
+  }
+};
+
 namespace {
 
 /// Batching model for `enzymexla.update_without_corners`. Prepends the batch
@@ -3233,6 +3259,72 @@ struct TridiagonalSolveOpInterfaceRev
   }
 };
 
+// The tangents of `enzymexla.multi_rotate` are the same rotations of the
+// tangent of its operand.
+struct MultiRotateOpInterfaceFwd
+    : public AutoDiffOpInterface::ExternalModel<MultiRotateOpInterfaceFwd,
+                                                MultiRotateOp> {
+  LogicalResult createForwardModeTangent(Operation *orig, OpBuilder &builder,
+                                         MGradientUtils *gutils) const {
+    auto op = cast<MultiRotateOp>(orig);
+    MultiRotateOp tangent;
+    for (OpResult result : op.getResults()) {
+      if (gutils->isConstantValue(result))
+        continue;
+      if (!tangent)
+        tangent = createMultiRotateWithLeadingDims(
+            builder, op, gutils->invertPointerM(op.getOperand(), builder),
+            gutils->width > 1 ? 1 : 0);
+      gutils->setDiffe(result, tangent.getResult(result.getResultNumber()),
+                       builder);
+    }
+    gutils->eraseIfUnused(orig);
+    return success();
+  }
+};
+
+// Result `i` of `enzymexla.multi_rotate` is its operand rotated left by
+// `left_amount - i`, so the adjoint of the operand is the sum of the adjoints
+// of the results, each rotated back by that amount.
+struct MultiRotateOpInterfaceRev
+    : public ReverseAutoDiffOpInterface::ExternalModel<
+          MultiRotateOpInterfaceRev, MultiRotateOp> {
+  LogicalResult createReverseModeAdjoint(Operation *orig, OpBuilder &builder,
+                                         MGradientUtilsReverse *gutils,
+                                         SmallVector<Value> caches) const {
+    auto op = cast<MultiRotateOp>(orig);
+    int64_t size = cast<RankedTensorType>(op.getOperand().getType())
+                       .getDimSize(op.getDimension());
+    int32_t dimension = op.getDimension() + (gutils->width > 1 ? 1 : 0);
+    for (OpResult result : op.getResults()) {
+      if (gutils->isConstantValue(result))
+        continue;
+      Value adjoint = gutils->diffe(result, builder);
+      gutils->zeroDiffe(result, builder);
+
+      int64_t amount =
+          static_cast<int64_t>(result.getResultNumber()) - op.getLeftAmount();
+      if (amount < 0)
+        amount += size;
+      gutils->addToDiffe(
+          op.getOperand(),
+          RotateOp::create(builder, op.getLoc(), adjoint, amount, dimension),
+          builder);
+    }
+    return success();
+  }
+
+  SmallVector<Value> cacheValues(Operation *orig,
+                                 MGradientUtilsReverse *gutils) const {
+    return {};
+  }
+
+  LogicalResult createShadowValues(Operation *op, OpBuilder &builder,
+                                   MGradientUtilsReverse *gutils) const {
+    return success();
+  }
+};
+
 void mlir::enzyme::registerEnzymeXLADialectAutoDiffInterface(
     DialectRegistry &registry) {
   registry.addExtension(+[](MLIRContext *context, EnzymeXLADialect *) {
@@ -3259,12 +3351,15 @@ void mlir::enzyme::registerEnzymeXLADialectAutoDiffInterface(
         *context);
     TridiagonalSolveOp::attachInterface<TridiagonalSolveOpInterfaceRev>(
         *context);
+    MultiRotateOp::attachInterface<MultiRotateOpInterfaceFwd>(*context);
+    MultiRotateOp::attachInterface<MultiRotateOpInterfaceRev>(*context);
 
     // Register batching interfaces
     JITCallOp::attachInterface<JITCallOpBatchInterface>(*context);
     WrapOp::attachInterface<DimensionedOpBatchInterface<WrapOp>>(*context);
     ExtendOp::attachInterface<DimensionedOpBatchInterface<ExtendOp>>(*context);
     RotateOp::attachInterface<RotateOpBatchInterface>(*context);
+    MultiRotateOp::attachInterface<MultiRotateOpBatchInterface>(*context);
     UpdateWithoutCornersOp::attachInterface<
         UpdateWithoutCornersOpBatchInterface>(*context);
     LUFactorizationOp::attachInterface<

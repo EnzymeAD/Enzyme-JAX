@@ -513,10 +513,12 @@ getExpandedAffineDims(affine::AffineValueMap map, AffineExpr expr,
   if (!expressionRange)
     return failure();
 
-  llvm::sort(dims,
-             [](const ExpandedAffineDim &lhs, const ExpandedAffineDim &rhs) {
-               return lhs.linearStep > rhs.linearStep;
-             });
+  // A dimension of one element can tie with another on its step; the stable
+  // sort keeps the two in operand order, so the result is deterministic.
+  llvm::stable_sort(
+      dims, [](const ExpandedAffineDim &lhs, const ExpandedAffineDim &rhs) {
+        return lhs.linearStep > rhs.linearStep;
+      });
 
   int64_t product = 1;
   for (auto dim : dims)

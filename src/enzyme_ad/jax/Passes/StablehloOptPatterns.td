@@ -79,10 +79,12 @@ def SubSubConst : BinOpLiftConstantComputation<StableHLO_SubtractOp, StableHLO_S
 def SubAddConst : BinOpLiftConstantComputation<StableHLO_SubtractOp, StableHLO_AddOp, StableHLO_AddOp, StableHLO_SubtractOp>;
 
 def HasSameType : Constraint<CPred<"$0.getType() == $1.getType()">>;
+def HasCompatibleSharding : Constraint<CPred<"::mlir::enzyme::hasCompatibleSharding($0, $1)">>;
 def UseOperand : NativeCodeCall<"$0">;
 
 def BitcastConvertCancellation : Pat<
-  (StableHLO_BitcastConvertOp:$outer (StableHLO_BitcastConvertOp $x)),
+  (StableHLO_BitcastConvertOp:$outer (StableHLO_BitcastConvertOp:$inner $x)),
   (UseOperand $x),
-  [(HasSameType $outer, $x)]
+  [(HasSameType $outer, $x), (HasCompatibleSharding $outer, $x),
+   (HasCompatibleSharding $inner, $x)]
 >;

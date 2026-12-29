@@ -86,6 +86,8 @@ PartialSymmetryAnnotation
 PartialSymmetryAnnotation::meet(const PartialSymmetryAnnotation &lhs,
                                 const PartialSymmetryAnnotation &rhs) {
   PartialSymmetryAnnotation result = createNotSymmetric(lhs.getRank());
+  if (lhs.getRank() != rhs.getRank())
+    return result;
 
   for (int64_t i = 0; i < lhs.getRank(); ++i) {
     for (int64_t j = 0; j < i; ++j) {
@@ -133,9 +135,9 @@ PartialSymmetryAnnotation PartialSymmetryAnnotation::propagateTranspose(
 }
 
 PartialSymmetryAnnotation PartialSymmetryAnnotation::propagateBroadcastInDim(
-    const PartialSymmetryAnnotation &annotation, int64_t outputRank,
-    ArrayRef<int64_t> broadcastDimensions) {
-
+    const PartialSymmetryAnnotation &annotation, ArrayRef<int64_t> inputShape,
+    ArrayRef<int64_t> outputShape, ArrayRef<int64_t> broadcastDimensions) {
+  int64_t outputRank = outputShape.size();
   PartialSymmetryAnnotation result = createUninitialized(outputRank);
 
   llvm::SmallDenseMap<int64_t, int64_t> outputToInput;
@@ -149,15 +151,32 @@ PartialSymmetryAnnotation PartialSymmetryAnnotation::propagateBroadcastInDim(
   }
 
   int64_t nextSetId = maxSetId + 1;
+  llvm::SmallDenseMap<int64_t, int64_t> broadcastSetIdBySize;
   for (int64_t outputDim = 0; outputDim < outputRank; ++outputDim) {
-    if (outputToInput.find(outputDim) != outputToInput.end()) {
-      // dimension is preserved => use old ID
-      int64_t inputDim = outputToInput[outputDim];
-      result.dimensionSetIDs[outputDim] = annotation.getSetId(inputDim);
+    int64_t outputSize = outputShape[outputDim];
+    auto it = outputToInput.find(outputDim);
+    bool isConstantDim = it == outputToInput.end();
+    if (!isConstantDim) {
+      int64_t inputDim = it->second;
+      int64_t inputSize = inputShape[inputDim];
+      if (!ShapedType::isDynamic(inputSize) && inputSize == outputSize) {
+        // Preserved unstretched static dimension => use old ID.
+        result.dimensionSetIDs[outputDim] = annotation.getSetId(inputDim);
+        continue;
+      }
+      isConstantDim = !ShapedType::isDynamic(inputSize) && inputSize == 1;
+    }
+
+    if (isConstantDim && !ShapedType::isDynamic(outputSize)) {
+      // Constant along outputDim (newly broadcasted or stretched from size 1):
+      // mutually symmetric with other constant dims of the same static size.
+      auto [entry, inserted] =
+          broadcastSetIdBySize.try_emplace(outputSize, nextSetId);
+      if (inserted)
+        ++nextSetId;
+      result.dimensionSetIDs[outputDim] = entry->second;
     } else {
-      // result is constant in each broadcasted dimension,
-      // so they are partially symmetric with each other
-      result.dimensionSetIDs[outputDim] = nextSetId;
+      result.dimensionSetIDs[outputDim] = nextSetId++;
     }
   }
 
@@ -264,18 +283,21 @@ PartialSymmetryAnnotation PartialSymmetryAnnotation::propagateDotGeneral(
       }
     }
 
-    // check that the multiset of IDs for contracting dimensions are equal for
-    // LHS and RHS
-    SmallVector<int64_t> lhsContractingIds, rhsContractingIds;
-    for (int64_t dim : lhsContractingDims) {
-      lhsContractingIds.push_back(lhsAnnotation.getSetId(dim));
+    // Swapping LHS and RHS swaps each contracted index pair (lhsId, rhsId) to
+    // (rhsId, lhsId), so the contraction is symmetric iff the multiset of
+    // pairs equals its reverse.
+    SmallVector<std::pair<int64_t, int64_t>> contractingPairs,
+        reversedContractingPairs;
+    for (size_t i = 0; i < lhsContractingDims.size(); ++i) {
+      int64_t lhsId = lhsAnnotation.getSetId(lhsContractingDims[i]);
+      int64_t rhsId =
+          lhsAnnotation.getSetId(rhsDimToLhs[rhsContractingDims[i]]);
+      contractingPairs.emplace_back(lhsId, rhsId);
+      reversedContractingPairs.emplace_back(rhsId, lhsId);
     }
-    for (int64_t dim : rhsContractingDims) {
-      rhsContractingIds.push_back(lhsAnnotation.getSetId(rhsDimToLhs[dim]));
-    }
-    llvm::sort(lhsContractingIds);
-    llvm::sort(rhsContractingIds);
-    if (lhsContractingIds != rhsContractingIds) {
+    llvm::sort(contractingPairs);
+    llvm::sort(reversedContractingPairs);
+    if (contractingPairs != reversedContractingPairs) {
       exchange_valid = false;
     }
 
@@ -413,12 +435,15 @@ PartialSymmetryAnnotation PartialSymmetryAnnotation::createFromDimensionSets(
 
 std::optional<PartialSymmetryAnnotation>
 PartialSymmetryAnnotation::createFromIR(Value val) {
+  auto rankedType = dyn_cast<RankedTensorType>(val.getType());
+  if (!rankedType)
+    return std::nullopt;
+  int64_t rank = rankedType.getRank();
+
   auto blockArg = dyn_cast<BlockArgument>(val);
   if (blockArg) {
-    Block *owner = blockArg.getOwner();
-    auto funcOpInterface =
-        dyn_cast_if_present<FunctionOpInterface>(owner->getParentOp());
-    if (!funcOpInterface || !owner->isEntryBlock()) {
+    auto funcOpInterface = getFunctionOfArgument(blockArg);
+    if (!funcOpInterface) {
       return std::nullopt;
     }
 
@@ -439,7 +464,6 @@ PartialSymmetryAnnotation::createFromIR(Value val) {
         }
 
         auto dimensionSetAttrs = partialSymmetryAttr.getValues();
-        auto rank = cast<RankedTensorType>(val.getType()).getRank();
 
         SmallVector<ArrayRef<int64_t>> dimensionSets;
         for (auto dimensionSetAttr : dimensionSetAttrs) {
@@ -459,7 +483,7 @@ PartialSymmetryAnnotation::createFromIR(Value val) {
     return std::nullopt;
 
   auto arrayAttr = op->getAttrOfType<ArrayAttr>("enzymexla.partial_symmetry");
-  if (!arrayAttr || arrayAttr.empty())
+  if (!arrayAttr || arrayAttr.size() != op->getNumResults())
     return std::nullopt;
 
   auto opResult = dyn_cast<OpResult>(val);
@@ -475,7 +499,6 @@ PartialSymmetryAnnotation::createFromIR(Value val) {
     return std::nullopt;
 
   auto dimensionSetAttrs = partialSymmetryAttr.getValues();
-  auto rank = cast<RankedTensorType>(val.getType()).getRank();
 
   SmallVector<ArrayRef<int64_t>> dimensionSets;
   for (auto dimensionSetAttr : dimensionSetAttrs) {
@@ -526,6 +549,10 @@ PartialSymmetryLattice::PartialSymmetryLattice(Value v)
   }
 }
 
+ChangeResult PartialSymmetryLattice::join(const AbstractSparseLattice &rhs) {
+  return meet(rhs);
+}
+
 ChangeResult PartialSymmetryLattice::meet(const AbstractSparseLattice &rhs) {
   const auto *rhsStruct =
       reinterpret_cast<const PartialSymmetryLattice *>(&rhs);
@@ -550,13 +577,47 @@ void PartialSymmetryLattice::print(raw_ostream &os) const { value.print(os); }
 void PartialSymmetryAnalysis::setToEntryState(PartialSymmetryLattice *lattice) {
   auto annotation =
       PartialSymmetryAnnotation::createFromIR(lattice->getAnchor());
-  if (annotation.has_value()) {
-    lattice->setValue(annotation.value());
+  PartialSymmetryAnnotation newValue =
+      annotation.has_value() ? annotation.value()
+                             : PartialSymmetryAnnotation::createNotSymmetric(
+                                   lattice->getValue().getRank());
+  if (lattice->getValue() == newValue)
     return;
-  }
+  lattice->setValue(newValue);
+  propagateIfChanged(lattice, ChangeResult::Change);
+}
 
-  lattice->setValue(PartialSymmetryAnnotation::createNotSymmetric(
-      lattice->getValue().getRank()));
+// Checks whether `rhs` aliases `lhs` up to a single `stablehlo.transpose`.
+// When true, fills `rhsDimToLhs` so that `rhsDimToLhs[d]` is the dimension of
+// `lhs` corresponding to dimension `d` of `rhs`.
+static bool getTransposeAliasing(Value lhs, Value rhs,
+                                 SmallVectorImpl<int64_t> &rhsDimToLhs) {
+  auto lhsType = dyn_cast<RankedTensorType>(lhs.getType());
+  auto rhsType = dyn_cast<RankedTensorType>(rhs.getType());
+  if (!lhsType || !rhsType)
+    return false;
+
+  if (lhs == rhs) {
+    rhsDimToLhs.resize(lhsType.getRank());
+    for (int64_t i = 0; i < lhsType.getRank(); ++i)
+      rhsDimToLhs[i] = i;
+    return true;
+  }
+  if (auto lhsT = lhs.getDefiningOp<stablehlo::TransposeOp>();
+      lhsT && rhs == lhsT.getOperand()) {
+    auto perm = lhsT.getPermutation();
+    rhsDimToLhs.resize(perm.size());
+    for (int64_t i = 0; i < (int64_t)perm.size(); ++i)
+      rhsDimToLhs[perm[i]] = i;
+    return true;
+  }
+  if (auto rhsT = rhs.getDefiningOp<stablehlo::TransposeOp>();
+      rhsT && lhs == rhsT.getOperand()) {
+    rhsDimToLhs.assign(rhsT.getPermutation().begin(),
+                       rhsT.getPermutation().end());
+    return true;
+  }
+  return false;
 }
 
 LogicalResult PartialSymmetryAnalysis::visitOperation(
@@ -578,13 +639,14 @@ LogicalResult PartialSymmetryAnalysis::visitOperation(
   }
 
   if (auto bcastOp = dyn_cast<stablehlo::BroadcastInDimOp>(op)) {
-    if (auto resultType =
-            dyn_cast<RankedTensorType>(op->getResult(0).getType())) {
+    auto inputType = dyn_cast<RankedTensorType>(bcastOp.getOperand().getType());
+    auto resultType = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+    if (inputType && resultType) {
       updatedAnnotation[0] = true;
       propagatedAnnotation[0] =
           PartialSymmetryAnnotation::propagateBroadcastInDim(
-              operandAnnotations[0], resultType.getRank(),
-              bcastOp.getBroadcastDimensions());
+              operandAnnotations[0], inputType.getShape(),
+              resultType.getShape(), bcastOp.getBroadcastDimensions());
     }
   }
 
@@ -592,30 +654,9 @@ LogicalResult PartialSymmetryAnalysis::visitOperation(
     if (auto resultType =
             dyn_cast<RankedTensorType>(op->getResult(0).getType())) {
       auto dotDimNumbers = dotGeneralOp.getDotDimensionNumbers();
-      auto lhs = dotGeneralOp.getLhs();
-      auto rhs = dotGeneralOp.getRhs();
-
-      // Check for aliasing between LHS and RHS (up to transpose)
-      bool rhsAliasesLhs = false;
       SmallVector<int64_t> rhsDimToLhs;
-      if (lhs == rhs) {
-        auto lhsType = cast<RankedTensorType>(lhs.getType());
-        rhsDimToLhs.resize(lhsType.getRank());
-        for (int64_t i = 0; i < lhsType.getRank(); ++i)
-          rhsDimToLhs[i] = i; // Identity mapping
-        rhsAliasesLhs = true;
-      } else if (auto lhsT = lhs.getDefiningOp<stablehlo::TransposeOp>();
-                 lhsT && rhs == lhsT.getOperand()) {
-        rhsDimToLhs.assign(lhsT.getPermutation().begin(),
-                           lhsT.getPermutation().end());
-        rhsAliasesLhs = true;
-      } else if (auto rhsT = rhs.getDefiningOp<stablehlo::TransposeOp>();
-                 rhsT && lhs == rhsT.getOperand()) {
-        rhsDimToLhs.resize(rhsT.getPermutation().size());
-        for (int64_t i = 0; i < (int64_t)rhsT.getPermutation().size(); ++i)
-          rhsDimToLhs[rhsT.getPermutation()[i]] = i;
-        rhsAliasesLhs = true;
-      }
+      bool rhsAliasesLhs = getTransposeAliasing(
+          dotGeneralOp.getLhs(), dotGeneralOp.getRhs(), rhsDimToLhs);
 
       // Propagate symmetry through dotGeneral
       propagatedAnnotation[0] = PartialSymmetryAnnotation::propagateDotGeneral(
@@ -639,30 +680,9 @@ LogicalResult PartialSymmetryAnalysis::visitOperation(
       } else if (operands.size() == 2 &&
                  (op->hasTrait<OpTrait::IsCommutative>() ||
                   op->hasTrait<hlo::OpTrait::IsCommutative>())) {
-        auto lhs = op->getOperand(0);
-        auto rhs = op->getOperand(1);
-
-        // Check for aliasing between LHS and RHS (up to transpose)
-        bool rhsAliasesLhs = false;
         SmallVector<int64_t> rhsDimToLhs;
-        if (lhs == rhs) {
-          auto lhsType = cast<RankedTensorType>(lhs.getType());
-          rhsDimToLhs.resize(lhsType.getRank());
-          for (int64_t i = 0; i < lhsType.getRank(); ++i)
-            rhsDimToLhs[i] = i; // Identity mapping
-          rhsAliasesLhs = true;
-        } else if (auto lhsT = lhs.getDefiningOp<stablehlo::TransposeOp>();
-                   lhsT && rhs == lhsT.getOperand()) {
-          rhsDimToLhs.assign(lhsT.getPermutation().begin(),
-                             lhsT.getPermutation().end());
-          rhsAliasesLhs = true;
-        } else if (auto rhsT = rhs.getDefiningOp<stablehlo::TransposeOp>();
-                   rhsT && lhs == rhsT.getOperand()) {
-          rhsDimToLhs.resize(rhsT.getPermutation().size());
-          for (int64_t i = 0; i < (int64_t)rhsT.getPermutation().size(); ++i)
-            rhsDimToLhs[rhsT.getPermutation()[i]] = i;
-          rhsAliasesLhs = true;
-        }
+        bool rhsAliasesLhs = getTransposeAliasing(
+            op->getOperand(0), op->getOperand(1), rhsDimToLhs);
 
         propagatedAnnotation[0] =
             PartialSymmetryAnnotation::propagateElementwiseBinary(
@@ -689,6 +709,8 @@ LogicalResult PartialSymmetryAnalysis::visitOperation(
       propagateIfChanged(results[i], resultNew == resultOrig
                                          ? ChangeResult::NoChange
                                          : ChangeResult::Change);
+    } else {
+      setToEntryState(results[i]);
     }
   }
 

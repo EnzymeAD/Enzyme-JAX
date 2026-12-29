@@ -1,0 +1,227 @@
+diff --git a/xla/backends/gpu/hlo/transforms/fusion/BUILD b/xla/backends/gpu/hlo/transforms/fusion/BUILD
+index 7bf10b0..c0a25cc 100644
+--- a/xla/backends/gpu/hlo/transforms/fusion/BUILD
++++ b/xla/backends/gpu/hlo/transforms/fusion/BUILD
+@@ -158,6 +158,7 @@ cc_library(
+         "//xla/core:mlir_context_pool",
+         "//xla/hlo/pass:hlo_pass",
+         "//xla/hlo/pass:hlo_pass_pipeline",
++        "//xla/hlo/transforms/collectives:collective_permute_combiner",
+         "//xla/hlo/transforms/simplifiers:hlo_constant_folding",
+         "//xla/hlo/transforms/simplifiers:hlo_dce",
+         "//xla/service:cpu_gpu_shape_verifier",
+@@ -171,6 +172,29 @@ cc_library(
+     ],
+ )
+ 
++xla_cc_test(
++    name = "fusion_pipeline_test",
++    srcs = ["fusion_pipeline_test.cc"],
++    deps = [
++        ":fusion_pipeline",
++        "//xla:xla_proto_cc",
++        "//xla/backends/gpu/hlo/analysis:alias_info",
++        "//xla/hlo/analysis:symbolic_map",
++        "//xla/hlo/ir:hlo",
++        "//xla/hlo/pass:hlo_pass_pipeline",
++        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
++        "//xla/hlo/transforms/collectives:collective_permute_combiner",
++        "//xla/service:hlo_cost_analysis",
++        "//xla/service:hlo_module_config",
++        "//xla/stream_executor:device_description",
++        "//xla/stream_executor:gpu_device_info_for_tests",
++        "@com_google_absl//absl/status:status_matchers",
++        "@com_google_absl//absl/strings:string_view",
++        "@com_google_googletest//:gtest_main",
++        "@llvm-project//mlir:IR",
++    ],
++)
++
+ cc_library(
+     name = "hoist_fusion_boundary_bitcasts",
+     srcs = ["hoist_fusion_boundary_bitcasts.cc"],
+diff --git a/xla/backends/gpu/hlo/transforms/fusion/fusion_pipeline.cc b/xla/backends/gpu/hlo/transforms/fusion/fusion_pipeline.cc
+index 1787712..1a15b44 100644
+--- a/xla/backends/gpu/hlo/transforms/fusion/fusion_pipeline.cc
++++ b/xla/backends/gpu/hlo/transforms/fusion/fusion_pipeline.cc
+@@ -37,6 +37,7 @@ limitations under the License.
+ #include "xla/core/mlir_context_pool.h"
+ #include "xla/hlo/pass/hlo_pass_fix.h"
+ #include "xla/hlo/pass/hlo_pass_pipeline.h"
++#include "xla/hlo/transforms/collectives/collective_permute_combiner.h"
+ #include "xla/hlo/transforms/simplifiers/hlo_constant_folding.h"
+ #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
+ #include "xla/service/cpu_gpu_shape_verifier.h"
+@@ -110,6 +111,14 @@ HloPassPipeline FusionPipeline(
+   // (here and below).
+   fusion.AddPass<ConfigAwareCSE>(mlir_context);
+   fusion.AddPass<HloDCE>();
++  if (debug_options.xla_enable_enzyme_comms_opt()) {
++    // Combine independent collective-permutes before multi-output and
++    // multi-phase fusion so merging unrelated computations into one fusion node
++    // cannot introduce false dependencies that prevent combining.
++    fusion.AddPass<CollectivePermuteCombiner>(
++        debug_options.xla_gpu_collective_permute_combine_threshold_bytes(),
++        debug_options.xla_gpu_collective_combine_threshold_count());
++  }
+   fusion.AddPass<MultiOutputFusion>(gpu_device_info, alias_info,
+                                     shape_size_bytes_function);
+   fusion.AddPass<HoistFusionBoundaryBitcasts>(
+diff --git a/xla/backends/gpu/hlo/transforms/fusion/fusion_pipeline_test.cc b/xla/backends/gpu/hlo/transforms/fusion/fusion_pipeline_test.cc
+new file mode 100644
+index 0000000..1c36833
+--- /dev/null
++++ b/xla/backends/gpu/hlo/transforms/fusion/fusion_pipeline_test.cc
+@@ -0,0 +1,152 @@
++/* Copyright 2026 The OpenXLA Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++==============================================================================*/
++
++#include "xla/backends/gpu/hlo/transforms/fusion/fusion_pipeline.h"
++
++#include <gmock/gmock.h>
++#include <gtest/gtest.h>
++
++#include <memory>
++#include <vector>
++
++#include "absl/status/status_matchers.h"
++#include "absl/strings/string_view.h"
++#include "mlir/IR/MLIRContext.h"
++#include "xla/backends/gpu/hlo/analysis/alias_info.h"
++#include "xla/hlo/analysis/symbolic_expr.h"
++#include "xla/hlo/ir/hlo_computation.h"
++#include "xla/hlo/ir/hlo_instruction.h"
++#include "xla/hlo/ir/hlo_module.h"
++#include "xla/hlo/ir/hlo_opcode.h"
++#include "xla/hlo/pass/hlo_pass_pipeline.h"
++#include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
++#include "xla/hlo/transforms/collectives/collective_permute_combiner.h"
++#include "xla/service/hlo_cost_analysis.h"
++#include "xla/service/hlo_module_config.h"
++#include "xla/stream_executor/device_description.h"
++#include "xla/stream_executor/gpu_device_info_for_tests.h"
++#include "xla/xla.pb.h"
++
++namespace xla::gpu {
++namespace {
++
++using ::absl_testing::IsOk;
++
++constexpr absl::string_view kMofCollectivePermuteHlo = R"hlo(
++HloModule mof_cp_test
++
++ENTRY main {
++  p0 = f32[64,64]{1,0} parameter(0)
++  p1 = f32[64,64]{1,0} parameter(1)
++  shared = f32[64,64]{1,0} parameter(2)
++  cp1 = f32[64,64]{1,0} collective-permute(p0), source_target_pairs={{0,1},{1,0}}
++  sib1 = f32[64,64]{1,0} add(shared, cp1)
++  sib1_out = f32[64,64]{1,0} multiply(sib1, shared)
++  sib2 = f32[64,64]{1,0} multiply(shared, p1)
++  sib2_out = f32[64,64]{1,0} add(sib2, p1)
++  cp2 = f32[64,64]{1,0} collective-permute(sib2_out), source_target_pairs={{0,1},{1,0}}
++  ROOT root = (f32[64,64]{1,0}, f32[64,64]{1,0}) tuple(sib1_out, cp2)
++}
++)hlo";
++
++std::vector<const HloInstruction*> FindCollectivePermutes(
++    const HloModule& module) {
++  std::vector<const HloInstruction*> result;
++  for (const HloComputation* computation : module.computations()) {
++    for (const HloInstruction* instruction : computation->instructions()) {
++      if (instruction->opcode() == HloOpcode::kCollectivePermute) {
++        result.push_back(instruction);
++      }
++    }
++  }
++  return result;
++}
++
++class FusionPipelineTest : public HloHardwareIndependentTestBase {
++ protected:
++  FusionPipelineTest() { RegisterSymbolicExprStorage(&mlir_context_); }
++
++  se::DeviceDescription device_info_ = TestGpuDeviceInfo::H100SXMDeviceInfo();
++  GpuAliasInfo alias_info_{device_info_};
++  mlir::MLIRContext mlir_context_;
++};
++
++TEST_F(FusionPipelineTest, CombinesCollectivePermutesBeforeMultiOutputFusion) {
++  HloModuleConfig config = GetModuleConfigForTest();
++  config.mutable_debug_options().set_xla_enable_enzyme_comms_opt(true);
++  ASSERT_OK_AND_ASSIGN(
++      std::unique_ptr<HloModule> module,
++      ParseAndReturnVerifiedModule(kMofCollectivePermuteHlo, config));
++
++  HloPassPipeline pipeline = FusionPipeline(
++      module->config().debug_options(), HloCostAnalysis::DefaultShapeSize,
++      &alias_info_, /*thread_pool=*/nullptr, device_info_, &mlir_context_);
++  EXPECT_THAT(pipeline.Run(module.get()), IsOk());
++
++  // cp1 and cp2 must be combined before MultiOutputFusion can merge sib1_out
++  // and sib2_out into one multi-output fusion that would serialize cp1 before
++  // cp2.
++  std::vector<const HloInstruction*> cps = FindCollectivePermutes(*module);
++  ASSERT_EQ(cps.size(), 1);
++  EXPECT_EQ(cps[0]->operand_count(), 2);
++}
++
++TEST_F(FusionPipelineTest,
++       DoesNotCombineCollectivePermutesWhenEnzymeCommsOptDisabled) {
++  HloModuleConfig config = GetModuleConfigForTest();
++  config.mutable_debug_options().set_xla_enable_enzyme_comms_opt(false);
++  ASSERT_OK_AND_ASSIGN(
++      std::unique_ptr<HloModule> module,
++      ParseAndReturnVerifiedModule(kMofCollectivePermuteHlo, config));
++
++  HloPassPipeline pipeline = FusionPipeline(
++      module->config().debug_options(), HloCostAnalysis::DefaultShapeSize,
++      &alias_info_, /*thread_pool=*/nullptr, device_info_, &mlir_context_);
++  EXPECT_THAT(pipeline.Run(module.get()), IsOk());
++
++  // Without pre-MOF combining, MultiOutputFusion merges sib1_out and sib2_out
++  // on `shared`, creating a dependency from cp1 to cp2 so even a subsequent
++  // CollectivePermuteCombiner run cannot combine them.
++  CollectivePermuteCombiner post_combiner(
++      module->config()
++          .debug_options()
++          .xla_gpu_collective_permute_combine_threshold_bytes(),
++      module->config()
++          .debug_options()
++          .xla_gpu_collective_combine_threshold_count());
++  EXPECT_THAT(post_combiner.Run(module.get()), IsOk());
++  EXPECT_EQ(FindCollectivePermutes(*module).size(), 2);
++}
++
++TEST_F(FusionPipelineTest,
++       RespectsZeroCollectivePermuteCombineThresholdWhenEnabled) {
++  HloModuleConfig config = GetModuleConfigForTest();
++  config.mutable_debug_options().set_xla_enable_enzyme_comms_opt(true);
++  config.mutable_debug_options()
++      .set_xla_gpu_collective_permute_combine_threshold_bytes(0);
++  ASSERT_OK_AND_ASSIGN(
++      std::unique_ptr<HloModule> module,
++      ParseAndReturnVerifiedModule(kMofCollectivePermuteHlo, config));
++
++  HloPassPipeline pipeline = FusionPipeline(
++      module->config().debug_options(), HloCostAnalysis::DefaultShapeSize,
++      &alias_info_, /*thread_pool=*/nullptr, device_info_, &mlir_context_);
++  EXPECT_THAT(pipeline.Run(module.get()), IsOk());
++
++  EXPECT_EQ(FindCollectivePermutes(*module).size(), 2);
++}
++
++}  // namespace
++}  // namespace xla::gpu

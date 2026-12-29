@@ -1290,7 +1290,8 @@ static bool avoidBatching(Operation *op) {
             // avoid ops that use SHLOGenericBatchOpInterface since that
             // lowers to loop
             stablehlo::IfOp, stablehlo::CaseOp, stablehlo::WhileOp,
-            stablehlo::CustomCallOp>([](auto op) { return true; })
+            stablehlo::CustomCallOp, stablehlo::RngBitGeneratorOp>(
+          [](auto op) { return true; })
       .Case<stablehlo::BroadcastInDimOp, stablehlo::TransposeOp>(
           [](auto op) { return stablehlo::OpIsReshapeLike(op); })
       .Default([](auto op) { return false; });
@@ -2182,7 +2183,7 @@ bool traverseOperandsForHoisting(
     SmallVectorImpl<SmallVector<int64_t>> &sliceDims,
     SmallVectorImpl<int64_t> &hoistedDims,
     SmallVectorImpl<SliceInfo<stablehlo::DynamicSliceOp>> &mappedSliceInfos,
-    DenseMap<Value, SmallVector<Operation *>> &hoistMap) {
+    llvm::MapVector<Value, SmallVector<Operation *>> &hoistMap) {
   auto &affineIndexInfoMap = info.getAffineIndexInfo();
 
   batchLiftingModes.resize(operands.size());
@@ -2476,7 +2477,7 @@ bool liftReduceLikeOperation(
   SmallVector<SmallVector<int64_t>> sliceDims;
   SmallVector<int64_t> hoistedDims;
   SmallVector<SliceInfo<stablehlo::DynamicSliceOp>> mappedSliceInfos;
-  DenseMap<Value, SmallVector<Operation *>> hoistMap;
+  llvm::MapVector<Value, SmallVector<Operation *>> hoistMap;
 
   SmallVector<Value> opOperands = {otherOperand};
 
@@ -2598,7 +2599,7 @@ bool raiseDynamicSliceToGather(
     SmallVector<SmallVector<int64_t>> dims;
     SmallVector<int64_t> hoisted;
     SmallVector<SliceInfo<stablehlo::DynamicSliceOp>> mapped;
-    DenseMap<Value, SmallVector<Operation *>> hoistMap;
+    llvm::MapVector<Value, SmallVector<Operation *>> hoistMap;
 
     SmallVector<Value> singleOperand = {startIndex};
     if (!traverseOperandsForHoisting(singleOperand, whileOp, slices, info,
@@ -2640,7 +2641,7 @@ bool raiseDynamicSliceToGather(
   // and become extra columns of the gather indices.
   SmallVector<int64_t> invariantDims;
   SmallVector<Value> invariantStarts;
-  DenseMap<Value, SmallVector<Operation *>> invariantHoistMap;
+  llvm::MapVector<Value, SmallVector<Operation *>> invariantHoistMap;
   for (auto [i, startIndex] : llvm::enumerate(dsOp.getStartIndices())) {
     if (llvm::is_contained(dependentDims, i)) {
       continue;
@@ -2663,7 +2664,7 @@ bool raiseDynamicSliceToGather(
 
   if (!outerOperand) {
     // The operand is defined inside the loop but is hoistable - hoist it
-    DenseMap<Value, SmallVector<Operation *>> hoistMap;
+    llvm::MapVector<Value, SmallVector<Operation *>> hoistMap;
     hoistMap[dsOperand] = canBeHoisted;
     DenseMap<Value, Value> hoistedValues;
     hoistChainOfOps(hoistMap, rewriter, whileOp, info, hoistedValues);
@@ -2883,7 +2884,7 @@ bool liftOperationByBatching(
   SmallVector<SmallVector<int64_t>> sliceDims;
   SmallVector<int64_t> hoistedDims;
   SmallVector<SliceInfo<stablehlo::DynamicSliceOp>> mappedSliceInfos;
-  DenseMap<Value, SmallVector<Operation *>> hoistMap;
+  llvm::MapVector<Value, SmallVector<Operation *>> hoistMap;
 
   // The op's regions may read the loop body, as a scatter that writes a
   // constant made there does. The wrapper the lift clones the op into can
@@ -3383,7 +3384,7 @@ WhileIsCopySimplify::matchAndRewriteImpl(stablehlo::WhileOp whileOp,
         if (plan.invariantOuterValue) {
           newDUSUpdate = plan.invariantOuterValue;
         } else {
-          DenseMap<Value, SmallVector<Operation *>> hoistMap;
+          llvm::MapVector<Value, SmallVector<Operation *>> hoistMap;
           hoistMap[origUpdate] = plan.invariantCanBeHoisted;
           DenseMap<Value, Value> hoistedValues;
           hoistChainOfOps(hoistMap, rewriter, whileOp, info, hoistedValues);

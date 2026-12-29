@@ -422,6 +422,8 @@ static bool properlyDominates(enzyme::BlockOpOrder *blockOrder, Operation *a,
 // thousands of gathers is never scanned when each gather has its own index.
 static Value getOperandWithFewestUsers(ValueRange operands) {
   assert(!operands.empty() && "expected at least one operand");
+  if (operands.size() == 1)
+    return operands[0];
   SmallVector<Value::user_iterator> its, ends;
   for (Value operand : operands) {
     its.push_back(operand.user_begin());
@@ -693,6 +695,44 @@ struct DynamicSliceSlice final
   }
 };
 
+/// If `start` is a constant integer, returns its value clamped to the valid
+/// `stablehlo.dynamic_slice` range `[0, dimSize - sliceSize]`, setting
+/// `*wasClamped` when the constant fell outside that range.
+static std::optional<int64_t>
+getClampedDynamicSliceStart(Value start, int64_t dimSize, int64_t sliceSize,
+                            bool *wasClamped = nullptr) {
+  APInt idx;
+  if (!matchPattern(start, m_ConstantInt(&idx)))
+    return std::nullopt;
+  int64_t maxStart = dimSize - sliceSize;
+  if (maxStart < 0)
+    return std::nullopt;
+  auto intTy =
+      cast<IntegerType>(cast<ShapedType>(start.getType()).getElementType());
+  if (wasClamped)
+    *wasClamped = false;
+  if (intTy.isUnsigned()) {
+    if (idx.getActiveBits() > 63 ||
+        idx.getZExtValue() > static_cast<uint64_t>(maxStart)) {
+      if (wasClamped)
+        *wasClamped = true;
+      return maxStart;
+    }
+    return static_cast<int64_t>(idx.getZExtValue());
+  }
+  if (idx.isNegative()) {
+    if (wasClamped)
+      *wasClamped = true;
+    return 0;
+  }
+  if (idx.getSignificantBits() > 64 || idx.getSExtValue() > maxStart) {
+    if (wasClamped)
+      *wasClamped = true;
+    return maxStart;
+  }
+  return idx.getSExtValue();
+}
+
 struct DynamicSliceToStatic final
     : CheckedOpRewritePattern<stablehlo::DynamicSliceOp, DynamicSliceToStatic> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
@@ -709,18 +749,13 @@ struct DynamicSliceToStatic final
     for (auto &&[start, size, shape] :
          llvm::zip(op.getStartIndices(), op.getSliceSizes(),
                    op.getOperand().getType().getShape())) {
-
-      DenseIntElementsAttr startattr;
-      if (!matchPattern(start, m_Constant(&startattr))) {
+      bool wasClamped = false;
+      auto startv =
+          getClampedDynamicSliceStart(start, shape, size, &wasClamped);
+      if (!startv || wasClamped)
         return failure();
-      }
-      int64_t startv = (*startattr.begin()).getSExtValue();
-      if (startv < 0)
-        return failure();
-      if (startv + size > shape)
-        return failure();
-      starts.push_back(startv);
-      ends.push_back(startv + size);
+      starts.push_back(*startv);
+      ends.push_back(*startv + size);
       steps.push_back(1);
     }
     rewriter.replaceOpWithNewOp<stablehlo::SliceOp>(
@@ -3089,31 +3124,36 @@ struct SliceOfUpdateWithoutCorners final
     if (!dyn)
       return failure();
 
-    // Try to use the updated value, currently extremely conservative and checks
-    // everything is within the innermost box This can be extended to just check
-    // that nothing overlaps with the corners.
-    if (op.getStrides()[dyn.getDimensionX()] == 1 &&
-        op.getStrides()[dyn.getDimensionY()] == 1 &&
-        op.getStartIndices()[dyn.getDimensionX()] >= dyn.getX1() &&
-        op.getStartIndices()[dyn.getDimensionY()] >= dyn.getY1() &&
-        op.getLimitIndices()[dyn.getDimensionX()] <= dyn.getX2() &&
-        op.getLimitIndices()[dyn.getDimensionY()] <= dyn.getY2()) {
-      rewriter.modifyOpInPlace(
-          op, [&]() { op.getOperandMutable().assign(dyn.getUpdate()); });
+    // Every element outside the corners (in [x1, x2) along dimensionX OR in
+    // [y1, y2) along dimensionY) takes `update`. Every element inside the
+    // corners (outside [x1, x2) along dimensionX AND outside [y1, y2) along
+    // dimensionY) takes `operand`. Since slice strides are >= 1, every
+    // accessed index along dim d lies in [start[d], limit[d]).
+    int64_t dimX = dyn.getDimensionX();
+    int64_t dimY = dyn.getDimensionY();
+    bool inX = op.getStartIndices()[dimX] >= dyn.getX1() &&
+               op.getLimitIndices()[dimX] <= dyn.getX2();
+    bool inY = op.getStartIndices()[dimY] >= dyn.getY1() &&
+               op.getLimitIndices()[dimY] <= dyn.getY2();
+    if (inX || inY) {
+      if (!hasCompatibleSharding(dyn.getResult(), dyn.getUpdate()))
+        return failure();
+      rewriter.startOpModification(op);
+      op.getOperandMutable().assign(dyn.getUpdate());
+      rewriter.finalizeOpModification(op);
       return success();
     }
 
-    // Try to use the old value, currently extremely conservative and checks
-    // everything is within the innermost box This can be extended to just check
-    // that nothing overlaps with the corners.
-    if (op.getStrides()[dyn.getDimensionX()] == 1 &&
-        op.getStrides()[dyn.getDimensionY()] == 1 &&
-        (op.getStartIndices()[dyn.getDimensionX()] >= dyn.getX2() ||
-         op.getLimitIndices()[dyn.getDimensionX()] <= dyn.getX1()) &&
-        (op.getStartIndices()[dyn.getDimensionY()] >= dyn.getY2() ||
-         op.getLimitIndices()[dyn.getDimensionY()] <= dyn.getY1())) {
-      rewriter.modifyOpInPlace(
-          op, [&]() { op.getOperandMutable().assign(dyn.getOperand()); });
+    bool outX = op.getStartIndices()[dimX] >= dyn.getX2() ||
+                op.getLimitIndices()[dimX] <= dyn.getX1();
+    bool outY = op.getStartIndices()[dimY] >= dyn.getY2() ||
+                op.getLimitIndices()[dimY] <= dyn.getY1();
+    if (outX && outY) {
+      if (!hasCompatibleSharding(dyn.getResult(), dyn.getOperand()))
+        return failure();
+      rewriter.startOpModification(op);
+      op.getOperandMutable().assign(dyn.getOperand());
+      rewriter.finalizeOpModification(op);
       return success();
     }
     return failure();
@@ -3517,6 +3557,133 @@ struct TransposeGather final
     rewriter.replaceOpWithNewOp<stablehlo::GatherOp>(
         op, op.getType(), gather.getOperand(), indices, newDims,
         gather.getSliceSizes(), gather.getIndicesAreSorted());
+    return success();
+  }
+};
+
+// broadcast_in_dim(gather(x, idx), dims) when the broadcast only permutes and
+// inserts unit dimensions (see isTransposeReshapeLikeBroadcast) and keeps any
+// offset dimensions in ascending order: move the broadcast onto the start
+// indices, with the index vector last, and remap any offset and batching
+// dimensions. The transpose analog is TransposeGather. The gather must be in
+// the block of the broadcast and have no other user, or it would be read more
+// than once.
+struct TransposeLikeBroadcastGather final
+    : CheckedOpRewritePattern<stablehlo::BroadcastInDimOp,
+                              TransposeLikeBroadcastGather> {
+  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(stablehlo::BroadcastInDimOp op,
+                                    PatternRewriter &rewriter) const {
+    if (!isTransposeReshapeLikeBroadcast(op))
+      return failure();
+    auto gather = op.getOperand().getDefiningOp<stablehlo::GatherOp>();
+    if (!gather || !gather->hasOneUse() || gather->getBlock() != op->getBlock())
+      return failure();
+    sdy::TensorShardingAttr opSharding = sdy::getSharding(op.getResult());
+    Attribute opMhloSharding = op->getAttr(xla::kMhloSharding);
+    if ((sdy::getSharding(gather.getResult()) && !opSharding) ||
+        (gather->hasAttr(xla::kMhloSharding) && !opMhloSharding))
+      return failure();
+
+    auto indicesType =
+        cast<RankedTensorType>(gather.getStartIndices().getType());
+    if (!indicesType.hasStaticShape())
+      return failure();
+    auto gatherType = cast<RankedTensorType>(gather.getType());
+    auto resultType = op.getType();
+    int64_t indicesRank = indicesType.getRank();
+    int64_t gatherRank = gatherType.getRank();
+    int64_t resultRank = resultType.getRank();
+    ArrayRef<int64_t> broadcastDims = op.getBroadcastDimensions();
+
+    // Zero-extent broadcasts satisfy isTransposeReshapeLikeBroadcast even when
+    // they expand a unit dimension; bail if any mapped dimension changes size.
+    for (int64_t i = 0; i < gatherRank; ++i) {
+      if (resultType.getDimSize(broadcastDims[i]) != gatherType.getDimSize(i))
+        return failure();
+    }
+
+    auto dims = gather.getDimensionNumbers();
+    int64_t vectorDim = dims.getIndexVectorDim();
+    SmallVector<int64_t> newOffsetDims;
+    SmallVector<int64_t> batchPos(resultRank, 0);
+    for (int64_t offsetDim : dims.getOffsetDims()) {
+      int64_t newDim = broadcastDims[offsetDim];
+      if (!newOffsetDims.empty() && newDim <= newOffsetDims.back())
+        return failure();
+      newOffsetDims.push_back(newDim);
+      batchPos[newDim] = -1;
+    }
+
+    // Output dimensions outside newOffsetDims are the new gather's batch
+    // dimensions, forming the broadcast start_indices shape (with an explicit
+    // index_vector_dim appended at the end).
+    SmallVector<int64_t> shape;
+    shape.reserve(resultRank - newOffsetDims.size() + 1);
+    for (int64_t o = 0; o < resultRank; ++o) {
+      if (batchPos[o] >= 0) {
+        batchPos[o] = shape.size();
+        shape.push_back(resultType.getDimSize(o));
+      }
+    }
+    int64_t newVectorDim = shape.size();
+
+    SmallVector<int64_t> indexDims;
+    indexDims.reserve(indicesRank);
+    int64_t gatherDim = 0;
+    for (int64_t dim = 0; dim < indicesRank; ++dim) {
+      if (dim == vectorDim) {
+        indexDims.push_back(newVectorDim);
+        shape.push_back(indicesType.getDimSize(dim));
+        continue;
+      }
+      while (llvm::is_contained(dims.getOffsetDims(), gatherDim))
+        ++gatherDim;
+      indexDims.push_back(batchPos[broadcastDims[gatherDim++]]);
+    }
+
+    SmallVector<int64_t> newBatchingDims;
+    newBatchingDims.reserve(dims.getStartIndicesBatchingDims().size());
+    for (int64_t batchDim : dims.getStartIndicesBatchingDims())
+      newBatchingDims.push_back(indexDims[batchDim]);
+
+    auto indices = stablehlo::BroadcastInDimOp::create(
+        rewriter, op.getLoc(),
+        RankedTensorType::get(shape, indicesType.getElementType()),
+        gather.getStartIndices(), indexDims);
+    auto newDims = stablehlo::GatherDimensionNumbersAttr::get(
+        op.getContext(), newOffsetDims, dims.getCollapsedSliceDims(),
+        dims.getOperandBatchingDims(), newBatchingDims, dims.getStartIndexMap(),
+        newVectorDim);
+    auto newGather = stablehlo::GatherOp::create(
+        rewriter, op.getLoc(), resultType, gather.getOperand(), indices,
+        newDims, gather.getSliceSizesAttr(), rewriter.getBoolAttr(false));
+    if (opSharding) {
+      sdy::setSharding(newGather.getResult(), opSharding);
+      MLIRContext *ctx = op.getContext();
+      SmallVector<sdy::DimensionShardingAttr> idxDimShardings;
+      if (opSharding.getRank() == resultRank) {
+        idxDimShardings.reserve(shape.size());
+        for (int64_t o = 0; o < resultRank; ++o) {
+          if (batchPos[o] >= 0)
+            idxDimShardings.push_back(opSharding.getDimSharding(o));
+        }
+        if (vectorDim < indicesRank) {
+          idxDimShardings.push_back(sdy::DimensionShardingAttr::get(
+              ctx, ArrayRef<sdy::AxisRefAttr>{},
+              /*isClosed=*/opSharding.isFullyClosed()));
+        }
+      }
+      sdy::setSharding(indices.getResult(),
+                       sdy::TensorShardingAttr::get(
+                           ctx, opSharding.getMeshOrRef(), idxDimShardings,
+                           /*replicated_axes=*/{}, /*unreduced_axes=*/{}));
+    }
+    if (opMhloSharding)
+      newGather->setAttr(xla::kMhloSharding, opMhloSharding);
+    rewriter.replaceOp(op, newGather);
+    rewriter.eraseOp(gather);
     return success();
   }
 };
@@ -4361,19 +4528,17 @@ struct DynamicSliceElementwise final
     // equal.
     // we can do this more aggressively inside loops where we have better
     // bound / offset information
+    auto elemShape =
+        cast<RankedTensorType>(op.getOperand().getType()).getShape();
     SmallVector<Value> newStartIndices(op.getStartIndices().begin(),
                                        op.getStartIndices().end());
     SmallVector<int64_t> newSliceSizes(op.getSliceSizes().begin(),
                                        op.getSliceSizes().end());
 
-    SmallVector<int64_t> constantStarts(op.getStartIndices().size());
-    for (auto [i, startIndex] : llvm::enumerate(newStartIndices)) {
-      APInt idx;
-      if (matchPattern(startIndex, m_ConstantInt(&idx))) {
-        constantStarts[i] = idx.getSExtValue();
-      } else {
-        constantStarts[i] = -1;
-      }
+    SmallVector<std::optional<int64_t>> constantStarts(newStartIndices.size());
+    for (size_t i = 0; i < newStartIndices.size(); ++i) {
+      constantStarts[i] = getClampedDynamicSliceStart(
+          newStartIndices[i], elemShape[i], newSliceSizes[i]);
     }
 
     llvm::SetVector<stablehlo::DynamicSliceOp> allDSUsers;
@@ -4405,21 +4570,20 @@ struct DynamicSliceElementwise final
       auto sliceSizes = dsOp.getSliceSizes();
 
       for (size_t i = 0; i < startIndices.size(); ++i) {
-        APInt constIdx;
-        if (matchPattern(startIndices[i], m_ConstantInt(&constIdx))) {
-          if (constantStarts[i] == -1) {
+        if (auto clamped = getClampedDynamicSliceStart(
+                startIndices[i], elemShape[i], sliceSizes[i])) {
+          if (!constantStarts[i]) {
             return failure();
           }
-          int64_t startIdx =
-              std::min(constIdx.getSExtValue(), constantStarts[i]);
-          int64_t curLimit = constIdx.getSExtValue() + sliceSizes[i];
-          int64_t prevLimit = constantStarts[i] + newSliceSizes[i];
+          int64_t startIdx = std::min(*clamped, *constantStarts[i]);
+          int64_t curLimit = *clamped + sliceSizes[i];
+          int64_t prevLimit = *constantStarts[i] + newSliceSizes[i];
           int64_t newLimit = std::max(curLimit, prevLimit);
 
           constantStarts[i] = startIdx;
           newSliceSizes[i] = newLimit - startIdx;
         } else {
-          if (startIndices[i] != newStartIndices[i]) {
+          if (constantStarts[i] || startIndices[i] != newStartIndices[i]) {
             return failure(); // require all non-constant starts to be the same
                               // value
           }
@@ -4429,12 +4593,14 @@ struct DynamicSliceElementwise final
       }
     }
 
-    auto indexElemType = newStartIndices[0].getType();
     for (size_t i = 0; i < newStartIndices.size(); ++i) {
-      if (constantStarts[i] != -1) { // construct new constant indices
+      if (constantStarts[i]) { // construct new constant indices
+        auto startTy = cast<RankedTensorType>(newStartIndices[i].getType());
+        auto intTy = cast<IntegerType>(startTy.getElementType());
+        APInt val(intTy.getWidth(), static_cast<uint64_t>(*constantStarts[i]));
         newStartIndices[i] = stablehlo::ConstantOp::create(
-            rewriter, op->getLoc(), indexElemType,
-            cast<ElementsAttr>(makeAttr(indexElemType, constantStarts[i])));
+            rewriter, op->getLoc(), startTy,
+            cast<ElementsAttr>(makeAttr(startTy, val)));
       }
     }
 
@@ -4460,16 +4626,14 @@ struct DynamicSliceElementwise final
       SmallVector<int64_t> sliceStrides(dsOp.getStartIndices().size(), 1);
 
       for (size_t i = 0; i < sliceStarts.size(); i++) {
-        if (constantStarts[i] == -1) {
+        if (!constantStarts[i]) {
           sliceStarts[i] = 0;
           sliceLimits[i] = dsOp.getSliceSizes()[i];
         } else {
-          APInt origStart;
-          auto matched = matchPattern(dsOp.getStartIndices()[i],
-                                      m_ConstantInt(&origStart));
-          assert(matched);
-          (void)matched;
-          sliceStarts[i] = origStart.getSExtValue() - constantStarts[i];
+          auto clamped = getClampedDynamicSliceStart(
+              dsOp.getStartIndices()[i], elemShape[i], dsOp.getSliceSizes()[i]);
+          assert(clamped && "expected constant start index");
+          sliceStarts[i] = *clamped - *constantStarts[i];
           sliceLimits[i] = sliceStarts[i] + dsOp.getSliceSizes()[i];
         }
       }
@@ -9821,17 +9985,12 @@ struct BroadcastPad final
   }
 };
 
-// Given a value and index idx, determine whether all values are the same along
-// idx. If so, return said value
-std::optional<Value> is_same_in_axis(OpBuilder &rewriter, ShapedType outTy,
-                                     Value v, size_t idx) {
-  mlir::SplatElementsAttr splat;
-  if (matchPattern(v, m_Constant(&splat))) {
-    return stablehlo::ConstantOp::create(rewriter, v.getLoc(), outTy,
-                                         splat.resizeSplat(outTy));
-  }
-
-  return {};
+static bool isValidHLOStartIndexType(IntegerType ty) {
+  if (!ty.isSignless() && !ty.isUnsigned())
+    return false;
+  unsigned width = ty.getWidth();
+  return width == 2 || width == 4 || width == 8 || width == 16 || width == 32 ||
+         width == 64;
 }
 
 struct ScatterToDynamicUpdateSlice final
@@ -9854,45 +10013,119 @@ struct ScatterToDynamicUpdateSlice final
     auto dims = op.getScatterDimensionNumbers();
 
     auto input = op.getInputs()[0];
+    auto inputTy = cast<RankedTensorType>(input.getType());
     auto scatter = op.getScatterIndices();
     auto updatesTy = cast<RankedTensorType>(op.getUpdates()[0].getType());
     auto updateRank = updatesTy.getRank();
 
-    if (dims.getInsertedWindowDims().size() != 0 ||
+    if (!inputTy.hasStaticShape() || !updatesTy.hasStaticShape() ||
+        inputTy.getElementType() !=
+            cast<RankedTensorType>(op.getResult(0).getType())
+                .getElementType() ||
+        !dims.getInputBatchingDims().empty() ||
         dims.getUpdateWindowDims().size() != updateRank) {
       return failure();
     }
 
+    // The single update window in the input's dimensions: each inserted
+    // window dimension has size 1. Verify every dimension fits inside the
+    // input (including inserted dims not in scatter_dims_to_operand_dims,
+    // which may target a size-0 input dimension in a valid no-op scatter).
+    SmallVector<int64_t> windowShape(updatesTy.getShape());
+    for (int64_t dim : dims.getInsertedWindowDims())
+      windowShape.insert(windowShape.begin() + dim, 1);
+    if (static_cast<int64_t>(windowShape.size()) != inputTy.getRank())
+      return failure();
+    for (int64_t d = 0, rank = inputTy.getRank(); d < rank; ++d) {
+      if (windowShape[d] > inputTy.getDimSize(d))
+        return failure();
+    }
+
+    // Every index coordinate must be a constant whose window lies within the
+    // input: dynamic_update_slice clamps out-of-bounds indices whereas scatter
+    // drops out-of-bounds updates.
+    DenseIntElementsAttr indices;
+    if (!matchPattern(scatter, m_Constant(&indices)))
+      return failure();
+    auto idxElemTy = dyn_cast<IntegerType>(indices.getElementType());
+    ArrayRef<int64_t> scatterDimsToOperandDims =
+        dims.getScatterDimsToOperandDims();
+    if (!idxElemTy || indices.getNumElements() !=
+                          static_cast<int64_t>(scatterDimsToOperandDims.size()))
+      return failure();
+
+    SmallVector<int64_t> startVals(inputTy.getRank(), 0);
+    for (auto [dim, index] : llvm::zip_equal(scatterDimsToOperandDims,
+                                             indices.getValues<APInt>())) {
+      int64_t maxStart = inputTy.getDimSize(dim) - windowShape[dim];
+      int64_t val = 0;
+      if (idxElemTy.isUnsigned()) {
+        if (index.getActiveBits() > 64 ||
+            index.getZExtValue() > static_cast<uint64_t>(maxStart))
+          return failure();
+        val = static_cast<int64_t>(index.getZExtValue());
+      } else {
+        if (index.isNegative() || index.getSignificantBits() > 64 ||
+            index.getSExtValue() > maxStart)
+          return failure();
+        val = index.getSExtValue();
+      }
+      startVals[dim] = val;
+    }
+
     Value update;
     if (scatterCheck.kind == ScatterOpKind::Setindex) {
+      if (updatesTy.getElementType() != inputTy.getElementType())
+        return failure();
       update = op.getUpdates()[0];
+      if (updateRank != inputTy.getRank()) {
+        update = stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), update,
+                                            windowShape);
+      }
     } else if (scatterCheck.kind == ScatterOpKind::ConstantSetindex) {
+      if (scatterCheck.constant.getElementType() != inputTy.getElementType())
+        return failure();
+      auto windowTy =
+          RankedTensorType::get(windowShape, inputTy.getElementType());
       auto splatAttr = DenseElementsAttr::get(
-          cast<ShapedType>(op.getUpdates()[0].getType()),
-          scatterCheck.constant.getSplatValue<Attribute>());
-      update = stablehlo::ConstantOp::create(rewriter, op.getLoc(), updatesTy,
+          windowTy, scatterCheck.constant.getSplatValue<Attribute>());
+      update = stablehlo::ConstantOp::create(rewriter, op.getLoc(), windowTy,
                                              splatAttr);
     } else {
       return failure();
     }
 
-    auto ity = RankedTensorType::get(
-        {}, cast<ShapedType>(scatter.getType()).getElementType());
-    SmallVector<Value> start(updateRank, 0);
-    for (auto en : llvm::enumerate(dims.getScatterDimsToOperandDims())) {
-      auto startval = is_same_in_axis(rewriter, ity, scatter, en.index());
-      if (!startval)
-        return failure();
-      start[en.value()] = *startval;
-    }
-    for (auto &v : start) {
-      if (v != nullptr)
+    IntegerType startElemTy =
+        isValidHLOStartIndexType(idxElemTy) ? idxElemTy : rewriter.getI64Type();
+    unsigned startWidth = startElemTy.getWidth();
+    auto ity = RankedTensorType::get({}, startElemTy);
+    Value zero = nullptr;
+    SmallVector<Value> start;
+    start.reserve(inputTy.getRank());
+    for (int64_t val : startVals) {
+      if (val == 0) {
+        if (!zero) {
+          auto zeroAttr = SplatElementsAttr::get(
+              ity, IntegerAttr::get(startElemTy, APInt(startWidth, 0)));
+          zero = stablehlo::ConstantOp::create(rewriter, op.getLoc(), ity,
+                                               zeroAttr);
+        }
+        start.push_back(zero);
         continue;
-      v = stablehlo::ConstantOp::create(rewriter, op.getLoc(), ity,
-                                        cast<ElementsAttr>(makeAttr(ity, 0)));
+      }
+      auto attr = SplatElementsAttr::get(
+          ity, IntegerAttr::get(startElemTy,
+                                APInt(startWidth, static_cast<uint64_t>(val))));
+      start.push_back(
+          stablehlo::ConstantOp::create(rewriter, op.getLoc(), ity, attr));
     }
-    rewriter.replaceOpWithNewOp<stablehlo::DynamicUpdateSliceOp>(
-        op, op.getResult(0).getType(), input, update, start);
+    auto dus = stablehlo::DynamicUpdateSliceOp::create(
+        rewriter, op.getLoc(), op.getResult(0).getType(), input, update, start);
+    if (auto sharding = sdy::getShardingPerValue(op))
+      sdy::setShardings(dus, sharding);
+    if (Attribute mhloSharding = op->getAttr("mhlo.sharding"))
+      dus->setAttr("mhlo.sharding", mhloSharding);
+    rewriter.replaceOp(op, dus);
     return success();
   }
 };
@@ -10279,6 +10512,74 @@ struct TransposeElementwiseTransposeSimplify
   }
 };
 
+// Returns true if every element of `v` is provably non-zero, and for signed
+// integer types also provably != -1 (avoiding StableHLO's
+// implementation-defined `INT_MIN / -1` and `INT_MIN % -1` cases).
+// Callers must pass a statically shaped integer tensor (enforced by
+// CheckedOpRewritePattern in AddSimplify).
+static bool isProvablySafeDivisorIntTensor(Value v) {
+  auto ty = dyn_cast<RankedTensorType>(v.getType());
+  if (!ty)
+    return false;
+  auto intTy = dyn_cast<IntegerType>(ty.getElementType());
+  if (!intTy || intTy.getWidth() <= 1)
+    return false;
+  bool isSigned = !enzyme::isUnsignedOrBool(intTy);
+
+  DenseIntElementsAttr elements;
+  if (matchPattern(v, m_Constant(&elements))) {
+    if (elements.isSplat()) {
+      APInt val = elements.getSplatValue<APInt>();
+      return !val.isZero() && (!isSigned || !val.isAllOnes());
+    }
+    int64_t numElems = elements.getNumElements();
+    if (numElems <= 0 || numElems > enzyme::kMaxNonSplatConstantElements)
+      return false;
+    for (const APInt &elem : elements.getValues<APInt>()) {
+      if (elem.isZero() || (isSigned && elem.isAllOnes()))
+        return false;
+    }
+    return true;
+  }
+  auto [lo, hi] = enzyme::getProvableIntegerRange(v);
+  if (lo.isStrictlyPositive())
+    return true;
+  // APSInt::isNegative() is always false for unsigned values.
+  return hi.isNegative() && !hi.isAllOnes();
+}
+
+static bool sameStableHLODivisor(Value a, Value b) {
+  if (a == b)
+    return true;
+  DenseIntElementsAttr da, db;
+  if (matchPattern(a, m_Constant(&da)) && matchPattern(b, m_Constant(&db)))
+    return da == db;
+  return false;
+}
+
+static Value matchStableHLORemPlusDivMul(Value remCandidate,
+                                         Value mulCandidate) {
+  auto remOp = remCandidate.getDefiningOp<stablehlo::RemOp>();
+  auto mulOp = mulCandidate.getDefiningOp<stablehlo::MulOp>();
+  if (!remOp || !mulOp)
+    return nullptr;
+
+  Value x = remOp.getLhs();
+  Value d = remOp.getRhs();
+  if (!isProvablySafeDivisorIntTensor(d))
+    return nullptr;
+
+  for (int i = 0; i < 2; ++i) {
+    auto divOp = mulOp->getOperand(i).getDefiningOp<stablehlo::DivOp>();
+    Value factor = mulOp->getOperand(1 - i);
+    if (divOp && divOp.getLhs() == x &&
+        sameStableHLODivisor(d, divOp.getRhs()) &&
+        sameStableHLODivisor(d, factor))
+      return x;
+  }
+  return nullptr;
+}
+
 struct AddSimplify
     : public CheckedOpRewritePattern<stablehlo::AddOp, AddSimplify> {
   using CheckedOpRewritePattern<stablehlo::AddOp,
@@ -10302,6 +10603,20 @@ struct AddSimplify
                      matchPattern(rhsAttr, m_AnyZeroComplex()))) {
       rewriter.replaceOp(op, op.getLhs());
       return success();
+    }
+
+    if (auto resTy = dyn_cast<RankedTensorType>(op.getType())) {
+      if (auto intTy = dyn_cast<IntegerType>(resTy.getElementType());
+          intTy && intTy.getWidth() > 1) {
+        Value operands[2] = {op.getLhs(), op.getRhs()};
+        for (int i = 0; i < 2; ++i) {
+          Value x = matchStableHLORemPlusDivMul(operands[i], operands[1 - i]);
+          if (x && hasCompatibleSharding(op.getResult(), x)) {
+            rewriter.replaceOp(op, x);
+            return success();
+          }
+        }
+      }
     }
 
     return failure();
@@ -10507,6 +10822,8 @@ struct TransposePartialSymmetrySimplify
   LogicalResult matchAndRewriteImpl(stablehlo::TransposeOp op,
                                     PatternRewriter &rewriter) const {
     auto operand = op.getOperand();
+    if (op.getType() != operand.getType())
+      return failure();
     auto perm = op.getPermutation();
 
     auto annotationOpt =
@@ -10524,7 +10841,7 @@ struct TransposePartialSymmetrySimplify
       }
     }
 
-    if (isIdentity) {
+    if (isIdentity && hasCompatibleSharding(op.getResult(), operand)) {
       rewriter.replaceOp(op, operand);
       return success();
     }
@@ -19636,6 +19953,13 @@ struct CSEReduceTransposed final
     SmallVector<int64_t> inShape = llvm::to_vector(inType.getShape());
     llvm::sort(inShape);
     Operation *inputOp = input.getDefiningOp();
+    // Most candidates differ at the first value the walk of `matches` reads.
+    // If every value along that path is used only once, no other reduce can
+    // reach the same leaf.
+    bool uniqueToOp = false;
+    Value leaf = firstLeaf(input, uniqueToOp);
+    if (uniqueToOp)
+      return failure();
     SmallVector<stablehlo::ReduceOp> candidates;
     for (Operation *user : init.getUsers()) {
       auto other = dyn_cast<stablehlo::ReduceOp>(user);
@@ -19647,10 +19971,12 @@ struct CSEReduceTransposed final
       Value otherInput = other.getInputs()[0];
       Operation *otherInputOp = otherInput.getDefiningOp();
       auto otherInType = cast<RankedTensorType>(otherInput.getType());
+      bool otherUnique = false;
       if (otherInType.getRank() != inType.getRank() ||
           !otherInType.hasStaticShape() ||
           (otherInputOp == nullptr) != (inputOp == nullptr) ||
-          (inputOp && otherInputOp->getName() != inputOp->getName()))
+          (inputOp && otherInputOp->getName() != inputOp->getName()) ||
+          firstLeaf(otherInput, otherUnique) != leaf)
         continue;
       SmallVector<int64_t> otherShape = llvm::to_vector(otherInType.getShape());
       llvm::sort(otherShape);
@@ -19729,6 +20055,34 @@ private:
       w.p[x] = y;
     }
     return true;
+  }
+
+  // The value `walk` compares first from `v`: the one reached through
+  // transposes and the first operands of elementwise ops, at a broadcast or
+  // at any other op. Two inputs that `walk` accepts reach the same one.
+  // Sets `uniqueToOp` when every value on the path, leaf included, has one use.
+  static Value firstLeaf(Value v, bool &uniqueToOp) {
+    uniqueToOp = v.hasOneUse();
+    unsigned depth = 0;
+    while (Operation *def = v.getDefiningOp()) {
+      if (++depth > 64) {
+        uniqueToOp = false;
+        return Value();
+      }
+      if (auto transpose = dyn_cast<stablehlo::TransposeOp>(def)) {
+        v = transpose.getOperand();
+      } else if (auto bcast = dyn_cast<stablehlo::BroadcastInDimOp>(def)) {
+        v = bcast.getOperand();
+        uniqueToOp &= v.hasOneUse();
+        return v;
+      } else if (isElementwise(def)) {
+        v = def->getOperand(0);
+      } else {
+        break;
+      }
+      uniqueToOp &= v.hasOneUse();
+    }
+    return v;
   }
 
   static bool walk(Value a, ArrayRef<int64_t> permA, Value b,
@@ -19890,6 +20244,18 @@ template <typename T> struct CSE final : CheckedOpRewritePattern<T, CSE<T>> {
 
       if (op->getName() != nop->getName())
         continue;
+      if (op->getNumOperands() != nop->getNumOperands() ||
+          op->getNumResults() != nop->getNumResults())
+        continue;
+      if (op->getNumResults() == 1 &&
+          op->getResult(0).getType() != nop->getResult(0).getType())
+        continue;
+      if constexpr (!std::is_base_of_v<::mlir::hlo::OpTrait::IsCommutative<T>,
+                                       T>) {
+        if (!op->getName().compareOpProperties(op->getPropertiesStorage(),
+                                               nop->getPropertiesStorage()))
+          continue;
+      }
 
       OperationEquivalence::Flags flags =
           OperationEquivalence::IgnoreLocations |
@@ -20604,52 +20970,56 @@ struct CompareOpCanon final
       }
     }
 
-    // The ranges of signed integer operands may decide the compare for every
-    // element: the guard of a grid's last block when the block count divides
-    // the extent, (n - 1 - lane) - b * block >= 0 over every block and lane.
+    // The ranges of integer operands may decide the compare for every element:
+    // e.g. the guard of a grid's last block when the block count divides the
+    // extent, or an unsigned compare through a signedness bitcast.
     auto elementType = dyn_cast<IntegerType>(
         cast<RankedTensorType>(lhs.getType()).getElementType());
-    if (elementType && elementType.getWidth() > 1 &&
-        !elementType.isUnsignedInteger() &&
-        (!compType || *compType == ComparisonType::SIGNED)) {
-      auto [alo, ahi] = enzyme::getProvableIntegerRange(lhs);
-      auto [blo, bhi] = enzyme::getProvableIntegerRange(rhs);
-      std::optional<bool> value;
-      switch (direction) {
-      case ComparisonDirection::LT:
-        if (ahi < blo)
-          value = true;
-        else if (alo >= bhi)
-          value = false;
-        break;
-      case ComparisonDirection::LE:
-        if (ahi <= blo)
-          value = true;
-        else if (alo > bhi)
-          value = false;
-        break;
-      case ComparisonDirection::GT:
-        if (alo > bhi)
-          value = true;
-        else if (ahi <= blo)
-          value = false;
-        break;
-      case ComparisonDirection::GE:
-        if (alo >= bhi)
-          value = true;
-        else if (ahi < blo)
-          value = false;
-        break;
-      case ComparisonDirection::EQ:
-      case ComparisonDirection::NE:
-        if (ahi < blo || alo > bhi)
-          value = direction == ComparisonDirection::NE;
-        break;
-      }
-      if (value) {
-        rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
-            op, SplatElementsAttr::get(type, rewriter.getBoolAttr(*value)));
-        return success();
+    if (elementType && elementType.getWidth() > 1) {
+      auto expectedCompType = elementType.isUnsignedInteger()
+                                  ? ComparisonType::UNSIGNED
+                                  : ComparisonType::SIGNED;
+      if (!compType || *compType == ComparisonType::NOTYPE ||
+          *compType == expectedCompType) {
+        auto [alo, ahi] = enzyme::getProvableIntegerRange(lhs);
+        auto [blo, bhi] = enzyme::getProvableIntegerRange(rhs);
+        std::optional<bool> value;
+        switch (direction) {
+        case ComparisonDirection::LT:
+          if (ahi < blo)
+            value = true;
+          else if (alo >= bhi)
+            value = false;
+          break;
+        case ComparisonDirection::LE:
+          if (ahi <= blo)
+            value = true;
+          else if (alo > bhi)
+            value = false;
+          break;
+        case ComparisonDirection::GT:
+          if (alo > bhi)
+            value = true;
+          else if (ahi <= blo)
+            value = false;
+          break;
+        case ComparisonDirection::GE:
+          if (alo >= bhi)
+            value = true;
+          else if (ahi < blo)
+            value = false;
+          break;
+        case ComparisonDirection::EQ:
+        case ComparisonDirection::NE:
+          if (ahi < blo || alo > bhi)
+            value = direction == ComparisonDirection::NE;
+          break;
+        }
+        if (value) {
+          rewriter.replaceOpWithNewOp<stablehlo::ConstantOp>(
+              op, SplatElementsAttr::get(type, rewriter.getBoolAttr(*value)));
+          return success();
+        }
       }
     }
 
@@ -23728,32 +24098,24 @@ extractComponentIotasTerms(Value indices, int64_t indexVectorDim, int64_t comp,
 
   // A widening integer conversion keeps every value.
   if (auto conv = indices.getDefiningOp<stablehlo::ConvertOp>()) {
-    auto from = dyn_cast<IntegerType>(
-        cast<RankedTensorType>(conv.getOperand().getType()).getElementType());
-    if (!from || from.getWidth() > ty.getElementTypeBitWidth() ||
-        from.isUnsigned())
+    auto fromTy = cast<RankedTensorType>(conv.getOperand().getType());
+    auto from = dyn_cast<IntegerType>(fromTy.getElementType());
+    auto to = cast<IntegerType>(ty.getElementType());
+    if (!from || from.getWidth() == 1 || from.getWidth() > to.getWidth())
       return false;
     SmallVector<IotaLikeTensor> inner;
     if (!extractComponentIotas(conv.getOperand(), indexVectorDim, comp, inner))
       return false;
     // The narrower arithmetic wraps, which the terms do not: they hold only
     // when every value they give fits the narrower type.
-    if (from.getWidth() < 64) {
-      auto fromTy = cast<RankedTensorType>(conv.getOperand().getType());
-      int64_t lo = 0, hi = 0;
-      for (auto &iota : inner) {
-        int64_t start = cast<IntegerAttr>(iota.start).getValue().getSExtValue();
-        int64_t scale = cast<IntegerAttr>(iota.scale).getValue().getSExtValue();
-        int64_t span =
-            scale == 0 ? 0 : scale * (fromTy.getDimSize(iota.dimension) - 1);
-        lo += start + std::min<int64_t>(span, 0);
-        hi += start + std::max<int64_t>(span, 0);
-      }
-      if (lo < APInt::getSignedMinValue(from.getWidth()).getSExtValue() ||
-          hi > APInt::getSignedMaxValue(from.getWidth()).getSExtValue())
-        return false;
-    }
+    if (!iotaLikeTermsFitElementType(inner, fromTy))
+      return false;
+    unsigned toWidth = to.getWidth();
     for (IotaLikeTensor iota : inner) {
+      iota.start = IntegerAttr::get(
+          to, cast<IntegerAttr>(iota.start).getValue().sextOrTrunc(toWidth));
+      iota.scale = IntegerAttr::get(
+          to, cast<IntegerAttr>(iota.scale).getValue().sextOrTrunc(toWidth));
       iota.tensorType = ty;
       result.push_back(iota);
     }
@@ -23839,11 +24201,12 @@ analyzeGridIndexing(Value indices, Value operand, int64_t indexVectorDim,
   if (!operandTy.hasStaticShape() || !indicesTy.hasStaticShape())
     return failure();
 
-  if (indicesTy.getNumElements() == 1) {
+  if (operandTy.getNumElements() == 0 || indicesTy.getNumElements() <= 1) {
     return failure();
   }
 
-  SmallVector<IotaLikeTensor> iotas;
+  SmallVector<int64_t> dimScales;
+  int64_t totalStart = 0;
   int64_t gridRank;
   if (operandTy.getRank() == 1 && operandBatchingDims.empty()) {
     result.grid = indices;
@@ -23851,6 +24214,7 @@ analyzeGridIndexing(Value indices, Value operand, int64_t indexVectorDim,
       result.grid = reshapeOp.getOperand();
     }
 
+    SmallVector<IotaLikeTensor> iotas;
     if (!extractGridIotas(result.grid, iotas)) {
       return failure();
     }
@@ -23861,6 +24225,9 @@ analyzeGridIndexing(Value indices, Value operand, int64_t indexVectorDim,
     if (gridRank == 0) {
       return failure();
     }
+    // The terms give the indices only where these do not wrap.
+    if (!iotaLikeTermsFitElementType(iotas, gridTy))
+      return failure();
 
     if (indexVectorDim < indicesTy.getRank() &&
         indicesTy.getDimSize(indexVectorDim) != 1) {
@@ -23868,6 +24235,15 @@ analyzeGridIndexing(Value indices, Value operand, int64_t indexVectorDim,
     }
     if (dimsToOperandDims.size() != 1 || dimsToOperandDims[0] != 0) {
       return failure();
+    }
+
+    dimScales.assign(gridRank, 0);
+    for (auto &iota : iotas) {
+      int64_t start = cast<IntegerAttr>(iota.start).getValue().getSExtValue();
+      int64_t scale = cast<IntegerAttr>(iota.scale).getValue().getSExtValue();
+      totalStart += start;
+      if (scale != 0)
+        dimScales[iota.dimension] += scale;
     }
   } else {
     // The grid is the index tensor without its index vector dimension.
@@ -23882,61 +24258,48 @@ analyzeGridIndexing(Value indices, Value operand, int64_t indexVectorDim,
     if (gridRank == 0)
       return failure();
     auto operandStrides = computeStrides(operandTy.getShape());
-    auto elemType = indicesTy.getElementType();
-    auto term = [&](int64_t dim, int64_t start, int64_t scale) {
-      IotaLikeTensor iota;
-      iota.dimension = dim;
-      iota.start = IntegerAttr::get(elemType, start);
-      iota.scale = IntegerAttr::get(elemType, scale);
-      iota.tensorType = indicesTy;
-      iotas.push_back(iota);
-    };
+    auto idxElemTy = dyn_cast<IntegerType>(indicesTy.getElementType());
+    if (!idxElemTy)
+      return failure();
+    dimScales.assign(gridRank, 0);
     for (auto [comp, dim] : llvm::enumerate(dimsToOperandDims)) {
       SmallVector<IotaLikeTensor> parts;
       if (!extractComponentIotas(indices, indexVectorDim, comp, parts))
         return failure();
-      // Each component stays within its own dimension: gather clamps, and
-      // scatter drops, each one on its own, not the linear index.
-      int64_t lo = 0, hi = 0;
+      // The terms give the component only where it does not wrap, and each
+      // component stays within its own dimension (gather clamps and scatter
+      // drops each one on its own, not the linear index).
+      auto range = iotaLikeTermsRange(parts, indicesTy);
+      if (!range ||
+          !rangeFitsInIntType(range->first, range->second, idxElemTy) ||
+          range->first < 0 || range->second >= operandTy.getDimSize(dim))
+        return failure();
+      int64_t stride = operandStrides[dim];
       for (auto &part : parts) {
         int64_t start = cast<IntegerAttr>(part.start).getValue().getSExtValue();
         int64_t scale = cast<IntegerAttr>(part.scale).getValue().getSExtValue();
-        lo += start;
-        hi += start;
-        if (scale == 0) {
-          term(0, start * operandStrides[dim], 0);
-          continue;
-        }
-        if (part.dimension == indexVectorDim || part.dimension >= idxRank)
+        int64_t scaledStart = 0;
+        if (llvm::MulOverflow(start, stride, scaledStart) ||
+            llvm::AddOverflow(totalStart, scaledStart, totalStart))
           return failure();
-        int64_t span = scale * (indicesTy.getDimSize(part.dimension) - 1);
-        (span < 0 ? lo : hi) += span;
-        term(gridOf[part.dimension], start * operandStrides[dim],
-             scale * operandStrides[dim]);
+        if (scale == 0)
+          continue;
+        if (part.dimension == indexVectorDim)
+          return failure();
+        int64_t scaled = 0;
+        if (llvm::MulOverflow(scale, stride, scaled) ||
+            llvm::AddOverflow(dimScales[gridOf[part.dimension]], scaled,
+                              dimScales[gridOf[part.dimension]]))
+          return failure();
       }
-      if (lo < 0 || hi >= operandTy.getDimSize(dim))
-        return failure();
     }
     for (auto [dim, idxDim] :
          llvm::zip_equal(operandBatchingDims, indicesBatchingDims)) {
       if (indicesTy.getDimSize(idxDim) != operandTy.getDimSize(dim))
         return failure();
-      term(gridOf[idxDim], 0, operandStrides[dim]);
-    }
-  }
-
-  // Sum the scales and constant offsets for each grid dimension.
-  SmallVector<int64_t> dimScales(gridRank, 0);
-  int64_t totalStart = 0;
-
-  for (auto &iota : iotas) {
-    int64_t start = cast<IntegerAttr>(iota.start).getValue().getSExtValue();
-    int64_t scale = cast<IntegerAttr>(iota.scale).getValue().getSExtValue();
-    totalStart += start;
-    if (scale != 0) {
-      if (iota.dimension >= gridRank)
+      if (llvm::AddOverflow(dimScales[gridOf[idxDim]], operandStrides[dim],
+                            dimScales[gridOf[idxDim]]))
         return failure();
-      dimScales[iota.dimension] += scale;
     }
   }
 
@@ -24142,20 +24505,6 @@ static std::optional<int64_t> apIntToCheckedI64(const APInt &value,
     return static_cast<int64_t>(value.getZExtValue());
   }
   return value.trySExtValue();
-}
-
-/// Returns true if `[lowerBound, upperBound]` fits without wrapping in
-/// `intType` (width in `[1, 64]`).
-static bool rangeFitsInIntType(int64_t lowerBound, int64_t upperBound,
-                               IntegerType intType) {
-  unsigned width = intType.getWidth();
-  if (width == 0 || width > 64)
-    return false;
-  if (isUnsignedOrBool(intType)) {
-    return lowerBound >= 0 &&
-           llvm::isUIntN(width, static_cast<uint64_t>(upperBound));
-  }
-  return llvm::isIntN(width, lowerBound) && llvm::isIntN(width, upperBound);
 }
 
 /// Returns true if `axis`'s value range is valid and fits in `intType`.
@@ -25060,11 +25409,100 @@ struct GatherOpCanon final
       return success();
     }
 
+    if (tryRewriteSingleWindowGatherToDynamicSlice(gather, rewriter)
+            .succeeded()) {
+      return success();
+    }
+
     if (tryRewriteGatherWithIotaIndexing(gather, rewriter).succeeded()) {
       return success();
     }
 
     return failure();
+  }
+
+  /// Rewrites a single-window `stablehlo.gather` (no batching dimensions, and
+  /// every batch dimension of `start_indices` has size 1) into a
+  /// `stablehlo.dynamic_slice` plus an optional `stablehlo.reshape`.
+  static LogicalResult
+  tryRewriteSingleWindowGatherToDynamicSlice(stablehlo::GatherOp op,
+                                             PatternRewriter &rewriter) {
+    Value operand = op.getOperand();
+    Value indices = op.getStartIndices();
+    auto operandTy = dyn_cast<RankedTensorType>(operand.getType());
+    auto indicesTy = dyn_cast<RankedTensorType>(indices.getType());
+    auto outTy = dyn_cast<RankedTensorType>(op.getType());
+    if (!operandTy || !indicesTy || !outTy || !operandTy.hasStaticShape() ||
+        !indicesTy.hasStaticShape() || !outTy.hasStaticShape() ||
+        operandTy.getRank() == 0)
+      return failure();
+
+    auto dnums = op.getDimensionNumbers();
+    if (!dnums.getOperandBatchingDims().empty())
+      return failure();
+
+    int64_t indexVectorDim = dnums.getIndexVectorDim();
+    for (int64_t d = 0, r = indicesTy.getRank(); d < r; ++d) {
+      if (d != indexVectorDim && indicesTy.getDimSize(d) != 1)
+        return failure();
+    }
+
+    ArrayRef<int64_t> startIndexMap = dnums.getStartIndexMap();
+    if (indicesTy.getNumElements() !=
+        static_cast<int64_t>(startIndexMap.size()))
+      return failure();
+
+    ArrayRef<int64_t> sliceSizes = op.getSliceSizes();
+    for (int64_t d : dnums.getCollapsedSliceDims()) {
+      if (sliceSizes[d] != 1)
+        return failure();
+    }
+
+    Location loc = op.getLoc();
+    int64_t operandRank = operandTy.getRank();
+    SmallVector<Value> startIndices(operandRank, nullptr);
+    if (startIndexMap.size() == 1) {
+      startIndices[startIndexMap[0]] =
+          stablehlo::ReshapeOpCreate(rewriter, loc, indices, {});
+    } else if (!startIndexMap.empty()) {
+      Value flat = stablehlo::ReshapeOpCreate(
+          rewriter, loc, indices, {static_cast<int64_t>(startIndexMap.size())});
+      for (size_t k = 0; k < startIndexMap.size(); ++k) {
+        int64_t pos = static_cast<int64_t>(k);
+        Value elem = stablehlo::SliceOpCreate(rewriter, loc, flat, {pos},
+                                              {pos + 1}, {1});
+        startIndices[startIndexMap[k]] =
+            stablehlo::ReshapeOpCreate(rewriter, loc, elem, {});
+      }
+    }
+
+    Value zero = nullptr;
+    auto scalarIdxTy = RankedTensorType::get({}, indicesTy.getElementType());
+    for (int64_t d = 0; d < operandRank; ++d) {
+      if (startIndices[d])
+        continue;
+      if (!zero) {
+        zero = stablehlo::ConstantOp::create(
+            rewriter, loc, scalarIdxTy,
+            cast<ElementsAttr>(makeAttr(scalarIdxTy, 0)));
+      }
+      startIndices[d] = zero;
+    }
+
+    Value result = stablehlo::DynamicSliceOp::create(rewriter, loc, operand,
+                                                     startIndices, sliceSizes)
+                       .getResult();
+    if (cast<RankedTensorType>(result.getType()).getShape() !=
+        outTy.getShape()) {
+      result = stablehlo::ReshapeOp::create(rewriter, loc, outTy, result)
+                   .getResult();
+    }
+    if (auto sharding = sdy::getShardingPerValue(op))
+      sdy::setShardings(result.getDefiningOp(), sharding);
+    if (Attribute mhloSharding = op->getAttr("mhlo.sharding"))
+      result.getDefiningOp()->setAttr("mhlo.sharding", mhloSharding);
+    rewriter.replaceOp(op, result);
+    return success();
   }
 
   /// Rewrites a `stablehlo.gather` whose start indices are per-axis
@@ -25264,19 +25702,6 @@ struct GatherOpCanon final
     }
 
     auto indices = op.getStartIndices();
-
-    if (operandTy.getRank() == 1 &&
-        cast<ShapedType>(indices.getType()).getNumElements() == 1) {
-      auto scalarIndex =
-          stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), indices, {});
-      auto dsOp = stablehlo::DynamicSliceOpCreate(rewriter, op.getLoc(),
-                                                  operand, {scalarIndex}, {1});
-      auto res =
-          stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), dsOp,
-                                     cast<ShapedType>(op.getType()).getShape());
-      rewriter.replaceOp(op, res);
-      return success();
-    }
 
     auto dimNumbers = op.getDimensionNumbers();
     GridIndexingAnalysis analysis;
@@ -25498,12 +25923,12 @@ struct GatherOpCanon final
   }
 };
 
-/// The most runs `GatherIndexRunsToSlices` cuts the start indices of a gather
+/// The most boxes `GatherIndexRunsToSlices` cuts the start indices of a gather
 /// into, each of which becomes a slice. Indices that wrap around at the two
-/// ends of a dimension make up to three runs, and one more seam makes four;
-/// indices of more runs are closer to a permutation, which a gather states
-/// more compactly than its runs do.
-static constexpr size_t kMaxGatherIndexRuns = 4;
+/// ends of a dimension make up to three boxes, and one more seam makes four;
+/// indices of more boxes are closer to a permutation, which a gather states
+/// more compactly than its boxes do.
+static constexpr size_t kMaxGatherIndexBoxes = 4;
 
 /// Returns the position of dimension `dim` once dimension `removed`, which
 /// may be -1 for none, is gone.
@@ -25653,15 +26078,118 @@ static bool isGatherIndexBox(DenseElementsAttr indices, int64_t indexVectorDim,
   return true;
 }
 
+namespace {
+
+/// Constant gather start indices cut into boxes of the operand (see
+/// `cutGatherIndices`): one box, or runs along an axis that are each cut in
+/// turn.
+struct GatherIndexCut {
+  /// The start indices of a box (`outer < 0`).
+  DenseElementsAttr indices;
+  /// The length of this cut along its parent's cut axis (0 at the root).
+  int64_t length = 0;
+  /// The axis the runs lie along: dimension `outer` of the start indices with
+  /// dimension `inner`, if not -1, flattened into it. Without an axis (`outer`
+  /// is -1) the start indices are one box.
+  int64_t outer = -1;
+  int64_t inner = -1;
+  /// The cut of each run, in order along the axis. A std::vector, which,
+  /// unlike a SmallVector, a type can hold of itself.
+  std::vector<GatherIndexCut> runs;
+  /// The number of boxes.
+  size_t numBoxes = 1;
+};
+
+} // namespace
+
+/// Returns the cut of the non-box constant gather start indices `indices` into
+/// the fewest boxes of the operand, or std::nullopt if there is none of at most
+/// `maxBoxes`. The index vectors lie along `indexVectorDim`, and component
+/// `comp` indexes an operand dimension of size `dimSizes[comp]` (see
+/// `isGatherIndexBox`). Without `nested`, the axis is a dimension or two
+/// flattened ones, one dimension first, and every run is a box. With `nested`,
+/// the axis is a dimension not in `cutDims` and a run that is not a box is cut
+/// in turn. Of the axes of fewest boxes the first is kept.
+static std::optional<GatherIndexCut>
+cutGatherIndices(DenseElementsAttr indices, int64_t indexVectorDim,
+                 ArrayRef<int64_t> dimSizes, size_t maxBoxes, bool nested,
+                 ArrayRef<int64_t> cutDims = {}) {
+  std::optional<GatherIndexCut> best;
+  auto indicesTy = cast<RankedTensorType>(indices.getType());
+  int64_t rank = indicesTy.getRank();
+  for (int64_t inner = -1; inner < (nested ? 0 : rank); ++inner) {
+    // A single run along one dimension is the start indices as a whole,
+    // which are not a box; along two flattened dimensions it may be one.
+    size_t minRuns = inner < 0 ? 2 : 1;
+    // At the root of the nested search, all-box cuts were already tried, so at
+    // least one run must split further (`numRuns < maxBoxes`).
+    size_t maxRuns = nested && cutDims.empty() ? maxBoxes - 1 : maxBoxes;
+    for (int64_t outer = 0; outer < rank && maxRuns >= minRuns; ++outer) {
+      if (outer == indexVectorDim || inner == indexVectorDim ||
+          outer == inner || indicesTy.getDimSize(outer) == 1 ||
+          (inner >= 0 && indicesTy.getDimSize(inner) == 1) ||
+          llvm::is_contained(cutDims, outer))
+        continue;
+      SmallVector<int64_t> bounds =
+          findGatherIndexRunBounds(indices, outer, inner, indexVectorDim);
+      // Runs that average fewer than two positions are scattered indices,
+      // which a gather states more compactly than a slice of each.
+      size_t numRuns = bounds.size() - 1;
+      if (numRuns > maxRuns || numRuns < minRuns ||
+          static_cast<size_t>(bounds.back()) < 2 * numRuns)
+        continue;
+      SmallVector<int64_t, 4> nextCutDims(cutDims.begin(), cutDims.end());
+      if (nested)
+        nextCutDims.push_back(outer);
+      int64_t runVectorDim = dimWithout(indexVectorDim, inner);
+      GatherIndexCut candidate;
+      candidate.outer = outer;
+      candidate.inner = inner;
+      candidate.numBoxes = 0;
+      for (size_t run = 0; run < numRuns; ++run) {
+        DenseElementsAttr runIndices = sliceGatherIndexAxis(
+            indices, outer, inner, bounds[run], bounds[run + 1]);
+        std::optional<GatherIndexCut> runCut;
+        if (isGatherIndexBox(runIndices, runVectorDim, dimSizes)) {
+          runCut.emplace();
+          runCut->indices = runIndices;
+        } else if (nested) {
+          // A run that is cut in turn leaves one box at least to each of the
+          // runs that follow.
+          size_t maxRunBoxes =
+              maxBoxes - candidate.numBoxes - (numRuns - run - 1);
+          if (maxRunBoxes >= 2)
+            runCut =
+                cutGatherIndices(runIndices, runVectorDim, dimSizes,
+                                 maxRunBoxes, /*nested=*/true, nextCutDims);
+        }
+        if (!runCut)
+          break;
+        runCut->length = bounds[run + 1] - bounds[run];
+        candidate.numBoxes += runCut->numBoxes;
+        candidate.runs.push_back(std::move(*runCut));
+      }
+      if (candidate.runs.size() != numRuns)
+        continue;
+      maxBoxes = candidate.numBoxes - 1;
+      maxRuns = nested && cutDims.empty() ? maxBoxes - 1 : maxBoxes;
+      best = std::move(candidate);
+    }
+  }
+  return best;
+}
+
 /// Rewrites a `stablehlo.gather` whose constant start indices read the
-/// operand in at most `kMaxGatherIndexRuns` boxes, laid end to end along one
-/// axis of the index grid, into a `concatenate` of the boxes. Along the axis
-/// each box is a run of consecutive indices (see `findGatherIndexRunBounds`),
-/// and the gather of a box is what `GatherOpCanon` rewrites into a `slice`
-/// (see `isGatherIndexBox`), which is how each box is rewritten here. The axis
-/// is a dimension of the start indices, or two of them flattened, which
-/// covers indices linearized over them; the result is then reshaped and
-/// transposed back. Gathers with a window along an indexed dimension or with
+/// operand in at most `kMaxGatherIndexBoxes` boxes into `concatenate`s of the
+/// boxes. The start indices are cut into runs of consecutive indices along an
+/// axis of the index grid (see `cutGatherIndices`): a dimension of the start
+/// indices, or two of them flattened, which covers indices linearized over
+/// them; the result is then reshaped and transposed back. Where no axis has
+/// runs that are all boxes, a run along a dimension is cut in turn along
+/// another one; indices that are shifted after being linearized over several
+/// dimensions have such runs. The gather of a box is what `GatherOpCanon`
+/// rewrites into a `slice` (see `isGatherIndexBox`), which is how each box is
+/// rewritten here. Gathers with a window along an indexed dimension or with
 /// batching dimensions are left alone. The gather's `sdy.sharding` is carried
 /// over to the result.
 ///
@@ -25675,9 +26203,8 @@ struct GatherIndexRunsToSlices final
 
   LogicalResult matchAndRewriteImpl(stablehlo::GatherOp op,
                                     PatternRewriter &rewriter) const {
-    Value operand = op.getOperand();
     Value indices = op.getStartIndices();
-    auto operandTy = cast<RankedTensorType>(operand.getType());
+    auto operandTy = cast<RankedTensorType>(op.getOperand().getType());
     auto indicesTy = cast<RankedTensorType>(indices.getType());
     auto resultTy = cast<RankedTensorType>(op.getType());
     auto dnums = op.getDimensionNumbers();
@@ -25706,56 +26233,32 @@ struct GatherIndexRunsToSlices final
       indexAttr = *evaluated;
     }
 
-    // The axis the boxes lie along is dimension `outer` of the start indices
-    // with dimension `inner`, if not -1, flattened into it. Of all choices
-    // the one of fewest boxes is kept, one dimension before two. Without an
-    // axis (`outer` is -1), the start indices as a whole are one box.
-    int64_t outer = -1, inner = -1;
-    SmallVector<DenseElementsAttr> boxes;
+    GatherIndexCut cut;
     if (isGatherIndexBox(indexAttr, indexVectorDim, indexedDimSizes)) {
       // `GatherOpCanon` reads one box from a literal constant as it is.
       if (isLiteral)
         return GatherOpCanon::tryRewriteGatherWithClampedIotaIndexing(op,
                                                                       rewriter);
-      boxes.push_back(indexAttr);
-    }
-    size_t maxRuns = boxes.empty() ? kMaxGatherIndexRuns : 0;
-    for (int64_t candInner = -1; candInner < indicesRank; ++candInner) {
-      for (int64_t candOuter = 0; candOuter < indicesRank && maxRuns > 0;
-           ++candOuter) {
-        if (candOuter == indexVectorDim || candInner == indexVectorDim ||
-            candOuter == candInner || indicesTy.getDimSize(candOuter) == 1 ||
-            (candInner >= 0 && indicesTy.getDimSize(candInner) == 1))
-          continue;
-        SmallVector<int64_t> bounds = findGatherIndexRunBounds(
-            indexAttr, candOuter, candInner, indexVectorDim);
-        // A single run along one dimension is the start indices as a whole,
-        // which are not a box. Runs that average fewer than two positions
-        // are scattered indices, which a gather states more compactly than a
-        // slice of each.
-        size_t numRuns = bounds.size() - 1;
-        if (numRuns > maxRuns || (numRuns == 1 && candInner < 0) ||
-            static_cast<size_t>(bounds.back()) < 2 * numRuns)
-          continue;
-        int64_t vectorDim = dimWithout(indexVectorDim, candInner);
-        SmallVector<DenseElementsAttr> candBoxes;
-        for (size_t run = 0; run < numRuns; ++run) {
-          DenseElementsAttr box = sliceGatherIndexAxis(
-              indexAttr, candOuter, candInner, bounds[run], bounds[run + 1]);
-          if (!isGatherIndexBox(box, vectorDim, indexedDimSizes))
-            break;
-          candBoxes.push_back(box);
+      cut.indices = indexAttr;
+    } else {
+      // Runs that are all boxes are preferred to runs that are cut in turn.
+      std::optional<GatherIndexCut> found = cutGatherIndices(
+          indexAttr, indexVectorDim, indexedDimSizes, kMaxGatherIndexBoxes,
+          /*nested=*/false);
+      if (!found) {
+        int64_t nonUnitGridDims = 0;
+        for (int64_t dim = 0; dim < indicesRank; ++dim) {
+          if (dim != indexVectorDim && indicesTy.getDimSize(dim) > 1)
+            ++nonUnitGridDims;
         }
-        if (candBoxes.size() != numRuns)
-          continue;
-        outer = candOuter;
-        inner = candInner;
-        boxes = std::move(candBoxes);
-        maxRuns = numRuns - 1;
+        if (nonUnitGridDims >= 2)
+          found = cutGatherIndices(indexAttr, indexVectorDim, indexedDimSizes,
+                                   kMaxGatherIndexBoxes, /*nested=*/true);
       }
+      if (!found)
+        return failure();
+      cut = std::move(*found);
     }
-    if (boxes.empty())
-      return failure();
 
     // The batch dimensions of the result are, in order, the dimensions of
     // the start indices but the index vector one.
@@ -25764,6 +26267,7 @@ struct GatherIndexRunsToSlices final
       if (!llvm::is_contained(dnums.getOffsetDims(), dim))
         batchDims.push_back(dim);
     }
+    int64_t outer = cut.outer, inner = cut.inner;
     int64_t outerDim =
         outer < 0 ? -1 : batchDims[dimWithout(outer, indexVectorDim)];
     int64_t innerDim =
@@ -25782,24 +26286,10 @@ struct GatherIndexRunsToSlices final
         op.getContext(), offsetDims, dnums.getCollapsedSliceDims(),
         /*operandBatchingDims=*/{}, /*startIndicesBatchingDims=*/{},
         dnums.getStartIndexMap(), dimWithout(indexVectorDim, inner));
-    int64_t concatDim = dimWithout(outerDim, innerDim);
+
     SmallVector<stablehlo::GatherOp> gathers;
-    SmallVector<Value> boxResults;
-    for (DenseElementsAttr box : boxes) {
-      if (outer >= 0)
-        boxShape[concatDim] =
-            box.getType().getDimSize(dimWithout(outer, inner));
-      Value boxIndices =
-          stablehlo::ConstantOp::create(rewriter, op.getLoc(), box);
-      gathers.push_back(stablehlo::GatherOp::create(
-          rewriter, op.getLoc(),
-          RankedTensorType::get(boxShape, resultTy.getElementType()), operand,
-          boxIndices, boxDnums, op.getSliceSizesAttr(),
-          rewriter.getBoolAttr(false)));
-      boxResults.push_back(gathers.back().getResult());
-    }
-    Value result = stablehlo::ConcatenateOpCreate(rewriter, op.getLoc(),
-                                                  boxResults, concatDim);
+    Value result = emitCut(op, cut, batchDims, innerDim, boxDnums, boxShape,
+                           gathers, rewriter);
     if (inner >= 0) {
       // Unflatten the two dimensions and move that of `inner` back.
       SmallVector<int64_t> unflattenedShape, permutation(resultRank);
@@ -25833,6 +26323,43 @@ struct GatherIndexRunsToSlices final
                                                                    rewriter);
     }
     return success();
+  }
+
+private:
+  /// Builds leaf `stablehlo.gather` ops for the boxes of `cut`, recording them
+  /// in `gathers`, and joins them with `stablehlo.concatenate`s along each
+  /// cut's axis.
+  static Value emitCut(stablehlo::GatherOp op, const GatherIndexCut &cut,
+                       ArrayRef<int64_t> batchDims, int64_t innerDim,
+                       stablehlo::GatherDimensionNumbersAttr boxDnums,
+                       SmallVector<int64_t> &shape,
+                       SmallVectorImpl<stablehlo::GatherOp> &gathers,
+                       PatternRewriter &rewriter) {
+    if (cut.outer < 0) {
+      auto resultTy = cast<RankedTensorType>(op.getType());
+      Value boxIndices =
+          stablehlo::ConstantOp::create(rewriter, op.getLoc(), cut.indices);
+      gathers.push_back(stablehlo::GatherOp::create(
+          rewriter, op.getLoc(),
+          RankedTensorType::get(shape, resultTy.getElementType()),
+          op.getOperand(), boxIndices, boxDnums, op.getSliceSizesAttr(),
+          rewriter.getBoolAttr(false)));
+      return gathers.back().getResult();
+    }
+    int64_t concatDim = dimWithout(
+        batchDims[dimWithout(cut.outer,
+                             op.getDimensionNumbers().getIndexVectorDim())],
+        innerDim);
+    int64_t savedDim = shape[concatDim];
+    SmallVector<Value> runResults;
+    for (const GatherIndexCut &run : cut.runs) {
+      shape[concatDim] = run.length;
+      runResults.push_back(emitCut(op, run, batchDims, innerDim, boxDnums,
+                                   shape, gathers, rewriter));
+    }
+    shape[concatDim] = savedDim;
+    return stablehlo::ConcatenateOpCreate(rewriter, op.getLoc(), runResults,
+                                          concatDim);
   }
 };
 
@@ -36671,6 +37198,225 @@ struct ReuseWrap final : CheckedOpRewritePattern<enzymexla::WrapOp, ReuseWrap> {
         triggerWrap, existingWrap, newStarts, newLimits, newStrides);
     if (triggerShardingPerValue)
       sdy::setShardings(newSlice, triggerShardingPerValue);
+    return success();
+  }
+};
+
+/// Shrinks an `enzymexla.wrap` or `enzymexla.extend` whose users are all
+/// `stablehlo.slice` ops to the bounding box of its users: pre-slices narrowed
+/// non-halo dimensions before the op, shrinks or drops unused `lhs`/`rhs` halo
+/// sides along `dim` (eliminating the op altogether when all users stay within
+/// the interior), and rebases the slice users.
+template <typename OpT>
+static LogicalResult shrinkHaloOp(OpT op, PatternRewriter &rewriter) {
+  if (op.use_empty())
+    return failure();
+
+  auto operandTy = dyn_cast<RankedTensorType>(op.getOperand().getType());
+  if (!operandTy || !operandTy.hasStaticShape())
+    return failure();
+  int64_t rank = operandTy.getRank();
+  int64_t haloDim = op.getDimension();
+  int64_t lhs = op.getLhs();
+  int64_t rhs = op.getRhs();
+  int64_t inputDimSize = operandTy.getDimSize(haloDim);
+
+  SmallVector<stablehlo::SliceOp> sliceUsers;
+  SmallVector<int64_t> minStart, maxLimit;
+  for (Operation *user : op->getUsers()) {
+    auto sliceOp = dyn_cast<stablehlo::SliceOp>(user);
+    if (!sliceOp)
+      return failure();
+    ArrayRef<int64_t> starts = sliceOp.getStartIndices();
+    ArrayRef<int64_t> limits = sliceOp.getLimitIndices();
+    for (int64_t d = 0; d < rank; ++d)
+      if (starts[d] >= limits[d])
+        return failure();
+    if (sliceUsers.empty()) {
+      minStart.assign(starts.begin(), starts.end());
+      maxLimit.assign(limits.begin(), limits.end());
+    } else {
+      for (int64_t d = 0; d < rank; ++d) {
+        minStart[d] = std::min(minStart[d], starts[d]);
+        maxLimit[d] = std::max(maxLimit[d], limits[d]);
+      }
+    }
+    sliceUsers.push_back(sliceOp);
+  }
+
+  int64_t newLhs, newRhs;
+  if constexpr (std::is_same_v<OpT, enzymexla::WrapOp>) {
+    newLhs = std::max<int64_t>(0, lhs - minStart[haloDim]);
+    newRhs = std::max<int64_t>(0, maxLimit[haloDim] - (lhs + inputDimSize));
+  } else {
+    static_assert(std::is_same_v<OpT, enzymexla::ExtendOp>);
+    // extend(x, lhs, rhs) is concat(x[0:lhs], x, x[n-rhs:n]), so a smaller
+    // non-zero halo shifts which boundary elements appear; only full
+    // elimination of an unused side preserves semantics.
+    newLhs = (minStart[haloDim] >= lhs) ? 0 : lhs;
+    newRhs = (maxLimit[haloDim] <= lhs + inputDimSize) ? 0 : rhs;
+  }
+  int64_t shiftHalo = lhs - newLhs;
+
+  SmallVector<int64_t> preStart(rank, 0);
+  SmallVector<int64_t> preLimit(operandTy.getShape().begin(),
+                                operandTy.getShape().end());
+  bool needsPreSlice = false;
+  if (newLhs > 0 || newRhs > 0) {
+    for (int64_t d = 0; d < rank; ++d) {
+      if (d == haloDim)
+        continue;
+      if (minStart[d] == 0 && maxLimit[d] == operandTy.getDimSize(d))
+        continue;
+      preStart[d] = minStart[d];
+      preLimit[d] = maxLimit[d];
+      needsPreSlice = true;
+    }
+  }
+
+  if (!needsPreSlice && newLhs == lhs && newRhs == rhs)
+    return failure();
+
+  auto opSharding = sdy::getSharding(op.getResult());
+  auto operandSharding = sdy::getSharding(op.getOperand());
+
+  Value base = op.getOperand();
+  if (needsPreSlice) {
+    SmallVector<int64_t> preStride(rank, 1);
+    auto preSliceOp = stablehlo::SliceOp::create(rewriter, op.getLoc(), base,
+                                                 preStart, preLimit, preStride);
+    if (operandSharding)
+      sdy::setSharding(preSliceOp.getResult(), operandSharding);
+    else if (opSharding)
+      sdy::setSharding(preSliceOp.getResult(), opSharding);
+    base = preSliceOp.getResult();
+  }
+
+  Value replacement = base;
+  if (newLhs > 0 || newRhs > 0) {
+    auto newOp =
+        OpT::create(rewriter, op.getLoc(), base, newLhs, newRhs, haloDim);
+    if (opSharding)
+      sdy::setSharding(newOp.getResult(), opSharding);
+    replacement = newOp.getResult();
+  }
+
+  auto repShape = cast<RankedTensorType>(replacement.getType()).getShape();
+  auto repSharding = sdy::getSharding(replacement);
+  for (stablehlo::SliceOp sliceOp : sliceUsers) {
+    SmallVector<int64_t> newStarts(sliceOp.getStartIndices().begin(),
+                                   sliceOp.getStartIndices().end());
+    SmallVector<int64_t> newLimits(sliceOp.getLimitIndices().begin(),
+                                   sliceOp.getLimitIndices().end());
+    ArrayRef<int64_t> strides = sliceOp.getStrides();
+    bool isIdentity = true;
+    for (int64_t d = 0; d < rank; ++d) {
+      int64_t shift = (d == haloDim) ? shiftHalo : preStart[d];
+      newStarts[d] -= shift;
+      newLimits[d] -= shift;
+      if (newStarts[d] != 0 || newLimits[d] != repShape[d] || strides[d] != 1)
+        isIdentity = false;
+    }
+    auto sliceSharding = sdy::getSharding(sliceOp.getResult());
+    if (isIdentity && sliceSharding == repSharding &&
+        (!opSharding || opSharding == repSharding)) {
+      rewriter.replaceOp(sliceOp, replacement);
+    } else {
+      rewriter.startOpModification(sliceOp);
+      sliceOp.getOperandMutable().assign(replacement);
+      sliceOp.setStartIndices(newStarts);
+      sliceOp.setLimitIndices(newLimits);
+      if (!sliceSharding && opSharding && newLhs == 0 && newRhs == 0)
+        sdy::setSharding(sliceOp.getResult(), opSharding);
+      rewriter.finalizeOpModification(sliceOp);
+    }
+  }
+  rewriter.eraseOp(op);
+  return success();
+}
+
+struct ShrinkWrap final
+    : CheckedOpRewritePattern<enzymexla::WrapOp, ShrinkWrap> {
+  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(enzymexla::WrapOp wrap,
+                                    PatternRewriter &rewriter) const {
+    return shrinkHaloOp(wrap, rewriter);
+  }
+};
+
+struct ShrinkExtend final
+    : CheckedOpRewritePattern<enzymexla::ExtendOp, ShrinkExtend> {
+  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(enzymexla::ExtendOp extend,
+                                    PatternRewriter &rewriter) const {
+    return shrinkHaloOp(extend, rewriter);
+  }
+};
+
+/// A slice of an `enzymexla.wrap` that spans the operand's extent `n` along the
+/// wrap dimension reads the operand rotated:
+/// `slice(wrap(x, lhs, rhs), [s, s + n))` is `rotate(x, s - lhs)`. When every
+/// user of the wrap is such a slice, each one reads its rotation of the operand
+/// and the wrap goes away. Kept, the wrap is one halo exchange and each slice
+/// of it one more, as the shards of the wrapped value do not line up with those
+/// of its slices; the rotations are a single exchange once
+/// `recognize_multirotate` has grouped them.
+///
+/// Emits `enzymexla.rotate` ops and leaves grouping to post-Shardy
+/// `recognize_multirotate` (which produces the same multi_rotate without
+/// duplicating grouping logic here).
+struct WrapSlicesToRotate final
+    : CheckedOpRewritePattern<enzymexla::WrapOp, WrapSlicesToRotate> {
+  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(enzymexla::WrapOp wrap,
+                                    PatternRewriter &rewriter) const {
+    Value operand = wrap.getOperand();
+    int64_t dim = wrap.getDimension();
+    int64_t lhs = wrap.getLhs();
+    int64_t size = cast<RankedTensorType>(operand.getType()).getDimSize(dim);
+    // An empty extent has no rotation (and a dynamic one no such slice).
+    if (size <= 0)
+      return failure();
+
+    SmallVector<stablehlo::SliceOp> slices;
+    for (Operation *user : wrap->getUsers()) {
+      auto slice = dyn_cast<stablehlo::SliceOp>(user);
+      if (!slice ||
+          slice.getLimitIndices()[dim] - slice.getStartIndices()[dim] != size)
+        return failure();
+      slices.push_back(slice);
+    }
+    if (slices.empty())
+      return failure();
+
+    auto sharding = sdy::getShardingPerValue(wrap);
+    for (stablehlo::SliceOp slice : slices) {
+      SmallVector<int64_t> starts(slice.getStartIndices());
+      SmallVector<int64_t> limits(slice.getLimitIndices());
+      // `lhs <= size` (WrapOp::verify), so the dividend is not negative.
+      int64_t amount = (starts[dim] - lhs + size) % size;
+      Value rotated = operand;
+      if (amount != 0) {
+        rewriter.setInsertionPoint(slice);
+        auto rotate = enzymexla::RotateOp::create(
+            rewriter, slice.getLoc(), operand, static_cast<int32_t>(amount),
+            static_cast<int32_t>(dim));
+        if (sharding)
+          sdy::setShardings(rotate, sharding);
+        rotated = rotate.getResult();
+      }
+      starts[dim] = 0;
+      limits[dim] = size;
+      rewriter.startOpModification(slice);
+      slice.getOperandMutable().assign(rotated);
+      slice.setStartIndices(starts);
+      slice.setLimitIndices(limits);
+      rewriter.finalizeOpModification(slice);
+    }
+    rewriter.eraseOp(wrap);
     return success();
   }
 };
@@ -48539,6 +49285,288 @@ struct ScatterMaskedIndexSimplify final
   }
 };
 
+/// The most runs `ScatterIndexRunsToDynamicUpdateSlices` cuts the indices of a
+/// scatter into, each of which becomes a `dynamic_update_slice`. Indices
+/// clamped at the two ends of a dimension make three runs, and one more seam
+/// makes four; indices of more runs are closer to a permutation, which a
+/// scatter states more compactly than its runs do.
+static constexpr size_t kMaxScatterIndexRuns = 4;
+
+namespace {
+
+/// The box of a scatter's input that constant scatter indices write (see
+/// `findScatterIndexBox`).
+struct ScatterIndexBox {
+  /// Per input dimension, the position the box starts at.
+  SmallVector<int64_t> starts;
+  /// Per input dimension, the size of the box.
+  SmallVector<int64_t> sizes;
+  /// Permutation of the update dimensions into input-dimension order, or empty
+  /// when the non-unit update dimensions are already in that order.
+  SmallVector<int64_t> permutation;
+  /// Sorted input dimensions whose index decreases along the updates.
+  SmallVector<int64_t> reversed;
+};
+
+} // namespace
+
+/// Returns the box of the input that the constant scatter indices `indices`
+/// write, each of its elements once, or std::nullopt if they write no such
+/// box. They do if each component of the index vectors, which lie along
+/// `indexVectorDim`, is a constant or a ramp of step one, up or down, along a
+/// dimension of its own, within the input dimension `dimsToInputDims[comp]`
+/// it indexes, and every other scatter dimension of the updates has size one.
+/// Unindexed input dimensions start at position 0, with extent taken from
+/// `updatesShape[windowUpdateDims[d]]` for window dimensions (`>= 0`) and 1
+/// for inserted dimensions (`-1`).
+static std::optional<ScatterIndexBox> findScatterIndexBox(
+    DenseElementsAttr indices, int64_t indexVectorDim,
+    ArrayRef<int64_t> dimsToInputDims, ArrayRef<int64_t> inputShape,
+    ArrayRef<int64_t> windowUpdateDims, ArrayRef<int64_t> updateScatterDims,
+    ArrayRef<int64_t> updatesShape) {
+  auto indicesTy = cast<RankedTensorType>(indices.getType());
+  int64_t inputRank = inputShape.size();
+  ScatterIndexBox box;
+  box.starts.assign(inputRank, 0);
+  box.sizes.assign(inputRank, 1);
+  // Per input dimension, the dimension of the updates that runs along it.
+  SmallVector<int64_t> updateDims(windowUpdateDims);
+  for (int64_t inputDim = 0; inputDim < inputRank; ++inputDim) {
+    if (windowUpdateDims[inputDim] >= 0)
+      box.sizes[inputDim] = updatesShape[windowUpdateDims[inputDim]];
+  }
+  for (auto [comp, inputDim] : llvm::enumerate(dimsToInputDims)) {
+    ClampedGridExpr expr;
+    if (failed(extractClampedGridExprFromAttr(indices, indexVectorDim, comp,
+                                              expr)) ||
+        expr.axis.isClamped())
+      return std::nullopt;
+    auto range = expr.axis.getRange();
+    if (!range || range->first < 0 || range->second >= inputShape[inputDim])
+      return std::nullopt;
+    box.starts[inputDim] = range->first;
+    if (expr.axis.isConstant())
+      continue;
+    int64_t updateDim = updateScatterDims[dimWithout(expr.dim, indexVectorDim)];
+    if ((expr.axis.stride != 1 && expr.axis.stride != -1) ||
+        llvm::is_contained(updateDims, updateDim))
+      return std::nullopt;
+    updateDims[inputDim] = updateDim;
+    box.sizes[inputDim] = indicesTy.getDimSize(expr.dim);
+    if (expr.axis.stride < 0)
+      box.reversed.push_back(inputDim);
+  }
+  llvm::sort(box.reversed);
+
+  SmallVector<int64_t> unusedUnitDims;
+  for (int64_t dim = 0, rank = indicesTy.getRank(); dim < rank; ++dim) {
+    if (dim == indexVectorDim)
+      continue;
+    int64_t updateDim = updateScatterDims[dimWithout(dim, indexVectorDim)];
+    if (llvm::is_contained(updateDims, updateDim))
+      continue;
+    if (indicesTy.getDimSize(dim) != 1)
+      return std::nullopt;
+    unusedUnitDims.push_back(updateDim);
+  }
+
+  // Only transpose when the non-unit update dimensions are out of input-dim
+  // order; place unused size-1 dims in unassigned input slots so a same-rank
+  // transpose lands directly on `box.sizes` without a trailing reshape.
+  SmallVector<int64_t> nonUnitUpdateDims;
+  for (int64_t inputDim = 0; inputDim < inputRank; ++inputDim) {
+    if (updateDims[inputDim] >= 0 && box.sizes[inputDim] > 1)
+      nonUnitUpdateDims.push_back(updateDims[inputDim]);
+  }
+  if (!llvm::is_sorted(nonUnitUpdateDims)) {
+    size_t nextUnused = 0;
+    for (int64_t updateDim : updateDims) {
+      if (updateDim >= 0)
+        box.permutation.push_back(updateDim);
+      else if (nextUnused < unusedUnitDims.size())
+        box.permutation.push_back(unusedUnitDims[nextUnused++]);
+    }
+    while (nextUnused < unusedUnitDims.size())
+      box.permutation.push_back(unusedUnitDims[nextUnused++]);
+  }
+  return box;
+}
+
+/// Rewrites a `stablehlo.scatter` that sets elements of its input at constant
+/// indices into `dynamic_update_slice`s when the indices write the input in
+/// at most `kMaxScatterIndexRuns` boxes, laid end to end along one dimension
+/// of the index grid. Along that dimension each box is a run of consecutive
+/// indices (see `findGatherIndexRunBounds`) that writes each of its elements
+/// once (see `findScatterIndexBox`); indices clamped to the input, which
+/// write its edge more than once, are such runs. The boxes are written in
+/// their order, so an element that several of them write keeps the update of
+/// the last; a scatter may apply its updates in any order. Unindexed update
+/// window dimensions are copied verbatim; scatters with indexed update windows
+/// or batching dimensions are left alone. The scatter's shardings are carried
+/// over to each `dynamic_update_slice`.
+///
+/// This is a pattern of its own, not one more rewrite of `ScatterOpCanon`, so
+/// that it can be listed after the patterns that simplify a scatter as a
+/// whole, such as `ScatterOfGatherIdentity` and `ScatterOfScatterSimplify`: a
+/// scatter that is split first is out of their reach.
+struct ScatterIndexRunsToDynamicUpdateSlices final
+    : CheckedOpRewritePattern<stablehlo::ScatterOp,
+                              ScatterIndexRunsToDynamicUpdateSlices> {
+  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(stablehlo::ScatterOp op,
+                                    PatternRewriter &rewriter) const {
+    auto dnums = op.getScatterDimensionNumbers();
+    if (op.getInputs().size() != 1 ||
+        !isSetindexBlock(&op.getUpdateComputation().front()) ||
+        !dnums.getInputBatchingDims().empty())
+      return failure();
+    Value input = op.getInputs()[0];
+    Value updates = op.getUpdates()[0];
+    Value indices = op.getScatterIndices();
+    auto inputTy = cast<RankedTensorType>(input.getType());
+    auto updatesTy = cast<RankedTensorType>(updates.getType());
+    auto indicesTy = cast<RankedTensorType>(indices.getType());
+    int64_t indexVectorDim = dnums.getIndexVectorDim();
+    if (op.getResult(0).getType() != inputTy ||
+        updatesTy.getElementType() != inputTy.getElementType() ||
+        inputTy.getNumElements() == 0 || updatesTy.getNumElements() == 0 ||
+        indicesTy.getNumElements() == 0 ||
+        indicesTy.getNumElements() > kMaxScannedElements)
+      return failure();
+
+    ArrayRef<int64_t> updateWindowDims = dnums.getUpdateWindowDims();
+    ArrayRef<int64_t> insertedWindowDims = dnums.getInsertedWindowDims();
+    ArrayRef<int64_t> dimsToInputDims = dnums.getScatterDimsToOperandDims();
+    int64_t inputRank = inputTy.getRank();
+    int64_t updateRank = updatesTy.getRank();
+    SmallVector<int64_t> windowUpdateDims(inputRank, -1);
+    size_t winPos = 0;
+    for (int64_t inputDim = 0; inputDim < inputRank; ++inputDim) {
+      if (!llvm::is_contained(insertedWindowDims, inputDim))
+        windowUpdateDims[inputDim] = updateWindowDims[winPos++];
+    }
+    for (int64_t inputDim : dimsToInputDims) {
+      if (windowUpdateDims[inputDim] >= 0)
+        return failure();
+    }
+    SmallVector<int64_t> updateScatterDims;
+    for (int64_t dim = 0; dim < updateRank; ++dim) {
+      if (!llvm::is_contained(updateWindowDims, dim))
+        updateScatterDims.push_back(dim);
+    }
+
+    DenseElementsAttr indexAttr;
+    if (!matchPattern(indices, m_Constant(&indexAttr))) {
+      std::optional<DenseElementsAttr> evaluated =
+          evaluateIntegerConstant(indices, kMaxScannedElements);
+      if (!evaluated)
+        return failure();
+      indexAttr = *evaluated;
+    }
+
+    // The boxes lie along dimension `axis` of the scatter indices, cut at
+    // `bounds`; of all choices the one of fewest boxes is kept. Without an
+    // axis (`axis` is -1), the scatter indices as a whole are one box.
+    int64_t axis = -1;
+    SmallVector<int64_t> bounds;
+    SmallVector<ScatterIndexBox> boxes;
+    if (std::optional<ScatterIndexBox> box = findScatterIndexBox(
+            indexAttr, indexVectorDim, dimsToInputDims, inputTy.getShape(),
+            windowUpdateDims, updateScatterDims, updatesTy.getShape())) {
+      boxes.push_back(std::move(*box));
+    } else {
+      size_t maxRuns = kMaxScatterIndexRuns;
+      for (int64_t dim = 0, rank = indicesTy.getRank();
+           dim < rank && maxRuns >= 2; ++dim) {
+        if (dim == indexVectorDim || indicesTy.getDimSize(dim) == 1)
+          continue;
+        SmallVector<int64_t> dimBounds = findGatherIndexRunBounds(
+            indexAttr, dim, /*inner=*/-1, indexVectorDim);
+        // A single run is the scatter indices as a whole, which are not a box.
+        // Runs that average fewer than two elements are scattered indices,
+        // which a scatter states more compactly than an update of each.
+        size_t numRuns = dimBounds.size() - 1;
+        if (numRuns > maxRuns || numRuns == 1 ||
+            static_cast<size_t>(updatesTy.getNumElements()) < 2 * numRuns)
+          continue;
+        SmallVector<ScatterIndexBox> dimBoxes;
+        for (size_t run = 0; run < numRuns; ++run) {
+          std::optional<ScatterIndexBox> box = findScatterIndexBox(
+              sliceGatherIndexAxis(indexAttr, dim, /*inner=*/-1, dimBounds[run],
+                                   dimBounds[run + 1]),
+              indexVectorDim, dimsToInputDims, inputTy.getShape(),
+              windowUpdateDims, updateScatterDims, updatesTy.getShape());
+          if (!box)
+            break;
+          dimBoxes.push_back(std::move(*box));
+        }
+        if (dimBoxes.size() != numRuns)
+          continue;
+        axis = dim;
+        bounds = std::move(dimBounds);
+        boxes = std::move(dimBoxes);
+        maxRuns = numRuns - 1;
+      }
+    }
+    if (boxes.empty())
+      return failure();
+
+    int64_t axisDim =
+        axis >= 0 ? updateScatterDims[dimWithout(axis, indexVectorDim)] : -1;
+    SmallVector<int64_t> sliceStarts(updateRank, 0);
+    SmallVector<int64_t> sliceLimits(updatesTy.getShape());
+    SmallVector<int64_t> sliceStrides(updateRank, 1);
+    sdy::TensorShardingPerValueAttr sharding = sdy::getShardingPerValue(op);
+    Attribute mhloSharding = op->getAttr(xla::kMhloSharding);
+    Value result = input;
+    for (auto [run, box] : llvm::enumerate(boxes)) {
+      Value update = updates;
+      if (axis >= 0) {
+        sliceStarts[axisDim] = bounds[run];
+        sliceLimits[axisDim] = bounds[run + 1];
+        update =
+            stablehlo::SliceOpCreate(rewriter, op.getLoc(), updates,
+                                     sliceStarts, sliceLimits, sliceStrides);
+      }
+      // Into the layout of the input.
+      if (!box.permutation.empty())
+        update = stablehlo::TransposeOpCreate(rewriter, op.getLoc(), update,
+                                              box.permutation);
+      update =
+          stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), update, box.sizes);
+      if (!box.reversed.empty())
+        update = stablehlo::ReverseOp::create(
+            rewriter, op.getLoc(), update,
+            rewriter.getDenseI64ArrayAttr(box.reversed));
+      // Constant starts are canonically i32 (see `DUSToI32`).
+      bool startsFitI32 = true;
+      for (int64_t start : box.starts) {
+        if (!llvm::isInt<32>(start)) {
+          startsFitI32 = false;
+          break;
+        }
+      }
+      auto startTy = RankedTensorType::get(
+          {}, startsFitI32 ? rewriter.getI32Type() : rewriter.getI64Type());
+      SmallVector<Value> starts;
+      for (int64_t start : box.starts)
+        starts.push_back(stablehlo::ConstantOp::create(
+            rewriter, op.getLoc(),
+            cast<ElementsAttr>(makeAttr(startTy, start))));
+      auto dus = stablehlo::DynamicUpdateSliceOp::create(
+          rewriter, op.getLoc(), result, update, starts);
+      if (sharding)
+        sdy::setShardings(dus, sharding);
+      if (mhloSharding)
+        dus->setAttr(xla::kMhloSharding, mhloSharding);
+      result = dus.getResult();
+    }
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
 struct ScatterOpCanon final
     : CheckedOpRewritePattern<stablehlo::ScatterOp, ScatterOpCanon> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
@@ -48603,27 +49631,31 @@ private:
       return failure();
     int64_t gridRank = gridTy.getRank();
 
+    SmallVector<int64_t> perm;
+    perm.reserve(gridRank);
+    SmallVector<bool> mapped(gridRank, false);
+    for (const auto &map : analysis.mappings) {
+      perm.push_back(map.gridDim);
+      mapped[map.gridDim] = true;
+    }
+    for (int64_t d = 0; d < gridRank; ++d) {
+      if (!mapped[d]) {
+        // Every unmapped grid dimension must have extent 1; otherwise multiple
+        // positions write the same element (or the grid is empty) and the
+        // updates do not match the slice box.
+        if (analysis.gridShape[d] != 1)
+          return failure();
+        perm.push_back(d);
+      }
+    }
+
     SmallVector<Value> cutFrom;
     Value reshapedOperand =
         buildGridView(rewriter, op.getLoc(), operand, analysis, &cutFrom);
 
-    auto updatesTy = cast<RankedTensorType>(update.getType());
-    if (updatesTy.getRank() != gridRank) {
-      // Reshape updates to match gridTy shape.
-      update = stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), update,
-                                          gridTy.getShape());
-    }
-
-    SmallVector<int64_t> perm;
-    for (const auto &map : analysis.mappings) {
-      perm.push_back(map.gridDim);
-    }
-    for (int64_t d = 0; d < gridRank; d++) {
-      if (llvm::none_of(analysis.mappings,
-                        [d](const auto &m) { return m.gridDim == d; })) {
-        perm.push_back(d);
-      }
-    }
+    // Reshape updates to match the index grid shape (no-op when already equal).
+    update = stablehlo::ReshapeOpCreate(rewriter, op.getLoc(), update,
+                                        gridTy.getShape());
 
     Value transposedUpdate = stablehlo::TransposeOp::create(
         rewriter, op.getLoc(), update, rewriter.getDenseI64ArrayAttr(perm));
@@ -48765,6 +49797,9 @@ private:
   LogicalResult trySimplifyWithIotaIndexing(stablehlo::ScatterOp op,
                                             PatternRewriter &rewriter) const {
     auto inputs = op.getInputs();
+    if (inputs.size() != 1) {
+      return failure();
+    }
     auto inputTy = cast<RankedTensorType>(inputs[0].getType());
     // TODO: check if this optimization is possible for higher dimenional
     //       tensors?
@@ -48776,6 +49811,10 @@ private:
 
     // size 1 index can be trivially simplified to a DUS
     if (indices.getType().getNumElements() == 1) {
+      // Each single-index update must write a single element.
+      if (cast<RankedTensorType>(op.getUpdates()[0].getType())
+              .getNumElements() != 1)
+        return failure();
       // A scatter DROPS an out-of-bounds update while dynamic-slice and
       // dynamic-update-slice CLAMP the start, resurrecting the write at a
       // clamped slot: the conversion is only sound when the index lands in
@@ -49590,56 +50629,209 @@ static bool divMulReassociable(mlir::Value res, mlir::Attribute aAttr,
   return true;
 }
 
-/// bitcast_convert(op(bitcast_convert(a), bitcast_convert(b))) -> op(a, b)
-/// for a divide, remainder, maximum or minimum computed on uiN, when a, b and
-/// the result are iN and the sign bit of a and b is provably clear: the signed
-/// op then computes the same bits.
-struct BitcastConvertUnsignedOpSimplify final
+static void copySharding(Operation *source, Operation *target) {
+  if (sdy::TensorShardingPerValueAttr sharding =
+          sdy::getShardingPerValue(source))
+    sdy::setShardings(target, sharding);
+  if (Attribute mhloSharding = source->getAttr(xla::kMhloSharding))
+    target->setAttr(xla::kMhloSharding, mhloSharding);
+}
+
+// Returns true when `a` and `b` are same-shape tensors of int/float elements
+// with the same element bitwidth (a 1-to-1 element bitcast).
+static bool isSameShapeAndBitWidth(RankedTensorType a, RankedTensorType b) {
+  if (a.getShape() != b.getShape())
+    return false;
+  Type ea = a.getElementType();
+  Type eb = b.getElementType();
+  if (!ea.isIntOrFloat() || !eb.isIntOrFloat())
+    return false;
+  return ea.getIntOrFloatBitWidth() == eb.getIntOrFloatBitWidth();
+}
+
+/// Simplifies `stablehlo.bitcast_convert` ops:
+/// - identity: `bitcast_convert(x : T) -> T` => `x`
+/// - chained same-width: `bitcast_convert(bitcast_convert(x : A) : B) : C`
+///   => `bitcast_convert(x : A) : C` when `A != C` and either `(A, B)` or
+///   `(B, C)` has the same shape and element bitwidth
+/// - same-width integer iota: `bitcast_convert(iota : iN) -> uiN` => `iota`
+struct BitcastConvertSimplify final
     : CheckedOpRewritePattern<stablehlo::BitcastConvertOp,
-                              BitcastConvertUnsignedOpSimplify> {
-  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+                              BitcastConvertSimplify> {
+  using CheckedOpRewritePattern<
+      stablehlo::BitcastConvertOp,
+      BitcastConvertSimplify>::CheckedOpRewritePattern;
+
+  bool supportsDynamicShapes() const { return true; }
 
   LogicalResult matchAndRewriteImpl(stablehlo::BitcastConvertOp op,
                                     PatternRewriter &rewriter) const {
-    Operation *inner = op.getOperand().getDefiningOp();
-    if (!inner || !inner->hasOneUse() ||
-        !isa<stablehlo::DivOp, stablehlo::RemOp, stablehlo::MaxOp,
-             stablehlo::MinOp>(inner) ||
-        !hasCompatibleSharding(inner->getResult(0), op.getResult()))
+    Value operand = op.getOperand();
+    auto operandTy = dyn_cast<RankedTensorType>(operand.getType());
+    auto resultTy = dyn_cast<RankedTensorType>(op.getType());
+    if (!operandTy || !resultTy)
       return failure();
 
-    auto signlessType = cast<RankedTensorType>(op.getType());
-    auto unsignedType = cast<RankedTensorType>(op.getOperand().getType());
-    auto signlessElementType =
-        dyn_cast<IntegerType>(signlessType.getElementType());
-    auto unsignedElementType =
-        dyn_cast<IntegerType>(unsignedType.getElementType());
-    if (!signlessElementType || !unsignedElementType ||
-        !signlessElementType.isSignless() ||
-        !unsignedElementType.isUnsigned() ||
-        signlessElementType.getWidth() != unsignedElementType.getWidth() ||
-        signlessType.getShape() != unsignedType.getShape())
-      return failure();
-
-    SmallVector<Value> signlessOperands;
-    for (Value operand : inner->getOperands()) {
-      auto bitcast = operand.getDefiningOp<stablehlo::BitcastConvertOp>();
-      if (!bitcast || bitcast.getOperand().getType() != signlessType ||
-          !hasCompatibleSharding(bitcast.getResult(), bitcast.getOperand()) ||
-          !enzyme::getProvableIntegerRange(bitcast.getOperand())
-               .first.isNonNegative())
+    if (operandTy == resultTy) {
+      if (!hasCompatibleSharding(op.getResult(), operand))
         return failure();
-      signlessOperands.push_back(bitcast.getOperand());
+      rewriter.replaceOp(op, operand);
+      return success();
     }
 
-    Operation *replacement =
-        rewriter.create(op.getLoc(), inner->getName().getIdentifier(),
-                        signlessOperands, {signlessType});
-    if (auto sharding = sdy::getShardingPerValue(op))
-      sdy::setShardings(replacement, sharding);
-    if (Attribute mhloSharding = op->getAttr(xla::kMhloSharding))
-      replacement->setAttr(xla::kMhloSharding, mhloSharding);
-    rewriter.replaceOp(op, replacement);
+    if (auto inner = operand.getDefiningOp<stablehlo::BitcastConvertOp>()) {
+      Value src = inner.getOperand();
+      auto srcTy = dyn_cast<RankedTensorType>(src.getType());
+      if (srcTy && srcTy != resultTy &&
+          hasCompatibleSharding(inner.getResult(), src) &&
+          (isSameShapeAndBitWidth(srcTy, operandTy) ||
+           isSameShapeAndBitWidth(operandTy, resultTy))) {
+        auto newOp = stablehlo::BitcastConvertOp::create(rewriter, op.getLoc(),
+                                                         resultTy, src);
+        copySharding(op, newOp);
+        rewriter.replaceOp(op, newOp);
+        return success();
+      }
+    }
+
+    if (auto iota = operand.getDefiningOp<stablehlo::IotaOp>()) {
+      if (isSameShapeAndBitWidth(operandTy, resultTy) &&
+          isa<IntegerType>(operandTy.getElementType()) &&
+          isa<IntegerType>(resultTy.getElementType()) &&
+          hasCompatibleSharding(iota.getResult(), op.getResult())) {
+        auto newIota = stablehlo::IotaOp::create(
+            rewriter, op.getLoc(), resultTy, iota.getIotaDimension());
+        copySharding(op, newIota);
+        rewriter.replaceOp(op, newIota);
+        return success();
+      }
+    }
+
+    return failure();
+  }
+};
+
+/// Constant-propagates same-shape, same-width `stablehlo.bitcast_convert` on
+/// int/float constants via `DenseElementsAttr::bitcast`.
+struct BitcastConvertConstProp final
+    : CheckedOpRewritePattern<stablehlo::BitcastConvertOp,
+                              BitcastConvertConstProp> {
+  int64_t maxReusedResultElements;
+
+  BitcastConvertConstProp(MLIRContext *context, PatternBenefit benefit = 1)
+      : BitcastConvertConstProp(0, context, benefit) {}
+  BitcastConvertConstProp(int64_t maxReusedResultElements, MLIRContext *context,
+                          PatternBenefit benefit = 1)
+      : CheckedOpRewritePattern<stablehlo::BitcastConvertOp,
+                                BitcastConvertConstProp>(context, benefit),
+        maxReusedResultElements(maxReusedResultElements) {}
+
+  LogicalResult matchAndRewriteImpl(stablehlo::BitcastConvertOp op,
+                                    PatternRewriter &rewriter) const {
+    DenseElementsAttr inputAttr;
+    if (!matchPattern(op.getOperand(), m_Constant(&inputAttr)))
+      return failure();
+    auto operandTy = cast<RankedTensorType>(op.getOperand().getType());
+    auto resultTy = cast<RankedTensorType>(op.getType());
+    if (inputAttr.getType() != operandTy ||
+        !isSameShapeAndBitWidth(operandTy, resultTy) ||
+        !hasCompatibleSharding(op.getOperand(), op.getResult()))
+      return failure();
+    if (!inputAttr.isSplat() &&
+        !llvm::hasSingleElement(op.getOperand().getUsers()) &&
+        resultTy.getNumElements() > maxReusedResultElements)
+      return failure();
+    auto newConst = stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(), resultTy,
+        inputAttr.bitcast(resultTy.getElementType()));
+    copySharding(op, newConst);
+    rewriter.replaceOp(op, newConst);
+    return success();
+  }
+};
+
+/// Moves unsigned `divide`, `remainder`, `maximum`, or `minimum` across
+/// `bitcast_convert` into signless `iN` when the sign bit of both operands is
+/// provably clear:
+///   op(bitcast_convert(a), bitcast_convert(b)) -> bitcast_convert(op(a, b))
+/// When `op`'s sole use is a same-block `bitcast_convert` back to `iN` with a
+/// compatible sharding, folds that outer cast directly so its sharding is
+/// preserved on the signed op.
+template <typename OpTy>
+struct BitcastConvertUnsignedOpSimplify final
+    : CheckedOpRewritePattern<OpTy, BitcastConvertUnsignedOpSimplify<OpTy>> {
+  using CheckedOpRewritePattern<
+      OpTy, BitcastConvertUnsignedOpSimplify<OpTy>>::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(OpTy op, PatternRewriter &rewriter) const {
+    auto unsignedType = cast<RankedTensorType>(op.getType());
+    auto unsignedElementType =
+        dyn_cast<IntegerType>(unsignedType.getElementType());
+    if (!unsignedElementType || !unsignedElementType.isUnsigned())
+      return failure();
+
+    IntegerType signlessElementType = IntegerType::get(
+        op.getContext(), unsignedElementType.getWidth(), IntegerType::Signless);
+    RankedTensorType signlessType = unsignedType.clone(signlessElementType);
+
+    Value operands[2] = {op.getLhs(), op.getRhs()};
+    Value signlessOperands[2] = {};
+    DenseIntElementsAttr constantAttr;
+    int constantIndex = -1;
+    for (int i = 0; i < 2; ++i) {
+      Value operand = operands[i];
+      if (auto bitcast = operand.getDefiningOp<stablehlo::BitcastConvertOp>()) {
+        if (bitcast.getOperand().getType() != signlessType ||
+            !hasCompatibleSharding(bitcast.getResult(), bitcast.getOperand()) ||
+            !enzyme::getProvableIntegerRange(bitcast.getOperand())
+                 .first.isNonNegative())
+          return failure();
+        signlessOperands[i] = bitcast.getOperand();
+        continue;
+      }
+      DenseIntElementsAttr elements;
+      if (constantIndex < 0 && matchPattern(operand, m_Constant(&elements)) &&
+          elements.getType() == unsignedType &&
+          !enzyme::getProvableIntegerRange(operand).second.isSignBitSet()) {
+        constantAttr = elements;
+        constantIndex = i;
+        continue;
+      }
+      return failure();
+    }
+
+    if (constantIndex >= 0) {
+      auto constantOp = stablehlo::ConstantOp::create(
+          rewriter, operands[constantIndex].getLoc(), signlessType,
+          constantAttr.bitcast(signlessElementType));
+      copySharding(operands[constantIndex].getDefiningOp(), constantOp);
+      signlessOperands[constantIndex] = constantOp;
+    }
+
+    stablehlo::BitcastConvertOp singleOuter;
+    if (op->hasOneUse()) {
+      auto outer = dyn_cast<stablehlo::BitcastConvertOp>(*op->user_begin());
+      if (outer && outer->getBlock() == op->getBlock() &&
+          outer.getType() == signlessType &&
+          hasCompatibleSharding(op.getResult(), outer.getResult()))
+        singleOuter = outer;
+    }
+
+    auto signedOp =
+        OpTy::create(rewriter, singleOuter ? singleOuter.getLoc() : op.getLoc(),
+                     signlessType, signlessOperands[0], signlessOperands[1]);
+    if (singleOuter) {
+      copySharding(singleOuter, signedOp);
+      rewriter.replaceOp(singleOuter, signedOp);
+      rewriter.eraseOp(op);
+      return success();
+    }
+
+    copySharding(op, signedOp);
+    auto resultBitcast = stablehlo::BitcastConvertOp::create(
+        rewriter, op.getLoc(), unsignedType, signedOp);
+    copySharding(op, resultBitcast);
+    rewriter.replaceOp(op, resultBitcast);
     return success();
   }
 };
@@ -50121,6 +51313,8 @@ struct EnzymeHLOOptPass
     patterns.add<SliceRotate>(context);
     patterns.add<SliceWrap>(context);
     patterns.add<ReuseWrap>(context, PatternBenefit(1), &blockOrder);
+    patterns.add<ShrinkWrap>(context);
+    patterns.add<ShrinkExtend>(context);
     patterns.add<ReshapeWrap>(context);
     patterns.add<ReshapeExtend>(context);
     patterns.add<ReshapeRotate>(context);
@@ -50128,8 +51322,11 @@ struct EnzymeHLOOptPass
     patterns.add<TransposeExtend>(context);
     patterns.add<TransposeRotate>(context);
     patterns.add<SelectPad>(context);
-    patterns.add<BitcastConvertCancellation, BitcastConvertUnsignedOpSimplify>(
-        context);
+    patterns.add<BitcastConvertSimplify>(context, PatternBenefit(65000));
+    patterns.add<BitcastConvertUnsignedOpSimplify<stablehlo::DivOp>,
+                 BitcastConvertUnsignedOpSimplify<stablehlo::RemOp>,
+                 BitcastConvertUnsignedOpSimplify<stablehlo::MaxOp>,
+                 BitcastConvertUnsignedOpSimplify<stablehlo::MinOp>>(context);
 
     patterns
         .add<AddSimplify, SubSimplify, AndSimplify, ReduceOrAndPad, ReduceOrAnd,
@@ -50194,7 +51391,8 @@ struct EnzymeHLOOptPass
         ConvertBinopConvert<stablehlo::MaxOp>, NegateReduceWindowSub>(context);
 
     // Unary constant propagation patterns
-    patterns.add<UnaryConstProp<stablehlo::NotOp, stablehlo::notOp>,
+    patterns.add<BitcastConvertConstProp,
+                 UnaryConstProp<stablehlo::NotOp, stablehlo::notOp>,
                  UnaryConstProp<stablehlo::IsFiniteOp, stablehlo::isFiniteOp>,
                  UnaryConstProp<stablehlo::LogOp, stablehlo::logOp>,
                  UnaryConstProp<stablehlo::Log1pOp, stablehlo::log1pOp>,
@@ -50413,7 +51611,7 @@ struct EnzymeHLOOptPass
 
     if (passses & (2048 * 256)) {
       patterns.add<RecognizeRotate, RecognizeWrap, RecognizeExtend,
-                   RecognizeUpdateWithoutCorners>(context);
+                   WrapSlicesToRotate, RecognizeUpdateWithoutCorners>(context);
     }
 
     if (passses & (2048 * 512)) {

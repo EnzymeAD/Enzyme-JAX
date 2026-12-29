@@ -48,6 +48,8 @@ public:
 void populateAffineExprSimplificationPatterns(IslAnalysis &islAnalysis,
                                               RewritePatternSet &patterns);
 
+bool matchLoweredDivSelect(Value v, Value &lhs, Value &rhs);
+
 } // namespace mlir
 
 #endif // ENZYME_JAX_PASSES_AFFINEUTILS_H_

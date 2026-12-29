@@ -1662,6 +1662,10 @@ def ParallelLICM : Pass<"parallel-licm"> {
 
 def SCFParallelSerialization : Pass<"parallel-serialization"> {
   let summary = "Serialize SCF parallel loops";
+  let options = [
+    Option<"nestedOnly", "nested-only", "bool", /*default=*/"false",
+           "Only serialize the loops nested in another parallel loop">
+  ];
 }
 
 def FixGPUFunc : Pass<"fix-gpu-func", "mlir::gpu::GPUModuleOp"> {
@@ -1767,6 +1771,38 @@ def DropUnsupportedAttributesPass : Pass<"drop-unsupported-attributes", "ModuleO
         /*type=*/"bool",
         /*default=*/"true",
         /*description=*/"Drop attribute from various analysis results">,
+  ];
+}
+
+def LowerJuliaCallbackPass : Pass<"lower-julia-callback", "ModuleOp"> {
+  let summary = "Lower reactant_julia_callback to the callback of a backend";
+  let description = [{
+    Rewrites each `stablehlo.custom_call @reactant_julia_callback` into the
+    custom call that XLA dispatches for `backend`:
+    `@reactant_julia_host_callback` on cpu, `@reactant_julia_cuda_callback` on
+    cuda and `@reactant_julia_rocm_callback` on rocm (or the corresponding
+    `*_data_callback` target when `backend_config` carries `callback_data`).
+
+    If `compile_fn` is set, it is the address of a function
+    `int64_t compile_fn(void *callback, const char *backend)`. It is called
+    with the `callback_ptr` of the backend config, and its result, the address
+    of the callback compiled for that backend, replaces the `callback_ptr`
+    (preserving `callback_data` when present). The pass fails if it returns 0.
+  }];
+  let dependentDialects = [];
+  let options = [
+    Option<
+        /*C++ variable name=*/"backend",
+        /*CLI argument=*/"backend",
+        /*type=*/"std::string",
+        /*default=*/"\"cpu\"",
+        /*description=*/"HW backend">,
+    Option<
+        /*C++ variable name=*/"compile_fn",
+        /*CLI argument=*/"compile_fn",
+        /*type=*/"size_t",
+        /*default=*/"0",
+        /*description=*/"Address of the function that compiles a callback for the backend">,
   ];
 }
 

@@ -15,6 +15,7 @@
 #include "mlir/IR/IntegerSet.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Pass/Pass.h"
+#include "llvm/ADT/DenseSet.h"
 
 #include <memory>
 
@@ -73,9 +74,12 @@ void fully2ComposeAffineMapAndOperands(
 // operand would have had to. With `throughSymbols`, an operand that is
 // already a valid symbol is composed through the casts and arithmetic
 // defining it as well, down to values whose definition has no affine form.
+// Values listed in `opaqueValues` are never peeled or expanded and stay as
+// leaf symbols.
 bool fully2ComposeAffineMapAndOperands(
     mlir::AffineMap *map, llvm::SmallVectorImpl<mlir::Value> *operands,
-    mlir::Region *scope, bool throughSymbols);
+    mlir::Region *scope, bool throughSymbols,
+    const llvm::DenseSet<mlir::Value> *opaqueValues = nullptr);
 bool isValidIndex(mlir::Value val, mlir::Region *scope);
 bool isTrivialAffineSymbol(mlir::Value val, mlir::Region *scope);
 mlir::Region *getLocalAffineScope(mlir::Operation *op);

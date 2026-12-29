@@ -238,6 +238,8 @@ void prepareRegistry(mlir::DialectRegistry &registry) {
             PermuteOperandOpInterface<enzymexla::ExtendOp>>(*ctx);
         enzymexla::RotateOp::attachInterface<
             PermuteOperandOpInterface<enzymexla::RotateOp>>(*ctx);
+        enzymexla::MultiRotateOp::attachInterface<
+            PointwiseShardingInterface<enzymexla::MultiRotateOp>>(*ctx);
       });
 
   registry.addExtension(+[](mlir::MLIRContext *ctx, chlo::ChloDialect *) {
