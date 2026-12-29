@@ -5478,11 +5478,16 @@ struct ConvertPolygeistToLLVMPass
       }
     }
 
-    // Each GPU module is lowered with its own type converter, so its index
-    // type follows its own data layout rather than the host's.
-    if (failed(
-            failableParallelForEach(&getContext(), gmods, [&](Operation *mod) {
-              return lowerGPUModule(mod, dataLayoutAnalysis);
+    // Give each GPU module its own DataLayoutAnalysis (and type converter)
+    // constructed before parallel lowering starts, because mlir::DataLayout
+    // caches queries in unsynchronized mutable DenseMaps.
+    SmallVector<std::unique_ptr<DataLayoutAnalysis>> gpuDataLayouts;
+    gpuDataLayouts.reserve(gmods.size());
+    for (size_t i = 0; i < gmods.size(); ++i)
+      gpuDataLayouts.push_back(std::make_unique<DataLayoutAnalysis>(m));
+    if (failed(failableParallelForEach(
+            &getContext(), llvm::seq<size_t>(0, gmods.size()), [&](size_t idx) {
+              return lowerGPUModule(gmods[idx], *gpuDataLayouts[idx]);
             })))
       return signalPassFailure();
 

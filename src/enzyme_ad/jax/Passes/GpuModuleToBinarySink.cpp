@@ -199,7 +199,9 @@ public:
     }
 
     std::optional<SymbolTable> parentTable;
+    std::mutex parentTableMutex;
     auto lazyTableBuilder = [&]() -> SymbolTable * {
+      std::lock_guard<std::mutex> guard(parentTableMutex);
       if (!parentTable) {
         Operation *table = SymbolTable::getNearestSymbolTable(getOperation());
         if (!table)
