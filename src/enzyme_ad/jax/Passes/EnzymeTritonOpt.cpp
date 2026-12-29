@@ -3452,6 +3452,73 @@ static void reuseSavedRsqrt(Value r, Value z) {
   }
 }
 
+// Reusing a saved rsqrt can leave the old variance history with no
+// readers. Erase only private allocations used solely as destinations.
+struct DropUnreadTape : OpRewritePattern<memref::AllocOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(memref::AllocOp alloc,
+                                PatternRewriter &rewriter) const override {
+    for (OpOperand &use : alloc->getUses()) {
+      auto *op = use.getOwner();
+      if (!isa<memref::DeallocOp>(op) &&
+          (!isa<memref::StoreOp, enzyme::StoreOp>(op) ||
+           use.getOperandNumber() != 1))
+        return failure();
+    }
+    for (auto *op : llvm::make_early_inc_range(alloc->getUsers()))
+      rewriter.eraseOp(op);
+    rewriter.eraseOp(alloc);
+    return success();
+  }
+};
+
+// A saved rsqrt is also available to the derivative of rsqrt itself.
+// Enzyme can recompute it from the variance, including from a second
+// tape in a loop. Redirect only uses dominated by the saved result.
+static void reuseMarkedRsqrt(tt::ExternElementwiseOp marker) {
+  if (!enzyme::triton_detail::isSavedValue(marker))
+    return;
+  auto root = marker.getOperand(0).getDefiningOp<math::RsqrtOp>();
+  if (!root || root.getFastmath() != arith::FastMathFlags::none ||
+      !getElementTypeOrSelf(root.getType()).isF32())
+    return;
+
+  auto reuse = [](Value r, Value z) {
+    Operation *anchor = r.getDefiningOp();
+    for (Operation *user : z.getUsers()) {
+      auto rsqrt = dyn_cast<math::RsqrtOp>(user);
+      if (!rsqrt || user->getBlock() != anchor->getBlock())
+        continue;
+      rsqrt.getResult().replaceUsesWithIf(r, [&](OpOperand &use) {
+        auto *op = use.getOwner();
+        return op->getBlock() == anchor->getBlock() &&
+               anchor->isBeforeInBlock(op);
+      });
+    }
+    reuseSavedRsqrt(r, z);
+  };
+  Value z = root.getOperand();
+  reuse(marker.getResult(), z);
+
+  // Only pair private scalar tapes for the same forward and reverse
+  // loops, with the saved result reloaded first at the same logical slot.
+  if (!z.getType().isF32())
+    return;
+  for (Operation *user : z.getUsers()) {
+    if (!isa<memref::StoreOp, enzyme::StoreOp>(user))
+      continue;
+    auto alloc = user->getOperand(1).getDefiningOp<memref::AllocOp>();
+    auto tape = alloc ? LoopTape::match(alloc) : std::nullopt;
+    if (!tape || tape->store != user)
+      continue;
+    IRMapping available;
+    mapSavedScalars(*tape, available);
+    if (Value r = available.lookupOrNull(marker.getResult()))
+      reuse(r, tape->load->getResult(0));
+  }
+}
+
 // The primal output of combined reverse is deliberately kept live until
 // after AD. Its store identifies the exact value (including any rounding)
 // that the caller already has. Never look through a truncation here.
@@ -3906,6 +3973,8 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
                                                        attr);
       }
     }
+    if (options.lowerSavedValues && options.reuseSavedRsqrt)
+      fn.walk([](tt::ExternElementwiseOp marker) { reuseMarkedRsqrt(marker); });
     SmallVector<Operation *> wideUpdates;
     if (failed(widenGradientBuffers(fn, options, wideUpdates)))
       return failure();
@@ -3932,7 +4001,7 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
                          fn.getBody().hasOneBlock() &&
                          hasOnlyKnownAccesses(fn, /*checkLoads=*/true);
     if (!options.tensorCoreReduce && !knownAccesses &&
-        options.savedOutputArgs.empty())
+        options.savedOutputArgs.empty() && !options.lowerSavedValues)
       return success();
     if (knownAccesses)
       for (int64_t index : options.gradientArgs)
@@ -3963,6 +4032,8 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
       }
     }
     RewritePatternSet reductions(module.getContext());
+    if (options.lowerSavedValues)
+      reductions.add<DropUnreadTape>(module.getContext());
     // A single-writer atomic has now become a plain gradient store.
     if (knownAccesses) {
       enzyme::triton_detail::addReduceStateAdjoint(reductions, options);
