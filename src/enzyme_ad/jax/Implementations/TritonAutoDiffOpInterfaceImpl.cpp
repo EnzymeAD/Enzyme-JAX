@@ -31,6 +31,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 #include "src/enzyme_ad/jax/Dialect/TritonExt/Dialect.h"
+#include "src/enzyme_ad/jax/Implementations/TritonMathUtils.h"
 #include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
 #include "src/enzyme_ad/jax/Implementations/TritonReductionUtils.h"
 #include "src/enzyme_ad/jax/Implementations/XLADerivatives.h"
@@ -420,22 +421,23 @@ struct PairRev
   }
 };
 
-static bool isLibdeviceTanh(triton::ExternElementwiseOp op) {
-  return op.getPure() && op.getLibname().empty() && op.getLibpath().empty() &&
-         op.getSymbol() == "__nv_tanhf" && op.getNumOperands() == 1 &&
-         op.getOperand(0).getType() == op.getResult().getType() &&
-         getElementTypeOrSelf(op.getResult()).isF32();
-}
-
-// Use the native FP32 result in 1 - y*y, including at saturation. Keeping
-// the libdevice call also avoids introducing math.tanh into TTIR.
-static Value tanhDerivative(OpBuilder &b, Location loc, MGradientUtils *g,
-                            Value y, Value seed) {
-  Value one = arith::ConstantOp::create(b, loc, b.getOneAttr(y.getType()));
-  Value square = arith::MulFOp::create(b, loc, y, y);
-  Value slope = arith::SubFOp::create(b, loc, one, square);
-  Value grad =
-      arith::MulFOp::create(b, loc, seed, g->broadcastToWidth(b, loc, slope));
+// Keep the libdevice call in the primal. Both derivatives reuse the
+// original FP32 result, including tanh at saturation.
+static Value libdeviceDerivative(OpBuilder &b, triton::ExternElementwiseOp op,
+                                 MGradientUtils *g, Value y, Value seed) {
+  Location loc = op.getLoc();
+  Value grad;
+  if (op.getSymbol() == "__nv_rsqrtf") {
+    grad =
+        triton_detail::rsqrtDerivative(b, loc, g->broadcastToWidth(b, loc, y),
+                                       seed, arith::FastMathFlags::none);
+  } else {
+    Value one = arith::ConstantOp::create(b, loc, b.getOneAttr(y.getType()));
+    Value square = arith::MulFOp::create(b, loc, y, y);
+    Value slope = arith::SubFOp::create(b, loc, one, square);
+    grad =
+        arith::MulFOp::create(b, loc, seed, g->broadcastToWidth(b, loc, slope));
+  }
   if (g->strongZero) {
     Value z = zero(b, loc, seed.getType());
     Value inactive =
@@ -456,7 +458,8 @@ struct ExternElementwiseRev
   SmallVector<Value> cacheValues(Operation *orig,
                                  MGradientUtilsReverse *g) const {
     auto op = cast<triton::ExternElementwiseOp>(orig);
-    if (!isLibdeviceTanh(op) || g->isConstantValue(op.getResult()))
+    if (!triton_detail::hasLibdeviceDerivative(op) ||
+        g->isConstantValue(op.getResult()))
       return {};
     Value y = g->getNewFromOriginal(op.getResult());
     OpBuilder b(y.getDefiningOp());
@@ -468,7 +471,7 @@ struct ExternElementwiseRev
                                          MGradientUtilsReverse *g,
                                          SmallVector<Value> caches) const {
     auto op = cast<triton::ExternElementwiseOp>(orig);
-    if (!isLibdeviceTanh(op))
+    if (!triton_detail::hasLibdeviceDerivative(op))
       return op.emitError("no reverse derivative for external function ")
              << op.getSymbol();
     if (g->isConstantValue(op.getResult()))
@@ -477,8 +480,8 @@ struct ExternElementwiseRev
     g->zeroDiffe(op.getResult(), b);
     Value y = g->popCache(caches.front(), b);
     if (!g->isConstantValue(op.getOperand(0)))
-      g->addToDiffe(op.getOperand(0),
-                    tanhDerivative(b, op.getLoc(), g, y, seed), b);
+      g->addToDiffe(op.getOperand(0), libdeviceDerivative(b, op, g, y, seed),
+                    b);
     return success();
   }
 };
@@ -553,19 +556,18 @@ struct ExternElementwiseFwd
   LogicalResult createForwardModeTangent(Operation *orig, OpBuilder &b,
                                          MGradientUtils *g) const {
     auto op = cast<triton::ExternElementwiseOp>(orig);
-    if (!isLibdeviceTanh(op))
+    if (!triton_detail::hasLibdeviceDerivative(op))
       return op.emitError("no forward derivative for external function ")
              << op.getSymbol();
 
     if (g->isConstantValue(op.getResult()))
       return success();
 
-    Location loc = op.getLoc();
     Value y = g->getNewFromOriginal(op.getResult());
     OpBuilder::InsertionGuard guard(b);
     b.setInsertionPointAfter(y.getDefiningOp());
     Value dx = tangent(op.getOperand(0), b, g);
-    g->setDiffe(op.getResult(), tanhDerivative(b, loc, g, y, dx), b);
+    g->setDiffe(op.getResult(), libdeviceDerivative(b, op, g, y, dx), b);
     return success();
   }
 };

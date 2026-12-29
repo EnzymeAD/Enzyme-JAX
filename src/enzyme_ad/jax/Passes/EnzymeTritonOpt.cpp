@@ -23,6 +23,7 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "src/enzyme_ad/jax/Analysis/TritonAtomicAccess.h"
 #include "src/enzyme_ad/jax/Dialect/TritonExt/Dialect.h"
+#include "src/enzyme_ad/jax/Implementations/TritonMathUtils.h"
 #include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
 #include "src/enzyme_ad/jax/Implementations/TritonReductionUtils.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeTritonPatterns.h"
@@ -3331,15 +3332,8 @@ static void reuseSavedRsqrt(Value r, Value z) {
     Value seed =
         product.getLhs() == slope ? product.getRhs() : product.getLhs();
     OpBuilder b(product);
-    auto loc = product.getLoc();
-    TypedAttr half = b.getF32FloatAttr(-0.5f);
-    if (auto ty = dyn_cast<RankedTensorType>(r.getType()))
-      half = DenseElementsAttr::get(ty, half);
-    Value c = arith::ConstantOp::create(b, loc, half);
-    Value grad = arith::MulFOp::create(b, loc, seed, r, fast);
-    grad = arith::MulFOp::create(b, loc, grad, c, fast);
-    grad = arith::MulFOp::create(b, loc, grad, r, fast);
-    grad = arith::MulFOp::create(b, loc, grad, r, fast);
+    Value grad = enzyme::triton_detail::rsqrtDerivative(b, product.getLoc(), r,
+                                                        seed, fast);
     product.replaceAllUsesWith(grad);
     product.erase();
   }
@@ -3370,6 +3364,7 @@ static void reuseSavedValue(tt::StoreOp store, BlockArgument output,
       (isa<arith::MulFOp>(producer) &&
        producer->getOperand(1).getDefiningOp<tt::ReduceOp>());
   if (!scaledReduction &&
+      !enzyme::triton_detail::hasLibdeviceDerivative(producer) &&
       !isa<math::ExpOp, math::Exp2Op, math::TanhOp, math::SqrtOp, math::RsqrtOp,
            tt::ReduceOp, tt::DotOp>(producer))
     return;
