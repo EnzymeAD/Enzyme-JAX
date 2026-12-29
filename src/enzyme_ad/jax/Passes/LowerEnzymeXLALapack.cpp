@@ -14,6 +14,7 @@
 #include "llvm/ADT/DynamicAPInt.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/SmallVectorExtras.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/LogicalResult.h"
 #include "llvm/Support/MathExtras.h"
@@ -32,6 +33,52 @@ namespace enzyme {
 
 using namespace mlir;
 using namespace mlir::enzyme;
+
+// Emits the `jit_call` created by `createCall` from `operands`, and returns its
+// results. If `batchShape` is not empty, the operands have these leading batch
+// dimensions: `createCall` is then given operands without them, and the call it
+// creates is batched.
+static SmallVector<Value> createBatchedJITCall(
+    PatternRewriter &rewriter, Operation *op, ArrayRef<int64_t> batchShape,
+    ValueRange operands,
+    function_ref<enzymexla::JITCallOp(ValueRange)> createCall) {
+  if (batchShape.empty())
+    return llvm::to_vector_of<Value>(createCall(operands)->getResults());
+
+  auto argTypes = llvm::map_to_vector(operands.getTypes(), [&](Type ty) {
+    auto tensorType = cast<RankedTensorType>(ty);
+    return Type(RankedTensorType::get(
+        tensorType.getShape().drop_front(batchShape.size()),
+        tensorType.getElementType()));
+  });
+
+  // Batching a `jit_call` looks up its callee, so the call to batch has to be
+  // nested in the module. The function holding it is erased afterwards.
+  func::FuncOp func;
+  enzymexla::JITCallOp call;
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(
+        op->getParentOfType<ModuleOp>().getBody());
+    func = func::FuncOp::create(rewriter, op->getLoc(), "unbatched_jit_call",
+                                rewriter.getFunctionType(argTypes, {}));
+    rewriter.setInsertionPointToStart(func.addEntryBlock());
+    call = createCall(func.getArguments());
+  }
+
+  IRMapping mapper;
+  mapper.map(func.getArguments(), operands);
+  std::map<enzyme::batchutils::BatchCacheKey, FunctionOpInterface>
+      batchedFunctionCache;
+  enzyme::batchutils::batchCloneBlock(rewriter, &func.getBody().front(), mapper,
+                                      batchShape, batchedFunctionCache,
+                                      /*withoutTerminator=*/true);
+
+  auto results = llvm::map_to_vector(
+      call->getResults(), [&](Value result) { return mapper.lookup(result); });
+  rewriter.eraseOp(func);
+  return results;
+}
 
 struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
   std::string backend;
@@ -64,16 +111,11 @@ struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
 
     auto input = op.getOperand();
     auto inputType = cast<RankedTensorType>(input.getType());
-    auto inputShape = inputType.getShape();
-    auto inputRank = static_cast<int64_t>(inputShape.size());
+    auto inputShape = inputType.getShape().take_back(2);
+    auto batchShape = inputType.getShape().drop_back(2);
     auto inputElementType = inputType.getElementType();
-
-    const int64_t numBatchDims = inputRank - 2;
-
-    if (numBatchDims > 0) {
-      return rewriter.notifyMatchFailure(
-          op, "QR factorization with batch dimensions is not yet supported");
-    }
+    auto unbatchedInputType =
+        RankedTensorType::get(inputShape, inputElementType);
 
     auto type_lapack_int = rewriter.getIntegerType(blasIntWidth);
     auto type_llvm_lapack_int = typeConverter.convertType(type_lapack_int);
@@ -167,15 +209,8 @@ struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
 
     // emit the `enzymexla.jit_call` op to `geqrf` wrapper
     auto type_info = RankedTensorType::get({}, type_lapack_int);
-    auto info = stablehlo::ConstantOp::create(
-        rewriter, op.getLoc(), type_info,
-        cast<ElementsAttr>(makeAttr(type_info, -1)));
-
     auto tsize = std::min(inputShape.front(), inputShape.back());
     auto type_tau = RankedTensorType::get({tsize}, inputElementType);
-    auto tau = stablehlo::ConstantOp::create(
-        rewriter, op.getLoc(), type_tau,
-        cast<ElementsAttr>(makeAttr(type_tau, 0)));
 
     SmallVector<bool> isColMajorArr = {true, true, true};
     SmallVector<int64_t> operandRanks = {2, 1, 0};
@@ -188,24 +223,34 @@ struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
           stablehlo::OutputOperandAliasAttr::get(ctx, {i}, i, {}));
     }
 
-    auto jit_call_op = enzymexla::JITCallOp::create(
-        rewriter, op.getLoc(), TypeRange{inputType, type_tau, type_info},
-        mlir::FlatSymbolRefAttr::get(ctx, wrapper_fn),
-        ValueRange{input, tau.getResult(), info.getResult()},
-        rewriter.getStringAttr(""),
-        /*operand_layouts=*/operandLayouts,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
-        /*xla_side_effect_free=*/rewriter.getUnitAttr());
+    auto createCall = [&](ValueRange operands) {
+      auto info = stablehlo::ConstantOp::create(
+          rewriter, op.getLoc(), type_info,
+          cast<ElementsAttr>(makeAttr(type_info, -1)));
+      auto tau = stablehlo::ConstantOp::create(
+          rewriter, op.getLoc(), type_tau,
+          cast<ElementsAttr>(makeAttr(type_tau, 0)));
+      return enzymexla::JITCallOp::create(
+          rewriter, op.getLoc(),
+          TypeRange{unbatchedInputType, type_tau, type_info},
+          mlir::FlatSymbolRefAttr::get(ctx, wrapper_fn),
+          ValueRange{operands[0], tau.getResult(), info.getResult()},
+          rewriter.getStringAttr(""),
+          /*operand_layouts=*/operandLayouts,
+          /*arg_attrs=*/nullptr,
+          /*res_attrs=*/nullptr,
+          /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
+          /*xla_side_effect_free=*/rewriter.getUnitAttr());
+    };
 
     // replace enzymexla.lapack.geqrf with the jit_call
-    rewriter.replaceAllUsesWith(op.getResult(0), jit_call_op.getResult(0));
-    rewriter.replaceAllUsesWith(op.getResult(1), jit_call_op.getResult(1));
+    auto results =
+        createBatchedJITCall(rewriter, op, batchShape, input, createCall);
+    rewriter.replaceAllUsesWith(op.getResult(0), results[0]);
+    rewriter.replaceAllUsesWith(op.getResult(1), results[1]);
     // `info` comes back as a LAPACK int, which can differ from the op's type
-    auto infoResult = stablehlo::ConvertOp::create(rewriter, op.getLoc(),
-                                                   op.getResult(2).getType(),
-                                                   jit_call_op.getResult(2));
+    auto infoResult = stablehlo::ConvertOp::create(
+        rewriter, op.getLoc(), op.getResult(2).getType(), results[2]);
     rewriter.replaceAllUsesWith(op.getResult(2), infoResult);
     rewriter.eraseOp(op);
 
@@ -341,16 +386,11 @@ struct GeqrtOpLowering : public OpRewritePattern<enzymexla::GeqrtOp> {
 
     auto input = op.getOperand();
     auto inputType = cast<RankedTensorType>(input.getType());
-    auto inputShape = inputType.getShape();
-    auto inputRank = static_cast<int64_t>(inputShape.size());
+    auto inputShape = inputType.getShape().take_back(2);
+    auto batchShape = inputType.getShape().drop_back(2);
     auto inputElementType = inputType.getElementType();
-
-    const int64_t numBatchDims = inputRank - 2;
-
-    if (numBatchDims > 0) {
-      return rewriter.notifyMatchFailure(
-          op, "QR factorization with batch dimensions is not yet supported");
-    }
+    auto unbatchedInputType =
+        RankedTensorType::get(inputShape, inputElementType);
 
     auto type_lapack_int = rewriter.getIntegerType(blasIntWidth);
     auto type_llvm_lapack_int = typeConverter.convertType(type_lapack_int);
@@ -470,14 +510,8 @@ struct GeqrtOpLowering : public OpRewritePattern<enzymexla::GeqrtOp> {
 
     // emit the `enzymexla.jit_call` op to `geqrt` wrapper
     auto type_info = RankedTensorType::get({}, type_lapack_int);
-    auto info = stablehlo::ConstantOp::create(
-        rewriter, op.getLoc(), type_info,
-        cast<ElementsAttr>(makeAttr(type_info, -1)));
-
     auto type_T = RankedTensorType::get(
         {ldt_value, std::min(inputShape[0], inputShape[1])}, inputElementType);
-    auto T = stablehlo::ConstantOp::create(
-        rewriter, op.getLoc(), type_T, cast<ElementsAttr>(makeAttr(type_T, 0)));
 
     SmallVector<bool> isColMajorArr = {true, true, true};
     SmallVector<int64_t> operandRanks = {2, 2, 0};
@@ -490,24 +524,34 @@ struct GeqrtOpLowering : public OpRewritePattern<enzymexla::GeqrtOp> {
           stablehlo::OutputOperandAliasAttr::get(ctx, {i}, i, {}));
     }
 
-    auto jit_call_op = enzymexla::JITCallOp::create(
-        rewriter, op.getLoc(), TypeRange{inputType, type_T, type_info},
-        mlir::FlatSymbolRefAttr::get(ctx, wrapper_fn),
-        ValueRange{input, T.getResult(), info.getResult()},
-        rewriter.getStringAttr(""),
-        /*operand_layouts=*/operandLayouts,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
-        /*xla_side_effect_free=*/rewriter.getUnitAttr());
+    auto createCall = [&](ValueRange operands) {
+      auto info = stablehlo::ConstantOp::create(
+          rewriter, op.getLoc(), type_info,
+          cast<ElementsAttr>(makeAttr(type_info, -1)));
+      auto T = stablehlo::ConstantOp::create(
+          rewriter, op.getLoc(), type_T,
+          cast<ElementsAttr>(makeAttr(type_T, 0)));
+      return enzymexla::JITCallOp::create(
+          rewriter, op.getLoc(),
+          TypeRange{unbatchedInputType, type_T, type_info},
+          mlir::FlatSymbolRefAttr::get(ctx, wrapper_fn),
+          ValueRange{operands[0], T.getResult(), info.getResult()},
+          rewriter.getStringAttr(""),
+          /*operand_layouts=*/operandLayouts,
+          /*arg_attrs=*/nullptr,
+          /*res_attrs=*/nullptr,
+          /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
+          /*xla_side_effect_free=*/rewriter.getUnitAttr());
+    };
 
-    // replace enzymexla.lapack.geqrf with the jit_call
-    rewriter.replaceAllUsesWith(op.getResult(0), jit_call_op.getResult(0));
-    rewriter.replaceAllUsesWith(op.getResult(1), jit_call_op.getResult(1));
+    // replace enzymexla.lapack.geqrt with the jit_call
+    auto results =
+        createBatchedJITCall(rewriter, op, batchShape, input, createCall);
+    rewriter.replaceAllUsesWith(op.getResult(0), results[0]);
+    rewriter.replaceAllUsesWith(op.getResult(1), results[1]);
     // `info` comes back as a LAPACK int, which can differ from the op's type
-    auto infoResult = stablehlo::ConvertOp::create(rewriter, op.getLoc(),
-                                                   op.getResult(2).getType(),
-                                                   jit_call_op.getResult(2));
+    auto infoResult = stablehlo::ConvertOp::create(
+        rewriter, op.getLoc(), op.getResult(2).getType(), results[2]);
     rewriter.replaceAllUsesWith(op.getResult(2), infoResult);
     rewriter.eraseOp(op);
 
@@ -546,19 +590,18 @@ struct OrgqrOpLowering : public OpRewritePattern<enzymexla::OrgqrOp> {
 
     auto input = op.getOperand(0);
     auto inputType = cast<RankedTensorType>(input.getType());
-    auto inputShape = inputType.getShape();
-    auto inputRank = static_cast<int64_t>(inputShape.size());
+    auto inputShape = inputType.getShape().take_back(2);
+    auto batchShape = inputType.getShape().drop_back(2);
     auto inputElementType = inputType.getElementType();
+    auto unbatchedInputType =
+        RankedTensorType::get(inputShape, inputElementType);
 
     auto tau = op.getOperand(1);
 
-    const int64_t numBatchDims = inputRank - 2;
-
-    if (numBatchDims > 0) {
+    if (cast<RankedTensorType>(tau.getType()).getShape().drop_back() !=
+        batchShape)
       return rewriter.notifyMatchFailure(
-          op, "`enzymexla.lapack.orgqr` with batch dimensions on CPU is not "
-              "yet supported");
-    }
+          op, "batch dimensions of the operands must match");
 
     auto type_lapack_int = rewriter.getIntegerType(blasIntWidth);
     auto type_llvm_lapack_int = typeConverter.convertType(type_lapack_int);
@@ -668,19 +711,21 @@ struct OrgqrOpLowering : public OpRewritePattern<enzymexla::OrgqrOp> {
     SmallVector<Attribute> aliases;
     aliases.push_back(stablehlo::OutputOperandAliasAttr::get(ctx, {}, 0, {}));
 
-    auto jit_call_op = enzymexla::JITCallOp::create(
-        rewriter, op.getLoc(), TypeRange{inputType},
-        mlir::FlatSymbolRefAttr::get(ctx, wrapper_fn), ValueRange{input, tau},
-        rewriter.getStringAttr(""),
-        /*operand_layouts=*/operandLayouts,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
-        /*xla_side_effect_free=*/rewriter.getUnitAttr());
+    auto createCall = [&](ValueRange operands) {
+      return enzymexla::JITCallOp::create(
+          rewriter, op.getLoc(), TypeRange{unbatchedInputType},
+          mlir::FlatSymbolRefAttr::get(ctx, wrapper_fn), operands,
+          rewriter.getStringAttr(""),
+          /*operand_layouts=*/operandLayouts,
+          /*arg_attrs=*/nullptr,
+          /*res_attrs=*/nullptr,
+          /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
+          /*xla_side_effect_free=*/rewriter.getUnitAttr());
+    };
 
-    // replace enzymexla.lapack.geqrf with the jit_call
-    rewriter.replaceAllUsesWith(op.getResult(), jit_call_op.getResult(0));
-    rewriter.eraseOp(op);
+    // replace enzymexla.lapack.orgqr with the jit_call
+    rewriter.replaceOp(op, createBatchedJITCall(rewriter, op, batchShape,
+                                                {input, tau}, createCall));
 
     return success();
   }
@@ -791,24 +836,22 @@ struct OrmqrOpLowering : public OpRewritePattern<enzymexla::OrmqrOp> {
 
     auto A = op.getOperand(0);
     auto A_type = cast<RankedTensorType>(A.getType());
-    auto A_shape = A_type.getShape();
-    auto A_rank = static_cast<int64_t>(A_shape.size());
+    auto A_shape = A_type.getShape().take_back(2);
+    auto batchShape = A_type.getShape().drop_back(2);
     auto A_eltype = A_type.getElementType();
 
     auto tau = op.getOperand(1);
     auto tau_type = cast<RankedTensorType>(tau.getType());
-    auto tau_shape = tau_type.getShape();
+    auto tau_shape = tau_type.getShape().take_back();
     auto tau_eltype = tau_type.getElementType();
 
     auto C = op.getOperand(2);
     auto C_type = cast<RankedTensorType>(C.getType());
-    auto C_shape = C_type.getShape();
-    auto C_rank = static_cast<int64_t>(C_shape.size());
+    auto C_shape = C_type.getShape().take_back(2);
     auto C_eltype = C_type.getElementType();
 
     auto output = op.getResult();
     auto output_type = cast<RankedTensorType>(output.getType());
-    auto output_shape = output_type.getShape();
 
     auto side_value = op.getSide() == enzymexla::LapackSide::left ? 'L' : 'R';
     char trans_value = 'N';
@@ -824,10 +867,10 @@ struct OrmqrOpLowering : public OpRewritePattern<enzymexla::OrmqrOp> {
       break;
     }
 
-    (void)output_shape;
-    (void)C_shape;
-    assert(output_shape == C_shape && "`enzymexla.lapack.ormqr` requires `C` "
-                                      "and `output` to have the same shape");
+    (void)output_type;
+    assert(output_type.getShape() == C_type.getShape() &&
+           "`enzymexla.lapack.ormqr` requires `C` and `output` to have the "
+           "same shape");
     (void)A_eltype;
     (void)C_eltype;
     (void)tau_eltype;
@@ -840,11 +883,10 @@ struct OrmqrOpLowering : public OpRewritePattern<enzymexla::OrmqrOp> {
     auto nC = C_shape[1];
     auto k_value = tau_shape[0];
 
-    if (A_rank - 2 > 0 || C_rank - 2 > 0) {
+    if (tau_type.getShape().drop_back() != batchShape ||
+        C_type.getShape().drop_back(2) != batchShape)
       return rewriter.notifyMatchFailure(
-          op, "`enzymexla.lapack.orgqr` with batch dimensions on CPU is not "
-              "yet supported");
-    }
+          op, "batch dimensions of the operands must match");
 
     (void)A_shape;
     assert(A_shape[0] >= A_shape[1] &&
@@ -1002,19 +1044,21 @@ struct OrmqrOpLowering : public OpRewritePattern<enzymexla::OrmqrOp> {
     SmallVector<Attribute> aliases;
     aliases.push_back(stablehlo::OutputOperandAliasAttr::get(ctx, {}, 2, {}));
 
-    auto jit_call_op = enzymexla::JITCallOp::create(
-        rewriter, op.getLoc(), TypeRange{C_type},
-        mlir::FlatSymbolRefAttr::get(ctx, wrapper_fn), ValueRange{A, tau, C},
-        rewriter.getStringAttr(""),
-        /*operand_layouts=*/operandLayouts,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
-        /*xla_side_effect_free=*/rewriter.getUnitAttr());
+    auto createCall = [&](ValueRange operands) {
+      return enzymexla::JITCallOp::create(
+          rewriter, op.getLoc(), TypeRange{operands[2].getType()},
+          mlir::FlatSymbolRefAttr::get(ctx, wrapper_fn), operands,
+          rewriter.getStringAttr(""),
+          /*operand_layouts=*/operandLayouts,
+          /*arg_attrs=*/nullptr,
+          /*res_attrs=*/nullptr,
+          /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
+          /*xla_side_effect_free=*/rewriter.getUnitAttr());
+    };
 
-    // replace enzymexla.lapack.geqrf with the jit_call
-    rewriter.replaceAllUsesWith(op.getResult(), jit_call_op.getResult(0));
-    rewriter.eraseOp(op);
+    // replace enzymexla.lapack.ormqr with the jit_call
+    rewriter.replaceOp(op, createBatchedJITCall(rewriter, op, batchShape,
+                                                {A, tau, C}, createCall));
 
     return success();
   }
@@ -1051,25 +1095,22 @@ struct GemqrtOpLowering : public OpRewritePattern<enzymexla::GemqrtOp> {
 
     auto V = op.getOperand(0);
     auto V_type = cast<RankedTensorType>(V.getType());
-    auto V_shape = V_type.getShape();
-    auto V_rank = static_cast<int64_t>(V_shape.size());
+    auto V_shape = V_type.getShape().take_back(2);
+    auto batchShape = V_type.getShape().drop_back(2);
     auto V_eltype = V_type.getElementType();
 
     auto T = op.getOperand(1);
     auto T_type = cast<RankedTensorType>(T.getType());
-    auto T_shape = T_type.getShape();
-    auto T_rank = T_type.getRank();
+    auto T_shape = T_type.getShape().take_back(2);
     auto T_eltype = T_type.getElementType();
 
     auto C = op.getOperand(2);
     auto C_type = cast<RankedTensorType>(C.getType());
-    auto C_shape = C_type.getShape();
-    auto C_rank = static_cast<int64_t>(C_shape.size());
+    auto C_shape = C_type.getShape().take_back(2);
     auto C_eltype = C_type.getElementType();
 
     auto output = op.getResult();
     auto output_type = cast<RankedTensorType>(output.getType());
-    auto output_shape = output_type.getShape();
 
     auto side_value = op.getSide() == enzymexla::LapackSide::left ? 'L' : 'R';
     char trans_value = 'N';
@@ -1085,15 +1126,10 @@ struct GemqrtOpLowering : public OpRewritePattern<enzymexla::GemqrtOp> {
       break;
     }
 
-    assert(V_rank == 2 &&
-           "`enzymexla.lapack.gemqrt` requires `V` to be a matrix");
-    assert(T_rank == 2 &&
-           "`enzymexla.lapack.gemqrt` requires `T` to be a matrix");
-    assert(C_rank == 2 &&
-           "`enzymexla.lapack.gemqrt` requires `C` to be a matrix");
-    (void)output_shape;
-    assert(output_shape == C_shape && "`enzymexla.lapack.gemqrt` requires `C` "
-                                      "and `output` to have the same shape");
+    (void)output_type;
+    assert(output_type.getShape() == C_type.getShape() &&
+           "`enzymexla.lapack.gemqrt` requires `C` and `output` to have the "
+           "same shape");
 
     (void)V_eltype;
     (void)T_eltype;
@@ -1101,11 +1137,10 @@ struct GemqrtOpLowering : public OpRewritePattern<enzymexla::GemqrtOp> {
            "`enzymexla.lapack.gemqrt` requires the same element type for all "
            "operands");
 
-    if (V_rank - 2 > 0 || T_rank - 2 > 0 || C_rank - 2 > 0) {
+    if (T_type.getShape().drop_back(2) != batchShape ||
+        C_type.getShape().drop_back(2) != batchShape)
       return rewriter.notifyMatchFailure(
-          op, "`enzymexla.lapack.orgqr` with batch dimensions on CPU is not "
-              "yet supported");
-    }
+          op, "batch dimensions of the operands must match");
 
     auto nb_value = T_shape[0];
     auto k_value = T_shape[1];
@@ -1274,19 +1309,21 @@ struct GemqrtOpLowering : public OpRewritePattern<enzymexla::GemqrtOp> {
     SmallVector<Attribute> aliases;
     aliases.push_back(stablehlo::OutputOperandAliasAttr::get(ctx, {}, 2, {}));
 
-    auto jit_call_op = enzymexla::JITCallOp::create(
-        rewriter, op.getLoc(), TypeRange{C_type},
-        mlir::FlatSymbolRefAttr::get(ctx, wrapper_fn), ValueRange{V, T, C},
-        rewriter.getStringAttr(""),
-        /*operand_layouts=*/operandLayouts,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
-        /*xla_side_effect_free=*/rewriter.getUnitAttr());
+    auto createCall = [&](ValueRange operands) {
+      return enzymexla::JITCallOp::create(
+          rewriter, op.getLoc(), TypeRange{operands[2].getType()},
+          mlir::FlatSymbolRefAttr::get(ctx, wrapper_fn), operands,
+          rewriter.getStringAttr(""),
+          /*operand_layouts=*/operandLayouts,
+          /*arg_attrs=*/nullptr,
+          /*res_attrs=*/nullptr,
+          /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
+          /*xla_side_effect_free=*/rewriter.getUnitAttr());
+    };
 
-    // replace enzymexla.lapack.geqrf with the jit_call
-    rewriter.replaceAllUsesWith(op.getResult(), jit_call_op.getResult(0));
-    rewriter.eraseOp(op);
+    // replace enzymexla.lapack.gemqrt with the jit_call
+    rewriter.replaceOp(op, createBatchedJITCall(rewriter, op, batchShape,
+                                                {V, T, C}, createCall));
 
     return success();
   }
@@ -2888,15 +2925,11 @@ struct PotrfOpLowering : public OpRewritePattern<enzymexla::PotrfOp> {
 
     auto input = op.getOperand();
     auto inputType = cast<RankedTensorType>(input.getType());
-    auto inputShape = inputType.getShape();
-    auto inputRank = inputType.getRank();
+    auto inputShape = inputType.getShape().take_back(2);
+    auto batchShape = inputType.getShape().drop_back(2);
     auto inputElementType = inputType.getElementType();
-
-    const int64_t numBatchDims = inputRank - 2;
-    if (numBatchDims > 0)
-      return rewriter.notifyMatchFailure(
-          op,
-          "Cholesky factorization with batch dimensions is not yet supported");
+    auto unbatchedInputType =
+        RankedTensorType::get(inputShape, inputElementType);
 
     auto type_lapack_int = rewriter.getIntegerType(blasIntWidth);
     auto type_lapack_char = rewriter.getIntegerType(sizeof(char) * 8);
@@ -2960,28 +2993,8 @@ struct PotrfOpLowering : public OpRewritePattern<enzymexla::PotrfOp> {
       LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
     }
 
-    // emit constants for the wrapper function call
     auto type_uplo = RankedTensorType::get({}, type_lapack_char);
-    auto uplo = stablehlo::ConstantOp::create(
-        rewriter, op.getLoc(), type_uplo,
-        cast<ElementsAttr>(
-            makeAttr(type_uplo, op.getUploAttr().getBlasChar())));
-
-    auto type_n = RankedTensorType::get({}, type_lapack_int);
-    auto n = stablehlo::ConstantOp::create(
-        rewriter, op.getLoc(), type_n,
-        cast<ElementsAttr>(makeAttr(type_n, inputShape[inputRank - 1])));
-
-    auto type_lda = RankedTensorType::get({}, type_lapack_int);
-    auto lda = stablehlo::ConstantOp::create(
-        rewriter, op.getLoc(), type_lda,
-        cast<ElementsAttr>(makeAttr(type_lda, inputShape[inputRank - 1])));
-
-    // emit placeholder for info
-    auto type_info = RankedTensorType::get({}, type_lapack_int);
-    auto info = stablehlo::ConstantOp::create(
-        rewriter, op.getLoc(), type_info,
-        cast<ElementsAttr>(makeAttr(type_info, -1)));
+    auto type_int = RankedTensorType::get({}, type_lapack_int);
 
     SmallVector<bool> isColMajorArr = {true, true, true, true, true};
     SmallVector<int64_t> operandRanks = {0, 0, 2, 0, 0};
@@ -2996,23 +3009,40 @@ struct PotrfOpLowering : public OpRewritePattern<enzymexla::PotrfOp> {
         stablehlo::OutputOperandAliasAttr::get(ctx, {1}, 4, {}),
     };
 
-    auto jit_call_op = enzymexla::JITCallOp::create(
-        rewriter, op.getLoc(), TypeRange{inputType, type_info},
-        mlir::FlatSymbolRefAttr::get(ctx, wrapper_fn),
-        ValueRange{uplo, n, input, lda, info.getResult()},
-        rewriter.getStringAttr(""),
-        /*operand_layouts=*/operandLayouts,
-        /*arg_attrs=*/nullptr,
-        /*res_attrs=*/nullptr,
-        /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
-        /*xla_side_effect_free=*/rewriter.getUnitAttr());
+    auto createCall = [&](ValueRange operands) {
+      auto uplo = stablehlo::ConstantOp::create(
+          rewriter, op.getLoc(), type_uplo,
+          cast<ElementsAttr>(
+              makeAttr(type_uplo, op.getUploAttr().getBlasChar())));
+      auto n = stablehlo::ConstantOp::create(
+          rewriter, op.getLoc(), type_int,
+          cast<ElementsAttr>(makeAttr(type_int, inputShape[1])));
+      auto lda = stablehlo::ConstantOp::create(
+          rewriter, op.getLoc(), type_int,
+          cast<ElementsAttr>(makeAttr(type_int, inputShape[1])));
+      // placeholder for info
+      auto info = stablehlo::ConstantOp::create(
+          rewriter, op.getLoc(), type_int,
+          cast<ElementsAttr>(makeAttr(type_int, -1)));
+      return enzymexla::JITCallOp::create(
+          rewriter, op.getLoc(), TypeRange{unbatchedInputType, type_int},
+          mlir::FlatSymbolRefAttr::get(ctx, wrapper_fn),
+          ValueRange{uplo, n, operands[0], lda, info},
+          rewriter.getStringAttr(""),
+          /*operand_layouts=*/operandLayouts,
+          /*arg_attrs=*/nullptr,
+          /*res_attrs=*/nullptr,
+          /*output_operand_aliases=*/rewriter.getArrayAttr(aliases),
+          /*xla_side_effect_free=*/rewriter.getUnitAttr());
+    };
 
     // replace enzymexla.lapack.potrf with the jit_call
-    rewriter.replaceAllUsesWith(op.getResult(0), jit_call_op.getResult(0));
+    auto results =
+        createBatchedJITCall(rewriter, op, batchShape, input, createCall);
+    rewriter.replaceAllUsesWith(op.getResult(0), results[0]);
     // `info` comes back as a LAPACK int, which can differ from the op's type
-    auto infoResult = stablehlo::ConvertOp::create(rewriter, op.getLoc(),
-                                                   op.getResult(1).getType(),
-                                                   jit_call_op.getResult(1));
+    auto infoResult = stablehlo::ConvertOp::create(
+        rewriter, op.getLoc(), op.getResult(1).getType(), results[1]);
     rewriter.replaceAllUsesWith(op.getResult(1), infoResult);
     rewriter.eraseOp(op);
 
