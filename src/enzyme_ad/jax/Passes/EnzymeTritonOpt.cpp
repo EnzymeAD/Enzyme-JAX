@@ -1468,13 +1468,14 @@ private:
   bool fp32AtomicFtz, cudaAtomicAdd;
 };
 
-// Replay one load, its address and mask, and the original tile conversion.
+// Replay an input load, an optional scalar shift, and their conversions.
 // A loop-carried scalar is usable only with a matching reverse reload.
 // In a matched pair of guarded loops the source block is also available.
 // Other loop-carried values, reads and control flow invalidate replay.
 static bool collectRecipe(Value value, scf::ForOp loop, Operation *source,
                           llvm::SetVector<Operation *> &recipe,
-                          const IRMapping *available = nullptr) {
+                          const IRMapping *available = nullptr,
+                          tt::LoadOp shift = {}) {
   if ((available && available->contains(value)) ||
       value == loop.getInductionVar() || loop.isDefinedOutsideOfLoop(value))
     return true;
@@ -1484,17 +1485,16 @@ static bool collectRecipe(Value value, scf::ForOp loop, Operation *source,
     return false;
   if (recipe.contains(op))
     return true;
-  if (op != source &&
-      !(available &&
-        isa<arith::SubFOp, arith::CmpFOp, arith::SelectOp, arith::ExtFOp>(
-            op)) &&
+  if (op != source && op != shift &&
+      !(available && isa<arith::SubFOp, arith::CmpFOp, arith::SelectOp>(op)) &&
       !isa<arith::ConstantOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
            arith::CmpIOp, arith::AndIOp, arith::OrIOp, arith::ExtSIOp,
-           arith::MulFOp, arith::TruncFOp, tt::AddPtrOp, tt::MakeRangeOp,
-           tt::SplatOp, tt::ExpandDimsOp, tt::BroadcastOp, tt::TransOp>(op))
+           arith::MulFOp, arith::ExtFOp, arith::TruncFOp, tt::AddPtrOp,
+           tt::MakeRangeOp, tt::SplatOp, tt::ExpandDimsOp, tt::BroadcastOp,
+           tt::TransOp>(op))
     return false;
   for (Value operand : op->getOperands())
-    if (!collectRecipe(operand, loop, source, recipe, available))
+    if (!collectRecipe(operand, loop, source, recipe, available, shift))
       return false;
   recipe.insert(op);
   return true;
@@ -1930,7 +1930,7 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
     bool guarded = store->getBlock() != forward.getBody();
     Value saved = store->getOperand(0);
     Value tile = saved;
-    bool centered = false;
+    tt::SplatOp center;
     // A recurrent kernel can save expand_dims(load(q[i]) * scale).
     // Trace the input tile, keeping a scalar shift separate. Replay operations
     // (including any rounding) in the same order as the primal.
@@ -1942,12 +1942,14 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
           return failure();
         tile = lhs ? mul.getRhs() : mul.getLhs();
       } else if (auto sub = dyn_cast<arith::SubFOp>(op)) {
-        if (centered || !sub.getRhs().getDefiningOp<tt::SplatOp>())
+        if (center)
           return failure();
-        centered = true;
+        center = sub.getRhs().getDefiningOp<tt::SplatOp>();
+        if (!center)
+          return failure();
         tile = sub.getLhs();
-      } else if (isa<tt::TransOp, tt::ExpandDimsOp, arith::TruncFOp>(op) ||
-                 (centered && isa<arith::ExtFOp>(op))) {
+      } else if (isa<tt::TransOp, tt::ExpandDimsOp, arith::TruncFOp,
+                     arith::ExtFOp>(op)) {
         tile = op->getOperand(0);
       } else {
         break;
@@ -1973,11 +1975,24 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
                                                  noaliasArgs))
       return failure();
     IRMapping mapping;
-    if (centered && !guarded)
+    if (center && !guarded)
       mapSavedScalars(*tape, mapping);
+    // A row may be centered on an independent immutable scalar load.
+    // Validate this second read separately, including all aliases. The
+    // recipe still has to prove its address and mask can be replayed.
+    tt::LoadOp shift;
+    if (center && !mapping.contains(center.getSrc()) &&
+        !forward.isDefinedOutsideOfLoop(center.getSrc())) {
+      shift = center.getSrc().getDefiningOp<tt::LoadOp>();
+      if (shift &&
+          (shift.getIsVolatile() || (shift.getMask() && !shift.getOther()) ||
+           !enzyme::triton_detail::isImmutableInput(shift.getPtr(), function,
+                                                    readonlyArgs, noaliasArgs)))
+        return failure();
+    }
     llvm::SetVector<Operation *> recipe;
     if (!collectRecipe(saved, forward, source, recipe,
-                       centered ? &mapping : nullptr))
+                       center ? &mapping : nullptr, shift))
       return failure();
 
     if (saveResiduals && !guarded)
