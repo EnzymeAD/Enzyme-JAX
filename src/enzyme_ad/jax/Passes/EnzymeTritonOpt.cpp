@@ -3466,9 +3466,54 @@ struct SchedulePrimalDot : OpRewritePattern<tt::DotOp> {
   }
 };
 
+// Reverse broadcasting can add the lanes in the primal's narrow precision
+// before widening the result for a shared FP32 gradient. Widen each term
+// instead. Do this only for the final sum into an explicit gradient buffer.
+struct WidenGradientSum : OpRewritePattern<arith::ExtFOp> {
+  const Options &options;
+  WidenGradientSum(MLIRContext *ctx, const Options &options)
+      : OpRewritePattern(ctx), options(options) {}
+
+  LogicalResult matchAndRewrite(arith::ExtFOp ext,
+                                PatternRewriter &b) const override {
+    if (!getElementTypeOrSelf(ext.getType()).isF32() ||
+        ext.getFastmath() != arith::FastMathFlags::fast || !ext->hasOneUse())
+      return failure();
+    auto atomic = dyn_cast<tt::AtomicRMWOp>(*ext->user_begin());
+    if (!atomic || atomic.getAtomicRmwOp() != tt::RMWOp::FADD ||
+        atomic.getVal() != ext || !atomic->use_empty())
+      return failure();
+    BlockArgument arg = kernelArgument(atomic.getPtr(), options.function);
+    if (!arg || !llvm::is_contained(options.gradientArgs, arg.getArgNumber()))
+      return failure();
+    auto sum = ext.getIn().getDefiningOp<tt::ReduceOp>();
+    if (!sum || !sum->hasOneUse() || sum.getNumOperands() != 1 ||
+        !enzyme::triton_detail::reduces<arith::AddFOp>(sum, sum.getOperand(0),
+                                                       sum.getAxis()))
+      return failure();
+    auto input = sum.getOperand(0);
+    auto ty = cast<RankedTensorType>(input.getType());
+    // A broadcast pullback often has a redundant sum(expand_dims(...))
+    // around the actual sum. Let FoldExpandedSum remove it first, even
+    // when visiting uses before definitions.
+    if (ty.getDimSize(sum.getAxis()) == 1)
+      return failure();
+    Type elt = ty.getElementType();
+    if (!elt.isBF16() && !elt.isF16())
+      return failure();
+    auto wide = ty.clone(b.getF32Type());
+    auto terms = arith::ExtFOp::create(b, ext.getLoc(), wide, input);
+    b.replaceOp(
+        ext, enzyme::triton_detail::sum(b, sum.getLoc(), terms, sum.getAxis()));
+    return success();
+  }
+};
+
 static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                             tt::FuncOp fn,
                                             const Options &options) {
+  if (options.widenGradientSums && !options.gradientArgs.empty())
+    patterns.add<WidenGradientSum>(patterns.getContext(), options);
   if (options.cudaAtomicAdd) {
     patterns.add<CountPredicates>(patterns.getContext());
     if (!options.gradientArgs.empty())
@@ -3759,6 +3804,7 @@ struct EnzymeTritonOptPass final
     options.noaliasArgs.assign(noaliasArgs.begin(), noaliasArgs.end());
     options.reuseSavedLSE = reuseSavedLSE;
     options.reuseSavedRsqrt = reuseSavedRsqrt;
+    options.widenGradientSums = widenGradientSums;
     options.savedOutputArgs.assign(savedOutputArgs.begin(),
                                    savedOutputArgs.end());
     options.gradientArgs.assign(gradientArgs.begin(), gradientArgs.end());

@@ -1863,6 +1863,10 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     in place of the reciprocal variance in a fast-math pullback. This
     assumes finite positive variances and permits different rounding.
 
+    With widen-gradient-sums, accumulate narrow lane contributions in
+    FP32 before adding them to a shared FP32 gradient. This permits
+    different rounding of the derivative.
+
     With reuse-saved-lse, use an available FP32 log-sum-exp as the
     normalization shift in a matched softmax gradient. Keep the sum to
     compensate for rounding in the saved output. Like detach-softmax-shift,
@@ -2078,6 +2082,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
                "Disjoint write-only primal outputs already held by the caller">,
     Option<"reuseSavedRsqrt", "reuse-saved-rsqrt", "bool", "false",
            "Use a saved FP32 rsqrt to evaluate its fast-math derivative">,
+    Option<"widenGradientSums", "widen-gradient-sums", "bool", "false",
+           "Widen FP16 or BF16 reductions into FP32 gradient atomics">,
     Option<"reuseSavedLSE", "reuse-saved-lse", "bool", "false",
            "Recenter normalized FP32 exponential gradients on a saved log-sum-exp">,
     ListOption<"gradientArgs", "gradient-args", "int64_t",
