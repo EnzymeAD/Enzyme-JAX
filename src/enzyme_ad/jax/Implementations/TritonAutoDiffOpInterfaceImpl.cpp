@@ -30,6 +30,7 @@
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/Support/MathExtras.h"
 
 #include <optional>
@@ -751,6 +752,48 @@ struct MemoryRev : ReverseAutoDiffOpInterface::ExternalModel<
   }
 };
 
+// TTG barriers order memory without an SSA data dependence. Conservatively
+// model their memory effects so the reverse pass cannot classify the
+// synchronization as a read-only operation with inactive results.
+struct BarrierEffects
+    : MemoryEffectOpInterface::ExternalModel<BarrierEffects,
+                                             triton::gpu::BarrierOp> {
+  void
+  getEffects(Operation *,
+             SmallVectorImpl<MemoryEffects::EffectInstance> &effects) const {
+    effects.emplace_back(MemoryEffects::Read::get());
+    effects.emplace_back(MemoryEffects::Write::get());
+  }
+};
+
+// A store becomes a read and a read may accumulate into another warp's
+// shadow. Separate those accesses at the corresponding reverse boundary.
+struct BarrierRev
+    : ReverseAutoDiffOpInterface::ExternalModel<BarrierRev,
+                                                triton::gpu::BarrierOp> {
+  SmallVector<Value> cacheValues(Operation *, MGradientUtilsReverse *) const {
+    return {};
+  }
+  LogicalResult createShadowValues(Operation *, OpBuilder &,
+                                   MGradientUtilsReverse *) const {
+    return success();
+  }
+  LogicalResult createReverseModeAdjoint(Operation *orig, OpBuilder &b,
+                                         MGradientUtilsReverse *,
+                                         SmallVector<Value>) const {
+    auto barrier = cast<triton::gpu::BarrierOp>(orig);
+    using Space = triton::gpu::AddrSpace;
+    auto spaces = barrier.getAddrSpace();
+    if (barrier.hasGlobalRead() || barrier.hasGlobalWrite())
+      spaces = spaces | Space::GlobalRead | Space::GlobalWrite;
+    if (barrier.hasTensorRead() || barrier.hasTensorWrite())
+      spaces = spaces | Space::TensorRead | Space::TensorWrite;
+    triton::gpu::BarrierOp::create(b, orig->getLoc(), spaces,
+                                   barrier.getScope());
+    return success();
+  }
+};
+
 struct GatherRev
     : ReverseAutoDiffOpInterface::ExternalModel<GatherRev, triton::GatherOp> {
   LogicalResult createShadowValues(Operation *op, OpBuilder &b,
@@ -1307,6 +1350,11 @@ void mlir::enzyme::registerTritonDialectAutoDiffInterface(
                                       NormalizationRev<LogSoftmaxOp>>(*context);
         StableSigmoidOp::attachInterface<NormalizationFwd<StableSigmoidOp>,
                                          NormalizationRev<StableSigmoidOp>>(
+            *context);
+      });
+  registry.addExtension(
+      +[](MLIRContext *context, triton::gpu::TritonGPUDialect *) {
+        triton::gpu::BarrierOp::attachInterface<BarrierEffects, BarrierRev>(
             *context);
       });
   registry.addExtension(+[](MLIRContext *context, triton::TritonDialect *) {
