@@ -1,4 +1,4 @@
-//===- DetachAttentionShift.cpp - Online attention JVPs -------------------===//
+//===- DetachAttentionShift.cpp - Online attention derivatives ------------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -10,6 +10,7 @@
 #include "Enzyme/MLIR/Dialect/Ops.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Matchers.h"
 #include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
 #include "src/enzyme_ad/jax/Implementations/TritonReductionUtils.h"
@@ -93,6 +94,27 @@ static std::optional<State> matchLoops(scf::YieldOp yield, State in, State out,
   return std::nullopt;
 }
 
+// A masked query can substitute a constant denominator on lanes that
+// are never stored. Check the store itself. Sharing the denominator
+// predicate with a score load is not enough to hide the quotient or LSE.
+static bool storedOnRows(Value value, Value active) {
+  if (!value.hasOneUse())
+    return false;
+  auto store = dyn_cast<tt::StoreOp>(*value.getUsers().begin());
+  if (!store || store.getValue() != value || !store.getMask())
+    return false;
+  auto covers = [&](Value mask) {
+    if (mask == active)
+      return true;
+    unsigned axis;
+    return unbroadcast(mask, axis, /*exclusive=*/false) == active && axis == 1;
+  };
+  Value mask = store.getMask();
+  if (auto both = mask.getDefiningOp<arith::AndIOp>())
+    return covers(mask) || covers(both.getLhs()) || covers(both.getRhs());
+  return covers(mask);
+}
+
 // Accept numerator / mass or numerator * (1 / mass), and optionally
 // peak + log(mass). Both expressions are invariant to the same shift.
 static bool matchOutputs(State s, bool base2) {
@@ -127,19 +149,30 @@ static bool matchOutputs(State s, bool base2) {
     mass = inv.getRhs();
   }
 
+  Value active;
   if (mass != s.mass) {
-    // Empty sparse rows can substitute 1 for a zero denominator.
     auto safe = mass.getDefiningOp<arith::SelectOp>();
-    if (!safe || safe.getFalseValue() != s.mass ||
-        !matchPattern(safe.getTrueValue(), m_OneFloat()))
+    if (!safe)
       return false;
-    auto cmp = safe.getCondition().getDefiningOp<arith::CmpFOp>();
-    if (!cmp || cmp.getPredicate() != arith::CmpFPredicate::OEQ ||
-        cmp.getLhs() != s.mass || !matchPattern(cmp.getRhs(), m_PosZeroFloat()))
-      return false;
-    for (Operation *op : s.mass.getUsers())
-      if (op != safe && op != cmp && !primalStore(op, s.mass))
+    if (safe.getTrueValue() == s.mass) {
+      active = safe.getCondition();
+      if (!s.mass.hasOneUse() ||
+          !matchPattern(safe.getFalseValue(), m_OneFloat()) ||
+          !storedOnRows(user->getResult(0), active))
         return false;
+    } else {
+      // Empty sparse rows can substitute 1 for a zero denominator.
+      auto cmp = safe.getCondition().getDefiningOp<arith::CmpFOp>();
+      if (safe.getFalseValue() != s.mass ||
+          !matchPattern(safe.getTrueValue(), m_OneFloat()) || !cmp ||
+          cmp.getPredicate() != arith::CmpFPredicate::OEQ ||
+          cmp.getLhs() != s.mass ||
+          !matchPattern(cmp.getRhs(), m_PosZeroFloat()))
+        return false;
+      for (Operation *op : s.mass.getUsers())
+        if (op != safe && op != cmp && !primalStore(op, s.mass))
+          return false;
+    }
   }
   for (Operation *op : mass.getUsers()) {
     if (op == normalize || primalStore(op, mass))
@@ -149,37 +182,67 @@ static bool matchOutputs(State s, bool base2) {
       return false;
     lse = dyn_cast<arith::AddFOp>(*op->user_begin());
     if (!lse || lse.getRoundingmode() ||
+        (active && !storedOnRows(lse, active)) ||
         (lse.getLhs() != s.peak && lse.getRhs() != s.peak))
       return false;
   }
   return lse ? s.peak.hasOneUse() : s.peak.use_empty();
 }
 
+// A loop shorter than one tile has no peak recurrence between tiles.
+// On FP32 dots shrinking the tape can make a much larger tile fit a
+// shared-memory limit, increasing masked work and spills. Leave these
+// short loops to the original schedule.
+static bool partialTile(scf::YieldOp yield) {
+  auto loop = dyn_cast<scf::ForOp>(yield->getParentOp());
+  if (!loop || loop.getUnsignedCmp() ||
+      getConstantIntValue(loop.getLowerBound()) != 0)
+    return false;
+  auto step = getConstantIntValue(loop.getStep());
+  if (!step || *step <= 0)
+    return false;
+  auto small = [&](Value bound) {
+    auto n = getConstantIntValue(bound);
+    return n && *n < *step;
+  };
+  Value upper = loop.getUpperBound();
+  if (auto cap = upper.getDefiningOp<arith::MinSIOp>())
+    return small(cap.getLhs()) || small(cap.getRhs());
+  return small(upper);
+}
+
 // With p = exp(scores - m) and a = exp(old_m - m), the tile update is
 //   L = a * old_L + sum(p),   A = a * old_A + p @ V.
 // Every shift rescales A and L equally, so its derivative cancels in A/L
-// and in m + log(L). The same proof holds for base two. The probability
-// cast before the dot makes this a fast-math rewrite.
+// and in m + log(L). The same proof holds for base two. Rounding the
+// probability in or before the dot makes this a fast-math rewrite.
 struct DetachAttentionShift : OpRewritePattern<tt::DotOp> {
   using OpRewritePattern::OpRewritePattern;
 
   LogicalResult matchAndRewrite(tt::DotOp dot,
                                 PatternRewriter &b) const override {
     auto type = dot.getType();
-    auto narrow = dot.getA().getDefiningOp<arith::TruncFOp>();
     auto accum = dot.getC().getDefiningOp<arith::MulFOp>();
     if (type.getRank() != 2 || type.getEncoding() || !type.hasStaticShape() ||
-        !type.getElementType().isF32() || !dot->hasOneUse() || !narrow ||
-        !narrow->hasOneUse() || narrow.getRoundingmode() || !accum ||
+        !type.getElementType().isF32() || !dot->hasOneUse() || !accum ||
         !accum->hasOneUse() || accum.getRoundingmode())
       return failure();
+    Value weights = dot.getA();
     auto elem = dot.getA().getType().getElementType();
-    if (!elem.isF16() && !elem.isBF16())
+    if (elem.isF16() || elem.isBF16()) {
+      auto narrow = weights.getDefiningOp<arith::TruncFOp>();
+      if (!narrow || !narrow->hasOneUse() || narrow.getRoundingmode())
+        return failure();
+      weights = narrow.getIn();
+    } else if (!elem.isF32() ||
+               (dot.getInputPrecision() != tt::InputPrecision::IEEE &&
+                dot.getInputPrecision() != tt::InputPrecision::TF32x3)) {
       return failure();
+    }
     auto yield = dyn_cast<scf::YieldOp>(*dot->user_begin());
-    Value weights = narrow.getIn();
     Operation *exp = weights.getDefiningOp();
-    if (!yield || !isa_and_nonnull<math::ExpOp, math::Exp2Op>(exp) ||
+    if (!yield || (elem.isF32() && partialTile(yield)) ||
+        !isa_and_nonnull<math::ExpOp, math::Exp2Op>(exp) ||
         !llvm::hasNItems(weights.getUses(), 2) ||
         !getElementTypeOrSelf(weights.getType()).isF32())
       return failure();
@@ -250,8 +313,8 @@ struct DetachAttentionShift : OpRewritePattern<tt::DotOp> {
     if (!final || !matchOutputs(*final, isa<math::Exp2Op>(exp)))
       return failure();
 
-    // Break the tangent recurrence at its source. Stopping only the two
-    // shifts leaves a dead maximum tangent carried around scf.while.
+    // Detach at the source. Stopping only the two shifted arguments can
+    // leave a dead maximum tangent carried around scf.while.
     b.setInsertionPointAfter(merge);
     auto detached = enzyme::IgnoreDerivativesOp::create(b, merge.getLoc(),
                                                         peak.getType(), peak);

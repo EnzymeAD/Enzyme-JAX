@@ -2071,13 +2071,16 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     a positive width and a positive stabilized mean square. Factoring
     and reassociation can change both primal and tangent rounding.
 
-    Before forward AD, detach-attention-shift recognizes a running
+    Before AD, detach-attention-shift recognizes a running
     weighted sum and mass with a common exponential rescale. Skip the
     shift derivative only in their quotient and optional log-sum-exp.
     A direct store of the mass must be through a write-only argument
     marked enzymexla_tt_ext.primal_only = 1 : i32. This requires a finite
     score per row in the first tile unless empty rows are guarded.
-    Rounding the weights before the dot can change tangent rounding.
+    A masked query can replace its denominator by one if both the
+    quotient and the optional log-sum-exp are stored only on active rows.
+    Support FP16 or BF16 weights and FP32 IEEE or TF32x3 value dots.
+    Rounding the weights or the dot can affect the derivative.
 
     Before forward AD, expand-padded-dots can replace a zero-padded FP32
     dot with up to four outer products. Both loads must mask the same
@@ -2162,7 +2165,7 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     Option<"simplifyRmsJvp", "simplify-rms-jvp", "bool", "false",
            "Simplify widened FP64 RMS normalization after forward AD">,
     Option<"detachAttentionShift", "detach-attention-shift", "bool", "false",
-           "Detach cancelling shifts in normalized online attention before forward AD">,
+           "Detach cancelling shifts in normalized online attention before AD">,
     Option<"foldZeroSumProjections", "fold-zero-sum-projections", "bool", "false",
            "Fold normalization corrections on zero-sum probability differences">,
     Option<"cachePrimalExp", "cache-primal-exp", "bool", "false",
