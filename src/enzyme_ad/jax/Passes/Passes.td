@@ -2064,7 +2064,9 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
 
     Before AD, optionally detach the common maximum of a finite softmax
     or log-softmax along the normalization axis. In FP32 log-sum-exp,
-    detach the cancelling uses of the maximum together. For an online
+    detach the cancelling uses of the maximum together. This includes
+    elementwise FP32 and FP64 addition trees that mirror a tree of maxima.
+    A guarded shift can replace a -inf maximum with zero. For an online
     normalization starting at (-inf, 0), include the rescaling of the
     previous sum. The partial sums must not escape. Keep the empty-row
     guards and unrelated uses of the maximum. An unguarded row-wise

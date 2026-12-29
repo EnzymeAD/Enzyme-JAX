@@ -2705,6 +2705,75 @@ struct LogSumExp {
   }
 };
 
+// A small log-sum-exp can be expressed entirely with elementwise
+// operations. Require the tree of additions to mirror the maxima, with
+// one centered exponential per input. This also covers unreachable
+// states whose -inf maximum is replaced by zero before subtraction.
+struct DetachElementwiseLogSumExp : OpRewritePattern<arith::AddFOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::AddFOp add,
+                                PatternRewriter &rewriter) const override {
+    Type elem = getElementTypeOrSelf(add.getType());
+    if ((!elem.isF32() && !elem.isF64()) || add.getRoundingmode())
+      return failure();
+    unsigned m =
+        isa_and_nonnull<math::LogOp, math::Log2Op>(add.getLhs().getDefiningOp())
+            ? 1
+            : 0;
+    auto *log = add.getOperand(1 - m).getDefiningOp();
+    if (!isa_and_nonnull<math::LogOp, math::Log2Op>(log) || !log->hasOneUse())
+      return failure();
+    Value shift = add.getOperand(m);
+    Value peak = shift;
+    if (auto safe = shift.getDefiningOp<arith::SelectOp>()) {
+      peak = safe.getFalseValue();
+      auto cmp = safe.getCondition().getDefiningOp<arith::CmpFOp>();
+      if (!matchPattern(safe.getTrueValue(), m_PosZeroFloat()) || !cmp ||
+          cmp.getPredicate() != arith::CmpFPredicate::OEQ ||
+          cmp.getLhs() != peak || !matchPattern(cmp.getRhs(), m_NegInfFloat()))
+        return failure();
+    }
+    if (!peak.getDefiningOp<arith::MaxNumFOp>())
+      return failure();
+
+    SmallVector<std::pair<Value, Value>> work{{peak, log->getOperand(0)}};
+    SmallVector<arith::SubFOp> terms;
+    while (!work.empty()) {
+      auto [input, sum] = work.pop_back_val();
+      if (!sum.hasOneUse())
+        return failure();
+      if (auto part = sum.getDefiningOp<arith::AddFOp>()) {
+        auto maximum = input.getDefiningOp<arith::MaxNumFOp>();
+        if (!maximum || part.getRoundingmode())
+          return failure();
+        work.emplace_back(maximum.getLhs(), part.getLhs());
+        work.emplace_back(maximum.getRhs(), part.getRhs());
+        continue;
+      }
+      auto *exp = sum.getDefiningOp();
+      if (!(isa<math::LogOp>(log) ? isa_and_nonnull<math::ExpOp>(exp)
+                                  : isa_and_nonnull<math::Exp2Op>(exp)))
+        return failure();
+      auto sub = exp->getOperand(0).getDefiningOp<arith::SubFOp>();
+      if (!sub || !sub->hasOneUse() || sub.getRoundingmode() ||
+          sub.getLhs() != input || sub.getRhs() != shift)
+        return failure();
+      terms.push_back(sub);
+    }
+    if (terms.size() < 2)
+      return failure();
+    // Keep the derivative on any separate use of the maximum.
+    rewriter.setInsertionPointAfter(shift.getDefiningOp());
+    Value detached = enzyme::IgnoreDerivativesOp::create(
+        rewriter, add.getLoc(), shift.getType(), shift);
+    for (auto term : terms)
+      rewriter.modifyOpInPlace(term, [&] { term.setOperand(1, detached); });
+    rewriter.modifyOpInPlace(add, [&] { add.setOperand(m, detached); });
+    return success();
+  }
+};
+
 // A local log-sum-exp can feed a larger recurrence. Each finite row
 // normalizes independently, even if the input logits also escape.
 struct DetachLocalLogSumExp : OpRewritePattern<arith::AddFOp> {
@@ -2987,7 +3056,8 @@ void addFoldExpandedSum(RewritePatternSet &patterns, PatternBenefit benefit) {
 }
 void addDetachSoftmaxShift(RewritePatternSet &patterns,
                            PatternBenefit benefit) {
-  patterns.add<DetachSoftmaxShift, DetachLocalLogSumExp, DetachSelectedLogProbs,
+  patterns.add<DetachSoftmaxShift, DetachLocalLogSumExp,
+               DetachElementwiseLogSumExp, DetachSelectedLogProbs,
                DetachGuardedLogSumExp, DetachOnlineLogSumExp, RecognizeSigmoid,
                RecognizeStableSigmoid, RecognizeSelectedSigmoid>(
       patterns.getContext(), benefit);
