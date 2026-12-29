@@ -1859,6 +1859,11 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     these buffers. An exact unmasked single writer can also supply a
     primal value to the adjoint. The normal derivative ABI is unchanged.
 
+    lower-saved-values is a post-AD operation. A frontend can mark
+    an available value with a pure __enzyme_triton_saved_value call.
+    Differentiate the first operand and use the equivalent second
+    operand for the primal result after differentiation.
+
     With reuse-saved-rsqrt, use a saved FP32 reciprocal square root
     in place of the reciprocal variance in a fast-math pullback. This
     assumes finite positive variances and permits different rounding.
@@ -2080,6 +2085,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
                "Disjoint pointer arguments to analyze for immutable replay">,
     ListOption<"savedOutputArgs", "saved-output-args", "int64_t",
                "Disjoint write-only primal outputs already held by the caller">,
+    Option<"lowerSavedValues", "lower-saved-values", "bool", "false",
+           "Substitute available primal values after reverse differentiation">,
     Option<"reuseSavedRsqrt", "reuse-saved-rsqrt", "bool", "false",
            "Use a saved FP32 rsqrt to evaluate its fast-math derivative">,
     Option<"widenGradientSums", "widen-gradient-sums", "bool", "false",

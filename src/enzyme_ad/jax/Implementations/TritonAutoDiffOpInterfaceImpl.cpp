@@ -471,6 +471,17 @@ struct ExternElementwiseRev
                                          MGradientUtilsReverse *g,
                                          SmallVector<Value> caches) const {
     auto op = cast<triton::ExternElementwiseOp>(orig);
+    // Only the original expression contributes to the derivative.
+    // Keep the first operand live until its adjoint has been constructed.
+    if (triton_detail::isSavedValue(op)) {
+      if (!g->isConstantValue(op.getResult())) {
+        Value seed = g->diffe(op.getResult(), b);
+        g->zeroDiffe(op.getResult(), b);
+        if (!g->isConstantValue(op.getOperand(0)))
+          g->addToDiffe(op.getOperand(0), seed, b);
+      }
+      return success();
+    }
     if (!triton_detail::hasLibdeviceDerivative(op))
       return op.emitError("no reverse derivative for external function ")
              << op.getSymbol();

@@ -3617,10 +3617,26 @@ struct LowerStopGradient : OpRewritePattern<tt::ExternElementwiseOp> {
   }
 };
 
+// The cotangent is routed to the original expression during AD. Only
+// now can we replace its primal uses and drop any redundant computation.
+struct LowerSavedValue : OpRewritePattern<tt::ExternElementwiseOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tt::ExternElementwiseOp op,
+                                PatternRewriter &b) const override {
+    if (!enzyme::triton_detail::isSavedValue(op))
+      return failure();
+    b.replaceOp(op, op.getOperand(1));
+    return success();
+  }
+};
+
 static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                             tt::FuncOp fn,
                                             const Options &options) {
   patterns.add<LowerStopGradient>(patterns.getContext());
+  if (options.lowerSavedValues)
+    patterns.add<LowerSavedValue>(patterns.getContext());
   if (options.widenGradientSums && !options.gradientArgs.empty())
     patterns.add<WidenGradientSum>(patterns.getContext(), options);
   if (options.cudaAtomicAdd) {
@@ -3868,6 +3884,8 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
   if (!options.readonlyArgs.empty())
     return module.emitError("readonly-args requires a function name");
 
+  if (options.lowerSavedValues)
+    return module.emitError("lower-saved-values requires a function name");
   if (!options.savedOutputArgs.empty())
     return module.emitError("saved-output-args requires a function name");
 
@@ -3911,6 +3929,7 @@ struct EnzymeTritonOptPass final
     options.function = function;
     options.readonlyArgs.assign(readonlyArgs.begin(), readonlyArgs.end());
     options.noaliasArgs.assign(noaliasArgs.begin(), noaliasArgs.end());
+    options.lowerSavedValues = lowerSavedValues;
     options.reuseSavedLSE = reuseSavedLSE;
     options.reuseSavedRsqrt = reuseSavedRsqrt;
     options.widenGradientSums = widenGradientSums;

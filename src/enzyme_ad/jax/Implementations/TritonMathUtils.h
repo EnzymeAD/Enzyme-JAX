@@ -28,6 +28,10 @@ inline bool isValueMarker(triton::ExternElementwiseOp call, StringRef name,
                       [=](Type t) { return t == type; });
 }
 
+inline bool isSavedValue(triton::ExternElementwiseOp call) {
+  return isValueMarker(call, "__enzyme_triton_saved_value", 2);
+}
+
 // Only the standard pure, unary FP32 declarations have these derivatives.
 // An external library may provide a function of its own with the same name.
 inline bool hasLibdeviceDerivative(Operation *op) {
