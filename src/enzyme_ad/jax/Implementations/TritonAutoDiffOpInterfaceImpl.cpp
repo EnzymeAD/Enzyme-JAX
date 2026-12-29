@@ -669,14 +669,19 @@ struct MemoryRev : ReverseAutoDiffOpInterface::ExternalModel<
       Value input = orig->getOperand(1);
       Value z = zero(b, loc, input.getType());
       Value grad;
+      auto address = [](Operation *op) {
+        return triton_detail::isAddressOp(op) ||
+               (Descriptor && isa<triton::MakeTensorDescOp>(op));
+      };
+      bool clear = !g->shadowClearElidable(orig, orig->getOperand(0), address);
       if constexpr (Descriptor) {
-        grad = triton::DescriptorLoadOp::create(b, loc, input.getType(), ptr,
-                                                indices,
-                                                /*cachePolicy=*/Attribute());
-        triton::DescriptorStoreOp::create(b, loc, ptr, z, indices);
+        if (!g->isConstantValue(input))
+          grad = triton::DescriptorLoadOp::create(b, loc, input.getType(), ptr,
+                                                  indices,
+                                                  /*cachePolicy=*/Attribute());
+        if (clear)
+          triton::DescriptorStoreOp::create(b, loc, ptr, z, indices);
       } else {
-        bool clear = !g->shadowClearElidable(orig, orig->getOperand(0),
-                                             triton_detail::isAddressOp);
         if (!g->isConstantValue(input)) {
           grad = triton::LoadOp::create(b, loc, ptr, mask, mask ? z : Value());
           // A layout may replicate a seed across warps. Every reader must
@@ -701,7 +706,24 @@ struct MemoryRev : ReverseAutoDiffOpInterface::ExternalModel<
       if (!g->isConstantValue(input))
         g->addToDiffe(input, grad, b);
 
-      if constexpr (!Descriptor) {
+      if constexpr (Descriptor) {
+        // Only a device descriptor exposes a pointer argument. A read
+        // through any other view of that argument needs the primal store.
+        auto desc =
+            orig->getOperand(0).getDefiningOp<triton::MakeTensorDescOp>();
+        if (desc) {
+          Value root = triton_detail::pointerRoot(desc.getBase());
+          auto writeOnly = [](Operation *op) {
+            return isa<triton::MakeTensorDescOp>(op) &&
+                   llvm::all_of(op->getUsers(), [](Operation *use) {
+                     return isa<triton::DescriptorStoreOp>(use);
+                   });
+          };
+          if (g->primalStoreElidable(root) &&
+              !triton_detail::findInvalidUse(root, writeOnly))
+            g->erase(g->getNewFromOriginal(orig));
+        }
+      } else {
         // Activity belongs to the original argument, even for a tile of
         // pointers. A readback or escape can still need the primal store.
         Value root = triton_detail::pointerRoot(orig->getOperand(0));
