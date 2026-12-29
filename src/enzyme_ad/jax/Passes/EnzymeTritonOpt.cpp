@@ -324,6 +324,12 @@ static bool hasOnlyKnownAccesses(tt::FuncOp fn, bool checkLoads) {
     }
     if (isa<memref::StoreOp, enzyme::StoreOp, memref::DeallocOp>(op)) {
       Value buffer = op->getOperand(isa<memref::DeallocOp>(op) ? 0 : 1);
+      // Nested loops store their derivative cache through rank-reduced
+      // views. A subview of a local allocation cannot alias a caller's
+      // buffer. Only accept an actual allocation as the deallocation base.
+      if (!isa<memref::DeallocOp>(op))
+        while (auto view = buffer.getDefiningOp<memref::SubViewOp>())
+          buffer = view.getSource();
       return buffer.getDefiningOp<memref::AllocOp>() ? WalkResult::advance()
                                                      : WalkResult::interrupt();
     }

@@ -1,6 +1,7 @@
 // REQUIRES: triton
 // RUN: enzymexlamlir-opt %s --lower-enzyme-triton --canonicalize | FileCheck %s --implicit-check-not=memref. --implicit-check-not=arith.index_cast
 // RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=nested outfn=rev argTys=enzyme_dup,enzyme_dup,enzyme_const,enzyme_const mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --lower-enzyme-triton --canonicalize | FileCheck %s --check-prefix=AD --implicit-check-not=memref. --implicit-check-not=enzyme.load --implicit-check-not=enzyme.store --implicit-check-not=arith.index_cast
+// RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=nested outfn=rev argTys=enzyme_dup,enzyme_dup,enzyme_const,enzyme_const mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt="function=rev noalias-args=2 saved-output-args=2" | FileCheck %s --check-prefix=SAVED
 
 // The two views select (1, 2, 1 + 2*j). A direct access to the same
 // coordinates must produce the same address, including the slot stride.
@@ -70,3 +71,16 @@ tt.func @nested(%x: !tt.ptr<f32>, %out: !tt.ptr<f32>, %m: i32, %n: i32) {
 // AD: tt.addptr %[[T]],
 // AD: tt.load
 // AD: math.cos
+
+// The write through a view of a private cache cannot alias the saved
+// primal. Keep the cache and the seed clear, drop the primal store.
+// SAVED-LABEL: tt.func private @rev(
+// SAVED: %[[VIEW:.*]] = memref.subview
+// SAVED: enzyme.store {{.*}}, %[[VIEW]]
+// SAVED-NOT: tt.splat %arg2
+// SAVED: tt.splat %arg3
+// SAVED-NOT: tt.store
+// SAVED: tt.load
+// SAVED: tt.store
+// SAVED-NOT: tt.store
+// SAVED: tt.return

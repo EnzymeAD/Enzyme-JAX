@@ -38,3 +38,15 @@ tt.func @reverse(%y: !tt.ptr<i1>) {
   tt.store %y, %bit : !tt.ptr<i1>
   tt.return
 }
+
+// -----
+
+// A view of a caller-supplied memref could overlap the saved output.
+// expected-error@+1 {{saved-output-args requires known pointer accesses}}
+tt.func @reverse(%y: !tt.ptr<f32>, %buffer: memref<2x4xf32>, %x: f32) {
+  %zero = arith.constant 0 : index
+  %row = memref.subview %buffer[0, 0] [1, 4] [1, 1] : memref<2x4xf32> to memref<4xf32, strided<[1]>>
+  memref.store %x, %row[%zero] : memref<4xf32, strided<[1]>>
+  tt.store %y, %x : !tt.ptr<f32>
+  tt.return
+}
