@@ -764,10 +764,12 @@ struct GatherRev
            !g->isConstantValue(op.getSrc());
   }
 
-  // A cyclic shift of a full vector is a permutation. Match
-  // (arange(0, n) + offset) % n, including (i + n - k) % n.
-  // Compute the offset in i32 modular arithmetic just like the indices.
-  static std::optional<uint32_t> inverseRotation(triton::GatherOp op) {
+  struct Shift {
+    uint32_t amount;
+    bool clamped;
+  };
+
+  static std::optional<Shift> inverseShift(triton::GatherOp op) {
     auto type = op.getIndices().getType();
     if (type.getRank() != 1 || !type.getElementType().isInteger(32) ||
         type.getShape() != op.getSrc().getType().getShape())
@@ -775,10 +777,29 @@ struct GatherRev
     int64_t n = type.getDimSize(0);
     if (n < 2 || n > INT32_MAX || !llvm::isPowerOf2_64(n))
       return std::nullopt;
+    auto fullRange = [n](Value v) {
+      auto range = v.getDefiningOp<triton::MakeRangeOp>();
+      return range && range.getStart() == 0 && range.getEnd() == n;
+    };
+    APInt c;
+    // max(i - k, 0) maps lanes 0 through k to the same source.
+    if (auto clamp = op.getIndices().getDefiningOp<arith::MaxSIOp>()) {
+      Value diff = clamp.getLhs(), lower = clamp.getRhs();
+      if (matchPattern(diff, m_Zero()))
+        std::swap(diff, lower);
+      auto sub = diff.getDefiningOp<arith::SubIOp>();
+      if (!matchPattern(lower, m_Zero()) || !sub || !fullRange(sub.getLhs()) ||
+          !matchPattern(sub.getRhs(), m_ConstantInt(&c)) || c.uge(n))
+        return std::nullopt;
+      return Shift{static_cast<uint32_t>(c.getZExtValue()), true};
+    }
+
+    // A cyclic shift of a full vector is a permutation. Match
+    // (arange(0, n) + offset) % n, including (i + n - k) % n.
+    // Compute the offset in i32 modular arithmetic just like the indices.
     Operation *wrap = op.getIndices().getDefiningOp();
     if (!isa_and_nonnull<arith::RemSIOp, arith::RemUIOp, arith::AndIOp>(wrap))
       return std::nullopt;
-    APInt c;
     if (!matchPattern(wrap->getOperand(1), m_ConstantInt(&c)) ||
         c.getSExtValue() != (isa<arith::AndIOp>(wrap) ? n - 1 : n))
       return std::nullopt;
@@ -796,20 +817,19 @@ struct GatherRev
         offset -= c.getZExtValue();
       v = def->getOperand(0);
     }
-    auto range = v.getDefiningOp<triton::MakeRangeOp>();
-    if (!range || range.getStart() != 0 || range.getEnd() != n)
+    if (!fullRange(v))
       return std::nullopt;
     // A signed remainder can be negative. Every dividend must be
     // nonnegative, including the last lane after i32 addition.
     if (isa<arith::RemSIOp>(wrap) && offset > INT32_MAX - (n - 1))
       return std::nullopt;
-    return -offset & (n - 1);
+    return Shift{-offset & static_cast<uint32_t>(n - 1), false};
   }
 
   SmallVector<Value> cacheValues(Operation *orig,
                                  MGradientUtilsReverse *g) const {
     auto op = cast<triton::GatherOp>(orig);
-    if (!needsAdjoint(op, g) || inverseRotation(op))
+    if (!needsAdjoint(op, g) || inverseShift(op))
       return {};
     OpBuilder b(g->getNewFromOriginal(orig));
     return {g->initAndPushCache(g->getNewFromOriginal(op.getIndices()), b)};
@@ -834,19 +854,35 @@ struct GatherRev
     int64_t size = srcTy.getDimSize(axis);
     Value grad = g->diffe(op.getResult(), b);
     g->zeroDiffe(op.getResult(), b);
-    if (auto shift = inverseRotation(op)) {
-      // Each lane receives exactly one cotangent. Invert the shift
-      // without caching indices or reducing once per source lane.
-      if (*shift) {
+    if (auto shift = inverseShift(op)) {
+      // Undo the shift without caching indices or reducing once per lane.
+      if (shift->amount) {
         auto splat = [&](int32_t value) {
           return arith::ConstantOp::create(
               b, loc,
               DenseElementsAttr::get(idxTy, b.getI32IntegerAttr(value)));
         };
         Value lane = triton::MakeRangeOp::create(b, loc, idxTy, 0, size);
-        Value shifted = arith::AddIOp::create(b, loc, lane, splat(*shift));
+        Value k = splat(shift->amount);
+        Value shifted = arith::AddIOp::create(b, loc, lane, k);
         Value inverse = arith::AndIOp::create(b, loc, shifted, splat(size - 1));
-        grad = triton::GatherOp::create(b, loc, grad, inverse, axis);
+        Value incoming = triton::GatherOp::create(b, loc, grad, inverse, axis);
+        if (shift->clamped) {
+          // Only lane zero needs a sum. Use the same reduction as the
+          // generic scatter and discard the wrapped tail of the gather.
+          using Pred = arith::CmpIPredicate;
+          Value zeros = zero(b, loc, srcTy);
+          Value prefix = arith::CmpIOp::create(b, loc, Pred::ule, lane, k);
+          Value terms = arith::SelectOp::create(b, loc, prefix, grad, zeros);
+          Value total =
+              triton::SplatOp::create(b, loc, srcTy, sum(b, loc, terms, axis));
+          Value valid =
+              arith::CmpIOp::create(b, loc, Pred::ult, shifted, splat(size));
+          Value rest = arith::SelectOp::create(b, loc, valid, incoming, zeros);
+          Value first = arith::CmpIOp::create(b, loc, Pred::eq, lane, splat(0));
+          incoming = arith::SelectOp::create(b, loc, first, total, rest);
+        }
+        grad = incoming;
       }
       g->addToDiffe(op.getSrc(), grad, b);
       return success();
