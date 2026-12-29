@@ -35,6 +35,7 @@
 #include "src/enzyme_ad/jax/Passes/AssumedBounds.h"
 #include "src/enzyme_ad/jax/Passes/Passes.h"
 #include "src/enzyme_ad/jax/Utils.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -64,28 +65,106 @@ namespace enzyme {
 // they may share bytes, or they share none.
 enum class Match { Exact, Contains, Maybe, None };
 
-bool operator<(Value lhs, Value rhs) {
-  if (auto lhsBA = dyn_cast<BlockArgument>(lhs)) {
-    if (auto rhsBA = dyn_cast<BlockArgument>(rhs)) {
-      if (lhsBA.getOwner() != rhsBA.getOwner())
-        return lhsBA.getOwner() < rhsBA.getOwner();
-      else
-        return lhsBA.getArgNumber() < rhsBA.getArgNumber();
-    } else {
-      return true;
-    }
+static unsigned opIndexInBlock(mlir::Operation *op) {
+  if (!op->getBlock())
+    return 0;
+  unsigned idx = 0;
+  for (mlir::Operation &curr : *op->getBlock()) {
+    if (&curr == op)
+      return idx;
+    ++idx;
   }
-  auto lhsOR = cast<OpResult>(lhs);
-  if (auto rhsBA = dyn_cast<BlockArgument>(rhs)) {
-    return false;
-  } else {
-    auto rhsOR = cast<OpResult>(rhs);
-    if (lhsOR.getOwner() != rhsOR.getOwner())
-      return lhsOR.getOwner() < rhsOR.getOwner();
-    else
-      return lhsOR.getResultNumber() < rhsOR.getResultNumber();
-  }
+  return idx;
 }
+
+static unsigned blockIndexInRegion(mlir::Block *block) {
+  if (!block->getParent())
+    return 0;
+  unsigned idx = 0;
+  for (mlir::Block &curr : *block->getParent()) {
+    if (&curr == block)
+      return idx;
+    ++idx;
+  }
+  return idx;
+}
+
+static SmallVector<unsigned, 8> computeValueIRPath(mlir::Value val) {
+  SmallVector<unsigned, 8> path;
+  if (!val)
+    return path;
+
+  if (auto arg = dyn_cast<mlir::BlockArgument>(val)) {
+    path.push_back(arg.getArgNumber());
+    path.push_back(0);
+  } else {
+    auto res = cast<mlir::OpResult>(val);
+    path.push_back(res.getResultNumber());
+    path.push_back(opIndexInBlock(res.getOwner()));
+    path.push_back(1);
+  }
+
+  mlir::Block *curBlock = val.getParentBlock();
+  while (curBlock) {
+    path.push_back(blockIndexInRegion(curBlock));
+    mlir::Region *curRegion = curBlock->getParent();
+    if (!curRegion)
+      break;
+    path.push_back(curRegion->getRegionNumber());
+    mlir::Operation *parentOp = curRegion->getParentOp();
+    if (!parentOp)
+      break;
+    mlir::Block *parentBlock = parentOp->getBlock();
+    if (!parentBlock)
+      break;
+    path.push_back(opIndexInBlock(parentOp));
+    curBlock = parentBlock;
+  }
+
+  std::reverse(path.begin(), path.end());
+  return path;
+}
+
+static bool compareValuesDeterministic(mlir::Value lhs, mlir::Value rhs) {
+  if (lhs == rhs)
+    return false;
+  if (!lhs || !rhs)
+    return static_cast<bool>(rhs);
+  return computeValueIRPath(lhs) < computeValueIRPath(rhs);
+}
+
+static int compareAffineExprDeterministic(AffineExpr lhs, AffineExpr rhs) {
+  if (lhs == rhs)
+    return 0;
+  if (!lhs || !rhs)
+    return lhs ? 1 : -1;
+  if (lhs.getKind() != rhs.getKind())
+    return lhs.getKind() < rhs.getKind() ? -1 : 1;
+  if (auto l = dyn_cast<AffineConstantExpr>(lhs)) {
+    auto r = cast<AffineConstantExpr>(rhs);
+    if (l.getValue() != r.getValue())
+      return l.getValue() < r.getValue() ? -1 : 1;
+    return 0;
+  }
+  if (auto l = dyn_cast<AffineDimExpr>(lhs)) {
+    auto r = cast<AffineDimExpr>(rhs);
+    if (l.getPosition() != r.getPosition())
+      return l.getPosition() < r.getPosition() ? -1 : 1;
+    return 0;
+  }
+  if (auto l = dyn_cast<AffineSymbolExpr>(lhs)) {
+    auto r = cast<AffineSymbolExpr>(rhs);
+    if (l.getPosition() != r.getPosition())
+      return l.getPosition() < r.getPosition() ? -1 : 1;
+    return 0;
+  }
+  auto l = cast<AffineBinaryOpExpr>(lhs);
+  auto r = cast<AffineBinaryOpExpr>(rhs);
+  if (int cmp = compareAffineExprDeterministic(l.getLHS(), r.getLHS()))
+    return cmp;
+  return compareAffineExprDeterministic(l.getRHS(), r.getRHS());
+}
+
 class Offset {
 public:
   enum class Type { Value, Index, Affine } type;
@@ -200,21 +279,25 @@ public:
       switch (type) {
       case Offset::Type::Affine:
         if (aff == o.aff) {
+          if (dim.size() != o.dim.size())
+            return dim.size() < o.dim.size();
           for (auto pair : llvm::zip(dim, o.dim)) {
             if (std::get<0>(pair) != std::get<1>(pair))
-              return std::get<0>(pair).getAsOpaquePointer() <
-                     std::get<1>(pair).getAsOpaquePointer();
+              return compareValuesDeterministic(std::get<0>(pair),
+                                                std::get<1>(pair));
           }
+          if (sym.size() != o.sym.size())
+            return sym.size() < o.sym.size();
           for (auto pair : llvm::zip(sym, o.sym)) {
             if (std::get<0>(pair) != std::get<1>(pair))
-              return std::get<0>(pair).getAsOpaquePointer() <
-                     std::get<1>(pair).getAsOpaquePointer();
+              return compareValuesDeterministic(std::get<0>(pair),
+                                                std::get<1>(pair));
           }
           return false;
-        } else
-          return hash_value(aff) < hash_value(o.aff);
+        }
+        return compareAffineExprDeterministic(aff, o.aff) < 0;
       case Offset::Type::Value:
-        return val.getAsOpaquePointer() < o.val.getAsOpaquePointer();
+        return compareValuesDeterministic(val, o.val);
       case Offset::Type::Index:
         return idx < o.idx;
       default:
@@ -1509,9 +1592,9 @@ public:
       metaMap.opOperands[forOp] = forLastVal;
     metaMap.forBlocks[forOp.getBody()] = this;
   }
-  // Return true if this represents a full expression if all block argsare
-  // defined at start Append the list of blocks requiring definition to block.
-  bool definedWithArg(SmallPtrSetImpl<Block *> &block) {
+  // Return true if this represents a full expression if all block args are
+  // defined at start. Append the list of blocks requiring definition to block.
+  template <typename BlockSetT> bool definedWithArg(BlockSetT &block) {
     if (val)
       return true;
     if (overwritten)
@@ -2025,103 +2108,10 @@ void ReplacementHandler::replaceValue(Value orig, Value post) {
   }
 }
 
-struct Analyzer {
-
-  const std::set<Block *> &Good;
-  const std::set<Block *> &Bad;
-  const std::set<Block *> &Other;
-  std::set<Block *> Legal;
-  std::set<Block *> Illegal;
-  size_t depth;
-  Analyzer(const std::set<Block *> &Good, const std::set<Block *> &Bad,
-           const std::set<Block *> &Other, std::set<Block *> Legal,
-           std::set<Block *> Illegal, size_t depth = 0)
-      : Good(Good), Bad(Bad), Other(Other), Legal(Legal), Illegal(Illegal),
-        depth(depth) {}
-
-  void analyze() {
-    while (1) {
-      std::deque<Block *> todo(Other.begin(), Other.end());
-      todo.insert(todo.end(), Good.begin(), Good.end());
-      while (todo.size()) {
-        auto *block = todo.front();
-        todo.pop_front();
-        if (Legal.count(block) || Illegal.count(block))
-          continue;
-        bool currentlyLegal = !block->hasNoPredecessors();
-        for (auto *pred : block->getPredecessors()) {
-          if (Bad.count(pred)) {
-            assert(!Legal.count(block));
-            Illegal.insert(block);
-            currentlyLegal = false;
-            for (auto *succ : block->getSuccessors()) {
-              todo.push_back(succ);
-            }
-            break;
-          } else if (Good.count(pred) || Legal.count(pred)) {
-            continue;
-          } else if (Illegal.count(pred)) {
-            Illegal.insert(block);
-            currentlyLegal = false;
-            for (auto *succ : block->getSuccessors()) {
-              todo.push_back(succ);
-            }
-            break;
-          } else {
-            /*
-            if (!Other.count(pred)) {
-              pred->getParentOp()->dump();
-              pred->dump();
-              llvm::errs() << " - pred ptr: " << pred << "\n";
-            }
-            assert(Other.count(pred));
-            */
-            currentlyLegal = false;
-            break;
-          }
-        }
-        if (currentlyLegal) {
-          Legal.insert(block);
-          assert(!Illegal.count(block));
-          for (auto *succ : block->getSuccessors()) {
-            todo.push_back(succ);
-          }
-        }
-      }
-      bool changed = false;
-      for (auto *O : Other) {
-        if (Legal.count(O) || Illegal.count(O))
-          continue;
-        Analyzer AssumeLegal(Good, Bad, Other, Legal, Illegal, depth + 1);
-        AssumeLegal.Legal.insert(O);
-        AssumeLegal.analyze();
-        bool currentlyLegal = true;
-        for (auto *pred : O->getPredecessors()) {
-          if (!AssumeLegal.Legal.count(pred) && !AssumeLegal.Good.count(pred)) {
-            currentlyLegal = false;
-            break;
-          }
-        }
-        if (currentlyLegal) {
-          Legal.insert(AssumeLegal.Legal.begin(), AssumeLegal.Legal.end());
-          assert(!Illegal.count(O));
-          changed = true;
-          break;
-        } else {
-          Illegal.insert(O);
-          assert(!Legal.count(O));
-        }
-      }
-      if (!changed)
-        break;
-    }
-  }
-};
-
 // Remove block arguments if possible
 void removeRedundantBlockArgs(
     Value AI, Type elType,
-    std::map<Block *, BlockArgument> &blocksWithAddedArgs) {
+    llvm::MapVector<Block *, BlockArgument> &blocksWithAddedArgs) {
   std::deque<Block *> todo;
   for (auto &p : blocksWithAddedArgs)
     todo.push_back(p.first);
@@ -2647,13 +2637,13 @@ bool PolygeistMem2Reg::forwardStoreToLoad(
     SmallVectorImpl<Operation *> &loadOpsToErase, FunctionOrderInfo &orderInfo,
     SymbolTableCollection &symbolTables, DominanceInfo &domInfo) {
   bool changed = false;
-  std::set<mlir::Operation *> loadOps;
+  llvm::SetVector<mlir::Operation *> loadOps;
   // Transfers that read exactly one slot, which act as a load of it.
-  std::set<mlir::Operation *> transferLoads;
+  llvm::SetVector<mlir::Operation *> transferLoads;
   // Loads of a piece of the slot, and how far into it that piece lies.
   DenseMap<mlir::Operation *, uint64_t> containedLoads;
   mlir::Location loc = AI.getLoc();
-  std::set<mlir::Operation *> allStoreOps;
+  llvm::SetVector<mlir::Operation *> allStoreOps;
   // Copies reaching over the whole slot and more, and where in what they copy
   // the slot lies.
   DenseMap<mlir::Operation *, uint64_t> copiedAt;
@@ -3055,7 +3045,7 @@ bool PolygeistMem2Reg::forwardStoreToLoad(
         continue;
       if (!written(at, at + *size)) {
         undef(load);
-        loadOps.erase(load);
+        loadOps.remove(load);
         continue;
       }
       if (contained != containedLoads.end())
@@ -3086,7 +3076,7 @@ bool PolygeistMem2Reg::forwardStoreToLoad(
       ++it;
       continue;
     }
-    allStoreOps.erase(it->first);
+    allStoreOps.remove(it->first);
     AliasingStoreOperations.insert(it->first);
     storedAt.erase(it++);
   }
@@ -3231,7 +3221,7 @@ bool PolygeistMem2Reg::forwardStoreToLoad(
   SmallVector<std::pair<Value, ValueOrPlaceholder *>> &replaceableValues =
       metaMap.replaceableValues;
 
-  std::map<Block *, BlockArgument> blocksWithAddedArgs;
+  llvm::MapVector<Block *, BlockArgument> blocksWithAddedArgs;
 
   auto *emptyValue = metaMap.get(nullptr);
 
@@ -3257,7 +3247,7 @@ bool PolygeistMem2Reg::forwardStoreToLoad(
     assert(orig.getType() == elType ||
            containedLoads.count(orig.getDefiningOp()));
     if (replacement->overwritten) {
-      loadOps.erase(orig.getDefiningOp());
+      loadOps.remove(orig.getDefiningOp());
       return metaMap.get(orig);
     } else if (replacement->val) {
       changed = true;
@@ -3268,11 +3258,11 @@ bool PolygeistMem2Reg::forwardStoreToLoad(
       metaMap.replaceValue(orig, castVal);
       // Record this to erase later.
       loadOpsToErase.push_back(orig.getDefiningOp());
-      loadOps.erase(orig.getDefiningOp());
+      loadOps.remove(orig.getDefiningOp());
       return replacement;
     } else {
       assert(replacement);
-      SmallPtrSet<Block *, 1> requirements;
+      llvm::SmallSetVector<Block *, 1> requirements;
       if (replacement->definedWithArg(requirements)) {
         replaceableValues.push_back(std::make_pair(orig, replacement));
         assert(replaceableValues.back().second);
@@ -3515,9 +3505,9 @@ bool PolygeistMem2Reg::forwardStoreToLoad(
 
   // Preserve only values which could inductively be replaced
   // by injecting relevant block arguments
-  SmallPtrSet<Block *, 1> PotentiallyHelpfulArgs;
+  llvm::SmallSetVector<Block *, 1> PotentiallyHelpfulArgs;
   for (auto &pair : replaceableValues) {
-    SmallPtrSet<Block *, 1> requirements;
+    llvm::SmallSetVector<Block *, 1> requirements;
     bool _tmp = pair.second->definedWithArg(requirements);
     (void)_tmp;
     assert(_tmp);
@@ -3531,14 +3521,14 @@ bool PolygeistMem2Reg::forwardStoreToLoad(
   };
   // Map of block with potential arg added to the legality of adding that
   // argument
-  std::map<Block *, Legality> PotentialArgs;
+  llvm::MapVector<Block *, Legality> PotentialArgs;
   // Map of block with potential arg added to the users which would require it
   // to compute their end value.
-  std::map<Block *, std::set<Block *>> UserMap;
+  DenseMap<Block *, llvm::SmallSetVector<Block *, 2>> UserMap;
 
   // Map of block with potential arg added to the blocks it itself would
   // require.
-  std::map<Block *, std::set<Block *>> RequirementMap;
+  DenseMap<Block *, llvm::SmallSetVector<Block *, 2>> RequirementMap;
 
   std::deque<Block *> todo(PotentiallyHelpfulArgs.begin(),
                            PotentiallyHelpfulArgs.end());
@@ -3557,7 +3547,7 @@ bool PolygeistMem2Reg::forwardStoreToLoad(
       auto endFind = valueAtEndOfBlock.find(block);
       assert(endFind != valueAtEndOfBlock.end());
 
-      SmallPtrSet<Block *, 1> requirements;
+      llvm::SmallSetVector<Block *, 1> requirements;
       if (opFound->second->definedWithArg(requirements) &&
           endFind->second->definedWithArg(requirements)) {
         for (auto *r : requirements) {
@@ -3587,7 +3577,7 @@ bool PolygeistMem2Reg::forwardStoreToLoad(
         break;
       }
 
-      SmallPtrSet<Block *, 1> requirements;
+      llvm::SmallSetVector<Block *, 1> requirements;
       if (endFind->second->definedWithArg(requirements)) {
         for (auto *r : requirements) {
           todo.push_back(r);
@@ -3620,7 +3610,7 @@ bool PolygeistMem2Reg::forwardStoreToLoad(
   // Go through all loading ops and confirm that all the requirements are met
   SmallVector<std::pair<Value, ValueOrPlaceholder *>> nextReplacements;
   for (auto pair : replaceableValues) {
-    SmallPtrSet<Block *, 1> requirements;
+    llvm::SmallSetVector<Block *, 1> requirements;
     bool _tmp = pair.second->definedWithArg(requirements);
     (void)_tmp;
     assert(_tmp);
@@ -3689,23 +3679,22 @@ bool PolygeistMem2Reg::forwardStoreToLoad(
 
     // Record this to erase later.
     loadOpsToErase.push_back(pair.first.getDefiningOp());
-    loadOps.erase(pair.first.getDefiningOp());
+    loadOps.remove(pair.first.getDefiningOp());
   }
   replaceableValues.clear();
 
-  for (auto it = blocksWithAddedArgs.begin();
-       it != blocksWithAddedArgs.end();) {
-    Block *block = it->first;
-    auto forFound = metaMap.forBlocks.find(block);
+  llvm::MapVector<Block *, BlockArgument> remainingBlocks;
+  for (auto &entry : blocksWithAddedArgs) {
+    auto forFound = metaMap.forBlocks.find(entry.first);
     if (forFound != metaMap.forBlocks.end()) {
       Value v = forFound->second->materialize(true);
       (void)v;
       assert(v);
-      it = blocksWithAddedArgs.erase(it);
     } else {
-      ++it;
+      remainingBlocks.insert(entry);
     }
   }
+  std::swap(blocksWithAddedArgs, remainingBlocks);
 
   for (auto &pair : blocksWithAddedArgs) {
     Block *block = pair.first;
@@ -3753,13 +3742,16 @@ bool PolygeistMem2Reg::forwardStoreToLoad(
 
   removeRedundantBlockArgs(AI, elType, blocksWithAddedArgs);
 
-  for (auto *loadOp : llvm::make_early_inc_range(loadOps)) {
+  SmallVector<Operation *, 4> deadLoads;
+  for (auto *loadOp : loadOps) {
     assert(loadOp);
     if (loadOp->getResult(0).use_empty()) {
       loadOpsToErase.push_back(loadOp);
-      loadOps.erase(loadOp);
+      deadLoads.push_back(loadOp);
     }
   }
+  for (Operation *loadOp : deadLoads)
+    loadOps.remove(loadOp);
   return changed;
 }
 
@@ -3824,7 +3816,9 @@ bool isPromotable(mlir::Value AI, SymbolTableCollection &symbolTables) {
 std::vector<OffsetTree> getLastStored(mlir::Value AI, const DataLayout &dl) {
   // Where an access lands and how much of it it reads: two spellings of one
   // extent are one slot, but the whole of something and the first field of it
-  // start in the same place and are not.
+  // start in the same place and are not. Ordered by ascending slot size and
+  // deterministic OffsetTree order so narrower field slots are forwarded
+  // before enclosing aggregate slots.
   auto slotOf = [&](const OffsetTree &tree) {
     return std::make_pair(typeSize(tree.getBase(), dl).value_or(0), tree);
   };
@@ -4824,7 +4818,7 @@ void PolygeistMem2Reg::runOnOperation(Operation *f,
     changed = false;
 
     // A list of memref's that are potentially dead / could be eliminated.
-    SmallPtrSet<Value, 4> memrefsToErase;
+    llvm::SetVector<Value> memrefsToErase;
 
     // Load op's whose results were replaced by those forwarded from stores.
     SmallVector<Operation *, 8> loadOpsToErase;
