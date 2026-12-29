@@ -214,6 +214,11 @@ struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
 
   LogicalResult matchAndRewriteGPU(enzymexla::GeqrfOp op,
                                    PatternRewriter &rewriter) const {
+    auto type_info = cast<RankedTensorType>(op.getInfo().getType());
+    if (!type_info.hasStaticShape())
+      return rewriter.notifyMatchFailure(op,
+                                         "dynamic batch shapes not supported");
+
     auto ctx = op->getContext();
     LLVMTypeConverter typeConverter(ctx);
 
@@ -258,8 +263,6 @@ struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
 
     // Netlib's LAPACK returns `info`, but cuSOLVER doesn't
     // TODO what does JAX do?
-    auto type_info =
-        RankedTensorType::get({}, rewriter.getIntegerType(blasIntWidth));
     auto info_op = stablehlo::ConstantOp::create(
         rewriter, op.getLoc(), type_info,
         cast<ElementsAttr>(makeAttr(type_info, 0)));
@@ -272,6 +275,11 @@ struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
 
   LogicalResult matchAndRewriteTPU(enzymexla::GeqrfOp op,
                                    PatternRewriter &rewriter) const {
+    auto type_info = cast<RankedTensorType>(op.getInfo().getType());
+    if (!type_info.hasStaticShape())
+      return rewriter.notifyMatchFailure(op,
+                                         "dynamic batch shapes not supported");
+
     auto ctx = op->getContext();
     LLVMTypeConverter typeConverter(ctx);
 
@@ -297,8 +305,6 @@ struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
     rewriter.replaceAllUsesWith(op.getResult(1), customCall.getResult(1));
 
     // Netlib's LAPACK returns `info`, but TPU kernel doesn't
-    auto type_info =
-        RankedTensorType::get({}, rewriter.getIntegerType(blasIntWidth));
     auto info_op = stablehlo::ConstantOp::create(
         rewriter, op.getLoc(), type_info,
         cast<ElementsAttr>(makeAttr(type_info, 0)));
