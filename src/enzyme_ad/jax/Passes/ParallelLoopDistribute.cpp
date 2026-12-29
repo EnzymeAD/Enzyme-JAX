@@ -24,6 +24,9 @@
 #include "mlir/Support/LLVM.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/SetVector.h"
 
 #include <cmath>
 #include <deque>
@@ -64,34 +67,31 @@ static bool couldWrite(Operation *op) {
   return true;
 }
 
-// Internal linkage: Enzyme's RemovalUtils.cpp declares an unrelated
-// `struct Node` at global scope. Two distinct definitions of the same
-// name would be an ODR violation, and the linker would silently pick one
-// COMDAT copy of `Node::Node()` (and of every `std::deque<Node>` member)
-// for both, corrupting the stack of whichever translation unit lost.
-namespace {
+// Distinct namespace from Enzyme's RemovalUtils.cpp global `struct Node` to
+// avoid ODR conflicts while allowing llvm::DenseMapInfo specialization.
+namespace mlir::enzyme::loop_distribute {
 
 struct Node {
-  Operation *O;
+  Operation *O = nullptr;
   Value V;
-  enum Type {
+  enum Type : uint8_t {
     NONE,
     VAL,
     OP,
   } type;
-  Node(Operation *O) : O(O), type(OP){};
-  Node(Value V) : V(V), type(VAL){};
-  Node() : type(NONE){};
-  bool operator<(const Node N) const {
+  Node(Operation *O) : O(O), type(OP) {}
+  Node(Value V) : V(V), type(VAL) {}
+  Node() : type(NONE) {}
+  bool operator==(const Node &N) const {
     if (type != N.type)
-      return type < N.type;
-    else if (type == OP)
-      return O < N.O;
-    else if (type == VAL)
-      return V.getAsOpaquePointer() < N.V.getAsOpaquePointer();
-    else
-      return true;
+      return false;
+    if (type == OP)
+      return O == N.O;
+    if (type == VAL)
+      return V == N.V;
+    return true;
   }
+  bool operator!=(const Node &N) const { return !(*this == N); }
   void dump() const {
     if (type == VAL)
       llvm::errs() << "[" << V << ", "
@@ -110,7 +110,34 @@ struct Node {
   }
 };
 
-typedef std::map<Node, std::set<Node>> Graph;
+} // namespace mlir::enzyme::loop_distribute
+
+namespace llvm {
+template <> struct DenseMapInfo<mlir::enzyme::loop_distribute::Node> {
+  using Node = mlir::enzyme::loop_distribute::Node;
+  static mlir::Operation *getSentinel(uintptr_t Val) {
+    Val <<= PointerLikeTypeTraits<mlir::Operation *>::NumLowBitsAvailable;
+    return reinterpret_cast<mlir::Operation *>(Val);
+  }
+  static Node getEmptyKey() { return Node(getSentinel(~uintptr_t(0))); }
+  static Node getTombstoneKey() { return Node(getSentinel(~uintptr_t(1))); }
+  static unsigned getHashValue(const Node &N) {
+    const void *Ptr = nullptr;
+    if (N.type == Node::OP)
+      Ptr = N.O;
+    else if (N.type == Node::VAL)
+      Ptr = N.V.getAsOpaquePointer();
+    return DenseMapInfo<std::pair<const void *, uint8_t>>::getHashValue(
+        {Ptr, static_cast<uint8_t>(N.type)});
+  }
+  static bool isEqual(const Node &LHS, const Node &RHS) { return LHS == RHS; }
+};
+} // namespace llvm
+
+namespace {
+
+using Node = mlir::enzyme::loop_distribute::Node;
+using Graph = llvm::MapVector<Node, llvm::SmallSetVector<Node, 2>>;
 
 void dump(Graph &G) {
   for (auto &pair : G) {
@@ -128,11 +155,11 @@ void dump(Graph &G) {
    residual graph. Also fills parent[] to store the path */
 static inline void bfs(const Graph &G,
                        const llvm::SetVector<Operation *> &Sources,
-                       std::map<Node, Node> &parent) {
+                       llvm::DenseMap<Node, Node> &parent) {
   std::deque<Node> q;
   for (auto *O : Sources) {
     Node N(O);
-    parent.emplace(N, Node(nullptr));
+    parent.try_emplace(N, Node(nullptr));
     q.push_back(N);
   }
 
@@ -146,7 +173,7 @@ static inline void bfs(const Graph &G,
     for (auto v : found->second) {
       if (parent.find(v) == parent.end()) {
         q.push_back(v);
-        parent.emplace(v, u);
+        parent.try_emplace(v, u);
       }
     }
   }
@@ -433,7 +460,7 @@ static void minCutCache(enzymexla::BarrierOp barrier,
 
   // Augment the flow while there is a path from source to sink
   while (1) {
-    std::map<Node, Node> parent;
+    llvm::DenseMap<Node, Node> parent;
     bfs(G, NonRecomputable, parent);
     Node end;
     for (auto req : Required) {
@@ -453,7 +480,7 @@ static void minCutCache(enzymexla::BarrierOp barrier,
       assert(u.type != Node::NONE);
       assert(G[u].count(v) == 1);
       assert(G[v].count(u) == 0);
-      G[u].erase(v);
+      G[u].remove(v);
       G[v].insert(u);
       if (u.type == Node::OP && NonRecomputable.count(u.O))
         break;
@@ -462,7 +489,7 @@ static void minCutCache(enzymexla::BarrierOp barrier,
   }
   // Flow is maximum now, find vertices reachable from s
 
-  std::map<Node, Node> parent;
+  llvm::DenseMap<Node, Node> parent;
   bfs(G, NonRecomputable, parent);
 
   // All edges that are from a reachable vertex to non-reachable vertex in the
