@@ -3299,6 +3299,52 @@ static void recenterSavedLSE(tt::StoreOp store, BlockArgument output) {
   peak.replaceAllUsesWith(saved);
 }
 
+// A saved r = rsqrt(z) normally still leaves the variance live through
+// dr = seed * (-r / (2*z)). In fast math use 1/z = r*r. Scale the seed
+// first to avoid materializing r^3 on its own for small variances.
+static void reuseSavedRsqrt(Value r, Value z) {
+  if (!getElementTypeOrSelf(r).isF32())
+    return;
+  constexpr auto fast = arith::FastMathFlags::fast;
+  // The product being erased may itself use r as its incoming seed.
+  SmallVector<arith::NegFOp> candidates;
+  for (Operation *op : r.getUsers())
+    if (auto neg = dyn_cast<arith::NegFOp>(op))
+      candidates.push_back(neg);
+  for (auto neg : candidates) {
+    if (neg.getFastmath() != fast || !neg->hasOneUse())
+      continue;
+    auto slope = dyn_cast<arith::DivFOp>(*neg->user_begin());
+    if (!slope || slope.getLhs() != neg || slope.getFastmath() != fast ||
+        slope.getRoundingmode() || !slope->hasOneUse())
+      continue;
+    auto twice = slope.getRhs().getDefiningOp<arith::MulFOp>();
+    APFloat factor(0.0f);
+    if (!twice || twice.getFastmath() != fast || twice.getRoundingmode() ||
+        twice.getLhs() != z ||
+        !matchPattern(twice.getRhs(), m_ConstantFloat(&factor)) ||
+        !factor.isExactlyValue(2.0))
+      continue;
+    auto product = dyn_cast<arith::MulFOp>(*slope->user_begin());
+    if (!product || product.getFastmath() != fast || product.getRoundingmode())
+      continue;
+    Value seed =
+        product.getLhs() == slope ? product.getRhs() : product.getLhs();
+    OpBuilder b(product);
+    auto loc = product.getLoc();
+    TypedAttr half = b.getF32FloatAttr(-0.5f);
+    if (auto ty = dyn_cast<RankedTensorType>(r.getType()))
+      half = DenseElementsAttr::get(ty, half);
+    Value c = arith::ConstantOp::create(b, loc, half);
+    Value grad = arith::MulFOp::create(b, loc, seed, r, fast);
+    grad = arith::MulFOp::create(b, loc, grad, c, fast);
+    grad = arith::MulFOp::create(b, loc, grad, r, fast);
+    grad = arith::MulFOp::create(b, loc, grad, r, fast);
+    product.replaceAllUsesWith(grad);
+    product.erase();
+  }
+}
+
 // The primal output of combined reverse is deliberately kept live until
 // after AD. Its store identifies the exact value (including any rounding)
 // that the caller already has. Never look through a truncation here.
@@ -3315,16 +3361,25 @@ static void reuseSavedValue(tt::StoreOp store, BlockArgument output,
     return;
   Value value = store.getValue();
   Operation *producer = value.getDefiningOp();
-  if (!producer || !isa<math::ExpOp, math::Exp2Op, math::TanhOp, math::SqrtOp,
-                        math::RsqrtOp, tt::ReduceOp, tt::DotOp>(producer))
+  if (!producer)
+    return;
+  // Row means are reductions normalized by the width or its reciprocal.
+  bool scaledReduction =
+      (isa<arith::DivFOp, arith::MulFOp>(producer) &&
+       producer->getOperand(0).getDefiningOp<tt::ReduceOp>()) ||
+      (isa<arith::MulFOp>(producer) &&
+       producer->getOperand(1).getDefiningOp<tt::ReduceOp>());
+  if (!scaledReduction &&
+      !isa<math::ExpOp, math::Exp2Op, math::TanhOp, math::SqrtOp, math::RsqrtOp,
+           tt::ReduceOp, tt::DotOp>(producer))
     return;
 
-  // Enzyme can materialize another exponential with relaxed math flags
-  // in the adjoint. The original, stricter exponential is also valid there.
+  // Enzyme can rematerialize a unary operation with relaxed math flags
+  // in the adjoint. The original, stricter result is also valid there.
   SmallVector<Value> available{value};
   if (auto flags =
           producer->getAttrOfType<arith::FastMathFlagsAttr>("fastmath");
-      isa<math::ExpOp, math::Exp2Op>(producer) &&
+      isa<math::ExpOp, math::Exp2Op, math::RsqrtOp>(producer) &&
       (!flags || flags.getValue() == arith::FastMathFlags::none)) {
     for (Operation *user : producer->getOperand(0).getUsers())
       if (user != producer && user->getName() == producer->getName() &&
@@ -3332,12 +3387,23 @@ static void reuseSavedValue(tt::StoreOp store, BlockArgument output,
         available.push_back(user->getResult(0));
   }
   OpBuilder b(store);
+  // Centering often precedes the store of the mean. The saved buffer is
+  // disjoint and immutable, so reload it as early as the address permits.
+  if (scaledReduction && producer->getBlock() == store->getBlock()) {
+    auto *addr = store.getPtr().getDefiningOp();
+    if (!addr || (addr->getBlock() == producer->getBlock() &&
+                  addr->isBeforeInBlock(producer)))
+      b.setInsertionPoint(producer);
+  }
   Value saved = tt::LoadOp::create(b, store.getLoc(), store.getPtr());
   for (Value v : available)
     v.replaceUsesWithIf(saved, [&](OpOperand &use) {
       Operation *op = use.getOwner();
-      return op->getBlock() == store->getBlock() && store->isBeforeInBlock(op);
+      return op->getBlock() == store->getBlock() &&
+             saved.getDefiningOp()->isBeforeInBlock(op);
     });
+  if (options.reuseSavedRsqrt && isa<math::RsqrtOp>(producer))
+    reuseSavedRsqrt(saved, producer->getOperand(0));
 }
 
 static LogicalResult removeSavedOutputStores(tt::FuncOp fn,
@@ -3692,6 +3758,7 @@ struct EnzymeTritonOptPass final
     options.readonlyArgs.assign(readonlyArgs.begin(), readonlyArgs.end());
     options.noaliasArgs.assign(noaliasArgs.begin(), noaliasArgs.end());
     options.reuseSavedLSE = reuseSavedLSE;
+    options.reuseSavedRsqrt = reuseSavedRsqrt;
     options.savedOutputArgs.assign(savedOutputArgs.begin(),
                                    savedOutputArgs.end());
     options.gradientArgs.assign(gradientArgs.begin(), gradientArgs.end());

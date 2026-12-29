@@ -1859,6 +1859,10 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     these buffers. An exact unmasked single writer can also supply a
     primal value to the adjoint. The normal derivative ABI is unchanged.
 
+    With reuse-saved-rsqrt, use a saved FP32 reciprocal square root
+    in place of the reciprocal variance in a fast-math pullback. This
+    assumes finite positive variances and permits different rounding.
+
     With reuse-saved-lse, use an available FP32 log-sum-exp as the
     normalization shift in a matched softmax gradient. Keep the sum to
     compensate for rounding in the saved output. Like detach-softmax-shift,
@@ -2072,6 +2076,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
                "Disjoint pointer arguments to analyze for immutable replay">,
     ListOption<"savedOutputArgs", "saved-output-args", "int64_t",
                "Disjoint write-only primal outputs already held by the caller">,
+    Option<"reuseSavedRsqrt", "reuse-saved-rsqrt", "bool", "false",
+           "Use a saved FP32 rsqrt to evaluate its fast-math derivative">,
     Option<"reuseSavedLSE", "reuse-saved-lse", "bool", "false",
            "Recenter normalized FP32 exponential gradients on a saved log-sum-exp">,
     ListOption<"gradientArgs", "gradient-args", "int64_t",
