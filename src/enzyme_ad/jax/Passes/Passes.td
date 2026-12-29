@@ -2020,11 +2020,12 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     detach-softmax-shift, this assumes finite logits except for masked
     negative infinities and permits different rounding of the derivative.
 
-    After AD, cache-primal-exp can reuse centered exponentials from the
-    forward sweep of a differentiated loop. Two private slots keep the
-    exponential values and the empty-lane predicate in place of the two
-    inputs. Only enable where the reverse sweep can use a strict primal
-    exponential for an equivalent fast-math operation.
+    After AD, cache-primal-exp can reuse exponentials from the forward
+    sweep of a differentiated loop. Store an exponential in place of its
+    input if only its result is needed in the reverse sweep. For two
+    centered terms, the two slots can also encode the empty-lane predicate.
+    Only enable where the reverse sweep can use a strict primal exponential
+    for an equivalent fast-math operation.
 
     After AD, roll-fp32-dots tiles the contraction dimension of large
     IEEE FP32 dots in the named function. Load a slice of each operand

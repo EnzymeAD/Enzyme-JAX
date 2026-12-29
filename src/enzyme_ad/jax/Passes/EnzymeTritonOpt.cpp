@@ -3981,6 +3981,47 @@ struct DropUnreadTape : OpRewritePattern<memref::AllocOp> {
   }
 };
 
+// Keep an already computed primal exponential in the slot of its input
+// when that exponential is the only value needed from the slot in reverse.
+struct SavePrimalExp : OpRewritePattern<memref::AllocOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(memref::AllocOp alloc,
+                                PatternRewriter &b) const override {
+    using Flags = arith::FastMathFlags;
+    auto type = dyn_cast<RankedTensorType>(alloc.getType().getElementType());
+    if (!type || !type.hasStaticShape() || type.getEncoding() ||
+        !(type.getElementType().isF32() || type.getElementType().isF64()))
+      return failure();
+    auto tape = LoopTape::match(alloc);
+    if (!tape || !tape->load->hasOneUse())
+      return failure();
+    auto reverse = dyn_cast<math::ExpOp>(*tape->load->getUsers().begin());
+    if (!reverse || reverse->getBlock() != tape->reverse.getBody() ||
+        (reverse.getFastmath() != Flags::none &&
+         reverse.getFastmath() != Flags::fast))
+      return failure();
+
+    Value value = tape->store->getOperand(0);
+    for (auto exp : value.getUsers()) {
+      auto primal = dyn_cast<math::ExpOp>(exp);
+      if (!primal || primal->getBlock() != tape->forward.getBody() ||
+          primal.getFastmath() != Flags::none)
+        continue;
+      // The write can precede the exponential. Only move it later so all
+      // its other operands still dominate it. The array has no other uses
+      // in the forward loop.
+      if (tape->store->isBeforeInBlock(primal))
+        b.moveOpAfter(tape->store, primal);
+      b.modifyOpInPlace(
+          tape->store, [&] { tape->store->setOperand(0, primal.getResult()); });
+      b.replaceOp(reverse, tape->load->getResult(0));
+      return success();
+    }
+    return failure();
+  }
+};
+
 // After detaching a stabilizing shift the backward loop can reproduce
 // two centered exponentials and an empty-row predicate from the same
 // two private slots. Keep the exponentials themselves. Negative infinity
@@ -4736,7 +4777,8 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     if (options.foldZeroSumProjections)
       reductions.add<FoldZeroSumProjection>(module.getContext());
     if (options.cachePrimalExp)
-      reductions.add<SaveCenteredExponentials>(module.getContext());
+      reductions.add<SaveCenteredExponentials, SavePrimalExp>(
+          module.getContext());
     if (options.rollFP32Dots)
       enzyme::addRollFP32Dots(reductions);
     if (options.lowerSavedValues)
