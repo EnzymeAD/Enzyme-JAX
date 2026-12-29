@@ -11,6 +11,8 @@
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="detach-softmax-shift=true" --enzyme-wrap="infn=gate outfn=diff argTys=enzyme_dup,enzyme_dupnoneed mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt | FileCheck %s --check-prefix=REV --implicit-check-not=stable_sigmoid
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="detach-softmax-shift=true" --enzyme-wrap="infn=gate outfn=diff argTys=enzyme_dup,enzyme_dup mode=ForwardMode" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt | FileCheck %s --check-prefix=FWD --implicit-check-not=stable_sigmoid
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="detach-softmax-shift=true" --enzyme-wrap="infn=gate outfn=diff argTys=enzyme_dup,enzyme_dup mode=ReverseModeCombined strongZero=true" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt --cse | FileCheck %s --check-prefix=SHARED --implicit-check-not=stable_sigmoid
+// RUN: sed 's/f32/f64/g' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" --enzyme-wrap="infn=gate outfn=diff argTys=enzyme_dup,enzyme_dup mode=ForwardMode" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt --cse | sed -n '/tt.func private @diff(/,/tt.return/p' | FileCheck %s --check-prefix=DOUBLE --implicit-check-not=stable_sigmoid --implicit-check-not=math.exp --implicit-check-not=arith.divf
+// RUN: sed 's/f32/f64/g' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" --enzyme-wrap="infn=gate outfn=diff argTys=enzyme_dup,enzyme_dup mode=ReverseModeCombined strongZero=true" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt --cse | FileCheck %s --check-prefix=SHARED --implicit-check-not=stable_sigmoid
 
 // ORIGINAL-LABEL: tt.func public @gate(
 // ORIGINAL: arith.cmpf oge
@@ -55,6 +57,17 @@
 // FWD: arith.divf
 // FWD: arith.mulf
 // FWD: tt.store
+
+// A single FP64 reciprocal serves both the value and the stable slope.
+// DOUBLE-LABEL: tt.func private @diff(
+// DOUBLE: %[[Z:.*]] = math.exp {{.*}} : tensor<1024xf64>
+// DOUBLE: %[[N:.*]] = arith.select %{{.*}}, %{{.*}}, %[[Z]]
+// DOUBLE: %[[D:.*]] = arith.addf %[[Z]],
+// DOUBLE: %[[INV:.*]] = arith.divf %{{.*}}, %[[D]]
+// DOUBLE: arith.mulf %[[N]], %[[INV]]
+// DOUBLE: %[[SQ:.*]] = arith.mulf %[[INV]], %[[INV]]
+// DOUBLE: arith.mulf %[[Z]], %[[SQ]]
+// DOUBLE: tt.store
 
 // When the primal is kept, both expressions share the exponential.
 // SHARED-LABEL: tt.func private @diff(

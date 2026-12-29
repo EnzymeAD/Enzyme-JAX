@@ -2457,44 +2457,69 @@ struct DetachOnlineLogSumExp : OpRewritePattern<scf::ForOp> {
   }
 };
 
-// Binary softmax written as a sign-select and a single exponential.
-// Require the same predicate, numerator and exponent in both branches.
-// Other uses of these intermediate values keep their own derivatives.
+// Both select(p, 1, z) / d and select(p, 1 / d, z / d) occur before AD.
+// Require the same sign test, bounded exponential and denominator throughout.
+static bool plainDivision(arith::DivFOp div) {
+  return div && div.getFastmath() == arith::FastMathFlags::none &&
+         !div.getRoundingmode();
+}
+
+static LogicalResult recognizeStableSigmoid(PatternRewriter &b, Operation *root,
+                                            Value predicate, Value one, Value z,
+                                            Value denominator) {
+  auto type = dyn_cast<RankedTensorType>(z.getType());
+  auto den = denominator.getDefiningOp<arith::AddFOp>();
+  if (!type || type.getEncoding() || !type.hasStaticShape() ||
+      !(type.getElementType().isF32() || type.getElementType().isF64()) ||
+      !den || den.getFastmath() != arith::FastMathFlags::none ||
+      den.getRoundingmode() || !matchPattern(one, m_OneFloat()) ||
+      den.getLhs() != z || den.getRhs() != one)
+    return failure();
+  auto exp = z.getDefiningOp<math::ExpOp>();
+  auto sign = predicate.getDefiningOp<arith::CmpFOp>();
+  if (!exp || exp.getFastmath() != arith::FastMathFlags::none || !sign ||
+      sign.getFastmath() != arith::FastMathFlags::none ||
+      sign.getPredicate() != arith::CmpFPredicate::OGE ||
+      !matchPattern(sign.getRhs(), m_PosZeroFloat()))
+    return failure();
+  auto which = exp.getOperand().getDefiningOp<arith::SelectOp>();
+  if (!which || which.getCondition() != predicate ||
+      which.getFalseValue() != sign.getLhs())
+    return failure();
+  auto neg = which.getTrueValue().getDefiningOp<arith::NegFOp>();
+  if (!neg || neg.getOperand() != sign.getLhs() ||
+      neg.getFastmath() != arith::FastMathFlags::none)
+    return failure();
+  b.replaceOpWithNewOp<StableSigmoidOp>(root, sign.getLhs());
+  return success();
+}
+
 struct RecognizeStableSigmoid : OpRewritePattern<arith::DivFOp> {
   using OpRewritePattern::OpRewritePattern;
 
   LogicalResult matchAndRewrite(arith::DivFOp div,
                                 PatternRewriter &b) const override {
-    auto type = dyn_cast<RankedTensorType>(div.getType());
     auto num = div.getLhs().getDefiningOp<arith::SelectOp>();
-    auto den = div.getRhs().getDefiningOp<arith::AddFOp>();
-    if (!type || type.getEncoding() || !type.hasStaticShape() ||
-        !type.getElementType().isF32() || !num || !den ||
-        div.getFastmath() != arith::FastMathFlags::none ||
-        div.getRoundingmode() ||
-        den.getFastmath() != arith::FastMathFlags::none ||
-        den.getRoundingmode() ||
-        !matchPattern(num.getTrueValue(), m_OneFloat()))
+    if (!num || !plainDivision(div))
       return failure();
+    return recognizeStableSigmoid(b, div, num.getCondition(),
+                                  num.getTrueValue(), num.getFalseValue(),
+                                  div.getRhs());
+  }
+};
 
-    auto exp = num.getFalseValue().getDefiningOp<math::ExpOp>();
-    auto sign = num.getCondition().getDefiningOp<arith::CmpFOp>();
-    if (!exp || exp.getFastmath() != arith::FastMathFlags::none || !sign ||
-        sign.getFastmath() != arith::FastMathFlags::none ||
-        sign.getPredicate() != arith::CmpFPredicate::OGE ||
-        !matchPattern(sign.getRhs(), m_PosZeroFloat()) ||
-        den.getLhs() != exp.getResult() || den.getRhs() != num.getTrueValue())
+struct RecognizeSelectedSigmoid : OpRewritePattern<arith::SelectOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::SelectOp sel,
+                                PatternRewriter &b) const override {
+    auto pos = sel.getTrueValue().getDefiningOp<arith::DivFOp>();
+    auto neg = sel.getFalseValue().getDefiningOp<arith::DivFOp>();
+    if (!plainDivision(pos) || !plainDivision(neg) ||
+        pos.getRhs() != neg.getRhs() || !pos->hasOneUse() || !neg->hasOneUse())
       return failure();
-    auto which = exp.getOperand().getDefiningOp<arith::SelectOp>();
-    if (!which || which.getCondition() != sign.getResult() ||
-        which.getFalseValue() != sign.getLhs())
-      return failure();
-    auto neg = which.getTrueValue().getDefiningOp<arith::NegFOp>();
-    if (!neg || neg.getOperand() != sign.getLhs() ||
-        neg.getFastmath() != arith::FastMathFlags::none)
-      return failure();
-    b.replaceOpWithNewOp<StableSigmoidOp>(div, sign.getLhs());
-    return success();
+    return recognizeStableSigmoid(b, sel, sel.getCondition(), pos.getLhs(),
+                                  neg.getLhs(), pos.getRhs());
   }
 };
 
@@ -2516,7 +2541,14 @@ struct ExpandStableSigmoid : OpRewritePattern<StableSigmoidOp> {
     Value z = math::ExpOp::create(b, loc, exponent);
     Value num = arith::SelectOp::create(b, loc, sign, one, z);
     Value den = arith::AddFOp::create(b, loc, z, one);
-    b.replaceOpWithNewOp<arith::DivFOp>(op, num, den);
+    if (op.getType().getElementType().isF64()) {
+      // The slope already computes 1 / (1 + z). Share that FP64 divide
+      // with the primal. The denominator lies in [1, 2] for finite x.
+      Value reciprocal = arith::DivFOp::create(b, loc, one, den);
+      b.replaceOpWithNewOp<arith::MulFOp>(op, num, reciprocal);
+    } else {
+      b.replaceOpWithNewOp<arith::DivFOp>(op, num, den);
+    }
     return success();
   }
 };
@@ -2586,9 +2618,10 @@ void addFoldExpandedSum(RewritePatternSet &patterns, PatternBenefit benefit) {
 }
 void addDetachSoftmaxShift(RewritePatternSet &patterns,
                            PatternBenefit benefit) {
-  patterns.add<DetachSoftmaxShift, DetachGuardedLogSumExp,
-               DetachOnlineLogSumExp, RecognizeStableSigmoid>(
-      patterns.getContext(), benefit);
+  patterns
+      .add<DetachSoftmaxShift, DetachGuardedLogSumExp, DetachOnlineLogSumExp,
+           RecognizeStableSigmoid, RecognizeSelectedSigmoid>(
+          patterns.getContext(), benefit);
 }
 void addStoreZeroedGradient(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> zeroedArgs,

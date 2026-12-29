@@ -2033,9 +2033,10 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     recurrence requires a finite logit per row in the first tile.
     For FP32 log-softmax (natural or base two), differentiate the normalized
     result directly.
-    For an FP32 sigmoid using a sign test and a bounded exponential
-    z = exp(-abs(x)), reuse z and use z / (1 + z)^2 for its derivative.
-    This avoids cancellation after the primal rounds to one.
+    For an FP32 or FP64 sigmoid using a sign test and a bounded
+    exponential z = exp(-abs(x)), use z / (1 + z)^2 for its derivative.
+    This avoids cancellation after the primal rounds to one. In FP64 the
+    primal shares the reciprocal of (1 + z), which can change its rounding.
     These rules may change derivative rounding. After AD run
     remove-unnecessary-enzyme-ops and enzyme-triton-opt without
     detach-softmax-shift to restore ordinary Triton operations.

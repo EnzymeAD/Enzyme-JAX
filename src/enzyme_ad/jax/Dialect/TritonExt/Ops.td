@@ -59,10 +59,11 @@ def StableSigmoidOp : TritonExtOp<"stable_sigmoid",
   let description = [{
     With z = exp(x >= 0 ? -x : x), compute (x >= 0 ? 1 : z) / (1 + z).
     Keep this form through AD to use the bounded derivative on both sides
-    of zero. Expand the primal back into the original operations after AD.
+    of zero. For FP64 the primal and derivative share the reciprocal of
+    the bounded denominator when both are needed.
   }];
-  let arguments = (ins RankedTensorOf<[F32]>:$input);
-  let results = (outs RankedTensorOf<[F32]>:$result);
+  let arguments = (ins RankedTensorOf<[F32, F64]>:$input);
+  let results = (outs RankedTensorOf<[F32, F64]>:$result);
   let assemblyFormat = "$input prop-dict attr-dict `:` type($input)";
   let hasVerifier = 1;
 }
