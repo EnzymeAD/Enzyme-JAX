@@ -3649,6 +3649,49 @@ struct WidenGradientSum : OpRewritePattern<arith::ExtFOp> {
   WidenGradientSum(MLIRContext *ctx, const Options &options)
       : OpRewritePattern(ctx), options(options) {}
 
+  // Row-at-a-time primals use a loop carry rather than tt.reduce.
+  // Only widen an isolated sum with a zero initial value. Neither the
+  // current partial nor the narrow final result may be observed elsewhere.
+  static LogicalResult widenLoop(arith::ExtFOp ext, scf::ForOp loop,
+                                 PatternRewriter &b) {
+    Value result = ext.getIn();
+    auto elem = getElementTypeOrSelf(result.getType());
+    if ((!elem.isF16() && !elem.isBF16()) || !result.hasOneUse())
+      return failure();
+    unsigned i = cast<OpResult>(result).getResultNumber();
+    auto acc = loop.getRegionIterArg(i);
+    auto add = loop.getBody()
+                   ->getTerminator()
+                   ->getOperand(i)
+                   .getDefiningOp<arith::AddFOp>();
+    if (!add || !acc.hasOneUse() || !add->hasOneUse() ||
+        (add.getLhs() != acc && add.getRhs() != acc) || add.getRoundingmode() ||
+        !arith::bitEnumContainsAll(add.getFastmath(),
+                                   arith::FastMathFlags::reassoc) ||
+        !matchPattern(loop.getInitArgs()[i], m_PosZeroFloat()))
+      return failure();
+
+    b.setInsertionPoint(loop);
+    SmallVector<Value> init(loop.getInitArgs());
+    init[i] = arith::ConstantOp::create(b, loop.getLoc(),
+                                        b.getZeroAttr(ext.getType()));
+    auto wide = scf::ForOp::create(b, loop.getLoc(), loop.getLowerBound(),
+                                   loop.getUpperBound(), loop.getStep(), init);
+    wide->setAttrs(loop->getAttrs());
+    bool left = add.getLhs() == acc;
+    b.mergeBlocks(loop.getBody(), wide.getBody(),
+                  wide.getBody()->getArguments());
+    b.setInsertionPoint(add);
+    Value term = arith::ExtFOp::create(b, ext.getLoc(), ext.getType(),
+                                       left ? add.getRhs() : add.getLhs());
+    Value carry = wide.getRegionIterArg(i);
+    b.replaceOpWithNewOp<arith::AddFOp>(add, left ? carry : term,
+                                        left ? term : carry, add.getFastmath());
+    b.replaceOp(ext, wide.getResult(i));
+    b.replaceOp(loop, wide.getResults());
+    return success();
+  }
+
   LogicalResult matchAndRewrite(arith::ExtFOp ext,
                                 PatternRewriter &b) const override {
     if (!getElementTypeOrSelf(ext.getType()).isF32() ||
@@ -3661,6 +3704,8 @@ struct WidenGradientSum : OpRewritePattern<arith::ExtFOp> {
     BlockArgument arg = kernelArgument(atomic.getPtr(), options.function);
     if (!arg || !llvm::is_contained(options.gradientArgs, arg.getArgNumber()))
       return failure();
+    if (auto loop = ext.getIn().getDefiningOp<scf::ForOp>())
+      return widenLoop(ext, loop, b);
     auto sum = ext.getIn().getDefiningOp<tt::ReduceOp>();
     if (!sum || !sum->hasOneUse() || sum.getNumOperands() != 1 ||
         !enzyme::triton_detail::reduces<arith::AddFOp>(sum, sum.getOperand(0),
