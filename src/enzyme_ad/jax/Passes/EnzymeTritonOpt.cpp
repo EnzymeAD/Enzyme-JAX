@@ -287,10 +287,19 @@ static bool hasOnlyKnownAccesses(tt::FuncOp fn, bool checkLoads) {
   auto result = fn.walk([&](Operation *op) {
     // Barriers in the primal and between sweeps order accesses but write no
     // data.
-    if (op == fn || (!checkLoads && isa<tt::LoadOp>(op)) ||
+    if (op == fn ||
+        (!checkLoads && isa<tt::LoadOp, tt::DescriptorLoadOp>(op)) ||
         isa<gpu::BarrierOp, tt::gpu::BarrierOp, memref::AllocOp, memref::LoadOp,
             enzyme::LoadOp>(op))
       return WalkResult::advance();
+    // Replay may cross an independent TMA write only if we know its
+    // underlying pointer. A host descriptor could alias any argument.
+    if (!checkLoads && isa<tt::DescriptorStoreOp, tt::DescriptorReduceOp>(op)) {
+      auto desc = op->getOperand(0).getDefiningOp<tt::MakeTensorDescOp>();
+      if (!desc || !kernelArgument(desc.getBase(), fn.getName()))
+        return WalkResult::interrupt();
+      return WalkResult::advance();
+    }
     if (isa<tt::LoadOp, tt::StoreOp, tt::AtomicRMWOp, tt::AtomicCASOp>(op)) {
       Value root = pointerRoot(op->getOperand(0));
       // Triton loads a boolean mask through a byte pointer. Trace this
@@ -1462,7 +1471,7 @@ private:
 // Replay one load, its address and mask, and the original tile conversion.
 // A loop-carried scalar is usable only with a matching reverse reload.
 // Other loop-carried values, reads and control flow invalidate replay.
-static bool collectRecipe(Value value, scf::ForOp loop, tt::LoadOp source,
+static bool collectRecipe(Value value, scf::ForOp loop, Operation *source,
                           llvm::SetVector<Operation *> &recipe,
                           const IRMapping *available = nullptr) {
   if ((available && available->contains(value)) ||
@@ -1622,7 +1631,17 @@ bool isImmutableInput(Value ptr, StringRef function,
                       ArrayRef<int64_t> readonlyArgs,
                       ArrayRef<int64_t> noaliasArgs) {
   BlockArgument arg = kernelArgument(ptr, function);
-  if (!arg || findInvalidUse<tt::LoadOp>(arg))
+  // Follow every descriptor built from this input, including separate
+  // views of the same base. Escapes, reductions and stores forbid replay.
+  auto read = [](Operation *op) {
+    if (isa<tt::LoadOp>(op))
+      return true;
+    auto desc = dyn_cast<tt::MakeTensorDescOp>(op);
+    return desc && llvm::all_of(desc->getUsers(), [](Operation *user) {
+             return isa<tt::DescriptorLoadOp>(user);
+           });
+  };
+  if (!arg || findInvalidUse(arg, read))
     return false;
   int64_t index = arg.getArgNumber();
   if (llvm::is_contained(readonlyArgs, index))
@@ -1910,11 +1929,24 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
         break;
       }
     }
-    auto source = tile.getDefiningOp<tt::LoadOp>();
-    if (!source || source->getBlock() != forward.getBody() ||
-        source.getIsVolatile() || (source.getMask() && !source.getOther()) ||
-        !enzyme::triton_detail::isImmutableInput(source.getPtr(), function,
-                                                 readonlyArgs, noaliasArgs))
+    Operation *source = tile.getDefiningOp();
+    if (!source || source->getBlock() != forward.getBody())
+      return failure();
+    Value base;
+    if (auto read = dyn_cast<tt::LoadOp>(source)) {
+      if (read.getIsVolatile() || (read.getMask() && !read.getOther()))
+        return failure();
+      base = read.getPtr();
+    } else if (auto read = dyn_cast<tt::DescriptorLoadOp>(source)) {
+      auto desc = read.getDesc().getDefiningOp<tt::MakeTensorDescOp>();
+      if (!desc || !forward.isDefinedOutsideOfLoop(read.getDesc()))
+        return failure();
+      base = desc.getBase();
+    } else {
+      return failure();
+    }
+    if (!enzyme::triton_detail::isImmutableInput(base, function, readonlyArgs,
+                                                 noaliasArgs))
       return failure();
     IRMapping mapping;
     if (centered)
