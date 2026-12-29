@@ -133,24 +133,27 @@ struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
                                            func_type);
       rewriter.setInsertionPointToStart(func.addEntryBlock(rewriter));
 
-      auto load = [&](Type type, unsigned argIdx) {
-        return LLVM::LoadOp::create(rewriter, op.getLoc(), type,
-                                    func.getArgument(argIdx))
-            .getResult();
-      };
+      auto layout = LLVM::LoadOp::create(
+          rewriter, op.getLoc(), type_llvm_lapack_int, func.getArgument(0));
+      auto m = LLVM::LoadOp::create(rewriter, op.getLoc(), type_llvm_lapack_int,
+                                    func.getArgument(1));
+      auto n = LLVM::LoadOp::create(rewriter, op.getLoc(), type_llvm_lapack_int,
+                                    func.getArgument(2));
+      auto lda = LLVM::LoadOp::create(
+          rewriter, op.getLoc(), type_llvm_lapack_int, func.getArgument(4));
 
       // call to `lapacke_*geqrf*`
-      auto res = LLVM::CallOp::create(
-          rewriter, op.getLoc(), TypeRange{type_llvm_lapack_int},
-          SymbolRefAttr::get(ctx, bind_fn),
-          ValueRange{
-              load(type_llvm_lapack_int, 0), // layout
-              load(type_llvm_lapack_int, 1), // m
-              load(type_llvm_lapack_int, 2), // n
-              func.getArgument(3),           // A
-              load(type_llvm_lapack_int, 4), // lda
-              func.getArgument(5),           // tau
-          });
+      auto res = LLVM::CallOp::create(rewriter, op.getLoc(),
+                                      TypeRange{type_llvm_lapack_int},
+                                      SymbolRefAttr::get(ctx, bind_fn),
+                                      ValueRange{
+                                          layout.getResult(),
+                                          m.getResult(),
+                                          n.getResult(),
+                                          func.getArgument(3), // A
+                                          lda.getResult(),
+                                          func.getArgument(5), // tau
+                                      });
 
       LLVM::StoreOp::create(rewriter, op.getLoc(), res.getResult(),
                             func.getArgument(6));
@@ -159,17 +162,18 @@ struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
 
     // emit the `enzymexla.jit_call` op to `geqrf` wrapper
     auto type_info = RankedTensorType::get({}, type_lapack_int);
-    auto lapackInt = [&](int64_t value) {
-      return mlir::stablehlo::createScalarConstantOp(rewriter, op.getLoc(),
-                                                     type_lapack_int, value);
-    };
 
     // `101` for row-major, `102` for col-major
-    auto layout = lapackInt(102);
-    auto m = lapackInt(inputShape[0]);
-    auto n = lapackInt(inputShape[1]);
-    auto lda = lapackInt(inputShape[0]);
-    auto info = lapackInt(-1);
+    auto layout = mlir::stablehlo::createScalarConstantOp(rewriter, op.getLoc(),
+                                                          type_lapack_int, 102);
+    auto m = mlir::stablehlo::createScalarConstantOp(
+        rewriter, op.getLoc(), type_lapack_int, inputShape[0]);
+    auto n = mlir::stablehlo::createScalarConstantOp(
+        rewriter, op.getLoc(), type_lapack_int, inputShape[1]);
+    auto lda = mlir::stablehlo::createScalarConstantOp(
+        rewriter, op.getLoc(), type_lapack_int, inputShape[0]);
+    auto info = mlir::stablehlo::createScalarConstantOp(rewriter, op.getLoc(),
+                                                        type_lapack_int, -1);
 
     auto tsize = std::min(inputShape.front(), inputShape.back());
     auto type_tau = RankedTensorType::get({tsize}, inputElementType);
@@ -416,26 +420,33 @@ struct GeqrtOpLowering : public OpRewritePattern<enzymexla::GeqrtOp> {
                                            func_type);
       rewriter.setInsertionPointToStart(func.addEntryBlock(rewriter));
 
-      auto load = [&](Type type, unsigned argIdx) {
-        return LLVM::LoadOp::create(rewriter, op.getLoc(), type,
-                                    func.getArgument(argIdx))
-            .getResult();
-      };
+      auto layout = LLVM::LoadOp::create(
+          rewriter, op.getLoc(), type_llvm_lapack_int, func.getArgument(0));
+      auto m = LLVM::LoadOp::create(rewriter, op.getLoc(), type_llvm_lapack_int,
+                                    func.getArgument(1));
+      auto n = LLVM::LoadOp::create(rewriter, op.getLoc(), type_llvm_lapack_int,
+                                    func.getArgument(2));
+      auto nb = LLVM::LoadOp::create(rewriter, op.getLoc(),
+                                     type_llvm_lapack_int, func.getArgument(3));
+      auto lda = LLVM::LoadOp::create(
+          rewriter, op.getLoc(), type_llvm_lapack_int, func.getArgument(5));
+      auto ldt = LLVM::LoadOp::create(
+          rewriter, op.getLoc(), type_llvm_lapack_int, func.getArgument(7));
 
       // call to `lapacke_*geqrt*`
-      auto res = LLVM::CallOp::create(
-          rewriter, op.getLoc(), TypeRange{type_llvm_lapack_int},
-          SymbolRefAttr::get(ctx, bind_fn),
-          ValueRange{
-              load(type_llvm_lapack_int, 0), // layout
-              load(type_llvm_lapack_int, 1), // m
-              load(type_llvm_lapack_int, 2), // n
-              load(type_llvm_lapack_int, 3), // nb
-              func.getArgument(4),           // A
-              load(type_llvm_lapack_int, 5), // lda
-              func.getArgument(6),           // T
-              load(type_llvm_lapack_int, 7), // ldt
-          });
+      auto res = LLVM::CallOp::create(rewriter, op.getLoc(),
+                                      TypeRange{type_llvm_lapack_int},
+                                      SymbolRefAttr::get(ctx, bind_fn),
+                                      ValueRange{
+                                          layout.getResult(),
+                                          m.getResult(),
+                                          n.getResult(),
+                                          nb.getResult(),
+                                          func.getArgument(4), // A
+                                          lda.getResult(),
+                                          func.getArgument(6), // T
+                                          ldt.getResult(),
+                                      });
 
       LLVM::StoreOp::create(rewriter, op.getLoc(), res.getResult(),
                             func.getArgument(8));
@@ -457,19 +468,22 @@ struct GeqrtOpLowering : public OpRewritePattern<enzymexla::GeqrtOp> {
 
     // emit the `enzymexla.jit_call` op to `geqrt` wrapper
     auto type_info = RankedTensorType::get({}, type_lapack_int);
-    auto lapackInt = [&](int64_t value) {
-      return mlir::stablehlo::createScalarConstantOp(rewriter, op.getLoc(),
-                                                     type_lapack_int, value);
-    };
 
     // `101` for row-major, `102` for col-major
-    auto layout = lapackInt(102);
-    auto m = lapackInt(inputShape[0]);
-    auto n = lapackInt(inputShape[1]);
-    auto nb = lapackInt(nb_value);
-    auto lda = lapackInt(inputShape[0]);
-    auto ldt = lapackInt(ldt_value);
-    auto info = lapackInt(-1);
+    auto layout = mlir::stablehlo::createScalarConstantOp(rewriter, op.getLoc(),
+                                                          type_lapack_int, 102);
+    auto m = mlir::stablehlo::createScalarConstantOp(
+        rewriter, op.getLoc(), type_lapack_int, inputShape[0]);
+    auto n = mlir::stablehlo::createScalarConstantOp(
+        rewriter, op.getLoc(), type_lapack_int, inputShape[1]);
+    auto nb = mlir::stablehlo::createScalarConstantOp(
+        rewriter, op.getLoc(), type_lapack_int, nb_value);
+    auto lda = mlir::stablehlo::createScalarConstantOp(
+        rewriter, op.getLoc(), type_lapack_int, inputShape[0]);
+    auto ldt = mlir::stablehlo::createScalarConstantOp(
+        rewriter, op.getLoc(), type_lapack_int, ldt_value);
+    auto info = mlir::stablehlo::createScalarConstantOp(rewriter, op.getLoc(),
+                                                        type_lapack_int, -1);
 
     auto type_T = RankedTensorType::get(
         {ldt_value, std::min(inputShape[0], inputShape[1])}, inputElementType);
@@ -621,42 +635,49 @@ struct OrgqrOpLowering : public OpRewritePattern<enzymexla::OrgqrOp> {
                                            func_type);
       rewriter.setInsertionPointToStart(func.addEntryBlock(rewriter));
 
-      auto load = [&](Type type, unsigned argIdx) {
-        return LLVM::LoadOp::create(rewriter, op.getLoc(), type,
-                                    func.getArgument(argIdx))
-            .getResult();
-      };
+      auto layout = LLVM::LoadOp::create(
+          rewriter, op.getLoc(), type_llvm_lapack_int, func.getArgument(0));
+      auto m = LLVM::LoadOp::create(rewriter, op.getLoc(), type_llvm_lapack_int,
+                                    func.getArgument(1));
+      auto n = LLVM::LoadOp::create(rewriter, op.getLoc(), type_llvm_lapack_int,
+                                    func.getArgument(2));
+      auto k = LLVM::LoadOp::create(rewriter, op.getLoc(), type_llvm_lapack_int,
+                                    func.getArgument(3));
+      auto lda = LLVM::LoadOp::create(
+          rewriter, op.getLoc(), type_llvm_lapack_int, func.getArgument(5));
 
       // call to `lapacke_*(or|un)gqr*`
       LLVM::CallOp::create(rewriter, op.getLoc(),
                            TypeRange{type_llvm_lapack_int},
                            SymbolRefAttr::get(ctx, bind_fn),
                            ValueRange{
-                               load(type_llvm_lapack_int, 0), // layout
-                               load(type_llvm_lapack_int, 1), // m
-                               load(type_llvm_lapack_int, 2), // n
-                               load(type_llvm_lapack_int, 3), // k
-                               func.getArgument(4),           // A
-                               load(type_llvm_lapack_int, 5), // lda
-                               func.getArgument(6),           // tau
+                               layout.getResult(),
+                               m.getResult(),
+                               n.getResult(),
+                               k.getResult(),
+                               func.getArgument(4), // A
+                               lda.getResult(),
+                               func.getArgument(6), // tau
                            });
 
       LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
     }
 
     // emit the `enzymexla.jit_call` op to `(or|un)gqr` wrapper
-    auto lapackInt = [&](int64_t value) {
-      return mlir::stablehlo::createScalarConstantOp(rewriter, op.getLoc(),
-                                                     type_lapack_int, value);
-    };
 
     // `101` for row-major, `102` for col-major
-    auto layout = lapackInt(102);
-    auto m = lapackInt(inputShape[0]);
-    auto n = lapackInt(inputShape[1]);
+    auto layout = mlir::stablehlo::createScalarConstantOp(rewriter, op.getLoc(),
+                                                          type_lapack_int, 102);
+    auto m = mlir::stablehlo::createScalarConstantOp(
+        rewriter, op.getLoc(), type_lapack_int, inputShape[0]);
+    auto n = mlir::stablehlo::createScalarConstantOp(
+        rewriter, op.getLoc(), type_lapack_int, inputShape[1]);
     // one elementary reflector per entry of `tau`
-    auto k = lapackInt(cast<RankedTensorType>(tau.getType()).getShape().back());
-    auto lda = lapackInt(inputShape[0]);
+    auto k = mlir::stablehlo::createScalarConstantOp(
+        rewriter, op.getLoc(), type_lapack_int,
+        cast<RankedTensorType>(tau.getType()).getShape().back());
+    auto lda = mlir::stablehlo::createScalarConstantOp(
+        rewriter, op.getLoc(), type_lapack_int, inputShape[0]);
 
     SmallVector<bool> isColMajorArr(7, true);
     SmallVector<int64_t> operandRanks = {0, 0, 0, 0, 2, 0, 1};
@@ -941,50 +962,63 @@ struct OrmqrOpLowering : public OpRewritePattern<enzymexla::OrmqrOp> {
                                            func_type);
       rewriter.setInsertionPointToStart(func.addEntryBlock(rewriter));
 
-      auto load = [&](Type type, unsigned argIdx) {
-        return LLVM::LoadOp::create(rewriter, op.getLoc(), type,
-                                    func.getArgument(argIdx))
-            .getResult();
-      };
+      auto layout = LLVM::LoadOp::create(
+          rewriter, op.getLoc(), type_llvm_lapack_int, func.getArgument(0));
+      auto side = LLVM::LoadOp::create(rewriter, op.getLoc(), type_llvm_char,
+                                       func.getArgument(1));
+      auto trans = LLVM::LoadOp::create(rewriter, op.getLoc(), type_llvm_char,
+                                        func.getArgument(2));
+      auto m = LLVM::LoadOp::create(rewriter, op.getLoc(), type_llvm_lapack_int,
+                                    func.getArgument(3));
+      auto n = LLVM::LoadOp::create(rewriter, op.getLoc(), type_llvm_lapack_int,
+                                    func.getArgument(4));
+      auto k = LLVM::LoadOp::create(rewriter, op.getLoc(), type_llvm_lapack_int,
+                                    func.getArgument(5));
+      auto lda = LLVM::LoadOp::create(
+          rewriter, op.getLoc(), type_llvm_lapack_int, func.getArgument(7));
+      auto ldc = LLVM::LoadOp::create(
+          rewriter, op.getLoc(), type_llvm_lapack_int, func.getArgument(10));
 
       // call to `lapacke_*(or|un)mqr*`
       LLVM::CallOp::create(rewriter, op.getLoc(),
                            TypeRange{type_llvm_lapack_int},
                            SymbolRefAttr::get(ctx, bind_fn),
                            ValueRange{
-                               load(type_llvm_lapack_int, 0),  // layout
-                               load(type_llvm_char, 1),        // side
-                               load(type_llvm_char, 2),        // trans
-                               load(type_llvm_lapack_int, 3),  // m
-                               load(type_llvm_lapack_int, 4),  // n
-                               load(type_llvm_lapack_int, 5),  // k
-                               func.getArgument(6),            // A
-                               load(type_llvm_lapack_int, 7),  // lda
-                               func.getArgument(8),            // tau
-                               func.getArgument(9),            // C
-                               load(type_llvm_lapack_int, 10), // ldc
+                               layout.getResult(),
+                               side.getResult(),
+                               trans.getResult(),
+                               m.getResult(),
+                               n.getResult(),
+                               k.getResult(),
+                               func.getArgument(6), // A
+                               lda.getResult(),
+                               func.getArgument(8), // tau
+                               func.getArgument(9), // C
+                               ldc.getResult(),
                            });
 
       LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
     }
 
     // emit the `enzymexla.jit_call` op to `(or|un)mqr` wrapper
-    auto lapackInt = [&](int64_t value) {
-      return mlir::stablehlo::createScalarConstantOp(rewriter, op.getLoc(),
-                                                     type_lapack_int, value);
-    };
 
     // `101` for row-major, `102` for col-major
-    auto layout = lapackInt(102);
+    auto layout = mlir::stablehlo::createScalarConstantOp(rewriter, op.getLoc(),
+                                                          type_lapack_int, 102);
     auto side = mlir::stablehlo::createScalarConstantOp(
         rewriter, op.getLoc(), type_llvm_char, side_value);
     auto trans = mlir::stablehlo::createScalarConstantOp(
         rewriter, op.getLoc(), type_llvm_char, trans_value);
-    auto m = lapackInt(mC);
-    auto n = lapackInt(nC);
-    auto k = lapackInt(k_value);
-    auto lda = lapackInt(lda_value);
-    auto ldc = lapackInt(ldc_value);
+    auto m = mlir::stablehlo::createScalarConstantOp(rewriter, op.getLoc(),
+                                                     type_lapack_int, mC);
+    auto n = mlir::stablehlo::createScalarConstantOp(rewriter, op.getLoc(),
+                                                     type_lapack_int, nC);
+    auto k = mlir::stablehlo::createScalarConstantOp(rewriter, op.getLoc(),
+                                                     type_lapack_int, k_value);
+    auto lda = mlir::stablehlo::createScalarConstantOp(
+        rewriter, op.getLoc(), type_lapack_int, lda_value);
+    auto ldc = mlir::stablehlo::createScalarConstantOp(
+        rewriter, op.getLoc(), type_lapack_int, ldc_value);
 
     SmallVector<bool> isColMajorArr(11, true);
     SmallVector<int64_t> operandRanks = {0, 0, 0, 0, 0, 0, 2, 0, 1, 2, 0};
@@ -1199,54 +1233,73 @@ struct GemqrtOpLowering : public OpRewritePattern<enzymexla::GemqrtOp> {
                                            func_type);
       rewriter.setInsertionPointToStart(func.addEntryBlock(rewriter));
 
-      auto load = [&](Type type, unsigned argIdx) {
-        return LLVM::LoadOp::create(rewriter, op.getLoc(), type,
-                                    func.getArgument(argIdx))
-            .getResult();
-      };
+      auto layout = LLVM::LoadOp::create(
+          rewriter, op.getLoc(), type_llvm_lapack_int, func.getArgument(0));
+      auto side = LLVM::LoadOp::create(rewriter, op.getLoc(), type_llvm_char,
+                                       func.getArgument(1));
+      auto trans = LLVM::LoadOp::create(rewriter, op.getLoc(), type_llvm_char,
+                                        func.getArgument(2));
+      auto m = LLVM::LoadOp::create(rewriter, op.getLoc(), type_llvm_lapack_int,
+                                    func.getArgument(3));
+      auto n = LLVM::LoadOp::create(rewriter, op.getLoc(), type_llvm_lapack_int,
+                                    func.getArgument(4));
+      auto k = LLVM::LoadOp::create(rewriter, op.getLoc(), type_llvm_lapack_int,
+                                    func.getArgument(5));
+      auto nb = LLVM::LoadOp::create(rewriter, op.getLoc(),
+                                     type_llvm_lapack_int, func.getArgument(6));
+      auto ldv = LLVM::LoadOp::create(
+          rewriter, op.getLoc(), type_llvm_lapack_int, func.getArgument(8));
+      auto ldt = LLVM::LoadOp::create(
+          rewriter, op.getLoc(), type_llvm_lapack_int, func.getArgument(10));
+      auto ldc = LLVM::LoadOp::create(
+          rewriter, op.getLoc(), type_llvm_lapack_int, func.getArgument(12));
 
       // call to `lapacke_*gemqrt*`
       LLVM::CallOp::create(rewriter, op.getLoc(),
                            TypeRange{type_llvm_lapack_int},
                            SymbolRefAttr::get(ctx, bind_fn),
                            ValueRange{
-                               load(type_llvm_lapack_int, 0),  // layout
-                               load(type_llvm_char, 1),        // side
-                               load(type_llvm_char, 2),        // trans
-                               load(type_llvm_lapack_int, 3),  // m
-                               load(type_llvm_lapack_int, 4),  // n
-                               load(type_llvm_lapack_int, 5),  // k
-                               load(type_llvm_lapack_int, 6),  // nb
-                               func.getArgument(7),            // V
-                               load(type_llvm_lapack_int, 8),  // ldv
-                               func.getArgument(9),            // T
-                               load(type_llvm_lapack_int, 10), // ldt
-                               func.getArgument(11),           // C
-                               load(type_llvm_lapack_int, 12), // ldc
+                               layout.getResult(),
+                               side.getResult(),
+                               trans.getResult(),
+                               m.getResult(),
+                               n.getResult(),
+                               k.getResult(),
+                               nb.getResult(),
+                               func.getArgument(7), // V
+                               ldv.getResult(),
+                               func.getArgument(9), // T
+                               ldt.getResult(),
+                               func.getArgument(11), // C
+                               ldc.getResult(),
                            });
 
       LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
     }
 
     // emit the `enzymexla.jit_call` op to `gemqrt` wrapper
-    auto lapackInt = [&](int64_t value) {
-      return mlir::stablehlo::createScalarConstantOp(rewriter, op.getLoc(),
-                                                     type_lapack_int, value);
-    };
 
     // `101` for row-major, `102` for col-major
-    auto layout = lapackInt(102);
+    auto layout = mlir::stablehlo::createScalarConstantOp(rewriter, op.getLoc(),
+                                                          type_lapack_int, 102);
     auto side = mlir::stablehlo::createScalarConstantOp(
         rewriter, op.getLoc(), type_llvm_char, side_value);
     auto trans = mlir::stablehlo::createScalarConstantOp(
         rewriter, op.getLoc(), type_llvm_char, trans_value);
-    auto m = lapackInt(C_shape[0]);
-    auto n = lapackInt(C_shape[1]);
-    auto k = lapackInt(k_value);
-    auto nb = lapackInt(nb_value);
-    auto ldv = lapackInt(ldv_value);
-    auto ldt = lapackInt(ldt_value);
-    auto ldc = lapackInt(ldc_value);
+    auto m = mlir::stablehlo::createScalarConstantOp(
+        rewriter, op.getLoc(), type_lapack_int, C_shape[0]);
+    auto n = mlir::stablehlo::createScalarConstantOp(
+        rewriter, op.getLoc(), type_lapack_int, C_shape[1]);
+    auto k = mlir::stablehlo::createScalarConstantOp(rewriter, op.getLoc(),
+                                                     type_lapack_int, k_value);
+    auto nb = mlir::stablehlo::createScalarConstantOp(
+        rewriter, op.getLoc(), type_lapack_int, nb_value);
+    auto ldv = mlir::stablehlo::createScalarConstantOp(
+        rewriter, op.getLoc(), type_lapack_int, ldv_value);
+    auto ldt = mlir::stablehlo::createScalarConstantOp(
+        rewriter, op.getLoc(), type_lapack_int, ldt_value);
+    auto ldc = mlir::stablehlo::createScalarConstantOp(
+        rewriter, op.getLoc(), type_lapack_int, ldc_value);
 
     SmallVector<bool> isColMajorArr(13, true);
     SmallVector<int64_t> operandRanks = {0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 2, 0};
