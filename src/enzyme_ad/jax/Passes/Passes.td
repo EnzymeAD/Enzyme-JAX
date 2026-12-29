@@ -1998,6 +1998,11 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     fold a conditional scalar update into the dense store when
     the original bounds prove the index lies in the same row. Keep the
     branch and scalar mask. Round both terms as for CUDA atomics.
+    If gradient-grid proves unique ownership of a fresh row prefix,
+    combine up to two earlier bounded scalar additions with its vector
+    store in program order. For FP16/BF16 a single unmasked argument
+    index may be checked at runtime. Retain the original atomic updates
+    whenever the uniform index can cross the row boundary.
 
     With the tiled gradient contract, tensor-core-reduce also narrows
     dot inputs before removing relaxed gradient atomic adds. Preserve

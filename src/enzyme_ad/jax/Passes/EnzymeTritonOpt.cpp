@@ -606,11 +606,7 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
       return failure();
     // The only incoming edge of an early-return guard's other successor
     // comes from entry. The update can be skipped but cannot repeat.
-    // Multiple updates still require the original single-block ordering.
     bool guarded = op->getBlock()->getSinglePredecessor() == arg.getOwner();
-    if (!arg.getOwner()->getParent()->hasOneBlock() &&
-        (!guarded || updates.size() != 1))
-      return failure();
     for (auto site : updates)
       if (site.getAtomicRmwOp() != tt::RMWOp::FADD ||
           site.getSem() != tt::MemSemantic::RELAXED ||
@@ -622,6 +618,13 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
 
     auto fn = cast<tt::FuncOp>(arg.getOwner()->getParentOp());
     if (!hasOnlyKnownAccesses(fn, /*checkLoads=*/true))
+      return failure();
+    if (fresh && cudaAtomicAdd && !grid.empty() && updates.size() >= 2 &&
+        updates.size() <= 3 && (op->getBlock() == arg.getOwner() || guarded) &&
+        succeeded(foldRowPoints(rewriter, arg, op, updates, elem)))
+      return success();
+    if (!arg.getOwner()->getParent()->hasOneBlock() &&
+        (!guarded || updates.size() != 1))
       return failure();
     // With an existing accumulator the scalar and dense updates
     // must be handled together in program order.
@@ -1154,7 +1157,8 @@ private:
   // Prove the masked point is in [0, width) before narrowing its i64
   // index. With one column tile, any pid_y * block starts at zero. A
   // clipped tile end may be smaller than the width, never larger.
-  bool inRow(Value mask, Value index, Block *entry, int64_t width) const {
+  bool inRow(Value mask, Value index, Block *entry, int64_t width,
+             bool zeroBased = false) const {
     auto bounds = mask.getDefiningOp<arith::AndIOp>();
     if (!bounds)
       return false;
@@ -1174,14 +1178,226 @@ private:
     };
     Value lo = narrow(lower.getRhs()), hi = narrow(upper.getRhs());
     auto start = lo.getDefiningOp<arith::MulIOp>();
-    if (!matchPattern(lo, m_Zero()) &&
-        !(start && (isPid(start.getLhs(), tt::ProgramIDDim::Y) ||
-                    isPid(start.getRhs(), tt::ProgramIDDim::Y))))
-      return false;
+    if (!matchPattern(lo, m_Zero())) {
+      if (zeroBased || !start ||
+          (!isPid(start.getLhs(), tt::ProgramIDDim::Y) &&
+           !isPid(start.getRhs(), tt::ProgramIDDim::Y)))
+        return false;
+    }
     if (auto end = hi.getDefiningOp<arith::MinSIOp>())
       return isWidth(end.getLhs(), entry, width) ||
              isWidth(end.getRhs(), entry, width);
     return isWidth(hi, entry, width);
+  }
+
+  // Forward scalar contributions to a later dense update without
+  // speculating a load from an untaken branch.
+  static scf::IfOp exposePoint(PatternRewriter &b, scf::IfOp branch,
+                               bool inThen, ValueRange active,
+                               ValueRange inactive) {
+    b.setInsertionPoint(branch);
+    SmallVector<Type> types(branch.getResultTypes());
+    llvm::append_range(types, active.getTypes());
+    auto updated =
+        scf::IfOp::create(b, branch.getLoc(), types, branch.getCondition(),
+                          /*addThenBlock=*/false, /*addElseBlock=*/false);
+    updated->setAttrs(branch->getAttrs());
+    b.inlineRegionBefore(branch.getThenRegion(), updated.getThenRegion(),
+                         updated.getThenRegion().end());
+    b.inlineRegionBefore(branch.getElseRegion(), updated.getElseRegion(),
+                         updated.getElseRegion().end());
+    auto yieldExtra = [&](Block *block, bool taken) {
+      auto yield = block->getTerminator();
+      b.modifyOpInPlace(yield, [&] {
+        yield->insertOperands(yield->getNumOperands(),
+                              taken ? active : inactive);
+      });
+    };
+    yieldExtra(updated.thenBlock(), inThen);
+    if (updated.getElseRegion().empty()) {
+      b.createBlock(&updated.getElseRegion());
+      scf::YieldOp::create(b, branch.getLoc(), inactive);
+    } else {
+      yieldExtra(updated.elseBlock(), !inThen);
+    }
+    b.replaceOp(branch,
+                updated.getResults().take_front(branch.getNumResults()));
+    return updated;
+  }
+
+  // When a program owns a full row it can also perform earlier scalar
+  // updates in registers. Match the same base and a unit-stride prefix.
+  // The general grid proof must establish that no other program writes
+  // the prefix, even when the row is skipped by an early return.
+  LogicalResult foldRowPoints(PatternRewriter &b, BlockArgument arg,
+                              tt::AtomicRMWOp dense,
+                              ArrayRef<tt::AtomicRMWOp> updates,
+                              Type elem) const {
+    using Pred = arith::CmpIPredicate;
+    auto type = dyn_cast<RankedTensorType>(dense.getVal().getType());
+    if (!type || type.getRank() != 1 || type.getEncoding() ||
+        type.getElementType() != elem || !type.hasStaticShape() ||
+        type.getDimSize(0) > INT32_MAX || !dense.getMask())
+      return failure();
+    auto ptr = dense.getPtr().getDefiningOp<tt::AddPtrOp>();
+    auto mask = dense.getMask().getDefiningOp<arith::CmpIOp>();
+    if (!ptr || !mask || mask.getPredicate() != Pred::slt ||
+        mask.getLhs() != ptr.getOffset())
+      return failure();
+    auto lanes = ptr.getOffset().getDefiningOp<tt::MakeRangeOp>();
+    auto splat = ptr.getPtr().getDefiningOp<tt::SplatOp>();
+    auto limit = mask.getRhs().getDefiningOp<tt::SplatOp>();
+    if (!lanes || lanes.getStart() != 0 || !splat || !limit)
+      return failure();
+    auto row = splat.getSrc().getDefiningOp<tt::AddPtrOp>();
+    auto widthArg = dyn_cast<BlockArgument>(limit.getSrc());
+    if (!row || row.getPtr() != arg || !widthArg ||
+        widthArg.getOwner() != arg.getOwner() ||
+        !widthArg.getType().isInteger(32))
+      return failure();
+    int64_t width = 0;
+    for (size_t i = 0; i + 1 < constants.size(); i += 2)
+      if (constants[i] == widthArg.getArgNumber())
+        width = constants[i + 1];
+    if (width <= 0 || width > lanes.getEnd())
+      return failure();
+
+    struct Point {
+      tt::AtomicRMWOp op;
+      OpOperand *index;
+      scf::IfOp branch;
+      Operation *order;
+    };
+    SmallVector<Point> points;
+    Value uniform;
+    Block *block = dense->getBlock();
+    for (auto op : updates) {
+      if (op == dense)
+        continue;
+      auto addr = op.getPtr().getDefiningOp<tt::AddPtrOp>();
+      if (!addr || op.getVal().getType() != elem)
+        return failure();
+      scf::IfOp branch;
+      Operation *order = op;
+      if (op->getBlock() != block) {
+        branch = dyn_cast<scf::IfOp>(op->getParentOp());
+        if (!branch || branch->getBlock() != block ||
+            llvm::any_of(points,
+                         [&](const Point &p) { return p.branch == branch; }))
+          return failure();
+        order = branch;
+      }
+      if (!order->isBeforeInBlock(dense))
+        return failure();
+      OpOperand *column = nullptr;
+      if (addr.getPtr() == row.getResult()) {
+        column = &addr->getOpOperand(1);
+      } else if (addr.getPtr() == arg) {
+        auto offset = addr.getOffset().getDefiningOp<arith::AddIOp>();
+        if (!offset || !offset.getType().isInteger(64))
+          return failure();
+        if (offset.getLhs() == row.getOffset())
+          column = &offset->getOpOperand(1);
+        if (offset.getRhs() == row.getOffset())
+          column = &offset->getOpOperand(0);
+      }
+      if (!column)
+        return failure();
+      Value index = column->get();
+      if (!(index.getType().isInteger(32) || index.getType().isInteger(64)))
+        return failure();
+      if (op.getMask()) {
+        if (!inRow(op.getMask(), index, arg.getOwner(), width,
+                   /*zeroBased=*/true))
+          return failure();
+      } else {
+        // An unmasked offset need not be in the row. Check a single
+        // launch-uniform index once, preserving all original atomics
+        // on a launch that can address a different program's row.
+        // Limit the extra branch to narrow atomic adds.
+        // Keep native FP32 atomics when we cannot prove the range.
+        auto formal = dyn_cast<BlockArgument>(index);
+        if (!formal || formal.getOwner() != arg.getOwner() ||
+            !index.getType().isInteger(32) || uniform || elem.isF32())
+          return failure();
+        uniform = index;
+      }
+      // A preceding branch may yield the column. Track its operand so
+      // extending the branch also updates this reference.
+      points.push_back({op, column, branch, order});
+    }
+    auto sites =
+        enzyme::getTritonRevisitedUpdates({dense}, arg, grid, constants);
+    if (!sites || !sites->empty())
+      return failure();
+    llvm::sort(points, [](const Point &a, const Point &b) {
+      return a.order->isBeforeInBlock(b.order);
+    });
+
+    auto loc = dense.getLoc();
+    b.setInsertionPoint(points.front().order);
+    Value fallback;
+    if (uniform)
+      fallback = arith::CmpIOp::create(b, loc, Pred::uge, uniform, widthArg);
+    Value zero = arith::ConstantOp::create(b, loc, b.getZeroAttr(elem));
+    Value skip = arith::ConstantIntOp::create(b, loc, -1, 32);
+    SmallVector<std::pair<Value, Value>> terms;
+    for (auto [op, index, branch, order] : points) {
+      b.setInsertionPoint(op);
+      Value i = index->get();
+      if (i.getType().isInteger(64))
+        i = arith::TruncIOp::create(b, loc, b.getI32Type(), i);
+      Value value = op.getVal();
+      if (auto valid = op.getMask())
+        i = arith::SelectOp::create(b, loc, valid, i, skip);
+      if (branch) {
+        auto next = exposePoint(b, branch, op->getBlock() == branch.thenBlock(),
+                                {i, value}, {skip, zero});
+        i = next.getResults().take_back(2).front();
+        value = next.getResults().back();
+      }
+      terms.emplace_back(i, value);
+      if (fallback) {
+        b.setInsertionPoint(op);
+        Value keep = fallback;
+        if (auto valid = op.getMask())
+          keep = arith::AndIOp::create(b, loc, valid, fallback);
+        b.modifyOpInPlace(op, [&] { op.getMaskMutable().assign(keep); });
+      } else {
+        b.eraseOp(op);
+      }
+    }
+
+    b.setInsertionPoint(dense);
+    if (fallback) {
+      auto guard = scf::IfOp::create(b, loc, fallback, /*withElseRegion=*/true);
+      b.moveOpBefore(dense, guard.thenYield());
+      b.setInsertionPoint(guard.elseYield());
+    }
+    // Points may coincide. Round the original additions in program order,
+    // including signed zero and CUDA's flush-to-zero behavior for FP32.
+    Value acc = arith::ConstantOp::create(b, loc, b.getZeroAttr(type));
+    Value first;
+    for (auto [index, value] : terms) {
+      Value part = addToZero(b, loc, value, zero, elem);
+      if (first) {
+        // Combine a collision in the scalar type before broadcasting.
+        Value same =
+            arith::CmpIOp::create(b, loc, Pred::eq, terms.front().first, index);
+        Value both = roundedAdd(b, loc, first, value, elem);
+        part = arith::SelectOp::create(b, loc, same, both, part);
+      }
+      first = part;
+      Value col = tt::SplatOp::create(b, loc, lanes.getType(), index);
+      Value hit = arith::CmpIOp::create(b, loc, Pred::eq, lanes, col);
+      Value amount = tt::SplatOp::create(b, loc, type, part);
+      acc = arith::SelectOp::create(b, loc, hit, amount, acc);
+    }
+    Value total = roundedAdd(b, loc, acc, dense.getVal(), elem);
+    tt::StoreOp::create(b, loc, dense.getPtr(), total, dense.getMask());
+    if (!fallback)
+      b.eraseOp(dense);
+    return success();
   }
 
   // For a single tile per row, fold a predicated scalar update into
@@ -1244,49 +1460,23 @@ private:
     Location loc = point.getLoc();
     b.setInsertionPoint(branch);
     Value zero = arith::ConstantOp::create(b, loc, b.getZeroAttr(elem));
-    SmallVector<Type> types(branch.getResultTypes());
-    types.push_back(elem);
     Value skip;
-    if (!fresh) {
-      types.push_back(b.getI1Type());
+    if (!fresh)
       skip = arith::ConstantIntOp::create(b, loc, 0, 1);
-    }
-    auto updated =
-        scf::IfOp::create(b, branch.getLoc(), types, branch.getCondition(),
-                          /*addThenBlock=*/false, /*addElseBlock=*/false);
-    updated->setAttrs(branch->getAttrs());
-    b.inlineRegionBefore(branch.getThenRegion(), updated.getThenRegion(),
-                         updated.getThenRegion().end());
-    b.inlineRegionBefore(branch.getElseRegion(), updated.getElseRegion(),
-                         updated.getElseRegion().end());
     b.setInsertionPoint(point);
     Value selected = point.getVal();
     if (fresh)
       selected =
           arith::SelectOp::create(b, loc, point.getMask(), selected, zero);
-    bool inThen = point->getBlock() == updated.thenBlock();
+    bool inThen = point->getBlock() == branch.thenBlock();
     SmallVector<Value> active{selected}, inactive{zero};
     if (!fresh) {
       active.push_back(point.getMask());
       inactive.push_back(skip);
     }
-    auto yieldExtra = [&](Block *block, bool taken) {
-      auto yield = block->getTerminator();
-      b.modifyOpInPlace(yield, [&] {
-        yield->insertOperands(yield->getNumOperands(),
-                              taken ? active : inactive);
-      });
-    };
-    yieldExtra(updated.thenBlock(), inThen);
-    if (updated.getElseRegion().empty()) {
-      b.createBlock(&updated.getElseRegion());
-      scf::YieldOp::create(b, loc, inactive);
-    } else {
-      yieldExtra(updated.elseBlock(), !inThen);
-    }
     b.eraseOp(point);
     unsigned n = branch.getNumResults();
-    b.replaceOp(branch, updated.getResults().take_front(n));
+    auto updated = exposePoint(b, branch, inThen, active, inactive);
     Value contribution = updated.getResult(n);
 
     b.setInsertionPoint(dense);
