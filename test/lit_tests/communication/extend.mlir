@@ -85,19 +85,30 @@ func.func @main(%arg0: tensor<20x24x80xf64> {sdy.sharding = #sdy.sharding<@mesh1
 // PAD-NEXT:  }
 
 // SEL:  func.func @main(%arg0: tensor<20x24x80xf64> {sdy.sharding = #sdy.sharding<@mesh1, [{"z"}, {"y"}, {"x"}]>}) -> (tensor<1x10x82xf64> {sdy.sharding = #sdy.sharding<@mesh1, [{"z"}, {"y"}, {"x"}]>}) {
-// SEL-NEXT:    %c = stablehlo.constant dense<81> : tensor<1x10x82xi32>
-// SEL-NEXT:    %c_0 = stablehlo.constant dense<1> : tensor<1x10x82xi32>
 // SEL-NEXT:    %cst = stablehlo.constant dense<0.000000e+00> : tensor<f64>
 // SEL-NEXT:    %0 = stablehlo.slice %arg0 [11:12, 7:17, 0:80] {sdy.sharding = #sdy.sharding_per_value<[<@mesh1, [{"z"}, {"y"}, {"x"}]>]>} : (tensor<20x24x80xf64>) -> tensor<1x10x80xf64>
-// SEL-NEXT:    %1 = stablehlo.pad %0, %cst, low = [0, 0, 1], high = [0, 0, 1], interior = [0, 0, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh1, [{"z"}, {"y"}, {"x"}]>]>} : (tensor<1x10x80xf64>, tensor<f64>) -> tensor<1x10x82xf64>
-// SEL-NEXT:    %2 = stablehlo.iota dim = 2 {sdy.sharding = #sdy.sharding_per_value<[<@mesh1, [{"z"}, {"y"}, {"x"}]>]>} : tensor<1x10x82xi32>
-// SEL-NEXT:    %3 = stablehlo.pad %0, %cst, low = [0, 0, 0], high = [0, 0, 2], interior = [0, 0, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh1, [{"z"}, {"y"}, {"x"}]>]>} : (tensor<1x10x80xf64>, tensor<f64>) -> tensor<1x10x82xf64>
-// SEL-NEXT:    %4 = stablehlo.compare  LT, %2, %c_0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh1, [{"z"}, {"y"}, {"x"}]>]>} : (tensor<1x10x82xi32>, tensor<1x10x82xi32>) -> tensor<1x10x82xi1>
-// SEL-NEXT:    %5 = stablehlo.select %4, %3, %1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh1, [{"z"}, {"y"}, {"x"}]>]>} : tensor<1x10x82xi1>, tensor<1x10x82xf64>
-// SEL-NEXT:    %6 = stablehlo.pad %0, %cst, low = [0, 0, 2], high = [0, 0, 0], interior = [0, 0, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh1, [{"z"}, {"y"}, {"x"}]>]>} : (tensor<1x10x80xf64>, tensor<f64>) -> tensor<1x10x82xf64>
-// SEL-NEXT:    %7 = stablehlo.compare  LT, %2, %c {sdy.sharding = #sdy.sharding_per_value<[<@mesh1, [{"z"}, {"y"}, {"x"}]>]>} : (tensor<1x10x82xi32>, tensor<1x10x82xi32>) -> tensor<1x10x82xi1>
-// SEL-NEXT:    %8 = stablehlo.select %7, %5, %6 {sdy.sharding = #sdy.sharding_per_value<[<@mesh1, [{"z"}, {"y"}, {"x"}]>]>} : tensor<1x10x82xi1>, tensor<1x10x82xf64>
-// SEL-NEXT:    return %8 : tensor<1x10x82xf64>
+// SEL-NEXT:    %1 = stablehlo.pad %0, %cst, low = [0, 0, 1], high = [0, 0, 3], interior = [0, 0, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh1, [{"z"}, {"y"}, {"x"}]>]>} : (tensor<1x10x80xf64>, tensor<f64>) -> tensor<1x10x84xf64>
+// SEL-NEXT:    %2 = stablehlo.iota dim = 0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh1, [{"x"}]>]>} : tensor<84xi32>
+// SEL-NEXT:    %3 = sdy.manual_computation(%1, %2) in_shardings=[<@mesh1, [{"z"}, {"y"}, {"x"}]>, <@mesh1, [{"x"}]>] out_shardings=[<@mesh1, [{"z"}, {"y"}, {"x"}]>] manual_axes={"z", "x", "y"} (%arg1: tensor<1x2x21xf64>, %arg2: tensor<21xi32>) {
+// SEL-NEXT:      %c = stablehlo.constant dense<63> : tensor<i32>
+// SEL-NEXT:      %c_0 = stablehlo.constant dense<0> : tensor<i32>
+// SEL-NEXT:      %5 = stablehlo.slice %arg2 [0:1] : (tensor<21xi32>) -> tensor<1xi32>
+// SEL-NEXT:      %6 = stablehlo.reshape %5 : (tensor<1xi32>) -> tensor<i32>
+// SEL-NEXT:      %7 = stablehlo.compare  EQ, %6, %c_0 : (tensor<i32>, tensor<i32>) -> tensor<i1>
+// SEL-NEXT:      %8 = stablehlo.slice %arg1 [0:1, 0:2, 1:2] : (tensor<1x2x21xf64>) -> tensor<1x2x1xf64>
+// SEL-NEXT:      %9 = stablehlo.slice %arg1 [0:1, 0:2, 1:21] : (tensor<1x2x21xf64>) -> tensor<1x2x20xf64>
+// SEL-NEXT:      %10 = stablehlo.concatenate %8, %9, dim = 2 : (tensor<1x2x1xf64>, tensor<1x2x20xf64>) -> tensor<1x2x21xf64>
+// SEL-NEXT:      %11 = stablehlo.select %7, %10, %arg1 : tensor<i1>, tensor<1x2x21xf64>
+// SEL-NEXT:      %12 = stablehlo.compare  EQ, %6, %c : (tensor<i32>, tensor<i32>) -> tensor<i1>
+// SEL-NEXT:      %13 = stablehlo.slice %11 [0:1, 0:2, 0:18] : (tensor<1x2x21xf64>) -> tensor<1x2x18xf64>
+// SEL-NEXT:      %14 = stablehlo.slice %11 [0:1, 0:2, 17:18] : (tensor<1x2x21xf64>) -> tensor<1x2x1xf64>
+// SEL-NEXT:      %15 = stablehlo.slice %11 [0:1, 0:2, 19:21] : (tensor<1x2x21xf64>) -> tensor<1x2x2xf64>
+// SEL-NEXT:      %16 = stablehlo.concatenate %13, %14, %15, dim = 2 : (tensor<1x2x18xf64>, tensor<1x2x1xf64>, tensor<1x2x2xf64>) -> tensor<1x2x21xf64>
+// SEL-NEXT:      %17 = stablehlo.select %12, %16, %11 : tensor<i1>, tensor<1x2x21xf64>
+// SEL-NEXT:      sdy.return %17 : tensor<1x2x21xf64>
+// SEL-NEXT:    } : (tensor<1x10x84xf64>, tensor<84xi32>) -> tensor<1x10x84xf64>
+// SEL-NEXT:    %4 = stablehlo.slice %3 [0:1, 0:10, 0:82] {sdy.sharding = #sdy.sharding_per_value<[<@mesh1, [{"z"}, {"y"}, {"x"}]>]>} : (tensor<1x10x84xf64>) -> tensor<1x10x82xf64>
+// SEL-NEXT:    return %4 : tensor<1x10x82xf64>
 // SEL-NEXT:  }
 
 sdy.mesh @mesh2 = <["z"=1, "x"=2, "y"=5]>
@@ -145,18 +156,27 @@ func.func @main2(%arg0: tensor<20x24x80xf64> {sdy.sharding = #sdy.sharding<@mesh
 // PAD-NEXT: }
 
 // SEL:  func.func @main2(%arg0: tensor<20x24x80xf64> {sdy.sharding = #sdy.sharding<@mesh2, [{"z"}, {"y"}, {"x"}]>}) -> (tensor<1x10x82xf64> {sdy.sharding = #sdy.sharding<@mesh2, [{"z"}, {"y"}, {"x"}]>}) {
-// SEL-NEXT:    %c = stablehlo.constant dense<81> : tensor<1x10x82xi32>
-// SEL-NEXT:    %c_0 = stablehlo.constant dense<1> : tensor<1x10x82xi32>
 // SEL-NEXT:    %cst = stablehlo.constant dense<0.000000e+00> : tensor<f64>
 // SEL-NEXT:    %0 = stablehlo.slice %arg0 [11:12, 7:17, 0:80] {sdy.sharding = #sdy.sharding_per_value<[<@mesh2, [{"z"}, {"y"}, {"x"}]>]>} : (tensor<20x24x80xf64>) -> tensor<1x10x80xf64>
 // SEL-NEXT:    %1 = stablehlo.pad %0, %cst, low = [0, 0, 1], high = [0, 0, 1], interior = [0, 0, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh2, [{"z"}, {"y"}, {"x"}]>]>} : (tensor<1x10x80xf64>, tensor<f64>) -> tensor<1x10x82xf64>
-// SEL-NEXT:    %2 = stablehlo.iota dim = 2 {sdy.sharding = #sdy.sharding_per_value<[<@mesh2, [{"z"}, {"y"}, {"x"}]>]>} : tensor<1x10x82xi32>
-// SEL-NEXT:    %3 = stablehlo.pad %0, %cst, low = [0, 0, 0], high = [0, 0, 2], interior = [0, 0, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh2, [{"z"}, {"y"}, {"x"}]>]>} : (tensor<1x10x80xf64>, tensor<f64>) -> tensor<1x10x82xf64>
-// SEL-NEXT:    %4 = stablehlo.compare  LT, %2, %c_0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh2, [{"z"}, {"y"}, {"x"}]>]>} : (tensor<1x10x82xi32>, tensor<1x10x82xi32>) -> tensor<1x10x82xi1>
-// SEL-NEXT:    %5 = stablehlo.select %4, %3, %1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh2, [{"z"}, {"y"}, {"x"}]>]>} : tensor<1x10x82xi1>, tensor<1x10x82xf64>
-// SEL-NEXT:    %6 = stablehlo.pad %0, %cst, low = [0, 0, 2], high = [0, 0, 0], interior = [0, 0, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh2, [{"z"}, {"y"}, {"x"}]>]>} : (tensor<1x10x80xf64>, tensor<f64>) -> tensor<1x10x82xf64>
-// SEL-NEXT:    %7 = stablehlo.compare  LT, %2, %c {sdy.sharding = #sdy.sharding_per_value<[<@mesh2, [{"z"}, {"y"}, {"x"}]>]>} : (tensor<1x10x82xi32>, tensor<1x10x82xi32>) -> tensor<1x10x82xi1>
-// SEL-NEXT:    %8 = stablehlo.select %7, %5, %6 {sdy.sharding = #sdy.sharding_per_value<[<@mesh2, [{"z"}, {"y"}, {"x"}]>]>} : tensor<1x10x82xi1>, tensor<1x10x82xf64>
-// SEL-NEXT:    return %8 : tensor<1x10x82xf64>
+// SEL-NEXT:    %2 = stablehlo.iota dim = 0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh2, [{"x"}]>]>} : tensor<82xi32>
+// SEL-NEXT:    %3 = sdy.manual_computation(%1, %2) in_shardings=[<@mesh2, [{"z"}, {"y"}, {"x"}]>, <@mesh2, [{"x"}]>] out_shardings=[<@mesh2, [{"z"}, {"y"}, {"x"}]>] manual_axes={"z", "x", "y"} (%arg1: tensor<1x2x41xf64>, %arg2: tensor<41xi32>) {
+// SEL-NEXT:      %c = stablehlo.constant dense<41> : tensor<i32>
+// SEL-NEXT:      %c_0 = stablehlo.constant dense<0> : tensor<i32>
+// SEL-NEXT:      %4 = stablehlo.slice %arg2 [0:1] : (tensor<41xi32>) -> tensor<1xi32>
+// SEL-NEXT:      %5 = stablehlo.reshape %4 : (tensor<1xi32>) -> tensor<i32>
+// SEL-NEXT:      %6 = stablehlo.compare  EQ, %5, %c_0 : (tensor<i32>, tensor<i32>) -> tensor<i1>
+// SEL-NEXT:      %7 = stablehlo.slice %arg1 [0:1, 0:2, 1:2] : (tensor<1x2x41xf64>) -> tensor<1x2x1xf64>
+// SEL-NEXT:      %8 = stablehlo.slice %arg1 [0:1, 0:2, 1:41] : (tensor<1x2x41xf64>) -> tensor<1x2x40xf64>
+// SEL-NEXT:      %9 = stablehlo.concatenate %7, %8, dim = 2 : (tensor<1x2x1xf64>, tensor<1x2x40xf64>) -> tensor<1x2x41xf64>
+// SEL-NEXT:      %10 = stablehlo.select %6, %9, %arg1 : tensor<i1>, tensor<1x2x41xf64>
+// SEL-NEXT:      %11 = stablehlo.compare  EQ, %5, %c : (tensor<i32>, tensor<i32>) -> tensor<i1>
+// SEL-NEXT:      %12 = stablehlo.slice %10 [0:1, 0:2, 0:40] : (tensor<1x2x41xf64>) -> tensor<1x2x40xf64>
+// SEL-NEXT:      %13 = stablehlo.slice %10 [0:1, 0:2, 39:40] : (tensor<1x2x41xf64>) -> tensor<1x2x1xf64>
+// SEL-NEXT:      %14 = stablehlo.concatenate %12, %13, dim = 2 : (tensor<1x2x40xf64>, tensor<1x2x1xf64>) -> tensor<1x2x41xf64>
+// SEL-NEXT:      %15 = stablehlo.select %11, %14, %10 : tensor<i1>, tensor<1x2x41xf64>
+// SEL-NEXT:      sdy.return %15 : tensor<1x2x41xf64>
+// SEL-NEXT:    } : (tensor<1x10x82xf64>, tensor<82xi32>) -> tensor<1x10x82xf64>
+// SEL-NEXT:    return %3 : tensor<1x10x82xf64>
 // SEL-NEXT:  }
 

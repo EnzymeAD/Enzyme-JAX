@@ -124,6 +124,26 @@ int64_t getNumDevicesAlongDimension(const sdy::TensorShardingAttr &shardingAttr,
   return numDevices;
 }
 
+struct SpmdHaloShardBounds {
+  int64_t shardSize;
+  int64_t participatingShards;
+  int64_t lastShardSize;
+};
+
+// Computes the per-shard size, participating shard count, and final
+// participating shard size along `dim`, matching XLA SPMD's
+// ConstructHaloExchangeSuperShard and MultiPad bounds checks.
+static SpmdHaloShardBounds getSpmdHaloShardBounds(int64_t fullSize,
+                                                  int64_t numDevicesAlongDim) {
+  int64_t shardSize = (fullSize + numDevicesAlongDim - 1) / numDevicesAlongDim;
+  int64_t participatingShards = (fullSize + shardSize - 1) / shardSize;
+  int64_t lastShardSize =
+      (fullSize % participatingShards == 0)
+          ? shardSize
+          : (fullSize - (participatingShards - 1) * shardSize);
+  return {shardSize, participatingShards, lastShardSize};
+}
+
 SmallVector<int64_t, 16>
 generateShiftPairs(const sdy::TensorShardingAttr &shardingAttr, int dimension,
                    Operation *op, bool leftToRight, bool onlyEdges,
@@ -1801,6 +1821,205 @@ struct ExtendToPadCommOptimize : public OpRewritePattern<enzymexla::ExtendOp> {
   }
 };
 
+// Attempts to lower `extend` along a sharded dimension by padding the operand
+// once (to its final extended size, rounded up on any sharded dim so
+// `sdy.manual_computation` has exact shard divisibility) and filling the left
+// and/or right edge halos locally on the first / last participating shards.
+// This avoids the two extra full-tensor shifted pads (and their cross-shard
+// halo exchanges) emitted by the fallback path.
+static Value tryLowerExtendLocally(enzymexla::ExtendOp extend,
+                                   sdy::TensorShardingAttr extendSharding,
+                                   int64_t numDevicesAlongDimension,
+                                   PatternRewriter &rewriter) {
+  auto operandTy = dyn_cast<RankedTensorType>(extend.getOperand().getType());
+  auto outTy = dyn_cast<RankedTensorType>(extend.getType());
+  if (!operandTy || !outTy || !operandTy.hasStaticShape() ||
+      !outTy.hasStaticShape())
+    return nullptr;
+
+  int64_t ndims = outTy.getRank();
+  int64_t extendDim = extend.getDimension();
+  int64_t lhs = extend.getLhs();
+  int64_t rhs = extend.getRhs();
+  int64_t inSize = operandTy.getDimSize(extendDim);
+  int64_t outSize = outTy.getDimSize(extendDim);
+  if (inSize <= 0 || lhs > inSize || rhs > inSize)
+    return nullptr;
+
+  if (!extendSharding.getUnreducedAxes().empty() ||
+      extendSharding.getDimShardings().size() != static_cast<size_t>(ndims))
+    return nullptr;
+
+  TensorShardingAttr opShardings[] = {extendSharding};
+  auto meshAttr = sdy::getCommonMesh(opShardings, opShardings, extend);
+  if (!meshAttr)
+    return nullptr;
+
+  SmallVector<int64_t> padExtra(ndims, 0);
+  bool needsTrailingSlice = false;
+  for (int64_t d = 0; d < ndims; ++d) {
+    for (auto ax : extendSharding.getDimSharding(d).getAxes()) {
+      if (ax.getSubAxisInfo())
+        return nullptr;
+    }
+    int64_t dev = getNumDevicesAlongDimension(extendSharding, d, extend);
+    if (dev > 1) {
+      int64_t dimSize = outTy.getDimSize(d);
+      int64_t padded = ((dimSize + dev - 1) / dev) * dev;
+      if (padded != dimSize) {
+        padExtra[d] = padded - dimSize;
+        needsTrailingSlice = true;
+      }
+    }
+  }
+
+  auto bounds = getSpmdHaloShardBounds(outSize, numDevicesAlongDimension);
+  int64_t localOutSize = bounds.shardSize;
+  int64_t paddedOutSize = outSize + padExtra[extendDim];
+  assert(paddedOutSize == localOutSize * numDevicesAlongDimension);
+  if (paddedOutSize > std::numeric_limits<int32_t>::max())
+    return nullptr;
+  if (bounds.participatingShards < 2)
+    return nullptr;
+  // Local fill copies `[lhs, 2*lhs)` into `[0, lhs)` on the first shard, and
+  // `[lastShardSize - 2*rhs, lastShardSize - rhs)` into
+  // `[lastShardSize - rhs, lastShardSize)` on the last participating shard.
+  if (2 * lhs > localOutSize || 2 * rhs > bounds.lastShardSize)
+    return nullptr;
+
+  Location loc = extend.getLoc();
+  Value padded = padWithUndefinedValueInDim(rewriter, loc, extend.getOperand(),
+                                            extendSharding, extendDim, lhs,
+                                            rhs + padExtra[extendDim]);
+  for (int64_t d = 0; d < ndims; ++d) {
+    if (d != extendDim && padExtra[d] > 0) {
+      padded = padWithUndefinedValueInDim(rewriter, loc, padded, extendSharding,
+                                          d, 0, padExtra[d]);
+    }
+  }
+  auto paddedType = cast<RankedTensorType>(padded.getType());
+
+  auto iotaType = RankedTensorType::get({paddedOutSize}, rewriter.getI32Type());
+  auto iota1d = stablehlo::IotaOp::create(rewriter, loc, iotaType, 0);
+  auto dimSharding = extendSharding.getDimSharding(extendDim);
+  auto iotaSharding = sdy::TensorShardingAttr::get(
+      rewriter.getContext(), extendSharding.getMeshOrRef(), {dimSharding}, {},
+      {});
+  sdy::setSharding(iota1d, iotaSharding);
+
+  SmallVector<StringAttr> manualAxes;
+  for (auto meshAxis : meshAttr.getAxes())
+    manualAxes.push_back(rewriter.getStringAttr(meshAxis.getName()));
+
+  auto localOutType =
+      getLocalType(paddedType, extendSharding, manualAxes, extend);
+  auto localIotaType = getLocalType(iotaType, iotaSharding, manualAxes, extend);
+  assert(localOutType.getDimSize(extendDim) == localOutSize);
+  assert(localIotaType.getDimSize(0) == localOutSize);
+
+  TensorShardingAttr inShardingArr[] = {extendSharding, iotaSharding};
+  TensorShardingAttr outShardingArr[] = {extendSharding};
+  auto inShardings =
+      TensorShardingPerValueAttr::get(rewriter.getContext(), inShardingArr);
+  auto outShardings =
+      TensorShardingPerValueAttr::get(rewriter.getContext(), outShardingArr);
+  Value manualOps[] = {padded, iota1d};
+  Type manualTypes[] = {paddedType};
+  auto manual =
+      sdy::ManualComputationOp::create(rewriter, loc, manualTypes, manualOps,
+                                       inShardings, outShardings, manualAxes);
+  Type inTys[] = {localOutType, localIotaType};
+  Location inLocs[] = {loc, loc};
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    auto *blk = rewriter.createBlock(&manual.getBody(),
+                                     manual.getBody().begin(), inTys, inLocs);
+    rewriter.setInsertionPointToStart(blk);
+    Value cur = blk->getArgument(0);
+    Value localIota = blk->getArgument(1);
+
+    auto startSlice = stablehlo::SliceOp::create(
+        rewriter, loc, localIota, ArrayRef<int64_t>{0}, ArrayRef<int64_t>{1},
+        ArrayRef<int64_t>{1});
+    auto i32ScalarTy = RankedTensorType::get({}, rewriter.getI32Type());
+    Value startIdx =
+        stablehlo::ReshapeOp::create(rewriter, loc, i32ScalarTy, startSlice);
+    SmallVector<int64_t> localShape(localOutType.getShape().begin(),
+                                    localOutType.getShape().end());
+    SmallVector<int64_t> sliceStrides(ndims, 1);
+
+    if (lhs != 0) {
+      Value zeroI32 = stablehlo::ConstantOp::create(
+          rewriter, loc,
+          SplatElementsAttr::get(i32ScalarTy, rewriter.getI32IntegerAttr(0)));
+      Value isFirst = stablehlo::CompareOp::create(
+          rewriter, loc, startIdx, zeroI32, stablehlo::ComparisonDirection::EQ);
+      SmallVector<int64_t> s1(ndims, 0), l1(localShape);
+      s1[extendDim] = lhs;
+      l1[extendDim] = 2 * lhs;
+      Value leftSrc =
+          stablehlo::SliceOp::create(rewriter, loc, cur, s1, l1, sliceStrides);
+      SmallVector<int64_t> s2(ndims, 0), l2(localShape);
+      s2[extendDim] = lhs;
+      l2[extendDim] = localOutSize;
+      Value leftRest =
+          stablehlo::SliceOp::create(rewriter, loc, cur, s2, l2, sliceStrides);
+      Value leftFilled = stablehlo::ConcatenateOp::create(
+          rewriter, loc, ValueRange{leftSrc, leftRest}, extendDim);
+      cur =
+          stablehlo::SelectOp::create(rewriter, loc, isFirst, leftFilled, cur);
+    }
+
+    if (rhs != 0) {
+      int64_t lastStart = (bounds.participatingShards - 1) * localOutSize;
+      int64_t lastValid = bounds.lastShardSize;
+      Value lastStartI32 = stablehlo::ConstantOp::create(
+          rewriter, loc,
+          SplatElementsAttr::get(i32ScalarTy,
+                                 rewriter.getI32IntegerAttr(lastStart)));
+      Value isLast =
+          stablehlo::CompareOp::create(rewriter, loc, startIdx, lastStartI32,
+                                       stablehlo::ComparisonDirection::EQ);
+      SmallVector<int64_t> s1(ndims, 0), l1(localShape);
+      l1[extendDim] = lastValid - rhs;
+      Value rightKeep =
+          stablehlo::SliceOp::create(rewriter, loc, cur, s1, l1, sliceStrides);
+      SmallVector<int64_t> s2(ndims, 0), l2(localShape);
+      s2[extendDim] = lastValid - 2 * rhs;
+      l2[extendDim] = lastValid - rhs;
+      Value rightSrc =
+          stablehlo::SliceOp::create(rewriter, loc, cur, s2, l2, sliceStrides);
+      SmallVector<Value> rightParts{rightKeep, rightSrc};
+      if (lastValid < localOutSize) {
+        SmallVector<int64_t> s3(ndims, 0), l3(localShape);
+        s3[extendDim] = lastValid;
+        l3[extendDim] = localOutSize;
+        rightParts.push_back(stablehlo::SliceOp::create(rewriter, loc, cur, s3,
+                                                        l3, sliceStrides));
+      }
+      Value rightFilled = stablehlo::ConcatenateOp::create(
+          rewriter, loc, rightParts, extendDim);
+      cur =
+          stablehlo::SelectOp::create(rewriter, loc, isLast, rightFilled, cur);
+    }
+
+    sdy::ReturnOp::create(rewriter, loc, cur);
+  }
+
+  Value result = manual->getResult(0);
+  if (needsTrailingSlice) {
+    SmallVector<int64_t> starts(ndims, 0);
+    SmallVector<int64_t> limits(outTy.getShape().begin(),
+                                outTy.getShape().end());
+    SmallVector<int64_t> strides(ndims, 1);
+    auto sliceOp = stablehlo::SliceOp::create(rewriter, loc, result, starts,
+                                              limits, strides);
+    sdy::setSharding(sliceOp, extendSharding);
+    result = sliceOp.getResult();
+  }
+  return result;
+}
+
 struct ExtendToPadCommOptimize2 : public OpRewritePattern<enzymexla::ExtendOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -1828,6 +2047,17 @@ struct ExtendToPadCommOptimize2 : public OpRewritePattern<enzymexla::ExtendOp> {
       return rewriter.notifyMatchFailure(
           extend,
           "numDevicesAlongDimension == 1. Communication is already optimized.");
+    }
+
+    if (extend.getLhs() == 0 && extend.getRhs() == 0) {
+      rewriter.replaceOp(extend, extend.getOperand());
+      return success();
+    }
+
+    if (Value local = tryLowerExtendLocally(
+            extend, extendSharding, numDevicesAlongDimension, rewriter)) {
+      rewriter.replaceOp(extend, local);
+      return success();
     }
 
     SmallVector<int64_t> strides(ndims, 1);
@@ -2200,26 +2430,6 @@ static bool isValidSpmdHaloOperand(Value operand,
                                    sdy::TensorShardingAttr resultSharding) {
   return getEffectiveSharding(operand) == resultSharding &&
          !isConstantExpression(operand);
-}
-
-struct SpmdHaloShardBounds {
-  int64_t shardSize;
-  int64_t participatingShards;
-  int64_t lastShardSize;
-};
-
-// Computes the per-shard size, participating shard count, and final
-// participating shard size along `dim`, matching XLA SPMD's
-// ConstructHaloExchangeSuperShard and MultiPad bounds checks.
-static SpmdHaloShardBounds getSpmdHaloShardBounds(int64_t fullSize,
-                                                  int64_t numDevicesAlongDim) {
-  int64_t shardSize = (fullSize + numDevicesAlongDim - 1) / numDevicesAlongDim;
-  int64_t participatingShards = (fullSize + shardSize - 1) / shardSize;
-  int64_t lastShardSize =
-      (fullSize % participatingShards == 0)
-          ? shardSize
-          : (fullSize - (participatingShards - 1) * shardSize);
-  return {shardSize, participatingShards, lastShardSize};
 }
 
 struct RotateSpmdOptimize : public OpRewritePattern<enzymexla::RotateOp> {
