@@ -1868,6 +1868,11 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     in place of the reciprocal variance in a fast-math pullback. This
     assumes finite positive variances and permits different rounding.
 
+    fp32-gradient-args changes the ABI of the selected reverse function.
+    Use FP32 storage for these disjoint FP16 or BF16 gradient pointers.
+    Only additive writes through pointers or device descriptors are
+    supported. Preserve FP32 contributions up to the accumulation.
+
     With widen-gradient-sums, accumulate narrow lane contributions in
     FP32 before adding them to a shared FP32 gradient. This permits
     different rounding of the derivative.
@@ -2089,6 +2094,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
            "Substitute available primal values after reverse differentiation">,
     Option<"reuseSavedRsqrt", "reuse-saved-rsqrt", "bool", "false",
            "Use a saved FP32 rsqrt to evaluate its fast-math derivative">,
+    ListOption<"fp32GradientArgs", "fp32-gradient-args", "int64_t",
+               "Indices of narrow input gradients with FP32 storage">,
     Option<"widenGradientSums", "widen-gradient-sums", "bool", "false",
            "Widen FP16 or BF16 reductions into FP32 gradient atomics">,
     Option<"reuseSavedLSE", "reuse-saved-lse", "bool", "false",

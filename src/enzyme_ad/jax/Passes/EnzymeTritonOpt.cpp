@@ -3631,6 +3631,113 @@ struct LowerSavedValue : OpRewritePattern<tt::ExternElementwiseOp> {
   }
 };
 
+// The reverse ABI normally pairs pointers of the same type. A caller with
+// a separate FP32 accumulator can keep the original narrow input. Check
+// the full use graph before changing a type. Seeds, in-place updates and
+// escaped pointers need a different ABI and must fail closed.
+static LogicalResult
+widenGradientBuffers(tt::FuncOp fn, const Options &options,
+                     SmallVectorImpl<Operation *> &updates) {
+  if (options.fp32GradientArgs.empty())
+    return success();
+
+  SmallVector<Value> pointers;
+  llvm::SmallDenseSet<int64_t> seen;
+  for (int64_t i : options.fp32GradientArgs) {
+    if (!seen.insert(i).second || !llvm::is_contained(options.gradientArgs, i))
+      return fn.emitError("expected a unique gradient argument for "
+                          "fp32-gradient-args at index ")
+             << i;
+    BlockArgument arg = fn.getArgument(i);
+    auto ptr = cast<tt::PointerType>(arg.getType());
+    auto elem = ptr.getPointeeType();
+    if (!elem.isBF16() && !elem.isF16())
+      return fn.emitError("expected an FP16 or BF16 gradient pointer at index ")
+             << i;
+    pointers.push_back(arg);
+  }
+
+  for (size_t i = 0; i != pointers.size(); ++i) {
+    Value ptr = pointers[i];
+    for (OpOperand &use : ptr.getUses()) {
+      Operation *op = use.getOwner();
+      if (use.getOperandNumber() != 0)
+        return op->emitError("unexpected use of an FP32 gradient pointer");
+      if (enzyme::triton_detail::isAddressOp(op) ||
+          isa<tt::MakeTensorDescOp>(op)) {
+        pointers.push_back(op->getResult(0));
+        continue;
+      }
+      if (auto atomic = dyn_cast<tt::AtomicRMWOp>(op)) {
+        if (atomic.getAtomicRmwOp() == tt::RMWOp::FADD && op->use_empty()) {
+          updates.push_back(op);
+          continue;
+        }
+      } else if (auto reduce = dyn_cast<tt::DescriptorReduceOp>(op)) {
+        if (reduce.getKind() == tt::DescriptorReduceKind::ADD) {
+          updates.push_back(op);
+          continue;
+        }
+      }
+      return op->emitError(
+          "FP32 gradient storage requires additive input gradients");
+    }
+  }
+
+  Type fp32 = Float32Type::get(fn.getContext());
+  for (Value ptr : pointers) {
+    if (auto desc = dyn_cast<tt::TensorDescType>(ptr.getType())) {
+      if (desc.getSharedLayout())
+        return fn.emitError("cannot widen a descriptor after layout selection");
+      ptr.setType(tt::TensorDescType::get(desc.getShape(), fp32, Attribute{}));
+      continue;
+    }
+    auto base = cast<tt::PointerType>(getElementTypeOrSelf(ptr.getType()));
+    Type wide = tt::PointerType::get(fp32, base.getAddressSpace());
+    if (auto tile = dyn_cast<RankedTensorType>(ptr.getType()))
+      wide = tile.clone(wide);
+    ptr.setType(wide);
+  }
+  fn.setFunctionType(FunctionType::get(fn.getContext(),
+                                       fn.getBody().front().getArgumentTypes(),
+                                       fn.getFunctionType().getResults()));
+
+  // Preserve the original rounding until TensorCoreReduce has seen the
+  // complete product, including any inverse transpose or paired addition.
+  for (Operation *op : updates) {
+    OpBuilder b(op);
+    Value val = op->getOperand(1);
+    Type wide = fp32;
+    if (auto tile = dyn_cast<RankedTensorType>(val.getType()))
+      wide = tile.clone(fp32);
+    // The synthesized extension is the one the explicit FP32 input
+    // workaround used to provide. Give it the same reduction policy.
+    auto flags = options.widenGradientSums ? arith::FastMathFlags::fast
+                                           : arith::FastMathFlags::none;
+    auto ext = arith::ExtFOp::create(
+        b, op->getLoc(), wide, val,
+        arith::FastMathFlagsAttr::get(b.getContext(), flags));
+    op->setOperand(1, ext);
+    if (isa<tt::AtomicRMWOp>(op))
+      op->getResult(0).setType(wide);
+  }
+  return success();
+}
+
+// A load followed by an FP32 extension contributes an FP32 adjoint.
+// Omit its final conversion back to the primal's storage type.
+static void dropGradientRoundTrips(ArrayRef<Operation *> updates) {
+  for (Operation *op : updates) {
+    auto ext = op->getOperand(1).getDefiningOp<arith::ExtFOp>();
+    if (!ext)
+      continue;
+    auto trunc = ext.getIn().getDefiningOp<arith::TruncFOp>();
+    if (trunc && !trunc.getRoundingmode() &&
+        trunc.getIn().getType() == ext.getType())
+      op->setOperand(1, trunc.getIn());
+  }
+}
+
 static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                             tt::FuncOp fn,
                                             const Options &options) {
@@ -3784,12 +3891,16 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
                                                        attr);
       }
     }
+    SmallVector<Operation *> wideUpdates;
+    if (failed(widenGradientBuffers(fn, options, wideUpdates)))
+      return failure();
     // Inspect gradient contributions before the writer proof turns an
     // atomic add into a store. The greedy pass cleans up the bypassed casts.
     if (options.tensorCoreReduce && !options.gradientArgs.empty())
       enzyme::narrowTritonAtomicDots(fn, options.gradientArgs,
                                      options.narrowCarriedDotInputs,
                                      options.narrowNegatedDotInputs);
+    dropGradientRoundTrips(wideUpdates);
     if (failed(applyPatternsGreedily(fn, std::move(patterns), config)))
       return fn.emitError("enzyme-triton-opt did not converge");
     // The pointer activity describes the primal signature only. Do not
@@ -3884,6 +3995,8 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
   if (!options.readonlyArgs.empty())
     return module.emitError("readonly-args requires a function name");
 
+  if (!options.fp32GradientArgs.empty())
+    return module.emitError("fp32-gradient-args requires a function name");
   if (options.lowerSavedValues)
     return module.emitError("lower-saved-values requires a function name");
   if (!options.savedOutputArgs.empty())
@@ -3933,6 +4046,8 @@ struct EnzymeTritonOptPass final
     options.reuseSavedLSE = reuseSavedLSE;
     options.reuseSavedRsqrt = reuseSavedRsqrt;
     options.widenGradientSums = widenGradientSums;
+    options.fp32GradientArgs.assign(fp32GradientArgs.begin(),
+                                    fp32GradientArgs.end());
     options.savedOutputArgs.assign(savedOutputArgs.begin(),
                                    savedOutputArgs.end());
     options.gradientArgs.assign(gradientArgs.begin(), gradientArgs.end());
