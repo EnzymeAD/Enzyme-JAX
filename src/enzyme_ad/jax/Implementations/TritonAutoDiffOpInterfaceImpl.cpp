@@ -358,6 +358,68 @@ struct ShapeRev
   }
 };
 
+// Join and split are transposes of one another. The two lanes can have
+// different activities and a join may use the same input twice.
+template <typename OpTy>
+struct PairRev
+    : ReverseAutoDiffOpInterface::ExternalModel<PairRev<OpTy>, OpTy> {
+  SmallVector<Value> cacheValues(Operation *, MGradientUtilsReverse *) const {
+    return {};
+  }
+  LogicalResult createShadowValues(Operation *op, OpBuilder &b,
+                                   MGradientUtilsReverse *g) const {
+    if (!isHandle(op->getResult(0).getType()) ||
+        llvm::all_of(op->getResults(),
+                     [&](Value v) { return g->isConstantValue(v); }))
+      return success();
+    SmallVector<Value> operands;
+    for (Value input : op->getOperands()) {
+      if (g->isConstantValue(input))
+        return op->emitError("cannot join active and inactive pointer tensors");
+      operands.push_back(g->invertPointerM(input, b));
+    }
+    Operation *shadow = cloneWithOperands(op, b, operands);
+    for (auto [value, diff] :
+         llvm::zip_equal(op->getResults(), shadow->getResults()))
+      if (!g->isConstantValue(value))
+        g->setInvertedPointer(value, diff);
+    return success();
+  }
+  LogicalResult createReverseModeAdjoint(Operation *op, OpBuilder &b,
+                                         MGradientUtilsReverse *g,
+                                         SmallVector<Value>) const {
+    if (isHandle(op->getResult(0).getType()))
+      return success();
+    auto loc = op->getLoc();
+    auto take = [&](Value value) -> Value {
+      if (g->isConstantValue(value))
+        return zero(b, loc, value.getType());
+      Value grad = g->diffe(value, b);
+      g->zeroDiffe(value, b);
+      return grad;
+    };
+    if constexpr (std::is_same_v<OpTy, triton::JoinOp>) {
+      auto join = cast<triton::JoinOp>(op);
+      if (g->isConstantValue(join.getResult()))
+        return success();
+      auto parts = triton::SplitOp::create(b, loc, take(join.getResult()));
+      for (auto [input, grad] :
+           llvm::zip_equal(op->getOperands(), parts->getResults()))
+        if (!g->isConstantValue(input))
+          g->addToDiffe(input, grad, b);
+    } else {
+      auto split = cast<triton::SplitOp>(op);
+      if (g->isConstantValue(split.getSrc()))
+        return success();
+      Value lhs = take(split.getOutLHS());
+      Value rhs = take(split.getOutRHS());
+      Value grad = triton::JoinOp::create(b, loc, lhs, rhs);
+      g->addToDiffe(split.getSrc(), grad, b);
+    }
+    return success();
+  }
+};
+
 static bool isLibdeviceTanh(triton::ExternElementwiseOp op) {
   return op.getPure() && op.getLibname().empty() && op.getLibpath().empty() &&
          op.getSymbol() == "__nv_tanhf" && op.getNumOperands() == 1 &&
@@ -1148,6 +1210,8 @@ void mlir::enzyme::registerTritonDialectAutoDiffInterface(
         *context);
     triton::ReshapeOp::attachInterface<ShapeRev<triton::ReshapeOp>>(*context);
     triton::TransOp::attachInterface<ShapeRev<triton::TransOp>>(*context);
+    triton::JoinOp::attachInterface<PairRev<triton::JoinOp>>(*context);
+    triton::SplitOp::attachInterface<PairRev<triton::SplitOp>>(*context);
   });
 }
 
