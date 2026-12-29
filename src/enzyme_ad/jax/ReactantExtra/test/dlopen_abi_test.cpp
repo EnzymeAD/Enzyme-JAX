@@ -4,8 +4,12 @@
 #include <gtest/gtest.h>
 
 #include <dlfcn.h>
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#include <sys/mman.h>
+#endif
 #include <unistd.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -29,9 +33,56 @@ struct MlirDialectRegistry {
 struct MlirModule {
   void *ptr;
 };
+struct MlirOperation {
+  void *ptr;
+};
+struct MlirLocation {
+  const void *ptr;
+};
+struct MlirDiagnostic {
+  void *ptr;
+};
+struct MlirDialectHandle {
+  const void *ptr;
+};
+struct MlirPass {
+  void *ptr;
+};
+struct MlirExternalPass {
+  void *ptr;
+};
+struct MlirPassManager {
+  void *ptr;
+};
+struct MlirOpPassManager {
+  void *ptr;
+};
+struct MlirTypeID {
+  const void *ptr;
+};
+struct MlirTypeIDAllocator {
+  void *ptr;
+};
+struct MlirLogicalResult {
+  int8_t value;
+};
 struct MlirStringRef {
   const char *data;
   size_t length;
+};
+using MlirStringCallback = void (*)(MlirStringRef, void *);
+using MlirDiagnosticHandlerID = uint64_t;
+using MlirDiagnosticHandler = MlirLogicalResult (*)(MlirDiagnostic, void *);
+struct ReactantMlirStringCallbackData {
+  MlirStringCallback callback;
+  void *userData;
+};
+struct MlirExternalPassCallbacks {
+  void (*construct)(void *userData);
+  void (*destruct)(void *userData);
+  MlirLogicalResult (*initialize)(MlirContext ctx, void *userData);
+  void *(*clone)(void *userData);
+  void (*run)(MlirOperation op, MlirExternalPass pass, void *userData);
 };
 
 // Locates libReactantExtra.so in the test runfiles tree across Google3 and OSS
@@ -335,6 +386,9 @@ TEST_F(DlopenAbiTest, ExportedCSymbolsAreUnmangledAndResolvable) {
       "reactantXLAMalloc",
       "reactantXLAMemcpy",
       "reactantXLAThrow",
+      "reactant_mlir_context_attach_diagnostic_handler",
+      "reactant_mlir_create_external_pass",
+      "reactant_mlir_string_callback_trampoline",
       "registerEnzymeJaXXLAFFI",
       "registerReactantXLAFFI",
       "sdyMeshAttrGet",
@@ -481,4 +535,351 @@ TEST_F(DlopenAbiTest, DynamicInvokeLinkableRuntimeAndMlirHlo) {
   module_destroy(module);
   context_destroy(context);
   registry_destroy(registry);
+}
+
+namespace {
+
+// Models a foreign JIT callback (such as Julia @cfunction) lacking Clang
+// CFI/kCFI type-hash metadata before its entry point.
+class UninstrumentedTrampoline {
+public:
+  explicit UninstrumentedTrampoline(void *target) {
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+    int64_t page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0)
+      return;
+    size_ = static_cast<size_t>(page_size);
+    void *mem = mmap(nullptr, size_, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED)
+      return;
+    page_ = static_cast<uint8_t *>(mem);
+
+    constexpr size_t kEntryOffset = 16;
+    uint32_t bad_hash = 0xdeadbeefU;
+    std::memcpy(page_ + kEntryOffset - sizeof(bad_hash), &bad_hash,
+                sizeof(bad_hash));
+
+    uint8_t *code = page_ + kEntryOffset;
+    uintptr_t addr = reinterpret_cast<uintptr_t>(target);
+#if defined(__x86_64__)
+    // movabs $target, %r11; jmp *%r11
+    code[0] = 0x49;
+    code[1] = 0xbb;
+    std::memcpy(code + 2, &addr, sizeof(addr));
+    code[10] = 0x41;
+    code[11] = 0xff;
+    code[12] = 0xe3;
+    constexpr size_t kCodeSize = 13;
+#elif defined(__aarch64__)
+    // ldr x16, #8; br x16; .quad target
+    uint32_t ldr_x16 = 0x58000050U;
+    uint32_t br_x16 = 0xd61f0200U;
+    std::memcpy(code, &ldr_x16, sizeof(ldr_x16));
+    std::memcpy(code + 4, &br_x16, sizeof(br_x16));
+    std::memcpy(code + 8, &addr, sizeof(addr));
+    constexpr size_t kCodeSize = 16;
+#endif
+    if (mprotect(page_, size_, PROT_READ | PROT_EXEC) != 0) {
+      munmap(page_, size_);
+      page_ = nullptr;
+      return;
+    }
+    __builtin___clear_cache(reinterpret_cast<char *>(code),
+                            reinterpret_cast<char *>(code + kCodeSize));
+    entry_ = code;
+#else
+    entry_ = target;
+#endif
+  }
+
+  ~UninstrumentedTrampoline() {
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+    if (page_ != nullptr)
+      munmap(page_, size_);
+#endif
+  }
+
+  UninstrumentedTrampoline(const UninstrumentedTrampoline &) = delete;
+  UninstrumentedTrampoline &
+  operator=(const UninstrumentedTrampoline &) = delete;
+
+  template <typename Fn> Fn as() const { return reinterpret_cast<Fn>(entry_); }
+
+  bool valid() const { return entry_ != nullptr; }
+
+private:
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+  uint8_t *page_ = nullptr;
+  size_t size_ = 0;
+#endif
+  void *entry_ = nullptr;
+};
+
+struct DiagnosticCallbackState {
+  int handler_calls = 0;
+  int delete_calls = 0;
+  std::string printed_diagnostic;
+  void (*diagnostic_print)(MlirDiagnostic, MlirStringCallback,
+                           void *) = nullptr;
+  MlirStringCallback trampoline = nullptr;
+  MlirStringCallback string_callback = nullptr;
+};
+
+struct ExternalPassState {
+  std::atomic<int> construct_calls{0};
+  std::atomic<int> destruct_calls{0};
+  std::atomic<int> initialize_calls{0};
+  std::atomic<int> clone_calls{0};
+  std::atomic<int> run_calls{0};
+};
+
+} // namespace
+
+static void appendStringRef(MlirStringRef string_ref, void *user_data) {
+  auto *output = static_cast<std::string *>(user_data);
+  output->append(string_ref.data, string_ref.length);
+}
+
+static MlirLogicalResult recordDiagnostic(MlirDiagnostic diagnostic,
+                                          void *user_data) {
+  auto *state = static_cast<DiagnosticCallbackState *>(user_data);
+  ++state->handler_calls;
+  if (state->diagnostic_print != nullptr && state->trampoline != nullptr &&
+      state->string_callback != nullptr) {
+    ReactantMlirStringCallbackData data{state->string_callback,
+                                        &state->printed_diagnostic};
+    state->diagnostic_print(diagnostic, state->trampoline, &data);
+  }
+  return MlirLogicalResult{1};
+}
+
+static void deleteDiagnosticState(void *user_data) {
+  auto *state = static_cast<DiagnosticCallbackState *>(user_data);
+  ++state->delete_calls;
+}
+
+static void externalPassConstruct(void *user_data) {
+  ++static_cast<ExternalPassState *>(user_data)->construct_calls;
+}
+
+static void externalPassDestruct(void *user_data) {
+  ++static_cast<ExternalPassState *>(user_data)->destruct_calls;
+}
+
+static MlirLogicalResult externalPassInitialize(MlirContext /*context*/,
+                                                void *user_data) {
+  ++static_cast<ExternalPassState *>(user_data)->initialize_calls;
+  return MlirLogicalResult{1};
+}
+
+static void *externalPassClone(void *user_data) {
+  ++static_cast<ExternalPassState *>(user_data)->clone_calls;
+  return user_data;
+}
+
+static void externalPassRun(MlirOperation /*operation*/,
+                            MlirExternalPass /*pass*/, void *user_data) {
+  ++static_cast<ExternalPassState *>(user_data)->run_calls;
+}
+
+TEST_F(DlopenAbiTest, WrappedMlirCallbacksDoNotTrap) {
+  auto context_create = resolveSymbol<MlirContext (*)()>("mlirContextCreate");
+  auto context_destroy =
+      resolveSymbol<void (*)(MlirContext)>("mlirContextDestroy");
+  auto register_dialects =
+      resolveSymbol<void (*)(MlirContext)>("RegisterDialects");
+  auto location_unknown_get =
+      resolveSymbol<MlirLocation (*)(MlirContext)>("mlirLocationUnknownGet");
+  auto emit_warning =
+      resolveSymbol<void (*)(MlirLocation, const char *)>("mlirEmitWarning");
+  auto diagnostic_print =
+      resolveSymbol<void (*)(MlirDiagnostic, MlirStringCallback, void *)>(
+          "mlirDiagnosticPrint");
+  auto attach_diagnostic_handler = resolveSymbol<MlirDiagnosticHandlerID (*)(
+      MlirContext, MlirDiagnosticHandler, void *, void (*)(void *))>(
+      "reactant_mlir_context_attach_diagnostic_handler");
+  auto detach_diagnostic_handler =
+      resolveSymbol<void (*)(MlirContext, MlirDiagnosticHandlerID)>(
+          "mlirContextDetachDiagnosticHandler");
+  auto string_callback_trampoline = resolveSymbol<MlirStringCallback (*)()>(
+      "reactant_mlir_string_callback_trampoline");
+  auto module_parse = resolveSymbol<MlirModule (*)(MlirContext, MlirStringRef)>(
+      "mlirModuleCreateParse");
+  auto module_destroy =
+      resolveSymbol<void (*)(MlirModule)>("mlirModuleDestroy");
+  auto module_get_operation =
+      resolveSymbol<MlirOperation (*)(MlirModule)>("mlirModuleGetOperation");
+  auto operation_print =
+      resolveSymbol<void (*)(MlirOperation, MlirStringCallback, void *)>(
+          "mlirOperationPrint");
+  auto stablehlo_get_current_version =
+      resolveSymbol<void (*)(MlirStringCallback, void *)>(
+          "stablehloGetCurrentVersion");
+  auto type_id_allocator_create =
+      resolveSymbol<MlirTypeIDAllocator (*)()>("mlirTypeIDAllocatorCreate");
+  auto type_id_allocator_destroy = resolveSymbol<void (*)(MlirTypeIDAllocator)>(
+      "mlirTypeIDAllocatorDestroy");
+  auto type_id_allocate = resolveSymbol<MlirTypeID (*)(MlirTypeIDAllocator)>(
+      "mlirTypeIDAllocatorAllocateTypeID");
+  auto create_external_pass = resolveSymbol<MlirPass (*)(
+      MlirTypeID, MlirStringRef, MlirStringRef, MlirStringRef, MlirStringRef,
+      intptr_t, MlirDialectHandle *, MlirExternalPassCallbacks, void *)>(
+      "reactant_mlir_create_external_pass");
+  auto pass_manager_create =
+      resolveSymbol<MlirPassManager (*)(MlirContext)>("mlirPassManagerCreate");
+  auto pass_manager_destroy =
+      resolveSymbol<void (*)(MlirPassManager)>("mlirPassManagerDestroy");
+  auto pass_manager_get_nested_under =
+      resolveSymbol<MlirOpPassManager (*)(MlirPassManager, MlirStringRef)>(
+          "mlirPassManagerGetNestedUnder");
+  auto op_pass_manager_add_owned_pass =
+      resolveSymbol<void (*)(MlirOpPassManager, MlirPass)>(
+          "mlirOpPassManagerAddOwnedPass");
+  auto pass_manager_add_owned_pass =
+      resolveSymbol<void (*)(MlirPassManager, MlirPass)>(
+          "mlirPassManagerAddOwnedPass");
+  auto pass_manager_run_on_op =
+      resolveSymbol<MlirLogicalResult (*)(MlirPassManager, MlirOperation)>(
+          "mlirPassManagerRunOnOp");
+
+  MlirStringCallback print_trampoline = string_callback_trampoline();
+  ASSERT_NE(print_trampoline, nullptr);
+
+  UninstrumentedTrampoline string_stub(
+      reinterpret_cast<void *>(&appendStringRef));
+  UninstrumentedTrampoline diagnostic_handler_stub(
+      reinterpret_cast<void *>(&recordDiagnostic));
+  UninstrumentedTrampoline diagnostic_delete_stub(
+      reinterpret_cast<void *>(&deleteDiagnosticState));
+  UninstrumentedTrampoline pass_construct_stub(
+      reinterpret_cast<void *>(&externalPassConstruct));
+  UninstrumentedTrampoline pass_destruct_stub(
+      reinterpret_cast<void *>(&externalPassDestruct));
+  UninstrumentedTrampoline pass_initialize_stub(
+      reinterpret_cast<void *>(&externalPassInitialize));
+  UninstrumentedTrampoline pass_clone_stub(
+      reinterpret_cast<void *>(&externalPassClone));
+  UninstrumentedTrampoline pass_run_stub(
+      reinterpret_cast<void *>(&externalPassRun));
+
+  ASSERT_TRUE(string_stub.valid());
+  ASSERT_TRUE(diagnostic_handler_stub.valid());
+  ASSERT_TRUE(diagnostic_delete_stub.valid());
+  ASSERT_TRUE(pass_construct_stub.valid());
+  ASSERT_TRUE(pass_destruct_stub.valid());
+  ASSERT_TRUE(pass_initialize_stub.valid());
+  ASSERT_TRUE(pass_clone_stub.valid());
+  ASSERT_TRUE(pass_run_stub.valid());
+
+  MlirContext context = context_create();
+  register_dialects(context);
+
+  // Diagnostic handler, diagnostic print, and foreign deleteUserData.
+  DiagnosticCallbackState diagnostic_state;
+  diagnostic_state.diagnostic_print = diagnostic_print;
+  diagnostic_state.trampoline = print_trampoline;
+  diagnostic_state.string_callback = string_stub.as<MlirStringCallback>();
+  MlirDiagnosticHandlerID handler_id = attach_diagnostic_handler(
+      context, diagnostic_handler_stub.as<MlirDiagnosticHandler>(),
+      &diagnostic_state, diagnostic_delete_stub.as<void (*)(void *)>());
+  emit_warning(location_unknown_get(context), "foreign-callback-test");
+  detach_diagnostic_handler(context, handler_id);
+  EXPECT_EQ(diagnostic_state.handler_calls, 1);
+  EXPECT_EQ(diagnostic_state.delete_calls, 1);
+  EXPECT_NE(diagnostic_state.printed_diagnostic.find("foreign-callback-test"),
+            std::string::npos);
+
+  // Diagnostic handler with null deleteUserData (matches Reactant.jl).
+  DiagnosticCallbackState noop_delete_state;
+  MlirDiagnosticHandlerID noop_handler_id = attach_diagnostic_handler(
+      context, diagnostic_handler_stub.as<MlirDiagnosticHandler>(),
+      &noop_delete_state, nullptr);
+  emit_warning(location_unknown_get(context), "null-deleter-test");
+  detach_diagnostic_handler(context, noop_handler_id);
+  EXPECT_EQ(noop_delete_state.handler_calls, 1);
+  EXPECT_EQ(noop_delete_state.delete_calls, 0);
+
+  // String printing across MLIR and StableHLO C APIs.
+  static constexpr const char *kSimpleModule = R"mlir(
+    module {
+      func.func @f0() { return }
+      func.func @f1() { return }
+    }
+  )mlir";
+  MlirStringRef module_ref{kSimpleModule, std::strlen(kSimpleModule)};
+  MlirModule module = module_parse(context, module_ref);
+  ASSERT_NE(module.ptr, nullptr);
+  MlirOperation module_operation = module_get_operation(module);
+
+  std::string printed_operation;
+  ReactantMlirStringCallbackData op_print_data{
+      string_stub.as<MlirStringCallback>(), &printed_operation};
+  operation_print(module_operation, print_trampoline, &op_print_data);
+  EXPECT_NE(printed_operation.find("module"), std::string::npos);
+
+  std::string stablehlo_version;
+  ReactantMlirStringCallbackData version_data{
+      string_stub.as<MlirStringCallback>(), &stablehlo_version};
+  stablehlo_get_current_version(print_trampoline, &version_data);
+  EXPECT_FALSE(stablehlo_version.empty());
+
+  // External pass lifecycle callbacks (all populated on nested func.func to
+  // exercise clone under multithreading, plus optional nulls on module).
+  ExternalPassState pass_state;
+  MlirTypeIDAllocator allocator = type_id_allocator_create();
+  MlirTypeID pass_id = type_id_allocate(allocator);
+  MlirStringRef pass_name{"foreign_pass", 12};
+  MlirStringRef func_op_name{"func.func", 9};
+  MlirStringRef empty_ref{"", 0};
+  MlirExternalPassCallbacks pass_callbacks{
+      pass_construct_stub.as<void (*)(void *)>(),
+      pass_destruct_stub.as<void (*)(void *)>(),
+      pass_initialize_stub.as<MlirLogicalResult (*)(MlirContext, void *)>(),
+      pass_clone_stub.as<void *(*)(void *)>(),
+      pass_run_stub.as<void (*)(MlirOperation, MlirExternalPass, void *)>(),
+  };
+  MlirPass external_pass = create_external_pass(
+      pass_id, pass_name, pass_name, pass_name, func_op_name, 0, nullptr,
+      pass_callbacks, &pass_state);
+  ASSERT_NE(external_pass.ptr, nullptr);
+
+  ExternalPassState minimal_pass_state;
+  MlirTypeID minimal_pass_id = type_id_allocate(allocator);
+  MlirStringRef minimal_pass_name{"minimal_pass", 12};
+  MlirExternalPassCallbacks minimal_callbacks{
+      nullptr,
+      nullptr,
+      nullptr,
+      pass_clone_stub.as<void *(*)(void *)>(),
+      pass_run_stub.as<void (*)(MlirOperation, MlirExternalPass, void *)>(),
+  };
+  MlirPass minimal_pass = create_external_pass(
+      minimal_pass_id, minimal_pass_name, minimal_pass_name, minimal_pass_name,
+      empty_ref, 0, nullptr, minimal_callbacks, &minimal_pass_state);
+  ASSERT_NE(minimal_pass.ptr, nullptr);
+
+  MlirPassManager pass_manager = pass_manager_create(context);
+  MlirOpPassManager nested_pm =
+      pass_manager_get_nested_under(pass_manager, func_op_name);
+  op_pass_manager_add_owned_pass(nested_pm, external_pass);
+  pass_manager_add_owned_pass(pass_manager, minimal_pass);
+  MlirLogicalResult pass_result =
+      pass_manager_run_on_op(pass_manager, module_operation);
+  EXPECT_NE(pass_result.value, 0);
+  pass_manager_destroy(pass_manager);
+  type_id_allocator_destroy(allocator);
+
+  EXPECT_GE(pass_state.construct_calls.load(), 1);
+  EXPECT_EQ(pass_state.construct_calls.load(),
+            pass_state.destruct_calls.load());
+  EXPECT_GE(pass_state.initialize_calls.load(), 1);
+  EXPECT_EQ(pass_state.run_calls.load(), 2);
+  EXPECT_EQ(minimal_pass_state.construct_calls.load(), 0);
+  EXPECT_EQ(minimal_pass_state.destruct_calls.load(), 0);
+  EXPECT_EQ(minimal_pass_state.initialize_calls.load(), 0);
+  EXPECT_GE(minimal_pass_state.run_calls.load(), 1);
+
+  module_destroy(module);
+  context_destroy(context);
 }
