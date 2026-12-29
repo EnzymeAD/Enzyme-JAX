@@ -348,32 +348,51 @@ static bool hasOnlyKnownAccesses(tt::FuncOp fn, bool checkLoads) {
 // address across the launch. Leave synchronization intact.
 static void removeDeadSeedClears(BlockArgument seed, ArrayRef<int64_t> grid,
                                  ArrayRef<int64_t> constants) {
+  // Each immediate arm of the entry branch is visited at most once.
+  // The load analysis can ignore this predicate for conflict checks.
+  auto entryArm = [&](Block *block) {
+    return block->getSinglePredecessor() == seed.getOwner() &&
+           isa<cf::CondBranchOp>(seed.getOwner()->getTerminator());
+  };
   SmallVector<tt::LoadOp> reads;
   SmallVector<tt::StoreOp> clears;
-  if (findInvalidUse(seed,
-                     [&](Operation *op) {
-                       if (op->getBlock() != seed.getOwner() &&
-                           !isa<scf::IfOp>(op->getParentOp()))
-                         return false;
-                       if (auto read = dyn_cast<tt::LoadOp>(op)) {
-                         reads.push_back(read);
-                         return !read.getIsVolatile();
-                       }
-                       auto clear = dyn_cast<tt::StoreOp>(op);
-                       if (!clear ||
-                           !clear->hasAttr(
-                               enzyme::triton_detail::deadSeedClear) ||
-                           !matchPattern(clear.getValue(), m_PosZeroFloat()))
-                         return false;
-                       clears.push_back(clear);
-                       return true;
-                     }) ||
+  if (findInvalidUse(
+          seed,
+          [&](Operation *op) {
+            if (op->getBlock() != seed.getOwner() &&
+                !entryArm(op->getBlock()) && !isa<scf::IfOp>(op->getParentOp()))
+              return false;
+            if (auto read = dyn_cast<tt::LoadOp>(op)) {
+              reads.push_back(read);
+              return !read.getIsVolatile();
+            }
+            auto clear = dyn_cast<tt::StoreOp>(op);
+            if (!clear ||
+                !clear->hasAttr(enzyme::triton_detail::deadSeedClear) ||
+                !matchPattern(clear.getValue(), m_PosZeroFloat()))
+              return false;
+            clears.push_back(clear);
+            return true;
+          }) ||
       clears.empty())
     return;
   for (auto clear : clears)
     if (llvm::none_of(reads, [&](tt::LoadOp read) {
-          if (read.getPtr() != clear.getPtr() ||
-              read.getMask() != clear.getMask())
+          if (read.getMask() != clear.getMask())
+            return false;
+          // An early return with a constant result can construct the
+          // same address independently of the arm that reads the seed.
+          // Neither arm can reach the other or be visited a second time.
+          if (read->getBlock() != clear->getBlock() &&
+              entryArm(read->getBlock()) && entryArm(clear->getBlock())) {
+            if (read.getPtr() == clear.getPtr())
+              return true;
+            auto a = read.getPtr().getDefiningOp<tt::AddPtrOp>();
+            auto b = clear.getPtr().getDefiningOp<tt::AddPtrOp>();
+            return a && b && a.getPtr() == b.getPtr() &&
+                   a.getOffset() == b.getOffset();
+          }
+          if (read.getPtr() != clear.getPtr())
             return false;
           if (read->getBlock() == clear->getBlock())
             return read->isBeforeInBlock(clear);
@@ -4577,17 +4596,24 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     // Replay first. Cross-program reductions can reread immutable tiles,
     // but cannot reuse the original program's tape. Widen the exposed
     // loop carries only after ownership has been established.
-    bool knownAccesses = !options.gradientGrid.empty() &&
-                         fn.getBody().hasOneBlock() &&
-                         hasOnlyKnownAccesses(fn, /*checkLoads=*/true);
+    const bool analyzed = !options.gradientGrid.empty() &&
+                          hasOnlyKnownAccesses(fn, /*checkLoads=*/true);
+    if (analyzed) {
+      // A disposable seed may be disjoint even when its element type
+      // is ineligible for the gradient atomic optimization (e.g. f64).
+      llvm::SmallSetVector<int64_t, 8> disjoint;
+      disjoint.insert(options.gradientArgs.begin(), options.gradientArgs.end());
+      disjoint.insert(options.noaliasArgs.begin(), options.noaliasArgs.end());
+      for (int64_t index : disjoint)
+        removeDeadSeedClears(fn.getArgument(index), options.gradientGrid,
+                             options.gradientConstants);
+    }
+    // Only seed disjointness may consider mutually exclusive entry arms.
+    const bool knownAccesses = analyzed && fn.getBody().hasOneBlock();
     if (!options.tensorCoreReduce && !options.rollFP32Dots &&
         !options.cachePrimalExp && !knownAccesses &&
         options.savedOutputArgs.empty() && !options.lowerSavedValues)
       return success();
-    if (knownAccesses)
-      for (int64_t index : options.gradientArgs)
-        removeDeadSeedClears(fn.getArgument(index), options.gradientGrid,
-                             options.gradientConstants);
     if (options.tensorCoreReduce && knownAccesses) {
       SmallVector<int64_t> immutable(options.readonlyArgs);
       llvm::append_range(immutable, options.noaliasArgs);

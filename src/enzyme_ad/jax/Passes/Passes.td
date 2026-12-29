@@ -1906,9 +1906,11 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     applies to the tie counts in maximum derivatives.
 
     For a write-only output whose outgoing shadow is explicitly dead, omit
-    seed clears only if each clear follows a matching load and the seed reads
-    are provably disjoint across sites, lanes and programs. Leave barriers
-    in place. The incoming seed values are still needed by reverse mode.
+    seed clears when the seed is disjoint (gradient-args or noalias-args)
+    and each matching load is disjoint across sites, lanes and programs.
+    Require the clear to follow the load or to cover the same addresses
+    in the opposite arm of an if or a direct branch from the entry block.
+    Keep barriers in place. Reverse mode still needs the incoming values.
 
     Gather a shifted read-only gradient at the local writer of a zeroed
     gradient. For example, dx[t-k] += dy[t] * w[k] becomes a contribution
