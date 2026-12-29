@@ -407,6 +407,10 @@ getLoopAxes(isl::ctx ctx, Operation *op, Block *entry, ArrayRef<int64_t> grid,
             bool allowConditional = false) {
   SmallVector<LoopAxis> loops;
   for (Block *block = op->getBlock(); block != entry;) {
+    // Ignoring a guard on the sole incoming edge is safe for conflict
+    // checks. It cannot establish full write coverage.
+    if (allowConditional && block->getSinglePredecessor() == entry)
+      break;
     if (allowConditional && isa<scf::IfOp>(block->getParentOp())) {
       block = block->getParentOp()->getBlock();
       continue;

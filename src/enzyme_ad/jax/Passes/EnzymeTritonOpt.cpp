@@ -582,8 +582,7 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
     if (!arg ||
         cast<tt::PointerType>(arg.getType()).getAddressSpace() !=
             tt::PtrAddrSpace::Global ||
-        !llvm::is_contained(gradients, arg.getArgNumber()) ||
-        !arg.getOwner()->getParent()->hasOneBlock())
+        !llvm::is_contained(gradients, arg.getArgNumber()))
       return failure();
 
     Type elem = cast<tt::PointerType>(arg.getType()).getPointeeType();
@@ -594,6 +593,13 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
 
     SmallVector<tt::AtomicRMWOp> updates;
     if (findInvalidUse<tt::AtomicRMWOp>(arg, &updates) || updates.empty())
+      return failure();
+    // The only incoming edge of an early-return guard's other successor
+    // comes from entry. The update can be skipped but cannot repeat.
+    // Multiple updates still require the original single-block ordering.
+    bool guarded = op->getBlock()->getSinglePredecessor() == arg.getOwner();
+    if (!arg.getOwner()->getParent()->hasOneBlock() &&
+        (!guarded || updates.size() != 1))
       return failure();
     for (auto site : updates)
       if (site.getAtomicRmwOp() != tt::RMWOp::FADD ||
@@ -630,7 +636,8 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
         return foldIndexedRow(rewriter, arg, op, updates.back(), fresh);
       if (updates.size() != 1 ||
           !isa<RankedTensorType>(op.getVal().getType()) ||
-          op->getBlock() != arg.getOwner() || !isUniqueRow(op, arg))
+          (op->getBlock() != arg.getOwner() && !guarded) ||
+          !isUniqueRow(op, arg))
         return failure();
     } else {
       auto sites =
