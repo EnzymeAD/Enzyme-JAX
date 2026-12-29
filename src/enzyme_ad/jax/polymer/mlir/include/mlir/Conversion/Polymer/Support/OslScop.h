@@ -12,6 +12,7 @@
 #include "mlir/Support/LLVM.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
 
@@ -49,7 +50,7 @@ class OslScop {
 public:
   using SymbolTable = llvm::StringMap<mlir::Value>;
   using ValueTable = llvm::DenseMap<mlir::Value, std::string>;
-  using MemRefToId = llvm::DenseMap<mlir::Value, unsigned>;
+  using MemRefToId = llvm::MapVector<mlir::Value, unsigned>;
   using ScopStmtMap = std::map<std::string, ScopStmt>;
   using ScopStmtNames = std::vector<std::string>;
 

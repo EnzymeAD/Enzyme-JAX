@@ -59,13 +59,79 @@ promoteSymbolToTopLevel(mlir::Value val,
   symMap[val] = arg;
 }
 
+static unsigned opIndexInBlock(mlir::Operation *op) {
+  if (!op->getBlock())
+    return 0;
+  unsigned idx = 0;
+  for (mlir::Operation &curr : *op->getBlock()) {
+    if (&curr == op)
+      return idx;
+    ++idx;
+  }
+  return idx;
+}
+
+static unsigned blockIndexInRegion(mlir::Block *block) {
+  if (!block->getParent())
+    return 0;
+  unsigned idx = 0;
+  for (mlir::Block &curr : *block->getParent()) {
+    if (&curr == block)
+      return idx;
+    ++idx;
+  }
+  return idx;
+}
+
+static SmallVector<unsigned, 8> computeValueIRPath(mlir::Value val) {
+  SmallVector<unsigned, 8> path;
+  if (!val)
+    return path;
+
+  if (auto arg = dyn_cast<mlir::BlockArgument>(val)) {
+    path.push_back(arg.getArgNumber());
+    path.push_back(0);
+  } else {
+    auto res = cast<mlir::OpResult>(val);
+    path.push_back(res.getResultNumber());
+    path.push_back(opIndexInBlock(res.getOwner()));
+    path.push_back(1);
+  }
+
+  mlir::Block *curBlock = val.getParentBlock();
+  while (curBlock) {
+    path.push_back(blockIndexInRegion(curBlock));
+    mlir::Region *curRegion = curBlock->getParent();
+    if (!curRegion)
+      break;
+    path.push_back(curRegion->getRegionNumber());
+    mlir::Operation *parentOp = curRegion->getParentOp();
+    if (!parentOp)
+      break;
+    mlir::Block *parentBlock = parentOp->getBlock();
+    if (!parentBlock)
+      break;
+    path.push_back(opIndexInBlock(parentOp));
+    curBlock = parentBlock;
+  }
+
+  std::reverse(path.begin(), path.end());
+  return path;
+}
+
+bool polymer::compareValuesByIROrder(mlir::Value lhs, mlir::Value rhs) {
+  if (lhs == rhs)
+    return false;
+  if (!lhs || !rhs)
+    return static_cast<bool>(rhs);
+  return computeValueIRPath(lhs) < computeValueIRPath(rhs);
+}
+
 static void reorderSymbolsByOperandId(affine::FlatAffineValueConstraints &cst) {
   // bubble sort
   for (unsigned i = cst.getNumDimVars(); i < cst.getNumDimAndSymbolVars(); ++i)
     for (unsigned j = i + 1; j < cst.getNumDimAndSymbolVars(); ++j) {
-      auto fst = cst.getValue(i).getAsOpaquePointer();
-      auto snd = cst.getValue(j).getAsOpaquePointer();
-      if (fst > snd)
+      if (polymer::compareValuesByIROrder(cst.getValue(j), cst.getValue(i)))
         cst.swapVar(i, j);
     }
 }
