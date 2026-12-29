@@ -8,6 +8,7 @@
 #include "mlir/Transforms/Mem2Reg.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/MapVector.h"
 
 using namespace llvm;
 using namespace mlir;
@@ -16,7 +17,7 @@ LogicalResult orderJITCalls(ArrayRef<enzymexla::JITCallOp> callOps) {
   if (callOps.empty())
     return success();
 
-  mlir::DenseMap<Operation *, Operation *> funcToSlot;
+  llvm::MapVector<Operation *, Operation *> funcToSlot;
 
   OpBuilder builder(callOps.front());
 

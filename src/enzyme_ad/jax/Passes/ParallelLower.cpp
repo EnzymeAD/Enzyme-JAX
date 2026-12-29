@@ -376,7 +376,7 @@ void ParallelLower::runOnOperation() {
 
   std::function<void(enzyme::AutoDiffOp)> autodiffInliner;
   std::function<void(LLVM::CallOp)> LLVMcallInliner;
-  SmallPtrSet<Operation *, 1> replacedCallables;
+  llvm::SmallSetVector<Operation *, 1> replacedCallables;
   // Inlines `callableOp` at `caller`, whatever the callee `caller` names.
   std::function<void(CallOp, CallableOpInterface)> inlineCallTo;
   std::function<void(CallOp)> callInliner = [&](CallOp caller) {
