@@ -455,3 +455,27 @@ func.func @sink_when_earlier_pad_is_pending_anchor(
 // CHECK-NOT: stablehlo.pad
 // CHECK: stablehlo.select
 // CHECK: stablehlo.select
+
+// -----
+
+// `%s` (`[0:12]` of `tensor<14xf32>`) moves 1 row from shard 0 on `%ext`, in the
+// same direction as `%p` (`low=[2], high=[-4]`), but once folded onto the
+// widened `tensor<16xf32>` at offset 2 (`[2:14]`) it moves 0 rows. Because no
+// collective is emitted on the wide tensor for `%s`, there is no split-root
+// CSE loss and the update still widens.
+sdy.mesh @mesh = <["x"=2]>
+func.func @sink_when_folded_slice_moves_no_data(
+    %dst: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %a: tensor<12xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<16xf32>, tensor<12xf32>, tensor<12xf32>) {
+  %c0f = stablehlo.constant dense<0.0> : tensor<f32>
+  %c2 = stablehlo.constant dense<2> : tensor<i32>
+  %ext = stablehlo.pad %a, %c0f, low = [1], high = [1], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<12xf32>, tensor<f32>) -> tensor<14xf32>
+  %s = stablehlo.slice %ext [0:12] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<14xf32>) -> tensor<12xf32>
+  %p = stablehlo.pad %ext, %c0f, low = [2], high = [-4], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<14xf32>, tensor<f32>) -> tensor<12xf32>
+  %d = stablehlo.dynamic_update_slice %dst, %ext, %c2 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>, tensor<14xf32>, tensor<i32>) -> tensor<16xf32>
+  return %d, %s, %p : tensor<16xf32>, tensor<12xf32>, tensor<12xf32>
+}
+
+// CHECK-LABEL: func.func @sink_when_folded_slice_moves_no_data
+// CHECK: %[[WIDE:.+]] = stablehlo.pad %arg1, %{{.+}}, low = [3], high = [1], interior = [0] {{.+}}: (tensor<12xf32>, tensor<f32>) -> tensor<16xf32>
+// CHECK: stablehlo.dynamic_update_slice %arg0, %{{.+}}
