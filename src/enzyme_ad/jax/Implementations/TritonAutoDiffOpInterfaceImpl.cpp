@@ -27,8 +27,12 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/Support/MathExtras.h"
+
+#include <optional>
 
 #include "src/enzyme_ad/jax/Dialect/TritonExt/Dialect.h"
 #include "src/enzyme_ad/jax/Implementations/TritonMathUtils.h"
@@ -755,11 +759,57 @@ struct GatherRev
     return ShapeRev<triton::GatherOp>().createShadowValues(op, b, g);
   }
 
+  static bool needsAdjoint(triton::GatherOp op, MGradientUtilsReverse *g) {
+    return !isHandle(op.getType()) && !g->isConstantValue(op.getResult()) &&
+           !g->isConstantValue(op.getSrc());
+  }
+
+  // A cyclic shift of a full vector is a permutation. Match
+  // (arange(0, n) + offset) % n, including (i + n - k) % n.
+  // Compute the offset in i32 modular arithmetic just like the indices.
+  static std::optional<uint32_t> inverseRotation(triton::GatherOp op) {
+    auto type = op.getIndices().getType();
+    if (type.getRank() != 1 || !type.getElementType().isInteger(32) ||
+        type.getShape() != op.getSrc().getType().getShape())
+      return std::nullopt;
+    int64_t n = type.getDimSize(0);
+    if (n < 2 || n > INT32_MAX || !llvm::isPowerOf2_64(n))
+      return std::nullopt;
+    Operation *wrap = op.getIndices().getDefiningOp();
+    if (!isa_and_nonnull<arith::RemSIOp, arith::RemUIOp, arith::AndIOp>(wrap))
+      return std::nullopt;
+    APInt c;
+    if (!matchPattern(wrap->getOperand(1), m_ConstantInt(&c)) ||
+        c.getSExtValue() != (isa<arith::AndIOp>(wrap) ? n - 1 : n))
+      return std::nullopt;
+
+    uint32_t offset = 0;
+    Value v = wrap->getOperand(0);
+    while (auto *def = v.getDefiningOp()) {
+      if (!isa<arith::AddIOp, arith::SubIOp>(def))
+        break;
+      if (!matchPattern(def->getOperand(1), m_ConstantInt(&c)))
+        return std::nullopt;
+      if (isa<arith::AddIOp>(def))
+        offset += c.getZExtValue();
+      else
+        offset -= c.getZExtValue();
+      v = def->getOperand(0);
+    }
+    auto range = v.getDefiningOp<triton::MakeRangeOp>();
+    if (!range || range.getStart() != 0 || range.getEnd() != n)
+      return std::nullopt;
+    // A signed remainder can be negative. Every dividend must be
+    // nonnegative, including the last lane after i32 addition.
+    if (isa<arith::RemSIOp>(wrap) && offset > INT32_MAX - (n - 1))
+      return std::nullopt;
+    return -offset & (n - 1);
+  }
+
   SmallVector<Value> cacheValues(Operation *orig,
                                  MGradientUtilsReverse *g) const {
     auto op = cast<triton::GatherOp>(orig);
-    if (isHandle(op.getType()) || g->isConstantValue(op.getResult()) ||
-        g->isConstantValue(op.getSrc()))
+    if (!needsAdjoint(op, g) || inverseRotation(op))
       return {};
     OpBuilder b(g->getNewFromOriginal(orig));
     return {g->initAndPushCache(g->getNewFromOriginal(op.getIndices()), b)};
@@ -769,7 +819,7 @@ struct GatherRev
                                          MGradientUtilsReverse *g,
                                          SmallVector<Value> caches) const {
     auto op = cast<triton::GatherOp>(orig);
-    if (caches.empty())
+    if (!needsAdjoint(op, g))
       return success();
     auto srcTy = op.getSrc().getType();
     auto idxTy = op.getIndices().getType();
@@ -784,6 +834,23 @@ struct GatherRev
     int64_t size = srcTy.getDimSize(axis);
     Value grad = g->diffe(op.getResult(), b);
     g->zeroDiffe(op.getResult(), b);
+    if (auto shift = inverseRotation(op)) {
+      // Each lane receives exactly one cotangent. Invert the shift
+      // without caching indices or reducing once per source lane.
+      if (*shift) {
+        auto splat = [&](int32_t value) {
+          return arith::ConstantOp::create(
+              b, loc,
+              DenseElementsAttr::get(idxTy, b.getI32IntegerAttr(value)));
+        };
+        Value lane = triton::MakeRangeOp::create(b, loc, idxTy, 0, size);
+        Value shifted = arith::AddIOp::create(b, loc, lane, splat(*shift));
+        Value inverse = arith::AndIOp::create(b, loc, shifted, splat(size - 1));
+        grad = triton::GatherOp::create(b, loc, grad, inverse, axis);
+      }
+      g->addToDiffe(op.getSrc(), grad, b);
+      return success();
+    }
     Value indices = g->popCache(caches.front(), b);
 
     // Match Triton's unsigned conversion of gather indices to i32.
