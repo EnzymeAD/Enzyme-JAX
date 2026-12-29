@@ -3018,12 +3018,19 @@ struct ReloadIndexedElement : OpRewritePattern<tt::ReduceOp> {
     if (!cmp || cmp.getPredicate() != arith::CmpIPredicate::eq)
       return failure();
     Value lanes = cmp.getLhs(), target = cmp.getRhs();
-    if (!lanes.getDefiningOp<tt::MakeRangeOp>())
+    if (!target.getDefiningOp<tt::SplatOp>())
       std::swap(lanes, target);
+    // A 64-bit label widens the lane ids for comparison. Trace through
+    // the widening only on the zero-based range. Keep the full label
+    // width for the bounds check so e.g. 2^32 + 3 cannot select lane 3.
+    if (auto *ext = lanes.getDefiningOp();
+        isa_and_nonnull<arith::ExtSIOp, arith::ExtUIOp>(ext))
+      lanes = ext->getOperand(0);
     auto range = lanes.getDefiningOp<tt::MakeRangeOp>();
     auto index = target.getDefiningOp<tt::SplatOp>();
     if (!range || range.getStart() != 0 || range.getEnd() <= 1 || !index ||
-        !index.getSrc().getType().isInteger(32))
+        !(index.getSrc().getType().isInteger(32) ||
+          index.getSrc().getType().isInteger(64)))
       return failure();
 
     Value tile = select.getTrueValue();
@@ -3046,10 +3053,11 @@ struct ReloadIndexedElement : OpRewritePattern<tt::ReduceOp> {
     Location loc = op.getLoc();
     // An invalid index selects no lane. Keep even the speculative
     // pointer within the original unmasked tile.
-    Value limit = arith::ConstantIntOp::create(b, loc, range.getEnd(), 32);
+    unsigned bits = index.getSrc().getType().getIntOrFloatBitWidth();
+    Value limit = arith::ConstantIntOp::create(b, loc, range.getEnd(), bits);
     Value hit = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ult,
                                       index.getSrc(), limit);
-    Value first = arith::ConstantIntOp::create(b, loc, 0, 32);
+    Value first = arith::ConstantIntOp::create(b, loc, 0, bits);
     Value offset = arith::SelectOp::create(b, loc, hit, index.getSrc(), first);
     Value addr = tt::AddPtrOp::create(b, loc, base.getSrc().getType(),
                                       base.getSrc(), offset);
