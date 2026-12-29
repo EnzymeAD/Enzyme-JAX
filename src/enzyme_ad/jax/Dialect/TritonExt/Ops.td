@@ -39,16 +39,16 @@ def TritonModuleOp : TritonExtOp<"module", [
 // be speculated into the reverse loop by Enzyme's cache minimization.
 def LogSoftmaxOp : TritonExtOp<"log_softmax",
     [NoMemoryEffect, SameOperandsAndResultType]> {
-  let summary = "Log probabilities along one axis of a centered FP32 tensor";
+  let summary = "Log probabilities along one axis of a centered FP32 or FP64 tensor";
   let description = [{
     Compute x - log(sum(exp(x), axis)) with the reduced axis broadcast
     back to the input shape. With base2, use exp2 and log2 instead.
     EnzymeTritonOpt keeps this operation through AD so the pullback can
     use its result, then expands the primal back to the original TTIR.
   }];
-  let arguments = (ins RankedTensorOf<[F32]>:$input, I32Attr:$axis,
+  let arguments = (ins RankedTensorOf<[F32, F64]>:$input, I32Attr:$axis,
                        BoolAttr:$base2);
-  let results = (outs RankedTensorOf<[F32]>:$result);
+  let results = (outs RankedTensorOf<[F32, F64]>:$result);
   let assemblyFormat = "$input prop-dict attr-dict `:` type($input)";
   let hasVerifier = 1;
 }

@@ -2441,8 +2441,10 @@ using LogSoftmaxOp = enzymexla::triton_ext::LogSoftmaxOp;
 static arith::SubFOp matchLogSoftmax(arith::SubFOp centered, unsigned axis,
                                      bool &base2) {
   auto type = dyn_cast<RankedTensorType>(centered.getType());
-  if (!type || !type.getElementType().isF32() || type.getEncoding() ||
-      !type.hasStaticShape() || !llvm::hasNItems(centered->getUses(), 2))
+  if (!type ||
+      (!type.getElementType().isF32() && !type.getElementType().isF64()) ||
+      type.getEncoding() || !type.hasStaticShape() ||
+      !llvm::hasNItems(centered->getUses(), 2))
     return {};
   arith::SubFOp normalized;
   for (Operation *user : centered->getUsers())
@@ -2631,7 +2633,7 @@ struct LogSumExp {
     // also consume the shifted log without observing its derivative.
     SmallVector<arith::SubFOp> targets;
     if (!log->hasOneUse()) {
-      if (empty || !maximum.getType().isF32() ||
+      if (empty || (!maximum.getType().isF32() && !maximum.getType().isF64()) ||
           !maximum.getDefiningOp<tt::ReduceOp>() ||
           !active.getDefiningOp<arith::SubFOp>())
         return failure();
@@ -2803,7 +2805,7 @@ struct DetachSelectedLogProbs : OpRewritePattern<arith::SubFOp> {
   LogicalResult matchAndRewrite(arith::SubFOp score,
                                 PatternRewriter &rewriter) const override {
     auto target = score.getLhs().getDefiningOp<arith::SubFOp>();
-    if (!target || !score.getType().isF32() ||
+    if (!target || (!score.getType().isF32() && !score.getType().isF64()) ||
         !target.getRhs().getDefiningOp<tt::ReduceOp>())
       return failure();
     return LogSumExp::detach(rewriter, score.getResult(), target.getRhs());

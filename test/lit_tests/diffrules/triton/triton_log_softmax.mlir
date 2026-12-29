@@ -3,6 +3,10 @@
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="detach-softmax-shift=true" | FileCheck %s --check-prefix=PRE
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="detach-softmax-shift=true" --enzyme-wrap="infn=normalize outfn=diff argTys=enzyme_dup,enzyme_dupnoneed mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt | FileCheck %s --check-prefix=REV --implicit-check-not=ignore_derivatives --implicit-check-not=log_softmax --implicit-check-not=arith.divf --implicit-check-not=arith.cmpf
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="detach-softmax-shift=true" --enzyme-wrap="infn=normalize outfn=diff argTys=enzyme_dup,enzyme_dup mode=ForwardMode" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt | FileCheck %s --check-prefix=FWD --implicit-check-not=ignore_derivatives --implicit-check-not=log_softmax --implicit-check-not=arith.divf --implicit-check-not=arith.cmpf
+// RUN: sed 's/f32/f64/g' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" | FileCheck %s --check-prefix=PRE
+// RUN: sed 's/f32/f64/g' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" --enzyme-wrap="infn=normalize outfn=diff argTys=enzyme_dup,enzyme_dupnoneed mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt | FileCheck %s --check-prefix=REV --implicit-check-not=ignore_derivatives --implicit-check-not=log_softmax --implicit-check-not=arith.divf --implicit-check-not=arith.cmpf
+// RUN: sed 's/f32/f64/g' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" --enzyme-wrap="infn=normalize outfn=diff argTys=enzyme_dup,enzyme_dup mode=ForwardMode" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt | FileCheck %s --check-prefix=FWD --implicit-check-not=ignore_derivatives --implicit-check-not=log_softmax --implicit-check-not=arith.divf --implicit-check-not=arith.cmpf
+// RUN: sed 's/f32/f16/g' %s | enzymexlamlir-opt --enzyme-triton-opt="detach-softmax-shift=true" | FileCheck %s --check-prefix=STRICT --implicit-check-not=ignore_derivatives --implicit-check-not=log_softmax
 
 // The two axes in one iteration of FLA Sinkhorn.
 // STRICT-LABEL: tt.func public @normalize(
@@ -32,7 +36,7 @@
 
 // J^T dy = dy - exp2(y) * sum(dy). Traverse the two axes in reverse.
 // REV-LABEL: tt.func private @diff(
-// REV-COUNT-2: memref.alloc() : memref<20xtensor<4x4xf32>>
+// REV-COUNT-2: memref.alloc() : memref<20xtensor<4x4xf{{32|64}}>>
 // REV: scf.for
 // REV: math.log2
 // REV: %[[COL:.*]] = arith.subf
