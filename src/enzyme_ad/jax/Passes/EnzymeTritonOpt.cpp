@@ -1470,6 +1470,7 @@ private:
 
 // Replay one load, its address and mask, and the original tile conversion.
 // A loop-carried scalar is usable only with a matching reverse reload.
+// In a matched pair of guarded loops the source block is also available.
 // Other loop-carried values, reads and control flow invalidate replay.
 static bool collectRecipe(Value value, scf::ForOp loop, Operation *source,
                           llvm::SetVector<Operation *> &recipe,
@@ -1478,7 +1479,8 @@ static bool collectRecipe(Value value, scf::ForOp loop, Operation *source,
       value == loop.getInductionVar() || loop.isDefinedOutsideOfLoop(value))
     return true;
   Operation *op = value.getDefiningOp();
-  if (!op || op->getBlock() != loop.getBody())
+  if (!op || (op->getBlock() != loop.getBody() &&
+              (!source || op->getBlock() != source->getBlock())))
     return false;
   if (recipe.contains(op))
     return true;
@@ -1572,7 +1574,8 @@ static arith::IndexCastUIOp getTapeIndex(Operation *access) {
 } // namespace
 
 namespace mlir::enzyme::triton_detail {
-std::optional<LoopTape> LoopTape::match(memref::AllocOp alloc) {
+static std::optional<LoopTape> matchLoopTape(memref::AllocOp alloc,
+                                             bool allowGuards) {
   auto type = alloc.getType();
   if (type.getRank() != 1 || !type.getLayout().isIdentity() ||
       type.getMemorySpace())
@@ -1593,8 +1596,23 @@ std::optional<LoopTape> LoopTape::match(memref::AllocOp alloc) {
   // Such an escape is not a write of a slot in this allocation.
   if (!store || !load || store->getOperand(1) != alloc.getResult())
     return std::nullopt;
-  auto forward = dyn_cast<scf::ForOp>(store->getParentOp());
-  auto reverse = dyn_cast<scf::ForOp>(load->getParentOp());
+  // Only immutable replay can stay under the reverse guard. Require the
+  // same SSA predicate and the same arm at every level. In particular,
+  // never speculate the original read on a skipped iteration.
+  Operation *writeSite = store, *readSite = load;
+  if (allowGuards) {
+    while (auto guard = dyn_cast<scf::IfOp>(writeSite->getParentOp())) {
+      auto other = dyn_cast<scf::IfOp>(readSite->getParentOp());
+      if (!other || other.getCondition() != guard.getCondition() ||
+          (writeSite->getParentRegion() == &guard.getThenRegion()) !=
+              (readSite->getParentRegion() == &other.getThenRegion()))
+        return std::nullopt;
+      writeSite = guard;
+      readSite = other;
+    }
+  }
+  auto forward = dyn_cast<scf::ForOp>(writeSite->getParentOp());
+  auto reverse = dyn_cast<scf::ForOp>(readSite->getParentOp());
   if (!forward || !reverse || forward == reverse ||
       forward->getBlock() != alloc->getBlock() ||
       reverse->getBlock() != alloc->getBlock() ||
@@ -1611,6 +1629,10 @@ std::optional<LoopTape> LoopTape::match(memref::AllocOp alloc) {
   if (!slot || !visitsAllSlots(alloc, forward, reverse, write.getIn(), slot))
     return std::nullopt;
   return LoopTape{store, load, dealloc, forward, reverse, slot};
+}
+
+std::optional<LoopTape> LoopTape::match(memref::AllocOp alloc) {
+  return matchLoopTape(alloc, /*allowGuards=*/false);
 }
 
 bool LoopTape::collectAddress(Value address,
@@ -1900,10 +1922,12 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
 
   LogicalResult matchAndRewrite(memref::AllocOp alloc,
                                 PatternRewriter &rewriter) const override {
-    auto tape = LoopTape::match(alloc);
+    auto tape =
+        enzyme::triton_detail::matchLoopTape(alloc, /*allowGuards=*/true);
     if (!tape)
       return failure();
     auto [store, load, dealloc, forward, reverse, slot] = *tape;
+    bool guarded = store->getBlock() != forward.getBody();
     Value saved = store->getOperand(0);
     Value tile = saved;
     bool centered = false;
@@ -1930,7 +1954,7 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
       }
     }
     Operation *source = tile.getDefiningOp();
-    if (!source || source->getBlock() != forward.getBody())
+    if (!source || source->getBlock() != store->getBlock())
       return failure();
     Value base;
     if (auto read = dyn_cast<tt::LoadOp>(source)) {
@@ -1949,14 +1973,14 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
                                                  noaliasArgs))
       return failure();
     IRMapping mapping;
-    if (centered)
+    if (centered && !guarded)
       mapSavedScalars(*tape, mapping);
     llvm::SetVector<Operation *> recipe;
     if (!collectRecipe(saved, forward, source, recipe,
                        centered ? &mapping : nullptr))
       return failure();
 
-    if (saveResiduals)
+    if (saveResiduals && !guarded)
       saveDotResidual(rewriter, *tape, alloc);
     rewriter.setInsertionPoint(load);
     Value iv = slot;
