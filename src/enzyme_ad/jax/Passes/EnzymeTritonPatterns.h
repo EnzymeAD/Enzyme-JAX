@@ -27,6 +27,9 @@ void splitTritonAtomicReductions(triton::FuncOp fn,
                                  ArrayRef<int64_t> immutable, bool cuda);
 void addFoldExpandedSum(RewritePatternSet &patterns,
                         PatternBenefit benefit = 1);
+inline constexpr llvm::StringLiteral kTritonPrimalOnlyAttr =
+    "enzymexla_tt_ext.primal_only";
+void addDetachAttentionShift(RewritePatternSet &patterns);
 void addExpandPaddedDots(RewritePatternSet &patterns);
 void addDetachSoftmaxShift(RewritePatternSet &patterns,
                            PatternBenefit benefit = 1);

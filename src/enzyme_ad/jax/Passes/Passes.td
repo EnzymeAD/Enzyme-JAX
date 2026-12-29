@@ -2018,6 +2018,14 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     Reuse one input-sized tape for the transposed result. Compared with
     replaying X alone this trades scratch for one fewer dot per iteration.
 
+    Before forward AD, detach-attention-shift recognizes a running
+    weighted sum and mass with a common exponential rescale. Skip the
+    shift derivative only in their quotient and optional log-sum-exp.
+    A direct store of the mass must be through a write-only argument
+    marked enzymexla_tt_ext.primal_only = 1 : i32. This requires a finite
+    score per row in the first tile unless empty rows are guarded.
+    Rounding the weights before the dot can change tangent rounding.
+
     Before forward AD, expand-padded-dots can replace a zero-padded FP32
     dot with up to four outer products. Both loads must mask the same
     short prefix of the contraction dimension and fill the rest with zero.
@@ -2085,6 +2093,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
            "Recover negated FP16/BF16 inputs of rounded gradient dots">,
     Option<"scheduleLoopLoads", "schedule-loop-loads", "unsigned", "0",
            "Launch stage count for scheduling recurrent loads after AD (0 disables)">,
+    Option<"detachAttentionShift", "detach-attention-shift", "bool", "false",
+           "Detach cancelling shifts in normalized online attention before forward AD">,
     Option<"expandPaddedDots", "expand-padded-dots", "bool", "false",
            "Expand short zero-padded FP32 dot products before forward AD">,
     Option<"detachSoftmaxShift", "detach-softmax-shift", "bool", "false",

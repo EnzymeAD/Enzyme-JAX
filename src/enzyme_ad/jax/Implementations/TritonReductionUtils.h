@@ -14,6 +14,39 @@
 
 namespace mlir::enzyme::triton_detail {
 
+template <class Combiner>
+inline bool reduces(triton::ReduceOp reduce, Value input, unsigned axis) {
+  if (!reduce || reduce.getNumOperands() != 1 ||
+      reduce.getOperand(0) != input || reduce.getAxis() != axis ||
+      reduce.getNumResults() != 1)
+    return false;
+  Block &block = reduce.getRegion().front();
+  auto combine = dyn_cast<Combiner>(block.front());
+  return block.getOperations().size() == 2 && combine &&
+         combine.getLhs() == block.getArgument(0) &&
+         combine.getRhs() == block.getArgument(1) &&
+         block.getTerminator()->getOperand(0) == combine.getResult();
+}
+
+// A reduced scalar uses splat. A tensor reduction restores the reduced
+// dimension with expand_dims and broadcasts it back onto that same axis.
+inline Value unbroadcast(Value value, unsigned &axis, bool exclusive) {
+  if (exclusive && !value.hasOneUse())
+    return {};
+  if (auto splat = value.getDefiningOp<triton::SplatOp>()) {
+    axis = 0;
+    return splat.getSrc();
+  }
+  auto broadcast = value.getDefiningOp<triton::BroadcastOp>();
+  if (!broadcast)
+    return {};
+  auto expand = broadcast.getSrc().getDefiningOp<triton::ExpandDimsOp>();
+  if (!expand || (exclusive && !expand->hasOneUse()))
+    return {};
+  axis = expand.getAxis();
+  return expand.getSrc();
+}
+
 inline Value sum(OpBuilder &b, Location loc, Value value, unsigned axis) {
   auto reduce = triton::ReduceOp::create(b, loc, ValueRange{value}, axis);
   auto *block = new Block();

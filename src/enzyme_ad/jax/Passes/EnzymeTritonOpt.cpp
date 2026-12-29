@@ -50,6 +50,8 @@ using enzyme::triton_detail::findInvalidUse;
 using enzyme::triton_detail::GradientSlice;
 using enzyme::triton_detail::LoopTape;
 using enzyme::triton_detail::pointerRoot;
+using enzyme::triton_detail::reduces;
+using enzyme::triton_detail::unbroadcast;
 
 // Turn a uniform p += stride into base + iv * stride. Before AD this
 // lets the reverse loop reconstruct addresses instead of taping pointers.
@@ -353,20 +355,6 @@ static void removeDeadSeedClears(BlockArgument seed, ArrayRef<int64_t> grid,
   if (enzyme::areDisjointTritonLoads(reads, seed, grid, constants))
     for (auto clear : clears)
       clear.erase();
-}
-
-template <class Combiner>
-static bool reduces(tt::ReduceOp reduce, Value input, unsigned axis) {
-  if (!reduce || reduce.getNumOperands() != 1 ||
-      reduce.getOperand(0) != input || reduce.getAxis() != axis ||
-      reduce.getNumResults() != 1)
-    return false;
-  Block &block = reduce.getRegion().front();
-  auto combine = dyn_cast<Combiner>(block.front());
-  return block.getOperations().size() == 2 && combine &&
-         combine.getLhs() == block.getArgument(0) &&
-         combine.getRhs() == block.getArgument(1) &&
-         block.getTerminator()->getOperand(0) == combine.getResult();
 }
 
 // The derivative of a maximum counts tied lanes. Integer reductions can
@@ -1994,26 +1982,6 @@ struct SaveTruncatedState : OpRewritePattern<memref::AllocOp> {
   }
 };
 
-// A reduced scalar uses splat. A tensor reduction restores the reduced
-// dimension with expand_dims and broadcasts it back onto that same axis.
-static Value unbroadcast(Value value, unsigned &axis, bool exclusive) {
-  if (exclusive && !value.hasOneUse())
-    return {};
-  if (auto splat = value.getDefiningOp<tt::SplatOp>()) {
-    axis = 0;
-    return splat.getSrc();
-  }
-  auto broadcast = value.getDefiningOp<tt::BroadcastOp>();
-  if (!broadcast)
-    return {};
-  auto expand = broadcast.getSrc().getDefiningOp<tt::ExpandDimsOp>();
-  if (!expand || (exclusive && !expand->hasOneUse()))
-    return {};
-  axis = expand.getAxis();
-  return expand.getSrc();
-}
-
-
 } // namespace
 
 namespace mlir::enzyme::triton_detail {
@@ -3476,6 +3444,8 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                    options.cudaAtomicAdd);
   }
 
+  if (options.detachAttentionShift)
+    enzyme::addDetachAttentionShift(patterns);
   if (options.expandPaddedDots)
     enzyme::addExpandPaddedDots(patterns);
   if (options.detachSoftmaxShift)
@@ -3532,6 +3502,11 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
                                      options.narrowNegatedDotInputs);
     if (failed(applyPatternsGreedily(fn, std::move(patterns), config)))
       return fn.emitError("enzyme-triton-opt did not converge");
+    // The pointer activity describes the primal signature only. Do not
+    // propagate it onto the differentiated function.
+    if (options.detachAttentionShift)
+      for (unsigned i = 0; i < fn.getNumArguments(); ++i)
+        fn.removeArgAttr(i, enzyme::kTritonPrimalOnlyAttr);
     if (failed(removeSavedOutputStores(fn, options)))
       return failure();
     // Replay first. Cross-program reductions can reread immutable tiles,
@@ -3679,6 +3654,7 @@ struct EnzymeTritonOptPass final
     options.narrowCarriedDotInputs = narrowCarriedDotInputs;
     options.narrowNegatedDotInputs = narrowNegatedDotInputs;
     options.scheduleLoopLoads = scheduleLoopLoads;
+    options.detachAttentionShift = detachAttentionShift;
     options.expandPaddedDots = expandPaddedDots;
     options.detachSoftmaxShift = detachSoftmaxShift;
 
