@@ -2523,8 +2523,17 @@ struct LogSumExp {
       maximum = yield->getOperand(mi);
       total = yield->getOperand(si);
     }
-    if (!prevMax && !empty)
-      return Normalization{maximum, {}, maximum, total, {}, {}, 0};
+    if (!prevMax && !empty) {
+      auto merge = maximum.getDefiningOp<arith::MaxNumFOp>();
+      if (!merge)
+        return Normalization{maximum, {}, maximum, total, {}, {}, 0};
+      // After inlining a one-tile loop, the running maximum and the
+      // multiplier of the carry must still be the initial -inf and +0.
+      prevMax = matchPattern(merge.getLhs(), m_NegInfFloat()) ? merge.getLhs()
+                                                              : merge.getRhs();
+      if (!matchPattern(prevMax, m_NegInfFloat()))
+        return std::nullopt;
+    }
     auto den = total.getDefiningOp<arith::SelectOp>();
     if (empty) {
       if (!den || !den->hasOneUse())
@@ -2566,6 +2575,13 @@ struct LogSumExp {
       carry = combine.getOperand(c).getDefiningOp<arith::MulFOp>();
       if (!carry || !carry->hasOneUse() || carry.getRoundingmode())
         return std::nullopt;
+      if (!prevSum) {
+        prevSum = matchPattern(carry.getLhs(), m_PosZeroFloat())
+                      ? carry.getLhs()
+                      : carry.getRhs();
+        if (!matchPattern(prevSum, m_PosZeroFloat()))
+          return std::nullopt;
+      }
       factor = carry.getLhs() == prevSum ? 1 : 0;
       if (carry.getOperand(1 - factor) != prevSum)
         return std::nullopt;
@@ -2699,7 +2715,8 @@ struct DetachLocalLogSumExp : OpRewritePattern<arith::AddFOp> {
     if (!getElementTypeOrSelf(add.getType()).isF32())
       return failure();
     for (Value peak : add->getOperands())
-      if (peak.getDefiningOp<tt::ReduceOp>())
+      if (peak.getDefiningOp<tt::ReduceOp>() ||
+          peak.getDefiningOp<arith::MaxNumFOp>())
         return LogSumExp::detach(rewriter, add.getResult(), peak);
     return failure();
   }
