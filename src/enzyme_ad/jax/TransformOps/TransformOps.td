@@ -2944,6 +2944,11 @@ def ShrinkWrap : EnzymeHLOPatternOp<
   let patterns = ["ShrinkWrap"];
 }
 
+def ShrinkExtend : EnzymeHLOPatternOp<
+  "shrink_extend"> {
+  let patterns = ["ShrinkExtend"];
+}
+
 def WrapSlicesToRotate : EnzymeHLOPatternOp<
   "wrap_slices_to_rotate"> {
   let patterns = ["WrapSlicesToRotate"];
