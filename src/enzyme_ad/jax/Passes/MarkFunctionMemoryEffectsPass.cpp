@@ -43,10 +43,9 @@ struct MarkFunctionMemoryEffectsPass
           MarkFunctionMemoryEffectsPass> {
   using Base::Base;
 
-  DenseMap<CallGraphNode *, VisitState> visitState;
-  SmallVector<CallGraphNode *> topoOrder;
-
-  bool dfs(CallGraphNode *node) {
+  static bool dfs(CallGraphNode *node,
+                  DenseMap<CallGraphNode *, VisitState> &visitState,
+                  SmallVectorImpl<CallGraphNode *> &topoOrder) {
     auto it = visitState.find(node);
     if (it != visitState.end()) {
       if (it->second == VisitState::Visiting)
@@ -56,7 +55,7 @@ struct MarkFunctionMemoryEffectsPass
     visitState[node] = VisitState::Visiting;
     for (auto &edge : *node) {
       CallGraphNode *target = edge.getTarget();
-      if (dfs(target))
+      if (dfs(target, visitState, topoOrder))
         return true;
     }
     visitState[node] = VisitState::Visited;
@@ -302,10 +301,12 @@ struct MarkFunctionMemoryEffectsPass
 
     CallGraph callGraph(module);
 
+    DenseMap<CallGraphNode *, VisitState> visitState;
+    SmallVector<CallGraphNode *> topoOrder;
     bool hasCycle = false;
     for (CallGraphNode *node : callGraph) {
       if (!visitState.count(node))
-        hasCycle |= dfs(node);
+        hasCycle |= dfs(node, visitState, topoOrder);
     }
 
     // First pass: collect direct effects
