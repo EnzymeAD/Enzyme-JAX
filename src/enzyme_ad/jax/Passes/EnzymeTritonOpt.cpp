@@ -2315,11 +2315,14 @@ struct LogSumExp {
     // running sum must not escape the recurrence.
     Value prevMax, prevSum;
     if (auto loop = maximum.getDefiningOp<scf::ForOp>()) {
-      if (loop.getNumResults() != 2)
+      // Other loop-carried values may include independent normalizations.
+      // Bind this pair through the operands of the final log-sum-exp.
+      if (total.getDefiningOp() != loop.getOperation() || total == maximum ||
+          !total.hasOneUse())
         return std::nullopt;
-      unsigned mi = cast<OpResult>(maximum).getResultNumber(), si = 1 - mi;
-      if (total != loop.getResult(si) || !total.hasOneUse() ||
-          !matchPattern(loop.getInitArgs()[mi], m_NegInfFloat()) ||
+      unsigned mi = cast<OpResult>(maximum).getResultNumber();
+      unsigned si = cast<OpResult>(total).getResultNumber();
+      if (!matchPattern(loop.getInitArgs()[mi], m_NegInfFloat()) ||
           !matchPattern(loop.getInitArgs()[si], m_PosZeroFloat()))
         return std::nullopt;
       prevMax = loop.getRegionIterArgs()[mi];
@@ -2517,10 +2520,8 @@ struct DetachOnlineLogSumExp : OpRewritePattern<scf::ForOp> {
 
   LogicalResult matchAndRewrite(scf::ForOp loop,
                                 PatternRewriter &rewriter) const override {
-    if (loop.getNumResults() != 2)
-      return failure();
-    for (unsigned i = 0; i < 2; ++i) {
-      Value total = loop.getResult(i);
+    bool changed = false;
+    for (Value total : loop.getResults()) {
       auto type = dyn_cast<RankedTensorType>(total.getType());
       if (!type || type.getRank() != 1 || !type.getElementType().isF32() ||
           !total.hasOneUse())
@@ -2529,12 +2530,18 @@ struct DetachOnlineLogSumExp : OpRewritePattern<scf::ForOp> {
       if (!isa<math::LogOp, math::Log2Op>(log) || !log->hasOneUse())
         continue;
       Operation *user = *log->user_begin();
-      if (isa<arith::AddFOp, arith::SubFOp>(user) &&
-          succeeded(LogSumExp::detach(rewriter, user->getResult(0),
-                                      loop.getResult(1 - i))))
-        return success();
+      Value peak;
+      if (auto add = dyn_cast<arith::AddFOp>(user)) {
+        peak = add.getLhs() == log->getResult(0) ? add.getRhs() : add.getLhs();
+      } else if (auto sub = dyn_cast<arith::SubFOp>(user)) {
+        if (auto target = sub.getLhs().getDefiningOp<arith::SubFOp>())
+          peak = target.getRhs();
+      }
+      if (peak && peak.getDefiningOp() == loop.getOperation())
+        changed |= succeeded(LogSumExp::detach(rewriter, user->getResult(0),
+                                                peak));
     }
-    return failure();
+    return success(changed);
   }
 };
 
