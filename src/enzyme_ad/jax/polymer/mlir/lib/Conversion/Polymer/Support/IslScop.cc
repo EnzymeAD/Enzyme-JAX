@@ -2218,12 +2218,11 @@ void IslScopBuilder::buildScopContext(
   SmallVector<Value> symbols;
   auto insertSyms = [&](auto syms) {
     for (Value sym : syms) {
-      // Find the insertion position.
+      // Find the insertion position using the same deterministic IR order as
+      // ScopStmt::initializeDomainAndEnclosingOps.
       auto it = symbols.begin();
       while (it != symbols.end()) {
-        auto lhs = it->getAsOpaquePointer();
-        auto rhs = sym.getAsOpaquePointer();
-        if (lhs >= rhs)
+        if (*it == sym || polymer::compareValuesByIROrder(sym, *it))
           break;
         ++it;
       }

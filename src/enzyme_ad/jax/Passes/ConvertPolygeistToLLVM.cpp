@@ -2438,14 +2438,19 @@ struct LowerGPUAlternativesOp
 
     } else if (PolygeistAlternativesMode == PAM_PGO_Profile) {
       rewriter.setInsertionPoint(gao);
-      static int num = 0;
+      auto module = gao->getParentOfType<ModuleOp>();
+      unsigned num = 0;
+      std::string kernelIdName;
+      do {
+        kernelIdName = "kernelId." + std::to_string(num++);
+      } while (module && module.lookupSymbol(kernelIdName));
       // Append `\0` to follow C style string given that
       // LLVM::createGlobalString() won't handle this directly for us.
       SmallString<16> nullTermLocStr(locStr.begin(), locStr.end());
       nullTermLocStr.push_back('\0');
       auto kernelId = LLVM::createGlobalString(
-          loc, rewriter, std::string("kernelId.") + std::to_string(num++),
-          nullTermLocStr, LLVM::Linkage::Internal, /*opaquePointers*/ true);
+          loc, rewriter, kernelIdName, nullTermLocStr, LLVM::Linkage::Internal,
+          /*opaquePointers*/ true);
       auto totalAlternatives = LLVM::ConstantOp::create(rewriter,
           loc, llvmInt32Type, gao->getNumRegions());
       auto alternative =
@@ -4994,19 +4999,20 @@ struct AsyncOpLowering : public ConvertOpToLLVMPattern<async::ExecuteOp> {
     Type ftypes[] = {voidPtr};
     auto funcType = LLVM::LLVMFunctionType::get(voidTy, ftypes);
 
-    // TODO: Derive outlined function name from the parent FuncOp (support
-    // multiple nested async.execute operations).
     LLVM::LLVMFuncOp func;
     {
       OpBuilder::InsertionGuard guard(rewriter);
       rewriter.setInsertionPointToEnd(module.getBody());
-      static int off = 0;
-      off++;
-      func = LLVM::LLVMFuncOp::create(
-          rewriter, execute.getLoc(),
-          "kernelbody." + std::to_string((long long int)&execute) + "." +
-              std::to_string(off),
-          funcType);
+      std::string stem = "kernelbody";
+      if (auto parentFunc = execute->getParentOfType<FunctionOpInterface>())
+        stem += "." + parentFunc.getName().str();
+      unsigned off = 0;
+      std::string funcName;
+      do {
+        funcName = stem + "." + std::to_string(off++);
+      } while (module.lookupSymbol(funcName));
+      func = LLVM::LLVMFuncOp::create(rewriter, execute.getLoc(), funcName,
+                                      funcType);
     }
 
     rewriter.setInsertionPointToStart(func.addEntryBlock(rewriter));
@@ -5478,11 +5484,16 @@ struct ConvertPolygeistToLLVMPass
       }
     }
 
-    // Each GPU module is lowered with its own type converter, so its index
-    // type follows its own data layout rather than the host's.
-    if (failed(
-            failableParallelForEach(&getContext(), gmods, [&](Operation *mod) {
-              return lowerGPUModule(mod, dataLayoutAnalysis);
+    // Give each GPU module its own DataLayoutAnalysis (and type converter)
+    // constructed before parallel lowering starts, because mlir::DataLayout
+    // caches queries in unsynchronized mutable DenseMaps.
+    SmallVector<std::unique_ptr<DataLayoutAnalysis>> gpuDataLayouts;
+    gpuDataLayouts.reserve(gmods.size());
+    for (size_t i = 0; i < gmods.size(); ++i)
+      gpuDataLayouts.push_back(std::make_unique<DataLayoutAnalysis>(m));
+    if (failed(failableParallelForEach(
+            &getContext(), llvm::seq<size_t>(0, gmods.size()), [&](size_t idx) {
+              return lowerGPUModule(gmods[idx], *gpuDataLayouts[idx]);
             })))
       return signalPassFailure();
 

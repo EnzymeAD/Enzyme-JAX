@@ -1528,6 +1528,36 @@ struct UnrollWhileOfDecidedFlag : public OpRewritePattern<scf::WhileOp> {
   }
 };
 
+// Interprocedural canonicalizers inspect or mutate sibling functions and the
+// enclosing symbol table, so keep them out of the parallel per-op pattern set
+// and run them sequentially on the root instead.
+static bool isInterproceduralCanonicalizerOp(RegisteredOperationName op) {
+  StringRef name = op.getStringRef();
+  return name == enzymexla::XLAWrapperOp::getOperationName() ||
+         name == enzymexla::JITCallOp::getOperationName() ||
+         name == enzymexla::KernelCallOp::getOperationName();
+}
+
+static void collectTargets(Operation *root,
+                           SmallVectorImpl<Operation *> &targets,
+                           SmallVectorImpl<Operation *> &loose) {
+  targets.clear();
+  loose.clear();
+  for (Operation &op : root->getRegion(0).front()) {
+    bool hasNonEmptyRegion = false;
+    for (Region &r : op.getRegions()) {
+      if (!r.empty()) {
+        hasNonEmptyRegion = true;
+        break;
+      }
+    }
+    if (hasNonEmptyRegion)
+      targets.push_back(&op);
+    else
+      loose.push_back(&op);
+  }
+}
+
 struct CanonicalizeParallelPass
     : public enzyme::impl::CanonicalizeParallelPassBase<
           CanonicalizeParallelPass> {
@@ -1537,12 +1567,22 @@ struct CanonicalizeParallelPass
     Operation *root = getOperation();
     MLIRContext *ctx = &getContext();
 
+    bool runPerTargetParallel = parallel && !isa<FunctionOpInterface>(root) &&
+                                root->hasTrait<OpTrait::SymbolTable>() &&
+                                root->getNumRegions() &&
+                                root->getRegion(0).hasOneBlock();
+
     // The same pattern collection the canonicalizer performs.
     RewritePatternSet owningPatterns(ctx);
+    RewritePatternSet owningInterprocPatterns(ctx);
     for (auto *dialect : ctx->getLoadedDialects())
       dialect->getCanonicalizationPatterns(owningPatterns);
-    for (RegisteredOperationName op : ctx->getRegisteredOperations())
-      op.getCanonicalizationPatterns(owningPatterns, ctx);
+    for (RegisteredOperationName op : ctx->getRegisteredOperations()) {
+      if (runPerTargetParallel && isInterproceduralCanonicalizerOp(op))
+        op.getCanonicalizationPatterns(owningInterprocPatterns, ctx);
+      else
+        op.getCanonicalizationPatterns(owningPatterns, ctx);
+    }
     owningPatterns.add<
         TruncOrConst, TruncOfIndexCast, SelectOfSameBaseGEPs,
         SinkAddrSpaceCastThroughGEP, Pointer2MemrefOfAddrSpaceCast,
@@ -1576,6 +1616,8 @@ struct CanonicalizeParallelPass
         OuterOfInnersBySharedOperand<arith::MaxUIOp, arith::MinUIOp>,
         OuterOfInnersBySharedOperand<arith::MinUIOp, arith::MaxUIOp>>(ctx);
     FrozenRewritePatternSet patterns(std::move(owningPatterns));
+    FrozenRewritePatternSet interprocPatterns(
+        std::move(owningInterprocPatterns));
 
     GreedyRewriteConfig config;
     config.enableFolding();
@@ -1600,13 +1642,7 @@ struct CanonicalizeParallelPass
 
     SmallVector<Operation *> targets;
     SmallVector<Operation *> loose;
-    for (Operation &op : root->getRegion(0).front()) {
-      if (op.getNumRegions() != 0 &&
-          llvm::any_of(op.getRegions(), [](Region &r) { return !r.empty(); }))
-        targets.push_back(&op);
-      else
-        loose.push_back(&op);
-    }
+    collectTargets(root, targets, loose);
 
     if (!loose.empty()) {
       GreedyRewriteConfig looseConfig = config;
@@ -1614,10 +1650,36 @@ struct CanonicalizeParallelPass
       (void)applyOpPatternsGreedily(loose, patterns, looseConfig);
     }
 
-    if (parallel) {
+    if (runPerTargetParallel) {
       parallelForEach(ctx, targets, [&](Operation *op) {
         (void)applyPatternsGreedily(op, patterns, config);
       });
+
+      bool hasInterprocOp = false;
+      root->walk([&](Operation *op) {
+        if (isa<enzymexla::XLAWrapperOp, enzymexla::JITCallOp,
+                enzymexla::KernelCallOp>(op)) {
+          hasInterprocOp = true;
+          return WalkResult::interrupt();
+        }
+        return WalkResult::advance();
+      });
+      if (hasInterprocOp) {
+        GreedyRewriteConfig interprocConfig;
+        interprocConfig.enableFolding(false);
+        interprocConfig.enableConstantCSE(false);
+        interprocConfig.setRegionSimplificationLevel(
+            GreedySimplifyRegionLevel::Disabled);
+        bool interprocChanged = false;
+        (void)applyPatternsGreedily(root, interprocPatterns, interprocConfig,
+                                    &interprocChanged);
+        if (interprocChanged) {
+          collectTargets(root, targets, loose);
+          parallelForEach(ctx, targets, [&](Operation *op) {
+            (void)applyPatternsGreedily(op, patterns, config);
+          });
+        }
+      }
     } else {
       for (Operation *op : targets)
         (void)applyPatternsGreedily(op, patterns, config);

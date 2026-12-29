@@ -870,17 +870,20 @@ void Importer::getAffineExprForLoopIterator(
   auto res = succeeded(builder.process(substAss->RHS, affExprs));
   assert(res);
 
-  // Insert dim operands.
-  for (llvm::StringRef dimName : builder.dimNames.keys()) {
-    mlir::Value iv = symbolTable[dimName];
+  // Place dim and symbol operands at the indices assigned by AffineExprBuilder.
+  size_t baseOffset = operands.size();
+  size_t numDims = builder.dimNames.size();
+  size_t numSyms = builder.symbolNames.size();
+  operands.resize(baseOffset + numDims + numSyms);
+  for (const auto &entry : builder.dimNames) {
+    mlir::Value iv = symbolTable[entry.getKey()];
     assert(iv != nullptr);
-    operands.push_back(iv);
+    operands[baseOffset + entry.getValue()] = iv;
   }
-  // Symbol operands
-  for (llvm::StringRef symName : builder.symbolNames.keys()) {
-    mlir::Value operand = symbolTable[symName];
+  for (const auto &entry : builder.symbolNames) {
+    mlir::Value operand = symbolTable[entry.getKey()];
     assert(operand != nullptr);
-    operands.push_back(operand);
+    operands[baseOffset + numDims + entry.getValue()] = operand;
   }
 
   // Create the AffineMap for loop bound.

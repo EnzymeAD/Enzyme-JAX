@@ -411,12 +411,16 @@ struct SharedLLVMAllocaToGlobal : public OpRewritePattern<LLVM::AllocaOp> {
     }
 
     auto loc = ao->getLoc();
-    auto name = "shared_mem_" + std::to_string((long long int)(Operation *)ao);
-
     auto module = ao->getParentOfType<gpu::GPUModuleOp>();
     if (!module) {
       return failure();
     }
+
+    unsigned suffix = 0;
+    std::string name;
+    do {
+      name = "shared_mem_" + std::to_string(suffix++);
+    } while (SymbolTable::lookupSymbolIn(module, name));
 
     rewriter.setInsertionPointToStart(module.getBody());
 
@@ -447,12 +451,16 @@ struct SharedMemrefAllocaToGlobal : public OpRewritePattern<memref::AllocaOp> {
     auto type = MemRefType::get(mt.getShape(), mt.getElementType(), {},
                                 /* memspace */ 3);
     auto loc = ao->getLoc();
-    auto name = "shared_mem_" + std::to_string((long long int)(Operation *)ao);
-
     auto module = ao->getParentOfType<gpu::GPUModuleOp>();
     if (!module) {
       return failure();
     }
+
+    unsigned suffix = 0;
+    std::string name;
+    do {
+      name = "shared_mem_" + std::to_string(suffix++);
+    } while (SymbolTable::lookupSymbolIn(module, name));
 
     rewriter.setInsertionPointToStart(module.getBody());
 
@@ -3833,9 +3841,12 @@ struct MergeGPUModulesPass
         if (auto f = dyn_cast<gpu::GPUFuncOp>(&op)) {
           auto newF = cast<gpu::GPUFuncOp>(gpumBuilder.clone(op));
           if (SymbolTable::lookupSymbolIn(newGpuModule, f.getName())) {
-            auto newKernelName =
-                std::string(f.getName()) +
-                std::to_string(reinterpret_cast<intptr_t>(f.getOperation()));
+            unsigned suffix = 0;
+            std::string newKernelName;
+            do {
+              newKernelName =
+                  f.getName().str() + "_" + std::to_string(suffix++);
+            } while (SymbolTable::lookupSymbolIn(newGpuModule, newKernelName));
             newF.setName(newKernelName);
           }
           auto symbolUses = SymbolTable::getSymbolUses(f.getOperation(), m);

@@ -22,6 +22,7 @@
 #include "mlir/Support/LogicalResult.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Debug.h"
@@ -268,7 +269,7 @@ OslScop::addAccessRelation(int stmtId, bool isRead, mlir::Value memref,
   }
 
   // Create a new dim of memref and set its value to its corresponding ID.
-  memRefIdMap.try_emplace(memref, memRefIdMap.size() + 1);
+  memRefIdMap.insert({memref, static_cast<unsigned>(memRefIdMap.size() + 1)});
   cst.insertDimVar(0, memref);
   cst.addBound(mlir::presburger::BoundType::EQ, 0, memRefIdMap[memref]);
   // cst.setIdToConstant(0, memRefIdMap[memref]);
@@ -429,15 +430,20 @@ void OslScop::addArraysExtension() {
   std::string body;
   llvm::raw_string_ostream ss(body);
 
-  unsigned numArraySymbols = 0;
+  SmallVector<std::pair<unsigned, std::string>, 8> arrayNames;
   for (const auto &it : symbolTable)
     if (isArraySymbol(it.first())) {
-      ss << it.first().drop_front() << " " << it.first() << " ";
-      numArraySymbols++;
+      unsigned id = 0;
+      (void)it.first().drop_front().getAsInteger(10, id);
+      arrayNames.emplace_back(id, std::string(it.first()));
     }
+  llvm::sort(arrayNames);
+
+  for (const auto &[id, name] : arrayNames)
+    ss << id << " " << name << " ";
 
   addExtensionGeneric("arrays",
-                      std::string(formatv("{0} {1}", numArraySymbols, body)));
+                      std::string(formatv("{0} {1}", arrayNames.size(), body)));
 }
 
 void OslScop::addBodyExtension(int stmtId, const ScopStmt &stmt) {

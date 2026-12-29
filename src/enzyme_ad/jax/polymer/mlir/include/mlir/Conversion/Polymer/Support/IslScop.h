@@ -65,6 +65,11 @@ class FuncOp;
 
 namespace polymer {
 
+/// Deterministic strict total order on MLIR values by their position in the IR
+/// tree, used to align SCoP parameters identically across statements and
+/// contexts without comparing raw pointers.
+bool compareValuesByIROrder(mlir::Value lhs, mlir::Value rhs);
+
 class IslMLIRBuilder;
 class IslScopBuilder;
 

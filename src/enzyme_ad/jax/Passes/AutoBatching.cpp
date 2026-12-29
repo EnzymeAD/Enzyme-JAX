@@ -38,8 +38,6 @@ namespace enzyme {
 using namespace mlir;
 using namespace mlir::enzyme;
 
-static int64_t batchCounter = 0;
-
 namespace utils {
 
 // This function checks if any 2 ops in the list are data-dependent on each
@@ -182,9 +180,14 @@ func::FuncOp CreateWrapperUnbatchedFunction(
   auto lastOp = ops.back();
   auto firstOp = ops.front();
 
-  func::FuncOp funcOp = func::FuncOp::create(
-      rewriter, lastOp->getLoc(), funcName + std::to_string(batchCounter++),
-      calleeType);
+  int64_t suffix = 0;
+  std::string uniqueName;
+  do {
+    uniqueName = funcName + std::to_string(suffix++);
+  } while (modOp.lookupSymbol(uniqueName));
+
+  func::FuncOp funcOp =
+      func::FuncOp::create(rewriter, lastOp->getLoc(), uniqueName, calleeType);
   funcOp.setPrivate();
 
   auto &entryBlock = *funcOp.addEntryBlock();
@@ -852,7 +855,7 @@ SliceToBatchBase::matchAndRewriteImpl(stablehlo::SliceOp sliceOp,
   SmallVector<size_t> indices(relatedSlices.size());
   std::iota(indices.begin(), indices.end(), 0);
 
-  std::sort(indices.begin(), indices.end(), [&](size_t i, size_t j) {
+  llvm::stable_sort(indices, [&](size_t i, size_t j) {
     return relatedSlices[i].sliceOp.getStartIndices()[sliceDim] <
            relatedSlices[j].sliceOp.getStartIndices()[sliceDim];
   });

@@ -33,6 +33,16 @@ namespace enzyme {
 using namespace mlir;
 using namespace mlir::enzyme;
 
+static std::string uniqueSymbolName(ModuleOp moduleOp, StringRef prefix,
+                                    int64_t start = 0) {
+  int64_t counter = start;
+  std::string name;
+  do {
+    name = (prefix + std::to_string(counter++)).str();
+  } while (moduleOp.lookupSymbol(name));
+  return name;
+}
+
 struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
   std::string backend;
   int64_t blasIntWidth;
@@ -115,10 +125,7 @@ struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
     // WARN probably will need another function name encoding if we call to
     // `geqrf`, `orgqr` or `ungqr` in other op insert wrapper function for
     // `geqrf`
-    static int64_t fn_counter = 0;
-    fn_counter++;
-
-    wrapper_fn += std::to_string(fn_counter);
+    wrapper_fn = uniqueSymbolName(moduleOp, wrapper_fn, /*start=*/1);
     {
       OpBuilder::InsertionGuard guard(rewriter);
       rewriter.setInsertionPointToStart(moduleOp.getBody());
@@ -394,10 +401,7 @@ struct GeqrtOpLowering : public OpRewritePattern<enzymexla::GeqrtOp> {
     // WARN probably will need another function name encoding if we call to
     // `geqrf`, `orgqr` or `ungqr` in other op insert wrapper function for
     // `geqrf`
-    static int64_t fn_counter = 0;
-    fn_counter++;
-
-    wrapper_fn += std::to_string(fn_counter);
+    wrapper_fn = uniqueSymbolName(moduleOp, wrapper_fn, /*start=*/1);
     int64_t ldt_value = 0;
     {
       OpBuilder::InsertionGuard guard(rewriter);
@@ -604,10 +608,7 @@ struct OrgqrOpLowering : public OpRewritePattern<enzymexla::OrgqrOp> {
     // WARN probably will need another function name encoding if we call to
     // `geqrf`, `orgqr` or `ungqr` in other op insert wrapper function for
     // `geqrf`
-    static int64_t fn_counter = 0;
-    fn_counter++;
-
-    wrapper_fn += std::to_string(fn_counter);
+    wrapper_fn = uniqueSymbolName(moduleOp, wrapper_fn, /*start=*/1);
     {
       OpBuilder::InsertionGuard guard(rewriter);
       rewriter.setInsertionPointToStart(moduleOp.getBody());
@@ -919,10 +920,7 @@ struct OrmqrOpLowering : public OpRewritePattern<enzymexla::OrmqrOp> {
     // WARN probably will need another function name encoding if we call to
     // `geqrf`, `orgqr` or `ungqr` in other op insert wrapper function for
     // `geqrf`
-    static int64_t fn_counter = 0;
-    fn_counter++;
-
-    wrapper_fn += std::to_string(fn_counter);
+    wrapper_fn = uniqueSymbolName(moduleOp, wrapper_fn, /*start=*/1);
     {
       OpBuilder::InsertionGuard guard(rewriter);
       rewriter.setInsertionPointToStart(moduleOp.getBody());
@@ -1181,10 +1179,7 @@ struct GemqrtOpLowering : public OpRewritePattern<enzymexla::GemqrtOp> {
     // WARN probably will need another function name encoding if we call to
     // `geqrf`, `orgqr` or `ungqr` in other op insert wrapper function for
     // `geqrf`
-    static int64_t fn_counter = 0;
-    fn_counter++;
-
-    wrapper_fn += std::to_string(fn_counter);
+    wrapper_fn = uniqueSymbolName(moduleOp, wrapper_fn, /*start=*/1);
     {
       OpBuilder::InsertionGuard guard(rewriter);
       rewriter.setInsertionPointToStart(moduleOp.getBody());
@@ -1672,8 +1667,7 @@ private:
                       SmallVector<bool, 6>(6, true), 2);
 
     Value factorizedResult, pivotResult, infoResult;
-    static int64_t fnNum = 0;
-    std::string wrapperFnName = lapackFn + std::to_string(fnNum++);
+    std::string wrapperFnName = uniqueSymbolName(moduleOp, lapackFn);
 
     func::FuncOp func = createWrapperFuncOpCPULapack(
         rewriter, lapackFnWrapper, unbatchedInputType, unbatchedBLASPivotType,
@@ -2509,9 +2503,8 @@ LogicalResult lowerSVDAlgorithmCPU(OpTy op, PatternRewriter &rewriter,
       ctx, std::vector<int64_t>{4}, 2, std::vector<int64_t>{}));
 
   Value UResult, SResult, VTResult, infoResult;
-  static int64_t fn_counter = 0;
   std::string shlo_wrapper_fn =
-      "shlo_" + wrapper_fn + "_wrapper_" + std::to_string(fn_counter++);
+      uniqueSymbolName(moduleOp, "shlo_" + wrapper_fn + "_wrapper_");
 
   auto inputShape = inputType.getShape();
 
@@ -3212,8 +3205,7 @@ private:
         getSHLOLayout(rewriter, SmallVector<int64_t>{0, 0, 1, 1, 1, 2, 0, 0},
                       SmallVector<bool>(8, true), 2);
 
-    static int64_t fnNum = 0;
-    std::string wrapperFnName = lapackFn + std::to_string(fnNum++);
+    std::string wrapperFnName = uniqueSymbolName(moduleOp, lapackFn);
 
     func::FuncOp func = createWrapperFuncOpCPULapack(
         rewriter, lapackFnWrapper, unbatchedDiagType, unbatchedBType,

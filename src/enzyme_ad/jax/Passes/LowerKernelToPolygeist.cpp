@@ -167,7 +167,7 @@ struct LowerKernelToPolygeistPass
 
     // The callees have no recursion, so inlining the calls round after round
     // stops once no call remains that can be inlined.
-    DenseSet<Operation *> kept;
+    llvm::SetVector<Operation *> kept;
     bool inlined = true;
     while (inlined) {
       inlined = false;

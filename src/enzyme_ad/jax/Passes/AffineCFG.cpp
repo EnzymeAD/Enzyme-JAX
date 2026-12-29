@@ -3796,7 +3796,9 @@ static void replaceOpWithRegion(PatternRewriter &rewriter, Operation *op,
 // The domain of `op` with each parameter named after the value it stands
 // for. The condition of an if can bring in a symbol the domain around it lacks,
 // and isl only aligns the parameters of two sets by name.
-static isl_set *getDomainWithNamedParams(IslAnalysis &ia, Operation *op) {
+static isl_set *
+getDomainWithNamedParams(IslAnalysis &ia, Operation *op,
+                         llvm::DenseMap<Value, unsigned> &symIds) {
   auto [domain, cst] = ia.getDomainAndValueConstraints(op);
   if (!domain)
     return nullptr;
@@ -3805,9 +3807,11 @@ static isl_set *getDomainWithNamedParams(IslAnalysis &ia, Operation *op) {
   for (auto [i, v] : llvm::enumerate(symbols)) {
     if (!v)
       return isl_set_free(domain);
+    auto [it, inserted] = symIds.try_emplace(v, symIds.size());
+    std::string name = "sym" + std::to_string(it->second);
     domain = isl_set_set_dim_id(
         domain, isl_dim_param, i,
-        isl_id_alloc(isl_set_get_ctx(domain), "sym", v.getAsOpaquePointer()));
+        isl_id_alloc(isl_set_get_ctx(domain), name.c_str(), nullptr));
   }
   return domain;
 }
@@ -3817,9 +3821,10 @@ struct AffineIfSimplificationIsl : public OpRewritePattern<affine::AffineIfOp> {
   LogicalResult matchAndRewrite(affine::AffineIfOp ifOp,
                                 PatternRewriter &rewriter) const override {
     IslAnalysis ia;
+    llvm::DenseMap<Value, unsigned> symIds;
     isl_set *inThen =
-        getDomainWithNamedParams(ia, &ifOp.getThenBlock()->front());
-    isl_set *outsideIf = getDomainWithNamedParams(ia, ifOp);
+        getDomainWithNamedParams(ia, &ifOp.getThenBlock()->front(), symIds);
+    isl_set *outsideIf = getDomainWithNamedParams(ia, ifOp, symIds);
     isl_set *inElse =
         isl_set_subtract(isl_set_copy(outsideIf), isl_set_copy(inThen));
 
@@ -10703,11 +10708,11 @@ static bool isLoopMemoryParallel(AffineForOp forOp,
   // buffer they read.
   SmallVector<memref::LoadOp> opaqueReads;
   // the scratches found private to an iteration, and those found not
-  DenseMap<Value, bool> scratches;
+  llvm::MapVector<Value, bool> scratches;
   auto isPrivate = [&](Value memref) {
     auto it = scratches.find(memref);
     if (it == scratches.end())
-      it = scratches.try_emplace(memref, privateScratch(memref, forOp)).first;
+      it = scratches.insert({memref, privateScratch(memref, forOp)}).first;
     return it->second;
   };
   auto walkResult = forOp.walk([&](Operation *op) -> WalkResult {
