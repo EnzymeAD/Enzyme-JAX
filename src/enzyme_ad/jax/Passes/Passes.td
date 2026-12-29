@@ -2018,6 +2018,13 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     Reuse one input-sized tape for the transposed result. Compared with
     replaying X alone this trades scratch for one fewer dot per iteration.
 
+    After forward AD, simplify-rms-jvp cancels the factors of two in
+    the derivative of an FP64 reciprocal root mean square. Reuse the
+    inverse root and the reciprocal of the integer width. Equal-sized
+    fragments of one row can share a reduction. Requires finite inputs,
+    a positive width and a positive stabilized mean square. Factoring
+    and reassociation can change both primal and tangent rounding.
+
     Before forward AD, detach-attention-shift recognizes a running
     weighted sum and mass with a common exponential rescale. Skip the
     shift derivative only in their quotient and optional log-sum-exp.
@@ -2093,6 +2100,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
            "Recover negated FP16/BF16 inputs of rounded gradient dots">,
     Option<"scheduleLoopLoads", "schedule-loop-loads", "unsigned", "0",
            "Launch stage count for scheduling recurrent loads after AD (0 disables)">,
+    Option<"simplifyRmsJvp", "simplify-rms-jvp", "bool", "false",
+           "Simplify widened FP64 RMS normalization after forward AD">,
     Option<"detachAttentionShift", "detach-attention-shift", "bool", "false",
            "Detach cancelling shifts in normalized online attention before forward AD">,
     Option<"expandPaddedDots", "expand-padded-dots", "bool", "false",
