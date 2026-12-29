@@ -617,7 +617,7 @@ struct ConvertToTypedMemref
 
     SmallVector<Operation *> toErase;
 
-    IRMapping mapping;
+    SmallVector<std::pair<Value, Value>> valueReplacements;
     for (auto &use : memref.getUses()) {
       auto checkTypeAndAlignment = [&](int64_t size, Type t, AffineExpr expr) {
         allSize = size;
@@ -657,7 +657,7 @@ struct ConvertToTypedMemref
         for (auto attr : load->getAttrs()) {
           newLoad->setAttr(attr.getName(), attr.getValue());
         }
-        mapping.map(value, newLoad.getValue());
+        valueReplacements.emplace_back(value, newLoad.getValue());
         toErase.push_back(user);
         toErase.push_back(load);
       } else if (auto store =
@@ -698,8 +698,8 @@ struct ConvertToTypedMemref
 
     LLVM_DEBUG(llvm::dbgs() << "all good " << allGood << "\n");
 
-    for (auto &m : mapping.getValueMap())
-      rewriter.replaceAllUsesWith(m.getFirst(), m.getSecond());
+    for (auto &[oldVal, newVal] : valueReplacements)
+      rewriter.replaceAllUsesWith(oldVal, newVal);
 
     for (Operation *op : toErase)
       rewriter.eraseOp(op);
@@ -1370,7 +1370,7 @@ struct AffineExprBuilder {
       : user(user), legalizeSymbols(legalizeSymbols) {}
   Operation *user;
 
-  SmallPtrSet<Value, 4> illegalSymbols;
+  llvm::SmallSetVector<Value, 4> illegalSymbols;
 
   DenseMap<Value, unsigned> symToPos;
   DenseMap<Value, unsigned> dimToPos;
@@ -1389,7 +1389,8 @@ struct AffineExprBuilder {
            (illegalSymbols.size() == scopedIllegalSymbols && scoped);
   }
 
-  void collectSymbolsForScope(Region *region, SmallPtrSetImpl<Value> &symbols) {
+  template <typename SymbolSetT>
+  void collectSymbolsForScope(Region *region, SymbolSetT &symbols) {
     assert(region->getBlocks().size() == 1);
     SmallVector<AffineExpr> newExprs;
     if (!region->isAncestor(user->getParentRegion()))
@@ -1838,12 +1839,13 @@ public:
   scf::ForOp forOp;
   int64_t step;
 
-  void collectSymbolsForScope(Region *region, SmallPtrSetImpl<Value> &symbols) {
+  template <typename SymbolSetT>
+  void collectSymbolsForScope(Region *region, SymbolSetT &symbols) {
     lbBuilder.collectSymbolsForScope(region, symbols);
     ubBuilder.collectSymbolsForScope(region, symbols);
   }
 
-  SmallPtrSet<Value, 4> getIllegalSymbols() {
+  llvm::SmallSetVector<Value, 4> getIllegalSymbols() {
     auto set = lbBuilder.illegalSymbols;
     set.insert(ubBuilder.illegalSymbols.begin(),
                ubBuilder.illegalSymbols.end());
@@ -1919,15 +1921,16 @@ public:
     return success();
   }
 
-  void collectSymbolsForScope(Region *region, SmallPtrSetImpl<Value> &symbols) {
+  template <typename SymbolSetT>
+  void collectSymbolsForScope(Region *region, SymbolSetT &symbols) {
     for (auto &c : constraints) {
       c.lhs.builder.collectSymbolsForScope(region, symbols);
       c.rhs.builder.collectSymbolsForScope(region, symbols);
     }
   }
 
-  SmallPtrSet<Value, 4> getIllegalSymbols() {
-    SmallPtrSet<Value, 4> set;
+  llvm::SmallSetVector<Value, 4> getIllegalSymbols() {
+    llvm::SmallSetVector<Value, 4> set;
     for (auto &c : constraints) {
       set.insert(c.lhs.builder.illegalSymbols.begin(),
                  c.lhs.builder.illegalSymbols.end());
@@ -2508,7 +2511,7 @@ convertLLVMToAffineAccess(Operation *op,
       // lower as plain memref accesses instead.
       if (!llvm::hasSingleElement(*b->getParent()))
         continue;
-      SmallPtrSet<Value, 6> symbols;
+      llvm::SmallSetVector<Value, 6> symbols;
       for (auto &aabp : accessBuilders)
         aabp->collectSymbolsForScope(b->getParent(), symbols);
       SmallVector<Value, 6> symbolsVec(symbols.begin(), symbols.end());
