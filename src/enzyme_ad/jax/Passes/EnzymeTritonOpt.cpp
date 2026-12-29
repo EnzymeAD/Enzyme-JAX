@@ -2936,10 +2936,20 @@ static void removeLoopSeedClears(tt::FuncOp fn, const Options &opts) {
         continue;
       }
 
-      // Once the store is gone the read can move much closer to its
-      // first use. Pin it to its original side of the barrier to hide
-      // load latency. The barrier can still order unrelated accesses.
-      read.setIsVolatile(true);
+      // Pin the read to hide load latency in recurrences with matrix
+      // state (e.g. IPLR). In a single-stage row reduction this instead
+      // forces system-scope loads for the seed. Keep the barrier since
+      // it can still order unrelated accesses.
+      auto isRow = [&](Type type) {
+        auto tensor = dyn_cast<RankedTensorType>(type);
+        return tensor && tensor.getShape() == row.getShape();
+      };
+      if (pipelineDepth(loop, opts) != 1 ||
+          !llvm::all_of(loop.getResultTypes(), isRow) ||
+          llvm::none_of(body->getOps<tt::ReduceOp>(), [&](tt::ReduceOp op) {
+            return isRow(op.getOperand(0).getType());
+          }))
+        read.setIsVolatile(true);
       clear.erase();
     }
   }

@@ -1,5 +1,6 @@
 // REQUIRES: triton
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=read_rows gradient-args=0 gradient-grid=2,1,1 cuda-atomic-add=true" | FileCheck %s --implicit-check-not='tt.store {{.*}}enzyme.dead_seed_clear'
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=read_rows gradient-args=0 gradient-grid=2,1,1 cuda-atomic-add=true schedule-loop-loads=1" | FileCheck %s --implicit-check-not='tt.store {{.*}}enzyme.dead_seed_clear'
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=read_rows gradient-args=0 gradient-grid=2,1,1" | FileCheck %s --check-prefix=KEEP
 // RUN: sed 's/ {enzyme.dead_seed_clear}//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=read_rows gradient-args=0 gradient-grid=2,1,1 cuda-atomic-add=true" | FileCheck %s --check-prefix=KEEP
 // RUN: sed 's/%%base, %%i :/%%base, %%zero :/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=read_rows gradient-args=0 gradient-grid=2,1,1 cuda-atomic-add=true" | FileCheck %s --check-prefix=KEEP
