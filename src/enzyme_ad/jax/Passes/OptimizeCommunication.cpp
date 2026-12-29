@@ -26,6 +26,7 @@
 #include "stablehlo/dialect/StablehloOps.h"
 
 #include "src/enzyme_ad/jax/Utils.h"
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallVector.h"
@@ -6981,6 +6982,35 @@ struct DUSSinkSlicesComm
   }
 };
 
+// Whether what `pad` adds along dimension `d` is never read: `pad` is the base
+// of a chain of `dynamic_update_slice` ops, each the only user of the one
+// before, whose updates write every entry along `d` outside the operand's
+// window. Only an update that spans every other dimension counts.
+static bool isPadMarginOverwritten(stablehlo::PadOp pad, int64_t d) {
+  auto ty = pad.getType();
+  int64_t low = pad.getEdgePaddingLow()[d];
+  llvm::BitVector written(ty.getDimSize(d));
+  written.set(low, low + pad.getOperand().getType().getDimSize(d));
+  for (Value cur = pad.getResult(); cur.hasOneUse();) {
+    OpOperand &use = *cur.use_begin();
+    auto dus = dyn_cast<stablehlo::DynamicUpdateSliceOp>(use.getOwner());
+    SmallVector<int64_t> starts;
+    if (!dus || use.getOperandNumber() != 0 || !getDUSWindow(dus, starts))
+      return false;
+    auto updTy = dus.getUpdate().getType();
+    bool spansOthers = true;
+    for (int64_t k = 0; k < ty.getRank(); k++)
+      if (k != d && updTy.getDimSize(k) != ty.getDimSize(k))
+        spansOthers = false;
+    if (spansOthers)
+      written.set(starts[d], starts[d] + updTy.getDimSize(d));
+    if (written.all())
+      return true;
+    cur = dus.getResult();
+  }
+  return false;
+}
+
 // The same for a pad with a splat padding value: `pad(u, c, low, high)` is
 // `dus(broadcast(c), u, low)`, which is how the main pipeline's
 // `select_pad_to_dus` wrote it before a DUS of a constant became a pad. The
@@ -7068,47 +7098,57 @@ struct PadSinkSlicesComm : public OpRewritePattern<stablehlo::PadOp> {
     // The pad becomes a select of the wide value against the padding value
     // inside the window (no data moves for an elementwise op), then a pad
     // along the unsharded dimensions only. The ops built here stand for the
-    // pad and take its sharding, whatever the wide value carries.
+    // pad and take its sharding, whatever the wide value carries. Where what
+    // the pad adds along the sharded dimensions is overwritten before anything
+    // reads it, there is nothing to select: the wide value stands for the pad
+    // as it is, if it has the pad's sharding.
     auto wideTy = cast<RankedTensorType>(wide.getType());
-    Value mask;
-    auto i32Ty =
-        RankedTensorType::get(wideTy.getShape(), rewriter.getI32Type());
-    for (int64_t d : dims) {
-      Value iota = stablehlo::IotaOp::create(rewriter, loc, i32Ty, d);
-      sdy::setSharding(iota, sharding);
-      iota = blockOrder->deduplicateZeroOperandOp(iota, rewriter);
-      Value lo = stablehlo::ConstantOp::create(
-          rewriter, loc, cast<ElementsAttr>(makeAttr(i32Ty, starts[d])));
-      sdy::setSharding(lo, sharding);
-      lo = blockOrder->deduplicateZeroOperandOp(lo, rewriter);
-      Value hi = stablehlo::ConstantOp::create(
-          rewriter, loc,
-          cast<ElementsAttr>(makeAttr(i32Ty, starts[d] + updTy.getDimSize(d))));
-      sdy::setSharding(hi, sharding);
-      hi = blockOrder->deduplicateZeroOperandOp(hi, rewriter);
-      Value ge = stablehlo::CompareOp::create(
-          rewriter, loc, iota, lo, stablehlo::ComparisonDirection::GE);
-      sdy::setSharding(ge, sharding);
-      Value lt = stablehlo::CompareOp::create(
-          rewriter, loc, iota, hi, stablehlo::ComparisonDirection::LT);
-      sdy::setSharding(lt, sharding);
-      Value in = stablehlo::AndOp::create(rewriter, loc, ge, lt);
-      sdy::setSharding(in, sharding);
-      if (mask) {
-        mask = stablehlo::AndOp::create(rewriter, loc, mask, in);
-        sdy::setSharding(mask, sharding);
-      } else {
-        mask = in;
+    bool overwritten = getEffectiveSharding(wide) == sharding;
+    for (int64_t d : dims)
+      overwritten = overwritten && isPadMarginOverwritten(pad, d);
+    Value res = wide;
+    if (!overwritten) {
+      Value mask;
+      auto i32Ty =
+          RankedTensorType::get(wideTy.getShape(), rewriter.getI32Type());
+      for (int64_t d : dims) {
+        Value iota = stablehlo::IotaOp::create(rewriter, loc, i32Ty, d);
+        sdy::setSharding(iota, sharding);
+        iota = blockOrder->deduplicateZeroOperandOp(iota, rewriter);
+        Value lo = stablehlo::ConstantOp::create(
+            rewriter, loc, cast<ElementsAttr>(makeAttr(i32Ty, starts[d])));
+        sdy::setSharding(lo, sharding);
+        lo = blockOrder->deduplicateZeroOperandOp(lo, rewriter);
+        Value hi = stablehlo::ConstantOp::create(
+            rewriter, loc,
+            cast<ElementsAttr>(
+                makeAttr(i32Ty, starts[d] + updTy.getDimSize(d))));
+        sdy::setSharding(hi, sharding);
+        hi = blockOrder->deduplicateZeroOperandOp(hi, rewriter);
+        Value ge = stablehlo::CompareOp::create(
+            rewriter, loc, iota, lo, stablehlo::ComparisonDirection::GE);
+        sdy::setSharding(ge, sharding);
+        Value lt = stablehlo::CompareOp::create(
+            rewriter, loc, iota, hi, stablehlo::ComparisonDirection::LT);
+        sdy::setSharding(lt, sharding);
+        Value in = stablehlo::AndOp::create(rewriter, loc, ge, lt);
+        sdy::setSharding(in, sharding);
+        if (mask) {
+          mask = stablehlo::AndOp::create(rewriter, loc, mask, in);
+          sdy::setSharding(mask, sharding);
+        } else {
+          mask = in;
+        }
       }
+      Value fill = stablehlo::ConstantOp::create(
+          rewriter, loc,
+          cast<ElementsAttr>(SplatElementsAttr::get(
+              wideTy, splat.getSplatValue<Attribute>())));
+      sdy::setSharding(fill, sharding);
+      fill = blockOrder->deduplicateZeroOperandOp(fill, rewriter);
+      res = stablehlo::SelectOp::create(rewriter, loc, mask, wide, fill);
+      sdy::setSharding(res, sharding);
     }
-    Value fill = stablehlo::ConstantOp::create(
-        rewriter, loc,
-        cast<ElementsAttr>(
-            SplatElementsAttr::get(wideTy, splat.getSplatValue<Attribute>())));
-    sdy::setSharding(fill, sharding);
-    fill = blockOrder->deduplicateZeroOperandOp(fill, rewriter);
-    Value res = stablehlo::SelectOp::create(rewriter, loc, mask, wide, fill);
-    sdy::setSharding(res, sharding);
     if (wideTy.getShape() != ty.getShape()) {
       SmallVector<int64_t> low(pad.getEdgePaddingLow()),
           high(pad.getEdgePaddingHigh()), interior(ty.getRank(), 0);
