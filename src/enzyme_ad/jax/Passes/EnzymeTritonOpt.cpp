@@ -2330,6 +2330,8 @@ struct LogSumExp {
       maximum = yield->getOperand(mi);
       total = yield->getOperand(si);
     }
+    if (!prevMax && !empty)
+      return Normalization{maximum, {}, maximum, total, {}, {}, 0};
     auto den = total.getDefiningOp<arith::SelectOp>();
     if (empty) {
       if (!den || !den->hasOneUse())
@@ -2464,6 +2466,22 @@ struct LogSumExp {
     stop(centered, 1);
     stop(outerShift, m);
     return success();
+  }
+};
+
+// A local log-sum-exp can feed a larger recurrence. Each finite row
+// normalizes independently, even if the input logits also escape.
+struct DetachLocalLogSumExp : OpRewritePattern<arith::AddFOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::AddFOp add,
+                                PatternRewriter &rewriter) const override {
+    if (!getElementTypeOrSelf(add.getType()).isF32())
+      return failure();
+    for (Value peak : add->getOperands())
+      if (peak.getDefiningOp<tt::ReduceOp>())
+        return LogSumExp::detach(rewriter, add.getResult(), peak);
+    return failure();
   }
 };
 
@@ -2715,10 +2733,9 @@ void addFoldExpandedSum(RewritePatternSet &patterns, PatternBenefit benefit) {
 }
 void addDetachSoftmaxShift(RewritePatternSet &patterns,
                            PatternBenefit benefit) {
-  patterns
-      .add<DetachSoftmaxShift, DetachGuardedLogSumExp, DetachOnlineLogSumExp,
-           RecognizeSigmoid, RecognizeStableSigmoid, RecognizeSelectedSigmoid>(
-          patterns.getContext(), benefit);
+  patterns.add<DetachSoftmaxShift, DetachLocalLogSumExp, DetachGuardedLogSumExp,
+               DetachOnlineLogSumExp, RecognizeSigmoid, RecognizeStableSigmoid,
+               RecognizeSelectedSigmoid>(patterns.getContext(), benefit);
 }
 void addStoreZeroedGradient(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> zeroedArgs,

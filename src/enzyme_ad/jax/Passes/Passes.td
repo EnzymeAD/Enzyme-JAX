@@ -2058,7 +2058,7 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     accumulation order can affect both primal and tangent rounding.
 
     Before AD, optionally detach the common maximum of a finite softmax
-    or log-softmax along the normalization axis. In guarded FP32 log-sum-exp,
+    or log-softmax along the normalization axis. In FP32 log-sum-exp,
     detach the cancelling uses of the maximum together. For an online
     normalization starting at (-inf, 0), include the rescaling of the
     previous sum. The partial sums must not escape. Keep the empty-row
