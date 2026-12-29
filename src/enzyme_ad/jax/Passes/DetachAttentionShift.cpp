@@ -93,22 +93,6 @@ static std::optional<State> matchLoops(scf::YieldOp yield, State in, State out,
   return std::nullopt;
 }
 
-// A primal-only destination may receive the final mass. Its value is
-// unchanged, but its tangent would need the derivative of the shift.
-static bool primalStore(Operation *op, Value value) {
-  auto store = dyn_cast<tt::StoreOp>(op);
-  if (!store || store.getValue() != value)
-    return false;
-  auto arg = dyn_cast<BlockArgument>(pointerRoot(store.getPtr()));
-  auto fn = store->getParentOfType<tt::FuncOp>();
-  if (!arg || !fn || arg.getOwner() != &fn.getBody().front())
-    return false;
-  auto marker = fn.getArgAttrOfType<IntegerAttr>(arg.getArgNumber(),
-                                                 enzyme::kTritonPrimalOnlyAttr);
-  return marker && marker.getType().isInteger(32) &&
-         marker.getValue().isOne() && !findInvalidUse<tt::StoreOp>(arg);
-}
-
 // Accept numerator / mass or numerator * (1 / mass), and optionally
 // peak + log(mass). Both expressions are invariant to the same shift.
 static bool matchOutputs(State s, bool base2) {

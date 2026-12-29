@@ -65,6 +65,25 @@ inline Value pointerRoot(Value ptr) {
   return ptr;
 }
 
+// A write-only destination can receive a raw normalization intermediate
+// without observing its derivative. Reject a later read through the pointer.
+inline constexpr llvm::StringLiteral primalOnly =
+    "enzymexla_tt_ext.primal_only";
+
+inline bool primalStore(Operation *op, Value value) {
+  auto store = dyn_cast<triton::StoreOp>(op);
+  if (!store || store.getValue() != value)
+    return false;
+  auto arg = dyn_cast<BlockArgument>(pointerRoot(store.getPtr()));
+  auto fn = store->getParentOfType<triton::FuncOp>();
+  if (!arg || !fn || arg.getOwner() != &fn.getBody().front())
+    return false;
+  auto marker =
+      fn.getArgAttrOfType<IntegerAttr>(arg.getArgNumber(), primalOnly);
+  return marker && marker.getType().isInteger(32) &&
+         marker.getValue().isOne() && !findInvalidUse<triton::StoreOp>(arg);
+}
+
 } // namespace mlir::enzyme::triton_detail
 
 #endif

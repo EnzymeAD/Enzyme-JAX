@@ -2063,7 +2063,10 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     normalization starting at (-inf, 0), include the rescaling of the
     previous sum. The partial sums must not escape. Keep the empty-row
     guards and unrelated uses of the maximum. An unguarded row-wise
-    recurrence requires a finite logit per row in the first tile.
+    recurrence requires a finite logit per row in the first tile. Several
+    selected log probabilities can share a shifted log normalizer. A
+    separate store of that log requires the same write-only primal_only
+    annotation as the attention mass.
     For FP32 log-softmax (natural or base two), differentiate the normalized
     result directly.
     For an FP32 or FP64 sigmoid using a sign test and a bounded

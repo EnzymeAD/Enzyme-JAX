@@ -2410,8 +2410,33 @@ struct LogSumExp {
     } else {
       return failure();
     }
-    if (!isa_and_nonnull<math::LogOp, math::Log2Op>(log) || !log->hasOneUse())
+    if (!isa_and_nonnull<math::LogOp, math::Log2Op>(log))
       return failure();
+
+    // Several selected log probabilities may share a single scalar
+    // log(sum(exp(x - m))). Every score must use the same m and its
+    // shifted numerator must not escape. A write-only primal store can
+    // also consume the shifted log without observing its derivative.
+    SmallVector<arith::SubFOp> targets;
+    if (!log->hasOneUse()) {
+      if (empty || !maximum.getType().isF32() ||
+          !maximum.getDefiningOp<tt::ReduceOp>() ||
+          !active.getDefiningOp<arith::SubFOp>())
+        return failure();
+      for (OpOperand &use : log->getResult(0).getUses()) {
+        if (enzyme::triton_detail::primalStore(use.getOwner(), use.get()))
+          continue;
+        auto score = dyn_cast<arith::SubFOp>(use.getOwner());
+        if (!score || use.getOperandNumber() != 1 || score.getRoundingmode())
+          return failure();
+        auto target = score.getLhs().getDefiningOp<arith::SubFOp>();
+        if (!target || !target->hasOneUse() || target.getRhs() != maximum ||
+            target.getRoundingmode())
+          return failure();
+        if (target != outerShift)
+          targets.push_back(target);
+      }
+    }
     auto norm =
         matchNormalization(maximum, log->getOperand(0), empty, sentinel);
     if (!norm)
@@ -2468,6 +2493,8 @@ struct LogSumExp {
       stop(norm->carry, norm->factor);
     stop(centered, 1);
     stop(outerShift, m);
+    for (auto target : targets)
+      stop(target, 1);
     return success();
   }
 };
@@ -2485,6 +2512,19 @@ struct DetachLocalLogSumExp : OpRewritePattern<arith::AddFOp> {
       if (peak.getDefiningOp<tt::ReduceOp>())
         return LogSumExp::detach(rewriter, add.getResult(), peak);
     return failure();
+  }
+};
+
+struct DetachSelectedLogProbs : OpRewritePattern<arith::SubFOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::SubFOp score,
+                                PatternRewriter &rewriter) const override {
+    auto target = score.getLhs().getDefiningOp<arith::SubFOp>();
+    if (!target || !score.getType().isF32() ||
+        !target.getRhs().getDefiningOp<tt::ReduceOp>())
+      return failure();
+    return LogSumExp::detach(rewriter, score.getResult(), target.getRhs());
   }
 };
 
@@ -2740,9 +2780,10 @@ void addFoldExpandedSum(RewritePatternSet &patterns, PatternBenefit benefit) {
 }
 void addDetachSoftmaxShift(RewritePatternSet &patterns,
                            PatternBenefit benefit) {
-  patterns.add<DetachSoftmaxShift, DetachLocalLogSumExp, DetachGuardedLogSumExp,
-               DetachOnlineLogSumExp, RecognizeSigmoid, RecognizeStableSigmoid,
-               RecognizeSelectedSigmoid>(patterns.getContext(), benefit);
+  patterns.add<DetachSoftmaxShift, DetachLocalLogSumExp, DetachSelectedLogProbs,
+               DetachGuardedLogSumExp, DetachOnlineLogSumExp, RecognizeSigmoid,
+               RecognizeStableSigmoid, RecognizeSelectedSigmoid>(
+      patterns.getContext(), benefit);
 }
 void addStoreZeroedGradient(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> zeroedArgs,
@@ -4068,9 +4109,9 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
       return fn.emitError("enzyme-triton-opt did not converge");
     // The pointer activity describes the primal signature only. Do not
     // propagate it onto the differentiated function.
-    if (options.detachAttentionShift)
+    if (options.detachAttentionShift || options.detachSoftmaxShift)
       for (unsigned i = 0; i < fn.getNumArguments(); ++i)
-        fn.removeArgAttr(i, enzyme::kTritonPrimalOnlyAttr);
+        fn.removeArgAttr(i, enzyme::triton_detail::primalOnly);
     if (failed(removeSavedOutputStores(fn, options)))
       return failure();
     // Replay first. Cross-program reductions can reread immutable tiles,
