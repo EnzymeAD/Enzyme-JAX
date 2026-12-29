@@ -429,14 +429,19 @@ func.func @sink_when_slice_and_pad_halos_move_opposite_directions(
 
 // CHECK-LABEL: func.func @sink_when_slice_and_pad_halos_move_opposite_directions
 // CHECK: %[[WIDE:.+]] = stablehlo.pad %arg1, %{{.+}}, low = [4], high = [4], interior = [0] {{.+}}: (tensor<12xf32>, tensor<f32>) -> tensor<20xf32>
-// CHECK: stablehlo.dynamic_update_slice %arg0, %{{.+}}
+// CHECK-NEXT: %[[EXT:.+]] = stablehlo.slice %[[WIDE]] [3:17]
+// CHECK-NEXT: %[[S:.+]] = stablehlo.slice %[[EXT]] [0:12]
+// CHECK-NEXT: %[[P:.+]] = stablehlo.pad %[[EXT]], %{{.+}}, low = [-3], high = [1], interior = [0]
+// CHECK-NEXT: %[[UPD:.+]] = stablehlo.slice %[[WIDE]] [3:17]
+// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[UPD]]
+// CHECK-NEXT: return %[[D]], %[[S]], %[[P]]
 
 // -----
 
 // A non-negative splat `pad` (`%p0`) sitting before another `PadSinkSlicesComm`
 // anchor (`%p1`) in the same block will itself be rewritten to a `select` on
-// bottom-up visitation, so it must not be charged as a split-root `PadOp`
-// against `%s` when sinking `%p1`.
+// bottom-up visitation, so it must not be charged as a staying `PadOp` against
+// `%s` when sinking `%p1`.
 sdy.mesh @mesh = <["x"=2]>
 func.func @sink_when_earlier_pad_is_pending_anchor(
     %a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
@@ -453,18 +458,19 @@ func.func @sink_when_earlier_pad_is_pending_anchor(
 
 // CHECK-LABEL: func.func @sink_when_earlier_pad_is_pending_anchor
 // CHECK-NOT: stablehlo.pad
-// CHECK: stablehlo.select
-// CHECK: stablehlo.select
+// CHECK: %[[P0:.+]] = stablehlo.select
+// CHECK-NOT: stablehlo.pad
+// CHECK: %[[P1:.+]] = stablehlo.select
+// CHECK-NEXT: return %[[P0]], %[[P1]],
 
 // -----
 
-// `%s` (`[0:12]` of `tensor<14xf32>`) moves 1 row from shard 0 on `%ext`, in the
-// same direction as `%p` (`low=[2], high=[-4]`), but once folded onto the
-// widened `tensor<16xf32>` at offset 2 (`[2:14]`) it moves 0 rows. Because no
-// collective is emitted on the wide tensor for `%s`, there is no split-root
-// CSE loss and the update still widens.
+// `%p` stays a pad, so it keeps the redirect slice `[2:16]` of the wide pad
+// alive, and that slice moves a row from shard 1 that the narrow program does
+// not move. With the wide pad's own row, that is two collectives against the
+// one of the narrow DUS: the update is left alone.
 sdy.mesh @mesh = <["x"=2]>
-func.func @sink_when_folded_slice_moves_no_data(
+func.func @keep_update_when_pad_keeps_redirect_slice(
     %dst: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
     %a: tensor<12xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<16xf32>, tensor<12xf32>, tensor<12xf32>) {
   %c0f = stablehlo.constant dense<0.0> : tensor<f32>
@@ -476,6 +482,174 @@ func.func @sink_when_folded_slice_moves_no_data(
   return %d, %s, %p : tensor<16xf32>, tensor<12xf32>, tensor<12xf32>
 }
 
-// CHECK-LABEL: func.func @sink_when_folded_slice_moves_no_data
-// CHECK: %[[WIDE:.+]] = stablehlo.pad %arg1, %{{.+}}, low = [3], high = [1], interior = [0] {{.+}}: (tensor<12xf32>, tensor<f32>) -> tensor<16xf32>
-// CHECK: stablehlo.dynamic_update_slice %arg0, %{{.+}}
+// CHECK-LABEL: func.func @keep_update_when_pad_keeps_redirect_slice
+// CHECK: %[[EXT:.+]] = stablehlo.pad %arg1, %{{.+}}, low = [1], high = [1], interior = [0] {{.+}}: (tensor<12xf32>, tensor<f32>) -> tensor<14xf32>
+// CHECK-NEXT: %[[S:.+]] = stablehlo.slice %[[EXT]] [0:12]
+// CHECK-NEXT: %[[P:.+]] = stablehlo.pad %[[EXT]], %{{.+}}, low = [2], high = [-4], interior = [0]
+// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[EXT]]
+// CHECK-NEXT: return %[[D]], %[[S]], %[[P]]
+
+// -----
+
+// `%s` and `%p` come after the DUS, so the redirect slice `[1:14]` of the
+// wide pad is charged as a read of its own: it moves one row from shard 1, the
+// side `%s` and `%p` read from. Once folded onto the wide pad, `%s` shares
+// that exchange, so `%p` reading the redirect slice adds no collective. The
+// pad of `%a` and the DUS, a collective each, become that one read: the update
+// is sunk.
+sdy.mesh @mesh = <["x"=2]>
+func.func @sink_when_redirect_read_covers_folded_slice(
+    %dst: tensor<14xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %a: tensor<12xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<14xf32>, tensor<11xf32>, tensor<11xf32>) {
+  %c0f = stablehlo.constant dense<0.0> : tensor<f32>
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  %ext = stablehlo.pad %a, %c0f, low = [0], high = [1], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<12xf32>, tensor<f32>) -> tensor<13xf32>
+  %d = stablehlo.dynamic_update_slice %dst, %ext, %c1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<14xf32>, tensor<13xf32>, tensor<i32>) -> tensor<14xf32>
+  %s = stablehlo.slice %ext [2:13] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<13xf32>) -> tensor<11xf32>
+  %p = stablehlo.pad %ext, %c0f, low = [-3], high = [1], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<13xf32>, tensor<f32>) -> tensor<11xf32>
+  return %d, %s, %p : tensor<14xf32>, tensor<11xf32>, tensor<11xf32>
+}
+
+// CHECK-LABEL: func.func @sink_when_redirect_read_covers_folded_slice
+// CHECK: %[[WIDE:.+]] = stablehlo.pad %arg1, %{{.+}}, low = [1], high = [1], interior = [0] {{.+}}: (tensor<12xf32>, tensor<f32>) -> tensor<14xf32>
+// CHECK-NEXT: %[[EXT:.+]] = stablehlo.slice %[[WIDE]] [1:14]
+// CHECK-NEXT: %[[UPD:.+]] = stablehlo.slice %[[WIDE]] [1:14]
+// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[UPD]]
+// CHECK-NEXT: %[[S:.+]] = stablehlo.slice %[[EXT]] [2:13]
+// CHECK-NEXT: %[[P:.+]] = stablehlo.pad %[[EXT]], %{{.+}}, low = [-3], high = [1], interior = [0]
+// CHECK-NEXT: return %[[D]], %[[S]], %[[P]]
+
+// -----
+
+// Readers after a DUS at offset 0: the redirect slice `[0:13]` of the wide pad
+// moves no data, so nothing covers the two rows that the folded `%s` reads
+// from shard 0, the side `%p` reads from too. Splitting them costs a collective
+// more than narrow: the update is left alone.
+sdy.mesh @mesh = <["x"=2]>
+func.func @keep_update_when_readers_after_anchor_split_halos(
+    %dst: tensor<14xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %a: tensor<12xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<14xf32>, tensor<9xf32>, tensor<12xf32>) {
+  %c0f = stablehlo.constant dense<0.0> : tensor<f32>
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %ext = stablehlo.pad %a, %c0f, low = [0], high = [1], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<12xf32>, tensor<f32>) -> tensor<13xf32>
+  %d = stablehlo.dynamic_update_slice %dst, %ext, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<14xf32>, tensor<13xf32>, tensor<i32>) -> tensor<14xf32>
+  %s = stablehlo.slice %ext [0:9] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<13xf32>) -> tensor<9xf32>
+  %p = stablehlo.pad %ext, %c0f, low = [1], high = [-2], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<13xf32>, tensor<f32>) -> tensor<12xf32>
+  return %d, %s, %p : tensor<14xf32>, tensor<9xf32>, tensor<12xf32>
+}
+
+// CHECK-LABEL: func.func @keep_update_when_readers_after_anchor_split_halos
+// CHECK: %[[EXT:.+]] = stablehlo.pad %arg1, %{{.+}}, low = [0], high = [1], interior = [0] {{.+}}: (tensor<12xf32>, tensor<f32>) -> tensor<13xf32>
+// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[EXT]]
+// CHECK-NEXT: %[[S:.+]] = stablehlo.slice %[[EXT]] [0:9]
+// CHECK-NEXT: %[[P:.+]] = stablehlo.pad %[[EXT]], %{{.+}}, low = [1], high = [-2], interior = [0]
+// CHECK-NEXT: return %[[D]], %[[S]], %[[P]]
+
+// -----
+
+// An earlier non-negative splat pad (`low=[0], high=[16]`, growing 14 to 30)
+// exceeds `dus_sink_slices_max_extra_percent` (default 100), so
+// `PadSinkSlicesComm` will not rewrite it. It is not exempted and charges the
+// split collective against `%s`, keeping the update narrow.
+sdy.mesh @mesh = <["x"=2]>
+func.func @keep_update_when_earlier_pad_exceeds_extra_bound(
+    %dst: tensor<20xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %a: tensor<12xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<20xf32>, tensor<12xf32>, tensor<30xf32>) {
+  %c0f = stablehlo.constant dense<0.0> : tensor<f32>
+  %c3 = stablehlo.constant dense<3> : tensor<i32>
+  %ext = stablehlo.pad %a, %c0f, low = [1], high = [1], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<12xf32>, tensor<f32>) -> tensor<14xf32>
+  %s = stablehlo.slice %ext [2:14] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<14xf32>) -> tensor<12xf32>
+  %p = stablehlo.pad %ext, %c0f, low = [0], high = [16], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<14xf32>, tensor<f32>) -> tensor<30xf32>
+  %d = stablehlo.dynamic_update_slice %dst, %ext, %c3 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<20xf32>, tensor<14xf32>, tensor<i32>) -> tensor<20xf32>
+  return %d, %s, %p : tensor<20xf32>, tensor<12xf32>, tensor<30xf32>
+}
+
+// CHECK-LABEL: func.func @keep_update_when_earlier_pad_exceeds_extra_bound
+// CHECK: %[[EXT:.+]] = stablehlo.pad %arg1, %{{.+}}, low = [1], high = [1], interior = [0] {{.+}}: (tensor<12xf32>, tensor<f32>) -> tensor<14xf32>
+// CHECK-NEXT: %[[S:.+]] = stablehlo.slice %[[EXT]] [2:14]
+// CHECK-NEXT: %[[P:.+]] = stablehlo.pad %[[EXT]], %{{.+}}, low = [0], high = [16], interior = [0]
+// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[EXT]]
+// CHECK-NEXT: return %[[D]], %[[S]], %[[P]]
+
+// -----
+
+// Readers after the DUS where the redirect read `[1:14]` covers the folded
+// slice `[5:14]`'s collective on the wide pad, saving a collective (2 narrow
+// vs 1 wide) at the cost of one additional halo row in the existing exchange.
+// Because split-root charging counts collectives only, the rewrite proceeds.
+sdy.mesh @mesh = <["x"=2]>
+func.func @sink_when_redirect_covers_folded_slice_with_extra_row(
+    %dst: tensor<14xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %a: tensor<12xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<14xf32>, tensor<9xf32>, tensor<11xf32>) {
+  %c0f = stablehlo.constant dense<0.0> : tensor<f32>
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  %ext = stablehlo.pad %a, %c0f, low = [0], high = [1], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<12xf32>, tensor<f32>) -> tensor<13xf32>
+  %d = stablehlo.dynamic_update_slice %dst, %ext, %c1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<14xf32>, tensor<13xf32>, tensor<i32>) -> tensor<14xf32>
+  %s = stablehlo.slice %ext [4:13] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<13xf32>) -> tensor<9xf32>
+  %p = stablehlo.pad %ext, %c0f, low = [-3], high = [1], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<13xf32>, tensor<f32>) -> tensor<11xf32>
+  return %d, %s, %p : tensor<14xf32>, tensor<9xf32>, tensor<11xf32>
+}
+
+// CHECK-LABEL: func.func @sink_when_redirect_covers_folded_slice_with_extra_row
+// CHECK: %[[WIDE:.+]] = stablehlo.pad %arg1, %{{.+}}, low = [1], high = [1], interior = [0] {{.+}}: (tensor<12xf32>, tensor<f32>) -> tensor<14xf32>
+// CHECK-NEXT: %[[EXT:.+]] = stablehlo.slice %[[WIDE]] [1:14]
+// CHECK-NEXT: %[[UPD:.+]] = stablehlo.slice %[[WIDE]] [1:14]
+// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[UPD]]
+// CHECK-NEXT: %[[S:.+]] = stablehlo.slice %[[EXT]] [4:13]
+// CHECK-NEXT: %[[P:.+]] = stablehlo.pad %[[EXT]], %{{.+}}, low = [-3], high = [1], interior = [0]
+// CHECK-NEXT: return %[[D]], %[[S]], %[[P]]
+
+// -----
+
+// `%s` has a stride in the unsharded second dimension, so XLA's algebraic
+// simplifier will not fold it onto the wide pad; both `%s` and `%p` stay on
+// the redirect slice and there is no split collective to charge.
+sdy.mesh @mesh = <["x"=2]>
+func.func @sink_when_slice_is_strided_in_other_dim(
+    %dst: tensor<20x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>},
+    %a: tensor<12x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {}]>}) -> (tensor<20x4xf32>, tensor<12x2xf32>, tensor<12x4xf32>) {
+  %c0f = stablehlo.constant dense<0.0> : tensor<f32>
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %c3 = stablehlo.constant dense<3> : tensor<i32>
+  %ext = stablehlo.pad %a, %c0f, low = [1, 0], high = [1, 0], interior = [0, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} : (tensor<12x4xf32>, tensor<f32>) -> tensor<14x4xf32>
+  %s = stablehlo.slice %ext [2:14, 0:4:2] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} : (tensor<14x4xf32>) -> tensor<12x2xf32>
+  %p = stablehlo.pad %ext, %c0f, low = [-3, 0], high = [1, 0], interior = [0, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} : (tensor<14x4xf32>, tensor<f32>) -> tensor<12x4xf32>
+  %d = stablehlo.dynamic_update_slice %dst, %ext, %c3, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} : (tensor<20x4xf32>, tensor<14x4xf32>, tensor<i32>, tensor<i32>) -> tensor<20x4xf32>
+  return %d, %s, %p : tensor<20x4xf32>, tensor<12x2xf32>, tensor<12x4xf32>
+}
+
+// CHECK-LABEL: func.func @sink_when_slice_is_strided_in_other_dim
+// CHECK: %[[WIDE:.+]] = stablehlo.pad %arg1, %{{.+}}, low = [4, 0], high = [4, 0], interior = [0, 0] {{.+}}: (tensor<12x4xf32>, tensor<f32>) -> tensor<20x4xf32>
+// CHECK-NEXT: %[[EXT:.+]] = stablehlo.slice %[[WIDE]] [3:17, 0:4]
+// CHECK-NEXT: %[[S:.+]] = stablehlo.slice %[[EXT]] [2:14, 0:4:2]
+// CHECK-NEXT: %[[P:.+]] = stablehlo.pad %[[EXT]], %{{.+}}, low = [-3, 0], high = [1, 0], interior = [0, 0]
+// CHECK-NEXT: %[[UPD:.+]] = stablehlo.slice %[[WIDE]] [3:17, 0:4]
+// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[UPD]]
+// CHECK-NEXT: return %[[D]], %[[S]], %[[P]]
+
+// -----
+
+// Four devices: `%s` reads from both sides across the four shards (shard 0
+// reads from shard 1; shard 3 reads from shard 2), while `%p` reads from
+// lower-indexed shards across interior and outer shards. The zero-comm
+// redirect `[0:27]` of `tensor<28xf32>` would split the lower-shard exchange,
+// so the update is left alone.
+sdy.mesh @mesh = <["x"=4]>
+func.func @keep_update_four_devices_split_halos(
+    %dst: tensor<28xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %a: tensor<25xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<28xf32>, tensor<24xf32>, tensor<24xf32>) {
+  %c0f = stablehlo.constant dense<0.0> : tensor<f32>
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %ext = stablehlo.pad %a, %c0f, low = [0], high = [2], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<25xf32>, tensor<f32>) -> tensor<27xf32>
+  %s = stablehlo.slice %ext [2:26] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<27xf32>) -> tensor<24xf32>
+  %p = stablehlo.pad %ext, %c0f, low = [1], high = [-4], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<27xf32>, tensor<f32>) -> tensor<24xf32>
+  %d = stablehlo.dynamic_update_slice %dst, %ext, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<28xf32>, tensor<27xf32>, tensor<i32>) -> tensor<28xf32>
+  return %d, %s, %p : tensor<28xf32>, tensor<24xf32>, tensor<24xf32>
+}
+
+// CHECK-LABEL: func.func @keep_update_four_devices_split_halos
+// CHECK: %[[EXT:.+]] = stablehlo.pad %arg1, %{{.+}}, low = [0], high = [2], interior = [0] {{.+}}: (tensor<25xf32>, tensor<f32>) -> tensor<27xf32>
+// CHECK-NEXT: %[[S:.+]] = stablehlo.slice %[[EXT]] [2:26]
+// CHECK-NEXT: %[[P:.+]] = stablehlo.pad %[[EXT]], %{{.+}}, low = [1], high = [-4], interior = [0]
+// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[EXT]]
+// CHECK-NEXT: return %[[D]], %[[S]], %[[P]]
