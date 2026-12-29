@@ -339,6 +339,11 @@ public:
     blockOrder.notifyOperationErased(op);
     ForwardingListener::notifyOperationErased(op);
   }
+  // Greedy pattern application never inspects match-failure diagnostics;
+  // suppress forwarding so TransformRewriter's ErrorCheckingTrackingListener
+  // does not construct an mlir::Diagnostic on every failed pattern match.
+  void notifyMatchFailure(
+      Location loc, function_ref<void(Diagnostic &)> reasonCallback) override {}
 
 private:
   enzyme::BlockOpOrder &blockOrder;

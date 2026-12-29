@@ -13,6 +13,7 @@
 #include "mlir/Dialect/Transform/IR/TransformDialect.h"
 #include "mlir/Dialect/Transform/IR/TransformOps.h"
 #include "mlir/Dialect/Transform/IR/TransformTypes.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "src/enzyme_ad/jax/Dialect/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
@@ -293,20 +294,41 @@ public:
     return "enzyme-hlo-remove-transform";
   }
 
-  void runOnOperation() override {
-    auto op = getOperation();
-    if (op->hasAttr(transform::TransformDialect::kWithNamedSequenceAttrName))
-      op->removeAttr(transform::TransformDialect::kWithNamedSequenceAttrName);
-    op->walk<WalkOrder::PreOrder>([&](Operation *op) {
-      if (isa<transform::TransformOpInterface>(op)) {
-        op->erase();
-        return WalkResult::skip();
-      }
-      return WalkResult::advance();
-    });
-  }
+  void runOnOperation() override;
 };
 } // namespace
+
+static bool eraseNestedTransformOps(Operation *op) {
+  bool changed = false;
+  for (Region &region : op->getRegions()) {
+    for (Block &block : region) {
+      for (Operation &nested : llvm::make_early_inc_range(block)) {
+        if (isa<transform::TransformOpInterface>(&nested)) {
+          nested.erase();
+          changed = true;
+          continue;
+        }
+        // Transform scripts live at module scope, not inside function bodies.
+        if (isa<FunctionOpInterface>(&nested))
+          continue;
+        changed |= eraseNestedTransformOps(&nested);
+      }
+    }
+  }
+  return changed;
+}
+
+void RemoveTransform::runOnOperation() {
+  Operation *op = getOperation();
+  bool changed = false;
+  if (op->hasAttr(transform::TransformDialect::kWithNamedSequenceAttrName)) {
+    op->removeAttr(transform::TransformDialect::kWithNamedSequenceAttrName);
+    changed = true;
+  }
+  changed |= eraseNestedTransformOps(op);
+  if (!changed)
+    markAllAnalysesPreserved();
+}
 
 void mlir::enzyme::registerGenerateApplyPatternsPass() {
   PassRegistration<GenerateApplyPatternsPass>();
