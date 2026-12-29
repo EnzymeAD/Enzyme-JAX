@@ -433,7 +433,7 @@ bool affineCmp(AffineExpr lhs, AffineExpr rhs) {
     return true;
   if (affineCmp(R.getRHS(), L.getRHS()))
     return false;
-  return false;
+  return L.getKind() < R.getKind();
 }
 
 SmallVector<AffineExpr> getSumOperands(AffineExpr expr) {
