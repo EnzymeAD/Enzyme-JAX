@@ -2018,6 +2018,12 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     Reuse one input-sized tape for the transposed result. Compared with
     replaying X alone this trades scratch for one fewer dot per iteration.
 
+    Before forward AD, expand-padded-dots can replace a zero-padded FP32
+    dot with up to four outer products. Both loads must mask the same
+    short prefix of the contraction dimension and fill the rest with zero.
+    This avoids differentiating the padded matrix products. The change in
+    accumulation order can affect both primal and tangent rounding.
+
     Before AD, optionally detach the common maximum of a finite softmax
     or log-softmax along the normalization axis. In guarded FP32 log-sum-exp,
     detach the cancelling uses of the maximum together. For an online
@@ -2076,6 +2082,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
            "Recover negated FP16/BF16 inputs of rounded gradient dots">,
     Option<"scheduleLoopLoads", "schedule-loop-loads", "unsigned", "0",
            "Launch stage count for scheduling recurrent loads after AD (0 disables)">,
+    Option<"expandPaddedDots", "expand-padded-dots", "bool", "false",
+           "Expand short zero-padded FP32 dot products before forward AD">,
     Option<"detachSoftmaxShift", "detach-softmax-shift", "bool", "false",
            "Recognize stable normalizations and detach cancelling maximum shifts before AD">
   ];

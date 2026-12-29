@@ -3394,6 +3394,8 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                    options.cudaAtomicAdd);
   }
 
+  if (options.expandPaddedDots)
+    enzyme::addExpandPaddedDots(patterns);
   if (options.detachSoftmaxShift)
     enzyme::addDetachSoftmaxShift(patterns);
   else
@@ -3595,6 +3597,7 @@ struct EnzymeTritonOptPass final
     options.narrowCarriedDotInputs = narrowCarriedDotInputs;
     options.narrowNegatedDotInputs = narrowNegatedDotInputs;
     options.scheduleLoopLoads = scheduleLoopLoads;
+    options.expandPaddedDots = expandPaddedDots;
     options.detachSoftmaxShift = detachSoftmaxShift;
 
     if (failed(optimize(getOperation(), options)))
