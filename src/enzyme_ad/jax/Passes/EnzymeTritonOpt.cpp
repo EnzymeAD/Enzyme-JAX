@@ -291,7 +291,23 @@ static bool hasOnlyKnownAccesses(tt::FuncOp fn, bool checkLoads) {
             enzyme::LoadOp>(op))
       return WalkResult::advance();
     if (isa<tt::LoadOp, tt::StoreOp, tt::AtomicRMWOp, tt::AtomicCASOp>(op)) {
-      auto arg = dyn_cast<BlockArgument>(pointerRoot(op->getOperand(0)));
+      Value root = pointerRoot(op->getOperand(0));
+      // Triton loads a boolean mask through a byte pointer. Trace this
+      // storage cast for provenance only. Keep typed access checks on
+      // saved outputs and gradient addresses strict.
+      if (isa<tt::LoadOp>(op)) {
+        if (auto bits = root.getDefiningOp<tt::BitcastOp>()) {
+          auto src = dyn_cast<tt::PointerType>(
+              getElementTypeOrSelf(bits.getSrc().getType()));
+          auto dst =
+              dyn_cast<tt::PointerType>(getElementTypeOrSelf(root.getType()));
+          if (src && dst && src.getPointeeType().isInteger(1) &&
+              dst.getPointeeType().isInteger(8) &&
+              src.getAddressSpace() == dst.getAddressSpace())
+            root = pointerRoot(bits.getSrc());
+        }
+      }
+      auto arg = dyn_cast<BlockArgument>(root);
       if (!arg || arg.getOwner() != &fn.getBody().front())
         return WalkResult::interrupt();
       return WalkResult::advance();

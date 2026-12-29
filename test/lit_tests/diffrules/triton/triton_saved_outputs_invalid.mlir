@@ -26,3 +26,15 @@ tt.func @reverse(%y: !tt.ptr<f32>, %x: f32) -> !tt.ptr<f32> {
   tt.store %y, %x : !tt.ptr<f32>
   tt.return %y : !tt.ptr<f32>
 }
+
+// -----
+
+// A boolean pointer cast cannot hide a read of the saved output.
+// expected-error@+1 {{expected a write-only saved output at index 0}}
+tt.func @reverse(%y: !tt.ptr<i1>) {
+  %byte = tt.bitcast %y : !tt.ptr<i1> -> !tt.ptr<i8>
+  %old = tt.load %byte : !tt.ptr<i8>
+  %bit = arith.trunci %old : i8 to i1
+  tt.store %y, %bit : !tt.ptr<i1>
+  tt.return
+}
