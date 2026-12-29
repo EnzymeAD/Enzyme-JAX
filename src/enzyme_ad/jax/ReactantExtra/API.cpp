@@ -16,12 +16,16 @@
 void *reactantReserveAddressRange(size_t nbytes);
 void reactantReleaseAddressRange(void *base, size_t nbytes);
 
+#include "mlir-c/Diagnostics.h"
 #include "mlir-c/IR.h"
+#include "mlir-c/Pass.h"
 #include "mlir-c/Support.h"
 
+#include "mlir/CAPI/Diagnostics.h"
 #include "mlir/CAPI/IR.h"
 #include "mlir/CAPI/Pass.h"
 #include "mlir/CAPI/Wrap.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/Timing.h"
 
@@ -459,6 +463,115 @@ REACTANT_ABI void ReactantFuncSetArgAttr(MlirOperation op, intptr_t pos,
                                          MlirAttribute attr) {
   llvm::cast<mlir::FunctionOpInterface>(unwrap(op))
       .setArgAttr(pos, unwrap(name), unwrap(attr));
+}
+
+struct ReactantMlirStringCallbackData {
+  MlirStringCallback callback;
+  void *userData;
+};
+
+static void reactantMlirStringCallbackTrampoline(MlirStringRef str,
+                                                 void *userData) {
+  auto *data = static_cast<ReactantMlirStringCallbackData *>(userData);
+  assert(data && data->callback && "MLIR string callback data is null");
+  ::enzymexla::noCfiCall(data->callback, str, data->userData);
+}
+
+// Returns an instrumented MlirStringCallback trampoline whose `userData`
+// argument points to a `ReactantMlirStringCallbackData` struct.
+REACTANT_ABI MlirStringCallback reactant_mlir_string_callback_trampoline() {
+  return &reactantMlirStringCallbackTrampoline;
+}
+
+struct NoCfiUserDataDeleter {
+  void (*fn)(void *);
+  void operator()(void *ptr) const {
+    if (fn)
+      ::enzymexla::noCfiCall(fn, ptr);
+  }
+};
+
+struct NoCfiDiagnosticHandler {
+  MlirDiagnosticHandler handler;
+  std::unique_ptr<void, NoCfiUserDataDeleter> userData;
+
+  mlir::LogicalResult operator()(mlir::Diagnostic &diagnostic) const {
+    return unwrap(
+        ::enzymexla::noCfiCall(handler, wrap(diagnostic), userData.get()));
+  }
+};
+
+// CFI-safe wrapper around mlirContextAttachDiagnosticHandler that dispatches
+// both `handler` and `deleteUserData` through `enzymexla::noCfiCall`.
+REACTANT_ABI MlirDiagnosticHandlerID
+reactant_mlir_context_attach_diagnostic_handler(
+    MlirContext context, MlirDiagnosticHandler handler, void *userData,
+    void (*deleteUserData)(void *)) {
+  assert(handler && "unexpected null diagnostic handler");
+  return static_cast<MlirDiagnosticHandlerID>(
+      unwrap(context)->getDiagEngine().registerHandler(NoCfiDiagnosticHandler{
+          handler,
+          std::unique_ptr<void, NoCfiUserDataDeleter>(
+              userData, NoCfiUserDataDeleter{deleteUserData}),
+      }));
+}
+
+struct NoCfiExternalPassUserData {
+  MlirExternalPassCallbacks callbacks;
+  void *userData;
+};
+
+static void noCfiExternalPassConstruct(void *userData) {
+  auto *state = static_cast<NoCfiExternalPassUserData *>(userData);
+  ::enzymexla::noCfiCall(state->callbacks.construct, state->userData);
+}
+
+static void noCfiExternalPassDestruct(void *userData) {
+  auto *state = static_cast<NoCfiExternalPassUserData *>(userData);
+  if (state->callbacks.destruct)
+    ::enzymexla::noCfiCall(state->callbacks.destruct, state->userData);
+  delete state;
+}
+
+static MlirLogicalResult noCfiExternalPassInitialize(MlirContext ctx,
+                                                     void *userData) {
+  auto *state = static_cast<NoCfiExternalPassUserData *>(userData);
+  return ::enzymexla::noCfiCall(state->callbacks.initialize, ctx,
+                                state->userData);
+}
+
+static void *noCfiExternalPassClone(void *userData) {
+  auto *state = static_cast<NoCfiExternalPassUserData *>(userData);
+  void *cloned =
+      ::enzymexla::noCfiCall(state->callbacks.clone, state->userData);
+  return new NoCfiExternalPassUserData{state->callbacks, cloned};
+}
+
+static void noCfiExternalPassRun(MlirOperation op, MlirExternalPass pass,
+                                 void *userData) {
+  auto *state = static_cast<NoCfiExternalPassUserData *>(userData);
+  ::enzymexla::noCfiCall(state->callbacks.run, op, pass, state->userData);
+}
+
+// CFI-safe wrapper around mlirCreateExternalPass that carries the caller's
+// callbacks and `userData` per pass instance and dispatches through
+// `enzymexla::noCfiCall`.
+REACTANT_ABI MlirPass reactant_mlir_create_external_pass(
+    MlirTypeID passID, MlirStringRef name, MlirStringRef argument,
+    MlirStringRef description, MlirStringRef opName,
+    intptr_t nDependentDialects, MlirDialectHandle *dependentDialects,
+    MlirExternalPassCallbacks callbacks, void *userData) {
+  MlirExternalPassCallbacks trampolines = {
+      callbacks.construct ? &noCfiExternalPassConstruct : nullptr,
+      &noCfiExternalPassDestruct,
+      callbacks.initialize ? &noCfiExternalPassInitialize : nullptr,
+      callbacks.clone ? &noCfiExternalPassClone : nullptr,
+      callbacks.run ? &noCfiExternalPassRun : nullptr,
+  };
+  auto *state = new NoCfiExternalPassUserData{callbacks, userData};
+  return mlirCreateExternalPass(passID, name, argument, description, opName,
+                                nDependentDialects, dependentDialects,
+                                trampolines, state);
 }
 
 #pragma endregion
