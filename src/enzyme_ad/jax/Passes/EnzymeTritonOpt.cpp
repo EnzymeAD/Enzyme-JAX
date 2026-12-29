@@ -2518,6 +2518,40 @@ static LogicalResult recognizeStableSigmoid(PatternRewriter &b, Operation *root,
   return success();
 }
 
+// tl.sigmoid lowers to 1 / (1 + exp(-x)). At large negative x the
+// exponential overflows and the chain rule evaluates 0 * inf. Under the
+// same numerical opt-in as other normalizations, bound the exponential
+// before AD. Require the exact unary expression, with no other users of
+// the unbounded exponential or denominator that would need a second exp.
+struct RecognizeSigmoid : OpRewritePattern<arith::DivFOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::DivFOp div,
+                                PatternRewriter &b) const override {
+    auto type = dyn_cast<RankedTensorType>(div.getType());
+    auto den = div.getRhs().getDefiningOp<arith::AddFOp>();
+    if (!type || type.getEncoding() || !type.hasStaticShape() ||
+        !(type.getElementType().isF32() || type.getElementType().isF64()) ||
+        !plainDivision(div) || !matchPattern(div.getLhs(), m_OneFloat()) ||
+        !den || !den->hasOneUse() || den.getRoundingmode() ||
+        den.getFastmath() != arith::FastMathFlags::none)
+      return failure();
+    Value z = den.getLhs(), one = den.getRhs();
+    if (!matchPattern(one, m_OneFloat()))
+      std::swap(z, one);
+    if (!matchPattern(one, m_OneFloat()) || !z.hasOneUse())
+      return failure();
+    auto exp = z.getDefiningOp<math::ExpOp>();
+    if (!exp || exp.getFastmath() != arith::FastMathFlags::none)
+      return failure();
+    auto neg = exp.getOperand().getDefiningOp<arith::NegFOp>();
+    if (!neg || neg.getFastmath() != arith::FastMathFlags::none)
+      return failure();
+    b.replaceOpWithNewOp<StableSigmoidOp>(div, neg.getOperand());
+    return success();
+  }
+};
+
 struct RecognizeStableSigmoid : OpRewritePattern<arith::DivFOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -2644,7 +2678,7 @@ void addDetachSoftmaxShift(RewritePatternSet &patterns,
                            PatternBenefit benefit) {
   patterns
       .add<DetachSoftmaxShift, DetachGuardedLogSumExp, DetachOnlineLogSumExp,
-           RecognizeStableSigmoid, RecognizeSelectedSigmoid>(
+           RecognizeSigmoid, RecognizeStableSigmoid, RecognizeSelectedSigmoid>(
           patterns.getContext(), benefit);
 }
 void addStoreZeroedGradient(RewritePatternSet &patterns, StringRef function,
