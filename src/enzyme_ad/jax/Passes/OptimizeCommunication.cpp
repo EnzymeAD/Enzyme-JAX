@@ -7258,9 +7258,11 @@ struct MultiRotateCall {
   int64_t right = 0;
   int64_t bufferize = 0;
   sdy::TensorShardingAttr sharding;
-  // Where the operand starts in the value it is a window of (see
+  // Where the operand starts in the value it is a window of, and the rows by
+  // which it is rotated along `dim` against that window (see
   // multiRotateWindowRoot).
   SmallVector<int64_t> starts;
+  int64_t shift = 0;
 };
 
 static bool matchMultiRotateCall(stablehlo::CustomCallOp op,
@@ -7280,8 +7282,8 @@ static bool matchMultiRotateCall(stablehlo::CustomCallOp op,
   auto right = parseMultiSliceConfigInt(config.getValue(), "right_amount");
   auto bufferize = parseMultiSliceConfigInt(config.getValue(), "bufferize");
   if (!dim || !left || !right || !bufferize || *dim < 0 ||
-      *dim >= ty.getRank() || *left < 0 || *right < 0 ||
-      *left + *right + 1 != (int64_t)op.getNumResults())
+      *dim >= ty.getRank() || ty.getDimSize(*dim) <= 0 || *left < 0 ||
+      *right < 0 || *left + *right + 1 != (int64_t)op.getNumResults())
     return false;
   call.op = op;
   call.dim = *dim;
@@ -7291,11 +7293,18 @@ static bool matchMultiRotateCall(stablehlo::CustomCallOp op,
   return true;
 }
 
-// Looks through unit-stride slices, and through MultiRotate calls from their
-// neutral result, which is their operand: `v` is the window of the returned
-// value that starts at `starts`.
-static Value multiRotateWindowRoot(Value v, SmallVectorImpl<int64_t> &starts) {
+// Looks through unit-stride slices and through MultiRotate calls: `v` is the
+// window of the returned value that starts at `starts`, rotated by `shift`
+// rows along `dim`. A call is looked through from its neutral result, which
+// is its operand, and from another result if it rotates along `dim` what `v`
+// has the extent of: a rotation of a window along `dim` wraps around at other
+// rows.
+static Value multiRotateWindowRoot(Value v, int64_t dim,
+                                   SmallVectorImpl<int64_t> &starts,
+                                   int64_t &shift) {
+  int64_t extent = cast<RankedTensorType>(v.getType()).getDimSize(dim);
   starts.assign(cast<RankedTensorType>(v.getType()).getRank(), 0);
+  shift = 0;
   while (Operation *def = v.getDefiningOp()) {
     MultiRotateCall call;
     if (auto slice = dyn_cast<stablehlo::SliceOp>(def)) {
@@ -7306,8 +7315,13 @@ static Value multiRotateWindowRoot(Value v, SmallVectorImpl<int64_t> &starts) {
         starts[d] += slice.getStartIndices()[d];
       v = slice.getOperand();
     } else if (auto op = dyn_cast<stablehlo::CustomCallOp>(def);
-               op && matchMultiRotateCall(op, call) &&
-               (int64_t)cast<OpResult>(v).getResultNumber() == call.left) {
+               op && matchMultiRotateCall(op, call)) {
+      int64_t amount = call.left - cast<OpResult>(v).getResultNumber();
+      if (amount != 0 &&
+          (call.dim != dim ||
+           cast<RankedTensorType>(v.getType()).getDimSize(dim) != extent))
+        break;
+      shift += amount;
       v = op.getOperand(0);
     } else {
       break;
@@ -7327,14 +7341,32 @@ static bool hasCommunicatingUser(Value v) {
   return false;
 }
 
+// The rows by which result `i` of `narrow` rotates the operand of `wide`,
+// where the two are calls on one window of a value along `dim`: the fewest
+// rows that give that rotation. When `extent` is even, a half-turn is equal in
+// either direction; pick the side `wide` already reaches further on.
+static int64_t rotationRead(const MultiRotateCall &narrow,
+                            const MultiRotateCall &wide, int64_t i) {
+  int64_t extent = cast<RankedTensorType>(wide.op->getOperand(0).getType())
+                       .getDimSize(wide.dim);
+  int64_t shift = narrow.shift - wide.shift + narrow.left - i;
+  shift = ((shift % extent) + extent) % extent;
+  if (shift > extent / 2 ||
+      (extent % 2 == 0 && shift == extent / 2 && wide.right > wide.left))
+    shift -= extent;
+  return shift;
+}
+
 // Can the results `narrow` is used for be read from `wide`, a call on a
 // window of the same value (see multiRotateWindowRoot), without moving more
-// data? `wide` has to compute those rotations already; its range is not
-// extended. Its window has to be that of `narrow` along the rotated
+// data? The window of `wide` has to be that of `narrow` along the rotated
 // dimension, as a rotation wraps around at the ends of its operand, and to
 // contain it along the others, where each device has to hold the rows of
 // `wide` that the slice of them reads. Sets `offsets` to where the operand of
-// `narrow` starts in that of `wide`.
+// `narrow` starts in that of `wide`, `shifts` to the rotation of `wide`'s
+// operand for each result of `narrow`, and `left` and `right` to the widest
+// rotations of the operand of `wide` that are read, which `wide` has to
+// compute.
 //
 // A slice along a sharded dimension is local then, but it hides what it
 // slices from XLA: the partitioner emits a copy or a dynamic-slice for it,
@@ -7344,7 +7376,9 @@ static bool hasCommunicatingUser(Value v) {
 // most one result with a user that communicates may go behind such a slice.
 static bool canReuseMultiRotate(const MultiRotateCall &narrow,
                                 const MultiRotateCall &wide,
-                                SmallVectorImpl<int64_t> &offsets) {
+                                SmallVectorImpl<int64_t> &offsets,
+                                SmallVectorImpl<int64_t> &shifts, int64_t &left,
+                                int64_t &right) {
   if (narrow.dim != wide.dim || narrow.bufferize != wide.bufferize ||
       narrow.sharding != wide.sharding)
     return false;
@@ -7366,17 +7400,47 @@ static bool canReuseMultiRotate(const MultiRotateCall &narrow,
     slicesSharded |= devices > 1;
   }
   int64_t communicating = 0;
+  left = right = 0;
+  shifts.assign(narrow.op->getNumResults(), 0);
   for (int64_t i = 0; i < (int64_t)narrow.op->getNumResults(); i++) {
     Value result = narrow.op->getResult(i);
     if (result.use_empty())
       continue;
-    int64_t shift = narrow.left - i;
-    if (shift > wide.left || -shift > wide.right)
-      return false;
+    int64_t shift = rotationRead(narrow, wide, i);
+    shifts[i] = shift;
+    left = std::max(left, shift);
+    right = std::max(right, -shift);
     if (slicesSharded && hasCommunicatingUser(result))
       communicating++;
   }
   return communicating < 2;
+}
+
+// Can `wide` be extended to compute rotations up to `left` and `right` in
+// order to subsume `narrow`? Only calls on the same window are extended (a
+// narrower window moves fewer elements per row), without moving more rows or
+// adding a halo exchange, and within XLA's per-shard halo limit.
+static bool canExtendMultiRotate(const MultiRotateCall &narrow,
+                                 const MultiRotateCall &wide, int64_t left,
+                                 int64_t right) {
+  auto wideTy = cast<RankedTensorType>(wide.op->getOperand(0).getType());
+  if (narrow.op->getOperand(0).getType() != wideTy)
+    return false;
+  int64_t newLeft = std::max(left, wide.left);
+  int64_t newRight = std::max(right, wide.right);
+  if (newLeft + newRight > wide.left + wide.right + narrow.left + narrow.right)
+    return false;
+  int64_t beforeExchanges = (wide.left > 0) + (wide.right > 0) +
+                            (narrow.left > 0) + (narrow.right > 0);
+  int64_t afterExchanges = (newLeft > 0) + (newRight > 0);
+  if (afterExchanges > beforeExchanges)
+    return false;
+  int64_t fullSize = wideTy.getDimSize(wide.dim);
+  int64_t numDevices =
+      getNumDevicesAlongDimension(wide.sharding, wide.dim, wide.op);
+  auto bounds = getSpmdHaloShardBounds(fullSize, numDevices);
+  return bounds.lastShardSize > 0 && newLeft <= bounds.lastShardSize &&
+         newRight <= bounds.lastShardSize;
 }
 
 // Erases `call` and the slices that only it read.
@@ -7396,7 +7460,8 @@ static void eraseMultiRotate(MultiRotateCall &call) {
 // at `offsets` where the two operands differ.
 static void replaceMultiRotate(MultiRotateCall &narrow,
                                const MultiRotateCall &wide,
-                               ArrayRef<int64_t> offsets) {
+                               ArrayRef<int64_t> offsets,
+                               ArrayRef<int64_t> shifts) {
   auto ty = cast<RankedTensorType>(narrow.op.getOperand(0).getType());
   bool sliced = ty != wide.op->getOperand(0).getType();
   SmallVector<int64_t> limits, strides(ty.getRank(), 1);
@@ -7407,7 +7472,7 @@ static void replaceMultiRotate(MultiRotateCall &narrow,
     Value result = narrow.op.getResult(i);
     if (result.use_empty())
       continue;
-    Value rotated = wide.op->getResult(wide.left - narrow.left + i);
+    Value rotated = wide.op->getResult(wide.left - shifts[i]);
     if (sliced) {
       auto slice = stablehlo::SliceOp::create(
           builder, narrow.op.getLoc(), rotated, offsets, limits, strides);
@@ -7419,6 +7484,40 @@ static void replaceMultiRotate(MultiRotateCall &narrow,
   eraseMultiRotate(narrow);
 }
 
+// Replaces `wide` by a call that also computes the rotations by up to `left`
+// rows one way and `right` rows the other.
+static void extendMultiRotate(MultiRotateCall &wide, int64_t left,
+                              int64_t right) {
+  left = std::max(left, wide.left);
+  right = std::max(right, wide.right);
+  std::string config = "dimension=" + std::to_string(wide.dim) +
+                       ",left_amount=" + std::to_string(left) +
+                       ",right_amount=" + std::to_string(right) +
+                       ",bufferize=" + std::to_string(wide.bufferize);
+  OpBuilder builder(wide.op);
+  OperationState state(wide.op->getLoc(), wide.op->getName());
+  state.addOperands(wide.op->getOperand(0));
+  state.addTypes(
+      SmallVector<Type>(left + right + 1, wide.op->getOperand(0).getType()));
+  for (NamedAttribute attr : wide.op->getAttrs())
+    if (attr.getName() == "backend_config")
+      state.addAttribute(attr.getName(), builder.getStringAttr(config));
+    else
+      state.addAttribute(attr.getName(), attr.getValue());
+  Operation *extended = builder.create(state);
+  SmallVector<sdy::TensorShardingAttr> shardings(left + right + 1,
+                                                 wide.sharding);
+  sdy::setShardings(extended, sdy::TensorShardingPerValueAttr::get(
+                                  extended->getContext(), shardings));
+  for (int64_t i = 0; i < (int64_t)wide.op->getNumResults(); i++)
+    wide.op->getResult(i).replaceAllUsesWith(
+        extended->getResult(left - wide.left + i));
+  wide.op->erase();
+  wide.op = cast<stablehlo::CustomCallOp>(extended);
+  wide.left = left;
+  wide.right = right;
+}
+
 static bool hasMoreElements(const MultiRotateCall &a,
                             const MultiRotateCall &b) {
   return cast<ShapedType>(a.op->getOperand(0).getType()).getNumElements() >
@@ -7428,17 +7527,20 @@ static bool hasMoreElements(const MultiRotateCall &a,
 // XLA's partitioner exchanges a halo for every `_SPMDInternalOp_MultiRotate`
 // call, whether or not another call rotates the same rows. The patterns of
 // this pass create the calls one at a time, so a block ends up with calls on
-// a value, on windows of it, and on the neutral result of another call:
+// a value, on windows of it, and on the results of another call:
 //
 //   %s = slice %x [0:4, 0:111, 0:112]
 //   %a:2 = MultiRotate(%x) {dimension=2, left_amount=0, right_amount=1}
 //   %b:2 = MultiRotate(%s) {dimension=2, left_amount=0, right_amount=1}
+//   %c:2 = MultiRotate(%a#1) {dimension=2, left_amount=0, right_amount=1}
 //
-// `%b` rotates rows that `%a` rotates as well. Where the slice between the
-// two operands moves no data (see canReuseMultiRotate), the results of `%b`
-// are read from those of `%a`, and one halo exchange is left:
+// `%b` rotates rows that `%a` rotates as well, and `%c` rotates `%x` by one
+// and by two rows. Where the slice between the two operands moves no data
+// (see canReuseMultiRotate), the results of `%b` are read from those of `%a`.
+// So are those of `%c`, once `%a` computes the rotation by two rows as well,
+// and one halo exchange is left:
 //
-//   %a:2 = MultiRotate(%x) {dimension=2, left_amount=0, right_amount=1}
+//   %a:3 = MultiRotate(%x) {dimension=2, left_amount=0, right_amount=2}
 //   %b0 = slice %a#0 [0:4, 0:111, 0:112]
 //   %b1 = slice %a#1 [0:4, 0:111, 0:112]
 static void reuseMultiRotateCallsInBlock(Block *block) {
@@ -7466,7 +7568,8 @@ static void reuseMultiRotateCallsInBlock(Block *block) {
         sameSharding &= sharding == call.sharding;
       if (!sameSharding)
         continue;
-      Value root = multiRotateWindowRoot(custom.getOperand(0), call.starts);
+      Value root = multiRotateWindowRoot(custom.getOperand(0), call.dim,
+                                         call.starts, call.shift);
       callsByRoot[root].push_back(call);
     }
     for (auto &entry : callsByRoot) {
@@ -7483,20 +7586,29 @@ static void reuseMultiRotateCallsInBlock(Block *block) {
           continue;
         }
         for (MultiRotateCall &wide : calls) {
-          SmallVector<int64_t> offsets;
-          if (!wide.op || &wide == &narrow ||
-              !canReuseMultiRotate(narrow, wide, offsets))
+          if (!wide.op || &wide == &narrow)
             continue;
           // `wide` has to come first. It can move up to `narrow` if its
           // operand is defined before that.
-          if (!wide.op->isBeforeInBlock(narrow.op)) {
+          bool moveUp = !wide.op->isBeforeInBlock(narrow.op);
+          if (moveUp) {
             Operation *def = wide.op.getOperand(0).getDefiningOp();
             if (def && def->getBlock() == block &&
                 !def->isBeforeInBlock(narrow.op))
               continue;
-            wide.op->moveBefore(narrow.op);
           }
-          replaceMultiRotate(narrow, wide, offsets);
+          SmallVector<int64_t> offsets, shifts;
+          int64_t left, right;
+          if (!canReuseMultiRotate(narrow, wide, offsets, shifts, left, right))
+            continue;
+          if (left > wide.left || right > wide.right) {
+            if (!canExtendMultiRotate(narrow, wide, left, right))
+              continue;
+            extendMultiRotate(wide, left, right);
+          }
+          if (moveUp)
+            wide.op->moveBefore(narrow.op);
+          replaceMultiRotate(narrow, wide, offsets, shifts);
           changed = true;
           break;
         }

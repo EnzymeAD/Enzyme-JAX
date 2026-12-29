@@ -65,12 +65,10 @@ func.func @reuse_centered_window(
 
 // -----
 
-// Calls on the same operand. The one that rotates right by up to 2 rows is
-// read from the one that rotates right by up to 3, which is defined after
-// it. The range of a call is not extended, so the call that rotates left
-// stays.
+// Calls on the same operand exchange a halo each. One call computes the
+// rotations of all of them: it takes the widest range on each side.
 sdy.mesh @mesh = <["y"=2, "x"=2]>
-func.func @reuse_same_operand(
+func.func @merge_same_operand(
     %a: tensor<4x128x128xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}, {"x"}]>})
     -> (tensor<4x128x128xf32>, tensor<4x128x128xf32>, tensor<4x128x128xf32>) {
   %r2:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%a) {backend_config = "dimension=1,left_amount=0,right_amount=2,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {"x"}]>, <@mesh, [{}, {"y"}, {"x"}]>, <@mesh, [{}, {"y"}, {"x"}]>]>} : (tensor<4x128x128xf32>) -> (tensor<4x128x128xf32>, tensor<4x128x128xf32>, tensor<4x128x128xf32>)
@@ -79,10 +77,9 @@ func.func @reuse_same_operand(
   return %r2#1, %r3#3, %l2#0 : tensor<4x128x128xf32>, tensor<4x128x128xf32>, tensor<4x128x128xf32>
 }
 
-// CHECK-LABEL: func.func @reuse_same_operand
-// CHECK-NEXT: %[[R3:.+]]:4 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0) {backend_config = "dimension=1,left_amount=0,right_amount=3,bufferize=0"
-// CHECK-NEXT: %[[L2:.+]]:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0) {backend_config = "dimension=1,left_amount=2,right_amount=0,bufferize=0"
-// CHECK-NEXT: return %[[R3]]#1, %[[R3]]#3, %[[L2]]#0
+// CHECK-LABEL: func.func @merge_same_operand
+// CHECK-NEXT: %[[M:.+]]:6 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0) {backend_config = "dimension=1,left_amount=2,right_amount=3,bufferize=0"
+// CHECK-NEXT: return %[[M]]#3, %[[M]]#5, %[[M]]#0
 
 // -----
 
@@ -122,23 +119,23 @@ func.func @reuse_drops_call_without_users(
 // -----
 
 // Replacing %narrow1 puts %narrow2 on a window of %wide1#1, which %wide2
-// rotates, so %narrow2 is replaced next.
+// rotates along another dimension, so %narrow2 is replaced on the next pass.
 sdy.mesh @mesh = <["y"=2, "x"=2]>
 func.func @reuse_repeats(
     %a: tensor<4x112x112xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}, {"x"}]>})
-    -> (tensor<4x112x112xf32>, tensor<4x111x112xf32>) {
-  %s = stablehlo.slice %a [0:4, 0:111, 0:112] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {"x"}]>]>} : (tensor<4x112x112xf32>) -> tensor<4x111x112xf32>
+    -> (tensor<4x112x112xf32>, tensor<3x112x112xf32>) {
+  %s = stablehlo.slice %a [0:3, 0:112, 0:112] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {"x"}]>]>} : (tensor<4x112x112xf32>) -> tensor<3x112x112xf32>
   %wide1:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%a) {backend_config = "dimension=2,left_amount=0,right_amount=1,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {"x"}]>, <@mesh, [{}, {"y"}, {"x"}]>]>} : (tensor<4x112x112xf32>) -> (tensor<4x112x112xf32>, tensor<4x112x112xf32>)
-  %narrow1:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%s) {backend_config = "dimension=2,left_amount=0,right_amount=1,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {"x"}]>, <@mesh, [{}, {"y"}, {"x"}]>]>} : (tensor<4x111x112xf32>) -> (tensor<4x111x112xf32>, tensor<4x111x112xf32>)
-  %wide2:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%wide1#1) {backend_config = "dimension=2,left_amount=1,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {"x"}]>, <@mesh, [{}, {"y"}, {"x"}]>]>} : (tensor<4x112x112xf32>) -> (tensor<4x112x112xf32>, tensor<4x112x112xf32>)
-  %narrow2:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%narrow1#1) {backend_config = "dimension=2,left_amount=1,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {"x"}]>, <@mesh, [{}, {"y"}, {"x"}]>]>} : (tensor<4x111x112xf32>) -> (tensor<4x111x112xf32>, tensor<4x111x112xf32>)
-  return %wide2#0, %narrow2#0 : tensor<4x112x112xf32>, tensor<4x111x112xf32>
+  %narrow1:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%s) {backend_config = "dimension=2,left_amount=0,right_amount=1,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {"x"}]>, <@mesh, [{}, {"y"}, {"x"}]>]>} : (tensor<3x112x112xf32>) -> (tensor<3x112x112xf32>, tensor<3x112x112xf32>)
+  %wide2:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%wide1#1) {backend_config = "dimension=1,left_amount=1,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {"x"}]>, <@mesh, [{}, {"y"}, {"x"}]>]>} : (tensor<4x112x112xf32>) -> (tensor<4x112x112xf32>, tensor<4x112x112xf32>)
+  %narrow2:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%narrow1#1) {backend_config = "dimension=1,left_amount=1,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {"x"}]>, <@mesh, [{}, {"y"}, {"x"}]>]>} : (tensor<3x112x112xf32>) -> (tensor<3x112x112xf32>, tensor<3x112x112xf32>)
+  return %wide2#0, %narrow2#0 : tensor<4x112x112xf32>, tensor<3x112x112xf32>
 }
 
 // CHECK-LABEL: func.func @reuse_repeats
 // CHECK-NEXT: %[[WIDE1:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0) {backend_config = "dimension=2,left_amount=0,right_amount=1,bufferize=0"
-// CHECK-NEXT: %[[WIDE2:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%[[WIDE1]]#1) {backend_config = "dimension=2,left_amount=1,right_amount=0,bufferize=0"
-// CHECK-NEXT: %[[N:.+]] = stablehlo.slice %[[WIDE2]]#0 [0:4, 0:111, 0:112]
+// CHECK-NEXT: %[[WIDE2:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%[[WIDE1]]#1) {backend_config = "dimension=1,left_amount=1,right_amount=0,bufferize=0"
+// CHECK-NEXT: %[[N:.+]] = stablehlo.slice %[[WIDE2]]#0 [0:3, 0:112, 0:112]
 // CHECK-NEXT: return %[[WIDE2]]#0, %[[N]]
 
 // -----
@@ -420,3 +417,232 @@ func.func @keep_other_dimension(
 // CHECK-NEXT: %[[CX:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0) {backend_config = "dimension=2,
 // CHECK-NEXT: %[[CY:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0) {backend_config = "dimension=1,
 // CHECK-NEXT: return %[[CX]]#1, %[[CY]]#1
+
+// -----
+
+// A call on a result of another call along the same dimension rotates the
+// operand of that call: %wide#4 is %a rotated right by 2 rows, so %narrow
+// holds %a rotated left by 1 row and by none, and right by 1 row and by 2.
+sdy.mesh @mesh = <["x"=2]>
+func.func @reuse_rotation_of_result(
+    %a: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}]>})
+    -> (tensor<8x16xf32>, tensor<8x16xf32>, tensor<8x16xf32>) {
+  %wide:6 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%a) {backend_config = "dimension=1,left_amount=2,right_amount=3,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<8x16xf32>) -> (tensor<8x16xf32>, tensor<8x16xf32>, tensor<8x16xf32>, tensor<8x16xf32>, tensor<8x16xf32>, tensor<8x16xf32>)
+  %narrow:4 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%wide#4) {backend_config = "dimension=1,left_amount=3,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<8x16xf32>) -> (tensor<8x16xf32>, tensor<8x16xf32>, tensor<8x16xf32>, tensor<8x16xf32>)
+  return %narrow#0, %narrow#2, %wide#0 : tensor<8x16xf32>, tensor<8x16xf32>, tensor<8x16xf32>
+}
+
+// CHECK-LABEL: func.func @reuse_rotation_of_result
+// CHECK-NEXT: %[[WIDE:.+]]:6 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0) {backend_config = "dimension=1,left_amount=2,right_amount=3,bufferize=0"
+// CHECK-NEXT: return %[[WIDE]]#1, %[[WIDE]]#3, %[[WIDE]]#0
+
+// -----
+
+// %narrow#0 is %a rotated left by 3 rows, which %wide does not compute: the
+// call on %a takes that rotation in, and its other results move by one.
+sdy.mesh @mesh = <["x"=2]>
+func.func @extend_for_rotation_of_result(
+    %a: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}]>})
+    -> (tensor<8x16xf32>, tensor<8x16xf32>) {
+  %wide:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%a) {backend_config = "dimension=1,left_amount=2,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<8x16xf32>) -> (tensor<8x16xf32>, tensor<8x16xf32>, tensor<8x16xf32>)
+  %narrow:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%wide#0) {backend_config = "dimension=1,left_amount=1,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<8x16xf32>) -> (tensor<8x16xf32>, tensor<8x16xf32>)
+  return %narrow#0, %wide#1 : tensor<8x16xf32>, tensor<8x16xf32>
+}
+
+// CHECK-LABEL: func.func @extend_for_rotation_of_result
+// CHECK-NEXT: %[[WIDE:.+]]:4 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0) {backend_config = "dimension=1,left_amount=3,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>}
+// CHECK-NEXT: return %[[WIDE]]#0, %[[WIDE]]#2
+
+// -----
+
+// The rotation of a window along another dimension is the window of the
+// rotation.
+sdy.mesh @mesh = <["x"=2]>
+func.func @reuse_rotation_of_result_window(
+    %a: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}]>})
+    -> tensor<4x16xf32> {
+  %wide:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%a) {backend_config = "dimension=1,left_amount=2,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<8x16xf32>) -> (tensor<8x16xf32>, tensor<8x16xf32>, tensor<8x16xf32>)
+  %s = stablehlo.slice %wide#1 [0:4, 0:16] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>]>} : (tensor<8x16xf32>) -> tensor<4x16xf32>
+  %narrow:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%s) {backend_config = "dimension=1,left_amount=1,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<4x16xf32>) -> (tensor<4x16xf32>, tensor<4x16xf32>)
+  return %narrow#0 : tensor<4x16xf32>
+}
+
+// CHECK-LABEL: func.func @reuse_rotation_of_result_window
+// CHECK-NEXT: %[[WIDE:.+]]:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0) {backend_config = "dimension=1,left_amount=2,right_amount=0,bufferize=0"
+// CHECK-NEXT: %[[S:.+]] = stablehlo.slice %[[WIDE]]#0 [0:4, 0:16]
+// CHECK-NEXT: return %[[S]]
+
+// -----
+
+// Rotating 4 rows left by 3 is rotating them right by 1, which %wide computes.
+sdy.mesh @mesh = <["x"=2]>
+func.func @reuse_rotation_that_wraps(
+    %a: tensor<8x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}]>})
+    -> (tensor<8x4xf32>, tensor<8x4xf32>) {
+  %wide:4 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%a) {backend_config = "dimension=1,left_amount=2,right_amount=1,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<8x4xf32>) -> (tensor<8x4xf32>, tensor<8x4xf32>, tensor<8x4xf32>, tensor<8x4xf32>)
+  %narrow:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%wide#0) {backend_config = "dimension=1,left_amount=1,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<8x4xf32>) -> (tensor<8x4xf32>, tensor<8x4xf32>)
+  return %narrow#0, %wide#1 : tensor<8x4xf32>, tensor<8x4xf32>
+}
+
+// CHECK-LABEL: func.func @reuse_rotation_that_wraps
+// CHECK-NEXT: %[[WIDE:.+]]:4 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0) {backend_config = "dimension=1,left_amount=2,right_amount=1,bufferize=0"
+// CHECK-NEXT: return %[[WIDE]]#3, %[[WIDE]]#1
+
+// -----
+
+// Two calls on one rotation of %a, which the call on %a cannot take: they
+// rotate %base#0 by the same rows, whatever it is rotated by itself.
+sdy.mesh @mesh = <["x"=2]>
+func.func @reuse_among_rotations_of_result(
+    %a: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}]>})
+    -> (tensor<8x16xf32>, tensor<8x16xf32>, tensor<8x16xf32>) {
+  %base:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%a) {backend_config = "dimension=1,left_amount=2,right_amount=0,bufferize=1", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<8x16xf32>) -> (tensor<8x16xf32>, tensor<8x16xf32>, tensor<8x16xf32>)
+  %n1:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%base#0) {backend_config = "dimension=1,left_amount=1,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<8x16xf32>) -> (tensor<8x16xf32>, tensor<8x16xf32>)
+  %n2:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%base#0) {backend_config = "dimension=1,left_amount=2,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<8x16xf32>) -> (tensor<8x16xf32>, tensor<8x16xf32>, tensor<8x16xf32>)
+  return %n1#0, %n2#0, %base#1 : tensor<8x16xf32>, tensor<8x16xf32>, tensor<8x16xf32>
+}
+
+// CHECK-LABEL: func.func @reuse_among_rotations_of_result
+// CHECK-NEXT: %[[BASE:.+]]:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0) {backend_config = "dimension=1,left_amount=2,right_amount=0,bufferize=1"
+// CHECK-NEXT: %[[N2:.+]]:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%[[BASE]]#0) {backend_config = "dimension=1,left_amount=2,right_amount=0,bufferize=0"
+// CHECK-NEXT: return %[[N2]]#1, %[[N2]]#0, %[[BASE]]#1
+
+// -----
+
+// A window along the rotated dimension of a rotation is not a rotation of a
+// window: the two calls stay calls on different values.
+sdy.mesh @mesh = <["x"=2]>
+func.func @keep_rotations_of_windows_of_results(
+    %a: tensor<8x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}]>})
+    -> (tensor<8x8xf32>, tensor<8x8xf32>) {
+  %wide:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%a) {backend_config = "dimension=1,left_amount=2,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<8x16xf32>) -> (tensor<8x16xf32>, tensor<8x16xf32>, tensor<8x16xf32>)
+  %s0 = stablehlo.slice %wide#0 [0:8, 0:8] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>]>} : (tensor<8x16xf32>) -> tensor<8x8xf32>
+  %s1 = stablehlo.slice %wide#1 [0:8, 0:8] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>]>} : (tensor<8x16xf32>) -> tensor<8x8xf32>
+  %n0:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%s0) {backend_config = "dimension=1,left_amount=1,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<8x8xf32>) -> (tensor<8x8xf32>, tensor<8x8xf32>)
+  %n1:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%s1) {backend_config = "dimension=1,left_amount=1,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<8x8xf32>) -> (tensor<8x8xf32>, tensor<8x8xf32>)
+  return %n0#0, %n1#0 : tensor<8x8xf32>, tensor<8x8xf32>
+}
+
+// CHECK-LABEL: func.func @keep_rotations_of_windows_of_results
+// CHECK-NEXT: %[[WIDE:.+]]:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0) {backend_config = "dimension=1,left_amount=2,right_amount=0,bufferize=0"
+// CHECK-NEXT: %[[S0:.+]] = stablehlo.slice %[[WIDE]]#0 [0:8, 0:8]
+// CHECK-NEXT: %[[S1:.+]] = stablehlo.slice %[[WIDE]]#1 [0:8, 0:8]
+// CHECK-NEXT: %[[N0:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%[[S0]]) {backend_config = "dimension=1,left_amount=1,right_amount=0,bufferize=0"
+// CHECK-NEXT: %[[N1:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%[[S1]]) {backend_config = "dimension=1,left_amount=1,right_amount=0,bufferize=0"
+// CHECK-NEXT: return %[[N0]]#0, %[[N1]]#0
+
+// -----
+
+// Rotations along another dimension do not add up: the calls on two results
+// of %wide stay calls on different values.
+sdy.mesh @mesh = <["y"=2, "x"=2]>
+func.func @keep_rotations_of_results_along_other_dimension(
+    %a: tensor<16x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {"x"}]>})
+    -> (tensor<16x16xf32>, tensor<16x16xf32>) {
+  %wide:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%a) {backend_config = "dimension=0,left_amount=2,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {"x"}]>, <@mesh, [{"y"}, {"x"}]>, <@mesh, [{"y"}, {"x"}]>]>} : (tensor<16x16xf32>) -> (tensor<16x16xf32>, tensor<16x16xf32>, tensor<16x16xf32>)
+  %n0:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%wide#0) {backend_config = "dimension=1,left_amount=1,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {"x"}]>, <@mesh, [{"y"}, {"x"}]>]>} : (tensor<16x16xf32>) -> (tensor<16x16xf32>, tensor<16x16xf32>)
+  %n1:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%wide#1) {backend_config = "dimension=1,left_amount=1,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {"x"}]>, <@mesh, [{"y"}, {"x"}]>]>} : (tensor<16x16xf32>) -> (tensor<16x16xf32>, tensor<16x16xf32>)
+  return %n0#0, %n1#0 : tensor<16x16xf32>, tensor<16x16xf32>
+}
+
+// CHECK-LABEL: func.func @keep_rotations_of_results_along_other_dimension
+// CHECK-NEXT: %[[WIDE:.+]]:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0) {backend_config = "dimension=0,left_amount=2,right_amount=0,bufferize=0"
+// CHECK-NEXT: %[[N0:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%[[WIDE]]#0) {backend_config = "dimension=1,left_amount=1,right_amount=0,bufferize=0"
+// CHECK-NEXT: %[[N1:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%[[WIDE]]#1) {backend_config = "dimension=1,left_amount=1,right_amount=0,bufferize=0"
+// CHECK-NEXT: return %[[N0]]#0, %[[N1]]#0
+
+// -----
+
+// Extending %wide to right_amount=3 would exceed XLA's per-shard halo limit
+// (8 rows across 4 devices -> 2 rows per shard), so both calls stay.
+sdy.mesh @mesh = <["x"=4]>
+func.func @keep_extend_beyond_shard_size(
+    %a: tensor<4x8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}]>})
+    -> (tensor<4x8xf32>, tensor<4x8xf32>) {
+  %wide:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%a) {backend_config = "dimension=1,left_amount=0,right_amount=2,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<4x8xf32>) -> (tensor<4x8xf32>, tensor<4x8xf32>, tensor<4x8xf32>)
+  %narrow:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%wide#2) {backend_config = "dimension=1,left_amount=0,right_amount=1,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<4x8xf32>) -> (tensor<4x8xf32>, tensor<4x8xf32>)
+  return %narrow#1, %wide#1 : tensor<4x8xf32>, tensor<4x8xf32>
+}
+
+// CHECK-LABEL: func.func @keep_extend_beyond_shard_size
+// CHECK-NEXT: %[[WIDE:.+]]:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0) {backend_config = "dimension=1,left_amount=0,right_amount=2,bufferize=0"
+// CHECK-NEXT: %[[NARROW:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%[[WIDE]]#2) {backend_config = "dimension=1,left_amount=0,right_amount=1,bufferize=0"
+// CHECK-NEXT: return %[[NARROW]]#1, %[[WIDE]]#1
+
+// -----
+
+// Same check for an uneven split: 10 rows across 4 devices have shard size 3
+// and final shard size 1, so right_amount=2 exceeds the final shard.
+sdy.mesh @mesh = <["x"=4]>
+func.func @keep_extend_beyond_final_shard_size(
+    %a: tensor<4x10xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}]>})
+    -> (tensor<4x10xf32>, tensor<4x10xf32>) {
+  %wide:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%a) {backend_config = "dimension=1,left_amount=0,right_amount=1,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<4x10xf32>) -> (tensor<4x10xf32>, tensor<4x10xf32>)
+  %narrow:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%wide#1) {backend_config = "dimension=1,left_amount=0,right_amount=1,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<4x10xf32>) -> (tensor<4x10xf32>, tensor<4x10xf32>)
+  return %narrow#1, %wide#0 : tensor<4x10xf32>, tensor<4x10xf32>
+}
+
+// CHECK-LABEL: func.func @keep_extend_beyond_final_shard_size
+// CHECK-NEXT: %[[WIDE:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0) {backend_config = "dimension=1,left_amount=0,right_amount=1,bufferize=0"
+// CHECK-NEXT: %[[NARROW:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%[[WIDE]]#1) {backend_config = "dimension=1,left_amount=0,right_amount=1,bufferize=0"
+// CHECK-NEXT: return %[[NARROW]]#1, %[[WIDE]]#0
+
+// -----
+
+// Two calls on distant results of a third call that neither can merge into:
+// extending %n0 to reach %n1#1 would move 6 rows instead of 2.
+sdy.mesh @mesh = <["x"=2]>
+func.func @keep_extend_more_rows(
+    %a: tensor<4x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}]>})
+    -> (tensor<4x16xf32>, tensor<4x16xf32>) {
+  %base:5 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%a) {backend_config = "dimension=1,left_amount=2,right_amount=2,bufferize=1", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<4x16xf32>) -> (tensor<4x16xf32>, tensor<4x16xf32>, tensor<4x16xf32>, tensor<4x16xf32>, tensor<4x16xf32>)
+  %n0:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%base#0) {backend_config = "dimension=1,left_amount=1,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<4x16xf32>) -> (tensor<4x16xf32>, tensor<4x16xf32>)
+  %n1:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%base#4) {backend_config = "dimension=1,left_amount=0,right_amount=1,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<4x16xf32>) -> (tensor<4x16xf32>, tensor<4x16xf32>)
+  return %n0#0, %n1#1 : tensor<4x16xf32>, tensor<4x16xf32>
+}
+
+// CHECK-LABEL: func.func @keep_extend_more_rows
+// CHECK-NEXT: %[[BASE:.+]]:5 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0) {backend_config = "dimension=1,left_amount=2,right_amount=2,bufferize=1"
+// CHECK-NEXT: %[[N0:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%[[BASE]]#0) {backend_config = "dimension=1,left_amount=1,right_amount=0,bufferize=0"
+// CHECK-NEXT: %[[N1:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%[[BASE]]#4) {backend_config = "dimension=1,left_amount=0,right_amount=1,bufferize=0"
+// CHECK-NEXT: return %[[N0]]#0, %[[N1]]#1
+
+// -----
+
+// Extending a zero-exchange call %w on %base1#1 to cover a one-sided call %n
+// on %base2 (defined after %w, so %n cannot move up) would move the same 2
+// rows across 2 exchanges instead of 1.
+sdy.mesh @mesh = <["x"=2]>
+func.func @keep_extend_more_exchanges(
+    %a: tensor<4x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}]>})
+    -> (tensor<4x16xf32>, tensor<4x16xf32>, tensor<4x16xf32>) {
+  %base1:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%a) {backend_config = "dimension=1,left_amount=0,right_amount=1,bufferize=1", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<4x16xf32>) -> (tensor<4x16xf32>, tensor<4x16xf32>)
+  %w = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%base1#1) {backend_config = "dimension=1,left_amount=0,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>]>} : (tensor<4x16xf32>) -> tensor<4x16xf32>
+  %base2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%a) {backend_config = "dimension=1,left_amount=0,right_amount=0,bufferize=2", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>]>} : (tensor<4x16xf32>) -> tensor<4x16xf32>
+  %n:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%base2) {backend_config = "dimension=1,left_amount=0,right_amount=2,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<4x16xf32>) -> (tensor<4x16xf32>, tensor<4x16xf32>, tensor<4x16xf32>)
+  return %w, %n#0, %n#2 : tensor<4x16xf32>, tensor<4x16xf32>, tensor<4x16xf32>
+}
+
+// CHECK-LABEL: func.func @keep_extend_more_exchanges
+// CHECK-NEXT: %[[BASE1:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0) {backend_config = "dimension=1,left_amount=0,right_amount=1,bufferize=1"
+// CHECK-NEXT: %[[W:.+]] = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%[[BASE1]]#1) {backend_config = "dimension=1,left_amount=0,right_amount=0,bufferize=0"
+// CHECK-NEXT: %[[BASE2:.+]] = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0) {backend_config = "dimension=1,left_amount=0,right_amount=0,bufferize=2"
+// CHECK-NEXT: %[[N:.+]]:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%[[BASE2]]) {backend_config = "dimension=1,left_amount=0,right_amount=2,bufferize=0"
+// CHECK-NEXT: return %[[W]], %[[N]]#0, %[[N]]#2
+
+// -----
+
+// On an even extent (4), rotating left or right by 2 is the same rotation:
+// %narrow#1 reads %wide#2 directly without extending %wide to the left.
+sdy.mesh @mesh = <["x"=2]>
+func.func @reuse_half_extent_right(
+    %a: tensor<4x4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"x"}]>})
+    -> (tensor<4x4xf32>, tensor<4x4xf32>) {
+  %wide:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%a) {backend_config = "dimension=1,left_amount=0,right_amount=2,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<4x4xf32>, tensor<4x4xf32>)
+  %narrow:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%wide#1) {backend_config = "dimension=1,left_amount=0,right_amount=1,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>, <@mesh, [{}, {"x"}]>]>} : (tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<4x4xf32>)
+  return %narrow#1, %wide#1 : tensor<4x4xf32>, tensor<4x4xf32>
+}
+
+// CHECK-LABEL: func.func @reuse_half_extent_right
+// CHECK-NEXT: %[[WIDE:.+]]:3 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0) {backend_config = "dimension=1,left_amount=0,right_amount=2,bufferize=0"
+// CHECK-NEXT: return %[[WIDE]]#2, %[[WIDE]]#1
