@@ -3602,9 +3602,25 @@ struct WidenGradientSum : OpRewritePattern<arith::ExtFOp> {
   }
 };
 
+// Detach this use only. Other users of the same SSA value remain active.
+struct LowerStopGradient : OpRewritePattern<tt::ExternElementwiseOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tt::ExternElementwiseOp op,
+                                PatternRewriter &b) const override {
+    if (!enzyme::triton_detail::isValueMarker(
+            op, "__enzyme_triton_stop_gradient", 1))
+      return failure();
+    b.replaceOpWithNewOp<enzyme::IgnoreDerivativesOp>(op, op.getType(),
+                                                      op.getOperand(0));
+    return success();
+  }
+};
+
 static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                             tt::FuncOp fn,
                                             const Options &options) {
+  patterns.add<LowerStopGradient>(patterns.getContext());
   if (options.widenGradientSums && !options.gradientArgs.empty())
     patterns.add<WidenGradientSum>(patterns.getContext(), options);
   if (options.cudaAtomicAdd) {

@@ -11,8 +11,22 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/ADT/STLExtras.h"
 
 namespace mlir::enzyme::triton_detail {
+
+// Triton frontends can use these reserved externs to annotate individual
+// SSA values. Leave real library calls and unrelated overloads untouched.
+inline bool isValueMarker(triton::ExternElementwiseOp call, StringRef name,
+                          unsigned arity) {
+  Type type = call.getType();
+  return call.getPure() && call.getLibname().empty() &&
+         call.getLibpath().empty() && call.getSymbol() == name &&
+         call.getNumOperands() == arity &&
+         isa<FloatType>(getElementTypeOrSelf(type)) &&
+         llvm::all_of(call.getOperandTypes(),
+                      [=](Type t) { return t == type; });
+}
 
 // Only the standard pure, unary FP32 declarations have these derivatives.
 // An external library may provide a function of its own with the same name.
