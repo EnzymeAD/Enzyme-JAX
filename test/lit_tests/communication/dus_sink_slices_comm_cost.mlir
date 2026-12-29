@@ -653,3 +653,90 @@ func.func @keep_update_four_devices_split_halos(
 // CHECK-NEXT: %[[P:.+]] = stablehlo.pad %[[EXT]], %{{.+}}, low = [1], high = [-4], interior = [0]
 // CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[EXT]]
 // CHECK-NEXT: return %[[D]], %[[S]], %[[P]]
+
+// -----
+
+// `%sa` moves no data and has a user after the pad. A slice `[1:16]` of the
+// rotation that the pad is widened onto would read across devices in its place,
+// so that user keeps `%sa`.
+sdy.mesh @mesh = <["x"=2]>
+func.func @keep_cheap_slice_unredirected(
+    %a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %b: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<16xf32>, tensor<15xf32>) {
+  %c0 = stablehlo.constant dense<0.0> : tensor<f32>
+  %sa = stablehlo.slice %a [0:15] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<15xf32>
+  %sb = stablehlo.slice %b [1:16] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<15xf32>
+  %u = stablehlo.add %sa, %sb {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<15xf32>
+  %p = stablehlo.pad %u, %c0, low = [1], high = [0], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<15xf32>, tensor<f32>) -> tensor<16xf32>
+  return %p, %sa : tensor<16xf32>, tensor<15xf32>
+}
+
+// CHECK-LABEL: func.func @keep_cheap_slice_unredirected
+// CHECK: %[[SA:.+]] = stablehlo.slice %arg0 [0:15]
+// CHECK: %[[ROT:.+]] = "enzymexla.rotate"(%arg0) <{amount = 15 : i32, dimension = 0 : i32}>
+// CHECK: %[[ADD:.+]] = stablehlo.add %[[ROT]], %arg1 {{.+}}: tensor<16xf32>
+// CHECK: %[[SEL:.+]] = stablehlo.select %{{.+}}, %[[ADD]], %{{.+}}
+// CHECK: return %[[SEL]], %[[SA]]
+
+// -----
+
+// Padding a non-wrapping slice `[0:15]` of `rotate(%a, 1)` with `low=[3],
+// high=[2]` moves a row if padded on the rotation (`low=[3], high=[1]`), but
+// moves no data when the rotation is absorbed into `pad(%a, low=[2], high=[2])`.
+sdy.mesh @mesh = <["x"=2]>
+func.func @unwrap_rotate_in_pad_fallback(
+    %a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<20xf32> {
+  %c0 = stablehlo.constant dense<0.0> : tensor<f32>
+  %r = "enzymexla.rotate"(%a) <{amount = 1 : i32, dimension = 0 : i32}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<16xf32>
+  %s = stablehlo.slice %r [0:15] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<15xf32>
+  %p = stablehlo.pad %s, %c0, low = [3], high = [2], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<15xf32>, tensor<f32>) -> tensor<20xf32>
+  return %p : tensor<20xf32>
+}
+
+// CHECK-LABEL: func.func @unwrap_rotate_in_pad_fallback
+// CHECK: %[[PAD:.+]] = stablehlo.pad %arg0, %{{.+}}, low = [2], high = [2], interior = [0] {{.+}}: (tensor<16xf32>, tensor<f32>) -> tensor<20xf32>
+// CHECK: %[[SEL:.+]] = stablehlo.select %{{.+}}, %[[PAD]], %{{.+}}
+// CHECK: return %[[SEL]]
+
+// -----
+
+// When padding the rotated operand (`low=[2], high=[2]`) already moves no data
+// while unwrapping to `%a` (`low=[1], high=[3]`) would move a row, keep the
+// rotation in the pad fallback.
+sdy.mesh @mesh = <["x"=2]>
+func.func @keep_rotate_in_pad_fallback_when_cheaper(
+    %a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<20xf32> {
+  %c0 = stablehlo.constant dense<0.0> : tensor<f32>
+  %r = "enzymexla.rotate"(%a) <{amount = 1 : i32, dimension = 0 : i32}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<16xf32>
+  %s = stablehlo.slice %r [0:15] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<15xf32>
+  %p = stablehlo.pad %s, %c0, low = [2], high = [3], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<15xf32>, tensor<f32>) -> tensor<20xf32>
+  return %p : tensor<20xf32>
+}
+
+// CHECK-LABEL: func.func @keep_rotate_in_pad_fallback_when_cheaper
+// CHECK: %[[ROT:.+]] = "enzymexla.rotate"(%arg0) <{amount = 1 : i32, dimension = 0 : i32}>
+// CHECK: %[[PAD:.+]] = stablehlo.pad %[[ROT]], %{{.+}}, low = [2], high = [2], interior = [0] {{.+}}: (tensor<16xf32>, tensor<f32>) -> tensor<20xf32>
+// CHECK: %[[SEL:.+]] = stablehlo.select %{{.+}}, %[[PAD]], %{{.+}}
+// CHECK: return %[[SEL]]
+
+// -----
+
+// When absorbing the rotation places the widened window `[0, 15)` strictly
+// inside the unrotated operand `tensor<16xf32>`, emit a plain `slice` rather
+// than a negative-edge `pad`.
+sdy.mesh @mesh = <["x"=2]>
+func.func @unwrap_rotate_in_pad_fallback_to_slice(
+    %a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<15xf32> {
+  %c0 = stablehlo.constant dense<0.0> : tensor<f32>
+  %r = "enzymexla.rotate"(%a) <{amount = 1 : i32, dimension = 0 : i32}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<16xf32>
+  %s = stablehlo.slice %r [0:13] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<13xf32>
+  %p = stablehlo.pad %s, %c0, low = [1], high = [1], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<13xf32>, tensor<f32>) -> tensor<15xf32>
+  return %p : tensor<15xf32>
+}
+
+// CHECK-LABEL: func.func @unwrap_rotate_in_pad_fallback_to_slice
+// CHECK-NOT: enzymexla.rotate
+// CHECK-NOT: stablehlo.pad
+// CHECK: %[[SL:.+]] = stablehlo.slice %arg0 [0:15]
+// CHECK: %[[SEL:.+]] = stablehlo.select %{{.+}}, %[[SL]], %{{.+}}
+// CHECK: return %[[SEL]]

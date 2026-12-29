@@ -6290,9 +6290,37 @@ struct DUSSinkSlicesComm
           if (isa<stablehlo::PadOp>(anchor) &&
               anchor->getOperand(0) == op->getResult(0) && a == 0 && b == m)
             return nullptr;
+          // If `x` is a same-dimension rotation and `[a, b)` does not wrap
+          // around its operand, absorb the rotation into the pad bounds when
+          // padding the unrotated operand communicates no more.
+          const bool useRotate =
+              nb - na == m && devices > 1 && !isConstantExpression(x);
+          if (!useRotate && m > 0) {
+            if (auto prevRot = x.getDefiningOp<enzymexla::RotateOp>();
+                prevRot && prevRot.getDimension() == dim &&
+                getEffectiveSharding(prevRot.getOperand()) ==
+                    getEffectiveSharding(x)) {
+              int64_t aShifted = (((a + prevRot.getAmount()) % m) + m) % m;
+              if (aShifted + (b - a) <= m) {
+                int64_t naShifted = aShifted - lo;
+                int64_t nbShifted = aShifted + (b - a) + hi;
+                ReadHalo hOrig = readHaloRows(m, nb - na, na, devices);
+                ReadHalo hNew = readHaloRows(m, nb - na, naShifted, devices);
+                int64_t cOrig = (hOrig.fromLower > 0 ? 1 : 0) +
+                                (hOrig.fromHigher > 0 ? 1 : 0);
+                int64_t cNew = (hNew.fromLower > 0 ? 1 : 0) +
+                               (hNew.fromHigher > 0 ? 1 : 0);
+                if (cNew <= cOrig && hNew.total <= hOrig.total) {
+                  x = prevRot.getOperand();
+                  na = naShifted;
+                  nb = nbShifted;
+                }
+              }
+            }
+          }
           preSlice();
           xw = x;
-          if (nb - na == m && devices > 1 && !isConstantExpression(x)) {
+          if (useRotate) {
             // `x` cannot be recomputed on the wider window (an argument, or an
             // op the widener does not know), but the window has its size: the
             // entries that would come from outside `x` are never read, so a
@@ -6316,7 +6344,7 @@ struct DUSSinkSlicesComm
             }
             na = 0;
             nb = m;
-          } else {
+          } else if (na < 0 || nb > m) {
             // Either the window has a different size, or `rotate_spmd` would
             // not lower a rotation of `x` (unsharded along `dim`, or computed
             // from constants; see `isValidSpmdHaloOperand`). Signed edge
@@ -6937,6 +6965,17 @@ struct DUSSinkSlicesComm
       cost.collectives += collectives;
     }
 
+    // The narrow slices that `communicatesNoMore` found cheaper to keep for
+    // their outside users than to redirect; `sinkOtherUses` leaves them alone.
+    DenseSet<Value> unredirected;
+
+    // Whether `a` communicates no more than `b` in collectives and in elements,
+    // and less in one of the two.
+    static bool isCheaper(CommCost a, CommCost b) {
+      return a.collectives <= b.collectives && a.elements <= b.elements &&
+             (a.collectives < b.collectives || a.elements < b.elements);
+    }
+
     // Whether the update communicates no more wide than narrow: neither in
     // more collectives nor in more elements. The anchor and the widened ops
     // that the rewrite removes are compared with the ops that widening them
@@ -6957,26 +6996,63 @@ struct DUSSinkSlicesComm
     // A pad is the exception (see `addRedirectCost`). An op that was created
     // counts also where it was widened again along another dimension and is
     // dead by now, which errs on the side of leaving the update alone.
-    bool communicatesNoMore() const {
+    //
+    // A narrow slice of a value that is not itself widened is the one narrow
+    // op that can stay for its outside users without computing anything
+    // twice. It stays, and its users are not redirected, where the slice
+    // communicates less than its redirect would (`isCheaper`); this only
+    // lowers the wide side against the narrow one.
+    bool communicatesNoMore() {
       SetVector<Operation *> narrowOps;
-      DenseSet<Value> redirected;
       for (const auto &[key, wide] : cache) {
-        auto [v, dim, lo, hi] = key;
+        Value v = std::get<0>(key);
         if (Operation *op = v.getDefiningOp(); op && !createdSet.contains(op))
           narrowOps.insert(op);
-        if (containsNarrow(v, wide, lo, hi))
-          redirected.insert(v);
+      }
+      // A user that keeps reading a narrow value is handed a slice of the wide
+      // version by `sinkOtherUses`. That is counted per widening of the value,
+      // along the dimension of that widening: the read that the slice of the
+      // widest version makes along a later dimension is not counted, and a
+      // value widened at two windows is counted twice.
+      DenseSet<Value> redirected;
+      DenseMap<Value, CommCost> redirectCosts;
+      for (const auto &[key, wide] : cache) {
+        auto [v, dim, lo, hi] = key;
+        if (!containsNarrow(v, wide, lo, hi))
+          continue;
+        redirected.insert(v);
+        if (getEffectiveSharding(wide))
+          addRedirectCost(redirectCosts[v], v, wide, dim, lo, narrowOps);
+      }
+      unredirected.clear();
+      for (Operation *op : narrowOps) {
+        auto slice = dyn_cast<stablehlo::SliceOp>(op);
+        if (!slice)
+          continue;
+        Value v = slice.getResult();
+        if (!redirected.contains(v) || isConstantExpression(v))
+          continue;
+        if (Operation *srcOp = slice.getOperand().getDefiningOp();
+            srcOp && narrowOps.contains(srcOp))
+          continue;
+        CommCost sliceCost;
+        addCommCost(sliceCost, slice);
+        if (isCheaper(sliceCost, redirectCosts.lookup(v))) {
+          unredirected.insert(v);
+          redirected.erase(v);
+        }
       }
       // The narrow ops that stay: one that a created op reads, one with a
-      // result that keeps a user after the anchor and cannot be redirected,
-      // and what such an op is computed from.
+      // result that keeps a user after the anchor and cannot be redirected (or
+      // was kept unredirected), and what such an op is computed from.
       SmallVector<Value> worklist;
       for (Operation *op : created)
         llvm::append_range(worklist, op->getOperands());
       for (Operation *op : narrowOps)
         for (Value result : op->getResults())
           if (!redirected.contains(result) &&
-              hasUserAfterAnchor(result, narrowOps))
+              (unredirected.contains(result) ||
+               hasUserAfterAnchor(result, narrowOps)))
             worklist.push_back(result);
       DenseSet<Operation *> kept;
       while (!worklist.empty()) {
@@ -6992,16 +7068,13 @@ struct DUSSinkSlicesComm
           addCommCost(narrowCost, op);
       for (Operation *op : created)
         addCommCost(wideCost, op);
-      // A user that keeps reading a narrow value is handed a slice of the wide
-      // version by `sinkOtherUses`. That is counted per widening of the value,
-      // along the dimension of that widening: the read that the slice of the
-      // widest version makes along a later dimension is not counted, and a
-      // value widened at two windows is counted twice.
-      for (const auto &[key, wide] : cache) {
-        auto [v, dim, lo, hi] = key;
-        if (containsNarrow(v, wide, lo, hi) && getEffectiveSharding(wide))
-          addRedirectCost(wideCost, v, wide, dim, lo, narrowOps);
-      }
+      for (Operation *op : narrowOps)
+        for (Value result : op->getResults())
+          if (redirected.contains(result)) {
+            CommCost rc = redirectCosts.lookup(result);
+            wideCost.collectives += rc.collectives;
+            wideCost.elements += rc.elements;
+          }
       return wideCost.collectives <= narrowCost.collectives &&
              wideCost.elements <= narrowCost.elements;
     }
@@ -7028,7 +7101,7 @@ struct DUSSinkSlicesComm
       };
       for (auto &[key, wide] : cache) {
         auto [v, dim, lo, hi] = key;
-        if (!containsNarrow(v, wide, lo, hi))
+        if (!containsNarrow(v, wide, lo, hi) || unredirected.contains(v))
           continue;
         // A value computed from constants costs its other users nothing where
         // it is; a slice of the wide one would be read across devices.
