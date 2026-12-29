@@ -5719,26 +5719,87 @@ static bool matchShiftedIota(Value v, int64_t dim, int64_t lo, APInt &offset) {
   }
 }
 
-// The rows a device reads from other devices, at most, when row `i` of a
-// result of extent `resultExtent` is row `i + shift` of a source of extent
-// `sourceExtent`, where that row exists, and both are split evenly over
-// `devices` devices.
-static int64_t rowsMovedByRead(int64_t sourceExtent, int64_t resultExtent,
-                               int64_t shift, int64_t devices) {
+// The most rows that one device reads from other devices: in all, from the
+// devices before it and from the devices after it along the dimension. `total`
+// is the largest per-device sum across all devices and can be less than
+// `fromLower + fromHigher` when different devices reach the two maxima.
+struct ReadHalo {
+  int64_t total = 0;
+  int64_t fromLower = 0;
+  int64_t fromHigher = 0;
+};
+
+// The larger of each count of `a` and `b`.
+static ReadHalo maxHalo(ReadHalo a, ReadHalo b) {
+  return {std::max(a.total, b.total), std::max(a.fromLower, b.fromLower),
+          std::max(a.fromHigher, b.fromHigher)};
+}
+
+// What a device reads from other devices when row `i` of a result of extent
+// `resultExtent` is row `i + shift` of a source of extent `sourceExtent`,
+// where that row exists, and both are split evenly over `devices` devices.
+static ReadHalo readHaloRows(int64_t sourceExtent, int64_t resultExtent,
+                             int64_t shift, int64_t devices) {
+  ReadHalo halo;
   int64_t sourceChunk = (sourceExtent + devices - 1) / devices;
   int64_t resultChunk = (resultExtent + devices - 1) / devices;
-  int64_t moved = 0;
   for (int64_t k = 0; k < devices; k++) {
-    // The source rows that device `k` reads, and how many of them it holds.
+    // The source rows that device `k` reads.
     int64_t from = std::max<int64_t>(0, k * resultChunk + shift);
     int64_t to = std::min(
         sourceExtent, std::min(resultExtent, (k + 1) * resultChunk) + shift);
-    int64_t local =
-        std::min(to, (k + 1) * sourceChunk) - std::max(from, k * sourceChunk);
-    if (from < to)
-      moved = std::max(moved, to - from - std::max<int64_t>(0, local));
+    if (from >= to)
+      continue;
+    // Those of them that the devices before it and after it hold.
+    int64_t lower = std::max<int64_t>(0, std::min(to, k * sourceChunk) - from);
+    int64_t higher =
+        std::max<int64_t>(0, to - std::max(from, (k + 1) * sourceChunk));
+    halo = maxHalo(halo, {lower + higher, lower, higher});
   }
-  return moved;
+  return halo;
+}
+
+// The rows a device reads from other devices, at most (see `readHaloRows`).
+static int64_t rowsMovedByRead(int64_t sourceExtent, int64_t resultExtent,
+                               int64_t shift, int64_t devices) {
+  return readHaloRows(sourceExtent, resultExtent, shift, devices).total;
+}
+
+// Whether every stride in `strides` is 1.
+static bool isUnitStrided(ArrayRef<int64_t> strides) {
+  for (int64_t s : strides)
+    if (s != 1)
+      return false;
+  return true;
+}
+
+// Whether `pad` adds an entry anywhere. One that only trims is a slice to XLA.
+static bool hasPositivePadding(stablehlo::PadOp pad) {
+  for (int64_t p : pad.getInteriorPadding())
+    if (p > 0)
+      return true;
+  for (int64_t p : pad.getEdgePaddingLow())
+    if (p > 0)
+      return true;
+  for (int64_t p : pad.getEdgePaddingHigh())
+    if (p > 0)
+      return true;
+  return false;
+}
+
+// The padding value of `pad` if it is a splat and `pad` only adds entries at
+// the edges, the pads that `PadSinkSlicesComm` rewrites; null otherwise.
+static SplatElementsAttr matchSplatEdgePad(stablehlo::PadOp pad) {
+  for (int64_t p : pad.getInteriorPadding())
+    if (p != 0)
+      return {};
+  for (int64_t p : pad.getEdgePaddingLow())
+    if (p < 0)
+      return {};
+  for (int64_t p : pad.getEdgePaddingHigh())
+    if (p < 0)
+      return {};
+  return getSplatConstant(pad.getPaddingValue());
 }
 
 // What a computation communicates: its collectives, and the elements they
@@ -5875,6 +5936,7 @@ struct DUSSinkSlicesComm
     // The DUS being rewritten.
     Operation *anchor;
     OptimizeCommBlockOrder *blockOrder;
+    int maxExtraPercent;
     SmallVector<Operation *> created;
     DenseSet<Operation *> createdSet;
     llvm::MapVector<std::tuple<Value, int64_t, int64_t, int64_t>, Value> cache;
@@ -5918,8 +5980,9 @@ struct DUSSinkSlicesComm
     }
 
     Widener(PatternRewriter &rewriter, Operation *anchor,
-            OptimizeCommBlockOrder *blockOrder)
-        : rewriter(rewriter), anchor(anchor), blockOrder(blockOrder) {
+            OptimizeCommBlockOrder *blockOrder, int maxExtraPercent)
+        : rewriter(rewriter), anchor(anchor), blockOrder(blockOrder),
+          maxExtraPercent(maxExtraPercent) {
       assert(blockOrder && "Widener requires OptimizeCommBlockOrder");
     }
 
@@ -6786,6 +6849,94 @@ struct DUSSinkSlicesComm
       return false;
     }
 
+    // Adds to `cost` what it costs to hand the users of `v` outside the chain
+    // the slice of `wide` at offset `lo` along `dim`, as `sinkOtherUses` does.
+    //
+    // That redirect slice is a read of `wide` where it stays in the program:
+    // for a user after the anchor, which has been visited, and for a pad that
+    // is not a pending `PadSinkSlicesComm` anchor, which keeps reading it. Any
+    // other user before the anchor is taken to be the update of an anchor yet
+    // to be sunk (for pending pads, that the later sink succeeds is an
+    // assumption).
+    //
+    // Where XLA's algebraic simplifier runs before the SPMD partitioner (such
+    // as GPU and TPU pipelines), it folds unit-strided `slice` users of `v`
+    // directly onto `wide`, while positive-padding `pad` users remain on the
+    // redirected slice (lowered to a `dynamic-slice` or `copy` on a sharded
+    // dim). Because `ResolveWindow` in XLA's `collective_permute_cse.cc` joins
+    // halos only through static unit-strided slices of one root, on each side
+    // where a pad and a folded slice both move rows and the redirect slice
+    // itself does not already pay for an exchange on `wide` from that side,
+    // they exchange halos separately (+1 collective). Only `pad` users are
+    // tracked here as readers that stay (other communicating readers such as a
+    // DUS update or rotation are not modeled), and only the extra collective
+    // count is charged (not extra rows) so one additional halo row in an
+    // existing exchange does not block a rewrite that saves a collective.
+    void addRedirectCost(CommCost &cost, Value v, Value wide, int64_t dim,
+                         int64_t lo,
+                         const SetVector<Operation *> &narrowOps) const {
+      auto vTy = cast<RankedTensorType>(v.getType());
+      int64_t vExtent = vTy.getDimSize(dim);
+      int64_t wideExtent =
+          cast<RankedTensorType>(wide.getType()).getDimSize(dim);
+      int64_t devices = 1;
+      if (sdy::TensorShardingAttr sharding = getEffectiveSharding(v))
+        devices = getNumDevicesAlongDimension(sharding, dim, anchor);
+      bool redirectStays = false;
+      // What the folded slices of `v` read from `wide`, and what the pads of
+      // `v` read from `v`.
+      ReadHalo wideSlices, pads;
+      for (Operation *user : v.getUsers()) {
+        if (user == anchor || createdSet.contains(user) ||
+            narrowOps.contains(user))
+          continue;
+        bool beforeAnchor = user->getBlock() == anchor->getBlock() &&
+                            isBeforeInBlock(user, anchor);
+        redirectStays |= !beforeAnchor;
+        if (auto slice = dyn_cast<stablehlo::SliceOp>(user)) {
+          // XLA folds a slice of a slice only if neither has a stride.
+          if (!slice.getType().hasStaticShape() ||
+              !isUnitStrided(slice.getStrides()))
+            continue;
+          int64_t extent = slice.getType().getDimSize(dim);
+          int64_t start = slice.getStartIndices()[dim];
+          wideSlices = maxHalo(wideSlices, readHaloRows(wideExtent, extent,
+                                                        lo + start, devices));
+        } else if (auto pad = dyn_cast<stablehlo::PadOp>(user)) {
+          if (!hasPositivePadding(pad))
+            continue;
+          // Anchors are visited bottom-up: a pad before `anchor` that
+          // `PadSinkSlicesComm` matches is assumed to become a select.
+          if (beforeAnchor && isPadSinkSlicesAnchor(pad, maxExtraPercent))
+            continue;
+          redirectStays = true;
+          if (!pad.getType().hasStaticShape() ||
+              pad.getInteriorPadding()[dim] != 0)
+            continue;
+          pads = maxHalo(pads,
+                         readHaloRows(vExtent, pad.getType().getDimSize(dim),
+                                      -pad.getEdgePaddingLow()[dim], devices));
+        }
+      }
+      if (!redirectStays)
+        return;
+      addReadCost(cost, anchor, wide, dim, vExtent, lo);
+      if (devices <= 1 || vTy.getNumElements() == 0)
+        return;
+      ReadHalo redirect = readHaloRows(wideExtent, vExtent, lo, devices);
+      int64_t collectives = 0;
+      if (pads.fromLower > 0 && wideSlices.fromLower > 0 &&
+          redirect.fromLower == 0)
+        collectives++;
+      if (pads.fromHigher > 0 && wideSlices.fromHigher > 0 &&
+          redirect.fromHigher == 0)
+        collectives++;
+      // `sinkOtherUses` leaves the users of a constant expression alone.
+      if (collectives == 0 || isConstantExpression(v))
+        return;
+      cost.collectives += collectives;
+    }
+
     // Whether the update communicates no more wide than narrow: neither in
     // more collectives nor in more elements. The anchor and the widened ops
     // that the rewrite removes are compared with the ops that widening them
@@ -6803,9 +6954,9 @@ struct DUSSinkSlicesComm
     // stays in the program and is charged on the wide side. Users before the
     // anchor are excluded from both checks: anchors are visited bottom-up, so
     // a user before it is, as a rule, the update of an anchor yet to be sunk.
-    // An op that was created counts also where it was widened again along
-    // another dimension and is dead by now, which errs on the side of leaving
-    // the update alone.
+    // A pad is the exception (see `addRedirectCost`). An op that was created
+    // counts also where it was widened again along another dimension and is
+    // dead by now, which errs on the side of leaving the update alone.
     bool communicatesNoMore() const {
       SetVector<Operation *> narrowOps;
       DenseSet<Value> redirected;
@@ -6841,19 +6992,15 @@ struct DUSSinkSlicesComm
           addCommCost(narrowCost, op);
       for (Operation *op : created)
         addCommCost(wideCost, op);
-      // A user after the anchor has been visited and keeps reading a narrow
-      // value: `sinkOtherUses` hands it a slice of the wide version, a read
-      // of its own. It is counted per widening of the value, along the
-      // dimension of that widening: the read that the slice of the widest
-      // version makes along a later dimension is not counted, and a value
-      // widened at two windows is counted twice.
+      // A user that keeps reading a narrow value is handed a slice of the wide
+      // version by `sinkOtherUses`. That is counted per widening of the value,
+      // along the dimension of that widening: the read that the slice of the
+      // widest version makes along a later dimension is not counted, and a
+      // value widened at two windows is counted twice.
       for (const auto &[key, wide] : cache) {
         auto [v, dim, lo, hi] = key;
-        if (!containsNarrow(v, wide, lo, hi) || !getEffectiveSharding(wide))
-          continue;
-        if (hasUserAfterAnchor(v, narrowOps))
-          addReadCost(wideCost, anchor, wide, dim,
-                      cast<RankedTensorType>(v.getType()).getDimSize(dim), lo);
+        if (containsNarrow(v, wide, lo, hi) && getEffectiveSharding(wide))
+          addRedirectCost(wideCost, v, wide, dim, lo, narrowOps);
       }
       return wideCost.collectives <= narrowCost.collectives &&
              wideCost.elements <= narrowCost.elements;
@@ -6961,6 +7108,57 @@ struct DUSSinkSlicesComm
            (int64_t)maxExtraPercent * narrowSize;
   }
 
+  // Matches a `stablehlo.pad` that `PadSinkSlicesComm` is statically eligible
+  // to rewrite (before attempting `sinkUpdate`), populating `sharding`,
+  // `splat`, `operandSplat`, and `dims`.
+  static bool matchPadSinkSlicesAnchor(stablehlo::PadOp pad,
+                                       int maxExtraPercent,
+                                       sdy::TensorShardingAttr &sharding,
+                                       SplatElementsAttr &splat,
+                                       SplatElementsAttr &operandSplat,
+                                       SmallVectorImpl<int64_t> &dims) {
+    if (pad->getParentOfType<sdy::ManualComputationOp>())
+      return false;
+    sharding = mlir::sdy::getSharding(pad);
+    if (!sharding)
+      return false;
+    splat = matchSplatEdgePad(pad);
+    if (!splat)
+      return false;
+    auto ty = pad.getType();
+    auto updTy = pad.getOperand().getType();
+    if (!ty.hasStaticShape() || !updTy.hasStaticShape())
+      return false;
+    // A wider splat is no more work than a narrow one: the bound on the extra
+    // work is for an operand that has to be computed.
+    operandSplat = getSplatConstant(pad.getOperand());
+    dims.clear();
+    bool withinBound =
+        narrowShardedDims(pad, ty, updTy, sharding, maxExtraPercent, dims);
+    if (dims.empty() || (!withinBound && !operandSplat))
+      return false;
+    if (!operandSplat) {
+      // A pad of any other constant has nothing to sink, and neither has a pad
+      // of a slice of one. The widener widens a non-splat constant by padding
+      // it, and shifts one by slicing and padding it: sinking either would
+      // build this pad again, forever.
+      Value operand = pad.getOperand();
+      while (auto operandSlice = operand.getDefiningOp<stablehlo::SliceOp>())
+        operand = operandSlice.getOperand();
+      if (isConstantValue(operand))
+        return false;
+    }
+    return true;
+  }
+
+  static bool isPadSinkSlicesAnchor(stablehlo::PadOp pad, int maxExtraPercent) {
+    sdy::TensorShardingAttr sharding;
+    SplatElementsAttr splat, operandSplat;
+    SmallVector<int64_t> dims;
+    return matchPadSinkSlicesAnchor(pad, maxExtraPercent, sharding, splat,
+                                    operandSplat, dims);
+  }
+
   // Widens `update`, written at `starts` into a value of type `ty` by
   // `anchor`, along `dims`, and returns the slice of the wide value at the
   // window; null when the update cannot be widened, or would communicate
@@ -6968,9 +7166,10 @@ struct DUSSinkSlicesComm
   static Value sinkUpdate(Operation *anchor, Value update, RankedTensorType ty,
                           ArrayRef<int64_t> starts, ArrayRef<int64_t> dims,
                           PatternRewriter &rewriter,
-                          OptimizeCommBlockOrder *blockOrder) {
+                          OptimizeCommBlockOrder *blockOrder,
+                          int maxExtraPercent) {
     auto updTy = cast<RankedTensorType>(update.getType());
-    Widener widener(rewriter, anchor, blockOrder);
+    Widener widener(rewriter, anchor, blockOrder, maxExtraPercent);
     Value wide = update;
     for (int64_t d : dims) {
       wide = widener.widen(wide, d, starts[d],
@@ -7016,7 +7215,7 @@ struct DUSSinkSlicesComm
         isConstantValue(dus.getUpdate()))
       return failure();
     Value update = sinkUpdate(dus, dus.getUpdate(), ty, starts, dims, rewriter,
-                              blockOrder);
+                              blockOrder, maxExtraPercent);
     if (!update)
       return failure();
     rewriter.modifyOpInPlace(dus,
@@ -7077,33 +7276,15 @@ struct PadSinkSlicesComm : public OpRewritePattern<stablehlo::PadOp> {
 
   LogicalResult matchAndRewrite(stablehlo::PadOp pad,
                                 PatternRewriter &rewriter) const override {
-    if (pad->getParentOfType<sdy::ManualComputationOp>())
-      return failure();
-    auto sharding = mlir::sdy::getSharding(pad);
-    if (!sharding)
-      return failure();
-    if (llvm::any_of(pad.getInteriorPadding(),
-                     [](int64_t p) { return p != 0; }) ||
-        llvm::any_of(pad.getEdgePaddingLow(),
-                     [](int64_t p) { return p < 0; }) ||
-        llvm::any_of(pad.getEdgePaddingHigh(), [](int64_t p) { return p < 0; }))
-      return failure();
-    SplatElementsAttr splat = getSplatConstant(pad.getPaddingValue());
-    if (!splat)
+    sdy::TensorShardingAttr sharding;
+    SplatElementsAttr splat, operandSplat;
+    SmallVector<int64_t> dims;
+    if (!DUSSinkSlicesComm::matchPadSinkSlicesAnchor(
+            pad, maxExtraPercent, sharding, splat, operandSplat, dims))
       return failure();
     auto ty = pad.getType();
     auto updTy = pad.getOperand().getType();
-    if (!ty.hasStaticShape() || !updTy.hasStaticShape())
-      return failure();
-    // A wider splat is no more work than a narrow one: the bound on the extra
-    // work is for an operand that has to be computed.
-    SplatElementsAttr operandSplat = getSplatConstant(pad.getOperand());
     SmallVector<int64_t> starts(pad.getEdgePaddingLow());
-    SmallVector<int64_t> dims;
-    bool withinBound = DUSSinkSlicesComm::narrowShardedDims(
-        pad, ty, updTy, sharding, maxExtraPercent, dims);
-    if (dims.empty() || (!withinBound && !operandSplat))
-      return failure();
     auto loc = pad.getLoc();
     // The wide value, at the pad's extent along the sharded dimensions and
     // the operand's along the others, and the slice of it that stands for the
@@ -7122,17 +7303,9 @@ struct PadSinkSlicesComm : public OpRewritePattern<stablehlo::PadOp> {
       sdy::setSharding(wide, sharding);
       wide = blockOrder->deduplicateZeroOperandOp(wide, rewriter);
     } else {
-      // A pad of any other constant has nothing to sink, and neither has a
-      // pad of a slice of one. The widener widens a non-splat constant by
-      // padding it, and shifts one by slicing and padding it: sinking either
-      // would build this pad again, forever.
-      Value operand = pad.getOperand();
-      while (auto operandSlice = operand.getDefiningOp<stablehlo::SliceOp>())
-        operand = operandSlice.getOperand();
-      if (DUSSinkSlicesComm::isConstantValue(operand))
-        return failure();
-      Value update = DUSSinkSlicesComm::sinkUpdate(
-          pad, pad.getOperand(), ty, starts, dims, rewriter, blockOrder);
+      Value update =
+          DUSSinkSlicesComm::sinkUpdate(pad, pad.getOperand(), ty, starts, dims,
+                                        rewriter, blockOrder, maxExtraPercent);
       if (!update)
         return failure();
       slice = update.getDefiningOp<stablehlo::SliceOp>();
