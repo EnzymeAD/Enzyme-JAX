@@ -1801,6 +1801,21 @@ struct ExtendToPadCommOptimize : public OpRewritePattern<enzymexla::ExtendOp> {
   }
 };
 
+// Returns the shard that holds all of [start, start + size) along a dimension
+// of size `extent` sharded across `numDevices`, if there is one.
+static std::optional<int64_t>
+singleShardOf(int64_t start, int64_t size, int64_t extent, int64_t numDevices) {
+  int64_t shardSize = llvm::divideCeilSigned(extent, numDevices);
+  int64_t shard = start / shardSize;
+  if ((start + size - 1) / shardSize != shard)
+    return std::nullopt;
+  return shard;
+}
+
+/// Lowers a sharded `extend` to a pad of its operand whose edges are then
+/// overwritten, with `dynamic_update_slice`, by the slices of the operand that
+/// they repeat. Each edge is read and written at constant offsets, picked so
+/// that the read is on the shard that is written to where possible.
 struct ExtendToPadCommOptimize2 : public OpRewritePattern<enzymexla::ExtendOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -1830,64 +1845,77 @@ struct ExtendToPadCommOptimize2 : public OpRewritePattern<enzymexla::ExtendOp> {
           "numDevicesAlongDimension == 1. Communication is already optimized.");
     }
 
+    RankedTensorType operandType = extend.getOperand().getType();
+    if (!operandType.hasStaticShape())
+      return rewriter.notifyMatchFailure(extend,
+                                         "Expected static ranked tensor type.");
+    int64_t operandSize = operandType.getDimSize(extendDimension);
+    int64_t lhs = extend.getLhs();
+    int64_t rhs = extend.getRhs();
+    if (lhs > operandSize || rhs > operandSize)
+      return rewriter.notifyMatchFailure(extend,
+                                         "Edge is wider than the operand.");
+    int64_t resultSize = operandSize + lhs + rhs;
+
+    Location loc = extend.getLoc();
+    Value padded =
+        padWithUndefinedValueInDim(rewriter, loc, extend.getOperand(),
+                                   extendSharding, extendDimension, lhs, rhs);
+    Value current = padded;
+
+    unsigned indexWidth = llvm::isInt<32>(resultSize) ? 32 : 64;
+    auto indexType =
+        RankedTensorType::get({}, rewriter.getIntegerType(indexWidth));
+    Value zero = stablehlo::ConstantOp::create(rewriter, loc,
+                                               rewriter.getZeroAttr(indexType));
     SmallVector<int64_t> strides(ndims, 1);
 
-    auto paddedExtendOp = padWithUndefinedValueInDim(
-        rewriter, extend.getLoc(), extend.getOperand(), extendSharding,
-        extendDimension, extend.getLhs(), extend.getRhs());
-    Value current = paddedExtendOp;
+    // Overwrite [offset, offset + size) of `current` with [start, start + size)
+    // of the operand along the extended dimension for each non-empty edge.
+    struct EdgeSpec {
+      int64_t start;
+      int64_t size;
+      int64_t offset;
+    };
+    for (EdgeSpec edgeSpec :
+         {EdgeSpec{/*start=*/0, lhs, /*offset=*/0},
+          EdgeSpec{operandSize - rhs, rhs, operandSize + lhs}}) {
+      if (edgeSpec.size == 0)
+        continue;
+      // `padded` holds the operand `lhs` further along and is sharded like the
+      // result. Read the edge from it when that, unlike reading from the
+      // operand, stays on the shard that is written to.
+      Value source = extend.getOperand();
+      int64_t start = edgeSpec.start;
+      std::optional<int64_t> target = singleShardOf(
+          edgeSpec.offset, edgeSpec.size, resultSize, numDevicesAlongDimension);
+      if (target &&
+          singleShardOf(start, edgeSpec.size, operandSize,
+                        numDevicesAlongDimension) != target &&
+          singleShardOf(start + lhs, edgeSpec.size, resultSize,
+                        numDevicesAlongDimension) == target) {
+        source = padded;
+        start += lhs;
+      }
+      SmallVector<int64_t> starts(ndims, 0);
+      SmallVector<int64_t> limits(
+          cast<RankedTensorType>(source.getType()).getShape());
+      starts[extendDimension] = start;
+      limits[extendDimension] = start + edgeSpec.size;
+      auto edge = stablehlo::SliceOp::create(rewriter, loc, source, starts,
+                                             limits, strides);
+      sdy::setSharding(edge, extendSharding);
 
-    auto iota = stablehlo::IotaOp::create(
-        rewriter, extend.getLoc(),
-        RankedTensorType::get(
-            cast<RankedTensorType>(paddedExtendOp.getType()).getShape(),
-            rewriter.getI32Type()),
-        extendDimension);
-    sdy::setSharding(iota, extendSharding);
-
-    if (extend.getLhs() != 0) {
-      auto paddedLeftSliceOp = padWithUndefinedValueInDim(
-          rewriter, extend.getLoc(), extend.getOperand(), extendSharding,
-          extendDimension, 0, extend.getLhs() + extend.getRhs());
-
-      Value lhsValue = stablehlo::ConstantOp::create(
-          rewriter, extend.getLoc(),
-          SplatElementsAttr::get(iota.getType(),
-                                 rewriter.getI32IntegerAttr(extend.getLhs())));
-
-      auto cond = stablehlo::CompareOp::create(
-          rewriter, extend.getLoc(), iota, lhsValue,
-          stablehlo::ComparisonDirection::LT);
-      sdy::setSharding(cond, extendSharding);
-
-      auto selOp = stablehlo::SelectOp::create(rewriter, extend.getLoc(), cond,
-                                               paddedLeftSliceOp, current);
-      sdy::setSharding(selOp, extendSharding);
-      current = selOp;
-    }
-
-    if (extend.getRhs() != 0) {
-      auto paddedRightSliceOp = padWithUndefinedValueInDim(
-          rewriter, extend.getLoc(), extend.getOperand(), extendSharding,
-          extendDimension, extend.getLhs() + extend.getRhs(), 0);
-
-      Value rhsValue = stablehlo::ConstantOp::create(
-          rewriter, extend.getLoc(),
-          SplatElementsAttr::get(
-              iota.getType(),
-              rewriter.getI32IntegerAttr(
-                  extend.getOperand().getType().getShape()[extendDimension] +
-                  extend.getLhs())));
-
-      auto cond = stablehlo::CompareOp::create(
-          rewriter, extend.getLoc(), iota, rhsValue,
-          stablehlo::ComparisonDirection::LT);
-      sdy::setSharding(cond, extendSharding);
-
-      auto selOp = stablehlo::SelectOp::create(rewriter, extend.getLoc(), cond,
-                                               current, paddedRightSliceOp);
-      sdy::setSharding(selOp, extendSharding);
-      current = selOp;
+      SmallVector<Value> offsets(ndims, zero);
+      if (edgeSpec.offset != 0) {
+        offsets[extendDimension] = stablehlo::ConstantOp::create(
+            rewriter, loc, indexType,
+            cast<ElementsAttr>(makeAttr(indexType, edgeSpec.offset)));
+      }
+      auto update = stablehlo::DynamicUpdateSliceOp::create(
+          rewriter, loc, current, edge, offsets);
+      sdy::setSharding(update, extendSharding);
+      current = update;
     }
 
     rewriter.replaceOp(extend, current);
