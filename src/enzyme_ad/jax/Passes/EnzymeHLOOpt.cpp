@@ -37326,6 +37326,72 @@ struct ShrinkWrap final
   }
 };
 
+/// A slice of an `enzymexla.wrap` that spans the operand's extent `n` along the
+/// wrap dimension reads the operand rotated:
+/// `slice(wrap(x, lhs, rhs), [s, s + n))` is `rotate(x, s - lhs)`. When every
+/// user of the wrap is such a slice, each one reads its rotation of the operand
+/// and the wrap goes away. Kept, the wrap is one halo exchange and each slice
+/// of it one more, as the shards of the wrapped value do not line up with those
+/// of its slices; the rotations are a single exchange once
+/// `recognize_multirotate` has grouped them.
+///
+/// Emits `enzymexla.rotate` ops and leaves grouping to post-Shardy
+/// `recognize_multirotate` (which produces the same multi_rotate without
+/// duplicating grouping logic here).
+struct WrapSlicesToRotate final
+    : CheckedOpRewritePattern<enzymexla::WrapOp, WrapSlicesToRotate> {
+  using CheckedOpRewritePattern::CheckedOpRewritePattern;
+
+  LogicalResult matchAndRewriteImpl(enzymexla::WrapOp wrap,
+                                    PatternRewriter &rewriter) const {
+    Value operand = wrap.getOperand();
+    int64_t dim = wrap.getDimension();
+    int64_t lhs = wrap.getLhs();
+    int64_t size = cast<RankedTensorType>(operand.getType()).getDimSize(dim);
+    // An empty extent has no rotation (and a dynamic one no such slice).
+    if (size <= 0)
+      return failure();
+
+    SmallVector<stablehlo::SliceOp> slices;
+    for (Operation *user : wrap->getUsers()) {
+      auto slice = dyn_cast<stablehlo::SliceOp>(user);
+      if (!slice ||
+          slice.getLimitIndices()[dim] - slice.getStartIndices()[dim] != size)
+        return failure();
+      slices.push_back(slice);
+    }
+    if (slices.empty())
+      return failure();
+
+    auto sharding = sdy::getShardingPerValue(wrap);
+    for (stablehlo::SliceOp slice : slices) {
+      SmallVector<int64_t> starts(slice.getStartIndices());
+      SmallVector<int64_t> limits(slice.getLimitIndices());
+      // `lhs <= size` (WrapOp::verify), so the dividend is not negative.
+      int64_t amount = (starts[dim] - lhs + size) % size;
+      Value rotated = operand;
+      if (amount != 0) {
+        rewriter.setInsertionPoint(slice);
+        auto rotate = enzymexla::RotateOp::create(
+            rewriter, slice.getLoc(), operand, static_cast<int32_t>(amount),
+            static_cast<int32_t>(dim));
+        if (sharding)
+          sdy::setShardings(rotate, sharding);
+        rotated = rotate.getResult();
+      }
+      starts[dim] = 0;
+      limits[dim] = size;
+      rewriter.startOpModification(slice);
+      slice.getOperandMutable().assign(rotated);
+      slice.setStartIndices(starts);
+      slice.setLimitIndices(limits);
+      rewriter.finalizeOpModification(slice);
+    }
+    rewriter.eraseOp(wrap);
+    return success();
+  }
+};
+
 // transpose(wrap) -> wrap(transpose)
 struct TransposeWrap final
     : CheckedOpRewritePattern<stablehlo::TransposeOp, TransposeWrap> {
@@ -51515,7 +51581,7 @@ struct EnzymeHLOOptPass
 
     if (passses & (2048 * 256)) {
       patterns.add<RecognizeRotate, RecognizeWrap, RecognizeExtend,
-                   RecognizeUpdateWithoutCorners>(context);
+                   WrapSlicesToRotate, RecognizeUpdateWithoutCorners>(context);
     }
 
     if (passses & (2048 * 512)) {
