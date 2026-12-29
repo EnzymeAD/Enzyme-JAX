@@ -3348,6 +3348,35 @@ static LogicalResult removeSavedOutputStores(tt::FuncOp fn,
   return success();
 }
 
+// A dot JVP updating two loop carries often ends with
+//   t = dot(dA, B, dC),  dD = dot(A, dB, t),  D = dot(A, B, C).
+// Put D first so B dies at t, before the second tangent product. Keep
+// the order of accumulation within dD. Adjacency and the single uses
+// of t and dD rule out a dependency of D on either operation.
+struct SchedulePrimalDot : OpRewritePattern<tt::DotOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tt::DotOp dot,
+                                PatternRewriter &b) const override {
+    if (!dot->hasOneUse())
+      return failure();
+    auto yield = dyn_cast<scf::YieldOp>(*dot->user_begin());
+    auto last = dyn_cast_or_null<tt::DotOp>(dot->getPrevNode());
+    if (!yield || !isa<scf::ForOp, scf::WhileOp>(yield->getParentOp()) ||
+        !last || !last->hasOneUse() || *last->user_begin() != yield ||
+        last.getA() != dot.getA())
+      return failure();
+    auto first = last.getC().getDefiningOp<tt::DotOp>();
+    if (!first || first != last->getPrevNode() || !first->hasOneUse() ||
+        first.getB() != dot.getB() ||
+        !llvm::hasNItems(dot.getA().getUses(), 2) ||
+        !llvm::hasNItems(dot.getB().getUses(), 2))
+      return failure();
+    b.moveOpBefore(dot, first);
+    return success();
+  }
+};
+
 static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                             tt::FuncOp fn,
                                             const Options &options) {
@@ -3364,7 +3393,7 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
     patterns.add<RecomposeIndex>(patterns.getContext(), fn, options);
   if (options.function.empty())
     patterns.add<PromoteTrivialLoop>(patterns.getContext());
-  patterns.add<CanonicalizePointerInduction, ReduceLoopRows>(
+  patterns.add<CanonicalizePointerInduction, ReduceLoopRows, SchedulePrimalDot>(
       patterns.getContext());
   if (options.foldExpandedSum)
     enzyme::addFoldExpandedSum(patterns);
