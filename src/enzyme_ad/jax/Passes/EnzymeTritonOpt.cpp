@@ -566,11 +566,11 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
                       ArrayRef<int64_t> gradientArgs, ArrayRef<int64_t> grid,
                       ArrayRef<int64_t> constants, ArrayRef<int64_t> zeroedArgs,
                       bool fp32AtomicFtz, bool cudaAtomicAdd,
-                      PatternBenefit benefit)
+                      PatternBenefit benefit, ArrayRef<int64_t> noaliasArgs)
       : OpRewritePattern(ctx, benefit), function(function),
         gradients(gradientArgs), zeroedArgs(zeroedArgs), grid(grid),
-        constants(constants), fp32AtomicFtz(fp32AtomicFtz),
-        cudaAtomicAdd(cudaAtomicAdd) {}
+        constants(constants), noaliasArgs(noaliasArgs),
+        fp32AtomicFtz(fp32AtomicFtz), cudaAtomicAdd(cudaAtomicAdd) {}
 
   LogicalResult matchAndRewrite(tt::AtomicRMWOp op,
                                 PatternRewriter &rewriter) const override {
@@ -689,14 +689,20 @@ private:
     });
   }
 
-  // Non-gradient arguments may alias each other. Only reuse a coefficient
-  // across programs when no writer can modify its allocation.
-  bool readOnlyPrimals(Block *entry) const {
-    for (auto arg : entry->getArguments())
-      if (isa<tt::PointerType>(arg.getType()) &&
-          !llvm::is_contained(gradients, arg.getArgNumber()) &&
-          findInvalidUse<tt::LoadOp>(arg))
+  // A coefficient must be immutable across programs. A disjoint write-only
+  // output cannot supply or alias a coefficient, even before saved output
+  // stores are removed. A read/write argument still blocks the gather.
+  bool immutablePrimalLoads(Block *entry) const {
+    for (auto arg : entry->getArguments()) {
+      int64_t index = arg.getArgNumber();
+      if (!isa<tt::PointerType>(arg.getType()) ||
+          llvm::is_contained(gradients, index) ||
+          !findInvalidUse<tt::LoadOp>(arg))
+        continue;
+      if (!llvm::is_contained(noaliasArgs, index) ||
+          findInvalidUse<tt::StoreOp>(arg))
         return false;
+    }
     return true;
   }
 
@@ -739,7 +745,8 @@ private:
     }
     if (src == dst || !llvm::is_contained(gradients, src.getArgNumber()) ||
         llvm::is_contained(gradients, weight.getArgNumber()) ||
-        findInvalidUse<tt::LoadOp>(src) || !readOnlyPrimals(dst.getOwner()))
+        findInvalidUse<tt::LoadOp>(src) ||
+        !immutablePrimalLoads(dst.getOwner()))
       return failure();
     auto plan = enzyme::getTritonSegmentShift(
         home, site, seed, factor, dst, src, weight,
@@ -907,7 +914,7 @@ private:
 
     if (llvm::any_of(gathers,
                      [](const Gather &g) { return bool(g.product); }) &&
-        !readOnlyPrimals(dst.getOwner()))
+        !immutablePrimalLoads(dst.getOwner()))
       return failure();
 
     auto last = updates.back();
@@ -1434,7 +1441,8 @@ private:
   }
 
   std::string function;
-  SmallVector<int64_t> gradients, zeroedArgs, widthArgs, grid, constants;
+  SmallVector<int64_t> gradients, zeroedArgs, widthArgs, grid, constants,
+      noaliasArgs;
   int64_t rowWidth = 0, columnTiles = 0;
   bool fp32AtomicFtz, cudaAtomicAdd;
 };
@@ -2549,7 +2557,8 @@ void addRemoveTritonAtomics(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> gradientGrid,
                             ArrayRef<int64_t> gradientConstants,
                             ArrayRef<int64_t> zeroedArgs, bool fp32AtomicFtz,
-                            bool cudaAtomicAdd, PatternBenefit benefit) {
+                            bool cudaAtomicAdd, PatternBenefit benefit,
+                            ArrayRef<int64_t> noaliasArgs) {
   if (gradientGrid.size() == 3)
     for (auto [axis, bound] : llvm::enumerate(gradientGrid))
       if (bound == 1)
@@ -2557,7 +2566,8 @@ void addRemoveTritonAtomics(RewritePatternSet &patterns, StringRef function,
                         benefit);
   patterns.add<RemoveTritonAtomics>(
       patterns.getContext(), function, gradientArgs, gradientGrid,
-      gradientConstants, zeroedArgs, fp32AtomicFtz, cudaAtomicAdd, benefit);
+      gradientConstants, zeroedArgs, fp32AtomicFtz, cudaAtomicAdd, benefit,
+      noaliasArgs);
 }
 void addReplayImmutableLoad(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> readonlyArgs,
@@ -3356,7 +3366,7 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
     enzyme::addRemoveTritonAtomics(
         patterns, fn.getName(), options.gradientArgs, options.gradientGrid,
         options.gradientConstants, options.zeroedArgs, options.fp32AtomicFtz,
-        options.cudaAtomicAdd);
+        options.cudaAtomicAdd, /*benefit=*/1, options.noaliasArgs);
   }
   // One kernel may use runtime strides for a subset of its gradients.
   // Register both proofs when the launcher supplies both sets of facts.

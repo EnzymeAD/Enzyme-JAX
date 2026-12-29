@@ -13,6 +13,13 @@
 // RUN: sed 's/%%gain = tt.load %%dw/%%gain = tt.load %%dw, %%valid/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=mix gradient-args=0,1 gradient-grid=3,1,1 zeroed-args=0 cuda-atomic-add=true" | FileCheck %s --check-prefix=KEEP
 // RUN: sed 's/%%valid = arith.xori %%first/%%unknown = arith.cmpf oeq, %%zero, %%zero : tensor<8xf32>\n    %%valid = arith.xori %%unknown/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=mix gradient-args=0,1 gradient-grid=3,1,1 zeroed-args=0 cuda-atomic-add=true" | FileCheck %s --check-prefix=KEEP
 
+// A disjoint write-only primal is harmless even while its store is live.
+// Retain atomics for a possible alias or a write to the coefficient itself.
+// RUN: sed '/^    tt.return/i\    tt.store %%out, %%seed : tensor<8x!tt.ptr<bf16>>' %s | enzymexlamlir-opt --enzyme-triton-opt="function=mix gradient-args=0,1 gradient-grid=3,1,1 zeroed-args=0 cuda-atomic-add=true noalias-args=3 saved-output-args=3" | FileCheck %s --check-prefix=GATHER --implicit-check-not=tt.atomic_rmw
+// RUN: sed '/^    tt.return/i\    tt.store %%out, %%seed : tensor<8x!tt.ptr<bf16>>' %s | enzymexlamlir-opt --enzyme-triton-opt="function=mix gradient-args=0,1 gradient-grid=3,1,1 zeroed-args=0 cuda-atomic-add=true noalias-args=3" | FileCheck %s --check-prefix=GATHER --implicit-check-not=tt.atomic_rmw
+// RUN: sed '/^    tt.return/i\    tt.store %%out, %%seed : tensor<8x!tt.ptr<bf16>>' %s | enzymexlamlir-opt --enzyme-triton-opt="function=mix gradient-args=0,1 gradient-grid=3,1,1 zeroed-args=0 cuda-atomic-add=true" | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^    tt.return/i\    tt.store %%dw, %%gain : tensor<8x!tt.ptr<bf16>>' %s | enzymexlamlir-opt --enzyme-triton-opt="function=mix gradient-args=0,1 gradient-grid=3,1,1 zeroed-args=0 cuda-atomic-add=true noalias-args=2" | FileCheck %s --check-prefix=KEEP
+
 // The first segment ends in the middle of the second program. Gather from
 // i+4 only inside a segment and within the runtime launch. Keep separate
 // rounding of the product before adding the contribution at the owner.
@@ -48,7 +55,7 @@
 // KEEP-LABEL: tt.func public @mix(
 // KEEP-COUNT-2: tt.atomic_rmw
 module {
-  tt.func public @mix(%output: !tt.ptr<bf16>, %bar: !tt.ptr<bf16>, %weights: !tt.ptr<bf16>) {
+  tt.func public @mix(%output: !tt.ptr<bf16>, %bar: !tt.ptr<bf16>, %weights: !tt.ptr<bf16>, %result: !tt.ptr<bf16>) {
     %c8 = arith.constant 8 : i32
     %eight = arith.constant dense<8> : tensor<8xi32>
     %width = arith.constant dense<4> : tensor<8xi32>
@@ -71,6 +78,8 @@ module {
     %dx = tt.addptr %x, %i : tensor<8x!tt.ptr<bf16>>, tensor<8xi32>
     %dy = tt.addptr %y, %i : tensor<8x!tt.ptr<bf16>>, tensor<8xi32>
     %dw = tt.addptr %w, %feature : tensor<8x!tt.ptr<bf16>>, tensor<8xi32>
+    %r = tt.splat %result : !tt.ptr<bf16> -> tensor<8x!tt.ptr<bf16>>
+    %out = tt.addptr %r, %i : tensor<8x!tt.ptr<bf16>>, tensor<8xi32>
     %left = tt.addptr %x, %prev : tensor<8x!tt.ptr<bf16>>, tensor<8xi32>
     %seed = tt.load %dy : tensor<8x!tt.ptr<bf16>>
     %gain = tt.load %dw : tensor<8x!tt.ptr<bf16>>
