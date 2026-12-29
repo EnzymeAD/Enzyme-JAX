@@ -2011,6 +2011,12 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     A dot of two promoted inputs can also stay in FP32 through a multiply
     when the scaled result feeds a gradient atomic add.
 
+    After AD, cache-primal-exp can reuse centered exponentials from the
+    forward sweep of a differentiated loop. Two private slots keep the
+    exponential values and the empty-lane predicate in place of the two
+    inputs. Only enable where the reverse sweep can use a strict primal
+    exponential for an equivalent fast-math operation.
+
     After AD, roll-fp32-dots tiles the contraction dimension of large
     IEEE FP32 dots in the named function. Load a slice of each operand
     per iteration and carry the original accumulator through the loop.
@@ -2147,6 +2153,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
            "Simplify widened FP64 RMS normalization after forward AD">,
     Option<"detachAttentionShift", "detach-attention-shift", "bool", "false",
            "Detach cancelling shifts in normalized online attention before forward AD">,
+    Option<"cachePrimalExp", "cache-primal-exp", "bool", "false",
+           "Reuse primal exponentials in private loop tape slots after AD">,
     Option<"rollFP32Dots", "roll-fp32-dots", "bool", "false",
            "Tile large IEEE FP32 dots over the contraction dimension">,
     Option<"expandPaddedDots", "expand-padded-dots", "bool", "false",

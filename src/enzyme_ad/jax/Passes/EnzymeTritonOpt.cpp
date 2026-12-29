@@ -1770,8 +1770,40 @@ static arith::IndexCastUIOp getTapeIndex(Operation *access) {
 } // namespace
 
 namespace mlir::enzyme::triton_detail {
+// For a one-based unit-step loop Enzyme starts the tape at slot zero.
+// Both sweeps visit max(upper, 1)-1 slots. The subtraction of two only
+// executes on iterations where the signed upper bound is at least two.
+static bool visitsOneBasedSlots(memref::AllocOp alloc, scf::ForOp forward,
+                                scf::ForOp reverse, Value write,
+                                arith::SubIOp slot) {
+  auto shifted = [](Value v, scf::ForOp loop) {
+    auto sub = v.getDefiningOp<arith::SubIOp>();
+    return sub && sub.getLhs() == loop.getInductionVar() &&
+           getConstantIntValue(sub.getRhs()) == 1 && !loop.getUnsignedCmp() &&
+           getConstantIntValue(loop.getLowerBound()) == 1 &&
+           getConstantIntValue(loop.getStep()) == 1;
+  };
+  if (alloc.getType().hasStaticShape() ||
+      forward.getUpperBound() != reverse.getUpperBound() ||
+      !forward.getUpperBound().getType().isInteger(32) ||
+      !shifted(write, forward) || !shifted(slot.getRhs(), reverse))
+    return false;
+  auto matchesBound = [&](Value value, int64_t offset) {
+    auto sub = value.getDefiningOp<arith::SubIOp>();
+    if (!sub || getConstantIntValue(sub.getRhs()) != offset)
+      return false;
+    auto upper = sub.getLhs().getDefiningOp<arith::MaxSIOp>();
+    return upper && upper.getLhs() == forward.getUpperBound() &&
+           getConstantIntValue(upper.getRhs()) == 1;
+  };
+  auto size = alloc.getDynamicSizes()[0].getDefiningOp<arith::IndexCastUIOp>();
+  return size && matchesBound(size.getIn(), 1) &&
+         matchesBound(slot.getLhs(), 2);
+}
+
 static std::optional<LoopTape> matchLoopTape(memref::AllocOp alloc,
-                                             bool allowGuards) {
+                                             bool allowGuards,
+                                             bool allowOneBased = false) {
   auto type = alloc.getType();
   if (type.getRank() != 1 || !type.getLayout().isIdentity() ||
       type.getMemorySpace())
@@ -1822,7 +1854,11 @@ static std::optional<LoopTape> matchLoopTape(memref::AllocOp alloc,
   if (!write || !read)
     return std::nullopt;
   auto slot = read.getIn().getDefiningOp<arith::SubIOp>();
-  if (!slot || !visitsAllSlots(alloc, forward, reverse, write.getIn(), slot))
+  if (!slot)
+    return std::nullopt;
+  if (!visitsAllSlots(alloc, forward, reverse, write.getIn(), slot) &&
+      !(allowOneBased &&
+        visitsOneBasedSlots(alloc, forward, reverse, write.getIn(), slot)))
     return std::nullopt;
   return LoopTape{store, load, dealloc, forward, reverse, slot};
 }
@@ -3833,6 +3869,145 @@ struct DropUnreadTape : OpRewritePattern<memref::AllocOp> {
   }
 };
 
+// After detaching a stabilizing shift the backward loop can reproduce
+// two centered exponentials and an empty-row predicate from the same
+// two private slots. Keep the exponentials themselves. Negative infinity
+// cannot be an exponential, so a sentinel in the first slot can encode
+// the predicate without increasing tape size. On that path both arguments
+// were -inf and the two exponentials had identical operands.
+struct SaveCenteredExponentials : OpRewritePattern<arith::MaxNumFOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  struct Pair {
+    arith::SubFOp shift[2];
+    SmallVector<math::ExpOp, 2> exp[2];
+    arith::CmpFOp absent[2];
+    arith::AndIOp empty;
+  };
+
+  static bool matchTerms(arith::MaxNumFOp peak, bool reverse, Pair &pair) {
+    using Flags = arith::FastMathFlags;
+    if (peak.getLhs() == peak.getRhs() || peak.getFastmath() != Flags::none ||
+        (reverse && !llvm::hasNItems(peak->getUses(), 2)))
+      return false;
+    for (auto [i, v] : llvm::enumerate(peak->getOperands())) {
+      if (reverse && !llvm::hasNItems(v.getUses(), 3))
+        return false;
+      for (Operation *op : v.getUsers()) {
+        if (op->getBlock() != peak->getBlock())
+          continue;
+        if (auto sub = dyn_cast<arith::SubFOp>(op);
+            sub && sub.getLhs() == v && sub.getRhs() == peak.getResult() &&
+            !sub.getRoundingmode() && sub.getFastmath() == Flags::none)
+          pair.shift[i] = sub;
+        if (auto cmp = dyn_cast<arith::CmpFOp>(op);
+            cmp && cmp.getPredicate() == arith::CmpFPredicate::OEQ &&
+            cmp.getLhs() == v && matchPattern(cmp.getRhs(), m_NegInfFloat()) &&
+            cmp.getFastmath() == Flags::none)
+          pair.absent[i] = cmp;
+      }
+      auto sub = pair.shift[i];
+      auto cmp = pair.absent[i];
+      if (!sub || !cmp || (reverse && !cmp->hasOneUse()))
+        return false;
+      for (Operation *op : sub->getUsers()) {
+        auto exp = dyn_cast<math::ExpOp>(op);
+        if (!exp || exp->getBlock() != peak->getBlock() ||
+            (exp.getFastmath() != Flags::none &&
+             (!reverse || exp.getFastmath() != Flags::fast)))
+          return false;
+        pair.exp[i].push_back(exp);
+      }
+      if (pair.exp[i].empty())
+        return false;
+    }
+    for (Operation *op : pair.absent[0]->getUsers()) {
+      auto both = dyn_cast<arith::AndIOp>(op);
+      if (both && both.getLhs() == pair.absent[0] &&
+          both.getRhs() == pair.absent[1] &&
+          both->getBlock() == peak->getBlock()) {
+        pair.empty = both;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  LogicalResult matchAndRewrite(arith::MaxNumFOp peak,
+                                PatternRewriter &b) const override {
+    auto type = dyn_cast<RankedTensorType>(peak.getType());
+    if (!type || !type.hasStaticShape() || type.getEncoding() ||
+        !(type.getElementType().isF32() || type.getElementType().isF64()))
+      return failure();
+    // Both arrays are private. Every read must see the pair produced
+    // by the same iteration of the forward sweep.
+    using namespace enzyme::triton_detail;
+    LoopTape pair[2];
+    for (auto [i, v] : llvm::enumerate(peak->getOperands())) {
+      auto *load = v.getDefiningOp();
+      if (!isa_and_nonnull<memref::LoadOp, enzyme::LoadOp>(load) ||
+          load->getBlock() != peak->getBlock())
+        return failure();
+      auto alloc = load->getOperand(0).getDefiningOp<memref::AllocOp>();
+      if (!alloc)
+        return failure();
+      auto access =
+          matchLoopTape(alloc, /*allowGuards=*/false, /*allowOneBased=*/true);
+      if (!access || access->load != load)
+        return failure();
+      pair[i] = *access;
+    }
+    auto &left = pair[0], &right = pair[1];
+    if (left.forward != right.forward || left.reverse != right.reverse)
+      return failure();
+
+    Pair reverse;
+    if (!matchTerms(peak, true, reverse))
+      return failure();
+    Value x = left.store->getOperand(0);
+    Value y = right.store->getOperand(0);
+    for (Operation *user : x.getUsers()) {
+      auto primal = dyn_cast<arith::MaxNumFOp>(user);
+      Pair forward;
+      if (!primal || primal.getLhs() != x || primal.getRhs() != y ||
+          primal->getBlock() != left.forward.getBody() ||
+          !matchTerms(primal, false, forward) ||
+          forward.absent[0].getRhs() != reverse.absent[0].getRhs())
+        continue;
+
+      auto end = left.forward.getBody()->getTerminator();
+      b.setInsertionPoint(end);
+      Value encoded = arith::SelectOp::create(
+          b, primal.getLoc(), forward.empty, forward.absent[0].getRhs(),
+          forward.exp[0].front().getResult());
+      for (auto [i, p] : llvm::enumerate(pair)) {
+        b.moveOpBefore(p.store, end);
+        b.modifyOpInPlace(p.store, [&] {
+          p.store->setOperand(0, i == 0 ? encoded
+                                        : forward.exp[1].front().getResult());
+        });
+      }
+      // The identical comparison constant is available to both sweeps.
+      auto flag = reverse.absent[0];
+      if (!flag->isBeforeInBlock(peak))
+        b.moveOpBefore(flag, peak);
+      b.setInsertionPoint(peak);
+      Value decoded = arith::SelectOp::create(b, peak.getLoc(), flag,
+                                              peak.getRhs(), peak.getLhs());
+      for (auto exp : reverse.exp[0])
+        b.replaceOp(exp, decoded);
+      for (auto exp : reverse.exp[1])
+        b.replaceOp(exp, peak.getRhs());
+      b.replaceOp(reverse.empty, flag.getResult());
+      for (auto shift : reverse.shift)
+        b.eraseOp(shift);
+      b.eraseOp(peak);
+      return success();
+    }
+    return failure();
+  }
+};
+
 // A saved rsqrt is also available to the derivative of rsqrt itself.
 // Enzyme can recompute it from the variance, including from a second
 // tape in a loop. Redirect only uses dominated by the saved result.
@@ -4405,7 +4580,8 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     bool knownAccesses = !options.gradientGrid.empty() &&
                          fn.getBody().hasOneBlock() &&
                          hasOnlyKnownAccesses(fn, /*checkLoads=*/true);
-    if (!options.tensorCoreReduce && !options.rollFP32Dots && !knownAccesses &&
+    if (!options.tensorCoreReduce && !options.rollFP32Dots &&
+        !options.cachePrimalExp && !knownAccesses &&
         options.savedOutputArgs.empty() && !options.lowerSavedValues)
       return success();
     if (knownAccesses)
@@ -4437,6 +4613,8 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
       }
     }
     RewritePatternSet reductions(module.getContext());
+    if (options.cachePrimalExp)
+      reductions.add<SaveCenteredExponentials>(module.getContext());
     if (options.rollFP32Dots)
       enzyme::addRollFP32Dots(reductions);
     if (options.lowerSavedValues)
@@ -4501,6 +4679,9 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
   if (options.scheduleLoopLoads)
     return module.emitError("schedule-loop-loads requires a function name");
 
+  if (options.cachePrimalExp)
+    return module.emitError("cache-primal-exp requires a function name");
+
   if (options.rollFP32Dots)
     return module.emitError("roll-fp32-dots requires a function name");
 
@@ -4558,6 +4739,7 @@ struct EnzymeTritonOptPass final
     options.fp32AtomicFtz = fp32AtomicFtz;
     options.tensorCoreReduce = tensorCoreReduce;
     options.rollFP32Dots = rollFP32Dots;
+    options.cachePrimalExp = cachePrimalExp;
     options.narrowCarriedDotInputs = narrowCarriedDotInputs;
     options.narrowNegatedDotInputs = narrowNegatedDotInputs;
     options.scheduleLoopLoads = scheduleLoopLoads;
