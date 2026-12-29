@@ -2234,11 +2234,9 @@ static bool matchesSoftmax(arith::SubFOp centered, unsigned axis) {
 
 // On finite rows the two paths through m in log(sum(exp(x - m))) + m
 // cancel. The same holds for (target - m) - log(sum(exp(x - m))).
-// An empty partition takes the constant -inf arm. Detach both paths or
-// neither, without changing the guard or reassociating the forward values.
-struct DetachGuardedLogSumExp : OpRewritePattern<arith::SelectOp> {
-  using OpRewritePattern::OpRewritePattern;
-
+// Detach all cancelling uses together. Other uses of the maximum (even
+// in the same iteration) must retain their own derivatives.
+struct LogSumExp {
   struct Normalization {
     Value maximum, empty, peak, terms;
     Value previous;
@@ -2270,23 +2268,28 @@ struct DetachGuardedLogSumExp : OpRewritePattern<arith::SelectOp> {
       total = yield->getOperand(si);
     }
     auto den = total.getDefiningOp<arith::SelectOp>();
-    if (!den || !den->hasOneUse())
-      return std::nullopt;
-    if (prevMax) {
-      auto guard = den.getCondition().getDefiningOp<arith::CmpFOp>();
-      if (!guard || guard.getPredicate() != arith::CmpFPredicate::OEQ ||
-          !((guard.getLhs() == maximum && guard.getRhs() == sentinel) ||
-            (guard.getRhs() == maximum && guard.getLhs() == sentinel)))
+    if (empty) {
+      if (!den || !den->hasOneUse())
         return std::nullopt;
-      empty = guard.getResult();
-    } else if (den.getCondition() != empty) {
+      if (prevMax) {
+        auto guard = den.getCondition().getDefiningOp<arith::CmpFOp>();
+        if (!guard || guard.getPredicate() != arith::CmpFPredicate::OEQ ||
+            !((guard.getLhs() == maximum && guard.getRhs() == sentinel) ||
+              (guard.getRhs() == maximum && guard.getLhs() == sentinel)))
+          return std::nullopt;
+        empty = guard.getResult();
+      } else if (den.getCondition() != empty) {
+        return std::nullopt;
+      }
+    } else if (!prevMax || den) {
+      // Only the unguarded online recurrence uses the sum directly.
       return std::nullopt;
     }
 
-    Value sumValue = den.getFalseValue(), peak = maximum;
+    Value sumValue = den ? den.getFalseValue() : total, peak = maximum;
     arith::MulFOp carry;
     unsigned factor = 0;
-    if (matchPattern(den.getTrueValue(), m_PosZeroFloat())) {
+    if (!den || matchPattern(den.getTrueValue(), m_PosZeroFloat())) {
       // Also recognize a single, already inlined first tile.
       if (!prevMax) {
         prevMax = sentinel;
@@ -2316,25 +2319,12 @@ struct DetachGuardedLogSumExp : OpRewritePattern<arith::SelectOp> {
                          prevMax, carry, factor};
   }
 
-  LogicalResult matchAndRewrite(arith::SelectOp result,
-                                PatternRewriter &rewriter) const override {
-    if (!result.getType().isF32() || !result.getFalseValue().hasOneUse() ||
-        !matchPattern(result.getTrueValue(), m_NegInfFloat()))
-      return failure();
-    Value empty = result.getCondition();
-    auto cond = empty.getDefiningOp<arith::CmpFOp>();
-    if (!cond || cond.getPredicate() != arith::CmpFPredicate::OEQ)
-      return failure();
-    Value maximum = cond.getLhs(), sentinel = cond.getRhs();
-    if (maximum == result.getTrueValue())
-      std::swap(maximum, sentinel);
-    if (sentinel != result.getTrueValue())
-      return failure();
-
+  static LogicalResult detach(PatternRewriter &rewriter, Value active,
+                              Value maximum, Value empty = {},
+                              Value sentinel = {}) {
     Operation *outerShift;
     unsigned m;
     Operation *log;
-    Value active = result.getFalseValue();
     if (auto add = active.getDefiningOp<arith::AddFOp>()) {
       m = add.getLhs() == maximum ? 0 : 1;
       if (add.getRoundingmode() || add.getOperand(m) != maximum)
@@ -2361,26 +2351,32 @@ struct DetachGuardedLogSumExp : OpRewritePattern<arith::SelectOp> {
     auto sum = norm->terms.getDefiningOp<tt::ReduceOp>();
     if (!sum || !sum->hasOneUse() || sum.getNumOperands() != 1)
       return failure();
+    unsigned axis = sum.getAxis();
     auto *exp = sum.getOperand(0).getDefiningOp();
     if (!exp || !exp->hasOneUse() ||
         !(isa<math::LogOp>(log) ? isa<math::ExpOp>(exp)
                                 : isa<math::Exp2Op>(exp)) ||
-        !reduces<arith::AddFOp>(sum, exp->getResult(0), 0) ||
+        !reduces<arith::AddFOp>(sum, exp->getResult(0), axis) ||
         cast<arith::AddFOp>(sum.getRegion().front().front()).getRoundingmode())
       return failure();
     auto centered = exp->getOperand(0).getDefiningOp<arith::SubFOp>();
     if (!centered || !centered->hasOneUse() || centered.getRoundingmode() ||
         !reduces<arith::MaxNumFOp>(norm->peak.getDefiningOp<tt::ReduceOp>(),
-                                   centered.getLhs(), 0))
+                                   centered.getLhs(), axis))
       return failure();
-    auto shift = centered.getRhs().getDefiningOp<tt::SplatOp>();
-    if (!shift)
+    unsigned dim;
+    Value shift = unbroadcast(centered.getRhs(), dim, /*exclusive=*/false);
+    if (!shift || dim != axis)
       return failure();
-    auto safe = shift.getSrc().getDefiningOp<arith::SelectOp>();
-    if (!safe || safe.getCondition() != norm->empty ||
-        safe.getFalseValue() != norm->maximum ||
-        !matchPattern(safe.getTrueValue(), m_PosZeroFloat()))
+    if (norm->empty) {
+      auto safe = shift.getDefiningOp<arith::SelectOp>();
+      if (!safe || safe.getCondition() != norm->empty ||
+          safe.getFalseValue() != norm->maximum ||
+          !matchPattern(safe.getTrueValue(), m_PosZeroFloat()))
+        return failure();
+    } else if (shift != norm->maximum) {
       return failure();
+    }
 
     if (norm->carry) {
       auto *rescale = norm->carry.getOperand(norm->factor).getDefiningOp();
@@ -2388,12 +2384,12 @@ struct DetachGuardedLogSumExp : OpRewritePattern<arith::SelectOp> {
         return failure();
       auto diff = rescale->getOperand(0).getDefiningOp<arith::SubFOp>();
       if (!diff || diff.getRoundingmode() || diff.getLhs() != norm->previous ||
-          diff.getRhs() != safe.getResult())
+          diff.getRhs() != shift)
         return failure();
     }
 
     // A separate use of the maximum or its safe value still needs its AD.
-    auto detach = [&](Operation *op, unsigned operand) {
+    auto stop = [&](Operation *op, unsigned operand) {
       rewriter.setInsertionPoint(op);
       Value v = op->getOperand(operand);
       Value detached = enzyme::IgnoreDerivativesOp::create(
@@ -2401,10 +2397,63 @@ struct DetachGuardedLogSumExp : OpRewritePattern<arith::SelectOp> {
       rewriter.modifyOpInPlace(op, [&] { op->setOperand(operand, detached); });
     };
     if (norm->carry)
-      detach(norm->carry, norm->factor);
-    detach(centered, 1);
-    detach(outerShift, m);
+      stop(norm->carry, norm->factor);
+    stop(centered, 1);
+    stop(outerShift, m);
     return success();
+  }
+};
+
+// Empty partitions take the constant -inf arm.
+struct DetachGuardedLogSumExp : OpRewritePattern<arith::SelectOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::SelectOp result,
+                                PatternRewriter &rewriter) const override {
+    if (!result.getType().isF32() || !result.getFalseValue().hasOneUse() ||
+        !matchPattern(result.getTrueValue(), m_NegInfFloat()))
+      return failure();
+    Value empty = result.getCondition();
+    auto cond = empty.getDefiningOp<arith::CmpFOp>();
+    if (!cond || cond.getPredicate() != arith::CmpFPredicate::OEQ)
+      return failure();
+    Value maximum = cond.getLhs(), sentinel = cond.getRhs();
+    if (maximum == result.getTrueValue())
+      std::swap(maximum, sentinel);
+    if (sentinel != result.getTrueValue())
+      return failure();
+
+    return LogSumExp::detach(rewriter, result.getFalseValue(), maximum, empty,
+                             sentinel);
+  }
+};
+
+// A vector of independent rows can omit the empty-row guards when the
+// first tile has a finite value in every row. Match the log's only user,
+// leaving a separate use of the final maximum active.
+struct DetachOnlineLogSumExp : OpRewritePattern<scf::ForOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(scf::ForOp loop,
+                                PatternRewriter &rewriter) const override {
+    if (loop.getNumResults() != 2)
+      return failure();
+    for (unsigned i = 0; i < 2; ++i) {
+      Value total = loop.getResult(i);
+      auto type = dyn_cast<RankedTensorType>(total.getType());
+      if (!type || type.getRank() != 1 || !type.getElementType().isF32() ||
+          !total.hasOneUse())
+        continue;
+      Operation *log = *total.getUsers().begin();
+      if (!isa<math::LogOp, math::Log2Op>(log) || !log->hasOneUse())
+        continue;
+      Operation *user = *log->user_begin();
+      if (isa<arith::AddFOp, arith::SubFOp>(user) &&
+          succeeded(LogSumExp::detach(rewriter, user->getResult(0),
+                                      loop.getResult(1 - i))))
+        return success();
+    }
+    return failure();
   }
 };
 
@@ -2537,9 +2586,9 @@ void addFoldExpandedSum(RewritePatternSet &patterns, PatternBenefit benefit) {
 }
 void addDetachSoftmaxShift(RewritePatternSet &patterns,
                            PatternBenefit benefit) {
-  patterns
-      .add<DetachSoftmaxShift, DetachGuardedLogSumExp, RecognizeStableSigmoid>(
-          patterns.getContext(), benefit);
+  patterns.add<DetachSoftmaxShift, DetachGuardedLogSumExp,
+               DetachOnlineLogSumExp, RecognizeStableSigmoid>(
+      patterns.getContext(), benefit);
 }
 void addStoreZeroedGradient(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> zeroedArgs,

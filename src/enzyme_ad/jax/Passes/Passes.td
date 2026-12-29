@@ -2029,8 +2029,10 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     detach the cancelling uses of the maximum together. For an online
     normalization starting at (-inf, 0), include the rescaling of the
     previous sum. The partial sums must not escape. Keep the empty-row
-    guards and unrelated uses of the maximum. For FP32 log-softmax
-    (natural or base two), differentiate the normalized result directly.
+    guards and unrelated uses of the maximum. An unguarded row-wise
+    recurrence requires a finite logit per row in the first tile.
+    For FP32 log-softmax (natural or base two), differentiate the normalized
+    result directly.
     For an FP32 sigmoid using a sign test and a bounded exponential
     z = exp(-abs(x)), reuse z and use z / (1 + z)^2 for its derivative.
     This avoids cancellation after the primal rounds to one.
