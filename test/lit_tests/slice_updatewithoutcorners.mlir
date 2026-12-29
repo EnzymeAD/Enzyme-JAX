@@ -37,6 +37,74 @@ func.func @t3(%79: tensor<6x6130x12272xf64>, %336: tensor<6x6130x12272xf64>) -> 
 // CHECK-NEXT:    return %0 : tensor<1x1x12272xf64>
 // CHECK-NEXT:  }
 
+// Slice inside [x1, x2) along dimensionX (extending into y halos) avoids all corners and takes update.
+func.func @t_in_x_only(%base: tensor<6x114x112xf32>, %upd: tensor<6x114x112xf32>) -> tensor<4x114x112xf32> {
+  %u = "enzymexla.update_without_corners"(%base, %upd) <{dimensionX = 0 : i64, dimensionY = 1 : i64, x1 = 1 : i64, x2 = 5 : i64, y1 = 1 : i64, y2 = 113 : i64}> : (tensor<6x114x112xf32>, tensor<6x114x112xf32>) -> tensor<6x114x112xf32>
+  %s = stablehlo.slice %u [1:5, 0:114, 0:112] : (tensor<6x114x112xf32>) -> tensor<4x114x112xf32>
+  return %s : tensor<4x114x112xf32>
+}
+
+// CHECK-LABEL: func.func @t_in_x_only(
+// CHECK-SAME:    %[[BASE:.+]]: tensor<6x114x112xf32>, %[[UPD:.+]]: tensor<6x114x112xf32>)
+// CHECK-NEXT:    %[[S:.+]] = stablehlo.slice %[[UPD]] [1:5, 0:114, 0:112]
+// CHECK-NEXT:    return %[[S]]
+
+// Slice inside [y1, y2) along dimensionY (extending into x halos) avoids all corners and takes update.
+func.func @t_in_y_only(%base: tensor<6x114x112xf32>, %upd: tensor<6x114x112xf32>) -> tensor<1x112x112xf32> {
+  %u = "enzymexla.update_without_corners"(%base, %upd) <{dimensionX = 0 : i64, dimensionY = 1 : i64, x1 = 1 : i64, x2 = 5 : i64, y1 = 1 : i64, y2 = 113 : i64}> : (tensor<6x114x112xf32>, tensor<6x114x112xf32>) -> tensor<6x114x112xf32>
+  %s = stablehlo.slice %u [0:1, 1:113, 0:112] : (tensor<6x114x112xf32>) -> tensor<1x112x112xf32>
+  return %s : tensor<1x112x112xf32>
+}
+
+// CHECK-LABEL: func.func @t_in_y_only(
+// CHECK-SAME:    %[[BASE:.+]]: tensor<6x114x112xf32>, %[[UPD:.+]]: tensor<6x114x112xf32>)
+// CHECK-NEXT:    %[[S:.+]] = stablehlo.slice %[[UPD]] [0:1, 1:113, 0:112]
+// CHECK-NEXT:    return %[[S]]
+
+// Strided slices inside [x1, x2) or strictly inside a corner still rewrite.
+func.func @t_strided(%base: tensor<8x8xf32>, %upd: tensor<8x8xf32>) -> (tensor<2x4xf32>, tensor<1x1xf32>) {
+  %u = "enzymexla.update_without_corners"(%base, %upd) <{dimensionX = 0 : i64, dimensionY = 1 : i64, x1 = 2 : i64, x2 = 6 : i64, y1 = 2 : i64, y2 = 6 : i64}> : (tensor<8x8xf32>, tensor<8x8xf32>) -> tensor<8x8xf32>
+  %s_upd = stablehlo.slice %u [2:6:2, 0:8:2] : (tensor<8x8xf32>) -> tensor<2x4xf32>
+  %s_old = stablehlo.slice %u [0:2:2, 6:8:2] : (tensor<8x8xf32>) -> tensor<1x1xf32>
+  return %s_upd, %s_old : tensor<2x4xf32>, tensor<1x1xf32>
+}
+
+// CHECK-LABEL: func.func @t_strided(
+// CHECK-SAME:    %[[BASE:.+]]: tensor<8x8xf32>, %[[UPD:.+]]: tensor<8x8xf32>)
+// CHECK-NEXT:    %[[SU:.+]] = stablehlo.slice %[[UPD]] [2:6:2, 0:8:2]
+// CHECK-NEXT:    %[[SO:.+]] = stablehlo.slice %[[BASE]] [0:2:2, 6:8:2]
+// CHECK-NEXT:    return %[[SU]], %[[SO]]
+
+// Negative: slice overlaps both a corner and the non-corner region.
+func.func @t_negative_overlap_corner(%base: tensor<6x10xf32>, %upd: tensor<6x10xf32>) -> tensor<2x2xf32> {
+  %u = "enzymexla.update_without_corners"(%base, %upd) <{dimensionX = 0 : i64, dimensionY = 1 : i64, x1 = 1 : i64, x2 = 5 : i64, y1 = 1 : i64, y2 = 9 : i64}> : (tensor<6x10xf32>, tensor<6x10xf32>) -> tensor<6x10xf32>
+  %s = stablehlo.slice %u [0:2, 0:2] : (tensor<6x10xf32>) -> tensor<2x2xf32>
+  return %s : tensor<2x2xf32>
+}
+
+// CHECK-LABEL: func.func @t_negative_overlap_corner(
+// CHECK-NEXT:    %[[U:.+]] = "enzymexla.update_without_corners"
+// CHECK-NEXT:    %[[S:.+]] = stablehlo.slice %[[U]] [0:2, 0:2]
+// CHECK-NEXT:    return %[[S]]
+
+// Negative: mismatched sdy.sharding prevents bypassing update_without_corners.
+sdy.mesh @slice_mesh = <["x"=2, "y"=2]>
+func.func @t_negative_sharding_mismatch(
+    %base: tensor<6x10xf32> {sdy.sharding = #sdy.sharding<@slice_mesh, [{"x"}, {}]>},
+    %upd: tensor<6x10xf32> {sdy.sharding = #sdy.sharding<@slice_mesh, [{"x"}, {}]>})
+    -> (tensor<4x10xf32>, tensor<1x1xf32>) {
+  %u = "enzymexla.update_without_corners"(%base, %upd) <{dimensionX = 0 : i64, dimensionY = 1 : i64, x1 = 1 : i64, x2 = 5 : i64, y1 = 1 : i64, y2 = 9 : i64}> {sdy.sharding = #sdy.sharding_per_value<[<@slice_mesh, [{"x"}, {"y"}]>]>} : (tensor<6x10xf32>, tensor<6x10xf32>) -> tensor<6x10xf32>
+  %s1 = stablehlo.slice %u [1:5, 0:10] : (tensor<6x10xf32>) -> tensor<4x10xf32>
+  %s2 = stablehlo.slice %u [0:1, 0:1] : (tensor<6x10xf32>) -> tensor<1x1xf32>
+  return %s1, %s2 : tensor<4x10xf32>, tensor<1x1xf32>
+}
+
+// CHECK-LABEL: func.func @t_negative_sharding_mismatch(
+// CHECK-NEXT:    %[[U:.+]] = "enzymexla.update_without_corners"
+// CHECK-NEXT:    %[[S1:.+]] = stablehlo.slice %[[U]] [1:5, 0:10]
+// CHECK-NEXT:    %[[S2:.+]] = stablehlo.slice %[[U]] [0:1, 0:1]
+// CHECK-NEXT:    return %[[S1]], %[[S2]]
+
 // -----
 
 sdy.mesh @mesh = <["x"=2, "y"=2]>

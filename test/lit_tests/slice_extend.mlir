@@ -52,7 +52,7 @@ module @"reactant_loop!" {
 // CHECK-NEXT:    }
 
 // CHECK:    func.func @none(%arg0: tensor<1x8x80xf64>) -> tensor<1x8x14xf64> {
-// CHECK-NEXT:      %0 = "enzymexla.extend"(%arg0) <{dimension = 2 : i64, lhs = 8 : i64, rhs = 8 : i64}> : (tensor<1x8x80xf64>) -> tensor<1x8x96xf64>
-// CHECK-NEXT:      %1 = stablehlo.slice %0 [0:1, 0:8, 6:20] : (tensor<1x8x96xf64>) -> tensor<1x8x14xf64>
+// CHECK-NEXT:      %0 = "enzymexla.extend"(%arg0) <{dimension = 2 : i64, lhs = 8 : i64, rhs = 0 : i64}> : (tensor<1x8x80xf64>) -> tensor<1x8x88xf64>
+// CHECK-NEXT:      %1 = stablehlo.slice %0 [0:1, 0:8, 6:20] : (tensor<1x8x88xf64>) -> tensor<1x8x14xf64>
 // CHECK-NEXT:      stablehlo.return %1 : tensor<1x8x14xf64>
 // CHECK-NEXT:    }
