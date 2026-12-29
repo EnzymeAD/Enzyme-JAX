@@ -4405,7 +4405,7 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     bool knownAccesses = !options.gradientGrid.empty() &&
                          fn.getBody().hasOneBlock() &&
                          hasOnlyKnownAccesses(fn, /*checkLoads=*/true);
-    if (!options.tensorCoreReduce && !knownAccesses &&
+    if (!options.tensorCoreReduce && !options.rollFP32Dots && !knownAccesses &&
         options.savedOutputArgs.empty() && !options.lowerSavedValues)
       return success();
     if (knownAccesses)
@@ -4437,6 +4437,8 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
       }
     }
     RewritePatternSet reductions(module.getContext());
+    if (options.rollFP32Dots)
+      enzyme::addRollFP32Dots(reductions);
     if (options.lowerSavedValues)
       reductions.add<DropUnreadTape>(module.getContext());
     // A single-writer atomic has now become a plain gradient store.
@@ -4499,6 +4501,9 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
   if (options.scheduleLoopLoads)
     return module.emitError("schedule-loop-loads requires a function name");
 
+  if (options.rollFP32Dots)
+    return module.emitError("roll-fp32-dots requires a function name");
+
   if (options.tensorCoreReduce)
     return module.emitError("tensor-core-reduce requires a function name");
 
@@ -4552,6 +4557,7 @@ struct EnzymeTritonOptPass final
     options.columnTiles = columnTiles;
     options.fp32AtomicFtz = fp32AtomicFtz;
     options.tensorCoreReduce = tensorCoreReduce;
+    options.rollFP32Dots = rollFP32Dots;
     options.narrowCarriedDotInputs = narrowCarriedDotInputs;
     options.narrowNegatedDotInputs = narrowNegatedDotInputs;
     options.scheduleLoopLoads = scheduleLoopLoads;

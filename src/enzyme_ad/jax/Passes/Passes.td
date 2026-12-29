@@ -2011,6 +2011,13 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     A dot of two promoted inputs can also stay in FP32 through a multiply
     when the scaled result feeds a gradient atomic add.
 
+    After AD, roll-fp32-dots tiles the contraction dimension of large
+    IEEE FP32 dots in the named function. Load a slice of each operand
+    per iteration and carry the original accumulator through the loop.
+    Two projections can share a single sliced weight load. This limits
+    unrolled instruction count and register pressure for SIMT lowering.
+    Use where subdividing a dot into ordered partial dots is acceptable.
+
     After AD, tensor-core-reduce matches FP16/BF16 loop reductions of
     one or two truncated FP32 dots with promoted operands. Use FP16 or
     BF16 inputs for the dots and FP32 for the optional scaling, carry
@@ -2140,6 +2147,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
            "Simplify widened FP64 RMS normalization after forward AD">,
     Option<"detachAttentionShift", "detach-attention-shift", "bool", "false",
            "Detach cancelling shifts in normalized online attention before forward AD">,
+    Option<"rollFP32Dots", "roll-fp32-dots", "bool", "false",
+           "Tile large IEEE FP32 dots over the contraction dimension">,
     Option<"expandPaddedDots", "expand-padded-dots", "bool", "false",
            "Expand short zero-padded FP32 dot products before forward AD">,
     Option<"detachSoftmaxShift", "detach-softmax-shift", "bool", "false",
