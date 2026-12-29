@@ -2013,6 +2013,13 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     A dot of two promoted inputs can also stay in FP32 through a multiply
     when the scaled result feeds a gradient atomic add.
 
+    After AD, fold-zero-sum-projections simplifies normalization of a
+    uniformly scaled difference of probability rows. Require two stable
+    log-softmax expressions and full support for both under any seed
+    mask. The correction is zero in real arithmetic. As with
+    detach-softmax-shift, this assumes finite logits except for masked
+    negative infinities and permits different rounding of the derivative.
+
     After AD, cache-primal-exp can reuse centered exponentials from the
     forward sweep of a differentiated loop. Two private slots keep the
     exponential values and the empty-lane predicate in place of the two
@@ -2155,6 +2162,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
            "Simplify widened FP64 RMS normalization after forward AD">,
     Option<"detachAttentionShift", "detach-attention-shift", "bool", "false",
            "Detach cancelling shifts in normalized online attention before forward AD">,
+    Option<"foldZeroSumProjections", "fold-zero-sum-projections", "bool", "false",
+           "Fold normalization corrections on zero-sum probability differences">,
     Option<"cachePrimalExp", "cache-primal-exp", "bool", "false",
            "Reuse primal exponentials in private loop tape slots after AD">,
     Option<"rollFP32Dots", "roll-fp32-dots", "bool", "false",

@@ -2530,6 +2530,99 @@ static arith::SubFOp matchLogSoftmax(arith::SubFOp centered, unsigned axis,
   return normalized;
 }
 
+// A difference of two probability rows has zero sum. Scaling the row
+// by one scalar, or changing its sign, preserves that property. Elide
+// the normalization correction only at a matching projection. A separate
+// use of the reduction can still observe the floating-point residual.
+struct FoldZeroSumProjection : OpRewritePattern<arith::SubFOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  // Require stable natural log-softmax over the complete row. A masked
+  // scalar seed must cover all of the support of both probability rows.
+  static bool isProbability(Value value, Value mask) {
+    auto exp = value.getDefiningOp<math::ExpOp>();
+    if (!exp)
+      return false;
+    auto logP = exp.getOperand().getDefiningOp<arith::SubFOp>();
+    if (!logP)
+      return false;
+    auto centered = logP.getLhs().getDefiningOp<arith::SubFOp>();
+    bool base2;
+    if (!centered || centered.getRoundingmode() ||
+        matchLogSoftmax(centered, 0, base2) != logP || base2)
+      return false;
+    auto max = centered.getRhs().getDefiningOp<tt::SplatOp>();
+    Value logits = centered.getLhs();
+    if (!max || !reduces<arith::MaxNumFOp>(
+                    max.getSrc().getDefiningOp<tt::ReduceOp>(), logits, 0))
+      return false;
+    if (!mask)
+      return true;
+    if (auto ext = logits.getDefiningOp<arith::ExtFOp>())
+      logits = ext.getIn();
+    auto load = logits.getDefiningOp<tt::LoadOp>();
+    return load && load.getMask() == mask && load.getOther() &&
+           matchPattern(load.getOther(), m_NegInfFloat());
+  }
+
+  // The adjoint may rematerialize exp(logP) before common subexpression
+  // elimination has run. Compare the underlying normalized values.
+  static bool sameProbability(Value a, Value b) {
+    auto x = a.getDefiningOp<math::ExpOp>();
+    auto y = b.getDefiningOp<math::ExpOp>();
+    return x && y && x.getOperand() == y.getOperand() &&
+           x.getFastmath() == y.getFastmath();
+  }
+
+  LogicalResult matchAndRewrite(arith::SubFOp project,
+                                PatternRewriter &b) const override {
+    auto type = dyn_cast<RankedTensorType>(project.getType());
+    if (!type || type.getRank() != 1 || project.getRoundingmode())
+      return failure();
+    auto correction = project.getRhs().getDefiningOp<arith::MulFOp>();
+    if (!correction || correction.getRoundingmode())
+      return failure();
+    auto broadcast = correction.getRhs().getDefiningOp<tt::SplatOp>();
+    if (!broadcast)
+      return failure();
+    Value seed = project.getLhs();
+    auto sum = broadcast.getSrc().getDefiningOp<tt::ReduceOp>();
+    if (!reduces<arith::AddFOp>(sum, seed, 0) ||
+        cast<arith::AddFOp>(sum.getRegion().front().front()).getRoundingmode())
+      return failure();
+
+    auto fast = arith::FastMathFlags::fast;
+    Value scaled = seed;
+    if (auto neg = seed.getDefiningOp<arith::SubFOp>()) {
+      if (neg.getRoundingmode() || neg.getFastmath() != fast ||
+          !matchPattern(neg.getLhs(), m_PosZeroFloat()))
+        return failure();
+      scaled = neg.getRhs();
+    }
+    auto mul = scaled.getDefiningOp<arith::MulFOp>();
+    if (!mul || mul.getRoundingmode() || mul.getFastmath() != fast)
+      return failure();
+    auto diff = mul.getRhs().getDefiningOp<arith::SubFOp>();
+    if (!diff || diff.getRoundingmode() ||
+        (!sameProbability(correction.getLhs(), diff.getLhs()) &&
+         !sameProbability(correction.getLhs(), diff.getRhs())))
+      return failure();
+    Value scalar = mul.getLhs(), mask;
+    if (auto select = scalar.getDefiningOp<arith::SelectOp>()) {
+      if (!matchPattern(select.getFalseValue(), m_PosZeroFloat()))
+        return failure();
+      mask = select.getCondition();
+      scalar = select.getTrueValue();
+    }
+    if (!scalar.getDefiningOp<tt::SplatOp>() ||
+        !isProbability(diff.getLhs(), mask) ||
+        !isProbability(diff.getRhs(), mask))
+      return failure();
+    b.replaceOp(project, seed);
+    return success();
+  }
+};
+
 static bool matchesSoftmax(arith::SubFOp centered, unsigned axis) {
   if (!centered->hasOneUse())
     return false;
@@ -4611,8 +4704,9 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     // Only seed disjointness may consider mutually exclusive entry arms.
     const bool knownAccesses = analyzed && fn.getBody().hasOneBlock();
     if (!options.tensorCoreReduce && !options.rollFP32Dots &&
-        !options.cachePrimalExp && !knownAccesses &&
-        options.savedOutputArgs.empty() && !options.lowerSavedValues)
+        !options.cachePrimalExp && !options.foldZeroSumProjections &&
+        !knownAccesses && options.savedOutputArgs.empty() &&
+        !options.lowerSavedValues)
       return success();
     if (options.tensorCoreReduce && knownAccesses) {
       SmallVector<int64_t> immutable(options.readonlyArgs);
@@ -4639,6 +4733,8 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
       }
     }
     RewritePatternSet reductions(module.getContext());
+    if (options.foldZeroSumProjections)
+      reductions.add<FoldZeroSumProjection>(module.getContext());
     if (options.cachePrimalExp)
       reductions.add<SaveCenteredExponentials>(module.getContext());
     if (options.rollFP32Dots)
@@ -4705,6 +4801,9 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
   if (options.scheduleLoopLoads)
     return module.emitError("schedule-loop-loads requires a function name");
 
+  if (options.foldZeroSumProjections)
+    return module.emitError("fold-zero-sum-projections requires a function name");
+
   if (options.cachePrimalExp)
     return module.emitError("cache-primal-exp requires a function name");
 
@@ -4766,6 +4865,7 @@ struct EnzymeTritonOptPass final
     options.tensorCoreReduce = tensorCoreReduce;
     options.rollFP32Dots = rollFP32Dots;
     options.cachePrimalExp = cachePrimalExp;
+    options.foldZeroSumProjections = foldZeroSumProjections;
     options.narrowCarriedDotInputs = narrowCarriedDotInputs;
     options.narrowNegatedDotInputs = narrowNegatedDotInputs;
     options.scheduleLoopLoads = scheduleLoopLoads;
