@@ -3476,13 +3476,28 @@ private:
   }
 };
 
+static WalkResult checkLapackOp(Operation *op) {
+  if (isa<enzymexla::GeqrfOp, enzymexla::GeqrtOp, enzymexla::OrgqrOp,
+          enzymexla::OrmqrOp, enzymexla::GemqrtOp, enzymexla::GetrfOp,
+          enzymexla::GetriOp, enzymexla::GesvdOp, enzymexla::GesddOp,
+          enzymexla::GesvjOp, enzymexla::PotrfOp, enzymexla::GtsvOp>(op))
+    return WalkResult::interrupt();
+  return WalkResult::advance();
+}
+
 struct LowerEnzymeXLALapackPass
     : public enzyme::impl::LowerEnzymeXLALapackPassBase<
           LowerEnzymeXLALapackPass> {
   using Base::Base;
 
   void runOnOperation() override {
-    auto context = getOperation()->getContext();
+    Operation *op = getOperation();
+    if (!op->walk(checkLapackOp).wasInterrupted()) {
+      markAllAnalysesPreserved();
+      return;
+    }
+
+    auto context = op->getContext();
     RewritePatternSet patterns(context);
 
     patterns.add<GeqrfOpLowering, GeqrtOpLowering, OrgqrOpLowering,
