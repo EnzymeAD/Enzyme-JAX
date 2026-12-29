@@ -2240,9 +2240,11 @@ LogicalResult lowerSVDAlgorithmCPU(OpTy op, PatternRewriter &rewriter,
   std::string bind_fn = "enzymexla_lapack_" + fn;
   std::string wrapper_fn = "enzymexla_wrapper_lapack_" + fn;
 
-  if (isfull) {
+  // the wrapper hard-codes the LAPACK job, so we encode it in its name
+  if (!op.getComputeUv())
+    wrapper_fn += "_novecs";
+  else if (isfull)
     wrapper_fn += "_full";
-  }
 
   // declare LAPACK function declarations if not present
   auto moduleOp = op->template getParentOfType<ModuleOp>();
@@ -2562,7 +2564,7 @@ LogicalResult lowerSVDAlgorithmCPU(OpTy op, PatternRewriter &rewriter,
     auto batchOp = enzyme::BatchOp::create(
         rewriter, op.getLoc(),
         TypeRange{UResultType, SResultType, VTResultType, infoType},
-        mlir::FlatSymbolRefAttr::get(op.getContext(), wrapper_fn),
+        mlir::FlatSymbolRefAttr::get(op.getContext(), shlo_wrapper_fn),
         ValueRange{input}, rewriter.getDenseI64ArrayAttr(batchShape));
 
     UResult = batchOp.getResult(0);

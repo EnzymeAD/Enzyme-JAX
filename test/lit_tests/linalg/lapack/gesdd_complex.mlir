@@ -30,7 +30,7 @@ module {
 // CPU-NEXT:   llvm.store %[[SIZE]], %[[LWORK]] : i64, !llvm.ptr
 // CPU-NEXT:   llvm.call @enzymexla_lapack_zgesdd_(%{{.*}}, %arg0, %arg1, %arg2, %arg3, %arg4, %arg5, %arg6, %arg7, %arg8, %[[WORK]], %[[LWORK]], %[[RWORK]], %[[IWORK]], %arg9, %{{.*}})
 
-// CPU: llvm.func private @enzymexla_wrapper_lapack_zgesdd_(
+// CPU: llvm.func private @enzymexla_wrapper_lapack_zgesdd__novecs(
 // CPU-DAG:   %[[SEVEN:.*]] = llvm.mlir.constant(7 : i64) : i64
 // CPU:   %[[LWORK:.*]] = llvm.alloca %{{.*}} x i64 : (i64) -> !llvm.ptr
 // CPU:   %[[IWORK:.*]] = llvm.alloca %{{.*}} x i64 : (i64) -> !llvm.ptr
