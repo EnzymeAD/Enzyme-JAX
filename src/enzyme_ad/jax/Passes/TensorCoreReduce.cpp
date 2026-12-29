@@ -193,23 +193,31 @@ static Value widenDotSum(PatternRewriter &rewriter, arith::AddFOp add,
                                left ? wide : dot, add.getFastmath());
 }
 
-static bool isGradientAdd(tt::AtomicRMWOp op, ArrayRef<int64_t> gradients) {
-  if (op.getAtomicRmwOp() != tt::RMWOp::FADD ||
-      op.getSem() != tt::MemSemantic::RELAXED ||
-      op.getScope() != tt::MemSyncScope::GPU || !op->use_empty())
-    return false;
-  auto arg =
-      dyn_cast<BlockArgument>(enzyme::triton_detail::pointerRoot(op.getPtr()));
+static bool isGradientPointer(Value ptr, ArrayRef<int64_t> gradients) {
+  auto arg = dyn_cast<BlockArgument>(enzyme::triton_detail::pointerRoot(ptr));
   return arg && isa<tt::FuncOp>(arg.getOwner()->getParentOp()) &&
          llvm::is_contained(gradients, arg.getArgNumber());
 }
 
-// Run before removing single-writer atomics. A gradient update can be
-// a low-precision dot contribution, or one or two rounded contributions
-// promoted back to FP32 for the atomic add.
-struct NarrowAtomicDot : OpRewritePattern<tt::AtomicRMWOp> {
-  NarrowAtomicDot(MLIRContext *ctx, ArrayRef<int64_t> gradients)
-      : OpRewritePattern(ctx), gradients(gradients) {}
+static bool isGradientAdd(tt::AtomicRMWOp op, ArrayRef<int64_t> gradients) {
+  return op.getAtomicRmwOp() == tt::RMWOp::FADD &&
+         op.getSem() == tt::MemSemantic::RELAXED &&
+         op.getScope() == tt::MemSyncScope::GPU && op->use_empty() &&
+         isGradientPointer(op.getPtr(), gradients);
+}
+
+static bool isGradientAdd(tt::DescriptorReduceOp op,
+                          ArrayRef<int64_t> gradients) {
+  auto desc = op.getDesc().getDefiningOp<tt::MakeTensorDescOp>();
+  return op.getKind() == tt::DescriptorReduceKind::ADD && desc &&
+         isGradientPointer(desc.getBase(), gradients);
+}
+
+// Run before removing single-writer atomics. Pointer and descriptor
+// updates can both add a narrow contribution or one or two rounded
+// contributions promoted back to FP32 for the final accumulation.
+struct GradientDot {
+  ArrayRef<int64_t> gradients;
 
   static Value carriedInput(tt::DotOp dot) {
     for (Value v : {dot.getA(), dot.getB()}) {
@@ -368,7 +376,7 @@ struct NarrowAtomicDot : OpRewritePattern<tt::AtomicRMWOp> {
 
   // Paired contributions to a low-precision gradient are a local reduction.
   // Keep the FP32 state for its other uses. Round the sum once at the atomic.
-  static LogicalResult narrowPair(PatternRewriter &rewriter, tt::AtomicRMWOp op,
+  static LogicalResult narrowPair(PatternRewriter &rewriter, Operation *op,
                                   arith::AddFOp sum, arith::ExtFOp scale,
                                   Type elem) {
     if (!sum->hasOneUse() || sum.getRoundingmode() ||
@@ -408,12 +416,8 @@ struct NarrowAtomicDot : OpRewritePattern<tt::AtomicRMWOp> {
     return success();
   }
 
-  LogicalResult matchAndRewrite(tt::AtomicRMWOp op,
-                                PatternRewriter &rewriter) const override {
-    if (!isGradientAdd(op, gradients))
-      return failure();
-
-    Value term = op.getVal();
+  LogicalResult rewrite(Operation *op, PatternRewriter &rewriter) const {
+    Value term = op->getOperand(1);
     auto ext = term.getDefiningOp<arith::ExtFOp>();
     if (ext) {
       if (!ext->hasOneUse() || !getElementTypeOrSelf(ext.getType()).isF32())
@@ -424,6 +428,14 @@ struct NarrowAtomicDot : OpRewritePattern<tt::AtomicRMWOp> {
     if ((!elem.isF16() && !elem.isBF16()) || !term.hasOneUse())
       return failure();
 
+    // The adjoint of a transposed weight applies the inverse transpose
+    // between the rounded product and the descriptor update.
+    auto trans = term.getDefiningOp<tt::TransOp>();
+    if (trans) {
+      term = trans.getSrc();
+      if (!term.hasOneUse())
+        return failure();
+    }
     auto sum = term.getDefiningOp<arith::AddFOp>();
     if (!ext) {
       auto scale = scaledInput<arith::AddFOp>(term);
@@ -459,12 +471,29 @@ struct NarrowAtomicDot : OpRewritePattern<tt::AtomicRMWOp> {
       wide = arith::AddFOp::create(rewriter, sum.getLoc(), first, second,
                                    sum.getFastmath());
     }
-    rewriter.modifyOpInPlace(op, [&] { op.getValMutable().set(wide); });
+    if (trans) {
+      rewriter.setInsertionPoint(op);
+      wide =
+          tt::TransOp::create(rewriter, trans.getLoc(), wide, trans.getOrder());
+    }
+    rewriter.modifyOpInPlace(op, [&] { op->setOperand(1, wide); });
     return success();
+  }
+};
+
+template <typename Op> struct NarrowAtomicDot : OpRewritePattern<Op> {
+  NarrowAtomicDot(MLIRContext *ctx, ArrayRef<int64_t> gradients)
+      : OpRewritePattern<Op>(ctx), match{gradients} {}
+
+  LogicalResult matchAndRewrite(Op op,
+                                PatternRewriter &rewriter) const override {
+    if (!isGradientAdd(op, match.gradients))
+      return failure();
+    return match.rewrite(op, rewriter);
   }
 
 private:
-  ArrayRef<int64_t> gradients;
+  GradientDot match;
 };
 
 // Canonicalization can inline the diagonal tile before the reduction.
@@ -549,7 +578,7 @@ struct NarrowGradientDotInputs : OpRewritePattern<tt::DotOp> {
           ext && ext->hasOneUse() && ext.getType() == dot.getType() &&
           isa<arith::AddFOp>(*ext->getUsers().begin()))
         return failure();
-    if ((!hasNegation && !(carried && NarrowAtomicDot::carriedInput(dot))) ||
+    if ((!hasNegation && !(carried && GradientDot::carriedInput(dot))) ||
         !feedsReduction(trunc, gradients, /*followCarry=*/hasNegation))
       return failure();
 
@@ -735,7 +764,9 @@ void mlir::enzyme::narrowTritonAtomicDots(tt::FuncOp fn,
   // Match the complete reduction before simplifying a scaled intermediate
   // can remove the casts that identify one of the two contributions.
   RewritePatternSet atomics(fn.getContext());
-  atomics.add<NarrowAtomicDot>(fn.getContext(), gradientArgs);
+  atomics.add<NarrowAtomicDot<tt::AtomicRMWOp>,
+              NarrowAtomicDot<tt::DescriptorReduceOp>>(fn.getContext(),
+                                                       gradientArgs);
   walkAndApplyPatterns(fn, std::move(atomics));
   RewritePatternSet intermediates(fn.getContext());
   intermediates.add<NarrowIntermediateDot>(fn.getContext(), fn.getName(),
