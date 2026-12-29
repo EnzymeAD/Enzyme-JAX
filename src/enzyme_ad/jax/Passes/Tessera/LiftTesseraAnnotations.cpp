@@ -13,6 +13,7 @@
 #include "mlir/Pass/Pass.h"
 #include "src/enzyme_ad/jax/Dialect/Tessera/Dialect.h"
 #include "src/enzyme_ad/jax/Passes/Tessera/Passes.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 
@@ -105,7 +106,7 @@ struct LiftTesseraAnnotationsPass
       }
     }
 
-    DenseMap<Value, StringRef> structToFunction;
+    llvm::MapVector<Value, StringRef> structToFunction;
     DenseMap<Value, StringRef> structToAnnotation;
 
     // Follow insertvalue chains to match functions with annotations
@@ -134,12 +135,14 @@ struct LiftTesseraAnnotationsPass
       }
     }
 
-    DenseMap<StringRef, StringRef> functionToAnnotation;
+    llvm::MapVector<StringRef, StringRef> functionToAnnotation;
 
     for (auto [structValue, funcName] : structToFunction) {
       if (structToAnnotation.count(structValue)) {
         StringRef annotStr = structToAnnotation[structValue];
-        functionToAnnotation[funcName] = annotStr;
+        if (annotStr.starts_with("tessera_op=") ||
+            annotStr.starts_with("pure_tessera_op="))
+          functionToAnnotation[funcName] = annotStr;
       }
     }
 
