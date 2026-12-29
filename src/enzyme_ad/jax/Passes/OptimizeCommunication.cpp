@@ -5719,10 +5719,50 @@ static bool matchShiftedIota(Value v, int64_t dim, int64_t lo, APInt &offset) {
   }
 }
 
-// The rows a device reads from other devices, at most, when row `i` of a
-// result of extent `resultExtent` is row `i + shift` of a source of extent
-// `sourceExtent`, where that row exists, and both are split evenly over
-// `devices` devices.
+// The rows a device reads from lower-indexed and higher-indexed devices, at
+// most, when row `i` of a result of extent `resultExtent` is row `i + shift`
+// of a source of extent `sourceExtent`, where that row exists, and both are
+// split evenly over `devices` devices.
+static std::pair<int64_t, int64_t> haloRowsByDirection(int64_t sourceExtent,
+                                                       int64_t resultExtent,
+                                                       int64_t shift,
+                                                       int64_t devices) {
+  if (devices <= 1)
+    return {0, 0};
+  int64_t sourceChunk = (sourceExtent + devices - 1) / devices;
+  int64_t resultChunk = (resultExtent + devices - 1) / devices;
+  int64_t fromLower = 0, fromHigher = 0;
+  for (int64_t k = 0; k < devices; k++) {
+    int64_t from = std::max<int64_t>(0, k * resultChunk + shift);
+    int64_t to = std::min(
+        sourceExtent, std::min(resultExtent, (k + 1) * resultChunk) + shift);
+    if (from < to) {
+      int64_t loBound = k * sourceChunk;
+      int64_t hiBound = (k + 1) * sourceChunk;
+      fromLower = std::max(fromLower,
+                           std::max<int64_t>(0, std::min(to, loBound) - from));
+      fromHigher = std::max(fromHigher,
+                            std::max<int64_t>(0, to - std::max(from, hiBound)));
+    }
+  }
+  return {fromLower, fromHigher};
+}
+
+static bool isNonNegativeSplatPad(stablehlo::PadOp pad) {
+  if (!getSplatConstant(pad.getPaddingValue()))
+    return false;
+  for (int64_t p : pad.getInteriorPadding())
+    if (p != 0)
+      return false;
+  for (int64_t p : pad.getEdgePaddingLow())
+    if (p < 0)
+      return false;
+  for (int64_t p : pad.getEdgePaddingHigh())
+    if (p < 0)
+      return false;
+  return true;
+}
+
 static int64_t rowsMovedByRead(int64_t sourceExtent, int64_t resultExtent,
                                int64_t shift, int64_t devices) {
   int64_t sourceChunk = (sourceExtent + devices - 1) / devices;
@@ -6786,6 +6826,68 @@ struct DUSSinkSlicesComm
       return false;
     }
 
+    // When `sinkOtherUses` redirects `v` to a slice of a wider tensor along
+    // sharded `dim`, XLA folds `slice` users of `v` directly onto the wide
+    // tensor while leaving `pad` users (with positive edge padding along `dim`)
+    // on the redirected slice (lowered to a `dynamic-slice`/`copy`). That
+    // splits their roots in `CollectivePermuteCSE`, losing subsumption for any
+    // halo direction shared by both.
+    void addSplitRootCost(CommCost &cost, Value v, int64_t dim,
+                          const SetVector<Operation *> &narrowOps) const {
+      auto vTy = cast<RankedTensorType>(v.getType());
+      if (isConstantExpression(v) || vTy.getNumElements() == 0)
+        return;
+      auto vSharding = getEffectiveSharding(v);
+      if (!vSharding)
+        return;
+      int64_t devices = getNumDevicesAlongDimension(vSharding, dim, anchor);
+      if (devices <= 1)
+        return;
+      int64_t sliceLower = 0, sliceHigher = 0;
+      int64_t padLower = 0, padHigher = 0;
+      for (Operation *user : v.getUsers()) {
+        if (user == anchor || createdSet.contains(user) ||
+            narrowOps.contains(user))
+          continue;
+        if (auto slice = dyn_cast<stablehlo::SliceOp>(user)) {
+          if (!slice.getType().hasStaticShape() || slice.getStrides()[dim] != 1)
+            continue;
+          auto [l, h] = haloRowsByDirection(
+              vTy.getDimSize(dim), slice.getType().getDimSize(dim),
+              slice.getStartIndices()[dim], devices);
+          sliceLower = std::max(sliceLower, l);
+          sliceHigher = std::max(sliceHigher, h);
+        } else if (auto pad = dyn_cast<stablehlo::PadOp>(user)) {
+          if (pad.getOperand() != v || !pad.getType().hasStaticShape() ||
+              pad.getInteriorPadding()[dim] != 0)
+            continue;
+          if (pad.getEdgePaddingLow()[dim] <= 0 &&
+              pad.getEdgePaddingHigh()[dim] <= 0)
+            continue;
+          // Anchors are visited bottom-up: a non-negative splat pad before
+          // `anchor` in the same block is a `PadSinkSlicesComm` anchor yet to
+          // be rewritten into a select, so it will not remain a `PadOp`.
+          if (pad->getBlock() == anchor->getBlock() &&
+              isBeforeInBlock(pad, anchor) && isNonNegativeSplatPad(pad))
+            continue;
+          auto [l, h] = haloRowsByDirection(
+              vTy.getDimSize(dim), pad.getType().getDimSize(dim),
+              -pad.getEdgePaddingLow()[dim], devices);
+          padLower = std::max(padLower, l);
+          padHigher = std::max(padHigher, h);
+        }
+      }
+      int64_t sliceElems = vTy.getNumElements() / vTy.getDimSize(dim);
+      if (int64_t lost = std::min(sliceLower, padLower); lost > 0) {
+        cost.collectives++;
+        cost.elements += lost * sliceElems;
+      }
+      if (int64_t lost = std::min(sliceHigher, padHigher); lost > 0) {
+        cost.collectives++;
+        cost.elements += lost * sliceElems;
+      }
+    }
+
     // Whether the update communicates no more wide than narrow: neither in
     // more collectives nor in more elements. The anchor and the widened ops
     // that the rewrite removes are compared with the ops that widening them
@@ -6854,6 +6956,7 @@ struct DUSSinkSlicesComm
         if (hasUserAfterAnchor(v, narrowOps))
           addReadCost(wideCost, anchor, wide, dim,
                       cast<RankedTensorType>(v.getType()).getDimSize(dim), lo);
+        addSplitRootCost(wideCost, v, dim, narrowOps);
       }
       return wideCost.collectives <= narrowCost.collectives &&
              wideCost.elements <= narrowCost.elements;
