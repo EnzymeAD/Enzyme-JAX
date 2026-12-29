@@ -86,11 +86,12 @@ struct DotGeneralElementwiseToCuDNNFusion
     if (!mod)
       return rewriter.notifyMatchFailure(elemOp, "No module found");
 
-    static int fusionCounter = 0;
-    std::string fnName =
-        (kCuDNNFusionFuncPrefix + std::to_string(fusionCounter)).str();
+    int64_t fusionCounter = 0;
+    std::string fnName;
+    do {
+      fnName = (kCuDNNFusionFuncPrefix + std::to_string(fusionCounter++)).str();
+    } while (mod.lookupSymbol(fnName));
     auto fnSym = rewriter.getStringAttr(fnName);
-    fusionCounter++;
 
     // Input Types
     auto dotGeneralLhsTy = dotGeneral.getLhs().getType();
