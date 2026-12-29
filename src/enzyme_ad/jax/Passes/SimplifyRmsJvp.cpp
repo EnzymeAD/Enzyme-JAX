@@ -117,6 +117,52 @@ static bool isWidth(Value width) {
   return n >= 1 && n <= UINT32_MAX && n == static_cast<uint32_t>(n);
 }
 
+// If every use of dr is x*dr alongside a computed x*r, replace the
+// former by (x*r)*(dr/r). This saves the last scalar multiplication
+// and lets x die after normalization. Keep dr intact when it escapes.
+static bool reuseNormalized(PatternRewriter &b, arith::MulFOp dr, Value z) {
+  if (!dr->hasOneUse())
+    return false;
+  auto tile = dyn_cast<tt::SplatOp>(*dr->user_begin());
+  if (!tile || tile->use_empty())
+    return false;
+  SmallVector<std::pair<arith::MulFOp, arith::MulFOp>, 2> uses;
+  for (Operation *user : tile->getUsers()) {
+    auto term = dyn_cast<arith::MulFOp>(user);
+    if (!term || term.getLhs() != tile || term.getRoundingmode() ||
+        term.getFastmath() != arith::FastMathFlags::fast ||
+        !widened(term.getRhs()))
+      return false;
+    Value x = term.getRhs();
+    arith::MulFOp normalized;
+    for (Operation *candidate : x.getUsers()) {
+      auto mul = dyn_cast<arith::MulFOp>(candidate);
+      if (!mul || mul.getLhs() != x || mul.getRoundingmode() ||
+          mul->getBlock() != term->getBlock())
+        continue;
+      auto scale = mul.getRhs().getDefiningOp<tt::SplatOp>();
+      if (!scale || scale->getBlock() != term->getBlock() ||
+          !scale->isBeforeInBlock(term))
+        continue;
+      auto root = scale.getSrc().getDefiningOp<math::RsqrtOp>();
+      if (root && root.getOperand() == z) {
+        normalized = mul;
+        break;
+      }
+    }
+    if (!normalized)
+      return false;
+    uses.emplace_back(term, normalized);
+  }
+  for (auto [term, normalized] : uses) {
+    // Both x and the scale dominate the old tangent term.
+    if (term->isBeforeInBlock(normalized))
+      b.moveOpBefore(normalized, term);
+    b.modifyOpInPlace(term, [&] { term.getRhsMutable().set(normalized); });
+  }
+  return true;
+}
+
 // For z = sum(x*x)/n + eps and r = rsqrt(z), the generated tangent is
 //   (sum(dx*x + x*dx)/n) * (-r/(2*z)).
 // The factors of two cancel. Use 1/z = r*r and the same reciprocal
@@ -178,8 +224,12 @@ struct SimplifyRmsJvp : OpRewritePattern<arith::MulFOp> {
     Value r = math::RsqrtOp::create(b, loc, z);
     d = arith::MulFOp::create(b, loc, d, r);
     d = arith::MulFOp::create(b, loc, d, r);
-    Value minusR = arith::NegFOp::create(b, loc, r);
-    b.replaceOpWithNewOp<arith::MulFOp>(mul, d, minusR);
+    if (reuseNormalized(b, mul, z)) {
+      b.replaceOpWithNewOp<arith::NegFOp>(mul, d);
+    } else {
+      Value minusR = arith::NegFOp::create(b, loc, r);
+      b.replaceOpWithNewOp<arith::MulFOp>(mul, d, minusR);
+    }
     return success();
   }
 };
