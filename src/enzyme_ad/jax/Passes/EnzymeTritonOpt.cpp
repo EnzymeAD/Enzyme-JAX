@@ -4327,11 +4327,6 @@ static void reuseMarkedRsqrt(tt::ExternElementwiseOp marker) {
 // that the caller already has. Never look through a truncation here.
 static void reuseSavedValue(tt::StoreOp store, BlockArgument output,
                             const Options &options) {
-  if (store->getBlock() != output.getOwner() || options.gradientGrid.empty() ||
-      !enzyme::isInjectiveTritonStore(store, output, options.gradientGrid,
-                                      options.gradientConstants))
-    return;
-
   if (options.reuseSavedLSE)
     recenterSavedLSE(store, output);
   if (store.getMask())
@@ -4409,10 +4404,19 @@ static LogicalResult removeSavedOutputStores(tt::FuncOp fn,
     if (findInvalidUse<tt::StoreOp>(output, &stores) || stores.empty())
       return fn.emitError("expected a write-only saved output at index ") << i;
 
-    // It is safe to drop all writes to an unobserved output even when
-    // masks or multiple writers preclude identifying the final value.
-    if (stores.size() == 1)
-      reuseSavedValue(stores.front(), output, options);
+    // An unrolled program can save a separate statistic for each row.
+    // Check all sites together: per-site injectivity would allow one
+    // row's statistic to overwrite another program's saved result.
+    if (!options.gradientGrid.empty() &&
+        llvm::all_of(stores,
+                     [&](tt::StoreOp store) {
+                       return store->getBlock() == output.getOwner();
+                     }) &&
+        enzyme::areDisjointTritonStores(stores, output, options.gradientGrid,
+                                        options.gradientConstants))
+      for (auto store : stores)
+        reuseSavedValue(store, output, options);
+    // Suppress the primal writes even if we could not identify a value.
     for (tt::StoreOp store : stores)
       store.erase();
   }

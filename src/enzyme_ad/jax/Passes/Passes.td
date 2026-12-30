@@ -1856,8 +1856,9 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     saved-output-args identifies disjoint write-only primal outputs that
     the caller has already computed with the same inputs and launch. Use
     it on the named reverse function, after differentiation. Do not write
-    these buffers. An exact unmasked single writer can also supply a
-    primal value to the adjoint. The normal derivative ABI is unchanged.
+    these buffers. An exact unmasked writer can supply a primal value
+    to the adjoint when all store sites are disjoint across the launch.
+    The normal derivative ABI is unchanged.
 
     lower-saved-values is a post-AD operation. A frontend can mark
     an available value with a pure __enzyme_triton_saved_value call.

@@ -574,6 +574,16 @@ bool mlir::enzyme::areDisjointTritonLoads(ArrayRef<tt::LoadOp> loads,
   return sites && sites->empty();
 }
 
+bool mlir::enzyme::areDisjointTritonStores(
+    ArrayRef<tt::StoreOp> stores, BlockArgument base, ArrayRef<int64_t> grid,
+    ArrayRef<int64_t> gradientConstants) {
+  if (stores.size() == 1)
+    return isInjectiveTritonStore(stores.front(), base, grid,
+                                  gradientConstants);
+  auto sites = getRevisitedAccesses(stores, base, grid, gradientConstants);
+  return sites && sites->empty();
+}
+
 std::optional<mlir::enzyme::TritonSegmentShift>
 mlir::enzyme::getTritonSegmentShift(tt::AtomicRMWOp owner,
                                     tt::AtomicRMWOp shifted, tt::LoadOp seed,

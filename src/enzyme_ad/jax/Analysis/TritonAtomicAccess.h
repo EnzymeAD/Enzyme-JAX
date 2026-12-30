@@ -77,6 +77,13 @@ bool isInjectiveTritonStore(triton::StoreOp store, BlockArgument base,
                             ArrayRef<int64_t> grid,
                             ArrayRef<int64_t> gradientConstants);
 
+// Prove that all store sites, programs, iterations and active lanes
+// select distinct elements. In particular no later store overwrites
+// a value saved by another iteration or program.
+bool areDisjointTritonStores(ArrayRef<triton::StoreOp> stores,
+                             BlockArgument base, ArrayRef<int64_t> grid,
+                             ArrayRef<int64_t> gradientConstants);
+
 // For the exact grid, prove the stores cover [0, n) without any holes.
 // The caller must also check that the argument is write-only.
 std::optional<int64_t>
