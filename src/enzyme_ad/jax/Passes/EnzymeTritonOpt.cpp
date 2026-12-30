@@ -1990,7 +1990,7 @@ private:
 static bool collectRecipe(Value value, scf::ForOp loop, Operation *source,
                           llvm::SetVector<Operation *> &recipe,
                           const IRMapping *available = nullptr,
-                          tt::LoadOp shift = {}) {
+                          tt::LoadOp shift = {}, bool allowDivRem = false) {
   if ((available && available->contains(value)) ||
       value == loop.getInductionVar() || loop.isDefinedOutsideOfLoop(value))
     return true;
@@ -2001,6 +2001,9 @@ static bool collectRecipe(Value value, scf::ForOp loop, Operation *source,
   if (recipe.contains(op))
     return true;
   if (op != source && op != shift &&
+      !(allowDivRem &&
+        isa<arith::DivSIOp, arith::RemSIOp, arith::DivUIOp, arith::RemUIOp>(
+            op)) &&
       !(available && isa<arith::SubFOp, arith::CmpFOp, arith::SelectOp>(op)) &&
       !isa<arith::ConstantOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
            arith::CmpIOp, arith::AndIOp, arith::OrIOp, arith::ExtSIOp,
@@ -2009,7 +2012,8 @@ static bool collectRecipe(Value value, scf::ForOp loop, Operation *source,
            tt::BroadcastOp, tt::TransOp>(op))
     return false;
   for (Value operand : op->getOperands())
-    if (!collectRecipe(operand, loop, source, recipe, available, shift))
+    if (!collectRecipe(operand, loop, source, recipe, available, shift,
+                       allowDivRem))
       return false;
   recipe.insert(op);
   return true;
@@ -2480,6 +2484,22 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
     auto [store, load, dealloc, forward, reverse, slot] = *tape;
     bool guarded = store->getBlock() != forward.getBody();
     Value saved = store->getOperand(0);
+    // Flattened loops can save a whole tensor of offsets and another of
+    // masks even though both are pure functions of the iteration. Replay
+    // the exact integer arithmetic once per corresponding reverse slot.
+    // An unconditional producer never speculates a division across a guard.
+    if (!guarded &&
+        (isa<RankedTensorType>(saved.getType()) ||
+         saved.getType().isIntOrIndex()) &&
+        getElementTypeOrSelf(saved).isIntOrIndex()) {
+      llvm::SetVector<Operation *> recipe;
+      if (collectRecipe(saved, forward, nullptr, recipe, nullptr, {},
+                        /*allowDivRem=*/true) &&
+          recipe.size() <= 64) {
+        IRMapping mapping;
+        return replay(rewriter, alloc, *tape, mapping, recipe);
+      }
+    }
     Value tile = saved;
     tt::SplatOp center;
     // A recurrent kernel can save expand_dims(load(q[i]) * scale).
@@ -2553,11 +2573,21 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
     }
     llvm::SetVector<Operation *> recipe;
     if (!collectRecipe(saved, forward, source, recipe,
-                       center ? &mapping : nullptr, shift))
+                       center ? &mapping : nullptr, shift,
+                       /*allowDivRem=*/!guarded))
       return failure();
 
     if (saveResiduals && !guarded)
       saveDotResidual(rewriter, *tape, alloc);
+    return replay(rewriter, alloc, *tape, mapping, recipe);
+  }
+
+private:
+  static LogicalResult replay(PatternRewriter &rewriter, memref::AllocOp alloc,
+                              LoopTape &tape, IRMapping &mapping,
+                              const llvm::SetVector<Operation *> &recipe) {
+    auto [store, load, dealloc, forward, reverse, slot] = tape;
+    Value saved = store->getOperand(0);
     rewriter.setInsertionPoint(load);
     Value iv = slot;
     if (getConstantIntValue(forward.getStep()) != 1)
@@ -2566,7 +2596,7 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
     mapping.map(forward.getInductionVar(), iv);
     for (Operation *op : recipe)
       rewriter.clone(*op, mapping);
-    rewriter.replaceOp(load, mapping.lookup(saved));
+    rewriter.replaceOp(load, mapping.lookupOrDefault(saved));
     rewriter.eraseOp(store);
     if (dealloc)
       rewriter.eraseOp(dealloc);
@@ -2575,7 +2605,6 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
     return success();
   }
 
-private:
   std::string function;
   SmallVector<int64_t> readonlyArgs, noaliasArgs;
   bool saveResiduals;
