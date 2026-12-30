@@ -29,6 +29,15 @@ using namespace mlir::enzyme;
 using namespace mlir::enzymexla;
 using namespace mlir::stablehlo;
 
+static std::string uniqueSymbolName(ModuleOp moduleOp, StringRef prefix) {
+  int64_t counter = 0;
+  std::string name;
+  do {
+    name = (prefix + std::to_string(counter++)).str();
+  } while (moduleOp.lookupSymbol(name));
+  return name;
+}
+
 // Helper function to extract constant scalar value (real/imag parts)
 static bool extractConstantScalar(Value val, double &realPart,
                                   double &imagPart) {
@@ -296,8 +305,7 @@ struct SymmOpLowering : public OpRewritePattern<enzymexla::SymmOp> {
       LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
     }
 
-    static int64_t fn_counter = 0;
-    std::string funcFnName = blasFnWrapper + "_" + std::to_string(fn_counter++);
+    std::string funcFnName = uniqueSymbolName(moduleOp, blasFnWrapper + "_");
 
     // Pass A, B and C in row-major format (isColMajor = false) to avoid layout
     // transforms. This requires flipping uplo and side parameters below,
@@ -696,8 +704,7 @@ struct SyrkOpLowering : public OpRewritePattern<enzymexla::SyrkOp> {
     resolveUplo(op, customCallUplo, needsCopy);
 
     // generate the func.funcOp that calls the blas function
-    static int64_t fn_counter = 0;
-    std::string funcFnName = blasFnWrapper + "_" + std::to_string(fn_counter++);
+    std::string funcFnName = uniqueSymbolName(moduleOp, blasFnWrapper + "_");
 
     // Pass A and C in row-major format (isColMajor = false) to avoid layout
     // transforms. This requires flipping uplo and transpose parameters below,

@@ -62,25 +62,31 @@ static std::string getTensorSignature(Type tensorType) {
   return "ptr";
 }
 
-static std::string getOrCreateWrapper(const std::string &baseFnName,
-                                      ArrayRef<Type> originalTypes = {}) {
-  std::string signature = baseFnName;
-  for (Type t : originalTypes) {
-    signature += "_" + getTensorSignature(t);
-  }
+struct WrapperNameRegistry {
+  llvm::StringMap<std::string> signatureToWrapper;
+  llvm::StringMap<int64_t> fnCounters;
 
-  static llvm::StringMap<std::string> signatureToWrapper;
-  auto it = signatureToWrapper.find(signature);
-  if (it != signatureToWrapper.end()) {
-    return it->second;
-  }
+  std::string getOrCreate(ModuleOp moduleOp, const std::string &baseFnName,
+                          ArrayRef<Type> originalTypes = {}) {
+    std::string signature = baseFnName;
+    for (Type t : originalTypes) {
+      signature += "_" + getTensorSignature(t);
+    }
 
-  static llvm::StringMap<int64_t> fnCounters;
-  int64_t fnNum = fnCounters[baseFnName]++;
-  std::string wrapperName = baseFnName + "_wrapper_" + std::to_string(fnNum);
-  signatureToWrapper[signature] = wrapperName;
-  return wrapperName;
-}
+    auto it = signatureToWrapper.find(signature);
+    if (it != signatureToWrapper.end()) {
+      return it->second;
+    }
+
+    int64_t &fnNum = fnCounters[baseFnName];
+    std::string wrapperName;
+    do {
+      wrapperName = baseFnName + "_wrapper_" + std::to_string(fnNum++);
+    } while (moduleOp && moduleOp.lookupSymbol(wrapperName));
+    signatureToWrapper[signature] = wrapperName;
+    return wrapperName;
+  }
+};
 
 static Value conditionalDump(OpBuilder &builder, Location loc, Value value,
                              StringRef label, bool debugDump) {
@@ -256,9 +262,11 @@ struct DumpOpConversion : public OpConversionPattern<enzyme::DumpOp> {
   using OpConversionPattern::OpConversionPattern;
 
   std::string backend;
-  DumpOpConversion(std::string backend, MLIRContext *context,
-                   PatternBenefit benefit = 1)
-      : OpConversionPattern(context, benefit), backend(backend) {}
+  WrapperNameRegistry *wrapperRegistry;
+  DumpOpConversion(std::string backend, WrapperNameRegistry &wrapperRegistry,
+                   MLIRContext *context, PatternBenefit benefit = 1)
+      : OpConversionPattern(context, benefit), backend(backend),
+        wrapperRegistry(&wrapperRegistry) {}
 
   LogicalResult
   matchAndRewrite(enzyme::DumpOp op, OpAdaptor adaptor,
@@ -276,7 +284,8 @@ struct DumpOpConversion : public OpConversionPattern<enzyme::DumpOp> {
 
       std::string dumpFn = "enzyme_probprog_dump";
       SmallVector<Type> originalTypes = {valueType};
-      std::string wrapperFn = getOrCreateWrapper(dumpFn, originalTypes);
+      std::string wrapperFn =
+          wrapperRegistry->getOrCreate(moduleOp, dumpFn, originalTypes);
 
       auto shape = valueType.getShape();
       size_t ndims = shape.size();
@@ -1452,8 +1461,9 @@ struct LowerImpulseTraceOpsPass
     target.addIllegalOp<enzyme::DumpOp>();
 
     RewritePatternSet patterns(context);
+    WrapperNameRegistry wrapperRegistry;
 
-    patterns.add<DumpOpConversion>(backend, context);
+    patterns.add<DumpOpConversion>(backend, wrapperRegistry, context);
 
     if (failed(applyPartialConversion(getOperation(), target,
                                       std::move(patterns)))) {

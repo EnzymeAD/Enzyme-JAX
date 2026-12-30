@@ -45,6 +45,7 @@
 #include "mlir/Target/LLVMIR/Export.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Passes.h"
+#include "llvm/ADT/StringExtras.h"
 
 #include "src/enzyme_ad/jax/Passes/EnzymeHLOPatterns.h"
 #include "src/enzyme_ad/jax/Passes/JITCallOrdering.h"
@@ -277,7 +278,8 @@ bool initJIT() {
   return true;
 }
 
-CallInfo CompileHostModule(mlir::ModuleOp modOp, bool dump_final_module) {
+CallInfo CompileHostModule(mlir::ModuleOp modOp, StringRef dylibSuffix,
+                           bool dump_final_module) {
   std::unique_ptr<llvm::LLVMContext> ctx(new llvm::LLVMContext);
   auto llvmModule = translateModuleToLLVMIR(modOp, *ctx);
   if (!llvmModule) {
@@ -294,8 +296,7 @@ CallInfo CompileHostModule(mlir::ModuleOp modOp, bool dump_final_module) {
   if (dump_final_module) {
     llvm::errs() << " final_llvm_module before jit: " << *llvmModule << "\n";
   }
-  auto LibA =
-      JIT->createJITDylib("enzymejitdl_" + std::to_string(jitkernels.size()));
+  auto LibA = JIT->createJITDylib(("enzymejitdl_" + dylibSuffix).str());
   if (auto Err = JIT->addIRModule(
           LibA.get(),
           llvm::orc::ThreadSafeModule(std::move(llvmModule), std::move(ctx)))) {
@@ -552,9 +553,8 @@ CallInfo CompileCall(SymbolTableCollection &symbolTable, mlir::Location loc,
     return found->second;
   }
 
-  static size_t id = 0;
-  submod.setName("jitoffload" + std::to_string(id));
-  id++;
+  std::string digestHex = llvm::toHex(key, /*LowerCase=*/true);
+  submod.setName("jitoffload_" + digestHex);
 
   SmallVector<Operation *> toErase;
   submod.walk([&](LLVM::InlineAsmOp asmop) {
@@ -571,7 +571,7 @@ CallInfo CompileCall(SymbolTableCollection &symbolTable, mlir::Location loc,
     return {};
   }
 
-  auto ptr = CompileHostModule(submod, dump_final_module);
+  auto ptr = CompileHostModule(submod, digestHex, dump_final_module);
   jitkernels[key] = ptr;
   submod.erase();
   return ptr;
