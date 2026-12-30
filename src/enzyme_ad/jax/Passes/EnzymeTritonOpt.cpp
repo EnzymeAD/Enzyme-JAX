@@ -2551,6 +2551,101 @@ struct PromoteScalarHistory : OpRewritePattern<memref::AllocOp> {
   }
 };
 
+// Unroll a short pair of elementwise recurrences together. Addressing a
+// tape by a runtime iteration would otherwise send a handful of values
+// per thread through global memory. Keep the exact operations and order,
+// and connect each load directly to its producer in the opposite sweep.
+struct PromoteVectorHistory : OpRewritePattern<memref::AllocOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(memref::AllocOp alloc,
+                                PatternRewriter &b) const override {
+    auto type = alloc.getType();
+    if (type.getRank() != 1 || !type.hasStaticShape() ||
+        !isa<RankedTensorType>(type.getElementType()))
+      return failure();
+    int64_t n = type.getDimSize(0);
+    if (n < 2 || n > 16)
+      return failure();
+    auto first = LoopTape::match(alloc);
+    if (!first)
+      return failure();
+    auto fwd = first->forward, rev = first->reverse;
+    if (!fwd.getInductionVar().getType().isInteger(32) ||
+        getConstantIntValue(fwd.getStep()) != 1 || !fwd->getAttrs().empty() ||
+        !rev->getAttrs().empty())
+      return failure();
+    // Bound instruction growth and the total live history independently.
+    // The latter counts saved vectors in both masks and floating point.
+    SmallVector<LoopTape> tapes;
+    DenseMap<Operation *, unsigned> accesses;
+    int64_t bits = 0, ops = 0;
+    for (auto loop : {fwd, rev}) {
+      for (Operation &op : loop.getBody()->without_terminator()) {
+        if (++ops * n > 512 || op.getNumRegions() != 0)
+          return failure();
+        if (accesses.contains(&op) || isMemoryEffectFree(&op))
+          continue;
+        auto store = dyn_cast<memref::StoreOp>(op);
+        if (!store || loop != fwd)
+          return failure();
+        auto other = store.getMemref().getDefiningOp<memref::AllocOp>();
+        auto tape = other ? LoopTape::match(other) : std::nullopt;
+        if (!tape || tape->forward != fwd || tape->reverse != rev ||
+            tape->store != &op)
+          return failure();
+        auto vec = dyn_cast<RankedTensorType>(store.getValue().getType());
+        if (!vec || vec.getRank() != 1 || !vec.hasStaticShape() ||
+            vec.getDimSize(0) > 1024 || !vec.getElementType().isIntOrFloat())
+          return failure();
+        bits += vec.getNumElements() * vec.getElementTypeBitWidth() * n;
+        if (bits > 16 * 1024 * 8)
+          return failure();
+        accesses[&op] = tapes.size();
+        accesses[tape->load] = tapes.size();
+        tapes.push_back(*tape);
+      }
+    }
+    if (!accesses.contains(first->store))
+      return failure();
+
+    SmallVector<SmallVector<Value>> history(tapes.size());
+    auto expand = [&](scf::ForOp loop, bool forward) {
+      b.setInsertionPoint(loop);
+      SmallVector<Value> args(loop.getInitArgs());
+      for (int64_t i = 0; i < n; ++i) {
+        IRMapping map;
+        map.map(
+            loop.getInductionVar(),
+            arith::ConstantIntOp::create(b, loop.getLoc(), i, 32).getResult());
+        map.map(loop.getRegionIterArgs(), args);
+        for (Operation &op : loop.getBody()->without_terminator()) {
+          auto it = accesses.find(&op);
+          if (it == accesses.end())
+            b.clone(op, map);
+          else if (forward)
+            history[it->second].push_back(
+                map.lookupOrDefault(op.getOperand(0)));
+          else
+            map.map(op.getResult(0), history[it->second][n - 1 - i]);
+        }
+        args.clear();
+        for (Value v : loop.getBody()->getTerminator()->getOperands())
+          args.push_back(map.lookupOrDefault(v));
+      }
+      b.replaceOp(loop, args);
+    };
+    expand(fwd, /*forward=*/true);
+    expand(rev, /*forward=*/false);
+    for (auto &tape : tapes)
+      if (tape.dealloc)
+        b.eraseOp(tape.dealloc);
+    // Other allocations are dead and can be removed by the greedy driver.
+    b.eraseOp(alloc);
+    return success();
+  }
+};
+
 struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
   ReplayImmutableLoad(MLIRContext *ctx, StringRef function,
                       ArrayRef<int64_t> readonlyArgs,
@@ -5851,6 +5946,8 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     }
     if (knownAccesses && options.cudaAtomicAdd)
       reductions.add<PromoteScalarHistory>(module.getContext());
+    if (knownAccesses && options.cudaAtomicAdd && options.scheduleLoopLoads > 1)
+      reductions.add<PromoteVectorHistory>(module.getContext());
     if (options.tensorCoreReduce) {
       enzyme::addTensorCoreReduce(reductions, fn.getName());
       reductions.add<SaveTruncatedState>(module.getContext());
