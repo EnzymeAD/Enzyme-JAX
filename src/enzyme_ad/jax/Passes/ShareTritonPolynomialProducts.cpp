@@ -15,6 +15,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include <map>
 #include <optional>
+#include <tuple>
 
 using namespace mlir;
 namespace {
@@ -30,6 +31,9 @@ struct Term {
   Monomial factors;
   Value scale;
   bool negative = false;
+  // A node number for a shared pair, or zero for a single monomial.
+  unsigned combined = 0;
+  bool consumed = false;
 };
 using Polynomial = SmallVector<Term, 1>;
 
@@ -44,7 +48,12 @@ struct Projection {
   DenseMap<Value, unsigned> inputs;
   DenseSet<Operation *> multiplications;
   std::map<Monomial, unsigned> indices;
-  SmallVector<std::pair<unsigned, unsigned>> products;
+  struct Node {
+    enum Kind { Mul, Add, Sub };
+    unsigned lhs, rhs;
+    Kind kind;
+  };
+  SmallVector<Node> nodes;
 
   explicit Projection(Operation *firstStore) : insert(firstStore) {
     for (auto load : insert->getBlock()->getOps<tt::LoadOp>()) {
@@ -126,8 +135,8 @@ struct Projection {
         halves[i % 2].push_back(factor);
       unsigned left = plan(halves[0]);
       unsigned right = plan(halves[1]);
-      it->second = values.size() + products.size();
-      products.emplace_back(left, right);
+      it->second = values.size() + nodes.size();
+      nodes.push_back({left, right, Node::Mul});
     }
     return it->second;
   }
@@ -140,24 +149,110 @@ struct Projection {
     for (Operation *op : multiplications)
       for (Value v : op->getOperands())
         old += !v.getDefiningOp<arith::ConstantOp>();
-    return scales + 2 * products.size() < old;
+    return scales + 2 * nodes.size() < old;
   }
 
-  void emit(ArrayRef<tt::StoreOp> stores, ArrayRef<Polynomial> columns) {
+  // Emit only on first use. Building every shared pair before processing
+  // the first column would keep many unrelated products live together.
+  Value materialize(OpBuilder &b, Location loc, unsigned id) {
+    if (values[id])
+      return values[id];
+    auto [i, j, kind] = nodes[id - inputs.size()];
+    Value x = materialize(b, loc, i);
+    Value y = materialize(b, loc, j);
+    switch (kind) {
+    case Node::Mul:
+      return values[id] = arith::MulFOp::create(b, loc, x, y);
+    case Node::Add:
+      return values[id] = arith::AddFOp::create(b, loc, x, y);
+    case Node::Sub:
+      return values[id] = arith::SubFOp::create(b, loc, x, y);
+    }
+    llvm_unreachable("unknown projection node");
+  }
+
+  // If several columns use c_i*m +/- c_i*n, differentiate a shared m +/- n
+  // once. In particular, the scaled incoming seeds are now added just once
+  // for the two products. Compare the original literals without rounding.
+  void sharePairs(MutableArrayRef<Polynomial> columns) {
+    using Key = std::tuple<unsigned, unsigned, bool>;
+    using Uses = SmallVector<std::pair<Term *, Term *>, 2>;
+    std::map<Key, Uses> pairs;
+    for (Polynomial &column : columns) {
+      // Bound the quadratic search. Require distinct monomials so a pair
+      // occurs at most once per column and its two terms cannot overlap.
+      if (column.size() > 32)
+        continue;
+      DenseSet<unsigned> seen;
+      if (llvm::any_of(column, [&](const Term &t) {
+            return !seen.insert(indices.find(t.factors)->second).second;
+          }))
+        continue;
+      DenseMap<uint64_t, SmallVector<std::pair<Term *, bool>, 2>> groups;
+      for (Term &term : column) {
+        if (!term.scale)
+          continue;
+        auto c = cast<SplatElementsAttr>(
+                     term.scale.getDefiningOp<arith::ConstantOp>().getValue())
+                     .getSplatValue<APFloat>();
+        bool negative = c.isNegative() != term.negative;
+        c.clearSign();
+        auto &group = groups[c.bitcastToAPInt().getZExtValue()];
+        for (auto [other, sign] : group) {
+          Term *a = other, *d = &term;
+          if (d->factors < a->factors)
+            std::swap(a, d);
+          pairs[{indices.find(a->factors)->second,
+                 indices.find(d->factors)->second, sign != negative}]
+              .emplace_back(a, d);
+        }
+        group.emplace_back(&term, negative);
+      }
+    }
+    SmallVector<decltype(pairs)::value_type *> order;
+    for (auto &entry : pairs)
+      if (entry.second.size() >= 2)
+        order.push_back(&entry);
+    llvm::stable_sort(order, [](auto *a, auto *b) {
+      return a->second.size() > b->second.size();
+    });
+    for (auto *entry : order) {
+      auto &uses = entry->second;
+      llvm::erase_if(uses, [](auto pair) {
+        return pair.first->consumed || pair.first->combined ||
+               pair.second->consumed || pair.second->combined;
+      });
+      if (uses.size() < 2)
+        continue;
+      auto [x, y, difference] = entry->first;
+      unsigned id = inputs.size() + nodes.size();
+      nodes.push_back({x, y, difference ? Node::Sub : Node::Add});
+      for (auto [first, second] : uses) {
+        first->combined = id;
+        second->consumed = true;
+      }
+    }
+  }
+
+  void emit(ArrayRef<tt::StoreOp> stores, MutableArrayRef<Polynomial> columns) {
     OpBuilder b(insert);
-    unsigned numInputs = values.size();
+    sharePairs(columns);
+    values.resize(inputs.size() + nodes.size());
     for (auto [candidate, terms] : llvm::zip_equal(stores, columns)) {
       tt::StoreOp store = candidate;
       Location loc = store.getLoc();
       Value sum;
+      // Reuse the most frequent pairs first. Preserve the relative order
+      // of terms without a shared sum.
+      llvm::stable_sort(terms, [](const Term &a, const Term &b) {
+        return a.combined && (!b.combined || a.combined < b.combined);
+      });
       for (const Term &term : terms) {
-        // Materialize at the first use, including all dependencies.
-        unsigned id = indices.find(term.factors)->second;
-        while (values.size() <= id) {
-          auto [i, j] = products[values.size() - numInputs];
-          values.push_back(arith::MulFOp::create(b, loc, values[i], values[j]));
-        }
-        Value product = values[id];
+        if (term.consumed)
+          continue;
+        unsigned id =
+            term.combined ? term.combined : indices.find(term.factors)->second;
+        Value product = materialize(b, loc, id);
         if (Value c = term.scale) {
           if (term.negative)
             c = arith::NegFOp::create(b, loc, c);
