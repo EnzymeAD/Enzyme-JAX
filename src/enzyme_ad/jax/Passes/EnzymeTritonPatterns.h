@@ -37,6 +37,7 @@ void addDetachSoftmaxShift(RewritePatternSet &patterns,
                            PatternBenefit benefit = 1);
 void narrowTritonAtomicDots(triton::FuncOp fn, ArrayRef<int64_t> gradientArgs,
                             bool narrowCarriedDotInputs,
+                            bool narrowPairedDotInputs,
                             bool narrowNegatedDotInputs);
 void addTensorCoreReduce(RewritePatternSet &patterns, StringRef function,
                          PatternBenefit benefit = 1);

@@ -2061,6 +2061,12 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     directly. Require both inputs to have the same FP16 or BF16 type
     as the rounded product. Preserve the result casts and mask.
 
+    With narrow-paired-dot-inputs, tensor-core-reduce can round the
+    FP32 seed of a scaled dot's pullback if its partner dot already
+    uses the rounded seed. Keep the product in FP32 through the two
+    scales. This changes gradient rounding and requires explicit
+    permission even if AD emits fast arithmetic on the product rule.
+
     With narrow-carried-dot-inputs, tensor-core-reduce can also round
     an FP32 loop argument at each eligible gradient dot. The other
     multiplicand must be promoted from the type to which the result is
@@ -2186,6 +2192,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
            "Use FP16/BF16 dot operands and FP32 loop accumulators">,
     Option<"narrowCarriedDotInputs", "narrow-carried-dot-inputs", "bool", "false",
            "Round FP32 loop-carried multiplicands in mixed-precision gradient dots">,
+    Option<"narrowPairedDotInputs", "narrow-paired-dot-inputs", "bool", "false",
+           "Allow paired gradient dots of scaled products to share a rounded FP32 seed">,
     Option<"narrowNegatedDotInputs", "narrow-negated-dot-inputs", "bool", "false",
            "Recover negated FP16/BF16 inputs of rounded gradient dots">,
     Option<"scheduleLoopLoads", "schedule-loop-loads", "unsigned", "0",

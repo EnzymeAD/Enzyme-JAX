@@ -543,9 +543,9 @@ static bool feedsReduction(Value start, ArrayRef<int64_t> gradients,
 // leaving the carry, its update and any other readers in FP32.
 struct NarrowGradientDotInputs : OpRewritePattern<tt::DotOp> {
   NarrowGradientDotInputs(MLIRContext *ctx, ArrayRef<int64_t> gradients,
-                          bool carried, bool negated)
+                          bool carried, bool paired, bool negated)
       : OpRewritePattern(ctx), gradients(gradients), carried(carried),
-        negated(negated) {}
+        paired(paired), negated(negated) {}
 
   // Enzyme emits both -ext(x) and 0 - ext(x). Narrow the result of the
   // original sign operation so that the two forms retain their zero signs.
@@ -638,7 +638,7 @@ struct NarrowGradientDotInputs : OpRewritePattern<tt::DotOp> {
           ext && ext->hasOneUse() && ext.getType() == dot.getType() &&
           isa<arith::AddFOp>(*ext->getUsers().begin()))
         return failure();
-    if (pairedSeed(dot, trunc, elem)) {
+    if (paired && pairedSeed(dot, trunc, elem)) {
       Reduction::narrowInputs(rewriter, dot, elem);
       // Apply both scales to the FP32 accumulator, as for the other
       // matched intermediate products. Keep all other seed uses intact.
@@ -656,7 +656,7 @@ struct NarrowGradientDotInputs : OpRewritePattern<tt::DotOp> {
 
 private:
   ArrayRef<int64_t> gradients;
-  bool carried, negated;
+  bool carried, paired, negated;
 };
 
 // In the pullback of a low-precision dot, Enzyme also promotes operands
@@ -828,6 +828,7 @@ private:
 void mlir::enzyme::narrowTritonAtomicDots(tt::FuncOp fn,
                                           ArrayRef<int64_t> gradientArgs,
                                           bool narrowCarriedDotInputs,
+                                          bool narrowPairedDotInputs,
                                           bool narrowNegatedDotInputs) {
   // Match the complete reduction before simplifying a scaled intermediate
   // can remove the casts that identify one of the two contributions.
@@ -841,6 +842,7 @@ void mlir::enzyme::narrowTritonAtomicDots(tt::FuncOp fn,
                                            PatternBenefit(1), gradientArgs);
   intermediates.add<NarrowGradientDotInputs>(fn.getContext(), gradientArgs,
                                              narrowCarriedDotInputs,
+                                             narrowPairedDotInputs,
                                              narrowNegatedDotInputs);
   walkAndApplyPatterns(fn, std::move(intermediates));
 }

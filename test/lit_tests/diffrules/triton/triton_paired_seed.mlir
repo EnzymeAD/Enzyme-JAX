@@ -1,12 +1,13 @@
 // REQUIRES: triton
-// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=paired gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true" | FileCheck %s
-// RUN: sed 's/f16/bf16/g' %s | enzymexlamlir-opt --enzyme-triton-opt="function=paired gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true" | FileCheck %s
-// RUN: sed 's/ fastmath<fast>//g' %s | enzymexlamlir-opt --enzyme-triton-opt="function=paired gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/%%low =/s/%%seed/%%scale/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=paired gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/%%db =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=paired gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/%%a0 = tt.atomic/d' %s | enzymexlamlir-opt --enzyme-triton-opt="function=paired gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/%%s = tt.atomic/d' %s | enzymexlamlir-opt --enzyme-triton-opt="function=paired gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true" | FileCheck %s --check-prefix=KEEP
-// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=paired tensor-core-reduce=true" | FileCheck %s --check-prefix=KEEP
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=paired gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true narrow-paired-dot-inputs=true" | FileCheck %s
+// RUN: sed 's/f16/bf16/g' %s | enzymexlamlir-opt --enzyme-triton-opt="function=paired gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true narrow-paired-dot-inputs=true" | FileCheck %s
+// RUN: sed 's/ fastmath<fast>//g' %s | enzymexlamlir-opt --enzyme-triton-opt="function=paired gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true narrow-paired-dot-inputs=true" | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/%%low =/s/%%seed/%%scale/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=paired gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true narrow-paired-dot-inputs=true" | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/%%db =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=paired gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true narrow-paired-dot-inputs=true" | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/%%a0 = tt.atomic/d' %s | enzymexlamlir-opt --enzyme-triton-opt="function=paired gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true narrow-paired-dot-inputs=true" | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/%%s = tt.atomic/d' %s | enzymexlamlir-opt --enzyme-triton-opt="function=paired gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true narrow-paired-dot-inputs=true" | FileCheck %s --check-prefix=KEEP
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=paired tensor-core-reduce=true narrow-paired-dot-inputs=true" | FileCheck %s --check-prefix=KEEP
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=paired gradient-args=0 gradient-grid=2,1,1 tensor-core-reduce=true" | FileCheck %s --check-prefix=KEEP
 
 // The adjoint of A @ (B * scale) already multiplies the rounded seed
 // into the transpose of the scaled B. Both product-rule terms can use

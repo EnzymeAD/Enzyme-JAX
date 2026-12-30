@@ -5330,6 +5330,7 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     if (options.tensorCoreReduce && !options.gradientArgs.empty())
       enzyme::narrowTritonAtomicDots(fn, options.gradientArgs,
                                      options.narrowCarriedDotInputs,
+                                     options.narrowPairedDotInputs,
                                      options.narrowNegatedDotInputs);
     dropGradientRoundTrips(wideUpdates);
     if (failed(applyPatternsGreedily(fn, std::move(patterns), config)))
@@ -5534,6 +5535,7 @@ struct EnzymeTritonOptPass final
     options.cachePrimalExp = cachePrimalExp;
     options.foldZeroSumProjections = foldZeroSumProjections;
     options.narrowCarriedDotInputs = narrowCarriedDotInputs;
+    options.narrowPairedDotInputs = narrowPairedDotInputs;
     options.narrowNegatedDotInputs = narrowNegatedDotInputs;
     options.scheduleLoopLoads = scheduleLoopLoads;
     options.simplifyRmsJvp = simplifyRmsJvp;
