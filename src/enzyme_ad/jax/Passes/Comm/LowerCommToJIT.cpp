@@ -1294,7 +1294,7 @@ lowerNcclCollective(Operation *op, Value sendbuff, bool inPlace,
   scalars.push_back({jit.in(comm), type_ptr});
 
   jit.body([&](JITCallOpBodyBuilder &body) {
-      // TODO used by FuseJIT, to be removed
+    // TODO used by FuseJIT, to be removed
     body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
     Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
     SmallVector<JITCallArg> args{send, recv};
