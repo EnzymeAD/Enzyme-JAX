@@ -554,6 +554,21 @@ struct AtomicRMWRev
     if (!op.getResult().use_empty() && !g->isConstantValue(op.getResult()))
       return op.emitOpError("cannot differentiate an active atomic add return "
                             "value without the original atomic order");
+
+    // An unobserved, relaxed reduction into a discarded output needs
+    // only the seed read below. Check every view of the destination:
+    // another contributor could read the running sum or synchronize.
+    Value root = triton_detail::pointerRoot(op.getPtr());
+    auto reduction = [](Operation *use) {
+      auto update = dyn_cast<triton::AtomicRMWOp>(use);
+      return update && update.getAtomicRmwOp() == triton::RMWOp::FADD &&
+             update.getSem() == triton::MemSemantic::RELAXED &&
+             update.getResult().use_empty();
+    };
+    if (g->primalStoreElidable(root) &&
+        !triton_detail::findInvalidUse(root, reduction))
+      g->erase(g->getNewFromOriginal(orig));
+
     if (g->isConstantValue(op.getVal()))
       return success();
 
