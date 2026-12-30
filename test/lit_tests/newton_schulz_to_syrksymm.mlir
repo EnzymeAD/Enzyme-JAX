@@ -30,10 +30,10 @@ module {
 
 // CHECK: module {
 // CHECK-NEXT:   func.func @main(%arg0: tensor<5x4xf32>) -> tensor<5x4xf32> {
-// CHECK-DAG: %[[cst2:.+]] = stablehlo.constant {enzymexla.finite = [#enzymexla.guaranteed<GUARANTEED>], enzymexla.no_nan = [#enzymexla.guaranteed<GUARANTEED>]} dense<2.031500e+00> : tensor<f32>
+// CHECK-DAG: %[[cst2:.+]] = stablehlo.constant dense<2.031500e+00> : tensor<f32>
 // CHECK-DAG: %[[cst0:.+]] = stablehlo.constant dense<0.000000e+00> : tensor<4x4xf32>
 // CHECK-DAG: %[[cst1:.+]] = stablehlo.constant dense<1.000000e+00> : tensor<f32>
-// CHECK-DAG: %[[cstm0:.+]] = stablehlo.constant {enzymexla.finite = [#enzymexla.guaranteed<GUARANTEED>], enzymexla.no_nan = [#enzymexla.guaranteed<GUARANTEED>]} dense<0.000000e+00> : tensor<f32>
+// CHECK-DAG: %[[cstm0:.+]] = stablehlo.constant dense<0.000000e+00> : tensor<f32>
 // CHECK-DAG: %[[c0:.+]] = stablehlo.constant dense<0> : tensor<i64>
 // CHECK-DAG: %[[c5:.+]] = stablehlo.constant dense<5> : tensor<i64>
 // CHECK-DAG: %[[c1:.+]] = stablehlo.constant dense<1> : tensor<i64>
