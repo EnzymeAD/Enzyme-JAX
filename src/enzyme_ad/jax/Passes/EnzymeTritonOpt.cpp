@@ -4114,6 +4114,48 @@ struct ReuseScaledProduct : OpRewritePattern<arith::MulFOp> {
     return true;
   }
 
+  // Adjoints of a scaled monomial can have (s * x) * c and (s * y) * c.
+  // Put the common s * c in the same order at both sites so CSE can
+  // share it. Only move the constant inward, across single-use fast
+  // products, and only when there is a second use of the scale.
+  static LogicalResult shareScale(PatternRewriter &b, arith::MulFOp op,
+                                  arith::MulFOp pair) {
+    Value scale = op.getRhs();
+    DenseFPElementsAttr coeff;
+    if (!matchPattern(scale, m_Constant(&coeff)) || !coeff.isSplat() ||
+        !coeff.getSplatValue<APFloat>().isNormal() ||
+        matchPattern(pair.getLhs(), m_Constant()) ||
+        matchPattern(pair.getRhs(), m_Constant()))
+      return failure();
+
+    for (unsigned i = 0; i < 2; ++i) {
+      Value seed = pair->getOperand(i);
+      for (Operation *user : seed.getUsers()) {
+        auto other = dyn_cast<arith::MulFOp>(user);
+        if (!other || other == pair || other->getBlock() != op->getBlock() ||
+            !fastBinary<arith::MulFOp>(other.getResult()))
+          continue;
+        if (other.getRhs() != scale) {
+          if (!other->hasOneUse() ||
+              matchPattern(other.getLhs(), m_Constant()) ||
+              matchPattern(other.getRhs(), m_Constant()))
+            continue;
+          auto mul = dyn_cast<arith::MulFOp>(*other->user_begin());
+          if (!mul || mul->getBlock() != op->getBlock() ||
+              mul.getRhs() != scale ||
+              !fastBinary<arith::MulFOp>(mul.getResult()))
+            continue;
+        }
+        auto scaled = arith::MulFOp::create(b, op.getLoc(), seed, scale,
+                                            op.getFastmath());
+        b.replaceOpWithNewOp<arith::MulFOp>(op, pair->getOperand(1 - i), scaled,
+                                            op.getFastmath());
+        return success();
+      }
+    }
+    return failure();
+  }
+
   LogicalResult matchAndRewrite(arith::MulFOp op,
                                 PatternRewriter &rewriter) const override {
     auto type = dyn_cast<RankedTensorType>(op.getType());
@@ -4148,7 +4190,7 @@ struct ReuseScaledProduct : OpRewritePattern<arith::MulFOp> {
         return success();
       }
     }
-    return failure();
+    return shareScale(rewriter, op, pair);
   }
 };
 
