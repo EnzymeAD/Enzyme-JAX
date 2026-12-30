@@ -2182,6 +2182,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
            "Locally reassociate uniform-address CUDA gradient additions">,
     Option<"widenGradientSums", "widen-gradient-sums", "bool", "false",
            "Accumulate narrow gradient reductions and fast sums in FP32">,
+    Option<"packWideColumnSums", "pack-wide-column-sums", "bool", "false",
+           "Pack short widened FP32 moment sweeps into column reductions before AD">,
     Option<"reassociateGradientProducts", "reassociate-gradient-products", "bool", "false",
            "Factor and regroup fast FP32 and FP64 gradient products">,
     Option<"reuseSavedLSE", "reuse-saved-lse", "bool", "false",

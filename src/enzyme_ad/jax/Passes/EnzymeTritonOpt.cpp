@@ -5897,6 +5897,8 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
   // Keep folding and dead-code elimination inside TTIR. In particular, a
   // surrounding module may contain StableHLO and unrelated functions.
   auto run = [&](tt::FuncOp fn) -> LogicalResult {
+    if (options.packWideColumnSums)
+      enzyme::packTritonColumnSums(fn);
     RewritePatternSet patterns(module.getContext());
     if (failed(populateTritonPatterns(patterns, fn, options)))
       return failure();
@@ -6119,6 +6121,7 @@ struct EnzymeTritonOptPass final
     options.reuseSavedRsqrt = reuseSavedRsqrt;
     options.reduceUniformAtomics = reduceUniformAtomics;
     options.widenGradientSums = widenGradientSums;
+    options.packWideColumnSums = packWideColumnSums;
     options.reassociateGradientProducts = reassociateGradientProducts;
     options.polynomialOutputArgs.assign(polynomialOutputArgs.begin(),
                                         polynomialOutputArgs.end());
