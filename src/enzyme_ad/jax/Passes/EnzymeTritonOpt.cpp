@@ -31,6 +31,7 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Support/MathExtras.h"
@@ -4070,6 +4071,73 @@ static void removeLoopSeedClears(tt::FuncOp fn, const Options &opts) {
   }
 }
 
+// Lowering an FP64 divide to PTX generally introduces an expensive
+// correction sequence. Share a reciprocal within a block only when
+// each division explicitly allows it. Leave strict primal divisions
+// and single uses alone.
+static void shareGradientDivisors(tt::FuncOp fn) {
+  IRRewriter b(fn.getContext());
+  fn.walk([&](Block *block) {
+    llvm::MapVector<Value, SmallVector<arith::DivFOp>> groups;
+    llvm::DenseMap<std::pair<Value, Value>, Value> strict;
+    for (auto div :
+         llvm::make_early_inc_range(block->getOps<arith::DivFOp>())) {
+      auto type = dyn_cast<RankedTensorType>(div.getType());
+      if (!type || type.getEncoding() || !type.hasStaticShape() ||
+          !type.getElementType().isF64() || div.getRoundingmode())
+        continue;
+      auto key = std::make_pair(div.getLhs(), div.getRhs());
+      if (div.getFastmath() == arith::FastMathFlags::none)
+        strict.try_emplace(key, div.getResult());
+      if (!arith::bitEnumContainsAll(div.getFastmath(),
+                                     arith::FastMathFlags::arcp))
+        continue;
+      // CSE cannot merge divisions with different flags. A quotient
+      // already computed by the primal is more precise than the allowed
+      // reciprocal and does not need to be recomputed.
+      if (auto value = strict.lookup(key))
+        b.replaceOp(div, value);
+      else
+        groups[div.getRhs()].push_back(div);
+    }
+    for (auto &group : groups) {
+      auto &divs = group.second;
+      auto first = divs.front();
+      // A division's two adjoints can contain duplicate quotients
+      // before CSE. Count distinct numerators, not SSA definitions.
+      if (llvm::all_of(divs, [&](arith::DivFOp div) {
+            return div.getLhs() == first.getLhs();
+          }))
+        continue;
+      auto d = first.getRhs();
+      auto type = cast<RankedTensorType>(d.getType());
+      Location loc = first.getLoc();
+      b.setInsertionPoint(first);
+      auto constant = [&](double value) -> Value {
+        auto attr = SplatElementsAttr::get(type, b.getF64FloatAttr(value));
+        return arith::ConstantOp::create(b, loc, attr);
+      };
+      // The reciprocal of a subnormal may overflow even though the
+      // quotient is finite. Scale both operands by the same power of
+      // two before inverting. This is exact for every tiny denominator.
+      Value one = constant(1.0);
+      Value abs = math::AbsFOp::create(b, loc, d);
+      Value tiny =
+          arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OLT, abs,
+                                constant(std::numeric_limits<double>::min()));
+      Value scale =
+          arith::SelectOp::create(b, loc, tiny, constant(0x1p+54), one);
+      Value scaled = arith::MulFOp::create(b, loc, d, scale);
+      Value inverse = arith::DivFOp::create(b, loc, one, scaled);
+      for (auto div : divs) {
+        b.setInsertionPoint(div);
+        Value x = arith::MulFOp::create(b, div.getLoc(), div.getLhs(), scale);
+        b.replaceOpWithNewOp<arith::MulFOp>(div, x, inverse);
+      }
+    }
+  });
+}
+
 // Wide division and remainder are expensive when an exact launch dimension
 // survives as a runtime value. Resolve each divisor once, after the ownership
 // and tape proofs have finished matching the original address expressions.
@@ -5956,6 +6024,8 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     }
     if (failed(applyPatternsGreedily(fn, std::move(reductions), config)))
       return fn.emitError("enzyme-triton-opt reductions did not converge");
+    if (options.reassociateGradientProducts && options.cudaAtomicAdd)
+      shareGradientDivisors(fn);
     specializeWideDivisors(fn, options);
     // Schedule once, after replay and gradient motion have exposed the
     // independent loads. Unrolling earlier obscures the paired sweeps.
