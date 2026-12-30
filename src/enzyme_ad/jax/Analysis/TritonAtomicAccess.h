@@ -68,11 +68,12 @@ getTritonShiftedLoad(triton::AtomicRMWOp owner, triton::AtomicRMWOp shifted,
                      BlockArgument source, ArrayRef<int64_t> grid,
                      ArrayRef<int64_t> gradientConstants);
 
-// Check that a rank-one index is constant across all lanes of each
-// program and loop iteration, including masked lanes.
-bool isTritonUniformIndex(Value value, BlockArgument base,
-                          ArrayRef<int64_t> grid,
-                          ArrayRef<int64_t> gradientConstants);
+// Number of consecutive lanes guaranteed to have the same rank-one
+// index within each aligned group. The proof includes inactive lanes.
+// Return one when we cannot prove a profitable grouping.
+int64_t getTritonUniformWidth(Value value, BlockArgument base,
+                              ArrayRef<int64_t> grid,
+                              ArrayRef<int64_t> gradientConstants);
 
 // Comparisons that are constant over the entire launch, including inactive
 // lanes. A grid upper bound suffices because the proof covers the whole box.

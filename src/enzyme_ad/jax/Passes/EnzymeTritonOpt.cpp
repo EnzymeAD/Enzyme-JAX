@@ -1195,10 +1195,12 @@ private:
   // A gradient can be indexed by an unflattened row and then multiplied
   // by a runtime stride. Only the division needs an affine proof. The
   // stride need only be a splat. Reject unknown operations even below a
-  // proven division so we can replay lane zero without cloning a load.
-  Value uniformPointer(PatternRewriter &b, Value ptr, BlockArgument arg) const {
+  // proven division so we can replay group leaders without cloning a load.
+  Value uniformPointer(PatternRewriter &b, Value ptr, BlockArgument arg,
+                       int64_t &group) const {
     SmallVector<Value> order;
-    DenseMap<Value, bool> uniform;
+    DenseMap<Value, int64_t> uniform;
+    int64_t width = cast<RankedTensorType>(ptr.getType()).getDimSize(0);
     unsigned budget = 128;
     auto visit = [&](auto &&self, Value v) -> bool {
       if (uniform.contains(v))
@@ -1210,7 +1212,7 @@ private:
       Operation *op = v.getDefiningOp();
       if (!type || type.getRank() != 1 || type.getEncoding() || !op)
         return false;
-      bool same = true;
+      int64_t same = width;
       if (auto splat = dyn_cast<tt::SplatOp>(op)) {
         if (isa<ShapedType>(splat.getSrc().getType()))
           return false;
@@ -1219,7 +1221,7 @@ private:
         if (!data || !data.isSplat())
           return false;
       } else if (isa<tt::MakeRangeOp>(op)) {
-        same = type.getDimSize(0) == 1;
+        same = 1;
       } else {
         if (!isa<tt::AddPtrOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
                  arith::DivSIOp, arith::DivUIOp, arith::RemSIOp,
@@ -1228,43 +1230,62 @@ private:
         for (Value operand : op->getOperands()) {
           if (!self(self, operand))
             return false;
-          same &= uniform.lookup(operand);
+          same = std::min(same, uniform.lookup(operand));
         }
-        if (!same && isa<arith::DivSIOp, arith::DivUIOp>(op))
-          same = enzyme::isTritonUniformIndex(v, arg, grid, constants);
+        if (same < width && isa<arith::DivSIOp, arith::DivUIOp>(op))
+          same = std::max(
+              same, enzyme::getTritonUniformWidth(v, arg, grid, constants));
       }
       order.push_back(v);
       uniform[v] = same;
       return true;
     };
-    if (!visit(visit, ptr) || !uniform.lookup(ptr))
+    if (!visit(visit, ptr) || uniform.lookup(ptr) <= 1)
       return {};
-
-    IRMapping scalars;
+    group = uniform.lookup(ptr);
+    int64_t count = width / group;
+    auto leaderType = [&](Type type) -> Type {
+      if (count == 1)
+        return type;
+      return RankedTensorType::get({count}, type);
+    };
+    IRMapping leaders;
     for (Value v : order) {
       Operation *op = v.getDefiningOp();
       Location loc = op->getLoc();
+      Type type = leaderType(getElementTypeOrSelf(v));
+      auto replicate = [&](Value scalar) -> Value {
+        if (count == 1)
+          return scalar;
+        return tt::SplatOp::create(b, loc, type, scalar);
+      };
       if (auto splat = dyn_cast<tt::SplatOp>(op)) {
-        scalars.map(v, splat.getSrc());
+        leaders.map(v, replicate(splat.getSrc()));
       } else if (auto c = dyn_cast<arith::ConstantOp>(op)) {
         auto data = cast<DenseIntElementsAttr>(c.getValue());
-        scalars.map(v, arith::ConstantOp::create(
-                           b, loc, data.getSplatValue<IntegerAttr>())
-                           .getResult());
+        Value scalar = arith::ConstantOp::create(
+            b, loc, data.getSplatValue<IntegerAttr>());
+        leaders.map(v, replicate(scalar));
       } else if (auto range = dyn_cast<tt::MakeRangeOp>(op)) {
-        scalars.map(v,
-                    arith::ConstantIntOp::create(b, loc, range.getStart(), 32)
-                        .getResult());
+        Value lane = arith::ConstantIntOp::create(b, loc, range.getStart(), 32);
+        if (count > 1) {
+          Value ordinal = tt::MakeRangeOp::create(
+              b, loc, cast<RankedTensorType>(type), 0, count);
+          Value step = arith::ConstantIntOp::create(b, loc, group, 32);
+          Value delta = arith::MulIOp::create(b, loc, ordinal, replicate(step));
+          lane = arith::AddIOp::create(b, loc, replicate(lane), delta);
+        }
+        leaders.map(v, lane);
       } else {
         OperationState state(loc, op->getName());
         for (Value operand : op->getOperands())
-          state.addOperands(scalars.lookup(operand));
-        state.addTypes(getElementTypeOrSelf(v));
+          state.addOperands(leaders.lookup(operand));
+        state.addTypes(type);
         state.addAttributes(op->getAttrs());
-        scalars.map(v, b.create(state)->getResult(0));
+        leaders.map(v, b.create(state)->getResult(0));
       }
     }
-    return scalars.lookup(ptr);
+    return leaders.lookup(ptr);
   }
 
   LogicalResult reduceUniform(PatternRewriter &b, tt::AtomicRMWOp op,
@@ -1274,7 +1295,8 @@ private:
     if (!type || type.getRank() != 1 || type.getEncoding() ||
         type.getDimSize(0) <= 1)
       return failure();
-    Value ptr = uniformPointer(b, op.getPtr(), arg);
+    int64_t group;
+    Value ptr = uniformPointer(b, op.getPtr(), arg, group);
     if (!ptr)
       return failure();
 
@@ -1292,7 +1314,12 @@ private:
       inputs = {value};
       args = {elem, elem};
     }
-    auto sum = tt::ReduceOp::create(b, loc, inputs, 0);
+    int64_t count = type.getDimSize(0) / group;
+    if (count > 1)
+      for (Value &input : inputs)
+        input = tt::ReshapeOp::create(b, loc, ArrayRef<int64_t>{count, group},
+                                      input);
+    auto sum = tt::ReduceOp::create(b, loc, inputs, count > 1 ? 1 : 0);
     {
       OpBuilder::InsertionGuard guard(b);
       auto *body = b.createBlock(&sum.getRegion(), {}, args,
@@ -1309,9 +1336,10 @@ private:
                                                body->getArgument(3)));
       tt::ReduceReturnOp::create(b, loc, results);
     }
-    tt::AtomicRMWOp::create(
-        b, loc, elem, op.getAtomicRmwOp(), ptr, sum->getResult(0),
-        mask ? sum->getResult(1) : Value(), op.getSem(), op.getScope());
+    tt::AtomicRMWOp::create(b, loc, sum->getResult(0).getType(),
+                            op.getAtomicRmwOp(), ptr, sum->getResult(0),
+                            mask ? sum->getResult(1) : Value(), op.getSem(),
+                            op.getScope());
     b.eraseOp(op);
     return success();
   }

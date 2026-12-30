@@ -300,17 +300,32 @@ public:
     }
   }
 
-  bool uniformIndex(Value value) {
+  int64_t uniformWidth(Value value, int64_t width) {
     if (box.is_null() || lanes.size() != 1)
-      return false;
+      return 1;
     auto offset = index(value, lanes);
     if (offset.is_null())
-      return false;
+      return 1;
     // Forget the lane coordinate. If this is still a function of the
     // program and loop coordinates, lane zero represents the whole tile.
-    auto map = offset.as_map().intersect_domain(box).project_out(
-        isl::dim::in, lanes.front(), 1);
-    return !map.is_null() && map.is_single_valued().is_true();
+    unsigned lane = lanes.front();
+    auto addresses = offset.as_map().intersect_domain(box);
+    auto map = addresses.project_out(isl::dim::in, lane, 1);
+    if (!map.is_null() && map.is_single_valued().is_true())
+      return width;
+
+    // A flat tile may span several complete rows. Preserve the group
+    // number as an input and project out only the position within it.
+    // Try descending powers of two, avoiding very short reductions.
+    for (int64_t group = width / 2; group >= 16; group /= 2) {
+      auto id = variable(lane).scale_down(group).floor();
+      auto rows = addresses.flat_range_product(id.as_map())
+                      .project_out(isl::dim::in, lane, 1)
+                      .move_dims(isl::dim::in, lane, isl::dim::out, 1, 1);
+      if (!rows.is_null() && rows.is_single_valued().is_true())
+        return group;
+    }
+    return 1;
   }
 
   // Only replace a predicate if it has the same value for every program,
@@ -840,28 +855,30 @@ mlir::enzyme::getTritonShiftedLoad(tt::AtomicRMWOp owner,
   return std::nullopt;
 }
 
-bool mlir::enzyme::isTritonUniformIndex(Value value, BlockArgument base,
-                                        ArrayRef<int64_t> grid,
-                                        ArrayRef<int64_t> gradientConstants) {
+int64_t
+mlir::enzyme::getTritonUniformWidth(Value value, BlockArgument base,
+                                    ArrayRef<int64_t> grid,
+                                    ArrayRef<int64_t> gradientConstants) {
   auto type = dyn_cast<RankedTensorType>(value.getType());
   DenseMap<Value, int64_t> constants;
   if (!type || type.getRank() != 1 || type.getEncoding() ||
-      type.getDimSize(0) <= 0 || !value.getDefiningOp() ||
+      type.getDimSize(0) <= 1 || !llvm::isPowerOf2_64(type.getDimSize(0)) ||
+      !value.getDefiningOp() ||
       !getLaunchConstants(base, grid, gradientConstants, constants))
-    return false;
+    return 1;
   std::unique_ptr<isl_ctx, decltype(&isl_ctx_free)> ctx(isl_ctx_alloc(),
                                                         isl_ctx_free);
   if (!ctx)
-    return false;
+    return 1;
   isl_options_set_on_error(ctx.get(), ISL_ON_ERROR_CONTINUE);
   isl_ctx_set_max_operations(ctx.get(), 100000);
   auto loops =
       getLoopAxes(ctx.get(), value.getDefiningOp(), base.getOwner(), grid,
                   constants, /*allowClipped=*/false, /*allowConditional=*/true);
   if (!loops)
-    return false;
+    return 1;
   TileAccess access(ctx.get(), grid, *loops, type.getShape(), constants);
-  return access.uniformIndex(value);
+  return access.uniformWidth(value, type.getDimSize(0));
 }
 
 SmallVector<std::pair<Value, bool>>

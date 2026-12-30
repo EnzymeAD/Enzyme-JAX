@@ -7,6 +7,24 @@
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=wide gradient-args=0 zeroed-args=0 gradient-grid=12,1,1 cuda-atomic-add=true reduce-uniform-atomics=true" | FileCheck %s --check-prefix=WIDE
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=wide gradient-args=0 gradient-grid=12,1,1 cuda-atomic-add=true reduce-uniform-atomics=true" | FileCheck %s --check-prefix=ACCUM
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scatter gradient-args=0,1 gradient-grid=12,1,1 fp32-atomic-ftz=true cuda-atomic-add=true reduce-uniform-atomics=true" | FileCheck %s --check-prefix=SCATTER
+// RUN: sed 's/dense<128>/dense<16>/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=uniform gradient-args=0 gradient-grid=32,1,1 fp32-atomic-ftz=true cuda-atomic-add=true reduce-uniform-atomics=true" | FileCheck %s --check-prefix=GROUP
+// RUN: sed 's/dense<128>/dense<16>/;s/dense<2>/dense<1>/;s/start = 0 : i32, end = 128/start = 1 : i32, end = 129/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=uniform gradient-args=0 gradient-grid=32,1,1 fp32-atomic-ftz=true cuda-atomic-add=true reduce-uniform-atomics=true" | FileCheck %s --check-prefix=KEEP
+
+// Four distinct rows in a tile. The start of each 32-lane group
+// determines its address. An unaligned 16-lane row must not fold.
+// GROUP-LABEL: tt.func @uniform(
+// GROUP: tt.make_range {{.*}} : tensor<4xi32>
+// GROUP: %[[ADDR:.*]] = tt.addptr {{.*}} : tensor<4x!tt.ptr<f32>>, tensor<4xi32>
+// GROUP: %[[V:.*]] = arith.select %arg3, %arg2,
+// GROUP: %[[T:.*]] = tt.reshape %[[V]] : tensor<128xf32> -> tensor<4x32xf32>
+// GROUP: %[[M:.*]] = tt.reshape %arg3 : tensor<128xi1> -> tensor<4x32xi1>
+// GROUP: %[[SUM:.*]]:2 = "tt.reduce"(%[[T]], %[[M]])
+// GROUP-SAME: axis = 1
+// GROUP: add.rn.ftz.f32
+// GROUP: arith.ori
+// GROUP: tt.reduce.return
+// GROUP: tt.atomic_rmw fadd, relaxed, gpu, %[[ADDR]], %[[SUM]]#0, %[[SUM]]#1 : (tensor<4x!tt.ptr<f32>>, tensor<4xf32>, tensor<4xi1>)
+// GROUP-NEXT: tt.return
 
 // Each pair of programs shares a row. The runtime stride and arbitrary
 // mask do not affect this proof. Keep a single guarded update, even if the
