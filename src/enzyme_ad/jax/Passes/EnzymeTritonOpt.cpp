@@ -3969,6 +3969,85 @@ static void reuseSavedRsqrt(Value r, Value z) {
   }
 }
 
+// A saved reciprocal sqrt is also spelled 1 / sqrt(z). Only the exact
+// FP32 result can stand in for the inverse denominator.
+static math::SqrtOp reciprocalSqrt(Operation *producer) {
+  auto div = dyn_cast<arith::DivFOp>(producer);
+  if (!plainDivision(div) || !div.getType().isF32() ||
+      !matchPattern(div.getLhs(), m_OneFloat()))
+    return {};
+  auto root = div.getRhs().getDefiningOp<math::SqrtOp>();
+  if (!root || root.getFastmath() != arith::FastMathFlags::none)
+    return {};
+  return root;
+}
+
+template <typename Op> static Op fastBinary(Value value) {
+  auto op = value.getDefiningOp<Op>();
+  if (!op || op.getFastmath() != arith::FastMathFlags::fast ||
+      op.getRoundingmode())
+    return {};
+  return op;
+}
+
+// The adjoint of 1/sqrt(z) has two divisions by the primal root and
+// a third by twice the rematerialized root. Match the complete chain
+// before using the saved inverse. Keep Enzyme's guarded zero derivative.
+static void reuseSavedReciprocalSqrt(Value r, math::SqrtOp root) {
+  Value z = root.getOperand();
+  constexpr auto fast = arith::FastMathFlags::fast;
+  SmallVector<arith::SelectOp> candidates;
+  for (Operation *user : z.getUsers()) {
+    auto cmp = dyn_cast<arith::CmpFOp>(user);
+    if (!cmp || cmp.getPredicate() != arith::CmpFPredicate::OEQ ||
+        cmp.getLhs() != z || !matchPattern(cmp.getRhs(), m_PosZeroFloat()) ||
+        !cmp->hasOneUse())
+      continue;
+    auto select = dyn_cast<arith::SelectOp>(*cmp->user_begin());
+    if (select && select->getBlock() == r.getParentBlock() &&
+        r.getDefiningOp()->isBeforeInBlock(select) &&
+        matchPattern(select.getTrueValue(), m_PosZeroFloat()))
+      candidates.push_back(select);
+  }
+  for (auto select : candidates) {
+    auto slope = fastBinary<arith::DivFOp>(select.getFalseValue());
+    if (!slope)
+      continue;
+    auto neg = fastBinary<arith::SubFOp>(slope.getLhs());
+    auto twice = fastBinary<arith::MulFOp>(slope.getRhs());
+    APFloat scale(0.0f);
+    if (!neg || !twice || !matchPattern(neg.getLhs(), m_PosZeroFloat()) ||
+        !matchPattern(twice.getRhs(), m_ConstantFloat(&scale)) ||
+        !scale.isExactlyValue(2.0))
+      continue;
+    auto again = twice.getLhs().getDefiningOp<math::SqrtOp>();
+    auto product = fastBinary<arith::MulFOp>(neg.getRhs());
+    if (!again || again.getOperand() != z || again.getFastmath() != fast ||
+        !product)
+      continue;
+    auto lhs = fastBinary<arith::DivFOp>(product.getLhs());
+    auto rhs = fastBinary<arith::DivFOp>(product.getRhs());
+    if (!lhs || !rhs || lhs.getRhs() != root || rhs.getRhs() != root ||
+        !matchPattern(rhs.getLhs(), m_OneFloat()))
+      continue;
+    OpBuilder b(select);
+    Location loc = select.getLoc();
+    Value grad =
+        enzyme::triton_detail::rsqrtDerivative(b, loc, r, lhs.getLhs(), fast);
+    // Even the smallest positive FP32 subnormal has a finite reciprocal
+    // square root. Both signs of zero map to an infinity.
+    Value inf = arith::ConstantOp::create(
+        b, loc, b.getF32FloatAttr(std::numeric_limits<float>::infinity()));
+    Value magnitude = math::AbsFOp::create(b, loc, r);
+    Value zero = arith::CmpFOp::create(b, loc, arith::CmpFPredicate::OEQ,
+                                       magnitude, inf);
+    Value result =
+        arith::SelectOp::create(b, loc, zero, select.getTrueValue(), grad);
+    select.replaceAllUsesWith(result);
+    select.erase();
+  }
+}
+
 // Reusing a saved rsqrt can leave the old variance history with no
 // readers. Erase only private allocations used solely as destinations.
 struct DropUnreadTape : OpRewritePattern<memref::AllocOp> {
@@ -4240,7 +4319,9 @@ static void reuseSavedValue(tt::StoreOp store, BlockArgument output,
        producer->getOperand(0).getDefiningOp<tt::ReduceOp>()) ||
       (isa<arith::MulFOp>(producer) &&
        producer->getOperand(1).getDefiningOp<tt::ReduceOp>());
-  if (!scaledReduction &&
+  auto root =
+      options.reuseSavedRsqrt ? reciprocalSqrt(producer) : math::SqrtOp();
+  if (!scaledReduction && !root &&
       !enzyme::triton_detail::hasLibdeviceDerivative(producer) &&
       !isa<math::ExpOp, math::Exp2Op, math::TanhOp, math::SqrtOp, math::RsqrtOp,
            tt::ReduceOp, tt::DotOp>(producer))
@@ -4276,6 +4357,8 @@ static void reuseSavedValue(tt::StoreOp store, BlockArgument output,
     });
   if (options.reuseSavedRsqrt && isa<math::RsqrtOp>(producer))
     reuseSavedRsqrt(saved, producer->getOperand(0));
+  if (root)
+    reuseSavedReciprocalSqrt(saved, root);
 }
 
 static LogicalResult removeSavedOutputStores(tt::FuncOp fn,

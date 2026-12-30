@@ -1865,8 +1865,9 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     operand for the primal result after differentiation.
 
     With reuse-saved-rsqrt, use a saved FP32 reciprocal square root
-    in place of the reciprocal variance in a fast-math pullback. This
-    assumes finite positive variances and permits different rounding.
+    in a fast-math pullback of rsqrt or the guarded derivative of
+    1 / sqrt. This assumes finite positive variances and permits
+    different rounding. Preserve the explicit zero guard if present.
 
     fp32-gradient-args changes the ABI of the selected reverse function.
     Use FP32 storage for these disjoint FP16 or BF16 gradient pointers.
