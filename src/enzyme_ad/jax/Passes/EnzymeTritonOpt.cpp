@@ -77,6 +77,54 @@ struct CanonicalizePointerInduction : OpRewritePattern<scf::ForOp> {
     Value iteration;
     for (auto [i, arg] : llvm::enumerate(loop.getRegionIterArgs())) {
       auto tile = dyn_cast<RankedTensorType>(arg.getType());
+      // Integer offsets have the same induction as pointer tiles, but
+      // each increment wraps at the original index width. Reconstruct
+      // them before AD so a reverse sweep needs no address history.
+      if (tile && !tile.getEncoding() && loop.getResult(i).use_empty() &&
+          (tile.getElementType().isInteger(32) ||
+           tile.getElementType().isInteger(64))) {
+        auto update = yield.getOperand(i).getDefiningOp<arith::AddIOp>();
+        if (!update ||
+            update.getOverflowFlags() != arith::IntegerOverflowFlags::none)
+          continue;
+        Value delta;
+        if (update.getLhs() == arg)
+          delta = update.getRhs();
+        else if (update.getRhs() == arg)
+          delta = update.getLhs();
+        else
+          continue;
+        bool address = false;
+        for (auto *user : arg.getUsers()) {
+          if (isa<tt::AddPtrOp>(user))
+            address = true;
+          else if (user != update.getOperation()) {
+            address = false;
+            break;
+          }
+        }
+        if (!address)
+          continue;
+        auto splat = delta.getDefiningOp<tt::SplatOp>();
+        if (!splat || !loop.isDefinedOutsideOfLoop(splat.getSrc()))
+          continue;
+        Location loc = update.getLoc();
+        Value index = iv;
+        if (tile.getElementType().isInteger(64)) {
+          if (!iteration)
+            iteration = arith::ExtSIOp::create(rewriter, loc,
+                                               rewriter.getI64Type(), iv);
+          index = iteration;
+        }
+        Value distance =
+            arith::MulIOp::create(rewriter, loc, index, splat.getSrc());
+        Value step = tt::SplatOp::create(rewriter, loc, tile, distance);
+        Value offset =
+            arith::AddIOp::create(rewriter, loc, loop.getInitArgs()[i], step);
+        rewriter.replaceAllUsesWith(arg, offset);
+        remove.set(i);
+        continue;
+      }
       if ((tile && tile.getEncoding()) ||
           !isa<tt::PointerType>(tile ? tile.getElementType() : arg.getType()) ||
           !loop.getResult(i).use_empty())
