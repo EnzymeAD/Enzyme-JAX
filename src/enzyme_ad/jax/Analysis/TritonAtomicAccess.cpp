@@ -213,12 +213,31 @@ class TileAccess {
     auto cmp = mask.getDefiningOp<arith::CmpIOp>();
     if (!cmp)
       return unknown();
+    using Pred = arith::CmpIPredicate;
+    auto pred = cmp.getPredicate();
     auto a = index(cmp.getLhs(), axes);
     auto b = index(cmp.getRhs(), axes);
+    // A partial final tile makes min(tile, end - base) piecewise affine.
+    // For a signed upper bound the active lanes are the intersection of
+    // two affine tests. Check both operands over the full launch before
+    // restricting the domain. Keep the mask on the eventual store.
+    if (!a.is_null() && b.is_null() &&
+        (pred == Pred::slt || pred == Pred::sle)) {
+      Value bound = cmp.getRhs();
+      while (budget && peelShape(bound, axes))
+        --budget;
+      if (auto clip = bound.getDefiningOp<arith::MinSIOp>()) {
+        auto x = index(clip.getLhs(), axes);
+        auto y = index(clip.getRhs(), axes);
+        if (!x.is_null() && !y.is_null())
+          return pred == Pred::slt
+                     ? box.intersect(a.lt_set(x)).intersect(a.lt_set(y))
+                     : box.intersect(a.le_set(x)).intersect(a.le_set(y));
+      }
+    }
     if (a.is_null() || b.is_null())
       return unknown();
-    using Pred = arith::CmpIPredicate;
-    switch (cmp.getPredicate()) {
+    switch (pred) {
     case Pred::slt:
       return box.intersect(a.lt_set(b));
     case Pred::sle:
