@@ -11,17 +11,17 @@
 
 // The final seed is read only on the first iteration. The shifted row
 // pointer would enter the next program's rows on exactly that iteration.
-// Keep the barriers for unrelated effects. A clear on the opposite arm
-// can still zero a later seed load and must use the conservative proof.
+// With no other effects, the barriers are also redundant. A clear on the
+// opposite arm can still zero a later seed load and must be conservative.
 // CHECK-LABEL: tt.func @terminal(
 // CHECK: scf.for
 // CHECK: scf.if
 // CHECK: tt.load
-// CHECK-NEXT: gpu.barrier
+// CHECK-NOT: gpu.barrier
 // CHECK: tt.load
-// CHECK-NEXT: gpu.barrier
+// CHECK-NOT: gpu.barrier
 // CHECK: tt.load
-// CHECK-NEXT: gpu.barrier
+// CHECK-NOT: gpu.barrier
 // ROWS-DAG: %[[ROW:.*]] = tt.addptr %arg0,
 // FINAL-DAG: %[[END:.*]] = tt.addptr %arg1,
 // FINAL: tt.load %[[END]]

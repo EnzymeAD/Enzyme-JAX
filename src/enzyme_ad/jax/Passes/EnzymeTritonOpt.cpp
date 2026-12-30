@@ -345,45 +345,50 @@ static bool hasOnlyKnownAccesses(tt::FuncOp fn, bool checkLoads) {
 }
 
 // A generated read/clear barrier can also order unrelated memory effects.
-// Drop it only in a straight-line kernel where every write is isolated
-// from all reads and other writes. A single relaxed additive update per
-// destination is harmless even when several programs contribute to it.
+// Drop it only when every write is isolated from all reads and other
+// writes. A single relaxed additive update per destination is harmless
+// even when several programs contribute to it. In loops the same update
+// can execute repeatedly, so prove it never revisits an address locally.
 static bool
 independentGradientWrites(tt::FuncOp fn,
                           const enzyme::EnzymeTritonOptPassOptions &options) {
   if (!fn.getBody().hasOneBlock())
     return false;
   DenseSet<Value> seen;
-  for (Operation &op : fn.getBody().front()) {
+  auto independent = [&](Operation &op) {
     if (auto load = dyn_cast<tt::LoadOp>(&op)) {
-      if (load.getIsVolatile())
-        return false;
-      continue;
+      return !load.getIsVolatile();
     }
-    if (isa<gpu::BarrierOp, tt::ReturnOp>(&op) || isMemoryEffectFree(&op))
-      continue;
+    if (&op == fn ||
+        isa<gpu::BarrierOp, tt::ReturnOp, scf::ForOp, scf::IfOp>(&op) ||
+        isMemoryEffectFree(&op))
+      return true;
     if (!isa<tt::StoreOp, tt::AtomicRMWOp>(&op))
       return false;
     BlockArgument arg = kernelArgument(op.getOperand(0), fn.getName());
     if (!arg || !llvm::is_contained(options.gradientArgs, arg.getArgNumber()))
       return false;
     if (!seen.insert(arg).second)
-      continue;
+      return true;
     if (auto update = dyn_cast<tt::AtomicRMWOp>(&op)) {
       if (!update->use_empty() || update.getAtomicRmwOp() != tt::RMWOp::FADD ||
           update.getSem() != tt::MemSemantic::RELAXED ||
           update.getScope() != tt::MemSyncScope::GPU ||
           findInvalidUse(arg, [&](Operation *use) { return use == &op; }))
         return false;
-      continue;
+      return !op.getParentOfType<scf::ForOp>() ||
+             enzyme::isLocallyInjectiveTritonUpdate(
+                 update, arg, options.gradientGrid, options.gradientConstants);
     }
     SmallVector<tt::StoreOp> stores;
-    if (findInvalidUse<tt::StoreOp>(arg, &stores) ||
-        !enzyme::areDisjointTritonStores(stores, arg, options.gradientGrid,
-                                         options.gradientConstants))
-      return false;
-  }
-  return true;
+    return !findInvalidUse<tt::StoreOp>(arg, &stores) &&
+           enzyme::areDisjointTritonStores(stores, arg, options.gradientGrid,
+                                           options.gradientConstants);
+  };
+  return !fn.walk([&](Operation *op) {
+              return independent(*op) ? WalkResult::advance()
+                                      : WalkResult::interrupt();
+            }).wasInterrupted();
 }
 
 // The reverse rule marks a seed clear only when the caller disclaims the

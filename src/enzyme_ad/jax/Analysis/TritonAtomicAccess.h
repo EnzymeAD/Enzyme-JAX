@@ -24,6 +24,12 @@ getTritonRevisitedUpdates(ArrayRef<triton::AtomicRMWOp> updates,
                           BlockArgument base, ArrayRef<int64_t> grid,
                           ArrayRef<int64_t> gradientConstants);
 
+// A CTA barrier can only order updates within a program. Check all
+// programs, without requiring contributions across programs to be unique.
+bool isLocallyInjectiveTritonUpdate(triton::AtomicRMWOp update,
+                                    BlockArgument base, ArrayRef<int64_t> grid,
+                                    ArrayRef<int64_t> gradientConstants);
+
 // Prove injectivity within and across the read sites of a single seed.
 // Any unpaired clear must also be disjoint from all reads.
 // Only use branch guards when each paired clear executes in the same

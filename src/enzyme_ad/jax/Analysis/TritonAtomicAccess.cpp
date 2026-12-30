@@ -881,9 +881,9 @@ std::optional<int64_t> mlir::enzyme::getTritonLoopBound(
   return TileAccess(ctx.get(), grid, {}, {}, constants).constantBound(bound);
 }
 
-bool mlir::enzyme::isInjectiveTritonStore(tt::StoreOp store, BlockArgument base,
-                                          ArrayRef<int64_t> grid,
-                                          ArrayRef<int64_t> gradientConstants) {
+template <typename Op>
+static bool isInjective(Op op, BlockArgument base, ArrayRef<int64_t> grid,
+                        ArrayRef<int64_t> gradientConstants, bool local) {
   DenseMap<Value, int64_t> constants;
   if (!getLaunchConstants(base, grid, gradientConstants, constants))
     return false;
@@ -893,8 +893,30 @@ bool mlir::enzyme::isInjectiveTritonStore(tt::StoreOp store, BlockArgument base,
     return false;
   isl_options_set_on_error(ctx.get(), ISL_ON_ERROR_CONTINUE);
   isl_ctx_set_max_operations(ctx.get(), 100000);
-  auto access = getWrites(ctx.get(), store, base, grid, constants);
-  return !access.is_null() && access.is_injective().is_true();
+  auto access = getWrites(ctx.get(), op, base, grid, constants,
+                          /*allowConditional=*/local);
+  if (access.is_null())
+    return false;
+  if (!local)
+    return access.is_injective().is_true();
+  // Keep the actual grid. An index or the trip count can depend on the
+  // program ID even when checking only conflicts within a CTA.
+  auto conflicts = enzyme::getAtomicSelfConflicts(access);
+  for (unsigned d = 0; d < grid.size() && !conflicts.is_null(); ++d)
+    conflicts = conflicts.equate(isl::dim::in, d, isl::dim::out, d);
+  return !conflicts.is_null() && conflicts.is_empty().is_true();
+}
+
+bool mlir::enzyme::isInjectiveTritonStore(tt::StoreOp store, BlockArgument base,
+                                          ArrayRef<int64_t> grid,
+                                          ArrayRef<int64_t> gradientConstants) {
+  return isInjective(store, base, grid, gradientConstants, /*local=*/false);
+}
+
+bool mlir::enzyme::isLocallyInjectiveTritonUpdate(
+    tt::AtomicRMWOp update, BlockArgument base, ArrayRef<int64_t> grid,
+    ArrayRef<int64_t> gradientConstants) {
+  return isInjective(update, base, grid, gradientConstants, /*local=*/true);
 }
 
 std::optional<int64_t> mlir::enzyme::getTritonWrittenElements(
