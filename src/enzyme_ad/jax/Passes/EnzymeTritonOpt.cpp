@@ -4212,6 +4212,60 @@ struct FoldRepeatedProduct : OpRewritePattern<arith::AddFOp> {
   using OpRewritePattern::OpRewritePattern;
   static constexpr auto fast = arith::FastMathFlags::fast;
 
+  // The pullback of x^p * x contributes s*x to the adjoint of x^p
+  // and s*x^p to that of x. Walk both sums together, starting from
+  // the two contributions of x*x. For example,
+  //   a + s*x^2 + (b + s*x)*x + (b + s*x)*x
+  // becomes a + 2*(b*x) + 3*(s*x^2). Require the same s in both
+  // recurrences and reuse each existing power without changing it.
+  static bool foldPowers(arith::AddFOp op, PatternRewriter &b, Value acc,
+                         Value adj, Value x, arith::MulFOp first,
+                         arith::MulFOp second) {
+    if (!acc || !llvm::all_of(adj.getUsers(), [&](Operation *user) {
+          return user == first || user == second;
+        }))
+      return false;
+
+    SmallVector<Value> powers{x}, seeds;
+    // Bound the search and keep the degree exactly representable in FP32.
+    for (unsigned n = 0; n < 8; ++n) {
+      auto sum = fastBinary<arith::AddFOp>(adj);
+      auto partial = fastBinary<arith::AddFOp>(acc);
+      if (!sum || !partial || !partial->hasOneUse() || (n && !adj.hasNUses(2)))
+        break;
+      auto step = fastBinary<arith::MulFOp>(sum.getRhs());
+      auto contribution = fastBinary<arith::MulFOp>(partial.getRhs());
+      if (!step || !contribution || !step->hasOneUse() ||
+          !contribution->hasOneUse() || step.getRhs() != x ||
+          step.getLhs() != contribution.getLhs())
+        break;
+      auto power = contribution.getRhs().getDefiningOp<arith::MulFOp>();
+      if (!power || power.getRoundingmode() ||
+          power.getLhs() != powers.back() || power.getRhs() != x)
+        break;
+      powers.push_back(power);
+      seeds.push_back(sum.getLhs());
+      adj = step.getLhs();
+      acc = partial.getLhs();
+    }
+    if (seeds.empty())
+      return false;
+    seeds.push_back(adj);
+
+    Location loc = op.getLoc();
+    auto type = cast<RankedTensorType>(op.getType());
+    for (auto [i, seed] : llvm::enumerate(seeds)) {
+      auto degree = b.getFloatAttr(type.getElementType(), double(i + 2));
+      Value c = arith::ConstantOp::create(b, loc,
+                                          SplatElementsAttr::get(type, degree));
+      Value product = arith::MulFOp::create(b, loc, seed, powers[i], fast);
+      Value term = arith::MulFOp::create(b, loc, product, c, fast);
+      acc = arith::AddFOp::create(b, loc, acc, term, fast);
+    }
+    b.replaceOp(op, acc);
+    return true;
+  }
+
   struct Factor {
     Value input;
     DenseElementsAttr twice;
@@ -4266,6 +4320,9 @@ struct FoldRepeatedProduct : OpRewritePattern<arith::AddFOp> {
 
     for (unsigned i = 0; i < 2; ++i) {
       Value factor = term->getOperand(i);
+      if (foldPowers(op, b, initial, factor, term->getOperand(1 - i), term,
+                     other))
+        return success();
       auto sum = fastBinary<arith::AddFOp>(factor);
       Factor x, y;
       if (sum) {
