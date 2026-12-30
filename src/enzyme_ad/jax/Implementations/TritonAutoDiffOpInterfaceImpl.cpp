@@ -889,12 +889,50 @@ struct GatherRev
     return Shift{-offset & static_cast<uint32_t>(n - 1), false};
   }
 
+  // A slice start + arange(width) has at most one contributing lane for
+  // any source element. It can be shared across rows by a broadcast.
+  // Cache only the start, which is often a loop induction variable.
+  static Value windowStart(triton::GatherOp op) {
+    auto idx = op.getIndices().getType();
+    auto src = op.getSrc().getType();
+    unsigned axis = op.getAxis();
+    int64_t width = idx.getDimSize(axis);
+    if (!idx.getElementType().isInteger(32) || width <= 1 ||
+        !llvm::isPowerOf2_64(width) || width >= src.getDimSize(axis) ||
+        src.getDimSize(axis) > INT32_MAX || idx.getRank() > 2)
+      return {};
+    Value range = op.getIndices();
+    if (idx.getRank() == 2) {
+      if (idx.getDimSize(1 - axis) != src.getDimSize(1 - axis))
+        return {};
+      if (auto rows = range.getDefiningOp<triton::BroadcastOp>())
+        range = rows.getSrc();
+      auto expand = range.getDefiningOp<triton::ExpandDimsOp>();
+      if (!expand || expand.getAxis() != 1 - axis)
+        return {};
+      range = expand.getSrc();
+    }
+    auto add = range.getDefiningOp<arith::AddIOp>();
+    if (!add)
+      return {};
+    Value i = add.getLhs(), start = add.getRhs();
+    if (i.getDefiningOp<triton::SplatOp>())
+      std::swap(i, start);
+    auto lanes = i.getDefiningOp<triton::MakeRangeOp>();
+    auto offset = start.getDefiningOp<triton::SplatOp>();
+    if (!lanes || !offset || lanes.getStart() != 0 || lanes.getEnd() != width)
+      return {};
+    return offset.getSrc();
+  }
+
   SmallVector<Value> cacheValues(Operation *orig,
                                  MGradientUtilsReverse *g) const {
     auto op = cast<triton::GatherOp>(orig);
     if (!needsAdjoint(op, g) || inverseShift(op))
       return {};
     OpBuilder b(g->getNewFromOriginal(orig));
+    if (Value start = windowStart(op))
+      return {g->initAndPushCache(g->getNewFromOriginal(start), b)};
     return {g->initAndPushCache(g->getNewFromOriginal(op.getIndices()), b)};
   }
 
@@ -968,6 +1006,26 @@ struct GatherRev
         coord = triton::ExpandDimsOp::create(b, loc, coord, dim);
     if (coord.getType() != coordType)
       coord = triton::BroadcastOp::create(b, loc, coordType, coord);
+
+    if (windowStart(op)) {
+      // lane - start (mod 2^32) is the unique inverse if it is in
+      // [0, width). Also mask the index to keep every gather in bounds.
+      auto constant = [&](int32_t n) {
+        return arith::ConstantOp::create(
+            b, loc, DenseElementsAttr::get(coordType, b.getI32IntegerAttr(n)));
+      };
+      int32_t width = idxTy.getDimSize(axis);
+      Value start = triton::SplatOp::create(b, loc, coordType, indices);
+      Value lane = arith::SubIOp::create(b, loc, coord, start);
+      Value valid = arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ult,
+                                          lane, constant(width));
+      Value safe = arith::AndIOp::create(b, loc, lane, constant(width - 1));
+      Value tile = triton::GatherOp::create(b, loc, grad, safe, axis);
+      Value update =
+          arith::SelectOp::create(b, loc, valid, tile, zero(b, loc, srcTy));
+      g->addToDiffe(op.getSrc(), update, b);
+      return success();
+    }
 
     // A single index along the gather axis picks one source element
     // per slice. Broadcast its cotangent and select the matching lane.
