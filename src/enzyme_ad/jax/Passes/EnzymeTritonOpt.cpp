@@ -32,6 +32,7 @@
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Support/MathExtras.h"
 #include <limits>
 #include <optional>
@@ -4493,6 +4494,74 @@ struct SchedulePrimalDot : OpRewritePattern<tt::DotOp> {
   }
 };
 
+// In the reverse of a polynomial in half precision, many FP32 terms can
+// be rounded before propagating through the product rule. Accumulate an
+// isolated fast sum in FP32. Strict products (e.g. the original powers)
+// remain narrow, and the update to the gradient retains its original type.
+static void widenPointwiseGradient(tt::AtomicRMWOp atomic,
+                                   const Options &options) {
+  if (atomic.getAtomicRmwOp() != tt::RMWOp::FADD || !atomic->use_empty())
+    return;
+  Value root = atomic.getVal();
+  auto ty = dyn_cast<RankedTensorType>(root.getType());
+  if (!ty || (!ty.getElementType().isF16() && !ty.getElementType().isBF16()) ||
+      !fastBinary<arith::AddFOp>(root))
+    return;
+  BlockArgument arg = kernelArgument(atomic.getPtr(), options.function);
+  if (!arg || !llvm::is_contained(options.gradientArgs, arg.getArgNumber()))
+    return;
+  constexpr auto fast = arith::FastMathFlags::fast;
+  SmallVector<Value> work{root};
+  llvm::SmallPtrSet<Operation *, 16> nodes;
+  SmallVector<Operation *> arithmetic;
+  DenseMap<Value, Value> wide;
+  while (!work.empty()) {
+    Value term = work.pop_back_val();
+    Operation *op = term.getDefiningOp();
+    if (!op || op->getBlock() != atomic->getBlock() || nodes.contains(op))
+      continue;
+    if (fastBinary<arith::AddFOp>(term) || fastBinary<arith::MulFOp>(term)) {
+      nodes.insert(op);
+      arithmetic.push_back(op);
+      llvm::append_range(work, op->getOperands());
+    } else if (auto trunc = dyn_cast<arith::TruncFOp>(op);
+               trunc && trunc.getFastmath() == fast &&
+               !trunc.getRoundingmode() &&
+               getElementTypeOrSelf(trunc.getIn().getType()).isF32()) {
+      nodes.insert(op);
+      wide[term] = trunc.getIn();
+    }
+  }
+  if (wide.size() < 2)
+    return;
+  for (Operation *node : nodes)
+    for (Operation *user : node->getUsers())
+      if (user != atomic && !nodes.contains(user))
+        return;
+
+  // Build in definition order so shared partials are promoted only once.
+  llvm::sort(arithmetic,
+             [](auto *a, auto *b) { return a->isBeforeInBlock(b); });
+  OpBuilder b(atomic);
+  auto fp32 = ty.clone(b.getF32Type());
+  auto promote = [&](Value term) -> Value {
+    Value &v = wide[term];
+    if (!v)
+      v = arith::ExtFOp::create(b, term.getLoc(), fp32, term);
+    return v;
+  };
+  for (Operation *op : arithmetic) {
+    Value x = promote(op->getOperand(0)), y = promote(op->getOperand(1));
+    Value &v = wide[op->getResult(0)];
+    if (isa<arith::AddFOp>(op))
+      v = arith::AddFOp::create(b, op->getLoc(), x, y, fast);
+    else
+      v = arith::MulFOp::create(b, op->getLoc(), x, y, fast);
+  }
+  atomic.getValMutable().assign(
+      arith::TruncFOp::create(b, root.getLoc(), ty, wide.lookup(root)));
+}
+
 // Reverse broadcasting can add the lanes in the primal's narrow precision
 // before widening the result for a shared FP32 gradient. Widen each term
 // instead. Do this only for the final sum into an explicit gradient buffer.
@@ -4874,6 +4943,8 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     }
     if (options.lowerSavedValues && options.reuseSavedRsqrt)
       fn.walk([](tt::ExternElementwiseOp marker) { reuseMarkedRsqrt(marker); });
+    if (options.widenGradientSums && !options.gradientArgs.empty())
+      fn.walk([&](tt::AtomicRMWOp op) { widenPointwiseGradient(op, options); });
     SmallVector<Operation *> wideUpdates;
     if (failed(widenGradientBuffers(fn, options, wideUpdates)))
       return failure();

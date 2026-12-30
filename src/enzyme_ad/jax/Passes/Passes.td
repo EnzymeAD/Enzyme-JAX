@@ -1876,7 +1876,9 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     supported. Preserve FP32 contributions up to the accumulation.
 
     With widen-gradient-sums, accumulate narrow lane contributions in
-    FP32 before adding them to a shared FP32 gradient. This permits
+    FP32 before adding them to a shared FP32 gradient. Also defer
+    rounding multiple FP32 contributions through an isolated fast-math
+    sum of products until the FP16 or BF16 gradient update. This permits
     different rounding of the derivative.
 
     With reuse-saved-lse, use an available FP32 log-sum-exp as the
@@ -2139,7 +2141,7 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     ListOption<"fp32GradientArgs", "fp32-gradient-args", "int64_t",
                "Indices of narrow input gradients with FP32 storage">,
     Option<"widenGradientSums", "widen-gradient-sums", "bool", "false",
-           "Widen FP16 or BF16 reductions into FP32 gradient atomics">,
+           "Accumulate narrow gradient reductions and fast sums in FP32">,
     Option<"reuseSavedLSE", "reuse-saved-lse", "bool", "false",
            "Recenter normalized FP32 exponential gradients on a saved log-sum-exp">,
     ListOption<"gradientArgs", "gradient-args", "int64_t",
