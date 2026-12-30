@@ -492,10 +492,9 @@ static bool getLaunchConstants(BlockArgument base, ArrayRef<int64_t> grid,
 } // namespace
 
 template <typename Op>
-static std::optional<DenseSet<Operation *>>
-getRevisitedAccesses(ArrayRef<Op> updates, BlockArgument base,
-                     ArrayRef<int64_t> grid,
-                     ArrayRef<int64_t> gradientConstants) {
+static std::optional<DenseSet<Operation *>> getRevisitedAccesses(
+    ArrayRef<Op> updates, BlockArgument base, ArrayRef<int64_t> grid,
+    ArrayRef<int64_t> gradientConstants, ArrayRef<tt::StoreOp> unpaired = {}) {
   DenseMap<Value, int64_t> constants;
   if (!getLaunchConstants(base, grid, gradientConstants, constants))
     return std::nullopt;
@@ -541,6 +540,20 @@ getRevisitedAccesses(ArrayRef<Op> updates, BlockArgument base,
     }
     previous.push_back(std::move(writes));
   }
+  // A constant output can leave a clear with no corresponding seed load.
+  // Prove it misses every read, including lanes in other programs. These
+  // disposable zero stores need not be disjoint from each other.
+  for (auto clear : unpaired) {
+    auto writes = getWrites(ctx.get(), clear, base, grid, constants,
+                            /*allowConditional=*/true);
+    if (writes.is_null())
+      return std::nullopt;
+    auto range = writes.range();
+    if (range.is_null() || llvm::any_of(previous, [&](const isl::map &prior) {
+          return !range.is_disjoint(prior.range()).is_true();
+        }))
+      return std::nullopt;
+  }
   return revisited;
 }
 
@@ -553,8 +566,10 @@ std::optional<DenseSet<Operation *>> mlir::enzyme::getTritonRevisitedUpdates(
 bool mlir::enzyme::areDisjointTritonLoads(ArrayRef<tt::LoadOp> loads,
                                           BlockArgument base,
                                           ArrayRef<int64_t> grid,
-                                          ArrayRef<int64_t> gradientConstants) {
-  auto sites = getRevisitedAccesses(loads, base, grid, gradientConstants);
+                                          ArrayRef<int64_t> gradientConstants,
+                                          ArrayRef<tt::StoreOp> unpaired) {
+  auto sites =
+      getRevisitedAccesses(loads, base, grid, gradientConstants, unpaired);
   return sites && sites->empty();
 }
 

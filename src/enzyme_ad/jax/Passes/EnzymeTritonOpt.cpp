@@ -376,6 +376,7 @@ static void removeDeadSeedClears(BlockArgument seed, ArrayRef<int64_t> grid,
           }) ||
       clears.empty())
     return;
+  SmallVector<tt::StoreOp> unpaired;
   for (auto clear : clears)
     if (llvm::none_of(reads, [&](tt::LoadOp read) {
           if (read.getMask() != clear.getMask())
@@ -402,8 +403,8 @@ static void removeDeadSeedClears(BlockArgument seed, ArrayRef<int64_t> grid,
           return isa<scf::IfOp>(read->getParentOp()) &&
                  read->getParentOp() == clear->getParentOp();
         }))
-      return;
-  if (enzyme::areDisjointTritonLoads(reads, seed, grid, constants))
+      unpaired.push_back(clear);
+  if (enzyme::areDisjointTritonLoads(reads, seed, grid, constants, unpaired))
     for (auto clear : clears)
       clear.erase();
 }

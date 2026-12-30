@@ -94,3 +94,33 @@ tt.func @ordered(%seed: !tt.ptr<f32>, %take: i1) -> f32 {
   %val = tt.load %ptr : !tt.ptr<f32>
   tt.return %val : f32
 }
+
+// A packed projection has a constant column and a differentiable one.
+// Offset one clears a different lane. Zero and two alias the read in
+// this program and in the next program, respectively.
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=constant_column gradient-args=0 gradient-grid=8,1,1 gradient-constants=1,1" | FileCheck %s --check-prefix=COLUMN
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=constant_column gradient-args=0 gradient-grid=8,1,1 gradient-constants=1,0" | FileCheck %s --check-prefix=CONFLICT
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=constant_column gradient-args=0 gradient-grid=8,1,1 gradient-constants=1,2" | FileCheck %s --check-prefix=CONFLICT
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=constant_column gradient-args=0 gradient-grid=8,1,1" | FileCheck %s --check-prefix=CONFLICT
+// COLUMN-LABEL: tt.func @constant_column(
+// COLUMN-NOT: tt.store
+// COLUMN: tt.load
+// COLUMN-NOT: tt.store
+// COLUMN: tt.return
+// CONFLICT-LABEL: tt.func @constant_column(
+// CONFLICT: tt.store
+// CONFLICT: tt.load
+// CONFLICT: tt.store
+// CONFLICT: tt.return
+tt.func @constant_column(%seed: !tt.ptr<f32>, %offset: i32) -> f32 {
+  %pid = tt.get_program_id x : i32
+  %two = arith.constant 2 : i32
+  %row = arith.muli %pid, %two : i32
+  %first = tt.addptr %seed, %row : !tt.ptr<f32>, i32
+  %other = tt.addptr %first, %offset : !tt.ptr<f32>, i32
+  %zero = arith.constant 0.0 : f32
+  tt.store %other, %zero {enzyme.dead_seed_clear} : !tt.ptr<f32>
+  %g = tt.load %first : !tt.ptr<f32>
+  tt.store %first, %zero {enzyme.dead_seed_clear} : !tt.ptr<f32>
+  tt.return %g : f32
+}

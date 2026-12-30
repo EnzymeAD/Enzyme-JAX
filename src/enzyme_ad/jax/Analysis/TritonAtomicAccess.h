@@ -25,9 +25,11 @@ getTritonRevisitedUpdates(ArrayRef<triton::AtomicRMWOp> updates,
                           ArrayRef<int64_t> gradientConstants);
 
 // Prove injectivity within and across the read sites of a single seed.
+// Any unpaired clear must also be disjoint from all reads.
 bool areDisjointTritonLoads(ArrayRef<triton::LoadOp> loads, BlockArgument base,
                             ArrayRef<int64_t> grid,
-                            ArrayRef<int64_t> gradientConstants);
+                            ArrayRef<int64_t> gradientConstants,
+                            ArrayRef<triton::StoreOp> unpaired = {});
 
 // At i, gather the contribution from i+distance only inside a segment of
 // length period and the active prefix. Prove the seed and owner use i,

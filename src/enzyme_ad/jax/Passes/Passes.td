@@ -1908,9 +1908,11 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     For a write-only output whose outgoing shadow is explicitly dead, omit
     seed clears when the seed is disjoint (gradient-args or noalias-args)
     and each matching load is disjoint across sites, lanes and programs.
-    Require the clear to follow the load or to cover the same addresses
+    Match a clear following the load or covering the same addresses
     in the opposite arm of an if or a direct branch from the entry block.
-    Keep barriers in place. Reverse mode still needs the incoming values.
+    Unpaired clears, including constant output columns, must be disjoint
+    from every live read across the launch. Keep the incoming seed values.
+    Keep barriers in place.
 
     Gather a shifted read-only gradient at the local writer of a zeroed
     gradient. For example, dx[t-k] += dy[t] * w[k] becomes a contribution
