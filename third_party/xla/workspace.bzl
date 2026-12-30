@@ -5,14 +5,7 @@ load("@jax_deps//:deps.bzl", "XLA_COMMIT", "XLA_INTEGRITY")
 load("//:workspace.bzl", "XLA_PATCHES")
 load("//third_party/grpc:workspace.bzl", "xla_grpc_repository")
 
-# Temporary override ahead of JAX's next XLA roll (JAX cff0012e904c pins
-# openxla/xla@792f8599be6d) to include openxla/xla@0ef6b1ff821c
-# ([XLA:SPMD] Push unary operations through concatenated updates) and preceding
-# SPMD/GPU comms fixes. Revert once JAX_COMMIT rolls past
-# openxla/xla@0ef6b1ff821c.
-TEMPORARY_XLA_OVERRIDE_COMMIT = "0ef6b1ff821c67766f258af215e0851b16b5418e"
-
-def repo(extra_patches = [], override_commit = TEMPORARY_XLA_OVERRIDE_COMMIT):
+def repo(extra_patches = [], override_commit = ""):
     commit = XLA_COMMIT
     integrity = XLA_INTEGRITY
     if len(override_commit):
