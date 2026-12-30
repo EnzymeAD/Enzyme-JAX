@@ -2056,6 +2056,11 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     the primal sweep in combined reverse mode. This changes rounding
     and can overflow or underflow a narrowed FP32 operand.
 
+    With CUDA gradient information, a fast masked contribution such as
+    select(mask, ext(trunc(dot(ext(A), ext(B)))), +0) can use A and B
+    directly. Require both inputs to have the same FP16 or BF16 type
+    as the rounded product. Preserve the result casts and mask.
+
     With narrow-carried-dot-inputs, tensor-core-reduce can also round
     an FP32 loop argument at each eligible gradient dot. The other
     multiplicand must be promoted from the type to which the result is

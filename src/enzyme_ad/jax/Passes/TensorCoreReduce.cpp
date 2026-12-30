@@ -558,6 +558,20 @@ struct NarrowGradientDotInputs : OpRewritePattern<tt::DotOp> {
            promotedFrom(sub.getRhs(), elem);
   }
 
+  // A causal mask can separate a rounded score product from the scale
+  // feeding a gradient. Recover both original half tiles. Keep the product
+  // rounding and the mask in place, including the inactive zero lanes.
+  static bool maskedProduct(tt::DotOp dot, arith::TruncFOp trunc, Type elem) {
+    auto ext = dyn_cast<arith::ExtFOp>(*trunc->getUsers().begin());
+    if (!ext || !ext->hasOneUse() || ext.getType() != dot.getType() ||
+        ext.getFastmath() != arith::FastMathFlags::fast)
+      return false;
+    auto select = dyn_cast<arith::SelectOp>(*ext->getUsers().begin());
+    return select && select.getTrueValue() == ext &&
+           matchPattern(select.getFalseValue(), m_PosZeroFloat()) &&
+           promotedFrom(dot.getA(), elem) && promotedFrom(dot.getB(), elem);
+  }
+
   LogicalResult matchAndRewrite(tt::DotOp dot,
                                 PatternRewriter &rewriter) const override {
     if (!dot->hasOneUse())
@@ -578,7 +592,8 @@ struct NarrowGradientDotInputs : OpRewritePattern<tt::DotOp> {
           ext && ext->hasOneUse() && ext.getType() == dot.getType() &&
           isa<arith::AddFOp>(*ext->getUsers().begin()))
         return failure();
-    if ((!hasNegation && !(carried && GradientDot::carriedInput(dot))) ||
+    if ((!hasNegation && !(carried && GradientDot::carriedInput(dot)) &&
+         !maskedProduct(dot, trunc, elem)) ||
         !feedsReduction(trunc, gradients, /*followCarry=*/hasNegation))
       return failure();
 
@@ -771,10 +786,9 @@ void mlir::enzyme::narrowTritonAtomicDots(tt::FuncOp fn,
   RewritePatternSet intermediates(fn.getContext());
   intermediates.add<NarrowIntermediateDot>(fn.getContext(), fn.getName(),
                                            PatternBenefit(1), gradientArgs);
-  if (narrowCarriedDotInputs || narrowNegatedDotInputs)
-    intermediates.add<NarrowGradientDotInputs>(fn.getContext(), gradientArgs,
-                                               narrowCarriedDotInputs,
-                                               narrowNegatedDotInputs);
+  intermediates.add<NarrowGradientDotInputs>(fn.getContext(), gradientArgs,
+                                             narrowCarriedDotInputs,
+                                             narrowNegatedDotInputs);
   walkAndApplyPatterns(fn, std::move(intermediates));
 }
 
