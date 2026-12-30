@@ -2195,10 +2195,18 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
       } else if (auto sub = dyn_cast<arith::SubFOp>(op)) {
         if (center)
           return failure();
+        // A reverse prefix difference subtracts each lane from a shared
+        // endpoint. Trace the load on either side, but replay the original
+        // subtraction so no reassociation or sign change is needed.
         center = sub.getRhs().getDefiningOp<tt::SplatOp>();
-        if (!center)
-          return failure();
-        tile = sub.getLhs();
+        if (center) {
+          tile = sub.getLhs();
+        } else {
+          center = sub.getLhs().getDefiningOp<tt::SplatOp>();
+          if (!center)
+            return failure();
+          tile = sub.getRhs();
+        }
       } else if (isa<tt::TransOp, tt::ExpandDimsOp, arith::TruncFOp,
                      arith::ExtFOp>(op)) {
         tile = op->getOperand(0);

@@ -1,5 +1,8 @@
 // REQUIRES: triton
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=norm noalias-args=0,1" | FileCheck %s --implicit-check-not=memref
+// RUN: sed 's/arith.subf %%wide, %%shift/arith.subf %%shift, %%wide/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=norm noalias-args=0,1" | FileCheck %s --check-prefix=LEFT --implicit-check-not=memref
+// RUN: sed 's/arith.subf %%wide, %%shift/arith.subf %%shift, %%wide/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=norm noalias-args=0" | FileCheck %s --check-prefix=KEEP
+// RUN: sed 's/arith.subf %%wide, %%shift/arith.subf %%shift, %%wide/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=norm noalias-args=1" | FileCheck %s --check-prefix=KEEP
 // RUN: sed 's/memref.store %%diff/memref.store %%wide/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=norm noalias-args=0" | FileCheck %s --check-prefix=WIDE --implicit-check-not=memref
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=norm noalias-args=0" | FileCheck %s --check-prefix=KEEP
 // RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=norm noalias-args=1" | FileCheck %s --check-prefix=KEEP
@@ -17,6 +20,14 @@
 // CHECK: %[[M:.*]] = tt.load %[[P]]
 // CHECK: %[[S:.*]] = tt.splat %[[M]]
 // CHECK: arith.subf %[[W]], %[[S]]
+// LEFT-LABEL: tt.func @norm(
+// LEFT: scf.for
+// LEFT: arith.subi
+// LEFT-DAG: %[[M:.*]] = tt.load {{.*}} : !tt.ptr<f32>
+// LEFT-DAG: %[[S:.*]] = tt.splat %[[M]]
+// LEFT-DAG: %[[X:.*]] = tt.load {{.*}} : tensor<4x!tt.ptr<bf16>>
+// LEFT-DAG: %[[W:.*]] = arith.extf %[[X]]
+// LEFT: arith.subf %[[S]], %[[W]]
 // WIDE-LABEL: tt.func @norm(
 // WIDE: scf.for
 // WIDE: arith.subi
