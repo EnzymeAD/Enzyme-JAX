@@ -314,6 +314,5 @@ func.func @non_signless_bitcasts(%f: tensor<8xf64>, %a: tensor<8xi64> {enzymexla
 // OPT:         %[[UF:.+]] = stablehlo.bitcast_convert %[[F]] : (tensor<8xf64>) -> tensor<8xui64>
 // OPT:         %[[QF:.+]] = stablehlo.divide %[[UF]], %{{.+}} : tensor<8xui64>
 // OPT:         %[[SDIV:.+]] = stablehlo.divide %[[A]], %[[B]] : tensor<8xi64>
-// OPT:         %[[UDIV:.+]] = stablehlo.bitcast_convert %[[SDIV]] : (tensor<8xi64>) -> tensor<8xui64>
-// OPT:         %[[ASF:.+]] = stablehlo.bitcast_convert %[[UDIV]] : (tensor<8xui64>) -> tensor<8xf64>
+// OPT:         %[[ASF:.+]] = stablehlo.bitcast_convert %[[SDIV]] : (tensor<8xi64>) -> tensor<8xf64>
 // OPT:         return %[[QF]], %[[ASF]]

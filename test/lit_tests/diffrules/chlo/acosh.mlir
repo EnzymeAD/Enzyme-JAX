@@ -7,29 +7,25 @@ func.func @main(%x : tensor<2xf32>) -> tensor<2xf32> {
 }
 
 // FORWARD:  func.func @main(%arg0: tensor<2xf32>, %arg1: tensor<2xf32>) -> (tensor<2xf32>, tensor<2xf32>) {
-// FORWARD-NEXT:    %0 = stablehlo.multiply %arg0, %arg0 : tensor<2xf32>
-// FORWARD-NEXT:    %1 = chlo.constant dense<1.000000e+00> : tensor<2xf32>
-// FORWARD-NEXT:    %2 = stablehlo.subtract %0, %1 : tensor<2xf32>
-// FORWARD-NEXT:    %3 = stablehlo.sqrt %2 : tensor<2xf32>
-// FORWARD-NEXT:    %4 = stablehlo.multiply %arg0, %arg0 : tensor<2xf32>
-// FORWARD-NEXT:    %5 = chlo.constant dense<1.000000e+00> : tensor<2xf32>
-// FORWARD-NEXT:    %6 = stablehlo.add %4, %5 : tensor<2xf32>
-// FORWARD-NEXT:    %7 = stablehlo.sqrt %6 : tensor<2xf32>
-// FORWARD-NEXT:    %8 = stablehlo.multiply %3, %7 : tensor<2xf32>
-// FORWARD-NEXT:    %9 = stablehlo.divide %arg1, %8 : tensor<2xf32>
-// FORWARD-NEXT:    %10 = chlo.acosh %arg0 : tensor<2xf32> -> tensor<2xf32>
-// FORWARD-NEXT:    return %10, %9 : tensor<2xf32>, tensor<2xf32>
+// FORWARD-NEXT:    %0 = chlo.constant dense<1.000000e+00> : tensor<2xf32>
+// FORWARD-NEXT:    %1 = stablehlo.subtract %arg0, %0 : tensor<2xf32>
+// FORWARD-NEXT:    %2 = stablehlo.sqrt %1 : tensor<2xf32>
+// FORWARD-NEXT:    %3 = chlo.constant dense<1.000000e+00> : tensor<2xf32>
+// FORWARD-NEXT:    %4 = stablehlo.add %arg0, %3 : tensor<2xf32>
+// FORWARD-NEXT:    %5 = stablehlo.sqrt %4 : tensor<2xf32>
+// FORWARD-NEXT:    %6 = stablehlo.multiply %2, %5 : tensor<2xf32>
+// FORWARD-NEXT:    %7 = stablehlo.divide %arg1, %6 : tensor<2xf32>
+// FORWARD-NEXT:    %8 = chlo.acosh %arg0 : tensor<2xf32> -> tensor<2xf32>
+// FORWARD-NEXT:    return %8, %7 : tensor<2xf32>, tensor<2xf32>
 // FORWARD-NEXT:  }
 
 // REVERSE:  func.func @main(%arg0: tensor<2xf32>, %arg1: tensor<2xf32>) -> tensor<2xf32> {
 // REVERSE-NEXT:    %0 = chlo.constant dense<1.000000e+00> : tensor<2xf32>
-// REVERSE-NEXT:    %1 = stablehlo.multiply %arg0, %arg0 : tensor<2xf32>
-// REVERSE-NEXT:    %2 = stablehlo.subtract %1, %0 : tensor<2xf32>
-// REVERSE-NEXT:    %3 = stablehlo.sqrt %2 : tensor<2xf32>
-// REVERSE-NEXT:    %4 = stablehlo.multiply %arg0, %arg0 : tensor<2xf32>
-// REVERSE-NEXT:    %5 = stablehlo.add %4, %0 : tensor<2xf32>
-// REVERSE-NEXT:    %6 = stablehlo.sqrt %5 : tensor<2xf32>
-// REVERSE-NEXT:    %7 = stablehlo.multiply %3, %6 : tensor<2xf32>
-// REVERSE-NEXT:    %8 = stablehlo.divide %arg1, %7 : tensor<2xf32>
-// REVERSE-NEXT:    return %8 : tensor<2xf32>
+// REVERSE-NEXT:    %1 = stablehlo.subtract %arg0, %0 : tensor<2xf32>
+// REVERSE-NEXT:    %2 = stablehlo.sqrt %1 : tensor<2xf32>
+// REVERSE-NEXT:    %3 = stablehlo.add %arg0, %0 : tensor<2xf32>
+// REVERSE-NEXT:    %4 = stablehlo.sqrt %3 : tensor<2xf32>
+// REVERSE-NEXT:    %5 = stablehlo.multiply %2, %4 : tensor<2xf32>
+// REVERSE-NEXT:    %6 = stablehlo.divide %arg1, %5 : tensor<2xf32>
+// REVERSE-NEXT:    return %6 : tensor<2xf32>
 // REVERSE-NEXT:  }

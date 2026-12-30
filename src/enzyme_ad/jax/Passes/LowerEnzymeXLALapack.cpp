@@ -259,6 +259,11 @@ struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
 
   LogicalResult matchAndRewriteGPU(enzymexla::GeqrfOp op,
                                    PatternRewriter &rewriter) const {
+    auto type_info = cast<RankedTensorType>(op.getInfo().getType());
+    if (!type_info.hasStaticShape())
+      return rewriter.notifyMatchFailure(op,
+                                         "dynamic batch shapes not supported");
+
     auto ctx = op->getContext();
     LLVMTypeConverter typeConverter(ctx);
 
@@ -303,8 +308,6 @@ struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
 
     // Netlib's LAPACK returns `info`, but cuSOLVER doesn't
     // TODO what does JAX do?
-    auto type_info =
-        RankedTensorType::get({}, rewriter.getIntegerType(blasIntWidth));
     auto info_op = stablehlo::ConstantOp::create(
         rewriter, op.getLoc(), type_info,
         cast<ElementsAttr>(makeAttr(type_info, 0)));
@@ -317,6 +320,11 @@ struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
 
   LogicalResult matchAndRewriteTPU(enzymexla::GeqrfOp op,
                                    PatternRewriter &rewriter) const {
+    auto type_info = cast<RankedTensorType>(op.getInfo().getType());
+    if (!type_info.hasStaticShape())
+      return rewriter.notifyMatchFailure(op,
+                                         "dynamic batch shapes not supported");
+
     auto ctx = op->getContext();
     LLVMTypeConverter typeConverter(ctx);
 
@@ -342,8 +350,6 @@ struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
     rewriter.replaceAllUsesWith(op.getResult(1), customCall.getResult(1));
 
     // Netlib's LAPACK returns `info`, but TPU kernel doesn't
-    auto type_info =
-        RankedTensorType::get({}, rewriter.getIntegerType(blasIntWidth));
     auto info_op = stablehlo::ConstantOp::create(
         rewriter, op.getLoc(), type_info,
         cast<ElementsAttr>(makeAttr(type_info, 0)));
@@ -2277,9 +2283,11 @@ LogicalResult lowerSVDAlgorithmCPU(OpTy op, PatternRewriter &rewriter,
   std::string bind_fn = "enzymexla_lapack_" + fn;
   std::string wrapper_fn = "enzymexla_wrapper_lapack_" + fn;
 
-  if (isfull) {
+  // the wrapper hard-codes the LAPACK job, so we encode it in its name
+  if (!op.getComputeUv())
+    wrapper_fn += "_novecs";
+  else if (isfull)
     wrapper_fn += "_full";
-  }
 
   // declare LAPACK function declarations if not present
   auto moduleOp = op->template getParentOfType<ModuleOp>();
@@ -2599,7 +2607,7 @@ LogicalResult lowerSVDAlgorithmCPU(OpTy op, PatternRewriter &rewriter,
     auto batchOp = enzyme::BatchOp::create(
         rewriter, op.getLoc(),
         TypeRange{UResultType, SResultType, VTResultType, infoType},
-        mlir::FlatSymbolRefAttr::get(op.getContext(), wrapper_fn),
+        mlir::FlatSymbolRefAttr::get(op.getContext(), shlo_wrapper_fn),
         ValueRange{input}, rewriter.getDenseI64ArrayAttr(batchShape));
 
     UResult = batchOp.getResult(0);
@@ -3506,13 +3514,28 @@ private:
   }
 };
 
+static WalkResult checkLapackOp(Operation *op) {
+  if (isa<enzymexla::GeqrfOp, enzymexla::GeqrtOp, enzymexla::OrgqrOp,
+          enzymexla::OrmqrOp, enzymexla::GemqrtOp, enzymexla::GetrfOp,
+          enzymexla::GetriOp, enzymexla::GesvdOp, enzymexla::GesddOp,
+          enzymexla::GesvjOp, enzymexla::PotrfOp, enzymexla::GtsvOp>(op))
+    return WalkResult::interrupt();
+  return WalkResult::advance();
+}
+
 struct LowerEnzymeXLALapackPass
     : public enzyme::impl::LowerEnzymeXLALapackPassBase<
           LowerEnzymeXLALapackPass> {
   using Base::Base;
 
   void runOnOperation() override {
-    auto context = getOperation()->getContext();
+    Operation *op = getOperation();
+    if (!op->walk(checkLapackOp).wasInterrupted()) {
+      markAllAnalysesPreserved();
+      return;
+    }
+
+    auto context = op->getContext();
     RewritePatternSet patterns(context);
 
     patterns.add<GeqrfOpLowering, GeqrtOpLowering, OrgqrOpLowering,

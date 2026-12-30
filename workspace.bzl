@@ -1,7 +1,7 @@
-JAX_COMMIT = "376f6d55a5855b79e67dad3df639a5819ae3c1b8"
+JAX_COMMIT = "529b83e183389620a8e12132f151c8c514de5477"
 JAX_SHA256 = ""
 
-ENZYME_COMMIT = "ceb2aeed442601f86a8b836cea3c5a1f8a18e5d9"
+ENZYME_COMMIT = "ad1060a0266c72b4c85228e724f5209a66da268e"
 ENZYME_SHA256 = ""
 
 ML_TOOLCHAIN_COMMIT = "30ef4a9096f9490e8f198faa5ce5bbddd1b72fdb"
@@ -117,14 +117,6 @@ echo " llvm::Error evalPrintOp(PrintOp& op, InterpreterValue operand) {" >> thir
     # members from a constructor instead. LLVM itself builds as C++17 and does
     # not see this.
     sed -i.bak0 "s/llvm:generated.patch\\\",/llvm:generated.patch\\\", \\\"\\/\\/:patches\\/llvm_lower_matrix_intrinsics_cxx20.patch\\\",/g" third_party/llvm/workspace.bzl
-    """,
-    """
-    # Backport of llvm/llvm-project#256459: Attributor::checkForAllUses only
-    # deduplicated uses in PHI nodes and non-instructions, visiting a DAG of
-    # other instructions exponentially many times and recording duplicate
-    # liveness dependences (hang/OOM in EnzymeAD/Reactant.jl#4109). Drop once
-    # XLA's LLVM includes it.
-    sed -i.bak0 "s/llvm:generated.patch\\\",/llvm:generated.patch\\\", \\\"\\/\\/:patches\\/llvm_attributor_visit_uses_once.patch\\\",/g" third_party/llvm/workspace.bzl
     """,
     """
     sed -i.bak0 "s/tf_http_archive/http_archive/g" third_party/llvm/workspace.bzl

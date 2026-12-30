@@ -61,3 +61,53 @@ func.func @empty_scatter(%x: tensor<8xf32>, %u: tensor<0xf32>) -> tensor<8xf32> 
 
 // CHECK-LABEL: func.func @empty_scatter
 // CHECK: stablehlo.scatter
+
+// A scatter into an empty operand stays in place (previously divided by zero
+// when aligning a cut against the trailing dimension size 0).
+func.func @zero_operand_scatter(%x: tensor<0xf64>, %u: tensor<2x2xf64>) -> tensor<0xf64> {
+  %idx = stablehlo.constant dense<[[1, 2], [3, 4]]> : tensor<2x2xi64>
+  %s = "stablehlo.scatter"(%x, %idx, %u) <{scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 2>}> ({
+  ^bb0(%a: tensor<f64>, %b: tensor<f64>):
+    stablehlo.return %b : tensor<f64>
+  }) : (tensor<0xf64>, tensor<2x2xi64>, tensor<2x2xf64>) -> tensor<0xf64>
+  return %s : tensor<0xf64>
+}
+
+// CHECK-LABEL: func.func @zero_operand_scatter(
+// CHECK-SAME: %[[V0:[^ ,:)]+]]: tensor<0xf64>, %[[V1:[^ ,:)]+]]: tensor<2x2xf64>) -> tensor<0xf64> {
+// CHECK-NEXT: %[[V2:[^ ,:)]+]] = stablehlo.constant dense<{{\[\[}}1, 2], [3, 4]]> : tensor<2x2xi64>
+// CHECK-NEXT: %[[V3:[^ ,:)]+]] = "stablehlo.scatter"(%[[V0]], %[[V2]], %[[V1]]) <{scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 2>}> ({
+// CHECK-NEXT: ^bb0(%[[V4:[^ ,:)]+]]: tensor<f64>, %[[V5:[^ ,:)]+]]: tensor<f64>):
+// CHECK-NEXT: stablehlo.return %[[V5]] : tensor<f64>
+// CHECK-NEXT: }) : (tensor<0xf64>, tensor<2x2xi64>, tensor<2x2xf64>) -> tensor<0xf64>
+// CHECK-NEXT: return %[[V3]] : tensor<0xf64>
+// CHECK-NEXT: }
+
+// Empty iota-based indices with a stride that does not divide the operand
+// stay in place (previously produced a negative reach that wrapped in alignTo).
+func.func @empty_iota_strided_scatter(%x: tensor<5xf64>, %u: tensor<0xf64>) -> tensor<5xf64> {
+  %i = stablehlo.iota dim = 0 : tensor<0x1xi64>
+  %c3 = stablehlo.constant dense<3> : tensor<0x1xi64>
+  %c1 = stablehlo.constant dense<1> : tensor<0x1xi64>
+  %m = stablehlo.multiply %i, %c3 : tensor<0x1xi64>
+  %idx = stablehlo.add %m, %c1 : tensor<0x1xi64>
+  %s = "stablehlo.scatter"(%x, %idx, %u) <{scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>}> ({
+  ^bb0(%a: tensor<f64>, %b: tensor<f64>):
+    stablehlo.return %b : tensor<f64>
+  }) : (tensor<5xf64>, tensor<0x1xi64>, tensor<0xf64>) -> tensor<5xf64>
+  return %s : tensor<5xf64>
+}
+
+// CHECK-LABEL: func.func @empty_iota_strided_scatter(
+// CHECK-SAME: %[[V0:[^ ,:)]+]]: tensor<5xf64>, %[[V1:[^ ,:)]+]]: tensor<0xf64>) -> tensor<5xf64> {
+// CHECK-NEXT: %[[V2:[^ ,:)]+]] = stablehlo.constant dense<1> : tensor<0x1xi64>
+// CHECK-NEXT: %[[V3:[^ ,:)]+]] = stablehlo.constant dense<3> : tensor<0x1xi64>
+// CHECK-NEXT: %[[V4:[^ ,:)]+]] = stablehlo.iota dim = 0 : tensor<0x1xi64>
+// CHECK-NEXT: %[[V5:[^ ,:)]+]] = stablehlo.multiply %[[V4]], %[[V3]] : tensor<0x1xi64>
+// CHECK-NEXT: %[[V6:[^ ,:)]+]] = stablehlo.add %[[V5]], %[[V2]] : tensor<0x1xi64>
+// CHECK-NEXT: %[[V7:[^ ,:)]+]] = "stablehlo.scatter"(%[[V0]], %[[V6]], %[[V1]]) <{scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>}> ({
+// CHECK-NEXT: ^bb0(%[[V8:[^ ,:)]+]]: tensor<f64>, %[[V9:[^ ,:)]+]]: tensor<f64>):
+// CHECK-NEXT: stablehlo.return %[[V9]] : tensor<f64>
+// CHECK-NEXT: }) : (tensor<5xf64>, tensor<0x1xi64>, tensor<0xf64>) -> tensor<5xf64>
+// CHECK-NEXT: return %[[V7]] : tensor<5xf64>
+// CHECK-NEXT: }

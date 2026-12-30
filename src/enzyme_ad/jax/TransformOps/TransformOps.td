@@ -664,6 +664,10 @@ def ApplyTransposeGatherPatterns : EnzymeHLOPatternOp<
     "transpose_gather"> {
   let patterns = ["TransposeGather"];
 }
+def ApplyTransposeLikeBroadcastGatherPatterns : EnzymeHLOPatternOp<
+    "transpose_like_broadcast_gather"> {
+  let patterns = ["TransposeLikeBroadcastGather"];
+}
 def ApplyReshapeGatherPatterns : EnzymeHLOPatternOp<
     "reshape_gather"> {
   let patterns = ["ReshapeGather"];
@@ -1090,6 +1094,14 @@ def ApplyBitcastConvertCancellation : EnzymeHLOPatternOp<
     "BitcastConvertUnsignedOpSimplify<stablehlo::MaxOp>",
     "BitcastConvertUnsignedOpSimplify<stablehlo::MinOp>"
   ];
+}
+def ApplyBitcastConvertSimplify : EnzymeHLOPatternOp<
+    "bitcast_convert_simplify"> {
+  let patterns = ["BitcastConvertSimplify"];
+}
+def ApplyBitcastConvertConstProp : EnzymeHLOOptionalParameterPatternOp<
+    "bitcast_convert_const_prop"> {
+  let patterns = ["BitcastConvertConstProp"];
 }
 def ApplyUnaryPadPushConvertPatterns : EnzymeHLOPatternOp<
     "unary_pad_push_convert"> {
@@ -1528,6 +1540,11 @@ def GatherOpCanonPatterns : EnzymeHLOPatternOp<
 def ApplyGatherIndexRunsToSlicesPatterns : EnzymeHLOPatternOp<
     "gather_index_runs_to_slices"> {
   let patterns = ["GatherIndexRunsToSlices"];
+}
+
+def ApplyScatterIndexRunsToDynamicUpdateSlicesPatterns : EnzymeHLOPatternOp<
+    "scatter_index_runs_to_dynamic_update_slices"> {
+  let patterns = ["ScatterIndexRunsToDynamicUpdateSlices"];
 }
 
 def ScatterOpCanonPatterns : EnzymeHLOPatternOp<
@@ -2920,6 +2937,21 @@ def SliceWrap : EnzymeHLOPatternOp<
 def ReuseWrap : EnzymeHLOPatternOp<
   "reuse_wrap"> {
   let patterns = ["ReuseWrap"];
+}
+
+def ShrinkWrap : EnzymeHLOPatternOp<
+  "shrink_wrap"> {
+  let patterns = ["ShrinkWrap"];
+}
+
+def ShrinkExtend : EnzymeHLOPatternOp<
+  "shrink_extend"> {
+  let patterns = ["ShrinkExtend"];
+}
+
+def WrapSlicesToRotate : EnzymeHLOPatternOp<
+  "wrap_slices_to_rotate"> {
+  let patterns = ["WrapSlicesToRotate"];
 }
 
 def ReshapeWrap : EnzymeHLOPatternOp<

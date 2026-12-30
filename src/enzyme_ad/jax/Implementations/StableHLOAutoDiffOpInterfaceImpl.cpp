@@ -1262,10 +1262,6 @@ public:
           gutils->zeroDiffe(res, builder);
   }
 
-  // The outside refs are immutable tensors popped from caches, private to the
-  // replay: an op visited after the loop must still see the caller's value.
-  static bool publishesCopiedSeeds() { return false; }
-
   static void primeSegmentGradients(OpBuilder &builder,
                                     MGradientUtilsReverse *gutils,
                                     Block *origBody, Block *revLoopBody,

@@ -138,13 +138,26 @@ struct TridiagonalSolveOpLowering
   }
 };
 
+static WalkResult checkLinalgOp(Operation *op) {
+  if (isa<enzymexla::LUFactorizationOp, enzymexla::QRFactorizationOp,
+          enzymexla::SVDFactorizationOp, enzymexla::TridiagonalSolveOp>(op))
+    return WalkResult::interrupt();
+  return WalkResult::advance();
+}
+
 struct LowerEnzymeXLALinalgPass
     : public enzyme::impl::LowerEnzymeXLALinalgPassBase<
           LowerEnzymeXLALinalgPass> {
   using Base::Base;
 
   void runOnOperation() override {
-    auto context = getOperation()->getContext();
+    Operation *op = getOperation();
+    if (!op->walk(checkLinalgOp).wasInterrupted()) {
+      markAllAnalysesPreserved();
+      return;
+    }
+
+    auto context = op->getContext();
     RewritePatternSet patterns(context);
 
     patterns.add<LUFactorizationOpLowering, QRFactorizationOpLowering,

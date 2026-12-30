@@ -1067,12 +1067,25 @@ struct TrsmOpLowering : public OpRewritePattern<enzymexla::TrsmOp> {
   }
 };
 
+static WalkResult checkBLASOp(Operation *op) {
+  if (isa<enzymexla::GemmOp, enzymexla::SymmOp, enzymexla::SyrkOp,
+          enzymexla::TrsmOp>(op))
+    return WalkResult::interrupt();
+  return WalkResult::advance();
+}
+
 struct LowerEnzymeXLABLASPass
     : public enzyme::impl::LowerEnzymeXLABLASPassBase<LowerEnzymeXLABLASPass> {
   using Base::Base;
 
   void runOnOperation() override {
-    auto context = getOperation()->getContext();
+    Operation *op = getOperation();
+    if (!op->walk(checkBLASOp).wasInterrupted()) {
+      markAllAnalysesPreserved();
+      return;
+    }
+
+    auto context = op->getContext();
 
     GreedyRewriteConfig config;
     config.setUseTopDownTraversal(true);

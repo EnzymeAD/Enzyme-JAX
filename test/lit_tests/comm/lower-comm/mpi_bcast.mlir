@@ -12,8 +12,8 @@ func.func @main(%inBuffer : tensor<4xf64>, %root : tensor<i32>, %comm : !comm.mp
 
 // JIT-LABEL: llvm.func @MPI_Bcast
 // JIT-SAME:                      (!llvm.ptr, i32, !llvm.ptr, i32, !llvm.ptr) -> i32
-// JIT-LABEL: llvm.func @enzymexla_jitwrap_MPI_Bcast
-// JIT-SAME:                                        (%arg0: !llvm.ptr, %arg1: !llvm.ptr, %arg2: !llvm.ptr, %arg3: !llvm.ptr, %arg4: !llvm.ptr) attributes {enzymexla.comm} {
+// JIT-LABEL: llvm.func private @enzymexla_jitwrap_MPI_Bcast
+// JIT-SAME:                                        (%arg0: !llvm.ptr {llvm.nofree}, %arg1: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg2: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg3: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg4: !llvm.ptr {llvm.nofree, llvm.readonly}) attributes {enzymexla.comm} {
 // JIT-NEXT:   %0 = llvm.load %arg1 : !llvm.ptr -> i32
 // JIT-NEXT:   %1 = llvm.load %arg2 : !llvm.ptr -> !llvm.ptr
 // JIT-NEXT:   %2 = llvm.load %arg3 : !llvm.ptr -> i32

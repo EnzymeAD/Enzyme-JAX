@@ -575,6 +575,7 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("replace_subtract_neg_with_add");
   list.push_back("binop_const_simplify");
   list.push_back("bitcast_convert_cancellation");
+  list.push_back("bitcast_convert_simplify");
   list.push_back("not_select_simplify");
   list.push_back("compare_select_simplify");
   list.push_back("while_simplify<1>(1)");
@@ -619,6 +620,8 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("dus_to_i32");
   list.push_back("slice_extend");
   list.push_back("reuse_wrap");
+  list.push_back("shrink_wrap");
+  list.push_back("shrink_extend");
   list.push_back("slice_of_updatewithoutcorners");
   list.push_back("concat_wrap");
   list.push_back("concat_rotate");
@@ -808,6 +811,9 @@ static void addScatterGatherPasses(std::vector<std::string> &list,
   // split into its runs is out of their reach.
   list.push_back("gather_index_runs_to_slices");
   list.push_back(passWithArg("scatter_const_fold", maxConstThreshold));
+  // After the scatter patterns above, which are tried first: a scatter that
+  // is split into its runs is out of their reach.
+  list.push_back("scatter_index_runs_to_dynamic_update_slices");
   list.push_back("cse_gather");
   list.push_back("cse_scatter");
   list.push_back("cse_reduce");
@@ -957,6 +963,8 @@ static void addConstPropPasses(std::vector<std::string> &list,
                                        maxReusedConstPropSize));
   list.push_back(
       passWithBenefitAndArg("log2_const_prop", 1, maxReusedConstPropSize));
+  list.push_back(
+      passWithArg("bitcast_convert_const_prop", maxReusedConstPropSize));
   list.push_back(passWithArg("is_finite_const_prop", maxReusedConstPropSize));
   list.push_back(passWithArg("not_const_prop", maxReusedConstPropSize));
   list.push_back("reduce_or_and");
@@ -1084,6 +1092,7 @@ static void addTransposePropagateUpPasses(std::vector<std::string> &list,
   list.push_back("transpose_rotate");
   list.push_back("transpose_dynamic_slice");
   list.push_back("transpose_gather");
+  list.push_back("transpose_like_broadcast_gather");
   list.push_back("transpose_scatter");
   list.push_back("transpose_like_broadcast_dynamic_slice");
   list.push_back("transpose_reverse");
@@ -1144,6 +1153,7 @@ static void addRecognizeCommsPasses(std::vector<std::string> &list) {
   list.push_back("recognize_extend");
   list.push_back("recognize_wrap");
   list.push_back("recognize_rotate");
+  list.push_back("wrap_slices_to_rotate");
   list.push_back("recognize_updatewithoutcorners");
   list.push_back("dusdus_to_dusextend");
 }

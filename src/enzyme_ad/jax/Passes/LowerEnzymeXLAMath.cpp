@@ -1074,9 +1074,20 @@ struct LowerEnzymeTransposeToStableHLO
   }
 };
 
-void lowerEnzymeXLAMath(Operation *op, std::string backend,
+static WalkResult checkLowerableMathOp(Operation *op) {
+  if (isa<stablehlo::FmaOp, enzyme::BinomialProgressOp, enzyme::TransposeOp>(
+          op) ||
+      isa_and_present<enzymexla::EnzymeXLADialect>(op->getDialect()))
+    return WalkResult::interrupt();
+  return WalkResult::advance();
+}
+
+bool lowerEnzymeXLAMath(Operation *op, std::string backend,
                         bool decomposeTpuFma,
                         std::function<void()> signalPassFailure) {
+  if (!op->walk(checkLowerableMathOp).wasInterrupted())
+    return false;
+
   auto context = op->getContext();
   RewritePatternSet patterns(context);
 
@@ -1121,6 +1132,7 @@ void lowerEnzymeXLAMath(Operation *op, std::string backend,
   if (walkResult.wasInterrupted()) {
     signalPassFailure();
   }
+  return true;
 }
 } // namespace
 
@@ -1129,8 +1141,9 @@ struct LowerEnzymeXLAMathPass
   using Base::Base;
 
   void runOnOperation() override {
-    lowerEnzymeXLAMath(getOperation(), backend, decomposeTpuFma,
-                       [this]() { signalPassFailure(); });
+    if (!lowerEnzymeXLAMath(getOperation(), backend, decomposeTpuFma,
+                            [this]() { signalPassFailure(); }))
+      markAllAnalysesPreserved();
   }
 };
 
@@ -1141,7 +1154,8 @@ struct LowerEnzymeXLAMLPass
   using Base::Base;
 
   void runOnOperation() override {
-    lowerEnzymeXLAMath(getOperation(), backend, decomposeTpuFma,
-                       [this]() { signalPassFailure(); });
+    if (!lowerEnzymeXLAMath(getOperation(), backend, decomposeTpuFma,
+                            [this]() { signalPassFailure(); }))
+      markAllAnalysesPreserved();
   }
 };
