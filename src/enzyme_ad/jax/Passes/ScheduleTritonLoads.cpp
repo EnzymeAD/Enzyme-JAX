@@ -85,6 +85,70 @@ static void delayPostLoopInputs(tt::FuncOp fn, const Options &opts) {
     cast->moveBefore(insert);
 }
 
+// Two reverse sweeps may use different scalings of the same FP32 seed.
+// Finish its row sum and narrow the second dot operand before starting
+// the first sweep. This replaces two live FP32 tiles with a vector and
+// a narrow tile. Neither the reduction tree nor any memory access moves
+// relative to another use of the same data.
+static void prepareSecondSweep(tt::FuncOp fn) {
+  Block &entry = fn.getBody().front();
+  auto loops = entry.getOps<scf::ForOp>();
+  if (llvm::range_size(loops) != 2)
+    return;
+  auto first = *loops.begin(), next = *std::next(loops.begin());
+  if (first.getBody()->getOps<tt::DotOp>().empty())
+    return;
+
+  // Consider only products whose inputs are already available. The
+  // reduction must be a self-contained sum, with no values captured
+  // from between the two loops.
+  arith::MulFOp row, scaled;
+  for (Operation *op = first->getNextNode(); op != next;
+       op = op->getNextNode()) {
+    auto mul = dyn_cast<arith::MulFOp>(op);
+    if (!mul || mul->use_empty() || mul.getResult().hasNUsesOrMore(3))
+      continue;
+    auto type = dyn_cast<RankedTensorType>(mul.getType());
+    if (!type || type.getRank() != 2 || !type.getElementType().isF32() ||
+        llvm::any_of(mul.getOperands(), [&](Value v) {
+          return v.getParentBlock() != &entry ||
+                 (v.getDefiningOp() &&
+                  !v.getDefiningOp()->isBeforeInBlock(first));
+        }))
+      continue;
+    Operation *use = *mul->user_begin();
+    if (auto sum = dyn_cast<tt::ReduceOp>(use)) {
+      auto add = dyn_cast_or_null<arith::AddFOp>(sum.getSingleCombiner());
+      if (mul->hasOneUse() && use->getBlock() == &entry &&
+          use->isBeforeInBlock(next) && sum.getAxis() == 1 && add &&
+          sum.getRegion().front().getOperations().size() == 2)
+        row = mul;
+      continue;
+    }
+    // Before LICM the two adjoint dots may each have a private cast
+    // inside the loop. Both are pure and take only the product as input.
+    if (llvm::all_of(mul->getUsers(), [&](Operation *op) {
+          auto cast = dyn_cast<arith::TruncFOp>(op);
+          if (!cast || cast->use_empty() ||
+              getElementTypeOrSelf(cast).getIntOrFloatBitWidth() != 16)
+            return false;
+          return llvm::all_of(cast->getUsers(), [&](Operation *dot) {
+            return isa<tt::DotOp>(dot) && dot->getBlock() == next.getBody();
+          });
+        }))
+      scaled = mul;
+  }
+  if (!row || !scaled || !llvm::any_of(row.getOperands(), [&](Value v) {
+        return llvm::is_contained(scaled.getOperands(), v);
+      }))
+    return;
+  scaled->moveBefore(first);
+  row->moveBefore(first);
+  (*row->user_begin())->moveBefore(first);
+  for (auto *op : scaled->getUsers())
+    op->moveBefore(first);
+}
+
 static bool isSeedClear(tt::LoadOp load, tt::StoreOp clear) {
   return load && clear && load.getPtr() == clear.getPtr() &&
          load.getMask() == clear.getMask() &&
@@ -251,8 +315,10 @@ static void issueLoads(scf::ForOp loop) {
 } // namespace
 
 void mlir::enzyme::scheduleTritonLoopLoads(tt::FuncOp fn, const Options &opts) {
-  if (opts.cudaAtomicAdd)
+  if (opts.cudaAtomicAdd) {
     delayPostLoopInputs(fn, opts);
+    prepareSecondSweep(fn);
+  }
   for (auto loop :
        llvm::make_early_inc_range(fn.getBody().front().getOps<scf::ForOp>())) {
     // Respect tl.range(num_stages=...) over the launch configuration.
