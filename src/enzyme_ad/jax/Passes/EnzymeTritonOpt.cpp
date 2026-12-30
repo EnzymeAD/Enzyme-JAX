@@ -5157,7 +5157,9 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                             tt::FuncOp fn,
                                             const Options &options) {
   patterns.add<LowerStopGradient>(patterns.getContext());
-  if (!options.function.empty())
+  // Enzyme can mark generated arithmetic fast independently of the
+  // caller's math policy. Require permission to regroup the products.
+  if (options.reassociateGradientProducts && !options.function.empty())
     patterns.add<ReuseScaledProduct, FoldRepeatedProduct>(
         patterns.getContext());
   if (options.lowerSavedValues)
@@ -5384,7 +5386,8 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
     }
     RewritePatternSet reductions(module.getContext());
     // Give the scaled-square and power folds the original chain first.
-    if (!options.function.empty() && !options.gradientArgs.empty())
+    if (options.reassociateGradientProducts && !options.function.empty() &&
+        !options.gradientArgs.empty())
       reductions.add<FactorGradient>(module.getContext());
     if (options.foldZeroSumProjections)
       reductions.add<FoldZeroSumProjection>(module.getContext());
@@ -5502,6 +5505,7 @@ struct EnzymeTritonOptPass final
     options.reuseSavedLSE = reuseSavedLSE;
     options.reuseSavedRsqrt = reuseSavedRsqrt;
     options.widenGradientSums = widenGradientSums;
+    options.reassociateGradientProducts = reassociateGradientProducts;
     options.fp32GradientArgs.assign(fp32GradientArgs.begin(),
                                     fp32GradientArgs.end());
     options.savedOutputArgs.assign(savedOutputArgs.begin(),

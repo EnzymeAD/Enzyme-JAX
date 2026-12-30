@@ -1,11 +1,13 @@
 // REQUIRES: triton
-// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=square" | FileCheck %s
-// RUN: sed 's/f64/f32/g' %s | enzymexlamlir-opt --enzyme-triton-opt="function=square" | FileCheck %s
-// RUN: sed '/^  %%pair =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=square" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%other =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=square" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%first =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=square" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%pair =/s/%%x/%%y/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=square" | FileCheck %s --check-prefix=KEEP
-// RUN: sed 's/f64/f16/g' %s | enzymexlamlir-opt --enzyme-triton-opt="function=square" | FileCheck %s --check-prefix=KEEP
+// DEFINE: %{products} = --enzyme-triton-opt="function=square reassociate-gradient-products=true"
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=square" | FileCheck %s --check-prefix=KEEP
+// RUN: enzymexlamlir-opt %s %{products} | FileCheck %s
+// RUN: sed 's/f64/f32/g' %s | enzymexlamlir-opt %{products} | FileCheck %s
+// RUN: sed '/^  %%pair =/s/ fastmath<fast>//' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%other =/s/ fastmath<fast>//' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%first =/s/ fastmath<fast>//' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%pair =/s/%%x/%%y/' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed 's/f64/f16/g' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
 
 // d((c * x) * x) forms two products of the seed, x and c. The original
 // strictly rounded c * x stays intact. A second product with a different

@@ -1,18 +1,20 @@
 // REQUIRES: triton
-// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=terms gradient-args=6 gradient-grid=1,1,1" | FileCheck %s
-// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=terms" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%r =/s/%%x, %%c/%%gap, %%c/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=terms gradient-args=6 gradient-grid=1,1,1" | FileCheck %s --check-prefix=KEEP
-// RUN: sed 's/f64/f32/g' %s | enzymexlamlir-opt --enzyme-triton-opt="function=terms gradient-args=6 gradient-grid=1,1,1" | FileCheck %s
-// RUN: sed 's/f64/f16/g' %s | enzymexlamlir-opt --enzyme-triton-opt="function=terms gradient-args=6 gradient-grid=1,1,1" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%p =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=terms gradient-args=6 gradient-grid=1,1,1" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%q =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=terms gradient-args=6 gradient-grid=1,1,1" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%r =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=terms gradient-args=6 gradient-grid=1,1,1" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%sum =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=terms gradient-args=6 gradient-grid=1,1,1" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%result =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=terms gradient-args=6 gradient-grid=1,1,1" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  tt.return/s/%%x/%%p/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=terms gradient-args=6 gradient-grid=1,1,1" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  tt.return/s/%%x/%%sum/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=terms gradient-args=6 gradient-grid=1,1,1" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  tt.return/s/%%x/%%r/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=terms gradient-args=6 gradient-grid=1,1,1" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%r =/s/%%x, %%c/%%b, %%c/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=terms gradient-args=6 gradient-grid=1,1,1" | FileCheck %s --check-prefix=OTHER
+// DEFINE: %{products} = --enzyme-triton-opt="function=terms gradient-args=6 gradient-grid=1,1,1 reassociate-gradient-products=true"
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=terms gradient-args=6 gradient-grid=1,1,1" | FileCheck %s --check-prefix=KEEP
+// RUN: enzymexlamlir-opt %s %{products} | FileCheck %s
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=terms reassociate-gradient-products=true" | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%r =/s/%%x, %%c/%%gap, %%c/' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed 's/f64/f32/g' %s | enzymexlamlir-opt %{products} | FileCheck %s
+// RUN: sed 's/f64/f16/g' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%p =/s/ fastmath<fast>//' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%q =/s/ fastmath<fast>//' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%r =/s/ fastmath<fast>//' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%sum =/s/ fastmath<fast>//' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%result =/s/ fastmath<fast>//' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  tt.return/s/%%x/%%p/' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  tt.return/s/%%x/%%sum/' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  tt.return/s/%%x/%%r/' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%r =/s/%%x, %%c/%%b, %%c/' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=OTHER
 
 // CHECK-LABEL: tt.func @terms(
 // CHECK-DAG: %[[U:.*]] = arith.mulf %arg1, %arg2 fastmath<fast>

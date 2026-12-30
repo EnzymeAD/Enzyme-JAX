@@ -1,18 +1,20 @@
 // REQUIRES: triton
-// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=powers" | FileCheck %s
-// RUN: sed 's/f64/f32/g' %s | enzymexlamlir-opt --enzyme-triton-opt="function=powers" | FileCheck %s
-// RUN: sed '/^  %%other =/d; s/%%partial, %%other/%%partial, %%first/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=powers" | FileCheck %s
-// RUN: sed 's/f64/f16/g' %s | enzymexlamlir-opt --enzyme-triton-opt="function=powers" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%square =/s/%%x, %%x/%%a, %%x/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=powers" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%dx2 =/s/%%db3, %%square/%%c, %%square/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=powers" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%dsquare =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=powers" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%dx2 =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=powers" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%db2 =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=powers" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%acc2 =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=powers" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  tt.return/s/%%cube/%%db2/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=powers" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  tt.return/s/%%cube/%%acc2/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=powers" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%dx3 =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=powers" | FileCheck %s --check-prefix=PART
-// RUN: sed '/^  tt.return/s/%%cube/%%db3/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=powers" | FileCheck %s --check-prefix=PART
+// DEFINE: %{products} = --enzyme-triton-opt="function=powers reassociate-gradient-products=true"
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=powers" | FileCheck %s --check-prefix=KEEP
+// RUN: enzymexlamlir-opt %s %{products} | FileCheck %s
+// RUN: sed 's/f64/f32/g' %s | enzymexlamlir-opt %{products} | FileCheck %s
+// RUN: sed '/^  %%other =/d; s/%%partial, %%other/%%partial, %%first/' %s | enzymexlamlir-opt %{products} | FileCheck %s
+// RUN: sed 's/f64/f16/g' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%square =/s/%%x, %%x/%%a, %%x/' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%dx2 =/s/%%db3, %%square/%%c, %%square/' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%dsquare =/s/ fastmath<fast>//' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%dx2 =/s/ fastmath<fast>//' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%db2 =/s/ fastmath<fast>//' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%acc2 =/s/ fastmath<fast>//' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  tt.return/s/%%cube/%%db2/' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  tt.return/s/%%cube/%%acc2/' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%dx3 =/s/ fastmath<fast>//' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=PART
+// RUN: sed '/^  tt.return/s/%%cube/%%db3/' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=PART
 
 // CHECK-LABEL: tt.func @powers(
 // CHECK-DAG: %[[TWO:.*]] = arith.constant dense<2.000000e+00>

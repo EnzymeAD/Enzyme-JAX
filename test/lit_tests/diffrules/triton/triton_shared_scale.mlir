@@ -1,11 +1,13 @@
 // REQUIRES: triton
-// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scaled" --cse | FileCheck %s
-// RUN: sed 's/f64/f32/g' %s | enzymexlamlir-opt --enzyme-triton-opt="function=scaled" --cse | FileCheck %s
-// RUN: sed 's/f64/f16/g' %s | enzymexlamlir-opt --enzyme-triton-opt="function=scaled" --cse | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%u =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=scaled" --cse | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%sy =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=scaled" --cse | FileCheck %s --check-prefix=KEEP
-// RUN: sed 's/2.5/1.0e-310/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=scaled" --cse | FileCheck %s --check-prefix=KEEP
-// RUN: sed 's/%%u, %%v, %%x/%%u, %%v, %%sx/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=scaled" --cse | FileCheck %s --check-prefix=KEEP
+// DEFINE: %{products} = --enzyme-triton-opt="function=scaled reassociate-gradient-products=true"
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=scaled" --cse | FileCheck %s --check-prefix=KEEP
+// RUN: enzymexlamlir-opt %s %{products} --cse | FileCheck %s
+// RUN: sed 's/f64/f32/g' %s | enzymexlamlir-opt %{products} --cse | FileCheck %s
+// RUN: sed 's/f64/f16/g' %s | enzymexlamlir-opt %{products} --cse | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%u =/s/ fastmath<fast>//' %s | enzymexlamlir-opt %{products} --cse | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%sy =/s/ fastmath<fast>//' %s | enzymexlamlir-opt %{products} --cse | FileCheck %s --check-prefix=KEEP
+// RUN: sed 's/2.5/1.0e-310/' %s | enzymexlamlir-opt %{products} --cse | FileCheck %s --check-prefix=KEEP
+// RUN: sed 's/%%u, %%v, %%x/%%u, %%v, %%sx/' %s | enzymexlamlir-opt %{products} --cse | FileCheck %s --check-prefix=KEEP
 
 // Both (s*x)*c and (y*s)*c can reuse one fast product s*c. Keep the
 // original order if either inner product escapes or is strict.

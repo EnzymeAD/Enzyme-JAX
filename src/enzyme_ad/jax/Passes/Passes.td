@@ -2150,6 +2150,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
                "Indices of narrow input gradients with FP32 storage">,
     Option<"widenGradientSums", "widen-gradient-sums", "bool", "false",
            "Accumulate narrow gradient reductions and fast sums in FP32">,
+    Option<"reassociateGradientProducts", "reassociate-gradient-products", "bool", "false",
+           "Factor and regroup fast FP32 and FP64 gradient products">,
     Option<"reuseSavedLSE", "reuse-saved-lse", "bool", "false",
            "Recenter normalized FP32 exponential gradients on a saved log-sum-exp">,
     ListOption<"gradientArgs", "gradient-args", "int64_t",

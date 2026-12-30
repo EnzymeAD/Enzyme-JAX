@@ -1,11 +1,13 @@
 // REQUIRES: triton
-// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=square" | FileCheck %s
-// RUN: sed 's/f64/f32/g' %s | enzymexlamlir-opt --enzyme-triton-opt="function=square" | FileCheck %s
-// RUN: sed '/^  %%sum =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=square" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%partial =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=square" | FileCheck %s --check-prefix=KEEP
-// RUN: sed 's/f64/f16/g' %s | enzymexlamlir-opt --enzyme-triton-opt="function=square" | FileCheck %s --check-prefix=KEEP
-// RUN: sed 's/2.5/1.0e308/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=square" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%partial =/d; s/%%partial, %%other/%%first, %%other/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=square" | FileCheck %s --check-prefix=PAIR
+// DEFINE: %{products} = --enzyme-triton-opt="function=square reassociate-gradient-products=true"
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=square" | FileCheck %s --check-prefix=KEEP
+// RUN: enzymexlamlir-opt %s %{products} | FileCheck %s
+// RUN: sed 's/f64/f32/g' %s | enzymexlamlir-opt %{products} | FileCheck %s
+// RUN: sed '/^  %%sum =/s/ fastmath<fast>//' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%partial =/s/ fastmath<fast>//' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed 's/f64/f16/g' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed 's/2.5/1.0e308/' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%partial =/d; s/%%partial, %%other/%%first, %%other/' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=PAIR
 
 // Adding the two derivative contributions of (x * c) * x permits
 // folding 2 * c. A live primal still observes x * c exactly as written.

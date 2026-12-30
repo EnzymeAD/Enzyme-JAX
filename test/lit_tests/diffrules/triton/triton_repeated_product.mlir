@@ -1,15 +1,17 @@
 // REQUIRES: triton
-// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=repeat" | FileCheck %s
-// RUN: sed 's/f64/f32/g' %s | enzymexlamlir-opt --enzyme-triton-opt="function=repeat" | FileCheck %s
-// RUN: sed '/^  %%second =/d; s/%%partial, %%second/%%partial, %%first/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=repeat" | FileCheck %s
-// RUN: sed '/^  %%first =/s/%%x, %%sum/%%x, %%u/; /^  %%second =/s/%%sum, %%x/%%u, %%x/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=repeat" | FileCheck %s --check-prefix=SINGLE
-// RUN: sed '/^  %%first =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=repeat" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%sum =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=repeat" | FileCheck %s --check-prefix=KEEP
-// RUN: sed '/^  %%partial =/s/ fastmath<fast>//' %s | enzymexlamlir-opt --enzyme-triton-opt="function=repeat" | FileCheck %s --check-prefix=KEEP
-// RUN: sed 's/f64/f16/g' %s | enzymexlamlir-opt --enzyme-triton-opt="function=repeat" | FileCheck %s --check-prefix=KEEP
-// RUN: sed 's/1.5/1.0e308/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=repeat" | FileCheck %s --check-prefix=KEEP
-// RUN: sed 's/%%second = arith.mulf %%sum, %%x/%%second = arith.mulf %%sum, %%b/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=repeat" | FileCheck %s --check-prefix=KEEP
-// RUN: sed 's/tt.return %%g, %%x/tt.return %%g, %%first/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=repeat" | FileCheck %s --check-prefix=KEEP
+// DEFINE: %{products} = --enzyme-triton-opt="function=repeat reassociate-gradient-products=true"
+// RUN: enzymexlamlir-opt %s --enzyme-triton-opt="function=repeat" | FileCheck %s --check-prefix=KEEP
+// RUN: enzymexlamlir-opt %s %{products} | FileCheck %s
+// RUN: sed 's/f64/f32/g' %s | enzymexlamlir-opt %{products} | FileCheck %s
+// RUN: sed '/^  %%second =/d; s/%%partial, %%second/%%partial, %%first/' %s | enzymexlamlir-opt %{products} | FileCheck %s
+// RUN: sed '/^  %%first =/s/%%x, %%sum/%%x, %%u/; /^  %%second =/s/%%sum, %%x/%%u, %%x/' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=SINGLE
+// RUN: sed '/^  %%first =/s/ fastmath<fast>//' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%sum =/s/ fastmath<fast>//' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed '/^  %%partial =/s/ fastmath<fast>//' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed 's/f64/f16/g' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed 's/1.5/1.0e308/' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed 's/%%second = arith.mulf %%sum, %%x/%%second = arith.mulf %%sum, %%b/' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
+// RUN: sed 's/tt.return %%g, %%x/tt.return %%g, %%first/' %s | enzymexlamlir-opt %{products} | FileCheck %s --check-prefix=KEEP
 
 // For (s*x)*x the cotangent of x*x can combine several scaled seeds.
 // CHECK-LABEL: tt.func @repeat(
