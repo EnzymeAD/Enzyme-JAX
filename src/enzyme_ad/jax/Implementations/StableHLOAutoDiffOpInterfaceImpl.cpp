@@ -133,77 +133,91 @@ static Value createWindowIndex(OpBuilder &builder, Location loc,
                                      cast<ElementsAttr>(makeAttr(idxTy, 0)));
 }
 
-// Computes, alongside a reduce maximum/minimum of `input`, the window index
-// (see createWindowIndex) of the element its result is taken from: the last
-// one on ties, a NaN over any number, and -1 when the init value wins.
-static Value createWinnerIndex(OpBuilder &builder, Location loc, bool isMax,
-                               Value input, Value init,
+// Computes the window index (see createWindowIndex) of the element that
+// `result`, a reduce maximum/minimum of `input` and `init`, is taken from: the
+// last one on ties, a NaN over any number, and -1 when the init value wins.
+//
+// Without NaNs the winners are the elements equal to the result. With them,
+// the winners are the NaN elements, or the init value if only it is NaN; they
+// are found without looking at the result, since not every backend returns
+// NaN for a reduction over one. Each step is elementwise or a reduction with
+// a single operation, so it vectorizes, unlike a reduction that carries the
+// value and its index.
+static Value createWinnerIndex(OpBuilder &builder, Location loc, Value input,
+                               Value init, Value result,
                                ArrayRef<int64_t> reducedDims) {
   auto inTy = cast<RankedTensorType>(input.getType());
   int64_t windowSize = 1;
-  SmallVector<int64_t> resShape;
+  SmallVector<int64_t> resShape, keptDims;
   for (auto [i, size] : llvm::enumerate(inTy.getShape())) {
-    if (llvm::is_contained(reducedDims, (int64_t)i))
+    if (llvm::is_contained(reducedDims, (int64_t)i)) {
       windowSize *= size;
-    else
+    } else {
       resShape.push_back(size);
+      keptDims.push_back(i);
+    }
   }
   Type idxElTy = windowSize <= std::numeric_limits<int32_t>::max()
                      ? builder.getI32Type()
                      : builder.getI64Type();
 
   auto idxTy = RankedTensorType::get(inTy.getShape(), idxElTy);
-  auto valScalarTy = RankedTensorType::get({}, inTy.getElementType());
   auto idxScalarTy = RankedTensorType::get({}, idxElTy);
+  auto keptAttr = builder.getDenseI64ArrayAttr(keptDims);
 
-  Value linIdx = createWindowIndex(builder, loc, idxTy, reducedDims);
-  auto red = ReduceOp::create(
-      builder, loc,
-      TypeRange{RankedTensorType::get(resShape, inTy.getElementType()),
-                RankedTensorType::get(resShape, idxElTy)},
-      ValueRange{input, linIdx},
-      ValueRange{init, ConstantOp::create(
-                           builder, loc,
-                           cast<ElementsAttr>(makeAttr(idxScalarTy, -1)))},
-      reducedDims);
-
-  Block *block = new Block();
-  red.getBody().push_back(block);
-  block->addArguments({valScalarTy, idxScalarTy, valScalarTy, idxScalarTy},
-                      {loc, loc, loc, loc});
-  OpBuilder::InsertionGuard guard(builder);
-  builder.setInsertionPointToEnd(block);
-  Value a = block->getArgument(0), ia = block->getArgument(1);
-  Value b = block->getArgument(2), ib = block->getArgument(3);
   auto cmp = [&](Value x, Value y, ComparisonDirection dir) -> Value {
     return CompareOp::create(builder, loc, x, y, dir);
   };
-  auto bAnd = [&](Value x, Value y) -> Value {
-    return stablehlo::AndOp::create(builder, loc, x, y);
-  };
-  auto bOr = [&](Value x, Value y) -> Value {
-    return stablehlo::OrOp::create(builder, loc, x, y);
+  // A reduction of `value` with a single operation.
+  auto reduce = [&](Value value, Value initValue, auto createInner) -> Value {
+    auto scalarTy = cast<RankedTensorType>(initValue.getType());
+    auto red = ReduceOp::create(
+        builder, loc,
+        TypeRange{RankedTensorType::get(resShape, scalarTy.getElementType())},
+        ValueRange{value}, ValueRange{initValue}, reducedDims);
+    Block *block = new Block();
+    red.getBody().push_back(block);
+    block->addArguments({scalarTy, scalarTy}, {loc, loc});
+    OpBuilder::InsertionGuard guard(builder);
+    builder.setInsertionPointToEnd(block);
+    Value combined = createInner(block->getArgument(0), block->getArgument(1));
+    ReturnOp::create(builder, loc, ValueRange{combined});
+    return red.getResult(0);
   };
 
-  // Order by value with NaN above everything, then by window index, so the
-  // reducer stays associative and commutative.
-  Value aNan = cmp(a, a, ComparisonDirection::NE);
-  Value bNan = cmp(b, b, ComparisonDirection::NE);
-  Value strictlyBetter =
-      cmp(a, b, isMax ? ComparisonDirection::GT : ComparisonDirection::LT);
-  Value bNotNan = stablehlo::NotOp::create(builder, loc, bNan);
-  Value onlyANan = bAnd(aNan, bNotNan);
-  Value aBetter = bOr(strictlyBetter, onlyANan);
-  Value eq = cmp(a, b, ComparisonDirection::EQ);
-  Value bothNan = bAnd(aNan, bNan);
-  Value same = bOr(eq, bothNan);
-  Value aLater = cmp(ia, ib, ComparisonDirection::GT);
-  Value tieA = bAnd(same, aLater);
-  Value pickA = bOr(aBetter, tieA);
-  Value val = SelectOp::create(builder, loc, pickA, a, b);
-  Value idx = SelectOp::create(builder, loc, pickA, ia, ib);
-  ReturnOp::create(builder, loc, ValueRange{val, idx});
-  return red.getResult(1);
+  Value resultBc =
+      BroadcastInDimOp::create(builder, loc, inTy, result, keptAttr);
+  Value isWinner = cmp(input, resultBc, ComparisonDirection::EQ);
+  if (isa<FloatType>(inTy.getElementType())) {
+    auto boolTy = cast<RankedTensorType>(isWinner.getType());
+    auto boolScalarTy = RankedTensorType::get({}, boolTy.getElementType());
+    Value inputNan = cmp(input, input, ComparisonDirection::NE);
+    Value noNan = ConstantOp::create(
+        builder, loc, cast<ElementsAttr>(makeAttr(boolScalarTy, 0)));
+    Value anyNan = reduce(inputNan, noNan, [&](Value a, Value b) -> Value {
+      return stablehlo::OrOp::create(builder, loc, a, b);
+    });
+    Value anyNanBc =
+        BroadcastInDimOp::create(builder, loc, boolTy, anyNan, keptAttr);
+    Value initNan = cmp(init, init, ComparisonDirection::NE);
+    Value initOk = stablehlo::NotOp::create(builder, loc, initNan);
+    Value initOkBc = BroadcastInDimOp::create(builder, loc, boolTy, initOk,
+                                              builder.getDenseI64ArrayAttr({}));
+    Value equalsResult =
+        stablehlo::AndOp::create(builder, loc, isWinner, initOkBc);
+    isWinner = SelectOp::create(builder, loc, anyNanBc, inputNan, equalsResult);
+  }
+
+  Value linIdx = createWindowIndex(builder, loc, idxTy, reducedDims);
+  Value notFound = ConstantOp::create(
+      builder, loc, cast<ElementsAttr>(makeAttr(idxScalarTy, -1)));
+  Value noCandidate =
+      ConstantOp::create(builder, loc, cast<ElementsAttr>(makeAttr(idxTy, -1)));
+  Value candidates =
+      SelectOp::create(builder, loc, isWinner, linIdx, noCandidate);
+  return reduce(candidates, notFound, [&](Value a, Value b) -> Value {
+    return stablehlo::MaxOp::create(builder, loc, a, b);
+  });
 }
 
 Operation *cloneWithNewResultTypes(Operation *op, OpBuilder &builder,
@@ -245,6 +259,7 @@ static inline SmallVector<int64_t> shiftDimensions(ArrayRef<int64_t> dims,
 
 namespace {
 
+using mlir::stablehlo::TransposeOp;
 #include "src/enzyme_ad/jax/Implementations/StableHLODerivatives.inc"
 
 // From
@@ -1246,10 +1261,6 @@ public:
         if (!gutils->isConstantValue(res) && !isMutable(res))
           gutils->zeroDiffe(res, builder);
   }
-
-  // The outside refs are immutable tensors popped from caches, private to the
-  // replay: an op visited after the loop must still see the caller's value.
-  static bool publishesCopiedSeeds() { return false; }
 
   static void primeSegmentGradients(OpBuilder &builder,
                                     MGradientUtilsReverse *gutils,
@@ -2425,10 +2436,10 @@ public:
       OpBuilder cacheBuilder(newOp);
       cacheBuilder.setInsertionPointAfter(newOp);
       Value winner =
-          createWinnerIndex(cacheBuilder, op.getLoc(), isa<MaxOp>(innerOp),
+          createWinnerIndex(cacheBuilder, op.getLoc(),
                             gutils->getNewFromOriginal(op.getInputs()[0]),
                             gutils->getNewFromOriginal(op.getInitValues()[0]),
-                            op.getDimensions());
+                            newOp->getResult(0), op.getDimensions());
       return {gutils->initAndPushCache(winner, cacheBuilder)};
     }
 
@@ -3891,8 +3902,6 @@ public:
       inductionVariable = body->getArgument(0);
     }
 
-    auto zero = makeI64Constant(whileOp->getLoc(), rewriter, 0);
-
     // Stand-in for the reverse loop's counter while the min cut runs. The
     // counter itself can only be built in step 4 (the loop is rebuilt there),
     // but the min cut needs to know *now* that the forward induction variable
@@ -3928,6 +3937,7 @@ public:
     }
 
     Value itersV = nullptr;
+    Value pushZero = nullptr;
 
     for (auto &cinfo : caches) {
       Value cache = cinfo.initOp.getResult();
@@ -3959,6 +3969,10 @@ public:
         return rewriter.notifyMatchFailure(
             op, "WhileOp does not have induction variable for cache removal");
       }
+
+      if (!pushZero)
+        pushZero =
+            makeZero(rewriter, whileOp->getLoc(), inductionVariable.getType());
 
       ShapedType newType;
 
@@ -4036,7 +4050,7 @@ public:
         if (auto TT = dyn_cast<TensorType>(cinfo.cachedType())) {
           auto shape = TT.getShape();
 
-          SmallVector<Value> startIndices(shape.size() + 1, zero);
+          SmallVector<Value> startIndices(shape.size() + 1, pushZero);
           startIndices[0] = inductionVariable;
 
           SmallVector<int64_t> updateShape;
@@ -4173,6 +4187,7 @@ public:
     }
 
     // 5. Finally, replace pops with slices.
+    Value popZero = nullptr;
     for (auto &info : caches) {
       if (info.pushedValue().getParentRegion() != &newWhile.getBody())
         continue;
@@ -4216,15 +4231,18 @@ public:
                                                  newType, newInit.getResult());
 
         Block *popBody = &otherWhileOp.getBody().front();
-        rewriter.setInsertionPoint(info.popOp);
-
         Value newInductionVariable =
             popBody->getArgument(popBody->getNumArguments() - 1);
+        if (!popZero)
+          popZero = makeZero(rewriter, otherWhileOp->getLoc(),
+                             newInductionVariable.getType());
+
+        rewriter.setInsertionPoint(info.popOp);
 
         Value popValue;
         if (auto TT = dyn_cast<TensorType>(info.cachedType())) {
           auto shape = TT.getShape();
-          SmallVector<Value> startIndices(shape.size() + 1, zero);
+          SmallVector<Value> startIndices(shape.size() + 1, popZero);
           startIndices[0] = newInductionVariable;
           SmallVector<int64_t> sliceSizes;
           sliceSizes.reserve(shape.size() + 1);
@@ -5182,6 +5200,10 @@ SmallVector<Value> computeBatchedStartIndices(Operation *op, OpBuilder &builder,
                                               SmallVector<Value> startIndices,
                                               IRMapping &mapper,
                                               ArrayRef<int64_t> batchSizes) {
+  if (startIndices.empty())
+    return SmallVector<Value>(batchSizes.size(),
+                              makeI64Constant(op->getLoc(), builder, 0));
+
   auto startIndicesType = cast<RankedTensorType>(startIndices[0].getType());
   auto startIndicesElemType = startIndicesType.getElementType();
   auto zeroStart =
@@ -5267,55 +5289,56 @@ struct SHLORngBitGeneratorOpBatchInterface
                                   IRMapping &mapper,
                                   ArrayRef<int64_t> batchSizes) const {
     auto op = cast<RngBitGeneratorOp>(src);
+    Location loc = op.getLoc();
 
-    auto batchedSeed = mapper.lookup(op.getInitialState());
+    Value batchedSeed = mapper.lookup(op.getInitialState());
     auto batchedSeedType = cast<RankedTensorType>(batchedSeed.getType());
-
-    // Slice the first element along the batch dimensions.
-    // E.g., if batchSizes is [10], shape is [10, 2].
-    // We slice from [0, 0] to [1, 2].
-    SmallVector<int64_t> startIndices(batchSizes.size() + 1, 0);
-    SmallVector<int64_t> limitIndices(batchSizes.begin(), batchSizes.end());
-    for (size_t i = 0; i < batchSizes.size(); ++i) {
-      limitIndices[i] = 1;
-    }
-    limitIndices.push_back(batchedSeedType.getShape().back());
-    SmallVector<int64_t> strides(batchSizes.size() + 1, 1);
-
-    auto slicedSeedType =
-        RankedTensorType::get(limitIndices, batchedSeedType.getElementType());
-    auto slicedSeed =
-        builder.create<SliceOp>(op.getLoc(), slicedSeedType, batchedSeed,
-                                builder.getDenseI64ArrayAttr(startIndices),
-                                builder.getDenseI64ArrayAttr(limitIndices),
-                                builder.getDenseI64ArrayAttr(strides));
-
     auto unbatchedSeedType =
         cast<RankedTensorType>(op.getInitialState().getType());
-    auto seed =
-        builder.create<ReshapeOp>(op.getLoc(), unbatchedSeedType, slicedSeed);
-
+    auto origOutputStateType =
+        cast<RankedTensorType>(op.getOutputState().getType());
     auto origOutputType = cast<RankedTensorType>(op.getOutput().getType());
-    SmallVector<int64_t> batchedOutputShape(batchSizes.begin(),
-                                            batchSizes.end());
-    batchedOutputShape.append(origOutputType.getShape().begin(),
-                              origOutputType.getShape().end());
-    auto batchedOutputType = RankedTensorType::get(
-        batchedOutputShape, origOutputType.getElementType());
 
-    auto newRngOp = builder.create<RngBitGeneratorOp>(
-        op.getLoc(), unbatchedSeedType, batchedOutputType, op.getRngAlgorithm(),
-        seed);
+    if (!batchedSeedType.hasStaticShape() ||
+        !origOutputStateType.hasStaticShape() ||
+        !origOutputType.hasStaticShape())
+      return failure();
 
-    SmallVector<int64_t> broadcastDims = {
-        static_cast<int64_t>(batchSizes.size())};
-    auto broadcastedState = builder.create<BroadcastInDimOp>(
-        op.getLoc(), batchedSeedType, newRngOp.getOutputState(),
-        builder.getDenseI64ArrayAttr(broadcastDims));
+    for (int64_t b : batchSizes) {
+      if (b == 0) {
+        for (Value res : op->getResults()) {
+          auto batchedTy = cast<AutoDiffTypeInterface>(
+              applyBatchSizes(res.getType(), batchSizes));
+          auto attr = cast<ElementsAttr>(batchedTy.createNullAttr());
+          mapper.map(res, ConstantOp::create(builder, loc, attr));
+        }
+        return success();
+      }
+    }
 
-    mapper.map(op.getOutputState(), broadcastedState);
-    mapper.map(op.getOutput(), newRngOp.getOutput());
-    return success();
+    if (isBatchInvariant(batchedSeed, batchSizes)) {
+      Value seed = getFirstBatchElement(builder, loc, batchedSeed,
+                                        unbatchedSeedType, batchSizes);
+      auto newRngOp =
+          RngBitGeneratorOp::create(builder, loc, origOutputStateType,
+                                    origOutputType, op.getRngAlgorithm(), seed);
+      for (auto [origRes, newRes] :
+           llvm::zip(op->getResults(), newRngOp->getResults())) {
+        auto origTy = cast<RankedTensorType>(origRes.getType());
+        auto batchedTy =
+            cast<RankedTensorType>(applyBatchSizes(origTy, batchSizes));
+        SmallVector<int64_t> broadcastDims(origTy.getRank());
+        std::iota(broadcastDims.begin(), broadcastDims.end(),
+                  batchSizes.size());
+        auto broadcasted = BroadcastInDimOp::create(
+            builder, loc, batchedTy, newRes,
+            builder.getDenseI64ArrayAttr(broadcastDims));
+        mapper.map(origRes, broadcasted);
+      }
+      return success();
+    }
+
+    return genericCreateBatch(src, builder, mapper, batchSizes);
   }
 };
 
@@ -5447,13 +5470,6 @@ struct SHLOPadOpBatchInterface
                                   ArrayRef<int64_t> batchSizes) const {
     auto op = cast<stablehlo::PadOp>(src);
 
-    auto batchedPadValue = mapper.lookup(op.getPaddingValue());
-    auto scalarPadValue =
-        getScalarValue(batchedPadValue.getDefiningOp(), builder);
-    if (!scalarPadValue) {
-      return genericCreateBatch(src, builder, mapper, batchSizes);
-    }
-
     int64_t nBatches = batchSizes.size();
     SmallVector<int64_t> newLow(nBatches, 0);
     newLow.append(op.getEdgePaddingLow().begin(), op.getEdgePaddingLow().end());
@@ -5464,13 +5480,56 @@ struct SHLOPadOpBatchInterface
     newInterior.append(op.getInteriorPadding().begin(),
                        op.getInteriorPadding().end());
 
-    auto newPadOp = stablehlo::PadOp::create(
-        builder, op.getLoc(), mapper.lookup(op.getOperand()), scalarPadValue,
-        builder.getDenseI64ArrayAttr(newLow),
-        builder.getDenseI64ArrayAttr(newHigh),
-        builder.getDenseI64ArrayAttr(newInterior));
+    auto lowAttr = builder.getDenseI64ArrayAttr(newLow);
+    auto highAttr = builder.getDenseI64ArrayAttr(newHigh);
+    auto interiorAttr = builder.getDenseI64ArrayAttr(newInterior);
 
-    mapper.map(src->getResult(0), newPadOp.getResult());
+    Location loc = op.getLoc();
+    Value batchedOperand = mapper.lookup(op.getOperand());
+    Value batchedPadValue = mapper.lookup(op.getPaddingValue());
+    if (Value scalarPadValue =
+            getScalarValue(batchedPadValue.getDefiningOp(), builder)) {
+      auto newPadOp =
+          stablehlo::PadOp::create(builder, loc, batchedOperand, scalarPadValue,
+                                   lowAttr, highAttr, interiorAttr);
+      mapper.map(src->getResult(0), newPadOp.getResult());
+      return success();
+    }
+
+    auto batchedOperandTy = cast<RankedTensorType>(batchedOperand.getType());
+    auto batchedResTy =
+        cast<RankedTensorType>(applyBatchSizes(op.getType(), batchSizes));
+    Type elemTy = batchedResTy.getElementType();
+    if (!batchedOperandTy.hasStaticShape() || !batchedResTy.hasStaticShape() ||
+        (!elemTy.isIntOrFloat() && !isa<ComplexType>(elemTy)))
+      return failure();
+
+    auto scalarTy = RankedTensorType::get({}, elemTy);
+    Value zero = stablehlo::ConstantOp::create(
+        builder, loc,
+        cast<ElementsAttr>(
+            cast<AutoDiffTypeInterface>(scalarTy).createNullAttr()));
+    Value padded = stablehlo::PadOp::create(builder, loc, batchedOperand, zero,
+                                            lowAttr, highAttr, interiorAttr);
+
+    SmallVector<int64_t> padBcastDims(nBatches);
+    std::iota(padBcastDims.begin(), padBcastDims.end(), 0);
+    Value bcastPadVal = stablehlo::BroadcastInDimOp::create(
+        builder, loc, batchedResTy, batchedPadValue,
+        builder.getDenseI64ArrayAttr(padBcastDims));
+
+    Type i1Ty = builder.getI1Type();
+    auto maskInTy = RankedTensorType::get(batchedOperandTy.getShape(), i1Ty);
+    Value trueMask = stablehlo::ConstantOp::create(
+        builder, loc, DenseElementsAttr::get(maskInTy, true));
+    Value falseScalar = stablehlo::ConstantOp::create(
+        builder, loc,
+        DenseElementsAttr::get(RankedTensorType::get({}, i1Ty), false));
+    Value batchedMask = stablehlo::PadOp::create(
+        builder, loc, trueMask, falseScalar, lowAttr, highAttr, interiorAttr);
+    Value selected = stablehlo::SelectOp::create(builder, loc, batchedMask,
+                                                 padded, bcastPadVal);
+    mapper.map(src->getResult(0), selected);
     return success();
   }
 };
@@ -5723,7 +5782,8 @@ void mlir::enzyme::registerStableHLODialectAutoDiffInterface(
 
     ConstantOp::attachInterface<
         HLOConstantOpBatchInterface<stablehlo::ConstantOp>>(*context);
-    TransposeOp::attachInterface<SHLOTransposeOpBatchInterface>(*context);
+    stablehlo::TransposeOp::attachInterface<SHLOTransposeOpBatchInterface>(
+        *context);
     stablehlo::IfOp::attachInterface<
         SHLOGenericBatchOpInterface<stablehlo::IfOp>>(*context);
     WhileOp::attachInterface<SHLOGenericBatchOpInterface<WhileOp>>(*context);
@@ -5753,6 +5813,9 @@ void mlir::enzyme::registerStableHLODialectAutoDiffInterface(
     PadOp::attachInterface<SHLOPadOpBatchInterface>(*context);
 
     ScatterOp::attachInterface<SHLOScatterOpBatchInterface>(*context);
+    TriangularSolveOp::attachInterface<
+        LeadingBatchOpInterface<TriangularSolveOp>>(*context);
+    CholeskyOp::attachInterface<LeadingBatchOpInterface<CholeskyOp>>(*context);
 
     AddOp::attachInterface<StablehloAddSimplifyMathInterface>(*context);
     SubtractOp::attachInterface<StablehloSubSimplifyMathInterface>(*context);

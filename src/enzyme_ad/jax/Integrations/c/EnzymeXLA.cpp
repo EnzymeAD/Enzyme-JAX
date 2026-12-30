@@ -394,6 +394,14 @@ static std::string passWithArg(const char *name, int64_t arg) {
   return absl::StrCat(name, "(", arg, ")");
 }
 
+static std::string passWithPrecision(const char *name, int64_t arg,
+                                     EnzymeXLAPrecision precision) {
+  if (precision != ENZYMEXLA_PRECISION_DEFAULT)
+    return absl::StrCat(name, "(", arg, ",", static_cast<int64_t>(precision),
+                        ")");
+  return absl::StrCat(name, "(", arg, ")");
+}
+
 // Helper: format a pass with benefit and a parenthesized int64 argument.
 static std::string passWithBenefitAndArg(const char *name, int benefit,
                                          int64_t arg) {
@@ -403,10 +411,12 @@ static std::string passWithBenefitAndArg(const char *name, int benefit,
 static void addBaseTransformPasses(std::vector<std::string> &list,
                                    int64_t maxConstThreshold,
                                    int64_t whileUnrollThreshold,
-                                   bool dotFormation) {
+                                   bool dotFormation,
+                                   EnzymeXLAPrecision dotGeneralPrecision) {
   list.push_back("compare_op_canon<16>");
   list.push_back("compare_bool_const<16>");
   list.push_back("compare_ext<16>");
+  list.push_back("enzyme_transpose_to_stablehlo<16>");
   list.push_back("transpose_transpose<16>");
   list.push_back("broadcast_in_dim_op_canon<16>");
   list.push_back("convert_op_canon<16>");
@@ -503,6 +513,7 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("simplify_extend<16>");
   list.push_back("simplify_wrap<16>");
   list.push_back("simplify_rotate<16>");
+  list.push_back("simplify_updatewithoutcorners");
   list.push_back("extend_splat<16>");
   list.push_back("noop_slice<16>");
   list.push_back("noop_reverse<16>");
@@ -564,6 +575,7 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("replace_subtract_neg_with_add");
   list.push_back("binop_const_simplify");
   list.push_back("bitcast_convert_cancellation");
+  list.push_back("bitcast_convert_simplify");
   list.push_back("not_select_simplify");
   list.push_back("compare_select_simplify");
   list.push_back("while_simplify<1>(1)");
@@ -571,7 +583,9 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("case_remove_unused");
   list.push_back("transpose_reshape_to_broadcast");
   list.push_back("reshape_transpose_to_broadcast");
+  list.push_back("reshape_transpose_to_transpose");
   list.push_back("dus_dus");
+  list.push_back("dead_dus_write_elim");
   list.push_back("dus_dus_concat");
   list.push_back("abs_positive_simplify");
   list.push_back("transpose_elementwise_transpose(1)");
@@ -596,6 +610,8 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("while_induction_reduction");
   list.push_back("while_slice_elementwise_carry");
   list.push_back("slice_broadcast");
+  list.push_back("slice_transpose_to_reshape");
+  list.push_back("dynamic_slice_transpose_to_reshape");
   list.push_back("slice_iota");
   list.push_back("slice_gather");
   list.push_back("associative_common_mul_op_reordering");
@@ -603,6 +619,9 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("slice_if");
   list.push_back("dus_to_i32");
   list.push_back("slice_extend");
+  list.push_back("reuse_wrap");
+  list.push_back("shrink_wrap");
+  list.push_back("shrink_extend");
   list.push_back("slice_of_updatewithoutcorners");
   list.push_back("concat_wrap");
   list.push_back("concat_rotate");
@@ -671,6 +690,7 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("compare_negate_const_simplify");
   list.push_back("compare_subtract_const_simplify");
   list.push_back("select_simplify");
+  list.push_back("select_compare_to_minmax<16>");
   list.push_back("select_select_same_cond");
   list.push_back("select_select_neg_cond");
   list.push_back("select_to_logical");
@@ -692,8 +712,13 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("divide_negated_operands_simplify");
   list.push_back("multiply_negated_operands_simplify");
   list.push_back("factor_scalars_in_dot_general");
-  if (dotFormation)
-    list.push_back("reduce_mul_to_dot_general");
+  if (dotFormation) {
+    if (dotGeneralPrecision != ENZYMEXLA_PRECISION_DEFAULT)
+      list.push_back(passWithArg("reduce_mul_to_dot_general",
+                                 static_cast<int64_t>(dotGeneralPrecision)));
+    else
+      list.push_back("reduce_mul_to_dot_general");
+  }
   list.push_back("add_terms_to_reduce");
   list.push_back("dot_general_broadcast_in_dim");
   list.push_back("dot_general_unbatch_broadcast");
@@ -709,8 +734,13 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("reduce_delete_dims");
   list.push_back("dot_general_insert_dim_contraction_simplification");
   list.push_back("fuse_reshape_collapse_or_expand_dims_into_reduce");
-  if (dotFormation)
-    list.push_back("split_reduce_add_mul_to_add_dot_general");
+  if (dotFormation) {
+    if (dotGeneralPrecision != ENZYMEXLA_PRECISION_DEFAULT)
+      list.push_back(passWithArg("split_reduce_add_mul_to_add_dot_general",
+                                 static_cast<int64_t>(dotGeneralPrecision)));
+    else
+      list.push_back("split_reduce_add_mul_to_add_dot_general");
+  }
   list.push_back(passWithArg("recognize_from_constant", maxConstThreshold));
   list.push_back("extend_to_broadcast");
   list.push_back("wrap_to_broadcast");
@@ -721,10 +751,14 @@ static void addBaseTransformPasses(std::vector<std::string> &list,
   list.push_back("scatter_of_scatter_simplify");
 }
 
-static void addSelfToConvolutionLikePasses(std::vector<std::string> &list) {
-  list.push_back("self_subtract_to_convolution_like(0)");
-  list.push_back("self_add_to_convolution_like(0)");
-  list.push_back("self_mul_to_convolution_like(0)");
+static void addSelfToConvolutionLikePasses(std::vector<std::string> &list,
+                                           EnzymeXLAPrecision convPrecision) {
+  list.push_back(
+      passWithPrecision("self_subtract_to_convolution_like", 0, convPrecision));
+  list.push_back(
+      passWithPrecision("self_add_to_convolution_like", 0, convPrecision));
+  list.push_back(
+      passWithPrecision("self_mul_to_convolution_like", 0, convPrecision));
 }
 
 static void addStructuredTensorsSyrkPasses(std::vector<std::string> &list) {
@@ -773,7 +807,13 @@ static void addScatterGatherPasses(std::vector<std::string> &list,
   list.push_back("scatter_of_gather_identity");
   // const prop patterns
   list.push_back("gather_const_prop");
+  // After the gather patterns above, which are tried first: a gather that is
+  // split into its runs is out of their reach.
+  list.push_back("gather_index_runs_to_slices");
   list.push_back(passWithArg("scatter_const_fold", maxConstThreshold));
+  // After the scatter patterns above, which are tried first: a scatter that
+  // is split into its runs is out of their reach.
+  list.push_back("scatter_index_runs_to_dynamic_update_slices");
   list.push_back("cse_gather");
   list.push_back("cse_scatter");
   list.push_back("cse_reduce");
@@ -793,6 +833,9 @@ static void addSliceToBatchPasses(std::vector<std::string> &list) {
   list.push_back("reducewindow_slice_to_batch");
   list.push_back("elementwise_slice_to_batch");
   list.push_back("convolution_slice_to_batch");
+  list.push_back("triangular_solve_slice_to_batch");
+  list.push_back("cholesky_slice_to_batch");
+  list.push_back("lu_slice_to_batch");
 }
 
 static void addReduceSliceFusionPasses(std::vector<std::string> &list) {
@@ -814,6 +857,9 @@ static void addConcatToBatchPasses(std::vector<std::string> &list) {
   list.push_back("concat_insert_dim_reduce_window");
   list.push_back("concat_insert_dim_elementwise");
   list.push_back("concat_insert_dim_convolution");
+  list.push_back("concat_insert_dim_triangular_solve");
+  list.push_back("concat_insert_dim_cholesky");
+  list.push_back("concat_insert_dim_lu");
 }
 
 static void addLoopRaisingPasses(std::vector<std::string> &list) {
@@ -867,11 +913,8 @@ static void addPadPasses(std::vector<std::string> &list,
   list.push_back("reduce_pad<1>");
   list.push_back("broadcast_pad<1>");
   list.push_back("zero_product_reshape_pad<1>");
-  list.push_back("mul_zero_pad<1>");
-  list.push_back("div_zero_pad<1>");
   list.push_back("binop_const_reshape_pad<1>");
   list.push_back("binop_pad_to_concat_add<1>");
-  list.push_back("binop_pad_to_concat_mul<1>");
   list.push_back("binop_const_pad_add<1>");
   list.push_back("binop_const_pad_subtract<1>");
   list.push_back("binop_const_pad_mul<1>");
@@ -920,6 +963,8 @@ static void addConstPropPasses(std::vector<std::string> &list,
                                        maxReusedConstPropSize));
   list.push_back(
       passWithBenefitAndArg("log2_const_prop", 1, maxReusedConstPropSize));
+  list.push_back(
+      passWithArg("bitcast_convert_const_prop", maxReusedConstPropSize));
   list.push_back(passWithArg("is_finite_const_prop", maxReusedConstPropSize));
   list.push_back(passWithArg("not_const_prop", maxReusedConstPropSize));
   list.push_back("reduce_or_and");
@@ -1047,6 +1092,7 @@ static void addTransposePropagateUpPasses(std::vector<std::string> &list,
   list.push_back("transpose_rotate");
   list.push_back("transpose_dynamic_slice");
   list.push_back("transpose_gather");
+  list.push_back("transpose_like_broadcast_gather");
   list.push_back("transpose_scatter");
   list.push_back("transpose_like_broadcast_dynamic_slice");
   list.push_back("transpose_reverse");
@@ -1067,7 +1113,7 @@ static void addTransposePropagateUpPasses(std::vector<std::string> &list,
 }
 
 static void addTransposePropagateDownPasses(std::vector<std::string> &list) {
-  list.push_back("reorder_elementwise_and_shape_op<16>");
+  list.push_back("reorder_elementwise_and_transpose<16>");
   list.push_back("elementwise_all_transpose_operands_simplify");
   list.push_back("broadcasting_elementwise_all_transpose_operands_simplify");
   list.push_back("slice_transpose");
@@ -1091,6 +1137,9 @@ static void addNoNanPasses(std::vector<std::string> &list, bool noNan) {
   list.push_back(passWithArg("not_compare", noNan));
   list.push_back(passWithArg("common_compare_expression_rewrite", noNan));
   list.push_back(passWithArg("square_abs_simplify", noNan));
+  list.push_back(passWithArg("mul_zero_pad", noNan));
+  list.push_back(passWithArg("div_zero_pad", noNan));
+  list.push_back(passWithArg("binop_pad_to_concat_mul", noNan));
 }
 
 static void addAllFinitePasses(std::vector<std::string> &list) {
@@ -1104,6 +1153,7 @@ static void addRecognizeCommsPasses(std::vector<std::string> &list) {
   list.push_back("recognize_extend");
   list.push_back("recognize_wrap");
   list.push_back("recognize_rotate");
+  list.push_back("wrap_slices_to_rotate");
   list.push_back("recognize_updatewithoutcorners");
   list.push_back("dusdus_to_dusextend");
 }
@@ -1138,10 +1188,11 @@ void enzymexlaGetTransformPassesList(
 
   // Base passes
   addBaseTransformPasses(list, maxConst, whileUnroll,
-                         options->enable_dot_formation_passes);
+                         options->enable_dot_formation_passes,
+                         options->dot_general_precision);
 
   if (options->enable_self_to_convolution_like_passes) {
-    addSelfToConvolutionLikePasses(list);
+    addSelfToConvolutionLikePasses(list, options->convolution_precision);
   }
 
   // Structured tensors detection (syrk) — only when not sharded
@@ -1208,10 +1259,12 @@ void enzymexlaGetTransformPassesList(
     list.push_back("sum_to_reducewindow");
   }
   if (options->sum_to_conv) {
-    list.push_back("sum_to_conv(0)");
+    list.push_back(
+        passWithPrecision("sum_to_conv", 0, options->convolution_precision));
   }
   if (options->aggressive_sum_to_conv) {
-    list.push_back("sum_to_conv(1)");
+    list.push_back(
+        passWithPrecision("sum_to_conv", 1, options->convolution_precision));
   }
   if (options->while_concat) {
     list.push_back("while_concat");

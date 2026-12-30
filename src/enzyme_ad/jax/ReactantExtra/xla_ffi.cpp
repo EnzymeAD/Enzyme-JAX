@@ -1,5 +1,6 @@
 #include "absl/strings/str_format.h"
 
+#include "src/enzyme_ad/jax/NoCfiCall.h"
 #include "xla/ffi/api/c_api.h"
 #include "xla/ffi/api/ffi.h"
 #include "xla/ffi/ffi_api.h"
@@ -36,31 +37,41 @@ namespace reactant_ffi {
 namespace ffi = xla::ffi;
 
 // ============================================================================
-// Generic Julia callback handler for custom calls.
+// Generic Julia callback handlers for custom calls.
 //
 // The Julia side emits a stablehlo.custom_call targeting
-// "reactant_julia_callback" with api_version = 4 (TYPED_FFI). The
-// backend_config dict carries a single i64 attribute "callback_ptr" that
-// encodes the address of a C-callable Julia function:
+// "reactant_julia_{host,cuda,rocm}_callback" (or
+// "reactant_julia_{host,cuda,rocm}_data_callback" when closed-over data is
+// carried) with api_version = 4 (TYPED_FFI). The backend_config dict carries
+// an i64 attribute "callback_ptr" (and for *_data_callback, an i64 attribute
+// "callback_data") encoding the address of a C-callable Julia function:
 //
-//   bool callback(void** inputs, void** outputs, int32_t backend,
-//                 void* stream);
+//   Host ("reactant_julia_host_{,data_}callback"):
+//     bool callback(void** inputs, void** outputs);
+//     bool callback(void** inputs, void** outputs, void* data);
+//   CUDA ("reactant_julia_cuda_{,data_}callback"):
+//     bool callback(void** inputs, void** outputs, void* stream);
+//     bool callback(void** inputs, void** outputs, void* stream, void* data);
+//   ROCM ("reactant_julia_rocm_{,data_}callback"):
+//     bool callback(void** inputs, void** outputs, void* stream);
+//     bool callback(void** inputs, void** outputs, void* stream, void* data);
 //
-// Backend Values:
-//   1: Host (stream is null)
-//   2: CUDA (stream is XLA's cudaStream_t; the Julia side is responsible for
-//      ordering its work with respect to it)
-//   3: ROCM (stream is XLA's hipStream_t; the Julia side is responsible for
-//      ordering its work with respect to it)
+// For CUDA/ROCM, stream is XLA's cudaStream_t / hipStream_t and the Julia side
+// is responsible for ordering its work with respect to it.
 // ============================================================================
-using JuliaCallbackFn = bool (*)(void ** /*inputs*/, void ** /*outputs*/,
-                                 int32_t /*backend*/, void * /*stream*/);
+using JuliaHostCallbackFn = bool (*)(void ** /*inputs*/, void ** /*outputs*/);
+using JuliaHostDataCallbackFn = bool (*)(void ** /*inputs*/,
+                                         void ** /*outputs*/, void * /*data*/);
+using JuliaGPUCallbackFn = bool (*)(void ** /*inputs*/, void ** /*outputs*/,
+                                    void * /*stream*/);
+using JuliaGPUDataCallbackFn = bool (*)(void ** /*inputs*/, void ** /*outputs*/,
+                                        void * /*stream*/, void * /*data*/);
 
-template <int32_t Backend>
-xla::ffi::Error juliaCallback(void *stream, ffi::RemainingArgs args,
-                              ffi::RemainingRets rets, int64_t callback_ptr) {
-  auto fn = reinterpret_cast<JuliaCallbackFn>(callback_ptr);
-  if (!fn) {
+template <bool HasStream, bool HasData>
+static inline xla::ffi::Error
+juliaCallback(void *stream, void *data, ffi::RemainingArgs args,
+              ffi::RemainingRets rets, int64_t callback_ptr) {
+  if (!callback_ptr) {
     return ffi::Error(ffi::ErrorCode::kInternal,
                       "reactant_julia_callback: null callback pointer");
   }
@@ -92,7 +103,27 @@ xla::ffi::Error juliaCallback(void *stream, ffi::RemainingArgs args,
     output_ptrs[i] = (*buf)->untyped_data();
   }
 
-  bool ok = fn(input_ptrs.data(), output_ptrs.data(), Backend, stream);
+  bool ok;
+  if constexpr (HasStream) {
+    if constexpr (HasData) {
+      auto fn = reinterpret_cast<JuliaGPUDataCallbackFn>(callback_ptr);
+      ok = enzymexla::noCfiCall(fn, input_ptrs.data(), output_ptrs.data(),
+                                stream, data);
+    } else {
+      auto fn = reinterpret_cast<JuliaGPUCallbackFn>(callback_ptr);
+      ok = enzymexla::noCfiCall(fn, input_ptrs.data(), output_ptrs.data(),
+                                stream);
+    }
+  } else {
+    if constexpr (HasData) {
+      auto fn = reinterpret_cast<JuliaHostDataCallbackFn>(callback_ptr);
+      ok =
+          enzymexla::noCfiCall(fn, input_ptrs.data(), output_ptrs.data(), data);
+    } else {
+      auto fn = reinterpret_cast<JuliaHostCallbackFn>(callback_ptr);
+      ok = enzymexla::noCfiCall(fn, input_ptrs.data(), output_ptrs.data());
+    }
+  }
   if (!ok) {
     return ffi::Error(ffi::ErrorCode::kInternal,
                       "reactant_julia_callback: callback returned false");
@@ -104,7 +135,17 @@ xla::ffi::Error juliaCallback(void *stream, ffi::RemainingArgs args,
 xla::ffi::Error juliaHostCallback(ffi::RemainingArgs args,
                                   ffi::RemainingRets rets,
                                   int64_t callback_ptr) {
-  return juliaCallback<1>(nullptr, args, rets, callback_ptr);
+  return juliaCallback<false, false>(nullptr, nullptr, args, rets,
+                                     callback_ptr);
+}
+
+xla::ffi::Error juliaHostDataCallback(ffi::RemainingArgs args,
+                                      ffi::RemainingRets rets,
+                                      int64_t callback_ptr,
+                                      int64_t callback_data) {
+  return juliaCallback<false, true>(nullptr,
+                                    reinterpret_cast<void *>(callback_data),
+                                    args, rets, callback_ptr);
 }
 
 XLA_FFI_DEFINE_HANDLER(
@@ -112,12 +153,29 @@ XLA_FFI_DEFINE_HANDLER(
     xla::ffi::Ffi::Bind().RemainingArgs().RemainingRets().Attr<int64_t>(
         "callback_ptr"));
 
+XLA_FFI_DEFINE_HANDLER(juliaDataCallbackHandlerHost, juliaHostDataCallback,
+                       xla::ffi::Ffi::Bind()
+                           .RemainingArgs()
+                           .RemainingRets()
+                           .Attr<int64_t>("callback_ptr")
+                           .Attr<int64_t>("callback_data"));
+
 #if defined(REACTANT_CUDA)
 
 xla::ffi::Error juliaCUDACallback(cudaStream_t stream, ffi::RemainingArgs args,
                                   ffi::RemainingRets rets,
                                   int64_t callback_ptr) {
-  return juliaCallback<2>(stream, args, rets, callback_ptr);
+  return juliaCallback<true, false>(stream, nullptr, args, rets, callback_ptr);
+}
+
+xla::ffi::Error juliaCUDADataCallback(cudaStream_t stream,
+                                      ffi::RemainingArgs args,
+                                      ffi::RemainingRets rets,
+                                      int64_t callback_ptr,
+                                      int64_t callback_data) {
+  return juliaCallback<true, true>(stream,
+                                   reinterpret_cast<void *>(callback_data),
+                                   args, rets, callback_ptr);
 }
 
 XLA_FFI_DEFINE_HANDLER(juliaCallbackHandlerCUDA, juliaCUDACallback,
@@ -127,6 +185,14 @@ XLA_FFI_DEFINE_HANDLER(juliaCallbackHandlerCUDA, juliaCUDACallback,
                            .RemainingRets()
                            .Attr<int64_t>("callback_ptr"));
 
+XLA_FFI_DEFINE_HANDLER(juliaDataCallbackHandlerCUDA, juliaCUDADataCallback,
+                       xla::ffi::Ffi::Bind()
+                           .Ctx<xla::ffi::PlatformStream<cudaStream_t>>()
+                           .RemainingArgs()
+                           .RemainingRets()
+                           .Attr<int64_t>("callback_ptr")
+                           .Attr<int64_t>("callback_data"));
+
 #endif
 
 #if defined(REACTANT_ROCM)
@@ -134,7 +200,17 @@ XLA_FFI_DEFINE_HANDLER(juliaCallbackHandlerCUDA, juliaCUDACallback,
 xla::ffi::Error juliaROCMCallback(hipStream_t stream, ffi::RemainingArgs args,
                                   ffi::RemainingRets rets,
                                   int64_t callback_ptr) {
-  return juliaCallback<3>(stream, args, rets, callback_ptr);
+  return juliaCallback<true, false>(stream, nullptr, args, rets, callback_ptr);
+}
+
+xla::ffi::Error juliaROCMDataCallback(hipStream_t stream,
+                                      ffi::RemainingArgs args,
+                                      ffi::RemainingRets rets,
+                                      int64_t callback_ptr,
+                                      int64_t callback_data) {
+  return juliaCallback<true, true>(stream,
+                                   reinterpret_cast<void *>(callback_data),
+                                   args, rets, callback_ptr);
 }
 
 XLA_FFI_DEFINE_HANDLER(juliaCallbackHandlerROCM, juliaROCMCallback,
@@ -144,18 +220,38 @@ XLA_FFI_DEFINE_HANDLER(juliaCallbackHandlerROCM, juliaROCMCallback,
                            .RemainingRets()
                            .Attr<int64_t>("callback_ptr"));
 
+XLA_FFI_DEFINE_HANDLER(juliaDataCallbackHandlerROCM, juliaROCMDataCallback,
+                       xla::ffi::Ffi::Bind()
+                           .Ctx<xla::ffi::PlatformStream<hipStream_t>>()
+                           .RemainingArgs()
+                           .RemainingRets()
+                           .Attr<int64_t>("callback_ptr")
+                           .Attr<int64_t>("callback_data"));
+
 #endif
 
 void registerReactantXLAInternalFFI() {
-  XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "reactant_julia_callback",
-                           "Host", juliaCallbackHandlerHost);
+  XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(),
+                           "reactant_julia_host_callback", "Host",
+                           juliaCallbackHandlerHost);
+  XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(),
+                           "reactant_julia_host_data_callback", "Host",
+                           juliaDataCallbackHandlerHost);
 #if defined(REACTANT_CUDA)
-  XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "reactant_julia_callback",
-                           "CUDA", juliaCallbackHandlerCUDA);
+  XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(),
+                           "reactant_julia_cuda_callback", "CUDA",
+                           juliaCallbackHandlerCUDA);
+  XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(),
+                           "reactant_julia_cuda_data_callback", "CUDA",
+                           juliaDataCallbackHandlerCUDA);
 #endif
 #if defined(REACTANT_ROCM)
-  XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "reactant_julia_callback",
-                           "ROCM", juliaCallbackHandlerROCM);
+  XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(),
+                           "reactant_julia_rocm_callback", "ROCM",
+                           juliaCallbackHandlerROCM);
+  XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(),
+                           "reactant_julia_rocm_data_callback", "ROCM",
+                           juliaDataCallbackHandlerROCM);
 
   // Upstream JAX provides @jax//jaxlib/cuda:cuda_gpu_kernels for static CUDA
   // FFI registration, but has no equivalent rocm_gpu_kernels target. Register

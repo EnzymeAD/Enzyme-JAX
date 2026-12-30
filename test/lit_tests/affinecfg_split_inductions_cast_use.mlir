@@ -37,7 +37,7 @@ module {
 // CHECK-NEXT:      %[[V:.+]] = affine.load %[[X]][%[[J]] + %[[Q]] * 32 + %[[R]] * 16] : memref<?xf64>
 // CHECK-NEXT:      affine.store %[[V]], %[[Y]][%[[J]] + %[[Q]] * 32 + %[[R]] * 16] : memref<?xf64>
 // CHECK-NEXT:      %[[MAJ:.+]] = arith.muli %[[Q]], %[[C2]] overflow<nuw> : index
-// CHECK-NEXT:      %[[I:.+]] = arith.addi %[[MAJ]], %[[R]] : index
+// CHECK-NEXT:      %[[I:.+]] = arith.addi %[[MAJ]], %[[R]] overflow<nuw> : index
 // CHECK-NEXT:      %[[A:.+]] = arith.index_castui %[[I]] : index to i64
 // CHECK-NEXT:      %[[M:.+]] = arith.muli %[[Q]], %[[C2]] : index
 // CHECK-NEXT:      %[[MC:.+]] = arith.index_castui %[[M]] : index to i64

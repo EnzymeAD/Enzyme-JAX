@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "src/enzyme_ad/jax/NoCfiCall.h"
 #include "src/enzyme_ad/jax/Passes/Passes.h"
 #include "src/enzyme_ad/jax/TransformOps/TransformOps.h"
 
@@ -238,7 +239,7 @@ public:
       void *data = outs[i];
     }
     auto fn = (void (*)(void **outs, void **ins))addr;
-    fn(outs, ins);
+    enzymexla::noCfiCall(fn, outs, ins);
   }
 
 private:
@@ -256,7 +257,7 @@ std::unique_ptr<llvm::orc::LLJIT> CpuKernel::JIT = nullptr;
 // CpuKernel::ES(std::move(*llvm::orc::SelfExecutorProcessControl::Create()));
 } // namespace
 
-void Callback(void *out, void **ins, void *opaque, size_t opaque_len,
+void Callback(void *out, void **ins, const char *opaque, size_t opaque_len,
               void *status) {
   int64_t identifier = *reinterpret_cast<int64_t *>(ins[0]);
   CpuKernel *kernel = CpuKernel::get(identifier);
@@ -518,8 +519,8 @@ NB_MODULE(enzyme_call, m) {
            int reshape_propagate, int transpose_propagate, bool no_nan,
            bool all_finite, bool dus_to_concat, bool dus_slice_simplify,
            bool sum_to_reducewindow, bool sum_to_conv,
-           bool aggressive_sum_to_conv, bool while_concat,
-           bool aggressive_propagation, bool is_sharded,
+           bool aggressive_sum_to_conv, int convolution_precision,
+           bool while_concat, bool aggressive_propagation, bool is_sharded,
            bool raise_shlo_to_blas_lapack, bool recognize_comms,
            bool lower_comms, bool enable_structured_tensors_detection_passes,
            bool enable_structured_tensors_passes,
@@ -530,7 +531,8 @@ NB_MODULE(enzyme_call, m) {
            bool enable_licm_optimization_passes,
            int64_t loop_unswitch_threshold, bool enable_pad_optimization_passes,
            bool enable_self_to_convolution_like_passes,
-           bool enable_dot_formation_passes, int64_t max_reused_const_prop_size,
+           bool enable_dot_formation_passes, int dot_general_precision,
+           int64_t max_reused_const_prop_size,
            std::vector<std::string> excluded_passes)
             -> std::pair<std::string, std::string> {
           EnzymeXLATransformPassesOptions options;
@@ -547,6 +549,8 @@ NB_MODULE(enzyme_call, m) {
           options.sum_to_reducewindow = sum_to_reducewindow;
           options.sum_to_conv = sum_to_conv;
           options.aggressive_sum_to_conv = aggressive_sum_to_conv;
+          options.convolution_precision =
+              (EnzymeXLAPrecision)convolution_precision;
           options.while_concat = while_concat;
           options.aggressive_propagation = aggressive_propagation;
           options.is_sharded = is_sharded;
@@ -572,6 +576,8 @@ NB_MODULE(enzyme_call, m) {
           options.enable_self_to_convolution_like_passes =
               enable_self_to_convolution_like_passes;
           options.enable_dot_formation_passes = enable_dot_formation_passes;
+          options.dot_general_precision =
+              (EnzymeXLAPrecision)dot_general_precision;
           options.max_reused_const_prop_size = max_reused_const_prop_size;
 
           std::vector<const char *> excluded_cstrs;

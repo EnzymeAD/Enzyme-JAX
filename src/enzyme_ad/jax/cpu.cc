@@ -1,6 +1,7 @@
 #include <cstring>
 #include <string_view>
 
+#include "src/enzyme_ad/jax/NoCfiCall.h"
 #include "xla/ffi/api/ffi.h"
 
 #if (defined(_WIN32) || defined(__CYGWIN__)) &&                                \
@@ -52,10 +53,10 @@ static ffi::Error execute(std::string_view attr, ffi::RemainingArgs args,
   }
 
   if constexpr (withError) {
-    if (char *err = cinfo.run(ptrs))
+    if (char *err = enzymexla::noCfiCall(cinfo.run, ptrs))
       return ffi::Error::Internal(err);
   } else {
-    cinfo.run(ptrs);
+    enzymexla::noCfiCall(cinfo.run, ptrs);
   }
 
   return ffi::Error::Success();

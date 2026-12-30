@@ -23,8 +23,9 @@ fixes the order.
     Value cond = stablehlo::OrOp::create(rewriter, loc, nSmall, sSmall);
 
 An "emitter" is a call that inserts an op: `X::create(...)`,
-`builder.create<X>(...)`, `rewriter.replaceOpWithNewOp<X>(...)`, or a call to
-a function or lambda in this tree whose own body does one of those (helpers
+`builder.create<X>(...)`, `rewriter.replaceOpWithNewOp<X>(...)`,
+`builder.clone(...)`, `builder.cloneWithoutRegions(...)`, or a call to a
+function or lambda in this tree whose own body does one of those (helpers
 such as `makeI64Constant`). Lambda *literals* passed as arguments do not
 count -- their body runs inside the callee, after argument evaluation.
 
@@ -211,17 +212,25 @@ def builder_names(src):
 def emitter_for(src):
     """The emitter pattern for one file.
 
-    With --include-llvm-builder, `Create*` counts only on a receiver this file
-    declares as a builder, so an unrelated `CreateFoo()` helper is not mistaken
-    for IR emission.
+    `clone` / `cloneWithoutRegions` (and, with --include-llvm-builder,
+    `Create*`) count only on a receiver this file declares as a builder, so
+    `ShapedType::clone(...)` or an unrelated `CreateFoo()` helper is not
+    mistaken for IR emission.
     """
-    if not INCLUDE_LLVM:
-        return EMITTER_RE
-    alts = [MLIR_EMITTER, LLVM_STATIC_EMITTER]
     names = builder_names(src)
+    if not INCLUDE_LLVM and not names:
+        return EMITTER_RE
+    alts = [MLIR_EMITTER]
+    if INCLUDE_LLVM:
+        alts.append(LLVM_STATIC_EMITTER)
     if names:
         joined = "|".join(sorted(map(re.escape, names)))
-        alts.append(rf"\b(?:{joined})\s*(?:\.|->)\s*Create[A-Z]\w*\s*(?=\()")
+        alts.append(
+            rf"\b(?:{joined})\s*(?:\.|->)\s*clone(?:WithoutRegions)?"
+            r"\s*(?:<[^<>;{}]*>)?\s*(?=\()"
+        )
+        if INCLUDE_LLVM:
+            alts.append(rf"\b(?:{joined})\s*(?:\.|->)\s*Create[A-Z]\w*\s*(?=\()")
     return re.compile("|".join(alts))
 
 

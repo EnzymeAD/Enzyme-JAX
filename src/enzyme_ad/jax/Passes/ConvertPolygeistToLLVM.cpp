@@ -457,6 +457,67 @@ struct FMulAddOpLowering : public ConvertOpToLLVMPattern<enzymexla::FMulAddOp> {
   }
 };
 
+// Back to the intrinsic it was raised from where that intrinsic exists: an f32
+// or f64 in a CUDA GPU module. Elsewhere, a division between explicit flushes
+// of the input and the result, since no fastmath flag carries the flushing.
+struct RcpApproxFtzOpLowering
+    : public ConvertOpToLLVMPattern<enzymexla::RcpApproxFtzOp> {
+  RcpApproxFtzOpLowering(LLVMTypeConverter &converter, StringRef backend)
+      : ConvertOpToLLVMPattern<enzymexla::RcpApproxFtzOp>(converter),
+        backend(backend) {}
+
+  LogicalResult
+  matchAndRewrite(enzymexla::RcpApproxFtzOp op, OpAdaptor transformed,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value input = transformed.getInput();
+    Type type = input.getType();
+    if (backend == "cuda" && op->getParentOfType<gpu::GPUModuleOp>()) {
+      if (type.isF32()) {
+        rewriter.replaceOpWithNewOp<NVVM::RcpApproxFtzF32Op>(op, type, input);
+        return success();
+      }
+      // The NVVM dialect has no op for the f64 form of the intrinsic.
+      if (type.isF64()) {
+        rewriter.replaceOpWithNewOp<LLVM::CallIntrinsicOp>(
+            op, type, rewriter.getStringAttr("llvm.nvvm.rcp.approx.ftz.d"),
+            ValueRange{input});
+        return success();
+      }
+    }
+
+    auto floatType = dyn_cast<FloatType>(type);
+    if (!floatType)
+      return rewriter.notifyMatchFailure(op, "expected a scalar float");
+
+    Location loc = op.getLoc();
+    Value zero = LLVM::ConstantOp::create(rewriter, loc, type,
+                                          rewriter.getFloatAttr(type, 0.0));
+    Value smallestNormal = LLVM::ConstantOp::create(
+        rewriter, loc, type,
+        rewriter.getFloatAttr(type, APFloat::getSmallestNormalized(
+                                        floatType.getFloatSemantics())));
+    // A subnormal becomes the zero of its sign; anything else, a zero
+    // included, is kept.
+    auto flush = [&](Value v) -> Value {
+      Value isSubnormal = LLVM::FCmpOp::create(
+          rewriter, loc, LLVM::FCmpPredicate::olt,
+          LLVM::FAbsOp::create(rewriter, loc, v), smallestNormal);
+      Value signedZero = LLVM::CopySignOp::create(rewriter, loc, zero, v);
+      return LLVM::SelectOp::create(rewriter, loc, isSubnormal, signedZero, v);
+    };
+
+    Value one = LLVM::ConstantOp::create(rewriter, loc, type,
+                                         rewriter.getFloatAttr(type, 1.0));
+    Value rcp = LLVM::FDivOp::create(rewriter, loc, one, flush(input),
+                                     LLVM::FastmathFlags::afn);
+    rewriter.replaceOp(op, flush(rcp));
+    return success();
+  }
+
+private:
+  StringRef backend;
+};
+
 struct Pointer2MemrefOpLowering
     : public ConvertOpToLLVMPattern<Pointer2MemrefOp> {
   using ConvertOpToLLVMPattern<Pointer2MemrefOp>::ConvertOpToLLVMPattern;
@@ -521,7 +582,8 @@ struct Pointer2MemrefOpLowering
 };
 
 void populatePolygeistToLLVMConversionPatterns(LLVMTypeConverter &converter,
-                                               RewritePatternSet &patterns) {
+                                               RewritePatternSet &patterns,
+                                               StringRef backend) {
   // clang-format off
   //patterns.add<TypeSizeOpLowering>(converter);
   //patterns.add<TypeAlignOpLowering>(converter);
@@ -531,6 +593,7 @@ void populatePolygeistToLLVMConversionPatterns(LLVMTypeConverter &converter,
   patterns.add<Memref2PointerOpLowering>(converter);
   patterns.add<Pointer2MemrefOpLowering>(converter);
   patterns.add<FMulAddOpLowering>(converter);
+  patterns.add<RcpApproxFtzOpLowering>(converter, backend);
   // clang-format on
 }
 
@@ -4030,6 +4093,18 @@ struct ReplaceErrOpWithSuccess : public OpRewritePattern<GPUErrorOp> {
   }
 };
 
+static int64_t flatBlockSize(DenseI32ArrayAttr dims) {
+  if (dims.empty())
+    return 0;
+  int64_t flat = 1;
+  for (int32_t dim : dims.asArrayRef()) {
+    if (dim <= 0 || flat > std::numeric_limits<int32_t>::max() / dim)
+      return 0;
+    flat *= dim;
+  }
+  return flat;
+}
+
 /// Pattern for gpu function declarations and definitions.
 struct GPUFuncOpLowering : public ConvertOpToLLVMPattern<gpu::GPUFuncOp> {
 private:
@@ -4099,12 +4174,39 @@ public:
     // latter is expected by gpu.launch_func.
     if (gpuFuncOp.isKernel()) {
       attributes.emplace_back(kernelAttributeName, rewriter.getUnitAttr());
-      if (kernelAttributeName == NVVM::NVVMDialect::getKernelFuncAttrName())
-        if (auto blockSize = gpuFuncOp.getKnownBlockSizeAttr())
+      if (kernelAttributeName == NVVM::NVVMDialect::getKernelFuncAttrName()) {
+        if (auto blockSize = gpuFuncOp.getKnownBlockSizeAttr();
+            blockSize &&
+            !gpuFuncOp->hasAttr(NVVM::NVVMDialect::getMaxntidAttrName()))
           attributes.emplace_back(
               StringAttr::get(rewriter.getContext(),
                               NVVM::NVVMDialect::getMaxntidAttrName()),
               blockSize);
+      } else if (kernelAttributeName ==
+                 ROCDL::ROCDLDialect::getKernelFuncAttrName()) {
+        // MLIR's ROCDL translation defaults kernels without a workgroup size
+        // bound to amdgpu-flat-work-group-size="1,256" (OpenCL's default),
+        // causing HIP to reject launches with >256 threads. Emit the exact
+        // bound when known, or HIP's 1024-thread default otherwise.
+        auto flatAttrName = ROCDL::ROCDLDialect::getFlatWorkGroupSizeAttrName();
+        if (!gpuFuncOp->hasAttr(flatAttrName) &&
+            !gpuFuncOp->hasAttr("rocdl.max_flat_work_group_size") &&
+            !gpuFuncOp->hasAttr(
+                ROCDL::ROCDLDialect::getReqdWorkGroupSizeAttrName())) {
+          std::string flatRange = "1,1024";
+          if (auto blockSize = gpuFuncOp.getKnownBlockSizeAttr()) {
+            if (int64_t flat = flatBlockSize(blockSize); flat > 0)
+              flatRange = std::to_string(flat) + "," + std::to_string(flat);
+          } else if (auto maxntid = gpuFuncOp->getAttrOfType<DenseI32ArrayAttr>(
+                         NVVM::NVVMDialect::getMaxntidAttrName())) {
+            if (int64_t flat = flatBlockSize(maxntid); flat > 0)
+              flatRange = "1," + std::to_string(flat);
+          }
+          attributes.emplace_back(
+              StringAttr::get(rewriter.getContext(), flatAttrName),
+              rewriter.getStringAttr(flatRange));
+        }
+      }
     }
     auto llvmFuncOp = LLVM::LLVMFuncOp::create(
         rewriter, gpuFuncOp.getLoc(), gpuFuncOp.getName(), funcType,
@@ -4490,7 +4592,8 @@ struct GPUShuffleOpLowering : public ConvertOpToLLVMPattern<gpu::ShuffleOp> {
   ///
   /// Convert the `width` argument into an activeMask (a bitmask which specifies
   /// which threads participate in the shuffle) and a maskAndClamp (specifying
-  /// the highest lane which participates in the shuffle).
+  /// the highest lane which participates in the shuffle). NVVM shuffles 32
+  /// bits, so a value of another width is shuffled one 32-bit word at a time.
   ///
   ///     %one = llvm.constant(1 : i32) : i32
   ///     %minus_one = llvm.constant(-1 : i32) : i32
@@ -4499,18 +4602,21 @@ struct GPUShuffleOpLowering : public ConvertOpToLLVMPattern<gpu::ShuffleOp> {
   ///     %active_mask = llvm.lshr %minus_one, %num_lanes : i32
   ///     %mask_and_clamp = llvm.sub %width, %one : i32
   ///     %shfl = nvvm.shfl.sync.bfly %active_mask, %value, %offset,
-  ///         %mask_and_clamp : !llvm<"{ float, i1 }">
+  ///         %mask_and_clamp : !llvm<"{ i32, i1 }">
   ///     %shfl_value = llvm.extractvalue %shfl[0] :
-  ///         !llvm<"{ float, i1 }">
+  ///         !llvm<"{ i32, i1 }">
   ///     %shfl_pred = llvm.extractvalue %shfl[1] :
-  ///         !llvm<"{ float, i1 }">
+  ///         !llvm<"{ i32, i1 }">
   LogicalResult
   matchAndRewrite(gpu::ShuffleOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Location loc = op->getLoc();
 
-    auto valueTy = adaptor.getValue().getType();
     auto int32Type = IntegerType::get(rewriter.getContext(), 32);
+    SmallVector<Value> words;
+    if (failed(LLVM::decomposeValue(rewriter, loc, adaptor.getValue(),
+                                    int32Type, words)))
+      return rewriter.notifyMatchFailure(op, "cannot split value into i32s");
     auto predTy = IntegerType::get(rewriter.getContext(), 1);
 
     Value one = LLVM::ConstantOp::create(rewriter, loc, int32Type, 1);
@@ -4533,24 +4639,26 @@ struct GPUShuffleOpLowering : public ConvertOpToLLVMPattern<gpu::ShuffleOp> {
 
     bool predIsUsed = !op->getResult(1).use_empty();
     UnitAttr returnValueAndIsValidAttr = nullptr;
-    Type resultTy = valueTy;
+    Type resultTy = int32Type;
     if (predIsUsed) {
       returnValueAndIsValidAttr = rewriter.getUnitAttr();
       resultTy = LLVM::LLVMStructType::getLiteral(rewriter.getContext(),
-                                                  {valueTy, predTy});
+                                                  {int32Type, predTy});
     }
-    Value shfl = NVVM::ShflOp::create(
-        rewriter, loc, resultTy, activeMask, adaptor.getValue(),
-        adaptor.getOffset(), maskAndClamp, convertShflKind(op.getMode()),
-        returnValueAndIsValidAttr);
-    if (predIsUsed) {
-      Value shflValue = LLVM::ExtractValueOp::create(rewriter, loc, shfl, 0);
-      Value isActiveSrcLane =
-          LLVM::ExtractValueOp::create(rewriter, loc, shfl, 1);
-      rewriter.replaceOp(op, {shflValue, isActiveSrcLane});
-    } else {
-      rewriter.replaceOp(op, {shfl, nullptr});
+    Value isActiveSrcLane;
+    for (Value &word : words) {
+      word = NVVM::ShflOp::create(rewriter, loc, resultTy, activeMask, word,
+                                  adaptor.getOffset(), maskAndClamp,
+                                  convertShflKind(op.getMode()),
+                                  returnValueAndIsValidAttr);
+      if (predIsUsed) {
+        isActiveSrcLane = LLVM::ExtractValueOp::create(rewriter, loc, word, 1);
+        word = LLVM::ExtractValueOp::create(rewriter, loc, word, 0);
+      }
     }
+    Value shflValue =
+        LLVM::composeValue(rewriter, loc, words, adaptor.getValue().getType());
+    rewriter.replaceOp(op, {shflValue, isActiveSrcLane});
     return success();
   }
 };
@@ -5147,7 +5255,7 @@ struct ConvertPolygeistToLLVMPass
   void populateCommonConversion(LLVMTypeConverter &converter,
                                 RewritePatternSet &patterns,
                                 LLVMConversionTarget &target) const {
-    populatePolygeistToLLVMConversionPatterns(converter, patterns);
+    populatePolygeistToLLVMConversionPatterns(converter, patterns, backend);
     populateAffineToStdConversionPatterns(patterns);
     populateSCFToControlFlowConversionPatterns(patterns);
     // populateForBreakToWhilePatterns(patterns);
@@ -5200,7 +5308,8 @@ struct ConvertPolygeistToLLVMPass
 
     configureOpenMPToLLVMConversionLegality(target, converter);
     target.addIllegalOp<scf::ForOp, scf::IfOp, scf::ParallelOp, scf::WhileOp,
-                        scf::ExecuteRegionOp, func::FuncOp>();
+                        scf::ExecuteRegionOp, func::FuncOp,
+                        enzymexla::RcpApproxFtzOp>();
     target.addDynamicallyLegalDialect<LLVM::LLVMDialect>(areAllTypesConverted);
     target.addDynamicallyLegalOp<LLVM::GlobalOp>(
         [conv](LLVM::GlobalOp op) -> std::optional<bool> {
@@ -5270,6 +5379,9 @@ struct ConvertPolygeistToLLVMPass
     LLVMConversionTarget target(*ctx);
     RewritePatternSet patterns(ctx);
     populateCommonConversion(*converter, patterns, target);
+    // Math ops with no LLVM counterpart lower to target intrinsics.
+    if (backend == "cuda")
+      target.addLegalDialect<NVVM::NVVMDialect>();
     // Insert our custom version of GPUFuncLowering
     if (useCStyleMemRef)
       populateCStyleGPUFuncLoweringPatterns(patterns, *converter, backend,

@@ -37,6 +37,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/Linalg/Passes.h"
 #include "mlir/Dialect/MemRef/Transforms/Passes.h"
+#include "mlir/Dialect/OpenMP/OpenMPDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/PassManager.h"
@@ -379,6 +380,12 @@ CallInfo CompileCall(SymbolTableCollection &symbolTable, mlir::Location loc,
       else if (auto fn = cop.getFunction(symbolTable))
         tocopy.push_back(fn);
     });
+    if (auto uses = SymbolTable::getSymbolUses(cur))
+      for (SymbolTable::SymbolUse use : *uses)
+        if (auto reduction =
+                symbolTable.lookupNearestSymbolFrom<omp::DeclareReductionOp>(
+                    use.getUser(), use.getSymbolRef()))
+          tocopy.push_back(reduction);
   };
   SmallPtrSet<Operation *, 8> done;
   builder.setInsertionPointToStart(&submod.getBodyRegion().front());
@@ -706,6 +713,9 @@ struct LowerJITPass
                                           : "enzymexla_compile_gpu")
                              : (hasReturn ? "enzymexla_compile_cpu_with_error"
                                           : "enzymexla_compile_cpu");
+      if (usesStream && !hasReturn &&
+          op->hasAttr("enzymexla.command_buffer_compatible"))
+        target = "enzymexla_compile_gpu_with_command_buffer";
       Operation *replacement = stablehlo::CustomCallOp::create(
           rewriter, op.getLoc(), op.getResultTypes(), op.getInputs(),
           rewriter.getStringAttr(target),
@@ -728,6 +738,11 @@ struct LowerJITPass
     // Static constructors and destructors belong to the jitted host code.
     getOperation()->walk([&](LLVM::GlobalCtorsOp op) { op.erase(); });
     getOperation()->walk([&](LLVM::GlobalDtorsOp op) { op.erase(); });
+    // Functions that callees shared may still use a reduction, so make it
+    // private instead of erasing it.
+    getOperation()->walk([](omp::DeclareReductionOp op) {
+      SymbolTable::setSymbolVisibility(op, SymbolTable::Visibility::Private);
+    });
     if (failed)
       return signalPassFailure();
   }

@@ -204,3 +204,58 @@ func.func @multipad_and_multislice_operands(
 // CHECK: "enzymexla.multi_pad"(%arg0
 // CHECK-NEXT: "enzymexla.multi_slice"(%
 // CHECK-NEXT: return
+
+// -----
+
+// A loop-invariant stablehlo.while block argument initialized from a constant
+// expression is folded into a constant by XLA's WhileLoopConstantSinking before
+// SPMD partitioning and must not be lowered to _SPMDInternalOp_MultiRotate.
+sdy.mesh @mesh = <["y"=2]>
+func.func @loop_invariant_constant_while_operand(
+    %field: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}]>})
+    -> tensor<16xf32> {
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  %cst = sdy.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>} dense<1.0> : tensor<16xf32>
+  %res:3 = stablehlo.while(%i = %c0, %f = %field, %k = %cst) : tensor<i32>, tensor<16xf32>, tensor<16xf32> attributes {sdy.sharding = #sdy.sharding_per_value<[<@mesh, []>, <@mesh, [{"y"}]>, <@mesh, [{"y"}]>]>}
+    cond {
+      %cond = stablehlo.compare LT, %i, %c1 : (tensor<i32>, tensor<i32>) -> tensor<i1>
+      stablehlo.return %cond : tensor<i1>
+    } do {
+      %ni = stablehlo.add %i, %c1 : tensor<i32>
+      %rk = "enzymexla.rotate"(%k) <{amount = 1 : i32, dimension = 0 : i32}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>} : (tensor<16xf32>) -> tensor<16xf32>
+      %nf = stablehlo.add %f, %rk {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>} : tensor<16xf32>
+      stablehlo.return %ni, %nf, %k : tensor<i32>, tensor<16xf32>, tensor<16xf32>
+    }
+  return %res#1 : tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @loop_invariant_constant_while_operand
+// CHECK-NOT: _SPMDInternalOp_
+// CHECK: "enzymexla.rotate"(%{{.+}}) <{amount = 1 : i32, dimension = 0 : i32}>
+
+// -----
+
+// A stablehlo.while lacking an explicit sdy.sharding attribute still resolves
+// its block argument's sharding from the matching init operand.
+sdy.mesh @mesh = <["y"=2]>
+func.func @while_operand_init_sharding_fallback(
+    %field: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}]>})
+    -> tensor<16xf32> {
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  %res:2 = stablehlo.while(%i = %c0, %f = %field) : tensor<i32>, tensor<16xf32>
+    cond {
+      %cond = stablehlo.compare LT, %i, %c1 : (tensor<i32>, tensor<i32>) -> tensor<i1>
+      stablehlo.return %cond : tensor<i1>
+    } do {
+      %ni = stablehlo.add %i, %c1 : tensor<i32>
+      %rf = "enzymexla.rotate"(%f) <{amount = 1 : i32, dimension = 0 : i32}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}]>]>} : (tensor<16xf32>) -> tensor<16xf32>
+      stablehlo.return %ni, %rf : tensor<i32>, tensor<16xf32>
+    }
+  return %res#1 : tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @while_operand_init_sharding_fallback
+// CHECK: stablehlo.while(%{{.+}} = %{{.+}}, %[[F:.+]] = %arg0)
+// CHECK: stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%[[F]]) {backend_config = "dimension=0,left_amount=1,right_amount=0,bufferize=0"

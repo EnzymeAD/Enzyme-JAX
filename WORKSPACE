@@ -92,9 +92,9 @@ maybe(
 
 http_archive(
     name = "bazel_features",
-    sha256 = "07271d0f6b12633777b69020c4cb1eb67b1939c0cf84bb3944dc85cc250c0c01",
-    strip_prefix = "bazel_features-1.38.0",
-    url = "https://github.com/bazel-contrib/bazel_features/releases/download/v1.38.0/bazel_features-v1.38.0.tar.gz",
+    sha256 = "094367e732ece23f334eaf84089a720b861d053beeba6a6a68356d3aee1dc32b",
+    strip_prefix = "bazel_features-1.50.0",
+    url = "https://github.com/bazel-contrib/bazel_features/releases/download/v1.50.0/bazel_features-v1.50.0.tar.gz",
 )
 
 load("@bazel_features//:deps.bzl", "bazel_features_deps")
@@ -175,6 +175,17 @@ xla_workspace3()
 load("@rules_cc//cc:extensions.bzl", "compatibility_proxy_repo")
 
 compatibility_proxy_repo()
+
+# rules_cc 0.2.25's unix_cc_toolchain_config implicitly depends on
+# @apple_support//xcode:version_config (defined in apple_support 2.8.0,
+# declared via bazel_dep in rules_cc's MODULE.bazel rather than WORKSPACE).
+http_archive(
+    name = "apple_support",
+    sha256 = "7830e480103a26c9627ae95933adfb17f1f0522a9482fcc38ea0e52093db9b19",
+    urls = [
+        "https://github.com/bazelbuild/apple_support/releases/download/2.8.0/apple_support.2.8.0.tar.gz",
+    ],
+)
 
 ml_toolchain_workspace()
 

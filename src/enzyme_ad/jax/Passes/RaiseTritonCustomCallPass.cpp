@@ -262,17 +262,33 @@ struct RaiseXLAGpuTritonCustomCallPattern final
   }
 };
 
+static WalkResult checkTritonCustomCall(Operation *op) {
+  auto callOp = dyn_cast<stablehlo::CustomCallOp>(op);
+  if (!callOp)
+    return WalkResult::advance();
+  StringRef name = callOp.getCallTargetName();
+  if (name == "triton_kernel_call" || name == "__gpu$xla.gpu.triton")
+    return WalkResult::interrupt();
+  return WalkResult::advance();
+}
+
 struct RaiseTritonCustomCallPass
     : public mlir::enzyme::impl::RaiseTritonCustomCallPassBase<
           RaiseTritonCustomCallPass> {
   using RaiseTritonCustomCallPassBase::RaiseTritonCustomCallPassBase;
 
   void runOnOperation() override {
+    Operation *op = getOperation();
+    if (!op->walk(checkTritonCustomCall).wasInterrupted()) {
+      markAllAnalysesPreserved();
+      return;
+    }
+
     RewritePatternSet patterns(&getContext());
     patterns
         .add<RaiseTritonCustomCallPattern, RaiseXLAGpuTritonCustomCallPattern>(
             patterns.getContext());
-    walkAndApplyPatterns(getOperation(), std::move(patterns));
+    walkAndApplyPatterns(op, std::move(patterns));
   }
 };
 

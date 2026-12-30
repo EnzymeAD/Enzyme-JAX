@@ -90,3 +90,22 @@ module {
 // CHECK-NEXT:    %[[S:.+]] = stablehlo.slice %[[DUS]] [9:12, 3:11, 3:11] : (tensor<15x14x14xf64>) -> tensor<3x8x8xf64>
 // CHECK-NEXT:    return %[[S]] : tensor<3x8x8xf64>
 // CHECK-NEXT:  }
+
+// -----
+
+// A strided slice keeps its stride and its extent: limit 16, not start + size = 4.
+module {
+  func.func @strided(%in: tensor<22xf32>, %update: tensor<16xf32>) -> tensor<4xf32> {
+    %c = stablehlo.constant dense<3> : tensor<i32>
+    %dus = stablehlo.dynamic_update_slice %in, %update, %c : (tensor<22xf32>, tensor<16xf32>, tensor<i32>) -> tensor<22xf32>
+    %slice = stablehlo.slice %dus [3:19:4] : (tensor<22xf32>) -> tensor<4xf32>
+    return %slice : tensor<4xf32>
+  }
+}
+
+// CHECK-LABEL:   func.func @strided(
+// CHECK:           %[[OPERAND:.+]] = stablehlo.slice %arg0 [3:19] : (tensor<22xf32>) -> tensor<16xf32>
+// CHECK:           %[[UPDATE:.+]] = stablehlo.slice %arg1 [0:16] : (tensor<16xf32>) -> tensor<16xf32>
+// CHECK:           %[[DUS:.+]] = stablehlo.dynamic_update_slice %[[OPERAND]], %[[UPDATE]], %{{.+}} : (tensor<16xf32>, tensor<16xf32>, tensor<i32>) -> tensor<16xf32>
+// CHECK:           %[[SLICE:.+]] = stablehlo.slice %[[DUS]] [0:16:4] : (tensor<16xf32>) -> tensor<4xf32>
+// CHECK:           return %[[SLICE]] : tensor<4xf32>

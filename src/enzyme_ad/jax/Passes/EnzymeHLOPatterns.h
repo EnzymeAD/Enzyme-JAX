@@ -14,13 +14,17 @@ namespace mlir {
 class MLIRContext;
 class PatternBenefit;
 class RewritePatternSet;
+namespace enzyme {
+class BlockOpOrder;
+} // namespace enzyme
 } // namespace mlir
 
 #include "src/enzyme_ad/jax/Passes/EnzymeHLOPatterns.h.inc"
 
 namespace mlir::transform {
 void addSumToConv(RewritePatternSet &patterns, bool collapseDims,
-                  MLIRContext &context, PatternBenefit benefit);
+                  MLIRContext &context, PatternBenefit benefit,
+                  int64_t precision = 0);
 void addPadDotGeneral(RewritePatternSet &patterns, bool postPad,
                       MLIRContext &context, PatternBenefit benefit);
 void addNoNanCompareSimplify(RewritePatternSet &patterns,
@@ -38,6 +42,13 @@ void addNoNanMulSimplify(RewritePatternSet &patterns,
 void addNoNanDivSimplify(RewritePatternSet &patterns,
                          bool allowOnFloatingPointMath, MLIRContext &context,
                          PatternBenefit benefit);
+void addMulZeroPad(RewritePatternSet &patterns, bool allowOnFloatingPointMath,
+                   MLIRContext &context, PatternBenefit benefit);
+void addDivZeroPad(RewritePatternSet &patterns, bool allowOnFloatingPointMath,
+                   MLIRContext &context, PatternBenefit benefit);
+void addBinopPadToConcatMul(RewritePatternSet &patterns,
+                            bool allowOnFloatingPointMath, MLIRContext &context,
+                            PatternBenefit benefit);
 void addNoNanZeroBasePowSimplify(RewritePatternSet &patterns,
                                  bool allowOnFloatingPointMath,
                                  MLIRContext &context, PatternBenefit benefit);
@@ -52,10 +63,10 @@ void addDotGeneralSimplify(RewritePatternSet &patterns,
                            PatternBenefit benefit);
 void addNotCompare(RewritePatternSet &patterns, bool allowOnFloatingPointMath,
                    MLIRContext &context, PatternBenefit benefit);
-void addCommonCompareExpressionRewrite(RewritePatternSet &patterns,
-                                       bool allowOnFloatingPointMath,
-                                       MLIRContext &context,
-                                       PatternBenefit benefit);
+void addCommonCompareExpressionRewrite(
+    RewritePatternSet &patterns, bool allowOnFloatingPointMath,
+    MLIRContext &context, PatternBenefit benefit,
+    enzyme::BlockOpOrder *blockOrder = nullptr);
 void addSquareAbsSimplify(RewritePatternSet &patterns,
                           bool allowOnFloatingPointMath, MLIRContext &context,
                           PatternBenefit benefit);
@@ -130,7 +141,8 @@ void addConcatenateOpCanon(RewritePatternSet &patterns,
                            int64_t maxConstantExpansion, MLIRContext &context,
                            PatternBenefit benefit);
 void addTransposeElementwise(RewritePatternSet &patterns, bool onlySingleUser,
-                             MLIRContext &context, PatternBenefit benefit);
+                             MLIRContext &context, PatternBenefit benefit,
+                             enzyme::BlockOpOrder *blockOrder = nullptr);
 void addTransposeElementwiseTranspose(RewritePatternSet &patterns,
                                       bool allowPartial, MLIRContext &context,
                                       PatternBenefit benefit);
@@ -153,14 +165,17 @@ void addWrapUnaryElementwise(RewritePatternSet &patterns, bool onlySingleUser,
                              MLIRContext &context, PatternBenefit benefit);
 void addSelfAddToConvolutionLike(RewritePatternSet &patterns,
                                  bool allowEmitConvolution,
-                                 MLIRContext &context, PatternBenefit benefit);
+                                 MLIRContext &context, PatternBenefit benefit,
+                                 int64_t precision = 0);
 void addSelfSubtractToConvolutionLike(RewritePatternSet &patterns,
                                       bool allowEmitConvolution,
                                       MLIRContext &context,
-                                      PatternBenefit benefit);
+                                      PatternBenefit benefit,
+                                      int64_t precision = 0);
 void addSelfMulToConvolutionLike(RewritePatternSet &patterns,
                                  bool allowEmitConvolution,
-                                 MLIRContext &context, PatternBenefit benefit);
+                                 MLIRContext &context, PatternBenefit benefit,
+                                 int64_t precision = 0);
 void addEnzymeHLOUnroll(RewritePatternSet &patterns, int64_t maxNumIterations,
                         MLIRContext &context, PatternBenefit benefit);
 void addMultiSliceLICM(RewritePatternSet &patterns, bool single_user,

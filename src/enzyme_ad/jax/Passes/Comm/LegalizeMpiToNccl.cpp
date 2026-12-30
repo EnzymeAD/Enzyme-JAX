@@ -214,15 +214,13 @@ struct FoldMpiWaitallOp : public OpRewritePattern<comm::MpiWaitallOp> {
           op, "expected mpi.waitall to have at least one associated mpi.isend "
               "or mpi.irecv");
 
-    SmallVector<Operation *> orderedProducers;
-    for (Operation &candidate : *block) {
-      for (Operation *producer : producers) {
-        if (&candidate == producer) {
-          orderedProducers.push_back(producer);
-          break;
-        }
-      }
-    }
+    SmallVector<Operation *> orderedProducers = producers;
+    llvm::sort(orderedProducers, [](Operation *lhs, Operation *rhs) {
+      return lhs->isBeforeInBlock(rhs);
+    });
+    orderedProducers.erase(
+        std::unique(orderedProducers.begin(), orderedProducers.end()),
+        orderedProducers.end());
 
     // Don't allow unrelated communication between the first request producer
     // and mpi.waitall.
@@ -309,6 +307,23 @@ struct FoldMpiWaitallOp : public OpRewritePattern<comm::MpiWaitallOp> {
   }
 };
 
+// Returns a null attribute if NCCL has no equivalent of `op`.
+static comm::NcclRedOpAttr convertMpiOpToNcclRedOp(comm::MpiOpAttr op) {
+  auto context = op.getContext();
+  switch (op.getValue()) {
+  case comm::MpiOpEnum::MPI_SUM:
+    return comm::NcclRedOpAttr::get(context, comm::NcclRedOpEnum::ncclSum);
+  case comm::MpiOpEnum::MPI_PROD:
+    return comm::NcclRedOpAttr::get(context, comm::NcclRedOpEnum::ncclProd);
+  case comm::MpiOpEnum::MPI_MIN:
+    return comm::NcclRedOpAttr::get(context, comm::NcclRedOpEnum::ncclMin);
+  case comm::MpiOpEnum::MPI_MAX:
+    return comm::NcclRedOpAttr::get(context, comm::NcclRedOpEnum::ncclMax);
+  default:
+    return nullptr;
+  }
+}
+
 struct LegalizeMpiAllreduceOpToNccl
     : public OpConversionPattern<comm::MpiAllreduceOp> {
   using OpConversionPattern::OpConversionPattern;
@@ -316,31 +331,32 @@ struct LegalizeMpiAllreduceOpToNccl
   LogicalResult
   matchAndRewrite(comm::MpiAllreduceOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    comm::NcclRedOpAttr reduceOp;
-    switch (op.getReduceOp().getValue()) {
-    case comm::MpiOpEnum::MPI_SUM:
-      reduceOp = comm::NcclRedOpAttr::get(op.getContext(),
-                                          comm::NcclRedOpEnum::ncclSum);
-      break;
-    case comm::MpiOpEnum::MPI_PROD:
-      reduceOp = comm::NcclRedOpAttr::get(op.getContext(),
-                                          comm::NcclRedOpEnum::ncclProd);
-      break;
-    case comm::MpiOpEnum::MPI_MIN:
-      reduceOp = comm::NcclRedOpAttr::get(op.getContext(),
-                                          comm::NcclRedOpEnum::ncclMin);
-      break;
-    case comm::MpiOpEnum::MPI_MAX:
-      reduceOp = comm::NcclRedOpAttr::get(op.getContext(),
-                                          comm::NcclRedOpEnum::ncclMax);
-      break;
-    default:
+    auto reduceOp = convertMpiOpToNcclRedOp(op.getReduceOp());
+    if (!reduceOp)
       return rewriter.notifyMatchFailure(
           op, "MPI reduction is not supported by NCCL");
-    }
 
     rewriter.replaceOpWithNewOp<comm::NcclAllReduceOp>(
         op, op.getType(), adaptor.getSendbuf(), reduceOp, adaptor.getComm());
+    return success();
+  }
+};
+
+struct LegalizeMpiReduceOpToNccl
+    : public OpConversionPattern<comm::MpiReduceOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(comm::MpiReduceOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto reduceOp = convertMpiOpToNcclRedOp(op.getReduceOp());
+    if (!reduceOp)
+      return rewriter.notifyMatchFailure(
+          op, "MPI reduction is not supported by NCCL");
+
+    rewriter.replaceOpWithNewOp<comm::NcclReduceOp>(
+        op, op.getType(), adaptor.getSendbuf(), reduceOp, adaptor.getRoot(),
+        adaptor.getComm());
     return success();
   }
 };
@@ -409,8 +425,8 @@ struct LegalizeMpiToNcclPass
         comm::NcclBarrierOp, comm::NcclCommSplitOp, comm::NcclCommFinalizeOp,
         comm::NcclCommDestroyOp, comm::NcclCommAbortOp, comm::NcclCommCountOp,
         comm::NcclCommCuDeviceOp, comm::NcclCommUserRankOp,
-        comm::NcclAllReduceOp, comm::NcclBroadcastOp, comm::NcclSendOp,
-        comm::NcclRecvOp>();
+        comm::NcclAllReduceOp, comm::NcclReduceOp, comm::NcclBroadcastOp,
+        comm::NcclSendOp, comm::NcclRecvOp>();
 
     comm::MpiToNcclTypeConverter converter;
 
@@ -438,7 +454,8 @@ struct LegalizeMpiToNcclPass
                  LegalizeMpiCommSizeOpToNccl, LegalizeMpiCommSplitOpToNccl,
                  LegalizeMpiBarrierOpToNccl, LegalizeMpiSendOpToNccl,
                  LegalizeMpiRecvOpToNccl, LegalizeMpiAllreduceOpToNccl,
-                 LegalizeMpiBcastOpToNccl>(converter, context);
+                 LegalizeMpiReduceOpToNccl, LegalizeMpiBcastOpToNccl>(converter,
+                                                                      context);
 
     if (failed(applyPartialConversion(getOperation(), target,
                                       std::move(patterns)))) {

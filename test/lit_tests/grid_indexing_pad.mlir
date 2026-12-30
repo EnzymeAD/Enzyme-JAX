@@ -38,8 +38,8 @@ func.func @gather_pad_high(%x: tensor<8x3xf64>) -> tensor<4xf64> {
 
 // CHECK-LABEL: func.func @gather_pad_high(
 // CHECK-SAME: %[[V0:[^ ,:)]+]]: tensor<8x3xf64>) -> tensor<4xf64> {
-// CHECK-NEXT: %[[V1:[^ ,:)]+]] = stablehlo.reshape %[[V0]] : (tensor<8x3xf64>) -> tensor<24xf64>
-// CHECK-NEXT: %[[V2:[^ ,:)]+]] = stablehlo.slice %[[V1]] [8:20:3] : (tensor<24xf64>) -> tensor<4xf64>
+// CHECK-NEXT: %[[V1:[^ ,:)]+]] = stablehlo.slice %[[V0]] [2:6, 2:3] : (tensor<8x3xf64>) -> tensor<4x1xf64>
+// CHECK-NEXT: %[[V2:[^ ,:)]+]] = stablehlo.reshape %[[V1]] : (tensor<4x1xf64>) -> tensor<4xf64>
 // CHECK-NEXT: return %[[V2]] : tensor<4xf64>
 // CHECK-NEXT: }
 

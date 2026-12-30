@@ -1380,40 +1380,39 @@ ExtendOp::inferReturnTypes(MLIRContext * /*context*/,
   return success();
 }
 
-LogicalResult UpdateWithoutCornersOp::inferReturnTypes(
-    MLIRContext * /*context*/, std::optional<Location> location,
-    ValueRange operands, DictionaryAttr attributes,
-    mlir::PropertyRef properties, RegionRange regions,
-    SmallVectorImpl<Type> &inferredReturnTypes) {
-  UpdateWithoutCornersOpAdaptor adaptor(operands, attributes, properties,
-                                        regions);
-  auto RT = cast<RankedTensorType>(adaptor.getOperand().getType());
-  if (adaptor.getDimensionX() < 0 ||
-      adaptor.getDimensionX() >= RT.getShape().size())
-    return failure();
-  if (adaptor.getDimensionY() < 0 ||
-      adaptor.getDimensionY() >= RT.getShape().size())
-    return failure();
-  if (adaptor.getDimensionX() >= adaptor.getDimensionY())
-    return failure();
-  if (adaptor.getX1() < 0)
-    return failure();
-  if (adaptor.getX2() < 0)
-    return failure();
-  if (adaptor.getX1() >= adaptor.getX2())
-    return failure();
-  if (adaptor.getX2() >= RT.getShape()[adaptor.getDimensionX()])
-    return failure();
-  if (adaptor.getY1() < 0)
-    return failure();
-  if (adaptor.getY2() < 0)
-    return failure();
-  if (adaptor.getY1() >= adaptor.getY2())
-    return failure();
-  if (adaptor.getY2() >= RT.getShape()[adaptor.getDimensionY()])
-    return failure();
+LogicalResult enzymexla::UpdateWithoutCornersOp::verify() {
+  auto tensorType = cast<RankedTensorType>(getOperand().getType());
+  int64_t rank = tensorType.getRank();
+  int64_t dimX = static_cast<int64_t>(getDimensionX());
+  int64_t dimY = static_cast<int64_t>(getDimensionY());
+  if (dimX < 0 || dimX >= rank)
+    return emitOpError("dimensionX (")
+           << dimX << ") out of bounds for tensor of rank " << rank;
+  if (dimY < 0 || dimY >= rank)
+    return emitOpError("dimensionY (")
+           << dimY << ") out of bounds for tensor of rank " << rank;
+  if (dimX >= dimY)
+    return emitOpError("dimensionX (")
+           << dimX << ") must be less than dimensionY (" << dimY << ")";
 
-  inferredReturnTypes.push_back(RT);
+  auto verifyBounds = [&](StringRef axis, int64_t dim, int64_t lo,
+                          int64_t hi) -> LogicalResult {
+    if (lo < 0 || lo >= hi)
+      return emitOpError(axis) << " bounds [" << lo << ", " << hi
+                               << ") must satisfy 0 <= lo < hi";
+    int64_t extent = tensorType.getDimSize(dim);
+    if (!ShapedType::isDynamic(extent) && hi >= extent)
+      return emitOpError(axis)
+             << " upper bound " << hi << " must be less than extent " << extent
+             << " along dimension " << dim;
+    return success();
+  };
+
+  if (failed(verifyBounds("x", dimX, static_cast<int64_t>(getX1()),
+                          static_cast<int64_t>(getX2()))) ||
+      failed(verifyBounds("y", dimY, static_cast<int64_t>(getY1()),
+                          static_cast<int64_t>(getY2()))))
+    return failure();
   return success();
 }
 
@@ -1669,6 +1668,19 @@ LogicalResult enzymexla::MemcpyOp::verify() {
   return success();
 }
 
+static LogicalResult verifyBlasPrecisionConfig(Operation *op, ArrayAttr prec) {
+  if (!prec)
+    return success();
+  if (prec.size() != 2)
+    return op->emitOpError("precision_config must have 2 elements");
+  for (Attribute attr : prec) {
+    if (!isa<mlir::stablehlo::PrecisionAttr>(attr))
+      return op->emitOpError(
+          "precision_config elements must be stablehlo::PrecisionAttr");
+  }
+  return success();
+}
+
 LogicalResult enzymexla::GemmOp::verify() {
   auto alpha = getAlpha();
   auto A = getA();
@@ -1730,7 +1742,7 @@ LogicalResult enzymexla::GemmOp::verify() {
     return emitOpError("Result type must match C's type");
   }
 
-  return success();
+  return verifyBlasPrecisionConfig(getOperation(), getPrecisionConfigAttr());
 }
 
 void GemmOp::build(OpBuilder &builder, OperationState &result, Value A, Value B,
@@ -1777,6 +1789,10 @@ void GemmOp::build(OpBuilder &builder, OperationState &result, Value A, Value B,
                                     builder.getContext(), transb));
 }
 
+LogicalResult enzymexla::SymmOp::verify() {
+  return verifyBlasPrecisionConfig(getOperation(), getPrecisionConfigAttr());
+}
+
 LogicalResult enzymexla::SyrkOp::verify() {
   auto CType = cast<RankedTensorType>(getC().getType());
   bool isComplex = false;
@@ -1788,7 +1804,7 @@ LogicalResult enzymexla::SyrkOp::verify() {
     return emitOpError("Complex matrix not supported for complex transpose");
   }
 
-  return success();
+  return verifyBlasPrecisionConfig(getOperation(), getPrecisionConfigAttr());
 }
 
 LogicalResult OrgqrOp::verify() {
@@ -3737,6 +3753,13 @@ OpFoldResult ExtendOp::fold(FoldAdaptor adaptor) {
   if (getLhs() == 0 && getRhs() == 0) {
     return getOperand();
   }
+  return nullptr;
+}
+
+OpFoldResult UpdateWithoutCornersOp::fold(FoldAdaptor adaptor) {
+  if (getOperand() == getUpdate() &&
+      hasCompatibleSharding(getResult(), getOperand()))
+    return getOperand();
   return nullptr;
 }
 

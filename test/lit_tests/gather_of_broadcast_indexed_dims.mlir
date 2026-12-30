@@ -67,7 +67,7 @@ func.func @offset(%x: tensor<10xf64>, %idx: tensor<5x1xi64>) -> tensor<5x4xf64> 
 // broadcast along the two grid dimensions the index does not vary with.
 // OPT-LABEL: func.func @table(
 // OPT-SAME: %[[V0:[^ ,:)]+]]: tensor<9xf64>) -> tensor<3x3x3xf64> {
-// OPT-NEXT: %[[V1:[^ ,:)]+]] = stablehlo.slice %[[V0]] [0:9:3] : (tensor<9xf64>) -> tensor<3xf64>
+// OPT-NEXT: %[[V1:[^ ,:)]+]] = stablehlo.slice %[[V0]] [0:7:3] : (tensor<9xf64>) -> tensor<3xf64>
 // OPT-NEXT: %[[V2:[^ ,:)]+]] = stablehlo.broadcast_in_dim %[[V1]], dims = [2] : (tensor<3xf64>) -> tensor<3x3x3xf64>
 // OPT-NEXT: return %[[V2]] : tensor<3x3x3xf64>
 // OPT-NEXT: }

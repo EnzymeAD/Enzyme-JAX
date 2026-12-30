@@ -1612,6 +1612,161 @@ struct LowerCommMpiAllreduceOpToJIT
   }
 };
 
+// TODO make it in-place? only root should write to recvbuf
+struct LowerCommMpiReduceOpToJIT
+    : public OpConversionPattern<comm::MpiReduceOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(comm::MpiReduceOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto context = op->getContext();
+
+    auto moduleOp = op->getParentOfType<ModuleOp>();
+    auto type_ptr = LLVM::LLVMPointerType::get(context);
+    auto type_void = LLVM::LLVMVoidType::get(context);
+    auto type_i32 = IntegerType::get(context, 32);
+    auto type_i64 = IntegerType::get(context, 64);
+    auto type_tensor_i32 = RankedTensorType::get({}, type_i32);
+    auto type_tensor_i64 = RankedTensorType::get({}, type_i64);
+
+    std::string function_name = "MPI_Reduce";
+    std::string wrapper_name = "enzymexla_jitwrap_" + function_name;
+
+    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name)) {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToStart(moduleOp.getBody());
+
+      auto funcType =
+          LLVM::LLVMFunctionType::get(type_void,
+                                      {type_ptr, type_ptr, type_ptr, type_ptr,
+                                       type_ptr, type_ptr, type_ptr},
+                                      false);
+
+      auto wrapperFunc = LLVM::LLVMFuncOp::create(rewriter, op.getLoc(),
+                                                  wrapper_name, funcType);
+      markCommWrapper(wrapperFunc);
+
+      Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
+      rewriter.setInsertionPointToStart(entryBlock);
+
+      Value arg_sendbuf_ptr = entryBlock->getArgument(0);
+      Value arg_recvbuf_ptr = entryBlock->getArgument(1);
+      Value arg_count_ptr = entryBlock->getArgument(2);
+      Value arg_datatype_ptr = entryBlock->getArgument(3);
+      Value arg_op_ptr = entryBlock->getArgument(4);
+      Value arg_root_ptr = entryBlock->getArgument(5);
+      Value arg_comm_ptr = entryBlock->getArgument(6);
+
+      Value count =
+          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_count_ptr)
+              .getResult();
+      Value datatype = LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr,
+                                            arg_datatype_ptr)
+                           .getResult();
+      Value op_val =
+          LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr, arg_op_ptr)
+              .getResult();
+      Value root =
+          LLVM::LoadOp::create(rewriter, op.getLoc(), type_i32, arg_root_ptr)
+              .getResult();
+      Value comm =
+          LLVM::LoadOp::create(rewriter, op.getLoc(), type_ptr, arg_comm_ptr)
+              .getResult();
+
+      // TODO error checking: currently, we ignore the int return code
+      LLVM::CallOp::create(rewriter, op.getLoc(), TypeRange{type_i32},
+                           SymbolRefAttr::get(context, function_name),
+                           ValueRange{arg_sendbuf_ptr, arg_recvbuf_ptr, count,
+                                      datatype, op_val, root, comm});
+
+      LLVM::ReturnOp::create(rewriter, op.getLoc(), ValueRange{});
+    }
+
+    if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(function_name)) {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToStart(moduleOp.getBody());
+
+      auto funcType =
+          LLVM::LLVMFunctionType::get(type_i32,
+                                      {type_ptr, type_ptr, type_i32, type_ptr,
+                                       type_ptr, type_i32, type_ptr},
+                                      false);
+
+      LLVM::LLVMFuncOp::create(rewriter, op.getLoc(), function_name, funcType,
+                               LLVM::Linkage::External);
+    }
+
+    if (!op.getResult().getType().hasStaticShape()) {
+      return op.emitOpError("dynamic buffer shape is not supported");
+    }
+
+    auto sendbuf = adaptor.getSendbuf();
+    auto type_buffer = op.getResult().getType();
+    auto len = std::reduce(type_buffer.getShape().begin(),
+                           type_buffer.getShape().end(), 1,
+                           std::multiplies<int64_t>());
+
+    // `MPI_Reduce` only writes `recvbuf` on `root`, so the other ranks keep
+    // these zeros
+    auto recvbuf_placeholder = stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(), type_buffer,
+        cast<ElementsAttr>(makeAttr(type_buffer, 0)));
+
+    auto count = stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(), type_tensor_i32,
+        cast<ElementsAttr>(
+            makeAttr(type_tensor_i32, static_cast<int32_t>(len))));
+
+    auto root = adaptor.getRoot();
+    auto comm = adaptor.getComm();
+
+    auto datatype_name =
+        convertMlirTypeToMpiDatatypeName(type_buffer.getElementType(),
+                                         /*allow_cast=*/false);
+    auto datatype_val = lookupSymbol(datatype_name);
+    if (auto err = datatype_val.takeError())
+      return op.emitOpError(toString(std::move(err)));
+
+    Value datatype = stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(), type_tensor_i64,
+        cast<ElementsAttr>(makeAttr(
+            type_tensor_i64, reinterpret_cast<int64_t>(datatype_val.get()))));
+
+    auto mpi_op_name =
+        comm::stringifyMpiOpEnum(adaptor.getReduceOp().getValue());
+    auto mpi_op_val = lookupSymbol(mpi_op_name.data());
+    if (auto err = mpi_op_val.takeError())
+      return op.emitOpError(toString(std::move(err)));
+
+    Value mpi_op = stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(), type_tensor_i64,
+        cast<ElementsAttr>(makeAttr(
+            type_tensor_i64, reinterpret_cast<int64_t>(mpi_op_val.get()))));
+
+    auto aliases =
+        rewriter.getArrayAttr({stablehlo::OutputOperandAliasAttr::get(
+            context,
+            /*outputTupleIndices=*/ArrayRef<int64_t>{},
+            /*operandIndex=*/1,
+            /*operandTupleIndices=*/ArrayRef<int64_t>{})});
+
+    replaceWithOrderedJITCall(
+        rewriter, op, type_buffer,
+        mlir::FlatSymbolRefAttr::get(context, wrapper_name),
+        ValueRange{sendbuf, recvbuf_placeholder, count, datatype, mpi_op, root,
+                   comm},
+        /*backend_config=*/rewriter.getStringAttr(""),
+        /*operand_layouts=*/nullptr,
+        /*arg_attrs=*/nullptr,
+        /*res_attrs=*/nullptr,
+        /*output_operand_aliases=*/aliases,
+        /*xla_side_effect_free=*/nullptr);
+
+    return success();
+  }
+};
+
 struct LowerCommMpiBcastOpToJIT : public OpConversionPattern<comm::MpiBcastOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -2333,14 +2488,16 @@ struct LowerCommNcclGroupOpToJIT
   }
 };
 
-// Lowers an in-place NCCL collective, given by `functionName`, whose arguments
-// are a buffer, count, datatype, an `int`-sized scalar of type `scalarType`,
-// and comm, such as `ncclAllReduce` (whose scalar is the reduction op) or
-// `ncclBroadcast` (whose scalar is the root).
+// Lowers the NCCL collective given by `functionName`. The operands follow the
+// order of the NCCL signatures:
+//   (sendbuff, recvbuff, count, datatype, [reduceOp], [root], comm, stream)
+// `reduceOp` and `root` must be set only if the NCCL function takes them.
+// The collective is in-place on `sendbuff` if `recvbuff` is null.
 static LogicalResult
-lowerNcclInPlaceCollective(Operation *op, Value buffer, Value scalar,
-                           Value comm, StringRef functionName, Type scalarType,
-                           ConversionPatternRewriter &rewriter) {
+lowerNcclCollective(Operation *op, Value sendbuff, Value recvbuff,
+                    std::optional<comm::NcclRedOpEnum> reduceOp, Value root,
+                    Value comm, StringRef functionName,
+                    ConversionPatternRewriter &rewriter) {
   auto context = op->getContext();
   auto loc = op->getLoc();
   auto moduleOp = op->getParentOfType<ModuleOp>();
@@ -2353,7 +2510,9 @@ lowerNcclInPlaceCollective(Operation *op, Value buffer, Value scalar,
       IntegerType::get(context, sizeof(ncclDataType_t) * 8);
   auto type_tensor_nccl_datatype =
       RankedTensorType::get({}, type_nccl_datatype);
-  auto type_buffer = cast<RankedTensorType>(buffer.getType());
+  auto type_nccl_redop = IntegerType::get(context, sizeof(ncclRedOp_t) * 8);
+  auto type_tensor_nccl_redop = RankedTensorType::get({}, type_nccl_redop);
+  auto type_buffer = cast<RankedTensorType>(sendbuff.getType());
 
   auto datatype_val =
       convertMlirTypeToNcclDatatype(type_buffer.getElementType());
@@ -2362,99 +2521,13 @@ lowerNcclInPlaceCollective(Operation *op, Value buffer, Value scalar,
     return op->emitOpError(llvm::toString(std::move(err)));
   }
 
-  std::string wrapper_name = "enzymexla_jitwrap_" + functionName.str();
-
-  declareCudaDriverFunctions(rewriter, moduleOp, loc);
-  if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(functionName)) {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPointToStart(moduleOp.getBody());
-    auto funcType = LLVM::LLVMFunctionType::get(
-        type_nccl_result,
-        {type_ptr, type_ptr, type_size_t, type_nccl_datatype, scalarType,
-         type_ptr, type_ptr},
-        false);
-    LLVM::LLVMFuncOp::create(rewriter, loc, functionName, funcType,
-                             LLVM::Linkage::External);
-  }
-
-  if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name)) {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPointToStart(moduleOp.getBody());
-
-    auto funcType =
-        LLVM::LLVMFunctionType::get(LLVM::LLVMVoidType::get(context),
-                                    SmallVector<Type>(5, type_ptr), false);
-    auto wrapperFunc =
-        LLVM::LLVMFuncOp::create(rewriter, loc, wrapper_name, funcType);
-    markCommWrapper(wrapperFunc);
-
-    Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
-    rewriter.setInsertionPointToStart(entryBlock);
-
-    Value arg_buffer_ptr = entryBlock->getArgument(0);
-    Value arg_count_ptr = entryBlock->getArgument(1);
-    Value arg_datatype_ptr = entryBlock->getArgument(2);
-    Value arg_scalar_ptr = entryBlock->getArgument(3);
-    Value arg_comm_ptr = entryBlock->getArgument(4);
-    Value stream =
-        enzymexla::GetStreamOp::create(rewriter, loc, type_ptr).getResult();
-
-    // copy scalars from device to host memory
-    Value one = LLVM::ConstantOp::create(rewriter, loc, type_i32,
-                                         rewriter.getI32IntegerAttr(1))
-                    .getResult();
-    Value host_count_ptr =
-        LLVM::AllocaOp::create(rewriter, loc, type_ptr, type_size_t, one)
-            .getResult();
-    Value host_datatype_ptr =
-        LLVM::AllocaOp::create(rewriter, loc, type_ptr, type_nccl_datatype, one)
-            .getResult();
-    Value host_scalar_ptr =
-        LLVM::AllocaOp::create(rewriter, loc, type_ptr, scalarType, one)
-            .getResult();
-    Value host_comm_ptr =
-        LLVM::AllocaOp::create(rewriter, loc, type_ptr, type_ptr, one)
-            .getResult();
-
-    emitCuMemcpyAsync(rewriter, loc, host_count_ptr, arg_count_ptr,
-                      sizeof(size_t), stream);
-    emitCuMemcpyAsync(rewriter, loc, host_datatype_ptr, arg_datatype_ptr,
-                      sizeof(ncclDataType_t), stream);
-    emitCuMemcpyAsync(rewriter, loc, host_scalar_ptr, arg_scalar_ptr,
-                      scalarType.getIntOrFloatBitWidth() / 8, stream);
-    emitCuMemcpyAsync(rewriter, loc, host_comm_ptr, arg_comm_ptr,
-                      sizeof(void *), stream);
-
-    // The host scalars must be ready before they are passed by value to NCCL.
-    emitCuStreamSynchronize(rewriter, loc, stream);
-
-    Value count =
-        LLVM::LoadOp::create(rewriter, loc, type_size_t, host_count_ptr)
-            .getResult();
-    Value datatype = LLVM::LoadOp::create(rewriter, loc, type_nccl_datatype,
-                                          host_datatype_ptr)
-                         .getResult();
-    Value host_scalar =
-        LLVM::LoadOp::create(rewriter, loc, scalarType, host_scalar_ptr)
-            .getResult();
-    Value host_comm =
-        LLVM::LoadOp::create(rewriter, loc, type_ptr, host_comm_ptr)
-            .getResult();
-
-    // TODO error checking: currently, we ignore the int return code
-    LLVM::CallOp::create(rewriter, loc, TypeRange{type_nccl_result},
-                         SymbolRefAttr::get(context, functionName),
-                         ValueRange{
-                             arg_buffer_ptr,
-                             arg_buffer_ptr,
-                             count,
-                             datatype,
-                             host_scalar,
-                             host_comm,
-                             stream,
-                         });
-    LLVM::ReturnOp::create(rewriter, loc, ValueRange{});
-  }
+  Value redop;
+  if (reduceOp)
+    redop = stablehlo::ConstantOp::create(
+        rewriter, loc, type_tensor_nccl_redop,
+        DenseIntElementsAttr::get(
+            type_tensor_nccl_redop,
+            convertCommNcclRedOpEnumToNcclRedOp(*reduceOp)));
 
   auto len =
       std::reduce(type_buffer.getShape().begin(), type_buffer.getShape().end(),
@@ -2468,15 +2541,139 @@ lowerNcclInPlaceCollective(Operation *op, Value buffer, Value scalar,
           type_tensor_nccl_datatype,
           ArrayRef<int32_t>{static_cast<int32_t>(datatype_val.get())}));
 
+  SmallVector<Value> operands{sendbuff};
+  if (recvbuff)
+    operands.push_back(recvbuff);
+  operands.append({count, datatype});
+  if (redop)
+    operands.push_back(redop);
+  if (root)
+    operands.push_back(root);
+  operands.push_back(comm);
+
+  std::string wrapper_name = "enzymexla_jitwrap_" + functionName.str();
+
+  declareCudaDriverFunctions(rewriter, moduleOp, loc);
+  if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(functionName)) {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(moduleOp.getBody());
+    SmallVector<Type> argTypes{type_ptr, type_ptr, type_size_t,
+                               type_nccl_datatype};
+    if (redop)
+      argTypes.push_back(type_nccl_redop);
+    if (root)
+      argTypes.push_back(type_i32);
+    argTypes.append({type_ptr, type_ptr});
+    auto funcType =
+        LLVM::LLVMFunctionType::get(type_nccl_result, argTypes, false);
+    LLVM::LLVMFuncOp::create(rewriter, loc, functionName, funcType,
+                             LLVM::Linkage::External);
+  }
+
+  if (!moduleOp.lookupSymbol<LLVM::LLVMFuncOp>(wrapper_name)) {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPointToStart(moduleOp.getBody());
+
+    auto funcType = LLVM::LLVMFunctionType::get(
+        LLVM::LLVMVoidType::get(context),
+        SmallVector<Type>(operands.size(), type_ptr), false);
+    auto wrapperFunc =
+        LLVM::LLVMFuncOp::create(rewriter, loc, wrapper_name, funcType);
+    markCommWrapper(wrapperFunc);
+
+    Block *entryBlock = wrapperFunc.addEntryBlock(rewriter);
+    rewriter.setInsertionPointToStart(entryBlock);
+
+    // the wrapper arguments are pointers to `operands`, in the same order
+    unsigned argIdx = 0;
+    auto nextArg = [&]() -> Value { return entryBlock->getArgument(argIdx++); };
+    Value arg_sendbuff_ptr = nextArg();
+    Value arg_recvbuff_ptr = recvbuff ? nextArg() : arg_sendbuff_ptr;
+    Value arg_count_ptr = nextArg();
+    Value arg_datatype_ptr = nextArg();
+    Value arg_redop_ptr = redop ? nextArg() : nullptr;
+    Value arg_root_ptr = root ? nextArg() : nullptr;
+    Value arg_comm_ptr = nextArg();
+    Value stream =
+        enzymexla::GetStreamOp::create(rewriter, loc, type_ptr).getResult();
+
+    // copy scalars from device to host memory
+    Value one = LLVM::ConstantOp::create(rewriter, loc, type_i32,
+                                         rewriter.getI32IntegerAttr(1))
+                    .getResult();
+    Value host_count_ptr =
+        LLVM::AllocaOp::create(rewriter, loc, type_ptr, type_size_t, one)
+            .getResult();
+    Value host_datatype_ptr =
+        LLVM::AllocaOp::create(rewriter, loc, type_ptr, type_nccl_datatype, one)
+            .getResult();
+    Value host_redop_ptr, host_root_ptr;
+    if (redop)
+      host_redop_ptr =
+          LLVM::AllocaOp::create(rewriter, loc, type_ptr, type_nccl_redop, one)
+              .getResult();
+    if (root)
+      host_root_ptr =
+          LLVM::AllocaOp::create(rewriter, loc, type_ptr, type_i32, one)
+              .getResult();
+    Value host_comm_ptr =
+        LLVM::AllocaOp::create(rewriter, loc, type_ptr, type_ptr, one)
+            .getResult();
+
+    emitCuMemcpyAsync(rewriter, loc, host_count_ptr, arg_count_ptr,
+                      sizeof(size_t), stream);
+    emitCuMemcpyAsync(rewriter, loc, host_datatype_ptr, arg_datatype_ptr,
+                      sizeof(ncclDataType_t), stream);
+    if (redop)
+      emitCuMemcpyAsync(rewriter, loc, host_redop_ptr, arg_redop_ptr,
+                        sizeof(ncclRedOp_t), stream);
+    if (root)
+      emitCuMemcpyAsync(rewriter, loc, host_root_ptr, arg_root_ptr,
+                        sizeof(int32_t), stream);
+    emitCuMemcpyAsync(rewriter, loc, host_comm_ptr, arg_comm_ptr,
+                      sizeof(void *), stream);
+
+    // The host scalars must be ready before they are passed by value to NCCL.
+    emitCuStreamSynchronize(rewriter, loc, stream);
+
+    Value count =
+        LLVM::LoadOp::create(rewriter, loc, type_size_t, host_count_ptr)
+            .getResult();
+    Value datatype = LLVM::LoadOp::create(rewriter, loc, type_nccl_datatype,
+                                          host_datatype_ptr)
+                         .getResult();
+    SmallVector<Value> callOperands{arg_sendbuff_ptr, arg_recvbuff_ptr, count,
+                                    datatype};
+    if (redop)
+      callOperands.push_back(
+          LLVM::LoadOp::create(rewriter, loc, type_nccl_redop, host_redop_ptr)
+              .getResult());
+    if (root)
+      callOperands.push_back(
+          LLVM::LoadOp::create(rewriter, loc, type_i32, host_root_ptr)
+              .getResult());
+    Value host_comm =
+        LLVM::LoadOp::create(rewriter, loc, type_ptr, host_comm_ptr)
+            .getResult();
+    callOperands.append({host_comm, stream});
+
+    // TODO error checking: currently, we ignore the int return code
+    LLVM::CallOp::create(rewriter, loc, TypeRange{type_nccl_result},
+                         SymbolRefAttr::get(context, functionName),
+                         ValueRange(callOperands));
+    LLVM::ReturnOp::create(rewriter, loc, ValueRange{});
+  }
+
+  // the result aliases the receive buffer
   auto aliases = rewriter.getArrayAttr({stablehlo::OutputOperandAliasAttr::get(
       context,
       /*outputTupleIndices=*/ArrayRef<int64_t>{},
-      /*operandIndex=*/0,
+      /*operandIndex=*/recvbuff ? 1 : 0,
       /*operandTupleIndices=*/ArrayRef<int64_t>{})});
 
   auto jitCall = enzymexla::JITCallOp::create(
       rewriter, loc, type_buffer, FlatSymbolRefAttr::get(context, wrapper_name),
-      ValueRange{buffer, count, datatype, scalar, comm},
+      ValueRange(operands),
       /*backend_config=*/rewriter.getStringAttr(""),
       /*operand_layouts=*/nullptr,
       /*arg_attrs=*/nullptr,
@@ -2488,7 +2685,7 @@ lowerNcclInPlaceCollective(Operation *op, Value buffer, Value scalar,
   // NcclBarrierOp has no results
   if (op->getNumResults() == 0)
     rewriter.eraseOp(op);
-  // NcclAllreduce/BroadcastOp do have results
+  // NcclAllReduce/Reduce/BroadcastOp do have results
   else
     rewriter.replaceOp(op, jitCall->getResults());
   return success();
@@ -2501,18 +2698,32 @@ struct LowerCommNcclAllReduceOpToJIT
   LogicalResult
   matchAndRewrite(comm::NcclAllReduceOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto type_nccl_redop =
-        IntegerType::get(op->getContext(), sizeof(ncclRedOp_t) * 8);
-    auto type_tensor_nccl_redop = RankedTensorType::get({}, type_nccl_redop);
-    auto redop = stablehlo::ConstantOp::create(
-        rewriter, op.getLoc(), type_tensor_nccl_redop,
-        DenseIntElementsAttr::get(
-            type_tensor_nccl_redop,
-            convertCommNcclRedOpEnumToNcclRedOp(op.getReduceOp().getValue())));
+    return lowerNcclCollective(op, adaptor.getSendbuf(), /*recvbuff=*/nullptr,
+                               op.getReduceOp().getValue(), /*root=*/nullptr,
+                               adaptor.getComm(), "ncclAllReduce", rewriter);
+  }
+};
 
-    return lowerNcclInPlaceCollective(op, adaptor.getSendbuf(), redop,
-                                      adaptor.getComm(), "ncclAllReduce",
-                                      type_nccl_redop, rewriter);
+struct LowerCommNcclReduceOpToJIT
+    : public OpConversionPattern<comm::NcclReduceOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(comm::NcclReduceOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto type_buffer = op.getRecvbuff().getType();
+    if (!type_buffer.hasStaticShape())
+      return op.emitOpError("dynamic buffer shape is not supported");
+
+    // `ncclReduce` only writes `recvbuff` on `root`, so the other ranks keep
+    // these zeros
+    auto recvbuff = stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(), type_buffer,
+        cast<ElementsAttr>(makeAttr(type_buffer, 0)));
+
+    return lowerNcclCollective(op, adaptor.getSendbuff(), recvbuff,
+                               op.getReduceOp().getValue(), adaptor.getRoot(),
+                               adaptor.getComm(), "ncclReduce", rewriter);
   }
 };
 
@@ -2523,9 +2734,9 @@ struct LowerCommNcclBroadcastOpToJIT
   LogicalResult
   matchAndRewrite(comm::NcclBroadcastOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    return lowerNcclInPlaceCollective(
-        op, adaptor.getSendbuff(), adaptor.getRoot(), adaptor.getComm(),
-        "ncclBroadcast", IntegerType::get(op->getContext(), 32), rewriter);
+    return lowerNcclCollective(op, adaptor.getSendbuff(), nullptr, std::nullopt,
+                               adaptor.getRoot(), adaptor.getComm(),
+                               "ncclBroadcast", rewriter);
   }
 };
 
@@ -2545,18 +2756,9 @@ struct LowerCommNcclBarrierOpToJIT
         rewriter, op.getLoc(), type_tensor_i32,
         DenseIntElementsAttr::get(type_tensor_i32, ArrayRef<int32_t>{0}));
 
-    auto type_nccl_redop =
-        IntegerType::get(op->getContext(), sizeof(ncclRedOp_t) * 8);
-    auto type_tensor_nccl_redop = RankedTensorType::get({}, type_nccl_redop);
-    auto redop = stablehlo::ConstantOp::create(
-        rewriter, op.getLoc(), type_tensor_nccl_redop,
-        DenseIntElementsAttr::get(
-            type_tensor_nccl_redop,
-            convertCommNcclRedOpEnumToNcclRedOp(comm::NcclRedOpEnum::ncclSum)));
-
-    return lowerNcclInPlaceCollective(op, scratch, redop, adaptor.getComm(),
-                                      "ncclAllReduce", type_nccl_redop,
-                                      rewriter);
+    return lowerNcclCollective(op, scratch, /*recvbuff=*/nullptr,
+                               comm::NcclRedOpEnum::ncclSum, /*root=*/nullptr,
+                               adaptor.getComm(), "ncclAllReduce", rewriter);
   }
 };
 
@@ -2605,15 +2807,17 @@ struct LowerCommToJITPass
                  LowerCommMpiIsendOpToJIT, LowerCommMpiRecvOpToJIT,
                  LowerCommMpiIrecvOpToJIT, LowerCommMpiWaitOpToJIT,
                  LowerCommMpiWaitallOpToJIT, LowerCommMpiAllreduceOpToJIT,
-                 LowerCommMpiBcastOpToJIT>(converter, context);
+                 LowerCommMpiReduceOpToJIT, LowerCommMpiBcastOpToJIT>(converter,
+                                                                      context);
 
     // TODO enable LowerCommNcclBarrierOpToJIT once tested
-    patterns.add<LowerCommNcclGetCommWorldOpToJIT, LowerCommNcclGroupOpToJIT,
-                 LowerCommNcclCommUserRankOpToJIT,
-                 LowerCommNcclCommCountOpToJIT, LowerCommNcclSendOpToJIT,
-                 LowerCommNcclRecvOpToJIT, LowerCommNcclAllReduceOpToJIT,
-                 LowerCommNcclBroadcastOpToJIT, LowerCommNcclBarrierOpToJIT>(
-        converter, context);
+    patterns
+        .add<LowerCommNcclGetCommWorldOpToJIT, LowerCommNcclGroupOpToJIT,
+             LowerCommNcclCommUserRankOpToJIT, LowerCommNcclCommCountOpToJIT,
+             LowerCommNcclSendOpToJIT, LowerCommNcclRecvOpToJIT,
+             LowerCommNcclAllReduceOpToJIT, LowerCommNcclReduceOpToJIT,
+             LowerCommNcclBroadcastOpToJIT, LowerCommNcclBarrierOpToJIT>(
+            converter, context);
 
     if (failed(applyPartialConversion(getOperation(), target,
                                       std::move(patterns))))

@@ -1,3 +1,4 @@
+#include <cstring>
 #include <string_view>
 #include <type_traits>
 
@@ -5,6 +6,7 @@
 #include "xla/ffi/api/ffi.h"
 #include "xla/ffi/ffi_api.h"
 
+#include "src/enzyme_ad/jax/NoCfiCall.h"
 #include "src/enzyme_ad/jax/Utils.h"
 
 // from LowerJIT
@@ -87,7 +89,7 @@ ffi::Error checkMpiError(const char *fname, const int err) {
   std::vector<char> cstr(mpi_max_error_string.value());
   int len;
 
-  fptr.value()(err, cstr.data(), &len);
+  noCfiCall(fptr.value(), err, cstr.data(), &len);
 
   std::string str(cstr.data(), len);
   return ffi::Error::InvalidArgument(
@@ -158,7 +160,7 @@ ffi::Error MpiCommRankImpl(MpiCommBuffer comm_ptr, Result<IntBuffer> rank_ptr) {
     return fptr.error();
 
   MPI_Comm comm = *reinterpret_cast<MPI_Comm *>(comm_ptr.typed_data());
-  int err = fptr.value()(comm, rank_ptr->typed_data());
+  int err = noCfiCall(fptr.value(), comm, rank_ptr->typed_data());
   return checkMpiError("MPI_Comm_rank", err);
 }
 
@@ -175,7 +177,7 @@ ffi::Error MpiCommSizeImpl(MpiCommBuffer comm_ptr, Result<IntBuffer> size_ptr) {
     return fptr.error();
 
   MPI_Comm comm = *reinterpret_cast<MPI_Comm *>(comm_ptr.typed_data());
-  int err = fptr.value()(comm, size_ptr->typed_data());
+  int err = noCfiCall(fptr.value(), comm, size_ptr->typed_data());
   return checkMpiError("MPI_Comm_size", err);
 }
 
@@ -197,7 +199,7 @@ ffi::Error MpiCommSplitImpl(MpiCommBuffer comm_ptr, IntBuffer color_ptr,
   int color = *color_ptr.typed_data();
   int key = *key_ptr.typed_data();
   MPI_Comm *newcomm = reinterpret_cast<MPI_Comm *>(newcomm_ptr->typed_data());
-  int err = fptr.value()(comm, color, key, newcomm);
+  int err = noCfiCall(fptr.value(), comm, color, key, newcomm);
   return checkMpiError("MPI_Comm_split", err);
 }
 
@@ -215,7 +217,7 @@ ffi::Error MpiBarrierImpl(MpiCommBuffer comm_ptr) {
     return fptr.error();
 
   MPI_Comm comm = *reinterpret_cast<MPI_Comm *>(comm_ptr.typed_data());
-  int err = fptr.value()(comm);
+  int err = noCfiCall(fptr.value(), comm);
   return checkMpiError("MPI_Barrier", err);
 }
 
@@ -236,8 +238,8 @@ ffi::Error MpiSendImpl(ffi::AnyBuffer buf, IntBuffer dest_ptr,
   if (datatype.has_error())
     return datatype.error();
 
-  int err = fptr.value()(buf.untyped_data(), count, datatype.value(), dest, tag,
-                         comm);
+  int err = noCfiCall(fptr.value(), buf.untyped_data(), count,
+                          datatype.value(), dest, tag, comm);
   return checkMpiError("MPI_Send", err);
 }
 
@@ -266,8 +268,8 @@ ffi::Error MpiIsendImpl(ffi::AnyBuffer buf, IntBuffer dest_ptr,
   int count = buf.element_count();
   MPI_Request *request =
       reinterpret_cast<MPI_Request *>(request_ptr->typed_data());
-  int err = fptr.value()(buf.untyped_data(), count, datatype.value(), dest, tag,
-                         comm, request);
+  int err = noCfiCall(fptr.value(), buf.untyped_data(), count,
+                          datatype.value(), dest, tag, comm, request);
   return checkMpiError("MPI_Isend", err);
 }
 
@@ -303,8 +305,9 @@ ffi::Error MpiRecvImpl(IntBuffer source_ptr, IntBuffer tag_ptr,
       lookupSymbolOrXlaError<MPI_Status *>("MPI_STATUS_IGNORE");
   if (!mpi_status_ignore)
     return mpi_status_ignore.error();
-  int err = fptr.value()(buf->untyped_data(), count, datatype.value(), source,
-                         tag, comm, mpi_status_ignore.value());
+  int err = noCfiCall(fptr.value(), buf->untyped_data(), count,
+                          datatype.value(), source, tag, comm,
+                          mpi_status_ignore.value());
   return checkMpiError("MPI_Recv", err);
 }
 
@@ -334,8 +337,8 @@ ffi::Error MpiIrecvImpl(IntBuffer source_ptr, IntBuffer tag_ptr,
   int count = buf->element_count();
   MPI_Request *request =
       reinterpret_cast<MPI_Request *>(request_ptr->typed_data());
-  int err = fptr.value()(buf->untyped_data(), count, datatype.value(), source,
-                         tag, comm, request);
+  int err = noCfiCall(fptr.value(), buf->untyped_data(), count,
+                          datatype.value(), source, tag, comm, request);
   return checkMpiError("MPI_Irecv", err);
 }
 
@@ -368,7 +371,7 @@ ffi::Error MpiWaitImpl(MpiRequestBuffer request_ptr,
   if (!mpi_status_ignore)
     return mpi_status_ignore.error();
 
-  int err = fptr.value()(request, mpi_status_ignore.value());
+  int err = noCfiCall(fptr.value(), request, mpi_status_ignore.value());
   return checkMpiError("MPI_Wait", err);
 }
 
@@ -412,8 +415,8 @@ ffi::Error MpiWaitallImpl(ffi::RemainingArgs requests, ffi::RemainingRets dones
   if (!mpi_statuses_ignore)
     return mpi_statuses_ignore.error();
 
-  int err =
-      fptr.value()(count, request_vector.data(), mpi_statuses_ignore.value());
+  int err = noCfiCall(fptr.value(), count, request_vector.data(),
+                          mpi_statuses_ignore.value());
   auto error = checkMpiError("MPI_Waitall", err);
   if (error.failure())
     return error;
@@ -474,8 +477,9 @@ ffi::Error MpiAllreduceImpl(ffi::AnyBuffer sendbuf, std::string_view op_str,
     return op.error();
 
   int count = sendbuf.element_count();
-  int err = fptr.value()(sendbuf.untyped_data(), recvbuf->untyped_data(), count,
-                         datatype.value(), op.value(), comm);
+  int err = noCfiCall(fptr.value(), sendbuf.untyped_data(),
+                          recvbuf->untyped_data(), count, datatype.value(),
+                          op.value(), comm);
   return checkMpiError("MPI_Allreduce", err);
 }
 
@@ -483,6 +487,57 @@ XLA_FFI_DEFINE_HANDLER(MpiAllreduceFfi, MpiAllreduceImpl,
                        xla::ffi::Ffi::Bind()
                            .Arg<ffi::AnyBuffer>()        // sendbuf
                            .Attr<std::string_view>("op") // op
+                           .Arg<MpiCommBuffer>()         // comm
+                           .Ret<ffi::AnyBuffer>()        // recvbuf
+);
+
+ffi::Error MpiReduceImpl(ffi::AnyBuffer sendbuf, std::string_view op_str,
+                         IntBuffer root_ptr, MpiCommBuffer comm_ptr,
+                         Result<ffi::AnyBuffer> recvbuf) {
+  if (recvbuf->element_count() < sendbuf.element_count()) {
+    return ffi::Error::InvalidArgument(
+        absl::StrFormat("MPI_Reduce: recvbuf size (%d) must be at least "
+                        "sendbuf size (%d)",
+                        recvbuf->element_count(), sendbuf.element_count()));
+  }
+  if (sendbuf.element_type() != recvbuf->element_type()) {
+    std::ostringstream oss_send, oss_recv;
+    oss_send << sendbuf.element_type();
+    oss_recv << recvbuf->element_type();
+    return ffi::Error::InvalidArgument(absl::StrFormat(
+        "MPI_Reduce: sendbuf type (%s) must match recvbuf type (%s)",
+        oss_send.str(), oss_recv.str()));
+  }
+  MPI_Comm comm = *reinterpret_cast<MPI_Comm *>(comm_ptr.typed_data());
+  auto datatype = convertPrimitiveTypeToMpiDatatype(sendbuf.element_type());
+  if (datatype.has_error())
+    return datatype.error();
+
+  auto fptr = lookupSymbolOrXlaError<decltype(MPI_Reduce) *>("MPI_Reduce");
+  if (!fptr)
+    return fptr.error();
+
+  auto op = lookupSymbolOrXlaError<MPI_Op>(op_str.data());
+  if (!op)
+    return op.error();
+
+  // `MPI_Reduce` only writes `recvbuf` on `root`, so zero it for the other
+  // ranks
+  std::memset(recvbuf->untyped_data(), 0, recvbuf->size_bytes());
+
+  int root = *root_ptr.typed_data();
+  int count = sendbuf.element_count();
+  int err =
+      noCfiCall(fptr.value(), sendbuf.untyped_data(), recvbuf->untyped_data(),
+                count, datatype.value(), op.value(), root, comm);
+  return checkMpiError("MPI_Reduce", err);
+}
+
+XLA_FFI_DEFINE_HANDLER(MpiReduceFfi, MpiReduceImpl,
+                       xla::ffi::Ffi::Bind()
+                           .Arg<ffi::AnyBuffer>()        // sendbuf
+                           .Attr<std::string_view>("op") // op
+                           .Arg<IntBuffer>()             // root
                            .Arg<MpiCommBuffer>()         // comm
                            .Ret<ffi::AnyBuffer>()        // recvbuf
 );
@@ -500,8 +555,8 @@ ffi::Error MpiBcastImpl(ffi::AnyBuffer buf, IntBuffer root_ptr,
   }
   int root = *root_ptr.typed_data();
   int count = buf.element_count();
-  int err =
-      fptr.value()(buf.untyped_data(), count, datatype.value(), root, comm);
+  int err = noCfiCall(fptr.value(), buf.untyped_data(), count,
+                          datatype.value(), root, comm);
   return checkMpiError("MPI_Bcast", err);
 }
 
@@ -535,6 +590,8 @@ void registerEnzymeJaXXLAHostMPIFFI() {
                            MpiWaitallFfi);
   XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "MpiAllreduce", "Host",
                            MpiAllreduceFfi);
+  XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "MpiReduce", "Host",
+                           MpiReduceFfi);
   XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "MpiBcast", "Host",
                            MpiBcastFfi);
 }

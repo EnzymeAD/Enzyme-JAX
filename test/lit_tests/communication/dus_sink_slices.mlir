@@ -128,6 +128,30 @@ func.func @shared_intermediate(%a: tensor<20xf32> {sdy.sharding = #sdy.sharding<
 
 // -----
 
+// A narrow intermediate with another user that is computed from constants:
+// an iota costs the same where it is as a wider one does, so the other user
+// keeps it. A slice of the wide iota would be read across the two devices.
+sdy.mesh @mesh = <["x"=2]>
+func.func @shared_constant_intermediate(%base: tensor<16xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}, %a: tensor<16xi32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<16xi32>, tensor<13xi32>) {
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  %i = stablehlo.iota dim = 0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<13xi32>
+  %l = stablehlo.slice %a [1:14] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xi32>) -> tensor<13xi32>
+  %u = stablehlo.add %l, %i {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<13xi32>
+  %d = stablehlo.dynamic_update_slice %base, %u, %c1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xi32>, tensor<13xi32>, tensor<i32>) -> tensor<16xi32>
+  return %d, %i : tensor<16xi32>, tensor<13xi32>
+}
+
+// CHECK-LABEL: func.func @shared_constant_intermediate
+// CHECK-DAG: %[[I:.+]] = stablehlo.iota dim = 0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<13xi32>
+// CHECK-DAG: %[[IW:.+]] = stablehlo.iota dim = 0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<16xi32>
+// CHECK-DAG: %[[SHIFTED:.+]] = stablehlo.subtract %[[IW]], %{{.+}} {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<16xi32>
+// CHECK: %[[U:.+]] = stablehlo.add %arg1, %[[SHIFTED]]
+// CHECK-NEXT: %[[W:.+]] = stablehlo.slice %[[U]] [1:14]
+// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[W]]
+// CHECK-NEXT: return %[[D]], %[[I]]
+
+// -----
+
 // The wide computation already exists: it is reused rather than rebuilt.
 sdy.mesh @mesh = <["x"=2]>
 func.func @reuse_existing(%a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}, %b: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<16xf32>, tensor<16xf32>) {
@@ -448,6 +472,25 @@ func.func @pad_of_levels(%a: tensor<20x16xf32> {sdy.sharding = #sdy.sharding<@me
 
 // -----
 
+// A pad sharded differently from its operand, which is replicated: the mask
+// and the select that replace the pad take the pad's sharding, not that of
+// the operand.
+sdy.mesh @mesh = <["x"=2]>
+func.func @pad_replicated_operand(%a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> tensor<16xf32> {
+  %zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %s = stablehlo.slice %a [1:15] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}]>]>} : (tensor<16xf32>) -> tensor<14xf32>
+  %p = stablehlo.pad %s, %zero, low = [1], high = [1], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<14xf32>, tensor<f32>) -> tensor<16xf32>
+  return %p : tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @pad_replicated_operand
+// CHECK-NOT: stablehlo.pad
+// CHECK: stablehlo.iota dim = 0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>}
+// CHECK: %[[P:.+]] = stablehlo.select %{{.+}}, %arg0, %{{.+}} {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>}
+// CHECK-NEXT: return %[[P]]
+
+// -----
+
 // Two updates of the same window computed from the same shifted reads of
 // four levels of a field. The reads stay inside the field, so no widening
 // of it is needed, but their windows move: the four levels are taken first
@@ -503,3 +546,263 @@ module {
     return %r : tensor<50xf64>
   }
 }
+
+// -----
+
+// Widening a concatenation along the sharded dimension pads around narrow
+// boundary pieces with zero-margin constants rather than widening the boundary
+// pieces themselves (which would pad them and shift any inner DUS starts).
+sdy.mesh @mesh = <["y"=2]>
+func.func @concat_boundary_margins(
+    %dst: tensor<4x20xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}]>},
+    %mid: tensor<4x14xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}]>},
+    %src: tensor<4x14xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}]>},
+    %u: tensor<2x1xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}]>}) -> tensor<4x20xf32> {
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  %c2 = stablehlo.constant dense<2> : tensor<i32>
+  %b0 = stablehlo.slice %src [0:4, 0:1] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<4x14xf32>) -> tensor<4x1xf32>
+  %lo = stablehlo.dynamic_update_slice %b0, %u, %c1, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<4x1xf32>, tensor<2x1xf32>, tensor<i32>, tensor<i32>) -> tensor<4x1xf32>
+  %hi = stablehlo.slice %src [0:4, 13:14] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<4x14xf32>) -> tensor<4x1xf32>
+  %cat = stablehlo.concatenate %lo, %mid, %hi, dim = 1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<4x1xf32>, tensor<4x14xf32>, tensor<4x1xf32>) -> tensor<4x16xf32>
+  %res = stablehlo.dynamic_update_slice %dst, %cat, %c0, %c2 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<4x20xf32>, tensor<4x16xf32>, tensor<i32>, tensor<i32>) -> tensor<4x20xf32>
+  return %res : tensor<4x20xf32>
+}
+
+// CHECK-LABEL: func.func @concat_boundary_margins
+// CHECK-SAME: (%[[DST:.+]]: tensor<4x20xf32>{{.+}}, %[[MID:.+]]: tensor<4x14xf32>{{.+}}, %[[SRC:.+]]: tensor<4x14xf32>{{.+}}, %[[U:.+]]: tensor<2x1xf32>
+// CHECK-NOT: stablehlo.pad
+// CHECK: %[[Z:.+]] = stablehlo.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} dense<0.000000e+00> : tensor<4x2xf32>
+// CHECK: %[[LO:.+]] = stablehlo.dynamic_update_slice %{{.+}}, %[[U]], %{{.+}}, %{{.+}} {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<4x1xf32>, tensor<2x1xf32>, tensor<i32>, tensor<i32>) -> tensor<4x1xf32>
+// CHECK: %[[CAT:.+]] = stablehlo.concatenate %[[Z]], %[[LO]], %[[MID]], %{{.+}}, %[[Z]], dim = 1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<4x2xf32>, tensor<4x1xf32>, tensor<4x14xf32>, tensor<4x1xf32>, tensor<4x2xf32>) -> tensor<4x20xf32>
+// CHECK: %[[SL:.+]] = stablehlo.slice %[[CAT]] [0:4, 2:18]
+// CHECK: %[[RES:.+]] = stablehlo.dynamic_update_slice %[[DST]], %[[SL]]
+// CHECK: return %[[RES]]
+
+// -----
+
+// When the outer operand IS the largest operand of the concat, widen it
+// directly so its slice absorbs the margin without adding a zero constant.
+sdy.mesh @mesh = <["y"=2]>
+func.func @concat_largest_outer_widens(
+    %dst: tensor<4x20xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}]>},
+    %src: tensor<4x20xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}]>},
+    %hi: tensor<4x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"y"}]>}) -> tensor<4x20xf32> {
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %c2 = stablehlo.constant dense<2> : tensor<i32>
+  %sl = stablehlo.slice %src [0:4, 2:18] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<4x20xf32>) -> tensor<4x16xf32>
+  %cat = stablehlo.concatenate %sl, %hi, dim = 1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<4x16xf32>, tensor<4x2xf32>) -> tensor<4x18xf32>
+  %res = stablehlo.dynamic_update_slice %dst, %cat, %c0, %c2 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}]>]>} : (tensor<4x20xf32>, tensor<4x18xf32>, tensor<i32>, tensor<i32>) -> tensor<4x20xf32>
+  return %res : tensor<4x20xf32>
+}
+
+// CHECK-LABEL: func.func @concat_largest_outer_widens
+// CHECK-SAME: (%[[DST:.+]]: tensor<4x20xf32>{{.+}}, %[[SRC:.+]]: tensor<4x20xf32>{{.+}}, %[[HI:.+]]: tensor<4x2xf32>
+// CHECK: %[[WS:.+]] = stablehlo.slice %[[SRC]] [0:4, 0:18]
+// CHECK: %[[CAT:.+]] = stablehlo.concatenate %[[WS]], %[[HI]], dim = 1
+// CHECK: %[[SL:.+]] = stablehlo.slice %[[CAT]] [0:4, 2:20]
+// CHECK: %[[RES:.+]] = stablehlo.dynamic_update_slice %[[DST]], %[[SL]]
+// CHECK: return %[[RES]]
+
+// -----
+
+// The field is an argument of a while that carries no sharding itself: the
+// argument takes the sharding of the operand it is initialized from, so the
+// shifted read still moves down to the DUS and the rotation is sharded.
+sdy.mesh @mesh = <["x"=2]>
+func.func @while_argument(%a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<16xf32> {
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  %res:2 = stablehlo.while(%i = %c0, %it = %a) : tensor<i32>, tensor<16xf32>
+    cond {
+      %cond = stablehlo.compare LT, %i, %c1 : (tensor<i32>, tensor<i32>) -> tensor<i1>
+      stablehlo.return %cond : tensor<i1>
+    } do {
+      %ni = stablehlo.add %i, %c1 : tensor<i32>
+      %s = stablehlo.slice %it [1:16] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<15xf32>
+      %u = stablehlo.negate %s {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<15xf32>
+      %d = stablehlo.dynamic_update_slice %it, %u, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>, tensor<15xf32>, tensor<i32>) -> tensor<16xf32>
+      stablehlo.return %ni, %d : tensor<i32>, tensor<16xf32>
+    }
+  return %res#1 : tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @while_argument
+// CHECK: stablehlo.while(%{{.+}} = %{{.+}}, %[[IT:.+]] = %arg0)
+// CHECK: do {
+// CHECK: %[[ROT:.+]] = "enzymexla.rotate"(%[[IT]]) <{amount = 1 : i32, dimension = 0 : i32}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<16xf32>
+// CHECK: %[[NEG:.+]] = stablehlo.negate %[[ROT]] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<16xf32>
+// CHECK: %[[W:.+]] = stablehlo.slice %[[NEG]] [0:15]
+// CHECK: stablehlo.dynamic_update_slice %[[IT]], %[[W]]
+
+// -----
+
+// The padding of this pad is never read: the updates that follow write all of
+// it, along both sharded dimensions. The wide value stands for the pad as it
+// is, without the mask and the select against the padding value.
+sdy.mesh @mesh = <["x"=2, "y"=2]>
+func.func @pad_overwritten_along_both_dimensions(
+    %a: tensor<16x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+    %b: tensor<16x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+    %xlo: tensor<2x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+    %xhi: tensor<2x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+    %ylo: tensor<16x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+    %yhi: tensor<16x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>})
+    -> tensor<16x16xf32> {
+  %zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %c14 = stablehlo.constant dense<14> : tensor<i32>
+  %la = stablehlo.slice %a [2:14, 2:14] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<16x16xf32>) -> tensor<12x12xf32>
+  %lb = stablehlo.slice %b [2:14, 2:14] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<16x16xf32>) -> tensor<12x12xf32>
+  %s = stablehlo.add %la, %lb {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : tensor<12x12xf32>
+  %p = stablehlo.pad %s, %zero, low = [2, 2], high = [2, 2], interior = [0, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<12x12xf32>, tensor<f32>) -> tensor<16x16xf32>
+  %d0 = stablehlo.dynamic_update_slice %p, %xlo, %c0, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<16x16xf32>, tensor<2x16xf32>, tensor<i32>, tensor<i32>) -> tensor<16x16xf32>
+  %d1 = stablehlo.dynamic_update_slice %d0, %xhi, %c14, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<16x16xf32>, tensor<2x16xf32>, tensor<i32>, tensor<i32>) -> tensor<16x16xf32>
+  %d2 = stablehlo.dynamic_update_slice %d1, %ylo, %c0, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<16x16xf32>, tensor<16x2xf32>, tensor<i32>, tensor<i32>) -> tensor<16x16xf32>
+  %d3 = stablehlo.dynamic_update_slice %d2, %yhi, %c0, %c14 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<16x16xf32>, tensor<16x2xf32>, tensor<i32>, tensor<i32>) -> tensor<16x16xf32>
+  return %d3 : tensor<16x16xf32>
+}
+
+// CHECK-LABEL: func.func @pad_overwritten_along_both_dimensions
+// CHECK-NOT: stablehlo.pad
+// CHECK: %[[ADD:.+]] = stablehlo.add %arg0, %arg1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : tensor<16x16xf32>
+// CHECK-NEXT: %[[D0:.+]] = stablehlo.dynamic_update_slice %[[ADD]], %arg2
+// CHECK-NEXT: %[[D1:.+]] = stablehlo.dynamic_update_slice %[[D0]], %arg3
+// CHECK-NEXT: %[[D2:.+]] = stablehlo.dynamic_update_slice %[[D1]], %arg4
+// CHECK-NEXT: %[[D3:.+]] = stablehlo.dynamic_update_slice %[[D2]], %arg5
+// CHECK-NEXT: return %[[D3]]
+
+// -----
+
+// The two updates leave [2, 4) and [12, 14) of the padding in place: the
+// select stays.
+sdy.mesh @mesh = <["x"=2]>
+func.func @pad_partly_overwritten(
+    %a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %lo: tensor<2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %hi: tensor<2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>})
+    -> tensor<16xf32> {
+  %zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %c14 = stablehlo.constant dense<14> : tensor<i32>
+  %la = stablehlo.slice %a [4:12] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<8xf32>
+  %s = stablehlo.negate %la {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<8xf32>
+  %p = stablehlo.pad %s, %zero, low = [4], high = [4], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<8xf32>, tensor<f32>) -> tensor<16xf32>
+  %d0 = stablehlo.dynamic_update_slice %p, %lo, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>, tensor<2xf32>, tensor<i32>) -> tensor<16xf32>
+  %d1 = stablehlo.dynamic_update_slice %d0, %hi, %c14 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>, tensor<2xf32>, tensor<i32>) -> tensor<16xf32>
+  return %d1 : tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @pad_partly_overwritten
+// CHECK: %[[NEG:.+]] = stablehlo.negate %arg0
+// CHECK: %[[SEL:.+]] = stablehlo.select %{{.+}}, %[[NEG]], %{{.+}}
+// CHECK: %[[D0:.+]] = stablehlo.dynamic_update_slice %[[SEL]], %arg1
+// CHECK: stablehlo.dynamic_update_slice %[[D0]], %arg2
+
+// -----
+
+// Along the first dimension the padding is overwritten. Along the second one
+// it is not: the update at its low end covers half of the first dimension
+// only, which leaves the rest of that padding to be read. The select stays.
+sdy.mesh @mesh = <["x"=2, "y"=2]>
+func.func @pad_overwritten_along_one_dimension(
+    %a: tensor<16x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+    %xlo: tensor<2x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+    %xhi: tensor<2x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+    %ylo: tensor<8x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>},
+    %yhi: tensor<16x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>})
+    -> tensor<16x16xf32> {
+  %zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %c14 = stablehlo.constant dense<14> : tensor<i32>
+  %la = stablehlo.slice %a [2:14, 2:14] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<16x16xf32>) -> tensor<12x12xf32>
+  %s = stablehlo.negate %la {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : tensor<12x12xf32>
+  %p = stablehlo.pad %s, %zero, low = [2, 2], high = [2, 2], interior = [0, 0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<12x12xf32>, tensor<f32>) -> tensor<16x16xf32>
+  %d0 = stablehlo.dynamic_update_slice %p, %xlo, %c0, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<16x16xf32>, tensor<2x16xf32>, tensor<i32>, tensor<i32>) -> tensor<16x16xf32>
+  %d1 = stablehlo.dynamic_update_slice %d0, %xhi, %c14, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<16x16xf32>, tensor<2x16xf32>, tensor<i32>, tensor<i32>) -> tensor<16x16xf32>
+  %d2 = stablehlo.dynamic_update_slice %d1, %ylo, %c0, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<16x16xf32>, tensor<8x2xf32>, tensor<i32>, tensor<i32>) -> tensor<16x16xf32>
+  %d3 = stablehlo.dynamic_update_slice %d2, %yhi, %c0, %c14 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {"y"}]>]>} : (tensor<16x16xf32>, tensor<16x2xf32>, tensor<i32>, tensor<i32>) -> tensor<16x16xf32>
+  return %d3 : tensor<16x16xf32>
+}
+
+// CHECK-LABEL: func.func @pad_overwritten_along_one_dimension
+// CHECK: %[[NEG:.+]] = stablehlo.negate %arg0
+// CHECK: %[[SEL:.+]] = stablehlo.select %{{.+}}, %[[NEG]], %{{.+}}
+// CHECK: stablehlo.dynamic_update_slice %[[SEL]], %arg1
+
+// -----
+
+// The pad has a reader besides the updates that overwrite its padding: the
+// select stays.
+sdy.mesh @mesh = <["x"=2]>
+func.func @pad_overwritten_with_another_reader(
+    %a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %lo: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %hi: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>})
+    -> (tensor<16xf32>, tensor<16xf32>) {
+  %zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %c12 = stablehlo.constant dense<12> : tensor<i32>
+  %la = stablehlo.slice %a [4:12] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<8xf32>
+  %s = stablehlo.negate %la {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<8xf32>
+  %p = stablehlo.pad %s, %zero, low = [4], high = [4], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<8xf32>, tensor<f32>) -> tensor<16xf32>
+  %q = stablehlo.abs %p {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<16xf32>
+  %d0 = stablehlo.dynamic_update_slice %p, %lo, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>, tensor<4xf32>, tensor<i32>) -> tensor<16xf32>
+  %d1 = stablehlo.dynamic_update_slice %d0, %hi, %c12 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>, tensor<4xf32>, tensor<i32>) -> tensor<16xf32>
+  return %d1, %q : tensor<16xf32>, tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @pad_overwritten_with_another_reader
+// CHECK: %[[NEG:.+]] = stablehlo.negate %arg0
+// CHECK: %[[SEL:.+]] = stablehlo.select %{{.+}}, %[[NEG]], %{{.+}}
+// CHECK: stablehlo.abs %[[SEL]]
+// CHECK: stablehlo.dynamic_update_slice %[[SEL]], %arg1
+
+// -----
+
+// The pad is what an update writes, not what it writes into: its padding is
+// read, and the select stays.
+sdy.mesh @mesh = <["x"=2]>
+func.func @pad_written_by_an_update(
+    %a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %base: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>})
+    -> tensor<16xf32> {
+  %zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %la = stablehlo.slice %a [4:12] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<8xf32>
+  %s = stablehlo.negate %la {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<8xf32>
+  %p = stablehlo.pad %s, %zero, low = [4], high = [4], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<8xf32>, tensor<f32>) -> tensor<16xf32>
+  %d = stablehlo.dynamic_update_slice %base, %p, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>, tensor<16xf32>, tensor<i32>) -> tensor<16xf32>
+  return %d : tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @pad_written_by_an_update
+// CHECK: %[[NEG:.+]] = stablehlo.negate %arg0
+// CHECK: %[[SEL:.+]] = stablehlo.select %{{.+}}, %[[NEG]], %{{.+}}
+// CHECK: stablehlo.dynamic_update_slice %arg1, %[[SEL]]
+
+// -----
+
+// The wide value is replicated and the pad is sharded: the select, which takes
+// the pad's sharding, stays to stand for it.
+sdy.mesh @mesh = <["x"=2]>
+func.func @pad_overwritten_of_another_sharding(
+    %a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>},
+    %lo: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %hi: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>})
+    -> tensor<16xf32> {
+  %zero = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %c12 = stablehlo.constant dense<12> : tensor<i32>
+  %la = stablehlo.slice %a [4:12] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}]>]>} : (tensor<16xf32>) -> tensor<8xf32>
+  %s = stablehlo.negate %la {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}]>]>} : tensor<8xf32>
+  %p = stablehlo.pad %s, %zero, low = [4], high = [4], interior = [0] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<8xf32>, tensor<f32>) -> tensor<16xf32>
+  %d0 = stablehlo.dynamic_update_slice %p, %lo, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>, tensor<4xf32>, tensor<i32>) -> tensor<16xf32>
+  %d1 = stablehlo.dynamic_update_slice %d0, %hi, %c12 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>, tensor<4xf32>, tensor<i32>) -> tensor<16xf32>
+  return %d1 : tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @pad_overwritten_of_another_sharding
+// CHECK: %[[NEG:.+]] = stablehlo.negate %arg0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}]>]>}
+// CHECK: %[[SEL:.+]] = stablehlo.select %{{.+}}, %[[NEG]], %{{.+}} {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>}
+// CHECK: stablehlo.dynamic_update_slice %[[SEL]], %arg1

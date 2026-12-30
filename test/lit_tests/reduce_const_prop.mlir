@@ -280,3 +280,47 @@ func.func @max_of_large_splats() -> (tensor<i64>, tensor<1048576xi64>) {
 // CHECK-NEXT:    %1 = stablehlo.maximum %c, %c_0 : tensor<i64>
 // CHECK-NEXT:    return %1, %0 : tensor<i64>, tensor<1048576xi64>
 // CHECK-NEXT:  }
+
+// A pad of a constant is evaluated: the negative low edge crops the 9s, and
+// the padding value 3 lies between the remaining elements and after them.
+func.func @max_of_constant_pad() -> tensor<2xi64> {
+  %a = stablehlo.constant dense<[[9, 1, 2], [9, 5, 4]]> : tensor<2x3xi64>
+  %v = stablehlo.constant dense<3> : tensor<i64>
+  %init = stablehlo.constant dense<0> : tensor<i64>
+  %p = stablehlo.pad %a, %v, low = [0, -1], high = [0, 1], interior = [0, 1] : (tensor<2x3xi64>, tensor<i64>) -> tensor<2x5xi64>
+  %0 = stablehlo.reduce(%p init: %init) applies stablehlo.maximum across dimensions = [1] : (tensor<2x5xi64>, tensor<i64>) -> tensor<2xi64>
+  return %0 : tensor<2xi64>
+}
+
+// CHECK:  func.func @max_of_constant_pad() -> tensor<2xi64> {
+// CHECK-NEXT:    %c = stablehlo.constant dense<[3, 5]> : tensor<2xi64>
+// CHECK-NEXT:    %c_0 = stablehlo.constant dense<0> : tensor<2xi64>
+// CHECK-NEXT:    %0 = stablehlo.maximum %c_0, %c : tensor<2xi64>
+// CHECK-NEXT:    return %0 : tensor<2xi64>
+// CHECK-NEXT:  }
+
+// A same-width integer bitcast keeps a splat as one element, so a large
+// constant expression through unsigned arithmetic still folds:
+// ((2^64 - 1) mod 8) = 7.
+func.func @max_of_bitcast_splat() -> (tensor<i64>, tensor<1048576xi64>) {
+  %a = stablehlo.constant dense<-1> : tensor<1048576xi64>
+  %u = stablehlo.bitcast_convert %a : (tensor<1048576xi64>) -> tensor<1048576xui64>
+  %e = stablehlo.constant dense<8> : tensor<1048576xui64>
+  %r = stablehlo.remainder %u, %e : tensor<1048576xui64>
+  %s = stablehlo.bitcast_convert %r : (tensor<1048576xui64>) -> tensor<1048576xi64>
+  %init = stablehlo.constant dense<0> : tensor<i64>
+  %0 = stablehlo.reduce(%s init: %init) applies stablehlo.maximum across dimensions = [0] : (tensor<1048576xi64>, tensor<i64>) -> tensor<i64>
+  return %0, %s : tensor<i64>, tensor<1048576xi64>
+}
+
+// CHECK:  func.func @max_of_bitcast_splat() -> (tensor<i64>, tensor<1048576xi64>) {
+// CHECK-NEXT:    %c = stablehlo.constant dense<0> : tensor<i64>
+// CHECK-NEXT:    %c_0 = stablehlo.constant dense<7> : tensor<i64>
+// CHECK-NEXT:    %c_1 = stablehlo.constant dense<8> : tensor<1048576xui64>
+// CHECK-NEXT:    %c_2 = stablehlo.constant dense<-1> : tensor<1048576xi64>
+// CHECK-NEXT:    %0 = stablehlo.bitcast_convert %c_2 : (tensor<1048576xi64>) -> tensor<1048576xui64>
+// CHECK-NEXT:    %1 = stablehlo.remainder %0, %c_1 : tensor<1048576xui64>
+// CHECK-NEXT:    %2 = stablehlo.bitcast_convert %1 : (tensor<1048576xui64>) -> tensor<1048576xi64>
+// CHECK-NEXT:    %3 = stablehlo.maximum %c, %c_0 : tensor<i64>
+// CHECK-NEXT:    return %3, %2 : tensor<i64>, tensor<1048576xi64>
+// CHECK-NEXT:  }

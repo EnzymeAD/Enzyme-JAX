@@ -112,10 +112,13 @@ struct LowerTritonPass
 
     SmallVector<TritonKernelInfo> tritonKernels;
     SymbolTableCollection symbolTable;
-    symbolTable.getSymbolTable(modOp);
     modOp->walk([&](triton_ext::TritonCallOp op) {
       collectTritonKernels(tritonKernels, symbolTable, op);
     });
+    if (tritonKernels.empty()) {
+      markAllAnalysesPreserved();
+      return;
+    }
 
     llvm::SetVector<triton_ext::TritonModuleOp> modulesToErase;
     OpBuilder builder(modOp.getContext());

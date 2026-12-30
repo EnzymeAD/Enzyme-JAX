@@ -23,38 +23,60 @@ func.func private @par6(%arg0: memref<1x104x194xf64, 1>) {
   affine.parallel (%arg1) = (0) to (180) {
     %0 = affine.load %arg0[0, 7, %arg1 + 7] : memref<1x104x194xf64, 1>
     affine.store %0, %arg0[0, 6, %arg1 + 7] : memref<1x104x194xf64, 1>
-    // CHECK: %[[if:.+]]:9 = affine.if
-    // CHECK: %[[v0:.+]] = affine.load
-    // CHECK: %[[v1:.+]] = affine.load
-    // CHECK: %[[v2:.+]] = affine.load
-    // CHECK: %[[v3:.+]] = affine.load
-    // CHECK: %[[v4:.+]] = affine.load
-    // CHECK: %[[v5:.+]] = affine.load
-    // CHECK: %[[v6:.+]] = affine.load
-    // CHECK: %[[v7:.+]] = affine.load
+    // CHECK: %[[if:.+]]:2 = affine.if
+    // CHECK: %[[v0:.+]] = affine.load %arg0[0, 95, -%arg1 + 187]
     %1:2 = affine.if #set(%arg1) -> (i64, i64) {
       affine.yield %c-1_i64, %c182_i64 : i64, i64
     // CHECK: else
-    // CHECK: %[[e0:.+]] = affine.load
-    // CHECK: %[[e1:.+]] = affine.load
-    // CHECK: %[[e2:.+]] = affine.load
-    // CHECK: %[[e3:.+]] = affine.load
-    // CHECK: %[[e4:.+]] = affine.load
-    // CHECK: %[[e5:.+]] = affine.load
-    // CHECK: %[[e6:.+]] = affine.load
-    // CHECK: %[[e7:.+]] = affine.load
+    // CHECK: %[[e0:.+]] = affine.load %arg0[0, 95, 7]
     } else {
       affine.yield %c1_i64, %c2_i64 : i64, i64
     }
     // CHECK-NOT: memref.load
-    // CHECK: arith.mulf %{{.*}}, %[[if]]#8
-    // CHECK: arith.mulf %{{.*}}, %[[if]]#7
-    // CHECK: arith.mulf %{{.*}}, %[[if]]#6
-    // CHECK: arith.mulf %{{.*}}, %[[if]]#5
-    // CHECK: arith.mulf %{{.*}}, %[[if]]#4
-    // CHECK: arith.mulf %{{.*}}, %[[if]]#3
-    // CHECK: arith.mulf %{{.*}}, %[[if]]#2
-    // CHECK: arith.mulf %{{.*}}, %[[if]]#1
+    // CHECK: %[[s:.+]] = arith.sitofp %[[if]]#0
+    // CHECK: %[[m0:.+]] = arith.mulf %[[s]], %[[if]]#1
+    // CHECK: affine.store %[[m0]], %arg0[0, 97, %arg1 + 7]
+    // CHECK: %[[r1:.+]] = affine.if
+    // CHECK: affine.load %arg0[0, 94, -%arg1 + 187]
+    // CHECK: else
+    // CHECK: affine.load %arg0[0, 94, 7]
+    // CHECK: %[[m1:.+]] = arith.mulf %[[s]], %[[r1]]
+    // CHECK: affine.store %[[m1]], %arg0[0, 98, %arg1 + 7]
+    // CHECK: %[[r2:.+]] = affine.if
+    // CHECK: affine.load %arg0[0, 93, -%arg1 + 187]
+    // CHECK: else
+    // CHECK: affine.load %arg0[0, 93, 7]
+    // CHECK: %[[m2:.+]] = arith.mulf %[[s]], %[[r2]]
+    // CHECK: affine.store %[[m2]], %arg0[0, 99, %arg1 + 7]
+    // CHECK: %[[r3:.+]] = affine.if
+    // CHECK: affine.load %arg0[0, 92, -%arg1 + 187]
+    // CHECK: else
+    // CHECK: affine.load %arg0[0, 92, 7]
+    // CHECK: %[[m3:.+]] = arith.mulf %[[s]], %[[r3]]
+    // CHECK: affine.store %[[m3]], %arg0[0, 100, %arg1 + 7]
+    // CHECK: %[[r4:.+]] = affine.if
+    // CHECK: affine.load %arg0[0, 91, -%arg1 + 187]
+    // CHECK: else
+    // CHECK: affine.load %arg0[0, 91, 7]
+    // CHECK: %[[m4:.+]] = arith.mulf %[[s]], %[[r4]]
+    // CHECK: affine.store %[[m4]], %arg0[0, 101, %arg1 + 7]
+    // CHECK: %[[r5:.+]] = affine.if
+    // CHECK: affine.load %arg0[0, 90, -%arg1 + 187]
+    // CHECK: else
+    // CHECK: affine.load %arg0[0, 90, 7]
+    // CHECK: %[[m5:.+]] = arith.mulf %[[s]], %[[r5]]
+    // CHECK: affine.store %[[m5]], %arg0[0, 102, %arg1 + 7]
+    // CHECK: %[[r6:.+]] = affine.if
+    // CHECK: affine.load %arg0[0, 89, -%arg1 + 187]
+    // CHECK: else
+    // CHECK: affine.load %arg0[0, 89, 7]
+    // CHECK: %[[m6:.+]] = arith.mulf %[[s]], %[[r6]]
+    // CHECK: affine.store %[[m6]], %arg0[0, 103, %arg1 + 7]
+    // CHECK: %[[r7:.+]] = affine.if
+    // CHECK: affine.load %arg0[0, 96, -%arg1 + 187]
+    // CHECK: else
+    // CHECK: affine.load %arg0[0, 96, 7]
+    // CHECK: arith.mulf %[[s]], %[[r7]]
     %2 = arith.sitofp %1#0 : i64 to f64
     %3 = arith.index_cast %1#1 : i64 to index
     %4 = affine.apply #map1(%arg1)

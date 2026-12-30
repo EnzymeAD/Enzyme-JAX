@@ -5,11 +5,14 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
+#include "Enzyme/MLIR/Dialect/Ops.h"
+#include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/GPU/Transforms/Passes.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
@@ -31,8 +34,10 @@
 // #include "enzymexla/Passes/Passes.h"
 // #include "enzymexla/Passes/Utils.h"
 #include "src/enzyme_ad/jax/Utils.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallSet.h"
+#include "llvm/ADT/TypeSwitch.h"
 
 #include "mlir/Dialect/Async/IR/Async.h"
 
@@ -220,10 +225,9 @@ void insertReturn(PatternRewriter &rewriter, LLVM::LLVMFuncOp f) {
                          std::vector<Value>{});
 }
 
-scf::ParallelOp
-getDirectlyNestedSingleParallel_(const char *PATTERN, Block *block,
-                                 bool allowAllocas = false,
-                                 bool allowIndexComputation = false) {
+scf::ParallelOp getDirectlyNestedSingleParallel_(
+    const char *PATTERN, Block *block, bool allowAllocas = false,
+    bool allowIndexComputation = false, bool allowAccumulations = false) {
   auto it = block->begin();
   while ((allowAllocas && isa<memref::AllocaOp>(&*it)) ||
          (allowIndexComputation && isa<arith::ArithDialect>(it->getDialect())))
@@ -233,6 +237,19 @@ getDirectlyNestedSingleParallel_(const char *PATTERN, Block *block,
   if (!pop) {
     LLVM_DEBUG(DBGS() << "[pop-to-launch] need directly nested parallelop\n");
     return nullptr;
+  }
+  // The atomics that accumulate the reductions of the parallel op, and the
+  // computation of their indices, where the caller handles them (see
+  // isBlockReducible).
+  if (allowAccumulations && pop.getNumResults() != 0) {
+    while (true) {
+      auto rmw = dyn_cast<enzyme::AtomicRMWOp>(&*it);
+      bool accumulates =
+          rmw && rmw.getValue().getDefiningOp() == pop.getOperation();
+      if (!accumulates && !isa<arith::ArithDialect>(it->getDialect()))
+        break;
+      it++;
+    }
   }
   if (block->getTerminator() != &*it) {
     LLVM_DEBUG(DBGS() << "[pop-to-launch] stray ops in block\n");
@@ -515,6 +532,510 @@ struct CreateParallelOps : public OpRewritePattern<enzymexla::GPUWrapperOp> {
   }
 };
 
+/// Returns the kind of atomic that combines values as the region of
+/// `reduce`'s `index`th reduction does: a single operation of the two block
+/// arguments whose result the region returns.
+static std::optional<arith::AtomicRMWKind>
+getReductionKind(scf::ReduceOp reduce, unsigned index) {
+  Block &block = reduce.getReductions()[index].front();
+  if (block.getNumArguments() != 2 || !llvm::hasNItems(block, 2))
+    return std::nullopt;
+  Operation *combiner = &block.front();
+  auto ret = dyn_cast<scf::ReduceReturnOp>(block.getTerminator());
+  if (!ret || ret.getResult() != combiner->getResult(0) ||
+      combiner->getNumOperands() != 2 ||
+      !llvm::is_contained(combiner->getOperands(), block.getArgument(0)) ||
+      !llvm::is_contained(combiner->getOperands(), block.getArgument(1)))
+    return std::nullopt;
+  return llvm::TypeSwitch<Operation *, std::optional<arith::AtomicRMWKind>>(
+             combiner)
+      .Case([](arith::AddFOp) { return arith::AtomicRMWKind::addf; })
+      .Case([](arith::AddIOp) { return arith::AtomicRMWKind::addi; })
+      .Case([](arith::MulFOp) { return arith::AtomicRMWKind::mulf; })
+      .Case([](arith::MulIOp) { return arith::AtomicRMWKind::muli; })
+      .Case([](arith::MaximumFOp) { return arith::AtomicRMWKind::maximumf; })
+      .Case([](arith::MinimumFOp) { return arith::AtomicRMWKind::minimumf; })
+      .Case([](arith::MaxNumFOp) { return arith::AtomicRMWKind::maxnumf; })
+      .Case([](arith::MinNumFOp) { return arith::AtomicRMWKind::minnumf; })
+      .Case([](arith::MaxSIOp) { return arith::AtomicRMWKind::maxs; })
+      .Case([](arith::MinSIOp) { return arith::AtomicRMWKind::mins; })
+      .Case([](arith::MaxUIOp) { return arith::AtomicRMWKind::maxu; })
+      .Case([](arith::MinUIOp) { return arith::AtomicRMWKind::minu; })
+      .Case([](arith::AndIOp) { return arith::AtomicRMWKind::andi; })
+      .Case([](arith::OrIOp) { return arith::AtomicRMWKind::ori; })
+      .Case([](arith::XOrIOp) { return arith::AtomicRMWKind::xori; })
+      .Default([](Operation *) { return std::nullopt; });
+}
+
+/// Returns true if `ordering` orders no memory access other than the atomic
+/// one.
+static bool isRelaxedOrdering(enzyme::Ordering ordering) {
+  return ordering == enzyme::Ordering::not_atomic ||
+         ordering == enzyme::Ordering::unordered ||
+         ordering == enzyme::Ordering::monotonic;
+}
+
+/// Returns the operation of gpu.all_reduce that combines values as an atomic
+/// of `kind` does.
+static std::optional<gpu::AllReduceOperation>
+getAllReduceOperation(arith::AtomicRMWKind kind) {
+  switch (kind) {
+  case arith::AtomicRMWKind::addf:
+  case arith::AtomicRMWKind::addi:
+    return gpu::AllReduceOperation::ADD;
+  case arith::AtomicRMWKind::mulf:
+  case arith::AtomicRMWKind::muli:
+    return gpu::AllReduceOperation::MUL;
+  case arith::AtomicRMWKind::maxs:
+    return gpu::AllReduceOperation::MAXSI;
+  case arith::AtomicRMWKind::mins:
+    return gpu::AllReduceOperation::MINSI;
+  case arith::AtomicRMWKind::maxu:
+    return gpu::AllReduceOperation::MAXUI;
+  case arith::AtomicRMWKind::minu:
+    return gpu::AllReduceOperation::MINUI;
+  case arith::AtomicRMWKind::maxnumf:
+    return gpu::AllReduceOperation::MAXNUMF;
+  case arith::AtomicRMWKind::minnumf:
+    return gpu::AllReduceOperation::MINNUMF;
+  case arith::AtomicRMWKind::maximumf:
+    return gpu::AllReduceOperation::MAXIMUMF;
+  case arith::AtomicRMWKind::minimumf:
+    return gpu::AllReduceOperation::MINIMUMF;
+  case arith::AtomicRMWKind::andi:
+    return gpu::AllReduceOperation::AND;
+  case arith::AtomicRMWKind::ori:
+    return gpu::AllReduceOperation::OR;
+  case arith::AtomicRMWKind::xori:
+    return gpu::AllReduceOperation::XOR;
+  default:
+    return std::nullopt;
+  }
+}
+
+/// Returns true if each used result of `pop`, the parallel loop of a wrapper
+/// or, if `nested`, one directly in the body of that loop, is only accumulated,
+/// by an atomic of the kind that reduces it from its identity, into memory that
+/// no other op touches between `pop` and that accumulation, and that the
+/// threads of a block can combine with gpu.all_reduce. Each block can then
+/// reduce its own iterations and accumulate that.
+static bool isBlockReducible(const char *PATTERN, scf::ParallelOp pop,
+                             bool nested = false) {
+  auto reduce = cast<scf::ReduceOp>(pop.getBody()->getTerminator());
+  SmallVector<Operation *> rmws;
+  for (auto [index, result] : llvm::enumerate(pop.getResults())) {
+    // A reduction nothing reads is dropped.
+    if (result.use_empty())
+      continue;
+    if (!result.hasOneUse()) {
+      LLVM_DEBUG(DBGS() << "reduction result has other uses\n");
+      return false;
+    }
+    auto rmw = dyn_cast<enzyme::AtomicRMWOp>(*result.getUsers().begin());
+    if (!rmw || rmw.getValue() != result ||
+        rmw->getBlock() != pop->getBlock() || !rmw.getResult().use_empty() ||
+        !isRelaxedOrdering(rmw.getOrdering())) {
+      LLVM_DEBUG(DBGS() << "reduction result is not only accumulated\n");
+      return false;
+    }
+
+    std::optional<arith::AtomicRMWKind> kind = getReductionKind(reduce, index);
+    if (!kind || *kind != rmw.getKind() || !getAllReduceOperation(*kind)) {
+      LLVM_DEBUG(DBGS() << "reduction does not combine as the atomic\n");
+      return false;
+    }
+
+    // A block reduces from the identity too; reducing from anything else
+    // would accumulate it once per block.
+    Operation *combiner = &reduce.getReductions()[index].front().front();
+    std::optional<TypedAttr> neutral = arith::getNeutralElement(combiner);
+    Attribute init;
+    if (!neutral ||
+        !matchPattern(pop.getInitVals()[index], m_Constant(&init)) ||
+        init != *neutral) {
+      LLVM_DEBUG(DBGS() << "reduction does not start from its identity\n");
+      return false;
+    }
+
+    // The accumulation moves into the grid loop: the memory it accesses must
+    // be known there.
+    for (Value v : rmw->getOperands()) {
+      if (v == result || (nested && v != rmw.getMemref()))
+        continue;
+      Operation *def = v.getDefiningOp();
+      if (def && def->getBlock() == pop->getBlock() &&
+          !def->isBeforeInBlock(pop)) {
+        LLVM_DEBUG(DBGS() << "accumulated memory is computed after loop\n");
+        return false;
+      }
+    }
+    rmws.push_back(rmw);
+  }
+
+  // The accumulations move before the ops between the loop and them.
+  for (Operation *op = pop->getNextNode();
+       op != pop->getBlock()->getTerminator(); op = op->getNextNode()) {
+    if (!isPure(op) && !llvm::is_contained(rmws, op)) {
+      LLVM_DEBUG(DBGS() << "op between the loop and accumulations\n");
+      return false;
+    }
+  }
+  return true;
+}
+
+// TODO this should differ from arch to arch
+static constexpr int WARP_SIZE = 32;
+
+/// Returns the number of iterations of `pop`, or `limit` if it is larger or
+/// not known.
+static int64_t getNumIterations(scf::ParallelOp pop, int64_t limit) {
+  int64_t iterations = 1;
+  for (Value bound : pop.getUpperBound()) {
+    std::optional<int64_t> cst = getConstantInteger(bound);
+    if (!cst)
+      return limit;
+    iterations = std::min(iterations * std::min(*cst, limit), limit);
+  }
+  return iterations;
+}
+
+/// Returns the value `memory`, a memref or pointer, is a view of.
+static Value getViewedMemory(Value memory) {
+  while (Operation *def = memory.getDefiningOp()) {
+    if (auto view = dyn_cast<ViewLikeOpInterface>(def))
+      memory = view.getViewSource();
+    else if (isa<enzymexla::Pointer2MemrefOp, enzymexla::Memref2PointerOp,
+                 LLVM::GEPOp, LLVM::AddrSpaceCastOp>(def))
+      memory = def->getOperand(0);
+    else
+      break;
+  }
+  return memory;
+}
+
+/// Returns true if an op in `loop` uses the memory that the reductions of
+/// `loop` are accumulated into, or synchronizes the iterations.
+/// TODO: Two arguments of the function could alias.
+static bool usesAccumulatedMemoryOrBarrier(scf::ParallelOp loop) {
+  SmallPtrSet<Value, 4> accumulated;
+  for (Operation *user : loop->getUsers())
+    accumulated.insert(
+        getViewedMemory(cast<enzyme::AtomicRMWOp>(user).getMemref()));
+  return loop
+      ->walk([&](Operation *op) {
+        if (isa<enzymexla::BarrierOp>(op) ||
+            llvm::any_of(op->getOperands(), [&](Value v) {
+              return isa<MemRefType, LLVM::LLVMPointerType>(v.getType()) &&
+                     accumulated.contains(getViewedMemory(v));
+            }))
+          return WalkResult::interrupt();
+        return WalkResult::advance();
+      })
+      .wasInterrupted();
+}
+
+/// Returns the parallel loop in the body of `pop`, the parallel loop of a
+/// wrapper, if all that the body does besides is accumulate the reductions of
+/// that loop, so that the threads of a block can run the iterations of the
+/// inner loop and combine them. Returns null otherwise.
+static scf::ParallelOp getBlockReducedLoop(const char *PATTERN,
+                                           scf::ParallelOp pop) {
+  if (pop.getNumResults() != 0)
+    return nullptr;
+  scf::ParallelOp inner;
+  for (Operation &op : pop.getBody()->without_terminator()) {
+    if (auto loop = dyn_cast<scf::ParallelOp>(&op)) {
+      if (inner)
+        return nullptr;
+      inner = loop;
+    } else if (auto rmw = dyn_cast<enzyme::AtomicRMWOp>(&op)) {
+      if (!inner || rmw.getValue().getDefiningOp() != inner ||
+          !pop.isDefinedOutsideOfLoop(rmw.getMemref()))
+        return nullptr;
+    } else if (!isa<arith::ArithDialect>(op.getDialect()) || !isPure(&op)) {
+      return nullptr;
+    }
+  }
+  if (!inner || inner.getNumResults() == 0 ||
+      !isBlockReducible(PATTERN, inner, /*nested=*/true))
+    return nullptr;
+  // Threads that each run a small inner loop do fewer atomics than a block
+  // whose threads accumulate on their own, if there is work for enough of them.
+  if (getNumIterations(inner, WARP_SIZE) < WARP_SIZE &&
+      getNumIterations(pop, WARP_SIZE) == WARP_SIZE)
+    return nullptr;
+  // A block accumulates before others run iterations of the same inner loop.
+  if (usesAccumulatedMemoryOrBarrier(inner))
+    return nullptr;
+  // The bounds of the merged loop are computed before it.
+  if (!llvm::all_of(inner->getOperands(),
+                    [&](Value v) { return pop.isDefinedOutsideOfLoop(v); }))
+    return nullptr;
+  return inner;
+}
+
+/// Replaces `parallelOp` with a nest of scf.for loops.
+static void serializeParallel(PatternRewriter &rewriter,
+                              scf::ParallelOp parallelOp) {
+  OpBuilder::InsertionGuard insertionGuard(rewriter);
+  rewriter.setInsertionPoint(parallelOp);
+  Location loc = parallelOp.getLoc();
+  auto reductionOp = cast<scf::ReduceOp>(parallelOp.getBody()->getTerminator());
+
+  // For a parallel loop, we essentially need to create an n-dimensional loop
+  // nest. We do this by translating to scf.for ops and have those lowered in
+  // a further rewrite. If a parallel loop contains reductions (and thus
+  // returns values), forward the initial values for the reductions down the
+  // loop hierarchy and bubble up the results by modifying the "yield"
+  // terminator.
+  SmallVector<Value, 4> iterArgs = llvm::to_vector<4>(parallelOp.getInitVals());
+  SmallVector<Value, 4> ivs;
+  ivs.reserve(parallelOp.getNumLoops());
+  bool first = true;
+  SmallVector<Value, 4> loopResults(iterArgs);
+  for (auto [iv, lower, upper, step] :
+       llvm::zip(parallelOp.getInductionVars(), parallelOp.getLowerBound(),
+                 parallelOp.getUpperBound(), parallelOp.getStep())) {
+    scf::ForOp forOp =
+        scf::ForOp::create(rewriter, loc, lower, upper, step, iterArgs);
+    ivs.push_back(forOp.getInductionVar());
+    auto iterRange = forOp.getRegionIterArgs();
+    iterArgs.assign(iterRange.begin(), iterRange.end());
+
+    if (first) {
+      // Store the results of the outermost loop that will be used to replace
+      // the results of the parallel loop when it is fully rewritten.
+      loopResults.assign(forOp.result_begin(), forOp.result_end());
+      first = false;
+    } else if (!forOp.getResults().empty()) {
+      // A loop is constructed with an empty "yield" terminator if there are
+      // no results.
+      rewriter.setInsertionPointToEnd(rewriter.getInsertionBlock());
+      scf::YieldOp::create(rewriter, loc, forOp.getResults());
+    }
+
+    rewriter.setInsertionPointToStart(forOp.getBody());
+  }
+
+  // First, merge reduction blocks into the main region.
+  SmallVector<Value> yieldOperands;
+  yieldOperands.reserve(parallelOp.getNumResults());
+  for (int64_t i = 0, e = parallelOp.getNumResults(); i < e; ++i) {
+    Block &reductionBody = reductionOp.getReductions()[i].front();
+    Value arg = iterArgs[yieldOperands.size()];
+    yieldOperands.push_back(
+        cast<scf::ReduceReturnOp>(reductionBody.getTerminator()).getResult());
+    rewriter.eraseOp(reductionBody.getTerminator());
+    rewriter.inlineBlockBefore(&reductionBody, reductionOp,
+                               {arg, reductionOp.getOperands()[i]});
+  }
+  rewriter.eraseOp(reductionOp);
+
+  // Then merge the loop body without the terminator.
+  Block *newBody = rewriter.getInsertionBlock();
+  if (newBody->empty())
+    rewriter.mergeBlocks(parallelOp.getBody(), newBody, ivs);
+  else
+    rewriter.inlineBlockBefore(parallelOp.getBody(), newBody->getTerminator(),
+                               ivs);
+
+  // Finally, create the terminator if required (for loops with no results, it
+  // has been already created in loop construction).
+  if (!yieldOperands.empty()) {
+    rewriter.setInsertionPointToEnd(rewriter.getInsertionBlock());
+    scf::YieldOp::create(rewriter, loc, yieldOperands);
+  }
+
+  rewriter.replaceOp(parallelOp, loopResults);
+}
+
+/// Merges `inner`, found by getBlockReducedLoop in the body of `pop`, into
+/// `pop`. Each iteration of the merged loop accumulates what `inner` reduced;
+/// these atomics are added to `accumulations`. The dimensions of `pop` come
+/// first in the merged loop.
+///
+/// parallel (%i) {
+///   %r = parallel (%j) init(%identity) {
+///     A()
+///     reduce(%v)
+///   }
+///   enzyme.atomic_rmw addf %r, %m[%i]
+/// }
+/// ->
+/// parallel (%i, %j) {
+///   A()
+///   enzyme.atomic_rmw addf %v, %m[%i]
+/// }
+static scf::ParallelOp
+mergeReducedLoop(PatternRewriter &rewriter, scf::ParallelOp pop,
+                 scf::ParallelOp inner,
+                 SmallVectorImpl<enzyme::AtomicRMWOp> &accumulations) {
+  auto concat = [](ValueRange outer, ValueRange inner) {
+    SmallVector<Value> all(outer);
+    llvm::append_range(all, inner);
+    return all;
+  };
+  OpBuilder::InsertionGuard insertionGuard(rewriter);
+  rewriter.setInsertionPoint(pop);
+  auto merged = scf::ParallelOp::create(
+      rewriter, pop.getLoc(),
+      concat(pop.getLowerBound(), inner.getLowerBound()),
+      concat(pop.getUpperBound(), inner.getUpperBound()),
+      concat(pop.getStep(), inner.getStep()));
+  merged->setDiscardableAttrs(pop->getDiscardableAttrDictionary());
+  SmallVector<Value> ivs = llvm::to_vector_of<Value>(merged.getInductionVars());
+  unsigned numOuterLoops = pop.getNumLoops();
+
+  auto reduce = cast<scf::ReduceOp>(inner.getBody()->getTerminator());
+  for (Operation *user : inner->getUsers())
+    accumulations.push_back(cast<enzyme::AtomicRMWOp>(user));
+  rewriter.inlineBlockBefore(inner.getBody(), inner,
+                             ValueRange(ivs).drop_front(numOuterLoops));
+  rewriter.replaceOp(inner, SmallVector<Value>(reduce.getOperands()));
+  rewriter.eraseOp(reduce);
+
+  rewriter.eraseOp(pop.getBody()->getTerminator());
+  rewriter.inlineBlockBefore(pop.getBody(), merged.getBody()->getTerminator(),
+                             ValueRange(ivs).take_front(numOuterLoops));
+  rewriter.eraseOp(pop);
+  return merged;
+}
+
+/// Once the body of `pop`, the parallel loop of a wrapper, is cloned through
+/// `mapping` into `blockPop`, the block loop of a grid loop -- into `guard`
+/// if one keeps the threads past the end of the iterations from running it
+/// -- makes the block loop reduce what `pop` reduces and what
+/// `accumulations`, atomics in the body of `pop` whose indices do not depend
+/// on the dimensions of the block, accumulate. The grid loop accumulates each
+/// block's reductions. A reduction whose result is unused is dropped. Returns
+/// the new block loop.
+///
+/// grid {
+///   block {
+///     A()
+///     enzyme.atomic_rmw addf %w, %n[%i]
+///   }
+/// }
+/// ->
+/// grid {
+///   %b:2 = block init(%identity, %identity) {
+///     A()
+///     reduce(%v, %w)
+///   }
+///   enzyme.atomic_rmw addf %b#0, %m[]
+///   enzyme.atomic_rmw addf %b#1, %n[%i]
+/// }
+static scf::ParallelOp
+moveReductionsIntoBlock(PatternRewriter &rewriter, scf::ParallelOp pop,
+                        scf::ParallelOp blockPop, scf::IfOp guard,
+                        ArrayRef<enzyme::AtomicRMWOp> accumulations,
+                        IRMapping &mapping) {
+  SmallVector<unsigned> used;
+  for (OpResult result : pop.getResults())
+    if (!result.use_empty())
+      used.push_back(result.getResultNumber());
+  if (used.empty() && accumulations.empty())
+    return blockPop;
+  Location loc = pop.getLoc();
+  auto reduce = cast<scf::ReduceOp>(pop.getBody()->getTerminator());
+  SmallVector<Value> values, inits;
+  for (unsigned i : used) {
+    values.push_back(mapping.lookupOrDefault(reduce.getOperands()[i]));
+    inits.push_back(pop.getInitVals()[i]);
+  }
+  rewriter.setInsertionPoint(blockPop);
+  for (enzyme::AtomicRMWOp rmw : accumulations) {
+    values.push_back(mapping.lookupOrDefault(rmw.getValue()));
+    inits.push_back(arith::getIdentityValue(
+        rmw.getKind(), rmw.getValue().getType(), rewriter, rmw.getLoc()));
+  }
+
+  // A thread past the end of the iterations reduces the identity.
+  if (guard) {
+    rewriter.setInsertionPoint(guard);
+    auto newGuard =
+        scf::IfOp::create(rewriter, loc, ValueRange(values).getTypes(),
+                          guard.getCondition(), /*withElseRegion=*/true);
+    rewriter.eraseOp(guard.thenBlock()->getTerminator());
+    rewriter.mergeBlocks(guard.thenBlock(), newGuard.thenBlock());
+    rewriter.setInsertionPointToEnd(newGuard.thenBlock());
+    scf::YieldOp::create(rewriter, loc, values);
+    rewriter.setInsertionPointToEnd(newGuard.elseBlock());
+    scf::YieldOp::create(rewriter, loc, inits);
+    rewriter.eraseOp(guard);
+    values.assign(newGuard.getResults().begin(), newGuard.getResults().end());
+  }
+
+  rewriter.setInsertionPoint(blockPop);
+  auto newBlockPop = scf::ParallelOp::create(
+      rewriter, loc, blockPop.getLowerBound(), blockPop.getUpperBound(),
+      blockPop.getStep(), inits);
+  for (Value &value : values)
+    if (auto arg = dyn_cast<BlockArgument>(value);
+        arg && arg.getOwner() == blockPop.getBody())
+      value = newBlockPop.getInductionVars()[arg.getArgNumber()];
+  rewriter.eraseOp(blockPop.getBody()->getTerminator());
+  rewriter.mergeBlocks(blockPop.getBody(), newBlockPop.getBody(),
+                       newBlockPop.getInductionVars());
+  rewriter.setInsertionPointToEnd(newBlockPop.getBody());
+  auto newReduce = scf::ReduceOp::create(rewriter, loc, values);
+  MutableArrayRef<Region> newReductions = newReduce.getReductions();
+  for (auto [region, i] :
+       llvm::zip_equal(newReductions.take_front(used.size()), used)) {
+    rewriter.eraseBlock(&region.front());
+    rewriter.cloneRegionBefore(reduce.getReductions()[i], region, region.end());
+  }
+  for (auto [region, accumulation] :
+       llvm::zip_equal(newReductions.drop_front(used.size()), accumulations)) {
+    enzyme::AtomicRMWOp rmw = accumulation;
+    Block &block = region.front();
+    rewriter.setInsertionPointToEnd(&block);
+    Value combined =
+        arith::getReductionOp(rmw.getKind(), rewriter, rmw.getLoc(),
+                              block.getArgument(0), block.getArgument(1));
+    scf::ReduceReturnOp::create(rewriter, rmw.getLoc(), combined);
+  }
+
+  // Accumulate the reduction of each block.
+  rewriter.setInsertionPointAfter(newBlockPop);
+  for (auto [i, blockResult] : llvm::zip_equal(
+           used, newBlockPop.getResults().take_front(used.size()))) {
+    OpResult result = pop->getResult(i);
+    for (Operation *user : llvm::make_early_inc_range(result.getUsers())) {
+      IRMapping accumulationMapping;
+      accumulationMapping.map(result, blockResult);
+      rewriter.clone(*user, accumulationMapping);
+      rewriter.eraseOp(user);
+    }
+  }
+  for (auto [accumulation, blockResult] : llvm::zip_equal(
+           accumulations, newBlockPop.getResults().drop_front(used.size()))) {
+    enzyme::AtomicRMWOp rmw = accumulation;
+    auto blockRmw =
+        mapping.lookup(rmw.getResult()).getDefiningOp<enzyme::AtomicRMWOp>();
+    BackwardSliceOptions options;
+    options.inclusive = true;
+    options.omitBlockArguments = true;
+    options.filter = [&](Operation *op) {
+      return newBlockPop->isProperAncestor(op);
+    };
+    SetVector<Operation *> slice;
+    for (Value index : blockRmw.getIndices()) {
+      LogicalResult computed = getBackwardSlice(index, &slice, options);
+      assert(succeeded(computed) && "indices are computed by arith ops");
+      (void)computed;
+    }
+    IRMapping accumulationMapping;
+    for (Operation *op : slice)
+      rewriter.clone(*op, accumulationMapping);
+    accumulationMapping.map(blockRmw.getValue(), blockResult);
+    rewriter.clone(*blockRmw, accumulationMapping);
+    rewriter.eraseOp(blockRmw);
+  }
+  rewriter.eraseOp(blockPop);
+  return newBlockPop;
+}
+
 /// TODO Look or any barriers and if they are we must preserve the threads it
 /// syncs at to be block threads
 ///
@@ -572,19 +1093,49 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
 
   LogicalResult matchAndRewrite(enzymexla::GPUWrapperOp wrapper,
                                 PatternRewriter &rewriter) const override {
-    scf::ParallelOp pop = getDirectlyNestedSingleParallel(wrapper.getBody());
+    scf::ParallelOp pop = getDirectlyNestedSingleParallel(
+        wrapper.getBody(), /*allowAllocas=*/false,
+        /*allowIndexComputation=*/false, /*allowAccumulations=*/true);
     if (!pop)
+      return failure();
+    if (pop.getNumResults() != 0 && !isBlockReducible(PATTERN, pop))
       return failure();
     bool child = false;
     for (Operation &op : *pop.getBody())
       if (isa<scf::ParallelOp>(&op))
         child = true;
+    // Dimensions that index what the block accumulates stay in the grid.
+    unsigned numGridOnlyDims = 0;
+    SmallVector<enzyme::AtomicRMWOp> accumulations;
+    enzymexla::GPUWrapperOp unmerged;
     if (child) {
-      LLVM_DEBUG(DBGS() << "only single parallel ops\n");
-      return failure();
+      // The nested loops of an alternative are already a grid and a block.
+      scf::ParallelOp inner;
+      if (!wrapper->getParentOfType<enzymexla::AlternativesOp>())
+        inner = getBlockReducedLoop(PATTERN, pop);
+      if (!inner) {
+        LLVM_DEBUG(DBGS() << "only single parallel ops\n");
+        return failure();
+      }
+      rewriter.setInsertionPoint(wrapper);
+      unmerged = cast<enzymexla::GPUWrapperOp>(rewriter.clone(*wrapper));
+      // A launch has three grid dimensions.
+      if (pop.getNumLoops() <= 3)
+        numGridOnlyDims = pop.getNumLoops();
+      rewriter.setInsertionPoint(wrapper);
+      pop = mergeReducedLoop(rewriter, pop, inner, accumulations);
     }
 
     auto loc = pop->getLoc();
+    auto cloneWrapper = [&](SmallVectorImpl<enzyme::AtomicRMWOp> &cloned) {
+      IRMapping mapping;
+      auto newWrapper = cast<enzymexla::GPUWrapperOp>(
+          rewriter.clone(*wrapper.getOperation(), mapping));
+      for (enzyme::AtomicRMWOp rmw : accumulations)
+        cloned.push_back(mapping.lookup(rmw.getResult())
+                             .getDefiningOp<enzyme::AtomicRMWOp>());
+      return newWrapper;
+    };
 
     int curRegion = 0;
     llvm::SmallSet<int, 6> emittedBlockSizes;
@@ -594,11 +1145,14 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
       auto block = &*alternativesOp->getRegion(curRegion).begin();
       rewriter.setInsertionPointToStart(block);
       // TODO not very efficient...
-      auto newWrapper = rewriter.clone(*wrapper.getOperation());
-      auto blockSize = createSplitOp(cast<enzymexla::GPUWrapperOp>(newWrapper),
-                                     defaultThreads, rewriter);
-      if (emittedBlockSizes.contains(blockSize) ||
-          /* failed */ blockSize == -1) {
+      SmallVector<enzyme::AtomicRMWOp> newAccumulations;
+      auto newWrapper = cloneWrapper(newAccumulations);
+      auto blockSize = createSplitOp(newWrapper, defaultThreads, rewriter,
+                                     newAccumulations, numGridOnlyDims);
+      if (blockSize == -1) {
+        // Failed: the wrapper is gone.
+      } else if (emittedBlockSizes.contains(blockSize)) {
+        rewriter.eraseOp(newWrapper);
       } else {
         emittedBlockSizes.insert(blockSize);
         descs.push_back(rewriter.getStringAttr(
@@ -611,10 +1165,11 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
       auto block = &*alternativesOp->getRegion(curRegion).begin();
       rewriter.setInsertionPointToStart(block);
       // TODO not very efficient...
-      auto newWrapper = cast<enzymexla::GPUWrapperOp>(
-          rewriter.clone(*wrapper.getOperation()));
-      scf::ParallelOp pop =
-          getDirectlyNestedSingleParallel(newWrapper.getBody());
+      SmallVector<enzyme::AtomicRMWOp> newAccumulations;
+      auto newWrapper = cloneWrapper(newAccumulations);
+      scf::ParallelOp pop = getDirectlyNestedSingleParallel(
+          newWrapper.getBody(), /*allowAllocas=*/false,
+          /*allowIndexComputation=*/false, /*allowAccumulations=*/true);
       auto loc = pop->getLoc();
 
       mlir::OpBuilder::InsertionGuard guard(rewriter);
@@ -652,9 +1207,16 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
                     newPop.getBody()->getArgument(i % 3));
       }
 
-      rewriter.eraseOp(pop.getBody()->getTerminator());
-      for (auto &op : *pop.getBody())
+      for (auto &op : pop.getBody()->without_terminator())
         rewriter.clone(op, mapping);
+      // The threads accumulate on their own if the block has a dimension that
+      // indexes what they accumulate.
+      if (llvm::any_of(dimOf.drop_front(3), [&](int dim) {
+            return dim >= 0 && static_cast<unsigned>(dim) < numGridOnlyDims;
+          }))
+        newAccumulations.clear();
+      moveReductionsIntoBlock(rewriter, pop, blockPop, /*guard=*/nullptr,
+                              newAccumulations, mapping);
       rewriter.eraseOp(pop);
       emittedBlockSizes.insert(-1);
       descs.push_back(rewriter.getStringAttr(
@@ -728,6 +1290,20 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
                               rewriter.getArrayAttr(descs));
     }
 
+    if (curRegion == 0 && unmerged) {
+      // Too many dimensions remain with those of the inner loop.
+      rewriter.eraseOp(alternativesOp);
+      scf::ParallelOp outer = getDirectlyNestedSingleParallel(
+          unmerged.getBody(), /*allowAllocas=*/false,
+          /*allowIndexComputation=*/false, /*allowAccumulations=*/true);
+      serializeParallel(rewriter,
+                        *outer.getBody()->getOps<scf::ParallelOp>().begin());
+      rewriter.replaceOp(wrapper, unmerged->getResults());
+      return success();
+    }
+    if (unmerged)
+      rewriter.eraseOp(unmerged);
+
     if (curRegion == 0) {
       // Nothing split: every candidate block size failed, and the shape could
       // not be recovered from the wrapper either. Dropping the kernel here
@@ -798,11 +1374,19 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
   //
   // Returns the resulting block size if it is static; if it is dynamic, returns
   // 0, if we failed to split the parallel op, then returns -1
+  //
+  // The threads of a block combine the accumulations, whose indices depend on
+  // the first numGridOnlyDims dimensions only, unless that leaves less than a
+  // warp to a block
   int createSplitOp(enzymexla::GPUWrapperOp wrapper, int maxThreads,
-                    PatternRewriter &rewriter) const {
+                    PatternRewriter &rewriter,
+                    ArrayRef<enzyme::AtomicRMWOp> accumulations,
+                    unsigned numGridOnlyDims) const {
     mlir::OpBuilder::InsertionGuard guard(rewriter);
 
-    scf::ParallelOp pop = getDirectlyNestedSingleParallel(wrapper.getBody());
+    scf::ParallelOp pop = getDirectlyNestedSingleParallel(
+        wrapper.getBody(), /*allowAllocas=*/false,
+        /*allowIndexComputation=*/false, /*allowAccumulations=*/true);
 
     auto loc = pop->getLoc();
 
@@ -847,6 +1431,21 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
              mustBeBlockIVs.end();
     };
 
+    if (maxThreads != -1 && numGridOnlyDims != 0) {
+      int64_t threads = 1;
+      for (unsigned i = numGridOnlyDims; i < upperBounds.size(); ++i) {
+        std::optional<int64_t> bound = getConstantInteger(upperBounds[i]);
+        // A dimension too large for the block is split to fill it.
+        threads = bound ? std::min<int64_t>(threads * *bound, maxThreads)
+                        : maxThreads;
+      }
+      if (threads < WARP_SIZE)
+        numGridOnlyDims = 0;
+    }
+    auto isGridOnlyDim = [&](int index) {
+      return static_cast<unsigned>(index) < numGridOnlyDims;
+    };
+
     int threadNum = 1;
 
     for (int i = totalDims - 1; i >= 0; i--) {
@@ -882,7 +1481,8 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
         }
         bool isBlockDim = [&]() {
           if (maxThreads != -1) {
-            return cst && blockDims.size() < 3 && threadNum * val <= maxThreads;
+            return cst && !isGridOnlyDim(i) && blockDims.size() < 3 &&
+                   threadNum * val <= maxThreads;
           } else {
             return isOriginalBlockDim(i);
           }
@@ -945,9 +1545,11 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
       // Put a random index, we will override it
       gridArgId.push_back(0);
     } else if (maxThreads != -1 && threadNum <= maxThreads / 2 &&
-               mustBeBlockIVs.empty() && blockDims.size() < 3) {
+               mustBeBlockIVs.empty() && blockDims.size() < 3 &&
+               !isGridOnlyDim(gridArgId.back()) &&
+               (numGridOnlyDims == 0 || threadNum < WARP_SIZE)) {
       // If we are not getting enough parallelism in the block, use part of the
-      // grid dims
+      // grid dims. A warp is enough for a block that combines accumulations.
 
       // TODO we have to be careful to not exceed max z dimension in block, it
       // is lower than the 1024 max for the x and y
@@ -1046,6 +1648,7 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
 
     // For the split dims, calculate the equivalent threadId and map that
     // instead
+    scf::IfOp boundsGuard;
     if (splitDims > 0) {
       Value cond;
       // SmallVector<Value, 3> threadId(splitDims);
@@ -1078,13 +1681,17 @@ struct SplitParallelOp : public OpRewritePattern<enzymexla::GPUWrapperOp> {
           cond = arith::AndIOp::create(rewriter, loc, threadCond, cond)
                      .getResult();
       }
-      auto ifOp = scf::IfOp::create(rewriter, loc, cond);
-      rewriter.setInsertionPointToStart(ifOp.thenBlock());
+      boundsGuard = scf::IfOp::create(rewriter, loc, cond);
+      rewriter.setInsertionPointToStart(boundsGuard.thenBlock());
     }
 
-    rewriter.eraseOp(pop.getBody()->getTerminator());
-    for (auto &op : *pop.getBody())
+    for (auto &op : pop.getBody()->without_terminator())
       rewriter.clone(op, mapping);
+    // Without a dimension kept in the grid, the indices vary within the block.
+    if (numGridOnlyDims == 0 || llvm::any_of(blockArgId, isGridOnlyDim))
+      accumulations = {};
+    moveReductionsIntoBlock(rewriter, pop, blockPop, boundsGuard, accumulations,
+                            mapping);
 
     rewriter.eraseOp(pop);
 
@@ -1915,7 +2522,12 @@ struct SplitOffParallel : public OpRewritePattern<enzymexla::GPUWrapperOp> {
       LLVM_DEBUG(DBGS() << "pop is the only op in the block\n");
       return failure();
     }
-    assert(pop->getNumResults() == 0);
+    // The ops after a parallel op that reduces may accumulate what it reduces
+    // (see isBlockReducible); splitting them off would leave them without it.
+    if (pop->getNumResults() != 0) {
+      LLVM_DEBUG(DBGS() << "pop has reductions\n");
+      return failure();
+    }
 
     rewriter.setInsertionPoint(wrapper);
     auto newWrapper =
@@ -1958,9 +2570,25 @@ struct ParallelToGPULaunch : public OpRewritePattern<enzymexla::GPUWrapperOp> {
     if (!gridPop)
       return failure();
     scf::ParallelOp blockPop = getDirectlyNestedSingleParallel(
-        gridPop.getBody(), /* allowAllocas */ true);
+        gridPop.getBody(), /*allowAllocas=*/true,
+        /*allowIndexComputation=*/false, /*allowAccumulations=*/true);
     if (!blockPop)
       return failure();
+    // The threads of a block combine the reductions of the block loop.
+    SmallVector<gpu::AllReduceOperation> reductions;
+    if (blockPop.getNumResults() != 0) {
+      auto reduce = cast<scf::ReduceOp>(blockPop.getBody()->getTerminator());
+      for (unsigned i = 0, e = blockPop.getNumResults(); i < e; ++i) {
+        std::optional<arith::AtomicRMWKind> kind = getReductionKind(reduce, i);
+        std::optional<gpu::AllReduceOperation> op =
+            kind ? getAllReduceOperation(*kind) : std::nullopt;
+        if (!op) {
+          LLVM_DEBUG(DBGS() << "reduction has no gpu.all_reduce\n");
+          return failure();
+        }
+        reductions.push_back(*op);
+      }
+    }
 
     // Only mutate once the match is certain: an op created before a bail
     // marks the IR changed on every scan, so a wrapper this pattern cannot
@@ -2108,7 +2736,60 @@ struct ParallelToGPULaunch : public OpRewritePattern<enzymexla::GPUWrapperOp> {
     }
 
     rewriter.setInsertionPointToEnd(launchBlock);
-    gpu::TerminatorOp::create(rewriter, loc);
+    auto terminator = gpu::TerminatorOp::create(rewriter, loc);
+
+    // The block loop's reduction is one across the threads of the block, and
+    // what the grid loop does after it, each block does once.
+    if (!reductions.empty()) {
+      auto reduce = cast<scf::ReduceOp>(terminator->getPrevNode());
+      rewriter.setInsertionPoint(reduce);
+      for (auto [result, value, op] : llvm::zip_equal(
+               blockPop.getResults(), reduce.getOperands(), reductions)) {
+        // gpu.all_reduce does not take index values.
+        bool isIndex = value.getType().isIndex();
+        Value operand = value;
+        if (isIndex) {
+          bool isUnsigned = op == gpu::AllReduceOperation::MAXUI ||
+                            op == gpu::AllReduceOperation::MINUI;
+          Type i64 = rewriter.getI64Type();
+          operand =
+              isUnsigned
+                  ? arith::IndexCastUIOp::create(rewriter, loc, i64, value)
+                        .getResult()
+                  : arith::IndexCastOp::create(rewriter, loc, i64, value)
+                        .getResult();
+        }
+        Value reduced = gpu::AllReduceOp::create(
+            rewriter, loc, operand.getType(), operand,
+            gpu::AllReduceOperationAttr::get(getContext(), op),
+            rewriter.getUnitAttr());
+        if (isIndex)
+          reduced = arith::IndexCastOp::create(
+              rewriter, loc, rewriter.getIndexType(), reduced);
+        rewriter.replaceAllUsesWith(result, reduced);
+      }
+
+      rewriter.setInsertionPoint(terminator);
+      Value zero = arith::ConstantIndexOp::create(rewriter, loc, 0);
+      Value isLeader;
+      for (gpu::Dimension dim :
+           {gpu::Dimension::x, gpu::Dimension::y, gpu::Dimension::z}) {
+        Value tid = gpu::ThreadIdOp::create(rewriter, loc,
+                                            rewriter.getIndexType(), dim);
+        Value isZero = arith::CmpIOp::create(
+            rewriter, loc, arith::CmpIPredicate::eq, tid, zero);
+        isLeader = isLeader
+                       ? arith::AndIOp::create(rewriter, loc, isLeader, isZero)
+                             .getResult()
+                       : isZero;
+      }
+      auto ifOp = scf::IfOp::create(rewriter, loc, isLeader,
+                                    /*withElseRegion=*/false);
+      for (Operation &op : llvm::make_early_inc_range(llvm::make_range(
+               std::next(blockPop->getIterator()),
+               gridPop.getBody()->getTerminator()->getIterator())))
+        rewriter.moveOpBefore(&op, ifOp.thenBlock()->getTerminator());
+    }
 
     rewriter.eraseOp(gridPop);
 
@@ -2237,15 +2918,10 @@ uint64_t getSharedMemUsage(scf::ParallelOp pop) {
 
 struct InnerParallelSerialization : public OpRewritePattern<scf::ParallelOp> {
   using OpRewritePattern<scf::ParallelOp>::OpRewritePattern;
+  const char *PATTERN = "inner-parallel-serialization";
 
   LogicalResult matchAndRewrite(scf::ParallelOp parallelOp,
                                 PatternRewriter &rewriter) const {
-    Location loc = parallelOp.getLoc();
-    auto reductionOp =
-        dyn_cast<scf::ReduceOp>(parallelOp.getBody()->getTerminator());
-    if (!reductionOp) {
-      return failure();
-    }
     if (!parallelOp->getParentOfType<enzymexla::GPUWrapperOp>()) {
       return failure();
     }
@@ -2255,86 +2931,37 @@ struct InnerParallelSerialization : public OpRewritePattern<scf::ParallelOp> {
       parallelCount++;
     }
     // is presently one of the three outer parallel loops; a parallel
-    // carrying reductions cannot be one of those -- a launch has no
-    // reduction semantics -- so it is an inner loop wherever it sits,
+    // carrying reductions can be one of those only if the threads of a block
+    // can combine them; otherwise it is an inner loop wherever it sits,
     // including directly under the single parallel left when grid and
     // block were fused
     if (parallelCount < 2 &&
         !(parallelCount == 1 && parallelOp.getNumResults()))
       return failure();
+    auto outer = dyn_cast<scf::ParallelOp>(parallelOp->getParentOp());
+    if (parallelCount == 1 && outer &&
+        isa<enzymexla::GPUWrapperOp>(outer->getParentOp()) &&
+        getBlockReducedLoop(PATTERN, outer))
+      return failure();
 
-    // For a parallel loop, we essentially need to create an n-dimensional loop
-    // nest. We do this by translating to scf.for ops and have those lowered in
-    // a further rewrite. If a parallel loop contains reductions (and thus
-    // returns values), forward the initial values for the reductions down the
-    // loop hierarchy and bubble up the results by modifying the "yield"
-    // terminator.
-    SmallVector<Value, 4> iterArgs =
-        llvm::to_vector<4>(parallelOp.getInitVals());
-    SmallVector<Value, 4> ivs;
-    ivs.reserve(parallelOp.getNumLoops());
-    bool first = true;
-    SmallVector<Value, 4> loopResults(iterArgs);
-    for (auto [iv, lower, upper, step] :
-         llvm::zip(parallelOp.getInductionVars(), parallelOp.getLowerBound(),
-                   parallelOp.getUpperBound(), parallelOp.getStep())) {
-      scf::ForOp forOp =
-          scf::ForOp::create(rewriter, loc, lower, upper, step, iterArgs);
-      ivs.push_back(forOp.getInductionVar());
-      auto iterRange = forOp.getRegionIterArgs();
-      iterArgs.assign(iterRange.begin(), iterRange.end());
-
-      if (first) {
-        // Store the results of the outermost loop that will be used to replace
-        // the results of the parallel loop when it is fully rewritten.
-        loopResults.assign(forOp.result_begin(), forOp.result_end());
-        first = false;
-      } else if (!forOp.getResults().empty()) {
-        // A loop is constructed with an empty "yield" terminator if there are
-        // no results.
-        rewriter.setInsertionPointToEnd(rewriter.getInsertionBlock());
-        scf::YieldOp::create(rewriter, loc, forOp.getResults());
-      }
-
-      rewriter.setInsertionPointToStart(forOp.getBody());
-    }
-
-    // First, merge reduction blocks into the main region.
-    SmallVector<Value> yieldOperands;
-    yieldOperands.reserve(parallelOp.getNumResults());
-    for (int64_t i = 0, e = parallelOp.getNumResults(); i < e; ++i) {
-      Block &reductionBody = reductionOp.getReductions()[i].front();
-      Value arg = iterArgs[yieldOperands.size()];
-      yieldOperands.push_back(
-          cast<scf::ReduceReturnOp>(reductionBody.getTerminator()).getResult());
-      rewriter.eraseOp(reductionBody.getTerminator());
-      rewriter.inlineBlockBefore(&reductionBody, reductionOp,
-                                 {arg, reductionOp.getOperands()[i]});
-    }
-    rewriter.eraseOp(reductionOp);
-
-    // Then merge the loop body without the terminator.
-    Block *newBody = rewriter.getInsertionBlock();
-    if (newBody->empty())
-      rewriter.mergeBlocks(parallelOp.getBody(), newBody, ivs);
-    else
-      rewriter.inlineBlockBefore(parallelOp.getBody(), newBody->getTerminator(),
-                                 ivs);
-
-    // Finally, create the terminator if required (for loops with no results, it
-    // has been already created in loop construction).
-    if (!yieldOperands.empty()) {
-      rewriter.setInsertionPointToEnd(rewriter.getInsertionBlock());
-      scf::YieldOp::create(rewriter, loc, yieldOperands);
-    }
-
-    rewriter.replaceOp(parallelOp, loopResults);
+    serializeParallel(rewriter, parallelOp);
 
     return success();
   }
 };
 
 // TODO parallel wrapper LICM
+/// Returns true if a parallel op of `wrapper` reduces: the block loop the
+/// wrapper's parallel op was split into, by then.
+static bool hasBlockReduction(enzymexla::GPUWrapperOp wrapper) {
+  return wrapper
+      ->walk([](scf::ParallelOp pop) {
+        return pop.getNumResults() != 0 ? WalkResult::interrupt()
+                                        : WalkResult::advance();
+      })
+      .wasInterrupted();
+}
+
 struct ConvertParallelToGPU1Pass
     : public enzyme::impl::ConvertParallelToGPU1Base<
           ConvertParallelToGPU1Pass> {
@@ -2499,7 +3126,9 @@ struct ConvertParallelToGPU1Pass
       if (coarsenThreads || coarsenBlocks) {
         std::vector<enzymexla::GPUWrapperOp> toHandle;
         m->walk([&](enzymexla::GPUWrapperOp wrapper) {
-          toHandle.push_back(wrapper);
+          // TODO: Coarsen a block loop that reduces.
+          if (!hasBlockReduction(wrapper))
+            toHandle.push_back(wrapper);
         });
         for (enzymexla::GPUWrapperOp wrapper : toHandle) {
           const char *PATTERN = "coarsen-threads";
@@ -2558,7 +3187,9 @@ struct ConvertParallelToGPU1Pass
 
         std::vector<enzymexla::GPUWrapperOp> toHandle;
         m->walk([&](enzymexla::GPUWrapperOp wrapper) {
-          toHandle.push_back(wrapper);
+          // TODO: Coarsen a block loop that reduces.
+          if (!hasBlockReduction(wrapper))
+            toHandle.push_back(wrapper);
         });
         for (enzymexla::GPUWrapperOp wrapper : toHandle) {
           // clang-format off
@@ -2906,6 +3537,116 @@ struct ConvertParallelToGPU1Pass
   }
 };
 
+/// Returns the value that \p v is a view or offset of, looking through the ops
+/// that derive one pointer or memref from another.
+static Value getUnderlyingPointer(Value v) {
+  while (Operation *op = v.getDefiningOp()) {
+    if (auto view = dyn_cast<ViewLikeOpInterface>(op))
+      v = view.getViewSource();
+    else if (auto gep = dyn_cast<LLVM::GEPOp>(op))
+      v = gep.getBase();
+    else if (auto cast = dyn_cast<LLVM::AddrSpaceCastOp>(op))
+      v = cast.getArg();
+    else if (auto p2m = dyn_cast<enzymexla::Pointer2MemrefOp>(op))
+      v = p2m.getSource();
+    else if (auto m2p = dyn_cast<enzymexla::Memref2PointerOp>(op))
+      v = m2p.getSource();
+    else
+      break;
+  }
+  return v;
+}
+
+/// Returns true if \p v cannot be based on the host function argument \p arg:
+/// it is not a pointer, or it is a view of another argument, an allocation or
+/// a global.
+static bool isNotBasedOn(Value v, BlockArgument arg) {
+  if (!isa<LLVM::LLVMPointerType, MemRefType>(v.getType()))
+    return true;
+  Value root = getUnderlyingPointer(v);
+  if (auto rootArg = dyn_cast<BlockArgument>(root))
+    return rootArg != arg && rootArg.getOwner() == arg.getOwner();
+  Operation *def = root.getDefiningOp();
+  if (isa<LLVM::AddressOfOp, memref::GetGlobalOp>(def))
+    return true;
+  auto memEffects = dyn_cast<MemoryEffectOpInterface>(def);
+  return memEffects &&
+         memEffects.getEffectOnValue<MemoryEffects::Allocate>(root).has_value();
+}
+
+/// Returns the LLVM argument attributes of the host function argument that
+/// \p launch passes as kernel operand \p idx, keeping only those that still
+/// hold for the kernel argument.
+static NamedAttrList getHostArgAttrs(gpu::LaunchFuncOp launch, unsigned idx) {
+  NamedAttrList attrs;
+  auto arg = dyn_cast<BlockArgument>(launch.getKernelOperand(idx));
+  if (!arg)
+    return attrs;
+  auto func = dyn_cast<FunctionOpInterface>(arg.getOwner()->getParentOp());
+  if (!func || arg.getOwner() != &func.getFunctionBody().front() ||
+      !func->isProperAncestor(launch))
+    return attrs;
+  DictionaryAttr argAttrs = func.getArgAttrDict(arg.getArgNumber());
+  if (!argAttrs)
+    return attrs;
+
+  // These describe the value or the accesses through it within the host
+  // function, so they hold for the kernel, which runs within it. Attributes
+  // describing the calling convention, such as byval, do not.
+  static constexpr StringLiteral kValueAttrs[] = {
+      "llvm.align",     "llvm.dereferenceable", "llvm.dereferenceable_or_null",
+      "llvm.nocapture", "llvm.nofree",          "llvm.nonnull",
+      "llvm.noundef",   "llvm.readnone",        "llvm.readonly",
+      "llvm.writeonly"};
+  for (StringRef name : kValueAttrs)
+    if (Attribute attr = argAttrs.get(name))
+      attrs.set(name, attr);
+
+  // noalias only holds if the kernel does not also get another pointer based
+  // on the argument.
+  StringRef noAlias = LLVM::LLVMDialect::getNoAliasAttrName();
+  if (Attribute attr = argAttrs.get(noAlias)) {
+    bool othersDisjoint = true;
+    for (auto [i, operand] : llvm::enumerate(launch.getKernelOperands()))
+      if (i != idx && !isNotBasedOn(operand, arg))
+        othersDisjoint = false;
+    if (othersDisjoint)
+      attrs.set(noAlias, attr);
+  }
+  return attrs;
+}
+
+/// Outlining a kernel into a gpu.func drops the LLVM attributes of the host
+/// function arguments it uses. Copy those that hold for every launch back onto
+/// the kernel arguments.
+static void propagateHostArgAttrs(Operation *root,
+                                  SymbolTableCollection &symbolTable) {
+  llvm::MapVector<gpu::GPUFuncOp, SmallVector<gpu::LaunchFuncOp>> launches;
+  root->walk([&](gpu::LaunchFuncOp launch) {
+    if (auto func = dyn_cast_or_null<gpu::GPUFuncOp>(
+            symbolTable.lookupNearestSymbolFrom(launch, launch.getKernel())))
+      launches[func].push_back(launch);
+  });
+
+  for (auto &[func, funcLaunches] : launches) {
+    for (unsigned idx = 0, e = func.getNumArguments(); idx < e; ++idx) {
+      if (funcLaunches.front().getKernelOperand(idx).getType() !=
+          func.getArgumentTypes()[idx])
+        continue;
+      NamedAttrList attrs = getHostArgAttrs(funcLaunches.front(), idx);
+      for (gpu::LaunchFuncOp launch : ArrayRef(funcLaunches).drop_front()) {
+        NamedAttrList other = getHostArgAttrs(launch, idx);
+        for (NamedAttribute attr : llvm::to_vector(attrs))
+          if (other.get(attr.getName()) != attr.getValue())
+            attrs.erase(attr.getName());
+      }
+      for (NamedAttribute attr : attrs)
+        if (!func.getArgAttr(idx, attr.getName()))
+          func.setArgAttr(idx, attr.getName(), attr.getValue());
+    }
+  }
+}
+
 struct ConvertParallelToGPU2Pass
     : public enzyme::impl::ConvertParallelToGPU2Base<
           ConvertParallelToGPU2Pass> {
@@ -2925,6 +3666,43 @@ gdgo->erase();
 }
 */
 
+    {
+      // Lower the reductions across the threads of a block. They keep their
+      // partial results in workgroup memory, which they declare as attributions
+      // of the kernel; the lowering to LLVM takes shared memory as a global,
+      // so make each one an alloca SharedMemrefAllocaToGlobal turns into one.
+      RewritePatternSet patterns(&getContext());
+      populateGpuAllReducePatterns(patterns);
+      GreedyRewriteConfig config;
+      config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
+      if (failed(applyPatternsGreedily(getOperation(), std::move(patterns),
+                                       config))) {
+        signalPassFailure();
+        return;
+      }
+      getOperation()->walk([&](gpu::GPUFuncOp func) {
+        unsigned numAttributions = func.getNumWorkgroupAttributions();
+        if (numAttributions == 0)
+          return;
+        assert(func.getNumPrivateAttributions() == 0 &&
+               "expected no private attributions");
+        Block &entry = func.getBody().front();
+        OpBuilder builder(&entry, entry.begin());
+        for (BlockArgument arg : func.getWorkgroupAttributionBBArgs()) {
+          auto type = cast<MemRefType>(arg.getType());
+          auto alloca = memref::AllocaOp::create(
+              builder, arg.getLoc(),
+              MemRefType::get(type.getShape(), type.getElementType(), {},
+                              /* memspace */ 5));
+          arg.replaceAllUsesWith(alloca);
+        }
+        entry.eraseArguments(func.getFirstWorkgroupAttributionIndex(),
+                             numAttributions);
+        func->removeAttr(func.getWorkgroupAttributionsAttrName());
+        func->removeAttr(func.getWorkgroupAttribAttrsAttrName());
+      });
+    }
+
     RewritePatternSet patterns(&getContext());
     if (emitGPUKernelLaunchBounds)
       patterns.insert<AddLaunchBounds>(&getContext());
@@ -2942,6 +3720,7 @@ gdgo->erase();
     }
     SymbolTableCollection symbolTable;
     symbolTable.getSymbolTable(getOperation());
+    propagateHostArgAttrs(getOperation(), symbolTable);
     getOperation()->walk([&](GPUErrorOp err) {
       std::string sm;
       // The host symbol whose address the program passes around; outlined

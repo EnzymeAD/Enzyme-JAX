@@ -5,7 +5,7 @@
 // the greedy driver is not allowed to iterate, so the pattern is not applied.
 
 // GEN-LABEL: transform.named_sequence @__transform_main
-// GEN: transform.apply_patterns to %{{.*}} {
+// GEN: transform.enzyme_hlo.apply_patterns to %{{.*}} {
 // GEN-NEXT: transform.apply_patterns.enzyme_hlo.add_terms_to_reduce
 // GEN: } max_iterations = 0 : !transform.any_op
 // GEN-NOT: max_num_rewrites

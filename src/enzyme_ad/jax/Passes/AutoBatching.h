@@ -1,5 +1,6 @@
 #pragma once
 
+#include "src/enzyme_ad/jax/BlockOpOrder.h"
 #include "src/enzyme_ad/jax/CheckedRewrite.h"
 #include "src/enzyme_ad/jax/Implementations/WhileLoopInfo.h"
 #include "src/enzyme_ad/jax/Utils.h"
@@ -125,8 +126,10 @@ struct SliceToBatchBase
 
   SliceToBatchBase(
       std::function<mlir::Operation *(mlir::Operation *)> isValidTargetOp,
-      mlir::MLIRContext *ctx, mlir::PatternBenefit benefit = 1)
-      : Base(ctx, benefit), isValidTargetOp(isValidTargetOp) {}
+      mlir::MLIRContext *ctx, mlir::PatternBenefit benefit = 1,
+      mlir::enzyme::BlockOpOrder *blockOrder = nullptr)
+      : Base(ctx, benefit), isValidTargetOp(isValidTargetOp),
+        blockOrder(blockOrder) {}
 
   llvm::LogicalResult
   matchAndRewriteImpl(mlir::stablehlo::SliceOp sliceOp,
@@ -134,21 +137,24 @@ struct SliceToBatchBase
 
 protected:
   std::function<mlir::Operation *(mlir::Operation *)> isValidTargetOp;
+  mlir::enzyme::BlockOpOrder *blockOrder = nullptr;
 };
 
 template <typename OpTy> struct SliceToBatch : public SliceToBatchBase {
-  SliceToBatch(mlir::MLIRContext *ctx, mlir::PatternBenefit benefit = 1)
+  SliceToBatch(mlir::MLIRContext *ctx, mlir::PatternBenefit benefit = 1,
+               mlir::enzyme::BlockOpOrder *blockOrder = nullptr)
       : SliceToBatchBase(
             [](mlir::Operation *op) -> mlir::Operation * {
               return llvm::dyn_cast_or_null<OpTy>(op);
             },
-            ctx, benefit) {}
+            ctx, benefit, blockOrder) {}
 };
 
 template <typename OpTy>
 struct SliceToBatchWithReshapeLikeCheck : public SliceToBatchBase {
-  SliceToBatchWithReshapeLikeCheck(mlir::MLIRContext *ctx,
-                                   mlir::PatternBenefit benefit = 1)
+  SliceToBatchWithReshapeLikeCheck(
+      mlir::MLIRContext *ctx, mlir::PatternBenefit benefit = 1,
+      mlir::enzyme::BlockOpOrder *blockOrder = nullptr)
       : SliceToBatchBase(
             [](mlir::Operation *op) -> mlir::Operation * {
               if (!op) {
@@ -161,20 +167,23 @@ struct SliceToBatchWithReshapeLikeCheck : public SliceToBatchBase {
               }
               return nullptr;
             },
-            ctx, benefit) {}
+            ctx, benefit, blockOrder) {}
 };
 
 template <typename OpTy>
 struct SliceToBatchReduceLike : public SliceToBatchBase {
   SliceToBatchReduceLike(mlir::MLIRContext *ctx,
-                         mlir::PatternBenefit benefit = 1)
-      : SliceToBatchBase(checkValidReduceOpForBatching<OpTy>, ctx, benefit) {}
+                         mlir::PatternBenefit benefit = 1,
+                         mlir::enzyme::BlockOpOrder *blockOrder = nullptr)
+      : SliceToBatchBase(checkValidReduceOpForBatching<OpTy>, ctx, benefit,
+                         blockOrder) {}
 };
 
 struct SliceToBatchElementwise : public SliceToBatchBase {
   SliceToBatchElementwise(mlir::MLIRContext *ctx,
-                          mlir::PatternBenefit benefit = 1)
-      : SliceToBatchBase(CheckElementwise, ctx, benefit) {}
+                          mlir::PatternBenefit benefit = 1,
+                          mlir::enzyme::BlockOpOrder *blockOrder = nullptr)
+      : SliceToBatchBase(CheckElementwise, ctx, benefit, blockOrder) {}
 };
 
 bool raiseDynamicSliceToGather(
@@ -290,14 +299,11 @@ struct WhileIsCopySimplify
                       mlir::PatternRewriter &rewriter) const;
 
 private:
-  std::optional<llvm::SmallVector<mlir::Operation *>> extractValidUpdateChain(
-      mlir::PatternRewriter &rewriter,
-      mlir::stablehlo::DynamicUpdateSliceOp dusOp,
-      mlir::stablehlo::WhileOp whileOp,
-      const llvm::MapVector<mlir::Value,
-                            mlir::enzyme::WhileLoopInfo::AffineIndexInfo>
-          &affineIndexInfo,
-      mlir::enzyme::WhileLoopInfo &info) const;
+  std::optional<llvm::SmallVector<mlir::Operation *>>
+  extractValidUpdateChain(mlir::PatternRewriter &rewriter,
+                          mlir::stablehlo::DynamicUpdateSliceOp dusOp,
+                          mlir::stablehlo::WhileOp whileOp,
+                          mlir::enzyme::WhileLoopInfo &info) const;
 
   bool extractValidUpdateChainInner(
       mlir::PatternRewriter &rewriter, mlir::Operation *op,
@@ -305,21 +311,14 @@ private:
       llvm::SmallVectorImpl<mlir::Operation *> &updateChain) const;
 
   template <typename OpTy>
-  llvm::SmallVector<int64_t> getInductionVariableDimension(
-      OpTy op,
-      const llvm::MapVector<mlir::Value,
-                            mlir::enzyme::WhileLoopInfo::AffineIndexInfo>
-          &affineIndexInfo,
-      mlir::stablehlo::WhileOp whileOp,
-      mlir::enzyme::WhileLoopInfo &info) const;
+  llvm::SmallVector<int64_t>
+  getInductionVariableDimension(OpTy op, mlir::stablehlo::WhileOp whileOp,
+                                mlir::enzyme::WhileLoopInfo &info) const;
 
-  llvm::SmallVector<int64_t> getInductionVariableDimension(
-      mlir::OperandRange startIndices,
-      const llvm::MapVector<mlir::Value,
-                            mlir::enzyme::WhileLoopInfo::AffineIndexInfo>
-          &affineIndexInfo,
-      mlir::stablehlo::WhileOp whileOp,
-      mlir::enzyme::WhileLoopInfo &info) const;
+  llvm::SmallVector<int64_t>
+  getInductionVariableDimension(mlir::OperandRange startIndices,
+                                mlir::stablehlo::WhileOp whileOp,
+                                mlir::enzyme::WhileLoopInfo &info) const;
 };
 
 // A while loop tagged enzymexla.parallel iterates a raised kernel's parallel
@@ -378,7 +377,8 @@ struct AutoBatchingPassPipelineOptions {
 
 void populateAutoBatchingPassPatterns(RewritePatternSet &patterns,
                                       MLIRContext *ctx,
-                                      AutoBatchingPassPipelineOptions options);
+                                      AutoBatchingPassPipelineOptions options,
+                                      BlockOpOrder *blockOrder = nullptr);
 
 } // namespace enzyme
 } // namespace mlir

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Enzyme/MLIR/Dialect/Ops.h"
 #include "Enzyme/MLIR/Implementations/CoreDialectsAutoDiffImplementations.h"
 #include "Enzyme/MLIR/Interfaces/AutoDiffOpInterface.h"
 #include "Enzyme/MLIR/Interfaces/GradientUtils.h"
@@ -62,6 +63,9 @@ inline bool isBatchInvariant(Value batched, ArrayRef<int64_t> batchSizes) {
       return isBatchInvariant(operand, batchSizes);
     });
 
+  if (auto ebcast = dyn_cast_or_null<enzyme::BroadcastOp>(def))
+    return ebcast.getShape().size() >= batchSizes.size();
+
   auto bcast = dyn_cast_or_null<stablehlo::BroadcastInDimOp>(def);
   if (!bcast)
     return false;
@@ -81,6 +85,9 @@ inline bool isBatchInvariant(Value batched, ArrayRef<int64_t> batchSizes) {
 inline Value getFirstBatchElement(OpBuilder &builder, Location loc,
                                   Value batched, RankedTensorType ty,
                                   ArrayRef<int64_t> batchSizes) {
+  if (auto ebcast = batched.getDefiningOp<enzyme::BroadcastOp>())
+    if (ebcast.getInput().getType() == ty)
+      return ebcast.getInput();
   SmallVector<int64_t> starts(batchSizes.size() + ty.getRank(), 0);
   SmallVector<int64_t> limits(batchSizes.size(), 1);
   llvm::append_range(limits, ty.getShape());
@@ -338,6 +345,24 @@ struct SHLOGenericBatchOpInterface
                             IRMapping &mapper,
                             ArrayRef<int64_t> batchSizes) const {
     return genericCreateBatch(src, builder, mapper, batchSizes);
+  }
+};
+
+// Batching model for regionless ops that natively accept arbitrary leading
+// batch dimensions without modifying attributes or properties.
+template <typename OpTy>
+struct LeadingBatchOpInterface
+    : public BatchOpInterface::ExternalModel<LeadingBatchOpInterface<OpTy>,
+                                             OpTy> {
+  LogicalResult createBatch(Operation *src, OpBuilder &builder,
+                            IRMapping &mapper,
+                            ArrayRef<int64_t> batchSizes) const {
+    assert(src->getNumRegions() == 0 &&
+           "LeadingBatchOpInterface does not batch nested regions");
+    Operation *cloned = builder.clone(*src, mapper);
+    for (Value res : cloned->getResults())
+      res.setType(applyBatchSizes(res.getType(), batchSizes));
+    return success();
   }
 };
 

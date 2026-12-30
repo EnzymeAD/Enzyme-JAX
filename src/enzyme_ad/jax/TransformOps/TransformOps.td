@@ -1,5 +1,7 @@
 include "mlir/Dialect/Transform/Interfaces/TransformInterfaces.td"
 include "mlir/Dialect/Transform/IR/TransformDialect.td"
+include "mlir/IR/RegionKindInterface.td"
+include "mlir/Interfaces/SideEffectInterfaces.td"
 
 def SearchablePatternDescriptorOpInterface :
     OpInterface<"SearchablePatternDescriptorOpInterface",
@@ -17,12 +19,67 @@ def SearchablePatternDescriptorOpInterface :
   ];
 }
 
+def BlockOrderPatternDescriptorOpInterface :
+    OpInterface<"BlockOrderPatternDescriptorOpInterface",
+                [PatternDescriptorOpInterface]> {
+  let cppNamespace = "::mlir::transform";
+  let methods = [
+    InterfaceMethod<
+      [{Populates patterns with an optional incremental block op order.}],
+      "void",
+      "populatePatternsWithBlockOrder",
+      (ins "::mlir::RewritePatternSet &":$patterns,
+           "::mlir::enzyme::BlockOpOrder *":$blockOrder)>,
+  ];
+}
+
+def ApplyEnzymeHLOPatternsOp : TransformDialectOp<"enzyme_hlo.apply_patterns",
+    [TransformOpInterface, TransformEachOpTrait,
+     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
+     ReportTrackingListenerFailuresOpTrait]
+        # GraphRegionNoTerminator.traits> {
+  let summary = "Greedily applies patterns with incremental block op ordering";
+  let description = [{
+    Applies the patterns listed in its region to the body of the target op,
+    mirroring `transform.apply_patterns` while maintaining an incremental
+    `mlir::enzyme::BlockOpOrder` alongside the transform tracking listener.
+  }];
+
+  let arguments = (ins
+    TransformHandleTypeInterface:$target,
+    UnitAttr:$apply_cse,
+    DefaultValuedAttr<I64Attr, "-1">:$max_iterations,
+    DefaultValuedAttr<I64Attr, "-1">:$max_num_rewrites);
+  let results = (outs);
+  let regions = (region MaxSizedRegion<1>:$patterns);
+
+  let assemblyFormat = "`to` $target $patterns oilist(`apply_cse` $apply_cse | `max_iterations` `=` $max_iterations | `max_num_rewrites` `=` $max_num_rewrites) attr-dict `:` type($target)";
+  let hasVerifier = 1;
+
+  let skipDefaultBuilders = 1;
+  let builders = [
+    OpBuilder<(ins
+        "Value":$target,
+        CArg<"function_ref<void(OpBuilder &, Location)>", "nullptr">:
+            $bodyBuilder)>,
+  ];
+
+  let extraClassDeclaration = [{
+    ::mlir::DiagnosedSilenceableFailure applyToOne(
+      ::mlir::transform::TransformRewriter &rewriter,
+      ::mlir::Operation *target,
+      ::mlir::transform::ApplyToEachResultList &results,
+      ::mlir::transform::TransformState &state);
+  }];
+}
+
 class EnzymeHLOPatternOp<string mnemonic, list<Trait> traits = []>
     : Op<Transform_Dialect,
          "apply_patterns.enzyme_hlo." # mnemonic,
           // For some reason, inherited methods are not getting declared...
          !listconcat(
             [DeclareOpInterfaceMethods<SearchablePatternDescriptorOpInterface>,
+             DeclareOpInterfaceMethods<BlockOrderPatternDescriptorOpInterface>,
              DeclareOpInterfaceMethods<PatternDescriptorOpInterface>],
             traits)> {
   let arguments = (ins OptionalAttr<I64Attr>:$benefit);
@@ -156,6 +213,10 @@ def ApplyDynamicSliceToStaticPatterns : EnzymeHLOPatternOp<
 def ApplyDynamicUpdateSliceElimPatterns : EnzymeHLOPatternOp<
     "dynamic_update_slice_elim"> {
   let patterns = ["DynamicUpdateSliceElim"];
+}
+def ApplyDeadDUSWriteElimPatterns : EnzymeHLOPatternOp<
+    "dead_dus_write_elim"> {
+  let patterns = ["DeadDUSWriteElim"];
 }
 def ApplyReduceToReshapePatterns : EnzymeHLOPatternOp<
     "reduce_to_reshape"> {
@@ -579,6 +640,14 @@ def ApplyDynamicSliceTransposePatterns : EnzymeHLOPatternOp<
     "dynamic_slice_transpose"> {
   let patterns = ["SliceTransposeBase<stablehlo::DynamicSliceOp>"];
 }
+def ApplySliceTransposeToReshapePatterns : EnzymeHLOPatternOp<
+    "slice_transpose_to_reshape"> {
+  let patterns = ["SliceTransposeToReshapeBase<stablehlo::SliceOp>"];
+}
+def ApplyDynamicSliceTransposeToReshapePatterns : EnzymeHLOPatternOp<
+    "dynamic_slice_transpose_to_reshape"> {
+  let patterns = ["SliceTransposeToReshapeBase<stablehlo::DynamicSliceOp>"];
+}
 def ApplySliceBroadcastPatterns : EnzymeHLOPatternOp<
     "slice_broadcast"> {
   let patterns = ["SliceBroadcast"];
@@ -594,6 +663,10 @@ def ApplySliceGatherPatterns : EnzymeHLOPatternOp<
 def ApplyTransposeGatherPatterns : EnzymeHLOPatternOp<
     "transpose_gather"> {
   let patterns = ["TransposeGather"];
+}
+def ApplyTransposeLikeBroadcastGatherPatterns : EnzymeHLOPatternOp<
+    "transpose_like_broadcast_gather"> {
+  let patterns = ["TransposeLikeBroadcastGather"];
 }
 def ApplyReshapeGatherPatterns : EnzymeHLOPatternOp<
     "reshape_gather"> {
@@ -611,13 +684,33 @@ def ApplyBroadcastPadPatterns : EnzymeHLOPatternOp<
     "broadcast_pad"> {
   let patterns = ["BroadcastPad"];
 }
-def ApplyMulZeroPadPatterns : EnzymeHLOPatternOp<
+def ApplyMulZeroPadPatterns : EnzymeHLOParameterizedPatternOp<
     "mul_zero_pad"> {
-  let patterns = ["MulZeroPad"];
+  let arguments = (ins OptionalAttr<I64Attr>:$benefit,
+                   DefaultValuedAttr<BoolAttr, "true">:$parameter);
+  let assemblyFormat = "prop-dict attr-dict";
+  let extraClassDeclaration = [{
+    ::llvm::SmallVector<::mlir::DictionaryAttr>
+    static getPossibleAttrCombinations(::mlir::Builder &builder) {
+      return {builder.getDictionaryAttr(
+                  builder.getNamedAttr("parameter",
+                                       builder.getBoolAttr(true)))};
+    }
+  }];
 }
-def ApplyDivZeroPadPatterns : EnzymeHLOPatternOp<
+def ApplyDivZeroPadPatterns : EnzymeHLOParameterizedPatternOp<
     "div_zero_pad"> {
-  let patterns = ["DivZeroPad"];
+  let arguments = (ins OptionalAttr<I64Attr>:$benefit,
+                   DefaultValuedAttr<BoolAttr, "true">:$parameter);
+  let assemblyFormat = "prop-dict attr-dict";
+  let extraClassDeclaration = [{
+    ::llvm::SmallVector<::mlir::DictionaryAttr>
+    static getPossibleAttrCombinations(::mlir::Builder &builder) {
+      return {builder.getDictionaryAttr(
+                  builder.getNamedAttr("parameter",
+                                       builder.getBoolAttr(true)))};
+    }
+  }];
 }
 def ApplyTransposePadPatterns : EnzymeHLOPatternOp<
     "transpose_pad"> {
@@ -635,6 +728,11 @@ def ApplyTransposeConvertPatterns : EnzymeHLOPatternOp<
     "transpose_convert"> {
   let patterns = ["TransposeConvert"];
 }
+def ApplyEnzymeTransposeToStableHLOPatterns : EnzymeHLOPatternOp<
+    "enzyme_transpose_to_stablehlo"> {
+  let patterns = ["EnzymeTransposeToStableHLO"];
+}
+
 def ApplyTransposeTransposePatterns : EnzymeHLOPatternOp<
     "transpose_transpose"> {
   let patterns = ["TransposeTranspose"];
@@ -808,7 +906,8 @@ def ApplyFactorScalarsInDotGeneral : EnzymeHLOPatternOp<
 }
 
 def ApplyTransposeElementwisePatterns : EnzymeHLOParameterizedPatternOp<
-    "transpose_elementwise"> {
+    "transpose_elementwise",
+    [DeclareOpInterfaceMethods<BlockOrderPatternDescriptorOpInterface>]> {
   let arguments = (ins OptionalAttr<I64Attr>:$benefit, BoolAttr:$parameter);
   let assemblyFormat = "prop-dict attr-dict";
   // TODO: this should be made better searchable.
@@ -916,9 +1015,19 @@ def ApplyBinopPadToConcatAddPatterns : EnzymeHLOPatternOp<
     "binop_pad_to_concat_add"> {
   let patterns = ["BinopPadToConcat<stablehlo::AddOp>"];
 }
-def ApplyBinopPadToConcatMulPatterns : EnzymeHLOPatternOp<
+def ApplyBinopPadToConcatMulPatterns : EnzymeHLOParameterizedPatternOp<
     "binop_pad_to_concat_mul"> {
-  let patterns = ["BinopPadToConcat<stablehlo::MulOp>"];
+  let arguments = (ins OptionalAttr<I64Attr>:$benefit,
+                   DefaultValuedAttr<BoolAttr, "true">:$parameter);
+  let assemblyFormat = "prop-dict attr-dict";
+  let extraClassDeclaration = [{
+    ::llvm::SmallVector<::mlir::DictionaryAttr>
+    static getPossibleAttrCombinations(::mlir::Builder &builder) {
+      return {builder.getDictionaryAttr(
+                  builder.getNamedAttr("parameter",
+                                       builder.getBoolAttr(true)))};
+    }
+  }];
 }
 def ApplyBinopConstPadAddPatterns : EnzymeHLOPatternOp<
     "binop_const_pad_add"> {
@@ -978,7 +1087,21 @@ def ApplyBinopConstSimplify : EnzymeHLOPatternOp<
 
 def ApplyBitcastConvertCancellation : EnzymeHLOPatternOp<
     "bitcast_convert_cancellation"> {
-  let patterns = ["BitcastConvertCancellation"];
+  let patterns = [
+    "BitcastConvertCancellation",
+    "BitcastConvertUnsignedOpSimplify<stablehlo::DivOp>",
+    "BitcastConvertUnsignedOpSimplify<stablehlo::RemOp>",
+    "BitcastConvertUnsignedOpSimplify<stablehlo::MaxOp>",
+    "BitcastConvertUnsignedOpSimplify<stablehlo::MinOp>"
+  ];
+}
+def ApplyBitcastConvertSimplify : EnzymeHLOPatternOp<
+    "bitcast_convert_simplify"> {
+  let patterns = ["BitcastConvertSimplify"];
+}
+def ApplyBitcastConvertConstProp : EnzymeHLOOptionalParameterPatternOp<
+    "bitcast_convert_const_prop"> {
+  let patterns = ["BitcastConvertConstProp"];
 }
 def ApplyUnaryPadPushConvertPatterns : EnzymeHLOPatternOp<
     "unary_pad_push_convert"> {
@@ -1414,6 +1537,16 @@ def GatherOpCanonPatterns : EnzymeHLOPatternOp<
   let patterns = ["GatherOpCanon"];
 }
 
+def ApplyGatherIndexRunsToSlicesPatterns : EnzymeHLOPatternOp<
+    "gather_index_runs_to_slices"> {
+  let patterns = ["GatherIndexRunsToSlices"];
+}
+
+def ApplyScatterIndexRunsToDynamicUpdateSlicesPatterns : EnzymeHLOPatternOp<
+    "scatter_index_runs_to_dynamic_update_slices"> {
+  let patterns = ["ScatterIndexRunsToDynamicUpdateSlices"];
+}
+
 def ScatterOpCanonPatterns : EnzymeHLOPatternOp<
     "scatter_op_canon"> {
   let patterns = ["ScatterOpCanon"];
@@ -1834,6 +1967,11 @@ def SelectToLogical : EnzymeHLOPatternOp<
   let patterns = ["SelectToLogical"];
 }
 
+def SelectCompareToMinMax : EnzymeHLOPatternOp<
+    "select_compare_to_minmax"> {
+  let patterns = ["SelectCompareToMinMax"];
+}
+
 def SelectSelectSameCond : EnzymeHLOPatternOp<
     "select_select_same_cond"> {
   let patterns = ["SelectSelectSameCond"];
@@ -1862,6 +2000,11 @@ def ZeroExtentTensorCanonPatterns : EnzymeHLOPatternOp<
 def ReorderElementwiseAndShapeOpPatterns : EnzymeHLOPatternOp<
     "reorder_elementwise_and_shape_op"> {
   let patterns = ["ReorderElementwiseAndShapeOp"];
+}
+
+def ReorderElementwiseAndTransposePatterns : EnzymeHLOPatternOp<
+    "reorder_elementwise_and_transpose"> {
+  let patterns = ["ReorderElementwiseAndTranspose"];
 }
 
 def TransposeSimplifyPatterns : EnzymeHLOPatternOp<
@@ -2015,7 +2158,8 @@ def NotSelectSimplifyPatterns : EnzymeHLOPatternOp<
 }
 
 def ApplyCommonCompareExpressionRewrite : EnzymeHLOParameterizedPatternOp<
-    "common_compare_expression_rewrite"> {
+    "common_compare_expression_rewrite",
+    [DeclareOpInterfaceMethods<BlockOrderPatternDescriptorOpInterface>]> {
   let arguments = (ins OptionalAttr<I64Attr>:$benefit, BoolAttr:$parameter);
   let assemblyFormat = "prop-dict attr-dict";
   // TODO: this should be made better searchable.
@@ -2213,6 +2357,12 @@ def ReshapeTransposeToBroadcastPatterns : EnzymeHLOPatternOp<
   "reshape_transpose_to_broadcast"
 > {
   let patterns = ["ReshapeTransposeToBroadcast"];
+}
+
+def ReshapeTransposeToTransposePatterns : EnzymeHLOPatternOp<
+  "reshape_transpose_to_transpose"
+> {
+  let patterns = ["ReshapeTransposeToTranspose"];
 }
 
 def TransposeConcatPatterns : EnzymeHLOPatternOp<
@@ -2477,7 +2627,8 @@ def TransposeSelect : EnzymeHLOPatternOp<
 
 def ApplySumToConvPatterns : EnzymeHLOParameterizedPatternOp<
     "sum_to_conv"> {
-  let arguments = (ins OptionalAttr<I64Attr>:$benefit, BoolAttr:$parameter);
+  let arguments = (ins OptionalAttr<I64Attr>:$benefit, BoolAttr:$parameter,
+                       OptionalAttr<I64Attr>:$precision);
   let assemblyFormat = "prop-dict attr-dict";
   // TODO: this should be made better searchable.
   let extraClassDeclaration = [{
@@ -2748,6 +2899,11 @@ def SimplifyRotate : EnzymeHLOPatternOp<
   let patterns = ["SimplifyBoundary<enzymexla::RotateOp>"];
 }
 
+def ApplySimplifyUpdateWithoutCornersPatterns : EnzymeHLOPatternOp<
+  "simplify_updatewithoutcorners"> {
+  let patterns = ["SimplifyUpdateWithoutCorners"];
+}
+
 def ExtendPad : EnzymeHLOPatternOp<
   "extend_pad"> {
   let patterns = ["ExtendPad"];
@@ -2776,6 +2932,26 @@ def SliceRotate : EnzymeHLOPatternOp<
 def SliceWrap : EnzymeHLOPatternOp<
   "slice_wrap"> {
   let patterns = ["SliceWrap"];
+}
+
+def ReuseWrap : EnzymeHLOPatternOp<
+  "reuse_wrap"> {
+  let patterns = ["ReuseWrap"];
+}
+
+def ShrinkWrap : EnzymeHLOPatternOp<
+  "shrink_wrap"> {
+  let patterns = ["ShrinkWrap"];
+}
+
+def ShrinkExtend : EnzymeHLOPatternOp<
+  "shrink_extend"> {
+  let patterns = ["ShrinkExtend"];
+}
+
+def WrapSlicesToRotate : EnzymeHLOPatternOp<
+  "wrap_slices_to_rotate"> {
+  let patterns = ["WrapSlicesToRotate"];
 }
 
 def ReshapeWrap : EnzymeHLOPatternOp<
@@ -3281,7 +3457,8 @@ def ApplyTrivialReduceWindowToReduceOpPatterns : EnzymeHLOPatternOp<
 }
 
 def ApplySelfSubtractToConvolutionLikePatterns : EnzymeHLOParameterizedPatternOp<"self_subtract_to_convolution_like"> {
-  let arguments = (ins OptionalAttr<I64Attr>:$benefit, BoolAttr:$parameter);
+  let arguments = (ins OptionalAttr<I64Attr>:$benefit, BoolAttr:$parameter,
+                       OptionalAttr<I64Attr>:$precision);
   let assemblyFormat = "prop-dict attr-dict";
   // TODO: this should be made better searchable.
   let extraClassDeclaration = [{
@@ -3295,7 +3472,8 @@ def ApplySelfSubtractToConvolutionLikePatterns : EnzymeHLOParameterizedPatternOp
 }
 
 def ApplySelfAddToConvolutionLikePatterns : EnzymeHLOParameterizedPatternOp<"self_add_to_convolution_like"> {
-  let arguments = (ins OptionalAttr<I64Attr>:$benefit, BoolAttr:$parameter);
+  let arguments = (ins OptionalAttr<I64Attr>:$benefit, BoolAttr:$parameter,
+                       OptionalAttr<I64Attr>:$precision);
   let assemblyFormat = "prop-dict attr-dict";
   // TODO: this should be made better searchable.
   let extraClassDeclaration = [{
@@ -3309,7 +3487,8 @@ def ApplySelfAddToConvolutionLikePatterns : EnzymeHLOParameterizedPatternOp<"sel
 }
 
 def ApplySelfMulToConvolutionLikePatterns : EnzymeHLOParameterizedPatternOp<"self_mul_to_convolution_like"> {
-  let arguments = (ins OptionalAttr<I64Attr>:$benefit, BoolAttr:$parameter);
+  let arguments = (ins OptionalAttr<I64Attr>:$benefit, BoolAttr:$parameter,
+                       OptionalAttr<I64Attr>:$precision);
   let assemblyFormat = "prop-dict attr-dict";
   // TODO: this should be made better searchable.
   let extraClassDeclaration = [{
@@ -3397,6 +3576,19 @@ def ApplyConcatInsertDimScatterPatterns : EnzymeHLOPatternOp<
   let patterns = ["ConcatInsertDimToBatch<stablehlo::ScatterOp>"];
 }
 
+def ApplyConcatInsertDimTriangularSolvePatterns : EnzymeHLOPatternOp<
+    "concat_insert_dim_triangular_solve"> {
+  let patterns = ["ConcatInsertDimToBatch<stablehlo::TriangularSolveOp>"];
+}
+def ApplyConcatInsertDimCholeskyPatterns : EnzymeHLOPatternOp<
+    "concat_insert_dim_cholesky"> {
+  let patterns = ["ConcatInsertDimToBatch<stablehlo::CholeskyOp>"];
+}
+def ApplyConcatInsertDimLUPatterns : EnzymeHLOPatternOp<
+    "concat_insert_dim_lu"> {
+  let patterns = ["ConcatInsertDimToBatch<enzymexla::LUFactorizationOp>"];
+}
+
 def ApplyConcatInsertDimElementwisePatterns : EnzymeHLOPatternOp<
     "concat_insert_dim_elementwise"> {
   let patterns = ["ConcatInsertDimElementwiseToBatch"];
@@ -3453,6 +3645,19 @@ def ApplyReduceWindowSliceToBatchPatterns : EnzymeHLOPatternOp<
 def ApplyConvolutionSliceToBatchPatterns : EnzymeHLOPatternOp<
     "convolution_slice_to_batch"> {
   let patterns = ["SliceToBatch<stablehlo::ConvolutionOp>"];
+}
+
+def ApplyTriangularSolveSliceToBatchPatterns : EnzymeHLOPatternOp<
+    "triangular_solve_slice_to_batch"> {
+  let patterns = ["SliceToBatch<stablehlo::TriangularSolveOp>"];
+}
+def ApplyCholeskySliceToBatchPatterns : EnzymeHLOPatternOp<
+    "cholesky_slice_to_batch"> {
+  let patterns = ["SliceToBatch<stablehlo::CholeskyOp>"];
+}
+def ApplyLUSliceToBatchPatterns : EnzymeHLOPatternOp<
+    "lu_slice_to_batch"> {
+  let patterns = ["SliceToBatch<enzymexla::LUFactorizationOp>"];
 }
 
 def ApplyElementwiseSliceToBatchPatterns : EnzymeHLOPatternOp<
@@ -3524,7 +3729,7 @@ def EnzymeHLOUnroll : EnzymeHLOParameterizedPatternOp<
   }];
 }
 
-def ApplyReduceMulToDotGeneralPatterns : EnzymeHLOPatternOp<
+def ApplyReduceMulToDotGeneralPatterns : EnzymeHLOOptionalParameterPatternOp<
     "reduce_mul_to_dot_general"> {
   let patterns = ["ReduceMulToDotGeneral"];
 }
@@ -3536,7 +3741,7 @@ def ApplyDotGeneralNoContractionToMulPatterns : EnzymeHLOPatternOp<
     "dot_general_no_contraction_to_mul"> {
   let patterns = ["DotGeneralNoContractionToMul"];
 }
-def ApplySplitReduceAddMulToAddDotGeneralPatterns : EnzymeHLOPatternOp<
+def ApplySplitReduceAddMulToAddDotGeneralPatterns : EnzymeHLOOptionalParameterPatternOp<
     "split_reduce_add_mul_to_add_dot_general"> {
   let patterns = ["SplitReduceAddMulToAddDotGeneral"];
 }

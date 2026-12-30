@@ -37,12 +37,10 @@ module {
   }
 }
 // CHECK:    func.func private @with_constant_raised(%arg0: tensor<3x3xi64>, %arg1: tensor<3x3xi64>) -> (tensor<3x3xi64>, tensor<3x3xi64>) {
-// CHECK-NEXT:      %0 = stablehlo.reshape %arg1 : (tensor<3x3xi64>) -> tensor<9xi64>
-// CHECK-NEXT:      %1 = stablehlo.slice %0 [0:9:3] : (tensor<9xi64>) -> tensor<3xi64>
-// CHECK-NEXT:      %2 = stablehlo.reshape %1 : (tensor<3xi64>) -> tensor<3x1xi64>
-// CHECK-NEXT:      %3 = stablehlo.slice %arg0 [0:3, 1:3] : (tensor<3x3xi64>) -> tensor<3x2xi64>
-// CHECK-NEXT:      %4 = stablehlo.concatenate %2, %3, dim = 1 : (tensor<3x1xi64>, tensor<3x2xi64>) -> tensor<3x3xi64>
-// CHECK-NEXT:      return %4, %arg1 : tensor<3x3xi64>, tensor<3x3xi64>
+// CHECK-NEXT:      %0 = stablehlo.slice %arg1 [0:3, 0:1] : (tensor<3x3xi64>) -> tensor<3x1xi64>
+// CHECK-NEXT:      %1 = stablehlo.slice %arg0 [0:3, 1:3] : (tensor<3x3xi64>) -> tensor<3x2xi64>
+// CHECK-NEXT:      %2 = stablehlo.concatenate %0, %1, dim = 1 : (tensor<3x1xi64>, tensor<3x2xi64>) -> tensor<3x3xi64>
+// CHECK-NEXT:      return %2, %arg1 : tensor<3x3xi64>, tensor<3x3xi64>
 // CHECK-NEXT:    }
 
 module {

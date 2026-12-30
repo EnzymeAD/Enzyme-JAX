@@ -19,5 +19,5 @@ module {
 }
 
 // CHECK: gpu.module @gpumod___kern_Float32___12 {
-// CHECK:   gpu.func @__kern_Float32___12(%arg0: !llvm.ptr<1>) kernel {
+// CHECK:   gpu.func @__kern_Float32___12(%arg0: !llvm.ptr<1>) kernel attributes {known_block_size = array<i32: 1, 1, 1>} {
 // CHECK: gpu.launch_func async [%{{.+}}] @gpumod___kern_Float32___12::@__kern_Float32___12

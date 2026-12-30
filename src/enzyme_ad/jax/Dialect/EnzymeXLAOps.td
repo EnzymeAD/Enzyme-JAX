@@ -661,8 +661,7 @@ def ExtendOp: EnzymeXLA_Op<
 
 def UpdateWithoutCornersOp: EnzymeXLA_Op<
       "update_without_corners",
-      [Pure, SameOperandsAndResultElementType,
-       DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
+      [Pure, AllTypesMatch<["operand", "update", "result"]>]> {
   let summary = "Update without corners operation";
 
   let arguments = (ins
@@ -676,6 +675,8 @@ def UpdateWithoutCornersOp: EnzymeXLA_Op<
     I64Attr:$y2
   );
 
+  let hasFolder = 1;
+  let hasVerifier = 1;
   let results = (outs HLO_Tensor:$result);
 }
 
@@ -728,7 +729,8 @@ def GemmOp : EnzymeXLA_Op<"blas.gemm", [Pure, SameOperandsAndResultElementType]>
     TensorFloat:$beta,
     HLO_Tensor:$C,
     DefaultValuedAttr<EnzymeXLA_LapackTransposeAttr, "::mlir::enzymexla::LapackTranspose::none">:$transa,
-    DefaultValuedAttr<EnzymeXLA_LapackTransposeAttr, "::mlir::enzymexla::LapackTranspose::none">:$transb
+    DefaultValuedAttr<EnzymeXLA_LapackTransposeAttr, "::mlir::enzymexla::LapackTranspose::none">:$transb,
+    OptionalAttr<ArrayAttr>:$precision_config
   );
 
   let results = (outs
@@ -762,7 +764,8 @@ def SymmOp : EnzymeXLA_Op<"blas.symm", [Pure, SameOperandsAndResultElementType]>
     TensorFloat:$alpha,
     TensorFloat:$beta,
     EnzymeXLA_LapackSideAttr:$side,
-    EnzymeXLA_LapackUploAttr:$uplo
+    EnzymeXLA_LapackUploAttr:$uplo,
+    OptionalAttr<ArrayAttr>:$precision_config
   );
 
   let results = (outs
@@ -772,6 +775,8 @@ def SymmOp : EnzymeXLA_Op<"blas.symm", [Pure, SameOperandsAndResultElementType]>
   let assemblyFormat = [{
     $A `,` $B `,` $C `,` $alpha `,` $beta prop-dict attr-dict `:` functional-type(operands, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def SyrkOp: EnzymeXLA_Op<"blas.syrk", [Pure, SameOperandsAndResultElementType]> {
@@ -800,7 +805,8 @@ def SyrkOp: EnzymeXLA_Op<"blas.syrk", [Pure, SameOperandsAndResultElementType]> 
     TensorFloat:$beta,
     EnzymeXLA_LapackUploAttr:$uplo,
     EnzymeXLA_LapackUploAttr:$output_uplo,
-    DefaultValuedAttr<EnzymeXLA_LapackTransposeAttr, "::mlir::enzymexla::LapackTranspose::none">:$transpose
+    DefaultValuedAttr<EnzymeXLA_LapackTransposeAttr, "::mlir::enzymexla::LapackTranspose::none">:$transpose,
+    OptionalAttr<ArrayAttr>:$precision_config
   );
 
   let results = (outs
@@ -1503,6 +1509,25 @@ def FMulAddOp: EnzymeXLA_Op<"math.fmuladd", [Pure, SameOperandsAndResultType, El
 
   let assemblyFormat = [{
     $a `,` $b `,` $c attr-dict `:` type($result)
+  }];
+}
+
+def RcpApproxFtzOp: EnzymeXLA_Op<"math.rcp_approx_ftz", [Pure, SameOperandsAndResultType, Elementwise]> {
+  let summary = "Approximate reciprocal that flushes subnormals to zero";
+
+  let description = [{
+    Carries the semantics of `llvm.nvvm.rcp.approx.ftz.f` and
+    `llvm.nvvm.rcp.approx.ftz.d`.
+  }];
+
+  let arguments = (ins
+    FloatLike:$input
+  );
+
+  let results = (outs FloatLike:$result);
+
+  let assemblyFormat = [{
+    $input attr-dict `:` type($result)
   }];
 }
 

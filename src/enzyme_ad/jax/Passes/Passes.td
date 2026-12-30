@@ -243,7 +243,19 @@ def EnzymeHLOOptPass : Pass<"enzyme-hlo-opt"> {
         /*CLI argument=*/"structured_tensors_detection",
         /*type=*/"bool",
         /*default=*/"false",
-        /*description=*/"Enable detection of structured tensor operations (syrk, symm, etc.)">
+        /*description=*/"Enable detection of structured tensor operations (syrk, symm, etc.)">,
+    Option<
+        /*C++ variable name=*/"dot_general_precision",
+        /*CLI argument=*/"dot_general_precision",
+        /*type=*/"int64_t",
+        /*default=*/"0",
+        /*description=*/"Precision config for formed dot_general ops (0=default/omitted, 1=HIGH, 2=HIGHEST)">,
+    Option<
+        /*C++ variable name=*/"convolution_precision",
+        /*CLI argument=*/"convolution_precision",
+        /*type=*/"int64_t",
+        /*default=*/"0",
+        /*description=*/"Precision config for formed convolution ops (0=default/omitted, 1=HIGH, 2=HIGHEST)">
   ];
 }
 
@@ -571,6 +583,7 @@ def ConvertPolygeistToLLVM
     "arith::ArithDialect",
     "cf::ControlFlowDialect",
     "scf::SCFDialect",
+    "NVVM::NVVMDialect",
     "ROCDL::ROCDLDialect"
   ];
   let options =
@@ -623,7 +636,16 @@ def DelinearizeIndexingPass : Pass<"delinearize-indexing"> {
 
 
 def LowerKernelPass : Pass<"lower-kernel"> {
-  let summary = "Lower kernel to custom call";
+  let summary = "Lower kernel calls to backend-specific JIT wrappers";
+  let description = [{
+    Lowers `enzymexla.kernel_call` operations to `enzymexla.jit_call` wrappers
+    for the selected `backend` (`cuda` or `cpu`), deduplicating emitted wrappers
+    within each pass invocation. On the `cuda` backend, deduplicates launch
+    wrappers keyed on `(callee, launch dims, shmem, cluster dims)`. On the `cpu`
+    backend, lowers each kernel body into an `affine.parallel` loop over its 6-D
+    grid and block dimensions and deduplicates wrappers keyed on `(callee,
+    launch dims, call-site input types)`.
+  }];
   let dependentDialects = [
     "stablehlo::StablehloDialect",
     "gpu::GPUDialect", 
@@ -631,7 +653,9 @@ def LowerKernelPass : Pass<"lower-kernel"> {
     "affine::AffineDialect",
     "scf::SCFDialect",
     "arith::ArithDialect",
-    "tensor::TensorDialect"
+    "tensor::TensorDialect",
+    "enzymexla::EnzymeXLADialect",
+    "LLVM::LLVMDialect"
   ];
 
   let options = [
@@ -833,6 +857,12 @@ def LowerEnzymeXLABLASPass : Pass<"lower-enzymexla-blas"> {
         /*type=*/"int",
         /*default=*/"64",
         /*description=*/"Blas int width (32 or 64). Only used for CPU backend.">,
+    Option<
+        /*C++ variable name=*/"dot_general_precision",
+        /*CLI argument=*/"dot_general_precision",
+        /*type=*/"int64_t",
+        /*default=*/"0",
+        /*description=*/"Fallback precision config for dot_general ops emitted during BLAS lowering (0=default/omitted, 1=HIGH, 2=HIGHEST)">,
   ];
 }
 
@@ -945,6 +975,16 @@ def RaiseTritonCustomCallPass : Pass<"raise-triton-custom-call"> {
     "mlir::enzymexla::triton_ext::TritonExtDialect",
     "stablehlo::StablehloDialect"
   ];
+}
+
+def MarkJITCallCommandBufferCompatible
+    : Pass<"mark-jit-call-command-buffer-compatible", "mlir::ModuleOp"> {
+  let summary = "Mark jit_calls that can be recorded into a CUDA graph";
+  let description = [{
+    Attaches `enzymexla.command_buffer_compatible` to each jit_call whose
+    kernel launches can be captured once into a command buffer and
+    replayed for the same arguments.
+  }];
 }
 
 def LowerJITPass : Pass<"lower-jit"> {
@@ -1377,6 +1417,12 @@ def OptimizeCommunication : Pass<"optimize-communication"> {
        /*default=*/"2",
        /*description=*/"Optimize DUS of concat of slices">,
        Option<
+       /*C++ variable name=*/"dus_of_pad_comm",
+       /*CLI argument=*/"dus_of_pad_comm",
+       /*type=*/"int",
+       /*default=*/"1",
+       /*description=*/"Decompose narrow sharded DUS of a single-use pad into a fill DUS and an unpadded DUS">,
+       Option<
        /*C++ variable name=*/"wrap_to_pad_comm",
        /*CLI argument=*/"wrap_to_pad_comm",
        /*type=*/"int",
@@ -1616,6 +1662,10 @@ def ParallelLICM : Pass<"parallel-licm"> {
 
 def SCFParallelSerialization : Pass<"parallel-serialization"> {
   let summary = "Serialize SCF parallel loops";
+  let options = [
+    Option<"nestedOnly", "nested-only", "bool", /*default=*/"false",
+           "Only serialize the loops nested in another parallel loop">
+  ];
 }
 
 def FixGPUFunc : Pass<"fix-gpu-func", "mlir::gpu::GPUModuleOp"> {
@@ -1724,6 +1774,38 @@ def DropUnsupportedAttributesPass : Pass<"drop-unsupported-attributes", "ModuleO
   ];
 }
 
+def LowerJuliaCallbackPass : Pass<"lower-julia-callback", "ModuleOp"> {
+  let summary = "Lower reactant_julia_callback to the callback of a backend";
+  let description = [{
+    Rewrites each `stablehlo.custom_call @reactant_julia_callback` into the
+    custom call that XLA dispatches for `backend`:
+    `@reactant_julia_host_callback` on cpu, `@reactant_julia_cuda_callback` on
+    cuda and `@reactant_julia_rocm_callback` on rocm (or the corresponding
+    `*_data_callback` target when `backend_config` carries `callback_data`).
+
+    If `compile_fn` is set, it is the address of a function
+    `int64_t compile_fn(void *callback, const char *backend)`. It is called
+    with the `callback_ptr` of the backend config, and its result, the address
+    of the callback compiled for that backend, replaces the `callback_ptr`
+    (preserving `callback_data` when present). The pass fails if it returns 0.
+  }];
+  let dependentDialects = [];
+  let options = [
+    Option<
+        /*C++ variable name=*/"backend",
+        /*CLI argument=*/"backend",
+        /*type=*/"std::string",
+        /*default=*/"\"cpu\"",
+        /*description=*/"HW backend">,
+    Option<
+        /*C++ variable name=*/"compile_fn",
+        /*CLI argument=*/"compile_fn",
+        /*type=*/"size_t",
+        /*default=*/"0",
+        /*description=*/"Address of the function that compiles a callback for the backend">,
+  ];
+}
+
 def TrimCallsites : Pass<"trim-callsites"> {
   let summary = "Trim callsite debug info";
   let dependentDialects = [];
@@ -1806,6 +1888,16 @@ def ConvertAllConstantsToSplattedConstantPass : Pass<"convert-all-constants-to-s
   let summary = "Convert all constants to splatted constants. This is supposed to be used for debugging purposes when dumping the module.";
   let dependentDialects = [
     "stablehlo::StablehloDialect",
+  ];
+}
+
+def AffineParallelReductionsPass : Pass<"affine-parallel-reductions"> {
+  let summary = "Raise atomic accumulations in affine.parallel loops to "
+                "reductions of those loops";
+  let dependentDialects = [
+    "affine::AffineDialect",
+    "arith::ArithDialect",
+    "enzyme::EnzymeDialect",
   ];
 }
 

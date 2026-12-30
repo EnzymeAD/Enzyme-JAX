@@ -154,6 +154,24 @@ def MpiAllreduceOp : Comm_Op<"mpi.allreduce", [AllTypesMatch<["sendbuf", "recvbu
   let assemblyFormat = "$sendbuf `,` $reduceOp `,` $comm attr-dict `:` functional-type(operands, results)";
 }
 
+def MpiReduceOp : Comm_Op<"mpi.reduce", [AllTypesMatch<["sendbuf", "recvbuf"]>]> {
+  let summary = "Equivalent to `MPI_Reduce`";
+  let description = [{
+    Reduces `sendbuf` across all ranks in `comm` with `reduceOp`, and stores the result on rank `root`.
+    On every other rank, `recvbuf` is filled with zeros.
+  }];
+
+  let arguments = (ins
+    AnyTensor : $sendbuf,
+    MpiOpAttr : $reduceOp,
+    TensorI32 : $root,
+    MpiComm : $comm
+  );
+
+  let results = (outs AnyTensor : $recvbuf);
+  let assemblyFormat = "$sendbuf `,` $reduceOp `,` $root `,` $comm attr-dict `:` type($sendbuf)";
+}
+
 def MpiBcastOp : Comm_Op<"mpi.bcast", [AllTypesMatch<["inBuffer", "outBuffer"]>]> {
   let summary = "Equivalent to `MPI_Bcast`";
 

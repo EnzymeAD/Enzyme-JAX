@@ -57,10 +57,10 @@ module {
 }
 
 // CHECK-NOT: stablehlo.while
-// CHECK: %28 = stablehlo.reshape %15 : (tensor<32x64x1xf32>) -> tensor<32x1x64xf32>
-// CHECK-NEXT: %29 = stablehlo.dynamic_update_slice %28, %27, %c, %c, %1 : (tensor<32x1x64xf32>, tensor<32x1x1xf32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<32x1x64xf32>
-// CHECK-NEXT: %30 = stablehlo.reshape %29 : (tensor<32x1x64xf32>) -> tensor<32x64xf32>
-// CHECK-NEXT: return %30 : tensor<32x64xf32>
+// CHECK: %27 = stablehlo.reshape %14 : (tensor<32x64x1xf32>) -> tensor<32x1x64xf32>
+// CHECK-NEXT: %28 = stablehlo.dynamic_update_slice %27, %26, %c, %c, %1 : (tensor<32x1x64xf32>, tensor<32x1x1xf32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<32x1x64xf32>
+// CHECK-NEXT: %29 = stablehlo.reshape %28 : (tensor<32x1x64xf32>) -> tensor<32x64xf32>
+// CHECK-NEXT: return %29 : tensor<32x64xf32>
 
 module {
   func.func @main(%arg0: tensor<f32>, %arg1: tensor<f32>, %arg2: tensor<64x64xf32>, %arg3: tensor<32x64xf32>, %arg4: tensor<i64>) -> tensor<32x64xf32> {
@@ -118,15 +118,15 @@ module {
 }
 
 // CHECK-NOT: stablehlo.while
-// CHECK: %20 = stablehlo.multiply %10, %19 : tensor<32x1x1xf32>
-// CHECK-NEXT: %21 = stablehlo.reshape %16 : (tensor<32x64x1xf32>) -> tensor<32x1x64xf32>
-// CHECK-NEXT: %22 = stablehlo.broadcast_in_dim %arg1, dims = [] : (tensor<f32>) -> tensor<32x1x1xf32>
-// CHECK-NEXT: %23 = stablehlo.convert %1 : (tensor<i32>) -> tensor<i64>
-// CHECK-NEXT: %24 = stablehlo.dynamic_slice %21, %c_1, %c_1, %23, sizes = [32, 1, 1] : (tensor<32x1x64xf32>, tensor<i64>, tensor<i64>, tensor<i64>) -> tensor<32x1x1xf32>
-// CHECK-NEXT: %25 = stablehlo.multiply %22, %24 : tensor<32x1x1xf32>
-// CHECK-NEXT: %26 = stablehlo.reshape %13 : (tensor<32x1xf32>) -> tensor<32x1x1xf32>
-// CHECK-NEXT: %27 = stablehlo.add %25, %26 : tensor<32x1x1xf32>
-// CHECK-NEXT: %28 = stablehlo.add %27, %20 : tensor<32x1x1xf32>
-// CHECK-NEXT: %29 = stablehlo.dynamic_update_slice %21, %28, %c, %c, %1 : (tensor<32x1x64xf32>, tensor<32x1x1xf32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<32x1x64xf32>
-// CHECK-NEXT: %30 = stablehlo.reshape %29 : (tensor<32x1x64xf32>) -> tensor<32x64xf32>
-// CHECK-NEXT: return %30 : tensor<32x64xf32>
+// CHECK: %19 = stablehlo.multiply %9, %18 : tensor<32x1x1xf32>
+// CHECK-NEXT: %20 = stablehlo.reshape %15 : (tensor<32x64x1xf32>) -> tensor<32x1x64xf32>
+// CHECK-NEXT: %21 = stablehlo.broadcast_in_dim %arg1, dims = [] : (tensor<f32>) -> tensor<32x1x1xf32>
+// CHECK-NEXT: %22 = stablehlo.convert %1 : (tensor<i32>) -> tensor<i64>
+// CHECK-NEXT: %23 = stablehlo.dynamic_slice %20, %c_1, %c_1, %22, sizes = [32, 1, 1] : (tensor<32x1x64xf32>, tensor<i64>, tensor<i64>, tensor<i64>) -> tensor<32x1x1xf32>
+// CHECK-NEXT: %24 = stablehlo.multiply %21, %23 : tensor<32x1x1xf32>
+// CHECK-NEXT: %25 = stablehlo.reshape %12 : (tensor<32x1xf32>) -> tensor<32x1x1xf32>
+// CHECK-NEXT: %26 = stablehlo.add %24, %25 : tensor<32x1x1xf32>
+// CHECK-NEXT: %27 = stablehlo.add %26, %19 : tensor<32x1x1xf32>
+// CHECK-NEXT: %28 = stablehlo.dynamic_update_slice %20, %27, %c, %c, %1 : (tensor<32x1x64xf32>, tensor<32x1x1xf32>, tensor<i32>, tensor<i32>, tensor<i32>) -> tensor<32x1x64xf32>
+// CHECK-NEXT: %29 = stablehlo.reshape %28 : (tensor<32x1x64xf32>) -> tensor<32x64xf32>
+// CHECK-NEXT: return %29 : tensor<32x64xf32>

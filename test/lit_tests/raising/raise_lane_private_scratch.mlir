@@ -177,12 +177,8 @@ module {
 
 // OPT:  module {
 // OPT-NEXT:  func.func private @lane_memref_raised(%arg0: tensor<16xf64>, %arg1: tensor<16xf64>) -> (tensor<16xf64>, tensor<16xf64>) {
-// OPT-NEXT:    %0 = stablehlo.broadcast_in_dim %arg1, dims = [0] : (tensor<16xf64>) -> tensor<16x2xf64>
-// OPT-NEXT:    %1 = stablehlo.reshape %0 : (tensor<16x2xf64>) -> tensor<32xf64>
-// OPT-NEXT:    %2 = stablehlo.slice %1 [0:32:2] : (tensor<32xf64>) -> tensor<16xf64>
-// OPT-NEXT:    %3 = stablehlo.slice %1 [1:32:2] : (tensor<32xf64>) -> tensor<16xf64>
-// OPT-NEXT:    %4 = arith.addf %2, %3 : tensor<16xf64>
-// OPT-NEXT:    return %4, %arg1 : tensor<16xf64>, tensor<16xf64>
+// OPT-NEXT:    %0 = arith.addf %arg1, %arg1 : tensor<16xf64>
+// OPT-NEXT:    return %0, %arg1 : tensor<16xf64>, tensor<16xf64>
 // OPT-NEXT:  }
 
 // -----

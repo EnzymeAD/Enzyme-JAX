@@ -17,7 +17,7 @@ func.func @dsquare(%x: complex<f64>, %dx: complex<f64>) -> complex<f64> {
 // CHECK:    func private @fwddiffesquare
 // GENERATE:   module attributes {transform.with_named_sequence}
 // GENERATE:     transform.named_sequence @__transform_main
-// GENERATE:       transform.apply_patterns
+// GENERATE:       transform.enzyme_hlo.apply_patterns
 // GENERATE:         transform.apply_patterns.canonicalization
 // CHECK:      complex.mul
 // CHECK:      complex.mul

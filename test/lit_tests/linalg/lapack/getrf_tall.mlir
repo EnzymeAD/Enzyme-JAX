@@ -30,10 +30,16 @@ module {
 // ROCM:     return %[[LU]]#0, %{{.+}}, %[[PERM64]], %{{.+}} : tensor<6x4xf32>, tensor<4xi64>, tensor<6xi64>, tensor<i64>
 
 // TPU: func.func @main(%arg0: tensor<6x4xf32>) -> (tensor<6x4xf32>, tensor<4xi64>, tensor<6xi64>, tensor<i64>) {
-// TPU:     %[[LU:.+]]:3 = stablehlo.custom_call @LuDecomposition(%arg0) : (tensor<6x4xf32>) -> (tensor<6x4xf32>, tensor<4xi32>, tensor<6xi32>)
+// TPU:     %[[LU:.+]]:3 = stablehlo.custom_call @LuDecomposition(%arg0)
+// TPU-SAME:  -> (tensor<6x4xf32>, tensor<4xi32>, tensor<6xi32>)
 // TPU:     %[[PERM:.+]] = stablehlo.convert %[[LU]]#2 : (tensor<6xi32>) -> tensor<6xi64>
 // TPU:     %[[PERM1:.+]] = stablehlo.add %{{.+}}, %[[PERM]] : tensor<6xi64>
-// TPU:     return %[[LU]]#0, %{{.+}}, %[[PERM1]], %{{.+}} : tensor<6x4xf32>, tensor<4xi64>, tensor<6xi64>, tensor<i64>
+// TPU:     %[[DIAG:.+]] = stablehlo.slice %{{.+}} [0:20:5] {{.*}}: (tensor<24xf32>) -> tensor<4xf32>
+// TPU:     %[[ISZERO:.+]] = stablehlo.compare EQ, %[[DIAG]], %{{.+}}, FLOAT : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+// TPU:     %[[MIN:.+]] = stablehlo.reduce(%{{.+}} init: %{{.+}}) applies stablehlo.minimum across dimensions = [0] : (tensor<4xui32>, tensor<ui32>) -> tensor<ui32>
+// TPU:     %[[ONEBASED:.+]] = stablehlo.add %[[MIN]], %{{.+}} : tensor<ui32>
+// TPU:     %[[INFO64:.+]] = stablehlo.convert %[[ONEBASED]] : (tensor<ui32>) -> tensor<i64>
+// TPU:     return %[[LU]]#0, %{{.+}}, %[[PERM1]], %[[INFO64]] : tensor<6x4xf32>, tensor<4xi64>, tensor<6xi64>, tensor<i64>
 
 // CPU: func.func @main(%arg0: tensor<6x4xf32>) -> (tensor<6x4xf32>, tensor<4xi64>, tensor<6xi64>, tensor<i64>) {
 // CPU:     %[[IOTA:.+]] = stablehlo.constant dense<[0, 1, 2, 3, 4, 5]> : tensor<6xi64>

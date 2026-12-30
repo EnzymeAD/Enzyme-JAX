@@ -128,19 +128,16 @@ module {
 // LOWER-NEXT:     %[[ICMP_0:.*]] = llvm.icmp "uge" %[[ADD_0]], %[[MLIR_7]] : i32
 // LOWER-NEXT:     llvm.cond_br %[[ICMP_0]], ^bb1, ^bb2
 // LOWER-NEXT:   ^bb1:  // pred: ^bb0
-// LOWER-NEXT:     %[[GETELEMENTPTR_0:.*]] = llvm.getelementptr %[[ALLOCA_1]][] : (!llvm.ptr) -> !llvm.ptr, i64
-// LOWER-NEXT:     llvm.store %[[SEXT_0]], %[[GETELEMENTPTR_0]] : i64, !llvm.ptr
+// LOWER-NEXT:     llvm.store %[[SEXT_0]], %[[ALLOCA_1]] : i64, !llvm.ptr
 // LOWER-NEXT:     %[[LOAD_0:.*]] = llvm.load %[[MLIR_5]] : !llvm.ptr -> !llvm.ptr<1>
 // LOWER-NEXT:     %[[ADDRSPACECAST_0:.*]] = llvm.addrspacecast %[[LOAD_0]] : !llvm.ptr<1> to !llvm.ptr
 // LOWER-NEXT:     llvm.call @reactantXLAMemcpy(%[[MLIR_4]], %[[ADDRSPACECAST_0]], %[[ALLOCA_1]], %[[MLIR_9]], %[[MLIR_6]]) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, i64, i32) -> ()
-// LOWER-NEXT:     %[[GETELEMENTPTR_1:.*]] = llvm.getelementptr %[[MLIR_3]][0, 0] : (!llvm.ptr) -> !llvm.ptr, !llvm.array<852 x i8>
-// LOWER-NEXT:     %[[GETELEMENTPTR_2:.*]] = llvm.getelementptr %[[ALLOCA_0]][0, 0] : (!llvm.ptr) -> !llvm.ptr, !llvm.array<3 x i64>
-// LOWER-NEXT:     llvm.store %[[LOAD_0]], %[[GETELEMENTPTR_2]] : !llvm.ptr<1>, !llvm.ptr
+// LOWER-NEXT:     llvm.store %[[LOAD_0]], %[[ALLOCA_0]] : !llvm.ptr<1>, !llvm.ptr
 // LOWER-NEXT:     %[[GETELEMENTPTR_3:.*]] = llvm.getelementptr %[[ALLOCA_0]][0, 1] : (!llvm.ptr) -> !llvm.ptr, !llvm.array<3 x i64>
 // LOWER-NEXT:     llvm.store %[[VAL_1]], %[[GETELEMENTPTR_3]] : !llvm.ptr, !llvm.ptr
 // LOWER-NEXT:     %[[GETELEMENTPTR_4:.*]] = llvm.getelementptr %[[ALLOCA_0]][0, 2] : (!llvm.ptr) -> !llvm.ptr, !llvm.array<3 x i64>
 // LOWER-NEXT:     llvm.store %[[VAL_2]], %[[GETELEMENTPTR_4]] : !llvm.ptr, !llvm.ptr
-// LOWER-NEXT:     llvm.call @reactantXLAExec(%[[MLIR_4]], %[[GETELEMENTPTR_1]], %[[MLIR_1]], %[[ALLOCA_0]], %[[MLIR_2]], %[[MLIR_0]]) vararg(!llvm.func<void (ptr, ptr, i64, ptr, i64, ptr, ...)>) : (!llvm.ptr, !llvm.ptr, i64, !llvm.ptr, i64, !llvm.ptr) -> ()
+// LOWER-NEXT:     llvm.call @reactantXLAExec(%[[MLIR_4]], %[[MLIR_3]], %[[MLIR_1]], %[[ALLOCA_0]], %[[MLIR_2]], %[[MLIR_0]]) vararg(!llvm.func<void (ptr, ptr, i64, ptr, i64, ptr, ...)>) : (!llvm.ptr, !llvm.ptr, i64, !llvm.ptr, i64, !llvm.ptr) -> ()
 // LOWER-NEXT:     llvm.br ^bb2
 // LOWER-NEXT:   ^bb2:  // 2 preds: ^bb0, ^bb1
 // LOWER-NEXT:     llvm.return
@@ -178,8 +175,7 @@ module {
 // LOWER-NEXT:     %[[XLA_DEINIT:.*]] = llvm.mlir.addressof @__reactant_xla_deinit : !llvm.ptr
 // LOWER-NEXT:     %[[MLIR_20:.*]] = llvm.mlir.addressof @__reactant_xla_data : !llvm.ptr
 // LOWER-NEXT:     %[[MLIR_21:.*]] = llvm.mlir.addressof @xlabackend : !llvm.ptr
-// LOWER-NEXT:     %[[GETELEMENTPTR_5:.*]] = llvm.getelementptr %[[MLIR_21]][0, 0] : (!llvm.ptr) -> !llvm.ptr, !llvm.array<8 x i8>
-// LOWER-NEXT:     llvm.call @reactantXLAInit(%[[MLIR_20]], %[[GETELEMENTPTR_5]]) : (!llvm.ptr, !llvm.ptr) -> ()
+// LOWER-NEXT:     llvm.call @reactantXLAInit(%[[MLIR_20]], %[[MLIR_21]]) : (!llvm.ptr, !llvm.ptr) -> ()
 // LOWER-NEXT:     %{{.*}} = llvm.call @atexit(%[[XLA_DEINIT]]) : (!llvm.ptr) -> i32
 // LOWER-NEXT:     llvm.return
 // LOWER-NEXT:   }
