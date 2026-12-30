@@ -55,6 +55,7 @@ public:
   /// Create a load of the scalar `operand`. `type` is the LLVM type to load,
   /// such as a pointer that the operand holds as an integer. If null, it is the
   /// type of the operand.
+  /// Host-only.
   Value load(JITOperand operand, Type type = {});
 
   /// Create an integer constant. Wrappers are reused by name, so a `value`
@@ -74,7 +75,8 @@ public:
   /// `attr` is null.
   void setArgAttr(JITOperand operand, StringRef name, Attribute attr);
 
-  /// Set a discardable attribute of the wrapper.
+  /// Set a discardable attribute of the wrapper. If the call is batched, the
+  /// function that loops over the batch does not get it.
   void setWrapperAttr(StringRef name, Attribute attr);
 
 private:
@@ -150,6 +152,10 @@ public:
   /// of the wrapper, that function is reused: no wrapper is created and `build`
   /// is not called. Otherwise, `build` runs immediately on a new wrapper, and
   /// must not add its terminator.
+  ///
+  /// All arguments of a new wrapper get `llvm.nofree`. `constant` and `in` also
+  /// get `llvm.readonly`, and `out` gets `llvm.writeonly`. If the callee breaks
+  /// any of these, remove it with `JITCallOpBodyBuilder::setArgAttr`.
   ///
   /// Must be called exactly once, after declaring all operands.
   void body(function_ref<void(JITCallOpBodyBuilder &)> build);
