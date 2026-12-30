@@ -787,7 +787,18 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
     auto fn = cast<tt::FuncOp>(arg.getOwner()->getParentOp());
     if (!hasOnlyKnownAccesses(fn, /*checkLoads=*/true))
       return failure();
-    if (reduceUniformAtomics && cudaAtomicAdd && !grid.empty() &&
+    // Multiple small FP64 sums need two shuffles per double plus
+    // mask shuffles and inter-warp synchronization at each site.
+    // Keep independent relaxed adds in flight through the loop instead.
+    auto lanes = dyn_cast<RankedTensorType>(op.getVal().getType());
+    bool shortBatch =
+        elem.isF64() && lanes && lanes.getRank() == 1 &&
+        lanes.hasStaticShape() && lanes.getNumElements() <= 128 &&
+        op->getParentOfType<scf::ForOp>() &&
+        llvm::any_of(updates, [&](tt::AtomicRMWOp other) {
+          return other != op && other->getBlock() == op->getBlock();
+        });
+    if (reduceUniformAtomics && !shortBatch && cudaAtomicAdd && !grid.empty() &&
         (elem.isF32() || elem.isF64()) &&
         succeeded(reduceUniform(rewriter, op, arg, elem)))
       return success();
