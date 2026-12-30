@@ -572,33 +572,106 @@ struct NarrowGradientDotInputs : OpRewritePattern<tt::DotOp> {
            promotedFrom(dot.getA(), elem) && promotedFrom(dot.getB(), elem);
   }
 
+  // A masked product rule can fan out again through a second scale,
+  // with one row sum accumulated across tiles. Check every path to a
+  // gradient, including the final use of a loop-carried sum. Do not
+  // change a value observed by a store, predicate or other computation.
+  bool onlyGradientSums(Value start, Type elem) const {
+    auto fast = [](auto op) {
+      return op && !op.getRoundingmode() && op.getLhs() != op.getRhs() &&
+             op.getFastmath() == arith::FastMathFlags::fast;
+    };
+    llvm::SmallSetVector<Value, 8> worklist;
+    worklist.insert(start);
+    for (unsigned i = 0; i < worklist.size(); ++i) {
+      Value value = worklist[i];
+      if (value.use_empty() || worklist.size() > 32)
+        return false;
+      for (OpOperand &use : value.getUses()) {
+        Operation *user = use.getOwner();
+        // A half input of a pointwise scale has a final storage cast.
+        // Widening a gradient buffer temporarily adds an extension until
+        // dropGradientRoundTrips runs. Accept either form at the sink.
+        Value update = value;
+        if (auto trunc = dyn_cast<arith::TruncFOp>(user)) {
+          if (trunc.getRoundingmode() || !trunc->hasOneUse() ||
+              getElementTypeOrSelf(trunc.getType()) != elem ||
+              trunc.getFastmath() != arith::FastMathFlags::fast)
+            return false;
+          update = trunc;
+          if (auto ext = dyn_cast<arith::ExtFOp>(*update.user_begin())) {
+            if (!ext->hasOneUse() || ext.getType() != value.getType())
+              return false;
+            update = ext;
+          }
+          user = *update.user_begin();
+          if (!isa<tt::AtomicRMWOp>(user))
+            return false;
+        }
+        if (auto atomic = dyn_cast<tt::AtomicRMWOp>(user)) {
+          if (atomic.getVal() != update || !isGradientAdd(atomic, gradients))
+            return false;
+          continue;
+        }
+        if (isa<scf::YieldOp>(user)) {
+          auto loop = dyn_cast<scf::ForOp>(user->getParentOp());
+          auto add = value.getDefiningOp<arith::AddFOp>();
+          if (!loop || !add || !value.hasOneUse())
+            return false;
+          unsigned idx = use.getOperandNumber();
+          Value acc = loop.getRegionIterArg(idx);
+          if (!acc.hasOneUse() || (acc != add.getLhs() && acc != add.getRhs()))
+            return false;
+          worklist.insert(loop.getResult(idx));
+          continue;
+        }
+        if (auto reduce = dyn_cast<tt::ReduceOp>(user)) {
+          if (reduce.getNumResults() != 1)
+            return false;
+          auto add =
+              dyn_cast_or_null<arith::AddFOp>(reduce.getSingleCombiner());
+          if (!add || add.getRoundingmode() ||
+              reduce.getRegion().front().getOperations().size() != 2)
+            return false;
+        } else if (auto select = dyn_cast<arith::SelectOp>(user)) {
+          Value other = select.getTrueValue() == value ? select.getFalseValue()
+                                                       : select.getTrueValue();
+          if (!matchPattern(other, m_PosZeroFloat()))
+            return false;
+        } else if (!isa<tt::ExpandDimsOp>(user) &&
+                   !fast(dyn_cast<arith::MulFOp>(user)) &&
+                   !fast(dyn_cast<arith::AddFOp>(user)) &&
+                   !fast(dyn_cast<arith::SubFOp>(user))) {
+          return false;
+        }
+        worklist.insert(user->getResult(0));
+      }
+    }
+    return true;
+  }
+
   // For A @ (B * scale), the two pullbacks can use the same rounded
   // seed. Only follow the fast product rule when both multiplications
   // feed gradients, possibly through a row reduction. In particular an
   // ordinary FP32 operand of an isolated dot is not a seed.
   bool pairedSeed(tt::DotOp dot, arith::TruncFOp trunc, Type elem) const {
     auto ext = dyn_cast<arith::ExtFOp>(*trunc->getUsers().begin());
-    if (gradients.empty() || !ext || !ext.getResult().hasNUses(2) ||
-        ext.getType() != dot.getType() ||
+    if (gradients.empty() || !ext || ext.getType() != dot.getType() ||
         ext.getFastmath() != arith::FastMathFlags::fast)
       return false;
-    for (Operation *user : ext->getUsers()) {
-      auto mul = dyn_cast<arith::MulFOp>(user);
-      if (!mul || !mul->hasOneUse() || mul.getRoundingmode() ||
-          mul.getLhs() == mul.getRhs() ||
-          mul.getFastmath() != arith::FastMathFlags::fast)
+    Value product = ext;
+    if (ext->hasOneUse()) {
+      auto mask = dyn_cast<arith::SelectOp>(*ext->getUsers().begin());
+      if (!mask || mask.getTrueValue() != ext ||
+          !matchPattern(mask.getFalseValue(), m_PosZeroFloat()))
         return false;
-      Value update = mul;
-      while (update.hasOneUse()) {
-        Operation *next = *update.user_begin();
-        if (!isa<tt::ReduceOp, tt::ExpandDimsOp>(next) ||
-            next->getNumResults() != 1)
-          break;
-        update = next->getResult(0);
-      }
-      if (!feedsReduction(update, gradients))
-        return false;
+      product = mask;
     }
+    if (!product.hasNUses(2) ||
+        !llvm::all_of(product.getUsers(),
+                      [](Operation *op) { return isa<arith::MulFOp>(op); }) ||
+        !onlyGradientSums(product, elem))
+      return false;
     bool left = static_cast<bool>(promotedFrom(dot.getA(), elem));
     if (left == static_cast<bool>(promotedFrom(dot.getB(), elem)))
       return false;
@@ -608,10 +681,15 @@ struct NarrowGradientDotInputs : OpRewritePattern<tt::DotOp> {
       if (!low || low.getRoundingmode() ||
           getElementTypeOrSelf(low.getType()) != elem)
         continue;
+      // The partner is unchanged. It may still have a dead result cast
+      // from narrowing its atomic update in the preceding walk.
       for (Operation *use : low->getUsers())
         if (auto partner = dyn_cast<tt::DotOp>(use);
             partner && partner->getBlock() == dot->getBlock() &&
             (left ? partner.getA() : partner.getB()) == low &&
+            matchPattern(partner.getC(), m_PosZeroFloat()) &&
+            partner.getInputPrecision() == tt::InputPrecision::IEEE &&
+            partner.getMaxNumImpreciseAcc() == 0 &&
             feedsReduction(partner, gradients))
           return true;
     }
@@ -840,10 +918,9 @@ void mlir::enzyme::narrowTritonAtomicDots(tt::FuncOp fn,
   RewritePatternSet intermediates(fn.getContext());
   intermediates.add<NarrowIntermediateDot>(fn.getContext(), fn.getName(),
                                            PatternBenefit(1), gradientArgs);
-  intermediates.add<NarrowGradientDotInputs>(fn.getContext(), gradientArgs,
-                                             narrowCarriedDotInputs,
-                                             narrowPairedDotInputs,
-                                             narrowNegatedDotInputs);
+  intermediates.add<NarrowGradientDotInputs>(
+      fn.getContext(), gradientArgs, narrowCarriedDotInputs,
+      narrowPairedDotInputs, narrowNegatedDotInputs);
   walkAndApplyPatterns(fn, std::move(intermediates));
 }
 

@@ -2064,8 +2064,11 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     With narrow-paired-dot-inputs, tensor-core-reduce can round the
     FP32 seed of a scaled dot's pullback if its partner dot already
     uses the rounded seed. Keep the product in FP32 through the two
-    scales. This changes gradient rounding and requires explicit
-    permission even if AD emits fast arithmetic on the product rule.
+    scales. A positive-zero mask can precede both scales, and their
+    derivatives can feed additional scales and loop-carried row sums.
+    Require every use of the modified product to reach a relaxed gradient
+    add through supported arithmetic. This changes rounding and requires
+    explicit permission even if AD emits fast arithmetic on the product rule.
 
     With narrow-carried-dot-inputs, tensor-core-reduce can also round
     an FP32 loop argument at each eligible gradient dot. The other
