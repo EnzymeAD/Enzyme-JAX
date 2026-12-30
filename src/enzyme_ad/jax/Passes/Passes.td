@@ -1900,7 +1900,9 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     add and store for revisited elements and prefilled gradients. For
     rank-one tiles in a loop, issue the old value load as soon as its
     iteration-local pointer and mask are available. BF16 requires SM80
-    or later.
+    or later. For FP64, replace only a unique update of a zeroed
+    destination under cuda-atomic-add. Preserve subnormal contributions
+    and map negative zero to positive zero.
 
     With cuda-atomic-add, lower FP32 sums of unsigned i1 flags to integer
     counts when all partial sums are exactly representable. This also

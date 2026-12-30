@@ -329,8 +329,9 @@ public:
       offset = offset.add(term);
       ptr = add.getPtr();
     }
-    // Leave room for byte scaling even for FP32 elements.
-    if (!fits(offset, 62))
+    // Leave room for signed byte scaling, including FP64 gradients.
+    auto type = dyn_cast<tt::PointerType>(base.getType());
+    if (!type || !fits(offset, type.getPointeeType().isF64() ? 61 : 62))
       return {};
     auto domain = active(op.getMask(), lanes);
     // An unknown mask may overestimate conflicts, but must never be

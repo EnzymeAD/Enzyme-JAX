@@ -624,7 +624,8 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
     Type elem = cast<tt::PointerType>(arg.getType()).getPointeeType();
     bool fresh = llvm::is_contained(zeroedArgs, arg.getArgNumber());
     if ((!fresh && !cudaAtomicAdd) ||
-        (!elem.isBF16() && !elem.isF16() && !(elem.isF32() && fp32AtomicFtz)))
+        (!elem.isBF16() && !elem.isF16() && !(elem.isF32() && fp32AtomicFtz) &&
+         !(elem.isF64() && fresh && cudaAtomicAdd && !grid.empty())))
       return failure();
 
     SmallVector<tt::AtomicRMWOp> updates;
@@ -645,6 +646,20 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
     auto fn = cast<tt::FuncOp>(arg.getOwner()->getParentOp());
     if (!hasOnlyKnownAccesses(fn, /*checkLoads=*/true))
       return failure();
+    // A unique FP64 contribution to +0 needs only signed-zero
+    // normalization. Do not route accumulations through the narrow
+    // rounded-add or FP32 FTZ patterns below.
+    if (elem.isF64()) {
+      if (updates.front() != op)
+        return failure();
+      auto sites =
+          enzyme::getTritonRevisitedUpdates(updates, arg, grid, constants);
+      if (!sites || !sites->empty())
+        return failure();
+      for (auto site : updates)
+        replaceUpdate(rewriter, site, elem, /*fresh=*/true);
+      return success();
+    }
     if (fresh && cudaAtomicAdd && !grid.empty() && updates.size() >= 2 &&
         updates.size() <= 3 && (op->getBlock() == arg.getOwner() || guarded) &&
         succeeded(foldRowPoints(rewriter, arg, op, updates, elem)))
@@ -1122,7 +1137,7 @@ private:
     if (fresh) {
       // Limit loop tiles separately. On large FP32 dot kernels the
       // packed epilogue can increase spilling.
-      if (cudaAtomicAdd && tile && !elem.isF32() &&
+      if (cudaAtomicAdd && tile && (elem.isBF16() || elem.isF16()) &&
           ((tile.getRank() == 2 && tile.getNumElements() <= 2048 &&
             isa<scf::ForOp>(op->getParentOp())) ||
            (tile.getRank() == 1 && isa<tt::FuncOp>(op->getParentOp()))) &&
@@ -1173,6 +1188,18 @@ private:
       Value abs = math::AbsFOp::create(rewriter, loc, val);
       isZero = arith::CmpFOp::create(rewriter, loc, arith::CmpFPredicate::OLT,
                                      abs, threshold);
+    } else if (elem.isF64()) {
+      // Positive zero is already normalized. Identify just -0 by its
+      // representation, without an FP64 comparison.
+      TypedAttr pattern = rewriter.getI64IntegerAttr(INT64_MIN);
+      if (auto type = dyn_cast<RankedTensorType>(val.getType()))
+        pattern =
+            DenseElementsAttr::get(type.clone(rewriter.getI64Type()), pattern);
+      Value negZero = arith::ConstantOp::create(rewriter, loc, pattern);
+      Value bits =
+          tt::BitcastOp::create(rewriter, loc, negZero.getType(), val);
+      isZero = arith::CmpIOp::create(rewriter, loc, arith::CmpIPredicate::eq,
+                                     bits, negZero);
     } else {
       isZero = arith::CmpFOp::create(rewriter, loc, arith::CmpFPredicate::OEQ,
                                      val, zero);
