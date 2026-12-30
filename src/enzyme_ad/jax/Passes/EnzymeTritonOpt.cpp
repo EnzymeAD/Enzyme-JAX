@@ -32,6 +32,7 @@
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Support/MathExtras.h"
@@ -2122,7 +2123,8 @@ private:
 static bool collectRecipe(Value value, scf::ForOp loop, Operation *source,
                           llvm::SetVector<Operation *> &recipe,
                           const IRMapping *available = nullptr,
-                          tt::LoadOp shift = {}, bool allowDivRem = false) {
+                          tt::LoadOp shift = {}, bool allowDivRem = false,
+                          llvm::function_ref<bool(tt::LoadOp)> canRead = {}) {
   if ((available && available->contains(value)) ||
       value == loop.getInductionVar() || loop.isDefinedOutsideOfLoop(value))
     return true;
@@ -2133,6 +2135,7 @@ static bool collectRecipe(Value value, scf::ForOp loop, Operation *source,
   if (recipe.contains(op))
     return true;
   if (op != source && op != shift &&
+      !(canRead && isa<tt::LoadOp>(op) && canRead(cast<tt::LoadOp>(op))) &&
       !(isa<arith::SelectOp>(op) &&
         getElementTypeOrSelf(value).isIntOrIndex()) &&
       !(allowDivRem &&
@@ -2147,7 +2150,7 @@ static bool collectRecipe(Value value, scf::ForOp loop, Operation *source,
     return false;
   for (Value operand : op->getOperands())
     if (!collectRecipe(operand, loop, source, recipe, available, shift,
-                       allowDivRem))
+                       allowDivRem, canRead))
       return false;
   recipe.insert(op);
   return true;
@@ -2732,6 +2735,19 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
         return replay(rewriter, alloc, *tape, mapping, recipe);
       }
     }
+    // A one-bit mask derived from an immutable membership tile can
+    // use the same load and comparison on the matching reverse iteration.
+    if (!guarded && saved.getDefiningOp<arith::CmpFOp>()) {
+      llvm::SetVector<Operation *> recipe;
+      IRMapping mapping;
+      unsigned loads = 0;
+      auto read = [&](tt::LoadOp op) { return ++loads == 1 && replayable(op); };
+      if (collectRecipe(saved, forward, nullptr, recipe, &mapping, {}, true,
+                        read) &&
+          loads && recipe.size() <= 32)
+        return replay(rewriter, alloc, *tape, mapping, recipe);
+    }
+
     Value tile = saved;
     tt::SplatOp center;
     // A recurrent kernel can save expand_dims(load(q[i]) * scale).
@@ -2824,6 +2840,12 @@ private:
     mapping.map(loop.getInductionVar(), slot);
   }
 
+  bool replayable(tt::LoadOp read) const {
+    return !read.getIsVolatile() && (!read.getMask() || read.getOther()) &&
+           enzyme::triton_detail::isImmutableInput(read.getPtr(), function,
+                                                   readonlyArgs, noaliasArgs);
+  }
+
   // A rectangular loop nest uses an outer row subview and an inner
   // index into that row. Both induction variables must correspond to
   // the same coordinates, including when the inner loop steps by a tile.
@@ -2883,11 +2905,12 @@ private:
         (dealloc && (dealloc->getBlock() != alloc->getBlock() ||
                      !read->outer->isBeforeInBlock(dealloc))))
       return failure();
-    auto saved = write->access->getOperand(0).getDefiningOp<tt::LoadOp>();
-    if (!saved || saved->getBlock() != write->inner.getBody() ||
-        saved.getIsVolatile() || (saved.getMask() && !saved.getOther()) ||
-        !enzyme::triton_detail::isImmutableInput(saved.getPtr(), function,
-                                                 readonlyArgs, noaliasArgs))
+    Value saved = write->access->getOperand(0);
+    if (!saved.getDefiningOp() ||
+        saved.getDefiningOp()->getBlock() != write->inner.getBody())
+      return failure();
+    if (!saved.getDefiningOp<tt::LoadOp>() &&
+        !saved.getDefiningOp<arith::SubFOp>())
       return failure();
 
     auto row = read->row.getDefiningOp<arith::SubIOp>();
@@ -2901,15 +2924,23 @@ private:
     // IV available too. Its actual scaled value is built after matching.
     mapping.map(write->inner.getInductionVar(), col.getResult());
     llvm::SetVector<Operation *> recipe;
-    if (!collectRecipe(saved, write->outer, saved, recipe, &mapping, {},
-                       /*allowDivRem=*/true))
+    // Replaying a gather also requires replaying its integer index.
+    // Prove each dereference immutable, including intermediate addresses.
+    // The store delimits the inner block and cannot produce a value.
+    unsigned loads = 0;
+    auto canRead = [&](tt::LoadOp op) {
+      return ++loads <= 2 && replayable(op);
+    };
+    if (!collectRecipe(saved, write->outer, write->access, recipe, &mapping, {},
+                       /*allowDivRem=*/true, canRead) ||
+        !loads || (loads > 1 && recipe.size() > 48))
       return failure();
     b.setInsertionPoint(read->access);
     mapInduction(b, read->access->getLoc(), mapping, write->outer, row);
     mapInduction(b, read->access->getLoc(), mapping, write->inner, col);
     for (Operation *op : recipe)
       b.clone(*op, mapping);
-    b.replaceOp(read->access, mapping.lookup(saved.getResult()));
+    b.replaceOp(read->access, mapping.lookup(saved));
     b.eraseOp(write->access);
     b.eraseOp(read->view);
     b.eraseOp(write->view);
