@@ -1815,6 +1815,42 @@ def TrimCallsites : Pass<"trim-callsites"> {
   ];
 }
 
+def EnzymeTritonJaggedWrapPass : Pass<"enzyme-triton-jagged-wrap", "mlir::ModuleOp"> {
+  let summary = "Experimentally invert a jagged row map before combined reverse AD";
+  let description = [{
+    Accept the TTIR options of enzyme-wrap for ForwardMode and
+    ReverseModeCombined. Only the latter, with a duplicated input and an
+    active destination, can reindex the copy used for differentiation.
+    The primal function is preserved when outfn is set.
+
+    Opt in with assume-jagged-batches=N for a single-row split. The caller
+    guarantees a launch (X, N, 1) with 0 < X <= INT32_MAX and two immutable
+    disjoint zero-based, nondecreasing i64 prefix arrays of length N+1.
+    Their sums must fit signed i64 and each combined length must be <= X.
+    Input, output and shadow buffers must be disjoint and the split must
+    be race free. These runtime properties cannot be inferred from TTIR.
+    The inverse is unrolled for small N only. Unmatched kernels use the
+    ordinary enzyme-wrap path. This pass does not authorize removing any
+    atomic operation. Run the usual post-AD writer analysis separately.
+  }];
+  let options = [
+    Option<"batches", "assume-jagged-batches", "int64_t", "0",
+           "Exact grid.y and prefix-array contract (2 to 16, 0 disables)">,
+    Option<"infn", "infn", "std::string", "\"\"", "Function to differentiate">,
+    Option<"outfn", "outfn", "std::string", "\"\"", "Name for the derivative">,
+    Option<"mode", "mode", "std::string", "\"ForwardMode\"",
+           "ForwardMode or ReverseModeCombined">,
+    Option<"argTys", "argTys", "std::string", "\"\"", "Argument activities">,
+    Option<"retTys", "retTys", "std::string", "\"\"", "Return activities">,
+    ListOption<"deadShadowArgs", "dead-shadow-args", "int64_t",
+               "Unobserved shadow arguments, as in enzyme-wrap">,
+    Option<"strongZero", "strongZero", "bool", "false", "Use strong zero">,
+    Option<"dataflow", "dataflow", "bool", "false", "Use dataflow activity">,
+    Option<"atomicAdd", "atomicAdd", "bool", "false", "Use atomic adds">,
+    Option<"markReadonly", "markReadonly", "bool", "false", "Mark read-only loads">
+  ];
+}
+
 def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
   let summary = "Simplify Triton IR before or after automatic differentiation";
   let description = [{
