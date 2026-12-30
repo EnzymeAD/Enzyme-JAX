@@ -2195,7 +2195,7 @@ static bool visitsAllSlots(memref::AllocOp alloc, scf::ForOp forward,
     return false;
   Value last = slot.getLhs();
   Value upper = forward.getUpperBound();
-  if (alloc.getType().hasStaticShape()) {
+  if (!alloc.getType().isDynamicDim(dim)) {
     int64_t length = alloc.getType().getDimSize(dim);
     auto end = getConstantIntValue(upper);
     return length > 0 && end && *end > 0 &&
@@ -2204,8 +2204,9 @@ static bool visitsAllSlots(memref::AllocOp alloc, scf::ForOp forward,
            getConstantIntValue(last) == length - 1;
   }
 
+  unsigned position = alloc.getType().getDynamicDimIndex(dim);
   auto extent =
-      alloc.getDynamicSizes()[0].getDefiningOp<arith::IndexCastUIOp>();
+      alloc.getDynamicSizes()[position].getDefiningOp<arith::IndexCastUIOp>();
   auto sub = last.getDefiningOp<arith::SubIOp>();
   return reverse.getUpperBound() == upper && extent &&
          isTripCount(extent.getIn(), upper, *step) && sub &&
@@ -2828,8 +2829,7 @@ private:
   // the same coordinates, including when the inner loop steps by a tile.
   LogicalResult replayNested(PatternRewriter &b, memref::AllocOp alloc) const {
     auto type = alloc.getType();
-    if (!type.hasStaticShape() || !type.getLayout().isIdentity() ||
-        type.getMemorySpace())
+    if (!type.getLayout().isIdentity() || type.getMemorySpace())
       return failure();
 
     struct Use {
@@ -2851,6 +2851,12 @@ private:
               ArrayRef<int64_t>{ShapedType::kDynamic, 0} ||
           view.getStaticSizes() != ArrayRef<int64_t>{1, type.getDimSize(1)} ||
           view.getStaticStrides() != ArrayRef<int64_t>{1, 1})
+        return failure();
+      // A dynamic subview must span the same full row as the original
+      // allocation. Each dynamic dimension has its own iteration count.
+      if (type.isDynamicDim(1) &&
+          view.getSizes().front() !=
+              alloc.getDynamicSizes()[type.getDynamicDimIndex(1)])
         return failure();
       Operation *access = *view->user_begin();
       auto outer = dyn_cast<scf::ForOp>(view->getParentOp());
