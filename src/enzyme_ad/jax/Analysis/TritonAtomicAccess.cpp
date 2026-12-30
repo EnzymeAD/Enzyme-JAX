@@ -300,6 +300,19 @@ public:
     }
   }
 
+  bool uniformIndex(Value value) {
+    if (box.is_null() || lanes.size() != 1)
+      return false;
+    auto offset = index(value, lanes);
+    if (offset.is_null())
+      return false;
+    // Forget the lane coordinate. If this is still a function of the
+    // program and loop coordinates, lane zero represents the whole tile.
+    auto map = offset.as_map().intersect_domain(box).project_out(
+        isl::dim::in, lanes.front(), 1);
+    return !map.is_null() && map.is_single_valued().is_true();
+  }
+
   // Only replace a predicate if it has the same value for every program,
   // iteration and lane. An unknown conjunct can be ignored for checking
   // conflicts, but never for removing a bounds check.
@@ -825,6 +838,30 @@ mlir::enzyme::getTritonShiftedLoad(tt::AtomicRMWOp owner,
         static_cast<int32_t>(offset.get_num_si()), batch.has_value()};
   }
   return std::nullopt;
+}
+
+bool mlir::enzyme::isTritonUniformIndex(Value value, BlockArgument base,
+                                        ArrayRef<int64_t> grid,
+                                        ArrayRef<int64_t> gradientConstants) {
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  DenseMap<Value, int64_t> constants;
+  if (!type || type.getRank() != 1 || type.getEncoding() ||
+      type.getDimSize(0) <= 0 || !value.getDefiningOp() ||
+      !getLaunchConstants(base, grid, gradientConstants, constants))
+    return false;
+  std::unique_ptr<isl_ctx, decltype(&isl_ctx_free)> ctx(isl_ctx_alloc(),
+                                                        isl_ctx_free);
+  if (!ctx)
+    return false;
+  isl_options_set_on_error(ctx.get(), ISL_ON_ERROR_CONTINUE);
+  isl_ctx_set_max_operations(ctx.get(), 100000);
+  auto loops =
+      getLoopAxes(ctx.get(), value.getDefiningOp(), base.getOwner(), grid,
+                  constants, /*allowClipped=*/false, /*allowConditional=*/true);
+  if (!loops)
+    return false;
+  TileAccess access(ctx.get(), grid, *loops, type.getShape(), constants);
+  return access.uniformIndex(value);
 }
 
 SmallVector<std::pair<Value, bool>>

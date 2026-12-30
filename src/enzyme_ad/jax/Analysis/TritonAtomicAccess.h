@@ -68,6 +68,12 @@ getTritonShiftedLoad(triton::AtomicRMWOp owner, triton::AtomicRMWOp shifted,
                      BlockArgument source, ArrayRef<int64_t> grid,
                      ArrayRef<int64_t> gradientConstants);
 
+// Check that a rank-one index is constant across all lanes of each
+// program and loop iteration, including masked lanes.
+bool isTritonUniformIndex(Value value, BlockArgument base,
+                          ArrayRef<int64_t> grid,
+                          ArrayRef<int64_t> gradientConstants);
+
 // Comparisons that are constant over the entire launch, including inactive
 // lanes. A grid upper bound suffices because the proof covers the whole box.
 SmallVector<std::pair<Value, bool>>

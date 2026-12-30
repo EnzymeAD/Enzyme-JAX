@@ -690,11 +690,13 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
                       ArrayRef<int64_t> gradientArgs, ArrayRef<int64_t> grid,
                       ArrayRef<int64_t> constants, ArrayRef<int64_t> zeroedArgs,
                       bool fp32AtomicFtz, bool cudaAtomicAdd,
-                      PatternBenefit benefit, ArrayRef<int64_t> noaliasArgs)
+                      PatternBenefit benefit, ArrayRef<int64_t> noaliasArgs,
+                      bool reduceUniformAtomics)
       : OpRewritePattern(ctx, benefit), function(function),
         gradients(gradientArgs), zeroedArgs(zeroedArgs), grid(grid),
         constants(constants), noaliasArgs(noaliasArgs),
-        fp32AtomicFtz(fp32AtomicFtz), cudaAtomicAdd(cudaAtomicAdd) {}
+        fp32AtomicFtz(fp32AtomicFtz), cudaAtomicAdd(cudaAtomicAdd),
+        reduceUniformAtomics(reduceUniformAtomics) {}
 
   LogicalResult matchAndRewrite(tt::AtomicRMWOp op,
                                 PatternRewriter &rewriter) const override {
@@ -730,6 +732,10 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
     auto fn = cast<tt::FuncOp>(arg.getOwner()->getParentOp());
     if (!hasOnlyKnownAccesses(fn, /*checkLoads=*/true))
       return failure();
+    if (reduceUniformAtomics && cudaAtomicAdd && !grid.empty() &&
+        (elem.isF32() || elem.isF64()) &&
+        succeeded(reduceUniform(rewriter, op, arg, elem)))
+      return success();
     // A unique FP64 contribution to +0 needs only signed-zero
     // normalization. Do not route accumulations through the narrow
     // rounded-add or FP32 FTZ patterns below.
@@ -1127,6 +1133,130 @@ private:
       return other;
     Value scaled = b.clone(*product, map)->getResult(0);
     return arith::SelectOp::create(b, loc, mask, scaled, zero);
+  }
+
+  // A gradient can be indexed by an unflattened row and then multiplied
+  // by a runtime stride. Only the division needs an affine proof. The
+  // stride need only be a splat. Reject unknown operations even below a
+  // proven division so we can replay lane zero without cloning a load.
+  Value uniformPointer(PatternRewriter &b, Value ptr, BlockArgument arg) const {
+    SmallVector<Value> order;
+    DenseMap<Value, bool> uniform;
+    unsigned budget = 128;
+    auto visit = [&](auto &&self, Value v) -> bool {
+      if (uniform.contains(v))
+        return true;
+      if (!budget)
+        return false;
+      --budget;
+      auto type = dyn_cast<RankedTensorType>(v.getType());
+      Operation *op = v.getDefiningOp();
+      if (!type || type.getRank() != 1 || type.getEncoding() || !op)
+        return false;
+      bool same = true;
+      if (auto splat = dyn_cast<tt::SplatOp>(op)) {
+        if (isa<ShapedType>(splat.getSrc().getType()))
+          return false;
+      } else if (auto c = dyn_cast<arith::ConstantOp>(op)) {
+        auto data = dyn_cast<DenseIntElementsAttr>(c.getValue());
+        if (!data || !data.isSplat())
+          return false;
+      } else if (isa<tt::MakeRangeOp>(op)) {
+        same = type.getDimSize(0) == 1;
+      } else {
+        if (!isa<tt::AddPtrOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
+                 arith::DivSIOp, arith::DivUIOp, arith::RemSIOp,
+                 arith::ExtSIOp>(op))
+          return false;
+        for (Value operand : op->getOperands()) {
+          if (!self(self, operand))
+            return false;
+          same &= uniform.lookup(operand);
+        }
+        if (!same && isa<arith::DivSIOp, arith::DivUIOp>(op))
+          same = enzyme::isTritonUniformIndex(v, arg, grid, constants);
+      }
+      order.push_back(v);
+      uniform[v] = same;
+      return true;
+    };
+    if (!visit(visit, ptr) || !uniform.lookup(ptr))
+      return {};
+
+    IRMapping scalars;
+    for (Value v : order) {
+      Operation *op = v.getDefiningOp();
+      Location loc = op->getLoc();
+      if (auto splat = dyn_cast<tt::SplatOp>(op)) {
+        scalars.map(v, splat.getSrc());
+      } else if (auto c = dyn_cast<arith::ConstantOp>(op)) {
+        auto data = cast<DenseIntElementsAttr>(c.getValue());
+        scalars.map(v, arith::ConstantOp::create(
+                           b, loc, data.getSplatValue<IntegerAttr>())
+                           .getResult());
+      } else if (auto range = dyn_cast<tt::MakeRangeOp>(op)) {
+        scalars.map(v,
+                    arith::ConstantIntOp::create(b, loc, range.getStart(), 32)
+                        .getResult());
+      } else {
+        OperationState state(loc, op->getName());
+        for (Value operand : op->getOperands())
+          state.addOperands(scalars.lookup(operand));
+        state.addTypes(getElementTypeOrSelf(v));
+        state.addAttributes(op->getAttrs());
+        scalars.map(v, b.create(state)->getResult(0));
+      }
+    }
+    return scalars.lookup(ptr);
+  }
+
+  LogicalResult reduceUniform(PatternRewriter &b, tt::AtomicRMWOp op,
+                              BlockArgument arg, Type elem) const {
+    Value value = op.getVal(), mask = op.getMask();
+    auto type = dyn_cast<RankedTensorType>(value.getType());
+    if (!type || type.getRank() != 1 || type.getEncoding() ||
+        type.getDimSize(0) <= 1)
+      return failure();
+    Value ptr = uniformPointer(b, op.getPtr(), arg);
+    if (!ptr)
+      return failure();
+
+    // Inactive lanes contribute zero. The address can be out of bounds
+    // if no lane was active, so preserve the predicate as well as the sum.
+    Location loc = op.getLoc();
+    SmallVector<Value> inputs;
+    SmallVector<Type> args;
+    if (mask) {
+      Value zero = arith::ConstantOp::create(b, loc, b.getZeroAttr(type));
+      value = arith::SelectOp::create(b, loc, mask, value, zero);
+      inputs = {value, mask};
+      args = {elem, b.getI1Type(), elem, b.getI1Type()};
+    } else {
+      inputs = {value};
+      args = {elem, elem};
+    }
+    auto sum = tt::ReduceOp::create(b, loc, inputs, 0);
+    {
+      OpBuilder::InsertionGuard guard(b);
+      auto *body = b.createBlock(&sum.getRegion(), {}, args,
+                                 SmallVector<Location>(args.size(), loc));
+      Value lhs = body->getArgument(0), rhs = body->getArgument(inputs.size());
+      Value total;
+      if (elem.isF32())
+        total = roundedAdd(b, loc, lhs, rhs, elem);
+      else
+        total = arith::AddFOp::create(b, loc, lhs, rhs);
+      SmallVector<Value> results{total};
+      if (mask)
+        results.push_back(arith::OrIOp::create(b, loc, body->getArgument(1),
+                                               body->getArgument(3)));
+      tt::ReduceReturnOp::create(b, loc, results);
+    }
+    tt::AtomicRMWOp::create(
+        b, loc, elem, op.getAtomicRmwOp(), ptr, sum->getResult(0),
+        mask ? sum->getResult(1) : Value(), op.getSem(), op.getScope());
+    b.eraseOp(op);
+    return success();
   }
 
   // A broadcast repeats one gradient address along an entire tile axis.
@@ -1793,6 +1923,7 @@ private:
       noaliasArgs;
   int64_t rowWidth = 0, columnTiles = 0;
   bool fp32AtomicFtz, cudaAtomicAdd;
+  bool reduceUniformAtomics = false;
 };
 
 // Replay an input load, an optional scalar shift, and their conversions.
@@ -3355,7 +3486,8 @@ void addRemoveTritonAtomics(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> gradientConstants,
                             ArrayRef<int64_t> zeroedArgs, bool fp32AtomicFtz,
                             bool cudaAtomicAdd, PatternBenefit benefit,
-                            ArrayRef<int64_t> noaliasArgs) {
+                            ArrayRef<int64_t> noaliasArgs,
+                            bool reduceUniformAtomics) {
   if (gradientGrid.size() == 3)
     for (auto [axis, bound] : llvm::enumerate(gradientGrid))
       if (bound == 1)
@@ -3364,7 +3496,7 @@ void addRemoveTritonAtomics(RewritePatternSet &patterns, StringRef function,
   patterns.add<RemoveTritonAtomics>(
       patterns.getContext(), function, gradientArgs, gradientGrid,
       gradientConstants, zeroedArgs, fp32AtomicFtz, cudaAtomicAdd, benefit,
-      noaliasArgs);
+      noaliasArgs, reduceUniformAtomics);
 }
 void addReplayImmutableLoad(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> readonlyArgs,
@@ -5266,7 +5398,8 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
     enzyme::addRemoveTritonAtomics(
         patterns, fn.getName(), options.gradientArgs, options.gradientGrid,
         options.gradientConstants, options.zeroedArgs, options.fp32AtomicFtz,
-        options.cudaAtomicAdd, /*benefit=*/1, options.noaliasArgs);
+        options.cudaAtomicAdd, /*benefit=*/1, options.noaliasArgs,
+        options.reduceUniformAtomics);
   }
   // One kernel may use runtime strides for a subset of its gradients.
   // Register both proofs when the launcher supplies both sets of facts.
@@ -5547,6 +5680,7 @@ struct EnzymeTritonOptPass final
     options.lowerSavedValues = lowerSavedValues;
     options.reuseSavedLSE = reuseSavedLSE;
     options.reuseSavedRsqrt = reuseSavedRsqrt;
+    options.reduceUniformAtomics = reduceUniformAtomics;
     options.widenGradientSums = widenGradientSums;
     options.reassociateGradientProducts = reassociateGradientProducts;
     options.polynomialOutputArgs.assign(polynomialOutputArgs.begin(),

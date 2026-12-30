@@ -52,7 +52,8 @@ void addRemoveTritonAtomics(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> gradientConstants,
                             ArrayRef<int64_t> zeroedArgs, bool fp32AtomicFtz,
                             bool cudaAtomicAdd, PatternBenefit benefit = 1,
-                            ArrayRef<int64_t> noaliasArgs = {});
+                            ArrayRef<int64_t> noaliasArgs = {},
+                            bool reduceUniformAtomics = false);
 void addReplayImmutableLoad(RewritePatternSet &patterns, StringRef function,
                             ArrayRef<int64_t> readonlyArgs,
                             ArrayRef<int64_t> noaliasArgs,

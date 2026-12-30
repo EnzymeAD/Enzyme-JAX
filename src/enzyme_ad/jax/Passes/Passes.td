@@ -1950,6 +1950,11 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     relative to a sequence of global atomic additions. The final update
     stays atomic unless the writer proof establishes exclusive access.
 
+    With reduce-uniform-atomics and cuda-atomic-add, a rank-one tile
+    updating one gradient address can reassociate FP32 or fresh FP64
+    contributions. The proof includes masked lanes. An all-false mask
+    suppresses the scalar update. This option permits changes in rounding.
+
     For a write-only zeroed gradient, enzyme.written_elements = N certifies
     that the final stores cover exactly [0, N) when the launch grid equals
     gradient-grid. The caller can skip initialization only if the actual
@@ -2173,6 +2178,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
            "Use a saved FP32 rsqrt to evaluate its fast-math derivative">,
     ListOption<"fp32GradientArgs", "fp32-gradient-args", "int64_t",
                "Indices of narrow input gradients with FP32 storage">,
+    Option<"reduceUniformAtomics", "reduce-uniform-atomics", "bool", "false",
+           "Locally reassociate uniform-address CUDA gradient additions">,
     Option<"widenGradientSums", "widen-gradient-sums", "bool", "false",
            "Accumulate narrow gradient reductions and fast sums in FP32">,
     Option<"reassociateGradientProducts", "reassociate-gradient-products", "bool", "false",
