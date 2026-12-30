@@ -2076,8 +2076,8 @@ static bool isTripCount(Value count, Value upper, int64_t step) {
 }
 
 static bool visitsAllSlots(memref::AllocOp alloc, scf::ForOp forward,
-                           scf::ForOp reverse, Value write,
-                           arith::SubIOp slot) {
+                           scf::ForOp reverse, Value write, arith::SubIOp slot,
+                           unsigned dim = 0) {
   auto step = getConstantIntValue(forward.getStep());
   auto type = forward.getInductionVar().getType();
   if (!step || *step <= 0 || forward.getUnsignedCmp() ||
@@ -2092,7 +2092,7 @@ static bool visitsAllSlots(memref::AllocOp alloc, scf::ForOp forward,
   Value last = slot.getLhs();
   Value upper = forward.getUpperBound();
   if (alloc.getType().hasStaticShape()) {
-    int64_t length = alloc.getType().getDimSize(0);
+    int64_t length = alloc.getType().getDimSize(dim);
     auto end = getConstantIntValue(upper);
     return length > 0 && end && *end > 0 &&
            getConstantIntValue(reverse.getUpperBound()) == end &&
@@ -2507,6 +2507,8 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
 
   LogicalResult matchAndRewrite(memref::AllocOp alloc,
                                 PatternRewriter &rewriter) const override {
+    if (alloc.getType().getRank() == 2)
+      return replayNested(rewriter, alloc);
     auto tape =
         enzyme::triton_detail::matchLoopTape(alloc, /*allowGuards=*/true);
     if (!tape)
@@ -2613,17 +2615,112 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
   }
 
 private:
+  // The tape counts iterations. The primal induction variable also
+  // includes the step. The matcher requires a zero lower bound.
+  static void mapInduction(OpBuilder &b, Location loc, IRMapping &mapping,
+                           scf::ForOp loop, Value slot) {
+    if (getConstantIntValue(loop.getStep()) != 1)
+      slot = arith::MulIOp::create(b, loc, slot, loop.getStep());
+    mapping.map(loop.getInductionVar(), slot);
+  }
+
+  // A rectangular loop nest uses an outer row subview and an inner
+  // index into that row. Both induction variables must correspond to
+  // the same coordinates, including when the inner loop steps by a tile.
+  LogicalResult replayNested(PatternRewriter &b, memref::AllocOp alloc) const {
+    auto type = alloc.getType();
+    if (!type.hasStaticShape() || !type.getLayout().isIdentity() ||
+        type.getMemorySpace())
+      return failure();
+
+    struct Use {
+      memref::SubViewOp view;
+      Operation *access;
+      scf::ForOp outer, inner;
+      Value row, col;
+    };
+    std::optional<Use> write, read;
+    memref::DeallocOp dealloc;
+    for (Operation *user : alloc->getUsers()) {
+      if (!dealloc && isa<memref::DeallocOp>(user)) {
+        dealloc = cast<memref::DeallocOp>(user);
+        continue;
+      }
+      auto view = dyn_cast<memref::SubViewOp>(user);
+      if (!view || !view->hasOneUse() || view.getType().getRank() != 1 ||
+          view.getStaticOffsets() !=
+              ArrayRef<int64_t>{ShapedType::kDynamic, 0} ||
+          view.getStaticSizes() != ArrayRef<int64_t>{1, type.getDimSize(1)} ||
+          view.getStaticStrides() != ArrayRef<int64_t>{1, 1})
+        return failure();
+      Operation *access = *view->user_begin();
+      auto outer = dyn_cast<scf::ForOp>(view->getParentOp());
+      auto inner = dyn_cast<scf::ForOp>(access->getParentOp());
+      if (!outer || !inner || outer->getBlock() != alloc->getBlock() ||
+          inner->getBlock() != outer.getBody())
+        return failure();
+      auto row =
+          view.getOffsets().front().getDefiningOp<arith::IndexCastUIOp>();
+      bool store = isa<memref::StoreOp, enzyme::StoreOp>(access);
+      if (!store && !isa<memref::LoadOp, enzyme::LoadOp>(access))
+        return failure();
+      auto &use = store ? write : read;
+      if (use || !row || access->getOperand(store ? 1 : 0) != view.getResult())
+        return failure();
+      auto col = store ? getTapeIndex<memref::StoreOp, enzyme::StoreOp>(access)
+                       : getTapeIndex<memref::LoadOp, enzyme::LoadOp>(access);
+      if (!col)
+        return failure();
+      use = Use{view, access, outer, inner, row.getIn(), col.getIn()};
+    }
+    if (!write || !read || write->outer == read->outer ||
+        !write->outer->isBeforeInBlock(read->outer) ||
+        (dealloc && (dealloc->getBlock() != alloc->getBlock() ||
+                     !read->outer->isBeforeInBlock(dealloc))))
+      return failure();
+    auto saved = write->access->getOperand(0).getDefiningOp<tt::LoadOp>();
+    if (!saved || saved->getBlock() != write->inner.getBody() ||
+        saved.getIsVolatile() || (saved.getMask() && !saved.getOther()) ||
+        !enzyme::triton_detail::isImmutableInput(saved.getPtr(), function,
+                                                 readonlyArgs, noaliasArgs))
+      return failure();
+
+    auto row = read->row.getDefiningOp<arith::SubIOp>();
+    auto col = read->col.getDefiningOp<arith::SubIOp>();
+    if (!row || !col ||
+        !visitsAllSlots(alloc, write->outer, read->outer, write->row, row) ||
+        !visitsAllSlots(alloc, write->inner, read->inner, write->col, col, 1))
+      return failure();
+    IRMapping mapping;
+    // The outer IV is always available to collectRecipe. Mark the inner
+    // IV available too. Its actual scaled value is built after matching.
+    mapping.map(write->inner.getInductionVar(), col.getResult());
+    llvm::SetVector<Operation *> recipe;
+    if (!collectRecipe(saved, write->outer, saved, recipe, &mapping, {},
+                       /*allowDivRem=*/true))
+      return failure();
+    b.setInsertionPoint(read->access);
+    mapInduction(b, read->access->getLoc(), mapping, write->outer, row);
+    mapInduction(b, read->access->getLoc(), mapping, write->inner, col);
+    for (Operation *op : recipe)
+      b.clone(*op, mapping);
+    b.replaceOp(read->access, mapping.lookup(saved.getResult()));
+    b.eraseOp(write->access);
+    b.eraseOp(read->view);
+    b.eraseOp(write->view);
+    if (dealloc)
+      b.eraseOp(dealloc);
+    b.eraseOp(alloc);
+    return success();
+  }
+
   static LogicalResult replay(PatternRewriter &rewriter, memref::AllocOp alloc,
                               LoopTape &tape, IRMapping &mapping,
                               const llvm::SetVector<Operation *> &recipe) {
     auto [store, load, dealloc, forward, reverse, slot] = tape;
     Value saved = store->getOperand(0);
     rewriter.setInsertionPoint(load);
-    Value iv = slot;
-    if (getConstantIntValue(forward.getStep()) != 1)
-      iv = arith::MulIOp::create(rewriter, load->getLoc(), iv,
-                                 forward.getStep());
-    mapping.map(forward.getInductionVar(), iv);
+    mapInduction(rewriter, load->getLoc(), mapping, forward, slot);
     for (Operation *op : recipe)
       rewriter.clone(*op, mapping);
     rewriter.replaceOp(load, mapping.lookupOrDefault(saved));
