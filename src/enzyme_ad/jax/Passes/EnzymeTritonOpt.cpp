@@ -709,6 +709,11 @@ struct RemoveTritonAtomics : OpRewritePattern<tt::AtomicRMWOp> {
 
     Type elem = cast<tt::PointerType>(arg.getType()).getPointeeType();
     bool fresh = llvm::is_contained(zeroedArgs, arg.getArgNumber());
+    if (!fresh && cudaAtomicAdd && !grid.empty() &&
+        ((elem.isF32() && fp32AtomicFtz) || elem.isF64() || elem.isF16() ||
+         elem.isBF16()) &&
+        succeeded(foldOverwrite(rewriter, op, arg, elem)))
+      return success();
     if ((!fresh && !cudaAtomicAdd) ||
         (!elem.isBF16() && !elem.isF16() && !(elem.isF32() && fp32AtomicFtz) &&
          !(elem.isF64() && fresh && cudaAtomicAdd && !grid.empty())))
@@ -1133,6 +1138,58 @@ private:
       return other;
     Value scaled = b.clone(*product, map)->getResult(0);
     return arith::SelectOp::create(b, loc, mask, scaled, zero);
+  }
+
+  // A differentiated overwrite consumes its incoming cotangent, clears
+  // the slot, then accumulates the pullback at the same address. Under
+  // the single-writer proof no other lane can observe the intermediate
+  // zero. The original load is still required, even on a reused buffer.
+  LogicalResult foldOverwrite(PatternRewriter &b, tt::AtomicRMWOp op,
+                              BlockArgument arg, Type elem) const {
+    if (op->getBlock() != arg.getOwner() ||
+        !op->getBlock()->getParent()->hasOneBlock() ||
+        !isa<RankedTensorType>(op.getVal().getType()) ||
+        op.getAtomicRmwOp() != tt::RMWOp::FADD ||
+        op.getSem() != tt::MemSemantic::RELAXED ||
+        op.getScope() != tt::MemSyncScope::GPU || !op.getResult().use_empty())
+      return failure();
+    tt::LoadOp read;
+    tt::StoreOp clear;
+    if (findInvalidUse(arg,
+                       [&](Operation *use) {
+                         if (use == op)
+                           return true;
+                         if (use->getBlock() != op->getBlock() ||
+                             use->getOperand(0) != op.getPtr())
+                           return false;
+                         if (auto load = dyn_cast<tt::LoadOp>(use)) {
+                           if (read || load.getIsVolatile() ||
+                               load.getMask() != op.getMask())
+                             return false;
+                           read = load;
+                           return true;
+                         }
+                         if (auto store = dyn_cast<tt::StoreOp>(use)) {
+                           if (clear || store.getMask() != op.getMask() ||
+                               !matchPattern(store.getValue(),
+                                             m_PosZeroFloat()))
+                             return false;
+                           clear = store;
+                           return true;
+                         }
+                         return false;
+                       }) ||
+        !read || !clear || !read->isBeforeInBlock(clear) ||
+        !clear->isBeforeInBlock(op))
+      return failure();
+
+    auto fn = cast<tt::FuncOp>(arg.getOwner()->getParentOp());
+    if (!hasOnlyKnownAccesses(fn, /*checkLoads=*/true) ||
+        !enzyme::isInjectiveTritonStore(clear, arg, grid, constants))
+      return failure();
+    b.eraseOp(clear);
+    replaceUpdate(b, op, elem, /*fresh=*/true);
+    return success();
   }
 
   // A gradient can be indexed by an unflattened row and then multiplied
