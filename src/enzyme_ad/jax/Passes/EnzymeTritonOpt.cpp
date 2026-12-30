@@ -4065,6 +4065,24 @@ template <typename Op> static Op fastBinary(Value value) {
   return op;
 }
 
+// Use an exact factor of two. Reject denormals and overflow even when
+// reassociation is legal under the operation's fast-math flags.
+static DenseElementsAttr doubledCoefficient(Value scale, bool negate = false) {
+  DenseFPElementsAttr coeff;
+  if (!matchPattern(scale, m_Constant(&coeff)) || !coeff.isSplat())
+    return {};
+  auto c = coeff.getSplatValue<APFloat>();
+  if (!c.isNormal())
+    return {};
+  auto doubled = c + c;
+  if (!doubled.isNormal())
+    return {};
+  if (negate)
+    doubled.changeSign();
+  auto attr = FloatAttr::get(coeff.getElementType(), doubled);
+  return SplatElementsAttr::get(coeff.getType(), attr);
+}
+
 // Differentiating (c * x) * x produces both s * (c * x) and (s * x) * c.
 // The latter can reassociate to the former without changing the original
 // product or its uses. Require a dominating product in the same block.
@@ -4090,21 +4108,13 @@ struct ReuseScaledProduct : OpRewritePattern<arith::MulFOp> {
         return false;
       initial = partial.getLhs();
     }
-    DenseFPElementsAttr coeff;
-    if (!matchPattern(other.getRhs(), m_Constant(&coeff)) || !coeff.isSplat())
-      return false;
-    auto c = coeff.getSplatValue<APFloat>();
-    if (!c.isNormal())
-      return false;
-    auto doubled = c + c;
-    if (!doubled.isNormal())
+    auto doubled = doubledCoefficient(other.getRhs());
+    if (!doubled)
       return false;
     OpBuilder::InsertionGuard guard(b);
     b.setInsertionPoint(sum);
     Location loc = sum.getLoc();
-    auto attr = FloatAttr::get(coeff.getElementType(), doubled);
-    Value scale = arith::ConstantOp::create(
-        b, loc, SplatElementsAttr::get(coeff.getType(), attr));
+    Value scale = arith::ConstantOp::create(b, loc, doubled);
     auto fast = arith::FastMathFlags::fast;
     Value scaled = arith::MulFOp::create(b, loc, seed, scale, fast);
     Value value = arith::MulFOp::create(b, loc, scaled, x, fast);
@@ -4191,6 +4201,93 @@ struct ReuseScaledProduct : OpRewritePattern<arith::MulFOp> {
       }
     }
     return shareScale(rewriter, op, pair);
+  }
+};
+
+// A square x*x also contributes two copies of the same fast product
+// to dx, sometimes after a partial sum. The cotangent of the square can
+// itself be a scaled input or a sum of two scaled inputs. Double those
+// coefficients and accumulate the product only once.
+struct FoldRepeatedProduct : OpRewritePattern<arith::AddFOp> {
+  using OpRewritePattern::OpRewritePattern;
+  static constexpr auto fast = arith::FastMathFlags::fast;
+
+  struct Factor {
+    Value input;
+    DenseElementsAttr twice;
+
+    bool match(Value v) {
+      auto neg = fastBinary<arith::SubFOp>(v);
+      if (neg && !matchPattern(neg.getLhs(), m_PosZeroFloat()))
+        return false;
+      auto mul = fastBinary<arith::MulFOp>(neg ? neg.getRhs() : v);
+      if (!mul)
+        return false;
+      input = mul.getLhs();
+      twice = doubledCoefficient(mul.getRhs(), static_cast<bool>(neg));
+      return static_cast<bool>(twice);
+    }
+
+    Value build(PatternRewriter &b, Location loc) const {
+      if (twice.getSplatValue<APFloat>().isExactlyValue(1.0))
+        return input;
+      Value c = arith::ConstantOp::create(b, loc, twice);
+      return arith::MulFOp::create(b, loc, input, c, fast);
+    }
+  };
+
+  LogicalResult matchAndRewrite(arith::AddFOp op,
+                                PatternRewriter &b) const override {
+    auto ty = dyn_cast<RankedTensorType>(op.getType());
+    if (!ty || (!ty.getElementType().isF32() && !ty.getElementType().isF64()) ||
+        !fastBinary<arith::AddFOp>(op.getResult()))
+      return failure();
+    auto term = fastBinary<arith::MulFOp>(op.getRhs());
+    if (!term)
+      return failure();
+    Value initial, first = op.getLhs();
+    if (auto partial = fastBinary<arith::AddFOp>(first)) {
+      if (!partial->hasOneUse())
+        return failure();
+      first = partial.getRhs();
+      initial = partial.getLhs();
+    }
+    // The two terms may not have been CSE'd yet.
+    auto other = fastBinary<arith::MulFOp>(first);
+    if (other == term) {
+      if (!first.hasNUses(2))
+        return failure();
+    } else if (!other || !other->hasOneUse() || !term->hasOneUse() ||
+               !((other.getLhs() == term.getLhs() &&
+                  other.getRhs() == term.getRhs()) ||
+                 (other.getRhs() == term.getLhs() &&
+                  other.getLhs() == term.getRhs())))
+      return failure();
+
+    for (unsigned i = 0; i < 2; ++i) {
+      Value factor = term->getOperand(i);
+      auto sum = fastBinary<arith::AddFOp>(factor);
+      Factor x, y;
+      if (sum) {
+        if (!llvm::all_of(
+                sum->getUsers(),
+                [&](Operation *u) { return u == term || u == other; }) ||
+            !x.match(sum.getLhs()) || !y.match(sum.getRhs()))
+          continue;
+      } else if (!x.match(factor))
+        continue;
+      Location loc = op.getLoc();
+      Value doubled = x.build(b, loc);
+      if (sum)
+        doubled = arith::AddFOp::create(b, loc, doubled, y.build(b, loc), fast);
+      Value value =
+          arith::MulFOp::create(b, loc, doubled, term->getOperand(1 - i), fast);
+      if (initial)
+        value = arith::AddFOp::create(b, loc, initial, value, fast);
+      b.replaceOp(op, value);
+      return success();
+    }
+    return failure();
   }
 };
 
@@ -4926,7 +5023,8 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                             const Options &options) {
   patterns.add<LowerStopGradient>(patterns.getContext());
   if (!options.function.empty())
-    patterns.add<ReuseScaledProduct>(patterns.getContext());
+    patterns.add<ReuseScaledProduct, FoldRepeatedProduct>(
+        patterns.getContext());
   if (options.lowerSavedValues)
     patterns.add<LowerSavedValue>(patterns.getContext());
   if (options.widenGradientSums && !options.gradientArgs.empty())
