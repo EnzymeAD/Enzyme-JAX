@@ -572,6 +572,52 @@ struct NarrowGradientDotInputs : OpRewritePattern<tt::DotOp> {
            promotedFrom(dot.getA(), elem) && promotedFrom(dot.getB(), elem);
   }
 
+  // For A @ (B * scale), the two pullbacks can use the same rounded
+  // seed. Only follow the fast product rule when both multiplications
+  // feed gradients, possibly through a row reduction. In particular an
+  // ordinary FP32 operand of an isolated dot is not a seed.
+  bool pairedSeed(tt::DotOp dot, arith::TruncFOp trunc, Type elem) const {
+    auto ext = dyn_cast<arith::ExtFOp>(*trunc->getUsers().begin());
+    if (gradients.empty() || !ext || !ext.getResult().hasNUses(2) ||
+        ext.getType() != dot.getType() ||
+        ext.getFastmath() != arith::FastMathFlags::fast)
+      return false;
+    for (Operation *user : ext->getUsers()) {
+      auto mul = dyn_cast<arith::MulFOp>(user);
+      if (!mul || !mul->hasOneUse() || mul.getRoundingmode() ||
+          mul.getLhs() == mul.getRhs() ||
+          mul.getFastmath() != arith::FastMathFlags::fast)
+        return false;
+      Value update = mul;
+      while (update.hasOneUse()) {
+        Operation *next = *update.user_begin();
+        if (!isa<tt::ReduceOp, tt::ExpandDimsOp>(next) ||
+            next->getNumResults() != 1)
+          break;
+        update = next->getResult(0);
+      }
+      if (!feedsReduction(update, gradients))
+        return false;
+    }
+    bool left = static_cast<bool>(promotedFrom(dot.getA(), elem));
+    if (left == static_cast<bool>(promotedFrom(dot.getB(), elem)))
+      return false;
+    Value seed = left ? dot.getB() : dot.getA();
+    for (Operation *user : seed.getUsers()) {
+      auto low = dyn_cast<arith::TruncFOp>(user);
+      if (!low || low.getRoundingmode() ||
+          getElementTypeOrSelf(low.getType()) != elem)
+        continue;
+      for (Operation *use : low->getUsers())
+        if (auto partner = dyn_cast<tt::DotOp>(use);
+            partner && partner->getBlock() == dot->getBlock() &&
+            (left ? partner.getA() : partner.getB()) == low &&
+            feedsReduction(partner, gradients))
+          return true;
+    }
+    return false;
+  }
+
   LogicalResult matchAndRewrite(tt::DotOp dot,
                                 PatternRewriter &rewriter) const override {
     if (!dot->hasOneUse())
@@ -592,6 +638,13 @@ struct NarrowGradientDotInputs : OpRewritePattern<tt::DotOp> {
           ext && ext->hasOneUse() && ext.getType() == dot.getType() &&
           isa<arith::AddFOp>(*ext->getUsers().begin()))
         return failure();
+    if (pairedSeed(dot, trunc, elem)) {
+      Reduction::narrowInputs(rewriter, dot, elem);
+      // Apply both scales to the FP32 accumulator, as for the other
+      // matched intermediate products. Keep all other seed uses intact.
+      rewriter.replaceOp(*trunc->getUsers().begin(), dot.getResult());
+      return success();
+    }
     if ((!hasNegation && !(carried && GradientDot::carriedInput(dot)) &&
          !maskedProduct(dot, trunc, elem)) ||
         !feedsReduction(trunc, gradients, /*followCarry=*/hasNegation))
