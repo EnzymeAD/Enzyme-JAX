@@ -4024,6 +4024,49 @@ template <typename Op> static Op fastBinary(Value value) {
 struct ReuseScaledProduct : OpRewritePattern<arith::MulFOp> {
   using OpRewritePattern::OpRewritePattern;
 
+  // If the two product-rule terms meet in a fast sum, fold their
+  // multiplicity into the coefficient of the fully fast path. Form
+  // seed * (2 * c) first for reuse across coordinates. A separately
+  // observed primal product keeps its original rounding.
+  static bool foldPair(PatternRewriter &b, arith::MulFOp first,
+                       arith::MulFOp other, Value seed, Value x) {
+    if (!first->hasOneUse() || !other->hasOneUse())
+      return false;
+    auto sum = dyn_cast<arith::AddFOp>(*other->user_begin());
+    if (!sum || sum.getRhs() != other ||
+        !fastBinary<arith::AddFOp>(sum.getResult()))
+      return false;
+    Value initial;
+    if (sum.getLhs() != first) {
+      auto partial = fastBinary<arith::AddFOp>(sum.getLhs());
+      if (!partial || !partial->hasOneUse() || partial.getRhs() != first)
+        return false;
+      initial = partial.getLhs();
+    }
+    DenseFPElementsAttr coeff;
+    if (!matchPattern(other.getRhs(), m_Constant(&coeff)) || !coeff.isSplat())
+      return false;
+    auto c = coeff.getSplatValue<APFloat>();
+    if (!c.isNormal())
+      return false;
+    auto doubled = c + c;
+    if (!doubled.isNormal())
+      return false;
+    OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPoint(sum);
+    Location loc = sum.getLoc();
+    auto attr = FloatAttr::get(coeff.getElementType(), doubled);
+    Value scale = arith::ConstantOp::create(
+        b, loc, SplatElementsAttr::get(coeff.getType(), attr));
+    auto fast = arith::FastMathFlags::fast;
+    Value scaled = arith::MulFOp::create(b, loc, seed, scale, fast);
+    Value value = arith::MulFOp::create(b, loc, scaled, x, fast);
+    if (initial)
+      value = arith::AddFOp::create(b, loc, initial, value, fast);
+    b.replaceOp(sum, value);
+    return true;
+  }
+
   LogicalResult matchAndRewrite(arith::MulFOp op,
                                 PatternRewriter &rewriter) const override {
     auto type = dyn_cast<RankedTensorType>(op.getType());
@@ -4051,7 +4094,10 @@ struct ReuseScaledProduct : OpRewritePattern<arith::MulFOp> {
             scaled.getFastmath() != arith::FastMathFlags::none ||
             scaled.getRhs() != scale || scaled.getLhs() != x)
           continue;
-        rewriter.replaceOp(op, earlier.getResult());
+        if (foldPair(rewriter, earlier, op, seed, x))
+          rewriter.eraseOp(op);
+        else
+          rewriter.replaceOp(op, earlier.getResult());
         return success();
       }
     }
