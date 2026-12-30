@@ -14,8 +14,10 @@
 #include "src/enzyme_ad/jax/Passes/EnzymeTritonPatterns.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include <array>
 #include <map>
 #include <optional>
+#include <set>
 #include <tuple>
 
 using namespace mlir;
@@ -127,22 +129,122 @@ struct Projection {
     return lhs;
   }
 
-  // Alternate sorted factors to balance the tree and expose squares.
-  // For instance, x*x*y*y becomes (x*y)*(x*y) with a single x*y.
-  unsigned plan(ArrayRef<unsigned> factors) {
+  using Split = std::pair<Monomial, Monomial>;
+  using Splits = std::map<Monomial, Split>;
+
+  unsigned plan(const Monomial &factors, const Splits *splits = nullptr) {
     if (factors.size() == 1)
       return factors.front();
-    auto [it, fresh] = indices.try_emplace(Monomial(factors), 0);
+    auto [it, fresh] = indices.try_emplace(factors, 0);
     if (fresh) {
-      Monomial halves[2];
-      for (auto [i, factor] : llvm::enumerate(factors))
-        halves[i % 2].push_back(factor);
-      unsigned left = plan(halves[0]);
-      unsigned right = plan(halves[1]);
+      Split halves;
+      if (splits) {
+        auto chosen = splits->find(factors);
+        assert(chosen != splits->end() && "missing subproduct");
+        halves = chosen->second;
+      } else {
+        // The initial plan alternates sorted factors to expose squares.
+        // For instance, x*x*y*y becomes (x*y)*(x*y) with a single x*y.
+        for (auto [i, factor] : llvm::enumerate(factors))
+          (i % 2 ? halves.second : halves.first).push_back(factor);
+      }
+      unsigned left = plan(halves.first, splits);
+      unsigned right = plan(halves.second, splits);
       it->second = values.size() + nodes.size();
       nodes.push_back({left, right, Node::Mul});
     }
     return it->second;
+  }
+
+  using Choices = SmallVector<Split, 4>;
+
+  // Consider at most d balanced splits of a degree-d monomial, keeping
+  // the depth of the initial plan. Take a cyclic window of d/2 factors
+  // and its complement, preserving sorted order within each half.
+  static Choices balancedSplits(const Monomial &factors) {
+    Choices choices;
+    unsigned d = factors.size();
+    for (unsigned i = 0; i < d; ++i) {
+      Split p;
+      for (auto [j, factor] : llvm::enumerate(factors)) {
+        bool left = (i + j) % d < d / 2;
+        (left ? p.first : p.second).push_back(factor);
+      }
+      if (p.second < p.first)
+        std::swap(p.first, p.second);
+      if (!llvm::is_contained(choices, p))
+        choices.push_back(std::move(p));
+    }
+    return choices;
+  }
+
+  // If other outputs require x^4 and y^4, build x*x*y*y from x*x and
+  // y*y. This saves the product x*y and both of its reverse multiplies.
+  // Work down from the outputs so we know which powers must be built.
+  void shareSubproducts(ArrayRef<Polynomial> columns, unsigned scales) {
+    std::array<std::set<Monomial>, maxDegree + 1> needed;
+    for (auto &column : columns)
+      for (auto &term : column)
+        needed[term.factors.size()].insert(term.factors);
+    Splits splits;
+    for (unsigned d = maxDegree; d > 1; --d) {
+      std::map<Monomial, Choices> products;
+      std::map<Monomial, SmallVector<Choices *, 4>> users;
+      for (const auto &factors : needed[d]) {
+        auto &choices = products[factors];
+        choices = balancedSplits(factors);
+        for (auto &[a, b] : choices) {
+          users[a].push_back(&choices);
+          if (a != b)
+            users[b].push_back(&choices);
+        }
+      }
+      // Having fixed a product and one of its halves, there is only
+      // one possible complement. Hence a removable half eliminates at
+      // most one choice per product. Drop rare halves first.
+      SmallVector<decltype(users)::value_type *> order;
+      for (auto &entry : users)
+        if (entry.first.size() > 1 &&
+            !needed[entry.first.size()].count(entry.first))
+          order.push_back(&entry);
+      llvm::stable_sort(order, [](auto *a, auto *b) {
+        return a->second.size() < b->second.size();
+      });
+      for (auto *entry : order) {
+        auto &[half, lists] = *entry;
+        auto uses = [&](const Split &p) {
+          return half == p.first || half == p.second;
+        };
+        if (llvm::any_of(lists, [&](Choices *choices) {
+              return choices->size() == 1 && uses(choices->front());
+            }))
+          continue;
+        for (Choices *choices : lists)
+          llvm::erase_if(*choices, uses);
+      }
+      for (auto &[factors, choices] : products) {
+        // Prefer squares, breaking ties by the sorted factor numbers.
+        auto best = llvm::min_element(choices, [](auto &a, auto &b) {
+          if ((a.first == a.second) != (b.first == b.second))
+            return a.first == a.second;
+          return a < b;
+        });
+        needed[best->first.size()].insert(best->first);
+        needed[best->second.size()].insert(best->second);
+        splits.emplace(factors, std::move(*best));
+      }
+    }
+    // Each plan has one entry per non-leaf product. A different tree
+    // can obstruct later simplifications or lengthen a live range.
+    // Require an estimated 5% saving in reverse multiplications before
+    // disturbing the initial plan. Use the same costs as profitable().
+    if (20 * (scales + 2 * splits.size()) > 19 * (scales + 2 * indices.size()))
+      return;
+    nodes.clear();
+    indices.clear();
+    for (auto &column : columns)
+      for (auto &term : column)
+        plan(term.factors, &splits);
   }
 
   bool profitable(unsigned scales) const {
@@ -344,6 +446,7 @@ void mlir::enzyme::shareTritonPolynomialProducts(tt::FuncOp fn,
     }
     columns.push_back(std::move(*terms));
   }
+  projection.shareSubproducts(columns, scales);
   if (projection.profitable(scales))
     projection.emit(stores, columns);
 }
