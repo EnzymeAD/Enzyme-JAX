@@ -34,6 +34,7 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Support/MathExtras.h"
+#include <algorithm>
 #include <limits>
 #include <optional>
 #endif
@@ -4204,6 +4205,83 @@ struct ReuseScaledProduct : OpRewritePattern<arith::MulFOp> {
   }
 };
 
+// The pullback can add a*x and b*x to one gradient several terms
+// apart. Replace those terms by (a+b)*x. Only open single-use fast
+// expressions, so every match removes at least one multiplication.
+struct FactorGradient : OpRewritePattern<arith::AddFOp> {
+  using OpRewritePattern::OpRewritePattern;
+  using Factors = SmallVector<Value, 4>;
+  static constexpr auto fast = arith::FastMathFlags::fast;
+
+  static void collect(Value v, Factors &out, unsigned depth = 2) {
+    auto product = fastBinary<arith::MulFOp>(v);
+    if (!depth || !product || !product->hasOneUse()) {
+      out.push_back(v);
+      return;
+    }
+    collect(product.getLhs(), out, depth - 1);
+    collect(product.getRhs(), out, depth - 1);
+  }
+
+  LogicalResult matchAndRewrite(arith::AddFOp op,
+                                PatternRewriter &b) const override {
+    auto ty = dyn_cast<RankedTensorType>(op.getType());
+    if (!ty || (!ty.getElementType().isF32() && !ty.getElementType().isF64()) ||
+        !fastBinary<arith::AddFOp>(op.getResult()))
+      return failure();
+    Factors rhs;
+    collect(op.getRhs(), rhs);
+    if (rhs.size() < 2)
+      return failure();
+    // Search a short suffix of the sum to bound both compile time and
+    // the live ranges of the operands that move past other terms.
+    SmallVector<Value, 8> skipped;
+    Value acc = op.getLhs();
+    for (unsigned n = 0; n < 8; ++n) {
+      auto sum = fastBinary<arith::AddFOp>(acc);
+      if (sum && !sum->hasOneUse())
+        break;
+      Value term = sum ? sum.getRhs() : acc;
+      Factors lhs;
+      collect(term, lhs);
+      if (lhs.size() > 1 && !std::is_permutation(rhs.begin(), rhs.end(),
+                                                 lhs.begin(), lhs.end())) {
+        for (unsigned i = 0; i < rhs.size(); ++i) {
+          Value common = rhs[i];
+          auto pos = llvm::find(lhs, common);
+          if (pos == lhs.end() || matchPattern(common, m_Constant()))
+            continue;
+          lhs.erase(pos);
+          rhs.erase(rhs.begin() + i);
+          auto add = [&](Value x, Value y) -> Value {
+            return arith::AddFOp::create(b, op.getLoc(), x, y, fast);
+          };
+          auto mul = [&](Value x, Value y) -> Value {
+            return arith::MulFOp::create(b, op.getLoc(), x, y, fast);
+          };
+          auto product = [&](ArrayRef<Value> terms) {
+            Value p = terms.front();
+            for (Value t : terms.drop_front())
+              p = mul(p, t);
+            return p;
+          };
+          Value combined = mul(common, add(product(lhs), product(rhs)));
+          Value base = sum ? sum.getLhs() : Value();
+          for (Value v : llvm::reverse(skipped))
+            base = base ? add(base, v) : v;
+          b.replaceOp(op, base ? add(base, combined) : combined);
+          return success();
+        }
+      }
+      if (!sum)
+        break;
+      skipped.push_back(term);
+      acc = sum.getLhs();
+    }
+    return failure();
+  }
+};
+
 // A square x*x also contributes two copies of the same fast product
 // to dx, sometimes after a partial sum. The cotangent of the square can
 // itself be a scaled input or a sum of two scaled inputs. Double those
@@ -5305,6 +5383,9 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
       }
     }
     RewritePatternSet reductions(module.getContext());
+    // Give the scaled-square and power folds the original chain first.
+    if (!options.function.empty() && !options.gradientArgs.empty())
+      reductions.add<FactorGradient>(module.getContext());
     if (options.foldZeroSumProjections)
       reductions.add<FoldZeroSumProjection>(module.getContext());
     if (options.cachePrimalExp)
