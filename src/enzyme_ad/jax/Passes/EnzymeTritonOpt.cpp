@@ -4017,6 +4017,47 @@ template <typename Op> static Op fastBinary(Value value) {
   return op;
 }
 
+// Differentiating (c * x) * x produces both s * (c * x) and (s * x) * c.
+// The latter can reassociate to the former without changing the original
+// product or its uses. Require a dominating product in the same block.
+struct ReuseScaledProduct : OpRewritePattern<arith::MulFOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::MulFOp op,
+                                PatternRewriter &rewriter) const override {
+    auto type = dyn_cast<RankedTensorType>(op.getType());
+    if (!type ||
+        (!type.getElementType().isF32() && !type.getElementType().isF64()) ||
+        !fastBinary<arith::MulFOp>(op.getResult()))
+      return failure();
+    Value scale = op.getRhs();
+    auto pair = fastBinary<arith::MulFOp>(op.getLhs());
+    if (!pair || !pair->hasOneUse() || !matchPattern(scale, m_Constant()))
+      return failure();
+
+    for (unsigned i = 0; i < 2; ++i) {
+      Value seed = pair->getOperand(i), x = pair->getOperand(1 - i);
+      for (OpOperand &use : seed.getUses()) {
+        auto earlier = dyn_cast<arith::MulFOp>(use.getOwner());
+        if (!earlier || earlier == pair ||
+            earlier->getBlock() != op->getBlock() ||
+            !earlier->isBeforeInBlock(op) ||
+            !fastBinary<arith::MulFOp>(earlier.getResult()))
+          continue;
+        Value term = earlier->getOperand(1 - use.getOperandNumber());
+        auto scaled = term.getDefiningOp<arith::MulFOp>();
+        if (!scaled || scaled.getRoundingmode() ||
+            scaled.getFastmath() != arith::FastMathFlags::none ||
+            scaled.getRhs() != scale || scaled.getLhs() != x)
+          continue;
+        rewriter.replaceOp(op, earlier.getResult());
+        return success();
+      }
+    }
+    return failure();
+  }
+};
+
 // The adjoint of 1/sqrt(z) has two divisions by the primal root and
 // a third by twice the rematerialized root. Match the complete chain
 // before using the saved inverse. Keep Enzyme's guarded zero derivative.
@@ -4680,6 +4721,8 @@ static LogicalResult populateTritonPatterns(RewritePatternSet &patterns,
                                             tt::FuncOp fn,
                                             const Options &options) {
   patterns.add<LowerStopGradient>(patterns.getContext());
+  if (!options.function.empty())
+    patterns.add<ReuseScaledProduct>(patterns.getContext());
   if (options.lowerSavedValues)
     patterns.add<LowerSavedValue>(patterns.getContext());
   if (options.widenGradientSums && !options.gradientArgs.empty())
