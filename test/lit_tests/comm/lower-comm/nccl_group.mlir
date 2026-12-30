@@ -10,10 +10,17 @@ func.func @main(%buf: tensor<5xi32>, %peer: tensor<i32>) -> tensor<5xi32> {
   return %result : tensor<5xi32>
 }
 
+// CHECK-DAG: llvm.func @cuMemcpyAsync(!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i32
+// CHECK-DAG: llvm.func @cuStreamSynchronize(!llvm.ptr) -> i32
+// CHECK-DAG: llvm.func @ncclGroupStart() -> i32
+// CHECK-DAG: llvm.func @ncclGroupEnd() -> i32
+// CHECK-DAG: llvm.func @ncclSend(!llvm.ptr, i64, i32, i32, !llvm.ptr, !llvm.ptr) -> i32
+// CHECK-DAG: llvm.func @ncclRecv(!llvm.ptr, i64, i32, i32, !llvm.ptr, !llvm.ptr) -> i32
+
 // The whole group is a single wrapper: all scalars are copied to the host and
 // synchronized before ncclGroupStart, and the NCCL calls keep their order.
-// CHECK-LABEL: llvm.func @enzymexla_jitwrap_ncclGroup_Send_Recv
-// CHECK-SAME: (%[[SEND_BUF:[^:]*]]: !llvm.ptr, %{{[^:]*}}: !llvm.ptr, %{{[^:]*}}: !llvm.ptr, %{{[^:]*}}: !llvm.ptr, %{{[^:]*}}: !llvm.ptr, %[[RECV_BUF:[^:]*]]: !llvm.ptr, %{{[^:]*}}: !llvm.ptr, %{{[^:]*}}: !llvm.ptr, %{{[^:]*}}: !llvm.ptr, %{{[^:]*}}: !llvm.ptr)
+// CHECK-LABEL: llvm.func private @enzymexla_jitwrap_ncclGroup_Send_Recv
+// CHECK-SAME: (%[[SEND_BUF:[^:]*]]: !llvm.ptr {llvm.nofree, llvm.readonly}, %{{[^:]*}}: !llvm.ptr {llvm.nofree, llvm.readonly}, %{{[^:]*}}: !llvm.ptr {llvm.nofree, llvm.readonly}, %{{[^:]*}}: !llvm.ptr {llvm.nofree, llvm.readonly}, %{{[^:]*}}: !llvm.ptr {llvm.nofree, llvm.readonly}, %[[RECV_BUF:[^:]*]]: !llvm.ptr {llvm.nofree, llvm.writeonly}, %{{[^:]*}}: !llvm.ptr {llvm.nofree, llvm.readonly}, %{{[^:]*}}: !llvm.ptr {llvm.nofree, llvm.readonly}, %{{[^:]*}}: !llvm.ptr {llvm.nofree, llvm.readonly}, %{{[^:]*}}: !llvm.ptr {llvm.nofree, llvm.readonly})
 // CHECK: %[[STREAM:.*]] = "enzymexla.get_stream"() : () -> !llvm.ptr
 // CHECK-COUNT-8: llvm.call @cuMemcpyAsync
 // CHECK-NOT: llvm.call @nccl
@@ -24,11 +31,6 @@ func.func @main(%buf: tensor<5xi32>, %peer: tensor<i32>) -> tensor<5xi32> {
 // CHECK: llvm.call @ncclRecv(%[[RECV_BUF]], {{.*}}, %[[STREAM]])
 // CHECK: llvm.call @ncclGroupEnd() : () -> i32
 // CHECK-NEXT: llvm.return
-
-// CHECK-DAG: llvm.func @ncclGroupStart() -> i32
-// CHECK-DAG: llvm.func @ncclGroupEnd() -> i32
-// CHECK-DAG: llvm.func @ncclSend(!llvm.ptr, i64, i32, i32, !llvm.ptr, !llvm.ptr) -> i32
-// CHECK-DAG: llvm.func @ncclRecv(!llvm.ptr, i64, i32, i32, !llvm.ptr, !llvm.ptr) -> i32
 
 // CHECK-LABEL: func.func @main
 // CHECK-SAME: (%[[BUF:.*]]: tensor<5xi32>, %[[PEER:.*]]: tensor<i32>) -> tensor<5xi32> {

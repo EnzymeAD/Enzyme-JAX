@@ -6,7 +6,10 @@ func.func @main(%buf: tensor<5xf32>, %root: tensor<i32>) -> tensor<5xf32> {
   return %result : tensor<5xf32>
 }
 
-// CHECK-LABEL: llvm.func @enzymexla_jitwrap_ncclReduce
+// CHECK-DAG: llvm.func @cuMemcpyAsync(!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i32
+// CHECK-DAG: llvm.func @cuStreamSynchronize(!llvm.ptr) -> i32
+// CHECK-DAG: llvm.func @ncclReduce(!llvm.ptr, !llvm.ptr, i64, i32, i32, i32, !llvm.ptr, !llvm.ptr) -> i32
+// CHECK-LABEL: llvm.func private @enzymexla_jitwrap_ncclReduce
 // CHECK: llvm.call @cuMemcpyAsync(%[[HOST_REDOP:.*]], %arg4, {{.*}})
 // CHECK: llvm.call @cuMemcpyAsync(%[[HOST_ROOT:.*]], %arg5, {{.*}})
 // CHECK: %[[REDOP:.*]] = llvm.load %[[HOST_REDOP]] : !llvm.ptr -> i32

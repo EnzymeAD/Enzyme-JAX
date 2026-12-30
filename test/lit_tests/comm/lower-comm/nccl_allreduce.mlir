@@ -8,7 +8,10 @@ func.func @main(%buf: tensor<5xi32>) -> tensor<5xi32> {
   return %result : tensor<5xi32>
 }
 
-// JIT-LABEL: llvm.func @enzymexla_jitwrap_ncclAllReduce
+// JIT-DAG: llvm.func @cuMemcpyAsync(!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i32
+// JIT-DAG: llvm.func @cuStreamSynchronize(!llvm.ptr) -> i32
+// JIT-DAG: llvm.func @ncclAllReduce(!llvm.ptr, !llvm.ptr, i64, i32, i32, !llvm.ptr, !llvm.ptr) -> i32
+// JIT-LABEL: llvm.func private @enzymexla_jitwrap_ncclAllReduce
 // JIT-SAME: (%[[WRAP_BUF:[^:]*]]: !llvm.ptr
 // JIT: %[[STREAM:.*]] = "enzymexla.get_stream"() : () -> !llvm.ptr
 // JIT: %[[HOST_COUNT:.*]] = llvm.alloca
@@ -30,9 +33,6 @@ func.func @main(%buf: tensor<5xi32>) -> tensor<5xi32> {
 // JIT: %[[WRAP_COMM:.*]] = llvm.load %[[HOST_COMM]] : !llvm.ptr -> !llvm.ptr
 // JIT: llvm.call @ncclAllReduce(%[[WRAP_BUF]], %[[WRAP_BUF]], %[[COUNT]], %[[DATATYPE]], %[[REDOP]], %[[WRAP_COMM]], %[[STREAM]])
 // JIT: llvm.return
-// JIT-DAG: llvm.func @cuMemcpyAsync(!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i32
-// JIT-DAG: llvm.func @cuStreamSynchronize(!llvm.ptr) -> i32
-// JIT-DAG: llvm.func @ncclAllReduce(!llvm.ptr, !llvm.ptr, i64, i32, i32, !llvm.ptr, !llvm.ptr) -> i32
 // JIT-LABEL: func.func @main
 // JIT-SAME: (%[[BUF:.*]]: tensor<5xi32>) -> tensor<5xi32> {
 // JIT: %[[COMM:.*]] = stablehlo.constant dense<4660> : tensor<i64>
