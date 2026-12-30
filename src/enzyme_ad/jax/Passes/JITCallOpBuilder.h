@@ -47,7 +47,7 @@ using JITCallArg = std::variant<JITOperand, Value>;
 ///
 /// The methods below are shorthands for regular MLIR calls, and only affect the
 /// wrapper being built.
-class JITCallOpBodyBuilder : public OpBuilder {
+class JITCallOpBodyBuilder : public ImplicitLocOpBuilder {
 public:
   /// Returns the wrapper argument for `operand`.
   Value arg(JITOperand operand);

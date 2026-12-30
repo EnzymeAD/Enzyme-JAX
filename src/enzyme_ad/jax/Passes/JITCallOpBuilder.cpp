@@ -22,8 +22,8 @@ using namespace mlir::enzyme;
 
 JITCallOpBodyBuilder::JITCallOpBodyBuilder(
     LLVM::LLVMFuncOp wrapper, ArrayRef<RankedTensorType> operandTypes)
-    : OpBuilder(wrapper.getContext()), wrapper(wrapper),
-      operandTypes(operandTypes) {
+    : ImplicitLocOpBuilder(wrapper.getLoc(), wrapper.getContext()),
+      wrapper(wrapper), operandTypes(operandTypes) {
   setInsertionPointToEnd(&wrapper.getBody().back());
 }
 
@@ -40,19 +40,18 @@ Value JITCallOpBodyBuilder::load(JITOperand operand, Type type) {
   if (!type)
     type = LLVMTypeConverter(getContext())
                .convertType(operandType.getElementType());
-  return LLVM::LoadOp::create(*this, wrapper.getLoc(), type, address);
+  return LLVM::LoadOp::create(*this, type, address);
 }
 
 Value JITCallOpBodyBuilder::imm(Type type, int64_t value) {
-  return LLVM::ConstantOp::create(*this, wrapper.getLoc(), type,
-                                  getIntegerAttr(type, value));
+  return LLVM::ConstantOp::create(*this, type, getIntegerAttr(type, value));
 }
 
 Value JITCallOpBodyBuilder::stackSlot(Type type, int64_t value) {
-  Value address = LLVM::AllocaOp::create(
-      *this, wrapper.getLoc(), LLVM::LLVMPointerType::get(getContext()), type,
-      imm(getI64Type(), 1));
-  LLVM::StoreOp::create(*this, wrapper.getLoc(), imm(type, value), address);
+  Value address =
+      LLVM::AllocaOp::create(*this, LLVM::LLVMPointerType::get(getContext()),
+                             type, imm(getI64Type(), 1));
+  LLVM::StoreOp::create(*this, imm(type, value), address);
   return address;
 }
 
@@ -70,9 +69,9 @@ Value JITCallOpBodyBuilder::call(StringRef callee, ArrayRef<JITCallArg> args,
   if (resultType)
     resultTypes.push_back(resultType);
 
-  auto callOp = LLVM::CallOp::create(
-      *this, wrapper.getLoc(), TypeRange(resultTypes),
-      SymbolRefAttr::get(getContext(), callee), ValueRange(operands));
+  auto callOp = LLVM::CallOp::create(*this, TypeRange(resultTypes),
+                                     SymbolRefAttr::get(getContext(), callee),
+                                     ValueRange(operands));
   return resultType ? callOp->getResult(0) : Value();
 }
 
@@ -202,7 +201,7 @@ void JITCallOpBuilder::body(function_ref<void(JITCallOpBodyBuilder &)> build) {
   JITCallOpBodyBuilder bodyBuilder(*newWrapper, operandTypes);
   build(bodyBuilder);
   bodyBuilder.setInsertionPointToEnd(&newWrapper->getBody().back());
-  LLVM::ReturnOp::create(bodyBuilder, loc, ValueRange{});
+  LLVM::ReturnOp::create(bodyBuilder, ValueRange{});
 }
 
 void JITCallOpBuilder::setAttr(StringRef name, Attribute attr) {
