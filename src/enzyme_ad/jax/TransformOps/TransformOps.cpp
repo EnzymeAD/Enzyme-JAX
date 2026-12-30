@@ -379,6 +379,7 @@ DiagnosedSilenceableFailure ApplyEnzymeHLOPatternsOp::applyToOne(
   BlockOpOrderForwardingListener listener(rewriter.getListener(), blockOrder);
   GreedyRewriteConfig config;
   config.setListener(&listener);
+  config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Disabled);
   FrozenRewritePatternSet frozenPatterns(std::move(patterns));
 
   config.setMaxIterations(getMaxIterations() == -1
