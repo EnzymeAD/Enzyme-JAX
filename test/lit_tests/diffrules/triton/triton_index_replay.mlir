@@ -3,6 +3,15 @@
 // RUN: sed 's/%%mask, %%zero :/%%mask, %%zero {isVolatile = true} :/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=flattened noalias-args=0" | FileCheck %s --check-prefix=VOLATILE
 // RUN: sed 's/arith.index_castui %%rev/arith.index_castui %%j/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=flattened noalias-args=0" | FileCheck %s --check-prefix=WRONG
 // RUN: sed 's/arith.remsi %%i, %%width/arith.remsi %%i, %%seed/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=flattened noalias-args=0" | FileCheck %s --check-prefix=CARRY
+// RUN: sed 's/%%start = tt.splat %%pixel/%%valid_start = arith.cmpi slt, %%pixel, %%n : i32\n    %%clamped = arith.select %%valid_start, %%pixel, %%c0 : i32\n    %%start = tt.splat %%clamped/' %s | enzymexlamlir-opt --enzyme-triton-opt="function=flattened noalias-args=0" | FileCheck %s --check-prefix=CLAMP --implicit-check-not=memref
+
+// Clamped convolution offsets reuse a comparison in an integer select.
+// CLAMP-LABEL: tt.func @flattened(
+// CLAMP: scf.for
+// CLAMP: arith.cmpi slt
+// CLAMP: arith.select {{.*}} : i32
+// CLAMP: tt.splat
+// CLAMP: tt.load
 
 // The tap loop uses runtime division and remainder in the offset, mask
 // and immutable load. Replay the scalar and tensor entries using the

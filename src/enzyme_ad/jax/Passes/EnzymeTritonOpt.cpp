@@ -2029,6 +2029,8 @@ static bool collectRecipe(Value value, scf::ForOp loop, Operation *source,
   if (recipe.contains(op))
     return true;
   if (op != source && op != shift &&
+      !(isa<arith::SelectOp>(op) &&
+        getElementTypeOrSelf(value).isIntOrIndex()) &&
       !(allowDivRem &&
         isa<arith::DivSIOp, arith::RemSIOp, arith::DivUIOp, arith::RemUIOp>(
             op)) &&
