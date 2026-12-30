@@ -6,12 +6,15 @@ func.func @main() -> tensor<i32> {
   return %count : tensor<i32>
 }
 
-// CHECK-LABEL: llvm.func @enzymexla_jitwrap_ncclCommCount
-// CHECK-SAME: (%[[WRAP_COMM:[^:]*]]: !llvm.ptr, %[[WRAP_COUNT:[^:]*]]: !llvm.ptr)
+// CHECK-DAG: llvm.func @cuMemcpyAsync(!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i32
+// CHECK-DAG: llvm.func @cuStreamSynchronize(!llvm.ptr) -> i32
+// CHECK-DAG: llvm.func @ncclCommCount(!llvm.ptr, !llvm.ptr) -> i32
+// CHECK-LABEL: llvm.func private @enzymexla_jitwrap_ncclCommCount
+// CHECK-SAME: (%[[WRAP_COMM:[^:]*]]: !llvm.ptr {llvm.nofree, llvm.readonly}, %[[WRAP_COUNT:[^:]*]]: !llvm.ptr {llvm.nofree, llvm.writeonly})
 // CHECK-SAME: attributes {enzymexla.comm}
 // CHECK: %[[STREAM:.*]] = "enzymexla.get_stream"() : () -> !llvm.ptr
-// CHECK: %[[HOST_COMM:.*]] = llvm.alloca {{.*}} x !llvm.ptr
 // CHECK: %[[HOST_COUNT:.*]] = llvm.alloca {{.*}} x i32
+// CHECK: %[[HOST_COMM:.*]] = llvm.alloca {{.*}} x !llvm.ptr
 // CHECK: %[[COMM_BYTES:.*]] = llvm.mlir.constant(8 : i64) : i64
 // CHECK: llvm.call @cuMemcpyAsync(%[[HOST_COMM]], %[[WRAP_COMM]], %[[COMM_BYTES]], %[[STREAM]])
 // CHECK: llvm.call @cuStreamSynchronize(%[[STREAM]])
@@ -20,9 +23,6 @@ func.func @main() -> tensor<i32> {
 // CHECK: %[[COUNT_BYTES:.*]] = llvm.mlir.constant(4 : i64) : i64
 // CHECK: llvm.call @cuMemcpyAsync(%[[WRAP_COUNT]], %[[HOST_COUNT]], %[[COUNT_BYTES]], %[[STREAM]])
 // CHECK-NEXT: llvm.return
-// CHECK-DAG: llvm.func @cuMemcpyAsync(!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i32
-// CHECK-DAG: llvm.func @cuStreamSynchronize(!llvm.ptr) -> i32
-// CHECK-DAG: llvm.func @ncclCommCount(!llvm.ptr, !llvm.ptr) -> i32
 // CHECK-LABEL: func.func @main
 // CHECK: %[[COMM_ARG:.*]] = stablehlo.constant dense<4660> : tensor<i64>
 // CHECK: %[[PLACEHOLDER:.*]] = stablehlo.constant dense<-1> : tensor<i32>

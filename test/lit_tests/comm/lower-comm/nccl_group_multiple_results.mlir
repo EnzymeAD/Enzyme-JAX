@@ -13,7 +13,13 @@ func.func @main(%buf: tensor<5xi32>, %peer0: tensor<i32>, %peer1: tensor<i32>) -
   return %results#0, %results#1 : tensor<4xf32>, tensor<5xi32>
 }
 
-// CHECK-LABEL: llvm.func @enzymexla_jitwrap_ncclGroup_Recv_Send_Recv
+// CHECK-DAG: llvm.func @cuMemcpyAsync(!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i32
+// CHECK-DAG: llvm.func @cuStreamSynchronize(!llvm.ptr) -> i32
+// CHECK-DAG: llvm.func @ncclGroupStart() -> i32
+// CHECK-DAG: llvm.func @ncclGroupEnd() -> i32
+// CHECK-DAG: llvm.func @ncclSend(!llvm.ptr, i64, i32, i32, !llvm.ptr, !llvm.ptr) -> i32
+// CHECK-DAG: llvm.func @ncclRecv(!llvm.ptr, i64, i32, i32, !llvm.ptr, !llvm.ptr) -> i32
+// CHECK-LABEL: llvm.func private @enzymexla_jitwrap_ncclGroup_Recv_Send_Recv
 // CHECK: llvm.call @ncclGroupStart()
 // CHECK: llvm.call @ncclRecv
 // CHECK: llvm.call @ncclSend
