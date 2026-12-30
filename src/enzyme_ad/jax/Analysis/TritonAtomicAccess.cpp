@@ -330,7 +330,8 @@ public:
   }
 
   template <typename Op>
-  isl::map writes(Op op, Value base, bool requireExact = false) {
+  isl::map writes(Op op, Value base, bool requireExact = false,
+                  bool useGuards = false) {
     if (box.is_null())
       return {};
     isl::aff offset = isl::aff::zero_on_domain(space);
@@ -357,6 +358,19 @@ public:
     // counted as a guaranteed store or used to synthesize a new load mask.
     if (requireExact && !exactMask)
       return {};
+    // A reverse loop can read the final seed on just one iteration
+    // and read the remaining seeds at shifted offsets on the others.
+    // Keep the loop coordinate in the domain. In particular a repeated
+    // access to a fixed address must still conflict across iterations.
+    if (useGuards)
+      if (auto branch = dyn_cast<scf::IfOp>(op->getParentOp())) {
+        auto taken = active(branch.getCondition(), {});
+        // An overestimated predicate cannot be complemented safely.
+        if (exactMask && !taken.is_null())
+          domain = op->getParentRegion() == &branch.getThenRegion()
+                       ? domain.intersect(taken)
+                       : domain.subtract(taken);
+      }
     return offset.as_map().intersect_domain(domain);
   }
 
@@ -470,10 +484,11 @@ getLoopAxes(isl::ctx ctx, Operation *op, Block *entry, ArrayRef<int64_t> grid,
 }
 
 template <typename Op>
-static isl::map
-getWrites(isl::ctx ctx, Op op, BlockArgument base, ArrayRef<int64_t> grid,
-          const DenseMap<Value, int64_t> &constants,
-          bool allowConditional = false, bool requireExact = false) {
+static isl::map getWrites(isl::ctx ctx, Op op, BlockArgument base,
+                          ArrayRef<int64_t> grid,
+                          const DenseMap<Value, int64_t> &constants,
+                          bool allowConditional = false,
+                          bool requireExact = false, bool useGuards = false) {
   // A scalar row reduction has the same program and loop coordinates
   // as a tile, but no lane dimensions.
   ArrayRef<int64_t> shape;
@@ -489,7 +504,7 @@ getWrites(isl::ctx ctx, Op op, BlockArgument base, ArrayRef<int64_t> grid,
   if (!loops)
     return {};
   return TileAccess(ctx, grid, *loops, shape, constants)
-      .writes(op, base, requireExact);
+      .writes(op, base, requireExact, useGuards);
 }
 static bool getLaunchConstants(BlockArgument base, ArrayRef<int64_t> grid,
                                ArrayRef<int64_t> gradientConstants,
@@ -514,7 +529,8 @@ static bool getLaunchConstants(BlockArgument base, ArrayRef<int64_t> grid,
 template <typename Op>
 static std::optional<DenseSet<Operation *>> getRevisitedAccesses(
     ArrayRef<Op> updates, BlockArgument base, ArrayRef<int64_t> grid,
-    ArrayRef<int64_t> gradientConstants, ArrayRef<tt::StoreOp> unpaired = {}) {
+    ArrayRef<int64_t> gradientConstants, ArrayRef<tt::StoreOp> unpaired = {},
+    bool useGuards = false) {
   DenseMap<Value, int64_t> constants;
   if (!getLaunchConstants(base, grid, gradientConstants, constants))
     return std::nullopt;
@@ -534,9 +550,11 @@ static std::optional<DenseSet<Operation *>> getRevisitedAccesses(
   for (auto op : updates) {
     // Each arm of scf.if executes at most once per enclosing iteration.
     // Ignoring the predicate overestimates conflicts, which is safe for
-    // ownership. Full-write queries must still reject conditional stores.
-    auto writes = getWrites(ctx.get(), op, base, grid, constants,
-                            /*allowConditional=*/true);
+    // ownership. Only locally paired seed accesses opt into guard analysis.
+    // Full-write queries must still reject conditional stores.
+    auto writes =
+        getWrites(ctx.get(), op, base, grid, constants,
+                  /*allowConditional=*/true, /*requireExact=*/false, useGuards);
     if (writes.is_null() || !empty(enzyme::getAtomicSelfConflicts(writes)))
       return std::nullopt;
     for (auto [other, prior] : llvm::zip(updates, previous)) {
@@ -587,9 +605,10 @@ bool mlir::enzyme::areDisjointTritonLoads(ArrayRef<tt::LoadOp> loads,
                                           BlockArgument base,
                                           ArrayRef<int64_t> grid,
                                           ArrayRef<int64_t> gradientConstants,
-                                          ArrayRef<tt::StoreOp> unpaired) {
-  auto sites =
-      getRevisitedAccesses(loads, base, grid, gradientConstants, unpaired);
+                                          ArrayRef<tt::StoreOp> unpaired,
+                                          bool useGuards) {
+  auto sites = getRevisitedAccesses(loads, base, grid, gradientConstants,
+                                    unpaired, useGuards);
   return sites && sites->empty();
 }
 

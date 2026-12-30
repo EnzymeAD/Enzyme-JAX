@@ -422,6 +422,7 @@ static void removeDeadSeedClears(BlockArgument seed, ArrayRef<int64_t> grid,
       clears.empty())
     return;
   SmallVector<tt::StoreOp> unpaired;
+  bool localPairs = true;
   for (auto clear : clears)
     if (llvm::none_of(reads, [&](tt::LoadOp read) {
           if (read.getMask() != clear.getMask())
@@ -445,11 +446,16 @@ static void removeDeadSeedClears(BlockArgument seed, ArrayRef<int64_t> grid,
           // A constant output in the opposite arm can leave a clear
           // without a read. The disjointness proof ignores the condition,
           // so the read's domain covers the matching clear in either arm.
-          return isa<scf::IfOp>(read->getParentOp()) &&
-                 read->getParentOp() == clear->getParentOp();
+          if (isa<scf::IfOp>(read->getParentOp()) &&
+              read->getParentOp() == clear->getParentOp()) {
+            localPairs = false;
+            return true;
+          }
+          return false;
         }))
       unpaired.push_back(clear);
-  if (enzyme::areDisjointTritonLoads(reads, seed, grid, constants, unpaired))
+  if (enzyme::areDisjointTritonLoads(reads, seed, grid, constants, unpaired,
+                                     /*useGuards=*/localPairs))
     for (auto clear : clears) {
       auto barrier = dyn_cast_or_null<gpu::BarrierOp>(clear->getPrevNode());
       if (barrier && barrier->hasAttr(enzyme::triton_detail::seedBarrier))
