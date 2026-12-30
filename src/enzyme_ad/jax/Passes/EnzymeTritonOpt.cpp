@@ -4174,7 +4174,7 @@ static void removeLoopSeedClears(tt::FuncOp fn, const Options &opts) {
 // Lowering an FP64 divide to PTX generally introduces an expensive
 // correction sequence. Share a reciprocal within a block only when
 // each division explicitly allows it. Leave strict primal divisions
-// and single uses alone.
+// and single uses of dynamic divisors alone.
 static void shareGradientDivisors(tt::FuncOp fn) {
   IRRewriter b(fn.getContext());
   fn.walk([&](Block *block) {
@@ -4195,10 +4195,28 @@ static void shareGradientDivisors(tt::FuncOp fn) {
       // CSE cannot merge divisions with different flags. A quotient
       // already computed by the primal is more precise than the allowed
       // reciprocal and does not need to be recomputed.
-      if (auto value = strict.lookup(key))
+      if (auto value = strict.lookup(key)) {
         b.replaceOp(div, value);
-      else
-        groups[div.getRhs()].push_back(div);
+        continue;
+      }
+
+      // CUDA still emits a full divide for constant FP64 denominators.
+      // With arcp, round the reciprocal once at compile time. Do not
+      // materialize infinite, zero or subnormal reciprocals.
+      APFloat d(0.);
+      if (matchPattern(div.getRhs(), m_ConstantFloat(&d)) && d.isNormal()) {
+        APFloat reciprocal(1.);
+        reciprocal.divide(d, APFloat::rmNearestTiesToEven);
+        if (reciprocal.isNormal()) {
+          b.setInsertionPoint(div);
+          auto attr = SplatElementsAttr::get(
+              type, b.getFloatAttr(b.getF64Type(), reciprocal));
+          auto inverse = arith::ConstantOp::create(b, div.getLoc(), attr);
+          b.replaceOpWithNewOp<arith::MulFOp>(div, div.getLhs(), inverse);
+          continue;
+        }
+      }
+      groups[div.getRhs()].push_back(div);
     }
     for (auto &group : groups) {
       auto &divs = group.second;
