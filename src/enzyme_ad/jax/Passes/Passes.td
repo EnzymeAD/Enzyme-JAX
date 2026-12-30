@@ -2098,6 +2098,14 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     Support FP16 or BF16 weights and FP32 IEEE or TF32x3 value dots.
     Rounding the weights or the dot can affect the derivative.
 
+    Before reverse AD, polynomial-output-args identifies disjoint
+    write-only results whose primal values are unobserved. For a single
+    TTIR kernel computing several homogeneous polynomials, expose one
+    shared product per monomial before differentiating the projections.
+    This explicitly permits distribution and reassociation of the FP32
+    or FP64 primal arithmetic used to obtain the pullback. Intermediates
+    must stay finite and in range. Rounding and signed zero can change.
+
     Before forward AD, expand-padded-dots can replace a zero-padded FP32
     dot with up to four outer products. Both loads must mask the same
     short prefix of the contraction dimension and fill the rest with zero.
@@ -2142,6 +2150,8 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
                "Disjoint pointer arguments to analyze for immutable replay">,
     ListOption<"savedOutputArgs", "saved-output-args", "int64_t",
                "Disjoint write-only primal outputs already held by the caller">,
+    ListOption<"polynomialOutputArgs", "polynomial-output-args", "int64_t",
+               "Allow fast factoring of these write-only polynomial outputs before AD">,
     Option<"lowerSavedValues", "lower-saved-values", "bool", "false",
            "Substitute available primal values after reverse differentiation">,
     Option<"reuseSavedRsqrt", "reuse-saved-rsqrt", "bool", "false",

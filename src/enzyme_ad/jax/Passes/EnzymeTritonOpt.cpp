@@ -5286,6 +5286,13 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
   config.enableFolding();
   config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
 
+  // The pre-AD indices refer to the sole TTIR entry of the AD request.
+  if (!options.polynomialOutputArgs.empty() && options.function.empty()) {
+    auto functions = module.getOps<tt::FuncOp>();
+    if (llvm::hasSingleElement(functions))
+      enzyme::shareTritonPolynomialProducts(*functions.begin(),
+                                            options.polynomialOutputArgs);
+  }
   // Keep folding and dead-code elimination inside TTIR. In particular, a
   // surrounding module may contain StableHLO and unrelated functions.
   auto run = [&](tt::FuncOp fn) -> LogicalResult {
@@ -5506,6 +5513,8 @@ struct EnzymeTritonOptPass final
     options.reuseSavedRsqrt = reuseSavedRsqrt;
     options.widenGradientSums = widenGradientSums;
     options.reassociateGradientProducts = reassociateGradientProducts;
+    options.polynomialOutputArgs.assign(polynomialOutputArgs.begin(),
+                                        polynomialOutputArgs.end());
     options.fp32GradientArgs.assign(fp32GradientArgs.begin(),
                                     fp32GradientArgs.end());
     options.savedOutputArgs.assign(savedOutputArgs.begin(),
