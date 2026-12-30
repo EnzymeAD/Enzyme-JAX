@@ -1957,7 +1957,13 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
 
     With schedule-loop-loads set to the launch's num_stages, schedule loads
     after gradient motion. A loop's tt.num_stages overrides the launch depth.
-    Zero disables scheduling. With one stage, leave the loop rolled and delay
+    Zero disables scheduling. For statically unrolled CUDA row sums,
+    schedule immutable primal loads and their arithmetic just before first
+    use. This avoids keeping all rows live across the first reduction.
+    Retain the reverse order, store order and shared inputs. Skip volatile
+    loads, indirect effects, barriers and ordered atomics.
+
+    With one stage, leave the loop rolled and delay
     a seed load, barrier, zeroing store and optional widening cast across
     independent pure computation containing a dot. This shortens the seed's
     lifetime while preserving the order of all memory effects and barriers.
@@ -2200,7 +2206,7 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     Option<"narrowNegatedDotInputs", "narrow-negated-dot-inputs", "bool", "false",
            "Recover negated FP16/BF16 inputs of rounded gradient dots">,
     Option<"scheduleLoopLoads", "schedule-loop-loads", "unsigned", "0",
-           "Launch stage count for scheduling recurrent loads after AD (0 disables)">,
+           "Launch stage count for scheduling loop and unrolled row loads after AD (0 disables)">,
     Option<"simplifyRmsJvp", "simplify-rms-jvp", "bool", "false",
            "Simplify widened FP64 RMS normalization after forward AD">,
     Option<"detachAttentionShift", "detach-attention-shift", "bool", "false",

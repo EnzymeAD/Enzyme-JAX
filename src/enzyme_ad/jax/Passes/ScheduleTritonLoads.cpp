@@ -1,4 +1,4 @@
-//===- ScheduleTritonLoads.cpp - Schedule recurrent TTIR loads ------------===//
+//===- ScheduleTritonLoads.cpp - Schedule TTIR loads after AD --------------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -29,6 +29,104 @@ using namespace mlir;
 namespace {
 namespace tt = mlir::triton;
 using Options = enzyme::EnzymeTritonOptPassOptions;
+
+// Static unrolling of a row reduction leaves the primal for all rows
+// live at the first reverse row. Sink the immutable slices of that prefix
+// to their first uses, in operand order. Shared weights stay shared.
+static void delayReductionRows(tt::FuncOp fn, const Options &opts) {
+  using namespace enzyme::triton_detail;
+  Block &entry = fn.getBody().front();
+  auto sums = entry.getOps<tt::ReduceOp>();
+  if (sums.empty() || llvm::hasSingleElement(sums) ||
+      llvm::any_of(sums, [](tt::ReduceOp op) {
+        return op.getNumResults() != 1 ||
+               !isa<FloatType>(op->getResult(0).getType()) ||
+               !isa_and_nonnull<arith::AddFOp>(op.getSingleCombiner());
+      }))
+    return;
+
+  // The last vector read before the first reduction normally fetches
+  // that row's cotangent. Leave that read and the reverse schedule in
+  // place. Look for another such row after this reduction.
+  auto sum = *sums.begin();
+  tt::LoadOp start;
+  bool repeated = false;
+  for (Operation &op : entry) {
+    if (auto load = dyn_cast<tt::LoadOp>(op)) {
+      if (load.getIsVolatile() || load.getCachePolicyAttr())
+        return;
+      auto ty = dyn_cast<RankedTensorType>(load.getType());
+      if (ty && ty.getRank() == 1 && isa<FloatType>(ty.getElementType())) {
+        if (op.isBeforeInBlock(sum))
+          start = load;
+        else if (start &&
+                 pointerRoot(load.getPtr()) == pointerRoot(start.getPtr()))
+          repeated = true;
+      }
+      continue;
+    }
+    if (isa<tt::StoreOp, tt::ReturnOp>(op))
+      continue;
+    if (auto rmw = dyn_cast<tt::AtomicRMWOp>(op)) {
+      if (rmw.getSem() != tt::MemSemantic::RELAXED)
+        return;
+      continue;
+    }
+    if ((op.getNumRegions() && !isa<tt::ReduceOp>(op)) ||
+        !isMemoryEffectFree(&op))
+      return;
+  }
+  if (!repeated)
+    return;
+
+  llvm::SmallDenseSet<Value> checked;
+  llvm::DenseSet<Operation *> pending;
+  for (Operation &op : entry) {
+    if (&op == start)
+      break;
+    if (auto load = dyn_cast<tt::LoadOp>(op)) {
+      if (checked.insert(pointerRoot(load.getPtr())).second &&
+          !isImmutableInput(load.getPtr(), fn.getName(), opts.readonlyArgs,
+                            opts.noaliasArgs))
+        return;
+    } else if (!isa<tt::SplatOp, tt::AddPtrOp>(op) &&
+               op.getName().getDialectNamespace() != "arith" &&
+               op.getName().getDialectNamespace() != "math")
+      continue;
+    if (op.use_empty() || op.getNumOperands() == 0)
+      continue;
+    if (llvm::any_of(op.getUsers(), [&](Operation *user) {
+          return user->getBlock() != &entry;
+        }))
+      return;
+    pending.insert(&op);
+  }
+
+  if (checked.empty())
+    return;
+  // Emit each pending slice just before the first fixed user. Use an
+  // explicit stack for long chains from static unrolling.
+  SmallVector<Operation *> stack;
+  for (Operation &op : entry) {
+    if (pending.contains(&op))
+      continue;
+    stack.push_back(&op);
+    while (!stack.empty()) {
+      auto *next = stack.back();
+      auto operands = next->getOperands();
+      auto it = llvm::find_if(operands, [&](Value v) {
+        return pending.contains(v.getDefiningOp());
+      });
+      if (it != operands.end()) {
+        stack.push_back((*it).getDefiningOp());
+        continue;
+      }
+      stack.pop_back();
+      if (pending.erase(next))
+        next->moveBefore(&op);
+    }
+  }
+}
 
 // The reverse of a product preceding a scan can replay both input tiles
 // before the sweep even when its two dots come after the sweep. Keeping
@@ -316,6 +414,7 @@ static void issueLoads(scf::ForOp loop) {
 
 void mlir::enzyme::scheduleTritonLoopLoads(tt::FuncOp fn, const Options &opts) {
   if (opts.cudaAtomicAdd) {
+    delayReductionRows(fn, opts);
     delayPostLoopInputs(fn, opts);
     prepareSecondSweep(fn);
   }
