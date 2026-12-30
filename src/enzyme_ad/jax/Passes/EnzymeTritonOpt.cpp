@@ -343,12 +343,55 @@ static bool hasOnlyKnownAccesses(tt::FuncOp fn, bool checkLoads) {
   return !result.wasInterrupted();
 }
 
+// A generated read/clear barrier can also order unrelated memory effects.
+// Drop it only in a straight-line kernel where every write is isolated
+// from all reads and other writes. A single relaxed additive update per
+// destination is harmless even when several programs contribute to it.
+static bool
+independentGradientWrites(tt::FuncOp fn,
+                          const enzyme::EnzymeTritonOptPassOptions &options) {
+  if (!fn.getBody().hasOneBlock())
+    return false;
+  DenseSet<Value> seen;
+  for (Operation &op : fn.getBody().front()) {
+    if (auto load = dyn_cast<tt::LoadOp>(&op)) {
+      if (load.getIsVolatile())
+        return false;
+      continue;
+    }
+    if (isa<gpu::BarrierOp, tt::ReturnOp>(&op) || isMemoryEffectFree(&op))
+      continue;
+    if (!isa<tt::StoreOp, tt::AtomicRMWOp>(&op))
+      return false;
+    BlockArgument arg = kernelArgument(op.getOperand(0), fn.getName());
+    if (!arg || !llvm::is_contained(options.gradientArgs, arg.getArgNumber()))
+      return false;
+    if (!seen.insert(arg).second)
+      continue;
+    if (auto update = dyn_cast<tt::AtomicRMWOp>(&op)) {
+      if (!update->use_empty() || update.getAtomicRmwOp() != tt::RMWOp::FADD ||
+          update.getSem() != tt::MemSemantic::RELAXED ||
+          update.getScope() != tt::MemSyncScope::GPU ||
+          findInvalidUse(arg, [&](Operation *use) { return use == &op; }))
+        return false;
+      continue;
+    }
+    SmallVector<tt::StoreOp> stores;
+    if (findInvalidUse<tt::StoreOp>(arg, &stores) ||
+        !enzyme::areDisjointTritonStores(stores, arg, options.gradientGrid,
+                                         options.gradientConstants))
+      return false;
+  }
+  return true;
+}
+
 // The reverse rule marks a seed clear only when the caller disclaims the
 // final shadow. A later read of an earlier assignment can still need the
 // zero. Pair clears with reads and prove no two reads touch the same
-// address across the launch. Leave synchronization intact.
+// address across the launch. Prove synchronization redundant separately.
 static void removeDeadSeedClears(BlockArgument seed, ArrayRef<int64_t> grid,
-                                 ArrayRef<int64_t> constants) {
+                                 ArrayRef<int64_t> constants,
+                                 llvm::SetVector<Operation *> &barriers) {
   // Each immediate arm of the entry branch is visited at most once.
   // The load analysis can ignore this predicate for conflict checks.
   auto entryArm = [&](Block *block) {
@@ -406,8 +449,12 @@ static void removeDeadSeedClears(BlockArgument seed, ArrayRef<int64_t> grid,
         }))
       unpaired.push_back(clear);
   if (enzyme::areDisjointTritonLoads(reads, seed, grid, constants, unpaired))
-    for (auto clear : clears)
+    for (auto clear : clears) {
+      auto barrier = dyn_cast_or_null<gpu::BarrierOp>(clear->getPrevNode());
+      if (barrier && barrier->hasAttr(enzyme::triton_detail::seedBarrier))
+        barriers.insert(barrier);
       clear.erase();
+    }
 }
 
 // The derivative of a maximum counts tied lanes. Integer reductions can
@@ -5021,9 +5068,13 @@ optimize(ModuleOp module, const enzyme::EnzymeTritonOptPassOptions &options) {
       llvm::SmallSetVector<int64_t, 8> disjoint;
       disjoint.insert(options.gradientArgs.begin(), options.gradientArgs.end());
       disjoint.insert(options.noaliasArgs.begin(), options.noaliasArgs.end());
+      llvm::SetVector<Operation *> barriers;
       for (int64_t index : disjoint)
         removeDeadSeedClears(fn.getArgument(index), options.gradientGrid,
-                             options.gradientConstants);
+                             options.gradientConstants, barriers);
+      if (!barriers.empty() && independentGradientWrites(fn, options))
+        for (Operation *barrier : barriers)
+          barrier->erase();
     }
     // Only seed disjointness may consider mutually exclusive entry arms.
     const bool knownAccesses = analyzed && fn.getBody().hasOneBlock();

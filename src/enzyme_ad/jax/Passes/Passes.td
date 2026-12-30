@@ -1918,7 +1918,10 @@ def EnzymeTritonOptPass : Pass<"enzyme-triton-opt", "mlir::ModuleOp"> {
     in the opposite arm of an if or a direct branch from the entry block.
     Unpaired clears, including constant output columns, must be disjoint
     from every live read across the launch. Keep the incoming seed values.
-    Keep barriers in place.
+    In a straight-line kernel, also remove a barrier inserted by reverse
+    AD for a deleted clear if all writes are isolated from reads and other
+    write sites. Preserve user synchronization and all barriers that can
+    order unrelated memory accesses.
 
     Gather a shifted read-only gradient at the local writer of a zeroed
     gradient. For example, dx[t-k] += dy[t] * w[k] becomes a contribution

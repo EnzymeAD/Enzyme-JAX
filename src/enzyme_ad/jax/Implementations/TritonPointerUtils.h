@@ -17,6 +17,8 @@ namespace mlir::enzyme::triton_detail {
 
 // Only the final contents are dead. A subsequent load may need the zero.
 inline constexpr llvm::StringLiteral deadSeedClear = "enzyme.dead_seed_clear";
+// Only the synchronization inserted by reverse AD ahead of such a clear.
+inline constexpr llvm::StringLiteral seedBarrier = "enzyme.seed_barrier";
 
 // These operations preserve the identity of the underlying pointer argument.
 inline bool isAddressOp(Operation *op) {

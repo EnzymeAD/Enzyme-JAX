@@ -698,12 +698,13 @@ struct MemoryRev : ReverseAutoDiffOpInterface::ExternalModel<
         if (clear)
           triton::DescriptorStoreOp::create(b, loc, ptr, z, indices);
       } else {
+        mlir::gpu::BarrierOp barrier;
         if (!g->isConstantValue(input)) {
           grad = triton::LoadOp::create(b, loc, ptr, mask, mask ? z : Value());
           // A layout may replicate a seed across warps. Every reader must
           // finish before a representative lane clears the global address.
           if (clear)
-            mlir::gpu::BarrierOp::create(b, loc);
+            barrier = mlir::gpu::BarrierOp::create(b, loc);
         }
         if (clear) {
           auto store = triton::StoreOp::create(b, loc, ptr, z, mask);
@@ -715,8 +716,11 @@ struct MemoryRev : ReverseAutoDiffOpInterface::ExternalModel<
               g->mode == DerivativeMode::ReverseModeCombined &&
               g->primalStoreElidable(base) &&
               base.getArgNumber() < g->deadShadowArgs.size() &&
-              g->deadShadowArgs[base.getArgNumber()])
+              g->deadShadowArgs[base.getArgNumber()]) {
             store->setAttr(triton_detail::deadSeedClear, b.getUnitAttr());
+            if (barrier)
+              barrier->setAttr(triton_detail::seedBarrier, b.getUnitAttr());
+          }
         }
       }
       if (!g->isConstantValue(input))

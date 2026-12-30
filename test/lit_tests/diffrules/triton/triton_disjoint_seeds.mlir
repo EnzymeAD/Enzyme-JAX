@@ -11,13 +11,17 @@
 // DISJOINT-LABEL: tt.func private @rev(
 // DISJOINT: tt.load
 // DISJOINT-NOT: tt.store
+// DISJOINT-NOT: gpu.barrier
 // DISJOINT: tt.load
 // DISJOINT-NOT: tt.store
+// DISJOINT-NOT: gpu.barrier
 // DISJOINT: tt.return
 // KEEP-LABEL: tt.func private @rev(
 // KEEP: tt.load
+// KEEP: gpu.barrier
 // KEEP: tt.store
 // KEEP: tt.load
+// KEEP: gpu.barrier
 // KEEP: tt.store
 tt.func @halves(%out: !tt.ptr<f32>, %x: tensor<4xf32>, %offset: i32) {
   %tile = arith.constant 8 : i32
