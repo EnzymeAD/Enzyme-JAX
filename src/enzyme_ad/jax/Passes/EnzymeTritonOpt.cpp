@@ -2004,9 +2004,9 @@ static bool collectRecipe(Value value, scf::ForOp loop, Operation *source,
       !(available && isa<arith::SubFOp, arith::CmpFOp, arith::SelectOp>(op)) &&
       !isa<arith::ConstantOp, arith::AddIOp, arith::SubIOp, arith::MulIOp,
            arith::CmpIOp, arith::AndIOp, arith::OrIOp, arith::ExtSIOp,
-           arith::MulFOp, arith::ExtFOp, arith::TruncFOp, tt::AddPtrOp,
-           tt::MakeRangeOp, tt::SplatOp, tt::ExpandDimsOp, tt::BroadcastOp,
-           tt::TransOp>(op))
+           arith::MulFOp, arith::AddFOp, arith::ExtFOp, arith::TruncFOp,
+           tt::AddPtrOp, tt::MakeRangeOp, tt::SplatOp, tt::ExpandDimsOp,
+           tt::BroadcastOp, tt::TransOp>(op))
     return false;
   for (Value operand : op->getOperands())
     if (!collectRecipe(operand, loop, source, recipe, available, shift))
@@ -2486,12 +2486,14 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
     // Trace the input tile, keeping a scalar shift separate. Replay operations
     // (including any rounding) in the same order as the primal.
     while (Operation *op = tile.getDefiningOp()) {
-      if (auto mul = dyn_cast<arith::MulFOp>(op)) {
-        bool lhs = forward.isDefinedOutsideOfLoop(mul.getLhs());
-        bool rhs = forward.isDefinedOutsideOfLoop(mul.getRhs());
+      if (isa<arith::MulFOp, arith::AddFOp>(op)) {
+        // A unit-offset weight can be cached after adding the constant.
+        // Replay the same operation at the same precision and in order.
+        bool lhs = forward.isDefinedOutsideOfLoop(op->getOperand(0));
+        bool rhs = forward.isDefinedOutsideOfLoop(op->getOperand(1));
         if (lhs == rhs)
           return failure();
-        tile = lhs ? mul.getRhs() : mul.getLhs();
+        tile = op->getOperand(lhs ? 1 : 0);
       } else if (auto sub = dyn_cast<arith::SubFOp>(op)) {
         if (center)
           return failure();
