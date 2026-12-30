@@ -348,6 +348,168 @@ public:
 private:
   enzyme::BlockOpOrder &blockOrder;
 };
+
+/// Dispatches a group of trait- or interface-rooted patterns that share the
+/// same root kind, benefit, and recursion bound in insertion order.
+class GroupedRootRewritePattern final : public RewritePattern {
+public:
+  static std::unique_ptr<GroupedRootRewritePattern>
+  createForTrait(TypeID traitID, PatternBenefit benefit, MLIRContext *ctx,
+                 bool hasBoundedRecursion) {
+    return std::unique_ptr<GroupedRootRewritePattern>(
+        new GroupedRootRewritePattern(MatchTraitOpTypeTag(), traitID, benefit,
+                                      ctx, hasBoundedRecursion));
+  }
+
+  static std::unique_ptr<GroupedRootRewritePattern>
+  createForInterface(TypeID interfaceID, PatternBenefit benefit,
+                     MLIRContext *ctx, bool hasBoundedRecursion) {
+    return std::unique_ptr<GroupedRootRewritePattern>(
+        new GroupedRootRewritePattern(MatchInterfaceOpTypeTag(), interfaceID,
+                                      benefit, ctx, hasBoundedRecursion));
+  }
+
+  void addPattern(std::unique_ptr<RewritePattern> pattern) {
+    patterns.push_back(std::move(pattern));
+  }
+
+  LogicalResult matchAndRewrite(Operation *op,
+                                PatternRewriter &rewriter) const override {
+    for (const std::unique_ptr<RewritePattern> &pattern : patterns) {
+      rewriter.setInsertionPoint(op);
+      if (succeeded(pattern->matchAndRewrite(op, rewriter)))
+        return success();
+    }
+    return failure();
+  }
+
+private:
+  GroupedRootRewritePattern(MatchTraitOpTypeTag tag, TypeID traitID,
+                            PatternBenefit benefit, MLIRContext *ctx,
+                            bool hasBoundedRecursion)
+      : RewritePattern(tag, traitID, benefit, ctx) {
+    if (hasBoundedRecursion)
+      setHasBoundedRewriteRecursion();
+    setDebugName("GroupedRootRewritePattern");
+  }
+
+  GroupedRootRewritePattern(MatchInterfaceOpTypeTag tag, TypeID interfaceID,
+                            PatternBenefit benefit, MLIRContext *ctx,
+                            bool hasBoundedRecursion)
+      : RewritePattern(tag, interfaceID, benefit, ctx) {
+    if (hasBoundedRecursion)
+      setHasBoundedRewriteRecursion();
+    setDebugName("GroupedRootRewritePattern");
+  }
+
+  SmallVector<std::unique_ptr<RewritePattern>> patterns;
+};
+
+struct OpenPatternGroup {
+  bool isTrait;
+  TypeID id;
+  PatternBenefit benefit;
+  bool hasBoundedRecursion;
+  size_t firstIndex;
+  GroupedRootRewritePattern *group = nullptr;
+};
+
+void closeOpenGroupsAtBenefit(SmallVectorImpl<OpenPatternGroup> &openGroups,
+                              PatternBenefit benefit) {
+  size_t write = 0;
+  for (const OpenPatternGroup &group : openGroups) {
+    if (group.benefit != benefit)
+      openGroups[write++] = group;
+  }
+  openGroups.truncate(write);
+}
+
+void closeConflictingOpenGroups(SmallVectorImpl<OpenPatternGroup> &openGroups,
+                                PatternBenefit benefit,
+                                std::optional<RegisteredOperationName> info) {
+  size_t write = 0;
+  for (const OpenPatternGroup &group : openGroups) {
+    bool conflicts = group.benefit == benefit &&
+                     (!info || (group.isTrait ? info->hasTrait(group.id)
+                                              : info->hasInterface(group.id)));
+    if (!conflicts)
+      openGroups[write++] = group;
+  }
+  openGroups.truncate(write);
+}
+
+/// Coalesces trait- and interface-rooted patterns without changing the relative
+/// matching order of patterns that can match the same operation at the same
+/// benefit.
+void groupTraitAndInterfacePatterns(RewritePatternSet &patterns) {
+  std::vector<std::unique_ptr<RewritePattern>> &nativePatterns =
+      patterns.getNativePatterns();
+  if (nativePatterns.size() < 2)
+    return;
+
+  std::vector<std::unique_ptr<RewritePattern>> grouped;
+  grouped.reserve(nativePatterns.size());
+  SmallVector<OpenPatternGroup> openGroups;
+
+  for (std::unique_ptr<RewritePattern> &pattern : nativePatterns) {
+    PatternBenefit benefit = pattern->getBenefit();
+    if (benefit.isImpossibleToMatch()) {
+      grouped.push_back(std::move(pattern));
+      continue;
+    }
+
+    if (std::optional<OperationName> rootName = pattern->getRootKind()) {
+      closeConflictingOpenGroups(openGroups, benefit,
+                                 rootName->getRegisteredInfo());
+      grouped.push_back(std::move(pattern));
+      continue;
+    }
+
+    std::optional<TypeID> traitID = pattern->getRootTraitID();
+    std::optional<TypeID> interfaceID = pattern->getRootInterfaceID();
+    if (traitID || interfaceID) {
+      bool isTrait = traitID.has_value();
+      TypeID id = isTrait ? *traitID : *interfaceID;
+      bool bounded = pattern->hasBoundedRewriteRecursion();
+      OpenPatternGroup *match = nullptr;
+      for (OpenPatternGroup &group : openGroups) {
+        if (group.isTrait == isTrait && group.id == id &&
+            group.benefit == benefit && group.hasBoundedRecursion == bounded) {
+          match = &group;
+          break;
+        }
+      }
+      if (match) {
+        if (!match->group) {
+          std::unique_ptr<GroupedRootRewritePattern> wrapper =
+              isTrait ? GroupedRootRewritePattern::createForTrait(
+                            id, benefit, pattern->getContext(), bounded)
+                      : GroupedRootRewritePattern::createForInterface(
+                            id, benefit, pattern->getContext(), bounded);
+          wrapper->addPattern(std::move(grouped[match->firstIndex]));
+          match->group = wrapper.get();
+          grouped[match->firstIndex] = std::move(wrapper);
+        }
+        match->group->addPattern(std::move(pattern));
+        continue;
+      }
+
+      // Close open groups at this benefit because a distinct trait or interface
+      // can match the same operation.
+      closeOpenGroupsAtBenefit(openGroups, benefit);
+      openGroups.push_back(OpenPatternGroup{isTrait, id, benefit, bounded,
+                                            grouped.size(), nullptr});
+      grouped.push_back(std::move(pattern));
+      continue;
+    }
+
+    // Match-any pattern: close open groups at the same benefit.
+    closeOpenGroupsAtBenefit(openGroups, benefit);
+    grouped.push_back(std::move(pattern));
+  }
+
+  nativePatterns = std::move(grouped);
+}
 } // namespace
 
 DiagnosedSilenceableFailure ApplyEnzymeHLOPatternsOp::applyToOne(
@@ -379,6 +541,7 @@ DiagnosedSilenceableFailure ApplyEnzymeHLOPatternsOp::applyToOne(
   BlockOpOrderForwardingListener listener(rewriter.getListener(), blockOrder);
   GreedyRewriteConfig config;
   config.setListener(&listener);
+  groupTraitAndInterfacePatterns(patterns);
   FrozenRewritePatternSet frozenPatterns(std::move(patterns));
 
   config.setMaxIterations(getMaxIterations() == -1
