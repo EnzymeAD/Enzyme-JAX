@@ -1231,7 +1231,11 @@ private:
             return false;
           same = std::min(same, uniform.lookup(operand));
         }
-        if (same < width && isa<arith::DivSIOp, arith::DivUIOp>(op))
+        // A runtime broadcast stride often multiplies a widened lane
+        // number. Prove the product uniform using the exact launch facts
+        // without rewriting unrelated scalar uses of those arguments.
+        if (same < width && (isa<arith::DivSIOp, arith::DivUIOp>(op) ||
+                             (isa<arith::MulIOp>(op) && !constants.empty())))
           same = std::max(
               same, enzyme::getTritonUniformWidth(v, arg, grid, constants));
       }
