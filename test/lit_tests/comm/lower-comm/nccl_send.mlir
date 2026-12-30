@@ -6,7 +6,10 @@ func.func @main(%buf: tensor<5xi32>, %peer: tensor<i32>) {
   return
 }
 
-// CHECK-LABEL: llvm.func @enzymexla_jitwrap_ncclSend
+// CHECK-DAG: llvm.func @cuMemcpyAsync(!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i32
+// CHECK-DAG: llvm.func @cuStreamSynchronize(!llvm.ptr) -> i32
+// CHECK-DAG: llvm.func @ncclSend(!llvm.ptr, i64, i32, i32, !llvm.ptr, !llvm.ptr) -> i32
+// CHECK-LABEL: llvm.func private @enzymexla_jitwrap_ncclSend
 // CHECK-SAME: (%[[WRAP_BUF:[^:]*]]: !llvm.ptr
 // CHECK: %[[STREAM:.*]] = "enzymexla.get_stream"() : () -> !llvm.ptr
 // CHECK: %[[HOST_COUNT:.*]] = llvm.alloca {{.*}} x i64
@@ -28,9 +31,6 @@ func.func @main(%buf: tensor<5xi32>, %peer: tensor<i32>) {
 // CHECK: %[[WRAP_COMM:.*]] = llvm.load %[[HOST_COMM]] : !llvm.ptr -> !llvm.ptr
 // CHECK: llvm.call @ncclSend(%[[WRAP_BUF]], %[[COUNT]], %[[DATATYPE]], %[[PEER]], %[[WRAP_COMM]], %[[STREAM]])
 // CHECK: llvm.return
-// CHECK-DAG: llvm.func @cuMemcpyAsync(!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i32
-// CHECK-DAG: llvm.func @cuStreamSynchronize(!llvm.ptr) -> i32
-// CHECK-DAG: llvm.func @ncclSend(!llvm.ptr, i64, i32, i32, !llvm.ptr, !llvm.ptr) -> i32
 // CHECK-LABEL: func.func @main
 // CHECK-SAME: (%[[BUF:.*]]: tensor<5xi32>, %[[PEER_ARG:.*]]: tensor<i32>) {
 // CHECK: %[[COMM:.*]] = stablehlo.constant dense<4660> : tensor<i64>
