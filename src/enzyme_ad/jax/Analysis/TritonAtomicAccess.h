@@ -75,6 +75,12 @@ int64_t getTritonUniformWidth(Value value, BlockArgument base,
                               ArrayRef<int64_t> grid,
                               ArrayRef<int64_t> gradientConstants);
 
+// Representative lanes whose indices cover the whole program, including
+// inactive lanes. An empty result means that the proof failed.
+SmallVector<int64_t> getTritonIndexLeaders(Value value, BlockArgument base,
+                                           ArrayRef<int64_t> grid,
+                                           ArrayRef<int64_t> gradientConstants);
+
 // Comparisons that are constant over the entire launch, including inactive
 // lanes. A grid upper bound suffices because the proof covers the whole box.
 SmallVector<std::pair<Value, bool>>

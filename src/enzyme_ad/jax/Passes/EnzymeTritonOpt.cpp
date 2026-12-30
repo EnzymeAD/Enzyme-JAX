@@ -1196,9 +1196,8 @@ private:
   // by a runtime stride. Only the division needs an affine proof. The
   // stride need only be a splat. Reject unknown operations even below a
   // proven division so we can replay group leaders without cloning a load.
-  Value uniformPointer(PatternRewriter &b, Value ptr, BlockArgument arg,
-                       int64_t &group) const {
-    SmallVector<Value> order;
+  int64_t pointerGrouping(Value ptr, BlockArgument arg,
+                          SmallVectorImpl<Value> &order) const {
     DenseMap<Value, int64_t> uniform;
     int64_t width = cast<RankedTensorType>(ptr.getType()).getDimSize(0);
     unsigned budget = 128;
@@ -1240,9 +1239,13 @@ private:
       uniform[v] = same;
       return true;
     };
-    if (!visit(visit, ptr) || uniform.lookup(ptr) <= 1)
-      return {};
-    group = uniform.lookup(ptr);
+    return visit(visit, ptr) ? uniform.lookup(ptr) : 0;
+  }
+
+  static Value leaderPointers(PatternRewriter &b, Value ptr,
+                              ArrayRef<Value> order, int64_t group,
+                              int64_t first = 0) {
+    int64_t width = cast<RankedTensorType>(ptr.getType()).getDimSize(0);
     int64_t count = width / group;
     auto leaderType = [&](Type type) -> Type {
       if (count == 1)
@@ -1267,7 +1270,8 @@ private:
             b, loc, data.getSplatValue<IntegerAttr>());
         leaders.map(v, replicate(scalar));
       } else if (auto range = dyn_cast<tt::MakeRangeOp>(op)) {
-        Value lane = arith::ConstantIntOp::create(b, loc, range.getStart(), 32);
+        Value lane =
+            arith::ConstantIntOp::create(b, loc, range.getStart() + first, 32);
         if (count > 1) {
           Value ordinal = tt::MakeRangeOp::create(
               b, loc, cast<RankedTensorType>(type), 0, count);
@@ -1290,16 +1294,65 @@ private:
 
   LogicalResult reduceUniform(PatternRewriter &b, tt::AtomicRMWOp op,
                               BlockArgument arg, Type elem) const {
-    Value value = op.getVal(), mask = op.getMask();
-    auto type = dyn_cast<RankedTensorType>(value.getType());
+    auto type = dyn_cast<RankedTensorType>(op.getVal().getType());
     if (!type || type.getRank() != 1 || type.getEncoding() ||
         type.getDimSize(0) <= 1)
       return failure();
-    int64_t group;
-    Value ptr = uniformPointer(b, op.getPtr(), arg, group);
-    if (!ptr)
+    SmallVector<Value> order;
+    int64_t group = pointerGrouping(op.getPtr(), arg, order);
+    if (!group)
       return failure();
+    if (group > 1) {
+      Value ptr = leaderPointers(b, op.getPtr(), order, group);
+      emitReduction(b, op, elem, ptr, op.getMask(), group);
+      b.eraseOp(op);
+      return success();
+    }
 
+    // When a flattened tile crosses a row boundary, use one reduction
+    // per representative. Limit the extra reductions to large tiles.
+    auto add = op.getPtr().getDefiningOp<tt::AddPtrOp>();
+    int64_t width = type.getDimSize(0);
+    if (!add || !add.getPtr().getDefiningOp<tt::SplatOp>() || width < 256 ||
+        !llvm::any_of(order, [](Value v) {
+          return isa<arith::DivSIOp, arith::DivUIOp>(v.getDefiningOp());
+        }))
+      return failure();
+    auto lanes =
+        enzyme::getTritonIndexLeaders(add.getOffset(), arg, grid, constants);
+    if (lanes.empty())
+      return failure();
+    Location loc = op.getLoc();
+    Value remaining = op.getMask();
+    for (auto [idx, i] : llvm::enumerate(lanes)) {
+      Value ptr = leaderPointers(b, op.getPtr(), order, width, i);
+      Value mask = remaining;
+      // Leaders can coincide. Each lane contributes to its first match
+      // only. The coverage proof assigns every remaining lane to the last.
+      if (idx + 1 != lanes.size()) {
+        Value offset = ptr.getDefiningOp<tt::AddPtrOp>().getOffset();
+        Value key =
+            tt::SplatOp::create(b, loc, add.getOffset().getType(), offset);
+        auto filtered = [&](arith::CmpIPredicate predicate) -> Value {
+          Value test =
+              arith::CmpIOp::create(b, loc, predicate, add.getOffset(), key);
+          if (!remaining)
+            return test;
+          return arith::AndIOp::create(b, loc, remaining, test);
+        };
+        mask = filtered(arith::CmpIPredicate::eq);
+        remaining = filtered(arith::CmpIPredicate::ne);
+      }
+      emitReduction(b, op, elem, ptr, mask, width);
+    }
+    b.eraseOp(op);
+    return success();
+  }
+
+  void emitReduction(PatternRewriter &b, tt::AtomicRMWOp op, Type elem,
+                     Value ptr, Value mask, int64_t group) const {
+    Value value = op.getVal();
+    auto type = cast<RankedTensorType>(value.getType());
     // Inactive lanes contribute zero. The address can be out of bounds
     // if no lane was active, so preserve the predicate as well as the sum.
     Location loc = op.getLoc();
@@ -1340,8 +1393,6 @@ private:
                             op.getAtomicRmwOp(), ptr, sum->getResult(0),
                             mask ? sum->getResult(1) : Value(), op.getSem(),
                             op.getScope());
-    b.eraseOp(op);
-    return success();
   }
 
   // A broadcast repeats one gradient address along an entire tile axis.

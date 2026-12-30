@@ -328,6 +328,37 @@ public:
     return 1;
   }
 
+  // A straddling tile may touch two or three rows without having any
+  // aligned groups. Check that projection onto the candidate lanes
+  // preserves the set of offsets for *each* program and loop iteration.
+  SmallVector<int64_t> indexLeaders(Value value, int64_t width) {
+    if (box.is_null() || lanes.size() != 1)
+      return {};
+    auto offset = index(value, lanes);
+    if (offset.is_null())
+      return {};
+    unsigned lane = lanes.front();
+    auto accesses = offset.as_map().intersect_domain(box);
+    auto all = accesses.project_out(isl::dim::in, lane, 1);
+    if (all.is_null())
+      return {};
+    auto position = [&](int64_t n) {
+      return variable(lane).eq_set(
+          isl::aff::zero_on_domain(space).add_constant(n));
+    };
+    auto covers = [&](const isl::set &selected) {
+      auto seen = accesses.intersect_domain(selected).project_out(isl::dim::in,
+                                                                  lane, 1);
+      return !seen.is_null() && all.is_subset(seen).is_true();
+    };
+    auto ends = position(0).unite(position(width - 1));
+    if (covers(ends))
+      return {0, width - 1};
+    if (covers(ends.unite(position(width / 2))))
+      return {0, width - 1, width / 2};
+    return {};
+  }
+
   // Only replace a predicate if it has the same value for every program,
   // iteration and lane. An unknown conjunct can be ignored for checking
   // conflicts, but never for removing a bounds check.
@@ -855,30 +886,54 @@ mlir::enzyme::getTritonShiftedLoad(tt::AtomicRMWOp owner,
   return std::nullopt;
 }
 
-int64_t
-mlir::enzyme::getTritonUniformWidth(Value value, BlockArgument base,
-                                    ArrayRef<int64_t> grid,
-                                    ArrayRef<int64_t> gradientConstants) {
+static void
+inspectRankOneIndex(Value value, BlockArgument base, ArrayRef<int64_t> grid,
+                    ArrayRef<int64_t> gradientConstants,
+                    llvm::function_ref<void(TileAccess &, int64_t)> inspect) {
   auto type = dyn_cast<RankedTensorType>(value.getType());
   DenseMap<Value, int64_t> constants;
   if (!type || type.getRank() != 1 || type.getEncoding() ||
       type.getDimSize(0) <= 1 || !llvm::isPowerOf2_64(type.getDimSize(0)) ||
       !value.getDefiningOp() ||
       !getLaunchConstants(base, grid, gradientConstants, constants))
-    return 1;
+    return;
   std::unique_ptr<isl_ctx, decltype(&isl_ctx_free)> ctx(isl_ctx_alloc(),
                                                         isl_ctx_free);
   if (!ctx)
-    return 1;
+    return;
   isl_options_set_on_error(ctx.get(), ISL_ON_ERROR_CONTINUE);
   isl_ctx_set_max_operations(ctx.get(), 100000);
   auto loops =
       getLoopAxes(ctx.get(), value.getDefiningOp(), base.getOwner(), grid,
                   constants, /*allowClipped=*/false, /*allowConditional=*/true);
   if (!loops)
-    return 1;
+    return;
   TileAccess access(ctx.get(), grid, *loops, type.getShape(), constants);
-  return access.uniformWidth(value, type.getDimSize(0));
+  inspect(access, type.getDimSize(0));
+}
+
+int64_t
+mlir::enzyme::getTritonUniformWidth(Value value, BlockArgument base,
+                                    ArrayRef<int64_t> grid,
+                                    ArrayRef<int64_t> gradientConstants) {
+  int64_t group = 1;
+  inspectRankOneIndex(value, base, grid, gradientConstants,
+                      [&](TileAccess &access, int64_t width) {
+                        group = access.uniformWidth(value, width);
+                      });
+  return group;
+}
+
+SmallVector<int64_t>
+mlir::enzyme::getTritonIndexLeaders(Value value, BlockArgument base,
+                                    ArrayRef<int64_t> grid,
+                                    ArrayRef<int64_t> gradientConstants) {
+  SmallVector<int64_t> lanes;
+  inspectRankOneIndex(value, base, grid, gradientConstants,
+                      [&](TileAccess &access, int64_t width) {
+                        lanes = access.indexLeaders(value, width);
+                      });
+  return lanes;
 }
 
 SmallVector<std::pair<Value, bool>>
