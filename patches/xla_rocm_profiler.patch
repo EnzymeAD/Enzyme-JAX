@@ -1,0 +1,30 @@
+diff --git a/xla/backends/profiler/gpu/rocm_tracer.cc b/xla/backends/profiler/gpu/rocm_tracer.cc
+index a875dbe..adf168d 100644
+--- a/xla/backends/profiler/gpu/rocm_tracer.cc
++++ b/xla/backends/profiler/gpu/rocm_tracer.cc
+@@ -24,6 +24,9 @@ limitations under the License.
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
++#if defined(__linux__)
++#include <dlfcn.h>
++#endif
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -963,5 +966,15 @@ static rocprofiler_tool_configure_result_t* rocprofiler_configure(
+ }  // namespace xla
+ 
+ void __attribute__((constructor)) init_rocm_lib() {
++#if defined(__linux__)
++  // Host libraries (such as libReactantExtra.so in Julia JLLs) are often
++  // dlopen'd with RTLD_LOCAL. Promote rocprofiler-register and rocprofiler-sdk
++  // to RTLD_GLOBAL before forcing configuration so rocprofiler-register can
++  // resolve rocprofiler_set_api_table via RTLD_DEFAULT across ROCm versions.
++  for (const char* soname :
++       {"librocprofiler-register.so.0", "librocprofiler-sdk.so.1"}) {
++    (void)dlopen(soname, RTLD_NOLOAD | RTLD_LAZY | RTLD_GLOBAL);
++  }
++#endif
+   rocprofiler_force_configure(xla::profiler::rocprofiler_configure);
+ }

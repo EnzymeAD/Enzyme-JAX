@@ -1,8 +1,8 @@
 diff --git a/third_party/curl.BUILD b/third_party/curl.BUILD
-index 07ee875851..34dda4f28d 100644
+index aa9adbf..841281d 100644
 --- a/third_party/curl.BUILD
 +++ b/third_party/curl.BUILD
-@@ -386,7 +386,7 @@ cc_library(
+@@ -447,7 +447,7 @@ cc_library(
          "include/curl/websockets.h",
      ],
      copts = select({
@@ -11,7 +11,7 @@ index 07ee875851..34dda4f28d 100644
          "//conditions:default": [
              "-Iexternal/curl/lib",
              "-D_GNU_SOURCE",
-@@ -402,7 +402,7 @@ cc_library(
+@@ -463,7 +463,7 @@ cc_library(
          "@xla//xla/tsl:macos": [
              "-fno-constant-cfstrings",
          ],
@@ -22,15 +22,15 @@ index 07ee875851..34dda4f28d 100644
          ],
 diff --git a/third_party/mkl_dnn/onednn_xbyak_mingw.patch b/third_party/mkl_dnn/onednn_xbyak_mingw.patch
 new file mode 100644
-index 0000000..e0061e8
+index 0000000..5f36916
 --- /dev/null
 +++ b/third_party/mkl_dnn/onednn_xbyak_mingw.patch
 @@ -0,0 +1,29 @@
-+diff --git a/third_party/xbyak/xbyak_util.h b/third_party/xbyak/xbyak_util.h
-+index 6c03199..404e647 100644
-+--- a/third_party/xbyak/xbyak_util.h
-++++ b/third_party/xbyak/xbyak_util.h
-+@@ -1362,7 +1362,11 @@ typedef std::vector<uint32_t> U32Vec;
++diff --git a/third_party/xbyak/xbyak/xbyak_util.h b/third_party/xbyak/xbyak/xbyak_util.h
++index 26ae3fe..732dc91 100644
++--- a/third_party/xbyak/xbyak/xbyak_util.h
+++++ b/third_party/xbyak/xbyak/xbyak_util.h
++@@ -1390,7 +1390,11 @@ typedef std::vector<uint32_t> U32Vec;
 + 	#define XBYAK_WINSDK_HAS_RELATIONSHIP_GROUP_AFFINITY 0
 + #endif
 + 
@@ -43,7 +43,7 @@ index 0000000..e0061e8
 + 	#define XBYAK_WINSDK_HAS_EFFICIENCY_CLASS 1
 + #else
 + 	#define XBYAK_WINSDK_HAS_EFFICIENCY_CLASS 0
-+@@ -1372,7 +1376,10 @@ typedef std::vector<uint32_t> U32Vec;
++@@ -1400,7 +1404,10 @@ typedef std::vector<uint32_t> U32Vec;
 + // NOTE: _WIN32_WINNT has no sub-version granularity for Win10, so only
 + // NTDDI_VERSION can distinguish 20H1 (0x0A00000C) from earlier Win10 builds.
 + // If NTDDI_VERSION is not set, this macro will be 0 (safe/conservative fallback).
@@ -56,14 +56,60 @@ index 0000000..e0061e8
 + #else
 + 	#define XBYAK_WINSDK_HAS_CACHE_RELATIONSHIP_GROUPMASKS 0
 diff --git a/third_party/mkl_dnn/workspace.bzl b/third_party/mkl_dnn/workspace.bzl
-index 679d4a4..65b133f 100644
+index 13972c0..0504a00 100644
 --- a/third_party/mkl_dnn/workspace.bzl
 +++ b/third_party/mkl_dnn/workspace.bzl
-@@ -35,6 +35,7 @@ def repo():
-         patch_file = [
-             "//third_party/mkl_dnn:setting_tsan_race_v3_12_3.patch",
-             "//third_party/mkl_dnn:rename_gtest.patch",
-+            "//third_party/mkl_dnn:onednn_xbyak_mingw.patch",
-         ],
-         sha256 = "12d8551668515c64adae2b26e5ebeeefa48b1ad1035717fe8718fd702c5e066b",
-         strip_prefix = "oneDNN-3.12.3",
+@@ -30,6 +30,7 @@ def repo():
+     tf_http_archive(
+         name = "onednn_async",
+         build_file = "//third_party/mkl_dnn:mkldnn_v1_async.BUILD",
++        patch_file = ["//third_party/mkl_dnn:onednn_xbyak_mingw.patch"],
+         sha256 = "ed509c84b9d73bacabff00e6aaedbde570568e26dedb129030fee9c8c196f168",
+         strip_prefix = "oneDNN-3.14.2",
+         urls = tf_mirror_urls("https://github.com/oneapi-src/oneDNN/archive/refs/tags/v3.14.2.tar.gz"),
+diff --git a/third_party/triton/oss_only/gsan_mingw_bitfield.patch b/third_party/triton/oss_only/gsan_mingw_bitfield.patch
+new file mode 100644
+index 0000000..1a95abd
+--- /dev/null
++++ b/third_party/triton/oss_only/gsan_mingw_bitfield.patch
+@@ -0,0 +1,33 @@
++diff --git a/python/triton/experimental/gsan/src/GSan.h b/python/triton/experimental/gsan/src/GSan.h
++index 5d85521..59461c9 100644
++--- a/python/triton/experimental/gsan/src/GSan.h
+++++ b/python/triton/experimental/gsan/src/GSan.h
++@@ -26,7 +26,14 @@ static constexpr int kShadowMemGranularityBytes = 4;
++ 
++ using thread_id_t = uint16_t;
++ 
+++#ifdef _WIN32
+++// Under MSVC/MinGW bitfield packing (-mms-bitfields), bitfields with different
+++// underlying types do not share a storage unit, inflating sizeof(ScalarClock)
+++// from 4 to 8.
+++enum class AtomicScope : uint16_t {
+++#else
++ enum class AtomicScope : uint8_t {
+++#endif
++   NonAtomic,
++   CTA,
++   GPU,
++@@ -42,8 +49,13 @@ struct alignas(4) ScalarClock {
++   AtomicScope scope : 2;
++   // For a release write, the epoch is actually an index into the thread's
++   // circular clock buffer where the full vector clock is stored.
+++#ifdef _WIN32
+++  uint16_t isRelease : 1;
+++  uint16_t isTma : 1;
+++#else
++   bool isRelease : 1;
++   bool isTma : 1;
+++#endif
++ };
++ static constexpr int kMaxThreads = 1 << 12;
++ static_assert(sizeof(ScalarClock) == 4);
+diff --git a/third_party/triton/oss_only/series b/third_party/triton/oss_only/series
+index 276ebbd..96f4a1e 100644
+--- a/third_party/triton/oss_only/series
++++ b/third_party/triton/oss_only/series
+@@ -1,1 +1,2 @@
+ build_files.patch
++gsan_mingw_bitfield.patch

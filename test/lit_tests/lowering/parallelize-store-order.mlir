@@ -1,4 +1,4 @@
-// RUN: env POLYGEIST_GPU_KERNEL_BLOCK_SIZE=128 enzymexlamlir-opt %s --pass-pipeline="builtin.module(convert-parallel-to-gpu1)" | FileCheck %s
+// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(convert-parallel-to-gpu1{block-size=128})" | FileCheck %s
 
 // Write ops moved into the inner parallel land in a thread-zero if, together
 // with everything that feeds them, in original program order. The if used to

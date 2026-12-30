@@ -1,5 +1,7 @@
 load("@jax//jaxlib:symlink_files.bzl", "symlink_inputs")
 load("@llvm-project//mlir:tblgen.bzl", "gentbl_cc_library", "td_library")
+load("@local_config_cuda//cuda:build_defs.bzl", "if_cuda")
+load("@local_config_rocm//rocm:build_defs.bzl", "if_rocm")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_python//python:py_library.bzl", "py_library")
@@ -88,24 +90,33 @@ if_z3 = select({
 })
 
 cc_library(
+    name = "NoCfiCall",
+    hdrs = ["NoCfiCall.h"],
+)
+
+cc_library(
     name = "gpu",
     srcs = ["gpu.cc"],
-    copts = ["-Wno-vla-cxx-extension"],
+    copts = ["-Wno-vla-cxx-extension"] + if_cuda(["-DENZYMEJAX_CUDA=1"]) + if_rocm(["-DENZYMEJAX_ROCM=1"]),
     deps = [
-        "@xla//xla/ffi:execution_state",
-        "@xla//xla/ffi:ffi_api",
-        "@xla//xla/ffi/api:c_api_internal",
+        ":NoCfiCall",
         "@xla//xla/ffi/api:ffi",
-        "@xla//xla/stream_executor:stream",
-    ],
+    ] + if_cuda([
+        "@local_config_cuda//cuda:cuda_headers",
+        "@xla//xla/tsl/cuda:cudart",
+    ]) + if_rocm([
+        "@local_config_rocm//rocm:hip",
+        "@local_config_rocm//rocm:rocm_headers",
+    ]),
 )
 
 cc_library(
     name = "cpu",
     srcs = ["cpu.cc"],
+    copts = ["-Wno-vla-cxx-extension"],
     deps = [
-        "@xla//xla/service:custom_call_status",
-        "@xla//xla/service:custom_call_target_registry",
+        ":NoCfiCall",
+        "@xla//xla/ffi/api:ffi",
     ],
 )
 
@@ -115,53 +126,48 @@ cc_library(
         [
             "xla_ffi/cuda/blas.cc",
             "xla_ffi/cuda/register.cc",
+            "xla_ffi/cuda/runtime_symbols.cc",
             "xla_ffi/cuda/throw_error.cc",
             "xla_ffi/host/mpi.cc",
             "xla_ffi/host/register.cc",
             "xla_ffi/host/throw_error.cc",
             "xla_ffi/register.cc",
+            "xla_ffi/rocm/register.cc",
+            "xla_ffi/rocm/runtime_symbols.cc",
+            "xla_ffi/rocm/throw_error.cc",
         ],
-    hdrs =
-        [
-            "Utils.h",
-        ] + glob([
-            "xla_ffi/host/**/*.h",
-            "xla_ffi/cuda/**/*.h",
-        ]),
-    copts = select({
-        "@local_config_cuda//:is_cuda_enabled": ["-DENZYMEJAX_CUDA=1"],
-        "//conditions:default": [],
-    }),
+    hdrs = glob([
+        "xla_ffi/host/**/*.h",
+        "xla_ffi/cuda/**/*.h",
+        "xla_ffi/rocm/**/*.h",
+    ]),
+    copts = if_cuda(["-DENZYMEJAX_CUDA=1"]) + if_rocm(["-DENZYMEJAX_ROCM=1"]),
     visibility = ["//visibility:public"],
     deps = [
         ":EnzymeXLADialect",
+        ":NoCfiCall",
         "@com_google_absl//absl/base",
-        "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings:str_format",
-        "@enzyme//:EnzymeMLIR",
         "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:AffineDialect",
-        "@llvm-project//mlir:DataLayoutInterfaces",
-        "@llvm-project//mlir:IR",
-        "@llvm-project//mlir:SCFDialect",
-        "@shardy//shardy/dialect/sdy/ir:dialect",
-        "@stablehlo//:stablehlo_ops",
         "@xla//xla/ffi:ffi_api",
         "@xla//xla/ffi/api:c_api",
         "@xla//xla/ffi/api:ffi",
     ] + select({
         "@xla//xla/tsl:windows": [],
         "//conditions:default": ["@mpitrampoline"],
-    }) + select({
-        "@local_config_cuda//:is_cuda_enabled": [
-            "@jax//jaxlib:ffi_helpers",
-            "@jax//jaxlib/cuda:cuda_blas_handle_pool",
-            "@local_config_cuda//cuda:cuda_headers",
-            "@xla//xla/tsl/cuda:cublas",
-            "@xla//xla/tsl/cuda:cudart",
-        ],
-        "//conditions:default": [],
-    }),
+    }) + if_cuda([
+        "@jax//jaxlib:ffi_helpers",
+        "@jax//jaxlib/cuda:cuda_blas_handle_pool",
+        "@local_config_cuda//cuda:cuda_headers",
+        "@xla//xla/tsl/cuda:cublas",
+        "@xla//xla/tsl/cuda:cudart",
+    ]) + if_rocm([
+        "@local_config_rocm//rocm:hip",
+        "@local_config_rocm//rocm:rocm_headers",
+    ]),
+    # registerEnzymeJaXXLAFFI is only looked up by name at runtime, so keep the
+    # registration objects when linking into a shared library.
+    alwayslink = True,
 )
 
 cc_library(
@@ -190,6 +196,7 @@ cc_library(
         "@llvm-project//clang:parse",
         "@llvm-project//clang:sema",
         "@llvm-project//clang:serialization",
+        "@llvm-project//llvm:Analysis",
         "@llvm-project//llvm:AsmParser",
         "@llvm-project//llvm:CodeGen",
         "@llvm-project//llvm:Core",
@@ -229,6 +236,8 @@ td_library(
         "TransformOps/TransformOps.td",
     ],
     deps = [
+        "@llvm-project//mlir:OpBaseTdFiles",
+        "@llvm-project//mlir:SideEffectInterfacesTdFiles",
         "@llvm-project//mlir:TransformDialectTdFiles",
     ],
 )
@@ -371,16 +380,21 @@ cc_library(
         "//conditions:default": ["-fbracket-depth=768"],
     }),
     deps = [
+        ":BlockOpOrder",
         ":TransformOpsImplIncGen",
         ":TransformOpsIncGen",
         ":XLADerivatives",
         "@enzyme//:EnzymeMLIR",
+        "@llvm-project//llvm:Support",
         "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:FunctionInterfaces",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:LinalgTransformOps",
         "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:SideEffectInterfaces",
         "@llvm-project//mlir:TransformDialect",
         "@llvm-project//mlir:TransformDialectInterfaces",
+        "@llvm-project//mlir:TransformUtils",
     ],
 )
 
@@ -1064,6 +1078,24 @@ gentbl_cc_library(
 )
 
 cc_library(
+    name = "BlockOpOrder",
+    srcs = ["BlockOpOrder.cpp"],
+    hdrs = ["BlockOpOrder.h"],
+    copts = [
+        "-Werror=implicit-fallthrough",
+        "-Werror=switch",
+        "-Werror=unused-variable",
+        "-Werror=unused-result",
+        "-Werror=unused-but-set-variable",
+        "-Werror=return-type",
+    ],
+    deps = [
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+    ],
+)
+
+cc_library(
     name = "CheckedRewrite",
     hdrs = ["CheckedRewrite.h"],
     deps = [
@@ -1101,6 +1133,7 @@ cc_library(
         "@llvm-project//mlir:ControlFlowInterfaces",
         "@llvm-project//mlir:DataLayoutInterfaces",
         "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:FunctionInterfaces",
         "@llvm-project//mlir:GPUDialect",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:InferTypeOpInterface",
@@ -1118,6 +1151,7 @@ cc_library(
         "@stablehlo//:base",
         "@stablehlo//:chlo_ops",
         "@stablehlo//:stablehlo_ops",
+        "@xla//xla/mlir_hlo:unregistered_attributes",
     ],
 )
 
@@ -1160,6 +1194,95 @@ cc_test(
         "@com_google_googletest//:gtest_main",
         "@llvm-project//mlir:CAPIIR",
         "@llvm-project//mlir:IR",
+    ],
+)
+
+td_library(
+    name = "MosaicExtDialectTdFiles",
+    srcs = [
+        "Dialect/MosaicExt/Dialect.td",
+        "Dialect/MosaicExt/Ops.td",
+    ],
+    deps = [
+        "@llvm-project//mlir:BuiltinDialectTdFiles",
+        "@llvm-project//mlir:CallOpInterfaces",
+        "@llvm-project//mlir:ControlFlowInterfacesTdFiles",
+        "@llvm-project//mlir:FunctionInterfacesTdFiles",
+        "@llvm-project//mlir:InferTypeOpInterfaceTdFiles",
+        "@llvm-project//mlir:OpBaseTdFiles",
+        "@llvm-project//mlir:SideEffectInterfacesTdFiles",
+    ],
+)
+
+gentbl_cc_library(
+    name = "MosaicExtDialectIncGen",
+    tbl_outs = [
+        (
+            [
+                "-gen-dialect-decls",
+                "-dialect=enzymexla_mosaic_ext",
+            ],
+            "Dialect/MosaicExt/MosaicExtDialect.h.inc",
+        ),
+        (
+            [
+                "-gen-dialect-defs",
+                "-dialect=enzymexla_mosaic_ext",
+            ],
+            "Dialect/MosaicExt/MosaicExtDialect.cpp.inc",
+        ),
+    ],
+    tblgen = "@llvm-project//mlir:mlir-tblgen",
+    td_file = "Dialect/MosaicExt/Dialect.td",
+    deps = [
+        ":MosaicExtDialectTdFiles",
+    ],
+)
+
+gentbl_cc_library(
+    name = "MosaicExtOpsIncGen",
+    tbl_outs = [
+        (
+            ["-gen-op-decls"],
+            "Dialect/MosaicExt/MosaicExtOps.h.inc",
+        ),
+        (
+            ["-gen-op-defs"],
+            "Dialect/MosaicExt/MosaicExtOps.cpp.inc",
+        ),
+    ],
+    tblgen = "@llvm-project//mlir:mlir-tblgen",
+    td_file = "Dialect/MosaicExt/Ops.td",
+    deps = [
+        ":MosaicExtDialectTdFiles",
+    ],
+)
+
+cc_library(
+    name = "MosaicExtDialect",
+    srcs = [
+        "Dialect/MosaicExt/Dialect.cpp",
+        "Dialect/MosaicExt/Ops.cpp",
+    ],
+    hdrs = [
+        "Dialect/MosaicExt/Dialect.h",
+        "Dialect/MosaicExt/Ops.h",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":EnzymeXLACanonicalizers",
+        ":EnzymeXLADialectUtils",
+        ":MosaicExtDialectIncGen",
+        ":MosaicExtOpsIncGen",
+        "@llvm-project//mlir:CallOpInterfaces",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:LLVMDialect",
+        "@llvm-project//mlir:MemRefDialect",
+        "@llvm-project//mlir:SideEffectInterfaces",
+        "@llvm-project//mlir:VectorDialect",
+        "@stablehlo//:stablehlo_ops",
+        "@xla//xla/mosaic:tpu_dialect",
     ],
 )
 
@@ -1246,6 +1369,92 @@ cc_library(
         "@llvm-project//mlir:SideEffectInterfaces",
         "@stablehlo//:stablehlo_ops",
         "@triton//:TritonDialects",
+    ],
+)
+
+td_library(
+    name = "CudaTileExtDialectTdFiles",
+    srcs = [
+        "Dialect/CudaTileExt/Dialect.td",
+        "Dialect/CudaTileExt/Ops.td",
+    ],
+    deps = [
+        "@llvm-project//mlir:BuiltinDialectTdFiles",
+        "@llvm-project//mlir:CallOpInterfaces",
+        "@llvm-project//mlir:ControlFlowInterfacesTdFiles",
+        "@llvm-project//mlir:FunctionInterfacesTdFiles",
+        "@llvm-project//mlir:InferTypeOpInterfaceTdFiles",
+        "@llvm-project//mlir:OpBaseTdFiles",
+        "@llvm-project//mlir:SideEffectInterfacesTdFiles",
+    ],
+)
+
+gentbl_cc_library(
+    name = "CudaTileExtDialectIncGen",
+    tbl_outs = [
+        (
+            [
+                "-gen-dialect-decls",
+                "-dialect=enzymexla_ct_ext",
+            ],
+            "Dialect/CudaTileExt/CudaTileExtDialect.h.inc",
+        ),
+        (
+            [
+                "-gen-dialect-defs",
+                "-dialect=enzymexla_ct_ext",
+            ],
+            "Dialect/CudaTileExt/CudaTileExtDialect.cpp.inc",
+        ),
+    ],
+    tblgen = "@llvm-project//mlir:mlir-tblgen",
+    td_file = "Dialect/CudaTileExt/Dialect.td",
+    deps = [
+        ":CudaTileExtDialectTdFiles",
+    ],
+)
+
+gentbl_cc_library(
+    name = "CudaTileExtOpsIncGen",
+    tbl_outs = [
+        (
+            ["-gen-op-decls"],
+            "Dialect/CudaTileExt/CudaTileExtOps.h.inc",
+        ),
+        (
+            ["-gen-op-defs"],
+            "Dialect/CudaTileExt/CudaTileExtOps.cpp.inc",
+        ),
+    ],
+    tblgen = "@llvm-project//mlir:mlir-tblgen",
+    td_file = "Dialect/CudaTileExt/Ops.td",
+    deps = [
+        ":CudaTileExtDialectTdFiles",
+    ],
+)
+
+cc_library(
+    name = "CudaTileExtDialect",
+    srcs = [
+        "Dialect/CudaTileExt/Dialect.cpp",
+        "Dialect/CudaTileExt/Ops.cpp",
+    ],
+    hdrs = [
+        "Dialect/CudaTileExt/Dialect.h",
+        "Dialect/CudaTileExt/Ops.h",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":CudaTileExtDialectIncGen",
+        ":CudaTileExtOpsIncGen",
+        ":EnzymeXLACanonicalizers",
+        ":EnzymeXLADialectUtils",
+        "@cuda_tile//:CudaTileDialect",
+        "@llvm-project//mlir:CallOpInterfaces",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:LLVMDialect",
+        "@llvm-project//mlir:SideEffectInterfaces",
+        "@stablehlo//:stablehlo_ops",
     ],
 )
 
@@ -1425,6 +1634,7 @@ cc_library(
         "@triton//:TritonToTritonGPUPasses",
         "@xla//xla/mlir/utils:type_util",
         "@xla//xla/mlir_hlo",
+        "@xla//xla/mosaic:tpu_dialect",
         "@zlib",
     ],
 )
@@ -1472,11 +1682,13 @@ cc_library(
         "-Werror=unused-but-set-variable",
         "-Werror=return-type",
         "-Werror=unused-result",
-    ] + triton_copts,
+    ] + triton_copts + if_cuda(["-DENZYMEJAX_CUDA=1"]),
     visibility = ["//visibility:public"],
     deps = [
+        ":BlockOpOrder",
         ":CheckedRewrite",
         ":CommPassesIncGen",
+        ":CudaTileExtDialect",
         ":DistributedDialectIncGen",
         ":DistributedOpsIncGen",
         ":DistributedTypesIncGen",
@@ -1487,6 +1699,8 @@ cc_library(
         ":EnzymeXLAOpsIncGen",
         ":EnzymeXLAPassesIncGen",
         ":LowerEnzymeXLAMathPatternsIncGen",
+        ":MosaicExtDialect",
+        ":NoCfiCall",
         ":Polymer",
         ":RaisingTransformOps",
         ":RaisingTransformOpsImplIncGen",
@@ -1577,6 +1791,7 @@ cc_library(
         "@llvm-project//mlir:MemRefTransforms",
         "@llvm-project//mlir:MemRefUtils",
         "@llvm-project//mlir:MemorySlotInterfaces",
+        "@llvm-project//mlir:MemorySlotUtils",
         "@llvm-project//mlir:NVGPUDialect",
         "@llvm-project//mlir:NVGPUToNVVM",
         "@llvm-project//mlir:NVVMDialect",
@@ -1625,8 +1840,14 @@ cc_library(
     ] + if_triton_passes + [
         "@xla//xla/mlir/utils:type_util",
         "@xla//xla/mlir_hlo",
+        "@xla//xla/mlir_hlo:unregistered_attributes",
+        "@xla//xla/mosaic:tpu_dialect",
         "@zlib",
-    ] + if_z3,
+    ] + if_z3 + if_cuda([
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_nccl//:nccl_headers",
+        "@xla//xla/tsl/cuda:cudart",
+    ]),
 )
 
 cc_library(
@@ -1642,6 +1863,7 @@ cc_library(
     deps = [
                ":TransformOps",
                ":XLADerivatives",
+               ":CudaTileExtDialect",
                ":TritonExtDialect",
                ":EnzymeXLAPassesIncGen",
                "@com_google_protobuf//:protobuf",
@@ -1701,6 +1923,8 @@ cc_library(
                "@llvm-project//mlir:ControlFlowDialect",
                "@llvm-project//mlir:DLTIDialect",
                "@llvm-project//mlir:GPUDialect",
+               "@llvm-project//mlir:GPUNVVMTransforms",
+               "@llvm-project//mlir:GPUROCDLTransforms",
                "@llvm-project//mlir:GPUTransforms",
                "@llvm-project//mlir:NVVMDialect",
                "@llvm-project//mlir:ROCDLDialect",
@@ -1722,6 +1946,7 @@ cc_library(
                "@llvm-project//mlir:LLVMCommonConversion",
                "@llvm-project//mlir:Transforms",
                "@llvm-project//mlir:PDLDialect",
+               "@llvm-project//mlir:QuantOps",
            ] + if_triton +
            if_z3 + [
         # Shardy stuff
@@ -1737,7 +1962,9 @@ cc_library(
         "@enzyme//:LLVMExtDialect",
 
         # Mosaic
-        # "@jax//jaxlib/mosaic:tpu_dialect",
+        ":MosaicExtDialect",
+        "@xla//xla/mosaic:tpu_dialect",
+        "@xla//xla/mosaic:tpu_serde_pass",
 
         # SHLO
         "@stablehlo//:stablehlo_ops",
@@ -1878,8 +2105,7 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
 
         # Mosaic
-        # Upstream is broken, re-enable when working
-        # "@jax//jaxlib/mosaic:tpu_dialect",
+        "@xla//xla/mosaic:tpu_dialect",
     ],
 )
 
@@ -1906,6 +2132,7 @@ pybind_extension(
     visibility = ["//visibility:public"],
     deps = [
         ":CInterface",
+        ":NoCfiCall",
         ":RegistryUtils",
         ":TransformOps",
         ":XLADerivatives",
@@ -2025,12 +2252,17 @@ cc_library(
         ":PerfifyPassesIncGen",
         ":PerfifyTypesIncGen",
         "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:AffineDialect",
+        "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:BytecodeOpInterface",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:FunctionInterfaces",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:LLVMDialect",
+        "@llvm-project//mlir:LoopLikeInterface",
         "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:SCFDialect",
+        "@stablehlo//:stablehlo_ops",
         "@z3//:z3_static",
     ],
 )

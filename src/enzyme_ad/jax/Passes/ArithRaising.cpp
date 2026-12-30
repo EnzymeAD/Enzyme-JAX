@@ -73,6 +73,79 @@ struct RaiseBinary : public OpRewritePattern<SrcOp> {
   bool useStablehlo;
 };
 
+/// Raises an unsigned arith op on signless integer tensors. HLO reads signless
+/// integers as signed, so unless the sign bit of both operands is provably
+/// clear, the op is computed on the operands reinterpreted as unsigned integers
+/// of the same width. Widths HLO has no unsigned type for are left unraised.
+template <typename SrcOp, typename StableHLOOp, typename MHLOOp>
+struct RaiseUnsignedBinary : public OpRewritePattern<SrcOp> {
+  RaiseUnsignedBinary(bool useStablehlo, MLIRContext *context,
+                      PatternBenefit benefit = 1)
+      : OpRewritePattern<SrcOp>(context, benefit), useStablehlo(useStablehlo) {}
+
+  LogicalResult matchAndRewrite(SrcOp op,
+                                PatternRewriter &rewriter) const override {
+    if (useStablehlo)
+      return raise<StableHLOOp, stablehlo::BitcastConvertOp, stablehlo::XorOp>(
+          op, rewriter);
+    return raise<MHLOOp, mhlo::BitcastConvertOp, mhlo::XorOp>(op, rewriter);
+  }
+
+  template <typename HLOOp, typename BitcastOp, typename XorOp>
+  static LogicalResult raise(SrcOp op, PatternRewriter &rewriter) {
+    auto type = dyn_cast<RankedTensorType>(op.getType());
+    if (!type)
+      return failure();
+    auto elementType = dyn_cast<IntegerType>(type.getElementType());
+    if (!elementType)
+      return failure();
+
+    Value lhs = op.getLhs();
+    Value rhs = op.getRhs();
+    unsigned width = elementType.getWidth();
+    if (width == 1) {
+      // HLO orders i1 as a boolean (false < true), which is the unsigned
+      // order, but cannot divide it. A zero divisor is undefined behavior, so
+      // the divisor is 1: the quotient is lhs and the remainder is 0, built as
+      // lhs ^ lhs because a dynamically shaped tensor has no constant.
+      if constexpr (std::is_same_v<SrcOp, arith::DivUIOp>)
+        rewriter.replaceOp(op, lhs);
+      else if constexpr (std::is_same_v<SrcOp, arith::RemUIOp>)
+        rewriter.replaceOpWithNewOp<XorOp>(op, lhs, lhs);
+      else
+        rewriter.replaceOpWithNewOp<HLOOp>(op, lhs, rhs);
+      return success();
+    }
+    if (!llvm::is_contained({2u, 4u, 8u, 16u, 32u, 64u}, width))
+      return failure();
+
+    // The signed and unsigned ops agree when both sign bits are clear.
+    if (getProvableIntegerRange(lhs).first.isNonNegative() &&
+        getProvableIntegerRange(rhs).first.isNonNegative()) {
+      rewriter.replaceOpWithNewOp<HLOOp>(op, lhs, rhs);
+      return success();
+    }
+
+    Location loc = op.getLoc();
+    auto unsignedType = RankedTensorType::get(
+        type.getShape(),
+        IntegerType::get(rewriter.getContext(), width, IntegerType::Unsigned),
+        type.getEncoding());
+    Value unsignedLhs = BitcastOp::create(rewriter, loc, unsignedType, lhs);
+    // A repeated operand shares one cast so that folds on equal operands,
+    // such as max(x, x), still apply to the unsigned op.
+    Value unsignedRhs = unsignedLhs;
+    if (rhs != lhs)
+      unsignedRhs = BitcastOp::create(rewriter, loc, unsignedType, rhs);
+    Value unsignedResult =
+        HLOOp::create(rewriter, loc, unsignedLhs, unsignedRhs);
+    rewriter.replaceOpWithNewOp<BitcastOp>(op, type, unsignedResult);
+    return success();
+  }
+
+  bool useStablehlo;
+};
+
 template <typename SrcOp, typename StableHLOOp, typename MHLOOp>
 struct RaiseUnary : public OpRewritePattern<SrcOp> {
   RaiseUnary(bool useStablehlo, MLIRContext *context,
@@ -119,6 +192,36 @@ struct RaiseToConvert : public OpRewritePattern<SrcOp> {
     }
 
     rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, ty, op.getIn());
+    return success();
+  }
+};
+
+struct RaiseExtUI : public OpRewritePattern<arith::ExtUIOp> {
+  using OpRewritePattern<arith::ExtUIOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::ExtUIOp op,
+                                PatternRewriter &rewriter) const override {
+    auto resultType = dyn_cast<RankedTensorType>(op.getType());
+    if (!resultType)
+      return failure();
+
+    auto inputType = cast<RankedTensorType>(op.getIn().getType());
+    auto elementType = cast<IntegerType>(inputType.getElementType());
+    if (elementType.getWidth() == 1) {
+      // StableHLO treats i1 as a boolean and converts true to 1.
+      rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, resultType,
+                                                        op.getIn());
+      return success();
+    }
+
+    auto unsignedElementType = IntegerType::get(
+        rewriter.getContext(), elementType.getWidth(), IntegerType::Unsigned);
+    auto unsignedType = RankedTensorType::get(
+        inputType.getShape(), unsignedElementType, inputType.getEncoding());
+    Value unsignedInput = stablehlo::BitcastConvertOp::create(
+        rewriter, op.getLoc(), unsignedType, op.getIn());
+    rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, resultType,
+                                                      unsignedInput);
     return success();
   }
 };
@@ -224,8 +327,7 @@ struct RaiseSinCos : public OpRewritePattern<math::SincosOp> {
   }
 };
 
-// stablehlo has no fused multiply-add, so the separate mul+add is the required
-// lowering for strict fma and the permitted one for fmuladd alike.
+// fmuladd only permits fusing, so the separate mul+add is a valid raising.
 template <typename SrcOp> struct RaiseMulAdd : public OpRewritePattern<SrcOp> {
   using OpRewritePattern<SrcOp>::OpRewritePattern;
 
@@ -237,6 +339,23 @@ template <typename SrcOp> struct RaiseMulAdd : public OpRewritePattern<SrcOp> {
     auto res = stablehlo::MulOp::create(rewriter, fma.getLoc(),
                                         fma.getOperand(0), fma.getOperand(1));
     rewriter.replaceOpWithNewOp<stablehlo::AddOp>(fma, res, fma.getOperand(2));
+    return success();
+  }
+};
+
+struct RaiseFma : public OpRewritePattern<math::FmaOp> {
+  using OpRewritePattern<math::FmaOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(math::FmaOp op,
+                                PatternRewriter &rewriter) const override {
+
+    Value x = op.getResult();
+    if (!isa<RankedTensorType>(x.getType()))
+      return failure();
+    auto res = stablehlo::FmaOp::create(rewriter, op.getLoc(), op.getOperand(0),
+                                        op.getOperand(1), op.getOperand(2));
+
+    rewriter.replaceOp(op, res);
     return success();
   }
 };
@@ -298,40 +417,11 @@ struct RaiseTruncOp : public OpRewritePattern<math::TruncOp> {
   }
 };
 
-struct RaiseAtan : public OpRewritePattern<math::AtanOp> {
-  using OpRewritePattern<math::AtanOp>::OpRewritePattern;
-
-  LogicalResult matchAndRewrite(math::AtanOp atanOp,
-                                PatternRewriter &rewriter) const override {
-    // atan %a -> atan2(%a, 1.0)
-    auto ty = dyn_cast<RankedTensorType>(atanOp.getResult().getType());
-    if (!ty)
-      return failure();
-
-    Attribute oneAttr0;
-    if (isa<IntegerType>(ty.getElementType()))
-      oneAttr0 = rewriter.getIntegerAttr(ty.getElementType(), 1);
-    else if (isa<FloatType>(ty.getElementType()))
-      oneAttr0 = rewriter.getFloatAttr(ty.getElementType(), 1);
-    else if (auto CT = dyn_cast<ComplexType>(ty.getElementType()))
-      oneAttr0 = complex::NumberAttr::get(CT, 1, 0);
-    else
-      return failure();
-
-    auto oneAttr = DenseElementsAttr::get(ty, oneAttr0);
-
-    Value one =
-        stablehlo::ConstantOp::create(rewriter, atanOp.getLoc(), oneAttr);
-    rewriter.replaceOpWithNewOp<stablehlo::Atan2Op>(atanOp, atanOp.getOperand(),
-                                                    one);
-    return success();
-  }
-};
-
-// stablehlo has a natural logarithm and a natural exponential but no base-2 or
-// base-10 forms, so the math dialect's other bases are rescaled onto those.
-// The libdevice raising hands us math.log2/log10/exp2 for __nv_log2, __nv_log10
-// and __nv_exp2, so without these they reach XLA export unraised.
+// stablehlo has natural and base-2 logarithms and exponentials but no base-10
+// form, so math.log10 is rescaled onto the natural one. The libdevice raising
+// hands us math.log10 for __nv_log10, so without this it reaches XLA export
+// unraised. math.log2 and math.exp2 raise directly to stablehlo.log2 and
+// stablehlo.exp2 (see the RaiseUnary list below).
 struct RaiseLog10 : public OpRewritePattern<math::Log10Op> {
   using OpRewritePattern<math::Log10Op>::OpRewritePattern;
 
@@ -351,53 +441,6 @@ struct RaiseLog10 : public OpRewritePattern<math::Log10Op> {
     Value log = stablehlo::LogOp::create(rewriter, loc, log10Op.getOperand());
 
     rewriter.replaceOpWithNewOp<stablehlo::MulOp>(log10Op, log, scale);
-    return success();
-  }
-};
-
-struct RaiseLog2 : public OpRewritePattern<math::Log2Op> {
-  using OpRewritePattern<math::Log2Op>::OpRewritePattern;
-
-  LogicalResult matchAndRewrite(math::Log2Op log2Op,
-                                PatternRewriter &rewriter) const override {
-    // log2(x) -> log(x) * (1 / ln(2))
-    auto ty = dyn_cast<RankedTensorType>(log2Op.getResult().getType());
-    if (!ty || !isa<FloatType>(ty.getElementType()))
-      return failure();
-
-    auto loc = log2Op.getLoc();
-    // 1 / ln(2)
-    Attribute constAttr =
-        FloatAttr::get(ty.getElementType(), 1.44269504088896340736);
-    Value scale = stablehlo::ConstantOp::create(
-        rewriter, loc, ty, SplatElementsAttr::get(ty, constAttr));
-    Value log = stablehlo::LogOp::create(rewriter, loc, log2Op.getOperand());
-
-    rewriter.replaceOpWithNewOp<stablehlo::MulOp>(log2Op, log, scale);
-    return success();
-  }
-};
-
-struct RaiseExp2 : public OpRewritePattern<math::Exp2Op> {
-  using OpRewritePattern<math::Exp2Op>::OpRewritePattern;
-
-  LogicalResult matchAndRewrite(math::Exp2Op exp2Op,
-                                PatternRewriter &rewriter) const override {
-    // exp2(x) -> exp(x * ln(2))
-    auto ty = dyn_cast<RankedTensorType>(exp2Op.getResult().getType());
-    if (!ty || !isa<FloatType>(ty.getElementType()))
-      return failure();
-
-    auto loc = exp2Op.getLoc();
-    // ln(2)
-    Attribute constAttr =
-        FloatAttr::get(ty.getElementType(), 0.69314718055994530942);
-    Value scale = stablehlo::ConstantOp::create(
-        rewriter, loc, ty, SplatElementsAttr::get(ty, constAttr));
-    Value scaled =
-        stablehlo::MulOp::create(rewriter, loc, exp2Op.getOperand(), scale);
-
-    rewriter.replaceOpWithNewOp<stablehlo::ExpOp>(exp2Op, scaled);
     return success();
   }
 };
@@ -497,6 +540,55 @@ struct RaiseFPToSI : public OpRewritePattern<arith::FPToSIOp> {
   }
 };
 
+static bool isSupportedStablehloFloatType(Type type) {
+  return isa<Float4E2M1FNType, Float6E2M3FNType, Float6E3M2FNType,
+             Float8E3M4Type, Float8E4M3Type, Float8E4M3FNType,
+             Float8E4M3FNUZType, Float8E4M3B11FNUZType, Float8E5M2Type,
+             Float8E5M2FNUZType, Float8E5M3FNUType, Float8E8M0FNUType,
+             Float16Type, BFloat16Type, Float32Type, Float64Type>(type);
+}
+
+struct RaiseFPToUI : public OpRewritePattern<arith::FPToUIOp> {
+  using OpRewritePattern<arith::FPToUIOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::FPToUIOp op,
+                                PatternRewriter &rewriter) const override {
+    auto resultType = dyn_cast<RankedTensorType>(op.getType());
+    auto inputType = dyn_cast<RankedTensorType>(op.getIn().getType());
+    if (!resultType || !inputType ||
+        !isSupportedStablehloFloatType(inputType.getElementType()))
+      return failure();
+    auto elementType = cast<IntegerType>(resultType.getElementType());
+    unsigned width = elementType.getWidth();
+    if (!llvm::is_contained({1u, 2u, 4u, 8u, 16u, 32u, 64u}, width))
+      return failure();
+
+    // stablehlo.convert to i1 tests whether the float is non-zero (0.5 -> 1),
+    // whereas arith.fptoui truncates toward zero first (0.5 -> 0).
+    if (width == 1) {
+      auto ui8Type = RankedTensorType::get(
+          resultType.getShape(),
+          IntegerType::get(rewriter.getContext(), 8, IntegerType::Unsigned),
+          resultType.getEncoding());
+      Value truncated = stablehlo::ConvertOp::create(rewriter, op.getLoc(),
+                                                     ui8Type, op.getIn());
+      rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, resultType,
+                                                        truncated);
+      return success();
+    }
+
+    auto unsignedElementType =
+        IntegerType::get(rewriter.getContext(), width, IntegerType::Unsigned);
+    auto unsignedType = RankedTensorType::get(
+        resultType.getShape(), unsignedElementType, resultType.getEncoding());
+    Value unsignedResult = stablehlo::ConvertOp::create(
+        rewriter, op.getLoc(), unsignedType, op.getIn());
+    rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, resultType,
+                                                      unsignedResult);
+    return success();
+  }
+};
+
 struct RaiseSIToFP : public OpRewritePattern<arith::SIToFPOp> {
   using OpRewritePattern<arith::SIToFPOp>::OpRewritePattern;
 
@@ -523,16 +615,30 @@ struct RaiseUIToFP : public OpRewritePattern<arith::UIToFPOp> {
 
   LogicalResult matchAndRewrite(arith::UIToFPOp op,
                                 PatternRewriter &rewriter) const override {
-    if (!isa<RankedTensorType>(op->getResultTypes()[0]))
+    auto resultType = dyn_cast<RankedTensorType>(op.getType());
+    if (!resultType)
       return failure();
-    if (!cast<RankedTensorType>(op.getOperand().getType())
-             .getElementType()
-             .isInteger(1))
-      return failure();
+    auto inputType = cast<RankedTensorType>(op.getIn().getType());
+    auto elementType = cast<IntegerType>(inputType.getElementType());
 
-    rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(
-        op, op->getOperand(0),
-        cast<RankedTensorType>(op->getResult(0).getType()).getElementType());
+    // stablehlo.convert reads a signless integer as signed. That is the
+    // unsigned conversion for i1 (StableHLO treats it as a boolean, true -> 1)
+    // and for an operand the nneg flag promises has its sign bit clear.
+    if (elementType.getWidth() == 1 || op.getNonNeg()) {
+      rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, resultType,
+                                                        op.getIn());
+      return success();
+    }
+
+    // Otherwise reinterpret the bits as unsigned first, as RaiseExtUI does.
+    auto unsignedElementType = IntegerType::get(
+        rewriter.getContext(), elementType.getWidth(), IntegerType::Unsigned);
+    auto unsignedType = RankedTensorType::get(
+        inputType.getShape(), unsignedElementType, inputType.getEncoding());
+    Value unsignedInput = stablehlo::BitcastConvertOp::create(
+        rewriter, op.getLoc(), unsignedType, op.getIn());
+    rewriter.replaceOpWithNewOp<stablehlo::ConvertOp>(op, resultType,
+                                                      unsignedInput);
     return success();
   }
 };
@@ -561,6 +667,17 @@ struct RaiseBroadcast : public OpRewritePattern<enzyme::BroadcastOp> {
   }
 
   bool useStablehlo;
+};
+
+struct RaiseTranspose : public OpRewritePattern<enzyme::TransposeOp> {
+  using OpRewritePattern<enzyme::TransposeOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(enzyme::TransposeOp op,
+                                PatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<stablehlo::TransposeOp>(
+        op, op.getType(), op.getInput(), op.getPermutation());
+    return success();
+  }
 };
 
 struct RaiseSelect : public OpRewritePattern<arith::SelectOp> {
@@ -664,30 +781,45 @@ struct RaiseCmpF : public OpRewritePattern<arith::CmpFOp> {
     // TODO: check fast math flags?
     if (useStablehlo) {
       stablehlo::ComparisonDirection direction;
+      bool negate = false;
       switch (cmpOp.getPredicate()) {
       case arith::CmpFPredicate::UEQ:
       case arith::CmpFPredicate::OEQ:
         direction = stablehlo::ComparisonDirection::EQ;
         break;
-      case arith::CmpFPredicate::UGT:
       case arith::CmpFPredicate::OGT:
         direction = stablehlo::ComparisonDirection::GT;
         break;
-      case arith::CmpFPredicate::UGE:
       case arith::CmpFPredicate::OGE:
         direction = stablehlo::ComparisonDirection::GE;
         break;
-      case arith::CmpFPredicate::ULT:
       case arith::CmpFPredicate::OLT:
         direction = stablehlo::ComparisonDirection::LT;
         break;
-      case arith::CmpFPredicate::ULE:
       case arith::CmpFPredicate::OLE:
         direction = stablehlo::ComparisonDirection::LE;
         break;
       case arith::CmpFPredicate::UNE:
       case arith::CmpFPredicate::ONE:
         direction = stablehlo::ComparisonDirection::NE;
+        break;
+      // An unordered comparison is true if an operand is NaN, where every
+      // StableHLO inequality is false. Negate the opposite inequality instead.
+      case arith::CmpFPredicate::UGT:
+        direction = stablehlo::ComparisonDirection::LE;
+        negate = true;
+        break;
+      case arith::CmpFPredicate::UGE:
+        direction = stablehlo::ComparisonDirection::LT;
+        negate = true;
+        break;
+      case arith::CmpFPredicate::ULT:
+        direction = stablehlo::ComparisonDirection::GE;
+        negate = true;
+        break;
+      case arith::CmpFPredicate::ULE:
+        direction = stablehlo::ComparisonDirection::GT;
+        negate = true;
         break;
       case arith::CmpFPredicate::UNO: {
         Value isNaNLHS = emitIsNaN(rewriter, cmpOp.getLoc(), cmpOp.getLhs());
@@ -703,9 +835,12 @@ struct RaiseCmpF : public OpRewritePattern<arith::CmpFOp> {
       default:
         return failure();
       }
-      rewriter.replaceOpWithNewOp<stablehlo::CompareOp>(
-          cmpOp, cmpOp->getOperand(0), cmpOp->getOperand(1), direction,
+      Value compare = stablehlo::CompareOp::create(
+          rewriter, cmpOp.getLoc(), cmpOp.getLhs(), cmpOp.getRhs(), direction,
           stablehlo::ComparisonType::FLOAT);
+      if (negate)
+        compare = stablehlo::NotOp::create(rewriter, cmpOp.getLoc(), compare);
+      rewriter.replaceOp(cmpOp, compare);
     } else {
       mhlo::ComparisonDirection direction;
       switch (cmpOp.getPredicate()) {
@@ -758,13 +893,10 @@ struct ArithRaisingPass
         RaiseBinary<arith::MulIOp,     stablehlo::MulOp,       mhlo::MulOp>,
         RaiseBinary<arith::DivFOp,     stablehlo::DivOp,       mhlo::DivOp>,
         RaiseBinary<arith::DivSIOp,    stablehlo::DivOp,       mhlo::DivOp>,
-        RaiseBinary<arith::DivUIOp,    stablehlo::DivOp,       mhlo::DivOp>,
         RaiseBinary<arith::MaximumFOp, stablehlo::MaxOp,       mhlo::MaxOp>,
         RaiseBinary<arith::MaxSIOp,    stablehlo::MaxOp,       mhlo::MaxOp>,
-        RaiseBinary<arith::MaxUIOp,    stablehlo::MaxOp,       mhlo::MaxOp>,
         RaiseBinary<arith::MinimumFOp, stablehlo::MinOp,       mhlo::MinOp>,
         RaiseBinary<arith::MinSIOp,    stablehlo::MinOp,       mhlo::MinOp>,
-        RaiseBinary<arith::MinUIOp,    stablehlo::MinOp,       mhlo::MinOp>,
         RaiseBinary<complex::AddOp,    stablehlo::AddOp,       mhlo::AddOp>,
         RaiseBinary<arith::AndIOp,     stablehlo::AndOp,       mhlo::AndOp>,
         RaiseBinary<arith::OrIOp,      stablehlo::OrOp,        mhlo::OrOp>,
@@ -772,18 +904,33 @@ struct ArithRaisingPass
         RaiseBinary<math::PowFOp,      stablehlo::PowOp,       mhlo::PowOp>,
         RaiseBinary<arith::RemFOp,     stablehlo::RemOp,       mhlo::RemOp>,
         RaiseBinary<arith::RemSIOp,    stablehlo::RemOp,       mhlo::RemOp>,
-        RaiseBinary<arith::RemUIOp,    stablehlo::RemOp,       mhlo::RemOp>,
         RaiseBinary<arith::ShLIOp,     stablehlo::ShiftLeftOp, mhlo::ShiftLeftOp>,
         RaiseBinary<arith::ShRSIOp,    stablehlo::ShiftRightArithmeticOp, mhlo::ShiftRightArithmeticOp>,
         RaiseBinary<arith::ShRUIOp,    stablehlo::ShiftRightLogicalOp, mhlo::ShiftRightLogicalOp>,
         RaiseBinary<math::Atan2Op,     stablehlo::Atan2Op,     mhlo::Atan2Op>,
 
+        RaiseUnsignedBinary<arith::DivUIOp, stablehlo::DivOp,  mhlo::DivOp>,
+        RaiseUnsignedBinary<arith::MaxUIOp, stablehlo::MaxOp,  mhlo::MaxOp>,
+        RaiseUnsignedBinary<arith::MinUIOp, stablehlo::MinOp,  mhlo::MinOp>,
+        RaiseUnsignedBinary<arith::RemUIOp, stablehlo::RemOp,  mhlo::RemOp>,
+
+        RaiseUnary<math::AcosOp,        chlo::AcosOp,          chlo::AcosOp>,
+        RaiseUnary<math::AcoshOp,       chlo::AcoshOp,         chlo::AcoshOp>,
+        RaiseUnary<math::AsinOp,        chlo::AsinOp,          chlo::AsinOp>,
+        RaiseUnary<math::AsinhOp,       chlo::AsinhOp,         chlo::AsinhOp>,
+        RaiseUnary<math::AtanOp,        chlo::AtanOp,          chlo::AtanOp>,
+        RaiseUnary<math::AtanhOp,       chlo::AtanhOp,         chlo::AtanhOp>,
         RaiseUnary<math::SinOp,         stablehlo::SineOp,     mhlo::SineOp>,
+        RaiseUnary<math::SinhOp,        chlo::SinhOp,          chlo::SinhOp>,
         RaiseUnary<math::CosOp,         stablehlo::CosineOp,   mhlo::CosineOp>,
+        RaiseUnary<math::CoshOp,        chlo::CoshOp,          chlo::CoshOp>,
         RaiseUnary<math::LogOp,         stablehlo::LogOp,      mhlo::LogOp>,
         RaiseUnary<math::Log1pOp,       stablehlo::Log1pOp,    stablehlo::Log1pOp>,
         RaiseUnary<math::ExpOp,         stablehlo::ExpOp,      mhlo::ExpOp>,
         RaiseUnary<math::ExpM1Op,       stablehlo::Expm1Op,    stablehlo::Expm1Op>,
+        RaiseUnary<math::Log2Op,        stablehlo::Log2Op,     mhlo::Log2Op>,
+        RaiseUnary<math::Exp2Op,        stablehlo::Exp2Op,     mhlo::Exp2Op>,
+        RaiseUnary<math::TanOp,         stablehlo::TanOp,      mhlo::TanOp>,
         RaiseUnary<math::TanhOp,        stablehlo::TanhOp,     stablehlo::TanhOp>,
         RaiseUnary<math::SqrtOp,        stablehlo::SqrtOp,     mhlo::SqrtOp>,
         RaiseUnary<math::RsqrtOp,       stablehlo::RsqrtOp,    mhlo::RsqrtOp>,
@@ -812,17 +959,15 @@ struct ArithRaisingPass
 
     // Ops that only have a stablehlo raising.
     if (use_stablehlo)
-      patterns
-          .add<RaiseBitcast, RaiseToConvert<arith::ConvertFOp>,
-               RaiseToConvert<arith::TruncFOp>, RaiseToConvert<arith::ExtFOp>,
-               // TODO: either SI or UI is wrong
-               RaiseToConvert<arith::ExtUIOp>, RaiseToConvert<arith::ExtSIOp>,
-               RaiseToConvert<arith::TruncIOp>, RaiseMulAdd<math::FmaOp>,
-               RaiseMulAdd<enzymexla::FMulAddOp>, RaiseCopySign, RaiseTruncOp,
-               RaiseAtan, RaiseLog10, RaiseLog2, RaiseExp2, RaiseMaxNumF,
-               RaiseMinNumF, RaiseIsNaN, RaiseConstant, RaiseFPToSI,
-               RaiseSIToFP, RaiseUIToFP, RaiseSelect, RaiseCmpI, RaiseSinCos>(
-              context);
+      patterns.add<
+          RaiseBitcast, RaiseToConvert<arith::ConvertFOp>,
+          RaiseToConvert<arith::TruncFOp>, RaiseToConvert<arith::ExtFOp>,
+          RaiseExtUI, RaiseToConvert<arith::ExtSIOp>,
+          RaiseToConvert<arith::TruncIOp>, RaiseFma,
+          RaiseMulAdd<enzymexla::FMulAddOp>, RaiseCopySign, RaiseTruncOp,
+          RaiseLog10, RaiseMaxNumF, RaiseMinNumF, RaiseIsNaN, RaiseConstant,
+          RaiseFPToSI, RaiseFPToUI, RaiseSIToFP, RaiseUIToFP, RaiseSelect,
+          RaiseCmpI, RaiseSinCos, RaiseTranspose>(context);
 
     walkAndApplyPatterns(getOperation(), std::move(patterns));
   }

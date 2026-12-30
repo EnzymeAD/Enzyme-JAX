@@ -7,23 +7,27 @@ func.func @cbrt(%x : tensor<2xf32>) -> tensor<2xf32> {
   func.return %y : tensor<2xf32>
 }
 
-// FORWARD:  func.func @cbrt(%arg0: tensor<2xf32>, %arg1: tensor<2xf32>) -> (tensor<2xf32>, tensor<2xf32>) {
-// FORWARD-NEXT:    %cst = stablehlo.constant dense<3.000000e+00> : tensor<2xf32>
-// FORWARD-NEXT:    %0 = stablehlo.cbrt %arg0 : tensor<2xf32>
-// FORWARD-NEXT:    %1 = stablehlo.multiply %0, %0 : tensor<2xf32>
-// FORWARD-NEXT:    %2 = stablehlo.multiply %cst, %1 : tensor<2xf32>
-// FORWARD-NEXT:    %3 = stablehlo.divide %arg1, %2 : tensor<2xf32>
-// FORWARD-NEXT:    return %0, %3 : tensor<2xf32>, tensor<2xf32>
-// FORWARD-NEXT:  }
+// FORWARD-LABEL: func.func @cbrt(
+// FORWARD-DAG: %[[THREE:[a-z0-9_]+]] = stablehlo.constant dense<3.000000e+00> : tensor<2xf32>
+// FORWARD-DAG: %[[ZERO:[a-z0-9_]+]] = stablehlo.constant dense<0.000000e+00> : tensor<2xf32>
+// FORWARD: %[[ISZERO:[0-9]+]] = stablehlo.compare {{.*}}EQ, %arg0, %[[ZERO]]
+// FORWARD: %[[CBRT:[0-9]+]] = stablehlo.cbrt %arg0
+// FORWARD: %[[SQ:[0-9]+]] = stablehlo.multiply %[[CBRT]], %[[CBRT]]
+// FORWARD: %[[DEN:[0-9]+]] = stablehlo.multiply %[[THREE]], %[[SQ]]
+// FORWARD: %[[DIV:[0-9]+]] = stablehlo.divide %arg1, %[[DEN]]
+// FORWARD: %[[RES:[0-9]+]] = stablehlo.select %[[ISZERO]], %[[ZERO]], %[[DIV]]
+// FORWARD: return %[[CBRT]], %[[RES]]
 
-// REVERSE:  func.func @cbrt(%arg0: tensor<2xf32>, %arg1: tensor<2xf32>) -> tensor<2xf32> {
-// REVERSE-NEXT:    %cst = stablehlo.constant dense<3.000000e+00> : tensor<2xf32>
-// REVERSE-NEXT:    %0 = stablehlo.cbrt %arg0 : tensor<2xf32>
-// REVERSE-NEXT:    %1 = stablehlo.multiply %0, %0 : tensor<2xf32>
-// REVERSE-NEXT:    %2 = stablehlo.multiply %cst, %1 : tensor<2xf32>
-// REVERSE-NEXT:    %3 = stablehlo.divide %arg1, %2 : tensor<2xf32>
-// REVERSE-NEXT:    return %3 : tensor<2xf32>
-// REVERSE-NEXT:  }
+// REVERSE-LABEL: func.func @cbrt(
+// REVERSE-DAG: %[[THREE:[a-z0-9_]+]] = stablehlo.constant dense<3.000000e+00> : tensor<2xf32>
+// REVERSE-DAG: %[[ZERO:[a-z0-9_]+]] = stablehlo.constant dense<0.000000e+00> : tensor<2xf32>
+// REVERSE: %[[ISZERO:[0-9]+]] = stablehlo.compare {{.*}}EQ, %arg0, %[[ZERO]]
+// REVERSE: %[[CBRT:[0-9]+]] = stablehlo.cbrt %arg0
+// REVERSE: %[[SQ:[0-9]+]] = stablehlo.multiply %[[CBRT]], %[[CBRT]]
+// REVERSE: %[[DEN:[0-9]+]] = stablehlo.multiply %[[THREE]], %[[SQ]]
+// REVERSE: %[[DIV:[0-9]+]] = stablehlo.divide %arg1, %[[DEN]]
+// REVERSE: %[[RES:[0-9]+]] = stablehlo.select %[[ISZERO]], %[[ZERO]], %[[DIV]]
+// REVERSE: return %[[RES]]
 
 // Exercise both signs. cbrt is real and smooth for x < 0 (cbrt(-8) = -2), so the
 // true gradient 1/(3*cbrt(x)^2) is a finite real with the same magnitude as on
@@ -72,6 +76,28 @@ func.func @main() {
 
   check.expect_almost_eq %revn#0, %outn : tensor<2xf32>
   check.expect_almost_eq %revn#1, %expectedn : tensor<2xf32>
+
+  // Zero input: the true derivative is infinite. Like sqrt, the rule returns 0
+  // instead of inf, which would turn into NaN once multiplied by a zero cotangent.
+  %xz = stablehlo.constant dense<[0.0, -0.0]> : tensor<2xf32>
+  %outz = stablehlo.constant dense<[0.0, -0.0]> : tensor<2xf32>
+  %expectedz = stablehlo.constant dense<[0.0, 0.0]> : tensor<2xf32>
+
+  %fwdz:2 = enzyme.fwddiff @cbrt(%xz, %dx) <{
+    activity=[#enzyme.activity<enzyme_dup>],
+    ret_activity=[#enzyme.activity<enzyme_dup>]
+  }> : (tensor<2xf32>, tensor<2xf32>) -> (tensor<2xf32>, tensor<2xf32>)
+
+  check.expect_almost_eq %fwdz#0, %outz : tensor<2xf32>
+  check.expect_almost_eq %fwdz#1, %expectedz : tensor<2xf32>
+
+  %revz:2 = enzyme.autodiff @cbrt(%xz, %dx) <{
+    activity=[#enzyme.activity<enzyme_active>],
+    ret_activity=[#enzyme.activity<enzyme_active>]
+  }> : (tensor<2xf32>, tensor<2xf32>) -> (tensor<2xf32>, tensor<2xf32>)
+
+  check.expect_almost_eq %revz#0, %outz : tensor<2xf32>
+  check.expect_almost_eq %revz#1, %expectedz : tensor<2xf32>
 
   func.return
 }

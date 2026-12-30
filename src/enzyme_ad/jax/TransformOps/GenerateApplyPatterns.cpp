@@ -13,6 +13,7 @@
 #include "mlir/Dialect/Transform/IR/TransformDialect.h"
 #include "mlir/Dialect/Transform/IR/TransformOps.h"
 #include "mlir/Dialect/Transform/IR/TransformTypes.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "src/enzyme_ad/jax/Dialect/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
@@ -25,12 +26,28 @@ struct OpConfig {
   DictionaryAttr attrs;
 };
 
+// The limits are forwarded to each generated
+// transform.enzyme_hlo.apply_patterns op. The default (-1) disables the limit
+// (GreedyRewriteConfig::kNoLimit).
+transform::ApplyEnzymeHLOPatternsOp
+createApplyPatterns(OpBuilder &builder, Location loc, Value root,
+                    uint64_t maxIterations, uint64_t maxNumRewrites) {
+  auto apply = transform::ApplyEnzymeHLOPatternsOp::create(
+      builder, loc, root, [](OpBuilder &builder, Location loc) {});
+  if (maxIterations != static_cast<uint64_t>(-1))
+    apply.setMaxIterations(maxIterations);
+  if (maxNumRewrites != static_cast<uint64_t>(-1))
+    apply.setMaxNumRewrites(maxNumRewrites);
+  return apply;
+}
+
 void generatePatternGroup(OpBuilder &builder, Location loc, Value root,
                           ArrayRef<OpConfig> configurations,
-                          llvm::APInt selectionBitmask) {
+                          llvm::APInt selectionBitmask, uint64_t maxIterations,
+                          uint64_t maxNumRewrites) {
   OpBuilder::InsertionGuard guard(builder);
-  auto apply = transform::ApplyPatternsOp::create(
-      builder, loc, root, [](OpBuilder &builder, Location loc) {});
+  auto apply =
+      createApplyPatterns(builder, loc, root, maxIterations, maxNumRewrites);
   builder.setInsertionPointToStart(apply.getBody());
   for (auto &&[i, opConfig] : llvm::enumerate(configurations)) {
     if (selectionBitmask.extractBits(/*numBits=*/1, /*bitPosition=*/i).isZero())
@@ -54,7 +71,9 @@ Value generateTransformMain(OpBuilder &builder, Location loc) {
   return match;
 }
 
-LogicalResult generateTransform(OpBuilder &builder, llvm::APInt version) {
+LogicalResult generateTransform(OpBuilder &builder, llvm::APInt version,
+                                uint64_t maxIterations,
+                                uint64_t maxNumRewrites) {
   auto loc = builder.getUnknownLoc();
   Value match = generateTransformMain(builder, loc);
 
@@ -81,17 +100,19 @@ LogicalResult generateTransform(OpBuilder &builder, llvm::APInt version) {
       llvm::APInt::getOneBitSet(version.getBitWidth(), opConfigurations.size());
   do {
     llvm::APInt configuration = version.srem(configPow);
-    generatePatternGroup(builder, loc, match, opConfigurations, configuration);
+    generatePatternGroup(builder, loc, match, opConfigurations, configuration,
+                         maxIterations, maxNumRewrites);
     version = version.sdiv(configPow);
   } while (!version.isZero());
   return success();
 }
 
 LogicalResult parseTransform(OpBuilder &builder, Location loc,
-                             StringRef patterns) {
+                             StringRef patterns, uint64_t maxIterations,
+                             uint64_t maxNumRewrites) {
   Value root = generateTransformMain(builder, loc);
-  auto apply = transform::ApplyPatternsOp::create(
-      builder, loc, root, [](OpBuilder &builder, Location loc) {});
+  auto apply =
+      createApplyPatterns(builder, loc, root, maxIterations, maxNumRewrites);
   builder.setInsertionPointToStart(apply.getBody());
 
   SmallVector<StringRef> singlePatterns;
@@ -119,14 +140,21 @@ LogicalResult parseTransform(OpBuilder &builder, Location loc,
     }
 
     int64_t parameter = -1;
+    int64_t precision = -1;
     if (remainder.starts_with("(")) {
       if (!remainder.ends_with(")")) {
         return ::emitError(loc)
                << "couldn't find the closing ')' in " << remainder;
       }
       StringRef parameterStr = remainder.drop_front().drop_back();
-      if (parameterStr.getAsInteger(0, parameter)) {
+      auto [firstStr, secondStr] = parameterStr.split(',');
+      if (firstStr.trim().getAsInteger(0, parameter)) {
         return ::emitError(loc) << "couldn't parse parameter: " << parameterStr;
+      }
+      if (!secondStr.empty()) {
+        if (secondStr.trim().getAsInteger(0, precision)) {
+          return ::emitError(loc) << "couldn't parse precision: " << secondStr;
+        }
       }
     }
 
@@ -160,6 +188,7 @@ LogicalResult parseTransform(OpBuilder &builder, Location loc,
           opName == "dynamic_slice_licm" || opName == "scatter_licm" ||
           opName == "gather_licm" || opName == "iota_licm" ||
           opName == "transpose_elementwise" ||
+          opName == "transpose_elementwise_transpose" ||
           opName == "transpose_like_broadcast_elementwise" ||
           opName == "reshape_elementwise" ||
           opName == "reshape_elementwise_only_fusible" ||
@@ -170,7 +199,11 @@ LogicalResult parseTransform(OpBuilder &builder, Location loc,
           opName == "no_nan_zero_base_pow_simplify" ||
           opName == "no_nan_self_sub_simplify" ||
           opName == "no_nan_compare_simplify" ||
-          opName == "no_nan_compare_abs" ||
+          opName == "no_nan_compare_abs" || opName == "abs_of_exp_simplify" ||
+          opName == "dot_general_simplify" || opName == "not_compare" ||
+          opName == "common_compare_expression_rewrite" ||
+          opName == "square_abs_simplify" || opName == "mul_zero_pad" ||
+          opName == "div_zero_pad" || opName == "binop_pad_to_concat_mul" ||
           opName == "self_subtract_to_convolution_like" ||
           opName == "self_add_to_convolution_like" ||
           opName == "self_mul_to_convolution_like")
@@ -178,6 +211,8 @@ LogicalResult parseTransform(OpBuilder &builder, Location loc,
       else
         state.addAttribute("parameter", builder.getI64IntegerAttr(parameter));
     }
+    if (precision != -1)
+      state.addAttribute("precision", builder.getI64IntegerAttr(precision));
     builder.create(state);
   }
   return success();
@@ -227,10 +262,12 @@ public:
       llvm::APInt version(
           llvm::APInt::getSufficientBitsNeeded(flags.getValue(), radix) + 1,
           flags.getValue(), radix);
-      if (failed(generateTransform(builder, version)))
+      if (failed(generateTransform(builder, version, maxIterations,
+                                   maxNumRewrites)))
         return signalPassFailure();
     } else {
-      if (failed(parseTransform(builder, op->getLoc(), patterns)))
+      if (failed(parseTransform(builder, op->getLoc(), patterns, maxIterations,
+                                maxNumRewrites)))
         return signalPassFailure();
     }
   }
@@ -239,6 +276,14 @@ public:
   Option<int> radix{*this, "radix", llvm::cl::init(10)};
   Option<std::string> patterns{*this, "patterns", llvm::cl::init("")};
   Option<bool> createModule{*this, "create-module", llvm::cl::init(false)};
+  Option<uint64_t> maxNumRewrites{
+      *this, "max-num-rewrites", llvm::cl::init(static_cast<uint64_t>(-1)),
+      llvm::cl::desc("Maximum number of rewrites the generated apply_patterns "
+                     "ops may apply (default -1: unlimited)")};
+  Option<uint64_t> maxIterations{
+      *this, "max-iterations", llvm::cl::init(static_cast<uint64_t>(-1)),
+      llvm::cl::desc("Maximum number of iterations the generated "
+                     "apply_patterns ops may run (default -1: unlimited)")};
 };
 
 class RemoveTransform : public PassWrapper<RemoveTransform, OperationPass<>> {
@@ -249,20 +294,41 @@ public:
     return "enzyme-hlo-remove-transform";
   }
 
-  void runOnOperation() override {
-    auto op = getOperation();
-    if (op->hasAttr(transform::TransformDialect::kWithNamedSequenceAttrName))
-      op->removeAttr(transform::TransformDialect::kWithNamedSequenceAttrName);
-    op->walk<WalkOrder::PreOrder>([&](Operation *op) {
-      if (isa<transform::TransformOpInterface>(op)) {
-        op->erase();
-        return WalkResult::skip();
-      }
-      return WalkResult::advance();
-    });
-  }
+  void runOnOperation() override;
 };
 } // namespace
+
+static bool eraseNestedTransformOps(Operation *op) {
+  bool changed = false;
+  for (Region &region : op->getRegions()) {
+    for (Block &block : region) {
+      for (Operation &nested : llvm::make_early_inc_range(block)) {
+        if (isa<transform::TransformOpInterface>(&nested)) {
+          nested.erase();
+          changed = true;
+          continue;
+        }
+        // Transform scripts live at module scope, not inside function bodies.
+        if (isa<FunctionOpInterface>(&nested))
+          continue;
+        changed |= eraseNestedTransformOps(&nested);
+      }
+    }
+  }
+  return changed;
+}
+
+void RemoveTransform::runOnOperation() {
+  Operation *op = getOperation();
+  bool changed = false;
+  if (op->hasAttr(transform::TransformDialect::kWithNamedSequenceAttrName)) {
+    op->removeAttr(transform::TransformDialect::kWithNamedSequenceAttrName);
+    changed = true;
+  }
+  changed |= eraseNestedTransformOps(op);
+  if (!changed)
+    markAllAnalysesPreserved();
+}
 
 void mlir::enzyme::registerGenerateApplyPatternsPass() {
   PassRegistration<GenerateApplyPatternsPass>();

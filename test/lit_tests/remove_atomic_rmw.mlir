@@ -501,6 +501,65 @@ module {
 
 // -----
 
+// Non-entry block arguments with index >= func.getNumArguments() must not crash
+// getArgAttr, and in-range non-entry block arguments must not inherit entry
+// llvm.noalias attributes (here %b0 and %b1 alias %arg0 or %arg1).
+#map = affine_map<(d0) -> (d0)>
+module {
+// CHECK-LABEL: func.func @non_entry_block_arg_noalias
+// CHECK:         affine.parallel
+// CHECK:           enzyme.affine_atomic_rmw addf
+// CHECK:           enzyme.affine_atomic_rmw addf
+// CHECK:           enzyme.affine_atomic_rmw addf
+  func.func @non_entry_block_arg_noalias(
+      %arg0: memref<10xf32> {llvm.noalias},
+      %arg1: memref<10xf32> {llvm.noalias},
+      %cond: i1) {
+    cf.cond_br %cond, ^bb1(%arg0, %arg0, %arg1, %arg0 : memref<10xf32>, memref<10xf32>, memref<10xf32>, memref<10xf32>), ^bb1(%arg1, %arg1, %arg0, %arg1 : memref<10xf32>, memref<10xf32>, memref<10xf32>, memref<10xf32>)
+  ^bb1(%b0: memref<10xf32>, %b1: memref<10xf32>, %b2: memref<10xf32>, %b3: memref<10xf32>):
+    %cst = arith.constant 1.0 : f32
+    %c1 = arith.constant 1 : index
+    %w = "enzymexla.gpu_wrapper"(%c1, %c1, %c1, %c1, %c1, %c1) ({
+      affine.parallel (%i) = (0) to (10) {
+        %0 = enzyme.affine_atomic_rmw addf %cst, %b0, (#map) [%i] monotonic : (f32, memref<10xf32>) -> f32
+        %1 = enzyme.affine_atomic_rmw addf %cst, %b1, (#map) [%i] monotonic : (f32, memref<10xf32>) -> f32
+        %2 = enzyme.affine_atomic_rmw addf %cst, %b3, (#map) [%i] monotonic : (f32, memref<10xf32>) -> f32
+      }
+      "enzymexla.polygeist_yield"() : () -> ()
+    }) : (index, index, index, index, index, index) -> index
+    return
+  }
+}
+
+// -----
+
+// Trailing entry-block arguments of gpu.func (workgroup attributions) have
+// argNumber >= func.getNumArguments() and must not crash getArgAttr.
+#map = affine_map<(d0) -> (d0)>
+module {
+  gpu.module @mod {
+// CHECK-LABEL: gpu.func @gpu_func_workgroup_attribution
+// CHECK:         affine.parallel
+// CHECK:           enzyme.affine_atomic_rmw addf
+// CHECK:           enzyme.affine_atomic_rmw addf
+    gpu.func @gpu_func_workgroup_attribution(%arg0: memref<10xf32> {llvm.noalias})
+        workgroup(%smem: memref<10xf32, 3>) kernel {
+      %cst = arith.constant 1.0 : f32
+      %c1 = arith.constant 1 : index
+      %w = "enzymexla.gpu_wrapper"(%c1, %c1, %c1, %c1, %c1, %c1) ({
+        affine.parallel (%i) = (0) to (10) {
+          %0 = enzyme.affine_atomic_rmw addf %cst, %arg0, (#map) [%i] monotonic : (f32, memref<10xf32>) -> f32
+          %1 = enzyme.affine_atomic_rmw addf %cst, %smem, (#map) [%i] monotonic : (f32, memref<10xf32, 3>) -> f32
+        }
+        "enzymexla.polygeist_yield"() : () -> ()
+      }) : (index, index, index, index, index, index) -> index
+      gpu.return
+    }
+  }
+}
+
+// -----
+
 #map = affine_map<(d0) -> (d0)>
 module {
 // CHECK-LABEL:   func.func @affine(

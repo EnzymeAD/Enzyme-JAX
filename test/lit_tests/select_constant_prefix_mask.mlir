@@ -63,3 +63,38 @@ func.func @alternating(%a: tensor<4xf64>, %b: tensor<4xf64>) -> tensor<4xf64> {
 // CHECK-NEXT:   %0 = stablehlo.select %c, %arg0, %arg1 : tensor<4xi1>, tensor<4xf64>
 // CHECK-NEXT:   return %0 : tensor<4xf64>
 // CHECK-NEXT: }
+
+// -----
+
+// A broadcast of a prefix mask splits along the dimension the mask's own
+// split maps to.
+func.func @broadcast(%a: tensor<4x3x8xf32>, %b: tensor<4x3x8xf32>) -> tensor<4x3x8xf32> {
+  %m = stablehlo.constant dense<[false, false, false, true]> : tensor<4xi1>
+  %p = stablehlo.broadcast_in_dim %m, dims = [0] : (tensor<4xi1>) -> tensor<4x3x8xi1>
+  %r = stablehlo.select %p, %a, %b : tensor<4x3x8xi1>, tensor<4x3x8xf32>
+  return %r : tensor<4x3x8xf32>
+}
+
+// CHECK:  func.func @broadcast(%arg0: tensor<4x3x8xf32>, %arg1: tensor<4x3x8xf32>) -> tensor<4x3x8xf32> {
+// CHECK-NEXT:   %0 = stablehlo.slice %arg1 [0:3, 0:3, 0:8] : (tensor<4x3x8xf32>) -> tensor<3x3x8xf32>
+// CHECK-NEXT:   %1 = stablehlo.slice %arg0 [3:4, 0:3, 0:8] : (tensor<4x3x8xf32>) -> tensor<1x3x8xf32>
+// CHECK-NEXT:   %2 = stablehlo.concatenate %0, %1, dim = 0 : (tensor<3x3x8xf32>, tensor<1x3x8xf32>) -> tensor<4x3x8xf32>
+// CHECK-NEXT:   return %2 : tensor<4x3x8xf32>
+// CHECK-NEXT: }
+
+// -----
+
+// The broadcast may place the mask's dimension anywhere in the result.
+func.func @broadcast_inner(%a: tensor<2x6xf32>, %b: tensor<2x6xf32>) -> tensor<2x6xf32> {
+  %m = stablehlo.constant dense<[true, true, false, false, false, false]> : tensor<6xi1>
+  %p = stablehlo.broadcast_in_dim %m, dims = [1] : (tensor<6xi1>) -> tensor<2x6xi1>
+  %r = stablehlo.select %p, %a, %b : tensor<2x6xi1>, tensor<2x6xf32>
+  return %r : tensor<2x6xf32>
+}
+
+// CHECK:  func.func @broadcast_inner(%arg0: tensor<2x6xf32>, %arg1: tensor<2x6xf32>) -> tensor<2x6xf32> {
+// CHECK-NEXT:   %0 = stablehlo.slice %arg0 [0:2, 0:2] : (tensor<2x6xf32>) -> tensor<2x2xf32>
+// CHECK-NEXT:   %1 = stablehlo.slice %arg1 [0:2, 2:6] : (tensor<2x6xf32>) -> tensor<2x4xf32>
+// CHECK-NEXT:   %2 = stablehlo.concatenate %0, %1, dim = 1 : (tensor<2x2xf32>, tensor<2x4xf32>) -> tensor<2x6xf32>
+// CHECK-NEXT:   return %2 : tensor<2x6xf32>
+// CHECK-NEXT: }

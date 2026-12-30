@@ -1,4 +1,4 @@
-// RUN: env POLYGEIST_GPU_KERNEL_BLOCK_SIZE=128 enzymexlamlir-opt %s --split-input-file --verify-diagnostics --pass-pipeline="builtin.module(convert-parallel-to-gpu1)" | FileCheck %s
+// RUN: enzymexlamlir-opt %s --split-input-file --verify-diagnostics --pass-pipeline="builtin.module(convert-parallel-to-gpu1{block-size=128})" | FileCheck %s
 
 // The requested block size cannot split a parallel op with more than three
 // dynamic dimensions, and this op offers no fallback: its shape is not the

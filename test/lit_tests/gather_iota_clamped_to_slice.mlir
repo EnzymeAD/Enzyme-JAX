@@ -57,7 +57,7 @@ func.func @strided(%x: tensor<16xf64>) -> tensor<4xf64> {
 }
 
 // CHECK:  func.func @strided(%arg0: tensor<16xf64>) -> tensor<4xf64> {
-// CHECK-NEXT:   %0 = stablehlo.slice %arg0 [0:8:2] : (tensor<16xf64>) -> tensor<4xf64>
+// CHECK-NEXT:   %0 = stablehlo.slice %arg0 [0:7:2] : (tensor<16xf64>) -> tensor<4xf64>
 // CHECK-NEXT:   return %0 : tensor<4xf64>
 // CHECK-NEXT: }
 

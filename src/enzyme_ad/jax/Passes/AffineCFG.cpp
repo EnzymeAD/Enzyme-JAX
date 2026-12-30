@@ -6,6 +6,7 @@
 #include "mlir/Dialect/Affine/Analysis/Utils.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -20,7 +21,9 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "src/enzyme_ad/jax/Passes/AffineUtils.h"
+#include "src/enzyme_ad/jax/Passes/AssumedBounds.h"
 #include "src/enzyme_ad/jax/Passes/Passes.h"
+#include "llvm/ADT/PointerUnion.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/Support/Debug.h"
 
@@ -29,9 +32,11 @@
 
 #include <deque>
 #include <isl/aff.h>
+#include <isl/id.h>
 #include <isl/set.h>
 #include <isl/val.h>
 #include <numeric>
+#include <utility>
 
 #define DEBUG_TYPE "affine-cfg"
 
@@ -47,9 +52,52 @@ using namespace mlir::arith;
 using namespace mlir::affine;
 using namespace mlir::enzyme;
 
+// How many of the low bits of `v` are known to be zero: those a shift left,
+// or a multiply, by a constant clears, seen through the casts between.
+static unsigned knownTrailingZeros(Value v) {
+  APInt cst;
+  if (matchPattern(v, m_ConstantInt(&cst)))
+    return cst.countr_zero();
+  Operation *def = v.getDefiningOp();
+  if (!def)
+    return 0;
+  if (isa<ExtUIOp, ExtSIOp, IndexCastOp, IndexCastUIOp>(def))
+    return knownTrailingZeros(def->getOperand(0));
+  unsigned width =
+      v.getType().isIndex() ? 64 : v.getType().getIntOrFloatBitWidth();
+  if (auto trunc = dyn_cast<TruncIOp>(def))
+    return std::min(knownTrailingZeros(trunc.getIn()), width);
+  if (auto shl = dyn_cast<ShLIOp>(def)) {
+    APInt amount;
+    if (!matchPattern(shl.getRhs(), m_ConstantInt(&amount)) ||
+        amount.uge(width))
+      return 0;
+    return std::min<unsigned>(
+        knownTrailingZeros(shl.getLhs()) + amount.getZExtValue(), width);
+  }
+  if (auto mul = dyn_cast<MulIOp>(def))
+    return std::min(knownTrailingZeros(mul.getLhs()) +
+                        knownTrailingZeros(mul.getRhs()),
+                    width);
+  return 0;
+}
+
+// An or that adds: imported as one, or setting with a constant only bits the
+// other operand is known to leave zero, as `(e << 2) | k` with k < 4 does.
 bool isDisjoint(Value v) {
-  if (auto op = v.getDefiningOp()) {
-    return op->hasAttr("isDisjoint");
+  Operation *op = v.getDefiningOp();
+  if (!op)
+    return false;
+  if (op->hasAttr("isDisjoint"))
+    return true;
+  auto orOp = dyn_cast<OrIOp>(op);
+  if (!orOp)
+    return false;
+  for (unsigned i = 0; i < 2; ++i) {
+    APInt cst;
+    if (matchPattern(orOp->getOperand(1 - i), m_ConstantInt(&cst)) &&
+        cst.getActiveBits() <= knownTrailingZeros(orOp->getOperand(i)))
+      return true;
   }
   return false;
 }
@@ -63,6 +111,49 @@ enum class LoweredDiv { None, FloorDiv, CeilDiv, Mod };
 static bool isConstantInt(Value v, int64_t c) {
   APInt cst;
   return matchPattern(v, m_ConstantInt(&cst)) && cst.getSExtValue() == c;
+}
+
+// Adds `scale * v` to `terms` and `constant`, reading through addi, subi and
+// multiplications by a constant; anything else is a term of its own.
+static void addLinearTerms(Value v, int64_t scale,
+                           llvm::SmallDenseMap<Value, int64_t> &terms,
+                           int64_t &constant) {
+  APInt cst;
+  if (matchPattern(v, m_ConstantInt(&cst))) {
+    constant += scale * cst.getSExtValue();
+    return;
+  }
+  if (auto add = v.getDefiningOp<AddIOp>()) {
+    addLinearTerms(add.getLhs(), scale, terms, constant);
+    addLinearTerms(add.getRhs(), scale, terms, constant);
+    return;
+  }
+  if (auto sub = v.getDefiningOp<SubIOp>()) {
+    addLinearTerms(sub.getLhs(), scale, terms, constant);
+    addLinearTerms(sub.getRhs(), -scale, terms, constant);
+    return;
+  }
+  if (auto mul = v.getDefiningOp<MulIOp>()) {
+    for (unsigned i = 0; i < 2; ++i)
+      if (matchPattern(mul->getOperand(i), m_ConstantInt(&cst))) {
+        addLinearTerms(mul->getOperand(1 - i), scale * cst.getSExtValue(),
+                       terms, constant);
+        return;
+      }
+  }
+  terms[v] += scale;
+}
+
+// Whether `v` computes `sign * x + c`. The expansion writes the arms of a
+// lowered division as `-1 - x` or `x - 1`, but a canonicalization after it
+// folds them into x's own arithmetic: with x = 1 - c, `-1 - x` is `c - 2`.
+static bool isLinearIn(Value v, Value x, int64_t sign, int64_t c) {
+  llvm::SmallDenseMap<Value, int64_t> terms;
+  int64_t constant = 0;
+  addLinearTerms(v, 1, terms, constant);
+  addLinearTerms(x, -sign, terms, constant);
+  return constant == c &&
+         llvm::all_of(terms, [](auto &term) { return term.second == 0; });
 }
 
 static LoweredDiv matchLoweredDiv(Value v, Value &lhs, Value &rhs) {
@@ -92,35 +183,37 @@ static LoweredDiv matchLoweredDiv(Value v, Value &lhs, Value &rhs) {
       return LoweredDiv::None;
     auto dividend = quotient.getLhs().getDefiningOp<SelectOp>();
     if (!dividend || dividend.getCondition() != cmp.getResult() ||
-        dividend.getFalseValue() != x)
-      return LoweredDiv::None;
-    auto negated = dividend.getTrueValue().getDefiningOp<SubIOp>();
-    if (!negated || !isConstantInt(negated.getLhs(), -1) ||
-        negated.getRhs() != x)
+        dividend.getFalseValue() != x ||
+        !isLinearIn(dividend.getTrueValue(), x, -1, -1))
       return LoweredDiv::None;
     lhs = x;
     rhs = quotient.getRhs();
     return LoweredDiv::FloorDiv;
   }
   if (cmp.getPredicate() == CmpIPredicate::sle) {
-    // x ceildiv c: select(x <= 0, 0 - ((0 - x) divsi c), (x - 1) divsi c + 1).
-    auto negatedQuotient = sel.getTrueValue().getDefiningOp<SubIOp>();
+    // x ceildiv c:
+    //   new: select(x <= 0, x divsi c, (x - 1) divsi c + 1)
+    //   old: select(x <= 0, 0 - ((0 - x) divsi c), (x - 1) divsi c + 1)
     auto incrementedQuotient = sel.getFalseValue().getDefiningOp<AddIOp>();
-    if (!negatedQuotient || !incrementedQuotient ||
-        !isConstantInt(negatedQuotient.getLhs(), 0) ||
-        !isConstantInt(incrementedQuotient.getRhs(), 1))
+    if (!incrementedQuotient || !isConstantInt(incrementedQuotient.getRhs(), 1))
       return LoweredDiv::None;
-    auto quotient = negatedQuotient.getRhs().getDefiningOp<DivSIOp>();
+    DivSIOp quotient;
+    int64_t negSign = 1;
+    if (auto directQuotient = sel.getTrueValue().getDefiningOp<DivSIOp>()) {
+      quotient = directQuotient;
+      negSign = 1;
+    } else if (auto negatedQuotient =
+                   sel.getTrueValue().getDefiningOp<SubIOp>();
+               negatedQuotient && isConstantInt(negatedQuotient.getLhs(), 0)) {
+      quotient = negatedQuotient.getRhs().getDefiningOp<DivSIOp>();
+      negSign = -1;
+    }
     if (!quotient || incrementedQuotient.getLhs() != quotient.getResult())
       return LoweredDiv::None;
     auto dividend = quotient.getLhs().getDefiningOp<SelectOp>();
-    if (!dividend || dividend.getCondition() != cmp.getResult())
-      return LoweredDiv::None;
-    auto negated = dividend.getTrueValue().getDefiningOp<SubIOp>();
-    auto decremented = dividend.getFalseValue().getDefiningOp<SubIOp>();
-    if (!negated || !decremented || !isConstantInt(negated.getLhs(), 0) ||
-        negated.getRhs() != x || decremented.getLhs() != x ||
-        !isConstantInt(decremented.getRhs(), 1))
+    if (!dividend || dividend.getCondition() != cmp.getResult() ||
+        !isLinearIn(dividend.getTrueValue(), x, negSign, 0) ||
+        !isLinearIn(dividend.getFalseValue(), x, 1, -1))
       return LoweredDiv::None;
     lhs = x;
     rhs = quotient.getRhs();
@@ -148,6 +241,10 @@ static bool isLoweredDivSelect(SelectOp sel) {
     }
   }
   return false;
+}
+
+bool mlir::matchLoweredDivSelect(Value v, Value &lhs, Value &rhs) {
+  return matchLoweredDiv(v, lhs, rhs) != LoweredDiv::None;
 }
 
 static AffineExpr applyLoweredDiv(LoweredDiv kind, AffineExpr lhs,
@@ -185,8 +282,19 @@ static void preserveDiscardableAttributes(Operation *newOp, Operation *oldOp) {
   }
 }
 
-bool isValidSymbolInt(Value value, bool recur, Region *scope);
-bool isValidSymbolInt(Operation *defOp, bool recur, Region *scope) {
+static bool isValidSymbolInt(Value value, bool recur, Region *scope,
+                             llvm::SmallDenseMap<Value, bool> &memo);
+
+static bool allValidSymbols(ValueRange values, bool recur, Region *scope,
+                            llvm::SmallDenseMap<Value, bool> &memo) {
+  for (Value v : values)
+    if (!isValidSymbolInt(v, recur, scope, memo))
+      return false;
+  return true;
+}
+
+static bool isValidSymbolInt(Operation *defOp, bool recur, Region *scope,
+                             llvm::SmallDenseMap<Value, bool> &memo) {
   Attribute operandCst;
   if (matchPattern(defOp, m_Constant(&operandCst)))
     return true;
@@ -198,43 +306,36 @@ bool isValidSymbolInt(Operation *defOp, bool recur, Region *scope) {
     // composableSymbol's question, not this one.
     if (defOp->getNumRegions() == 0 && defOp->getNumOperands() != 0 &&
         isMemoryEffectFree(defOp) &&
-        llvm::all_of(defOp->getOperands(), [&](Value v) {
-          return isValidSymbolInt(v, recur, scope);
-        }))
+        allValidSymbols(defOp->getOperands(), recur, scope, memo))
       return true;
     // A conditional whose regions yield valid symbols produces one: the value
     // is select(cond, thenYield, elseYield) regardless of what else the regions
     // do.  Materializing that is AffineApplyNormalizer::fix's job -- see the
     // scf.if case there -- so a side-effecting body is no obstacle here.
     if (auto ifOp = dyn_cast<scf::IfOp>(defOp)) {
-      if (isValidSymbolInt(ifOp.getCondition(), recur, scope)) {
-        if (llvm::all_of(
-                ifOp.thenBlock()->getTerminator()->getOperands(),
-                [&](Value v) { return isValidSymbolInt(v, recur, scope); }) &&
-            llvm::all_of(
-                ifOp.elseBlock()->getTerminator()->getOperands(),
-                [&](Value v) { return isValidSymbolInt(v, recur, scope); }))
-          return true;
-      }
+      if (!ifOp.getElseRegion().empty() &&
+          isValidSymbolInt(ifOp.getCondition(), recur, scope, memo) &&
+          allValidSymbols(ifOp.thenBlock()->getTerminator()->getOperands(),
+                          recur, scope, memo) &&
+          allValidSymbols(ifOp.elseBlock()->getTerminator()->getOperands(),
+                          recur, scope, memo))
+        return true;
     }
     if (auto ifOp = dyn_cast<affine::AffineIfOp>(defOp)) {
-      if (llvm::all_of(ifOp.getOperands(), [&](Value o) {
-            return isValidSymbolInt(o, recur, scope);
-          }))
-        if (llvm::all_of(
-                ifOp.getThenBlock()->getTerminator()->getOperands(),
-                [&](Value v) { return isValidSymbolInt(v, recur, scope); }) &&
-            llvm::all_of(
-                ifOp.getElseBlock()->getTerminator()->getOperands(),
-                [&](Value v) { return isValidSymbolInt(v, recur, scope); }))
-          return true;
+      if (ifOp.hasElse() &&
+          allValidSymbols(ifOp.getOperands(), recur, scope, memo) &&
+          allValidSymbols(ifOp.getThenBlock()->getTerminator()->getOperands(),
+                          recur, scope, memo) &&
+          allValidSymbols(ifOp.getElseBlock()->getTerminator()->getOperands(),
+                          recur, scope, memo))
+        return true;
     }
   }
   return false;
 }
 
-// isValidSymbol, even if not index
-bool isValidSymbolInt(Value value, bool recur, Region *scope) {
+static bool isValidSymbolInt(Value value, bool recur, Region *scope,
+                             llvm::SmallDenseMap<Value, bool> &memo) {
   // Check that the value is a top level value, reimplemented from
   // affine::isTopLevelValue to check ancestry.
   assert(scope);
@@ -246,13 +347,28 @@ bool isValidSymbolInt(Value value, bool recur, Region *scope) {
       return true;
   }
 
-  if (auto *defOp = value.getDefiningOp()) {
-    if (isValidSymbolInt(defOp, recur, scope))
-      return true;
-    return affine::isValidSymbol(value, scope);
-  }
+  auto [it, inserted] = memo.try_emplace(value, false);
+  if (!inserted)
+    return it->second;
 
-  return false;
+  bool valid = false;
+  if (auto *defOp = value.getDefiningOp()) {
+    valid = isValidSymbolInt(defOp, recur, scope, memo) ||
+            affine::isValidSymbol(value, scope);
+  }
+  memo[value] = valid;
+  return valid;
+}
+
+bool isValidSymbolInt(Operation *defOp, bool recur, Region *scope) {
+  llvm::SmallDenseMap<Value, bool> memo;
+  return isValidSymbolInt(defOp, recur, scope, memo);
+}
+
+// isValidSymbol, even if not index
+bool isValidSymbolInt(Value value, bool recur, Region *scope) {
+  llvm::SmallDenseMap<Value, bool> memo;
+  return isValidSymbolInt(value, recur, scope, memo);
 }
 
 struct AffineApplyNormalizer {
@@ -266,7 +382,8 @@ struct AffineApplyNormalizer {
   /// definition has no affine form stays the symbol it is.
   static std::optional<AffineApplyNormalizer>
   Create(AffineMap map, ArrayRef<Value> operands, PatternRewriter *rewriter,
-         DominanceInfo *DI, Region *scope, bool throughSymbols = false);
+         DominanceInfo *DI, Region *scope, bool throughSymbols = false,
+         const DenseSet<Value> *opaqueValues = nullptr);
 
   /// Returns the AffineMap resulting from normalization.
   AffineMap getAffineMap() { return affineMap; }
@@ -280,7 +397,8 @@ struct AffineApplyNormalizer {
 private:
   AffineApplyNormalizer(AffineMap map, ArrayRef<Value> operands,
                         PatternRewriter *rewriter, DominanceInfo *DI,
-                        Region *scope, bool throughSymbols);
+                        Region *scope, bool throughSymbols,
+                        const DenseSet<Value> *opaqueValues);
 
   /// Helper function to insert `v` into the coordinate system of the current
   /// AffineApplyNormalizer. Returns the AffineDimExpr with the corresponding
@@ -314,6 +432,16 @@ static bool shiftScale(Value amount, int64_t &scale) {
   return true;
 }
 
+// Whether `rhs` is acceptable as an affine divisor: non-constant symbols or
+// strictly positive constants (`AffineExpr::floorDiv`/`%` require rhs > 0).
+static Value peelCasts(Value v, const DenseSet<Value> *opaqueValues = nullptr);
+
+static bool positiveDivisorOK(Value rhs) {
+  APInt c;
+  return !matchPattern(peelCasts(rhs), m_ConstantInt(&c)) ||
+         (c.isStrictlyPositive() && c.isSignedIntN(64));
+}
+
 // Whether `op` is a shift this can say as a power of two. Anything else is not
 // a shift and has nothing to answer for.
 static bool shiftScaleOK(Operation *op) {
@@ -334,9 +462,13 @@ static bool isAffineForArg(Value val) {
 // The value under the casts and extensions the normalizer reads through. A
 // sign-extended i1 is not read through: true becomes -1, so the extension is
 // the value.
-static Value peelCasts(Value v) {
+static Value peelCasts(Value v, const DenseSet<Value> *opaqueValues) {
   while (true) {
+    if (opaqueValues && opaqueValues->contains(v))
+      break;
     if (auto idx = v.getDefiningOp<IndexCastOp>()) {
+      if (idx.getIn().getType().isInteger(1))
+        break;
       v = idx.getIn();
       continue;
     }
@@ -373,7 +505,15 @@ static bool composableSymbol(Value v, Region *scope) {
     return isDisjoint(v);
   if (isa<DivSIOp, DivUIOp, RemSIOp, RemUIOp>(op))
     return isValidIndex(op->getOperand(0), scope) &&
-           isValidSymbolInt(op->getOperand(1), /*recur*/ true, scope);
+           isValidSymbolInt(op->getOperand(1), /*recur*/ true, scope) &&
+           positiveDivisorOK(op->getOperand(1));
+  {
+    Value lhs, rhs;
+    if (matchLoweredDiv(v, lhs, rhs) != LoweredDiv::None)
+      return isValidIndex(lhs, scope) &&
+             isValidSymbolInt(rhs, /*recur*/ true, scope) &&
+             positiveDivisorOK(rhs);
+  }
   if (isa<MulIOp, ShLIOp, ShRUIOp>(op))
     return (op->getOperand(1).getDefiningOp<ConstantIntOp>() ||
             op->getOperand(1).getDefiningOp<ConstantIndexOp>()) &&
@@ -381,25 +521,43 @@ static bool composableSymbol(Value v, Region *scope) {
   return false;
 }
 
+bool isTrivialAffineSymbol(Value v, Region *scope) {
+  Value inner = peelCasts(v);
+  if (matchPattern(inner, m_Constant()))
+    return true;
+  return isValidSymbolInt(v, /*recur*/ true, scope) &&
+         !isa_and_nonnull<affine::AffineApplyOp>(inner.getDefiningOp()) &&
+         !composableSymbol(inner, scope);
+}
+
 // With `throughSymbols`, a valid symbol is still composed through when it is a
 // cast of another value or arithmetic with an affine form; only a value whose
 // definition has neither stays the symbol it is.
-static bool keptAsSymbol(Value v, Region *scope, bool throughSymbols) {
+static bool keptAsSymbol(Value v, Region *scope, bool throughSymbols,
+                         const DenseSet<Value> *opaqueValues = nullptr) {
+  if (opaqueValues && opaqueValues->contains(v))
+    return true;
   if (!isValidSymbolInt(v, /*recur*/ false, scope))
     return false;
   if (!throughSymbols)
     return true;
-  Value inner = peelCasts(v);
+  Value inner = peelCasts(v, opaqueValues);
+  if (opaqueValues && opaqueValues->contains(inner))
+    return false;
   return inner == v && !composableSymbol(inner, scope);
 }
 
 static bool legalCondition(Value en, bool dim, Region *scope,
-                           bool throughSymbols) {
+                           bool throughSymbols,
+                           const DenseSet<Value> *opaqueValues = nullptr) {
+  if (opaqueValues && opaqueValues->contains(en))
+    return false;
+
   if (en.getDefiningOp<affine::AffineApplyOp>())
     return true;
 
   if (throughSymbols && isValidSymbolInt(en, /*recur*/ false, scope) &&
-      !keptAsSymbol(en, scope, throughSymbols))
+      !keptAsSymbol(en, scope, throughSymbols, opaqueValues))
     return true;
 
   if (!dim && !isValidSymbolInt(en, /*recur*/ false, scope)) {
@@ -409,19 +567,29 @@ static bool legalCondition(Value en, bool dim, Region *scope,
     }
   }
 
-  bool kept = keptAsSymbol(en, scope, throughSymbols);
+  bool kept = keptAsSymbol(en, scope, throughSymbols, opaqueValues);
 
-  while (auto ic = en.getDefiningOp<IndexCastOp>())
+  while (auto ic = en.getDefiningOp<IndexCastOp>()) {
     en = ic.getIn();
+    if (opaqueValues && opaqueValues->contains(en))
+      return false;
+  }
 
-  while (auto ic = en.getDefiningOp<IndexCastUIOp>())
+  while (auto ic = en.getDefiningOp<IndexCastUIOp>()) {
     en = ic.getIn();
+    if (opaqueValues && opaqueValues->contains(en))
+      return false;
+  }
 
   APInt intValue;
   if ((en.getDefiningOp<AddIOp>() || en.getDefiningOp<SubIOp>() ||
        en.getDefiningOp<MulIOp>() || en.getDefiningOp<RemUIOp>() ||
        en.getDefiningOp<RemSIOp>() || en.getDefiningOp<ShLIOp>()) &&
-      matchPattern(en.getDefiningOp()->getOperand(1), m_ConstantInt(&intValue)))
+      matchPattern(en.getDefiningOp()->getOperand(1),
+                   m_ConstantInt(&intValue)) &&
+      shiftScaleOK(en.getDefiningOp()) &&
+      (!isa<RemUIOp, RemSIOp>(en.getDefiningOp()) ||
+       positiveDivisorOK(en.getDefiningOp()->getOperand(1))))
     return true;
 
   if (auto orOp = en.getDefiningOp<OrIOp>()) {
@@ -492,11 +660,10 @@ bool isNonTopLevelPureSymbol(Value value) {
 /// extra API calls for such uses, which haven't popped up until now) and the
 /// benefit potentially big: simpler and more maintainable code for a
 /// non-trivial, recursive, procedure.
-AffineApplyNormalizer::AffineApplyNormalizer(AffineMap map,
-                                             ArrayRef<Value> operands,
-                                             PatternRewriter *rewriter,
-                                             DominanceInfo *DI, Region *scope,
-                                             bool throughSymbols) {
+AffineApplyNormalizer::AffineApplyNormalizer(
+    AffineMap map, ArrayRef<Value> operands, PatternRewriter *rewriter,
+    DominanceInfo *DI, Region *scope, bool throughSymbols,
+    const DenseSet<Value> *opaqueValues) {
   assert(map.getNumInputs() == operands.size() &&
          "number of operands does not match the number of map inputs");
 
@@ -681,7 +848,7 @@ AffineApplyNormalizer::AffineApplyNormalizer(AffineMap map,
     }
     opsTodos.pop_back();
     if (!front)
-      op->dump();
+      llvm::errs() << *op << "\n";
     assert(front);
     if (condIf) {
       // ops now holds the legalized condition and arms: replaceOp rewrote the
@@ -779,70 +946,69 @@ AffineApplyNormalizer::AffineApplyNormalizer(AffineMap map,
   // 2. Compose affine::AffineApplyOps and dispatch dims or symbols.
   for (unsigned i = 0, e = todoOperands.size(); i < e; ++i) {
     auto t = todoOperands[i];
-    auto decast = peelCasts(t);
+    auto decast = peelCasts(t, opaqueValues);
 
-    if (!keptAsSymbol(t, scope, throughSymbols)) {
+    if (!keptAsSymbol(t, scope, throughSymbols, opaqueValues)) {
       t = decast;
     }
 
+    bool isOpaque = opaqueValues && (opaqueValues->contains(t) ||
+                                     opaqueValues->contains(decast));
     Value loweredLhs, loweredRhs;
-    LoweredDiv lowered = matchLoweredDiv(t, loweredLhs, loweredRhs);
+    LoweredDiv lowered = isOpaque ? LoweredDiv::None
+                                  : matchLoweredDiv(t, loweredLhs, loweredRhs);
 
     // Only promote one at a time, lest we end up with two dimensions
     // multiplying each other.
 
-    if (((!keptAsSymbol(t, scope, throughSymbols) &&
-          (t.getDefiningOp<AddIOp>() || t.getDefiningOp<SubIOp>() ||
-           (t.getDefiningOp<OrIOp>() && isDisjoint(t)) ||
-           (t.getDefiningOp<MulIOp>() &&
-            ((isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
-              isValidSymbolInt(t.getDefiningOp()->getOperand(1), /*recur*/ true,
-                               scope)) ||
-             (isValidIndex(t.getDefiningOp()->getOperand(1), scope) &&
-              isValidSymbolInt(t.getDefiningOp()->getOperand(0), /*recur*/ true,
-                               scope))) &&
-            !(fix(t.getDefiningOp()->getOperand(0), false) &&
-              fix(t.getDefiningOp()->getOperand(1), false))
+    if (!isOpaque &&
+        (((!keptAsSymbol(t, scope, throughSymbols, opaqueValues) &&
+           (t.getDefiningOp<AddIOp>() || t.getDefiningOp<SubIOp>() ||
+            (t.getDefiningOp<OrIOp>() && isDisjoint(t)) ||
+            (t.getDefiningOp<MulIOp>() &&
+             ((isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
+               isValidSymbolInt(t.getDefiningOp()->getOperand(1),
+                                /*recur*/ true, scope)) ||
+              (isValidIndex(t.getDefiningOp()->getOperand(1), scope) &&
+               isValidSymbolInt(t.getDefiningOp()->getOperand(0),
+                                /*recur*/ true, scope))) &&
+             !(fix(t.getDefiningOp()->getOperand(0), false) &&
+               fix(t.getDefiningOp()->getOperand(1), false))
 
-                ) ||
-           ((t.getDefiningOp<DivUIOp>() || t.getDefiningOp<DivSIOp>()) &&
-            (isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
+                 ) ||
+            ((t.getDefiningOp<DivUIOp>() || t.getDefiningOp<DivSIOp>()) &&
+             (isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
+              isValidSymbolInt(t.getDefiningOp()->getOperand(1), /*recur*/ true,
+                               scope) &&
+              positiveDivisorOK(t.getDefiningOp()->getOperand(1))) &&
+             (!(fix(t.getDefiningOp()->getOperand(0), false) &&
+                fix(t.getDefiningOp()->getOperand(1), false)))) ||
+            (isa_and_nonnull<DivSIOp, DivUIOp, RemSIOp, RemUIOp>(
+                 t.getDefiningOp()) &&
+             isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
              isValidSymbolInt(t.getDefiningOp()->getOperand(1), /*recur*/ true,
-                              scope)) &&
-            (!(fix(t.getDefiningOp()->getOperand(0), false) &&
-               fix(t.getDefiningOp()->getOperand(1), false)))) ||
-           (t.getDefiningOp<DivSIOp>() &&
-            (isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
-             isValidSymbolInt(t.getDefiningOp()->getOperand(1), /*recur*/ true,
-                              scope))) ||
-           (t.getDefiningOp<DivUIOp>() &&
-            (isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
-             isValidSymbolInt(t.getDefiningOp()->getOperand(1), /*recur*/ true,
-                              scope))) ||
-           (t.getDefiningOp<RemUIOp>() &&
-            (isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
-             isValidSymbolInt(t.getDefiningOp()->getOperand(1), /*recur*/ true,
-                              scope))) ||
-           (t.getDefiningOp<RemSIOp>() &&
-            (isValidIndex(t.getDefiningOp()->getOperand(0), scope) &&
-             isValidSymbolInt(t.getDefiningOp()->getOperand(1), /*recur*/ true,
-                              scope))) ||
-           (lowered != LoweredDiv::None && isValidIndex(loweredLhs, scope) &&
-            isValidSymbolInt(loweredRhs, /*recur*/ true, scope)) ||
-           t.getDefiningOp<ConstantIntOp>() ||
-           t.getDefiningOp<ConstantIndexOp>())) ||
-         ((decast.getDefiningOp<AddIOp>() || decast.getDefiningOp<SubIOp>() ||
-           (decast.getDefiningOp<OrIOp>() && isDisjoint(decast)) ||
-           decast.getDefiningOp<MulIOp>() || decast.getDefiningOp<RemUIOp>() ||
-           decast.getDefiningOp<RemSIOp>() || decast.getDefiningOp<ShRUIOp>() ||
-           decast.getDefiningOp<ShLIOp>()) &&
-          (decast.getDefiningOp()
-               ->getOperand(1)
-               .getDefiningOp<ConstantIntOp>() ||
-           decast.getDefiningOp()
-               ->getOperand(1)
-               .getDefiningOp<ConstantIndexOp>()) &&
-          shiftScaleOK(decast.getDefiningOp())))) {
+                              scope) &&
+             positiveDivisorOK(t.getDefiningOp()->getOperand(1))) ||
+            (lowered != LoweredDiv::None && isValidIndex(loweredLhs, scope) &&
+             isValidSymbolInt(loweredRhs, /*recur*/ true, scope) &&
+             positiveDivisorOK(loweredRhs)) ||
+            t.getDefiningOp<ConstantIntOp>() ||
+            t.getDefiningOp<ConstantIndexOp>())) ||
+          ((decast.getDefiningOp<AddIOp>() || decast.getDefiningOp<SubIOp>() ||
+            (decast.getDefiningOp<OrIOp>() && isDisjoint(decast)) ||
+            decast.getDefiningOp<MulIOp>() || decast.getDefiningOp<RemUIOp>() ||
+            decast.getDefiningOp<RemSIOp>() ||
+            decast.getDefiningOp<ShRUIOp>() ||
+            decast.getDefiningOp<ShLIOp>()) &&
+           (decast.getDefiningOp()
+                ->getOperand(1)
+                .getDefiningOp<ConstantIntOp>() ||
+            decast.getDefiningOp()
+                ->getOperand(1)
+                .getDefiningOp<ConstantIndexOp>()) &&
+           shiftScaleOK(decast.getDefiningOp()) &&
+           (!isa<RemUIOp, RemSIOp>(decast.getDefiningOp()) ||
+            positiveDivisorOK(decast.getDefiningOp()->getOperand(1))))))) {
       t = decast;
       LLVM_DEBUG(llvm::dbgs() << " Replacing: " << t << "\n");
 
@@ -1065,7 +1231,8 @@ AffineApplyNormalizer::AffineApplyNormalizer(AffineMap map,
       else
         dimReplacements.push_back(affineApplyMap.getResult(0));
     } else {
-      if (!isValidSymbolInt(t, /*recur*/ false, scope)) {
+      if (!isValidSymbolInt(t, /*recur*/ false, scope) &&
+          !(!rewriter && isOpaque)) {
         Value orig = t;
         if (t.getDefiningOp()) {
           if ((t = fix(t, false))) {
@@ -1140,9 +1307,10 @@ AffineApplyNormalizer::AffineApplyNormalizer(AffineMap map,
 std::optional<AffineApplyNormalizer>
 AffineApplyNormalizer::Create(AffineMap map, ArrayRef<Value> operands,
                               PatternRewriter *rewriter, DominanceInfo *DI,
-                              Region *scope, bool throughSymbols) {
+                              Region *scope, bool throughSymbols,
+                              const DenseSet<Value> *opaqueValues) {
   AffineApplyNormalizer normalizer(map, operands, rewriter, DI, scope,
-                                   throughSymbols);
+                                   throughSymbols, opaqueValues);
   if (!normalizer.legalized)
     return std::nullopt;
   return normalizer;
@@ -1165,9 +1333,10 @@ AffineDimExpr AffineApplyNormalizer::renumberOneDim(Value v) {
 [[nodiscard]] static bool
 composeAffineMapAndOperands(AffineMap *map, SmallVectorImpl<Value> *operands,
                             PatternRewriter *rewriter, DominanceInfo *DI,
-                            Region *scope, bool throughSymbols = false) {
-  auto normalizer = AffineApplyNormalizer::Create(*map, *operands, rewriter, DI,
-                                                  scope, throughSymbols);
+                            Region *scope, bool throughSymbols = false,
+                            const DenseSet<Value> *opaqueValues = nullptr) {
+  auto normalizer = AffineApplyNormalizer::Create(
+      *map, *operands, rewriter, DI, scope, throughSymbols, opaqueValues);
   if (!normalizer)
     return false;
   auto normalizedMap = normalizer->getAffineMap();
@@ -1181,11 +1350,13 @@ composeAffineMapAndOperands(AffineMap *map, SmallVectorImpl<Value> *operands,
 }
 
 bool need(AffineMap *map, SmallVectorImpl<Value> *operands, Region *scope,
-          bool throughSymbols = false) {
+          bool throughSymbols = false,
+          const DenseSet<Value> *opaqueValues = nullptr) {
   assert(map->getNumInputs() == operands->size());
   for (size_t i = 0; i < map->getNumInputs(); ++i) {
     auto v = (*operands)[i];
-    if (legalCondition(v, i < map->getNumDims(), scope, throughSymbols))
+    if (legalCondition(v, i < map->getNumDims(), scope, throughSymbols,
+                       opaqueValues))
       return true;
   }
   return false;
@@ -1216,7 +1387,8 @@ static Value castToIndex(OpBuilder &b, Location loc, Value v) {
     PatternRewriter *builder, AffineMap *map, SmallVectorImpl<Value> *operands,
     DominanceInfo *DI, Region *scope,
     SmallVectorImpl<Operation *> *insertedOps = nullptr,
-    bool throughSymbols = false) {
+    bool throughSymbols = false,
+    const DenseSet<Value> *opaqueValues = nullptr) {
   IRMapping indexMap;
   if (builder)
     for (auto op : *operands) {
@@ -1240,9 +1412,9 @@ static Value castToIndex(OpBuilder &b, Location loc, Value v) {
       }
     }
   assert(map->getNumInputs() == operands->size());
-  while (need(map, operands, scope, throughSymbols)) {
+  while (need(map, operands, scope, throughSymbols, opaqueValues)) {
     if (!composeAffineMapAndOperands(map, operands, builder, DI, scope,
-                                     throughSymbols))
+                                     throughSymbols, opaqueValues))
       return false;
     assert(map->getNumInputs() == operands->size());
   }
@@ -1306,11 +1478,12 @@ void fully2ComposeAffineMapAndOperands(
 
 bool fully2ComposeAffineMapAndOperands(AffineMap *map,
                                        SmallVectorImpl<Value> *operands,
-                                       Region *scope, bool throughSymbols) {
+                                       Region *scope, bool throughSymbols,
+                                       const DenseSet<Value> *opaqueValues) {
   return fully2ComposeAffineMapAndOperands(/*builder=*/nullptr, map, operands,
                                            /*DI=*/nullptr, scope,
                                            /*insertedOps=*/nullptr,
-                                           throughSymbols);
+                                           throughSymbols, opaqueValues);
 }
 
 void fully2ComposeIntegerSetAndOperands(
@@ -1579,7 +1752,7 @@ struct CanonicalizeAffineApply
     map = removeDuplicateExprs(map);
     map = recreateExpr(map);
 
-    if (map == prevMap)
+    if (map == prevMap && llvm::equal(mapOperands, affineOp.getMapOperands()))
       return failure();
 
     rewriter.replaceOpWithNewOp<affine::AffineApplyOp>(affineOp, map,
@@ -1635,76 +1808,114 @@ mapOperands); return success();
 };
 */
 
-bool isValidIndex(Value val, Region *scope) {
+static bool definedOutside(Value v, Operation *op) {
+  return !op->isAncestor(v.getParentBlock()->getParentOp());
+}
+
+// Creates an integer or index constant with signed value `val`, sign-extending
+// to integer types wider than 64 bits.
+static Value createIntOrIndexConstant(PatternRewriter &rewriter, Location loc,
+                                      Type ty, int64_t val) {
+  if (isa<IndexType>(ty))
+    return arith::ConstantIndexOp::create(rewriter, loc, val);
+  APInt ap(cast<IntegerType>(ty).getWidth(), static_cast<uint64_t>(val),
+           /*isSigned=*/true);
+  return arith::ConstantIntOp::create(rewriter, loc, ty, ap);
+}
+
+// Memo tables for a single `isValidIndex` query and its symbol subqueries.
+struct IndexValidityMemo {
+  llvm::SmallDenseMap<Value, bool> indexValid;
+  llvm::SmallDenseMap<Value, bool> symbolValid;
+};
+
+static bool isValidIndex(Value val, Region *scope, IndexValidityMemo &memo);
+
+static bool isValidIndexImpl(Value val, Region *scope,
+                             IndexValidityMemo &memo) {
   if (val.getDefiningOp<affine::AffineApplyOp>())
     return true;
 
-  if (isValidSymbolInt(val, /*recur*/ true, scope))
+  if (isValidSymbolInt(val, /*recur=*/true, scope, memo.symbolValid))
     return true;
 
   if (auto cast = val.getDefiningOp<IndexCastOp>())
-    return isValidIndex(cast.getOperand(), scope);
+    if (!cast.getOperand().getType().isInteger(1))
+      return isValidIndex(cast.getOperand(), scope, memo);
 
   if (auto cast = val.getDefiningOp<IndexCastUIOp>())
-    return isValidIndex(cast.getOperand(), scope);
+    if (!cast.getOperand().getType().isInteger(1))
+      return isValidIndex(cast.getOperand(), scope, memo);
 
   if (auto cast = val.getDefiningOp<ExtSIOp>())
     if (!cast.getOperand().getType().isInteger(1))
-      return isValidIndex(cast.getOperand(), scope);
+      return isValidIndex(cast.getOperand(), scope, memo);
 
   if (auto cast = val.getDefiningOp<ExtUIOp>())
-    return isValidIndex(cast.getOperand(), scope);
+    if (!cast.getOperand().getType().isInteger(1))
+      return isValidIndex(cast.getOperand(), scope, memo);
 
   if (auto bop = val.getDefiningOp<AddIOp>())
-    return isValidIndex(bop.getOperand(0), scope) &&
-           isValidIndex(bop.getOperand(1), scope);
+    return isValidIndex(bop.getOperand(0), scope, memo) &&
+           isValidIndex(bop.getOperand(1), scope, memo);
 
   if (auto bop = val.getDefiningOp<OrIOp>())
-    return isDisjoint(bop) && isValidIndex(bop.getOperand(0), scope) &&
-           isValidIndex(bop.getOperand(1), scope);
+    return isDisjoint(bop) && isValidIndex(bop.getOperand(0), scope, memo) &&
+           isValidIndex(bop.getOperand(1), scope, memo);
 
   if (auto bop = val.getDefiningOp<MulIOp>())
-    return (isValidIndex(bop.getOperand(0), scope) &&
-            isValidSymbolInt(bop.getOperand(1), /*recur*/ true, scope)) ||
-           (isValidIndex(bop.getOperand(1), scope) &&
-            isValidSymbolInt(bop.getOperand(0), /*recur*/ true, scope));
+    return (isValidIndex(bop.getOperand(0), scope, memo) &&
+            isValidSymbolInt(bop.getOperand(1), /*recur=*/true, scope,
+                             memo.symbolValid)) ||
+           (isValidIndex(bop.getOperand(1), scope, memo) &&
+            isValidSymbolInt(bop.getOperand(0), /*recur=*/true, scope,
+                             memo.symbolValid));
 
   if (auto bop = val.getDefiningOp<DivSIOp>())
-    return (isValidIndex(bop.getOperand(0), scope) &&
-            isValidSymbolInt(bop.getOperand(1), /*recur*/ true, scope));
+    return isValidIndex(bop.getOperand(0), scope, memo) &&
+           isValidSymbolInt(bop.getOperand(1), /*recur=*/true, scope,
+                            memo.symbolValid) &&
+           positiveDivisorOK(bop.getOperand(1));
 
   {
     Value lhs, rhs;
     if (matchLoweredDiv(val, lhs, rhs) != LoweredDiv::None)
-      return isValidIndex(lhs, scope) &&
-             isValidSymbolInt(rhs, /*recur*/ true, scope);
+      return isValidIndex(lhs, scope, memo) &&
+             isValidSymbolInt(rhs, /*recur=*/true, scope, memo.symbolValid) &&
+             positiveDivisorOK(rhs);
   }
 
   if (auto bop = val.getDefiningOp<DivUIOp>())
-    return (isValidIndex(bop.getOperand(0), scope) &&
-            isValidSymbolInt(bop.getOperand(1), /*recur*/ true, scope));
+    return isValidIndex(bop.getOperand(0), scope, memo) &&
+           isValidSymbolInt(bop.getOperand(1), /*recur=*/true, scope,
+                            memo.symbolValid) &&
+           positiveDivisorOK(bop.getOperand(1));
 
   if (auto bop = val.getDefiningOp<RemSIOp>()) {
-    return (isValidIndex(bop.getOperand(0), scope) &&
-            bop.getOperand(1).getDefiningOp<arith::ConstantOp>());
+    return (isValidIndex(bop.getOperand(0), scope, memo) &&
+            bop.getOperand(1).getDefiningOp<arith::ConstantOp>() &&
+            positiveDivisorOK(bop.getOperand(1)));
   }
 
   if (auto bop = val.getDefiningOp<RemUIOp>())
-    return (isValidIndex(bop.getOperand(0), scope) &&
-            bop.getOperand(1).getDefiningOp<arith::ConstantOp>());
+    return (isValidIndex(bop.getOperand(0), scope, memo) &&
+            bop.getOperand(1).getDefiningOp<arith::ConstantOp>() &&
+            positiveDivisorOK(bop.getOperand(1)));
 
   if (auto bop = val.getDefiningOp<SubIOp>())
-    return isValidIndex(bop.getOperand(0), scope) &&
-           isValidIndex(bop.getOperand(1), scope);
+    return isValidIndex(bop.getOperand(0), scope, memo) &&
+           isValidIndex(bop.getOperand(1), scope, memo);
 
   if (auto bop = val.getDefiningOp<ShRUIOp>()) {
-    return (isValidIndex(bop.getOperand(0), scope) &&
-            bop.getOperand(1).getDefiningOp<arith::ConstantOp>());
+    return (isValidIndex(bop.getOperand(0), scope, memo) &&
+            bop.getOperand(1).getDefiningOp<arith::ConstantOp>() &&
+            shiftScaleOK(bop));
   }
 
   if (auto bop = val.getDefiningOp<ShLIOp>()) {
-    return (isValidIndex(bop.getOperand(0), scope) &&
-            bop.getOperand(1).getDefiningOp<arith::ConstantOp>());
+    return (isValidIndex(bop.getOperand(0), scope, memo) &&
+            bop.getOperand(1).getDefiningOp<arith::ConstantOp>() &&
+            shiftScaleOK(bop));
   }
 
   if (val.getDefiningOp<ConstantIndexOp>())
@@ -1719,7 +1930,7 @@ bool isValidIndex(Value val, Region *scope) {
 
     auto *parentOp = owner->getParentOp();
     if (!parentOp) {
-      owner->dump();
+      llvm::errs() << *owner << "\n";
       llvm::errs() << " ba: " << ba << "\n";
     }
     assert(parentOp);
@@ -1738,6 +1949,20 @@ bool isValidIndex(Value val, Region *scope) {
 
   LLVM_DEBUG(llvm::dbgs() << "illegal isValidIndex: " << val << "\n");
   return false;
+}
+
+static bool isValidIndex(Value val, Region *scope, IndexValidityMemo &memo) {
+  auto [it, inserted] = memo.indexValid.try_emplace(val, false);
+  if (!inserted)
+    return it->second;
+  bool res = isValidIndexImpl(val, scope, memo);
+  memo.indexValid[val] = res;
+  return res;
+}
+
+bool isValidIndex(Value val, Region *scope) {
+  IndexValidityMemo memo;
+  return isValidIndex(val, scope, memo);
 }
 
 // returns legality
@@ -2132,15 +2357,22 @@ LogicalResult raiseAtomicRMW(Op rmw, PatternRewriter &rewriter) {
   assert(map.getNumInputs() == operands.size());
   auto alignment = rmw->template getAttrOfType<IntegerAttr>(
       memref::AllocOp::getAlignmentAttrStrName());
-  // The enzyme atomic names an ordering and the memref one does not. What
-  // memref.atomic_rmw means on its own is what its lowering gives it, which
-  // upstream MemRefToLLVM makes acq_rel.
+  // The enzyme atomic names an ordering, fast-math flags and a denormal flag,
+  // and the memref one does not. What memref.atomic_rmw means on its own is
+  // what its lowering gives it, which upstream MemRefToLLVM makes acq_rel,
+  // without flags.
   enzyme::Ordering ordering = enzyme::Ordering::acq_rel;
-  if constexpr (std::is_same_v<Op, enzyme::AtomicRMWOp>)
+  arith::FastMathFlags fastmath = arith::FastMathFlags::none;
+  bool ignoreDenormalMode = false;
+  if constexpr (std::is_same_v<Op, enzyme::AtomicRMWOp>) {
     ordering = rmw.getOrdering();
+    fastmath = rmw.getFastmath();
+    ignoreDenormalMode = rmw.getIgnoreDenormalMode();
+  }
   auto affineLoad = enzyme::AffineAtomicRMWOp::create(
       rewriter, rmw.getLoc(), rmw.getValue().getType(), rmw.getKind(), ordering,
-      rmw.getValue(), rmw.getMemref(), operands, map, alignment);
+      rmw.getValue(), rmw.getMemref(), operands, map, alignment, fastmath,
+      ignoreDenormalMode);
   rmw.getResult().replaceAllUsesWith(affineLoad.getResult());
   rewriter.eraseOp(rmw);
   return success();
@@ -2166,19 +2398,26 @@ struct MoveRMWToAffine : public OpRewritePattern<memref::AtomicRMWOp> {
 // A rebuilt access keeps everything the old one said about itself. All the
 // discardable attributes ride over as they are. Alignment needs the extra
 // clause only because on memref.load/store it is an inherent attribute, held
-// in properties where getDiscardableAttrs does not see it; going to an affine
-// op, which has no inherent slot for it, it is lifted into the discardable
-// dictionary, where lower-aligned-affine-accesses knows to find it.
+// in properties where getDiscardableAttrs does not see it; the affine op owns
+// one as well, and it has to be set as that: setAttr of an unset owned
+// attribute lands in the discardable dictionary, where getAlignment() does
+// not look.
 static void copyAccessAttrs(Operation *from, Operation *to) {
   for (NamedAttribute attr : from->getDiscardableAttrs())
     to->setAttr(attr.getName(), attr.getValue());
-  if (auto load = dyn_cast<memref::LoadOp>(from)) {
-    if (auto align = load.getAlignmentAttr())
-      to->setAttr("alignment", align);
-  } else if (auto store = dyn_cast<memref::StoreOp>(from)) {
-    if (auto align = store.getAlignmentAttr())
-      to->setAttr("alignment", align);
-  }
+  IntegerAttr align;
+  if (auto load = dyn_cast<memref::LoadOp>(from))
+    align = load.getAlignmentAttr();
+  else if (auto store = dyn_cast<memref::StoreOp>(from))
+    align = store.getAlignmentAttr();
+  if (!align)
+    return;
+  if (auto load = dyn_cast<affine::AffineLoadOp>(to))
+    load.setAlignmentAttr(align);
+  else if (auto store = dyn_cast<affine::AffineStoreOp>(to))
+    store.setAlignmentAttr(align);
+  else
+    to->setAttr("alignment", align);
 }
 
 struct MoveLoadToAffine : public OpRewritePattern<memref::LoadOp> {
@@ -2325,7 +2564,8 @@ void AffineFixup<affine::AffineLoadOp>::replaceAffineOp(
     ArrayRef<Value> mapOperands) const {
   auto attrs = load->getDiscardableAttrDictionary();
   auto newLoad = rewriter.replaceOpWithNewOp<affine::AffineLoadOp>(
-      load, load.getMemRef(), map, mapOperands);
+      load, load.getMemRef(), map, mapOperands,
+      llvm::MaybeAlign(load.getAlignment().value_or(0)));
   for (NamedAttribute attr : attrs)
     newLoad->setAttr(attr.getName(), attr.getValue());
 }
@@ -2344,7 +2584,8 @@ void AffineFixup<affine::AffineStoreOp>::replaceAffineOp(
     ArrayRef<Value> mapOperands) const {
   auto attrs = store->getDiscardableAttrDictionary();
   auto newStore = rewriter.replaceOpWithNewOp<affine::AffineStoreOp>(
-      store, store.getValueToStore(), store.getMemRef(), map, mapOperands);
+      store, store.getValueToStore(), store.getMemRef(), map, mapOperands,
+      llvm::MaybeAlign(store.getAlignment().value_or(0)));
   for (NamedAttribute attr : attrs)
     newStore->setAttr(attr.getName(), attr.getValue());
 }
@@ -2702,10 +2943,10 @@ struct MoveExtToAffine : public OpRewritePattern<ExtOp> {
       fully2ComposeIntegerSetAndOperands(rewriter, &iset, &operands, DI, scope);
       affine::canonicalizeSetAndOperands(&iset, &operands);
       int64_t trueValue = std::is_same_v<ExtOp, arith::ExtSIOp> ? -1 : 1;
-      Value tval[1] = {arith::ConstantIntOp::create(rewriter, ifOp.getLoc(),
-                                                    ifOp.getType(), trueValue)};
-      Value fval[1] = {arith::ConstantIntOp::create(rewriter, ifOp.getLoc(),
-                                                    ifOp.getType(), 0)};
+      Value tval[1] = {createIntOrIndexConstant(rewriter, ifOp.getLoc(),
+                                                ifOp.getType(), trueValue)};
+      Value fval[1] = {
+          createIntOrIndexConstant(rewriter, ifOp.getLoc(), ifOp.getType(), 0)};
       affine::AffineIfOp affineIfOp = affine::AffineIfOp::create(
           rewriter, ifOp.getLoc(), types, iset, operands,
           /*elseBlock=*/true);
@@ -3381,11 +3622,12 @@ struct ForOpRaising : public OpRewritePattern<scf::ForOp> {
 
 // The reduction kind whose combining op `op` is (the inverse of
 // arith::getReductionOp), where affine.parallel admits that kind on op's
-// type: its signed and unsigned min/max want an integer of that signedness.
+// type: its signed and unsigned min/max want an integer not of the other
+// signedness.
 static std::optional<AtomicRMWKind> reductionKind(Operation *op) {
   auto intType = dyn_cast<IntegerType>(op->getResult(0).getType());
-  bool isSigned = intType && intType.isSigned();
-  bool isUnsigned = intType && intType.isUnsigned();
+  bool isSigned = intType && !intType.isUnsigned();
+  bool isUnsigned = intType && !intType.isSigned();
   auto ifType = [](bool ok,
                    AtomicRMWKind kind) -> std::optional<AtomicRMWKind> {
     if (ok)
@@ -3551,13 +3793,33 @@ static void replaceOpWithRegion(PatternRewriter &rewriter, Operation *op,
   rewriter.eraseOp(terminator);
 }
 
+// The domain of `op` with each parameter named after the value it stands
+// for. The condition of an if can bring in a symbol the domain around it lacks,
+// and isl only aligns the parameters of two sets by name.
+static isl_set *getDomainWithNamedParams(IslAnalysis &ia, Operation *op) {
+  auto [domain, cst] = ia.getDomainAndValueConstraints(op);
+  if (!domain)
+    return nullptr;
+  SmallVector<Value> symbols;
+  cst.getValues(cst.getNumDimVars(), cst.getNumDimAndSymbolVars(), &symbols);
+  for (auto [i, v] : llvm::enumerate(symbols)) {
+    if (!v)
+      return isl_set_free(domain);
+    domain = isl_set_set_dim_id(
+        domain, isl_dim_param, i,
+        isl_id_alloc(isl_set_get_ctx(domain), "sym", v.getAsOpaquePointer()));
+  }
+  return domain;
+}
+
 struct AffineIfSimplificationIsl : public OpRewritePattern<affine::AffineIfOp> {
   using OpRewritePattern<affine::AffineIfOp>::OpRewritePattern;
   LogicalResult matchAndRewrite(affine::AffineIfOp ifOp,
                                 PatternRewriter &rewriter) const override {
     IslAnalysis ia;
-    isl_set *inThen = ia.getDomain(&ifOp.getThenBlock()->front());
-    isl_set *outsideIf = ia.getDomain(ifOp);
+    isl_set *inThen =
+        getDomainWithNamedParams(ia, &ifOp.getThenBlock()->front());
+    isl_set *outsideIf = getDomainWithNamedParams(ia, ifOp);
     isl_set *inElse =
         isl_set_subtract(isl_set_copy(outsideIf), isl_set_copy(inThen));
 
@@ -4069,7 +4331,7 @@ struct PrepMergeNestedAffineParallelLoops
         innerOp = innerOp2;
         continue;
       }
-      if (isMemoryEffectFree(&op)) {
+      if (isMemoryEffectFree(&op) || isa<LLVM::AssumeOp>(&op)) {
         if (!isa<affine::AffineYieldOp>(&op))
           toMove.push_back(&op);
         continue;
@@ -4557,7 +4819,6 @@ AffineExpr optimizeExprWithBounds(AffineExpr expr,
 
 static AffineMap optimizeMap(AffineMap map,
                              llvm::ArrayRef<AffineDimDescriptor> dims) {
-  llvm::DenseMap<AffineExpr, AffineExpr> replacements;
   SmallVector<AffineExpr> todo;
   for (auto expr : map.getResults())
     todo.push_back(optimizeExprWithBounds(expr, dims));
@@ -4565,33 +4826,110 @@ static AffineMap optimizeMap(AffineMap map,
                         map.getContext());
 }
 
+// Whether an `index` constant is guaranteed to have the same positive value on
+// both 32-bit and 64-bit targets (fits in signed 32-bit and is non-zero).
+static bool isPortablePositiveIndexConst(const APInt &val) {
+  return !val.isZero() && !val.ugt(std::numeric_limits<int32_t>::max());
+}
+
+// Peels a lossless `index_castui : index -> i64+` off `lhs` when `constDiv` is
+// a positive constant that fits in 32-bit `index`, returning the inner `index`
+// value and `true` if a cast was peeled.
+static std::pair<Value, bool>
+peelLosslessIndexCastUI(Value lhs, const std::optional<APInt> &constDiv) {
+  if (!constDiv || !isPortablePositiveIndexConst(*constDiv))
+    return {lhs, false};
+  auto castOp = lhs.getDefiningOp<arith::IndexCastUIOp>();
+  if (!castOp || !castOp.getIn().getType().isIndex())
+    return {lhs, false};
+  auto dstInt = dyn_cast<IntegerType>(castOp.getType());
+  if (!dstInt || dstInt.getWidth() < 64)
+    return {lhs, false};
+  return {castOp.getIn(), true};
+}
+
+// Checks whether `mulOp` computes `a * factor` where `factor` is an exact
+// positive unsigned multiple `q * divisor` of `divisor` (either by SSA equality
+// when `mulOp` has the same type as `divisor`, or as positive constants).
+// Returns `(a, q)` on match.
+static std::optional<std::pair<Value, APInt>>
+matchDivisorMultiple(arith::MulIOp mulOp, Value divisor,
+                     const std::optional<APInt> &constDiv, bool peeledCast) {
+  if (constDiv) {
+    if (constDiv->isZero())
+      return std::nullopt;
+    if (divisor.getType().isIndex() && !isPortablePositiveIndexConst(*constDiv))
+      return std::nullopt;
+  }
+  for (int i = 0; i < 2; ++i) {
+    Value factor = mulOp->getOperand(i);
+    Value base = mulOp->getOperand(1 - i);
+    if (!peeledCast && factor == divisor)
+      return std::make_pair(base, APInt(64, 1));
+    APInt factorVal;
+    if (constDiv && matchPattern(factor, m_ConstantInt(&factorVal)) &&
+        !factorVal.isZero()) {
+      if (mulOp.getType().isIndex() && !isPortablePositiveIndexConst(factorVal))
+        continue;
+      unsigned w = std::max(factorVal.getBitWidth(), constDiv->getBitWidth());
+      APInt fExt = factorVal.zext(w);
+      APInt dExt = constDiv->zext(w);
+      if (fExt.urem(dExt).isZero())
+        return std::make_pair(base, fExt.udiv(dExt));
+    }
+  }
+  return std::nullopt;
+}
+
+static Value createConstIntOrIndex(PatternRewriter &rewriter, Location loc,
+                                   Type ty, const APInt &val) {
+  unsigned w = ty.isIndex() ? IndexType::kInternalStorageBitWidth
+                            : cast<IntegerType>(ty).getWidth();
+  return arith::ConstantOp::create(
+      rewriter, loc, rewriter.getIntegerAttr(ty, val.zextOrTrunc(w)));
+}
+
+static bool lhsLessThanDivisor(Value lhs, Value rhs,
+                               const std::optional<APInt> &constDiv) {
+  // On 32-bit `index`, a constant divisor > INT32_MAX truncates; guard against
+  // assuming 64-bit `index` bounds.
+  if (rhs.getType().isIndex() && constDiv &&
+      !isPortablePositiveIndexConst(*constDiv))
+    return false;
+  return valueCmp(Cmp::LT, lhs, rhs) && valueCmp(Cmp::GE, lhs, 0);
+}
+
 struct OptimizeRem : public OpRewritePattern<arith::RemUIOp> {
   using OpRewritePattern<arith::RemUIOp>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(arith::RemUIOp op,
                                 PatternRewriter &rewriter) const override {
-    if (valueCmp(Cmp::LT, op.getLhs(), op.getRhs()) &&
-        valueCmp(Cmp::GE, op.getLhs(), 0)) {
+    if (!op.getType().isIntOrIndex())
+      return failure();
+    APInt divisorVal;
+    std::optional<APInt> constDiv;
+    if (matchPattern(op.getRhs(), m_ConstantInt(&divisorVal)))
+      constDiv = divisorVal;
+    if (lhsLessThanDivisor(op.getLhs(), op.getRhs(), constDiv)) {
       rewriter.replaceOp(op, op.getLhs());
       return success();
     }
-    AddIOp sum = op.getLhs().getDefiningOp<arith::AddIOp>();
+    auto [innerLhs, peeledCast] =
+        peelLosslessIndexCastUI(op.getLhs(), constDiv);
+    AddIOp sum = innerLhs.getDefiningOp<arith::AddIOp>();
     if (!sum)
       return failure();
-    // (a * d + b) urem d == b urem d needs the sum's low bits to be exactly
-    // b's. For d a power of two that holds however anything wraps: a * d
-    // leaves the low log2(d) bits untouched. For any other d a wrap shifts
-    // the residue by 2^bitwidth mod d, which is nonzero, so the multiply
-    // must be nuw and the add must not wrap unsigned either -- carrying the
-    // flag, or adding two provably nonnegative values, whose sum stays
-    // below 2^bitwidth.
-    APInt divisor;
-    bool powerOfTwoDivisor =
-        matchPattern(op.getRhs(), m_ConstantInt(&divisor)) &&
-        divisor.isPowerOf2();
+    // (a * (q * d) + b) urem d == b urem d needs the sum's low bits to be
+    // exactly b's. For d a power of two that holds however anything wraps:
+    // a * (q * d) leaves the low log2(d) bits untouched. For any other d a
+    // wrap shifts the residue by 2^bitwidth mod d, which is nonzero, so the
+    // multiply must be nuw and the add must not wrap unsigned either --
+    // carrying the flag, or adding two provably nonnegative values, whose sum
+    // stays below 2^bitwidth.
+    bool powerOfTwoDivisor = constDiv && constDiv->isPowerOf2();
     bool sumNoUnsignedWrap =
         bitEnumContainsAll(sum.getOverflowFlags(), IntegerOverflowFlags::nuw) ||
-        (valueCmp(Cmp::GE, sum.getLhs(), 0) &&
+        (!peeledCast && valueCmp(Cmp::GE, sum.getLhs(), 0) &&
          valueCmp(Cmp::GE, sum.getRhs(), 0));
     if (!powerOfTwoDivisor && !sumNoUnsignedWrap)
       return failure();
@@ -4599,14 +4937,196 @@ struct OptimizeRem : public OpRewritePattern<arith::RemUIOp> {
       auto val = sum->getOperand(i).getDefiningOp<arith::MulIOp>();
       if (!val)
         continue;
-      if (val.getRhs() != op.getRhs())
+      if (!matchDivisorMultiple(val, op.getRhs(), constDiv, peeledCast))
         continue;
       if (!powerOfTwoDivisor && !bitEnumContainsAll(val.getOverflowFlags(),
                                                     IntegerOverflowFlags::nuw))
         continue;
-      rewriter.replaceOpWithNewOp<arith::RemUIOp>(op, sum->getOperand(1 - i),
-                                                  op.getRhs());
+      Value rem = sum->getOperand(1 - i);
+      if (peeledCast)
+        rem = arith::IndexCastUIOp::create(rewriter, op.getLoc(), op.getType(),
+                                           rem);
+      rewriter.replaceOpWithNewOp<arith::RemUIOp>(op, rem, op.getRhs());
       return success();
+    }
+    return failure();
+  }
+};
+
+struct OptimizeDiv : public OpRewritePattern<arith::DivUIOp> {
+  using OpRewritePattern<arith::DivUIOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::DivUIOp op,
+                                PatternRewriter &rewriter) const override {
+    if (!op.getType().isIntOrIndex())
+      return failure();
+    APInt divisorVal;
+    std::optional<APInt> constDiv;
+    if (matchPattern(op.getRhs(), m_ConstantInt(&divisorVal)))
+      constDiv = divisorVal;
+    if (lhsLessThanDivisor(op.getLhs(), op.getRhs(), constDiv)) {
+      rewriter.replaceOpWithNewOp<arith::ConstantOp>(
+          op, rewriter.getZeroAttr(op.getType()));
+      return success();
+    }
+    auto [innerLhs, peeledCast] =
+        peelLosslessIndexCastUI(op.getLhs(), constDiv);
+    AddIOp sum = innerLhs.getDefiningOp<arith::AddIOp>();
+    if (!sum)
+      return failure();
+    bool powerOfTwoDivisor = constDiv && constDiv->isPowerOf2();
+    bool sumNuw =
+        bitEnumContainsAll(sum.getOverflowFlags(), IntegerOverflowFlags::nuw);
+    for (int i = 0; i < 2; i++) {
+      auto val = sum->getOperand(i).getDefiningOp<arith::MulIOp>();
+      if (!val || !bitEnumContainsAll(val.getOverflowFlags(),
+                                      IntegerOverflowFlags::nuw))
+        continue;
+      auto matched =
+          matchDivisorMultiple(val, op.getRhs(), constDiv, peeledCast);
+      if (!matched)
+        continue;
+      auto [base, scale] = *matched;
+      Value other = sum->getOperand(1 - i);
+      // Check if `0 <= other < rhs`: then `other udiv rhs == 0`, and when `rhs`
+      // is a power of two and `a * (q * rhs)` is nuw, `a * (q * rhs) <= 2^w -
+      // rhs`, so adding `other < rhs` cannot wrap unsigned even without `nuw`
+      // on `sum`.
+      bool otherLessThanDivisor =
+          valueCmp(Cmp::GE, other, 0) &&
+          (constDiv ? (constDiv->isStrictlyPositive() &&
+                       valueCmp(Cmp::LT, other, ValueOrInt(*constDiv)))
+                    : valueCmp(Cmp::LT, other, op.getRhs()));
+      if (!sumNuw && !(powerOfTwoDivisor && otherLessThanDivisor))
+        continue;
+      Value quot = base;
+      if (!scale.isOne()) {
+        Value scaleVal =
+            createConstIntOrIndex(rewriter, op.getLoc(), base.getType(), scale);
+        auto mul = arith::MulIOp::create(rewriter, op.getLoc(), base, scaleVal);
+        mul.setOverflowFlags(IntegerOverflowFlags::nuw);
+        quot = mul;
+      }
+      if (peeledCast)
+        quot = arith::IndexCastUIOp::create(rewriter, op.getLoc(), op.getType(),
+                                            quot);
+      if (otherLessThanDivisor) {
+        rewriter.replaceOp(op, quot);
+        return success();
+      }
+      Value otherVal = peeledCast
+                           ? arith::IndexCastUIOp::create(rewriter, op.getLoc(),
+                                                          op.getType(), other)
+                                 .getResult()
+                           : other;
+      Value otherDiv =
+          arith::DivUIOp::create(rewriter, op.getLoc(), otherVal, op.getRhs());
+      auto add = rewriter.replaceOpWithNewOp<arith::AddIOp>(op, quot, otherDiv);
+      add.setOverflowFlags(IntegerOverflowFlags::nuw);
+      return success();
+    }
+    return failure();
+  }
+};
+
+// Matches two divisor operands as equal, conservatively rejecting constant 0.
+// Dynamic divisors are sound in `arith` because division/remainder by 0 is UB.
+static bool matchSameNonZeroDivisor(Value a, Value b) {
+  APInt ca, cb;
+  bool hasA = matchPattern(a, m_ConstantInt(&ca));
+  bool hasB = matchPattern(b, m_ConstantInt(&cb));
+  if ((hasA && ca.isZero()) || (hasB && cb.isZero()))
+    return false;
+  if (a == b)
+    return true;
+  return hasA && hasB && ca == cb;
+}
+
+template <typename RemOpT, typename DivOpT>
+static Value matchDivMulRemArith(Value remCandidate, Value mulCandidate) {
+  auto remOp = remCandidate.getDefiningOp<RemOpT>();
+  auto mulOp = mulCandidate.getDefiningOp<arith::MulIOp>();
+  if (!remOp || !mulOp)
+    return nullptr;
+
+  Value x = remOp.getLhs();
+  Value d = remOp.getRhs();
+  for (int i = 0; i < 2; ++i) {
+    auto divOp = mulOp->getOperand(i).template getDefiningOp<DivOpT>();
+    Value factorCand = mulOp->getOperand(1 - i);
+    if (divOp && divOp.getLhs() == x &&
+        matchSameNonZeroDivisor(d, factorCand) &&
+        matchSameNonZeroDivisor(d, divOp.getRhs()))
+      return x;
+  }
+  return nullptr;
+}
+
+template <typename CastOpT, typename RemOpT, typename DivOpT>
+static LogicalResult tryFoldIndexCastRemPlusDivMul(arith::AddIOp op, Value remV,
+                                                   Value mulV,
+                                                   PatternRewriter &rewriter) {
+  auto remCast = remV.getDefiningOp<CastOpT>();
+  auto mulCast = mulV.getDefiningOp<CastOpT>();
+  if (!remCast || !mulCast ||
+      remCast.getIn().getType() != mulCast.getIn().getType())
+    return failure();
+  // Skip i1 index casts (unlike direct arith ops): signed/unsigned i1 casts
+  // differ on `true` (-1 vs 1) and i1 div/rem is trivial.
+  auto inIntTy = dyn_cast<IntegerType>(remCast.getIn().getType());
+  if (!inIntTy || inIntTy.getWidth() <= 1)
+    return failure();
+  Value x =
+      matchDivMulRemArith<RemOpT, DivOpT>(remCast.getIn(), mulCast.getIn());
+  if (!x)
+    return failure();
+  rewriter.replaceOpWithNewOp<CastOpT>(op, op.getType(), x);
+  return success();
+}
+
+// Recombines `(x rem d) + (x div d) * d -> x` for signed and unsigned integer
+// or index arithmetic, including when both terms pass through a matching
+// `arith.index_cast` (signed) or `arith.index_castui` (unsigned). Because
+// `(x div d) * d` and `x rem d` have matching sign and sum to `x` without
+// overflow in their signedness, the identity also holds across widening and
+// narrowing casts of matching signedness.
+struct FoldRemPlusDivMul : public OpRewritePattern<arith::AddIOp> {
+  using OpRewritePattern<arith::AddIOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(arith::AddIOp op,
+                                PatternRewriter &rewriter) const override {
+    Type resTy = op.getType();
+    if (!resTy.isIntOrIndex())
+      return failure();
+
+    Value operands[2] = {op.getLhs(), op.getRhs()};
+    for (int i = 0; i < 2; ++i) {
+      Value remV = operands[i];
+      Value mulV = operands[1 - i];
+      if (Value x =
+              matchDivMulRemArith<arith::RemSIOp, arith::DivSIOp>(remV, mulV)) {
+        rewriter.replaceOp(op, x);
+        return success();
+      }
+      if (Value x =
+              matchDivMulRemArith<arith::RemUIOp, arith::DivUIOp>(remV, mulV)) {
+        rewriter.replaceOp(op, x);
+        return success();
+      }
+
+      if (!resTy.isIndex())
+        continue;
+
+      if (succeeded(
+              tryFoldIndexCastRemPlusDivMul<arith::IndexCastOp, arith::RemSIOp,
+                                            arith::DivSIOp>(op, remV, mulV,
+                                                            rewriter)))
+        return success();
+      if (succeeded(
+              tryFoldIndexCastRemPlusDivMul<arith::IndexCastUIOp,
+                                            arith::RemUIOp, arith::DivUIOp>(
+                  op, remV, mulV, rewriter)))
+        return success();
     }
     return failure();
   }
@@ -4759,9 +5279,18 @@ public:
   }
 };
 
+// Whether every user of the index cast `cast` is a division or remainder,
+// which SplitParallelInductions rewrites in terms of the two variables.
+static bool castFeedsOnlyDivRem(Operation *cast) {
+  return llvm::all_of(cast->getResult(0).getUsers(), [](Operation *user) {
+    return isa<arith::FloorDivSIOp, arith::DivUIOp, arith::RemUIOp>(user);
+  });
+}
+
 // Reductions or min-max are not supported yet.
 // When all uses of an IV are of the form (%i % cst) or (%i // cst), replace
-// with two ivs: %i1 = (0) to (ub[i] // cst) %i0 = (0) to (cst)
+// with two ivs: %i1 = (0) to (ub[i] // cst) %i0 = (0) to (cst). Any other use
+// reads the IV recombined from the two.
 struct SplitParallelInductions
     : public OpRewritePattern<affine::AffineParallelOp> {
   using OpRewritePattern<affine::AffineParallelOp>::OpRewritePattern;
@@ -4875,15 +5404,12 @@ struct SplitParallelInductions
           operands = AA.getMapOperands();
           auto map = AA.getMap();
           exprs.append(map.getResults().begin(), map.getResults().end());
-        } else if (auto cstOp = dyn_cast<arith::IndexCastUIOp>(U)) {
-          for (auto UU : cstOp.getResult().getUsers()) {
-            users.emplace_back(UU, cstOp->getResult(0));
-          }
-          continue;
-        } else if (auto cstOp = dyn_cast<arith::IndexCastOp>(U)) {
-          for (auto UU : cstOp.getResult().getUsers()) {
-            users.emplace_back(UU, cstOp->getResult(0));
-          }
+        } else if (isa<arith::IndexCastUIOp, arith::IndexCastOp>(U)) {
+          // A cast read only by divisions and remainders is split with them;
+          // any other cast reads the IV recombined from the two.
+          if (castFeedsOnlyDivRem(U))
+            for (auto UU : U->getResult(0).getUsers())
+              users.emplace_back(UU, U->getResult(0));
           continue;
         } else if (isa<arith::FloorDivSIOp, arith::DivUIOp, arith::RemUIOp>(
                        U)) {
@@ -5232,7 +5758,8 @@ struct SplitParallelInductions
               AI.setIntegerSet(newIntegerSet);
               AI->insertOperands(is.getNumDims(), newIv);
             });
-          } else if (isa<arith::IndexCastUIOp, arith::IndexCastOp>(U)) {
+          } else if (isa<arith::IndexCastUIOp, arith::IndexCastOp>(U) &&
+                     castFeedsOnlyDivRem(U)) {
             OpBuilder::InsertionGuard guard(rewriter);
             rewriter.setInsertionPoint(U);
 
@@ -5270,7 +5797,27 @@ struct SplitParallelInductions
                                                         U->getOperand(1));
           } else if (isa<arith::RemUIOp>(U)) {
             rewriter.replaceAllUsesWith(U->getResult(0), newIv);
+          } else if (isa<affine::AffineDialect>(U->getDialect())) {
+            // An affine use, as a loop bound, reads the variable as an
+            // affine.apply of the two: a valid dim, where the arith form
+            // below is not.
+            rewriter.setInsertionPoint(U);
+            auto ctx = iv.getContext();
+            SmallVector<Value> operands{iv, newIv};
+            if (base.isValue)
+              operands.push_back(base.v_val);
+            auto replacement = affine::AffineApplyOp::create(
+                rewriter, U->getLoc(),
+                AffineMap::get(2, base.isValue ? 1 : 0,
+                               getAffineDimExpr(0, ctx) * baseExpr +
+                                   getAffineDimExpr(1, ctx)),
+                operands);
+            rewriter.replaceUsesWithIf(
+                iv, replacement.getResult(),
+                [&](OpOperand &op) { return op.getOwner() == U; });
           } else {
+            // Any other use, including a cast feeding other arithmetic, reads
+            // the variable as major * base + minor.
             rewriter.setInsertionPoint(U);
             auto replacement = arith::MulIOp::create(
                 rewriter, U->getLoc(), iv,
@@ -5279,6 +5826,7 @@ struct SplitParallelInductions
             replacement.setOverflowFlags(IntegerOverflowFlags::nuw);
             auto replacement2 = arith::AddIOp::create(rewriter, U->getLoc(),
                                                       replacement, newIv);
+            replacement2.setOverflowFlags(IntegerOverflowFlags::nuw);
             rewriter.replaceUsesWithIf(
                 iv, replacement2->getResult(0),
                 [&](OpOperand &op) { return op.getOwner() == U; });
@@ -5292,6 +5840,30 @@ struct SplitParallelInductions
     return failure();
   }
 };
+
+// The coefficient the outer of two merged inductions must have in an access:
+// that of the inner one, `ivBeingAdded`, times its trip count `bound`. The
+// trip count is a constant or a value, which the access names as one of its
+// own dims or symbols. Null if the access does not use the inner induction or
+// does not name the value.
+static AffineExpr mergedStride(const std::map<size_t, AffineExpr> &usage,
+                               size_t ivBeingAdded, const ValueOrInt &bound,
+                               ArrayRef<Value> accessOperands,
+                               size_t accessNumDims, MLIRContext *ctx) {
+  auto found = usage.find(ivBeingAdded);
+  if (found == usage.end())
+    return nullptr;
+  if (!bound.isValue)
+    return found->second * bound.i_val.getSExtValue();
+  for (auto [i, v] : llvm::enumerate(accessOperands)) {
+    if (v != bound.v_val)
+      continue;
+    return found->second * (i < accessNumDims
+                                ? getAffineDimExpr(i, ctx)
+                                : getAffineSymbolExpr(i - accessNumDims, ctx));
+  }
+  return nullptr;
+}
 
 struct MergeParallelInductions
     : public OpRewritePattern<affine::AffineParallelOp> {
@@ -5641,18 +6213,19 @@ struct MergeParallelInductions
       // where ivBeingAdded = 0 ... C
       auto ivBeingAdded = pair.first;
       ssize_t ivBeingMuled = -1;
-      size_t upperBound;
-      if (fixedUpperBounds[ivBeingAdded].isValue)
-        continue;
-      upperBound = fixedUpperBounds[ivBeingAdded].i_val.getSExtValue();
+      const ValueOrInt &addedBound = fixedUpperBounds[ivBeingAdded];
 
+      AffineExpr stride = mergedStride(indUsage, ivBeingAdded, addedBound,
+                                       operands, numDim, op.getContext());
+      if (!stride)
+        continue;
       for (auto pair1 : indUsage) {
         // This expression is something of the form
         //    ivBeingAdded : A
         //    ivBeingMuled : A * B
         if (pair1.first == ivBeingAdded)
           continue;
-        if (indUsage[ivBeingAdded] * upperBound == pair1.second) {
+        if (stride == pair1.second) {
           ivBeingMuled = pair1.first;
           break;
         }
@@ -5669,7 +6242,9 @@ struct MergeParallelInductions
 
       bool legalPair = true;
       for (auto &&[indUsage2, operands2, numDim2] : pair.second) {
-        if (indUsage2[ivBeingAdded] * upperBound != indUsage2[ivBeingMuled]) {
+        AffineExpr stride2 = mergedStride(indUsage2, ivBeingAdded, addedBound,
+                                          operands2, numDim2, op.getContext());
+        if (!stride2 || stride2 != indUsage2[ivBeingMuled]) {
           legalPair = false;
           break;
         }
@@ -5700,6 +6275,27 @@ struct MergeParallelInductions
 
       ubounds[off1] = ubounds[off1] * ubounds[off2];
       ubounds[off2] = getAffineConstantExpr(1, op.getContext());
+
+      // A bound C that is a value may be negative, which leaves the nest
+      // without iterations; the merged bound is the product of the two, and
+      // that of two negatives is positive. Run the merged loop only where C
+      // is not negative, as an operand of the same kind as in the bound.
+      if (addedBound.isValue) {
+        auto ubOperands = op.getUpperBoundsOperands();
+        unsigned ubDims = op.getUpperBoundsMap().getNumDims();
+        unsigned pos =
+            llvm::find(ubOperands, addedBound.v_val) - ubOperands.begin();
+        bool isDim = pos < ubDims;
+        auto nonNegative =
+            IntegerSet::get(isDim, !isDim,
+                            {isDim ? getAffineDimExpr(0, op.getContext())
+                                   : getAffineSymbolExpr(0, op.getContext())},
+                            {false});
+        auto guard = affine::AffineIfOp::create(
+            rewriter, op.getLoc(), TypeRange(), nonNegative,
+            ValueRange(addedBound.v_val), /*withElseRegion=*/false);
+        rewriter.setInsertionPointToStart(guard.getThenBlock());
+      }
 
       affine::AffineParallelOp affineLoop = affine::AffineParallelOp::create(
           rewriter, op.getLoc(), op.getResultTypes(), op.getReductionsAttr(),
@@ -6120,10 +6716,13 @@ struct SinkStoreInIf : public OpRewritePattern<scf::IfOp> {
       rewriter.eraseOp(elseYield);
     }
 
+    // Of the same address as both stores, so what either said of it holds.
     affine::AffineStoreOp::create(
         rewriter, thenStore.getLoc(), newIfOp.getResult(ifOp.getNumResults()),
         thenStore.getMemref(), thenStore.getAffineMap(),
-        thenStore.getMapOperands());
+        thenStore.getMapOperands(),
+        thenStore.getMaybeAlign() ? thenStore.getMaybeAlign()
+                                  : elseStore.getMaybeAlign());
 
     rewriter.replaceOp(ifOp,
                        newIfOp.getResults().slice(0, ifOp.getNumResults()));
@@ -6225,10 +6824,13 @@ struct SinkStoreInAffineIf : public OpRewritePattern<affine::AffineIfOp> {
       rewriter.eraseOp(elseYield);
     }
 
+    // Of the same address as both stores, so what either said of it holds.
     affine::AffineStoreOp::create(
         rewriter, thenStore.getLoc(), newIfOp.getResult(ifOp.getNumResults()),
         thenStore.getMemref(), thenStore.getAffineMap(),
-        thenStore.getMapOperands());
+        thenStore.getMapOperands(),
+        thenStore.getMaybeAlign() ? thenStore.getMaybeAlign()
+                                  : elseStore.getMaybeAlign());
 
     rewriter.replaceOp(ifOp,
                        newIfOp.getResults().slice(0, ifOp.getNumResults()));
@@ -6237,10 +6839,6 @@ struct SinkStoreInAffineIf : public OpRewritePattern<affine::AffineIfOp> {
     return success();
   }
 };
-
-static bool definedOutside(Value v, Operation *op) {
-  return !op->isAncestor(v.getParentBlock()->getParentOp());
-}
 
 /// Lift memref read depending on an scf.if into the body of that scf.if. This
 /// proceeds by moving the operations in the backward slide of a `load` that
@@ -6263,6 +6861,20 @@ static bool guaranteedAtLeastOneIteration(Operation *op) {
       return false;
   }
   return true;
+}
+
+// Whether an operation that runs after `dest` and before `load` may write to
+// the buffer `load` reads. `dest` dominates `load`. A loop that holds `load`
+// and not `dest` counts with its whole body: moving `load` to `dest` takes it
+// ahead of every iteration.
+static bool mayWriteBetween(Operation *dest, memref::LoadOp load) {
+  Operation *cur = load;
+  while (cur && cur->getBlock() != dest->getBlock())
+    cur = cur->getParentOp();
+  for (; cur != dest; cur = cur->getPrevNode())
+    if (!cur || mlir::enzyme::mayWriteTo(cur, load.getMemRef()))
+      return true;
+  return false;
 }
 
 class LiftMemrefRead : public OpRewritePattern<memref::LoadOp> {
@@ -6301,10 +6913,17 @@ public:
 
     SetVector<int> resultsNeeded;
     Operation *original_conditional = conditional;
-    if (!llvm::all_of(toLift, isPure)) {
+    // The load joins the conditional itself only if the operations it takes
+    // along are all pure and nothing between the conditional and the load may
+    // write to its buffer. Otherwise it joins a copy of the conditional placed
+    // further down.
+    if (!llvm::all_of(toLift, isPure) || mayWriteBetween(conditional, loadOp)) {
       auto trueYld = conditional->getRegion(0).front().getTerminator();
       auto falseYld = conditional->getRegion(1).front().getTerminator();
       Operation *postOp = nullptr;
+      // Whether a branch computes one of the results the path uses, so that a
+      // copy has to hold the branches' operations and not just their yields.
+      bool yieldsInside = false;
       for (auto op : toLift) {
         if (op == conditional)
           continue;
@@ -6317,11 +6936,9 @@ public:
                 postOp = op;
               auto rnum = ores.getResultNumber();
               resultsNeeded.insert(rnum);
-              if (!definedOutside(trueYld->getOperand(rnum), conditional) ||
-                  !definedOutside(falseYld->getOperand(rnum), conditional)) {
-                return rewriter.notifyMatchFailure(
-                    loadOp, "non-pure operation on the path");
-              }
+              yieldsInside |=
+                  !definedOutside(trueYld->getOperand(rnum), conditional) ||
+                  !definedOutside(falseYld->getOperand(rnum), conditional);
             }
           }
         }
@@ -6334,11 +6951,9 @@ public:
           postOp = loadOp;
           auto rnum = ores.getResultNumber();
           resultsNeeded.insert(rnum);
-          if (!definedOutside(trueYld->getOperand(rnum), conditional) ||
-              !definedOutside(falseYld->getOperand(rnum), conditional))
-            return rewriter.notifyMatchFailure(
-                loadOp, "conditional yields a value defined inside its "
-                        "branches, which the copy at the load cannot yield");
+          yieldsInside |=
+              !definedOutside(trueYld->getOperand(rnum), conditional) ||
+              !definedOutside(falseYld->getOperand(rnum), conditional);
         }
       }
       if (!postOp)
@@ -6369,38 +6984,61 @@ public:
         }
       }
 
-      SmallVector<std::unique_ptr<Region>> regions;
-      regions.emplace_back(new Region);
-      regions.emplace_back(new Region);
-      Block *tBlk = rewriter.createBlock(regions[0].get(), regions[0]->begin());
-      Block *fBlk = rewriter.createBlock(regions[1].get(), regions[1]->begin());
-      SmallVector<Value> trueResults, falseResults;
-      SmallVector<Type> types;
-      for (auto idx : resultsNeeded) {
-        trueResults.push_back(trueYld->getOperand(idx));
-        falseResults.push_back(falseYld->getOperand(idx));
-        types.push_back(trueYld->getOperand(idx).getType());
-      }
+      // The branches' operations run a second time in such a copy.
+      if (yieldsInside)
+        for (Region &region : conditional->getRegions())
+          for (Operation &op : region.front())
+            if (!isPure(&op))
+              return rewriter.notifyMatchFailure(
+                  loadOp, "conditional yields a value defined inside its "
+                          "branches, which a copy cannot run again");
 
-      if (isa<scf::IfOp>(conditional)) {
-        rewriter.setInsertionPointToEnd(tBlk);
-        scf::YieldOp::create(rewriter, conditional->getLoc(), trueResults);
-        rewriter.setInsertionPointToEnd(fBlk);
-        scf::YieldOp::create(rewriter, conditional->getLoc(), falseResults);
+      // The copy goes where the conditional's results are first used, unless
+      // the load would move past a write to its buffer on the way there: then
+      // the load stays where it is and the copy goes right before it.
+      Operation *copyAt =
+          mayWriteBetween(postOp, loadOp) ? loadOp.getOperation() : postOp;
+      if (yieldsInside) {
+        resultsNeeded.clear();
+        for (unsigned i = 0; i < conditional->getNumResults(); i++)
+          resultsNeeded.insert(i);
+        rewriter.setInsertionPoint(copyAt);
+        conditional = rewriter.clone(*conditional);
       } else {
-        rewriter.setInsertionPointToEnd(tBlk);
-        affine::AffineYieldOp::create(rewriter, conditional->getLoc(),
-                                      trueResults);
-        rewriter.setInsertionPointToEnd(fBlk);
-        affine::AffineYieldOp::create(rewriter, conditional->getLoc(),
-                                      falseResults);
+        SmallVector<std::unique_ptr<Region>> regions;
+        regions.emplace_back(new Region);
+        regions.emplace_back(new Region);
+        Block *tBlk =
+            rewriter.createBlock(regions[0].get(), regions[0]->begin());
+        Block *fBlk =
+            rewriter.createBlock(regions[1].get(), regions[1]->begin());
+        SmallVector<Value> trueResults, falseResults;
+        SmallVector<Type> types;
+        for (auto idx : resultsNeeded) {
+          trueResults.push_back(trueYld->getOperand(idx));
+          falseResults.push_back(falseYld->getOperand(idx));
+          types.push_back(trueYld->getOperand(idx).getType());
+        }
+
+        if (isa<scf::IfOp>(conditional)) {
+          rewriter.setInsertionPointToEnd(tBlk);
+          scf::YieldOp::create(rewriter, conditional->getLoc(), trueResults);
+          rewriter.setInsertionPointToEnd(fBlk);
+          scf::YieldOp::create(rewriter, conditional->getLoc(), falseResults);
+        } else {
+          rewriter.setInsertionPointToEnd(tBlk);
+          affine::AffineYieldOp::create(rewriter, conditional->getLoc(),
+                                        trueResults);
+          rewriter.setInsertionPointToEnd(fBlk);
+          affine::AffineYieldOp::create(rewriter, conditional->getLoc(),
+                                        falseResults);
+        }
+        rewriter.setInsertionPoint(copyAt);
+        conditional = rewriter.create(
+            conditional->getLoc(), conditional->getName().getIdentifier(),
+            conditional->getOperands(), types, conditional->getAttrs(),
+            BlockRange(), regions);
       }
-      rewriter.setInsertionPoint(postOp);
-      auto conditional2 = rewriter.create(
-          conditional->getLoc(), conditional->getName().getIdentifier(),
-          conditional->getOperands(), types, conditional->getAttrs(),
-          BlockRange(), regions);
-      conditional = conditional2;
     } else {
       if (!outer->isAncestor(conditional))
         return rewriter.notifyMatchFailure(
@@ -6476,6 +7114,777 @@ public:
                        newConditional->getResults().take_back(numLoadResults));
     rewriter.replaceOp(conditional,
                        newConditional->getResults().drop_back(numLoadResults));
+    return success();
+  }
+};
+
+// Either an `affine.if` operation or an `i1` condition value.
+using BranchKey = llvm::PointerUnion<Operation *, Value>;
+
+// Result of stepping a value through decided branch conditions.
+struct ResolvedBranch {
+  Value value;
+  std::optional<int64_t> constant;
+};
+
+// Result of validating (`rewriter == nullptr`) or materializing (`rewriter !=
+// nullptr`) an index expression under active branch decisions. When validation
+// fails due to an undecided branch, `blocker` identifies that branch.
+struct IndexResult {
+  Value value;
+  BranchKey blocker;
+  bool valid = false;
+  bool changed = false;
+  bool isConst = false;
+
+  static IndexResult ok(Value v, bool changed, bool isConst) {
+    return {v, BranchKey(), /*valid=*/true, changed, isConst};
+  }
+  static IndexResult blocked(BranchKey key = BranchKey()) {
+    return {Value(), key, /*valid=*/false, /*changed=*/false,
+            /*isConst=*/false};
+  }
+};
+
+// If `val` is an `i1` extension or cast op, returns its `i1` operand and the
+// constant produced when that operand is `true` (1 for unsigned, -1 for
+// signed); `false` always produces 0.
+static std::optional<std::pair<Value, int64_t>> matchBoolIntCast(Value val) {
+  Operation *def = val.getDefiningOp();
+  if (!def)
+    return std::nullopt;
+  if (isa<arith::ExtUIOp, arith::IndexCastUIOp>(def) &&
+      def->getOperand(0).getType().isInteger(1))
+    return std::make_pair(def->getOperand(0), int64_t{1});
+  if (isa<arith::ExtSIOp, arith::IndexCastOp>(def) &&
+      def->getOperand(0).getType().isInteger(1))
+    return std::make_pair(def->getOperand(0), int64_t{-1});
+  return std::nullopt;
+}
+
+// Whether an `affine.if` or `scf.if` can be substituted by its yields: it must
+// have an else branch and none of its results may already be a valid affine
+// index.
+static bool canSplitIfOp(Operation *ifOp, Region *scope) {
+  if (ifOp->getNumResults() == 0 || ifOp->getNumRegions() < 2 ||
+      ifOp->getRegion(1).empty())
+    return false;
+  for (Value result : ifOp->getResults())
+    if (isValidIndex(result, scope))
+      return false;
+  return true;
+}
+
+// Whether `op` computes its results solely from its operands with no memory
+// effects or nested regions.
+static bool isFunctionOfOperands(Operation *op) {
+  return op->getNumRegions() == 0 && isMemoryEffectFree(op);
+}
+
+// Whether `root` reaches an `affine.apply` that cannot be kept directly as a
+// symbol (it has dimension operands or fails `affine::isValidSymbol`), or a
+// non-top-level op that cannot be safely speculated outside its enclosing
+// region.
+static bool hasUnsafeSymbolOp(Value root, Region *scope) {
+  SmallVector<Value> todo = {root};
+  DenseSet<Value> seen;
+  while (!todo.empty()) {
+    Value cur = todo.pop_back_val();
+    if (!seen.insert(cur).second)
+      continue;
+    Operation *def = cur.getDefiningOp();
+    if (!def)
+      continue;
+    if (auto apply = dyn_cast<affine::AffineApplyOp>(def)) {
+      if (apply.getAffineMap().getNumDims() != 0 ||
+          !affine::isValidSymbol(cur, scope))
+        return true;
+      llvm::append_range(todo, apply.getOperands());
+      continue;
+    }
+    if (auto scfIf = dyn_cast<scf::IfOp>(def)) {
+      todo.push_back(scfIf.getCondition());
+      if (!scfIf.getElseRegion().empty()) {
+        llvm::append_range(todo,
+                           scfIf.thenBlock()->getTerminator()->getOperands());
+        llvm::append_range(todo,
+                           scfIf.elseBlock()->getTerminator()->getOperands());
+      }
+      continue;
+    }
+    if (auto affineIf = dyn_cast<affine::AffineIfOp>(def)) {
+      llvm::append_range(todo, affineIf.getOperands());
+      if (affineIf.hasElse()) {
+        llvm::append_range(
+            todo, affineIf.getThenBlock()->getTerminator()->getOperands());
+        llvm::append_range(
+            todo, affineIf.getElseBlock()->getTerminator()->getOperands());
+      }
+      continue;
+    }
+    if (!def->getParentRegion()->isAncestor(scope) && !isSpeculatable(def))
+      return true;
+    if (isFunctionOfOperands(def))
+      llvm::append_range(todo, def->getOperands());
+  }
+  return false;
+}
+
+// Folds `op` if possible (erasing it on success) and returns its single result.
+static Value foldOrKeep(Operation *op, PatternRewriter &rewriter) {
+  SmallVector<Value> foldedResults;
+  if (succeeded(rewriter.tryFold(op, foldedResults)) &&
+      !foldedResults.empty()) {
+    Value folded = foldedResults[0];
+    rewriter.eraseOp(op);
+    return folded;
+  }
+  return op->getResult(0);
+}
+
+// Clones `def` with `newOperands` (preserving properties and attributes) and
+// folds the clone when possible.
+static Value cloneAndFold(Operation *def, ValueRange newOperands,
+                          PatternRewriter &rewriter) {
+  Operation *cloned = rewriter.clone(*def);
+  cloned->setOperands(newOperands);
+  return foldOrKeep(cloned, rewriter);
+}
+
+// Folds `op` when `fold` is true, returning its single result.
+static Value finishOp(Operation *op, bool fold, PatternRewriter &rewriter) {
+  return fold ? foldOrKeep(op, rewriter) : op->getResult(0);
+}
+
+// Rebuilds the canonical lowered floor-div, ceil-div, or mod sequence for
+// `(kind, lhs, rhs)`. Only folds intermediate ops when both operands are
+// constants so non-constant divisions stay recognizable as `kind`.
+static Value emitLoweredDiv(LoweredDiv kind, Value lhs, Value rhs, bool foldAll,
+                            PatternRewriter &rewriter, Location loc) {
+  Type ty = lhs.getType();
+  Value c0 = createIntOrIndexConstant(rewriter, loc, ty, 0);
+  if (kind == LoweredDiv::Mod) {
+    Value rem = finishOp(arith::RemSIOp::create(rewriter, loc, lhs, rhs),
+                         foldAll, rewriter);
+    Value neg = finishOp(
+        arith::CmpIOp::create(rewriter, loc, CmpIPredicate::slt, rem, c0),
+        foldAll, rewriter);
+    Value corr = finishOp(arith::AddIOp::create(rewriter, loc, rem, rhs),
+                          foldAll, rewriter);
+    return finishOp(arith::SelectOp::create(rewriter, loc, neg, corr, rem),
+                    foldAll, rewriter);
+  }
+  if (kind == LoweredDiv::FloorDiv) {
+    Value cm1 = createIntOrIndexConstant(rewriter, loc, ty, -1);
+    Value neg = finishOp(
+        arith::CmpIOp::create(rewriter, loc, CmpIPredicate::slt, lhs, c0),
+        foldAll, rewriter);
+    Value m1x = finishOp(arith::SubIOp::create(rewriter, loc, cm1, lhs),
+                         foldAll, rewriter);
+    Value num = finishOp(arith::SelectOp::create(rewriter, loc, neg, m1x, lhs),
+                         foldAll, rewriter);
+    Value q = finishOp(arith::DivSIOp::create(rewriter, loc, num, rhs), foldAll,
+                       rewriter);
+    Value corr = finishOp(arith::SubIOp::create(rewriter, loc, cm1, q), foldAll,
+                          rewriter);
+    return finishOp(arith::SelectOp::create(rewriter, loc, neg, corr, q),
+                    foldAll, rewriter);
+  }
+  assert(kind == LoweredDiv::CeilDiv);
+  Value c1 = createIntOrIndexConstant(rewriter, loc, ty, 1);
+  Value le0 = finishOp(
+      arith::CmpIOp::create(rewriter, loc, CmpIPredicate::sle, lhs, c0),
+      foldAll, rewriter);
+  Value xm1 = finishOp(arith::SubIOp::create(rewriter, loc, lhs, c1), foldAll,
+                       rewriter);
+  Value num = finishOp(arith::SelectOp::create(rewriter, loc, le0, lhs, xm1),
+                       foldAll, rewriter);
+  Value q = finishOp(arith::DivSIOp::create(rewriter, loc, num, rhs), foldAll,
+                     rewriter);
+  Value qp1 =
+      finishOp(arith::AddIOp::create(rewriter, loc, q, c1), foldAll, rewriter);
+  return finishOp(arith::SelectOp::create(rewriter, loc, le0, q, qp1), foldAll,
+                  rewriter);
+}
+
+// Returns the operand yielded by `ifOp` for `res` on branch `taken`, or null
+// if that value is defined inside `ifOp`.
+static Value getOutsideIfYield(Operation *ifOp, OpResult res, bool taken) {
+  Operation *yield = ifOp->getRegion(taken ? 0 : 1).front().getTerminator();
+  Value yielded = yield->getOperand(res.getResultNumber());
+  return definedOutside(yielded, ifOp) ? yielded : Value();
+}
+
+// Tracks active branch decisions and performs unified validation, branch
+// discovery, and materialization of index expressions for `SplitMemrefStore`
+// and `SplitMemrefLoad`. Symbol-position operands are never substituted so
+// potentially trapping ops cannot be specialized or hoisted out of branches.
+struct BranchIndexContext {
+  Region *scope;
+  bool affineIfOnly;
+  SmallVector<std::pair<BranchKey, bool>> choices;
+  llvm::SmallDenseMap<Value, bool> symbolMemo;
+  llvm::SmallDenseMap<Value, bool> safeSymbolMemo;
+  llvm::SmallDenseMap<Value, std::optional<bool>> condCache;
+  llvm::SmallDenseMap<Value, IndexResult> planMemo;
+  llvm::SmallDenseMap<Value, IndexResult> emitMemo;
+
+  BranchIndexContext(Region *scope, bool affineIfOnly)
+      : scope(scope), affineIfOnly(affineIfOnly) {}
+
+  void clearBranchCaches() {
+    condCache.clear();
+    planMemo.clear();
+    emitMemo.clear();
+  }
+
+  void push(BranchKey branch, bool taken) {
+    choices.push_back({branch, taken});
+    clearBranchCaches();
+  }
+
+  void pop() {
+    choices.pop_back();
+    clearBranchCaches();
+  }
+
+  void beginLeaf() { emitMemo.clear(); }
+
+  std::optional<bool> lookup(BranchKey key) const {
+    for (const auto &entry : choices)
+      if (entry.first == key)
+        return entry.second;
+    return std::nullopt;
+  }
+
+  bool isSafeSymbol(Value val) {
+    auto [it, inserted] = safeSymbolMemo.try_emplace(val, false);
+    if (!inserted)
+      return it->second;
+    bool safe = isValidSymbolInt(val, /*recur=*/true, scope, symbolMemo) &&
+                !hasUnsafeSymbolOp(val, scope);
+    safeSymbolMemo[val] = safe;
+    return safe;
+  }
+
+  // Resolves an `i1` condition under the active branch decisions, evaluating
+  // pure `i1` ops only when all operands resolve to constant booleans.
+  std::optional<bool> resolveCond(Value cond) {
+    auto [it, inserted] = condCache.try_emplace(cond, std::nullopt);
+    if (!inserted)
+      return it->second;
+    ResolvedBranch stepped = resolve(cond);
+    std::optional<bool> res;
+    if (stepped.constant) {
+      res = (*stepped.constant != 0);
+    } else {
+      Value cur = stepped.value;
+      res = lookup(BranchKey(cur));
+      if (!res) {
+        APInt cst;
+        if (matchPattern(cur, m_ConstantInt(&cst))) {
+          res = !cst.isZero();
+        } else if (Operation *def = cur.getDefiningOp()) {
+          if (isa<arith::AddIOp, arith::SubIOp, arith::XOrIOp, arith::AndIOp,
+                  arith::OrIOp, arith::MulIOp>(def) &&
+              cur.getType().isInteger(1)) {
+            std::optional<bool> lhs = resolveCond(def->getOperand(0));
+            std::optional<bool> rhs = resolveCond(def->getOperand(1));
+            if (lhs && rhs) {
+              if (isa<arith::AddIOp, arith::SubIOp, arith::XOrIOp>(def))
+                res = (*lhs != *rhs);
+              else if (isa<arith::AndIOp, arith::MulIOp>(def))
+                res = (*lhs && *rhs);
+              else
+                res = (*lhs || *rhs);
+            }
+          }
+        }
+      }
+    }
+    condCache[cond] = res;
+    return res;
+  }
+
+  // Steps `val` through any decided conditionals (`select`, `scf.if`,
+  // `affine.if`, or `i1` cast/ext). If it ends at a decided `i1` cast/ext,
+  // `constant` holds the integer value and `value` holds the cast result (for
+  // its type).
+  ResolvedBranch resolve(Value val) {
+    DenseSet<Value> visited;
+    while (visited.insert(val).second) {
+      if (auto boolCast = matchBoolIntCast(val)) {
+        if (std::optional<bool> taken = resolveCond(boolCast->first))
+          return {val, *taken ? boolCast->second : int64_t{0}};
+        break;
+      }
+      if (auto sel = val.getDefiningOp<arith::SelectOp>()) {
+        if (sel.getCondition().getType().isInteger(1) &&
+            !isLoweredDivSelect(sel)) {
+          if (std::optional<bool> taken = resolveCond(sel.getCondition())) {
+            val = *taken ? sel.getTrueValue() : sel.getFalseValue();
+            continue;
+          }
+        }
+        break;
+      }
+      Operation *def = val.getDefiningOp();
+      if (def && isa<scf::IfOp, affine::AffineIfOp>(def) &&
+          canSplitIfOp(def, scope)) {
+        std::optional<bool> taken =
+            isa<scf::IfOp>(def)
+                ? resolveCond(cast<scf::IfOp>(def).getCondition())
+                : lookup(BranchKey(def));
+        if (taken) {
+          if (Value yielded =
+                  getOutsideIfYield(def, cast<OpResult>(val), *taken)) {
+            val = yielded;
+            continue;
+          }
+        }
+      }
+      break;
+    }
+    return {val, std::nullopt};
+  }
+
+  // If `val` is an undecided splittable branch, returns its `BranchKey`.
+  BranchKey matchUndecidedBranch(Value val) {
+    if (!affineIfOnly) {
+      if (auto boolCast = matchBoolIntCast(val)) {
+        Value cond = resolve(boolCast->first).value;
+        if (!resolveCond(cond).has_value())
+          return BranchKey(cond);
+      }
+      if (auto sel = val.getDefiningOp<arith::SelectOp>()) {
+        if (sel.getCondition().getType().isInteger(1) &&
+            !isLoweredDivSelect(sel)) {
+          Value cond = resolve(sel.getCondition()).value;
+          if (!resolveCond(cond).has_value())
+            return BranchKey(cond);
+        }
+      }
+    }
+    Operation *def = val.getDefiningOp();
+    if (!def || !canSplitIfOp(def, scope))
+      return BranchKey();
+    bool isScfIf = !affineIfOnly && isa<scf::IfOp>(def);
+    if (!isScfIf && !isa<affine::AffineIfOp>(def))
+      return BranchKey();
+    auto res = cast<OpResult>(val);
+    if (!getOutsideIfYield(def, res, true) ||
+        !getOutsideIfYield(def, res, false))
+      return BranchKey();
+    if (isScfIf) {
+      Value cond = resolve(cast<scf::IfOp>(def).getCondition()).value;
+      return resolveCond(cond).has_value() ? BranchKey() : BranchKey(cond);
+    }
+    return lookup(BranchKey(def)).has_value() ? BranchKey() : BranchKey(def);
+  }
+
+  // Validates (`rewriter == nullptr`) or materializes (`rewriter != nullptr`)
+  // `val` as an affine index under the active branch decisions.
+  IndexResult processIndex(Value val, PatternRewriter *rewriter, Location loc) {
+    auto &memo = rewriter ? emitMemo : planMemo;
+    auto [it, inserted] = memo.try_emplace(val, IndexResult::blocked());
+    if (!inserted)
+      return it->second;
+    IndexResult res = processIndexImpl(val, rewriter, loc);
+    memo[val] = res;
+    return res;
+  }
+
+  IndexResult processIndexImpl(Value val, PatternRewriter *rewriter,
+                               Location loc) {
+    ResolvedBranch stepped = resolve(val);
+    if (stepped.constant) {
+      Value cstVal = rewriter
+                         ? createIntOrIndexConstant(*rewriter, loc,
+                                                    stepped.value.getType(),
+                                                    *stepped.constant)
+                         : Value();
+      return IndexResult::ok(cstVal, /*changed=*/true, /*isConst=*/true);
+    }
+    if (stepped.value != val) {
+      IndexResult sub = processIndex(stepped.value, rewriter, loc);
+      if (!sub.valid)
+        return IndexResult::blocked(sub.blocker);
+      sub.changed = true;
+      return sub;
+    }
+
+    if (val.getDefiningOp<ConstantIndexOp>())
+      return IndexResult::ok(val, /*changed=*/false, /*isConst=*/true);
+    if (val.getDefiningOp<ConstantIntOp>()) {
+      APInt ap;
+      if (matchPattern(val, m_ConstantInt(&ap)) &&
+          ap.getSignificantBits() <= 64)
+        return IndexResult::ok(val, /*changed=*/false, /*isConst=*/true);
+      return IndexResult::blocked();
+    }
+
+    // An `affine.apply` is accepted only when it is already a valid affine
+    // dimension with a pure-affine map so it needs no further rewriting.
+    if (auto apply = val.getDefiningOp<affine::AffineApplyOp>()) {
+      if (affine::isValidDim(val, scope) &&
+          apply.getAffineMap().getResult(0).isPureAffine())
+        return IndexResult::ok(val, /*changed=*/false, /*isConst=*/false);
+      return IndexResult::blocked();
+    }
+
+    if (isSafeSymbol(val))
+      return IndexResult::ok(val, /*changed=*/false, /*isConst=*/false);
+
+    Operation *def = val.getDefiningOp();
+    if (!def) {
+      if (auto ba = dyn_cast<BlockArgument>(val)) {
+        Operation *parentOp = ba.getOwner()->getParentOp();
+        if (parentOp) {
+          if (isa<FunctionOpInterface, affine::AffineParallelOp>(parentOp))
+            return IndexResult::ok(val, /*changed=*/false, /*isConst=*/false);
+          if (auto af = dyn_cast<affine::AffineForOp>(parentOp))
+            if (af.getInductionVar() == ba)
+              return IndexResult::ok(val, /*changed=*/false, /*isConst=*/false);
+        }
+      }
+      return IndexResult::blocked();
+    }
+
+    {
+      Value lhs, rhs;
+      LoweredDiv kind = matchLoweredDiv(val, lhs, rhs);
+      if (kind != LoweredDiv::None) {
+        if (!isSafeSymbol(rhs) || !positiveDivisorOK(rhs))
+          return IndexResult::blocked();
+        IndexResult lhsRes = processIndex(lhs, rewriter, loc);
+        if (!lhsRes.valid)
+          return IndexResult::blocked(lhsRes.blocker);
+        bool isConst = lhsRes.isConst && matchPattern(rhs, m_Constant());
+        if (!lhsRes.changed)
+          return IndexResult::ok(val, /*changed=*/false, isConst);
+        Value materialized = rewriter ? emitLoweredDiv(kind, lhsRes.value, rhs,
+                                                       isConst, *rewriter, loc)
+                                      : Value();
+        return IndexResult::ok(materialized, /*changed=*/true, isConst);
+      }
+    }
+
+    if (!rewriter) {
+      if (BranchKey blocker = matchUndecidedBranch(val))
+        return IndexResult::blocked(blocker);
+    }
+
+    if (isa<IndexCastOp, IndexCastUIOp, ExtSIOp, ExtUIOp>(def)) {
+      Value operand = def->getOperand(0);
+      Type srcTy = operand.getType();
+      if (srcTy.isInteger(1))
+        return IndexResult::blocked();
+      IndexResult sub = processIndex(operand, rewriter, loc);
+      if (!sub.valid)
+        return IndexResult::blocked(sub.blocker);
+      if (!sub.changed)
+        return IndexResult::ok(val, /*changed=*/false, sub.isConst);
+      if (isa<IndexCastUIOp, ExtUIOp>(def)) {
+        bool nonNeg = false;
+        if (auto extui = dyn_cast<ExtUIOp>(def))
+          nonNeg = extui.getNonNeg();
+        // Without `nneg`, unsigned casts of a branch-modified non-constant
+        // value would be misread as signed when lowered to an affine
+        // expression; only allow them when the operand folds to a narrow
+        // (< 64-bit) constant whose unsigned value fits in signed int64_t.
+        if (!nonNeg) {
+          auto intTy = dyn_cast<IntegerType>(srcTy);
+          if (!sub.isConst || !intTy || intTy.getWidth() >= 64)
+            return IndexResult::blocked();
+        }
+      }
+      Value materialized =
+          rewriter ? cloneAndFold(def, {sub.value}, *rewriter) : Value();
+      return IndexResult::ok(materialized, /*changed=*/true, sub.isConst);
+    }
+
+    if (isa<AddIOp, SubIOp>(def) || (isa<OrIOp>(def) && isDisjoint(val))) {
+      IndexResult lhs = processIndex(def->getOperand(0), rewriter, loc);
+      if (!lhs.valid)
+        return IndexResult::blocked(lhs.blocker);
+      IndexResult rhs = processIndex(def->getOperand(1), rewriter, loc);
+      if (!rhs.valid)
+        return IndexResult::blocked(rhs.blocker);
+      bool isConst = lhs.isConst && rhs.isConst;
+      if (!lhs.changed && !rhs.changed)
+        return IndexResult::ok(val, /*changed=*/false, isConst);
+      Value materialized =
+          rewriter ? cloneAndFold(def, {lhs.value, rhs.value}, *rewriter)
+                   : Value();
+      return IndexResult::ok(materialized, /*changed=*/true, isConst);
+    }
+
+    if (auto mul = dyn_cast<MulIOp>(def)) {
+      for (unsigned symSide : {1u, 0u}) {
+        Value symOp = mul->getOperand(symSide);
+        if (!isSafeSymbol(symOp))
+          continue;
+        IndexResult idxRes =
+            processIndex(mul->getOperand(1 - symSide), rewriter, loc);
+        if (!idxRes.valid)
+          return IndexResult::blocked(idxRes.blocker);
+        bool isConst = idxRes.isConst && matchPattern(symOp, m_Constant());
+        if (!idxRes.changed)
+          return IndexResult::ok(val, /*changed=*/false, isConst);
+        SmallVector<Value> ops(2);
+        ops[symSide] = symOp;
+        ops[1 - symSide] = idxRes.value;
+        Value materialized =
+            rewriter ? cloneAndFold(def, ops, *rewriter) : Value();
+        return IndexResult::ok(materialized, /*changed=*/true, isConst);
+      }
+      return IndexResult::blocked();
+    }
+
+    if (isa<DivSIOp, DivUIOp, RemSIOp, RemUIOp, ShRUIOp, ShLIOp>(def)) {
+      Value rhs = def->getOperand(1);
+      bool rhsConst = matchPattern(rhs, m_Constant());
+      if (isa<DivSIOp, DivUIOp>(def)) {
+        if (!isSafeSymbol(rhs) || !positiveDivisorOK(rhs))
+          return IndexResult::blocked();
+      } else if (isa<RemSIOp, RemUIOp>(def)) {
+        if (!rhs.getDefiningOp<arith::ConstantOp>() || !positiveDivisorOK(rhs))
+          return IndexResult::blocked();
+      } else {
+        if (!rhs.getDefiningOp<arith::ConstantOp>() || !shiftScaleOK(def))
+          return IndexResult::blocked();
+      }
+      IndexResult lhs = processIndex(def->getOperand(0), rewriter, loc);
+      if (!lhs.valid)
+        return IndexResult::blocked(lhs.blocker);
+      bool isConst = lhs.isConst && rhsConst;
+      if (isConst && isa<ShRUIOp, ShLIOp>(def)) {
+        APInt amt;
+        Type resTy = def->getResult(0).getType();
+        unsigned width =
+            isa<IntegerType>(resTy) ? cast<IntegerType>(resTy).getWidth() : 64;
+        isConst = matchPattern(rhs, m_ConstantInt(&amt)) && amt.ult(width);
+      }
+      if (!lhs.changed)
+        return IndexResult::ok(val, /*changed=*/false, isConst);
+      Value materialized =
+          rewriter ? cloneAndFold(def, {lhs.value, rhs}, *rewriter) : Value();
+      return IndexResult::ok(materialized, /*changed=*/true, isConst);
+    }
+
+    return IndexResult::blocked();
+  }
+
+  IndexResult planIndex(Value val) {
+    return processIndex(val, /*rewriter=*/nullptr, val.getLoc());
+  }
+
+  Value materializeIndex(Value val, PatternRewriter &rewriter, Location loc) {
+    IndexResult res = processIndex(val, &rewriter, loc);
+    assert(res.valid && "planned index must materialize validly");
+    return res.value;
+  }
+};
+
+// Sentinel child index for leaf nodes in `SplitTreeNode`.
+static constexpr int kNoChild = -1;
+
+// Maximum number of leaf loads `SplitMemrefLoad` emits for one `memref.load`.
+static constexpr int64_t kMaxSplitLoadLeaves = 8;
+
+// Node in a planned conditional split tree; a null `branch` denotes a leaf.
+struct SplitTreeNode {
+  BranchKey branch;
+  int trueChild = kNoChild;
+  int falseChild = kNoChild;
+};
+
+// Recursively plans a conditional split tree in `nodes` so every leaf has
+// affine `indices`, failing if any leaf remains non-affine or the leaf budget
+// `leavesRemaining` is exceeded.
+static FailureOr<int> planSplitTree(ValueRange indices, BranchIndexContext &ctx,
+                                    SmallVectorImpl<SplitTreeNode> &nodes,
+                                    int64_t &leavesRemaining) {
+  BranchKey branch;
+  for (Value idx : indices) {
+    IndexResult res = ctx.planIndex(idx);
+    if (res.valid)
+      continue;
+    if (!res.blocker)
+      return failure();
+    branch = res.blocker;
+    break;
+  }
+  if (!branch) {
+    --leavesRemaining;
+    int nodeIdx = static_cast<int>(nodes.size());
+    nodes.push_back(SplitTreeNode{});
+    return nodeIdx;
+  }
+  if (leavesRemaining < 2)
+    return failure();
+
+  // Reserve one leaf for the false subtree so recursion depth stays bounded.
+  --leavesRemaining;
+  ctx.push(branch, true);
+  FailureOr<int> trueChild =
+      planSplitTree(indices, ctx, nodes, leavesRemaining);
+  ctx.pop();
+  if (failed(trueChild))
+    return failure();
+
+  ++leavesRemaining;
+  ctx.push(branch, false);
+  FailureOr<int> falseChild =
+      planSplitTree(indices, ctx, nodes, leavesRemaining);
+  ctx.pop();
+  if (failed(falseChild))
+    return failure();
+
+  int nodeIdx = static_cast<int>(nodes.size());
+  nodes.push_back(SplitTreeNode{branch, *trueChild, *falseChild});
+  return nodeIdx;
+}
+
+// Emits the planned conditional tree for `accessOp` (`memref.load` or
+// `memref.store`), materializing `indices` and substituting non-index operands
+// (such as stored values) that resolve directly to outside-defined yields.
+static Value emitSplitTree(Operation *accessOp, ValueRange indices,
+                           ArrayRef<SplitTreeNode> nodes, int nodeIdx,
+                           BranchIndexContext &ctx, PatternRewriter &rewriter) {
+  const SplitTreeNode &node = nodes[nodeIdx];
+  Location loc = accessOp->getLoc();
+  TypeRange resultTypes = accessOp->getResultTypes();
+  if (!node.branch) {
+    ctx.beginLeaf();
+    IRMapping accessMap;
+    for (Value operand : accessOp->getOperands()) {
+      if (llvm::is_contained(indices, operand)) {
+        accessMap.map(operand, ctx.materializeIndex(operand, rewriter, loc));
+      } else {
+        ResolvedBranch resolved = ctx.resolve(operand);
+        if (resolved.constant)
+          accessMap.map(operand, createIntOrIndexConstant(
+                                     rewriter, loc, resolved.value.getType(),
+                                     *resolved.constant));
+        else if (resolved.value != operand)
+          accessMap.map(operand, resolved.value);
+      }
+    }
+    Operation *clonedOp = rewriter.clone(*accessOp, accessMap);
+    return clonedOp->getNumResults() ? clonedOp->getResult(0) : Value();
+  }
+
+  Block *blocks[2];
+  Value result;
+  bool isAffine = isa<Operation *>(node.branch);
+  if (isAffine) {
+    auto affineIf = cast<affine::AffineIfOp>(cast<Operation *>(node.branch));
+    auto split = affine::AffineIfOp::create(
+        rewriter, loc, resultTypes, affineIf.getIntegerSet(),
+        affineIf.getOperands(), /*withElseRegion=*/true);
+    blocks[0] = split.getThenBlock();
+    blocks[1] = split.getElseBlock();
+    if (!resultTypes.empty())
+      result = split.getResult(0);
+  } else {
+    auto split =
+        scf::IfOp::create(rewriter, loc, resultTypes, cast<Value>(node.branch),
+                          /*withElseRegion=*/true);
+    blocks[0] = split.thenBlock();
+    blocks[1] = split.elseBlock();
+    if (!resultTypes.empty())
+      result = split.getResult(0);
+  }
+
+  int children[2] = {node.trueChild, node.falseChild};
+  for (int i = 0; i < 2; ++i) {
+    if (resultTypes.empty())
+      rewriter.setInsertionPoint(blocks[i]->getTerminator());
+    else
+      rewriter.setInsertionPointToEnd(blocks[i]);
+    ctx.push(node.branch, i == 0);
+    Value val =
+        emitSplitTree(accessOp, indices, nodes, children[i], ctx, rewriter);
+    ctx.pop();
+    if (!resultTypes.empty()) {
+      rewriter.setInsertionPointToEnd(blocks[i]);
+      if (isAffine)
+        affine::AffineYieldOp::create(rewriter, loc, val);
+      else
+        scf::YieldOp::create(rewriter, loc, val);
+    }
+  }
+  return result;
+}
+
+// Whether `op` is enclosed by an `affine.parallel` nest with no sequential
+// loops between `op` and its enclosing `AffineScope`.
+static bool inSplitLoadContext(Operation *op) {
+  bool inParallel = false;
+  for (Operation *parent = op->getParentOp();
+       parent && !parent->hasTrait<OpTrait::AffineScope>();
+       parent = parent->getParentOp()) {
+    if (isa<affine::AffineForOp, scf::ForOp, scf::WhileOp>(parent))
+      return false;
+    if (isa<affine::AffineParallelOp>(parent))
+      inParallel = true;
+  }
+  return inParallel;
+}
+
+// Splits a `memref.store` in place on one `affine.if` when each branch makes
+// all indices affine, keeping the store after every access it originally
+// followed.
+struct SplitMemrefStore : public OpRewritePattern<memref::StoreOp> {
+  using OpRewritePattern<memref::StoreOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(memref::StoreOp store,
+                                PatternRewriter &rewriter) const override {
+    Region *scope = getLocalAffineScope(store);
+    if (!scope)
+      return failure();
+
+    BranchIndexContext ctx(scope, /*affineIfOnly=*/true);
+    SmallVector<SplitTreeNode> nodes;
+    int64_t leavesRemaining = 2;
+    FailureOr<int> root =
+        planSplitTree(store.getIndices(), ctx, nodes, leavesRemaining);
+    if (failed(root) || !nodes[*root].branch)
+      return failure();
+
+    emitSplitTree(store, store.getIndices(), nodes, *root, ctx, rewriter);
+    rewriter.eraseOp(store);
+    return success();
+  }
+};
+
+// Splits a `memref.load` in place inside an `affine.parallel` nest into nested
+// `scf.if`/`affine.if` branches when its indices depend on `arith.select`,
+// `i1` extension/cast, or `scf.if`/`affine.if` ops and every leaf has valid
+// affine indices (capped at `kMaxSplitLoadLeaves` leaves).
+struct SplitMemrefLoad : public OpRewritePattern<memref::LoadOp> {
+  using OpRewritePattern<memref::LoadOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(memref::LoadOp load,
+                                PatternRewriter &rewriter) const override {
+    if (!inSplitLoadContext(load))
+      return failure();
+    Region *scope = getLocalAffineScope(load);
+    if (!scope)
+      return failure();
+
+    BranchIndexContext ctx(scope, /*affineIfOnly=*/false);
+    SmallVector<SplitTreeNode> nodes;
+    int64_t leavesRemaining = kMaxSplitLoadLeaves;
+    FailureOr<int> root =
+        planSplitTree(load.getIndices(), ctx, nodes, leavesRemaining);
+    if (failed(root) || !nodes[*root].branch)
+      return failure();
+
+    Value result =
+        emitSplitTree(load, load.getIndices(), nodes, *root, ctx, rewriter);
+    rewriter.replaceOp(load, result);
     return success();
   }
 };
@@ -6644,7 +8053,127 @@ struct FoldAppliesIntoLoad : public OpRewritePattern<memref::LoadOp> {
     for (NamedAttribute attr : attrs)
       newLoad->setAttr(attr.getName(), attr.getValue());
     if (alignAttr)
-      newLoad->setAttr("alignment", alignAttr);
+      newLoad.setAlignmentAttr(alignAttr);
+    return success();
+  }
+};
+
+// The value under its extensions and index casts.
+static Value underCasts(Value v) {
+  while (Operation *def = v.getDefiningOp()) {
+    if (!isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtUIOp,
+             arith::ExtSIOp>(def))
+      break;
+    v = def->getOperand(0);
+  }
+  return v;
+}
+
+// The bound a guard on the way to `at` gives `v` (the same value, or an
+// extension or index cast of it): the then-regions of the scf.ifs `at` is
+// under hold their conditions, the else-regions their negations, and a
+// condition that is an `and` of comparisons holds each.
+static std::optional<int64_t> guardedBound(Value v, Operation *at, bool lower) {
+  std::optional<int64_t> best;
+  auto better = [&](int64_t b) {
+    if (!best || (lower ? b > *best : b < *best))
+      best = b;
+  };
+  Value base = underCasts(v);
+  std::function<void(Value, bool)> facts = [&](Value cond, bool holds) {
+    Operation *def = cond.getDefiningOp();
+    if (!def)
+      return;
+    if ((holds && isa<arith::AndIOp>(def)) ||
+        (!holds && isa<arith::OrIOp>(def))) {
+      for (Value operand : def->getOperands())
+        facts(operand, holds);
+      return;
+    }
+    auto cmp = dyn_cast<arith::CmpIOp>(def);
+    if (!cmp)
+      return;
+    auto pred =
+        holds ? cmp.getPredicate() : arith::invertPredicate(cmp.getPredicate());
+    Value lhs = cmp.getLhs(), rhs = cmp.getRhs();
+    if (underCasts(rhs) == base) {
+      std::swap(lhs, rhs);
+      pred = swapPredicate(pred);
+    }
+    APInt c;
+    if (underCasts(lhs) != base || !matchPattern(rhs, m_ConstantInt(&c)))
+      return;
+    int64_t k = c.getSExtValue();
+    switch (pred) {
+    case arith::CmpIPredicate::sgt:
+      if (lower)
+        better(k + 1);
+      break;
+    case arith::CmpIPredicate::sge:
+      if (lower)
+        better(k);
+      break;
+    case arith::CmpIPredicate::slt:
+      if (!lower)
+        better(k - 1);
+      break;
+    case arith::CmpIPredicate::sle:
+      if (!lower)
+        better(k);
+      break;
+    case arith::CmpIPredicate::eq:
+      better(k);
+      break;
+    default:
+      break;
+    }
+  };
+  for (Operation *op = at->getParentOp(); op && !isa<FunctionOpInterface>(op);
+       op = op->getParentOp()) {
+    auto ifOp = dyn_cast<scf::IfOp>(op);
+    if (!ifOp)
+      continue;
+    facts(ifOp.getCondition(),
+          ifOp.getThenRegion().isAncestor(at->getParentRegion()));
+  }
+  return best;
+}
+
+// A max or min against a constant, read under a guard that already holds
+// it: the rotation of a loop that might run no times bounds it by
+// max(n, 1), while the kernel runs the loop under `if (n > 0)`; there the
+// bound is n, over which the loop raises where the max kept it from
+// raising. The uses under such guards read the value itself.
+template <typename OpTy, bool IsMax>
+struct FoldExtremumUnderGuard : public OpRewritePattern<OpTy> {
+  using OpRewritePattern<OpTy>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(OpTy op,
+                                PatternRewriter &rewriter) const override {
+    APInt c;
+    Value v;
+    if (matchPattern(op.getRhs(), m_ConstantInt(&c)))
+      v = op.getLhs();
+    else if (matchPattern(op.getLhs(), m_ConstantInt(&c)))
+      v = op.getRhs();
+    else
+      return failure();
+    int64_t k = c.getSExtValue();
+    // every use, through the casts of the value, is under such a guard
+    std::function<bool(Value)> held = [&](Value val) {
+      if (val.use_empty())
+        return false;
+      return llvm::all_of(val.getUsers(), [&](Operation *user) {
+        if (isa<arith::IndexCastOp, arith::IndexCastUIOp, arith::ExtUIOp,
+                arith::ExtSIOp>(user))
+          return held(user->getResult(0));
+        auto bound = guardedBound(v, user, /*lower=*/IsMax);
+        return bound && (IsMax ? *bound >= k : *bound <= k);
+      });
+    };
+    if (!held(op.getResult()))
+      return failure();
+    rewriter.replaceOp(op, v);
     return success();
   }
 };
@@ -6710,20 +8239,134 @@ struct CompareVs1 : public OpRewritePattern<arith::CmpIOp> {
   }
 };
 
+static IntegerSet runsOnceSet(AffineForOp forOp,
+                              SmallVectorImpl<Value> &operands);
+
+// Whether the address of `store` can be rebuilt outside `forOp`: it reads only
+// the induction variable and values defined outside the loop, and distinct
+// indices address distinct elements.
+static bool addressOutlivesLoop(affine::AffineForOp forOp,
+                                affine::AffineStoreOp store) {
+  if (!store.getMemRefType().getLayout().isIdentity())
+    return false;
+  for (Value operand : store.getMapOperands())
+    if (operand != forOp.getInductionVar() && !definedOutside(operand, forOp))
+      return false;
+  return true;
+}
+
+// Whether `a` and `b`, over the same operands, write different elements in
+// every pair of iterations of the loop whose induction variable is `iv`: some
+// index differs by a nonzero constant and does not read `iv`.
+static bool storesApart(Value iv, affine::AffineStoreOp a,
+                        affine::AffineStoreOp b) {
+  if (a.getMemRef() != b.getMemRef() ||
+      !llvm::equal(a.getMapOperands(), b.getMapOperands()))
+    return false;
+  AffineMap am = a.getAffineMap(), bm = b.getAffineMap();
+  if (am.getNumDims() != bm.getNumDims() ||
+      am.getNumResults() != bm.getNumResults())
+    return false;
+  unsigned numDims = am.getNumDims(), numSyms = am.getNumSymbols();
+  ValueRange operands = a.getMapOperands();
+  for (auto [x, y] : llvm::zip_equal(am.getResults(), bm.getResults())) {
+    auto diff = dyn_cast<AffineConstantExpr>(
+        simplifyAffineExpr(x - y, numDims, numSyms));
+    if (!diff || diff.getValue() == 0)
+      continue;
+    AffineExpr sx = simplifyAffineExpr(x, numDims, numSyms);
+    bool readsIV = false;
+    for (unsigned pos = 0, n = operands.size(); pos < n; ++pos) {
+      if (operands[pos] == iv &&
+          (pos < numDims ? sx.isFunctionOfDim(pos)
+                         : sx.isFunctionOfSymbol(pos - numDims))) {
+        readsIV = true;
+        break;
+      }
+    }
+    if (!readsIV)
+      return true;
+  }
+  return false;
+}
+
+// The loops around `op` within its affine scope, as the dependence analysis
+// counts them (the parallelization's, vendored below).
+static unsigned getNestingDepth(Operation *op);
+
+// Whether `load`, within `forOp`, may read in some iteration what `store`
+// (in the body of `forOp`) wrote in the same or an earlier iteration: the
+// dependence that moving the store past the loop would break. Over the loops
+// outside `forOp` the two run as they did, so only the dependences `forOp`
+// carries, and those within one of its iterations, are asked; a load of
+// B[k][j] over k > i never reads the store of B[i][j].
+static bool loadMayReadStoreInLoop(affine::AffineForOp forOp,
+                                   affine::AffineStoreOp store,
+                                   affine::AffineReadOpInterface load) {
+  if (load.getMemRef() != store.getMemRef())
+    return false;
+  MemRefAccess src(store), dst(load);
+  // the loops around `forOp`, and `forOp`: those common to the two
+  unsigned common = ::getNestingDepth(forOp) + 1;
+  for (unsigned depth : {common, common + 1}) {
+    DependenceResult result = checkMemrefAccessDependence(src, dst, depth);
+    if (result.value != DependenceResult::NoDependence)
+      return true;
+  }
+  return false;
+}
+
 struct AffineForReductionIter : public OpRewritePattern<affine::AffineForOp> {
   using OpRewritePattern<affine::AffineForOp>::OpRewritePattern;
+
+  // The load carried into `forOp`, in place of `load`: the store's address
+  // over its operands, the loop variable at its first value, read
+  // as `map`, with the load's attributes (its alignment, its aliasing).
+  static affine::AffineLoadOp loadBefore(affine::AffineForOp forOp,
+                                         affine::AffineLoadOp load,
+                                         affine::AffineStoreOp store,
+                                         AffineMap map,
+                                         PatternRewriter &rewriter) {
+    SmallVector<Value> operands(store.getMapOperands());
+    Value first;
+    for (Value &v : operands) {
+      if (v == forOp.getInductionVar()) {
+        if (!first)
+          first = affine::AffineApplyOp::create(rewriter, forOp.getLoc(),
+                                                forOp.getLowerBoundMap(),
+                                                forOp.getLowerBoundOperands());
+        v = first;
+      }
+    }
+    auto moved = affine::AffineLoadOp::create(
+        rewriter, load.getLoc(), store.getMemRef(), map, operands,
+        llvm::MaybeAlign(load.getAlignment().value_or(0)));
+    preserveDiscardableAttributes(moved, load);
+    return moved;
+  }
 
   LogicalResult matchAndRewrite(affine::AffineForOp forOp,
                                 PatternRewriter &rewriter) const override {
     auto limit = affine::getConstantTripCount(forOp);
-    if (!limit)
+    if (limit && *limit == 0)
       return failure();
-    if ((*limit) == 0)
+    // A loop that may run no times reads its accumulator only where it
+    // runs: the load carried in is guarded, and the value it is not is
+    // never read, as the store carried out is guarded the same way.
+    std::optional<std::pair<IntegerSet, SmallVector<Value>>> guard;
+    if (!limit) {
+      SmallVector<Value> operands;
+      IntegerSet runs = runsOnceSet(forOp, operands);
+      guard.emplace(runs, std::move(operands));
+    }
+    // the first iteration, where the value carried in is read
+    if (forOp.getLowerBoundMap().getNumResults() != 1)
       return failure();
     Block *block = forOp.getBody();
     SmallVector<affine::AffineStoreOp> stores;
     block->walk([&](affine::AffineStoreOp store) {
-      bool legal = store->getParentOp() == forOp;
+      bool legal =
+          store->getParentOp() == forOp && addressOutlivesLoop(forOp, store);
       Value memref = store.getMemRef();
       if (!definedOutside(memref, forOp))
         legal = false;
@@ -6732,7 +8375,9 @@ struct AffineForReductionIter : public OpRewritePattern<affine::AffineForOp> {
           continue;
         if (!forOp->isAncestor(user))
           continue;
-        legal &= isReadOnly(user);
+        auto other = dyn_cast<affine::AffineStoreOp>(user);
+        legal &= isReadOnly(user) ||
+                 (other && storesApart(forOp.getInductionVar(), store, other));
       }
       if (legal)
         stores.push_back(store);
@@ -6747,27 +8392,48 @@ struct AffineForReductionIter : public OpRewritePattern<affine::AffineForOp> {
         if (!forOp->isAncestor(user))
           continue;
         if (auto load = dyn_cast<affine::AffineLoadOp>(user)) {
-          if (load.getMapOperands() != store.getMapOperands())
-            continue;
+          // the load's map over the store's operands, which may order them
+          // differently
+          AffineMap storeMap = store.getAffineMap();
+          ValueRange storeOperands = store.getMapOperands();
           AffineMap loadMap = load.getAffineMap();
           bool legal = true;
+          SmallVector<AffineExpr> loadDimReps, loadSymReps;
+          for (auto [i, v] : llvm::enumerate(load.getMapOperands())) {
+            auto it = llvm::find(storeOperands, v);
+            if (it == storeOperands.end()) {
+              legal = false;
+              break;
+            }
+            unsigned pos = it - storeOperands.begin();
+            AffineExpr e =
+                pos < storeMap.getNumDims()
+                    ? rewriter.getAffineDimExpr(pos)
+                    : rewriter.getAffineSymbolExpr(pos - storeMap.getNumDims());
+            (i < loadMap.getNumDims() ? loadDimReps : loadSymReps).push_back(e);
+          }
+          if (!legal)
+            continue;
+          loadMap = loadMap.replaceDimsAndSymbols(loadDimReps, loadSymReps,
+                                                  storeMap.getNumDims(),
+                                                  storeMap.getNumSymbols());
           SmallVector<AffineExpr> dimReps;
-          SmallVector<AffineExpr> dimReps2;
           SmallVector<AffineExpr> symReps;
           for (int i = 0; i < loadMap.getNumDims(); i++) {
             dimReps.push_back(rewriter.getAffineDimExpr(i));
-            dimReps2.push_back(rewriter.getAffineDimExpr(i));
           }
           for (int i = 0; i < loadMap.getNumSymbols(); i++)
             symReps.push_back(rewriter.getAffineSymbolExpr(i));
-          for (auto &&[i, val] : llvm::enumerate(load.getMapOperands())) {
+          for (auto &&[i, val] : llvm::enumerate(storeOperands)) {
             if (val == forOp.getInductionVar()) {
-              if (i >= loadMap.getNumDims()) {
+              // a value carried from one element to the next needs the
+              // trip count, to know the last; one accumulated in place
+              // does not
+              if (i >= loadMap.getNumDims() || guard) {
                 legal = false;
                 break;
               }
               dimReps[i] = dimReps[i] + rewriter.getAffineConstantExpr(1);
-              dimReps2[i] = rewriter.getAffineConstantExpr(0);
             }
           }
           if (!legal)
@@ -6775,17 +8441,14 @@ struct AffineForReductionIter : public OpRewritePattern<affine::AffineForOp> {
           auto loadMap2 = loadMap.replaceDimsAndSymbols(
               dimReps, symReps, loadMap.getNumDims(), loadMap.getNumSymbols());
           loadMap2 = simplifyAffineMap(loadMap2);
-          if (store.getAffineMap() != loadMap2)
+          if (simplifyAffineMap(store.getAffineMap()) != loadMap2)
             continue;
           Operation *loadParen = load;
           while (loadParen->getParentOp() != forOp)
             loadParen = loadParen->getParentOp();
           if (!loadParen->isBeforeInBlock(store))
             continue;
-          replacedLoads.emplace_back(
-              load, loadMap.replaceDimsAndSymbols(dimReps2, symReps,
-                                                  loadMap.getNumDims(),
-                                                  loadMap.getNumSymbols()));
+          replacedLoads.emplace_back(load, loadMap);
         }
       }
       if (replacedLoads.size() != 0)
@@ -6798,14 +8461,29 @@ struct AffineForReductionIter : public OpRewritePattern<affine::AffineForOp> {
     SmallVector<Value, 4> newIterArgs;
     llvm::append_range(newIterArgs, forOp.getInits());
     rewriter.setInsertionPoint(forOp);
-    IRMapping map;
-    map.map(forOp.getInductionVar(),
-            arith::ConstantIndexOp::create(rewriter, forOp.getLoc(), 0));
     for (auto &&[store, loads] : todo) {
-      auto movedLoad =
-          cast<affine::AffineLoadOp>(rewriter.clone(*loads[0].first, map));
-      movedLoad.setMap(loads[0].second);
-      newIterArgs.push_back(movedLoad);
+      Value init;
+      if (guard) {
+        auto ifOp = affine::AffineIfOp::create(
+            rewriter, forOp.getLoc(), loads[0].first.getType(), guard->first,
+            guard->second, /*withElseRegion=*/true);
+        rewriter.setInsertionPointToStart(ifOp.getThenBlock());
+        auto movedLoad =
+            loadBefore(forOp, loads[0].first, store, loads[0].second, rewriter);
+        affine::AffineYieldOp::create(rewriter, forOp.getLoc(),
+                                      movedLoad.getResult());
+        rewriter.setInsertionPointToStart(ifOp.getElseBlock());
+        Value unread = arith::ConstantOp::create(
+            rewriter, forOp.getLoc(),
+            rewriter.getZeroAttr(loads[0].first.getType()));
+        affine::AffineYieldOp::create(rewriter, forOp.getLoc(), unread);
+        rewriter.setInsertionPoint(forOp);
+        init = ifOp.getResult(0);
+      } else {
+        init =
+            loadBefore(forOp, loads[0].first, store, loads[0].second, rewriter);
+      }
+      newIterArgs.push_back(init);
     }
 
     // create the for.
@@ -6860,24 +8538,30 @@ struct AffineForReductionSink : public OpRewritePattern<affine::AffineForOp> {
   LogicalResult matchAndRewrite(affine::AffineForOp forOp,
                                 PatternRewriter &rewriter) const override {
     auto limit = affine::getConstantTripCount(forOp);
-    if (!limit)
-      return failure();
-    if ((*limit) == 0)
+    if (limit && *limit == 0)
       return failure();
     if (forOp.getStep() != 1)
       return failure();
     auto ubMap = forOp.getUpperBoundMap();
     if (ubMap.getNumResults() != 1)
       return failure();
-    auto ubExpr = dyn_cast<AffineConstantExpr>(ubMap.getResult(0));
-    if (!ubExpr)
-      return failure();
-    auto ub = ubExpr.getValue();
+    // A loop that may run no times stores only where it runs; its store
+    // must then not read the variable, which its last value would replace.
+    std::optional<std::pair<IntegerSet, SmallVector<Value>>> guard;
+    std::optional<int64_t> ub;
+    if (auto ubExpr = dyn_cast<AffineConstantExpr>(ubMap.getResult(0)))
+      ub = ubExpr.getValue();
+    if (!limit) {
+      SmallVector<Value> operands;
+      IntegerSet runs = runsOnceSet(forOp, operands);
+      guard.emplace(runs, std::move(operands));
+    }
 
     Block *block = forOp.getBody();
     SmallVector<affine::AffineStoreOp> stores;
     block->walk([&](affine::AffineStoreOp store) {
-      bool legal = store->getParentOp() == forOp;
+      bool legal =
+          store->getParentOp() == forOp && addressOutlivesLoop(forOp, store);
       Value memref = store.getMemRef();
       if (!definedOutside(memref, forOp))
         legal = false;
@@ -6886,7 +8570,17 @@ struct AffineForReductionSink : public OpRewritePattern<affine::AffineForOp> {
           continue;
         if (!forOp->isAncestor(user))
           continue;
-        legal = false;
+        // Another store writes a different element in every iteration; a
+        // load never reads what the store wrote within the loop.
+        if (auto other = dyn_cast<affine::AffineStoreOp>(user)) {
+          if (!storesApart(forOp.getInductionVar(), store, other))
+            legal = false;
+        } else if (auto load = dyn_cast<affine::AffineReadOpInterface>(user)) {
+          if (loadMayReadStoreInLoop(forOp, store, load))
+            legal = false;
+        } else {
+          legal = false;
+        }
       }
       if (legal)
         stores.push_back(store);
@@ -6919,8 +8613,12 @@ struct AffineForReductionSink : public OpRewritePattern<affine::AffineForOp> {
       if (!legal)
         continue;
 
-      auto inp = forOp.getInits()[yldIdx].getDefiningOp<affine::AffineLoadOp>();
-      if (!inp)
+      // the value carried in is a load, or one guarded by the loop running
+      Value init = forOp.getInits()[yldIdx];
+      if (auto guarded = init.getDefiningOp<affine::AffineIfOp>())
+        if (guarded.hasElse() && guarded.getNumResults() == 1)
+          init = guarded.getThenBlock()->getTerminator()->getOperand(0);
+      if (!init.getDefiningOp<affine::AffineLoadOp>())
         continue;
 
       SmallVector<AffineExpr> dimReps;
@@ -6936,12 +8634,12 @@ struct AffineForReductionSink : public OpRewritePattern<affine::AffineForOp> {
 
       for (auto &&[i, val] : llvm::enumerate(store.getMapOperands())) {
         if (val == forOp.getInductionVar()) {
-          if (i >= map.getNumDims()) {
+          if (i >= map.getNumDims() || !ub) {
             legal = false;
             break;
           }
           dimReps[i] = rewriter.getAffineConstantExpr(0);
-          dimReps2[i] = rewriter.getAffineConstantExpr(ub - 1);
+          dimReps2[i] = rewriter.getAffineConstantExpr(*ub - 1);
         }
       }
       if (!legal)
@@ -6950,7 +8648,7 @@ struct AffineForReductionSink : public OpRewritePattern<affine::AffineForOp> {
       auto loadMap = map.replaceDimsAndSymbols(
           dimReps, symReps, map.getNumDims(), map.getNumSymbols());
       loadMap = simplifyAffineMap(loadMap);
-      if (store.getAffineMap() != loadMap)
+      if (simplifyAffineMap(store.getAffineMap()) != loadMap)
         continue;
 
       auto storeMap2 = map.replaceDimsAndSymbols(
@@ -6969,6 +8667,13 @@ struct AffineForReductionSink : public OpRewritePattern<affine::AffineForOp> {
         store->moveAfter(forOp);
         store.getValueMutable().set(forOp->getResult(yldIdx));
       });
+      if (guard) {
+        rewriter.setInsertionPointAfter(forOp);
+        auto ifOp = affine::AffineIfOp::create(rewriter, store.getLoc(),
+                                               guard->first, guard->second,
+                                               /*withElseRegion=*/false);
+        rewriter.moveOpBefore(store, ifOp.getThenBlock()->getTerminator());
+      }
       changed = true;
     }
 
@@ -7223,6 +8928,99 @@ struct SCFForCopyCarry : public OpRewritePattern<scf::ForOp> {
   }
 };
 
+// An affine.for that runs at most once is not a loop: one that never runs
+// gives its initial values, one that runs once is its body at the lower
+// bound, and one that may run once or not at all, its upper bound a minimum
+// that includes the lower bound plus one step, is that body under the
+// condition that every upper bound exceeds the lower. Left a loop, it would
+// only reach the parallelization, whose dependence check compares every pair
+// of its accesses to find nothing to carry.
+struct AffineForAtMostOnce : public OpRewritePattern<AffineForOp> {
+  using OpRewritePattern<AffineForOp>::OpRewritePattern;
+  LogicalResult matchAndRewrite(AffineForOp forOp,
+                                PatternRewriter &rewriter) const override {
+    AffineMap lbMap = forOp.getLowerBoundMap();
+    AffineMap ubMap = forOp.getUpperBoundMap();
+    if (lbMap.getNumResults() != 1)
+      return failure();
+
+    // Each upper bound less the lower, over both bounds' operands: the dims
+    // of each, then the symbols of each.
+    unsigned lbDims = lbMap.getNumDims(), ubDims = ubMap.getNumDims();
+    unsigned lbSyms = lbMap.getNumSymbols(), ubSyms = ubMap.getNumSymbols();
+    auto lbOperands = forOp.getLowerBoundOperands();
+    auto ubOperands = forOp.getUpperBoundOperands();
+    SmallVector<Value> operands(lbOperands.begin(),
+                                lbOperands.begin() + lbDims);
+    operands.append(ubOperands.begin(), ubOperands.begin() + ubDims);
+    operands.append(lbOperands.begin() + lbDims, lbOperands.end());
+    operands.append(ubOperands.begin() + ubDims, ubOperands.end());
+    AffineExpr lb = lbMap.getResult(0);
+    SmallVector<AffineExpr> diffs;
+    for (AffineExpr ub : ubMap.getResults())
+      diffs.push_back(
+          ub.shiftDims(ubDims, lbDims).shiftSymbols(ubSyms, lbSyms) - lb);
+    AffineMap diffMap = AffineMap::get(lbDims + ubDims, lbSyms + ubSyms, diffs,
+                                       forOp.getContext());
+    affine::canonicalizeMapAndOperands(&diffMap, &operands);
+    diffMap = simplifyAffineMap(diffMap);
+
+    int64_t step = forOp.getStepAsInt();
+    bool atMostOnce = false, never = false;
+    SmallVector<AffineExpr> runs;
+    for (AffineExpr diff : diffMap.getResults()) {
+      if (auto c = dyn_cast<AffineConstantExpr>(diff)) {
+        atMostOnce |= c.getValue() <= step;
+        never |= c.getValue() <= 0;
+        continue;
+      }
+      runs.push_back(diff - 1);
+    }
+    if (!atMostOnce)
+      return failure();
+    if (never) {
+      rewriter.replaceOp(forOp, forOp.getInits());
+      return success();
+    }
+
+    Location loc = forOp.getLoc();
+    Value iv = affine::AffineApplyOp::create(rewriter, loc, lbMap, lbOperands);
+    SmallVector<Value> args{iv};
+    llvm::append_range(args, forOp.getInits());
+    if (runs.empty()) {
+      auto yield = cast<AffineYieldOp>(forOp.getBody()->getTerminator());
+      SmallVector<Value> results(yield.getOperands());
+      rewriter.eraseOp(yield);
+      rewriter.inlineBlockBefore(forOp.getBody(), forOp, args);
+      rewriter.replaceOp(forOp, results);
+      return success();
+    }
+
+    IntegerSet set =
+        IntegerSet::get(diffMap.getNumDims(), diffMap.getNumSymbols(), runs,
+                        SmallVector<bool>(runs.size(), false));
+    SmallVector<Value> setOperands(operands);
+    affine::canonicalizeSetAndOperands(&set, &setOperands);
+    auto ifOp = AffineIfOp::create(rewriter, loc, forOp.getResultTypes(), set,
+                                   setOperands,
+                                   /*withElseRegion=*/forOp.getNumResults());
+    Block *thenBlock = ifOp.getThenBlock();
+    if (!thenBlock->empty())
+      rewriter.eraseOp(thenBlock->getTerminator());
+    rewriter.inlineBlockBefore(forOp.getBody(), thenBlock, thenBlock->end(),
+                               args);
+    if (forOp.getNumResults()) {
+      Block *elseBlock = ifOp.getElseBlock();
+      if (!elseBlock->empty())
+        rewriter.eraseOp(elseBlock->getTerminator());
+      rewriter.setInsertionPointToEnd(elseBlock);
+      AffineYieldOp::create(rewriter, loc, forOp.getInits());
+    }
+    rewriter.replaceOp(forOp, ifOp.getResults());
+    return success();
+  }
+};
+
 // Drops the carried values of an affine.for whose result and argument are
 // both unused (scf.for's canonicalization does this for scf.for).
 struct AffineForDeadCarry : public OpRewritePattern<AffineForOp> {
@@ -7412,6 +9210,273 @@ struct HoistParallelOutOfRunsCheck : public OpRewritePattern<AffineIfOp> {
   }
 };
 
+// +0.0 added to a sum an affine.parallel reduces: the sum starts from the
+// reduction's identity, +0.0, so it is never -0.0 (adding anything to +0.0
+// never gives -0.0), and adding +0.0 to it leaves it as it is, without
+// asking for no signed zeros. Parallelizing a loop that accumulates from 0.0
+// leaves this addition of the loop's initial value.
+struct ParallelSumPlusZero : public OpRewritePattern<arith::AddFOp> {
+  using OpRewritePattern<arith::AddFOp>::OpRewritePattern;
+  LogicalResult matchAndRewrite(arith::AddFOp add,
+                                PatternRewriter &rewriter) const override {
+    for (unsigned side = 0; side < 2; ++side) {
+      auto sum = dyn_cast<OpResult>(add.getOperand(side));
+      auto par = sum ? dyn_cast<AffineParallelOp>(sum.getOwner()) : nullptr;
+      if (!par || !matchPattern(add.getOperand(1 - side), m_PosZeroFloat()))
+        continue;
+      auto kind =
+          cast<AtomicRMWKindAttr>(par.getReductions()[sum.getResultNumber()]);
+      if (kind.getValue() != AtomicRMWKind::addf)
+        continue;
+      rewriter.replaceOp(add, sum);
+      return success();
+    }
+    return failure();
+  }
+};
+
+// The constant c and the other operand x of a max or min of `v` with a
+// constant, looking through a signed cast to index (which commutes with the
+// signed max and min): x as an index value already in use before `before`
+// when there is one (so it is the same symbol as the index math reads),
+// else null. isMax tells which it is.
+static bool matchExtremumWithConstant(Value v, Operation *before, Value &x,
+                                      int64_t &c, bool &isMax) {
+  Value inner = v;
+  bool cast = false;
+  if (auto ic = v.getDefiningOp<arith::IndexCastOp>()) {
+    inner = ic.getIn();
+    cast = true;
+  }
+  Operation *op = inner.getDefiningOp();
+  if (!isa_and_nonnull<arith::MaxSIOp, arith::MinSIOp>(op))
+    return false;
+  isMax = isa<arith::MaxSIOp>(op);
+  APInt cv;
+  Value other;
+  if (matchPattern(op->getOperand(1), m_ConstantInt(&cv)))
+    other = op->getOperand(0);
+  else if (matchPattern(op->getOperand(0), m_ConstantInt(&cv)))
+    other = op->getOperand(1);
+  else
+    return false;
+  c = cv.getSExtValue();
+  x = nullptr;
+  if (!cast) {
+    x = other;
+    return true;
+  }
+  DominanceInfo dom;
+  for (Operation *user : other.getUsers()) {
+    auto ic = dyn_cast<arith::IndexCastOp>(user);
+    if (ic && ic.getType().isIndex() &&
+        dom.properlyDominates(ic.getOperation(), before)) {
+      x = ic.getResult();
+      return true;
+    }
+  }
+  return true;
+}
+
+// Within `region`, where `cond` (over `condOperands`) holds, the max or min
+// of a value with a constant that the region reads and `cond` decides: the
+// operand it equals there, the constant or the value as an index already in
+// use before `before` (the same symbol the index math reads). Whether any
+// was rewritten.
+static bool rewriteDecidedExtrema(Region &region, IntegerSet cond,
+                                  ValueRange condOperands, Operation *before,
+                                  PatternRewriter &rewriter) {
+  llvm::SetVector<Value> captured;
+  getUsedValuesDefinedAbove(region, captured);
+  AffineExpr s0 = getAffineSymbolExpr(0, before->getContext());
+  bool changed = false;
+  for (Value v : captured) {
+    Value x;
+    int64_t c;
+    bool isMax;
+    if (!v.getType().isIndex() ||
+        !matchExtremumWithConstant(v, before, x, c, isMax) || !x ||
+        !isValidSymbol(x))
+      continue;
+    // x - c >= 0 makes a max x and a min c; c - x >= 0 the other way
+    bool xWins;
+    if (setImplies(cond, condOperands,
+                   IntegerSet::get(0, 1, isMax ? s0 - c : c - s0, false), x))
+      xWins = true;
+    else if (setImplies(cond, condOperands,
+                        IntegerSet::get(0, 1, isMax ? c - s0 : s0 - c, false),
+                        x))
+      xWins = false;
+    else
+      continue;
+    Value replacement = x;
+    if (!xWins) {
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPoint(before);
+      replacement =
+          arith::ConstantIndexOp::create(rewriter, before->getLoc(), c);
+    }
+    rewriter.replaceUsesWithIf(v, replacement, [&](OpOperand &use) {
+      return region.isAncestor(use.getOwner()->getParentRegion());
+    });
+    changed = true;
+  }
+  return changed;
+}
+
+// Inside an affine.if whose condition decides a max or min of a value with
+// a constant that the branch reads, as a rotated loop's trip count
+// (`if (n >= 1) for (0 .. max(n, 1))`) is: the operand it equals there.
+struct ExtremumUnderAffineIf : public OpRewritePattern<AffineIfOp> {
+  using OpRewritePattern<AffineIfOp>::OpRewritePattern;
+  LogicalResult matchAndRewrite(AffineIfOp ifOp,
+                                PatternRewriter &rewriter) const override {
+    SmallVector<Value> operands(ifOp.getOperands());
+    return success(rewriteDecidedExtrema(
+        ifOp.getThenRegion(), ifOp.getIntegerSet(), operands, ifOp, rewriter));
+  }
+};
+
+// The same inside the body of a loop, where the loop runs: every upper
+// bound exceeds every lower bound (`for (0 .. n) { ... max(n, 1) ... }` reads
+// n there).
+template <typename LoopOp>
+struct ExtremumInAffineLoop : public OpRewritePattern<LoopOp> {
+  using OpRewritePattern<LoopOp>::OpRewritePattern;
+  LogicalResult matchAndRewrite(LoopOp loop,
+                                PatternRewriter &rewriter) const override {
+    SmallVector<Value> operands;
+    IntegerSet runs = runsOnceSet(loop, operands);
+    return success(rewriteDecidedExtrema(loop.getRegion(), runs, operands, loop,
+                                         rewriter));
+  }
+};
+
+// Whether `op`, in the then branch of an affine.if on `cond`, does nothing
+// where cond fails: a loop that runs no iteration there, an affine.if
+// without results or else of such ops, or a pure op.
+static bool noOpUnless(Operation *op, IntegerSet cond, ValueRange operands) {
+  SmallVector<Value> runsOperands;
+  if (auto forOp = dyn_cast<AffineForOp>(op)) {
+    IntegerSet runs = runsOnceSet(forOp, runsOperands);
+    return setImplies(runs, runsOperands, cond, operands);
+  }
+  if (auto par = dyn_cast<AffineParallelOp>(op)) {
+    IntegerSet runs = runsOnceSet(par, runsOperands);
+    return setImplies(runs, runsOperands, cond, operands);
+  }
+  if (auto ifOp = dyn_cast<AffineIfOp>(op))
+    return !ifOp.hasElse() && ifOp.getNumResults() == 0 &&
+           llvm::all_of(ifOp.getThenBlock()->without_terminator(),
+                        [&](Operation &inner) {
+                          return noOpUnless(&inner, cond, operands);
+                        });
+  return isPure(op);
+}
+
+// An affine.if without results or else whose branch does nothing where its
+// condition fails, as the check that a rotated loop nest runs: the branch
+// runs unconditionally.
+struct HoistBranchOutOfRunsCheck : public OpRewritePattern<AffineIfOp> {
+  using OpRewritePattern<AffineIfOp>::OpRewritePattern;
+  LogicalResult matchAndRewrite(AffineIfOp ifOp,
+                                PatternRewriter &rewriter) const override {
+    if (ifOp.hasElse() || ifOp.getNumResults() != 0)
+      return failure();
+    Block *thenBlock = ifOp.getThenBlock();
+    if (thenBlock->without_terminator().empty())
+      return failure();
+    IntegerSet cond = ifOp.getIntegerSet();
+    SmallVector<Value> operands(ifOp.getOperands());
+    for (Operation &op : thenBlock->without_terminator())
+      if (!noOpUnless(&op, cond, operands))
+        return failure();
+    rewriter.eraseOp(thenBlock->getTerminator());
+    rewriter.inlineBlockBefore(thenBlock, ifOp);
+    rewriter.eraseOp(ifOp);
+    return success();
+  }
+};
+
+// A value an affine.for carries that each iteration advances by the same
+// integer, `x = x + c` with c defined outside the loop: an induction
+// variable. In the k-th iteration (k = (iv - lb) floordiv step) it is
+// init + k * c, and after the loop init + n * c for the loop's n iterations,
+// all in the value's own type, which wraps as the repeated additions do. Its
+// uses become those, and the carry, then unused, goes.
+struct CarriedInduction : public OpRewritePattern<AffineForOp> {
+  using OpRewritePattern<AffineForOp>::OpRewritePattern;
+  LogicalResult matchAndRewrite(AffineForOp forOp,
+                                PatternRewriter &rewriter) const override {
+    if (forOp.getLowerBoundMap().getNumResults() != 1 ||
+        forOp.getUpperBoundMap().getNumResults() != 1)
+      return failure();
+    Operation *yield = forOp.getBody()->getTerminator();
+    for (auto [pos, arg] : llvm::enumerate(forOp.getRegionIterArgs())) {
+      auto type = dyn_cast<IntegerType>(arg.getType());
+      if (!type || type.getWidth() == 1 || arg.use_empty())
+        continue;
+      auto add = yield->getOperand(pos).getDefiningOp<arith::AddIOp>();
+      if (!add || add->getBlock() != forOp.getBody())
+        continue;
+      Value step = add.getLhs() == arg   ? add.getRhs()
+                   : add.getRhs() == arg ? add.getLhs()
+                                         : Value();
+      if (!step || step == arg ||
+          forOp->isAncestor(step.getParentRegion()->getParentOp()))
+        continue;
+      Value init = forOp.getInits()[pos];
+      Location loc = forOp.getLoc();
+      MLIRContext *ctx = forOp.getContext();
+      int64_t loopStep = forOp.getStepAsInt();
+
+      // in the body: init + ((iv - lb) floordiv step) * c
+      {
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPointToStart(forOp.getBody());
+        AffineMap lb = forOp.getLowerBoundMap();
+        AffineExpr k = (getAffineDimExpr(0, ctx) -
+                        lb.getResult(0).shiftDims(lb.getNumDims(), 1))
+                           .floorDiv(loopStep);
+        SmallVector<Value> operands{forOp.getInductionVar()};
+        llvm::append_range(operands, forOp.getLowerBoundOperands());
+        Value kIndex = AffineApplyOp::create(
+            rewriter, loc,
+            AffineMap::get(1 + lb.getNumDims(), lb.getNumSymbols(), k),
+            operands);
+        Value kInt = arith::IndexCastOp::create(rewriter, loc, type, kIndex);
+        Value offset = arith::MulIOp::create(rewriter, loc, kInt, step);
+        Value value = arith::AddIOp::create(rewriter, loc, init, offset);
+        rewriter.replaceAllUsesWith(arg, value);
+      }
+
+      // after the loop: init + max(0, (ub - lb) ceildiv step) * c
+      Value result = forOp.getResult(pos);
+      if (!result.use_empty()) {
+        OpBuilder::InsertionGuard guard(rewriter);
+        rewriter.setInsertionPointAfter(forOp);
+        Value lbV =
+            AffineApplyOp::create(rewriter, loc, forOp.getLowerBoundMap(),
+                                  forOp.getLowerBoundOperands());
+        Value ubV =
+            AffineApplyOp::create(rewriter, loc, forOp.getUpperBoundMap(),
+                                  forOp.getUpperBoundOperands());
+        Value span = arith::SubIOp::create(rewriter, loc, ubV, lbV);
+        Value stepV = arith::ConstantIndexOp::create(rewriter, loc, loopStep);
+        Value trips = arith::CeilDivSIOp::create(rewriter, loc, span, stepV);
+        Value zero = arith::ConstantIndexOp::create(rewriter, loc, 0);
+        Value n = arith::MaxSIOp::create(rewriter, loc, trips, zero);
+        Value nInt = arith::IndexCastOp::create(rewriter, loc, type, n);
+        Value offset = arith::MulIOp::create(rewriter, loc, nInt, step);
+        Value last = arith::AddIOp::create(rewriter, loc, init, offset);
+        rewriter.replaceAllUsesWith(result, last);
+      }
+      return success();
+    }
+    return failure();
+  }
+};
+
 void mlir::enzyme::populateAffineCFGPatterns(
     RewritePatternSet &rpl, bool enable_split_on_affine_if_constants) {
   MLIRContext *context = rpl.getContext();
@@ -7427,10 +9492,16 @@ void mlir::enzyme::populateAffineCFGPatterns(
           MoveSelectToAffine, AffineIfSimplification, AffineIfSimplificationIsl,
           CombineAffineIfs, MergeNestedAffineParallelLoops,
           PrepMergeNestedAffineParallelLoops, MergeNestedAffineParallelIf,
-          MergeParallelInductions, OptimizeRem, CanonicalieForBounds,
-          SinkStoreInIf, SinkStoreInAffineIf, AddAddCstEnd, LiftMemrefRead,
-          CompareVs1, AffineForReductionIter, AffineForReductionSink>(context,
-                                                                      2);
+          MergeParallelInductions, OptimizeRem, OptimizeDiv, FoldRemPlusDivMul,
+          CanonicalieForBounds, SinkStoreInIf, SinkStoreInAffineIf,
+          ParallelSumPlusZero, ExtremumUnderAffineIf, CarriedInduction,
+          ExtremumInAffineLoop<AffineForOp>,
+          ExtremumInAffineLoop<AffineParallelOp>, HoistBranchOutOfRunsCheck,
+          AddAddCstEnd, LiftMemrefRead, SplitMemrefStore, CompareVs1,
+          AffineForReductionIter, AffineForReductionSink,
+          FoldExtremumUnderGuard<arith::MaxSIOp, true>,
+          FoldExtremumUnderGuard<arith::MinSIOp, false>>(context, 2);
+  rpl.add<SplitMemrefLoad>(context, 1);
   if (enable_split_on_affine_if_constants) {
     rpl.add<SplitOnAffineIfConstants<scf::ForOp>,
             SplitOnAffineIfConstants<scf::IfOp>>(context, 2);
@@ -7441,6 +9512,10 @@ void mlir::enzyme::populateAffineCFGPatterns(
   rpl.add<SimplifyAndOr, SimplifyOrAnd>(context, 2);
   rpl.add<AffineForCopyCarry, SCFForCopyCarry>(context, 2);
   rpl.add<AffineForDeadCarry>(context, 2);
+  populateAffineIfDeadResultsPatterns(rpl);
+  populateAssumedBoundsDivRemPatterns(rpl);
+  // ahead of the parallelization, which would otherwise take the loop first
+  rpl.add<AffineForAtMostOnce>(context, 3);
   rpl.add<HoistForOutOfRunsCheck, HoistParallelOutOfRunsCheck>(context, 2);
   rpl.add<SplitParallelInductions, MaskedAffineParallel>(context, 1);
 }
@@ -7515,8 +9590,12 @@ bool valueCmp(Cmp cmp, Value bval, ValueOrInt val) {
   }
 
   if (auto baval = dyn_cast<BlockArgument>(bval)) {
-    if (affine::AffineForOp afFor =
-            dyn_cast<affine::AffineForOp>(baval.getOwner()->getParentOp())) {
+    // Only the induction variable is bounded by the loop's maps; a carried
+    // value is anything.
+    auto afFor = dyn_cast<affine::AffineForOp>(baval.getOwner()->getParentOp());
+    if (afFor && afFor.getInductionVar() != baval)
+      return false;
+    if (afFor) {
       auto for_lb = afFor.getLowerBoundMap().getResults()[baval.getArgNumber()];
       auto for_ub = afFor.getUpperBoundMap().getResults()[baval.getArgNumber()];
       switch (cmp) {
@@ -7888,17 +9967,431 @@ static bool isLocallyDefined(Value v, Operation *enclosingOp) {
 }
 
 /// Returns the nesting depth of this statement, i.e., the number of loops
-/// surrounding this statement.
+/// surrounding this statement within its affine scope: the loops the
+/// dependence analysis puts in an access's domain (getEnclosingAffineOps stops
+/// at the scope), not those around it, as around a kernel launched in a loop
+/// of the host.
 static unsigned getNestingDepth(Operation *op) {
   Operation *currOp = op;
   unsigned depth = 0;
   while ((currOp = currOp->getParentOp())) {
+    if (currOp->hasTrait<OpTrait::AffineScope>())
+      break;
     if (isa<AffineForOp>(currOp))
       depth++;
     if (auto parOp = dyn_cast<AffineParallelOp>(currOp))
       depth += parOp.getNumDims();
   }
   return depth;
+}
+
+// Registers as a symbol of `domain` each of `operands` defined outside
+// `outer` that the domain would otherwise reject: a value that is not a valid
+// symbol where it is defined (one computed in a conditional of the function,
+// above the affine scope the nest is in) keeps its value through the nest.
+static void addOuterOperandsAsSymbols(FlatAffineValueConstraints &domain,
+                                      Operation *outer, ValueRange operands) {
+  for (Value v : operands)
+    if (!domain.containsVar(v) && !isAffineInductionVar(v) &&
+        !isValidSymbol(v) && !v.getDefiningOp<AffineApplyOp>() &&
+        !outer->isAncestor(v.getParentRegion()->getParentOp()))
+      domain.appendSymbolVar(v);
+}
+
+// affine::getIndexSet of the affine ops `ops` enclosing `access`, outermost
+// first, where a bound or condition operand defined outside the nest counts
+// as a symbol (see addOuterOperandsAsSymbols); getIndexSet fails on one that
+// is not a valid symbol where it is defined. The condition of an affine.if
+// holds under its then branch only: an access under the else branch is left
+// unconstrained by it, as affine::getOpIndexSet leaves it, which only adds
+// dependences.
+static LogicalResult nestDomain(Operation *access, ArrayRef<Operation *> ops,
+                                FlatAffineValueConstraints &domain) {
+  SmallVector<Operation *> loops;
+  for (Operation *op : ops) {
+    if (!isa<AffineForOp, AffineIfOp, AffineParallelOp>(op))
+      return failure();
+    if (isa<AffineForOp, AffineParallelOp>(op))
+      loops.push_back(op);
+  }
+  SmallVector<Value> indices;
+  extractInductionVars(loops, indices);
+  domain = FlatAffineValueConstraints(indices.size(), /*numSymbols=*/0,
+                                      /*numLocals=*/0, indices);
+  if (ops.empty())
+    return success();
+  for (Operation *op : ops)
+    addOuterOperandsAsSymbols(domain, ops.front(), op->getOperands());
+  for (Operation *op : ops) {
+    if (auto forOp = dyn_cast<AffineForOp>(op)) {
+      if (failed(domain.addAffineForOpDomain(forOp)))
+        return failure();
+    } else if (auto ifOp = dyn_cast<AffineIfOp>(op)) {
+      if (!ifOp.hasElse() ||
+          !ifOp.getElseRegion().isAncestor(access->getParentRegion()))
+        domain.addAffineIfOpDomain(ifOp);
+    } else if (failed(domain.addAffineParallelOpDomain(
+                   cast<AffineParallelOp>(op)))) {
+      return failure();
+    }
+  }
+  return success();
+}
+
+// `v` as an index: itself, or an index cast of it that dominates `at`.
+static Value asIndex(Value v, Operation *at, DominanceInfo &dom) {
+  if (v.getType().isIndex())
+    return v;
+  for (Operation *user : v.getUsers())
+    if (auto ic = dyn_cast<arith::IndexCastOp>(user))
+      if (ic.getType().isIndex() &&
+          dom.properlyDominates(ic.getOperation(), at))
+        return ic.getResult();
+  return nullptr;
+}
+
+// Every index `v` is read as that dominates `at`: its index casts, and the
+// index casts of its extensions. They all agree where v is non-negative.
+static void indexForms(Value v, Operation *at, DominanceInfo &dom,
+                       SmallVectorImpl<Value> &forms) {
+  for (Operation *user : v.getUsers()) {
+    if (isa<arith::IndexCastOp, arith::IndexCastUIOp>(user) &&
+        user->getResult(0).getType().isIndex() &&
+        dom.properlyDominates(user, at))
+      forms.push_back(user->getResult(0));
+    else if (isa<arith::ExtUIOp, arith::ExtSIOp>(user))
+      indexForms(user->getResult(0), at, dom, forms);
+  }
+}
+
+// The constraints that `cond` taking the value `holds` gives over the values
+// it compares (as indices), appended to `facts`/`eqs` over `syms`: an and
+// that holds or an or that fails gives each of its operands, a signed
+// comparison a linear constraint. A sign-extending cast keeps a signed
+// comparison. A value compared to a constant and found non-negative is read
+// the same through each of its index forms, which are then one value.
+static void addConditionFacts(Value cond, bool holds, Operation *at,
+                              DominanceInfo &dom, SmallVectorImpl<Value> &syms,
+                              SmallVectorImpl<AffineExpr> &facts,
+                              SmallVectorImpl<bool> &eqs) {
+  Operation *def = cond.getDefiningOp();
+  if (!def)
+    return;
+  if ((holds && isa<arith::AndIOp>(def)) ||
+      (!holds && isa<arith::OrIOp>(def))) {
+    for (Value operand : def->getOperands())
+      addConditionFacts(operand, holds, at, dom, syms, facts, eqs);
+    return;
+  }
+  auto cmp = dyn_cast<arith::CmpIOp>(def);
+  if (!cmp)
+    return;
+  MLIRContext *ctx = def->getContext();
+  auto side = [&](Value v) -> AffineExpr {
+    APInt c;
+    if (matchPattern(v, m_ConstantInt(&c)))
+      return getAffineConstantExpr(c.getSExtValue(), ctx);
+    Value idx = asIndex(v, at, dom);
+    if (!idx)
+      return AffineExpr();
+    auto it = llvm::find(syms, idx);
+    if (it == syms.end()) {
+      syms.push_back(idx);
+      it = std::prev(syms.end());
+    }
+    return getAffineSymbolExpr(it - syms.begin(), ctx);
+  };
+  auto pred =
+      holds ? cmp.getPredicate() : arith::invertPredicate(cmp.getPredicate());
+  // x != 0, which a strict comparison with 0 gives too: the square of x,
+  // x * x without signed wrap, is at least 1. Its index forms read as such, as
+  // the count NQ = Q1D * Q1D of a kernel does past a check on Q1D.
+  {
+    Value x;
+    APInt c;
+    if (matchPattern(cmp.getRhs(), m_ConstantInt(&c)) && c.isZero())
+      x = cmp.getLhs();
+    else if (matchPattern(cmp.getLhs(), m_ConstantInt(&c)) && c.isZero())
+      x = cmp.getRhs();
+    if (x && (pred == arith::CmpIPredicate::ne ||
+              pred == arith::CmpIPredicate::sgt ||
+              pred == arith::CmpIPredicate::slt)) {
+      for (Operation *user : x.getUsers()) {
+        auto mul = dyn_cast<arith::MulIOp>(user);
+        if (!mul || mul.getLhs() != x || mul.getRhs() != x ||
+            !bitEnumContainsAll(mul.getOverflowFlags(),
+                                arith::IntegerOverflowFlags::nsw))
+          continue;
+        SmallVector<Value> forms;
+        indexForms(mul.getResult(), at, dom, forms);
+        if (Value idx = asIndex(mul.getResult(), at, dom))
+          forms.push_back(idx);
+        for (Value form : forms) {
+          AffineExpr e = side(form);
+          if (!e)
+            continue;
+          facts.push_back(e - 1);
+          eqs.push_back(false);
+        }
+      }
+    }
+  }
+  AffineExpr a = side(cmp.getLhs()), b = side(cmp.getRhs());
+  if (!a || !b)
+    return;
+  // v > c or v >= c for a constant c >= 0 (or -1 for >): v is non-negative,
+  // and its other index forms equal the one read
+  {
+    Value v;
+    APInt c;
+    bool nonneg = false;
+    if (matchPattern(cmp.getRhs(), m_ConstantInt(&c))) {
+      v = cmp.getLhs();
+      nonneg = (pred == arith::CmpIPredicate::sgt && c.sge(-1)) ||
+               (pred == arith::CmpIPredicate::sge && c.sge(0)) ||
+               (pred == arith::CmpIPredicate::eq && c.sge(0));
+    } else if (matchPattern(cmp.getLhs(), m_ConstantInt(&c))) {
+      v = cmp.getRhs();
+      nonneg = (pred == arith::CmpIPredicate::slt && c.sge(-1)) ||
+               (pred == arith::CmpIPredicate::sle && c.sge(0)) ||
+               (pred == arith::CmpIPredicate::eq && c.sge(0));
+    }
+    if (nonneg) {
+      SmallVector<Value> forms;
+      indexForms(v, at, dom, forms);
+      Value first = asIndex(v, at, dom);
+      AffineExpr firstExpr = side(first);
+      for (Value form : forms) {
+        if (form == first)
+          continue;
+        AffineExpr e = side(form);
+        if (!e)
+          continue;
+        facts.push_back(e - firstExpr);
+        eqs.push_back(true);
+      }
+    }
+  }
+  switch (pred) {
+  case arith::CmpIPredicate::slt:
+    facts.push_back(b - a - 1);
+    break;
+  case arith::CmpIPredicate::sle:
+    facts.push_back(b - a);
+    break;
+  case arith::CmpIPredicate::sgt:
+    facts.push_back(a - b - 1);
+    break;
+  case arith::CmpIPredicate::sge:
+    facts.push_back(a - b);
+    break;
+  case arith::CmpIPredicate::eq:
+    facts.push_back(a - b);
+    eqs.push_back(true);
+    return;
+  default:
+    return;
+  }
+  eqs.push_back(false);
+}
+
+// Whether `to` is reachable from `from` along the successors of the blocks
+// of their region.
+static bool reaches(Block *from, Block *to) {
+  SmallVector<Block *> work{from};
+  llvm::SmallPtrSet<Block *, 16> seen{from};
+  while (!work.empty()) {
+    Block *b = work.pop_back_val();
+    if (b == to)
+      return true;
+    for (Block *succ : b->getSuccessors())
+      if (seen.insert(succ).second)
+        work.push_back(succ);
+  }
+  return false;
+}
+
+// The facts the conditional branches of the function on the way to `at`, an
+// op of its body, give: where one successor of a branch that dominates its
+// block cannot reach it, it only runs with the condition taking the other
+// way, as past an MFEM_VERIFY, whose failing side ends in a call that does
+// not return; and an scf.if `at` is under runs only with its condition
+// taking the way to the region it is in. The values compared are read as
+// index casts dominating `at`.
+static IntegerSet guardFacts(Operation *at, Operation *loop, DominanceInfo &dom,
+                             SmallVectorImpl<Value> &syms) {
+  SmallVector<AffineExpr> facts;
+  SmallVector<bool> eqs;
+  Block *block = at->getBlock();
+  Region *region = block->getParent();
+  if (!region->hasOneBlock()) {
+    auto &tree = dom.getDomTree(region);
+    for (auto *node = tree.getNode(block); node && node->getIDom();
+         node = node->getIDom()) {
+      Block *d = node->getIDom()->getBlock();
+      auto br = dyn_cast<cf::CondBranchOp>(d->getTerminator());
+      if (!br)
+        continue;
+      bool fromTrue = reaches(br.getTrueDest(), block);
+      bool fromFalse = reaches(br.getFalseDest(), block);
+      if (fromTrue != fromFalse)
+        addConditionFacts(br.getCondition(), fromTrue, at, dom, syms, facts,
+                          eqs);
+    }
+  }
+  // the scf.ifs the loop analyzed is under, which are above every access
+  // of the loop
+  for (Operation *op = loop->getParentOp(); op && !isa<FunctionOpInterface>(op);
+       op = op->getParentOp()) {
+    auto ifOp = dyn_cast<scf::IfOp>(op);
+    if (!ifOp)
+      continue;
+    bool inThen = ifOp.getThenRegion().isAncestor(loop->getParentRegion());
+    addConditionFacts(ifOp.getCondition(), inThen, loop, dom, syms, facts, eqs);
+  }
+  if (facts.empty())
+    return IntegerSet();
+  return IntegerSet::get(0, syms.size(), facts, eqs);
+}
+
+// The facts the accesses of `block` give about the values outside a loop
+// nest: an access to a statically shaped memref directly in the block runs
+// at every point of the nest whenever any point runs (the enclosing ops are
+// loops whose bounds read only values outside them), so at the corners of
+// the nest too, where it must stay in bounds as an access out of bounds is
+// undefined. The nest is that of `enclosing`, whose affine.ifs may only
+// read values outside its loops.
+static void addInBoundsFacts(Block *block, ArrayRef<Operation *> enclosing,
+                             FlatAffineValueConstraints &domain) {
+  // Only add in-bounds facts when every op between `block` and the outermost
+  // op in `enclosing` is in `enclosing`; an intervening non-affine conditional
+  // (such as `scf.if`) inside the nest means accesses in `block` may not
+  // execute at every corner of the nest.
+  if (enclosing.empty())
+    return;
+  for (Operation *parent = block->getParentOp();
+       parent && !parent->hasTrait<OpTrait::AffineScope>();
+       parent = parent->getParentOp()) {
+    if (!llvm::is_contained(enclosing, parent))
+      return;
+    if (parent == enclosing.front())
+      break;
+  }
+  MLIRContext *ctx = block->getParentOp()->getContext();
+  SmallVector<Value> syms;
+  auto symFor = [&](Value v) {
+    auto it = llvm::find(syms, v);
+    if (it == syms.end()) {
+      syms.push_back(v);
+      it = std::prev(syms.end());
+    }
+    return getAffineSymbolExpr(it - syms.begin(), ctx);
+  };
+  // each loop variable's first and last value, over the values outside
+  SmallVector<Value> ivs;
+  SmallVector<AffineExpr> firsts, lasts;
+  auto addBounds = [&](Value iv, AffineMap lb, ValueRange lbOperands,
+                       AffineMap ub, ValueRange ubOperands) {
+    if (lb.getNumResults() != 1 || ub.getNumResults() != 1)
+      return false;
+    auto toSyms = [&](AffineExpr e, AffineMap map, ValueRange operands) {
+      SmallVector<AffineExpr> repl;
+      for (Value v : operands) {
+        if (llvm::is_contained(ivs, v))
+          return AffineExpr();
+        repl.push_back(symFor(v));
+      }
+      return e.replaceDimsAndSymbols(
+          ArrayRef(repl).take_front(map.getNumDims()),
+          ArrayRef(repl).drop_front(map.getNumDims()));
+    };
+    AffineExpr first = toSyms(lb.getResult(0), lb, lbOperands);
+    AffineExpr last = toSyms(ub.getResult(0), ub, ubOperands);
+    if (!first || !last)
+      return false;
+    ivs.push_back(iv);
+    firsts.push_back(first);
+    lasts.push_back(last - 1);
+    return true;
+  };
+  for (Operation *op : enclosing) {
+    if (auto forOp = dyn_cast<AffineForOp>(op)) {
+      if (forOp.getStepAsInt() != 1 ||
+          !addBounds(forOp.getInductionVar(), forOp.getLowerBoundMap(),
+                     forOp.getLowerBoundOperands(), forOp.getUpperBoundMap(),
+                     forOp.getUpperBoundOperands()))
+        return;
+    } else if (auto par = dyn_cast<AffineParallelOp>(op)) {
+      for (unsigned d = 0, e = par.getNumDims(); d < e; ++d)
+        if (par.getSteps()[d] != 1 ||
+            !addBounds(par.getIVs()[d], par.getLowerBoundMap(d),
+                       par.getLowerBoundsOperands(), par.getUpperBoundMap(d),
+                       par.getUpperBoundsOperands()))
+          return;
+    } else if (auto ifOp = dyn_cast<AffineIfOp>(op)) {
+      // a condition on no loop variable holds at every point or none
+      if (llvm::any_of(ifOp.getOperands(),
+                       [&](Value v) { return llvm::is_contained(ivs, v); }))
+        return;
+    } else {
+      return;
+    }
+  }
+
+  SmallVector<AffineExpr> facts;
+  for (Operation &op : *block) {
+    if (!isa<AffineReadOpInterface, AffineWriteOpInterface>(op))
+      continue;
+    MemRefAccess access(&op);
+    auto type = dyn_cast<MemRefType>(access.memref.getType());
+    if (!type || !type.hasStaticShape())
+      continue;
+    AffineValueMap avm;
+    access.getAccessMap(&avm);
+    AffineMap map = avm.getAffineMap();
+    for (auto [d, e] : llvm::enumerate(map.getResults())) {
+      // the index as loop variables (dims, in the order of ivs) over the
+      // values outside
+      SmallVector<AffineExpr> dimRepl, symRepl;
+      bool ok = true;
+      for (unsigned k = 0, n = map.getNumInputs(); k < n && ok; ++k) {
+        Value v = avm.getOperand(k);
+        auto pos = llvm::find(ivs, v);
+        AffineExpr r = pos != ivs.end()
+                           ? getAffineDimExpr(pos - ivs.begin(), ctx)
+                           : symFor(v);
+        (k < map.getNumDims() ? dimRepl : symRepl).push_back(r);
+      }
+      AffineExpr idx = e.replaceDimsAndSymbols(dimRepl, symRepl);
+      SmallVector<int64_t> flat;
+      if (!idx.isPureAffine() ||
+          failed(getFlattenedAffineExpr(idx, ivs.size(), syms.size(), &flat)) ||
+          flat.size() != ivs.size() + syms.size() + 1)
+        continue;
+      // the rest: the index with every loop variable at zero
+      AffineExpr rest = getAffineConstantExpr(flat.back(), ctx);
+      for (unsigned j = 0; j < syms.size(); ++j)
+        rest = rest + getAffineSymbolExpr(j, ctx) * flat[ivs.size() + j];
+      AffineExpr lo = rest, hi = rest;
+      for (unsigned k = 0; k < ivs.size(); ++k) {
+        int64_t c = flat[k];
+        lo = lo + (c > 0 ? firsts[k] : lasts[k]) * c;
+        hi = hi + (c > 0 ? lasts[k] : firsts[k]) * c;
+      }
+      facts.push_back(lo);
+      facts.push_back(type.getDimSize(d) - 1 - hi);
+    }
+  }
+  if (facts.empty())
+    return;
+  bool error = false;
+  SetConstraints cst(IntegerSet::get(0, syms.size(), facts,
+                                     SmallVector<bool>(facts.size(), false)),
+                     syms, &error);
+  if (error)
+    return;
+  domain.mergeAndAlignVarsWithOther(0, &cst);
+  domain.append(cst);
 }
 
 namespace {
@@ -7963,10 +10456,74 @@ struct InvariantTerms {
     return it->second;
   }
 
+  // A product of operands with a coefficient: one term of an expression
+  // multiplied out.
+  struct Monomial {
+    int64_t coeff;
+    SmallVector<AffineExpr> vars; // dims and symbols, sorted
+  };
+
+  // `e`, a tree of sums and products over the operands and constants,
+  // multiplied out into monomials; nullopt when it divides or takes a
+  // remainder, which do not distribute.
+  static std::optional<SmallVector<Monomial>> expand(AffineExpr e) {
+    if (auto c = dyn_cast<AffineConstantExpr>(e))
+      return SmallVector<Monomial>{{c.getValue(), {}}};
+    if (isa<AffineDimExpr, AffineSymbolExpr>(e))
+      return SmallVector<Monomial>{{1, {e}}};
+    auto bin = dyn_cast<AffineBinaryOpExpr>(e);
+    if (!bin)
+      return std::nullopt;
+    auto lhs = expand(bin.getLHS()), rhs = expand(bin.getRHS());
+    if (!lhs || !rhs)
+      return std::nullopt;
+    SmallVector<Monomial> out;
+    if (bin.getKind() == AffineExprKind::Add) {
+      out = *lhs;
+      out.append(rhs->begin(), rhs->end());
+    } else if (bin.getKind() == AffineExprKind::Mul) {
+      for (const Monomial &a : *lhs)
+        for (const Monomial &b : *rhs) {
+          Monomial m{a.coeff * b.coeff, a.vars};
+          m.vars.append(b.vars.begin(), b.vars.end());
+          llvm::sort(m.vars, [](AffineExpr x, AffineExpr y) {
+            return x.getAsOpaquePointer() < y.getAsOpaquePointer();
+          });
+          out.push_back(std::move(m));
+        }
+    } else {
+      return std::nullopt;
+    }
+    return out;
+  }
+
   // `e` with each largest loop-invariant subexpression that is not affine
-  // replaced by its placeholder, appended to `symbols`.
+  // replaced by its placeholder, appended to `symbols`. A sum of products is
+  // multiplied out first, so that the invariant product under a different
+  // coefficient or offset in another access, (e * 3 + 1) * n against
+  // (e * 3) * n, say, is the same placeholder in both.
   AffineExpr abstract(AffineExpr e, ValueRange operands, unsigned numDims,
                       SmallVectorImpl<Value> &symbols) {
+    if (!e.isPureAffine())
+      if (auto monomials = expand(e)) {
+        MLIRContext *ctx = e.getContext();
+        AffineExpr sum = getAffineConstantExpr(0, ctx);
+        for (Monomial &m : *monomials) {
+          AffineExpr term = getAffineConstantExpr(1, ctx);
+          for (AffineExpr v : m.vars)
+            term = term * v;
+          if (!term.isPureAffine() && isInvariant(term, operands, numDims)) {
+            Value v = placeholder(term, operands, numDims);
+            auto *it = llvm::find(symbols, v);
+            unsigned pos = std::distance(symbols.begin(), it);
+            if (it == symbols.end())
+              symbols.push_back(v);
+            term = getAffineSymbolExpr(pos, ctx);
+          }
+          sum = sum + term * m.coeff;
+        }
+        return sum;
+      }
     if (!e.isPureAffine() && isInvariant(e, operands, numDims)) {
       Value v = placeholder(e, operands, numDims);
       auto *it = llvm::find(symbols, v);
@@ -7983,6 +10540,35 @@ struct InvariantTerms {
     return getAffineBinaryOpExpr(bin.getKind(), lhs, rhs);
   }
 
+  // The facts of the function's branches on the way to `op`, per op of the
+  // function's body that holds it.
+  DominanceInfo dom;
+  llvm::DenseMap<Operation *, std::pair<IntegerSet, SmallVector<Value>>> guards;
+
+  void addGuardFacts(Operation *op, FlatAffineValueConstraints &domain) {
+    auto fn = op->getParentOfType<FunctionOpInterface>();
+    if (!fn || fn->getNumRegions() == 0)
+      return;
+    Operation *at = fn->getRegion(0).findAncestorOpInRegion(*op);
+    if (!at)
+      return;
+    auto it = guards.find(at);
+    if (it == guards.end()) {
+      SmallVector<Value> syms;
+      IntegerSet set = guardFacts(at, loop, dom, syms);
+      it = guards.try_emplace(at, set, syms).first;
+    }
+    auto &[set, syms] = it->second;
+    if (!set)
+      return;
+    bool error = false;
+    SetConstraints cst(set, syms, &error);
+    if (error)
+      return;
+    domain.mergeAndAlignVarsWithOther(0, &cst);
+    domain.append(cst);
+  }
+
   // The access relation of `op`, as MemRefAccess::getAccessRelation builds
   // it, with the invariant terms abstracted.
   LogicalResult accessRelation(Operation *op,
@@ -7990,8 +10576,10 @@ struct InvariantTerms {
     SmallVector<Operation *> enclosing;
     getEnclosingAffineOps(*op, &enclosing);
     FlatAffineValueConstraints domain;
-    if (failed(getIndexSet(enclosing, &domain)))
+    if (failed(nestDomain(op, enclosing, domain)))
       return failure();
+    addInBoundsFacts(op->getBlock(), enclosing, domain);
+    addGuardFacts(op, domain);
     AffineValueMap access;
     MemRefAccess(op).getAccessMap(&access);
     AffineMap map = access.getAffineMap();
@@ -8011,23 +10599,133 @@ struct InvariantTerms {
 };
 } // namespace
 
-static bool isLoopMemoryParallel(AffineForOp forOp) {
+// Whether `op` only structures the ops nested in it, whose effects are all
+// the effects it has: the walk over a loop's body reaches those ops itself.
+// An access under an scf.if is analyzed as if it always ran, which only
+// adds dependences.
+static bool isStructural(Operation *op) {
+  return isa<AffineForOp, AffineYieldOp, AffineIfOp, AffineParallelOp,
+             scf::IfOp, scf::YieldOp>(op);
+}
+
+// Whether two accesses index one buffer, so that their relations compare:
+// two memref values of one type that are views of one object at no offset
+// from it, as the same pointer2memref taken in each arm of a branch the loop
+// body was duplicated under, index the same elements.
+static bool sameBuffer(Value a, Value b) {
+  return a.getType() == b.getType() &&
+         enzyme::oputils::getBaseObject(a, /*offsetAllowed=*/false) ==
+             enzyme::oputils::getBaseObject(b, /*offsetAllowed=*/false);
+}
+
+// Whether `op` is in `block`, or nested in an op that is.
+static bool blockHolds(Block *block, Operation *op) {
+  for (Block *b = op->getBlock(); b; b = b->getParentOp()->getBlock())
+    if (b == block)
+      return true;
+  return false;
+}
+
+// Whether every iteration of `forOp` runs `block`: it is the loop's body, or
+// the single block of a loop guaranteed at least one iteration whose block
+// is.
+static bool runsEveryIteration(Block *block, AffineForOp forOp) {
+  while (block != forOp.getBody()) {
+    Operation *parent = block->getParentOp();
+    if (parent->getNumRegions() != 1 || !parent->getRegion(0).hasOneBlock() ||
+        !guaranteedAtLeastOneIteration(parent))
+      return false;
+    block = parent->getBlock();
+  }
+  return true;
+}
+
+// A scratch of static shape an iteration of `forOp` writes whole before it
+// reads any of it, so that nothing flows through it from one iteration to
+// the next: MFEM's per-point matrix, real_t J[9], filled and inverted at
+// every quadrature point. It is private to the iteration, and a parallel
+// form of the loop gives each iteration its own. The users of the scratch,
+// loads and stores, all lie under `forOp`, in one block or nested in ops in
+// it (a user in another arm of a branch, or another block of a region, is
+// not held: it would read what an earlier iteration wrote); the block runs
+// in every iteration, and in it the stores directly in the block at
+// constant indices cover every element before any load, nested anywhere in
+// the block.
+static bool privateScratch(Value memref, AffineForOp forOp) {
+  auto type = dyn_cast<MemRefType>(memref.getType());
+  if (!type || !type.hasStaticShape() || type.getRank() != 1 ||
+      !memref.getDefiningOp<memref::AllocaOp>())
+    return false;
+  Block *block = nullptr;
+  for (Operation *user : memref.getUsers()) {
+    if (!isa<affine::AffineLoadOp, affine::AffineStoreOp>(user) ||
+        !forOp->isProperAncestor(user))
+      return false;
+    if (!block)
+      block = user->getBlock();
+    // up to the innermost block holding this user too (forOp's body, a
+    // single block, holds them all)
+    while (!blockHolds(block, user))
+      block = block->getParentOp()->getBlock();
+  }
+  if (!block || !runsEveryIteration(block, forOp))
+    return false;
+  llvm::SmallBitVector written(type.getDimSize(0));
+  for (Operation &op : *block) {
+    bool loads = false;
+    op.walk([&](affine::AffineLoadOp load) {
+      if (load.getMemRef() == memref)
+        loads = true;
+    });
+    if (loads)
+      break;
+    auto store = dyn_cast<affine::AffineStoreOp>(op);
+    if (!store || store.getMemRef() != memref)
+      continue;
+    auto index =
+        dyn_cast<AffineConstantExpr>(store.getAffineMap().getResult(0));
+    if (index && index.getValue() >= 0 && index.getValue() < type.getDimSize(0))
+      written.set(index.getValue());
+  }
+  return written.all();
+}
+
+static bool isLoopMemoryParallel(AffineForOp forOp,
+                                 SmallVectorImpl<Value> *privatized = nullptr) {
   // Any memref-typed iteration arguments are treated as serializing.
   if (llvm::any_of(forOp.getResultTypes(), llvm::IsaPred<BaseMemRefType>))
     return false;
 
   // Collect all load and store ops in loop nest rooted at 'forOp'.
   SmallVector<Operation *, 8> loadAndStoreOps;
+  // Reads at indices the analysis cannot follow (a gather through an index
+  // table): they meet no write as long as nothing in the loop writes the
+  // buffer they read.
+  SmallVector<memref::LoadOp> opaqueReads;
+  // the scratches found private to an iteration, and those found not
+  DenseMap<Value, bool> scratches;
+  auto isPrivate = [&](Value memref) {
+    auto it = scratches.find(memref);
+    if (it == scratches.end())
+      it = scratches.try_emplace(memref, privateScratch(memref, forOp)).first;
+    return it->second;
+  };
   auto walkResult = forOp.walk([&](Operation *op) -> WalkResult {
     if (auto readOp = dyn_cast<AffineReadOpInterface>(op)) {
-      // Memrefs that are allocated inside `forOp` need not be considered.
-      if (!isLocallyDefined(readOp.getMemRef(), forOp))
+      // Memrefs that are allocated inside `forOp` need not be considered,
+      // nor those private to an iteration.
+      if (!isLocallyDefined(readOp.getMemRef(), forOp) &&
+          !isPrivate(readOp.getMemRef()))
         loadAndStoreOps.push_back(op);
     } else if (auto writeOp = dyn_cast<AffineWriteOpInterface>(op)) {
       // Filter out stores the same way as above.
-      if (!isLocallyDefined(writeOp.getMemRef(), forOp))
+      if (!isLocallyDefined(writeOp.getMemRef(), forOp) &&
+          !isPrivate(writeOp.getMemRef()))
         loadAndStoreOps.push_back(op);
-    } else if (!isa<AffineForOp, AffineYieldOp, AffineIfOp>(op) &&
+    } else if (auto load = dyn_cast<memref::LoadOp>(op)) {
+      if (!isLocallyDefined(load.getMemRef(), forOp))
+        opaqueReads.push_back(load);
+    } else if (!isStructural(op) && !isa<LLVM::AssumeOp>(op) &&
                !hasSingleEffect<MemoryEffects::Allocate>(op) &&
                !isMemoryEffectFree(op)) {
       // Alloc-like ops inside `forOp` are fine (they don't impact
@@ -8043,31 +10741,42 @@ static bool isLoopMemoryParallel(AffineForOp forOp) {
   if (walkResult.wasInterrupted())
     return false;
 
-  // The dependence analysis compares the accesses of each memref value with
-  // each other only, taking two memref values never to alias, which holds
-  // for distinct buffers but not for two views of one: a loop that writes a
-  // buffer it also reaches through another view of it is not parallel.
-  llvm::MapVector<Value, SmallPtrSet<Value, 2>> views;
-  DenseSet<Value> written;
+  // The dependence analysis compares the accesses of one buffer with each
+  // other only, taking two buffers never to alias, which holds for distinct
+  // objects but not for two views of one at an offset from each other: a
+  // loop that writes an object it also reaches through such a view is not
+  // parallel.
+  SmallVector<Value> writtenMemrefs;
+  for (Operation *op : loadAndStoreOps)
+    if (isa<AffineWriteOpInterface>(op))
+      writtenMemrefs.push_back(MemRefAccess(op).memref);
   for (Operation *op : loadAndStoreOps) {
     Value memref = MemRefAccess(op).memref;
-    views[enzyme::oputils::getBaseObject(memref)].insert(memref);
-    if (isa<AffineWriteOpInterface>(op))
-      written.insert(enzyme::oputils::getBaseObject(memref));
+    for (Value written : writtenMemrefs)
+      if (!sameBuffer(memref, written) &&
+          enzyme::oputils::getBaseObject(memref) ==
+              enzyme::oputils::getBaseObject(written))
+        return false;
   }
-  for (auto &[base, memrefs] : views)
-    if (written.count(base) && memrefs.size() > 1)
-      return false;
+  for (memref::LoadOp load : opaqueReads)
+    for (Value memref : writtenMemrefs)
+      if (enzyme::oputils::mayAlias(load.getMemRef(), memref))
+        return false;
 
   // Dep check depth would be number of enclosing loops + 1.
   unsigned depth = ::getNestingDepth(forOp) + 1;
 
   // Check dependences between all pairs of ops in 'loadAndStoreOps', on
-  // access relations whose loop-invariant terms are abstracted.
+  // access relations whose loop-invariant terms are abstracted. A loop that
+  // runs at most once carries nothing from one iteration to the next, so its
+  // accesses need not be compared, however many it makes.
   InvariantTerms terms(forOp);
+  std::optional<uint64_t> tripCount = getConstantTripCount(forOp);
+  if (tripCount && *tripCount <= 1)
+    loadAndStoreOps.clear();
   for (auto *srcOp : loadAndStoreOps) {
     for (auto *dstOp : loadAndStoreOps) {
-      if (MemRefAccess(srcOp).memref != MemRefAccess(dstOp).memref ||
+      if (!sameBuffer(MemRefAccess(srcOp).memref, MemRefAccess(dstOp).memref) ||
           (!isa<AffineWriteOpInterface>(srcOp) &&
            !isa<AffineWriteOpInterface>(dstOp)))
         continue;
@@ -8077,19 +10786,205 @@ static bool isLoopMemoryParallel(AffineForOp forOp) {
       if (failed(terms.accessRelation(srcOp, srcRel)) ||
           failed(terms.accessRelation(dstOp, dstRel)))
         return false;
-      DependenceResult result = checkAccessDependence(srcRel, dstRel, depth);
+      DependenceResult result =
+          checkAccessDependence(std::move(srcRel), std::move(dstRel), depth);
       if (result.value != DependenceResult::NoDependence)
         return false;
     }
   }
+  if (privatized)
+    for (auto &[memref, isPrivate] : scratches)
+      if (isPrivate)
+        privatized->push_back(memref);
   return true;
 }
 
 /// Returns true if `forOp' is a parallel loop. If `parallelReductions` is
 /// provided, populates it with descriptors of the parallelizable reductions
 /// and treats them as not preventing parallelization.
+// The multiply-add accumulations `acc = fmuladd(a, b, acc)` a loop carries,
+// added to `reductions` (kept in the order of the carried values) as addf
+// reductions of the products: fmuladd permits but does not require fusing,
+// so it is `acc + a * b`. Their reduced value is left null, for the
+// parallelization to make as the product.
+static void addFMulAddReductions(AffineForOp forOp,
+                                 SmallVectorImpl<LoopReduction> &reductions) {
+  Operation *yield = forOp.getBody()->getTerminator();
+  for (auto [pos, acc] : llvm::enumerate(forOp.getRegionIterArgs())) {
+    if (llvm::any_of(reductions, [&](const LoopReduction &red) {
+          return red.iterArgPosition == pos;
+        }))
+      continue;
+    auto fma = yield->getOperand(pos).getDefiningOp<enzymexla::FMulAddOp>();
+    if (!fma || fma->getBlock() != forOp.getBody() || fma.getC() != acc ||
+        !acc.hasOneUse() || !fma->hasOneUse())
+      continue;
+    reductions.push_back(
+        LoopReduction{arith::AtomicRMWKind::addf, (unsigned)pos, Value()});
+  }
+  llvm::sort(reductions, [](const LoopReduction &a, const LoopReduction &b) {
+    return a.iterArgPosition < b.iterArgPosition;
+  });
+}
+
+// The reduction kind of `combined`, a combination of `acc` with a value
+// that does not read it: a multiply-add of acc adds a product.
+static std::optional<arith::AtomicRMWKind> accumulationKind(Value combined,
+                                                            Value acc) {
+  Operation *op = combined.getDefiningOp();
+  if (!op || op->getNumResults() != 1)
+    return std::nullopt;
+  if (auto fma = dyn_cast<enzymexla::FMulAddOp>(op)) {
+    if (fma.getC() != acc || fma.getA() == acc || fma.getB() == acc)
+      return std::nullopt;
+    return arith::AtomicRMWKind::addf;
+  }
+  if (op->getNumOperands() != 2 ||
+      (op->getOperand(0) == acc) == (op->getOperand(1) == acc))
+    return std::nullopt;
+  return llvm::TypeSwitch<Operation *, std::optional<arith::AtomicRMWKind>>(op)
+      .Case([](arith::AddFOp) { return arith::AtomicRMWKind::addf; })
+      .Case([](arith::MulFOp) { return arith::AtomicRMWKind::mulf; })
+      .Case([](arith::AddIOp) { return arith::AtomicRMWKind::addi; })
+      .Case([](arith::MulIOp) { return arith::AtomicRMWKind::muli; })
+      .Case([](arith::OrIOp) { return arith::AtomicRMWKind::ori; })
+      .Case([](arith::AndIOp) { return arith::AtomicRMWKind::andi; })
+      .Case([](arith::XOrIOp) { return arith::AtomicRMWKind::xori; })
+      .Default([](Operation *) { return std::nullopt; });
+}
+
+// A value an affine.for carries that it accumulates only where a condition
+// holds, `acc = c ? acc + x : acc`, through an scf.if, affine.if or select
+// (`cond`, its result `r`): the arm, or operand, that combines acc with x is
+// `combined`.
+struct ConditionalAccumulation {
+  Operation *cond;
+  unsigned r;
+  Value combined;
+  arith::AtomicRMWKind kind;
+};
+
+static std::optional<ConditionalAccumulation>
+matchConditionalAccumulation(AffineForOp forOp, unsigned pos) {
+  Value acc = forOp.getRegionIterArgs()[pos];
+  auto res =
+      dyn_cast<OpResult>(forOp.getBody()->getTerminator()->getOperand(pos));
+  if (!res || res.getOwner()->getBlock() != forOp.getBody() || !res.hasOneUse())
+    return std::nullopt;
+  Operation *cond = res.getOwner();
+  Value combined;
+  Operation *accUser = cond;
+  if (auto sel = dyn_cast<arith::SelectOp>(cond)) {
+    if (sel.getTrueValue() == acc)
+      combined = sel.getFalseValue();
+    else if (sel.getFalseValue() == acc)
+      combined = sel.getTrueValue();
+  } else if (isa<scf::IfOp, AffineIfOp>(cond) && !cond->getRegion(1).empty()) {
+    Operation *thenYield = cond->getRegion(0).front().getTerminator();
+    Operation *elseYield = cond->getRegion(1).front().getTerminator();
+    unsigned r = res.getResultNumber();
+    if (elseYield->getOperand(r) == acc) {
+      combined = thenYield->getOperand(r);
+      accUser = elseYield;
+    } else if (thenYield->getOperand(r) == acc) {
+      combined = elseYield->getOperand(r);
+      accUser = thenYield;
+    }
+    if (combined && combined.getDefiningOp() &&
+        combined.getDefiningOp()->getParentOp() != cond)
+      return std::nullopt;
+  }
+  if (!combined || combined == acc || !combined.hasOneUse())
+    return std::nullopt;
+  Operation *comb = combined.getDefiningOp();
+  // acc is read only by the combination and as the unchanged value
+  if (!comb || llvm::any_of(acc.getUsers(), [&](Operation *u) {
+        return u != comb && u != accUser;
+      }))
+    return std::nullopt;
+  auto kind = accumulationKind(combined, acc);
+  if (!kind)
+    return std::nullopt;
+  return ConditionalAccumulation{cond, res.getResultNumber(), combined, *kind};
+}
+
+// The conditional accumulations a loop carries, added to `reductions` (kept
+// in the order of the carried values): it accumulates `c ? x : id`, with id
+// the combination's identity, wherever, a reduction. Their reduced value is
+// left null, for the parallelization to make.
+static void
+addConditionalReductions(AffineForOp forOp,
+                         SmallVectorImpl<LoopReduction> &reductions) {
+  for (unsigned pos = 0, e = forOp.getNumIterOperands(); pos < e; ++pos) {
+    if (llvm::any_of(reductions, [&](const LoopReduction &red) {
+          return red.iterArgPosition == pos;
+        }))
+      continue;
+    if (auto match = matchConditionalAccumulation(forOp, pos))
+      reductions.push_back(LoopReduction{match->kind, pos, Value()});
+  }
+  llvm::sort(reductions, [](const LoopReduction &a, const LoopReduction &b) {
+    return a.iterArgPosition < b.iterArgPosition;
+  });
+}
+
+// Rewrites the conditional accumulation `match` of `acc` so that what its if
+// or select gives is what it adds, x where the condition holds and the
+// combination's identity elsewhere (-0.0 for addf, which leaves a -0.0 sum
+// one): the if keeps its branches, nothing in them runs where it did not.
+// Returns that value.
+static Value rewriteConditionalAccumulation(const ConditionalAccumulation &m,
+                                            Value acc,
+                                            PatternRewriter &rewriter) {
+  Operation *comb = m.combined.getDefiningOp();
+  Location loc = comb->getLoc();
+  Value x;
+  if (auto fma = dyn_cast<enzymexla::FMulAddOp>(comb)) {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPoint(fma);
+    x = arith::MulFOp::create(
+        rewriter, loc, fma.getA(), fma.getB(),
+        arith::FastMathFlagsAttr::get(rewriter.getContext(),
+                                      arith::FastMathFlags::contract));
+  } else {
+    x = comb->getOperand(0) == acc ? comb->getOperand(1) : comb->getOperand(0);
+  }
+  Type type = acc.getType();
+  Value id;
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPoint(m.cond);
+    TypedAttr attr =
+        m.kind == arith::AtomicRMWKind::addf
+            ? TypedAttr(rewriter.getFloatAttr(type, -0.0))
+            : arith::getIdentityValueAttr(m.kind, type, rewriter, loc);
+    id = arith::ConstantOp::create(rewriter, loc, attr);
+  }
+  if (auto sel = dyn_cast<arith::SelectOp>(m.cond)) {
+    bool accTrue = sel.getTrueValue() == acc;
+    OpBuilder::InsertionGuard guard(rewriter);
+    rewriter.setInsertionPoint(sel);
+    Value added =
+        arith::SelectOp::create(rewriter, sel.getLoc(), sel.getCondition(),
+                                accTrue ? id : x, accTrue ? x : id);
+    rewriter.replaceOp(sel, added);
+    rewriter.eraseOp(comb);
+    return added;
+  }
+  Operation *thenYield = m.cond->getRegion(0).front().getTerminator();
+  Operation *elseYield = m.cond->getRegion(1).front().getTerminator();
+  bool accInElse = elseYield->getOperand(m.r) == acc;
+  Operation *combYield = accInElse ? thenYield : elseYield;
+  Operation *accYield = accInElse ? elseYield : thenYield;
+  rewriter.modifyOpInPlace(combYield, [&] { combYield->setOperand(m.r, x); });
+  rewriter.modifyOpInPlace(accYield, [&] { accYield->setOperand(m.r, id); });
+  rewriter.eraseOp(comb);
+  return m.cond->getResult(m.r);
+}
+
 static bool isLoopParallel(AffineForOp forOp,
-                           SmallVectorImpl<LoopReduction> *parallelReductions) {
+                           SmallVectorImpl<LoopReduction> *parallelReductions,
+                           SmallVectorImpl<Value> *privatized = nullptr) {
   unsigned numIterArgs = forOp.getNumIterOperands();
 
   // Loop is not parallel if it has SSA loop-carried dependences and reduction
@@ -8100,6 +10995,21 @@ static bool isLoopParallel(AffineForOp forOp,
   // Find supported reductions of requested.
   if (parallelReductions) {
     getSupportedReductions(forOp, *parallelReductions);
+    // matchReduction follows the combining op's one use to the first
+    // terminator it reaches, which may be that of an affine.if in the loop
+    // rather than the loop's own: the loop then yields the if's result, no
+    // reduction. Keep the reductions whose combining op, in the loop's body,
+    // takes the carried value and is what the loop yields.
+    Operation *yield = forOp.getBody()->getTerminator();
+    llvm::erase_if(*parallelReductions, [&](const LoopReduction &red) {
+      unsigned pos = red.iterArgPosition;
+      Operation *combiner = yield->getOperand(pos).getDefiningOp();
+      return !combiner || combiner->getBlock() != forOp.getBody() ||
+             !llvm::is_contained(combiner->getOperands(),
+                                 forOp.getRegionIterArgs()[pos]);
+    });
+    addFMulAddReductions(forOp, *parallelReductions);
+    addConditionalReductions(forOp, *parallelReductions);
     // Return later to allow for identifying all parallel reductions even if
     // the loop is not parallel.
     if (parallelReductions->size() != numIterArgs)
@@ -8107,7 +11017,7 @@ static bool isLoopParallel(AffineForOp forOp,
   }
 
   // Check memory dependences.
-  return ::isLoopMemoryParallel(forOp);
+  return ::isLoopMemoryParallel(forOp, privatized);
 }
 
 /// Returns the closest surrounding block common to `opA` and `opB`. `opA` and
@@ -8171,27 +11081,97 @@ static bool srcAppearsBeforeDstInAncestralBlock(const MemRefAccess &srcAccess,
 
 // ------------------------- Vendored end -------------------------
 
-enum class DepType { RAW, WAR, RAR, WAW };
-
-static DepType getDepType(MemRefAccess src, MemRefAccess dst) {
-  bool srcW = isa<AffineWriteOpInterface>(src.opInst);
-  bool dstW = isa<AffineWriteOpInterface>(dst.opInst);
-  if (srcW && dstW)
-    return DepType::WAW;
-  if (srcW && !dstW)
-    return DepType::RAW;
-  if (!srcW && dstW)
-    return DepType::WAR;
-  return DepType::RAR;
+// Whether `opA` and `opB`, under `forOp`, are both in one loop inside it.
+static bool inOneLoopInside(Operation *opA, Operation *opB, AffineForOp forOp) {
+  for (Operation *op = getCommonBlockInAffineScope(opA, opB)->getParentOp();
+       op != forOp; op = op->getParentOp())
+    if (isa<AffineForOp>(op))
+      return true;
+  return false;
 }
 
-static bool isLoopMemoryLockStepExecutable(AffineForOp forOp) {
+// Whether `srcOp` and `dstOp`, of which one writes, may touch the same
+// element: `srcOp` in an earlier iteration of the loop at `depth` than `dstOp`
+// and both in one iteration of the loops around it or, with `depth` one past
+// the loops the two share, both in one iteration of all of those. Accesses to
+// two memrefs that sameBuffer does not take for one buffer never do.
+static DependenceResult accessDependence(InvariantTerms &terms,
+                                         Operation *srcOp, Operation *dstOp,
+                                         unsigned depth) {
+  if (!sameBuffer(MemRefAccess(srcOp).memref, MemRefAccess(dstOp).memref) ||
+      (!isa<AffineWriteOpInterface>(srcOp) &&
+       !isa<AffineWriteOpInterface>(dstOp)))
+    return DependenceResult::NoDependence;
+  presburger::IntegerRelation srcRel(
+      presburger::PresburgerSpace::getRelationSpace()),
+      dstRel(presburger::PresburgerSpace::getRelationSpace());
+  if (failed(terms.accessRelation(srcOp, srcRel)) ||
+      failed(terms.accessRelation(dstOp, dstRel)))
+    return DependenceResult::Failure;
+  return checkAccessDependence(std::move(srcRel), std::move(dstRel), depth);
+}
+
+// Finds an order of the operations of `body` that has the first of each pair
+// in `ahead` ahead of the second and each operation behind those whose results
+// it uses, taking at every step the earliest operation that can come next, so
+// that they keep their places where nothing asks otherwise. Returns false if
+// there is no such order.
+static bool lockStepOrder(Block *body,
+                          ArrayRef<std::pair<Operation *, Operation *>> ahead,
+                          SmallVectorImpl<Operation *> &order) {
+  SmallVector<Operation *> ops;
+  DenseMap<Operation *, unsigned> position;
+  for (Operation &op : body->without_terminator()) {
+    position[&op] = ops.size();
+    ops.push_back(&op);
+  }
+  // The operations that have to follow each one, and how many each one still
+  // has to follow.
+  SmallVector<SmallVector<unsigned, 2>> followers(ops.size());
+  SmallVector<unsigned> pending(ops.size(), 0);
+  for (auto [first, second] : ahead) {
+    followers[position.lookup(first)].push_back(position.lookup(second));
+    pending[position.lookup(second)]++;
+  }
+  for (unsigned i = 0; i < ops.size(); i++)
+    for (Operation *user : ops[i]->getUsers()) {
+      auto it = position.find(body->findAncestorOpInBlock(*user));
+      if (it == position.end())
+        continue;
+      followers[i].push_back(it->second);
+      pending[it->second]++;
+    }
+  while (order.size() < ops.size()) {
+    unsigned next = 0;
+    while (next < ops.size() && (!ops[next] || pending[next]))
+      next++;
+    if (next == ops.size())
+      return false;
+    order.push_back(ops[next]);
+    ops[next] = nullptr;
+    for (unsigned follower : followers[next])
+      pending[follower]--;
+  }
+  return true;
+}
+
+// Whether `forOp` can be run in lock step as far as memory goes: each
+// operation of its body for all the iterations at once, one operation after
+// the other, with every dependence between iterations kept. When it can,
+// `order` holds the operations in the order that takes, or nothing if that is
+// the order they are in.
+static bool
+isLoopMemoryLockStepExecutable(AffineForOp forOp,
+                               SmallVectorImpl<Operation *> &order) {
   // Any memref-typed iteration arguments are treated as serializing.
   if (llvm::any_of(forOp.getResultTypes(), llvm::IsaPred<BaseMemRefType>))
     return false;
 
   // Collect all load and store ops in loop nest rooted at 'forOp'.
   SmallVector<Operation *> loadAndStoreOps;
+  // Whether those are all the body does to memory. A body that allocates may
+  // also access what it allocated, which is not among them.
+  bool onlyThoseEffects = true;
   auto walkResult = forOp.walk([&](Operation *op) -> WalkResult {
     if (auto readOp = dyn_cast<AffineReadOpInterface>(op)) {
       // Memrefs that are allocated inside `forOp` need not be considered.
@@ -8202,9 +11182,10 @@ static bool isLoopMemoryLockStepExecutable(AffineForOp forOp) {
       if (!isLocallyDefined(writeOp.getMemRef(), forOp))
         loadAndStoreOps.push_back(op);
     } else if (!isa<AffineForOp, AffineYieldOp, AffineIfOp, scf::IfOp,
-                    scf::YieldOp>(op) &&
-               !isReadNone(op)) {
-      return WalkResult::interrupt();
+                    scf::YieldOp, LLVM::AssumeOp>(op)) {
+      if (!isReadNone(op))
+        return WalkResult::interrupt();
+      onlyThoseEffects &= isMemoryEffectFree(op);
     }
 
     return WalkResult::advance();
@@ -8217,76 +11198,85 @@ static bool isLoopMemoryLockStepExecutable(AffineForOp forOp) {
   // Dep check depth would be number of enclosing loops + 1.
   unsigned depth = ::getNestingDepth(forOp) + 1;
 
-  // Check dependences between all pairs of ops in 'loadAndStoreOps'.
+  // Check dependences between all pairs of ops in 'loadAndStoreOps', on the
+  // access relations isLoopMemoryParallel builds (loop-invariant terms
+  // abstracted, with what the nest's in-bounds accesses and the checks on the
+  // way to it establish). Accesses to different memrefs, or that only read,
+  // have none.
+  InvariantTerms terms(forOp);
+  Block *body = forOp.getBody();
+  // The pairs of operations of the body of which the first has to run ahead
+  // of the second, and whether they all are in that order.
+  SmallVector<std::pair<Operation *, Operation *>> ahead;
+  bool inOrder = true;
   for (auto *srcOp : loadAndStoreOps) {
-    MemRefAccess srcAccess(srcOp);
     for (auto *dstOp : loadAndStoreOps) {
       LLVM_DEBUG(llvm::dbgs() << "Checking dep\n"
                               << "src: " << *srcOp << "\n"
                               << "dst: " << *dstOp << "\n");
-      MemRefAccess dstAccess(dstOp);
-      SmallVector<DependenceComponent, 2> dcs;
-      DependenceResult result = checkMemrefAccessDependence(
-          srcAccess, dstAccess, depth, nullptr, &dcs);
+      DependenceResult result = accessDependence(terms, srcOp, dstOp, depth);
 
       if (result.value == DependenceResult::Failure) {
         LLVM_DEBUG(llvm::dbgs() << "Failed\n");
         return false;
       }
 
-      // I haven't thought through the logic in this case, conservatively fail
-      // for now.
-      bool eitherNestedInNestedFor =
-          dstOp->getParentOfType<affine::AffineForOp>() != forOp ||
-          srcOp->getParentOfType<affine::AffineForOp>() != forOp;
-      if (eitherNestedInNestedFor)
+      if (result.value == DependenceResult::NoDependence)
+        continue;
+
+      // Lock step keeps a dependence src -> dst if it runs the operation src
+      // is in ahead of the one dst is in. Within one operation of the body
+      // (an instruction and itself, two instructions under a conditional)
+      // they run as they are written, and that has to have src first. Two
+      // instructions in a loop of their own are another matter: raised in
+      // lock step in turn, that loop runs its operations in an order of its
+      // own, and raised as a loop, one iteration after the other, so that
+      // which of the two runs first is not known here.
+      Operation *first = body->findAncestorOpInBlock(*srcOp);
+      Operation *second = body->findAncestorOpInBlock(*dstOp);
+      if (first != second) {
+        ahead.push_back({first, second});
+        inOrder &= first->isBeforeInBlock(second);
+      } else if (inOneLoopInside(srcOp, dstOp, forOp) ||
+                 !srcAppearsBeforeDstInAncestralBlock(MemRefAccess(srcOp),
+                                                      MemRefAccess(dstOp))) {
+        LLVM_DEBUG(llvm::dbgs() << "Would break dependence\n");
         return false;
-
-      if (srcOp == dstOp) {
-        // Since we will be executing different iterations of the same
-        // instruction at the same time in lock step fashion, any dependence
-        // here is illegal.
-        if (result.value == DependenceResult::HasDependence) {
-          LLVM_DEBUG(llvm::dbgs()
-                     << "Would break dependence on same instruction\n");
-          return false;
-        }
-      }
-
-      // We will execute dst -> src in lock step
-      if (!srcAppearsBeforeDstInAncestralBlock(srcAccess, dstAccess)) {
-        // If there is any dependence src -> dst it means we will break it
-        // under lock step execution.
-        if (result.value == DependenceResult::HasDependence) {
-          auto ty = getDepType(srcAccess, dstAccess);
-          // Breaking a WAR dependency is fine because our lock step reads
-          // will result in the correct value being read.
-          if (ty == DepType::WAR) {
-            LLVM_DEBUG(llvm::dbgs() << "WAR allowed\n");
-          } else if (ty == DepType::RAR) {
-            LLVM_DEBUG(llvm::dbgs() << "RAR allowed\n");
-          } else if (ty == DepType::WAW) {
-            LLVM_DEBUG(llvm::dbgs() << "WAW not allowed\n");
-            return false;
-          } else if (ty == DepType::RAW) {
-            LLVM_DEBUG(llvm::dbgs() << "RAW not allowed\n");
-            return false;
-          }
-        }
       }
     }
   }
-  return true;
+  if (inOrder)
+    return true;
+  if (!onlyThoseEffects)
+    return false;
+
+  // Another order may keep them all: within an iteration, only operations
+  // that may touch one element have to stay in the order they are in.
+  for (auto *srcOp : loadAndStoreOps) {
+    Operation *first = body->findAncestorOpInBlock(*srcOp);
+    for (auto *dstOp : loadAndStoreOps) {
+      Operation *second = body->findAncestorOpInBlock(*dstOp);
+      if (first == second || !first->isBeforeInBlock(second))
+        continue;
+      DependenceResult result =
+          accessDependence(terms, srcOp, dstOp, depth + 1);
+      if (result.value != DependenceResult::NoDependence)
+        ahead.push_back({first, second});
+    }
+  }
+  return lockStepOrder(body, ahead, order);
 }
 
+// `order`: see isLoopMemoryLockStepExecutable.
 bool isLoopLockStepExecutable(
-    AffineForOp forOp, SmallVectorImpl<LoopReduction> *parallelReductions) {
+    AffineForOp forOp, SmallVectorImpl<LoopReduction> *parallelReductions,
+    SmallVectorImpl<Operation *> &order) {
   unsigned numIterArgs = forOp.getNumIterOperands();
 
   if (numIterArgs > 0 && !parallelReductions)
     return false;
 
-  return ::isLoopMemoryLockStepExecutable(forOp);
+  return ::isLoopMemoryLockStepExecutable(forOp, order);
 }
 
 struct AffineParallelizePattern : public OpRewritePattern<affine::AffineForOp> {
@@ -8297,7 +11287,9 @@ struct AffineParallelizePattern : public OpRewritePattern<affine::AffineForOp> {
   LogicalResult matchAndRewrite(affine::AffineForOp forOp,
                                 PatternRewriter &rewriter) const override {
     SmallVector<LoopReduction> reductions;
-    if (!::isLoopParallel(forOp, parallelReductions ? &reductions : nullptr))
+    SmallVector<Value> privatized;
+    if (!::isLoopParallel(forOp, parallelReductions ? &reductions : nullptr,
+                          &privatized))
       return rewriter.notifyMatchFailure(forOp, "!isLoopParallel");
 
     // Fail early if there are iter arguments that are not reductions.
@@ -8311,6 +11303,30 @@ struct AffineParallelizePattern : public OpRewritePattern<affine::AffineForOp> {
     ValueRange lowerBoundOperands = forOp.getLowerBoundOperands();
     AffineMap upperBoundMap = forOp.getUpperBoundMap();
     ValueRange upperBoundOperands = forOp.getUpperBoundOperands();
+
+    // A multiply-add accumulation reduces the products: each iteration
+    // yields a * b (contractible, as the multiply-add was).
+    auto contract = arith::FastMathFlagsAttr::get(
+        rewriter.getContext(), arith::FastMathFlags::contract);
+    for (LoopReduction &red : reductions) {
+      if (red.value)
+        continue;
+      Value yielded =
+          forOp.getBody()->getTerminator()->getOperand(red.iterArgPosition);
+      auto fma = yielded.getDefiningOp<enzymexla::FMulAddOp>();
+      if (!fma) {
+        // an accumulation under a condition: what the if or select gives
+        // becomes what it adds
+        auto match = matchConditionalAccumulation(forOp, red.iterArgPosition);
+        red.value = rewriteConditionalAccumulation(
+            *match, forOp.getRegionIterArgs()[red.iterArgPosition], rewriter);
+        continue;
+      }
+      OpBuilder::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPoint(fma);
+      red.value = arith::MulFOp::create(rewriter, fma.getLoc(), fma.getA(),
+                                        fma.getB(), contract);
+    }
 
     // Creating empty 1-D affine.parallel op.
     auto reducedValues = llvm::to_vector(llvm::map_range(
@@ -8341,6 +11357,20 @@ struct AffineParallelizePattern : public OpRewritePattern<affine::AffineForOp> {
       assert(reductionOp &&
              "yielded value is expected to be produced by an op");
 
+      if (isa<enzymexla::FMulAddOp>(reductionOp)) {
+        Value sum = arith::AddFOp::create(rewriter, loc, init,
+                                          newPloop->getResult(i), contract);
+        newResults.push_back(sum);
+        continue;
+      }
+      // an accumulation under a condition yields what it adds: combine the
+      // initial value with the reduction
+      if (yieldOp->getOperand(i) == reductions[i].value) {
+        newResults.push_back(arith::getReductionOp(
+            reductions[i].kind, rewriter, loc, init, newPloop->getResult(i)));
+        continue;
+      }
+
       IRMapping irMapping;
       unsigned initPos =
           forOp.getRegionIterArgs()[i] == reductionOp->getOperand(0) ? 0 : 1;
@@ -8366,6 +11396,8 @@ struct AffineParallelizePattern : public OpRewritePattern<affine::AffineForOp> {
 
     SetVector<Operation *> opsToErase;
     for (unsigned i = 0; i < numReductions; ++i) {
+      if (yieldOp->getOperand(i) == reductions[i].value)
+        continue;
       Operation *reductionOp = yieldOp->getOperand(i).getDefiningOp();
       opsToErase.insert(reductionOp);
     }
@@ -8385,6 +11417,12 @@ struct AffineParallelizePattern : public OpRewritePattern<affine::AffineForOp> {
     rewriter.mergeBlocks(&newPloop.getBodyRegion().getBlocks().back(),
                          &newPloop.getBodyRegion().getBlocks().front(),
                          iterArgReplacements);
+
+    // A scratch private to an iteration is each lane's own: its allocation
+    // moves into the body.
+    for (Value memref : privatized)
+      rewriter.moveOpBefore(memref.getDefiningOp(),
+                            &newPloop.getBody()->front());
 
     return success();
   }

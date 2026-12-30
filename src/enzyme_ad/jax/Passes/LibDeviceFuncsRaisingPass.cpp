@@ -111,6 +111,26 @@ private:
   NamedAttrList convertedAttr;
 };
 
+// The nneg flag of llvm.zext / llvm.uitofp and of arith.extui / arith.uitofp
+// is an inherent attribute on both sides, so it is not carried by the
+// attribute pass-through; copy it across by name.
+template <typename SourceOp, typename TargetOp>
+class AttrConvertNonNegFromLLVM {
+public:
+  AttrConvertNonNegFromLLVM(SourceOp srcOp) {
+    convertedAttr = NamedAttrList{srcOp->getAttrs()};
+    convertedAttr.erase(SourceOp::getNonNegName());
+    if (srcOp.getNonNeg())
+      convertedAttr.set(TargetOp::getNonNegFlagAttrName(),
+                        UnitAttr::get(srcOp->getContext()));
+  }
+
+  ArrayRef<NamedAttribute> getAttrs() const { return convertedAttr.getAttrs(); }
+
+private:
+  NamedAttrList convertedAttr;
+};
+
 arith::FastMathFlags
 convertArithFastMathFlagsFromLLVM(LLVM::FastmathFlags llvmFMF) {
   arith::FastMathFlags arithFMF{};
@@ -630,6 +650,24 @@ public:
       return success();
     }
 
+    if (callee.getLeafReference() == "__nv_signbitd" ||
+        callee.getLeafReference() == "__nv_signbitf") {
+      // -0.0 and NaNs with the sign bit set do not compare less than zero, so
+      // test the bit itself: reinterpreted as a signed integer of the same
+      // width, the value is negative exactly when its sign bit is set.
+      Location loc = op.getLoc();
+      Value input = op->getOperands()[0];
+      Type bitsType =
+          rewriter.getIntegerType(input.getType().getIntOrFloatBitWidth());
+      Value bits = arith::BitcastOp::create(rewriter, loc, bitsType, input);
+      Value zero = arith::ConstantIntOp::create(rewriter, loc, bitsType, 0);
+      rewriter.replaceOpWithNewOp<LLVM::ZExtOp>(
+          op, op->getResultTypes(),
+          arith::CmpIOp::create(rewriter, loc, arith::CmpIPredicate::slt, bits,
+                                zero));
+      return success();
+    }
+
     return failure();
   }
 };
@@ -641,14 +679,8 @@ public:
 
   LogicalResult matchAndRewrite(NVVM::RcpApproxFtzF32Op op,
                                 PatternRewriter &rewriter) const override {
-    Location loc = op.getLoc();
-    Type type = op.getResult().getType();
-    Value one = arith::ConstantOp::create(rewriter, loc, type,
-                                          rewriter.getFloatAttr(type, 1.0));
-    auto fmfAttr = arith::FastMathFlagsAttr::get(op.getContext(),
-                                                 arith::FastMathFlags::afn);
-    rewriter.replaceOpWithNewOp<arith::DivFOp>(op, one, op->getOperands()[0],
-                                               fmfAttr);
+    // Not arith.divf: no fastmath flag carries the flushing of subnormals.
+    rewriter.replaceOpWithNewOp<enzymexla::RcpApproxFtzOp>(op, op.getOperand());
     return success();
   }
 };
@@ -810,7 +842,8 @@ using ExtFOpLowering =
 using ExtSIOpLowering =
     InvVectorConvertFromLLVMPattern<arith::ExtSIOp, LLVM::SExtOp>;
 using ExtUIOpLowering =
-    InvVectorConvertFromLLVMPattern<arith::ExtUIOp, LLVM::ZExtOp>;
+    InvVectorConvertFromLLVMPattern<arith::ExtUIOp, LLVM::ZExtOp,
+                                    AttrConvertNonNegFromLLVM>;
 using FPToSIOpLowering =
     InvVectorConvertFromLLVMPattern<arith::FPToSIOp, LLVM::FPToSIOp>;
 using FPToUIOpLowering =
@@ -889,7 +922,8 @@ using ConstrainedTruncFOpLowering =
 using TruncIOpLowering =
     InvVectorConvertFromLLVMPattern<arith::TruncIOp, LLVM::TruncOp>;
 using UIToFPOpLowering =
-    InvVectorConvertFromLLVMPattern<arith::UIToFPOp, LLVM::UIToFPOp>;
+    InvVectorConvertFromLLVMPattern<arith::UIToFPOp, LLVM::UIToFPOp,
+                                    AttrConvertNonNegFromLLVM>;
 using XOrIOpLowering =
     InvVectorConvertFromLLVMPattern<arith::XOrIOp, LLVM::XOrOp>;
 
@@ -1047,6 +1081,25 @@ struct NVVMRsqrtApproxRaising : public OpRewritePattern<LLVM::CallIntrinsicOp> {
                                                  arith::FastMathFlags::afn);
     rewriter.replaceOp(op, math::RsqrtOp::create(rewriter, op.getLoc(),
                                                  op.getArgs()[0], fmfAttr));
+    return success();
+  }
+};
+
+// The NVVM dialect has an op only for the f32 form; the f64 form, and the f32
+// form when nothing turned it into that op, arrive as generic intrinsic calls.
+struct NVVMRcpApproxFtzIntrinsicRaising
+    : public OpRewritePattern<LLVM::CallIntrinsicOp> {
+  using OpRewritePattern<LLVM::CallIntrinsicOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(LLVM::CallIntrinsicOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getIntrin() != "llvm.nvvm.rcp.approx.ftz.f" &&
+        op.getIntrin() != "llvm.nvvm.rcp.approx.ftz.d")
+      return failure();
+    if (op.getArgs().size() != 1 || op.getNumResults() != 1)
+      return failure();
+
+    rewriter.replaceOpWithNewOp<enzymexla::RcpApproxFtzOp>(op, op.getArgs()[0]);
     return success();
   }
 };
@@ -1406,6 +1459,40 @@ public:
     return success();
   }
 };
+
+template <typename RoundOp>
+class RoundToIntRaising : public OpRewritePattern<LLVM::CallOp> {
+public:
+  RoundToIntRaising(MLIRContext *context, ArrayRef<StringRef> names)
+      : OpRewritePattern<LLVM::CallOp>(context),
+        names(names.begin(), names.end()) {}
+
+  LogicalResult matchAndRewrite(mlir::LLVM::CallOp op,
+                                PatternRewriter &rewriter) const override {
+    CallInterfaceCallable callable = op.getCallableForCallee();
+    auto callee = dyn_cast<SymbolRefAttr>(callable);
+    if (!callee)
+      return failure();
+
+    StringRef name = callee.getLeafReference();
+    if (!llvm::is_contained(names, name))
+      return failure();
+    if (op->getNumOperands() != 1 || op->getNumResults() != 1)
+      return failure();
+
+    Value x = op->getOperand(0);
+
+    Location loc = op.getLoc();
+
+    Value rounded = RoundOp::create(rewriter, loc, x);
+    rewriter.replaceOpWithNewOp<arith::FPToSIOp>(op, op->getResultTypes()[0],
+                                                 rounded);
+    return success();
+  }
+
+private:
+  SmallVector<std::string> names;
+};
 } // namespace
 
 void mlir::enzyme::populateLibDeviceFuncsToOpsPatterns(
@@ -1429,6 +1516,12 @@ void mlir::enzyme::populateLibDeviceFuncsToOpsPatterns(
       context, "__nv_clzll");
   patterns.add<CallToOpIntAdaptRaising<math::CtPopOp>>(context, "__nv_popc");
   patterns.add<CallToOpIntAdaptRaising<math::CtPopOp>>(context, "__nv_popcll");
+  patterns.add<RoundToIntRaising<math::RoundEvenOp>>(
+      context,
+      ArrayRef<StringRef>{"__nv_llrint", "__nv_llrintf", "llrint", "llrintf"});
+  patterns.add<RoundToIntRaising<math::RoundOp>>(
+      context, ArrayRef<StringRef>{"__nv_llround", "__nv_llroundf", "llround",
+                                   "llroundf"});
 
   populateOpPatterns<arith::RemFOp>(converter, patterns, "__nv_fmodf",
                                     "__nv_fmod", "fmodf", "fmod");
@@ -1489,8 +1582,9 @@ void mlir::enzyme::populateLibDeviceFuncsToOpsPatterns(
                                     "__nv_fdivide", "__nv_fast_fdividef");
   populateOpPatterns<math::RoundOp>(converter, patterns, "__nv_roundf",
                                     "__nv_round", "roundf", "round");
-  populateOpPatterns<math::RoundEvenOp>(converter, patterns, "__nv_rintf",
-                                        "__nv_rint", "rintf", "rint");
+  populateOpPatterns<math::RoundEvenOp>(
+      converter, patterns, "__nv_rintf", "__nv_rint", "rintf", "rint",
+      "__nv_nearbyintf", "__nv_nearbyint", "nearbyintf", "nearbyint");
   populateOpPatterns<math::RsqrtOp>(converter, patterns, "__nv_rsqrtf",
                                     "__nv_rsqrt");
   populateOpPatterns<math::SinOp>(converter, patterns, "__nv_sinf", "__nv_sin",
@@ -1517,6 +1611,8 @@ void mlir::enzyme::populateLibDeviceFuncsToOpsPatterns(
                                           "__nv_tgammaf");
   populateOpPatterns<enzymexla::LGammaOp>(converter, patterns, "__nv_lgamma",
                                           "__nv_lgammaf");
+  populateOpPatterns<enzymexla::HypotOp>(converter, patterns, "__nv_hypotf",
+                                         "__nv_hypot", "hypotf", "hypot");
 }
 
 void populateLLVMToMathPatterns(MLIRContext *context,
@@ -1558,6 +1654,7 @@ void populateLLVMToMathPatterns(MLIRContext *context,
 
   patterns.add<BarrierConvert>(converter);
   patterns.add<NVVMRsqrtApproxRaising>(converter);
+  patterns.add<NVVMRcpApproxFtzIntrinsicRaising>(converter);
 
   patterns
       .add<GPUConvert<NVVM::BlockDimXOp, gpu::BlockDimOp, gpu::Dimension::x>>(

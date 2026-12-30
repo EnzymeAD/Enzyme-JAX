@@ -46,12 +46,12 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - linux-x86-n2-32
+          - linux-x86-n4-32
           - linux-arm64-c4a-32
           - linux-x86-ct6e-180-4tpu
           - linux-x86-a2-48-a100-4gpu
-          # FIXME: Build has been broken for a while
-          - macOS-latest
+          # FIXME: insufficient ci resources for macos to be feasible here
+          # - macOS-latest
         python:
           - "3.11"
     env:
@@ -96,13 +96,25 @@ jobs:
 
           if [ ${{ runner.os }} == Linux ]; then
             BAZEL_FLAGS="${BAZEL_FLAGS} --config=public_cache_push"
+            # The Linux runners are gVisor sandboxes whose filesystem makes
+            # bazel's per-test sandbox (one symlink per runfile, ~4.6k for a
+            # lit test) cost ~50 s per test. Keep the sandboxes on tmpfs when
+            # /dev/shm has enough space; default container /dev/shm mounts can
+            # be 64 MB and hit ENOSPC on large test outputs.
+            SHM_AVAIL_MB=$(df -B 1M --output=avail /dev/shm 2>/dev/null | awk 'NR==2 {print $1}')
+            case "${SHM_AVAIL_MB}" in
+              ''|*[!0-9]*) SHM_AVAIL_MB=0 ;;
+            esac
+            if [ "${SHM_AVAIL_MB}" -ge 4096 ]; then
+              BAZEL_FLAGS="${BAZEL_FLAGS} --sandbox_base=/dev/shm"
+            fi
           fi
           if [ ${{ runner.os }} == macOS ]; then
             BAZEL_FLAGS="${BAZEL_FLAGS} --define=enable_triton=false --cxxopt=-Wno-nullability-completeness --host_cxxopt=-Wno-nullability-completeness"
           fi
           echo "BAZEL_FLAGS=${BAZEL_FLAGS}" >> "${GITHUB_ENV}"
       - uses: actions/checkout@v7
-      - uses: bazel-contrib/setup-bazel@0.19.0
+      - uses: bazel-contrib/setup-bazel@0.19.1
         name: Set up Bazel
         with:
           # Avoid downloading Bazel every time.
@@ -133,44 +145,58 @@ jobs:
         run: |
           bazel run $BAZEL_FLAGS --color=yes //builddeps:requirements.update
 
+      # The CPU runners already build, upload and lit-test enzymexlamlir-opt and
+      # the wheel; the accelerator runners only run the Python tests.
       - name: Build enzymexlamlir-opt
+        if: ${{ !contains(matrix.os, 'tpu') && !contains(matrix.os, 'gpu') }}
         timeout-minutes: 180
         run: |
           bazel build $BAZEL_FLAGS --color=yes //:enzymexlamlir-opt --test_output=errors
       - name: Upload enzymexlamlir-opt
+        if: ${{ !contains(matrix.os, 'tpu') && !contains(matrix.os, 'gpu') }}
         uses: actions/upload-artifact@v7
         with:
           name: enzymexlamlir-opt-${{ matrix.os }}-${{ matrix.python }}
           path: "bazel-bin/enzymexlamlir-opt"
           retention-days: 90
 
-      - name: Run lit tests
+      # Run lit tests with the local test runner strategy: each lit_test already
+      # executes in its own runfiles tree, and skipping per-test sandboxing
+      # avoids ~40-75 s of gVisor symlink overhead (and 60 s short timeouts)
+      # when /dev/shm is too small for --sandbox_base=/dev/shm.
+      - name: Run lit and unit tests
         id: lit_tests
+        if: ${{ !contains(matrix.os, 'tpu') && !contains(matrix.os, 'gpu') }}
         continue-on-error: true
         run: |
           bazel test $BAZEL_FLAGS \
+            --strategy=TestRunner=local \
             --color=yes \
             --test_output=errors \
             --experimental_ui_max_stdouterr_bytes=-1 \
             --test_verbose_timeout_warnings \
-            //test/lit_tests/...
-      - name: Run lit tests (dbg)
+            //test/lit_tests/... \
+            //test/unit/...
+      - name: Run lit and unit tests (dbg)
         if: steps.lit_tests.outcome == 'failure'
         run: |
           bazel test $BAZEL_FLAGS -c dbg \
+            --strategy=TestRunner=local \
             --color=yes \
             --test_output=errors \
             --experimental_ui_max_stdouterr_bytes=-1 \
             --test_verbose_timeout_warnings \
-            //test/lit_tests/...
+            //test/lit_tests/... \
+            //test/unit/...
 
       - name: Build wheel
+        if: ${{ !contains(matrix.os, 'tpu') && !contains(matrix.os, 'gpu') }}
         timeout-minutes: 240
         run: |
           bazel build $BAZEL_FLAGS --color=yes :wheel --test_output=errors
       - name: Upload wheel
         uses: actions/upload-artifact@v7
-        if: ${{ !endsWith(matrix.os, 'arm') }}
+        if: ${{ !endsWith(matrix.os, 'arm') && !contains(matrix.os, 'tpu') && !contains(matrix.os, 'gpu') }}
         with:
           name: Enzyme-JAX-Wheel-${{ matrix.os }}-${{ matrix.python }}
           path: "bazel-bin/*.whl"
@@ -203,7 +229,7 @@ jobs:
         with:
           name: Enzyme-JAX-tests-${{ matrix.os }}-${{ matrix.python }}
           path: |
-            bazel-out/**/test.log
+            bazel-out/*/testlogs/**/test.log
           retention-days: 90
       - name: Upload benchmark results
         uses: actions/upload-artifact@v7
@@ -211,18 +237,18 @@ jobs:
         with:
           name: Enzyme-JAX-benchmark-${{ matrix.os }}-${{ matrix.python }}
           path: |
-            bazel-testlogs/test/**/test.outputs/*.zip
+            bazel-testlogs/test/**/test.outputs/results_*.csv
           retention-days: 90
           
       - name: Extract opt and debug enzymexlamlir-opt for release
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && matrix.os == 'linux-x86-n2-32' }} 
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && matrix.os == 'linux-x86-n4-32' }} 
         run: |
           bazel build $BAZEL_FLAGS --color=yes //:enzymexlamlir-opt @xla//xla/hlo/tools:hlo-translate --test_output=errors
           cp bazel-bin/enzymexlamlir-opt enzymexlamlir-opt
           cp bazel-bin/external/xla/xla/hlo/tools/hlo-translate hlo-translate 
       - name: Update Nightly Release
         uses: ncipollo/release-action@v1
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && matrix.os == 'linux-x86-n2-32' }} 
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && matrix.os == 'linux-x86-n4-32' }} 
         with:
           tag: nightly
           name: Nightly Release

@@ -5,13 +5,20 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Types.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "llvm/ADT/APFloat.h"
+#include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/MathExtras.h"
 #include <llvm/Support/LogicalResult.h>
 #include <mlir/IR/Value.h>
 
@@ -60,6 +67,19 @@
 namespace mlir {
 namespace enzyme {
 
+/// Returns true if replacing uses of `fromValue` with `toValue` preserves any
+/// explicit `sdy.sharding` or `mhlo.sharding` annotation attached to
+/// `fromValue`.
+bool hasCompatibleSharding(Value fromValue, Value toValue);
+
+/// Get the entry block of the nearest enclosing allocation scope or isolated
+/// operation. Return nullptr if there is no such operation.
+Block *getAllocaBlock(Operation *op);
+
+/// Returns `name` as a valid PTX identifier: every character outside
+/// [A-Za-z0-9_$] is replaced by '_', and a leading digit is prefixed by '_'.
+std::string getLegalPTXIdentifier(StringRef name);
+
 llvm::Expected<void *> lookupSymbol(const char *name);
 extern "C" MLIR_CAPI_EXPORTED void EnzymeJaXMapSymbol(const char *name,
                                                       void *symbol);
@@ -73,6 +93,49 @@ homogeneousLeaves(Type type, const DataLayout &dataLayout,
 
 void commonLowerUpdateWithoutCorners(enzymexla::UpdateWithoutCornersOp extend,
                                      PatternRewriter &rewriter);
+
+inline constexpr StringLiteral kSpmdInternalOpPrefix = "_SPMDInternalOp_";
+inline constexpr StringLiteral kSpmdInternalOpMultiRotate =
+    "_SPMDInternalOp_MultiRotate";
+inline constexpr StringLiteral kSpmdInternalOpRotateRight =
+    "_SPMDInternalOp_RotateRight";
+inline constexpr StringLiteral kSpmdInternalOpMultiPad =
+    "_SPMDInternalOp_MultiPad";
+inline constexpr StringLiteral kSpmdInternalOpMultiSlice =
+    "_SPMDInternalOp_MultiSlice";
+inline constexpr StringLiteral kSpmdInternalOpWrap = "_SPMDInternalOp_Wrap";
+
+enum class SpmdInternalOpKind {
+  None,
+  MultiRotate,
+  RotateRight,
+  MultiPad,
+  MultiSlice,
+  Wrap,
+};
+
+inline SpmdInternalOpKind classifySpmdInternalOp(stablehlo::CustomCallOp call) {
+  return llvm::StringSwitch<SpmdInternalOpKind>(call.getCallTargetName())
+      .Case(kSpmdInternalOpMultiRotate, SpmdInternalOpKind::MultiRotate)
+      .Case(kSpmdInternalOpRotateRight, SpmdInternalOpKind::RotateRight)
+      .Case(kSpmdInternalOpMultiPad, SpmdInternalOpKind::MultiPad)
+      .Case(kSpmdInternalOpMultiSlice, SpmdInternalOpKind::MultiSlice)
+      .Case(kSpmdInternalOpWrap, SpmdInternalOpKind::Wrap)
+      .Default(SpmdInternalOpKind::None);
+}
+
+/// Returns true if `op` performs an explicit halo exchange or SPMD collective
+/// window operation whose operand should not be redirected through another
+/// MultiRotate's neutral result.
+inline bool isHaloExchangeOp(Operation *op) {
+  if (isa<enzymexla::RotateOp, enzymexla::MultiRotateOp,
+          enzymexla::MultiSliceOp, enzymexla::MultiPadOp, enzymexla::WrapOp,
+          enzymexla::ExtendOp>(op))
+    return true;
+  if (auto call = dyn_cast<stablehlo::CustomCallOp>(op))
+    return call.getCallTargetName().starts_with(kSpmdInternalOpPrefix);
+  return false;
+}
 
 using namespace ::mlir::enzyme::oputils;
 
@@ -242,18 +305,20 @@ cloneWithoutResults(mlir::affine::AffineIfOp op, mlir::OpBuilder &rewriter,
 }
 
 static inline mlir::scf::ForOp
-cloneWithoutResults(mlir::scf::ForOp op, mlir::PatternRewriter &rewriter,
-                    mlir::IRMapping mapping = {}) {
+cloneWithoutResults(mlir::scf::ForOp op, mlir::OpBuilder &rewriter,
+                    mlir::IRMapping mapping = {}, mlir::ValueRange inits = {}) {
   using namespace mlir;
-  return scf::ForOp::create(rewriter, op.getLoc(),
-                            mapping.lookupOrDefault(op.getLowerBound()),
-                            mapping.lookupOrDefault(op.getUpperBound()),
-                            mapping.lookupOrDefault(op.getStep()));
+  auto newFor = scf::ForOp::create(
+      rewriter, op.getLoc(), mapping.lookupOrDefault(op.getLowerBound()),
+      mapping.lookupOrDefault(op.getUpperBound()),
+      mapping.lookupOrDefault(op.getStep()), inits);
+  for (auto attr : op->getDiscardableAttrs())
+    newFor->setAttr(attr.getName(), attr.getValue());
+  return newFor;
 }
 static inline mlir::affine::AffineForOp
-cloneWithoutResults(mlir::affine::AffineForOp op,
-                    mlir::PatternRewriter &rewriter,
-                    mlir::IRMapping mapping = {}) {
+cloneWithoutResults(mlir::affine::AffineForOp op, mlir::OpBuilder &rewriter,
+                    mlir::IRMapping mapping = {}, mlir::ValueRange inits = {}) {
   using namespace mlir;
   SmallVector<Value> lower;
   for (auto o : op.getLowerBoundOperands())
@@ -263,7 +328,7 @@ cloneWithoutResults(mlir::affine::AffineForOp op,
     upper.push_back(mapping.lookupOrDefault(o));
   auto newFor = affine::AffineForOp::create(
       rewriter, op.getLoc(), lower, op.getLowerBoundMap(), upper,
-      op.getUpperBoundMap(), op.getStepAsInt());
+      op.getUpperBoundMap(), op.getStepAsInt(), inits);
   for (auto attr : op->getDiscardableAttrs())
     newFor->setAttr(attr.getName(), attr.getValue());
   return newFor;
@@ -402,18 +467,25 @@ SmallVector<Attribute> getUpdatedAttrList(Value val, StringRef attrName,
   return newAttrs;
 }
 
+/// Returns the function `blockArg` is an argument of, or null if `blockArg`
+/// is not a leading entry-block argument of a `FunctionOpInterface` (e.g., a
+/// non-entry CFG block argument or a trailing entry-block attribution such as
+/// `gpu.func` workgroup/private memory).
+inline FunctionOpInterface getFunctionOfArgument(BlockArgument blockArg) {
+  Block *owner = blockArg.getOwner();
+  auto func = dyn_cast_if_present<FunctionOpInterface>(owner->getParentOp());
+  if (!func || !owner->isEntryBlock() ||
+      blockArg.getArgNumber() >= func.getNumArguments())
+    return nullptr;
+  return func;
+}
+
 template <typename AttrTy, typename T>
 T getAttributeFromIR(Value val, StringRef attrName, T unknownValue) {
   if (auto blockArg = dyn_cast<BlockArgument>(val)) {
-    auto parentOp = blockArg.getOwner()->getParentOp();
-    if (!parentOp) {
+    FunctionOpInterface funcOpInterface = getFunctionOfArgument(blockArg);
+    if (!funcOpInterface)
       return unknownValue;
-    }
-
-    auto funcOpInterface = dyn_cast<mlir::FunctionOpInterface>(parentOp);
-    if (!funcOpInterface) {
-      return unknownValue;
-    }
 
     auto argAttrs = funcOpInterface.getArgAttrs(blockArg.getArgNumber());
     for (auto attr : argAttrs) {
@@ -464,68 +536,91 @@ inline void markCheckpointSegmentLoop(mlir::Operation *op) {
               mlir::UnitAttr::get(op->getContext()));
 }
 
+/// Marks a `stablehlo.while` whose iteration space must not be materialized
+/// (via unrolling, batch fission, or reduction lifting) because the loop exists
+/// to bound peak memory (for example, a strip-mined chunk loop).
+constexpr llvm::StringLiteral kNoLoopMaterializationAttrName =
+    "enzymexla.no_loop_materialization";
+
+inline void markNoLoopMaterialization(mlir::Operation *op) {
+  op->setAttr(kNoLoopMaterializationAttrName,
+              mlir::UnitAttr::get(op->getContext()));
+}
+
+/// True if `op` explicitly opts out of loop-iteration-space materialization.
+inline bool hasNoLoopMaterialization(mlir::Operation *op) {
+  return op->hasAttr(kNoLoopMaterializationAttrName);
+}
+
 /// True if `op` is a checkpoint-segment loop whose iteration space must not be
 /// materialized. See `markCheckpointSegmentLoop` for the rationale.
 inline bool isCheckpointSegmentLoop(mlir::Operation *op) {
   return op->hasAttr(kCheckpointSegmentAttrName);
 }
 
-/// True if `op` is a checkpoint-segment loop, or encloses one.
+/// True if `op`'s iteration space must not be materialized, either because it
+/// carries `enzymexla.no_loop_materialization` or because it is a checkpoint
+/// segment loop (`enzymexla.checkpoint_segment`).
+inline bool shouldNotMaterializeLoop(mlir::Operation *op) {
+  return hasNoLoopMaterialization(op) || isCheckpointSegmentLoop(op);
+}
+
+/// True if `op` must not have its iteration space materialized, or encloses a
+/// loop that must not.
 ///
-/// The mark is not guaranteed to survive on every loop of the scaffold. A
-/// rewrite that has to widen a loop -- to carry the checkpoint snapshots out,
+/// The mark is not guaranteed to survive on every loop of a scaffold. A
+/// rewrite that has to widen a loop -- to carry checkpoint snapshots out,
 /// say -- cannot mutate results in place, so it builds a fresh op, and a fresh
-/// op does not inherit discardable attributes. An outer scaffold loop can
-/// therefore lose the mark while the segment loop nested inside it keeps it.
+/// op does not inherit discardable attributes. An outer loop can therefore
+/// lose the mark while a nested loop inside it keeps it.
 ///
-/// Materializing the outer loop rebuilds the same tape as materializing the
-/// inner one, so enclosing a marked loop counts the same as carrying the mark.
-/// This is deliberately conservative: it also covers a user loop that happens
-/// to wrap a checkpointed region, where fission would undo the checkpointing
-/// just as thoroughly.
-inline bool isOrContainsCheckpointSegmentLoop(mlir::Operation *op) {
-  if (isCheckpointSegmentLoop(op))
+/// Materializing the outer loop rebuilds the same full iteration space as
+/// materializing the inner one, so enclosing a marked loop counts the same as
+/// carrying the mark.
+inline bool isOrContainsNonMaterializableLoop(mlir::Operation *op) {
+  if (shouldNotMaterializeLoop(op))
     return true;
   return op
       ->walk([](mlir::Operation *nested) {
-        return isCheckpointSegmentLoop(nested) ? mlir::WalkResult::interrupt()
-                                               : mlir::WalkResult::advance();
+        // Only an op with regions can be a loop; the attribute lookups are too
+        // slow to run on every op of a large body.
+        return nested->getNumRegions() != 0 && shouldNotMaterializeLoop(nested)
+                   ? mlir::WalkResult::interrupt()
+                   : mlir::WalkResult::advance();
       })
       .wasInterrupted();
 }
 
-/// Get bounds attribute from IR. Bounds are stored as ArrayAttr with two
-/// IntegerAttr elements [min, max] under the attribute name "enzymexla.bounds".
-/// Returns nullopt if the attribute is not found or malformed.
-inline std::optional<std::pair<APInt, APInt>>
-getBoundsFromIR(Value val, unsigned bitWidth) {
-  if (auto blockArg = dyn_cast<BlockArgument>(val)) {
-    auto parentOp = blockArg.getOwner()->getParentOp();
-    if (!parentOp)
+/// Get bounds attribute from IR at the attribute's native width/signedness.
+/// Bounds are stored as ArrayAttr with two IntegerAttr elements [min, max]
+/// under the attribute name "enzymexla.bounds". Returns nullopt if not found
+/// or malformed.
+inline std::optional<std::pair<llvm::APSInt, llvm::APSInt>>
+getBoundsFromIR(Value val) {
+  auto extractPair = [](ArrayAttr boundsAttr)
+      -> std::optional<std::pair<llvm::APSInt, llvm::APSInt>> {
+    if (!boundsAttr || boundsAttr.size() != 2)
       return std::nullopt;
+    auto minAttr = dyn_cast<IntegerAttr>(boundsAttr[0]);
+    auto maxAttr = dyn_cast<IntegerAttr>(boundsAttr[1]);
+    if (!minAttr || !maxAttr)
+      return std::nullopt;
+    bool minUns = minAttr.getType().isUnsignedInteger();
+    bool maxUns = maxAttr.getType().isUnsignedInteger();
+    return std::make_pair(llvm::APSInt(minAttr.getValue(), minUns),
+                          llvm::APSInt(maxAttr.getValue(), maxUns));
+  };
 
-    auto funcOpInterface = dyn_cast<mlir::FunctionOpInterface>(parentOp);
+  if (auto blockArg = dyn_cast<BlockArgument>(val)) {
+    FunctionOpInterface funcOpInterface = getFunctionOfArgument(blockArg);
     if (!funcOpInterface)
       return std::nullopt;
 
     auto argAttrs = funcOpInterface.getArgAttrs(blockArg.getArgNumber());
     for (auto attr : argAttrs) {
-      if (attr.getName() == "enzymexla.bounds") {
-        auto boundsAttr = dyn_cast<ArrayAttr>(attr.getValue());
-        if (!boundsAttr || boundsAttr.size() != 2)
-          return std::nullopt;
-
-        auto minAttr = dyn_cast<IntegerAttr>(boundsAttr[0]);
-        auto maxAttr = dyn_cast<IntegerAttr>(boundsAttr[1]);
-        if (!minAttr || !maxAttr)
-          return std::nullopt;
-
-        auto minVal = minAttr.getValue().sextOrTrunc(bitWidth);
-        auto maxVal = maxAttr.getValue().sextOrTrunc(bitWidth);
-        return std::make_pair(minVal, maxVal);
-      }
+      if (attr.getName() == "enzymexla.bounds")
+        return extractPair(dyn_cast<ArrayAttr>(attr.getValue()));
     }
-
     return std::nullopt;
   }
 
@@ -541,43 +636,113 @@ getBoundsFromIR(Value val, unsigned bitWidth) {
   if (!opResult)
     return std::nullopt;
 
-  auto resultBounds =
-      dyn_cast<ArrayAttr>(boundsAttr[opResult.getResultNumber()]);
-  if (!resultBounds || resultBounds.size() != 2)
-    return std::nullopt;
-
-  auto minAttr = dyn_cast<IntegerAttr>(resultBounds[0]);
-  auto maxAttr = dyn_cast<IntegerAttr>(resultBounds[1]);
-  if (!minAttr || !maxAttr)
-    return std::nullopt;
-
-  auto minVal = minAttr.getValue().sextOrTrunc(bitWidth);
-  auto maxVal = maxAttr.getValue().sextOrTrunc(bitWidth);
-  return std::make_pair(minVal, maxVal);
+  return extractPair(
+      dyn_cast<ArrayAttr>(boundsAttr[opResult.getResultNumber()]));
 }
 
-inline std::pair<APInt, APInt> getProvableIntegerRange(Value v, int depth = 0) {
+/// Get bounds attribute from IR, sign/zero-extended or truncated to `bitWidth`.
+inline std::optional<std::pair<APInt, APInt>>
+getBoundsFromIR(Value val, unsigned bitWidth) {
+  auto bounds = getBoundsFromIR(val);
+  if (!bounds)
+    return std::nullopt;
+  return std::make_pair(bounds->first.extOrTrunc(bitWidth),
+                        bounds->second.extOrTrunc(bitWidth));
+}
+
+/// Returns true if values of `ty` are ordered and extended as unsigned. `i1` is
+/// a boolean in StableHLO (0 or 1, zero-extended), not a signed integer holding
+/// -1 or 0, but `IntegerType::isUnsigned()` is false for it.
+inline bool isUnsignedOrBool(IntegerType ty) {
+  return ty.isUnsigned() || ty.getWidth() == 1;
+}
+
+/// Returns true if `[lowerBound, upperBound]` fits without wrapping in
+/// `intType` (width in `[1, 64]`).
+inline bool rangeFitsInIntType(int64_t lowerBound, int64_t upperBound,
+                               IntegerType intType) {
+  unsigned width = intType.getWidth();
+  if (width == 0 || width > 64 || lowerBound > upperBound)
+    return false;
+  if (isUnsignedOrBool(intType)) {
+    return lowerBound >= 0 &&
+           llvm::isUIntN(width, static_cast<uint64_t>(upperBound));
+  }
+  return llvm::isIntN(width, lowerBound) && llvm::isIntN(width, upperBound);
+}
+
+/// Largest number of elements of a non-splat constant that analyses scan.
+inline constexpr int64_t kMaxNonSplatConstantElements = 4096;
+
+/// Returns a conservative inclusive `[lo, hi]` range for integer tensor `v`
+/// at `v`'s native element bitwidth and signedness (`i1` is treated as unsigned
+/// `[0, 1]`).
+inline std::pair<llvm::APSInt, llvm::APSInt>
+getProvableIntegerRange(Value v, int depth = 0) {
   auto ty = cast<RankedTensorType>(v.getType());
   auto ety = cast<IntegerType>(ty.getElementType());
   unsigned width = ety.getWidth();
-  bool isUns = ety.isUnsignedInteger();
-  auto typeRange = [&]() -> std::pair<APInt, APInt> {
+  // i1 is a boolean in StableHLO, holding 0 or 1 (convert zero-extends it),
+  // not a signed integer holding -1 or 0.
+  bool isUns = isUnsignedOrBool(ety);
+  auto typeRange = [&]() -> std::pair<llvm::APSInt, llvm::APSInt> {
     if (isUns)
-      return {APInt::getZero(128), APInt::getMaxValue(width).zext(128)};
-    return {APInt::getSignedMinValue(width).sext(128),
-            APInt::getSignedMaxValue(width).sext(128)};
+      return {llvm::APSInt(APInt::getZero(width), /*isUnsigned=*/true),
+              llvm::APSInt(APInt::getMaxValue(width), /*isUnsigned=*/true)};
+    return {
+        llvm::APSInt(APInt::getSignedMinValue(width), /*isUnsigned=*/false),
+        llvm::APSInt(APInt::getSignedMaxValue(width), /*isUnsigned=*/false)};
   };
-  if (auto irBounds = getBoundsFromIR(v, 128))
-    return *irBounds;
-  SplatElementsAttr splat;
-  if (matchPattern(v, m_Constant(&splat))) {
-    APInt c = splat.getSplatValue<APInt>();
-    APInt e = isUns ? c.zext(128) : c.sext(128);
-    return {e, e};
+  // Converts an arbitrary-width `[lo, hi]` range into `v`'s element type,
+  // falling back to `typeRange()` if it does not fit.
+  auto fit =
+      [&](const llvm::APSInt &lo,
+          const llvm::APSInt &hi) -> std::pair<llvm::APSInt, llvm::APSInt> {
+    auto [tLo, tHi] = typeRange();
+    if (llvm::APSInt::compareValues(lo, tLo) < 0 ||
+        llvm::APSInt::compareValues(hi, tHi) > 0 ||
+        llvm::APSInt::compareValues(lo, hi) > 0)
+      return typeRange();
+    return {llvm::APSInt(lo.extOrTrunc(width), isUns),
+            llvm::APSInt(hi.extOrTrunc(width), isUns)};
+  };
+  if (auto irBounds = getBoundsFromIR(v))
+    return fit(irBounds->first, irBounds->second);
+  DenseElementsAttr denseConstant;
+  if (matchPattern(v, m_Constant(&denseConstant))) {
+    if (denseConstant.isSplat()) {
+      llvm::APSInt element(denseConstant.getSplatValue<APInt>(), isUns);
+      return {element, element};
+    }
+    int64_t numElements = denseConstant.getNumElements();
+    if (numElements > 0 && numElements <= kMaxNonSplatConstantElements) {
+      auto values = denseConstant.getValues<APInt>();
+      auto it = values.begin();
+      llvm::APSInt lo(*it, isUns);
+      llvm::APSInt hi = lo;
+      for (++it; it != values.end(); ++it) {
+        llvm::APSInt element(*it, isUns);
+        lo = std::min(lo, element);
+        hi = std::max(hi, element);
+      }
+      return {lo, hi};
+    }
+    return typeRange();
   }
   Operation *def = v.getDefiningOp();
   if (!def || depth > 8)
     return typeRange();
+  if (auto iota = dyn_cast<stablehlo::IotaOp>(def)) {
+    int64_t extent = ty.getDimSize(iota.getIotaDimension());
+    if (ty.hasStaticShape() && extent > 0) {
+      uint64_t maxOff = static_cast<uint64_t>(extent - 1);
+      unsigned valueBits = isUns ? width : width - 1;
+      if (llvm::isUIntN(valueBits, maxOff))
+        return {llvm::APSInt(APInt::getZero(width), isUns),
+                llvm::APSInt(APInt(width, maxOff), isUns)};
+    }
+    return typeRange();
+  }
   if (isa<stablehlo::ReshapeOp, stablehlo::BroadcastInDimOp, stablehlo::SliceOp,
           stablehlo::DynamicSliceOp, stablehlo::ReverseOp,
           stablehlo::TransposeOp>(def))
@@ -586,60 +751,157 @@ inline std::pair<APInt, APInt> getProvableIntegerRange(Value v, int depth = 0) {
   if (auto cvt = dyn_cast<stablehlo::ConvertOp>(def)) {
     auto inEty = dyn_cast<IntegerType>(
         cast<RankedTensorType>(cvt.getOperand().getType()).getElementType());
-    // Only a widening integer conversion preserves the operand's range.
-    if (inEty && inEty.getWidth() <= width)
-      return getProvableIntegerRange(cvt.getOperand(), depth + 1);
+    // An integer conversion preserves every value the result type can hold.
+    if (inEty) {
+      auto [lo, hi] = getProvableIntegerRange(cvt.getOperand(), depth + 1);
+      return fit(lo, hi);
+    }
+    return typeRange();
+  }
+  if (auto bitcast = dyn_cast<stablehlo::BitcastConvertOp>(def)) {
+    auto inTy = cast<RankedTensorType>(bitcast.getOperand().getType());
+    auto inEty = dyn_cast<IntegerType>(inTy.getElementType());
+    // A same-shape, same-width integer bitcast preserves ordering whenever the
+    // signedness does not change, or when the interval stays on one side of
+    // the sign-bit boundary (both sign bits 0 or both sign bits 1).
+    if (inEty && inTy.getShape() == ty.getShape() &&
+        inEty.getWidth() == width) {
+      auto [lo, hi] = getProvableIntegerRange(bitcast.getOperand(), depth + 1);
+      bool inUns = isUnsignedOrBool(inEty);
+      if (inUns == isUns || lo.isSignBitSet() == hi.isSignBitSet())
+        return {llvm::APSInt(lo, isUns), llvm::APSInt(hi, isUns)};
+    }
     return typeRange();
   }
   if (auto clamp = dyn_cast<stablehlo::ClampOp>(def)) {
+    // clamp(min, x, max) is minimum(maximum(x, min), max), even when min > max.
+    auto x = getProvableIntegerRange(clamp.getOperand(), depth + 1);
     auto lo = getProvableIntegerRange(clamp.getMin(), depth + 1);
     auto hi = getProvableIntegerRange(clamp.getMax(), depth + 1);
-    return {lo.first, hi.second};
+    return {std::min(std::max(x.first, lo.first), hi.first),
+            std::min(std::max(x.second, lo.second), hi.second)};
   }
   if (auto mx = dyn_cast<stablehlo::MaxOp>(def)) {
     auto a = getProvableIntegerRange(mx.getLhs(), depth + 1);
     auto b = getProvableIntegerRange(mx.getRhs(), depth + 1);
-    return {llvm::APIntOps::smax(a.first, b.first),
-            llvm::APIntOps::smax(a.second, b.second)};
+    return {std::max(a.first, b.first), std::max(a.second, b.second)};
   }
   if (auto mn = dyn_cast<stablehlo::MinOp>(def)) {
     auto a = getProvableIntegerRange(mn.getLhs(), depth + 1);
     auto b = getProvableIntegerRange(mn.getRhs(), depth + 1);
-    return {llvm::APIntOps::smin(a.first, b.first),
-            llvm::APIntOps::smin(a.second, b.second)};
+    return {std::min(a.first, b.first), std::min(a.second, b.second)};
   }
   if (auto sel = dyn_cast<stablehlo::SelectOp>(def)) {
     auto a = getProvableIntegerRange(sel.getOnTrue(), depth + 1);
     auto b = getProvableIntegerRange(sel.getOnFalse(), depth + 1);
-    return {llvm::APIntOps::smin(a.first, b.first),
-            llvm::APIntOps::smax(a.second, b.second)};
+    return {std::min(a.first, b.first), std::max(a.second, b.second)};
   }
   if (auto add = dyn_cast<stablehlo::AddOp>(def)) {
     auto a = getProvableIntegerRange(add.getLhs(), depth + 1);
     auto b = getProvableIntegerRange(add.getRhs(), depth + 1);
-    return {a.first + b.first, a.second + b.second};
+    bool ov1 = false, ov2 = false;
+    APInt lo =
+        isUns ? a.first.uadd_ov(b.first, ov1) : a.first.sadd_ov(b.first, ov1);
+    APInt hi = isUns ? a.second.uadd_ov(b.second, ov2)
+                     : a.second.sadd_ov(b.second, ov2);
+    if (ov1 || ov2)
+      return typeRange();
+    return {llvm::APSInt(lo, isUns), llvm::APSInt(hi, isUns)};
   }
   if (auto sub = dyn_cast<stablehlo::SubtractOp>(def)) {
     auto a = getProvableIntegerRange(sub.getLhs(), depth + 1);
     auto b = getProvableIntegerRange(sub.getRhs(), depth + 1);
-    return {a.first - b.second, a.second - b.first};
+    bool ov1 = false, ov2 = false;
+    APInt lo =
+        isUns ? a.first.usub_ov(b.second, ov1) : a.first.ssub_ov(b.second, ov1);
+    APInt hi =
+        isUns ? a.second.usub_ov(b.first, ov2) : a.second.ssub_ov(b.first, ov2);
+    if (ov1 || ov2)
+      return typeRange();
+    return {llvm::APSInt(lo, isUns), llvm::APSInt(hi, isUns)};
   }
   if (auto neg = dyn_cast<stablehlo::NegOp>(def)) {
     auto a = getProvableIntegerRange(neg.getOperand(), depth + 1);
-    return {-a.second, -a.first};
+    if (isUns) {
+      if (a.first.isZero() && a.second.isZero())
+        return a;
+      return typeRange();
+    }
+    bool ov1 = false, ov2 = false;
+    APInt zero = APInt::getZero(width);
+    APInt lo = zero.ssub_ov(a.second, ov1);
+    APInt hi = zero.ssub_ov(a.first, ov2);
+    if (ov1 || ov2)
+      return typeRange();
+    return {llvm::APSInt(lo, /*isUnsigned=*/false),
+            llvm::APSInt(hi, /*isUnsigned=*/false)};
   }
   if (auto mul = dyn_cast<stablehlo::MulOp>(def)) {
     for (int i = 0; i < 2; ++i) {
       SplatElementsAttr cs;
       if (matchPattern(def->getOperand(i), m_Constant(&cs))) {
-        APInt c = cs.getSplatValue<APInt>().sext(128);
         auto a = getProvableIntegerRange(def->getOperand(1 - i), depth + 1);
-        if (c.isNonNegative())
-          return {a.first * c, a.second * c};
-        return {a.second * c, a.first * c};
+        APInt c = cs.getSplatValue<APInt>();
+        bool ov1 = false, ov2 = false;
+        APInt p1 = isUns ? a.first.umul_ov(c, ov1) : a.first.smul_ov(c, ov1);
+        APInt p2 = isUns ? a.second.umul_ov(c, ov2) : a.second.smul_ov(c, ov2);
+        if (ov1 || ov2)
+          return typeRange();
+        if (isUns || c.isNonNegative())
+          return {llvm::APSInt(p1, isUns), llvm::APSInt(p2, isUns)};
+        return {llvm::APSInt(p2, isUns), llvm::APSInt(p1, isUns)};
       }
     }
     return typeRange();
+  }
+  if (isa<stablehlo::DivOp, stablehlo::RemOp>(def)) {
+    // A non-negative dividend and a positive divisor bound the quotient and
+    // the remainder by the dividend; a zero divisor has no such guarantee.
+    auto a = getProvableIntegerRange(def->getOperand(0), depth + 1);
+    auto b = getProvableIntegerRange(def->getOperand(1), depth + 1);
+    if (!a.first.isNonNegative() || !b.first.isStrictlyPositive())
+      return typeRange();
+    if (isa<stablehlo::DivOp>(def))
+      return {a.first / b.second, a.second / b.first};
+    if (a.second < b.first)
+      return a;
+    llvm::APSInt maxRemainder = b.second;
+    --maxRemainder;
+    return {llvm::APSInt(APInt::getZero(width), isUns),
+            std::min(a.second, maxRemainder)};
+  }
+  if (auto shlOp = dyn_cast<stablehlo::ShiftLeftOp>(def)) {
+    SplatElementsAttr splat;
+    if (!matchPattern(shlOp.getRhs(), m_Constant(&splat)))
+      return typeRange();
+    APInt shiftAmount = splat.getSplatValue<APInt>();
+    if (!shiftAmount.ult(width))
+      return typeRange();
+    auto [lhsLo, lhsHi] = getProvableIntegerRange(shlOp.getLhs(), depth + 1);
+    bool loOverflow = false;
+    bool hiOverflow = false;
+    APInt lo = isUns ? lhsLo.ushl_ov(shiftAmount, loOverflow)
+                     : lhsLo.sshl_ov(shiftAmount, loOverflow);
+    APInt hi = isUns ? lhsHi.ushl_ov(shiftAmount, hiOverflow)
+                     : lhsHi.sshl_ov(shiftAmount, hiOverflow);
+    if (loOverflow || hiOverflow)
+      return typeRange();
+    return {llvm::APSInt(lo, isUns), llvm::APSInt(hi, isUns)};
+  }
+  if (auto concatOp = dyn_cast<stablehlo::ConcatenateOp>(def)) {
+    std::optional<std::pair<llvm::APSInt, llvm::APSInt>> range;
+    for (Value input : concatOp.getInputs()) {
+      auto inputType = cast<RankedTensorType>(input.getType());
+      if (inputType.hasStaticShape() && inputType.getNumElements() == 0)
+        continue;
+      auto [nextLo, nextHi] = getProvableIntegerRange(input, depth + 1);
+      if (!range)
+        range = {nextLo, nextHi};
+      else
+        range = {std::min(range->first, nextLo),
+                 std::max(range->second, nextHi)};
+    }
+    return range ? *range : typeRange();
   }
   return typeRange();
 }
@@ -1301,8 +1563,39 @@ struct IotaLikeTensor {
   mlir::RankedTensorType tensorType;
 };
 
+// The start and scale of a constant `attr` give its elements modulo the width
+// of an integer element type. Those of an integer `tensor`, read as signed
+// integers, are the value of every element.
 std::optional<IotaLikeTensor> detectIotaLikeTensor(DenseElementsAttr attr);
 std::optional<IotaLikeTensor> detectIotaLikeTensor(mlir::Value tensor);
+
+// The inclusive `[lo, hi]` value range of the sum of `terms` over a tensor of
+// type `ty`, with each integer start and scale read as a signed integer, or
+// `std::nullopt` if any varying dimension is dynamic/empty/out-of-range or
+// arithmetic overflows `int64_t`.
+std::optional<std::pair<int64_t, int64_t>>
+iotaLikeTermsRange(llvm::ArrayRef<IotaLikeTensor> terms,
+                   mlir::RankedTensorType ty);
+
+// Whether the sum of `terms` over a tensor of type `ty`, with each start and
+// scale read as a signed integer, stays within the integer element type of
+// `ty`. Where it does not, the element has wrapped and is not that sum.
+bool iotaLikeTermsFitElementType(llvm::ArrayRef<IotaLikeTensor> terms,
+                                 mlir::RankedTensorType ty);
+
+// The values of the integer computation `v` when it is built of constants
+// (and iotas, when `iotas`) alone, through elementwise integer arithmetic,
+// comparisons, selects, conversions, same-width integer bitcasts, and
+// reshapes, broadcasts, transposes, slices, pads and concatenations, as the
+// reference interpreter would compute them; none when it is not, or when its
+// semantics are not plain (a divide by zero, a shift past the width,
+// arithmetic on booleans).
+// Each value on the way is computed on at most `maxElements` elements, except
+// that a value the operands of which are all splats is computed on one
+// element, whatever its size.
+std::optional<mlir::DenseElementsAttr>
+evaluateIntegerConstant(mlir::Value v, int64_t maxElements = 4096,
+                        bool iotas = true);
 
 // Represents a constant tensor that can be expressed as
 //   pad(innerTensor, paddingValue, lowPadding, highPadding,
@@ -1368,6 +1661,113 @@ bool allAccessesAreOnMainDiagonal(
     stablehlo::ReshapeOp op, llvm::SetVector<mlir::Operation *> &opsToReplace);
 bool allAccessesAreOnMainDiagonal(
     stablehlo::GatherOp op, llvm::SetVector<mlir::Operation *> &opsToReplace);
+
+// Gives each GPU block its own copy of the static shared memory `root` uses:
+// every address of an addrspace(3) global becomes the address of a
+// memref.alloca at the start of `blockBody`, one per global. `blockBody` is
+// the body of the loop over blocks, so it must dominate those uses.
+void privatizeSharedMemory(mlir::RewriterBase &rewriter, mlir::Operation *root,
+                           mlir::Block *blockBody,
+                           mlir::SymbolTableCollection &symbolTables);
+
+/// Represents a 1D clamped-affine index function over a discrete coordinate
+/// `iterIdx` in `[0, numIters)` (`numIters >= 1`):
+///   `f(iterIdx) = clamp(stride * iterIdx + offset, minBound, maxBound)`
+/// where an absent `minBound` or `maxBound` represents an unbounded side, and
+/// `minBound <= maxBound` holds whenever both bounds are present. When
+/// `isConstant()` (`stride == 0`), `f(iterIdx) == offset` for every `iterIdx`.
+struct ClampedAffineAxis {
+  /// Number of discrete domain points (`numIters >= 1`).
+  int64_t numIters = 1;
+  /// Step per unit increase in `iterIdx` (`0` for a constant axis).
+  int64_t stride = 0;
+  /// Unclamped value at `iterIdx == 0`, or the constant value when `stride ==
+  /// 0`.
+  int64_t offset = 0;
+  /// Optional inclusive lower clamp bound.
+  std::optional<int64_t> minBound;
+  /// Optional inclusive upper clamp bound.
+  std::optional<int64_t> maxBound;
+
+  /// Creates a constant axis returning `value` across `[0, numIters)`.
+  static ClampedAffineAxis constant(int64_t value, int64_t numIters = 1) {
+    return ClampedAffineAxis{numIters, 0, value, std::nullopt, std::nullopt};
+  }
+
+  /// Returns true if the axis evaluates to `offset` for every `iterIdx`.
+  bool isConstant() const { return stride == 0; }
+
+  /// Returns true if either a lower or an upper clamp bound is active.
+  bool isClamped() const {
+    return minBound.has_value() || maxBound.has_value();
+  }
+
+  /// Canonicalizes bounds and collapses degenerate constant axes in place.
+  /// Returns failure if `numIters < 1`, bounds are inverted, or the unclamped
+  /// endpoint overflows signed 64-bit integer range.
+  mlir::LogicalResult normalize();
+
+  /// Evaluates the clamped function at `iterIdx` (requires `0 <= iterIdx <
+  /// numIters`).
+  int64_t evalAt(int64_t iterIdx) const;
+
+  /// Returns the inclusive `[min, max]` value range over `[0, numIters)`, or
+  /// `std::nullopt` if invalid or if endpoint arithmetic overflows `int64_t`.
+  std::optional<std::pair<int64_t, int64_t>> getRange() const;
+
+  /// Shifts the function output by `delta` (`f(iterIdx) + delta`) in place.
+  /// Returns failure on signed 64-bit overflow or invalid axis state.
+  mlir::LogicalResult addConst(int64_t delta);
+
+  /// Scales the function output by `factor` (`f(iterIdx) * factor`) in place.
+  /// Returns failure on signed 64-bit overflow or invalid axis state.
+  mlir::LogicalResult mulConst(int64_t factor);
+
+  /// Applies an inclusive lower clamp `max(f(iterIdx), lowerBound)` in place.
+  /// Returns failure if normalization fails.
+  mlir::LogicalResult applyLowerClamp(int64_t lowerBound);
+
+  /// Applies an inclusive upper clamp `min(f(iterIdx), upperBound)` in place.
+  /// Returns failure if normalization fails.
+  mlir::LogicalResult applyUpperClamp(int64_t upperBound);
+
+  /// Returns `f(iterIdx) / divisor` when `divisor > 0` divides `stride`,
+  /// `offset`, and any active bounds exactly, or `std::nullopt` otherwise.
+  std::optional<ClampedAffineAxis> divExact(int64_t divisor) const;
+
+  /// Structural equality over all canonicalized axis fields.
+  bool operator==(const ClampedAffineAxis &other) const {
+    return numIters == other.numIters && stride == other.stride &&
+           offset == other.offset && minBound == other.minBound &&
+           maxBound == other.maxBound;
+  }
+};
+
+/// Matches `select(lhs <direction> rhs, onTrue, onFalse)` over `[0, numIters)`
+/// when it is equivalent to a single `ClampedAffineAxis`, covering direct
+/// min/max selects and boundary-comparison selects. Returns `std::nullopt` if
+/// no exact clamped-affine representation exists.
+std::optional<ClampedAffineAxis>
+matchClampedAffineSelect(int64_t numIters, const ClampedAffineAxis &lhs,
+                         const ClampedAffineAxis &rhs,
+                         mlir::stablehlo::ComparisonDirection direction,
+                         const ClampedAffineAxis &onTrue,
+                         const ClampedAffineAxis &onFalse);
+
+/// Recognizes whether `values` forms an exact clamped-affine progression over
+/// `[0, values.size())`, returning `std::nullopt` otherwise.
+std::optional<ClampedAffineAxis>
+detectClampedAffineRamp(llvm::ArrayRef<int64_t> values);
+
+/// Emits a gather-free StableHLO view of `operand` indexed along each dimension
+/// `dim` by `axes[dim]` via `slice`, optional edge `broadcast_in_dim` and
+/// `concatenate`, and optional `reverse`. Constant axes remain as size-1
+/// dimensions for the caller to drop or broadcast. Returns nullptr if `operand`
+/// has dynamic or empty dimensions, `axes.size()` does not match rank, or any
+/// indexed coordinate falls outside `[0, dimSize)`.
+mlir::Value emitClampedAxesView(mlir::OpBuilder &builder, mlir::Location loc,
+                                mlir::Value operand,
+                                llvm::ArrayRef<ClampedAffineAxis> axes);
 
 } // namespace enzyme
 
@@ -1565,6 +1965,25 @@ LogicalResult concatBroadcastSliceSimplify(PatternRewriter &rewriter,
                                            SmallVectorImpl<Value> &operands,
                                            int64_t dim,
                                            SmallVectorImpl<Value> &newOperands);
+
+// What concat_dim(values[0] at the window of windows[0], values[1] at the
+// window of windows[1], ...) amounts to, windows[i] being a slice whose
+// window is taken of values[i] (null: all of it, or the window of values[i]
+// itself when it is a slice). One value when the windows are adjacent
+// windows of one value in order (canMergeSlicesAlongAxis), when the values
+// are constants of one splat, or when they are broadcasts of one scalar
+// (both also through slices); otherwise a concatenate.
+enum class ConcatPieces { OneSplat, OneBroadcast, OneWindow, Concatenate };
+ConcatPieces classifyConcatPieces(ArrayRef<Value> values,
+                                  ArrayRef<stablehlo::SliceOp> windows,
+                                  int64_t dim);
+// Builds that: the one constant, broadcast or slice (the value itself when
+// the windows cover it), or else the concatenate of the windows with
+// adjacent slices merged (concatSliceSimplify).
+Value ConcatenatePiecesCreate(PatternRewriter &rewriter, Location loc,
+                              ArrayRef<Value> values,
+                              ArrayRef<stablehlo::SliceOp> windows,
+                              int64_t dim);
 
 Value getIdentityValue(OpBuilder &builder, Location loc, Type elemType,
                        Operation *op);

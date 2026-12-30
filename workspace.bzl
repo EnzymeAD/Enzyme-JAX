@@ -1,7 +1,7 @@
-JAX_COMMIT = "fbf6588d55c5662ccf98558015d5b2c4c4a7bf6f"
+JAX_COMMIT = "cff0012e904ce8d0232bac0f2be87f2261f68b55"
 JAX_SHA256 = ""
 
-ENZYME_COMMIT = "56b02e7e94265e7af38fe95e9fbf9818ef1d09c0"
+ENZYME_COMMIT = "ad1060a0266c72b4c85228e724f5209a66da268e"
 ENZYME_SHA256 = ""
 
 ML_TOOLCHAIN_COMMIT = "30ef4a9096f9490e8f198faa5ce5bbddd1b72fdb"
@@ -28,7 +28,10 @@ XLA_PATCHES = [
     # token and by its resolved path, since the dependency file can
     # spell it either way depending on how the distribution was reached.
     sed -i.bak1 "s|cxx_builtin_include_directories = _LOCAL_CLANG.include_directories,|cxx_builtin_include_directories = _LOCAL_CLANG.include_directories + [\\\"%package(@local_config_rocm//rocm)%/rocm_dist/lib/llvm/lib/clang/22/include\\\", \\\"%{hipcc_resource_dir}\\\", \\\"%{hipcc_resource_dir_realpath}\\\"],|" third_party/gpus/crosstool/BUILD.rocm.tpl
-    perl -0777 -pi -e 's|(tpl_paths\\["crosstool:BUILD.rocm"\\],)|$1\\n        {"%{hipcc_resource_dir}": str(repository_ctx.path("rocm/rocm_dist/lib/llvm/lib/clang/22/include")), "%{hipcc_resource_dir_realpath}": str(repository_ctx.path("rocm/rocm_dist/lib/llvm/lib/clang/22/include").realpath)},|' third_party/gpus/rocm_configure.bzl
+    perl -0777 -pi -e 's|(tpl_paths\\["crosstool:BUILD\\.rocm"\\],\\s*\\{)|$1\\n            "%{hipcc_resource_dir}": str(repository_ctx.path("rocm/rocm_dist/lib/llvm/lib/clang/22/include")),\\n            "%{hipcc_resource_dir_realpath}": str(repository_ctx.path("rocm/rocm_dist/lib/llvm/lib/clang/22/include").realpath),|' third_party/gpus/rocm_configure.bzl
+    """,
+    """
+    sed -i.bak0 "s/#include \\"xla\\/mosaic\\/dialect\\/tpu\\/tpu_enums.h.inc/#undef ARG_MAX\\n#include \\"xla\\/mosaic\\/dialect\\/tpu\\/tpu_enums.h.inc/g" xla/mosaic/dialect/tpu/tpu_dialect.h
     """,
     """
     # Fix support for musl stacktrace issue where execinfo.h is otherwise included
@@ -70,10 +73,10 @@ echo "     InterpreterFallback* fallback) {" >> third_party/stablehlo/temporary.
 echo "+#if (defined(_WIN32) || defined(__CYGWIN__))" >> third_party/stablehlo/temporary.patch
 echo "+  llvm::report_fatal_error(\\"Op not supported on windows due to std::future\\");" >> third_party/stablehlo/temporary.patch
 echo "+#else" >> third_party/stablehlo/temporary.patch
-echo "   llvm::DefaultThreadPool threadPool;" >> third_party/stablehlo/temporary.patch
-echo "   llvm::ThreadPoolTaskGroup taskGroup(threadPool);" >> third_party/stablehlo/temporary.patch
+echo "   uint32_t numReplicas = programs.size();" >> third_party/stablehlo/temporary.patch
+echo "   uint32_t numPartitions = programs[0].size();" >> third_party/stablehlo/temporary.patch
 echo " " >> third_party/stablehlo/temporary.patch
-echo "@@ -211,6 +214,7 @@ SmallVector<InterpreterValue> evalRunParallelOp(" >> third_party/stablehlo/temporary.patch
+echo "@@ -223,6 +226,7 @@ SmallVector<InterpreterValue> evalRunParallelOp(" >> third_party/stablehlo/temporary.patch
 echo "   for (auto& output : taskOutputs) results.append(output);" >> third_party/stablehlo/temporary.patch
 echo "   // TODO(#1725): Figure out how to test the outfeed queue." >> third_party/stablehlo/temporary.patch
 echo "   return results;" >> third_party/stablehlo/temporary.patch
@@ -105,7 +108,23 @@ echo " llvm::Error evalPrintOp(PrintOp& op, InterpreterValue operand) {" >> thir
     # place copies and spills above the exec restore of an if/else join,
     # miscompiling kernels (llvm/llvm-project#222368). Drop once XLA's LLVM
     # includes it.
-    sed -i.bak0 "s/llvm:generated.patch\\\",/llvm:generated.patch\\\", \\\"\\/\\/:patches\\/llvm_amdgpu_bb_prolog.patch\\\", \\\"\\/\\/:patches\\/llvm_mlir_import_inrange_width.patch\\\", \\\"\\/\\/:patches\\/llvm_orc_unw_revert.patch\\\",/g" third_party/llvm/workspace.bzl
+    sed -i.bak0 "s/llvm:generated.patch\\\",/llvm:generated.patch\\\", \\\"\\/\\/:patches\\/llvm_amdgpu_bb_prolog.patch\\\",/g" third_party/llvm/workspace.bzl
+    """,
+    """
+    # GCC (13 at least) in C++20 mode rejects LowerMatrixIntrinsics.cpp: the
+    # constrained std::pair constructors need OpInfoTy's default member
+    # initializers before its enclosing class is complete. Initialize the
+    # members from a constructor instead. LLVM itself builds as C++17 and does
+    # not see this.
+    sed -i.bak0 "s/llvm:generated.patch\\\",/llvm:generated.patch\\\", \\\"\\/\\/:patches\\/llvm_lower_matrix_intrinsics_cxx20.patch\\\",/g" third_party/llvm/workspace.bzl
+    """,
+    """
+    # Backport of llvm/llvm-project#256459: Attributor::checkForAllUses only
+    # deduplicated uses in PHI nodes and non-instructions, visiting a DAG of
+    # other instructions exponentially many times and recording duplicate
+    # liveness dependences (hang/OOM in EnzymeAD/Reactant.jl#4109). Drop once
+    # XLA's LLVM includes it.
+    sed -i.bak0 "s/llvm:generated.patch\\\",/llvm:generated.patch\\\", \\\"\\/\\/:patches\\/llvm_attributor_visit_uses_once.patch\\\",/g" third_party/llvm/workspace.bzl
     """,
     """
     sed -i.bak0 "s/tf_http_archive/http_archive/g" third_party/llvm/workspace.bzl
@@ -133,6 +152,40 @@ echo " llvm::Error evalPrintOp(PrintOp& op, InterpreterValue operand) {" >> thir
     # (and the malloc.h that declares them) are used together.  The remaining
     # _MSC_VER guards are genuinely MSVC-only syntax and stay as they are.
     sed -i.bak0 "s/strip_prefix/patch_cmds = [\\\"sed -i.bak0 's\\/#ifdef _MSC_VER\\/#ifdef _WIN32\\/g' slinky\\/base\\/util.h\\\"], strip_prefix/g" third_party/slinky/workspace.bzl
+    """,
+    """
+    sed -i.bak0 "s/^load(/load(\\\"@bazel_tools\\/\\/tools\\/build_defs\\/repo:http.bzl\\\", \\\"http_archive\\\")\\nload(/g" third_party/flatbuffers/workspace.bzl
+    """,
+    """
+    sed -i.bak0 "s/tf_http_archive(/http_archive(/g" third_party/flatbuffers/workspace.bzl
+    """,
+    """
+    sed -i.bak0 "s/\\/\\/third_party/@xla\\/\\/third_party/g" third_party/flatbuffers/workspace.bzl
+    """,
+    """
+    # flatbuffers takes the strtoll_l family to be there whenever
+    # _XOPEN_VERSION >= 700, but musl (the host toolchain of our
+    # BinaryBuilder builds) advertises that without providing them.  Only
+    # take them on glibc.
+    sed -i.bak0 "s/strip_prefix/patch_cmds = [\\\"sed -i.bak0 's\\/_XOPEN_VERSION >= 700\\/_XOPEN_VERSION >= 700 and defined(__GLIBC__)\\/' include\\/flatbuffers\\/base.h\\\"], strip_prefix/g" third_party/flatbuffers/workspace.bzl
+    """,
+    """
+    # cc_to_llvm_ir spells its flags for clang-cl on Windows, but we build
+    # Windows with mingw clang, which takes the /clang: ones for files.  Give it
+    # the GNU-style flags it takes everywhere else.
+    perl -0777 -pi -e 's|\\s*"//xla/tsl:windows(_x86_64)?": \\[[^\\]]*\\] \\+ _to_clang_cl_flags\\([^\\)]*\\),||g' xla/codegen/intrinsic/cpp/cc_to_llvm_ir.bzl
+    """,
+    """
+    # @local_config_cuda's crosstool hardcodes /usr/bin/objcopy, which is absent
+    # in BinaryBuilder's rootfs (where objcopy is on PATH under /opt/bin). Fall
+    # back to objcopy from PATH when the configured path is not executable.
+    perl -0777 -pi -e 's|ctx\\.actions\\.run\\(\\s*executable = objcopy,\\s*arguments = \\[args\\],|args2 = ctx.actions.args()\\n    args2.add(objcopy)\\n    ctx.actions.run_shell(\\n        command = "if [ -x \\x5c"\\x241\\x5c" ]; then exec \\x5c"\\x24\\x40\\x5c"; else shift; exec objcopy \\x5c"\\x24\\x40\\x5c"; fi",\\n        arguments = [args2, args],\\n        use_default_shell_env = True,|' xla/stream_executor/cuda/build_defs.bzl
+    """,
+    """
+    # Avoid mixing signed (int, int64_t) and unsigned (size_t) in
+    # __builtin_mul_overflow, which lowers to 128-bit signed __muloti4 (absent
+    # from the aarch64-apple-darwin compiler-rt in BinaryBuilder).
+    sed -i.bak0 "s/__builtin_mul_overflow(byte_size, num_elements, &mem_region_size)/__builtin_mul_overflow(static_cast<size_t>(byte_size), static_cast<size_t>(num_elements), \\&mem_region_size)/g" xla/python/ifrt_proxy/common/array_util.cc
     """,
     """
     # The second command disables llvm's use of __builtin_cpu_supports on apple
@@ -170,25 +223,13 @@ sed -i.bak0 "s/\\"@xla\\/\\/third_party\\/protobuf:protobuf.patch\\"/\\"@xla\\/\
 
 """,
     """
-sed -i.bak0 's/registry\\["__chkstk"\\] = SymbolDef(__chkstk)/registry["__chkstk"] = SymbolDef(__chkstk_ms);\\nregistry["__chkstk_ms"] = SymbolDef(__chkstk_ms)/g' xla/backends/cpu/codegen/builtin_definition_generator.cc
-""",
-    """
-sed -i.bak0 's/void __chkstk(size_t)/void __chkstk_ms(size_t)/g' xla/backends/cpu/codegen/builtin_definition_generator.cc
-""",
-    """
-sed -i.bak0 "1s/^/#include \\"llvm\\/Support\\/DynamicLibrary.h\\"\\n/g" xla/backends/cpu/codegen/builtin_definition_generator.cc
-""",
-    """
-sed -i.bak0 "s/SymbolDef(__chkstk_ms)/SymbolDef(reinterpret_cast<void* (*)(size_t)>(llvm::sys::DynamicLibrary::SearchForAddressOfSymbol(\\"__chkstk_ms\\")))/g" xla/backends/cpu/codegen/builtin_definition_generator.cc
-""",
-    """
 sed -i.bak0 "s/Shlwapi/shlwapi/g" xla/tsl/platform/windows/load_library.cc xla/tsl/platform/windows/windows_file_system.cc xla/tsl/platform/windows/env.cc
 """,
     """
 sed -i.bak0 "1s/^/#ifdef PLATFORM_WINDOWS\\n#include <immintrin.h>\\n#include <intrin.h>\\n#endif/g" third_party/tsl/tsl/platform/cpu_info.cc
 """,
     """
-sed -i.bak0 "1s/^/#define _USE_MATH_DEFINES\\n/g" xla/fp_util.h xla/hlo/builder/lib/prng.cc xla/literal_comparison.cc xla/hlo/builder/lib/math.cc xla/service/spmd/fft_handler.cc xla/service/cpu/onednn_contraction_rewriter.cc xla/hlo/evaluator/hlo_evaluator.cc
+sed -i.bak0 "1s/^/#define _USE_MATH_DEFINES\\n/g" xla/fp_util.h xla/hlo/builder/lib/prng.cc xla/literal_comparison.cc xla/hlo/builder/lib/math.cc xla/service/spmd/fft_handler.cc xla/backends/cpu/transforms/onednn_contraction_rewriter.cc xla/hlo/evaluator/hlo_evaluator.cc
 """,
     """
 sed -i.bak0 "s/Windows\\.h/windows\\.h/g" xla/tsl/platform/windows/port.cc xla/tsl/platform/windows/wide_char.cc xla/tsl/platform/windows/env.cc xla/tsl/platform/windows/windows_file_system.cc

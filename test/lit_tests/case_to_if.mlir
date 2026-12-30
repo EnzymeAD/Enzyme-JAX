@@ -20,7 +20,7 @@ func.func @main(%arg0: tensor<4x3xf32>, %arg1: tensor<4x3xf32>, %arg2: tensor<f3
 // CHECK-NEXT:     %cst = stablehlo.constant dense<-1.000000e+00> : tensor<4x3xf32>
 // CHECK-NEXT:     %cst_0 = stablehlo.constant dense<1.000000e+00> : tensor<4x3xf32>
 // CHECK-NEXT:     %cst_1 = stablehlo.constant dense<0.000000e+00> : tensor<f32>
-// CHECK-NEXT:     %0 = stablehlo.compare  LT, %arg2, %cst_1 : (tensor<f32>, tensor<f32>) -> tensor<i1>
+// CHECK-NEXT:     %0 = stablehlo.compare LT, %arg2, %cst_1 {enzymexla.no_nan = [#enzymexla.guaranteed<NOTGUARANTEED>]} : (tensor<f32>, tensor<f32>) -> tensor<i1>
 // CHECK-NEXT:     %1 = "stablehlo.if"(%0) ({
 // CHECK-NEXT:       %2 = stablehlo.add %arg1, %cst : tensor<4x3xf32>
 // CHECK-NEXT:       stablehlo.return %2 : tensor<4x3xf32>

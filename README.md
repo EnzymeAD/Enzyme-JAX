@@ -41,7 +41,7 @@ pip install enzyme-ad
 
 ## Building from source
 
-Requirements: `bazel-6.5`, `clang++`, `python`, `python-virtualenv`,
+Requirements: `bazel-8.8`, `clang++`, `python`, `python-virtualenv`,
 `python3-dev`.
 
 Build our extension with:

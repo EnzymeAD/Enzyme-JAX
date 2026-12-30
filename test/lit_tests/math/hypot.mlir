@@ -42,12 +42,32 @@ func.func @main() {
   %res_f64 = func.call @apply_hypot_f64(%x_f64, %y_f64) : (tensor<4xf64>, tensor<4xf64>) -> tensor<4xf64>
   check.expect_almost_eq %res_f64, %expected_f64 : tensor<4xf64>
 
+  // Infinite arguments: hypot(inf, inf), hypot(inf, nan), hypot(-inf, 3) and
+  // hypot(3, -inf) are all +inf.
+  %x_inf_f32 = stablehlo.constant dense<[0x7F800000, 0x7F800000, 0xFF800000, 3.0]> : tensor<4xf32>
+  %y_inf_f32 = stablehlo.constant dense<[0x7F800000, 0x7FC00000, 3.0, 0xFF800000]> : tensor<4xf32>
+  %expected_inf_f32 = stablehlo.constant dense<0x7F800000> : tensor<4xf32>
+  %res_inf_f32 = func.call @apply_hypot_f32(%x_inf_f32, %y_inf_f32) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+  check.expect_eq %res_inf_f32, %expected_inf_f32 : tensor<4xf32>
+
+  %x_inf_f64 = stablehlo.constant dense<[0x7FF0000000000000, 0x7FF0000000000000, 0xFFF0000000000000, 3.0]> : tensor<4xf64>
+  %y_inf_f64 = stablehlo.constant dense<[0x7FF0000000000000, 0x7FF8000000000000, 3.0, 0xFFF0000000000000]> : tensor<4xf64>
+  %expected_inf_f64 = stablehlo.constant dense<0x7FF0000000000000> : tensor<4xf64>
+  %res_inf_f64 = func.call @apply_hypot_f64(%x_inf_f64, %y_inf_f64) : (tensor<4xf64>, tensor<4xf64>) -> tensor<4xf64>
+  check.expect_eq %res_inf_f64, %expected_inf_f64 : tensor<4xf64>
+
   return
 }
 
 // LOWER-LABEL: func.func @apply_hypot_f32(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>) -> tensor<4xf32> {
 // LOWER-DAG:    %[[ZERO:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<4xf32>
 // LOWER-DAG:    %[[ONE:.*]] = stablehlo.constant dense<1.000000e+00> : tensor<4xf32>
+// LOWER-DAG:    %[[INF:.*]] = stablehlo.constant dense<0x7F800000> : tensor<4xf32>
+// LOWER:        %[[ABSX:.*]] = stablehlo.abs %arg0 : tensor<4xf32>
+// LOWER:        %[[XINF:.*]] = stablehlo.compare EQ, %[[ABSX]], %[[INF]], FLOAT : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+// LOWER:        %[[ABSY:.*]] = stablehlo.abs %arg1 : tensor<4xf32>
+// LOWER:        %[[YINF:.*]] = stablehlo.compare EQ, %[[ABSY]], %[[INF]], FLOAT : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+// LOWER:        %[[EITHERINF:.*]] = stablehlo.or %[[XINF]], %[[YINF]] : tensor<4xi1>
 // LOWER:        %[[ABS0:.*]] = stablehlo.abs %arg0 : tensor<4xf32>
 // LOWER:        %[[ABS1:.*]] = stablehlo.abs %arg1 : tensor<4xf32>
 // LOWER:        %[[MAX:.*]] = stablehlo.maximum %[[ABS0]], %[[ABS1]] : tensor<4xf32>
@@ -67,13 +87,20 @@ func.func @main() {
 // LOWER:        %[[ADD:.*]] = stablehlo.add %[[ONE]], %[[SQ]] : tensor<4xf32>
 // LOWER:        %[[SQRT:.*]] = stablehlo.sqrt %[[ADD]] : tensor<4xf32>
 // LOWER:        %[[PROD:.*]] = stablehlo.multiply %[[MAX2]], %[[SQRT]] : tensor<4xf32>
-// LOWER:        %[[RES:.*]] = stablehlo.select %[[COMP]], %[[ZERO]], %[[PROD]] : tensor<4xi1>, tensor<4xf32>
+// LOWER:        %[[FINITE:.*]] = stablehlo.select %[[COMP]], %[[ZERO]], %[[PROD]] : tensor<4xi1>, tensor<4xf32>
+// LOWER:        %[[RES:.*]] = stablehlo.select %[[EITHERINF]], %[[INF]], %[[FINITE]] : tensor<4xi1>, tensor<4xf32>
 // LOWER:        return %[[RES]] : tensor<4xf32>
 // LOWER:      }
 
 // LOWER-LABEL: func.func @apply_hypot_f64(%arg0: tensor<4xf64>, %arg1: tensor<4xf64>) -> tensor<4xf64> {
 // LOWER-DAG:    %[[ZERO_64:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<4xf64>
 // LOWER-DAG:    %[[ONE_64:.*]] = stablehlo.constant dense<1.000000e+00> : tensor<4xf64>
+// LOWER-DAG:    %[[INF_64:.*]] = stablehlo.constant dense<0x7FF0000000000000> : tensor<4xf64>
+// LOWER:        %[[ABSX_64:.*]] = stablehlo.abs %arg0 : tensor<4xf64>
+// LOWER:        %[[XINF_64:.*]] = stablehlo.compare EQ, %[[ABSX_64]], %[[INF_64]], FLOAT : (tensor<4xf64>, tensor<4xf64>) -> tensor<4xi1>
+// LOWER:        %[[ABSY_64:.*]] = stablehlo.abs %arg1 : tensor<4xf64>
+// LOWER:        %[[YINF_64:.*]] = stablehlo.compare EQ, %[[ABSY_64]], %[[INF_64]], FLOAT : (tensor<4xf64>, tensor<4xf64>) -> tensor<4xi1>
+// LOWER:        %[[EITHERINF_64:.*]] = stablehlo.or %[[XINF_64]], %[[YINF_64]] : tensor<4xi1>
 // LOWER:        %[[ABS0_64:.*]] = stablehlo.abs %arg0 : tensor<4xf64>
 // LOWER:        %[[ABS1_64:.*]] = stablehlo.abs %arg1 : tensor<4xf64>
 // LOWER:        %[[MAX_64:.*]] = stablehlo.maximum %[[ABS0_64]], %[[ABS1_64]] : tensor<4xf64>
@@ -93,6 +120,7 @@ func.func @main() {
 // LOWER:        %[[ADD_64:.*]] = stablehlo.add %[[ONE_64]], %[[SQ_64]] : tensor<4xf64>
 // LOWER:        %[[SQRT_64:.*]] = stablehlo.sqrt %[[ADD_64]] : tensor<4xf64>
 // LOWER:        %[[PROD_64:.*]] = stablehlo.multiply %[[MAX2_64]], %[[SQRT_64]] : tensor<4xf64>
-// LOWER:        %[[RES_64:.*]] = stablehlo.select %[[COMP_64]], %[[ZERO_64]], %[[PROD_64]] : tensor<4xi1>, tensor<4xf64>
+// LOWER:        %[[FINITE_64:.*]] = stablehlo.select %[[COMP_64]], %[[ZERO_64]], %[[PROD_64]] : tensor<4xi1>, tensor<4xf64>
+// LOWER:        %[[RES_64:.*]] = stablehlo.select %[[EITHERINF_64]], %[[INF_64]], %[[FINITE_64]] : tensor<4xi1>, tensor<4xf64>
 // LOWER:        return %[[RES_64]] : tensor<4xf64>
 // LOWER:      }

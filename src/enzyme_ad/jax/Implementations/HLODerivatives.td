@@ -40,6 +40,7 @@ def DynamicReshape : HLOInst<"DynamicReshapeOp">;
 def DynamicSlice : HLOInst<"DynamicSliceOp">;
 def DynamicUpdateSlice : HLOInst<"DynamicUpdateSliceOp">;
 def Exp : HLOInst<"ExpOp">;
+def Exp2 : HLOInst<"Exp2Op">;
 def Expm1 : HLOInst<"Expm1">;
 def Fft : HLOInst<"FftOp">;
 def Floor : HLOInst<"FloorOp">;
@@ -52,6 +53,10 @@ def Infeed : HLOInst<"InfeedOp">;
 def Iota : HLOInst<"IotaOp">;
 def IsFinite : HLOInst<"IsFiniteOp">;
 def Log : HLOInst<"LogOp">;
+def Log2 : HLOInst<"Log2Op">;
+
+// ln(2), for rebasing the base-2 exponential and logarithm derivatives.
+def Ln2 : HLOConstantFP<"0.6931471805599453">;
 def Log1p : HLOInst<"Log1pOp">;
 def Logistic : HLOInst<"LogisticOp">;
 def Map : HLOInst<"MapOp">;
@@ -94,6 +99,7 @@ def Slice : HLOInst<"SliceOp">;
 def Sort : HLOInst<"SortOp">;
 def Sqrt : HLOInst<"SqrtOp">;
 def Sub : HLOInst<"SubtractOp">;
+def Tan : HLOInst<"TanOp">;
 def Tanh : HLOInst<"TanhOp">;
 def Transpose : HLOInst<"TransposeOp">;
 def TriangularSolve : HLOInst<"TriangularSolveOp">;
@@ -437,8 +443,13 @@ def InversePermutation : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
   getI64Attr(builder, res);
 }]>;
 
+// In vector mode a shadow has a leading dimension holding one tangent per
+// direction, so every other dimension moves up by one.
 def Dimensions : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
-  op.getDimensions();
+  SmallVector<int64_t> res;
+  for (auto dim : op.getDimensions())
+    res.push_back(to_i64(dim) + (gutils->width > 1));
+  getI64Attr(builder, res);
 }]>;
 
 // ConvolutionOp
@@ -980,12 +991,33 @@ def : HLODerivative<"Atan2Op", (Op $y, $x),
 def : HLOReadOnlyIdentityOp<"BroadcastInDimOp">;
 
 // Gather Adjoint
+// In vector mode the shadow operand has a leading dimension holding one
+// tangent per direction, and the start indices are broadcast to the same
+// leading dimension. That dimension is a batching dimension of both, and every
+// other dimension moves up by one.
 def ResultDimensionNumbers : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
-  op.getDimensionNumbers();
+  auto attr = op.getDimensionNumbers();
+  if (gutils->width > 1) {
+    attr = GatherDimensionNumbersAttr::get(
+      attr.getContext(),
+      shiftDimensions(attr.getOffsetDims(), {}, 1),
+      shiftDimensions(attr.getCollapsedSliceDims(), {}, 1),
+      shiftDimensions(attr.getOperandBatchingDims(), {0}, 1),
+      shiftDimensions(attr.getStartIndicesBatchingDims(), {0}, 1),
+      shiftDimensions(attr.getStartIndexMap(), {}, 1),
+      attr.getIndexVectorDim() + 1
+    );
+  }
+  attr;
 }]>;
 
 def ResultSliceSizes : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
-  op.getSliceSizes();
+  SmallVector<int64_t> res;
+  if (gutils->width > 1)
+    res.push_back(1);
+  for (auto size : op.getSliceSizes())
+    res.push_back(to_i64(size));
+  getI64Attr(builder, res);
 }]>;
 
 def GatherToScatterDimNumbers : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
@@ -1035,7 +1067,7 @@ def : HLODerivative<"GatherOp", (Op $operand, $start_indices),
                     // Forward shadow rule
                     (SelectIfActive $operand,
                       (Gather
-                        (ResultTypes),
+                        (ResultShadowTypes),
                         (Shadow $operand),
                         $start_indices,
                         (ResultDimensionNumbers),
@@ -1082,8 +1114,11 @@ def : HLODerivative<"ClampOp", (Op $min, $operand, $max), [
 // which is defined and smooth for x < 0, rather than through pow(x, -2/3),
 // which is NaN on negative bases (StableHLO power spec: power([-36],[1.1]) = -nan).
 // Mirrors jax.lax.cbrt's JVP (g * (1/3) * integer_pow(ans, -2)). See issue #2571.
+// At x = 0 the derivative is infinite. Like SqrtOp, return 0 there, so that a
+// zero input does not put inf (or 0/0 = NaN) into the gradient.
 def : HLODerivative<"CbrtOp", (Op $x), [
-  (CheckedDiv (DiffeRet), (Mul (HLOConstantFP<"3">), (Mul (Cbrt $x), (Cbrt $x)))),
+  (Select (Compare $x, (HLOConstantFP<"0">), (EQ)), (HLOConstantFP<"0">),
+    (CheckedDiv (DiffeRet), (Mul (HLOConstantFP<"3">), (Mul (Cbrt $x), (Cbrt $x))))),
 ]>;
 
 def : HLOInactiveOp<"CompareOp">;
@@ -1135,7 +1170,7 @@ def : HLODerivative<"DivOp", (Op $x, $y),
                       (CheckedDiv (DiffeRet), $y),
                       (Neg (CheckedMul (CheckedDiv (DiffeRet), $y), (Div $x, $y)))
                     ],
-                    (CheckedDiv (Sub (SelectIfActive $x, (Mul (Shadow $x), $y), (HLOConstantFP<"0">)), (SelectIfActive $y, (Mul (Shadow $y), $x), (HLOConstantFP<"0">))), (Mul $y, $y))
+                    (CheckedDiv (Sub (SelectIfActive $x, (Shadow $x), (HLOConstantFP<"0">)), (SelectIfActive $y, (CheckedMul (Shadow $y), (Div $x, $y)), (HLOConstantFP<"0">))), $y)
                   >;
 
 def DotGeneralBatchedResultType : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
@@ -1183,6 +1218,9 @@ def : HLODerivative<"ExpOp", (Op $x), [(CheckedMul (DiffeRet), (Exp $x))]>;
 
 def : HLODerivative<"Expm1Op", (Op $x), [(CheckedMul (DiffeRet), (Exp $x))]>;
 
+// d/dx 2^x = 2^x * ln(2)
+def : HLODerivative<"Exp2Op", (Op $x), [(CheckedMul (DiffeRet), (Mul (Exp2 $x), (Ln2 $x)))]>;
+
 def : HLOInactiveOp<"FloorOp">;
 
 def : HLODerivative<"ImagOp", (Op $x),
@@ -1199,6 +1237,9 @@ def : HLOInactiveOp<"IsFiniteOp">;
 def : HLODerivative<"LogOp", (Op $x), [(CheckedDiv (DiffeRet), $x)]>;
 
 def : HLODerivative<"Log1pOp", (Op $x), [(CheckedDiv (DiffeRet), (Add $x, (HLOConstantFP<"1"> $x)))]>;
+
+// d/dx log2(x) = 1 / (x * ln(2))
+def : HLODerivative<"Log2Op", (Op $x), [(CheckedDiv (DiffeRet), (Mul $x, (Ln2 $x)))]>;
 
 def : HLODerivative<"LogisticOp", (Op $x), [(CheckedMul (DiffeRet), (CheckedMul (Logistic $x), (Sub (HLOConstantFP<"1">), (Logistic $x))))]>;
 
@@ -1234,10 +1275,15 @@ def : HLOMemoryIdentityOp<"PadOp", [], [-1], (Op $op, $padval), [
 
 def : HLOInactiveOp<"PartitionIdOp">;
 
+// Guards follow jax.lax.pow's JVPs:
+// - d/dx = 0 when y = 0, since y * x^(y - 1) is 0 * inf = NaN at x = 0.
+// - d/dy uses log(1) = 0 when x = 0, since x^y * log(x) is 0 * -inf = NaN.
 def : HLODerivative<"PowOp", (Op $x, $y),
                   [
-                    (CheckedMul (DiffeRet), (Mul $y, (Pow $x, (Sub $y, (HLOConstantFP<"1"> $y))))),
-                    (CheckedMul (DiffeRet), (Mul (Pow $x, $y), (Log $x)))
+                    (Select (Compare $y, (HLOConstantFP<"0"> $y), (EQ)), (HLOConstantFP<"0"> $y),
+                      (CheckedMul (DiffeRet), (Mul $y, (Pow $x, (Sub $y, (HLOConstantFP<"1"> $y)))))),
+                    (CheckedMul (DiffeRet), (Mul (Pow $x, $y),
+                      (Log (Select (Compare $x, (HLOConstantFP<"0"> $x), (EQ)), (HLOConstantFP<"1"> $x), $x))))
                   ]
                   >;
 
@@ -1245,13 +1291,13 @@ def : HLODerivative<"AbsOp", (Op $x),
                   [
                     (SelectIfComplex $x,
                       (Complex
-                        (CheckedMul (DiffeRet), (Div (Real $x), (Abs $x))),
-                        (CheckedMul (DiffeRet), (Div (Imag $x), (Abs $x)))
+                        (CheckedMul (DiffeRet), (Select (Compare (Abs $x), (HLOConstantFP<"0">), (EQ)), (HLOConstantFP<"0">), (Div (Real $x), (Abs $x)))),
+                        (Neg (CheckedMul (DiffeRet), (Select (Compare (Abs $x), (HLOConstantFP<"0">), (EQ)), (HLOConstantFP<"0">), (Div (Imag $x), (Abs $x)))))
                       ),
-                      (Select (Compare $x, (HLOConstantFP<"0"> (Shadow $x)), (GE)), (DiffeRet), (Neg (DiffeRet))))
+                      (Select (Compare $x, (HLOConstantFP<"0"> $x), (GE)), (DiffeRet), (Neg (DiffeRet))))
                   ], (SelectIfComplex $x,
-                      (Div (Real (Mul (Shadow $x), $x)), (Abs $x)),
-                      (Select (Compare $x, (HLOConstantFP<"0"> (Shadow $x)), (GE)), (Shadow $x), (Neg (Shadow $x)))
+                      (Select (Compare (Abs $x), (HLOConstantFP<"0">), (EQ)), (HLOConstantFP<"0">), (Div (Real (Mul (Shadow $x), (Conj $x))), (Abs $x))),
+                      (Select (Compare $x, (HLOConstantFP<"0"> $x), (GE)), (Shadow $x), (Neg (Shadow $x)))
                     )>;
 
 def : HLODerivative<"RealOp", (Op $x),
@@ -1294,13 +1340,31 @@ def : HLODerivative<"ConvertOp", (Op $x),
                     (Convert (ResultTypes), (Shadow $x))
                   >;
 
+// In vector mode a shadow has a leading dimension holding one tangent per
+// direction, and the predicate is broadcast to the same leading dimension. A
+// scalar predicate would then no longer be either a scalar or of the shape of
+// the values it selects between, so give it that shape first.
+def SelectPredicate : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
+  Value pred = gutils->getNewFromOriginal(op.getPred());
+  auto predType = cast<ShapedType>(pred.getType());
+  auto resType = cast<ShapedType>(op.getType());
+  if (gutils->width > 1 && predType.hasRank() && predType.getRank() == 0 &&
+      resType.hasStaticShape() && resType.getRank() != 0) {
+    pred = BroadcastInDimOp::create(
+        builder, op.getLoc(),
+        RankedTensorType::get(resType.getShape(), predType.getElementType()),
+        pred, getI64Attr(builder, {}));
+  }
+  pred;
+}]>;
+
 def : HLODerivative<"SelectOp", (Op $cond, $lhs, $rhs),
                     [
                         (AssertingInactiveArg),
                         (Select $cond, (DiffeRet), (HLOConstantFP<"0">)),
                         (Select $cond, (HLOConstantFP<"0">), (DiffeRet)),
                       ],
-                      (Select $cond, (SelectIfActive $lhs, (Shadow $lhs), (HLOConstantFP<"0">)), (SelectIfActive $rhs, (Shadow $rhs), (HLOConstantFP<"0">)))
+                      (Select (SelectPredicate), (SelectIfActive $lhs, (Shadow $lhs), (HLOConstantFP<"0">)), (SelectIfActive $rhs, (Shadow $rhs), (HLOConstantFP<"0">)))
                   >;
 
 def : HLOInactiveOp<"SignOp">;
@@ -1320,6 +1384,12 @@ def : HLODerivative<"SubtractOp", (Op $x, $y),
 def : HLODerivative<"SqrtOp", (Op $x),
                     [
                       (Select (Compare $x, (HLOConstantFP<"0">), (EQ)), (HLOConstantFP<"0">), (Div (DiffeRet), (Mul (HLOConstantFP<"2"> $x), (Sqrt $x))))
+                    ]
+                  >;
+
+def : HLODerivative<"TanOp", (Op $x),
+                    [
+                      (CheckedMul (DiffeRet), (Add (HLOConstantFP<"1">), (Mul (Tan $x), (Tan $x))))
                     ]
                   >;
 
@@ -1399,7 +1469,7 @@ def IRFFTMaskedScaling : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
   int64_t n = fftOutShape[rank - 1];
   bool isOdd = to_i64(fftLength[fftLength.size() - 1]) % 2 == 1;
 
-  float scaling = 1;
+  double scaling = 1;
   for (auto l : fftLength)
     scaling *= to_i64(l);
   scaling = 1.0 / scaling;
@@ -1477,4 +1547,180 @@ def : HLODerivative<"FftOp",
     (
       Fft (Shadow $x), (FftType), (FftLength)
     )
+>;
+
+def TriangularSolveShadowDotDims : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
+  auto type_A = cast<RankedTensorType>(op.getA().getType());
+  auto type_b = cast<RankedTensorType>(op.getB().getType());
+  int64_t rank_A = type_A.getRank();
+  int64_t rank_b = type_b.getRank();
+
+  SmallVector<int64_t> batch_dims_A;
+  for (int i = 0; i < rank_A - 2; ++i) {
+    batch_dims_A.push_back(i);
+  }
+
+  SmallVector<int64_t> batch_dims_b;
+  for (int i = 0; i < rank_b - 2; ++i) {
+    batch_dims_b.push_back(i);
+  }
+
+  // op(A) b if `left_side`, b op(A) otherwise
+  bool left = op.getLeftSide();
+  bool transposed = op.getTransposeA() != decltype(op.getTransposeA())::NO_TRANSPOSE;
+  SmallVector<int64_t> contract_dims_A = {transposed == left ? rank_A - 2 : rank_A - 1};
+  SmallVector<int64_t> contract_dims_b = {left ? rank_b - 2 : rank_b - 1};
+
+  left ? DotDimensionNumbersAttr::get(op.getContext(), batch_dims_A, batch_dims_b, contract_dims_A, contract_dims_b)
+       : DotDimensionNumbersAttr::get(op.getContext(), batch_dims_b, batch_dims_A, contract_dims_b, contract_dims_A);
+}]>;
+
+// Contracts the non-`A` dimension of `bar(b)` and `x` (columns if `left_side`, rows otherwise)
+def TriangularSolveDiffOuterDotDims : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
+  auto rank = cast<RankedTensorType>(op.getResult().getType()).getRank();
+
+  SmallVector<int64_t> batch_dims;
+  for (int i = 0; i < rank - 2; ++i) {
+    batch_dims.push_back(i);
+  }
+
+  SmallVector<int64_t> contract_dims = {op.getLeftSide() ? rank - 1 : rank - 2};
+
+  DotDimensionNumbersAttr::get(
+    op.getContext(),
+    batch_dims,
+    batch_dims,
+    contract_dims,
+    contract_dims
+  );
+}]>;
+
+def SelectIfLeftSide : StaticSelect<"cast<TriangularSolveOp>(op).getLeftSide() == true;">;
+
+def TriangularSolveGetResultType : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
+  op.getResult().getType();
+}]>;
+def TriangularSolveGetLeftSide : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{op.getLeftSide();}]>;
+def TriangularSolveGetLower : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{op.getLower();}]>;
+def TriangularSolveGetUnitDiagonal : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{op.getUnitDiagonal();}]>;
+def TriangularSolveGetTransposeA : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{op.getTransposeA();}]>;
+
+def TriangularSolveLike : SubRoutine<(Op $A, $b),
+  (TriangularSolve
+    $A,
+    $b,
+    (TriangularSolveGetLeftSide),
+    (TriangularSolveGetLower),
+    (TriangularSolveGetUnitDiagonal),
+    (TriangularSolveGetTransposeA)
+  )>;
+
+def SelectIfTriangularSolveComplexAdjoint : StaticSelect<[{
+  cast<TriangularSolveOp>(op).getTransposeA() == Transpose::ADJOINT &&
+      isa<ComplexType>(cast<RankedTensorType>(op.getA().getType()).getElementType());
+}]>;
+
+def TriangularSolveGetAdjointTransposeA : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
+  auto transA = op.getTransposeA();
+  transA == decltype(transA)::NO_TRANSPOSE ? decltype(transA)::TRANSPOSE : decltype(transA)::NO_TRANSPOSE;
+}]>;
+
+// bar(b) = op(A)^-T bar(x) if `left_side`, bar(x) op(A)^-T otherwise.
+// For complex `ADJOINT`, op(A) = conj(A)^T so op(A)^-T = conj(A)^-1.
+def TriangularSolveAdjointLike : SubRoutine<(Op $A, $diffret),
+  (TriangularSolve
+    (SelectIfTriangularSolveComplexAdjoint (Conj $A), $A),
+    $diffret,
+    (TriangularSolveGetLeftSide),
+    (TriangularSolveGetLower),
+    (TriangularSolveGetUnitDiagonal),
+    (TriangularSolveGetAdjointTransposeA)
+  )>;
+
+def TriangularSolveDotPrec : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{ArrayAttr();}]>;
+
+// `bar(b)` goes first in the contraction for (left, NO_TRANSPOSE) and (right, TRANSPOSE)
+def SelectIfTriangularSolveDiffFirst : StaticSelect<
+  "cast<TriangularSolveOp>(op).getLeftSide() == (cast<TriangularSolveOp>(op).getTransposeA() == Transpose::NO_TRANSPOSE)">;
+
+// Only the referenced triangle of `A` gets a gradient (without diagonal if `unit_diagonal`)
+def TriangularSolveTriangleMask : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
+  auto typeA = cast<RankedTensorType>(op.getA().getType());
+  auto rank = typeA.getRank();
+  auto iotaType = RankedTensorType::get(typeA.getShape(), builder.getI64Type());
+  auto rows = IotaOp::create(builder, op.getLoc(), iotaType, rank - 2);
+  auto cols = IotaOp::create(builder, op.getLoc(), iotaType, rank - 1);
+  ComparisonDirection dir;
+  if (op.getLower())
+    dir = op.getUnitDiagonal() ? ComparisonDirection::GT : ComparisonDirection::GE;
+  else
+    dir = op.getUnitDiagonal() ? ComparisonDirection::LT : ComparisonDirection::LE;
+  CompareOp::create(builder, op.getLoc(), rows, cols, dir);
+}]>;
+
+def TriangularSolveZeroLikeA : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
+  auto typeA = cast<RankedTensorType>(op.getA().getType());
+  ConstantOp::create(builder, op.getLoc(), typeA, cast<ElementsAttr>(makeAttr(typeA, 0)));
+}]>;
+
+def TriangularSolveDiffOuterRaw : SubRoutine<(Op $A, $diffb, $x),
+  (SelectIfTriangularSolveDiffFirst
+    (DotGeneral (TypeOf $A), $diffb, $x, (TriangularSolveDiffOuterDotDims), (TriangularSolveDotPrec), (DotAlgorithmAttr)),
+    (DotGeneral (TypeOf $A), $x, $diffb, (TriangularSolveDiffOuterDotDims), (TriangularSolveDotPrec), (DotAlgorithmAttr))
+  )>;
+
+def TriangularSolveDiffOuter : SubRoutine<(Op $A, $diffb, $x),
+  (SelectIfTriangularSolveComplexAdjoint
+    (Conj (TriangularSolveDiffOuterRaw $A, $diffb, $x)),
+    (TriangularSolveDiffOuterRaw $A, $diffb, $x)
+  )>;
+
+def TriangularSolveMaskedMatrix : SubRoutine<(Op $A),
+  (SelectIfTriangularSolveComplexAdjoint
+    (Conj (Select (TriangularSolveTriangleMask), $A, (TriangularSolveZeroLikeA))),
+    (Select (TriangularSolveTriangleMask), $A, (TriangularSolveZeroLikeA))
+  )>;
+
+// op(tri(A)) b if `left_side`, b op(tri(A)) otherwise
+def TriangularSolveMaskedProduct : SubRoutine<(Op $A, $b),
+  (SelectIfLeftSide
+    (DotGeneral (TypeOf $b),
+      (TriangularSolveMaskedMatrix $A),
+      $b,
+      (TriangularSolveShadowDotDims), (TriangularSolveDotPrec), (DotAlgorithmAttr)),
+    (DotGeneral (TypeOf $b),
+      $b,
+      (TriangularSolveMaskedMatrix $A),
+      (TriangularSolveShadowDotDims), (TriangularSolveDotPrec), (DotAlgorithmAttr))
+  )>;
+
+def : HLODerivative<"TriangularSolveOp", (Op $A, $b),
+  [
+    (Select
+      (TriangularSolveTriangleMask),
+      (Neg (TriangularSolveDiffOuter $A, (TriangularSolveAdjointLike $A, (DiffeRet)), (TriangularSolveLike $A, $b))),
+      (TriangularSolveZeroLikeA)),
+    (TriangularSolveAdjointLike $A, (DiffeRet))
+  ],
+  (SelectIfActive $A,
+    (SelectIfActive $b,
+      (TriangularSolveLike
+        $A,
+        (Sub
+          (Shadow $b),
+          (TriangularSolveMaskedProduct (Shadow $A), (TriangularSolveLike $A, $b)))),
+      (TriangularSolveLike
+        $A,
+        (Neg
+          (TriangularSolveMaskedProduct (Shadow $A), (TriangularSolveLike $A, $b))))),
+    (TriangularSolveLike $A, (Shadow $b))
+  )
+>;
+
+def : HLODerivative<"FmaOp", (Op $a, $b, $c),
+  [
+    (CheckedMul (DiffeRet), $b),
+    (CheckedMul (DiffeRet), $a),
+    (DiffeRet)
+  ]
 >;

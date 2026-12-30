@@ -1,4 +1,4 @@
-// RUN: env POLYGEIST_GPU_KERNEL_BLOCK_SIZE=128 enzymexlamlir-opt %s --pass-pipeline="builtin.module(convert-parallel-to-gpu1)" | FileCheck %s
+// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(convert-parallel-to-gpu1{block-size=128})" | FileCheck %s
 
 // Ops that follow an inner parallel read what every lane wrote, so when they
 // are moved into the parallel under a thread-zero if, a barrier must precede

@@ -11,7 +11,7 @@ func.func private @gpu_wrapper(%ptr: !llvm.ptr) {
       affine.store %sq, %mem[%iv] : memref<?xf32>
     }
     "enzymexla.polygeist_yield"() : () -> ()
-  }) : (index, index, index, index, index, index) -> index
+  }) {passthrough = [["target-cpu", "sm_80"]], target_cpu = "sm_80", target_features = #llvm.target_features<["+ptx80", "+sm_80"]>} : (index, index, index, index, index, index) -> index
   return
 }
 
@@ -28,9 +28,9 @@ func.func @dgpu_wrapper(%ptr: !llvm.ptr, %dptr: !llvm.ptr) {
 // CHECK:           %[[C1:.*]] = arith.constant 1 : index
 // CHECK:           %[[C120:.*]] = arith.constant 120 : index
 // CHECK:           %{{.*}} = "enzymexla.gpu_wrapper"(%[[C1]], %[[C1]], %[[C1]], %[[C120]], %[[C120]], %[[C1]]) ({
-// CHECK:             %[[DMEM:.*]] = "enzymexla.pointer2memref"(%[[ARG1]]) : (!llvm.ptr) -> memref<?xf32>
-// CHECK:             %[[MEM:.*]] = "enzymexla.pointer2memref"(%[[ARG0]]) : (!llvm.ptr) -> memref<?xf32>
 // CHECK:             affine.for %[[IV:.*]] = 0 to 120 {
+// CHECK:               %[[DMEM:.*]] = "enzymexla.pointer2memref"(%[[ARG1]]) : (!llvm.ptr) -> memref<?xf32>
+// CHECK:               %[[MEM:.*]] = "enzymexla.pointer2memref"(%[[ARG0]]) : (!llvm.ptr) -> memref<?xf32>
 // CHECK:               %[[DVAL:.*]] = affine.load %[[DMEM]]{{\[}}%[[IV]]] : memref<?xf32>
 // CHECK:               %[[VAL:.*]] = affine.load %[[MEM]]{{\[}}%[[IV]]] : memref<?xf32>
 // CHECK:               %[[L:.*]] = arith.mulf %[[DVAL]], %[[VAL]] fastmath<fast> : f32
@@ -41,6 +41,6 @@ func.func @dgpu_wrapper(%ptr: !llvm.ptr, %dptr: !llvm.ptr) {
 // CHECK:               affine.store %[[SQ]], %[[MEM]]{{\[}}%[[IV]]] : memref<?xf32>
 // CHECK:             }
 // CHECK:             "enzymexla.polygeist_yield"() : () -> ()
-// CHECK:           }) : (index, index, index, index, index, index) -> index
+// CHECK:           }) {passthrough = {{\[}}["target-cpu", "sm_80"]], target_cpu = "sm_80", target_features = #llvm.target_features<["+ptx80", "+sm_80"]>} : (index, index, index, index, index, index) -> index
 // CHECK:           return
 // CHECK:         }

@@ -1,5 +1,6 @@
 // RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(gpu-launch-recognition)" | FileCheck %s
 // RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(gpu-launch-recognition{backend=rocm})" | FileCheck %s --check-prefix=CHECK-ROCM
+// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(gpu-launch-recognition{index-bitwidth=32})" | FileCheck %s --check-prefix=INDEX32
 
 #tbaa_root = #llvm.tbaa_root<id = "Simple C++ TBAA">
 #tbaa_type_desc = #llvm.tbaa_type_desc<id = "omnipotent char", members = {<#tbaa_root, 0>}>
@@ -69,7 +70,7 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<!llvm.ptr<270> = dense<32> : vec
   llvm.func local_unnamed_addr @__mlir_cuda_caller_phase3(...) attributes {sym_visibility = "private"}
 }
 
-// CHECK:  gpu.module @__mlir_gpu_module [#nvvm.target<O = 3, chip = "sm_120", features = "+ptx88,+sm_120">] attributes {dlti.dl_spec = #dlti.dl_spec<index = 32 : i64>} {
+// CHECK:  gpu.module @__mlir_gpu_module [#nvvm.target<O = 3, chip = "sm_120", features = "+ptx88,+sm_120">] attributes {dlti.dl_spec = #dlti.dl_spec<index = 64 : i64>} {
 // CHECK-NEXT:    gpu.func @reactant$_Z18__device_stub__fooPi(%arg0: !llvm.ptr {llvm.nocapture, llvm.noundef, llvm.writeonly}) kernel {
 // CHECK-NEXT:      %0 = nvvm.read.ptx.sreg.tid.x : i32
 // CHECK-NEXT:      %1 = llvm.zext nneg %0 : i32 to i64
@@ -148,7 +149,7 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<!llvm.ptr<270> = dense<32> : vec
 // CHECK-NEXT:    llvm.return
 // CHECK-NEXT:  }
 
-// CHECK-ROCM:  gpu.module @__mlir_gpu_module [#rocdl.target<O = 3, chip = "gfx1030", features = "+wavefrontsize64">] attributes {dlti.dl_spec = #dlti.dl_spec<index = 32 : i64>} {
+// CHECK-ROCM:  gpu.module @__mlir_gpu_module [#rocdl.target<O = 3, chip = "gfx1030", features = "+wavefrontsize64">] attributes {dlti.dl_spec = #dlti.dl_spec<index = 64 : i64>} {
 // CHECK-ROCM-NEXT:    gpu.func @reactant$_Z18__device_stub__fooPi(%arg0: !llvm.ptr {llvm.nocapture, llvm.noundef, llvm.writeonly}) kernel {
 // CHECK-ROCM-NEXT:      %0 = nvvm.read.ptx.sreg.tid.x : i32
 // CHECK-ROCM-NEXT:      %1 = llvm.zext nneg %0 : i32 to i64
@@ -226,3 +227,4 @@ module attributes {dlti.dl_spec = #dlti.dl_spec<!llvm.ptr<270> = dense<32> : vec
 // CHECK-ROCM-NEXT:    llvm.store %0, %2 <alignment = 4, tbaa = [#tbaa_tag]> : i32, !llvm.ptr
 // CHECK-ROCM-NEXT:    llvm.return
 // CHECK-ROCM-NEXT:  }
+// INDEX32: gpu.module @{{.*}} attributes {dlti.dl_spec = #dlti.dl_spec<index = 32 : i64>}

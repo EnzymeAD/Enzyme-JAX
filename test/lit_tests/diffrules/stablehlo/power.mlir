@@ -7,32 +7,25 @@ func.func @power(%a : tensor<5xf32>, %b : tensor<5xf32>) -> tensor<5xf32> {
   func.return %c : tensor<5xf32>
 }
 
-// FORWARD:  func.func @power(%arg0: tensor<5xf32>, %arg1: tensor<5xf32>, %arg2: tensor<5xf32>, %arg3: tensor<5xf32>) -> (tensor<5xf32>, tensor<5xf32>) {
-// FORWARD-NEXT:    %cst = stablehlo.constant dense<1.000000e+00> : tensor<5xf32>
-// FORWARD-NEXT:    %0 = stablehlo.subtract %arg2, %cst : tensor<5xf32>
-// FORWARD-NEXT:    %1 = stablehlo.power %arg0, %0 : tensor<5xf32>
-// FORWARD-NEXT:    %2 = stablehlo.multiply %arg2, %1 : tensor<5xf32>
-// FORWARD-NEXT:    %3 = stablehlo.multiply %arg1, %2 : tensor<5xf32>
-// FORWARD-NEXT:    %4 = stablehlo.power %arg0, %arg2 : tensor<5xf32>
-// FORWARD-NEXT:    %5 = stablehlo.log %arg0 : tensor<5xf32>
-// FORWARD-NEXT:    %6 = stablehlo.multiply %4, %5 : tensor<5xf32>
-// FORWARD-NEXT:    %7 = stablehlo.multiply %arg3, %6 : tensor<5xf32>
-// FORWARD-NEXT:    %8 = stablehlo.add %3, %7 : tensor<5xf32>
-// FORWARD-NEXT:    return %4, %8 : tensor<5xf32>, tensor<5xf32>
-// FORWARD-NEXT:  }
+// FORWARD-LABEL: func.func @power(
+// FORWARD-DAG: %[[ZERO:[a-z0-9_]+]] = stablehlo.constant dense<0.000000e+00> : tensor<5xf32>
+// FORWARD-DAG: %[[ONE:[a-z0-9_]+]] = stablehlo.constant dense<1.000000e+00> : tensor<5xf32>
+// FORWARD-DAG: %[[YZERO:[0-9]+]] = stablehlo.compare {{.*}}EQ, %arg2, %[[ZERO]]
+// FORWARD-DAG: %[[XZERO:[0-9]+]] = stablehlo.compare {{.*}}EQ, %arg0, %[[ZERO]]
+// FORWARD-DAG: %[[SAFEX:[0-9]+]] = stablehlo.select %[[XZERO]], %[[ONE]], %arg0
+// FORWARD-DAG: %[[LOG:[0-9]+]] = stablehlo.log %[[SAFEX]]
+// FORWARD-DAG: %[[DX:[0-9]+]] = stablehlo.select %[[YZERO]], %[[ZERO]], %{{[0-9]+}}
+// FORWARD: return
 
-// REVERSE:  func.func @power(%arg0: tensor<5xf32>, %arg1: tensor<5xf32>, %arg2: tensor<5xf32>) -> (tensor<5xf32>, tensor<5xf32>) {
-// REVERSE-NEXT:    %cst = stablehlo.constant dense<1.000000e+00> : tensor<5xf32>
-// REVERSE-NEXT:    %0 = stablehlo.subtract %arg1, %cst : tensor<5xf32>
-// REVERSE-NEXT:    %1 = stablehlo.power %arg0, %0 : tensor<5xf32>
-// REVERSE-NEXT:    %2 = stablehlo.multiply %arg1, %1 : tensor<5xf32>
-// REVERSE-NEXT:    %3 = stablehlo.multiply %arg2, %2 : tensor<5xf32>
-// REVERSE-NEXT:    %4 = stablehlo.power %arg0, %arg1 : tensor<5xf32>
-// REVERSE-NEXT:    %5 = stablehlo.log %arg0 : tensor<5xf32>
-// REVERSE-NEXT:    %6 = stablehlo.multiply %4, %5 : tensor<5xf32>
-// REVERSE-NEXT:    %7 = stablehlo.multiply %arg2, %6 : tensor<5xf32>
-// REVERSE-NEXT:    return %3, %7 : tensor<5xf32>, tensor<5xf32>
-// REVERSE-NEXT:  }
+// REVERSE-LABEL: func.func @power(
+// REVERSE-DAG: %[[ZERO:[a-z0-9_]+]] = stablehlo.constant dense<0.000000e+00> : tensor<5xf32>
+// REVERSE-DAG: %[[ONE:[a-z0-9_]+]] = stablehlo.constant dense<1.000000e+00> : tensor<5xf32>
+// REVERSE-DAG: %[[YZERO:[0-9]+]] = stablehlo.compare {{.*}}EQ, %arg1, %[[ZERO]]
+// REVERSE-DAG: %[[XZERO:[0-9]+]] = stablehlo.compare {{.*}}EQ, %arg0, %[[ZERO]]
+// REVERSE-DAG: %[[SAFEX:[0-9]+]] = stablehlo.select %[[XZERO]], %[[ONE]], %arg0
+// REVERSE-DAG: %[[LOG:[0-9]+]] = stablehlo.log %[[SAFEX]]
+// REVERSE-DAG: %[[DX:[0-9]+]] = stablehlo.select %[[YZERO]], %[[ZERO]], %{{[0-9]+}}
+// REVERSE: return %[[DX]], %{{[0-9]+}}
 
 func.func @main() {
   %a = stablehlo.constant dense<[2.0, 3.0, 4.0, 6.0, 10.0]> : tensor<5xf32>
@@ -69,6 +62,40 @@ func.func @main() {
   check.expect_almost_eq %rev#0, %output : tensor<5xf32>
   check.expect_almost_eq %rev#1, %expected_da : tensor<5xf32>
   check.expect_almost_eq %rev#2, %expected_db : tensor<5xf32>
+
+  // Zero base or zero exponent, where the unguarded rules give 0 * inf = NaN in
+  // d/da (a = 0, b = 0) and 0 * -inf = NaN in d/db (a = 0).
+  %a0 = stablehlo.constant dense<[0.0, 0.0, 0.0, 0.0, 2.0]> : tensor<5xf32>
+  %b0 = stablehlo.constant dense<[2.0, 1.0, 3.0, 0.0, 0.0]> : tensor<5xf32>
+  %output0 = stablehlo.constant dense<[0.0, 0.0, 0.0, 1.0, 1.0]> : tensor<5xf32>
+
+  %expected_da0 = stablehlo.constant dense<[0.0, 1.0, 0.0, 0.0, 0.0]> : tensor<5xf32>
+  %expected_db0 = stablehlo.constant dense<[0.0, 0.0, 0.0, 0.0, 0.6931472]> : tensor<5xf32>
+
+  %fwd_a0:2 = enzyme.fwddiff @power(%a0, %done, %b0, %dzero) <{
+    activity=[#enzyme.activity<enzyme_dup>, #enzyme.activity<enzyme_dup>],
+    ret_activity=[#enzyme.activity<enzyme_dup>]
+  }> : (tensor<5xf32>, tensor<5xf32>, tensor<5xf32>, tensor<5xf32>) -> (tensor<5xf32>, tensor<5xf32>)
+
+  check.expect_almost_eq %fwd_a0#0, %output0 : tensor<5xf32>
+  check.expect_almost_eq %fwd_a0#1, %expected_da0 : tensor<5xf32>
+
+  %fwd_b0:2 = enzyme.fwddiff @power(%a0, %dzero, %b0, %done) <{
+    activity=[#enzyme.activity<enzyme_dup>, #enzyme.activity<enzyme_dup>],
+    ret_activity=[#enzyme.activity<enzyme_dup>]
+  }> : (tensor<5xf32>, tensor<5xf32>, tensor<5xf32>, tensor<5xf32>) -> (tensor<5xf32>, tensor<5xf32>)
+
+  check.expect_almost_eq %fwd_b0#0, %output0 : tensor<5xf32>
+  check.expect_almost_eq %fwd_b0#1, %expected_db0 : tensor<5xf32>
+
+  %rev0:3 = enzyme.autodiff @power(%a0, %b0, %done) <{
+    activity=[#enzyme.activity<enzyme_active>, #enzyme.activity<enzyme_active>],
+    ret_activity=[#enzyme.activity<enzyme_active>]
+  }> : (tensor<5xf32>, tensor<5xf32>, tensor<5xf32>) -> (tensor<5xf32>, tensor<5xf32>, tensor<5xf32>)
+
+  check.expect_almost_eq %rev0#0, %output0 : tensor<5xf32>
+  check.expect_almost_eq %rev0#1, %expected_da0 : tensor<5xf32>
+  check.expect_almost_eq %rev0#2, %expected_db0 : tensor<5xf32>
 
   func.return
 }

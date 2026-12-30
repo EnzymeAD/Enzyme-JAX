@@ -178,6 +178,19 @@ typedef enum {
 MLIR_CAPI_EXPORTED MlirAttribute
 enzymexlaCommMpiOpAttrGet(MlirContext ctx, EnzymeXlaCommMpiOp op);
 
+MLIR_CAPI_EXPORTED MlirType enzymexlaCommNcclCommTypeGet(MlirContext ctx);
+
+typedef enum {
+  ENZYMEXLA_COMM_NCCL_RED_OP_SUM = 0,
+  ENZYMEXLA_COMM_NCCL_RED_OP_PROD = 1,
+  ENZYMEXLA_COMM_NCCL_RED_OP_MAX = 2,
+  ENZYMEXLA_COMM_NCCL_RED_OP_MIN = 3,
+  ENZYMEXLA_COMM_NCCL_RED_OP_AVG = 4,
+} EnzymeXlaCommNcclRedOp;
+
+MLIR_CAPI_EXPORTED MlirAttribute
+enzymexlaCommNcclRedOpAttrGet(MlirContext ctx, EnzymeXlaCommNcclRedOp op);
+
 //===----------------------------------------------------------------------===//
 // Other Ops / Attributes
 //===----------------------------------------------------------------------===//
@@ -202,6 +215,15 @@ typedef enum {
   ENZYMEXLA_PROPAGATE_DOWN = 2,
 } EnzymeXLAPropagateDirection;
 
+/// Precision level for formed stablehlo.dot_general / convolution ops.
+/// Matches stablehlo::Precision enum values (0 leaves precision_config
+/// omitted).
+typedef enum {
+  ENZYMEXLA_PRECISION_DEFAULT = 0,
+  ENZYMEXLA_PRECISION_HIGH = 1,
+  ENZYMEXLA_PRECISION_HIGHEST = 2,
+} EnzymeXLAPrecision;
+
 /// Options that control which transform passes are generated.
 typedef struct {
   int64_t max_constant_threshold;
@@ -219,6 +241,9 @@ typedef struct {
   bool sum_to_reducewindow;
   bool sum_to_conv;
   bool aggressive_sum_to_conv;
+  // Precision config attached to formed convolution ops.
+  // ENZYMEXLA_PRECISION_DEFAULT leaves precision_config omitted.
+  EnzymeXLAPrecision convolution_precision;
   bool while_concat;
   bool aggressive_propagation;
 
@@ -242,6 +267,17 @@ typedef struct {
   bool enable_licm_optimization_passes;
   int64_t loop_unswitch_threshold;
   bool enable_pad_optimization_passes;
+  // Contractions written as reduce(mul) become dot_general. On GPU, XLA can
+  // run small contractions faster as fused reductions.
+  bool enable_dot_formation_passes;
+  // Precision config attached to dot_general ops formed from reduce(mul).
+  // ENZYMEXLA_PRECISION_DEFAULT leaves precision_config omitted.
+  EnzymeXLAPrecision dot_general_precision;
+  // Constant propagation folds an op whose non-splat constant operand has
+  // other users (so the folded constant is added beside it) only when the
+  // result has at most this many elements. 0 folds such an op only when a
+  // non-splat operand dies with it.
+  int64_t max_reused_const_prop_size;
 
   // Passes to exclude by base name (e.g. "loop_unswitch"). The pointed-to
   // strings must remain valid for the duration of the call.

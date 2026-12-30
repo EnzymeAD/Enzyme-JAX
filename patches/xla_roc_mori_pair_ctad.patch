@@ -1,0 +1,48 @@
+diff --git a/third_party/roc_mori/pair_ctad.patch b/third_party/roc_mori/pair_ctad.patch
+new file mode 100644
+index 0000000..edb864a
+--- /dev/null
++++ b/third_party/roc_mori/pair_ctad.patch
+@@ -0,0 +1,30 @@
++diff --git a/include/mori/collective/XLA/all_gather_kernels.hpp b/include/mori/collective/XLA/all_gather_kernels.hpp
++index 0496d33..4b0cea9 100644
++--- a/include/mori/collective/XLA/all_gather_kernels.hpp
+++++ b/include/mori/collective/XLA/all_gather_kernels.hpp
++@@ -215,8 +215,8 @@ AllGatherPullKernel(int myPe, int npes, cco::ccoWindow_t heapWin,
++   // System scope: the caller may hand output to a remote reader after the kernel.
++   detail::PullCopyInterleaved<NPES, NumVecs>(
++       chunkBytes, [=](int j) { 
++-          return std::pair{PeerPtr(in, j, myPe, stride4G), 
++-                            out + j * chunkBytes}; });
+++          return std::make_pair(PeerPtr(in, j, myPe, stride4G),
+++                                out + j * chunkBytes); });
++ 
++   // A block counts in only once all its waves are done reading peer inputs.
++   __syncthreads();
++diff --git a/include/mori/collective/XLA/all_to_all_kernels.hpp b/include/mori/collective/XLA/all_to_all_kernels.hpp
++index a269c5c..ce191b4 100644
++--- a/include/mori/collective/XLA/all_to_all_kernels.hpp
+++++ b/include/mori/collective/XLA/all_to_all_kernels.hpp
++@@ -188,8 +188,8 @@ AllToAllPullKernel(int myPe, int npes, cco::ccoWindow_t heapWin,
++ 
++   detail::PullCopyInterleaved<NPES, NumVecs>(
++       chunkBytes, [&](int j) { 
++-        return std::pair{PeerPtr(src, j, myPe, stride4G), // peer j's send slot for me
++-                          dsts[j]};  // my recv slot for sender j
+++        return std::make_pair(PeerPtr(src, j, myPe, stride4G), // peer j's send slot for me
+++                              dsts[j]);  // my recv slot for sender j
++   }); 
++ 
++   // A block counts in only once all its waves are done reading peer send slots.
+diff --git a/third_party/roc_mori/workspace.bzl b/third_party/roc_mori/workspace.bzl
+index b8c4c36..be1acba 100644
+--- a/third_party/roc_mori/workspace.bzl
++++ b/third_party/roc_mori/workspace.bzl
+@@ -34,6 +34,7 @@ def xla_repo():
+         ),
+         # Top-level BUILD (exports headers-only targets and the config header).
+         build_file = "//third_party/roc_mori:roc_mori.BUILD",
++        patch_file = ["//third_party/roc_mori:pair_ctad.patch"],
+         # Additional BUILD overlays, one per MORI sub-library we have bazelified.
+         # Adding a new sub-library (e.g. src/application) is a single extra
+         # entry here plus a sibling BUILD.<name> file in this directory.

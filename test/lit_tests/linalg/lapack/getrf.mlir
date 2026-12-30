@@ -10,10 +10,10 @@ module {
 }
 
 // CPU:  func.func private @enzymexla_lapack_sgetrf_[[WRAPPER_ID:[0-9]+]](%arg0: tensor<64x64xf32>) -> (tensor<64x64xf32>, tensor<64xi64>, tensor<i64>) {
-// CPU-NEXT:    %c = stablehlo.constant dense<-1> : tensor<i64>
+// CPU-NEXT:    %c = stablehlo.constant dense<64> : tensor<i64>
 // CPU-NEXT:    %c_0 = stablehlo.constant dense<-1> : tensor<64xi64>
-// CPU-NEXT:    %c_1 = stablehlo.constant dense<64> : tensor<i64>
-// CPU-NEXT:    %0:3 = enzymexla.jit_call @enzymexla_lapack_sgetrf_wrapper (%c_1, %c_1, %arg0, %c_1, %c_0, %c) <operand_layouts = [dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<[0, 1]> : tensor<2xindex>, dense<> : tensor<0xindex>, dense<0> : tensor<1xindex>, dense<> : tensor<0xindex>], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 2, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 4, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [2], operand_index = 5, operand_tuple_indices = []>], xla_side_effect_free> : (tensor<i64>, tensor<i64>, tensor<64x64xf32>, tensor<i64>, tensor<64xi64>, tensor<i64>) -> (tensor<64x64xf32>, tensor<64xi64>, tensor<i64>)
+// CPU-NEXT:    %c_1 = stablehlo.constant dense<-1> : tensor<i64>
+// CPU-NEXT:    %0:3 = enzymexla.jit_call @enzymexla_lapack_sgetrf_wrapper (%c, %c, %arg0, %c, %c_0, %c_1) <operand_layouts = [dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<[0, 1]> : tensor<2xindex>, dense<> : tensor<0xindex>, dense<0> : tensor<1xindex>, dense<> : tensor<0xindex>], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 2, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 4, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [2], operand_index = 5, operand_tuple_indices = []>], xla_side_effect_free> : (tensor<i64>, tensor<i64>, tensor<64x64xf32>, tensor<i64>, tensor<64xi64>, tensor<i64>) -> (tensor<64x64xf32>, tensor<64xi64>, tensor<i64>)
 // CPU-NEXT:    return %0#0, %0#1, %0#2 : tensor<64x64xf32>, tensor<64xi64>, tensor<i64>
 // CPU-NEXT:  }
 // CPU-NEXT:  llvm.func private @enzymexla_lapack_sgetrf_wrapper(%arg0: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg1: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg2: !llvm.ptr {llvm.nofree}, %arg3: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg4: !llvm.ptr {llvm.nofree, llvm.writeonly}, %arg5: !llvm.ptr {llvm.nofree, llvm.writeonly}) {
@@ -61,16 +61,23 @@ module {
 // CUDA-NEXT:   }
 
 // TPU: func.func @main(%arg0: tensor<64x64xf32>) -> (tensor<64x64xf32>, tensor<64xi32>, tensor<64xi32>, tensor<i32>) {
-// TPU-NEXT:     %c = stablehlo.constant dense<true> : tensor<i1>
-// TPU-NEXT:     %c_0 = stablehlo.constant dense<1> : tensor<64xi32>
-// TPU-NEXT:     %0:3 = stablehlo.custom_call @LuDecomposition(%arg0) : (tensor<64x64xf32>) -> (tensor<64x64xf32>, tensor<64xi32>, tensor<64xi32>)
-// TPU-NEXT:     %1 = stablehlo.add %c_0, %0#1 : tensor<64xi32>
-// TPU-NEXT:     %2 = stablehlo.add %c_0, %0#2 : tensor<64xi32>
-// TPU-NEXT:     %3 = stablehlo.is_finite %0#0 : (tensor<64x64xf32>) -> tensor<64x64xi1>
-// TPU-NEXT:     %4 = stablehlo.reduce(%3 init: %c) applies stablehlo.and across dimensions = [0, 1] : (tensor<64x64xi1>, tensor<i1>) -> tensor<i1>
-// TPU-NEXT:     %5 = stablehlo.not %4 : tensor<i1>
-// TPU-NEXT:     %6 = stablehlo.convert %5 : (tensor<i1>) -> tensor<i32>
-// TPU-NEXT:     return %0#0, %1, %2, %6 : tensor<64x64xf32>, tensor<64xi32>, tensor<64xi32>, tensor<i32>
+// TPU-NEXT:     %[[IDX:.+]] = stablehlo.constant dense<[0, 1, {{.*}}63]> : tensor<64xui32>
+// TPU-NEXT:     %[[GIDX:.+]] = stablehlo.constant dense<{{.*}}> : tensor<64x2xi32>
+// TPU-NEXT:     %[[ONE:.+]] = stablehlo.constant dense<1> : tensor<ui32>
+// TPU-NEXT:     %[[SENT_SCALAR:.+]] = stablehlo.constant dense<4294967295> : tensor<ui32>
+// TPU-NEXT:     %[[SENT_VEC:.+]] = stablehlo.constant dense<4294967295> : tensor<64xui32>
+// TPU-NEXT:     %[[FZERO:.+]] = stablehlo.constant dense<0.000000e+00> : tensor<64xf32>
+// TPU-NEXT:     %[[PIV_ONE:.+]] = stablehlo.constant dense<1> : tensor<64xi32>
+// TPU-NEXT:     %[[LU:.+]]:3 = stablehlo.custom_call @LuDecomposition(%arg0) : (tensor<64x64xf32>) -> (tensor<64x64xf32>, tensor<64xi32>, tensor<64xi32>)
+// TPU-NEXT:     %[[PIV:.+]] = stablehlo.add %[[PIV_ONE]], %[[LU]]#1 : tensor<64xi32>
+// TPU-NEXT:     %[[PERM:.+]] = stablehlo.add %[[PIV_ONE]], %[[LU]]#2 : tensor<64xi32>
+// TPU-NEXT:     %[[DIAG:.+]] = "stablehlo.gather"(%[[LU]]#0, %[[GIDX]]) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0, 1], start_index_map = [0, 1], index_vector_dim = 1>, indices_are_sorted = true, slice_sizes = array<i64: 1, 1>}> {{.*}}: (tensor<64x64xf32>, tensor<64x2xi32>) -> tensor<64xf32>
+// TPU-NEXT:     %[[ISZERO:.+]] = stablehlo.compare EQ, %[[DIAG]], %[[FZERO]], FLOAT : (tensor<64xf32>, tensor<64xf32>) -> tensor<64xi1>
+// TPU-NEXT:     %[[CAND:.+]] = stablehlo.select %[[ISZERO]], %[[IDX]], %[[SENT_VEC]] : tensor<64xi1>, tensor<64xui32>
+// TPU-NEXT:     %[[MIN:.+]] = stablehlo.reduce(%[[CAND]] init: %[[SENT_SCALAR]]) applies stablehlo.minimum across dimensions = [0] : (tensor<64xui32>, tensor<ui32>) -> tensor<ui32>
+// TPU-NEXT:     %[[ONEBASED:.+]] = stablehlo.add %[[MIN]], %[[ONE]] : tensor<ui32>
+// TPU-NEXT:     %[[INFO:.+]] = stablehlo.convert %[[ONEBASED]] : (tensor<ui32>) -> tensor<i32>
+// TPU-NEXT:     return %[[LU]]#0, %[[PIV]], %[[PERM]], %[[INFO]] : tensor<64x64xf32>, tensor<64xi32>, tensor<64xi32>, tensor<i32>
 // TPU-NEXT:   }
 
 module {

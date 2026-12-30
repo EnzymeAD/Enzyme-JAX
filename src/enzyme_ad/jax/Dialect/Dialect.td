@@ -29,6 +29,11 @@ def EnzymeXLA_Dialect : Dialect {
                            "mlir::memref::MemRefDialect",
                            "mlir::arith::ArithDialect", "mlir::scf::SCFDialect",
                            "mlir::affine::AffineDialect"];
+  let extraClassDeclaration = [{
+    static constexpr ::llvm::StringLiteral getParallelAttrName() {
+      return "enzymexla.parallel";
+    }
+  }];
 }
 
 //===----------------------------------------------------------------------===//

@@ -1,0 +1,53 @@
+diff --git a/third_party/roc_mori/global_b128_addrspace.patch b/third_party/roc_mori/global_b128_addrspace.patch
+new file mode 100644
+index 0000000..4325e24
+--- /dev/null
++++ b/third_party/roc_mori/global_b128_addrspace.patch
+@@ -0,0 +1,34 @@
++diff --git a/include/mori/collective/XLA/collectives_common.hpp b/include/mori/collective/XLA/collectives_common.hpp
++index 2ea2f4a..c09cef0 100644
++--- a/include/mori/collective/XLA/collectives_common.hpp
+++++ b/include/mori/collective/XLA/collectives_common.hpp
++@@ -250,10 +250,12 @@ __device__ __forceinline__ core::VecTypeT<Bytes> StreamLoad(const void* p) {
++   return __builtin_nontemporal_load(ptr);
++ #else
++   if constexpr (Bytes == 16) {
+++    using V128Vec = uint32_t __attribute__((ext_vector_type(4)));
+++    using V128 = V128Vec __attribute__((address_space(1)))*;
++     if constexpr (Scope == ESystemScope) {
++-      return __builtin_amdgcn_global_load_b128(ptr, "");
+++      return __builtin_amdgcn_global_load_b128((V128)ptr, "");
++     } else {
++-      return __builtin_amdgcn_global_load_b128(ptr, "agent");
+++      return __builtin_amdgcn_global_load_b128((V128)ptr, "agent");
++     }
++   } else {
++     return AtomicLoad<Scope>(ptr);
++@@ -270,10 +272,12 @@ __device__ __forceinline__ void StreamStore(void* p, core::VecTypeT<Bytes> v) {
++   __builtin_nontemporal_store(v, ptr);
++ #else
++   if constexpr (Bytes == 16) {
+++    using V128Vec = uint32_t __attribute__((ext_vector_type(4)));
+++    using V128 = V128Vec __attribute__((address_space(1)))*;
++     if constexpr (Scope == ESystemScope) {
++-      __builtin_amdgcn_global_store_b128(ptr, v, "");
+++      __builtin_amdgcn_global_store_b128((V128)ptr, v, "");
++     } else {
++-      __builtin_amdgcn_global_store_b128(ptr, v, "agent");
+++      __builtin_amdgcn_global_store_b128((V128)ptr, v, "agent");
++     }
++   } else {
++     AtomicStore<Scope>(ptr, v);
+diff --git a/third_party/roc_mori/workspace.bzl b/third_party/roc_mori/workspace.bzl
+index a6bb6c5..3dc0366 100644
+--- a/third_party/roc_mori/workspace.bzl
++++ b/third_party/roc_mori/workspace.bzl
+@@ -34,7 +34,7 @@ def xla_repo():
+         ),
+         # Top-level BUILD (exports headers-only targets and the config header).
+         build_file = "//third_party/roc_mori:roc_mori.BUILD",
+-        patch_file = ["//third_party/roc_mori:pair_ctad.patch"],
++        patch_file = ["//third_party/roc_mori:pair_ctad.patch", "//third_party/roc_mori:global_b128_addrspace.patch"],
+         # Additional BUILD overlays, one per MORI sub-library we have bazelified.
+         # Adding a new sub-library (e.g. src/application) is a single extra
+         # entry here plus a sibling BUILD.<name> file in this directory.

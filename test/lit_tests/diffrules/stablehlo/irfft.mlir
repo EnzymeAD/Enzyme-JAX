@@ -1,5 +1,6 @@
 // RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=irfft outfn=irfft_fwddiff retTys=enzyme_dup argTys=enzyme_dup mode=ForwardMode" | FileCheck %s --check-prefix=FORWARD-IRFFT
 // RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=irfft outfn=irfft_revdiff retTys=enzyme_active argTys=enzyme_active mode=ReverseModeCombined" --arith-raise --verify-each=0 --canonicalize --remove-unnecessary-enzyme-ops --enzyme-hlo-opt | FileCheck %s --check-prefix=REVERSE-IRFFT
+// RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=irfft_odd outfn=irfft_odd_revdiff retTys=enzyme_active argTys=enzyme_active mode=ReverseModeCombined" --enzyme-wrap="infn=irfft_even outfn=irfft_even_revdiff retTys=enzyme_active argTys=enzyme_active mode=ReverseModeCombined" --arith-raise --verify-each=0 --canonicalize --remove-unnecessary-enzyme-ops --enzyme-hlo-opt | FileCheck %s --check-prefix=REVERSE-IRFFT-NONPOW2
 // RUN: enzymexlamlir-opt --enzyme --arith-raise --canonicalize --remove-unnecessary-enzyme-ops --chlo-legalize-to-stablehlo --enzyme-hlo-opt --verify-each=0 %s | stablehlo-translate - --interpret --allow-unregistered-dialect
 
 func.func @irfft(%x : tensor<3xcomplex<f64>>) -> tensor<4xf64> {
@@ -139,5 +140,36 @@ func.func @main() {
   check.expect_almost_eq %rev_3#0, %output : tensor<4xf64>
   check.expect_almost_eq_const %rev_3#1, dense<[(0.25, 0.0), (0.0, 0.5), (-0.25, 0.0)]> : tensor<3xcomplex<f64>>
 
+  // Non-power-of-two f64 lengths must keep double-precision 1/N scaling.
+  %input_4 = stablehlo.constant dense<(0.0, 0.0)> : tensor<4xcomplex<f64>>
+  %dinput_odd = stablehlo.constant dense<[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]> : tensor<7xf64>
+  %rev_odd:2 = enzyme.autodiff @irfft_odd(%input_4, %dinput_odd) <{
+    activity=[#enzyme.activity<enzyme_active>],
+    ret_activity=[#enzyme.activity<enzyme_active>]
+  }> : (tensor<4xcomplex<f64>>, tensor<7xf64>) -> (tensor<7xf64>, tensor<4xcomplex<f64>>)
+  check.expect_almost_eq_const %rev_odd#1, dense<[(0.14285714285714285, 0.0), (0.2857142857142857, 0.0), (0.2857142857142857, 0.0), (0.2857142857142857, 0.0)]> : tensor<4xcomplex<f64>>, tolerance = 1.0e-12
+
+  %dinput_even = stablehlo.constant dense<[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]> : tensor<6xf64>
+  %rev_even:2 = enzyme.autodiff @irfft_even(%input_4, %dinput_even) <{
+    activity=[#enzyme.activity<enzyme_active>],
+    ret_activity=[#enzyme.activity<enzyme_active>]
+  }> : (tensor<4xcomplex<f64>>, tensor<6xf64>) -> (tensor<6xf64>, tensor<4xcomplex<f64>>)
+  check.expect_almost_eq_const %rev_even#1, dense<[(0.16666666666666666, 0.0), (0.33333333333333331, 0.0), (0.33333333333333331, 0.0), (0.16666666666666666, 0.0)]> : tensor<4xcomplex<f64>>, tolerance = 1.0e-12
+
   return
 }
+
+func.func @irfft_odd(%x : tensor<4xcomplex<f64>>) -> tensor<7xf64> {
+  %y = stablehlo.fft %x, type = IRFFT, length = [7] : (tensor<4xcomplex<f64>>) -> tensor<7xf64>
+  func.return %y : tensor<7xf64>
+}
+
+func.func @irfft_even(%x : tensor<4xcomplex<f64>>) -> tensor<6xf64> {
+  %y = stablehlo.fft %x, type = IRFFT, length = [6] : (tensor<4xcomplex<f64>>) -> tensor<6xf64>
+  func.return %y : tensor<6xf64>
+}
+
+// REVERSE-IRFFT-NONPOW2-LABEL: func.func private @irfft_odd_revdiff(%arg0: tensor<4xcomplex<f64>>, %arg1: tensor<7xf64>) -> tensor<4xcomplex<f64>> {
+// REVERSE-IRFFT-NONPOW2-NEXT:    %cst = stablehlo.constant dense<[(0.14285714285714285,0.000000e+00), (0.2857142857142857,0.000000e+00), (0.2857142857142857,0.000000e+00), (0.2857142857142857,0.000000e+00)]> : tensor<4xcomplex<f64>>
+// REVERSE-IRFFT-NONPOW2-LABEL: func.func private @irfft_even_revdiff(%arg0: tensor<4xcomplex<f64>>, %arg1: tensor<6xf64>) -> tensor<4xcomplex<f64>> {
+// REVERSE-IRFFT-NONPOW2-NEXT:    %cst = stablehlo.constant dense<[(0.16666666666666666,0.000000e+00), (0.33333333333333331,0.000000e+00), (0.33333333333333331,0.000000e+00), (0.16666666666666666,0.000000e+00)]> : tensor<4xcomplex<f64>>

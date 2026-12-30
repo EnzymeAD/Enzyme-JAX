@@ -136,13 +136,13 @@ func.func @row_small(%out: memref<16x32xf64, 1>, %in: memref<16x32xf64, 1>) {
 // CHECK-NEXT:    %c_14 = stablehlo.constant dense<0> : tensor<1xi64>
 // CHECK-NEXT:    %c_15 = stablehlo.constant dense<0> : tensor<1xi64>
 // CHECK-NEXT:    %c_16 = stablehlo.constant dense<0> : tensor<i64>
-// CHECK-NEXT:    %11 = stablehlo.broadcast_in_dim %10, dims = [1] : (tensor<32xf64>) -> tensor<1x32xf64>
 // CHECK-NEXT:    %c_17 = stablehlo.constant dense<false> : tensor<i1>
-// CHECK-NEXT:    %12 = stablehlo.reduce(%8 init: %c_17) applies stablehlo.or across dimensions = [0] : (tensor<16xi1>, tensor<i1>) -> tensor<i1>
+// CHECK-NEXT:    %11 = stablehlo.reduce(%8 init: %c_17) applies stablehlo.or across dimensions = [0] : (tensor<16xi1>, tensor<i1>) -> tensor<i1>
+// CHECK-NEXT:    %12 = stablehlo.broadcast_in_dim %10, dims = [1] : (tensor<32xf64>) -> tensor<1x32xf64>
 // CHECK-NEXT:    %13 = stablehlo.slice %arg0 [5:6, 0:32] : (tensor<16x32xf64>) -> tensor<1x32xf64>
-// CHECK-NEXT:    %14 = stablehlo.reshape %11 : (tensor<1x32xf64>) -> tensor<32xf64>
+// CHECK-NEXT:    %14 = stablehlo.reshape %12 : (tensor<1x32xf64>) -> tensor<32xf64>
 // CHECK-NEXT:    %15 = stablehlo.reshape %13 : (tensor<1x32xf64>) -> tensor<32xf64>
-// CHECK-NEXT:    %16 = stablehlo.broadcast_in_dim %12, dims = [] : (tensor<i1>) -> tensor<32xi1>
+// CHECK-NEXT:    %16 = stablehlo.broadcast_in_dim %11, dims = [] : (tensor<i1>) -> tensor<32xi1>
 // CHECK-NEXT:    %17 = stablehlo.select %16, %14, %15 : tensor<32xi1>, tensor<32xf64>
 // CHECK-NEXT:    %18 = stablehlo.broadcast_in_dim %17, dims = [1] : (tensor<32xf64>) -> tensor<1x32xf64>
 // CHECK-NEXT:    %19 = stablehlo.dynamic_update_slice %arg0, %18, %c_10, %c_16 : (tensor<16x32xf64>, tensor<1x32xf64>, tensor<i64>, tensor<i64>) -> tensor<16x32xf64>
@@ -201,13 +201,13 @@ func.func @row_large(%out: memref<256x4096xf64, 1>, %in: memref<256x4096xf64, 1>
 // CHECK-NEXT:    %c_14 = stablehlo.constant dense<0> : tensor<1xi64>
 // CHECK-NEXT:    %c_15 = stablehlo.constant dense<0> : tensor<1xi64>
 // CHECK-NEXT:    %c_16 = stablehlo.constant dense<0> : tensor<i64>
-// CHECK-NEXT:    %11 = stablehlo.broadcast_in_dim %10, dims = [1] : (tensor<4096xf64>) -> tensor<1x4096xf64>
 // CHECK-NEXT:    %c_17 = stablehlo.constant dense<false> : tensor<i1>
-// CHECK-NEXT:    %12 = stablehlo.reduce(%8 init: %c_17) applies stablehlo.or across dimensions = [0] : (tensor<256xi1>, tensor<i1>) -> tensor<i1>
+// CHECK-NEXT:    %11 = stablehlo.reduce(%8 init: %c_17) applies stablehlo.or across dimensions = [0] : (tensor<256xi1>, tensor<i1>) -> tensor<i1>
+// CHECK-NEXT:    %12 = stablehlo.broadcast_in_dim %10, dims = [1] : (tensor<4096xf64>) -> tensor<1x4096xf64>
 // CHECK-NEXT:    %13 = stablehlo.slice %arg0 [5:6, 0:4096] : (tensor<256x4096xf64>) -> tensor<1x4096xf64>
-// CHECK-NEXT:    %14 = stablehlo.reshape %11 : (tensor<1x4096xf64>) -> tensor<4096xf64>
+// CHECK-NEXT:    %14 = stablehlo.reshape %12 : (tensor<1x4096xf64>) -> tensor<4096xf64>
 // CHECK-NEXT:    %15 = stablehlo.reshape %13 : (tensor<1x4096xf64>) -> tensor<4096xf64>
-// CHECK-NEXT:    %16 = stablehlo.broadcast_in_dim %12, dims = [] : (tensor<i1>) -> tensor<4096xi1>
+// CHECK-NEXT:    %16 = stablehlo.broadcast_in_dim %11, dims = [] : (tensor<i1>) -> tensor<4096xi1>
 // CHECK-NEXT:    %17 = stablehlo.select %16, %14, %15 : tensor<4096xi1>, tensor<4096xf64>
 // CHECK-NEXT:    %18 = stablehlo.broadcast_in_dim %17, dims = [1] : (tensor<4096xf64>) -> tensor<1x4096xf64>
 // CHECK-NEXT:    %19 = stablehlo.dynamic_update_slice %arg0, %18, %c_10, %c_16 : (tensor<256x4096xf64>, tensor<1x4096xf64>, tensor<i64>, tensor<i64>) -> tensor<256x4096xf64>
@@ -289,12 +289,12 @@ func.func @bcast(%out: memref<?xf64, 1>, %in: memref<?xf64, 1>, %nbuf: memref<i6
 // CHECK-NEXT:      %c_18 = stablehlo.constant dense<0> : tensor<1xi64>
 // CHECK-NEXT:      %c_19 = stablehlo.constant dense<0> : tensor<1xi64>
 // CHECK-NEXT:      %c_20 = stablehlo.constant dense<0> : tensor<i64>
-// CHECK-NEXT:      %13 = stablehlo.broadcast_in_dim %12, dims = [] : (tensor<f64>) -> tensor<1xf64>
 // CHECK-NEXT:      %c_21 = stablehlo.constant dense<false> : tensor<i1>
-// CHECK-NEXT:      %14 = stablehlo.reduce(%10 init: %c_21) applies stablehlo.or across dimensions = [0] : (tensor<32xi1>, tensor<i1>) -> tensor<i1>
-// CHECK-NEXT:      %15 = stablehlo.reshape %13 : (tensor<1xf64>) -> tensor<f64>
+// CHECK-NEXT:      %13 = stablehlo.reduce(%10 init: %c_21) applies stablehlo.or across dimensions = [0] : (tensor<32xi1>, tensor<i1>) -> tensor<i1>
+// CHECK-NEXT:      %14 = stablehlo.broadcast_in_dim %12, dims = [] : (tensor<f64>) -> tensor<1xf64>
+// CHECK-NEXT:      %15 = stablehlo.reshape %14 : (tensor<1xf64>) -> tensor<f64>
 // CHECK-NEXT:      %16 = stablehlo.reshape %cst_4 : (tensor<1xf64>) -> tensor<f64>
-// CHECK-NEXT:      %17 = stablehlo.select %14, %15, %16 : tensor<i1>, tensor<f64>
+// CHECK-NEXT:      %17 = stablehlo.select %13, %15, %16 : tensor<i1>, tensor<f64>
 // CHECK-NEXT:      %18 = stablehlo.broadcast_in_dim %17, dims = [] : (tensor<f64>) -> tensor<1xf64>
 // CHECK-NEXT:      %19 = stablehlo.dynamic_update_slice %cst_4, %18, %c_20 : (tensor<1xf64>, tensor<1xf64>, tensor<i64>) -> tensor<1xf64>
 // CHECK-NEXT:      %20 = stablehlo.reshape %19 : (tensor<1xf64>) -> tensor<f64>

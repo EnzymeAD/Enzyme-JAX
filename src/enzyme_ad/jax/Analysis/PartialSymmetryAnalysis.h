@@ -40,10 +40,9 @@ public:
   propagateTranspose(const PartialSymmetryAnnotation &annotation,
                      ArrayRef<int64_t> permutation);
 
-  static PartialSymmetryAnnotation
-  propagateBroadcastInDim(const PartialSymmetryAnnotation &annotation,
-                          int64_t outputRank,
-                          ArrayRef<int64_t> broadcastDimensions);
+  static PartialSymmetryAnnotation propagateBroadcastInDim(
+      const PartialSymmetryAnnotation &annotation, ArrayRef<int64_t> inputShape,
+      ArrayRef<int64_t> outputShape, ArrayRef<int64_t> broadcastDimensions);
 
   static PartialSymmetryAnnotation
   propagateDotGeneral(const PartialSymmetryAnnotation &lhsAnnotation,
@@ -87,6 +86,7 @@ public:
 
   PartialSymmetryLattice(Value v);
 
+  ChangeResult join(const AbstractSparseLattice &rhs) override;
   ChangeResult meet(const AbstractSparseLattice &rhs) override;
   ChangeResult meet(const PartialSymmetryLattice &rhs);
 

@@ -41,6 +41,7 @@
 #include "src/enzyme_ad/jax/Dialect/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeHLOPatterns.h"
+#include "src/enzyme_ad/jax/Passes/SelectPatterns.h"
 #include "src/enzyme_ad/jax/TransformOps/RaisingTransformOps.h"
 #include "src/enzyme_ad/jax/Utils.h"
 
@@ -62,6 +63,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <type_traits>
 
 #define DEBUG_TYPE "llvm-to-affine-access"
 
@@ -119,6 +121,89 @@ static bool onlyAccessedThrough(enzymexla::Pointer2MemrefOp view) {
              st.getValueToStore() != view.getResult();
     return false;
   });
+}
+
+// The position of leaf `leaf` of the aggregate at element `index` of a view,
+// as indices into the memory the view is replaced by.
+using LeafExprs =
+    function_ref<SmallVector<AffineExpr>(AffineExpr index, int64_t leaf)>;
+
+// Rewrites every access through `p2m`, a view of an aggregate whose leaves are
+// all one scalar, into one access per leaf through `replacement`, a memref of
+// that scalar over the same memory, at the indices `leafExprs` gives.
+static void expandAggregateView(enzymexla::Pointer2MemrefOp p2m,
+                                Value replacement,
+                                ArrayRef<SmallVector<int64_t>> paths,
+                                LeafExprs leafExprs, RewriterBase &rewriter) {
+  Type aggregate = p2m.getType().getElementType();
+  auto leafMap = [&](AffineMap map, int64_t leaf) {
+    return AffineMap::get(map.getNumDims(), map.getNumSymbols(),
+                          leafExprs(map.getResult(0), leaf), map.getContext());
+  };
+  auto leafIndex = [&](Location loc, Value index,
+                       int64_t leaf) -> SmallVector<Value> {
+    AffineMap map = leafMap(
+        AffineMap::get(1, 0, getAffineDimExpr(0, rewriter.getContext())), leaf);
+    SmallVector<Value> indices;
+    for (unsigned i = 0; i < map.getNumResults(); i++)
+      indices.push_back(affine::AffineApplyOp::create(
+          rewriter, loc, map.getSubMap({i}), ValueRange{index}));
+    return indices;
+  };
+  // What an access of a leaf may say of its alignment: what the access of
+  // the whole said of the aggregate's, less the leaf's offset in it -- the
+  // leaves of one scalar lie one after the other. Said nothing, the leaf
+  // access is at its scalar's ABI alignment as before.
+  uint64_t leafSize = DataLayout::closest(p2m).getTypeSize(
+      cast<MemRefType>(replacement.getType()).getElementType());
+  auto leafAlign = [&](llvm::MaybeAlign whole, int64_t leaf) {
+    if (!whole)
+      return whole;
+    return llvm::MaybeAlign(llvm::MinAlign(whole->value(), leaf * leafSize));
+  };
+  for (Operation *user : llvm::make_early_inc_range(p2m->getUsers())) {
+    rewriter.setInsertionPoint(user);
+    Location loc = user->getLoc();
+    if (auto st = dyn_cast<affine::AffineStoreOp>(user)) {
+      for (auto [leaf, path] : llvm::enumerate(paths)) {
+        Value piece = LLVM::ExtractValueOp::create(rewriter, loc,
+                                                   st.getValueToStore(), path);
+        affine::AffineStoreOp::create(
+            rewriter, loc, piece, replacement, leafMap(st.getMap(), leaf),
+            st.getMapOperands(), leafAlign(st.getMaybeAlign(), leaf));
+      }
+      rewriter.eraseOp(st);
+    } else if (auto st = dyn_cast<memref::StoreOp>(user)) {
+      for (auto [leaf, path] : llvm::enumerate(paths)) {
+        Value piece = LLVM::ExtractValueOp::create(rewriter, loc,
+                                                   st.getValueToStore(), path);
+        memref::StoreOp::create(rewriter, loc, piece, replacement,
+                                leafIndex(loc, st.getIndices()[0], leaf),
+                                /*nontemporal=*/false,
+                                leafAlign(st.getMaybeAlign(), leaf));
+      }
+      rewriter.eraseOp(st);
+    } else {
+      Value value = LLVM::UndefOp::create(rewriter, loc, aggregate);
+      for (auto [leaf, path] : llvm::enumerate(paths)) {
+        Value piece;
+        if (auto ld = dyn_cast<affine::AffineLoadOp>(user))
+          piece = affine::AffineLoadOp::create(
+              rewriter, loc, replacement, leafMap(ld.getMap(), leaf),
+              ld.getMapOperands(), leafAlign(ld.getMaybeAlign(), leaf));
+        else {
+          auto mld = cast<memref::LoadOp>(user);
+          piece = memref::LoadOp::create(
+              rewriter, loc, replacement,
+              leafIndex(loc, mld.getIndices()[0], leaf), /*nontemporal=*/false,
+              leafAlign(mld.getMaybeAlign(), leaf));
+        }
+        value = LLVM::InsertValueOp::create(rewriter, loc, value, piece, path);
+      }
+      rewriter.replaceOp(user, value);
+    }
+  }
+  rewriter.eraseOp(p2m);
 }
 
 template <typename FromAlloc, bool inPlace = false>
@@ -481,62 +566,13 @@ convertLLVMAllocaToMemrefAlloca(FromAlloc alloc, RewriterBase &rewriter,
     if (replacement.getType() != viewType)
       replacement =
           memref::CastOp::create(rewriter, p2m.getLoc(), viewType, replacement);
-    Type aggregate = p2m.getType().getElementType();
     int64_t leaves = paths.size();
-    // The leaf-th element of the aggregate at element `index` of the view.
-    auto leafMap = [&](AffineMap map, int64_t leaf) {
-      AffineExpr expr = map.getResult(0) * leaves + leaf;
-      return AffineMap::get(map.getNumDims(), map.getNumSymbols(), expr,
-                            map.getContext());
-    };
-    auto leafIndex = [&](Location loc, Value index, int64_t leaf) -> Value {
-      Value scaled = arith::MulIOp::create(
-          rewriter, loc, index,
-          arith::ConstantIndexOp::create(rewriter, loc, leaves));
-      return arith::AddIOp::create(
-          rewriter, loc, scaled,
-          arith::ConstantIndexOp::create(rewriter, loc, leaf));
-    };
-    for (Operation *user : llvm::make_early_inc_range(p2m->getUsers())) {
-      rewriter.setInsertionPoint(user);
-      Location loc = user->getLoc();
-      if (auto st = dyn_cast<affine::AffineStoreOp>(user)) {
-        for (auto [leaf, path] : llvm::enumerate(paths)) {
-          Value piece = LLVM::ExtractValueOp::create(
-              rewriter, loc, st.getValueToStore(), path);
-          affine::AffineStoreOp::create(rewriter, loc, piece, replacement,
-                                        leafMap(st.getMap(), leaf),
-                                        st.getMapOperands());
-        }
-        rewriter.eraseOp(st);
-      } else if (auto st = dyn_cast<memref::StoreOp>(user)) {
-        for (auto [leaf, path] : llvm::enumerate(paths)) {
-          Value piece = LLVM::ExtractValueOp::create(
-              rewriter, loc, st.getValueToStore(), path);
-          memref::StoreOp::create(rewriter, loc, piece, replacement,
-                                  leafIndex(loc, st.getIndices()[0], leaf));
-        }
-        rewriter.eraseOp(st);
-      } else {
-        Value value = LLVM::UndefOp::create(rewriter, loc, aggregate);
-        for (auto [leaf, path] : llvm::enumerate(paths)) {
-          Value piece;
-          if (auto ld = dyn_cast<affine::AffineLoadOp>(user))
-            piece = affine::AffineLoadOp::create(rewriter, loc, replacement,
-                                                 leafMap(ld.getMap(), leaf),
-                                                 ld.getMapOperands());
-          else
-            piece = memref::LoadOp::create(
-                rewriter, loc, replacement,
-                leafIndex(loc, cast<memref::LoadOp>(user).getIndices()[0],
-                          leaf));
-          value =
-              LLVM::InsertValueOp::create(rewriter, loc, value, piece, path);
-        }
-        rewriter.replaceOp(user, value);
-      }
-    }
-    rewriter.eraseOp(p2m);
+    expandAggregateView(
+        p2m, replacement, paths,
+        [&](AffineExpr index, int64_t leaf) -> SmallVector<AffineExpr> {
+          return {index * leaves + leaf};
+        },
+        rewriter);
   }
 
   for (auto other : others) {
@@ -687,6 +723,138 @@ struct ConvertLLVMAllocaToMemrefAlloca
   }
 };
 
+// A scalar llvm.mlir.constant or llvm.mlir.zero is an arith constant. The
+// ones in the input were raised long before this pass; these are the ones the
+// pass itself folds into being -- an extractvalue of a constant aggregate once
+// a store of the aggregate is split per leaf, say -- which the LLVM dialect
+// materializes as its own constants and nothing downstream converts.
+template <typename OpTy>
+struct ScalarLLVMConstantToArith final : public OpRewritePattern<OpTy> {
+  using OpRewritePattern<OpTy>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(OpTy op,
+                                PatternRewriter &rewriter) const override {
+    Type type = op.getType();
+    if (!isa<IntegerType, FloatType>(type))
+      return failure();
+    TypedAttr value;
+    if constexpr (std::is_same_v<OpTy, LLVM::ConstantOp>)
+      value = dyn_cast<TypedAttr>(op.getValue());
+    else
+      value = rewriter.getZeroAttr(type);
+    if (!value || value.getType() != type)
+      return failure();
+    rewriter.replaceOpWithNewOp<arith::ConstantOp>(op, type, value);
+    return success();
+  }
+};
+
+// The scalar `llvm.select`s an aggregate select is split into below (an
+// `ifelse` on a complex number is a select of [2 x f32]); raising only knows
+// `arith.select`.
+struct ScalarLLVMSelectToArith final : public OpRewritePattern<LLVM::SelectOp> {
+  using OpRewritePattern<LLVM::SelectOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(LLVM::SelectOp op,
+                                PatternRewriter &rewriter) const override {
+    if (!isa<IntegerType, FloatType, IndexType>(op.getType()))
+      return failure();
+    rewriter.replaceOpWithNewOp<arith::SelectOp>(
+        op, op.getCondition(), op.getTrueValue(), op.getFalseValue());
+    return success();
+  }
+};
+
+// A view of a buffer of scalars as an aggregate of that scalar throughout
+// (a kernel reading a complex buffer, passed as interleaved reals, as its
+// [2 x T] numbers) reads or writes several of the buffer's elements at once,
+// which has no tensor form: view the buffer as its scalar instead, each access
+// becoming one per leaf.
+struct ExpandAggregateViewOfScalarMemref final
+    : public OpRewritePattern<enzymexla::Pointer2MemrefOp> {
+  using OpRewritePattern<enzymexla::Pointer2MemrefOp>::OpRewritePattern;
+  const DataLayoutAnalysis &dl;
+  ExpandAggregateViewOfScalarMemref(MLIRContext *context,
+                                    const DataLayoutAnalysis &dl)
+      : OpRewritePattern<enzymexla::Pointer2MemrefOp>(context), dl(dl) {}
+
+  LogicalResult matchAndRewrite(enzymexla::Pointer2MemrefOp p2m,
+                                PatternRewriter &rewriter) const override {
+    auto m2p = p2m.getSource().getDefiningOp<enzymexla::Memref2PointerOp>();
+    if (!m2p)
+      return failure();
+    Value src = m2p.getSource();
+    auto srcType = cast<MemRefType>(src.getType());
+    Type scalar = srcType.getElementType();
+    auto MT = p2m.getType();
+    // Only a float's fields: an integer aggregate (e.g. [8 x i8]) is more
+    // likely a byte-wise move than a number made of fields.
+    if (!isa<FloatType>(scalar) || MT.getElementType() == scalar ||
+        MT.getRank() != 1 || !MT.getLayout().isIdentity())
+      return failure();
+    SmallVector<SmallVector<int64_t>> paths;
+    auto leaf = enzyme::homogeneousLeaves(MT.getElementType(),
+                                          dl.getAtOrAbove(p2m), paths);
+    if (!leaf || *leaf != scalar || !onlyAccessedThrough(p2m))
+      return failure();
+    int64_t leaves = paths.size();
+    rewriter.setInsertionPoint(p2m);
+
+    // Index the buffer itself where its shape spells out the aggregates: flat,
+    // or with a trailing dimension of one aggregate's leaves (a complex buffer
+    // as interleaved reals), the outer dimensions delinearizing the view's
+    // index.
+    ArrayRef<int64_t> shape = srcType.getShape();
+    bool direct =
+        srcType.getLayout().isIdentity() &&
+        srcType.getMemorySpace() == MT.getMemorySpace() &&
+        (shape.size() == 1 || (shape.back() == leaves &&
+                               llvm::none_of(shape.drop_front().drop_back(),
+                                             ShapedType::isDynamic)));
+    if (direct) {
+      expandAggregateView(
+          p2m, src, paths,
+          [&](AffineExpr index, int64_t leaf) -> SmallVector<AffineExpr> {
+            if (shape.size() == 1)
+              return {index * leaves + leaf};
+            ArrayRef<int64_t> outer = shape.drop_back();
+            SmallVector<AffineExpr> exprs;
+            int64_t stride = 1;
+            for (int64_t d : outer.drop_front())
+              stride *= d;
+            for (auto [k, d] : llvm::enumerate(outer)) {
+              AffineExpr e = index.floorDiv(stride);
+              if (k != 0)
+                e = e % d;
+              exprs.push_back(e);
+              if (k + 1 < outer.size())
+                stride /= outer[k + 1];
+            }
+            exprs.push_back(getAffineConstantExpr(leaf, index.getContext()));
+            return exprs;
+          },
+          rewriter);
+      return success();
+    }
+
+    // Otherwise view the buffer flat, as its scalar.
+    int64_t size = MT.getDimSize(0);
+    if (size != ShapedType::kDynamic)
+      size *= leaves;
+    auto viewType = MemRefType::get({size}, scalar, MemRefLayoutAttrInterface{},
+                                    MT.getMemorySpace());
+    Value replacement = enzymexla::Pointer2MemrefOp::create(
+        rewriter, p2m.getLoc(), viewType, p2m.getSource());
+    expandAggregateView(
+        p2m, replacement, paths,
+        [&](AffineExpr index, int64_t leaf) -> SmallVector<AffineExpr> {
+          return {index * leaves + leaf};
+        },
+        rewriter);
+    return success();
+  }
+};
+
 template <typename T> struct SimplifyInPlaceAlloc : public OpRewritePattern<T> {
   using OpRewritePattern<T>::OpRewritePattern;
   const DataLayoutAnalysis &dl;
@@ -749,49 +917,97 @@ static Value convertToIndex(Value v) {
       .getResult();
 }
 
-struct GEPOfMemRefLoad : public OpRewritePattern<memref::LoadOp> {
-  using OpRewritePattern<memref::LoadOp>::OpRewritePattern;
-  const DataLayoutAnalysis &dl;
-  GEPOfMemRefLoad(MLIRContext *context, const DataLayoutAnalysis &dl)
-      : OpRewritePattern<memref::LoadOp>(context), dl(dl) {}
+static bool isFixedSizedType(Type ty, SmallPtrSetImpl<Type> &visiting) {
+  if (ty.isIntOrFloat() || isa<IndexType, LLVM::LLVMPointerType>(ty))
+    return true;
+  if (auto cty = dyn_cast<ComplexType>(ty))
+    return isFixedSizedType(cty.getElementType(), visiting);
+  if (auto vty = dyn_cast<VectorType>(ty))
+    return !vty.isScalable() &&
+           isFixedSizedType(vty.getElementType(), visiting);
+  if (auto aty = dyn_cast<LLVM::LLVMArrayType>(ty))
+    return isFixedSizedType(aty.getElementType(), visiting);
+  if (auto sty = dyn_cast<LLVM::LLVMStructType>(ty)) {
+    if (sty.isOpaque() || !visiting.insert(sty).second)
+      return false;
+    bool ok = llvm::all_of(sty.getBody(), [&](Type elem) {
+      return isFixedSizedType(elem, visiting);
+    });
+    visiting.erase(sty);
+    return ok;
+  }
+  return false;
+}
 
-  LogicalResult matchAndRewrite(memref::LoadOp ld,
+static bool hasEqualFixedAllocSize(Type a, Type b, const DataLayout &dl) {
+  SmallPtrSet<Type, 4> visiting;
+  if (!isFixedSizedType(a, visiting) || !isFixedSizedType(b, visiting))
+    return false;
+  llvm::TypeSize sizeA = dl.getTypeAllocSize(a);
+  llvm::TypeSize sizeB = dl.getTypeAllocSize(b);
+  return sizeA.isFixed() && sizeB.isFixed() && sizeA.getFixedValue() != 0 &&
+         sizeA.getFixedValue() == sizeB.getFixedValue();
+}
+
+template <typename OpTy>
+struct GEPOfMemRefAccess : public OpRewritePattern<OpTy> {
+  using OpRewritePattern<OpTy>::OpRewritePattern;
+  const DataLayoutAnalysis &dl;
+  GEPOfMemRefAccess(MLIRContext *context, const DataLayoutAnalysis &dl)
+      : OpRewritePattern<OpTy>(context), dl(dl) {}
+
+  LogicalResult matchAndRewrite(OpTy op,
                                 PatternRewriter &rewriter) const override {
-    auto dataLayout = dl.getAtOrAbove(ld);
-    if (cast<MemRefType>(ld.getMemRef().getType()).getShape().size() != 1)
+    auto memrefTy = cast<MemRefType>(op.getMemRef().getType());
+    if (memrefTy.getShape().size() != 1 || !memrefTy.isDynamicDim(0) ||
+        !memrefTy.getLayout().isIdentity())
       return failure();
-    auto ptr = ld.getMemRef().getDefiningOp<enzymexla::Pointer2MemrefOp>();
+    auto ptr =
+        op.getMemRef().template getDefiningOp<enzymexla::Pointer2MemrefOp>();
     if (!ptr)
       return failure();
-    auto gep = ptr.getOperand().getDefiningOp<LLVM::GEPOp>();
-    if (!gep)
+    Value ptrSrc = ptr.getOperand();
+    auto gep = ptrSrc.getDefiningOp<LLVM::GEPOp>();
+    if (!gep || gep.getIndices().size() != 1 ||
+        !isa<LLVM::LLVMPointerType>(gep.getBase().getType()))
       return failure();
     Type currentType = gep.getElemType();
-    if (currentType != ld.getType())
+    Type elemType = memrefTy.getElementType();
+    if (currentType != elemType &&
+        !hasEqualFixedAllocSize(currentType, elemType, dl.getAtOrAbove(op)))
       return failure();
+
+    Value gepIndex;
+    auto gidx = gep.getIndices()[0];
+    if (auto intv = dyn_cast<IntegerAttr>(gidx)) {
+      if (!intv.getValue().isSignedIntN(64))
+        return failure();
+      gepIndex = arith::ConstantIndexOp::create(rewriter, gep.getLoc(),
+                                                intv.getValue().getSExtValue());
+    } else if (auto val = dyn_cast<Value>(gidx)) {
+      if (val.getType().isIndex()) {
+        gepIndex = val;
+      } else if (isa<IntegerType>(val.getType())) {
+        gepIndex =
+            canMaterializeAfterValue(val)
+                ? convertToIndex(val)
+                : arith::IndexCastOp::create(rewriter, gep.getLoc(),
+                                             rewriter.getIndexType(), val)
+                      .getResult();
+      } else {
+        return failure();
+      }
+    } else {
+      return failure();
+    }
 
     auto ptr2 = enzymexla::Pointer2MemrefOp::create(
         rewriter, ptr.getLoc(), ptr.getType(), gep.getBase());
-    SmallVector<Value, 1> indices;
-    for (auto gidx : gep.getIndices()) {
-      if (auto intv = dyn_cast<IntegerAttr>(gidx)) {
-        auto val = arith::ConstantOp::create(rewriter, gep.getLoc(),
-                                             intv.getType(), intv);
-        indices.push_back(convertToIndex(val));
-      } else if (auto val = dyn_cast<Value>(gidx)) {
-        indices.push_back(convertToIndex(val));
-      }
-    }
-    if (indices.size() != 1)
-      return failure();
-    SmallVector<Value, 1> idx2;
-    for (auto midx : ld.getIndices())
-      idx2.push_back(midx);
-    idx2[0] =
-        arith::AddIOp::create(rewriter, gep.getLoc(), idx2[0], indices[0]);
-    rewriter.modifyOpInPlace(ld, [&]() {
-      ld.setMemRef(ptr2);
-      ld.getIndicesMutable().assign(idx2);
+    SmallVector<Value, 1> idx2(op.getIndices().begin(), op.getIndices().end());
+    idx2[0] = arith::AddIOp::create(rewriter, gep.getLoc(), idx2[0], gepIndex);
+    rewriter.modifyOpInPlace(op, [&]() {
+      op.getMemrefMutable().assign(ptr2);
+      op.getIndicesMutable().assign(idx2);
     });
     return success();
   }
@@ -825,20 +1041,23 @@ struct IndexCastAddSub : public OpRewritePattern<arith::IndexCastOp> {
   }
 };
 
-struct MemrefLoadAffineApply : public OpRewritePattern<memref::LoadOp> {
-  using OpRewritePattern<memref::LoadOp>::OpRewritePattern;
+template <typename OpTy>
+struct MemrefAccessAffineApply : public OpRewritePattern<OpTy> {
+  using OpRewritePattern<OpTy>::OpRewritePattern;
 
-  LogicalResult matchAndRewrite(memref::LoadOp ld,
+  LogicalResult matchAndRewrite(OpTy op,
                                 PatternRewriter &rewriter) const override {
-    if (cast<MemRefType>(ld.getMemRef().getType()).getShape().size() != 1)
+    if (cast<MemRefType>(op.getMemRef().getType()).getShape().size() != 1)
       return failure();
     SmallVector<std::pair<bool, Value>> todo;
-    todo.emplace_back(false, ld.getIndices()[0]);
+    todo.emplace_back(false, op.getIndices()[0]);
     SmallVector<std::pair<bool, Value>> irreducible;
 
     SmallVector<Value> operands;
     AffineExpr expr = rewriter.getAffineConstantExpr(0);
-    auto scope = getLocalAffineScope(ld);
+    auto scope = getLocalAffineScope(op);
+    if (!scope)
+      return failure();
 
     while (todo.size()) {
       auto cur = todo.pop_back_val();
@@ -865,17 +1084,18 @@ struct MemrefLoadAffineApply : public OpRewritePattern<memref::LoadOp> {
     }
     if (operands.size() == 0)
       return failure();
+    if (operands.size() == 1 && expr == rewriter.getAffineSymbolExpr(0) &&
+        isTrivialAffineSymbol(operands[0], scope))
+      return failure();
     SmallVector<Value> preoperands = operands;
 
     // Legalizing the operands moves the ops that define them, which erases the
     // ones it clones, so anything to be read off an operand has to be read
     // before that and not after: what is left afterwards may be a value whose
     // op is gone.
-    Attribute preConstant;
     AffineMap preApplyMap;
     SmallVector<Value> preApplyOperands;
     if (preoperands.size() == 1) {
-      matchPattern(preoperands[0], m_Constant(&preConstant));
       if (auto app = preoperands[0].getDefiningOp<affine::AffineApplyOp>()) {
         preApplyMap = app.getAffineMap();
         preApplyOperands = llvm::to_vector(app.getMapOperands());
@@ -895,8 +1115,6 @@ struct MemrefLoadAffineApply : public OpRewritePattern<memref::LoadOp> {
     map = mlir::enzyme::recreateExpr(map);
 
     if (preoperands.size() == 1) {
-      if (preConstant)
-        return failure();
       if (preoperands == operands)
         return failure();
       if (preApplyMap && preApplyMap == map &&
@@ -907,19 +1125,19 @@ struct MemrefLoadAffineApply : public OpRewritePattern<memref::LoadOp> {
     Value app;
     if (auto cst = dyn_cast<AffineConstantExpr>(map.getResult(0)))
       app =
-          arith::ConstantIndexOp::create(rewriter, ld.getLoc(), cst.getValue());
+          arith::ConstantIndexOp::create(rewriter, op.getLoc(), cst.getValue());
     else
-      app = affine::AffineApplyOp::create(rewriter, ld.getLoc(), map, operands);
+      app = affine::AffineApplyOp::create(rewriter, op.getLoc(), map, operands);
 
     for (auto &&[negated, val] : irreducible) {
       if (negated)
-        app = arith::SubIOp::create(rewriter, ld.getLoc(), app, val);
+        app = arith::SubIOp::create(rewriter, op.getLoc(), app, val);
       else
-        app = arith::AddIOp::create(rewriter, ld.getLoc(), app, val);
+        app = arith::AddIOp::create(rewriter, op.getLoc(), app, val);
     }
     Value idx2[] = {app};
-    rewriter.modifyOpInPlace(ld,
-                             [&]() { ld.getIndicesMutable().assign(idx2); });
+    rewriter.modifyOpInPlace(op,
+                             [&]() { op.getIndicesMutable().assign(idx2); });
     return success();
   }
 };
@@ -1384,7 +1602,26 @@ struct AffineExprBuilder {
         }
       } else if (isa<LLVM::ZExtOp, LLVM::SExtOp, arith::ExtSIOp, arith::ExtUIOp,
                      arith::IndexCastOp, arith::IndexCastUIOp>(op)) {
-        return getExpr(op->getOperand(0));
+        // A symbol is cast to index sign-extending. Through a zero
+        // extension that reads the same value only for a non-negative
+        // operand: an i1 `true` zero-extends to 1 but sign-extends to -1.
+        Value in = op->getOperand(0);
+        bool widensUnsigned =
+            isa<LLVM::ZExtOp, arith::ExtUIOp>(op) ||
+            (isa<arith::IndexCastUIOp>(op) && !in.getType().isIndex());
+        if (!widensUnsigned || valueCmp(Cmp::GE, in, 0))
+          return getExpr(in);
+        // The operand zero-extended to index, a symbol or a dim where the
+        // operand is one.
+        OpBuilder builder(context);
+        setInsertionPointAfterValue(builder, in);
+        Value zext = arith::IndexCastUIOp::create(builder, in.getLoc(),
+                                                  builder.getIndexType(), in);
+        if (affine::isValidSymbol(zext))
+          return getAffineSymbolExpr(getSymbolPosition(zext), context);
+        if (affine::isValidDim(zext))
+          return getAffineDimExpr(getDimPosition(zext), context);
+        zext.getDefiningOp()->erase();
       }
     }
 
@@ -2369,7 +2606,13 @@ convertLLVMToAffineAccess(Operation *op,
           ic.replace(load, newLoad);
           rewriter.replaceOp(load, newLoad);
           for (auto attr : attrs) {
-            newLoad->setAttr(attr.getName(), attr.getValue());
+            // affine.load owns an alignment attribute too, and setAttr of an
+            // unset owned one lands in the discardable dictionary, where
+            // getAlignment() does not look.
+            if (attr.getName() == "alignment")
+              newLoad.setAlignmentAttr(cast<IntegerAttr>(attr.getValue()));
+            else
+              newLoad->setAttr(attr.getName(), attr.getValue());
           }
           continue;
         }
@@ -2453,7 +2696,11 @@ convertLLVMToAffineAccess(Operation *op,
                              expr),
               ic(mao.operands));
           for (auto attr : attrs) {
-            newStore->setAttr(attr.getName(), attr.getValue());
+            // See the load path above.
+            if (attr.getName() == "alignment")
+              newStore.setAlignmentAttr(cast<IntegerAttr>(attr.getValue()));
+            else
+              newStore->setAttr(attr.getName(), attr.getValue());
           }
         }
         continue;
@@ -2571,7 +2818,8 @@ convertLLVMToAffineAccess(Operation *op,
               ic(mao.operands),
               AffineMap::get(mao.map.getNumDims(), mao.map.getNumSymbols(),
                              expr),
-              rmw.getAlignmentAttr());
+              rmw.getAlignmentAttr(), arith::FastMathFlags::none,
+              rmw.getIgnoreDenormalMode());
           for (auto &a2 : accessBuilders)
             a2->maybeReplaceBase(rmw, newRMW);
           mc.replace(rmw, newRMW);
@@ -2592,7 +2840,8 @@ convertLLVMToAffineAccess(Operation *op,
                               rewriter.getIndexAttr(
                                   rmw.getPtr().getType().getAddressSpace())),
               rmw.getPtr()),
-          idxs, rmw.getAlignmentAttr());
+          idxs, rmw.getAlignmentAttr(), arith::FastMathFlags::none,
+          rmw.getIgnoreDenormalMode());
       rewriter.replaceOp(rmw, newRMW);
     } else {
       llvm_unreachable("Unknown operation to raise");
@@ -2601,13 +2850,23 @@ convertLLVMToAffineAccess(Operation *op,
 
   {
     RewritePatternSet patterns(context);
-    patterns.insert<ConvertLLVMAllocaToMemrefAlloca, GEPOfMemRefLoad,
-                    SimplifyInPlaceAlloc<memref::AllocOp>,
-                    SimplifyInPlaceAlloc<memref::AllocaOp>,
-                    SimplifyInPlaceAlloc<gpu::AllocOp>>(context,
-                                                        dataLayoutAnalysis);
+    patterns.insert<
+        ConvertLLVMAllocaToMemrefAlloca, GEPOfMemRefAccess<memref::LoadOp>,
+        GEPOfMemRefAccess<memref::StoreOp>,
+        SimplifyInPlaceAlloc<memref::AllocOp>,
+        SimplifyInPlaceAlloc<memref::AllocaOp>,
+        SimplifyInPlaceAlloc<gpu::AllocOp>, ExpandAggregateViewOfScalarMemref>(
+        context, dataLayoutAnalysis);
     patterns.insert<MemsetZeroToAffineFill>(context);
-    patterns.insert<IndexCastAddSub, MemrefLoadAffineApply, SelectCSE,
+    patterns.insert<ScalarLLVMConstantToArith<LLVM::ConstantOp>,
+                    ScalarLLVMConstantToArith<LLVM::ZeroOp>>(context);
+    // Splitting a store of an aggregate per leaf leaves extractvalues of the
+    // aggregate; when that is a select of aggregates, select the leaves instead
+    // so the extracts fold through the insertvalue chain and the constants.
+    mlir::enzyme::populateSelectExtractPatterns(patterns);
+    patterns.insert<ScalarLLVMSelectToArith>(context);
+    patterns.insert<IndexCastAddSub, MemrefAccessAffineApply<memref::LoadOp>,
+                    MemrefAccessAffineApply<memref::StoreOp>, SelectCSE,
                     SelectAddrCast>(context);
     patterns.insert<SimplifyAllocConst<memref::AllocOp>,
                     SimplifyAllocConst<memref::AllocaOp>,
@@ -2631,6 +2890,10 @@ namespace mlir {
 void populateRemoveIVPatterns(RewritePatternSet &patterns) {
   patterns.insert<mlir::transform::NormalizeLoop, mlir::transform::RemoveIVs>(
       patterns.getContext());
+}
+
+void enzyme::populateAffineIfDeadResultsPatterns(RewritePatternSet &patterns) {
+  patterns.add<AffineIfDeadResults>(patterns.getContext());
 }
 } // namespace mlir
 

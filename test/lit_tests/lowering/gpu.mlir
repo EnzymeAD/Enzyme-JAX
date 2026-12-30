@@ -1,4 +1,4 @@
-// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(lower-kernel,canonicalize)" | FileCheck %s
+// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(lower-kernel,canonicalize)" | FileCheck %s --implicit-check-not=ptx_kernelcc
 
 module {
   llvm.func internal unnamed_addr fastcc @throw_boundserror_2676() attributes {dso_local, no_inline, sym_visibility = "private"} {
@@ -34,7 +34,7 @@ module {
 // CHECK:    llvm.func internal unnamed_addr fastcc @throw_boundserror_2676() attributes {dso_local, no_inline, sym_visibility = "private"} {
 // CHECK-NEXT:      llvm.unreachable
 // CHECK-NEXT:    }
-// CHECK:    gpu.func @kern(%arg0: !llvm.ptr<1>) kernel {
+// CHECK:    gpu.func @kern(%arg0: !llvm.ptr<1>) kernel attributes {known_block_size = array<i32: 1, 1, 40>} {
 // CHECK-NEXT:      %0 = llvm.mlir.constant(63 : i32) : i32
 // CHECK-NEXT:      %1 = nvvm.read.ptx.sreg.tid.x : i32
 // CHECK-NEXT:      %2 = llvm.icmp "ugt" %1, %0 : i32

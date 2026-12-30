@@ -25,7 +25,7 @@
 // CLEAN-NOT: attributes {transform.with_named_sequence}
 // CLEAN-NOT: transform.named_sequence
 // TD:    %[[FUNC:.+]] = transform.structured.match ops{["func.func"]} in %[[ROOT]] : (!transform.any_op) -> !transform.any_op
-// TD:    transform.apply_patterns to %[[FUNC]] {
+// TD:    transform.enzyme_hlo.apply_patterns to %[[FUNC]] {
 // FL4:     transform.apply_patterns.enzyme_hlo.broadcast_reduce
 // PARAM:   transform.apply_patterns.enzyme_hlo.broadcast_reduce <benefit = 32>
 // FL64:    transform.apply_patterns.enzyme_hlo.cse_concatenate

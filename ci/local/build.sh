@@ -25,13 +25,13 @@ set -euo pipefail
 : "${JULIA:?JULIA must be set (path to the julia binary)}"
 [[ -d /user-environment ]] || { echo "ERROR: /user-environment not mounted — run inside srun --uenv / uenv run" >&2; exit 1; }
 
-# Seed include/ from the view, minus toolchain headers. See md: "LLVM headers".
+# Seed include/ from the view, minus toolchain headers and fmt. See md: "LLVM headers".
 mkdir -p "${BUILD_ROOT}/.rocm/include"
 for f in /user-environment/env/default/include/*; do
   [[ -e "$f" ]] || continue
   name="$(basename "$f")"
   case "${name}" in
-    llvm|llvm-c|mlir|mlir-c|clang|clang-c|lld|lldb|polly) continue ;;
+    llvm|llvm-c|mlir|mlir-c|clang|clang-c|lld|lldb|polly|fmt) continue ;;
   esac
   ln -sfn "$f" "${BUILD_ROOT}/.rocm/include/${name}"
 done
@@ -106,6 +106,24 @@ for pkg in /user-environment/linux-zen3/*/; do
     done
   done
 done
+# TheRock-style lib/rocm_sysdeps/lib for XLA's MORI link deps, filled from the
+# UENV's libdrm/numactl packages. See md: "rocm_sysdeps".
+mkdir -p "${BUILD_ROOT}/.rocm/lib/rocm_sysdeps/lib"
+for name in libdrm.so libdrm_amdgpu.so libnuma.so; do
+  src="${BUILD_ROOT}/.rocm/lib/${name}"
+  [[ -e "${src}" ]] || { echo "FATAL: ${name} not found in the UENV; XLA's @local_config_rocm//rocm:{drm,drm_amdgpu,numa} need it" >&2; exit 1; }
+  ln -sfn "$(readlink -f "${src}")" "${BUILD_ROOT}/.rocm/lib/rocm_sysdeps/lib/${name}"
+  echo "lib/rocm_sysdeps/lib/${name} -> $(readlink -f "${src}")"
+done
+# MORI also links the static libhsakmt.a, which the *.so* scan above skips. View
+# first, then spack, as above. See md: "rocm_sysdeps".
+hsakmt=""
+for c in /user-environment/env/default/lib/libhsakmt.a /user-environment/linux-zen3/hsa-rocr-dev-*/lib/libhsakmt.a; do
+  [[ -e "${c}" ]] && { hsakmt="${c}"; break; }
+done
+[[ -n "${hsakmt}" ]] || { echo "FATAL: libhsakmt.a not found in the UENV; XLA's @local_config_rocm//rocm:hsakmt needs it" >&2; exit 1; }
+ln -sfn "${hsakmt}" "${BUILD_ROOT}/.rocm/lib/libhsakmt.a"
+echo "lib/libhsakmt.a -> ${hsakmt}"
 # Overlay-local clang resource dir. See md: "clang wrapper + HIP_CLANG_PATH".
 REAL_CLANG_BIN="$(which clang 2>/dev/null || true)"
 if [[ -z "${REAL_CLANG_BIN}" || ! -x "${REAL_CLANG_BIN}" ]]; then
@@ -116,7 +134,8 @@ REAL_CLANGXX_BIN="$(dirname "${REAL_CLANG_BIN}")/clang++"
 [[ -x "${REAL_CLANGXX_BIN}" ]] || REAL_CLANGXX_BIN="${REAL_CLANG_BIN}"
 REAL_RESOURCE_DIR="$("${REAL_CLANG_BIN}" -print-resource-dir)"
 CLANG_RESOURCE_VERSION="$(basename "${REAL_RESOURCE_DIR}")"
-OVERLAY_RESOURCE_DIR="${BUILD_ROOT}/.rocm/llvm/lib/clang/${CLANG_RESOURCE_VERSION}"
+# Canonical: hipcc_configure requires it below the overlay's realpath.
+OVERLAY_RESOURCE_DIR="$(readlink -f "${BUILD_ROOT}/.rocm")/llvm/lib/clang/${CLANG_RESOURCE_VERSION}"
 mkdir -p "${BUILD_ROOT}/.rocm/llvm/bin" "$(dirname "${OVERLAY_RESOURCE_DIR}")"
 rm -rf "${OVERLAY_RESOURCE_DIR}"
 cp -a "${REAL_RESOURCE_DIR}" "${OVERLAY_RESOURCE_DIR}"
@@ -127,7 +146,10 @@ for v in "${CLANG_RESOURCE_VERSION}" 22; do
   ln -sfn "${OVERLAY_RESOURCE_DIR}" "${BUILD_ROOT}/.rocm/lib/llvm/lib/clang/${v}"
 done
 # One wrapper per driver, also linked into bin/ (HIP calls bin/clang++ directly,
-# bypassing PATH). The wrapper forces -resource-dir and maps gold -> lld.
+# bypassing PATH) and into lib/llvm/bin/ (rules_ml_toolchain's hipcc_configure
+# asks that clang for its version and resource dir). The wrapper forces
+# -resource-dir and maps gold -> lld. See md: "clang wrapper + HIP_CLANG_PATH".
+mkdir -p "${BUILD_ROOT}/.rocm/lib/llvm/bin"
 for drv in clang clang++; do
   if [[ "${drv}" == "clang" ]]; then real="${REAL_CLANG_BIN}"; else real="${REAL_CLANGXX_BIN}"; fi
   cat > "${BUILD_ROOT}/.rocm/llvm/bin/${drv}" << WRAPPER
@@ -148,6 +170,7 @@ exec "${real}" -resource-dir "${OVERLAY_RESOURCE_DIR}" "\${args[@]}"
 WRAPPER
   chmod +x "${BUILD_ROOT}/.rocm/llvm/bin/${drv}"
   ln -sfn "${BUILD_ROOT}/.rocm/llvm/bin/${drv}" "${BUILD_ROOT}/.rocm/bin/${drv}"
+  ln -sfn "${BUILD_ROOT}/.rocm/llvm/bin/${drv}" "${BUILD_ROOT}/.rocm/lib/llvm/bin/${drv}"
 done
 CLANG_BIN="${BUILD_ROOT}/.rocm/llvm/bin/clang"
 CLANGXX_BIN="${BUILD_ROOT}/.rocm/llvm/bin/clang++"
@@ -159,11 +182,11 @@ echo "=== ROCm overlay check ==="
 for f in rocm-core/rocm_version.h hip/hip_version.h miopen/version.h          rocblas/internal/rocblas-version.h rocrand/rocrand_version.h          rocfft/rocfft-version.h hipfft/hipfft-version.h          roctracer/roctracer.h hipsparse/hipsparse-version.h          hipsolver/internal/hipsolver-version.h rocsolver/rocsolver-version.h          rocm_smi/rocm_smi.h; do
   [[ -e "${BUILD_ROOT}/.rocm/include/${f}" ]] && echo "  ok   ${f}" || echo "  MISS ${f}"
 done
-for b in amdgcn/bitcode/ocml.bc lib/llvm/amdgcn/bitcode/ocml.bc          lib/llvm/lib/clang/22/include/stddef.h; do
+for b in amdgcn/bitcode/ocml.bc lib/llvm/amdgcn/bitcode/ocml.bc          lib/llvm/lib/clang/22/include/stddef.h lib/llvm/bin/clang; do
   [[ -e "${BUILD_ROOT}/.rocm/${b}" ]] && echo "  ok   ${b}" || echo "  MISS ${b}"
 done
-for d in llvm mlir clang; do
-  [[ -e "${BUILD_ROOT}/.rocm/include/${d}" ]] &&     { echo "FATAL: overlay include/${d} shadows XLA's LLVM/MLIR" >&2; exit 1; }
+for d in llvm mlir clang fmt; do
+  [[ -e "${BUILD_ROOT}/.rocm/include/${d}" ]] &&     { echo "FATAL: overlay include/${d} shadows XLA's own ${d} headers" >&2; exit 1; }
 done
 # Curate reactant_libs/ for run_julia.sh. readlink -f: JULIA may be a symlink,
 # and the dirname chain must walk the real prefix. See md: "Curated runtime libs".

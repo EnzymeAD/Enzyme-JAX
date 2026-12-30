@@ -8,8 +8,8 @@ index f8d5359..ec5988c 100644
  
  licenses(["restricted"])  # NVIDIA proprietary license
  load(
-@@ -60,7 +61,7 @@ cc_import(
-     shared_library = "lib/libcudnn.so.%{libcudnn_version}",
+@@ -92,7 +93,7 @@ cc_import(
+     ],
  )
  
 -cc_import(
@@ -27,7 +27,7 @@ index 4f62bd8..43fbd31 100644
  
  licenses(["restricted"])  # NVIDIA proprietary license
  
-@@ -115,7 +116,7 @@ cc_library(
+@@ -155,7 +156,7 @@ cc_library(
  )
  
  %{multiline_comment}
@@ -46,8 +46,8 @@ index 904a9a1..f61f63d 100644
  
  licenses(["restricted"])  # NVIDIA proprietary license
  
-@@ -19,7 +20,7 @@ cc_import(
-     shared_library = "lib/libnvfatbin.so.%{libnvfatbin_version}",
+@@ -23,7 +24,7 @@ cc_import(
+     ],
  )
  
 -cc_import(
@@ -65,8 +65,8 @@ index f2d7002..0fb183f 100644
  
  licenses(["restricted"])  # NVIDIA proprietary license
  load(
-@@ -18,10 +19,13 @@ cc_import(
-     shared_library = "lib/libnvJitLink.so.%{libnvjitlink_version}",
+@@ -22,10 +23,13 @@ cc_import(
+     ],
  )
  
 -cc_import(
@@ -77,9 +77,9 @@ index f2d7002..0fb183f 100644
 +    # libnvJitLink_static.a calls into libnvptxcompiler_static.a, which NVIDIA
 +    # requires to be linked after it.
 +    deps = ["@cuda_nvcc//:nvptxcompiler"],
- )
- %{multiline_comment}
- cc_library(
+     tags = [
+         "cuda-only",
+         "gpu",
 diff --git a/gpu/cuda/build_templates/cuda_nvptxcompiler.BUILD.tpl b/gpu/cuda/build_templates/cuda_nvptxcompiler.BUILD.tpl
 index 9772d88..6863b33 100644
 --- a/gpu/cuda/build_templates/cuda_nvptxcompiler.BUILD.tpl
@@ -108,24 +108,24 @@ index 961860f..a3841fc 100644
  
  licenses(["restricted"])  # NVIDIA proprietary license
  load(
-@@ -29,7 +30,7 @@ cc_import(
-     static_library = "lib/libnvrtc-builtins_static.alt.a",
+@@ -41,7 +42,7 @@ cc_import(
+     ],
  )
  
 -cc_import(
 +cuda_static_import(
      name = "nvrtc_static",
      static_library = "lib/libnvrtc_static.a",
- )
-@@ -39,7 +40,7 @@ cc_import(
-     static_library = "lib/libnvrtc-builtins_static.a",
+     tags = [
+@@ -59,7 +60,7 @@ cc_import(
+     ],
  )
  
 -cc_import(
 +cuda_static_import(
      name = "nvrtc_static_alt",
      static_library = "lib/libnvrtc_static.alt.a",
- )
+     tags = [
 diff --git a/gpu/cuda/static_library.bzl b/gpu/cuda/static_library.bzl
 new file mode 100644
 index 0000000..e004290
