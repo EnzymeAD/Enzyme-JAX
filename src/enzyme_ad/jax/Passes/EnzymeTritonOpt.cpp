@@ -2746,9 +2746,13 @@ struct ReplayImmutableLoad : OpRewritePattern<memref::AllocOp> {
         return replay(rewriter, alloc, *tape, mapping, recipe);
       }
     }
-    // A one-bit mask derived from an immutable membership tile can
-    // use the same load and comparison on the matching reverse iteration.
-    if (!guarded && saved.getDefiningOp<arith::CmpFOp>()) {
+    // Rebuild a membership mask, or a tile centered on an invariant
+    // vector of per-row shifts, from a single immutable read. In the
+    // latter case replay before the exponential-cache rewrite can turn
+    // the difference into a tape of exponentials.
+    auto sub = saved.getDefiningOp<arith::SubFOp>();
+    if (!guarded && (saved.getDefiningOp<arith::CmpFOp>() ||
+                     (sub && forward.isDefinedOutsideOfLoop(sub.getRhs())))) {
       llvm::SetVector<Operation *> recipe;
       IRMapping mapping;
       unsigned loads = 0;
