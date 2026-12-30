@@ -9,6 +9,7 @@
 
 #if ENZYME_JAX_ENABLE_TRITON
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeTritonPatterns.h"
 #include "llvm/ADT/DenseMap.h"
@@ -55,13 +56,16 @@ struct Projection {
   };
   SmallVector<Node> nodes;
 
-  explicit Projection(Operation *firstStore) : insert(firstStore) {
-    for (auto load : insert->getBlock()->getOps<tt::LoadOp>()) {
-      if (insert->isBeforeInBlock(load))
+  explicit Projection(Operation *firstUse) : insert(firstUse) {
+    for (Operation &op : *insert->getBlock()) {
+      if (&op == insert)
         break;
-      if (!load.getIsVolatile()) {
-        inputs.try_emplace(load.getResult(), values.size());
-        values.push_back(load);
+      auto load = dyn_cast<tt::LoadOp>(op);
+      if (auto ext = dyn_cast<arith::ExtFOp>(op))
+        load = ext.getIn().getDefiningOp<tt::LoadOp>();
+      if (load && !load.getIsVolatile()) {
+        inputs.try_emplace(op.getResult(0), values.size());
+        values.push_back(op.getResult(0));
       }
     }
   }
@@ -264,7 +268,10 @@ struct Projection {
           product = arith::AddFOp::create(b, loc, sum, product);
         sum = product;
       }
-      store.getValueMutable().assign(sum);
+      if (auto cast = store.getValue().getDefiningOp<arith::TruncFOp>())
+        cast.getInMutable().assign(sum);
+      else
+        store.getValueMutable().assign(sum);
     }
   }
 };
@@ -292,17 +299,37 @@ void mlir::enzyme::shareTritonPolynomialProducts(tt::FuncOp fn,
   if (stores.size() < 2 || stores.size() > Projection::maxTerms)
     return;
   auto type = dyn_cast<RankedTensorType>(stores.front().getValue().getType());
-  if (!type ||
-      (!type.getElementType().isF32() && !type.getElementType().isF64()))
+  if (!type)
     return;
-
-  Projection projection(stores.front());
+  // Treat an explicit input extension and a single final rounding as
+  // boundaries. The projection itself must still compute in F32 or F64.
+  // Preserve the actual conversions, including the rounding mode.
+  auto elem = type.getElementType();
+  bool narrow = elem.isF16() || elem.isBF16();
+  if (!narrow && !elem.isF32() && !elem.isF64())
+    return;
+  Operation *insert = stores.front();
+  SmallVector<Value> outputsToFactor;
+  for (auto store : stores) {
+    Value value = store.getValue();
+    if (value.getType() != type)
+      return;
+    if (narrow) {
+      auto cast = value.getDefiningOp<arith::TruncFOp>();
+      if (!cast || !cast->hasOneUse() ||
+          !getElementTypeOrSelf(cast.getIn()).isF32())
+        return;
+      value = cast.getIn();
+      if (cast->isBeforeInBlock(insert))
+        insert = cast;
+    }
+    outputsToFactor.push_back(value);
+  }
+  Projection projection(insert);
   SmallVector<Polynomial> columns;
   unsigned degree = 0, count = 0, scales = 0;
-  for (auto store : stores) {
-    if (store.getValue().getType() != type)
-      return;
-    auto terms = projection.collect(store.getValue());
+  for (Value value : outputsToFactor) {
+    auto terms = projection.collect(value);
     if (!terms || count + terms->size() > Projection::maxTerms)
       return;
     count += terms->size();
