@@ -685,8 +685,7 @@ double sourceDramBytes(const LoopInfo &L, const Target &t) {
   unsigned m = L.kernels.size();
   SmallVector<double> footprint(m);
   for (unsigned j = 0; j < m; ++j)
-    footprint[j] = uniqueBytes(
-        L, t, [](unsigned, bool) { return true; }, j);
+    footprint[j] = uniqueBytes(L, t, [](unsigned, bool) { return true; }, j);
   SmallVector<std::optional<unsigned>> touched(L.bases.size());
   for (unsigned j = 0; j < m; ++j) {
     for (unsigned base = 0; base < L.bases.size(); ++base) {
@@ -742,8 +741,7 @@ Load kernelLoad(const LoopInfo &L, const Target &t, unsigned j) {
   Load w;
   w.l2Bytes = sourceL2Bytes(L, t, j);
   if (!stateFitsInL2(L, t))
-    w.dramBytes = uniqueBytes(
-        L, t, [](unsigned, bool) { return true; }, j);
+    w.dramBytes = uniqueBytes(L, t, [](unsigned, bool) { return true; }, j);
   w.inflight = std::numeric_limits<double>::infinity();
   addKernel(t, L.kernels[j], w);
   return w;

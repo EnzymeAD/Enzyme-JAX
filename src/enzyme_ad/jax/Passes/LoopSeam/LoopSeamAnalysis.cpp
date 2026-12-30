@@ -2038,8 +2038,8 @@ private:
       if (dialect == "gpu" || dialect == "nvvm" || dialect == "rocdl" ||
           dialect == "amdgpu" ||
           isa<LLVM::InlineAsmOp, LLVM::CallIntrinsicOp>(op)) {
-        fail("a kernel uses a target-dependent operation: " +
-             op->getName().getStringRef());
+        L.reject("a kernel uses a target-dependent operation: " +
+                 op->getName().getStringRef());
         return WalkResult::interrupt();
       }
       if (L.guarded && op->getNumRegions() == 0 &&
@@ -2047,8 +2047,8 @@ private:
           !isSpeculatable(op) &&
           op->getName().getStringRef() !=
               "llvm.intr.experimental.noalias.scope.decl") {
-        fail("a kernel uses an operation that cannot run speculatively: " +
-             op->getName().getStringRef());
+        L.reject("a kernel uses an operation that cannot run speculatively: " +
+                 op->getName().getStringRef());
         return WalkResult::interrupt();
       }
       return WalkResult::advance();

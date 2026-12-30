@@ -330,9 +330,10 @@ FailureOr<SmallVector<Value>> LoopEmitter::emitSpeculation(OpBuilder &b,
       int64_t span = spanOf(L, base);
       Value to = moved(fb, buffer, fa.mul(fill.getInductionVar(), fa.idx(span)),
                        devicePtr);
-      copy(fb,
-           enzymexla::Pointer2MemrefOp::create(fb, loc, deviceBytes(ctx), to),
-           bytesAt(fb, L.bases[base], L.byteRange[base].first), fa.idx(span));
+      Value dst =
+          enzymexla::Pointer2MemrefOp::create(fb, loc, deviceBytes(ctx), to);
+      Value src = bytesAt(fb, L.bases[base], L.byteRange[base].first);
+      copy(fb, dst, src, fa.idx(span));
     }
   }
 
@@ -448,10 +449,10 @@ FailureOr<SmallVector<Value>> LoopEmitter::emitSpeculation(OpBuilder &b,
   auto recordBack = [&](OpBuilder &x) {
     Arith xa{x, loc};
     Value last = xa.mul(xa.sub(band, xa.idx(1)), xa.idx(eb));
-    copy(x, bytesAt(x, L.bases[L.readbackBase], 0),
-         enzymexla::Pointer2MemrefOp::create(
-             x, loc, deviceBytes(ctx), moved(x, records, last, devicePtr)),
-         xa.idx(eb));
+    Value dst = bytesAt(x, L.bases[L.readbackBase], 0);
+    Value src = enzymexla::Pointer2MemrefOp::create(
+        x, loc, deviceBytes(ctx), moved(x, records, last, devicePtr));
+    copy(x, dst, src, xa.idx(eb));
   };
   auto wholeBand = [&](OpBuilder &x) -> LogicalResult {
     Arith xa{x, loc};
@@ -479,9 +480,10 @@ FailureOr<SmallVector<Value>> LoopEmitter::emitSpeculation(OpBuilder &b,
       int64_t span = spanOf(L, base);
       int64_t baseLo = L.byteRange[base].first;
       Value from = moved(x, buffer, xa.mul(last, xa.idx(span)), devicePtr);
-      copy(x, bytesAt(x, L.bases[base], baseLo),
-           enzymexla::Pointer2MemrefOp::create(x, loc, deviceBytes(ctx), from),
-           xa.idx(span));
+      Value dst = bytesAt(x, L.bases[base], baseLo);
+      Value src =
+          enzymexla::Pointer2MemrefOp::create(x, loc, deviceBytes(ctx), from);
+      copy(x, dst, src, xa.idx(span));
     }
   };
   auto skewed = [&](OpBuilder &x) -> LogicalResult {

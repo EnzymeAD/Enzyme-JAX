@@ -868,10 +868,10 @@ Value LoopEmitter::buildGuard(OpBuilder &b) {
         continue;
       auto [xlo, xhi] = L.byteRange[x];
       auto [ylo, yhi] = L.byteRange[y];
-      Value before =
-          a.cmp(arith::CmpIPredicate::ule, addr(x, xhi), addr(y, ylo));
-      Value after =
-          a.cmp(arith::CmpIPredicate::ule, addr(y, yhi), addr(x, xlo));
+      Value xEnd = addr(x, xhi);
+      Value before = a.cmp(arith::CmpIPredicate::ule, xEnd, addr(y, ylo));
+      Value yEnd = addr(y, yhi);
+      Value after = a.cmp(arith::CmpIPredicate::ule, yEnd, addr(x, xlo));
       guard = a.andi(guard, a.ori(before, after));
     }
   return guard;
@@ -1087,13 +1087,16 @@ Value LoopEmitter::runCost(OpBuilder &b, const RunCost &r) {
   Value inBands = a.mul(q, K);
   Value rest = a.sub(T, inBands);
   Value banded = a.cmp(arith::CmpIPredicate::ugt, q, a.idx(0));
-  Value total = arith::AddFOp::create(b, loc, num(r.fixedUs),
-                                      a.select(banded, num(r.setupUs), num(0)));
+  Value fixed = num(r.fixedUs);
+  Value setup = num(r.setupUs);
+  Value total =
+      arith::AddFOp::create(b, loc, fixed, a.select(banded, setup, num(0)));
+  Value bandSteps = real(inBands);
   total = arith::AddFOp::create(
-      b, loc, total,
-      arith::MulFOp::create(b, loc, real(inBands), num(r.bandUs)));
+      b, loc, total, arith::MulFOp::create(b, loc, bandSteps, num(r.bandUs)));
+  Value restSteps = real(rest);
   return arith::AddFOp::create(
-      b, loc, total, arith::MulFOp::create(b, loc, real(rest), num(r.restUs)));
+      b, loc, total, arith::MulFOp::create(b, loc, restSteps, num(r.restUs)));
 }
 
 LogicalResult mlir::enzyme::loopseam::emitAndReplace(

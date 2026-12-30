@@ -3592,8 +3592,8 @@ private:
   /// Run `obtain` only with a clear last-error state. Otherwise return zero.
   Value unlessPending(OpBuilder &b, Location loc, Type type,
                       function_ref<Value(OpBuilder &)> obtain) {
-    Value pending = LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::ne,
-                                         call(b, loc, "PeekAtLastError", {}),
+    Value last = call(b, loc, "PeekAtLastError", {});
+    Value pending = LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::ne, last,
                                          cst(b, loc, i32(), 0));
     return choose(
         b, loc, pending, type, [&](OpBuilder &x) { return null(x, loc, type); },
@@ -3695,15 +3695,16 @@ private:
     Value status =
         call(b, loc, "StreamGetCaptureInfo_v2",
              {op.getStream(), statusOut, none, none, depsOut, countOut});
-    Value active = LLVM::ICmpOp::create(
-        b, loc, LLVM::ICmpPredicate::eq,
-        LLVM::LoadOp::create(b, loc, i32(), statusOut), cst(b, loc, i32(), 1));
+    Value captureStatus = LLVM::LoadOp::create(b, loc, i32(), statusOut);
+    Value active = LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::eq,
+                                        captureStatus, cst(b, loc, i32(), 1));
     Value list = LLVM::LoadOp::create(b, loc, ptr, depsOut);
-    Value one = LLVM::ICmpOp::create(
-        b, loc, LLVM::ICmpPredicate::eq,
-        LLVM::LoadOp::create(b, loc, i64(), countOut), cst(b, loc, i64(), 1));
-    Value good = both(b, loc, both(b, loc, isZero(b, loc, status), active),
-                      both(b, loc, one, notNull(b, loc, list)));
+    Value count = LLVM::LoadOp::create(b, loc, i64(), countOut);
+    Value one = LLVM::ICmpOp::create(b, loc, LLVM::ICmpPredicate::eq, count,
+                                     cst(b, loc, i64(), 1));
+    Value capturing = both(b, loc, isZero(b, loc, status), active);
+    Value good =
+        both(b, loc, capturing, both(b, loc, one, notNull(b, loc, list)));
     Value from = LLVM::SelectOp::create(b, loc, good, list, nullCell);
     Value node = LLVM::LoadOp::create(b, loc, ptr, from);
     Value id = arith::IndexCastOp::create(b, loc, i64(), op.getId());
@@ -3769,8 +3770,8 @@ private:
                   when(z, loc, both(z, loc, built, lacking), [&](OpBuilder &w) {
                     call(w, loc, "GraphExecDestroy", {e});
                   });
-                  return LLVM::SelectOp::create(z, loc,
-                                                both(z, loc, built, all), e,
+                  Value complete = both(z, loc, built, all);
+                  return LLVM::SelectOp::create(z, loc, complete, e,
                                                 null(z, loc, ptr))
                       .getResult();
                 },

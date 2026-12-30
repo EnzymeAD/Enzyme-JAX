@@ -177,8 +177,9 @@ struct Realizer {
     seg.t0 = t;
     seg.t1 = t + 1;
     seg.name = (what + " " + Twine(t)).str();
-    reads(seg, bufAt(t), bufAt(t + 1), t, "its reads");
-    seg.writes.push_back({bufAt(t + 1), t + 1});
+    Buf cur = bufAt(t), other = bufAt(t + 1);
+    reads(seg, cur, other, t, "its reads");
+    seg.writes.push_back({other, t + 1});
     return seg;
   }
 
@@ -188,7 +189,8 @@ struct Realizer {
     seg.t0 = t0;
     seg.t1 = t0 + n;
     seg.name = (what + " [" + Twine(t0) + ", " + Twine(t0 + n) + ")").str();
-    reads(seg, bufAt(t0), bufAt(t0 + 1), t0, "its first iteration");
+    Buf cur = bufAt(t0), other = bufAt(t0 + 1);
+    reads(seg, cur, other, t0, "its first iteration");
     for (int64_t t = t0; t < t0 + n; ++t)
       seg.writes.push_back({bufAt(t + 1), t + 1});
     return seg;
