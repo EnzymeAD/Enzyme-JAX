@@ -36,6 +36,7 @@
 
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 
+#include "src/enzyme_ad/jax/Dialect/Canonicalizers.h"
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/APInt.h"
@@ -6353,24 +6354,27 @@ replaceAffineFuncWithStableHLOFunc(func::FuncOp oldFunc, func::FuncOp newFunc,
     auto user = dyn_cast<enzymexla::JITCallOp>(op);
 
     OpBuilder builder(user);
-    auto newCall = func::CallOp::create(
-        builder, rewriteLocation(user->getLoc(), strip_llvm_debuginfo), newFunc,
-        user->getOperands());
+    Location loc = rewriteLocation(user->getLoc(), strip_llvm_debuginfo);
 
-    auto operand_aliases = user.getOutputOperandAliases();
-    assert(operand_aliases.size() == user.getNumResults());
-
-    SmallVector<Value> replacements;
-    for (auto alias_attr : operand_aliases) {
-      auto alias = cast<mlir::stablehlo::OutputOperandAliasAttr>(alias_attr);
-      auto operandIndex = alias.getOperandIndex();
-      replacements.push_back(newCall.getResult(operandIndex));
+    SmallVector<Value> operands(user.getInputs());
+    // For each result, the argument of the function whose buffer it holds.
+    SmallVector<int64_t> argIndices = enzymexla::getAliasedInputIndices(
+        user.getOutputOperandAliases(), user.getNumResults());
+    for (auto [result, argIndex] :
+         llvm::zip_equal(user.getResults(), argIndices)) {
+      if (argIndex >= 0)
+        continue;
+      argIndex = operands.size();
+      // The contents of this buffer are unspecified on entry.
+      operands.push_back(stablehlo::ConstantOp::create(
+          builder, loc, result.getType(),
+          cast<ElementsAttr>(makeAttr(result.getType(), 0))));
     }
 
-    for (auto [oldRes, newRes] :
-         llvm::zip_equal(user->getResults(), replacements)) {
-      oldRes.replaceAllUsesWith(newRes);
-    }
+    auto newCall = func::CallOp::create(builder, loc, newFunc, operands);
+    for (auto [result, argIndex] :
+         llvm::zip_equal(user.getResults(), argIndices))
+      result.replaceAllUsesWith(newCall.getResult(argIndex));
 
     user->erase();
   }

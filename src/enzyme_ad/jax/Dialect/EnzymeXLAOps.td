@@ -184,6 +184,36 @@ def Memcpy2DOp : EnzymeXLA_Op<"memcpy2d"> {
 
 def JITCallOp: EnzymeXLA_Op<"jit_call", [DeclareOpInterfaceMethods<SymbolUserOpInterface>, DeclareOpInterfaceMethods<CallOpInterface>, DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "JIT Call operation";
+  let description = [{
+    Calls the function `fn` on the buffers holding the values of the inputs.
+
+    A result either aliases an input, through an entry of
+    `output_operand_aliases`, or has a buffer of its own. In the first case it
+    holds the contents of the buffer of that input when the function returns.
+    In the second case the function takes the buffer of the result as an
+    additional argument, whose contents are unspecified on entry.
+
+    The arguments of `fn` are thus the buffers of the inputs, followed by the
+    buffers of the results aliasing no input, both in order. Tokens have no
+    buffer and are not passed to `fn`.
+
+    `operand_layouts`, if present, holds one layout per input. A result
+    aliasing an input has the layout of that input. If some result aliases no
+    input, `result_layouts` must also be present and hold one layout per
+    result.
+
+    Example:
+
+    ```mlir
+    llvm.func @copy(%in: !llvm.ptr, %out: !llvm.ptr) {
+      %v = llvm.load %in : !llvm.ptr -> f32
+      llvm.store %v, %out : f32, !llvm.ptr
+      llvm.return
+    }
+
+    %r = enzymexla.jit_call @copy (%a) : (tensor<f32>) -> tensor<f32>
+    ```
+  }];
 
   let arguments = (ins
     SymbolRefAttr:$fn,
@@ -194,7 +224,8 @@ def JITCallOp: EnzymeXLA_Op<"jit_call", [DeclareOpInterfaceMethods<SymbolUserOpI
     OptionalAttr<DictArrayAttr>:$res_attrs,
     DefaultValuedOptionalAttr<
         ArrayAttr, "{}">:$output_operand_aliases,
-    OptionalAttr<UnitAttr>:$xla_side_effect_free
+    OptionalAttr<UnitAttr>:$xla_side_effect_free,
+    OptionalAttr<ArrayAttr>:$result_layouts
   );
 
   let results = (outs Variadic<AnyType>);
@@ -202,6 +233,28 @@ def JITCallOp: EnzymeXLA_Op<"jit_call", [DeclareOpInterfaceMethods<SymbolUserOpI
   let assemblyFormat = [{
     $fn ` ` `(` $inputs `)` prop-dict attr-dict `:` functional-type($inputs, results)
   }];
+
+  // Builders of calls without result_layouts.
+  let builders = [
+    OpBuilder<(ins "TypeRange":$resultTypes, "SymbolRefAttr":$fn,
+      "ValueRange":$inputs, "StringAttr":$backend_config,
+      "Attribute":$operand_layouts, "ArrayAttr":$arg_attrs,
+      "ArrayAttr":$res_attrs, "ArrayAttr":$output_operand_aliases,
+      "UnitAttr":$xla_side_effect_free), [{
+      build($_builder, $_state, resultTypes, fn, inputs, backend_config,
+            operand_layouts, arg_attrs, res_attrs, output_operand_aliases,
+            xla_side_effect_free, /*result_layouts=*/ArrayAttr());
+    }]>,
+    OpBuilder<(ins "TypeRange":$resultTypes, "SymbolRefAttr":$fn,
+      "ValueRange":$inputs, "StringRef":$backend_config,
+      "Attribute":$operand_layouts, "ArrayAttr":$arg_attrs,
+      "ArrayAttr":$res_attrs, "ArrayAttr":$output_operand_aliases,
+      "UnitAttr":$xla_side_effect_free), [{
+      build($_builder, $_state, resultTypes, fn, inputs, backend_config,
+            operand_layouts, arg_attrs, res_attrs, output_operand_aliases,
+            xla_side_effect_free, /*result_layouts=*/ArrayAttr());
+    }]>
+  ];
 
   let hasVerifier = 1;
   let hasCanonicalizer = 1;
@@ -222,12 +275,17 @@ def JITRegionOp : EnzymeXLA_Op<"jit_region", [
     may read and write these buffers freely: the input tensors are values and
     are never modified.
 
-    Each result holds the contents of one of the buffers when the block exits,
-    and has the type of the corresponding input. As for `jit_call`, every
-    result maps to an input through an entry of `output_operand_aliases`: the
-    result `output_tuple_indices[0]` (or the only result, with empty
+    Each result holds the contents of one of the buffers when the block exits.
+    As for `jit_call`, an entry of `output_operand_aliases` maps a result to an
+    input: the result `output_tuple_indices[0]` (or the only result, with empty
     `output_tuple_indices`) is read from the buffer of the input
-    `operand_index`. The buffer of an input is read by at most one result.
+    `operand_index`, and has the type of that input. The buffer of an input is
+    read by at most one result. A result without an entry is read from a buffer
+    of its own, whose contents are unspecified on entry. The arguments of the
+    block are the buffers of the inputs, followed by those of these results, in
+    order.
+
+    `operand_layouts` and `result_layouts` are those of `jit_call`.
 
     `operand_attrs` and `result_attrs`, if present, hold one dictionary of
     attributes per input and per result respectively. `arg_attrs`, if present,
@@ -256,6 +314,13 @@ def JITRegionOp : EnzymeXLA_Op<"jit_region", [
       ...
       "enzymexla.jit_region_yield"() : () -> ()
     }) : (tensor<4xf32>, tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>)
+
+    // The result has its own buffer %mr.
+    %s = "enzymexla.jit_region"(%a) ({
+    ^bb0(%ma: memref<4xf32, 1>, %mr: memref<2xf64, 1>):
+      ...
+      "enzymexla.jit_region_yield"() : () -> ()
+    }) : (tensor<4xf32>) -> tensor<2xf64>
     ```
   }];
 
@@ -267,7 +332,8 @@ def JITRegionOp : EnzymeXLA_Op<"jit_region", [
     OptionalAttr<DictArrayAttr>:$result_attrs,
     DefaultValuedOptionalAttr<
         ArrayAttr, "{}">:$output_operand_aliases,
-    OptionalAttr<UnitAttr>:$xla_side_effect_free
+    OptionalAttr<UnitAttr>:$xla_side_effect_free,
+    OptionalAttr<ArrayAttr>:$result_layouts
   );
   let results = (outs Variadic<HLO_Tensor>);
   let regions = (region SizedRegion<1>:$body);
@@ -275,15 +341,15 @@ def JITRegionOp : EnzymeXLA_Op<"jit_region", [
   let extraClassDeclaration = [{
     Block *getBodyBlock() { return &getBody().front(); }
 
-    // The index of the input whose buffer the result `resultIndex` is read
-    // from.
-    unsigned getAliasedInputIndex(unsigned resultIndex);
+    // The number of the block argument the result `resultIndex` is read from.
+    unsigned getBufferIndex(unsigned resultIndex);
 
-    // The result read from the buffer of the input `inputIndex`, if any.
-    OpResult getAliasingResult(unsigned inputIndex);
+    // The result read from the block argument `bufferIndex`, if any.
+    OpResult getBufferResult(unsigned bufferIndex);
 
     // The output_operand_aliases of a jit_region whose result `i` is read
-    // from the buffer of the input `inputIndices[i]`.
+    // from the buffer of the input `inputIndices[i]`, or from a buffer of its
+    // own if it is negative.
     static ArrayAttr buildOutputOperandAliases(MLIRContext *context,
                                                ArrayRef<int64_t> inputIndices);
   }];

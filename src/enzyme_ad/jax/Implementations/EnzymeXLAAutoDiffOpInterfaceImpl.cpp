@@ -464,19 +464,26 @@ struct JITRegionOpInterfaceReverse
     return active;
   }
 
-  // The layout of the input `i` of a jit_region, or null if it has no
+  // The layout of the buffer `i` of a jit_region, or null if it has no
   // operand_layouts.
-  static Attribute getInputLayout(JITRegionOp region, unsigned i) {
+  static Attribute getBufferLayout(JITRegionOp region, unsigned i) {
     auto layouts = dyn_cast_or_null<ArrayAttr>(region.getOperandLayoutsAttr());
-    return layouts ? layouts[i] : nullptr;
+    if (!layouts)
+      return nullptr;
+    if (i < region.getInputs().size())
+      return layouts[i];
+    return region
+        .getResultLayoutsAttr()[region.getBufferResult(i).getResultNumber()];
   }
 
-  // The output_operand_aliases of a jit_region with `numInputs` inputs whose
-  // result `i` is read from the buffer of the input `i`.
-  static ArrayAttr getOneResultPerInputAliases(MLIRContext *context,
-                                               unsigned numInputs) {
-    return JITRegionOp::buildOutputOperandAliases(
-        context, llvm::to_vector(llvm::seq<int64_t>(0, numInputs)));
+  // The output_operand_aliases of a jit_region with one result per buffer,
+  // `numInputs` of which are those of its inputs.
+  static ArrayAttr getOneResultPerBufferAliases(MLIRContext *context,
+                                                unsigned numInputs,
+                                                unsigned numBuffers) {
+    auto inputs = llvm::to_vector(llvm::seq<int64_t>(0, numInputs));
+    inputs.resize(numBuffers, -1);
+    return JITRegionOp::buildOutputOperandAliases(context, inputs);
   }
 
   // Forwards the caches of `shadow`, a value of the augmented body `fwdBody`,
@@ -536,7 +543,7 @@ struct JITRegionOpInterfaceReverse
     Block *oBB = region.getBodyBlock();
 
     for (BlockArgument arg : oBB->getArguments()) {
-      OpResult result = region.getAliasingResult(arg.getArgNumber());
+      OpResult result = region.getBufferResult(arg.getArgNumber());
       if (result && !gutils->isConstantValue(result) &&
           gutils->isConstantValue(arg))
         return region.emitError()
@@ -550,15 +557,18 @@ struct JITRegionOpInterfaceReverse
     SmallVector<Type> shadowTypes;
     SmallVector<Location> shadowLocs;
     for (BlockArgument arg : activeBuffers) {
-      OpResult result = region.getAliasingResult(arg.getArgNumber());
+      unsigned buffer = arg.getArgNumber();
+      OpResult result = region.getBufferResult(buffer);
       Value seed;
       if (result && !gutils->isConstantValue(result)) {
         seed = gutils->diffe(result, builder);
         gutils->zeroDiffe(result, builder);
       } else {
-        seed = cast<AutoDiffTypeInterface>(
-                   region.getInputs()[arg.getArgNumber()].getType())
-                   .createNullValue(builder, region.getLoc());
+        Type type = buffer < region.getInputs().size()
+                        ? region.getInputs()[buffer].getType()
+                        : result.getType();
+        seed = cast<AutoDiffTypeInterface>(type).createNullValue(
+            builder, region.getLoc());
       }
       seeds.push_back(seed);
       shadowTypes.push_back(gutils->getShadowType(arg.getType()));
@@ -566,9 +576,9 @@ struct JITRegionOpInterfaceReverse
     }
 
     NamedAttrList revAttrs;
-    revAttrs.set(
-        region.getOutputOperandAliasesAttrName(),
-        getOneResultPerInputAliases(builder.getContext(), seeds.size()));
+    revAttrs.set(region.getOutputOperandAliasesAttrName(),
+                 getOneResultPerBufferAliases(builder.getContext(),
+                                              seeds.size(), seeds.size()));
     auto revRegion =
         JITRegionOp::create(builder, region.getLoc(),
                             ValueRange(seeds).getTypes(), seeds, revAttrs);
@@ -576,7 +586,7 @@ struct JITRegionOpInterfaceReverse
     if (region.getOperandLayoutsAttr()) {
       SmallVector<Attribute> layouts;
       for (BlockArgument arg : activeBuffers)
-        layouts.push_back(getInputLayout(region, arg.getArgNumber()));
+        layouts.push_back(getBufferLayout(region, arg.getArgNumber()));
       revRegion.setOperandLayoutsAttr(builder.getArrayAttr(layouts));
     }
     // Like the primal region, it only writes the buffers it is given.
@@ -623,9 +633,11 @@ struct JITRegionOpInterfaceReverse
     }
 
     // The final contents of a shadow are the adjoint of the input the primal
-    // buffer was initialized from.
+    // buffer was initialized from, if any.
     for (auto [arg, gradient] :
          llvm::zip_equal(activeBuffers, revRegion.getResults())) {
+      if (arg.getArgNumber() >= region.getInputs().size())
+        continue;
       Value input = region.getInputs()[arg.getArgNumber()];
       if (!gutils->isConstantValue(input))
         gutils->addToDiffe(input, gradient, builder);
@@ -734,7 +746,8 @@ struct JITRegionOpEnzymeOpsRemover
   static SmallVector<Attribute> getInputLayouts(JITRegionOp region) {
     SmallVector<Attribute> layouts;
     for (unsigned i = 0, e = region.getInputs().size(); i < e; ++i)
-      layouts.push_back(JITRegionOpInterfaceReverse::getInputLayout(region, i));
+      layouts.push_back(
+          JITRegionOpInterfaceReverse::getBufferLayout(region, i));
     return layouts;
   }
 
@@ -742,23 +755,54 @@ struct JITRegionOpEnzymeOpsRemover
   // result `result` of the original region.
   static OpResult getRebuiltResult(JITRegionOp rebuilt, OpResult result) {
     auto region = cast<JITRegionOp>(result.getOwner());
-    return rebuilt->getResult(
-        region.getAliasedInputIndex(result.getResultNumber()));
+    return rebuilt->getResult(getRebuiltBufferIndex(
+        region, rebuilt.getInputs().size(), result.getResultNumber()));
+  }
+
+  // The index of the buffer the result `resultIndex` of `region` is read from
+  // once `region` is rebuilt with `numInputs` inputs.
+  static unsigned getRebuiltBufferIndex(JITRegionOp region, unsigned numInputs,
+                                        unsigned resultIndex) {
+    unsigned index = region.getBufferIndex(resultIndex);
+    unsigned oldNumInputs = region.getInputs().size();
+    return index < oldNumInputs ? index : index - oldNumInputs + numInputs;
   }
 
   // Rebuilds `region` with the inputs `inputs`, the inputs of `region` followed
-  // by new ones, and one result per input.
-  static JITRegionOp rebuildJITRegion(RewriterBase &rewriter,
-                                      JITRegionOp region, ValueRange inputs,
-                                      ArrayRef<Attribute> layouts) {
+  // by new ones, and one result per buffer. The results of types
+  // `newResultTypes` are new and alias no input. The body of `region` must
+  // already have the buffers of the new inputs and results. The layouts are
+  // only used if `region` has operand_layouts.
+  static JITRegionOp
+  rebuildJITRegion(RewriterBase &rewriter, JITRegionOp region,
+                   ValueRange inputs, ArrayRef<Attribute> layouts,
+                   TypeRange newResultTypes = {},
+                   ArrayRef<Attribute> newResultLayouts = {}) {
+    unsigned oldNumInputs = region.getInputs().size();
+    SmallVector<Type> resultTypes(inputs.getTypes());
+    for (OpResult result : region.getResults())
+      if (region.getBufferIndex(result.getResultNumber()) >= oldNumInputs)
+        resultTypes.push_back(result.getType());
+    llvm::append_range(resultTypes, newResultTypes);
+
     NamedAttrList attrs(region->getAttrDictionary());
     attrs.set(region.getOutputOperandAliasesAttrName(),
-              JITRegionOpInterfaceReverse::getOneResultPerInputAliases(
-                  rewriter.getContext(), inputs.size()));
+              JITRegionOpInterfaceReverse::getOneResultPerBufferAliases(
+                  rewriter.getContext(), inputs.size(), resultTypes.size()));
     if (region.getOperandLayoutsAttr()) {
       assert(layouts.size() == inputs.size() && "expected a layout per input");
       attrs.set(region.getOperandLayoutsAttrName(),
                 rewriter.getArrayAttr(layouts));
+    }
+    if (region.getOperandLayoutsAttr() && resultTypes.size() != inputs.size()) {
+      SmallVector<Attribute> resultLayouts(layouts);
+      for (OpResult result : region.getResults())
+        if (region.getBufferIndex(result.getResultNumber()) >= oldNumInputs)
+          resultLayouts.push_back(
+              region.getResultLayoutsAttr()[result.getResultNumber()]);
+      llvm::append_range(resultLayouts, newResultLayouts);
+      attrs.set(region.getResultLayoutsAttrName(),
+                rewriter.getArrayAttr(resultLayouts));
     }
     // The new inputs, and the results read from buffers no result of `region`
     // was read from, have no attributes.
@@ -771,19 +815,22 @@ struct JITRegionOpEnzymeOpsRemover
     }
     if (ArrayAttr argAttrs = region.getArgAttrsAttr()) {
       SmallVector<Attribute> newAttrs(argAttrs.getValue());
-      newAttrs.resize(inputs.size(), empty);
+      newAttrs.insert(newAttrs.begin() + oldNumInputs,
+                      inputs.size() - oldNumInputs, empty);
+      newAttrs.resize(resultTypes.size(), empty);
       attrs.set(region.getArgAttrsAttrName(), rewriter.getArrayAttr(newAttrs));
     }
     if (ArrayAttr resultAttrs = region.getResultAttrsAttr()) {
-      SmallVector<Attribute> newAttrs(inputs.size(), empty);
+      SmallVector<Attribute> newAttrs(resultTypes.size(), empty);
       for (OpResult result : region.getResults())
-        newAttrs[region.getAliasedInputIndex(result.getResultNumber())] =
+        newAttrs[getRebuiltBufferIndex(region, inputs.size(),
+                                       result.getResultNumber())] =
             resultAttrs[result.getResultNumber()];
       attrs.set(region.getResultAttrsAttrName(),
                 rewriter.getArrayAttr(newAttrs));
     }
-    auto newRegion = JITRegionOp::create(rewriter, region.getLoc(),
-                                         inputs.getTypes(), inputs, attrs);
+    auto newRegion = JITRegionOp::create(rewriter, region.getLoc(), resultTypes,
+                                         inputs, attrs);
     rewriter.inlineRegionBefore(region.getBody(), newRegion.getBody(),
                                 newRegion.getBody().end());
     return newRegion;
@@ -885,15 +932,15 @@ struct JITRegionOpEnzymeOpsRemover
 
   // A buffer does not outlive the jit_region it lives in, so a cache of a
   // buffer pushed in the augmented region and popped in the reverse one is
-  // carried between the two as a tensor, the buffer becoming a new buffer of
-  // both regions:
+  // carried between the two as a tensor, the buffer becoming that of a new
+  // result of the augmented region and of a new input of the reverse one:
   //
   //   jit_region(%x) { ^bb0(%m): %b = memref.alloc(); push(%c, %b) }
   //   jit_region(%dr) { ^bb0(%dm): %b = pop(%c); use(%b) }
   //
   // becomes
   //
-  //   %r:2 = jit_region(%x, %zero) { ^bb0(%m, %b): }
+  //   %r:2 = jit_region(%x) { ^bb0(%m, %b): }
   //   push(%c', %r#1)
   //   %t = pop(%c')
   //   jit_region(%dr, %t) { ^bb0(%dm, %b): use(%b) }
@@ -930,10 +977,10 @@ struct JITRegionOpEnzymeOpsRemover
 
     // The buffer of the augmented region holding each cached buffer, and
     // where it was pushed.
-    SmallVector<unsigned> fwdBuffers;
+    SmallVector<BlockArgument> fwdBuffers;
     SmallVector<Location> pushLocs;
-    SmallVector<Value> fwdInputs(fwd.getInputs());
-    SmallVector<Attribute> fwdLayouts = getInputLayouts(fwd);
+    SmallVector<Type> newResultTypes;
+    SmallVector<Attribute> newResultLayouts;
     for (CacheInfo info : bufferCaches) {
       Value buffer = info.pushedValue();
       Location loc = buffer.getLoc();
@@ -942,23 +989,18 @@ struct JITRegionOpEnzymeOpsRemover
 
       // A buffer of the region is already read by its result.
       if (auto arg = dyn_cast<BlockArgument>(buffer)) {
-        fwdBuffers.push_back(arg.getArgNumber());
+        fwdBuffers.push_back(arg);
         continue;
       }
 
-      fwdBuffers.push_back(fwdInputs.size());
       MemRefType carriedType =
           getCarriedType(cast<MemRefType>(buffer.getType()));
       auto tensorType = RankedTensorType::get(carriedType.getShape(),
                                               carriedType.getElementType());
-      {
-        OpBuilder::InsertionGuard guard(rewriter);
-        rewriter.setInsertionPoint(fwd);
-        fwdInputs.push_back(cast<AutoDiffTypeInterface>(tensorType)
-                                .createNullValue(rewriter, loc));
-      }
-      fwdLayouts.push_back(getDefaultLayout(rewriter, tensorType));
+      newResultTypes.push_back(tensorType);
+      newResultLayouts.push_back(getDefaultLayout(rewriter, tensorType));
       BlockArgument arg = body->addArgument(carriedType, loc);
+      fwdBuffers.push_back(arg);
 
       // An allocation of the region becomes the new buffer; any other buffer
       // is copied to it once the region is done with it.
@@ -979,7 +1021,9 @@ struct JITRegionOpEnzymeOpsRemover
     }
 
     rewriter.setInsertionPoint(fwd);
-    JITRegionOp newFwd = rebuildJITRegion(rewriter, fwd, fwdInputs, fwdLayouts);
+    JITRegionOp newFwd =
+        rebuildJITRegion(rewriter, fwd, fwd.getInputs(), getInputLayouts(fwd),
+                         newResultTypes, newResultLayouts);
     for (OpResult result : fwd.getResults())
       rewriter.replaceAllUsesWith(result, getRebuiltResult(newFwd, result));
     rewriter.eraseOp(fwd);
@@ -988,9 +1032,9 @@ struct JITRegionOpEnzymeOpsRemover
     // before the reverse one is entered, in the opposite order.
     SmallVector<Value> inits;
     rewriter.setInsertionPointAfter(newFwd);
-    for (auto [info, index, loc] :
+    for (auto [info, buffer, loc] :
          llvm::zip_equal(bufferCaches, fwdBuffers, pushLocs)) {
-      Value tensor = newFwd->getResult(index);
+      Value tensor = newFwd->getResult(buffer.getArgNumber());
       enzyme::InitOp init;
       {
         OpBuilder::InsertionGuard guard(rewriter);

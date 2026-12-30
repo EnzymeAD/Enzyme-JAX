@@ -69,6 +69,8 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Support/raw_sha1_ostream.h"
 
+#include <map>
+
 #define DEBUG_TYPE "lower-jit"
 
 namespace mlir {
@@ -126,6 +128,8 @@ gpu::ObjectAttr getSelectedObject(gpu::BinaryOp op) {
 
 // Entry point of a jitted call: `run(buffers)`, or `run(buffers, stream)` when
 // the call needs the stream it is executed on (see `enzymexla.get_stream`).
+// `buffers` holds the address of the buffer of every operand of the custom
+// call followed by that of every result, null for tokens.
 struct CallInfo {
   void (*run)(void *, void *);
 };
@@ -352,9 +356,12 @@ static LogicalResult replaceGetStreamOpsWithStreamArg(mlir::ModuleOp submod) {
   return success();
 }
 
+// Compiles an entry point calling `op`, whose argument `i` is the buffer
+// `bufferIndices[i]` of those passed to the entry point.
 CallInfo CompileCall(SymbolTableCollection &symbolTable, mlir::Location loc,
-                     FunctionOpInterface op, bool jit, bool returnPtr,
-                     bool dump_final_module, bool &usesStream) {
+                     FunctionOpInterface op, ArrayRef<int32_t> bufferIndices,
+                     bool jit, bool returnPtr, bool dump_final_module,
+                     bool &usesStream) {
   if (!isa<LLVM::LLVMFuncOp>(op)) {
     op.emitError("jitted function must be lowered to llvm.func (e.g. by "
                  "convert-polygeist-to-llvm) before lower-jit");
@@ -474,8 +481,9 @@ CallInfo CompileCall(SymbolTableCollection &symbolTable, mlir::Location loc,
   mlir::Value buffers = entryBlock.getArgument(0);
 
   SmallVector<mlir::Value> arguments;
-  for (auto arg : op.getArguments()) {
-    LLVM::GEPArg args[1] = {arg.getArgNumber()};
+  for (auto [arg, bufferIndex] :
+       llvm::zip_equal(op.getArguments(), bufferIndices)) {
+    LLVM::GEPArg args[1] = {bufferIndex};
     auto gep = LLVM::GEPOp::create(
         builder, loc, ptrty, ptrty, buffers, args,
         mlir::LLVM::GEPNoWrapFlags(mlir::LLVM::GEPNoWrapFlags::inbounds));
@@ -631,13 +639,15 @@ struct LowerJITPass
     symbolTable.getSymbolTable(getOperation());
 
     SetVector<FunctionOpInterface> callees;
-    // Calls to the same function share their compiled entry point: compile
-    // each callee once per invocation rather than once per call site.
+    // Calls to the same function with the same buffer indices share their
+    // compiled entry point: compile it once per invocation rather than once per
+    // call site.
     struct CompiledCallee {
       CallInfo info;
       bool usesStream;
     };
-    DenseMap<Operation *, CompiledCallee> compiledCallees;
+    std::map<std::pair<Operation *, SmallVector<int32_t>>, CompiledCallee>
+        compiledCallees;
     bool failed = false;
     getOperation()->walk([&](JITCallOp op) {
       mlir::ArrayAttr operand_layouts =
@@ -645,8 +655,8 @@ struct LowerJITPass
               ? cast<mlir::ArrayAttr>(*op.getOperandLayouts())
               : nullptr;
       mlir::ArrayAttr output_operand_aliases = op.getOutputOperandAliases();
-      mlir::ArrayAttr result_layouts = nullptr;
-      if (operand_layouts) {
+      mlir::ArrayAttr result_layouts = op.getResultLayoutsAttr();
+      if (operand_layouts && !result_layouts) {
         result_layouts = getAliasedResultLayouts(op, operand_layouts,
                                                  output_operand_aliases);
         if (!result_layouts) {
@@ -657,13 +667,17 @@ struct LowerJITPass
 
       auto *symbolOp = symbolTable.lookupNearestSymbolFrom(op, op.getFnAttr());
       auto fn = cast<FunctionOpInterface>(symbolOp);
-      size_t numBufferOperands =
-          llvm::count_if(op.getInputs(), [](Value input) {
-            return !isa<stablehlo::TokenType>(input.getType());
-          });
-      if (fn.getArguments().size() != numBufferOperands) {
-        op->emitError() << "JITCallOp had " << numBufferOperands
-                        << " buffer operands whereas called fn requires "
+      SmallVector<int32_t> bufferIndices;
+      for (auto [i, input] : llvm::enumerate(op.getInputs()))
+        if (!isa<stablehlo::TokenType>(input.getType()))
+          bufferIndices.push_back(i);
+      SmallVector<Value> buffers = getCalleeBuffers(op);
+      for (Value buffer : ArrayRef(buffers).drop_front(bufferIndices.size()))
+        bufferIndices.push_back(op.getInputs().size() +
+                                cast<OpResult>(buffer).getResultNumber());
+      if (fn.getArguments().size() != bufferIndices.size()) {
+        op->emitError() << "JITCallOp had " << bufferIndices.size()
+                        << " buffers whereas called fn requires "
                         << fn.getArguments().size() << "\n";
         failed = true;
         return;
@@ -678,11 +692,12 @@ struct LowerJITPass
         hasReturn = !fnty.getResults().empty();
       }
 
-      auto [it, inserted] = compiledCallees.try_emplace(fn, CompiledCallee{});
+      auto [it, inserted] = compiledCallees.try_emplace(
+          {fn.getOperation(), bufferIndices}, CompiledCallee{});
       if (inserted)
         it->second.info =
-            CompileCall(symbolTable, op.getLoc(), fn, jit, hasReturn,
-                        dump_final_module, it->second.usesStream);
+            CompileCall(symbolTable, op.getLoc(), fn, bufferIndices, jit,
+                        hasReturn, dump_final_module, it->second.usesStream);
       CallInfo cdata = it->second.info;
       bool usesStream = it->second.usesStream;
 

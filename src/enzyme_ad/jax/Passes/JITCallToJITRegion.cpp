@@ -75,8 +75,15 @@ struct JITCallToJITRegionPass
         tables.lookupNearestSymbolFrom(call, call.getFnAttr()));
     if (!fn || fn.isExternal() || !llvm::hasSingleElement(fn.getFunctionBody()))
       return nullptr;
+    SmallVector<Value> buffers = enzymexla::getCalleeBuffers(call);
     if (!call.getBackendConfig().empty() || !fn.getResultTypes().empty() ||
-        fn.getNumArguments() != call.getInputs().size())
+        fn.getNumArguments() != buffers.size())
+      return nullptr;
+    // A jit_region has no tokens.
+    if (llvm::any_of(llvm::concat<const Type>(
+                         SmallVector<Type>(call.getInputs().getTypes()),
+                         SmallVector<Type>(call.getResultTypes())),
+                     llvm::IsaPred<stablehlo::TokenType>))
       return nullptr;
 
     Operation *terminator = fn.getFunctionBody().front().getTerminator();
@@ -84,17 +91,13 @@ struct JITCallToJITRegionPass
         terminator->getNumOperands() != 0)
       return nullptr;
 
-    for (auto [input, arg] :
-         llvm::zip_equal(call.getInputs(), fn.getArgumentTypes()))
-      if (!getBufferType(input.getType(), arg))
+    for (auto [buffer, arg] : llvm::zip_equal(buffers, fn.getArgumentTypes()))
+      if (!getBufferType(buffer.getType(), arg))
         return nullptr;
 
-    // Each result is read from the buffer of a distinct input.
-    ArrayAttr aliases = call.getOutputOperandAliases();
-    if (aliases.size() != call.getNumResults())
-      return nullptr;
+    // Each result is read from a distinct buffer.
     llvm::SmallDenseSet<int64_t> aliased;
-    for (Attribute attr : aliases) {
+    for (Attribute attr : call.getOutputOperandAliases()) {
       auto alias = dyn_cast<stablehlo::OutputOperandAliasAttr>(attr);
       if (!alias || !alias.getOperandTupleIndices().empty() ||
           !aliased.insert(alias.getOperandIndex()).second)
@@ -105,9 +108,9 @@ struct JITCallToJITRegionPass
 
   static void inlineJITCall(enzymexla::JITCallOp call, FunctionOpInterface fn) {
     SmallVector<Type> bufferTypes;
-    for (auto [input, arg] :
-         llvm::zip_equal(call.getInputs(), fn.getArgumentTypes()))
-      bufferTypes.push_back(getBufferType(input.getType(), arg));
+    for (auto [buffer, arg] : llvm::zip_equal(enzymexla::getCalleeBuffers(call),
+                                              fn.getArgumentTypes()))
+      bufferTypes.push_back(getBufferType(buffer.getType(), arg));
 
     OpBuilder builder(call);
     auto region = enzymexla::JITRegionOp::create(
@@ -115,6 +118,8 @@ struct JITCallToJITRegionPass
     region.setOutputOperandAliasesAttr(call.getOutputOperandAliases());
     if (Attribute layouts = call.getOperandLayoutsAttr())
       region.setOperandLayoutsAttr(layouts);
+    if (ArrayAttr layouts = call.getResultLayoutsAttr())
+      region.setResultLayoutsAttr(layouts);
     if (ArrayAttr argAttrs = call.getArgAttrsAttr())
       region.setOperandAttrsAttr(argAttrs);
     // The arguments of the callee become the block arguments of the region.

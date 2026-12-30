@@ -34,7 +34,7 @@ template <> struct CallInfo<true> {
 
 template <bool withError>
 static ffi::Error execute(std::string_view attr, ffi::RemainingArgs args,
-                          ffi::RemainingRets) {
+                          ffi::RemainingRets rets) {
   // `attr` holds the raw bytes of the CallInfo built by lower-jit.
   if (attr.size() != sizeof(CallInfo<withError>))
     return ffi::Error::InvalidArgument(
@@ -42,14 +42,22 @@ static ffi::Error execute(std::string_view attr, ffi::RemainingArgs args,
   CallInfo<withError> cinfo;
   std::memcpy(&cinfo, attr.data(), sizeof(cinfo));
 
-  // Results alias operands, so the jitted function only takes the operands.
+  // The jitted entry point picks the buffers it needs by index, so the results
+  // aliasing an operand are passed as well.
   size_t numargs = args.size();
-  const void *ptrs[numargs];
+  size_t numrets = rets.size();
+  const void *ptrs[numargs + numrets];
   for (size_t i = 0; i < numargs; i++) {
     auto buf = args.get<ffi::AnyBuffer>(i);
     if (!buf.has_value())
       return buf.error();
     ptrs[i] = buf->untyped_data();
+  }
+  for (size_t i = 0; i < numrets; i++) {
+    auto buf = rets.get<ffi::AnyBuffer>(i);
+    if (!buf.has_value())
+      return buf.error();
+    ptrs[numargs + i] = (*buf)->untyped_data();
   }
 
   if constexpr (withError) {
