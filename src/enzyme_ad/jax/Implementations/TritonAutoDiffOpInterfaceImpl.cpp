@@ -708,13 +708,14 @@ struct MemoryRev : ReverseAutoDiffOpInterface::ExternalModel<
         }
         if (clear) {
           auto store = triton::StoreOp::create(b, loc, ptr, z, mask);
-          // Several pointer paths can be disjoint once the launch is known.
+          // The caller can discard the final shadow while preserving
+          // the primal, e.g. for a saved output. Tag only the reverse
+          // clear. A later launch-wide proof checks for live readers.
           auto base = dyn_cast<BlockArgument>(
               triton_detail::pointerRoot(orig->getOperand(0)));
           if (base &&
               base.getOwner() == &g->oldFunc.getFunctionBody().front() &&
               g->mode == DerivativeMode::ReverseModeCombined &&
-              g->primalStoreElidable(base) &&
               base.getArgNumber() < g->deadShadowArgs.size() &&
               g->deadShadowArgs[base.getArgNumber()]) {
             store->setAttr(triton_detail::deadSeedClear, b.getUnitAttr());

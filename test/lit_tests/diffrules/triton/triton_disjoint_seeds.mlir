@@ -4,6 +4,24 @@
 // RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=halves outfn=rev argTys=enzyme_dupnoneed,enzyme_active,enzyme_const mode=ReverseModeCombined dead-shadow-args=0" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt="function=rev gradient-args=1 gradient-grid=2,1,1 gradient-constants=3,8" | FileCheck %s --check-prefix=KEEP
 // RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=halves outfn=rev argTys=enzyme_dupnoneed,enzyme_active,enzyme_const mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt="function=rev gradient-args=1 gradient-grid=2,1,1 gradient-constants=3,4" | FileCheck %s --check-prefix=KEEP
 
+// Saved output columns keep their primal data. The separate final
+// shadow must still be dead and the read addresses disjoint.
+// RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=halves outfn=rev argTys=enzyme_dup,enzyme_active,enzyme_const mode=ReverseModeCombined dead-shadow-args=0" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt="function=rev noalias-args=0 saved-output-args=0 gradient-args=1 gradient-grid=2,1,1 gradient-constants=3,4" | FileCheck %s --check-prefix=DISJOINT
+// RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=halves outfn=rev argTys=enzyme_dup,enzyme_active,enzyme_const mode=ReverseModeCombined dead-shadow-args=0" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt="function=rev noalias-args=0 saved-output-args=0 gradient-args=1 gradient-grid=2,1,1 gradient-constants=3,2" | FileCheck %s --check-prefix=KEEP
+// RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=halves outfn=rev argTys=enzyme_dup,enzyme_active,enzyme_const mode=ReverseModeCombined dead-shadow-args=0" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt="function=rev noalias-args=0 saved-output-args=0 gradient-args=1 gradient-grid=2,1,1 gradient-constants=3,8" | FileCheck %s --check-prefix=KEEP
+// RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=halves outfn=rev argTys=enzyme_dup,enzyme_active,enzyme_const mode=ReverseModeCombined" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt="function=rev noalias-args=0 saved-output-args=0 gradient-args=1 gradient-grid=2,1,1 gradient-constants=3,4" | FileCheck %s --check-prefix=KEEP
+
+// The same shadow contract alone cannot suppress primal stores.
+// RUN: enzymexlamlir-opt %s --enzyme-wrap="infn=halves outfn=rev argTys=enzyme_dup,enzyme_active,enzyme_const mode=ReverseModeCombined dead-shadow-args=0" --canonicalize --remove-unnecessary-enzyme-ops --canonicalize --enzyme-triton-opt="function=rev gradient-args=1 gradient-grid=2,1,1 gradient-constants=3,4" | FileCheck %s --check-prefix=PRIMAL
+// PRIMAL-LABEL: tt.func private @rev(
+// PRIMAL: tt.store
+// PRIMAL: tt.store
+// PRIMAL: tt.load
+// PRIMAL-NOT: tt.store
+// PRIMAL: tt.load
+// PRIMAL-NOT: tt.store
+// PRIMAL: tt.return
+
 // Rotary embedding writes two halves of one output. Offset four makes
 // both seed reads disjoint. Offsets two and eight overlap in the same
 // program and across programs, respectively. DuplicatedNoNeed alone
