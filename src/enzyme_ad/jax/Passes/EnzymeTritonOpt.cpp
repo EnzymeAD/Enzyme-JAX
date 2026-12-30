@@ -185,6 +185,30 @@ struct PromoteTrivialLoop : OpRewritePattern<scf::ForOp> {
 struct ReduceLoopRows : OpRewritePattern<tt::ReduceOp> {
   using OpRewritePattern::OpRewritePattern;
 
+  static std::optional<unsigned> tileBudget(scf::ForOp loop,
+                                            unsigned remaining) {
+    if (auto trips = loop.getStaticTripCount()) {
+      if (trips->isZero() || trips->ugt(remaining))
+        return std::nullopt;
+      return trips->getZExtValue();
+    }
+    // A causal bound clips the last tile separately in each program.
+    // Use the signed cap only to bound the cost of reducing inside the
+    // loop. Preserve the original trip count, including empty intervals.
+    auto upper = loop.getUpperBound().getDefiningOp<arith::MinSIOp>();
+    auto step = getConstantIntValue(loop.getStep());
+    if (!upper || !upper.getType().isInteger(32) || loop.getUnsignedCmp() ||
+        getConstantIntValue(loop.getLowerBound()) != 0 || !step || *step <= 0)
+      return std::nullopt;
+    for (Value bound : upper.getOperands())
+      if (auto cap = getConstantIntValue(bound); cap && *cap > 0) {
+        int64_t count = 1 + (*cap - 1) / *step;
+        if (count <= remaining)
+          return count;
+      }
+    return std::nullopt;
+  }
+
   LogicalResult matchAndRewrite(tt::ReduceOp sum,
                                 PatternRewriter &rewriter) const override {
     auto combine = dyn_cast_or_null<arith::AddFOp>(sum.getSingleCombiner());
@@ -206,10 +230,10 @@ struct ReduceLoopRows : OpRewritePattern<tt::ReduceOp> {
     while (auto loop = value.getDefiningOp<scf::ForOp>()) {
       if (loop->getBlock() != sum->getBlock() || !value.hasOneUse())
         return failure();
-      auto trips = loop.getStaticTripCount();
-      if (!trips || trips->isZero() || trips->ugt(maxTiles - tiles))
+      auto trips = tileBudget(loop, maxTiles - tiles);
+      if (!trips)
         return failure();
-      tiles += trips->getZExtValue();
+      tiles += *trips;
 
       unsigned i = cast<OpResult>(value).getResultNumber();
       Value acc = loop.getRegionIterArg(i);
