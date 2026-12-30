@@ -19,6 +19,8 @@
 #include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeTritonPatterns.h"
 #include "src/enzyme_ad/jax/Passes/Passes.h"
+#include "src/enzyme_ad/jax/Passes/TritonLoopTape.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SetVector.h"
 #include <algorithm>
@@ -27,6 +29,61 @@ using namespace mlir;
 namespace {
 namespace tt = mlir::triton;
 using Options = enzyme::EnzymeTritonOptPassOptions;
+
+// The reverse of a product preceding a scan can replay both input tiles
+// before the sweep even when its two dots come after the sweep. Keeping
+// those tiles live in the loop can cause spills on every iteration. Delay
+// only immutable reads that have no other consumer or synchronization.
+static void delayPostLoopInputs(tt::FuncOp fn, const Options &opts) {
+  Block &entry = fn.getBody().front();
+  auto loops = entry.getOps<scf::ForOp>();
+  if (!llvm::hasSingleElement(loops))
+    return;
+  auto loop = *loops.begin();
+  if (loop.getBody()->getOps<tt::DotOp>().empty() ||
+      llvm::none_of(entry.getOps<tt::DotOp>(),
+                    [&](tt::DotOp dot) { return loop->isBeforeInBlock(dot); }))
+    return;
+
+  auto sync = fn.walk([](Operation *op) {
+    if (isa<gpu::BarrierOp, tt::gpu::BarrierOp, tt::AtomicCASOp>(op))
+      return WalkResult::interrupt();
+    if (auto update = dyn_cast<tt::AtomicRMWOp>(op))
+      if (update.getSem() != tt::MemSemantic::RELAXED)
+        return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  if (sync.wasInterrupted())
+    return;
+
+  SmallVector<Operation *> loads, casts;
+  for (auto load : entry.getOps<tt::LoadOp>()) {
+    if (loop->isBeforeInBlock(load))
+      break;
+    auto ty = dyn_cast<RankedTensorType>(load.getType());
+    if (!ty || ty.getRank() != 2 || load.getIsVolatile() ||
+        load.getCachePolicyAttr() || !load->hasOneUse())
+      continue;
+    Operation *first = *load->user_begin();
+    Operation *user = first;
+    if (isa<arith::ExtFOp>(first) && first->getBlock() == &entry &&
+        first->isBeforeInBlock(loop) && first->hasOneUse())
+      user = *first->user_begin();
+    if (user->getBlock() != &entry || !loop->isBeforeInBlock(user) ||
+        !enzyme::triton_detail::isImmutableInput(
+            load.getPtr(), fn.getName(), opts.readonlyArgs, opts.noaliasArgs))
+      continue;
+    loads.push_back(load);
+    if (first != user)
+      casts.push_back(first);
+  }
+  // Preserve read order and issue all loads before widening their values.
+  Operation *insert = loop->getNextNode();
+  for (auto *load : loads)
+    load->moveBefore(insert);
+  for (auto *cast : casts)
+    cast->moveBefore(insert);
+}
 
 static bool isSeedClear(tt::LoadOp load, tt::StoreOp clear) {
   return load && clear && load.getPtr() == clear.getPtr() &&
@@ -194,6 +251,8 @@ static void issueLoads(scf::ForOp loop) {
 } // namespace
 
 void mlir::enzyme::scheduleTritonLoopLoads(tt::FuncOp fn, const Options &opts) {
+  if (opts.cudaAtomicAdd)
+    delayPostLoopInputs(fn, opts);
   for (auto loop :
        llvm::make_early_inc_range(fn.getBody().front().getOps<scf::ForOp>())) {
     // Respect tl.range(num_stages=...) over the launch configuration.
