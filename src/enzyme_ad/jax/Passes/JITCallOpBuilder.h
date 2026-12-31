@@ -13,7 +13,10 @@
 #include "llvm/ADT/StringRef.h"
 #include <cstdint>
 #include <optional>
+#include <string>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 #include <variant>
 
 namespace mlir {
@@ -22,6 +25,8 @@ namespace enzyme {
 /// Layouts of a matrix, for the operands of a `JITCallOpBuilder`.
 inline constexpr int64_t RowMajor[] = {1, 0};
 inline constexpr int64_t ColMajor[] = {0, 1};
+
+class JITCallOpBuilder;
 
 /// Handle to an operand declared on a `JITCallOpBuilder`. It is only valid for
 /// that builder and its `JITCallOpBodyBuilder`.
@@ -58,9 +63,25 @@ public:
   /// Host-only.
   Value load(JITOperand operand, Type type = {});
 
-  /// Create an integer constant. Wrappers are reused by name, so a `value`
-  /// that differs between calls must be part of the wrapper name.
-  Value imm(Type type, int64_t value);
+  /// Create an integer constant. If `name` is not empty, add `name=value` to
+  /// the wrapper name. Wrappers are reused by name, so a `value` that differs
+  /// between calls must have a `name`, which must be unique in the wrapper.
+  Value imm(Type type, int64_t value, StringRef name = {});
+
+  /// Return the values of the scalar `operands`, in order. Each one is given as
+  /// a name, the operand and the LLVM type of the value, such as a pointer that
+  /// the operand holds as an integer.
+  ///
+  /// An `in` operand defined by an integer constant op becomes a constant,
+  /// added to the wrapper name as in `imm`. `fetch` returns the values of the
+  /// other operands, in order. It is called at most once, and only if there are
+  /// any.
+  ///
+  /// TODO: detect and specialize on non-integer types
+  SmallVector<Value> specializeOrFetch(
+      ArrayRef<std::tuple<std::string, JITOperand, Type>> operands,
+      function_ref<SmallVector<Value>(ArrayRef<std::pair<JITOperand, Type>>)>
+          fetch);
 
   /// Create a stack allocation holding the integer `value`, and return its
   /// address. Each execution allocates, so it should not be used in a loop.
@@ -83,10 +104,13 @@ private:
   friend class JITCallOpBuilder;
 
   JITCallOpBodyBuilder(LLVM::LLVMFuncOp wrapper,
-                       ArrayRef<RankedTensorType> operandTypes);
+                       const JITCallOpBuilder &callBuilder);
 
   LLVM::LLVMFuncOp wrapper;
-  ArrayRef<RankedTensorType> operandTypes;
+  /// Builder that declares the operands.
+  const JITCallOpBuilder &callBuilder;
+  /// Names and values to add to the wrapper name.
+  SmallVector<std::pair<std::string, int64_t>> specializations;
 };
 
 /// Builder for an `enzymexla.jit_call` and the LLVM function that it calls (the
@@ -96,7 +120,7 @@ private:
 /// `create`. For example:
 ///
 ///   JITCallOpBuilder jit(rewriter, loc, "wrapper", /*sideEffectFree=*/true);
-///   JITOperand n = jit.constant(i64Type, size);
+///   JITOperand n = jit.in(size);
 ///   JITOperand x = jit.inout(input);
 ///   jit.body([&](JITCallOpBodyBuilder &body) { body.call("fn", {n, x}); });
 ///   SmallVector<Value> results = jit.create();
@@ -112,29 +136,20 @@ private:
 /// Only `create` modifies the module.
 class JITCallOpBuilder {
 public:
-  /// `wrapperName` identifies the wrapper: an existing wrapper with that name
-  /// is reused, so the name must cover everything that changes its body.
+  /// `wrapperName` identifies the wrapper, together with the named constants of
+  /// its body: an existing wrapper with the same name is reused, so the name
+  /// must cover everything that changes the body. For example, the name of a
+  /// wrapper with the constants `count` and `peer` is
+  /// `wrapper[count=5,peer=1]`.
   JITCallOpBuilder(PatternRewriter &rewriter, Location loc,
                    StringRef wrapperName, bool sideEffectFree = false,
                    ArrayRef<int64_t> batchShape = {});
 
-  /// Declare a read-only integer scalar, shared by all batch elements.
-  JITOperand constant(Type elementType, int64_t value);
-
-  /// Declare a read-only constant tensor. It is shared by all batch elements,
-  /// unless `batch` is set.
-  JITOperand constant(ElementsAttr value, ArrayRef<int64_t> layout = {},
-                      bool batch = false);
-  // only accepts `bool`, as `{0}` would otherwise convert to `batch` instead of
-  // to a layout
-  template <typename T, std::enable_if_t<std::is_same_v<T, bool>, int> = 0>
-  JITOperand constant(ElementsAttr value, T batch) {
-    return constant(value, /*layout=*/{}, batch);
-  }
-
   /// Declare a tensor that the wrapper only reads. If `batch` is not set, it
   /// is shared by all batch elements and its type has no batch dimensions.
   JITOperand in(Value value, ArrayRef<int64_t> layout = {}, bool batch = true);
+  // only accepts `bool`, as `{0}` would otherwise convert to `batch` instead of
+  // to a layout
   template <typename T, std::enable_if_t<std::is_same_v<T, bool>, int> = 0>
   JITOperand in(Value value, T batch) {
     return in(value, /*layout=*/{}, batch);
@@ -148,14 +163,19 @@ public:
   JITOperand out(RankedTensorType type, int64_t init,
                  ArrayRef<int64_t> layout = {});
 
-  /// Describe the wrapper. If the module already has a function with the name
-  /// of the wrapper, that function is reused: no wrapper is created and `build`
-  /// is not called. Otherwise, `build` runs immediately on a new wrapper, and
-  /// must not add its terminator.
+  /// Describe the wrapper. `build` runs immediately on a new wrapper, and must
+  /// not add its terminator.
   ///
-  /// All arguments of a new wrapper get `llvm.nofree`. `constant` and `in` also
-  /// get `llvm.readonly`, and `out` gets `llvm.writeonly`. If the callee breaks
-  /// any of these, remove it with `JITCallOpBodyBuilder::setArgAttr`.
+  /// `build` always runs, because the constants that it specializes the wrapper
+  /// on are part of the wrapper name. If the module already has a function with
+  /// the resulting name, the new wrapper is discarded and that function is
+  /// reused, so calls with the same specializations share a wrapper that is
+  /// compiled only once. For this reason, `build` must not modify anything
+  /// outside of the wrapper.
+  ///
+  /// All arguments of a new wrapper get `llvm.nofree`. `in` also gets
+  /// `llvm.readonly`, and `out` gets `llvm.writeonly`. If the callee breaks any
+  /// of these, remove it with `JITCallOpBodyBuilder::setArgAttr`.
   ///
   /// Must be called exactly once, after declaring all operands.
   void body(function_ref<void(JITCallOpBodyBuilder &)> build);
@@ -177,17 +197,19 @@ public:
   SmallVector<Value> create(ArrayRef<JITOperand> operands);
 
 private:
-  enum class OperandKind { Constant, In, InOut, Out };
+  friend class JITCallOpBodyBuilder;
+
+  enum class OperandKind { In, InOut, Out };
 
   struct Operand {
     OperandKind kind;
-    /// Tensor passed to the call. Null for `Constant` and `Out`.
+    /// Tensor passed to the call. Null for `Out`.
     Value value;
-    /// Contents of a `Constant` or initial contents of an `Out`.
+    /// Initial contents of an `Out`, for a single batch element.
     ElementsAttr contents;
     /// Empty if not set.
     SmallVector<int64_t> layout;
-    /// Whether the type of `value` or `contents` has the batch dimensions.
+    /// Whether the type of `value` has the batch dimensions.
     bool hasBatchDims;
 
     /// Whether a result of the call aliases this operand.

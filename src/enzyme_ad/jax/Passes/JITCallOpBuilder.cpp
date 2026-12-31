@@ -6,12 +6,14 @@
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Utils/IndexingUtils.h"
+#include "mlir/IR/Matchers.h"
 #include "src/enzyme_ad/jax/Dialect/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
 #include "src/enzyme_ad/jax/Utils.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
+#include "llvm/Support/raw_ostream.h"
 
 using namespace mlir;
 using namespace mlir::enzyme;
@@ -20,22 +22,22 @@ using namespace mlir::enzyme;
 // JITCallOpBodyBuilder
 //===----------------------------------------------------------------------===//
 
-JITCallOpBodyBuilder::JITCallOpBodyBuilder(
-    LLVM::LLVMFuncOp wrapper, ArrayRef<RankedTensorType> operandTypes)
+JITCallOpBodyBuilder::JITCallOpBodyBuilder(LLVM::LLVMFuncOp wrapper,
+                                           const JITCallOpBuilder &callBuilder)
     : ImplicitLocOpBuilder(wrapper.getLoc(), wrapper.getContext()),
-      wrapper(wrapper), operandTypes(operandTypes) {
+      wrapper(wrapper), callBuilder(callBuilder) {
   setInsertionPointToEnd(&wrapper.getBody().back());
 }
 
 Value JITCallOpBodyBuilder::arg(JITOperand operand) {
-  assert(operand.index && *operand.index < operandTypes.size() &&
+  assert(operand.index && *operand.index < callBuilder.operands.size() &&
          "operand was not declared on this builder");
   return wrapper.getArgument(*operand.index);
 }
 
 Value JITCallOpBodyBuilder::load(JITOperand operand, Type type) {
   Value address = arg(operand);
-  RankedTensorType operandType = operandTypes[*operand.index];
+  RankedTensorType operandType = callBuilder.operandTypes[*operand.index];
   assert(operandType.getRank() == 0 && "only scalar operands can be loaded");
   if (!type)
     type = LLVMTypeConverter(getContext())
@@ -43,8 +45,58 @@ Value JITCallOpBodyBuilder::load(JITOperand operand, Type type) {
   return LLVM::LoadOp::create(*this, type, address);
 }
 
-Value JITCallOpBodyBuilder::imm(Type type, int64_t value) {
+Value JITCallOpBodyBuilder::imm(Type type, int64_t value, StringRef name) {
+  if (!name.empty()) {
+    assert(llvm::none_of(
+               specializations,
+               [&](const auto &previous) { return previous.first == name; }) &&
+           "name is already used by another constant");
+    specializations.emplace_back(name.str(), value);
+  }
   return LLVM::ConstantOp::create(*this, type, getIntegerAttr(type, value));
+}
+
+SmallVector<Value> JITCallOpBodyBuilder::specializeOrFetch(
+    ArrayRef<std::tuple<std::string, JITOperand, Type>> operands,
+    function_ref<SmallVector<Value>(ArrayRef<std::pair<JITOperand, Type>>)>
+        fetch) {
+  SmallVector<Value> values;
+  SmallVector<std::pair<JITOperand, Type>> runtimeOperands;
+  for (const auto &[name, operand, type] : operands) {
+    unsigned index = cast<BlockArgument>(arg(operand)).getArgNumber();
+    assert(callBuilder.operandTypes[index].getRank() == 0 &&
+           "only scalar operands can be specialized");
+
+    const JITCallOpBuilder::Operand &declared = callBuilder.operands[index];
+    APInt constant;
+    if (declared.kind != JITCallOpBuilder::OperandKind::In ||
+        !matchPattern(declared.value, m_ConstantInt(&constant)) ||
+        !constant.isSignedIntN(64)) {
+      runtimeOperands.push_back({operand, type});
+      values.push_back(Value());
+      continue;
+    }
+
+    bool isPointer = isa<LLVM::LLVMPointerType>(type);
+    Value value =
+        imm(isPointer ? getI64Type() : type, constant.getSExtValue(), name);
+    if (isPointer)
+      value = LLVM::IntToPtrOp::create(*this, type, value);
+    values.push_back(value);
+  }
+
+  if (runtimeOperands.empty())
+    return values;
+
+  SmallVector<Value> fetchedValues = fetch(runtimeOperands);
+  assert(fetchedValues.size() == runtimeOperands.size() &&
+         "expected one value per operand");
+  auto fetched = fetchedValues.begin();
+  for (Value &value : values) {
+    if (!value)
+      value = *fetched++;
+  }
+  return values;
 }
 
 Value JITCallOpBodyBuilder::stackSlot(Type type, int64_t value) {
@@ -125,15 +177,6 @@ JITOperand JITCallOpBuilder::addOperand(Operand operand,
   return JITOperand(operands.size() - 1);
 }
 
-JITOperand JITCallOpBuilder::constant(ElementsAttr value,
-                                      ArrayRef<int64_t> layout, bool batch) {
-  auto type = cast<RankedTensorType>(value.getShapedType());
-  return addOperand({OperandKind::Constant, Value(), value,
-                     SmallVector<int64_t>(layout),
-                     /*hasBatchDims=*/batch},
-                    batch ? removeBatchDims(type) : type);
-}
-
 JITOperand JITCallOpBuilder::in(Value value, ArrayRef<int64_t> layout,
                                 bool batch) {
   auto type = cast<RankedTensorType>(value.getType());
@@ -141,11 +184,6 @@ JITOperand JITCallOpBuilder::in(Value value, ArrayRef<int64_t> layout,
                      SmallVector<int64_t>(layout),
                      /*hasBatchDims=*/batch},
                     batch ? removeBatchDims(type) : type);
-}
-
-JITOperand JITCallOpBuilder::constant(Type elementType, int64_t value) {
-  auto type = RankedTensorType::get({}, elementType);
-  return constant(cast<ElementsAttr>(makeAttr(type, value)));
 }
 
 JITOperand JITCallOpBuilder::inout(Value value, ArrayRef<int64_t> layout) {
@@ -167,14 +205,6 @@ JITOperand JITCallOpBuilder::out(RankedTensorType type, int64_t init,
 void JITCallOpBuilder::body(function_ref<void(JITCallOpBodyBuilder &)> build) {
   assert(!hasBody && "the body can only be described once");
   hasBody = true;
-
-  if (Operation *existing = moduleOp.lookupSymbol(wrapperName)) {
-    auto wrapper = dyn_cast<LLVM::LLVMFuncOp>(existing);
-    (void)wrapper;
-    assert(wrapper && wrapper.getNumArguments() == operands.size() &&
-           "existing wrapper has a different signature");
-    return;
-  }
 
   MLIRContext *context = rewriter.getContext();
   SmallVector<Type> argTypes(operands.size(),
@@ -198,10 +228,31 @@ void JITCallOpBuilder::body(function_ref<void(JITCallOpBodyBuilder &)> build) {
                              unit);
   }
 
-  JITCallOpBodyBuilder bodyBuilder(*newWrapper, operandTypes);
+  JITCallOpBodyBuilder bodyBuilder(*newWrapper, *this);
   build(bodyBuilder);
   bodyBuilder.setInsertionPointToEnd(&newWrapper->getBody().back());
   LLVM::ReturnOp::create(bodyBuilder, ValueRange{});
+
+  if (!bodyBuilder.specializations.empty()) {
+    std::string name;
+    llvm::raw_string_ostream os(name);
+    os << wrapperName.getValue() << "[";
+    llvm::interleave(
+        bodyBuilder.specializations, os,
+        [&](const auto &entry) { os << entry.first << "=" << entry.second; },
+        ",");
+    os << "]";
+    wrapperName = FlatSymbolRefAttr::get(context, os.str());
+    newWrapper->setSymName(wrapperName.getValue());
+  }
+
+  if (Operation *existing = moduleOp.lookupSymbol(wrapperName)) {
+    auto wrapper = dyn_cast<LLVM::LLVMFuncOp>(existing);
+    (void)wrapper;
+    assert(wrapper && wrapper.getNumArguments() == operands.size() &&
+           "existing wrapper has a different signature");
+    newWrapper = nullptr;
+  }
 }
 
 void JITCallOpBuilder::setAttr(StringRef name, Attribute attr) {
@@ -296,11 +347,9 @@ SmallVector<Value> JITCallOpBuilder::createBatchedCall() {
   SmallVector<Type> argTypes;
   for (auto [operand, type] : llvm::zip_equal(operands, operandTypes)) {
     Value input = operand.value;
-    if (!input) {
-      if (!operand.hasBatchDims)
-        continue;
-      input = stablehlo::ConstantOp::create(rewriter, loc, operand.contents);
-    } else if (!operand.hasBatchDims) {
+    if (!input)
+      continue;
+    if (!operand.hasBatchDims) {
       SmallVector<int64_t> shape(batchShape);
       llvm::append_range(shape, type.getShape());
       input = stablehlo::BroadcastInDimOp::create(
@@ -339,7 +388,7 @@ SmallVector<Value> JITCallOpBuilder::createBatchedCall() {
     SmallVector<Value> inputs;
     unsigned argIndex = 0;
     for (const Operand &operand : operands) {
-      if (operand.value || operand.hasBatchDims)
+      if (operand.value)
         inputs.push_back(entry->getArgument(argIndex++));
       else
         inputs.push_back(
