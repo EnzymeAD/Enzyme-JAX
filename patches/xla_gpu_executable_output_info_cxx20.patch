@@ -1,0 +1,64 @@
+diff --git a/xla/backends/gpu/runtime/gpu_executable.h b/xla/backends/gpu/runtime/gpu_executable.h
+--- a/xla/backends/gpu/runtime/gpu_executable.h
++++ b/xla/backends/gpu/runtime/gpu_executable.h
+@@ -76,6 +76,32 @@
+ namespace xla {
+ namespace gpu {
+ 
++// Defined outside GpuExecutable so Clang 18 / GCC in C++20 mode finish parsing
++// the default member initializer before std::optional<OutputInfo> is
++// instantiated inside GpuExecutable.
++namespace gpu_executable_internal {
++struct OutputInfo {
++  // Corresponding allocation index.
++  // Note that each output lives on its own allocation, i.e., it is allocated
++  // in a slice with offset 0, and size equal to the size of the allocation.
++  int allocation_index;
++
++  // Output is passed-through from a parameter.
++  bool passthrough = false;
++
++  // Whether this output is hinted to alias a parameter (BufferAllocation*
++  // would indicate the aliased parameter), and what kind of alias it is.
++  std::optional<HloInputOutputAliasConfig::Alias> alias_config;
++
++  GpuExecutableProto::OutputInfoProto ToProto() const;
++  static absl::StatusOr<OutputInfo> FromProto(
++      const GpuExecutableProto::OutputInfoProto& proto);
++
++  friend bool operator==(const OutputInfo& lhs,
++                         const OutputInfo& rhs) = default;
++};
++}  // namespace gpu_executable_internal
++
+ // GPU-targeting implementation of the XLA Executable interface.
+ //
+ // Launches the given GPU kernel via the StreamExecutor.
+@@ -93,26 +119,7 @@
+ 
+   using ConstantInfo = GpuModuleGlobals::ConstantInfo;
+ 
+-  struct OutputInfo {
+-    // Corresponding allocation index.
+-    // Note that each output lives on its own allocation, i.e., it is allocated
+-    // in a slice with offset 0, and size equal to the size of the allocation.
+-    int allocation_index;
+-
+-    // Output is passed-through from a parameter.
+-    bool passthrough = false;
+-
+-    // Whether this output is hinted to alias a parameter (BufferAllocation*
+-    // would indicate the aliased parameter), and what kind of alias it is.
+-    std::optional<HloInputOutputAliasConfig::Alias> alias_config;
+-
+-    GpuExecutableProto::OutputInfoProto ToProto() const;
+-    static absl::StatusOr<OutputInfo> FromProto(
+-        const GpuExecutableProto::OutputInfoProto& proto);
+-
+-    friend bool operator==(const OutputInfo& lhs,
+-                           const OutputInfo& rhs) = default;
+-  };
++  using OutputInfo = gpu_executable_internal::OutputInfo;
+ 
+   struct Params {
+     std::vector<uint8_t> binary;
