@@ -158,10 +158,19 @@ struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
     JITCallOpBuilder jit(rewriter, op.getLoc(),
                          "enzymexla_wrapper_lapack_" + fn,
                          /*sideEffectFree=*/true, batchShape);
-    JITOperand m = jit.constant(blasIntType, mSize);
-    JITOperand n = jit.constant(blasIntType, nSize);
+    JITOperand m = jit.in(
+        stablehlo::ConstantOp::create(
+            rewriter, op.getLoc(), rewriter.getIntegerAttr(blasIntType, mSize)),
+        /*batch=*/false);
+    JITOperand n = jit.in(
+        stablehlo::ConstantOp::create(
+            rewriter, op.getLoc(), rewriter.getIntegerAttr(blasIntType, nSize)),
+        /*batch=*/false);
     JITOperand a = jit.inout(input, ColMajor);
-    JITOperand lda = jit.constant(blasIntType, mSize);
+    JITOperand lda = jit.in(
+        stablehlo::ConstantOp::create(
+            rewriter, op.getLoc(), rewriter.getIntegerAttr(blasIntType, mSize)),
+        /*batch=*/false);
     JITOperand tau =
         jit.out(RankedTensorType::get(tauShape, inputElementType), 0);
     JITOperand info =
@@ -361,18 +370,37 @@ struct GeqrtOpLowering : public OpRewritePattern<enzymexla::GeqrtOp> {
     JITCallOpBuilder jit(rewriter, op.getLoc(),
                          "enzymexla_wrapper_lapack_" + fn,
                          /*sideEffectFree=*/true, batchShape);
-    JITOperand m = jit.constant(blasIntType, mSize);
-    JITOperand n = jit.constant(blasIntType, nSize);
-    JITOperand nb = jit.constant(blasIntType, blockSize);
+    JITOperand m = jit.in(
+        stablehlo::ConstantOp::create(
+            rewriter, op.getLoc(), rewriter.getIntegerAttr(blasIntType, mSize)),
+        /*batch=*/false);
+    JITOperand n = jit.in(
+        stablehlo::ConstantOp::create(
+            rewriter, op.getLoc(), rewriter.getIntegerAttr(blasIntType, nSize)),
+        /*batch=*/false);
+    JITOperand nb = jit.in(stablehlo::ConstantOp::create(
+                               rewriter, op.getLoc(),
+                               rewriter.getIntegerAttr(blasIntType, blockSize)),
+                           /*batch=*/false);
     JITOperand a = jit.inout(input, ColMajor);
-    JITOperand lda = jit.constant(blasIntType, mSize);
+    JITOperand lda = jit.in(
+        stablehlo::ConstantOp::create(
+            rewriter, op.getLoc(), rewriter.getIntegerAttr(blasIntType, mSize)),
+        /*batch=*/false);
     JITOperand t =
         jit.out(RankedTensorType::get(tShape, inputElementType), 0, ColMajor);
-    JITOperand ldt = jit.constant(blasIntType, blockSize);
+    JITOperand ldt =
+        jit.in(stablehlo::ConstantOp::create(
+                   rewriter, op.getLoc(),
+                   rewriter.getIntegerAttr(blasIntType, blockSize)),
+               /*batch=*/false);
     JITOperand info =
         jit.out(RankedTensorType::get(batchShape, blasIntType), -1);
     JITOperand workSize =
-        jit.constant(rewriter.getI64Type(), blockSize * nSize);
+        jit.in(stablehlo::ConstantOp::create(
+                   rewriter, op.getLoc(),
+                   rewriter.getI64IntegerAttr(blockSize * nSize)),
+               /*batch=*/false);
 
     jit.body([&](JITCallOpBodyBuilder &body) {
       Value work =
@@ -452,12 +480,25 @@ struct OrgqrOpLowering : public OpRewritePattern<enzymexla::OrgqrOp> {
     JITCallOpBuilder jit(rewriter, op.getLoc(),
                          "enzymexla_wrapper_lapack_" + fn,
                          /*sideEffectFree=*/true, batchShape);
-    JITOperand m = jit.constant(blasIntType, mSize);
-    JITOperand n = jit.constant(blasIntType, nSize);
+    JITOperand m = jit.in(
+        stablehlo::ConstantOp::create(
+            rewriter, op.getLoc(), rewriter.getIntegerAttr(blasIntType, mSize)),
+        /*batch=*/false);
+    JITOperand n = jit.in(
+        stablehlo::ConstantOp::create(
+            rewriter, op.getLoc(), rewriter.getIntegerAttr(blasIntType, nSize)),
+        /*batch=*/false);
     // one elementary reflector per entry of `tau`
-    JITOperand k = jit.constant(blasIntType, tauShape.back());
+    JITOperand k =
+        jit.in(stablehlo::ConstantOp::create(
+                   rewriter, op.getLoc(),
+                   rewriter.getIntegerAttr(blasIntType, tauShape.back())),
+               /*batch=*/false);
     JITOperand a = jit.inout(input, ColMajor);
-    JITOperand lda = jit.constant(blasIntType, mSize);
+    JITOperand lda = jit.in(
+        stablehlo::ConstantOp::create(
+            rewriter, op.getLoc(), rewriter.getIntegerAttr(blasIntType, mSize)),
+        /*batch=*/false);
     JITOperand tau = jit.in(op.getTau());
 
     jit.body([&](JITCallOpBodyBuilder &body) {
@@ -681,16 +722,40 @@ struct OrmqrOpLowering : public OpRewritePattern<enzymexla::OrmqrOp> {
     JITCallOpBuilder jit(rewriter, op.getLoc(),
                          "enzymexla_wrapper_lapack_" + fn,
                          /*sideEffectFree=*/true, batchShape);
-    JITOperand side = jit.constant(charType, side_value);
-    JITOperand trans = jit.constant(charType, trans_value);
-    JITOperand m = jit.constant(blasIntType, mC);
-    JITOperand n = jit.constant(blasIntType, nC);
-    JITOperand k = jit.constant(blasIntType, k_value);
+    JITOperand side = jit.in(stablehlo::ConstantOp::create(
+                                 rewriter, op.getLoc(),
+                                 rewriter.getIntegerAttr(charType, side_value)),
+                             /*batch=*/false);
+    JITOperand trans =
+        jit.in(stablehlo::ConstantOp::create(
+                   rewriter, op.getLoc(),
+                   rewriter.getIntegerAttr(charType, trans_value)),
+               /*batch=*/false);
+    JITOperand m = jit.in(
+        stablehlo::ConstantOp::create(rewriter, op.getLoc(),
+                                      rewriter.getIntegerAttr(blasIntType, mC)),
+        /*batch=*/false);
+    JITOperand n = jit.in(
+        stablehlo::ConstantOp::create(rewriter, op.getLoc(),
+                                      rewriter.getIntegerAttr(blasIntType, nC)),
+        /*batch=*/false);
+    JITOperand k = jit.in(stablehlo::ConstantOp::create(
+                              rewriter, op.getLoc(),
+                              rewriter.getIntegerAttr(blasIntType, k_value)),
+                          /*batch=*/false);
     JITOperand a = jit.in(A, ColMajor);
-    JITOperand lda = jit.constant(blasIntType, A_shape[0]);
+    JITOperand lda =
+        jit.in(stablehlo::ConstantOp::create(
+                   rewriter, op.getLoc(),
+                   rewriter.getIntegerAttr(blasIntType, A_shape[0])),
+               /*batch=*/false);
     JITOperand reflectors = jit.in(tau);
     JITOperand c = jit.inout(C, ColMajor);
-    JITOperand ldc = jit.constant(blasIntType, C_shape[0]);
+    JITOperand ldc =
+        jit.in(stablehlo::ConstantOp::create(
+                   rewriter, op.getLoc(),
+                   rewriter.getIntegerAttr(blasIntType, C_shape[0])),
+               /*batch=*/false);
 
     jit.body([&](JITCallOpBodyBuilder &body) {
       // the op has no result to report `info`
@@ -839,21 +904,55 @@ struct GemqrtOpLowering : public OpRewritePattern<enzymexla::GemqrtOp> {
     JITCallOpBuilder jit(rewriter, op.getLoc(),
                          "enzymexla_wrapper_lapack_" + fn,
                          /*sideEffectFree=*/true, batchShape);
-    JITOperand side = jit.constant(charType, side_value);
-    JITOperand trans = jit.constant(charType, trans_value);
-    JITOperand m = jit.constant(blasIntType, C_shape[0]);
-    JITOperand n = jit.constant(blasIntType, C_shape[1]);
-    JITOperand k = jit.constant(blasIntType, k_value);
-    JITOperand nb = jit.constant(blasIntType, nb_value);
+    JITOperand side = jit.in(stablehlo::ConstantOp::create(
+                                 rewriter, op.getLoc(),
+                                 rewriter.getIntegerAttr(charType, side_value)),
+                             /*batch=*/false);
+    JITOperand trans =
+        jit.in(stablehlo::ConstantOp::create(
+                   rewriter, op.getLoc(),
+                   rewriter.getIntegerAttr(charType, trans_value)),
+               /*batch=*/false);
+    JITOperand m = jit.in(stablehlo::ConstantOp::create(
+                              rewriter, op.getLoc(),
+                              rewriter.getIntegerAttr(blasIntType, C_shape[0])),
+                          /*batch=*/false);
+    JITOperand n = jit.in(stablehlo::ConstantOp::create(
+                              rewriter, op.getLoc(),
+                              rewriter.getIntegerAttr(blasIntType, C_shape[1])),
+                          /*batch=*/false);
+    JITOperand k = jit.in(stablehlo::ConstantOp::create(
+                              rewriter, op.getLoc(),
+                              rewriter.getIntegerAttr(blasIntType, k_value)),
+                          /*batch=*/false);
+    JITOperand nb = jit.in(stablehlo::ConstantOp::create(
+                               rewriter, op.getLoc(),
+                               rewriter.getIntegerAttr(blasIntType, nb_value)),
+                           /*batch=*/false);
     JITOperand v = jit.in(V, ColMajor);
-    JITOperand ldv = jit.constant(blasIntType, ldv_value);
+    JITOperand ldv =
+        jit.in(stablehlo::ConstantOp::create(
+                   rewriter, op.getLoc(),
+                   rewriter.getIntegerAttr(blasIntType, ldv_value)),
+               /*batch=*/false);
     JITOperand t = jit.in(T, ColMajor);
-    JITOperand ldt = jit.constant(blasIntType, ldt_value);
+    JITOperand ldt =
+        jit.in(stablehlo::ConstantOp::create(
+                   rewriter, op.getLoc(),
+                   rewriter.getIntegerAttr(blasIntType, ldt_value)),
+               /*batch=*/false);
     JITOperand c = jit.inout(C, ColMajor);
-    JITOperand ldc = jit.constant(blasIntType, ldc_value);
-    JITOperand workSize =
-        jit.constant(rewriter.getI64Type(),
-                     nb_value * (side_value == 'L' ? C_shape[1] : C_shape[0]));
+    JITOperand ldc =
+        jit.in(stablehlo::ConstantOp::create(
+                   rewriter, op.getLoc(),
+                   rewriter.getIntegerAttr(blasIntType, ldc_value)),
+               /*batch=*/false);
+    JITOperand workSize = jit.in(
+        stablehlo::ConstantOp::create(
+            rewriter, op.getLoc(),
+            rewriter.getI64IntegerAttr(
+                nb_value * (side_value == 'L' ? C_shape[1] : C_shape[0]))),
+        /*batch=*/false);
 
     jit.body([&](JITCallOpBodyBuilder &body) {
       // the op has no result to report `info`
