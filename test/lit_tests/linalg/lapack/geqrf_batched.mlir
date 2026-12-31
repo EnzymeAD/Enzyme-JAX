@@ -9,13 +9,13 @@ func.func @main(%arg0: tensor<4x3x64x32xf32>) -> (tensor<4x3x64x32xf32>, tensor<
   return %0#0, %0#1, %0#2 : tensor<4x3x64x32xf32>, tensor<4x3x32xf32>, tensor<4x3xi64>
 }
 
-// CPU: llvm.func private @enzymexla_wrapper_lapacke_sgeqrf__batched(
+// CPU: llvm.func private @enzymexla_wrapper_lapack_sgeqrf__batched(
 // CPU: affine.for %{{.*}} = 0 to 12 {
 // CPU: llvm.getelementptr inbounds %arg2[{{.*}} !llvm.array<8192 x i8>
-// CPU: llvm.call @enzymexla_wrapper_lapacke_sgeqrf_(
+// CPU: llvm.call @enzymexla_wrapper_lapack_sgeqrf_(
 
 // CPU-LABEL: func.func @main(
-// CPU: %[[CALL:.*]]:3 = enzymexla.jit_call @enzymexla_wrapper_lapacke_sgeqrf__batched ({{.*}}, %arg0, {{.*}}operand_layouts = [dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<[2, 3, 1, 0]> : tensor<4xindex>, dense<> : tensor<0xindex>, dense<[2, 1, 0]> : tensor<3xindex>, dense<[1, 0]> : tensor<2xindex>]{{.*}} -> (tensor<4x3x64x32xf32>, tensor<4x3x32xf32>, tensor<4x3xi64>)
+// CPU: %[[CALL:.*]]:3 = enzymexla.jit_call @enzymexla_wrapper_lapack_sgeqrf__batched ({{.*}}, %arg0, {{.*}}operand_layouts = [dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<[2, 3, 1, 0]> : tensor<4xindex>, dense<> : tensor<0xindex>, dense<[2, 1, 0]> : tensor<3xindex>, dense<[1, 0]> : tensor<2xindex>]{{.*}} -> (tensor<4x3x64x32xf32>, tensor<4x3x32xf32>, tensor<4x3xi64>)
 // CPU: %[[INFO:.*]] = stablehlo.convert %[[CALL]]#2 : tensor<4x3xi64>
 // CPU: return %[[CALL]]#0, %[[CALL]]#1, %[[INFO]]
 

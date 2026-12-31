@@ -6,13 +6,13 @@ func.func @gemqrt(%arg0: tensor<4x3x64x32xf32>, %arg1: tensor<4x3x8x32xf32>, %ar
 }
 
 // the strides are the sizes in bytes of V (64x32), T (8x32) and C (64x16)
-// CPU: llvm.func private @enzymexla_wrapper_lapacke_sgemqrt__batched(
+// CPU: llvm.func private @enzymexla_wrapper_lapack_sgemqrt__batched(
 // CPU: affine.for %{{.*}} = 0 to 12 {
 // CPU: llvm.getelementptr inbounds %arg6[{{.*}} !llvm.array<8192 x i8>
 // CPU: llvm.getelementptr inbounds %arg8[{{.*}} !llvm.array<1024 x i8>
 // CPU: llvm.getelementptr inbounds %arg10[{{.*}} !llvm.array<4096 x i8>
-// CPU: llvm.call @enzymexla_wrapper_lapacke_sgemqrt_(
+// CPU: llvm.call @enzymexla_wrapper_lapack_sgemqrt_(
 
 // CPU-LABEL: func.func @gemqrt(
-// CPU: %[[OUT:.*]] = enzymexla.jit_call @enzymexla_wrapper_lapacke_sgemqrt__batched ({{.*}}, %arg0, {{.*}}, %arg1, {{.*}}, %arg2, {{.*}}) {{.*}}operand_layouts = [dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<[2, 3, 1, 0]> : tensor<4xindex>, dense<> : tensor<0xindex>, dense<[2, 3, 1, 0]> : tensor<4xindex>, dense<> : tensor<0xindex>, dense<[2, 3, 1, 0]> : tensor<4xindex>, dense<> : tensor<0xindex>]{{.*}} -> tensor<4x3x64x16xf32>
+// CPU: %[[OUT:.*]] = enzymexla.jit_call @enzymexla_wrapper_lapack_sgemqrt__batched ({{.*}}, %arg0, {{.*}}, %arg1, {{.*}}, %arg2, {{.*}}) {{.*}}operand_layouts = [dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<[2, 3, 1, 0]> : tensor<4xindex>, dense<> : tensor<0xindex>, dense<[2, 3, 1, 0]> : tensor<4xindex>, dense<> : tensor<0xindex>, dense<[2, 3, 1, 0]> : tensor<4xindex>, dense<> : tensor<0xindex>, dense<> : tensor<0xindex>]{{.*}} -> tensor<4x3x64x16xf32>
 // CPU: return %[[OUT]] :

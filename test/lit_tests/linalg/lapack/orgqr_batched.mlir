@@ -8,7 +8,7 @@ func.func @orgqr(%arg0: tensor<4x3x64x32xf32>, %arg1: tensor<4x3x32xf32>) -> ten
 }
 
 // CPU-LABEL: func.func @orgqr(
-// CPU: %[[Q:.*]] = enzymexla.jit_call @enzymexla_wrapper_lapacke_sorgqr__batched ({{.*}}, %arg0, {{.*}}, %arg1) {{.*}} -> tensor<4x3x64x32xf32>
+// CPU: %[[Q:.*]] = enzymexla.jit_call @enzymexla_wrapper_lapack_sorgqr__batched ({{.*}}, %arg0, {{.*}}, %arg1) {{.*}} -> tensor<4x3x64x32xf32>
 // CPU: return %[[Q]] :
 
 // CUDA-LABEL: func.func @orgqr(
