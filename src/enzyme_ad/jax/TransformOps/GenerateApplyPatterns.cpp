@@ -18,6 +18,8 @@
 #include "src/enzyme_ad/jax/Dialect/Dialect.h"
 #include "src/enzyme_ad/jax/Dialect/Ops.h"
 #include "src/enzyme_ad/jax/TransformOps/TransformOps.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringSwitch.h"
 
 using namespace mlir;
 
@@ -107,6 +109,62 @@ LogicalResult generateTransform(OpBuilder &builder, llvm::APInt version,
   return success();
 }
 
+static bool isBoolParameterPattern(StringRef opName) {
+  return llvm::StringSwitch<bool>(opName)
+      .Cases({"no_nan_add_sub_simplify",
+              "while_simplify",
+              "sum_to_conv",
+              "while_licm",
+              "slice_licm",
+              "dot_general_licm",
+              "reverse_licm",
+              "reduce_licm",
+              "reduce_window_licm",
+              "dus_licm",
+              "wrap_licm",
+              "extend_licm",
+              "rotate_licm",
+              "pad_licm",
+              "elementwise_licm",
+              "concatenate_licm",
+              "broadcastindim_licm",
+              "reshape_licm",
+              "transpose_licm",
+              "convolution_licm",
+              "dynamic_slice_licm",
+              "scatter_licm",
+              "gather_licm",
+              "iota_licm",
+              "transpose_elementwise",
+              "transpose_elementwise_transpose",
+              "transpose_like_broadcast_elementwise",
+              "reshape_elementwise",
+              "reshape_elementwise_only_fusible",
+              "reshape_slice",
+              "reshape_dynamic_slice",
+              "extend_unary_elementwise",
+              "wrap_unary_elementwise",
+              "no_nan_mul_simplify",
+              "no_nan_div_simplify",
+              "no_nan_zero_base_pow_simplify",
+              "no_nan_self_sub_simplify",
+              "no_nan_compare_simplify",
+              "no_nan_compare_abs",
+              "abs_of_exp_simplify",
+              "dot_general_simplify",
+              "not_compare",
+              "common_compare_expression_rewrite",
+              "square_abs_simplify",
+              "mul_zero_pad",
+              "div_zero_pad",
+              "binop_pad_to_concat_mul",
+              "self_subtract_to_convolution_like",
+              "self_add_to_convolution_like",
+              "self_mul_to_convolution_like"},
+             true)
+      .Default(false);
+}
+
 LogicalResult parseTransform(OpBuilder &builder, Location loc,
                              StringRef patterns, uint64_t maxIterations,
                              uint64_t maxNumRewrites) {
@@ -115,20 +173,29 @@ LogicalResult parseTransform(OpBuilder &builder, Location loc,
       createApplyPatterns(builder, loc, root, maxIterations, maxNumRewrites);
   builder.setInsertionPointToStart(apply.getBody());
 
-  SmallVector<StringRef> singlePatterns;
-  patterns.split(singlePatterns, ';', /*MaxSplit=*/-1, /*KeepEmpty=*/false);
-  for (StringRef pattern : singlePatterns) {
+  MLIRContext *ctx = builder.getContext();
+  static constexpr llvm::StringLiteral kEnzymeHLOPrefix =
+      "transform.apply_patterns.enzyme_hlo.";
+  static constexpr llvm::StringLiteral kTransformPrefix =
+      "transform.apply_patterns.";
+  SmallString<96> potentialOpName;
+
+  for (StringRef remaining = patterns; !remaining.empty();) {
+    auto [pattern, rest] = remaining.split(';');
+    remaining = rest;
+    if (pattern.empty())
+      continue;
+
     pattern = pattern.trim();
     size_t pos = pattern.find_first_of("<(");
     StringRef opName =
-        pos == std::string::npos ? pattern : pattern.take_front(pos).trim();
-    StringRef remainder =
-        pos == std::string::npos ? "" : pattern.drop_front(pos);
+        pos == StringRef::npos ? pattern : pattern.take_front(pos).trim();
+    StringRef remainder = pos == StringRef::npos ? "" : pattern.drop_front(pos);
 
     int64_t benefit = 1;
     if (remainder.starts_with("<")) {
       size_t closing = remainder.find('>');
-      if (closing == std::string::npos) {
+      if (closing == StringRef::npos) {
         return ::emitError(loc)
                << "couldn't find matching '>' in " << remainder;
       }
@@ -158,55 +225,26 @@ LogicalResult parseTransform(OpBuilder &builder, Location loc,
       }
     }
 
-    std::string potentialOpName =
-        "transform.apply_patterns.enzyme_hlo." + opName.str();
-    if (!RegisteredOperationName::lookup(potentialOpName,
-                                         builder.getContext())) {
-      potentialOpName = "transform.apply_patterns." + opName.str();
-      if (!RegisteredOperationName::lookup(potentialOpName,
-                                           builder.getContext())) {
+    potentialOpName.assign(kEnzymeHLOPrefix);
+    potentialOpName.append(opName);
+    std::optional<RegisteredOperationName> registeredName =
+        RegisteredOperationName::lookup(potentialOpName, ctx);
+    if (!registeredName) {
+      potentialOpName.assign(kTransformPrefix);
+      potentialOpName.append(opName);
+      registeredName = RegisteredOperationName::lookup(potentialOpName, ctx);
+      if (!registeredName) {
         return ::emitError(loc)
                << "couldn't find a pattern operation corresponding to "
                << opName;
       }
     }
 
-    OperationState state(loc, potentialOpName);
+    OperationState state(loc, *registeredName);
     if (benefit != 1)
       state.addAttribute("benefit", builder.getI64IntegerAttr(benefit));
     if (parameter != -1) {
-      if (opName == "no_nan_add_sub_simplify" || opName == "while_simplify" ||
-          opName == "sum_to_conv" || opName == "while_licm" ||
-          opName == "slice_licm" || opName == "dot_general_licm" ||
-          opName == "reverse_licm" || opName == "reduce_licm" ||
-          opName == "reduce_window_licm" || opName == "dus_licm" ||
-          opName == "wrap_licm" || opName == "extend_licm" ||
-          opName == "rotate_licm" || opName == "pad_licm" ||
-          opName == "elementwise_licm" || opName == "concatenate_licm" ||
-          opName == "broadcastindim_licm" || opName == "reshape_licm" ||
-          opName == "transpose_licm" || opName == "convolution_licm" ||
-          opName == "dynamic_slice_licm" || opName == "scatter_licm" ||
-          opName == "gather_licm" || opName == "iota_licm" ||
-          opName == "transpose_elementwise" ||
-          opName == "transpose_elementwise_transpose" ||
-          opName == "transpose_like_broadcast_elementwise" ||
-          opName == "reshape_elementwise" ||
-          opName == "reshape_elementwise_only_fusible" ||
-          opName == "reshape_slice" || opName == "reshape_dynamic_slice" ||
-          opName == "extend_unary_elementwise" ||
-          opName == "wrap_unary_elementwise" ||
-          opName == "no_nan_mul_simplify" || opName == "no_nan_div_simplify" ||
-          opName == "no_nan_zero_base_pow_simplify" ||
-          opName == "no_nan_self_sub_simplify" ||
-          opName == "no_nan_compare_simplify" ||
-          opName == "no_nan_compare_abs" || opName == "abs_of_exp_simplify" ||
-          opName == "dot_general_simplify" || opName == "not_compare" ||
-          opName == "common_compare_expression_rewrite" ||
-          opName == "square_abs_simplify" || opName == "mul_zero_pad" ||
-          opName == "div_zero_pad" || opName == "binop_pad_to_concat_mul" ||
-          opName == "self_subtract_to_convolution_like" ||
-          opName == "self_add_to_convolution_like" ||
-          opName == "self_mul_to_convolution_like")
+      if (isBoolParameterPattern(opName))
         state.addAttribute("parameter", builder.getBoolAttr(parameter));
       else
         state.addAttribute("parameter", builder.getI64IntegerAttr(parameter));
