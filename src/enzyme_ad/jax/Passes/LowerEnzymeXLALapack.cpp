@@ -81,6 +81,16 @@ static SmallVector<Value> createBatchedJITCall(
   return results;
 }
 
+// Allocates a stack slot holding the integer `value` and returns its address.
+static Value allocateStackSlot(JITCallOpBodyBuilder &body, Type type,
+                               int64_t value) {
+  Value address = LLVM::AllocaOp::create(
+      body, LLVM::LLVMPointerType::get(body.getContext()), type,
+      body.imm(body.getI64Type(), 1));
+  LLVM::StoreOp::create(body, body.imm(type, value), address);
+  return address;
+}
+
 // Allocates a heap buffer of `numElements` elements of type `elementType`. The
 // caller must release it with `free`.
 // TODO query optimal size offline and allocate via `@CreateBuffer`
@@ -178,7 +188,7 @@ struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
 
     jit.body([&](JITCallOpBodyBuilder &body) {
       // `lwork = -1` makes the routine only write the optimal size to `work[0]`
-      Value lwork = body.stackSlot(blasIntType, -1);
+      Value lwork = allocateStackSlot(body, blasIntType, -1);
       Value optimalSize = LLVM::AllocaOp::create(
           body, LLVM::LLVMPointerType::get(body.getContext()), llvmElementType,
           body.imm(body.getI64Type(), 1));
@@ -504,9 +514,9 @@ struct OrgqrOpLowering : public OpRewritePattern<enzymexla::OrgqrOp> {
 
     jit.body([&](JITCallOpBodyBuilder &body) {
       // the op has no result to report `info`
-      Value info = body.stackSlot(blasIntType, 0);
+      Value info = allocateStackSlot(body, blasIntType, 0);
       // `lwork = -1` makes the routine only write the optimal size to `work[0]`
-      Value lwork = body.stackSlot(blasIntType, -1);
+      Value lwork = allocateStackSlot(body, blasIntType, -1);
       Value optimalSize = LLVM::AllocaOp::create(
           body, LLVM::LLVMPointerType::get(body.getContext()), llvmElementType,
           body.imm(body.getI64Type(), 1));
@@ -760,11 +770,11 @@ struct OrmqrOpLowering : public OpRewritePattern<enzymexla::OrmqrOp> {
 
     jit.body([&](JITCallOpBodyBuilder &body) {
       // the op has no result to report `info`
-      Value info = body.stackSlot(blasIntType, 0);
+      Value info = allocateStackSlot(body, blasIntType, 0);
       // Fortran compilers append the length of each character argument
       Value charLen = body.imm(rewriter.getI64Type(), 1);
       // `lwork = -1` makes the routine only write the optimal size to `work[0]`
-      Value lwork = body.stackSlot(blasIntType, -1);
+      Value lwork = allocateStackSlot(body, blasIntType, -1);
       Value optimalSize = LLVM::AllocaOp::create(
           body, LLVM::LLVMPointerType::get(body.getContext()), llvmElementType,
           body.imm(body.getI64Type(), 1));
@@ -957,7 +967,7 @@ struct GemqrtOpLowering : public OpRewritePattern<enzymexla::GemqrtOp> {
 
     jit.body([&](JITCallOpBodyBuilder &body) {
       // the op has no result to report `info`
-      Value info = body.stackSlot(blasIntType, 0);
+      Value info = allocateStackSlot(body, blasIntType, 0);
       // Fortran compilers append the length of each character argument
       Value charLen = body.imm(rewriter.getI64Type(), 1);
       Value numElements =

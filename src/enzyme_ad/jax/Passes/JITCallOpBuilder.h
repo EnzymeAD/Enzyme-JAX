@@ -77,10 +77,6 @@ public:
       function_ref<SmallVector<Value>(ArrayRef<std::pair<JITOperand, Type>>)>
           fetch);
 
-  /// Create a stack allocation holding the integer `value`, and return its
-  /// address. Each execution allocates, so it should not be used in a loop.
-  Value stackSlot(Type type, int64_t value);
-
   /// Create a call to the function `callee`. If the module does not have it,
   /// `JITCallOpBuilder::create` declares it. Return the result of the call, or
   /// null if `resultType` is null.

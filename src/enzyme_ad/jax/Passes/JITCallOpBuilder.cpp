@@ -88,14 +88,6 @@ SmallVector<Value> JITCallOpBodyBuilder::specializeOrFetch(
   return values;
 }
 
-Value JITCallOpBodyBuilder::stackSlot(Type type, int64_t value) {
-  Value address =
-      LLVM::AllocaOp::create(*this, LLVM::LLVMPointerType::get(getContext()),
-                             type, imm(getI64Type(), 1));
-  LLVM::StoreOp::create(*this, imm(type, value), address);
-  return address;
-}
-
 Value JITCallOpBodyBuilder::call(StringRef callee, ArrayRef<JITCallArg> args,
                                  Type resultType) {
   SmallVector<Value> operands;
