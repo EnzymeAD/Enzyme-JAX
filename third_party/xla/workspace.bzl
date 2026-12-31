@@ -5,12 +5,12 @@ load("@jax_deps//:deps.bzl", "XLA_COMMIT", "XLA_INTEGRITY")
 load("//:workspace.bzl", "XLA_PATCHES")
 load("//third_party/grpc:workspace.bzl", "xla_grpc_repository")
 
-# Temporary override ahead of JAX's next XLA roll (JAX 23768753c442 pins
-# openxla/xla@aba76ad8add6) to include openxla/xla@6be7d6fac30f
-# ([XLA] Subsume permutes with a subset of the pairs in CollectivePermuteCSE.)
-# and preceding SPMD/CollectivePermuteCSE/GPU comms fixes. Revert once
-# JAX_COMMIT rolls past openxla/xla@6be7d6fac30f.
-TEMPORARY_XLA_OVERRIDE_COMMIT = "6be7d6fac30f5023e0945d7003be21426e4772c9"
+# Temporary override ahead of JAX's next XLA roll (JAX 837741052f82 pins
+# openxla/xla@60e9ccf8fc55) to include openxla/xla@960be08ed756
+# ([XLA:SPMD] Sink scalar loop constants before SPMD partitioning.) and
+# preceding SPMD/CollectivePermuteCSE/GPU comms fixes. Revert once
+# JAX_COMMIT rolls past openxla/xla@960be08ed756.
+TEMPORARY_XLA_OVERRIDE_COMMIT = "960be08ed756463eb7f1f81aefa320205a28b18e"
 
 def repo(extra_patches = [], override_commit = TEMPORARY_XLA_OVERRIDE_COMMIT):
     commit = XLA_COMMIT
