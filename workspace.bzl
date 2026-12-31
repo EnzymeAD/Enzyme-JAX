@@ -60,6 +60,13 @@ XLA_PATCHES = [
     sed -i.bak0 "s,third_party/llvm/llvm-project/mlir/include/,,g" third_party/stablehlo/temporary.patch
     """,
     """
+    # Allow `!stablehlo.future` in `stablehlo.while`, `stablehlo.tuple`,
+    # `stablehlo.get_tuple_element` and `stablehlo.return`, so async MPI
+    # requests can be carried across loop iterations. tf_http_archive resolves
+    # patch labels from within @xla, hence the explicit main-repo `@//`.
+    sed -i.bak0 "s/stablehlo:temporary.patch\\\",/stablehlo:temporary.patch\\\", \\\"@\\/\\/:patches\\/stablehlo_future_while.patch\\\",/g" third_party/stablehlo/workspace.bzl
+    """,
+    """
     # Required for windows due to mingw std::call_once issue in ygg
 
 echo "" >> third_party/stablehlo/temporary.patch
