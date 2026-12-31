@@ -81,6 +81,26 @@ static SmallVector<Value> createBatchedJITCall(
   return results;
 }
 
+// Allocates a heap buffer of `numElements` elements of type `elementType`. The
+// caller must release it with `free`.
+// TODO query optimal size offline and allocate via `@CreateBuffer`
+static Value allocateWorkspace(JITCallOpBodyBuilder &body, Type elementType,
+                               Value numElements) {
+  int64_t elementBits = 0;
+  if (auto complexType = dyn_cast<ComplexType>(elementType))
+    elementBits = 2 * complexType.getElementType().getIntOrFloatBitWidth();
+  else
+    elementBits = elementType.getIntOrFloatBitWidth();
+
+  Type sizeType = body.getI64Type();
+  if (numElements.getType() != sizeType)
+    numElements = LLVM::SExtOp::create(body, sizeType, numElements);
+  Value numBytes = LLVM::MulOp::create(body, numElements,
+                                       body.imm(sizeType, elementBits / 8));
+  return body.call("malloc", {numBytes},
+                   LLVM::LLVMPointerType::get(body.getContext()));
+}
+
 struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
   std::string backend;
   int64_t blasIntWidth;
@@ -127,11 +147,16 @@ struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
     }
 
     auto blasIntType = rewriter.getIntegerType(blasIntWidth);
+    Type llvmElementType =
+        LLVMTypeConverter(rewriter.getContext()).convertType(inputElementType);
+    Type realType = inputElementType;
+    if (auto complexType = dyn_cast<ComplexType>(inputElementType))
+      realType = complexType.getElementType();
     SmallVector<int64_t> tauShape(batchShape);
     tauShape.push_back(std::min(mSize, nSize));
 
     JITCallOpBuilder jit(rewriter, op.getLoc(),
-                         "enzymexla_wrapper_lapacke_" + fn,
+                         "enzymexla_wrapper_lapack_" + fn,
                          /*sideEffectFree=*/true, batchShape);
     JITOperand m = jit.constant(blasIntType, mSize);
     JITOperand n = jit.constant(blasIntType, nSize);
@@ -143,12 +168,24 @@ struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
         jit.out(RankedTensorType::get(batchShape, blasIntType), -1);
 
     jit.body([&](JITCallOpBodyBuilder &body) {
-      // `101` for row-major, `102` for col-major
-      Value result = body.call("enzymexla_lapacke_" + fn,
-                               {body.imm(blasIntType, 102), body.load(m),
-                                body.load(n), a, body.load(lda), tau},
-                               blasIntType);
-      LLVM::StoreOp::create(body, op.getLoc(), result, body.arg(info));
+      // `lwork = -1` makes the routine only write the optimal size to `work[0]`
+      Value lwork = body.stackSlot(blasIntType, -1);
+      Value optimalSize = LLVM::AllocaOp::create(
+          body, LLVM::LLVMPointerType::get(body.getContext()), llvmElementType,
+          body.imm(body.getI64Type(), 1));
+      body.call("enzymexla_lapack_" + fn,
+                {m, n, a, lda, tau, optimalSize, lwork, info});
+
+      // the size is the real part if the element type is complex
+      Value size = LLVM::FPToSIOp::create(
+          body, blasIntType, LLVM::LoadOp::create(body, realType, optimalSize));
+      LLVM::StoreOp::create(body, size, lwork);
+      Value work = allocateWorkspace(body, inputElementType, size);
+
+      // real call
+      body.call("enzymexla_lapack_" + fn,
+                {m, n, a, lda, tau, work, lwork, info});
+      body.call("free", {work});
     });
 
     SmallVector<Value> results = jit.create();
@@ -322,7 +359,7 @@ struct GeqrtOpLowering : public OpRewritePattern<enzymexla::GeqrtOp> {
     tShape.append({blockSize, minMN});
 
     JITCallOpBuilder jit(rewriter, op.getLoc(),
-                         "enzymexla_wrapper_lapacke_" + fn,
+                         "enzymexla_wrapper_lapack_" + fn,
                          /*sideEffectFree=*/true, batchShape);
     JITOperand m = jit.constant(blasIntType, mSize);
     JITOperand n = jit.constant(blasIntType, nSize);
@@ -334,15 +371,15 @@ struct GeqrtOpLowering : public OpRewritePattern<enzymexla::GeqrtOp> {
     JITOperand ldt = jit.constant(blasIntType, blockSize);
     JITOperand info =
         jit.out(RankedTensorType::get(batchShape, blasIntType), -1);
+    JITOperand workSize =
+        jit.constant(rewriter.getI64Type(), blockSize * nSize);
 
     jit.body([&](JITCallOpBodyBuilder &body) {
-      // `101` for row-major, `102` for col-major
-      Value result =
-          body.call("enzymexla_lapacke_" + fn,
-                    {body.imm(blasIntType, 102), body.load(m), body.load(n),
-                     body.load(nb), a, body.load(lda), t, body.load(ldt)},
-                    blasIntType);
-      LLVM::StoreOp::create(body, op.getLoc(), result, body.arg(info));
+      Value work =
+          allocateWorkspace(body, inputElementType, body.load(workSize));
+      body.call("enzymexla_lapack_" + fn,
+                {m, n, nb, a, lda, t, ldt, work, info});
+      body.call("free", {work});
     });
 
     SmallVector<Value> results = jit.create();
@@ -406,9 +443,14 @@ struct OrgqrOpLowering : public OpRewritePattern<enzymexla::OrgqrOp> {
     }
 
     auto blasIntType = rewriter.getIntegerType(blasIntWidth);
+    Type llvmElementType =
+        LLVMTypeConverter(rewriter.getContext()).convertType(inputElementType);
+    Type realType = inputElementType;
+    if (auto complexType = dyn_cast<ComplexType>(inputElementType))
+      realType = complexType.getElementType();
 
     JITCallOpBuilder jit(rewriter, op.getLoc(),
-                         "enzymexla_wrapper_lapacke_" + fn,
+                         "enzymexla_wrapper_lapack_" + fn,
                          /*sideEffectFree=*/true, batchShape);
     JITOperand m = jit.constant(blasIntType, mSize);
     JITOperand n = jit.constant(blasIntType, nSize);
@@ -419,11 +461,24 @@ struct OrgqrOpLowering : public OpRewritePattern<enzymexla::OrgqrOp> {
     JITOperand tau = jit.in(op.getTau());
 
     jit.body([&](JITCallOpBodyBuilder &body) {
-      // `101` for row-major, `102` for col-major
-      body.call("enzymexla_lapacke_" + fn,
-                {body.imm(blasIntType, 102), body.load(m), body.load(n),
-                 body.load(k), a, body.load(lda), tau},
-                blasIntType);
+      // the op has no result to report `info`
+      Value info = body.stackSlot(blasIntType, 0);
+      // `lwork = -1` makes the routine only write the optimal size to `work[0]`
+      Value lwork = body.stackSlot(blasIntType, -1);
+      Value optimalSize = LLVM::AllocaOp::create(
+          body, LLVM::LLVMPointerType::get(body.getContext()), llvmElementType,
+          body.imm(body.getI64Type(), 1));
+      body.call("enzymexla_lapack_" + fn,
+                {m, n, k, a, lda, tau, optimalSize, lwork, info});
+
+      // the size is the real part if the element type is complex
+      Value size = LLVM::FPToSIOp::create(
+          body, blasIntType, LLVM::LoadOp::create(body, realType, optimalSize));
+      LLVM::StoreOp::create(body, size, lwork);
+      Value work = allocateWorkspace(body, inputElementType, size);
+      body.call("enzymexla_lapack_" + fn,
+                {m, n, k, a, lda, tau, work, lwork, info});
+      body.call("free", {work});
     });
 
     rewriter.replaceOp(op, jit.create());
@@ -576,7 +631,6 @@ struct OrmqrOpLowering : public OpRewritePattern<enzymexla::OrmqrOp> {
     assert(output_type == C_type && "`enzymexla.lapack.ormqr` requires `C` "
                                     "and `output` to have the same shape");
     (void)A_eltype;
-    (void)C_eltype;
     (void)tau_eltype;
     assert(A_eltype == C_eltype && A_eltype == tau_eltype &&
            "`enzymexla.lapack.ormqr` requires the same element type for all "
@@ -617,10 +671,15 @@ struct OrmqrOpLowering : public OpRewritePattern<enzymexla::OrmqrOp> {
     }
 
     auto blasIntType = rewriter.getIntegerType(blasIntWidth);
+    Type llvmElementType =
+        LLVMTypeConverter(rewriter.getContext()).convertType(C_eltype);
+    Type realType = C_eltype;
+    if (auto complexType = dyn_cast<ComplexType>(C_eltype))
+      realType = complexType.getElementType();
     auto charType = rewriter.getIntegerType(8);
 
     JITCallOpBuilder jit(rewriter, op.getLoc(),
-                         "enzymexla_wrapper_lapacke_" + fn,
+                         "enzymexla_wrapper_lapack_" + fn,
                          /*sideEffectFree=*/true, batchShape);
     JITOperand side = jit.constant(charType, side_value);
     JITOperand trans = jit.constant(charType, trans_value);
@@ -634,12 +693,28 @@ struct OrmqrOpLowering : public OpRewritePattern<enzymexla::OrmqrOp> {
     JITOperand ldc = jit.constant(blasIntType, C_shape[0]);
 
     jit.body([&](JITCallOpBodyBuilder &body) {
-      // `101` for row-major, `102` for col-major
-      body.call("enzymexla_lapacke_" + fn,
-                {body.imm(blasIntType, 102), body.load(side), body.load(trans),
-                 body.load(m), body.load(n), body.load(k), a, body.load(lda),
-                 reflectors, c, body.load(ldc)},
-                blasIntType);
+      // the op has no result to report `info`
+      Value info = body.stackSlot(blasIntType, 0);
+      // Fortran compilers append the length of each character argument
+      Value charLen = body.imm(rewriter.getI64Type(), 1);
+      // `lwork = -1` makes the routine only write the optimal size to `work[0]`
+      Value lwork = body.stackSlot(blasIntType, -1);
+      Value optimalSize = LLVM::AllocaOp::create(
+          body, LLVM::LLVMPointerType::get(body.getContext()), llvmElementType,
+          body.imm(body.getI64Type(), 1));
+      body.call("enzymexla_lapack_" + fn,
+                {side, trans, m, n, k, a, lda, reflectors, c, ldc, optimalSize,
+                 lwork, info, charLen, charLen});
+
+      // the size is the real part if the element type is complex
+      Value size = LLVM::FPToSIOp::create(
+          body, blasIntType, LLVM::LoadOp::create(body, realType, optimalSize));
+      LLVM::StoreOp::create(body, size, lwork);
+      Value work = allocateWorkspace(body, C_eltype, size);
+      body.call("enzymexla_lapack_" + fn,
+                {side, trans, m, n, k, a, lda, reflectors, c, ldc, work, lwork,
+                 info, charLen, charLen});
+      body.call("free", {work});
     });
 
     rewriter.replaceOp(op, jit.create());
@@ -762,7 +837,7 @@ struct GemqrtOpLowering : public OpRewritePattern<enzymexla::GemqrtOp> {
     auto charType = rewriter.getIntegerType(8);
 
     JITCallOpBuilder jit(rewriter, op.getLoc(),
-                         "enzymexla_wrapper_lapacke_" + fn,
+                         "enzymexla_wrapper_lapack_" + fn,
                          /*sideEffectFree=*/true, batchShape);
     JITOperand side = jit.constant(charType, side_value);
     JITOperand trans = jit.constant(charType, trans_value);
@@ -776,14 +851,20 @@ struct GemqrtOpLowering : public OpRewritePattern<enzymexla::GemqrtOp> {
     JITOperand ldt = jit.constant(blasIntType, ldt_value);
     JITOperand c = jit.inout(C, ColMajor);
     JITOperand ldc = jit.constant(blasIntType, ldc_value);
+    JITOperand workSize =
+        jit.constant(rewriter.getI64Type(),
+                     nb_value * (side_value == 'L' ? C_shape[1] : C_shape[0]));
 
     jit.body([&](JITCallOpBodyBuilder &body) {
-      // `101` for row-major, `102` for col-major
-      body.call("enzymexla_lapacke_" + fn,
-                {body.imm(blasIntType, 102), body.load(side), body.load(trans),
-                 body.load(m), body.load(n), body.load(k), body.load(nb), v,
-                 body.load(ldv), t, body.load(ldt), c, body.load(ldc)},
-                blasIntType);
+      // the op has no result to report `info`
+      Value info = body.stackSlot(blasIntType, 0);
+      // Fortran compilers append the length of each character argument
+      Value charLen = body.imm(rewriter.getI64Type(), 1);
+      Value work = allocateWorkspace(body, C_eltype, body.load(workSize));
+      body.call("enzymexla_lapack_" + fn,
+                {side, trans, m, n, k, nb, v, ldv, t, ldt, c, ldc, work, info,
+                 charLen, charLen});
+      body.call("free", {work});
     });
 
     rewriter.replaceOp(op, jit.create());
