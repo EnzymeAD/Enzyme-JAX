@@ -240,8 +240,9 @@ struct LowerCommMpiCommRankOpToJIT
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
       // TODO error checking: currently, we ignore the int return code
-      body.call(function_name, {body.load(comm, type_ptr), rank}, type_i32);
+      body.call(function_name, {comm_ptr, rank}, type_i32);
     });
 
     rewriter.replaceOp(op, jit.create());
@@ -270,8 +271,9 @@ struct LowerCommMpiCommSizeOpToJIT
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
       // TODO error checking: currently, we ignore the int return code
-      body.call(function_name, {body.load(comm, type_ptr), size}, type_i32);
+      body.call(function_name, {comm_ptr, size}, type_i32);
     });
 
     rewriter.replaceOp(op, jit.create());
@@ -303,10 +305,11 @@ struct LowerCommMpiCommSplitOpToJIT
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
+      Value color_val = LLVM::LoadOp::create(body, type_i32, body.arg(color));
+      Value key_val = LLVM::LoadOp::create(body, type_i32, body.arg(key));
       // TODO error checking: currently, we ignore the int return code
-      body.call(function_name,
-                {body.load(comm, type_ptr), body.load(color), body.load(key),
-                 newcomm},
+      body.call(function_name, {comm_ptr, color_val, key_val, newcomm},
                 type_i32);
     });
 
@@ -336,8 +339,9 @@ struct LowerCommMpiBarrierOpToJIT
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
       // TODO error checking: currently, we ignore the int return code
-      body.call(function_name, {body.load(comm, type_ptr)}, type_i32);
+      body.call(function_name, {comm_ptr}, type_i32);
     });
 
     jit.create();
@@ -389,10 +393,15 @@ struct LowerCommMpiSendOpToJIT : public OpConversionPattern<comm::MpiSendOp> {
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value count_val = LLVM::LoadOp::create(body, type_i32, body.arg(count));
+      Value datatype_ptr =
+          LLVM::LoadOp::create(body, type_ptr, body.arg(datatype));
+      Value dest_val = LLVM::LoadOp::create(body, type_i32, body.arg(dest));
+      Value tag_val = LLVM::LoadOp::create(body, type_i32, body.arg(tag));
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
       // TODO error checking: currently, we ignore the int return code
       body.call(function_name,
-                {buffer, body.load(count), body.load(datatype, type_ptr),
-                 body.load(dest), body.load(tag), body.load(comm, type_ptr)},
+                {buffer, count_val, datatype_ptr, dest_val, tag_val, comm_ptr},
                 type_i32);
     });
 
@@ -452,10 +461,15 @@ struct LowerCommMpiIsendOpToJIT : public OpConversionPattern<comm::MpiIsendOp> {
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value count_val = LLVM::LoadOp::create(body, type_i32, body.arg(count));
+      Value datatype_ptr =
+          LLVM::LoadOp::create(body, type_ptr, body.arg(datatype));
+      Value dest_val = LLVM::LoadOp::create(body, type_i32, body.arg(dest));
+      Value tag_val = LLVM::LoadOp::create(body, type_i32, body.arg(tag));
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
       // TODO error checking: currently, we ignore the int return code
       body.call(function_name,
-                {buffer, body.load(count), body.load(datatype, type_ptr),
-                 body.load(dest), body.load(tag), body.load(comm, type_ptr),
+                {buffer, count_val, datatype_ptr, dest_val, tag_val, comm_ptr,
                  request},
                 type_i32);
     });
@@ -511,11 +525,12 @@ struct LowerCommMpiRecvOpToJIT : public OpConversionPattern<comm::MpiRecvOp> {
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
-      Value count_val = body.load(count);
-      Value datatype_ptr = body.load(datatype, type_ptr);
-      Value src_val = body.load(src);
-      Value tag_val = body.load(tag);
-      Value comm_ptr = body.load(comm, type_ptr);
+      Value count_val = LLVM::LoadOp::create(body, type_i32, body.arg(count));
+      Value datatype_ptr =
+          LLVM::LoadOp::create(body, type_ptr, body.arg(datatype));
+      Value src_val = LLVM::LoadOp::create(body, type_i32, body.arg(src));
+      Value tag_val = LLVM::LoadOp::create(body, type_i32, body.arg(tag));
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
       // we are ignoring `MPI_Status` argument for now
       Value status_ptr =
           createMpiPtrConstant(body, op.getLoc(), status_ignore_val.get());
@@ -582,10 +597,15 @@ struct LowerCommMpiIrecvOpToJIT : public OpConversionPattern<comm::MpiIrecvOp> {
       // MPI still uses the buffer after the call returns
       body.setArgAttr(buffer, LLVM::LLVMDialect::getWriteOnlyAttrName(),
                       nullptr);
+      Value count_val = LLVM::LoadOp::create(body, type_i32, body.arg(count));
+      Value datatype_ptr =
+          LLVM::LoadOp::create(body, type_ptr, body.arg(datatype));
+      Value src_val = LLVM::LoadOp::create(body, type_i32, body.arg(src));
+      Value tag_val = LLVM::LoadOp::create(body, type_i32, body.arg(tag));
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
       // TODO error checking: currently, we ignore the int return code
       body.call(function_name,
-                {buffer, body.load(count), body.load(datatype, type_ptr),
-                 body.load(src), body.load(tag), body.load(comm, type_ptr),
+                {buffer, count_val, datatype_ptr, src_val, tag_val, comm_ptr,
                  request},
                 type_i32);
     });
@@ -682,7 +702,8 @@ struct LowerCommMpiWaitallOpToJIT
       Value array_of_requests = LLVM::AllocaOp::create(
           body, op.getLoc(), type_ptr, type_request, count);
       for (auto [i, request] : llvm::enumerate(requests)) {
-        Value request_val = body.load(request);
+        Value request_val =
+            LLVM::LoadOp::create(body, type_request, body.arg(request));
         Value slot = LLVM::GEPOp::create(
             body, op.getLoc(), type_ptr, type_request, array_of_requests,
             ArrayRef<LLVM::GEPArg>{static_cast<int32_t>(i)});
@@ -764,12 +785,16 @@ struct LowerCommMpiAllreduceOpToJIT
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value count_val = LLVM::LoadOp::create(body, type_i32, body.arg(count));
+      Value datatype_ptr =
+          LLVM::LoadOp::create(body, type_ptr, body.arg(datatype));
+      Value mpi_op_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(mpi_op));
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
       // TODO error checking: currently, we ignore the int return code
-      body.call(function_name,
-                {sendbuf, recvbuf, body.load(count),
-                 body.load(datatype, type_ptr), body.load(mpi_op, type_ptr),
-                 body.load(comm, type_ptr)},
-                type_i32);
+      body.call(
+          function_name,
+          {sendbuf, recvbuf, count_val, datatype_ptr, mpi_op_ptr, comm_ptr},
+          type_i32);
     });
 
     rewriter.replaceOp(op, jit.create());
@@ -832,11 +857,16 @@ struct LowerCommMpiReduceOpToJIT
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value count_val = LLVM::LoadOp::create(body, type_i32, body.arg(count));
+      Value datatype_ptr =
+          LLVM::LoadOp::create(body, type_ptr, body.arg(datatype));
+      Value mpi_op_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(mpi_op));
+      Value root_val = LLVM::LoadOp::create(body, type_i32, body.arg(root));
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
       // TODO error checking: currently, we ignore the int return code
       body.call(function_name,
-                {sendbuf, recvbuf, body.load(count),
-                 body.load(datatype, type_ptr), body.load(mpi_op, type_ptr),
-                 body.load(root), body.load(comm, type_ptr)},
+                {sendbuf, recvbuf, count_val, datatype_ptr, mpi_op_ptr,
+                 root_val, comm_ptr},
                 type_i32);
     });
 
@@ -886,10 +916,14 @@ struct LowerCommMpiBcastOpToJIT : public OpConversionPattern<comm::MpiBcastOp> {
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value count_val = LLVM::LoadOp::create(body, type_i32, body.arg(count));
+      Value datatype_ptr =
+          LLVM::LoadOp::create(body, type_ptr, body.arg(datatype));
+      Value root_val = LLVM::LoadOp::create(body, type_i32, body.arg(root));
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
       // TODO error checking: currently, we ignore the int return code
       body.call(function_name,
-                {buffer, body.load(count), body.load(datatype, type_ptr),
-                 body.load(root), body.load(comm, type_ptr)},
+                {buffer, count_val, datatype_ptr, root_val, comm_ptr},
                 type_i32);
     });
 

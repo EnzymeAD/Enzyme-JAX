@@ -3,7 +3,6 @@
 #include "Enzyme/MLIR/Dialect/Dialect.h"
 #include "Enzyme/MLIR/Dialect/Ops.h"
 #include "Enzyme/MLIR/Passes/EnzymeBatchPass.h"
-#include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Utils/IndexingUtils.h"
 #include "mlir/IR/Matchers.h"
@@ -33,16 +32,6 @@ Value JITCallOpBodyBuilder::arg(JITOperand operand) {
   assert(operand.index && *operand.index < callBuilder.operands.size() &&
          "operand was not declared on this builder");
   return wrapper.getArgument(*operand.index);
-}
-
-Value JITCallOpBodyBuilder::load(JITOperand operand, Type type) {
-  Value address = arg(operand);
-  RankedTensorType operandType = callBuilder.operandTypes[*operand.index];
-  assert(operandType.getRank() == 0 && "only scalar operands can be loaded");
-  if (!type)
-    type = LLVMTypeConverter(getContext())
-               .convertType(operandType.getElementType());
-  return LLVM::LoadOp::create(*this, type, address);
 }
 
 Value JITCallOpBodyBuilder::imm(Type type, int64_t value, StringRef name) {

@@ -403,8 +403,9 @@ struct GeqrtOpLowering : public OpRewritePattern<enzymexla::GeqrtOp> {
                /*batch=*/false);
 
     jit.body([&](JITCallOpBodyBuilder &body) {
-      Value work =
-          allocateWorkspace(body, inputElementType, body.load(workSize));
+      Value numElements =
+          LLVM::LoadOp::create(body, body.getI64Type(), body.arg(workSize));
+      Value work = allocateWorkspace(body, inputElementType, numElements);
       body.call("enzymexla_lapack_" + fn,
                 {m, n, nb, a, lda, t, ldt, work, info});
       body.call("free", {work});
@@ -959,7 +960,9 @@ struct GemqrtOpLowering : public OpRewritePattern<enzymexla::GemqrtOp> {
       Value info = body.stackSlot(blasIntType, 0);
       // Fortran compilers append the length of each character argument
       Value charLen = body.imm(rewriter.getI64Type(), 1);
-      Value work = allocateWorkspace(body, C_eltype, body.load(workSize));
+      Value numElements =
+          LLVM::LoadOp::create(body, body.getI64Type(), body.arg(workSize));
+      Value work = allocateWorkspace(body, C_eltype, numElements);
       body.call("enzymexla_lapack_" + fn,
                 {side, trans, m, n, k, nb, v, ldv, t, ldt, c, ldc, work, info,
                  charLen, charLen});
