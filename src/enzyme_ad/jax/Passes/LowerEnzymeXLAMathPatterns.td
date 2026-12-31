@@ -122,6 +122,9 @@ def : Pat<(SoftplusOp:$op $x),
 
 def : Pat<(LGammaOp $x), (CHLO_LgammaOp $x)>;
 
+// The scalar form, found in kernel bodies, is lowered to LLVM instead.
+def : Pat<(NextAfterOp AnyRankedTensor:$x, $y), (CHLO_NextAfterOp $x, $y)>;
+
 // ELU / SELU / CELU
 //
 // The exponential branch is evaluated on min(x, 0): the select discards it for

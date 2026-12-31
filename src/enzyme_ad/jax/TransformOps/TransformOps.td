@@ -380,6 +380,10 @@ def ApplyGeluConstProp : EnzymeHLOOptionalParameterPatternOp<
     "gelu_const_prop">{
   let patterns = ["GeluConstProp"];
 }
+def ApplyNextAfterConstProp : EnzymeHLOPatternOp<
+    "next_after_const_prop">{
+  let patterns = ["NextAfterConstProp<chlo::NextAfterOp>", "NextAfterConstProp<enzymexla::NextAfterOp>"];
+}
 def ApplyTGammaConstProp : EnzymeHLOPatternOp<
     "tgamma_const_prop">{
   let patterns = ["TGammaConstProp"];

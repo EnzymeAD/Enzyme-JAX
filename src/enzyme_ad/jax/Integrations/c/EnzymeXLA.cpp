@@ -952,6 +952,7 @@ static void addConstPropPasses(std::vector<std::string> &list,
   // Unary constant propagation
   list.push_back("chlo_inf_const_prop<16>");
   list.push_back("tgamma_const_prop<16>");
+  list.push_back("next_after_const_prop<16>");
   list.push_back("lgamma_const_prop<16>");
   list.push_back("gamma_const_prop<16>");
   list.push_back("binomial_progress_const_prop<16>");

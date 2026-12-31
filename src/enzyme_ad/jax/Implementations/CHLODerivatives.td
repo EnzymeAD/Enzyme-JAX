@@ -138,6 +138,17 @@ def : HLOInactiveOp<"IsNegInfOp">;
 
 def : HLOInactiveOp<"IsPosInfOp">;
 
+def ZeroTangent : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, [{
+  auto shadowType = cast<AutoDiffTypeInterface>(
+      cast<AutoDiffTypeInterface>(op.getType()).getShadowType(gutils->width));
+  shadowType.createNullValue(builder, op.getLoc());
+}]>;
+
+// The result is within one ulp of x, and y only gives the direction.
+def : HLODerivative<"NextAfterOp", (Op $x, $y), [(DiffeRet), (InactiveArg)],
+  (SelectIfActive $x, (Shadow $x), (ZeroTangent))
+>;
+
 def : HLODerivative<"PolygammaOp", (Op $n, $x),
                     [
                       (AssertingInactiveArg),

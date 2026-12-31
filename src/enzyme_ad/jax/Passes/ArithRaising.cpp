@@ -908,6 +908,7 @@ struct ArithRaisingPass
         RaiseBinary<arith::ShRSIOp,    stablehlo::ShiftRightArithmeticOp, mhlo::ShiftRightArithmeticOp>,
         RaiseBinary<arith::ShRUIOp,    stablehlo::ShiftRightLogicalOp, mhlo::ShiftRightLogicalOp>,
         RaiseBinary<math::Atan2Op,     stablehlo::Atan2Op,     mhlo::Atan2Op>,
+        RaiseBinary<enzymexla::NextAfterOp, chlo::NextAfterOp, chlo::NextAfterOp>,
 
         RaiseUnsignedBinary<arith::DivUIOp, stablehlo::DivOp,  mhlo::DivOp>,
         RaiseUnsignedBinary<arith::MaxUIOp, stablehlo::MaxOp,  mhlo::MaxOp>,
