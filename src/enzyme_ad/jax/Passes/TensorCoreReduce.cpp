@@ -11,6 +11,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/TypeUtilities.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/WalkPatternRewriteDriver.h"
 #include "src/enzyme_ad/jax/Implementations/TritonPointerUtils.h"
 #include "src/enzyme_ad/jax/Passes/EnzymeTritonPatterns.h"
@@ -496,11 +497,19 @@ private:
   GradientDot match;
 };
 
+// Rotary pullbacks split and rejoin a reshaped tile. A bias gradient can
+// also reduce the tile to a vector. Do not conflate independent reductions.
+static bool forwardsLoopGradient(Operation *op) {
+  if (auto reduce = dyn_cast<tt::ReduceOp>(op))
+    return isa_and_nonnull<arith::AddFOp>(reduce.getSingleCombiner());
+  return isa<tt::ReshapeOp, tt::SplitOp, tt::JoinOp, tt::ExpandDimsOp>(op);
+}
+
 // Canonicalization can inline the diagonal tile before the reduction.
 // Follow same-block producers of an additive initializer. For an atomic
 // reduction a nested loop may also capture the scaled tile directly.
 static bool feedsReduction(Value start, ArrayRef<int64_t> gradients,
-                           bool followCarry = false) {
+                           bool followLoop = false) {
   llvm::SmallSetVector<Value, 8> worklist;
   worklist.insert(start);
   for (unsigned i = 0; i < worklist.size(); ++i) {
@@ -511,11 +520,17 @@ static bool feedsReduction(Value start, ArrayRef<int64_t> gradients,
             atomic && atomic.getVal() == use.get() &&
             isGradientAdd(atomic, gradients))
           return true;
-        // A signed product can update the state that feeds a gradient
-        // on the next iteration. Follow only the corresponding iter_arg.
-        if (followCarry && isa<scf::YieldOp>(user))
-          if (auto loop = dyn_cast<scf::ForOp>(user->getParentOp()))
-            worklist.insert(loop.getRegionIterArg(use.getOperandNumber()));
+        if (followLoop) {
+          if (auto desc = dyn_cast<tt::DescriptorReduceOp>(user);
+              desc && desc.getSrc() == use.get() &&
+              isGradientAdd(desc, gradients))
+            return true;
+          // A product can feed a gradient on the next iteration. Follow
+          // only the corresponding iter_arg, even for multi-state scans.
+          if (isa<scf::YieldOp>(user))
+            if (auto loop = dyn_cast<scf::ForOp>(user->getParentOp()))
+              worklist.insert(loop.getRegionIterArg(use.getOperandNumber()));
+        }
       } else if (user->getBlock() != start.getParentBlock()) {
         continue;
       } else if (auto loop = dyn_cast<scf::ForOp>(user)) {
@@ -529,7 +544,8 @@ static bool feedsReduction(Value start, ArrayRef<int64_t> gradients,
           return true;
       }
       if (isa_and_nonnull<arith::ArithDialect>(user->getDialect()) ||
-          isa<tt::DotOp, tt::TransOp>(user)) {
+          isa<tt::DotOp, tt::TransOp>(user) ||
+          (followLoop && forwardsLoopGradient(user))) {
         worklist.insert(user->result_begin(), user->result_end());
       }
     }
@@ -556,6 +572,22 @@ struct NarrowGradientDotInputs : OpRewritePattern<tt::DotOp> {
     return sub && !sub.getRoundingmode() &&
            matchPattern(sub.getLhs(), m_AnyZeroFloat()) &&
            promotedFrom(sub.getRhs(), elem);
+  }
+
+  // The adjoint may be computed in the loop (e.g. dout * gate) instead
+  // of arriving as an iter_arg. matchDot guarantees a matching promotion
+  // on at least one side. Leave loads, captures and the independently
+  // selectable negated promotions alone.
+  static bool loopInput(tt::DotOp dot, Type elem) {
+    if (GradientDot::carriedInput(dot))
+      return true;
+    if (!isa<scf::ForOp>(dot->getParentOp()))
+      return false;
+    Value input = promotedFrom(dot.getA(), elem) ? dot.getB() : dot.getA();
+    Operation *def = input.getDefiningOp();
+    return def && def->getBlock() == dot->getBlock() && def->getNumOperands() &&
+           isPure(def) && !isa<arith::ExtFOp>(def) &&
+           !negatedPromotion(input, elem);
   }
 
   // A causal mask can separate a rounded score product from the scale
@@ -723,9 +755,9 @@ struct NarrowGradientDotInputs : OpRewritePattern<tt::DotOp> {
       rewriter.replaceOp(*trunc->getUsers().begin(), dot.getResult());
       return success();
     }
-    if ((!hasNegation && !(carried && GradientDot::carriedInput(dot)) &&
-         !maskedProduct(dot, trunc, elem)) ||
-        !feedsReduction(trunc, gradients, /*followCarry=*/hasNegation))
+    bool followLoop = hasNegation || (carried && loopInput(dot, elem));
+    if ((!followLoop && !maskedProduct(dot, trunc, elem)) ||
+        !feedsReduction(trunc, gradients, followLoop))
       return failure();
 
     Reduction::narrowInputs(rewriter, dot, elem);
