@@ -1,4 +1,5 @@
 // RUN: enzymexlamlir-opt --split-input-file --verify-diagnostics %s | FileCheck %s
+// RUN: enzymexlamlir-opt --canonicalize --split-input-file --verify-diagnostics %s | FileCheck %s --check-prefix=CANON
 
 
 // CHECK-LABEL: func.func @tall(
@@ -46,4 +47,20 @@ func.func @invalid_wide(%a: tensor<4x8xf32>, %b: tensor<4xf32>) {
   // expected-error @+1 {{requires at least as many rows as columns}}
   %0 = enzymexla.lapack.orgqr %a, %b : (tensor<4x8xf32>, tensor<4xf32>) -> tensor<4x8xf32>
   return
+}
+
+// -----
+
+// CANON-LABEL: func.func @fold_empty(
+func.func @fold_empty(%A: tensor<8x0xf32>, %tau: tensor<0xf32>) -> tensor<8x0xf32> {
+  // CANON-NEXT: return %arg0 : tensor<8x0xf32>
+  %0 = enzymexla.lapack.orgqr %A, %tau : (tensor<8x0xf32>, tensor<0xf32>) -> tensor<8x0xf32>
+  return %0 : tensor<8x0xf32>
+}
+
+// CANON-LABEL: func.func @fold_empty_batch(
+func.func @fold_empty_batch(%A: tensor<0x8x4xf32>, %tau: tensor<0x4xf32>) -> tensor<0x8x4xf32> {
+  // CANON-NEXT: return %arg0 : tensor<0x8x4xf32>
+  %0 = enzymexla.lapack.orgqr %A, %tau : (tensor<0x8x4xf32>, tensor<0x4xf32>) -> tensor<0x8x4xf32>
+  return %0 : tensor<0x8x4xf32>
 }

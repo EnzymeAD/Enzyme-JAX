@@ -970,6 +970,7 @@ def QRFactorizationOp: EnzymeXLA_Op<"linalg.qr", [Pure]> {
   }];
 
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 def SVDFactorizationOp : EnzymeXLA_Op<"linalg.svd", [Pure]> {
@@ -993,6 +994,7 @@ def SVDFactorizationOp : EnzymeXLA_Op<"linalg.svd", [Pure]> {
   }];
 
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 def GeqrfOp : EnzymeXLA_Op<"lapack.geqrf", [Pure]> {
@@ -1082,6 +1084,7 @@ def OrgqrOp : EnzymeXLA_Op<"lapack.orgqr", [Pure]> {
     $input `,` $tau attr-dict `:` functional-type(operands, results)
   }];
 
+  let hasFolder = 1;
   let hasVerifier = 1;
 }
 
@@ -1111,7 +1114,9 @@ def OrmqrOp : EnzymeXLA_Op<"lapack.ormqr", [Pure]> {
     $A `,` $tau `,` $C prop-dict attr-dict `:` functional-type(operands, results)
   }];
 
+  let hasFolder = 1;
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 def GemqrtOp : EnzymeXLA_Op<"lapack.gemqrt", [Pure]> {
@@ -1140,7 +1145,9 @@ def GemqrtOp : EnzymeXLA_Op<"lapack.gemqrt", [Pure]> {
     $V `,` $T `,` $C prop-dict attr-dict `:` functional-type(operands, results)
   }];
 
+  let hasFolder = 1;
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 // TODO compute the permutation from the pivots outside of this op, so that the
@@ -1185,6 +1192,7 @@ def GetriOp : EnzymeXLA_Op<"lapack.getri", [Pure]> {
     $input `,` $ipiv attr-dict `:` functional-type(operands, results)
   }];
 
+  let hasFolder = 1;
   let hasVerifier = 1;
 }
 
@@ -1214,6 +1222,7 @@ def GesddOp : EnzymeXLA_Op<"lapack.gesdd", [Pure]> {
   }];
 
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 def GesvdOp : EnzymeXLA_Op<"lapack.gesvd", [Pure]> {
@@ -1242,6 +1251,7 @@ def GesvdOp : EnzymeXLA_Op<"lapack.gesvd", [Pure]> {
   }];
 
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 def GesvjOp : EnzymeXLA_Op<"lapack.gesvj", [Pure]> {
@@ -1270,6 +1280,7 @@ def GesvjOp : EnzymeXLA_Op<"lapack.gesvj", [Pure]> {
   }];
 
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 def GtsvOp : EnzymeXLA_Op<"lapack.gtsv", [Pure]> {
