@@ -51,21 +51,82 @@ struct QRFactorizationOpLowering
 
   LogicalResult matchAndRewrite(enzymexla::QRFactorizationOp op,
                                 PatternRewriter &rewriter) const override {
-    OpBuilder::InsertionGuard guard(rewriter);
-    rewriter.setInsertionPoint(op);
+    auto loc = op.getLoc();
+    auto inputType = cast<RankedTensorType>(op.getInput().getType());
+    auto rank = inputType.getRank();
+    if (rank < 2 || !inputType.hasStaticShape())
+      return rewriter.notifyMatchFailure(
+          op, "requires statically shaped input with rank >= 2");
+
+    auto elemType = inputType.getElementType();
+    auto batchShape = inputType.getShape().drop_back(2);
+    int64_t m = inputType.getDimSize(rank - 2);
+    int64_t n = inputType.getDimSize(rank - 1);
+    int64_t k = std::min(m, n);
+    int64_t innerDim = op.getFull() ? m : k;
+
+    auto makeType = [&](ArrayRef<int64_t> trailing) {
+      SmallVector<int64_t> shape(batchShape.begin(), batchShape.end());
+      shape.append(trailing.begin(), trailing.end());
+      return RankedTensorType::get(shape, elemType);
+    };
+
+    auto qType = makeType({m, innerDim});
+    auto rType = makeType({innerDim, n});
+    auto tauType = makeType({k});
+    auto infoType = cast<RankedTensorType>(op.getInfo().getType());
+    if (op.getQ().getType() != qType || op.getR().getType() != rType ||
+        infoType.getShape() != batchShape ||
+        !isa<IntegerType>(infoType.getElementType()))
+      return rewriter.notifyMatchFailure(
+          op, "unexpected QR result shapes for mode");
 
     auto geqrfOp = enzymexla::GeqrfOp::create(
-        rewriter, op.getLoc(), op->getResultTypes(), op.getInput());
-    auto R = geqrfOp.getOutput();
-    auto tau = geqrfOp.getTau();
-    auto info = geqrfOp.getInfo();
+        rewriter, loc, TypeRange{inputType, tauType, infoType}, op.getInput());
+    Value packed = geqrfOp.getOutput();
+    Value tau = geqrfOp.getTau();
+    Value info = geqrfOp.getInfo();
 
-    auto orgqrOp = enzymexla::OrgqrOp::create(
-        rewriter, op.getLoc(), op->getResult(0).getType(), R, tau);
-    auto Q = orgqrOp.getOutput();
+    SmallVector<int64_t> zeros(rank, 0);
+    SmallVector<int64_t> strides(rank, 1);
 
-    rewriter.replaceAllOpUsesWith(op, ValueRange{Q, R, info});
+    // orgqr forms Q in-place from a [..., m, innerDim] buffer with k
+    // reflectors: pad tall matrices for full QR, or slice wide matrices to
+    // [..., m, m].
+    Value reflectors;
+    if (innerDim > n) {
+      auto padElemType = RankedTensorType::get({}, elemType);
+      Value padVal = stablehlo::ConstantOp::create(
+          rewriter, loc, padElemType,
+          cast<ElementsAttr>(makeAttr(padElemType, 0)));
+      auto zeroPad = rewriter.getDenseI64ArrayAttr(zeros);
+      SmallVector<int64_t> padHigh(zeros);
+      padHigh.back() = innerDim - n;
+      reflectors = stablehlo::PadOp::create(
+          rewriter, loc, packed, padVal, zeroPad,
+          rewriter.getDenseI64ArrayAttr(padHigh), zeroPad);
+    } else {
+      reflectors = stablehlo::SliceOpCreate(rewriter, loc, packed, zeros,
+                                            qType.getShape(), strides);
+    }
+    Value Q = enzymexla::OrgqrOp::create(rewriter, loc, qType, reflectors, tau)
+                  .getOutput();
 
+    // geqrf packs Householder reflectors below the diagonal; slice to rType
+    // and zero entries with row > col.
+    Value R = stablehlo::SliceOpCreate(rewriter, loc, packed, zeros,
+                                       rType.getShape(), strides);
+    auto idxType =
+        RankedTensorType::get(rType.getShape(), rewriter.getI64Type());
+    Value rows = stablehlo::IotaOp::create(rewriter, loc, idxType, rank - 2);
+    Value cols = stablehlo::IotaOp::create(rewriter, loc, idxType, rank - 1);
+    Value isUpper = stablehlo::CompareOp::create(
+        rewriter, loc, rows, cols, stablehlo::ComparisonDirection::LE);
+    Value zeroR = stablehlo::ConstantOp::create(
+        rewriter, loc, rType, cast<ElementsAttr>(makeAttr(rType, 0)));
+    R = stablehlo::SelectOp::create(rewriter, loc, isUpper, R, zeroR);
+
+    rewriter.replaceOp(op, ValueRange{Q, R, info});
     return success();
   }
 };

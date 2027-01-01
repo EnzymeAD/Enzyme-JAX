@@ -938,15 +938,19 @@ def QRFactorizationOp: EnzymeXLA_Op<"linalg.qr", [Pure]> {
     orthogonal (unitary if complex) matrix Q and an upper triangular matrix R,
     such that A = QR.
 
-    If A has size m x n and m > n, Q is an m x n isometric matrix. If m < n, R
-    will be a m x n trapezoidal matrix.
+    If A has shape [..., m, n] and k = min(m, n):
+    - When `full = false` (default, thin/reduced QR), Q has shape [..., m, k]
+      and R has shape [..., k, n].
+    - When `full = true` (full/complete QR), Q has shape [..., m, m] and R has
+      shape [..., m, n].
 
     This operation is modeled after the mathematical formulation of the QR
     factorization, and not after LAPACK's compact formats.
   }];
 
   let arguments = (ins
-    HLO_Tensor:$input
+    HLO_Tensor:$input,
+    DefaultValuedAttr<BoolAttr, "false">:$full
   );
 
   let results = (outs
@@ -956,7 +960,7 @@ def QRFactorizationOp: EnzymeXLA_Op<"linalg.qr", [Pure]> {
   );
 
   let assemblyFormat = [{
-    $input attr-dict `:` functional-type($input, results)
+    $input prop-dict attr-dict `:` functional-type($input, results)
   }];
 }
 
