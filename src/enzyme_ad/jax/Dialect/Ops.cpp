@@ -2277,6 +2277,47 @@ LogicalResult GtsvOp::verify() {
 
 namespace {
 
+/// Disables `full` if the thin QR already has the same shapes.
+struct DropRedundantFullQR : public OpRewritePattern<QRFactorizationOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(QRFactorizationOp op,
+                                PatternRewriter &rewriter) const override {
+    auto shape = op.getInput().getType().getShape().take_back(2);
+    if (!op.getFull() || ShapedType::isDynamicShape(shape))
+      return failure();
+
+    // thin Q is m x min(m, n), so it is already m x m if m <= n
+    if (shape[0] > shape[1])
+      return failure();
+
+    rewriter.modifyOpInPlace(
+        op, [&] { op.setFullAttr(rewriter.getBoolAttr(false)); });
+    return success();
+  }
+};
+
+/// Disables `full` if the thin SVD already has the same shapes.
+template <typename OpTy>
+struct DropRedundantFullSVD : public OpRewritePattern<OpTy> {
+  using OpRewritePattern<OpTy>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(OpTy op,
+                                PatternRewriter &rewriter) const override {
+    auto shape = op.getInput().getType().getShape().take_back(2);
+    if (!op.getFull() || ShapedType::isDynamicShape(shape))
+      return failure();
+
+    // thin U and Vt are only both square if the input is square
+    if (shape[0] != shape[1])
+      return failure();
+
+    rewriter.modifyOpInPlace(
+        op, [&] { op.setFullAttr(rewriter.getBoolAttr(false)); });
+    return success();
+  }
+};
+
 /// Replaces `adjoint` with `transpose` for real element types, where both are
 /// the same operation but LAPACK's ?ormqr and ?gemqrt only accept the latter.
 template <typename OpTy>
@@ -2316,6 +2357,16 @@ struct SkipUnusedSingularVectors : public OpRewritePattern<OpTy> {
 };
 
 } // namespace
+
+void QRFactorizationOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                                    MLIRContext *context) {
+  results.add<DropRedundantFullQR>(context);
+}
+
+void SVDFactorizationOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                                     MLIRContext *context) {
+  results.add<DropRedundantFullSVD<SVDFactorizationOp>>(context);
+}
 
 void OrmqrOp::getCanonicalizationPatterns(RewritePatternSet &results,
                                           MLIRContext *context) {
@@ -2369,16 +2420,19 @@ OpFoldResult GetriOp::fold(FoldAdaptor adaptor) {
 
 void GesddOp::getCanonicalizationPatterns(RewritePatternSet &results,
                                           MLIRContext *context) {
+  results.add<DropRedundantFullSVD<GesddOp>>(context);
   results.add<SkipUnusedSingularVectors<GesddOp>>(context);
 }
 
 void GesvdOp::getCanonicalizationPatterns(RewritePatternSet &results,
                                           MLIRContext *context) {
+  results.add<DropRedundantFullSVD<GesvdOp>>(context);
   results.add<SkipUnusedSingularVectors<GesvdOp>>(context);
 }
 
 void GesvjOp::getCanonicalizationPatterns(RewritePatternSet &results,
                                           MLIRContext *context) {
+  results.add<DropRedundantFullSVD<GesvjOp>>(context);
   results.add<SkipUnusedSingularVectors<GesvjOp>>(context);
 }
 

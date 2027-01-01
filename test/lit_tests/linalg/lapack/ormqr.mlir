@@ -18,7 +18,6 @@ func.func @right_adjoint_batched(%arg0: tensor<2x8x4xcomplex<f32>>, %arg1: tenso
 
 // -----
 
-
 func.func @invalid_tau(%a: tensor<8x4xf32>, %b: tensor<3xf32>, %c: tensor<8x3xf32>) {
   // expected-error @+1 {{requires `tau` to have the type of `A` without the row dimension}}
   %0 = enzymexla.lapack.ormqr %a, %b, %c <{side = #enzymexla.side<left>}> : (tensor<8x4xf32>, tensor<3xf32>, tensor<8x3xf32>) -> tensor<8x3xf32>
@@ -74,8 +73,6 @@ func.func @invalid_left(%a: tensor<8x4xf32>, %b: tensor<4xf32>, %c: tensor<3x8xf
 }
 
 // -----
-
-// canonicalization
 
 // CANON-LABEL: func.func @canonicalization_adjoint_real(
 func.func @canonicalization_adjoint_real(%A: tensor<8x4xf32>, %tau: tensor<4xf32>, %C: tensor<8x3xf32>) -> tensor<8x3xf32> {

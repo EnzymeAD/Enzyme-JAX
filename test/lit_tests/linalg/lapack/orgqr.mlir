@@ -51,8 +51,6 @@ func.func @invalid_wide(%a: tensor<4x8xf32>, %b: tensor<4xf32>) {
 
 // -----
 
-// canonicalization
-
 // CANON-LABEL: func.func @fold_empty(
 func.func @fold_empty(%A: tensor<8x0xf32>, %tau: tensor<0xf32>) -> tensor<8x0xf32> {
   // CANON-NEXT: return %arg0 : tensor<8x0xf32>

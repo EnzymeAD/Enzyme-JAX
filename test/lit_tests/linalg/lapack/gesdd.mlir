@@ -88,3 +88,24 @@ func.func @canonicalization_only_vt_used(%A: tensor<8x4xf32>) -> tensor<4x4xf32>
   // CANON: return
   return %0#2 : tensor<4x4xf32>
 }
+
+// CANON-LABEL: func.func @canonicalization_full_square(
+func.func @canonicalization_full_square(%A: tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i32>) {
+  // CANON: enzymexla.lapack.gesdd %arg0 : (tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i32>)
+  %0:4 = enzymexla.lapack.gesdd %A <{full = true}> : (tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i32>)
+  return %0#0, %0#1, %0#2, %0#3 : tensor<4x4xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i32>
+}
+
+// CANON-LABEL: func.func @canonicalization_full_tall(
+func.func @canonicalization_full_tall(%A: tensor<8x4xf32>) -> (tensor<8x8xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i32>) {
+  // CANON: enzymexla.lapack.gesdd %arg0 <full = true{{.*}}> : (tensor<8x4xf32>) -> (tensor<8x8xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i32>)
+  %0:4 = enzymexla.lapack.gesdd %A <{full = true}> : (tensor<8x4xf32>) -> (tensor<8x8xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i32>)
+  return %0#0, %0#1, %0#2, %0#3 : tensor<8x8xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i32>
+}
+
+// CANON-LABEL: func.func @canonicalization_full_dynamic(
+func.func @canonicalization_full_dynamic(%A: tensor<?x?xf32>) -> (tensor<?x?xf32>, tensor<?xf32>, tensor<?x?xf32>, tensor<i32>) {
+  // CANON: enzymexla.lapack.gesdd %arg0 <full = true{{.*}}> : (tensor<?x?xf32>) -> (tensor<?x?xf32>, tensor<?xf32>, tensor<?x?xf32>, tensor<i32>)
+  %0:4 = enzymexla.lapack.gesdd %A <{full = true}> : (tensor<?x?xf32>) -> (tensor<?x?xf32>, tensor<?xf32>, tensor<?x?xf32>, tensor<i32>)
+  return %0#0, %0#1, %0#2, %0#3 : tensor<?x?xf32>, tensor<?xf32>, tensor<?x?xf32>, tensor<i32>
+}

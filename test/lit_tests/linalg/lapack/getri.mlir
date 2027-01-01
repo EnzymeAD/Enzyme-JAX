@@ -43,8 +43,6 @@ func.func @invalid_output(%a: tensor<4x4xf32>, %b: tensor<4xi32>) {
 
 // -----
 
-// canonicalization
-
 // CANON-LABEL: func.func @fold_empty(
 func.func @fold_empty(%A: tensor<0x0xf32>, %ipiv: tensor<0xi32>) -> tensor<0x0xf32> {
   // CANON-NEXT: return %arg0 : tensor<0x0xf32>
