@@ -61,3 +61,11 @@ func.func @invalid_info_shape(%a: tensor<2x4x4xf32>) {
   %0:4 = enzymexla.linalg.lu %a : (tensor<2x4x4xf32>) -> (tensor<2x4x4xf32>, tensor<2x4xi32>, tensor<2x4xi32>, tensor<i32>)
   return
 }
+
+// -----
+
+func.func @invalid_output(%a: tensor<8x4xf32>) {
+  // expected-error @+1 {{requires `output` to have the type of `input`}}
+  %0:4 = enzymexla.linalg.lu %a : (tensor<8x4xf32>) -> (tensor<4x4xf32>, tensor<4xi32>, tensor<8xi32>, tensor<i32>)
+  return
+}

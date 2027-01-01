@@ -31,3 +31,19 @@ func.func @invalid_uplo(%a: tensor<4x4xf32>) {
   %0:2 = enzymexla.lapack.potrf %a <{uplo = #enzymexla.uplo<F>}> : (tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<i32>)
   return
 }
+
+// -----
+
+func.func @invalid_output(%a: tensor<4x4xf32>) {
+  // expected-error @+1 {{requires `output` to have the type of `input`}}
+  %0:2 = enzymexla.lapack.potrf %a <{uplo = #enzymexla.uplo<L>}> : (tensor<4x4xf32>) -> (tensor<4x4xf64>, tensor<i32>)
+  return
+}
+
+// -----
+
+func.func @invalid_info(%a: tensor<2x4x4xf32>) {
+  // expected-error @+1 {{requires `info` to have the batch dimensions of `input`}}
+  %0:2 = enzymexla.lapack.potrf %a <{uplo = #enzymexla.uplo<L>}> : (tensor<2x4x4xf32>) -> (tensor<2x4x4xf32>, tensor<i32>)
+  return
+}

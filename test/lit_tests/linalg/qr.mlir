@@ -45,3 +45,19 @@ func.func @invalid_full_r_shape(%a: tensor<8x4xf32>) {
   %0:3 = enzymexla.linalg.qr %a <{full = true}> : (tensor<8x4xf32>) -> (tensor<8x8xf32>, tensor<4x4xf32>, tensor<i32>)
   return
 }
+
+// -----
+
+func.func @invalid_info(%a: tensor<2x8x4xf32>) {
+  // expected-error @+1 {{requires `info` to have the batch dimensions of `input`}}
+  %0:3 = enzymexla.linalg.qr %a : (tensor<2x8x4xf32>) -> (tensor<2x8x4xf32>, tensor<2x4x4xf32>, tensor<i32>)
+  return
+}
+
+// -----
+
+func.func @invalid_q_shape(%a: tensor<8x4xf32>) {
+  // expected-error @+1 {{requires `Q` to have shape [..., m, min(m, n)] and the element type of `input`}}
+  %0:3 = enzymexla.linalg.qr %a : (tensor<8x4xf32>) -> (tensor<8x8xf32>, tensor<4x4xf32>, tensor<i32>)
+  return
+}

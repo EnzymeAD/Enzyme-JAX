@@ -46,3 +46,11 @@ func.func @mismatched_element_type(%a: tensor<4xf32>, %b: tensor<4xf32>, %c: ten
   %0:2 = enzymexla.linalg.tridiagonal_solve %a, %b, %c, %d : (tensor<4xf32>, tensor<4xf32>, tensor<4xf32>, tensor<4x2xf64>) -> (tensor<4x2xf64>, tensor<i32>)
   return
 }
+
+// -----
+
+func.func @mismatched_result(%a: tensor<4xf32>, %b: tensor<4xf32>, %c: tensor<4xf32>, %d: tensor<4x2xf32>) {
+  // expected-error @+1 {{requires the result to have the same type as `B`}}
+  %0:2 = enzymexla.linalg.tridiagonal_solve %a, %b, %c, %d : (tensor<4xf32>, tensor<4xf32>, tensor<4xf32>, tensor<4x2xf32>) -> (tensor<4x3xf32>, tensor<i32>)
+  return
+}

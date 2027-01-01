@@ -31,3 +31,11 @@ func.func @invalid_ipiv(%a: tensor<4x4xf32>, %b: tensor<3xi32>) {
   %0 = enzymexla.lapack.getri %a, %b : (tensor<4x4xf32>, tensor<3xi32>) -> tensor<4x4xf32>
   return
 }
+
+// -----
+
+func.func @invalid_output(%a: tensor<4x4xf32>, %b: tensor<4xi32>) {
+  // expected-error @+1 {{requires `output` to have the type of `input`}}
+  %0 = enzymexla.lapack.getri %a, %b : (tensor<4x4xf32>, tensor<4xi32>) -> tensor<4x4xf64>
+  return
+}

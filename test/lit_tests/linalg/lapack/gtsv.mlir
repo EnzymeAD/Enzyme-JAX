@@ -31,3 +31,27 @@ func.func @invalid_element_type(%a: tensor<4xf32>, %b: tensor<4xf32>, %c: tensor
   %0:2 = enzymexla.lapack.gtsv %a, %b, %c, %d : (tensor<4xf32>, tensor<4xf32>, tensor<4xf32>, tensor<4x2xf64>) -> (tensor<4x2xf64>, tensor<i32>)
   return
 }
+
+// -----
+
+func.func @invalid_b_shape(%a: tensor<4xf32>, %b: tensor<4xf32>, %c: tensor<4xf32>, %d: tensor<5x2xf32>) {
+  // expected-error @+1 {{requires the leading ndim-1 dimensions of `B` to equal the dimensions of the diagonals}}
+  %0:2 = enzymexla.lapack.gtsv %a, %b, %c, %d : (tensor<4xf32>, tensor<4xf32>, tensor<4xf32>, tensor<5x2xf32>) -> (tensor<5x2xf32>, tensor<i32>)
+  return
+}
+
+// -----
+
+func.func @invalid_x(%a: tensor<4xf32>, %b: tensor<4xf32>, %c: tensor<4xf32>, %d: tensor<4x2xf32>) {
+  // expected-error @+1 {{requires the result to have the same type as `B`}}
+  %0:2 = enzymexla.lapack.gtsv %a, %b, %c, %d : (tensor<4xf32>, tensor<4xf32>, tensor<4xf32>, tensor<4x2xf32>) -> (tensor<4x3xf32>, tensor<i32>)
+  return
+}
+
+// -----
+
+func.func @invalid_info(%a: tensor<3x4xf32>, %b: tensor<3x4xf32>, %c: tensor<3x4xf32>, %d: tensor<3x4x2xf32>) {
+  // expected-error @+1 {{requires `info` to have the batch dimensions of `B`}}
+  %0:2 = enzymexla.lapack.gtsv %a, %b, %c, %d : (tensor<3x4xf32>, tensor<3x4xf32>, tensor<3x4xf32>, tensor<3x4x2xf32>) -> (tensor<3x4x2xf32>, tensor<i32>)
+  return
+}

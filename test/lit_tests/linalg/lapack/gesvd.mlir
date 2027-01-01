@@ -54,3 +54,11 @@ func.func @invalid_full_vt(%a: tensor<4x8xf32>) {
   %0:4 = enzymexla.lapack.gesvd %a <{full = true}> : (tensor<4x8xf32>) -> (tensor<4x4xf32>, tensor<4xf32>, tensor<4x8xf32>, tensor<i32>)
   return
 }
+
+// -----
+
+func.func @invalid_info(%a: tensor<2x8x4xf32>) {
+  // expected-error @+1 {{requires `info` to have the batch dimensions of `input`}}
+  %0:4 = enzymexla.lapack.gesvd %a : (tensor<2x8x4xf32>) -> (tensor<2x8x4xf32>, tensor<2x4xf32>, tensor<2x4x4xf32>, tensor<i32>)
+  return
+}
