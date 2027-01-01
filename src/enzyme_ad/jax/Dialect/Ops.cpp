@@ -2277,6 +2277,73 @@ LogicalResult GtsvOp::verify() {
 
 namespace {
 
+/// Replaces `adjoint` with `transpose` for real element types, where both are
+/// the same operation but LAPACK's ?ormqr and ?gemqrt only accept the latter.
+template <typename OpTy>
+struct RealAdjointToTranspose : public OpRewritePattern<OpTy> {
+  using OpRewritePattern<OpTy>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(OpTy op,
+                                PatternRewriter &rewriter) const override {
+    // conjugation only matters for complex numbers
+    if (op.getTranspose() != enzymexla::LapackTranspose::adjoint ||
+        isa<ComplexType>(op.getC().getType().getElementType()))
+      return failure();
+
+    rewriter.modifyOpInPlace(op, [&] {
+      op.setTransposeAttr(enzymexla::LapackTransposeAttr::get(
+          op.getContext(), enzymexla::LapackTranspose::transpose));
+    });
+    return success();
+  }
+};
+
+/// Disables `compute_uv` if neither `U` nor `Vt` is used.
+template <typename OpTy>
+struct SkipUnusedSingularVectors : public OpRewritePattern<OpTy> {
+  using OpRewritePattern<OpTy>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(OpTy op,
+                                PatternRewriter &rewriter) const override {
+    // the singular values and info do not depend on U and Vt
+    if (!op.getComputeUv() || !op.getU().use_empty() || !op.getVt().use_empty())
+      return failure();
+
+    rewriter.modifyOpInPlace(
+        op, [&] { op.setComputeUvAttr(rewriter.getBoolAttr(false)); });
+    return success();
+  }
+};
+
+} // namespace
+
+void OrmqrOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                          MLIRContext *context) {
+  results.add<RealAdjointToTranspose<OrmqrOp>>(context);
+}
+
+void GemqrtOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                           MLIRContext *context) {
+  results.add<RealAdjointToTranspose<GemqrtOp>>(context);
+}
+
+void GesddOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                          MLIRContext *context) {
+  results.add<SkipUnusedSingularVectors<GesddOp>>(context);
+}
+
+void GesvdOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                          MLIRContext *context) {
+  results.add<SkipUnusedSingularVectors<GesvdOp>>(context);
+}
+
+void GesvjOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                          MLIRContext *context) {
+  results.add<SkipUnusedSingularVectors<GesvjOp>>(context);
+}
+
+namespace {
+
 /// Erases a common case of copy ops where a destination value is used only by
 /// the copy op, alloc and dealloc ops.
 struct EraseTrivialCopyOp : public OpRewritePattern<enzymexla::MemcpyOp> {

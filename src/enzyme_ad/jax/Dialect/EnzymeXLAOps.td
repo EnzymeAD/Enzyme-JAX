@@ -1112,6 +1112,7 @@ def OrmqrOp : EnzymeXLA_Op<"lapack.ormqr", [Pure]> {
   }];
 
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 def GemqrtOp : EnzymeXLA_Op<"lapack.gemqrt", [Pure]> {
@@ -1141,6 +1142,7 @@ def GemqrtOp : EnzymeXLA_Op<"lapack.gemqrt", [Pure]> {
   }];
 
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 // TODO compute the permutation from the pivots outside of this op, so that the
@@ -1214,6 +1216,7 @@ def GesddOp : EnzymeXLA_Op<"lapack.gesdd", [Pure]> {
   }];
 
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 def GesvdOp : EnzymeXLA_Op<"lapack.gesvd", [Pure]> {
@@ -1242,6 +1245,7 @@ def GesvdOp : EnzymeXLA_Op<"lapack.gesvd", [Pure]> {
   }];
 
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 def GesvjOp : EnzymeXLA_Op<"lapack.gesvj", [Pure]> {
@@ -1270,6 +1274,7 @@ def GesvjOp : EnzymeXLA_Op<"lapack.gesvj", [Pure]> {
   }];
 
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 def GtsvOp : EnzymeXLA_Op<"lapack.gtsv", [Pure]> {
