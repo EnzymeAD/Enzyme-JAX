@@ -740,3 +740,109 @@ func.func @unwrap_rotate_in_pad_fallback_to_slice(
 // CHECK: %[[SL:.+]] = stablehlo.slice %arg0 [0:15]
 // CHECK: %[[SEL:.+]] = stablehlo.select %{{.+}}, %[[SL]], %{{.+}}
 // CHECK: return %[[SEL]]
+
+// -----
+
+// One slice moves a row and the DUS two: two collectives, three rows. Widened,
+// `%a` is rotated to the right by three rows and by two, which `rotate_spmd`
+// turns into one call that exchanges three rows: one collective. The update is
+// sunk.
+sdy.mesh @mesh = <["x"=2]>
+func.func @sink_over_created_rotations_one_way(
+    %dst: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<16xf32> {
+  %c3 = stablehlo.constant dense<3> : tensor<i32>
+  %s0 = stablehlo.slice %a [0:13] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<13xf32>
+  %s1 = stablehlo.slice %a [1:14] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<13xf32>
+  %u = stablehlo.add %s0, %s1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<13xf32>
+  %d = stablehlo.dynamic_update_slice %dst, %u, %c3 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>, tensor<13xf32>, tensor<i32>) -> tensor<16xf32>
+  return %d : tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @sink_over_created_rotations_one_way
+// CHECK-DAG: %[[R0:.+]] = "enzymexla.rotate"(%arg1) <{amount = 13 : i32, dimension = 0 : i32}>
+// CHECK-DAG: %[[R1:.+]] = "enzymexla.rotate"(%arg1) <{amount = 14 : i32, dimension = 0 : i32}>
+// CHECK: %[[ADD:.+]] = stablehlo.add %[[R0]], %[[R1]] {{.+}}: tensor<16xf32>
+// CHECK-NEXT: %[[S:.+]] = stablehlo.slice %[[ADD]] [3:16]
+// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[S]]
+// CHECK-NEXT: return %[[D]]
+
+// -----
+
+// One slice moves two rows and the DUS one: two collectives. Widened, `%a` is
+// rotated by a row to the right and by a row to the left, a collective each
+// even in one call, and `%b` by a row: three collectives. The update is left
+// alone.
+sdy.mesh @mesh = <["x"=2]>
+func.func @keep_over_created_rotations_both_ways(
+    %dst: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %b: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<16xf32> {
+  %c2 = stablehlo.constant dense<2> : tensor<i32>
+  %s0 = stablehlo.slice %a [1:11] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<10xf32>
+  %s1 = stablehlo.slice %a [3:13] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<10xf32>
+  %sb = stablehlo.slice %b [3:13] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<10xf32>
+  %t = stablehlo.add %s0, %s1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<10xf32>
+  %u = stablehlo.add %t, %sb {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<10xf32>
+  %d = stablehlo.dynamic_update_slice %dst, %u, %c2 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>, tensor<10xf32>, tensor<i32>) -> tensor<16xf32>
+  return %d : tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @keep_over_created_rotations_both_ways
+// CHECK-NOT: enzymexla.rotate
+// CHECK: %[[T:.+]] = stablehlo.add %{{.+}}, %{{.+}} : tensor<10xf32>
+// CHECK-NEXT: %[[U:.+]] = stablehlo.add %[[T]], %{{.+}} : tensor<10xf32>
+// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[U]]
+// CHECK-NEXT: return %[[D]]
+
+// -----
+
+// With four devices, the rotations of `%a` by ten and eleven rows are further
+// than a shard either way: `rotate_spmd` does not turn them into such a call,
+// and they are charged one each as before, two collectives of four rows each.
+// The slices and the DUS are charged six rows in three collectives. The update
+// is left alone.
+sdy.mesh @mesh = <["x"=4]>
+func.func @keep_over_created_rotations_beyond_a_shard(
+    %dst: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>},
+    %a: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> tensor<16xf32> {
+  %c6 = stablehlo.constant dense<6> : tensor<i32>
+  %s0 = stablehlo.slice %a [0:8] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<8xf32>
+  %s1 = stablehlo.slice %a [1:9] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>) -> tensor<8xf32>
+  %u = stablehlo.add %s0, %s1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : tensor<8xf32>
+  %d = stablehlo.dynamic_update_slice %dst, %u, %c6 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>} : (tensor<16xf32>, tensor<8xf32>, tensor<i32>) -> tensor<16xf32>
+  return %d : tensor<16xf32>
+}
+
+// CHECK-LABEL: func.func @keep_over_created_rotations_beyond_a_shard
+// CHECK-NOT: enzymexla.rotate
+// CHECK: %[[U:.+]] = stablehlo.add %{{.+}}, %{{.+}} : tensor<8xf32>
+// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[U]]
+// CHECK-NEXT: return %[[D]]
+
+// -----
+
+// The rotations of the slice by one and by two columns go: two collectives,
+// three columns of fifteen rows. The rotations of `%a` that replace them are
+// one call that exchanges two columns of sixteen rows. The update is sunk: the
+// rotations that go are charged one each, although they too would be one call.
+sdy.mesh @mesh = <["y"=2, "x"=2]>
+func.func @sink_over_rotations_of_widened_value(
+    %dst: tensor<16x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {"x"}]>},
+    %a: tensor<16x16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"y"}, {"x"}]>}) -> tensor<16x16xf32> {
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %s = stablehlo.slice %a [0:15, 0:16] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {"x"}]>]>} : (tensor<16x16xf32>) -> tensor<15x16xf32>
+  %r1 = "enzymexla.rotate"(%s) <{amount = 1 : i32, dimension = 1 : i32}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {"x"}]>]>} : (tensor<15x16xf32>) -> tensor<15x16xf32>
+  %r2 = "enzymexla.rotate"(%s) <{amount = 2 : i32, dimension = 1 : i32}> {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {"x"}]>]>} : (tensor<15x16xf32>) -> tensor<15x16xf32>
+  %u = stablehlo.add %r1, %r2 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {"x"}]>]>} : tensor<15x16xf32>
+  %d = stablehlo.dynamic_update_slice %dst, %u, %c0, %c0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"y"}, {"x"}]>]>} : (tensor<16x16xf32>, tensor<15x16xf32>, tensor<i32>, tensor<i32>) -> tensor<16x16xf32>
+  return %d : tensor<16x16xf32>
+}
+
+// CHECK-LABEL: func.func @sink_over_rotations_of_widened_value
+// CHECK-DAG: %[[R1:.+]] = "enzymexla.rotate"(%arg1) <{amount = 1 : i32, dimension = 1 : i32}>
+// CHECK-DAG: %[[R2:.+]] = "enzymexla.rotate"(%arg1) <{amount = 2 : i32, dimension = 1 : i32}>
+// CHECK: %[[ADD:.+]] = stablehlo.add %[[R1]], %[[R2]] {{.+}}: tensor<16x16xf32>
+// CHECK-NEXT: %[[S:.+]] = stablehlo.slice %[[ADD]] [0:15, 0:16]
+// CHECK-NEXT: %[[D:.+]] = stablehlo.dynamic_update_slice %arg0, %[[S]]
+// CHECK-NEXT: return %[[D]]

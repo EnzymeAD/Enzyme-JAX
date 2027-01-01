@@ -5889,6 +5889,68 @@ static void addCommCost(CommCost &cost, Operation *op) {
   }
 }
 
+// The rows by which `rotate_spmd` rotates the operand of `rotate` in a
+// `_SPMDInternalOp_MultiRotate` call: to the left if positive, to the right if
+// negative, whichever is within a shard (see RotateSpmdOptimize). Zero for a
+// rotation that it does not lower to such a call.
+static int64_t getMultiRotateAmount(enzymexla::RotateOp rotate) {
+  auto ty = dyn_cast<RankedTensorType>(rotate.getType());
+  sdy::TensorShardingAttr sharding = getEffectiveSharding(rotate.getOperand());
+  if (!ty || !ty.hasStaticShape() || ty.getNumElements() == 0 || !sharding)
+    return 0;
+  int64_t dim = rotate.getDimension(), extent = ty.getDimSize(dim);
+  int64_t amount = ((rotate.getAmount() % extent) + extent) % extent;
+  int64_t shard =
+      getSpmdHaloShardBounds(extent,
+                             getNumDevicesAlongDimension(sharding, dim, rotate))
+          .lastShardSize;
+  if (amount <= shard)
+    return amount;
+  if (extent - amount <= shard)
+    return amount - extent;
+  return 0;
+}
+
+// Adds to `cost` what `created`, the ops that a `Widener` created,
+// communicate (see addCommCost). The rotations of one value along one
+// dimension in one block are charged together: `rotate_spmd` lowers each of
+// them to a `_SPMDInternalOp_MultiRotate` call, and
+// reuseMultiRotateCallsInBlock leaves one call of those on one operand. That
+// call exchanges one halo per direction, as wide as the longest rotation that
+// way, however many rotations it computes.
+static void addCreatedCommCost(CommCost &cost, ArrayRef<Operation *> created) {
+  // The longest rotations of a value to the left and to the right, and one of
+  // its rotations.
+  struct Halo {
+    int64_t left = 0;
+    int64_t right = 0;
+    Operation *rotate = nullptr;
+  };
+  llvm::MapVector<std::tuple<Value, int64_t, Block *>, Halo> halos;
+  for (Operation *op : created) {
+    auto rotate = dyn_cast<enzymexla::RotateOp>(op);
+    int64_t amount = rotate ? getMultiRotateAmount(rotate) : 0;
+    if (amount == 0) {
+      addCommCost(cost, op);
+      continue;
+    }
+    Halo &halo = halos[std::make_tuple(
+        rotate.getOperand(), (int64_t)rotate.getDimension(), op->getBlock())];
+    halo.rotate = op;
+    halo.left = std::max(halo.left, amount);
+    halo.right = std::max(halo.right, -amount);
+  }
+  for (const auto &[key, halo] : halos) {
+    Value source = std::get<0>(key);
+    int64_t dim = std::get<1>(key);
+    int64_t extent = cast<RankedTensorType>(source.getType()).getDimSize(dim);
+    if (halo.left > 0)
+      addReadCost(cost, halo.rotate, source, dim, extent, halo.left);
+    if (halo.right > 0)
+      addReadCost(cost, halo.rotate, source, dim, extent, extent - halo.right);
+  }
+}
+
 // Moves the slices feeding the update of a DUS down to the DUS itself.
 //
 // After `select_comp_iota_to_dus` and friends, an update written into the
@@ -7066,8 +7128,13 @@ struct DUSSinkSlicesComm
       for (Operation *op : narrowOps)
         if (!kept.contains(op))
           addCommCost(narrowCost, op);
-      for (Operation *op : created)
-        addCommCost(wideCost, op);
+      // The rotations that are created are charged as the one call they
+      // become (see addCreatedCommCost). The narrow rotations that go stay
+      // charged one each, which favours a sink that trades them for the same
+      // rotations of a widened value: those count the rows the value gained,
+      // so a narrow side charged as one call as well refuses that sink at
+      // equal collectives, and on sharded stencils further sinks depend on it.
+      addCreatedCommCost(wideCost, created);
       for (Operation *op : narrowOps)
         for (Value result : op->getResults())
           if (redirected.contains(result)) {
