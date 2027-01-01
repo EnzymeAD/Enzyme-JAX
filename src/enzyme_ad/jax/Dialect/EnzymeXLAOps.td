@@ -931,6 +931,8 @@ def LUFactorizationOp: EnzymeXLA_Op<"linalg.lu", [Pure]> {
   let assemblyFormat = [{
     $input attr-dict `:` functional-type($input, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def QRFactorizationOp: EnzymeXLA_Op<"linalg.qr", [Pure]> {
@@ -966,6 +968,8 @@ def QRFactorizationOp: EnzymeXLA_Op<"linalg.qr", [Pure]> {
   let assemblyFormat = [{
     $input prop-dict attr-dict `:` functional-type($input, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def SVDFactorizationOp : EnzymeXLA_Op<"linalg.svd", [Pure]> {
@@ -987,6 +991,8 @@ def SVDFactorizationOp : EnzymeXLA_Op<"linalg.svd", [Pure]> {
   let assemblyFormat = [{
     $input prop-dict attr-dict `:` functional-type($input, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def GeqrfOp : EnzymeXLA_Op<"lapack.geqrf", [Pure]> {
@@ -1016,6 +1022,8 @@ def GeqrfOp : EnzymeXLA_Op<"lapack.geqrf", [Pure]> {
   let assemblyFormat = [{
     $input attr-dict `:` functional-type($input, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def GeqrtOp : EnzymeXLA_Op<"lapack.geqrt", [Pure]> {
@@ -1047,6 +1055,8 @@ def GeqrtOp : EnzymeXLA_Op<"lapack.geqrt", [Pure]> {
   let assemblyFormat = [{
     $input prop-dict attr-dict `:` functional-type($input, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def OrgqrOp : EnzymeXLA_Op<"lapack.orgqr", [Pure]> {
@@ -1100,6 +1110,8 @@ def OrmqrOp : EnzymeXLA_Op<"lapack.ormqr", [Pure]> {
   let assemblyFormat = [{
     $A `,` $tau `,` $C prop-dict attr-dict `:` functional-type(operands, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def GemqrtOp : EnzymeXLA_Op<"lapack.gemqrt", [Pure]> {
@@ -1127,8 +1139,12 @@ def GemqrtOp : EnzymeXLA_Op<"lapack.gemqrt", [Pure]> {
   let assemblyFormat = [{
     $V `,` $T `,` $C prop-dict attr-dict `:` functional-type(operands, results)
   }];
+
+  let hasVerifier = 1;
 }
 
+// TODO compute the permutation from the pivots outside of this op, so that the
+// results are the ones of LAPACK's ?getrf
 def GetrfOp : EnzymeXLA_Op<"lapack.getrf", [Pure]> {
   let summary = "LU factorization operation with row-major pivoting.";
 
@@ -1149,6 +1165,8 @@ def GetrfOp : EnzymeXLA_Op<"lapack.getrf", [Pure]> {
   let assemblyFormat = [{
     $input attr-dict `:` functional-type($input, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def GetriOp : EnzymeXLA_Op<"lapack.getri", [Pure]> {
@@ -1166,6 +1184,8 @@ def GetriOp : EnzymeXLA_Op<"lapack.getri", [Pure]> {
   let assemblyFormat = [{
     $input `,` $ipiv attr-dict `:` functional-type(operands, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def GesddOp : EnzymeXLA_Op<"lapack.gesdd", [Pure]> {
@@ -1192,6 +1212,8 @@ def GesddOp : EnzymeXLA_Op<"lapack.gesdd", [Pure]> {
   let assemblyFormat = [{
     $input prop-dict attr-dict `:` functional-type($input, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def GesvdOp : EnzymeXLA_Op<"lapack.gesvd", [Pure]> {
@@ -1218,6 +1240,8 @@ def GesvdOp : EnzymeXLA_Op<"lapack.gesvd", [Pure]> {
   let assemblyFormat = [{
     $input prop-dict attr-dict `:` functional-type($input, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def GesvjOp : EnzymeXLA_Op<"lapack.gesvj", [Pure]> {
@@ -1244,6 +1268,8 @@ def GesvjOp : EnzymeXLA_Op<"lapack.gesvj", [Pure]> {
   let assemblyFormat = [{
     $input prop-dict attr-dict `:` functional-type($input, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def GtsvOp : EnzymeXLA_Op<"lapack.gtsv", [Pure]> {
@@ -1251,8 +1277,13 @@ def GtsvOp : EnzymeXLA_Op<"lapack.gtsv", [Pure]> {
 
   let description = [{
     This operation is modeled after LAPACK's *GTSV routines. Unlike LAPACK,
-    all three diagonals have the same length m as the system: dl[0] and
-    du[m-1] are ignored.
+    where the off-diagonals have length m-1, all three diagonals have the same
+    length m as the system: dl[0] and du[m-1] are ignored.
+
+    This is the layout of `linalg.tridiagonal_solve` and of the GPU solvers
+    (gtsv2), where dl[i], d[i] and du[i] are the coefficients of equation i. In
+    LAPACK, dl[i] belongs to equation i+1 instead, so the CPU lowering passes a
+    pointer to dl[1].
 
     `dl`, `d` and `du` have shape [..., m] and `B` has shape [..., m, nrhs].
     `info` has shape [...] and is non-zero for the systems that could not be
@@ -1274,6 +1305,8 @@ def GtsvOp : EnzymeXLA_Op<"lapack.gtsv", [Pure]> {
   let assemblyFormat = [{
     $dl `,` $d `,` $du `,` $B attr-dict `:` functional-type(operands, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def PotrfOp : EnzymeXLA_Op<"lapack.potrf", [Pure]> {
@@ -1297,6 +1330,8 @@ def PotrfOp : EnzymeXLA_Op<"lapack.potrf", [Pure]> {
   let assemblyFormat = [{
     $input prop-dict attr-dict `:` functional-type(operands, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 // Special Functions - Bessel Functions

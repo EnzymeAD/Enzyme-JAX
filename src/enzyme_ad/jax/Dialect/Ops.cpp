@@ -1807,44 +1807,467 @@ LogicalResult enzymexla::SyrkOp::verify() {
   return verifyBlasPrecisionConfig(getOperation(), getPrecisionConfigAttr());
 }
 
-LogicalResult OrgqrOp::verify() {
-  auto shape = cast<RankedTensorType>(getInput().getType()).getShape();
-  auto ndims = shape.size();
+LogicalResult LUFactorizationOp::verify() {
+  auto inputType = getInput().getType();
+  auto batchShape = inputType.getShape().drop_back(2);
+  auto m = inputType.getShape().take_back(2)[0];
+  auto n = inputType.getShape().take_back(2)[1];
 
-  auto m = shape[ndims - 2];
-  auto n = shape[ndims - 1];
-  auto k = cast<RankedTensorType>(getTau().getType())
-               .getShape()
-               .back(); // num of reflectors
+  // L and U are packed in a matrix like the input
+  if (getOutput().getType() != inputType)
+    return emitOpError("requires `output` to have the type of `input`");
+
+  // one pivot per factorized column
+  SmallVector<int64_t> pivotsShape(batchShape);
+  pivotsShape.push_back(std::min(m, n));
+  if (getPivots().getType().getShape() != ArrayRef(pivotsShape))
+    return emitOpError("requires `pivots` to have shape [..., min(m, n)]");
+
+  // the permutation covers all the rows
+  SmallVector<int64_t> permutationShape(batchShape);
+  permutationShape.push_back(m);
+  if (getPermutation().getType().getShape() != ArrayRef(permutationShape))
+    return emitOpError("requires `permutation` to have shape [..., m]");
+
+  // one status per matrix
+  if (getInfo().getType().getShape() != batchShape)
+    return emitOpError("requires `info` to have the batch dimensions of "
+                       "`input`");
+
+  return success();
+}
+
+LogicalResult GetrfOp::verify() {
+  auto inputType = getInput().getType();
+  auto batchShape = inputType.getShape().drop_back(2);
+  auto m = inputType.getShape().take_back(2)[0];
+  auto n = inputType.getShape().take_back(2)[1];
+
+  // L and U are packed in a matrix like the input
+  if (getOutput().getType() != inputType)
+    return emitOpError("requires `output` to have the type of `input`");
+
+  // one pivot per factorized column
+  SmallVector<int64_t> pivotsShape(batchShape);
+  pivotsShape.push_back(std::min(m, n));
+  if (getPivots().getType().getShape() != ArrayRef(pivotsShape))
+    return emitOpError("requires `pivots` to have shape [..., min(m, n)]");
+
+  // the permutation covers all the rows
+  SmallVector<int64_t> permutationShape(batchShape);
+  permutationShape.push_back(m);
+  if (getPermutation().getType().getShape() != ArrayRef(permutationShape))
+    return emitOpError("requires `permutation` to have shape [..., m]");
+
+  // one status per matrix
+  if (getInfo().getType().getShape() != batchShape)
+    return emitOpError("requires `info` to have the batch dimensions of "
+                       "`input`");
+
+  return success();
+}
+
+LogicalResult SVDFactorizationOp::verify() {
+  auto inputType = getInput().getType();
+  auto elementType = inputType.getElementType();
+  auto batchShape = inputType.getShape().drop_back(2);
+  auto m = inputType.getShape().take_back(2)[0];
+  auto n = inputType.getShape().take_back(2)[1];
+  auto k = std::min(m, n);
+
+  // U is m x m if full, m x k otherwise
+  SmallVector<int64_t> UShape(batchShape);
+  UShape.append({m, getFull() ? m : k});
+  if (getU().getType() != RankedTensorType::get(UShape, elementType))
+    return emitOpError("requires `U` to have shape [..., m, ")
+           << (getFull() ? "m" : "min(m, n)")
+           << "] and the element type of `input`";
+
+  // singular values are real, also for complex matrices
+  auto realType = elementType;
+  if (auto complexType = dyn_cast<ComplexType>(elementType))
+    realType = complexType.getElementType();
+
+  SmallVector<int64_t> SShape(batchShape);
+  SShape.push_back(k);
+  if (getS().getType() != RankedTensorType::get(SShape, realType))
+    return emitOpError("requires `S` to have shape [..., min(m, n)] and the "
+                       "real element type of `input`");
+
+  // Vt is n x n if full, k x n otherwise
+  SmallVector<int64_t> VtShape(batchShape);
+  VtShape.append({getFull() ? n : k, n});
+  if (getVt().getType() != RankedTensorType::get(VtShape, elementType))
+    return emitOpError("requires `Vt` to have shape [..., ")
+           << (getFull() ? "n" : "min(m, n)")
+           << ", n] and the element type of `input`";
+
+  // one status per matrix
+  if (getInfo().getType().getShape() != batchShape)
+    return emitOpError("requires `info` to have the batch dimensions of "
+                       "`input`");
+
+  return success();
+}
+
+/// Shared by `lapack.{gesdd,gesvd,gesvj}`.
+template <typename OpTy> static LogicalResult verifySVD(OpTy op) {
+  auto inputType = op.getInput().getType();
+  auto elementType = inputType.getElementType();
+  auto batchShape = inputType.getShape().drop_back(2);
+  auto m = inputType.getShape().take_back(2)[0];
+  auto n = inputType.getShape().take_back(2)[1];
+  auto k = std::min(m, n);
+
+  // U is m x m if full, m x k otherwise
+  SmallVector<int64_t> UShape(batchShape);
+  UShape.append({m, op.getFull() ? m : k});
+  if (op.getU().getType() != RankedTensorType::get(UShape, elementType))
+    return op.emitOpError("requires `U` to have shape [..., m, ")
+           << (op.getFull() ? "m" : "min(m, n)")
+           << "] and the element type of `input`";
+
+  // singular values are real, also for complex matrices
+  auto realType = elementType;
+  if (auto complexType = dyn_cast<ComplexType>(elementType))
+    realType = complexType.getElementType();
+
+  SmallVector<int64_t> SShape(batchShape);
+  SShape.push_back(k);
+  if (op.getS().getType() != RankedTensorType::get(SShape, realType))
+    return op.emitOpError("requires `S` to have shape [..., min(m, n)] and the "
+                          "real element type of `input`");
+
+  // Vt is n x n if full, k x n otherwise
+  SmallVector<int64_t> VtShape(batchShape);
+  VtShape.append({op.getFull() ? n : k, n});
+  if (op.getVt().getType() != RankedTensorType::get(VtShape, elementType))
+    return op.emitOpError("requires `Vt` to have shape [..., ")
+           << (op.getFull() ? "n" : "min(m, n)")
+           << ", n] and the element type of `input`";
+
+  // one status per matrix
+  if (op.getInfo().getType().getShape() != batchShape)
+    return op.emitOpError("requires `info` to have the batch dimensions of "
+                          "`input`");
+
+  return success();
+}
+
+LogicalResult GesddOp::verify() { return verifySVD(*this); }
+LogicalResult GesvdOp::verify() { return verifySVD(*this); }
+LogicalResult GesvjOp::verify() { return verifySVD(*this); }
+
+LogicalResult QRFactorizationOp::verify() {
+  auto inputType = getInput().getType();
+  auto elementType = inputType.getElementType();
+  auto batchShape = inputType.getShape().drop_back(2);
+  auto m = inputType.getShape().take_back(2)[0];
+  auto n = inputType.getShape().take_back(2)[1];
+  auto k = std::min(m, n);
+
+  // Q is m x k
+  SmallVector<int64_t> QShape(batchShape);
+  QShape.append({m, k});
+  if (getQ().getType() != RankedTensorType::get(QShape, elementType))
+    return emitOpError("requires `Q` to have shape [..., m, min(m, n)] and the "
+                       "element type of `input`");
+
+  // R is k x n
+  SmallVector<int64_t> RShape(batchShape);
+  RShape.append({k, n});
+  if (getR().getType() != RankedTensorType::get(RShape, elementType))
+    return emitOpError("requires `R` to have shape [..., min(m, n), n] and the "
+                       "element type of `input`");
+
+  // one status per matrix
+  if (getInfo().getType().getShape() != batchShape)
+    return emitOpError("requires `info` to have the batch dimensions of "
+                       "`input`");
+
+  return success();
+}
+
+LogicalResult GeqrfOp::verify() {
+  auto inputType = getInput().getType();
+  auto batchShape = inputType.getShape().drop_back(2);
+  auto m = inputType.getShape().take_back(2)[0];
+  auto n = inputType.getShape().take_back(2)[1];
+
+  // R and the reflectors are packed in a matrix like the input
+  if (getOutput().getType() != inputType)
+    return emitOpError("requires `output` to have the type of `input`");
+
+  // one scalar factor per reflector
+  SmallVector<int64_t> tauShape(batchShape);
+  tauShape.push_back(std::min(m, n));
+  if (getTau().getType() !=
+      RankedTensorType::get(tauShape, inputType.getElementType()))
+    return emitOpError("requires `tau` to have shape [..., min(m, n)] and the "
+                       "element type of `input`");
+
+  // one status per matrix
+  if (getInfo().getType().getShape() != batchShape)
+    return emitOpError("requires `info` to have the batch dimensions of "
+                       "`input`");
+
+  return success();
+}
+
+LogicalResult GeqrtOp::verify() {
+  auto inputType = getInput().getType();
+  auto batchShape = inputType.getShape().drop_back(2);
+  auto m = inputType.getShape().take_back(2)[0];
+  auto n = inputType.getShape().take_back(2)[1];
+  auto k = std::min(m, n);
+
+  // the block size defaults to the number of reflectors
+  int64_t nb = k;
+  if (auto blocksize = getBlocksizeAttr()) {
+    nb = blocksize.getInt();
+    if (nb < 1 || (!ShapedType::isDynamic(k) && nb > k))
+      return emitOpError("requires `blocksize` to be in [1, min(m, n)]");
+  }
+
+  // R and the reflectors are packed in a matrix like the input
+  if (getOutput().getType() != inputType)
+    return emitOpError("requires `output` to have the type of `input`");
+
+  // the nb x nb triangular factors are stored side by side
+  SmallVector<int64_t> TShape(batchShape);
+  TShape.append({nb, k});
+  if (getT().getType() !=
+      RankedTensorType::get(TShape, inputType.getElementType()))
+    return emitOpError("requires `T` to have shape [..., blocksize, min(m, n)] "
+                       "and the element type of `input`");
+
+  // one status per matrix
+  if (getInfo().getType().getShape() != batchShape)
+    return emitOpError("requires `info` to have the batch dimensions of "
+                       "`input`");
+
+  return success();
+}
+
+LogicalResult OrgqrOp::verify() {
+  auto inputType = getInput().getType();
+  auto tauType = getTau().getType();
+  auto m = inputType.getShape().take_back(2)[0];
+  auto n = inputType.getShape().take_back(2)[1];
+
+  // one vector of scalar factors per matrix
+  if (tauType.getElementType() != inputType.getElementType() ||
+      tauType.getRank() != inputType.getRank() - 1 ||
+      tauType.getShape().drop_back() != inputType.getShape().drop_back(2))
+    return emitOpError("requires `tau` to have shape [..., k] and the element "
+                       "type of `input`");
+  auto k = tauType.getShape().back(); // num of reflectors
 
   // orgqr/ungqr require m >= n >= k
-  if (m < n)
+  if (!ShapedType::isDynamic(m) && m < n)
     return emitOpError("`enzymexla.lapack.orgqr` requires at least as "
                        "many rows as columns");
-  if (n < k)
+  if (!ShapedType::isDynamic(n) && n < k)
     return emitOpError("`enzymexla.lapack.orgqr` requires at most as "
                        "many reflectors as columns");
+
+  // Q overwrites the reflectors
+  if (getOutput().getType() != inputType)
+    return emitOpError("requires `output` to have the type of `input`");
+
+  return success();
+}
+
+LogicalResult OrmqrOp::verify() {
+  auto AType = getA().getType();
+  auto CType = getC().getType();
+  auto elementType = AType.getElementType();
+  auto batchShape = AType.getShape().drop_back(2);
+  auto m = AType.getShape().take_back(2)[0];
+  auto k = AType.getShape().take_back(2)[1]; // num of reflectors
+
+  // a reflector cannot start below the last row
+  if (!ShapedType::isDynamic(m) && m < k)
+    return emitOpError("requires `A` to have at least as many rows as columns");
+
+  // one scalar factor per reflector
+  SmallVector<int64_t> tauShape(batchShape);
+  tauShape.push_back(k);
+  if (getTau().getType() != RankedTensorType::get(tauShape, elementType))
+    return emitOpError("requires `tau` to have the type of `A` without the row "
+                       "dimension");
+
+  if (CType.getElementType() != elementType ||
+      CType.getShape().drop_back(2) != batchShape)
+    return emitOpError("requires `C` to have the element type and batch "
+                       "dimensions of `A`");
+
+  // Q is m x m, so it multiplies the rows or the columns of C
+  bool isLeft = getSide() == enzymexla::LapackSide::left;
+  if (CType.getShape().take_back(2)[isLeft ? 0 : 1] != m)
+    return emitOpError("requires the ") << (isLeft ? "rows" : "columns")
+                                        << " of `C` to match the rows of `A`";
+
+  // unmqr only accepts 'N' and 'C'
+  if (isa<ComplexType>(elementType) &&
+      getTranspose() == enzymexla::LapackTranspose::transpose)
+    return emitOpError("requires `adjoint` instead of `transpose` for complex "
+                       "element types");
+
+  // the product overwrites C
+  if (getOutput().getType() != CType)
+    return emitOpError("requires `output` to have the type of `C`");
+
+  return success();
+}
+
+LogicalResult GemqrtOp::verify() {
+  auto VType = getV().getType();
+  auto TType = getT().getType();
+  auto CType = getC().getType();
+  auto elementType = VType.getElementType();
+  auto batchShape = VType.getShape().drop_back(2);
+  auto m = VType.getShape().take_back(2)[0];
+  auto k = VType.getShape().take_back(2)[1]; // num of reflectors
+  auto nb = TType.getShape().take_back(2)[0];
+
+  // a reflector cannot start below the last row
+  if (!ShapedType::isDynamic(m) && m < k)
+    return emitOpError("requires `V` to have at least as many rows as columns");
+
+  // the nb x nb triangular factors are stored side by side
+  SmallVector<int64_t> TShape(batchShape);
+  TShape.append({nb, k});
+  if (TType != RankedTensorType::get(TShape, elementType))
+    return emitOpError("requires `T` to have the type of `V`, except for the "
+                       "number of rows");
+
+  // a block has between 1 and k reflectors
+  if ((nb == 0 && k != 0) || (!ShapedType::isDynamic(k) && nb > k))
+    return emitOpError("requires the rows of `T` to be in [1, k], where k is "
+                       "the number of columns");
+
+  if (CType.getElementType() != elementType ||
+      CType.getShape().drop_back(2) != batchShape)
+    return emitOpError("requires `C` to have the element type and batch "
+                       "dimensions of `V`");
+
+  // Q is m x m, so it multiplies the rows or the columns of C
+  bool isLeft = getSide() == enzymexla::LapackSide::left;
+  if (CType.getShape().take_back(2)[isLeft ? 0 : 1] != m)
+    return emitOpError("requires the ") << (isLeft ? "rows" : "columns")
+                                        << " of `C` to match the rows of `V`";
+
+  // complex gemqrt only accepts 'N' and 'C'
+  if (isa<ComplexType>(elementType) &&
+      getTranspose() == enzymexla::LapackTranspose::transpose)
+    return emitOpError("requires `adjoint` instead of `transpose` for complex "
+                       "element types");
+
+  // the product overwrites C
+  if (getOutput().getType() != CType)
+    return emitOpError("requires `output` to have the type of `C`");
+
+  return success();
+}
+
+LogicalResult GetriOp::verify() {
+  auto inputType = getInput().getType();
+  auto shape = inputType.getShape();
+
+  // only square matrices have an inverse
+  if (shape.take_back(2)[0] != shape.take_back(2)[1])
+    return emitOpError("requires `input` to be a square matrix");
+
+  // one pivot per row
+  if (getIpiv().getType().getShape() != shape.drop_back())
+    return emitOpError("requires `ipiv` to have shape [..., n]");
+
+  // the inverse overwrites the factors
+  if (getOutput().getType() != inputType)
+    return emitOpError("requires `output` to have the type of `input`");
+
+  return success();
+}
+
+LogicalResult PotrfOp::verify() {
+  auto inputType = getInput().getType();
+  auto shape = inputType.getShape();
+
+  // symmetric matrices are square
+  if (shape.take_back(2)[0] != shape.take_back(2)[1])
+    return emitOpError("requires `input` to be a square matrix");
+
+  // uplo also selects the triangle that holds the factor
+  if (getUplo() == enzymexla::LapackUplo::F)
+    return emitOpError("requires `uplo` to be `U` or `L`");
+
+  // the factor overwrites the input
+  if (getOutput().getType() != inputType)
+    return emitOpError("requires `output` to have the type of `input`");
+
+  // one status per matrix
+  if (getInfo().getType().getShape() != shape.drop_back(2))
+    return emitOpError("requires `info` to have the batch dimensions of "
+                       "`input`");
 
   return success();
 }
 
 LogicalResult TridiagonalSolveOp::verify() {
-  auto dlType = cast<RankedTensorType>(getDl().getType());
-  auto bType = cast<RankedTensorType>(getB().getType());
+  auto dlType = getDl().getType();
+  auto bType = getB().getType();
 
+  // the three diagonals are padded to the same length
   if (getD().getType() != dlType || getDu().getType() != dlType)
     return emitOpError("requires all diagonals to have the same type");
 
-  if (bType.getRank() < 2 || dlType.getShape() != bType.getShape().drop_back())
+  // one row of B per equation
+  if (dlType.getShape() != bType.getShape().drop_back())
     return emitOpError("requires the leading ndim-1 dimensions of `B` to "
                        "equal the dimensions of the diagonals");
 
+  if (dlType.getElementType() != bType.getElementType())
+    return emitOpError("requires the diagonals and `B` to have the same "
+                       "element type");
+
+  // the solution overwrites B
   if (getX().getType() != bType)
     return emitOpError("requires the result to have the same type as `B`");
 
-  if (cast<RankedTensorType>(getInfo().getType()).getShape() !=
-      bType.getShape().drop_back(2))
-    return emitOpError("requires `info` to have the batch dimensions of `B`");
+  // one status per system
+  if (getInfo().getType().getShape() != bType.getShape().drop_back(2))
+    return emitOpError("requires `info` to have the batch dimensions of "
+                       "`B`");
+
+  return success();
+}
+
+LogicalResult GtsvOp::verify() {
+  auto dlType = getDl().getType();
+  auto bType = getB().getType();
+
+  // the three diagonals are padded to the same length
+  if (getD().getType() != dlType || getDu().getType() != dlType)
+    return emitOpError("requires all diagonals to have the same type");
+
+  // one row of B per equation
+  if (dlType.getShape() != bType.getShape().drop_back())
+    return emitOpError("requires the leading ndim-1 dimensions of `B` to "
+                       "equal the dimensions of the diagonals");
+
+  if (dlType.getElementType() != bType.getElementType())
+    return emitOpError("requires the diagonals and `B` to have the same "
+                       "element type");
+
+  // the solution overwrites B
+  if (getX().getType() != bType)
+    return emitOpError("requires the result to have the same type as `B`");
+
+  // one status per system
+  if (getInfo().getType().getShape() != bType.getShape().drop_back(2))
+    return emitOpError("requires `info` to have the batch dimensions of "
+                       "`B`");
 
   return success();
 }
