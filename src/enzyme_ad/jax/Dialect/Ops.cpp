@@ -2339,6 +2339,182 @@ LogicalResult GtsvOp::verify() {
 
 namespace {
 
+/// Disables `full` if the thin QR already has the same shapes.
+struct DropRedundantFullQR : public OpRewritePattern<QRFactorizationOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(QRFactorizationOp op,
+                                PatternRewriter &rewriter) const override {
+    auto shape = op.getInput().getType().getShape().take_back(2);
+    if (!op.getFull() || ShapedType::isDynamicShape(shape))
+      return failure();
+
+    // thin Q is m x min(m, n), so it is already m x m if m <= n
+    if (shape[0] > shape[1])
+      return failure();
+
+    rewriter.modifyOpInPlace(
+        op, [&] { op.setFullAttr(rewriter.getBoolAttr(false)); });
+    return success();
+  }
+};
+
+/// Disables `full` if the thin SVD has the same shapes for the used results.
+template <typename OpTy>
+struct DropRedundantFullSVD : public OpRewritePattern<OpTy> {
+  using OpRewritePattern<OpTy>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(OpTy op,
+                                PatternRewriter &rewriter) const override {
+    auto shape = op.getInput().getType().getShape().take_back(2);
+    if (!op.getFull() || ShapedType::isDynamicShape(shape))
+      return failure();
+    auto m = shape[0];
+    auto n = shape[1];
+
+    // thin U is m x min(m, n), so it only differs from the full one if m > n
+    if (m > n && !op.getU().use_empty())
+      return failure();
+
+    // thin Vt is min(m, n) x n, so it only differs from the full one if m < n
+    if (m < n && !op.getVt().use_empty())
+      return failure();
+
+    SmallVector<int64_t> UShape(op.getU().getType().getShape());
+    UShape.back() = std::min(m, n);
+    SmallVector<int64_t> VtShape(op.getVt().getType().getShape());
+    VtShape[VtShape.size() - 2] = std::min(m, n);
+
+    // only the type of an unused result can change
+    rewriter.modifyOpInPlace(op, [&] {
+      op.setFullAttr(rewriter.getBoolAttr(false));
+      op.getU().setType(op.getU().getType().clone(UShape));
+      op.getVt().setType(op.getVt().getType().clone(VtShape));
+    });
+    return success();
+  }
+};
+
+/// Replaces `adjoint` with `transpose` for real element types, where both are
+/// the same operation but LAPACK's ?ormqr and ?gemqrt only accept the latter.
+template <typename OpTy>
+struct RealAdjointToTranspose : public OpRewritePattern<OpTy> {
+  using OpRewritePattern<OpTy>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(OpTy op,
+                                PatternRewriter &rewriter) const override {
+    // conjugation only matters for complex numbers
+    if (op.getTranspose() != enzymexla::LapackTranspose::adjoint ||
+        isa<ComplexType>(op.getC().getType().getElementType()))
+      return failure();
+
+    rewriter.modifyOpInPlace(op, [&] {
+      op.setTransposeAttr(enzymexla::LapackTransposeAttr::get(
+          op.getContext(), enzymexla::LapackTranspose::transpose));
+    });
+    return success();
+  }
+};
+
+/// Disables `compute_uv` if neither `U` nor `Vt` is used.
+template <typename OpTy>
+struct SkipUnusedSingularVectors : public OpRewritePattern<OpTy> {
+  using OpRewritePattern<OpTy>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(OpTy op,
+                                PatternRewriter &rewriter) const override {
+    // the singular values and info do not depend on U and Vt
+    if (!op.getComputeUv() || !op.getU().use_empty() || !op.getVt().use_empty())
+      return failure();
+
+    rewriter.modifyOpInPlace(
+        op, [&] { op.setComputeUvAttr(rewriter.getBoolAttr(false)); });
+    return success();
+  }
+};
+
+} // namespace
+
+void QRFactorizationOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                                    MLIRContext *context) {
+  results.add<DropRedundantFullQR>(context);
+}
+
+void SVDFactorizationOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                                     MLIRContext *context) {
+  results.add<DropRedundantFullSVD<SVDFactorizationOp>>(context);
+}
+
+void OrmqrOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                          MLIRContext *context) {
+  results.add<RealAdjointToTranspose<OrmqrOp>>(context);
+}
+
+OpFoldResult OrgqrOp::fold(FoldAdaptor adaptor) {
+  // Q has the shape of the input, so it has no elements either
+  if (llvm::is_contained(getInput().getType().getShape(), 0))
+    return getInput();
+
+  return nullptr;
+}
+
+OpFoldResult OrmqrOp::fold(FoldAdaptor adaptor) {
+  // A has one column per reflector; without them, Q is the identity
+  if (getA().getType().getShape().back() == 0)
+    return getC();
+
+  // the product has no elements if C is empty
+  if (llvm::is_contained(getC().getType().getShape(), 0))
+    return getC();
+
+  return nullptr;
+}
+
+void GemqrtOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                           MLIRContext *context) {
+  results.add<RealAdjointToTranspose<GemqrtOp>>(context);
+}
+
+OpFoldResult GemqrtOp::fold(FoldAdaptor adaptor) {
+  // V has one column per reflector; without them, Q is the identity
+  if (getV().getType().getShape().back() == 0)
+    return getC();
+
+  // the product has no elements if C is empty
+  if (llvm::is_contained(getC().getType().getShape(), 0))
+    return getC();
+
+  return nullptr;
+}
+
+OpFoldResult GetriOp::fold(FoldAdaptor adaptor) {
+  // the inverse of an empty matrix is empty
+  if (llvm::is_contained(getInput().getType().getShape(), 0))
+    return getInput();
+
+  return nullptr;
+}
+
+void GesddOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                          MLIRContext *context) {
+  results.add<DropRedundantFullSVD<GesddOp>>(context);
+  results.add<SkipUnusedSingularVectors<GesddOp>>(context);
+}
+
+void GesvdOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                          MLIRContext *context) {
+  results.add<DropRedundantFullSVD<GesvdOp>>(context);
+  results.add<SkipUnusedSingularVectors<GesvdOp>>(context);
+}
+
+void GesvjOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                          MLIRContext *context) {
+  results.add<DropRedundantFullSVD<GesvjOp>>(context);
+  results.add<SkipUnusedSingularVectors<GesvjOp>>(context);
+}
+
+namespace {
+
 /// Erases a common case of copy ops where a destination value is used only by
 /// the copy op, alloc and dealloc ops.
 struct EraseTrivialCopyOp : public OpRewritePattern<enzymexla::MemcpyOp> {

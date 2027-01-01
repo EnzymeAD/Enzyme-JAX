@@ -3365,6 +3365,12 @@ void mlir::enzyme::registerEnzymeXLADialectAutoDiffInterface(
     LUFactorizationOp::attachInterface<
         LeadingBatchOpInterface<LUFactorizationOp>>(*context);
     EighOp::attachInterface<LeadingBatchOpInterface<EighOp>>(*context);
+    QRFactorizationOp::attachInterface<
+        LeadingBatchOpInterface<QRFactorizationOp>>(*context);
+    SVDFactorizationOp::attachInterface<
+        LeadingBatchOpInterface<SVDFactorizationOp>>(*context);
+    TridiagonalSolveOp::attachInterface<
+        LeadingBatchOpInterface<TridiagonalSolveOp>>(*context);
     GeqrfOp::attachInterface<LeadingBatchOpInterface<GeqrfOp>>(*context);
     GeqrtOp::attachInterface<LeadingBatchOpInterface<GeqrtOp>>(*context);
     OrgqrOp::attachInterface<LeadingBatchOpInterface<OrgqrOp>>(*context);
@@ -3372,8 +3378,10 @@ void mlir::enzyme::registerEnzymeXLADialectAutoDiffInterface(
     GemqrtOp::attachInterface<LeadingBatchOpInterface<GemqrtOp>>(*context);
     PotrfOp::attachInterface<LeadingBatchOpInterface<PotrfOp>>(*context);
     GetrfOp::attachInterface<LeadingBatchOpInterface<GetrfOp>>(*context);
+    GetriOp::attachInterface<LeadingBatchOpInterface<GetriOp>>(*context);
     GesvdOp::attachInterface<LeadingBatchOpInterface<GesvdOp>>(*context);
     GesddOp::attachInterface<LeadingBatchOpInterface<GesddOp>>(*context);
+    GesvjOp::attachInterface<LeadingBatchOpInterface<GesvjOp>>(*context);
     GtsvOp::attachInterface<LeadingBatchOpInterface<GtsvOp>>(*context);
     SyevdOp::attachInterface<LeadingBatchOpInterface<SyevdOp>>(*context);
     HeevdOp::attachInterface<LeadingBatchOpInterface<HeevdOp>>(*context);
