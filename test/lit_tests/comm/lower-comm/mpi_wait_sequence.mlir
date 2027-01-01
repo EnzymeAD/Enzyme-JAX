@@ -50,5 +50,5 @@ func.func @main(%send_buffer: tensor<4xf64>, %peer: tensor<i32>, %tag: tensor<i3
 
 // NCCL-LOWERED-LABEL: func.func @main
 // NCCL-LOWERED: %[[TOKEN:.+]] = stablehlo.after_all : !stablehlo.token
-// NCCL-LOWERED: %[[RESULT:.+]]:2 = stablehlo.custom_call @enzymexla_compile_gpu({{.*}}, %[[TOKEN]]) {{.*}}output_tuple_indices = [1], operand_index = 10{{.*}} -> (tensor<4xf64>, !stablehlo.token)
+// NCCL-LOWERED: %[[RESULT:.+]]:2 = stablehlo.custom_call @enzymexla_compile_gpu({{.*}}, %[[TOKEN]]) {{.*}}output_tuple_indices = [1], operand_index = 6{{.*}} -> (tensor<4xf64>, !stablehlo.token)
 // NCCL-LOWERED: return %[[RESULT]]#0 : tensor<4xf64>

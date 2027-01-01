@@ -41,6 +41,6 @@ module attributes {gpu.container_module} {
 // CHECK-LABEL: func.func @mpi_recv(
 // CHECK:         enzymexla.jit_call @enzymexla_wrapper_MPI_Recv_MPI_DOUBLE
 // CHECK-LABEL: func.func @nccl_recv(
-// CHECK:         enzymexla.jit_call @enzymexla_jitwrap_ncclRecv
+// CHECK:         enzymexla.jit_call @"enzymexla_jitwrap_ncclRecv[count=5,datatype=2,comm=4660]"
 // CHECK-LABEL: func.func @side_effect_free_recv(
 // CHECK:         enzymexla.jit_call @recv_then_launch

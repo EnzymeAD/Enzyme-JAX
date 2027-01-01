@@ -17,12 +17,13 @@ func.func @main(%buf: tensor<5xi32>, %peer: tensor<i32>) -> tensor<5xi32> {
 // CHECK-DAG: llvm.func @ncclSend(!llvm.ptr, i64, i32, i32, !llvm.ptr, !llvm.ptr) -> i32
 // CHECK-DAG: llvm.func @ncclRecv(!llvm.ptr, i64, i32, i32, !llvm.ptr, !llvm.ptr) -> i32
 
-// The whole group is a single wrapper: all scalars are copied to the host and
-// synchronized before ncclGroupStart, and the NCCL calls keep their order.
-// CHECK-LABEL: llvm.func private @enzymexla_jitwrap_ncclGroup_Send_Recv
-// CHECK-SAME: (%[[SEND_BUF:[^:]*]]: !llvm.ptr {llvm.nofree, llvm.readonly}, %{{[^:]*}}: !llvm.ptr {llvm.nofree, llvm.readonly}, %{{[^:]*}}: !llvm.ptr {llvm.nofree, llvm.readonly}, %{{[^:]*}}: !llvm.ptr {llvm.nofree, llvm.readonly}, %{{[^:]*}}: !llvm.ptr {llvm.nofree, llvm.readonly}, %[[RECV_BUF:[^:]*]]: !llvm.ptr {llvm.nofree, llvm.writeonly}, %{{[^:]*}}: !llvm.ptr {llvm.nofree, llvm.readonly}, %{{[^:]*}}: !llvm.ptr {llvm.nofree, llvm.readonly}, %{{[^:]*}}: !llvm.ptr {llvm.nofree, llvm.readonly}, %{{[^:]*}}: !llvm.ptr {llvm.nofree, llvm.readonly})
+// The whole group is a single wrapper: the scalars that are not constant are
+// copied to the host and synchronized once before ncclGroupStart, and the NCCL
+// calls keep their order.
+// CHECK-LABEL: llvm.func private @"enzymexla_jitwrap_ncclGroup_Send_Recv[0.count=5,0.datatype=2,1.count=5,1.datatype=2,0.comm=4660,1.comm=4660]"
+// CHECK-SAME: (%[[SEND_BUF:[^:]*]]: !llvm.ptr {llvm.nofree, llvm.readonly}, %{{[^:]*}}: !llvm.ptr {llvm.nofree, llvm.readonly}, %{{[^:]*}}: !llvm.ptr {llvm.nofree, llvm.readonly}, %[[RECV_BUF:[^:]*]]: !llvm.ptr {llvm.nofree, llvm.writeonly}, %{{[^:]*}}: !llvm.ptr {llvm.nofree, llvm.readonly}, %{{[^:]*}}: !llvm.ptr {llvm.nofree, llvm.readonly})
 // CHECK: %[[STREAM:.*]] = "enzymexla.get_stream"() : () -> !llvm.ptr
-// CHECK-COUNT-8: llvm.call @cuMemcpyAsync
+// CHECK-COUNT-2: llvm.call @cuMemcpyAsync
 // CHECK-NOT: llvm.call @nccl
 // CHECK: llvm.call @cuStreamSynchronize(%[[STREAM]])
 // CHECK-NOT: llvm.call @cuMemcpyAsync
@@ -36,8 +37,8 @@ func.func @main(%buf: tensor<5xi32>, %peer: tensor<i32>) -> tensor<5xi32> {
 // CHECK-SAME: (%[[BUF:.*]]: tensor<5xi32>, %[[PEER:.*]]: tensor<i32>) -> tensor<5xi32> {
 // CHECK: %[[COMM:.*]] = stablehlo.constant dense<4660> : tensor<i64>
 // CHECK: %[[ZEROS:.*]] = stablehlo.constant dense<0> : tensor<5xi32>
-// CHECK: %[[RESULT:.*]] = enzymexla.jit_call @enzymexla_jitwrap_ncclGroup_Send_Recv (%[[BUF]], %{{.*}}, %{{.*}}, %[[PEER]], %[[COMM]], %[[ZEROS]], %{{.*}}, %{{.*}}, %[[PEER]], %[[COMM]])
-// CHECK-SAME: output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [], operand_index = 5, operand_tuple_indices = []>]
+// CHECK: %[[RESULT:.*]] = enzymexla.jit_call @"enzymexla_jitwrap_ncclGroup_Send_Recv[0.count=5,0.datatype=2,1.count=5,1.datatype=2,0.comm=4660,1.comm=4660]" (%[[BUF]], %[[PEER]], %[[COMM]], %[[ZEROS]], %[[PEER]], %[[COMM]])
+// CHECK-SAME: output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [], operand_index = 3, operand_tuple_indices = []>]
 // CHECK-SAME: {enzymexla.require_jit_ordering} : {{.*}} -> tensor<5xi32>
 // CHECK-NEXT: return %[[RESULT]] : tensor<5xi32>
 // CHECK-NOT: comm.nccl

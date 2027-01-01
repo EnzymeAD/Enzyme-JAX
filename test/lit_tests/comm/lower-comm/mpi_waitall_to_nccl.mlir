@@ -51,12 +51,12 @@ func.func @moves_producers(%send_buffer: tensor<4xf64>, %peer: tensor<i32>,
 // JIT-LABEL: func.func @send_recv
 // JIT-SAME: (%[[SEND_BUFFER:[^:]+]]: tensor<4xf64>
 // JIT-NOT: enzymexla.jit_call
-// JIT: %[[RESULT:.*]] = enzymexla.jit_call @enzymexla_jitwrap_ncclGroup_Send_Recv
+// JIT: %[[RESULT:.*]] = enzymexla.jit_call @"enzymexla_jitwrap_ncclGroup_Send_Recv[0.count=4,0.datatype=8,1.count=4,1.datatype=8]"
 // JIT-NOT: enzymexla.jit_call
 // JIT: return %[[SEND_BUFFER]], %[[RESULT]] : tensor<4xf64>, tensor<4xf64>
 
 // JIT-LABEL: func.func @moves_producers
 // JIT-NOT: enzymexla.jit_call
-// JIT: %[[RESULT:.*]] = enzymexla.jit_call @enzymexla_jitwrap_ncclGroup_Send_Recv
+// JIT: %[[RESULT:.*]] = enzymexla.jit_call @"enzymexla_jitwrap_ncclGroup_Send_Recv[0.count=4,0.datatype=8,1.count=4,1.datatype=8]"
 // JIT-NOT: enzymexla.jit_call
 // JIT: return %[[RESULT]], %{{.*}}
