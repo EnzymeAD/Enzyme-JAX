@@ -1910,6 +1910,30 @@ LogicalResult SVDFactorizationOp::verify() {
   return success();
 }
 
+LogicalResult EighOp::verify() {
+  auto inputType = getInput().getType();
+  auto shape = inputType.getShape();
+
+  if (shape.size() < 2 || shape[shape.size() - 1] != shape[shape.size() - 2])
+    return emitOpError("requires the input to be a (batch of) square matrices");
+
+  // eigenvalues are real, also for complex matrices
+  auto realType = inputType.getElementType();
+  if (auto complexType = dyn_cast<ComplexType>(realType))
+    realType = complexType.getElementType();
+
+  if (getEigenvalues().getType() !=
+      RankedTensorType::get(shape.drop_back(), realType))
+    return emitOpError("requires the eigenvalues to have the real element type "
+                       "and the leading ndim-1 dimensions of the input");
+
+  if (getInfo().getType().getShape() != shape.drop_back(2))
+    return emitOpError(
+        "requires `info` to have the batch dimensions of the input");
+
+  return success();
+}
+
 /// Shared by `lapack.{gesdd,gesvd,gesvj}`.
 template <typename OpTy> static LogicalResult verifySVD(OpTy op) {
   auto inputType = op.getInput().getType();
