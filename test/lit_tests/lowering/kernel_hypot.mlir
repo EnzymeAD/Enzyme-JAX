@@ -1,8 +1,10 @@
 // RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(libdevice-funcs-raise,lower-kernel{backend=cpu},canonicalize,lower-enzymexla-math{backend=cpu},lower-affine,convert-scf-to-cf,convert-polygeist-to-llvm{backend=cpu preserve-xla-funcs=true})" | FileCheck %s --check-prefixes=CHECK,CPU
 // RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(libdevice-funcs-raise,lower-kernel,canonicalize,lower-enzymexla-math{backend=cuda},convert-polygeist-to-llvm{backend=cuda preserve-xla-funcs=true})" | FileCheck %s --check-prefixes=CHECK,CUDA
 // RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(libdevice-funcs-raise,lower-kernel,canonicalize,lower-enzymexla-math{backend=rocm},convert-polygeist-to-llvm{backend=rocm preserve-xla-funcs=true})" | FileCheck %s --check-prefixes=CHECK,ROCM
+// RUN: enzymexlamlir-opt %s --pass-pipeline="builtin.module(libdevice-funcs-raise,lower-kernel,canonicalize,convert-polygeist-to-llvm{backend=cuda preserve-xla-funcs=true})" | FileCheck %s --check-prefixes=CHECK,CUDA
 
-// A kernel that calls hypot and is not raised to StableHLO lowers to LLVM.
+// A kernel that calls hypot and is not raised to StableHLO lowers cleanly in
+// convert-polygeist-to-llvm (both with and without lower-enzymexla-math).
 
 module {
   llvm.func @__nv_hypot(f64, f64) -> f64
@@ -27,9 +29,15 @@ module {
 
 // CHECK-NOT: enzymexla.math.hypot
 // CPU:       llvm.func @kern$par0
-// CPU:       llvm.intr.sqrt(%{{.+}}) : (f64) -> f64
+// CPU-NOT:   llvm.fdiv
+// CPU:       llvm.intr.fmuladd(%{{.+}}, %{{.+}}, %{{.+}}) : (f64, f64, f64) -> f64
+// CPU-NEXT:  llvm.intr.sqrt(%{{.+}}) : (f64) -> f64
 // CUDA:      gpu.module
-// CUDA:      llvm.call @__nv_sqrt(%{{.+}}) : (f64) -> f64
+// CUDA:      llvm.func @__nv_hypot(f64, f64) -> f64
+// CUDA:      llvm.func @kern
+// CUDA:      llvm.call @__nv_hypot(%{{.+}}, %{{.+}}) : (f64, f64) -> f64
 // ROCM:      gpu.module
-// ROCM:      llvm.intr.sqrt(%{{.+}}) : (f64) -> f64
+// ROCM:      llvm.func @__ocml_hypot_f64(f64, f64) -> f64
+// ROCM:      llvm.func @kern
+// ROCM:      llvm.call @__ocml_hypot_f64(%{{.+}}, %{{.+}}) : (f64, f64) -> f64
 // CHECK-NOT: enzymexla.math.hypot

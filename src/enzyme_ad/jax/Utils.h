@@ -176,6 +176,31 @@ template <> inline Attribute makeAttr(mlir::Type elemType, llvm::APInt val) {
   return IntegerAttr::get(elemType, val);
 }
 
+/// Exponents for 3-regime power-of-two scaling of hypot(x, y):
+///   max(|x|, |y|) >= 2^hiExp -> scale by 2^-scaleExp
+///   max(|x|, |y|) <= 2^loExp -> scale by 2^+scaleExp
+///   otherwise                -> scale by 1
+/// Chosen so (x * scale)^2 + (y * scale)^2 neither overflows for finite inputs
+/// nor underflows for small inputs, keeping squared subnormals normal whenever
+/// the format's exponent range permits.
+struct HypotScaleExponents {
+  int hiExp;
+  int loExp;
+  int scaleExp;
+};
+
+inline HypotScaleExponents
+getHypotScaleExponents(const llvm::fltSemantics &sem) {
+  int eMax = llvm::APFloatBase::semanticsMaxExponent(sem);
+  int eMin = llvm::APFloatBase::semanticsMinExponent(sem);
+  int prec = static_cast<int>(llvm::APFloatBase::semanticsPrecision(sem));
+  int hiExp = eMax / 2;
+  int kFullNormal = (prec - 1) - eMin / 2;
+  int kUpper = hiExp - eMin / 2 - (prec + 1) / 2;
+  int scaleExp = (kFullNormal <= kUpper) ? kFullNormal : (prec - eMin) / 2;
+  return {hiExp, hiExp - scaleExp, scaleExp};
+}
+
 // matcher for complex numbers. should probably be upstreamed at some point.
 // https://github.com/llvm/llvm-project/blob/be6fc0092e44c7fa3981639cbfe692c78a5eb418/mlir/include/mlir/IR/Matchers.h#L162
 struct constant_complex_value_binder {

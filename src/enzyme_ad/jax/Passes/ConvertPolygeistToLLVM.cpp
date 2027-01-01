@@ -518,6 +518,157 @@ private:
   StringRef backend;
 };
 
+static Value createLLVMFloatConst(ConversionPatternRewriter &rewriter,
+                                  Location loc, Type type, FloatType elemTy,
+                                  const APFloat &val) {
+  FloatAttr scalarAttr = rewriter.getFloatAttr(elemTy, val);
+  if (auto vecTy = dyn_cast<VectorType>(type))
+    return LLVM::ConstantOp::create(rewriter, loc, type,
+                                    SplatElementsAttr::get(vecTy, scalarAttr));
+  return LLVM::ConstantOp::create(rewriter, loc, type, scalarAttr);
+}
+
+// Lower scalar/vector enzymexla.math.hypot:
+// - In a CUDA GPU module: back to libdevice __nv_hypotf / __nv_hypot (widening
+//   f16/bf16 through f32), avoiding division and full f64 sqrt.
+// - In a ROCm GPU module: to OCML __ocml_hypot_f{16,32,64} (widening bf16
+//   through f32), using hardware frexp/ldexp.
+// - Elsewhere (CPU host / vectors / other float types): branchless 3-regime
+//   power-of-two scaling with llvm.intr.fmuladd and llvm.intr.sqrt, which
+//   avoids division, avoids NaN-propagating maximum overhead, and vectorizes.
+struct HypotOpLowering : public ConvertOpToLLVMPattern<enzymexla::HypotOp> {
+  HypotOpLowering(LLVMTypeConverter &converter, StringRef backend)
+      : ConvertOpToLLVMPattern<enzymexla::HypotOp>(converter),
+        backend(backend) {}
+
+  LogicalResult
+  matchAndRewrite(enzymexla::HypotOp op, OpAdaptor transformed,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Value lhs = transformed.getLhs();
+    Value rhs = transformed.getRhs();
+    Type type = lhs.getType();
+
+    if (auto gpuMod = op->getParentOfType<gpu::GPUModuleOp>()) {
+      if (auto floatTy = dyn_cast<FloatType>(type)) {
+        StringRef fnName;
+        Type callTy = floatTy;
+        if (backend == "cuda") {
+          if (floatTy.isF64()) {
+            fnName = "__nv_hypot";
+          } else if (floatTy.isF32() || floatTy.isF16() || floatTy.isBF16()) {
+            fnName = "__nv_hypotf";
+            callTy = rewriter.getF32Type();
+          }
+        } else if (backend == "rocm") {
+          if (floatTy.isF64()) {
+            fnName = "__ocml_hypot_f64";
+          } else if (floatTy.isF16()) {
+            fnName = "__ocml_hypot_f16";
+          } else if (floatTy.isF32() || floatTy.isBF16()) {
+            fnName = "__ocml_hypot_f32";
+            callTy = rewriter.getF32Type();
+          }
+        }
+        if (!fnName.empty()) {
+          auto fn = LLVM::lookupOrCreateFn(rewriter, gpuMod, fnName,
+                                           {callTy, callTy}, callTy);
+          if (failed(fn))
+            return failure();
+          Value arg0 = lhs;
+          Value arg1 = rhs;
+          if (callTy != floatTy) {
+            arg0 = LLVM::FPExtOp::create(rewriter, loc, callTy, lhs);
+            arg1 = LLVM::FPExtOp::create(rewriter, loc, callTy, rhs);
+          }
+          Value callRes =
+              LLVM::CallOp::create(rewriter, loc, *fn, ValueRange{arg0, arg1})
+                  .getResult();
+          if (callTy != floatTy)
+            callRes = LLVM::FPTruncOp::create(rewriter, loc, floatTy, callRes);
+          rewriter.replaceOp(op, callRes);
+          return success();
+        }
+      }
+    }
+
+    FloatType elemTy = dyn_cast<FloatType>(type);
+    if (!elemTy) {
+      if (auto vecTy = dyn_cast<VectorType>(type)) {
+        if (vecTy.getRank() == 1)
+          elemTy = dyn_cast<FloatType>(vecTy.getElementType());
+      }
+    }
+    if (!elemTy)
+      return rewriter.notifyMatchFailure(
+          op, "expected a scalar or 1D vector float");
+
+    const llvm::fltSemantics &sem = elemTy.getFloatSemantics();
+    mlir::enzyme::HypotScaleExponents exps =
+        mlir::enzyme::getHypotScaleExponents(sem);
+
+    APFloat oneVal = APFloat::getOne(sem);
+    Value one = createLLVMFloatConst(rewriter, loc, type, elemTy, oneVal);
+    Value hiThresh = createLLVMFloatConst(
+        rewriter, loc, type, elemTy,
+        llvm::scalbn(oneVal, exps.hiExp, APFloat::rmNearestTiesToEven));
+    Value loThresh = createLLVMFloatConst(
+        rewriter, loc, type, elemTy,
+        llvm::scalbn(oneVal, exps.loExp, APFloat::rmNearestTiesToEven));
+    Value scaleDown = createLLVMFloatConst(
+        rewriter, loc, type, elemTy,
+        llvm::scalbn(oneVal, -exps.scaleExp, APFloat::rmNearestTiesToEven));
+    Value scaleUp = createLLVMFloatConst(
+        rewriter, loc, type, elemTy,
+        llvm::scalbn(oneVal, exps.scaleExp, APFloat::rmNearestTiesToEven));
+
+    Value absX = LLVM::FAbsOp::create(rewriter, loc, lhs);
+    Value absY = LLVM::FAbsOp::create(rewriter, loc, rhs);
+    // Cheap non-NaN-propagating max: scale is always finite and non-zero, so a
+    // NaN input still propagates through sx * sx + sy * sy.
+    Value xGtY = LLVM::FCmpOp::create(rewriter, loc, LLVM::FCmpPredicate::ogt,
+                                      absX, absY);
+    Value m = LLVM::SelectOp::create(rewriter, loc, xGtY, absX, absY);
+
+    Value isHi = LLVM::FCmpOp::create(rewriter, loc, LLVM::FCmpPredicate::oge,
+                                      m, hiThresh);
+    Value isLo = LLVM::FCmpOp::create(rewriter, loc, LLVM::FCmpPredicate::ole,
+                                      m, loThresh);
+
+    Value scaleLo = LLVM::SelectOp::create(rewriter, loc, isLo, scaleUp, one);
+    Value scale =
+        LLVM::SelectOp::create(rewriter, loc, isHi, scaleDown, scaleLo);
+    Value invScaleLo =
+        LLVM::SelectOp::create(rewriter, loc, isLo, scaleDown, one);
+    Value invScale =
+        LLVM::SelectOp::create(rewriter, loc, isHi, scaleUp, invScaleLo);
+
+    Value sx = LLVM::FMulOp::create(rewriter, loc, absX, scale);
+    Value sy = LLVM::FMulOp::create(rewriter, loc, absY, scale);
+    Value sy2 = LLVM::FMulOp::create(rewriter, loc, sy, sy);
+    Value sumSq = LLVM::FMulAddOp::create(rewriter, loc, sx, sx, sy2);
+    Value root = LLVM::SqrtOp::create(rewriter, loc, sumSq);
+    Value result = LLVM::FMulOp::create(rewriter, loc, root, invScale);
+
+    if (llvm::APFloatBase::semanticsHasInf(sem)) {
+      Value inf = createLLVMFloatConst(rewriter, loc, type, elemTy,
+                                       APFloat::getInf(sem));
+      Value xIsInf = LLVM::FCmpOp::create(rewriter, loc,
+                                          LLVM::FCmpPredicate::oeq, absX, inf);
+      Value yIsInf = LLVM::FCmpOp::create(rewriter, loc,
+                                          LLVM::FCmpPredicate::oeq, absY, inf);
+      Value eitherInf = LLVM::OrOp::create(rewriter, loc, xIsInf, yIsInf);
+      result = LLVM::SelectOp::create(rewriter, loc, eitherInf, inf, result);
+    }
+
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+
+private:
+  StringRef backend;
+};
+
 struct Pointer2MemrefOpLowering
     : public ConvertOpToLLVMPattern<Pointer2MemrefOp> {
   using ConvertOpToLLVMPattern<Pointer2MemrefOp>::ConvertOpToLLVMPattern;
@@ -594,6 +745,7 @@ void populatePolygeistToLLVMConversionPatterns(LLVMTypeConverter &converter,
   patterns.add<Pointer2MemrefOpLowering>(converter);
   patterns.add<FMulAddOpLowering>(converter);
   patterns.add<RcpApproxFtzOpLowering>(converter, backend);
+  patterns.add<HypotOpLowering>(converter, backend);
   // clang-format on
 }
 
@@ -5309,7 +5461,7 @@ struct ConvertPolygeistToLLVMPass
     configureOpenMPToLLVMConversionLegality(target, converter);
     target.addIllegalOp<scf::ForOp, scf::IfOp, scf::ParallelOp, scf::WhileOp,
                         scf::ExecuteRegionOp, func::FuncOp,
-                        enzymexla::RcpApproxFtzOp>();
+                        enzymexla::RcpApproxFtzOp, enzymexla::HypotOp>();
     target.addDynamicallyLegalDialect<LLVM::LLVMDialect>(areAllTypesConverted);
     target.addDynamicallyLegalOp<LLVM::GlobalOp>(
         [conv](LLVM::GlobalOp op) -> std::optional<bool> {
