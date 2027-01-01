@@ -1,0 +1,1007 @@
+name: Gemini CLI Assistant
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+  pull_request_review_comment:
+    types: [created]
+
+permissions: {}
+
+concurrency:
+  group: gemini-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Authorize and prepare context
+    # Ignore bots, non-@gemini-cli comments, and review events on fork PRs
+    # (fork review events run without repository secrets; use an issue_comment
+    # "@gemini-cli /review" in the main PR conversation for fork PR reviews).
+    if: >-
+      github.event.sender.type == 'User' &&
+      !(github.event_name != 'issue_comment' && github.event.pull_request.head.repo.full_name != github.repository) &&
+      (
+        (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@gemini-cli')) ||
+        (github.event_name == 'pull_request_review' && contains(github.event.review.body, '@gemini-cli')) ||
+        (github.event_name == 'pull_request_review_comment' && contains(github.event.comment.body, '@gemini-cli'))
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    outputs:
+      authorized: ${{ steps.authorize.outputs.authorized }}
+      command: ${{ steps.authorize.outputs.command }}
+      is_pr: ${{ steps.authorize.outputs.is_pr }}
+      is_fork: ${{ steps.authorize.outputs.is_fork }}
+      issue_number: ${{ steps.authorize.outputs.issue_number }}
+      base_sha: ${{ steps.authorize.outputs.base_sha }}
+      pr_head_ref: ${{ steps.authorize.outputs.pr_head_ref }}
+      pr_state: ${{ steps.authorize.outputs.pr_state }}
+      requester: ${{ steps.authorize.outputs.requester }}
+    steps:
+      - name: Authorize requester and collect context
+        id: authorize
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const fs = require('node:fs');
+            const { owner, repo } = context.repo;
+            const actor = context.actor;
+            const eventName = context.eventName;
+
+            const rawBody =
+              eventName === 'pull_request_review'
+                ? (context.payload.review?.body || '')
+                : (context.payload.comment?.body || '');
+
+            // Strip fenced code blocks and quoted lines before checking for @gemini-cli
+            // so quoting or citing @gemini-cli in prose/code doesn't trigger a run.
+            const stripped = rawBody
+              .replace(/```[\s\S]*?```/g, '')
+              .replace(/~~~[\s\S]*?~~~/g, '')
+              .split(/\r?\n/)
+              .filter((line) => !/^\s*>/.test(line))
+              .join('\n');
+
+            const match = stripped.match(/^\s*@gemini-cli[:,]?(?:\s+([\s\S]*))?$/im);
+            if (!match) {
+              core.info('No direct @gemini-cli invocation outside quotes/code blocks.');
+              core.setOutput('authorized', 'false');
+              return;
+            }
+
+            // Require actual repository write or admin permission (not just org membership).
+            const { data: perm } = await github.rest.repos.getCollaboratorPermissionLevel({
+              owner,
+              repo,
+              username: actor,
+            });
+            if (!['admin', 'write'].includes(perm.permission)) {
+              core.info(`Skipping @gemini-cli from @${actor} (permission=${perm.permission}, role=${perm.role_name}).`);
+              core.setOutput('authorized', 'false');
+              return;
+            }
+
+            const restText = (match[1] || '').trim();
+            let command = 'code';
+            let requestText = restText;
+            if (/^\/review(?:\s|$)/i.test(restText)) {
+              command = 'review';
+              requestText = restText.replace(/^\/review\s*/i, '').trim();
+            } else if (/^\/fast(?:\s|$)/i.test(restText)) {
+              command = 'fast';
+              requestText = restText.replace(/^\/fast\s*/i, '').trim();
+            } else if (/^\/code(?:\s|$)/i.test(restText)) {
+              command = 'code';
+              requestText = restText.replace(/^\/code\s*/i, '').trim();
+            }
+
+            const issueNumber =
+              context.payload.pull_request?.number || context.payload.issue?.number;
+            const isPr = Boolean(
+              context.payload.pull_request || context.payload.issue?.pull_request
+            );
+
+            if (command === 'review' && !isPr) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body: `@${actor} \`/review\` is only supported on pull requests.`,
+              });
+              core.setOutput('authorized', 'false');
+              return;
+            }
+
+            let pr = null;
+            let isFork = false;
+            let prHeadRef = '';
+            let prState = '';
+            let baseSha = '';
+
+            if (isPr) {
+              const { data } = await github.rest.pulls.get({
+                owner,
+                repo,
+                pull_number: issueNumber,
+              });
+              pr = data;
+              isFork =
+                !pr.head.repo ||
+                pr.head.repo.full_name.toLowerCase() !== `${owner}/${repo}`.toLowerCase();
+              prHeadRef = pr.head.ref;
+              prState = pr.state;
+            }
+
+            // Refuse automated code execution on fork PRs so Bazel/shell never runs
+            // untrusted fork code with GEMINI_API_KEY in the runner environment.
+            if (isPr && isFork && command !== 'review') {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body: [
+                  `@${actor} Automated code generation is disabled on fork PRs so untrusted fork build scripts are not executed with CI secrets.`,
+                  '',
+                  'You can still run `@gemini-cli /review` for a read-only review, or push the branch to `EnzymeAD/Enzyme-JAX` first.',
+                ].join('\n'),
+              });
+              core.setOutput('authorized', 'false');
+              return;
+            }
+
+            const { data: defaultBranchRef } = await github.rest.git.getRef({
+              owner,
+              repo,
+              ref: 'heads/main',
+            });
+
+            if (command === 'review') {
+              // Reviews always inspect trusted main + the PR diff via API.
+              baseSha = defaultBranchRef.object.sha;
+            } else if (isPr && prState === 'open' && !isFork) {
+              baseSha = pr.head.sha;
+            } else {
+              baseSha = defaultBranchRef.object.sha;
+            }
+
+            // Acknowledge immediately with eyes reaction + run link comment.
+            try {
+              if (eventName === 'issue_comment') {
+                await github.rest.reactions.createForIssueComment({
+                  owner,
+                  repo,
+                  comment_id: context.payload.comment.id,
+                  content: 'eyes',
+                });
+              } else if (eventName === 'pull_request_review_comment') {
+                await github.rest.reactions.createForPullRequestReviewComment({
+                  owner,
+                  repo,
+                  comment_id: context.payload.comment.id,
+                  content: 'eyes',
+                });
+              }
+            } catch (err) {
+              core.warning(`Could not add eyes reaction: ${err.message}`);
+            }
+
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const modeLabel =
+              command === 'review'
+                ? 'read-only PR review'
+                : command === 'fast'
+                  ? 'fast edit (no Bazel build)'
+                  : 'code generation with Bazel build/lit tests';
+
+            try {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body: `Working on @${actor}'s request (${modeLabel}). Track progress in the [workflow run](${runUrl}).`,
+              });
+            } catch (err) {
+              core.warning(`Could not post acknowledgement comment: ${err.message}`);
+            }
+
+            // Collect issue/PR thread context safely into .gemini/context.json.
+            const MAX_TEXT = 12000;
+            const MAX_DIFF = 120000;
+            const truncate = (s, limit) => {
+              if (!s) return '';
+              return s.length > limit
+                ? `${s.slice(0, limit)}\n... [truncated ${s.length - limit} chars]`
+                : s;
+            };
+
+            const { data: issueData } = await github.rest.issues.get({
+              owner,
+              repo,
+              issue_number: issueNumber,
+            });
+
+            const commentsResp = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              per_page: 100,
+            });
+            const comments = commentsResp.data
+              .filter(
+                (c) =>
+                  !(
+                    c.user?.login === 'github-actions[bot]' &&
+                    (c.body || '').startsWith("Working on @")
+                  )
+              )
+              .slice(-30)
+              .map((c) => ({
+                id: c.id,
+                author: c.user?.login || 'unknown',
+                created_at: c.created_at,
+                body: truncate(c.body || '', 4000),
+              }));
+
+            let prDiff = '';
+            let changedFiles = [];
+            let reviewComments = [];
+            if (isPr) {
+              try {
+                const diffResp = await github.request(
+                  'GET /repos/{owner}/{repo}/pulls/{pull_number}',
+                  {
+                    owner,
+                    repo,
+                    pull_number: issueNumber,
+                    headers: { accept: 'application/vnd.github.v3.diff' },
+                  }
+                );
+                prDiff = truncate(
+                  typeof diffResp.data === 'string' ? diffResp.data : '',
+                  MAX_DIFF
+                );
+              } catch (err) {
+                core.warning(`Could not fetch PR diff: ${err.message}`);
+              }
+
+              try {
+                const filesResp = await github.rest.pulls.listFiles({
+                  owner,
+                  repo,
+                  pull_number: issueNumber,
+                  per_page: 100,
+                });
+                changedFiles = filesResp.data.map((f) => ({
+                  filename: f.filename,
+                  status: f.status,
+                  additions: f.additions,
+                  deletions: f.deletions,
+                }));
+              } catch (err) {
+                core.warning(`Could not list PR files: ${err.message}`);
+              }
+
+              try {
+                const rcResp = await github.rest.pulls.listReviewComments({
+                  owner,
+                  repo,
+                  pull_number: issueNumber,
+                  per_page: 100,
+                });
+                reviewComments = rcResp.data.slice(-30).map((c) => ({
+                  id: c.id,
+                  author: c.user?.login || 'unknown',
+                  path: c.path,
+                  line: c.line || c.original_line || null,
+                  diff_hunk: truncate(c.diff_hunk || '', 1500),
+                  body: truncate(c.body || '', 3000),
+                }));
+              } catch (err) {
+                core.warning(`Could not list PR review comments: ${err.message}`);
+              }
+            }
+
+            const triggeringInlineComment =
+              eventName === 'pull_request_review_comment'
+                ? {
+                    path: context.payload.comment?.path || '',
+                    line:
+                      context.payload.comment?.line ||
+                      context.payload.comment?.original_line ||
+                      null,
+                    diff_hunk: truncate(context.payload.comment?.diff_hunk || '', 2000),
+                    body: truncate(rawBody, 4000),
+                  }
+                : null;
+
+            const contextPayload = {
+              repository: `${owner}/${repo}`,
+              event_name: eventName,
+              command,
+              requester: actor,
+              request:
+                requestText ||
+                (command === 'review'
+                  ? 'Review this pull request.'
+                  : 'Address the issue or pull request feedback described below.'),
+              number: issueNumber,
+              is_pull_request: isPr,
+              is_fork: isFork,
+              pr_state: prState,
+              pr_base_ref: pr?.base?.ref || 'main',
+              pr_head_ref: prHeadRef,
+              base_sha: baseSha,
+              title: issueData.title || '',
+              author: issueData.user?.login || 'unknown',
+              body: truncate(issueData.body || '', MAX_TEXT),
+              triggering_inline_comment: triggeringInlineComment,
+              comments,
+              review_comments: reviewComments,
+              changed_files: changedFiles,
+              diff: prDiff,
+            };
+
+            fs.mkdirSync('.gemini', { recursive: true });
+            fs.writeFileSync(
+              '.gemini/context.json',
+              JSON.stringify(contextPayload, null, 2)
+            );
+
+            core.setOutput('authorized', 'true');
+            core.setOutput('command', command);
+            core.setOutput('is_pr', String(isPr));
+            core.setOutput('is_fork', String(isFork));
+            core.setOutput('issue_number', String(issueNumber));
+            core.setOutput('base_sha', baseSha);
+            core.setOutput('pr_head_ref', prHeadRef);
+            core.setOutput('pr_state', prState);
+            core.setOutput('requester', actor);
+
+      - name: Upload context artifact
+        if: steps.authorize.outputs.authorized == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gemini-context-${{ github.run_id }}
+          path: .gemini/context.json
+          retention-days: 1
+          include-hidden-files: true
+
+  agent:
+    name: Run Gemini coding agent (${{ needs.gate.outputs.command }})
+    needs: gate
+    if: >-
+      needs.gate.outputs.authorized == 'true' &&
+      (needs.gate.outputs.command == 'code' || needs.gate.outputs.command == 'fast')
+    runs-on: ${{ needs.gate.outputs.command == 'fast' && 'ubuntu-latest' || 'linux-x86-n4-32' }}
+    container:
+      image: ${{ needs.gate.outputs.command == 'fast' && '' || 'ghcr.io/enzymead/reactant-docker-images@sha256:cd45d851f5ea544f88d042eafefa53d948c229fffcab6189019324e3b02b505a' }}
+    timeout-minutes: 60
+    # Least privilege: no GitHub write permissions and no bot App private key.
+    # Add `id-token: write` here if switching to Vertex AI WIF via vars.GCP_WIF_PROVIDER.
+    permissions:
+      contents: read
+    env:
+      HERMETIC_PYTHON_VERSION: '3.11'
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.gate.outputs.base_sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+
+      - name: Ensure jq is available
+        shell: bash
+        run: |
+          if ! command -v jq >/dev/null 2>&1; then
+            if [[ "$(id -u)" -eq 0 ]]; then
+              apt-get update -qq && apt-get install -y -qq --no-install-recommends jq
+            else
+              sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends jq
+            fi
+          fi
+
+      - name: Set up Bazel
+        if: needs.gate.outputs.command == 'code'
+        uses: bazel-contrib/setup-bazel@104e3eea9447cdaa4b00d0fb46191a3985d26ab3 # 0.19.1
+        with:
+          bazelisk-cache: true
+          disk-cache: false
+          repository-cache: false
+          bazelisk-version: 1.x
+
+      - name: Configure read-only Bazel flags
+        if: needs.gate.outputs.command == 'code'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Match build.yml flags on linux-x86-n4-32 for remote cache hits,
+          # using the read-only public_cache config instead of public_cache_push.
+          FLAGS=(
+            --linkopt=-fuse-ld=lld
+            --repo_env="CC=$(which clang)"
+            --config=public_cache
+            --test_env=JAX_PLATFORMS=cpu
+            --test_env=TPU_TOPOLOGY
+            --test_env=TPU_WORKER_ID
+            --test_env=TPU_SKIP_MDS_QUERY=true
+            --test_env=TPU_TOPOLOGY_WRAP
+            --test_env=TPU_CHIPS_PER_HOST_BOUNDS
+            --test_env=TPU_ACCELERATOR_TYPE
+            --test_env=TPU_RUNTIME_METRICS_PORTS
+            --test_env=TPU_TOPOLOGY_ALT
+            --test_env=TPU_HOST_BOUNDS
+            --test_env=TPU_WORKER_HOSTNAMES
+            --test_env=CHIPS_PER_HOST_BOUNDS
+            --test_env=HOST_BOUNDS
+            --test_env=ALT=false
+            --test_env=WRAP
+            --test_env=VBAR_CONTROL_SERVICE_URL
+          )
+          SHM_AVAIL_MB=$(df -B 1M --output=avail /dev/shm 2>/dev/null | awk 'NR==2 {print $1}')
+          case "${SHM_AVAIL_MB}" in
+            ''|*[!0-9]*) SHM_AVAIL_MB=0 ;;
+          esac
+          if [ "${SHM_AVAIL_MB}" -ge 4096 ]; then
+            FLAGS+=(--sandbox_base=/dev/shm)
+          fi
+          echo "BAZEL_FLAGS=${FLAGS[*]}" >> "${GITHUB_ENV}"
+
+      - name: Download context artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: gemini-context-${{ github.run_id }}
+          path: .gemini
+
+      - name: Run Gemini CLI
+        id: run_gemini
+        uses: google-github-actions/run-gemini-cli@9cf9fde495d46c76c738de06b5dcbc322260e65b # main (2026-12-18)
+        env:
+          GEMINI_CLI_TRUST_WORKSPACE: 'true'
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          gcp_location: ${{ vars.GOOGLE_CLOUD_LOCATION }}
+          gcp_project_id: ${{ vars.GOOGLE_CLOUD_PROJECT }}
+          gcp_service_account: ${{ vars.SERVICE_ACCOUNT_EMAIL }}
+          gcp_workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          use_vertex_ai: ${{ vars.GOOGLE_GENAI_USE_VERTEXAI || 'false' }}
+          gemini_model: ${{ vars.GEMINI_MODEL || 'gemini-4-carbon' }}
+          gemini_cli_version: ${{ vars.GEMINI_CLI_VERSION || 'latest' }}
+          gemini_debug: ${{ fromJSON(vars.GEMINI_DEBUG || false) }}
+          workflow_name: gemini-code
+          settings: |-
+            {
+              "model": {
+                "maxSessionTurns": 80
+              },
+              "telemetry": {
+                "enabled": false
+              },
+              "tools": {
+                "core": [
+                  "list_directory",
+                  "read_file",
+                  "read_many_files",
+                  "grep_search",
+                  "glob",
+                  "write_file",
+                  "replace",
+                  "run_shell_command",
+                  "write_todos"
+                ]
+              }
+            }
+          prompt: >-
+            Read .github/prompts/gemini-code.md and .gemini/context.json, then
+            fulfill the request following every instruction in
+            .github/prompts/gemini-code.md.
+
+      - name: Capture diff and response
+        if: always()
+        shell: bash
+        env:
+          BASE_SHA: ${{ needs.gate.outputs.base_sha }}
+          RUN_OUTCOME: ${{ steps.run_gemini.outcome }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/gemini-out"
+          mkdir -p "${OUT_DIR}"
+
+          if [[ -f gemini-artifacts/stdout.log ]] && jq -e . gemini-artifacts/stdout.log >/dev/null 2>&1; then
+            jq -r '.response // ""' gemini-artifacts/stdout.log > "${OUT_DIR}/response.md"
+          elif [[ -f gemini-artifacts/stdout.log ]]; then
+            cp gemini-artifacts/stdout.log "${OUT_DIR}/response.md"
+          else
+            : > "${OUT_DIR}/response.md"
+          fi
+
+          if [[ -f gemini-artifacts/stderr.log ]]; then
+            tail -n 80 gemini-artifacts/stderr.log > "${OUT_DIR}/stderr_tail.txt"
+          else
+            : > "${OUT_DIR}/stderr_tail.txt"
+          fi
+
+          echo "${RUN_OUTCOME}" > "${OUT_DIR}/outcome.txt"
+
+          # Remove workflow/CLI scratch files before computing the repository diff.
+          git checkout "${BASE_SHA}" -- .geminiignore 2>/dev/null || rm -f .geminiignore
+          rm -rf .gemini gemini-artifacts
+
+          # Capture both committed and uncommitted changes (including newly created
+          # files and deletions) relative to BASE_SHA via a temporary index.
+          TMP_INDEX="$(mktemp)"
+          trap 'rm -f "${TMP_INDEX}"' EXIT
+          cp .git/index "${TMP_INDEX}"
+          GIT_INDEX_FILE="${TMP_INDEX}" git add -A
+          GIT_INDEX_FILE="${TMP_INDEX}" git diff --cached --binary "${BASE_SHA}" > "${OUT_DIR}/changes.patch"
+          GIT_INDEX_FILE="${TMP_INDEX}" git diff --cached --name-only "${BASE_SHA}" > "${OUT_DIR}/changed_files.txt"
+
+      - name: Upload result artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gemini-result-${{ github.run_id }}
+          path: ${{ runner.temp }}/gemini-out
+          retention-days: 1
+
+  publish:
+    name: Validate, format, and publish changes
+    needs: [gate, agent]
+    if: >-
+      always() &&
+      needs.gate.outputs.authorized == 'true' &&
+      (needs.gate.outputs.command == 'code' || needs.gate.outputs.command == 'fast')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Download result artifact
+        id: download_result
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: gemini-result-${{ github.run_id }}
+          path: ${{ runner.temp }}/gemini-out
+
+      - name: Report agent failure
+        if: needs.agent.result != 'success'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          AGENT_RESULT: ${{ needs.agent.result }}
+          ISSUE_NUMBER: ${{ needs.gate.outputs.issue_number }}
+          REQUESTER: ${{ needs.gate.outputs.requester }}
+          OUT_DIR: ${{ runner.temp }}/gemini-out
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const { owner, repo } = context.repo;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const stderrPath = path.join(process.env.OUT_DIR, 'stderr_tail.txt');
+            const stderrTail = fs.existsSync(stderrPath)
+              ? fs.readFileSync(stderrPath, 'utf8').trim()
+              : '';
+            const details = stderrTail
+              ? `\n\n<details><summary>Stderr tail</summary>\n\n\`\`\`\n${stderrTail.slice(-3000)}\n\`\`\`\n</details>`
+              : '';
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: Number(process.env.ISSUE_NUMBER),
+              body: `@${process.env.REQUESTER} Gemini CLI run ended with status \`${process.env.AGENT_RESULT}\`. See the [workflow logs](${runUrl}).${details}`,
+            });
+            core.setFailed(`Agent job ended with status: ${process.env.AGENT_RESULT}`);
+
+      - name: Checkout exact base commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.gate.outputs.base_sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Validate patch and run deterministic formatting/lint
+        id: prepare
+        shell: bash
+        env:
+          OUT_DIR: ${{ runner.temp }}/gemini-out
+          ISSUE_NUMBER: ${{ needs.gate.outputs.issue_number }}
+          REQUESTER: ${{ needs.gate.outputs.requester }}
+        run: |
+          set -euo pipefail
+          PATCH_FILE="${OUT_DIR}/changes.patch"
+
+          if [[ ! -s "${PATCH_FILE}" ]]; then
+            echo "has_changes=false" >> "${GITHUB_OUTPUT}"
+            echo "blocked=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          git apply --index --binary "${PATCH_FILE}"
+
+          CHANGED_FILES=$(git diff --cached --name-only)
+          echo "Changed files:"
+          echo "${CHANGED_FILES}"
+
+          # Hard guardrail: never allow automated edits to GitHub workflow files or scratch paths.
+          FORBIDDEN=$(echo "${CHANGED_FILES}" | grep -E '^(\.github/workflows/|\.gemini/|gemini-artifacts/|\.geminiignore$)' || true)
+          if [[ -n "${FORBIDDEN}" ]]; then
+            echo "::error::Refusing to publish changes to restricted paths: ${FORBIDDEN}"
+            printf '%s\n' "${FORBIDDEN}" > "${OUT_DIR}/forbidden_files.txt"
+            echo "has_changes=false" >> "${GITHUB_OUTPUT}"
+            echo "blocked=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          # Apply clang-format to changed C++ files under src/ to match format.yml.
+          CPP_CHANGED=$(echo "${CHANGED_FILES}" | grep -E '^src/.*\.(cc|cpp|h)$' | grep -v '^src/external/' || true)
+          LINT_WARNING=""
+          if [[ -n "${CPP_CHANGED}" ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang-format
+            git clang-format --style=file --extensions=cc,cpp,h HEAD -- src || true
+            git add -- src
+            if ! LINT_OUT=$(python3 scripts/check_emission_order.py src 2>&1); then
+              LINT_WARNING="${LINT_OUT}"
+            fi
+          fi
+          printf '%s' "${LINT_WARNING}" > "${OUT_DIR}/lint_warning.txt"
+
+          if git diff --cached --quiet; then
+            echo "has_changes=false" >> "${GITHUB_OUTPUT}"
+            echo "blocked=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          # Extract optional PR_TITLE: line from response.md and clean the summary body.
+          python3 - "${OUT_DIR}" "${ISSUE_NUMBER}" <<'PY'
+          import pathlib, re, sys
+
+          out_dir = pathlib.Path(sys.argv[1])
+          issue_num = sys.argv[2]
+          resp_path = out_dir / "response.md"
+          raw = resp_path.read_text(encoding="utf-8", errors="replace").strip() if resp_path.exists() else ""
+
+          title = f"Gemini: address #{issue_num}"
+          body_lines = []
+          found_title = False
+          for line in raw.splitlines():
+              m = re.match(r"^\s*PR_TITLE:\s*(.+?)\s*$", line)
+              if not found_title and m:
+                  candidate = re.sub(r"[\r\n]+", " ", m.group(1)).strip().strip("`")
+                  if candidate:
+                      title = candidate[:120]
+                  found_title = True
+                  continue
+              body_lines.append(line)
+
+          body = "\n".join(body_lines).strip()
+          (out_dir / "title.txt").write_text(title, encoding="utf-8")
+          (out_dir / "body.md").write_text(body, encoding="utf-8")
+          PY
+
+          git config user.name "enzymead-bot[bot]"
+          git config user.email "238314553+enzymead-bot[bot]@users.noreply.github.com"
+
+          {
+            cat "${OUT_DIR}/title.txt"
+            echo
+            echo
+            echo "Generated by Gemini CLI at the request of @${REQUESTER} on #${ISSUE_NUMBER}."
+          } > "${OUT_DIR}/commit_msg.txt"
+
+          git commit -F "${OUT_DIR}/commit_msg.txt"
+          echo "commit_sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+          echo "has_changes=true" >> "${GITHUB_OUTPUT}"
+          echo "blocked=false" >> "${GITHUB_OUTPUT}"
+
+      - name: Notify if patch touched restricted paths
+        if: steps.prepare.outputs.blocked == 'true'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          ISSUE_NUMBER: ${{ needs.gate.outputs.issue_number }}
+          REQUESTER: ${{ needs.gate.outputs.requester }}
+          OUT_DIR: ${{ runner.temp }}/gemini-out
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const { owner, repo } = context.repo;
+            const forbidden = fs.readFileSync(
+              path.join(process.env.OUT_DIR, 'forbidden_files.txt'),
+              'utf8'
+            ).trim();
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: Number(process.env.ISSUE_NUMBER),
+              body: `@${process.env.REQUESTER} Refused to publish changes because the patch modified restricted paths:\n\n\`\`\`\n${forbidden}\n\`\`\``,
+            });
+            core.setFailed('Patch modified restricted paths.');
+
+      - name: Mint enzymead-bot token for push and PR creation
+        id: bot_token
+        if: steps.prepare.outputs.has_changes == 'true'
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
+        with:
+          app-id: ${{ secrets.ENZYMEAD_BOT_ID }}
+          private-key: ${{ secrets.ENZYMEAD_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Push branch or update PR
+        id: push
+        if: steps.prepare.outputs.has_changes == 'true'
+        shell: bash
+        env:
+          PUSH_TOKEN: ${{ steps.bot_token.outputs.token }}
+          IS_PR: ${{ needs.gate.outputs.is_pr }}
+          PR_STATE: ${{ needs.gate.outputs.pr_state }}
+          PR_HEAD_REF: ${{ needs.gate.outputs.pr_head_ref }}
+          BASE_SHA: ${{ needs.gate.outputs.base_sha }}
+          ISSUE_NUMBER: ${{ needs.gate.outputs.issue_number }}
+          REQUESTER: ${{ needs.gate.outputs.requester }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+          OUT_DIR: ${{ runner.temp }}/gemini-out
+        run: |
+          set -euo pipefail
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${PUSH_TOKEN}" | base64 -w0)"
+          git_push() {
+            git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push "$@"
+          }
+          git_ls_remote() {
+            git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" ls-remote "$@"
+          }
+
+          TITLE=$(cat "${OUT_DIR}/title.txt")
+          RUN_URL="${SERVER_URL}/${REPO}/actions/runs/${RUN_ID}"
+
+          # If triggered on an open same-repo PR whose head hasn't moved (and is not
+          # main), push a fast-forward commit directly onto the PR branch.
+          if [[ "${IS_PR}" == "true" && "${PR_STATE}" == "open" && -n "${PR_HEAD_REF}" && "${PR_HEAD_REF}" != "main" ]]; then
+            REMOTE_SHA=$(git_ls_remote origin "refs/heads/${PR_HEAD_REF}" | awk '{print $1}')
+            if [[ "${REMOTE_SHA}" == "${BASE_SHA}" ]]; then
+              git_push origin "HEAD:refs/heads/${PR_HEAD_REF}"
+              echo "mode=pr_commit" >> "${GITHUB_OUTPUT}"
+              echo "branch=${PR_HEAD_REF}" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            # PR moved while Gemini ran: push to a separate branch so human work is never clobbered.
+            BRANCH="gemini/pr-${ISSUE_NUMBER}-${RUN_ID}"
+            git_push origin "HEAD:refs/heads/${BRANCH}"
+            echo "mode=pr_branch_moved" >> "${GITHUB_OUTPUT}"
+            echo "branch=${BRANCH}" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          # Issue (or closed PR): push a new branch and open a PR targeting main.
+          BRANCH="gemini/issue-${ISSUE_NUMBER}-${RUN_ID}"
+          git_push origin "HEAD:refs/heads/${BRANCH}"
+
+          {
+            cat "${OUT_DIR}/body.md"
+            if [[ -s "${OUT_DIR}/lint_warning.txt" ]]; then
+              echo
+              echo "### Linter warning"
+              echo
+              echo '`scripts/check_emission_order.py` reported issues:'
+              echo '```'
+              head -c 4000 "${OUT_DIR}/lint_warning.txt"
+              echo
+              echo '```'
+            fi
+            echo
+            echo "---"
+            echo "Addresses #${ISSUE_NUMBER}. Requested by @${REQUESTER} ([workflow run](${RUN_URL}))."
+          } > "${OUT_DIR}/pr_body.md"
+
+          PR_URL=$(GH_TOKEN="${PUSH_TOKEN}" gh pr create \
+            --repo "${REPO}" \
+            --base main \
+            --head "${BRANCH}" \
+            --title "${TITLE}" \
+            --body-file "${OUT_DIR}/pr_body.md")
+
+          echo "mode=new_pr" >> "${GITHUB_OUTPUT}"
+          echo "branch=${BRANCH}" >> "${GITHUB_OUTPUT}"
+          echo "pr_url=${PR_URL}" >> "${GITHUB_OUTPUT}"
+
+      - name: Comment outcome on issue or PR
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          HAS_CHANGES: ${{ steps.prepare.outputs.has_changes }}
+          PUSH_MODE: ${{ steps.push.outputs.mode }}
+          BRANCH: ${{ steps.push.outputs.branch }}
+          PR_URL: ${{ steps.push.outputs.pr_url }}
+          COMMIT_SHA: ${{ steps.prepare.outputs.commit_sha }}
+          ISSUE_NUMBER: ${{ needs.gate.outputs.issue_number }}
+          REQUESTER: ${{ needs.gate.outputs.requester }}
+          PR_HEAD_REF: ${{ needs.gate.outputs.pr_head_ref }}
+          OUT_DIR: ${{ runner.temp }}/gemini-out
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const { owner, repo } = context.repo;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const readFile = (name) => {
+              const p = path.join(process.env.OUT_DIR, name);
+              return fs.existsSync(p) ? fs.readFileSync(p, 'utf8').trim() : '';
+            };
+            const summary = readFile('body.md') || readFile('response.md') || '_No summary produced._';
+            const lintWarn = readFile('lint_warning.txt');
+            const lintBlock = lintWarn
+              ? `\n\n### Linter warning\n\n\`scripts/check_emission_order.py\` reported issues:\n\`\`\`\n${lintWarn.slice(0, 4000)}\n\`\`\``
+              : '';
+
+            let header = '';
+            if (process.env.HAS_CHANGES !== 'true') {
+              header = `@${process.env.REQUESTER} No file changes were made ([workflow run](${runUrl})).`;
+            } else if (process.env.PUSH_MODE === 'new_pr') {
+              header = `@${process.env.REQUESTER} Opened pull request: ${process.env.PR_URL} ([workflow run](${runUrl})).`;
+            } else if (process.env.PUSH_MODE === 'pr_commit') {
+              const sha = process.env.COMMIT_SHA;
+              const commitUrl = `${context.serverUrl}/${owner}/${repo}/commit/${sha}`;
+              header = `@${process.env.REQUESTER} Pushed commit [\`${sha.slice(0, 9)}\`](${commitUrl}) to \`${process.env.BRANCH}\` ([workflow run](${runUrl})).`;
+            } else if (process.env.PUSH_MODE === 'pr_branch_moved') {
+              const compareUrl = `${context.serverUrl}/${owner}/${repo}/compare/${encodeURIComponent(process.env.PR_HEAD_REF)}...${encodeURIComponent(process.env.BRANCH)}`;
+              header = `@${process.env.REQUESTER} \`${process.env.PR_HEAD_REF}\` received new commits while Gemini was running, so changes were pushed to [\`${process.env.BRANCH}\`](${compareUrl}) instead ([workflow run](${runUrl})).`;
+            }
+
+            let body = `${header}\n\n${summary}${lintBlock}`;
+            if (body.length > 60000) {
+              body = `${body.slice(0, 60000)}\n\n... [truncated; see workflow run logs]`;
+            }
+
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: Number(process.env.ISSUE_NUMBER),
+              body,
+            });
+
+      - name: Report publish failure
+        if: >-
+          failure() &&
+          needs.agent.result == 'success' &&
+          steps.prepare.outputs.blocked != 'true'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          ISSUE_NUMBER: ${{ needs.gate.outputs.issue_number }}
+          REQUESTER: ${{ needs.gate.outputs.requester }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: Number(process.env.ISSUE_NUMBER),
+              body: `@${process.env.REQUESTER} Gemini finished generating changes, but the publish step failed. See the [workflow logs](${runUrl}).`,
+            });
+
+  review:
+    name: Read-only PR review
+    needs: gate
+    if: >-
+      needs.gate.outputs.authorized == 'true' &&
+      needs.gate.outputs.command == 'review'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Checkout trusted main branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.gate.outputs.base_sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+
+      - name: Download context artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: gemini-context-${{ github.run_id }}
+          path: .gemini
+
+      - name: Run Gemini CLI review
+        id: run_review
+        uses: google-github-actions/run-gemini-cli@9cf9fde495d46c76c738de06b5dcbc322260e65b # main (2026-12-18)
+        env:
+          GEMINI_CLI_TRUST_WORKSPACE: 'true'
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          gcp_location: ${{ vars.GOOGLE_CLOUD_LOCATION }}
+          gcp_project_id: ${{ vars.GOOGLE_CLOUD_PROJECT }}
+          gcp_service_account: ${{ vars.SERVICE_ACCOUNT_EMAIL }}
+          gcp_workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          use_vertex_ai: ${{ vars.GOOGLE_GENAI_USE_VERTEXAI || 'false' }}
+          gemini_model: ${{ vars.GEMINI_MODEL || 'gemini-4-carbon' }}
+          gemini_cli_version: ${{ vars.GEMINI_CLI_VERSION || 'latest' }}
+          gemini_debug: ${{ fromJSON(vars.GEMINI_DEBUG || false) }}
+          workflow_name: gemini-review
+          settings: |-
+            {
+              "model": {
+                "maxSessionTurns": 30
+              },
+              "telemetry": {
+                "enabled": false
+              },
+              "tools": {
+                "core": [
+                  "list_directory",
+                  "read_file",
+                  "read_many_files",
+                  "grep_search",
+                  "glob"
+                ]
+              }
+            }
+          prompt: >-
+            Read .github/prompts/gemini-review.md and .gemini/context.json, then
+            review the pull request following every instruction in
+            .github/prompts/gemini-review.md.
+
+      - name: Post review comment
+        if: always()
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          REVIEW_OUTCOME: ${{ steps.run_review.outcome }}
+          ISSUE_NUMBER: ${{ needs.gate.outputs.issue_number }}
+          REQUESTER: ${{ needs.gate.outputs.requester }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const { owner, repo } = context.repo;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+
+            let body = '';
+            if (process.env.REVIEW_OUTCOME !== 'success') {
+              body = `@${process.env.REQUESTER} Gemini review failed (\`${process.env.REVIEW_OUTCOME}\`). See the [workflow logs](${runUrl}).`;
+            } else {
+              let response = '';
+              if (fs.existsSync('gemini-artifacts/stdout.log')) {
+                const raw = fs.readFileSync('gemini-artifacts/stdout.log', 'utf8');
+                try {
+                  response = JSON.parse(raw).response || '';
+                } catch {
+                  response = raw;
+                }
+              }
+              body = response.trim()
+                ? `${response.trim()}\n\n---\n_Gemini review requested by @${process.env.REQUESTER} ([workflow run](${runUrl}))._`
+                : `@${process.env.REQUESTER} Gemini review completed with empty output ([workflow run](${runUrl})).`;
+            }
+
+            if (body.length > 60000) {
+              body = `${body.slice(0, 60000)}\n\n... [truncated; see workflow run logs]`;
+            }
+
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: Number(process.env.ISSUE_NUMBER),
+              body,
+            });

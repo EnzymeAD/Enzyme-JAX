@@ -403,3 +403,7 @@ __marimo__/
 *.csv
 archive/
 bazel-*
+
+# Gemini CLI GitHub Action artifacts
+.gemini/
+gemini-artifacts/
