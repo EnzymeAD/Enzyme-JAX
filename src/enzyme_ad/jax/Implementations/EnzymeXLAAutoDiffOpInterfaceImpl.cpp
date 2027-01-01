@@ -3364,6 +3364,7 @@ void mlir::enzyme::registerEnzymeXLADialectAutoDiffInterface(
         UpdateWithoutCornersOpBatchInterface>(*context);
     LUFactorizationOp::attachInterface<
         LeadingBatchOpInterface<LUFactorizationOp>>(*context);
+    EighOp::attachInterface<LeadingBatchOpInterface<EighOp>>(*context);
     GeqrfOp::attachInterface<LeadingBatchOpInterface<GeqrfOp>>(*context);
     GeqrtOp::attachInterface<LeadingBatchOpInterface<GeqrtOp>>(*context);
     OrgqrOp::attachInterface<LeadingBatchOpInterface<OrgqrOp>>(*context);
@@ -3374,6 +3375,8 @@ void mlir::enzyme::registerEnzymeXLADialectAutoDiffInterface(
     GesvdOp::attachInterface<LeadingBatchOpInterface<GesvdOp>>(*context);
     GesddOp::attachInterface<LeadingBatchOpInterface<GesddOp>>(*context);
     GtsvOp::attachInterface<LeadingBatchOpInterface<GtsvOp>>(*context);
+    SyevdOp::attachInterface<LeadingBatchOpInterface<SyevdOp>>(*context);
+    HeevdOp::attachInterface<LeadingBatchOpInterface<HeevdOp>>(*context);
 
     JITRegionOp::attachInterface<JITRegionOpADDataFlow>(*context);
     JITRegionOp::attachInterface<JITRegionOpInterfaceReverse>(*context);
