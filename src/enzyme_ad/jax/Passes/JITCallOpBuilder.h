@@ -57,19 +57,20 @@ public:
   /// Returns the wrapper argument for `operand`.
   Value arg(JITOperand operand);
 
-  /// Create an integer constant. If `name` is not empty, add `name=value` to
-  /// the wrapper name. Wrappers are reused by name, so a `value` that differs
-  /// between calls must have a `name`, which must be unique in the wrapper.
-  Value imm(Type type, int64_t value, StringRef name = {});
+  /// Create an integer constant in the wrapper, which is not an operand of the
+  /// `jit_call`. If `name` is not empty, add `name=value` to the wrapper name.
+  /// Wrappers are reused by name, so a `value` that differs between calls must
+  /// have a `name`, which must be unique in the wrapper.
+  Value constant(Type type, int64_t value, StringRef name = {});
 
   /// Return the values of the scalar `operands`, in order. Each one is given as
   /// a name, the operand and the LLVM type of the value, such as a pointer that
   /// the operand holds as an integer.
   ///
   /// An `in` operand defined by an integer constant op becomes a constant,
-  /// added to the wrapper name as in `imm`. `fetch` returns the values of the
-  /// other operands, in order. It is called at most once, and only if there are
-  /// any.
+  /// added to the wrapper name as in `constant`. `fetch` returns the values of
+  /// the other operands, in order. It is called at most once, and only if there
+  /// are any.
   ///
   /// TODO: detect and specialize on non-integer types
   SmallVector<Value> specializeOrFetch(

@@ -34,7 +34,7 @@ Value JITCallOpBodyBuilder::arg(JITOperand operand) {
   return wrapper.getArgument(*operand.index);
 }
 
-Value JITCallOpBodyBuilder::imm(Type type, int64_t value, StringRef name) {
+Value JITCallOpBodyBuilder::constant(Type type, int64_t value, StringRef name) {
   if (!name.empty()) {
     assert(llvm::none_of(
                specializations,
@@ -57,18 +57,18 @@ SmallVector<Value> JITCallOpBodyBuilder::specializeOrFetch(
            "only scalar operands can be specialized");
 
     const JITCallOpBuilder::Operand &declared = callBuilder.operands[index];
-    APInt constant;
+    APInt constantValue;
     if (declared.kind != JITCallOpBuilder::OperandKind::In ||
-        !matchPattern(declared.value, m_ConstantInt(&constant)) ||
-        !constant.isSignedIntN(64)) {
+        !matchPattern(declared.value, m_ConstantInt(&constantValue)) ||
+        !constantValue.isSignedIntN(64)) {
       runtimeOperands.push_back({operand, type});
       values.push_back(Value());
       continue;
     }
 
     bool isPointer = isa<LLVM::LLVMPointerType>(type);
-    Value value =
-        imm(isPointer ? getI64Type() : type, constant.getSExtValue(), name);
+    Value value = constant(isPointer ? getI64Type() : type,
+                           constantValue.getSExtValue(), name);
     if (isPointer)
       value = LLVM::IntToPtrOp::create(*this, type, value);
     values.push_back(value);

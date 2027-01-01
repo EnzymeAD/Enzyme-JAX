@@ -86,8 +86,8 @@ static Value allocateStackSlot(JITCallOpBodyBuilder &body, Type type,
                                int64_t value) {
   Value address = LLVM::AllocaOp::create(
       body, LLVM::LLVMPointerType::get(body.getContext()), type,
-      body.imm(body.getI64Type(), 1));
-  LLVM::StoreOp::create(body, body.imm(type, value), address);
+      body.constant(body.getI64Type(), 1));
+  LLVM::StoreOp::create(body, body.constant(type, value), address);
   return address;
 }
 
@@ -105,8 +105,8 @@ static Value allocateWorkspace(JITCallOpBodyBuilder &body, Type elementType,
   Type sizeType = body.getI64Type();
   if (numElements.getType() != sizeType)
     numElements = LLVM::SExtOp::create(body, sizeType, numElements);
-  Value numBytes = LLVM::MulOp::create(body, numElements,
-                                       body.imm(sizeType, elementBits / 8));
+  Value numBytes = LLVM::MulOp::create(
+      body, numElements, body.constant(sizeType, elementBits / 8));
   return body.call("malloc", {numBytes},
                    LLVM::LLVMPointerType::get(body.getContext()));
 }
@@ -191,7 +191,7 @@ struct GeqrfOpLowering : public OpRewritePattern<enzymexla::GeqrfOp> {
       Value lwork = allocateStackSlot(body, blasIntType, -1);
       Value optimalSize = LLVM::AllocaOp::create(
           body, LLVM::LLVMPointerType::get(body.getContext()), llvmElementType,
-          body.imm(body.getI64Type(), 1));
+          body.constant(body.getI64Type(), 1));
       body.call("enzymexla_lapack_" + fn,
                 {m, n, a, lda, tau, optimalSize, lwork, info});
 
@@ -519,7 +519,7 @@ struct OrgqrOpLowering : public OpRewritePattern<enzymexla::OrgqrOp> {
       Value lwork = allocateStackSlot(body, blasIntType, -1);
       Value optimalSize = LLVM::AllocaOp::create(
           body, LLVM::LLVMPointerType::get(body.getContext()), llvmElementType,
-          body.imm(body.getI64Type(), 1));
+          body.constant(body.getI64Type(), 1));
       body.call("enzymexla_lapack_" + fn,
                 {m, n, k, a, lda, tau, optimalSize, lwork, info});
 
@@ -772,12 +772,12 @@ struct OrmqrOpLowering : public OpRewritePattern<enzymexla::OrmqrOp> {
       // the op has no result to report `info`
       Value info = allocateStackSlot(body, blasIntType, 0);
       // Fortran compilers append the length of each character argument
-      Value charLen = body.imm(rewriter.getI64Type(), 1);
+      Value charLen = body.constant(rewriter.getI64Type(), 1);
       // `lwork = -1` makes the routine only write the optimal size to `work[0]`
       Value lwork = allocateStackSlot(body, blasIntType, -1);
       Value optimalSize = LLVM::AllocaOp::create(
           body, LLVM::LLVMPointerType::get(body.getContext()), llvmElementType,
-          body.imm(body.getI64Type(), 1));
+          body.constant(body.getI64Type(), 1));
       body.call("enzymexla_lapack_" + fn,
                 {side, trans, m, n, k, a, lda, reflectors, c, ldc, optimalSize,
                  lwork, info, charLen, charLen});
@@ -969,7 +969,7 @@ struct GemqrtOpLowering : public OpRewritePattern<enzymexla::GemqrtOp> {
       // the op has no result to report `info`
       Value info = allocateStackSlot(body, blasIntType, 0);
       // Fortran compilers append the length of each character argument
-      Value charLen = body.imm(rewriter.getI64Type(), 1);
+      Value charLen = body.constant(rewriter.getI64Type(), 1);
       Value numElements =
           LLVM::LoadOp::create(body, body.getI64Type(), body.arg(workSize));
       Value work = allocateWorkspace(body, C_eltype, numElements);

@@ -698,7 +698,7 @@ struct LowerCommMpiWaitallOpToJIT
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
-      Value count = body.imm(type_i32, num_requests);
+      Value count = body.constant(type_i32, num_requests);
       Value array_of_requests = LLVM::AllocaOp::create(
           body, op.getLoc(), type_ptr, type_request, count);
       for (auto [i, request] : llvm::enumerate(requests)) {
@@ -969,7 +969,7 @@ copyToHostAndSync(JITCallOpBodyBuilder &body, Location loc,
                   Value stream) {
   auto type_ptr = LLVM::LLVMPointerType::get(body.getContext());
   auto type_size_t = body.getIntegerType(sizeof(size_t) * 8);
-  Value one = body.imm(body.getI32Type(), 1);
+  Value one = body.constant(body.getI32Type(), 1);
 
   SmallVector<Value> host_ptrs;
   for (auto [operand, type] : operands)
@@ -982,7 +982,7 @@ copyToHostAndSync(JITCallOpBodyBuilder &body, Location loc,
                       : type.getIntOrFloatBitWidth() / 8;
     // TODO error checking: currently, we ignore the int return code
     body.call("cuMemcpyAsync",
-              {host_ptr, entry.first, body.imm(type_size_t, size), stream},
+              {host_ptr, entry.first, body.constant(type_size_t, size), stream},
               body.getI32Type());
   }
 
@@ -1019,7 +1019,7 @@ struct LowerCommNcclCommUserRankOpToJIT
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
       Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
       Value host_rank_ptr = LLVM::AllocaOp::create(
-          body, loc, type_ptr, type_i32, body.imm(type_i32, 1));
+          body, loc, type_ptr, type_i32, body.constant(type_i32, 1));
       Value host_comm =
           body.specializeOrFetch(
                   {{"comm", comm, type_ptr}},
@@ -1036,10 +1036,10 @@ struct LowerCommNcclCommUserRankOpToJIT
       // NOTE: No synchronization needed: an async copy from pageable host
       // memory stages the source before returning, so `host_rank_ptr` may go
       // out of scope.
-      body.call(
-          "cuMemcpyAsync",
-          {rank, host_rank_ptr, body.imm(type_size_t, sizeof(int32_t)), stream},
-          type_i32);
+      body.call("cuMemcpyAsync",
+                {rank, host_rank_ptr,
+                 body.constant(type_size_t, sizeof(int32_t)), stream},
+                type_i32);
     });
 
     rewriter.replaceOp(op, jit.create());
@@ -1071,7 +1071,7 @@ struct LowerCommNcclCommCountOpToJIT
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
       Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
       Value host_count_ptr = LLVM::AllocaOp::create(
-          body, loc, type_ptr, type_i32, body.imm(type_i32, 1));
+          body, loc, type_ptr, type_i32, body.constant(type_i32, 1));
       Value host_comm =
           body.specializeOrFetch(
                   {{"comm", comm, type_ptr}},
@@ -1089,8 +1089,8 @@ struct LowerCommNcclCommCountOpToJIT
       // memory stages the source before returning, so `host_count_ptr` may go
       // out of scope.
       body.call("cuMemcpyAsync",
-                {count, host_count_ptr, body.imm(type_size_t, sizeof(int32_t)),
-                 stream},
+                {count, host_count_ptr,
+                 body.constant(type_size_t, sizeof(int32_t)), stream},
                 type_i32);
     });
 
@@ -1152,9 +1152,9 @@ struct LowerCommNcclSendOpToJIT : public OpConversionPattern<comm::NcclSendOp> {
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
       Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
       Value count =
-          body.imm(type_size_t, type_buffer.getNumElements(), "count");
+          body.constant(type_size_t, type_buffer.getNumElements(), "count");
       Value datatype_value =
-          body.imm(type_nccl_datatype, *datatype, "datatype");
+          body.constant(type_nccl_datatype, *datatype, "datatype");
       SmallVector<Value> scalars = body.specializeOrFetch(
           {{"peer", peer, type_i32}, {"comm", comm, type_ptr}},
           [&](ArrayRef<std::pair<JITOperand, Type>> operands) {
@@ -1207,9 +1207,9 @@ struct LowerCommNcclRecvOpToJIT : public OpConversionPattern<comm::NcclRecvOp> {
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
       Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
       Value count =
-          body.imm(type_size_t, type_buffer.getNumElements(), "count");
+          body.constant(type_size_t, type_buffer.getNumElements(), "count");
       Value datatype_value =
-          body.imm(type_nccl_datatype, *datatype, "datatype");
+          body.constant(type_nccl_datatype, *datatype, "datatype");
       SmallVector<Value> scalars = body.specializeOrFetch(
           {{"peer", peer, type_i32}, {"comm", comm, type_ptr}},
           [&](ArrayRef<std::pair<JITOperand, Type>> operands) {
@@ -1309,9 +1309,9 @@ struct LowerCommNcclGroupOpToJIT
       for (size_t i = 0; i < counts.size(); ++i) {
         std::string prefix = std::to_string(i);
         constants.push_back(
-            body.imm(type_size_t, counts[i], prefix + ".count"));
-        constants.push_back(
-            body.imm(type_nccl_datatype, datatypes[i], prefix + ".datatype"));
+            body.constant(type_size_t, counts[i], prefix + ".count"));
+        constants.push_back(body.constant(type_nccl_datatype, datatypes[i],
+                                          prefix + ".datatype"));
       }
       // this happens before `ncclGroupStart` so the group only contains NCCL
       // calls
@@ -1376,12 +1376,12 @@ lowerNcclCollective(Operation *op, Value sendbuff, bool inPlace,
     Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
     SmallVector<JITCallArg> args{send, recv};
     args.push_back(
-        body.imm(type_size_t, type_buffer.getNumElements(), "count"));
-    args.push_back(body.imm(type_nccl_datatype, *datatype, "datatype"));
+        body.constant(type_size_t, type_buffer.getNumElements(), "count"));
+    args.push_back(body.constant(type_nccl_datatype, *datatype, "datatype"));
     if (reduceOp)
-      args.push_back(body.imm(type_nccl_redop,
-                              convertCommNcclRedOpEnumToNcclRedOp(*reduceOp),
-                              "redop"));
+      args.push_back(body.constant(
+          type_nccl_redop, convertCommNcclRedOpEnumToNcclRedOp(*reduceOp),
+          "redop"));
     llvm::append_range(
         args, body.specializeOrFetch(
                   scalars, [&](ArrayRef<std::pair<JITOperand, Type>> operands) {
