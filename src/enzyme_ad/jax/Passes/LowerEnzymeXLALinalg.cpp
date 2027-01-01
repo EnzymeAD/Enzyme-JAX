@@ -185,6 +185,30 @@ struct SVDFactorizationOpLowering
   }
 };
 
+struct EighOpLowering : public OpRewritePattern<enzymexla::EighOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(enzymexla::EighOp op,
+                                PatternRewriter &rewriter) const override {
+    bool computeEigenvectors =
+        op.getComputeEigenvectors() && !op.getEigenvectors().use_empty();
+
+    if (isa<ComplexType>(op.getInput().getType().getElementType())) {
+      auto heevdOp = enzymexla::HeevdOp::create(
+          rewriter, op.getLoc(), op->getResultTypes(), op.getInput(),
+          op.getUplo(), computeEigenvectors);
+      rewriter.replaceOp(op, heevdOp);
+      return success();
+    }
+
+    auto syevdOp = enzymexla::SyevdOp::create(
+        rewriter, op.getLoc(), op->getResultTypes(), op.getInput(),
+        op.getUplo(), computeEigenvectors);
+    rewriter.replaceOp(op, syevdOp);
+    return success();
+  }
+};
+
 struct TridiagonalSolveOpLowering
     : public OpRewritePattern<enzymexla::TridiagonalSolveOp> {
   using OpRewritePattern::OpRewritePattern;
@@ -201,7 +225,8 @@ struct TridiagonalSolveOpLowering
 
 static WalkResult checkLinalgOp(Operation *op) {
   if (isa<enzymexla::LUFactorizationOp, enzymexla::QRFactorizationOp,
-          enzymexla::SVDFactorizationOp, enzymexla::TridiagonalSolveOp>(op))
+          enzymexla::SVDFactorizationOp, enzymexla::EighOp,
+          enzymexla::TridiagonalSolveOp>(op))
     return WalkResult::interrupt();
   return WalkResult::advance();
 }
@@ -222,7 +247,7 @@ struct LowerEnzymeXLALinalgPass
     RewritePatternSet patterns(context);
 
     patterns.add<LUFactorizationOpLowering, QRFactorizationOpLowering,
-                 TridiagonalSolveOpLowering>(context);
+                 EighOpLowering, TridiagonalSolveOpLowering>(context);
     patterns.add<SVDFactorizationOpLowering>(backend, context);
 
     GreedyRewriteConfig config;
@@ -235,8 +260,8 @@ struct LowerEnzymeXLALinalgPass
     // Verify that all illegal ops have been lowered
     auto walkResult = getOperation()->walk([&](Operation *op) {
       if (isa<enzymexla::LUFactorizationOp, enzymexla::QRFactorizationOp,
-              enzymexla::SVDFactorizationOp, enzymexla::TridiagonalSolveOp>(
-              op)) {
+              enzymexla::SVDFactorizationOp, enzymexla::EighOp,
+              enzymexla::TridiagonalSolveOp>(op)) {
         op->emitError("Failed to lower enzymexla linalg operation");
         return WalkResult::interrupt();
       }

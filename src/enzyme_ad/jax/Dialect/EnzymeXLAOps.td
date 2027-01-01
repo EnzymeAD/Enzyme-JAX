@@ -997,6 +997,41 @@ def SVDFactorizationOp : EnzymeXLA_Op<"linalg.svd", [Pure]> {
   let hasCanonicalizer = 1;
 }
 
+def EighOp : EnzymeXLA_Op<"linalg.eigh", [Pure, AllTypesMatch<["input", "eigenvectors"]>]> {
+  let summary = "Eigendecomposition of a symmetric (Hermitian if complex) matrix.";
+
+  let description = [{
+    This operation decomposes a symmetric (Hermitian if complex) matrix A of
+    shape [..., n, n] as A = V * diag(W) * V^H, where the eigenvalues W are
+    real.
+
+    `eigenvalues` has shape [..., n], in ascending order. The columns of
+    `eigenvectors` are the orthonormal eigenvectors; its contents are
+    unspecified if `compute_eigenvectors` is false. `info` has shape [...] and
+    is non-zero for the matrices whose decomposition failed.
+
+    Only the triangle of `input` selected by `uplo` is read.
+  }];
+
+  let arguments = (ins
+    EnzymeXLA_FpOrComplexMatrix:$input,
+    EnzymeXLA_LapackUploAttr:$uplo,
+    DefaultValuedAttr<BoolAttr, "true">:$compute_eigenvectors
+  );
+
+  let results = (outs
+    HLO_FpTensor:$eigenvalues,
+    EnzymeXLA_FpOrComplexMatrix:$eigenvectors,
+    HLO_IntTensor:$info
+  );
+
+  let assemblyFormat = [{
+    $input prop-dict attr-dict `:` functional-type($input, results)
+  }];
+
+  let hasVerifier = 1;
+}
+
 def GeqrfOp : EnzymeXLA_Op<"lapack.geqrf", [Pure]> {
   let summary = "QR factorization operation (low-level op)";
 
@@ -1340,6 +1375,69 @@ def PotrfOp : EnzymeXLA_Op<"lapack.potrf", [Pure]> {
 
   let assemblyFormat = [{
     $input prop-dict attr-dict `:` functional-type(operands, results)
+  }];
+
+  let hasVerifier = 1;
+}
+
+def SyevdOp : EnzymeXLA_Op<"lapack.syevd", [Pure, AllTypesMatch<["input", "eigenvectors"]>,
+                                            AllElementTypesMatch<["input", "eigenvalues"]>]> {
+  let summary = "Eigendecomposition of a real symmetric matrix using divide and conquer.";
+
+  let description = [{
+    This operation is modeled after LAPACK's *SYEVD routines. It decomposes a
+    symmetric matrix A of shape [..., n, n] as A = V * diag(W) * V^T.
+
+    `eigenvalues` has shape [..., n], in ascending order. The columns of
+    `eigenvectors` are the orthonormal eigenvectors; its contents are
+    unspecified if `compute_eigenvectors` is false. `info` has shape [...] and
+    is non-zero for the matrices whose decomposition failed.
+
+    Only the triangle of `input` selected by `uplo` is read.
+  }];
+
+  let arguments = (ins
+    HLO_FpTensor:$input,
+    EnzymeXLA_LapackUploAttr:$uplo,
+    DefaultValuedAttr<BoolAttr, "true">:$compute_eigenvectors
+  );
+
+  let results = (outs
+    HLO_FpTensor:$eigenvalues,
+    HLO_FpTensor:$eigenvectors,
+    HLO_IntTensor:$info
+  );
+
+  let assemblyFormat = [{
+    $input prop-dict attr-dict `:` functional-type($input, results)
+  }];
+
+  let hasVerifier = 1;
+}
+
+def HeevdOp : EnzymeXLA_Op<"lapack.heevd", [Pure, AllTypesMatch<["input", "eigenvectors"]>]> {
+  let summary = "Eigendecomposition of a complex Hermitian matrix using divide and conquer.";
+
+  let description = [{
+    This operation is modeled after LAPACK's *HEEVD routines. It is the complex
+    counterpart of `enzymexla.lapack.syevd`: it decomposes a Hermitian matrix A
+    as A = V * diag(W) * V^H, where the eigenvalues W are real.
+  }];
+
+  let arguments = (ins
+    HLO_ComplexTensor:$input,
+    EnzymeXLA_LapackUploAttr:$uplo,
+    DefaultValuedAttr<BoolAttr, "true">:$compute_eigenvectors
+  );
+
+  let results = (outs
+    HLO_FpTensor:$eigenvalues,
+    HLO_ComplexTensor:$eigenvectors,
+    HLO_IntTensor:$info
+  );
+
+  let assemblyFormat = [{
+    $input prop-dict attr-dict `:` functional-type($input, results)
   }];
 
   let hasVerifier = 1;
