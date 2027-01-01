@@ -15,10 +15,33 @@ func.func @wide_batched(%arg0: tensor<2x4x8xcomplex<f32>>) -> (tensor<2x4x4xcomp
   return %0#0, %0#1, %0#2 : tensor<2x4x4xcomplex<f32>>, tensor<2x4x8xcomplex<f32>>, tensor<2xi32>
 }
 
+// CHECK-LABEL: func.func @tall_full(
+func.func @tall_full(%arg0: tensor<8x4xf32>) -> (tensor<8x8xf32>, tensor<8x4xf32>, tensor<i32>) {
+  // CHECK: enzymexla.linalg.qr %arg0 <{full = true}> : (tensor<8x4xf32>) -> (tensor<8x8xf32>, tensor<8x4xf32>, tensor<i32>)
+  %0:3 = enzymexla.linalg.qr %arg0 <{full = true}> : (tensor<8x4xf32>) -> (tensor<8x8xf32>, tensor<8x4xf32>, tensor<i32>)
+  return %0#0, %0#1, %0#2 : tensor<8x8xf32>, tensor<8x4xf32>, tensor<i32>
+}
+
 // -----
 
 func.func @invalid_r_shape(%a: tensor<8x4xf32>) {
   // expected-error @+1 {{requires `R` to have shape [..., min(m, n), n] and the element type of `input`}}
   %0:3 = enzymexla.linalg.qr %a : (tensor<8x4xf32>) -> (tensor<8x4xf32>, tensor<8x4xf32>, tensor<i32>)
+  return
+}
+
+// -----
+
+func.func @invalid_full_q_shape(%a: tensor<8x4xf32>) {
+  // expected-error @+1 {{requires `Q` to have shape [..., m, m] and the element type of `input`}}
+  %0:3 = enzymexla.linalg.qr %a <{full = true}> : (tensor<8x4xf32>) -> (tensor<8x4xf32>, tensor<8x4xf32>, tensor<i32>)
+  return
+}
+
+// -----
+
+func.func @invalid_full_r_shape(%a: tensor<8x4xf32>) {
+  // expected-error @+1 {{requires `R` to have shape [..., m, n] and the element type of `input`}}
+  %0:3 = enzymexla.linalg.qr %a <{full = true}> : (tensor<8x4xf32>) -> (tensor<8x8xf32>, tensor<4x4xf32>, tensor<i32>)
   return
 }

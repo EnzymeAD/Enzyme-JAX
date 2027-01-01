@@ -1964,21 +1964,24 @@ LogicalResult QRFactorizationOp::verify() {
   auto batchShape = inputType.getShape().drop_back(2);
   auto m = inputType.getShape().take_back(2)[0];
   auto n = inputType.getShape().take_back(2)[1];
-  auto k = std::min(m, n);
+  // Q has m columns in full mode, and min(m, n) in thin mode
+  auto k = getFull() ? m : std::min(m, n);
 
   // Q is m x k
   SmallVector<int64_t> QShape(batchShape);
   QShape.append({m, k});
   if (getQ().getType() != RankedTensorType::get(QShape, elementType))
-    return emitOpError("requires `Q` to have shape [..., m, min(m, n)] and the "
-                       "element type of `input`");
+    return emitOpError("requires `Q` to have shape [..., m, ")
+           << (getFull() ? "m" : "min(m, n)")
+           << "] and the element type of `input`";
 
   // R is k x n
   SmallVector<int64_t> RShape(batchShape);
   RShape.append({k, n});
   if (getR().getType() != RankedTensorType::get(RShape, elementType))
-    return emitOpError("requires `R` to have shape [..., min(m, n), n] and the "
-                       "element type of `input`");
+    return emitOpError("requires `R` to have shape [..., ")
+           << (getFull() ? "m" : "min(m, n)")
+           << ", n] and the element type of `input`";
 
   // one status per matrix
   if (getInfo().getType().getShape() != batchShape)
