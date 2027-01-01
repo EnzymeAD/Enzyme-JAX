@@ -2322,9 +2322,33 @@ void OrmqrOp::getCanonicalizationPatterns(RewritePatternSet &results,
   results.add<RealAdjointToTranspose<OrmqrOp>>(context);
 }
 
+OpFoldResult OrmqrOp::fold(FoldAdaptor adaptor) {
+  // A has one column per reflector; without them, Q is the identity
+  if (getA().getType().getShape().back() == 0)
+    return getC();
+
+  // the product has no elements if C is empty
+  if (llvm::is_contained(getC().getType().getShape(), 0))
+    return getC();
+
+  return nullptr;
+}
+
 void GemqrtOp::getCanonicalizationPatterns(RewritePatternSet &results,
                                            MLIRContext *context) {
   results.add<RealAdjointToTranspose<GemqrtOp>>(context);
+}
+
+OpFoldResult GemqrtOp::fold(FoldAdaptor adaptor) {
+  // V has one column per reflector; without them, Q is the identity
+  if (getV().getType().getShape().back() == 0)
+    return getC();
+
+  // the product has no elements if C is empty
+  if (llvm::is_contained(getC().getType().getShape(), 0))
+    return getC();
+
+  return nullptr;
 }
 
 void GesddOp::getCanonicalizationPatterns(RewritePatternSet &results,

@@ -1111,6 +1111,7 @@ def OrmqrOp : EnzymeXLA_Op<"lapack.ormqr", [Pure]> {
     $A `,` $tau `,` $C prop-dict attr-dict `:` functional-type(operands, results)
   }];
 
+  let hasFolder = 1;
   let hasVerifier = 1;
   let hasCanonicalizer = 1;
 }
@@ -1141,6 +1142,7 @@ def GemqrtOp : EnzymeXLA_Op<"lapack.gemqrt", [Pure]> {
     $V `,` $T `,` $C prop-dict attr-dict `:` functional-type(operands, results)
   }];
 
+  let hasFolder = 1;
   let hasVerifier = 1;
   let hasCanonicalizer = 1;
 }
