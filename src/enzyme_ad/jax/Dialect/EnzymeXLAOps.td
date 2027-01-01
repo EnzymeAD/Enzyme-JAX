@@ -1334,6 +1334,69 @@ def PotrfOp : EnzymeXLA_Op<"lapack.potrf", [Pure]> {
   let hasVerifier = 1;
 }
 
+def SyevdOp : EnzymeXLA_Op<"lapack.syevd", [Pure, AllTypesMatch<["input", "eigenvectors"]>,
+                                            AllElementTypesMatch<["input", "eigenvalues"]>]> {
+  let summary = "Eigendecomposition of a real symmetric matrix using divide and conquer.";
+
+  let description = [{
+    This operation is modeled after LAPACK's *SYEVD routines. It decomposes a
+    symmetric matrix A of shape [..., n, n] as A = V * diag(W) * V^T.
+
+    `eigenvalues` has shape [..., n], in ascending order. The columns of
+    `eigenvectors` are the orthonormal eigenvectors; its contents are
+    unspecified if `compute_eigenvectors` is false. `info` has shape [...] and
+    is non-zero for the matrices whose decomposition failed.
+
+    Only the triangle of `input` selected by `uplo` is read.
+  }];
+
+  let arguments = (ins
+    HLO_FpTensor:$input,
+    EnzymeXLA_LapackUploAttr:$uplo,
+    DefaultValuedAttr<BoolAttr, "true">:$compute_eigenvectors
+  );
+
+  let results = (outs
+    HLO_FpTensor:$eigenvalues,
+    HLO_FpTensor:$eigenvectors,
+    HLO_IntTensor:$info
+  );
+
+  let assemblyFormat = [{
+    $input prop-dict attr-dict `:` functional-type($input, results)
+  }];
+
+  let hasVerifier = 1;
+}
+
+def HeevdOp : EnzymeXLA_Op<"lapack.heevd", [Pure, AllTypesMatch<["input", "eigenvectors"]>]> {
+  let summary = "Eigendecomposition of a complex Hermitian matrix using divide and conquer.";
+
+  let description = [{
+    This operation is modeled after LAPACK's *HEEVD routines. It is the complex
+    counterpart of `enzymexla.lapack.syevd`: it decomposes a Hermitian matrix A
+    as A = V * diag(W) * V^H, where the eigenvalues W are real.
+  }];
+
+  let arguments = (ins
+    HLO_ComplexTensor:$input,
+    EnzymeXLA_LapackUploAttr:$uplo,
+    DefaultValuedAttr<BoolAttr, "true">:$compute_eigenvectors
+  );
+
+  let results = (outs
+    HLO_FpTensor:$eigenvalues,
+    HLO_ComplexTensor:$eigenvectors,
+    HLO_IntTensor:$info
+  );
+
+  let assemblyFormat = [{
+    $input prop-dict attr-dict `:` functional-type($input, results)
+  }];
+
+  let hasVerifier = 1;
+}
+
 // Special Functions - Bessel Functions
 
 def BesselJ : EnzymeXLA_Op<"special.besselj", [Pure, AllTypesMatch<["z", "res"]>, Elementwise]> {

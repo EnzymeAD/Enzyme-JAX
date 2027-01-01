@@ -2217,6 +2217,44 @@ LogicalResult PotrfOp::verify() {
   return success();
 }
 
+LogicalResult SyevdOp::verify() {
+  auto shape = getInput().getType().getShape();
+
+  if (shape.size() < 2 || shape[shape.size() - 1] != shape[shape.size() - 2])
+    return emitOpError("requires the input to be a (batch of) square matrices");
+
+  if (getEigenvalues().getType().getShape() != shape.drop_back())
+    return emitOpError("requires the eigenvalues to have the leading ndim-1 "
+                       "dimensions of the input");
+
+  if (getInfo().getType().getShape() != shape.drop_back(2))
+    return emitOpError(
+        "requires `info` to have the batch dimensions of the input");
+
+  return success();
+}
+
+LogicalResult HeevdOp::verify() {
+  auto inputType = getInput().getType();
+  auto shape = inputType.getShape();
+
+  if (shape.size() < 2 || shape[shape.size() - 1] != shape[shape.size() - 2])
+    return emitOpError("requires the input to be a (batch of) square matrices");
+
+  auto realType =
+      cast<ComplexType>(inputType.getElementType()).getElementType();
+  if (getEigenvalues().getType() !=
+      RankedTensorType::get(shape.drop_back(), realType))
+    return emitOpError("requires the eigenvalues to have the real element type "
+                       "and the leading ndim-1 dimensions of the input");
+
+  if (getInfo().getType().getShape() != shape.drop_back(2))
+    return emitOpError(
+        "requires `info` to have the batch dimensions of the input");
+
+  return success();
+}
+
 LogicalResult TridiagonalSolveOp::verify() {
   auto dlType = getDl().getType();
   auto bType = getB().getType();
