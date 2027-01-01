@@ -27244,24 +27244,28 @@ struct TransposeWhile
   }
 };
 
-bool isLegalConcatToOneDimDUS(stablehlo::ConcatenateOp outer,
-                              stablehlo::SliceOp *lhsP,
-                              stablehlo::SliceOp *rhsP = nullptr,
-                              Value *operand = nullptr) {
-  if (outer.getOperands().size() < 2)
+// Whether the concatenation of `operands` along `dim`, of shape `shape`, keeps
+// the start and/or the end of a tensor of that shape: its first operand is a
+// slice from the start of that tensor and/or its last operand a slice up to
+// the end of it.
+static bool isLegalConcatToOneDimDUS(ValueRange operands,
+                                     ArrayRef<int64_t> shape, int64_t dim,
+                                     stablehlo::SliceOp *lhsP,
+                                     stablehlo::SliceOp *rhsP = nullptr,
+                                     Value *operand = nullptr) {
+  if (operands.size() < 2)
     return false;
   SmallVector<stablehlo::ConcatenateOp> inners;
 
   stablehlo::SliceOp lhs = nullptr;
-  if (auto lhsSlice =
-          outer.getOperands()[0].getDefiningOp<stablehlo::SliceOp>()) {
+  if (auto lhsSlice = operands[0].getDefiningOp<stablehlo::SliceOp>()) {
     for (int i = 0; i < lhsSlice.getType().getShape().size(); i++) {
       if (lhsSlice.getStartIndices()[i] != 0) {
         return false;
       }
-      if (i != outer.getDimension()) {
+      if (i != dim) {
         if (cast<RankedTensorType>(lhsSlice.getOperand().getType())
-                .getShape()[i] != outer.getType().getShape()[i]) {
+                .getShape()[i] != shape[i]) {
           return false;
         }
       }
@@ -27273,15 +27277,14 @@ bool isLegalConcatToOneDimDUS(stablehlo::ConcatenateOp outer,
   }
 
   stablehlo::SliceOp rhs = nullptr;
-  if (auto rhsSlice =
-          outer.getOperands().back().getDefiningOp<stablehlo::SliceOp>()) {
+  if (auto rhsSlice = operands.back().getDefiningOp<stablehlo::SliceOp>()) {
     for (int i = 0; i < rhsSlice.getType().getShape().size(); i++) {
-      if (rhsSlice.getLimitIndices()[i] != outer.getType().getShape()[i]) {
+      if (rhsSlice.getLimitIndices()[i] != shape[i]) {
         return false;
       }
-      if (i != outer.getDimension()) {
+      if (i != dim) {
         if (cast<RankedTensorType>(rhsSlice.getOperand().getType())
-                .getShape()[i] != outer.getType().getShape()[i]) {
+                .getShape()[i] != shape[i]) {
           return false;
         }
       }
@@ -27295,27 +27298,26 @@ bool isLegalConcatToOneDimDUS(stablehlo::ConcatenateOp outer,
   if (!lhs && !rhs) {
     return false;
   }
-  if (!rhs && cast<RankedTensorType>(lhs.getOperand().getType())
-                      .getShape()[outer.getDimension()] !=
-                  outer.getType().getShape()[outer.getDimension()]) {
+  if (!rhs &&
+      cast<RankedTensorType>(lhs.getOperand().getType()).getShape()[dim] !=
+          shape[dim]) {
     return false;
   }
-  if (!lhs && cast<RankedTensorType>(rhs.getOperand().getType())
-                      .getShape()[outer.getDimension()] !=
-                  outer.getType().getShape()[outer.getDimension()]) {
+  if (!lhs &&
+      cast<RankedTensorType>(rhs.getOperand().getType()).getShape()[dim] !=
+          shape[dim]) {
     return false;
   }
 
-  if (lhs && rhs && outer.getOperands().size() == 2) {
+  if (lhs && rhs && operands.size() == 2) {
     return false;
   }
   if (lhs && rhs) {
     if (lhs.getOperand() != rhs.getOperand()) {
       return false;
     }
-    if (cast<RankedTensorType>(lhs.getOperand().getType())
-            .getShape()[outer.getDimension()] !=
-        outer.getType().getShape()[outer.getDimension()]) {
+    if (cast<RankedTensorType>(lhs.getOperand().getType()).getShape()[dim] !=
+        shape[dim]) {
       return false;
     }
   }
@@ -27330,14 +27332,43 @@ bool isLegalConcatToOneDimDUS(stablehlo::ConcatenateOp outer,
   return true;
 }
 
+bool isLegalConcatToOneDimDUS(stablehlo::ConcatenateOp outer,
+                              stablehlo::SliceOp *lhsP,
+                              stablehlo::SliceOp *rhsP = nullptr,
+                              Value *operand = nullptr) {
+  return isLegalConcatToOneDimDUS(outer.getOperands(),
+                                  outer.getType().getShape(),
+                                  outer.getDimension(), lhsP, rhsP, operand);
+}
+
+// Replaces `outer`, which keeps the start and/or the end of a tensor `a` of
+// its type (see isLegalConcatToOneDimDUS), by an update of `a` with the
+// operands in between.
+//
+// Those operands can keep the start or the end of a tensor `b` of their own
+// extent in turn. Their concatenation is then rewritten the same way, and
+// `outer` becomes an update by an update:
+//   dus(a, dus(b, rest, j), k)
+// `b` only provides the slice of it that is kept. Where `outer` keeps the
+// start of `a` (k > 0), `rest` is written to a tensor that is itself written
+// at an offset. With `flatten`, that slice of `b` is then written to `a` on
+// its own, and so is what is left:
+//   dus(dus(a, slice(b, 0:j), k), rest, k + j)
+// Operands that keep both ends of `b` are still written to `b` as a whole.
+//
+// Returns the last update. Without `flatten` that is the only update of `a`,
+// which is what WhileDUS takes out of a loop.
 stablehlo::DynamicUpdateSliceOp
-concatToOneDimDUS(PatternRewriter &rewriter, stablehlo::ConcatenateOp outer) {
+concatToOneDimDUS(PatternRewriter &rewriter, stablehlo::ConcatenateOp outer,
+                  bool flatten = false) {
   stablehlo::SliceOp lhs = nullptr;
   stablehlo::SliceOp rhs = nullptr;
   if (!isLegalConcatToOneDimDUS(outer, &lhs, &rhs))
     return nullptr;
 
   auto shard = sdy::getShardingPerValue(outer);
+  auto OT = outer.getType();
+  int64_t dim = outer.getDimension();
 
   SmallVector<Value> newOps;
   int start = lhs ? 1 : 0;
@@ -27345,46 +27376,87 @@ concatToOneDimDUS(PatternRewriter &rewriter, stablehlo::ConcatenateOp outer) {
   for (int i = start; i < end; i++) {
     newOps.push_back(outer.getOperands()[i]);
   }
-  Value innerConcat = newOps[0];
+
+  // How many of those operands, from the first and from the last, are kept
+  // slices that are written on their own.
+  size_t numBefore = 0, numAfter = 0;
+  int64_t offset = lhs ? lhs.getType().getShape()[dim] : 0;
+  if (flatten && lhs) {
+    ArrayRef<Value> rest = newOps;
+    SmallVector<int64_t> restShape = llvm::to_vector(OT.getShape());
+    restShape[dim] -= offset + (rhs ? rhs.getType().getShape()[dim] : 0);
+    while (rest.size() > 1) {
+      stablehlo::SliceOp restLhs = nullptr;
+      stablehlo::SliceOp restRhs = nullptr;
+      if (!isLegalConcatToOneDimDUS(rest, restShape, dim, &restLhs, &restRhs) ||
+          (restLhs && restRhs))
+        break;
+      if (restLhs) {
+        restShape[dim] -= restLhs.getType().getShape()[dim];
+        rest = rest.drop_front();
+        numBefore++;
+      } else {
+        restShape[dim] -= restRhs.getType().getShape()[dim];
+        rest = rest.drop_back();
+        numAfter++;
+      }
+    }
+  }
+  // The operands of each update: a kept slice, or the rest in between them.
+  SmallVector<ArrayRef<Value>> updates;
+  ArrayRef<Value> ops = newOps;
+  for (size_t i = 0; i < numBefore; i++)
+    updates.push_back(ops.slice(i, 1));
+  updates.push_back(ops.slice(numBefore, ops.size() - numBefore - numAfter));
+  for (size_t i = ops.size() - numAfter; i < ops.size(); i++)
+    updates.push_back(ops.slice(i, 1));
 
   auto iTy = RankedTensorType::get({}, rewriter.getI64Type());
   Value operand = lhs ? lhs.getOperand() : rhs.getOperand();
-  assert(operand.getType() == outer.getType());
-  SmallVector<Value> starts(
-      outer.getType().getShape().size(),
-      stablehlo::ConstantOp::create(rewriter, outer.getLoc(), iTy,
-                                    cast<ElementsAttr>(makeAttr(iTy, 0))));
-
-  if (lhs) {
-    starts[outer.getDimension()] = stablehlo::ConstantOp::create(
-        rewriter, outer.getLoc(), iTy,
-        cast<ElementsAttr>(
-            makeAttr(iTy, lhs.getType().getShape()[outer.getDimension()])));
-  }
-
-  rewriter.setInsertionPointAfter(outer);
-  if (newOps.size() != 1) {
-    auto nConcat = stablehlo::ConcatenateOp::create(
-        rewriter, outer.getLoc(), newOps, outer.getDimension());
-    innerConcat = nConcat;
-    if (shard) {
-      sdy::setShardings(nConcat, shard);
-    }
-  }
-
-  auto OT = outer.getType();
   assert(operand.getType() == OT);
   if (operand.getType() != OT) {
     llvm_unreachable("invalid replacement (0)\n");
   }
-  auto dus = stablehlo::DynamicUpdateSliceOp::create(
-      rewriter, outer.getLoc(), operand, innerConcat, starts);
-  assert(dus.getType() == OT);
-  if (dus.getType() != OT) {
-    llvm_unreachable("invalid replacement\n");
+  Value zero = stablehlo::ConstantOp::create(
+      rewriter, outer.getLoc(), iTy, cast<ElementsAttr>(makeAttr(iTy, 0)));
+  // The row each update starts at. These constants stay where the rewriter
+  // is, which for WhileDUS is outside the loop.
+  SmallVector<Value> dimStarts;
+  for (ArrayRef<Value> update : updates) {
+    dimStarts.push_back(offset == 0
+                            ? zero
+                            : stablehlo::ConstantOp::create(
+                                  rewriter, outer.getLoc(), iTy,
+                                  cast<ElementsAttr>(makeAttr(iTy, offset))));
+    for (Value op : update)
+      offset += cast<RankedTensorType>(op.getType()).getShape()[dim];
   }
-  if (shard) {
-    sdy::setShardings(dus, shard);
+
+  rewriter.setInsertionPointAfter(outer);
+  SmallVector<Value> starts(OT.getShape().size(), zero);
+  Value result = operand;
+  stablehlo::DynamicUpdateSliceOp dus = nullptr;
+  for (auto [update, dimStart] : llvm::zip_equal(updates, dimStarts)) {
+    Value innerConcat = update[0];
+    if (update.size() != 1) {
+      auto nConcat = stablehlo::ConcatenateOp::create(rewriter, outer.getLoc(),
+                                                      update, dim);
+      innerConcat = nConcat;
+      if (shard) {
+        sdy::setShardings(nConcat, shard);
+      }
+    }
+    starts[dim] = dimStart;
+    dus = stablehlo::DynamicUpdateSliceOp::create(rewriter, outer.getLoc(),
+                                                  result, innerConcat, starts);
+    assert(dus.getType() == OT);
+    if (dus.getType() != OT) {
+      llvm_unreachable("invalid replacement\n");
+    }
+    if (shard) {
+      sdy::setShardings(dus, shard);
+    }
+    result = dus;
   }
   rewriter.replaceOp(outer, dus);
   return dus;
@@ -27396,7 +27468,7 @@ struct ConcatToOneDimDUS final
 
   LogicalResult matchAndRewriteImpl(stablehlo::ConcatenateOp outer,
                                     PatternRewriter &rewriter) const {
-    if (concatToOneDimDUS(rewriter, outer))
+    if (concatToOneDimDUS(rewriter, outer, /*flatten=*/true))
       return success();
     else
       return failure();
