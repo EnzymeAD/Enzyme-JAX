@@ -2297,7 +2297,7 @@ struct DropRedundantFullQR : public OpRewritePattern<QRFactorizationOp> {
   }
 };
 
-/// Disables `full` if the thin SVD already has the same shapes.
+/// Disables `full` if the thin SVD has the same shapes for the used results.
 template <typename OpTy>
 struct DropRedundantFullSVD : public OpRewritePattern<OpTy> {
   using OpRewritePattern<OpTy>::OpRewritePattern;
@@ -2307,13 +2307,28 @@ struct DropRedundantFullSVD : public OpRewritePattern<OpTy> {
     auto shape = op.getInput().getType().getShape().take_back(2);
     if (!op.getFull() || ShapedType::isDynamicShape(shape))
       return failure();
+    auto m = shape[0];
+    auto n = shape[1];
 
-    // thin U and Vt are only both square if the input is square
-    if (shape[0] != shape[1])
+    // thin U is m x min(m, n), so it only differs from the full one if m > n
+    if (m > n && !op.getU().use_empty())
       return failure();
 
-    rewriter.modifyOpInPlace(
-        op, [&] { op.setFullAttr(rewriter.getBoolAttr(false)); });
+    // thin Vt is min(m, n) x n, so it only differs from the full one if m < n
+    if (m < n && !op.getVt().use_empty())
+      return failure();
+
+    SmallVector<int64_t> UShape(op.getU().getType().getShape());
+    UShape.back() = std::min(m, n);
+    SmallVector<int64_t> VtShape(op.getVt().getType().getShape());
+    VtShape[VtShape.size() - 2] = std::min(m, n);
+
+    // only the type of an unused result can change
+    rewriter.modifyOpInPlace(op, [&] {
+      op.setFullAttr(rewriter.getBoolAttr(false));
+      op.getU().setType(op.getU().getType().clone(UShape));
+      op.getVt().setType(op.getVt().getType().clone(VtShape));
+    });
     return success();
   }
 };
