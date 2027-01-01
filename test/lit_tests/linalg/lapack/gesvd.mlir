@@ -1,4 +1,5 @@
 // RUN: enzymexlamlir-opt --split-input-file --verify-diagnostics %s | FileCheck %s
+// RUN: enzymexlamlir-opt --canonicalize --split-input-file --verify-diagnostics %s | FileCheck %s --check-prefix=CANON
 
 
 // CHECK-LABEL: func.func @thin(
@@ -61,4 +62,31 @@ func.func @invalid_info(%a: tensor<2x8x4xf32>) {
   // expected-error @+1 {{requires `info` to have the batch dimensions of `input`}}
   %0:4 = enzymexla.lapack.gesvd %a : (tensor<2x8x4xf32>) -> (tensor<2x8x4xf32>, tensor<2x4xf32>, tensor<2x4x4xf32>, tensor<i32>)
   return
+}
+
+// -----
+
+// canonicalization
+
+// CANON-LABEL: func.func @canonicalization_values_only(
+func.func @canonicalization_values_only(%A: tensor<8x4xf32>) -> tensor<4xf32> {
+  // CANON: enzymexla.lapack.gesvd {{.*}}compute_uv = false
+  %0:4 = enzymexla.lapack.gesvd %A : (tensor<8x4xf32>) -> (tensor<8x4xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i32>)
+  return %0#1 : tensor<4xf32>
+}
+
+// CANON-LABEL: func.func @canonicalization_only_u_used(
+func.func @canonicalization_only_u_used(%A: tensor<8x4xf32>) -> tensor<8x4xf32> {
+  // CANON-NOT: compute_uv
+  %0:4 = enzymexla.lapack.gesvd %A : (tensor<8x4xf32>) -> (tensor<8x4xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i32>)
+  // CANON: return
+  return %0#0 : tensor<8x4xf32>
+}
+
+// CANON-LABEL: func.func @canonicalization_only_vt_used(
+func.func @canonicalization_only_vt_used(%A: tensor<8x4xf32>) -> tensor<4x4xf32> {
+  // CANON-NOT: compute_uv
+  %0:4 = enzymexla.lapack.gesvd %A : (tensor<8x4xf32>) -> (tensor<8x4xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i32>)
+  // CANON: return
+  return %0#2 : tensor<4x4xf32>
 }
