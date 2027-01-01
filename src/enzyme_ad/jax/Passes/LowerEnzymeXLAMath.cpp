@@ -13,6 +13,8 @@
 #include "stablehlo/dialect/StablehloOps.h"
 #include "stablehlo/transforms/ChloDecompositionUtils.h"
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
@@ -63,6 +65,56 @@ struct LowerRcpApproxFtzOpToStableHLO
     Value one =
         createConstantOpFromScalar(rewriter, op.getLoc(), op.getType(), 1.0);
     rewriter.replaceOpWithNewOp<stablehlo::DivOp>(op, one, op.getInput());
+    return success();
+  }
+};
+
+// Lower a scalar enzymexla.math.hypot, as found in kernels that are not raised
+// to StableHLO. This mirrors the lowering of the tensor-typed op in
+// LowerEnzymeXLAMathPatterns.td: hi * sqrt(1 + (lo / hi)^2) does not overflow
+// or underflow in the squares, hypot(0, 0) is 0, and the result is +inf when
+// either argument is infinite, even if the other is NaN.
+struct LowerScalarHypotOpToArith : public OpRewritePattern<enzymexla::HypotOp> {
+  using OpRewritePattern<enzymexla::HypotOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(enzymexla::HypotOp op,
+                                PatternRewriter &rewriter) const override {
+    auto type = dyn_cast<FloatType>(op.getType());
+    if (!type)
+      return failure();
+
+    Location loc = op.getLoc();
+    auto constant = [&](const APFloat &value) -> Value {
+      return arith::ConstantOp::create(rewriter, loc,
+                                       rewriter.getFloatAttr(type, value));
+    };
+    const llvm::fltSemantics &semantics = type.getFloatSemantics();
+    Value zero = constant(APFloat::getZero(semantics));
+    Value one = constant(APFloat::getOne(semantics));
+    Value inf = constant(APFloat::getInf(semantics));
+
+    Value absX = math::AbsFOp::create(rewriter, loc, op.getLhs());
+    Value absY = math::AbsFOp::create(rewriter, loc, op.getRhs());
+    // These propagate NaN, as stablehlo.maximum and stablehlo.minimum do.
+    Value hi = arith::MaximumFOp::create(rewriter, loc, absX, absY);
+    Value lo = arith::MinimumFOp::create(rewriter, loc, absX, absY);
+
+    Value ratio = arith::DivFOp::create(rewriter, loc, lo, hi);
+    Value square = arith::MulFOp::create(rewriter, loc, ratio, ratio);
+    Value sum = arith::AddFOp::create(rewriter, loc, one, square);
+    Value root = math::SqrtOp::create(rewriter, loc, sum);
+    Value scaled = arith::MulFOp::create(rewriter, loc, hi, root);
+
+    Value isZero = arith::CmpFOp::create(rewriter, loc,
+                                         arith::CmpFPredicate::OEQ, hi, zero);
+    Value finite = arith::SelectOp::create(rewriter, loc, isZero, zero, scaled);
+
+    Value xIsInf = arith::CmpFOp::create(rewriter, loc,
+                                         arith::CmpFPredicate::OEQ, absX, inf);
+    Value yIsInf = arith::CmpFOp::create(rewriter, loc,
+                                         arith::CmpFPredicate::OEQ, absY, inf);
+    Value isInf = arith::OrIOp::create(rewriter, loc, xIsInf, yIsInf);
+    rewriter.replaceOpWithNewOp<arith::SelectOp>(op, isInf, inf, finite);
     return success();
   }
 };
@@ -1093,9 +1145,9 @@ bool lowerEnzymeXLAMath(Operation *op, std::string backend,
 
   populateWithGenerated(patterns);
 
-  patterns.add<LowerBinomialProgressOpToStableHLO,
-               LowerEnzymeTransposeToStableHLO, LowerRcpApproxFtzOpToStableHLO>(
-      context);
+  patterns
+      .add<LowerBinomialProgressOpToStableHLO, LowerEnzymeTransposeToStableHLO,
+           LowerRcpApproxFtzOpToStableHLO, LowerScalarHypotOpToArith>(context);
   patterns.add<AttentionOpLowering, AttentionGradOpLowering>(backend, context);
   patterns.add<FmaOpLowering>(backend, decomposeTpuFma, context);
 

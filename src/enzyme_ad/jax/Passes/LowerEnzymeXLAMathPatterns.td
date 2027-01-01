@@ -201,7 +201,8 @@ def : Pat<(TGammaOp:$op $x),
 >;
 
 // Hypot. It is +inf when either argument is infinite, even if the other is NaN.
-def : Pat<(HypotOp:$op $x, $y),
+// Scalar operands are lowered by LowerScalarHypotOpToArith.
+def : Pat<(HypotOp:$op TensorFloatAnyRank:$x, TensorFloatAnyRank:$y),
   (StableHLO_SelectOp
     (StableHLO_OrOp
       (StableHLO_CompareOp
