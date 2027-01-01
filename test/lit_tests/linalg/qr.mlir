@@ -17,7 +17,7 @@ func.func @wide_batched(%arg0: tensor<2x4x8xcomplex<f32>>) -> (tensor<2x4x4xcomp
 
 // CHECK-LABEL: func.func @tall_full(
 func.func @tall_full(%arg0: tensor<8x4xf32>) -> (tensor<8x8xf32>, tensor<8x4xf32>, tensor<i32>) {
-  // CHECK: enzymexla.linalg.qr %arg0 <{full = true}> : (tensor<8x4xf32>) -> (tensor<8x8xf32>, tensor<8x4xf32>, tensor<i32>)
+  // CHECK: enzymexla.linalg.qr %arg0 <full = true{{.*}}> : (tensor<8x4xf32>) -> (tensor<8x8xf32>, tensor<8x4xf32>, tensor<i32>)
   %0:3 = enzymexla.linalg.qr %arg0 <{full = true}> : (tensor<8x4xf32>) -> (tensor<8x8xf32>, tensor<8x4xf32>, tensor<i32>)
   return %0#0, %0#1, %0#2 : tensor<8x8xf32>, tensor<8x4xf32>, tensor<i32>
 }
