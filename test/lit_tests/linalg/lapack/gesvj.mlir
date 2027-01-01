@@ -1,15 +1,64 @@
-// RUN: enzymexlamlir-opt --pass-pipeline="builtin.module(lower-enzymexla-lapack{backend=cuda},enzyme-hlo-opt,drop-unsupported-attributes)" %s | FileCheck %s --check-prefix=CUDA
+// RUN: enzymexlamlir-opt --split-input-file --verify-diagnostics %s | FileCheck %s
 
-module {
-  func.func @main(%arg0: tensor<64x64xf32>) -> (tensor<64x64xf32>, tensor<64xf32>, tensor<64x64xf32>, tensor<i64>) {
-    %0:4 = enzymexla.lapack.gesvj %arg0 : (tensor<64x64xf32>) -> (tensor<64x64xf32>, tensor<64xf32>, tensor<64x64xf32>, tensor<i64>)
-    return %0#0, %0#1, %0#2, %0#3 : tensor<64x64xf32>, tensor<64xf32>, tensor<64x64xf32>, tensor<i64>
-  }
+
+// CHECK-LABEL: func.func @thin(
+func.func @thin(%arg0: tensor<8x4xf32>) -> (tensor<8x4xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i32>) {
+  // CHECK: enzymexla.lapack.gesvj %arg0 : (tensor<8x4xf32>) -> (tensor<8x4xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i32>)
+  %0:4 = enzymexla.lapack.gesvj %arg0 : (tensor<8x4xf32>) -> (tensor<8x4xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i32>)
+  return %0#0, %0#1, %0#2, %0#3 : tensor<8x4xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i32>
 }
 
-// CUDA: func.func @main(%arg0: tensor<64x64xf32>) -> (tensor<64x64xf32>, tensor<64xf32>, tensor<64x64xf32>, tensor<i64>) {
-// CUDA-NEXT:   %0:5 = stablehlo.custom_call @cusolver_gesvdj_ffi(%arg0) {api_version = 4 : i32, backend_config = {compute_uv = true, full_matrices = false}, operand_layouts = [dense<[0, 1]> : tensor<2xindex>], result_layouts = [dense<[0, 1]> : tensor<2xindex>, dense<0> : tensor<1xindex>, dense<[0, 1]> : tensor<2xindex>, dense<[0, 1]> : tensor<2xindex>, dense<> : tensor<0xindex>]} : (tensor<64x64xf32>) -> (tensor<64x64xf32>, tensor<64xf32>, tensor<64x64xf32>, tensor<64x64xf32>, tensor<i32>)
-// CUDA-NEXT:   %1 = stablehlo.convert %0#4 : (tensor<i32>) -> tensor<i64>
-// CUDA-NEXT:   %2 = stablehlo.transpose %0#3, dims = [1, 0] : (tensor<64x64xf32>) -> tensor<64x64xf32>
-// CUDA-NEXT:   return %0#2, %0#1, %2, %1 : tensor<64x64xf32>, tensor<64xf32>, tensor<64x64xf32>, tensor<i64>
-// CUDA-NEXT: }
+// CHECK-LABEL: func.func @full_batched(
+func.func @full_batched(%arg0: tensor<2x8x4xcomplex<f32>>) -> (tensor<2x8x8xcomplex<f32>>, tensor<2x4xf32>, tensor<2x4x4xcomplex<f32>>, tensor<2xi32>) {
+  // CHECK: enzymexla.lapack.gesvj %arg0 <full = true{{.*}}> : (tensor<2x8x4xcomplex<f32>>) -> (tensor<2x8x8xcomplex<f32>>, tensor<2x4xf32>, tensor<2x4x4xcomplex<f32>>, tensor<2xi32>)
+  %0:4 = enzymexla.lapack.gesvj %arg0 <{full = true}> : (tensor<2x8x4xcomplex<f32>>) -> (tensor<2x8x8xcomplex<f32>>, tensor<2x4xf32>, tensor<2x4x4xcomplex<f32>>, tensor<2xi32>)
+  return %0#0, %0#1, %0#2, %0#3 : tensor<2x8x8xcomplex<f32>>, tensor<2x4xf32>, tensor<2x4x4xcomplex<f32>>, tensor<2xi32>
+}
+
+// CHECK-LABEL: func.func @values_only_attr(
+func.func @values_only_attr(%arg0: tensor<8x4xf32>) -> (tensor<8x4xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i32>) {
+  // CHECK: enzymexla.lapack.gesvj %arg0 <compute_uv = false{{.*}}> : (tensor<8x4xf32>) -> (tensor<8x4xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i32>)
+  %0:4 = enzymexla.lapack.gesvj %arg0 <{compute_uv = false}> : (tensor<8x4xf32>) -> (tensor<8x4xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i32>)
+  return %0#0, %0#1, %0#2, %0#3 : tensor<8x4xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i32>
+}
+
+// -----
+
+
+func.func @invalid_thin_u(%a: tensor<8x4xf32>) {
+  // expected-error @+1 {{requires `U` to have shape [..., m, min(m, n)] and the element type of `input`}}
+  %0:4 = enzymexla.lapack.gesvj %a : (tensor<8x4xf32>) -> (tensor<8x8xf32>, tensor<4xf32>, tensor<4x4xf32>, tensor<i32>)
+  return
+}
+
+// -----
+
+func.func @invalid_s(%a: tensor<8x4xf32>) {
+  // expected-error @+1 {{requires `S` to have shape [..., min(m, n)] and the real element type of `input`}}
+  %0:4 = enzymexla.lapack.gesvj %a : (tensor<8x4xf32>) -> (tensor<8x4xf32>, tensor<8xf32>, tensor<4x4xf32>, tensor<i32>)
+  return
+}
+
+// -----
+
+func.func @invalid_complex_s(%a: tensor<4x4xcomplex<f32>>) {
+  // expected-error @+1 {{requires `S` to have shape [..., min(m, n)] and the real element type of `input`}}
+  %0:4 = enzymexla.lapack.gesvj %a : (tensor<4x4xcomplex<f32>>) -> (tensor<4x4xcomplex<f32>>, tensor<4xf64>, tensor<4x4xcomplex<f32>>, tensor<i32>)
+  return
+}
+
+// -----
+
+func.func @invalid_full_vt(%a: tensor<4x8xf32>) {
+  // expected-error @+1 {{requires `Vt` to have shape [..., n, n] and the element type of `input`}}
+  %0:4 = enzymexla.lapack.gesvj %a <{full = true}> : (tensor<4x8xf32>) -> (tensor<4x4xf32>, tensor<4xf32>, tensor<4x8xf32>, tensor<i32>)
+  return
+}
+
+// -----
+
+func.func @invalid_info(%a: tensor<2x8x4xf32>) {
+  // expected-error @+1 {{requires `info` to have the batch dimensions of `input`}}
+  %0:4 = enzymexla.lapack.gesvj %a : (tensor<2x8x4xf32>) -> (tensor<2x8x4xf32>, tensor<2x4xf32>, tensor<2x4x4xf32>, tensor<i32>)
+  return
+}

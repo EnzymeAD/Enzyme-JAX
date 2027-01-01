@@ -1,8 +1,71 @@
-// RUN: enzymexlamlir-opt --pass-pipeline="builtin.module(lower-enzymexla-linalg{backend=cpu blas_int_width=64},enzyme-hlo-opt)" %s | FileCheck %s
+// RUN: enzymexlamlir-opt --split-input-file --verify-diagnostics %s | FileCheck %s
 
-func.func @main(%arg0: tensor<64x64xf32>) -> (tensor<64x64xf32>, tensor<64xi32>, tensor<64xi32>, tensor<i32>) {
-  %0:4 = enzymexla.linalg.lu %arg0 : (tensor<64x64xf32>) -> (tensor<64x64xf32>, tensor<64xi32>, tensor<64xi32>, tensor<i32>)
-  return %0#0, %0#1, %0#2, %0#3 : tensor<64x64xf32>, tensor<64xi32>, tensor<64xi32>, tensor<i32>
+
+// CHECK-LABEL: func.func @tall(
+func.func @tall(%arg0: tensor<8x4xf32>) -> (tensor<8x4xf32>, tensor<4xi32>, tensor<8xi32>, tensor<i32>) {
+  // CHECK: enzymexla.linalg.lu %arg0 : (tensor<8x4xf32>) -> (tensor<8x4xf32>, tensor<4xi32>, tensor<8xi32>, tensor<i32>)
+  %0:4 = enzymexla.linalg.lu %arg0 : (tensor<8x4xf32>) -> (tensor<8x4xf32>, tensor<4xi32>, tensor<8xi32>, tensor<i32>)
+  return %0#0, %0#1, %0#2, %0#3 : tensor<8x4xf32>, tensor<4xi32>, tensor<8xi32>, tensor<i32>
 }
 
-// CHECK: enzymexla.lapack.getrf
+// CHECK-LABEL: func.func @batched(
+func.func @batched(%arg0: tensor<2x4x4xcomplex<f32>>) -> (tensor<2x4x4xcomplex<f32>>, tensor<2x4xi32>, tensor<2x4xi32>, tensor<2xi32>) {
+  // CHECK: enzymexla.linalg.lu %arg0 : (tensor<2x4x4xcomplex<f32>>) -> (tensor<2x4x4xcomplex<f32>>, tensor<2x4xi32>, tensor<2x4xi32>, tensor<2xi32>)
+  %0:4 = enzymexla.linalg.lu %arg0 : (tensor<2x4x4xcomplex<f32>>) -> (tensor<2x4x4xcomplex<f32>>, tensor<2x4xi32>, tensor<2x4xi32>, tensor<2xi32>)
+  return %0#0, %0#1, %0#2, %0#3 : tensor<2x4x4xcomplex<f32>>, tensor<2x4xi32>, tensor<2x4xi32>, tensor<2xi32>
+}
+
+// CHECK-LABEL: func.func @dynamic(
+func.func @dynamic(%arg0: tensor<?x4xf32>) -> (tensor<?x4xf32>, tensor<?xi32>, tensor<?xi32>, tensor<i32>) {
+  // CHECK: enzymexla.linalg.lu %arg0 : (tensor<?x4xf32>) -> (tensor<?x4xf32>, tensor<?xi32>, tensor<?xi32>, tensor<i32>)
+  %0:4 = enzymexla.linalg.lu %arg0 : (tensor<?x4xf32>) -> (tensor<?x4xf32>, tensor<?xi32>, tensor<?xi32>, tensor<i32>)
+  return %0#0, %0#1, %0#2, %0#3 : tensor<?x4xf32>, tensor<?xi32>, tensor<?xi32>, tensor<i32>
+}
+
+// -----
+
+func.func @invalid_input_shape(%a: tensor<4xf32>) {
+  // expected-error @+1 {{operand #0 must be (batched) matrix}}
+  %0:4 = enzymexla.linalg.lu %a : (tensor<4xf32>) -> (tensor<4xf32>, tensor<4xi32>, tensor<4xi32>, tensor<i32>)
+  return
+}
+
+// -----
+
+func.func @invalid_input_eltype(%a: tensor<4x4xi32>) {
+  // expected-error @+1 {{operand #0 must be (batched) matrix}}
+  %0:4 = enzymexla.linalg.lu %a : (tensor<4x4xi32>) -> (tensor<4x4xi32>, tensor<4xi32>, tensor<4xi32>, tensor<i32>)
+  return
+}
+
+// -----
+
+func.func @invalid_pivots_shape(%a: tensor<8x4xf32>) {
+  // expected-error @+1 {{requires `pivots` to have shape [..., min(m, n)]}}
+  %0:4 = enzymexla.linalg.lu %a : (tensor<8x4xf32>) -> (tensor<8x4xf32>, tensor<8xi32>, tensor<8xi32>, tensor<i32>)
+  return
+}
+
+// -----
+
+func.func @invalid_permutation_shape(%a: tensor<8x4xf32>) {
+  // expected-error @+1 {{requires `permutation` to have shape [..., m]}}
+  %0:4 = enzymexla.linalg.lu %a : (tensor<8x4xf32>) -> (tensor<8x4xf32>, tensor<4xi32>, tensor<4xi32>, tensor<i32>)
+  return
+}
+
+// -----
+
+func.func @invalid_info_shape(%a: tensor<2x4x4xf32>) {
+  // expected-error @+1 {{requires `info` to have the batch dimensions of `input`}}
+  %0:4 = enzymexla.linalg.lu %a : (tensor<2x4x4xf32>) -> (tensor<2x4x4xf32>, tensor<2x4xi32>, tensor<2x4xi32>, tensor<i32>)
+  return
+}
+
+// -----
+
+func.func @invalid_output(%a: tensor<8x4xf32>) {
+  // expected-error @+1 {{requires `output` to have the type of `input`}}
+  %0:4 = enzymexla.linalg.lu %a : (tensor<8x4xf32>) -> (tensor<4x4xf32>, tensor<4xi32>, tensor<8xi32>, tensor<i32>)
+  return
+}

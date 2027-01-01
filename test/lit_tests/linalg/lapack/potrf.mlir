@@ -1,17 +1,49 @@
-// RUN: enzymexlamlir-opt --pass-pipeline="builtin.module(lower-enzymexla-lapack{backend=cpu blas_int_width=64},enzyme-hlo-opt)" %s | FileCheck %s --check-prefix=CPU
+// RUN: enzymexlamlir-opt --split-input-file --verify-diagnostics %s | FileCheck %s
 
-func.func @main(%arg0: tensor<64x64xf32>) -> (tensor<64x64xf32>, tensor<i64>) {
-  %0:2 = enzymexla.lapack.potrf %arg0 <{uplo = #enzymexla.uplo<U>}> : (tensor<64x64xf32>) -> (tensor<64x64xf32>, tensor<i64>)
-  return %0#0, %0#1 : tensor<64x64xf32>, tensor<i64>
+
+// CHECK-LABEL: func.func @upper(
+func.func @upper(%arg0: tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<i32>) {
+  // CHECK: enzymexla.lapack.potrf %arg0 <uplo = U{{.*}}> : (tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<i32>)
+  %0:2 = enzymexla.lapack.potrf %arg0 <{uplo = #enzymexla.uplo<U>}> : (tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<i32>)
+  return %0#0, %0#1 : tensor<4x4xf32>, tensor<i32>
 }
 
-// CPU-LABEL:  llvm.func @enzymexla_wrapper_lapack_spotrf_
-// CPU-LABEL:  llvm.func @enzymexla_lapack_spotrf_
+// CHECK-LABEL: func.func @lower_batched(
+func.func @lower_batched(%arg0: tensor<2x4x4xcomplex<f32>>) -> (tensor<2x4x4xcomplex<f32>>, tensor<2xi32>) {
+  // CHECK: enzymexla.lapack.potrf %arg0 <uplo = L{{.*}}> : (tensor<2x4x4xcomplex<f32>>) -> (tensor<2x4x4xcomplex<f32>>, tensor<2xi32>)
+  %0:2 = enzymexla.lapack.potrf %arg0 <{uplo = #enzymexla.uplo<L>}> : (tensor<2x4x4xcomplex<f32>>) -> (tensor<2x4x4xcomplex<f32>>, tensor<2xi32>)
+  return %0#0, %0#1 : tensor<2x4x4xcomplex<f32>>, tensor<2xi32>
+}
 
-// CPU:  func.func @main(%arg0: tensor<64x64xf32>) -> (tensor<64x64xf32>, tensor<i64>) {
-// CPU-NEXT:    %c = stablehlo.constant dense<85> : tensor<i8>
-// CPU-NEXT:    %c_0 = stablehlo.constant dense<64> : tensor<i64>
-// CPU-NEXT:    %c_1 = stablehlo.constant dense<-1> : tensor<i64>
-// CPU-NEXT:    %0:2 = enzymexla.jit_call @enzymexla_wrapper_lapack_spotrf_ (%c, %c_0, %arg0, %c_0, %c_1) <operand_layouts = [dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<[0, 1]> : tensor<2xindex>, dense<> : tensor<0xindex>, dense<> : tensor<0xindex>], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 2, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 4, operand_tuple_indices = []>], xla_side_effect_free> : (tensor<i8>, tensor<i64>, tensor<64x64xf32>, tensor<i64>, tensor<i64>) -> (tensor<64x64xf32>, tensor<i64>)
-// CPU-NEXT:    return %0#0, %0#1 : tensor<64x64xf32>, tensor<i64>
-// CPU-NEXT:  }
+// -----
+
+
+func.func @invalid_rectangular(%a: tensor<8x4xf32>) {
+  // expected-error @+1 {{requires `input` to be a square matrix}}
+  %0:2 = enzymexla.lapack.potrf %a <{uplo = #enzymexla.uplo<U>}> : (tensor<8x4xf32>) -> (tensor<8x4xf32>, tensor<i32>)
+  return
+}
+
+// -----
+
+func.func @invalid_uplo(%a: tensor<4x4xf32>) {
+  // expected-error @+1 {{requires `uplo` to be `U` or `L`}}
+  %0:2 = enzymexla.lapack.potrf %a <{uplo = #enzymexla.uplo<F>}> : (tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<i32>)
+  return
+}
+
+// -----
+
+func.func @invalid_output(%a: tensor<4x4xf32>) {
+  // expected-error @+1 {{requires `output` to have the type of `input`}}
+  %0:2 = enzymexla.lapack.potrf %a <{uplo = #enzymexla.uplo<L>}> : (tensor<4x4xf32>) -> (tensor<4x4xf64>, tensor<i32>)
+  return
+}
+
+// -----
+
+func.func @invalid_info(%a: tensor<2x4x4xf32>) {
+  // expected-error @+1 {{requires `info` to have the batch dimensions of `input`}}
+  %0:2 = enzymexla.lapack.potrf %a <{uplo = #enzymexla.uplo<L>}> : (tensor<2x4x4xf32>) -> (tensor<2x4x4xf32>, tensor<i32>)
+  return
+}

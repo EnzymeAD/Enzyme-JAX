@@ -715,6 +715,10 @@ def CommRegionOp : EnzymeXLA_Op<"comm_region", [
 
 // Linear Algebra Ops
 
+def EnzymeXLA_FpOrComplexMatrix
+    : RankedTensorOf<[HLO_Float, HLO_Complex], [HasRankGreaterOrEqualPred<2>],
+                     "(batched) matrix">;
+
 def GemmOp : EnzymeXLA_Op<"blas.gemm", [Pure, SameOperandsAndResultElementType]> {
   let summary = "(Batch) Matrix multiplication with optional transposition of the inputs";
 
@@ -892,15 +896,15 @@ def TridiagonalSolveOp: EnzymeXLA_Op<"linalg.tridiagonal_solve", [Pure]> {
   }];
 
   let arguments = (ins
-    HLO_Tensor:$dl,
-    HLO_Tensor:$d,
-    HLO_Tensor:$du,
-    HLO_Tensor:$B
+    HLO_FpOrComplexTensor:$dl,
+    HLO_FpOrComplexTensor:$d,
+    HLO_FpOrComplexTensor:$du,
+    EnzymeXLA_FpOrComplexMatrix:$B
   );
 
   let results = (outs
-    HLO_Tensor:$X,
-    HLO_Tensor:$info
+    EnzymeXLA_FpOrComplexMatrix:$X,
+    HLO_IntTensor:$info
   );
 
   let assemblyFormat = [{
@@ -914,19 +918,21 @@ def LUFactorizationOp: EnzymeXLA_Op<"linalg.lu", [Pure]> {
   let summary = "LU factorization operation with RowMaximum pivoting.";
 
   let arguments = (ins
-    HLO_Tensor:$input
+    EnzymeXLA_FpOrComplexMatrix:$input
   );
 
   let results = (outs
-    HLO_Tensor:$output,
-    HLO_Tensor:$pivots,
-    HLO_Tensor:$permutation,
-    HLO_Tensor:$info
+    EnzymeXLA_FpOrComplexMatrix:$output,
+    HLO_IntTensor:$pivots,
+    HLO_IntTensor:$permutation,
+    HLO_IntTensor:$info
   );
 
   let assemblyFormat = [{
     $input attr-dict `:` functional-type($input, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def QRFactorizationOp: EnzymeXLA_Op<"linalg.qr", [Pure]> {
@@ -949,40 +955,44 @@ def QRFactorizationOp: EnzymeXLA_Op<"linalg.qr", [Pure]> {
   }];
 
   let arguments = (ins
-    HLO_Tensor:$input,
+    EnzymeXLA_FpOrComplexMatrix:$input,
     DefaultValuedAttr<BoolAttr, "false">:$full
   );
 
   let results = (outs
-    HLO_Tensor:$Q,
-    HLO_Tensor:$R,
-    HLO_Tensor:$info
+    EnzymeXLA_FpOrComplexMatrix:$Q,
+    EnzymeXLA_FpOrComplexMatrix:$R,
+    HLO_IntTensor:$info
   );
 
   let assemblyFormat = [{
     $input prop-dict attr-dict `:` functional-type($input, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def SVDFactorizationOp : EnzymeXLA_Op<"linalg.svd", [Pure]> {
   let summary = "Singular Value Decomposition (SVD) factorization operation.";
 
   let arguments = (ins
-    HLO_Tensor:$input,
+    EnzymeXLA_FpOrComplexMatrix:$input,
     DefaultValuedAttr<BoolAttr, "false">:$full,
     DefaultValuedAttr<EnzymeXLA_SVDAlgorithmAttr, "::mlir::enzymexla::SVDAlgorithm::DEFAULT">:$algorithm
   );
 
   let results = (outs
-    HLO_Tensor:$U,
-    HLO_Tensor:$S,
-    HLO_Tensor:$Vt,
-    HLO_Tensor:$info
+    EnzymeXLA_FpOrComplexMatrix:$U,
+    HLO_FpTensor:$S,
+    EnzymeXLA_FpOrComplexMatrix:$Vt,
+    HLO_IntTensor:$info
   );
 
   let assemblyFormat = [{
     $input prop-dict attr-dict `:` functional-type($input, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def GeqrfOp : EnzymeXLA_Op<"lapack.geqrf", [Pure]> {
@@ -1001,17 +1011,19 @@ def GeqrfOp : EnzymeXLA_Op<"lapack.geqrf", [Pure]> {
     each matrix. It is zero on backends that do not report it.
   }];
 
-  let arguments = (ins HLO_Tensor : $input);
+  let arguments = (ins EnzymeXLA_FpOrComplexMatrix:$input);
 
   let results = (outs
-    HLO_Tensor:$output,
-    HLO_Tensor:$tau,
-    HLO_Tensor:$info
+    EnzymeXLA_FpOrComplexMatrix:$output,
+    HLO_FpOrComplexTensor:$tau,
+    HLO_IntTensor:$info
   );
 
   let assemblyFormat = [{
     $input attr-dict `:` functional-type($input, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def GeqrtOp : EnzymeXLA_Op<"lapack.geqrt", [Pure]> {
@@ -1030,19 +1042,21 @@ def GeqrtOp : EnzymeXLA_Op<"lapack.geqrt", [Pure]> {
   }];
 
   let arguments = (ins
-    HLO_Tensor:$input,
+    EnzymeXLA_FpOrComplexMatrix:$input,
     OptionalAttr<I64Attr>:$blocksize // nb argument, min(m,n) >= nb >= 1
   );
 
   let results = (outs
-    HLO_Tensor:$output,
-    HLO_Tensor:$T,
-    HLO_Tensor:$info
+    EnzymeXLA_FpOrComplexMatrix:$output,
+    EnzymeXLA_FpOrComplexMatrix:$T,
+    HLO_IntTensor:$info
   );
 
   let assemblyFormat = [{
     $input prop-dict attr-dict `:` functional-type($input, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def OrgqrOp : EnzymeXLA_Op<"lapack.orgqr", [Pure]> {
@@ -1056,12 +1070,12 @@ def OrgqrOp : EnzymeXLA_Op<"lapack.orgqr", [Pure]> {
   }];
 
   let arguments = (ins
-    HLO_Tensor:$input,
-    HLO_Tensor:$tau
+    EnzymeXLA_FpOrComplexMatrix:$input,
+    HLO_FpOrComplexTensor:$tau
   );
 
   let results = (outs
-    HLO_Tensor:$output
+    EnzymeXLA_FpOrComplexMatrix:$output
   );
 
   let assemblyFormat = [{
@@ -1082,20 +1096,22 @@ def OrmqrOp : EnzymeXLA_Op<"lapack.ormqr", [Pure]> {
   }];
 
   let arguments = (ins
-    HLO_Tensor:$A,
-    HLO_Tensor:$tau,
-    HLO_Tensor:$C,
+    EnzymeXLA_FpOrComplexMatrix:$A,
+    HLO_FpOrComplexTensor:$tau,
+    EnzymeXLA_FpOrComplexMatrix:$C,
     EnzymeXLA_LapackSideAttr:$side,
     DefaultValuedAttr<EnzymeXLA_LapackTransposeAttr, "::mlir::enzymexla::LapackTranspose::none">:$transpose // true if apply Q^T
   );
 
   let results = (outs
-    HLO_Tensor:$output
+    EnzymeXLA_FpOrComplexMatrix:$output
   );
 
   let assemblyFormat = [{
     $A `,` $tau `,` $C prop-dict attr-dict `:` functional-type(operands, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def GemqrtOp : EnzymeXLA_Op<"lapack.gemqrt", [Pure]> {
@@ -1109,22 +1125,26 @@ def GemqrtOp : EnzymeXLA_Op<"lapack.gemqrt", [Pure]> {
   }];
 
   let arguments = (ins
-    HLO_Tensor:$V,
-    HLO_Tensor:$T,
-    HLO_Tensor:$C,
+    EnzymeXLA_FpOrComplexMatrix:$V,
+    EnzymeXLA_FpOrComplexMatrix:$T,
+    EnzymeXLA_FpOrComplexMatrix:$C,
     EnzymeXLA_LapackSideAttr:$side,
     DefaultValuedAttr<EnzymeXLA_LapackTransposeAttr, "::mlir::enzymexla::LapackTranspose::none">:$transpose // true if apply Q^T
   );
 
   let results = (outs
-    HLO_Tensor:$output
+    EnzymeXLA_FpOrComplexMatrix:$output
   );
 
   let assemblyFormat = [{
     $V `,` $T `,` $C prop-dict attr-dict `:` functional-type(operands, results)
   }];
+
+  let hasVerifier = 1;
 }
 
+// TODO compute the permutation from the pivots outside of this op, so that the
+// results are the ones of LAPACK's ?getrf
 def GetrfOp : EnzymeXLA_Op<"lapack.getrf", [Pure]> {
   let summary = "LU factorization operation with row-major pivoting.";
 
@@ -1133,35 +1153,39 @@ def GetrfOp : EnzymeXLA_Op<"lapack.getrf", [Pure]> {
     each matrix.
   }];
 
-  let arguments = (ins HLO_Tensor:$input);
+  let arguments = (ins EnzymeXLA_FpOrComplexMatrix:$input);
 
   let results = (outs
-    HLO_Tensor:$output,
-    HLO_Tensor:$pivots,
-    HLO_Tensor:$permutation,
-    HLO_Tensor:$info
+    EnzymeXLA_FpOrComplexMatrix:$output,
+    HLO_IntTensor:$pivots,
+    HLO_IntTensor:$permutation,
+    HLO_IntTensor:$info
   );
 
   let assemblyFormat = [{
     $input attr-dict `:` functional-type($input, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def GetriOp : EnzymeXLA_Op<"lapack.getri", [Pure]> {
   let summary = "Computes the inverse of a matrix using the LU factorization.";
 
   let arguments = (ins
-    HLO_Tensor:$input,
-    HLO_Tensor:$ipiv
+    EnzymeXLA_FpOrComplexMatrix:$input,
+    HLO_IntTensor:$ipiv
   );
 
   let results = (outs
-    HLO_Tensor:$output
+    EnzymeXLA_FpOrComplexMatrix:$output
   );
 
   let assemblyFormat = [{
     $input `,` $ipiv attr-dict `:` functional-type(operands, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def GesddOp : EnzymeXLA_Op<"lapack.gesdd", [Pure]> {
@@ -1173,21 +1197,23 @@ def GesddOp : EnzymeXLA_Op<"lapack.gesdd", [Pure]> {
   }];
 
   let arguments = (ins
-    HLO_Tensor:$input,
+    EnzymeXLA_FpOrComplexMatrix:$input,
     DefaultValuedAttr<BoolAttr, "false">:$full,
     DefaultValuedAttr<BoolAttr, "true">:$compute_uv
   );
 
   let results = (outs
-    HLO_Tensor:$U,
-    HLO_Tensor:$S,
-    HLO_Tensor:$Vt,
-    HLO_Tensor:$info
+    EnzymeXLA_FpOrComplexMatrix:$U,
+    HLO_FpTensor:$S,
+    EnzymeXLA_FpOrComplexMatrix:$Vt,
+    HLO_IntTensor:$info
   );
 
   let assemblyFormat = [{
     $input prop-dict attr-dict `:` functional-type($input, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def GesvdOp : EnzymeXLA_Op<"lapack.gesvd", [Pure]> {
@@ -1199,21 +1225,23 @@ def GesvdOp : EnzymeXLA_Op<"lapack.gesvd", [Pure]> {
   }];
 
   let arguments = (ins
-    HLO_Tensor:$input,
+    EnzymeXLA_FpOrComplexMatrix:$input,
     DefaultValuedAttr<BoolAttr, "false">:$full,
     DefaultValuedAttr<BoolAttr, "true">:$compute_uv
   );
 
   let results = (outs
-    HLO_Tensor:$U,
-    HLO_Tensor:$S,
-    HLO_Tensor:$Vt,
-    HLO_Tensor:$info
+    EnzymeXLA_FpOrComplexMatrix:$U,
+    HLO_FpTensor:$S,
+    EnzymeXLA_FpOrComplexMatrix:$Vt,
+    HLO_IntTensor:$info
   );
 
   let assemblyFormat = [{
     $input prop-dict attr-dict `:` functional-type($input, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def GesvjOp : EnzymeXLA_Op<"lapack.gesvj", [Pure]> {
@@ -1225,21 +1253,23 @@ def GesvjOp : EnzymeXLA_Op<"lapack.gesvj", [Pure]> {
   }];
 
   let arguments = (ins
-    HLO_Tensor:$input,
+    EnzymeXLA_FpOrComplexMatrix:$input,
     DefaultValuedAttr<BoolAttr, "false">:$full,
     DefaultValuedAttr<BoolAttr, "true">:$compute_uv
   );
 
   let results = (outs
-    HLO_Tensor:$U,
-    HLO_Tensor:$S,
-    HLO_Tensor:$Vt,
-    HLO_Tensor:$info
+    EnzymeXLA_FpOrComplexMatrix:$U,
+    HLO_FpTensor:$S,
+    EnzymeXLA_FpOrComplexMatrix:$Vt,
+    HLO_IntTensor:$info
   );
 
   let assemblyFormat = [{
     $input prop-dict attr-dict `:` functional-type($input, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def GtsvOp : EnzymeXLA_Op<"lapack.gtsv", [Pure]> {
@@ -1247,8 +1277,13 @@ def GtsvOp : EnzymeXLA_Op<"lapack.gtsv", [Pure]> {
 
   let description = [{
     This operation is modeled after LAPACK's *GTSV routines. Unlike LAPACK,
-    all three diagonals have the same length m as the system: dl[0] and
-    du[m-1] are ignored.
+    where the off-diagonals have length m-1, all three diagonals have the same
+    length m as the system: dl[0] and du[m-1] are ignored.
+
+    This is the layout of `linalg.tridiagonal_solve` and of the GPU solvers
+    (gtsv2), where dl[i], d[i] and du[i] are the coefficients of equation i. In
+    LAPACK, dl[i] belongs to equation i+1 instead, so the CPU lowering passes a
+    pointer to dl[1].
 
     `dl`, `d` and `du` have shape [..., m] and `B` has shape [..., m, nrhs].
     `info` has shape [...] and is non-zero for the systems that could not be
@@ -1256,20 +1291,22 @@ def GtsvOp : EnzymeXLA_Op<"lapack.gtsv", [Pure]> {
   }];
 
   let arguments = (ins
-    HLO_Tensor:$dl,
-    HLO_Tensor:$d,
-    HLO_Tensor:$du,
-    HLO_Tensor:$B
+    HLO_FpOrComplexTensor:$dl,
+    HLO_FpOrComplexTensor:$d,
+    HLO_FpOrComplexTensor:$du,
+    EnzymeXLA_FpOrComplexMatrix:$B
   );
 
   let results = (outs
-    HLO_Tensor:$X,
-    HLO_Tensor:$info
+    EnzymeXLA_FpOrComplexMatrix:$X,
+    HLO_IntTensor:$info
   );
 
   let assemblyFormat = [{
     $dl `,` $d `,` $du `,` $B attr-dict `:` functional-type(operands, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 def PotrfOp : EnzymeXLA_Op<"lapack.potrf", [Pure]> {
@@ -1281,18 +1318,20 @@ def PotrfOp : EnzymeXLA_Op<"lapack.potrf", [Pure]> {
   }];
 
   let arguments = (ins
-    HLO_Tensor:$input,
+    EnzymeXLA_FpOrComplexMatrix:$input,
     EnzymeXLA_LapackUploAttr:$uplo
   );
 
   let results = (outs
-    HLO_Tensor:$output,
-    HLO_Tensor:$info
+    EnzymeXLA_FpOrComplexMatrix:$output,
+    HLO_IntTensor:$info
   );
 
   let assemblyFormat = [{
     $input prop-dict attr-dict `:` functional-type(operands, results)
   }];
+
+  let hasVerifier = 1;
 }
 
 // Special Functions - Bessel Functions
