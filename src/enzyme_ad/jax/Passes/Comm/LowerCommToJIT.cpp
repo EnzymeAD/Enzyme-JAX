@@ -240,8 +240,9 @@ struct LowerCommMpiCommRankOpToJIT
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
       // TODO error checking: currently, we ignore the int return code
-      body.call(function_name, {body.load(comm, type_ptr), rank}, type_i32);
+      body.call(function_name, {comm_ptr, rank}, type_i32);
     });
 
     rewriter.replaceOp(op, jit.create());
@@ -270,8 +271,9 @@ struct LowerCommMpiCommSizeOpToJIT
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
       // TODO error checking: currently, we ignore the int return code
-      body.call(function_name, {body.load(comm, type_ptr), size}, type_i32);
+      body.call(function_name, {comm_ptr, size}, type_i32);
     });
 
     rewriter.replaceOp(op, jit.create());
@@ -303,10 +305,11 @@ struct LowerCommMpiCommSplitOpToJIT
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
+      Value color_val = LLVM::LoadOp::create(body, type_i32, body.arg(color));
+      Value key_val = LLVM::LoadOp::create(body, type_i32, body.arg(key));
       // TODO error checking: currently, we ignore the int return code
-      body.call(function_name,
-                {body.load(comm, type_ptr), body.load(color), body.load(key),
-                 newcomm},
+      body.call(function_name, {comm_ptr, color_val, key_val, newcomm},
                 type_i32);
     });
 
@@ -336,8 +339,9 @@ struct LowerCommMpiBarrierOpToJIT
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
       // TODO error checking: currently, we ignore the int return code
-      body.call(function_name, {body.load(comm, type_ptr)}, type_i32);
+      body.call(function_name, {comm_ptr}, type_i32);
     });
 
     jit.create();
@@ -355,7 +359,6 @@ struct LowerCommMpiSendOpToJIT : public OpConversionPattern<comm::MpiSendOp> {
                   ConversionPatternRewriter &rewriter) const override {
     std::string function_name = "MPI_Send";
     auto type_i32 = rewriter.getI32Type();
-    auto type_i64 = rewriter.getI64Type();
     auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
 
     auto type_buffer = cast<RankedTensorType>(op.getBuffer().getType());
@@ -376,9 +379,13 @@ struct LowerCommMpiSendOpToJIT : public OpConversionPattern<comm::MpiSendOp> {
                          "enzymexla_jitwrap_" + function_name);
     jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
     JITOperand buffer = jit.in(adaptor.getBuffer());
-    JITOperand count = jit.constant(type_i32, type_buffer.getNumElements());
-    JITOperand datatype =
-        jit.constant(type_i64, reinterpret_cast<int64_t>(datatype_val.get()));
+    JITOperand count = jit.in(stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(),
+        rewriter.getI32IntegerAttr(type_buffer.getNumElements())));
+    JITOperand datatype = jit.in(stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(),
+        rewriter.getI64IntegerAttr(
+            reinterpret_cast<int64_t>(datatype_val.get()))));
     JITOperand dest = jit.in(adaptor.getDest());
     JITOperand tag = jit.in(adaptor.getTag());
     JITOperand comm = jit.in(adaptor.getComm());
@@ -386,10 +393,15 @@ struct LowerCommMpiSendOpToJIT : public OpConversionPattern<comm::MpiSendOp> {
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value count_val = LLVM::LoadOp::create(body, type_i32, body.arg(count));
+      Value datatype_ptr =
+          LLVM::LoadOp::create(body, type_ptr, body.arg(datatype));
+      Value dest_val = LLVM::LoadOp::create(body, type_i32, body.arg(dest));
+      Value tag_val = LLVM::LoadOp::create(body, type_i32, body.arg(tag));
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
       // TODO error checking: currently, we ignore the int return code
       body.call(function_name,
-                {buffer, body.load(count), body.load(datatype, type_ptr),
-                 body.load(dest), body.load(tag), body.load(comm, type_ptr)},
+                {buffer, count_val, datatype_ptr, dest_val, tag_val, comm_ptr},
                 type_i32);
     });
 
@@ -408,7 +420,6 @@ struct LowerCommMpiIsendOpToJIT : public OpConversionPattern<comm::MpiIsendOp> {
                   ConversionPatternRewriter &rewriter) const override {
     std::string function_name = "MPI_Isend";
     auto type_i32 = rewriter.getI32Type();
-    auto type_i64 = rewriter.getI64Type();
     auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
 
     auto type_buffer = cast<RankedTensorType>(op.getBuffer().getType());
@@ -435,9 +446,13 @@ struct LowerCommMpiIsendOpToJIT : public OpConversionPattern<comm::MpiIsendOp> {
     jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
     // MPI only reads the buffer, but the result keeps it alive until the wait
     JITOperand buffer = jit.inout(adaptor.getBuffer());
-    JITOperand count = jit.constant(type_i32, type_buffer.getNumElements());
-    JITOperand datatype =
-        jit.constant(type_i64, reinterpret_cast<int64_t>(datatype_val.get()));
+    JITOperand count = jit.in(stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(),
+        rewriter.getI32IntegerAttr(type_buffer.getNumElements())));
+    JITOperand datatype = jit.in(stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(),
+        rewriter.getI64IntegerAttr(
+            reinterpret_cast<int64_t>(datatype_val.get()))));
     JITOperand dest = jit.in(adaptor.getDest());
     JITOperand tag = jit.in(adaptor.getTag());
     JITOperand comm = jit.in(adaptor.getComm());
@@ -446,10 +461,15 @@ struct LowerCommMpiIsendOpToJIT : public OpConversionPattern<comm::MpiIsendOp> {
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value count_val = LLVM::LoadOp::create(body, type_i32, body.arg(count));
+      Value datatype_ptr =
+          LLVM::LoadOp::create(body, type_ptr, body.arg(datatype));
+      Value dest_val = LLVM::LoadOp::create(body, type_i32, body.arg(dest));
+      Value tag_val = LLVM::LoadOp::create(body, type_i32, body.arg(tag));
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
       // TODO error checking: currently, we ignore the int return code
       body.call(function_name,
-                {buffer, body.load(count), body.load(datatype, type_ptr),
-                 body.load(dest), body.load(tag), body.load(comm, type_ptr),
+                {buffer, count_val, datatype_ptr, dest_val, tag_val, comm_ptr,
                  request},
                 type_i32);
     });
@@ -468,7 +488,6 @@ struct LowerCommMpiRecvOpToJIT : public OpConversionPattern<comm::MpiRecvOp> {
                   ConversionPatternRewriter &rewriter) const override {
     std::string function_name = "MPI_Recv";
     auto type_i32 = rewriter.getI32Type();
-    auto type_i64 = rewriter.getI64Type();
     auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
 
     auto status_ignore_val = lookupSymbol("MPI_STATUS_IGNORE");
@@ -492,9 +511,13 @@ struct LowerCommMpiRecvOpToJIT : public OpConversionPattern<comm::MpiRecvOp> {
                          "enzymexla_jitwrap_" + function_name);
     jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
     JITOperand buffer = jit.out(type_buffer, 0);
-    JITOperand count = jit.constant(type_i32, type_buffer.getNumElements());
-    JITOperand datatype =
-        jit.constant(type_i64, reinterpret_cast<int64_t>(datatype_val.get()));
+    JITOperand count = jit.in(stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(),
+        rewriter.getI32IntegerAttr(type_buffer.getNumElements())));
+    JITOperand datatype = jit.in(stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(),
+        rewriter.getI64IntegerAttr(
+            reinterpret_cast<int64_t>(datatype_val.get()))));
     JITOperand src = jit.in(adaptor.getSource());
     JITOperand tag = jit.in(adaptor.getTag());
     JITOperand comm = jit.in(adaptor.getComm());
@@ -502,11 +525,12 @@ struct LowerCommMpiRecvOpToJIT : public OpConversionPattern<comm::MpiRecvOp> {
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
-      Value count_val = body.load(count);
-      Value datatype_ptr = body.load(datatype, type_ptr);
-      Value src_val = body.load(src);
-      Value tag_val = body.load(tag);
-      Value comm_ptr = body.load(comm, type_ptr);
+      Value count_val = LLVM::LoadOp::create(body, type_i32, body.arg(count));
+      Value datatype_ptr =
+          LLVM::LoadOp::create(body, type_ptr, body.arg(datatype));
+      Value src_val = LLVM::LoadOp::create(body, type_i32, body.arg(src));
+      Value tag_val = LLVM::LoadOp::create(body, type_i32, body.arg(tag));
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
       // we are ignoring `MPI_Status` argument for now
       Value status_ptr =
           createMpiPtrConstant(body, op.getLoc(), status_ignore_val.get());
@@ -531,7 +555,6 @@ struct LowerCommMpiIrecvOpToJIT : public OpConversionPattern<comm::MpiIrecvOp> {
                   ConversionPatternRewriter &rewriter) const override {
     std::string function_name = "MPI_Irecv";
     auto type_i32 = rewriter.getI32Type();
-    auto type_i64 = rewriter.getI64Type();
     auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
 
     auto type_buffer = cast<RankedTensorType>(op.getBuffer().getType());
@@ -556,9 +579,13 @@ struct LowerCommMpiIrecvOpToJIT : public OpConversionPattern<comm::MpiIrecvOp> {
                          "enzymexla_jitwrap_" + function_name);
     jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
     JITOperand buffer = jit.out(type_buffer, 0);
-    JITOperand count = jit.constant(type_i32, type_buffer.getNumElements());
-    JITOperand datatype =
-        jit.constant(type_i64, reinterpret_cast<int64_t>(datatype_val.get()));
+    JITOperand count = jit.in(stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(),
+        rewriter.getI32IntegerAttr(type_buffer.getNumElements())));
+    JITOperand datatype = jit.in(stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(),
+        rewriter.getI64IntegerAttr(
+            reinterpret_cast<int64_t>(datatype_val.get()))));
     JITOperand src = jit.in(adaptor.getSource());
     JITOperand tag = jit.in(adaptor.getTag());
     JITOperand comm = jit.in(adaptor.getComm());
@@ -570,10 +597,15 @@ struct LowerCommMpiIrecvOpToJIT : public OpConversionPattern<comm::MpiIrecvOp> {
       // MPI still uses the buffer after the call returns
       body.setArgAttr(buffer, LLVM::LLVMDialect::getWriteOnlyAttrName(),
                       nullptr);
+      Value count_val = LLVM::LoadOp::create(body, type_i32, body.arg(count));
+      Value datatype_ptr =
+          LLVM::LoadOp::create(body, type_ptr, body.arg(datatype));
+      Value src_val = LLVM::LoadOp::create(body, type_i32, body.arg(src));
+      Value tag_val = LLVM::LoadOp::create(body, type_i32, body.arg(tag));
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
       // TODO error checking: currently, we ignore the int return code
       body.call(function_name,
-                {buffer, body.load(count), body.load(datatype, type_ptr),
-                 body.load(src), body.load(tag), body.load(comm, type_ptr),
+                {buffer, count_val, datatype_ptr, src_val, tag_val, comm_ptr,
                  request},
                 type_i32);
     });
@@ -666,11 +698,12 @@ struct LowerCommMpiWaitallOpToJIT
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
-      Value count = body.imm(type_i32, num_requests);
+      Value count = body.constant(type_i32, num_requests);
       Value array_of_requests = LLVM::AllocaOp::create(
           body, op.getLoc(), type_ptr, type_request, count);
       for (auto [i, request] : llvm::enumerate(requests)) {
-        Value request_val = body.load(request);
+        Value request_val =
+            LLVM::LoadOp::create(body, type_request, body.arg(request));
         Value slot = LLVM::GEPOp::create(
             body, op.getLoc(), type_ptr, type_request, array_of_requests,
             ArrayRef<LLVM::GEPArg>{static_cast<int32_t>(i)});
@@ -710,7 +743,6 @@ struct LowerCommMpiAllreduceOpToJIT
                   ConversionPatternRewriter &rewriter) const override {
     std::string function_name = "MPI_Allreduce";
     auto type_i32 = rewriter.getI32Type();
-    auto type_i64 = rewriter.getI64Type();
     auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
 
     auto type_buffer = cast<RankedTensorType>(op.getResult().getType());
@@ -737,22 +769,32 @@ struct LowerCommMpiAllreduceOpToJIT
     jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
     JITOperand sendbuf = jit.in(adaptor.getSendbuf());
     JITOperand recvbuf = jit.out(type_buffer, 0);
-    JITOperand count = jit.constant(type_i32, type_buffer.getNumElements());
-    JITOperand datatype =
-        jit.constant(type_i64, reinterpret_cast<int64_t>(datatype_val.get()));
-    JITOperand mpi_op =
-        jit.constant(type_i64, reinterpret_cast<int64_t>(mpi_op_val.get()));
+    JITOperand count = jit.in(stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(),
+        rewriter.getI32IntegerAttr(type_buffer.getNumElements())));
+    JITOperand datatype = jit.in(stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(),
+        rewriter.getI64IntegerAttr(
+            reinterpret_cast<int64_t>(datatype_val.get()))));
+    JITOperand mpi_op = jit.in(stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(),
+        rewriter.getI64IntegerAttr(
+            reinterpret_cast<int64_t>(mpi_op_val.get()))));
     JITOperand comm = jit.in(adaptor.getComm());
 
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value count_val = LLVM::LoadOp::create(body, type_i32, body.arg(count));
+      Value datatype_ptr =
+          LLVM::LoadOp::create(body, type_ptr, body.arg(datatype));
+      Value mpi_op_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(mpi_op));
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
       // TODO error checking: currently, we ignore the int return code
-      body.call(function_name,
-                {sendbuf, recvbuf, body.load(count),
-                 body.load(datatype, type_ptr), body.load(mpi_op, type_ptr),
-                 body.load(comm, type_ptr)},
-                type_i32);
+      body.call(
+          function_name,
+          {sendbuf, recvbuf, count_val, datatype_ptr, mpi_op_ptr, comm_ptr},
+          type_i32);
     });
 
     rewriter.replaceOp(op, jit.create());
@@ -771,7 +813,6 @@ struct LowerCommMpiReduceOpToJIT
                   ConversionPatternRewriter &rewriter) const override {
     std::string function_name = "MPI_Reduce";
     auto type_i32 = rewriter.getI32Type();
-    auto type_i64 = rewriter.getI64Type();
     auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
 
     auto type_buffer = cast<RankedTensorType>(op.getResult().getType());
@@ -799,22 +840,33 @@ struct LowerCommMpiReduceOpToJIT
     // `MPI_Reduce` only writes `recvbuf` on `root`, so the other ranks keep
     // these zeros
     JITOperand recvbuf = jit.out(type_buffer, 0);
-    JITOperand count = jit.constant(type_i32, type_buffer.getNumElements());
-    JITOperand datatype =
-        jit.constant(type_i64, reinterpret_cast<int64_t>(datatype_val.get()));
-    JITOperand mpi_op =
-        jit.constant(type_i64, reinterpret_cast<int64_t>(mpi_op_val.get()));
+    JITOperand count = jit.in(stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(),
+        rewriter.getI32IntegerAttr(type_buffer.getNumElements())));
+    JITOperand datatype = jit.in(stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(),
+        rewriter.getI64IntegerAttr(
+            reinterpret_cast<int64_t>(datatype_val.get()))));
+    JITOperand mpi_op = jit.in(stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(),
+        rewriter.getI64IntegerAttr(
+            reinterpret_cast<int64_t>(mpi_op_val.get()))));
     JITOperand root = jit.in(adaptor.getRoot());
     JITOperand comm = jit.in(adaptor.getComm());
 
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value count_val = LLVM::LoadOp::create(body, type_i32, body.arg(count));
+      Value datatype_ptr =
+          LLVM::LoadOp::create(body, type_ptr, body.arg(datatype));
+      Value mpi_op_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(mpi_op));
+      Value root_val = LLVM::LoadOp::create(body, type_i32, body.arg(root));
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
       // TODO error checking: currently, we ignore the int return code
       body.call(function_name,
-                {sendbuf, recvbuf, body.load(count),
-                 body.load(datatype, type_ptr), body.load(mpi_op, type_ptr),
-                 body.load(root), body.load(comm, type_ptr)},
+                {sendbuf, recvbuf, count_val, datatype_ptr, mpi_op_ptr,
+                 root_val, comm_ptr},
                 type_i32);
     });
 
@@ -832,7 +884,6 @@ struct LowerCommMpiBcastOpToJIT : public OpConversionPattern<comm::MpiBcastOp> {
                   ConversionPatternRewriter &rewriter) const override {
     std::string function_name = "MPI_Bcast";
     auto type_i32 = rewriter.getI32Type();
-    auto type_i64 = rewriter.getI64Type();
     auto type_ptr = LLVM::LLVMPointerType::get(op->getContext());
 
     auto type_buffer = cast<RankedTensorType>(op.getResult().getType());
@@ -852,19 +903,27 @@ struct LowerCommMpiBcastOpToJIT : public OpConversionPattern<comm::MpiBcastOp> {
                          "enzymexla_jitwrap_" + function_name);
     jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
     JITOperand buffer = jit.inout(adaptor.getInBuffer());
-    JITOperand count = jit.constant(type_i32, type_buffer.getNumElements());
-    JITOperand datatype =
-        jit.constant(type_i64, reinterpret_cast<int64_t>(datatype_val.get()));
+    JITOperand count = jit.in(stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(),
+        rewriter.getI32IntegerAttr(type_buffer.getNumElements())));
+    JITOperand datatype = jit.in(stablehlo::ConstantOp::create(
+        rewriter, op.getLoc(),
+        rewriter.getI64IntegerAttr(
+            reinterpret_cast<int64_t>(datatype_val.get()))));
     JITOperand root = jit.in(adaptor.getRoot());
     JITOperand comm = jit.in(adaptor.getComm());
 
     jit.body([&](JITCallOpBodyBuilder &body) {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
+      Value count_val = LLVM::LoadOp::create(body, type_i32, body.arg(count));
+      Value datatype_ptr =
+          LLVM::LoadOp::create(body, type_ptr, body.arg(datatype));
+      Value root_val = LLVM::LoadOp::create(body, type_i32, body.arg(root));
+      Value comm_ptr = LLVM::LoadOp::create(body, type_ptr, body.arg(comm));
       // TODO error checking: currently, we ignore the int return code
       body.call(function_name,
-                {buffer, body.load(count), body.load(datatype, type_ptr),
-                 body.load(root), body.load(comm, type_ptr)},
+                {buffer, count_val, datatype_ptr, root_val, comm_ptr},
                 type_i32);
     });
 
@@ -899,14 +958,18 @@ struct LowerCommNcclGetCommWorldOpToJIT
 };
 
 // Copies the scalars `operands` from device to host memory, and returns their
-// values, loaded with the given types. NCCL takes them by value.
+// values, loaded with the given types.
+// WARN This blocks the host until all the work queued on `stream` finishes, not
+// only the copies.
+// TODO use `@annotate_device_placement` and external stream synchronization to
+// get rid of excessive synchronization (e.g. scalar and computer buffer sync).
 static SmallVector<Value>
-loadDeviceScalars(JITCallOpBodyBuilder &body, Location loc,
+copyToHostAndSync(JITCallOpBodyBuilder &body, Location loc,
                   ArrayRef<std::pair<JITOperand, Type>> operands,
                   Value stream) {
   auto type_ptr = LLVM::LLVMPointerType::get(body.getContext());
   auto type_size_t = body.getIntegerType(sizeof(size_t) * 8);
-  Value one = body.imm(body.getI32Type(), 1);
+  Value one = body.constant(body.getI32Type(), 1);
 
   SmallVector<Value> host_ptrs;
   for (auto [operand, type] : operands)
@@ -919,7 +982,7 @@ loadDeviceScalars(JITCallOpBodyBuilder &body, Location loc,
                       : type.getIntOrFloatBitWidth() / 8;
     // TODO error checking: currently, we ignore the int return code
     body.call("cuMemcpyAsync",
-              {host_ptr, entry.first, body.imm(type_size_t, size), stream},
+              {host_ptr, entry.first, body.constant(type_size_t, size), stream},
               body.getI32Type());
   }
 
@@ -956,9 +1019,14 @@ struct LowerCommNcclCommUserRankOpToJIT
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
       Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
       Value host_rank_ptr = LLVM::AllocaOp::create(
-          body, loc, type_ptr, type_i32, body.imm(type_i32, 1));
+          body, loc, type_ptr, type_i32, body.constant(type_i32, 1));
       Value host_comm =
-          loadDeviceScalars(body, loc, {{comm, type_ptr}}, stream).front();
+          body.specializeOrFetch(
+                  {{"comm", comm, type_ptr}},
+                  [&](ArrayRef<std::pair<JITOperand, Type>> operands) {
+                    return copyToHostAndSync(body, loc, operands, stream);
+                  })
+              .front();
 
       // TODO error checking: currently, we ignore the int return code
       body.call(function_name, {host_comm, host_rank_ptr}, type_nccl_result);
@@ -968,10 +1036,10 @@ struct LowerCommNcclCommUserRankOpToJIT
       // NOTE: No synchronization needed: an async copy from pageable host
       // memory stages the source before returning, so `host_rank_ptr` may go
       // out of scope.
-      body.call(
-          "cuMemcpyAsync",
-          {rank, host_rank_ptr, body.imm(type_size_t, sizeof(int32_t)), stream},
-          type_i32);
+      body.call("cuMemcpyAsync",
+                {rank, host_rank_ptr,
+                 body.constant(type_size_t, sizeof(int32_t)), stream},
+                type_i32);
     });
 
     rewriter.replaceOp(op, jit.create());
@@ -1003,9 +1071,14 @@ struct LowerCommNcclCommCountOpToJIT
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
       Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
       Value host_count_ptr = LLVM::AllocaOp::create(
-          body, loc, type_ptr, type_i32, body.imm(type_i32, 1));
+          body, loc, type_ptr, type_i32, body.constant(type_i32, 1));
       Value host_comm =
-          loadDeviceScalars(body, loc, {{comm, type_ptr}}, stream).front();
+          body.specializeOrFetch(
+                  {{"comm", comm, type_ptr}},
+                  [&](ArrayRef<std::pair<JITOperand, Type>> operands) {
+                    return copyToHostAndSync(body, loc, operands, stream);
+                  })
+              .front();
 
       // TODO error checking: currently, we ignore the int return code
       body.call(function_name, {host_comm, host_count_ptr}, type_nccl_result);
@@ -1016,8 +1089,8 @@ struct LowerCommNcclCommCountOpToJIT
       // memory stages the source before returning, so `host_count_ptr` may go
       // out of scope.
       body.call("cuMemcpyAsync",
-                {count, host_count_ptr, body.imm(type_size_t, sizeof(int32_t)),
-                 stream},
+                {count, host_count_ptr,
+                 body.constant(type_size_t, sizeof(int32_t)), stream},
                 type_i32);
     });
 
@@ -1071,8 +1144,6 @@ struct LowerCommNcclSendOpToJIT : public OpConversionPattern<comm::NcclSendOp> {
     JITCallOpBuilder jit(rewriter, loc, "enzymexla_jitwrap_" + function_name);
     jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
     JITOperand buffer = jit.in(adaptor.getSendbuff());
-    JITOperand count = jit.constant(type_size_t, type_buffer.getNumElements());
-    JITOperand datatype_operand = jit.constant(type_nccl_datatype, *datatype);
     JITOperand peer = jit.in(adaptor.getPeer());
     JITOperand comm = jit.in(adaptor.getComm());
 
@@ -1080,16 +1151,18 @@ struct LowerCommNcclSendOpToJIT : public OpConversionPattern<comm::NcclSendOp> {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
       Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
-      SmallVector<Value> values =
-          loadDeviceScalars(body, loc,
-                            {{count, type_size_t},
-                             {datatype_operand, type_nccl_datatype},
-                             {peer, type_i32},
-                             {comm, type_ptr}},
-                            stream);
+      Value count =
+          body.constant(type_size_t, type_buffer.getNumElements(), "count");
+      Value datatype_value =
+          body.constant(type_nccl_datatype, *datatype, "datatype");
+      SmallVector<Value> scalars = body.specializeOrFetch(
+          {{"peer", peer, type_i32}, {"comm", comm, type_ptr}},
+          [&](ArrayRef<std::pair<JITOperand, Type>> operands) {
+            return copyToHostAndSync(body, loc, operands, stream);
+          });
       // TODO error checking: currently, we ignore the int return code
       body.call(function_name,
-                {buffer, values[0], values[1], values[2], values[3], stream},
+                {buffer, count, datatype_value, scalars[0], scalars[1], stream},
                 type_nccl_result);
     });
 
@@ -1126,8 +1199,6 @@ struct LowerCommNcclRecvOpToJIT : public OpConversionPattern<comm::NcclRecvOp> {
     JITCallOpBuilder jit(rewriter, loc, "enzymexla_jitwrap_" + function_name);
     jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
     JITOperand buffer = jit.out(type_buffer, 0);
-    JITOperand count = jit.constant(type_size_t, type_buffer.getNumElements());
-    JITOperand datatype_operand = jit.constant(type_nccl_datatype, *datatype);
     JITOperand peer = jit.in(adaptor.getPeer());
     JITOperand comm = jit.in(adaptor.getComm());
 
@@ -1135,16 +1206,18 @@ struct LowerCommNcclRecvOpToJIT : public OpConversionPattern<comm::NcclRecvOp> {
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
       Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
-      SmallVector<Value> values =
-          loadDeviceScalars(body, loc,
-                            {{count, type_size_t},
-                             {datatype_operand, type_nccl_datatype},
-                             {peer, type_i32},
-                             {comm, type_ptr}},
-                            stream);
+      Value count =
+          body.constant(type_size_t, type_buffer.getNumElements(), "count");
+      Value datatype_value =
+          body.constant(type_nccl_datatype, *datatype, "datatype");
+      SmallVector<Value> scalars = body.specializeOrFetch(
+          {{"peer", peer, type_i32}, {"comm", comm, type_ptr}},
+          [&](ArrayRef<std::pair<JITOperand, Type>> operands) {
+            return copyToHostAndSync(body, loc, operands, stream);
+          });
       // TODO error checking: currently, we ignore the int return code
       body.call(function_name,
-                {buffer, values[0], values[1], values[2], values[3], stream},
+                {buffer, count, datatype_value, scalars[0], scalars[1], stream},
                 type_nccl_result);
     });
 
@@ -1183,10 +1256,13 @@ struct LowerCommNcclGroupOpToJIT
     jit.setAttr(kRequireJITOrderingAttrName, rewriter.getUnitAttr());
 
     SmallVector<JITOperand> buffers;
-    // count, datatype, peer and communicator of each member
-    SmallVector<std::pair<JITOperand, Type>> scalars;
+    SmallVector<int64_t> counts;
+    SmallVector<ncclDataType_t> datatypes;
+    // peer and communicator of each member
+    SmallVector<std::tuple<std::string, JITOperand, Type>> peersAndComms;
     DenseMap<Value, JITOperand> recvOperands;
-    for (Operation &member : op.getBody()->without_terminator()) {
+    for (auto [i, member] :
+         llvm::enumerate(op.getBody()->without_terminator())) {
       SmallVector<Value> remapped;
       if (failed(rewriter.getRemappedValues(member.getOperands(), remapped)))
         return rewriter.notifyMatchFailure(
@@ -1203,13 +1279,12 @@ struct LowerCommNcclGroupOpToJIT
       ValueRange peerAndComm = ArrayRef(remapped).take_back(2);
       auto type_buffer = cast<RankedTensorType>(buffer.getType());
       buffers.push_back(recv ? jit.out(type_buffer, 0) : jit.in(remapped[0]));
-      scalars.push_back(
-          {jit.constant(type_size_t, type_buffer.getNumElements()),
-           type_size_t});
-      scalars.push_back(
-          {jit.constant(type_nccl_datatype, *datatype), type_nccl_datatype});
-      scalars.push_back({jit.in(peerAndComm[0]), type_i32});
-      scalars.push_back({jit.in(peerAndComm[1]), type_ptr});
+      counts.push_back(type_buffer.getNumElements());
+      datatypes.push_back(*datatype);
+      peersAndComms.push_back(
+          {std::to_string(i) + ".peer", jit.in(peerAndComm[0]), type_i32});
+      peersAndComms.push_back(
+          {std::to_string(i) + ".comm", jit.in(peerAndComm[1]), type_ptr});
       if (recv)
         recvOperands[buffer] = buffers.back();
     }
@@ -1229,17 +1304,29 @@ struct LowerCommNcclGroupOpToJIT
       // TODO used by FuseJIT, to be removed
       body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
       Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
+      // count and datatype of each member
+      SmallVector<Value> constants;
+      for (size_t i = 0; i < counts.size(); ++i) {
+        std::string prefix = std::to_string(i);
+        constants.push_back(
+            body.constant(type_size_t, counts[i], prefix + ".count"));
+        constants.push_back(body.constant(type_nccl_datatype, datatypes[i],
+                                          prefix + ".datatype"));
+      }
       // this happens before `ncclGroupStart` so the group only contains NCCL
       // calls
-      SmallVector<Value> values = loadDeviceScalars(body, loc, scalars, stream);
+      SmallVector<Value> scalars = body.specializeOrFetch(
+          peersAndComms, [&](ArrayRef<std::pair<JITOperand, Type>> operands) {
+            return copyToHostAndSync(body, loc, operands, stream);
+          });
 
       // TODO error checking: currently, we ignore the int return codes
       body.call("ncclGroupStart", {}, type_nccl_result);
       for (auto [i, member] :
            llvm::enumerate(op.getBody()->without_terminator()))
         body.call(isa<comm::NcclSendOp>(member) ? "ncclSend" : "ncclRecv",
-                  {buffers[i], values[4 * i], values[4 * i + 1],
-                   values[4 * i + 2], values[4 * i + 3], stream},
+                  {buffers[i], constants[2 * i], constants[2 * i + 1],
+                   scalars[2 * i], scalars[2 * i + 1], stream},
                   type_nccl_result);
       body.call("ncclGroupEnd", {}, type_nccl_result);
     });
@@ -1278,27 +1365,28 @@ lowerNcclCollective(Operation *op, Value sendbuff, bool inPlace,
 
   JITOperand send = inPlace ? jit.inout(sendbuff) : jit.in(sendbuff);
   JITOperand recv = inPlace ? send : jit.out(type_buffer, 0);
-  // passed by value, in the order of the NCCL signature
-  SmallVector<std::pair<JITOperand, Type>> scalars;
-  scalars.push_back(
-      {jit.constant(type_size_t, type_buffer.getNumElements()), type_size_t});
-  scalars.push_back(
-      {jit.constant(type_nccl_datatype, *datatype), type_nccl_datatype});
-  if (reduceOp)
-    scalars.push_back(
-        {jit.constant(type_nccl_redop,
-                      convertCommNcclRedOpEnumToNcclRedOp(*reduceOp)),
-         type_nccl_redop});
+  SmallVector<std::tuple<std::string, JITOperand, Type>> scalars;
   if (root)
-    scalars.push_back({jit.in(root), type_i32});
-  scalars.push_back({jit.in(comm), type_ptr});
+    scalars.push_back({"root", jit.in(root), type_i32});
+  scalars.push_back({"comm", jit.in(comm), type_ptr});
 
   jit.body([&](JITCallOpBodyBuilder &body) {
     // TODO used by FuseJIT, to be removed
     body.setWrapperAttr(kCommWrapperAttrName, rewriter.getUnitAttr());
     Value stream = enzymexla::GetStreamOp::create(body, loc, type_ptr);
     SmallVector<JITCallArg> args{send, recv};
-    llvm::append_range(args, loadDeviceScalars(body, loc, scalars, stream));
+    args.push_back(
+        body.constant(type_size_t, type_buffer.getNumElements(), "count"));
+    args.push_back(body.constant(type_nccl_datatype, *datatype, "datatype"));
+    if (reduceOp)
+      args.push_back(body.constant(
+          type_nccl_redop, convertCommNcclRedOpEnumToNcclRedOp(*reduceOp),
+          "redop"));
+    llvm::append_range(
+        args, body.specializeOrFetch(
+                  scalars, [&](ArrayRef<std::pair<JITOperand, Type>> operands) {
+                    return copyToHostAndSync(body, loc, operands, stream);
+                  }));
     args.push_back(stream);
     // TODO error checking: currently, we ignore the int return code
     body.call(functionName, args, type_nccl_result);

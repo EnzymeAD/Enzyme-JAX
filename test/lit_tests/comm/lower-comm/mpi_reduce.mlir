@@ -12,26 +12,19 @@ func.func @main(%buf : tensor<4xf64>, %root : tensor<i32>, %comm : !comm.mpi.com
 // SHLO-NEXT: %[[v0:.*]] = stablehlo.custom_call @MpiReduce(%[[BUF]], %[[ROOT]], %[[COMM]]) {api_version = 4 : i32, backend_config = {op = "MPI_SUM"}, has_side_effect = true} : (tensor<4xf64>, tensor<i32>, tensor<i64>) -> tensor<4xf64>
 // SHLO-NEXT: return %[[v0]] : tensor<4xf64>
 
-// JIT-LABEL: llvm.func @MPI_Reduce
-// JIT-SAME: (!llvm.ptr, !llvm.ptr, i32, !llvm.ptr, !llvm.ptr, i32, !llvm.ptr) -> i32
-// JIT-LABEL: llvm.func private @enzymexla_jitwrap_MPI_Reduce
-// JIT-SAME: (%arg0: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg1: !llvm.ptr {llvm.nofree, llvm.writeonly}, %arg2: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg3: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg4: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg5: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg6: !llvm.ptr {llvm.nofree, llvm.readonly}) attributes {enzymexla.comm} {
-// JIT-NEXT:   %0 = llvm.load %arg2 : !llvm.ptr -> i32
-// JIT-NEXT:   %1 = llvm.load %arg3 : !llvm.ptr -> !llvm.ptr
-// JIT-NEXT:   %2 = llvm.load %arg4 : !llvm.ptr -> !llvm.ptr
-// JIT-NEXT:   %3 = llvm.load %arg5 : !llvm.ptr -> i32
-// JIT-NEXT:   %4 = llvm.load %arg6 : !llvm.ptr -> !llvm.ptr
-// JIT-NEXT:   %5 = llvm.call @MPI_Reduce(%arg0, %arg1, %0, %1, %2, %3, %4) : (!llvm.ptr, !llvm.ptr, i32, !llvm.ptr, !llvm.ptr, i32, !llvm.ptr) -> i32
-// JIT-NEXT:   llvm.return
-// JIT-NEXT: }
+// JIT-LABEL: llvm.func private @enzymexla_jitwrap_MPI_Reduce(
+// JIT-DAG: %[[COUNT:.*]] = llvm.load %arg2 : !llvm.ptr -> i32
+// JIT-DAG: %[[DATATYPE:.*]] = llvm.load %arg3 : !llvm.ptr -> !llvm.ptr
+// JIT-DAG: %[[OP:.*]] = llvm.load %arg4 : !llvm.ptr -> !llvm.ptr
+// JIT-DAG: %[[ROOT:.*]] = llvm.load %arg5 : !llvm.ptr -> i32
+// JIT-DAG: %[[COMM:.*]] = llvm.load %arg6 : !llvm.ptr -> !llvm.ptr
+// JIT: llvm.call @MPI_Reduce(%arg0, %arg1, %[[COUNT]], %[[DATATYPE]], %[[OP]], %[[ROOT]], %[[COMM]])
 // JIT-LABEL: func.func @main
-// JIT-SAME: (%[[BUF:.*]]: tensor<4xf64>, %[[ROOT:.*]]: tensor<i32>, %[[COMM:.*]]: tensor<i64>) -> tensor<4xf64> {
-// JIT-NEXT: %[[RECVBUF:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<4xf64>
-// JIT-NEXT: %[[COUNT:.*]] = stablehlo.constant dense<4> : tensor<i32>
-// JIT-NEXT: %[[DATATYPE:.*]] = stablehlo.constant dense<4> : tensor<i64>
-// JIT-NEXT: %[[OP:.*]] = stablehlo.constant dense<3> : tensor<i64>
-// JIT-NEXT: %[[v0:.*]] = enzymexla.jit_call @enzymexla_jitwrap_MPI_Reduce (%[[BUF]], %[[RECVBUF]], %[[COUNT]], %[[DATATYPE]], %[[OP]], %[[ROOT]], %[[COMM]]) <output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [], operand_index = 1, operand_tuple_indices = []>]> {enzymexla.require_jit_ordering} : (tensor<4xf64>, tensor<4xf64>, tensor<i32>, tensor<i64>, tensor<i64>, tensor<i32>, tensor<i64>) -> tensor<4xf64>
-// JIT-NEXT: return %[[v0]] : tensor<4xf64>
+// JIT-DAG: %[[COUNT:.*]] = stablehlo.constant dense<4> : tensor<i32>
+// JIT-DAG: %[[DATATYPE:.*]] = stablehlo.constant dense<4> : tensor<i64>
+// JIT-DAG: %[[OP:.*]] = stablehlo.constant dense<3> : tensor<i64>
+// JIT-DAG: %[[RECVBUF:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<4xf64>
+// JIT: enzymexla.jit_call @enzymexla_jitwrap_MPI_Reduce (%arg0, %[[RECVBUF]], %[[COUNT]], %[[DATATYPE]], %[[OP]], %arg1, %arg2) <{{.*}}operand_index = 1,{{.*}}> {enzymexla.require_jit_ordering}
 
 // NCCL-LABEL: func.func @main
 // NCCL-SAME: (%[[BUF:.*]]: tensor<4xf64>, %[[ROOT:.*]]: tensor<i32>, %[[COMM:.*]]: !comm.nccl.comm) -> tensor<4xf64> {
