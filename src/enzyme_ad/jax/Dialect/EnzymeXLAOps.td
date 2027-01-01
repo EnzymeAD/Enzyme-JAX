@@ -1082,6 +1082,7 @@ def OrgqrOp : EnzymeXLA_Op<"lapack.orgqr", [Pure]> {
     $input `,` $tau attr-dict `:` functional-type(operands, results)
   }];
 
+  let hasFolder = 1;
   let hasVerifier = 1;
 }
 
@@ -1189,6 +1190,7 @@ def GetriOp : EnzymeXLA_Op<"lapack.getri", [Pure]> {
     $input `,` $ipiv attr-dict `:` functional-type(operands, results)
   }];
 
+  let hasFolder = 1;
   let hasVerifier = 1;
 }
 

@@ -2322,6 +2322,14 @@ void OrmqrOp::getCanonicalizationPatterns(RewritePatternSet &results,
   results.add<RealAdjointToTranspose<OrmqrOp>>(context);
 }
 
+OpFoldResult OrgqrOp::fold(FoldAdaptor adaptor) {
+  // Q has the shape of the input, so it has no elements either
+  if (llvm::is_contained(getInput().getType().getShape(), 0))
+    return getInput();
+
+  return nullptr;
+}
+
 OpFoldResult OrmqrOp::fold(FoldAdaptor adaptor) {
   // A has one column per reflector; without them, Q is the identity
   if (getA().getType().getShape().back() == 0)
@@ -2347,6 +2355,14 @@ OpFoldResult GemqrtOp::fold(FoldAdaptor adaptor) {
   // the product has no elements if C is empty
   if (llvm::is_contained(getC().getType().getShape(), 0))
     return getC();
+
+  return nullptr;
+}
+
+OpFoldResult GetriOp::fold(FoldAdaptor adaptor) {
+  // the inverse of an empty matrix is empty
+  if (llvm::is_contained(getInput().getType().getShape(), 0))
+    return getInput();
 
   return nullptr;
 }
