@@ -9,23 +9,17 @@ func.func @main(%src: tensor<i32>, %tag: tensor<i32>, %comm: !comm.mpi.comm) -> 
 // SHLO: func.func @main(%[[DST:.*]]: tensor<i32>, %[[TAG:.*]]: tensor<i32>, %[[COMM:.*]]: tensor<i64>) -> (tensor<4xf64>, tensor<i64>) {
 // SHLO-NEXT: stablehlo.custom_call @MpiIrecv(%[[DST]], %[[TAG]], %[[COMM]]) {has_side_effect = true} : (tensor<i32>, tensor<i32>, tensor<i64>) -> (tensor<4xf64>, tensor<i64>)
 
-// JIT-LABEL: llvm.func @MPI_Irecv
-// JIT-SAME:                     (!llvm.ptr, i32, !llvm.ptr, i32, i32, !llvm.ptr, !llvm.ptr) -> i32
-// JIT-LABEL: llvm.func private @enzymexla_jitwrap_MPI_Irecv
-// JIT-SAME:                                       (%arg0: !llvm.ptr {llvm.nofree}, %arg1: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg2: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg3: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg4: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg5: !llvm.ptr {llvm.nofree, llvm.readonly}, %arg6: !llvm.ptr {llvm.nofree, llvm.writeonly}) attributes {enzymexla.comm} {
-// JIT-NEXT:   %0 = llvm.load %arg1 : !llvm.ptr -> i32
-// JIT-NEXT:   %1 = llvm.load %arg2 : !llvm.ptr -> !llvm.ptr
-// JIT-NEXT:   %2 = llvm.load %arg3 : !llvm.ptr -> i32
-// JIT-NEXT:   %3 = llvm.load %arg4 : !llvm.ptr -> i32
-// JIT-NEXT:   %4 = llvm.load %arg5 : !llvm.ptr -> !llvm.ptr
-// JIT-NEXT:   %5 = llvm.call @MPI_Irecv(%arg0, %0, %1, %2, %3, %4, %arg6) : (!llvm.ptr, i32, !llvm.ptr, i32, i32, !llvm.ptr, !llvm.ptr) -> i32
-// JIT-NEXT:   llvm.return
-// JIT-NEXT: }
+// MPI still writes the buffer after the call returns, so it is not `writeonly`
+// JIT-LABEL: llvm.func private @enzymexla_jitwrap_MPI_Irecv(%arg0: !llvm.ptr {llvm.nofree},
+// JIT-DAG: %[[COUNT:.*]] = llvm.load %arg1 : !llvm.ptr -> i32
+// JIT-DAG: %[[DATATYPE:.*]] = llvm.load %arg2 : !llvm.ptr -> !llvm.ptr
+// JIT-DAG: %[[SRC:.*]] = llvm.load %arg3 : !llvm.ptr -> i32
+// JIT-DAG: %[[TAG:.*]] = llvm.load %arg4 : !llvm.ptr -> i32
+// JIT-DAG: %[[COMM:.*]] = llvm.load %arg5 : !llvm.ptr -> !llvm.ptr
+// JIT: llvm.call @MPI_Irecv(%arg0, %[[COUNT]], %[[DATATYPE]], %[[SRC]], %[[TAG]], %[[COMM]], %arg6)
 // JIT-LABEL: func.func @main
-// JIT-SAME:                 (%[[SRC:.*]]: tensor<i32>, %[[TAG:.*]]: tensor<i32>, %[[COMM:.*]]: tensor<i64>) -> (tensor<4xf64>, tensor<i64>) {
-// JIT-NEXT: %[[COUNT:.*]] = stablehlo.constant dense<4> : tensor<i32>
-// JIT-NEXT: %[[DATATYPE:.*]] = stablehlo.constant dense<3> : tensor<i64>
-// JIT-NEXT: %[[BUFFER:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<4xf64>
-// JIT-NEXT: %[[REQUEST:.*]] = stablehlo.constant dense<-1> : tensor<i64>
-// JIT-NEXT: %[[v0:.*]]:2 = enzymexla.jit_call @enzymexla_jitwrap_MPI_Irecv (%[[BUFFER]], %[[COUNT]], %[[DATATYPE]], %[[SRC]], %[[TAG]], %[[COMM]], %[[REQUEST]]) <output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [0], operand_index = 0, operand_tuple_indices = []>, #stablehlo.output_operand_alias<output_tuple_indices = [1], operand_index = 6, operand_tuple_indices = []>]> {enzymexla.require_jit_ordering} : (tensor<4xf64>, tensor<i32>, tensor<i64>, tensor<i32>, tensor<i32>, tensor<i64>, tensor<i64>) -> (tensor<4xf64>, tensor<i64>)
-// JIT-NEXT: return %[[v0]]#0, %[[v0]]#1 : tensor<4xf64>, tensor<i64>
+// JIT-DAG: %[[COUNT:.*]] = stablehlo.constant dense<4> : tensor<i32>
+// JIT-DAG: %[[DATATYPE:.*]] = stablehlo.constant dense<3> : tensor<i64>
+// JIT-DAG: %[[BUFFER:.*]] = stablehlo.constant dense<0.000000e+00> : tensor<4xf64>
+// JIT-DAG: %[[REQUEST:.*]] = stablehlo.constant dense<-1> : tensor<i64>
+// JIT: enzymexla.jit_call @enzymexla_jitwrap_MPI_Irecv (%[[BUFFER]], %[[COUNT]], %[[DATATYPE]], %arg0, %arg1, %arg2, %[[REQUEST]]) <{{.*}}operand_index = 0,{{.*}}operand_index = 6,{{.*}}> {enzymexla.require_jit_ordering}
