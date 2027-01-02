@@ -27403,6 +27403,125 @@ struct ConcatToOneDimDUS final
   }
 };
 
+// Updates of one tensor that write the same window in every dimension but
+// one, along which they are adjacent:
+//   dus(dus(x, u1, s1), u2, s2)
+// Together they are one update of `x` by their concatenation.
+struct AdjacentUpdates {
+  // The tensor that is updated.
+  Value operand;
+  // The dimension along which the updates are adjacent.
+  int64_t dim = -1;
+  // Where the first of them starts.
+  SmallVector<int64_t> starts;
+  // The updates, by where they start along `dim`.
+  SmallVector<Value> updates;
+};
+
+// Whether `last` ends a chain of such updates in the body of `whileOp`, which
+// goes down to a tensor that is not itself an update in that body.
+static bool matchAdjacentUpdates(stablehlo::DynamicUpdateSliceOp last,
+                                 stablehlo::WhileOp whileOp,
+                                 AdjacentUpdates &adjacent) {
+  SmallVector<stablehlo::DynamicUpdateSliceOp> chain = {last};
+  while (auto inner = chain.back()
+                          .getOperand()
+                          .getDefiningOp<stablehlo::DynamicUpdateSliceOp>()) {
+    if (definedOutside(inner.getResult(), whileOp))
+      break;
+    chain.push_back(inner);
+  }
+  if (chain.size() < 2)
+    return false;
+
+  auto type = cast<RankedTensorType>(last.getType());
+  if (!type.hasStaticShape())
+    return false;
+  size_t rank = type.getRank();
+
+  // Where each update starts and how much it writes. Start indices outside
+  // of the tensor would be clamped.
+  SmallVector<SmallVector<int64_t>> starts;
+  SmallVector<ArrayRef<int64_t>> sizes;
+  for (stablehlo::DynamicUpdateSliceOp DUS : chain) {
+    auto updateType = cast<RankedTensorType>(DUS.getUpdate().getType());
+    if (!updateType.hasStaticShape())
+      return false;
+    sizes.push_back(updateType.getShape());
+    SmallVector<int64_t> &updateStarts = starts.emplace_back();
+    for (size_t d = 0; d < rank; d++) {
+      DenseIntElementsAttr attr;
+      if (!matchPattern(DUS.getStartIndices()[d], m_Constant(&attr)) ||
+          attr.getNumElements() != 1)
+        return false;
+      int64_t start = (*attr.begin()).getSExtValue();
+      if (start < 0 || start + sizes.back()[d] > type.getDimSize(d))
+        return false;
+      updateStarts.push_back(start);
+    }
+  }
+
+  // The one dimension in which the updates do not write the same window.
+  int64_t dim = -1;
+  for (size_t d = 0; d < rank; d++) {
+    bool same = true;
+    for (size_t i = 1; i < chain.size(); i++)
+      if (starts[i][d] != starts[0][d] || sizes[i][d] != sizes[0][d])
+        same = false;
+    if (same)
+      continue;
+    if (dim != -1)
+      return false;
+    dim = d;
+  }
+  if (dim == -1)
+    return false;
+
+  // By where they start along it, each update ends where the next one starts.
+  SmallVector<std::pair<int64_t, size_t>> order;
+  for (size_t i = 0; i < chain.size(); i++)
+    order.push_back({starts[i][dim], i});
+  llvm::sort(order);
+  for (size_t k = 0; k + 1 < order.size(); k++)
+    if (order[k].first + sizes[order[k].second][dim] != order[k + 1].first)
+      return false;
+
+  adjacent.operand = chain.back().getOperand();
+  adjacent.dim = dim;
+  adjacent.starts = starts[order[0].second];
+  for (std::pair<int64_t, size_t> update : order)
+    adjacent.updates.push_back(chain[update.second].getUpdate());
+  return true;
+}
+
+// Replaces `last`, the last of the updates of `adjacent`, by the one update
+// they are together. Its start indices are created where the rewriter is.
+static stablehlo::DynamicUpdateSliceOp
+mergeAdjacentUpdates(PatternRewriter &rewriter,
+                     stablehlo::DynamicUpdateSliceOp last,
+                     const AdjacentUpdates &adjacent) {
+  SmallVector<Value> starts;
+  for (size_t d = 0; d < adjacent.starts.size(); d++) {
+    Type type = last.getStartIndices()[d].getType();
+    starts.push_back(stablehlo::ConstantOp::create(
+        rewriter, last.getLoc(), type,
+        cast<ElementsAttr>(makeAttr(type, adjacent.starts[d]))));
+  }
+
+  auto shard = sdy::getShardingPerValue(last);
+  rewriter.setInsertionPoint(last);
+  auto concat = stablehlo::ConcatenateOp::create(
+      rewriter, last.getLoc(), adjacent.updates, adjacent.dim);
+  auto dus = stablehlo::DynamicUpdateSliceOp::create(
+      rewriter, last.getLoc(), adjacent.operand, concat, starts);
+  if (shard) {
+    sdy::setShardings(concat, shard);
+    sdy::setShardings(dus, shard);
+  }
+  rewriter.replaceOp(last, dus);
+  return dus;
+}
+
 struct WhileDUS : public CheckedOpRewritePattern<stablehlo::WhileOp, WhileDUS> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
 
@@ -27426,9 +27545,13 @@ struct WhileDUS : public CheckedOpRewritePattern<stablehlo::WhileOp, WhileDUS> {
     for (unsigned idx = 0; idx < yieldOp.getNumOperands(); ++idx) {
 
       Value DUSOperand = nullptr;
+      auto DUS = yieldOp.getOperand(idx)
+                     .getDefiningOp<stablehlo::DynamicUpdateSliceOp>();
+      AdjacentUpdates adjacent;
 
-      if (auto DUS = yieldOp.getOperand(idx)
-                         .getDefiningOp<stablehlo::DynamicUpdateSliceOp>()) {
+      if (DUS && matchAdjacentUpdates(DUS, whileOp, adjacent)) {
+        DUSOperand = adjacent.operand;
+      } else if (DUS) {
         DUSOperand = DUS.getOperand();
 
         bool legal = true;
@@ -27469,9 +27592,6 @@ struct WhileDUS : public CheckedOpRewritePattern<stablehlo::WhileOp, WhileDUS> {
         continue;
       }
 
-      auto DUS = yieldOp.getOperand(idx)
-                     .getDefiningOp<stablehlo::DynamicUpdateSliceOp>();
-
       if (!DUS) {
         mlir::OpBuilder::InsertionGuard guard(rewriter);
         auto concat =
@@ -27483,6 +27603,9 @@ struct WhileDUS : public CheckedOpRewritePattern<stablehlo::WhileOp, WhileDUS> {
           (void)idx;
           assert(definedOutside(idx, whileOp));
         }
+      } else if (adjacent.operand) {
+        mlir::OpBuilder::InsertionGuard guard(rewriter);
+        DUS = mergeAdjacentUpdates(rewriter, DUS, adjacent);
       }
 
       candidates.emplace_back(DUSCandidate{idx, DUS, whileOp.getOperands()[idx],
