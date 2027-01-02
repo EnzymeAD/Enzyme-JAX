@@ -185,26 +185,37 @@ struct SVDFactorizationOpLowering
   }
 };
 
-struct EighOpLowering : public OpRewritePattern<enzymexla::EighOp> {
+struct EigOpLowering : public OpRewritePattern<enzymexla::EigOp> {
   using OpRewritePattern::OpRewritePattern;
 
-  LogicalResult matchAndRewrite(enzymexla::EighOp op,
+  LogicalResult matchAndRewrite(enzymexla::EigOp op,
                                 PatternRewriter &rewriter) const override {
-    bool computeEigenvectors =
-        op.getComputeEigenvectors() && !op.getEigenvectors().use_empty();
-
-    if (isa<ComplexType>(op.getInput().getType().getElementType())) {
-      auto heevdOp = enzymexla::HeevdOp::create(
-          rewriter, op.getLoc(), op->getResultTypes(), op.getInput(),
-          op.getUplo(), computeEigenvectors);
-      rewriter.replaceOp(op, heevdOp);
+    if (!op.getHermitian()) {
+      rewriter.replaceOpWithNewOp<enzymexla::GeevOp>(
+          op, op->getResultTypes(), op.getInput(),
+          /*compute_left_eigenvectors=*/true,
+          /*compute_right_eigenvectors=*/true);
       return success();
     }
 
-    auto syevdOp = enzymexla::SyevdOp::create(
-        rewriter, op.getLoc(), op->getResultTypes(), op.getInput(),
-        op.getUplo(), computeEigenvectors);
-    rewriter.replaceOp(op, syevdOp);
+    auto uplo = op.getUplo().value_or(enzymexla::LapackUplo::F);
+    SmallVector<Type> resultTypes = {op.getEigenvalues().getType(),
+                                     op.getRightEigenvectors().getType(),
+                                     op.getInfo().getType()};
+    Operation *evdOp;
+    if (isa<ComplexType>(op.getInput().getType().getElementType()))
+      evdOp = enzymexla::HeevdOp::create(rewriter, op.getLoc(), resultTypes,
+                                         op.getInput(), uplo,
+                                         /*compute_eigenvectors=*/true);
+    else
+      evdOp = enzymexla::SyevdOp::create(rewriter, op.getLoc(), resultTypes,
+                                         op.getInput(), uplo,
+                                         /*compute_eigenvectors=*/true);
+
+    // the left and right eigenvectors of a Hermitian matrix are the same
+    rewriter.replaceOp(op,
+                       ValueRange{evdOp->getResult(0), evdOp->getResult(1),
+                                  evdOp->getResult(1), evdOp->getResult(2)});
     return success();
   }
 };
@@ -225,7 +236,7 @@ struct TridiagonalSolveOpLowering
 
 static WalkResult checkLinalgOp(Operation *op) {
   if (isa<enzymexla::LUFactorizationOp, enzymexla::QRFactorizationOp,
-          enzymexla::SVDFactorizationOp, enzymexla::EighOp,
+          enzymexla::SVDFactorizationOp, enzymexla::EigOp,
           enzymexla::TridiagonalSolveOp>(op))
     return WalkResult::interrupt();
   return WalkResult::advance();
@@ -247,7 +258,7 @@ struct LowerEnzymeXLALinalgPass
     RewritePatternSet patterns(context);
 
     patterns.add<LUFactorizationOpLowering, QRFactorizationOpLowering,
-                 EighOpLowering, TridiagonalSolveOpLowering>(context);
+                 EigOpLowering, TridiagonalSolveOpLowering>(context);
     patterns.add<SVDFactorizationOpLowering>(backend, context);
 
     GreedyRewriteConfig config;
@@ -260,7 +271,7 @@ struct LowerEnzymeXLALinalgPass
     // Verify that all illegal ops have been lowered
     auto walkResult = getOperation()->walk([&](Operation *op) {
       if (isa<enzymexla::LUFactorizationOp, enzymexla::QRFactorizationOp,
-              enzymexla::SVDFactorizationOp, enzymexla::EighOp,
+              enzymexla::SVDFactorizationOp, enzymexla::EigOp,
               enzymexla::TridiagonalSolveOp>(op)) {
         op->emitError("Failed to lower enzymexla linalg operation");
         return WalkResult::interrupt();
