@@ -551,6 +551,24 @@ func.func @negative_no_index_components(%x: tensor<3xf32>) -> tensor<1x3xf32> {
 // CHECK-LABEL: func.func @negative_no_index_components(
 // CHECK: stablehlo.gather
 
+// Sibling gathers sharing one evaluated start-indices value, plus a gather
+// referencing a shared index value as both operand and start indices.
+func.func @shared_sibling_indices(%x: tensor<6xf32>, %y: tensor<6xf32>) -> (tensor<4xf32>, tensor<4xf32>, tensor<4xi64>, tensor<4xi64>) {
+  %base = stablehlo.constant dense<[4, 5, 0, 1]> : tensor<4xi64>
+  %zero = stablehlo.constant dense<0> : tensor<4xi64>
+  %idx = stablehlo.add %base, %zero : tensor<4xi64>
+  %g0 = "stablehlo.gather"(%x, %idx) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, slice_sizes = array<i64: 1>}> : (tensor<6xf32>, tensor<4xi64>) -> tensor<4xf32>
+  %g1 = "stablehlo.gather"(%y, %idx) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, slice_sizes = array<i64: 1>}> : (tensor<6xf32>, tensor<4xi64>) -> tensor<4xf32>
+  %self_base = stablehlo.constant dense<[2, 3, 0, 1]> : tensor<4xi64>
+  %self_idx = stablehlo.add %self_base, %zero : tensor<4xi64>
+  %g2 = "stablehlo.gather"(%self_idx, %self_idx) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, slice_sizes = array<i64: 1>}> : (tensor<4xi64>, tensor<4xi64>) -> tensor<4xi64>
+  %g3 = "stablehlo.gather"(%self_base, %self_idx) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, slice_sizes = array<i64: 1>}> : (tensor<4xi64>, tensor<4xi64>) -> tensor<4xi64>
+  return %g0, %g1, %g2, %g3 : tensor<4xf32>, tensor<4xf32>, tensor<4xi64>, tensor<4xi64>
+}
+// CHECK-LABEL: func.func @shared_sibling_indices(
+// CHECK-NOT: stablehlo.gather
+// CHECK: return
+
 // Each operand holds 0, 1, 2, ... in row-major order.
 func.func @main() {
   %f480 = stablehlo.iota dim = 0 : tensor<480xf32>
@@ -668,5 +686,14 @@ func.func @main() {
   %u13 = stablehlo.constant dense<[10.0, 11.0, 12.0, 13.0, 14.0, 15.0]> : tensor<6xf32>
   %r13 = func.call @gather_of_scatter(%x13, %u13) : (tensor<6xf32>, tensor<6xf32>) -> tensor<6xf32>
   "check.expect_eq"(%r13, %u13) : (tensor<6xf32>, tensor<6xf32>) -> ()
+
+  %s:4 = func.call @shared_sibling_indices(%x13, %u13) : (tensor<6xf32>, tensor<6xf32>) -> (tensor<4xf32>, tensor<4xf32>, tensor<4xi64>, tensor<4xi64>)
+  %es0 = stablehlo.constant dense<[4.0, 5.0, 0.0, 1.0]> : tensor<4xf32>
+  %es1 = stablehlo.constant dense<[14.0, 15.0, 10.0, 11.0]> : tensor<4xf32>
+  %es2 = stablehlo.constant dense<[0, 1, 2, 3]> : tensor<4xi64>
+  "check.expect_eq"(%s#0, %es0) : (tensor<4xf32>, tensor<4xf32>) -> ()
+  "check.expect_eq"(%s#1, %es1) : (tensor<4xf32>, tensor<4xf32>) -> ()
+  "check.expect_eq"(%s#2, %es2) : (tensor<4xi64>, tensor<4xi64>) -> ()
+  "check.expect_eq"(%s#3, %es2) : (tensor<4xi64>, tensor<4xi64>) -> ()
   return
 }

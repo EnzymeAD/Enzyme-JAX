@@ -2170,8 +2170,60 @@ evaluateIntegerConstantImpl(Value v, int64_t maxElements, bool iotas,
       .first->second;
 }
 
+static bool canEvaluateIntegerConstantImpl(Value v, int64_t maxElements,
+                                           bool iotas, DenseSet<Value> &visited,
+                                           unsigned depth) {
+  auto ty = dyn_cast<RankedTensorType>(v.getType());
+  if (!ty || !ty.hasStaticShape() || !isa<IntegerType>(ty.getElementType()) ||
+      depth > 32)
+    return false;
+  if (visited.contains(v))
+    return true;
+  Operation *op = v.getDefiningOp();
+  if (!op || op->getNumResults() != 1)
+    return false;
+  DenseElementsAttr attr;
+  if (matchPattern(v, m_Constant(&attr))) {
+    if (!attr.isSplat() && ty.getNumElements() > maxElements)
+      return false;
+    visited.insert(v);
+    return true;
+  }
+  if (isa<stablehlo::IotaOp>(op)) {
+    if (!iotas || ty.getNumElements() > maxElements)
+      return false;
+    visited.insert(v);
+    return true;
+  }
+  if (auto bitcast = dyn_cast<stablehlo::BitcastConvertOp>(op)) {
+    auto fromTy = dyn_cast<RankedTensorType>(bitcast.getOperand().getType());
+    if (!fromTy || fromTy.getShape() != ty.getShape())
+      return false;
+    auto fromElem = dyn_cast<IntegerType>(fromTy.getElementType());
+    if (!fromElem || fromElem.getWidth() != ty.getElementTypeBitWidth())
+      return false;
+    if (!canEvaluateIntegerConstantImpl(bitcast.getOperand(), maxElements,
+                                        iotas, visited, depth + 1))
+      return false;
+    visited.insert(v);
+    return true;
+  }
+  if (!isEvaluatedElementwise(op) && !isEvaluatedMovement(op) &&
+      !isa<stablehlo::ConcatenateOp, stablehlo::PadOp>(op))
+    return false;
+  for (Value operand : op->getOperands())
+    if (!canEvaluateIntegerConstantImpl(operand, maxElements, iotas, visited,
+                                        depth + 1))
+      return false;
+  visited.insert(v);
+  return true;
+}
+
 std::optional<DenseElementsAttr>
 evaluateIntegerConstant(Value v, int64_t maxElements, bool iotas) {
+  DenseSet<Value> visited;
+  if (!canEvaluateIntegerConstantImpl(v, maxElements, iotas, visited, 0))
+    return std::nullopt;
   DenseMap<Value, EvaluatedConstant> memo;
   auto value = evaluateIntegerConstantImpl(v, maxElements, iotas, memo, 0);
   if (!value)
