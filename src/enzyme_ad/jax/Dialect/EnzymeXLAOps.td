@@ -997,31 +997,47 @@ def SVDFactorizationOp : EnzymeXLA_Op<"linalg.svd", [Pure]> {
   let hasCanonicalizer = 1;
 }
 
-def EighOp : EnzymeXLA_Op<"linalg.eigh", [Pure, AllTypesMatch<["input", "eigenvectors"]>]> {
-  let summary = "Eigendecomposition of a symmetric (Hermitian if complex) matrix.";
+def EigOp : EnzymeXLA_Op<"linalg.eig", [Pure, AllTypesMatch<["left_eigenvectors", "right_eigenvectors"]>]> {
+  let summary = "Eigendecomposition of a square matrix.";
 
   let description = [{
-    This operation decomposes a symmetric (Hermitian if complex) matrix A of
-    shape [..., n, n] as A = V * diag(W) * V^H, where the eigenvalues W are
-    real.
+    This operation computes the eigenvalues W, the left eigenvectors U and the
+    right eigenvectors V of a square matrix A of shape [..., n, n], such that
+    U^H * A = diag(W) * U^H and A * V = V * diag(W).
 
-    `eigenvalues` has shape [..., n], in ascending order. The columns of
-    `eigenvectors` are the orthonormal eigenvectors; its contents are
-    unspecified if `compute_eigenvectors` is false. `info` has shape [...] and
-    is non-zero for the matrices whose decomposition failed.
+    `hermitian` states that A is Hermitian, or symmetric if A is real. The
+    results are unspecified if that is not the case. It determines the element
+    types of the results:
 
-    Only the triangle of `input` selected by `uplo` is read.
+    - If set, `eigenvalues` is real and the eigenvectors have the element type
+      of `input`. The eigenvalues are in ascending order, the eigenvectors are
+      orthonormal and U = V, such that A = V * diag(W) * V^H.
+    - Otherwise, all of them are complex, because a real matrix can have complex
+      eigenvalues. The eigenvalues are in no particular order and the
+      eigenvectors have unit norm.
+
+    `uplo` is only valid if `hermitian` is set. `U` or `L` selects the triangle
+    of `input` that defines A; the other triangle is not read and can hold any
+    values. If it is `F` or not set, `input` must hold all of A.
+
+    `eigenvalues` has shape [..., n]. The columns of `left_eigenvectors` and
+    `right_eigenvectors` are the eigenvectors. `info` has shape [...] and is
+    non-zero for the matrices whose decomposition failed.
+
+    WARNING If `hermitian` is not set, `left_eigenvectors` can be inaccurate on
+    CUDA, where they are computed by inverting V. See `enzymexla.lapack.geev`.
   }];
 
   let arguments = (ins
     EnzymeXLA_FpOrComplexMatrix:$input,
-    EnzymeXLA_LapackUploAttr:$uplo,
-    DefaultValuedAttr<BoolAttr, "true">:$compute_eigenvectors
+    UnitAttr:$hermitian,
+    OptionalAttr<EnzymeXLA_LapackUploAttr>:$uplo
   );
 
   let results = (outs
-    HLO_FpTensor:$eigenvalues,
-    EnzymeXLA_FpOrComplexMatrix:$eigenvectors,
+    HLO_FpOrComplexTensor:$eigenvalues,
+    EnzymeXLA_FpOrComplexMatrix:$left_eigenvectors,
+    EnzymeXLA_FpOrComplexMatrix:$right_eigenvectors,
     HLO_IntTensor:$info
   );
 
@@ -1030,6 +1046,7 @@ def EighOp : EnzymeXLA_Op<"linalg.eigh", [Pure, AllTypesMatch<["input", "eigenve
   }];
 
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 def GeqrfOp : EnzymeXLA_Op<"lapack.geqrf", [Pure]> {
@@ -1380,6 +1397,61 @@ def PotrfOp : EnzymeXLA_Op<"lapack.potrf", [Pure]> {
   let hasVerifier = 1;
 }
 
+def GeevOp : EnzymeXLA_Op<"lapack.geev", [Pure, AllTypesMatch<["left_eigenvectors", "right_eigenvectors"]>]> {
+  let summary = "Eigendecomposition of a general matrix.";
+
+  let description = [{
+    This operation is modeled after LAPACK's *GEEV routines. It computes the
+    eigenvalues W, the left eigenvectors U and the right eigenvectors V of a
+    square matrix A of shape [..., n, n], such that U^H * A = diag(W) * U^H and
+    A * V = V * diag(W).
+
+    The results are complex for any A. For a real A, LAPACK returns the real and
+    imaginary parts of the eigenvalues separately and packs each conjugate pair
+    of eigenvectors into two real columns; this operation returns them unpacked.
+
+    `eigenvalues` has shape [..., n], in no particular order. The columns of
+    `left_eigenvectors` and `right_eigenvectors` are the eigenvectors, with unit
+    norm; their contents are unspecified if `compute_left_eigenvectors` or
+    `compute_right_eigenvectors`, respectively, is false. `info` has shape [...]
+    and is non-zero for the matrices whose decomposition failed.
+
+    **Numerical accuracy of the left eigenvectors on CUDA:** cuSOLVER only
+    computes V, so this operation is lowered to U = inv(V)^H, with the columns
+    scaled to unit norm. This is a possible source of numerical errors:
+
+    - The error in U grows with the condition number of V, which is large if A
+      is far from normal or has close eigenvalues.
+    - If A is defective, V is singular up to rounding and U can lose most of its
+      accuracy.
+    - `info` does not report this loss of accuracy.
+
+    If this matters, compute the right eigenvectors of A^H instead, which are
+    the left eigenvectors of A. Their eigenvalues are conj(W), but can be in a
+    different order. The other results, and the CPU backend, are not affected.
+  }];
+
+  let arguments = (ins
+    EnzymeXLA_FpOrComplexMatrix:$input,
+    DefaultValuedAttr<BoolAttr, "true">:$compute_left_eigenvectors,
+    DefaultValuedAttr<BoolAttr, "true">:$compute_right_eigenvectors
+  );
+
+  let results = (outs
+    HLO_ComplexTensor:$eigenvalues,
+    HLO_ComplexTensor:$left_eigenvectors,
+    HLO_ComplexTensor:$right_eigenvectors,
+    HLO_IntTensor:$info
+  );
+
+  let assemblyFormat = [{
+    $input prop-dict attr-dict `:` functional-type($input, results)
+  }];
+
+  let hasVerifier = 1;
+  let hasCanonicalizer = 1;
+}
+
 def SyevdOp : EnzymeXLA_Op<"lapack.syevd", [Pure, AllTypesMatch<["input", "eigenvectors"]>,
                                             AllElementTypesMatch<["input", "eigenvalues"]>]> {
   let summary = "Eigendecomposition of a real symmetric matrix using divide and conquer.";
@@ -1413,6 +1485,7 @@ def SyevdOp : EnzymeXLA_Op<"lapack.syevd", [Pure, AllTypesMatch<["input", "eigen
   }];
 
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 def HeevdOp : EnzymeXLA_Op<"lapack.heevd", [Pure, AllTypesMatch<["input", "eigenvectors"]>]> {
@@ -1441,6 +1514,7 @@ def HeevdOp : EnzymeXLA_Op<"lapack.heevd", [Pure, AllTypesMatch<["input", "eigen
   }];
 
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 // Special Functions - Bessel Functions

@@ -23,12 +23,13 @@ def EnzymeXLA_Dialect : Dialect {
   let useDefaultAttributePrinterParser = 1;
   // let useDefaultTypePrinterParser = 1;
   // Canonicalization patterns on these ops build memref views, arith
-  // selects and scf/affine ifs, so those dialects must be loaded
-  // wherever enzymexla is.
+  // selects, scf/affine ifs and stablehlo converts, so those dialects
+  // must be loaded wherever enzymexla is.
   let dependentDialects = ["mlir::gpu::GPUDialect",
                            "mlir::memref::MemRefDialect",
                            "mlir::arith::ArithDialect", "mlir::scf::SCFDialect",
-                           "mlir::affine::AffineDialect"];
+                           "mlir::affine::AffineDialect",
+                           "mlir::stablehlo::StablehloDialect"];
   let extraClassDeclaration = [{
     static constexpr ::llvm::StringLiteral getParallelAttrName() {
       return "enzymexla.parallel";

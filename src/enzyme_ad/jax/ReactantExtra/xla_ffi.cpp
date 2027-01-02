@@ -6,6 +6,7 @@
 #include "xla/ffi/ffi_api.h"
 
 #if defined(REACTANT_CUDA)
+#include "jaxlib/gpu/solver_kernels_ffi.h"
 #include "third_party/gpus/cuda/include/cuda_runtime_api.h"
 #endif
 
@@ -244,6 +245,13 @@ void registerReactantXLAInternalFFI() {
   XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(),
                            "reactant_julia_cuda_data_callback", "CUDA",
                            juliaDataCallbackHandlerCUDA);
+
+#if JAX_GPU_HAVE_SOLVER_GEEV
+  // @jax//jaxlib/cuda:cuda_gpu_kernels registers the other solvers, but not
+  // this one.
+  XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(), "cusolver_geev_ffi",
+                           "CUDA", ::jax::cuda::GeevFfi);
+#endif
 #endif
 #if defined(REACTANT_ROCM)
   XLA_FFI_REGISTER_HANDLER(xla::ffi::GetXlaFfiApi(),

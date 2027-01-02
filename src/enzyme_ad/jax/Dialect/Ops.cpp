@@ -1910,22 +1910,38 @@ LogicalResult SVDFactorizationOp::verify() {
   return success();
 }
 
-LogicalResult EighOp::verify() {
+LogicalResult EigOp::verify() {
   auto inputType = getInput().getType();
   auto shape = inputType.getShape();
 
   if (shape.size() < 2 || shape[shape.size() - 1] != shape[shape.size() - 2])
     return emitOpError("requires the input to be a (batch of) square matrices");
 
-  // eigenvalues are real, also for complex matrices
-  auto realType = inputType.getElementType();
-  if (auto complexType = dyn_cast<ComplexType>(realType))
-    realType = complexType.getElementType();
+  if (getUplo() && !getHermitian())
+    return emitOpError("requires `hermitian` to be set if `uplo` is");
 
-  if (getEigenvalues().getType() !=
-      RankedTensorType::get(shape.drop_back(), realType))
-    return emitOpError("requires the eigenvalues to have the real element type "
-                       "and the leading ndim-1 dimensions of the input");
+  Type eigenvectorsElementType = inputType.getElementType();
+  Type eigenvaluesElementType = eigenvectorsElementType;
+  auto complexType = dyn_cast<ComplexType>(eigenvectorsElementType);
+  if (getHermitian()) {
+    if (complexType)
+      eigenvaluesElementType = complexType.getElementType();
+  } else if (!complexType) {
+    // a real matrix can have complex eigenvalues
+    eigenvectorsElementType = ComplexType::get(eigenvectorsElementType);
+    eigenvaluesElementType = eigenvectorsElementType;
+  }
+
+  auto eigenvaluesType =
+      RankedTensorType::get(shape.drop_back(), eigenvaluesElementType);
+  if (getEigenvalues().getType() != eigenvaluesType)
+    return emitOpError("requires the eigenvalues to have type ")
+           << eigenvaluesType;
+
+  auto eigenvectorsType = RankedTensorType::get(shape, eigenvectorsElementType);
+  if (getRightEigenvectors().getType() != eigenvectorsType)
+    return emitOpError("requires the eigenvectors to have type ")
+           << eigenvectorsType;
 
   if (getInfo().getType().getShape() != shape.drop_back(2))
     return emitOpError(
@@ -2241,6 +2257,36 @@ LogicalResult PotrfOp::verify() {
   return success();
 }
 
+LogicalResult GeevOp::verify() {
+  auto inputType = getInput().getType();
+  auto shape = inputType.getShape();
+
+  if (shape.size() < 2 || shape[shape.size() - 1] != shape[shape.size() - 2])
+    return emitOpError("requires the input to be a (batch of) square matrices");
+
+  // a real matrix can have complex eigenvalues
+  auto elementType = inputType.getElementType();
+  auto complexType = dyn_cast<ComplexType>(elementType);
+  if (!complexType)
+    complexType = ComplexType::get(elementType);
+
+  if (getEigenvalues().getType() !=
+      RankedTensorType::get(shape.drop_back(), complexType))
+    return emitOpError("requires the eigenvalues to have the complex element "
+                       "type and the leading ndim-1 dimensions of the input");
+
+  if (getRightEigenvectors().getType() !=
+      RankedTensorType::get(shape, complexType))
+    return emitOpError("requires the eigenvectors to have the complex element "
+                       "type and the shape of the input");
+
+  if (getInfo().getType().getShape() != shape.drop_back(2))
+    return emitOpError(
+        "requires `info` to have the batch dimensions of the input");
+
+  return success();
+}
+
 LogicalResult SyevdOp::verify() {
   auto shape = getInput().getType().getShape();
 
@@ -2433,6 +2479,127 @@ struct SkipUnusedSingularVectors : public OpRewritePattern<OpTy> {
   }
 };
 
+/// Sets `hermitian` if the input is real and guaranteed to be symmetric, and
+/// converts the results back to complex.
+struct EigOfSymmetricMatrix : public OpRewritePattern<EigOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(EigOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getHermitian())
+      return rewriter.notifyMatchFailure(op, "already marked as Hermitian");
+
+    auto input = op.getInput();
+    auto inputType = input.getType();
+    // a complex matrix with A = A^T is not Hermitian
+    if (isa<ComplexType>(inputType.getElementType()))
+      return rewriter.notifyMatchFailure(op, "input is complex");
+
+    if (!enzyme::guaranteedSymmetricResult(input, rewriter))
+      return rewriter.notifyMatchFailure(
+          op, "input is not guaranteed to be symmetric");
+
+    SmallVector<Type> resultTypes = {
+        RankedTensorType::get(inputType.getShape().drop_back(),
+                              inputType.getElementType()),
+        inputType, inputType, op.getInfo().getType()};
+    auto eigOp = EigOp::create(rewriter, op.getLoc(), resultTypes, input,
+                               /*hermitian=*/true, /*uplo=*/LapackUploAttr());
+
+    Value eigenvalues = stablehlo::ConvertOp::create(
+        rewriter, op.getLoc(), op.getEigenvalues().getType(),
+        eigOp.getEigenvalues());
+    Value eigenvectors = stablehlo::ConvertOp::create(
+        rewriter, op.getLoc(), op.getRightEigenvectors().getType(),
+        eigOp.getRightEigenvectors());
+
+    // A = A^H, so its left and right eigenvectors are the same
+    rewriter.replaceOp(op, ValueRange{eigenvalues, eigenvectors, eigenvectors,
+                                      eigOp.getInfo()});
+    return success();
+  }
+};
+
+/// Replaces `geev` with `syevd` if the input is real and guaranteed to be
+/// symmetric.
+struct GeevOfSymmetricMatrix : public OpRewritePattern<GeevOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(GeevOp op,
+                                PatternRewriter &rewriter) const override {
+    auto input = op.getInput();
+    auto inputType = input.getType();
+    // a complex matrix with A = A^T is not Hermitian
+    if (isa<ComplexType>(inputType.getElementType()))
+      return rewriter.notifyMatchFailure(op, "input is complex");
+
+    if (!enzyme::guaranteedSymmetricResult(input, rewriter))
+      return rewriter.notifyMatchFailure(
+          op, "input is not guaranteed to be symmetric");
+
+    SmallVector<Type> resultTypes = {
+        RankedTensorType::get(inputType.getShape().drop_back(),
+                              inputType.getElementType()),
+        inputType, op.getInfo().getType()};
+    auto syevdOp = SyevdOp::create(
+        rewriter, op.getLoc(), resultTypes, input, LapackUplo::F,
+        op.getComputeLeftEigenvectors() || op.getComputeRightEigenvectors());
+
+    Value eigenvalues = stablehlo::ConvertOp::create(
+        rewriter, op.getLoc(), op.getEigenvalues().getType(),
+        syevdOp.getEigenvalues());
+    Value eigenvectors = stablehlo::ConvertOp::create(
+        rewriter, op.getLoc(), op.getRightEigenvectors().getType(),
+        syevdOp.getEigenvectors());
+
+    // A = A^T, so its left and right eigenvectors are the same
+    rewriter.replaceOp(op, ValueRange{eigenvalues, eigenvectors, eigenvectors,
+                                      syevdOp.getInfo()});
+    return success();
+  }
+};
+
+/// Skips the computation of the eigenvectors if they are not used.
+template <typename OpTy>
+struct SkipUnusedEigenvectors : public OpRewritePattern<OpTy> {
+  using OpRewritePattern<OpTy>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(OpTy op,
+                                PatternRewriter &rewriter) const override {
+    if (!op.getComputeEigenvectors() || !op.getEigenvectors().use_empty())
+      return failure();
+
+    rewriter.modifyOpInPlace(op, [&] {
+      op.setComputeEigenvectorsAttr(rewriter.getBoolAttr(false));
+    });
+    return success();
+  }
+};
+
+/// Skips the computation of the left and right eigenvectors of `geev` that are
+/// not used.
+struct SkipUnusedGeevEigenvectors : public OpRewritePattern<GeevOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(GeevOp op,
+                                PatternRewriter &rewriter) const override {
+    bool skipLeft =
+        op.getComputeLeftEigenvectors() && op.getLeftEigenvectors().use_empty();
+    bool skipRight = op.getComputeRightEigenvectors() &&
+                     op.getRightEigenvectors().use_empty();
+    if (!skipLeft && !skipRight)
+      return failure();
+
+    rewriter.modifyOpInPlace(op, [&] {
+      if (skipLeft)
+        op.setComputeLeftEigenvectorsAttr(rewriter.getBoolAttr(false));
+      if (skipRight)
+        op.setComputeRightEigenvectorsAttr(rewriter.getBoolAttr(false));
+    });
+    return success();
+  }
+};
+
 } // namespace
 
 void QRFactorizationOp::getCanonicalizationPatterns(RewritePatternSet &results,
@@ -2511,6 +2678,26 @@ void GesvjOp::getCanonicalizationPatterns(RewritePatternSet &results,
                                           MLIRContext *context) {
   results.add<DropRedundantFullSVD<GesvjOp>>(context);
   results.add<SkipUnusedSingularVectors<GesvjOp>>(context);
+}
+
+void EigOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                        MLIRContext *context) {
+  results.add<EigOfSymmetricMatrix>(context);
+}
+
+void GeevOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                         MLIRContext *context) {
+  results.add<GeevOfSymmetricMatrix, SkipUnusedGeevEigenvectors>(context);
+}
+
+void SyevdOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                          MLIRContext *context) {
+  results.add<SkipUnusedEigenvectors<SyevdOp>>(context);
+}
+
+void HeevdOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                          MLIRContext *context) {
+  results.add<SkipUnusedEigenvectors<HeevdOp>>(context);
 }
 
 namespace {
