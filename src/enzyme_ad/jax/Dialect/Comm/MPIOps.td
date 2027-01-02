@@ -152,6 +152,12 @@ def MpiAllreduceOp : Comm_Op<"mpi.allreduce", [AllTypesMatch<["sendbuf", "recvbu
 
   let results = (outs AnyTensor : $recvbuf);
   let assemblyFormat = "$sendbuf `,` $reduceOp `,` $comm attr-dict `:` functional-type(operands, results)";
+
+  let builders = [
+    OpBuilder<(ins "Value":$sendbuf, "MpiOpAttr":$reduceOp, "Value":$comm), [{
+      build($_builder, $_state, sendbuf.getType(), sendbuf, reduceOp, comm);
+    }]>
+  ];
 }
 
 def MpiReduceOp : Comm_Op<"mpi.reduce", [AllTypesMatch<["sendbuf", "recvbuf"]>]> {
