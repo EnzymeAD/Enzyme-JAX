@@ -1380,6 +1380,46 @@ def PotrfOp : EnzymeXLA_Op<"lapack.potrf", [Pure]> {
   let hasVerifier = 1;
 }
 
+def GeevOp : EnzymeXLA_Op<"lapack.geev", [Pure, AllTypesMatch<["left_eigenvectors", "right_eigenvectors"]>]> {
+  let summary = "Eigendecomposition of a general matrix.";
+
+  let description = [{
+    This operation is modeled after LAPACK's *GEEV routines. It computes the
+    eigenvalues W, the left eigenvectors U and the right eigenvectors V of a
+    square matrix A of shape [..., n, n], such that U^H * A = diag(W) * U^H and
+    A * V = V * diag(W).
+
+    The results are complex for any A. For a real A, LAPACK returns the real and
+    imaginary parts of the eigenvalues separately and packs each conjugate pair
+    of eigenvectors into two real columns; this operation returns them unpacked.
+
+    `eigenvalues` has shape [..., n], in no particular order. The columns of
+    `left_eigenvectors` and `right_eigenvectors` are the eigenvectors, with unit
+    norm; their contents are unspecified if `compute_left_eigenvectors` or
+    `compute_right_eigenvectors`, respectively, is false. `info` has shape [...]
+    and is non-zero for the matrices whose decomposition failed.
+  }];
+
+  let arguments = (ins
+    EnzymeXLA_FpOrComplexMatrix:$input,
+    DefaultValuedAttr<BoolAttr, "true">:$compute_left_eigenvectors,
+    DefaultValuedAttr<BoolAttr, "true">:$compute_right_eigenvectors
+  );
+
+  let results = (outs
+    HLO_ComplexTensor:$eigenvalues,
+    HLO_ComplexTensor:$left_eigenvectors,
+    HLO_ComplexTensor:$right_eigenvectors,
+    HLO_IntTensor:$info
+  );
+
+  let assemblyFormat = [{
+    $input prop-dict attr-dict `:` functional-type($input, results)
+  }];
+
+  let hasVerifier = 1;
+}
+
 def SyevdOp : EnzymeXLA_Op<"lapack.syevd", [Pure, AllTypesMatch<["input", "eigenvectors"]>,
                                             AllElementTypesMatch<["input", "eigenvalues"]>]> {
   let summary = "Eigendecomposition of a real symmetric matrix using divide and conquer.";
@@ -1413,6 +1453,7 @@ def SyevdOp : EnzymeXLA_Op<"lapack.syevd", [Pure, AllTypesMatch<["input", "eigen
   }];
 
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 def HeevdOp : EnzymeXLA_Op<"lapack.heevd", [Pure, AllTypesMatch<["input", "eigenvectors"]>]> {

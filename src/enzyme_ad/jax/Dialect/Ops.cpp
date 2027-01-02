@@ -2241,6 +2241,36 @@ LogicalResult PotrfOp::verify() {
   return success();
 }
 
+LogicalResult GeevOp::verify() {
+  auto inputType = getInput().getType();
+  auto shape = inputType.getShape();
+
+  if (shape.size() < 2 || shape[shape.size() - 1] != shape[shape.size() - 2])
+    return emitOpError("requires the input to be a (batch of) square matrices");
+
+  // a real matrix can have complex eigenvalues
+  auto elementType = inputType.getElementType();
+  auto complexType = dyn_cast<ComplexType>(elementType);
+  if (!complexType)
+    complexType = ComplexType::get(elementType);
+
+  if (getEigenvalues().getType() !=
+      RankedTensorType::get(shape.drop_back(), complexType))
+    return emitOpError("requires the eigenvalues to have the complex element "
+                       "type and the leading ndim-1 dimensions of the input");
+
+  if (getRightEigenvectors().getType() !=
+      RankedTensorType::get(shape, complexType))
+    return emitOpError("requires the eigenvectors to have the complex element "
+                       "type and the shape of the input");
+
+  if (getInfo().getType().getShape() != shape.drop_back(2))
+    return emitOpError(
+        "requires `info` to have the batch dimensions of the input");
+
+  return success();
+}
+
 LogicalResult SyevdOp::verify() {
   auto shape = getInput().getType().getShape();
 
