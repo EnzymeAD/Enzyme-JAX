@@ -3774,7 +3774,23 @@ static Value geevUnpackConjugatePairs(PatternRewriter &rewriter, Location loc,
 }
 
 // Compute the left eigenvectors of a matrix from its right eigenvectors V, as
-// inv(V)^H with the columns scaled to unit norm.
+// inv(V)^H with the columns scaled to unit norm. `eigenvalues` are the matching
+// complex eigenvalues.
+//
+// It follows from A * V = V * diag(W), which gives
+// inv(V) * A = diag(W) * inv(V), so the rows of inv(V) are the conjugate
+// transposes of the left eigenvectors.
+//
+// If A is real, `rightEigenvectors` is the packed real matrix P that
+// `geevUnpackConjugatePairs` takes, and the inversion is done on P instead:
+//   1. P satisfies A * P = P * D, where D is real and block diagonal, with a
+//      1x1 block per real eigenvalue and a 2x2 block per conjugate pair
+//   2. so inv(P)^T holds the left eigenvectors in the same packed format, up to
+//      the scaling of each eigenvector
+//   3. unpack inv(P)^T, and only then scale the columns, because the norm of an
+//      eigenvector depends on both columns of its pair
+// The result is the same as inverting the complex V, but the factorization and
+// the solves take real arithmetic, with about 4x fewer operations.
 //
 // WARNING: the inversion is a possible source of numerical errors. The error
 // grows with the condition number of V, which is large if the matrix is far
@@ -3785,8 +3801,9 @@ static Value geevUnpackConjugatePairs(PatternRewriter &rewriter, Location loc,
 // The right eigenvectors of A^H are a more accurate alternative, but take a
 // second eigendecomposition, whose eigenvalues can be in a different order and
 // are ambiguous to match if they are close.
-static Value geevInvertRightEigenvectors(PatternRewriter &rewriter, Location loc,
-                                     Value rightEigenvectors) {
+static Value geevInvertRightEigenvectors(PatternRewriter &rewriter,
+                                         Location loc, Value eigenvalues,
+                                         Value rightEigenvectors) {
   auto type = cast<RankedTensorType>(rightEigenvectors.getType());
   auto shape = type.getShape();
   int64_t rank = type.getRank();
@@ -3803,12 +3820,18 @@ static Value geevInvertRightEigenvectors(PatternRewriter &rewriter, Location loc
 
   auto permutation = llvm::to_vector(llvm::seq<int64_t>(0, rank));
   std::swap(permutation[rank - 2], permutation[rank - 1]);
-  Value adjoint = stablehlo::TransposeOp::create(
-      rewriter, loc, type, chlo::ConjOp::create(rewriter, loc, inverse),
-      permutation);
+  bool isComplex = isa<ComplexType>(type.getElementType());
+  if (isComplex)
+    inverse = chlo::ConjOp::create(rewriter, loc, inverse);
+  Value adjoint =
+      stablehlo::TransposeOp::create(rewriter, loc, type, inverse, permutation);
 
-  auto realType =
-      type.clone(cast<ComplexType>(type.getElementType()).getElementType());
+  if (!isComplex)
+    adjoint = geevUnpackConjugatePairs(rewriter, loc, eigenvalues, adjoint);
+
+  auto complexType = cast<RankedTensorType>(adjoint.getType());
+  auto realType = complexType.clone(
+      cast<ComplexType>(complexType.getElementType()).getElementType());
   Value magnitudes = stablehlo::AbsOp::create(rewriter, loc, realType, adjoint);
   Value squares =
       stablehlo::MulOp::create(rewriter, loc, magnitudes, magnitudes);
@@ -3835,7 +3858,7 @@ static Value geevInvertRightEigenvectors(PatternRewriter &rewriter, Location loc
       rewriter.getDenseI64ArrayAttr(columnDims));
   return stablehlo::DivOp::create(
       rewriter, loc, adjoint,
-      stablehlo::ConvertOp::create(rewriter, loc, type, norms));
+      stablehlo::ConvertOp::create(rewriter, loc, complexType, norms));
 }
 
 struct GeevOpLowering : public OpRewritePattern<enzymexla::GeevOp> {
@@ -4077,16 +4100,16 @@ private:
         rewriter, loc, eigenvectorsType,
         cast<ElementsAttr>(makeAttr(eigenvectorsType, 0)));
     Value rightEigenvectors = customCall.getResult(3);
+    Value leftEigenvectors = zeros;
+    if (computeLeft)
+      leftEigenvectors = geevInvertRightEigenvectors(rewriter, loc, eigenvalues,
+                                                     rightEigenvectors);
+
     if (!computeVectors)
       rightEigenvectors = zeros;
     else if (!isa<ComplexType>(inputType.getElementType()))
       rightEigenvectors = geevUnpackConjugatePairs(rewriter, loc, eigenvalues,
                                                    rightEigenvectors);
-
-    Value leftEigenvectors = zeros;
-    if (computeLeft)
-      leftEigenvectors =
-          geevInvertRightEigenvectors(rewriter, loc, rightEigenvectors);
 
     auto info = stablehlo::ConvertOp::create(rewriter, loc, infoType,
                                              customCall.getResult(4));
