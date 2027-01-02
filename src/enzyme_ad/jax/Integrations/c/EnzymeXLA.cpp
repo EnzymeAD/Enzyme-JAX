@@ -1248,6 +1248,13 @@ void enzymexlaGetTransformPassesList(
     addPadPasses(list, maxConst, options->enable_licm_optimization_passes);
   }
 
+  // Sharded programs rewrite up to 4 boxes of any rank so the partitioner
+  // only communicates the written boxes. Unsharded programs fold empty masks
+  // and single multi-dimensional box updates whose written operand shrinks in
+  // place.
+  list.push_back(passWithBenefitAndArg("select_static_mask_to_dus", 1,
+                                       options->is_sharded ? 0 : 1));
+
   // Constant propagation
   addConstPropPasses(list, maxConst, options->max_reused_const_prop_size);
 

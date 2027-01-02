@@ -21645,6 +21645,701 @@ struct SelectPadToDUS final
   }
 };
 
+/// A select whose predicate is known at compile time to hold exactly on a few
+/// boxes (hyperrectangles), or everywhere but on a few boxes, is one operand
+/// with the boxes of the other written into it:
+///   select(mask, a, b) -> dynamic_update_slice(b, slice(a, box), box.start)
+/// Only the boxes of `a` are then needed.
+struct SelectStaticMaskToDUS final
+    : CheckedOpRewritePattern<stablehlo::SelectOp, SelectStaticMaskToDUS> {
+  bool onlySingleBeneficial;
+
+  SelectStaticMaskToDUS(int64_t parameter, MLIRContext *context,
+                        PatternBenefit benefit = 1)
+      : CheckedOpRewritePattern(context, benefit),
+        onlySingleBeneficial(parameter != 0) {}
+
+  SelectStaticMaskToDUS(MLIRContext *context, PatternBenefit benefit = 1)
+      : SelectStaticMaskToDUS(0, context, benefit) {}
+
+  /// The elements whose index along every dimension `d` is in
+  /// [`start[d]`, `start[d] + size[d]`).
+  struct Box {
+    SmallVector<int64_t> start;
+    SmallVector<int64_t> size;
+  };
+
+  /// The elements in one of `boxes`, or outside of all of them if `negated`.
+  struct Mask {
+    SmallVector<Box> boxes;
+    bool negated = false;
+  };
+
+  /// The most boxes a mask may take.
+  static constexpr size_t maxBoxes = 8;
+  /// The most boxes the rewrite writes, with one update each.
+  static constexpr size_t maxWrittenBoxes = 4;
+  /// The most operations looked through from the predicate to a constant.
+  static constexpr unsigned maxDepth = 8;
+
+  /// Returns the number of elements in `box`.
+  static int64_t numElements(const Box &box) {
+    int64_t result = 1;
+    for (int64_t size : box.size)
+      result *= size;
+    return result;
+  }
+
+  /// Returns the box that holds every element of a tensor of `shape`.
+  static Box wholeBox(ArrayRef<int64_t> shape) {
+    Box box;
+    box.start.assign(shape.size(), 0);
+    box.size.assign(shape.begin(), shape.end());
+    return box;
+  }
+
+  /// Returns the elements in both boxes, or std::nullopt if there are none.
+  static std::optional<Box> intersect(const Box &lhs, const Box &rhs) {
+    size_t rank = lhs.start.size();
+    Box result;
+    result.start.resize(rank);
+    result.size.resize(rank);
+    for (size_t d = 0; d < rank; ++d) {
+      int64_t start = std::max(lhs.start[d], rhs.start[d]);
+      int64_t limit =
+          std::min(lhs.start[d] + lhs.size[d], rhs.start[d] + rhs.size[d]);
+      if (start >= limit)
+        return std::nullopt;
+      result.start[d] = start;
+      result.size[d] = limit - start;
+    }
+    return result;
+  }
+
+  /// Appends to `result` disjoint boxes that hold the elements of `box` outside
+  /// of `removed`.
+  static void subtract(Box box, const Box &removed,
+                       SmallVectorImpl<Box> &result) {
+    std::optional<Box> common = intersect(box, removed);
+    if (!common) {
+      result.push_back(std::move(box));
+      return;
+    }
+    for (size_t d = 0, rank = box.start.size(); d < rank; ++d) {
+      int64_t limit = box.start[d] + box.size[d];
+      int64_t commonLimit = common->start[d] + common->size[d];
+      if (box.start[d] < common->start[d]) {
+        Box &below = result.emplace_back(box);
+        below.size[d] = common->start[d] - box.start[d];
+      }
+      if (commonLimit < limit) {
+        Box &above = result.emplace_back(box);
+        above.start[d] = commonLimit;
+        above.size[d] = limit - commonLimit;
+      }
+      box.start[d] = common->start[d];
+      box.size[d] = common->size[d];
+    }
+  }
+
+  /// Returns boxes that hold the elements of `boxes` outside of all of
+  /// `removed`, or std::nullopt if they take more than `maxBoxes`.
+  static std::optional<SmallVector<Box>> subtract(ArrayRef<Box> boxes,
+                                                  ArrayRef<Box> removed) {
+    SmallVector<Box> result(boxes.begin(), boxes.end());
+    for (const Box &removedBox : removed) {
+      SmallVector<Box> remaining;
+      for (Box &box : result)
+        subtract(std::move(box), removedBox, remaining);
+      if (remaining.size() > maxBoxes)
+        return std::nullopt;
+      result = std::move(remaining);
+    }
+    return result;
+  }
+
+  /// Returns the elements in both masks, or std::nullopt if they take more than
+  /// `maxBoxes`.
+  static std::optional<Mask> conjunction(Mask lhs, Mask rhs) {
+    Mask result;
+    if (lhs.negated && rhs.negated) {
+      result = std::move(lhs);
+      llvm::append_range(result.boxes, rhs.boxes);
+    } else if (!lhs.negated && !rhs.negated) {
+      for (const Box &lhsBox : lhs.boxes)
+        for (const Box &rhsBox : rhs.boxes)
+          if (std::optional<Box> common = intersect(lhsBox, rhsBox))
+            result.boxes.push_back(std::move(*common));
+    } else {
+      if (lhs.negated)
+        std::swap(lhs, rhs);
+      std::optional<SmallVector<Box>> boxes = subtract(lhs.boxes, rhs.boxes);
+      if (!boxes)
+        return std::nullopt;
+      result.boxes = std::move(*boxes);
+    }
+    if (result.boxes.size() > maxBoxes)
+      return std::nullopt;
+    return result;
+  }
+
+  /// Returns the elements in either mask, or std::nullopt if they take more
+  /// than `maxBoxes`.
+  static std::optional<Mask> disjunction(Mask lhs, Mask rhs) {
+    lhs.negated = !lhs.negated;
+    rhs.negated = !rhs.negated;
+    std::optional<Mask> result = conjunction(std::move(lhs), std::move(rhs));
+    if (result)
+      result->negated = !result->negated;
+    return result;
+  }
+
+  /// Returns whether `mask` holds no element of a tensor of `shape`.
+  static bool isEmpty(const Mask &mask, ArrayRef<int64_t> shape) {
+    if (!mask.negated)
+      return mask.boxes.empty();
+    std::optional<SmallVector<Box>> others =
+        subtract(wholeBox(shape), mask.boxes);
+    return others && others->empty();
+  }
+
+  /// Returns the mask of the boolean constant `attr` of `shape` if its true
+  /// elements, or its false elements, are one box or up to `maxBoxes` single
+  /// elements.
+  static std::optional<Mask> constantMask(DenseElementsAttr attr,
+                                          ArrayRef<int64_t> shape) {
+    Mask mask;
+    if (attr.isSplat()) {
+      mask.negated = attr.getSplatValue<bool>();
+      return mask;
+    }
+    size_t rank = shape.size();
+    // Indexed by the value of an element: the number of elements that hold it,
+    // their bounding box and the first `maxBoxes` of them.
+    int64_t count[2] = {0, 0};
+    SmallVector<int64_t> lower[2], upper[2];
+    SmallVector<SmallVector<int64_t>> first[2];
+    for (int value = 0; value < 2; ++value) {
+      lower[value].assign(shape.begin(), shape.end());
+      upper[value].assign(rank, -1);
+    }
+    SmallVector<int64_t> index(rank, 0);
+    for (bool element : attr.getValues<bool>()) {
+      ++count[element];
+      for (size_t d = 0; d < rank; ++d) {
+        lower[element][d] = std::min(lower[element][d], index[d]);
+        upper[element][d] = std::max(upper[element][d], index[d]);
+      }
+      if (first[element].size() < maxBoxes)
+        first[element].push_back(index);
+      for (size_t d = rank; d-- > 0;) {
+        if (++index[d] < shape[d])
+          break;
+        index[d] = 0;
+      }
+    }
+    for (int value = 1; value >= 0; --value) {
+      Box bounds;
+      bounds.start = lower[value];
+      for (size_t d = 0; d < rank; ++d)
+        bounds.size.push_back(upper[value][d] - lower[value][d] + 1);
+      if (numElements(bounds) != count[value])
+        continue;
+      mask.negated = !value;
+      mask.boxes.push_back(std::move(bounds));
+      return mask;
+    }
+    int value = count[1] <= count[0];
+    if (static_cast<size_t>(count[value]) > maxBoxes)
+      return std::nullopt;
+    mask.negated = !value;
+    for (SmallVector<int64_t> &element : first[value]) {
+      Box &box = mask.boxes.emplace_back();
+      box.start = std::move(element);
+      box.size.assign(rank, 1);
+    }
+    return mask;
+  }
+
+  /// Appends to `result` the boxes of a tensor of shape `to` that hold the
+  /// elements of `box` of a tensor of shape `from` reshaped into it. Fails if
+  /// they take more than `maxBoxes`.
+  static LogicalResult reshape(const Box &box, ArrayRef<int64_t> from,
+                               ArrayRef<int64_t> to,
+                               SmallVectorImpl<Box> &result) {
+    // Both shapes are split into groups of consecutive dimensions with the
+    // same number of elements. Within a group, the box is a set of ranges of
+    // the row-major index, and each range is a set of boxes of `to`.
+    SmallVector<Box> boxes(1);
+    size_t fromDim = 0, toDim = 0;
+    while (fromDim < from.size() || toDim < to.size()) {
+      size_t fromBegin = fromDim, toBegin = toDim;
+      int64_t fromElements = 1, toElements = 1;
+      do {
+        if (fromDim < from.size() &&
+            (fromElements <= toElements || toDim == to.size()))
+          fromElements *= from[fromDim++];
+        else
+          toElements *= to[toDim++];
+      } while (fromElements != toElements);
+
+      // A range covers the last dimension of the group that the box does not
+      // span and the dimensions after it. There is one range for every index
+      // of the box along the dimensions before it.
+      size_t rangeDim = fromDim;
+      while (rangeDim > fromBegin &&
+             box.size[rangeDim - 1] == from[rangeDim - 1])
+        --rangeDim;
+      SmallVector<std::pair<int64_t, int64_t>> ranges;
+      if (rangeDim == fromBegin) {
+        ranges.emplace_back(0, fromElements);
+      } else {
+        --rangeDim;
+        int64_t stride = 1;
+        for (size_t d = rangeDim + 1; d < fromDim; ++d)
+          stride *= from[d];
+        ranges.emplace_back(box.start[rangeDim] * stride,
+                            (box.start[rangeDim] + box.size[rangeDim]) *
+                                stride);
+        stride *= from[rangeDim];
+        for (size_t d = rangeDim; d-- > fromBegin;) {
+          if (static_cast<size_t>(box.size[d]) > maxBoxes / ranges.size())
+            return failure();
+          SmallVector<std::pair<int64_t, int64_t>> shifted;
+          for (int64_t i = box.start[d], e = i + box.size[d]; i < e; ++i)
+            for (auto [first, last] : ranges)
+              shifted.emplace_back(first + i * stride, last + i * stride);
+          ranges = std::move(shifted);
+          stride *= from[d];
+        }
+      }
+
+      SmallVector<Box> groupBoxes;
+      for (auto [first, last] : ranges)
+        appendRangeBoxes(first, last, to.slice(toBegin, toDim - toBegin),
+                         groupBoxes);
+      if (boxes.size() * groupBoxes.size() > maxBoxes)
+        return failure();
+      SmallVector<Box> combined;
+      for (const Box &prefix : boxes) {
+        for (const Box &groupBox : groupBoxes) {
+          Box &next = combined.emplace_back(prefix);
+          llvm::append_range(next.start, groupBox.start);
+          llvm::append_range(next.size, groupBox.size);
+        }
+      }
+      boxes = std::move(combined);
+    }
+    llvm::append_range(result, boxes);
+    return success();
+  }
+
+  /// Appends to `result` the boxes of a tensor of `shape` that hold the
+  /// elements with a row-major index in [first, last).
+  static void appendRangeBoxes(int64_t first, int64_t last,
+                               ArrayRef<int64_t> shape,
+                               SmallVectorImpl<Box> &result) {
+    Box prefix;
+    appendRangeBoxes(first, last, shape, prefix, result);
+  }
+
+  /// Appends to `result` the boxes of a tensor of `shape` that hold the
+  /// elements in `prefix`, a box along the leading dimensions, with a row-major
+  /// index along the dimensions after them in [first, last).
+  static void appendRangeBoxes(int64_t first, int64_t last,
+                               ArrayRef<int64_t> shape, Box prefix,
+                               SmallVectorImpl<Box> &result) {
+    size_t d = prefix.start.size();
+    if (d == shape.size()) {
+      result.push_back(std::move(prefix));
+      return;
+    }
+    int64_t stride = 1;
+    for (int64_t size : shape.drop_front(d + 1))
+      stride *= size;
+    int64_t firstIndex = first / stride, lastIndex = (last - 1) / stride;
+    prefix.start.push_back(firstIndex);
+    prefix.size.push_back(1);
+    if (firstIndex == lastIndex) {
+      appendRangeBoxes(first - firstIndex * stride, last - firstIndex * stride,
+                       shape, std::move(prefix), result);
+      return;
+    }
+    // The first and the last index along `d` may hold only part of the
+    // elements of the dimensions after it. The indices between them hold all
+    // of them.
+    if (first % stride != 0) {
+      appendRangeBoxes(first - firstIndex * stride, stride, shape, prefix,
+                       result);
+      ++firstIndex;
+    }
+    if (last % stride != 0) {
+      prefix.start[d] = lastIndex;
+      appendRangeBoxes(0, last - lastIndex * stride, shape, prefix, result);
+      --lastIndex;
+    }
+    if (firstIndex > lastIndex)
+      return;
+    prefix.start[d] = firstIndex;
+    prefix.size[d] = lastIndex - firstIndex + 1;
+    for (int64_t size : shape.drop_front(d + 1)) {
+      prefix.start.push_back(0);
+      prefix.size.push_back(size);
+    }
+    result.push_back(std::move(prefix));
+  }
+
+  /// Returns the elements where `value` is true if they are known at compile
+  /// time, looking through at most `depth` operations.
+  static std::optional<Mask> staticMask(Value value, unsigned depth) {
+    auto type = dyn_cast<RankedTensorType>(value.getType());
+    if (!type || !type.hasStaticShape() ||
+        !type.getElementType().isInteger(1) || type.getNumElements() == 0)
+      return std::nullopt;
+    ArrayRef<int64_t> shape = type.getShape();
+
+    DenseElementsAttr attr;
+    if (matchPattern(value, m_Constant(&attr)))
+      return constantMask(attr, shape);
+    Operation *op = value.getDefiningOp();
+    if (!op || depth == 0)
+      return std::nullopt;
+
+    if (isa<stablehlo::AndOp, stablehlo::OrOp>(op)) {
+      std::optional<Mask> lhs = staticMask(op->getOperand(0), depth - 1);
+      if (!lhs)
+        return std::nullopt;
+      std::optional<Mask> rhs = staticMask(op->getOperand(1), depth - 1);
+      if (!rhs)
+        return std::nullopt;
+      if (isa<stablehlo::AndOp>(op))
+        return conjunction(std::move(*lhs), std::move(*rhs));
+      return disjunction(std::move(*lhs), std::move(*rhs));
+    }
+
+    if (auto update = dyn_cast<stablehlo::DynamicUpdateSliceOp>(op)) {
+      std::optional<Mask> kept = staticMask(update.getOperand(), depth - 1);
+      if (!kept)
+        return std::nullopt;
+      std::optional<Mask> moved = staticMask(update.getUpdate(), depth - 1);
+      if (!moved)
+        return std::nullopt;
+      Box written;
+      for (auto [start, size, operandSize] :
+           llvm::zip_equal(update.getStartIndices(),
+                           update.getUpdate().getType().getShape(), shape)) {
+        std::optional<int64_t> index =
+            getClampedDynamicSliceStart(start, operandSize, size);
+        if (!index)
+          return std::nullopt;
+        written.start.push_back(*index);
+        written.size.push_back(size);
+      }
+      for (Box &box : moved->boxes)
+        for (auto [boxStart, start] : llvm::zip_equal(box.start, written.start))
+          boxStart += start;
+      Mask outside;
+      outside.boxes.push_back(written);
+      outside.negated = true;
+      Mask inside;
+      inside.boxes.push_back(std::move(written));
+      kept = conjunction(std::move(*kept), std::move(outside));
+      moved = conjunction(std::move(*moved), std::move(inside));
+      if (!kept || !moved)
+        return std::nullopt;
+      return disjunction(std::move(*kept), std::move(*moved));
+    }
+
+    if (!isa<stablehlo::NotOp, stablehlo::PadOp, stablehlo::SliceOp,
+             stablehlo::ReverseOp, stablehlo::TransposeOp,
+             stablehlo::BroadcastInDimOp, stablehlo::ReshapeOp>(op))
+      return std::nullopt;
+    std::optional<Mask> mask = staticMask(op->getOperand(0), depth - 1);
+    if (!mask)
+      return std::nullopt;
+    ArrayRef<int64_t> operandShape =
+        cast<RankedTensorType>(op->getOperand(0).getType()).getShape();
+    size_t rank = shape.size();
+
+    if (isa<stablehlo::NotOp>(op)) {
+      mask->negated = !mask->negated;
+      return mask;
+    }
+
+    if (auto pad = dyn_cast<stablehlo::PadOp>(op)) {
+      SplatElementsAttr padding;
+      if (anyPadSizesNegative(pad) ||
+          !matchPattern(pad.getPaddingValue(), m_Constant(&padding)))
+        return std::nullopt;
+      for (int64_t interior : pad.getInteriorPadding())
+        if (interior != 0)
+          return std::nullopt;
+      ArrayRef<int64_t> low = pad.getEdgePaddingLow();
+      for (Box &box : mask->boxes)
+        for (size_t d = 0; d < rank; ++d)
+          box.start[d] += low[d];
+      // Padding with the value held outside of the boxes leaves the boxes as
+      // they are. Padding with the value held inside of them leaves the rest
+      // of the operand as the only elements that hold the other value.
+      bool paddingValue = padding.getSplatValue<bool>();
+      if (mask->negated == paddingValue)
+        return mask;
+      Box operandBox;
+      operandBox.start.assign(low.begin(), low.end());
+      operandBox.size.assign(operandShape.begin(), operandShape.end());
+      std::optional<SmallVector<Box>> boxes = subtract(operandBox, mask->boxes);
+      if (!boxes)
+        return std::nullopt;
+      mask->boxes = std::move(*boxes);
+      mask->negated = paddingValue;
+      return mask;
+    }
+
+    if (auto slice = dyn_cast<stablehlo::SliceOp>(op)) {
+      for (int64_t stride : slice.getStrides())
+        if (stride != 1)
+          return std::nullopt;
+      Box sliced;
+      sliced.start.assign(slice.getStartIndices().begin(),
+                          slice.getStartIndices().end());
+      sliced.size.assign(shape.begin(), shape.end());
+      SmallVector<Box> boxes;
+      for (const Box &box : mask->boxes) {
+        std::optional<Box> common = intersect(box, sliced);
+        if (!common)
+          continue;
+        for (size_t d = 0; d < rank; ++d)
+          common->start[d] -= sliced.start[d];
+        boxes.push_back(std::move(*common));
+      }
+      mask->boxes = std::move(boxes);
+      return mask;
+    }
+
+    if (auto reverse = dyn_cast<stablehlo::ReverseOp>(op)) {
+      for (Box &box : mask->boxes)
+        for (int64_t d : reverse.getDimensions())
+          box.start[d] = shape[d] - box.start[d] - box.size[d];
+      return mask;
+    }
+
+    if (auto transpose = dyn_cast<stablehlo::TransposeOp>(op)) {
+      ArrayRef<int64_t> permutation = transpose.getPermutation();
+      for (Box &box : mask->boxes) {
+        Box permuted;
+        for (int64_t d : permutation) {
+          permuted.start.push_back(box.start[d]);
+          permuted.size.push_back(box.size[d]);
+        }
+        box = std::move(permuted);
+      }
+      return mask;
+    }
+
+    if (auto broadcast = dyn_cast<stablehlo::BroadcastInDimOp>(op)) {
+      ArrayRef<int64_t> dims = broadcast.getBroadcastDimensions();
+      for (Box &box : mask->boxes) {
+        Box broadcasted = wholeBox(shape);
+        for (auto [operandDim, dim] : llvm::enumerate(dims)) {
+          if (operandShape[operandDim] != shape[dim])
+            continue;
+          broadcasted.start[dim] = box.start[operandDim];
+          broadcasted.size[dim] = box.size[operandDim];
+        }
+        box = std::move(broadcasted);
+      }
+      return mask;
+    }
+
+    assert(isa<stablehlo::ReshapeOp>(op) && "unhandled operation");
+    SmallVector<Box> boxes;
+    for (const Box &box : mask->boxes) {
+      if (failed(reshape(box, operandShape, shape, boxes)) ||
+          boxes.size() > maxBoxes)
+        return std::nullopt;
+    }
+    mask->boxes = std::move(boxes);
+    return mask;
+  }
+
+  static bool isConstantOrConstantBroadcast(Value value) {
+    if (matchPattern(value, m_Constant()))
+      return true;
+    if (auto bcast = value.getDefiningOp<stablehlo::BroadcastInDimOp>())
+      return matchPattern(bcast.getOperand(), m_Constant());
+    return false;
+  }
+
+  static size_t numSlicedDims(const Box &box, ArrayRef<int64_t> shape) {
+    size_t count = 0;
+    for (auto [size, dim] : llvm::zip_equal(box.size, shape))
+      if (size < dim)
+        ++count;
+    return count;
+  }
+
+  LogicalResult matchAndRewriteImpl(stablehlo::SelectOp op,
+                                    PatternRewriter &rewriter) const {
+    // A scalar predicate picks an operand as a whole.
+    if (op.getPred().getType().getShape() != op.getType().getShape())
+      return failure();
+    std::optional<Mask> mask = staticMask(op.getPred(), maxDepth);
+    if (!mask)
+      return failure();
+    Value onTrue = op.getOnTrue();
+    Value onFalse = op.getOnFalse();
+    return replaceWithUpdates(op, std::move(*mask), onTrue, onFalse, rewriter,
+                              onlySingleBeneficial, onTrue.hasOneUse(),
+                              onFalse.hasOneUse());
+  }
+
+  /// Replaces `op`, which holds `onTrue` on the elements of `mask` and
+  /// `onFalse` on the others, by one of the two with the elements of the other
+  /// written into it. Fails if that takes more than `maxWrittenBoxes` updates.
+  static LogicalResult
+  replaceWithUpdates(Operation *op, Mask mask, Value onTrue, Value onFalse,
+                     PatternRewriter &rewriter, bool onlySingleBeneficial,
+                     bool onTrueSingleUse, bool onFalseSingleUse) {
+    auto type = cast<RankedTensorType>(op->getResult(0).getType());
+    // Boxes that overlap would be written twice.
+    SmallVector<Box> boxes;
+    for (const Box &box : mask.boxes) {
+      std::optional<SmallVector<Box>> parts = subtract(box, boxes);
+      if (!parts)
+        return failure();
+      llvm::append_range(boxes, *parts);
+    }
+    // The boxes hold the elements of one operand. If they hold most of the
+    // tensor, the elements of the other operand are written instead.
+    int64_t numWritten = 0;
+    for (const Box &box : boxes)
+      numWritten += numElements(box);
+    if (numWritten > type.getNumElements() - numWritten) {
+      std::optional<SmallVector<Box>> others =
+          subtract(wholeBox(type.getShape()), boxes);
+      if (!others)
+        return failure();
+      boxes = std::move(*others);
+      mask.negated = !mask.negated;
+    }
+    if (boxes.size() > maxWrittenBoxes)
+      return failure();
+
+    Value result = mask.negated ? onTrue : onFalse;
+    Value written = mask.negated ? onFalse : onTrue;
+    bool writtenSingleUse = mask.negated ? onFalseSingleUse : onTrueSingleUse;
+    // Without a box to write, the operand takes the place of `op` as it is.
+    if (boxes.empty()) {
+      if (!hasCompatibleSharding(op->getResult(0), result))
+        return failure();
+      rewriter.replaceOp(op, result);
+      return success();
+    }
+    if (onlySingleBeneficial) {
+      if (boxes.size() != 1 || numSlicedDims(boxes[0], type.getShape()) < 2)
+        return failure();
+      if (!isConstantOrConstantBroadcast(written) &&
+          !(writtenSingleUse && written.getDefiningOp()))
+        return failure();
+    }
+    sdy::TensorShardingPerValueAttr sharding = sdy::getShardingPerValue(op);
+    Attribute mhloSharding = op->getAttr(xla::kMhloSharding);
+    RankedTensorType indexType =
+        RankedTensorType::get({}, rewriter.getI32Type());
+    SmallVector<int64_t> strides(type.getRank(), 1);
+    for (const Box &box : boxes) {
+      SmallVector<int64_t> limits;
+      SmallVector<Value> starts;
+      for (auto [start, size] : llvm::zip_equal(box.start, box.size)) {
+        limits.push_back(start + size);
+        starts.push_back(stablehlo::ConstantOp::create(
+            rewriter, op->getLoc(), indexType,
+            cast<ElementsAttr>(makeAttr(indexType, start))));
+      }
+      Value update = stablehlo::SliceOp::create(rewriter, op->getLoc(), written,
+                                                box.start, limits, strides);
+      auto updated = stablehlo::DynamicUpdateSliceOp::create(
+          rewriter, op->getLoc(), result, update, starts);
+      if (sharding)
+        sdy::setShardings(updated, sharding);
+      if (mhloSharding)
+        updated->setAttr(xla::kMhloSharding, mhloSharding);
+      result = updated;
+    }
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
+/// A boolean select written with logical operations whose two masks are known
+/// at compile time to hold on complementary elements is one operand with the
+/// boxes of the other written into it:
+///   or(and(mask, a), and(not(mask), b))
+///     -> dynamic_update_slice(b, slice(a, box), box.start)
+struct LogicalSelectStaticMaskToDUS final
+    : CheckedOpRewritePattern<stablehlo::OrOp, LogicalSelectStaticMaskToDUS> {
+  bool onlySingleBeneficial;
+
+  LogicalSelectStaticMaskToDUS(int64_t parameter, MLIRContext *context,
+                               PatternBenefit benefit = 1)
+      : CheckedOpRewritePattern(context, benefit),
+        onlySingleBeneficial(parameter != 0) {}
+
+  LogicalSelectStaticMaskToDUS(MLIRContext *context, PatternBenefit benefit = 1)
+      : LogicalSelectStaticMaskToDUS(0, context, benefit) {}
+
+  using Mask = SelectStaticMaskToDUS::Mask;
+
+  /// The conjunction of `value` with a mask that is known at compile time.
+  struct Masked {
+    Mask mask;
+    Value value;
+  };
+
+  /// Returns the mask and the other operand of `value` if it is the
+  /// conjunction of a mask that is known at compile time with another value.
+  static std::optional<Masked> matchMasked(Value value) {
+    auto conjunction = value.getDefiningOp<stablehlo::AndOp>();
+    if (!conjunction)
+      return std::nullopt;
+    for (unsigned i = 0; i < 2; ++i) {
+      if (std::optional<Mask> mask = SelectStaticMaskToDUS::staticMask(
+              conjunction->getOperand(i), SelectStaticMaskToDUS::maxDepth))
+        return Masked{std::move(*mask), conjunction->getOperand(1 - i)};
+    }
+    return std::nullopt;
+  }
+
+  LogicalResult matchAndRewriteImpl(stablehlo::OrOp op,
+                                    PatternRewriter &rewriter) const {
+    std::optional<Masked> lhs = matchMasked(op.getLhs());
+    if (!lhs)
+      return failure();
+    std::optional<Masked> rhs = matchMasked(op.getRhs());
+    if (!rhs)
+      return failure();
+
+    // Every element has to be in exactly one of the two masks.
+    std::optional<Mask> both =
+        SelectStaticMaskToDUS::conjunction(lhs->mask, rhs->mask);
+    std::optional<Mask> neither =
+        SelectStaticMaskToDUS::disjunction(lhs->mask, rhs->mask);
+    if (!both || !neither)
+      return failure();
+    neither->negated = !neither->negated;
+    ArrayRef<int64_t> shape = op.getType().getShape();
+    if (!SelectStaticMaskToDUS::isEmpty(*both, shape) ||
+        !SelectStaticMaskToDUS::isEmpty(*neither, shape))
+      return failure();
+
+    bool lhsSingleUse = lhs->value.hasOneUse() && op.getLhs().hasOneUse();
+    bool rhsSingleUse = rhs->value.hasOneUse() && op.getRhs().hasOneUse();
+    return SelectStaticMaskToDUS::replaceWithUpdates(
+        op, std::move(lhs->mask), lhs->value, rhs->value, rewriter,
+        onlySingleBeneficial, lhsSingleUse, rhsSingleUse);
+  }
+};
+
 // Two nested selects sharing a branch merge their predicates:
 //   select(p, a, select(q, a, c)) -> select(or(p, q), a, c)
 //   select(p, select(q, c, a), a) -> select(and(p, q), c, a)

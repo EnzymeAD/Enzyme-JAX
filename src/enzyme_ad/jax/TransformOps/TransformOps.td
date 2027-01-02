@@ -1962,6 +1962,11 @@ def SelectPadToDUS : EnzymeHLOPatternOp<
   let patterns = ["SelectPadToDUS"];
 }
 
+def SelectStaticMaskToDUS
+    : EnzymeHLOOptionalParameterPatternOp<"select_static_mask_to_dus"> {
+  let patterns = ["SelectStaticMaskToDUS", "LogicalSelectStaticMaskToDUS"];
+}
+
 def SelectToLogical : EnzymeHLOPatternOp<
     "select_to_logical"> {
   let patterns = ["SelectToLogical"];
