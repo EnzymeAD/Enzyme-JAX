@@ -1041,6 +1041,7 @@ def EigOp : EnzymeXLA_Op<"linalg.eig", [Pure]> {
   }];
 
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 def GeqrfOp : EnzymeXLA_Op<"lapack.geqrf", [Pure]> {
@@ -1429,6 +1430,7 @@ def GeevOp : EnzymeXLA_Op<"lapack.geev", [Pure, AllTypesMatch<["left_eigenvector
   }];
 
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 def SyevdOp : EnzymeXLA_Op<"lapack.syevd", [Pure, AllTypesMatch<["input", "eigenvectors"]>,
@@ -1493,6 +1495,7 @@ def HeevdOp : EnzymeXLA_Op<"lapack.heevd", [Pure, AllTypesMatch<["input", "eigen
   }];
 
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 // Special Functions - Bessel Functions

@@ -2479,6 +2479,125 @@ struct SkipUnusedSingularVectors : public OpRewritePattern<OpTy> {
   }
 };
 
+/// Sets `hermitian` if the input is real and guaranteed to be symmetric, and
+/// converts the results back to complex.
+struct EigOfSymmetricMatrix : public OpRewritePattern<EigOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(EigOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getHermitian())
+      return rewriter.notifyMatchFailure(op, "already marked as Hermitian");
+
+    auto input = op.getInput();
+    auto inputType = input.getType();
+    // a complex matrix with A = A^T is not Hermitian
+    if (isa<ComplexType>(inputType.getElementType()))
+      return rewriter.notifyMatchFailure(op, "input is complex");
+
+    if (!enzyme::guaranteedSymmetricResult(input, rewriter))
+      return rewriter.notifyMatchFailure(
+          op, "input is not guaranteed to be symmetric");
+
+    SmallVector<Type> resultTypes = {
+        RankedTensorType::get(inputType.getShape().drop_back(),
+                              inputType.getElementType()),
+        inputType, op.getInfo().getType()};
+    auto eigOp = EigOp::create(rewriter, op.getLoc(), resultTypes, input,
+                               /*hermitian=*/true, /*uplo=*/LapackUploAttr());
+
+    Value eigenvalues = stablehlo::ConvertOp::create(
+        rewriter, op.getLoc(), op.getEigenvalues().getType(),
+        eigOp.getEigenvalues());
+    Value eigenvectors = stablehlo::ConvertOp::create(
+        rewriter, op.getLoc(), op.getEigenvectors().getType(),
+        eigOp.getEigenvectors());
+    rewriter.replaceOp(op,
+                       ValueRange{eigenvalues, eigenvectors, eigOp.getInfo()});
+    return success();
+  }
+};
+
+/// Replaces `geev` with `syevd` if the input is real and guaranteed to be
+/// symmetric.
+struct GeevOfSymmetricMatrix : public OpRewritePattern<GeevOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(GeevOp op,
+                                PatternRewriter &rewriter) const override {
+    auto input = op.getInput();
+    auto inputType = input.getType();
+    // a complex matrix with A = A^T is not Hermitian
+    if (isa<ComplexType>(inputType.getElementType()))
+      return rewriter.notifyMatchFailure(op, "input is complex");
+
+    if (!enzyme::guaranteedSymmetricResult(input, rewriter))
+      return rewriter.notifyMatchFailure(
+          op, "input is not guaranteed to be symmetric");
+
+    SmallVector<Type> resultTypes = {
+        RankedTensorType::get(inputType.getShape().drop_back(),
+                              inputType.getElementType()),
+        inputType, op.getInfo().getType()};
+    auto syevdOp = SyevdOp::create(
+        rewriter, op.getLoc(), resultTypes, input, LapackUplo::F,
+        op.getComputeLeftEigenvectors() || op.getComputeRightEigenvectors());
+
+    Value eigenvalues = stablehlo::ConvertOp::create(
+        rewriter, op.getLoc(), op.getEigenvalues().getType(),
+        syevdOp.getEigenvalues());
+    Value eigenvectors = stablehlo::ConvertOp::create(
+        rewriter, op.getLoc(), op.getRightEigenvectors().getType(),
+        syevdOp.getEigenvectors());
+
+    // A = A^T, so its left and right eigenvectors are the same
+    rewriter.replaceOp(op, ValueRange{eigenvalues, eigenvectors, eigenvectors,
+                                      syevdOp.getInfo()});
+    return success();
+  }
+};
+
+/// Skips the computation of the eigenvectors if they are not used.
+template <typename OpTy>
+struct SkipUnusedEigenvectors : public OpRewritePattern<OpTy> {
+  using OpRewritePattern<OpTy>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(OpTy op,
+                                PatternRewriter &rewriter) const override {
+    if (!op.getComputeEigenvectors() || !op.getEigenvectors().use_empty())
+      return failure();
+
+    rewriter.modifyOpInPlace(op, [&] {
+      op.setComputeEigenvectorsAttr(rewriter.getBoolAttr(false));
+    });
+    return success();
+  }
+};
+
+/// Skips the computation of the left and right eigenvectors of `geev` that are
+/// not used.
+struct SkipUnusedGeevEigenvectors : public OpRewritePattern<GeevOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(GeevOp op,
+                                PatternRewriter &rewriter) const override {
+    bool skipLeft =
+        op.getComputeLeftEigenvectors() && op.getLeftEigenvectors().use_empty();
+    bool skipRight = op.getComputeRightEigenvectors() &&
+                     op.getRightEigenvectors().use_empty();
+    if (!skipLeft && !skipRight)
+      return failure();
+
+    rewriter.modifyOpInPlace(op, [&] {
+      if (skipLeft)
+        op.setComputeLeftEigenvectorsAttr(rewriter.getBoolAttr(false));
+      if (skipRight)
+        op.setComputeRightEigenvectorsAttr(rewriter.getBoolAttr(false));
+    });
+    return success();
+  }
+};
+
 } // namespace
 
 void QRFactorizationOp::getCanonicalizationPatterns(RewritePatternSet &results,
@@ -2557,6 +2676,26 @@ void GesvjOp::getCanonicalizationPatterns(RewritePatternSet &results,
                                           MLIRContext *context) {
   results.add<DropRedundantFullSVD<GesvjOp>>(context);
   results.add<SkipUnusedSingularVectors<GesvjOp>>(context);
+}
+
+void EigOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                        MLIRContext *context) {
+  results.add<EigOfSymmetricMatrix>(context);
+}
+
+void GeevOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                         MLIRContext *context) {
+  results.add<GeevOfSymmetricMatrix, SkipUnusedGeevEigenvectors>(context);
+}
+
+void SyevdOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                          MLIRContext *context) {
+  results.add<SkipUnusedEigenvectors<SyevdOp>>(context);
+}
+
+void HeevdOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                          MLIRContext *context) {
+  results.add<SkipUnusedEigenvectors<HeevdOp>>(context);
 }
 
 namespace {
