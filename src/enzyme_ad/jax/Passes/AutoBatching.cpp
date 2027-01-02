@@ -973,8 +973,8 @@ SliceToBatchBase::matchAndRewriteImpl(stablehlo::SliceOp sliceOp,
   Operation *insertionPoint = &*rangeEnd;
   auto moveBeforePoint = [&](Operation *op) {
     op->moveBefore(insertionPoint);
-    if (blockOrder)
-      blockOrder->notifyOperationInserted(
+    if (auto *order = enzyme::effectiveBlockOrder(blockOrder))
+      order->notifyOperationInserted(
           op, OpBuilder::InsertPoint(block, block->end()));
     insertionPoint = op;
   };

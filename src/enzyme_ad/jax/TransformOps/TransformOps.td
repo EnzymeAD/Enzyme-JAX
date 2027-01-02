@@ -34,7 +34,7 @@ def BlockOrderPatternDescriptorOpInterface :
 }
 
 def ApplyEnzymeHLOPatternsOp : TransformDialectOp<"enzyme_hlo.apply_patterns",
-    [TransformOpInterface, TransformEachOpTrait,
+    [DeclareOpInterfaceMethods<TransformOpInterface>,
      DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
      ReportTrackingListenerFailuresOpTrait]
         # GraphRegionNoTerminator.traits> {
@@ -63,14 +63,6 @@ def ApplyEnzymeHLOPatternsOp : TransformDialectOp<"enzyme_hlo.apply_patterns",
         CArg<"function_ref<void(OpBuilder &, Location)>", "nullptr">:
             $bodyBuilder)>,
   ];
-
-  let extraClassDeclaration = [{
-    ::mlir::DiagnosedSilenceableFailure applyToOne(
-      ::mlir::transform::TransformRewriter &rewriter,
-      ::mlir::Operation *target,
-      ::mlir::transform::ApplyToEachResultList &results,
-      ::mlir::transform::TransformState &state);
-  }];
 }
 
 class EnzymeHLOPatternOp<string mnemonic, list<Trait> traits = []>

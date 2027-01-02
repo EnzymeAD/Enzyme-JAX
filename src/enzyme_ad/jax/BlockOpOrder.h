@@ -70,6 +70,30 @@ private:
   DenseMap<Block *, DenseMap<Operation *, uint64_t>> orders;
 };
 
+/// Active `BlockOpOrder` on this thread for cached pattern sets that do not
+/// capture a per-run `BlockOpOrder *`.
+inline thread_local BlockOpOrder *activeBlockOrder = nullptr;
+
+/// Returns `explicitOrder` when non-null, otherwise the thread's active order.
+inline BlockOpOrder *effectiveBlockOrder(BlockOpOrder *explicitOrder) {
+  return explicitOrder ? explicitOrder : activeBlockOrder;
+}
+
+/// Sets `activeBlockOrder` for its lifetime.
+class ActiveBlockOpOrderScope {
+public:
+  explicit ActiveBlockOpOrderScope(BlockOpOrder *order)
+      : previous(activeBlockOrder) {
+    activeBlockOrder = order;
+  }
+  ~ActiveBlockOpOrderScope() { activeBlockOrder = previous; }
+  ActiveBlockOpOrderScope(const ActiveBlockOpOrderScope &) = delete;
+  ActiveBlockOpOrderScope &operator=(const ActiveBlockOpOrderScope &) = delete;
+
+private:
+  BlockOpOrder *previous;
+};
+
 } // namespace enzyme
 } // namespace mlir
 
