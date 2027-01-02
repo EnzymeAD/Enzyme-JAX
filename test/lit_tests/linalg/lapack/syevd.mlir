@@ -1,4 +1,5 @@
 // RUN: enzymexlamlir-opt --split-input-file --verify-diagnostics %s | FileCheck %s
+// RUN: enzymexlamlir-opt --canonicalize --split-input-file --verify-diagnostics %s | FileCheck %s --check-prefix=CANON
 
 // CHECK-LABEL: func.func @upper(
 func.func @upper(%arg0: tensor<8x8xf32>) -> (tensor<8xf32>, tensor<8x8xf32>, tensor<i32>) {
@@ -61,3 +62,21 @@ func.func @syevd_eigenvalues_shape(%arg0: tensor<8x8xf32>) -> tensor<4xf32> {
   %0:3 = enzymexla.lapack.syevd %arg0 <{uplo = #enzymexla.uplo<U>}> : (tensor<8x8xf32>) -> (tensor<4xf32>, tensor<8x8xf32>, tensor<i32>)
   return %0#0 : tensor<4xf32>
 }
+
+// -----
+
+func.func @unused_eigenvectors(%arg0: tensor<4x4xf32>) -> tensor<4xf32> {
+  %w, %v, %info = enzymexla.lapack.syevd %arg0 <{uplo = #enzymexla.uplo<L>}> : (tensor<4x4xf32>) -> (tensor<4xf32>, tensor<4x4xf32>, tensor<i32>)
+  return %w : tensor<4xf32>
+}
+
+// CANON-LABEL: func.func @unused_eigenvectors(
+// CANON: enzymexla.lapack.syevd %arg0 <compute_eigenvectors = false, uplo = L> :
+
+func.func @used_eigenvectors(%arg0: tensor<4x4xf32>) -> tensor<4x4xf32> {
+  %w, %v, %info = enzymexla.lapack.syevd %arg0 <{uplo = #enzymexla.uplo<L>}> : (tensor<4x4xf32>) -> (tensor<4xf32>, tensor<4x4xf32>, tensor<i32>)
+  return %v : tensor<4x4xf32>
+}
+
+// CANON-LABEL: func.func @used_eigenvectors(
+// CANON: enzymexla.lapack.syevd %arg0 <uplo = L> :
