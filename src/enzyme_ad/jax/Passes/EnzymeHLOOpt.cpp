@@ -38178,6 +38178,40 @@ static SmallVector<NamedAttribute> computeAttrs(Operation *op) {
   return attrs;
 }
 
+/// Returns whether two operations of the same kind have identical attributes
+/// after ignoring `enzymexla.*` value-annotation attributes.
+static bool hasSameComputeAttrs(Operation *lhs, Operation *rhs) {
+  assert(lhs->getName() == rhs->getName() &&
+         "expected operations with the same name");
+  bool sameProperties = lhs->getName().compareOpProperties(
+      lhs->getPropertiesStorage(), rhs->getPropertiesStorage());
+  if (!sameProperties) {
+    if (lhs->getName().getDialectNamespace() == "stablehlo")
+      return false;
+    return computeAttrs(lhs) == computeAttrs(rhs);
+  }
+  DictionaryAttr lhsDiscardable = lhs->getDiscardableAttrDictionary();
+  DictionaryAttr rhsDiscardable = rhs->getDiscardableAttrDictionary();
+  if (lhsDiscardable == rhsDiscardable)
+    return true;
+  auto lhsIt = lhsDiscardable.begin(), lhsEnd = lhsDiscardable.end();
+  auto rhsIt = rhsDiscardable.begin(), rhsEnd = rhsDiscardable.end();
+  while (true) {
+    while (lhsIt != lhsEnd &&
+           lhsIt->getName().strref().starts_with("enzymexla."))
+      ++lhsIt;
+    while (rhsIt != rhsEnd &&
+           rhsIt->getName().strref().starts_with("enzymexla."))
+      ++rhsIt;
+    if (lhsIt == lhsEnd || rhsIt == rhsEnd)
+      return lhsIt == lhsEnd && rhsIt == rhsEnd;
+    if (*lhsIt != *rhsIt)
+      return false;
+    ++lhsIt;
+    ++rhsIt;
+  }
+}
+
 struct ConcatElementwise final
     : CheckedOpRewritePattern<stablehlo::ConcatenateOp, ConcatElementwise> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
@@ -38202,7 +38236,7 @@ struct ConcatElementwise final
           Operation *first = concatOpOperands[0];
           if (first->getName() != vdefOp->getName() ||
               first->getNumOperands() != vdefOp->getNumOperands() ||
-              computeAttrs(first) != computeAttrs(vdefOp))
+              !hasSameComputeAttrs(first, vdefOp))
             return failure();
         }
 
@@ -38293,7 +38327,7 @@ struct ConcatElementwiseSlice final
       if (first) {
         if (first->getName() != elem->getName() ||
             first->getNumOperands() != elem->getNumOperands() ||
-            computeAttrs(first) != computeAttrs(elem))
+            !hasSameComputeAttrs(first, elem))
           return failure();
         for (auto [a, b] : llvm::zip(first->getOperands(), elem->getOperands()))
           if (cast<RankedTensorType>(a.getType()).getElementType() !=
@@ -44422,23 +44456,26 @@ static bool sameBroadcast(Operation *a, Operation *b) {
   return true;
 }
 
-static bool stacksWith(Value v, Operation *first) {
+static bool isStackableReusable(Operation *op) {
+  return isa<stablehlo::BroadcastInDimOp, stablehlo::ReshapeOp,
+             stablehlo::TransposeOp>(op) ||
+         stablehlo::hasTraitElementwise(op);
+}
+
+static bool stacksWith(Value v, Operation *first, bool reusable) {
   Operation *op = v.getDefiningOp();
   if (!op || op->getName() != first->getName() ||
       op->getNumOperands() != first->getNumOperands())
     return false;
-  // Attributes define the computation, except a broadcast's mapping of its
-  // unit operand dimensions (a spelling), compared by what it computes.
-  if (computeAttrs(op) != computeAttrs(first) && !sameBroadcast(op, first))
-    return false;
-  if (!v.hasOneUse() &&
-      !isa<stablehlo::BroadcastInDimOp, stablehlo::ReshapeOp,
-           stablehlo::TransposeOp>(op) &&
-      !stablehlo::hasTraitElementwise(op))
+  if (!reusable && !v.hasOneUse())
     return false;
   for (auto [a, b] : llvm::zip(op->getOperands(), first->getOperands()))
     if (a.getType() != b.getType())
       return false;
+  // Attributes define the computation, except a broadcast's mapping of its
+  // unit operand dimensions (a spelling), compared by what it computes.
+  if (!hasSameComputeAttrs(op, first) && !sameBroadcast(op, first))
+    return false;
   if (auto reduce = dyn_cast<stablehlo::ReduceOp>(op))
     return OperationEquivalence::isRegionEquivalentTo(
         &reduce.getBody(), &cast<stablehlo::ReduceOp>(first).getBody(),
@@ -44463,9 +44500,15 @@ static unsigned matchStacked(ArrayRef<Value> vals,
     return idx;
   }
   Operation *first = vals[0].getDefiningOp();
-  if (!first || !isStackableOp(first) ||
-      !llvm::all_of(vals, [&](Value v) { return stacksWith(v, first); }))
+  if (!first || !isStackableOp(first))
     return idx;
+  bool reusable = isStackableReusable(first);
+  if (!reusable && !vals[0].hasOneUse())
+    return idx;
+  for (Value v : vals.drop_front()) {
+    if (!stacksWith(v, first, reusable))
+      return idx;
+  }
   // A reduction's init value stays a scalar: the terms must share it.
   if (isa<stablehlo::ReduceOp>(first)) {
     for (Value v : vals)
@@ -44791,8 +44834,11 @@ private:
   // Both terms are computed by the same elementwise op or contraction.
   static bool areComputedAlike(ArrayRef<Value> vals) {
     Operation *first = vals[0].getDefiningOp();
-    return first && computes(first) && isStackableOp(first) &&
-           stacksWith(vals[0], first) && stacksWith(vals[1], first);
+    if (!first || !computes(first) || !isStackableOp(first))
+      return false;
+    bool reusable = isStackableReusable(first);
+    return (reusable || vals[0].hasOneUse()) &&
+           stacksWith(vals[1], first, reusable);
   }
 
   // The first position where the terms take different slices of one tensor.
