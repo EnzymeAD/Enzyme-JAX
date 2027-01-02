@@ -67,6 +67,104 @@ struct LowerRcpApproxFtzOpToStableHLO
   }
 };
 
+// Lower a tensor-typed enzymexla.math.hypot using 3-regime power-of-two
+// scaling: sqrt((|x| * s)^2 + (|y| * s)^2) * (1 / s), where s in {2^-k, 1,
+// 2^k}. Unlike hi * sqrt(1 + (lo / hi)^2), this avoids division (which is
+// slower, adds rounding error, and fails on TPU for |hi| > 2^126 where 1/hi
+// flushes to zero) and needs no special case for (0, 0). It returns +inf when
+// either argument is infinite, even if the other is NaN.
+struct LowerHypotOpToStableHLO : public OpRewritePattern<enzymexla::HypotOp> {
+  std::string backend;
+
+  LowerHypotOpToStableHLO(std::string backend, MLIRContext *context)
+      : OpRewritePattern(context), backend(std::move(backend)) {}
+
+  LogicalResult matchAndRewrite(enzymexla::HypotOp op,
+                                PatternRewriter &rewriter) const override {
+    // Scalar and vector operands are polygeist-to-llvm's to lower.
+    auto tensorTy = dyn_cast<RankedTensorType>(op.getType());
+    if (!tensorTy || !tensorTy.hasStaticShape())
+      return failure();
+    auto elemTy = dyn_cast<FloatType>(tensorTy.getElementType());
+    if (!elemTy)
+      return failure();
+
+    Location loc = op.getLoc();
+    const llvm::fltSemantics &sem = elemTy.getFloatSemantics();
+    // TPU emulates f64 as double-float (two f32 limbs with an 8-bit exponent),
+    // so IEEE f64 scale factors (2^+-563) overflow/underflow to inf/0 there.
+    // Use f32-range exponents on TPU f64 so scaling stays finite and avoids
+    // 0 * inf = NaN.
+    const llvm::fltSemantics &scaleSem = (backend == "tpu" && elemTy.isF64())
+                                             ? llvm::APFloat::IEEEsingle()
+                                             : sem;
+    HypotScaleExponents exps = getHypotScaleExponents(scaleSem);
+
+    APFloat oneVal = APFloat::getOne(sem);
+    Value one = createConstantOpFromScalar(rewriter, loc, tensorTy, oneVal);
+    Value hiThresh = createConstantOpFromScalar(
+        rewriter, loc, tensorTy,
+        llvm::scalbn(oneVal, exps.hiExp, APFloat::rmNearestTiesToEven));
+    Value loThresh = createConstantOpFromScalar(
+        rewriter, loc, tensorTy,
+        llvm::scalbn(oneVal, exps.loExp, APFloat::rmNearestTiesToEven));
+    Value scaleDown = createConstantOpFromScalar(
+        rewriter, loc, tensorTy,
+        llvm::scalbn(oneVal, -exps.scaleExp, APFloat::rmNearestTiesToEven));
+    Value scaleUp = createConstantOpFromScalar(
+        rewriter, loc, tensorTy,
+        llvm::scalbn(oneVal, exps.scaleExp, APFloat::rmNearestTiesToEven));
+
+    auto cmpFloat = stablehlo::ComparisonTypeAttr::get(
+        rewriter.getContext(), stablehlo::ComparisonType::FLOAT);
+
+    Value absX = stablehlo::AbsOp::create(rewriter, loc, op.getLhs());
+    Value absY = stablehlo::AbsOp::create(rewriter, loc, op.getRhs());
+    Value m = stablehlo::MaxOp::create(rewriter, loc, absX, absY);
+
+    Value isHi = stablehlo::CompareOp::create(
+        rewriter, loc, m, hiThresh, stablehlo::ComparisonDirection::GE,
+        cmpFloat);
+    Value isLo = stablehlo::CompareOp::create(
+        rewriter, loc, m, loThresh, stablehlo::ComparisonDirection::LE,
+        cmpFloat);
+
+    Value scaleLo =
+        stablehlo::SelectOp::create(rewriter, loc, isLo, scaleUp, one);
+    Value scale =
+        stablehlo::SelectOp::create(rewriter, loc, isHi, scaleDown, scaleLo);
+    Value invScaleLo =
+        stablehlo::SelectOp::create(rewriter, loc, isLo, scaleDown, one);
+    Value invScale =
+        stablehlo::SelectOp::create(rewriter, loc, isHi, scaleUp, invScaleLo);
+
+    Value sx = stablehlo::MulOp::create(rewriter, loc, absX, scale);
+    Value sy = stablehlo::MulOp::create(rewriter, loc, absY, scale);
+    Value sx2 = stablehlo::MulOp::create(rewriter, loc, sx, sx);
+    Value sy2 = stablehlo::MulOp::create(rewriter, loc, sy, sy);
+    Value sumSq = stablehlo::AddOp::create(rewriter, loc, sx2, sy2);
+    Value root = stablehlo::SqrtOp::create(rewriter, loc, sumSq);
+    Value result = stablehlo::MulOp::create(rewriter, loc, root, invScale);
+
+    if (llvm::APFloatBase::semanticsHasInf(sem)) {
+      Value inf = createConstantOpFromScalar(rewriter, loc, tensorTy,
+                                             APFloat::getInf(sem));
+      Value xIsInf = stablehlo::CompareOp::create(
+          rewriter, loc, absX, inf, stablehlo::ComparisonDirection::EQ,
+          cmpFloat);
+      Value yIsInf = stablehlo::CompareOp::create(
+          rewriter, loc, absY, inf, stablehlo::ComparisonDirection::EQ,
+          cmpFloat);
+      Value eitherInf = stablehlo::OrOp::create(rewriter, loc, xIsInf, yIsInf);
+      result =
+          stablehlo::SelectOp::create(rewriter, loc, eitherInf, inf, result);
+    }
+
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
 // Lower a tensor-typed enzyme.binomial_progress(n, s) to the Revolve advance
 // distance. Enzyme's own lower-enzyme-binomial-progress handles the scalar form
 // on scf/arith and skips tensors, leaving them to this pattern; the two mirror
@@ -1096,7 +1194,8 @@ bool lowerEnzymeXLAMath(Operation *op, std::string backend,
   patterns.add<LowerBinomialProgressOpToStableHLO,
                LowerEnzymeTransposeToStableHLO, LowerRcpApproxFtzOpToStableHLO>(
       context);
-  patterns.add<AttentionOpLowering, AttentionGradOpLowering>(backend, context);
+  patterns.add<LowerHypotOpToStableHLO, AttentionOpLowering,
+               AttentionGradOpLowering>(backend, context);
   patterns.add<FmaOpLowering>(backend, decomposeTpuFma, context);
 
   GreedyRewriteConfig config;
