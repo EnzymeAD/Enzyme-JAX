@@ -997,30 +997,41 @@ def SVDFactorizationOp : EnzymeXLA_Op<"linalg.svd", [Pure]> {
   let hasCanonicalizer = 1;
 }
 
-def EighOp : EnzymeXLA_Op<"linalg.eigh", [Pure, AllTypesMatch<["input", "eigenvectors"]>]> {
-  let summary = "Eigendecomposition of a symmetric (Hermitian if complex) matrix.";
+def EigOp : EnzymeXLA_Op<"linalg.eig", [Pure]> {
+  let summary = "Eigendecomposition of a square matrix.";
 
   let description = [{
-    This operation decomposes a symmetric (Hermitian if complex) matrix A of
-    shape [..., n, n] as A = V * diag(W) * V^H, where the eigenvalues W are
-    real.
+    This operation computes the eigenvalues W and the right eigenvectors V of a
+    square matrix A of shape [..., n, n], such that A * V = V * diag(W).
 
-    `eigenvalues` has shape [..., n], in ascending order. The columns of
-    `eigenvectors` are the orthonormal eigenvectors; its contents are
-    unspecified if `compute_eigenvectors` is false. `info` has shape [...] and
-    is non-zero for the matrices whose decomposition failed.
+    `hermitian` states that A is equal to its conjugate transpose, i.e. that it
+    is Hermitian, or symmetric if A is real. The results are unspecified if that
+    is not the case. It determines the element types of the results:
 
-    Only the triangle of `input` selected by `uplo` is read.
+    - If set, `eigenvalues` is real and `eigenvectors` has the element type of
+      `input`. The eigenvalues are in ascending order and the eigenvectors are
+      orthonormal, such that A = V * diag(W) * V^H.
+    - Otherwise, both are complex, because a real matrix can have complex
+      eigenvalues. The eigenvalues are in no particular order and the
+      eigenvectors have unit norm.
+
+    `uplo` is only valid if `hermitian` is set. `U` or `L` selects the triangle
+    of `input` that defines A; the other triangle is not read and can hold any
+    values. If it is `F` or not set, `input` must hold all of A.
+
+    `eigenvalues` has shape [..., n]. The columns of `eigenvectors` are the
+    eigenvectors. `info` has shape [...] and is non-zero for the matrices whose
+    decomposition failed.
   }];
 
   let arguments = (ins
     EnzymeXLA_FpOrComplexMatrix:$input,
-    EnzymeXLA_LapackUploAttr:$uplo,
-    DefaultValuedAttr<BoolAttr, "true">:$compute_eigenvectors
+    UnitAttr:$hermitian,
+    OptionalAttr<EnzymeXLA_LapackUploAttr>:$uplo
   );
 
   let results = (outs
-    HLO_FpTensor:$eigenvalues,
+    HLO_FpOrComplexTensor:$eigenvalues,
     EnzymeXLA_FpOrComplexMatrix:$eigenvectors,
     HLO_IntTensor:$info
   );

@@ -1910,22 +1910,38 @@ LogicalResult SVDFactorizationOp::verify() {
   return success();
 }
 
-LogicalResult EighOp::verify() {
+LogicalResult EigOp::verify() {
   auto inputType = getInput().getType();
   auto shape = inputType.getShape();
 
   if (shape.size() < 2 || shape[shape.size() - 1] != shape[shape.size() - 2])
     return emitOpError("requires the input to be a (batch of) square matrices");
 
-  // eigenvalues are real, also for complex matrices
-  auto realType = inputType.getElementType();
-  if (auto complexType = dyn_cast<ComplexType>(realType))
-    realType = complexType.getElementType();
+  if (getUplo() && !getHermitian())
+    return emitOpError("requires `hermitian` to be set if `uplo` is");
 
-  if (getEigenvalues().getType() !=
-      RankedTensorType::get(shape.drop_back(), realType))
-    return emitOpError("requires the eigenvalues to have the real element type "
-                       "and the leading ndim-1 dimensions of the input");
+  Type eigenvectorsElementType = inputType.getElementType();
+  Type eigenvaluesElementType = eigenvectorsElementType;
+  auto complexType = dyn_cast<ComplexType>(eigenvectorsElementType);
+  if (getHermitian()) {
+    if (complexType)
+      eigenvaluesElementType = complexType.getElementType();
+  } else if (!complexType) {
+    // a real matrix can have complex eigenvalues
+    eigenvectorsElementType = ComplexType::get(eigenvectorsElementType);
+    eigenvaluesElementType = eigenvectorsElementType;
+  }
+
+  auto eigenvaluesType =
+      RankedTensorType::get(shape.drop_back(), eigenvaluesElementType);
+  if (getEigenvalues().getType() != eigenvaluesType)
+    return emitOpError("requires the eigenvalues to have type ")
+           << eigenvaluesType;
+
+  auto eigenvectorsType = RankedTensorType::get(shape, eigenvectorsElementType);
+  if (getEigenvectors().getType() != eigenvectorsType)
+    return emitOpError("requires the eigenvectors to have type ")
+           << eigenvectorsType;
 
   if (getInfo().getType().getShape() != shape.drop_back(2))
     return emitOpError(
