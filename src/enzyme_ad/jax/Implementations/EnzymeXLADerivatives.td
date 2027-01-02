@@ -75,6 +75,7 @@ def EQ : GlobalExpr</*needsprimal*/0, /*needsshadow*/0, "ComparisonDirection::EQ
 
 def SelectIfGeluNone : StaticSelect<"cast<enzymexla::GeluOp>(op).getGeluApproximation() == enzymexla::GeluApproximation::NONE">;
 def SelectIfGeluTanh : StaticSelect<"cast<enzymexla::GeluOp>(op).getGeluApproximation() == enzymexla::GeluApproximation::TANH">;
+def SelectIfTensor : StaticSelect<"isa<TensorType>(op->getResult(0).getType())">;
 
 // Others
 def CheckedMul : SubRoutine<(Op $diffret, $x),
@@ -316,8 +317,14 @@ def : EnzymeXLADerivative<"GeluOp", (Op $input),
 
 def : EnzymeXLADerivative<"HypotOp", (Op $x, $y),
   [
-    (CheckedMul (DiffeRet), (Div $x, (Hypot $x, $y))),
-    (CheckedMul (DiffeRet), (Div $y, (Hypot $x, $y)))
+    (SelectIfTensor
+      (CheckedMul (DiffeRet), (Div $x, (Hypot $x, $y))),
+      (CheckedMulF (DiffeRet), (DivF $x, (Hypot $x, $y)))
+    ),
+    (SelectIfTensor
+      (CheckedMul (DiffeRet), (Div $y, (Hypot $x, $y))),
+      (CheckedMulF (DiffeRet), (DivF $y, (Hypot $x, $y)))
+    )
   ]
 >;
 
