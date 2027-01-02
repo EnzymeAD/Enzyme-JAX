@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <numeric>
+#include <optional>
 
 #define DEBUG_TYPE "lower-enzymexla-lapack"
 
@@ -82,12 +83,13 @@ static SmallVector<Value> createBatchedJITCall(
 }
 
 // Allocates a stack slot holding the integer `value` and returns its address.
+// `name` is the one of `JITCallOpBodyBuilder::constant`.
 static Value allocateStackSlot(JITCallOpBodyBuilder &body, Type type,
-                               int64_t value) {
+                               int64_t value, StringRef name = {}) {
   Value address = LLVM::AllocaOp::create(
       body, LLVM::LLVMPointerType::get(body.getContext()), type,
       body.constant(body.getI64Type(), 1));
-  LLVM::StoreOp::create(body, body.constant(type, value), address);
+  LLVM::StoreOp::create(body, body.constant(type, value, name), address);
   return address;
 }
 
@@ -3910,16 +3912,6 @@ private:
     JITCallOpBuilder jit(rewriter, op.getLoc(),
                          "enzymexla_wrapper_lapack_" + fn,
                          /*sideEffectFree=*/true, batchShape);
-    JITOperand jobvl =
-        jit.in(stablehlo::ConstantOp::create(
-                   rewriter, op.getLoc(),
-                   rewriter.getIntegerAttr(charType, computeLeft ? 'V' : 'N')),
-               /*batch=*/false);
-    JITOperand jobvr =
-        jit.in(stablehlo::ConstantOp::create(
-                   rewriter, op.getLoc(),
-                   rewriter.getIntegerAttr(charType, computeRight ? 'V' : 'N')),
-               /*batch=*/false);
     JITOperand n = jit.in(
         stablehlo::ConstantOp::create(
             rewriter, op.getLoc(), rewriter.getIntegerAttr(blasIntType, size)),
@@ -3938,26 +3930,13 @@ private:
     SmallVector<JITOperand> outputs = {jit.out(eigenvaluesType, 0)};
     if (!complexType)
       outputs.push_back(jit.out(eigenvaluesType, 0));
-    SmallVector<JITCallArg> args = {jobvl, jobvr, n, a, lda};
-    llvm::append_range(args, outputs);
+    SmallVector<JITCallArg> eigenvaluesArgs(outputs.begin(), outputs.end());
 
-    for (bool isComputed : {computeLeft, computeRight}) {
-      // LAPACK does not access the eigenvectors that are not computed
-      int64_t vectorsSize = isComputed ? size : 1;
-      SmallVector<int64_t> vectorsShape(batchShape);
-      vectorsShape.append({vectorsSize, vectorsSize});
-      JITOperand vectors = jit.out(
-          RankedTensorType::get(vectorsShape, elementType), 0, ColMajor);
-      JITOperand ldv =
-          jit.in(stablehlo::ConstantOp::create(
-                     rewriter, op.getLoc(),
-                     rewriter.getIntegerAttr(
-                         blasIntType, std::max<int64_t>(1, vectorsSize))),
-                 /*batch=*/false);
-      outputs.push_back(vectors);
-      args.push_back(vectors);
-      args.push_back(ldv);
-    }
+    std::optional<JITOperand> left, right;
+    if (computeLeft)
+      left = outputs.emplace_back(jit.out(inputType, 0, ColMajor));
+    if (computeRight)
+      right = outputs.emplace_back(jit.out(inputType, 0, ColMajor));
     JITOperand info =
         jit.out(RankedTensorType::get(batchShape, blasIntType), -1);
     outputs.push_back(info);
@@ -3968,6 +3947,26 @@ private:
       for (JITOperand output : outputs)
         body.setArgAttr(output, LLVM::LLVMDialect::getWriteOnlyAttrName(),
                         Attribute());
+
+      // specialize the wrapper on `jobvl` and `jobvr`, because it only takes
+      // the eigenvectors that are computed
+      Value jobvl =
+          allocateStackSlot(body, charType, computeLeft ? 'V' : 'N', "jobvl");
+      Value jobvr =
+          allocateStackSlot(body, charType, computeRight ? 'V' : 'N', "jobvr");
+
+      SmallVector<JITCallArg> args = {jobvl, jobvr, n, a, lda};
+      llvm::append_range(args, eigenvaluesArgs);
+      for (std::optional<JITOperand> vectors : {left, right}) {
+        // LAPACK does not access the eigenvectors that are not computed, but
+        // requires a valid leading dimension
+        if (vectors)
+          args.push_back(*vectors);
+        else
+          args.push_back(LLVM::ZeroOp::create(
+              body, LLVM::LLVMPointerType::get(body.getContext())));
+        args.push_back(lda);
+      }
 
       // Fortran compilers append the length of each character argument
       Value charLen = body.constant(body.getI64Type(), 1);
@@ -4016,8 +4015,6 @@ private:
     // `info` comes back as a LAPACK int, which can differ from the op's type
     Value infoResult = stablehlo::ConvertOp::create(
         rewriter, op.getLoc(), op.getInfo().getType(), results.pop_back_val());
-    Value rightEigenvectors = results.pop_back_val();
-    Value leftEigenvectors = results.pop_back_val();
     Value eigenvalues = results[0];
     if (!complexType)
       eigenvalues = stablehlo::ComplexOp::create(rewriter, op.getLoc(),
@@ -4025,23 +4022,24 @@ private:
                                                  results[0], results[1]);
 
     auto eigenvectorsType = op.getRightEigenvectors().getType();
-    if (!computeLeft)
-      leftEigenvectors = stablehlo::ConstantOp::create(
-          rewriter, op.getLoc(), eigenvectorsType,
-          cast<ElementsAttr>(makeAttr(eigenvectorsType, 0)));
-    else if (!complexType)
-      leftEigenvectors = geevUnpackConjugatePairs(
-          rewriter, op.getLoc(), eigenvalues, leftEigenvectors);
-    if (!computeRight)
-      rightEigenvectors = stablehlo::ConstantOp::create(
-          rewriter, op.getLoc(), eigenvectorsType,
-          cast<ElementsAttr>(makeAttr(eigenvectorsType, 0)));
-    else if (!complexType)
-      rightEigenvectors = geevUnpackConjugatePairs(
-          rewriter, op.getLoc(), eigenvalues, rightEigenvectors);
+    size_t nextResult = eigenvaluesArgs.size();
+    SmallVector<Value> eigenvectors;
+    for (bool isComputed : {computeLeft, computeRight}) {
+      if (!isComputed) {
+        eigenvectors.push_back(stablehlo::ConstantOp::create(
+            rewriter, op.getLoc(), eigenvectorsType,
+            cast<ElementsAttr>(makeAttr(eigenvectorsType, 0))));
+        continue;
+      }
+      Value vectors = results[nextResult++];
+      if (!complexType)
+        vectors = geevUnpackConjugatePairs(rewriter, op.getLoc(), eigenvalues,
+                                           vectors);
+      eigenvectors.push_back(vectors);
+    }
 
-    rewriter.replaceOp(op, ValueRange{eigenvalues, leftEigenvectors,
-                                      rightEigenvectors, infoResult});
+    rewriter.replaceOp(op, ValueRange{eigenvalues, eigenvectors[0],
+                                      eigenvectors[1], infoResult});
     return success();
   }
 
