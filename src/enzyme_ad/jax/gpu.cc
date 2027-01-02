@@ -44,7 +44,8 @@ template <> struct CallInfo<true> {
 
 template <bool withError>
 static ffi::Error executeCommon(void *stream, std::string_view attr,
-                                ffi::RemainingArgs args) {
+                                ffi::RemainingArgs args,
+                                ffi::RemainingRets rets) {
   // `attr` holds the raw bytes of the CallInfo built by lower-jit.
   if (attr.size() != sizeof(CallInfo<withError>))
     return ffi::Error::InvalidArgument(
@@ -52,14 +53,22 @@ static ffi::Error executeCommon(void *stream, std::string_view attr,
   CallInfo<withError> cinfo;
   std::memcpy(&cinfo, attr.data(), sizeof(cinfo));
 
-  // Results alias operands, so the jitted function only takes the operands.
+  // The jitted entry point picks the buffers it needs by index, so the results
+  // aliasing an operand are passed as well.
   size_t numargs = args.size();
-  const void *ptrs[numargs];
+  size_t numrets = rets.size();
+  const void *ptrs[numargs + numrets];
   for (size_t i = 0; i < numargs; i++) {
     auto buf = args.get<ffi::AnyBuffer>(i);
     if (!buf.has_value())
       return buf.error();
     ptrs[i] = buf->untyped_data();
+  }
+  for (size_t i = 0; i < numrets; i++) {
+    auto buf = rets.get<ffi::AnyBuffer>(i);
+    if (!buf.has_value())
+      return buf.error();
+    ptrs[numargs + i] = (*buf)->untyped_data();
   }
 
   if constexpr (withError) {
@@ -74,8 +83,9 @@ static ffi::Error executeCommon(void *stream, std::string_view attr,
 
 template <bool withError>
 static ffi::Error executeCuda(void *stream, std::string_view attr,
-                              ffi::RemainingArgs args, ffi::RemainingRets) {
-  ffi::Error status = executeCommon<withError>(stream, attr, args);
+                              ffi::RemainingArgs args,
+                              ffi::RemainingRets rets) {
+  ffi::Error status = executeCommon<withError>(stream, attr, args, rets);
   if (status.failure())
     return status;
 #if defined(ENZYMEJAX_CUDA) || defined(REACTANT_CUDA)
@@ -89,8 +99,9 @@ static ffi::Error executeCuda(void *stream, std::string_view attr,
 
 template <bool withError>
 static ffi::Error executeRocm(void *stream, std::string_view attr,
-                              ffi::RemainingArgs args, ffi::RemainingRets) {
-  ffi::Error status = executeCommon<withError>(stream, attr, args);
+                              ffi::RemainingArgs args,
+                              ffi::RemainingRets rets) {
+  ffi::Error status = executeCommon<withError>(stream, attr, args, rets);
   if (status.failure())
     return status;
 #if defined(ENZYMEJAX_ROCM) || defined(REACTANT_ROCM)

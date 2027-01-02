@@ -91,7 +91,9 @@ LogicalResult orderJITCalls(ArrayRef<enzymexla::JITCallOp> callOps) {
                         builder.getDictionaryAttr({})),
         appendAttribute(jitCall.getResAttrsAttr(),
                         builder.getDictionaryAttr({})),
-        builder.getArrayAttr(aliases), jitCall.getXlaSideEffectFreeAttr());
+        builder.getArrayAttr(aliases), jitCall.getXlaSideEffectFreeAttr(),
+        appendAttribute(jitCall.getResultLayoutsAttr(),
+                        builder.getIndexTensorAttr({})));
     enzyme::SetOp::create(builder, jitCall.getLoc(), slot,
                           newJitCall.getResults().back());
 

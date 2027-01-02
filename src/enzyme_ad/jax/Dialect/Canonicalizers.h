@@ -7,9 +7,12 @@
 namespace mlir {
 namespace enzymexla {
 
-inline LogicalResult verifyResultsAliasOperands(Operation *op,
-                                                ArrayAttr outputOperandAliases,
-                                                unsigned numInputs) {
+/// Verifies the entries of `outputOperandAliases`, and that they give every
+/// result of `op` an aliased operand unless `allowUnaliasedResults` is set.
+inline LogicalResult
+verifyResultsAliasOperands(Operation *op, ArrayAttr outputOperandAliases,
+                           unsigned numInputs,
+                           bool allowUnaliasedResults = false) {
   unsigned numResults = op->getNumResults();
   if (numResults == 0)
     return success();
@@ -36,13 +39,34 @@ inline LogicalResult verifyResultsAliasOperands(Operation *op,
     if (idx < 0 || idx >= (int64_t)numResults)
       return op->emitOpError("output_operand_alias refers to result ")
              << idx << ", but there are only " << numResults << " results";
+    if (allowUnaliasedResults && aliased[idx])
+      return op->emitOpError("result #")
+             << idx << " aliases more than one operand";
     aliased[idx] = true;
   }
+  if (allowUnaliasedResults)
+    return success();
   for (unsigned i = 0; i < numResults; i++)
     if (!aliased[i])
       return op->emitOpError("result #")
              << i << " has no matching operand in output_operand_aliases";
   return success();
+}
+
+/// Returns, for each of the `numResults` results of an op with the verified
+/// `outputOperandAliases`, the index of the input it aliases, or -1 if it
+/// aliases none.
+inline SmallVector<int64_t>
+getAliasedInputIndices(ArrayAttr outputOperandAliases, unsigned numResults) {
+  SmallVector<int64_t> indices(numResults, -1);
+  if (numResults == 0)
+    return indices;
+  for (auto alias :
+       outputOperandAliases.getAsRange<stablehlo::OutputOperandAliasAttr>()) {
+    ArrayRef<int64_t> outIdxs = alias.getOutputTupleIndices();
+    indices[outIdxs.empty() ? 0 : outIdxs[0]] = alias.getOperandIndex();
+  }
+  return indices;
 }
 
 /// Returns, for each input of `call`, the index of the callee argument it is
@@ -93,59 +117,52 @@ public:
                                 PatternRewriter &rewriter) const override {
     BitVector readonly = getReadOnlyOperands(launchOp);
 
-    auto operand_aliases = launchOp.getOutputOperandAliases();
-    assert(operand_aliases.size() == launchOp.getNumResults());
-    bool changed = false;
-    size_t outputs = launchOp.getNumResults();
-    for (auto alias_attr : operand_aliases) {
-      auto alias = cast<stablehlo::OutputOperandAliasAttr>(alias_attr);
-      if (readonly[alias.getOperandIndex()]) {
-        changed = true;
-        outputs--;
-      }
-    }
-    if (!changed)
+    SmallVector<int64_t> aliasedInputs = getAliasedInputIndices(
+        launchOp.getOutputOperandAliases(), launchOp.getNumResults());
+    // A result aliasing an input which is never written is that input.
+    auto isInput = [&](int64_t input) { return input >= 0 && readonly[input]; };
+    size_t outputs = llvm::count_if(
+        aliasedInputs, [&](int64_t input) { return !isInput(input); });
+    if (outputs == launchOp.getNumResults())
       return failure();
-    SmallVector<Attribute> outputAliases;
-    SmallVector<Type> resTys;
-    size_t out_idx = 0;
-    for (auto en : llvm::enumerate(operand_aliases)) {
-      auto idx = en.index();
-      auto alias = cast<stablehlo::OutputOperandAliasAttr>(en.value());
-      auto operandIndex = alias.getOperandIndex();
 
-      assert(launchOp.getInputs()[operandIndex].getType() ==
-             launchOp.getResultTypes()[idx]);
-      if (readonly[operandIndex])
+    SmallVector<Attribute> outputAliases;
+    SmallVector<unsigned> keptResults;
+    SmallVector<Type> resTys;
+    for (auto [idx, input] : llvm::enumerate(aliasedInputs)) {
+      if (isInput(input))
         continue;
-      resTys.push_back(launchOp.getResultTypes()[idx]);
-      if (outputs == 1) {
+      if (input >= 0) {
+        assert(launchOp.getInputs()[input].getType() ==
+               launchOp.getResultTypes()[idx]);
+        SmallVector<int64_t> outputIndices;
+        if (outputs != 1)
+          outputIndices.push_back(resTys.size());
         outputAliases.push_back(stablehlo::OutputOperandAliasAttr::get(
-            launchOp->getContext(), {}, operandIndex, {}));
-      } else {
-        outputAliases.push_back(stablehlo::OutputOperandAliasAttr::get(
-            launchOp->getContext(), {(long)out_idx}, operandIndex, {}));
+            launchOp->getContext(), outputIndices, input, {}));
       }
-      out_idx++;
+      keptResults.push_back(idx);
+      resTys.push_back(launchOp.getResultTypes()[idx]);
     }
 
     auto newOp = create(rewriter, launchOp, resTys,
                         ArrayAttr::get(launchOp->getContext(), outputAliases));
-
-    assert(outputAliases.size() == newOp.getNumResults());
-    SmallVector<Value> replacements;
-    out_idx = 0;
-    for (auto alias_attr : operand_aliases) {
-      auto alias = cast<stablehlo::OutputOperandAliasAttr>(alias_attr);
-      auto operandIndex = alias.getOperandIndex();
-      if (readonly[operandIndex]) {
-        replacements.push_back(launchOp.getInputs()[operandIndex]);
+    for (StringRef name : {"result_layouts", "result_attrs", "res_attrs"}) {
+      auto attrs = launchOp->template getAttrOfType<ArrayAttr>(name);
+      if (!attrs || attrs.size() != launchOp.getNumResults())
         continue;
-      } else {
-        replacements.push_back(newOp.getResult(out_idx));
-        out_idx++;
-      }
+      newOp->setAttr(name, rewriter.getArrayAttr(llvm::map_to_vector(
+                               keptResults, [&](unsigned idx) -> Attribute {
+                                 return attrs[idx];
+                               })));
     }
+
+    SmallVector<Value> replacements;
+    size_t out_idx = 0;
+    for (int64_t input : aliasedInputs)
+      replacements.push_back(isInput(input)
+                                 ? Value(launchOp.getInputs()[input])
+                                 : Value(newOp.getResult(out_idx++)));
     rewriter.replaceOp(launchOp, replacements);
     return success();
   }
@@ -266,6 +283,17 @@ public:
     return inputs;
   }
 
+  // The number of callee arguments of `call` which are buffers of results.
+  static unsigned getNumResultArgs(OpTy call) {
+    SmallVector<int64_t> aliasedInputs = getAliasedInputIndices(
+        call.getOutputOperandAliases(), call.getNumResults());
+    return llvm::count_if(
+        llvm::zip_equal(aliasedInputs, call.getResultTypes()), [](auto it) {
+          auto [input, type] = it;
+          return input < 0 && !isa<stablehlo::TokenType>(type);
+        });
+  }
+
   LogicalResult matchAndRewrite(OpTy launchOp,
                                 PatternRewriter &rewriter) const override {
     SymbolTableCollection symbolTable;
@@ -292,10 +320,11 @@ public:
     // symbol users if already we can early prove there are no changes.
     {
       SmallVector<int64_t> inputOfArg = getInputIndicesOfArgs(launchOp);
-      if (inputOfArg.size() != fn.front().getNumArguments())
+      if (inputOfArg.size() + getNumResultArgs(launchOp) !=
+          fn.front().getNumArguments())
         return failure();
       bool potentialChanged = false;
-      for (auto arg : fn.front().getArguments()) {
+      for (auto arg : fn.front().getArguments().take_front(inputOfArg.size())) {
         auto operandIndex = inputOfArg[arg.getArgNumber()];
         bool readnone = arg.use_empty();
         if (!readnone)
@@ -327,16 +356,17 @@ public:
     // For each call, the input index of every callee argument.
     SmallVector<SmallVector<int64_t>> inputOfArgPerCall;
     for (auto launchOp : calls) {
-      auto operand_aliases2 = launchOp.getOutputOperandAliases();
-      (void)operand_aliases2;
-      assert(operand_aliases2.size() == launchOp.getNumResults());
       inputOfArgPerCall.push_back(getInputIndicesOfArgs(launchOp));
-      if (inputOfArgPerCall.back().size() != fn.front().getNumArguments())
+      // The calls must agree on which arguments are the buffers of inputs.
+      if (inputOfArgPerCall.back().size() != inputOfArgPerCall.front().size() ||
+          inputOfArgPerCall.back().size() + getNumResultArgs(launchOp) !=
+              fn.front().getNumArguments())
         return failure();
     }
 
     BitVector deadArgs(fn.front().getNumArguments(), false);
-    for (auto arg : fn.front().getArguments()) {
+    for (auto arg : fn.front().getArguments().take_front(
+             inputOfArgPerCall.front().size())) {
       auto operandIndex = arg.getArgNumber();
       bool readnone = arg.use_empty();
       if (!readnone)

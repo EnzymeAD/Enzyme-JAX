@@ -126,7 +126,7 @@ struct JITRegionToJITCallPass
         /*backend_config=*/builder.getStringAttr(""),
         region.getOperandLayoutsAttr(), region.getOperandAttrsAttr(),
         region.getResultAttrsAttr(), region.getOutputOperandAliasesAttr(),
-        region.getXlaSideEffectFreeAttr());
+        region.getXlaSideEffectFreeAttr(), region.getResultLayoutsAttr());
     call->setDiscardableAttrs(region->getDiscardableAttrDictionary());
 
     region.replaceAllUsesWith(call.getResults());

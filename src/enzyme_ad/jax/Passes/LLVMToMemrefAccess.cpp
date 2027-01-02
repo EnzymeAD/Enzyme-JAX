@@ -87,14 +87,8 @@ struct LLVMToMemrefAccessPass
           Type elTy;
           // A kernel can be called by multiple KernelCallOps
           for (auto caller : callers) {
-            // Token operands only order the call and are not passed to the
-            // callee.
-            auto bufferOperands = llvm::make_filter_range(
-                caller.getArgOperands(), [](Value operand) {
-                  return !isa<stablehlo::TokenType>(operand.getType());
-                });
-            Value callerArg = *std::next(bufferOperands.begin(), index);
-            Type callerArgTy = callerArg.getType();
+            Type callerArgTy =
+                enzymexla::getCalleeBuffers(caller)[index].getType();
 
             if (auto rtt = dyn_cast<RankedTensorType>(callerArgTy)) {
               auto thisShape = rtt.getShape();

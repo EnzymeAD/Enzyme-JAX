@@ -200,9 +200,62 @@ LogicalResult KernelCallOp::verify() {
                                     getInputs().size());
 }
 
+// Verifies the `resultLayouts` of an op whose result `i` aliases the input
+// `aliasedInputs[i]`, or none if it is negative.
+static LogicalResult verifyResultLayouts(Operation *op, unsigned numInputs,
+                                         ArrayRef<int64_t> aliasedInputs,
+                                         Attribute operandLayoutsAttr,
+                                         ArrayAttr resultLayouts) {
+  auto operandLayouts = dyn_cast_or_null<ArrayAttr>(operandLayoutsAttr);
+  if (!resultLayouts) {
+    if (operandLayouts && llvm::is_contained(aliasedInputs, -1))
+      return op->emitOpError("with operand_layouts requires result_layouts, as "
+                             "a result aliases no operand");
+    return success();
+  }
+
+  if (!operandLayouts || operandLayouts.size() != numInputs)
+    return op->emitOpError("with result_layouts requires one operand_layouts "
+                           "entry per input");
+  if (resultLayouts.size() != aliasedInputs.size())
+    return op->emitOpError("expects one result_layouts entry per result, got ")
+           << resultLayouts.size() << " for " << aliasedInputs.size()
+           << " results";
+  for (auto [idx, input] : llvm::enumerate(aliasedInputs))
+    if (input >= 0 && resultLayouts[idx] != operandLayouts[input])
+      return op->emitOpError("result #")
+             << idx << " must have the layout of operand #" << input
+             << " it aliases";
+  return success();
+}
+
 LogicalResult JITCallOp::verify() {
-  return verifyResultsAliasOperands(getOperation(), getOutputOperandAliases(),
-                                    getInputs().size());
+  if (failed(verifyResultsAliasOperands(
+          getOperation(), getOutputOperandAliases(), getInputs().size(),
+          /*allowUnaliasedResults=*/true)))
+    return failure();
+  return verifyResultLayouts(
+      getOperation(), getInputs().size(),
+      getAliasedInputIndices(getOutputOperandAliases(), getNumResults()),
+      getOperandLayoutsAttr(), getResultLayoutsAttr());
+}
+
+SmallVector<Value> mlir::enzymexla::getCalleeBuffers(CallOpInterface call) {
+  SmallVector<Value> buffers;
+  for (Value input : call.getArgOperands())
+    if (!isa<stablehlo::TokenType>(input.getType()))
+      buffers.push_back(input);
+  // Every result of a kernel_call aliases an input.
+  auto jitCall = dyn_cast<JITCallOp>(call.getOperation());
+  if (!jitCall)
+    return buffers;
+  for (auto [result, input] :
+       llvm::zip_equal(jitCall.getResults(),
+                       getAliasedInputIndices(jitCall.getOutputOperandAliases(),
+                                              jitCall.getNumResults())))
+    if (input < 0 && !isa<stablehlo::TokenType>(result.getType()))
+      buffers.push_back(result);
+  return buffers;
 }
 
 template <>
@@ -1445,16 +1498,18 @@ static int64_t getAliasResultIndex(Attribute attr, unsigned numResults) {
   return indices.size() == 1 ? indices[0] : -1;
 }
 
-unsigned JITRegionOp::getAliasedInputIndex(unsigned resultIndex) {
-  for (Attribute attr : getOutputOperandAliases())
-    if (getAliasResultIndex(attr, getNumResults()) == resultIndex)
-      return cast<stablehlo::OutputOperandAliasAttr>(attr).getOperandIndex();
-  llvm_unreachable("every result of a jit_region aliases an input");
+unsigned JITRegionOp::getBufferIndex(unsigned resultIndex) {
+  SmallVector<int64_t> aliasedInputs =
+      getAliasedInputIndices(getOutputOperandAliases(), getNumResults());
+  if (aliasedInputs[resultIndex] >= 0)
+    return aliasedInputs[resultIndex];
+  return getInputs().size() +
+         llvm::count(ArrayRef(aliasedInputs).take_front(resultIndex), -1);
 }
 
-OpResult JITRegionOp::getAliasingResult(unsigned inputIndex) {
+OpResult JITRegionOp::getBufferResult(unsigned bufferIndex) {
   for (OpResult result : getResults())
-    if (getAliasedInputIndex(result.getResultNumber()) == inputIndex)
+    if (getBufferIndex(result.getResultNumber()) == bufferIndex)
       return result;
   return nullptr;
 }
@@ -1464,6 +1519,8 @@ JITRegionOp::buildOutputOperandAliases(MLIRContext *context,
                                        ArrayRef<int64_t> inputIndices) {
   SmallVector<Attribute> aliases;
   for (auto [result, input] : llvm::enumerate(inputIndices)) {
+    if (input < 0)
+      continue;
     SmallVector<int64_t> outputIndices;
     if (inputIndices.size() != 1)
       outputIndices.push_back(result);
@@ -1485,11 +1542,19 @@ JITRegionOp::inferReturnTypes(MLIRContext * /*context*/,
   if (attributes)
     if (auto parsed = attributes.getAs<ArrayAttr>("output_operand_aliases"))
       aliases = parsed;
-  // There is one result per alias, of the type of the input it aliases.
-  inferredReturnTypes.assign(aliases.size(), Type());
+  // The block arguments past the buffers of the inputs are those of the results
+  // aliasing no input.
+  ArrayRef<BlockArgument> resultBuffers;
+  if (!regions.empty() && !regions.front()->empty()) {
+    ArrayRef<BlockArgument> buffers = regions.front()->getArguments();
+    resultBuffers =
+        buffers.drop_front(std::min<size_t>(buffers.size(), operands.size()));
+  }
+  size_t numResults = aliases.size() + resultBuffers.size();
+  inferredReturnTypes.assign(numResults, Type());
   for (Attribute attr : aliases) {
-    int64_t result = getAliasResultIndex(attr, aliases.size());
-    if (result < 0 || result >= (int64_t)aliases.size() ||
+    int64_t result = getAliasResultIndex(attr, numResults);
+    if (result < 0 || result >= (int64_t)numResults ||
         inferredReturnTypes[result])
       return emitOptionalError(location,
                                "invalid output_operand_aliases entry ", attr);
@@ -1500,6 +1565,17 @@ JITRegionOp::inferReturnTypes(MLIRContext * /*context*/,
                                "invalid output_operand_aliases entry ", attr);
     inferredReturnTypes[result] = operands[input].getType();
   }
+  for (Type &type : inferredReturnTypes) {
+    if (type)
+      continue;
+    auto buffer = dyn_cast<MemRefType>(resultBuffers.front().getType());
+    if (!buffer)
+      return emitOptionalError(location, "block argument #",
+                               resultBuffers.front().getArgNumber(),
+                               " must be a memref");
+    type = RankedTensorType::get(buffer.getShape(), buffer.getElementType());
+    resultBuffers = resultBuffers.drop_front();
+  }
   return success();
 }
 
@@ -1509,11 +1585,6 @@ LogicalResult JITRegionOp::verify() {
     return emitOpError() << "expects one operand_attrs entry per input, got "
                          << attrs.size() << " for " << getInputs().size()
                          << " inputs";
-  if (auto attrs = getArgAttrsAttr();
-      attrs && attrs.size() != getInputs().size())
-    return emitOpError() << "expects one arg_attrs entry per input, got "
-                         << attrs.size() << " for " << getInputs().size()
-                         << " inputs";
   if (auto attrs = getResultAttrsAttr();
       attrs && attrs.size() != getNumResults())
     return emitOpError() << "expects one result_attrs entry per result, got "
@@ -1521,13 +1592,9 @@ LogicalResult JITRegionOp::verify() {
                          << " results";
 
   ArrayAttr aliases = getOutputOperandAliases();
-  if (aliases.size() != getNumResults())
-    return emitOpError() << "expects one output_operand_aliases entry per "
-                            "result, got "
-                         << aliases.size() << " for " << getNumResults()
-                         << " results";
   if (failed(verifyResultsAliasOperands(getOperation(), aliases,
-                                        getInputs().size())))
+                                        getInputs().size(),
+                                        /*allowUnaliasedResults=*/true)))
     return failure();
 
   // Each buffer is read by at most one result.
@@ -1541,7 +1608,9 @@ LogicalResult JITRegionOp::verify() {
       return emitOpError() << "input #" << alias.getOperandIndex()
                            << " is aliased by more than one result";
   }
-  return success();
+  return verifyResultLayouts(getOperation(), getInputs().size(),
+                             getAliasedInputIndices(aliases, getNumResults()),
+                             getOperandLayoutsAttr(), getResultLayoutsAttr());
 }
 
 // As for a jit_call, an input is read only when the region never accesses its
@@ -1554,7 +1623,8 @@ BitVector
 ReadOnlyArg<JITRegionOp>::getReadOnlyOperands(JITRegionOp region) const {
   ArrayAttr argAttrs = region.getArgAttrsAttr();
   BitVector readonly(region.getInputs().size(), false);
-  for (BlockArgument buffer : region.getBodyBlock()->getArguments()) {
+  for (BlockArgument buffer :
+       region.getBodyBlock()->getArguments().take_front(readonly.size())) {
     unsigned input = buffer.getArgNumber();
     auto attrs = argAttrs ? cast<DictionaryAttr>(argAttrs[input])
                           : DictionaryAttr::get(region.getContext());
@@ -1573,17 +1643,6 @@ JITRegionOp ReadOnlyArg<JITRegionOp>::create(PatternRewriter &rewriter,
                                              ArrayAttr outputAliases) const {
   NamedAttrList attrs(region->getAttrDictionary());
   attrs.set(region.getOutputOperandAliasesAttrName(), outputAliases);
-  // The result attributes follow the results that are kept, in order.
-  if (ArrayAttr resultAttrs = region.getResultAttrsAttr()) {
-    SmallVector<Attribute> newAttrs;
-    for (Attribute attr : outputAliases) {
-      unsigned input =
-          cast<stablehlo::OutputOperandAliasAttr>(attr).getOperandIndex();
-      newAttrs.push_back(
-          resultAttrs[region.getAliasingResult(input).getResultNumber()]);
-    }
-    attrs.set(region.getResultAttrsAttrName(), rewriter.getArrayAttr(newAttrs));
-  }
   auto newRegion = JITRegionOp::create(rewriter, region.getLoc(), resTys,
                                        region.getInputs(), attrs);
   rewriter.inlineRegionBefore(region.getBody(), newRegion.getBody(),
@@ -1609,23 +1668,26 @@ LogicalResult
 ReadNoneArg<JITRegionOp>::matchAndRewrite(JITRegionOp region,
                                           PatternRewriter &rewriter) const {
   Block *body = region.getBodyBlock();
-  BitVector deadInputs(region.getInputs().size(), false);
+  // The buffer of a result without an input is always read by it.
+  BitVector deadArgs(body->getNumArguments(), false);
   for (BlockArgument arg : body->getArguments())
-    deadInputs[arg.getArgNumber()] =
-        arg.use_empty() && !region.getAliasingResult(arg.getArgNumber());
-  if (deadInputs.none())
+    deadArgs[arg.getArgNumber()] =
+        arg.use_empty() && !region.getBufferResult(arg.getArgNumber());
+  if (deadArgs.none())
     return failure();
 
   rewriter.modifyOpInPlace(region, [&] {
-    body->eraseArguments(deadInputs);
+    body->eraseArguments(deadArgs);
     if (ArrayAttr argAttrs = region.getArgAttrsAttr()) {
       SmallVector<Attribute> live;
       for (auto [i, attr] : llvm::enumerate(argAttrs))
-        if (!deadInputs[i])
+        if (!deadArgs[i])
           live.push_back(attr);
       region.setArgAttrsAttr(rewriter.getArrayAttr(live));
     }
   });
+  BitVector deadInputs = deadArgs;
+  deadInputs.resize(region.getInputs().size());
   eraseInputs(region, deadInputs, rewriter);
   return success();
 }
@@ -1637,22 +1699,33 @@ void JITRegionOp::getCanonicalizationPatterns(RewritePatternSet &results,
 
 LogicalResult JITRegionOp::verifyRegions() {
   Block *block = getBodyBlock();
-  if (block->getNumArguments() != getInputs().size())
-    return emitOpError() << "expects one block argument per input, got "
+  SmallVector<Value> tensors(getInputs());
+  for (OpResult result : getResults())
+    if (getBufferIndex(result.getResultNumber()) >= getInputs().size())
+      tensors.push_back(result);
+  if (block->getNumArguments() != tensors.size())
+    return emitOpError() << "expects one block argument per input and result "
+                            "aliasing no input, got "
                          << block->getNumArguments() << " for "
-                         << getInputs().size() << " inputs";
+                         << getInputs().size() << " inputs and "
+                         << tensors.size() - getInputs().size() << " results";
+  if (auto attrs = getArgAttrsAttr(); attrs && attrs.size() != tensors.size())
+    return emitOpError() << "expects one arg_attrs entry per block argument, "
+                            "got "
+                         << attrs.size() << " for " << tensors.size()
+                         << " arguments";
 
   // A tensor and the buffer holding its value agree on shape and element
   // type; the memref's layout and memory space are left to the region.
-  for (auto [i, input, arg] :
-       llvm::enumerate(getInputs(), block->getArguments())) {
+  for (auto [i, value, arg] : llvm::enumerate(tensors, block->getArguments())) {
     auto buffer = dyn_cast<MemRefType>(arg.getType());
-    auto tensor = dyn_cast<RankedTensorType>(input.getType());
+    auto tensor = dyn_cast<RankedTensorType>(value.getType());
     if (!buffer || !tensor || buffer.getShape() != tensor.getShape() ||
         buffer.getElementType() != tensor.getElementType())
       return emitOpError() << "block argument #" << i << " of type "
-                           << arg.getType() << " cannot hold input of type "
-                           << input.getType();
+                           << arg.getType() << " cannot hold "
+                           << (i < getInputs().size() ? "input" : "result")
+                           << " of type " << value.getType();
   }
 
   return success();

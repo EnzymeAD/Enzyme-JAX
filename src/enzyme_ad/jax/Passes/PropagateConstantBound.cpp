@@ -162,12 +162,8 @@ struct PropagateConstantBoundsPass
       // callers for thread/blocks related things while min for dereferenceable
       // attribute.
       for (auto caller : callers) {
-        // Token operands only order the call and are not passed to the callee.
-        SmallVector<Value> operands;
-        for (Value operand : caller.getArgOperands())
-          if (!isa<stablehlo::TokenType>(operand.getType()))
-            operands.push_back(operand);
-        assert(operands.size() == callee.getNumArguments());
+        SmallVector<Value> buffers = enzymexla::getCalleeBuffers(caller);
+        assert(buffers.size() == callee.getNumArguments());
 
         ThreadAndBlockInfo currentRange = getRange(callee, caller);
         maxRange.threadIdX =
@@ -192,10 +188,9 @@ struct PropagateConstantBoundsPass
         maxRange.gridDimY = std::max(maxRange.gridDimY, currentRange.gridDimY);
         maxRange.gridDimZ = std::max(maxRange.gridDimZ, currentRange.gridDimZ);
 
-        for (auto [index, operand] : llvm::enumerate(callee.getArguments())) {
-          dereferenceable[index] = std::min(
-              dereferenceable[index], getMemRefSizeInBytes(operands[index]));
-        }
+        for (auto [index, buffer] : llvm::enumerate(buffers))
+          dereferenceable[index] =
+              std::min(dereferenceable[index], getMemRefSizeInBytes(buffer));
       }
       Region *reg = callee.getCallableRegion();
       assert(reg);

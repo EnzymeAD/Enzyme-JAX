@@ -38,4 +38,12 @@ extern llvm::cl::opt<bool> BarrierOpt;
 #define GET_OP_CLASSES
 #include "src/enzyme_ad/jax/Dialect/EnzymeXLAOps.h.inc"
 
+namespace mlir::enzymexla {
+
+/// Returns, for each argument of the function called by the kernel_call or
+/// jit_call `call`, the input or result of `call` whose buffer it is.
+SmallVector<Value> getCalleeBuffers(CallOpInterface call);
+
+} // namespace mlir::enzymexla
+
 #endif // ENZYMEXLAOPS_H
