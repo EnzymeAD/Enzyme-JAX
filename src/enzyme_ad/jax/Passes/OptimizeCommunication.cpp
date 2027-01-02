@@ -5917,8 +5917,15 @@ static int64_t getMultiRotateAmount(enzymexla::RotateOp rotate) {
 // them to a `_SPMDInternalOp_MultiRotate` call, and
 // reuseMultiRotateCallsInBlock leaves one call of those on one operand. That
 // call exchanges one halo per direction, as wide as the longest rotation that
-// way, however many rotations it computes.
-static void addCreatedCommCost(CommCost &cost, ArrayRef<Operation *> created) {
+// way, however many rotations it computes. When a new rotation strictly extends
+// a surviving rotation of the same operand that already dominates `anchor` in
+// the same direction, only charge the incremental halo cost.
+static void addCreatedCommCost(CommCost &cost, ArrayRef<Operation *> created,
+                               const DenseSet<Operation *> &createdSet,
+                               const SetVector<Operation *> &narrowOps,
+                               const DenseSet<Operation *> &kept,
+                               Operation *anchor,
+                               OptimizeCommBlockOrder *blockOrder) {
   // The longest rotations of a value to the left and to the right, and one of
   // its rotations.
   struct Halo {
@@ -5943,11 +5950,65 @@ static void addCreatedCommCost(CommCost &cost, ArrayRef<Operation *> created) {
   for (const auto &[key, halo] : halos) {
     Value source = std::get<0>(key);
     int64_t dim = std::get<1>(key);
+    Block *block = std::get<2>(key);
     int64_t extent = cast<RankedTensorType>(source.getType()).getDimSize(dim);
-    if (halo.left > 0)
-      addReadCost(cost, halo.rotate, source, dim, extent, halo.left);
-    if (halo.right > 0)
-      addReadCost(cost, halo.rotate, source, dim, extent, extent - halo.right);
+    sdy::TensorShardingAttr srcSharding = getEffectiveSharding(source);
+    int64_t existingLeft = 0;
+    int64_t existingRight = 0;
+    if (block == anchor->getBlock()) {
+      for (Operation *user : source.getUsers()) {
+        if (user->getBlock() != block || createdSet.contains(user) ||
+            !blockOrder->isBeforeInBlock(user, anchor))
+          continue;
+        if (narrowOps.contains(user) && !kept.contains(user))
+          continue;
+        if (auto rot = dyn_cast<enzymexla::RotateOp>(user)) {
+          if (rot.getDimension() != dim ||
+              getEffectiveSharding(rot.getResult()) != srcSharding)
+            continue;
+          int64_t amount = getMultiRotateAmount(rot);
+          existingLeft = std::max(existingLeft, amount);
+          existingRight = std::max(existingRight, -amount);
+        } else if (auto cc = dyn_cast<stablehlo::CustomCallOp>(user);
+                   cc &&
+                   classifySpmdInternalOp(cc) ==
+                       SpmdInternalOpKind::MultiRotate &&
+                   cc.getNumOperands() == 1 && cc.getNumResults() > 0 &&
+                   getEffectiveSharding(cc.getResult(0)) == srcSharding) {
+          auto cfg = cc->getAttrOfType<StringAttr>("backend_config");
+          if (!cfg)
+            continue;
+          auto ccDim = parseMultiSliceConfigInt(cfg.getValue(), "dimension");
+          auto leftAmt =
+              parseMultiSliceConfigInt(cfg.getValue(), "left_amount");
+          auto rightAmt =
+              parseMultiSliceConfigInt(cfg.getValue(), "right_amount");
+          if (!ccDim || !leftAmt || !rightAmt || *ccDim != dim)
+            continue;
+          existingLeft = std::max(existingLeft, *leftAmt);
+          existingRight = std::max(existingRight, *rightAmt);
+        }
+      }
+    }
+    if (halo.left > 0) {
+      CommCost before, after;
+      if (existingLeft > 0 && halo.left > existingLeft)
+        addReadCost(before, halo.rotate, source, dim, extent, existingLeft);
+      addReadCost(after, halo.rotate, source, dim, extent, halo.left);
+      cost.collectives +=
+          std::max<int64_t>(0, after.collectives - before.collectives);
+      cost.elements += std::max<int64_t>(0, after.elements - before.elements);
+    }
+    if (halo.right > 0) {
+      CommCost before, after;
+      if (existingRight > 0 && halo.right > existingRight)
+        addReadCost(before, halo.rotate, source, dim, extent,
+                    extent - existingRight);
+      addReadCost(after, halo.rotate, source, dim, extent, extent - halo.right);
+      cost.collectives +=
+          std::max<int64_t>(0, after.collectives - before.collectives);
+      cost.elements += std::max<int64_t>(0, after.elements - before.elements);
+    }
   }
 }
 
@@ -6434,6 +6495,97 @@ struct DUSSinkSlicesComm
       return finish(res);
     }
 
+    // Looks for an existing rotation of `v` by `-lo` along `dim` that already
+    // dominates `insertBefore` (so it can be reused for a pure shift with zero
+    // new ops and zero new communication).
+    Value findExistingRotation(Value v, int64_t dim, int64_t lo,
+                               Operation *insertBefore) const {
+      if (isConstantExpression(v))
+        return nullptr;
+      auto ty = dyn_cast<RankedTensorType>(v.getType());
+      if (!ty || !ty.hasStaticShape())
+        return nullptr;
+      int64_t m = ty.getDimSize(dim);
+      if (m <= 0)
+        return nullptr;
+      int64_t amount = (((-lo) % m) + m) % m;
+      if (amount == 0)
+        return v;
+      int64_t signedShift = amount <= m / 2 ? amount : amount - m;
+      sdy::TensorShardingAttr vSharding = getEffectiveSharding(v);
+      Block *block = anchor->getBlock();
+      for (Operation *user : v.getUsers()) {
+        if (user->getBlock() != block || !isBeforeInBlock(user, insertBefore))
+          continue;
+        if (auto rot = dyn_cast<enzymexla::RotateOp>(user)) {
+          if (rot.getDimension() == dim &&
+              (((rot.getAmount() % m) + m) % m) == amount &&
+              getEffectiveSharding(rot.getResult()) == vSharding)
+            return rot.getResult();
+        } else if (auto cc = dyn_cast<stablehlo::CustomCallOp>(user);
+                   cc &&
+                   classifySpmdInternalOp(cc) ==
+                       SpmdInternalOpKind::MultiRotate &&
+                   cc.getNumOperands() == 1) {
+          auto cfg = cc->getAttrOfType<StringAttr>("backend_config");
+          if (!cfg)
+            continue;
+          auto ccDim = parseMultiSliceConfigInt(cfg.getValue(), "dimension");
+          auto leftAmt =
+              parseMultiSliceConfigInt(cfg.getValue(), "left_amount");
+          auto rightAmt =
+              parseMultiSliceConfigInt(cfg.getValue(), "right_amount");
+          if (!ccDim || !leftAmt || !rightAmt || *ccDim != dim ||
+              *leftAmt < 0 || *rightAmt < 0 ||
+              *leftAmt + *rightAmt + 1 != (int64_t)cc.getNumResults() ||
+              signedShift < -*rightAmt || signedShift > *leftAmt)
+            continue;
+          Value r = cc.getResult(*leftAmt - signedShift);
+          if (r.getType() == ty && getEffectiveSharding(r) == vSharding)
+            return r;
+        }
+      }
+      return nullptr;
+    }
+
+    // Composes a pure shift onto `src` along `dim` by `newAmt` (normalized in
+    // `[0, m)`), reusing an existing dominating rotation when available and
+    // otherwise emitting a new rotation at the current insertion point (right
+    // after `op`) only in a direction where `src` already rotates.
+    Value composeRotate(Operation *op, Value src, Value origVal, int64_t dim,
+                        int64_t newAmt, bool allowLeft, bool allowRight,
+                        Location loc) {
+      if (newAmt == 0)
+        return src;
+      if (src.getType() != origVal.getType())
+        return nullptr;
+      auto ty = cast<RankedTensorType>(origVal.getType());
+      int64_t m = ty.getDimSize(dim);
+      if (op->getBlock() == anchor->getBlock()) {
+        if (Value existing = findExistingRotation(src, dim, -newAmt, op))
+          return existing;
+      }
+      int64_t signedShift = (newAmt <= m / 2) ? newAmt : (newAmt - m);
+      if ((signedShift > 0 && !allowLeft) || (signedShift < 0 && !allowRight))
+        return nullptr;
+      sdy::TensorShardingAttr srcSharding = getEffectiveSharding(src);
+      int64_t devices =
+          srcSharding ? getNumDevicesAlongDimension(srcSharding, dim, anchor)
+                      : 1;
+      if (devices <= 1 || !isValidSpmdHaloOperand(src, srcSharding) ||
+          srcSharding != getEffectiveSharding(origVal))
+        return nullptr;
+      int64_t shiftDist = std::abs(signedShift);
+      auto bounds = getSpmdHaloShardBounds(m, devices);
+      if (bounds.lastShardSize <= 0 || shiftDist > bounds.lastShardSize)
+        return nullptr;
+      Value res = enzymexla::RotateOp::create(rewriter, loc, src,
+                                              static_cast<int32_t>(newAmt),
+                                              static_cast<int32_t>(dim));
+      copySharding(origVal, res);
+      return finish(res);
+    }
+
     Value widen(Value v, int64_t dim, int64_t lo, int64_t hi) {
       if (lo == 0 && hi == 0)
         return v;
@@ -6442,6 +6594,12 @@ struct DUSSinkSlicesComm
         return it->second;
       if (auto it = aliases.find(key); it != aliases.end())
         return it->second;
+      if (lo + hi == 0 && rewriter.getInsertionBlock() == anchor->getBlock() &&
+          rewriter.getInsertionPoint() != anchor->getBlock()->end()) {
+        Operation *insertBefore = &*rewriter.getInsertionPoint();
+        if (Value existing = findExistingRotation(v, dim, lo, insertBefore))
+          return existing;
+      }
       if (failed.contains(key) || (!allowPadDus && failedNoPad.contains(key)))
         return nullptr;
       Value res = widenImpl(v, dim, lo, hi);
@@ -6578,15 +6736,19 @@ struct DUSSinkSlicesComm
           res = finish(res);
           cacheByExtent = true;
         } else {
-          // Pure cancellation: a shift that exactly undoes an existing rotation
-          // returns its operand directly with zero new communication.
+          // A pure shift on a same-dimension rotation cancels when it undoes
+          // the rotation, or composes into a single rotation of the underlying
+          // operand so downstream ops do not get rotated separately.
           if (lo + hi != 0)
             return nullptr;
           int64_t m = ty.getDimSize(dim);
+          int64_t origNorm = ((rot.getAmount() % m) + m) % m;
+          int64_t origSigned = (origNorm <= m / 2) ? origNorm : (origNorm - m);
           int64_t newAmt = ((rot.getAmount() - lo) % m + m) % m;
-          if (newAmt != 0)
+          res = composeRotate(op, rot.getOperand(), v, dim, newAmt,
+                              origSigned > 0, origSigned < 0, loc);
+          if (!res)
             return nullptr;
-          res = rot.getOperand();
         }
       } else if (auto ms = dyn_cast<enzymexla::MultiSliceOp>(op)) {
         // Result i is the slice shifted by i along the multislice dimension.
@@ -6636,8 +6798,9 @@ struct DUSSinkSlicesComm
           }
           case SpmdInternalOpKind::MultiRotate: {
             // Reuse an existing result of a same-dimension MultiRotate when the
-            // shift lands within its already-computed [right_amount,
-            // left_amount] range (zero new ops or communication).
+            // shift lands within its already-computed [-right_amount,
+            // left_amount] range, or compose into a single rotation of its
+            // operand that reuseMultiRotateCallsInBlock can extend it with.
             if (lo + hi != 0)
               return nullptr;
             auto leftAmt =
@@ -6651,9 +6814,14 @@ struct DUSSinkSlicesComm
             int64_t origShift = *leftAmt - idx;
             int64_t newAmt = (((origShift - lo) % m) + m) % m;
             int64_t signedShift = (newAmt <= m / 2) ? newAmt : (newAmt - m);
-            if (signedShift < -*rightAmt || signedShift > *leftAmt)
+            if (signedShift >= -*rightAmt && signedShift <= *leftAmt) {
+              res = cc.getResult(*leftAmt - signedShift);
+              break;
+            }
+            res = composeRotate(op, cc.getOperand(0), v, dim, newAmt,
+                                *leftAmt > 0, *rightAmt > 0, loc);
+            if (!res)
               return nullptr;
-            res = cc.getResult(*leftAmt - signedShift);
             break;
           }
           case SpmdInternalOpKind::Wrap:
@@ -7134,7 +7302,8 @@ struct DUSSinkSlicesComm
       // rotations of a widened value: those count the rows the value gained,
       // so a narrow side charged as one call as well refuses that sink at
       // equal collectives, and on sharded stencils further sinks depend on it.
-      addCreatedCommCost(wideCost, created);
+      addCreatedCommCost(wideCost, created, createdSet, narrowOps, kept, anchor,
+                         blockOrder);
       for (Operation *op : narrowOps)
         for (Value result : op->getResults())
           if (redirected.contains(result)) {
