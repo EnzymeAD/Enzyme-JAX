@@ -2992,6 +2992,23 @@ struct DynamicUpdateToConcat final
   }
 };
 
+// Where `dyn` writes its update along `dim`, if its start index there is a
+// constant. A start index at which the update does not fit in the operand is
+// clamped to one at which it does.
+static std::optional<int64_t>
+getUpdateStart(stablehlo::DynamicUpdateSliceOp dyn, int64_t dim) {
+  DenseIntElementsAttr attr;
+  if (!matchPattern(dyn.getStartIndices()[dim], m_Constant(&attr)))
+    return std::nullopt;
+  int64_t operandSize = dyn.getOperand().getType().getDimSize(dim);
+  int64_t updateSize = dyn.getUpdate().getType().getDimSize(dim);
+  if (ShapedType::isDynamic(operandSize) || ShapedType::isDynamic(updateSize) ||
+      updateSize > operandSize)
+    return std::nullopt;
+  return std::clamp<int64_t>((*attr.begin()).getSExtValue(), 0,
+                             operandSize - updateSize);
+}
+
 struct SliceOfDynamicUpdate final
     : CheckedOpRewritePattern<stablehlo::SliceOp, SliceOfDynamicUpdate> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
@@ -3038,36 +3055,30 @@ struct SliceOfDynamicUpdate final
       SmallVector<int64_t> end;
 
       bool legal = true;
-      for (auto &&[nstart, nend, update_start, update_size] :
-           llvm::zip(sliceStart, sliceLimit, dyn.getStartIndices(),
-                     dyn.getUpdate().getType().getShape())) {
-        DenseIntElementsAttr startattr;
-        if (!matchPattern(update_start, m_Constant(&startattr))) {
+      for (int64_t d = 0; d < rank; ++d) {
+        std::optional<int64_t> startv = getUpdateStart(dyn, d);
+        if (!startv) {
           legal = false;
           break;
         }
-        int64_t startv = (*startattr.begin()).getSExtValue();
-        if (startv < 0) {
-          legal = false;
-          break;
-        }
+        int64_t update_size = dyn.getUpdate().getType().getDimSize(d);
 
         // see if the slice is exclusively inside the update.
 
         // slice starts below insertion
-        if (nstart < startv) {
+        if (sliceStart[d] < *startv) {
           legal = false;
           break;
         }
 
         // slice ends after insertion
-        if (nend > startv + update_size) {
+        if (sliceLimit[d] > *startv + update_size) {
           legal = false;
           break;
         }
 
-        start.push_back(nstart - startv);
-        end.push_back(nend - startv);
+        start.push_back(sliceStart[d] - *startv);
+        end.push_back(sliceLimit[d] - *startv);
       }
 
       if (legal) {
@@ -3080,23 +3091,21 @@ struct SliceOfDynamicUpdate final
     {
       bool no_overlap = false;
 
-      for (auto &&[nstart, nend, update_start, update_size] :
-           llvm::zip(sliceStart, sliceLimit, dyn.getStartIndices(),
-                     dyn.getUpdate().getType().getShape())) {
-        DenseIntElementsAttr startattr;
-        if (!matchPattern(update_start, m_Constant(&startattr))) {
+      for (int64_t d = 0; d < rank; ++d) {
+        std::optional<int64_t> startv = getUpdateStart(dyn, d);
+        if (!startv) {
           continue;
         }
+        int64_t update_size = dyn.getUpdate().getType().getDimSize(d);
 
-        int64_t startv = (*startattr.begin()).getSExtValue();
         // slice ends below insertion
-        if (nend <= startv) {
+        if (sliceLimit[d] <= *startv) {
           no_overlap = true;
           break;
         }
 
         // slice starts after insertion end
-        if (nstart >= startv + update_size) {
+        if (sliceStart[d] >= *startv + update_size) {
           no_overlap = true;
           break;
         }
