@@ -1777,8 +1777,80 @@ struct GetriOpLowering : public OpRewritePattern<enzymexla::GetriOp> {
 
   LogicalResult matchAndRewrite(enzymexla::GetriOp op,
                                 PatternRewriter &rewriter) const override {
+    if (backend == "cuda" || backend == "rocm")
+      return matchAndRewriteGPU(op, rewriter);
+
     op->emitOpError() << "Unsupported backend: " << backend;
     return failure();
+  }
+
+private:
+  // The GPU solvers have no `?getri`. With P * A = L * U, the inverse is
+  // inv(U) * inv(L) * P, which takes two triangular solves.
+  LogicalResult matchAndRewriteGPU(enzymexla::GetriOp op,
+                                   PatternRewriter &rewriter) const {
+    auto loc = op.getLoc();
+    auto type = op.getInput().getType();
+    if (!type.hasStaticShape())
+      return op.emitOpError() << "requires a static shape to be lowered";
+
+    int64_t rank = type.getRank();
+    int64_t pivotRank = rank - 1;
+    auto i32Type = rewriter.getI32Type();
+    auto pivotType =
+        RankedTensorType::get(op.getIpiv().getType().getShape(), i32Type);
+
+    // LAPACK pivots are 1-indexed
+    Value pivots =
+        stablehlo::ConvertOp::create(rewriter, loc, pivotType, op.getIpiv());
+    pivots = stablehlo::SubtractOp::create(
+        rewriter, loc, pivots,
+        stablehlo::ConstantOp::create(
+            rewriter, loc, pivotType,
+            cast<ElementsAttr>(makeAttr(pivotType, 1))));
+
+    auto pivotFn = backend == "cuda" ? "cu_lu_pivots_to_permutation"
+                                     : "hip_lu_pivots_to_permutation";
+    auto permutation = stablehlo::CustomCallOp::create(
+        rewriter, loc, TypeRange{pivotType}, ValueRange{pivots},
+        rewriter.getStringAttr(pivotFn),
+        /*has_side_effect*/ rewriter.getBoolAttr(false),
+        /*backend_config*/ nullptr,
+        /*api_version*/
+        stablehlo::CustomCallApiVersionAttr::get(
+            rewriter.getContext(),
+            stablehlo::CustomCallApiVersion::API_VERSION_TYPED_FFI),
+        /*calledcomputations*/ nullptr,
+        /*operand_layouts*/
+        getSHLOLayout(rewriter, {pivotRank}, SmallVector<bool>{true}, rank),
+        /*result_layouts*/
+        getSHLOLayout(rewriter, {pivotRank}, SmallVector<bool>{true}, rank),
+        /*output_operand_aliases*/ nullptr,
+        /*result_tilings*/ nullptr);
+
+    // row i of P selects row `permutation[i]` of A
+    auto indexType = RankedTensorType::get(type.getShape(), i32Type);
+    Value selectedRows = stablehlo::BroadcastInDimOp::create(
+        rewriter, loc, indexType, permutation.getResult(0),
+        rewriter.getDenseI64ArrayAttr(
+            llvm::to_vector(llvm::seq<int64_t>(0, pivotRank))));
+    Value columns =
+        stablehlo::IotaOp::create(rewriter, loc, indexType, rank - 1);
+    Value inverse = stablehlo::ConvertOp::create(
+        rewriter, loc, type,
+        stablehlo::CompareOp::create(rewriter, loc, selectedRows, columns,
+                                     stablehlo::ComparisonDirection::EQ));
+
+    inverse = stablehlo::TriangularSolveOp::create(
+        rewriter, loc, TypeRange{type}, op.getInput(), inverse,
+        /*left_side=*/true, /*lower=*/true, /*unit_diagonal=*/true,
+        /*transpose_a=*/stablehlo::Transpose::NO_TRANSPOSE);
+    inverse = stablehlo::TriangularSolveOp::create(
+        rewriter, loc, TypeRange{type}, op.getInput(), inverse,
+        /*left_side=*/true, /*lower=*/false, /*unit_diagonal=*/false,
+        /*transpose_a=*/stablehlo::Transpose::NO_TRANSPOSE);
+    rewriter.replaceOp(op, inverse);
+    return success();
   }
 };
 
