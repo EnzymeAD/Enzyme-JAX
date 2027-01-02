@@ -733,6 +733,29 @@ getClampedDynamicSliceStart(Value start, int64_t dimSize, int64_t sliceSize,
   return idx.getSExtValue();
 }
 
+/// If `dus`'s start index along `dim` is a constant integer, returns its value
+/// clamped to `[0, operandDim - updateDim]`.
+static std::optional<int64_t>
+getClampedUpdateStart(stablehlo::DynamicUpdateSliceOp dus, int64_t dim) {
+  int64_t operandSize = dus.getOperand().getType().getDimSize(dim);
+  int64_t updateSize = dus.getUpdate().getType().getDimSize(dim);
+  if (ShapedType::isDynamic(operandSize) || ShapedType::isDynamic(updateSize))
+    return std::nullopt;
+  return getClampedDynamicSliceStart(dus.getStartIndices()[dim], operandSize,
+                                     updateSize);
+}
+
+/// If `ds`'s start index along `dim` is a constant integer, returns its value
+/// clamped to `[0, operandDim - sliceSize]`.
+static std::optional<int64_t> getClampedSliceStart(stablehlo::DynamicSliceOp ds,
+                                                   int64_t dim) {
+  int64_t operandSize = ds.getOperand().getType().getDimSize(dim);
+  if (ShapedType::isDynamic(operandSize))
+    return std::nullopt;
+  return getClampedDynamicSliceStart(ds.getStartIndices()[dim], operandSize,
+                                     ds.getSliceSizes()[dim]);
+}
+
 struct DynamicSliceToStatic final
     : CheckedOpRewritePattern<stablehlo::DynamicSliceOp, DynamicSliceToStatic> {
   using CheckedOpRewritePattern::CheckedOpRewritePattern;
@@ -772,19 +795,15 @@ struct DynamicUpdateSliceElim final
   LogicalResult matchAndRewriteImpl(stablehlo::DynamicUpdateSliceOp op,
                                     PatternRewriter &rewriter) const {
     auto type = dyn_cast<RankedTensorType>(op.getType());
-    if (!type)
+    if (!type || !type.hasStaticShape())
       return failure();
 
     if (op.getUpdate().getType() != type)
       return failure();
 
-    for (auto start : op.getStartIndices()) {
-      DenseIntElementsAttr startattr;
-      if (!matchPattern(start, m_Constant(&startattr))) {
-        return failure();
-      }
-      int64_t startv = (*startattr.begin()).getSExtValue();
-      if (startv != 0)
+    for (int64_t d = 0; d < type.getRank(); ++d) {
+      std::optional<int64_t> startv = getClampedUpdateStart(op, d);
+      if (!startv || *startv != 0)
         return failure();
     }
     rewriter.replaceOp(op, op.getUpdate());
@@ -1940,13 +1959,13 @@ struct DUSConcat final
       return failure();
     }
 
-    DenseIntElementsAttr concatStartAttr;
-    if (!matchPattern(startIndices[concatDim], m_Constant(&concatStartAttr))) {
+    std::optional<int64_t> clampedStart = getClampedUpdateStart(dus, concatDim);
+    if (!clampedStart) {
       return rewriter.notifyMatchFailure(
           dus, "Requires constant start index for concat dimension");
     }
 
-    int64_t concatStartVal = (*concatStartAttr.begin()).getSExtValue();
+    int64_t concatStartVal = *clampedStart;
     int64_t concatUpdateSize = updateShape[concatDim];
     int64_t concatEndVal = concatStartVal + concatUpdateSize; // Exclusive end
 
@@ -2623,13 +2642,12 @@ struct DUSPad final
     // 5. Check if update region is within original data bounds & calculate new
     // indices.
     for (int64_t d = 0; d < dusOperandShape.size(); ++d) {
-      DenseIntElementsAttr startAttr;
-      if (!matchPattern(startIndices[d], m_Constant(&startAttr)) ||
-          startAttr.getNumElements() != 1) {
+      std::optional<int64_t> clampedStart = getClampedUpdateStart(dus, d);
+      if (!clampedStart) {
         return rewriter.notifyMatchFailure(
             dus, "Requires constant scalar start indices");
       }
-      int64_t startVal = (*startAttr.begin()).getSExtValue();
+      int64_t startVal = *clampedStart;
       int64_t updateSize = updateShape[d];
       int64_t endVal = startVal + updateSize; // Exclusive end
       int64_t lowPad = lowPadding[d];
@@ -2715,15 +2733,10 @@ struct DUSDUSConcat final
 
     ssize_t diffidx = -1;
     bool allStatic = true;
-    SmallVector<int64_t> starts;
-    for (size_t i = 0; i < dus.getStartIndices().size(); i++) {
-      DenseIntElementsAttr startattr;
-      if (!matchPattern(dus.getStartIndices()[i], m_Constant(&startattr))) {
+    size_t rank = dus.getStartIndices().size();
+    for (size_t i = 0; i < rank; i++) {
+      if (!getClampedUpdateStart(dus, i))
         allStatic = false;
-      } else {
-        int64_t ival = (*startattr.begin()).getSExtValue();
-        starts.push_back(ival);
-      }
 
       if (dus.getStartIndices()[i] == dus2.getStartIndices()[i])
         continue;
@@ -2734,7 +2747,7 @@ struct DUSDUSConcat final
     }
 
     if (diffidx == -1) {
-      for (size_t i = 0; i < dus.getStartIndices().size(); i++) {
+      for (size_t i = 0; i < rank; i++) {
         if (tys[0].getShape()[i] == tys[1].getShape()[i])
           continue;
         if (diffidx != -1) {
@@ -2749,7 +2762,7 @@ struct DUSDUSConcat final
     }
 
     // Sizes must be the same except for the differing index
-    for (size_t i = 0; i < dus.getStartIndices().size(); i++) {
+    for (size_t i = 0; i < rank; i++) {
       if (i == diffidx)
         continue;
       if (tys[0].getShape()[i] != tys[1].getShape()[i])
@@ -2758,14 +2771,11 @@ struct DUSDUSConcat final
 
     int64_t idxs[2];
 
-    for (auto en : llvm::enumerate(duses)) {
-      auto val = en.value().getStartIndices()[diffidx];
-      DenseIntElementsAttr startattr;
-      if (!matchPattern(val, m_Constant(&startattr))) {
+    for (size_t k = 0; k < 2; ++k) {
+      std::optional<int64_t> clamped = getClampedUpdateStart(duses[k], diffidx);
+      if (!clamped)
         return failure();
-      }
-      int64_t ival = (*startattr.begin()).getSExtValue();
-      idxs[en.index()] = ival;
+      idxs[k] = *clamped;
     }
 
     // We have dus(dus2(operand, update2, start=idxs[1]), update1,
@@ -2845,8 +2855,8 @@ struct DUSDUSConcat final
       SmallVector<int64_t> limits =
           llvm::to_vector(dus2.getUpdate().getType().getShape());
       limits[diffidx] = idxs[0] - idxs[1];
-      SmallVector<int64_t> zeros(starts.size(), 0);
-      SmallVector<int64_t> ones(starts.size(), 1);
+      SmallVector<int64_t> zeros(rank, 0);
+      SmallVector<int64_t> ones(rank, 1);
       auto begin = stablehlo::SliceOp::create(
           rewriter, dus.getLoc(), dus2.getUpdate(), zeros, limits, ones);
       Value operands[2] = {begin, dus.getUpdate()};
@@ -2871,9 +2881,9 @@ struct DUSDUSConcat final
 
       SmallVector<int64_t> limits =
           llvm::to_vector(dus2.getUpdate().getType().getShape());
-      SmallVector<int64_t> tailStarts(starts.size(), 0);
+      SmallVector<int64_t> tailStarts(rank, 0);
       tailStarts[diffidx] = idxs[0] + tys[0].getShape()[diffidx] - idxs[1];
-      SmallVector<int64_t> ones(starts.size(), 1);
+      SmallVector<int64_t> ones(rank, 1);
       auto end = stablehlo::SliceOp::create(
           rewriter, dus.getLoc(), dus2.getUpdate(), tailStarts, limits, ones);
       Value operands[2] = {dus.getUpdate(), end};
@@ -2925,42 +2935,30 @@ struct DynamicUpdateToConcat final
   LogicalResult matchAndRewriteImpl(stablehlo::DynamicUpdateSliceOp op,
                                     PatternRewriter &rewriter) const {
     auto type = dyn_cast<RankedTensorType>(op.getType());
-    if (!type)
+    if (!type || !type.hasStaticShape())
       return failure();
 
+    int64_t rank = type.getRank();
     SmallVector<size_t> mismatches;
-    size_t idx = 0;
-    for (auto &&[start, update_size, res_size] :
-         llvm::zip(op.getStartIndices(), op.getUpdate().getType().getShape(),
-                   op.getType().getShape())) {
-      DenseIntElementsAttr startattr;
-      if (!matchPattern(start, m_Constant(&startattr))) {
+    SmallVector<int64_t> clampedStarts;
+    clampedStarts.reserve(rank);
+    for (int64_t idx = 0; idx < rank; ++idx) {
+      std::optional<int64_t> startv = getClampedUpdateStart(op, idx);
+      if (!startv)
         return failure();
-      }
-      int64_t startv = (*startattr.begin()).getSExtValue();
-      if (startv < 0)
-        return failure();
+      clampedStarts.push_back(*startv);
 
-      if (startv + update_size > res_size)
-        return failure();
-
-      if (startv == 0 && update_size == res_size) {
-        idx++;
+      int64_t update_size = op.getUpdate().getType().getDimSize(idx);
+      int64_t res_size = type.getDimSize(idx);
+      if (*startv == 0 && update_size == res_size)
         continue;
-      }
       mismatches.push_back(idx);
-      idx++;
     }
 
     if (mismatches.size() != 1)
       return failure();
     auto dim = mismatches[0];
-
-    DenseIntElementsAttr startattr;
-    if (!matchPattern(op.getStartIndices()[dim], m_Constant(&startattr))) {
-      return failure();
-    }
-    int64_t startv = (*startattr.begin()).getSExtValue();
+    int64_t startv = clampedStarts[dim];
 
     SmallVector<Value> toConcat;
 
@@ -2991,23 +2989,6 @@ struct DynamicUpdateToConcat final
     return success();
   }
 };
-
-// Where `dyn` writes its update along `dim`, if its start index there is a
-// constant. A start index at which the update does not fit in the operand is
-// clamped to one at which it does.
-static std::optional<int64_t>
-getUpdateStart(stablehlo::DynamicUpdateSliceOp dyn, int64_t dim) {
-  DenseIntElementsAttr attr;
-  if (!matchPattern(dyn.getStartIndices()[dim], m_Constant(&attr)))
-    return std::nullopt;
-  int64_t operandSize = dyn.getOperand().getType().getDimSize(dim);
-  int64_t updateSize = dyn.getUpdate().getType().getDimSize(dim);
-  if (ShapedType::isDynamic(operandSize) || ShapedType::isDynamic(updateSize) ||
-      updateSize > operandSize)
-    return std::nullopt;
-  return std::clamp<int64_t>((*attr.begin()).getSExtValue(), 0,
-                             operandSize - updateSize);
-}
 
 struct SliceOfDynamicUpdate final
     : CheckedOpRewritePattern<stablehlo::SliceOp, SliceOfDynamicUpdate> {
@@ -3056,7 +3037,7 @@ struct SliceOfDynamicUpdate final
 
       bool legal = true;
       for (int64_t d = 0; d < rank; ++d) {
-        std::optional<int64_t> startv = getUpdateStart(dyn, d);
+        std::optional<int64_t> startv = getClampedUpdateStart(dyn, d);
         if (!startv) {
           legal = false;
           break;
@@ -3092,7 +3073,7 @@ struct SliceOfDynamicUpdate final
       bool no_overlap = false;
 
       for (int64_t d = 0; d < rank; ++d) {
-        std::optional<int64_t> startv = getUpdateStart(dyn, d);
+        std::optional<int64_t> startv = getClampedUpdateStart(dyn, d);
         if (!startv) {
           continue;
         }
@@ -3209,14 +3190,13 @@ struct SliceDUSToConcat final
     // Constraint: DUS indices must be constant
     SmallVector<int64_t> dusStartIndices;
     dusStartIndices.reserve(rank);
-    for (Value idxVal : dusIndexVals) {
-      DenseIntElementsAttr idxAttr;
-      if (!matchPattern(idxVal, m_Constant(&idxAttr)) ||
-          idxAttr.getNumElements() != 1) {
+    for (int d = 0; d < rank; ++d) {
+      std::optional<int64_t> clampedStart = getClampedUpdateStart(dusOp, d);
+      if (!clampedStart) {
         return rewriter.notifyMatchFailure(
             sliceOp, "DUS indices must be constant scalars");
       }
-      dusStartIndices.push_back((*idxAttr.begin()).getSExtValue());
+      dusStartIndices.push_back(*clampedStart);
     }
 
     if (llvm::any_of(sliceOp.getStrides(), [](int64_t s) { return s != 1; })) {
@@ -20406,13 +20386,12 @@ struct DUSSliceSimplify final
     SmallVector<Value> dusIndexVals = dusOp.getStartIndices();
     SmallVector<int64_t> dusStartIndices;
     dusStartIndices.reserve(resRank);
-    for (Value idxVal : dusIndexVals) {
-      DenseIntElementsAttr idxAttr;
-      if (!matchPattern(idxVal, m_Constant(&idxAttr)) ||
-          idxAttr.getNumElements() != 1)
+    for (int64_t d = 0; d < resRank; ++d) {
+      std::optional<int64_t> clampedStart = getClampedUpdateStart(dusOp, d);
+      if (!clampedStart)
         return rewriter.notifyMatchFailure(
             dusOp, "DUS indices must be constant scalars");
-      dusStartIndices.push_back((*idxAttr.begin()).getSExtValue());
+      dusStartIndices.push_back(*clampedStart);
     }
     SmallVector<int64_t> duslimitIndices = llvm::map_to_vector(
         llvm::zip(dusStartIndices, updateShape),
@@ -20578,14 +20557,13 @@ struct DUSToConcat final
 
     SmallVector<int64_t> dusStartIndices;
     dusStartIndices.reserve(rank);
-    for (Value idxVal : dusIndexVals) {
-      DenseIntElementsAttr idxAttr;
-      if (!matchPattern(idxVal, m_Constant(&idxAttr)) ||
-          idxAttr.getNumElements() != 1) {
+    for (int d = 0; d < rank; ++d) {
+      std::optional<int64_t> clampedStart = getClampedUpdateStart(dusOp, d);
+      if (!clampedStart) {
         return rewriter.notifyMatchFailure(
             dusOp, "Requires constant scalar start indices");
       }
-      dusStartIndices.push_back((*idxAttr.begin()).getSExtValue());
+      dusStartIndices.push_back(*clampedStart);
     }
 
     // --- Check Constraints ---
@@ -28925,18 +28903,16 @@ static bool mayReadMemoryWrittenTo(stablehlo::SliceOp slice,
                                    stablehlo::DynamicUpdateSliceOp DUS) {
 
   size_t i = 0;
-  for (auto &&[sstart, slimit, dstartv] :
-       llvm::zip(slice.getStartIndices(), slice.getLimitIndices(),
-                 DUS.getStartIndices())) {
-    DenseIntElementsAttr startattr;
-    if (!matchPattern(dstartv, m_Constant(&startattr))) {
+  for (auto &&[sstart, slimit] :
+       llvm::zip(slice.getStartIndices(), slice.getLimitIndices())) {
+    std::optional<int64_t> dstart = getClampedUpdateStart(DUS, i);
+    if (!dstart) {
       i++;
       continue;
     }
-    int64_t dstart = (*startattr.begin()).getSExtValue();
-    int64_t dlimit = dstart + DUS.getUpdate().getType().getShape()[i];
+    int64_t dlimit = *dstart + DUS.getUpdate().getType().getShape()[i];
     i++;
-    if (slimit <= dstart)
+    if (slimit <= *dstart)
       return false;
     if (dlimit <= sstart)
       return false;
@@ -28948,17 +28924,15 @@ static bool mustReadMemoryWrittenTo(stablehlo::SliceOp slice,
                                     stablehlo::DynamicUpdateSliceOp DUS) {
 
   size_t i = 0;
-  for (auto &&[sstart, slimit, dstartv] :
-       llvm::zip(slice.getStartIndices(), slice.getLimitIndices(),
-                 DUS.getStartIndices())) {
-    DenseIntElementsAttr startattr;
-    if (!matchPattern(dstartv, m_Constant(&startattr))) {
+  for (auto &&[sstart, slimit] :
+       llvm::zip(slice.getStartIndices(), slice.getLimitIndices())) {
+    std::optional<int64_t> dstart = getClampedUpdateStart(DUS, i);
+    if (!dstart) {
       return false;
     }
-    int64_t dstart = (*startattr.begin()).getSExtValue();
-    int64_t dlimit = dstart + DUS.getUpdate().getType().getShape()[i];
+    int64_t dlimit = *dstart + DUS.getUpdate().getType().getShape()[i];
     i++;
-    if (sstart < dstart)
+    if (sstart < *dstart)
       return false;
     if (slimit > dlimit)
       return false;
@@ -29042,11 +29016,10 @@ struct DUSDUSToDUSExtend
     ssize_t diffidx = -1;
     SmallVector<int64_t> starts;
     for (size_t i = 0; i < dus.getStartIndices().size(); i++) {
-      DenseIntElementsAttr startattr;
-      if (!matchPattern(dus.getStartIndices()[i], m_Constant(&startattr)))
+      std::optional<int64_t> ival = getClampedUpdateStart(dus, i);
+      if (!ival)
         return failure();
-      int64_t ival = (*startattr.begin()).getSExtValue();
-      starts.push_back(ival);
+      starts.push_back(*ival);
 
       if (dus.getStartIndices()[i] == dus2.getStartIndices()[i]) {
         continue;
@@ -29096,14 +29069,11 @@ struct DUSDUSToDUSExtend
 
     int64_t idxs[2];
 
-    for (auto en : llvm::enumerate(duses)) {
-      auto val = en.value().getStartIndices()[diffidx];
-      DenseIntElementsAttr startattr;
-      if (!matchPattern(val, m_Constant(&startattr))) {
+    for (size_t k = 0; k < 2; ++k) {
+      std::optional<int64_t> ival = getClampedUpdateStart(duses[k], diffidx);
+      if (!ival)
         return failure();
-      }
-      int64_t ival = (*startattr.begin()).getSExtValue();
-      idxs[en.index()] = ival;
+      idxs[k] = *ival;
     }
 
     // We have dus(dus2(operand, update2, start=idxs[1]), update1,
@@ -29238,11 +29208,10 @@ struct DUSDUSToDUSPad
     ssize_t diffidx = -1;
     SmallVector<int64_t> starts;
     for (size_t i = 0; i < dus.getStartIndices().size(); i++) {
-      DenseIntElementsAttr startattr;
-      if (!matchPattern(dus.getStartIndices()[i], m_Constant(&startattr)))
+      std::optional<int64_t> ival = getClampedUpdateStart(dus, i);
+      if (!ival)
         return failure();
-      int64_t ival = (*startattr.begin()).getSExtValue();
-      starts.push_back(ival);
+      starts.push_back(*ival);
 
       if (dus.getStartIndices()[i] == dus2.getStartIndices()[i]) {
         continue;
@@ -29278,14 +29247,11 @@ struct DUSDUSToDUSPad
 
     int64_t idxs[2];
 
-    for (auto en : llvm::enumerate(duses)) {
-      auto val = en.value().getStartIndices()[diffidx];
-      DenseIntElementsAttr startattr;
-      if (!matchPattern(val, m_Constant(&startattr))) {
+    for (size_t k = 0; k < 2; ++k) {
+      std::optional<int64_t> ival = getClampedUpdateStart(duses[k], diffidx);
+      if (!ival)
         return failure();
-      }
-      int64_t ival = (*startattr.begin()).getSExtValue();
-      idxs[en.index()] = ival;
+      idxs[k] = *ival;
     }
 
     // We have dus(dus2(operand, update2, start=idxs[1]), update1,
@@ -46622,62 +46588,56 @@ LogicalResult DUSDSSimplifyWithSomeUpdateOverlapHelper(
     auto dsStart = dsStartIndices[i];
     auto dusStart = dusStartIndices[i];
 
-    if (dsStart == dusStart) {
-      sliceStarts[i] = 0;
-      continue;
-    } else {
-      APInt dsStartAP, dusStartAP;
-      bool dusStartIsConstant =
-          matchPattern(dusStart, m_ConstantInt(&dusStartAP));
-      if (matchPattern(dsStart, m_ConstantInt(&dsStartAP)) &&
-          dusStartIsConstant) {
-        int64_t dsStartInt = dsStartAP.getSExtValue();
-        int64_t dusStartInt = dusStartAP.getSExtValue();
+    std::optional<int64_t> dsStartInt = getClampedSliceStart(dsOp, i);
+    std::optional<int64_t> dusStartInt = getClampedUpdateStart(dusOp, i);
 
-        if (dusStartInt + updateShape[i] <= dsStartInt) { // no overlap
-          canReplace = false;
-          break;
-        }
-
-        sliceStarts[i] = dsStartInt - dusStartInt;
-        continue;
+    if (dsStartInt && dusStartInt) {
+      if (*dusStartInt + updateShape[i] <= *dsStartInt) { // no overlap
+        canReplace = false;
+        break;
       }
 
-      if (loopInfo) {
-        auto dsIndexInfo = loopInfo->getAffineIndexInfo(dsStart);
-        auto dusIndexInfo =
-            dsIndexInfo ? loopInfo->getAffineIndexInfo(dusStart) : std::nullopt;
-        if (dsIndexInfo && dusIndexInfo) {
-          if (dsIndexInfo->scale.isOne() && dusIndexInfo->scale.isOne()) {
-            sliceStarts[i] = dsIndexInfo->offset.getSExtValue() -
-                             dusIndexInfo->offset.getSExtValue();
-            continue;
-          }
+      sliceStarts[i] = *dsStartInt - *dusStartInt;
+      continue;
+    }
+
+    if (dsStart == dusStart && dsSliceSizes[i] == updateShape[i]) {
+      sliceStarts[i] = 0;
+      continue;
+    }
+
+    if (loopInfo) {
+      auto dsIndexInfo = loopInfo->getAffineIndexInfo(dsStart);
+      auto dusIndexInfo =
+          dsIndexInfo ? loopInfo->getAffineIndexInfo(dusStart) : std::nullopt;
+      if (dsIndexInfo && dusIndexInfo) {
+        if (dsIndexInfo->scale.isOne() && dusIndexInfo->scale.isOne()) {
+          sliceStarts[i] = dsIndexInfo->offset.getSExtValue() -
+                           dusIndexInfo->offset.getSExtValue();
+          continue;
+        }
+      }
+
+      if (dusStartInt) {
+        // if the DUS is doing a full update along this dimension
+        // then it doesn't matter what the exact dynamic slice index is
+        if (*dusStartInt == 0 && updateShape[i] == dusOperandShape[i]) {
+          needsDynamicSlice = true;
+          dynamicSliceStarts[i] = dsStart;
+          continue;
         }
 
-        if (dusStartIsConstant) {
-          int64_t dusStartInt = dusStartAP.getSExtValue();
-
-          // if the DUS is doing a full update along this dimension
-          // then it doesn't matter what the exact dynamic slice index is
-          if (dusStartInt == 0 && updateShape[i] == dusOperandShape[i]) {
-            needsDynamicSlice = true;
-            dynamicSliceStarts[i] = dsStart;
-            continue;
-          }
-
-          LLVM_DEBUG(
-              loopInfo->propagateBounds();
-              auto dsAccessBounds = loopInfo->getBounds(dsStart);
-              if (dsAccessBounds.has_value()) {
-                needsDynamicSlice = true;
-                llvm::dbgs() << "  ds bound: [" << dsAccessBounds.value().min
-                             << ", " << dsAccessBounds.value().max << ")\n";
-                dsOp->emitError("TODO: support this case where we check that "
-                                "all of the values are in the range for DUS");
-                return failure();
-              });
-        }
+        LLVM_DEBUG(
+            loopInfo->propagateBounds();
+            auto dsAccessBounds = loopInfo->getBounds(dsStart);
+            if (dsAccessBounds.has_value()) {
+              needsDynamicSlice = true;
+              llvm::dbgs() << "  ds bound: [" << dsAccessBounds.value().min
+                           << ", " << dsAccessBounds.value().max << ")\n";
+              dsOp->emitError("TODO: support this case where we check that "
+                              "all of the values are in the range for DUS");
+              return failure();
+            });
       }
     }
 
@@ -46803,22 +46763,20 @@ LogicalResult DUSDSSimplifyWithNoUpdateOverlapHelper(
     auto dsStart = dsStartIndices[i];
     auto dusStart = dusStartIndices[i];
 
-    if (dsStart == dusStart) {
-      continue;
-    }
-
-    APInt dsStartAP, dusStartAP;
-    if (matchPattern(dsStart, m_ConstantInt(&dsStartAP)) &&
-        matchPattern(dusStart, m_ConstantInt(&dusStartAP))) {
-      if ((dsStartAP.getSExtValue() + // ds ends before dus starts
+    std::optional<int64_t> dsStartInt = getClampedSliceStart(dsOp, i);
+    std::optional<int64_t> dusStartInt = getClampedUpdateStart(dusOp, i);
+    if (dsStartInt && dusStartInt) {
+      if ((*dsStartInt + // ds ends before dus starts
                sliceSizes[i] <=
-           dusStartAP.getSExtValue()) ||
-          (dusStartAP.getSExtValue() + // dus ends before ds starts
+           *dusStartInt) ||
+          (*dusStartInt + // dus ends before ds starts
                updateTy.getDimSize(i) <=
-           dsStartAP.getSExtValue())) {
+           *dsStartInt)) {
         overlapWithUpdate = false;
         break;
       }
+    } else if (dsStart == dusStart) {
+      continue;
     } else {
       if (loopInfo) {
         auto dsIndexInfo = loopInfo->getAffineIndexInfo(dsStart);
@@ -46954,31 +46912,25 @@ LogicalResult DUSDUSSimplifyHelper(stablehlo::DynamicUpdateSliceOp outerDUS,
     auto innerStart = innerStartIndices[i];
 
     // Check if inner DUS does a full update along this dimension
-    // (inner start = 0 and inner update size = operand size)
-    APInt innerStartAP;
-    bool innerIsConstant =
-        matchPattern(innerStart, m_ConstantInt(&innerStartAP));
-    bool innerStartIsZero = innerIsConstant && innerStartAP.isZero();
-
-    if (innerStartIsZero && innerUpdateShape[i] == innerOperandShape[i]) {
+    // (clamped inner start = 0 and inner update size = operand size)
+    std::optional<int64_t> innerStartInt = getClampedUpdateStart(innerDUS, i);
+    if (innerStartInt && *innerStartInt == 0 &&
+        innerUpdateShape[i] == innerOperandShape[i]) {
       isFullInnerUpdate[i] = true;
       innerStarts[i] = 0;
     }
 
-    // Try to get exact indices
-    APInt outerStartAP;
-    bool outerIsConstant =
-        matchPattern(outerStart, m_ConstantInt(&outerStartAP));
-    bool outerStartIsZero = outerIsConstant && outerStartAP.isZero();
-
-    if (outerStartIsZero && outerUpdateShape[i] == innerOperandShape[i]) {
+    // Try to get exact clamped indices
+    std::optional<int64_t> outerStartInt = getClampedUpdateStart(outerDUS, i);
+    if (outerStartInt && *outerStartInt == 0 &&
+        outerUpdateShape[i] == innerOperandShape[i]) {
       isFullOuterUpdate[i] = true;
       outerStarts[i] = 0;
     }
 
-    if (outerIsConstant && innerIsConstant) {
-      outerStarts[i] = outerStartAP.getSExtValue();
-      innerStarts[i] = innerStartAP.getSExtValue();
+    if (outerStartInt && innerStartInt) {
+      outerStarts[i] = *outerStartInt;
+      innerStarts[i] = *innerStartInt;
       hasKnownIndices[i] = true;
     } else if (loopInfo) {
       auto outerIndexInfo = loopInfo->getAffineIndexInfo(outerStart);
