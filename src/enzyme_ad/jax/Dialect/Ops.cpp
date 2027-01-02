@@ -36,6 +36,7 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/IntegerSet.h"
 
+#include "stablehlo/dialect/ChloOps.h"
 #include "stablehlo/dialect/StablehloOps.h"
 
 #include "llvm/ADT/SetVector.h"
@@ -2433,6 +2434,46 @@ struct SkipUnusedSingularVectors : public OpRewritePattern<OpTy> {
   }
 };
 
+/// Replaces the inverse of the eigenvectors of a symmetric (Hermitian if
+/// complex) matrix with their adjoint, because they form an orthogonal
+/// (unitary) matrix.
+struct InverseOfUnitaryEigenvectors : public OpRewritePattern<GetriOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(GetriOp op,
+                                PatternRewriter &rewriter) const override {
+    auto getrfOp = op.getInput().getDefiningOp<GetrfOp>();
+    if (!getrfOp || op.getInput() != getrfOp.getOutput() ||
+        op.getIpiv() != getrfOp.getPivots())
+      return rewriter.notifyMatchFailure(op, "not the inverse of a matrix");
+
+    Value matrix = getrfOp.getInput();
+    Value eigenvectors = matrix;
+    // an orthogonal matrix is also unitary when converted to complex
+    if (auto convertOp = matrix.getDefiningOp<stablehlo::ConvertOp>())
+      if (isa<FloatType>(convertOp.getOperand().getType().getElementType()))
+        eigenvectors = convertOp.getOperand();
+
+    bool isUnitary = false;
+    if (auto syevdOp = eigenvectors.getDefiningOp<SyevdOp>())
+      isUnitary = eigenvectors == syevdOp.getEigenvectors();
+    else if (auto heevdOp = eigenvectors.getDefiningOp<HeevdOp>())
+      isUnitary = eigenvectors == heevdOp.getEigenvectors();
+    if (!isUnitary)
+      return rewriter.notifyMatchFailure(op, "matrix is not known as unitary");
+
+    auto type = op.getOutput().getType();
+    if (isa<ComplexType>(type.getElementType()))
+      matrix = chlo::ConjOp::create(rewriter, op.getLoc(), matrix);
+
+    auto permutation = llvm::to_vector(llvm::seq<int64_t>(0, type.getRank()));
+    std::swap(permutation[type.getRank() - 2], permutation[type.getRank() - 1]);
+    rewriter.replaceOpWithNewOp<stablehlo::TransposeOp>(op, type, matrix,
+                                                        permutation);
+    return success();
+  }
+};
+
 } // namespace
 
 void QRFactorizationOp::getCanonicalizationPatterns(RewritePatternSet &results,
@@ -2511,6 +2552,11 @@ void GesvjOp::getCanonicalizationPatterns(RewritePatternSet &results,
                                           MLIRContext *context) {
   results.add<DropRedundantFullSVD<GesvjOp>>(context);
   results.add<SkipUnusedSingularVectors<GesvjOp>>(context);
+}
+
+void GetriOp::getCanonicalizationPatterns(RewritePatternSet &results,
+                                          MLIRContext *context) {
+  results.add<InverseOfUnitaryEigenvectors>(context);
 }
 
 namespace {

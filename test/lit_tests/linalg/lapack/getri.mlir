@@ -56,3 +56,55 @@ func.func @fold_empty_batch(%A: tensor<0x4x4xf32>, %ipiv: tensor<0x4xi32>) -> te
   %0 = enzymexla.lapack.getri %A, %ipiv : (tensor<0x4x4xf32>, tensor<0x4xi32>) -> tensor<0x4x4xf32>
   return %0 : tensor<0x4x4xf32>
 }
+
+// the inverse of an orthogonal matrix is its transpose
+// CANON-LABEL: func.func @syevd(
+// CANON: %[[EIG:[^ :]+]]:3 = enzymexla.lapack.syevd
+// CANON-NOT: enzymexla.lapack.getrf
+// CANON-NOT: enzymexla.lapack.getri
+// CANON: %[[T:.+]] = stablehlo.transpose %[[EIG]]#1, dims = [1, 0]
+// CANON: return %[[T]] :
+func.func @syevd(%arg0: tensor<4x4xf32>) -> tensor<4x4xf32> {
+  %w, %v, %info = enzymexla.lapack.syevd %arg0 <{uplo = #enzymexla.uplo<L>}> : (tensor<4x4xf32>) -> (tensor<4xf32>, tensor<4x4xf32>, tensor<i32>)
+  %lu, %ipiv, %perm, %lu_info = enzymexla.lapack.getrf %v : (tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<4xi32>, tensor<4xi32>, tensor<i32>)
+  %inv = enzymexla.lapack.getri %lu, %ipiv : (tensor<4x4xf32>, tensor<4xi32>) -> tensor<4x4xf32>
+  return %inv : tensor<4x4xf32>
+}
+
+// the inverse of a unitary matrix is its adjoint
+// CANON-LABEL: func.func @heevd_batched(
+// CANON: %[[EIG:[^ :]+]]:3 = enzymexla.lapack.heevd
+// CANON-NOT: enzymexla.lapack.getrf
+// CANON-NOT: enzymexla.lapack.getri
+// CANON: %[[CONJ:.+]] = chlo.conj %[[EIG]]#1
+// CANON: %[[T:.+]] = stablehlo.transpose %[[CONJ]], dims = [0, 2, 1]
+// CANON: return %[[T]] :
+func.func @heevd_batched(%arg0: tensor<2x4x4xcomplex<f32>>) -> tensor<2x4x4xcomplex<f32>> {
+  %w, %v, %info = enzymexla.lapack.heevd %arg0 <{uplo = #enzymexla.uplo<L>}> : (tensor<2x4x4xcomplex<f32>>) -> (tensor<2x4xf32>, tensor<2x4x4xcomplex<f32>>, tensor<2xi32>)
+  %lu, %ipiv, %perm, %lu_info = enzymexla.lapack.getrf %v : (tensor<2x4x4xcomplex<f32>>) -> (tensor<2x4x4xcomplex<f32>>, tensor<2x4xi32>, tensor<2x4xi32>, tensor<2xi32>)
+  %inv = enzymexla.lapack.getri %lu, %ipiv : (tensor<2x4x4xcomplex<f32>>, tensor<2x4xi32>) -> tensor<2x4x4xcomplex<f32>>
+  return %inv : tensor<2x4x4xcomplex<f32>>
+}
+
+// CANON-LABEL: func.func @converted_to_complex(
+// CANON-NOT: enzymexla.lapack.getrf
+// CANON-NOT: enzymexla.lapack.getri
+// CANON: return
+func.func @converted_to_complex(%arg0: tensor<4x4xf32>) -> tensor<4x4xcomplex<f32>> {
+  %w, %v, %info = enzymexla.lapack.syevd %arg0 <{uplo = #enzymexla.uplo<L>}> : (tensor<4x4xf32>) -> (tensor<4xf32>, tensor<4x4xf32>, tensor<i32>)
+  %c = stablehlo.convert %v : (tensor<4x4xf32>) -> tensor<4x4xcomplex<f32>>
+  %lu, %ipiv, %perm, %lu_info = enzymexla.lapack.getrf %c : (tensor<4x4xcomplex<f32>>) -> (tensor<4x4xcomplex<f32>>, tensor<4xi32>, tensor<4xi32>, tensor<i32>)
+  %inv = enzymexla.lapack.getri %lu, %ipiv : (tensor<4x4xcomplex<f32>>, tensor<4xi32>) -> tensor<4x4xcomplex<f32>>
+  return %inv : tensor<4x4xcomplex<f32>>
+}
+
+// these eigenvalues have the shape of a matrix
+// CANON-LABEL: func.func @eigenvalues(
+// CANON: enzymexla.lapack.getrf
+// CANON: enzymexla.lapack.getri
+func.func @eigenvalues(%arg0: tensor<4x4x4xf32>) -> tensor<4x4xf32> {
+  %v, %vectors, %info = enzymexla.lapack.syevd %arg0 <{uplo = #enzymexla.uplo<L>}> : (tensor<4x4x4xf32>) -> (tensor<4x4xf32>, tensor<4x4x4xf32>, tensor<4xi32>)
+  %lu, %ipiv, %perm, %lu_info = enzymexla.lapack.getrf %v : (tensor<4x4xf32>) -> (tensor<4x4xf32>, tensor<4xi32>, tensor<4xi32>, tensor<i32>)
+  %inv = enzymexla.lapack.getri %lu, %ipiv : (tensor<4x4xf32>, tensor<4xi32>) -> tensor<4x4xf32>
+  return %inv : tensor<4x4xf32>
+}
