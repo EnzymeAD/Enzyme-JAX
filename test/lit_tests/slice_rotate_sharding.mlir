@@ -13,7 +13,8 @@ func.func @slice_rotate_preserves_sharding(%arg0: tensor<8x16x32xf32> {sdy.shard
 }
 
 // CHECK-LABEL: func.func @slice_rotate_preserves_sharding
-// CHECK: %[[MR:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%arg0) {backend_config = "dimension=1,left_amount=1,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {"x"}]>, <@mesh, [{}, {"y"}, {"x"}]>]>}
+// CHECK: %[[PRE:.+]] = stablehlo.slice %arg0 [0:6, 0:16, 0:32] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {"x"}]>]>} : (tensor<8x16x32xf32>) -> tensor<6x16x32xf32>
+// CHECK: %[[MR:.+]]:2 = stablehlo.custom_call @_SPMDInternalOp_MultiRotate(%[[PRE]]) {backend_config = "dimension=1,left_amount=1,right_amount=0,bufferize=0", sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {"x"}]>, <@mesh, [{}, {"y"}, {"x"}]>]>}
 // CHECK-DAG: stablehlo.slice %[[MR]]#0 [0:2, 0:16, 0:32] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {"x"}]>]>}
 // CHECK-DAG: stablehlo.slice %[[MR]]#0 [3:6, 0:16, 0:32] {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"y"}, {"x"}]>]>}
 

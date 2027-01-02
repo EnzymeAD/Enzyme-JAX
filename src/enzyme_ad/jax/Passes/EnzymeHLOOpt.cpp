@@ -38061,6 +38061,8 @@ struct SliceRotate final
 
   LogicalResult matchAndRewriteImpl(enzymexla::RotateOp triggerRotateOp,
                                     PatternRewriter &rewriter) const {
+    if (triggerRotateOp->use_empty())
+      return failure();
 
     Value triggerOperand = triggerRotateOp.getOperand();
     auto triggerSliceOp = triggerOperand.getDefiningOp<stablehlo::SliceOp>();
@@ -38101,7 +38103,8 @@ struct SliceRotate final
 
       // Case 1: Direct Rotate
       if (auto directRotate = dyn_cast<enzymexla::RotateOp>(userOp)) {
-        if (directRotate.getDimension() == targetRotateDim &&
+        if (!directRotate->use_empty() &&
+            directRotate.getDimension() == targetRotateDim &&
             directRotate.getAmount() == targetAmount) {
           candidates.push_back({directRotate, nullptr});
         }
@@ -38112,7 +38115,7 @@ struct SliceRotate final
           continue;
         auto rotateOfSlice =
             dyn_cast<enzymexla::RotateOp>(*sliceUser->user_begin());
-        if (!rotateOfSlice)
+        if (!rotateOfSlice || rotateOfSlice->use_empty())
           continue;
 
         if (rotateOfSlice.getDimension() == targetRotateDim &&
@@ -38134,10 +38137,75 @@ struct SliceRotate final
           "Rewrite condition not met (only found the trigger candidate)");
     }
 
-    SmallVector<int64_t> newBaseExtendShape =
-        llvm::to_vector(baseOperandType.getShape());
+    sdy::TensorShardingAttr baseSharding = sdy::getSharding(baseOperand);
+    if (!baseSharding && isa<BlockArgument>(baseOperand)) {
+      if (auto firstSharding = sdy::getSharding(triggerRotateOp.getResult())) {
+        bool allMatch = true;
+        for (CandidateInfo c : candidates) {
+          if (sdy::getSharding(c.rotateOp.getResult()) != firstSharding) {
+            allMatch = false;
+            break;
+          }
+        }
+        if (allMatch)
+          baseSharding = firstSharding;
+      }
+    }
 
-    auto newBaseRotateType = baseOperandType;
+    int64_t rank = baseOperandType.getRank();
+    ArrayRef<int64_t> baseShape = baseOperandType.getShape();
+    SmallVector<int64_t> preStart(rank, 0);
+    SmallVector<int64_t> preLimit(baseShape.begin(), baseShape.end());
+    bool hasDirectRotate = false;
+    for (CandidateInfo c : candidates) {
+      if (!c.sliceOp) {
+        hasDirectRotate = true;
+        break;
+      }
+    }
+
+    bool needsPreSlice = false;
+    if (!hasDirectRotate) {
+      SmallVector<int64_t> minStart(rank, std::numeric_limits<int64_t>::max());
+      SmallVector<int64_t> maxLimit(rank, 0);
+      for (CandidateInfo c : candidates) {
+        ArrayRef<int64_t> starts = c.sliceOp.getStartIndices();
+        ArrayRef<int64_t> limits = c.sliceOp.getLimitIndices();
+        for (int64_t d = 0; d < rank; ++d) {
+          minStart[d] = std::min(minStart[d], starts[d]);
+          maxLimit[d] = std::max(maxLimit[d], limits[d]);
+        }
+      }
+      for (int64_t d = 0; d < rank; ++d) {
+        if (d == targetRotateDim || minStart[d] >= maxLimit[d])
+          continue;
+        if (minStart[d] == 0 && maxLimit[d] == baseShape[d])
+          continue;
+        // Do not slice sharded non-rotated dimensions before rotating: doing so
+        // could introduce a cross-device slice or misalign shard boundaries.
+        bool dimSharded = false;
+        if (baseSharding &&
+            d < static_cast<int64_t>(baseSharding.getDimShardings().size()) &&
+            !baseSharding.getDimShardings()[d].getAxes().empty()) {
+          dimSharded = true;
+        }
+        for (CandidateInfo c : candidates) {
+          if (dimSharded)
+            break;
+          auto candSharding = sdy::getSharding(c.rotateOp.getResult());
+          if (candSharding &&
+              d < static_cast<int64_t>(candSharding.getDimShardings().size()) &&
+              !candSharding.getDimShardings()[d].getAxes().empty()) {
+            dimSharded = true;
+          }
+        }
+        if (dimSharded)
+          continue;
+        preStart[d] = minStart[d];
+        preLimit[d] = maxLimit[d];
+        needsPreSlice = true;
+      }
+    }
 
     if (auto subOp = baseOperand.getDefiningOp())
       rewriter.setInsertionPointAfter(subOp);
@@ -38145,23 +38213,28 @@ struct SliceRotate final
       rewriter.setInsertionPointToStart(
           cast<BlockArgument>(baseOperand).getOwner());
 
+    Value rotateInput = baseOperand;
+    if (needsPreSlice) {
+      SmallVector<int64_t> preStrides(rank, 1);
+      auto preSlice = stablehlo::SliceOp::create(
+          rewriter, loc, baseOperand, preStart, preLimit, preStrides);
+      if (baseSharding)
+        sdy::setSharding(preSlice.getResult(), baseSharding);
+      rotateInput = preSlice.getResult();
+    }
+
+    auto newBaseRotateType = cast<RankedTensorType>(rotateInput.getType());
     auto newBaseRotateOp =
         enzymexla::RotateOp::create(rewriter, loc, newBaseRotateType,
-                                    baseOperand, targetAmount, targetRotateDim);
-    if (auto baseSharding = sdy::getSharding(baseOperand)) {
+                                    rotateInput, targetAmount, targetRotateDim);
+    if (baseSharding)
       sdy::setSharding(newBaseRotateOp.getResult(), baseSharding);
-    } else if (isa<BlockArgument>(baseOperand)) {
-      if (auto firstSharding = sdy::getSharding(triggerRotateOp.getResult())) {
-        bool allMatch = llvm::all_of(candidates, [&](CandidateInfo c) {
-          return sdy::getSharding(c.rotateOp.getResult()) == firstSharding;
-        });
-        if (allMatch)
-          sdy::setSharding(newBaseRotateOp.getResult(), firstSharding);
-      }
-    }
     Value newBaseRotateResult = newBaseRotateOp.getResult();
     RankedTensorType newBaseRotateResultType = newBaseRotateType;
+    sdy::TensorShardingAttr newRotateSharding =
+        sdy::getSharding(newBaseRotateResult);
 
+    Operation *insertAfter = newBaseRotateOp;
     for (const auto &candidate : candidates) {
       enzymexla::RotateOp oldRotateOp = candidate.rotateOp;
       stablehlo::SliceOp oldSliceOp = candidate.sliceOp; // Might be null
@@ -38177,11 +38250,32 @@ struct SliceRotate final
         SmallVector<int64_t> newSliceStrides =
             llvm::to_vector(oldSliceOp.getStrides());
 
-        newSliceStarts[targetRotateDim] = 0;
-        newSliceLimits[targetRotateDim] =
-            newBaseRotateResultType.getDimSize(targetRotateDim);
-        newSliceStrides[targetRotateDim] = 1;
+        bool isIdentity = true;
+        for (int64_t d = 0; d < rank; ++d) {
+          if (d == targetRotateDim) {
+            newSliceStarts[d] = 0;
+            newSliceLimits[d] = newBaseRotateResultType.getDimSize(d);
+            newSliceStrides[d] = 1;
+          } else {
+            newSliceStarts[d] -= preStart[d];
+            newSliceLimits[d] -= preStart[d];
+          }
+          if (newSliceStarts[d] != 0 ||
+              newSliceLimits[d] != newBaseRotateResultType.getDimSize(d) ||
+              newSliceStrides[d] != 1) {
+            isIdentity = false;
+          }
+        }
 
+        if (isIdentity &&
+            sdy::getSharding(oldRotateOp.getResult()) == newRotateSharding) {
+          rewriter.replaceOp(oldRotateOp, newBaseRotateResult);
+          if (oldSliceOp->use_empty())
+            rewriter.eraseOp(oldSliceOp);
+          continue;
+        }
+
+        rewriter.setInsertionPointAfter(insertAfter);
         auto newSlice = stablehlo::SliceOp::create(
             rewriter, oldRotateOp.getLoc(),
             oldRotateOp.getResult()
@@ -38190,7 +38284,10 @@ struct SliceRotate final
             newSliceStrides);
         if (auto oldSharding = sdy::getShardingPerValue(oldRotateOp))
           sdy::setShardings(newSlice, oldSharding);
-        rewriter.replaceAllOpUsesWith(oldRotateOp, newSlice.getResult());
+        insertAfter = newSlice;
+        rewriter.replaceOp(oldRotateOp, newSlice.getResult());
+        if (oldSliceOp->use_empty())
+          rewriter.eraseOp(oldSliceOp);
       }
     }
 
