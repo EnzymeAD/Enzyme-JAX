@@ -24321,12 +24321,17 @@ analyzeGridIndexing(Value indices, Value operand, int64_t indexVectorDim,
   if (result.mappings.empty())
     return failure();
 
-  // Sort the mappings by descending absolute scale. We will reshape the 1D
-  // operand tensor into a multi-dimensional tensor where each dimension has
-  // strides matching these scales.
-  llvm::sort(result.mappings, [](const auto &a, const auto &b) {
-    return a.absScale > b.absScale;
-  });
+  // Sort the mappings by descending absolute scale, breaking ties by grid
+  // dimension for deterministic operand reshaping.
+  struct DimMappingOrder {
+    bool operator()(const GridIndexingAnalysis::DimMapping &a,
+                    const GridIndexingAnalysis::DimMapping &b) const {
+      if (a.absScale != b.absScale)
+        return a.absScale > b.absScale;
+      return a.gridDim < b.gridDim;
+    }
+  };
+  llvm::sort(result.mappings, DimMappingOrder{});
 
   // Calculate the minimum total starting offset, adjusting for any negative
   // scales that effectively offset the slice starts in the grid.
@@ -43179,10 +43184,15 @@ private:
 
     for (auto dim : sliceDims) {
       // Sort slices by start index
-      llvm::sort(slices, [&](SliceInfo &a, SliceInfo &b) {
-        return a.sliceOp.getStartIndices()[dim] <
-               b.sliceOp.getStartIndices()[dim];
-      });
+      struct SliceStartOrder {
+        int64_t dim;
+        bool operator()(const SliceInfo &a, const SliceInfo &b) const {
+          stablehlo::SliceOp lhs = a.sliceOp;
+          stablehlo::SliceOp rhs = b.sliceOp;
+          return lhs.getStartIndices()[dim] < rhs.getStartIndices()[dim];
+        }
+      };
+      llvm::stable_sort(slices, SliceStartOrder{dim});
 
       // overlapping slices are optimized with a different fusion
       bool overlapping = false;
@@ -44007,7 +44017,7 @@ private:
       Value val, Block &block,
       const llvm::SmallSet<size_t, 4> &allowedArgIndices) const {
     SmallVector<Value> worklist;
-    llvm::SmallSet<Value, 16> visited;
+    DenseSet<Value> visited;
 
     worklist.push_back(val);
 

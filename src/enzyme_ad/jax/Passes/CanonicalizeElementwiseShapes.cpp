@@ -142,10 +142,13 @@ static int64_t boundaryCost(const Chain &chain, ArrayRef<int64_t> shape) {
 static void buildChains(Operation *root,
                         SmallVectorImpl<std::unique_ptr<Chain>> &chains) {
   llvm::EquivalenceClasses<Operation *> classes;
+  DenseMap<Operation *, unsigned> walkOrder;
+  unsigned nextOrder = 0;
 
   root->walk([&](Operation *op) {
     if (!isChainCandidate(op))
       return;
+    walkOrder[op] = nextOrder++;
     auto resultTy = getStaticRankedType(op->getResult(0));
     classes.insert(op);
 
@@ -176,6 +179,19 @@ static void buildChains(Operation *root,
     if (chain->members.size() < 2)
       continue;
 
+    // All members must live in the same block before ordering by block
+    // position and before rewriting.
+    Block *block = chain->members.front()->getBlock();
+    bool sameBlock = true;
+    for (Operation *op : chain->members) {
+      if (op->getBlock() != block) {
+        sameBlock = false;
+        break;
+      }
+    }
+    if (!sameBlock)
+      continue;
+
     // Walk order gives a deterministic, dominance-respecting order.
     llvm::sort(chain->members, [](Operation *a, Operation *b) {
       return a->isBeforeInBlock(b);
@@ -184,12 +200,6 @@ static void buildChains(Operation *root,
     chain->numElements =
         getStaticRankedType(chain->members.front()->getResult(0))
             .getNumElements();
-
-    // All members must live in the same block for the rewrite to be valid.
-    Block *block = chain->members.front()->getBlock();
-    if (llvm::any_of(chain->members,
-                     [&](Operation *op) { return op->getBlock() != block; }))
-      continue;
 
     for (Operation *member : chain->members) {
       for (Value operand : member->getOperands()) {
@@ -226,6 +236,18 @@ static void buildChains(Operation *root,
 
     chains.push_back(std::move(chain));
   }
+
+  // Order chains deterministically by first member walk order rather than
+  // EquivalenceClasses pointer-address leader order.
+  struct ChainWalkOrder {
+    const DenseMap<Operation *, unsigned> &walkOrder;
+    bool operator()(const std::unique_ptr<Chain> &lhs,
+                    const std::unique_ptr<Chain> &rhs) const {
+      return walkOrder.lookup(lhs->members.front()) <
+             walkOrder.lookup(rhs->members.front());
+    }
+  };
+  llvm::sort(chains, ChainWalkOrder{walkOrder});
 }
 
 /// Candidate shapes: every shape the chain is currently written in, read at,
