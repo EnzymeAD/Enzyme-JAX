@@ -36,6 +36,7 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/IntegerSet.h"
 
+#include "stablehlo/dialect/ChloOps.h"
 #include "stablehlo/dialect/StablehloOps.h"
 
 #include "llvm/ADT/SetVector.h"
@@ -1939,7 +1940,7 @@ LogicalResult EigOp::verify() {
            << eigenvaluesType;
 
   auto eigenvectorsType = RankedTensorType::get(shape, eigenvectorsElementType);
-  if (getEigenvectors().getType() != eigenvectorsType)
+  if (getRightEigenvectors().getType() != eigenvectorsType)
     return emitOpError("requires the eigenvectors to have type ")
            << eigenvectorsType;
 
@@ -2502,7 +2503,7 @@ struct EigOfSymmetricMatrix : public OpRewritePattern<EigOp> {
     SmallVector<Type> resultTypes = {
         RankedTensorType::get(inputType.getShape().drop_back(),
                               inputType.getElementType()),
-        inputType, op.getInfo().getType()};
+        inputType, inputType, op.getInfo().getType()};
     auto eigOp = EigOp::create(rewriter, op.getLoc(), resultTypes, input,
                                /*hermitian=*/true, /*uplo=*/LapackUploAttr());
 
@@ -2510,10 +2511,12 @@ struct EigOfSymmetricMatrix : public OpRewritePattern<EigOp> {
         rewriter, op.getLoc(), op.getEigenvalues().getType(),
         eigOp.getEigenvalues());
     Value eigenvectors = stablehlo::ConvertOp::create(
-        rewriter, op.getLoc(), op.getEigenvectors().getType(),
-        eigOp.getEigenvectors());
-    rewriter.replaceOp(op,
-                       ValueRange{eigenvalues, eigenvectors, eigOp.getInfo()});
+        rewriter, op.getLoc(), op.getRightEigenvectors().getType(),
+        eigOp.getRightEigenvectors());
+
+    // A = A^H, so its left and right eigenvectors are the same
+    rewriter.replaceOp(op, ValueRange{eigenvalues, eigenvectors, eigenvectors,
+                                      eigOp.getInfo()});
     return success();
   }
 };

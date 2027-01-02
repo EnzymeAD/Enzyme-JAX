@@ -997,21 +997,22 @@ def SVDFactorizationOp : EnzymeXLA_Op<"linalg.svd", [Pure]> {
   let hasCanonicalizer = 1;
 }
 
-def EigOp : EnzymeXLA_Op<"linalg.eig", [Pure]> {
+def EigOp : EnzymeXLA_Op<"linalg.eig", [Pure, AllTypesMatch<["left_eigenvectors", "right_eigenvectors"]>]> {
   let summary = "Eigendecomposition of a square matrix.";
 
   let description = [{
-    This operation computes the eigenvalues W and the right eigenvectors V of a
-    square matrix A of shape [..., n, n], such that A * V = V * diag(W).
+    This operation computes the eigenvalues W, the left eigenvectors U and the
+    right eigenvectors V of a square matrix A of shape [..., n, n], such that
+    U^H * A = diag(W) * U^H and A * V = V * diag(W).
 
-    `hermitian` states that A is equal to its conjugate transpose, i.e. that it
-    is Hermitian, or symmetric if A is real. The results are unspecified if that
-    is not the case. It determines the element types of the results:
+    `hermitian` states that A is Hermitian, or symmetric if A is real. The
+    results are unspecified if that is not the case. It determines the element
+    types of the results:
 
-    - If set, `eigenvalues` is real and `eigenvectors` has the element type of
-      `input`. The eigenvalues are in ascending order and the eigenvectors are
-      orthonormal, such that A = V * diag(W) * V^H.
-    - Otherwise, both are complex, because a real matrix can have complex
+    - If set, `eigenvalues` is real and the eigenvectors have the element type
+      of `input`. The eigenvalues are in ascending order, the eigenvectors are
+      orthonormal and U = V, such that A = V * diag(W) * V^H.
+    - Otherwise, all of them are complex, because a real matrix can have complex
       eigenvalues. The eigenvalues are in no particular order and the
       eigenvectors have unit norm.
 
@@ -1019,9 +1020,12 @@ def EigOp : EnzymeXLA_Op<"linalg.eig", [Pure]> {
     of `input` that defines A; the other triangle is not read and can hold any
     values. If it is `F` or not set, `input` must hold all of A.
 
-    `eigenvalues` has shape [..., n]. The columns of `eigenvectors` are the
-    eigenvectors. `info` has shape [...] and is non-zero for the matrices whose
-    decomposition failed.
+    `eigenvalues` has shape [..., n]. The columns of `left_eigenvectors` and
+    `right_eigenvectors` are the eigenvectors. `info` has shape [...] and is
+    non-zero for the matrices whose decomposition failed.
+
+    WARNING If `hermitian` is not set, `left_eigenvectors` can be inaccurate on
+    CUDA, where they are computed by inverting V. See `enzymexla.lapack.geev`.
   }];
 
   let arguments = (ins
@@ -1032,7 +1036,8 @@ def EigOp : EnzymeXLA_Op<"linalg.eig", [Pure]> {
 
   let results = (outs
     HLO_FpOrComplexTensor:$eigenvalues,
-    EnzymeXLA_FpOrComplexMatrix:$eigenvectors,
+    EnzymeXLA_FpOrComplexMatrix:$left_eigenvectors,
+    EnzymeXLA_FpOrComplexMatrix:$right_eigenvectors,
     HLO_IntTensor:$info
   );
 
@@ -1410,6 +1415,20 @@ def GeevOp : EnzymeXLA_Op<"lapack.geev", [Pure, AllTypesMatch<["left_eigenvector
     norm; their contents are unspecified if `compute_left_eigenvectors` or
     `compute_right_eigenvectors`, respectively, is false. `info` has shape [...]
     and is non-zero for the matrices whose decomposition failed.
+
+    **Numerical accuracy of the left eigenvectors on CUDA:** cuSOLVER only
+    computes V, so this operation is lowered to U = inv(V)^H, with the columns
+    scaled to unit norm. This is a possible source of numerical errors:
+
+    - The error in U grows with the condition number of V, which is large if A
+      is far from normal or has close eigenvalues.
+    - If A is defective, V is singular up to rounding and U can lose most of its
+      accuracy.
+    - `info` does not report this loss of accuracy.
+
+    If this matters, compute the right eigenvectors of A^H instead, which are
+    the left eigenvectors of A. Their eigenvalues are conj(W), but can be in a
+    different order. The other results, and the CPU backend, are not affected.
   }];
 
   let arguments = (ins
