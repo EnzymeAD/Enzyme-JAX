@@ -783,8 +783,10 @@ def LowerEnzymeXLAMPIPass : Pass<"lower-enzymexla-mpi"> {
 def FuseJITPass : Pass<"fuse-jit", "mlir::ModuleOp"> {
   let summary = "Fuse JIT calls";
   let dependentDialects = [
+    "arith::ArithDialect",
     "enzymexla::EnzymeXLADialect",
     "LLVM::LLVMDialect",
+    "scf::SCFDialect",
     "stablehlo::StablehloDialect",
   ];
   let options = [
@@ -807,6 +809,14 @@ def FuseJITPass : Pass<"fuse-jit", "mlir::ModuleOp"> {
         /*default=*/"false",
         /*description=*/"Fuse communication JIT calls separated only by ops "
                         "without memory effects">,
+    Option<
+        /*C++ variable name=*/"fuse_stablehlo",
+        /*CLI argument=*/"fuse_stablehlo",
+        /*type=*/"bool",
+        /*default=*/"false",
+        /*description=*/"Fuse StableHLO ops around a JIT call into its "
+                        "function: while loops with a constant number of "
+                        "iterations, and slices of their buffers">,
     ];
 }
 
