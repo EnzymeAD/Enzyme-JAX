@@ -1228,6 +1228,7 @@ def GetriOp : EnzymeXLA_Op<"lapack.getri", [Pure]> {
   }];
 
   let hasFolder = 1;
+  let hasCanonicalizer = 1;
   let hasVerifier = 1;
 }
 
