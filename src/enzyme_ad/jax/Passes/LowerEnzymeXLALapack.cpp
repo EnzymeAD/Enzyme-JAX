@@ -3665,12 +3665,443 @@ private:
   }
 };
 
+// Convert the eigenvectors of a real matrix from the packed format of ?geev to
+// complex vectors. `eigenvalues` are the matching complex eigenvalues.
+//
+// This is needed because both LAPACK and cuSOLVER return the eigenvectors of a
+// real matrix as a real matrix, whose columns are not all eigenvectors:
+//   - a real eigenvalue takes one column, which is its eigenvector
+//   - a conjugate pair of eigenvalues takes two consecutive columns, holding
+//     real(v) and imag(v), and its eigenvectors are v and conj(v)
+//
+// For example, the eigenvalues [2, a+bi, a-bi, 5] give the columns
+// [v0, real(v1), imag(v1), v3].
+//
+// Reshaping the columns into pairs is not enough, because each real eigenvalue
+// shifts the pairs after it by one column. Where the pairs are depends on the
+// values of the matrix, and differs between the matrices of a batch, so it has
+// to be found at runtime from the eigenvalues. Each column is then selected
+// from the packed column and its neighbors.
+static Value geevUnpackConjugatePairs(PatternRewriter &rewriter, Location loc,
+                                      Value eigenvalues, Value packed) {
+  auto packedType = cast<RankedTensorType>(packed.getType());
+  auto realType = packedType.getElementType();
+  auto complexType = packedType.clone(ComplexType::get(realType));
+  // `stablehlo.reduce_window` does not accept empty windows
+  if (packedType.getNumElements() == 0)
+    return stablehlo::ConvertOp::create(rewriter, loc, complexType, packed);
+
+  int64_t rank = packedType.getRank();
+  int64_t size = packedType.getShape().back();
+  auto boolType = rewriter.getI1Type();
+
+  Value imagParts = stablehlo::ImagOp::create(rewriter, loc, eigenvalues);
+  auto imagPartsType = cast<RankedTensorType>(imagParts.getType());
+  Value isComplex = stablehlo::CompareOp::create(
+      rewriter, loc, imagParts,
+      stablehlo::ConstantOp::create(
+          rewriter, loc, imagPartsType,
+          cast<ElementsAttr>(makeAttr(imagPartsType, 0))),
+      stablehlo::ComparisonDirection::NE);
+
+  // The first eigenvalue of a pair is the one with an odd number of complex
+  // eigenvalues up to it. The sign of the imaginary part is not enough, because
+  // cuSOLVER does not document which one comes first.
+  SmallVector<int64_t> windowDimensions(rank - 1, 1);
+  windowDimensions.back() = size;
+  SmallVector<int64_t> ones(rank - 1, 1);
+  SmallVector<int64_t> padding(2 * (rank - 1), 0);
+  padding[2 * (rank - 2)] = size - 1;
+  auto scalarBoolType = RankedTensorType::get({}, boolType);
+  auto parity = stablehlo::ReduceWindowOp::create(
+      rewriter, loc, TypeRange{isComplex.getType()}, ValueRange{isComplex},
+      ValueRange{stablehlo::ConstantOp::create(
+          rewriter, loc, scalarBoolType,
+          cast<ElementsAttr>(makeAttr(scalarBoolType, 0)))},
+      rewriter.getDenseI64ArrayAttr(windowDimensions),
+      /*window_strides=*/rewriter.getDenseI64ArrayAttr(ones),
+      /*base_dilations=*/rewriter.getDenseI64ArrayAttr(ones),
+      /*window_dilations=*/rewriter.getDenseI64ArrayAttr(ones),
+      DenseIntElementsAttr::get(
+          RankedTensorType::get({rank - 1, 2}, rewriter.getI64Type()),
+          padding));
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    auto *block = rewriter.createBlock(
+        &parity.getBody(), {}, {scalarBoolType, scalarBoolType}, {loc, loc});
+    Value isOdd = stablehlo::XorOp::create(rewriter, loc, block->getArgument(0),
+                                           block->getArgument(1));
+    stablehlo::ReturnOp::create(rewriter, loc, ValueRange{isOdd});
+  }
+
+  // all rows of a column belong to the same eigenvalue
+  auto maskType = packedType.clone(boolType);
+  auto maskDims = llvm::to_vector(llvm::seq<int64_t>(0, rank - 2));
+  maskDims.push_back(rank - 1);
+  Value isFirst = stablehlo::BroadcastInDimOp::create(
+      rewriter, loc, maskType, parity.getResult(0),
+      rewriter.getDenseI64ArrayAttr(maskDims));
+  isComplex = stablehlo::BroadcastInDimOp::create(
+      rewriter, loc, maskType, isComplex,
+      rewriter.getDenseI64ArrayAttr(maskDims));
+  Value isSecond = stablehlo::XorOp::create(rewriter, loc, isComplex, isFirst);
+
+  auto scalarRealType = RankedTensorType::get({}, realType);
+  Value zero = stablehlo::ConstantOp::create(
+      rewriter, loc, scalarRealType,
+      cast<ElementsAttr>(makeAttr(scalarRealType, 0)));
+  SmallVector<int64_t> noPadding(rank, 0), before(rank, 0), after(rank, 0);
+  before.back() = 1;
+  after.back() = -1;
+  Value previousColumn = stablehlo::PadOp::create(
+      rewriter, loc, packed, zero, rewriter.getDenseI64ArrayAttr(before),
+      rewriter.getDenseI64ArrayAttr(after),
+      rewriter.getDenseI64ArrayAttr(noPadding));
+  Value nextColumn = stablehlo::PadOp::create(
+      rewriter, loc, packed, zero, rewriter.getDenseI64ArrayAttr(after),
+      rewriter.getDenseI64ArrayAttr(before),
+      rewriter.getDenseI64ArrayAttr(noPadding));
+
+  Value real = stablehlo::SelectOp::create(rewriter, loc, isSecond,
+                                           previousColumn, packed);
+  Value imag = stablehlo::SelectOp::create(
+      rewriter, loc, isSecond, stablehlo::NegOp::create(rewriter, loc, packed),
+      stablehlo::ConstantOp::create(
+          rewriter, loc, packedType,
+          cast<ElementsAttr>(makeAttr(packedType, 0))));
+  imag = stablehlo::SelectOp::create(rewriter, loc, isFirst, nextColumn, imag);
+  return stablehlo::ComplexOp::create(rewriter, loc, complexType, real, imag);
+}
+
+// Compute the left eigenvectors of a matrix from its right eigenvectors V, as
+// inv(V)^H with the columns scaled to unit norm.
+//
+// WARNING: the inversion is a possible source of numerical errors. The error
+// grows with the condition number of V, which is large if the matrix is far
+// from normal or has close eigenvalues. If the matrix is defective, V is
+// singular up to rounding and the result can lose most of its accuracy. The
+// `info` result of the factorization is dropped, so nothing reports the loss.
+//
+// The right eigenvectors of A^H are a more accurate alternative, but take a
+// second eigendecomposition, whose eigenvalues can be in a different order and
+// are ambiguous to match if they are close.
+static Value geevInvertRightEigenvectors(PatternRewriter &rewriter, Location loc,
+                                     Value rightEigenvectors) {
+  auto type = cast<RankedTensorType>(rightEigenvectors.getType());
+  auto shape = type.getShape();
+  int64_t rank = type.getRank();
+  auto pivotType =
+      RankedTensorType::get(shape.drop_back(), rewriter.getI32Type());
+  auto infoType =
+      RankedTensorType::get(shape.drop_back(2), rewriter.getI32Type());
+
+  auto getrfOp = enzymexla::GetrfOp::create(
+      rewriter, loc, TypeRange{type, pivotType, pivotType, infoType},
+      rightEigenvectors);
+  Value inverse = enzymexla::GetriOp::create(
+      rewriter, loc, type, getrfOp.getOutput(), getrfOp.getPivots());
+
+  auto permutation = llvm::to_vector(llvm::seq<int64_t>(0, rank));
+  std::swap(permutation[rank - 2], permutation[rank - 1]);
+  Value adjoint = stablehlo::TransposeOp::create(
+      rewriter, loc, type, chlo::ConjOp::create(rewriter, loc, inverse),
+      permutation);
+
+  auto realType =
+      type.clone(cast<ComplexType>(type.getElementType()).getElementType());
+  Value magnitudes = stablehlo::AbsOp::create(rewriter, loc, realType, adjoint);
+  Value squares =
+      stablehlo::MulOp::create(rewriter, loc, magnitudes, magnitudes);
+  auto scalarType = RankedTensorType::get({}, realType.getElementType());
+  Value zero = stablehlo::ConstantOp::create(
+      rewriter, loc, scalarType, cast<ElementsAttr>(makeAttr(scalarType, 0)));
+  auto sums = stablehlo::ReduceOp::create(
+      rewriter, loc, ValueRange{squares}, ValueRange{zero},
+      rewriter.getDenseI64ArrayAttr({rank - 2}));
+  {
+    OpBuilder::InsertionGuard guard(rewriter);
+    auto *block = rewriter.createBlock(&sums.getBody(), {},
+                                       {scalarType, scalarType}, {loc, loc});
+    Value sum = stablehlo::AddOp::create(rewriter, loc, block->getArgument(0),
+                                         block->getArgument(1));
+    stablehlo::ReturnOp::create(rewriter, loc, ValueRange{sum});
+  }
+
+  auto columnDims = llvm::to_vector(llvm::seq<int64_t>(0, rank - 2));
+  columnDims.push_back(rank - 1);
+  Value norms = stablehlo::BroadcastInDimOp::create(
+      rewriter, loc, realType,
+      stablehlo::SqrtOp::create(rewriter, loc, sums.getResult(0)),
+      rewriter.getDenseI64ArrayAttr(columnDims));
+  return stablehlo::DivOp::create(
+      rewriter, loc, adjoint,
+      stablehlo::ConvertOp::create(rewriter, loc, type, norms));
+}
+
+struct GeevOpLowering : public OpRewritePattern<enzymexla::GeevOp> {
+  std::string backend;
+  int64_t blasIntWidth;
+
+  GeevOpLowering(std::string backend, int64_t blasIntWidth,
+                 MLIRContext *context, PatternBenefit benefit = 1)
+      : OpRewritePattern(context, benefit), backend(backend),
+        blasIntWidth(blasIntWidth) {}
+
+  LogicalResult matchAndRewrite(enzymexla::GeevOp op,
+                                PatternRewriter &rewriter) const override {
+    auto inputType = cast<RankedTensorType>(op.getInput().getType());
+    if (!inputType.hasStaticShape())
+      return op.emitOpError() << "requires a static shape to be lowered";
+
+    if (!lapackPrecisionPrefix(inputType.getElementType()))
+      return op.emitOpError() << "Unsupported input element type: "
+                              << inputType.getElementType();
+
+    if (backend == "cpu")
+      return matchAndRewriteCPU(op, rewriter);
+    else if (backend == "cuda")
+      return matchAndRewriteCUDA(op, rewriter);
+
+    return op.emitOpError() << "Unsupported backend: " << backend;
+  }
+
+private:
+  LogicalResult matchAndRewriteCPU(enzymexla::GeevOp op,
+                                   PatternRewriter &rewriter) const {
+    auto inputType = cast<RankedTensorType>(op.getInput().getType());
+    auto elementType = inputType.getElementType();
+    auto batchShape = inputType.getShape().drop_back(2);
+    int64_t size = inputType.getShape().back();
+    bool computeLeft = op.getComputeLeftEigenvectors();
+    bool computeRight = op.getComputeRightEigenvectors();
+
+    auto blasIntType = rewriter.getIntegerType(blasIntWidth);
+    auto charType = rewriter.getI8Type();
+    auto complexType = dyn_cast<ComplexType>(elementType);
+    Type realType = complexType ? complexType.getElementType() : elementType;
+    Type llvmElementType =
+        LLVMTypeConverter(rewriter.getContext()).convertType(elementType);
+
+    std::string fn = *lapackPrecisionPrefix(elementType) + "geev_";
+
+    JITCallOpBuilder jit(rewriter, op.getLoc(),
+                         "enzymexla_wrapper_lapack_" + fn,
+                         /*sideEffectFree=*/true, batchShape);
+    JITOperand jobvl =
+        jit.in(stablehlo::ConstantOp::create(
+                   rewriter, op.getLoc(),
+                   rewriter.getIntegerAttr(charType, computeLeft ? 'V' : 'N')),
+               /*batch=*/false);
+    JITOperand jobvr =
+        jit.in(stablehlo::ConstantOp::create(
+                   rewriter, op.getLoc(),
+                   rewriter.getIntegerAttr(charType, computeRight ? 'V' : 'N')),
+               /*batch=*/false);
+    JITOperand n = jit.in(
+        stablehlo::ConstantOp::create(
+            rewriter, op.getLoc(), rewriter.getIntegerAttr(blasIntType, size)),
+        /*batch=*/false);
+    JITOperand a = jit.inout(op.getInput(), ColMajor);
+    JITOperand lda = jit.in(
+        stablehlo::ConstantOp::create(
+            rewriter, op.getLoc(),
+            rewriter.getIntegerAttr(blasIntType, std::max<int64_t>(1, size))),
+        /*batch=*/false);
+
+    // for real matrices, LAPACK returns the real and the imaginary parts of the
+    // eigenvalues in separate arrays
+    auto eigenvaluesType =
+        RankedTensorType::get(inputType.getShape().drop_back(), elementType);
+    SmallVector<JITOperand> outputs = {jit.out(eigenvaluesType, 0)};
+    if (!complexType)
+      outputs.push_back(jit.out(eigenvaluesType, 0));
+    SmallVector<JITCallArg> args = {jobvl, jobvr, n, a, lda};
+    llvm::append_range(args, outputs);
+
+    for (bool isComputed : {computeLeft, computeRight}) {
+      // LAPACK does not access the eigenvectors that are not computed
+      int64_t vectorsSize = isComputed ? size : 1;
+      SmallVector<int64_t> vectorsShape(batchShape);
+      vectorsShape.append({vectorsSize, vectorsSize});
+      JITOperand vectors = jit.out(
+          RankedTensorType::get(vectorsShape, elementType), 0, ColMajor);
+      JITOperand ldv =
+          jit.in(stablehlo::ConstantOp::create(
+                     rewriter, op.getLoc(),
+                     rewriter.getIntegerAttr(
+                         blasIntType, std::max<int64_t>(1, vectorsSize))),
+                 /*batch=*/false);
+      outputs.push_back(vectors);
+      args.push_back(vectors);
+      args.push_back(ldv);
+    }
+    JITOperand info =
+        jit.out(RankedTensorType::get(batchShape, blasIntType), -1);
+    outputs.push_back(info);
+
+    jit.body([&](JITCallOpBodyBuilder &body) {
+      // LAPACK also uses its output arrays to hold intermediate results, which
+      // it reads back
+      for (JITOperand output : outputs)
+        body.setArgAttr(output, LLVM::LLVMDialect::getWriteOnlyAttrName(),
+                        Attribute());
+
+      // Fortran compilers append the length of each character argument
+      Value charLen = body.constant(body.getI64Type(), 1);
+      // a size of -1 makes the routine only write the optimal size to the first
+      // element of the workspace
+      Value lwork = allocateStackSlot(body, blasIntType, -1);
+      Value optimalWorkSize = LLVM::AllocaOp::create(
+          body, LLVM::LLVMPointerType::get(body.getContext()), llvmElementType,
+          body.constant(body.getI64Type(), 1));
+
+      SmallVector<JITCallArg> trailingArgs = {lwork};
+      Value rwork;
+      if (complexType) {
+        // the size of `rwork` is fixed to 2 * n
+        Value rworkSize = LLVM::MulOp::create(
+            body, LLVM::LoadOp::create(body, blasIntType, body.arg(n)),
+            body.constant(blasIntType, 2));
+        rwork = allocateWorkspace(body, realType, rworkSize);
+        trailingArgs.push_back(rwork);
+      }
+      trailingArgs.append({info, charLen, charLen});
+
+      SmallVector<JITCallArg> queryArgs(args);
+      queryArgs.push_back(optimalWorkSize);
+      llvm::append_range(queryArgs, trailingArgs);
+      body.call("enzymexla_lapack_" + fn, queryArgs);
+
+      // for complex matrices, the size is the real part of the element
+      Value workSize = LLVM::FPToSIOp::create(
+          body, blasIntType,
+          LLVM::LoadOp::create(body, realType, optimalWorkSize));
+      LLVM::StoreOp::create(body, workSize, lwork);
+      Value work = allocateWorkspace(body, elementType, workSize);
+
+      SmallVector<JITCallArg> computeArgs(args);
+      computeArgs.push_back(work);
+      llvm::append_range(computeArgs, trailingArgs);
+      body.call("enzymexla_lapack_" + fn, computeArgs);
+
+      body.call("free", {work});
+      if (rwork)
+        body.call("free", {rwork});
+    });
+
+    SmallVector<Value> results = jit.create(outputs);
+    // `info` comes back as a LAPACK int, which can differ from the op's type
+    Value infoResult = stablehlo::ConvertOp::create(
+        rewriter, op.getLoc(), op.getInfo().getType(), results.pop_back_val());
+    Value rightEigenvectors = results.pop_back_val();
+    Value leftEigenvectors = results.pop_back_val();
+    Value eigenvalues = results[0];
+    if (!complexType)
+      eigenvalues = stablehlo::ComplexOp::create(rewriter, op.getLoc(),
+                                                 op.getEigenvalues().getType(),
+                                                 results[0], results[1]);
+
+    auto eigenvectorsType = op.getRightEigenvectors().getType();
+    if (!computeLeft)
+      leftEigenvectors = stablehlo::ConstantOp::create(
+          rewriter, op.getLoc(), eigenvectorsType,
+          cast<ElementsAttr>(makeAttr(eigenvectorsType, 0)));
+    else if (!complexType)
+      leftEigenvectors = geevUnpackConjugatePairs(
+          rewriter, op.getLoc(), eigenvalues, leftEigenvectors);
+    if (!computeRight)
+      rightEigenvectors = stablehlo::ConstantOp::create(
+          rewriter, op.getLoc(), eigenvectorsType,
+          cast<ElementsAttr>(makeAttr(eigenvectorsType, 0)));
+    else if (!complexType)
+      rightEigenvectors = geevUnpackConjugatePairs(
+          rewriter, op.getLoc(), eigenvalues, rightEigenvectors);
+
+    rewriter.replaceOp(op, ValueRange{eigenvalues, leftEigenvectors,
+                                      rightEigenvectors, infoResult});
+    return success();
+  }
+
+  // https://github.com/jax-ml/jax/blob/main/jax/_src/lax/linalg.py
+  // (`_eig_gpu_lowering`)
+  LogicalResult matchAndRewriteCUDA(enzymexla::GeevOp op,
+                                    PatternRewriter &rewriter) const {
+    // cuSOLVER only computes the right eigenvectors, so the left ones come from
+    // their inverse, which can be inaccurate. see `geevInvertRightEigenvectors`
+    bool computeLeft = op.getComputeLeftEigenvectors();
+    bool computeVectors = computeLeft || op.getComputeRightEigenvectors();
+
+    auto ctx = op->getContext();
+    auto loc = op.getLoc();
+    auto inputType = cast<RankedTensorType>(op.getInput().getType());
+    auto infoType = cast<RankedTensorType>(op.getInfo().getType());
+    auto eigenvectorsType = op.getRightEigenvectors().getType();
+    auto rank = inputType.getRank();
+
+    // the JAX kernel requires `left`, but it must be false: cuSOLVER has the
+    // option in its API and is expected to support it at some point
+    // TODO: use it instead of the inverse once cuSOLVER and the kernel support
+    // it
+    auto backendConfig = rewriter.getDictionaryAttr({
+        rewriter.getNamedAttr("left", rewriter.getBoolAttr(false)),
+        rewriter.getNamedAttr("right", rewriter.getBoolAttr(computeVectors)),
+    });
+
+    // the overwritten input, the eigenvalues, the left and right eigenvectors
+    // (packed if the input is real) and `info`
+    SmallVector<Type> resultTypes = {
+        inputType, op.getEigenvalues().getType(), inputType, inputType,
+        RankedTensorType::get(infoType.getShape(), rewriter.getI32Type())};
+
+    auto customCall = stablehlo::CustomCallOp::create(
+        rewriter, loc, resultTypes, ValueRange{op.getInput()},
+        rewriter.getStringAttr("cusolver_geev_ffi"),
+        /*has_side_effect*/ nullptr,
+        /*backend_config*/ backendConfig,
+        /*api_version*/
+        stablehlo::CustomCallApiVersionAttr::get(
+            ctx, stablehlo::CustomCallApiVersion::API_VERSION_TYPED_FFI),
+        /*calledcomputations*/ nullptr,
+        /*operand_layouts*/
+        getSHLOLayout(rewriter, {rank}, SmallVector<bool>(1, true), rank),
+        /*result_layouts*/
+        getSHLOLayout(rewriter, {rank, rank - 1, rank, rank, rank - 2},
+                      SmallVector<bool>(5, true), rank),
+        /*output_operand_aliases*/
+        rewriter.getArrayAttr(
+            {stablehlo::OutputOperandAliasAttr::get(ctx, {0}, 0, {})}),
+        /*result_tilings*/ nullptr);
+
+    Value eigenvalues = customCall.getResult(1);
+    Value zeros = stablehlo::ConstantOp::create(
+        rewriter, loc, eigenvectorsType,
+        cast<ElementsAttr>(makeAttr(eigenvectorsType, 0)));
+    Value rightEigenvectors = customCall.getResult(3);
+    if (!computeVectors)
+      rightEigenvectors = zeros;
+    else if (!isa<ComplexType>(inputType.getElementType()))
+      rightEigenvectors = geevUnpackConjugatePairs(rewriter, loc, eigenvalues,
+                                                   rightEigenvectors);
+
+    Value leftEigenvectors = zeros;
+    if (computeLeft)
+      leftEigenvectors =
+          geevInvertRightEigenvectors(rewriter, loc, rightEigenvectors);
+
+    auto info = stablehlo::ConvertOp::create(rewriter, loc, infoType,
+                                             customCall.getResult(4));
+    rewriter.replaceOp(
+        op, ValueRange{eigenvalues, leftEigenvectors, rightEigenvectors, info});
+    return success();
+  }
+};
+
 static WalkResult checkLapackOp(Operation *op) {
   if (isa<enzymexla::GeqrfOp, enzymexla::GeqrtOp, enzymexla::OrgqrOp,
           enzymexla::OrmqrOp, enzymexla::GemqrtOp, enzymexla::GetrfOp,
           enzymexla::GetriOp, enzymexla::GesvdOp, enzymexla::GesddOp,
           enzymexla::GesvjOp, enzymexla::PotrfOp, enzymexla::GtsvOp,
-          enzymexla::SyevdOp, enzymexla::HeevdOp>(op))
+          enzymexla::SyevdOp, enzymexla::HeevdOp, enzymexla::GeevOp>(op))
     return WalkResult::interrupt();
   return WalkResult::advance();
 }
@@ -3694,7 +4125,7 @@ struct LowerEnzymeXLALapackPass
         .add<GeqrfOpLowering, GeqrtOpLowering, OrgqrOpLowering, OrmqrOpLowering,
              GemqrtOpLowering, GetrfOpLowering, GetriOpLowering,
              GesvdOpLowering, GesddOpLowering, GesvjOpLowering, PotrfOpLowering,
-             GtsvOpLowering, SyevdOpLowering, HeevdOpLowering>(
+             GtsvOpLowering, SyevdOpLowering, HeevdOpLowering, GeevOpLowering>(
             backend, blasIntWidth, context);
 
     GreedyRewriteConfig config;
@@ -3710,7 +4141,7 @@ struct LowerEnzymeXLALapackPass
               enzymexla::OrmqrOp, enzymexla::GemqrtOp, enzymexla::GetrfOp,
               enzymexla::GetriOp, enzymexla::GesvdOp, enzymexla::GesddOp,
               enzymexla::GesvjOp, enzymexla::PotrfOp, enzymexla::GtsvOp,
-              enzymexla::SyevdOp, enzymexla::HeevdOp>(op)) {
+              enzymexla::SyevdOp, enzymexla::HeevdOp, enzymexla::GeevOp>(op)) {
         op->emitError("Failed to lower enzymexla.lapack operation");
         return WalkResult::interrupt();
       }
