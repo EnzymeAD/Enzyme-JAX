@@ -119,6 +119,10 @@ struct JITRegionToJITCallPass
     yield->erase();
     runOnStream(fn);
 
+    // enzymexla.uninitialized is only defined on a jit_region.
+    for (unsigned i = 0, e = region.getInputs().size(); i < e; ++i)
+      region.setInputUninitialized(i, false);
+
     builder.setInsertionPoint(region);
     auto call = enzymexla::JITCallOp::create(
         builder, region.getLoc(), region.getResultTypes(),

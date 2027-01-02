@@ -893,7 +893,7 @@ struct JITRegionOpEnzymeOpsRemover
   //
   // becomes
   //
-  //   %r:2 = jit_region(%x, %zero) { ^bb0(%m, %b): }
+  //   %r:2 = jit_region(%x, %zero {enzymexla.uninitialized}) { ^bb0(%m, %b): }
   //   push(%c', %r#1)
   //   %t = pop(%c')
   //   jit_region(%dr, %t) { ^bb0(%dm, %b): use(%b) }
@@ -979,7 +979,11 @@ struct JITRegionOpEnzymeOpsRemover
     }
 
     rewriter.setInsertionPoint(fwd);
+    unsigned numFwdInputs = fwd.getInputs().size();
     JITRegionOp newFwd = rebuildJITRegion(rewriter, fwd, fwdInputs, fwdLayouts);
+    // The new buffers stand for allocations, or are overwritten by a copy.
+    for (unsigned i = numFwdInputs, e = fwdInputs.size(); i < e; ++i)
+      newFwd.setInputUninitialized(i, true);
     for (OpResult result : fwd.getResults())
       rewriter.replaceAllUsesWith(result, getRebuiltResult(newFwd, result));
     rewriter.eraseOp(fwd);

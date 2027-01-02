@@ -235,6 +235,10 @@ def JITRegionOp : EnzymeXLA_Op<"jit_region", [
     attributes of a function: e.g. `llvm.readonly` states that the block never
     writes the buffer.
 
+    An input whose `operand_attrs` entry holds `enzymexla.uninitialized` only
+    provides storage: the block never depends on the contents its buffer has on
+    entry, so the input may be replaced by any value of the same type.
+
     The body is an affine scope and an automatic allocation scope, as the body
     of a function is: its arguments are valid affine symbols, and its allocas
     are freed when it exits.
@@ -286,6 +290,18 @@ def JITRegionOp : EnzymeXLA_Op<"jit_region", [
     // from the buffer of the input `inputIndices[i]`.
     static ArrayAttr buildOutputOperandAliases(MLIRContext *context,
                                                ArrayRef<int64_t> inputIndices);
+
+    static constexpr ::llvm::StringLiteral getUninitializedAttrName() {
+      return "enzymexla.uninitialized";
+    }
+
+    // Whether the block never depends on the contents the buffer of the input
+    // `inputIndex` has on entry.
+    bool isInputUninitialized(unsigned inputIndex);
+
+    // Sets whether the input `inputIndex` is uninitialized. operand_attrs is
+    // removed if no input has attributes left.
+    void setInputUninitialized(unsigned inputIndex, bool uninitialized);
   }];
 
   let hasVerifier = 1;
